@@ -592,8 +592,8 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
 #if defined(CBE_INTEGRATOR_SECONDMOMENT)
         /* ----- S block (stress slots): per-slot BJ + tensor PSD ----- */
         {
-            const int s_start = 1 + NUMDIMS;
-            const int s_end   = CBE_INTEGRATOR_NMOMENTS;
+            const int s_start = CBE_STRESS_BEGIN;
+            const int s_end   = CBE_STRESS_END;   /* == q_start; excludes heat-flux slots (never NMOMENTS) */
 
             /* Per-slot BJ over stress block — find tightest (block-min) BJ φ. */
             double phi_S_BJ_block = 1.0;
@@ -613,7 +613,7 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
              * (3D) requires bisection (off-diagonal coupling makes PSD a
              * non-linear condition in φ). */
             double phi_S;
-            if(CBE_INTEGRATOR_NMOMENTS == 3) {
+            if(NUMDIMS == 1) {
                 /* 1D: scalar S_xx ≥ 0. Linear in φ → closed form. */
                 const double S_xx_i  = prim_i[m][s_start];
                 const double S_delta = g_row[s_start];

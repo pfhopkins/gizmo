@@ -75,271 +75,12 @@ struct CbeOutflowBudgetDiag {
     double    max_pre_out_frac_seen;   /* MAX: pre-cap dt*Udot_out[a][0]/m_a seen */
 };
 
-/* Dimension-aware momentum-slot accessors. Stored basis-moment
- * row layout is row[0] = mass, row[1..NUMDIMS] = p_x..p_{NUMDIMS-1}, and
- * (under CBE_INTEGRATOR_SECONDMOMENT) row[1+NUMDIMS..NMOMENTS-1] = stress
- * tensor components. NMOMENTS shrinks in 1D/2D so the y/z momentum slots
- * literally don't exist in the array. These helpers read them as 0 and
- * silently drop the write, matching the hydro convention where Vel[1] /
- * Vel[2] etc. are simply zero in low-D. The 3-vector dot products and
- * vector intermediates downstream (dp[3], Vel[3], Face_Area_Vec[3])
- * remain 3-wide so the same flux/update math compiles for any NUMDIMS.
- * Compile-time NUMDIMS branch -> zero overhead at NUMDIMS=3. */
-KOKKOS_INLINE_FUNCTION double cbe_basis_p_r(const double *row, int k) {
-    return (k < NUMDIMS) ? row[1 + k] : 0.0;
-}
-KOKKOS_INLINE_FUNCTION void cbe_basis_p_w(double *row, int k, double val) {
-    if(k < NUMDIMS) row[1 + k] = val;
-}
-KOKKOS_INLINE_FUNCTION void cbe_basis_p_a(double *row, int k, double val) {
-    if(k < NUMDIMS) row[1 + k] += val;
-}
-KOKKOS_INLINE_FUNCTION void cbe_basis_p_load_3(const double *row, double p3[3]) {
-    p3[0] = cbe_basis_p_r(row, 0);
-    p3[1] = cbe_basis_p_r(row, 1);
-    p3[2] = cbe_basis_p_r(row, 2);
-}
-KOKKOS_INLINE_FUNCTION void cbe_basis_p_store_3(double *row, const double p3[3]) {
-    cbe_basis_p_w(row, 0, p3[0]);
-    cbe_basis_p_w(row, 1, p3[1]);
-    cbe_basis_p_w(row, 2, p3[2]);
-}
-KOKKOS_INLINE_FUNCTION void cbe_basis_v_load_3(const double *row, double v3[3]) {
-    /* v = p/m for the basis. Returns zeros if m <= 0. */
-    const double m = row[0];
-    const double inv_m = (m > 0) ? 1.0 / m : 0.0;
-    v3[0] = cbe_basis_p_r(row, 0) * inv_m;
-    v3[1] = cbe_basis_p_r(row, 1) * inv_m;
-    v3[2] = cbe_basis_p_r(row, 2) * inv_m;
-}
 
-/* Symmetric stress-slot helpers (defined so the SECONDMOMENT path can be
- * unfenced for arbitrary D later without rewriting the hot path). Layout
- * per the existing convention:
- *   1D NMOMENTS=3 : [m, p_x, T_xx]                                   -> NSTRESS=1
- *   2D NMOMENTS=6 : [m, p_x, p_y, T_xx, T_yy, T_xy]                  -> NSTRESS=3
- *   3D NMOMENTS=10: [m, p_x, p_y, p_z, T_xx, T_yy, T_zz, T_xy, T_xz, T_yz] -> NSTRESS=6
- * Diagonals occupy 1+NUMDIMS..1+2*NUMDIMS-1; off-diagonals (upper triangle
- * in lex order (a,b) with a<b) follow. cbe_T_idx returns the slot index
- * for symmetric T_{a,b}; cbe_basis_T_r/_w guard the same way the
- * momentum accessors do. SECONDMOMENT non-3D still fenced today; these
- * helpers exist so the call sites that use them are unfence-safe. */
-#define CBE_NSTRESS (NUMDIMS * (NUMDIMS + 1) / 2)
-KOKKOS_INLINE_FUNCTION int cbe_T_idx(int a, int b) {
-    if(a > b) { int tmp = a; a = b; b = tmp; }
-    if(a == b) return 1 + NUMDIMS + a;
-    const int off = a * (2 * NUMDIMS - a - 1) / 2 + (b - a - 1);
-    return 1 + 2 * NUMDIMS + off;
-}
-KOKKOS_INLINE_FUNCTION double cbe_basis_T_r(const double *row, int a, int b) {
-#if defined(CBE_INTEGRATOR_SECONDMOMENT)
-    return row[cbe_T_idx(a, b)];
-#else
-    (void)row; (void)a; (void)b;
-    return 0.0;
-#endif
-}
-KOKKOS_INLINE_FUNCTION void cbe_basis_T_w(double *row, int a, int b, double val) {
-#if defined(CBE_INTEGRATOR_SECONDMOMENT)
-    row[cbe_T_idx(a, b)] = val;
-#else
-    (void)row; (void)a; (void)b; (void)val;
-#endif
-}
-
-/* Active-dimensional symmetric stress workspace helpers.
- *
- * Stress math operates on a 3x3 workspace tensor for shape uniformity (matches
- * the 3-vector convention for dp[3]/Vel[3]/Face_Area_Vec[3]), but ONLY the
- * upper-left NUMDIMS x NUMDIMS block carries meaningful values. Off-block
- * entries are kept at exactly zero so that downstream consumers (Jacobi PSD
- * projection, principal-minors realizability test, n.S.n contractions) reduce
- * to the correct active-dim physics without per-D special-casing in callers.
- *
- * These helpers carry the dim-aware layout to all stress consumers so the
- * SECONDMOMENT non-3D fence at declarations/precompiler_logic.h can be lifted.
- *
- * Semantics:
- *   _load_active(row, T)  -- zero T[3][3], then fill the active D x D upper
- *                            triangle (symmetrized) from row[T_idx(a,b)].
- *   _load_active_scaled(row, scale, T)  -- same but pre-multiplied by `scale`
- *                            (useful for R = T/m).
- *   _store_active(row, T) -- write T_ab for active (a<=b)<NUMDIMS back into
- *                            row[T_idx(a,b)]. Inactive entries ignored.
- *   _trace_active(row, scale) -- sum_{a<NUMDIMS} row[T_idx(a,a)] * scale.
- *
- * Realizability + PSD projection helpers operate on the same 3x3 workspace
- * but ignore inactive rows/cols, so e.g. in 1D the Jacobi sweep is a no-op
- * and only S[0][0] participates in the eigenvalue floor / clamp. */
-KOKKOS_INLINE_FUNCTION void cbe_basis_T_load_active(
-    const double *row, double T[3][3])
-{
-    for(int a=0; a<3; a++) for(int b=0; b<3; b++) T[a][b] = 0.0;
-#if defined(CBE_INTEGRATOR_SECONDMOMENT)
-    for(int a=0; a<NUMDIMS; a++) {
-        T[a][a] = row[cbe_T_idx(a, a)];
-        for(int b=a+1; b<NUMDIMS; b++) {
-            const double Tab = row[cbe_T_idx(a, b)];
-            T[a][b] = Tab; T[b][a] = Tab;
-        }
-    }
-#else
-    (void)row;
-#endif
-}
-KOKKOS_INLINE_FUNCTION void cbe_basis_T_load_active_scaled(
-    const double *row, double scale, double T[3][3])
-{
-    cbe_basis_T_load_active(row, T);
-#if defined(CBE_INTEGRATOR_SECONDMOMENT)
-    for(int a=0; a<NUMDIMS; a++) {
-        T[a][a] *= scale;
-        for(int b=a+1; b<NUMDIMS; b++) { T[a][b] *= scale; T[b][a] = T[a][b]; }
-    }
-#else
-    (void)scale;
-#endif
-}
-KOKKOS_INLINE_FUNCTION void cbe_basis_T_store_active(
-    double *row, const double T[3][3])
-{
-#if defined(CBE_INTEGRATOR_SECONDMOMENT)
-    for(int a=0; a<NUMDIMS; a++) {
-        row[cbe_T_idx(a, a)] = T[a][a];
-        for(int b=a+1; b<NUMDIMS; b++) row[cbe_T_idx(a, b)] = T[a][b];
-    }
-#else
-    (void)row; (void)T;
-#endif
-}
-KOKKOS_INLINE_FUNCTION double cbe_basis_T_trace_active(
-    const double *row, double scale)
-{
-#if defined(CBE_INTEGRATOR_SECONDMOMENT)
-    double tr = 0.0;
-    for(int a=0; a<NUMDIMS; a++) tr += row[cbe_T_idx(a, a)];
-    return tr * scale;
-#else
-    (void)row; (void)scale;
-    return 0.0;
-#endif
-}
-
-/* ===== Primitive (ρ, v, S) row helpers — primitive-gradient swap support =====
- *
- * The primitive-gradient swap will make the gradient writer and face
- * reconstruction operate on primitive rows (ρ, v_k, S_kl) rather than moment
- * rows (m, p_k, T_kl). These helpers convert between the two packings; the
- * slot layout of the primitive row matches the existing moment-row packing
- * exactly, slot-for-slot:
- *   slot 0           : ρ (= m)
- *   slots 1..NUMDIMS : v_k = p_k / ρ
- *   stress slots     : S_kl = T_kl / ρ - v_k v_l         (SECONDMOMENT only)
- * The stress slots are indexed by cbe_T_idx() exactly as in the moment row.
- *
- * Identity (load-bearing for the swap):
- *     ρ · T_kl − p_k p_l ≡ ρ² · S_kl
- * Moment-cone realizability (m·T − p·p ⪰ 0) is therefore exactly equivalent
- * to primitive realizability (ρ ≥ ρ_floor, S ⪰ 0). The face limiter exploits
- * this.
- *
- * The persistent storage field is still spelled Gradients_CBE_basis_moments
- * but holds primitive-gradient slots after the swap. The field-name rename
- * is out of scope; see the particle_data.h doc.
- *
- * These helpers are defined but not yet used: no gradient writer / face
- * reader / limiter behavior change from their presence. */
-
-/* Single SSOT for "is this row's density active enough to divide by?".
- * Used at every primitive-derivation site (primitive conversion, scratch-row
- * gradient gating, face-clamp consistency check). Matches the existing
- * MIN_REAL_NUMBER threshold used by cbe_clamp_face_Q and the pair-matching
- * cost helpers (cbe_cost_v_only, cbe_cost_trace_w2). Do NOT introduce a
- * second density floor — grep this name to find every site that gates on
- * "active enough to divide". */
-KOKKOS_INLINE_FUNCTION
-double cbe_rho_active_floor(void) { return MIN_REAL_NUMBER; }
-
-/* Moment row -> primitive row. Both arrays sized [CBE_INTEGRATOR_NMOMENTS]
- * with the slot packing described above. Scratch rows (Q_row[0] below the
- * active-density floor) get prim_row[0] = Q_row[0] (the raw density, preserved
- * for downstream gating) and all v / S slots set to zero — the caller MUST
- * NOT consume those slots without first re-checking the floor. The primitive
- * conversion never divides by a sub-floor density; the explicit zeros prevent
- * NaN/Inf from leaking into downstream consumers.
- *
- * Inactive dimensions (k >= NUMDIMS) are not packed into the row at all
- * (NMOMENTS shrinks in low-D, matching the moment-row convention). The loop
- * bounds use NUMDIMS so the compiler folds away the inactive iterations. */
-KOKKOS_INLINE_FUNCTION
-void cbe_moments_to_primitives_row(const double Q_row[CBE_INTEGRATOR_NMOMENTS],
-                                   double prim_row[CBE_INTEGRATOR_NMOMENTS])
-{
-    const double rho = Q_row[0];
-    prim_row[0] = rho;
-    /* Strict `>` matches the existing active-row predicate used by
-     * cbe_clamp_face_Q (Q_face[m][0] <= MIN_REAL_NUMBER -> inactive/clamped).
-     * SSOT consistency: same edge convention everywhere. */
-    const bool active = (rho > cbe_rho_active_floor());
-    const double inv_rho = active ? (1.0 / rho) : 0.0;
-
-    double v_tmp[3] = {0.0, 0.0, 0.0};
-    for(int k=0; k<NUMDIMS; k++) {
-        const double v_k = cbe_basis_p_r(Q_row, k) * inv_rho;
-        v_tmp[k] = v_k;
-        cbe_basis_p_w(prim_row, k, active ? v_k : 0.0);
-    }
-
-#if defined(CBE_INTEGRATOR_SECONDMOMENT)
-    for(int a=0; a<NUMDIMS; a++) {
-        const double T_aa = cbe_basis_T_r(Q_row, a, a);
-        const double S_aa = active ? (T_aa * inv_rho - v_tmp[a] * v_tmp[a]) : 0.0;
-        cbe_basis_T_w(prim_row, a, a, S_aa);
-        for(int b=a+1; b<NUMDIMS; b++) {
-            const double T_ab = cbe_basis_T_r(Q_row, a, b);
-            const double S_ab = active ? (T_ab * inv_rho - v_tmp[a] * v_tmp[b]) : 0.0;
-            cbe_basis_T_w(prim_row, a, b, S_ab);
-        }
-    }
-#endif
-}
-
-/* Primitive row -> moment row. Deterministic, no iteration. The inverse of
- * cbe_moments_to_primitives_row at every site where the primitive row was
- * built from a row with ρ > cbe_rho_active_floor(). At or below the floor
- * the caller must NOT use this helper — for sub-floor rows the face
- * reconstruction stays first-order moment, bypassing the round-trip.
- *
- * Identity: applying primitives_to_moments after moments_to_primitives is
- * algebraically exact for any row with ρ > floor. FP cancellation can still
- * occur in the forward step (S = T/ρ − vv for cold or warm-small S); the
- * inverse step just multiplies by ρ and adds vv back, so the round-trip
- * recovers the original moment row only up to the cancellation error in S. */
-KOKKOS_INLINE_FUNCTION
-void cbe_primitives_to_moments_row(const double prim_row[CBE_INTEGRATOR_NMOMENTS],
-                                   double Q_row[CBE_INTEGRATOR_NMOMENTS])
-{
-    const double rho = prim_row[0];
-    Q_row[0] = rho;
-
-    double v_tmp[3] = {0.0, 0.0, 0.0};
-    for(int k=0; k<NUMDIMS; k++) {
-        const double v_k = cbe_basis_p_r(prim_row, k);
-        v_tmp[k] = v_k;
-        cbe_basis_p_w(Q_row, k, rho * v_k);
-    }
-
-#if defined(CBE_INTEGRATOR_SECONDMOMENT)
-    for(int a=0; a<NUMDIMS; a++) {
-        const double S_aa = cbe_basis_T_r(prim_row, a, a);
-        cbe_basis_T_w(Q_row, a, a, rho * (S_aa + v_tmp[a] * v_tmp[a]));
-        for(int b=a+1; b<NUMDIMS; b++) {
-            const double S_ab = cbe_basis_T_r(prim_row, a, b);
-            cbe_basis_T_w(Q_row, a, b, rho * (S_ab + v_tmp[a] * v_tmp[b]));
-        }
-    }
-#endif
-}
+/* Moment layout, accessors, primitive conversions, and the relative<->
+ * absolute frame transforms live in the dependency-free header below
+ * (single source of truth; also included by the standalone frame-transform
+ * unit test test/cbe_frame_transform). */
+#include "cbe_moment_algebra.h"
 
 /* Active-dim symmetric PSD test via principal minors of the upper-left
  * NUMDIMS x NUMDIMS block. Reduces to scalar nonnegativity in 1D, the
@@ -1176,87 +917,6 @@ double cbe_face_solve_v_F_normal(
 }
 
 
-/* SSOT relative <-> absolute moment transforms (finite
- * absolute-update round-trip in cbe_drift_kick).
- *
- *   ABSOLUTE-frame moments of basis b:
- *     m_abs    = m_b
- *     p_abs[a] = m_b * <v_a>_b           = p_rel[a] + m_b * V[a]
- *     T_abs[a,b] = m_b * <v_a v_b>_b     = T_rel[a,b] + V[a] p_rel[b] + p_rel[a] V[b] + m_b V[a] V[b]
- *
- *   RELATIVE-frame storage matches the inverse:
- *     p_rel[a]   = p_abs[a]   - m_b * V[a]
- *     T_rel[a,b] = T_abs[a,b] - V[a] p_rel[a,b] - p_rel[a] V[b] - m_b V[a] V[b]   (uses new p_rel)
- *
- * These two helpers are the SSOT used by the cbe_drift_kick absolute
- * round-trip and by any standalone test code (unit-checked algebra). The row
- * layout is the same in both frames; only the [1..NUMDIMS] and [T_idx] slot
- * VALUES differ. Operations are NUMDIMS-aware and gate the stress block on
- * SECONDMOMENT. */
-KOKKOS_INLINE_FUNCTION
-void cbe_relative_row_to_absolute(
-    const double row_rel[CBE_INTEGRATOR_NMOMENTS],
-    const double V[3],
-    double *m_abs_out,
-    double p_abs_out[3],
-    double T_abs_out[3][3])
-{
-    const double m_b = row_rel[0];
-    *m_abs_out = m_b;
-    /* Read RELATIVE momentum slots; populate the active dims of p_abs. */
-    double p_rel_a[3] = {0,0,0};
-    for(int a=0;a<NUMDIMS;a++) p_rel_a[a] = cbe_basis_p_r(row_rel, a);
-    for(int a=0;a<3;a++) p_abs_out[a] = 0.0;
-    for(int a=0;a<NUMDIMS;a++) p_abs_out[a] = p_rel_a[a] + m_b * V[a];
-    /* T_abs = T_rel + V*p_rel + p_rel*V + m*V*V on active block; zero outside. */
-    for(int a=0;a<3;a++) for(int b=0;b<3;b++) T_abs_out[a][b] = 0.0;
-#if defined(CBE_INTEGRATOR_SECONDMOMENT)
-    for(int a=0;a<NUMDIMS;a++) {
-        T_abs_out[a][a] = cbe_basis_T_r(row_rel, a, a)
-                        + 2.0 * V[a] * p_rel_a[a]
-                        + m_b * V[a] * V[a];
-        for(int b=a+1;b<NUMDIMS;b++) {
-            const double T_ab = cbe_basis_T_r(row_rel, a, b)
-                              + V[a] * p_rel_a[b] + V[b] * p_rel_a[a]
-                              + m_b * V[a] * V[b];
-            T_abs_out[a][b] = T_ab; T_abs_out[b][a] = T_ab;
-        }
-    }
-#endif
-}
-
-KOKKOS_INLINE_FUNCTION
-void cbe_absolute_to_relative_row(
-    double m_abs,
-    const double p_abs_in[3],
-    const double T_abs_in[3][3],
-    const double V[3],
-    double row_rel_out[CBE_INTEGRATOR_NMOMENTS])
-{
-    row_rel_out[0] = m_abs;
-    /* Compute NEW p_rel first; T_rel update uses NEW p_rel below. */
-    double p_rel_new_a[3] = {0,0,0};
-    for(int a=0;a<NUMDIMS;a++) {
-        p_rel_new_a[a] = p_abs_in[a] - m_abs * V[a];
-        cbe_basis_p_w(row_rel_out, a, p_rel_new_a[a]);
-    }
-#if defined(CBE_INTEGRATOR_SECONDMOMENT)
-    for(int a=0;a<NUMDIMS;a++) {
-        const double T_rel_aa = T_abs_in[a][a]
-                              - 2.0 * V[a] * p_rel_new_a[a]
-                              - m_abs * V[a] * V[a];
-        cbe_basis_T_w(row_rel_out, a, a, T_rel_aa);
-        for(int b=a+1;b<NUMDIMS;b++) {
-            const double T_rel_ab = T_abs_in[a][b]
-                                  - V[a] * p_rel_new_a[b] - V[b] * p_rel_new_a[a]
-                                  - m_abs * V[a] * V[b];
-            cbe_basis_T_w(row_rel_out, a, b, T_rel_ab);
-        }
-    }
-#else
-    (void)T_abs_in;
-#endif
-}
 
 
 /* --------------------------------------------------------------------------
@@ -2415,8 +2075,9 @@ static bool cbe_outbudget_trial_donors_realizable(
         double m_b_abs;
         double p_abs[3];
         double T_abs[3][3];
+        double Q_abs[3];
         cbe_relative_row_to_absolute(pi.CBE_basis_moments[b], V_old,
-                                      &m_b_abs, p_abs, T_abs);
+                                      &m_b_abs, p_abs, T_abs, Q_abs);
         double rate_corr[CBE_INTEGRATOR_NMOMENTS];
         for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {
             rate_corr[k] = pi.CBE_basis_moments_dt[b][k] - w_b * f * excess[k];
@@ -2435,8 +2096,13 @@ static bool cbe_outbudget_trial_donors_realizable(
             }
         }
 #endif
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+        for(int aa = 0; aa < NUMDIMS; aa++) {
+            Q_abs[aa] += dt * cbe_basis_q_r(rate_corr, aa);
+        }
+#endif
         double row_proj[CBE_INTEGRATOR_NMOMENTS];
-        cbe_absolute_to_relative_row(m_b_abs, p_abs, T_abs, V_old, row_proj);
+        cbe_absolute_to_relative_row(m_b_abs, p_abs, T_abs, Q_abs, V_old, row_proj);
         if(!cbe_basis_row_is_realizable(row_proj, CBE_REPAIR_EPS_M_REL)) return false;
     }
     return true;
@@ -2620,9 +2286,10 @@ static void cbe_apply_moment_rate_framecorrect(
     double m_b_arr[CBE_INTEGRATOR_NBASIS];
     double p_abs_arr[CBE_INTEGRATOR_NBASIS][3];
     double T_abs_arr[CBE_INTEGRATOR_NBASIS][3][3];
+    double Q_abs_arr[CBE_INTEGRATOR_NBASIS][3];
     for(int j=0;j<CBE_INTEGRATOR_NBASIS;j++) {
         cbe_relative_row_to_absolute(src_rows[j], V_old,
-                                     &m_b_arr[j], p_abs_arr[j], T_abs_arr[j]);
+                                     &m_b_arr[j], p_abs_arr[j], T_abs_arr[j], Q_abs_arr[j]);
     }
 
     /* Step 3: apply coeff * absolute-frame rate. */
@@ -2644,6 +2311,14 @@ static void cbe_apply_moment_rate_framecorrect(
             }
         }
 #endif
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+        /* Q is the raw contracted third moment about the ORIGIN, so its
+         * absolute-frame value advances by the absolute-frame rate exactly like
+         * p and T; V_new (mass-weighted mean) is unchanged by q. */
+        for(int a=0;a<NUMDIMS;a++) {
+            Q_abs_arr[j][a] += coeff * cbe_basis_q_r(rate[j], a);
+        }
+#endif
     }
 
     /* Step 4: V_new = mass-weighted-mean basis velocity (defensive copy of
@@ -2657,7 +2332,7 @@ static void cbe_apply_moment_rate_framecorrect(
 
     /* Step 5: absolute -> relative storage in the V_new frame. */
     for(int j=0;j<CBE_INTEGRATOR_NBASIS;j++) {
-        cbe_absolute_to_relative_row(m_b_arr[j], p_abs_arr[j], T_abs_arr[j],
+        cbe_absolute_to_relative_row(m_b_arr[j], p_abs_arr[j], T_abs_arr[j], Q_abs_arr[j],
                                      V_new, dst_rows[j]);
     }
 }
