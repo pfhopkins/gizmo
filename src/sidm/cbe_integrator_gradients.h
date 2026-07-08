@@ -656,6 +656,32 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
             }
         }
 #endif  /* CBE_INTEGRATOR_SECONDMOMENT */
+
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+        /* ----- q block (heat-flux slots): per-slot BJ, oppsign eps=0 ----- */
+        {
+            /* Dimensionless-skew scale floor sigma^3 = (trS/D)^{3/2} (the q~
+             * primitive scales as velocity^3) so near-symmetric rows (q~ ~ 0)
+             * are not limited by LSQ roundoff. q~ carries no positivity/PSD
+             * role, so each slot gets an independent BJ with hard opposite-sign
+             * clamp (eps=0; unlike v it does NOT get the CBE_VOPPSIGN tolerance).
+             * trS read from the primitive stress slots (central S). */
+            const double trS_i = cbe_basis_T_trace_active(prim_i[m], 1.0);
+            const double trS_j = cbe_basis_T_trace_active(prim_j[n], 1.0);
+            const double sD    = DMAX(DMAX(trS_i, trS_j), 0.0) / (double)NUMDIMS;
+            const double sig3  = sD * sqrt(sD);
+            for(int kk = 0; kk < NUMDIMS; kk++) {
+                const int qs = cbe_q_idx(kk);
+                const double scale_q =
+                    DMAX(DMAX(fabs(prim_i[m][qs]), fabs(prim_j[n][qs])), sig3);
+                const double dprim = prim_j[n][qs] - prim_i[m][qs];
+                double phi_q = cbe_bj_phi_pair_scaled(dprim, g_row[qs], scale_q, 0.0);
+                if(phi_q < 0) phi_q = 0;
+                if(phi_q > 1) phi_q = 1;
+                if(phi_q < accum.phi[m][qs]) accum.phi[m][qs] = phi_q;
+            }
+        }
+#endif  /* CBE_INTEGRATOR_HEATFLUX */
     }
     (void)j;
 }
