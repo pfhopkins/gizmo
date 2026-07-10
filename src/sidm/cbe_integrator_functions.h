@@ -681,6 +681,7 @@ double cbe_face_normal_stress_speed_from_Qrow(
  * Cold limit c_x -> 0: F0 branch for u_out > 0, F = 0 for u_out < 0
  * (recovers cold-F0 cleanly when no stress is stored or n.S.n is zero).
  * -------------------------------------------------------------------------- */
+
 /* Per-basis face-flux scalars (SSOT): mass flux density per unit area F_m, and
  * the pressure (pstress) and intrinsic-stress (gomega) flux COEFFICIENTS, all
  * for the SELECTED flux scheme. The single compile switch CBE_INTEGRATOR_RP_GAUSSIAN
@@ -709,8 +710,14 @@ double cbe_face_normal_stress_speed_from_Qrow(
  * consumers inherit it for free. */
 struct CbeFaceFluxScalars { double F_m; double pstress; double gomega; };
 
+/* shp: ARM-NATIVE face-shape skew dof (top-hat: a in [-1,1]; Gaussian: shat),
+ * precomputed once per basis per face (v_F-independent). shp=0 is the exact
+ * symmetric path (bit-identical to the pre-HEATFLUX code). Under HEATFLUX the
+ * skew corrections to F_m/pstress/gomega are added as ANALYTIC deltas
+ * m_j(shp)-m_j(0) so they vanish at shp=0 identically. Ignored when
+ * HEATFLUX is off (callers pass 0.0). */
 KOKKOS_INLINE_FUNCTION
-CbeFaceFluxScalars cbe_face_flux_scalars(double rho, double u_out, double c_x)
+CbeFaceFluxScalars cbe_face_flux_scalars(double rho, double u_out, double c_x, double shp)
 {
     CbeFaceFluxScalars s;
 #if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
@@ -752,6 +759,29 @@ CbeFaceFluxScalars cbe_face_flux_scalars(double rho, double u_out, double c_x)
         s.gomega  = 0.375 * rho * (omu2 * omu2) / c_x;
     }
     else                  { s.F_m = 0.0; s.pstress = 0.0; s.gomega = 0.0; }           /* vacuum */
+#endif
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    /* Skew corrections: additive deltas of the one-sided moments, mapped onto
+     * the (F_m, pstress, gomega) coefficients by the exact identities
+     *   F_m = m1 ; pstress = (m2 - u_out m1)/S ; gomega = (m3 - 2u_out m2
+     *   + u_out^2 m1)/S^2 - m1/S ,   S = sigma_x^2 = c_x^2/3.
+     * Deltas are m_j(shp) - m_j(0) (both via cbe_shape_onesided_moments), so
+     * they are analytically zero at shp=0 and the symmetric result above is
+     * left untouched (a zero-skew face reproduces the second-moment scheme). */
+    if(shp != 0.0 && c_x > MIN_REAL_NUMBER) {
+        double m_s[5], m_0[5];
+        cbe_shape_onesided_moments(rho, u_out, c_x, shp, m_s);
+        cbe_shape_onesided_moments(rho, u_out, c_x, 0.0, m_0);
+        const double dm1 = m_s[1] - m_0[1];
+        const double dm2 = m_s[2] - m_0[2];
+        const double dm3 = m_s[3] - m_0[3];
+        const double invS = 3.0 / (c_x * c_x);        /* 1/sigma_x^2 */
+        s.F_m     += dm1;
+        s.pstress += (dm2 - u_out * dm1) * invS;
+        s.gomega  += (dm3 - 2.0 * u_out * dm2 + u_out * u_out * dm1) * invS * invS - dm1 * invS;
+    }
+#else
+    (void)shp;
 #endif
     return s;
 }
@@ -845,14 +875,16 @@ double cbe_face_mass_residual_per_unit_area(
     const double K_i[CBE_INTEGRATOR_NBASIS],
     const double K_j[CBE_INTEGRATOR_NBASIS],
     const double c_x_i[CBE_INTEGRATOR_NBASIS],
-    const double c_x_j[CBE_INTEGRATOR_NBASIS])
+    const double c_x_j[CBE_INTEGRATOR_NBASIS],
+    const double shp_i[CBE_INTEGRATOR_NBASIS],
+    const double shp_j[CBE_INTEGRATOR_NBASIS])
 {
     double r = 0;
     for(int m=0; m<CBE_INTEGRATOR_NBASIS; m++) {
         const double u_out_i = v_alpha_n_i[m] - v_F_n;
         const double u_out_j = v_F_n - v_alpha_n_j[m];
-        r += cbe_face_flux_scalars(K_i[m], u_out_i, c_x_i[m]).F_m;
-        r -= cbe_face_flux_scalars(K_j[m], u_out_j, c_x_j[m]).F_m;
+        r += cbe_face_flux_scalars(K_i[m], u_out_i, c_x_i[m], shp_i[m]).F_m;
+        r -= cbe_face_flux_scalars(K_j[m], u_out_j, c_x_j[m], shp_j[m]).F_m;
     }
     return r;
 }
@@ -874,20 +906,22 @@ double cbe_face_solve_v_F_normal(
     const double K_j[CBE_INTEGRATOR_NBASIS],
     const double c_x_i[CBE_INTEGRATOR_NBASIS],
     const double c_x_j[CBE_INTEGRATOR_NBASIS],
+    const double shp_i[CBE_INTEGRATOR_NBASIS],
+    const double shp_j[CBE_INTEGRATOR_NBASIS],
     double v_F_lo, double v_F_hi,
     double fallback_v_F_n,
     int *bracket_ok_out)
 {
     double lo = v_F_lo, hi = v_F_hi;
-    double f_lo = cbe_face_mass_residual_per_unit_area(lo, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j);
-    double f_hi = cbe_face_mass_residual_per_unit_area(hi, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j);
+    double f_lo = cbe_face_mass_residual_per_unit_area(lo, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j);
+    double f_hi = cbe_face_mass_residual_per_unit_area(hi, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j);
     int bracketed = (f_lo * f_hi <= 0) ? 1 : 0;
     for(int widen = 0; widen < 4 && !bracketed; widen++) {
         double mid  = 0.5 * (lo + hi);
         double half = 4.0 * 0.5 * (hi - lo);
         lo = mid - half; hi = mid + half;
-        f_lo = cbe_face_mass_residual_per_unit_area(lo, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j);
-        f_hi = cbe_face_mass_residual_per_unit_area(hi, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j);
+        f_lo = cbe_face_mass_residual_per_unit_area(lo, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j);
+        f_hi = cbe_face_mass_residual_per_unit_area(hi, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j);
         if(f_lo * f_hi <= 0) { bracketed = 1; break; }
     }
     if(!bracketed) {
@@ -909,7 +943,7 @@ double cbe_face_solve_v_F_normal(
         double scale = DMAX(fabs(lo), fabs(hi));
         if((hi - lo) <= tol_abs + tol_rel * scale) break;
         double mid = 0.5 * (lo + hi);
-        double f_mid = cbe_face_mass_residual_per_unit_area(mid, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j);
+        double f_mid = cbe_face_mass_residual_per_unit_area(mid, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j);
         if(f_lo * f_mid <= 0) { hi = mid; f_hi = f_mid; }
         else                  { lo = mid; f_lo = f_mid; }
     }
@@ -952,6 +986,33 @@ void cbe_build_flux_frame_Q_from_stored_moments(
         for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) {
             Q_out[m][k] = U[m][k] * inv_V * cf_a3inv;
         }
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+        /* Relative -> absolute contracted-third-moment boost (SSOT convention,
+         * cbe_moment_algebra.h): Q_abs_k = Q_rel_k + 2 T_rel_kj V_j + V_k trT_rel
+         * + |V|^2 p_rel_k + 2 V_k (V.p_rel) + m V_k |V|^2. Reads the STILL-RELATIVE
+         * p and T slots, so it MUST run BEFORE the stress + momentum boosts below.
+         * Makes the flux-frame Q slots the raw absolute contracted third moment
+         * (H_k = m<v_k |v|^2>), which cbe_moments_to_primitives_row + the F_Q flux
+         * consume as absolute. V is the SAME Vel_code*inv_a used everywhere here. */
+        {
+            const double rho = Q_out[m][0];
+            double V_act[3] = {0,0,0}, p_rel[3] = {0,0,0};
+            double T_rel[3][3]; cbe_basis_T_load_active(Q_out[m], T_rel);
+            double trT = 0.0, V2 = 0.0, Vp = 0.0;
+            for(int a=0; a<NUMDIMS; a++) {
+                V_act[a] = Vel_code[a] * inv_a;
+                p_rel[a] = cbe_basis_p_r(Q_out[m], a);
+                trT += T_rel[a][a]; V2 += V_act[a]*V_act[a]; Vp += V_act[a]*p_rel[a];
+            }
+            for(int k=0; k<NUMDIMS; k++) {
+                double TdotV = 0.0;
+                for(int j=0; j<NUMDIMS; j++) TdotV += T_rel[k][j] * V_act[j];
+                cbe_basis_q_a(Q_out[m], k,
+                    2.0*TdotV + V_act[k]*trT + V2*p_rel[k]
+                    + 2.0*V_act[k]*Vp + rho*V_act[k]*V2);
+            }
+        }
+#endif
 #if defined(CBE_INTEGRATOR_SECONDMOMENT)
         /* Relative-frame stress boost. Storage convention:
          *    p_rel = m * (v_phys - V)
@@ -1408,37 +1469,115 @@ void cbe_clamp_face_Q(
 }
 
 
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+/* Per-basis normal dimensionless skew shat = <(w'.n_out)^3>/sigma_x^3 for the
+ * face flux, from the flux-frame row. The stored heat flux is the CONTRACTED
+ * third moment q~_k = <w'_k |w'|^2>; the directional normal third moment is
+ * reconstructed as <(w'.n)^3> = (3/(D+2)) (q~.n), the isotropic-S projection
+ * (EXACT in 1D; the leading-order closure for D>1 -- an anisotropic-S
+ * reconstruction of the full rank-3 tensor would refine the transverse
+ * structure, not this normal projection). sigma_x = c_x/sqrt(3).
+ *
+ * n_sign: orientation of THIS side's outward normal relative to n_hat (+1 for
+ * the side whose outward normal is +n_hat, -1 for the opposite side). The skew
+ * is ODD under normal reflection, so each side's shape must be tilted in its
+ * own outward frame; c_x and the residual's u_out convention are even/handled
+ * separately.
+ *
+ * Guards: cold (c_x<=eps) and near-empty (rho < meff_floor) bases return 0 --
+ * the low-mass shat->0 hygiene (m_eff = CBEMassEffFloor * m_cell analog).
+ * Result clamped to the family's representable-skew bound (keeps the tilt
+ * inversion inside its mathematical acos domain). */
+KOKKOS_INLINE_FUNCTION
+double cbe_face_normal_skew_from_Qrow(const double row[CBE_INTEGRATOR_NMOMENTS],
+                                      const double n_hat[3], double n_sign,
+                                      double c_x, double meff_floor)
+{
+    const double rho = row[0];
+    if(!(rho > MIN_REAL_NUMBER) || rho < meff_floor || !(c_x > MIN_REAL_NUMBER)) return 0.0;
+    double prim[CBE_INTEGRATOR_NMOMENTS];
+    cbe_moments_to_primitives_row(row, prim);
+    double qn = 0.0;
+    for(int k=0; k<NUMDIMS; k++) qn += cbe_basis_q_r(prim, k) * n_hat[k];
+    qn *= n_sign;                                    /* q~ . n_out, this side's frame */
+    const double sigma_x = c_x / 1.7320508075688772;
+    const double shat = (3.0 / ((double)NUMDIMS + 2.0)) * qn
+                      / (sigma_x * sigma_x * sigma_x);
+    const double smax = CBE_SHAT_MAX * (1.0 - 1.0e-9);
+    return (shat < -smax) ? -smax : ((shat > smax) ? smax : shat);
+}
+
+/* Arm-native face-shape parameter for a flux-frame row (top-hat: a via the
+ * cubic inversion; Gaussian: shat itself). One SSOT for both the precompute
+ * (residual/solve) and cbe_flux_tophat_vacuum, so they never disagree. */
+KOKKOS_INLINE_FUNCTION
+double cbe_face_shape_param_from_Qrow(const double row[CBE_INTEGRATOR_NMOMENTS],
+                                      const double n_hat[3], double n_sign,
+                                      double c_x, double meff_floor)
+{
+    const double shat = cbe_face_normal_skew_from_Qrow(row, n_hat, n_sign, c_x, meff_floor);
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+    return shat;
+#else
+    return cbe_tilt_a_from_shat(shat);
+#endif
+}
+#endif /* CBE_INTEGRATOR_HEATFLUX */
+
 /* Guarded face-Q -> (K[m], v_alpha_n[m]) construction for the root-find +
  * theta gate. On rows with Qface[m][0] > eps, this is
  * the standard v = momentum/density projection onto Ahat; on clamped-inactive
  * rows (Qface[m][0]==0 after cbe_clamp_face_Q), it returns K=0, v_n=0 so
- * the residual function and the flux loop both naturally skip the basis. */
+ * the residual function and the flux loop both naturally skip the basis.
+ * shp[m] = arm-native face-shape skew param (0 unless HEATFLUX), oriented by
+ * n_sign = this side's outward-normal sign relative to Ahat (+1 i-side, -1
+ * j-side; skew is odd under normal reflection while K/v_n/c_x conventions are
+ * unchanged). The m_eff floor freezes shp->0 for near-empty bases (m_b <
+ * meff_floor_frac * m_cell, with m_cell = sum_m Qface[m][0] the flux-frame
+ * cell density). */
 KOKKOS_INLINE_FUNCTION
 void cbe_face_K_and_vn_from_Q(
     const double Qface[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
     const double Ahat[3],
     double K[CBE_INTEGRATOR_NBASIS],
     double v_alpha_n[CBE_INTEGRATOR_NBASIS],
-    double c_x[CBE_INTEGRATOR_NBASIS])
+    double c_x[CBE_INTEGRATOR_NBASIS],
+    double shp[CBE_INTEGRATOR_NBASIS],
+    double n_sign,
+    double meff_floor_frac)
 {
     /* Per-basis face state for the vacuum mass-flux residual + flux
      * loop. K = rho (basis density on the face), v_alpha_n = v . Ahat
      * (normal velocity), c_x = sqrt(gamma_e * Ahat.S.Ahat) (normal
      * stress speed, gamma_e = 3). Inactive rows (Qface[m][0] <=
-     * MIN_REAL_NUMBER post cbe_clamp_face_Q) zero all three outputs so
+     * MIN_REAL_NUMBER post cbe_clamp_face_Q) zero all outputs so
      * downstream consumers naturally skip them. c_x is computed via the
      * SSOT helper cbe_face_normal_stress_speed_from_Qrow so the wave-speed
      * definition matches what cbe_flux_tophat_vacuum and the residual use. */
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    double rho_cell = 0.0;
+    for(int m=0; m<CBE_INTEGRATOR_NBASIS; m++)
+        if(Qface[m][0] > MIN_REAL_NUMBER) rho_cell += Qface[m][0];
+    const double meff_floor = meff_floor_frac * rho_cell;
+#else
+    (void)n_sign; (void)meff_floor_frac;
+#endif
     for(int m=0; m<CBE_INTEGRATOR_NBASIS; m++) {
         if(Qface[m][0] > MIN_REAL_NUMBER) {
             double v_basis[3]; cbe_basis_v_load_3(Qface[m], v_basis);
             v_alpha_n[m] = v_basis[0]*Ahat[0] + v_basis[1]*Ahat[1] + v_basis[2]*Ahat[2];
             K[m]         = Qface[m][0];
             c_x[m]       = cbe_face_normal_stress_speed_from_Qrow(Qface[m], Ahat);
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+            shp[m]       = cbe_face_shape_param_from_Qrow(Qface[m], Ahat, n_sign, c_x[m], meff_floor);
+#else
+            shp[m]       = 0.0;
+#endif
         } else {
             v_alpha_n[m] = 0.0;
             K[m]         = 0.0;
             c_x[m]       = 0.0;
+            shp[m]       = 0.0;
         }
     }
 }
@@ -1500,6 +1639,7 @@ KOKKOS_INLINE_FUNCTION
 double cbe_flux_tophat_vacuum(const double moments[CBE_INTEGRATOR_NMOMENTS],
                             const double vface[3],
                             const double Area_outward[3],
+                            double shp,
                             double fluxes[CBE_INTEGRATOR_NMOMENTS])
 {
     const double A_norm_sq = Area_outward[0]*Area_outward[0]
@@ -1545,17 +1685,33 @@ double cbe_flux_tophat_vacuum(const double moments[CBE_INTEGRATOR_NMOMENTS],
 #endif
     const double c_x = cbe_face_normal_stress_speed_from_Qrow(moments, n_hat);
 
+    /* Signal-speed support half-width. Symmetric: CBE_SIGNAL_SIGMA_PREFAC *
+     * sigma_x (top-hat sqrt3*sigma_x = c_x; Gaussian 3*sigma_x). Under HEATFLUX
+     * the top-hat compact support widens with skew: half-width about the mean
+     * = c(1+|a|/3), c = sigma_x/sqrt(var_x(a)); reduces EXACTLY to sqrt3*sigma_x
+     * at a=0. Gaussian arm keeps the chi=3 safety factor (still
+     * covers the Hermite tilt: 2.79 < 3). */
+    double support_hw = CBE_SIGNAL_SIGMA_PREFAC * (c_x * (1.0/1.7320508075688772));
+#if defined(CBE_INTEGRATOR_HEATFLUX) && !defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+    if(shp != 0.0 && c_x > MIN_REAL_NUMBER) {
+        const double a = shp;
+        const double var_x = 1.0/3.0 - a*a/9.0;
+        const double sigma_x = c_x * (1.0/1.7320508075688772);
+        support_hw = sigma_x / sqrt(DMAX(var_x, MIN_REAL_NUMBER)) * (1.0 + fabs(a)/3.0);
+    }
+#endif
+
     /* Mass slot + scheme coefficients via the SSOT helper -- bit-identical to
      * what the v_F root-find residual sums over (it calls the same helper), so
      * basis-summed F_m at v_F == 0 exactly implies cell-summed mass
      * conservation, and the deposited flux can never disagree with the root
      * solve on the scheme (top-hat vs Gaussian, set by CBE_INTEGRATOR_RP_GAUSSIAN).
      * F = 0 vacuum branch returns short-circuit (no stress / momentum work). */
-    const CbeFaceFluxScalars fs = cbe_face_flux_scalars(rho, u_out, c_x);
+    const CbeFaceFluxScalars fs = cbe_face_flux_scalars(rho, u_out, c_x, shp);
     const double F_m_per_area = fs.F_m;
     if(F_m_per_area == 0) {
         for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) fluxes[k] = 0;
-        return (fabs(u_out) + CBE_SIGNAL_SIGMA_PREFAC * (c_x * (1.0/1.7320508075688772))) * A_norm;
+        return (fabs(u_out) + support_hw) * A_norm;
     }
     fluxes[0] = F_m_per_area * A_norm;
 
@@ -1596,7 +1752,31 @@ double cbe_flux_tophat_vacuum(const double moments[CBE_INTEGRATOR_NMOMENTS],
     }
 #endif
 
-    return (fabs(u_out) + CBE_SIGNAL_SIGMA_PREFAC * (c_x * (1.0/1.7320508075688772))) * A_norm;
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    /* Heat-flux (contracted third-moment) row: F_Q. The lab-frame flux of the
+     * raw third moment is Psi3 = m4 + 3 vF m3 + 3 vF^2 m2 + vF^3 m1, built from
+     * the same one-sided face moments as F_m/pstress/gomega (m4 supplies the
+     * shape's kurtosis closure of the moment hierarchy). EXACT in 1D (single Q
+     * slot). For NUMDIMS>1 the contracted-Q vector flux is deposited as the
+     * normal projection Psi3 * n_hat_k, consistent with the isotropic-S skew
+     * reconstruction used to build shp (transverse third-moment advection needs
+     * the anisotropic rank-3 reconstruction and is not carried at this order).
+     * Psi3 is NONZERO even for a symmetric shape (shp=0): free streaming of a
+     * symmetric DF generates heat flux downstream. Within this call m/p/T rows
+     * are untouched by F_Q; over multiple steps the evolved q feeds back into
+     * them through the skew corrections above -- that feedback IS the 13-moment
+     * physics, so evolved-q runs are NOT expected to track the second-moment
+     * scheme except while q stays zero. */
+    {
+        double mq[5];
+        cbe_shape_onesided_moments(rho, u_out, c_x, shp, mq);
+        const double Psi3 = mq[4] + 3.0*vF_n*mq[3] + 3.0*vF_n*vF_n*mq[2]
+                          + vF_n*vF_n*vF_n*mq[1];
+        for(int k=0; k<NUMDIMS; k++) cbe_basis_q_w(fluxes, k, Psi3 * A_norm * n_hat[k]);
+    }
+#endif
+
+    return (fabs(u_out) + support_hw) * A_norm;
 }
 
 
@@ -2036,6 +2216,88 @@ static void cbe_repair_cell_conservative_basis_states(
 }
 
 
+/* Per-step q-clamp telemetry (accumulated over a cell's bases, then per rank).
+ * Defined unconditionally so the drift-kick signature need not be #ifdef-built;
+ * only populated under HEATFLUX. n_clamped counts ONLY genuine skew-bound
+ * rescales (the load-bearing metric); n_frozen counts the routine low-mass-wing
+ * freezes separately so they do not dominate the pass/fail signal. */
+struct CbeQClampStats { long long n_clamped; long long n_frozen; double mass_clamped; double max_shat; double dQ_abs; };
+
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+/* Heat-flux realizability clamp on the CELL state (relative-frame storage),
+ * run right after the conservative m/p/T repair so it operates on a realizable
+ * (rho, p, S). The evolved heat flux has no realizability guarantee of its own:
+ * a compressing flow (sigma falling) drives the dimensionless skew shat =
+ * |q~|/sigma_eff^3 outside the shape family's representable bound, which the
+ * flux can only paper over by clamping its OWN shape while the stored state
+ * drifts off the closure manifold. This restores the stored state to the
+ * manifold, holding (m, p, T) EXACTLY (only the Q slots are rewritten, via the
+ * inverse q~->Q map), so mass/momentum/second-moment conservation is untouched;
+ * Q is not invariant under the clamp, so every change is ledgered.
+ *
+ * skew scale MATCHES the flux path's dimensionless-skew + (3/(D+2)) isotropic
+ * convention, but this is the GLOBAL VECTOR skew shat = (3/(D+2)) |q~| /
+ * sigma_eff^3 (worst-direction bound), NOT the flux's per-face NORMAL projection
+ * (3/(D+2)) (q~.n)/sigma_n^3. The vector-magnitude bound is conservative (>=
+ * every normal projection), so a clamped state is representable along ANY face
+ * normal; in 1D the two coincide exactly. sigma_eff^3 = (trS/D)^{3/2} (robust
+ * trace scale; per-axis S_kk^{3/2} is fragile near cold axes). m_eff low-mass
+ * floor FIRST: bases below meff_floor_frac * m_cell are frozen to symmetric
+ * (q~ = 0) -- their q is noise and must not dominate telemetry or repair. Above
+ * the floor, q~ is rescaled into shat_bound = CBE_SHAT_MAX*(1-margin). */
+KOKKOS_INLINE_FUNCTION
+void cbe_clamp_cell_heatflux_realizable(
+    double (&moments)[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
+    double meff_floor_frac,
+    CbeQClampStats *stats)
+{
+    double m_cell = 0.0;
+    for(int b = 0; b < CBE_INTEGRATOR_NBASIS; b++)
+        if(moments[b][0] > 0) m_cell += moments[b][0];
+    const double m_floor = meff_floor_frac * m_cell;
+    const double shat_bound = CBE_SHAT_MAX * (1.0 - 1.0e-6);
+    const double iso = 3.0 / ((double)NUMDIMS + 2.0);
+
+    for(int b = 0; b < CBE_INTEGRATOR_NBASIS; b++) {
+        const double m = moments[b][0];
+        if(!(m > MIN_REAL_NUMBER)) continue;
+        double prim[CBE_INTEGRATOR_NMOMENTS];
+        cbe_moments_to_primitives_row(moments[b], prim);       /* rho, v, S, q~ */
+        double v[3] = {0,0,0}, q_tilde[3] = {0,0,0};
+        for(int k = 0; k < NUMDIMS; k++) { v[k] = cbe_basis_p_r(prim, k); q_tilde[k] = cbe_basis_q_r(prim, k); }
+        double S[3][3]; cbe_basis_T_load_active(prim, S);
+        double trS = 0.0, v2 = 0.0, q2 = 0.0;
+        for(int a = 0; a < NUMDIMS; a++) { trS += S[a][a]; v2 += v[a]*v[a]; q2 += q_tilde[a]*q_tilde[a]; }
+        const double qmag = sqrt(q2);
+        const double sig3 = pow(DMAX(trS / (double)NUMDIMS, 0.0), 1.5);
+        const double shat = (sig3 > MIN_REAL_NUMBER) ? iso * qmag / sig3 : (qmag > 0 ? 1.0e30 : 0.0);
+        if(stats && shat > stats->max_shat) stats->max_shat = shat;
+
+        double scale = 1.0;
+        bool is_freeze = false;
+        if(m < m_floor)            { scale = 0.0; is_freeze = true; }   /* low-mass wing -> symmetric */
+        else if(shat > shat_bound) scale = shat_bound / shat;           /* rescale into representable range */
+        if(scale >= 1.0) continue;                                      /* in range: nothing to do */
+
+        /* Rewrite ONLY the Q slots (m/p/T untouched -> exact) via the inverse
+         * q~ -> Q map: Q_k = m ( q~_k + 2 S_kj v_j + v_k (trS + |v|^2) ). */
+        double dQ = 0.0;
+        for(int k = 0; k < NUMDIMS; k++) {
+            double Sv = 0.0;
+            for(int j = 0; j < NUMDIMS; j++) Sv += S[k][j] * v[j];
+            const double Qnew = m * (scale * q_tilde[k] + 2.0 * Sv + v[k] * (trS + v2));
+            dQ += fabs(Qnew - moments[b][cbe_q_idx(k)]);
+            cbe_basis_q_w(moments[b], k, Qnew);
+        }
+        if(stats) {
+            if(is_freeze) stats->n_frozen  += 1;
+            else        { stats->n_clamped += 1; stats->mass_clamped += m; stats->dQ_abs += dQ; }
+        }
+    }
+}
+#endif /* CBE_INTEGRATOR_HEATFLUX */
+
+
 /* Donor-trial helper for the aggregate outflow-budget limiter.
  * Tests whether ALL candidate donors stay row-local realizable when fraction
  * f of the excess is redistributed from basis a. A file-scope
@@ -2350,9 +2612,12 @@ static void cbe_apply_moment_rate_framecorrect(
  * diagnostic bookkeeping. dP is identically 0 from this kernel. */
 KOKKOS_INLINE_FUNCTION
 static void do_cbe_drift_kick_kernel(struct particle_data& pi, double dt,
-                                     double *dT_out)
+                                     double *dT_out,
+                                     double meff_floor_frac, CbeQClampStats *qc_out)
 {
     /* Finite absolute-update round-trip.
+     * (meff_floor_frac + qc_out feed the HEATFLUX q-realizability clamp; both
+     * are inert / ignored when HEATFLUX is off.)
      *
      * Per particle, per step:
      *   1. Read RELATIVE storage in current pi.Vel frame (V_old).
@@ -2447,6 +2712,13 @@ static void do_cbe_drift_kick_kernel(struct particle_data& pi, double dt,
      * SSOT helper defined above. Operates on the now-frame-consistent
      * relative storage. */
     cbe_repair_cell_conservative_basis_states(pi, dT_out);
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    /* Heat-flux realizability clamp AFTER the m/p/T repair (operates on a
+     * realizable rho,p,S; holds m/p/T exact, rewrites only Q). */
+    cbe_clamp_cell_heatflux_realizable(pi.CBE_basis_moments, meff_floor_frac, qc_out);
+#else
+    (void)meff_floor_frac; (void)qc_out;
+#endif
 
     /* Predictor reset: after the conserved kick, snap the predicted state to
      * the new conserved state; subsequent drifts advance pred from here and
@@ -2476,7 +2748,8 @@ static void do_cbe_drift_kick_kernel(struct particle_data& pi, double dt,
  * machinery as the gas VelPred prediction (predict.cc). */
 KOKKOS_INLINE_FUNCTION
 static void do_cbe_predict_drift_kernel(struct particle_data& pi, double dt_drift,
-                                        double dt_gravkick, double dt_gravkick_pm)
+                                        double dt_gravkick, double dt_gravkick_pm,
+                                        double meff_floor_frac)
 {
     if(!(pi.Mass > 0)) return;
 
@@ -2505,6 +2778,14 @@ static void do_cbe_predict_drift_kernel(struct particle_data& pi, double dt_drif
     double dT_pred = 0.0;
     cbe_repair_basis_states_core(pi.CBE_basis_moments_pred, &dT_pred);
     (void)dT_pred;
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    /* Keep the predicted state on the closure manifold too (the flux reads it);
+     * telemetry discarded here, matching the predicted-repair convention. */
+    CbeQClampStats qc_pred = {0, 0, 0.0, 0.0, 0.0};
+    cbe_clamp_cell_heatflux_realizable(pi.CBE_basis_moments_pred, meff_floor_frac, &qc_pred);
+#else
+    (void)meff_floor_frac;
+#endif
 }
 
 /* GPU-callable per-particle post-gravity finalization for the CBE integrator.

@@ -258,8 +258,18 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
     double v_alpha_n_i[CBE_INTEGRATOR_NBASIS], v_alpha_n_j[CBE_INTEGRATOR_NBASIS];
     double K_i[CBE_INTEGRATOR_NBASIS],         K_j[CBE_INTEGRATOR_NBASIS];
     double c_x_i[CBE_INTEGRATOR_NBASIS],       c_x_j[CBE_INTEGRATOR_NBASIS];
-    cbe_face_K_and_vn_from_Q(Qface_i, A_hat, K_i, v_alpha_n_i, c_x_i);
-    cbe_face_K_and_vn_from_Q(Qface_j, A_hat, K_j, v_alpha_n_j, c_x_j);
+    /* shp = arm-native face-shape skew param (0 unless HEATFLUX), oriented per
+     * side: the i-side outward normal is +A_hat, the j-side is -A_hat, and the
+     * shape skew is odd under normal reflection (n_sign = +1 / -1 below). meff
+     * floor fraction = CBEMassEffFloor (freezes skew for near-empty bases). */
+    double shp_i[CBE_INTEGRATOR_NBASIS],       shp_j[CBE_INTEGRATOR_NBASIS];
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+    const double cbe_meff_frac = All.CBEMassEffFloor;
+#else
+    const double cbe_meff_frac = 0.0;
+#endif
+    cbe_face_K_and_vn_from_Q(Qface_i, A_hat, K_i, v_alpha_n_i, c_x_i, shp_i, +1.0, cbe_meff_frac);
+    cbe_face_K_and_vn_from_Q(Qface_j, A_hat, K_j, v_alpha_n_j, c_x_j, shp_j, -1.0, cbe_meff_frac);
 
     /* Dispersion-based bracket pad. Uses trace(raw R)/m via
      * (Qface[m][4]+[5]+[6])/Qface[m][0] -- this is trace(raw R), NOT
@@ -362,7 +372,7 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
      * i.e. the paper's analytic strict-an form). */
     int bracket_ok = 0;
     double v_F_normal = cbe_face_solve_v_F_normal(
-        v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j,
+        v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j,
         v_F_lo, v_F_hi, vbulk_dot_Ahat, &bracket_ok);
 
     /* Face velocity for the flux call: pure normal component along the
@@ -520,7 +530,7 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
         const int i_m = matching_basis_i_for_basis_in_j[m];
         if(K_i[m] > 0) {
             double flux[CBE_INTEGRATOR_NMOMENTS] = {0};
-            double flux_vsig_i = cbe_flux_tophat_vacuum(Qface_i[m], vface, Area_i_out, flux);
+            double flux_vsig_i = cbe_flux_tophat_vacuum(Qface_i[m], vface, Area_i_out, shp_i[m], flux);
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) {
 #ifdef CBE_INTEGRATOR_COLLISIONS
                 out.CBE_basis_moments_dt[m][k] -= w_c * flux[k];
@@ -548,7 +558,7 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
         }
         if(K_j[m] > 0) {
             double flux[CBE_INTEGRATOR_NMOMENTS] = {0};
-            double flux_vsig_j = cbe_flux_tophat_vacuum(Qface_j[m], vface, Area_j_out, flux);
+            double flux_vsig_j = cbe_flux_tophat_vacuum(Qface_j[m], vface, Area_j_out, shp_j[m], flux);
             for(int k=0; k<CBE_INTEGRATOR_NMOMENTS; k++) {
 #ifdef CBE_INTEGRATOR_COLLISIONS
                 out.CBE_basis_moments_dt[i_m][k] += w_c * flux[k];
@@ -585,7 +595,7 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
      * converted to dM/dt units by multiplying by Face_Area_Norm. */
     {
         double R_final = cbe_face_mass_residual_per_unit_area(
-            v_F_normal, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j);
+            v_F_normal, v_alpha_n_i, v_alpha_n_j, K_i, K_j, c_x_i, c_x_j, shp_i, shp_j);
         double abs_R_full = fabs(R_final) * Face_Area_Norm;
         if(abs_R_full > out.cbe_face_residual_max) out.cbe_face_residual_max = abs_R_full;
         out.cbe_face_residual_sum += abs_R_full;

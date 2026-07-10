@@ -521,5 +521,146 @@ void cbe_absolute_to_relative_row(
 #endif
 }
 
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+/* ==========================================================================
+ * 13-moment (evolved heat-flux) face-shape algebra: the skew-carrying face
+ * shape family per flux arm, its representable-skew bound, the exact shape-
+ * parameter inversion, and the one-sided moments m_0..m_4 that the flux
+ * scheme consumes (skew corrections to F_m/pstress/gomega + the F_Q row in
+ * cbe_integrator_functions.h). Pure scalar math -- unit-tested standalone in
+ * test/cbe_frame_transform alongside the frame transforms.
+ * ========================================================================== */
+
+/* Representable dimensionless skew bound of each face-shape family: the
+ * top-hat linear tilt loses positivity at |a|=1 (|shat| = 2*sqrt(2)/5); the
+ * Gaussian-Hermite tilt (never strictly positive) is trusted to the
+ * hyperbolicity edge of the 4-moment system. Used ONLY to keep the tilt
+ * inversion's acos argument inside its mathematical domain; realizability
+ * enforcement on the evolved q itself happens with the cell-state repair,
+ * where it is ledgered, not silently at the flux. */
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+static const double CBE_SHAT_MAX = 0.9;                 /* Hermite hyperbolicity edge */
+#else
+static const double CBE_SHAT_MAX = 0.565685424949238;  /* linear tilt |a|<=1 bound */
+#endif
+
+/* top-hat linear-tilt inversion a(shat): shat(a) = 2a(5a^2-9)/(5(3-a^2)^{3/2})
+ * is algebraic; squaring gives a cubic in y=a^2 with three real roots on the
+ * physical range, solved in closed form (trigonometric Cardano). The physical
+ * branch is the SMALLEST nonneg root in [0,1]; a = -sign(shat)*sqrt(y). Exact
+ * (roundtrip 3e-12 over the full range incl. endpoints; a(0)=0 exactly). A
+ * polynomial or Newton approximation is NOT a substitute: dshat/da -> 0 at
+ * |a|=1 makes a(shat) near-singular at the bound and such fits stall at ~1e-3.
+ * Device-safe (acos/cos/sqrt). Callers pass shat already clamped to
+ * |shat| <= CBE_SHAT_MAX*(1-eps) so y stays in [0,1). */
+KOKKOS_INLINE_FUNCTION
+double cbe_tilt_a_from_shat(double shat)
+{
+    if(shat == 0.0) return 0.0;
+    const double s2 = shat * shat;
+    const double A = 100.0 + 25.0 * s2;
+    const double B = -(360.0 + 225.0 * s2);
+    const double C = 324.0 + 675.0 * s2;
+    const double D = -675.0 * s2;
+    const double b = B / A, c = C / A, d = D / A;
+    const double p = c - b * b / 3.0;
+    const double q = 2.0 * b * b * b / 27.0 - b * c / 3.0 + d;
+    const double negp3 = -p / 3.0;
+    const double m = 2.0 * sqrt((negp3 > MIN_REAL_NUMBER) ? negp3 : MIN_REAL_NUMBER);
+    double arg = 3.0 * q / (p * m);
+    arg = (arg < -1.0) ? -1.0 : ((arg > 1.0) ? 1.0 : arg);
+    const double theta = acos(arg) / 3.0;
+    /* smallest real root in [0,1] over the three trig roots */
+    double y = 1.0;
+    for(int k = 0; k < 3; k++) {
+        const double yk = m * cos(theta - 2.0 * 3.14159265358979323846 * k / 3.0) - b / 3.0;
+        if(yk > -1.0e-12 && yk < y) y = yk;
+    }
+    y = (y < 0.0) ? 0.0 : ((y > 1.0) ? 1.0 : y);
+    return (shat > 0.0) ? -sqrt(y) : sqrt(y);
+}
+
+/* One-sided face-frame moments m_k = int_{w'>0} w'^k g(w') dw', k=0..4, of the
+ * skew face shape g centered at u_out with normal-stress speed c_x (= sqrt(3)
+ * sigma_x). shp is the ARM-NATIVE skew dof:
+ *   top-hat : shp = a in [-1,1]      linear tilt (rho/2c)(1+a x), x=(w'-w0')/c
+ *   Gaussian: shp = shat             Gaussian * (1 + (shat/6) He3)
+ * At shp=0 both reduce to the symmetric one-sided moments (so the skew deltas
+ * in cbe_face_flux_scalars vanish analytically at q=0). No branching on the
+ * support edges is needed -- the compact family's lo-clip and the Gaussian's
+ * Q_n tail integrals cover the F0 / warm / vacuum cases continuously. */
+KOKKOS_INLINE_FUNCTION
+void cbe_shape_onesided_moments(double rho, double u_out, double c_x, double shp,
+                                double m_out[5])
+{
+    /* Cold / zero-stress limit: the DF is a delta function at u_out, so the
+     * one-sided moments are m_k = rho * u_out^k for outflow, 0 otherwise
+     * (matches the F0 free-stream branch of the symmetric scalars). Guards the
+     * divisions by sigma_x / c below. */
+    if(!(c_x > MIN_REAL_NUMBER)) {
+        double upow = (u_out > 0.0) ? rho : 0.0;
+        for(int k = 0; k < 5; k++) { m_out[k] = upow; upow *= u_out; }
+        return;
+    }
+    const double sigma_x = c_x / 1.7320508075688772;
+    static constexpr double Cbin[5][5] = {{1,0,0,0,0},{1,1,0,0,0},{1,2,1,0,0},
+                                          {1,3,3,1,0},{1,4,6,4,1}};
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+    /* Hermite-3 tilt: R_j = Q_j + (shat/6)(Q_{j+3} - 3 Q_{j+1}); Q_n(t) =
+     * int_t^inf x^n phi dx, t = -u_out/sigma_x (face at w'=0). |t| is capped
+     * at 40: beyond that the tail is < 1e-340 (phi underflows to exactly 0 and
+     * the recursion returns the correct all-out / all-in limits), while an
+     * uncapped t from a near-cold sigma_x can overflow t^{n-1} into inf*0=NaN. */
+    double t = -u_out / sigma_x;
+    t = (t > 40.0) ? 40.0 : ((t < -40.0) ? -40.0 : t);
+    double Q[8];
+    const double phi_t = exp(-0.5 * t * t) / 2.5066282746310002;   /* /sqrt(2pi) */
+    Q[0] = 0.5 * erfc(t / 1.4142135623730951);
+    Q[1] = phi_t;
+    {
+        double tpow = t;                                /* t^{n-1}, iterated */
+        for(int n = 2; n < 8; n++) { Q[n] = tpow * phi_t + (n - 1) * Q[n - 2]; tpow *= t; }
+    }
+    double R[5];
+    for(int j = 0; j < 5; j++) R[j] = Q[j] + (shp / 6.0) * (Q[j + 3] - 3.0 * Q[j + 1]);
+    double sigpow[5]; sigpow[0] = 1.0;
+    for(int j = 1; j < 5; j++) sigpow[j] = sigpow[j - 1] * sigma_x;
+    for(int k = 0; k < 5; k++) {
+        double acc = 0.0, upow = 1.0;   /* u_out^{k-j} built downward */
+        for(int j = k; j >= 0; j--) {
+            acc += Cbin[k][j] * upow * sigpow[j] * R[j];
+            upow *= u_out;
+        }
+        m_out[k] = rho * acc;
+    }
+#else
+    /* Linear tilt: g dx = (1/2)(1 + a x) dx on x in [-1,1], w' = w0' + c x, with
+     * c = sigma_x/sqrt(var_x), w0' = u_out - c a/3 (preserves mean = u_out).
+     * m_k = rho sum_j C(k,j) w0'^{k-j} c^j (I_j/2 + a I_{j+1}/2), lo=clip(-w0'/c). */
+    const double a = shp;
+    const double var_x = 1.0 / 3.0 - a * a / 9.0;
+    const double var_pos = (var_x > MIN_REAL_NUMBER) ? var_x : MIN_REAL_NUMBER;
+    const double c = sigma_x / sqrt(var_pos);
+    const double w0 = u_out - c * a / 3.0;
+    double lo = -w0 / c;
+    lo = (lo < -1.0) ? -1.0 : ((lo > 1.0) ? 1.0 : lo);
+    double lop[7]; lop[0] = 1.0;                     /* lo^p up to p=6 */
+    for(int p = 1; p < 7; p++) lop[p] = lop[p - 1] * lo;
+    double Ix[6];                                    /* int_lo^1 x^m dx, m=0..5 */
+    for(int mm = 0; mm < 6; mm++) Ix[mm] = (1.0 - lop[mm + 1]) / (mm + 1);
+    double cpow[5]; cpow[0] = 1.0;
+    for(int j = 1; j < 5; j++) cpow[j] = cpow[j - 1] * c;
+    for(int k = 0; k < 5; k++) {
+        double acc = 0.0, w0pow = 1.0;   /* w0^{k-j} built downward */
+        for(int j = k; j >= 0; j--) {
+            acc += Cbin[k][j] * w0pow * cpow[j] * (0.5 * Ix[j] + 0.5 * a * Ix[j + 1]);
+            w0pow *= w0;
+        }
+        m_out[k] = rho * acc;
+    }
+#endif
+}
+#endif  /* CBE_INTEGRATOR_HEATFLUX */
+
 #endif  /* CBE_INTEGRATOR */
 #endif  /* CBE_MOMENT_ALGEBRA_H */
