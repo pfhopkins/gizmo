@@ -15,10 +15,10 @@
 #include <algorithm>
 #include <hdf5.h>
 
-#define STELLA_TABLES_REF "ff949f447eb30298a53970736e61248b5527a324" /* stella-tables commit; keep in step with scripts/get_stella_tables.sh */
+#define STELLA_TABLES_REF "9a6847e941ad20f2fce31bc3eed37f4dcb6fc762" /* stella-tables commit; keep in step with scripts/get_stella_tables.sh */
 
 static const char *const StellaTablesExpected[][2] = { /* basename, content hash */
-    {"stellar_tables_unified.hdf5",  "f3bc1b0db57cee58b5ca530a6e99c0eac4d2bbf49d91e223099cb2858b786677"},
+    {"stellar_tables_unified.hdf5",  "9e09a203c4d23235a5b80c3a10719160c1c021e853575a99956ace59459d9dce"},
     {"stellar_wind_cumulative.hdf5", "1fff3f620561bc2d5c7be9b08119aa0fcb95319304d65f89dd7a467eda1253eb"},
     {"energy-table-x.txt",           "e1b03445ee95b020e611f73d3d84ca395378c607517e3367ceb18d95a712b96d"},
     {"eh2-table.txt",                "d423c682d6e9036edc9100e9e2ee990084ee191d500289dc485ce0a486f4450b"},
