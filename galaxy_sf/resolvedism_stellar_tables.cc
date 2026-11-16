@@ -327,6 +327,10 @@ void resolvedism_load_stellar_tables(void)
             hid_t wf = H5Fopen(wind_path, H5F_ACC_RDONLY, H5P_DEFAULT);
             if(wf < 0) { printf("ERROR: cannot open '%s'\n", wind_path); endrun(1); }
             read_hdf5_dataset_as_float(wf, "elem_ej_wind_cumulative", StellarTbl.elem_ej_wind_cumulative, n3d * STBL_NELEM);
+            if(H5Lexists(wf, "elem_ej_wind_total", H5P_DEFAULT) <= 0) {   /* tables before the late-wind release */
+                printf("ERROR: '%s' has no elem_ej_wind_total: stella-tables older than this reader\n", wind_path); endrun(1);
+            }
+            read_hdf5_dataset_double(wf, "elem_ej_wind_total", StellarTbl.elem_ej_wind_total, (size_t)STBL_NZ * STBL_NM * STBL_NELEM);
             H5Fclose(wf);
             printf("RESOLVEDISM TABLES: loaded elem_ej_wind_cumulative from %s\n", wind_path);
         }
@@ -339,11 +343,11 @@ void resolvedism_load_stellar_tables(void)
         read_hdf5_dataset_double(file, "elem_ej_AGB_mass", StellarTbl.elem_ej_AGB_mass, (size_t)STBL_NZ * STBL_NM * STBL_NELEM);
         read_hdf5_dataset_double(file, "X_init",           StellarTbl.X_init,           (size_t)STBL_NZ * STBL_NELEM);
 
-        /* Type Ia yields [NELEM] */
+        /* Type Ia yields per Z [NZ * NELEM] (a single [NELEM] vector is an older table: refused by the extent check) */
 #ifdef GALSF_RESOLVEDISM_TYPE_IA
-        read_hdf5_dataset_double(file, "type_ia_yields", StellarTbl.type_ia_yields, STBL_NELEM);
+        read_hdf5_dataset_double(file, "type_ia_yields", StellarTbl.type_ia_yields, (size_t)STBL_NZ * STBL_NELEM);
 #else
-        memset(StellarTbl.type_ia_yields, 0, STBL_NELEM * sizeof(double));
+        memset(StellarTbl.type_ia_yields, 0, sizeof(StellarTbl.type_ia_yields));
 #endif
 
         H5Fclose(file);
@@ -415,7 +419,8 @@ void resolvedism_load_stellar_tables(void)
     MPI_Bcast(StellarTbl.elem_ej_SN_mass,   STBL_NZ * STBL_NM * STBL_NELEM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.elem_ej_AGB_mass,  STBL_NZ * STBL_NM * STBL_NELEM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.X_init,            STBL_NZ * STBL_NELEM,           MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.type_ia_yields,    STBL_NELEM,                     MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(StellarTbl.type_ia_yields,    STBL_NZ * STBL_NELEM,           MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(StellarTbl.elem_ej_wind_total, STBL_NZ * STBL_NM * STBL_NELEM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
     /* Compute grid spacing for O(1) index lookup */
     StellarTbl.log_Z_min = StellarTbl.log_Z[0];
@@ -1158,17 +1163,19 @@ double stellar_surface_abundance(double logM, double logZ, double log_age, int e
 
 /* --- Yields --- */
 
-double stellar_type_ia_yield(int elem)
+double stellar_type_ia_yield(int elem, double logZ)
 {
     if(elem < 0 || elem >= STBL_NELEM) return 0;
-    return StellarTbl.type_ia_yields[elem];
+    int iz; double fz;
+    stbl_idx_Z(logZ, &iz, &fz);
+    return StellarTbl.type_ia_yields[iz * STBL_NELEM + elem] * (1 - fz) + StellarTbl.type_ia_yields[(iz + 1) * STBL_NELEM + elem] * fz;
 }
 
-/* Sum of tabulated Ia yields [Msun]; yields are rescaled by M_WD / this so they sum to the ejecta mass. */
-double stellar_type_ia_yield_total(void)
+/* Sum of tabulated Ia yields [Msun] at logZ; yields are rescaled by M_WD / this so they sum to the ejecta mass. */
+double stellar_type_ia_yield_total(double logZ)
 {
     double s = 0; int k;
-    for(k = 0; k < STBL_NELEM; k++) s += StellarTbl.type_ia_yields[k];
+    for(k = 0; k < STBL_NELEM; k++) s += stellar_type_ia_yield(k, logZ);
     return s;
 }
 
@@ -1262,7 +1269,7 @@ double stellar_elem_ej_wind_cumulative(double logM, double logZ, double log_age,
     for(int c = 0; c < 4; c++)
         corners[c] = resolvedism_cum_wind_star(&StellarTbl.elem_ej_wind_cumulative[IDX4(iz_c[c], im_c[c], 0, elem)], STBL_NELEM,
                                                StellarTbl.log_age, STBL_NAGE, StellarTbl.lifetime_yr[IDX2(iz_c[c], im_c[c])],
-                                               0.0, log_age);
+                                               StellarTbl.elem_ej_wind_total[IDX2(iz_c[c], im_c[c]) * STBL_NELEM + elem], log_age);
     double c0 = corners[0]*(1-fm) + corners[1]*fm;
     double c1 = corners[2]*(1-fm) + corners[3]*fm;
     return c0*(1-fz) + c1*fz;
