@@ -9,6 +9,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "resolvedism_stellar_tables.h"
+#include "resolvedism_wind_lookup.h"
 
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
 
@@ -1039,7 +1040,14 @@ double stellar_M_current(double logM, double logZ, double log_age)
 
 double stellar_v_wind(double logM, double logZ, double log_age)
 {
-    return interp3d(StellarTbl.v_wind, logM, logZ, log_age);
+    int iz, im; double fz, fm;
+    stbl_idx_Z(logZ, &iz, &fz);
+    stbl_idx_M(logM, &im, &fm);
+    double c[2][2];
+    for(int a = 0; a < 2; a++) for(int b = 0; b < 2; b++)
+        c[a][b] = resolvedism_v_wind_star(&StellarTbl.v_wind[IDX3(iz + a, im + b, 0)], 1, StellarTbl.log_age, STBL_NAGE,
+                                          StellarTbl.lifetime_yr[IDX2(iz + a, im + b)], log_age);
+    return (c[0][0]*(1-fm) + c[0][1]*fm)*(1-fz) + (c[1][0]*(1-fm) + c[1][1]*fm)*fz;
 }
 
 double stellar_log_Q_ion(double logM, double logZ, double log_age)
@@ -1251,15 +1259,10 @@ double stellar_elem_ej_wind_cumulative(double logM, double logZ, double log_age,
     double corners[4];
     int iz_c[4] = {iz, iz, iz+1, iz+1};
     int im_c[4] = {im, im+1, im, im+1};
-    for(int c = 0; c < 4; c++) {
-        double lt = StellarTbl.lifetime_yr[IDX2(iz_c[c], im_c[c])];
-        double log_age_c = (lt > 0 && pow(10.0, log_age) > lt) ? log10(lt) : log_age;
-        int ia_c; double fa_c;
-        stbl_idx_age(log_age_c, &ia_c, &fa_c);
-        double v0 = StellarTbl.elem_ej_wind_cumulative[IDX4(iz_c[c], im_c[c], ia_c,   elem)];
-        double v1 = StellarTbl.elem_ej_wind_cumulative[IDX4(iz_c[c], im_c[c], ia_c+1, elem)];
-        corners[c] = v0*(1-fa_c) + v1*fa_c;
-    }
+    for(int c = 0; c < 4; c++)
+        corners[c] = resolvedism_cum_wind_star(&StellarTbl.elem_ej_wind_cumulative[IDX4(iz_c[c], im_c[c], 0, elem)], STBL_NELEM,
+                                               StellarTbl.log_age, STBL_NAGE, StellarTbl.lifetime_yr[IDX2(iz_c[c], im_c[c])],
+                                               0.0, log_age);
     double c0 = corners[0]*(1-fm) + corners[1]*fm;
     double c1 = corners[2]*(1-fm) + corners[3]*fm;
     return c0*(1-fz) + c1*fz;
