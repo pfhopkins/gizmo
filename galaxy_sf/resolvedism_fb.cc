@@ -1161,16 +1161,17 @@ void resolvedism_inject_fb_energy(void)
             /* Use pre-walk snapshot — P[i].Mass has already been drained by thermal walk */
             double M_WD = (P[i].M_at_SN_trigger > 0) ? (double)P[i].M_at_SN_trigger
                                                      : P[i].Mass * UNIT_MASS_IN_SOLAR;
-            double yield_rescale = M_WD / stellar_type_ia_yield_total();
+            double logZ_ia = log10(DMAX(P[i].BirthMetallicity, 1e-10));   /* as get_star_info */
+            double yield_rescale = M_WD / stellar_type_ia_yield_total(logZ_ia);
             n_events[4] += 1;
             M_injected[4] += M_WD;     /* actual injected mass (= WD mass) */
             M_removed[4] += M_WD;      /* particle mass removed */
             E_injected[4] += IA_ENERGY_ERG;
             double Z_ia = 0;
-            for(int kk = ELEM_C; kk < STBL_NELEM; kk++) Z_ia += stellar_type_ia_yield(kk) * yield_rescale;
+            for(int kk = ELEM_C; kk < STBL_NELEM; kk++) Z_ia += stellar_type_ia_yield(kk, logZ_ia) * yield_rescale;
             Z_injected[4] += Z_ia;
-            {double yia[6] = {M_WD, Z_ia, stellar_type_ia_yield(ELEM_C) * yield_rescale, stellar_type_ia_yield(ELEM_O) * yield_rescale,
-                              stellar_type_ia_yield(ELEM_Si) * yield_rescale, stellar_type_ia_yield(ELEM_Fe) * yield_rescale};
+            {double yia[6] = {M_WD, Z_ia, stellar_type_ia_yield(ELEM_C, logZ_ia) * yield_rescale, stellar_type_ia_yield(ELEM_O, logZ_ia) * yield_rescale,
+                              stellar_type_ia_yield(ELEM_Si, logZ_ia) * yield_rescale, stellar_type_ia_yield(ELEM_Fe, logZ_ia) * yield_rescale};
              fb_death_row_push(i, 0, 7, FB_LOG_EXPLODED, IA_ENERGY_ERG, yia, resolvedism_star_age_yr(i), 0.0);}
             printf("RESOLVEDISM TYPE_IA: Task=%d ID=%llu M_WD=%.3f E=%.2e[erg]\n",
                 ThisTask, (unsigned long long)P[i].ID, M_WD, IA_ENERGY_ERG);
