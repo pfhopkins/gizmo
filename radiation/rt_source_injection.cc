@@ -33,6 +33,9 @@
 static struct INPUT_STRUCT_NAME
 {
     Vec3<MyDouble> Pos; MyFloat KernelRadius, KernelSum_Around_RT_Source, Luminosity[N_RT_FREQ_BINS]; Vec3<MyFloat> Vel;
+#ifdef RT_REINJECT_ACCRETED_PHOTONS
+    MyFloat Reinjected_Energy; /* the part of the last band's Luminosity that is returned accreted radiation, not emission */
+#endif
     int NodeList[NODELISTLENGTH];
 #if defined(RT_REPROCESS_INJECTED_PHOTONS) && defined(RT_CHEM_PHOTOION)
     MyDouble Dt;
@@ -64,7 +67,7 @@ void INPUTFUNCTION_NAME(struct INPUT_STRUCT_NAME *in, int i, int loop_iteration)
 #endif
     for(k=0; k<N_RT_FREQ_BINS; k++) {if(P[i].Type==0 || active_check==0) {in->Luminosity[k]=0;} else {in->Luminosity[k] = lum[k] * dt;}}
 #ifdef RT_REINJECT_ACCRETED_PHOTONS // if this is enabled, we track how many photons the sink has accreted from gas cells and reinject them here
-    if(P[i].Type==5 && active_check) {in->Luminosity[N_RT_FREQ_BINS-1] += P[i].Sink_accreted_photon_energy;} // do NOT reset here: this function is called twice per exported source (once for local eval, once for export packing), so resetting on the first call would give remote tasks zero reinjection energy; reset happens in a post-loop instead
+    in->Reinjected_Energy = 0; if(P[i].Type==5 && active_check) {in->Luminosity[N_RT_FREQ_BINS-1] += P[i].Sink_accreted_photon_energy; in->Reinjected_Energy = P[i].Sink_accreted_photon_energy;} // do NOT reset here: this function is called twice per exported source (once for local eval, once for export packing), so resetting on the first call would give remote tasks zero reinjection energy; reset happens in a post-loop instead
 #endif
 #if defined(RT_REPROCESS_INJECTED_PHOTONS) && defined(RT_CHEM_PHOTOION)
     in->Dt = dt;
@@ -215,7 +218,11 @@ int rt_sourceinjection_evaluate(int target, int mode, int *exportflag, int *expo
                     double slabfac_x = x_abs * slab_averaging_function(x_abs); // 1-exp(-x)
                     if(isnan(slabfac_x)||(slabfac_x<=0)) {slabfac_x=0;} else if(slabfac_x>1) {slabfac_x=1;}
 #if !defined(RT_DISABLE_RAD_PRESSURE) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
-                    double dv = -slabfac_x * dE / (C_LIGHT_CODE_REDUCED * P[j].Mass); // total absorbed momentum (needs multiplication by dp[kv]/r for directionality)
+                    double dE_emitted = dE; /* returned accreted radiation was diffuse when captured: it is given back as energy, without the momentum of a first absorption */
+#ifdef RT_REINJECT_ACCRETED_PHOTONS
+                    if(k==N_RT_FREQ_BINS-1) {dE_emitted -= wk * local.Reinjected_Energy; if(dE_emitted < 0) {dE_emitted = 0;}}
+#endif
+                    double dv = -slabfac_x * dE_emitted / (C_LIGHT_CODE_REDUCED * P[j].Mass); // total absorbed momentum (needs multiplication by dp[kv]/r for directionality)
                     for(kv=0;kv<3;kv++) {
                         double dv_tmp = dv*(dp[kv]/r)*All.cf_atime;
                         #pragma omp atomic
