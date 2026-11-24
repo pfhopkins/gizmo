@@ -467,6 +467,7 @@
 #define STARFORGE_FEEDBACK_TRACERS 3 // 0 for jets, 1 for winds, 2 for SNe
 #define TURB_DIFF_METALS
 #define TURB_DIFF_METALS_LOWORDER
+#define TURB_DIFF_METALS_EXACT_CONSERVATION // spawned cells sit far below their neighbours' timesteps, where the unpaired exchange loses scalar mass
 #endif
 #ifdef SINGLE_STAR_FB_RAD
 #define SINGLE_STAR_RT_DEFAULTS
