@@ -255,6 +255,36 @@ def assert_collimated_outflow(final_snap, m_gas):
     )
 
 
+G_CODE = 4.30091e-3            # pc (km/s)^2 / Msun
+RSUN_IN_PC = 2.2546e-8
+JET_LAUNCH_VEL_SCALING = 0.3   # Sink_outflow_jetlaunchvelscaling: not in shu_jets.params, so the code default
+
+
+def assert_jet_launch_speed(final_snap, m_gas):
+    """The fastest jet cells must move at the launch speed, Sink_outflow_jetlaunchvelscaling times the Kepler
+    speed at the protostellar radius (single_star_jet_velocity).
+
+    Cells only decelerate after launch and the sink grows slowly over the time the fastest ones have been
+    out, so the maximum speed relative to the sink tracks the launch speed of the final snapshot's own
+    Sink_Mass and ProtoStellarRadius_inSolar: measured 0.95-0.97 of it. 30% either way catches a wrong
+    prefactor or a wrong radius or mass in the formula; it says nothing about whether that radius is right.
+    """
+    with h5py.File(final_snap, "r") as f:
+        jet = get_jet_cells(f, m_gas)
+        dv = f["PartType0/Velocities"][:][jet] - f["PartType5/Velocities"][:][0]
+        m_sink = float(f["PartType5/Sink_Mass"][:][0])
+        r_star = float(f["PartType5/ProtoStellarRadius_inSolar"][:][0])
+    assert jet.sum() > 0, "No jet cells were spawned"
+    v_launch = JET_LAUNCH_VEL_SCALING * np.sqrt(G_CODE * m_sink / (r_star * RSUN_IN_PC))
+    v_max = np.linalg.norm(dv, axis=1).max()
+    print(f"jet cells: max speed {v_max:.2f} km/s, launch speed {v_launch:.2f} km/s "
+          f"(M_sink {m_sink:.4f} Msun, R {r_star:.3f} Rsun), ratio {v_max / v_launch:.3f}")
+    assert 0.7 < v_max / v_launch < 1.3, (
+        f"fastest jet cell moves at {v_max:.2f} km/s, {v_max / v_launch:.2f}x the launch speed "
+        f"{v_launch:.2f} km/s for M_sink = {m_sink:.4f} Msun, R = {r_star:.3f} Rsun"
+    )
+
+
 # Two variants of the non-RT jets setup, differing only in whether spawned jet cells may
 # merge. JET_DIRECTION_FIXED_Z pins the launch axis to +/-z in both, so
 # assert_collimated_outflow's <cos^2(theta)> test measures the launch geometry against a
@@ -338,9 +368,9 @@ def test_shu_jets(num_mpi_ranks, num_omp_threads, eos_flags, merge_flags):
 
     assert_sink_mass(extra_config_flags)
 
-    if extra_config_flags == JETS:
-        assert_collimated_outflow(final_snap, ambient_cell_mass())
-        plot_jet_density_slice(final_snap, extra_config_flags)
+    assert_collimated_outflow(final_snap, ambient_cell_mass())
+    assert_jet_launch_speed(final_snap, ambient_cell_mass())
+    plot_jet_density_slice(final_snap, extra_config_flags)
 
     plot_angmom_vs_mass(extra_config_flags)
 
