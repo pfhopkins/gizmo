@@ -1165,6 +1165,9 @@ double single_star_feedback_velocity_fortimestep(int n) {
     } else {v_shell = 0;}
     v_fb = DMAX(v_fb, v_shell);
 #endif
+#ifdef SINGLE_STAR_FB_JETS
+    if(single_star_jet_mdot(n) > 0) {v_fb = DMAX(v_fb, single_star_jet_velocity(n));} /* jet cells are launched at this speed while the star accretes */
+#endif
 #if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     if(P[n].ProtoStellarStage == 6) {v_fb = DMAX(v_fb, single_star_SN_velocity(n));}
 #endif    
