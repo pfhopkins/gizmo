@@ -1473,8 +1473,11 @@ void process_wake_ups(void)
 		double aphys_sn; integertime ti_sn = get_timestep(i, &aphys_sn, 0), ti_p2 = TIMEBASE; while(ti_p2 > ti_sn) {ti_p2 >>= 1;}
 		bin = get_timestep_bin(ti_p2);
 	    } else {
-		/* generic wakeup (sinks, merge, etc.): use highest active bin */
+		/* generic wakeup (merge, split, spawn): the highest bin active both now and at the next kick, so that the cell
+		   can close its old step and open the new one here, below. A bin active only at the next kick would relabel the
+		   step to start now although now is not one of that bin's boundaries, and size the closing kick from the label. */
 		bin = max_time_bin_active;
+		while(bin > 0 && !TimeBinActive[bin]) {bin--;}
 	    }
 	    if(bin > max_time_bin_active) {bin = max_time_bin_active;} /* must be active at next kick */
 	    if(bin >= binold) {bin = binold;} /* don't increase timestep */
@@ -1486,6 +1489,7 @@ void process_wake_ups(void)
 		if(t_2 > tstart) {tstart = t_2;}
 		integertime tend = All.Ti_Current;
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
+		if(P[i].Ti_current < All.Ti_Current) {drift_particle(i, All.Ti_Current);} /* a step that starts now needs the cell's state now; Ti_current is otherwise advanced below without the drift */
 		const integertime old_midpoint = P[i].Ti_begstep + P[i].integertime_step() / 2;
 		const int new_step_starts_now = (P[i].Ti_current == All.Ti_Current) && TimeBinActive[bin] && (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* not drifted to now, bin not active now, or step already truncated: keep the old handling, no kick */
 #endif
@@ -1544,7 +1548,11 @@ void process_wake_ups(void)
 #endif
 		    }
 #endif
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+		    if(new_step_starts_now) {set_predicted_quantities_for_extra_physics(i);} /* the kick above synchronised the evolved quantities; without it they are at the old midpoint and must not replace the predicted ones */
+#else
 		    set_predicted_quantities_for_extra_physics(i);
+#endif
 #ifdef ENERGY_BUDGET_DIAGNOSTIC
 		    double eb_d = P[i].Mass * (CellP[i].InternalEnergy + 0.5*P[i].Vel.norm_sq()*All.cf_a2inv) - eb_e0;
 		    WakeRev_dE += eb_d; WakeRev_nrev++;
