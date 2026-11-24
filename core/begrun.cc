@@ -261,6 +261,7 @@ void begrun(void)
       All.ErrTolIntAccuracy = all.ErrTolIntAccuracy;
       All.MinGasKernelRadiusFractional = all.MinGasKernelRadiusFractional;
       All.MinGasTemp = all.MinGasTemp;
+      All.MinEgySpec = all.MinEgySpec; /* the energy floor set_units() derives from MinGasTemp */
 #ifdef CHIMES
       All.ChimesThermEvolOn = all.ChimesThermEvolOn;
 #endif
@@ -304,6 +305,7 @@ void begrun(void)
 #ifdef GALSF
         All.CritPhysDensity = all.CritPhysDensity;
         All.MaxSfrTimescale = all.MaxSfrTimescale;
+        All.PhysDensThresh = all.PhysDensThresh; /* the code-unit threshold set_units_sfr() derives from CritPhysDensity */
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
         All.ArtBulkViscConst = all.ArtBulkViscConst;
