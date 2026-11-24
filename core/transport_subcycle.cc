@@ -66,7 +66,7 @@ static struct INPUT_STRUCT_NAME
     MyFloat KernelRadius;
     MyFloat ConditionNumber;
     MyFloat SoundSpeed;
-#if defined(RT_EVOLVE_FLUX) || defined(HYDRO_SPH)
+#if (defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)) || defined(HYDRO_SPH)
     SymmetricTensor2<MyDouble> ET[N_RT_FREQ_BINS];
 #endif
 #ifdef RT_EVOLVE_FLUX
@@ -95,7 +95,7 @@ static struct OUTPUT_STRUCT_NAME
 #if defined(RT_EVOLVE_ENERGY)
     MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS];
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS];
 #endif
 #if defined(RT_INFRARED)
@@ -121,7 +121,7 @@ void particle2in_transport(struct INPUT_STRUCT_NAME *in, int i, int loop_iterati
         in->Rad_E_gamma[kf] = CellP[i].Rad_E_gamma_Pred[kf];
         in->Rad_Kappa[kf] = CellP[i].Rad_Kappa[kf];
         in->RT_DiffusionCoeff[kf] = rt_diffusion_coefficient(i, kf, CellP);
-#if defined(RT_EVOLVE_FLUX) || defined(HYDRO_SPH)
+#if (defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)) || defined(HYDRO_SPH)
         in->ET[kf] = CellP[i].ET[kf];
 #endif
 #ifdef RT_EVOLVE_FLUX
@@ -151,7 +151,7 @@ void out2particle_transport(struct OUTPUT_STRUCT_NAME *out, int i, int mode, int
 #if defined(RT_EVOLVE_ENERGY)
     for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_E_gamma[k] += out->Dt_Rad_E_gamma[k];
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_Flux[k] += out->Dt_Rad_Flux[k];
 #endif
 #if defined(RT_INFRARED)
@@ -176,7 +176,7 @@ void transport_flux_initial_operations(void)
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
         for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_E_gamma[k] = 0;
 #endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX)
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_Flux[k] = {};
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_INFRARED)

@@ -133,7 +133,10 @@
 #else /* RT_EVOLVE_FLUX is ON, so we don't solve a diffusion equation, but a system of two standard advection-like equations */
 
 
-    int k_freq; Vec3<double> Fluxes_Rad_Flux[N_RT_FREQ_BINS]; double V_i_phys = V_i / All.cf_a3inv, V_j_phys = V_j / All.cf_a3inv;
+    int k_freq; double V_i_phys = V_i / All.cf_a3inv, V_j_phys = V_j / All.cf_a3inv;
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR) /* face fluxes of the flux moment: needed only if its update does not take the pressure-tensor divergence from the gradients */
+    Vec3<double> Fluxes_Rad_Flux[N_RT_FREQ_BINS];
+#endif
 #ifdef RT_M1_SECONDORDER
     /* face distances for second-order reconstruction: face lies at midpoint, s_star_ij=0 */
     double dist_rt_i[3], dist_rt_j[3];
@@ -142,7 +145,9 @@
     for(k_freq=0;k_freq<N_RT_FREQ_BINS;k_freq++)
     {
         Fluxes_Rad_E_gamma[k_freq] = 0;
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         Fluxes_Rad_Flux[k_freq] = {};
+#endif
         double scalar_i = local.Rad_E_gamma[k_freq] / V_i_phys; // volumetric photon number density in this frequency bin (E_phys/L_phys^3)//
         double scalar_j = CellP[j].Rad_E_gamma_Pred[k_freq] / V_j_phys;
 #ifdef RT_M1_SECONDORDER
@@ -162,7 +167,7 @@
         {
             double d_scalar = scalar_i - scalar_j;
             double cmag=0., thold_hll;
-            Vec3<double> cmag_flux = {}, flux_i = local.Rad_Flux[k_freq]/V_i_phys - rsol_corr*v_frame*scalar_i, flux_j = CellP[j].Rad_Flux_Pred[k_freq]/V_j_phys - rsol_corr*v_frame*scalar_j; // units (E_phys/[t_phys*L_phys^2]) [physical]. include advective flux terms here
+            Vec3<double> flux_i = local.Rad_Flux[k_freq]/V_i_phys - rsol_corr*v_frame*scalar_i, flux_j = CellP[j].Rad_Flux_Pred[k_freq]/V_j_phys - rsol_corr*v_frame*scalar_j; // units (E_phys/[t_phys*L_phys^2]) [physical]. include advective flux terms here
             double kappa_i = local.RT_DiffusionCoeff[k_freq], kappa_j = rt_diffusion_coefficient(j,k_freq, CellP), kappa_ij = 0.5*(kappa_i+kappa_j); // physical units
 
             /* calculate the eigenvalues for the HLLE flux-weighting */
@@ -202,13 +207,16 @@
             /* the flux is already known (its explicitly evolved, rather than determined by the gradient of the energy density */
             cmag = dot(Face_Area_Vec, hlle_wtfac_f*flux_i + (1.-hlle_wtfac_f)*flux_j); /* remember, our 'flux' variable is a volume-integral [all physical units here] */
 
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             /* now compute the 'flux source term' - divergence of the radiation pressure tensor */
+            Vec3<double> cmag_flux = {};
             Vec3<double> ET_dot_Face_i = local.ET[k_freq].matvec(Face_Area_Vec); /* compute face dotted into eddington tensors for both sides */
             Vec3<double> ET_dot_Face_j = CellP[j].ET[k_freq].matvec(Face_Area_Vec);
 #ifdef RT_ENHANCED_NUMERICAL_DIFFUSION
             cmag_flux += (c_light_eff*c_light_eff * 0.5*(scalar_i + scalar_j)/3.) * Face_Area_Vec;
 #else
             for(k=0;k<3;k++) {cmag_flux[k] += c_light_eff*c_light_eff * (hlle_wtfac_f*scalar_i*ET_dot_Face_i[k] + (1.-hlle_wtfac_f)*scalar_j*ET_dot_Face_j[k]);}
+#endif
 #endif
             
             /* add asymptotic-preserving correction so that numerical flux doesn't unphysically dominate in optically thick limit */
@@ -281,6 +289,7 @@
 #endif
             } // cmag != 0
             
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             /* alright, now we calculate and limit the HLL diffusive fluxes for the radiative fluxes */
             double hll_mult_dmin = 1;
             for(k=0;k<3;k++)
@@ -317,6 +326,7 @@
                     Fluxes_Rad_Flux[k_freq][k] += cmag_flux[k] / dt_hydrostep; // all returned in physical units
                 }
             }
+#endif
         } // close check that energy and masses are positive
     }
 
@@ -340,7 +350,7 @@
         CellP[j].Dt_Rad_E_gamma_T_weighted_IR_inflow -= FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma_T_weighted_IR;
     }
 #endif
-#ifdef RT_EVOLVE_FLUX
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(k=0;k<N_RT_FREQ_BINS;k++) {out.Dt_Rad_Flux[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_Flux[k];}
     if(j_is_active_for_fluxes) {for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].Dt_Rad_Flux[k] -= FluxCorrectionFactor_to_j * Fluxes_Rad_Flux[k];}}
 #endif

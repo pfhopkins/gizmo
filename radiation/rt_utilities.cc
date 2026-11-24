@@ -1236,7 +1236,9 @@ void rt_set_simple_inits(int RestartFlag)
                     CellP[i].Rad_Flux_Pred[k] *= P[i].Mass/(CellP[i].Density*All.cf_a3inv); // need to correct the units here before using
                 }
                 CellP[i].Rad_Flux[k] = CellP[i].Rad_Flux_Pred[k];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
                 CellP[i].Dt_Rad_Flux[k] = {};
+#endif
 #endif
 #ifdef RT_EVOLVE_INTENSITIES
                 int k_dir; for(k_dir=0;k_dir<N_RT_INTENSITY_BINS;k_dir++) {CellP[i].Rad_Intensity_Pred[k][k_dir] = CellP[i].Rad_Intensity[k][k_dir] = MIN_REAL_NUMBER; CellP[i].Dt_Rad_Intensity[k][k_dir] = 0;}
