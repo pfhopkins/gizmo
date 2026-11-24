@@ -1327,8 +1327,10 @@ double* active_unspawned_mass_ptr(int i)
 {
 #ifdef SINGLE_STAR_FB_JETS
     if(P[i].Type==5) {
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+        if(P[i].ProtoStellarStage == 6) {return &P[i].unspawned_wind_mass;} // SNe ejecta: banked on the wind side whether or not winds are compiled in
+#endif
 #if defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-        if(P[i].ProtoStellarStage == 6) {return &P[i].unspawned_wind_mass;} // SNe ejecta
         if((P[i].ProtoStellarStage == 5) && (P[i].wind_mode == 1)) {return &P[i].unspawned_wind_mass;} // MS, winds dominant
 #endif
         return &P[i].unspawned_jet_mass; // pre-MS, or MS with jets dominant, or relic
