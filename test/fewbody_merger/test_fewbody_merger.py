@@ -29,13 +29,14 @@ MTOT = MASSES.sum()
 V_SCALE = np.sqrt(G_CODE * (M_A + M_B) / SEP)   # the pair's infall speed scale
 
 
-def _write_ic(stage_clocks=None):
+def _write_ic(v_rel=0.0, stage_clocks=None):
+    """v_rel: closing speed of the merging pair, in its centre-of-mass frame (total momentum stays zero)."""
     c = np.array([0.5, 0.5, 0.5])
     mp = M_A + M_B
     v_out = np.sqrt(G_CODE * mp / (np.sqrt(2.0) * S_OUT)) / np.sqrt(2.0)   # circular, per axis
     pos = c + np.array([[-SEP * M_B / mp, 0, 0], [SEP * M_A / mp, 0, 0],
                         [-S_OUT, S_OUT, 0], [S_OUT, -S_OUT, 0]])
-    vel = np.array([[0, 0, 0], [0, 0, 0], [v_out, v_out, 0], [-v_out, -v_out, 0]], dtype=float)
+    vel = np.array([[v_rel * M_B / mp, 0, 0], [-v_rel * M_A / mp, 0, 0], [v_out, v_out, 0], [-v_out, -v_out, 0]], dtype=float)
     with h5py.File(IC_FILE, "w") as F:
         h = F.create_group("Header").attrs
         h["NumPart_ThisFile"] = [0, 0, 0, 0, 0, 4]
@@ -139,3 +140,25 @@ def test_merger_sink_count():
     counts = rows[:, 1].astype(int)
     print(f"\n  sinks.txt counts over time: {sorted(set(counts.tolist()))}, last {counts[-1]}; live sinks {n_live}")
     assert counts[-1] == n_live, f"sinks.txt reports {counts[-1]} sinks, the snapshot holds {n_live}"
+
+
+# Closing speed for the moving-pair variant: half the pair's speed scale, so the pair is still bound
+# (escape speed sqrt(2) V_SCALE) and merges in the first step as the pair at rest does.
+V_REL_MOVING = 0.5 * V_SCALE
+
+
+@pytest.mark.parametrize("num_mpi_ranks", (1, 2))
+def test_merger_moving_pair(num_mpi_ranks):
+    """As test_merger, with the merging pair closing at V_REL_MOVING. With the pair at rest every
+    merged-velocity rule conserves momentum; here the survivor must take the pair's velocity,
+    (M_A v_A + M_B v_B) / (M_A + M_B) = 0, and a rule that kept the survivor's own velocity would
+    leave |P| / (M v_scale) = M_B V_REL_MOVING / (MTOT V_SCALE) = 0.15."""
+    _write_ic(v_rel=V_REL_MOVING)
+    build_and_run_test(TEST_NAME, num_mpi_ranks, 1)
+
+    ids, mass, vel = _final_sinks()
+    p = np.linalg.norm((mass[:, None] * vel).sum(0)) / (MTOT * V_SCALE)
+    print(f"\n  {num_mpi_ranks} rank(s), moving pair: IDs {ids}, masses {mass}, |P|/(M v_scale) {p:.3e}")
+    assert list(ids) == [1, 3, 4], f"expected sink 2 merged into sink 1 and the outer two kept, got IDs {ids}"
+    assert mass == pytest.approx([M_A + M_B, M_OUT, M_OUT], rel=1e-6, abs=0), "mass not conserved"
+    assert p < 1e-3, f"total momentum |P| / (M v_scale) = {p:.3e} after the merger; the IC has P = 0"
