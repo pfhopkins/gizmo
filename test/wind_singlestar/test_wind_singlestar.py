@@ -451,3 +451,38 @@ def test_wind_singlestar(request, num_mpi_ranks, num_omp_threads, Mdot_vw, res, 
             f"Shell-radius mismatch: peak at {r_peak:.3f} pc vs Weaver {R_weaver:.3f} pc "
             f"(relative error {rel_err:.4f})"
         )
+
+
+@pytest.mark.parametrize("num_mpi_ranks,num_omp_threads", [(default_mpi_ranks(), default_omp_threads())])
+@pytest.mark.parametrize("m_wind,m_jet,winds_resolvable", [(0.005, 0.1, True), (0.1, 0.005, False)],
+                         ids=["wind_cells_lighter", "wind_cells_heavier"])
+def test_wind_channel_resolvability(num_mpi_ranks, num_omp_threads, m_wind, m_jet, winds_resolvable):
+    """Automatic channel choice (no SINGLE_STAR_WIND_MODE): with no jets to compete, winds take the
+    discrete-spawn channel exactly when they are resolvable, N_wind = Mdot_w t_wind / m_wind >= 0.1, where
+    m_wind is the mass wind cells are spawned with, whichever channel holds the spawning at the time.
+
+    16^3 box at the usual ambient density, Mdot_w = 1e-4 Msun/yr at 3000 km/s: Mdot_w t_wind = 1.5e-3 Msun.
+    m_wind = 0.005 Msun gives N_wind = 0.31 (winds must spawn), 0.1 Msun gives 0.015 (they must not).
+    Sink_outflow_particlemass, the jet cell mass, is set to the other value, so a comparison made with the
+    jet cell mass reaches the opposite decision. Read from GIZMO's own log of channel changes. Only the first
+    decision is required of resolvable winds: once their cells crowd the star, its kernel density rises well
+    above the ambient value and N_wind can fall below the threshold again.
+    """
+    res = 16
+    Mdot, v_w = 1e-4, 3000.0
+    case = 1 if winds_resolvable else 2
+    extra_config_flags = make_wind_config_flags(Mdot, v_w) + (f"WIND_TEST_NRES={res}", f"WIND_TEST_CHANNEL_CASE={case}")
+    generate_ics(res=res)
+    build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags,
+                       param_overrides={"TimeMax": 4e-3, "TimeBetSnapshot": 1e-3, "TimeBetStatistics": 1e-3,
+                                        "Sink_outflow_particlemass": m_jet, "Cell_Spawn_Mass_ratio_MS": m_wind})
+
+    log = Path(variant_output_dir(TEST_NAME, extra_config_flags)) / f"test_{TEST_NAME}.out"
+    modes = [int(line.split(" to ")[1].split()[0]) for line in log.read_text().splitlines()
+             if line.startswith("Wind mode change for star")]
+    print(f"\n  m_wind {m_wind}, m_jet {m_jet}: channel sequence {modes}")
+    assert modes, "the star never chose a channel"
+    if winds_resolvable:
+        assert modes[0] == 1, f"resolvable winds must take the discrete channel; channel sequence {modes}"
+    else:
+        assert 1 not in modes, f"unresolvable winds must not take the discrete channel; channel sequence {modes}"
