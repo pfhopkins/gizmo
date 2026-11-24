@@ -1,4 +1,5 @@
 #include <mpi.h>
+#include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -819,6 +820,10 @@ void make_list_of_active_particles(void)
             }
         }
     }
+    /* index order, not the order in which particles happened to join their bins: that history is not in a restart
+       file (a resume rebuilds the bin lists by index), and loops over this list are not order-blind (a neighbour
+       shared by two active cells accumulates their contributions in list order) */
+    std::sort(ActiveParticleList.begin(), ActiveParticleList.end());
 }
 
 
