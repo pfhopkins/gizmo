@@ -37,6 +37,21 @@ HII_REGION_NAME = "HII_region"
 T_HII_MIN = 7000.0
 T_HII_MAX = 11000.0
 
+# Size, ionized mass and radial momentum of the HII region at TimeMax, against values measured on the unmodified code
+# (starforge_dev 46a591299, 4 ranks x 2 threads). Three identical runs of the HII_region setup repeated them to
+# 0.2% (r_IF 5.334-5.343 pc), 1.5% (ionized mass 211-214 Msun) and 0.5% (radial momentum 8085-8124 Msun km/s), while
+# the peak temperature asserted above moved by 600 K (10120-10720 K). Each window is >10x that spread and narrower than
+# the errors it is there for: r_IF ~ Q^(1/3), so 4% in r_IF is 12% in the ionizing photon rate; 10% in ionized mass;
+# 8% in momentum, against 19% lost when radiation pressure is switched off. HII_region_subcycle's baseline is the
+# HII_region build and parameter file. HII_region_simple was measured once; its windows are the same fractions.
+HII_REGION_REFERENCE = {
+    #                     r_IF (pc), ionized mass (Msun), radial momentum (Msun km/s)
+    "HII_region":        (5.34, 212.0, 8.10e3),
+    "HII_region_subcycle": (5.34, 212.0, 8.10e3),
+    "HII_region_simple": (4.38, 141.0, 4.50e3),
+}
+HII_REGION_WINDOW = (0.04, 0.10, 0.08)  # relative half-widths, same order
+
 # Radial bins for profile statistics
 R_BINS = np.logspace(-0.5, 0.9, 20)  # ~0.3 to ~8 pc
 R_BIN_CENTERS = np.sqrt(R_BINS[:-1] * R_BINS[1:])
@@ -152,6 +167,28 @@ def assert_hii_temperature(profiles, lo=T_HII_MIN, hi=T_HII_MAX):
     assert lo < T_hii_peak < hi, \
         f"HII-region peak temperature {T_hii_peak:.0f} K outside expected [{lo:.0f}, {hi:.0f}] K"
     return T_hii_peak
+
+
+def hii_region_size_mass_momentum(snap_file):
+    """(r_IF in pc, ionized hydrogen mass in Msun, radial momentum of the gas about the star in Msun km/s)."""
+    _, r_if = compute_ifront_radius(snap_file)
+    with h5py.File(snap_file, "r") as F:
+        g = F["PartType0"]
+        m, v = g["Masses"][:].astype(np.float64), g["Velocities"][:].astype(np.float64)
+        x = g["Coordinates"][:].astype(np.float64) - F["PartType5/Coordinates"][0]
+        x_hii = g["HII"][:].astype(np.float64)
+    r = np.linalg.norm(x, axis=1)
+    return r_if, float(np.sum(m * x_hii)), float(np.sum(m * np.sum(v * x, axis=1) / r))
+
+
+def assert_hii_region_size_mass_momentum(test_name, snap_file):
+    measured = hii_region_size_mass_momentum(snap_file)
+    names = ("ionization-front radius", "ionized mass", "radial momentum")
+    print(f"{test_name}: r_IF {measured[0]:.3f} pc, ionized mass {measured[1]:.1f} Msun, radial momentum {measured[2]:.4g} Msun km/s")
+    bad = [f"{n} {x:.4g} against {ref:.4g} (allowed +-{w:.0%})" for n, x, ref, w in
+           zip(names, measured, HII_REGION_REFERENCE[test_name], HII_REGION_WINDOW) if not abs(x / ref - 1) <= w]
+    assert not bad, f"{test_name}: " + "; ".join(bad)
+    return measured
 
 
 def assert_subcycle_matches_baseline(base, var, base_rif, var_rif, rel=0.1, rif_rel=0.1, min_bins=3):
@@ -354,6 +391,8 @@ def run_variant(test_name, test_dir, num_mpi_ranks, num_omp_threads, extra_confi
 
     profiles = compute_profiles(final_snap)
     assert_hii_temperature(profiles, hi=t_hii_max)
+    if not extra_config_flags and test_name in HII_REGION_REFERENCE:
+        assert_hii_region_size_mass_momentum(test_name, final_snap)
 
     label = "+".join(extra_config_flags) if extra_config_flags else "baseline"
     make_temperature_snapshot_plot(label, variant_output_dir(test_name, extra_config_flags), test_dir)
