@@ -214,7 +214,7 @@ void run(void)
                particle still keys into a top-leaf this rank owns: a rebuild buckets by position,
                and an escaped particle's subtree is destroyed by the pseudo exchange, so its mass
                enters no rank's moments (cf. kokkos 068b4f33). Ownership drift therefore escalates
-               to a decomposition; benign steps keep the cheap rebuild. */
+               to an ownership repair or a decomposition; benign steps keep the cheap rebuild. */
             move_particles(All.Ti_Current); /* drift first, so the escape check sees the positions
                 the build will bucket (a pre-drift check misses crossings within this step);
                 idempotent, so the build's own drift is then a no-op. */
@@ -223,11 +223,21 @@ void run(void)
             if(esc_any)
             {
                 TreeOpsCount[TREEOPS_ESCALATE]++;
-#ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
-                domain_Decomposition_light(0);
-#else
-                domain_Decomposition(0, 0, 1);
+                int repaired = 0, mergesplit_done = 0;
+#ifdef DOMAIN_ESCAPE_REPAIR
+                /* Escapes are usually a handful of particles: move only those to their leaves' owners and keep
+                   the layout. A particle outside the extent (esc_any==2) needs the decomposition outright. A
+                   decline is rank-uniform and comes after the merge/split prelude, which is not repeated. */
+                if(esc_any == 1) {repaired = domain_repair_escaped_ownership(); mergesplit_done = 1;}
 #endif
+                if(!repaired)
+                {
+#ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
+                    domain_Decomposition_light(0);
+#else
+                    domain_Decomposition(0, 0, !mergesplit_done);
+#endif
+                }
                 reconstructed_tree = 1;
             }
             else
@@ -1179,7 +1189,7 @@ void write_cpu_log(void)
               cool_cnt_sum[0], cool_cnt_max[0], cool_cnt_sum[1], cool_cnt_max[1], cool_cnt_sum[2], cool_cnt_max[2], cool_cnt_sum[3], cool_cnt_max[3],
               cool_cnt_sum[4], cool_cnt_max[4], cool_cnt_sum[5], cool_cnt_max[5], cool_cnt_sum[6], cool_cnt_max[6], cool_cnt_sum[7], cool_cnt_max[7]);
 #endif
-      fprintf(FdCPU, "TreeOps: build=%lld refresh=%lld decomp=%lld light=%lld defer=%lld escalate=%lld rearrange=%lld condemned_walk=%lld swap_s=%.2f rearr_s=%.2f swaps=%lld\n", TreeOpsCount[TREEOPS_BUILD], TreeOpsCount[TREEOPS_REFRESH], TreeOpsCount[TREEOPS_DECOMP], TreeOpsCount[TREEOPS_DECOMP_LIGHT], TreeOpsCount[TREEOPS_DEFER], TreeOpsCount[TREEOPS_ESCALATE], TreeOpsCount[TREEOPS_REARRANGE], TreeOpsCount[TREEOPS_CONDEMNED_WALK], maint_max[0], maint_max[1], (long long) maint_max[2]);
+      fprintf(FdCPU, "TreeOps: build=%lld refresh=%lld decomp=%lld light=%lld defer=%lld escalate=%lld rearrange=%lld condemned_walk=%lld swap_s=%.2f rearr_s=%.2f swaps=%lld repair=%lld\n", TreeOpsCount[TREEOPS_BUILD], TreeOpsCount[TREEOPS_REFRESH], TreeOpsCount[TREEOPS_DECOMP], TreeOpsCount[TREEOPS_DECOMP_LIGHT], TreeOpsCount[TREEOPS_DEFER], TreeOpsCount[TREEOPS_ESCALATE], TreeOpsCount[TREEOPS_REARRANGE], TreeOpsCount[TREEOPS_CONDEMNED_WALK], maint_max[0], maint_max[1], (long long) maint_max[2], TreeOpsCount[TREEOPS_REPAIR]);
 #ifdef TREE_INTEGRITY_AUDITS
       fprintf(FdCPU, "TreeGeoAudit: audits=%lld box_excess_audits=%lld worst_excess=%.3g len %.3g h\n", (long long) geo_max[0], (long long) geo_max[1], geo_max[2], geo_max[3]);
       fprintf(FdCPU, "TreeMomAudit: audits=%lld carried_node_checks=%lld worst_carried_com=%.3g len %.3g widening worst_carried_dv=%.3g vmax_short=%lld (worst x%.3g) maxsoft_short_predicted=%lld (worst x%.3g)\n",
