@@ -971,8 +971,10 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
                 if(P[n].Sink_Mass >= 20./UNIT_MASS_IN_SOLAR) {P[n].ProtoStellarStage = 7;} // direct-collapse to relic (BH), skipping SNe entirely
 #endif
 #if defined(SINK_ALPHADISK_ACCRETION)
-                P[n].Sink_Mass_Reservoir = 0; // probably does not matter, but let's make sure these don't cause issues
-                P[n].Mass = P[n].Sink_Mass;
+                if(P[n].ProtoStellarStage == 6) { /* a star that collapses without exploding (stage 7) keeps its disk and its banked outflow mass, both part of P.Mass: it goes on accreting the one and spawning the other */
+                    P[n].Sink_Mass_Reservoir = 0; // probably does not matter, but let's make sure these don't cause issues
+                    P[n].Mass = P[n].Sink_Mass;
+                }
 #endif
                 // Save properties of SN progenitor.
                 char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE]; FILE *FdSinkSNDetails;
