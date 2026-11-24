@@ -153,3 +153,55 @@ def test_shu1977_sink_veto_inactive_sink(num_mpi_ranks, num_omp_threads):
                 for l in open(f) if l.strip() and not l.startswith("#")]
         dist = [float(r[18]) for r in rows]
     assert all(x >= 2.8 * soft * (1 - 1e-6) for x in dist), f"sinks formed within the softening of a sink: {dist}"
+
+
+def test_shu1977_capture_rank_invariance():
+    """The same collapse on 2 and on 4 MPI ranks must capture the same gas cells at the same times.
+
+    A domain decomposition, hence a fresh tree, is forced on every step (TreeDomainUpdateFrequency 0), so the two runs
+    differ by round-off only until chaos amplifies it, which takes far longer than the stretch compared here (sink
+    formation at t = 4.9e-4 and the first two dozen captures). A capture made at one rank count and not at the other is
+    then a decision that went differently, not noise. Pure MPI, as in production."""
+    import subprocess
+    import time
+    from gizmo.test import build_gizmo_for_test, download_test_files, mpi_launch_command, write_params_with_overrides
+
+    test_name = "shu1977"
+    test_dir = os.path.dirname(os.path.abspath(__file__))
+    t_snap, k_end = 1.4e-4, 4          # compare up to t = 5.6e-4
+    build_gizmo_for_test(test_name, 0, ("OUTPUT_SINK_ACCRETION_HIST",))
+    cwd = os.getcwd()
+    os.chdir(test_dir)
+    try:
+        download_test_files(test_name)
+        events = {}
+        for ranks in (2, 4):
+            outdir = f"output_ranks{ranks}"
+            params = write_params_with_overrides(f"{test_name}.params", {
+                "OutputDir": outdir, "TreeDomainUpdateFrequency": 0, "TimeBetSnapshot": t_snap})
+            os.replace(params, f"{test_name}_ranks{ranks}.params")
+            os.makedirs(outdir, exist_ok=True)
+            for f in [os.path.join(outdir, x) for x in os.listdir(outdir) if x.endswith(".hdf5") or x == "stop"]:
+                os.remove(f)
+            env = dict(os.environ, OMP_NUM_THREADS="1", GIZMO_STOPFILE_INTERVAL_SEC="0")
+            with open(f"ranks{ranks}.log", "w") as fh:
+                proc = subprocess.Popen(mpi_launch_command(ranks, 0) + ["./GIZMO", f"{test_name}_ranks{ranks}.params", "0"],
+                                        stdout=fh, stderr=subprocess.STDOUT, env=env)
+                while proc.poll() is None:  # end the run with the stop file once the last snapshot needed exists
+                    if os.path.exists(os.path.join(outdir, f"snapshot_{k_end:03d}.hdf5")):
+                        open(os.path.join(outdir, "stop"), "w").close()
+                        proc.wait()
+                        break
+                    time.sleep(0.2)
+            assert proc.returncode == 0, f"GIZMO exited with {proc.returncode} on {ranks} ranks"
+            acc = np.load(os.path.join(outdir, "sink_events", "accretion.npy"))
+            acc = acc[acc["time"] <= t_snap * k_end]
+            events[ranks] = sorted((float(t), int(g)) for t, g in zip(acc["time"], acc["gas_id"]))
+    finally:
+        os.chdir(cwd)
+    assert len(events[2]) >= 10, f"only {len(events[2])} captures by t = {t_snap * k_end}: too few to test"
+    only2 = sorted(set(events[2]) - set(events[4]))
+    only4 = sorted(set(events[4]) - set(events[2]))
+    assert not only2 and not only4, (
+        f"captures differ between 2 and 4 ranks ({len(events[2])} vs {len(events[4])} by t = {t_snap * k_end}); "
+        f"first only on 2 ranks: {only2[:3]}, first only on 4 ranks: {only4[:3]} (time, gas ID)")
