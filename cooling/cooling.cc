@@ -320,10 +320,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         double ratefact = (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * nHcgs * nHcgs / (cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS) * (dtime*UNIT_TIME_IN_CGS) / (UNIT_SPECEGY_IN_CGS) * cell[i].Mass; /* need to account for RSOL factors in emission/absorption rates */
         double de_u = (unew - cell[i].InternalEnergy) * cell[i].Mass; /* change in the total internal energy of the gas cell [integrating over everything] */
         double de_rad_tot_final = 0, de_rad_tot = 0; for(k=0;k<N_RT_FREQ_BINS;k++) {de_rad_tot += cell[i].Lambda_RadiativeCooling_toRHDBins[k] * ratefact;} /* energy gained by gas needs to be subtracted from radiation. positive lambda means gas cooling (gas energy loss, so radiation energy gain, so positive here) */
-        double de_u_rad = -de_rad_tot, de_u_work = de_u - de_u_rad; /* variables for below showing total change in gas energy from radiation, and placeholder for the hydro work term */
-        de_u_work = (cell[i].DtInternalEnergy*(UNIT_SPECEGY_IN_CGS/UNIT_TIME_IN_CGS)*(PROTONMASS_CGS/HYDROGEN_MASSFRAC)) / nHcgs * ratefact; /* account for hydro work going into the system as an energy source */
+        double de_u_work = 0; /* hydro work inside de_u: only an unsplit cell's cooling solve takes it (DtInternalEnergy then in cgs per H nucleus); a split cell gets it from the kick */
 #ifndef COOLING_OPERATOR_SPLIT
-        de_u_work = cell[i].DtInternalEnergy / nHcgs * ratefact; /* use the combined and rate-limited value which is more accurately computed above */
+        if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {de_u_work = cell[i].DtInternalEnergy / nHcgs * ratefact;}
 #endif
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
         rt_diag_add(RT_DIAG_COOL_GAS, 0, de_u); rt_diag_add(RT_DIAG_COOL_OFFERED, 0, de_rad_tot);
