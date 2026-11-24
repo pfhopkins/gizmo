@@ -398,6 +398,9 @@ int addFB_evaluate(int target, int mode, int *exportflag, int *exportnodecount, 
                 /* if coupling radius > R_cooling, account for thermal energy loss in the post-shock medium:
                  from Thornton et al. thermal energy scales as R^(-6.5) for R>R_cool */
                 double r_eff_ij = sqrt(r2) - P[j].Get_Particle_Size();
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2) || defined(SINGLE_STAR_SINK_DYNAMICS)
+                if(loop_iteration == 0) /* an unresolved-remnant correction, like the momentum boost below: SNe only, not continuous winds */
+#endif
                 if(r_eff_ij > RsneKPC) {e_shock *= RsneKPC*RsneKPC*RsneKPC/(r_eff_ij*r_eff_ij*r_eff_ij);}
 
                 /* now we have the proper energy to couple */
