@@ -343,6 +343,9 @@ void restart(int modus)
 	  byten(&TreeReconstructFlag, sizeof(TreeReconstructFlag), modus);
 	  byten(&TreeMomentsStaleFlag, sizeof(TreeMomentsStaleFlag), modus);
 	  byten(&DomainReconstructFlag, sizeof(DomainReconstructFlag), modus);
+	  /* insertions accepted by the standing tree since its build: the rebuild ladder sums this over ranks, so a
+	     resume that restarts it at zero rebuilds later than the run it continues. Extends the restartfile format. */
+	  byten(&ForceAddElementToTree_CallsSinceBuild, sizeof(ForceAddElementToTree_CallsSinceBuild), modus);
 
 	  /* write flags for active timebins */
 	  byten(TimeBinActive, TIMEBINS * sizeof(int), modus);
