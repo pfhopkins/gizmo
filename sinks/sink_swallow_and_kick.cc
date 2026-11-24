@@ -163,7 +163,7 @@ static inline void OUTPUTFUNCTION_NAME(struct OUTPUT_STRUCT_NAME *out, int i, in
 #ifdef SINK_COUNTPROGS
     P[i].Sink_CountProgs += out->Sink_CountProgs;
 #endif
-#ifdef GALSF
+#if defined(GALSF) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* with protostellar evolution StellarAge is the survivor's own stage clock (ZAMS time on the main sequence), not a formation time to inherit */
     if(P[i].StellarAge > out->Accreted_Age) {P[i].StellarAge = out->Accreted_Age;}
 #endif
 }

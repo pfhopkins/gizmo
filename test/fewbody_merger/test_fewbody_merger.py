@@ -29,7 +29,7 @@ MTOT = MASSES.sum()
 V_SCALE = np.sqrt(G_CODE * (M_A + M_B) / SEP)   # the pair's infall speed scale
 
 
-def _write_ic():
+def _write_ic(stage_clocks=None):
     c = np.array([0.5, 0.5, 0.5])
     mp = M_A + M_B
     v_out = np.sqrt(G_CODE * mp / (np.sqrt(2.0) * S_OUT)) / np.sqrt(2.0)   # circular, per axis
@@ -52,7 +52,10 @@ def _write_ic():
         g.create_dataset("Masses", data=MASSES)
         g.create_dataset("ParticleIDs", data=np.arange(1, 5, dtype=np.uint32))
         # mature stars: eligible_for_hermite() KDK-integrates a star for ~2 dt after its formation
-        g.create_dataset("StellarFormationTime", data=-np.ones(4))
+        g.create_dataset("StellarFormationTime", data=-np.ones(4) if stage_clocks is None else np.array(stage_clocks, dtype=float))
+        if stage_clocks is not None:   # main-sequence stars, for builds with protostellar evolution
+            g.create_dataset("ProtoStellarStage", data=np.full(4, 5, dtype=np.int32))
+            g.create_dataset("ProtoStellarAge", data=np.full(4, -3.0))
 
 
 def _final_sinks():
@@ -93,3 +96,23 @@ def test_default_ceiling_refuses():
     ids, mass, _ = _final_sinks()
     assert list(ids) == [1, 2, 3, 4], f"expected no merger under the default ceiling, got IDs {ids}"
     assert len(np.load(f"{variant_output_dir(TEST_NAME)}/sink_events/merger.npy")) == 0
+
+
+def test_merger_keeps_survivor_stage_clock():
+    """With protostellar evolution a sink's StellarFormationTime is the clock of its current evolutionary stage
+    (on the main sequence: the time it got there, which sets its lifetime). A merger must leave the survivor's
+    clock alone: here the absorbed sink carries an earlier one, which the survivor must not inherit."""
+    flags = ("SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION=2",)
+    clocks = (-1.0, -2.0, -1.0, -1.0)
+    try:
+        _write_ic(stage_clocks=clocks)
+        build_and_run_test(TEST_NAME, 1, 1, extra_config_flags=flags)
+    finally:
+        _write_ic()   # leave the default IC for the other tests
+    with h5py.File(get_final_snapshot(TEST_NAME, flags), "r") as f:
+        g = f["PartType5"]
+        live = np.array(g["Masses"]) > 0
+        o = np.argsort(np.array(g["ParticleIDs"])[live])
+        ids, mass, clock = (np.array(g[k])[live][o] for k in ("ParticleIDs", "Masses", "StellarFormationTime"))
+    assert list(ids) == [1, 3, 4] and mass[0] == pytest.approx(M_A + M_B, rel=1e-6, abs=0), f"expected sink 2 merged into sink 1, got IDs {ids}, masses {mass}"
+    assert clock[0] == pytest.approx(clocks[0], abs=1e-12), f"the survivor's stage clock went from {clocks[0]} to {clock[0]} (the absorbed sink's was {clocks[1]})"
