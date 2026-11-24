@@ -1609,6 +1609,31 @@ void read_header_attributes_in_hdf5(char *fname)
         hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Maximum_Mass_For_Cell_Split"); /* open it */
         H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MaxMassForParticleSplit); H5Aclose(hdf5_attribute);} /* read it and close */
 
+    /* The file's data are in the code units of the run that wrote it. A snapshot restart continues that run, so
+       different units in the parameterfile would silently rescale everything read: stop. Initial conditions may
+       be reused on purpose with other units, so there this only warns. Files without the attributes are not checked. */
+    {
+        const char *unit_name[4] = {"UnitLength_In_CGS", "UnitMass_In_CGS", "UnitVelocity_In_CGS", "UnitMagneticField_In_Gauss"};
+        double unit_now[4] = {UNIT_LENGTH_IN_CGS, UNIT_MASS_IN_CGS, UNIT_VEL_IN_CGS, 0};
+        int n_units = 3, n_mismatch = 0;
+#ifdef MAGNETIC
+        unit_now[3] = All.UnitMagneticField_in_gauss; n_units = 4; /* the unit of the MagneticField dataset */
+#endif
+        for(int k = 0; k < n_units; k++)
+        {
+            if(H5Aexists(hdf5_headergrp, unit_name[k]) <= 0) {continue;}
+            double unit_file = 0; hdf5_attribute = H5Aopen_name(hdf5_headergrp, unit_name[k]); H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &unit_file); H5Aclose(hdf5_attribute);
+            if(fabs(unit_file - unit_now[k]) > 1.e-3 * fabs(unit_now[k]))
+                {printf("%s: %s: %s = %g in the file header, but %g from the parameterfile\n", (RestartFlag == 2) ? "ERROR" : "WARNING", fname, unit_name[k], unit_file, unit_now[k]); n_mismatch++;}
+        }
+        if(n_mismatch > 0)
+        {
+            printf("The file is in different code units than the parameterfile sets: its contents %s.\n", (RestartFlag == 2) ? "would be misread. Fix the parameterfile (or the header attributes, if they are what is wrong)" : "are read as if they were in the parameterfile's units");
+            fflush(stdout);
+            if(RestartFlag == 2) {endrun(125);}
+        }
+    }
+
     H5Gclose(hdf5_headergrp);
     H5Fclose(hdf5_file);
 }
