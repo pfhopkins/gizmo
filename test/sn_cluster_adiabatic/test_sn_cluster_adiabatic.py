@@ -87,7 +87,7 @@ HYDRO_XFAIL_CASES = {"m100_TimeMax1x", "m100_TimeMax100x", "m10_TimeMax1x", "m10
 
 
 def _param(case, xfail_cases, reason):
-    marks = [pytest.mark.xfail(strict=True, reason=reason)] if case in xfail_cases else []
+    marks = [pytest.mark.xfail(strict=True, raises=AssertionError, reason=reason)] if case in xfail_cases else []
     return pytest.param(case, marks=marks, id=case)
 
 

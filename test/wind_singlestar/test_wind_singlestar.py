@@ -251,7 +251,8 @@ def test_wind_singlestar(request, num_mpi_ranks, num_omp_threads, Mdot_vw, res, 
         # Not strict: mode 2 injects stochastically, so the size of the miss varies between runs and
         # a strict marker would make the suite flaky rather than informative.
         request.node.add_marker(pytest.mark.xfail(
-            reason="mode-2 local injection over-delivers energy per unit mass by ~25%", strict=False))
+            reason="mode-2 local injection over-delivers energy per unit mass by ~25%", strict=False,
+            raises=AssertionError))  # a run that crashes or stops early is not the known miss
     Mdot, v_w = Mdot_vw
     L_w = wind_luminosity_code(Mdot, v_w)
 
