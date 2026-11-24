@@ -1644,7 +1644,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
                 an opacity law kappa=kappa_0 * P^alpha * T^beta. for almost all the regimes of interest, however, eta~1, which is also
                 what is obtained for a convectively stable slab. so we will use this.
             now, this gives sigma*T^4/tau * Area_eff / nHcgs as the 'effective' cooling rate in our units of Heat or Lambda above.
-                the nHcgs just puts it in the same volumetric terms. The Area_eff must be defined as ~m_particle/surface_density
+                the nHcgs just puts it in the same volumetric terms. The Area_eff must be defined as (mass per H nucleus)/surface_density
                 to have the same meaning for a slab as assumed in Rafikov (and to integrate correctly over all particles in the slab,
                 if/when the slab is resolved). We estimate this in our usual fashion with the Sobolev-type column density
             tau = kappa * surface_density; we estimate kappa ~ 5 cm^2/g * (0.001+Z/Z_solar), as the frequency-integrated kappa for warm
@@ -1656,7 +1656,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
     {
         double surface_density = evaluate_NH_from_GradRho(cell[target].Gradients.Density,pp[target].KernelRadius,cell[target].Density,pp[target].NumNgb,1,target,pp);
         surface_density *=  UNIT_SURFDEN_IN_CGS; // converts to cgs
-        double effective_area = 2.3 * PROTONMASS_CGS / surface_density; // since cooling rate is ultimately per-particle, need a particle-weight here
+        double effective_area = (PROTONMASS_CGS / HYDROGEN_MASSFRAC) / surface_density; // Q is per H nucleus (nHcgs counts HYDROGEN_MASSFRAC*rho/m_p), so the slab rate per unit mass is weighted by the mass per H nucleus
         double kappa_eff; // effective kappa, accounting for metal abundance, temperature, and density //
 	
 	    kappa_eff = rt_kappa_adaptive_IR_band(target,T,T,0,1, pp, cell) / UNIT_SURFDEN_IN_CGS; // will return simple opacity law kappa = 0.1cm^2/g (T/10K)^2, capped at 5 cm^2/g, in code units [convert to physical here]

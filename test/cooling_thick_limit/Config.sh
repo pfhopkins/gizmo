@@ -1,0 +1,9 @@
+# STARFORGE cooling without radiative transfer: the build in which CoolingRate applies its optically-thick limiter.
+SINGLE_STAR_STARFORGE_DEFAULTS
+MAGNETIC
+COOLING
+METALS
+COOL_METAL_LINES_BY_SPECIES
+BOX_PERIODIC
+GRAVITY_NOT_PERIODIC
+ADAPTIVE_TREEFORCE_UPDATE=0.0625
