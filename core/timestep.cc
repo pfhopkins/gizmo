@@ -606,6 +606,9 @@ integertime get_timestep(int p,		/*!< particle index */
     if((P[p].Type == 0) && (P[p].Mass > 0))
         {
             csnd = 0.5 * CellP[p].MaxSignalVel ;
+#if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF)
+            csnd = DMAX(csnd, CellP[p].effective_soundspeed()); /* the one-sided pair signal speed can fall to the cell's own sound speed, i.e. half of c_i + c_j: keep the Courant speed at least c_s */
+#endif
             double L_particle = P[p].Get_Particle_Size();
             dt_courant = All.CourantFac * (L_particle*All.cf_atime) / csnd;
 #if defined(SINK_WIND_SPAWN) && !defined(SINK_RIAF_SUBEDDINGTON_MODEL)
