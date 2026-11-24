@@ -30,6 +30,49 @@ static constexpr uint64_t SINK_SEED_MASS_RNG_SALT = gizmo_loop_rng_salt("sink_se
 
 #ifdef GALSF // top-level switch for compiling the routines below //
 
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+/* Sinks are identified by P.ID alone (accretion, mergers, the event ledger), but a sink keeps the ID of the cell
+   it formed from, and some cells share theirs: SN ejecta cells all get one ID, and split daughters keep their
+   parent's. A sink formed from such a cell gets a fresh ID instead: above every ID present when the run started,
+   interleaved over ranks so no two ranks hand out the same one. Recomputed at every start, so nothing to save. */
+static MyIDType fresh_sink_id_base = 0, fresh_sink_id_count = 0;
+
+void init_fresh_sink_ids(void)
+{
+    unsigned long long id_max_local = 0, id_max = 0;
+    for(int i = 0; i < NumPart; i++)
+    {
+#ifdef SINK_WIND_SPAWN
+        if(P[i].ID == All.SpawnedWindCellID || P[i].ID == All.SpawnedWindCellID + 1) {continue;} /* shared by design */
+#endif
+        if((unsigned long long) P[i].ID > id_max_local) {id_max_local = (unsigned long long) P[i].ID;}
+    }
+    MPI_Allreduce(&id_max_local, &id_max, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    fresh_sink_id_base = (MyIDType) id_max + 1; fresh_sink_id_count = 0;
+}
+
+static int sink_needs_fresh_id(int i)
+{
+    if(P[i].ID_child_number != 0) {return 1;} /* split daughter: shares its parent's ID */
+#ifdef SINK_WIND_SPAWN
+    if(P[i].ID == All.SpawnedWindCellID + 1) {return 1;} /* spawned cell at the nominal mass, e.g. SN ejecta */
+#endif
+    return 0;
+}
+
+static MyIDType new_fresh_sink_id(void)
+{
+    MyIDType id;
+    do {id = fresh_sink_id_base + (MyIDType) ThisTask + (MyIDType) NTask * fresh_sink_id_count++;}
+#ifdef SINK_WIND_SPAWN
+    while(id == All.SpawnedWindCellID || id == All.SpawnedWindCellID + 1);
+#else
+    while(0);
+#endif
+    return id;
+}
+#endif
+
 
 #if defined(GALSF_SFR_IMF_VARIATION) || defined(GALSF_SFR_IMF_SAMPLING)
 /* function to determine what the IMF of a new star particle will be, based
@@ -601,6 +644,7 @@ void star_formation_parent_routine(void)
                         {
                             P[i_star].Mass = CellP[i_star].Mass; /* sync mass before type conversion */
                             P[i_star].Type = 5;
+                            if(sink_needs_fresh_id(i_star)) {P[i_star].ID = new_fresh_sink_id();}
                             num_sink_formed++;
                             P[i_star].Sink_Mass = DMAX(All.SeedSinkMass, DMIN(0.5*P[i_star].Mass , 0.01/UNIT_MASS_IN_SOLAR)); // if desired to make this appreciable fraction of particle mass, please do so in params file
                             P[i_star].Sink_Formation_Mass = P[i_star].Mass; // save the mass we had at the time of sink formation, because we will use this later to understand how the sink has grown

@@ -482,6 +482,9 @@ void begrun(void)
   long_range_init_regionsize();
 #endif
   reconstruct_timebins();
+#if defined(GALSF) && defined(SINGLE_STAR_SINK_DYNAMICS)
+  init_fresh_sink_ids(); /* every start: needs the particles, read or restored above */
+#endif
 
 
 #ifndef BOX_SHEARING

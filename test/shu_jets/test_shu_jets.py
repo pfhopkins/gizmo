@@ -464,3 +464,62 @@ def test_shu_no_jets_no_accretion_outflow(num_mpi_ranks, num_omp_threads):
         m0 = f0["PartType0/Masses"][:].sum() + (f0["PartType5/Masses"][:].sum() if "PartType5" in f0 else 0.0)
         m1 = f1["PartType0/Masses"][:].sum() + f1["PartType5/Masses"][:].sum()
     assert abs(m1 - m0) / m0 < 1e-6, f"gas + sink mass not conserved: {m0:.8f} -> {m1:.8f}"
+
+
+# Sinks are identified by P.ID alone, and a sink formed from a cell takes its ID, but some cells share theirs
+# (every SN ejecta cell gets one ID; split daughters keep their parent's). Two collapsing cores whose central
+# cells carry the ejecta ID must still give two sinks with different IDs.
+SPAWNED_CELL_ID = 1913298393  # All.SpawnedWindCellID; ejecta cells get this + 1
+TWO_CORES = JETS + ISOTHERMAL + ("SHU_JETS_TWO_CORES",)
+
+
+def make_two_core_ics(ic_file, subsample=1, offset=0.6, r_shared=0.005):
+    """Two copies of the rotating core, every `subsample`-th cell at `subsample` times the mass, at +/- offset
+    pc along x. Cells within r_shared pc of either centre get the ejecta ID; all others are numbered 1..N."""
+    with h5py.File(generate_ics(), "r") as f:
+        g = f["PartType0"]
+        sel = np.arange(0, g["Masses"].shape[0], subsample)
+        fields = {k: g[k][:][sel] for k in g.keys()}
+        box = float(f["Header"].attrs["BoxSize"])
+    fields["Masses"] = fields["Masses"] * subsample
+    x = fields["Coordinates"].astype(np.float64)
+    centre = np.average(x, weights=fields["Masses"], axis=0)
+    parts, shared = [], []
+    for sign in (-1, 1):
+        shift = np.array([sign * offset, 0.0, 0.0])
+        parts.append({k: (v + shift if k == "Coordinates" else v) for k, v in fields.items()})
+        shared.append(np.linalg.norm(x - centre, axis=1) < r_shared)
+    out = {k: np.concatenate([p[k] for p in parts]) for k in fields}
+    n = len(out["Masses"])
+    ids = np.arange(1, n + 1, dtype=np.uint32)
+    ids[np.concatenate(shared)] = SPAWNED_CELL_ID + 1
+    out["ParticleIDs"] = ids
+    with h5py.File(ic_file, "w") as F:
+        h = F.create_group("Header").attrs
+        h["NumPart_ThisFile"] = [n, 0, 0, 0, 0, 0]
+        h["NumPart_Total"] = [n, 0, 0, 0, 0, 0]
+        h["NumPart_Total_HighWord"] = [0, 0, 0, 0, 0, 0]
+        h["MassTable"] = [0, 0, 0, 0, 0, 0]
+        h["BoxSize"] = box
+        h["Time"] = 0.0
+        h["Redshift"] = 0.0
+        h["NumFilesPerSnapshot"] = 1
+        g = F.create_group("PartType0")
+        for k, v in out.items():
+            g.create_dataset(k, data=v)
+    return int(np.concatenate(shared).sum())
+
+
+@pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(),))
+@pytest.mark.parametrize("num_omp_threads", (default_omp_threads(),))
+def test_shu_jets_two_cores_sink_ids(num_mpi_ranks, num_omp_threads):
+    n_shared = make_two_core_ics(TEST_DIR / "shu_jets_two_cores_ics.hdf5")
+    build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags=TWO_CORES,
+                       param_overrides={"InitCondFile": "shu_jets_two_cores_ics", "TimeMax": 1.5e-3,
+                                        "TimeBetSnapshot": 5e-4, "TimeBetStatistics": 5e-4})
+    with h5py.File(get_final_snapshot(TEST_NAME, TWO_CORES), "r") as f:
+        ids = np.array(f["PartType5/ParticleIDs"]) if "PartType5" in f else np.array([])
+        pos = np.array(f["PartType5/Coordinates"]) if "PartType5" in f else np.zeros((0, 3))
+    print(f"\n  {n_shared} cells carry the ejecta ID; sinks: IDs {ids.tolist()}, x {pos[:, 0].round(3).tolist()}")
+    assert len(ids) >= 2, f"expected a sink in each core, got {len(ids)}"
+    assert len(np.unique(ids)) == len(ids), f"sinks share IDs: {ids.tolist()}"
