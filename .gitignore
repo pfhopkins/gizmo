@@ -27,6 +27,8 @@ test/*/*.params-usedvalues
 test/*/test_*.out
 test/*/test_*.err
 test/*/__pycache__/
+# python_src/gizmo/__pycache__ and test/__pycache__ too: pytest rewrites them on every run
+__pycache__/
 test/*/*.png
 python_src/gizmo.egg-info/
 
