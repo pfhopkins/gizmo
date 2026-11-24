@@ -528,6 +528,7 @@ void init(void)
             if(RestartFlag == 0)
             {
                 P[i].Sink_Mass = All.SeedSinkMass;
+                P[i].Sink_Mdot = 0; /* not carried by initial conditions */
                 P[i].Sink_Formation_Mass = P[i].Mass;
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
                 P[i].Sink_Mdot_ROI = 0;
@@ -540,7 +541,10 @@ void init(void)
                 if(P[i].ProtoStellarRadius_inSolar <= 0) {P[i].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(P[i].Sink_Mass);} /* initialize protostellar radius if not set */
                 singlestar_subgrid_protostellar_evolution_update_track(i,0,0);
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
-                P[i].ZAMS_Mass = P[i].Sink_Mass;
+#ifdef INPUT_READ_SINKPROPS
+                if(!(P[i].ZAMS_Mass > 0)) /* keep a value read from the initial conditions */
+#endif
+                {P[i].ZAMS_Mass = P[i].Sink_Mass;}
                 calculate_individual_stellar_luminosity(P[i].Sink_Mdot, P[i].Sink_Mass, i);
 #endif                
 #endif
@@ -548,7 +552,10 @@ void init(void)
                 P[i].Sink_Dust_Mass = 0;
 #endif
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
-                P[i].SinkRadius = KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER * SinkParticle_GravityKernelRadius;
+#ifdef INPUT_READ_SINKPROPS
+                if(!(P[i].SinkRadius > 0)) /* keep a value read from the initial conditions */
+#endif
+                {P[i].SinkRadius = KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER * SinkParticle_GravityKernelRadius;}
 #endif
 #ifdef SINK_ALPHADISK_ACCRETION
                 P[i].Sink_Mass_Reservoir = All.SeedReservoirMass;
