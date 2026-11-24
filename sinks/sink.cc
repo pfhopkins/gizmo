@@ -951,6 +951,8 @@ void sink_final_operations(void)
 /* check promotion and clipping flags */
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
         singlestar_subgrid_protostellar_evolution_update_track(n, dm, dt); // a sink left with no mass is removed, and All.TotSinks updated, by the next rearrange_particle_sequence()
+#elif defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        P[n].MaxFeedbackVel = single_star_feedback_velocity_fortimestep(n); /* the track update above sets this when it is compiled; otherwise the start-up placeholder would stay */
 #endif
         
     } // for(i=0; i<N_active_loc_Sink; i++)
