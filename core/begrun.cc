@@ -3064,6 +3064,8 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
 #ifdef TURB_DRIVING
       StTPrev /= 2;
 #endif
+      if(All.HighestActiveTimeBin > 0) {All.HighestActiveTimeBin--;} /* bin indices move down with the particles' bins */
+      if(All.HighestOccupiedTimeBin > 0) {All.HighestOccupiedTimeBin--;}
 
     for(i = 0; i < NumPart; i++)
 	{
@@ -3091,5 +3093,8 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
     /* the tree restored from the restart files carries node times on the old timeline */
     if(Nodes_base && Extnodes_base) {for(i = 0; i < Numnodestree; i++) {Nodes_base[i].Ti_current /= 2; Extnodes_base[i].Ti_lastkicked /= 2;}}
   }
+  /* the flags restored from the restart files mark the bins that were synchronised in the old bin numbering;
+     left as they are, particles in the middle of a step would be treated as active */
+  for(i = 1, TimeBinActive[0] = 1; i < TIMEBINS; i++) {TimeBinActive[i] = ((All.Ti_Current % GET_INTEGERTIME_FROM_TIMEBIN(i)) == 0) ? 1 : 0;}
   All.TimeMax = TimeMax_new;
 }
