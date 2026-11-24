@@ -73,6 +73,7 @@ void restart(int modus)
 #endif 
     
     if(modus == 0) {sink_ledger_flush();} /* so the sink ledger holds every event up to this restart point */
+    if(modus == 0) {force_flush_motion_bounds();} /* top-level bounds raised since this step's flush are still waiting, in process memory only, to reach the other ranks' copies: a resumed run would never deliver them. Collective, like this call */
     if(ThisTask == 0 && modus == 0) // writing re-start files: move old files to .bak
     {
         snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/restartfiles", All.OutputDir);
