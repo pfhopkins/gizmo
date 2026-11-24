@@ -439,7 +439,7 @@ int addFB_evaluate(int target, int mode, int *exportflag, int *exportnodecount, 
 #endif
                 /* inject the post-shock energy and momentum (convert to specific units as needed first) */
                 e_shock *= 1 / Mass_j;
-                InternalEnergy_j += e_shock;
+                InternalEnergy_j = InternalEnergy_j * (mj_preshock / Mass_j) + e_shock; /* ejecta bring no thermal energy of their own: dilute the cell's specific energy by the added mass */
                 /* inject momentum */
                 double m_ej_input = pnorm * local.Msne;
                 /* appropriate factor for the ejecta being energy-conserving inside the cooling radius (or KernelRadius, if thats smaller) */
