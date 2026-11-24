@@ -1446,6 +1446,9 @@ int GasGrad_evaluate(int target, int mode, int *exportflag, int *exportnodecount
     kernel_hinv(kernel.h_i, &hinv, &hinv3, &hinv4);
     int sph_gradients_flag_i = 0;
     if(local.Mass < 0) {sph_gradients_flag_i=1; local.Mass*=-1;}
+#ifdef MHD_CONSTRAINED_GRADIENT
+    if(SHOULD_I_USE_SPH_GRADIENTS(local.ConditionNumber)) {sph_gradients_flag_i=1;} /* the later passes zero the mass of unflagged cells, and with it the sign that carries this flag */
+#endif
     double V_i;
     V_i = local.Mass / local.GQuant.Density;
 
