@@ -44,6 +44,9 @@ void init(void)
     set_cosmo_factors_for_current_time();
 
     if(RestartFlag != 1) {All.MinMassForParticleMerger = 0; All.MaxMassForParticleSplit = 0;}
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT) || defined(SNE_BROADCAST_TIMESTEP)
+    if(RestartFlag != 1) {All.MeanGasParticleMass = 0;} /* 0 = not in the file header */
+#endif
 
     if(RestartFlag == 3 && RestartSnapNum < 0)
     {
@@ -1066,6 +1069,9 @@ void init(void)
            Sink_Formation_Mass and silently disabled the sink-merger mass ceiling (10x this value):
            every comparison against NaN is false, so arbitrarily massive stars became mergeable on
            proximity alone. 0 keeps the ceiling closed, which is the intended behaviour. */
+        double mpi_meanmass_read; /* from the header of a snapshot (set on the ranks that read it): the value the run started with. The cells present now include spawned ones */
+        MPI_Allreduce(&All.MeanGasParticleMass, &mpi_meanmass_read, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(mpi_meanmass_read > 0) {All.MeanGasParticleMass = mpi_meanmass_read;} else
         All.MeanGasParticleMass = (mpi_Ngas > 0) ? mpi_mass_tot/( (double)mpi_Ngas ) : 0;
 #endif
 #ifdef SINGLE_STAR_SINK_DYNAMICS

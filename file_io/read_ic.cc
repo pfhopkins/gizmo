@@ -1591,6 +1591,11 @@ void read_header_attributes_in_hdf5(char *fname)
 #endif
     
     /* things that are not part of the header 'structure' we define in-code, but used in the hdf5 headers and wanted for read here, can be read below */
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT) || defined(SNE_BROADCAST_TIMESTEP)
+    if(H5Aexists(hdf5_headergrp, "Mean_Gas_Cell_Mass_Of_Initial_Conditions") > 0) {
+        hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Mean_Gas_Cell_Mass_Of_Initial_Conditions");
+        H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MeanGasParticleMass); H5Aclose(hdf5_attribute);}
+#endif
     if(H5Aexists(hdf5_headergrp, "Minimum_Mass_For_Cell_Merge")) { /* test for existence of this field */
         hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Minimum_Mass_For_Cell_Merge"); /* open it */
         H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MinMassForParticleMerger); H5Aclose(hdf5_attribute);} /* read it and close */
