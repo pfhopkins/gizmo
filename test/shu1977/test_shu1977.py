@@ -19,7 +19,7 @@ from matplotlib import pyplot as plt
 import h5py
 from meshoid import Meshoid
 from gizmo.test import (build_and_run_test, flush_colorbar, assert_final_time,
-                        get_final_snapshot, default_omp_threads, clean_test_outputs,
+                        get_final_snapshot, default_omp_threads, default_mpi_ranks, clean_test_outputs,
                         variant_output_dir)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -49,7 +49,7 @@ def plot_shu1977_density_slice(coords, rho, boxsize, output_dir="."):
     plt.close(fig)
 
 
-@pytest.mark.parametrize("num_mpi_ranks", (8,))
+@pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(max_ranks=8),))  # ranks x threads must fit the machine
 @pytest.mark.parametrize("num_omp_threads", (default_omp_threads(),))
 @pytest.mark.parametrize(
     "extra_config_flags",
