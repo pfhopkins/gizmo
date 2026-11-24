@@ -37,8 +37,8 @@ HII_REGION_NAME = "HII_region"
 T_HII_MIN = 7000.0
 T_HII_MAX = 11000.0
 
-# Size, ionized mass and radial momentum of the HII region at TimeMax, against values measured on the unmodified code
-# (starforge_dev 46a591299, 4 ranks x 2 threads). Three identical runs of the HII_region setup repeated them to
+# Size, ionized mass and radial momentum of the HII region at TimeMax, against values measured with starforge_dev
+# 46a591299 (4 ranks x 2 threads). Three identical runs of the HII_region setup repeated them to
 # 0.2% (r_IF 5.334-5.343 pc), 1.5% (ionized mass 211-214 Msun) and 0.5% (radial momentum 8085-8124 Msun km/s), while
 # the peak temperature asserted above moved by 600 K (10120-10720 K). Each window is >10x that spread and narrower than
 # the errors it is there for: r_IF ~ Q^(1/3), so 4% in r_IF is 12% in the ionizing photon rate; 10% in ionized mass;
