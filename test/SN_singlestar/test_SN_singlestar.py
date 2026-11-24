@@ -208,3 +208,36 @@ def test_SN_singlestar(num_mpi_ranks, num_omp_threads, extra_config_flags):
 
     # Outflow at the shock
     assert vr_binned[i_peak] > 0, f"No outflow at shock: vr = {vr_binned[i_peak]}"
+
+
+def _final_radial_momentum(extra_config_flags):
+    """(time, radial gas momentum about the star) of a variant's last snapshot, or None if it has not run"""
+    snaps = sorted(glob(f"{variant_output_dir(TEST_NAME, extra_config_flags)}/snapshot_*.hdf5"))
+    if not snaps:
+        return None
+    time, _, _, _, _, vr = load_snapshot_radial(snaps[-1])
+    with h5py.File(snaps[-1], "r") as F:
+        masses = F["PartType0/Masses"][:]
+    return time, float(np.sum(masses * vr))
+
+
+def test_SN_singlestar_radiative_momentum():
+    """The radiative remnant's momentum must not depend on whether the build carries radiation.
+
+    With cooling the remnant is past shell formation long before TimeMax (t_sf ~ 0.004 at n_H = 100), so its
+    radial momentum, not a Sedov radius, is what the run determines. The star explodes on the first step and
+    emits nothing afterwards, so the 'rad' build differs from the 'cooling' build only in how the gas cools,
+    and both must give the same terminal momentum: measured 2.6% apart. Needs both variants to have run.
+    """
+    a = _final_radial_momentum(("COOLING",))
+    b = _final_radial_momentum(("COOLING", "SINGLE_STAR_FB_RAD"))
+    if a is None or b is None:
+        pytest.skip("needs both the cooling and the rad variant to have run")
+    if abs(a[0] - b[0]) > 1e-6 * abs(a[0]):
+        pytest.skip(f"the two variants end at different times ({a[0]:.6g}, {b[0]:.6g}); rerun both")
+    ratio = b[1] / a[1]
+    print(f"radial momentum at t = {a[0]:.4g}: cooling {a[1]:.5g}, rad {b[1]:.5g} Msun km/s, ratio {ratio:.4f}")
+    assert abs(ratio - 1.0) < 0.10, (
+        f"radial momentum of the remnant: {b[1]:.5g} with radiation compiled in against {a[1]:.5g} without "
+        f"(ratio {ratio:.3f}); the two builds cool the hot interior differently"
+    )
