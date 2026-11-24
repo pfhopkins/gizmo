@@ -538,6 +538,7 @@ extern struct global_data_all_processes
 
   int HighestActiveTimeBin;
   int HighestOccupiedTimeBin;
+  int LowestOccupiedTimeBin;	/*!< lowest occupied timebin over all tasks at the last sync point */
 
   /* parameters determining output frequency */
   int SnapshotFileCount;	/*!< number of snapshot that is written next */

@@ -659,6 +659,8 @@ void find_next_sync_point_and_drift(void)
     for(n = 0; n < TIMEBINS; n++) {bincount_loc[n] = TimeBinCount[n];}
     MPI_Allreduce(bincount_loc, bincount_glob, TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
   }
+  for(n = 0; n < TIMEBINS; n++) {if(bincount_glob[n]) {break;}}
+  All.LowestOccupiedTimeBin = (n < TIMEBINS) ? n : 0;
   for(n = 0, ti_next_kick = TIMEBASE, highest_occupied_bin = 0; n < TIMEBINS; n++)
     {
       if(bincount_glob[n])

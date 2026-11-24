@@ -1070,8 +1070,7 @@ integertime get_timestep(int p,		/*!< particle index */
         }
         if(P[p].StellarAge == All.Time)
         {   // want a brand new sink to be on the lowest occupied timebin
-            long bin; for(bin = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin] > 0) break;}
-            double dt_min =  get_physical_timestep_from_timebin(bin, p);
+            double dt_min =  get_physical_timestep_from_timebin(All.LowestOccupiedTimeBin, p); // over all tasks, not this task's own particles
             if(dt > dt_min && dt_min > 0) dt = 1.01 * dt_min;
         }
 #endif // SINGLE_STAR_TIMESTEPPING
