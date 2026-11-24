@@ -484,7 +484,7 @@ int hydro_force_evaluate(int target, int mode, int *exportflag, int *exportnodec
 #ifdef WAKEUP
                 if(!(TimeBinActive[P[j].TimeBin]))
                 {
-                    if(kernel.vsig > WAKEUP*CellP[j].MaxSignalVel) {
+                    if(DMAX(kernel.vsig, vsig_j) > WAKEUP*CellP[j].MaxSignalVel) { /* a one-sided vsig is the signal reaching i; the sleeping j is tested against the one reaching it too */
                         #pragma omp atomic write
                         P[j].wakeup = (short int)(local.TimeBin + 1);
                         #pragma omp atomic write
