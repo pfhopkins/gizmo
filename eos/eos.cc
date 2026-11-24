@@ -529,6 +529,33 @@ double Get_Gas_Mean_Molecular_Weight_mu(double T_guess, double rho, double *xH0,
 void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #ifdef MHD_NON_IDEAL
+#ifdef MHD_NON_IDEAL_FIXED_COEFFICIENTS
+    /* prescribed coefficients (code units) for idealised tests, in place of the ionization model below:
+       eta_AD = ETA_AD + ETA_AD_PER_VA2 * B^2/rho, eta_Ohm = ETA_OHM + ETA_OHM_PER_AD * eta_AD, eta_Hall = ETA_HALL */
+#ifndef MHD_NON_IDEAL_FIXED_ETA_AD
+#define MHD_NON_IDEAL_FIXED_ETA_AD 0
+#endif
+#ifndef MHD_NON_IDEAL_FIXED_ETA_AD_PER_VA2
+#define MHD_NON_IDEAL_FIXED_ETA_AD_PER_VA2 0
+#endif
+#ifndef MHD_NON_IDEAL_FIXED_ETA_OHM
+#define MHD_NON_IDEAL_FIXED_ETA_OHM 0
+#endif
+#ifndef MHD_NON_IDEAL_FIXED_ETA_OHM_PER_AD
+#define MHD_NON_IDEAL_FIXED_ETA_OHM_PER_AD 0
+#endif
+#ifndef MHD_NON_IDEAL_FIXED_ETA_HALL
+#define MHD_NON_IDEAL_FIXED_ETA_HALL 0
+#endif
+    {
+        double vA2 = cell[i].Bfield().norm_sq() / cell[i].Density;
+        double eta_ad = (MHD_NON_IDEAL_FIXED_ETA_AD) + (MHD_NON_IDEAL_FIXED_ETA_AD_PER_VA2) * vA2;
+        cell[i].Eta_MHD_OhmicResistivity_Coeff = (MHD_NON_IDEAL_FIXED_ETA_OHM) + (MHD_NON_IDEAL_FIXED_ETA_OHM_PER_AD) * eta_ad;
+        cell[i].Eta_MHD_HallEffect_Coeff = (MHD_NON_IDEAL_FIXED_ETA_HALL);
+        cell[i].Eta_MHD_AmbiPolarDiffusion_Coeff = eta_ad;
+        return;
+    }
+#endif
 #ifdef COOLING // only try to get self-consistent resistivities after the first timestep, when we have calculated the self-consistent ionization state - on the first timestep default to 0 (=ideal MHD)
     if(All.Time <= All.TimeBegin) {cell[i].Eta_MHD_OhmicResistivity_Coeff = cell[i].Eta_MHD_HallEffect_Coeff = cell[i].Eta_MHD_AmbiPolarDiffusion_Coeff = 0; return;} // =0 on the first timestep, since we don't know the ionization yet
 #endif
