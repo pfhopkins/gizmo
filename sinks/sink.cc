@@ -710,9 +710,6 @@ int sink_isactive(int i)
 void sink_final_operations(void)
 {
     int i, k, n, bin; double dt, mass_disk, mdot_disk, MgasBulge, MstarBulge, r0; k=0;
-#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-    int count_sink_elim=0, tot_sink_elim;
-#endif
 
 #ifdef SINK_REPOSITION_ON_POTMIN
     for (int n : ActiveParticleList)
@@ -953,16 +950,10 @@ void sink_final_operations(void)
 
 /* check promotion and clipping flags */
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-        singlestar_subgrid_protostellar_evolution_update_track(n, dm, dt);
-        if((P[n].Type!=5) || (P[n].Mass<=0) || !isfinite(P[n].Mass)) {count_sink_elim++;} // our subroutine has promoted or removed this sink: one fewer BH-type particle exists now //
+        singlestar_subgrid_protostellar_evolution_update_track(n, dm, dt); // a sink left with no mass is removed, and All.TotSinks updated, by the next rearrange_particle_sequence()
 #endif
         
     } // for(i=0; i<N_active_loc_Sink; i++)
-
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-    MPI_Allreduce(&count_sink_elim, &tot_sink_elim, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    All.TotSinks -= tot_sink_elim;
-#endif
 
 }
 

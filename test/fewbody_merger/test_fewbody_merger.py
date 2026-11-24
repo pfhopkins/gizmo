@@ -116,3 +116,26 @@ def test_merger_keeps_survivor_stage_clock():
         ids, mass, clock = (np.array(g[k])[live][o] for k in ("ParticleIDs", "Masses", "StellarFormationTime"))
     assert list(ids) == [1, 3, 4] and mass[0] == pytest.approx(M_A + M_B, rel=1e-6, abs=0), f"expected sink 2 merged into sink 1, got IDs {ids}, masses {mass}"
     assert clock[0] == pytest.approx(clocks[0], abs=1e-12), f"the survivor's stage clock went from {clocks[0]} to {clock[0]} (the absorbed sink's was {clocks[1]})"
+
+
+def test_merger_sink_count():
+    """The sink count written to sinks.txt (All.TotSinks) must equal the number of live sinks after a merger.
+
+    Built with protostellar evolution (implied by SINGLE_STAR_FB_JETS), the configuration in which a sink
+    merged away while active was once counted out twice. sinks.txt is written only while some sink
+    accretes, so every sink starts with a small reservoir to drain; Sink_outflow_particlemass is set far
+    above the jet mass that reservoir can supply, so no cell is spawned into the gas-free box.
+    """
+    flags = ("SINGLE_STAR_FB_JETS",)
+    _write_ic()
+    build_and_run_test(TEST_NAME, 1, 1, extra_config_flags=flags,
+                       param_overrides={"SeedReservoirMass": 1e-4, "Sink_outflow_particlemass": 1.0})
+
+    with h5py.File(get_final_snapshot(TEST_NAME, flags), "r") as f:
+        n_live = int(np.sum(np.array(f["PartType5/Masses"]) > 0))
+    assert n_live == 3, f"expected the pair to merge, leaving 3 sinks; found {n_live}"
+    rows = np.atleast_2d(np.loadtxt(f"{variant_output_dir(TEST_NAME, flags)}/sinks.txt"))
+    assert len(rows) > 0, "sinks.txt is empty: no sink accreted, so the count was never written"
+    counts = rows[:, 1].astype(int)
+    print(f"\n  sinks.txt counts over time: {sorted(set(counts.tolist()))}, last {counts[-1]}; live sinks {n_live}")
+    assert counts[-1] == n_live, f"sinks.txt reports {counts[-1]} sinks, the snapshot holds {n_live}"
