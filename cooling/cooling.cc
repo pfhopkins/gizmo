@@ -533,7 +533,13 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     u = u_upper = u_lower =  u_old; /* initialize values */
     COOL_ITER_COUNT(0);
     double u_last_evaluated = -1; /* energy the rate function was last evaluated at (the cell carries that evaluation's side effects) */
-    auto du_residual = [&](double du) {COOL_ITER_COUNT(1); u_last_evaluated = u_old+du; return du - ratefact * CoolingRateFromU(u_old+du, rho, ne_guess, ne_eval, target, pp, cell) * dt;}; // solved for the change in u, so the tolerance is relative to the change
+#ifdef RT_INFRARED
+    const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve admits only the equilibrium on the side it is entered from, and writes its answer back: each trial energy must enter it from the start-of-step value, not from wherever the previous trial left it */
+    auto rate_of_u = [&](double u_trial) {cell[target].Dust_Temperature = Tdust_entry; return CoolingRateFromU(u_trial, rho, ne_guess, ne_eval, target, pp, cell);};
+#else
+    auto rate_of_u = [&](double u_trial) {return CoolingRateFromU(u_trial, rho, ne_guess, ne_eval, target, pp, cell);};
+#endif
+    auto du_residual = [&](double du) {COOL_ITER_COUNT(1); u_last_evaluated = u_old+du; return du - ratefact * rate_of_u(u_old+du) * dt;}; // solved for the change in u, so the tolerance is relative to the change
     double du_net = du_residual(u - u_old), du_net_upper = du_net, du_net_lower = du_net;
 
     /* bracketing */
@@ -573,7 +579,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
        solve from its own answer: identical to within the solvers' tolerances, not bit-identical. */
     if(u != u_last_evaluated)
 #endif
-    {COOL_ITER_COUNT(1); CoolingRateFromU(u, rho, ne_guess, ne_eval, target, pp, cell);} /* evaluate at converged u to ensure ne_eval and other side-effects are consistent with the final answer */
+    {COOL_ITER_COUNT(1); rate_of_u(u);} /* evaluate at converged u to ensure ne_eval and other side-effects are consistent with the final answer */
 
     double specific_energy_codeunits_toreturn = u / UNIT_SPECEGY_IN_CGS;    /* in internal units */
     cell[target].Ne = *ne_eval;
