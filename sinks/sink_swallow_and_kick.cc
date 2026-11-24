@@ -705,12 +705,13 @@ void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<d
     }
 #if defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     else if (mode==2){ //random 3-axis isotropized - spawn along z axis, then y, then x
-        if(((P[i].ID_generation-1) % 6) == 0) { // need to generate a brand new coordinate frame
+        int wind_axis = ((P[i].ID_generation-1) / 2) % 3; // counts spawned pairs, so the three axes are cycled whatever the parity of the generation counter
+        if(wind_axis == 0) { // need to generate a brand new coordinate frame
             static constexpr uint64_t ISOTROPIZED_WIND_BASIS_RNG_SALT = gizmo_loop_rng_salt("isotropized_wind_basis");
             get_random_orthonormal_basis(i, ISOTROPIZED_WIND_BASIS_RNG_SALT, (uint64_t)All.Ti_Current, nx, ny, nz);
             veldir = nz; for(k=0; k<3; k++) {P[i].Wind_direction[k]=nx[k]; P[i].Wind_direction[k+3]=ny[k];} dpdir = veldir;
         }
-        else if(((P[i].ID_generation-1) % 6) == 2) {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k];} dpdir = veldir;}
+        else if(wind_axis == 1) {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k];} dpdir = veldir;}
         else {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k+3];} dpdir = veldir;}
     }
 #endif
