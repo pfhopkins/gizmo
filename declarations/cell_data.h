@@ -347,6 +347,8 @@ extern struct gas_cell_data
 #ifdef RT_INFRARED
     MyFloat Radiation_Temperature; /* IR radiation field temperature (evolved variable ^4 power, for convenience) */
     MyFloat Dt_Rad_E_gamma_T_weighted_IR; /* IR radiation temperature-weighted time derivative of photon energy (evolved variable ^4 power, for convenience) */
+    MyFloat Dt_Rad_E_gamma_IR_inflow; /* gross IR energy inflow rate: the sum over the faces through which energy enters the cell */
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR_inflow; /* the same, each face weighted by 1/T_rad of the donor cell: their ratio is the temperature of the incoming radiation */
     MyFloat Dust_Temperature; /* Dust temperature (evolved variable ^4 power, for convenience) */
 #ifdef COOLING
     MyFloat Radiation_Temperature_CoolingWeighted; /* Radiation temperature weighted to combine dust+gas emission with existing SED in cooling solver */

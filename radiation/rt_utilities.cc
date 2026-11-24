@@ -813,7 +813,10 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
                     double dE_fac = dt_e_gamma_band * dt_entr; // change in energy from advection
                     double dTE_fac = cell[i].Dt_Rad_E_gamma_T_weighted_IR * dt_entr; // T-weighted change from advection
                     double dE_abs = -e0 * (1. - exp(a0_abs*dt_entr)); // change in energy from absorption
-                    double T_max = DMAX(cell[i].Radiation_Temperature , dE_fac / dTE_fac); 
+                    /* mixing cannot heat the cell above the hotter of its own and the incoming radiation. The net sums cannot give that bound
+                       (inflow at the donors' temperature less outflow at this cell's: for radiation streaming through they nearly cancel) */
+                    double T_inflow = 0; if(cell[i].Dt_Rad_E_gamma_T_weighted_IR_inflow > 0) {T_inflow = cell[i].Dt_Rad_E_gamma_IR_inflow / cell[i].Dt_Rad_E_gamma_T_weighted_IR_inflow;}
+                    double T_max = DMAX(cell[i].Radiation_Temperature , T_inflow);
                     double rfac=1; if(dE_fac < -0.5*(e0+dE_abs)) {rfac=fabs(0.5*(e0+dE_abs))/fabs(dE_fac);} else {if(dE_fac > 0.5*e0) {rfac=0.5*e0/dE_fac;}}
                     dE_fac*=rfac; dTE_fac*=rfac; // limit temperature change from advection to prevent spurious divergences
                     
@@ -1172,6 +1175,7 @@ void rt_set_simple_inits(int RestartFlag)
             if(flag_to_reset_values_on_startup) {CellP[i].Radiation_Temperature = background_isrf_cmb_Teff();} //CellP[i].Dust_Temperature;
 #endif
             CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
+            CellP[i].Dt_Rad_E_gamma_IR_inflow = 0; CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow = 0;
 #endif
 #ifdef RT_CHEM_PHOTOION
             if(flag_to_reset_values_on_startup)

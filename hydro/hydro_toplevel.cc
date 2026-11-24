@@ -350,6 +350,8 @@ struct OUTPUT_STRUCT_NAME
 #endif
 #if defined(RT_INFRARED)
     MyFloat Dt_Rad_E_gamma_T_weighted_IR;
+    MyFloat Dt_Rad_E_gamma_IR_inflow;
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR_inflow;
 #endif
 #if defined(RT_EVOLVE_INTENSITIES)
     MyFloat Dt_Rad_Intensity[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS];
@@ -609,6 +611,8 @@ static inline void out2particle_hydra(struct OUTPUT_STRUCT_NAME *out, int i, int
 #endif
 #if defined(RT_INFRARED)
     CellP[i].Dt_Rad_E_gamma_T_weighted_IR += out->Dt_Rad_E_gamma_T_weighted_IR;
+    CellP[i].Dt_Rad_E_gamma_IR_inflow += out->Dt_Rad_E_gamma_IR_inflow;
+    CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow += out->Dt_Rad_E_gamma_T_weighted_IR_inflow;
 #endif
 #if defined(RT_EVOLVE_INTENSITIES)
     for(k=0;k<N_RT_FREQ_BINS;k++) {int k_dir; for(k_dir=0;k_dir<N_RT_INTENSITY_BINS;k_dir++) {CellP[i].Dt_Rad_Intensity[k][k_dir] += out->Dt_Rad_Intensity[k][k_dir];}}
@@ -1021,6 +1025,7 @@ void hydro_force_initial_operations_preloop(void)
 #endif
 #if defined(RT_INFRARED)
             CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
+            CellP[i].Dt_Rad_E_gamma_IR_inflow = 0; CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow = 0;
 #endif
 #if defined(RT_EVOLVE_FLUX)
             for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_Flux[k] = {};}

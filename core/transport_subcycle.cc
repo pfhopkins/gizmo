@@ -100,6 +100,8 @@ static struct OUTPUT_STRUCT_NAME
 #endif
 #if defined(RT_INFRARED)
     MyFloat Dt_Rad_E_gamma_T_weighted_IR;
+    MyFloat Dt_Rad_E_gamma_IR_inflow;
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR_inflow;
 #endif
 }
 *DATARESULT_NAME, *DATAOUT_NAME;
@@ -154,6 +156,8 @@ void out2particle_transport(struct OUTPUT_STRUCT_NAME *out, int i, int mode, int
 #endif
 #if defined(RT_INFRARED)
     CellP[i].Dt_Rad_E_gamma_T_weighted_IR += out->Dt_Rad_E_gamma_T_weighted_IR;
+    CellP[i].Dt_Rad_E_gamma_IR_inflow += out->Dt_Rad_E_gamma_IR_inflow;
+    CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow += out->Dt_Rad_E_gamma_T_weighted_IR_inflow;
 #endif
 }
 
@@ -177,6 +181,7 @@ void transport_flux_initial_operations(void)
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_INFRARED)
         CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
+        CellP[i].Dt_Rad_E_gamma_IR_inflow = 0; CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow = 0;
 #endif
     }
 }
