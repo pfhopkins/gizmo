@@ -1080,6 +1080,7 @@ extern thread_local struct rt_diag_cool_terms rt_diag_cr;
 void rt_source_injection(void);
 #endif
 MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust);
+double dust_opacity_zone_clip(double Tdust, double Ttarget);
 
 #ifdef TRANSPORT_SUBCYCLE
 void transport_subcycle_build_cache(void);
