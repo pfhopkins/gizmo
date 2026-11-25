@@ -152,6 +152,7 @@ static inline int hbt_descendant_links_ext(const hbt_history_params &par, const 
             if(a[x] != a[y]) {return a[x] < a[y];}
             if(b[x] != b[y]) {return b[x] < b[y];}
             if(rank[x] != rank[y]) {return rank[x] < rank[y];}
+            if(mass && mass[x] != mass[y]) {return mass[x] < mass[y];}   /* rows equal in all keys have equal weight and mass: their order cannot change a sum */
             return x < y;});
     };
     sorted_by(prev_sub, curr_sub, prev_rank);
