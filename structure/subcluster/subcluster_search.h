@@ -1,0 +1,162 @@
+#ifndef SUBCLUSTER_SEARCH_H
+#define SUBCLUSTER_SEARCH_H
+/* SUBCLUSTER search of one host (host code, no MPI, no GIZMO globals): stars-only FOF, then per candidate group:
+   multiples, gas near its stars as a constant external potential, unbinding of the candidate's nodes (single stars and
+   centres of mass of multiples) with hbt_unbind_ext, expansion to stars, properties. See subcluster_core.h. */
+#include "subcluster_core.h"
+#include "../hbt/hbt_tree_potential.h"
+
+struct subcluster_catalogue
+{
+    /* per cluster */
+    std::vector<long> nstar, nmultiple, member_offset;
+    std::vector<double> mass, pos, vel, rhalf, sigma, gas_mass; /* pos: comoving, of the member at the potential minimum; vel: code units, mass-weighted;
+                                                                  rhalf, sigma: physical; gas_mass: gas counted in the potential */
+    std::vector<long> member;                                   /* particle indices of the bound stars, most bound first, cluster after cluster */
+    /* per multiple of a cluster: members as particle index (>= 0) or -(row + 1) of an earlier row of this table */
+    std::vector<long> mult_cluster, mult_a, mult_b;
+    std::vector<double> mult_sma, mult_ecc, mult_ebind;
+    /* counts */
+    long nfof, ncandidate, ndissolved, ninvalid;                /* FOF groups, groups of at least min_stars, candidates left below min_stars, candidates with invalid input */
+    int status;                                                 /* 0, or the negative return value of subcluster_fof */
+    long ncluster() const {return (long)nstar.size();}
+};
+
+/* mass of the particles list[0..n) within comoving distance R of centre */
+static inline double subcluster_enclosed_mass(const hbt_particles &q, const long *list, long n, const double *centre, double box, double R)
+{
+    double m = 0;
+    for(long i = 0; i < n; i++)
+    {
+        double r2 = 0;
+        for(int k = 0; k < 3; k++) {const double dx = hbt_nearest(q.pos[3 * list[i] + k] - centre[k], box); r2 += dx * dx;}
+        if(r2 <= R * R) {m += q.mass[list[i]];}
+    }
+    return m;
+}
+
+/* Clusters among the stars[0..nstars) of one host; gas[0..ngas) is the host's gas (may be empty).
+   up: G, cosmological factors, box and the unbinding fractions (its per-pass minimum and minimum length are set here);
+   tp: tree parameters of the potential provider (small candidates are summed directly). */
+template <typename Kernel>
+static inline void subcluster_search(const subcluster_params &sp, const hbt_unbind_params &up, const hbt_tree_params &tp, const hbt_particles &q,
+                                     const long *stars, long nstars, const long *gas, long ngas, const Kernel &phi, subcluster_catalogue &cat)
+{
+    cat = subcluster_catalogue(); cat.nfof = cat.ncandidate = cat.ndissolved = cat.ninvalid = 0; cat.status = 0;
+    const double a = up.fac_comov_to_phys, ll = sp.link_length / a, lgas = sp.gas_attach_length / a;
+    std::vector<long> group, sizes;
+    const long ng = subcluster_fof(q.pos, stars, nstars, up.box, ll, group, sizes);
+    if(ng < 0) {cat.status = (int)ng; return;}
+    cat.nfof = ng;
+    /* list positions of the stars by group */
+    std::vector<long> start(ng + 1, 0), fill(ng), bygroup(nstars);
+    for(long g = 0; g < ng; g++) {start[g + 1] = start[g] + sizes[g]; fill[g] = start[g];}
+    for(long i = 0; i < nstars; i++) {bygroup[fill[group[i]]++] = i;}
+    hbt_unbind_params par = up; par.min_removed_per_pass = sp.unbind_min_removed; par.min_len = 2;
+    for(long g = 0; g < ng && sizes[g] >= sp.min_stars; g++)
+    {
+        cat.ncandidate++;
+        const long n = sizes[g];
+        std::vector<long> idx(n);
+        for(long i = 0; i < n; i++) {idx[i] = stars[bygroup[start[g] + i]];}
+        subcluster_nodes nd;
+        subcluster_find_multiples(q, idx.data(), n, up, sp.find_multiples ? sp.multiple_isolation : 0., phi, nd);
+        const long nnode = (long)nd.mass.size();
+        /* gas within lgas of a star of the candidate (box prefilter, then exact) */
+        std::vector<long> gl; double gmass = 0;
+        if(sp.gas_in_binding_energy && ngas > 0 && lgas > 0)
+        {
+            double lo[3], hi[3];
+            for(int k = 0; k < 3; k++) {lo[k] = hi[k] = 0;}
+            for(long i = 0; i < n; i++) {for(int k = 0; k < 3; k++) {if(nd.pos[3 * i + k] < lo[k]) {lo[k] = nd.pos[3 * i + k];} if(nd.pos[3 * i + k] > hi[k]) {hi[k] = nd.pos[3 * i + k];}}}
+            for(long c = 0; c < ngas; c++)
+            {
+                double x[3]; int in = 1;
+                for(int k = 0; k < 3; k++) {x[k] = hbt_nearest(q.pos[3 * gas[c] + k] - q.pos[3 * idx[0] + k], up.box); if(x[k] < lo[k] - lgas || x[k] > hi[k] + lgas) {in = 0;}}
+                if(!in) {continue;}
+                for(long i = 0; i < n; i++)
+                {
+                    const double ex = x[0] - nd.pos[3 * i], ey = x[1] - nd.pos[3 * i + 1], ez = x[2] - nd.pos[3 * i + 2];
+                    if(ex * ex + ey * ey + ez * ez < lgas * lgas) {gl.push_back(c); gmass += q.mass[gas[c]]; break;}
+                }
+            }
+        }
+        /* local particle set: the nodes, then the attached gas (sources of the external term only) */
+        const long ngl = (long)gl.size(), nloc = nnode + ngl;
+        std::vector<double> lpos(3 * nloc), lvel(3 * nloc, 0.), lmass(nloc), lh(nloc), lu(nloc, 0.), pext(nloc, 0.), pot(nloc), energy(nloc), work(nloc);
+        for(long i = 0; i < nnode; i++) {for(int k = 0; k < 3; k++) {lpos[3 * i + k] = nd.pos[3 * i + k]; lvel[3 * i + k] = nd.vel[3 * i + k];} lmass[i] = nd.mass[i]; lh[i] = nd.h[i];}
+        for(long c = 0; c < ngl; c++)
+        {
+            const long p = gas[gl[c]], i = nnode + c;
+            for(int k = 0; k < 3; k++) {lpos[3 * i + k] = hbt_nearest(q.pos[3 * p + k] - q.pos[3 * idx[0] + k], up.box);}
+            lmass[i] = q.mass[p]; lh[i] = q.h[p];
+        }
+        hbt_particles lq; lq.pos = lpos.data(); lq.vel = lvel.data(); lq.mass = lmass.data(); lq.h = lh.data(); lq.utherm = lu.data();
+        hbt_unbind_params lpar = par; lpar.box = 0;   /* local coordinates are unwrapped */
+        hbt_tree_potential<Kernel> prov; prov.q = lq; prov.box = 0; prov.phi = phi; prov.par = tp;
+        std::vector<long> d, removed, gsrc(ngl);
+        for(long i = 0; i < nnode; i++) {if(nd.parent[i] < 0) {d.push_back(i);}}
+        removed.resize(d.size());
+        if(ngl > 0)
+        {
+            for(long c = 0; c < ngl; c++) {gsrc[c] = nnode + c;}
+            prov.sum(d.data(), (long)d.size(), gsrc.data(), ngl, pext.data());
+        }
+        hbt_unbind_info info;
+        const long nb = hbt_unbind_ext(lpar, lq, prov, pext.data(), d.data(), (long)d.size(), pot.data(), energy.data(), removed.data(), work.data(), &info);
+        if(info.status != 0) {cat.ninvalid++; continue;}
+        /* bound stars: those whose top node is bound; order by the top node's binding energy, then list position */
+        std::vector<char> bound(nnode, 0);
+        for(long i = 0; i < nb; i++) {bound[d[i]] = 1;}
+        std::vector<long> ms;
+        for(long i = 0; i < n; i++) {if(bound[nd.top(i)]) {ms.push_back(i);}}
+        if(nb <= 0 || (long)ms.size() < sp.min_stars) {cat.ndissolved++; continue;}
+        std::sort(ms.begin(), ms.end(), [&](long x, long y) {const double ex = energy[nd.top(x)], ey = energy[nd.top(y)]; return (ex != ey) ? (ex < ey) : (x < y);});
+        /* properties */
+        long pmin = d[0];
+        for(long i = 1; i < nb; i++) {if(pot[d[i]] < pot[pmin]) {pmin = d[i];}}
+        double mtot = 0, vb[3] = {0, 0, 0};
+        for(long i : ms) {mtot += nd.mass[i]; for(int k = 0; k < 3; k++) {vb[k] += nd.mass[i] * nd.vel[3 * i + k];}}
+        for(int k = 0; k < 3; k++) {vb[k] /= mtot;}
+        std::vector<std::pair<double, double> > rm; double s2 = 0;
+        for(long i : ms)
+        {
+            double r2 = 0;
+            for(int k = 0; k < 3; k++) {const double dx = nd.pos[3 * i + k] - nd.pos[3 * pmin + k]; r2 += dx * dx;}
+            rm.push_back(std::make_pair(sqrt(r2), nd.mass[i]));
+        }
+        for(long j = 0; j < nb; j++)   /* dispersion of the bound nodes: a multiple counts with its centre-of-mass velocity, not its orbital motion */
+        {
+            const long i = d[j]; double v2 = 0;
+            for(int k = 0; k < 3; k++) {const double dv = up.fac_vel_to_phys * (nd.vel[3 * i + k] - vb[k]) + up.fac_hubbleflow * a * (nd.pos[3 * i + k] - nd.pos[3 * pmin + k]); v2 += dv * dv;}
+            s2 += nd.mass[i] * v2;
+        }
+        std::sort(rm.begin(), rm.end());
+        double macc = 0, rhalf = 0;
+        for(size_t i = 0; i < rm.size(); i++) {macc += rm[i].second; if(macc >= 0.5 * mtot) {rhalf = rm[i].first; break;}}
+        const long cl = cat.ncluster();
+        cat.member_offset.push_back((long)cat.member.size());
+        for(long i : ms) {cat.member.push_back(idx[i]);}
+        cat.nstar.push_back((long)ms.size()); cat.mass.push_back(mtot); cat.rhalf.push_back(a * rhalf); cat.sigma.push_back(sqrt(s2 / mtot)); cat.gas_mass.push_back(gmass);
+        for(int k = 0; k < 3; k++)
+        {
+            double x = nd.pos[3 * pmin + k] + q.pos[3 * idx[0] + k];
+            if(up.box > 0) {if(x < 0) {x += up.box;} else if(x >= up.box) {x -= up.box;}}
+            cat.pos.push_back(x); cat.vel.push_back(vb[k]);
+        }
+        /* multiples whose top node is bound; rows are in creation order, so members come before the multiples built from them */
+        std::vector<long> row(nd.a.size(), -1); long nm = 0;
+        for(size_t r = 0; r < nd.a.size(); r++)
+        {
+            if(!bound[nd.top(n + (long)r)]) {continue;}
+            row[r] = (long)cat.mult_a.size(); nm++;
+            const long ma = nd.a[r], mb = nd.b[r];
+            cat.mult_cluster.push_back(cl);
+            cat.mult_a.push_back(ma < n ? idx[ma] : -(row[ma - n] + 1)); cat.mult_b.push_back(mb < n ? idx[mb] : -(row[mb - n] + 1));
+            cat.mult_sma.push_back(nd.sma[r]); cat.mult_ecc.push_back(nd.ecc[r]); cat.mult_ebind.push_back(nd.ebind[r]);
+        }
+        cat.nmultiple.push_back(nm);
+    }
+}
+
+#endif
