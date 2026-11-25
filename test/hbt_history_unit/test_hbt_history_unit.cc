@@ -262,7 +262,10 @@ int main()
         check("T-D4c links by tracked members are not flagged (prev 0, prev 6)", df[0] == 0 && df[6] == 0 && pf[5] == 0, df[0], 0);
         hbt_history_params nofb = par; nofb.fallback = 0;
         links(nofb, id, d2, p2, df2, pf2, true, true);
-        check("T-D4c control: fallback off: prev 9 and prev 12 have no descendant; other links unchanged", d2[9] == HBT_NONE && d2[12] == HBT_NONE && df2[9] == 0 && d2[0] == desc[0] && d2[6] == desc[6] && p2 == prog, d2[9], -1);
+        long other = 0;
+        for(ll q = 0; q < NP; q++) {if(!df[q] && d2[q] != desc[q]) {other++;} if(df[q] && d2[q] != HBT_NONE) {other++;}}
+        for(ll q = 0; q < NC; q++) {if(!pf[q] && p2[q] != prog[q]) {other++;} if(pf[q] && p2[q] != HBT_NONE) {other++;}}
+        check("T-D4c control: fallback off: prev 9 and prev 12 have no descendant; links by tracked members unchanged, fallback links gone", d2[9] == HBT_NONE && d2[12] == HBT_NONE && df2[9] == 0 && other == 0, other, 0);
         links(par, id, d2, p2, df2, pf2, true, false);
         check("T-D4c without the all-member ranks no fallback is possible", d2[9] == HBT_NONE && d2[12] == HBT_NONE, d2[9], -1);
         /* T-D4b: permuted rows */
