@@ -60,6 +60,22 @@ Not with TREE_RAY or RADTRANSFER. No parameters.
 On in: Config_stella_zoom.sh (with RT_NUV and RT_OPTICAL_NIR). Tests: test/unit/test_hminus_bands.cc (blackbody field
 against the spectral integral, upstream bin edges), test/unit/test_band_flags_without_radpressure.cc.
 
+## SGCHEM_COSMIC_RAYS_ZERO_BEFORE_FIRST_STAR: no cosmic rays before the first star
+
+The SGChem cosmic-ray ionisation rate is exactly 0 until star formation has set in: no cosmic-ray ionisation of H, D, He and H2 and
+no cosmic-ray heating, also below the 1e-21 s^-1 limit of `CR_SCALE_WITH_G0` and without the radioactive terms of
+`CR_BACKGROUND_IONRATE_ATTENUATED`. Electrons then come only from the ionisation in the initial conditions, collisions and
+radiation, and H2 forms through H- from those (primordial gas). From then on the rate is that of the build, from the parameter
+`CosmicRayIonRate` (3e-19 in the zoom), as without the flag. Star formation has set in when a star or sink (type 4 or 5) is in
+the initial conditions or in the snapshot the run starts from, or when the first one has formed in the run; this holds for the
+whole box at once. A Stella star counts once it has survived its IMF draw: a spawned star whose draw fails is removed again and
+does not switch the rate on. The state is one integer, set from totals the star-formation and IMF routines reduce over tasks
+anyway, kept in the restart files and written to the HDF5 snapshot header (`StarFormationHasSetIn`). A snapshot start reads it,
+so the rate stays on when every star has gone again (a fully disrupted first star); a snapshot without the entry (older builds,
+binary formats) falls back to the scan for stars and sinks. Restart files of a build without the flag do not load. No effect with `COSMIC_RAY_FLUID`. On in
+`Config_stella_zoom.sh`. Test: test/sgchem_cr_zero_before_first_star (no star, star in the IC, first star formed in the run, failed first
+draws, restart from restart files and from snapshots with and without stars and header entry, 2 ranks).
+
 ## RESOLVED_ISM_VARIABLE_SN_ENERGY: explosion energies by type (off by default)
 
 By default every exploding death (CCSN, ECSN, PPISN, PISN) injects 1e51 erg (Uli 2026-11-19); failed SNe and direct
