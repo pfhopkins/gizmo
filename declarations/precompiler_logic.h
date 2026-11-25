@@ -973,12 +973,13 @@
 #define CRFLUID_REDUCED_C_CODE(k) (return_CRbin_M1speed(k)) // allow for bin-to-bin variations in RSOL
 
 
-#ifdef SUBFIND_HBT /* history-based subhalo finder (structure/hbt/): needs FOF with the keyed catalogue and unique keys; replaces the classic SUBFIND */
+#if defined(SUBFIND) || defined(IO_SUBFIND_READFOF_FROMIC)
+#error "The classic SUBFIND (and IO_SUBFIND_READFOF_FROMIC) was removed. Use SUBFIND_HBT: history-based subhalo finder, structure/hbt/, see Template_Config.sh."
+#endif
+
+#ifdef SUBFIND_HBT /* history-based subhalo finder (structure/hbt/): needs FOF with the keyed catalogue and unique keys */
 #if !defined(FOF)
 #error "SUBFIND_HBT needs FOF"
-#endif
-#if defined(SUBFIND)
-#error "SUBFIND_HBT replaces the classic SUBFIND: set only one of them"
 #endif
 /* self-gravity and the box geometry are checked in structure/hbt/hbt_subfind.cc, after all flags are resolved */
 #ifndef FOF_WRITE_KEYED_CATALOGUE
@@ -1025,7 +1026,7 @@
 #endif
 #endif
 
-#if defined(FOF) || defined(SUBFIND) /* the group finders are the only users of the link types */
+#ifdef FOF /* the group finder is the only user of the link types */
 #ifndef FOF_PRIMARY_LINK_TYPES
 #define FOF_PRIMARY_LINK_TYPES 2
 #endif
