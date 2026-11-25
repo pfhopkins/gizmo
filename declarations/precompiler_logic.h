@@ -993,6 +993,9 @@
 #ifndef SUBFIND_HBT_TREE_THETA
 #define SUBFIND_HBT_TREE_THETA 0.5 /* opening angle of the unbinding potential tree */
 #endif
+#ifndef SUBFIND_HBT_LARGE_GROUP_FACTOR
+#define SUBFIND_HBT_LARGE_GROUP_FACTOR 0.9 /* a group with more members than this times (group members / tasks) is large (GADGET-4: 0.9) */
+#endif
 #endif
 
 #if defined(FOF) || defined(SUBFIND) /* the group finders are the only users of the link types */
