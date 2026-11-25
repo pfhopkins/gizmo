@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <vector>
 #include "mesh/kernel.h"
@@ -22,6 +23,7 @@ int main(int argc, char **argv)
 {
     if(argc != 3 && argc != 7) {fprintf(stderr, "usage: %s <in> <out> [tree <theta> <leaf_size> <direct_below>]\n", argv[0]); return 2;}
     const int use_tree = (argc == 7);
+    if(use_tree && strcmp(argv[3], "tree") != 0) {fprintf(stderr, "unknown provider %s\n", argv[3]); return 2;}
     hbt_tree_params tpar = hbt_tree_params_default();
     if(use_tree) {tpar.theta = atof(argv[4]); tpar.leaf_size = atoi(argv[5]); tpar.direct_below = atol(argv[6]);}
     FILE *fi = fopen(argv[1], "rb"), *fo = fopen(argv[2], "wb");
@@ -55,8 +57,9 @@ int main(int argc, char **argv)
         std::vector<int8_t> bound(n, 0);
         for(int64_t i = 0; i < nb; i++) {bound[d[i]] = 1;}
         int64_t st = info.status;
-        fwrite(&n, 8, 1, fo); fwrite(&nb, 8, 1, fo); fwrite(&st, 8, 1, fo);
-        fwrite(energy.data(), 8, n, fo); fwrite(bound.data(), 1, n, fo);
+        size_t nw = fwrite(&n, 8, 1, fo) + fwrite(&nb, 8, 1, fo) + fwrite(&st, 8, 1, fo);
+        nw += fwrite(energy.data(), 8, n, fo) + fwrite(bound.data(), 1, n, fo);
+        if(nw != (size_t)(3 + 2 * n)) {fprintf(stderr, "write failed in set %lld\n", (long long)s); return 2;}
     }
     fclose(fi);
     if(fclose(fo) != 0) {fprintf(stderr, "write failed\n"); return 2;}
