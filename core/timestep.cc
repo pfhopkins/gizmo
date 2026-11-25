@@ -1077,8 +1077,8 @@ integertime get_timestep(int p,		/*!< particle index */
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
 #ifdef SINGLE_STAR_FB_WINDS
         if(P[p].ProtoStellarStage == 5) {
-            double mdot_spawn = single_star_wind_mdot(p,1);
-            if(mdot_spawn > 0) {
+            double mdot_spawn = single_star_wind_mdot(p,1); // also (re)decides the star's wind_mode
+            if((mdot_spawn > 0) && (P[p].wind_mode == 1)) { // one wind cell per step at most; when the winds are injected continuously instead, there is no wind cell to pace
                 double dm_spawn = target_mass_for_wind_spawning(p), dt_spawn = dm_spawn / mdot_spawn;
                 if(dt > dt_spawn && dt_spawn > 0) {dt = 1.01 * dt_spawn;}
             }}
