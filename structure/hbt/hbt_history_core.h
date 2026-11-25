@@ -26,6 +26,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <algorithm>
+#include <vector>
 #include "hbt_key.h"
 
 #define HBT_NONE (-1LL)
@@ -36,10 +37,11 @@ typedef struct
     double exponent; /* weight = 1 / (1 + rank^exponent) */
     int lineage;     /* 1: a key absent from the previous catalogue is looked up through its ancestors */
     int share_weight; /* 1: the weight of a previous member is divided by the number of its current carriers */
+    int fallback;     /* 1: an object without a link from its tracked members is linked through all its shared members (needs the all-member ranks) */
 } hbt_history_params;
 
 /* GADGET-4: NUM_MOST_BOUND_PARTICLES_USED_FOR_TRACKING 16 (mergertree.h:25), exponent 0.5 (descendant.cc:186) */
-static inline hbt_history_params hbt_history_params_default(void) {hbt_history_params p; p.ntrack = 16; p.exponent = 0.5; p.lineage = 1; p.share_weight = 1; return p;}
+static inline hbt_history_params hbt_history_params_default(void) {hbt_history_params p; p.ntrack = 16; p.exponent = 0.5; p.lineage = 1; p.share_weight = 1; p.fallback = 1; return p;}
 
 KOKKOS_INLINE_FUNCTION double hbt_track_weight(long long rank, const hbt_history_params &par)
 {
@@ -96,49 +98,86 @@ static inline void hbt_history_carrier_counts(const long *idx, long n, long ntab
     for(long i = 0; i < n; i++) {carriers[i] = count[idx[i]];}
 }
 
-/* best[a] = object b with the largest score sum over the rows (a, b), rows given through ord sorted by (a, b, rank);
-   share: per-row divisor of the weight, or NULL */
+/* best[a] = object b with the largest score sum over the rows (a, b), rows given through ord sorted by (a, b, rank).
+   share: per-row divisor of the weight, or NULL. mass: per-row mass, or NULL: equal positive scores go to the pair
+   that shares more mass, then to the lower b (without mass: to the lower b).
+   nocut = 0: weights of the tracked members (rank < ntrack), all objects a are decided.
+   nocut = 1 (fallback): weights of all ranks >= 0, and only objects with only[a] != 0 are decided; the others keep best[a]. */
 static inline void hbt_max_score_partner(const hbt_history_params &par, const long long *a, const long long *b, const long long *rank, const long long *share,
-                                         const long *ord, long n, long long na, long long *best)
+                                         const double *mass, const long *ord, long n, long long na, long long *best, int nocut, const char *only)
 {
-    for(long long i = 0; i < na; i++) {best[i] = HBT_NONE;}
-    double best_score = 0;
+    if(!nocut) {for(long long i = 0; i < na; i++) {best[i] = HBT_NONE;}}
+    double best_score = 0, best_mass = 0;
     long i = 0;
     while(i < n)
     {
         const long long ai = a[ord[i]], bi = b[ord[i]];
-        if(i == 0 || a[ord[i - 1]] != ai) {best_score = 0;}
-        double score = 0;
-        while(i < n && a[ord[i]] == ai && b[ord[i]] == bi) {score += hbt_track_weight(rank[ord[i]], par) / (share ? (double)share[ord[i]] : 1.); i++;}
-        if(score > best_score) {best_score = score; best[ai] = bi;}
+        if(i == 0 || a[ord[i - 1]] != ai) {best_score = 0; best_mass = 0;}
+        double score = 0, msum = 0;
+        while(i < n && a[ord[i]] == ai && b[ord[i]] == bi)
+        {
+            const long long r = rank[ord[i]];
+            const double w = nocut ? ((r >= 0) ? 1. / (1. + pow((double)r, par.exponent)) : 0.) : hbt_track_weight(r, par);
+            score += w / (share ? (double)share[ord[i]] : 1.); if(mass) {msum += mass[ord[i]];}
+            i++;
+        }
+        if(nocut && !only[ai]) {continue;}
+        if(score > best_score || (score == best_score && score > 0 && msum > best_mass)) {best_score = score; best_mass = msum; best[ai] = bi;}
     }
 }
 
 /* Links between nprev previous and ncurr current objects from n rows. carriers: per row, the number of current
    carriers of its previous member (hbt_history_carrier_counts), used if par.share_weight; NULL counts as 1.
+   mass (per row, or NULL): decides equal scores (see hbt_max_score_partner).
+   prev_rank_all, curr_rank_all (per row, or NULL): ranks over all members of the object; with par.fallback an object
+   that gets no link from its tracked members is linked through all its shared members with these ranks;
+   desc_fallback[nprev], prog_fallback[ncurr] (or NULL) flag such links.
    Outputs (HBT_NONE where empty): desc, first_desc, next_prog per previous object; prog, first_prog, next_desc per
    current object. work: room for n entries. Returns 0, or -1 (nothing written) if a row has an object number out of range. */
-static inline int hbt_descendant_links(const hbt_history_params &par, const long long *prev_sub, const long long *prev_rank, const long long *curr_sub,
-                                       const long long *curr_rank, const long long *carriers, long n, long long nprev, long long ncurr, long long *desc,
-                                       long long *first_desc, long long *next_prog, long long *prog, long long *first_prog, long long *next_desc, long *work)
+static inline int hbt_descendant_links_ext(const hbt_history_params &par, const long long *prev_sub, const long long *prev_rank, const long long *curr_sub,
+                                           const long long *curr_rank, const long long *carriers, const double *mass, const long long *prev_rank_all,
+                                           const long long *curr_rank_all, long n, long long nprev, long long ncurr, long long *desc, long long *first_desc,
+                                           long long *next_prog, long long *prog, long long *first_prog, long long *next_desc, char *desc_fallback, char *prog_fallback, long *work)
 {
     long nbad = 0;
     for(long i = 0; i < n; i++) {if(prev_sub[i] < 0 || prev_sub[i] >= nprev || curr_sub[i] < 0 || curr_sub[i] >= ncurr || (carriers && carriers[i] < 1)) {nbad++;}}
     if(nbad > 0) {return -1;}
     const long long *share = par.share_weight ? carriers : (const long long *)0;
-    for(long i = 0; i < n; i++) {work[i] = i;}
-    std::sort(work, work + n, [=](long x, long y) {
-        if(prev_sub[x] != prev_sub[y]) {return prev_sub[x] < prev_sub[y];}
-        if(curr_sub[x] != curr_sub[y]) {return curr_sub[x] < curr_sub[y];}
-        if(prev_rank[x] != prev_rank[y]) {return prev_rank[x] < prev_rank[y];}
-        return x < y;});
-    hbt_max_score_partner(par, prev_sub, curr_sub, prev_rank, share, work, n, nprev, desc);
-    std::sort(work, work + n, [=](long x, long y) {
-        if(curr_sub[x] != curr_sub[y]) {return curr_sub[x] < curr_sub[y];}
-        if(prev_sub[x] != prev_sub[y]) {return prev_sub[x] < prev_sub[y];}
-        if(curr_rank[x] != curr_rank[y]) {return curr_rank[x] < curr_rank[y];}
-        return x < y;});
-    hbt_max_score_partner(par, curr_sub, prev_sub, curr_rank, (const long long *)0, work, n, ncurr, prog);
+    for(long long p = 0; p < nprev; p++) {if(desc_fallback) {desc_fallback[p] = 0;}}
+    for(long long c = 0; c < ncurr; c++) {if(prog_fallback) {prog_fallback[c] = 0;}}
+    auto sorted_by = [&](const long long *a, const long long *b, const long long *rank)
+    {
+        for(long i = 0; i < n; i++) {work[i] = i;}
+        std::sort(work, work + n, [=](long x, long y) {
+            if(a[x] != a[y]) {return a[x] < a[y];}
+            if(b[x] != b[y]) {return b[x] < b[y];}
+            if(rank[x] != rank[y]) {return rank[x] < rank[y];}
+            return x < y;});
+    };
+    sorted_by(prev_sub, curr_sub, prev_rank);
+    hbt_max_score_partner(par, prev_sub, curr_sub, prev_rank, share, mass, work, n, nprev, desc, 0, (const char *)0);
+    sorted_by(curr_sub, prev_sub, curr_rank);
+    hbt_max_score_partner(par, curr_sub, prev_sub, curr_rank, (const long long *)0, mass, work, n, ncurr, prog, 0, (const char *)0);
+    if(par.fallback && prev_rank_all && curr_rank_all)
+    {
+        std::vector<char> need(nprev > ncurr ? nprev : ncurr);
+        long nneed = 0;
+        for(long long p = 0; p < nprev; p++) {need[p] = (desc[p] == HBT_NONE); nneed += need[p];}
+        if(nneed > 0)
+        {
+            sorted_by(prev_sub, curr_sub, prev_rank_all);
+            hbt_max_score_partner(par, prev_sub, curr_sub, prev_rank_all, share, mass, work, n, nprev, desc, 1, need.data());
+            for(long long p = 0; p < nprev; p++) {if(desc_fallback && need[p] && desc[p] != HBT_NONE) {desc_fallback[p] = 1;}}
+        }
+        nneed = 0;
+        for(long long c = 0; c < ncurr; c++) {need[c] = (prog[c] == HBT_NONE); nneed += need[c];}
+        if(nneed > 0)
+        {
+            sorted_by(curr_sub, prev_sub, curr_rank_all);
+            hbt_max_score_partner(par, curr_sub, prev_sub, curr_rank_all, (const long long *)0, mass, work, n, ncurr, prog, 1, need.data());
+            for(long long c = 0; c < ncurr; c++) {if(prog_fallback && need[c] && prog[c] != HBT_NONE) {prog_fallback[c] = 1;}}
+        }
+    }
     /* chains in increasing number: walking down, each object becomes the head of its partner's list */
     for(long long c = 0; c < ncurr; c++) {first_prog[c] = HBT_NONE; next_desc[c] = HBT_NONE;}
     for(long long p = 0; p < nprev; p++) {first_desc[p] = HBT_NONE; next_prog[p] = HBT_NONE;}
@@ -146,5 +185,15 @@ static inline int hbt_descendant_links(const hbt_history_params &par, const long
     for(long long c = ncurr - 1; c >= 0; c--) {if(prog[c] != HBT_NONE) {next_desc[c] = first_desc[prog[c]]; first_desc[prog[c]] = c;}}
     return 0;
 }
+
+/* the same with GADGET-4's rules only: equal scores to the lower number, no fallback */
+static inline int hbt_descendant_links(const hbt_history_params &par, const long long *prev_sub, const long long *prev_rank, const long long *curr_sub,
+                                       const long long *curr_rank, const long long *carriers, long n, long long nprev, long long ncurr, long long *desc,
+                                       long long *first_desc, long long *next_prog, long long *prog, long long *first_prog, long long *next_desc, long *work)
+{
+    return hbt_descendant_links_ext(par, prev_sub, prev_rank, curr_sub, curr_rank, carriers, (const double *)0, (const long long *)0, (const long long *)0, n, nprev, ncurr,
+                                    desc, first_desc, next_prog, prog, first_prog, next_desc, (char *)0, (char *)0, work);
+}
+
 
 #endif
