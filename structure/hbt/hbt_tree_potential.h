@@ -4,11 +4,15 @@
    Build (host, per call): source coordinates unwrapped around the first source (with a period the set must span less
    than half of it per axis), Morton order, octree in preorder as flat arrays.
    Walk (device-callable: no recursion, no stack, flat arrays): a node counts as a point mass at its centre of mass if
-   it is seen under less than theta (edge / distance), lies farther than the larger of the target's and the node's
-   largest kernel radius, and the target is outside the node's cube widened by 20%; otherwise it is opened, and
-   leaves are summed particle by particle with the pair kernel radius max(h_i, h_j). The softened part of the potential
-   is therefore always exact; the error is the monopole truncation (as GADGET-4's default order).
-   At or below direct_below sources the direct sum of hbt_unbind_core.h is used.
+   it is seen under less than theta (edge / distance), its nearest possible particle (distance minus the node's
+   bounding radius about the centre of mass) lies farther than the larger of the target's and the node's largest
+   kernel radius, and the target is outside the node's cube widened by 20%; otherwise it is opened, and leaves are
+   summed particle by particle with the pair kernel radius max(h_i, h_j). The softened part of the potential is
+   therefore always exact; the error is the monopole truncation (as GADGET-4's default order) and grows with theta
+   (a negative theta counts as 0; above about 0.57 only the cube test separates target and node).
+   The direct sum of hbt_unbind_core.h is used when sources x targets <= direct_below^2 (small sets, and small update
+   passes of small sets), and when sources and targets together span half a period or more on an axis (unwrapping
+   would not be unique; the direct sum takes the nearest image of every pair).
    The target loop has independent iterations (OpenMP here, Kokkos::parallel_for later). */
 #include <math.h>
 #include <stdint.h>
@@ -20,7 +24,7 @@ typedef struct
 {
     double theta;      /* opening angle: node edge / distance */
     int leaf_size;     /* largest number of particles in a leaf */
-    long direct_below; /* direct sum for this many sources or fewer */
+    long direct_below; /* direct sum when sources x targets <= direct_below^2 */
 } hbt_tree_params;
 
 /* theta: ErrTolTheta of the GADGET-4 reference run; direct_below: plan section 5.1 */
@@ -32,10 +36,22 @@ typedef struct
     long nnodes;
     const double *com, *cen;        /* 3 per node: centre of mass, cube centre */
     const double *mass, *hmax, *len; /* per node: mass, largest kernel radius, cube edge */
+    const double *rmax;             /* per node: upper bound of the distance of its particles from its centre of mass */
     const long *skip, *first, *count; /* count < 0: internal node; else leaf with particles first .. first + count - 1 */
+    const long *npart;              /* per node: particles in its subtree, first .. first + npart - 1 */
     const double *x, *m, *h;        /* per source in Morton order: unwrapped position (3), mass, kernel radius */
     const long *id;                 /* per source in Morton order: particle index */
 } hbt_tree_view;
+
+/* 1 if node i may be taken as a point mass for a target at xt with kernel radius ht; *r2 = squared distance to its centre of mass */
+KOKKOS_INLINE_FUNCTION int hbt_tree_accept(const hbt_tree_view &t, long i, const double *xt, double ht, double theta2, double *r2)
+{
+    const double dx = xt[0] - t.com[3 * i], dy = xt[1] - t.com[3 * i + 1], dz = xt[2] - t.com[3 * i + 2];
+    *r2 = dx * dx + dy * dy + dz * dz;
+    const double l = t.len[i], reach = ((ht > t.hmax[i]) ? ht : t.hmax[i]) + t.rmax[i];
+    const int inside = (fabs(xt[0] - t.cen[3 * i]) < 0.6 * l) && (fabs(xt[1] - t.cen[3 * i + 1]) < 0.6 * l) && (fabs(xt[2] - t.cen[3 * i + 2]) < 0.6 * l);
+    return !inside && l * l < theta2 * (*r2) && (*r2) > reach * reach;
+}
 
 /* sum over the tree's sources s != self of mass_s * phi(r, max(ht, h_s)) at the unwrapped position xt */
 template <typename Kernel>
@@ -45,12 +61,10 @@ KOKKOS_INLINE_FUNCTION double hbt_tree_walk(const hbt_tree_view &t, const double
     long i = 0;
     while(i < t.nnodes)
     {
-        const double dx = xt[0] - t.com[3 * i], dy = xt[1] - t.com[3 * i + 1], dz = xt[2] - t.com[3 * i + 2], r2 = dx * dx + dy * dy + dz * dz;
-        const double l = t.len[i], hh = (ht > t.hmax[i]) ? ht : t.hmax[i];
-        const int inside = (fabs(xt[0] - t.cen[3 * i]) < 0.6 * l) && (fabs(xt[1] - t.cen[3 * i + 1]) < 0.6 * l) && (fabs(xt[2] - t.cen[3 * i + 2]) < 0.6 * l);
-        if(!inside && l * l < theta2 * r2 && r2 > hh * hh)
+        double r2;
+        if(hbt_tree_accept(t, i, xt, ht, theta2, &r2))
         {
-            sum += t.mass[i] * phi(sqrt(r2), hh);
+            sum += t.mass[i] * phi(sqrt(r2), (ht > t.hmax[i]) ? ht : t.hmax[i]);
             i = t.skip[i];
         }
         else if(t.count[i] >= 0)
@@ -68,6 +82,31 @@ KOKKOS_INLINE_FUNCTION double hbt_tree_walk(const hbt_tree_view &t, const double
     return sum;
 }
 
+/* check of the walk's guarantee (tests): smallest (distance - pair kernel radius) over all particles of all nodes the
+   walk takes as point masses for this target; must be positive. naccept: number of such nodes */
+static inline double hbt_tree_min_margin(const hbt_tree_view &t, const double *xt, double ht, double theta2, long *naccept)
+{
+    double worst = 1e300; long i = 0, na = 0;
+    while(i < t.nnodes)
+    {
+        double r2;
+        if(hbt_tree_accept(t, i, xt, ht, theta2, &r2))
+        {
+            for(long j = t.first[i]; j < t.first[i] + t.npart[i]; j++)
+            {
+                const double ex = xt[0] - t.x[3 * j], ey = xt[1] - t.x[3 * j + 1], ez = xt[2] - t.x[3 * j + 2];
+                const double mg = sqrt(ex * ex + ey * ey + ez * ez) - ((ht > t.h[j]) ? ht : t.h[j]);
+                if(mg < worst) {worst = mg;}
+            }
+            na++; i = t.skip[i];
+        }
+        else if(t.count[i] >= 0) {i = t.skip[i];}
+        else {i++;}
+    }
+    *naccept = na;
+    return worst;
+}
+
 #define HBT_TREE_BITS 21
 
 KOKKOS_INLINE_FUNCTION uint64_t hbt_tree_spread(uint64_t v)
@@ -81,27 +120,29 @@ KOKKOS_INLINE_FUNCTION uint64_t hbt_tree_spread(uint64_t v)
 /* host storage and build of the flat tree */
 struct hbt_tree_storage
 {
-    std::vector<double> com, cen, mass, hmax, len, x, m, h;
-    std::vector<long> skip, first, count, id, parent;
+    std::vector<double> com, cen, mass, hmax, len, rmax, x, m, h;
+    std::vector<long> skip, first, count, npart, id, parent;
     std::vector<int> depth;
-    double ref[3];
+    double ref[3], lo[3], hi[3];   /* reference point of the unwrapping; extent of the unwrapped sources */
 
     hbt_tree_view view() const
     {
         hbt_tree_view t; t.nnodes = (long)mass.size(); t.com = com.data(); t.cen = cen.data(); t.mass = mass.data(); t.hmax = hmax.data(); t.len = len.data();
+        t.rmax = rmax.data(); t.npart = npart.data();
         t.skip = skip.data(); t.first = first.data(); t.count = count.data(); t.x = x.data(); t.m = m.data(); t.h = h.data(); t.id = id.data();
         return t;
     }
 
     void build(const hbt_particles &q, double box, const long *src, long n, int leaf_size)
     {
-        com.clear(); cen.clear(); mass.clear(); hmax.clear(); len.clear(); skip.clear(); first.clear(); count.clear(); parent.clear(); depth.clear();
+        com.clear(); cen.clear(); mass.clear(); hmax.clear(); len.clear(); rmax.clear(); skip.clear(); first.clear(); count.clear(); npart.clear(); parent.clear(); depth.clear();
         x.resize(3 * n); m.resize(n); h.resize(n); id.resize(n);
+        for(int k = 0; k < 3; k++) {ref[k] = lo[k] = hi[k] = 0;}
         if(n <= 0) {return;}
         if(leaf_size < 1) {leaf_size = 1;}
         for(int k = 0; k < 3; k++) {ref[k] = q.pos[3 * src[0] + k];}
         /* unwrapped coordinates and their cube */
-        std::vector<double> u(3 * n); double lo[3], hi[3];
+        std::vector<double> u(3 * n);
         for(long i = 0; i < n; i++) {for(int k = 0; k < 3; k++) {u[3 * i + k] = hbt_nearest(q.pos[3 * src[i] + k] - ref[k], box);}}
         for(int k = 0; k < 3; k++) {lo[k] = hi[k] = u[k];}
         for(long i = 0; i < n; i++) {for(int k = 0; k < 3; k++) {if(u[3 * i + k] < lo[k]) {lo[k] = u[3 * i + k];} if(u[3 * i + k] > hi[k]) {hi[k] = u[3 * i + k];}}}
@@ -140,6 +181,7 @@ struct hbt_tree_storage
             const item it = stack.back(); stack.pop_back();
             const long node = (long)mass.size();
             mass.push_back(0); hmax.push_back(0); len.push_back(it.l); parent.push_back(it.parent); depth.push_back(it.level); skip.push_back(0);
+            rmax.push_back(0); npart.push_back(it.end - it.start);
             for(int k = 0; k < 3; k++) {cen.push_back(it.c[k]); com.push_back(0);}
             if(it.end - it.start <= leaf_size || it.level >= HBT_TREE_BITS)
             {
@@ -174,6 +216,24 @@ struct hbt_tree_storage
             for(int k = 0; k < 3; k++) {com[3 * p + k] += com[3 * i + k];}
         }
         for(long i = 0; i < nn; i++) {for(int k = 0; k < 3; k++) {com[3 * i + k] = (mass[i] > 0) ? com[3 * i + k] / mass[i] : cen[3 * i + k];}}
+        /* bounding radius about the centre of mass: exact for leaves, child bound plus centre offset for internal nodes */
+        for(long i = 0; i < nn; i++)
+        {
+            if(count[i] < 0) {continue;}
+            double r2max = 0;
+            for(long j = first[i]; j < first[i] + count[i]; j++)
+            {
+                const double ex = x[3 * j] - com[3 * i], ey = x[3 * j + 1] - com[3 * i + 1], ez = x[3 * j + 2] - com[3 * i + 2], r2 = ex * ex + ey * ey + ez * ez;
+                if(r2 > r2max) {r2max = r2;}
+            }
+            rmax[i] = sqrt(r2max);
+        }
+        for(long i = nn - 1; i > 0; i--)
+        {
+            const long p = parent[i];
+            const double ex = com[3 * i] - com[3 * p], ey = com[3 * i + 1] - com[3 * p + 1], ez = com[3 * i + 2] - com[3 * p + 2], r = sqrt(ex * ex + ey * ey + ez * ez) + rmax[i];
+            if(r > rmax[p]) {rmax[p] = r;}
+        }
         /* skip pointer: the next node in preorder that is not deeper */
         long next_at[HBT_TREE_BITS + 2];
         for(int d = 0; d < HBT_TREE_BITS + 2; d++) {next_at[d] = nn;}
@@ -192,14 +252,26 @@ struct hbt_tree_potential
     hbt_particles q; double box; Kernel phi; hbt_tree_params par;
     void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const
     {
-        if(nsrc <= par.direct_below || nsrc <= 0)
+        int direct = (nsrc <= 0) || ((double)nsrc * (double)ntgt <= (double)par.direct_below * (double)par.direct_below);
+        hbt_tree_storage store;
+        if(!direct)
+        {
+            store.build(q, box, src, nsrc, par.leaf_size);
+            if(box > 0)
+            {   /* sources and targets together must span less than half a period */
+                double lo[3], hi[3];
+                for(int k = 0; k < 3; k++) {lo[k] = store.lo[k]; hi[k] = store.hi[k];}
+                for(long i = 0; i < ntgt; i++) {for(int k = 0; k < 3; k++) {const double v = hbt_nearest(q.pos[3 * tgt[i] + k] - store.ref[k], box); if(v < lo[k]) {lo[k] = v;} if(v > hi[k]) {hi[k] = v;}}}
+                for(int k = 0; k < 3; k++) {if(hi[k] - lo[k] >= 0.5 * box) {direct = 1;}}
+            }
+        }
+        if(direct)
         {
 #pragma omp parallel for schedule(dynamic, 64)
             for(long i = 0; i < ntgt; i++) {out[tgt[i]] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
             return;
         }
-        hbt_tree_storage store; store.build(q, box, src, nsrc, par.leaf_size);
-        const hbt_tree_view t = store.view(); const double theta2 = par.theta * par.theta;
+        const hbt_tree_view t = store.view(); const double theta2 = (par.theta > 0) ? par.theta * par.theta : 0.;
 #pragma omp parallel for schedule(dynamic, 256)
         for(long i = 0; i < ntgt; i++)
         {
