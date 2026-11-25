@@ -4784,6 +4784,19 @@ double TreeMomAuditWorstCOM = 0, TreeMomAuditWorstCOMWiden = 0, TreeMomAuditWors
 enum {MA_M = 0, MA_MX = 1, MA_MV = 4, MA_GASM = 7, MA_SINKM = 8, MA_SMX = 9, MA_SMV = 12, MA_OWN_M = 15, MA_OWN_SINKM = 16, MA_NSUM = 17};
 enum {MA_N = 0, MA_NZERO, MA_NSINK, MA_OWN_N, MA_OWN_NSINK, MA_NI};
 enum {MA_HMAX = 0, MA_VMAX, MA_VABS, MA_SOFT, MA_SOFTP, MA_NMAX};
+/* Whether offsets from node no's centre are taken as nearest images. The build and the refresh sum each member
+   at its stored coordinate. A node at least as wide as the box (the root: its length is the padded particle
+   extent, and its centre moves only at a full decomposition, while positions are also wrapped without one) can
+   hold both images of a point, and a member more than half a box from the centre would be counted at the other
+   one; offsets from such a node are taken as stored. */
+static inline int moments_audit_nearest_image(int no)
+{
+#ifdef BOX_PERIODIC
+    return Nodes[no].len < DMIN(boxSize_X, DMIN(boxSize_Y, boxSize_Z));
+#else
+    (void) no; return 1;
+#endif
+}
 static void force_tree_moments_audit(const char *tag)
 {
     double xtmp, ytmp, ztmp; (void) xtmp; (void) ytmp; (void) ztmp; /* scratch for the periodic macros */
@@ -4857,7 +4870,7 @@ static void force_tree_moments_audit(const char *tag)
             size_t o = f - All.MaxPart;
             double *d = ds + MA_NSUM * o, *dmx = dm + MA_NMAX * o; long long *ii = is + MA_NI * o;
             double r0 = x[0] - Nodes[f].center[0], r1 = x[1] - Nodes[f].center[1], r2 = x[2] - Nodes[f].center[2];
-            NEAREST_XYZ(r0, r1, r2, -1);
+            if(moments_audit_nearest_image(f)) {NEAREST_XYZ(r0, r1, r2, -1);}
             double r[3] = {r0, r1, r2};
             d[MA_M] += m; d[MA_GASM] += gm;
             for(k = 0; k < 3; k++) {d[MA_MX + k] += m * r[k]; d[MA_MV + k] += m * P[i].Vel[k] - P[i].dp[k];} /* a kick still pending in dp has not reached the nodes yet */
@@ -4950,7 +4963,7 @@ static void force_tree_moments_audit(const char *tag)
         {
             double off = 0, dv = 0;
             for(k = 0; k < 3; k++) {dv = DMAX(dv, fabs(pr.vs[k] - d[MA_MV + k] / m));}
-            {double r0 = pr.s[0] - Nodes[no].center[0], r1 = pr.s[1] - Nodes[no].center[1], r2 = pr.s[2] - Nodes[no].center[2]; NEAREST_XYZ(r0, r1, r2, -1);
+            {double r0 = pr.s[0] - Nodes[no].center[0], r1 = pr.s[1] - Nodes[no].center[1], r2 = pr.s[2] - Nodes[no].center[2]; if(moments_audit_nearest_image(no)) {NEAREST_XYZ(r0, r1, r2, -1);}
             off = DMAX(fabs(r0 - d[MA_MX] / m), DMAX(fabs(r1 - d[MA_MX + 1] / m), fabs(r2 - d[MA_MX + 2] / m)));}
             if(fresh)
             {
@@ -4978,7 +4991,7 @@ static void force_tree_moments_audit(const char *tag)
         if(d[MA_SINKM] > 0) /* sinks' ancestors are re-derived at every refresh on both paths */
         {
             double sm = d[MA_SINKM], off = 0, dv = 0;
-            {double r0 = pr.sink_pos[0] - Nodes[no].center[0], r1 = pr.sink_pos[1] - Nodes[no].center[1], r2 = pr.sink_pos[2] - Nodes[no].center[2]; NEAREST_XYZ(r0, r1, r2, -1);
+            {double r0 = pr.sink_pos[0] - Nodes[no].center[0], r1 = pr.sink_pos[1] - Nodes[no].center[1], r2 = pr.sink_pos[2] - Nodes[no].center[2]; if(moments_audit_nearest_image(no)) {NEAREST_XYZ(r0, r1, r2, -1);}
             off = DMAX(fabs(r0 - d[MA_SMX] / sm), DMAX(fabs(r1 - d[MA_SMX + 1] / sm), fabs(r2 - d[MA_SMX + 2] / sm)));}
             if(off > tol_x) {MOM_AUDIT_FAIL("node %d (%s, %lld sinks) sink_pos off by %.3g (tol %.3g)", no, where, ii[MA_NSINK], off, tol_x);}
 #ifdef SINK_NODE_MOTION_TRACKED
