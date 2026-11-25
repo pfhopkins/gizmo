@@ -192,7 +192,7 @@ def plot_jet_density_slice(snap_file, extra_config_flags=()):
     plt.close(fig)
 
 
-def assert_collimated_outflow(final_snap, m_gas):
+def assert_collimated_outflow(final_snap, m_gas, axis_ratio_floor=50.0):
     """The jet run must spawn cells at the requested resolution and blow them out along z."""
     with h5py.File(final_snap, "r") as f:
         sink_pos = f["PartType5/Coordinates"][:][0]
@@ -244,9 +244,12 @@ def assert_collimated_outflow(final_snap, m_gas):
     # whether AMBIENT gas merges -- came out 213 vs 155, so the intrinsic scatter is tens of percent
     # and comparable to the spread between merging regimes. This catches a collapse of collimation,
     # it does not discriminate between regimes; use the energetics comparison for that.
-    assert axis_ratio > 50.0, (
+    # The radiation variants scatter far more from run to run (37-230 in nine runs of unchanged
+    # physics), so they pass a lower floor.
+    assert axis_ratio > axis_ratio_floor, (
         f"Kinetic energy is not collimated: principal-axis ratio L1/L2 = {axis_ratio:.1f}, "
-        "expected > 50 (healthy runs give 110-270; isotropic would give ~1)"
+        f"expected > {axis_ratio_floor:g} (healthy runs give 110-270 without radiation, 37-230 with; "
+        "isotropic would give ~1)"
     )
 
     # ...and the principal axis must BE the launch axis. Unlike <cos^2(theta)> above this does not
@@ -371,7 +374,7 @@ def test_shu_jets(num_mpi_ranks, num_omp_threads, eos_flags, merge_flags):
 
     assert_sink_mass(extra_config_flags)
 
-    assert_collimated_outflow(final_snap, ambient_cell_mass())
+    assert_collimated_outflow(final_snap, ambient_cell_mass(), axis_ratio_floor=10.0 if eos_flags == RAD else 50.0)
     assert_jet_launch_speed(final_snap, ambient_cell_mass())
     plot_jet_density_slice(final_snap, extra_config_flags)
 
