@@ -224,10 +224,6 @@ peanokey *Key, *KeySorted;
 struct topnode_data *TopNodes;
 int NTopnodes, NTopleaves;
 
-#ifdef SUBFIND
-int GrNr;
-int NumPartGroup;
-#endif
 
 
 /* variables for input/output , usually only used on process 0 */

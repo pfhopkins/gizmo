@@ -437,31 +437,6 @@ extern ALIGN(32) struct particle_data
     long unsigned int NInteractions; /*!< Total number of interactions */
 #endif
     
-#if defined(SUBFIND)
-    int GrNr;
-    int SubNr;
-    int DM_NumNgb;
-    unsigned short targettask, origintask2;
-    int origintask, submark, origindex;
-    MyFloat DM_KernelRadius;
-    union
-    {
-        MyFloat DM_Density;
-        MyFloat DM_Potential;
-    } u;
-    union
-    {
-        MyFloat DM_VelDisp;
-        MyFloat DM_BindingEnergy;
-    } v;
-#ifdef FOF_DENSITY_SPLIT_TYPES
-    union
-    {
-        MyFloat int_energy;
-        MyFloat density_sum;
-    } w;
-#endif
-#endif
     
     float GravCost[GRAVCOSTLEVELS];   /*!< weight factor used for balancing the work-load */
     

@@ -428,10 +428,6 @@ extern double GravKickTable[DRIFT_TABLE_LENGTH]; /*! table for the cosmological 
 extern void *CommBuffer;    /*!< points to communication buffer, which is used at a few places */
 
 
-#ifdef SUBFIND
-extern int GrNr;
-extern int NumPartGroup;
-#endif
 
 extern peanokey *DomainKeyBuf;
 
@@ -460,19 +456,6 @@ extern struct topnode_data
 
 
 
-#ifdef SUBFIND
-extern struct Subfind_DensityOtherPropsEval_data_out
-{
-    MyOutputFloat M200, R200;
-#ifdef SUBFIND_ADDIO_VELDISP
-    MyOutputFloat V200[3], Disp200;
-#endif
-#ifdef SUBFIND_ADDIO_BARYONS
-    MyOutputFloat gas_mass, star_mass, temp, xlum;
-#endif
-}
-*Subfind_DensityOtherPropsEval_DataResult, *Subfind_DensityOtherPropsEval_DataOut, *Subfind_DensityOtherPropsEval_GlobalPasser;
-#endif
 
 
 
@@ -518,8 +501,8 @@ extern struct global_data_all_processes
 
   /* some gas/fluid arbitrary-mesh parameters */
   double DesNumNgb;		/*!< Desired number of gas cell neighbours */
-#if defined(SUBFIND) || defined(SUBFIND_HBT)
-  int DesLinkNgb;       /*! < Number of neighbors used for linking and density estimation in SUBFIND */
+#ifdef SUBFIND_HBT
+  int DesLinkNgb;       /*!< smallest subhalo of SUBFIND_HBT (members) */
 #endif
 
   double MaxNumNgbDeviation;	/*!< Maximum allowed deviation neighbour number */
