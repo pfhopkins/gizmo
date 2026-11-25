@@ -4,7 +4,9 @@
            double pos[3n], vel[3n], mass[n], h[n], utherm[n]; int64 type[n]   (stars: type 4, gas: type 0)
            pc = one parsec in the file's physical length unit (comoving unit times fac_comov_to_phys).
    Output: "# ..." header lines, then per cluster:
-           id nstar mass x y z vx vy vz rhalf sigma gas_mass R_host M_host(<R) r_jacobi nmultiple   (lengths physical, file units)
+           id nstar mass x y z vx vy vz rhalf sigma gas_mass R_host M_host(<R) r_jacobi nmultiple
+           (x y z comoving and vx vy vz code units as in the input; rhalf, R_host, r_jacobi physical; sigma physical 3D;
+            M_host(<R) without the cluster's own stars; r_jacobi 0 = undefined, cluster at the host centre)
            then "M cluster a b sma ecc ebind" per multiple, then "S cluster particle" per member if members = 1.
    Usage : subcluster_file <in> <out> <link_pc> <min_stars> <find_multiples> <isolation> <gas 0|1> <attach_pc> <members 0|1> */
 #define NUMDIMS 3
@@ -56,7 +58,7 @@ int main(int argc, char **argv)
         const double menc = subcluster_enclosed_mass(q, all.data(), (long)n, centre, up.box, R)
                           - subcluster_enclosed_mass(q, cat.member.data() + cat.member_offset[c], mend - cat.member_offset[c], centre, up.box, R);
         fprintf(fo, "%ld %ld %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %.10g %ld\n", c, cat.nstar[c], cat.mass[c], cat.pos[3 * c], cat.pos[3 * c + 1], cat.pos[3 * c + 2],
-                cat.vel[3 * c], cat.vel[3 * c + 1], cat.vel[3 * c + 2], cat.rhalf[c], cat.sigma[c], cat.gas_mass[c], Rp, menc, subcluster_jacobi_radius(cat.mass[c], Rp, menc), cat.nmultiple[c]);
+                cat.vel[3 * c], cat.vel[3 * c + 1], cat.vel[3 * c + 2], cat.rhalf[c], cat.sigma[c], cat.gas_mass[c], Rp, menc, subcluster_jacobi_radius(cat.mass[c], Rp, menc, sp.jacobi_factor), cat.nmultiple[c]);
     }
     for(size_t r = 0; r < cat.mult_a.size(); r++) {fprintf(fo, "M %ld %ld %ld %.10g %.10g %.10g\n", cat.mult_cluster[r], cat.mult_a[r], cat.mult_b[r], cat.mult_sma[r], cat.mult_ecc[r], cat.mult_ebind[r]);}
     if(members)

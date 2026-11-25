@@ -21,23 +21,32 @@ typedef struct
     double multiple_isolation; /* a bound mutually-nearest pair is a multiple if the next node is farther than this times max(separation, semi-major axis) */
     int gas_in_binding_energy; /* 1: gas near the candidate's stars adds to the potential (never a member) */
     double gas_attach_length;  /* physical: gas within this distance of a candidate star counts */
-    double star_softening;     /* physical Plummer-equivalent; for drivers without the run's own kernel radii */
+    double star_softening;     /* physical Plummer-equivalent star softening, used if star_softening_override */
+    int star_softening_override; /* 0: every star's kernel radius is taken as given (the run's own; 0 = unsoftened); 1: all stars get kernel_radius_per_softening * star_softening */
+    double kernel_radius_per_softening; /* kernel radius of compact support per Plummer-equivalent softening (2.8 for the cubic spline) */
+    double jacobi_factor;      /* r_J = R (M_cl / (jacobi_factor * M_host(<R)))^(1/3); 3 for a point-mass host */
     long unbind_min_removed;   /* per-pass minimum of the unbinding (hbt_unbind_params.min_removed_per_pass) */
 } subcluster_params;
+/* Stated, not parameters: min_stars is both the FOF and the bound-star threshold; the half-mass radius holds half the
+   stellar mass about the node at the potential minimum; a multiple's kernel radius is the larger of its members';
+   the isolation size is max(separation, semi-major axis); the semi-major axis and eccentricity are Kepler values
+   from the two-body energy and are not orbital elements for pairs inside the kernel radius; a candidate with two
+   coincident unsoftened stars, or one that reaches the iteration limit, is counted as invalid and skipped. */
 
 /* provisional defaults (study 11, Uli 2026-11-23); pc = one parsec in the caller's physical length unit */
 static inline subcluster_params subcluster_params_default(double pc)
 {
     subcluster_params p;
     p.link_length = 1.0 * pc; p.min_stars = 10; p.find_multiples = 1; p.multiple_isolation = 3.0;
-    p.gas_in_binding_energy = 1; p.gas_attach_length = 1.0 * pc; p.star_softening = 0.1 * pc; p.unbind_min_removed = 1;
+    p.gas_in_binding_energy = 1; p.gas_attach_length = 1.0 * pc; p.star_softening = 0.1 * pc; p.star_softening_override = 0; p.kernel_radius_per_softening = 2.8; p.jacobi_factor = 3.0; p.unbind_min_removed = 1;
     return p;
 }
 
-/* r_J = R (M_cl / 3 M_enc)^(1/3): point-mass host of mass M_enc inside the cluster's distance R; 0 if M_enc is not positive */
-KOKKOS_INLINE_FUNCTION double subcluster_jacobi_radius(double mcl, double R, double menc)
+/* r_J = R (M_cl / (factor M_enc))^(1/3), M_enc = host mass inside the cluster's distance R (factor 3: point-mass host);
+   0 = undefined (no host mass inside R, e.g. the cluster at the host centre) */
+KOKKOS_INLINE_FUNCTION double subcluster_jacobi_radius(double mcl, double R, double menc, double factor)
 {
-    return (menc > 0 && mcl > 0) ? R * cbrt(mcl / (3. * menc)) : 0.;
+    return (menc > 0 && mcl > 0 && factor > 0) ? R * cbrt(mcl / (factor * menc)) : 0.;
 }
 
 /* Two-body orbit of nodes 1 and 2 (comoving separation dx, code velocity difference dv, kernel radius hh):
@@ -63,7 +72,7 @@ KOKKOS_INLINE_FUNCTION int subcluster_pair_orbit(const double *dx, const double 
 }
 
 /* Friends-of-friends over the particles idx[0..n) with comoving linking length ll (pairs with r < ll are linked).
-   group[i] = group number of idx[i]; groups are numbered by decreasing size, ties by the smallest list position;
+   group[i] = group number of idx[i]; groups are numbered by decreasing size, ties by the smallest particle index;
    sizes[g] = members of group g. Returns the number of groups, -1 if the set spans half a period or more on an axis
    (not handled), -2 if the cell grid would overflow. */
 static inline long subcluster_fof(const double *pos, const long *idx, long n, double box, double ll, std::vector<long> &group, std::vector<long> &sizes)
@@ -77,7 +86,7 @@ static inline long subcluster_fof(const double *pos, const long *idx, long n, do
     for(long i = 0; i < n; i++) {for(int k = 0; k < 3; k++) {if(x[3 * i + k] < lo[k]) {lo[k] = x[3 * i + k];} if(x[3 * i + k] > hi[k]) {hi[k] = x[3 * i + k];}}}
     double ncell[3], tot = 1;
     for(int k = 0; k < 3; k++) {if(box > 0 && hi[k] - lo[k] >= 0.5 * box) {return -1;} ncell[k] = floor((hi[k] - lo[k]) / ll) + 1; tot *= ncell[k];}
-    if(tot > 4e18) {return -2;}
+    if(!(tot <= 4e18)) {return -2;}
     const int64_t nx = (int64_t)ncell[0], ny = (int64_t)ncell[1], nz = (int64_t)ncell[2];
     std::vector<int64_t> cell(3 * n), key(n), skey(n); std::vector<long> ord(n), parent(n);
     for(long i = 0; i < n; i++)
@@ -107,11 +116,11 @@ static inline long subcluster_fof(const double *pos, const long *idx, long n, do
             }
         }}}
     }
-    /* roots are the smallest list position of each group; number the groups by size */
-    std::vector<long> count(n, 0), roots;
-    for(long i = 0; i < n; i++) {count[find(i)]++;}
+    /* number the groups by size, equal sizes by their smallest particle index (independent of the list order) */
+    std::vector<long> count(n, 0), minp(n, -1), roots;
+    for(long i = 0; i < n; i++) {const long r = find(i); count[r]++; if(minp[r] < 0 || idx[i] < minp[r]) {minp[r] = idx[i];}}
     for(long i = 0; i < n; i++) {if(count[i] > 0) {roots.push_back(i);}}
-    std::sort(roots.begin(), roots.end(), [&count](long a, long b) {return (count[a] != count[b]) ? (count[a] > count[b]) : (a < b);});
+    std::sort(roots.begin(), roots.end(), [&count, &minp](long a, long b) {return (count[a] != count[b]) ? (count[a] > count[b]) : (minp[a] < minp[b]);});
     std::vector<long> number(n, -1);
     for(size_t g = 0; g < roots.size(); g++) {number[roots[g]] = (long)g; sizes.push_back(count[roots[g]]);}
     for(long i = 0; i < n; i++) {group[i] = number[find(i)];}
@@ -130,9 +139,10 @@ struct subcluster_nodes
 };
 
 /* Fills the nodes of the stars idx[0..n) and, if isolation > 0, merges bound isolated mutually-nearest pairs into
-   multiples until none is left (see subcluster_params.multiple_isolation). Returns the number of multiples. */
+   multiples until none is left (see subcluster_params.multiple_isolation). hstar >= 0 replaces the stars' kernel radii.
+   Two remaining nodes merge if bound (nothing else to be isolated from). Returns the number of multiples. */
 template <typename Kernel>
-static inline long subcluster_find_multiples(const hbt_particles &q, const long *idx, long n, const hbt_unbind_params &par, double isolation, const Kernel &phi,
+static inline long subcluster_find_multiples(const hbt_particles &q, const long *idx, long n, const hbt_unbind_params &par, double isolation, double hstar, const Kernel &phi,
                                              subcluster_nodes &nd)
 {
     nd.pos.resize(3 * n); nd.vel.resize(3 * n); nd.mass.resize(n); nd.h.resize(n); nd.parent.assign(n, -1); nd.nstar = n;
@@ -140,7 +150,7 @@ static inline long subcluster_find_multiples(const hbt_particles &q, const long 
     for(long i = 0; i < n; i++)
     {
         for(int k = 0; k < 3; k++) {nd.pos[3 * i + k] = hbt_nearest(q.pos[3 * idx[i] + k] - q.pos[3 * idx[0] + k], par.box); nd.vel[3 * i + k] = q.vel[3 * idx[i] + k];}
-        nd.mass[i] = q.mass[idx[i]]; nd.h[i] = q.h[idx[i]];
+        nd.mass[i] = q.mass[idx[i]]; nd.h[i] = (hstar >= 0) ? hstar : q.h[idx[i]];
     }
     if(!(isolation > 0) || n < 2) {return 0;}
     std::vector<long> active(n), nearest; std::vector<double> d1, d2;
