@@ -219,7 +219,7 @@ def cool_diag(flags, n_h, star):
 _built = {}
 
 
-def run(flags, n_h, star, num_mpi_ranks):
+def run(flags, n_h, star, num_mpi_ranks, extra_overrides=None, out=None):
     """Build once per flag set (its variants differ only in the IC), then run from the snapshot-format IC"""
     cooling, starforge = "COOLING" in flags, is_starforge(flags)
     if cooling:
@@ -238,13 +238,14 @@ def run(flags, n_h, star, num_mpi_ranks):
         _built.clear()
         build_gizmo_for_test(TEST_NAME, 0, flags)
         _built["flags"] = flags
-    out = output_dir(flags, n_h, star)
+    out = out or output_dir(flags, n_h, star)
     shutil.rmtree(out, ignore_errors=True)
     overrides = {"InitCondFile": ic_name(flags, n_h, star), "OutputDir": out.name}
     if starforge:
         overrides.update(STARFORGE_PARAMS)
     if is_source(flags):
         overrides.update(SOURCE_PARAMS)
+    overrides.update(extra_overrides or {})
     cwd = getcwd()
     try:
         chdir(TEST_DIR)
@@ -252,7 +253,7 @@ def run(flags, n_h, star, num_mpi_ranks):
     finally:
         chdir(cwd)
     shutil.copy(TEST_DIR / f"test_{TEST_NAME}.out", out)
-    assert_final_time(sorted(glob(f"{out}/snapshot_*.hdf5"))[-1], TEST_NAME)
+    assert_final_time(sorted(glob(f"{out}/snapshot_*.hdf5"))[-1], TEST_NAME, time_max=float(overrides["TimeMax"]) if "TimeMax" in overrides else None)
 
 
 def check_gas_share(flags, n_h, star):
@@ -470,3 +471,19 @@ def test_rt_closed_box_gas_kernel(num_mpi_ranks):
           f"{(dev > 1.01 * MAX_NUM_NGB_DEVIATION).mean():.2%} of cells outside {DES_NUM_NGB} +- {MAX_NUM_NGB_DEVIATION}")
     assert dev.max() < 1.01 * MAX_NUM_NGB_DEVIATION, \
         f"gas kernels hold {n_ngb.min():.2f}-{n_ngb.max():.2f} neighbours, target {DES_NUM_NGB} +- {MAX_NUM_NGB_DEVIATION}"
+
+
+@pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(max_ranks=8),))
+def test_rt_closed_box_run_shorter_than_step(num_mpi_ranks):
+    """A run much shorter than the step its cells want (3.3e-3, the RT Courant step), with MaxSizeTimestep longer than
+    both: the step is limited by the run. The integer timeline spans the run, so a step of more than 8 times its length
+    overflowed the step's tick count, which then read as a step below MinSizeTimestep: a STARFORGE build stops there
+    (STOP_WHEN_BELOW_MINTIMESTEP, exit 888), and a build without that flag takes MinSizeTimestep steps."""
+    n_h, t_max = 1e3, 3e-4
+    out = TEST_DIR / "output_short_n1e3"
+    run(STARFORGE, n_h, False, num_mpi_ranks, out=out,
+        extra_overrides={"TimeMax": t_max, "TimeBetSnapshot": t_max / 2, "MaxSizeTimestep": 0.1})
+    steps = [float(line.split("Systemstep:")[1]) for line in open(out / f"test_{TEST_NAME}.out") if line.startswith("Sync-Point")]
+    print(f"\nrun of {t_max} in {len(steps)} steps, the last {steps[-1]:.6g}")
+    # a snapshot start ramps the step up from MinSizeTimestep by factors of 2; it must end at the largest the run allows
+    assert abs(steps[-1] / (0.5 * t_max) - 1) < 1e-4, f"last step {steps[-1]:.6g}, not half the run ({0.5 * t_max:.6g})"

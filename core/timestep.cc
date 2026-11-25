@@ -1118,6 +1118,10 @@ integertime get_timestep(int p,		/*!< particle index */
 
     if(dt >= dt_displacement) {dt = dt_displacement;}
 
+    /* no step longer than half the run: the integer timeline spans the run, and a step of more than 8 times its length
+       overflows the tick count below, which then reads as a step below MinSizeTimestep */
+    if(dt > 0.5 * TIMEBASE * All.Timebase_interval) {dt = 0.5 * TIMEBASE * All.Timebase_interval;}
+
     if((dt < All.MinSizeTimestep)||(((integertime) (dt / All.Timebase_interval)) <= 1))
     {
         PRINT_WARNING("Timestep wants to be below the limit `MinSizeTimestep'");
@@ -1155,7 +1159,6 @@ integertime get_timestep(int p,		/*!< particle index */
         dt = All.MinSizeTimestep;
     }
 
-    if(dt > 0.5 * TIMEBASE * All.Timebase_interval) {dt = 0.5 * TIMEBASE * All.Timebase_interval;} /* prevent integer timeline overflow */
 #ifdef HERMITE_SYMMETRIC_TIMESTEP_ACTIVE
     P[p].dt_crit_last = eligible_for_hermite(p) ? DMIN(dt_smooth * All.cf_hubble_a, 0.5 * TIMEBASE * All.Timebase_interval) : 0; /* not quantised */
 #endif
