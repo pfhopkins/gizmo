@@ -87,8 +87,13 @@ template <typename T> static long long hbt_sf_rd(hid_t file, const char *group, 
     return (long long)dims[0];
 }
 
+/* two ranks in one table column: rank over the type mask (low 32 bits) and over all members (high 32 bits), each + 1, 0 = none */
+static inline long long hbt_sf_pack_ranks(long long mask_rank, long long all_rank) {return ((all_rank < 0 ? 0 : all_rank + 1) << 32) | (mask_rank < 0 ? 0 : mask_rank + 1);}
+static inline long long hbt_sf_mask_rank(long long packed) {return (packed & 0xffffffffLL) - 1;}
+static inline long long hbt_sf_all_rank(long long packed) {return (packed >> 32) - 1;}
+
 /* History table from a catalogue in our layout: every member key of every group with its subhalo number (HBT_NONE
-   for members bound to no subhalo: they stop the lineage walk) and rank; sublen = SubhaloLen. Returns the number of
+   for members bound to no subhalo: they stop the lineage walk) and ranks (hbt_sf_pack_ranks); sublen = SubhaloLen. Returns the number of
    subhaloes, 0 if the catalogue holds none (then the table is empty). */
 static long long hbt_sf_read_previous(const char *fname, double time_now, std::vector<hbt_key_t> &tk, std::vector<long long> &tsub, std::vector<long long> &trank, std::vector<long long> &sublen)
 {
@@ -117,11 +122,12 @@ static long long hbt_sf_read_previous(const char *fname, double time_now, std::v
         if(n <= 0) {continue;}
         if(hbt_sf_rd(file, grp, "ParticleChildIDsNumber", H5T_NATIVE_ULLONG, ch, 1, 1) != n) {printf("SUBFIND_HBT: %s: key lists of type %d differ in length\n", fname, t); endrun(1195);}
         const long long nr = hbt_sf_rd(file, grp, "SubhaloRank", H5T_NATIVE_LLONG, rk, 1, 0);
+        std::vector<long long> rka; const long long nra = hbt_sf_rd(file, grp, "SubhaloRankAll", H5T_NATIVE_LLONG, rka, 1, 0);
         std::vector<long long> sub((size_t)n, HBT_NONE), rank((size_t)n, HBT_NONE); std::vector<char> ingroup((size_t)n, 0);
         for(long long g = 0; g < ng; g++) {if(got[6 * g + t] < 0 || glt[6 * g + t] < 0 || got[6 * g + t] + glt[6 * g + t] > n) {printf("SUBFIND_HBT: %s: group range outside the key list of type %d\n", fname, t); endrun(1195);}}
         for(long long s = 0; s < nsub; s++) {if(sot[6 * s + t] < 0 || slt[6 * s + t] < 0 || sot[6 * s + t] + slt[6 * s + t] > n) {printf("SUBFIND_HBT: %s: subhalo range outside the key list of type %d\n", fname, t); endrun(1195);}}
         for(long long g = 0; g < ng; g++) {for(long long j = got[6 * g + t]; j < got[6 * g + t] + glt[6 * g + t]; j++) {ingroup[j] = 1;}}
-        for(long long s = 0; s < nsub; s++) {for(long long j = sot[6 * s + t]; j < sot[6 * s + t] + slt[6 * s + t]; j++) {sub[j] = s; rank[j] = (nr == n) ? rk[j] : j - sot[6 * s + t];}}
+        for(long long s = 0; s < nsub; s++) {for(long long j = sot[6 * s + t]; j < sot[6 * s + t] + slt[6 * s + t]; j++) {sub[j] = s; rank[j] = hbt_sf_pack_ranks((nr == n) ? rk[j] : j - sot[6 * s + t], (nra == n) ? rka[j] : j - sot[6 * s + t]);}}   /* without rank datasets (seed from another code): the position within the type */
         for(long long j = 0; j < n; j++) {if(ingroup[j]) {tk.push_back(hbt_key_make(id[j], ch[j])); tsub.push_back(sub[j]); trank.push_back(rank[j]);}}
     }
     H5Fclose(file);
@@ -174,6 +180,9 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
 #ifdef SUBFIND_HBT_NO_LINEAGE
     hp.lineage = 0;
 #endif
+#ifdef SUBFIND_HBT_NO_TREE_FALLBACK
+    hp.fallback = 0;
+#endif
 
     /* task 0: members in global order, previous subhalo of every member, target task of every group */
     const hbt_member_t *M = (const hbt_member_t *)gmem.data(); const float *SFR = (const float *)gsfr.data();
@@ -182,6 +191,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
     long long n_exact = 0, n_lineage = 0, n_unbound = 0, n_stopped = 0, n_new = 0;
     struct xmem {double pos[3], vel[3], mass, h, u; long long psub, psize; int type, grnr;};   /* what the processing task needs of a member */
     std::vector<xmem> sendbuf; std::vector<int> target, cnt(NTask, 0), dsp(NTask, 0);
+    std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank, sublen; std::vector<long> pidxv;   /* previous catalogue's table; table entry of every member with a previous subhalo (task 0) */
     if(ThisTask == 0)
     {
         nm = (ngtot > 0) ? (long long)(gmem.size() / sizeof(hbt_member_t)) : 0;
@@ -197,7 +207,6 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         for(long long g = 0; g < ngtot; g++) {gfirst[g + 1] += gfirst[g];}   /* exclusive prefix sums: gfirst[0] = 0, gfirst[ngtot] = nm */
 
         /* previous catalogue: the nearest earlier one that has subhaloes (a FOF-only or a later-time file is passed over) */
-        std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank, sublen;
         for(int k = num - 1; k >= 0 && prevnum < 0; k--)
         {
             snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/fof_subhalo_tab_%03d.hdf5", All.OutputDir, k, k);
@@ -208,13 +217,13 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         }
         /* every member is one of: previous subhalo by its own key / through an ancestor; itself unbound in a previous group; ancestor unbound
            in a previous group; not in the previous groups (new, or it or its ancestors were outside all groups) */
-        std::vector<long long> psub((size_t)nm + 1, HBT_NONE), psize((size_t)nm + 1, 0);
+        std::vector<long long> psub((size_t)nm + 1, HBT_NONE), psize((size_t)nm + 1, 0); pidxv.assign((size_t)nm + 1, -1);
         for(long long i = 0; i < nm; i++)
         {
             int exact = 0; const long idx = (nprev > 0) ? hbt_history_lookup(tk.data(), (long)tk.size(), hbt_key_make((uint64_t)M[i].ID, (uint64_t)M[i].Child), hp.lineage, &exact) : -1;
             if(idx < 0) {n_new++; continue;}
             if(tsub[idx] == HBT_NONE) {if(exact) {n_unbound++;} else {n_stopped++;} continue;}
-            psub[i] = tsub[idx]; psize[i] = sublen[tsub[idx]]; if(exact) {n_exact++;} else {n_lineage++;}
+            psub[i] = tsub[idx]; psize[i] = sublen[tsub[idx]]; pidxv[i] = idx; if(exact) {n_exact++;} else {n_lineage++;}
         }
         /* every group goes whole to one task: largest first, each to the task with the least work so far (work ~ n log n);
            a group above SUBFIND_HBT_LARGE_GROUP_FACTOR x particles / tasks is "large" (GADGET-4's criterion, subfind.cc GroupSizeThresholdFactor;
@@ -333,7 +342,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
 
     /* per-type lists in output order, offsets of groups and subhaloes into them */
     const size_t ng = (size_t)ngtot, ns = subs.size();
-    std::vector<std::vector<unsigned long long> > lid(6), lch(6); std::vector<std::vector<long long> > lrank(6);
+    std::vector<std::vector<unsigned long long> > lid(6), lch(6); std::vector<std::vector<long long> > lrank(6), lrankall(6);   /* rank over the type mask; rank over all members of the subhalo */
     std::vector<long long> goff(6 * ng + 6, 0), glen(6 * ng + 6, 0), run(6, 0);
     {
         size_t s = 0;
@@ -344,9 +353,9 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             for(long long k = 0; k < gnsub[g]; k++, s++)
             {
                 for(int t = 0; t < 6; t++) {subs[s].off[t] = run[t];}
-                for(long long c = 0; c < subs[s].p.len; c++, j++) {const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(outrank[j]); run[m.Type]++;}
+                for(long long c = 0; c < subs[s].p.len; c++, j++) {const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(outrank[j]); lrankall[m.Type].push_back(c); run[m.Type]++;}
             }
-            for(; j < gfirst[g + 1]; j++) {const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(HBT_NONE); run[m.Type]++;}
+            for(; j < gfirst[g + 1]; j++) {const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(HBT_NONE); lrankall[m.Type].push_back(HBT_NONE); run[m.Type]++;}
             for(int t = 0; t < 6; t++) {glen[6 * g + t] = run[t] - goff[6 * g + t];}
         }
     }
@@ -436,12 +445,73 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             char name[64]; snprintf(name, 64, "PartType%d", t);
             const hid_t gt = H5Gcreate2(gi, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
             hbt_sf_wr(gt, "ParticleIDs", H5T_NATIVE_ULLONG, lid[t].data(), lid[t].size(), 1); hbt_sf_wr(gt, "ParticleChildIDsNumber", H5T_NATIVE_ULLONG, lch[t].data(), lch[t].size(), 1);
-            hbt_sf_wr(gt, "SubhaloRank", H5T_NATIVE_LLONG, lrank[t].data(), lrank[t].size(), 1);
+            hbt_sf_wr(gt, "SubhaloRank", H5T_NATIVE_LLONG, lrank[t].data(), lrank[t].size(), 1); hbt_sf_wr(gt, "SubhaloRankAll", H5T_NATIVE_LLONG, lrankall[t].data(), lrankall[t].size(), 1);
             H5Gclose(gt);
         }
         H5Gclose(gi);
     }
     H5Fclose(file);
+
+    /* descendant and progenitor links between the previous catalogue and this one (GADGET-4's mergertree step and file names): the same
+       code and rank definition on the fly and in a snapshot run; equal scores go to the pair sharing more mass, then to the lower number */
+    long long nwithdesc = 0, nwithprog = 0, ndescfb = 0, nprogfb = 0, nrows = 0;
+    if(nprev > 0)
+    {
+        std::vector<long long> ps, pr, cs, cr, pra, cra; std::vector<double> ms; std::vector<long> ridx;
+        for(size_t g = 0; g < ng; g++)
+        {
+            long long j = gfirst[g];
+            for(long long k = 0; k < gnsub[g]; k++)
+            {
+                const long long sn = gfirstsub[g] + k;
+                for(long long c = 0; c < subs[sn].p.len; c++, j++)
+                {
+                    const long long i = outorder[j]; const long ix = pidxv[i];
+                    if(ix < 0) {continue;}
+                    ps.push_back(tsub[ix]); pr.push_back(hbt_sf_mask_rank(trank[ix])); pra.push_back(hbt_sf_all_rank(trank[ix]));
+                    cs.push_back(sn); cr.push_back(outrank[j]); cra.push_back(c); ms.push_back(M[i].Mass); ridx.push_back(ix);
+                }
+            }
+        }
+        nrows = (long long)ps.size();
+        std::vector<long long> carriers(ps.size() + 1), count(tk.size() + 1); std::vector<long> work(ps.size() + 1);
+        hbt_history_carrier_counts(ridx.data(), (long)ridx.size(), (long)tk.size(), count.data(), carriers.data());
+        std::vector<long long> desc(nprev + 1), fdesc(nprev + 1), nxprog(nprev + 1), prog(ns + 1), fprog(ns + 1), nxdesc(ns + 1), pnr(nprev + 1), cnr(ns + 1), dfl(nprev + 1), pfl(ns + 1);
+        std::vector<char> dfb(nprev + 1, 0), pfb(ns + 1, 0);
+        if(hbt_descendant_links_ext(hp, ps.data(), pr.data(), cs.data(), cr.data(), carriers.data(), ms.data(), pra.data(), cra.data(), (long)ps.size(), nprev, (long long)ns,
+                                    desc.data(), fdesc.data(), nxprog.data(), prog.data(), fprog.data(), nxdesc.data(), dfb.data(), pfb.data(), work.data()) != 0)
+        {printf("SUBFIND_HBT: descendant links: subhalo number out of range\n"); endrun(1200);}
+        for(long long q = 0; q < nprev; q++) {pnr[q] = q; dfl[q] = dfb[q]; nwithdesc += (desc[q] != HBT_NONE); ndescfb += dfb[q];}
+        for(size_t q = 0; q < ns; q++) {cnr[q] = (long long)q; pfl[q] = pfb[q]; nwithprog += (prog[q] != HBT_NONE); nprogfb += pfb[q];}
+        for(int which = 0; which < 2; which++)
+        {
+            char lname[DEFAULT_PATH_BUFFERSIZE_TOUSE]; const int nn = which ? num : prevnum; const long long nobj = which ? (long long)ns : nprev, other = which ? prevnum : num;
+            snprintf(lname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subhalo_%s_%03d.hdf5", All.OutputDir, nn, which ? "prog" : "desc", nn);
+            const hid_t lf = H5Fcreate(lname, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+            if(lf < 0) {printf("SUBFIND_HBT: cannot create %s\n", lname); endrun(1201);}
+            const hid_t lh = H5Gcreate2(lf, "/Header", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT); long long one = 1, mask = SUBFIND_HBT_RANK_TYPES, ntr = hp.ntrack, fb = hp.fallback;
+            hbt_sf_attr(lh, "Nsubhalos_ThisFile", H5T_NATIVE_LLONG, &nobj); hbt_sf_attr(lh, "Nsubhalos_Total", H5T_NATIVE_LLONG, &nobj); hbt_sf_attr(lh, "NumFiles", H5T_NATIVE_LLONG, &one);
+            hbt_sf_attr(lh, which ? "ProgenitorCatalogueNumber" : "DescendantCatalogueNumber", H5T_NATIVE_LLONG, &other);
+            hbt_sf_attr(lh, "SubhaloRankTypeMask", H5T_NATIVE_LLONG, &mask); hbt_sf_attr(lh, "NumMostBoundTracked", H5T_NATIVE_LLONG, &ntr); hbt_sf_attr(lh, "Fallback", H5T_NATIVE_LLONG, &fb);
+            H5Gclose(lh);
+            const hid_t lg = H5Gcreate2(lf, "/Subhalo", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            if(which == 0)
+            {
+                hbt_sf_wr(lg, "SubhaloNr", H5T_NATIVE_LLONG, pnr.data(), nprev, 1); hbt_sf_wr(lg, "DescSubhaloNr", H5T_NATIVE_LLONG, desc.data(), nprev, 1);
+                hbt_sf_wr(lg, "FirstDescSubhaloNr", H5T_NATIVE_LLONG, fdesc.data(), nprev, 1); hbt_sf_wr(lg, "NextProgSubhaloNr", H5T_NATIVE_LLONG, nxprog.data(), nprev, 1);
+                hbt_sf_wr(lg, "DescByFallback", H5T_NATIVE_LLONG, dfl.data(), nprev, 1);
+            }
+            else
+            {
+                hbt_sf_wr(lg, "SubhaloNr", H5T_NATIVE_LLONG, cnr.data(), ns, 1); hbt_sf_wr(lg, "ProgSubhaloNr", H5T_NATIVE_LLONG, prog.data(), ns, 1);
+                hbt_sf_wr(lg, "FirstProgSubhaloNr", H5T_NATIVE_LLONG, fprog.data(), ns, 1); hbt_sf_wr(lg, "NextDescSubhaloNr", H5T_NATIVE_LLONG, nxdesc.data(), ns, 1);
+                hbt_sf_wr(lg, "ProgByFallback", H5T_NATIVE_LLONG, pfl.data(), ns, 1);
+            }
+            H5Gclose(lg); H5Fclose(lf);
+        }
+        printf("SUBFIND_HBT: links %03d -> %03d: %lld of %lld previous subhaloes have a descendant (%lld by fallback), %lld of %lld current ones a progenitor (%lld by fallback); %lld shared members\n",
+               prevnum, num, nwithdesc, nprev, ndescfb, nwithprog, (long long)ns, nprogfb, nrows);
+    }
     printf("SUBFIND_HBT: %s: %lld groups, %lld subhaloes (%lld bound of %lld members), previous catalogue %d with %lld subhaloes\n", fname, ngtot, (long long)ns, nbound, nm, prevnum, nprev);
     printf("SUBFIND_HBT: members with previous subhalo %lld (by lineage %lld), previously unbound %lld, lineage stopped at an unbound ancestor %lld, not in the previous groups %lld\n", n_exact + n_lineage, n_lineage, n_unbound, n_stopped, n_new);
     printf("SUBFIND_HBT: candidates %lld, too short %lld, dissolved %lld; %g s on task 0\n", ncand, nshort, nlost, timediff(t0, my_second()));
