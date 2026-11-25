@@ -11,6 +11,9 @@ struct hbt_member_t
 #ifdef SUBFIND_HBT
     double H, U; /* gravitational kernel radius; thermal energy per unit mass (gas, else 0) */
 #endif
+#ifdef SUBCLUSTER
+    double Age, Metal; /* stellar age in Gyr (stars, else 0); total metal mass fraction */
+#endif
 };
 
 /* Grp: this task's groups, sorted by GrNr and contiguous in GrNr across tasks; mem: this task's group members */

@@ -199,6 +199,17 @@
 #SUBFIND_HBT_BACKGROUND_BY_LENGTH   # background subhalo = candidate with the most members in the group (default: largest summed previous length, as GADGET-4)
 #SUBFIND_HBT_NO_TREE_FALLBACK       # merger-tree links only through the 16 most-bound members of the rank types (default: a subhalo none of whose tracked members is found again is linked through all its shared members, flagged)
 #SUBFIND_HBT_NO_LINEAGE             # match previous members by exact (ID, child) key only (default: a split child or spawned star inherits from its nearest ancestor in the previous groups)
+#SUBCLUSTER                         # star clusters inside every galaxy SUBFIND_HBT finds and in each group's unbound stars (structure/subcluster/): stars-only FOF, bound multiples first, unbinding with the gas as external potential; own catalogue groups_NNN/subcluster_tab_NNN.hdf5 with host references; clusters of the previous catalogue are tracked through their member keys. Needs SUBFIND_HBT. Runs on task 0
+#SUBCLUSTER_LINK_LENGTH_PC=1.0      # physical linking length [pc]
+#SUBCLUSTER_MIN_STARS=10            # smallest cluster (linked and bound stars)
+#SUBCLUSTER_MIN_HOST_STARS=10       # hosts with fewer stars are not searched (default: SUBCLUSTER_MIN_STARS)
+#SUBCLUSTER_MIN_HOST_STELLAR_MASS=0 # hosts with less stellar mass [code units] are not searched (default 0: off)
+#SUBCLUSTER_GAS_ATTACH_PC=1.0       # gas within this distance [pc] of a candidate's stars adds to its potential (default: the linking length)
+#SUBCLUSTER_NO_GAS_IN_BINDING_ENERGY # stars only in the potential
+#SUBCLUSTER_NO_MULTIPLES            # do not look for bound multiples before the unbinding
+#SUBCLUSTER_MULTIPLE_ISOLATION=3.0  # a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis)
+#SUBCLUSTER_NO_TRACKING             # do not try previous clusters again from their surviving stars
+#SUBCLUSTER_JACOBI_FACTOR=3.0       # Jacobi radius R (M_cl / (factor M_host(<R)))^(1/3), reported only
 #FOF_WRITE_KEYED_CATALOGUE          # also write groups_NNN/fof_subhalo_tab_NNN.hdf5: GADGET-4 dataset names, member keys (ID, child number) per type in group order (GroupOffsetType points into them)
 #FOF_DENSITY_SPLIT_TYPES=1+2+16+32  # bitflag: sum of 2^type for which the densities should be calculated seperately (i.e. if 1+2+16+32, fof densities are separately calculated for types 0,1,4,5, and shared for types 2,3)
 #FOF_GROUP_MIN_SIZE=32              # minimum number of identified members required to qualify as a 'group': default is 32

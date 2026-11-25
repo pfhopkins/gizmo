@@ -27,6 +27,9 @@
 #include "hbt_unbind_core.h"
 #include "hbt_kernel_gizmo.h"
 #include "hbt_group_core.h"
+#ifdef SUBCLUSTER
+#include "../subcluster/subcluster_gizmo.h"
+#endif
 
 static int hbt_sf_member_cmp(const void *a, const void *b)
 {
@@ -395,6 +398,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         {const hid_t st = H5Tcopy(H5T_C_S1); H5Tset_size(st, strlen(gv) + 1); hbt_sf_attr(hd, "VelocityConvention", st, gv); H5Tclose(st);}
         H5Gclose(hd);
     }
+    std::vector<double> gposv;   /* group positions, kept for SUBCLUSTER */
     {
         /* group properties in double from the members; GroupVel is the mean internal velocity, as GADGET-4 writes it (fof/fof.cc: no conversion) */
         std::vector<long long> len(ng + 1), first(ng + 1), nsubs(ng + 1); std::vector<double> gm(ng + 1), gmt(6 * ng + 6, 0.), cm(3 * ng + 3), gv(3 * ng + 3), gpos(3 * ng + 3); std::vector<float> gs(ng + 1);
@@ -413,6 +417,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
                 cm[3 * g + k] = c; gv[3 * g + k] = sv[k] / m; gpos[3 * g + k] = (gnsub[g] > 0) ? subs[gfirstsub[g]].p.pos[k] : c;
             }
         }
+        gposv = gpos;
         const hid_t gg = H5Gcreate2(file, "/Group", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
         hbt_sf_wr(gg, "GroupLen", H5T_NATIVE_LLONG, len.data(), ng, 1); hbt_sf_wr(gg, "GroupLenType", H5T_NATIVE_LLONG, glen.data(), ng, 6); hbt_sf_wr(gg, "GroupOffsetType", H5T_NATIVE_LLONG, goff.data(), ng, 6);
         hbt_sf_wr(gg, "GroupMass", H5T_NATIVE_DOUBLE, gm.data(), ng, 1); hbt_sf_wr(gg, "GroupMassType", H5T_NATIVE_DOUBLE, gmt.data(), ng, 6);
@@ -515,6 +520,23 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         printf("SUBFIND_HBT: links %03d -> %03d: %lld of %lld previous subhaloes have a descendant (%lld by fallback), %lld of %lld current ones a progenitor (%lld by fallback); %lld shared members\n",
                prevnum, num, nwithdesc, nprev, ndescfb, nwithprog, (long long)ns, nprogfb, nrows);
     }
+#ifdef SUBCLUSTER
+    {   /* star clusters in every subhalo and in every group's unbound stars */
+        std::vector<long long> sgroup(ns + 1), sfirst(ns + 1), slen(ns + 1); std::vector<double> spos(3 * ns + 3); std::vector<unsigned long long> smb(ns + 1), smc(ns + 1);
+        for(size_t g = 0; g < ng; g++)
+        {
+            long long j = gfirst[g];
+            for(long long k = 0; k < gnsub[g]; k++)
+            {
+                const long long sn = gfirstsub[g] + k;
+                sgroup[sn] = (long long)g; sfirst[sn] = j; slen[sn] = subs[sn].p.len; j += subs[sn].p.len; smb[sn] = subs[sn].mbid; smc[sn] = subs[sn].mbchild;
+                for(int k3 = 0; k3 < 3; k3++) {spos[3 * sn + k3] = subs[sn].p.pos[k3];}
+            }
+        }
+        subcluster_gizmo(num, up, M, nm, ngtot, gfirst.data(), outorder.data(), (long long)ns, sgroup.data(), sfirst.data(), slen.data(), spos.data(), smb.data(), smc.data(),
+                         gfirstsub.data(), gnsub.data(), gposv.data());
+    }
+#endif
     printf("SUBFIND_HBT: %s: %lld groups, %lld subhaloes (%lld bound of %lld members), previous catalogue %d with %lld subhaloes\n", fname, ngtot, (long long)ns, nbound, nm, prevnum, nprev);
     printf("SUBFIND_HBT: members with previous subhalo %lld (by lineage %lld), previously unbound %lld, lineage stopped at an unbound ancestor %lld, not in the previous groups %lld\n", n_exact + n_lineage, n_lineage, n_unbound, n_stopped, n_new);
     printf("SUBFIND_HBT: candidates %lld, too short %lld, dissolved %lld; %g s on task 0\n", ncand, nshort, nlost, timediff(t0, my_second()));
