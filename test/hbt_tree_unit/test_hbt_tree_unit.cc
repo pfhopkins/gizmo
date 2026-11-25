@@ -8,6 +8,9 @@
 #include <vector>
 #include <algorithm>
 #include <iterator>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "mesh/kernel.h"
 #include "structure/hbt/hbt_unbind_core.h"
 #include "structure/hbt/hbt_kernel_gizmo.h"
@@ -166,12 +169,68 @@ int main()
         check("T-T3 status 0 with both providers", st1 == 0 && st2 == 0, st2, 0);
         check("T-T3 bound set differs from the direct-sum result by at most 5 stars", sym.size() <= 5, (double)sym.size(), 5);
     }
-    { /* T-T4: small source sets go to the direct sum */
+    { /* T-T7 (review): a node must not be taken as a point mass while one of its particles is inside the pair kernel radius */
+        Set s; double v[3] = {0, 0, 0}, a[3] = {0, 0, 0}, b[3] = {1, 0, 0}, c[3] = {-1.55, 0, 0};
+        s.add(a, v, 1, 0); s.add(b, v, 1, 0); s.add(c, v, 1, 2.0);   /* target c with kernel radius 2 sees a at 1.55 (softened), the pair's centre of mass at 2.05 */
+        Direct dir; dir.q = s.view(); dir.box = 0; Tree t = make_tree(s, 0, 0.5, 1, 0);
+        long tgt[1] = {2}, src[2] = {0, 1}; double ref[3], out[3];
+        dir.sum(tgt, 1, src, 2, ref); t.sum(tgt, 1, src, 2, out);
+        check("T-T7 softened pair inside an otherwise acceptable node: equal to the direct sum", fabs(out[2] - ref[2]) <= 1e-12 * fabs(ref[2]), out[2], ref[2]);
+        /* invariant on a clustered set with mixed kernel radii, targets inside and outside the source cube */
+        Set m; add_plummer(m, 6000, 1. / 6000, 0.01, 1.0);
+        for(long p = 0; p < m.n(); p++) {const double u = rnd(); m.h[p] = (u < 0.1) ? 0. : ((u < 0.3) ? 2.0 * rnd() : 0.002 + 0.1 * rnd()); if(p % 50 == 0) {m.mass[p] = 0;}}
+        for(long i = 0; i < 500; i++) {double x[3]; random_direction(25 + 30 * rnd(), x); m.add(x, v, 1e-4, (i % 2) ? 4.0 * rnd() : 0.);}   /* far targets, outside the cube */
+        const long nsrc = 6000, n = m.n(); std::vector<long> srcs = iota(nsrc), all = iota(n);
+        const double thetas[2] = {0.5, 0.7}; double worst = 1e300, emax = 0; long naccept = 0;
+        Direct dm; dm.q = m.view(); dm.box = 0; std::vector<double> rf(n), ot(n);
+        dm.sum(all.data(), n, srcs.data(), nsrc, rf.data());
+        for(int k = 0; k < 2; k++)
+        {
+            Tree tm = make_tree(m, 0, thetas[k], 8, 0);
+            hbt_tree_storage st; st.build(m.view(), 0, srcs.data(), nsrc, 8); const hbt_tree_view tv = st.view();
+            for(long p = 0; p < n; p++)
+            {
+                double xt[3]; for(int j = 0; j < 3; j++) {xt[j] = m.pos[3 * p + j] - st.ref[j];}
+                long na = 0; const double mg = hbt_tree_min_margin(tv, xt, m.h[p], thetas[k] * thetas[k], &na);
+                if(mg < worst) {worst = mg;} naccept += na;
+            }
+            if(k == 0) {tm.sum(all.data(), n, srcs.data(), nsrc, ot.data()); emax = maxrel(ot, rf, all);}
+        }
+        check("T-T7 no accepted node holds a source within the pair kernel radius of the target (smallest margin > 0)", worst > 0, worst, 0);
+        check("T-T7 the walks accept nodes (the invariant is exercised)", naccept > 100000, (double)naccept, 100000);
+        check("T-T7 theta 0.5, sources differ from targets, targets outside the cube, zero-mass sources: max relative error", emax <= 2e-2, emax, 2e-2);
+    }
+    { /* T-T8 (review): flat set, exactness with everything opened; periodic span guard; direct-sum rule by pair count; threads */
+        Set s; double v[3] = {0, 0, 0};
+        for(long i = 0; i < 3000; i++) {double x[3] = {10 * rnd(), 0.001 * rnd(), 5.0}; s.add(x, v, 1e-3, (i % 3) ? 0.05 : 0.);}
+        Direct dir; dir.q = s.view(); dir.box = 0; std::vector<long> all = iota(3000); std::vector<double> ref(3000), out(3000);
+        dir.sum(all.data(), 3000, all.data(), 3000, ref.data());
+        Tree t0 = make_tree(s, 0, 0.0, 8, 0); t0.sum(all.data(), 3000, all.data(), 3000, out.data());
+        check("T-T8 flat set (thin slab), theta 0: equal to the direct sum", maxrel(out, ref, all) <= 1e-12, maxrel(out, ref, all), 1e-12);
+        /* period 16: the set spans 10 > half a period, so unwrapping is not unique: the provider must use the per-pair images of the direct sum */
+        Direct dp; dp.q = s.view(); dp.box = 16; dp.sum(all.data(), 3000, all.data(), 3000, ref.data());
+        Tree tp = make_tree(s, 16, 0.5, 8, 0); tp.sum(all.data(), 3000, all.data(), 3000, out.data());
+        check("T-T8 set wider than half a period: bit-identical to the direct sum with nearest images", memcmp(ref.data(), out.data(), 3000 * sizeof(double)) == 0, maxrel(out, ref, all), 0);
+        Tree tn = make_tree(s, 0, -0.5, 8, 0); tn.sum(all.data(), 3000, all.data(), 3000, out.data()); dir.sum(all.data(), 3000, all.data(), 3000, ref.data());
+        check("T-T8 negative theta counts as 0 (everything opened)", maxrel(out, ref, all) <= 1e-12, maxrel(out, ref, all), 1e-12);
+#ifdef _OPENMP
+        Tree th = make_tree(s, 0, 0.5, 8, 0); std::vector<double> o1(3000), o4(3000);
+        omp_set_num_threads(1); th.sum(all.data(), 3000, all.data(), 3000, o1.data()); omp_set_num_threads(4); th.sum(all.data(), 3000, all.data(), 3000, o4.data());
+        check("T-T8 OpenMP: 1 and 4 threads bit-identical", memcmp(o1.data(), o4.data(), 3000 * sizeof(double)) == 0, 0, 0);
+#else
+        printf("T-T8 OpenMP check not compiled (no -fopenmp)\n");
+#endif
+    }
+    { /* T-T4: few pairs go to the direct sum (sources x targets <= direct_below^2) */
         Set s; add_plummer(s, 3000, 1. / 3000, 0.01, 1.0);
         Direct dir; dir.q = s.view(); dir.box = 0; Tree t = make_tree(s, 0, 0.5, 8, 2000);
         std::vector<long> all = iota(3000); std::vector<double> ref(3000), out(3000), big(3000);
-        dir.sum(all.data(), 3000, all.data(), 2000, ref.data()); t.sum(all.data(), 3000, all.data(), 2000, out.data());
-        check("T-T4 2000 sources (= direct_below): bit-identical to the direct sum", memcmp(ref.data(), out.data(), 3000 * sizeof(double)) == 0, 0, 0);
+        dir.sum(all.data(), 2000, all.data(), 2000, ref.data()); t.sum(all.data(), 2000, all.data(), 2000, out.data());
+        check("T-T4 2000 x 2000 pairs (= direct_below^2): bit-identical to the direct sum", memcmp(ref.data(), out.data(), 2000 * sizeof(double)) == 0, 0, 0);
+        dir.sum(all.data(), 3000, all.data(), 100, ref.data()); t.sum(all.data(), 3000, all.data(), 100, out.data());
+        check("T-T4 100 sources, 3000 targets (an update pass of a small set): direct sum", memcmp(ref.data(), out.data(), 3000 * sizeof(double)) == 0, 0, 0);
+        Tree tu = make_tree(s, 0, 0.5, 8, 500); tu.sum(all.data(), 3000, all.data(), 100, out.data());
+        check("T-T4 100 sources, 3000 targets with direct_below 500 (pairs above the limit): tree, within 2e-2", memcmp(ref.data(), out.data(), 3000 * sizeof(double)) != 0 && maxrel(out, ref, all) <= 2e-2, maxrel(out, ref, all), 2e-2);
         dir.sum(all.data(), 3000, all.data(), 3000, ref.data()); t.sum(all.data(), 3000, all.data(), 3000, big.data());
         check("T-T4 control: 3000 sources use the tree (result differs from the direct sum, within 2e-2)", memcmp(ref.data(), big.data(), 3000 * sizeof(double)) != 0 && maxrel(big, ref, all) <= 2e-2, maxrel(big, ref, all), 2e-2);
     }

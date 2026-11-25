@@ -10,6 +10,12 @@ of `reports/subfind_hbt_study.md` section 12.7.
   error falls from theta 0.7 to 0.5 to 0.3.
 - T-T3: unbinding of the Plummer sphere with 100 fast stars through the tree: same bars as the direct sum, bound set
   within 5 stars of it.
-- T-T4: at or below `direct_below` sources the result is bit-identical to the direct sum; above, the tree is used.
+- T-T4: when sources x targets is at most `direct_below`^2 the result is bit-identical to the direct sum; above, the
+  tree is used.
+- T-T7 (after review): a node holding a particle inside the pair kernel radius of the target is never taken as a point
+  mass: a three-particle case equal to the direct sum, and the invariant (smallest distance minus kernel radius over
+  all accepted nodes positive) on a clustered set with mixed kernel radii, far targets and zero-mass sources.
+- T-T8 (after review): thin slab with everything opened; a set wider than half a period falls back to the direct sum
+  (bit-identical); negative theta counts as 0; OpenMP build: 1 and 4 threads bit-identical.
 
 Run in a batch job: `module load gcc openmpi; python3 -m pytest -s test/hbt_tree_unit`.
