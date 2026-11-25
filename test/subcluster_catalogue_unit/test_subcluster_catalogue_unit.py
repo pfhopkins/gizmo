@@ -126,3 +126,12 @@ def test_subcluster_catalogue_driver(tmp_path):
     assert summary["clusters"] == 2 and summary["previous"] == 2 and summary["matched_stars"] == 45 and summary["recovered"] == 0 and summary["lost"] == 0, summary
     assert [(c_["len"], c_["prev"]) for c_ in cl] == [("25", "1"), ("20", "0")], cl
     assert [(p[1], p[5]) for p in prev] == [("0", "1"), ("1", "0")], prev
+    # T-F8: a previous catalogue written by a version without one of today's parameters is still read (the parameter reads as not-a-number)
+    import shutil
+    o1old = str(tmp_path / "old_001.hdf5"); shutil.copy(o1, o1old)
+    with h5py.File(o1old, "r+") as f:
+        names = sorted(f["Parameters"].attrs.keys()); assert len(names) > 3
+        del f["Parameters"].attrs[names[-1]]
+    summary_old, cl_old, prev_old = run_driver(exe, h2, str(tmp_path / "subcluster_tab_002_old.hdf5"), o1old)
+    assert summary_old["previous"] == 2 and summary_old["matched_stars"] == 45, summary_old
+    assert [(c_["len"], c_["prev"]) for c_ in cl_old] == [("25", "1"), ("20", "0")] and [(p[1], p[5]) for p in prev_old] == [("0", "1"), ("1", "0")]
