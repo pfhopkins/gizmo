@@ -11,7 +11,8 @@ struct subcluster_catalogue
     /* per cluster */
     std::vector<long> nstar, nmultiple, member_offset;
     std::vector<double> mass, pos, vel, rhalf, sigma, gas_mass; /* pos: comoving, of the member at the potential minimum; vel: code units, mass-weighted;
-                                                                  rhalf, sigma: physical; gas_mass: gas counted in the potential */
+                                                                  rhalf: physical, half the stellar mass about pos; sigma: physical, 3D, of the bound
+                                                                  nodes; gas_mass: gas counted in the potential */
     std::vector<long> member;                                   /* particle indices of the bound stars, most bound first, cluster after cluster */
     /* per multiple of a cluster: members as particle index (>= 0) or -(row + 1) of an earlier row of this table */
     std::vector<long> mult_cluster, mult_a, mult_b;
@@ -59,8 +60,10 @@ static inline void subcluster_search(const subcluster_params &sp, const hbt_unbi
         const long n = sizes[g];
         std::vector<long> idx(n);
         for(long i = 0; i < n; i++) {idx[i] = stars[bygroup[start[g] + i]];}
+        std::sort(idx.begin(), idx.end());   /* by particle index: the result does not depend on the order of the star list */
         subcluster_nodes nd;
-        subcluster_find_multiples(q, idx.data(), n, up, sp.find_multiples ? sp.multiple_isolation : 0., phi, nd);
+        const double hstar = sp.star_softening_override ? sp.kernel_radius_per_softening * sp.star_softening / a : -1.;
+        subcluster_find_multiples(q, idx.data(), n, up, sp.find_multiples ? sp.multiple_isolation : 0., hstar, phi, nd);
         const long nnode = (long)nd.mass.size();
         /* gas within lgas of a star of the candidate (box prefilter, then exact) */
         std::vector<long> gl; double gmass = 0;
@@ -125,10 +128,13 @@ static inline void subcluster_search(const subcluster_params &sp, const hbt_unbi
             for(int k = 0; k < 3; k++) {const double dx = nd.pos[3 * i + k] - nd.pos[3 * pmin + k]; r2 += dx * dx;}
             rm.push_back(std::make_pair(sqrt(r2), nd.mass[i]));
         }
-        for(long j = 0; j < nb; j++)   /* dispersion of the bound nodes: a multiple counts with its centre-of-mass velocity, not its orbital motion */
+        double xb[3] = {0, 0, 0};
+        for(long j = 0; j < nb; j++) {for(int k = 0; k < 3; k++) {xb[k] += nd.mass[d[j]] * nd.pos[3 * d[j] + k];}}
+        for(int k = 0; k < 3; k++) {xb[k] /= mtot;}
+        for(long j = 0; j < nb; j++)   /* 3D dispersion of the bound nodes about their centre of mass: a multiple counts with its centre-of-mass velocity, not its orbital motion */
         {
             const long i = d[j]; double v2 = 0;
-            for(int k = 0; k < 3; k++) {const double dv = up.fac_vel_to_phys * (nd.vel[3 * i + k] - vb[k]) + up.fac_hubbleflow * a * (nd.pos[3 * i + k] - nd.pos[3 * pmin + k]); v2 += dv * dv;}
+            for(int k = 0; k < 3; k++) {const double dv = up.fac_vel_to_phys * (nd.vel[3 * i + k] - vb[k]) + up.fac_hubbleflow * a * (nd.pos[3 * i + k] - xb[k]); v2 += dv * dv;}
             s2 += nd.mass[i] * v2;
         }
         std::sort(rm.begin(), rm.end());
