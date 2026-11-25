@@ -3,21 +3,27 @@
    Input : int64 nset; double G, fac_vel_to_phys, fac_hubbleflow, fac_comov_to_phys, box; int64 min_len;
            per set: int64 n; double pos[3n], vel[3n], mass[n], h[n], utherm[n].
    Output: per set: int64 n, nbound, status; double energy[n]; int8 bound[n] (input order).
-   Usage : hbt_unbind_file <in> <out> */
+   Usage : hbt_unbind_file <in> <out> [tree <theta> <leaf_size> <direct_below>]   (default: direct sum) */
 #define NUMDIMS 3
 #include <math.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
 #include <vector>
 #include "mesh/kernel.h"
 #include "structure/hbt/hbt_unbind_core.h"
 #include "structure/hbt/hbt_kernel_gizmo.h"
+#include "structure/hbt/hbt_tree_potential.h"
 
 static int rd(void *p, size_t size, size_t n, FILE *f) {return fread(p, size, n, f) == n;}
 
 int main(int argc, char **argv)
 {
-    if(argc != 3) {fprintf(stderr, "usage: %s <in> <out>\n", argv[0]); return 2;}
+    if(argc != 3 && argc != 7) {fprintf(stderr, "usage: %s <in> <out> [tree <theta> <leaf_size> <direct_below>]\n", argv[0]); return 2;}
+    const int use_tree = (argc == 7);
+    hbt_tree_params tpar = hbt_tree_params_default();
+    if(use_tree) {tpar.theta = atof(argv[4]); tpar.leaf_size = atoi(argv[5]); tpar.direct_below = atol(argv[6]);}
     FILE *fi = fopen(argv[1], "rb"), *fo = fopen(argv[2], "wb");
     if(!fi || !fo) {fprintf(stderr, "cannot open files\n"); return 2;}
     int64_t nset, min_len; double hd[5];
@@ -32,11 +38,20 @@ int main(int argc, char **argv)
         if(!rd(pos.data(), 8, 3 * n, fi) || !rd(vel.data(), 8, 3 * n, fi) || !rd(mass.data(), 8, n, fi) || !rd(h.data(), 8, n, fi) || !rd(u.data(), 8, n, fi))
         {fprintf(stderr, "short file in set %lld\n", (long long)s); return 2;}
         hbt_particles q; q.pos = pos.data(); q.vel = vel.data(); q.mass = mass.data(); q.h = h.data(); q.utherm = u.data();
-        hbt_direct_potential<hbt_gizmo_pair_potential> prov; prov.q = q; prov.box = par.box;
         std::vector<long> d(n), removed(n);
         for(int64_t i = 0; i < n; i++) {d[i] = (long)i;}
-        hbt_unbind_info info;
-        int64_t nb = hbt_unbind(par, q, prov, d.data(), (long)n, pot.data(), energy.data(), removed.data(), work.data(), &info);
+        hbt_unbind_info info; int64_t nb; const time_t t0 = time(NULL);
+        if(use_tree)
+        {
+            hbt_tree_potential<hbt_gizmo_pair_potential> prov; prov.q = q; prov.box = par.box; prov.par = tpar;
+            nb = hbt_unbind(par, q, prov, d.data(), (long)n, pot.data(), energy.data(), removed.data(), work.data(), &info);
+        }
+        else
+        {
+            hbt_direct_potential<hbt_gizmo_pair_potential> prov; prov.q = q; prov.box = par.box;
+            nb = hbt_unbind(par, q, prov, d.data(), (long)n, pot.data(), energy.data(), removed.data(), work.data(), &info);
+        }
+        if(n >= 50000) {printf("set %lld: %lld particles, %lld bound, status %d, %d potential evaluations, %ld s\n", (long long)s, (long long)n, (long long)nb, info.status, info.iterations, (long)(time(NULL) - t0));}
         std::vector<int8_t> bound(n, 0);
         for(int64_t i = 0; i < nb; i++) {bound[d[i]] = 1;}
         int64_t st = info.status;
