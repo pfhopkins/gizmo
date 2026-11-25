@@ -644,3 +644,50 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     }
     return 0;
 }
+
+
+/* =========================================================================
+ * gpu_refresh_hmax_per_type -- the per-type bands of a fresh tree (or a moment refresh) on the device.
+ *
+ * The host form (force_refresh_hmax_per_type_host) zeroes every local node's six bands, seeds each local element's
+ * radius into its parent and takes the maximum bottom-up.  Here: zero, then each element raises its band up its chain
+ * of local nodes while it grows -- an element that stops at a node finds a value at least its own there, and the lane
+ * that put it there carries it on up -- which gives every node the same maximum over the elements below it (a
+ * maximum is exact, whatever the order).  The radius is the shared one, force_hmax_per_type_radius.
+ * 0 = done; 1 = not taken (the caller runs the host form; nothing has changed).
+ * ========================================================================= */
+extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
+{
+    if(gizmo_gpu_default_space_is_host() || numnodestree <= 0) {return 1;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    gpu_particles_arena_set_site("gpu_refresh_hmax_per_type");
+    gpu_particles_arena_acquire(NumPart, P, CellP);
+    struct particle_data *Pp = gpu_particles_arena_P();
+    if(!Pp || !Father || !Nodes_base || !Extnodes_base) {return 1;}
+    struct NODE    *No = Nodes;
+    struct extNODE *Ex = Extnodes;
+    struct extNODE *Ex_base = Extnodes_base;
+    const int *Fa = Father;
+    const int base = All.TreeNodeIndexBase, n_nodes = numnodestree;
+    const int nseed = (NumPart < All.TreeParticleSlots) ? NumPart : All.TreeParticleSlots;
+    const double max_kernel_radius = (double) All.MaxKernelRadius;
+    Kokkos::parallel_for("gpu_hmax_per_type_zero", n_nodes, KOKKOS_LAMBDA(const int k) {
+        for(int t = 0; t < 6; t++) {Ex_base[k].hmax_per_type[t] = 0;}
+    });
+    Kokkos::fence();
+    Kokkos::parallel_for("gpu_hmax_per_type_raise", Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>>(0, nseed, Kokkos::ChunkSize(1)),
+                         KOKKOS_LAMBDA(const int i) {
+        int no = Fa[i];
+        if(no < 0 || !(Pp[i].Mass > 0)) {return;}   /* a slot the tree does not hold, or a massless one */
+        volatile int t = (int) Pp[i].Type;          /* a gate read from a particle field (nvc++ constant propagation) */
+        if(t < 0 || t >= 6) {return;}
+        const MyFloat h = (MyFloat) force_hmax_per_type_radius(Pp[i], max_kernel_radius);
+        while(no >= base && no < base + n_nodes) {
+            if(!gpu_atomic_raise_myfloat(&Ex[no].hmax_per_type[t], h)) {break;}
+            no = No[no].u.d.father;
+        }
+    });
+    Kokkos::fence();
+    gizmo_gpu_check_last_error("gpu_hmax_per_type_raise", nseed);
+    return 0;
+}

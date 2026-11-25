@@ -51,8 +51,17 @@
  *
  * The fences are required, not decorative: the device work ahead of these passes has to land before
  * the host touches the same managed pages, and the host's writes have to be visible to the device
- * passes that follow. */
-using GxTreeHostRange = Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>;
+ * passes that follow.
+ *
+ * GPU_TREE_PASSES_ON_DEVICE=1 (a machine choice, set in a SYSTYPE block) runs both on the default
+ * execution space instead: where the node pages live on the device (no host-preferred placement of the
+ * tree arrays), a host pass between two device passes moves every page of the arrays across and back,
+ * which costs more than the pass. */
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+using GxTreeResetRange = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
+#else
+using GxTreeResetRange = Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>;
+#endif
 #include "gpu_topology_finalize.h"
 #include "forcetree.h"
 
@@ -102,10 +111,10 @@ extern "C" int gpu_topology_finalize_father(int n)
         bitflags_soa[k] = 0u;
     });
     Kokkos::fence();
-    Kokkos::parallel_for("topo_father_init_parts", GxTreeHostRange(0, tree_slots), KOKKOS_LAMBDA(int i) {
+    Kokkos::parallel_for("topo_father_init_parts", GxTreeResetRange(0, tree_slots), KOKKOS_LAMBDA(int i) {
         Father_uvm[i] = -1;
     });
-    Kokkos::fence();   /* the device passes below must see the host writes */
+    Kokkos::fence();   /* the device passes below must see these writes */
     gizmo_gpu_check_last_error("topo_father_init", n);
 
     /* Main pass: one thread per internal node.  For each occupied child slot,
@@ -249,7 +258,7 @@ extern "C" int gpu_node_reset_ephemeral(int n)
     struct extNODE *Extnodes_uvm = Extnodes_base;
 
     Kokkos::fence();
-    Kokkos::parallel_for("node_reset_ephemeral", GxTreeHostRange(0, n), KOKKOS_LAMBDA(int k) {
+    Kokkos::parallel_for("node_reset_ephemeral", GxTreeResetRange(0, n), KOKKOS_LAMBDA(int k) {
         /* k is the SoA index; absolute Nodes[] index is All.TreeNodeIndexBase + k.
          * Nodes_base/Extnodes_base are the unshifted arrays (Nodes ==
          * Nodes_base - All.TreeNodeIndexBase), so we index directly with k. */

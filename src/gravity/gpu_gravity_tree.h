@@ -315,7 +315,9 @@ struct gpu_hmax_reach_record {
     int    valid;      /* 1 for an element the update covers (Mass > 0); the others carry nothing */
 };
 int  gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_records);
-int  gpu_force_update_hmax_available(void);   /* 1 when the build has a device to run it on (not a host backend) */
+int  gpu_force_update_hmax_available(void);
+/* The per-type bands of a fresh tree on the device (force_refresh_hmax_per_type_host's result): 0 = done, 1 = not taken. */
+int  gpu_refresh_hmax_per_type(int numnodestree);   /* 1 when the build has a device to run it on (not a host backend) */
 void gpu_force_update_hmax_release(void);
 void gpu_node_dirty_grow_to(int cap);   /* keep the set as large as the mirror when foreign storage grows */
 void gpu_node_dirty_release(void);
