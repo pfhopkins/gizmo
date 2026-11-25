@@ -83,6 +83,8 @@ int main()
     const double zero[3] = {0, 0, 0};
     subcluster_params def = subcluster_params_default(1.0);
     check("defaults: linking length 1 pc, minimum 10 stars", def.link_length == 1.0 && def.min_stars == 10, def.link_length, 1);
+    check("defaults: softening taken from the particles (override off, 2.8 kernel radii per softening), Jacobi factor 3",
+          def.star_softening_override == 0 ? (def.kernel_radius_per_softening == 2.8 ? def.jacobi_factor == 3.0 : false) : false, def.jacobi_factor, 3);
     check("defaults: multiples on, isolation 3, gas in the binding energy within 1 pc, softening 0.1 pc, per-pass minimum 1",
           def.find_multiples == 1 && def.multiple_isolation == 3.0 && def.gas_in_binding_energy == 1 && def.gas_attach_length == 1.0 && def.star_softening == 0.1 && def.unbind_min_removed == 1, 0, 0);
 
@@ -119,9 +121,71 @@ int main()
         p.add(a, zero, 1, 0); p.add(b, zero, 1, 0); p.add(c, zero, 1, 0); p.add(d, zero, 1, 0);
         std::vector<long> idx = iota(4), group, sizes; const long ng = subcluster_fof(p.pos.data(), idx.data(), 4, 0, 1.0, group, sizes);
         check("T-S1b pair at 0.999 l linked, pair at 1.001 l not", ng == 3 && group[0] == group[1] && group[2] != group[3], ng, 3);
-        Set w; double e[3] = {1, 1, 1}, f[3] = {60, 1, 1}; w.add(e, zero, 1, 0); w.add(f, zero, 1, 0);
-        std::vector<long> i2 = iota(2);
-        check("T-S1 a set spanning more than half a period is refused (-1)", subcluster_fof(w.pos.data(), i2.data(), 2, 100., 1.0, group, sizes) == -1, 0, 0);
+        /* three points 33 apart in a period of 100: about the first they unwrap to 0, 33, -34, a span of 67 (two points alone never span half a period) */
+        Set w; double e[3] = {1, 1, 1}, f[3] = {34, 1, 1}, g[3] = {67, 1, 1}; w.add(e, zero, 1, 0); w.add(f, zero, 1, 0); w.add(g, zero, 1, 0);
+        std::vector<long> i3 = iota(3);
+        check("T-S1 a set spanning more than half a period is refused (-1)", subcluster_fof(w.pos.data(), i3.data(), 3, 100., 1.0, group, sizes) == -1, 0, 0);
+        check("T-S1 ... and accepted without a period (3 groups)", subcluster_fof(w.pos.data(), i3.data(), 3, 0., 1.0, group, sizes) == 3, 0, 0);
+    }
+
+    { /* T-S9 (review): the same host in comoving, wrapped coordinates with a = 0.1, and with the star list permuted: same clusters */
+        Set s; double c2[3] = {12, 3, -4}, vc[3] = {5, -3, 2};
+        add_plummer(s, 300, 1.0, 0.5, 0.28, zero, zero, 300., 1.0); add_plummer(s, 200, 1.0, 0.4, 0.28, c2, vc, 200., 1.0);
+        for(int i = 0; i < 500; i++) {double x[3] = {40 * (rnd() - 0.5), 40 * (rnd() - 0.5), 40 * (rnd() - 0.5)}, v[3] = {12 * gauss(), 12 * gauss(), 12 * gauss()}; s.add(x, v, 1.0, 0.28);}
+        add_plummer(s, 300, 0.5, 0.5, 0.2, zero, zero, 150., 0.0);   /* gas, indices 1000..1299 */
+        const std::vector<long> stars = iota(1000), gas = iota(300, 1000);
+        subcluster_catalogue ref = search(s, stars, gas, def);
+        auto members_of = [](const subcluster_catalogue &cat) {std::vector<std::vector<long> > m; for(long c = 0; c < cat.ncluster(); c++) {const long end = (c + 1 < cat.ncluster()) ? cat.member_offset[c + 1] : (long)cat.member.size(); std::vector<long> v(cat.member.begin() + cat.member_offset[c], cat.member.begin() + end); std::sort(v.begin(), v.end()); m.push_back(v);} std::sort(m.begin(), m.end()); return m;};
+        check("T-S9 reference: two clusters with gas counted", ref.ncluster() == 2 && ref.gas_mass[0] + ref.gas_mass[1] > 50, ref.ncluster(), 2);
+        std::vector<long> perm = stars; for(long i = 999; i > 0; i--) {std::swap(perm[i], perm[(long)(rnd() * (i + 1))]);}
+        subcluster_catalogue cp = search(s, perm, gas, def);
+        bool same = (members_of(cp) == members_of(ref)) && cp.ncluster() == ref.ncluster();
+        if(same) {for(long c = 0; c < ref.ncluster(); c++) {if(cp.nstar[c] != ref.nstar[c] || cp.rhalf[c] != ref.rhalf[c] || cp.sigma[c] != ref.sigma[c] || cp.member[cp.member_offset[c]] != ref.member[ref.member_offset[c]]) {same = false;}}}
+        check("T-S9 permuted star list: same clusters in the same order, bit-identical radius and dispersion, same most-bound star", same, cp.ncluster(), ref.ncluster());
+        /* comoving: x_c = x / a wrapped into a period of 3000, v_code = a v (fac_vel_to_phys = 1/a), h_c = h / a; physical parameters unchanged */
+        const double a = 0.1, box = 3000.; Set t = s;
+        for(long p = 0; p < t.n(); p++) {for(int k = 0; k < 3; k++) {double x = t.pos[3 * p + k] / a + 2990.; if(x >= box) {x -= box;} t.pos[3 * p + k] = x; t.vel[3 * p + k] *= a;} t.h[p] /= a;}
+        hbt_unbind_params up = hbt_unbind_params_default(); up.G = GN; up.box = box; up.fac_comov_to_phys = a; up.fac_vel_to_phys = 1. / a;
+        subcluster_catalogue cc;
+        subcluster_search(def, up, hbt_tree_params_default(), t.view(), stars.data(), 1000, gas.data(), 300, hbt_gizmo_pair_potential(), cc);
+        bool samec = (members_of(cc) == members_of(ref));
+        double dr = 0, ds = 0, dg = 0;
+        if(samec) {for(long c = 0; c < ref.ncluster(); c++) {dr = std::max(dr, fabs(cc.rhalf[c] / ref.rhalf[c] - 1)); ds = std::max(ds, fabs(cc.sigma[c] / ref.sigma[c] - 1)); dg = std::max(dg, fabs(cc.gas_mass[c] - ref.gas_mass[c]));}}
+        check("T-S9 comoving wrapped coordinates (a = 0.1): same members", samec, cc.ncluster(), ref.ncluster());
+        check("T-S9 comoving: physical half-mass radius, dispersion and gas mass unchanged (relative)", samec && dr <= 1e-9 && ds <= 1e-9 && dg <= 1e-9, std::max(dr, ds), 1e-9);
+    }
+
+    { /* T-S10 (review): the external term of hbt_unbind_ext: potentials of the bound stars equal the direct sum over bound stars plus gas */
+        Set s; add_plummer(s, 200, 1.0, 0.5, 0.28, zero, zero, 200., 1.0); add_plummer(s, 150, 2.0, 0.6, 0.2, zero, zero, 300., 0.0);
+        const long ns = 200, ngas = 150, n = s.n();
+        hbt_unbind_params par = hbt_unbind_params_default(); par.G = GN; par.min_removed_per_pass = 1; par.min_len = 2;
+        hbt_direct_potential<hbt_gizmo_pair_potential> dir; dir.q = s.view(); dir.box = 0;
+        std::vector<long> d = iota(ns), g = iota(ngas, ns), removed(ns); std::vector<double> pext(n, 0.), pot(n), energy(n), work(n), a1(n), a2(n);
+        dir.sum(d.data(), ns, g.data(), ngas, pext.data());
+        hbt_unbind_info info;
+        const long nb = hbt_unbind_ext(par, s.view(), dir, pext.data(), d.data(), ns, pot.data(), energy.data(), removed.data(), work.data(), &info);
+        dir.sum(d.data(), nb, d.data(), nb, a1.data()); dir.sum(d.data(), nb, g.data(), ngas, a2.data());
+        double e = 0; for(long i = 0; i < nb; i++) {const double ref = GN * (a1[d[i]] + a2[d[i]]); e = std::max(e, fabs(pot[d[i]] / ref - 1));}
+        check("T-S10 potential with the external term vs direct sum over bound stars and gas, max relative", nb > 150 && info.status == 0 && e <= 1e-12, e, 1e-12);
+        const long nb0 = hbt_unbind(par, s.view(), dir, d.data(), nb, pot.data(), energy.data(), removed.data(), work.data(), &info);
+        dir.sum(d.data(), nb0, d.data(), nb0, a1.data());
+        double e0 = 0, shift = 0; for(long i = 0; i < nb0; i++) {e0 = std::max(e0, fabs(pot[d[i]] / (GN * a1[d[i]]) - 1)); shift = std::max(shift, fabs(a2[d[i]] / a1[d[i]]));}
+        check("T-S10 control: without the term the potential is the stars' alone (the gas would change it by more than 10%)", e0 <= 1e-12 && shift > 0.1, shift, 0.1);
+    }
+
+    { /* T-S11 (review): softened stars: a 10 AU pair on a Keplerian orbit has positive energy under the softened pair potential and is no multiple */
+        Set s; add_plummer(s, 200, 1.0, 0.5, 0.28, zero, zero, 200., 1.0);
+        const double rb = 10 * AU, vb = sqrt(GN * 2.0 / rb);
+        double x1[3] = {1 + 0.5 * rb, 0, 0}, x2[3] = {1 - 0.5 * rb, 0, 0}, v1[3] = {0, 0.5 * vb, 0}, v2[3] = {0, -0.5 * vb, 0};
+        const long b1 = s.add(x1, v1, 1.0, 0.28), b2 = s.add(x2, v2, 1.0, 0.28);
+        subcluster_catalogue cat = search(s, iota(s.n()), std::vector<long>(), def);
+        bool row = false; for(size_t r = 0; r < cat.mult_a.size(); r++) {if(cat.mult_a[r] == b1 || cat.mult_b[r] == b1 || cat.mult_a[r] == b2 || cat.mult_b[r] == b2) {row = true;}}
+        check("T-S11 softened kernel: the Keplerian 10 AU pair is not a multiple and both stars are removed (needs the KETJU pair rule)", cat.ncluster() == 1 && !row && !is_member(cat, b1) && !is_member(cat, b2), (double)cat.mult_a.size(), 0);
+        /* the override gives every star the kernel radius kernel_radius_per_softening * star_softening: same result as setting it by hand */
+        Set u = s; for(long p = 0; p < u.n(); p++) {u.h[p] = 0.0;}
+        subcluster_params ov = def; ov.star_softening_override = 1;
+        subcluster_catalogue co = search(u, iota(u.n()), std::vector<long>(), ov);
+        check("T-S11 star softening override (0.1 pc x 2.8) equals kernel radii 0.28 given with the particles", co.ncluster() == 1 && cat.ncluster() == 1 && co.member == cat.member && fabs(co.sigma[0] / cat.sigma[0] - 1) <= 1e-12, co.ncluster() ? co.nstar[0] : 0, cat.ncluster() ? cat.nstar[0] : 0);
     }
 
     { /* T-S2: one cluster in a background */
@@ -187,7 +251,7 @@ int main()
         subcluster_params off = def; off.find_multiples = 0;
         subcluster_catalogue c0 = search(s, iota(s.n()), std::vector<long>(), off);
         check("T-S3 without multiples: no table rows, binary stars still members (consistent pair potential)", c0.mult_a.empty() && is_member(c0, b1) && is_member(c0, b2), (double)c0.mult_a.size(), 0);
-        if(c0.ncluster() == 1) {check("T-S3 control without multiples: the centre sits on a tight system (more than 0.9 pc off)", dist(&c0.pos[0], zero) > 0.9, dist(&c0.pos[0], zero), 0.9);}
+        check("T-S3 control without multiples: the centre sits on a tight system (more than 0.9 pc off)", c0.ncluster() == 1 ? dist(&c0.pos[0], zero) > 0.9 : false, c0.ncluster() == 1 ? dist(&c0.pos[0], zero) : -1., 0.9);
     }
 
     { /* T-S5: gas in the binding energy */
@@ -218,7 +282,7 @@ int main()
             const long lst[3] = {0, 1, 2}; const double c0[3] = {s.pos[0], s.pos[1], s.pos[2]};
             check("T-S6 enclosed mass: particle at the centre counted, radius 0", subcluster_enclosed_mass(s.view(), lst, 3, c0, 0, 0.) == 1.0, 0, 0);
         }
-        check("T-S6 Jacobi radius formula", fabs(subcluster_jacobi_radius(1000., 100., 1e6) - 100. * cbrt(1000. / 3e6)) < 1e-12 && subcluster_jacobi_radius(1000., 100., 0.) == 0, subcluster_jacobi_radius(1000., 100., 1e6), 100. * cbrt(1000. / 3e6));
+        check("T-S6 Jacobi radius formula", fabs(subcluster_jacobi_radius(1000., 100., 1e6, 3.) - 100. * cbrt(1000. / 3e6)) < 1e-12 ? subcluster_jacobi_radius(1000., 100., 0., 3.) == 0 : false, subcluster_jacobi_radius(1000., 100., 1e6, 3.), 100. * cbrt(1000. / 3e6));
     }
 
     { /* T-S7: two equal clusters at increasing separation */
