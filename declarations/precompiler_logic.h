@@ -980,9 +980,7 @@
 #if defined(SUBFIND)
 #error "SUBFIND_HBT replaces the classic SUBFIND: set only one of them"
 #endif
-#if defined(SELFGRAVITY_OFF)
-#error "SUBFIND_HBT needs self-gravity"
-#endif
+/* self-gravity and the box geometry are checked in structure/hbt/hbt_subfind.cc, after all flags are resolved */
 #ifndef FOF_WRITE_KEYED_CATALOGUE
 #define FOF_WRITE_KEYED_CATALOGUE
 #endif
