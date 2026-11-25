@@ -261,7 +261,7 @@ int force_treebuild(int npart, struct unbind_data *mp)
      * absent from every multipole moment and the error is otherwise completely silent. This is an
      * integer comparison, which matters -- node masses are MyFloat, so one lost particle in ~1e6
      * is below the accumulated summation error and a mass-based check would miss it.
-     * Only meaningful for whole-tree builds; FOF/SUBFIND build over subsets (mp != NULL).
+     * Only meaningful for whole-tree builds; FOF builds over subsets (mp != NULL).
      * Zero-mass particles (e.g. swallowed sinks awaiting cleanup) are legitimately uncounted when
      * they occupy a subtree by themselves, since internal nodes only propagate N_part when mass > 0,
      * so they are allowed for before flagging. Warn rather than abort: a false positive should not
@@ -270,8 +270,8 @@ int force_treebuild(int npart, struct unbind_data *mp)
     {
         int i; long long red_loc[3] = {0, 0, 0}, red_tot[3] = {0, 0, 0};
         for(i = 0; i < NumPart; i++) {if(P[i].Mass <= 0) {red_loc[0]++;}}
-        /* whole-set veto, reduced with (not gated on) the zero-mass count: collective SUBFIND builds
-           pass mp == NULL with npart = NumPartGroup != NumPart, whose root legitimately holds fewer
+        /* whole-set veto, reduced with (not gated on) the zero-mass count: a caller that
+           passes mp == NULL with npart != NumPart (none today) has a root that legitimately holds fewer
            than TotNumPart -- comparing there is a false alarm, not a detached particle. The predicate
            is rank-local, so it rides this reduction (SUM of 0/1 flags is an OR) rather than gating it,
            which would let ranks disagree about entering the collective. */
