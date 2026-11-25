@@ -127,7 +127,8 @@ static long long hbt_sf_read_previous(const char *fname, double time_now, std::v
         for(long long g = 0; g < ng; g++) {if(got[6 * g + t] < 0 || glt[6 * g + t] < 0 || got[6 * g + t] + glt[6 * g + t] > n) {printf("SUBFIND_HBT: %s: group range outside the key list of type %d\n", fname, t); endrun(1195);}}
         for(long long s = 0; s < nsub; s++) {if(sot[6 * s + t] < 0 || slt[6 * s + t] < 0 || sot[6 * s + t] + slt[6 * s + t] > n) {printf("SUBFIND_HBT: %s: subhalo range outside the key list of type %d\n", fname, t); endrun(1195);}}
         for(long long g = 0; g < ng; g++) {for(long long j = got[6 * g + t]; j < got[6 * g + t] + glt[6 * g + t]; j++) {ingroup[j] = 1;}}
-        for(long long s = 0; s < nsub; s++) {for(long long j = sot[6 * s + t]; j < sot[6 * s + t] + slt[6 * s + t]; j++) {sub[j] = s; rank[j] = hbt_sf_pack_ranks((nr == n) ? rk[j] : j - sot[6 * s + t], (nra == n) ? rka[j] : j - sot[6 * s + t]);}}   /* without rank datasets (seed from another code): the position within the type */
+        for(long long s = 0; s < nsub; s++) {for(long long j = sot[6 * s + t]; j < sot[6 * s + t] + slt[6 * s + t]; j++) {sub[j] = s; rank[j] = hbt_sf_pack_ranks((nr == n) ? rk[j] : ((((SUBFIND_HBT_RANK_TYPES) >> t) & 1) ? j - sot[6 * s + t] : HBT_NONE), (nra == n) ? rka[j] : j - sot[6 * s + t]);}}
+        /* without rank datasets (seed from another code): the position within the type, for the types of the rank mask only; the all-member rank is then per type too */
         for(long long j = 0; j < n; j++) {if(ingroup[j]) {tk.push_back(hbt_key_make(id[j], ch[j])); tsub.push_back(sub[j]); trank.push_back(rank[j]);}}
     }
     H5Fclose(file);
@@ -360,7 +361,9 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         }
     }
 
-    /* file */
+    /* file; link files of an earlier catalogue with this number would no longer fit its numbering */
+    snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subhalo_desc_%03d.hdf5", All.OutputDir, num, num); remove(fname);
+    snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subhalo_prog_%03d.hdf5", All.OutputDir, num, num); remove(fname);
     snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/fof_subhalo_tab_%03d.hdf5", All.OutputDir, num, num);
     const hid_t file = H5Fcreate(fname, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
     if(file < 0) {printf("SUBFIND_HBT: cannot create %s\n", fname); endrun(1199);}
