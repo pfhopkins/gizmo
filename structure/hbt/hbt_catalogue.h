@@ -13,6 +13,7 @@ struct hbt_member_t
 #endif
 #ifdef SUBCLUSTER
     double Age, Metal; /* stellar age in Gyr (stars, else 0); total metal mass fraction */
+    unsigned long long Chain; /* KETJU chain of a star (0: none); SUBCLUSTER treats chain members as unsoftened */
 #endif
 };
 

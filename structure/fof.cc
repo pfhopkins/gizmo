@@ -1313,15 +1313,16 @@ void fof_save_groups(int num)
 #endif
 #endif
 #ifdef SUBCLUSTER
-	     m.Age = 0; m.Metal = 0;
+	     m.Age = 0; m.Metal = 0; /* the kernel radius m.H stays the run's own: the subhalo finder must not depend on SUBCLUSTER */
 #ifdef GALSF
 	     if(P[p].Type == 4) {m.Age = evaluate_stellar_age_Gyr(p);}
 #endif
 #ifdef METALS
 	     m.Metal = P[p].Metallicity[0];
 #endif
+	     m.Chain = 0;
 #ifdef KETJU_REGULARIZATION
-	     if(P[p].Type == 4 && P[p].KetjuChainID != 0) {m.H = 0;} /* stars of a KETJU chain: pairs inside the chain are unsoftened */
+	     if(P[p].Type == 4) {m.Chain = (unsigned long long)P[p].KetjuChainID;}
 #endif
 #endif
 	     keyed_members.push_back(m);}
