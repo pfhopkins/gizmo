@@ -64,7 +64,7 @@ static subcluster_catalogue search(const Set &s, const std::vector<long> &stars,
 {
     hbt_unbind_params up = hbt_unbind_params_default(); up.G = GN; up.box = box;
     subcluster_catalogue cat;
-    subcluster_search(sp, up, hbt_tree_params_default(), s.view(), stars.data(), (long)stars.size(), gas.data(), (long)gas.size(), hbt_gizmo_pair_potential(), cat);
+    subcluster_search(sp, up, hbt_tree_params_default(), s.view(), stars.data(), (long)stars.size(), gas.data(), (long)gas.size(), hbt_gizmo_pair_potential(), 0, cat);
     return cat;
 }
 
@@ -147,7 +147,7 @@ int main()
         for(long p = 0; p < t.n(); p++) {for(int k = 0; k < 3; k++) {double x = t.pos[3 * p + k] / a + 2990.; if(x >= box) {x -= box;} t.pos[3 * p + k] = x; t.vel[3 * p + k] *= a;} t.h[p] /= a;}
         hbt_unbind_params up = hbt_unbind_params_default(); up.G = GN; up.box = box; up.fac_comov_to_phys = a; up.fac_vel_to_phys = 1. / a;
         subcluster_catalogue cc;
-        subcluster_search(def, up, hbt_tree_params_default(), t.view(), stars.data(), 1000, gas.data(), 300, hbt_gizmo_pair_potential(), cc);
+        subcluster_search(def, up, hbt_tree_params_default(), t.view(), stars.data(), 1000, gas.data(), 300, hbt_gizmo_pair_potential(), 0, cc);
         bool samec = (members_of(cc) == members_of(ref));
         double dr = 0, ds = 0, dg = 0;
         if(samec) {for(long c = 0; c < ref.ncluster(); c++) {dr = std::max(dr, fabs(cc.rhalf[c] / ref.rhalf[c] - 1)); ds = std::max(ds, fabs(cc.sigma[c] / ref.sigma[c] - 1)); dg = std::max(dg, fabs(cc.gas_mass[c] - ref.gas_mass[c]));}}

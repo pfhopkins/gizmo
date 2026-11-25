@@ -971,6 +971,8 @@ INCL    += 	declarations/allvars.h \
 			structure/hbt/hbt_tree_potential.h \
 			structure/subcluster/subcluster_core.h \
 			structure/subcluster/subcluster_search.h \
+			structure/subcluster/subcluster_track.h \
+			structure/subcluster/subcluster_io.h \
 			structure/subfind/subfind.h \
 			cooling/cooling.h \
 			Makefile

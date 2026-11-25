@@ -37,12 +37,13 @@ int main(int argc, char **argv)
     subcluster_params sp = subcluster_params_default(pc);
     sp.link_length = atof(argv[3]) * pc; sp.min_stars = atol(argv[4]); sp.find_multiples = atoi(argv[5]); sp.multiple_isolation = atof(argv[6]);
     sp.gas_in_binding_energy = atoi(argv[7]); sp.gas_attach_length = atof(argv[8]) * pc;
+    sp.min_host_stars = sp.min_stars;
     const int members = atoi(argv[9]);
     std::vector<long> stars, gas, all(n);
     for(int64_t i = 0; i < n; i++) {all[i] = (long)i; if(type[i] == 4) {stars.push_back((long)i);} else if(type[i] == 0) {gas.push_back((long)i);}}
     hbt_particles q; q.pos = pos.data(); q.vel = vel.data(); q.mass = mass.data(); q.h = h.data(); q.utherm = u.data();
     subcluster_catalogue cat;
-    subcluster_search(sp, up, hbt_tree_params_default(), q, stars.data(), (long)stars.size(), gas.data(), (long)gas.size(), hbt_gizmo_pair_potential(), cat);
+    subcluster_search(sp, up, hbt_tree_params_default(), q, stars.data(), (long)stars.size(), gas.data(), (long)gas.size(), hbt_gizmo_pair_potential(), 0, cat);
     FILE *fo = fopen(argv[2], "w");
     if(!fo) {fprintf(stderr, "cannot open %s\n", argv[2]); return 2;}
     fprintf(fo, "# link_pc %s min_stars %ld find_multiples %d isolation %g gas %d attach_pc %s\n", argv[3], sp.min_stars, sp.find_multiples, sp.multiple_isolation, sp.gas_in_binding_energy, argv[8]);
