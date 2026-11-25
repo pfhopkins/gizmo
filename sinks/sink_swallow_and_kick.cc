@@ -368,6 +368,14 @@ int sink_swallow_and_kick_evaluate(int target, int mode, int *exportflag, int *e
                         P[j].Sink_Mdot = 0; // make sure the mass is -actually- zero'd here
                         #pragma omp atomic write
                         P[j].Sink_Mass = 0; // make sure the mass is -actually- zero'd here
+#ifdef SINK_WIND_SPAWN
+                        #pragma omp atomic write
+                        P[j].unspawned_wind_mass = 0; // handed to the survivor above: the absorbed sink must not spawn it as well before it is removed
+#ifdef SINGLE_STAR_FB_JETS
+                        #pragma omp atomic write
+                        P[j].unspawned_jet_mass = 0;
+#endif
+#endif
 #ifdef GALSF
                         out.Accreted_Age = P[j].StellarAge;
 #endif
@@ -600,7 +608,7 @@ void spawn_sink_wind_feedback(void)
 #if defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type==5) {if((P[i].Mass <= 3.5*P[i].Sink_Formation_Mass) || (P[i].Sink_Mass*UNIT_MASS_IN_SOLAR < 0.01)) {sink_eligible_to_spawn=0;}}  // spawning causes problems in these modules for low-mass sinks, so arbitrarily restrict to this, since it's roughly a criterion on the minimum particle mass. and for <0.01 Msun, in pre-collapse phase, no jets
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-            if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {sink_eligible_to_spawn=1;}} // spawn the SNe ejecta no matter what the sink or 'unspawned' mass flag actually is
+            if(P[i].Type==5) {if((P[i].ProtoStellarStage == 6) && (P[i].Mass > 0)) {sink_eligible_to_spawn=1;}} // spawn the SNe ejecta no matter what the sink or 'unspawned' mass flag actually is; a sink with no mass left (e.g. merged away this step) has none
 #endif
 #endif
             if(sink_eligible_to_spawn)
