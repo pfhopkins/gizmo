@@ -973,6 +973,30 @@
 #define CRFLUID_REDUCED_C_CODE(k) (return_CRbin_M1speed(k)) // allow for bin-to-bin variations in RSOL
 
 
+#ifdef SUBFIND_HBT /* history-based subhalo finder (structure/hbt/): needs FOF with the keyed catalogue and unique keys; replaces the classic SUBFIND */
+#if !defined(FOF)
+#error "SUBFIND_HBT needs FOF"
+#endif
+#if defined(SUBFIND)
+#error "SUBFIND_HBT replaces the classic SUBFIND: set only one of them"
+#endif
+#if defined(SELFGRAVITY_OFF)
+#error "SUBFIND_HBT needs self-gravity"
+#endif
+#ifndef FOF_WRITE_KEYED_CATALOGUE
+#define FOF_WRITE_KEYED_CATALOGUE
+#endif
+#ifndef FOF_UNIQUE_KEY_CHECK
+#define FOF_UNIQUE_KEY_CHECK
+#endif
+#ifndef SUBFIND_HBT_RANK_TYPES
+#define SUBFIND_HBT_RANK_TYPES 62 /* types whose members carry a rank for the merger trees: all but gas (stable identity) */
+#endif
+#ifndef SUBFIND_HBT_TREE_THETA
+#define SUBFIND_HBT_TREE_THETA 0.5 /* opening angle of the unbinding potential tree */
+#endif
+#endif
+
 #if defined(FOF) || defined(SUBFIND) /* the group finders are the only users of the link types */
 #ifndef FOF_PRIMARY_LINK_TYPES
 #define FOF_PRIMARY_LINK_TYPES 2
