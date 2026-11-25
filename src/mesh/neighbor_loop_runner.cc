@@ -1907,18 +1907,24 @@ static void *nlr_shared_alloc_bytes(size_t bytes, const char *label)
 
 /* Per-call staging buffers the device writes first.  A fresh managed (SharedSpace) allocation costs its first device
  * touch -- measured ~1 ms per MB on MI300A (mechanism not measured), while a second touch runs at device-memory speed -- so the
- * largest per-call buffers can instead be kept across calls in fixed slots: a slot grows to the largest size asked of
- * it and is released when the run ends (nlr_staging_release, from gizmo_kokkos_finalize).  Memory: the peak size of
- * each slot, which every call reaches anyway, kept for the run.  A slot serves one buffer of one call at a time; the
- * runner's loops do not nest. */
+ * largest per-call buffers can instead be kept across calls in fixed slots.  A slot grows to the largest size asked
+ * of it; when the tree is freed (nlr_staging_tree_freed, from force_treefree) a slot more than a quarter larger than
+ * the largest request made of it by that tree's calls is released, and the rest go when the run ends
+ * (nlr_staging_release, from gizmo_kokkos_finalize).  Memory: a slot holds at most
+ * max(largest request since the last tree was freed, 1.25 x largest request of the calls of the tree before), where a
+ * request is n*sizeof(int) (twice), n*sizeof(double) and n*sizeof(AccumData) for a fused Mode D call with n sources,
+ * and K*sizeof(AccumData) for a Mode A chunk of K sources; a slot no call of a tree used is released with that tree.
+ * A slot serves one buffer of one call at a time; the runner's loops do not nest. */
 enum NlrStagingSlot {NLR_STAGE_MODED_IDX = 0, NLR_STAGE_MODED_SLOT, NLR_STAGE_MODED_RADII, NLR_STAGE_MODED_ACCUM,
                      NLR_STAGE_MODEA_ACCUM, NLR_STAGE_SLOTS};
 #ifdef GPU_SPEEDUP_PERSISTENT_STAGING
 static void  *g_nlr_stage_ptr[NLR_STAGE_SLOTS];
-static size_t g_nlr_stage_bytes[NLR_STAGE_SLOTS];
+static size_t g_nlr_stage_bytes[NLR_STAGE_SLOTS];   /* capacity of each slot */
+static size_t g_nlr_stage_high[NLR_STAGE_SLOTS];    /* largest request of each slot since the last tree was freed */
 static void *nlr_stage_alloc(int slot, size_t bytes, const char *label)
 {
     if(bytes == 0) {return NULL;}
+    if(bytes > g_nlr_stage_high[slot]) {g_nlr_stage_high[slot] = bytes;}
     if(g_nlr_stage_ptr[slot] && g_nlr_stage_bytes[slot] >= bytes) {return g_nlr_stage_ptr[slot];}
     if(g_nlr_stage_ptr[slot]) {Kokkos::fence(); Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nlr_stage_ptr[slot]);}
     g_nlr_stage_ptr[slot] = gizmo_gpu_alloc_shared(bytes, label);
@@ -1930,13 +1936,24 @@ void nlr_staging_release(void)
 {
     for(int s = 0; s < NLR_STAGE_SLOTS; s++) {
         if(g_nlr_stage_ptr[s]) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nlr_stage_ptr[s]);}
-        g_nlr_stage_ptr[s] = NULL; g_nlr_stage_bytes[s] = 0;
+        g_nlr_stage_ptr[s] = NULL; g_nlr_stage_bytes[s] = 0; g_nlr_stage_high[s] = 0;
+    }
+}
+void nlr_staging_tree_freed(void)
+{
+    for(int s = 0; s < NLR_STAGE_SLOTS; s++) {
+        if(g_nlr_stage_ptr[s] && g_nlr_stage_bytes[s] > g_nlr_stage_high[s] + g_nlr_stage_high[s] / 4) {
+            Kokkos::fence();
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nlr_stage_ptr[s]); g_nlr_stage_ptr[s] = NULL; g_nlr_stage_bytes[s] = 0;
+        }
+        g_nlr_stage_high[s] = 0;
     }
 }
 #else
 static void *nlr_stage_alloc(int /*slot*/, size_t bytes, const char *label) {return nlr_shared_alloc_bytes(bytes, label);}
 static void nlr_stage_free(int /*slot*/, void *p) {if(p) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}}
 void nlr_staging_release(void) {}
+void nlr_staging_tree_freed(void) {}
 #endif
 
 /* One wording for every runner staging buffer that could not be had. The stop is
