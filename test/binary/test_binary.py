@@ -459,3 +459,65 @@ def test_binary_ic_stage_kept_at_startup():
     print(f"  snapshot_000: stages {list(stage)} (IC {list(IC_STAGES)}), stage clocks {list(clock)} (IC {IC_STAGE_CLOCK})")
     assert list(stage) == list(IC_STAGES), f"start-up changed the stages read from the IC: {list(stage)}"
     assert np.all(clock == IC_STAGE_CLOCK), f"start-up reset the stage clocks read from the IC to {list(clock)}"
+
+
+# --- snapshot (RestartFlag 2) restart: output numbering ------------------------------------------
+# A restart from snapshot k must write its first output as k+1, at the uninterrupted run's time for k+1. The output
+# times here are not exactly representable, and a snapshot's header time can sit an ulp or two below the output time
+# it stands for. One ulp is hundreds of ticks of the restarted run's 2^60-tick timeline, so a restart that skips only
+# a fixed few ticks picks output k again and writes its own starting state as k+1, shifting every later number.
+NUMBERING_DT_SNAP = 0.2137 * P_ORB     # incommensurate with the orbit and not representable
+NUMBERING_REF_ORBITS = 30
+NUMBERING_SNAPS = (40, 49, 58, 73, 82, 91, 100, 124)
+NUMBERING_LEG_ORBITS = 2.6
+
+
+def test_binary_restart_numbering():
+    """Snapshots written after a restart from snapshot k carry the uninterrupted run's numbers and times."""
+    import shutil
+    _ensure_ic()
+    ic_dp = f"{TEST_DIR}/{TEST_NAME}_dp_ics.hdf5"  # snapshots are written in double precision, so read doubles
+    shutil.copy(IC_FILE, ic_dp)
+    with h5py.File(ic_dp, "a") as f:
+        f["Header"].attrs["Flag_DoublePrecision"] = 1
+    build_gizmo_for_test(TEST_NAME, extra_config_flags=("INPUT_IN_DOUBLEPRECISION",))
+
+    ref = "output_numbering_ref"
+    common = {"TimeBetSnapshot": NUMBERING_DT_SNAP, "TimeBetStatistics": NUMBERING_DT_SNAP}
+    cwd = getcwd()
+    chdir(TEST_DIR)
+    try:
+        for d in glob.glob("output_numbering_*"):
+            shutil.rmtree(d)
+        run_test(TEST_NAME, 1, param_overrides={**common, "InitCondFile": f"{TEST_NAME}_dp_ics", "OutputDir": ref,
+                                                "TimeMax": NUMBERING_REF_ORBITS * P_ORB})
+        for k in NUMBERING_SNAPS:
+            run_test(TEST_NAME, 1, restart_flag=2, param_overrides={
+                **common, "InitCondFile": f"{ref}/snapshot_{k:03d}", "OutputDir": f"output_numbering_{k:03d}",
+                "TimeMax": k * NUMBERING_DT_SNAP + NUMBERING_LEG_ORBITS * P_ORB})
+    finally:
+        chdir(cwd)
+
+    def numbered_times(d):
+        out = {}
+        for snap in glob.glob(f"{TEST_DIR}/{d}/snapshot_*.hdf5"):
+            with h5py.File(snap, "r") as f:
+                out[int(re.search(r"snapshot_(\d+)", snap).group(1))] = float(f["Header"].attrs["Time"])
+        return out
+
+    t_ref = numbered_times(ref)
+    bad = []
+    for k in NUMBERING_SNAPS:
+        leg = numbered_times(f"output_numbering_{k:03d}")
+        assert leg and min(leg) == k + 1, f"restart from snapshot {k} wrote no snapshot {k + 1}"
+        # the last snapshot of a leg is written at its own TimeMax, which is not an output time of the reference
+        for n in sorted(leg)[:-1]:
+            if n not in t_ref or abs(leg[n] - t_ref[n]) > 1e-6 * P_ORB:
+                bad.append((k, n, leg[n] / P_ORB, t_ref.get(n, np.nan) / P_ORB))
+                break
+        print(f"  restart from {k:03d}: first written {k + 1:03d} at t/P = {leg[k + 1] / P_ORB:.6f}, "
+              f"reference {k + 1:03d} at {t_ref[k + 1] / P_ORB:.6f}, start {t_ref[k] / P_ORB:.6f}")
+    assert not bad, (
+        "snapshot numbers after a restart do not match the uninterrupted run (restart k, first mismatching number n, "
+        f"its time / P, the reference's time / P for n): {bad}. A restart that rewrites its starting state as k+1 "
+        "shifts every later number by one")

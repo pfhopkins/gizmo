@@ -533,7 +533,15 @@ void begrun(void)
   if(All.ComovingIntegrationOn) {init_drift_table();}
 
   if(RestartFlag == 2)
-    {All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + 100);}
+    { /* the snapshot we start from was written at an output time that its header time matches only to a few ulps.
+         One ulp is ~256*TimeBegin/(TimeMax-TimeBegin) ticks of the 2^60-tick timeline, so a fixed skip of 100 ticks can
+         pick that output time again and rewrite the starting state under the next number. Skip every output time
+         within 4 ulps (relative 4*DBL_EPSILON) of TimeBegin instead, and never fewer than 100 ticks. */
+        double ticks_tol = 4. * DBL_EPSILON * (All.ComovingIntegrationOn ? 1. : fabs(All.TimeBegin)) / All.Timebase_interval;
+        integertime ti_skip = 100;
+        if(ticks_tol > (double)ti_skip) {ti_skip = (ticks_tol < (double)TIMEBASE) ? (integertime)ticks_tol : TIMEBASE;}
+        All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + ti_skip);
+    }
   else if(RestartFlag == 1)
     {All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + 1);}
   else
