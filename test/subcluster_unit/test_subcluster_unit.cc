@@ -1,0 +1,248 @@
+/* Unit test (T-S1 to T-S7) for structure/subcluster: stars-only FOF, multiples, cluster search with unbinding, gas
+   in the binding energy, properties. Synthetic sets with known answers. Units pc, km/s, Msun.
+   Exit 0 only if every check passes. */
+#define NUMDIMS 3
+#include <math.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <vector>
+#include <algorithm>
+#include "mesh/kernel.h"
+#include "structure/hbt/hbt_unbind_core.h"
+#include "structure/hbt/hbt_kernel_gizmo.h"
+#include "structure/subcluster/subcluster_search.h"
+
+static const double GN = 4.30091e-3;   /* pc (km/s)^2 / Msun */
+static const double AU = 4.84813681e-6; /* pc */
+
+static int nfail = 0;
+static void check(const char *name, bool ok, double val, double bar)
+{
+    printf("%s %s (%.6g, bar %.6g)\n", ok ? "PASS" : "FAIL", name, val, bar);
+    if(!ok) {nfail++;}
+}
+
+static uint64_t rng_state = 77202611;
+static double rnd() {rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17; return (double)(rng_state >> 11) / 9007199254740992.0;}
+static double gauss() {return sqrt(-2 * log(rnd() + 1e-300)) * cos(2 * M_PI * rnd());}
+
+struct Set
+{
+    std::vector<double> pos, vel, mass, h, u;
+    long n() const {return (long)mass.size();}
+    hbt_particles view() const {hbt_particles q; q.pos = pos.data(); q.vel = vel.data(); q.mass = mass.data(); q.h = h.data(); q.utherm = u.data(); return q;}
+    long add(const double *x, const double *v, double m, double hh)
+    {
+        for(int k = 0; k < 3; k++) {pos.push_back(x[k]); vel.push_back(v[k]);}
+        mass.push_back(m); h.push_back(hh); u.push_back(0); return n() - 1;
+    }
+};
+
+static void random_direction(double len, double *x)
+{
+    double z = 2 * rnd() - 1, phi = 2 * M_PI * rnd(), s = sqrt(1 - z * z);
+    x[0] = len * s * cos(phi); x[1] = len * s * sin(phi); x[2] = len * z;
+}
+
+/* Plummer sphere of nstar stars of mass mstar, scale a, centre c, bulk velocity vc; speeds for total mass mvir (virial if mvir = nstar * mstar) times vfac */
+static void add_plummer(Set &s, long nstar, double mstar, double a, double hh, const double *c, const double *vc, double mvir, double vfac)
+{
+    const double vs = sqrt(GN * mvir / a);
+    for(long i = 0; i < nstar; i++)
+    {
+        double r; do {r = 1. / sqrt(pow(rnd() * 0.999 + 1e-10, -2. / 3.) - 1.);} while(r > 20);
+        double q, g; do {q = rnd(); g = 0.1 * rnd();} while(g > q * q * pow(1 - q * q, 3.5));
+        double x[3], v[3]; random_direction(a * r, x); random_direction(vfac * vs * q * sqrt(2.) * pow(1 + r * r, -0.25), v);
+        for(int k = 0; k < 3; k++) {x[k] += c[k]; v[k] += vc[k];}
+        s.add(x, v, mstar, hh);
+    }
+}
+
+static std::vector<long> iota(long n, long first = 0) {std::vector<long> d(n); for(long i = 0; i < n; i++) {d[i] = first + i;} return d;}
+
+static subcluster_catalogue search(const Set &s, const std::vector<long> &stars, const std::vector<long> &gas, const subcluster_params &sp, double box = 0)
+{
+    hbt_unbind_params up = hbt_unbind_params_default(); up.G = GN; up.box = box;
+    subcluster_catalogue cat;
+    subcluster_search(sp, up, hbt_tree_params_default(), s.view(), stars.data(), (long)stars.size(), gas.data(), (long)gas.size(), hbt_gizmo_pair_potential(), cat);
+    return cat;
+}
+
+/* members of cluster c with particle index in [lo, hi) */
+static long count_in(const subcluster_catalogue &cat, long c, long lo, long hi)
+{
+    long k = 0; const long end = (c + 1 < cat.ncluster()) ? cat.member_offset[c + 1] : (long)cat.member.size();
+    for(long j = cat.member_offset[c]; j < end; j++) {if(cat.member[j] >= lo && cat.member[j] < hi) {k++;}}
+    return k;
+}
+static bool is_member(const subcluster_catalogue &cat, long p) {return std::find(cat.member.begin(), cat.member.end(), p) != cat.member.end();}
+static double dist(const double *a, const double *b) {return sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));}
+
+int main()
+{
+    const double zero[3] = {0, 0, 0};
+    subcluster_params def = subcluster_params_default(1.0);
+    check("defaults: linking length 1 pc, minimum 10 stars", def.link_length == 1.0 && def.min_stars == 10, def.link_length, 1);
+    check("defaults: multiples on, isolation 3, gas in the binding energy within 1 pc, softening 0.1 pc, per-pass minimum 1",
+          def.find_multiples == 1 && def.multiple_isolation == 3.0 && def.gas_in_binding_energy == 1 && def.gas_attach_length == 1.0 && def.star_softening == 0.1 && def.unbind_min_removed == 1, 0, 0);
+
+    { /* T-S1: FOF against brute force */
+        Set s; const double ll = 0.4;
+        for(int b = 0; b < 10; b++) {double c[3] = {30 * rnd(), 30 * rnd(), 30 * rnd()}; for(int i = 0; i < 200; i++) {double x[3] = {c[0] + 0.5 * gauss(), c[1] + 0.5 * gauss(), c[2] + 0.5 * gauss()}; s.add(x, zero, 1, 0);}}
+        for(int i = 0; i < 1000; i++) {double x[3] = {30 * rnd(), 30 * rnd(), 30 * rnd()}; s.add(x, zero, 1, 0);}
+        const long n = s.n();
+        for(int variant = 0; variant < 2; variant++)
+        {
+            const double box = variant ? 100. : 0.;
+            if(variant) {for(long i = 0; i < 3 * n; i++) {s.pos[i] += 95.; if(s.pos[i] >= box) {s.pos[i] -= box;}}}   /* across the periodic edge */
+            std::vector<long> idx = iota(n), group, sizes;
+            for(long i = n - 1; i > 0; i--) {std::swap(idx[i], idx[(long)(rnd() * (i + 1))]);}   /* list order differs from storage order */
+            const long ng = subcluster_fof(s.pos.data(), idx.data(), n, box, ll, group, sizes);
+            /* brute force: union-find over all pairs; compare through the smallest particle index of each group */
+            std::vector<long> par(n); for(long i = 0; i < n; i++) {par[i] = i;}
+            auto find = [&par](long a) {while(par[a] != a) {a = par[a];} return a;};
+            for(long i = 0; i < n; i++) {for(long j = i + 1; j < n; j++)
+            {
+                double r2 = 0; for(int k = 0; k < 3; k++) {const double dx = hbt_nearest(s.pos[3 * i + k] - s.pos[3 * j + k], box); r2 += dx * dx;}
+                if(r2 < ll * ll) {const long a = find(i), b = find(j); if(a != b) {par[std::max(a, b)] = std::min(a, b);}}
+            }}
+            std::vector<long> minidx(ng > 0 ? ng : 1, n); long bad = 0, nbrute = 0, total = 0;
+            for(long i = 0; i < n; i++) {if(group[i] < 0 || group[i] >= ng) {bad++;} else if(idx[i] < minidx[group[i]]) {minidx[group[i]] = idx[i];}}
+            for(long i = 0; i < n; i++) {if(group[i] >= 0 && group[i] < ng && minidx[group[i]] != find(idx[i])) {bad++;}}
+            for(long i = 0; i < n; i++) {if(find(i) == i) {nbrute++;}}
+            bool sorted = true; for(long g = 0; g < ng; g++) {total += sizes[g]; if(g > 0 && sizes[g] > sizes[g - 1]) {sorted = false;}}
+            printf("FOF variant %d: %ld groups (brute force %ld), largest %ld\n", variant, ng, nbrute, ng > 0 ? sizes[0] : 0);
+            check(variant ? "T-S1a periodic: particles in a different group than brute force" : "T-S1a particles in a different group than brute force", bad == 0 && ng == nbrute, bad, 0);
+            check("T-S1a sizes sorted and complete", sorted && total == n && sizes[0] > 50, total, n);
+        }
+        Set p; double a[3] = {0, 0, 0}, b[3] = {0.999, 0, 0}, c[3] = {5, 0, 0}, d[3] = {5, 1.001, 0};
+        p.add(a, zero, 1, 0); p.add(b, zero, 1, 0); p.add(c, zero, 1, 0); p.add(d, zero, 1, 0);
+        std::vector<long> idx = iota(4), group, sizes; const long ng = subcluster_fof(p.pos.data(), idx.data(), 4, 0, 1.0, group, sizes);
+        check("T-S1b pair at 0.999 l linked, pair at 1.001 l not", ng == 3 && group[0] == group[1] && group[2] != group[3], ng, 3);
+        Set w; double e[3] = {1, 1, 1}, f[3] = {60, 1, 1}; w.add(e, zero, 1, 0); w.add(f, zero, 1, 0);
+        std::vector<long> i2 = iota(2);
+        check("T-S1 a set spanning more than half a period is refused (-1)", subcluster_fof(w.pos.data(), i2.data(), 2, 100., 1.0, group, sizes) == -1, 0, 0);
+    }
+
+    { /* T-S2: one cluster in a background */
+        Set s; add_plummer(s, 500, 1.0, 0.5, 0.28, zero, zero, 500., 1.0);
+        for(int i = 0; i < 2000; i++) {double x[3] = {40 * (rnd() - 0.5), 40 * (rnd() - 0.5), 40 * (rnd() - 0.5)}, v[3] = {20 / sqrt(3.) * gauss(), 20 / sqrt(3.) * gauss(), 20 / sqrt(3.) * gauss()}; s.add(x, v, 1.0, 0.28);}
+        subcluster_catalogue cat = search(s, iota(2500), std::vector<long>(), def);
+        printf("T-S2: %ld FOF groups, %ld candidates, %ld clusters, %ld dissolved\n", cat.nfof, cat.ncandidate, cat.ncluster(), cat.ndissolved);
+        check("T-S2 exactly one cluster", cat.ncluster() == 1 && cat.status == 0, cat.ncluster(), 1);
+        if(cat.ncluster() >= 1)
+        {
+            const long own = count_in(cat, 0, 0, 500), bg = count_in(cat, 0, 500, 2500);
+            check("T-S2 Plummer stars recovered, fraction", own >= 450, own / 500., 0.9);
+            check("T-S2 background stars among the members, fraction", bg <= 0.02 * cat.nstar[0], (double)bg / cat.nstar[0], 0.02);
+            check("T-S2 member list consistent with the count", own + bg == cat.nstar[0], own + bg, cat.nstar[0]);
+        }
+    }
+
+    { /* T-S3: hard binary and hierarchical triple in a cluster of unsoftened stars; T-S4: no runaway merging */
+        Set s; add_plummer(s, 500, 1.0, 0.5, 0.0, zero, zero, 500., 1.0);
+        subcluster_catalogue plain = search(s, iota(500), std::vector<long>(), def);
+        check("T-S4 cluster of single stars found", plain.ncluster() == 1, plain.ncluster(), 1);
+        if(plain.ncluster() == 1) {check("T-S4 stars in chance multiples, fraction of the cluster", 2 * plain.nmultiple[0] <= 25, 2. * plain.nmultiple[0] / 500., 0.05);}
+        /* binary: 10 AU, circular, centre of mass at (1, 0, 0) at rest */
+        const double rb = 10 * AU, vb = sqrt(GN * 2.0 / rb);
+        double x1[3] = {1 + 0.5 * rb, 0, 0}, x2[3] = {1 - 0.5 * rb, 0, 0}, v1[3] = {0, 0.5 * vb, 0}, v2[3] = {0, -0.5 * vb, 0};
+        const long b1 = s.add(x1, v1, 1.0, 0.0), b2 = s.add(x2, v2, 1.0, 0.0);
+        /* triple: inner 10 AU binary at (-1, 0, 0), third star at 500 AU on a circular orbit about it */
+        const double ro = 500 * AU, vo = sqrt(GN * 3.0 / ro);
+        double y1[3] = {-1 + 0.5 * rb, 0, 0}, y2[3] = {-1 - 0.5 * rb, 0, 0}, y3[3] = {-1, ro * 2. / 3., 0}, w1[3] = {vo / 3., 0, 0.5 * vb}, w2[3] = {vo / 3., 0, -0.5 * vb}, w3[3] = {-vo * 2. / 3., 0, 0};
+        y1[1] = y2[1] = -ro / 3.;
+        const long t1 = s.add(y1, w1, 1.0, 0.0), t2 = s.add(y2, w2, 1.0, 0.0), t3 = s.add(y3, w3, 1.0, 0.0);
+        subcluster_catalogue cat = search(s, iota(s.n()), std::vector<long>(), def);
+        check("T-S3 one cluster", cat.ncluster() == 1, cat.ncluster(), 1);
+        long rowb = -1, rowi = -1, rowo = -1;
+        for(size_t r = 0; r < cat.mult_a.size(); r++)
+        {
+            const long a = cat.mult_a[r], b = cat.mult_b[r];
+            if((a == b1 && b == b2) || (a == b2 && b == b1)) {rowb = (long)r;}
+            if((a == t1 && b == t2) || (a == t2 && b == t1)) {rowi = (long)r;}
+        }
+        for(size_t r = 0; r < cat.mult_a.size(); r++)
+        {
+            const long a = cat.mult_a[r], b = cat.mult_b[r];
+            if(rowi >= 0 && ((a == -(rowi + 1) && b == t3) || (b == -(rowi + 1) && a == t3))) {rowo = (long)r;}
+        }
+        check("T-S3 binary found as a multiple", rowb >= 0, rowb, 0);
+        if(rowb >= 0)
+        {
+            const double Eb = -GN / (2 * rb);
+            check("T-S3 binary energy vs analytic, relative", fabs(cat.mult_ebind[rowb] / Eb - 1) <= 1e-6, fabs(cat.mult_ebind[rowb] / Eb - 1), 1e-6);
+            check("T-S3 binary semi-major axis vs analytic, relative", fabs(cat.mult_sma[rowb] / rb - 1) <= 1e-6, fabs(cat.mult_sma[rowb] / rb - 1), 1e-6);
+            check("T-S3 binary eccentricity", cat.mult_ecc[rowb] <= 1e-6, cat.mult_ecc[rowb], 1e-6);
+        }
+        check("T-S3 both binary stars are members", is_member(cat, b1) && is_member(cat, b2), 0, 0);
+        check("T-S3 triple: inner row, then an outer row that refers to it", rowi >= 0 && rowo > rowi, rowo, rowi);
+        if(rowo >= 0)
+        {
+            const double Eo = -GN * 2.0 / (2 * ro);
+            check("T-S3 outer orbit energy vs analytic (2 Msun + 1 Msun at 500 AU), relative", fabs(cat.mult_ebind[rowo] / Eo - 1) <= 1e-6, fabs(cat.mult_ebind[rowo] / Eo - 1), 1e-6);
+        }
+        check("T-S3 all three stars of the triple are members", is_member(cat, t1) && is_member(cat, t2) && is_member(cat, t3), 0, 0);
+        if(cat.ncluster() == 1) {check("T-S3 with multiples: cluster centre within 0.3 pc of the true centre", dist(&cat.pos[0], zero) <= 0.3, dist(&cat.pos[0], zero), 0.3);}
+        subcluster_params off = def; off.find_multiples = 0;
+        subcluster_catalogue c0 = search(s, iota(s.n()), std::vector<long>(), off);
+        check("T-S3 without multiples: no table rows, binary stars still members (consistent pair potential)", c0.mult_a.empty() && is_member(c0, b1) && is_member(c0, b2), (double)c0.mult_a.size(), 0);
+        if(c0.ncluster() == 1) {check("T-S3 control without multiples: the centre sits on a tight system (more than 0.9 pc off)", dist(&c0.pos[0], zero) > 0.9, dist(&c0.pos[0], zero), 0.9);}
+    }
+
+    { /* T-S5: gas in the binding energy */
+        Set s; add_plummer(s, 300, 1.0, 0.5, 0.28, zero, zero, 300., 1.6);   /* kinetic energy 2.56 x virial: unbound without the gas, bound within three times the mass */
+        add_plummer(s, 600, 1.0, 0.5, 0.2, zero, zero, 600., 0.0);   /* gas cells, indices 300..899 */
+        subcluster_params nogas = def; nogas.gas_in_binding_energy = 0;
+        subcluster_catalogue cg = search(s, iota(300), iota(600, 300), def), cn = search(s, iota(300), iota(600, 300), nogas);
+        const long mg = cg.ncluster() ? cg.nstar[0] : 0, mn = cn.ncluster() ? cn.nstar[0] : 0;
+        printf("T-S5: members with gas %ld, without gas %ld; gas mass counted %g\n", mg, mn, cg.ncluster() ? cg.gas_mass[0] : 0.);
+        check("T-S5 with gas: stars bound, fraction", mg >= 270, mg / 300., 0.9);
+        check("T-S5 without gas: at least 10 percentage points fewer", mn <= mg - 30, mn / 300., (mg - 30) / 300.);
+        bool gasmember = false; for(long p : cg.member) {if(p >= 300) {gasmember = true;}}
+        check("T-S5 no gas cell is a member; gas mass counted is positive", !gasmember && cg.ncluster() == 1 && cg.gas_mass[0] > 300, cg.ncluster() ? cg.gas_mass[0] : 0, 300);
+    }
+
+    { /* T-S6: properties */
+        Set s; add_plummer(s, 2000, 1.0, 0.5, 0.028, zero, zero, 2000., 1.0);
+        subcluster_catalogue cat = search(s, iota(2000), std::vector<long>(), def);
+        check("T-S6 one cluster", cat.ncluster() == 1, cat.ncluster(), 1);
+        if(cat.ncluster() == 1)
+        {
+            double msum = 0; for(long p : cat.member) {msum += s.mass[p];}
+            const double sig = sqrt(3 * M_PI / 32 * GN * 2000. / 0.5);
+            printf("T-S6: %ld members, r_half %.4f pc (Plummer 1.305 a = %.4f), sigma %.4f km/s (Plummer %.4f)\n", cat.nstar[0], cat.rhalf[0], 1.305 * 0.5, cat.sigma[0], sig);
+            check("T-S6 stellar mass equals the sum over members", cat.mass[0] == msum, cat.mass[0], msum);
+            check("T-S6 half-mass radius vs 1.305 a, relative", fabs(cat.rhalf[0] / (1.305 * 0.5) - 1) <= 0.10, fabs(cat.rhalf[0] / (1.305 * 0.5) - 1), 0.10);
+            check("T-S6 velocity dispersion vs sqrt(3 pi/32 G M/a), relative", fabs(cat.sigma[0] / sig - 1) <= 0.10, fabs(cat.sigma[0] / sig - 1), 0.10);
+            const long lst[3] = {0, 1, 2}; const double c0[3] = {s.pos[0], s.pos[1], s.pos[2]};
+            check("T-S6 enclosed mass: particle at the centre counted, radius 0", subcluster_enclosed_mass(s.view(), lst, 3, c0, 0, 0.) == 1.0, 0, 0);
+        }
+        check("T-S6 Jacobi radius formula", fabs(subcluster_jacobi_radius(1000., 100., 1e6) - 100. * cbrt(1000. / 3e6)) < 1e-12 && subcluster_jacobi_radius(1000., 100., 0.) == 0, subcluster_jacobi_radius(1000., 100., 1e6), 100. * cbrt(1000. / 3e6));
+    }
+
+    { /* T-S7: two equal clusters at increasing separation */
+        const double sep[6] = {0, 2, 5, 10, 20, 40}; long nprev = 0; bool mono = true;
+        for(int k = 0; k < 6; k++)
+        {
+            Set s; double c2[3] = {sep[k], 0, 0};
+            add_plummer(s, 300, 1.0, 0.5, 0.28, zero, zero, 300., 1.0); add_plummer(s, 300, 1.0, 0.5, 0.28, c2, zero, 300., 1.0);
+            subcluster_catalogue cat = search(s, iota(600), std::vector<long>(), def);
+            printf("T-S7 separation %4.0f pc: %ld clusters:", sep[k], cat.ncluster());
+            for(long c = 0; c < cat.ncluster(); c++) {printf(" [N %ld: %ld of A, %ld of B, r_half %.2f pc, sigma %.2f km/s]", cat.nstar[c], count_in(cat, c, 0, 300), count_in(cat, c, 300, 600), cat.rhalf[c], cat.sigma[c]);}
+            printf("\n");
+            if(cat.ncluster() < nprev) {mono = false;}
+            nprev = cat.ncluster();
+            if(k == 0) {check("T-S7 separation 0: one cluster", cat.ncluster() == 1, cat.ncluster(), 1);}
+            if(k >= 4)
+            {
+                bool ok = (cat.ncluster() == 2);
+                if(ok) {for(long c = 0; c < 2; c++) {const long a = count_in(cat, c, 0, 300), b = count_in(cat, c, 300, 600); if(!((a >= 270 && b == 0) || (b >= 270 && a == 0))) {ok = false;}}}
+                check(k == 4 ? "T-S7 separation 20 pc: two clusters, each >= 90% of its own stars, none of the other" : "T-S7 separation 40 pc: two clusters, each >= 90% of its own stars, none of the other", ok, cat.ncluster(), 2);
+            }
+        }
+        check("T-S7 number of clusters never decreases with separation", mono, 0, 0);
+    }
+    printf("failures=%d\n", nfail);
+    return nfail ? 1 : 0;
+}
