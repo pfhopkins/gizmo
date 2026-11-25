@@ -597,7 +597,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     t_drift_loop = timediff(t_tmp, my_second());
 
 #ifdef RANDOMIZE_GRAVTREE_PERIODIC
-    /* main-integration decompositions only. FOF/SUBFIND pass UseAllTimeBins=1 and must not
+    /* main-integration decompositions only. FOF passes UseAllTimeBins=1 and must not
      * change the frame: their group catalogs bypass fill_write_buffer and are never
      * un-shifted. Group-finding is translation-invariant, so the stable frame is fine. */
     if(UseAllTimeBins == 0) {domain_apply_random_shift();}
