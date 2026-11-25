@@ -1,0 +1,165 @@
+#ifndef HBT_UNBIND_CORE_H
+#define HBT_UNBIND_CORE_H
+/* Gravitational unbinding of one particle set, after GADGET-4 subfind/subfind_unbind.cc: the full potential of the
+   set, then passes that drop the least-bound positive-energy members and recompute the frame (centre of mass and
+   bulk velocity; the centre for the centre-of-mass offset is the potential minimum). The potential is corrected by
+   the removed members alone and recomputed in full once a correction pass removes nothing.
+   Differences from GADGET-4: the member list stays in index order (stable removal), so the result is independent of
+   the input order and of threads; the self term is skipped instead of subtracted.
+   Device-safe parts: hbt_nearest, hbt_potential_row, hbt_binding_energy (flat arrays, no STL, no recursion, no MPI).
+   hbt_unbind is the host driver; its loops over members have independent iterations (parallel_for / parallel_reduce),
+   the selection of the energy limit and the final rank sort are host sorts for now (Kokkos::sort later).
+   Units: positions and kernel radii comoving, pot = G * sum / fac_comov_to_phys and energies physical per unit mass. */
+#include <math.h>
+#include <algorithm>
+#include <functional>
+
+#ifndef KOKKOS_INLINE_FUNCTION
+#define KOKKOS_INLINE_FUNCTION inline
+#endif
+
+typedef struct
+{
+    double G;                     /* gravitational constant, code units */
+    double fac_vel_to_phys;       /* physical peculiar velocity = fac * vel (1/a for a^2 dx/dt, else 1) */
+    double fac_hubbleflow;        /* H(a), 0 if not comoving */
+    double fac_comov_to_phys;     /* a, 1 if not comoving */
+    double box;                   /* period of the coordinates, 0 if not periodic */
+    double frac_frame_update;     /* largest fraction of the set removed before centre of mass and bulk velocity are recomputed */
+    double frac_potential_update; /* removed fraction after which the potential is corrected */
+    long min_removed_per_pass;    /* lower limit of the per-pass removal count */
+    long min_len;                 /* unbinding stops below this length (the caller discards such sets) */
+    int max_iter;                 /* potential evaluations before giving up (status 1) */
+} hbt_unbind_params;
+
+/* GADGET-4's constants (subfind_unbind.cc:40-41, :231; subfind.h:23; DesLinkNgb 20); frame factors for a static, open box */
+static inline hbt_unbind_params hbt_unbind_params_default(void)
+{
+    hbt_unbind_params p;
+    p.G = 1; p.fac_vel_to_phys = 1; p.fac_hubbleflow = 0; p.fac_comov_to_phys = 1; p.box = 0;
+    p.frac_frame_update = 0.02; p.frac_potential_update = 0.20; p.min_removed_per_pass = 5; p.min_len = 20; p.max_iter = 500;
+    return p;
+}
+
+/* particle data as flat arrays; pos and vel hold 3 values per particle; h = kernel radius of compact support (0: Newtonian);
+   utherm = thermal energy per unit mass (0 for non-gas) */
+typedef struct {const double *pos, *vel, *mass, *h, *utherm;} hbt_particles;
+
+KOKKOS_INLINE_FUNCTION double hbt_nearest(double dx, double box)
+{
+    if(box > 0) {if(dx > 0.5 * box) {dx -= box;} else if(dx < -0.5 * box) {dx += box;}}
+    return dx;
+}
+
+/* sum over sources s != p of mass_s * phi(r_ps, max(h_p, h_s)); phi(r, h) = potential of a unit mass for G = 1 (negative) */
+template <typename Kernel>
+KOKKOS_INLINE_FUNCTION double hbt_potential_row(long p, const long *src, long nsrc, const hbt_particles &q, double box, const Kernel &phi)
+{
+    double sum = 0;
+    const double x = q.pos[3 * p], y = q.pos[3 * p + 1], z = q.pos[3 * p + 2], hp = q.h[p];
+    for(long j = 0; j < nsrc; j++)
+    {
+        const long s = src[j];
+        if(s == p) {continue;}
+        const double dx = hbt_nearest(x - q.pos[3 * s], box), dy = hbt_nearest(y - q.pos[3 * s + 1], box), dz = hbt_nearest(z - q.pos[3 * s + 2], box);
+        const double hs = q.h[s];
+        sum += q.mass[s] * phi(sqrt(dx * dx + dy * dy + dz * dz), (hp > hs) ? hp : hs);
+    }
+    return sum;
+}
+
+/* binding energy per unit mass of p in the frame (cm, vcm): potential + kinetic (peculiar + Hubble flow) + thermal */
+KOKKOS_INLINE_FUNCTION double hbt_binding_energy(long p, const hbt_particles &q, double pot, const double *cm, const double *vcm, const hbt_unbind_params &par)
+{
+    double v2 = 0;
+    for(int k = 0; k < 3; k++)
+    {
+        const double dv = par.fac_vel_to_phys * (q.vel[3 * p + k] - vcm[k]) + par.fac_hubbleflow * par.fac_comov_to_phys * hbt_nearest(q.pos[3 * p + k] - cm[k], par.box);
+        v2 += dv * dv;
+    }
+    return pot + 0.5 * v2 + q.utherm[p];
+}
+
+/* exact potential by direct summation; out is indexed by particle */
+template <typename Kernel>
+struct hbt_direct_potential
+{
+    hbt_particles q; double box; Kernel phi;
+    void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const
+    {
+        for(long i = 0; i < ntgt; i++) {out[tgt[i]] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
+    }
+};
+
+/* Unbinds the set d[0..num). Returns the number of bound members, left in d[0..) in index order.
+   pot, energy, work: indexed by particle (as the arrays in q); removed: room for num entries.
+   On return pot and energy hold, for the bound members, the potential and binding energy of the last frame.
+   Provider: sum(tgt, ntgt, src, nsrc, out) sets out[tgt[i]] = sum over src (self excluded) of mass * phi. */
+template <typename Provider>
+static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles &q, const Provider &prov, long *d, long num,
+                              double *pot, double *energy, long *removed, double *work, int *status)
+{
+    *status = 0;
+    if(num <= 0) {return 0;}
+    std::sort(d, d + num);
+    const double potfac = par.G / par.fac_comov_to_phys;
+    long num_removed = 0, totremoved = 0; int recompute_all = 1, iter = 0;
+    do
+    {
+        if(recompute_all)
+        {
+            prov.sum(d, num, d, num, work);
+            for(long i = 0; i < num; i++) {pot[d[i]] = potfac * work[d[i]];}
+        }
+        else
+        {
+            prov.sum(d, num, removed, num_removed, work);
+            for(long i = 0; i < num; i++) {pot[d[i]] -= potfac * work[d[i]];}
+        }
+        long pmin = d[0];
+        for(long i = 1; i < num; i++) {if(pot[d[i]] < pot[pmin]) {pmin = d[i];}}
+        num_removed = 0;
+        long unbound;
+        do
+        {
+            double mass = 0, s[3] = {0, 0, 0}, v[3] = {0, 0, 0};
+            for(long i = 0; i < num; i++)
+            {
+                const long p = d[i]; const double m = q.mass[p];
+                mass += m;
+                for(int k = 0; k < 3; k++) {s[k] += m * hbt_nearest(q.pos[3 * p + k] - q.pos[3 * pmin + k], par.box); v[k] += m * q.vel[3 * p + k];}
+            }
+            double cm[3];
+            for(int k = 0; k < 3; k++) {cm[k] = q.pos[3 * pmin + k] + s[k] / mass; v[k] /= mass;}
+            for(long i = 0; i < num; i++) {energy[d[i]] = hbt_binding_energy(d[i], q, pot[d[i]], cm, v, par); work[i] = energy[d[i]];}
+            /* energy of rank j from the top: at most j members leave in this pass */
+            long j = (long)(par.frac_frame_update * num);
+            if(j < par.min_removed_per_pass) {j = par.min_removed_per_pass;}
+            if(j > num - 1) {j = num - 1;}
+            std::nth_element(work, work + j, work + num, std::greater<double>());
+            const double energy_limit = work[j];
+            unbound = 0; long keep = 0;
+            for(long i = 0; i < num; i++)
+            {
+                const long p = d[i];
+                if(energy[p] > 0 && energy[p] > energy_limit) {removed[num_removed++] = p; unbound++;} else {d[keep++] = p;}
+            }
+            num = keep;
+        }
+        while(unbound > 0 && num >= par.min_len && num_removed < par.frac_potential_update * num);
+        totremoved = num_removed;
+        if(++iter > par.max_iter) {*status = 1; break;}
+        if(recompute_all) {if(totremoved > 0) {recompute_all = 0;}}
+        else if(totremoved == 0) {recompute_all = 1; totremoved = 1;}
+    }
+    while(totremoved > 0 && num >= par.min_len);
+    return num;
+}
+
+/* rank order: most bound first, ties by index */
+static inline void hbt_sort_by_binding_energy(long *d, long num, const double *energy)
+{
+    std::sort(d, d + num, [energy](long a, long b) {return (energy[a] != energy[b]) ? (energy[a] < energy[b]) : (a < b);});
+}
+
+#endif
