@@ -820,7 +820,6 @@ SYSTEM_OBJS =   system/system.o \
 				system/mymalloc.o \
 				system/parallel_sort.o \
                 system/peano.o \
-                system/parallel_sort_special.o \
                 system/mpi_util.o \
                 system/pinning.o
 
