@@ -1096,11 +1096,18 @@ void rt_apply_boundary_conditions(int i, struct particle_data *pp, struct gas_ce
     // if we are within 10% of the box length of the edge:
     if(DMAX(DMAX(pp[i].Pos[0],pp[i].Pos[1]),pp[i].Pos[2]) > 0.9*All.BoxSize || DMIN(DMIN(pp[i].Pos[0],pp[i].Pos[1]),pp[i].Pos[2]) < 0.1*All.BoxSize)
     {
+#ifdef RT_EVOLVE_FLUX
+        /* the half-range flux of an isotropic field, c_tilde u / 2, pointing into the box: a face to an absorbing cell then
+           carries about c_tilde u / 4 whatever the timestep (the solver's diffusive term adds up to a quarter) */
+        double n_in[3] = {0,0,0}, n_norm = 0;
+        for(k_dir = 0; k_dir < 3; k_dir++) {if(pp[i].Pos[k_dir] < 0.1*All.BoxSize) {n_in[k_dir] = 1;} else if(pp[i].Pos[k_dir] > 0.9*All.BoxSize) {n_in[k_dir] = -1;} n_norm += n_in[k_dir]*n_in[k_dir];}
+        n_norm = (n_norm > 0) ? 1./sqrt(n_norm) : 0;
+#endif
         for(k = 0; k < N_RT_FREQ_BINS; k++)
         {
             cell[i].Rad_E_gamma[k] = urad[k] * cell[i].Mass/(cell[i].Density * All.cf_a3inv);
 #ifdef RT_EVOLVE_FLUX
-            for(k_dir = 0; k_dir < 3; k_dir++){cell[i].Rad_Flux[k][k_dir] = 0;}
+            for(k_dir = 0; k_dir < 3; k_dir++){cell[i].Rad_Flux[k][k_dir] = 0.5 * C_LIGHT_CODE_REDUCED * cell[i].Rad_E_gamma[k] * n_in[k_dir] * n_norm;}
 #endif
 #ifdef RT_INFRARED
             if(k==RT_FREQ_BIN_INFRARED) {
