@@ -691,14 +691,6 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_HSMS:		/* kernel length for star particles */
-#ifdef SUBFIND
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
-                {
-                    *fp++ = (MyOutputFloat) P[pindex].DM_KernelRadius;
-                    n++;
-                }
-#endif
             break;
 
         case IO_Z:			/* gas and star metallicity */
@@ -3620,9 +3612,6 @@ int blockpresent(enum iofields blocknr)
             break;
 
         case IO_HSMS:
-#if defined(SUBFIND)
-            return 1;
-#endif
             break;
 
         case IO_SFR:
@@ -5983,10 +5972,6 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
     hdf5_dataspace=H5Screate(H5S_SCALAR); hdf5_attribute=H5Acreate(handle,"Effective_Kernel_NeighborNumber",H5T_NATIVE_DOUBLE,hdf5_dataspace,H5P_DEFAULT);
     H5Awrite(hdf5_attribute,H5T_NATIVE_DOUBLE,&All.DesNumNgb); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
 
-#ifdef SUBFIND
-    hdf5_dataspace=H5Screate(H5S_SCALAR); hdf5_attribute=H5Acreate(handle,"Subfind_FOFLink_NeighborNumber",H5T_NATIVE_INT,hdf5_dataspace,H5P_DEFAULT);
-    H5Awrite(hdf5_attribute,H5T_NATIVE_INT,&All.DesLinkNgb); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
-#endif
 
 #if defined(COSMIC_RAY_FLUID) && (CRFLUID_DIFFUSION_MODEL == 0)
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "CosmicRayDiffusionCoeff_at_GV_CodeUnits", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
@@ -6481,30 +6466,3 @@ void mpi_printf(const char *fmt, ...)
     }
 }
 
-#if defined(IO_SUBFIND_READFOF_FROMIC)
-int io_compare_P_ID(const void *a, const void *b)
-{
-    if(((struct particle_data *) a)->ID < (((struct particle_data *) b)->ID)) {return -1;}
-    if(((struct particle_data *) a)->ID > (((struct particle_data *) b)->ID)) {return +1;}
-    return 0;
-}
-
-int io_compare_P_GrNr_SubNr(const void *a, const void *b)
-{
-    if(((struct particle_data *) a)->GrNr < (((struct particle_data *) b)->GrNr)) {return -1;}
-    if(((struct particle_data *) a)->GrNr > (((struct particle_data *) b)->GrNr)) {return +1;}
-    if(((struct particle_data *) a)->SubNr < (((struct particle_data *) b)->SubNr)) {return -1;}
-    if(((struct particle_data *) a)->SubNr > (((struct particle_data *) b)->SubNr)) {return +1;}
-    return 0;
-}
-
-int io_compare_P_GrNr_ID(const void *a, const void *b)
-{
-    if(((struct particle_data *) a)->GrNr < (((struct particle_data *) b)->GrNr)) {return -1;}
-    if(((struct particle_data *) a)->GrNr > (((struct particle_data *) b)->GrNr)) {return +1;}
-    if(((struct particle_data *) a)->ID < (((struct particle_data *) b)->ID)) {return -1;}
-    if(((struct particle_data *) a)->ID > (((struct particle_data *) b)->ID)) {return +1;}
-    return 0;
-}
-
-#endif

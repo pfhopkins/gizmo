@@ -1250,9 +1250,6 @@ void read_file(char *fname, int readTask, int lastTask)
             if(RestartFlag == 0 && blocknr == IO_BFLD) {continue;}
 #endif
 
-#ifdef SUBFIND
-            if(RestartFlag == 2 && blocknr == IO_HSMS) {continue;}
-#endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
 #ifndef AGS_OUTPUTZETA
