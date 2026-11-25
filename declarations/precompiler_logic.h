@@ -998,6 +998,33 @@
 #endif
 #endif
 
+#ifdef SUBCLUSTER /* star clusters inside the galaxies SUBFIND_HBT finds (structure/subcluster/) */
+#if !defined(SUBFIND_HBT)
+#error "SUBCLUSTER needs SUBFIND_HBT"
+#endif
+#ifndef SUBCLUSTER_LINK_LENGTH_PC
+#define SUBCLUSTER_LINK_LENGTH_PC 1.0 /* physical linking length of the stars-only FOF */
+#endif
+#ifndef SUBCLUSTER_MIN_STARS
+#define SUBCLUSTER_MIN_STARS 10 /* smallest cluster */
+#endif
+#ifndef SUBCLUSTER_MIN_HOST_STARS
+#define SUBCLUSTER_MIN_HOST_STARS SUBCLUSTER_MIN_STARS /* hosts with fewer stars are not searched */
+#endif
+#ifndef SUBCLUSTER_MIN_HOST_STELLAR_MASS
+#define SUBCLUSTER_MIN_HOST_STELLAR_MASS 0 /* hosts with less stellar mass (code units) are not searched; 0: off */
+#endif
+#ifndef SUBCLUSTER_GAS_ATTACH_PC
+#define SUBCLUSTER_GAS_ATTACH_PC SUBCLUSTER_LINK_LENGTH_PC /* gas within this physical distance of a candidate's stars adds to the potential */
+#endif
+#ifndef SUBCLUSTER_MULTIPLE_ISOLATION
+#define SUBCLUSTER_MULTIPLE_ISOLATION 3.0 /* a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis) */
+#endif
+#ifndef SUBCLUSTER_JACOBI_FACTOR
+#define SUBCLUSTER_JACOBI_FACTOR 3.0 /* r_J = R (M_cl / (factor M_host(<R)))^(1/3) */
+#endif
+#endif
+
 #if defined(FOF) || defined(SUBFIND) /* the group finders are the only users of the link types */
 #ifndef FOF_PRIMARY_LINK_TYPES
 #define FOF_PRIMARY_LINK_TYPES 2

@@ -882,6 +882,7 @@ FOF_OBJS =	structure/fof.o \
 			structure/hbt/hbt_catalogue.o \
 			structure/hbt/hbt_catalogue_mpi.o \
 			structure/hbt/hbt_subfind.o \
+			structure/subcluster/subcluster_gizmo.o \
 			structure/subfind/subfind.o \
 			structure/subfind/subfind_vars.o \
 			structure/subfind/subfind_collective.o \
@@ -975,6 +976,7 @@ INCL    += 	declarations/allvars.h \
 			structure/subcluster/subcluster_search.h \
 			structure/subcluster/subcluster_track.h \
 			structure/subcluster/subcluster_io.h \
+			structure/subcluster/subcluster_gizmo.h \
 			structure/subfind/subfind.h \
 			cooling/cooling.h \
 			Makefile

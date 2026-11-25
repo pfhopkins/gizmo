@@ -1312,6 +1312,18 @@ void fof_save_groups(int num)
 	     m.U = (P[p].Type == 0) ? CellP[p].InternalEnergyPred : 0;
 #endif
 #endif
+#ifdef SUBCLUSTER
+	     m.Age = 0; m.Metal = 0;
+#ifdef GALSF
+	     if(P[p].Type == 4) {m.Age = evaluate_stellar_age_Gyr(p);}
+#endif
+#ifdef METALS
+	     m.Metal = P[p].Metallicity[0];
+#endif
+#ifdef KETJU_REGULARIZATION
+	     if(P[p].Type == 4 && P[p].KetjuChainID != 0) {m.H = 0;} /* stars of a KETJU chain: pairs inside the chain are unsoftened */
+#endif
+#endif
 	     keyed_members.push_back(m);}
 #endif
 #ifdef SUBFIND
