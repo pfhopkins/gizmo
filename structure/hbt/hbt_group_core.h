@@ -6,7 +6,12 @@
    if enough members stay bound; everything else (never bound before, dropped, removed, the background) is unbound
    last as one set. Subhaloes are ranked by length (rank 0: main), members by binding energy.
    Without previous information every group becomes one subhalo (the seed).
-   Ties, unspecified in GADGET-4: the lower previous number is the background; equal lengths keep candidate order.
+   Ties: equal summed previous lengths go to the candidate with more members here (as GADGET-4, which sorts by length
+   first), then to the lower previous number; equal subhalo lengths keep candidate order in the rank (stable sort).
+   Differences from GADGET-4: previous sizes are exact (GADGET-4 stores them in 2 bytes, relative error 1.2e-4, so
+   near-ties of the sums can differ); the pool subhalo reports the background candidate's previous number as its own
+   (GADGET-4 gives it a fiducial number; it is not a progenitor link); a failed unbinding drops the set and is counted
+   in nfail (GADGET-4 terminates), the caller has to look at nfail.
    Host code over the group's flat arrays (hbt_particles + member list); no GIZMO globals, no MPI. The unbinding runs
    through hbt_unbind with the tree / direct potential provider; loops over members are parallel_for / reductions. */
 #include <vector>
@@ -72,7 +77,7 @@ static inline void hbt_process_group(const hbt_group_params &gp, const hbt_unbin
     {
         if(bg < 0) {bg = (long)c; continue;}
         const long long x = gp.background_by_prevlen ? cands[c].sumprev : (long long)cands[c].len, y = gp.background_by_prevlen ? cands[bg].sumprev : (long long)cands[bg].len;
-        if(x > y) {bg = (long)c;}
+        if(x > y || (x == y && cands[c].len > cands[bg].len)) {bg = (long)c;}   /* equal sums: the one with more members here (GADGET-4 sorts by length first) */
     }
     const long long bg_prev = (bg >= 0) ? cands[bg].prev : HBT_NONE;
     res.ncand = (long)cands.size() - (bg >= 0 ? 1 : 0);
@@ -173,12 +178,20 @@ static inline void hbt_subhalo_properties(const hbt_unbind_params &up, const hbt
     }
     p.veldisp = sqrt(disp / (3. * p.mass));
     std::sort(rad.begin(), rad.end());
-    double acc = 0, acct[HBT_NTYPES_GROUP] = {0, 0, 0, 0, 0, 0}; int done = 0, donet[HBT_NTYPES_GROUP] = {0, 0, 0, 0, 0, 0};
+    /* half-mass radius as GADGET-4 (subfind_properties.cc): midpoint between the last member below half the mass and the
+       next one of the same selection; 0 if the innermost member already holds half */
+    double acc = 0, acct[HBT_NTYPES_GROUP] = {0, 0, 0, 0, 0, 0}, rprev = 0, rprevt[HBT_NTYPES_GROUP] = {0, 0, 0, 0, 0, 0};
+    int done = 0, donet[HBT_NTYPES_GROUP] = {0, 0, 0, 0, 0, 0}; long cnt = 0, cntt[HBT_NTYPES_GROUP] = {0, 0, 0, 0, 0, 0};
     for(long k = 0; k < len; k++)
     {
-        const long i = rad[k].second; const double m = q.mass[idx[i]]; const int t = type[i];
-        acc += m; if(!done && acc >= 0.5 * p.mass) {p.halfmassrad = rad[k].first; done = 1;}
-        if(t >= 0 && t < HBT_NTYPES_GROUP) {acct[t] += m; if(!donet[t] && acct[t] >= 0.5 * p.masstype[t]) {p.halfmassradtype[t] = rad[k].first; donet[t] = 1;}}
+        const long i = rad[k].second; const double m = q.mass[idx[i]], r = rad[k].first; const int t = type[i];
+        acc += m; if(!done && acc >= 0.5 * p.mass) {p.halfmassrad = (cnt > 0) ? 0.5 * (rprev + r) : 0.; done = 1;}
+        rprev = r; cnt++;
+        if(t >= 0 && t < HBT_NTYPES_GROUP)
+        {
+            acct[t] += m; if(!donet[t] && acct[t] >= 0.5 * p.masstype[t]) {p.halfmassradtype[t] = (cntt[t] > 0) ? 0.5 * (rprevt[t] + r) : 0.; donet[t] = 1;}
+            rprevt[t] = r; cntt[t]++;
+        }
     }
 }
 
