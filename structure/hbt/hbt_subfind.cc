@@ -273,7 +273,15 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         hbt_sf_attr(hd, "MembersNotInPreviousGroups", H5T_NATIVE_LLONG, &n_new);
         hbt_sf_attr(hd, "Candidates", H5T_NATIVE_LLONG, &ncand); hbt_sf_attr(hd, "CandidatesTooShort", H5T_NATIVE_LLONG, &nshort); hbt_sf_attr(hd, "CandidatesDissolved", H5T_NATIVE_LLONG, &nlost);
         hbt_sf_attr(hd, "FailedUnbindings", H5T_NATIVE_LLONG, &nfail);   /* sets that hit the iteration limit or had invalid input: they count as unbound */
-        const char *gv = "GroupVel: mass-weighted mean of the internal velocity (as GADGET-4's GroupVel); SubhaloVel: physical peculiar velocity";
+        long long thermal = 1, fixedsoft = 0;
+#ifdef SUBFIND_HBT_NO_THERMAL_ENERGY
+        thermal = 0;
+#endif
+#ifdef SUBFIND_HBT_FIXED_SOFTENING
+        fixedsoft = 1;
+#endif
+        hbt_sf_attr(hd, "ThermalEnergyInBinding", H5T_NATIVE_LLONG, &thermal); hbt_sf_attr(hd, "FixedSofteningPerType", H5T_NATIVE_LLONG, &fixedsoft);
+        const char *gv = "GroupVel: mass-weighted mean of the internal velocity (as GADGET-4's GroupVel); SubhaloVel, SubhaloVelDisp: physical; positions comoving; SubhaloHalfmassRad(Type): physical (as GADGET-4)";
         {const hid_t st = H5Tcopy(H5T_C_S1); H5Tset_size(st, strlen(gv) + 1); hbt_sf_attr(hd, "VelocityConvention", st, gv); H5Tclose(st);}
         H5Gclose(hd);
     }
@@ -308,8 +316,8 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         std::vector<double> d1(ns + 1), d6(6 * ns + 6), p3(3 * ns + 3), c3(3 * ns + 3), v3(3 * ns + 3), vd(ns + 1), hr(ns + 1), h6(6 * ns + 6);
         for(size_t s = 0; s < ns; s++)
         {
-            const subrow &r = subs[s]; i1[s] = r.p.len; d1[s] = r.p.mass; gr[s] = r.group; rk[s] = r.rank; pr[s] = r.prev; fp[s] = r.from_pool; mb[s] = r.mbid; mc[s] = r.mbchild; vd[s] = r.p.veldisp; hr[s] = r.p.halfmassrad;
-            for(int t = 0; t < 6; t++) {i6[6 * s + t] = r.p.lentype[t]; o6[6 * s + t] = r.off[t]; d6[6 * s + t] = r.p.masstype[t]; h6[6 * s + t] = r.p.halfmassradtype[t];}
+            const subrow &r = subs[s]; i1[s] = r.p.len; d1[s] = r.p.mass; gr[s] = r.group; rk[s] = r.rank; pr[s] = r.prev; fp[s] = r.from_pool; mb[s] = r.mbid; mc[s] = r.mbchild; vd[s] = r.p.veldisp; hr[s] = up.fac_comov_to_phys * r.p.halfmassrad;   /* half-mass radii physical, as GADGET-4 writes them */
+            for(int t = 0; t < 6; t++) {i6[6 * s + t] = r.p.lentype[t]; o6[6 * s + t] = r.off[t]; d6[6 * s + t] = r.p.masstype[t]; h6[6 * s + t] = up.fac_comov_to_phys * r.p.halfmassradtype[t];}
             for(int k = 0; k < 3; k++) {p3[3 * s + k] = r.p.pos[k]; c3[3 * s + k] = r.p.cm[k]; v3[3 * s + k] = r.p.vel[k];}
         }
         const hid_t sg = H5Gcreate2(file, "/Subhalo", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
