@@ -319,7 +319,6 @@ void sort_based_on_field(void *data, int field_offset, int n_items, int item_siz
 void mpi_distribute_items_to_tasks(void *data, int task_offset, int *n_items, int *max_n, int item_size);
 int getNodeCount(void);
 
-void parallel_sort_special_P_GrNr_ID(void);
 void calculate_power_spectra(int num, long long *ntot_type_all);
 
 
@@ -370,7 +369,6 @@ int compare_IDs(const void *a, const void *b);
 void test_id_uniqueness(void);
 int compare_densities_for_sort(const void *a, const void *b);
 int io_compare_P_ID(const void *a, const void *b);
-int io_compare_P_GrNr_SubNr(const void *a, const void *b);
 void drift_particle(int i, integertime time1);
 double drift_divv_factor(int i, double dt_drift);
 double particle_motion_speed_bound(int i);
