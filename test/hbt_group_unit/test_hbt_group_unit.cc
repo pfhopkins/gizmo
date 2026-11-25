@@ -149,7 +149,8 @@ int main()
     { /* T-G1g (review): 100 main-halo particles carry the satellite's previous number: released by the satellite's unbinding, they bind in the pool */
         std::vector<long long> p2 = prev, z2 = psize; for(long i = 100; i < 200; i++) {p2[i] = 9; z2[i] = 300;}
         hbt_group_result g = process(s, p2, z2, def);
-        check("T-G1g particles released by a candidate end in the pool subhalo", g.nsub() == 2 && count_in(g, 0, 100, 200) >= 97 && count_in(g, 1, 100, 200) == 0 && count_in(g, 1, NM, N) >= 0.9 * NS, g.nsub() == 2 ? count_in(g, 0, 100, 200) : -1, 97);
+        check("T-G1g particles released by a candidate end in the pool subhalo", g.nsub() == 2 && count_in(g, 0, 100, 200) >= 97 && count_in(g, 1, 100, 200) <= 2 && count_in(g, 1, NM, N) >= 0.9 * NS, g.nsub() == 2 ? count_in(g, 0, 100, 200) : -1, 97);   /* a main-halo particle that happens to sit in the satellite may stay bound to it */
+        if(g.nsub() == 2) {printf("T-G1g: of the 100 mislabelled particles %ld are in the pool subhalo, %ld in the satellite; satellite keeps %ld of its own\n", count_in(g, 0, 100, 200), count_in(g, 1, 100, 200), count_in(g, 1, NM, N));}
     }
     { /* T-G1h (review): the background rule uses the SUM of the previous sizes: a previous size of 10000 for the satellite (sum 3.0e6) stays below the main halo's 3.88e6 */
         std::vector<long long> ps3 = psize; for(long i = NM; i < N; i++) {ps3[i] = 10000;}
