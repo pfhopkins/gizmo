@@ -9,6 +9,10 @@ T-D2 of `reports/subfind_hbt_study.md` section 12.4.
 - T-D2: descendant / progenitor links after GADGET-4: hand-built cases (weight beats count, ranks of 16 and above
   carry no weight, equal scores give the lower number, chain order), random catalogues against a brute-force
   reference (0 differences in the six link arrays), controls with 1 tracked particle and with equal weights.
+- Added after review: a parent that existed without an object stops the lineage walk (its child gets no object;
+  control: a members-only table hands the child to the grandparent); a previous member with two current carriers
+  counts once (control: `share_weight = 0` flips the descendant); two descendants of one progenitor (NextDesc chain);
+  object numbers out of range are refused.
 - `hbt_history_file.cc`: file driver for the GADGET-4 reference comparison (T-D3; the checker needs the reference
   trees and lives outside the repository). The pytest runs it on a small case with split children, lineage on and off.
 
