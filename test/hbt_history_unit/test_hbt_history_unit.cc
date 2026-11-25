@@ -260,6 +260,25 @@ int main()
         check("T-D4c fallback weighs the ranks: prev 12 -> curr 14 (ranks 31 + 32 beat rank 30)", desc[12] == 14 && df[12] == 1, desc[12], 14);
         check("T-D4c no shared member: no link, no flag (prev 11)", desc[11] == HBT_NONE && df[11] == 0, desc[11], -1);
         check("T-D4c links by tracked members are not flagged (prev 0, prev 6)", df[0] == 0 && df[6] == 0 && pf[5] == 0, df[0], 0);
+        check("T-D4c progenitor side: curr 1 (its members have current ranks >= 16) gets prev 0 by fallback, flagged; curr 13 gets prev 12", prog[1] == 0 && pf[1] == 1 && prog[13] == 12 && pf[13] == 1 && prog[14] == 12 && pf[14] == 1, prog[1], 0);
+        {   /* fallback with ranks that differ from the tracked ranks (gas: no tracked rank), a choice against the member count, and shared carriers */
+            const ll a[6] = {0, 0, 0, 1, 1, 1}, tr[6] = {-1, -1, -1, -1, -1, -1}, ra[6] = {16, 200, 300, 5, 5, 6}, c[6] = {0, 1, 1, 2, 3, 3}, ctr[6] = {-1, -1, -1, -1, -1, -1}, cra[6] = {40, 41, 42, 43, 44, 45}, car[6] = {1, 1, 1, 2, 2, 1};
+            const double m6[6] = {1, 1, 1, 1, 1, 1}; ll de[2], fd[2], nx[2], pg[4], fp[4], nd[4]; char f1[2], f2[4]; long wk[6];
+            hbt_descendant_links_ext(par, a, tr, c, ctr, car, m6, ra, cra, 6, 2, 4, de, fd, nx, pg, fp, nd, f1, f2, wk);
+            check("T-D4c members without tracked rank: prev 0 -> curr 0 (rank 16 alone, 0.2, beats ranks 200 + 300, 0.12, held by two members)", de[0] == 0 && f1[0] == 1, de[0], 0);
+            check("T-D4c carriers in the fallback: the rank-5 member with two carriers (curr 2 and 3) counts half in each: prev 1 -> curr 3 (0.155 + 0.29 vs 0.155)", de[1] == 3 && f1[1] == 1, de[1], 3);
+            check("T-D4c progenitor fallback through the all-member ranks: curr 0, 1 <- prev 0; curr 2, 3 <- prev 1, all flagged", pg[0] == 0 && pg[1] == 0 && pg[2] == 1 && pg[3] == 1 && f2[0] == 1 && f2[3] == 1, pg[3], 1);
+            hbt_history_params nos = par; nos.share_weight = 0;
+            hbt_descendant_links_ext(nos, a, tr, c, ctr, car, m6, ra, cra, 6, 2, 4, de, fd, nx, pg, fp, nd, f1, f2, wk);
+            check("T-D4c control: full weight per carrier: prev 1 -> curr 3 still (0.31 + 0.29 vs 0.31)", de[1] == 3, de[1], 3);
+            /* three members of rank 5: one whole in curr 2 (0.309), two with two carriers each in curr 3 (0.1545 + 0.1545 = 0.309 exactly) */
+            const ll ra2[6] = {16, 200, 300, 5, 5, 5}, car2[6] = {1, 1, 1, 1, 2, 2};
+            hbt_descendant_links_ext(par, a, tr, c, ctr, car2, m6, ra2, cra, 6, 2, 4, de, fd, nx, pg, fp, nd, f1, f2, wk);
+            check("T-D4c equal fallback scores (0.309 each) are decided by the shared mass: prev 1 -> curr 3 (two members)", de[1] == 3, de[1], 3);
+            const double m7[6] = {1, 1, 1, 5, 1, 1};
+            hbt_descendant_links_ext(par, a, tr, c, ctr, car2, m7, ra2, cra, 6, 2, 4, de, fd, nx, pg, fp, nd, f1, f2, wk);
+            check("T-D4c ... and with the heavier member in curr 2 the descendant is curr 2", de[1] == 2, de[1], 2);
+        }
         hbt_history_params nofb = par; nofb.fallback = 0;
         links(nofb, id, d2, p2, df2, pf2, true, true);
         long other = 0;
