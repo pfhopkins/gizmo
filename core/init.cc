@@ -53,7 +53,7 @@ void init(void)
 
     if(RestartFlag == 3 && RestartSnapNum < 0)
     {
-        if(ThisTask == 0) {printf("Need to give the snapshot number if FOF/SUBFIND is selected for output\n");}
+        if(ThisTask == 0) {printf("Need to give the snapshot number if FOF is selected for output\n");}
         endrun(0);
     }
 
