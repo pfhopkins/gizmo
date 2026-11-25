@@ -881,6 +881,7 @@ FOF_OBJS =	structure/fof.o \
 			structure/hbt/hbt_key_mpi.o \
 			structure/hbt/hbt_catalogue.o \
 			structure/hbt/hbt_catalogue_mpi.o \
+			structure/hbt/hbt_subfind.o \
 			structure/subfind/subfind.o \
 			structure/subfind/subfind_vars.o \
 			structure/subfind/subfind_collective.o \

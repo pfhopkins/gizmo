@@ -1299,7 +1299,20 @@ void fof_save_groups(int num)
 	    ID_list[Nids].ID = P[FOF_PList[start + lenloc].Pindex].ID;
 #ifdef FOF_WRITE_KEYED_CATALOGUE
 	    {int p = FOF_PList[start + lenloc].Pindex; hbt_member_t m; m.GrNr = (int)FOF_GList[i].GrNr; m.Type = (int)P[p].Type; m.ID = P[p].ID; m.Child = P[p].ID_child_number; m.Mass = P[p].Mass;
-	     for(int k = 0; k < 3; k++) {m.Pos[k] = P[p].Pos[k]; m.Vel[k] = P[p].Vel[k];} keyed_members.push_back(m);}
+	     for(int k = 0; k < 3; k++) {m.Pos[k] = P[p].Pos[k]; m.Vel[k] = P[p].Vel[k];}
+#ifdef SUBFIND_HBT
+#ifdef SUBFIND_HBT_FIXED_SOFTENING
+	     m.H = All.ForceSoftening[P[p].Type];
+#else
+	     m.H = ForceSoftening_KernelRadius(p);
+#endif
+#ifdef SUBFIND_HBT_NO_THERMAL_ENERGY
+	     m.U = 0;
+#else
+	     m.U = (P[p].Type == 0) ? CellP[p].InternalEnergyPred : 0;
+#endif
+#endif
+	     keyed_members.push_back(m);}
 #endif
 #ifdef SUBFIND
 	    P[FOF_PList[start + lenloc].Pindex].GrNr = FOF_GList[i].GrNr;
@@ -1354,7 +1367,9 @@ void fof_save_groups(int num)
       MPI_Barrier(MPI_COMM_WORLD);	/* wait inside the group */
     }
 
-#ifdef FOF_WRITE_KEYED_CATALOGUE
+#ifdef SUBFIND_HBT
+  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size()); /* collective: all tasks; groups, subhaloes and member keys */
+#elif defined(FOF_WRITE_KEYED_CATALOGUE)
   hbt_write_keyed_catalogue(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size()); /* collective: all tasks */
 #endif
 

@@ -1,0 +1,312 @@
+/* SUBFIND_HBT inside GIZMO: subhaloes of every FOF group from the previous catalogue's subhaloes (history-based
+   tracking, after GADGET-4's SUBFIND-HBT), written with the groups to groups_NNN/fof_subhalo_tab_NNN.hdf5 in
+   GADGET-4's dataset names. Called from fof_save_groups at every FOF output (snapshot times, RestartFlag 3).
+   This version processes all groups on task 0: the group members (already collected for the keyed catalogue) are
+   gathered there; the kernels (hbt_group_core.h, hbt_unbind_core.h, hbt_tree_potential.h, hbt_history_core.h) are
+   the ones the distributed version will call per task. History lives in the last catalogue on disk: the largest
+   output number below this one whose catalogue exists is the previous catalogue; without one every group becomes
+   one subhalo (seed). Particle data are not changed. */
+#include <mpi.h>
+#include <stdio.h>
+#include <string.h>
+#include <limits.h>
+#include <math.h>
+#include <vector>
+#include "../../declarations/allvars.h"
+#include "../../core/proto.h"
+
+#if defined(FOF) && defined(SUBFIND_HBT)
+#include <hdf5.h>
+#include "../../mesh/kernel.h"
+#include "hbt_catalogue.h"
+#include "hbt_unbind_core.h"
+#include "hbt_kernel_gizmo.h"
+#include "hbt_group_core.h"
+
+static int hbt_sf_member_cmp(const void *a, const void *b)
+{
+    const hbt_member_t *x = (const hbt_member_t *)a, *y = (const hbt_member_t *)b;
+    if(x->GrNr != y->GrNr) {return (x->GrNr < y->GrNr) ? -1 : 1;}
+    if(x->Type != y->Type) {return (x->Type < y->Type) ? -1 : 1;}
+    if(x->ID != y->ID) {return (x->ID < y->ID) ? -1 : 1;}
+    if(x->Child != y->Child) {return (x->Child < y->Child) ? -1 : 1;}
+    return 0;
+}
+
+/* all tasks' items on task 0, in task order; count per task below 2^31 items */
+static void hbt_sf_gather(const void *local, long nitems, size_t itemsize, std::vector<char> &out)
+{
+    std::vector<long long> nb(NTask); long long nloc = nitems;
+    MPI_Gather(&nloc, 1, MPI_LONG_LONG, nb.data(), 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+    std::vector<int> cnt(NTask), dsp(NTask); int bad = 0;
+    if(ThisTask == 0)
+    {
+        long long tot = 0;
+        for(int t = 0; t < NTask; t++) {cnt[t] = (int)nb[t]; dsp[t] = (int)tot; tot += nb[t];}
+        if(tot > INT_MAX) {bad = 1;} else {out.resize((size_t)(tot > 0 ? tot : 1) * itemsize);}
+    }
+    MPI_Bcast(&bad, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    if(bad) {if(ThisTask == 0) {printf("SUBFIND_HBT: more than 2^31 items for task 0; needs the distributed version\n");} endrun(1192);}
+    MPI_Datatype item; MPI_Type_contiguous((int)itemsize, MPI_BYTE, &item); MPI_Type_commit(&item);
+    MPI_Gatherv((void *)local, (int)nitems, item, ThisTask == 0 ? out.data() : NULL, cnt.data(), dsp.data(), item, 0, MPI_COMM_WORLD);
+    MPI_Type_free(&item);
+}
+
+static void hbt_sf_wr(hid_t g, const char *name, hid_t type, const void *data, hsize_t n, hsize_t ncol)
+{
+    hsize_t dims[2] = {n, ncol};
+    const hid_t space = H5Screate_simple(ncol > 1 ? 2 : 1, dims, NULL), ds = H5Dcreate2(g, name, type, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+    if(space < 0 || ds < 0 || (n > 0 && H5Dwrite(ds, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, data) < 0)) {printf("SUBFIND_HBT: cannot write dataset %s\n", name); endrun(1193);}
+    H5Dclose(ds); H5Sclose(space);
+}
+static void hbt_sf_attr(hid_t g, const char *name, hid_t type, const void *v)
+{
+    const hid_t space = H5Screate(H5S_SCALAR), at = H5Acreate2(g, name, type, space, H5P_DEFAULT, H5P_DEFAULT);
+    H5Awrite(at, type, v); H5Aclose(at); H5Sclose(space);
+}
+/* reads a whole dataset if it exists; returns the number of rows, -1 if absent */
+template <typename T> static long long hbt_sf_rd(hid_t file, const char *name, hid_t type, std::vector<T> &out, hsize_t ncol)
+{
+    if(H5Lexists(file, name, H5P_DEFAULT) <= 0) {return -1;}
+    const hid_t ds = H5Dopen2(file, name, H5P_DEFAULT), space = H5Dget_space(ds); hsize_t dims[2] = {0, 1};
+    H5Sget_simple_extent_dims(space, dims, NULL);
+    out.resize((size_t)(dims[0] * ncol) + 1);
+    if(dims[0] > 0 && H5Dread(ds, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, out.data()) < 0) {printf("SUBFIND_HBT: cannot read dataset %s\n", name); endrun(1194);}
+    H5Sclose(space); H5Dclose(ds);
+    return (long long)dims[0];
+}
+
+/* History table from a catalogue in our layout: every member key of every group with its subhalo number (HBT_NONE
+   for members bound to no subhalo: they stop the lineage walk) and rank; sublen = SubhaloLen. Returns the number of
+   subhaloes, 0 if the catalogue holds none (then the table is empty). */
+static long long hbt_sf_read_previous(const char *fname, std::vector<hbt_key_t> &tk, std::vector<long long> &tsub, std::vector<long long> &trank, std::vector<long long> &sublen)
+{
+    tk.clear(); tsub.clear(); trank.clear(); sublen.clear();
+    const hid_t file = H5Fopen(fname, H5F_ACC_RDONLY, H5P_DEFAULT);
+    if(file < 0) {printf("SUBFIND_HBT: cannot open %s\n", fname); endrun(1195);}
+    std::vector<long long> slt, sot, glt, got; std::vector<long long> slen;
+    const long long nsub = hbt_sf_rd(file, "/Subhalo/SubhaloLenType", H5T_NATIVE_LLONG, slt, 6), ng = hbt_sf_rd(file, "/Group/GroupLenType", H5T_NATIVE_LLONG, glt, 6);
+    if(nsub <= 0 || ng <= 0) {H5Fclose(file); return 0;}
+    hbt_sf_rd(file, "/Subhalo/SubhaloOffsetType", H5T_NATIVE_LLONG, sot, 6); hbt_sf_rd(file, "/Group/GroupOffsetType", H5T_NATIVE_LLONG, got, 6);
+    hbt_sf_rd(file, "/Subhalo/SubhaloLen", H5T_NATIVE_LLONG, slen, 1);
+    sublen.assign(slen.begin(), slen.begin() + nsub);
+    for(int t = 0; t < 6; t++)
+    {
+        char name[200]; std::vector<unsigned long long> id, ch; std::vector<long long> rk;
+        snprintf(name, 200, "/IDs/PartType%d/ParticleIDs", t);
+        const long long n = hbt_sf_rd(file, name, H5T_NATIVE_ULLONG, id, 1);
+        if(n <= 0) {continue;}
+        snprintf(name, 200, "/IDs/PartType%d/ParticleChildIDsNumber", t); hbt_sf_rd(file, name, H5T_NATIVE_ULLONG, ch, 1);
+        snprintf(name, 200, "/IDs/PartType%d/SubhaloRank", t); const long long nr = hbt_sf_rd(file, name, H5T_NATIVE_LLONG, rk, 1);
+        std::vector<long long> sub((size_t)n, HBT_NONE), rank((size_t)n, HBT_NONE); std::vector<char> ingroup((size_t)n, 0);
+        for(long long g = 0; g < ng; g++) {for(long long j = got[6 * g + t]; j < got[6 * g + t] + glt[6 * g + t] && j < n; j++) {ingroup[j] = 1;}}
+        for(long long s = 0; s < nsub; s++) {for(long long j = sot[6 * s + t]; j < sot[6 * s + t] + slt[6 * s + t] && j < n; j++) {sub[j] = s; rank[j] = (nr == n) ? rk[j] : j - sot[6 * s + t];}}
+        for(long long j = 0; j < n; j++) {if(ingroup[j]) {tk.push_back(hbt_key_make(id[j], ch[j])); tsub.push_back(sub[j]); trank.push_back(rank[j]);}}
+    }
+    H5Fclose(file);
+    std::vector<long> work(tk.size() + 1);
+    const long ndup = hbt_history_build(tk.data(), tsub.data(), trank.data(), (long)tk.size(), work.data());
+    if(ndup != 0) {printf("SUBFIND_HBT: %ld member keys occur twice in %s\n", ndup, fname); endrun(1196);}
+    return nsub;
+}
+
+void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem)
+{
+    const double t0 = my_second();
+    if(All.DesLinkNgb > FOF_GROUP_MIN_SIZE || All.DesLinkNgb < 1)
+    {
+        if(ThisTask == 0) {printf("SUBFIND_HBT: DesLinkNgb = %d must be between 1 and the minimum group length %d\n", All.DesLinkNgb, (int)FOF_GROUP_MIN_SIZE);}
+        endrun(1197);
+    }
+#if !defined(BOX_PERIODIC) || defined(BOX_LONG_X) || defined(BOX_LONG_Y) || defined(BOX_LONG_Z)
+    const double box = 0;
+#else
+    const double box = All.BoxSize;
+#endif
+    parallel_sort(mem, nmem, sizeof(hbt_member_t), hbt_sf_member_cmp);   /* global (group, type, key) order: task order = group order */
+    std::vector<char> gmem, gsfr; std::vector<float> sfr(ngroups > 0 ? ngroups : 1, 0.f);
+#ifdef GALSF
+    for(int g = 0; g < ngroups; g++) {sfr[g] = (float)Grp[g].Sfr;}
+#endif
+    hbt_sf_gather(mem, nmem, sizeof(hbt_member_t), gmem);
+    hbt_sf_gather(sfr.data(), ngroups, sizeof(float), gsfr);
+    long long ngtot = 0, nloc = ngroups;
+    MPI_Allreduce(&nloc, &ngtot, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(ThisTask != 0) {return;}
+
+    const hbt_member_t *M = (const hbt_member_t *)gmem.data(); const float *SFR = (const float *)gsfr.data();
+    long long nm = 0;
+    nm = (ngtot > 0) ? (long long)(gmem.size() / sizeof(hbt_member_t)) : 0;
+    /* flat arrays in member order; gfirst[g] = first member of group g (0-based; group numbers in the members are 1-based) */
+    std::vector<double> pos(3 * (size_t)nm + 3), vel(3 * (size_t)nm + 3), mass((size_t)nm + 1), h((size_t)nm + 1), u((size_t)nm + 1); std::vector<int> type((size_t)nm + 1);
+    std::vector<long long> gfirst((size_t)ngtot + 2, 0);
+    for(long long i = 0; i < nm; i++)
+    {
+        for(int k = 0; k < 3; k++) {pos[3 * i + k] = M[i].Pos[k]; vel[3 * i + k] = M[i].Vel[k];}
+        mass[i] = M[i].Mass; h[i] = M[i].H; u[i] = M[i].U; type[i] = M[i].Type;
+        if(M[i].GrNr < 1 || M[i].GrNr > ngtot || (i > 0 && M[i].GrNr < M[i - 1].GrNr) || M[i].Type < 0 || M[i].Type > 5) {printf("SUBFIND_HBT: members not in group order\n"); endrun(1198);}
+        gfirst[M[i].GrNr]++;   /* count of group g = GrNr - 1 in slot g + 1 */
+    }
+    for(long long g = 0; g < ngtot; g++) {gfirst[g + 1] += gfirst[g];}   /* exclusive prefix sums: gfirst[0] = 0, gfirst[ngtot] = nm */
+
+    /* previous catalogue: the largest number below num with a file */
+    std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank, sublen; long long nprev = 0; int prevnum = -1; char fname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
+    for(int k = num - 1; k >= 0 && prevnum < 0; k--)
+    {
+        snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/fof_subhalo_tab_%03d.hdf5", All.OutputDir, k, k);
+        FILE *fd = fopen(fname, "r"); if(fd) {fclose(fd); prevnum = k;}
+    }
+    if(prevnum >= 0) {nprev = hbt_sf_read_previous(fname, tk, tsub, trank, sublen);}
+    hbt_history_params hp = hbt_history_params_default();
+#ifdef SUBFIND_HBT_NO_LINEAGE
+    hp.lineage = 0;
+#endif
+    std::vector<long long> psub((size_t)nm + 1, HBT_NONE), psize((size_t)nm + 1, 0);
+    long long n_exact = 0, n_lineage = 0, n_stopped = 0, n_new = 0;
+    for(long long i = 0; i < nm; i++)
+    {
+        int exact; const long idx = (nprev > 0) ? hbt_history_lookup(tk.data(), (long)tk.size(), hbt_key_make((uint64_t)M[i].ID, (uint64_t)M[i].Child), hp.lineage, &exact) : -1;
+        if(idx < 0) {n_new++; continue;}
+        if(tsub[idx] == HBT_NONE) {if(!exact) {n_stopped++;} continue;}
+        psub[i] = tsub[idx]; psize[i] = sublen[tsub[idx]]; if(exact) {n_exact++;} else {n_lineage++;}
+    }
+
+    /* group processing */
+    hbt_unbind_params up = hbt_unbind_params_default();
+    up.G = All.G; up.box = box;
+    if(All.ComovingIntegrationOn) {up.fac_vel_to_phys = 1. / All.Time; up.fac_hubbleflow = hubble_function(All.Time); up.fac_comov_to_phys = All.Time;}
+    hbt_group_params gp = hbt_group_params_default(); gp.min_len = All.DesLinkNgb;
+#ifdef SUBFIND_HBT_BACKGROUND_BY_LENGTH
+    gp.background_by_prevlen = 0;
+#endif
+    hbt_tree_params tp = hbt_tree_params_default(); tp.theta = SUBFIND_HBT_TREE_THETA;
+    const hbt_gizmo_pair_potential phi;
+    struct subrow {long long group, rank, prev; int from_pool; hbt_subhalo_props p; unsigned long long mbid, mbchild; long long off[6];};
+    std::vector<subrow> subs; std::vector<long long> gfirstsub((size_t)ngtot + 1, -1), gnsub((size_t)ngtot + 1, 0);
+    std::vector<long long> outorder((size_t)nm + 1), outrank((size_t)nm + 1, HBT_NONE);   /* members in output order; rank within the subhalo over the type mask */
+    std::vector<long> idx; long long ncand = 0, nshort = 0, nlost = 0, nfail = 0, nbound = 0, wpos = 0;
+    for(long long g = 0; g < ngtot; g++)
+    {
+        const long long f = gfirst[g]; const long n = (long)(gfirst[g + 1] - f);
+        if((long)idx.size() < n) {const long o = (long)idx.size(); idx.resize(n); for(long i = o; i < n; i++) {idx[i] = i;}}
+        hbt_particles q; q.pos = pos.data() + 3 * f; q.vel = vel.data() + 3 * f; q.mass = mass.data() + f; q.h = h.data() + f; q.utherm = u.data() + f;
+        hbt_group_result r;
+        hbt_process_group(gp, up, tp, q, idx.data(), n, psub.data() + f, psize.data() + f, phi, n, r);
+        ncand += r.ncand; nshort += r.ncand_short; nlost += r.ncand_lost; nfail += r.nfail;
+        gnsub[g] = r.nsub(); if(r.nsub() > 0) {gfirstsub[g] = (long long)subs.size();}
+        for(long s = 0; s < r.nsub(); s++)
+        {
+            subrow row; row.group = g; row.rank = s; row.prev = r.prev_nr[s]; row.from_pool = r.from_pool[s];
+            hbt_subhalo_properties(up, q, idx.data(), type.data() + f, r.order.data() + r.first[s], r.len[s], r.pot.data(), r.energy.data(), row.p);
+            row.mbid = (unsigned long long)M[f + row.p.mostbound].ID; row.mbchild = (unsigned long long)M[f + row.p.mostbound].Child;
+            long long rk = 0;
+            for(long j = r.first[s]; j < r.first[s] + r.len[s]; j++) {const long i = r.order[j]; if((1 << type[f + i]) & (SUBFIND_HBT_RANK_TYPES)) {outrank[wpos + j] = rk++;}}
+            nbound += r.len[s]; subs.push_back(row);
+        }
+        for(long j = 0; j < n; j++) {outorder[wpos + j] = f + r.order[j];}
+        wpos += n;
+    }
+
+    /* per-type lists in output order, offsets of groups and subhaloes into them */
+    const size_t ng = (size_t)ngtot, ns = subs.size();
+    std::vector<std::vector<unsigned long long> > lid(6), lch(6); std::vector<std::vector<long long> > lrank(6);
+    std::vector<long long> goff(6 * ng + 6, 0), glen(6 * ng + 6, 0), run(6, 0);
+    {
+        size_t s = 0;
+        for(size_t g = 0; g < ng; g++)
+        {
+            for(int t = 0; t < 6; t++) {goff[6 * g + t] = run[t];}
+            long long j = gfirst[g];
+            for(long long k = 0; k < gnsub[g]; k++, s++)
+            {
+                for(int t = 0; t < 6; t++) {subs[s].off[t] = run[t];}
+                for(long long c = 0; c < subs[s].p.len; c++, j++) {const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(outrank[j]); run[m.Type]++;}
+            }
+            for(; j < gfirst[g + 1]; j++) {const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(HBT_NONE); run[m.Type]++;}
+            for(int t = 0; t < 6; t++) {glen[6 * g + t] = run[t] - goff[6 * g + t];}
+        }
+    }
+
+    /* file */
+    snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/fof_subhalo_tab_%03d.hdf5", All.OutputDir, num, num);
+    const hid_t file = H5Fcreate(fname, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+    if(file < 0) {printf("SUBFIND_HBT: cannot create %s\n", fname); endrun(1199);}
+    {
+        const hid_t hd = H5Gcreate2(file, "/Header", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        long long one = 1, nsl = (long long)ns, pn = prevnum, mask = SUBFIND_HBT_RANK_TYPES, dl = All.DesLinkNgb; double redshift = All.ComovingIntegrationOn ? 1. / All.Time - 1. : 0, theta = tp.theta;
+        hbt_sf_attr(hd, "Ngroups_ThisFile", H5T_NATIVE_LLONG, &ngtot); hbt_sf_attr(hd, "Ngroups_Total", H5T_NATIVE_LLONG, &ngtot);
+        hbt_sf_attr(hd, "Nsubhalos_ThisFile", H5T_NATIVE_LLONG, &nsl); hbt_sf_attr(hd, "Nsubhalos_Total", H5T_NATIVE_LLONG, &nsl);
+        hbt_sf_attr(hd, "Nids_ThisFile", H5T_NATIVE_LLONG, &nm); hbt_sf_attr(hd, "Nids_Total", H5T_NATIVE_LLONG, &nm); hbt_sf_attr(hd, "NumFiles", H5T_NATIVE_LLONG, &one);
+        hbt_sf_attr(hd, "Time", H5T_NATIVE_DOUBLE, &All.Time); hbt_sf_attr(hd, "Redshift", H5T_NATIVE_DOUBLE, &redshift);
+        hbt_sf_attr(hd, "BoxSize", H5T_NATIVE_DOUBLE, &All.BoxSize); hbt_sf_attr(hd, "HubbleParam", H5T_NATIVE_DOUBLE, &All.HubbleParam);
+        hbt_sf_attr(hd, "PreviousCatalogueNumber", H5T_NATIVE_LLONG, &pn); hbt_sf_attr(hd, "SubhaloRankTypeMask", H5T_NATIVE_LLONG, &mask);
+        hbt_sf_attr(hd, "DesLinkNgb", H5T_NATIVE_LLONG, &dl); hbt_sf_attr(hd, "TreeTheta", H5T_NATIVE_DOUBLE, &theta);
+        hbt_sf_attr(hd, "MembersWithPreviousSubhalo", H5T_NATIVE_LLONG, &n_exact); hbt_sf_attr(hd, "MembersWithPreviousSubhaloByLineage", H5T_NATIVE_LLONG, &n_lineage);
+        hbt_sf_attr(hd, "MembersLineageStoppedAtUnboundAncestor", H5T_NATIVE_LLONG, &n_stopped); hbt_sf_attr(hd, "MembersNotInPreviousGroups", H5T_NATIVE_LLONG, &n_new);
+        H5Gclose(hd);
+    }
+    {
+        /* group properties in double from the members; velocities physical peculiar (GADGET-4) */
+        std::vector<long long> len(ng + 1), first(ng + 1), nsubs(ng + 1); std::vector<double> gm(ng + 1), gmt(6 * ng + 6, 0.), cm(3 * ng + 3), gv(3 * ng + 3), gpos(3 * ng + 3); std::vector<float> gs(ng + 1);
+        for(size_t g = 0; g < ng; g++)
+        {
+            const long long f = gfirst[g], e = gfirst[g + 1]; double m = 0, sx[3] = {0, 0, 0}, sv[3] = {0, 0, 0};
+            for(long long i = f; i < e; i++)
+            {
+                m += mass[i]; gmt[6 * g + type[i]] += mass[i];
+                for(int k = 0; k < 3; k++) {sx[k] += mass[i] * hbt_nearest(pos[3 * i + k] - pos[3 * f + k], box); sv[k] += mass[i] * vel[3 * i + k];}
+            }
+            len[g] = e - f; first[g] = gfirstsub[g]; nsubs[g] = gnsub[g]; gm[g] = m; gs[g] = SFR[g];
+            for(int k = 0; k < 3; k++)
+            {
+                double c = pos[3 * f + k] + sx[k] / m; if(box > 0) {if(c < 0) {c += box;} else if(c >= box) {c -= box;}}
+                cm[3 * g + k] = c; gv[3 * g + k] = up.fac_vel_to_phys * sv[k] / m; gpos[3 * g + k] = (gnsub[g] > 0) ? subs[gfirstsub[g]].p.pos[k] : c;
+            }
+        }
+        const hid_t gg = H5Gcreate2(file, "/Group", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        hbt_sf_wr(gg, "GroupLen", H5T_NATIVE_LLONG, len.data(), ng, 1); hbt_sf_wr(gg, "GroupLenType", H5T_NATIVE_LLONG, glen.data(), ng, 6); hbt_sf_wr(gg, "GroupOffsetType", H5T_NATIVE_LLONG, goff.data(), ng, 6);
+        hbt_sf_wr(gg, "GroupMass", H5T_NATIVE_DOUBLE, gm.data(), ng, 1); hbt_sf_wr(gg, "GroupMassType", H5T_NATIVE_DOUBLE, gmt.data(), ng, 6);
+        hbt_sf_wr(gg, "GroupCM", H5T_NATIVE_DOUBLE, cm.data(), ng, 3); hbt_sf_wr(gg, "GroupPos", H5T_NATIVE_DOUBLE, gpos.data(), ng, 3); hbt_sf_wr(gg, "GroupVel", H5T_NATIVE_DOUBLE, gv.data(), ng, 3);
+        hbt_sf_wr(gg, "GroupSFR", H5T_NATIVE_FLOAT, gs.data(), ng, 1);
+        hbt_sf_wr(gg, "GroupFirstSub", H5T_NATIVE_LLONG, first.data(), ng, 1); hbt_sf_wr(gg, "GroupNsubs", H5T_NATIVE_LLONG, nsubs.data(), ng, 1);
+        H5Gclose(gg);
+    }
+    {
+        std::vector<long long> i1(ns + 1), i6(6 * ns + 6), o6(6 * ns + 6), gr(ns + 1), rk(ns + 1), pr(ns + 1), fp(ns + 1), par(ns + 1, 0); std::vector<unsigned long long> mb(ns + 1), mc(ns + 1);
+        std::vector<double> d1(ns + 1), d6(6 * ns + 6), p3(3 * ns + 3), c3(3 * ns + 3), v3(3 * ns + 3), vd(ns + 1), hr(ns + 1), h6(6 * ns + 6);
+        for(size_t s = 0; s < ns; s++)
+        {
+            const subrow &r = subs[s]; i1[s] = r.p.len; d1[s] = r.p.mass; gr[s] = r.group; rk[s] = r.rank; pr[s] = r.prev; fp[s] = r.from_pool; mb[s] = r.mbid; mc[s] = r.mbchild; vd[s] = r.p.veldisp; hr[s] = r.p.halfmassrad;
+            for(int t = 0; t < 6; t++) {i6[6 * s + t] = r.p.lentype[t]; o6[6 * s + t] = r.off[t]; d6[6 * s + t] = r.p.masstype[t]; h6[6 * s + t] = r.p.halfmassradtype[t];}
+            for(int k = 0; k < 3; k++) {p3[3 * s + k] = r.p.pos[k]; c3[3 * s + k] = r.p.cm[k]; v3[3 * s + k] = r.p.vel[k];}
+        }
+        const hid_t sg = H5Gcreate2(file, "/Subhalo", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        hbt_sf_wr(sg, "SubhaloLen", H5T_NATIVE_LLONG, i1.data(), ns, 1); hbt_sf_wr(sg, "SubhaloLenType", H5T_NATIVE_LLONG, i6.data(), ns, 6); hbt_sf_wr(sg, "SubhaloOffsetType", H5T_NATIVE_LLONG, o6.data(), ns, 6);
+        hbt_sf_wr(sg, "SubhaloMass", H5T_NATIVE_DOUBLE, d1.data(), ns, 1); hbt_sf_wr(sg, "SubhaloMassType", H5T_NATIVE_DOUBLE, d6.data(), ns, 6);
+        hbt_sf_wr(sg, "SubhaloPos", H5T_NATIVE_DOUBLE, p3.data(), ns, 3); hbt_sf_wr(sg, "SubhaloCM", H5T_NATIVE_DOUBLE, c3.data(), ns, 3); hbt_sf_wr(sg, "SubhaloVel", H5T_NATIVE_DOUBLE, v3.data(), ns, 3);
+        hbt_sf_wr(sg, "SubhaloVelDisp", H5T_NATIVE_DOUBLE, vd.data(), ns, 1); hbt_sf_wr(sg, "SubhaloHalfmassRad", H5T_NATIVE_DOUBLE, hr.data(), ns, 1); hbt_sf_wr(sg, "SubhaloHalfmassRadType", H5T_NATIVE_DOUBLE, h6.data(), ns, 6);
+        hbt_sf_wr(sg, "SubhaloIDMostbound", H5T_NATIVE_ULLONG, mb.data(), ns, 1); hbt_sf_wr(sg, "SubhaloChildIDMostbound", H5T_NATIVE_ULLONG, mc.data(), ns, 1);
+        hbt_sf_wr(sg, "SubhaloGroupNr", H5T_NATIVE_LLONG, gr.data(), ns, 1); hbt_sf_wr(sg, "SubhaloRankInGr", H5T_NATIVE_LLONG, rk.data(), ns, 1); hbt_sf_wr(sg, "SubhaloParentRank", H5T_NATIVE_LLONG, par.data(), ns, 1);
+        hbt_sf_wr(sg, "SubhaloNrPrev", H5T_NATIVE_LLONG, pr.data(), ns, 1); hbt_sf_wr(sg, "SubhaloFromBackground", H5T_NATIVE_LLONG, fp.data(), ns, 1);
+        H5Gclose(sg);
+    }
+    {
+        const hid_t gi = H5Gcreate2(file, "/IDs", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        for(int t = 0; t < 6; t++)
+        {
+            if(lid[t].empty()) {continue;}
+            char name[64]; snprintf(name, 64, "PartType%d", t);
+            const hid_t gt = H5Gcreate2(gi, name, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+            hbt_sf_wr(gt, "ParticleIDs", H5T_NATIVE_ULLONG, lid[t].data(), lid[t].size(), 1); hbt_sf_wr(gt, "ParticleChildIDsNumber", H5T_NATIVE_ULLONG, lch[t].data(), lch[t].size(), 1);
+            hbt_sf_wr(gt, "SubhaloRank", H5T_NATIVE_LLONG, lrank[t].data(), lrank[t].size(), 1);
+            H5Gclose(gt);
+        }
+        H5Gclose(gi);
+    }
+    H5Fclose(file);
+    printf("SUBFIND_HBT: %s: %lld groups, %lld subhaloes (%lld bound of %lld members), previous catalogue %d with %lld subhaloes\n", fname, ngtot, (long long)ns, nbound, nm, prevnum, nprev);
+    printf("SUBFIND_HBT: members with previous subhalo %lld (by lineage %lld), lineage stopped at an unbound ancestor %lld, not in the previous groups %lld\n", n_exact + n_lineage, n_lineage, n_stopped, n_new);
+    printf("SUBFIND_HBT: candidates %lld, too short %lld, dissolved %lld, failed unbindings %lld; %g s on task 0\n", ncand, nshort, nlost, nfail, timediff(t0, my_second()));
+}
+
+#endif

@@ -5,10 +5,20 @@
 #if defined(FOF) && defined(FOF_WRITE_KEYED_CATALOGUE)
 #include "../fof.h"
 
-struct hbt_member_t {int GrNr; int Type; MyIDType ID; MyIDType Child; double Mass, Pos[3], Vel[3];};
+struct hbt_member_t
+{
+    int GrNr; int Type; MyIDType ID; MyIDType Child; double Mass, Pos[3], Vel[3];
+#ifdef SUBFIND_HBT
+    double H, U; /* gravitational kernel radius; thermal energy per unit mass (gas, else 0) */
+#endif
+};
 
 /* Grp: this task's groups, sorted by GrNr and contiguous in GrNr across tasks; mem: this task's group members */
 void hbt_write_keyed_catalogue(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem);
+#ifdef SUBFIND_HBT
+/* SUBFIND_HBT: subhaloes of all groups and the whole catalogue (groups, subhaloes, member keys in subhalo order); collective */
+void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem);
+#endif
 #endif
 
 #endif

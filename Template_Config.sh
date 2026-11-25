@@ -188,6 +188,13 @@
 #FOF_SECONDARY_LINK_TYPES=1+16+32   # bitflag: sum of 2^type for the seconary types which can be linked to nearest primaries (will be 'seen' when calculating group properties)
 #FOF_SECONDARY_LINK_TARGET_TYPES=4  # bitflag: extra types searched as nearest target of a secondary; a secondary whose nearest target is not a primary type stays ungrouped (zooms: gas next to low-res DM)
 #FOF_UNIQUE_KEY_CHECK               # at each FoF call abort unless the particle key (ID, child number) is unique (needed by catalogues and SUBFIND-HBT tracking)
+#SUBFIND_HBT                        # history-based subhalo finder (GADGET-4's SUBFIND-HBT; structure/hbt/): subhaloes of each FOF group from the previous catalogue's subhaloes, written with the groups to groups_NNN/fof_subhalo_tab_NNN.hdf5 (GADGET-4 dataset names, member keys in subhalo and binding-energy order). Needs FOF and DesLinkNgb (<= FOF_GROUP_MIN_LEN); implies FOF_WRITE_KEYED_CATALOGUE and FOF_UNIQUE_KEY_CHECK; not with SUBFIND. This version processes all groups on task 0
+#SUBFIND_HBT_RANK_TYPES=62          # bitflag of the types whose members carry SubhaloRank (binding-energy rank, used for merger trees); default all but gas
+#SUBFIND_HBT_TREE_THETA=0.5         # opening angle of the unbinding potential tree
+#SUBFIND_HBT_FIXED_SOFTENING        # unbinding with the fixed softening of each type instead of the run's own kernel radii (adaptive gas)
+#SUBFIND_HBT_NO_THERMAL_ENERGY      # do not add the gas thermal energy to the binding energy
+#SUBFIND_HBT_BACKGROUND_BY_LENGTH   # background subhalo = candidate with the most members in the group (default: largest summed previous length, as GADGET-4)
+#SUBFIND_HBT_NO_LINEAGE             # match previous members by exact (ID, child) key only (default: a split child or spawned star inherits from its nearest ancestor in the previous groups)
 #FOF_WRITE_KEYED_CATALOGUE          # also write groups_NNN/fof_subhalo_tab_NNN.hdf5: GADGET-4 dataset names, member keys (ID, child number) per type in group order (GroupOffsetType points into them)
 #FOF_DENSITY_SPLIT_TYPES=1+2+16+32  # bitflag: sum of 2^type for which the densities should be calculated seperately (i.e. if 1+2+16+32, fof densities are separately calculated for types 0,1,4,5, and shared for types 2,3)
 #FOF_GROUP_MIN_SIZE=32              # minimum number of identified members required to qualify as a 'group': default is 32

@@ -518,7 +518,7 @@ extern struct global_data_all_processes
 
   /* some gas/fluid arbitrary-mesh parameters */
   double DesNumNgb;		/*!< Desired number of gas cell neighbours */
-#ifdef SUBFIND
+#if defined(SUBFIND) || defined(SUBFIND_HBT)
   int DesLinkNgb;       /*! < Number of neighbors used for linking and density estimation in SUBFIND */
 #endif
 
