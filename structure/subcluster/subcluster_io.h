@@ -16,6 +16,7 @@
    /Multiples   MultipleCluster, MultipleMemberA, MultipleMemberB (index into /IDs, or -(row + 1)),
                 MultipleSemiMajorAxis, MultipleEccentricity, MultipleEnergy */
 #include <hdf5.h>
+#include <math.h>
 #include <string>
 #include <vector>
 #include <utility>
@@ -163,7 +164,7 @@ static inline int subcluster_write(const char *fname, const subcluster_file &f)
     return bad;
 }
 
-/* reads a catalogue; the parameter names are those of subcluster_param_list; returns 0 or nonzero on failure */
+/* reads a catalogue; the parameter names are those of subcluster_param_list (one missing in the file reads as NAN); returns 0 or nonzero on failure */
 static inline int subcluster_read(const char *fname, subcluster_file &f)
 {
     const hid_t file = H5Fopen(fname, H5F_ACC_RDONLY, H5P_DEFAULT);
@@ -189,7 +190,7 @@ static inline int subcluster_read(const char *fname, subcluster_file &f)
     H5Gclose(g);
     g = H5Gopen2(file, "/Parameters", H5P_DEFAULT);
     f.params = subcluster_param_list(subcluster_params_default(1.), hbt_unbind_params_default(), hbt_tree_params_default(), hbt_history_params_default());
-    for(auto &p : f.params) {bad += sc_rd_attr(g, p.first.c_str(), H5T_NATIVE_DOUBLE, &p.second);}
+    for(auto &p : f.params) {if(H5Aexists(g, p.first.c_str()) > 0) {bad += sc_rd_attr(g, p.first.c_str(), H5T_NATIVE_DOUBLE, &p.second);} else {p.second = NAN;}}   /* a parameter the writing version did not have: not a number */
     H5Gclose(g);
     g = H5Gopen2(file, "/Cluster", H5P_DEFAULT);
     for(const auto &e : subcluster_cluster_ints()) {bad += sc_rd(g, e.first, H5T_NATIVE_LLONG, f.*(e.second), 1);}

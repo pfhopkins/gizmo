@@ -5,8 +5,11 @@
    Runs on task 0 on the group members SUBFIND_HBT gathered there (stars are few; the kernels are those a distributed
    version will call per task). Clusters of the previous catalogue on disk are tracked through their member keys
    (subcluster_track.h). Particle data are not changed.
-   KETJU: stars in a chain enter with kernel radius 0 (set where the members are collected), so a pair of chain
-   members is unsoftened while every pair with a star outside a chain keeps the softened kernel. */
+   KETJU: stars in a chain (KetjuChainID, known on the fly; 0 in a snapshot run until the snapshot carries it) enter
+   the cluster search with kernel radius 0, so a pair of chain members is unsoftened while every pair with a star
+   outside a chain keeps the softened kernel (stars of two different chains are unsoftened with each other too;
+   they are farther apart than a kernel radius). The subhalo finder's inputs are not changed by this.
+   A previous catalogue that cannot be read is passed over with a warning; the run goes on without it. */
 #include <mpi.h>
 #include <stdio.h>
 #include <string.h>
@@ -44,6 +47,9 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
 #endif
     hbt_tree_params tp = hbt_tree_params_default(); tp.theta = SUBFIND_HBT_TREE_THETA;
     hbt_history_params hp = hbt_history_params_default();
+#ifdef SUBFIND_HBT_NO_LINEAGE
+    hp.lineage = 0;
+#endif
     const hbt_gizmo_pair_potential phi{};
 
     /* flat arrays of the group members (index = global member index) */
@@ -52,35 +58,37 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
     for(size_t i = 0; i < n; i++)
     {
         for(int k = 0; k < 3; k++) {pos[3 * i + k] = M[i].Pos[k]; vel[3 * i + k] = M[i].Vel[k];}
-        mass[i] = M[i].Mass; h[i] = M[i].H; u[i] = M[i].U; age[i] = M[i].Age; met[i] = M[i].Metal; pkey[i] = hbt_key_make((uint64_t)M[i].ID, (uint64_t)M[i].Child);
+        mass[i] = M[i].Mass; h[i] = (M[i].Type == 4 && M[i].Chain != 0) ? 0. : M[i].H; u[i] = M[i].U; age[i] = M[i].Age; met[i] = M[i].Metal; pkey[i] = hbt_key_make((uint64_t)M[i].ID, (uint64_t)M[i].Child);
     }
     hbt_particles q; q.pos = pos.data(); q.vel = vel.data(); q.mass = mass.data(); q.h = h.data(); q.utherm = u.data();
 
     /* hosts with at least one star: the subhaloes, then per group its members bound to no subhalo */
     std::vector<sc_host> hosts;
-    auto add_host = [&](long long sub, long long group, long long first, long long len, const double *centre, unsigned long long mbid, unsigned long long mbchild)
+    /* stars and gas: output positions first .. first + len; all (mass inside the cluster's distance, for the Jacobi radius): afirst .. afirst + alen */
+    auto add_host = [&](long long sub, long long group, long long first, long long len, long long afirst, long long alen, const double *centre, unsigned long long mbid, unsigned long long mbchild)
     {
         long nstar = 0;
         for(long long j = first; j < first + len; j++) {if(M[outorder[j]].Type == 4) {nstar++;}}
         if(nstar == 0) {return;}
         sc_host H; H.sub = sub; H.group = group; H.mbid = mbid; H.mbchild = mbchild; for(int k = 0; k < 3; k++) {H.centre[k] = centre[k];}
-        for(long long j = first; j < first + len; j++) {const long i = (long)outorder[j]; H.all.push_back(i); if(M[i].Type == 4) {H.stars.push_back(i);} else if(M[i].Type == 0) {H.gas.push_back(i);}}
+        for(long long j = first; j < first + len; j++) {const long i = (long)outorder[j]; if(M[i].Type == 4) {H.stars.push_back(i);} else if(M[i].Type == 0) {H.gas.push_back(i);}}
+        for(long long j = afirst; j < afirst + alen; j++) {H.all.push_back((long)outorder[j]);}
         hosts.push_back(H);
     };
-    for(long long s = 0; s < nsub; s++) {add_host(s, sub_group[s], sub_first[s], sub_len[s], sub_pos + 3 * s, sub_mbid[s], sub_mbchild[s]);}
+    for(long long s = 0; s < nsub; s++) {add_host(s, sub_group[s], sub_first[s], sub_len[s], sub_first[s], sub_len[s], sub_pos + 3 * s, sub_mbid[s], sub_mbchild[s]);}
     for(long long g = 0; g < ngroups; g++)
     {
         const long long last = (gnsub[g] > 0) ? gfirstsub[g] + gnsub[g] - 1 : -1, first = (last >= 0) ? sub_first[last] + sub_len[last] : gfirst[g];
-        add_host(-1, g, first, gfirst[g + 1] - first, gpos + 3 * g, (gnsub[g] > 0) ? sub_mbid[gfirstsub[g]] : 0ULL, (gnsub[g] > 0) ? sub_mbchild[gfirstsub[g]] : 0ULL);
+        add_host(-1, g, first, gfirst[g + 1] - first, gfirst[g], gfirst[g + 1] - gfirst[g], gpos + 3 * g,   /* the whole group counts as host mass */ (gnsub[g] > 0) ? sub_mbid[gfirstsub[g]] : 0ULL, (gnsub[g] > 0) ? sub_mbchild[gfirstsub[g]] : 0ULL);
     }
 
     /* search */
-    subcluster_catalogue cat;
+    subcluster_catalogue cat; long nfailed_hosts = 0;
     for(size_t ih = 0; ih < hosts.size(); ih++)
     {
         const sc_host &H = hosts[ih];
         if(subcluster_search(sp, up, tp, q, H.stars.data(), (long)H.stars.size(), H.gas.data(), (long)H.gas.size(), phi, (long)ih, cat) < 0)
-        {printf("SUBCLUSTER: host %ld (subhalo %lld of group %lld): the stars span more than half the box; host skipped\n", (long)ih, H.sub, H.group); cat.status = 0; cat.nhost_skipped++;}
+        {printf("SUBCLUSTER: host %ld (subhalo %lld of group %lld): star FOF not possible (%d: -1 stars span half the box, -2 cell grid too large); host skipped\n", (long)ih, H.sub, H.group, cat.status); cat.status = 0; nfailed_hosts++;}
     }
 
     /* previous catalogue: the nearest earlier one on disk; tracking */
@@ -90,19 +98,20 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_tab_%03d.hdf5", All.OutputDir, k, k);
         FILE *fd = fopen(fname, "r"); if(!fd) {continue;}
         fclose(fd);
-        if(subcluster_read(fname, prev) != 0) {printf("SUBCLUSTER: cannot read %s\n", fname); endrun(1210);}
-        if(prev.time < All.Time) {prevnum = k; nprevc = (long long)prev.len.size();}
+        if(subcluster_read(fname, prev) != 0) {printf("SUBCLUSTER: WARNING: cannot read %s (incomplete or from another version); passed over\n", fname); prev = subcluster_file(); continue;}
+        if(prev.time < All.Time) {prevnum = k; nprevc = (long long)prev.len.size();} else {prev = subcluster_file();}
     }
     subcluster_track_result tr;
     {
         std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank;
         for(long long c = 0; c < nprevc; c++) {for(long long j = 0; j < prev.len[c]; j++) {tk.push_back(hbt_key_make(prev.id[prev.offset[c] + j], prev.child[prev.offset[c] + j])); tsub.push_back(c); trank.push_back(j);}}
         std::vector<long> work(tk.size() + 1);
-        if(hbt_history_build(tk.data(), tsub.data(), trank.data(), (long)tk.size(), work.data()) != 0) {printf("SUBCLUSTER: a member key occurs twice in %s\n", fname); endrun(1211);}
+        if(hbt_history_build(tk.data(), tsub.data(), trank.data(), (long)tk.size(), work.data()) != 0)
+        {printf("SUBCLUSTER: WARNING: a member key occurs twice in the previous catalogue %d; no tracking at this output\n", prevnum); tk.clear(); tsub.clear(); trank.clear(); nprevc = 0; prevnum = -1;}
         std::vector<std::vector<long> > hs(hosts.size()), hg(hosts.size());
         for(size_t ih = 0; ih < hosts.size(); ih++) {hs[ih] = hosts[ih].stars; hg[ih] = hosts[ih].gas;}
         subcluster_track(sp, up, tp, hp, q, pkey.data(), (long)nm, hs, hg, tk.data(), tsub.data(), trank.data(), (long)tk.size(), nprevc, phi, cat, tr);
-        if(tr.status != 0) {printf("SUBCLUSTER: inconsistent previous catalogue %s\n", fname); endrun(1212);}
+        if(tr.status != 0) {printf("SUBCLUSTER: inconsistent previous table\n"); endrun(1212);}
     }
 
     /* catalogue */
@@ -147,6 +156,7 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
     long long nstars = 0, nhoststars = 0; for(const sc_host &H : hosts) {nhoststars += (long long)H.stars.size();}
     for(long c = 0; c < cat.ncluster(); c++) {nstars += cat.nstar[c];}
     long ndiffuse = 0; for(long c = 0; c < cat.ncluster(); c++) {if(hosts[cat.host[c]].sub < 0) {ndiffuse++;}}
+    if(nfailed_hosts > 0) {printf("SUBCLUSTER: WARNING: %ld hosts could not be searched\n", nfailed_hosts);}
     printf("SUBCLUSTER: %s: %ld clusters with %lld of %lld stars in %lld hosts searched (%lld below the host threshold), %ld in group-diffuse hosts; candidates %ld, dissolved %ld, invalid %ld, multiples %ld\n",
            fname, cat.ncluster(), nstars, nhoststars, (long long)cat.nhost_searched, (long long)cat.nhost_skipped, ndiffuse, cat.ncandidate, cat.ndissolved, cat.ninvalid, (long)cat.mult_a.size());
     printf("SUBCLUSTER: previous catalogue %d with %lld clusters: %ld stars matched, %ld clusters tried again, %ld recovered, %ld without descendant; %g s on task 0\n",
