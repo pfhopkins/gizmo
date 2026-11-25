@@ -969,6 +969,8 @@ INCL    += 	declarations/allvars.h \
 			structure/hbt/hbt_kernel_gizmo.h \
 			structure/hbt/hbt_history_core.h \
 			structure/hbt/hbt_tree_potential.h \
+			structure/subcluster/subcluster_core.h \
+			structure/subcluster/subcluster_search.h \
 			structure/subfind/subfind.h \
 			cooling/cooling.h \
 			Makefile

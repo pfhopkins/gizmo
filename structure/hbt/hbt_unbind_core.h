@@ -107,10 +107,12 @@ struct hbt_direct_potential
    pot, energy, work: indexed by particle (as the arrays in q); removed: room for num entries.
    On return pot and energy hold, for the bound members, the potential and binding energy of the last frame.
    With status 2 the set is returned as it stood and must be discarded.
-   Provider: sum(tgt, ntgt, src, nsrc, out) sets out[tgt[i]] = sum over src (self excluded) of mass * phi. */
+   Provider: sum(tgt, ntgt, src, nsrc, out) sets out[tgt[i]] = sum over src (self excluded) of mass * phi.
+   pot_ext (may be NULL): per particle, a constant external term added to the provider's sum (same units: sum of
+   mass * phi), e.g. the potential of matter that is not part of the set (SUBCLUSTER: gas). */
 template <typename Provider>
-static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles &q, const Provider &prov, long *d, long num,
-                              double *pot, double *energy, long *removed, double *work, hbt_unbind_info *info)
+static inline long hbt_unbind_ext(const hbt_unbind_params &par, const hbt_particles &q, const Provider &prov, const double *pot_ext, long *d, long num,
+                                  double *pot, double *energy, long *removed, double *work, hbt_unbind_info *info)
 {
     info->status = 0; info->iterations = 0; info->last_removed = 0;
     if(num <= 0) {return 0;}
@@ -122,7 +124,7 @@ static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles 
         if(recompute_all)
         {
             prov.sum(d, num, d, num, work);
-            for(long i = 0; i < num; i++) {pot[d[i]] = potfac * work[d[i]];}
+            for(long i = 0; i < num; i++) {pot[d[i]] = potfac * (work[d[i]] + (pot_ext ? pot_ext[d[i]] : 0.));}
         }
         else
         {
@@ -173,6 +175,14 @@ static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles 
     }
     while(totremoved > 0 && num >= par.min_len);
     return num;
+}
+
+/* the same without an external term */
+template <typename Provider>
+static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles &q, const Provider &prov, long *d, long num,
+                              double *pot, double *energy, long *removed, double *work, hbt_unbind_info *info)
+{
+    return hbt_unbind_ext(par, q, prov, (const double *)0, d, num, pot, energy, removed, work, info);
 }
 
 /* rank order: most bound first, ties by index */
