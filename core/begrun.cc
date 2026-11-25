@@ -222,6 +222,10 @@ void begrun(void)
     
   All.TimeLastRestartFile = CPUThisRun;
 
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+  open_sn_details_log();
+#endif
+
   if(RestartFlag == 0 || RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4 || RestartFlag == 5 || RestartFlag == 6)
     {
       init();			/* ... read in initial model */
@@ -631,6 +635,33 @@ void set_units(void)
 
 
 
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+/* SN_details.txt is appended to, and closed again, by whichever task holds a star that explodes; that can happen as early
+   as init() (a star in the initial conditions already past its lifetime). So task 0 creates it, with its header on a fresh
+   start, before init() runs; created later, in open_outputfiles, it truncated the lines init() had written. */
+void open_sn_details_log(void)
+{
+  if(ThisTask == 0)
+  {
+    char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE], prefix_char[100] = "###";
+    mkdir(All.OutputDir, 02755);
+    snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "SN_details.txt");
+    FILE *FdSinkSNDetails = fopen(buf, (RestartFlag == 0) ? "w" : "a");
+    if(!FdSinkSNDetails) {printf("error in opening file '%s'\n", buf); endrun(1);}
+    if(RestartFlag == 0) {
+      fprintf(FdSinkSNDetails,"%s Sink Supernova/Explosion log-file [SINK_PARTICLES]. See User Guide for details. Columns represent: \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (1) Simulation time [code units] \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (2) Sink ID to explode/implode \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (3) Sink mass [code units] \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (4,5,6) Sink x,y,z position [code units] \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (7,8,9) Sink x,y,z velocity [code units] \n",prefix_char);
+    }
+    fclose(FdSinkSNDetails);
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+}
+#endif
+
 /*!  This function opens various log-files that report on the status and performance of the simulation.
         On restart from restart-files, (start-option 1), the code will append to these files. */
 void open_outputfiles(void)
@@ -794,21 +825,6 @@ void open_outputfiles(void)
 #if defined(RT_CHEM_PHOTOION) && defined(OUTPUT_ADDITIONAL_RUNINFO)
   snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "rt_photoion_chem.txt");
   if(!(FdPhotoIonChemStats = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1);}
-#endif
-
-#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-  FILE *FdSinkSNDetails;
-  snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "SN_details.txt");
-  if(!(FdSinkSNDetails = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1);}
-  else if(RestartFlag == 0) {
-      fprintf(FdSinkSNDetails,"%s Sink Supernova/Explosion log-file [SINK_PARTICLES]. See User Guide for details. Columns represent: \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (1) Simulation time [code units] \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (2) Sink ID to explode/implode \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (3) Sink mass [code units] \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (4,5,6) Sink x,y,z position [code units] \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (7,8,9) Sink x,y,z velocity [code units] \n",prefix_char);
-  }
-  fclose(FdSinkSNDetails); /* this is special and we close it because we'll risk collisions re-opening it from each task when needed, since it's rare enough we don't need separate files for each */
 #endif
 
 #ifdef SINK_PARTICLES

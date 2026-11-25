@@ -950,6 +950,9 @@ size_t my_fwrite(void *ptr, size_t size, size_t nmemb, FILE * stream);
 size_t my_fread(void *ptr, size_t size, size_t nmemb, FILE * stream);
 void mpi_printf(const char *fmt, ...);
 void open_outputfiles(void);
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+void open_sn_details_log(void);
+#endif
 void write_outputfiles_header(void);
 void peano_hilbert_order(void);
 double pot_integrand(double xx);
