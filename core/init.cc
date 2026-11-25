@@ -542,7 +542,11 @@ void init(void)
 #endif
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION // properly initialize luminosity
                 if(P[i].ProtoStellarRadius_inSolar <= 0) {P[i].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(P[i].Sink_Mass);} /* initialize protostellar radius if not set */
+#ifdef INPUT_READ_SINKPROPS
+                singlestar_subgrid_protostellar_evolution_update_track(i,0,0,0); /* stage and stage clock as read from the file: any promotion waits for the first step */
+#else
                 singlestar_subgrid_protostellar_evolution_update_track(i,0,0);
+#endif
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
 #ifdef INPUT_READ_SINKPROPS
                 if(!(P[i].ZAMS_Mass > 0)) /* keep a value read from the initial conditions */

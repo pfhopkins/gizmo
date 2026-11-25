@@ -729,7 +729,7 @@ void star_direct_gravity_free_table(void);
 double single_star_feedback_velocity_fortimestep(int n);
 #endif
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt);
+void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt, int allow_stage_change = 1);
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
 double ps_polytropic_index(int stage, double mdot, double mass);
 double ps_rhoc(double m, double n_ad, double r);

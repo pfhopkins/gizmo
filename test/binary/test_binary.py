@@ -51,6 +51,7 @@ from matplotlib import pyplot as plt
 from gizmo.units import G_CODE, AU_PER_PC
 from gizmo.test import (
     build_and_run_test,
+    build_gizmo_for_test,
     clean_test_outputs,
     variant_output_dir,
     run_test,
@@ -416,3 +417,45 @@ def test_binary(num_mpi_ranks, num_omp_threads, extra_config_flags, request):
         f"secular momentum leak: COM drift grows as t^{p_drift:.2f} (>= {SECULAR_EXPONENT}), envelope "
         f"{drift_env:.3e}; energy error grows as t^{p_energy:+.2f}. Two particles, Newtonian at "
         f"{sep.min()/1e-7:.0f}x the softening, with no external force: the pair's momentum must be conserved.")
+
+
+# --- initial-condition stars keep their protostellar stage at start-up --------------------------
+# With protostellar evolution and INPUT_READ_SINKPROPS, a star's stage and the time it entered that stage come from
+# the file. Start-up must not promote it: a promotion resets the stage clock to the start time, and a sink whose clock
+# reads "now" is treated as newborn (plain kick-drift-kick for its first steps instead of Hermite). Both stars here
+# qualify for a promotion on their first step (a 1 Msun stage-0 star; a stage-1 star whose clock is old enough).
+IC_STAGES = (0, 1)
+IC_STAGE_CLOCK = -1.0
+
+
+def test_binary_ic_stage_kept_at_startup():
+    """snapshot_000 carries the stage and stage clock the initial conditions gave each star."""
+    import shutil
+    _ensure_ic()
+    ic = f"{TEST_DIR}/{TEST_NAME}_stage_ics.hdf5"
+    shutil.copy(IC_FILE, ic)
+    with h5py.File(ic, "a") as f:
+        g = f["PartType5"]
+        for name, val, dt in (("ProtoStellarStage", IC_STAGES, np.int32), ("StellarFormationTime", (IC_STAGE_CLOCK,) * 2, np.float64),
+                              ("ProtoStellarAge", (IC_STAGE_CLOCK,) * 2, np.float64)):
+            if name in g:
+                del g[name]
+            g.create_dataset(name, data=np.array(val, dtype=dt))
+    build_gizmo_for_test(TEST_NAME, extra_config_flags=("SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION=2",))
+    out = "output_ic_stage"
+    cwd = getcwd()
+    chdir(TEST_DIR)
+    try:
+        if path.isdir(out):
+            shutil.rmtree(out)
+        run_test(TEST_NAME, 1, param_overrides={"InitCondFile": f"{TEST_NAME}_stage_ics", "OutputDir": out,
+                                                "TimeMax": 0.25 * P_ORB, "TimeBetSnapshot": 0.125 * P_ORB})
+    finally:
+        chdir(cwd)
+    with h5py.File(f"{TEST_DIR}/{out}/snapshot_000.hdf5", "r") as f:
+        g = f["PartType5"]
+        o = np.argsort(g["ParticleIDs"][:])
+        stage, clock = g["ProtoStellarStage"][:][o], g["StellarFormationTime"][:][o]
+    print(f"  snapshot_000: stages {list(stage)} (IC {list(IC_STAGES)}), stage clocks {list(clock)} (IC {IC_STAGE_CLOCK})")
+    assert list(stage) == list(IC_STAGES), f"start-up changed the stages read from the IC: {list(stage)}"
+    assert np.all(clock == IC_STAGE_CLOCK), f"start-up reset the stage clocks read from the IC to {list(clock)}"
