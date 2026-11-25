@@ -223,6 +223,75 @@ int main()
         check("T-D2b random catalogues: differences from brute force (6 arrays, 3 trials)", tot == 0, tot, 0);
         check("T-D2b the trials contain links and subhaloes without descendant", nlinks > 2000 && nnone >= 30, nnone, 30);
     }
+    { /* T-D4: ties decided by shared mass, fallback through all shared members (hbt_descendant_links_ext) */
+        std::vector<ll> ps, pr, cs, cr; std::vector<double> ms;
+        auto row = [&](ll a, ll b, ll c, ll d, double m) {ps.push_back(a); pr.push_back(b); cs.push_back(c); cr.push_back(d); ms.push_back(m);};
+        /* prev 0: two members of rank 0 (ranks within type) go to curr 1 and curr 3, an untracked heavy member to curr 3 */
+        row(0, 0, 1, 40, 1.); row(0, 0, 3, 41, 1.); row(0, 40, 3, 42, 10.);
+        /* curr 5: its two rank-0 members come from prev 2 and prev 4, an untracked heavy one from prev 4 */
+        row(2, 50, 5, 0, 1.); row(4, 51, 5, 0, 1.); row(4, 52, 5, 30, 7.);
+        /* prev 6: equal scores and equal shared mass in curr 8 and curr 7: lower number */
+        row(6, 0, 8, 60, 1.); row(6, 0, 7, 61, 1.);
+        /* prev 9: only untracked members survive, all in curr 10 (where they are the leading members) */
+        row(9, 20, 10, 0, 1.); row(9, 21, 10, 1, 1.); row(9, 22, 10, 2, 1.);
+        /* prev 12: untracked survivors in two objects: rank 30 in curr 13, ranks 31 and 32 in curr 14 */
+        row(12, 30, 13, 70, 1.); row(12, 31, 14, 71, 1.); row(12, 32, 14, 72, 1.);
+        const ll NP = 13, NC = 15; const long n = (long)ps.size();   /* prev 11 has no rows */
+        auto links = [&](const hbt_history_params &hp, const std::vector<long> &order, std::vector<ll> &desc, std::vector<ll> &prog, std::vector<char> &df, std::vector<char> &pf, bool with_mass, bool with_all)
+        {
+            std::vector<ll> a(n), b(n), c(n), d(n); std::vector<double> m(n);
+            for(long i = 0; i < n; i++) {a[i] = ps[order[i]]; b[i] = pr[order[i]]; c[i] = cs[order[i]]; d[i] = cr[order[i]]; m[i] = ms[order[i]];}
+            desc.assign(NP, -7); prog.assign(NC, -7); df.assign(NP, 9); pf.assign(NC, 9);
+            std::vector<ll> fd(NP), np_(NP), fp(NC), nd(NC); std::vector<long> work(n);
+            return hbt_descendant_links_ext(hp, a.data(), b.data(), c.data(), d.data(), (const ll *)0, with_mass ? m.data() : (const double *)0, with_all ? b.data() : (const ll *)0, with_all ? d.data() : (const ll *)0,
+                                            n, NP, NC, desc.data(), fd.data(), np_.data(), prog.data(), fp.data(), nd.data(), df.data(), pf.data(), work.data());
+        };
+        std::vector<long> id(n); for(long i = 0; i < n; i++) {id[i] = i;}
+        std::vector<ll> desc, prog, d2, p2; std::vector<char> df, pf, df2, pf2;
+        check("default: fallback on", par.fallback == 1, par.fallback, 1);
+        check("T-D4 links computed", links(par, id, desc, prog, df, pf, true, true) == 0, 0, 0);
+        check("T-D4a equal scores: the object sharing more mass is the descendant (curr 3, not the lower number 1)", desc[0] == 3, desc[0], 3);
+        check("T-D4a equal scores: the object sharing more mass is the progenitor (prev 4, not 2)", prog[5] == 4, prog[5], 4);
+        check("T-D4a equal scores and equal mass: lower number (curr 7)", desc[6] == 7, desc[6], 7);
+        links(par, id, d2, p2, df2, pf2, false, true);
+        check("T-D4a control: without masses the lower number wins (curr 1, prev 2)", d2[0] == 1 && p2[5] == 2, d2[0], 1);
+        check("T-D4c no tracked survivor: linked through all shared members and flagged (prev 9 -> curr 10)", desc[9] == 10 && df[9] == 1, desc[9], 10);
+        check("T-D4c ... curr 10 has prev 9 as progenitor by its own tracked members, not flagged", prog[10] == 9 && pf[10] == 0, prog[10], 9);
+        check("T-D4c fallback weighs the ranks: prev 12 -> curr 14 (ranks 31 + 32 beat rank 30)", desc[12] == 14 && df[12] == 1, desc[12], 14);
+        check("T-D4c no shared member: no link, no flag (prev 11)", desc[11] == HBT_NONE && df[11] == 0, desc[11], -1);
+        check("T-D4c links by tracked members are not flagged (prev 0, prev 6)", df[0] == 0 && df[6] == 0 && pf[5] == 0, df[0], 0);
+        hbt_history_params nofb = par; nofb.fallback = 0;
+        links(nofb, id, d2, p2, df2, pf2, true, true);
+        check("T-D4c control: fallback off: prev 9 and prev 12 have no descendant; other links unchanged", d2[9] == HBT_NONE && d2[12] == HBT_NONE && df2[9] == 0 && d2[0] == desc[0] && d2[6] == desc[6] && p2 == prog, d2[9], -1);
+        links(par, id, d2, p2, df2, pf2, true, false);
+        check("T-D4c without the all-member ranks no fallback is possible", d2[9] == HBT_NONE && d2[12] == HBT_NONE, d2[9], -1);
+        /* T-D4b: permuted rows */
+        bool same = true;
+        for(int trial = 0; trial < 20; trial++)
+        {
+            std::vector<long> perm = id; for(long i = n - 1; i > 0; i--) {std::swap(perm[i], perm[rng_next() % (uint64_t)(i + 1)]);}
+            links(par, perm, d2, p2, df2, pf2, true, true);
+            if(d2 != desc || p2 != prog || df2 != df || pf2 != pf) {same = false;}
+        }
+        check("T-D4b permuted rows (20 orders): identical links and flags", same, same, 1);
+        /* T-D4d: on random catalogues the extended call leaves every link of the plain call unchanged and only adds fallback links */
+        long changed = 0, added = 0, flagged_wrong = 0;
+        for(int trial = 0; trial < 3; trial++)
+        {
+            const ll RP = 1000, RC = 1000; const long m = 60000;
+            std::vector<ll> a(m), b(m), c(m), d(m);
+            for(long i = 0; i < m; i++) {a[i] = (ll)(rng_next() % RP); b[i] = (ll)(rng_next() % 60); c[i] = (rng_next() % 3) ? (a[i] * 7 + (ll)(rng_next() % 3)) % RC : (ll)(rng_next() % RC); d[i] = (ll)(rng_next() % 60);}
+            for(ll q = 990; q < 1000; q++) {for(long i = 0; i < m; i++) {if(a[i] == q) {b[i] = 16 + b[i] % 40;}}}
+            g_car.clear();
+            Links plain = run_links(par, a, b, c, d, RP, RC);
+            std::vector<ll> de(RP), fd(RP), np_(RP), pg(RC), fp(RC), nd(RC); std::vector<char> f1(RP), f2(RC); std::vector<long> work(m);
+            hbt_descendant_links_ext(par, a.data(), b.data(), c.data(), d.data(), (const ll *)0, (const double *)0, b.data(), d.data(), m, RP, RC, de.data(), fd.data(), np_.data(), pg.data(), fp.data(), nd.data(), f1.data(), f2.data(), work.data());
+            for(ll q = 0; q < RP; q++) {if(plain.desc[q] != HBT_NONE) {if(de[q] != plain.desc[q]) {changed++;} if(f1[q]) {flagged_wrong++;}} else if(de[q] != HBT_NONE) {added++; if(!f1[q]) {flagged_wrong++;}}}
+            for(ll q = 0; q < RC; q++) {if(plain.prog[q] != HBT_NONE && pg[q] != plain.prog[q]) {changed++;}}
+        }
+        check("T-D4d random catalogues: links of the plain call changed by the extended call", changed == 0, changed, 0);
+        check("T-D4d ... fallback links added for the objects without tracked rows, all flagged", added >= 20 && flagged_wrong == 0, added, 20);
+    }
     printf("failures=%d\n", nfail);
     return nfail ? 1 : 0;
 }
