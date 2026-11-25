@@ -7,7 +7,7 @@
    and sends every group whole to one task (largest first, to the task with the least work so far); every task
    processes its groups with the kernels (hbt_group_core.h, hbt_unbind_core.h, hbt_tree_potential.h); task 0 collects
    the subhaloes and the member order and writes the file. One unbinding routine serves all group sizes; a group
-   above SUBFIND_HBT_LARGE_GROUP_FACTOR x members / tasks is counted as large (it sets the wall time: its potential
+   above SUBFIND_HBT_LARGE_GROUP_FACTOR x particles / tasks is counted as large (it sets the wall time: its potential
    is not yet computed across tasks). Task 0 holds all group members once (about 0.3 kB per member).
    History lives in the last catalogue on disk: the nearest earlier catalogue with subhaloes is the previous one;
    without one every group becomes one subhalo (seed). */
@@ -51,7 +51,7 @@ static void hbt_sf_gather(const void *local, long nitems, size_t itemsize, std::
         if(tot > INT_MAX) {bad = 1;} else {out.resize((size_t)(tot > 0 ? tot : 1) * itemsize);}
     }
     MPI_Bcast(&bad, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if(bad) {if(ThisTask == 0) {printf("SUBFIND_HBT: more than 2^31 items for task 0; needs the distributed version\n");} endrun(1192);}
+    if(bad) {if(ThisTask == 0) {printf("SUBFIND_HBT: more than 2^31 items (group members in total) for task 0\n");} endrun(1192);}
     MPI_Datatype item; MPI_Type_contiguous((int)itemsize, MPI_BYTE, &item); MPI_Type_commit(&item);
     MPI_Gatherv((void *)local, (int)nitems, item, ThisTask == 0 ? out.data() : NULL, cnt.data(), dsp.data(), item, 0, MPI_COMM_WORLD);
     MPI_Type_free(&item);
@@ -217,7 +217,8 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             psub[i] = tsub[idx]; psize[i] = sublen[tsub[idx]]; if(exact) {n_exact++;} else {n_lineage++;}
         }
         /* every group goes whole to one task: largest first, each to the task with the least work so far (work ~ n log n);
-           a group above SUBFIND_HBT_LARGE_GROUP_FACTOR x members / tasks is "large" (counted; it is unbound by the same routine) */
+           a group above SUBFIND_HBT_LARGE_GROUP_FACTOR x particles / tasks is "large" (GADGET-4's criterion, subfind.cc GroupSizeThresholdFactor;
+           counted here; it is unbound by the same routine) */
         target.assign((size_t)ngtot + 1, 0);
         std::vector<long long> order((size_t)ngtot);
         for(long long g = 0; g < ngtot; g++) {order[g] = g;}
@@ -226,7 +227,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         for(int t = 0; t < NTask; t++) {heap[t] = std::make_pair(0., t);}
         auto worse = [](const std::pair<double, int> &a, const std::pair<double, int> &b) {return (a.first != b.first) ? (a.first > b.first) : (a.second > b.second);};
         std::make_heap(heap.begin(), heap.end(), worse);
-        const double large = (SUBFIND_HBT_LARGE_GROUP_FACTOR) * (double)nm / NTask;
+        const double large = (SUBFIND_HBT_LARGE_GROUP_FACTOR) * (double)All.TotNumPart / NTask;
         for(long long j = 0; j < ngtot; j++)
         {
             const long long g = order[j]; const double len = (double)(gfirst[g + 1] - gfirst[g]);
@@ -315,8 +316,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
     }
     std::vector<subrow> subs; std::vector<long long> gfirstsub((size_t)ngtot + 1, -1), gnsub((size_t)ngtot + 1, 0);
     {
-        long long nsall = 0, nsloc = (long long)mysubs.size(); (void)nsloc;
-        nsall = (nbound > 0) ? (long long)(gsubs.size() / sizeof(subrow)) : 0;
+        const long long nsall = (nbound > 0) ? (long long)(gsubs.size() / sizeof(subrow)) : 0;
         const subrow *S = (const subrow *)gsubs.data();
         subs.assign(S, S + nsall);
         std::sort(subs.begin(), subs.end(), [](const subrow &a, const subrow &b) {return (a.group != b.group) ? (a.group < b.group) : (a.rank < b.rank);});
@@ -327,8 +327,8 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             subs[s].mbid = (unsigned long long)M[f + subs[s].p.mostbound].ID; subs[s].mbchild = (unsigned long long)M[f + subs[s].p.mostbound].Child;
         }
     }
-    printf("SUBFIND_HBT: %lld groups on %d tasks, %lld above %g members (factor %g x members / tasks); unbinding: longest task %g s, sum over tasks %g s; set-up on task 0 %g s\n",
-           ngtot, NTask, nlarge, (SUBFIND_HBT_LARGE_GROUP_FACTOR) * (double)nm / NTask, (double)(SUBFIND_HBT_LARGE_GROUP_FACTOR), tmaxall, tsumall, timediff(t0, t1));
+    printf("SUBFIND_HBT: %lld groups on %d tasks, %lld above %g members (factor %g x particles / tasks); unbinding: longest task %g s, sum over tasks %g s; set-up on task 0 %g s\n",
+           ngtot, NTask, nlarge, (SUBFIND_HBT_LARGE_GROUP_FACTOR) * (double)All.TotNumPart / NTask, (double)(SUBFIND_HBT_LARGE_GROUP_FACTOR), tmaxall, tsumall, timediff(t0, t1));
 
 
     /* per-type lists in output order, offsets of groups and subhaloes into them */
