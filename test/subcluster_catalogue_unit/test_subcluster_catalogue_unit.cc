@@ -147,6 +147,15 @@ int main(int argc, char **argv)
             check("T-F3 candidate counts not changed by the recovery attempt", on.cat.ncandidate == off.cat.ncandidate && on.cat.ndissolved == off.cat.ndissolved, on.cat.ndissolved, off.cat.ndissolved);
         }
     }
+    { /* T-F3b (review): the same fly-by, but B's most bound star has been captured by A: B then has a descendant by score (A), yet 99 of its stars are free */
+        Set s = base; {const double dx[3] = {0.6, 0, 0}, dv[3] = {0, 30, 0}; shift(s, 300, 100, dx, dv);}
+        const long pb = r1.cat.member[r1.cat.member_offset[1]];
+        for(int k = 0; k < 3; k++) {s.pos[3 * pb + k] = 0.01 * (k + 1); s.vel[3 * pb + k] = 0;}
+        Run off = run(s, &r1.cat, 0), on = run(s, &r1.cat, 1);
+        check("T-F3b without tracking: B's descendant by score is A's cluster", off.cat.ncluster() == 1 && off.tr.desc[1] == 0 && count_in(off.cat, 0, pb, pb + 1) == 1, off.tr.desc[1], 0);
+        check("T-F3b with tracking: B recovered although it had a descendant (free stars outnumber those in the descendant)",
+              on.cat.ncluster() == 2 && on.tr.nrecovered == 1 && count_in(on.cat, 1, 300, 400) >= 89 && on.tr.tracked[1] == 1 && on.tr.prev_nr[1] == 1 && on.tr.desc[1] == 1, on.cat.ncluster(), 2);
+    }
     { /* T-F4: merger. B at rest inside A */
         Set s = base; {const double dx[3] = {0.2, 0, 0}; shift(s, 300, 100, dx, zero);}
         Run on = run(s, &r1.cat, 1);
@@ -156,7 +165,8 @@ int main(int argc, char **argv)
     { /* T-F5: B dissolved: its stars spread over 10 pc at 30 km/s */
         Set s = base;
         for(long p = 300; p < 400; p++) {double x[3], v[3]; random_direction(10 * cbrt(rnd()), x); random_direction(30, v); for(int k = 0; k < 3; k++) {s.pos[3 * p + k] = 20 * (k == 0) + x[k]; s.vel[3 * p + k] = v[k];}}
-        Run on = run(s, &r1.cat, 1);
+        Run on = run(s, &r1.cat, 1), off = run(s, &r1.cat, 0);
+        check("T-F5 the failed attempt does not change the candidate counts", on.cat.ndissolved == off.cat.ndissolved && on.cat.ncandidate == off.cat.ncandidate && on.cat.ninvalid == off.cat.ninvalid, on.cat.ndissolved, off.cat.ndissolved);
         check("T-F5 dissolved cluster: tried, not recovered, no descendant; A unaffected", on.cat.ncluster() == 1 && on.tr.ntried == 1 && on.tr.nrecovered == 0 && on.tr.desc[1] == HBT_NONE && on.tr.desc[0] == 0 && on.tr.prev_nr[0] == 0, on.tr.ntried, 1);
         check("T-F5 matched stars: every member of the two previous clusters", on.tr.nmatched == r1.cat.nstar[0] + r1.cat.nstar[1], on.tr.nmatched, r1.cat.nstar[0] + r1.cat.nstar[1]);
     }
