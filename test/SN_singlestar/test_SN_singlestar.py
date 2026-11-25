@@ -112,6 +112,23 @@ def plot_density_slice(coords, rho, box_center, output_dir=".", suffix=""):
     plt.close(fig)
 
 
+def _first_star_step_time(extra_config_flags):
+    """End of the star's first step: the first sync point after t = 0 at which a non-cell particle (the star is the only
+    one in this IC) is active, read from the run's log. None if the log is not found."""
+    for log in (Path(variant_output_dir(TEST_NAME, extra_config_flags)) / f"test_{TEST_NAME}.out", TEST_DIR / f"test_{TEST_NAME}.out"):
+        if log.is_file():
+            break
+    else:
+        return None
+    t = None
+    for line in open(log, errors="replace"):
+        if line.startswith("Sync-Point"):
+            t = float(line.split("Time:")[1].split(",")[0])
+        elif line.startswith("Total active:") and t is not None and t > 0 and int(line.split()[2]) > 0:
+            return t
+    return None
+
+
 @pytest.mark.parametrize(
     "num_mpi_ranks,num_omp_threads",
     [(default_mpi_ranks(), default_omp_threads())],
@@ -132,15 +149,21 @@ def test_SN_singlestar(num_mpi_ranks, num_omp_threads, extra_config_flags):
     final_snap = get_final_snapshot(TEST_NAME, extra_config_flags)
     assert_final_time(final_snap, TEST_NAME)
 
-    # The star is past its lifetime in the ICs, so it explodes during initialisation; that explosion is logged too
+    # The star is past its lifetime in the ICs, so it explodes at once: during initialisation (t = 0) where start-up
+    # updates the stellar stage, or at the star's first step where the stage read from the ICs is kept until then
+    # (INPUT_READ_SINKPROPS). Either way exactly one SN_details line records it; a line written during initialisation
+    # was lost when the file was created after it.
     with h5py.File(TEST_DIR / f"{TEST_NAME}_ics.hdf5", "r") as F:
         star_id, star_mass = int(F["PartType5/ParticleIDs"][0]), float(F["PartType5/Masses"][0])
     sn_details = Path(variant_output_dir(TEST_NAME, extra_config_flags)) / "SN_details.txt"
     sn_lines = [l.split() for l in open(sn_details) if l.strip() and not l.startswith("#")]
     assert len(sn_lines) == 1, f"{sn_details} should hold one line, for the one supernova; it has {len(sn_lines)}"
     t_sn, id_sn, m_sn = float(sn_lines[0][0]), int(sn_lines[0][1]), float(sn_lines[0][2])
-    assert (t_sn == 0.0) and (id_sn == star_id) and (abs(m_sn / star_mass - 1) < 1e-6), (
-        f"SN_details line (t={t_sn}, ID={id_sn}, mass={m_sn}) is not the star's explosion at t=0 (ID={star_id}, mass={star_mass})")
+    t_first = _first_star_step_time(extra_config_flags)
+    at_start = (t_sn == 0.0) or (t_first is not None and abs(t_sn - t_first) <= 1e-12 * t_first)
+    assert at_start and (id_sn == star_id) and (abs(m_sn / star_mass - 1) < 1e-6), (
+        f"SN_details line (t={t_sn}, ID={id_sn}, mass={m_sn}) is not the star's explosion at t = 0 or at its first step "
+        f"(t = {t_first}) (ID={star_id}, mass={star_mass})")
 
     suffix = ""
     if extra_config_flags:
