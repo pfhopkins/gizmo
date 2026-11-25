@@ -20,15 +20,19 @@ static uint64_t rng_next() {rng_state ^= rng_state << 13; rng_state ^= rng_state
 
 typedef long long ll;
 struct Links {std::vector<ll> desc, first_desc, next_prog, prog, first_prog, next_desc;};
+static std::vector<ll> g_car;   /* carriers per row (used when its size equals the number of rows) */
+static int g_status = 0;        /* return value of the last hbt_descendant_links call */
 
 static Links run_links(const hbt_history_params &par, const std::vector<ll> &ps, const std::vector<ll> &pr, const std::vector<ll> &cs, const std::vector<ll> &cr, ll nprev, ll ncurr)
 {
     Links L; L.desc.resize(nprev); L.first_desc.resize(nprev); L.next_prog.resize(nprev); L.prog.resize(ncurr); L.first_prog.resize(ncurr); L.next_desc.resize(ncurr);
     std::vector<long> work(ps.size());
-    hbt_descendant_links(par, ps.data(), pr.data(), cs.data(), cr.data(), (long)ps.size(), nprev, ncurr, L.desc.data(), L.first_desc.data(), L.next_prog.data(),
-                         L.prog.data(), L.first_prog.data(), L.next_desc.data(), work.data());
+    g_status = hbt_descendant_links(par, ps.data(), pr.data(), cs.data(), cr.data(), g_car.size() == ps.size() ? g_car.data() : (const ll *)0, (long)ps.size(), nprev, ncurr,
+                                    L.desc.data(), L.first_desc.data(), L.next_prog.data(), L.prog.data(), L.first_prog.data(), L.next_desc.data(), work.data());
     return L;
 }
+
+static int g_share = 1;         /* the reference divides descendant weights by the carriers */
 
 /* independent reference: dense score matrices, rows added in increasing rank per pair, chains by scanning */
 static Links brute_links(int ntrack, double expo, const std::vector<ll> &ps, const std::vector<ll> &pr, const std::vector<ll> &cs, const std::vector<ll> &cr, ll nprev, ll ncurr)
@@ -37,7 +41,7 @@ static Links brute_links(int ntrack, double expo, const std::vector<ll> &ps, con
     for(ll rank = 0; rank < ntrack; rank++)
         for(size_t i = 0; i < ps.size(); i++)
         {
-            if(pr[i] == rank) {D[ps[i] * ncurr + cs[i]] += 1. / (1. + pow((double)rank, expo));}
+            if(pr[i] == rank) {D[ps[i] * ncurr + cs[i]] += 1. / (1. + pow((double)rank, expo)) / ((g_share && g_car.size() == ps.size()) ? (double)g_car[i] : 1.);}
             if(cr[i] == rank) {P[ps[i] * ncurr + cs[i]] += 1. / (1. + pow((double)rank, expo));}
         }
     Links L; L.desc.assign(nprev, -1); L.first_desc.assign(nprev, -1); L.next_prog.assign(nprev, -1); L.prog.assign(ncurr, -1); L.first_prog.assign(ncurr, -1); L.next_desc.assign(ncurr, -1);
@@ -72,6 +76,7 @@ int main()
     check("defaults are GADGET-4's: 16 tracked particles", par.ntrack == 16, par.ntrack, 16);
     check("defaults: weight exponent 0.5", par.exponent == 0.5, par.exponent, 0.5);
     check("defaults: lineage rule on", par.lineage == 1, par.lineage, 1);
+    check("defaults: weight shared among carriers", par.share_weight == 1, par.share_weight, 1);
     check("weight of rank 0, 1, 4", hbt_track_weight(0, par) == 1. && hbt_track_weight(1, par) == 0.5 && fabs(hbt_track_weight(4, par) - 1. / 3.) < 1e-15, hbt_track_weight(4, par), 1. / 3.);
     check("weight of rank 15 is positive, of rank 16 zero", hbt_track_weight(15, par) > 0 && hbt_track_weight(16, par) == 0, hbt_track_weight(16, par), 0);
 
@@ -111,8 +116,10 @@ int main()
         for(int lineage = 1; lineage >= 0; lineage--)
         {
             hbt_history_params pl = par; pl.lineage = lineage;
-            const long n = (long)ck.size(); std::vector<ll> osub(n), orank(n); long nexact = 0, nline = 0;
-            hbt_history_match(pl, tk.data(), tsub.data(), trank.data(), NPREV, ck.data(), n, osub.data(), orank.data(), &nexact, &nline);
+            const long n = (long)ck.size(); std::vector<ll> osub(n), orank(n); std::vector<long> oidx(n); long nexact = 0, nline = 0;
+            hbt_history_match(pl, tk.data(), tsub.data(), trank.data(), NPREV, ck.data(), n, osub.data(), orank.data(), oidx.data(), &nexact, &nline);
+            long badidx = 0; for(long i = 0; i < n; i++) {if((osub[i] == HBT_NONE) != (oidx[i] < 0) || (oidx[i] >= 0 && tsub[oidx[i]] != osub[i])) {badidx++;}}
+            check("T-D1 table entries returned consistently", badidx == 0, badidx, 0);
             long want_exact = 0, want_line = 0, bad = 0, nchild = 0, nnew_resolved = 0;
             for(long i = 0; i < n; i++)
             {
@@ -134,6 +141,20 @@ int main()
         check("T-D1 control: a duplicated key is reported", hbt_history_build(tk.data(), tsub.data(), trank.data(), NPREV, work.data()) == 1, 1, 1);
     }
 
+    { /* T-D1b: relatives in the table. Q = (5, 0) is a member; its child P = (5, 1) existed without an object; P's child is (5, 3) */
+        hbt_key_t tk[3] = {hbt_key_make(5, 1), hbt_key_make(5, 0), hbt_key_make(9, 0)}; ll tsub[3] = {HBT_NONE, 3, 4}, trank[3] = {HBT_NONE, 2, 0}; long work[3];
+        hbt_history_build(tk, tsub, trank, 3, work);
+        hbt_key_t q[3] = {hbt_key_make(5, 3), hbt_key_make(5, 1), hbt_key_make(5, 0)}; ll osub[3], orank[3]; long oidx[3], ne, nl;
+        hbt_history_match(par, tk, tsub, trank, 3, q, 3, osub, orank, oidx, &ne, &nl);
+        check("T-D1b child of a parent that existed without an object: no object (not the grandparent's)", osub[0] == HBT_NONE && oidx[0] < 0, osub[0], -1);
+        check("T-D1b the parent itself: no object; the grandparent: its own", osub[1] == HBT_NONE && osub[2] == 3 && orank[2] == 2, osub[2], 3);
+        check("T-D1b counts: 1 exact, 0 by lineage", ne == 1 && nl == 0, ne, 1);
+        /* control, the caveat of a members-only table: without P's entry the child goes to the grandparent */
+        hbt_key_t tk2[2] = {hbt_key_make(5, 0), hbt_key_make(9, 0)}; ll tsub2[2] = {3, 4}, trank2[2] = {2, 0};
+        hbt_history_match(par, tk2, tsub2, trank2, 2, q, 1, osub, orank, oidx, &ne, &nl);
+        check("T-D1b control: members-only table hands the child to the grandparent", osub[0] == 3 && nl == 1, osub[0], 3);
+    }
+
     { /* T-D2a: hand-built cases. Rows: prev subhalo, prev rank, curr subhalo, curr rank */
         std::vector<ll> ps, pr, cs, cr;
         auto row = [&](ll a, ll b, ll c, ll d) {ps.push_back(a); pr.push_back(b); cs.push_back(c); cr.push_back(d);};
@@ -144,18 +165,31 @@ int main()
         row(1, 0, 2, 30); for(ll r = 1; r < 16; r++) {row(1, r, 3, 30 + r);}
         /* prev 2: only ranks >= 16 shared with curr 4; curr 4 holds them at ranks 0.. (so prev 2 is its progenitor) */
         for(ll r = 16; r < 30; r++) {row(2, r, 4, r - 16);}
-        /* prev 3: rank 0 to curr 6; two carriers of rank 1 (split child) to curr 5: equal scores 1.0, lower number wins */
-        row(3, 0, 6, 40); row(3, 1, 5, 40); row(3, 1, 5, 41);
+        /* prev 3: two members of rank 0 (ranks within type), one to curr 6 and one to curr 5: equal scores, lower number wins */
+        row(3, 0, 6, 40); row(3, 0, 5, 40);
         /* prev 4, 5, 6 all into curr 7 (ranks 0); curr 7 ranks 0, 1, 2 from prev 6, 5, 4 */
         row(4, 0, 7, 2); row(5, 0, 7, 1); row(6, 0, 7, 0);
-        const ll NP = 8, NC = 8;   /* prev 7 has no rows */
+        /* prev 7: untracked members lead curr 8 and curr 9: two descendants by progenitor, no descendant of its own */
+        row(7, 20, 8, 0); row(7, 21, 9, 0);
+        /* prev 8: the rank-2 member has two carriers in curr 10 (parent and split child), the rank-1 member is in curr 11 */
+        row(8, 2, 10, 50); row(8, 2, 10, 51); row(8, 1, 11, 50);
+        const ll NP = 10, NC = 12;   /* prev 9 has no rows */
+        g_car.assign(ps.size(), 1); g_car[ps.size() - 3] = 2; g_car[ps.size() - 2] = 2;
         Links L = run_links(par, ps, pr, cs, cr, NP, NC);
+        check("T-D2a links computed (status 0)", g_status == 0, g_status, 0);
+        check("T-D2a two descendants of prev 7: first curr 8, next curr 9, end; prev 7 itself has no descendant",
+              L.first_desc[7] == 8 && L.next_desc[8] == 9 && L.next_desc[9] == HBT_NONE && L.prog[8] == 7 && L.prog[9] == 7 && L.desc[7] == HBT_NONE, L.first_desc[7], 8);
+        check("T-D2a shared weight (default): two carriers of rank 2 count 0.41, rank 1 counts 0.5: descendant of prev 8 is curr 11", L.desc[8] == 11, L.desc[8], 11);
+        { hbt_history_params pn = par; pn.share_weight = 0; g_share = 0; Links N = run_links(pn, ps, pr, cs, cr, NP, NC);
+          check("T-D2c full weight per carrier (share_weight 0): descendant of prev 8 flips to curr 10", N.desc[8] == 10, N.desc[8], 10);
+          check("T-D2c share_weight 0 identical to the brute-force reference, differences", ndiff(N, brute_links(16, 0.5, ps, pr, cs, cr, NP, NC)) == 0, 0, 0); g_share = 1; }
+        { std::vector<ll> bad = cs; bad[0] = NC; run_links(par, ps, pr, bad, cr, NP, NC); check("T-D2a object number out of range: status -1", g_status == -1, g_status, -1); }
         check("T-D2a weight beats count: descendant of prev 0", L.desc[0] == 1, L.desc[0], 1);
         check("T-D2a descendant of prev 1 (15 lower-ranked beat rank 0)", L.desc[1] == 3, L.desc[1], 3);
         check("T-D2a only ranks >= 16 shared: no descendant", L.desc[2] == HBT_NONE, L.desc[2], -1);
         check("T-D2a ... but prev 2 is the progenitor of curr 4 (its particles lead curr 4)", L.prog[4] == 2 && L.first_desc[2] == 4, L.prog[4], 2);
         check("T-D2a equal scores: lower number (curr 5)", L.desc[3] == 5, L.desc[3], 5);
-        check("T-D2a no rows: no descendant, no chain", L.desc[7] == HBT_NONE && L.first_desc[7] == HBT_NONE && L.next_prog[7] == HBT_NONE, L.desc[7], -1);
+        check("T-D2a no rows: no descendant, no chain", L.desc[9] == HBT_NONE && L.first_desc[9] == HBT_NONE && L.next_prog[9] == HBT_NONE, L.desc[9], -1);
         check("T-D2a chain of progenitors of curr 7: first 4, then 5, then 6, end", L.first_prog[7] == 4 && L.next_prog[4] == 5 && L.next_prog[5] == 6 && L.next_prog[6] == HBT_NONE, L.first_prog[7], 4);
         check("T-D2a main progenitor of curr 7 is prev 6 (holds curr rank 0)", L.prog[7] == 6, L.prog[7], 6);
         check("T-D2a curr ranks >= 16 only: no progenitor (curr 0, 1, 3)", L.prog[0] == HBT_NONE && L.prog[1] == HBT_NONE && L.prog[3] == HBT_NONE, L.prog[0], -1);
@@ -181,6 +215,7 @@ int main()
                 cr[i] = (ll)(rng_next() % 60);
             }
             for(ll p = 990; p < 1000; p++) {for(long i = 0; i < n; i++) {if(ps[i] == p) {pr[i] = 16 + pr[i] % 40;}}}   /* some subhaloes without tracked rows */
+            g_car.resize(n); for(long i = 0; i < n; i++) {g_car[i] = 1 + (ll)(rng_next() % 3);}
             Links L = run_links(par, ps, pr, cs, cr, NP, NC), B = brute_links(16, 0.5, ps, pr, cs, cr, NP, NC);
             tot += ndiff(L, B);
             for(ll p = 0; p < NP; p++) {if(L.desc[p] >= 0) {nlinks++;} else {nnone++;}}
