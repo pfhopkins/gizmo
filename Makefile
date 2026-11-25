@@ -883,18 +883,6 @@ FOF_OBJS =	structure/fof.o \
 			structure/hbt/hbt_catalogue_mpi.o \
 			structure/hbt/hbt_subfind.o \
 			structure/subcluster/subcluster_gizmo.o \
-			structure/subfind/subfind.o \
-			structure/subfind/subfind_vars.o \
-			structure/subfind/subfind_collective.o \
-			structure/subfind/subfind_serial.o \
-			structure/subfind/subfind_so.o \
-			structure/subfind/subfind_cont.o \
-			structure/subfind/subfind_distribute.o \
-			structure/subfind/subfind_findlinkngb.o \
-			structure/subfind/subfind_nearesttwo.o \
-			structure/subfind/subfind_loctree.o \
-			structure/subfind/subfind_potential.o \
-			structure/subfind/subfind_density.o \
 			structure/twopoint.o \
 			structure/lineofsight.o
 
@@ -977,7 +965,6 @@ INCL    += 	declarations/allvars.h \
 			structure/subcluster/subcluster_track.h \
 			structure/subcluster/subcluster_io.h \
 			structure/subcluster/subcluster_gizmo.h \
-			structure/subfind/subfind.h \
 			cooling/cooling.h \
 			Makefile
 
