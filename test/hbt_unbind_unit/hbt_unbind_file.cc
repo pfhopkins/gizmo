@@ -28,18 +28,18 @@ int main(int argc, char **argv)
     {
         int64_t n;
         if(!rd(&n, 8, 1, fi) || n < 0) {fprintf(stderr, "short file at set %lld\n", (long long)s); return 2;}
-        std::vector<double> pos(3 * n), vel(3 * n), mass(n), h(n), u(n), pot(n), energy(n), work(n + 1);
+        std::vector<double> pos(3 * n), vel(3 * n), mass(n), h(n), u(n), pot(n), energy(n), work(n);
         if(!rd(pos.data(), 8, 3 * n, fi) || !rd(vel.data(), 8, 3 * n, fi) || !rd(mass.data(), 8, n, fi) || !rd(h.data(), 8, n, fi) || !rd(u.data(), 8, n, fi))
         {fprintf(stderr, "short file in set %lld\n", (long long)s); return 2;}
         hbt_particles q; q.pos = pos.data(); q.vel = vel.data(); q.mass = mass.data(); q.h = h.data(); q.utherm = u.data();
         hbt_direct_potential<hbt_gizmo_pair_potential> prov; prov.q = q; prov.box = par.box;
-        std::vector<long> d(n), removed(n + 1);
+        std::vector<long> d(n), removed(n);
         for(int64_t i = 0; i < n; i++) {d[i] = (long)i;}
-        int status = 0;
-        int64_t nb = hbt_unbind(par, q, prov, d.data(), (long)n, pot.data(), energy.data(), removed.data(), work.data(), &status);
+        hbt_unbind_info info;
+        int64_t nb = hbt_unbind(par, q, prov, d.data(), (long)n, pot.data(), energy.data(), removed.data(), work.data(), &info);
         std::vector<int8_t> bound(n, 0);
         for(int64_t i = 0; i < nb; i++) {bound[d[i]] = 1;}
-        int64_t st = status;
+        int64_t st = info.status;
         fwrite(&n, 8, 1, fo); fwrite(&nb, 8, 1, fo); fwrite(&st, 8, 1, fo);
         fwrite(energy.data(), 8, n, fo); fwrite(bound.data(), 1, n, fo);
     }

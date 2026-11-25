@@ -4,8 +4,16 @@
    set, then passes that drop the least-bound positive-energy members and recompute the frame (centre of mass and
    bulk velocity; the centre for the centre-of-mass offset is the potential minimum). The potential is corrected by
    the removed members alone and recomputed in full once a correction pass removes nothing.
-   Differences from GADGET-4: the member list stays in index order (stable removal), so the result is independent of
-   the input order and of threads; the self term is skipped instead of subtracted.
+   Differences from GADGET-4:
+   - the member list stays in index order (stable removal), so the result does not depend on the order of the input
+     list; sums run in index order (a parallel reduction has to keep that order for bit-identical results, and a
+     different storage order of the particles changes results at roundoff);
+   - the self term is skipped instead of subtracted;
+   - the rank of the energy limit is capped at the last member (GADGET-4 assumes more than 5 members);
+   - utherm is added for every particle (the caller sets 0 for non-gas);
+   - failures are returned as a status (1 iteration limit, 2 invalid input: total mass not positive or an energy not
+     finite) where GADGET-4 terminates.
+   Input: no index twice in the list; with a period, coordinates within one period (single wrap).
    Device-safe parts: hbt_nearest, hbt_potential_row, hbt_binding_energy (flat arrays, no STL, no recursion, no MPI).
    hbt_unbind is the host driver; its loops over members have independent iterations (parallel_for / parallel_reduce),
    the selection of the energy limit and the final rank sort are host sorts for now (Kokkos::sort later).
@@ -27,10 +35,14 @@ typedef struct
     double box;                   /* period of the coordinates, 0 if not periodic */
     double frac_frame_update;     /* largest fraction of the set removed before centre of mass and bulk velocity are recomputed */
     double frac_potential_update; /* removed fraction after which the potential is corrected */
-    long min_removed_per_pass;    /* lower limit of the per-pass removal count */
+    long min_removed_per_pass;    /* lower limit of the per-pass removal count (values below 1 count as 1) */
     long min_len;                 /* unbinding stops below this length (the caller discards such sets) */
     int max_iter;                 /* potential evaluations before giving up (status 1) */
 } hbt_unbind_params;
+
+/* status: 0 done, 1 iteration limit, 2 invalid input; last_removed: entries of removed[] taken out in the last pass
+   (with status 1, pot[] of the returned members still includes them) */
+typedef struct {int status; int iterations; long last_removed;} hbt_unbind_info;
 
 /* GADGET-4's constants (subfind_unbind.cc:40-41, :231; subfind.h:23; DesLinkNgb 20); frame factors for a static, open box */
 static inline hbt_unbind_params hbt_unbind_params_default(void)
@@ -94,12 +106,13 @@ struct hbt_direct_potential
 /* Unbinds the set d[0..num). Returns the number of bound members, left in d[0..) in index order.
    pot, energy, work: indexed by particle (as the arrays in q); removed: room for num entries.
    On return pot and energy hold, for the bound members, the potential and binding energy of the last frame.
+   With status 2 the set is returned as it stood and must be discarded.
    Provider: sum(tgt, ntgt, src, nsrc, out) sets out[tgt[i]] = sum over src (self excluded) of mass * phi. */
 template <typename Provider>
 static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles &q, const Provider &prov, long *d, long num,
-                              double *pot, double *energy, long *removed, double *work, int *status)
+                              double *pot, double *energy, long *removed, double *work, hbt_unbind_info *info)
 {
-    *status = 0;
+    info->status = 0; info->iterations = 0; info->last_removed = 0;
     if(num <= 0) {return 0;}
     std::sort(d, d + num);
     const double potfac = par.G / par.fac_comov_to_phys;
@@ -130,15 +143,20 @@ static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles 
                 for(int k = 0; k < 3; k++) {s[k] += m * hbt_nearest(q.pos[3 * p + k] - q.pos[3 * pmin + k], par.box); v[k] += m * q.vel[3 * p + k];}
             }
             double cm[3];
+            unbound = 0;
+            if(!(mass > 0)) {info->status = 2; break;}
             for(int k = 0; k < 3; k++) {cm[k] = q.pos[3 * pmin + k] + s[k] / mass; v[k] /= mass;}
-            for(long i = 0; i < num; i++) {energy[d[i]] = hbt_binding_energy(d[i], q, pot[d[i]], cm, v, par); work[i] = energy[d[i]];}
+            long nbad = 0;
+            for(long i = 0; i < num; i++) {energy[d[i]] = hbt_binding_energy(d[i], q, pot[d[i]], cm, v, par); work[i] = energy[d[i]]; if(!isfinite(work[i])) {nbad++;}}
+            if(nbad > 0) {info->status = 2; break;}
             /* energy of rank j from the top: at most j members leave in this pass */
             long j = (long)(par.frac_frame_update * num);
             if(j < par.min_removed_per_pass) {j = par.min_removed_per_pass;}
+            if(j < 1) {j = 1;}
             if(j > num - 1) {j = num - 1;}
             std::nth_element(work, work + j, work + num, std::greater<double>());
             const double energy_limit = work[j];
-            unbound = 0; long keep = 0;
+            long keep = 0;
             for(long i = 0; i < num; i++)
             {
                 const long p = d[i];
@@ -147,8 +165,9 @@ static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles 
             num = keep;
         }
         while(unbound > 0 && num >= par.min_len && num_removed < par.frac_potential_update * num);
-        totremoved = num_removed;
-        if(++iter > par.max_iter) {*status = 1; break;}
+        totremoved = num_removed; info->last_removed = num_removed; info->iterations = ++iter;
+        if(info->status != 0) {break;}
+        if(iter > par.max_iter) {info->status = 1; break;}
         if(recompute_all) {if(totremoved > 0) {recompute_all = 0;}}
         else if(totremoved == 0) {recompute_all = 1; totremoved = 1;}
     }

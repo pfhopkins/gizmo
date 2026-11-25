@@ -2,7 +2,8 @@
 #define HBT_KERNEL_GIZMO_H
 /* The run's softened pair potential (kernel_gravity of mesh/kernel.h, mode -1) as the kernel functor of
    hbt_unbind_core.h: potential of a unit mass at distance r for kernel radius h, G = 1. h = 0 gives the Newtonian
-   potential and needs r > 0. Include after mesh/kernel.h. */
+   potential and needs r > 0 (coincident unsoftened particles give an infinite potential, which hbt_unbind reports as
+   status 2). Host-callable; a device build needs kernel_gravity marked device-callable. Include after mesh/kernel.h. */
 
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
