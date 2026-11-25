@@ -132,6 +132,45 @@ int main()
         hbt_group_result e = process(s, prev, ps2, g0);
         check("T-G1d rule 0 (most members here): identical to (a)", e.nsub() == 2 && e.order == a.order && e.from_pool[0] == 1, e.nsub(), 2);
     }
+    { /* T-G1f (review): the group as a permuted subset of a larger particle array (list position != particle index, arrays longer than the group) */
+        Set big; const long off = 137; const double far[3] = {500, 500, 500};
+        add_plummer(big, off, 0.01, 1.0, far, zero, 1);   /* particles that are not in the group */
+        std::vector<long> perm(N); for(long i = 0; i < N; i++) {perm[i] = i;}
+        for(long i = N - 1; i > 0; i--) {std::swap(perm[i], perm[(long)(rnd() * (i + 1))]);}
+        for(long i = 0; i < N; i++) {const long p = perm[i]; for(int k = 0; k < 3; k++) {big.pos.push_back(s.pos[3 * p + k]); big.vel.push_back(s.vel[3 * p + k]);} big.mass.push_back(s.mass[p]); big.h.push_back(s.h[p]); big.u.push_back(s.u[p]); big.type.push_back(s.type[p]);}
+        add_plummer(big, 50, 0.01, 1.0, far, zero, 1);
+        /* member list in the original order: member i is particle off + (position of i in perm) */
+        std::vector<long> where(N), idx(N); for(long i = 0; i < N; i++) {where[perm[i]] = i;}
+        for(long i = 0; i < N; i++) {idx[i] = off + where[i];}
+        hbt_unbind_params up = hbt_unbind_params_default(); hbt_group_result f;
+        hbt_process_group(def, up, hbt_tree_params_default(), big.view(), idx.data(), N, prev.data(), psize.data(), hbt_gizmo_pair_potential(), big.n(), f);
+        check("T-G1f permuted subset of a larger array: same subhaloes and member order as (a)", f.nsub() == 2 && f.order == a.order && f.sub == a.sub, f.nsub(), 2);
+    }
+    { /* T-G1g (review): 100 main-halo particles carry the satellite's previous number: released by the satellite's unbinding, they bind in the pool */
+        std::vector<long long> p2 = prev, z2 = psize; for(long i = 100; i < 200; i++) {p2[i] = 9; z2[i] = 300;}
+        hbt_group_result g = process(s, p2, z2, def);
+        check("T-G1g particles released by a candidate end in the pool subhalo", g.nsub() == 2 && count_in(g, 0, 100, 200) >= 97 && count_in(g, 1, 100, 200) == 0 && count_in(g, 1, NM, N) >= 0.9 * NS, g.nsub() == 2 ? count_in(g, 0, 100, 200) : -1, 97);
+    }
+    { /* T-G1h (review): the background rule uses the SUM of the previous sizes: a previous size of 10000 for the satellite (sum 3.0e6) stays below the main halo's 3.88e6 */
+        std::vector<long long> ps3 = psize; for(long i = NM; i < N; i++) {ps3[i] = 10000;}
+        hbt_group_result h = process(s, prev, ps3, def);
+        check("T-G1h satellite sum 3.0e6 < main 3.88e6: main halo stays the background (a maximum or mean rule would pick the satellite)", h.nsub() == 2 && h.from_pool[0] == 1 && h.prev_nr[0] == 4 && h.order == a.order, h.nsub(), 2);
+        /* equal sums: the candidate with more members here is the background */
+        std::vector<long long> p4(N), z4(N); for(long i = 0; i < N; i++) {p4[i] = (i < NM) ? 9 : 4; z4[i] = (i < NM) ? 300 : 2000;}   /* numbers swapped: main = 9 with sum 6e5, satellite = 4 with sum 6e5 */
+        hbt_group_result t = process(s, p4, z4, def);
+        check("T-G1h equal sums: the candidate with more members here (the main halo, previous number 9) is the background, not the lower number", t.nsub() == 2 && t.from_pool[0] == 1 && t.prev_nr[0] == 9 && t.prev_nr[1] == 4, t.nsub() == 2 ? t.prev_nr[0] : -1, 9);
+    }
+    { /* half-mass radius convention: midpoint across the half-mass crossing; 0 if the innermost member holds half */
+        Set c; const double xs[4] = {0.0, 1.0, 2.0, 4.0}; const double ms[4] = {1, 1, 1, 1};
+        for(int i = 0; i < 4; i++) {c.pos.push_back(xs[i]); c.pos.push_back(0); c.pos.push_back(0); for(int k = 0; k < 3; k++) {c.vel.push_back(0);} c.mass.push_back(ms[i]); c.h.push_back(0.1); c.u.push_back(0); c.type.push_back(1);}
+        const long idx[4] = {0, 1, 2, 3}, mem[4] = {0, 1, 2, 3}; const double pot[4] = {-5, -4, -3, -2}, en[4] = {-5, -4, -3, -2};
+        hbt_unbind_params up = hbt_unbind_params_default(); hbt_subhalo_props p;
+        hbt_subhalo_properties(up, c.view(), idx, c.type.data(), mem, 4, pot, en, p);
+        check("half-mass radius of radii {0, 1, 2, 4} with equal masses: midpoint 0.5 between the first and the second", fabs(p.halfmassrad - 0.5) < 1e-14 && fabs(p.halfmassradtype[1] - 0.5) < 1e-14, p.halfmassrad, 0.5);
+        c.mass[0] = 10;
+        hbt_subhalo_properties(up, c.view(), idx, c.type.data(), mem, 4, pot, en, p);
+        check("half-mass radius 0 if the innermost member holds half the mass", p.halfmassrad == 0, p.halfmassrad, 0);
+    }
     printf("failures=%d\n", nfail);
     return nfail ? 1 : 0;
 }
