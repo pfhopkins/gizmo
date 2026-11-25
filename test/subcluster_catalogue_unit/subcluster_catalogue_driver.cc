@@ -79,6 +79,7 @@ int main(int argc, char **argv)
         std::vector<std::vector<long> > hs(nhost), hg(nhost);
         for(int64_t ih = 0; ih < nhost; ih++) {hs[ih] = hosts[ih].stars; hg[ih] = hosts[ih].gas;}
         subcluster_track(sp, up, tp, hp, q, pkey.data(), npart, hs, hg, tk.data(), tsub.data(), trank.data(), (long)tk.size(), nprev, phi, cat, tr);
+        if(tr.status != 0) {fprintf(stderr, "tracking: inconsistent previous table\n"); return 3;}
     }
     /* file contents */
     subcluster_stats sa, sm;
