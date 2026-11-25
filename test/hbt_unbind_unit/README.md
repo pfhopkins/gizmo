@@ -10,6 +10,12 @@ Unit tests for the unbinding kernel of SUBFIND-HBT and SUBCLUSTER (`structure/hb
   permuted input list (energies bit-identical); comoving coordinates with Hubble flow and a periodic wrap (energies
   against the reference 1e-12, second call removes nothing); final potentials against a from-scratch reference
   (1e-10); control with every star at 3 escape speeds (nothing left); a 10-star set with 2 fast stars.
+- Added after review: permuted storage order (same particles, energies 1e-12); runs stopped after k potential
+  evaluations, whose corrected potentials must equal the potential of members plus last-removed particles (1e-10; the
+  correction pass is otherwise hidden by the final full recompute); a cold clump whose members all start with
+  positive energy in the frame shifted by 5 fast particles (kept whole; control: removing every positive energy in
+  one pass dissolves it); edge cases (4 particles, zero masses and a coincident unsoftened pair give status 2,
+  per-pass minimum 0).
 - `hbt_unbind_file.cc`: file driver for the GADGET-4 reference comparison (T-U3; the checker needs the reference
   catalogues and lives outside the repository). The pytest runs it on two small sets.
 

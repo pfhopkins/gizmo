@@ -86,16 +86,18 @@ static std::vector<long double> ref_energies(const Set &s, const std::vector<lon
     return e;
 }
 
-struct Result {std::vector<long> bound; std::vector<double> pot, energy; int status;};
+struct Result {std::vector<long> bound, last_removed; std::vector<double> pot, energy; int status, iterations;};
 
 static Result run_unbind(const Set &s, std::vector<long> d, const hbt_unbind_params &par)
 {
     Result r; long n = s.n();
     r.pot.assign(n, 0); r.energy.assign(n, 0);
-    std::vector<long> removed(d.size() + 1); std::vector<double> work(n + 1);
+    std::vector<long> removed(d.size()); std::vector<double> work(n);
     hbt_direct_potential<hbt_gizmo_pair_potential> prov; prov.q = s.view(); prov.box = par.box;
-    long nb = hbt_unbind(par, s.view(), prov, d.data(), (long)d.size(), r.pot.data(), r.energy.data(), removed.data(), work.data(), &r.status);
-    r.bound.assign(d.begin(), d.begin() + nb);
+    hbt_unbind_info info;
+    long nb = hbt_unbind(par, s.view(), prov, d.data(), (long)d.size(), r.pot.data(), r.energy.data(), removed.data(), work.data(), &info);
+    r.bound.assign(d.begin(), d.begin() + nb); r.last_removed.assign(removed.begin(), removed.begin() + info.last_removed);
+    r.status = info.status; r.iterations = info.iterations;
     return r;
 }
 
@@ -219,6 +221,61 @@ int main()
         hbt_unbind_params ps = par; ps.min_removed_per_pass = 1; ps.min_len = 10;
         Result r = run_unbind(t, iota(12), ps);
         check("T-U2g 10 cold stars + 2 fast: exactly the 10", r.bound == iota(10), (double)r.bound.size(), 10);
+    }
+    { /* T-U2g2: per-pass minimum 0 counts as 1 */
+        Set t; add_plummer(t, 10, 0.1, hsoft, 0.3); add_fast(t, 2, 0.1, hsoft, 1.2, 2.0, 3.0);
+        hbt_unbind_params ps = par; ps.min_removed_per_pass = 0; ps.min_len = 10;
+        Result r = run_unbind(t, iota(12), ps);
+        check("T-U2g2 per-pass minimum 0: still exactly the 10", r.bound == iota(10), (double)r.bound.size(), 10);
+    }
+    { /* T-U2c2: permuted storage order of the particles */
+        const long n = s.n(); std::vector<long> perm = iota(n);
+        for(long i = n - 1; i > 0; i--) {std::swap(perm[i], perm[(long)(rnd() * (i + 1))]);}
+        Set t; for(long i = 0; i < n; i++) {long p = perm[i]; t.add(&s.pos[3 * p], &s.vel[3 * p], s.mass[p], s.h[p], s.u[p]);}
+        Result r = run_unbind(t, iota(n), par);
+        std::vector<long> back; double ee = 0, emax = 0;
+        for(long i : r.bound) {back.push_back(perm[i]); emax = std::max(emax, fabs(base.energy[perm[i]])); ee = std::max(ee, fabs(r.energy[i] - base.energy[perm[i]]));}
+        std::sort(back.begin(), back.end());
+        check("T-U2c2 permuted storage: same particles bound", back == base.bound, (double)back.size(), (double)base.bound.size());
+        check("T-U2c2 permuted storage: energies, max over largest |E|", ee / emax <= 1e-12, ee / emax, 1e-12);
+    }
+    { /* T-U2i: stop after k potential evaluations: the corrected potential equals the potential of (members + last removed) */
+        int nstopped = 0, nupdate = 0; double ep = 0;
+        for(int k = 1; k <= 4; k++)
+        {
+            hbt_unbind_params pk = par; pk.max_iter = k;
+            Result r = run_unbind(s, iota(NP + NF), pk);
+            if(r.status != 1) {continue;}
+            nstopped++; if(r.iterations >= 2 && k == 1) {nupdate++;}
+            std::vector<long> src = r.bound; src.insert(src.end(), r.last_removed.begin(), r.last_removed.end());
+            for(long p : r.bound) {long double ref = ref_potential(s, src, p, par.box) * par.G / par.fac_comov_to_phys; ep = std::max(ep, (double)fabsl((r.pot[p] - ref) / ref));}
+        }
+        check("T-U2i iteration limit reported (status 1) for small limits, cases", nstopped >= 2, nstopped, 2);
+        check("T-U2i the limit-1 case stops in a correction pass", nupdate == 1, nupdate, 1);
+        check("T-U2i potentials after correction passes vs reference, max relative", ep <= 1e-10, ep, 1e-10);
+        check("T-U2i full run needs at least 3 potential evaluations (full, correction, full)", base.iterations >= 3, base.iterations, 3);
+    }
+    { /* T-U2h: the per-pass limit: 5 fast particles shift the frame so that every cold one starts with positive energy */
+        Set t; double v0[3] = {0, 0, 0}, vf[3] = {80, 0, 0};
+        for(int i = 0; i < 35; i++)
+        {
+            double x[3]; for(int k = 0; k < 3; k++) {x[k] = sqrt(-2 * log(rnd() + 1e-300)) * cos(2 * M_PI * rnd());}
+            t.add(x, (i < 30) ? v0 : vf, 1.0, 0.1, 0);
+        }
+        Result r = run_unbind(t, iota(35), par);
+        check("T-U2h cold clump of 30 kept whole, 5 fast removed", r.bound == iota(30), (double)r.bound.size(), 30);
+        hbt_unbind_params pa = par; pa.frac_frame_update = 1.0; pa.min_removed_per_pass = 1000;
+        Result ra = run_unbind(t, iota(35), pa);
+        check("T-U2h control: all positive energies removed in one pass dissolves the clump", (long)ra.bound.size() < par.min_len, (double)ra.bound.size(), (double)par.min_len);
+    }
+    { /* T-U2j: edge cases */
+        Set t; add_plummer(t, 4, 0.25, hsoft, 0.3);
+        Result r = run_unbind(t, iota(4), par);
+        check("T-U2j 4 particles (below the per-pass minimum): returned unchanged, status 0", r.bound.size() == 4 && r.status == 0, (double)r.bound.size(), 4);
+        Set z; add_plummer(z, 30, 0.0, hsoft, 0.3);
+        check("T-U2j zero masses: status 2", run_unbind(z, iota(30), par).status == 2, 0, 0);
+        Set c; add_plummer(c, 30, 1. / 30, 0.0, 0.3); for(int k = 0; k < 3; k++) {c.pos[3 + k] = c.pos[k];}
+        check("T-U2j coincident unsoftened pair: status 2", run_unbind(c, iota(30), par).status == 2, 0, 0);
     }
     { /* rank order helper */
         std::vector<long> d = base.bound; hbt_sort_by_binding_energy(d.data(), (long)d.size(), base.energy.data());
