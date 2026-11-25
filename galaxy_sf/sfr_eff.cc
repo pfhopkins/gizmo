@@ -33,8 +33,9 @@ static constexpr uint64_t SINK_SEED_MASS_RNG_SALT = gizmo_loop_rng_salt("sink_se
 #ifdef SINGLE_STAR_SINK_DYNAMICS
 /* Sinks are identified by P.ID alone (accretion, mergers, the event ledger), but a sink keeps the ID of the cell
    it formed from, and some cells share theirs: SN ejecta cells all get one ID, and split daughters keep their
-   parent's. A sink formed from such a cell gets a fresh ID instead: above every ID present when the run started,
-   interleaved over ranks so no two ranks hand out the same one. Recomputed at every start, so nothing to save. */
+   parent's. A sink formed from such a cell gets a fresh ID instead: above every ID present when the run started and
+   every fresh ID handed out before (All.FreshSinkIDNext, kept in restart files and snapshot headers, so the ID of a
+   sink removed before a restart is not handed out again), interleaved over ranks so no two ranks hand out the same one. */
 static MyIDType fresh_sink_id_base = 0, fresh_sink_id_count = 0;
 
 void init_fresh_sink_ids(void)
@@ -47,8 +48,9 @@ void init_fresh_sink_ids(void)
 #endif
         if((unsigned long long) P[i].ID > id_max_local) {id_max_local = (unsigned long long) P[i].ID;}
     }
+    if((unsigned long long) All.FreshSinkIDNext > id_max_local + 1) {id_max_local = (unsigned long long) All.FreshSinkIDNext - 1;} /* only the task that read the header may hold it */
     MPI_Allreduce(&id_max_local, &id_max, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-    fresh_sink_id_base = (MyIDType) id_max + 1; fresh_sink_id_count = 0;
+    fresh_sink_id_base = (MyIDType) id_max + 1; fresh_sink_id_count = 0; All.FreshSinkIDNext = fresh_sink_id_base;
 }
 
 static int sink_needs_fresh_id(int i)
@@ -765,6 +767,14 @@ void star_formation_parent_routine(void)
         printf("Sink formation: %d gas particles converted into sinks\n",tot_sink_formed);
     } // if(tot_sink_formed > 0)
     All.TotSinks += tot_sink_formed;   /* on every rank, so every rank's copy of the total agrees */
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+    if(tot_sink_formed > 0) /* rank-uniform: keep the floor for fresh IDs above every one handed out so far */
+    {
+        unsigned long long next_local = (unsigned long long) (fresh_sink_id_base + (MyIDType) ThisTask + (MyIDType) NTask * fresh_sink_id_count), next;
+        MPI_Allreduce(&next_local, &next, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        if((MyIDType) next > All.FreshSinkIDNext) {All.FreshSinkIDNext = (MyIDType) next;}
+    }
+#endif
     if(tot_sink_formed > 0) {TreeMomentsStaleFlag = 1;} /* type change moves this cell between the type-conditioned node moments (gasmass -> sink_mass etc.); rank-uniform via the reduce above */
 #endif
     

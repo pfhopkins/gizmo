@@ -7,6 +7,8 @@ extra_config_flags. Every run must form exactly one sink, launch a collimated ou
 the fixed +/-z axis, and produce the accreted-angular-momentum plot.
 """
 
+import os
+import shutil
 import sys
 from glob import glob
 from pathlib import Path
@@ -20,6 +22,7 @@ from meshoid import Meshoid
 
 from gizmo.test import (
     build_and_run_test,
+    run_test,
     flush_colorbar,
     assert_final_time,
     get_final_snapshot,
@@ -553,3 +556,44 @@ def test_shu_jets_two_cores_sink_ids(num_mpi_ranks, num_omp_threads):
     print(f"\n  {n_shared} cells carry the ejecta ID; sinks: IDs {ids.tolist()}, x {pos[:, 0].round(3).tolist()}")
     assert len(ids) >= 2, f"expected a sink in each core, got {len(ids)}"
     assert len(np.unique(ids)) == len(ids), f"sinks share IDs: {ids.tolist()}"
+
+
+def test_shu_jets_two_cores_fresh_ids_not_reused():
+    """A sink given a fresh ID and then removed must not have that ID handed out again after a snapshot restart, or two
+    different sinks share one ID in the event ledger and across snapshots. On one rank fresh IDs are handed out in order:
+    run until each core has formed a sink, drop both sinks from the last snapshot, restart from it, and let the cores
+    form new sinks: none may take an ID the first run handed out."""
+    make_two_core_ics(TEST_DIR / "shu_jets_two_cores_ics.hdf5")
+    build_and_run_test(TEST_NAME, 1, 0, extra_config_flags=TWO_CORES,
+                       param_overrides={"InitCondFile": "shu_jets_two_cores_ics", "TimeMax": 5.5e-4, "MaxSizeTimestep": 1e-4, "MaxMemSize": 12000,
+                                        "TimeBetSnapshot": 5.5e-4, "TimeBetStatistics": 5.5e-4})
+    out = Path(variant_output_dir(TEST_NAME, TWO_CORES))
+    first = [int(i) for i in np.load(out / "sink_events" / "formation.npy")["sink_id"]]
+    assert len(first) >= 2, f"expected a sink in each core before the restart, got {first}"
+    with h5py.File(get_final_snapshot(TEST_NAME, TWO_CORES), "r") as f:
+        hdr = dict(f["Header"].attrs)
+        gas = {k: f["PartType0"][k][:] for k in f["PartType0"].keys()}
+    with h5py.File(TEST_DIR / "shu_jets_two_cores_nosinks.hdf5", "w") as f:
+        h = f.create_group("Header").attrs
+        for k, v in hdr.items():
+            h[k] = v
+        n = np.array(hdr["NumPart_ThisFile"]); n[5] = 0
+        h["NumPart_ThisFile"], h["NumPart_Total"] = n, n
+        g = f.create_group("PartType0")
+        for k, v in gas.items():
+            g.create_dataset(k, data=v)
+    restart_out = TEST_DIR / "output_two_cores_restart"  # OutputDir holds at most 99 characters
+    shutil.rmtree(restart_out, ignore_errors=True)
+    restart_out.mkdir()
+    cwd = os.getcwd()
+    try:
+        os.chdir(TEST_DIR)
+        run_test(TEST_NAME, 1, 0, restart_flag=2,
+                 param_overrides={"InitCondFile": "shu_jets_two_cores_nosinks", "OutputDir": restart_out.name, "TimeMax": 8e-4,
+                                  "MaxSizeTimestep": 1e-4, "MaxMemSize": 12000, "TimeBetSnapshot": 1e-4, "TimeBetStatistics": 1e-4})
+    finally:
+        os.chdir(cwd)
+    later = [int(i) for i in np.load(restart_out / "sink_events" / "formation.npy")["sink_id"]]
+    print(f"\n  formation ledger IDs: before the restart {first}, after {later}")
+    assert later, "no sink formed after the restart"
+    assert not set(later) & set(first), f"a sink ID was handed out twice: {first} before the restart, {later} after"

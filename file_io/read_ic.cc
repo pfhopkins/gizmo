@@ -1595,6 +1595,11 @@ void read_header_attributes_in_hdf5(char *fname)
         hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Minimum_Mass_For_Cell_Merge"); /* open it */
         H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MinMassForParticleMerger); H5Aclose(hdf5_attribute);} /* read it and close */
     
+#if defined(GALSF) && defined(SINGLE_STAR_SINK_DYNAMICS) && defined(SINK_WIND_SPAWN)
+    if(RestartFlag == 2 && H5Aexists(hdf5_headergrp, "Fresh_Sink_ID_Next") > 0) { /* fresh sink IDs handed out before this snapshot */
+        unsigned long long holder = 0; hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Fresh_Sink_ID_Next");
+        H5Aread(hdf5_attribute, H5T_NATIVE_ULLONG, &holder); H5Aclose(hdf5_attribute); All.FreshSinkIDNext = (MyIDType) holder;}
+#endif
     if(H5Aexists(hdf5_headergrp, "Maximum_Mass_For_Cell_Split")) { /* test for existence of this field */
         hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Maximum_Mass_For_Cell_Split"); /* open it */
         H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MaxMassForParticleSplit); H5Aclose(hdf5_attribute);} /* read it and close */
