@@ -81,6 +81,7 @@ WSS_CIE_COOL                             % WSS09 metal-line CIE cooling for hot 
 #GALSF_SGCHEM_VARIABLE_XH_AND_ABHE     % per-particle X_H and abhe from element abundances
 #GALSF_SGCHEM_DEBUG_INPUT              % DEBUG: validate species vs pools on DVODE entry
 #CR_SCALE_WITH_G0                        % CR ionisation rate scales with G0 (production: constant rate)
+#SGCHEM_COSMIC_RAYS_ZERO_BEFORE_FIRST_STAR  % CR ionisation rate 0 until the first star of the run (or stars in the IC or snapshot); on in Config_stella_zoom.sh
 #SGCHEM_UVB_TREECOL_SHIELDING            % cosmological runs: TREECOOL UV background attenuated by the TreeCol H column x local H0/He0/He+ fractions (10 FG20 bands); needs RT_USE_TREECOL_FOR_NH [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 
 ########## Metals / dust ##########
@@ -114,7 +115,6 @@ TIDAL_TIMESTEP_CRITERION                 % tidal-tensor timestep criterion
 KETJU_REGULARIZATION                     % MSTAR chain regularisation for stellar encounters  [excl FORCE_EQUAL_TIMESTEPS]
 KETJU_MERGE_STARS                        % stellar collisions (Type 4+4)  [req KETJU_REGULARIZATION]
 #KETJU_MERGE_BH                          % BH mergers  [req KETJU_REGULARIZATION]
-#KETJU_LEGACY_C_LIBRARY                  % legacy: MSTAR from the C library (reference); default: C++/Kokkos library mstar::mstar (KOKKOS_ROOT)  [req KETJU_REGULARIZATION]
 #STARS_INTEGRATED_BY_RUMI                % EXPERIMENTAL: all Type-4 stars integrated by the RUMI++ library (BRIDGE: gas kicks at star steps, star-star pairs out of the tree; make RUMI_LIB_DIR=<prefix>)  [excl KETJU_REGULARIZATION]
 #STARS_HERMITE_DIRECT_GRAVITY            % EXPERIMENTAL prototype (A-lite): Type-4 stars on 4th-order Hermite with direct star-star gravity, Aarseth steps (STARS_HERMITE_AARSETH_ETA=0.02)  [excl sinks, KETJU-free Hermite, adaptive Type-4 softening]
 #STARS_APPROACH_TIMESTEP_OFF  % opt out of the default-on STARS_APPROACH_TIMESTEP (set by GALSF_RESOLVEDISM_SAMPLE_IMF)
