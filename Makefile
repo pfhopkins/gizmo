@@ -967,6 +967,7 @@ INCL    += 	declarations/allvars.h \
 			structure/hbt/hbt_catalogue_mpi.h \
 			structure/hbt/hbt_unbind_core.h \
 			structure/hbt/hbt_kernel_gizmo.h \
+			structure/hbt/hbt_history_core.h \
 			structure/subfind/subfind.h \
 			cooling/cooling.h \
 			Makefile
