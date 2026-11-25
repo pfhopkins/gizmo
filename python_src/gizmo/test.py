@@ -168,7 +168,8 @@ def _current_systype():
 
 def build_gizmo_for_test(test_name: str, num_openmp_threads: int = 0, extra_config_flags: tuple = (), post_build=None):
     """Sets environment variables and runs a script for building gizmo for a given test.
-    If num_openmp_threads > 0, appends OPENMP=<num_openmp_threads> to Config.sh before building.
+    If num_openmp_threads > 0, appends the plain OPENMP flag to Config.sh before building (run_test sets
+    OMP_NUM_THREADS, which is what sets the thread count).
     extra_config_flags is a tuple of strings to append to Config.sh (e.g. ("TRANSPORT_SUBCYCLE=10",)).
     On Kokkos systypes (MacBookCellar_Kokkos, Vista) auto-appends GIZMO_USE_NEIGHBOR_LIST_FOR_DENSITY
     if absent, so the Kokkos neighbor-list code path is actually exercised (the non-flag legacy tree
@@ -203,7 +204,7 @@ def _build_gizmo_locked(test_name: str, num_openmp_threads: int, extra_config_fl
     system(f"cp test/{test_name}/Config.sh .")
     if num_openmp_threads > 0:
         with open("Config.sh", "a") as f:
-            f.write(f"\nOPENMP={num_openmp_threads}\n")
+            f.write("\nOPENMP\n")
     if extra_config_flags:
         with open("Config.sh", "a") as f:
             for flag in extra_config_flags:
