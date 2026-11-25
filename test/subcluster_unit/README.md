@@ -15,6 +15,10 @@ answers, units pc, km/s, Msun.
   member.
 - T-S6: mass, half-mass radius and velocity dispersion of a Plummer cluster; Jacobi radius formula.
 - T-S7: two equal clusters at separations 0 to 40 pc: one cluster at 0, two clean ones at 20 and 40 pc.
+- Added after review: T-S9 the same host with a permuted star list (bit-identical clusters) and in comoving, wrapped
+  coordinates (same members and physical properties); T-S10 the external gas term of `hbt_unbind_ext` against a direct
+  sum; T-S11 a Keplerian 10 AU pair under the softened kernel is no multiple (needs the KETJU pair rule), and the star
+  softening override.
 - `subcluster_file.cc`: file driver for hosts taken from reference catalogues (T-S8; the extraction tool needs the
   reference data and lives outside the repository). The pytest runs it on a small host.
 
