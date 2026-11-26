@@ -5,6 +5,10 @@
 //     H2, ionise and settle near 1e4 K.
 // usage: euv_h2 <datadir> <wss 0|1> <Gamma_HI [1/s]> <E_mean [eV]> <r=sigma_H2/sigma_HI> <nH> [G0, default 1.7; 0 = shielded]
 #include "chem_types.h"
+#include "chem_driver_functions.h"
+#include <cstdlib>
+void* chem_table_alloc(size_t bytes) { return std::malloc(bytes); }   // this host program: plain host memory for the tables
+void  chem_table_free(void* p) { std::free(p); }
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>

@@ -17,6 +17,9 @@
 #include <algorithm>
 
 #include "chem_types.h"
+#include "chem_driver_functions.h"
+void* chem_table_alloc(size_t bytes) { return std::malloc(bytes); }   // this host program: plain host memory for the tables
+void  chem_table_free(void* p) { std::free(p); }
 #include "sgchem_consts.h"
 
 extern "C" void sgchem_fatal_(int* code) { std::printf("  [sgchem_fatal %d]\n", *code); std::exit(1); }
@@ -25,7 +28,7 @@ extern "C" void sgchem_fatal_(int* code) { std::printf("  [sgchem_fatal %d]\n", 
 #error "dust_temperature covers networks 5 and 17"
 #endif
 
-extern thread_local long chem_dust_iters, chem_dust_bisections, chem_dust_bisect_evals;
+// the dust-temperature solve counts in c.st (per cell, summed over its calls)
 
 static const int NET = CHEMISTRYNETWORK;
 static const double ABHE_F = (double)0.1f;
@@ -144,9 +147,9 @@ static int run_cxx(double G0, double Zs, double dt, double yn, double* e, double
 #else
     cxx_calc_photo(Tc, y[IH2], 0.0, y[ICO], c);
 #endif
-    const long i0 = chem_dust_iters, b0 = chem_dust_bisections;
+    const long i0 = c.st.dust_iters, b0 = c.st.dust_bisections;
     int rc = cxx_evolve_abundances(dt, 0.0, yn, 0.0, e, y, c);
-    *iters = chem_dust_iters - i0; *bis = chem_dust_bisections - b0;
+    *iters = c.st.dust_iters - i0; *bis = c.st.dust_bisections - b0;
     *td = c.tdust;
     return rc;
 }
@@ -239,13 +242,13 @@ int main(int argc, char** argv)
             for (double n : {1e4, 1e5, 1e6}) for (double T : {5.0, 10.0, 20.0, 50.0, 100.0, 1e3, 1e4}) for (double aHI : {1e-3, 0.5}) for (int s0 = 0; s0 < 2; s0++) {
                 const double t0 = s0 ? 10.0 : std::min(T, 100.0);
                 double RH2 = 0.0, Rd = 0.0;
-                const long i0 = chem_dust_iters, e0 = chem_dust_bisect_evals, b0 = chem_dust_bisections;
+                const long i0 = c.st.dust_iters, e0 = c.st.dust_bisect_evals, b0 = c.st.dust_bisections;
                 c.tdust = t0; cxx_calc_dust_temp(n, c.chi_isrf, T, aHI, &RH2, &Rd, 0, c);
-                const long ev = chem_dust_bisect_evals - e0, nc_ = (chem_dust_iters - i0) - ev, bc = chem_dust_bisections - b0;
+                const long ev = c.st.dust_bisect_evals - e0, nc_ = (c.st.dust_iters - i0) - ev, bc = c.st.dust_bisections - b0;
                 const double tdc = c.tdust;
-                const long wi0 = chem_dust_iters, we0 = chem_dust_bisect_evals, wb0 = chem_dust_bisections;
+                const long wi0 = c.st.dust_iters, we0 = c.st.dust_bisect_evals, wb0 = c.st.dust_bisections;
                 c.tdust = tdc; cxx_calc_dust_temp(n, c.chi_isrf, 1.01 * T, aHI, &RH2, &Rd, 0, c);
-                const long wev = chem_dust_bisect_evals - we0, wnc = (chem_dust_iters - wi0) - wev, wbc = chem_dust_bisections - wb0;
+                const long wev = c.st.dust_bisect_evals - we0, wnc = (c.st.dust_iters - wi0) - wev, wbc = c.st.dust_bisections - wb0;
                 const int bad = bc || wbc || nc_ > 30 || wnc > 20;
                 ncall++; nbad += bad; mxc = std::max(mxc, nc_); nbc += bc + wbc;
                 mxev = std::max(mxev, std::max(ev, wev)); mxw = std::max(mxw, wnc);

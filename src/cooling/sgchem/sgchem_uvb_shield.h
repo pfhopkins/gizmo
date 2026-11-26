@@ -2,6 +2,13 @@
    Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
 #ifndef SGCHEM_UVB_SHIELD_H
 #define SGCHEM_UVB_SHIELD_H
+#ifndef KOKKOS_INLINE_FUNCTION   /* as declarations/macros.h, for the standalone drivers that include this header alone */
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define KOKKOS_INLINE_FUNCTION __host__ __device__ inline
+#else
+#define KOKKOS_INLINE_FUNCTION inline
+#endif
+#endif
 /* UV-background shielding by absorber columns (SGCHEM_UVB_TREECOL_SHIELDING). Standalone. */
 #include <math.h>
 /* FG20 UVB at z=6.5 in 10 bands (13.6-16.3-19.7-24.59-29.9-35.4-40.8-46.3-51-54.42 eV-2 keV): absorber cross sections [cm^2] of HI, HeI, HeII

@@ -1,7 +1,11 @@
 // threads_identity.cc -- the same one-zone cells solved serially and concurrently on OpenMP threads must give
-// bit-identical temperatures (solver scratch is thread_local; the tables are shared and read-only after init).
+// bit-identical temperatures (solver state is per call, on the stack; the tables are shared and read-only after init).
 // Usage: threads_identity <chemistry tables dir>; build: build_onezone_dump.sh (PURE_NET = the network).
 #include "chem_types.h"
+#include "chem_driver_functions.h"
+#include <cstdlib>
+void* chem_table_alloc(size_t bytes) { return std::malloc(bytes); }   // this host program: plain host memory for the tables
+void  chem_table_free(void* p) { std::free(p); }
 #include <cmath>
 #include <cstdio>
 #include <vector>

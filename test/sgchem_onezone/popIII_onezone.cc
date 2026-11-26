@@ -4,6 +4,10 @@
 // and DGR law (cooling/sgchem/sgchem_dgr_rr14.h) along the track.
 // usage: popIII_onezone_driver DATADIR Z_solar DGRMODE(lin|rr14) OUT.csv [z=17] [n_end=1e12]
 #include "chem_types.h"
+#include "chem_driver_functions.h"
+#include <cstdlib>
+void* chem_table_alloc(size_t bytes) { return std::malloc(bytes); }   // this host program: plain host memory for the tables
+void  chem_table_free(void* p) { std::free(p); }
 #include "galaxy_sf/single_star_popIII.h"
 #include "cooling/sgchem/sgchem_dgr_rr14.h"
 #include "cooling/sgchem/sgchem_hminus_bands.h"

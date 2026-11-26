@@ -2,6 +2,13 @@
  * Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
 #ifndef SGCHEM_HMINUS_BANDS_H
 #define SGCHEM_HMINUS_BANDS_H
+#ifndef KOKKOS_INLINE_FUNCTION   /* as declarations/macros.h, for the standalone drivers that include this header alone */
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define KOKKOS_INLINE_FUNCTION __host__ __device__ inline
+#else
+#define KOKKOS_INLINE_FUNCTION inline
+#endif
+#endif
 /* H- photodetachment by the stellar band fields (SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS):
  * k = c sum_b u_b <sigma/(h nu)>_b over the upstream bins RT_FREQ_BIN_OPTICAL_NIR (0.4133-3.444 eV), RT_FREQ_BIN_NUV less
  * RT_FREQ_BIN_FUV_6_8EV (3.444-6 eV) and FUV_6_8EV + PHOTOELECTRIC (6-13.6 eV, the G0 band), cross-section of Shapiro & Kang 1987

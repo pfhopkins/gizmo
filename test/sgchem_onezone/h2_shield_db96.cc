@@ -6,6 +6,10 @@
 //     photodissociation term of dxH2/dt equals -phrates[0] * f_shield * xH2.
 // usage: h2_shield_db96 <datadir>
 #include "chem_types.h"
+#include "chem_driver_functions.h"
+#include <cstdlib>
+void* chem_table_alloc(size_t bytes) { return std::malloc(bytes); }   // this host program: plain host memory for the tables
+void  chem_table_free(void* p) { std::free(p); }
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>

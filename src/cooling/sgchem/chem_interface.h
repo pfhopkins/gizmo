@@ -38,6 +38,13 @@
  */
 #ifndef CHEM_INTERFACE_H
 #define CHEM_INTERFACE_H
+#ifndef KOKKOS_INLINE_FUNCTION   /* as declarations/macros.h, for the standalone drivers that include this header alone */
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define KOKKOS_INLINE_FUNCTION __host__ __device__ inline
+#else
+#define KOKKOS_INLINE_FUNCTION inline
+#endif
+#endif
 
 #ifndef SGCHEM_ABUNDM_SOLAR
 #define SGCHEM_ABUNDM_SOLAR 1.0e-7  /* NL99 "M" per H at solar Z (Glover & Clark 2012; SGChem MAbund default) */
