@@ -33,18 +33,18 @@
 // creation-without-destruction or over-saturated equilibrium (callers clamp).
 KOKKOS_INLINE_FUNCTION double comp_equilib(double num, double denom, double max_abundance, int id, ChemCell& c)
 {
-    long& nwarn = c.st.equilib_warnings;   // messages: at most 50 per cell call
+    long& nwarn = c.st.equilib_warnings;   // counted per cell call; the first is printed, the cooling loop prints the count per step
     if (num == 0.0) return 0.0;
     if (denom == 0.0) {
-        if (nwarn < 50) { printf(
-            "comp_equilib: creation without destruction, species %d\n", id); nwarn++; }
+        if (nwarn++ == 0) { printf(
+            "comp_equilib: creation without destruction, species %d\n", id); }
         return -1.0;
     }
     double r = num / denom;
     if (r > max_abundance) {
-        if (nwarn < 50) { printf(
+        if (nwarn++ == 0) { printf(
             "comp_equilib: impossible abundance, species %d (%g/%g=%g)\n",
-            id, num, denom, r); nwarn++; }
+            id, num, denom, r); }
         return -1.0;
     }
     return r;

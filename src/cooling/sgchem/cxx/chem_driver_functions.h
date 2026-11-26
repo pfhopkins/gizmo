@@ -357,7 +357,7 @@ KOKKOS_INLINE_FUNCTION int energy_only_subcycle(double& t_start, double t_end, d
 // Driver for one cell call, as evolve_abundances.
 // non_eq_abundances has c.trac_num entries; energy in/out [erg cm^-3].
 // Returns 0 ok; 100 = dt collapse (ABORT(100)) and 1 = nstep exceeded (ABORT(0)) after a failed retry below
-// TNOCHEM (R7, D-59); 2 = negative/zero dt (ABORT(1)/(2)); 3 = CVODE setup failure.
+// TNOCHEM (R7, D-59); 2 = negative/zero dt (ABORT(1)/(2)); 3 = a cell of another network than the compiled one.
 // 101 = non-finite input state.
 // Net 3: an RHS ABORT (comp_equilib 9751/9752, index 1) returns that code.
 KOKKOS_INLINE_FUNCTION int cxx_evolve_abundances(double time, double dl, double yn, double divv,
@@ -376,6 +376,11 @@ KOKKOS_INLINE_FUNCTION int cxx_evolve_abundances(double time, double dl, double 
     }
 #endif
 
+    if (c.net != CHEMISTRYNETWORK || nspec != CHEM_NSPEC) {   // the integrator and the right-hand side are the compiled network's
+        printf("cxx_evolve: cell %ld has network %d with %d ODE slots; this build integrates network %d with %d (code 3)\n",
+               c.id_current, c.net, nspec, CHEMISTRYNETWORK, CHEM_NSPEC);
+        return 3;
+    }
     c.st.calls++;
     c.yn = yn; c.dl = dl; c.divv = divv;
     c.fatal_code = 0;

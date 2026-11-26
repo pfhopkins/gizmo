@@ -655,6 +655,7 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
     int rc = chem_cxx_evolve_cell(c, timestep, dl, yn, divv, &energy, ab);
     if(rc != 0 && rep->rc == 0) {rep->rc = rc;} /* the host stops the run after the batch (endrun 78100 + rc) */
     rep->failure_retries += c.st.failure_retries; rep->tnochem_finishes += c.st.tnochem_finishes; rep->dust_bisections += c.st.dust_bisections;
+    rep->equilib_warnings += c.st.equilib_warnings;
     chem_cxx_read_outputs(c, &out);
 #if defined(OUTPUT_ENERGY_STEP_TRACE) && (CHEMISTRYNETWORK != 18) /* every term of the energy equation is reported: checked at every RHS evaluation of the solve */
     {const double e2code = pp[i].Mass * UNIT_MASS_IN_CGS / (rho * UNIT_ENERGY_IN_CGS);

@@ -384,9 +384,11 @@ static inline void finish_cooling_host_deferred_dust_updates(int i, double dtime
    array is indexed by slot); otherwise each batch is gathered into compact copies indexed 0..batch-1 and scattered back. Below that
    count the host cools the cells in place. */
 #ifdef SGCHEM
-static long sgchem_cum_retries = 0, sgchem_cum_tnochem = 0, sgchem_cum_bisections = 0; /* this rank, since start-up */
+static long sgchem_cum_retries = 0, sgchem_cum_tnochem = 0, sgchem_cum_bisections = 0, sgchem_cum_equilib = 0; /* this rank, since start-up */
 #endif
-/* the host side of the cooling reports of n slots, in slot order: energy-trace and ledger bookings, solver counts, failures */
+#ifdef SGCHEM
+/* the host side of the cooling reports of n slots, in slot order: energy-trace and ledger bookings, solver counts, failures.
+   Only SGChem books through the reports; every other build passes no report and has nothing to fold. */
 static void cooling_fold_reports(const struct CoolingSlotReport *r, int n)
 {
     for(int j = 0; j < n; j++)
@@ -400,6 +402,7 @@ static void cooling_fold_reports(const struct CoolingSlotReport *r, int n)
 #endif
 #ifdef SGCHEM
         sgchem_cum_retries += r[j].failure_retries; sgchem_cum_tnochem += r[j].tnochem_finishes; sgchem_cum_bisections += r[j].dust_bisections;
+        sgchem_cum_equilib += r[j].equilib_warnings;
         if(r[j].cr_capped) {static long n_capped = 0; if(n_capped++ == 0) {printf("SGCHEM: CR ionisation heating %g exceeds e_CR %g (ID %llu); capped at e_CR (first of possibly more)\n", r[j].cr_capped_de, r[j].cr_capped_ecr, r[j].id);}}
 #if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_RESOLVEDISM_TREECOL_PIXELS)
         if(r[j].check_dgr_ran) {SINGLE_STAR_CHECK("dgr_consistent", !r[j].check_dgr_fail, "ID=%llu T=%g Temp_stored=%g", r[j].id, r[j].check_dgr_T, r[j].check_dgr_Tstored); SINGLE_STAR_CHECK_RAN("dgr_consistent", 1);}
@@ -408,6 +411,7 @@ static void cooling_fold_reports(const struct CoolingSlotReport *r, int n)
 #endif
     }
 }
+#endif
 
 void cooling_parent_routine(void)
 {
@@ -475,15 +479,22 @@ void cooling_parent_routine(void)
        against 3080 for the structs, a third buffer plus a third copy would cost more
        than the shared-memory read it saves. */
     double *compact_dtime = (double *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(double), NULL);
-    struct CoolingSlotReport *reports = (struct CoolingSlotReport *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(struct CoolingSlotReport), NULL);   /* batch_cap x 248 B */
-    if(!buffers_ready || !compact_dtime || !reports) {
+    struct CoolingSlotReport *reports = NULL;
+#ifdef SGCHEM
+    reports = (struct CoolingSlotReport *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(struct CoolingSlotReport), NULL);   /* batch_cap x 248 B */
+    if(!reports) {buffers_ready = 0;}
+#endif
+    if(!buffers_ready || !compact_dtime) {
         /* No batch buffers means this rank cools nothing this step. The count is
          * zeroed rather than returning, so the loop below runs zero batches and
          * any collective past it is still reached by every rank. */
         char msg[256];
         const size_t wanted = (in_place ? ((size_t) N_active * sizeof(int) + (size_t) batch_cap * sizeof(double))
                                         : ((size_t) batch_cap * (2 * (sizeof(struct particle_data) + sizeof(struct gas_cell_data)) + sizeof(int) + sizeof(double))))   /* host + device copies, index, timestep */
-                              + (size_t) batch_cap * sizeof(struct CoolingSlotReport);   /* the reports */
+#ifdef SGCHEM
+                              + (size_t) batch_cap * sizeof(struct CoolingSlotReport)   /* the reports */
+#endif
+                              ;
         snprintf(msg, sizeof(msg),
                  "cooling: could not allocate the buffers for a batch of %d cells (%.1f MB); "
                  "no cooling is applied on this rank",
@@ -521,13 +532,15 @@ void cooling_parent_routine(void)
         }
 
         /* Dispatch batch to GPU */
-        memset(reports, 0, (size_t) count * sizeof(struct CoolingSlotReport));
-        struct CoolingSlotReport *krep = reports;
+        if(reports) {memset(reports, 0, (size_t) count * sizeof(struct CoolingSlotReport));}
+        struct CoolingSlotReport *krep = reports;   /* NULL without SGChem */
         gizmo_gpu_kernel_launch("cooling_loop", count, KOKKOS_LAMBDA(int j) {
-            do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc, krep + j);
+            do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc, krep ? krep + j : NULL);
         }, batch_start);
         loop_route_count("cooling", std::is_same<Kokkos::DefaultExecutionSpace, Kokkos::DefaultHostExecutionSpace>::value ? LOOP_ROUTE_HOST_KERNEL : LOOP_ROUTE_DEVICE_KERNEL, count); /* OUTPUT_LOOP_ROUTES */
+#ifdef SGCHEM
         cooling_fold_reports(reports, count);
+#endif
 
 
         /* Post-cooling tail device kernel. Three blocks, each independently
@@ -616,25 +629,35 @@ void cooling_parent_routine(void)
 #ifdef OUTPUT_ENERGY_STEP_TRACE
     double estep_saved[EBK_N]; memcpy(estep_saved, EstepBooked, sizeof(estep_saved)); /* the serial reference pass is undone: so are its bookings */
 #endif
-    {std::vector<struct CoolingSlotReport> xrep(N_active); memset(xrep.data(), 0, (size_t) N_active * sizeof(struct CoolingSlotReport)); /* not folded: this pass is undone */
+#ifdef SGCHEM
+    {std::vector<struct CoolingSlotReport> xrep(N_active); /* value-initialised (zeros); not folded: this pass is undone */
      for(int j = 0; j < N_active; j++) {do_the_cooling_for_particle(cool_indices[j], P, CellP, &xrep[j]);}}
+#else
+    for(int j = 0; j < N_active; j++) {do_the_cooling_for_particle(cool_indices[j], P, CellP, NULL);}
+#endif
 #ifdef OUTPUT_ENERGY_STEP_TRACE
     memcpy(EstepBooked, estep_saved, sizeof(estep_saved));
 #endif
     for(int j = 0; j < N_active; j++) {int i = cool_indices[j]; xref_P[j] = P[i]; xref_C[j] = CellP[i]; P[i] = xin_P[j]; CellP[i] = xin_C[j];}
 #endif
-    std::vector<struct CoolingSlotReport> host_reports(N_active);   /* N_active x 248 B */
-    memset(host_reports.data(), 0, (size_t) N_active * sizeof(struct CoolingSlotReport));
+#ifdef SGCHEM
+    std::vector<struct CoolingSlotReport> host_reports(N_active);   /* N_active x 248 B, value-initialised (zeros) */
+    struct CoolingSlotReport *hrep = host_reports.data();
+#else
+    struct CoolingSlotReport *hrep = NULL;   /* only SGChem books through the reports */
+#endif
 #ifdef _OPENMP
     const int cool_chunk = gizmo_omp_particle_chunk((long long) N_active);
 #pragma omp parallel for schedule(dynamic, cool_chunk)
 #endif
     for(int j = 0; j < N_active; j++)
     {
-        do_the_cooling_for_particle(cool_indices[j], P, CellP, &host_reports[j]);
+        do_the_cooling_for_particle(cool_indices[j], P, CellP, hrep ? hrep + j : NULL);
     }
     loop_route_count("cooling", LOOP_ROUTE_HOST_PLAIN, N_active); /* OUTPUT_LOOP_ROUTES */
-    cooling_fold_reports(host_reports.data(), N_active);
+#ifdef SGCHEM
+    cooling_fold_reports(hrep, N_active);
+#endif
 #ifdef TEST_COOLING_ADDS_1PCT_HEAT_AFTER_CHEMISTRY /* test only: unbooked heat the energy trace must report */
     for(int j = 0; j < N_active; j++) {CellP[cool_indices[j]].InternalEnergy *= 1.01; CellP[cool_indices[j]].InternalEnergyPred *= 1.01;}
 #endif
@@ -675,6 +698,8 @@ void cooling_parent_routine(void)
                 ThisTask, r - last_r, f - last_f, d - last_d, r, f, d);
             last_r = r; last_f = f; last_d = d;
         }
+        static long last_e = 0; long e = sgchem_cum_equilib; /* network 17: each cell call prints its first comp_equilib warning */
+        if(e != last_e) {printf("SGCHEM: task %d: %ld comp_equilib warnings this step (cumulative %ld)\n", ThisTask, e - last_e, e); last_e = e;}
     }
 #endif
 #ifdef SGCHEM_PRINT_STEP_COOLING_DIAGNOSTICS
@@ -858,6 +883,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         }
         de_u_work += de_u_radabs; /* add this to the energy reservoir represented by the work function */
         double de_u_touse = de_u - de_u_work; /* this is the actual difference between the implicit hydro work+absorption term and the total term, i.e. a corrected de_u_rad, which we use below */
+#ifdef SGCHEM
+        double estep_rad_exchange = 0; /* summed over the bins in bin order, booked once through the cell's report */
+#endif
 
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
@@ -877,7 +905,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #endif
                         double Rad_E_gamma_before = cell[i].Rad_E_gamma[k]; // save for immediate use below
                         cell[i].Rad_E_gamma[k] += de_rad; /* energy gained by gas is lost here (or vice versa if dust is acting as a net coolant) */
-#ifdef COOLING_SOLVE_IN_HOST_LIBRARY
+#ifdef SGCHEM
+                        estep_rad_exchange += de_rad;
+#elif defined(COOLING_SOLVE_IN_HOST_LIBRARY)
                         ESTEP_BOOK(EBK_COOL_RAD_EXCHANGE, de_rad);
 #endif
                         cell[i].Rad_E_gamma_Pred[k] = cell[i].Rad_E_gamma[k]; /* updated drifted */
@@ -899,6 +929,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                 }
             }
         }
+#ifdef SGCHEM
+        if(estep_rad_exchange != 0) {sgchem_report_estep(rep, EBK_COOL_RAD_EXCHANGE, estep_rad_exchange);}
+#endif
         
 #endif // done with RHD-cooling block update
         

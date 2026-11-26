@@ -23,7 +23,9 @@ struct PhysicsTablesView;
    channels, ledger rows, solver counts, a failure code. Device code cannot reach the host accumulators; the slot keeps the
    booking exact and its order fixed. */
 #ifndef COOLING_REPORT_MAX_BOOKINGS
-#define COOLING_REPORT_MAX_BOOKINGS 6
+#define COOLING_REPORT_MAX_BOOKINGS 6   /* per kind, one slot per channel of a cell call: energy trace at most 6 (input floor, three
+                                           solve-identity channels, output floor, gas-radiation exchange summed over the bins), ledger
+                                           at most 5 (photoionisation heating, chemistry heating or cooling, two CR-fluid rows, CR losses) */
 struct CoolingSlotReport {
     int n_estep, n_ledger, overflow;                                     /* overflow: more bookings than slots (a bug) */
     int estep_ch[COOLING_REPORT_MAX_BOOKINGS];   double estep_val[COOLING_REPORT_MAX_BOOKINGS];
@@ -31,6 +33,7 @@ struct CoolingSlotReport {
     unsigned long long id;                                               /* the cell */
     int rc;                                                              /* SGChem solver failure code, 0 = none */
     long failure_retries, tnochem_finishes, dust_bisections;             /* SGChem D-59 retries and TNOCHEM finishes, D-61 bisections */
+    long equilib_warnings;                                               /* SGChem network 17: comp_equilib warnings of the cell call */
     int cr_capped; double cr_capped_de, cr_capped_ecr;                   /* CR ionisation heating capped at the CR energy */
     int check_dgr_ran, check_dgr_fail; double check_dgr_T, check_dgr_Tstored;   /* TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS */
 };
