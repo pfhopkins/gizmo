@@ -12,6 +12,8 @@
       subcluster_tab_NNN.hdf5. Prints the cloud table.
   subcloud_check.py same <fileA> <fileB>
       every dataset and attribute identical.
+  subcloud_check.py close <fileA> <fileB> <rtol>
+      the same objects; integers and strings identical, floating-point values within rtol (on-the-fly against snapshot run).
 Exit 0 only if every check passes.
 """
 import sys
@@ -105,13 +107,15 @@ def snapshot(outdir, num, snapname):
     n = int(hd["Nclouds_Total"]); ln = cl["CloudLen"][:]; off = cl["CloudOffset"][:]; xh = float(hd["HydrogenMassFraction"])
     s = h5py.File(snapname, "r"); sh = dict(s["Header"].attrs); g = s["PartType0"]
     a = float(sh["Time"]); h = float(sh["HubbleParam"])
-    ul = float(sh.get("UnitLength_In_CGS", 3.085678e21)); um = float(sh.get("UnitMass_In_CGS", 1.989e43))
+    # GIZMO writes UnitLength_In_CGS / UnitMass_In_CGS with the 1/h already applied (file_io/io.cc); the fallbacks are per h
+    ul = float(sh["UnitLength_In_CGS"]) if "UnitLength_In_CGS" in sh else 3.085678e21 / h
+    um = float(sh["UnitMass_In_CGS"]) if "UnitMass_In_CGS" in sh else 1.989e43 / h
     check(abs(a / float(hd["Time"]) - 1) < 1e-12, "catalogue and snapshot at the same time (a = %.6f, z = %.3f)" % (a, 1 / a - 1))
     gk = pack(g["ParticleIDs"][:], g["ParticleChildIDsNumber"][:]); order = np.argsort(gk, kind="stable"); gks = gk[order]
     pos = np.searchsorted(gks, keys); pos[pos >= gks.size] = 0
     found = gks[pos] == keys
     check(bool(found.all()), "every member is a gas cell of the snapshot (%d of %d)" % (found.sum(), keys.size))
-    nh_all = g["Density"][:].astype(np.float64) * (um / h) / (ul / h) ** 3 / a ** 3 * xh / PROTONMASS
+    nh_all = g["Density"][:].astype(np.float64) * um / ul ** 3 / a ** 3 * xh / PROTONMASS
     fh2_all = 2.0 * g["SGChemTracAbund"][:, 0].astype(np.float64)
     tol = 1e-9
     sel = np.ones(nh_all.size, bool); near = np.zeros(nh_all.size, bool)
@@ -177,7 +181,7 @@ def snapshot(outdir, num, snapname):
                     exp[q] = best
         check(np.array_equal(exp, f["Clusters/ClusterCloudNr"][:]), "ClusterCloudNr recomputed from the star lists and the cluster catalogue (%d clusters, %d inside a cloud)" % (clen.size, (exp >= 0).sum()))
     # report
-    msun = (um / h) / 1.989e33; kpc_phys = (ul / h) / 3.085678e21 * a
+    msun = um / 1.989e33; kpc_phys = ul / 3.085678e21 * a
     mass = cl["CloudMass"][:] * msun
     print("REPORT %s z=%.2f: selection n_H >= %g, f_H2 >= %g, whole group %d: selected cells %d in groups (%.3e Msun), %d in the volume; search sets %d searched, %d below the minimum, %d failed; linked sets %d" % (
         snapname.split("/")[-1], 1 / a - 1, par["MinDensityNH"], par["MinH2Fraction"], par["SearchWholeGroup"], hd["Nselected_InGroups"], hd["MassSelected_InGroups"] * msun, hd["Nselected_AllCells"],
@@ -211,8 +215,38 @@ def same(a, b):
     check(not diff, "identical: %s and %s%s" % (a, b, "" if not diff else "; differing: " + ", ".join(diff[:12])))
 
 
+def close(a, b, rtol):
+    """same objects; integer and string data and attributes identical; floating-point ones within rtol (relative)"""
+    fa, fb = h5py.File(a, "r"), h5py.File(b, "r"); na, nb = [], []
+    fa.visit(na.append); fb.visit(nb.append); diff = []; worst = 0.0
+
+    def eq(x, y):
+        nonlocal worst
+        x, y = np.asarray(x), np.asarray(y)
+        if x.shape != y.shape:
+            return False
+        if x.dtype.kind == "f" and y.dtype.kind == "f":
+            d = np.abs(x.astype(np.float64) - y.astype(np.float64)); s = np.maximum(np.abs(x.astype(np.float64)), np.abs(y.astype(np.float64)))
+            r = float(np.max(np.where(d > 0, d / np.where(s > 0, s, 1.0), 0.0))) if d.size else 0.0
+            worst = max(worst, r); return r <= rtol
+        return np.array_equal(x, y)
+    if sorted(na) != sorted(nb):
+        diff.append("object lists differ")
+    for name in ["/"] + na:
+        if name != "/" and name not in fb:
+            continue
+        xa, xb = dict(fa[name].attrs), dict(fb[name].attrs)
+        if sorted(xa) != sorted(xb) or any(not eq(xa[k], xb[k]) for k in xa if k in xb):
+            diff.append("attributes of " + name)
+        if isinstance(fa[name], h5py.Dataset) and not eq(fa[name][...], fb[name][...]):
+            diff.append(name)
+    check(not diff, "equal within %g (largest relative difference %.2e; integers exact): %s and %s%s" % (rtol, worst, a, b, "" if not diff else "; differing: " + ", ".join(diff[:12])))
+
+
 if __name__ == "__main__":
-    if len(sys.argv) >= 4 and sys.argv[1] == "structure":
+    if len(sys.argv) >= 5 and sys.argv[1] == "close":
+        close(sys.argv[2], sys.argv[3], float(sys.argv[4]))
+    elif len(sys.argv) >= 4 and sys.argv[1] == "structure":
         structure(sys.argv[2], int(sys.argv[3]))
     elif len(sys.argv) >= 5 and sys.argv[1] == "snapshot":
         snapshot(sys.argv[2], int(sys.argv[3]), sys.argv[4])
