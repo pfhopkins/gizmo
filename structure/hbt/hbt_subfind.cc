@@ -175,13 +175,14 @@ std::vector<int> hbt_previous_catalogues(int num)
 }
 
 /* the catalogue-only outputs earlier than now keep their numbers; the next one follows them (also after a restart from an earlier time) */
-int hbt_next_catalogue_only_number(void)
+int hbt_next_catalogue_only_number(double scheduled)
 {
     int n = HBT_CATALOGUE_ONLY_FIRST;
     if(ThisTask == 0)
     {
         std::vector<std::pair<int, double> > list; hbt_sf_read_index(list);
         for(const auto &e : list) {if(e.first >= HBT_CATALOGUE_ONLY_FIRST && e.second < All.Time && e.first + 1 > n) {n = e.first + 1;}}
+        for(const auto &e : list) {if(e.second >= scheduled * (1. - 1e-12) && e.second <= All.Time) {n = -1;}}
     }
     MPI_Bcast(&n, 1, MPI_INT, 0, MPI_COMM_WORLD);
     return n;

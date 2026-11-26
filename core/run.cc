@@ -1129,7 +1129,8 @@ void calculate_non_standard_physics(void)
 #if defined(FOF) && defined(SUBFIND_HBT)
     if(All.TimeBetOnTheFlySubfind > (All.ComovingIntegrationOn ? 1. : 0.) && All.Time >= All.TimeNextOnTheFlySubfind)
     {   /* catalogue-only output of the finders between snapshots (denser history than the snapshots give) */
-        fof_fof(hbt_next_catalogue_only_number());
+        const int hbt_nr = hbt_next_catalogue_only_number(All.TimeNextOnTheFlySubfind);   /* -1: a snapshot's catalogue was written since the scheduled time */
+        if(hbt_nr >= 0) {fof_fof(hbt_nr);}
         while(All.Time >= All.TimeNextOnTheFlySubfind) {if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlySubfind *= All.TimeBetOnTheFlySubfind;} else {All.TimeNextOnTheFlySubfind += All.TimeBetOnTheFlySubfind;}}
     }
 #endif

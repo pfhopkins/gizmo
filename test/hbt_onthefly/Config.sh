@@ -1,0 +1,6 @@
+OUTPUT_IN_DOUBLEPRECISION
+FOF
+FOF_PRIMARY_LINK_TYPES=2
+FOF_GROUP_MIN_SIZE=32
+LINKLENGTH=0.045                   # 0.25 kpc for these particles (mean mass 4.8e-6, Omega0 = 1, h = 1)
+SUBFIND_HBT
