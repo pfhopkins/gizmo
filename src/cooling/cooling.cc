@@ -72,6 +72,7 @@ KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, str
 #include "../sidm/dm_fluid_functions.h"      /* set_dark_eos_pressure (called from set_eos_pressure_impl above; also pulled via eos_functions.h transitively but explicit is clearer) */
 #include "../sidm/dm_cooling_functions.h"    /* HYDRO_MULTIFLUID_DM_COOLING cooling chain + do_dark_cooling_for_particle (DMCoolTables defined above) */
 #include "./cooling.h"
+#include "../system/loop_routes.h"   /* OUTPUT_LOOP_ROUTES */
 /* evaluate_NH_from_GradRho — single source in predict_functions.h */
 #include "../core/predict_functions.h"
 /* CR utility functions (cosmic_ray_utilities.cc is not GPU_OBJS) */
@@ -524,6 +525,7 @@ void cooling_parent_routine(void)
         gizmo_gpu_kernel_launch("cooling_loop", count, KOKKOS_LAMBDA(int j) {
             do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc, krep + j);
         }, batch_start);
+        loop_route_count("cooling", std::is_same<Kokkos::DefaultExecutionSpace, Kokkos::DefaultHostExecutionSpace>::value ? LOOP_ROUTE_HOST_KERNEL : LOOP_ROUTE_DEVICE_KERNEL, count); /* OUTPUT_LOOP_ROUTES */
         cooling_fold_reports(reports, count);
 
 
@@ -630,6 +632,7 @@ void cooling_parent_routine(void)
     {
         do_the_cooling_for_particle(cool_indices[j], P, CellP, &host_reports[j]);
     }
+    loop_route_count("cooling", LOOP_ROUTE_HOST_PLAIN, N_active); /* OUTPUT_LOOP_ROUTES */
     cooling_fold_reports(host_reports.data(), N_active);
 #ifdef TEST_COOLING_ADDS_1PCT_HEAT_AFTER_CHEMISTRY /* test only: unbooked heat the energy trace must report */
     for(int j = 0; j < N_active; j++) {CellP[cool_indices[j]].InternalEnergy *= 1.01; CellP[cool_indices[j]].InternalEnergyPred *= 1.01;}
