@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """ICs for test/hbt_onthefly (kpc, km/s, 1e10 Msun): a Plummer halo of 2000 particles (1e8 Msun, scale 1 kpc) at rest and a
 satellite of 300 particles (1e7 Msun, scale 0.2 kpc) 6 kpc away, falling in at 6 km/s. Type 1. IDs 1..2000 halo, 2001..2300
-satellite."""
+satellite. Type 4: a cluster of 60 stars (IDs 2301..2360) at the halo's centre and one of 40 (2361..2400) at the satellite's, 10 Msun
+each, Plummer scale 0.5 pc, for SUBCLUSTER."""
 import numpy as np, h5py
 
 G = 43007.1
@@ -41,6 +42,12 @@ def main():
             h.attrs[k] = 0
         g = f.create_group("PartType1")
         g["Coordinates"] = X; g["Velocities"] = V; g["Masses"] = M; g["ParticleIDs"] = np.arange(1, n + 1, dtype=np.uint64)
+        # two star clusters for SUBCLUSTER: 60 stars at the halo centre, 40 at the satellite's centre; 10 Msun each, Plummer scale 0.5 pc
+        xs1, vs1 = plummer(rng, 60, 5e-4, 6e-8); xs2, vs2 = plummer(rng, 40, 5e-4, 4e-8)
+        XS = np.concatenate([xs1 + X[:2000].mean(0), xs2 + X[2000:].mean(0)]); VS = np.concatenate([vs1 + V[:2000].mean(0), vs2 + V[2000:].mean(0)])
+        ns = len(XS); h.attrs["NumPart_ThisFile"] = [0, n, 0, 0, ns, 0]; h.attrs["NumPart_Total"] = [0, n, 0, 0, ns, 0]
+        s = f.create_group("PartType4")
+        s["Coordinates"] = XS; s["Velocities"] = VS; s["Masses"] = np.full(ns, 1e-9); s["ParticleIDs"] = np.arange(n + 1, n + ns + 1, dtype=np.uint64)
 
 
 if __name__ == "__main__":
