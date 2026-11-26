@@ -12,6 +12,7 @@ struct subcluster_catalogue
 {
     /* per cluster */
     std::vector<long> nstar, nmultiple, member_offset, host;
+    std::vector<long> fof_nstar; std::vector<double> fof_mass;   /* the star FOF group (candidate) the cluster was unbound from: stars, stellar mass */
     std::vector<double> mass, pos, vel, rhalf, sigma, gas_mass; /* pos: comoving, of the member at the potential minimum; vel: code units, mass-weighted;
                                                                   rhalf: physical, half the stellar mass about pos; sigma: physical, 3D, of the bound
                                                                   nodes; gas_mass: gas counted in the potential */
@@ -151,6 +152,7 @@ static inline int subcluster_process_candidate(const subcluster_params &sp, cons
     cat.member_offset.push_back((long)cat.member.size());
     for(long i : ms) {cat.member.push_back(idx[i]);}
     cat.nstar.push_back((long)ms.size()); cat.mass.push_back(mtot); cat.rhalf.push_back(a * rhalf); cat.sigma.push_back(sqrt(s2 / mtot)); cat.gas_mass.push_back(gmass); cat.host.push_back(host);
+    {double mf = 0; for(long i = 0; i < n; i++) {mf += q.mass[idx[i]];} cat.fof_nstar.push_back(n); cat.fof_mass.push_back(mf);}
     for(int k = 0; k < 3; k++)
     {
         double x = nd.pos[3 * pmin + k] + q.pos[3 * idx[0] + k];
