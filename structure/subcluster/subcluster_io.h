@@ -10,7 +10,7 @@
    /Cluster     ClusterLen, ClusterOffset, ClusterMass, ClusterPos, ClusterVel, ClusterHalfmassRad, ClusterVelDisp,
                 ClusterJacobiRad (0: undefined), ClusterHostDistance, ClusterGasMass, ClusterAge{Mean,Std,Min,Max},
                 ClusterMetallicity{Mean,Std,Min,Max}, ClusterNmultiples, ClusterMostBoundKey, ClusterHostSubhaloNr
-                (-1: the group's stars bound to no subhalo), ClusterHostGroupNr, ClusterHostMostBoundKey,
+                (the subhalo with most of the member mass; -1: most of it bound to no subhalo), ClusterHostGroupNr, ClusterHostMostBoundKey,
                 ClusterPrevNr (-1: none), ClusterTracked
    /IDs         ParticleIDs, ParticleChildIDsNumber: members, cluster after cluster, most bound first
    /Multiples   MultipleCluster, MultipleMemberA, MultipleMemberB (index into /IDs, or -(row + 1)),
@@ -48,7 +48,7 @@ static inline std::vector<std::pair<std::string, double> > subcluster_param_list
     add("GasInBindingEnergy", sp.gas_in_binding_energy); add("GasAttachLengthPhysical", sp.gas_attach_length); add("StarSofteningPhysical", sp.star_softening);
     add("StarSofteningOverride", sp.star_softening_override); add("KernelRadiusPerSoftening", sp.kernel_radius_per_softening); add("JacobiFactor", sp.jacobi_factor);
     add("UnbindMinRemovedPerPass", (double)sp.unbind_min_removed); add("MinHostStars", (double)sp.min_host_stars); add("MinHostStellarMass", sp.min_host_stellar_mass);
-    add("TrackPrevious", sp.track_previous);
+    add("TrackPrevious", sp.track_previous); add("SearchPerHost", sp.search_per_host);
     add("GravityConstant", up.G); add("UnbindFracFrameUpdate", up.frac_frame_update); add("UnbindFracPotentialUpdate", up.frac_potential_update); add("UnbindMaxIter", up.max_iter);
     add("TreeTheta", tp.theta); add("TreeLeafSize", tp.leaf_size); add("TreeDirectBelow", (double)tp.direct_below);
     add("TrackNumMostBound", hp.ntrack); add("TrackWeightExponent", hp.exponent); add("TrackLineage", hp.lineage); add("TrackShareWeight", hp.share_weight);
