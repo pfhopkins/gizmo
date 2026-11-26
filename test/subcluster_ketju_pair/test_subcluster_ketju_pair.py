@@ -31,18 +31,23 @@ def _last_catalogue(outdir):
     with h5py.File(cats[-1], "r") as f:
         ln = f["Cluster/ClusterLen"][...]; ids = f["IDs/ParticleIDs"][...]
         mult = {k: f[f"Multiples/{k}"][...] for k in ("MultipleMemberA", "MultipleMemberB", "MultipleSemiMajorAxis", "MultipleEccentricity")}
-        return ln, ids, mult, float(f["Header"].attrs["Time"])
+        time = float(f["Header"].attrs["Time"])
+    with h5py.File(cats[-1].replace("subcluster_tab", "fof_subhalo_tab"), "r") as g:
+        nfof = int(g["Group/GroupLenType"][0, 4])   # stars FOF linked into the (one) group: what the cluster search gets
+    return ln, ids, mult, time, nfof
 
 
 @pytest.mark.parametrize("flags,pair_found", [((), True), (("SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS",), False)])
 def test_subcluster_ketju_pair(flags, pair_found):
     subprocess.run([sys.executable, "make_subcluster_ketju_pair_ics.py"], cwd=TEST_DIR, check=True)
     build_and_run_test(TEST_NAME, 2, 1, extra_config_flags=flags)
-    ln, ids, mult, time = _last_catalogue(variant_output_dir(TEST_NAME, flags))
-    print(f"flags {flags}: time {time:g}, clusters {ln.tolist()}, binary stars in the catalogue {sorted(set(ids.tolist()) & {1, 2})}, "
+    ln, ids, mult, time, nfof = _last_catalogue(variant_output_dir(TEST_NAME, flags))
+    print(f"flags {flags}: time {time:g}, stars in the FOF group {nfof}, clusters {ln.tolist()}, binary stars in the catalogue {sorted(set(ids.tolist()) & {1, 2})}, "
           f"multiples {len(mult['MultipleMemberA'])}, sma/AU {(mult['MultipleSemiMajorAxis'] / AU).tolist()}, ecc {mult['MultipleEccentricity'].tolist()}")
     assert time > 1.5e-6, "the last catalogue is not from the end of the run"
-    assert len(ln) == 1 and ln[0] >= 80, f"expected one cluster with most of the 100 stars: {ln}"
+    # FOF with 0.5 pc links the inner part of the Plummer sphere; the cluster is all of it (cold enough that no single star is unbound),
+    # without the binary in the control
+    assert nfof >= 60 and len(ln) == 1 and ln[0] == nfof - (0 if pair_found else 2), f"expected one cluster of the {nfof} linked stars: {ln}"
     if pair_found:
         assert {1, 2} <= set(ids.tolist()), "the binary stars are not members"
         assert len(mult["MultipleMemberA"]) == 1, "expected exactly one multiple"
