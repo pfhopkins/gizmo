@@ -640,6 +640,10 @@ attempt_start:
             double ybdf[CHEM_NSPEC];
             int flag = bdf.solve(bdf_rhs, t_start + dt, ybdf, &tret);
             if (force == 100) flag = CVB_ERR_FAILURE;          // test: every substep rejected
+#ifdef SGCHEM_PRINT_CVODE_ERRORS
+            if (flag < 0) printf("[CVODE] cell %ld: integration to t=%g failed with flag %d at t=%g, h=%g\n",
+                                 c.id_current, t_start + dt, flag, bdf.tn, bdf.next_h);
+#endif
             c.st.substeps++;
             if (c.fatal_code) { retcode = c.fatal_code; goto out; }
             if (c.st.nan_states > nan_before && nan_states0 == nan_before) {
