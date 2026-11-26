@@ -338,6 +338,68 @@ int main()
         check("T-S12 three equal shares (unbound, 9, 4): the lower subhalo number (4)", subcluster_majority_host(o5, 3, m3, s5) == 4, 0, 0);
         check("T-S12 no member: -1", subcluster_majority_host(all8, 0, m, s3) == -1, 0, 0);
     }
+    { /* T-S13 (KETJU force law): pair kernel with chains, direct sum and tree */
+        const hbt_gizmo_pair_potential phi{};
+        Set k; const double xa[3] = {0, 0, 0}, xb[3] = {0.1, 0, 0}, xc[3] = {0, 0.1, 0}, xd[3] = {0, 0, 0.1};
+        k.add(xa, zero, 1, 1.0); k.add(xb, zero, 1, 1.0); k.add(xc, zero, 1, 1.0); k.add(xd, zero, 1, 1.0);
+        const long long kc[4] = {5, 5, 7, 0}; hbt_particles q = k.view(); const long src1[1] = {1}, src2[1] = {2}, src3[1] = {3};
+        const double soft = phi(0.1, 1.0), newton = phi(0.1, 0.);
+        check("T-S13 without chain numbers every pair is softened", hbt_potential_row(0, src1, 1, q, 0., phi) == soft, soft, soft);
+        q.chain = kc;
+        check("T-S13 two stars of one chain: unsoftened (-1/r)", hbt_potential_row(0, src1, 1, q, 0., phi) == newton && fabs(newton + 10.) < 1e-12 && soft > newton, newton, -10);
+        check("T-S13 stars of two different chains: softened", hbt_potential_row(0, src2, 1, q, 0., phi) == soft && hbt_potential_row(2, src1, 1, q, 0., phi) == soft, 0, 0);
+        check("T-S13 a chain star and a star in no chain: softened", hbt_potential_row(0, src3, 1, q, 0., phi) == soft && hbt_potential_row(3, src1, 1, q, 0., phi) == soft, 0, 0);
+        /* tree against direct sum with chains: 4000 stars in clumps, kernel radius 0.5, chains of 2 to 6 neighbours and close pairs of different chains */
+        Set t; std::vector<long long> tc;
+        for(int c = 0; c < 800; c++)
+        {
+            const double cx[3] = {20 * rnd(), 20 * rnd(), 20 * rnd()}; const int nmem = 2 + (int)(5 * rnd());
+            for(int j = 0; j < 5; j++) {double x[3]; random_direction(0.2 * rnd(), x); for(int d = 0; d < 3; d++) {x[d] += cx[d];} t.add(x, zero, 0.5 + rnd(), 0.5); tc.push_back(j < nmem ? (j < 3 ? 1000 + c : 5000 + c) : 0);}
+        }
+        hbt_particles tq = t.view(); tq.chain = tc.data(); std::vector<long> all = iota(t.n()); std::vector<double> pd(t.n()), pt(t.n()), pn(t.n());
+        hbt_direct_potential<hbt_gizmo_pair_potential> dir; dir.q = tq; dir.box = 0; dir.phi = phi; dir.sum(all.data(), t.n(), all.data(), t.n(), pd.data());
+        hbt_tree_params tp = hbt_tree_params_default(); tp.direct_below = 10; tp.theta = 0.;   /* everything opened: exact */
+        hbt_tree_potential<hbt_gizmo_pair_potential> tr; tr.q = tq; tr.box = 0; tr.phi = phi; tr.par = tp; tr.sum(all.data(), t.n(), all.data(), t.n(), pt.data());
+        hbt_particles nq = t.view(); dir.q = nq; dir.sum(all.data(), t.n(), all.data(), t.n(), pn.data());
+        double worst = 0, effect = 0; for(long i = 0; i < t.n(); i++) {worst = std::max(worst, fabs(pt[i] / pd[i] - 1)); effect = std::max(effect, fabs(pn[i] / pd[i] - 1));}
+        check("T-S13 tree = direct sum with chain numbers (everything opened), largest relative difference", worst <= 1e-12, worst, 1e-12);
+        tp.theta = 0.5; tr.par = tp; tr.sum(all.data(), t.n(), all.data(), t.n(), pt.data()); worst = 0; for(long i = 0; i < t.n(); i++) {worst = std::max(worst, fabs(pt[i] / pd[i] - 1));}
+        check("T-S13 tree at theta 0.5 with chain numbers: error as without (below 1%)", worst <= 1e-2, worst, 1e-2);
+        check("T-S13 control: ignoring the chains changes the potential by up to", effect > 0.1, effect, 0.1);
+    }
+    { /* T-S13b: a compact cluster with hard binaries below the softening: 60 circular 1 + 1 Msun binaries of 30 AU and 80 single stars, softening 0.1 pc (kernel 0.28 pc),
+         Plummer scale 0.3 pc; orbital speed of a binary star 3.9 km/s, escape speed of the cluster about 2.4 km/s. The same set unbound both ways. */
+        Set c; add_plummer(c, 140, 1.0, 0.3, 0.28, zero, zero, 200., 1.0);
+        Set s; std::vector<long long> chain; const double sep = 30. / 206264.806, vb = sqrt(GN * 2. / sep);
+        for(long i = 0; i < 140; i++)
+        {
+            const double *x = c.pos.data() + 3 * i, *v = c.vel.data() + 3 * i;
+            if(i >= 60) {s.add(x, v, 1.0, 0.28); chain.push_back(0); continue;}
+            double d[3], r[3], e[3]; random_direction(1., d); random_direction(1., r);
+            e[0] = d[1] * r[2] - d[2] * r[1]; e[1] = d[2] * r[0] - d[0] * r[2]; e[2] = d[0] * r[1] - d[1] * r[0];
+            const double en = sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+            for(int sgn = -1; sgn <= 1; sgn += 2)
+            {
+                double xs[3], vs[3]; for(int k = 0; k < 3; k++) {xs[k] = x[k] + sgn * 0.5 * sep * d[k]; vs[k] = v[k] + sgn * 0.5 * vb * e[k] / en;}
+                s.add(xs, vs, 1.0, 0.28); chain.push_back(100 + i);
+            }
+        }
+        /* stars 0..119: the binaries (pairs 2j, 2j + 1), 120..199: singles */
+        hbt_unbind_params up = hbt_unbind_params_default(); up.G = GN;
+        std::vector<long> stars = iota(200), nogas;
+        subcluster_catalogue soft, aware; hbt_particles qs = s.view(), qa = s.view(); qa.chain = chain.data();
+        subcluster_search(def, up, hbt_tree_params_default(), qs, stars.data(), 200, nogas.data(), 0, hbt_gizmo_pair_potential(), 0, soft);
+        subcluster_search(def, up, hbt_tree_params_default(), qa, stars.data(), 200, nogas.data(), 0, hbt_gizmo_pair_potential(), 0, aware);
+        const long ns = soft.ncluster() ? soft.nstar[0] : 0, na = aware.ncluster() ? aware.nstar[0] : 0, bs = soft.ncluster() ? count_in(soft, 0, 0, 120) : 0, ba = aware.ncluster() ? count_in(aware, 0, 0, 120) : 0;
+        printf("T-S13b: softened throughout: %ld clusters, %ld stars (%ld binary stars), %ld multiples; force law of the run: %ld clusters, %ld stars (%ld binary stars), %ld multiples\n",
+               soft.ncluster(), ns, bs, (long)soft.mult_a.size(), aware.ncluster(), na, ba, (long)aware.mult_a.size());
+        check("T-S13b force law of the run: one cluster with at least 95% of the 200 stars", aware.ncluster() == 1 && na >= 190, na, 190);
+        check("T-S13b ... with at least 58 of the 60 binaries as multiples", (long)aware.mult_a.size() >= 58 && ba >= 116, aware.mult_a.size(), 58);
+        double smed = 0; {std::vector<double> a(aware.mult_sma); if(!a.empty()) {std::sort(a.begin(), a.end()); smed = a[a.size() / 2];}}
+        check("T-S13b ... their semi-major axis: median within 2% of 30 AU", fabs(smed / sep - 1) <= 0.02, smed / sep, 1);
+        check("T-S13b softened throughout: no binary star is bound and no multiple is found", bs == 0 && soft.mult_a.empty(), bs, 0);
+        check("T-S13b softened throughout: the cluster is lost or has at most the 80 single stars", ns <= 80, ns, 80);
+    }
     printf("failures=%d\n", nfail);
     return nfail ? 1 : 0;
 }

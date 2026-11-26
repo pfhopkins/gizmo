@@ -54,8 +54,12 @@ static inline hbt_unbind_params hbt_unbind_params_default(void)
 }
 
 /* particle data as flat arrays; pos and vel hold 3 values per particle; h = kernel radius of compact support (0: Newtonian);
-   utherm = thermal energy per unit mass (0 for non-gas) */
-typedef struct {const double *pos, *vel, *mass, *h, *utherm;} hbt_particles;
+   utherm = thermal energy per unit mass (0 for non-gas); chain (optional, NULL: none): two particles with the same nonzero
+   chain number interact unsoftened (stars that KETJU integrates together), every other pair with max(h_i, h_j) */
+struct hbt_particles {const double *pos, *vel, *mass, *h, *utherm; const long long *chain = nullptr;};
+
+/* kernel radius of the pair (a, b) */
+KOKKOS_INLINE_FUNCTION double hbt_pair_radius(double ha, double hb, long long ca, long long cb) {return (ca != 0 && ca == cb) ? 0. : ((ha > hb) ? ha : hb);}
 
 KOKKOS_INLINE_FUNCTION double hbt_nearest(double dx, double box)
 {
@@ -63,19 +67,18 @@ KOKKOS_INLINE_FUNCTION double hbt_nearest(double dx, double box)
     return dx;
 }
 
-/* sum over sources s != p of mass_s * phi(r_ps, max(h_p, h_s)); phi(r, h) = potential of a unit mass for G = 1 (negative) */
+/* sum over sources s != p of mass_s * phi(r_ps, pair radius: max(h_p, h_s), 0 within a chain); phi(r, h) = potential of a unit mass for G = 1 (negative) */
 template <typename Kernel>
 KOKKOS_INLINE_FUNCTION double hbt_potential_row(long p, const long *src, long nsrc, const hbt_particles &q, double box, const Kernel &phi)
 {
     double sum = 0;
-    const double x = q.pos[3 * p], y = q.pos[3 * p + 1], z = q.pos[3 * p + 2], hp = q.h[p];
+    const double x = q.pos[3 * p], y = q.pos[3 * p + 1], z = q.pos[3 * p + 2], hp = q.h[p]; const long long cp = q.chain ? q.chain[p] : 0;
     for(long j = 0; j < nsrc; j++)
     {
         const long s = src[j];
         if(s == p) {continue;}
         const double dx = hbt_nearest(x - q.pos[3 * s], box), dy = hbt_nearest(y - q.pos[3 * s + 1], box), dz = hbt_nearest(z - q.pos[3 * s + 2], box);
-        const double hs = q.h[s];
-        sum += q.mass[s] * phi(sqrt(dx * dx + dy * dy + dz * dz), (hp > hs) ? hp : hs);
+        sum += q.mass[s] * phi(sqrt(dx * dx + dy * dy + dz * dz), hbt_pair_radius(hp, q.h[s], cp, cp ? q.chain[s] : 0));
     }
     return sum;
 }
