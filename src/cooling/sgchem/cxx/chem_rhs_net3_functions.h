@@ -276,7 +276,7 @@ KOKKOS_INLINE_FUNCTION int chem_rhs_net3(double /*t*/, const double* y_in, doubl
     const double ch73c = 0.20 * ch73;    // OH + H
     const double ch87a = 0.92 * ch87;    // CO + H
     const double ch87b = 0.08 * ch87;    // OH + C
-    struct { const double* p; double operator[](int k) const { return p[k - 1]; } }
+    struct { const double* p; KOKKOS_INLINE_FUNCTION double operator[](int k) const { return p[k - 1]; } }
         cst = {T.cst};                   // 1-based: cst[k] == cst(k)
     const double cst64a = 0.376 * cst[64];
 

@@ -244,9 +244,10 @@ static const struct SGChemDeviceData *SGChemDev = NULL;
 #endif
 void sgchem_set_device_data(const struct SGChemDeviceData *sg) {SGChemDev = sg;}
 #endif
-/* CHIMES and Grackle solve the cooling in host-only external libraries. Their builds cool on the host loop alone, and the
-   entry points that reach the library are compiled for the host only; every other build keeps them device-callable. */
-#if defined(CHIMES) || defined(COOL_GRACKLE)
+/* CHIMES and Grackle solve the cooling in host-only external libraries, and SGChem network 18 integrates with SUNDIALS
+   CVODE (cxx/chem_cool_net18.cc). Their builds cool on the host loop alone, and the entry points that reach the library are
+   compiled for the host only; every other build keeps them device-callable. */
+#if defined(CHIMES) || defined(COOL_GRACKLE) || (defined(SGCHEM) && (CHEMISTRYNETWORK == 18))
 #define COOLING_SOLVE_IN_HOST_LIBRARY
 #define COOLING_SOLVE_FUNCTION
 #else
