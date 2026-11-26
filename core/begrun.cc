@@ -2729,6 +2729,9 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.TimeInstantSN;
       id[nt++] = REAL;
 #endif
+#ifdef SUBCLOUD
+      if(nt > MAXTAGS) {printf("read_parameter_file: %d parameter tags exceed MAXTAGS = %d\n", nt, MAXTAGS); endrun(1216);}
+#endif
 
         if((fd = fopen(fname, "r")))
         {

@@ -68,10 +68,11 @@ static void subcloud_cell(int p, double *nh, double *fh2, double *temp, double *
 
 void subcloud_fill_member(int p, hbt_member_t &m)
 {
-    m.CloudNH = m.CloudFH2 = m.CloudTemp = m.CloudHsml = m.CloudMetal = m.CloudBirth = 0; m.CloudGen = (long long)P[p].ID_generation;
+    m.CloudNH = m.CloudFH2 = m.CloudTemp = m.CloudHsml = m.CloudMetal = m.CloudU = m.CloudBirth = 0; m.CloudGen = (long long)P[p].ID_generation;
     if(P[p].Type == 0)
     {
         subcloud_cell(p, &m.CloudNH, &m.CloudFH2, &m.CloudTemp, &m.CloudHsml);
+        m.CloudU = CellP[p].InternalEnergyPred;
 #ifdef METALS
         m.CloudMetal = P[p].Metallicity[0];
 #endif
@@ -84,15 +85,16 @@ void subcloud_fill_member(int p, hbt_member_t &m)
 void subcloud_count_selected(void)
 {
     const subcloud_params sp = subcloud_gizmo_params();
-    long long nloc = 0; double mloc = 0;
+    long long nloc = 0, mloc = 0, mall = 0; /* mass in integer units of 1e-6 Msun: the sum does not depend on the task count */
     for(int p = 0; p < NumPart; p++)
     {
         if(P[p].Type != 0) {continue;}
         double nh, fh2, temp, hsml; subcloud_cell(p, &nh, &fh2, &temp, &hsml);
-        if(subcloud_selected(sp, nh, fh2, temp)) {nloc++; mloc += P[p].Mass;}
+        if(subcloud_selected(sp, nh, fh2, temp)) {nloc++; mloc += llround(P[p].Mass * UNIT_MASS_IN_SOLAR * 1.e6);}
     }
     MPI_Allreduce(&nloc, &SubcloudNselAll, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&mloc, &SubcloudMselAll, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(&mloc, &mall, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    SubcloudMselAll = (double)mall * 1.e-6 / UNIT_MASS_IN_SOLAR;
 }
 
 void subcloud_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *M, long long nm, const long long *msub, long long nsub,
@@ -113,7 +115,7 @@ void subcloud_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *M,
         if(!(M[i].Type == 0 || M[i].Type == 4)) {continue;}
         type[j] = M[i].Type; key[j] = hbt_key_make((uint64_t)M[i].ID, (uint64_t)M[i].Child); gen[j] = M[i].CloudGen; group[j] = (long long)M[i].GrNr - 1; sub[j] = msub[i];
         for(int k = 0; k < 3; k++) {pos[3 * j + k] = M[i].Pos[k]; vel[3 * j + k] = M[i].Vel[k];}
-        mass[j] = M[i].Mass; h[j] = M[i].H; u[j] = M[i].U; hsml[j] = M[i].CloudHsml; nh[j] = M[i].CloudNH; fh2[j] = M[i].CloudFH2; temp[j] = M[i].CloudTemp; metal[j] = M[i].CloudMetal; birth[j] = M[i].CloudBirth;
+        mass[j] = M[i].Mass; h[j] = M[i].H; u[j] = M[i].CloudU; hsml[j] = M[i].CloudHsml; nh[j] = M[i].CloudNH; fh2[j] = M[i].CloudFH2; temp[j] = M[i].CloudTemp; metal[j] = M[i].CloudMetal; birth[j] = M[i].CloudBirth;
         j++;
     }
     subcloud_input in;
