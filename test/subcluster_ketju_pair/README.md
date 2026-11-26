@@ -8,9 +8,9 @@ Setup: 100 stars of 0.5 Msun in a Plummer sphere (scale 0.5 pc, softening 0.1 pc
 0.5 pc through `LINKLENGTH`), SUBFIND_HBT and SUBCLUSTER run on the fly at the snapshots (t = 0, 1e-6, 2e-6; the binary
 period is 9.1e-7). 2 MPI ranks.
 
-- default: the last cluster catalogue has one cluster with both binary stars, and one multiple, the binary, with its
+- default: the last cluster catalogue has one cluster, all stars FOF linked (71 of the 102), with both binary stars, and one multiple, the binary, with its
   semi-major axis within 5% of 200 AU and eccentricity below 0.05.
-- control `SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS`: the binary stars are not members and there is no multiple (softened,
+- control `SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS`: the cluster is the linked stars without the binary (69); the binary stars are not members and there is no multiple (softened,
   their orbital speed is above the cluster's escape speed).
 
 Needs the KETJU install of `scripts/get_stella_deps.sh --ketju`.
