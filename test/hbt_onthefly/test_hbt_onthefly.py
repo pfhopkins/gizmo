@@ -73,6 +73,20 @@ def _cat(outdir, n):
     return f"{TEST_DIR}/{outdir}/groups_{n:03d}/fof_subhalo_tab_{n:03d}.hdf5"
 
 
+def _sc(outdir, n, kind="tab"):
+    """cluster catalogue (kind tab) or cluster link file (desc: next to the previous catalogue, prog: next to the current one)"""
+    return f"{TEST_DIR}/{outdir}/groups_{n:03d}/subcluster_{kind}_{n:03d}.hdf5"
+
+
+def _same_all(ra, rb, n, prev):
+    """halo and cluster catalogues n and their link files to prev (None: no links) identical between two output directories"""
+    files = [(_cat(ra, n), _cat(rb, n)), (_sc(ra, n), _sc(rb, n))]
+    if prev is not None:
+        for kind, m in (("prog", n), ("desc", prev)):
+            files += [(f"{TEST_DIR}/{ra}/groups_{m:03d}/subhalo_{kind}_{m:03d}.hdf5", f"{TEST_DIR}/{rb}/groups_{m:03d}/subhalo_{kind}_{m:03d}.hdf5"), (_sc(ra, m, kind), _sc(rb, m, kind))]
+    return {os.path.basename(b): d for a, b in files for d in [_same(a, b)] if d}
+
+
 @pytest.fixture(scope="module")
 def reference():
     if os.environ.get("GIZMO_TEST_SKIP_BUILD_RUN"):
@@ -103,6 +117,16 @@ def test_on_the_fly(reference):
         for which, m in (("desc", n - 1), ("prog", n)):
             assert os.path.exists(f"{TEST_DIR}/{reference}/groups_{m:03d}/subhalo_{which}_{m:03d}.hdf5"), f"no {which} file for {m}"
     assert merged is not None, "the satellite never became a second subhalo of the halo's group"
+    # SUBCLUSTER on the fly: both planted clusters at the first output (>= 80% of their stars), a cluster catalogue at every output,
+    # cluster link files for every pair, every planted cluster still found (with a progenitor) at the last output
+    with h5py.File(_sc(reference, 0), "r") as f:
+        ln = sorted(f["Cluster/ClusterLen"][...].tolist(), reverse=True); print("clusters at 000:", ln)
+        assert len(ln) == 2 and ln[0] >= 48 and ln[1] >= 32, f"planted clusters not found at the first output: {ln}"
+    for n in range(1, 7):
+        assert os.path.exists(_sc(reference, n)) and os.path.exists(_sc(reference, n, "prog")) and os.path.exists(_sc(reference, n - 1, "desc")), f"cluster files missing at {n}"
+    with h5py.File(_sc(reference, 6), "r") as f:
+        print("clusters at 006:", f["Cluster/ClusterLen"][...].tolist(), "previous", f["Cluster/ClusterPrevNr"][...].tolist())
+        assert f["Cluster/ClusterLen"].shape[0] >= 1 and (f["Cluster/ClusterPrevNr"][...] >= 0).all(), "a cluster at the last output has no progenitor"
     index = open(f"{TEST_DIR}/{reference}/hbt_catalogues.txt").read().split()
     assert [int(x) for x in index[0::2]] == list(range(7))
 
@@ -115,29 +139,29 @@ def test_restart_files(reference):
     for n in range(1, 7):
         snap = _same(f"{TEST_DIR}/{reference}/snapshot_{n:03d}.hdf5", f"{TEST_DIR}/out_b/snapshot_{n:03d}.hdf5")
         assert not snap, f"the simulation itself is not reproduced across the restart (snapshot {n}): {snap[:5]}"
-        diff = _same(_cat(reference, n), _cat("out_b", n))
-        assert not diff, f"catalogue {n} after the restart differs: {diff[:8]}"
-        for which in ("desc", "prog"):
-            m = n - 1 if which == "desc" else n
-            assert not _same(f"{TEST_DIR}/{reference}/groups_{m:03d}/subhalo_{which}_{m:03d}.hdf5", f"{TEST_DIR}/out_b/groups_{m:03d}/subhalo_{which}_{m:03d}.hdf5")
+        diff = _same_all(reference, "out_b", n, n - 1)
+        assert not diff, f"halo or cluster catalogue / links {n} after the restart differ: {diff}"
 
 
 @pytest.mark.parametrize("nranks", [1, 2, 4])
 def test_snapshot_run(reference, nranks):
     out = f"out_c{nranks}"; os.makedirs(f"{TEST_DIR}/{out}/groups_005")
     shutil.copy(f"{TEST_DIR}/{reference}/snapshot_006.hdf5", f"{TEST_DIR}/{out}/"); shutil.copy(_cat(reference, 5), f"{TEST_DIR}/{out}/groups_005/")
+    shutil.copy(_sc(reference, 5), f"{TEST_DIR}/{out}/groups_005/")
     _gizmo(f"c{nranks}", nranks, "3", "6", OutputDir=out)
     with h5py.File(_cat(out, 6), "r") as f:
         assert f["Header"].attrs["PreviousCatalogueNumber"] == 5
-    diff = _same(_cat(reference, 6), _cat(out, 6))
-    assert not diff, f"snapshot run on {nranks} ranks differs from the on-the-fly catalogue: {diff[:8]}"
-    assert not _same(f"{TEST_DIR}/{reference}/groups_006/subhalo_prog_006.hdf5", f"{TEST_DIR}/{out}/groups_006/subhalo_prog_006.hdf5"), "progenitor links differ"
-    assert not _same(f"{TEST_DIR}/{reference}/groups_005/subhalo_desc_005.hdf5", f"{TEST_DIR}/{out}/groups_005/subhalo_desc_005.hdf5"), "descendant links differ"
+    with h5py.File(_sc(out, 6), "r") as f:
+        assert f["Header"].attrs["PreviousCatalogue"] in (b"subcluster_tab_005.hdf5", "subcluster_tab_005.hdf5"), "the snapshot run's clusters did not use catalogue 005"
+    # post-processing = on the fly at the same state: halo and cluster catalogues and all four link files identical (Uli 2026-11-26)
+    diff = _same_all(reference, out, 6, 5)
+    assert not diff, f"snapshot run on {nranks} ranks differs from the on-the-fly files: {diff}"
 
 
 def test_snapshot_restart(reference):
     out = "out_d"; os.makedirs(f"{TEST_DIR}/{out}/groups_003")
     shutil.copy(f"{TEST_DIR}/{reference}/snapshot_003.hdf5", f"{TEST_DIR}/{out}/"); shutil.copy(_cat(reference, 3), f"{TEST_DIR}/{out}/groups_003/")
+    shutil.copy(_sc(reference, 3), f"{TEST_DIR}/{out}/groups_003/")
     open(f"{TEST_DIR}/{out}/hbt_catalogues.txt", "w").write(open(f"{TEST_DIR}/{reference}/hbt_catalogues.txt").read())
     _gizmo("d", 4, "2", OutputDir=out, InitCondFile=f"{out}/snapshot_003")
     new = [c for c in sorted(glob.glob(f"{TEST_DIR}/{out}/groups_*/fof_subhalo_tab_*.hdf5")) if abs(h5py.File(c, "r")["Header"].attrs["Time"] - 0.4) < 1e-6]
@@ -147,6 +171,10 @@ def test_snapshot_restart(reference):
         assert f["Header"].attrs["PreviousCatalogueNumber"] == 3 and f["Header"].attrs["MembersWithPreviousSubhalo"] > 0
         assert f["Header"].attrs["Nsubhalos_Total"] == r["Header"].attrs["Nsubhalos_Total"] and np.array_equal(f["Subhalo/SubhaloNrPrev"][...], r["Subhalo/SubhaloNrPrev"][...])
         assert np.all(np.abs(f["Subhalo/SubhaloLen"][...] / r["Subhalo/SubhaloLen"][...] - 1) <= 0.01)
+    sc = new[0].replace("fof_subhalo_tab_", "subcluster_tab_")
+    with h5py.File(sc, "r") as f, h5py.File(_sc(reference, 4), "r") as r:
+        print("clusters after the snapshot restart:", f["Cluster/ClusterLen"][...].tolist(), f["Cluster/ClusterPrevNr"][...].tolist(), "on the fly:", r["Cluster/ClusterLen"][...].tolist(), r["Cluster/ClusterPrevNr"][...].tolist())
+        assert np.array_equal(f["Cluster/ClusterPrevNr"][...], r["Cluster/ClusterPrevNr"][...]), "clusters after the snapshot restart are not linked to catalogue 003 as on the fly"
 
 
 def test_own_cadence(reference):
@@ -164,3 +192,12 @@ def test_own_cadence(reference):
     assert not glob.glob(f"{TEST_DIR}/out_e/snapshot_1*.hdf5"), "a catalogue-only output wrote a snapshot"
     for prev, cur in zip(rows, rows[1:]):
         assert os.path.exists(f"{TEST_DIR}/out_e/groups_{cur[1]:03d}/subhalo_prog_{cur[1]:03d}.hdf5") and os.path.exists(f"{TEST_DIR}/out_e/groups_{prev[1]:03d}/subhalo_desc_{prev[1]:03d}.hdf5")
+        assert os.path.exists(_sc("out_e", cur[1])) and os.path.exists(_sc("out_e", cur[1], "prog")) and os.path.exists(_sc("out_e", prev[1], "desc")), f"cluster files missing at {cur[1]}"
+        with h5py.File(_sc("out_e", cur[1]), "r") as f:
+            pc = f["Header"].attrs["PreviousCatalogue"]; pc = pc.decode() if isinstance(pc, bytes) else str(pc)
+            assert pc == f"subcluster_tab_{prev[1]:03d}.hdf5", f"cluster catalogue {cur[1]}: previous {pc}, expected {prev[1]}"
+    # no catalogue-only output at a time where a snapshot's catalogue was written (README promise)
+    st = [r[0] for r in snaps]
+    assert not any(abs(r[0] - t) < 1e-9 for r in extra for t in st), "a catalogue-only output at a snapshot time"
+    idx = open(f"{TEST_DIR}/out_e/hbt_catalogues.txt").read().split()
+    assert sorted(set(int(x) for x in idx[0::2])) == sorted(r[1] for r in rows), "hbt_catalogues.txt does not list exactly the catalogues on disk"
