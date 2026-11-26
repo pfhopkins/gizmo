@@ -8,10 +8,12 @@
    Runs on task 0 on the group members SUBFIND_HBT gathered there (stars are few; the kernels are those a distributed
    version will call per task). Clusters of the previous catalogue on disk are tracked through their member keys
    (subcluster_track.h). Particle data are not changed.
-   KETJU: stars in a chain (KetjuChainID, known on the fly; 0 in a snapshot run until the snapshot carries it) enter
-   the cluster search with kernel radius 0, so a pair of chain members is unsoftened while every pair with a star
-   outside a chain keeps the softened kernel (stars of two different chains are unsoftened with each other too;
-   they are farther apart than a kernel radius). The subhalo finder's inputs are not changed by this.
+   KETJU: the binding energy uses the force law of the run. Two stars of the same chain (KetjuChainID, on the fly and
+   from the snapshot) interact unsoftened, as MSTAR integrates them, unless the run keeps the star softening inside
+   chains (KetjuUseStarStarSoftening); every other pair, also two stars of different chains, is softened as in the
+   tree. Bound isolated pairs are found first and enter the unbinding as their centre of mass, so the internal energy
+   of a hard binary does not unbind it from the cluster. SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS: softened throughout.
+   The subhalo finder's inputs are not changed by this.
    A previous catalogue that cannot be read is passed over with a warning; the run goes on without it. */
 #include <mpi.h>
 #include <stdio.h>
@@ -60,17 +62,22 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
 
     /* flat arrays of the group members (index = global member index) */
     const size_t n = (size_t)nm;
-    std::vector<double> pos(3 * n + 3), vel(3 * n + 3), mass(n + 1), h(n + 1), u(n + 1), age(n + 1), met(n + 1); std::vector<hbt_key_t> pkey(n + 1);
+    std::vector<double> pos(3 * n + 3), vel(3 * n + 3), mass(n + 1), h(n + 1), u(n + 1), age(n + 1), met(n + 1); std::vector<hbt_key_t> pkey(n + 1); std::vector<long long> chain(n + 1, 0);
     for(size_t i = 0; i < n; i++)
     {
         for(int k = 0; k < 3; k++) {pos[3 * i + k] = M[i].Pos[k]; vel[3 * i + k] = M[i].Vel[k];}
-        mass[i] = M[i].Mass; h[i] = M[i].H;
-#ifndef SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS
-        if(M[i].Type == 4 && M[i].Chain != 0) {h[i] = 0;}   /* KETJU integrates these pairs unsoftened */
-#endif
+        mass[i] = M[i].Mass; h[i] = M[i].H; chain[i] = (M[i].Type == 4) ? (long long)M[i].Chain : 0;
         u[i] = M[i].U; age[i] = M[i].Age; met[i] = M[i].Metal; pkey[i] = hbt_key_make((uint64_t)M[i].ID, (uint64_t)M[i].Child);
     }
     hbt_particles q; q.pos = pos.data(); q.vel = vel.data(); q.mass = mass.data(); q.h = h.data(); q.utherm = u.data();
+    /* the force law the stars feel: with KETJU, stars of one chain interact unsoftened (unless the run keeps the star softening inside
+       chains, KetjuUseStarStarSoftening), every other pair softened; without KETJU all pairs softened */
+    int chains_unsoftened = 0;
+#if defined(KETJU_REGULARIZATION) && !defined(SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS)
+    chains_unsoftened = (All.KetjuUseStarStarSoftening == 0);
+#endif
+    if(chains_unsoftened) {q.chain = chain.data();}
+    sp.chains_unsoftened = chains_unsoftened;
 
     /* subhalo of every member (-1: bound to none) */
     std::vector<long long> msub(n + 1, -1);

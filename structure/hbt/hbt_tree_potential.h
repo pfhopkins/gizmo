@@ -41,6 +41,7 @@ typedef struct
     const long *npart;              /* per node: particles in its subtree, first .. first + npart - 1 */
     const double *x, *m, *h;        /* per source in Morton order: unwrapped position (3), mass, kernel radius */
     const long *id;                 /* per source in Morton order: particle index */
+    const long long *chain;         /* per source in Morton order: chain number (hbt_particles), NULL: none */
 } hbt_tree_view;
 
 /* 1 if node i may be taken as a point mass for a target at xt with kernel radius ht; *r2 = squared distance to its centre of mass */
@@ -53,9 +54,10 @@ KOKKOS_INLINE_FUNCTION int hbt_tree_accept(const hbt_tree_view &t, long i, const
     return !inside && l * l < theta2 * (*r2) && (*r2) > reach * reach;
 }
 
-/* sum over the tree's sources s != self of mass_s * phi(r, max(ht, h_s)) at the unwrapped position xt */
+/* sum over the tree's sources s != self of mass_s * phi(r, pair radius) at the unwrapped position xt; ct: the target's chain number (0: none).
+   A node is a point mass only beyond every kernel radius involved, where the chain rule changes nothing. */
 template <typename Kernel>
-KOKKOS_INLINE_FUNCTION double hbt_tree_walk(const hbt_tree_view &t, const double *xt, double ht, long self, double theta2, const Kernel &phi)
+KOKKOS_INLINE_FUNCTION double hbt_tree_walk(const hbt_tree_view &t, const double *xt, double ht, long self, double theta2, const Kernel &phi, long long ct = 0)
 {
     double sum = 0;
     long i = 0;
@@ -73,7 +75,7 @@ KOKKOS_INLINE_FUNCTION double hbt_tree_walk(const hbt_tree_view &t, const double
             {
                 if(t.id[j] == self) {continue;}
                 const double ex = xt[0] - t.x[3 * j], ey = xt[1] - t.x[3 * j + 1], ez = xt[2] - t.x[3 * j + 2];
-                sum += t.m[j] * phi(sqrt(ex * ex + ey * ey + ez * ez), (ht > t.h[j]) ? ht : t.h[j]);
+                sum += t.m[j] * phi(sqrt(ex * ex + ey * ey + ez * ez), hbt_pair_radius(ht, t.h[j], ct, (ct != 0 && t.chain) ? t.chain[j] : 0));
             }
             i = t.skip[i];
         }
@@ -122,6 +124,7 @@ struct hbt_tree_storage
 {
     std::vector<double> com, cen, mass, hmax, len, rmax, x, m, h;
     std::vector<long> skip, first, count, npart, id, parent;
+    std::vector<long long> ch;   /* chain numbers in Morton order, empty without chains */
     std::vector<int> depth;
     double ref[3], lo[3], hi[3];   /* reference point of the unwrapping; extent of the unwrapped sources */
 
@@ -129,14 +132,14 @@ struct hbt_tree_storage
     {
         hbt_tree_view t; t.nnodes = (long)mass.size(); t.com = com.data(); t.cen = cen.data(); t.mass = mass.data(); t.hmax = hmax.data(); t.len = len.data();
         t.rmax = rmax.data(); t.npart = npart.data();
-        t.skip = skip.data(); t.first = first.data(); t.count = count.data(); t.x = x.data(); t.m = m.data(); t.h = h.data(); t.id = id.data();
+        t.skip = skip.data(); t.first = first.data(); t.count = count.data(); t.x = x.data(); t.m = m.data(); t.h = h.data(); t.id = id.data(); t.chain = ch.empty() ? NULL : ch.data();
         return t;
     }
 
     void build(const hbt_particles &q, double box, const long *src, long n, int leaf_size)
     {
         com.clear(); cen.clear(); mass.clear(); hmax.clear(); len.clear(); rmax.clear(); skip.clear(); first.clear(); count.clear(); npart.clear(); parent.clear(); depth.clear();
-        x.resize(3 * n); m.resize(n); h.resize(n); id.resize(n);
+        x.resize(3 * n); m.resize(n); h.resize(n); id.resize(n); ch.clear(); if(q.chain) {ch.resize(n > 0 ? n : 0);}
         for(int k = 0; k < 3; k++) {ref[k] = lo[k] = hi[k] = 0;}
         if(n <= 0) {return;}
         if(leaf_size < 1) {leaf_size = 1;}
@@ -168,7 +171,7 @@ struct hbt_tree_storage
         std::vector<uint64_t> skey(n);
         for(long j = 0; j < n; j++)
         {
-            const long i = ord[j]; skey[j] = key[i]; id[j] = src[i]; m[j] = q.mass[src[i]]; h[j] = q.h[src[i]];
+            const long i = ord[j]; skey[j] = key[i]; id[j] = src[i]; m[j] = q.mass[src[i]]; h[j] = q.h[src[i]]; if(q.chain) {ch[j] = q.chain[src[i]];}
             for(int k = 0; k < 3; k++) {x[3 * j + k] = u[3 * i + k];}
         }
         /* nodes in preorder with an explicit stack */
@@ -277,7 +280,7 @@ struct hbt_tree_potential
         {
             const long p = tgt[i]; double xt[3];
             for(int k = 0; k < 3; k++) {xt[k] = hbt_nearest(q.pos[3 * p + k] - store.ref[k], box);}
-            out[p] = hbt_tree_walk(t, xt, q.h[p], p, theta2, phi);
+            out[p] = hbt_tree_walk(t, xt, q.h[p], p, theta2, phi, q.chain ? q.chain[p] : 0);
         }
     }
 };

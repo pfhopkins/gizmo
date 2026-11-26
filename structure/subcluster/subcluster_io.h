@@ -52,7 +52,7 @@ static inline std::vector<std::pair<std::string, double> > subcluster_param_list
     add("GravityConstant", up.G); add("UnbindFracFrameUpdate", up.frac_frame_update); add("UnbindFracPotentialUpdate", up.frac_potential_update); add("UnbindMaxIter", up.max_iter);
     add("TreeTheta", tp.theta); add("TreeLeafSize", tp.leaf_size); add("TreeDirectBelow", (double)tp.direct_below);
     add("TrackNumMostBound", hp.ntrack); add("TrackWeightExponent", hp.exponent); add("TrackLineage", hp.lineage); add("TrackShareWeight", hp.share_weight);
-    add("SearchPerHost", sp.search_per_host);   /* new entries at the end: the order of the earlier ones is kept */
+    add("SearchPerHost", sp.search_per_host); add("KetjuChainPairsUnsoftened", sp.chains_unsoftened);   /* new entries at the end: the order of the earlier ones is kept */
     return v;
 }
 
