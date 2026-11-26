@@ -1176,13 +1176,12 @@ static hbt_star_t fof_star_record(int p)
     hbt_star_t s; memset(&s, 0, sizeof(s)); s.ID = P[p].ID; s.Child = P[p].ID_child_number; s.Remnant = -1;
     s.BirthMass = s.MaxStar = P[p].Mass * UNIT_MASS_IN_SOLAR;
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
-    {
-        double sum = 0, mx = 0;
-        for(int k = 0; k < N_STELLAR_MASS; k++) {const double ms = P[p].MstarSampleIMF[k]; if(ms > 0) {sum += ms; if(ms > mx) {mx = ms;} for(int t = 0; t < HBT_STAR_NTHRESH; t++) {if(ms >= thr[t]) {s.MassAbove[t] += ms;}}}}
-        if(sum > 0) {s.BirthMass = sum; s.MaxStar = mx;}
+    {   /* one star per particle: MstarSampleIMF[4] = birth mass [code], [0] = star mass [Msun]; other slots are bookkeeping */
+        const double mb = (P[p].MstarSampleIMF[4] > 0) ? P[p].MstarSampleIMF[4] * UNIT_MASS_IN_SOLAR : ((P[p].MstarSampleIMF[0] > 0) ? P[p].MstarSampleIMF[0] : s.BirthMass);
+        s.BirthMass = s.MaxStar = mb; for(int t = 0; t < HBT_STAR_NTHRESH; t++) {if(mb >= thr[t]) {s.MassAbove[t] = mb;}}
     }
 #else
-    for(int t = 0; t < HBT_STAR_NTHRESH; t++) {if(s.BirthMass >= thr[t]) {s.MassAbove[t] = s.BirthMass;}}
+    s.MaxStar = -1;   /* population particle: no single stars (MassAbove 0, BirthMass = current mass) */
 #endif
     for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = -1;}
 #if defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
