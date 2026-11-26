@@ -26,7 +26,11 @@
 #include <algorithm>
 
 #include "chem_types.h"
+#include "chem_driver_functions.h"
 #include "sgchem_consts.h"
+#include <unistd.h>
+void* chem_table_alloc(size_t bytes) { return std::malloc(bytes); }   // this host program: plain host memory for the tables
+void  chem_table_free(void* p) { std::free(p); }
 
 extern "C" void sgchem_fatal_(int* code) { std::printf("  [sgchem_fatal %d]\n", *code); std::exit(1); }
 
@@ -34,22 +38,44 @@ extern "C" void sgchem_fatal_(int* code) { std::printf("  [sgchem_fatal %d]\n", 
 #error "solver_failure covers networks 5 and 17"
 #endif
 
-extern thread_local long cxx_stat_substeps, cxx_stat_retries, cxx_stat_floor_hits;
-extern thread_local long chem_excess_states;
-extern thread_local long chem_clip_excess_fail[CHEM_NSPEC_MAX];
-extern thread_local long chem_excess_species[CHEM_NSPEC_MAX];
-extern thread_local long cxx_stat_failure_retries, cxx_stat_tnochem_finishes;
 #ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
-extern thread_local int chem_test_force_failure[2];
-extern thread_local double chem_test_retry_start_y[CHEM_NSPEC_MAX];
-extern thread_local double chem_test_retry_start_t;
-extern thread_local double chem_test_retry_start_tdust;
-extern thread_local std::string chem_test_last_dump;
-extern thread_local long chem_test_flag_rhs[5];
+// the test hooks of the cell (ChemCell test_*), set here before each solve and read back after it
+static int chem_test_force_failure[2] = {0, 0};
+static double chem_test_retry_start_y[CHEM_NSPEC_MAX];
+static double chem_test_retry_start_t = -1.0;
+static double chem_test_retry_start_tdust = -1.0;
+static long chem_test_flag_rhs[5] = {0, 0, 0, 0, 0};
 #endif
+static std::string chem_test_last_dump;   // the last full cell dump the solve printed
+
+// one solve with the hooks handed in and out; its printed output is passed through, and the last cell dump in it kept
+static int evolve_hooked(double dt, double dl, double yn, double divv, double* e, double* y, ChemCell& c)
+{
+#ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
+    for (int a = 0; a < 2; a++) c.test_force_failure[a] = chem_test_force_failure[a];
+    for (int k = 0; k < 5; k++) c.test_flag_rhs[k] = chem_test_flag_rhs[k];
+    c.test_retry_start_t = chem_test_retry_start_t; c.test_retry_start_tdust = chem_test_retry_start_tdust;
+#endif
+    std::fflush(stdout);
+    FILE* tmp = std::tmpfile(); const int saved = dup(1); dup2(fileno(tmp), 1);
+    const int rc = cxx_evolve_abundances(dt, dl, yn, divv, e, y, c);
+    std::fflush(stdout); dup2(saved, 1); close(saved);
+    std::string out; { char b[4096]; size_t n; std::rewind(tmp); while ((n = std::fread(b, 1, sizeof(b), tmp)) > 0) out.append(b, n); } std::fclose(tmp);
+    std::fputs(out.c_str(), stdout);
+    const size_t st = out.rfind("cxx_evolve: ", out.rfind("full cell state:"));
+    if (out.rfind("full cell state:") != std::string::npos && st != std::string::npos) {
+        const size_t en = out.find(" end\n", st);
+        chem_test_last_dump = out.substr(st, (en == std::string::npos) ? std::string::npos : en + 5 - st);
+    }
+#ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
+    for (int i = 0; i < CHEM_NSPEC_MAX; i++) chem_test_retry_start_y[i] = c.test_retry_start_y[i];
+    chem_test_retry_start_t = c.test_retry_start_t; chem_test_retry_start_tdust = c.test_retry_start_tdust;
+#endif
+    return rc;
+}
 
 static const int NET = CHEMISTRYNETWORK;
-static const double SGCHEM_TNOCHEM_TEST = 5e5;   // cvode_driver.cc default
+static const double SGCHEM_TNOCHEM_TEST = 5e5;   // chem_driver_functions.h default
 static const double DL_SHIELD = 3.086e19;
 static const double ABHE_F = (double)0.1f;       // the Fortran /chem_comp/ abhe the references were made with
 static double g_rt_heat = 0.0;                   // photoheating for the phase-R hot cases (net 17: He+, net 5: HI)
@@ -198,18 +224,18 @@ static Res solve_cell(ChemCell& c, double dt, double yn, double e0, const double
 {
     Res r; double y[NSPEC]; for (int i = 0; i < NSPEC; i++) y[i] = y0[i];
     double e = e0;
-    const long s0 = cxx_stat_substeps, r0 = cxx_stat_retries, f0 = cxx_stat_floor_hits;
-    const long x0 = chem_excess_states, q0 = cxx_stat_failure_retries, t0 = cxx_stat_tnochem_finishes, h0 = chem_excess_species[IHP];
+    const long s0 = c.st.substeps, r0 = c.st.retries, f0 = c.st.floor_hits;
+    const long x0 = c.st.excess_states, q0 = c.st.failure_retries, t0 = c.st.tnochem_finishes, h0 = c.st.excess_species[IHP];
 #if CHEMISTRYNETWORK == 17
-    const long d0 = chem_clip_excess_fail[IDP];
+    const long d0 = c.st.clip_excess_fail[IDP];
 #endif
-    r.rc = cxx_evolve_abundances(dt, c.dl, yn, c.divv, &e, y, c);
-    r.substeps = cxx_stat_substeps - s0; r.retries = cxx_stat_retries - r0; r.floors = cxx_stat_floor_hits - f0;
-    r.excess = chem_excess_states - x0; r.fretries = cxx_stat_failure_retries - q0; r.tfinish = cxx_stat_tnochem_finishes - t0;
+    r.rc = evolve_hooked(dt, c.dl, yn, c.divv, &e, y, c);
+    r.substeps = c.st.substeps - s0; r.retries = c.st.retries - r0; r.floors = c.st.floor_hits - f0;
+    r.excess = c.st.excess_states - x0; r.fretries = c.st.failure_retries - q0; r.tfinish = c.st.tnochem_finishes - t0;
     r.crh = c.cr_ion_heat_int;
-    r.exc_hp = chem_excess_species[IHP] - h0;
+    r.exc_hp = c.st.excess_species[IHP] - h0;
 #if CHEMISTRYNETWORK == 17
-    r.dpfail = chem_clip_excess_fail[IDP] - d0;
+    r.dpfail = c.st.clip_excess_fail[IDP] - d0;
 #else
     r.dpfail = 0;
 #endif
@@ -445,7 +471,8 @@ int main(int argc, char** argv)
         force(dump_force[kd].first, dump_force[kd].second); chem_test_last_dump.clear();
         double en = y[ITMP];
         double yy[NSPEC]; for (int i = 0; i < NSPEC; i++) yy[i] = y[i];
-        const int rc = cxx_evolve_abundances(e.time, c.dl, c.yn, c.divv, &en, yy, c);
+        std::memset(static_cast<void*>(&c.st), 0, sizeof(c.st));
+        const int rc = evolve_hooked(e.time, c.dl, c.yn, c.divv, &en, yy, c);
         force(0, 0);
         auto body = [](const std::string& d) { const size_t nl = d.find('\n'); return nl == std::string::npos ? d : d.substr(nl); };
         int same = (rc == dump_rc[kd]) && !dumps[kd].empty() && (body(chem_test_last_dump) == body(dumps[kd]));

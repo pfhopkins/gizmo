@@ -1,22 +1,12 @@
 /* C++ implementation: Ulrich Steinwandel (uli@mpa-garching.mpg.de).
    Based on the SGChem Fortran networks by Simon Glover (GNU GPL, as distributed in Arepo). */
-// chem_backend_cxx.cc -- the pure C++ SGCHEM backend.
+// chem_backend_cxx.cc -- host side of the C++ SGCHEM backend: the tables (built once by chem_tables_build.cc, read-only
+// after), the cell defaults, the plain-C convenience API of the standalone drivers and the dump parser.
 //
-// This translation unit is the SGCHEM C++ path.  It links NO Fortran: the tables are built by
-// chem_tables_build.cc, the kernels are chem_cool_func.cc / chem_cool_util.cc /
-// chem_calc_photo.cc / chem_calc_temp.cc, the RHS is chem_rhs_net{5,17}.cc and
-// the driver is cvode_driver.cc.  There is no /coolr/, no COMMON view and no
-// libgfortran dependency anywhere in that set.
-//
-// THREAD SAFETY.  Two kinds of state exist and they are separated:
-//   * ChemTables -- built once in chem_cxx_tables_init(), read-only thereafter,
-//     safe to share across threads.  Every kernel takes it by const reference.
-//   * ChemCell   -- one per cell, carrying yn/dl/divv, the fixed photorates,
-//     tdust and the lambda diagnostics.  Nothing is global: the C++ API takes
-//     it by reference, and the plain-C convenience API keeps ONE PER THREAD
-//     (thread_local), so an OpenMP loop over cells is race-free.
-// The remaining shared-mutable object is the CVODE workspace cache in
-// cvode_driver.cc, which is likewise thread_local (one workspace per thread).
+// The per-cell kernels (chem_*_functions.h: cool_func, cool_util, calc_photo, calc_temp, the network right-hand side
+// and the driver on the BDF integrator) are host and device functions. Their state is the ChemCell, one per cell, and
+// the stack: nothing global is written, so cells run on any number of threads or device lanes. The plain-C API below
+// keeps one cell per thread (thread_local).
 
 #include "chem_types.h"
 #include "chem_net20.h"

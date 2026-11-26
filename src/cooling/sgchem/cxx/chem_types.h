@@ -426,7 +426,7 @@ struct ChemCell {
     const ChemTables* tab;
 };
 
-// call of a dumped cell (cvode_driver.cc chem_dump_cell / chem_cell_parse)
+// call of a dumped cell (chem_driver_functions.h chem_dump_cell, chem_backend_cxx.cc chem_cell_parse)
 struct ChemCellEntry {
     double time, t_start, t_end, tdust_entry, tdust_now, n20_xe_entry;
     int attempt, code;
@@ -556,7 +556,7 @@ void chem_bind_tables(ChemTables& T);
 // solve).  `net` is 5 or 17.
 void chem_bind_cell(ChemCell& c, const ChemTables& T, int net);
 
-// driver entry point (cvode_driver.cc) -- signature mirrors EVOLVE_ABUNDANCES
+// driver entry point (chem_driver_functions.h) -- signature mirrors EVOLVE_ABUNDANCES
 KOKKOS_INLINE_FUNCTION int cxx_evolve_abundances(double time, double dl, double yn, double divv,
                           double* energy, double* non_eq_abundances, ChemCell& c);
 
