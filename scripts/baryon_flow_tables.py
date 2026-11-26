@@ -285,9 +285,10 @@ def main():
                 oP = object_of(sP, levP[name]); host = np.where(car_r >= 0, oP[np.maximum(car_r, 0)], -1)
                 b["Host" + name + "Nr"] = host
                 if name in f:
-                    nobj = f[name]["MassNow"].shape[0]; prev = f[name]["ProgenitorNr"][:]
-                    fp = np.zeros(max(int(host.max()) + 1, 1) if host.size else 1); np.add.at(fp, host[host >= 0], bm[host >= 0])
-                    f[name]["BirthMassOfStarsFormedFromProgenitor"] = np.where(prev >= 0, fp[np.clip(prev, 0, fp.size - 1)], 0.0)
+                    prev = f[name]["ProgenitorNr"][:]
+                    n_fp = max(int(host.max()) + 1 if host.size else 0, int(prev.max()) + 1 if prev.size else 0, 1)
+                    fp = np.zeros(n_fp); np.add.at(fp, host[host >= 0], bm[host >= 0])
+                    f[name]["BirthMassOfStarsFormedFromProgenitor"] = np.where(prev >= 0, fp[np.maximum(prev, 0)], 0.0)
             f.attrs["StarsFormed"] = int(bm.size); f.attrs["StarMassFormed"] = float(bm.sum())
         f.attrs["Failures"] = fails
     print("baryon_flow_tables: %s, failures %d" % (out, fails))

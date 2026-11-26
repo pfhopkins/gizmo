@@ -111,14 +111,20 @@ def run(out, nslots):
 
 def roundtrip(a, b):
     with h5py.File(a, "r") as fa, h5py.File(b, "r") as fb:
-        for t, names in ((0, ("ParticleIDs", "ParticleChildIDsNumber", "Masses", "MetalOrigin")), (4, ("ParticleIDs", "ParticleChildIDsNumber", "Masses", "BirthMetalOrigin"))):
+        print("times: %r -> %r" % (float(fa["Header"].attrs["Time"]), float(fb["Header"].attrs["Time"])))
+        for t, names in ((0, ("ParticleIDs", "ParticleChildIDsNumber", "Masses", "Metallicity", "MetalOrigin")), (4, ("ParticleIDs", "ParticleChildIDsNumber", "Masses", "BirthMetalOrigin"))):
             g = "PartType%d/" % t
             oa = np.argsort(keys(fa[g + "ParticleIDs"][:], fa[g + "ParticleChildIDsNumber"][:]), kind="stable")
             ob = np.argsort(keys(fb[g + "ParticleIDs"][:], fb[g + "ParticleChildIDsNumber"][:]), kind="stable")
             for n in names:
                 p = g + n
                 ok = p in fa and p in fb and np.array_equal(fa[p][()][oa], fb[p][()][ob])
-                bar("round trip %s (paired by key)" % p, ok)
+                info = ""
+                if not ok and p in fa and p in fb:
+                    x = fa[p][()][oa].astype(np.float64); y = fb[p][()][ob].astype(np.float64)
+                    dif = (x != y).reshape(x.shape[0], -1).any(1)
+                    info = "%d of %d rows differ, max |diff| %.3e, totals %s -> %s" % (dif.sum(), dif.size, np.abs(x - y).max(), np.round(x.reshape(x.shape[0], -1).sum(0), 8)[:12].tolist(), np.round(y.reshape(y.shape[0], -1).sum(0), 8)[:12].tolist())
+                bar("round trip %s (paired by key)" % p, ok, info)
 
 
 if __name__ == "__main__":
