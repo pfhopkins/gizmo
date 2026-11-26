@@ -117,8 +117,9 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
 
     /* previous catalogue: the nearest earlier one on disk; tracking */
     subcluster_file prev; long long nprevc = 0; int prevnum = -1; char fname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
-    for(int k = num - 1; k >= 0 && prevnum < 0; k--)
+    for(int k : hbt_previous_catalogues(num))
     {
+        if(prevnum >= 0) {break;}
         snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_tab_%03d.hdf5", All.OutputDir, k, k);
         FILE *fd = fopen(fname, "r"); if(!fd) {continue;}
         fclose(fd);

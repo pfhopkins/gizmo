@@ -142,6 +142,51 @@ static long long hbt_sf_read_previous(const char *fname, double time_now, std::v
     return nsub;
 }
 
+/* number -> time of the catalogues listed in OutputDir/hbt_catalogues.txt (task 0) */
+static void hbt_sf_read_index(std::vector<std::pair<int, double> > &list)
+{
+    list.clear(); char name[DEFAULT_PATH_BUFFERSIZE_TOUSE]; snprintf(name, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/hbt_catalogues.txt", All.OutputDir);
+    FILE *fd = fopen(name, "r"); if(!fd) {return;}
+    int k; double t;
+    while(fscanf(fd, "%d %lg", &k, &t) == 2)
+    {
+        size_t i = 0; while(i < list.size() && list[i].first != k) {i++;}
+        if(i < list.size()) {list[i].second = t;} else {list.push_back(std::make_pair(k, t));}
+    }
+    fclose(fd);
+}
+
+void hbt_register_catalogue(int num)
+{
+    char name[DEFAULT_PATH_BUFFERSIZE_TOUSE]; snprintf(name, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/hbt_catalogues.txt", All.OutputDir);
+    FILE *fd = fopen(name, "a"); if(!fd) {printf("SUBFIND_HBT: WARNING: cannot write %s\n", name); return;}
+    fprintf(fd, "%d %.17g\n", num, All.Time); fclose(fd);
+}
+
+std::vector<int> hbt_previous_catalogues(int num)
+{
+    std::vector<std::pair<int, double> > list; hbt_sf_read_index(list);
+    std::vector<std::pair<double, int> > earlier; std::vector<char> listed(HBT_CATALOGUE_ONLY_FIRST, 0);
+    for(const auto &e : list) {if(e.first >= 0 && e.first < HBT_CATALOGUE_ONLY_FIRST) {listed[e.first] = 1;} if(e.first != num && e.second < All.Time) {earlier.push_back(std::make_pair(e.second, e.first));}}
+    std::sort(earlier.begin(), earlier.end()); std::vector<int> out;
+    for(size_t i = earlier.size(); i > 0; i--) {out.push_back(earlier[i - 1].second);}
+    for(int k = (num < HBT_CATALOGUE_ONLY_FIRST ? num : HBT_CATALOGUE_ONLY_FIRST) - 1; k >= 0; k--) {if(!listed[k]) {out.push_back(k);}}
+    return out;
+}
+
+/* the catalogue-only outputs earlier than now keep their numbers; the next one follows them (also after a restart from an earlier time) */
+int hbt_next_catalogue_only_number(void)
+{
+    int n = HBT_CATALOGUE_ONLY_FIRST;
+    if(ThisTask == 0)
+    {
+        std::vector<std::pair<int, double> > list; hbt_sf_read_index(list);
+        for(const auto &e : list) {if(e.first >= HBT_CATALOGUE_ONLY_FIRST && e.second < All.Time && e.first + 1 > n) {n = e.first + 1;}}
+    }
+    MPI_Bcast(&n, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    return n;
+}
+
 /* Spherical-overdensity masses (collective): for every group position gpos (3 per group, valid on task 0; sent to all) the radius at
    which the mean density of ALL particles inside equals rho[d] (comoving; <= 0: not computed), and the mass inside it. Every task
    builds a tree of its particles; the radii of all groups are searched together: masses of all tasks are added, then every task takes
@@ -252,8 +297,9 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         for(long long g = 0; g < ngtot; g++) {gfirst[g + 1] += gfirst[g];}   /* exclusive prefix sums: gfirst[0] = 0, gfirst[ngtot] = nm */
 
         /* previous catalogue: the nearest earlier one that has subhaloes (a FOF-only or a later-time file is passed over) */
-        for(int k = num - 1; k >= 0 && prevnum < 0; k--)
+        for(int k : hbt_previous_catalogues(num))
         {
+            if(prevnum >= 0) {break;}
             snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/fof_subhalo_tab_%03d.hdf5", All.OutputDir, k, k);
             FILE *fd = fopen(fname, "r"); if(!fd) {continue;}
             fclose(fd);
@@ -532,6 +578,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         H5Gclose(gi);
     }
     H5Fclose(file);
+    hbt_register_catalogue(num);
 
     /* descendant and progenitor links between the previous catalogue and this one (GADGET-4's mergertree step and file names): the same
        code and rank definition on the fly and in a snapshot run; equal scores go to the pair sharing more mass, then to the lower number */

@@ -705,6 +705,9 @@ int is_particle_single_star_eligible(long i);
 int sf_channel_for_cell(int i);
 #endif
 double evaluate_stellar_age_Gyr(long i);
+#if defined(FOF) && defined(SUBFIND_HBT)
+int hbt_next_catalogue_only_number(void);
+#endif
 double evaluate_light_to_mass_ratio(double stellar_age_in_gyr, int i);
 double calculate_relative_light_to_mass_ratio_from_imf(double stellar_age_in_gyr, int i, int mode);
 double calculate_individual_stellar_luminosity(double mdot, double mass, long i);
