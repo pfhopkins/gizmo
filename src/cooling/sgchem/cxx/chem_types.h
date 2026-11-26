@@ -537,9 +537,9 @@ void chem_cxx_cell_defaults(ChemCell& c, const ChemTables& T, int net);
 #define CHEM_RHS_FATAL (-1)   /* Fortran ABORT: c.fatal_code holds the code */
 KOKKOS_INLINE_FUNCTION int chem_rhs_net5 (double t, const double* y, double* ydot, ChemCell& c);
 KOKKOS_INLINE_FUNCTION int chem_rhs_net17(double t, const double* y, double* ydot, ChemCell& c);
-int chem_rhs_net15(double t, const double* y, double* ydot, ChemCell& c);
-int chem_rhs_net16(double t, const double* y, double* ydot, ChemCell& c);
-int chem_rhs_net3 (double t, const double* y, double* ydot, ChemCell& c);
+KOKKOS_INLINE_FUNCTION int chem_rhs_net15(double t, const double* y, double* ydot, ChemCell& c);
+KOKKOS_INLINE_FUNCTION int chem_rhs_net16(double t, const double* y, double* ydot, ChemCell& c);
+KOKKOS_INLINE_FUNCTION int chem_rhs_net3 (double t, const double* y, double* ydot, ChemCell& c);
 int chem_rhs_net20(double t, const double* y, double* ydot, ChemCell& c);
 
 // ---------------------------------------------------------------------------

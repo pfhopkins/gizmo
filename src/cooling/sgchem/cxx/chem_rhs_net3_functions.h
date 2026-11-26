@@ -1,6 +1,6 @@
 /* C++ implementation: Ulrich Steinwandel (uli@mpa-garching.mpg.de).
    Based on the SGChem Fortran networks by Simon Glover (GNU GPL, as distributed in Arepo). */
-// chem_rhs_net3.cc -- C++ version of rate_eq_mol.F, same structure
+// chem_rhs_net3_functions.h -- C++ version of rate_eq_mol.F, same structure
 // (CHEMISTRYNETWORK=3, Glover+10 molecular network) + comp_equilib.
 //
 // ODE vector (0-based, sgchem_consts.h): y[0]=H2, y[1]=H+, y[2]=C+, y[3]=Si+,
@@ -18,8 +18,9 @@
 //  - not included: ADIABATIC_DENSITY_THRESHOLD, FF_COLLAPSE_TEST, COLLECT_EQB_DATA,
 //    DEBUG_RATE_EQ (all off in production).
 
+#ifndef CHEM_RHS_NET3_FUNCTIONS_H
+#define CHEM_RHS_NET3_FUNCTIONS_H
 #include "../../../GIZMO_config.h"
-#if CHEMISTRYNETWORK == 3 /* only the compiled network's right-hand side */
 #include "chem_types.h"
 #include "chem_calc_temp_functions.h"
 #include "chem_cool_util_functions.h"
@@ -30,19 +31,19 @@
 #include <cmath>
 
 // comp_equilib (rate_eq_mol.F:1785-1819); returns the ABORT code, 0 if none
-static int comp_equilib3(double num, double denom, double max_abundance, int id,
+KOKKOS_INLINE_FUNCTION int comp_equilib3(double num, double denom, double max_abundance, int id,
                          double* out)
 {
     if (num == 0.0) { *out = 0.0; return 0; }
     if (num < 1e-30) { *out = 0.0; return 0; }
     if (denom == 0.0) {
-        std::fprintf(stderr, "Destruction without creation in comp_equilib\n"
+        printf("Destruction without creation in comp_equilib\n"
                              "Species = %d\n %g %g\n", id, num, denom);
         return 9751;
     }
     double r = num / denom;
     if (r > max_abundance) {
-        std::fprintf(stderr, "Error: impossible abundance!\nSpecies %d\n %g %g %g\n",
+        printf("Error: impossible abundance!\nSpecies %d\n %g %g %g\n",
                      id, num, denom, r);
         return 9752;
     }
@@ -50,9 +51,9 @@ static int comp_equilib3(double num, double denom, double max_abundance, int id,
     return 0;
 }
 
-static inline double fmax0(double x) { return (x > 0.0) ? x : 0.0; }
+KOKKOS_INLINE_FUNCTION double fmax0(double x) { return (x > 0.0) ? x : 0.0; }
 
-int chem_rhs_net3(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
+KOKKOS_INLINE_FUNCTION int chem_rhs_net3(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
 {
     const ChemTables& T = *c.tab;
     const int nspec = 20;
@@ -140,7 +141,7 @@ int chem_rhs_net3(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     } else {
         ti.itemp = (int)(std::log10(temp) / T.dtlog) + 1;
         if (ti.itemp <= 0 || ti.itemp > CHEM_NMD) {
-            std::fprintf(stderr, " Fatal error in rate_eq.F %d %g\n", ti.itemp, temp);
+            printf(" Fatal error in rate_eq.F %d %g\n", ti.itemp, temp);
             c.fatal_code = 1;
             return CHEM_RHS_FATAL;                           // ABORT(1)
         }
@@ -1014,7 +1015,7 @@ int chem_rhs_net3(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
 
     for (int i = 0; i < nspec; i++) {
         if (ydot[i] != ydot[i]) {
-            std::fprintf(stderr, "chem_rhs_net3: NaN ydot[%d] (ID %ld, T=%g yn=%g)\n",
+            printf("chem_rhs_net3: NaN ydot[%d] (ID %ld, T=%g yn=%g)\n",
                          i, c.id_current, temp, yn);
             for (int j = 0; j < nspec; j++) ydot[j] = 0.0;
             return CHEM_RHS_RECOVERABLE;
@@ -1023,4 +1024,4 @@ int chem_rhs_net3(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     return flagged ? CHEM_RHS_RECOVERABLE : CHEM_RHS_OK;
 }
 
-#endif
+#endif /* CHEM_RHS_NET3_FUNCTIONS_H */

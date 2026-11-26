@@ -38,6 +38,12 @@
 #include "chem_rhs_net5_functions.h"
 #elif CHEMISTRYNETWORK == 17
 #include "chem_rhs_net17_functions.h"
+#elif CHEMISTRYNETWORK == 15
+#include "chem_rhs_net15_functions.h"
+#elif CHEMISTRYNETWORK == 16
+#include "chem_rhs_net16_functions.h"
+#elif CHEMISTRYNETWORK == 3
+#include "chem_rhs_net3_functions.h"
 #else
 #include "chem_rhs_common.h"
 #include "chem_calc_temp_functions.h"

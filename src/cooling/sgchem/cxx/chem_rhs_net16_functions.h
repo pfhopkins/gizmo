@@ -1,6 +1,6 @@
 /* C++ implementation: Ulrich Steinwandel (uli@mpa-garching.mpg.de).
    Based on the SGChem Fortran networks by Simon Glover (GNU GPL, as distributed in Arepo). */
-// chem_rhs_net16.cc -- C++ version of rate_eq_gong17.F, same structure
+// chem_rhs_net16_functions.h -- C++ version of rate_eq_gong17.F, same structure
 // (CHEMISTRYNETWORK=16, Gong, Ostriker & Wolfire 2017; M is silicon).
 //
 // ODE vector (0-based): y[0]=H2, y[1]=H+, y[2]=C+, y[3]=CHx, y[4]=OHx, y[5]=CO,
@@ -14,8 +14,9 @@
 //  - default-REAL literals (PI, 1.4) are float32, as compiled.
 //  - THERMAL_INFO_DUMP diagnostics not included.
 
+#ifndef CHEM_RHS_NET16_FUNCTIONS_H
+#define CHEM_RHS_NET16_FUNCTIONS_H
 #include "../../../GIZMO_config.h"
-#if CHEMISTRYNETWORK == 16 /* only the compiled network's right-hand side */
 #include "chem_types.h"
 #include "chem_calc_temp_functions.h"
 #include "chem_cool_util_functions.h"
@@ -25,7 +26,7 @@
 #include <algorithm>
 #include <cstdio>
 
-int chem_rhs_net16(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
+KOKKOS_INLINE_FUNCTION int chem_rhs_net16(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
 {
     const ChemTables& T = *c.tab;
     const int nspec = 10;
@@ -409,7 +410,7 @@ int chem_rhs_net16(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
 
     for (int i = 0; i < nspec; i++) {
         if (ydot[i] != ydot[i]) {
-            std::fprintf(stderr,
+            printf(
                 "chem_rhs_net16: NaN ydot[%d] (ID %ld, T=%g yn=%g)\n",
                 i, c.id_current, temp, yn);
             for (int j = 0; j < nspec; j++) ydot[j] = 0.0;
@@ -419,4 +420,4 @@ int chem_rhs_net16(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     return flagged ? CHEM_RHS_RECOVERABLE : CHEM_RHS_OK;
 }
 
-#endif
+#endif /* CHEM_RHS_NET16_FUNCTIONS_H */
