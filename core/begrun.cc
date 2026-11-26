@@ -289,6 +289,13 @@ void begrun(void)
       All.ResubmitOn = all.ResubmitOn;
       All.SnapFormat = all.SnapFormat;
       All.TimeBetSnapshot = all.TimeBetSnapshot;
+#if defined(FOF) && defined(SUBFIND_HBT)
+      if(all.TimeBetOnTheFlySubfind != All.TimeBetOnTheFlySubfind)   /* cadence changed or switched on at the restart: next call one interval from now */
+      {
+          All.TimeBetOnTheFlySubfind = all.TimeBetOnTheFlySubfind;
+          All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.Time * All.TimeBetOnTheFlySubfind : All.Time + All.TimeBetOnTheFlySubfind;
+      }
+#endif
       All.TimeOfFirstSnapshot = all.TimeOfFirstSnapshot;
       All.TimeBetStatistics = all.TimeBetStatistics;
       All.CpuTimeBetRestartFile = all.CpuTimeBetRestartFile;

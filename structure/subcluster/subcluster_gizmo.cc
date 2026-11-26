@@ -111,18 +111,20 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
     else {for(long long g = 0; g < ngroups; g++) {add_unit(-2, g, gfirst[g], gfirst[g + 1] - gfirst[g]);}}
 
     /* search */
-    subcluster_catalogue cat; long nfailed_hosts = 0;
+    subcluster_catalogue cat; long nfailed_hosts = 0; std::vector<char> unit_failed;   /* a unit whose search failed: no /Hosts row, its stars not counted */
     for(size_t ih = 0; ih < hosts.size(); ih++)
     {
         const sc_unit H = hosts[ih];   /* a copy: the list may grow below */
+        unit_failed.resize(hosts.size(), 0);
         if(subcluster_search(sp, up, tp, q, H.stars.data(), (long)H.stars.size(), H.gas.data(), (long)H.gas.size(), phi, (long)ih, cat) < 0)
         {
             printf("SUBCLUSTER: search %ld (subhalo %lld, -2: whole group, of group %lld): star FOF not possible (%d: -1 stars span half the box, -2 cell grid too large); %s\n", (long)ih, H.sub, H.group, cat.status,
                    H.sub == -2 ? "this group is searched host by host" : "skipped");
-            cat.status = 0;
+            cat.status = 0; unit_failed[ih] = 1;
             if(H.sub == -2) {const long long g = H.group; add_per_host(g);} else {nfailed_hosts++;}   /* the new units are at the end of the list */
         }
     }
+    unit_failed.resize(hosts.size(), 0);
 
     /* previous catalogue: the nearest earlier one on disk; tracking */
     subcluster_file prev; long long nprevc = 0; int prevnum = -1; char fname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
@@ -289,6 +291,7 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         double tot[4] = {0, 0, 0, 0};
         for(size_t ih = 0; ih < hosts.size(); ih++)
         {
+            if(unit_failed[ih]) {continue;}
             double ms = 0, my = 0; for(long i : hosts[ih].stars) {ms += mass[i]; if(age[i] < window) {my += mass[i];}}
             f.hostcol("HostGroupNr", 1).push_back((double)hosts[ih].group); f.hostcol("HostSubhaloNr", 1).push_back((double)hosts[ih].sub);
             f.hostcol("HostStellarMass", 1).push_back(ms); f.hostcol("HostStellarMassYoung", 1).push_back(my);
@@ -327,11 +330,11 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
             printf("SUBCLUSTER: links %03d -> %03d: %lld of %lld previous clusters have a descendant, %lld dissolved\n", prevnum, num, nwithdesc, nprevc, ndissolved);
         }
     }
-    long long nstars = 0, nhoststars = 0; for(const sc_unit &H : hosts) {nhoststars += (long long)H.stars.size();}
-    for(long c = 0; c < cat.ncluster(); c++) {nstars += cat.nstar[c];}
+    long long nclstars = 0, nhoststars = 0; for(size_t ih = 0; ih < hosts.size(); ih++) {if(!unit_failed[ih]) {nhoststars += (long long)hosts[ih].stars.size();}}
+    for(long c = 0; c < cat.ncluster(); c++) {nclstars += cat.nstar[c];}
     if(nfailed_hosts > 0) {printf("SUBCLUSTER: WARNING: %ld hosts could not be searched\n", nfailed_hosts);}
     printf("SUBCLUSTER: %s: %ld clusters with %lld of %lld stars in %lld searches (%s; %lld below the star or stellar-mass threshold), %ld with no host subhalo; candidates %ld, dissolved %ld, invalid %ld, multiples %ld\n",
-           fname, cat.ncluster(), nstars, nhoststars, (long long)cat.nhost_searched, sp.search_per_host ? "host by host" : "whole FOF groups", (long long)cat.nhost_skipped, ndiffuse, cat.ncandidate, cat.ndissolved, cat.ninvalid, (long)cat.mult_a.size());
+           fname, cat.ncluster(), nclstars, nhoststars, (long long)cat.nhost_searched, sp.search_per_host ? "host by host" : "whole FOF groups", (long long)cat.nhost_skipped, ndiffuse, cat.ncandidate, cat.ndissolved, cat.ninvalid, (long)cat.mult_a.size());
     printf("SUBCLUSTER: previous catalogue %d with %lld clusters: %ld stars matched, %ld clusters tried again, %ld recovered, %ld without descendant; %g s on task 0\n",
            prevnum, nprevc, tr.nmatched, tr.ntried, tr.nrecovered, (long)std::count(tr.desc.begin(), tr.desc.end(), HBT_NONE), timediff(t0, my_second()));
 }

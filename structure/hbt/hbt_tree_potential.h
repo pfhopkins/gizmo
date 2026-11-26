@@ -42,6 +42,7 @@ typedef struct
     const double *x, *m, *h;        /* per source in Morton order: unwrapped position (3), mass, kernel radius */
     const long *id;                 /* per source in Morton order: particle index */
     const long long *chain;         /* per source in Morton order: chain number (hbt_particles), NULL: none */
+    double ref[3];                  /* positions above are relative to this point (the first source) */
 } hbt_tree_view;
 
 /* 1 if node i may be taken as a point mass for a target at xt with kernel radius ht; *r2 = squared distance to its centre of mass */
@@ -133,6 +134,7 @@ struct hbt_tree_storage
         hbt_tree_view t; t.nnodes = (long)mass.size(); t.com = com.data(); t.cen = cen.data(); t.mass = mass.data(); t.hmax = hmax.data(); t.len = len.data();
         t.rmax = rmax.data(); t.npart = npart.data();
         t.skip = skip.data(); t.first = first.data(); t.count = count.data(); t.x = x.data(); t.m = m.data(); t.h = h.data(); t.id = id.data(); t.chain = ch.empty() ? NULL : ch.data();
+        for(int k = 0; k < 3; k++) {t.ref[k] = ref[k];}
         return t;
     }
 
