@@ -1,5 +1,5 @@
 // reference_dump.cc -- chemistry init tables, cool_func rates and one-zone trajectories in one format.
-// The Fortran-free GIZMO entry points (chem_gizmo_backend.cc) on CVODE; data/ is compared with reference.py.
+// The GIZMO start-up (chem_gizmo_backend.cc) and the per-cell calls (sgchem_functions.h, CVODE BDF port); data/ is compared with reference.py.
 // Usage: reference_dump <outdir>   (CHEMCXX_DATADIR = installed chemistry tables)
 
 #include <cmath>
@@ -9,7 +9,12 @@
 #include <string>
 #include <vector>
 
-#include "cooling/sgchem/cxx/chem_gizmo_backend.cc"   // GIZMO glue; its statics are visible here
+#include "cooling/sgchem/cxx/chem_gizmo_backend.cc"   // GIZMO start-up and, through it, sgchem_functions.h
+
+// the start-up's memory and hand-over, for this host program: plain host memory, nothing to hand over
+extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *) { return std::malloc(nbytes); }
+extern "C" void gizmo_gpu_free_shared(void *p) { std::free(p); }
+void sgchem_set_device_data(const struct SGChemDeviceData *) {}
 
 
 extern "C" void sgchem_fatal_(int* code) { std::printf("sgchem_fatal %d\n", *code); std::exit(2); }
@@ -29,7 +34,7 @@ static ChemInitParams init_params()
     p.AV_conversion_factor = 5.348e-22; p.AV_ext = 0.0; p.dm_density = 0.0;
     p.pdv_term = 0.0; p.redshift = 0.0; p.abundD = 2.6e-5; p.G0 = 1.7; p.G0_LW = 1.7;
     p.cosmic_ray_ion_rate = 2e-16; p.cr_energy_density = 0.0; p.dust_to_gas_ratio = 1.0;
-    p.tables_dir = nullptr;   // CHEMCXX_DATADIR
+    p.tables_dir = std::getenv("CHEMCXX_DATADIR");   // this tool's input: the installed chemistry tables
     return p;
 }
 
@@ -117,7 +122,7 @@ static void dump_tables(const ChemTables& A)
 #endif
 #undef X
     double sc[6] = {A.dtlog, A.tmin, A.tmax, 0, 0, 0};
-    sc[3] = g_tmpl.abhe; sc[4] = chem_cxx_xh_default(); sc[5] = g_tmpl.f_rsc;
+    sc[3] = sgchem_device_data()->tmpl.abhe; sc[4] = chem_cxx_xh_default(); sc[5] = sgchem_device_data()->tmpl.f_rsc;
     put("scalars:dtlog,tmin,tmax,abhe,X_H_chem,f_rsc", sc, 6);
     std::fclose(fb); std::fclose(fi);
 }
@@ -141,8 +146,9 @@ static void dump_cool_func(const ChemTables& T)
             for (int it = 0; it <= 160; it++) {
                 double temp = std::pow(10.0, 0.5 + 0.05 * it);   // 3 K .. 3e8 K
                 ChemInputs in; fill_cell(in, yn, 3e18, 1.0, base[a][0], base[a][4], 23.7);
-                chem_cxx_begin_cell(&in, temp, base[a][0], 0.0, base[a][4]);
-                ChemCell c = tl_cell; c.tdust = 23.7;
+                ChemCell c;
+                chem_cxx_begin_cell(sgchem_device_data(), c, &in, temp, base[a][0], 0.0, base[a][4]);
+                c.tdust = 23.7;
                 double ylam = 0, rates[CHEM_NRATES];
                 for (int k = 0; k < CHEM_NRATES; k++) rates[k] = 0.0;
                 int rc = cxx_cool_func(temp, yn, 3e18, 0.0, 1.7, base[a], &ylam, rates, 1, c);
@@ -196,14 +202,15 @@ static void dump_onezone()
             double temp, divv = 0.0, ddl = dl, dyn = yn, dtt = dt;
             ChemInputs in; fill_cell(in, yn, dl, Zs, abh2, abco, tdust);
             int rc = 0;
-            temp = chem_cxx_calc_temp(abh2, in.abhe, ekn);
-            chem_cxx_begin_cell(&in, temp, abh2, abhd, abco);
-            rc = cxx_evolve_abundances(dtt, ddl, dyn, divv, &energy, y, tl_cell);
-            tdust = tl_cell.tdust;
+            temp = chem_cxx_calc_temp(sgchem_device_data(), abh2, in.abhe, ekn);
+            ChemCell c;
+            chem_cxx_begin_cell(sgchem_device_data(), c, &in, temp, abh2, abhd, abco);
+            rc = cxx_evolve_abundances(dtt, ddl, dyn, divv, &energy, y, c);
+            tdust = c.tdust;
             t += dt;
             abh2 = y[IH2]; abe = y[IHP];
             ekn = energy / (KB * (1.0 + ABHE - abh2 + abe) * yn);
-            temp = chem_cxx_calc_temp(abh2, in.abhe, ekn);
+            temp = chem_cxx_calc_temp(sgchem_device_data(), abh2, in.abhe, ekn);
             std::fprintf(f, "%d,%d,%.17g,%.17g,%.17g,%.17g,%d,%.17g,%.17g,%.17g", zone, s, t, yn, T0, Zs, rc, temp, energy, tdust);
             for (int k = 0; k < TRAC_NUM; k++) std::fprintf(f, ",%.17g", y[k]);
             std::fprintf(f, "\n");

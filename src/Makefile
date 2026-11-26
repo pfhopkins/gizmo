@@ -1293,21 +1293,25 @@ OBJS    += cooling/chimes/chimes.o cooling/chimes/chimes_cooling.o cooling/chime
 INCL    += cooling/chimes/chimes_interpol.h cooling/chimes/chimes_proto.h cooling/chimes/chimes_vars.h 
 endif
 
-# SGChem chemistry (cooling/sgchem/, C++ on SUNDIALS CVODE 6.x or 7.x): SUNDIALS_DIR from the system file or the environment,
-# else the install of scripts/get_stella_deps.sh (version and tarball hash pinned here)
+# SGChem chemistry (cooling/sgchem/, C++; its cell solve is a port of CVODE and needs no library). Network 18 integrates
+# with SUNDIALS CVODE 6.x or 7.x: SUNDIALS_DIR from the system file or the environment, else the install of
+# scripts/get_stella_deps.sh (version and tarball hash pinned here)
 SUNDIALS_VERSION = 6.7.0
 SUNDIALS_SHA256  = 5f113a1564a9d2d98ff95249f4871a4c815a05dbb9b8866a82b13ab158c37adb
 SGCHEMINCL = # default to empty, will only be used below if called
 SGCHEMLIBS = # default to empty, will only be used below if called
 ifneq (,$(filter SGCHEM,$(CONFIGVARS)))
+SGCHEMINCL = -I.
+ifneq (,$(shell grep -E "^\#define CHEMISTRYNETWORK 18$$" GIZMO_config.h 2>/dev/null))
 ifeq (,$(strip $(SUNDIALS_DIR)))
 SUNDIALS_DIR := $(or $(STELLA_DEPS_PREFIX),$(HOME)/.stella-deps)/sundials-$(SUNDIALS_VERSION)
 endif
-$(if $(wildcard $(SUNDIALS_DIR)/include/cvode/cvode.h),,$(error SGCHEM: no SUNDIALS (6.x or 7.x) at SUNDIALS_DIR=$(SUNDIALS_DIR); run scripts/get_stella_deps.sh))
+$(if $(wildcard $(SUNDIALS_DIR)/include/cvode/cvode.h),,$(error SGCHEM network 18: no SUNDIALS (6.x or 7.x) at SUNDIALS_DIR=$(SUNDIALS_DIR); run scripts/get_stella_deps.sh))
 SGCHEM_SUNLIB = $(firstword $(wildcard $(SUNDIALS_DIR)/lib64 $(SUNDIALS_DIR)/lib))
 SGCHEMINCL = -I$(SUNDIALS_DIR)/include -I.
 SGCHEMLIBS = -L$(SGCHEM_SUNLIB) -Wl,-rpath,$(SGCHEM_SUNLIB) -lsundials_cvode -lsundials_nvecserial -lsundials_sunmatrixdense \
              -lsundials_sunlinsoldense -lsundials_sunnonlinsolnewton $(if $(wildcard $(SGCHEM_SUNLIB)/libsundials_core.*),-lsundials_core,-lsundials_generic)
+endif
 OBJS    += cooling/sgchem/sgchem.o cooling/sgchem/sgchem_cell.o cooling/sgchem/sgchem_rt.o $(patsubst %.cc,%.o,$(wildcard cooling/sgchem/cxx/*.cc))
 INCL    += $(wildcard cooling/sgchem/*.h cooling/sgchem/cxx/*.h)
 endif
