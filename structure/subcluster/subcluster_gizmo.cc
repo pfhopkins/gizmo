@@ -8,10 +8,12 @@
    Runs on task 0 on the group members SUBFIND_HBT gathered there (stars are few; the kernels are those a distributed
    version will call per task). Clusters of the previous catalogue on disk are tracked through their member keys
    (subcluster_track.h). Particle data are not changed.
-   KETJU: stars in a chain (KetjuChainID, known on the fly; 0 in a snapshot run until the snapshot carries it) enter
-   the cluster search with kernel radius 0, so a pair of chain members is unsoftened while every pair with a star
-   outside a chain keeps the softened kernel (stars of two different chains are unsoftened with each other too;
-   they are farther apart than a kernel radius). The subhalo finder's inputs are not changed by this.
+   KETJU: the binding energy uses the force law of the run. Two stars of the same chain (KetjuChainID, on the fly and
+   from the snapshot) interact unsoftened, as MSTAR integrates them, unless the run keeps the star softening inside
+   chains (KetjuUseStarStarSoftening); every other pair, also two stars of different chains, is softened as in the
+   tree. Bound isolated pairs are found first and enter the unbinding as their centre of mass, so the internal energy
+   of a hard binary does not unbind it from the cluster. SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS: softened throughout.
+   The subhalo finder's inputs are not changed by this.
    A previous catalogue that cannot be read is passed over with a warning; the run goes on without it. */
 #include <mpi.h>
 #include <stdio.h>
@@ -27,13 +29,15 @@
 #include "../hbt/hbt_unbind_core.h"
 #include "../hbt/hbt_kernel_gizmo.h"
 #include "subcluster_io.h"
+#include "subcluster_props.h"
 #include "subcluster_gizmo.h"
 
 struct sc_unit {long long sub, group; std::vector<long> stars, gas;};   /* one search: sub >= 0 a subhalo, -1 a group's unbound members, -2 a whole group */
 
 void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *M, long long nm, long long ngroups, const long long *gfirst, const long long *outorder,
                       long long nsub, const long long *sub_group, const long long *sub_first, const long long *sub_len, const double *sub_pos,
-                      const unsigned long long *sub_mbid, const unsigned long long *sub_mbchild, const long long *gfirstsub, const long long *gnsub, const double *gpos)
+                      const unsigned long long *sub_mbid, const unsigned long long *sub_mbchild, const long long *gfirstsub, const long long *gnsub, const double *gpos,
+                      const hbt_star_t *stars, long long nstars)
 {
     const double t0 = my_second(), a = up.fac_comov_to_phys, pc = 1. / UNIT_LENGTH_IN_PC;   /* one parsec in physical code length */
     subcluster_params sp = subcluster_params_default(pc);
@@ -60,17 +64,22 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
 
     /* flat arrays of the group members (index = global member index) */
     const size_t n = (size_t)nm;
-    std::vector<double> pos(3 * n + 3), vel(3 * n + 3), mass(n + 1), h(n + 1), u(n + 1), age(n + 1), met(n + 1); std::vector<hbt_key_t> pkey(n + 1);
+    std::vector<double> pos(3 * n + 3), vel(3 * n + 3), mass(n + 1), h(n + 1), u(n + 1), age(n + 1), met(n + 1); std::vector<hbt_key_t> pkey(n + 1); std::vector<long long> chain(n + 1, 0);
     for(size_t i = 0; i < n; i++)
     {
         for(int k = 0; k < 3; k++) {pos[3 * i + k] = M[i].Pos[k]; vel[3 * i + k] = M[i].Vel[k];}
-        mass[i] = M[i].Mass; h[i] = M[i].H;
-#ifndef SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS
-        if(M[i].Type == 4 && M[i].Chain != 0) {h[i] = 0;}   /* KETJU integrates these pairs unsoftened */
-#endif
+        mass[i] = M[i].Mass; h[i] = M[i].H; chain[i] = (M[i].Type == 4) ? (long long)M[i].Chain : 0;
         u[i] = M[i].U; age[i] = M[i].Age; met[i] = M[i].Metal; pkey[i] = hbt_key_make((uint64_t)M[i].ID, (uint64_t)M[i].Child);
     }
     hbt_particles q; q.pos = pos.data(); q.vel = vel.data(); q.mass = mass.data(); q.h = h.data(); q.utherm = u.data();
+    /* the force law the stars feel: with KETJU, stars of one chain interact unsoftened (unless the run keeps the star softening inside
+       chains, KetjuUseStarStarSoftening), every other pair softened; without KETJU all pairs softened */
+    int chains_unsoftened = 0;
+#if defined(KETJU_REGULARIZATION) && !defined(SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS)
+    chains_unsoftened = (All.KetjuUseStarStarSoftening == 0);
+#endif
+    if(chains_unsoftened) {q.chain = chain.data();}
+    sp.chains_unsoftened = chains_unsoftened;
 
     /* subhalo of every member (-1: bound to none) */
     std::vector<long long> msub(n + 1, -1);
@@ -117,8 +126,9 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
 
     /* previous catalogue: the nearest earlier one on disk; tracking */
     subcluster_file prev; long long nprevc = 0; int prevnum = -1; char fname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
-    for(int k = num - 1; k >= 0 && prevnum < 0; k--)
+    for(int k : hbt_previous_catalogues(num))
     {
+        if(prevnum >= 0) {break;}
         snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_tab_%03d.hdf5", All.OutputDir, k, k);
         FILE *fd = fopen(fname, "r"); if(!fd) {continue;}
         fclose(fd);
@@ -127,9 +137,8 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         for(const auto &pp : prev.params) {if(prevnum == k && pp.first == "SearchPerHost" && !(pp.second == (double)sp.search_per_host))
             {printf("SUBCLUSTER: NOTE: the previous catalogue %d was searched %s, this one is not; a cluster it lists in two parts has one progenitor here\n", k, pp.second == 0 ? "over whole groups" : "host by host");}}
     }
-    subcluster_track_result tr;
+    subcluster_track_result tr; std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank;
     {
-        std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank;
         for(long long c = 0; c < nprevc; c++) {for(long long j = 0; j < prev.len[c]; j++) {tk.push_back(hbt_key_make(prev.id[prev.offset[c] + j], prev.child[prev.offset[c] + j])); tsub.push_back(c); trank.push_back(j);}}
         std::vector<long> work(tk.size() + 1);
         if(hbt_history_build(tk.data(), tsub.data(), trank.data(), (long)tk.size(), work.data()) != 0)
@@ -185,8 +194,139 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         f.mcl.push_back(cat.mult_cluster[r]); f.ma.push_back(cat.mult_a[r] >= 0 ? member_pos[cat.mult_a[r]] : cat.mult_a[r]); f.mb.push_back(cat.mult_b[r] >= 0 ? member_pos[cat.mult_b[r]] : cat.mult_b[r]);
         f.msma.push_back(cat.mult_sma[r] / a); f.mecc.push_back(cat.mult_ecc[r]); f.me.push_back(cat.mult_ebind[r]);
     }
+    /* cluster physics from the members (subcluster_props.h; definitions there and in the Header texts) */
+    {
+        const double tgyr = UNIT_TIME_IN_GYR, msun = UNIT_MASS_IN_SOLAR, window = (SUBCLUSTER_CFE_WINDOW_MYR) * 1e-3, pi = 3.14159265358979323846;
+        /* star record of every member star (-1: none) */
+        std::vector<long> rec(n + 1, -1);
+        {
+            std::vector<std::pair<hbt_key_t, long> > sk((size_t)nstars);
+            auto less = [](const std::pair<hbt_key_t, long> &x, const std::pair<hbt_key_t, long> &y) {return (x.first.id != y.first.id) ? (x.first.id < y.first.id) : (x.first.child < y.first.child);};
+            for(long long j = 0; j < nstars; j++) {sk[j] = std::make_pair(hbt_key_make((uint64_t)stars[j].ID, (uint64_t)stars[j].Child), (long)j);}
+            std::sort(sk.begin(), sk.end(), less);
+            for(size_t i = 0; i < n; i++)
+            {
+                if(M[i].Type != 4) {continue;}
+                const std::pair<hbt_key_t, long> key = std::make_pair(pkey[i], 0L); const auto it = std::lower_bound(sk.begin(), sk.end(), key, less);
+                if(it != sk.end() && it->first.id == pkey[i].id && it->first.child == pkey[i].child) {rec[i] = it->second;}
+            }
+        }
+        /* angular momentum of the baryons of each group's first subhalo (the central galaxy), about its position and mean velocity; filled when first needed */
+        std::vector<double> gal((size_t)(4 * ngroups) + 4, 0.); std::vector<char> galdone((size_t)ngroups + 1, 0);
+        auto central = [&](long long g) -> const double *
+        {
+            if(!galdone[g] && gnsub[g] > 0)
+            {
+                const long long sb = gfirstsub[g]; double mt = 0, vm[3] = {0, 0, 0}, L[3] = {0, 0, 0};
+                for(long long j = sub_first[sb]; j < sub_first[sb] + sub_len[sb]; j++) {const long i = (long)outorder[j]; if(M[i].Type != 0 && M[i].Type != 4) {continue;} mt += mass[i]; for(int k = 0; k < 3; k++) {vm[k] += mass[i] * vel[3 * i + k];}}
+                for(long long j = sub_first[sb]; mt > 0 && j < sub_first[sb] + sub_len[sb]; j++)
+                {
+                    const long i = (long)outorder[j]; if(M[i].Type != 0 && M[i].Type != 4) {continue;}
+                    double dx[3], dv[3]; for(int k = 0; k < 3; k++) {dx[k] = a * hbt_nearest(pos[3 * i + k] - sub_pos[3 * sb + k], up.box); dv[k] = up.fac_vel_to_phys * (vel[3 * i + k] - vm[k] / mt) + up.fac_hubbleflow * dx[k];}
+                    L[0] += mass[i] * (dx[1] * dv[2] - dx[2] * dv[1]); L[1] += mass[i] * (dx[2] * dv[0] - dx[0] * dv[2]); L[2] += mass[i] * (dx[0] * dv[1] - dx[1] * dv[0]);
+                }
+                for(int k = 0; k < 3; k++) {gal[4 * g + k] = L[k];}
+                gal[4 * g + 3] = sqrt(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+            }
+            galdone[g] = 1; return gal.data() + 4 * g;
+        };
+        std::vector<double> clmass_unit(hosts.size() + 1, 0.), clyoung_unit(hosts.size() + 1, 0.);
+        int have_elem = 0, have_tag = 0;
+        for(long c = 0; c < cat.ncluster(); c++)
+        {
+            const long *cm = cat.member.data() + cat.member_offset[c]; const long ncm = cat.member_end(c) - cat.member_offset[c]; const long long g = hosts[cat.host[c]].group;
+            subcluster_props P; subcluster_properties(up, tp, q, cm, ncm, cat.pos.data() + 3 * c, age.data(), (long)(SUBCLUSTER_CORE_MAX_STARS), phi, P);
+            for(int k = 0; k < 3; k++)
+            {
+                double y = cat.pos[3 * c + k] + P.xcom[k] / a; if(up.box > 0) {if(y < 0) {y += up.box;} else if(y >= up.box) {y -= up.box;}}
+                f.col("ClusterCM", 3).push_back(y); f.col("ClusterVelCM", 3).push_back(P.vcom[k]); f.col("ClusterHalfmassRadProjected", 3).push_back(P.rhalf_proj[k] / a);
+                f.col("ClusterAngularMomentum", 3).push_back(P.L[k]); f.col("ClusterRotationAxis", 3).push_back(P.axis[k]);
+                double yd = cat.pos[3 * c + k] + P.xdens[k] / a; if(up.box > 0) {if(yd < 0) {yd += up.box;} else if(yd >= up.box) {yd -= up.box;}}
+                f.col("ClusterDensityCentre", 3).push_back(P.core_done ? yd : cat.pos[3 * c + k]);
+            }
+            f.col("ClusterEffectiveRadius", 1).push_back(P.reff / a); f.col("ClusterSurfaceDensityEff", 1).push_back(P.sigma_eff); f.col("ClusterHalfmassDensity", 1).push_back(P.rho_half);
+            f.col("ClusterVelDisp1D", 1).push_back(P.sigma1d); f.col("ClusterVelDisp3D", 1).push_back(P.sigma3d);
+            f.col("ClusterCrossingTime", 1).push_back(P.tcross * tgyr); f.col("ClusterRelaxationTime", 1).push_back(P.trelax * tgyr);
+            f.col("ClusterKineticEnergy", 1).push_back(P.ekin); f.col("ClusterPotentialEnergy", 1).push_back(P.epot); f.col("ClusterVirialRatio", 1).push_back(P.virial);
+            f.col("ClusterSpecificAngularMomentum", 1).push_back(P.jspec); f.col("ClusterRotationVelocity", 1).push_back(P.vrot); f.col("ClusterVrotOverSigma", 1).push_back(P.vrot_over_sigma);
+            {
+                const double *Lg = central(g); const double Lc = sqrt(P.L[0] * P.L[0] + P.L[1] * P.L[1] + P.L[2] * P.L[2]); double ang = -1;
+                if(gnsub[g] > 0 && Lg[3] > 0 && Lc > 0) {double cth = (P.L[0] * Lg[0] + P.L[1] * Lg[1] + P.L[2] * Lg[2]) / (Lc * Lg[3]); if(cth > 1) {cth = 1;} if(cth < -1) {cth = -1;} ang = acos(cth) * 180. / pi;}
+                f.col("ClusterRotationAngleToCentralGalaxy", 1).push_back(ang);
+            }
+            f.col("ClusterAxisRatioB", 1).push_back(P.axis_b); f.col("ClusterAxisRatioC", 1).push_back(P.axis_c); f.col("ClusterEllipticity", 1).push_back(P.ellipticity);
+            f.col("ClusterCoreRadius", 1).push_back(P.rcore / a); f.col("ClusterCoreDensity", 1).push_back(P.rho_core);
+            f.col("ClusterAgePercentiles", 3).push_back(P.age_p10); f.col("ClusterAgePercentiles", 3).push_back(P.age_p50); f.col("ClusterAgePercentiles", 3).push_back(P.age_p90);
+            /* stars: birth masses, massive stars, remnants, elements; recent formation */
+            double birth = 0, mx = 0, above[HBT_STAR_NTHRESH] = {0, 0, 0, 0}, es[HBT_STAR_NELEM], es2[HBT_STAR_NELEM], mel = 0, myoung = 0; long nrem = 0, nbh = 0, nrec = 0;
+            for(int e = 0; e < HBT_STAR_NELEM; e++) {es[e] = es2[e] = 0;}
+            for(long j = 0; j < ncm; j++)
+            {
+                const long i = cm[j]; if(age[i] < window) {myoung += mass[i];}
+                if(rec[i] < 0) {continue;}
+                const hbt_star_t &S = stars[rec[i]]; nrec++; birth += S.BirthMass; if(S.MaxStar > mx) {mx = S.MaxStar;}
+                for(int t = 0; t < HBT_STAR_NTHRESH; t++) {above[t] += S.MassAbove[t];}
+                if(S.HasRemnantTag) {have_tag = 1; if(S.Remnant >= 0) {nrem++; if(S.Remnant == 3 || S.Remnant == 4 || S.Remnant == 6) {nbh++;}}}   /* failed SN, pulsational pair instability, direct collapse */
+                if(S.Abund[0] >= 0) {have_elem = 1; mel += mass[i]; for(int e = 0; e < HBT_STAR_NELEM; e++) {es[e] += mass[i] * S.Abund[e]; es2[e] += mass[i] * S.Abund[e] * S.Abund[e];}}
+            }
+            f.col("ClusterBirthMass", 1).push_back(birth / msun); f.col("ClusterMaxStarMass", 1).push_back(mx); f.col("ClusterMembersWithStarRecord", 1).push_back((double)nrec);
+            for(int t = 0; t < HBT_STAR_NTHRESH; t++) {f.col("ClusterBirthMassAboveThreshold", HBT_STAR_NTHRESH).push_back(above[t] / msun);}
+            f.col("ClusterNremnants", 1).push_back((double)nrem); f.col("ClusterNblackholes", 1).push_back((double)nbh);
+            for(int e = 0; e < HBT_STAR_NELEM; e++)
+            {
+                const double mean = (mel > 0) ? es[e] / mel : -1, var = (mel > 0) ? es2[e] / mel - mean * mean : 0;
+                f.col("ClusterElementMean", HBT_STAR_NELEM).push_back(mean); f.col("ClusterElementStd", HBT_STAR_NELEM).push_back(mel > 0 ? sqrt(var > 0 ? var : 0) : -1);
+            }
+            /* binaries: the cluster's multiples; hard: binding energy above mean stellar mass x sigma1d^2 */
+            long nmu = 0, nhard = 0; const double ehard = (cat.mass[c] / ncm) * P.sigma1d * P.sigma1d;
+            for(size_t r = 0; r < cat.mult_cluster.size(); r++) {if(cat.mult_cluster[r] == c) {nmu++; if(-cat.mult_ebind[r] > ehard) {nhard++;}}}
+            f.col("ClusterNhardBinaries", 1).push_back((double)nhard); f.col("ClusterHardBinaryFraction", 1).push_back(nmu > 0 ? (double)nhard / nmu : 0);
+            f.col("ClusterFOFStellarMass", 1).push_back(cat.fof_mass[c]); f.col("ClusterFOFNstars", 1).push_back((double)cat.fof_nstar[c]); f.col("ClusterBoundFraction", 1).push_back(cat.fof_mass[c] > 0 ? cat.mass[c] / cat.fof_mass[c] : 0);
+            f.col("ClusterMassYoung", 1).push_back(myoung);
+            clmass_unit[cat.host[c]] += cat.mass[c]; clyoung_unit[cat.host[c]] += myoung;
+        }
+        /* per searched unit (FOF group, or host): stellar mass, recently formed stellar mass, mass in bound clusters, and of that the recently formed part */
+        double tot[4] = {0, 0, 0, 0};
+        for(size_t ih = 0; ih < hosts.size(); ih++)
+        {
+            double ms = 0, my = 0; for(long i : hosts[ih].stars) {ms += mass[i]; if(age[i] < window) {my += mass[i];}}
+            f.hostcol("HostGroupNr", 1).push_back((double)hosts[ih].group); f.hostcol("HostSubhaloNr", 1).push_back((double)hosts[ih].sub);
+            f.hostcol("HostStellarMass", 1).push_back(ms); f.hostcol("HostStellarMassYoung", 1).push_back(my);
+            f.hostcol("HostClusterMass", 1).push_back(clmass_unit[ih]); f.hostcol("HostClusterMassYoung", 1).push_back(clyoung_unit[ih]);
+            f.hostcol("HostClusterFormationEfficiency", 1).push_back(my > 0 ? clyoung_unit[ih] / my : -1); f.hostcol("HostClusterMassFraction", 1).push_back(ms > 0 ? clmass_unit[ih] / ms : -1);
+            tot[0] += ms; tot[1] += my; tot[2] += clmass_unit[ih]; tot[3] += clyoung_unit[ih];
+        }
+        f.header_extra.push_back(std::make_pair("CFEWindowGyr", window)); f.header_extra.push_back(std::make_pair("StellarMassSearched", tot[0])); f.header_extra.push_back(std::make_pair("StellarMassYoungSearched", tot[1]));
+        f.header_extra.push_back(std::make_pair("ClusterMassTotal", tot[2])); f.header_extra.push_back(std::make_pair("ClusterMassYoungTotal", tot[3]));
+        f.header_extra.push_back(std::make_pair("ClusterFormationEfficiency", tot[1] > 0 ? tot[3] / tot[1] : -1)); f.header_extra.push_back(std::make_pair("ClusterMassFraction", tot[0] > 0 ? tot[2] / tot[0] : -1));
+        f.header_extra.push_back(std::make_pair("ElementsAvailable", have_elem)); f.header_extra.push_back(std::make_pair("RemnantTagAvailable", have_tag));
+        f.header_extra.push_back(std::make_pair("CoreMaxStars", (double)(SUBCLUSTER_CORE_MAX_STARS))); f.header_extra.push_back(std::make_pair("UnitTimeInGyr", tgyr)); f.header_extra.push_back(std::make_pair("UnitMassInSolar", msun));
+        f.notes.push_back(std::make_pair("Units", "lengths (Cluster*Rad*, *Radius, ClusterCM, ClusterDensityCentre, ClusterPos) comoving code units; velocities, dispersions, energies, angular momenta, densities and surface densities physical code units; "
+                                                  "ClusterCrossingTime, ClusterRelaxationTime, ages in Gyr; ClusterMaxStarMass in Msun; other masses in code units; ClusterRotationAngleToCentralGalaxy in degrees (-1: none)"));
+        f.notes.push_back(std::make_pair("Elements", "ClusterElementMean, ClusterElementStd: mass-weighted mean and spread over members of the mass fractions of He, C, N, O, Na, Mg, Fe (-1: not carried by the run)"));
+        f.notes.push_back(std::make_pair("StarMassThresholds", "ClusterBirthMassAboveThreshold: birth mass in sampled stars of at least 1, 8, 20, 100 Msun; ClusterBirthMass: birth stellar mass of all members"));
+        f.notes.push_back(std::make_pair("Definitions", "structure/subcluster/subcluster_props.h; black holes: remnant types failed supernova, pulsational pair instability, direct collapse; hard binary: |E| > mean member mass x sigma1d^2; "
+                                                        "ClusterRotationAngleToCentralGalaxy: angle between the cluster's angular momentum and that of the gas and stars of the first subhalo of its FOF group; "
+                                                        "ClusterBoundFraction: ClusterMass / stellar mass of the star FOF group the cluster was unbound from; /Hosts: one row per searched FOF group (or host), young = age below CFEWindowGyr"));
+    }
     snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_tab_%03d.hdf5", All.OutputDir, num, num);
     if(subcluster_write(fname, f) != 0) {printf("SUBCLUSTER: cannot write %s\n", fname); endrun(1214);}
+    /* tree links to the previous catalogue (file names as the subhalo link files); stale link files of this number go */
+    long long nwithdesc = 0, ndissolved = 0;
+    {
+        char dn[DEFAULT_PATH_BUFFERSIZE_TOUSE], pn[DEFAULT_PATH_BUFFERSIZE_TOUSE];
+        snprintf(dn, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_desc_%03d.hdf5", All.OutputDir, num, num); remove(dn);
+        snprintf(pn, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_prog_%03d.hdf5", All.OutputDir, num, num); remove(pn);
+        if(prevnum >= 0)
+        {
+            subcluster_links L; subcluster_link(hp, pkey.data(), mass.data(), cat, tk.data(), tsub.data(), trank.data(), (long)tk.size(), nprevc, L);
+            if(L.status != 0) {printf("SUBCLUSTER: links: cluster number out of range\n"); endrun(1215);}
+            snprintf(dn, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_desc_%03d.hdf5", All.OutputDir, prevnum, prevnum);
+            if(subcluster_write_links(dn, pn, L, nprevc, cat.ncluster(), prevnum, num) != 0) {printf("SUBCLUSTER: cannot write the link files %s, %s\n", dn, pn); endrun(1216);}
+            for(long long c = 0; c < nprevc; c++) {nwithdesc += (L.desc[c] != HBT_NONE); ndissolved += L.dissolved[c];}
+            printf("SUBCLUSTER: links %03d -> %03d: %lld of %lld previous clusters have a descendant, %lld dissolved\n", prevnum, num, nwithdesc, nprevc, ndissolved);
+        }
+    }
     long long nstars = 0, nhoststars = 0; for(const sc_unit &H : hosts) {nhoststars += (long long)H.stars.size();}
     for(long c = 0; c < cat.ncluster(); c++) {nstars += cat.nstar[c];}
     if(nfailed_hosts > 0) {printf("SUBCLUSTER: WARNING: %ld hosts could not be searched\n", nfailed_hosts);}

@@ -114,4 +114,45 @@ static inline void subcluster_track(const subcluster_params &sp, const hbt_unbin
     }
 }
 
+/* Tree links between the previous clusters and the current catalogue, by the rules of the subhalo trees
+   (hbt_descendant_links_ext): a previous cluster's descendant is the current cluster with the largest score of its
+   16 most bound members (weight falling with rank); equal scores go to the pair sharing more mass, then to the lower
+   number; a cluster none of whose tracked members is in a cluster is linked through all its shared members (flagged);
+   without any shared member it has no descendant: dissolved. Progenitors the same way from the current side.
+   Table tk, tsub, trank: the previous clusters' member keys, sorted (hbt_history_build), rank = position in the
+   member list (most bound first). key, mass: per particle. Rank of a current member: its position in cat.member. */
+struct subcluster_links
+{
+    std::vector<long long> desc, first_desc, next_prog;   /* per previous cluster (HBT_NONE: none) */
+    std::vector<long long> prog, first_prog, next_desc;   /* per current cluster */
+    std::vector<char> desc_fallback, prog_fallback, dissolved;
+    long long nrows = 0; int status = 0;
+};
+
+static inline void subcluster_link(const hbt_history_params &hp, const hbt_key_t *key, const double *mass, const subcluster_catalogue &cat,
+                                   const hbt_key_t *tk, const long long *tsub, const long long *trank, long ntable, long long nprev, subcluster_links &L)
+{
+    const long long nc = cat.ncluster();
+    std::vector<long long> ps, pr, cs, cr; std::vector<double> ms; std::vector<long> ridx;
+    for(long long c = 0; c < nc; c++)
+    {
+        for(long j = cat.member_offset[c]; j < cat.member_end(c); j++)
+        {
+            int exact = 0; const long ix = (ntable > 0) ? hbt_history_lookup(tk, ntable, key[cat.member[j]], hp.lineage, &exact) : -1;
+            if(ix < 0 || tsub[ix] == HBT_NONE) {continue;}
+            ps.push_back(tsub[ix]); pr.push_back(trank[ix]); cs.push_back(c); cr.push_back(j - cat.member_offset[c]); ms.push_back(mass[cat.member[j]]); ridx.push_back(ix);
+        }
+    }
+    L.nrows = (long long)ps.size();
+    L.desc.assign((size_t)nprev + 1, HBT_NONE); L.first_desc.assign((size_t)nprev + 1, HBT_NONE); L.next_prog.assign((size_t)nprev + 1, HBT_NONE);
+    L.prog.assign((size_t)nc + 1, HBT_NONE); L.first_prog.assign((size_t)nc + 1, HBT_NONE); L.next_desc.assign((size_t)nc + 1, HBT_NONE);
+    L.desc_fallback.assign((size_t)nprev + 1, 0); L.prog_fallback.assign((size_t)nc + 1, 0); L.dissolved.assign((size_t)nprev + 1, 0);
+    std::vector<long long> carriers(ps.size() + 1), count((size_t)ntable + 1); std::vector<long> work(ps.size() + 1);
+    hbt_history_carrier_counts(ridx.data(), (long)ridx.size(), ntable, count.data(), carriers.data());
+    L.status = hbt_descendant_links_ext(hp, ps.data(), pr.data(), cs.data(), cr.data(), carriers.data(), ms.data(), pr.data(), cr.data(), (long)ps.size(), nprev, nc,
+                                        L.desc.data(), L.first_desc.data(), L.next_prog.data(), L.prog.data(), L.first_prog.data(), L.next_desc.data(),
+                                        L.desc_fallback.data(), L.prog_fallback.data(), work.data());
+    for(long long q = 0; q < nprev; q++) {L.dissolved[q] = (L.desc[q] == HBT_NONE);}
+}
+
 #endif
