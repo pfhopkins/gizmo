@@ -46,13 +46,12 @@
 #include "chem_rhs_net3_functions.h"
 #elif CHEMISTRYNETWORK == 20
 #include "chem_rhs_net20_functions.h"
-#else
-#include "chem_rhs_common.h"
+#endif
+#include "chem_rhs_common.h"            /* the kernels every network's cell call uses */
 #include "chem_calc_temp_functions.h"
 #include "chem_cool_util_functions.h"
 #include "chem_calc_photo_functions.h"
 #include "chem_cool_func_functions.h"
-#endif
 #include <cfloat>
 #include <cstdio>
 #include <cstring>
