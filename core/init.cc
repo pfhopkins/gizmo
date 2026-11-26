@@ -424,7 +424,7 @@ void init(void)
 #endif
 #ifdef KETJU_REGULARIZATION
             P[i].KetjuIntegrated = 0;
-            if(RestartFlag != 3) {P[i].KetjuChainID = 0;}   /* a snapshot run of the finders keeps the chains read from the snapshot */
+            if(RestartFlag != 3 || P[i].Type != 4) {P[i].KetjuChainID = 0;}   /* a snapshot run of the finders keeps the star chains read from the snapshot */
 #ifdef HERMITE_INTEGRATION
             P[i].HermiteHistoryStale = 0;
 #endif
