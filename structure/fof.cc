@@ -1154,6 +1154,33 @@ void fof_finish_group_properties(void)
 
 
 
+#if defined(SUBFIND_HBT) && defined(SUBCLUSTER)
+/* star record for the cluster catalogue (hbt_catalogue.h) */
+static hbt_star_t fof_star_record(int p)
+{
+    static const double thr[HBT_STAR_NTHRESH] = {1., 8., 20., 100.};
+    hbt_star_t s; memset(&s, 0, sizeof(s)); s.ID = P[p].ID; s.Child = P[p].ID_child_number; s.Remnant = -1;
+    s.BirthMass = s.MaxStar = P[p].Mass * UNIT_MASS_IN_SOLAR;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    {
+        double sum = 0, mx = 0;
+        for(int k = 0; k < N_STELLAR_MASS; k++) {const double ms = P[p].MstarSampleIMF[k]; if(ms > 0) {sum += ms; if(ms > mx) {mx = ms;} for(int t = 0; t < HBT_STAR_NTHRESH; t++) {if(ms >= thr[t]) {s.MassAbove[t] += ms;}}}}
+        if(sum > 0) {s.BirthMass = sum; s.MaxStar = mx;}
+    }
+#else
+    for(int t = 0; t < HBT_STAR_NTHRESH; t++) {if(s.BirthMass >= thr[t]) {s.MassAbove[t] = s.BirthMass;}}
+#endif
+    for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = -1;}
+#if defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+    {static const int el[HBT_STAR_NELEM] = {ELEM_He, ELEM_C, ELEM_N, ELEM_O, ELEM_Na, ELEM_Mg, ELEM_Fe}; for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = P[p].Metallicity[MET_OF(el[e])];}}
+#endif
+#ifdef KETJU_PN_REMNANT_TAG
+    s.Remnant = P[p].RemnantType; s.HasRemnantTag = 1;
+#endif
+    return s;
+}
+#endif
+
 void fof_save_groups(int num)
 {
   int i, j, start, lenloc, nprocgroup, primaryTask, groupTask, ngr, totlen;
@@ -1259,6 +1286,9 @@ void fof_save_groups(int num)
   ID_list = (fof_id_list *)mymalloc("ID_list", sizeof(fof_id_list) * NumPart);
 #ifdef FOF_WRITE_KEYED_CATALOGUE
   std::vector<hbt_member_t> keyed_members;
+#ifdef SUBCLUSTER
+  std::vector<hbt_star_t> keyed_stars;
+#endif
 #endif
 
 
@@ -1307,7 +1337,11 @@ void fof_save_groups(int num)
 	     if(P[p].Type == 4) {m.Chain = (unsigned long long)P[p].KetjuChainID;}
 #endif
 #endif
-	     keyed_members.push_back(m);}
+	     keyed_members.push_back(m);
+#ifdef SUBCLUSTER
+	     if(P[p].Type == 4) {keyed_stars.push_back(fof_star_record(p));}
+#endif
+	     }
 #endif
 	    Nids++;
 	    lenloc++;
@@ -1360,7 +1394,12 @@ void fof_save_groups(int num)
     }
 
 #ifdef SUBFIND_HBT
-  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size()); /* collective: all tasks; groups, subhaloes and member keys */
+#ifdef SUBCLUSTER
+  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size(), keyed_stars.data(), (long)keyed_stars.size());
+#else
+  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size());
+#endif
+  // /* collective: all tasks; groups, subhaloes and member keys */
 #elif defined(FOF_WRITE_KEYED_CATALOGUE)
   hbt_write_keyed_catalogue(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size()); /* collective: all tasks */
 #endif

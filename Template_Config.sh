@@ -199,6 +199,7 @@
 #SUBFIND_HBT_BACKGROUND_BY_LENGTH   # background subhalo = candidate with the most members in the group (default: largest summed previous length, as GADGET-4)
 #SUBFIND_HBT_NO_TREE_FALLBACK       # merger-tree links only through the 16 most-bound members of the rank types (default: a subhalo none of whose tracked members is found again is linked through all its shared members, flagged)
 #SUBFIND_HBT_NO_LINEAGE             # match previous members by exact (ID, child) key only (default: a split child or spawned star inherits from its nearest ancestor in the previous groups)
+#                                   # parameter TimeBetOnTheFlySubfind (optional, default 0: off): catalogue-only calls of the finders between snapshots, written to groups_1000, groups_1001, ...; OutputDir/hbt_catalogues.txt lists all catalogues
 #SUBCLUSTER                         # star clusters of every FOF group, each with its host subhalo (structure/subcluster/): stars-only FOF, bound multiples first, unbinding with the gas as external potential; own catalogue groups_NNN/subcluster_tab_NNN.hdf5 with host references; clusters of the previous catalogue are tracked through their member keys. Needs SUBFIND_HBT. Runs on task 0
 #SUBCLUSTER_LINK_LENGTH_PC=1.0      # physical linking length [pc]
 #SUBCLUSTER_MIN_STARS=10            # smallest cluster (linked and bound stars)
@@ -209,8 +210,10 @@
 #SUBCLUSTER_NO_MULTIPLES            # do not look for bound multiples before the unbinding
 #SUBCLUSTER_MULTIPLE_ISOLATION=3.0  # a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis)
 #SUBCLUSTER_SEARCH_PER_HOST         # search every subhalo and every group's unbound stars by themselves (default: all stars of a FOF group at once; host = subhalo with most of the cluster's member mass)
-#SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS # with KETJU_REGULARIZATION: stars in a chain keep their softening in the cluster search (default: unsoftened, as KETJU integrates them)
+#SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS # with KETJU_REGULARIZATION: all star pairs softened in the cluster's binding energy (default: the run's force law, two stars of one chain unsoftened)
 #SUBCLUSTER_NO_TRACKING             # do not try previous clusters again from their surviving stars
+#SUBCLUSTER_CORE_MAX_STARS=20000    # core radius and central density (Casertano-Hut) by a direct sum over pairs: only for clusters up to this many stars
+#SUBCLUSTER_CFE_WINDOW_MYR=10.0     # stars younger than this [Myr] count as recently formed in the cluster formation efficiency of the /Hosts table
 #SUBCLUSTER_JACOBI_FACTOR=3.0       # Jacobi radius R (M_cl / (factor M_host(<R)))^(1/3), reported only
 #FOF_WRITE_KEYED_CATALOGUE          # also write groups_NNN/fof_subhalo_tab_NNN.hdf5: GADGET-4 dataset names, member keys (ID, child number) per type in group order (GroupOffsetType points into them)
 #FOF_DENSITY_SPLIT_TYPES=1+2+16+32  # bitflag: sum of 2^type for which the densities should be calculated seperately (i.e. if 1+2+16+32, fof densities are separately calculated for types 0,1,4,5, and shared for types 2,3)

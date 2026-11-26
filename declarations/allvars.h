@@ -1124,6 +1124,10 @@ extern struct global_data_all_processes
   double TimeNextOnTheFlyFoF;
   double TimeBetOnTheFlyFoF;
 #endif
+#if defined(FOF) && defined(SUBFIND_HBT)
+  double TimeBetOnTheFlySubfind;   /* catalogue-only calls of the finders between snapshots (0: none); a factor in comoving runs, as TimeBetSnapshot */
+  double TimeNextOnTheFlySubfind;
+#endif
 
 #ifdef SINK_PARTICLES
   double SinkAccretionFactor;	/*!< Rescale sink accretion rate normaliation */
@@ -1691,6 +1695,7 @@ enum iofields
   IO_POPIII_STAR,
   IO_SHOCKMACHNUM,
   IO_STAR_MODEL,
+  IO_KETJU_CHAINID,
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 

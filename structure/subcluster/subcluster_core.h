@@ -28,6 +28,7 @@ typedef struct
     long unbind_min_removed;   /* per-pass minimum of the unbinding (hbt_unbind_params.min_removed_per_pass) */
     long min_host_stars;       /* a host with fewer stars is not searched */
     double min_host_stellar_mass; /* a host with less stellar mass is not searched (0: off) */
+    int chains_unsoftened;     /* reported: 1 if stars of one KETJU chain interact unsoftened (set by the caller with hbt_particles.chain) */
     int search_per_host;       /* 0: one star search over each FOF group, host = subhalo with most member mass; 1: each subhalo and each group's unbound stars by themselves */
     int track_previous;        /* 1: previous clusters without descendant are tried again from their own surviving stars (subcluster_track.h) */
 } subcluster_params;
@@ -43,7 +44,7 @@ static inline subcluster_params subcluster_params_default(double pc)
     subcluster_params p;
     p.link_length = 1.0 * pc; p.min_stars = 10; p.find_multiples = 1; p.multiple_isolation = 3.0;
     p.gas_in_binding_energy = 1; p.gas_attach_length = 1.0 * pc; p.star_softening = 0.1 * pc; p.star_softening_override = 0; p.kernel_radius_per_softening = 2.8; p.jacobi_factor = 3.0; p.unbind_min_removed = 1;
-    p.min_host_stars = p.min_stars; p.min_host_stellar_mass = 0.; p.track_previous = 1; p.search_per_host = 0;   /* Q8 (Uli 2026-11-23): host threshold = cluster minimum, mass threshold off */
+    p.min_host_stars = p.min_stars; p.min_host_stellar_mass = 0.; p.track_previous = 1; p.search_per_host = 0; p.chains_unsoftened = 0;   /* Q8 (Uli 2026-11-23): host threshold = cluster minimum, mass threshold off */
     return p;
 }
 
@@ -136,6 +137,7 @@ static inline long subcluster_fof(const double *pos, const long *idx, long n, do
 struct subcluster_nodes
 {
     std::vector<double> pos, vel, mass, h; /* per node; positions comoving, unwrapped about the first star */
+    std::vector<long long> chain;          /* per node: chain number (hbt_particles); a multiple has its members' common chain, else 0 */
     std::vector<long> parent;              /* per node: the multiple it belongs to, -1 for a top node */
     std::vector<long> a, b;                /* per multiple (row): its two member nodes */
     std::vector<double> sma, ecc, ebind;   /* per multiple: semi-major axis (physical), eccentricity, two-body energy (physical, negative) */
@@ -150,12 +152,12 @@ template <typename Kernel>
 static inline long subcluster_find_multiples(const hbt_particles &q, const long *idx, long n, const hbt_unbind_params &par, double isolation, double hstar, const Kernel &phi,
                                              subcluster_nodes &nd)
 {
-    nd.pos.resize(3 * n); nd.vel.resize(3 * n); nd.mass.resize(n); nd.h.resize(n); nd.parent.assign(n, -1); nd.nstar = n;
+    nd.pos.resize(3 * n); nd.vel.resize(3 * n); nd.mass.resize(n); nd.h.resize(n); nd.chain.assign(n, 0); nd.parent.assign(n, -1); nd.nstar = n;
     nd.a.clear(); nd.b.clear(); nd.sma.clear(); nd.ecc.clear(); nd.ebind.clear();
     for(long i = 0; i < n; i++)
     {
         for(int k = 0; k < 3; k++) {nd.pos[3 * i + k] = hbt_nearest(q.pos[3 * idx[i] + k] - q.pos[3 * idx[0] + k], par.box); nd.vel[3 * i + k] = q.vel[3 * idx[i] + k];}
-        nd.mass[i] = q.mass[idx[i]]; nd.h[i] = (hstar >= 0) ? hstar : q.h[idx[i]];
+        nd.mass[i] = q.mass[idx[i]]; nd.h[i] = (hstar >= 0) ? hstar : q.h[idx[i]]; if(q.chain) {nd.chain[i] = q.chain[idx[i]];}
     }
     if(!(isolation > 0) || n < 2) {return 0;}
     std::vector<long> active(n), nearest; std::vector<double> d1, d2;
@@ -184,7 +186,7 @@ static inline long subcluster_find_multiples(const hbt_particles &q, const long 
             const long i = active[u], j = active[w];
             double dx[3], dv[3], E, sma, ecc;
             for(int k = 0; k < 3; k++) {dx[k] = nd.pos[3 * i + k] - nd.pos[3 * j + k]; dv[k] = nd.vel[3 * i + k] - nd.vel[3 * j + k];}
-            const double hh = (nd.h[i] > nd.h[j]) ? nd.h[i] : nd.h[j];
+            const double hmax = (nd.h[i] > nd.h[j]) ? nd.h[i] : nd.h[j], hh = hbt_pair_radius(nd.h[i], nd.h[j], nd.chain[i], nd.chain[j]);   /* the pair's own orbit: unsoftened within a chain */
             if(!subcluster_pair_orbit(dx, dv, nd.mass[i], nd.mass[j], hh, par, phi, &E, &sma, &ecc) || !(E < 0)) {continue;}
             const double r = sqrt(d1[u]), size = (sma / par.fac_comov_to_phys > r) ? sma / par.fac_comov_to_phys : r;   /* comoving */
             const double third = sqrt((d2[u] < d2[w]) ? d2[u] : d2[w]);
@@ -195,7 +197,7 @@ static inline long subcluster_find_multiples(const hbt_particles &q, const long 
                 nd.pos.push_back((nd.mass[i] * nd.pos[3 * i + k] + nd.mass[j] * nd.pos[3 * j + k]) / mt);
                 nd.vel.push_back((nd.mass[i] * nd.vel[3 * i + k] + nd.mass[j] * nd.vel[3 * j + k]) / mt);
             }
-            nd.mass.push_back(mt); nd.h.push_back(hh); nd.parent.push_back(-1); nd.parent[i] = node; nd.parent[j] = node;
+            nd.mass.push_back(mt); nd.h.push_back(hmax); nd.chain.push_back(nd.chain[i] == nd.chain[j] ? nd.chain[i] : 0); nd.parent.push_back(-1); nd.parent[i] = node; nd.parent[j] = node;
             nd.a.push_back(i); nd.b.push_back(j); nd.sma.push_back(sma); nd.ecc.push_back(ecc); nd.ebind.push_back(E);
             gone[u] = gone[w] = 1; next.push_back(node); nmerged++;
         }

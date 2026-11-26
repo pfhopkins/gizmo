@@ -11,6 +11,7 @@
 #include "structure/hbt/hbt_unbind_core.h"
 #include "structure/hbt/hbt_kernel_gizmo.h"
 #include "structure/subcluster/subcluster_search.h"
+#include "structure/subcluster/subcluster_props.h"
 
 static const double GN = 4.30091e-3;   /* pc (km/s)^2 / Msun */
 static const double AU = 4.84813681e-6; /* pc */
@@ -337,6 +338,143 @@ int main()
         const double m3[3] = {2, 2, 2}; const long long s5[3] = {-1, 9, 4}; const long o5[3] = {0, 1, 2};
         check("T-S12 three equal shares (unbound, 9, 4): the lower subhalo number (4)", subcluster_majority_host(o5, 3, m3, s5) == 4, 0, 0);
         check("T-S12 no member: -1", subcluster_majority_host(all8, 0, m, s3) == -1, 0, 0);
+    }
+    { /* T-S13 (KETJU force law): pair kernel with chains, direct sum and tree */
+        const hbt_gizmo_pair_potential phi{};
+        Set k; const double xa[3] = {0, 0, 0}, xb[3] = {0.1, 0, 0}, xc[3] = {0, 0.1, 0}, xd[3] = {0, 0, 0.1};
+        k.add(xa, zero, 1, 1.0); k.add(xb, zero, 1, 1.0); k.add(xc, zero, 1, 1.0); k.add(xd, zero, 1, 1.0);
+        const long long kc[4] = {5, 5, 7, 0}; hbt_particles q = k.view(); const long src1[1] = {1}, src2[1] = {2}, src3[1] = {3};
+        const double soft = phi(0.1, 1.0), newton = phi(0.1, 0.);
+        check("T-S13 without chain numbers every pair is softened", hbt_potential_row(0, src1, 1, q, 0., phi) == soft, soft, soft);
+        q.chain = kc;
+        check("T-S13 two stars of one chain: unsoftened (-1/r)", hbt_potential_row(0, src1, 1, q, 0., phi) == newton && fabs(newton + 10.) < 1e-12 && soft > newton, newton, -10);
+        check("T-S13 stars of two different chains: softened", hbt_potential_row(0, src2, 1, q, 0., phi) == soft && hbt_potential_row(2, src1, 1, q, 0., phi) == soft, 0, 0);
+        check("T-S13 a chain star and a star in no chain: softened", hbt_potential_row(0, src3, 1, q, 0., phi) == soft && hbt_potential_row(3, src1, 1, q, 0., phi) == soft, 0, 0);
+        /* tree against direct sum with chains: 4000 stars in clumps, kernel radius 0.5, chains of 2 to 6 neighbours and close pairs of different chains */
+        Set t; std::vector<long long> tc;
+        for(int c = 0; c < 800; c++)
+        {
+            const double cx[3] = {20 * rnd(), 20 * rnd(), 20 * rnd()}; const int nmem = 2 + (int)(5 * rnd());
+            for(int j = 0; j < 5; j++) {double x[3]; random_direction(0.2 * rnd(), x); for(int d = 0; d < 3; d++) {x[d] += cx[d];} t.add(x, zero, 0.5 + rnd(), 0.5); tc.push_back(j < nmem ? (j < 3 ? 1000 + c : 5000 + c) : 0);}
+        }
+        hbt_particles tq = t.view(); tq.chain = tc.data(); std::vector<long> all = iota(t.n()); std::vector<double> pd(t.n()), pt(t.n()), pn(t.n());
+        hbt_direct_potential<hbt_gizmo_pair_potential> dir; dir.q = tq; dir.box = 0; dir.phi = phi; dir.sum(all.data(), t.n(), all.data(), t.n(), pd.data());
+        hbt_tree_params tp = hbt_tree_params_default(); tp.direct_below = 10; tp.theta = 0.;   /* everything opened: exact */
+        hbt_tree_potential<hbt_gizmo_pair_potential> tr; tr.q = tq; tr.box = 0; tr.phi = phi; tr.par = tp; tr.sum(all.data(), t.n(), all.data(), t.n(), pt.data());
+        hbt_particles nq = t.view(); dir.q = nq; dir.sum(all.data(), t.n(), all.data(), t.n(), pn.data());
+        double worst = 0, effect = 0; for(long i = 0; i < t.n(); i++) {worst = std::max(worst, fabs(pt[i] / pd[i] - 1)); effect = std::max(effect, fabs(pn[i] / pd[i] - 1));}
+        check("T-S13 tree = direct sum with chain numbers (everything opened), largest relative difference", worst <= 1e-12, worst, 1e-12);
+        tp.theta = 0.5; tr.par = tp; tr.sum(all.data(), t.n(), all.data(), t.n(), pt.data()); worst = 0; for(long i = 0; i < t.n(); i++) {worst = std::max(worst, fabs(pt[i] / pd[i] - 1));}
+        check("T-S13 tree at theta 0.5 with chain numbers: error as without (below 1%)", worst <= 1e-2, worst, 1e-2);
+        check("T-S13 control: ignoring the chains changes the potential by up to", effect > 0.1, effect, 0.1);
+    }
+    { /* T-S13b: a compact cluster with hard binaries below the softening: 60 circular 1 + 1 Msun binaries of 30 AU and 80 single stars, softening 0.1 pc (kernel 0.28 pc),
+         Plummer scale 0.3 pc; orbital speed of a binary star 3.9 km/s, escape speed of the cluster about 2.4 km/s. The same set unbound both ways. */
+        Set c; add_plummer(c, 140, 1.0, 0.3, 0.28, zero, zero, 200., 1.0);
+        Set s; std::vector<long long> chain; const double sep = 30. / 206264.806, vb = sqrt(GN * 2. / sep);
+        for(long i = 0; i < 140; i++)
+        {
+            const double *x = c.pos.data() + 3 * i, *v = c.vel.data() + 3 * i;
+            if(i >= 60) {s.add(x, v, 1.0, 0.28); chain.push_back(0); continue;}
+            double d[3], r[3], e[3]; random_direction(1., d); random_direction(1., r);
+            e[0] = d[1] * r[2] - d[2] * r[1]; e[1] = d[2] * r[0] - d[0] * r[2]; e[2] = d[0] * r[1] - d[1] * r[0];
+            const double en = sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
+            for(int sgn = -1; sgn <= 1; sgn += 2)
+            {
+                double xs[3], vs[3]; for(int k = 0; k < 3; k++) {xs[k] = x[k] + sgn * 0.5 * sep * d[k]; vs[k] = v[k] + sgn * 0.5 * vb * e[k] / en;}
+                s.add(xs, vs, 1.0, 0.28); chain.push_back(100 + i);
+            }
+        }
+        /* stars 0..119: the binaries (pairs 2j, 2j + 1), 120..199: singles */
+        hbt_unbind_params up = hbt_unbind_params_default(); up.G = GN;
+        std::vector<long> stars = iota(200), nogas;
+        subcluster_catalogue soft, aware; hbt_particles qs = s.view(), qa = s.view(); qa.chain = chain.data();
+        subcluster_search(def, up, hbt_tree_params_default(), qs, stars.data(), 200, nogas.data(), 0, hbt_gizmo_pair_potential(), 0, soft);
+        subcluster_search(def, up, hbt_tree_params_default(), qa, stars.data(), 200, nogas.data(), 0, hbt_gizmo_pair_potential(), 0, aware);
+        const long ns = soft.ncluster() ? soft.nstar[0] : 0, na = aware.ncluster() ? aware.nstar[0] : 0, bs = soft.ncluster() ? count_in(soft, 0, 0, 120) : 0, ba = aware.ncluster() ? count_in(aware, 0, 0, 120) : 0;
+        printf("T-S13b: softened throughout: %ld clusters, %ld stars (%ld binary stars), %ld multiples; force law of the run: %ld clusters, %ld stars (%ld binary stars), %ld multiples\n",
+               soft.ncluster(), ns, bs, (long)soft.mult_a.size(), aware.ncluster(), na, ba, (long)aware.mult_a.size());
+        check("T-S13b force law of the run: one cluster with at least 95% of the 200 stars", aware.ncluster() == 1 && na >= 190, na, 190);
+        check("T-S13b ... with at least 58 of the 60 binaries as multiples", (long)aware.mult_a.size() >= 58 && ba >= 116, aware.mult_a.size(), 58);
+        double smed = 0; {std::vector<double> a(aware.mult_sma); if(!a.empty()) {std::sort(a.begin(), a.end()); smed = a[a.size() / 2];}}
+        check("T-S13b ... their semi-major axis: median within 2% of 30 AU", fabs(smed / sep - 1) <= 0.02, smed / sep, 1);
+        check("T-S13b softened throughout: no binary star is bound and no multiple is found", bs == 0 && soft.mult_a.empty(), bs, 0);
+        check("T-S13b softened throughout: the cluster is lost or has at most the 80 single stars", ns <= 80, ns, 80);
+    }
+    { /* T-P1: cluster properties on sets with known answers (G = GN, lengths pc, velocities km/s) */
+        const hbt_gizmo_pair_potential phi{}; hbt_unbind_params up = hbt_unbind_params_default(); up.G = GN; const hbt_tree_params tp = hbt_tree_params_default();
+        /* (a) two stars, unsoftened: 3 and 1 Msun, 2 pc apart on the x axis, moving +-y */
+        Set b; const double x1[3] = {0.5, 0, 0}, x2[3] = {-1.5, 0, 0}, v1[3] = {0, 1, 0}, v2[3] = {0, -3, 0};
+        b.add(x1, v1, 3, 0.); b.add(x2, v2, 1, 0.);
+        subcluster_props P; const long m2[2] = {0, 1};
+        subcluster_properties(up, tp, b.view(), m2, 2, zero, NULL, 1000, phi, P);
+        check("T-P1a two bodies: kinetic energy 3 * 1 / 2 + 1 * 9 / 2 = 6", fabs(P.ekin - 6.) <= 1e-12, P.ekin, 6);
+        check("T-P1a potential energy -G 3 * 1 / 2", fabs(P.epot / (-GN * 1.5) - 1) <= 1e-12, P.epot, -GN * 1.5);
+        check("T-P1a angular momentum about the centre of mass along +z: mu r v = 0.75 * 2 * 4 = 6", fabs(P.L[2] - 6.) <= 1e-12 && fabs(P.L[0]) + fabs(P.L[1]) <= 1e-12 && fabs(P.axis[2] - 1) <= 1e-12, P.L[2], 6);
+        check("T-P1a centre of mass at the origin and at rest", fabs(P.xcom[0]) + fabs(P.vcom[1]) <= 1e-12, P.xcom[0], 0);
+        check("T-P1a rotation velocity: (3 * 1 + 1 * 3) / 4 = 1.5", fabs(P.vrot - 1.5) <= 1e-12, P.vrot, 1.5);
+        /* (b) six equal stars on the axes at +-4, +-2, +-1: second moments 32/6, 8/6, 2/6 */
+        Set c6; const double ax[3] = {4, 2, 1};
+        for(int k = 0; k < 3; k++) {for(int sg = -1; sg <= 1; sg += 2) {double x[3] = {0, 0, 0}; x[k] = sg * ax[k]; c6.add(x, zero, 1, 0.);}}
+        const long m6[6] = {0, 1, 2, 3, 4, 5};
+        subcluster_properties(up, tp, c6.view(), m6, 6, zero, NULL, 1000, phi, P);
+        check("T-P1b axis ratios of the cross: b/a = 1/2, c/a = 1/4, ellipticity 3/4", fabs(P.axis_b - 0.5) <= 1e-12 && fabs(P.axis_c - 0.25) <= 1e-12 && fabs(P.ellipticity - 0.75) <= 1e-12, P.axis_b, 0.5);
+        check("T-P1b half-mass radius 3D: the third star in distance (2)", P.rhalf == 2., P.rhalf, 2);
+        /* projected distances: along x (0, 0, 2, 2, 1, 1), along y (4, 4, 0, 0, 1, 1), along z (4, 4, 2, 2, 0, 0); the third in order: 1, 1, 2 */
+        check("T-P1b projected along x, y, z: 1, 1, 2 (the third star in projected distance); reff = 4/3", P.rhalf_proj[0] == 1. && P.rhalf_proj[1] == 1. && P.rhalf_proj[2] == 2. && fabs(P.reff - 4. / 3.) <= 1e-12, P.reff, 4. / 3.);
+        check("T-P1b surface density inside reff: 3 / (pi reff^2); half-mass density 3 / (4 pi / 3 * 8)", fabs(P.sigma_eff / (3. / (M_PI * 16. / 9.)) - 1) <= 1e-12 && fabs(P.rho_half / (3. / (4. * M_PI / 3. * 8.)) - 1) <= 1e-12, P.sigma_eff, 3. / (M_PI * 16. / 9.));
+        /* the same cross rotated about z by 30 degrees and shifted: the same ratios */
+        Set r6; const double cs = cos(M_PI / 6), sn = sin(M_PI / 6), sh[3] = {10, -3, 7};
+        for(long i = 0; i < 6; i++) {const double *x = c6.pos.data() + 3 * i; double y[3] = {cs * x[0] - sn * x[1] + sh[0], sn * x[0] + cs * x[1] + sh[1], x[2] + sh[2]}; r6.add(y, zero, 1, 0.);}
+        subcluster_properties(up, tp, r6.view(), m6, 6, sh, NULL, 1000, phi, P);
+        check("T-P1b rotated and shifted: the same axis ratios", fabs(P.axis_b - 0.5) <= 1e-12 && fabs(P.axis_c - 0.25) <= 1e-12, P.axis_b, 0.5);
+        /* (c) rigid rotation about z with Omega = 0.7 of 250 random stars in a sphere and their mirror images in z (then sum m x z = 0 and L is along z), no random
+           motion: v_rot = Omega <m R> / <m>, L = Omega sum m R^2, sigma from the rotation only */
+        Set rot; double sR = 0, sR2 = 0, sm = 0, cm[3] = {0, 0, 0};
+        for(int i = 0; i < 250; i++)
+        {
+            double x[3]; random_direction(2. * pow(rnd(), 1. / 3.), x); const double mm = 0.5 + rnd(), v[3] = {-0.7 * x[1], 0.7 * x[0], 0};
+            for(int tw = 0; tw < 2; tw++) {rot.add(x, v, mm, 0.3); for(int k = 0; k < 3; k++) {cm[k] += mm * x[k];} sm += mm; x[2] = -x[2];}
+        }
+        for(int k = 0; k < 3; k++) {cm[k] /= sm;}
+        for(int i = 0; i < 500; i++) {const double X = rot.pos[3 * i] - cm[0], Y = rot.pos[3 * i + 1] - cm[1]; sR += rot.mass[i] * sqrt(X * X + Y * Y); sR2 += rot.mass[i] * (X * X + Y * Y);}
+        std::vector<long> m500 = iota(500);
+        subcluster_properties(up, tp, rot.view(), m500.data(), 500, zero, NULL, 1000, phi, P);
+        check("T-P1c rigid rotation: rotation axis +z", fabs(P.axis[2] - 1) <= 1e-9, P.axis[2], 1);
+        check("T-P1c L_z = Omega sum m R^2 about the centre of mass", fabs(P.L[2] / (0.7 * sR2) - 1) <= 1e-9, P.L[2], 0.7 * sR2);
+        check("T-P1c rotation velocity = Omega <R>", fabs(P.vrot / (0.7 * sR / sm) - 1) <= 1e-9, P.vrot, 0.7 * sR / sm);
+        check("T-P1c specific angular momentum = |L| / M; v/sigma = vrot / sigma1d", fabs(P.jspec / (0.7 * sR2 / sm) - 1) <= 1e-9 && fabs(P.vrot_over_sigma - P.vrot / P.sigma1d) <= 1e-12 && P.vrot_over_sigma > 1, P.vrot_over_sigma, 1);
+        /* (d) a virial Plummer sphere of 20000 stars, scale 1 pc, small softening: analytic radii and energies */
+        Set pl; add_plummer(pl, 20000, 1.0, 1.0, 0.01, zero, zero, 20000., 1.0);
+        std::vector<long> mp = iota(20000); std::vector<double> ages(20000); for(long i = 0; i < 20000; i++) {ages[i] = (double)((i * 7919) % 20000);}
+        subcluster_properties(up, tp, pl.view(), mp.data(), 20000, zero, ages.data(), 20000, phi, P);
+        const double Mp = 20000., Wp = -3. * M_PI / 32. * GN * Mp * Mp;
+        printf("T-P1d Plummer: rhalf %.4f (1.305), projected %.4f %.4f %.4f (1), Q %.4f (0.5), W / analytic %.4f, rcore %.4f, rho_core / rho_0 %.4f, sigma1d %.4f, trelax %.4g, tcross %.4g\n",
+               P.rhalf, P.rhalf_proj[0], P.rhalf_proj[1], P.rhalf_proj[2], P.virial, P.epot / Wp, P.rcore, P.rho_core / (3. * Mp / (4. * M_PI)), P.sigma1d, P.trelax, P.tcross);
+        check("T-P1d Plummer: 3D half-mass radius within 3% of 1.3048 a", fabs(P.rhalf / 1.3048 - 1) <= 0.03, P.rhalf, 1.3048);
+        check("T-P1d projected half-mass radius within 3% of a on every axis", fabs(P.rhalf_proj[0] - 1) <= 0.03 && fabs(P.rhalf_proj[1] - 1) <= 0.03 && fabs(P.rhalf_proj[2] - 1) <= 0.03, P.reff, 1);
+        check("T-P1d potential energy within 3% of -3 pi G M^2 / (32 a)", fabs(P.epot / Wp - 1) <= 0.03, P.epot / Wp, 1);
+        check("T-P1d virial ratio within 5% of 0.5", fabs(P.virial - 0.5) <= 0.025, P.virial, 0.5);
+        check("T-P1d sphere: axis ratios above 0.95, v/sigma below 0.05", P.axis_c > 0.95 && fabs(P.vrot_over_sigma) < 0.05, P.axis_c, 1);
+        /* density-squared weighting of a Plummer sphere: rcore = sqrt(0.3) a = 0.548 a, rho_core = 0.463 rho_0; the estimate from 6 neighbours is noisy and biased high in the density */
+        check("T-P1d core radius between 0.45 a and 0.70 a (analytic 0.548), core density between 0.35 and 0.9 of the central density (analytic 0.463)", P.core_done == 1 && P.rcore > 0.45 && P.rcore < 0.70 && P.rho_core > 0.35 * 3. * Mp / (4. * M_PI) && P.rho_core < 0.9 * 3. * Mp / (4. * M_PI), P.rcore, 0.548);
+        check("T-P1d relaxation time = 0.138 sqrt(N) rhalf^1.5 / (sqrt(G mbar) ln(0.11 N)); crossing time = rhalf / sigma3d",
+              fabs(P.trelax / (0.138 * sqrt(20000.) * pow(P.rhalf, 1.5) / (sqrt(GN) * log(2200.))) - 1) <= 1e-12 && fabs(P.tcross * P.sigma3d / P.rhalf - 1) <= 1e-12, P.trelax, 0);
+        check("T-P1d age percentiles of the ages 0..19999 (member at f (n - 1) + 0.5): 2000, 10000, 17999", P.age_p10 == 2000. && P.age_p50 == 10000. && P.age_p90 == 17999., P.age_p90, 17999);
+        /* core against a plain re-computation (sort of all distances) on 300 stars of the sphere */
+        std::vector<long> m300 = iota(300); subcluster_properties(up, tp, pl.view(), m300.data(), 300, zero, NULL, 1000, phi, P);
+        double srho = 0, srho2 = 0, xd[3] = {0, 0, 0}, sr = 0; std::vector<double> rho(300);
+        for(int i = 0; i < 300; i++) {std::vector<double> d; for(int j = 0; j < 300; j++) {if(j != i) {d.push_back(dist(pl.pos.data() + 3 * i, pl.pos.data() + 3 * j));}} std::sort(d.begin(), d.end()); rho[i] = 5. / (4. * M_PI / 3. * d[5] * d[5] * d[5]); srho += rho[i]; srho2 += rho[i] * rho[i]; for(int k = 0; k < 3; k++) {xd[k] += rho[i] * pl.pos[3 * i + k];}}
+        for(int k = 0; k < 3; k++) {xd[k] /= srho;}
+        for(int i = 0; i < 300; i++) {const double dd = dist(pl.pos.data() + 3 * i, xd); sr += rho[i] * rho[i] * dd * dd;}
+        check("T-P1e core radius and density = plain re-computation with sorted distances (300 stars)", fabs(P.rcore / sqrt(sr / srho2) - 1) <= 1e-10 && fabs(P.rho_core / (srho2 / srho) - 1) <= 1e-10, P.rcore, sqrt(sr / srho2));
+        subcluster_properties(up, tp, pl.view(), m300.data(), 300, zero, NULL, 100, phi, P);
+        check("T-P1e above the size limit the core is not computed", P.core_done == 0 && P.rcore == 0, P.core_done, 0);
+        /* comoving input: a = 0.25, positions x / a, velocities a v: the same physical results */
+        Set cmv; for(long i = 0; i < 300; i++) {double x[3], v[3]; for(int k = 0; k < 3; k++) {x[k] = pl.pos[3 * i + k] / 0.25; v[k] = pl.vel[3 * i + k] * 0.25;} cmv.add(x, v, pl.mass[i], pl.h[i] / 0.25);}
+        hbt_unbind_params uc = up; uc.fac_comov_to_phys = 0.25; uc.fac_vel_to_phys = 4.; subcluster_props Pc, Pp;
+        subcluster_properties(up, tp, pl.view(), m300.data(), 300, zero, NULL, 1000, phi, Pp); subcluster_properties(uc, tp, cmv.view(), m300.data(), 300, zero, NULL, 1000, phi, Pc);
+        check("T-P1f comoving input gives the same physical radii, energies, angular momentum and core", fabs(Pc.rhalf / Pp.rhalf - 1) <= 1e-10 && fabs(Pc.epot / Pp.epot - 1) <= 1e-10 && fabs(Pc.ekin / Pp.ekin - 1) <= 1e-10 && fabs(Pc.jspec / Pp.jspec - 1) <= 1e-9 && fabs(Pc.rcore / Pp.rcore - 1) <= 1e-10, Pc.rhalf / Pp.rhalf, 1);
     }
     printf("failures=%d\n", nfail);
     return nfail ? 1 : 0;
