@@ -34,7 +34,7 @@ int main(int argc, char **argv)
     hbt_unbind_params up = hbt_unbind_params_default();
     up.G = hd[0]; up.fac_vel_to_phys = hd[1]; up.fac_hubbleflow = hd[2]; up.fac_comov_to_phys = hd[3]; up.box = hd[4];
     const double pc = hd[5], *centre = hd + 6;
-    subcluster_params sp = subcluster_params_default(pc);
+    subcluster_params sp = subcluster_params_default(pc); sp.search_per_host = 1;   /* this driver searches the hosts it is given one by one */
     sp.link_length = atof(argv[3]) * pc; sp.min_stars = atol(argv[4]); sp.find_multiples = atoi(argv[5]); sp.multiple_isolation = atof(argv[6]);
     sp.gas_in_binding_energy = atoi(argv[7]); sp.gas_attach_length = atof(argv[8]) * pc;
     sp.min_host_stars = sp.min_stars;
