@@ -34,6 +34,9 @@
 #include <vector>
 #include "hbt/hbt_catalogue.h"
 #endif
+#ifdef SUBCLOUD
+#include "subcloud/subcloud_gizmo.h"
+#endif
 
 
 int Ngroups, TotNgroups;
@@ -1307,6 +1310,9 @@ void fof_save_groups(int num)
 	     if(P[p].Type == 4) {m.Chain = (unsigned long long)P[p].KetjuChainID;}
 #endif
 #endif
+#ifdef SUBCLOUD
+	     subcloud_fill_member(p, m);
+#endif
 	     keyed_members.push_back(m);}
 #endif
 	    Nids++;
@@ -1359,6 +1365,9 @@ void fof_save_groups(int num)
       MPI_Barrier(MPI_COMM_WORLD);	/* wait inside the group */
     }
 
+#ifdef SUBCLOUD
+  subcloud_count_selected(); /* collective: selected cells of the whole volume, for the cloud catalogue header */
+#endif
 #ifdef SUBFIND_HBT
   hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size()); /* collective: all tasks; groups, subhaloes and member keys */
 #elif defined(FOF_WRITE_KEYED_CATALOGUE)

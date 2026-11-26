@@ -30,6 +30,9 @@
 #ifdef SUBCLUSTER
 #include "../subcluster/subcluster_gizmo.h"
 #endif
+#ifdef SUBCLOUD
+#include "../subcloud/subcloud_gizmo.h"
+#endif
 
 static int hbt_sf_member_cmp(const void *a, const void *b)
 {
@@ -535,6 +538,22 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         }
         subcluster_gizmo(num, up, M, nm, ngtot, gfirst.data(), outorder.data(), (long long)ns, sgroup.data(), sfirst.data(), slen.data(), spos.data(), smb.data(), smc.data(),
                          gfirstsub.data(), gnsub.data(), gposv.data());
+    }
+#endif
+#ifdef SUBCLOUD
+    {   /* molecular clouds among the gas of every group (after SUBCLUSTER: clusters inside clouds come from its catalogue) */
+        std::vector<long long> msub((size_t)nm + 1, -1); std::vector<unsigned long long> cmb(ns + 1), cmc(ns + 1);
+        for(size_t g = 0; g < ng; g++)
+        {
+            long long j = gfirst[g];
+            for(long long k = 0; k < gnsub[g]; k++)
+            {
+                const long long sn = gfirstsub[g] + k;
+                for(long long c = 0; c < subs[sn].p.len; c++, j++) {msub[outorder[j]] = sn;}
+                cmb[sn] = subs[sn].mbid; cmc[sn] = subs[sn].mbchild;
+            }
+        }
+        subcloud_gizmo(num, up, M, nm, msub.data(), (long long)ns, cmb.data(), cmc.data(), ngtot, gfirstsub.data());
     }
 #endif
     printf("SUBFIND_HBT: %s: %lld groups, %lld subhaloes (%lld bound of %lld members), previous catalogue %d with %lld subhaloes\n", fname, ngtot, (long long)ns, nbound, nm, prevnum, nprev);

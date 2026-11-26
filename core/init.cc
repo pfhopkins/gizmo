@@ -1128,6 +1128,9 @@ void init(void)
 #endif
 
 
+#ifdef SUBCLOUD
+    if(RestartFlag == 3) {for(i = 0; i < N_gas; i++) {CellP[i].SubcloudSnapDensity = CellP[i].Density; CellP[i].SubcloudSnapKernelRadius = P[i].KernelRadius;}} /* the snapshot's own values: the cloud selection must not depend on the density loop below */
+#endif
 
     density();
 #if defined(SGCHEM) && defined(EXPERIMENTAL_SNAPSHOT_RESTART_TEMP_FROM_CHEMISTRY)
