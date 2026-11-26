@@ -405,6 +405,9 @@ void resolvedism_update_ion_photon_energy(void)
 static double *IMF_MassAccreted = NULL;
 static std::vector<double> IMF_RmaxDonor; /* per particle: farthest donor distance over all removal passes */
 static double *IMF_MomAccreted = NULL;   /* [NumPart * 3] */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+static std::vector<double> IMF_OriginAccreted; /* [NumPart * N_METAL_ORIGIN_SLOTS]: labelled mass the donors gave */
+#endif
 #ifdef METALS
 static double *IMF_MetalAccreted = NULL;
 #endif
@@ -468,6 +471,9 @@ struct OUTPUT_STRUCT_NAME
     MyFloat mass_accreted;
     MyFloat r_max_donor;   /* farthest cell that gave mass (comoving code length) */
     MyFloat mom_accreted[3];
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+    double origin_accreted[N_METAL_ORIGIN_SLOTS];
+#endif
 #ifdef METALS
     MyFloat metal_accreted;
 #endif
@@ -487,6 +493,9 @@ void out2particle_resolvedismIMF(struct OUTPUT_STRUCT_NAME *out, int i, int mode
     if(mode == 0) {
         IMF_MassAccreted[i] += out->mass_accreted;
         for(k=0;k<3;k++) IMF_MomAccreted[i*3+k] += out->mom_accreted[k];
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {IMF_OriginAccreted[(size_t)i*N_METAL_ORIGIN_SLOTS+k] += out->origin_accreted[k];}
+#endif
 #ifdef METALS
         IMF_MetalAccreted[i] += out->metal_accreted;
 #endif
@@ -510,6 +519,12 @@ void out2particle_resolvedismIMF(struct OUTPUT_STRUCT_NAME *out, int i, int mode
             #pragma omp atomic
             IMF_MomAccreted[i*3+k] += out->mom_accreted[k];
         }
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {
+            #pragma omp atomic
+            IMF_OriginAccreted[(size_t)i*N_METAL_ORIGIN_SLOTS+k] += out->origin_accreted[k];
+        }
+#endif
 #ifdef METALS
         #pragma omp atomic
         IMF_MetalAccreted[i] += out->metal_accreted;
@@ -647,9 +662,12 @@ int resolvedismIMF_evaluate(int target, int mode, int *exportflag, int *exportno
 #endif
                             IMF_Grants.push_back(g);
 #ifdef GALSF_RESOLVEDISM_FB
-                            for(int c_ = 0; c_ < 4; c_++) {
+                            for(int c_ = 0; c_ < N_METAL_ORIGIN_SLOTS; c_++) {
                                 #pragma omp atomic
                                 CumulOriginFromGas[c_] += dM * CellP[j].MetalMassFrom[c_];} /* origin ledger: labelled metals leave the gas with the mass (stars carry no labels) */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+                            for(int c_ = 0; c_ < N_METAL_ORIGIN_SLOTS; c_++) {out.origin_accreted[c_] += dM * CellP[j].MetalMassFrom[c_];} /* the star inherits them */
+#endif
 #endif
                             P[j].Mass -= dM;
                             CellP[j].Mass -= dM;
@@ -735,7 +753,7 @@ static void imf_undo_failed_draws(std::vector<imf_star_key> &failed_mine)
         ESTEP_BOOK(EBK_IMF_TH_LOCKED, g.dM * CellP[j].InternalEnergy); ESTEP_BOOK(EBK_IMF_KIN, 0.5 * g.dM * P[j].Vel.norm_sq() * All.cf_a2inv);
         P[j].Mass += g.dM; CellP[j].Mass += g.dM;
 #ifdef GALSF_RESOLVEDISM_FB
-        for(int c_ = 0; c_ < 4; c_++) {CumulOriginFromGas[c_] -= g.dM * CellP[j].MetalMassFrom[c_];} /* origin ledger: the returned mass takes the cell's labels */
+        for(int c_ = 0; c_ < N_METAL_ORIGIN_SLOTS; c_++) {CumulOriginFromGas[c_] -= g.dM * CellP[j].MetalMassFrom[c_];} /* origin ledger: the returned mass takes the cell's labels */
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
         CellP[j].MassTrue += g.dM;
@@ -892,6 +910,9 @@ void assign_stellar_masses(void)
     /* Allocate accumulators (persist across iterations, zeroed each pass) */
     IMF_MassAccreted = (double *) mymalloc("IMF_MassAccreted", NumPart * sizeof(double));
     IMF_RmaxDonor.assign(NumPart, 0.0);
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+    IMF_OriginAccreted.assign((size_t)NumPart * N_METAL_ORIGIN_SLOTS, 0.0);
+#endif
     IMF_MomAccreted = (double *) mymalloc("IMF_MomAccreted", NumPart * 3 * sizeof(double));
 #ifdef METALS
     IMF_MetalAccreted = (double *) mymalloc("IMF_MetalAccreted", NumPart * sizeof(double));
@@ -1114,6 +1135,9 @@ void assign_stellar_masses(void)
         }
 #endif
         P[i].BirthMetallicity = P[i].Metallicity[0];  /* total Z, slot 0 in both layouts */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        for(k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {P[i].BirthMetalMassFrom[k] = (mass_acc > 0) ? IMF_OriginAccreted[(size_t)i*N_METAL_ORIGIN_SLOTS+k] / mass_acc : 0;} /* mass-weighted over the donor cells */
+#endif
 #ifdef GALSF_RESOLVEDISM_POPIII_STARS
         if(P[i].PopIIIStar) { /* accreted above Z_crit: keeps its mass, labelled Pop II */
             if(!popIII_gas_is_pristine(P[i].BirthMetallicity, All.PopIII_Zcrit_solar * All.SolarAbundances[0])) {P[i].PopIIIStar = 0;}
@@ -1138,6 +1162,9 @@ void assign_stellar_masses(void)
         int iparent = (int)P[i].MstarSampleIMF[1]; /* read before finalize clears the temporary slots */
 #ifdef TEST_IMF_FAILED_DRAW_RESTORE_CHECK
         imf_check_record(i, mass_acc, 1, iparent);
+#endif
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
+        stella_birth_record_add(i, iparent, M_drawn);
 #endif
         finalize_sampled_star(i, M_drawn);
         force_add_element_to_tree(iparent, i); /* deferred tree insertion beside the parent cell */

@@ -765,9 +765,15 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+            for(n = 0; n < pc; n++) {for(k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {P[offset + n].BirthMetalMassFrom[k] = *fp++;}}
+#endif
+            break;
+
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
-            for(n = 0; n < pc; n++) {for(k = 0; k < 4; k++) {CellP[offset + n].MetalMassFrom[k] = *fp++;}}
+            for(n = 0; n < pc; n++) {for(k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {CellP[offset + n].MetalMassFrom[k] = *fp++;}}
 #endif
             break;
 

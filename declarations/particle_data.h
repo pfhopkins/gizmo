@@ -162,6 +162,9 @@ extern ALIGN(32) struct particle_data
 #endif
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     MyFloat BirthMetallicity;             /*!< total metallicity Z at birth, for table lookups */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+    MyFloat BirthMetalMassFrom[N_METAL_ORIGIN_SLOTS]; /*!< origin labels of the gas the star formed from, per unit birth mass (slots as CellP.MetalMassFrom) */
+#endif
 #endif
 /* GALSF_RESOLVEDISM_METALS_INDIVIDUAL: per-species mass fractions live in P[].Metallicity[NUM_METAL_SPECIES=28]:
  *   [0] = total Z, [1] = H, [2] = He, [3..27] = C..Zn; slot = MET_OF(StellarElement) (see precompiler_logic.h).

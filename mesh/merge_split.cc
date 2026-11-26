@@ -652,7 +652,7 @@ void merge_and_split_particles(void)
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
             CellP[j_sp].TD_NumPairs = 0; CellP[j_sp].TD_Touched = 0; /* nothing booked to the new cell */
 #ifdef GALSF_RESOLVEDISM_FB
-            for(int c_ = 0; c_ < 4; c_++) {CellP[j_sp].DMetalFrom[c_] = 0;}
+            for(int c_ = 0; c_ < N_METAL_ORIGIN_SLOTS; c_++) {CellP[j_sp].DMetalFrom[c_] = 0;}
 #endif
 #endif
 #ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
@@ -687,8 +687,11 @@ void merge_and_split_particles(void)
             P[i_sp].Mass -= P[j_sp].Mass;
 #if defined(GALSF_RESOLVEDISM_FB) && defined(METALS)
             CumulMetalYieldToGas += P[j_sp].Mass * P[j_sp].Metallicity[0]; CumulMetalEjectedFromStars += P[j_sp].Mass * P[i_sp].Metallicity[0]; /* metal ledger, as the kernel deposit */
-            for(int c_ = 0; c_ < 4; c_++) {CellP[j_sp].MetalMassFrom[c_] = 0;} /* the ejecta cell's metals are SN metals, not the template cell's labels (STL-336) */
+            for(int c_ = 0; c_ < N_METAL_ORIGIN_SLOTS; c_++) {CellP[j_sp].MetalMassFrom[c_] = 0;} /* the ejecta cell's metals are SN metals, not the template cell's labels (STL-336) */
             CellP[j_sp].MetalMassFrom[0] = P[j_sp].Metallicity[0]; CumulOriginToGas[0] += P[j_sp].Mass * P[j_sp].Metallicity[0];
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+            stella_origin_spawn_cell_slots(j_sp, i_sp);
+#endif
 #endif
 #if defined(GALSF_RESOLVEDISM_FB) && defined(METALS) && defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL)
             for(int m_ = 0; m_ < NUM_METAL_SPECIES; m_++) {CumulElemToGas[m_] += P[j_sp].Mass * P[j_sp].Metallicity[m_]; CumulElemFromStars[m_] += P[j_sp].Mass * P[i_sp].Metallicity[m_];}
@@ -1412,7 +1415,7 @@ int merge_particles_ij(int i, int j)
 #endif
     for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = wt_j*P[j].Metallicity[k] + wt_i*P[i].Metallicity[k];} /* metal-mass conserving */
 #ifdef GALSF_RESOLVEDISM_FB
-    for(k=0;k<4;k++) {CellP[j].MetalMassFrom[k] = wt_j*CellP[j].MetalMassFrom[k] + wt_i*CellP[i].MetalMassFrom[k];} /* metal mass by channel per unit cell mass: mass-weighted like Z */
+    for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {CellP[j].MetalMassFrom[k] = wt_j*CellP[j].MetalMassFrom[k] + wt_i*CellP[i].MetalMassFrom[k];} /* metal mass by channel per unit cell mass: mass-weighted like Z */
 #endif
 #ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
     for(k=0;k<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;k++) {CellP[j].Dyield_pending[k] += CellP[i].Dyield_pending[k];} /* pending exchange adds */
