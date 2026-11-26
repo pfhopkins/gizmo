@@ -420,16 +420,22 @@ int main()
         subcluster_properties(up, tp, c6.view(), m6, 6, zero, NULL, 1000, phi, P);
         check("T-P1b axis ratios of the cross: b/a = 1/2, c/a = 1/4, ellipticity 3/4", fabs(P.axis_b - 0.5) <= 1e-12 && fabs(P.axis_c - 0.25) <= 1e-12 && fabs(P.ellipticity - 0.75) <= 1e-12, P.axis_b, 0.5);
         check("T-P1b half-mass radius 3D: the third star in distance (2)", P.rhalf == 2., P.rhalf, 2);
-        check("T-P1b projected along x, y, z: 2, 1, 2 (the third star in projected distance); reff = 5/3", P.rhalf_proj[0] == 2. && P.rhalf_proj[1] == 1. && P.rhalf_proj[2] == 2. && fabs(P.reff - 5. / 3.) <= 1e-12, P.reff, 5. / 3.);
-        check("T-P1b surface density inside reff: 3 / (pi reff^2); half-mass density 3 / (4 pi / 3 * 8)", fabs(P.sigma_eff / (3. / (M_PI * 25. / 9.)) - 1) <= 1e-12 && fabs(P.rho_half / (3. / (4. * M_PI / 3. * 8.)) - 1) <= 1e-12, P.sigma_eff, 3. / (M_PI * 25. / 9.));
+        /* projected distances: along x (0, 0, 2, 2, 1, 1), along y (4, 4, 0, 0, 1, 1), along z (4, 4, 2, 2, 0, 0); the third in order: 1, 1, 2 */
+        check("T-P1b projected along x, y, z: 1, 1, 2 (the third star in projected distance); reff = 4/3", P.rhalf_proj[0] == 1. && P.rhalf_proj[1] == 1. && P.rhalf_proj[2] == 2. && fabs(P.reff - 4. / 3.) <= 1e-12, P.reff, 4. / 3.);
+        check("T-P1b surface density inside reff: 3 / (pi reff^2); half-mass density 3 / (4 pi / 3 * 8)", fabs(P.sigma_eff / (3. / (M_PI * 16. / 9.)) - 1) <= 1e-12 && fabs(P.rho_half / (3. / (4. * M_PI / 3. * 8.)) - 1) <= 1e-12, P.sigma_eff, 3. / (M_PI * 16. / 9.));
         /* the same cross rotated about z by 30 degrees and shifted: the same ratios */
         Set r6; const double cs = cos(M_PI / 6), sn = sin(M_PI / 6), sh[3] = {10, -3, 7};
         for(long i = 0; i < 6; i++) {const double *x = c6.pos.data() + 3 * i; double y[3] = {cs * x[0] - sn * x[1] + sh[0], sn * x[0] + cs * x[1] + sh[1], x[2] + sh[2]}; r6.add(y, zero, 1, 0.);}
         subcluster_properties(up, tp, r6.view(), m6, 6, sh, NULL, 1000, phi, P);
         check("T-P1b rotated and shifted: the same axis ratios", fabs(P.axis_b - 0.5) <= 1e-12 && fabs(P.axis_c - 0.25) <= 1e-12, P.axis_b, 0.5);
-        /* (c) rigid rotation about z with Omega = 0.7 of 500 random stars in a sphere, no random motion: v_rot = Omega <m R> / <m>, L = Omega sum m R^2, sigma from the rotation only */
+        /* (c) rigid rotation about z with Omega = 0.7 of 250 random stars in a sphere and their mirror images in z (then sum m x z = 0 and L is along z), no random
+           motion: v_rot = Omega <m R> / <m>, L = Omega sum m R^2, sigma from the rotation only */
         Set rot; double sR = 0, sR2 = 0, sm = 0, cm[3] = {0, 0, 0};
-        for(int i = 0; i < 500; i++) {double x[3]; random_direction(2. * pow(rnd(), 1. / 3.), x); const double mm = 0.5 + rnd(), v[3] = {-0.7 * x[1], 0.7 * x[0], 0}; rot.add(x, v, mm, 0.3); for(int k = 0; k < 3; k++) {cm[k] += mm * x[k];} sm += mm;}
+        for(int i = 0; i < 250; i++)
+        {
+            double x[3]; random_direction(2. * pow(rnd(), 1. / 3.), x); const double mm = 0.5 + rnd(), v[3] = {-0.7 * x[1], 0.7 * x[0], 0};
+            for(int tw = 0; tw < 2; tw++) {rot.add(x, v, mm, 0.3); for(int k = 0; k < 3; k++) {cm[k] += mm * x[k];} sm += mm; x[2] = -x[2];}
+        }
         for(int k = 0; k < 3; k++) {cm[k] /= sm;}
         for(int i = 0; i < 500; i++) {const double X = rot.pos[3 * i] - cm[0], Y = rot.pos[3 * i + 1] - cm[1]; sR += rot.mass[i] * sqrt(X * X + Y * Y); sR2 += rot.mass[i] * (X * X + Y * Y);}
         std::vector<long> m500 = iota(500);
@@ -450,10 +456,11 @@ int main()
         check("T-P1d potential energy within 3% of -3 pi G M^2 / (32 a)", fabs(P.epot / Wp - 1) <= 0.03, P.epot / Wp, 1);
         check("T-P1d virial ratio within 5% of 0.5", fabs(P.virial - 0.5) <= 0.025, P.virial, 0.5);
         check("T-P1d sphere: axis ratios above 0.95, v/sigma below 0.05", P.axis_c > 0.95 && fabs(P.vrot_over_sigma) < 0.05, P.axis_c, 1);
-        check("T-P1d core radius between 0.5 a and 0.8 a, core density between 0.5 and 1.1 of the central density", P.core_done == 1 && P.rcore > 0.5 && P.rcore < 0.8 && P.rho_core > 0.5 * 3. * Mp / (4. * M_PI) && P.rho_core < 1.1 * 3. * Mp / (4. * M_PI), P.rcore, 0.64);
+        /* density-squared weighting of a Plummer sphere: rcore = sqrt(0.3) a = 0.548 a, rho_core = 0.463 rho_0; the estimate from 6 neighbours is noisy and biased high in the density */
+        check("T-P1d core radius between 0.45 a and 0.70 a (analytic 0.548), core density between 0.35 and 0.9 of the central density (analytic 0.463)", P.core_done == 1 && P.rcore > 0.45 && P.rcore < 0.70 && P.rho_core > 0.35 * 3. * Mp / (4. * M_PI) && P.rho_core < 0.9 * 3. * Mp / (4. * M_PI), P.rcore, 0.548);
         check("T-P1d relaxation time = 0.138 sqrt(N) rhalf^1.5 / (sqrt(G mbar) ln(0.11 N)); crossing time = rhalf / sigma3d",
               fabs(P.trelax / (0.138 * sqrt(20000.) * pow(P.rhalf, 1.5) / (sqrt(GN) * log(2200.))) - 1) <= 1e-12 && fabs(P.tcross * P.sigma3d / P.rhalf - 1) <= 1e-12, P.trelax, 0);
-        check("T-P1d age percentiles of the ages 0..19999: 2000, 10000, 18000", P.age_p10 == 2000. && P.age_p50 == 10000. && P.age_p90 == 18000., P.age_p50, 10000);
+        check("T-P1d age percentiles of the ages 0..19999 (member at f (n - 1) + 0.5): 2000, 10000, 17999", P.age_p10 == 2000. && P.age_p50 == 10000. && P.age_p90 == 17999., P.age_p90, 17999);
         /* core against a plain re-computation (sort of all distances) on 300 stars of the sphere */
         std::vector<long> m300 = iota(300); subcluster_properties(up, tp, pl.view(), m300.data(), 300, zero, NULL, 1000, phi, P);
         double srho = 0, srho2 = 0, xd[3] = {0, 0, 0}, sr = 0; std::vector<double> rho(300);
