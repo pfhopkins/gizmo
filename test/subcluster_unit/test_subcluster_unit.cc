@@ -307,6 +307,32 @@ int main()
         }
         check("T-S7 number of clusters never decreases with separation", mono, 0, 0);
     }
+    { /* T-S12 (STL-372): a cluster the subhalo finder cut in two: 300 stars, 180 of them in a subhalo of their own (3), 120 left in the main subhalo (0) */
+        Set s; add_plummer(s, 300, 1.0, 0.3, 0.28, zero, zero, 300., 0.8);
+        std::vector<long long> sub(300); std::vector<long> a, b;
+        for(long i = 0; i < 300; i++) {sub[i] = (i < 180) ? 3 : 0; if(i < 180) {a.push_back(i);} else {b.push_back(i);}}
+        subcluster_catalogue whole = search(s, iota(300), std::vector<long>(), def), pa = search(s, a, std::vector<long>(), def), pb = search(s, b, std::vector<long>(), def);
+        check("T-S12 search over the whole group: one cluster", whole.ncluster() == 1, whole.ncluster(), 1);
+        check("T-S12 control: searched host by host the same stars give two entries", pa.ncluster() + pb.ncluster() == 2, pa.ncluster() + pb.ncluster(), 2);
+        if(whole.ncluster() == 1)
+        {
+            check("T-S12 the whole cluster keeps at least 90% of the stars", whole.nstar[0] >= 270, whole.nstar[0], 270);
+            check("T-S12 host = subhalo with most member mass (3)", subcluster_majority_host(whole.member.data(), whole.nstar[0], s.mass.data(), sub.data()) == 3, 0, 0);
+        }
+        /* the rule itself, on hand-written members: masses per host */
+        const double m[8] = {1, 1, 1, 3, 2, 2, 0.5, 0.5}; const long all8[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        const long long s1[8] = {7, 7, 7, 2, -1, -1, 5, 5};      /* 7: 3, 2: 3, none: 4, 5: 1  -> none */
+        check("T-S12 most mass bound to no subhalo: host -1", subcluster_majority_host(all8, 8, m, s1) == -1, 0, 0);
+        const long long s2[8] = {7, 7, 7, 2, 5, 5, 5, 9};        /* 7: 3, 2: 3, 5: 4.5 -> 5 although 7 has more stars */
+        check("T-S12 mass decides, not the star count (5)", subcluster_majority_host(all8, 8, m, s2) == 5, 0, 0);
+        const long long s3[8] = {7, 7, 7, 2, 9, 9, 4, 4};        /* 7: 3, 2: 3, 9: 4 ... 9 wins; without the last four: tie 7 / 2 -> 2 */
+        check("T-S12 equal mass: the lower subhalo number (2)", subcluster_majority_host(all8, 4, m, s3) == 2, 0, 0);
+        const long long s4[8] = {-1, -1, -1, 6, 0, 0, 0, 0};     /* first four: none 3, 6: 3 -> the subhalo */
+        check("T-S12 equal mass of a subhalo and of the unbound stars: the subhalo (6)", subcluster_majority_host(all8, 4, m, s4) == 6, 0, 0);
+        const long rev[4] = {3, 2, 1, 0};
+        check("T-S12 the member order does not matter", subcluster_majority_host(rev, 4, m, s3) == 2 && subcluster_majority_host(rev, 4, m, s4) == 6, 0, 0);
+        check("T-S12 no member: -1", subcluster_majority_host(all8, 0, m, s3) == -1, 0, 0);
+    }
     printf("failures=%d\n", nfail);
     return nfail ? 1 : 0;
 }
