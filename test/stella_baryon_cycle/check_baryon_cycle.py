@@ -68,12 +68,27 @@ def run(out, nslots):
     live = sm > 0
     bar("record keys = stars with mass in the final snapshot", np.array_equal(np.sort(rk), np.sort(sk[live])),
         "%d records, %d stars with mass, %d placeholders" % (rk.size, np.count_nonzero(live), np.count_nonzero(~live)))
+    # SFinfo also lists stars formed after the last output (pending records, in the restart files): every record must match
+    # one SFinfo row (ID, IMF mass to 4 decimals); every unmatched row must be at or after the last output's time
     sf = np.loadtxt(os.path.join(out, "SFinfo.txt"), comments="#", ndmin=2)
-    a = sorted(zip(np.asarray(sf[:, 4], np.int64).tolist(), np.round(sf[:, 5], 4).tolist()))
-    b = sorted(zip(np.asarray(rid, np.int64).tolist(), np.round(rm, 4).tolist()))
-    bar("IMF masses per ID equal SFinfo.txt", a == b, "%d SFinfo rows, %d records" % (len(a), len(b)))
-    macc = sf[:, 6].sum(); mrec = rmc.sum() * 1.0e10
-    bar("collected mass equals SFinfo.txt", abs(macc - mrec) <= 5e-5 * max(len(a), 1), "SFinfo %.6f Msun, records %.6f Msun" % (macc, mrec))
+    with h5py.File(snaps[-1], "r") as f:
+        t_last = float(f["Header"].attrs["Time"])
+    pool = {}
+    for r_ in range(sf.shape[0]):
+        pool.setdefault((int(sf[r_, 4]), round(float(sf[r_, 5]), 4)), []).append(r_)
+    unmatched_rec = 0; used = []
+    for i_, m_ in zip(np.asarray(rid, np.int64).tolist(), np.round(rm, 4).tolist()):
+        lst = pool.get((i_, m_), [])
+        if lst:
+            used.append(lst.pop(0))
+        else:
+            unmatched_rec += 1
+    rest = sorted(set(range(sf.shape[0])) - set(used))
+    late = all(sf[r_, 0] >= t_last - 5e-7 for r_ in rest)
+    bar("every record is an SFinfo star (ID, IMF mass)", unmatched_rec == 0, "%d SFinfo rows, %d records, %d records unmatched" % (sf.shape[0], len(rid), unmatched_rec))
+    bar("SFinfo stars without record formed after the last output", late, "%d such rows, times %s, last output t = %g" % (len(rest), sorted(set(sf[rest, 0].tolist())), t_last))
+    macc = sf[used, 6].sum(); mrec = rmc.sum() * 1.0e10
+    bar("collected mass equals SFinfo.txt (matched rows)", abs(macc - mrec) <= 5e-5 * max(len(used), 1), "SFinfo %.6f Msun, records %.6f Msun" % (macc, mrec))
     if sbo is not None:
         order = np.argsort(sk); pos = np.searchsorted(sk[order], rk); idx = order[np.minimum(pos, sk.size - 1)]
         ok = np.array_equal(sbo[idx], ror.astype(np.float32))
