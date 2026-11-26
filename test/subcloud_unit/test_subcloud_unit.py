@@ -293,11 +293,13 @@ def sequence():
     e1 = c["E"] + [xs]
     out1 = place(CEN["A"], c["A"]) + place(CEN["B"], c["B"] + c["C"]) + place(CEN["D"], c["D"], on=False) + place(CEN["E"], e1) + place(CEN["F"], c["F"][:60]) + place(CEN["F2"], c["F"][60:])
     out1 += place(CEN["G"], g1) + place(CEN["H"], h1) + place(CEN["I"], c["I"][:39]) + place(CEN["J"], c["J"] + c["I"][39:])
-    out1 += [loose(1, old_star, typ=4, birth=0.5)] + [loose(2 + k, s, typ=4, birth=1.5) for k, s in enumerate(hstars)]
+    sib_star = dict(id=ID0["A"], child=2 + (1 << 2), gen=3, mass=7.0)   # spawned after output 0 by X's old sibling: no entry (generation rule), A forms 0
+    bt = [1.0 if k == 15 else 1.5 for k in range(len(hstars))]        # the 20 Msun star born at the time of output 0 (1.0): counts (star formation runs after the output)
+    out1 += [loose(1, old_star, typ=4, birth=0.5), loose(40, sib_star, typ=4, birth=1.5)] + [loose(2 + k, s, typ=4, birth=bt[k]) for k, s in enumerate(hstars)]
     # output 2
     out2 = place(CEN["A"], c["A"] + c["E"]) + place(CEN["B"], c["B"] + c["C"]) + place(CEN["D"], c["D"], on=False) + place(CEN["F"], c["F"][:60], on=False) + place(CEN["F2"], c["F"][60:])
     out2 += place(CEN["G"], g1) + place(CEN["H"], h1) + place(CEN["I"], c["I"][:39]) + place(CEN["J"], c["J"] + c["I"][39:])
-    out2 += [loose(0, xs), loose(1, old_star, typ=4, birth=0.5)] + [loose(2 + k, s, typ=4, birth=1.5) for k, s in enumerate(hstars)]
+    out2 += [loose(0, xs), loose(1, old_star, typ=4, birth=0.5), loose(40, sib_star, typ=4, birth=1.5)] + [loose(2 + k, s, typ=4, birth=bt[k]) for k, s in enumerate(hstars)]
     out2 += [loose(60, dict(id=77777, child=1 << 30, gen=0, mass=1.0))]   # a key at the generation limit: counted in the header
     return [out0, out1, out2]
 

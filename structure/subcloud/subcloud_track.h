@@ -61,7 +61,7 @@ static inline void subcloud_links(const subcloud_params &sp, const hbt_key_t *tk
     std::vector<long> entry(n > 0 ? n : 0, -1); std::vector<double> S(ntable > 0 ? ntable : 0, 0.);
     for(long i = 0; i < n; i++)
     {
-        if(!(type[i] == 0 || (type[i] == 4 && birth[i] > tprev))) {continue;}
+        if(!(type[i] == 0 || (type[i] == 4 && birth[i] >= tprev))) {continue;}   /* star formation at the output time runs after the output */
         int exact = 0; const long e = subcloud_lookup(tkey, tgen, ntable, key[i], sp.lineage, &exact);
         if(e < 0) {continue;}
         if(tcloud[e] < 0 || tcloud[e] >= nprev) {r.status = 1; return;}

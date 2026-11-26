@@ -52,7 +52,9 @@ earlier.
 Changes to output 1: B and C merge; D falls below the density cut; E forms (40 new cells) and takes up the old sibling
 of A's cell; F fragments into F1 (60 cells) and F2 (40); in G five cells of 4.5 Msun absorb five of 4 Msun and five
 cells split into halves; in H 15 cells turn into stars, 10 cells spawn a star (cell 4 -> 3 Msun; stars of 1 Msun, one
-of 20 Msun); one cell of I moves to J.
+of 20 Msun, born exactly at the time of output 0: star formation runs after the output in a step, so it counts); one
+cell of I moves to J; the old sibling of A's cell spawns a star of 7 Msun (no entry: the cleared bit is below the
+member's generation, so A forms 0).
 
 | previous | descendant | shared mass | gas surviving | stars formed |
 |---|---|---|---|---|
