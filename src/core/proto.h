@@ -726,6 +726,7 @@ extern "C" const char *gizmo_kokkos_mem_unknown_space_name(void);  /* first unre
    host-compiled TUs including this header gain no dependency on <Kokkos_Core.hpp>; the space each one
    names is fixed by which function is called.  Zero cost when the allocation succeeds. */
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label);   /* SharedSpace/UVM: host- and device-readable */
+extern "C" void  gizmo_gpu_free_shared(void *ptr);                            /* releases gizmo_gpu_alloc_shared memory */
 extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label);   /* device-only memory */
 extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label);     /* host memory obtained through Kokkos */
 extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label);   /* page-locked host memory: device copies and MPI run at full speed from it */
@@ -1632,7 +1633,6 @@ double sgchem_startup_electrons(int i);
 #ifdef SGCHEM_TEMPERATURE_FROM_CHEMISTRY_AT_SNAPSHOT_RESTART
 double sgchem_startup_temperature(int i);
 #endif
-double sgchem_docooling(int i, double u_old, double dt, double *ne_eval);
 #ifdef RADTRANSFER
 struct ChemFUVField sgchem_rt_field(int i, double *fac_uv, double *pix_att); /* host only */
 #ifdef RT_INFRARED

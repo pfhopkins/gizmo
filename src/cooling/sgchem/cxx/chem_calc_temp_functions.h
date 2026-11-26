@@ -13,6 +13,8 @@
 // energy-table.txt and eh2-table.txt) are loaded in chem_tables_build.cc,
 // which does what init_temperature_lookup does.
 
+#ifndef CHEM_CALC_TEMP_FUNCTIONS_H
+#define CHEM_CALC_TEMP_FUNCTIONS_H
 #include "chem_types.h"
 #include <cmath>
 #include <algorithm>
@@ -20,7 +22,7 @@
 // ===========================================================================
 // lookup_temp_gamma (calc_temp.F:159-211)
 // ===========================================================================
-void cxx_lookup_temp_gamma(double abh2, double abhe, double ekn, double* temp, double* gamma,
+KOKKOS_INLINE_FUNCTION void cxx_lookup_temp_gamma(double abh2, double abhe, double ekn, double* temp, double* gamma,
                            const ChemTables& T)
 {
     if (ekn < 1.0 || ekn > 5e4 || abh2 <= 0.0) {
@@ -48,7 +50,7 @@ void cxx_lookup_temp_gamma(double abh2, double abhe, double ekn, double* temp, d
 // ===========================================================================
 // calc_spec (calc_temp.F:49-67) -- H2 contribution to the specific energy
 // ===========================================================================
-double cxx_calc_spec(const ChemTables& T, double temp)
+KOKKOS_INLINE_FUNCTION double cxx_calc_spec(const ChemTables& T, double temp)
 {
     if (temp < 1.0 || temp > 5e4) return 1.5 * temp;
     int idx = (int)temp;
@@ -59,7 +61,7 @@ double cxx_calc_spec(const ChemTables& T, double temp)
 // ===========================================================================
 // calc_gamma_temp (calc_temp.F:84-99)
 // ===========================================================================
-double cxx_calc_gamma_temp(const ChemTables& T, double abh2, double temp,
+KOKKOS_INLINE_FUNCTION double cxx_calc_gamma_temp(const ChemTables& T, double abh2, double temp,
                            double abhe)
 {
     double en = cxx_calc_spec(T, temp);
@@ -73,7 +75,7 @@ double cxx_calc_gamma_temp(const ChemTables& T, double abh2, double temp,
 // ===========================================================================
 // compute_gamma (compute_gamma.F:9-64) -- gamma(e/kn, fh2) from highn_gamma.h
 // ===========================================================================
-double cxx_compute_gamma(const ChemTables& T, double abh2, double ekn)
+KOKKOS_INLINE_FUNCTION double cxx_compute_gamma(const ChemTables& T, double abh2, double ekn)
 {
     double lekn = std::log10(ekn);
     int index; double scale;
@@ -113,3 +115,5 @@ double cxx_compute_gamma(const ChemTables& T, double abh2, double ekn)
     }
     return gl + (gh - gl) * scale_h2;
 }
+
+#endif /* CHEM_CALC_TEMP_FUNCTIONS_H */

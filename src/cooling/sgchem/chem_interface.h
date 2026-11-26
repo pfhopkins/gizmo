@@ -60,7 +60,7 @@
 #define DUST_EGY_DENSITY_0P4_3P4EV_CGS     (5.141e-13)
 
 /* G0_dust for the ISRF grain heating: band-resolved where 3.4-6 eV / 0.4-3.4 eV are known, else ISRF-shaped (x G0); g0_bg = ISRF-shaped background */
-static inline double chem_grain_heating_g0(double G0, double u_nuv36, double u_opt, int has_nuv36, int has_opt, double g0_bg)
+KOKKOS_INLINE_FUNCTION double chem_grain_heating_g0(double G0, double u_nuv36, double u_opt, int has_nuv36, int has_opt, double g0_bg)
 {
     if(!has_nuv36 && !has_opt) {return G0;}
     return DUST_ISRF_SHARE_6_13P6EV * G0 + DUST_ISRF_SHARE_3P4_6EV * (has_nuv36 ? u_nuv36 / DUST_EGY_DENSITY_3P4_6EV_CGS + g0_bg : G0)
@@ -69,7 +69,7 @@ static inline double chem_grain_heating_g0(double G0, double u_nuv36, double u_o
 
 /* chemistry FUV inputs from band energy densities [erg/cm^3], one function for the tree and M1 paths */
 struct ChemFUVField {double G0, G0_LW, G0_dust;};
-static inline struct ChemFUVField chem_fuv_field_from_band_energy(double u_g0band, double u_g0band_per_G0, double u_lw, double u_nuv36, double u_opt, int has_nuv36, int has_opt, double g0_bg)
+KOKKOS_INLINE_FUNCTION struct ChemFUVField chem_fuv_field_from_band_energy(double u_g0band, double u_g0band_per_G0, double u_lw, double u_nuv36, double u_opt, int has_nuv36, int has_opt, double g0_bg)
 {
     struct ChemFUVField f;
     f.G0 = u_g0band / u_g0band_per_G0;
@@ -245,22 +245,6 @@ struct ChemOutputs {
 void chem_fill_inputs(int target, struct ChemInputs *in);
 void chem_fill_gas_abundances(int target, struct ChemInputs *in);
 void chem_cxx_tables_init(const struct ChemInitParams *p);
-double chem_cxx_abhe_default(void);
-double chem_cxx_xh_default(void);
-double chem_cxx_calc_temp(double abh2, double abhe, double ekn);
-void chem_cxx_begin_cell(const struct ChemInputs *in, double temp, double abh2, double abhd, double abco);
-void chem_cxx_evolve_cell(double timestep, double dl, double yn, double divv, double *energy, double *abundances);
-void chem_cxx_read_outputs(struct ChemOutputs *out);
-void chem_cxx_failure_counts(long *retried, long *tnochem_finished, long *dust_bisections);
-#if CHEMISTRYNETWORK == 18
-double chem_cxx_net18_temp(const double *abundances, double energy, double yn, double abhe);
-void chem_cxx_net18_finish(const double *abundances, double energy, double *temp);
-#endif
-#if CHEMISTRYNETWORK == 20
-void chem_cxx_net20_finish(double *abundances, double energy, double *temp);
-double chem_cxx_net20_electrons(void);
-#endif
-
-
+/* the per-cell backend calls (begin cell, solve, outputs) are in sgchem_functions.h */
 #endif /* SGCHEM */
 #endif /* CHEM_INTERFACE_H */

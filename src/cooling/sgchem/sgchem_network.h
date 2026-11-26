@@ -27,7 +27,7 @@ static_assert(sizeof(sgchem_trac_molwt)/sizeof(sgchem_trac_molwt[0]) == TRAC_NUM
 #ifdef CHEM_INTERFACE_H
 
 /* electrons per H as the network counts them for its temperature (chem_rhs_net5.cc:55, chem_rhs_net17.cc:82); H+ only elsewhere */
-static inline double sgchem_temperature_electrons(const double *ab, const struct ChemInputs *in)
+KOKKOS_INLINE_FUNCTION double sgchem_temperature_electrons(const double *ab, const struct ChemInputs *in)
 {
 #if CHEMISTRYNETWORK == 5
     return ab[IHP] + DMAX(in->abundc - ab[ICO], 0.) + in->abundsi;
@@ -40,7 +40,7 @@ static inline double sgchem_temperature_electrons(const double *ab, const struct
 }
 
 /* electrons per H; species not tracked by the network count as singly ionized at their full pool */
-static inline double sgchem_electrons(const double *ab, const struct ChemInputs *in)
+KOKKOS_INLINE_FUNCTION double sgchem_electrons(const double *ab, const struct ChemInputs *in)
 {
 #if CHEMISTRYNETWORK == 18
     (void)in;
@@ -59,11 +59,7 @@ static inline double sgchem_electrons(const double *ab, const struct ChemInputs 
 
 /* uniform ISRF-shaped (Draine 1978) field of strength G0 (6-13.6 eV) and G0_LW (11.2-13.6 eV), Habing units: band energies
    through the shared chem_fuv_field_from_band_energy; no floor, the parameters are the field */
-#ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES
-struct ChemFUVField sgchem_treecol_field(int i, double *fac_uv); /* sgchem_cell.cc */
-double sgchem_cr_ion_rate(int i, double G0); /* sgchem_cell.cc */
-#endif
-static inline struct ChemFUVField sgchem_uniform_field(double G0, double G0_LW)
+KOKKOS_INLINE_FUNCTION struct ChemFUVField sgchem_uniform_field(double G0, double G0_LW)
 {
     double u_uv = G0 * HABING_EGY_DENSITY_6_13P6EV_CGS;
     double u_lw = G0_LW * HABING_EGY_DENSITY_11P2_13P6EV_CGS;
@@ -72,7 +68,7 @@ static inline struct ChemFUVField sgchem_uniform_field(double G0, double G0_LW)
 }
 
 /* photoionized cell: molecules destroyed, H, D, He and the low-IP metals singly ionized */
-static inline void sgchem_set_ionized(double *ab, const struct ChemInputs *in)
+KOKKOS_INLINE_FUNCTION void sgchem_set_ionized(double *ab, const struct ChemInputs *in)
 {
     ab[IH2] = 0.0;
     ab[IHP] = 0.9998;
@@ -100,7 +96,7 @@ static inline void sgchem_set_ionized(double *ab, const struct ChemInputs *in)
 }
 
 /* scale species k[0..n-1] (n_k atoms of the element each) down so they hold at most `pool` of it */
-static inline void sgchem_clamp_group(double *ab, const int *k, const double *n, int nk, double pool)
+KOKKOS_INLINE_FUNCTION void sgchem_clamp_group(double *ab, const int *k, const double *n, int nk, double pool)
 {
     double sum = 0; int i;
     if(pool < 0) {pool = 0;}
@@ -109,7 +105,7 @@ static inline void sgchem_clamp_group(double *ab, const int *k, const double *n,
 }
 
 /* species cannot hold more of an element than its gas-phase pool (upstream injection/diffusion can leave them inconsistent) */
-static inline void sgchem_clamp_pools(double *ab, const struct ChemInputs *in)
+KOKKOS_INLINE_FUNCTION void sgchem_clamp_pools(double *ab, const struct ChemInputs *in)
 {
 #if CHEMISTRYNETWORK == 5 || CHEMISTRYNETWORK == 17 || CHEMISTRYNETWORK == 20
     double co_pool = (in->abundc < in->abundo) ? in->abundc : in->abundo;

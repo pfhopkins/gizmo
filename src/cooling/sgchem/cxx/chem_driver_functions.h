@@ -1,8 +1,8 @@
 /* C++ implementation: Ulrich Steinwandel (uli@mpa-garching.mpg.de).
    Based on the SGChem Fortran networks by Simon Glover (GNU GPL, as distributed in Arepo). */
-// cvode_driver.cc -- C++ version of evolve_abundances.F (driver loop, TNOCHEM bypass,
-// check_abundances, init_tolerances) on SUNDIALS CVODE (BDF + dense internal
-// difference-quotient Jacobian == DVODE mf=22).
+// chem_driver_functions.h -- C++ version of evolve_abundances.F (driver loop, TNOCHEM bypass,
+// check_abundances, init_tolerances) on the CVODE BDF port of chem_bdf_functions.h (dense
+// difference-quotient Jacobian == DVODE mf=22). Host and device: all state is in the ChemCell and on the stack.
 //
 // Behaviour relative to the Fortran (see DIFFERENCES.md):
 //  The OUTER substep loop is kept literally (safety factors 0.1
@@ -28,23 +28,42 @@
 //    substep safety x0.1; if the retry fails too, hot gas (bypass T > TNOCHEM) finishes via the TNOCHEM
 //    path, otherwise the code is returned (abort) after the full cell dump (D-59).
 
+#ifndef CHEM_DRIVER_FUNCTIONS_H
+#define CHEM_DRIVER_FUNCTIONS_H
 #include "chem_types.h"
 #include "chem_net20.h"
 #include "chem_net18.h"
-#include <cvode/cvode.h>
-#include <nvector/nvector_serial.h>
-#include <sunmatrix/sunmatrix_dense.h>
-#include <sunlinsol/sunlinsol_dense.h>
-#include <sundials/sundials_context.h>
-#include "chem_sundials.h"
+#include "chem_bdf_functions.h"
+#if CHEMISTRYNETWORK == 5
+#include "chem_rhs_net5_functions.h"
+#elif CHEMISTRYNETWORK == 17
+#include "chem_rhs_net17_functions.h"
+#else
+#include "chem_rhs_common.h"
+#include "chem_calc_temp_functions.h"
+#include "chem_cool_util_functions.h"
+#include "chem_calc_photo_functions.h"
+#include "chem_cool_func_functions.h"
+#endif
 #include <cfloat>
 #include <cstdio>
 #include <cstring>
-#include <cstdlib>
-#include <string>
+
+// ODE size of the compiled network (species + energy)
+#if CHEMISTRYNETWORK == 5
+#define CHEM_NSPEC 4
+#elif CHEMISTRYNETWORK == 15 || CHEMISTRYNETWORK == 16
+#define CHEM_NSPEC 10
+#elif CHEMISTRYNETWORK == 3
+#define CHEM_NSPEC 20
+#elif CHEMISTRYNETWORK == 20
+#define CHEM_NSPEC 3
+#else
+#define CHEM_NSPEC 8
+#endif
 
 // reported net cooling of the last RHS evaluation [erg cm^-3 s^-1]: what sgchem_cell.cc sums, less the heating it does not report
-static inline double cxx_reported_net_cool(const ChemCell& c)
+KOKKOS_INLINE_FUNCTION double cxx_reported_net_cool(const ChemCell& c)
 {
     double s = -c.heat_unreported;
     for (int k = 0; k < CHEM_NRATES; k++) s += c.lambda[k];
@@ -53,7 +72,7 @@ static inline double cxx_reported_net_cool(const ChemCell& c)
 }
 
 // energy RHS vs reported net cooling at one RHS evaluation: |difference| and the gross rates (equal when every term is reported)
-static inline void cxx_identity_account(ChemCell& c, double ydot_e)
+KOKKOS_INLINE_FUNCTION void cxx_identity_account(ChemCell& c, double ydot_e)
 {
     double gross = std::fabs(c.heat_unreported);
     for (int k = 0; k < CHEM_NRATES; k++) gross += std::fabs(c.lambda[k]);
@@ -77,33 +96,10 @@ static inline void cxx_identity_account(ChemCell& c, double ydot_e)
 #define SGCHEM_TNOCHEM 5e5
 #endif
 
-// solver statistics, exposed to the harness for the DVODE/CVODE comparison
-// thread_local for the same reason as the workspace: the counters would
-// otherwise be a data race.  chemcxx_stats() therefore reports the CALLING
-// thread's totals; single-threaded runs (the one-zone harness) are unchanged.
-thread_local long cxx_stat_calls = 0, cxx_stat_substeps = 0, cxx_stat_retries = 0;
-thread_local long cxx_stat_rhs_evals = 0, cxx_stat_cvode_steps = 0;
-thread_local long chem_nan_states = 0;
-thread_local long chem_excess_states = 0;
-thread_local long chem_excess_species[CHEM_NSPEC_MAX];
-thread_local long cxx_stat_failure_retries = 0;    // solver failures (1, 100) retried with tighter tolerances (D-59)
-thread_local long cxx_stat_tnochem_finishes = 0;   // failed retries above TNOCHEM finished via the TNOCHEM path (D-59)
-thread_local long cxx_stat_floor_hits = 0;         // CVODE substeps rejected at the step-size floor
-thread_local long chem_clip_excess_fail[CHEM_NSPEC_MAX];   // substeps check_abundances rejected for a large excess, per species
-#ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
-thread_local int chem_test_force_failure[2] = {0, 0}; // per attempt: 1 = substep budget of one, 100 = every substep rejected
-thread_local double chem_test_retry_start_y[CHEM_NSPEC_MAX];   // state and time the retry started from
-thread_local double chem_test_retry_start_t = -1.0;
-thread_local double chem_test_retry_start_tdust = -1.0;          // dust temperature the retry started from
-thread_local std::string chem_test_last_dump;                   // last full cell dump
-thread_local long chem_test_flag_rhs[5] = {0, 0, 0, 0, 0};   // flag: substep-start evaluation number [0], final [1], at recover [2] (also
-                                                              // moves tdust), first subcycle [3], the first [4] substep-start evaluations
-#endif
-
 // CVODE step floor: 10 x the double resolution of the time coordinate at the substep end. Below it
 // t + h no longer advances t; CVODE's own first-step lower bound is 100 x that. A failure at the floor
 // is logged with the cell context and rejected like any failed substep (halve and retry, fatal 100 below 1e-8 s).
-static const double CHEM_HMIN_EPS = 10.0 * DBL_EPSILON;
+#define CHEM_HMIN_EPS (10.0 * DBL_EPSILON)
 
 // every ChemCell input the solve reads (tdust: its call-entry value is dumped separately)
 #ifdef SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS
@@ -125,101 +121,25 @@ static const double CHEM_HMIN_EPS = 10.0 * DBL_EPSILON;
     X(Zmass, 12) X(phrates, CHEM_NPHTAB) X(col_h2, CHEM_NPIX) X(col_tot, CHEM_NPIX) X(col_co, CHEM_NPIX) \
     X(fac_uv, CHEM_NPIX) X(pix_att, CHEM_NPIX) X(col_c, CHEM_NPIX) X(n20_wlw, CHEM_NPIX)
 
-static void dump_add(std::string& s, const char* key, const double* v, int n)
+// The full cell state at %.17g, one line per group, each tagged with the cell ID (lines of different cells may
+// interleave on the device); chem_cell_parse reads one cell's lines back.
+KOKKOS_INLINE_FUNCTION void chem_dump_cell(const char* why, const ChemCell& c, const ChemCellEntry& e)
 {
-    char b[40];
-    s += ' '; s += key; s += '=';
-    for (int i = 0; i < n; i++) {
-        std::snprintf(b, sizeof(b), (i ? ",%.17g" : "%.17g"), v[i]);
-        s += b;
-    }
-}
-
-// The full cell state at %.17g, written with one fprintf (threads do not interleave); chem_cell_parse reads it back.
-static void chem_dump_cell(const char* why, const ChemCell& c, const ChemCellEntry& e)
-{
-    char head[256];
-    std::snprintf(head, sizeof(head), "cxx_evolve: %s (ID %ld, net %d); full cell state:\n", why, c.id_current, c.net);
-    std::string s = head;
-    std::snprintf(head, sizeof(head), "  cell %ld entry:", c.id_current);
-    s += head;
-    const double sc[] = {e.time, e.t_start, e.t_end, e.tdust_entry, (double)e.attempt, (double)e.code, e.tdust_now, e.n20_xe_entry};
-    const char* sk[] = {"dt", "t_start", "t_end", "tdust_entry", "attempt", "code", "tdust_now", "n20_xe_entry"};
-    for (int i = 0; i < 8; i++) dump_add(s, sk[i], &sc[i], 1);
-    dump_add(s, "y_entry", e.y_entry, c.nspec);
-    dump_add(s, "y_now", e.y_now, c.nspec);
-    std::snprintf(head, sizeof(head), "\n  cell %ld inputs:", c.id_current);
-    s += head;
-#define DUMP_S(f) { const double v = (double)c.f; dump_add(s, #f, &v, 1); }
-#define DUMP_A(f, n) { double v[n]; for (int i = 0; i < (n); i++) v[i] = (double)c.f[i]; dump_add(s, #f, v, n); }
+    printf("cxx_evolve: %s (ID %ld, net %d); full cell state:\n", why, c.id_current, c.net);
+    printf("  cell %ld entry: dt=%.17g t_start=%.17g t_end=%.17g tdust_entry=%.17g attempt=%.17g code=%.17g tdust_now=%.17g n20_xe_entry=%.17g\n",
+           c.id_current, e.time, e.t_start, e.t_end, e.tdust_entry, (double)e.attempt, (double)e.code, e.tdust_now, e.n20_xe_entry);
+    for (int i = 0; i < c.nspec; i++) printf("  cell %ld y_entry[%d]=%.17g y_now[%d]=%.17g\n", c.id_current, i, e.y_entry[i], i, e.y_now[i]);
+#define DUMP_S(f) printf("  cell %ld inputs: " #f "=%.17g\n", c.id_current, (double)c.f);
+#define DUMP_A(f, n) for (int i = 0; i < (n); i++) printf("  cell %ld arrays: " #f "[%d]=%.17g\n", c.id_current, i, (double)c.f[i]);
     CHEM_CELL_SCALARS(DUMP_S)
-    std::snprintf(head, sizeof(head), " id_current=%ld", c.id_current);
-    s += head;
-    std::snprintf(head, sizeof(head), "\n  cell %ld arrays:", c.id_current);
-    s += head;
     CHEM_CELL_ARRAYS(DUMP_A)
 #undef DUMP_S
 #undef DUMP_A
-    std::snprintf(head, sizeof(head), "\n  cell %ld end\n", c.id_current);
-    s += head;
-    std::fprintf(stderr, "%s", s.c_str());
-    std::fflush(stderr);
-#ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
-    chem_test_last_dump = s;
-#endif
-}
-
-// values of key in text ("key=v1,v2,..."): returns how many were read (0 if the key is absent)
-static int parse_key(const char* text, const char* key, double* v, int nmax)
-{
-    const size_t kl = std::strlen(key);
-    for (const char* p = std::strstr(text, key); p; p = std::strstr(p + 1, key)) {
-        if ((p != text && p[-1] != ' ') || p[kl] != '=') continue;
-        const char* q = p + kl + 1;
-        int n = 0;
-        while (n < nmax) {
-            char* end;
-            v[n] = std::strtod(q, &end);
-            if (end == q) break;
-            n++;
-            if (*end != ',') break;
-            q = end + 1;
-        }
-        return n;
-    }
-    return 0;
-}
-
-// Rebuild a cell and its call from a chem_dump_cell text; c.tab is left to the caller. Returns 0 ok, else the
-// number of fields missing or short.
-int chem_cell_parse(const char* text, ChemCell& c, ChemCellEntry& e)
-{
-    int bad = 0;
-    double v[CHEM_NPHTAB + CHEM_NPIX + CHEM_NSPEC_MAX];   // longer than any dumped array
-#define PARSE_S(f) { if (parse_key(text, #f, v, 1) == 1) c.f = (decltype(c.f))v[0]; else bad++; }
-#define PARSE_A(f, n) { if (parse_key(text, #f, v, n) == (n)) { for (int i = 0; i < (n); i++) c.f[i] = v[i]; } else bad++; }
-    CHEM_CELL_SCALARS(PARSE_S)
-    CHEM_CELL_ARRAYS(PARSE_A)
-#undef PARSE_S
-#undef PARSE_A
-    const char* sk[] = {"dt", "t_start", "t_end", "tdust_entry", "attempt", "code", "tdust_now", "n20_xe_entry"};
-    double sc[8];
-    for (int i = 0; i < 8; i++) { if (parse_key(text, sk[i], v, 1) == 1) sc[i] = v[0]; else { sc[i] = 0; bad++; } }
-    e.time = sc[0]; e.t_start = sc[1]; e.t_end = sc[2]; e.tdust_entry = sc[3];
-    e.attempt = (int)sc[4]; e.code = (int)sc[5]; e.tdust_now = sc[6]; e.n20_xe_entry = sc[7];
-    c.n20_xe = e.n20_xe_entry;
-    {
-        const char* p = std::strstr(text, " id_current=");
-        if (p) c.id_current = std::strtol(p + 12, nullptr, 10); else bad++;
-    }
-    if (parse_key(text, "y_entry", e.y_entry, c.nspec) != c.nspec) bad++;
-    if (parse_key(text, "y_now", e.y_now, c.nspec) != c.nspec) bad++;
-    c.tdust = e.tdust_entry;
-    return bad;
+    printf("  cell %ld end\n", c.id_current);
 }
 
 // TEST_SGCHEM_LEGACY_LAST_RHS_LAMBDA: keep the Fortran "last RHS evaluation wins" semantics (comparisons with the reference only)
-static int chem_legacy_lambda()
+KOKKOS_INLINE_FUNCTION int chem_legacy_lambda()
 {
 #ifdef TEST_SGCHEM_LEGACY_LAST_RHS_LAMBDA
     return 1;
@@ -228,7 +148,7 @@ static int chem_legacy_lambda()
 #endif
 }
 
-static inline int rhs_dispatch(double t, const double* y, double* ydot, ChemCell& c)
+KOKKOS_INLINE_FUNCTION int rhs_dispatch(double t, const double* y, double* ydot, ChemCell& c)
 {
 #if CHEMISTRYNETWORK == 3
     return chem_rhs_net3(t, y, ydot, c);
@@ -245,32 +165,8 @@ static inline int rhs_dispatch(double t, const double* y, double* ydot, ChemCell
 #endif
 }
 
-// CVODE RHS trampoline
-static int cvode_rhs(sunrealtype t, N_Vector yy, N_Vector yp, void* user_data)
-{
-    ChemCell* c = (ChemCell*)user_data;
-    const double* y = N_VGetArrayPointer(yy);
-    double* ydot = N_VGetArrayPointer(yp);
-    cxx_stat_rhs_evals++;
-    return rhs_dispatch(t, y, ydot, *c);   // 0 ok, +1 recoverable, -1 fatal (c->fatal_code)
-}
-
-// DVODE is silent about recoverable trouble; keep CVODE equally quiet so the
-// benchmark logs stay readable.  SGCHEM_PRINT_CVODE_ERRORS restores the chatter.
-static void cvode_err_handler(int error_code, const char* module,
-                              const char* function, char* msg, void* /*eh_data*/)
-{
-#ifdef SGCHEM_PRINT_CVODE_ERRORS
-    const int verbose = 1;
-#else
-    const int verbose = 0;
-#endif
-    if (verbose && error_code < 0)
-        std::fprintf(stderr, "[CVODE] %s::%s: %s\n", module, function, msg);
-}
-
 // init_tolerances (evolve_abundances.F:757-869, nets 3/5/15/16/17 branches)
-static void chem_atol(int net, double* atol)
+KOKKOS_INLINE_FUNCTION void chem_atol(int net, double* atol)
 {
     if (net == 3) {
         atol[C3_IH2] = 1e-7;    atol[C3_IHP] = 1e-12;   atol[C3_IDP] = 1e-14;
@@ -302,7 +198,7 @@ static void chem_atol(int net, double* atol)
 
 // clamp_pool_group: scale species k[0..n-1] (w[j] atoms each) down
 // proportionally so that together they hold at most pool of the element
-static void chem_clamp_pool_group(double* y, const int* k, const double* w, int n, double pool)
+KOKKOS_INLINE_FUNCTION void chem_clamp_pool_group(double* y, const int* k, const double* w, int n, double pool)
 {
     double s = 0.0;
     for (int j = 0; j < n; j++) s += w[j] * y[k[j]];
@@ -314,7 +210,7 @@ static void chem_clamp_pool_group(double* y, const int* k, const double* w, int 
 
 // check_abundances (evolve_abundances.F:499-741, nets 3/5/15/16/17 branches).
 // Returns 0 ok (y possibly clipped), 1 reject.
-static int chem_check_abundances(double* y, ChemCell& c, const double* atol)
+KOKKOS_INLINE_FUNCTION int chem_check_abundances(double* y, ChemCell& c, const double* atol)
 {
     const int nspec = c.nspec;
     const int itmp = nspec - 1;
@@ -380,7 +276,7 @@ static int chem_check_abundances(double* y, ChemCell& c, const double* atol)
         if (j != itmp && y[j] > max_abundance[j]) {
             double diff = y[j] - max_abundance[j];
             if (diff < CHEM_RTOL * y[j]) y[j] = max_abundance[j];
-            else { chem_clip_excess_fail[j]++; return 1; }  // large excess
+            else { c.st.clip_excess_fail[j]++; return 1; }  // large excess
         }
     }
     // the caps bound each species singly, not their sum: project over-subscribed
@@ -422,72 +318,18 @@ static int chem_check_abundances(double* y, ChemCell& c, const double* atol)
     return 0;
 }
 
-// ---------------------------------------------------------------------------
-// Persistent CVODE workspace.
-// DVODE reuses a static rwork/iwork across calls and re-initializes with
-// istate=1; allocating a fresh SUNContext + CVode memory per cell call would
-// charge this code a malloc/free cost DVODE never pays and would make the
-// wall-time comparison meaningless.  CVodeReInit on a cached instance is the
-// exact istate=1 equivalent.  One workspace per nspec and per thread (below).
-// ---------------------------------------------------------------------------
-struct CvWork {
-    SUNContext ctx = nullptr;
-    void* mem = nullptr;
-    N_Vector yv = nullptr, atolv = nullptr;
-    SUNMatrix A = nullptr;
-    SUNLinearSolver LS = nullptr;
-    int nspec = 0;
-};
-// ONE workspace cache PER THREAD.  DVODE reuses a static
-// rwork/iwork and re-initialises with istate=1; caching the CVODE equivalent
-// avoids per-call allocation, and making the cache
-// thread_local is what makes the C++ path OpenMP-safe -- a shared CVode memory
-// object cannot be entered concurrently.  Cost: one workspace per (thread,net).
-static thread_local CvWork g_work[5];   // [0] nspec 4 (net 5), [1] nspec 8 (net 17), [2] nspec 10 (nets 15/16), [3] nspec 20 (net 3), [4] nspec 3 (net 20)
-
-static CvWork* cv_get(int nspec, const double* atol, double t0, const double* y, double tol_scale)
-{
-    CvWork* w = &g_work[(nspec == 4) ? 0 : (nspec == 10) ? 2 : (nspec == 20) ? 3 : (nspec == 3) ? 4 : 1];
-    if (w->mem == nullptr) {
-        if (SUNContext_Create(SGCHEM_SUN_COMM_NULL, &w->ctx)) return nullptr;
-        w->nspec = nspec;
-        w->yv = N_VNew_Serial(nspec, w->ctx);
-        w->atolv = N_VNew_Serial(nspec, w->ctx);
-        for (int i = 0; i < nspec; i++) {
-            NV_Ith_S(w->yv, i) = y[i];
-            NV_Ith_S(w->atolv, i) = tol_scale * atol[i];
-        }
-        w->mem = CVodeCreate(CV_BDF, w->ctx);
-        if (!w->mem) return nullptr;
-        CVodeSetErrHandlerFn(w->mem, cvode_err_handler, NULL);
-        if (CVodeInit(w->mem, cvode_rhs, t0, w->yv) < 0) return nullptr;
-        w->A = SUNDenseMatrix(nspec, nspec, w->ctx);
-        w->LS = SUNLinSol_Dense(w->yv, w->A, w->ctx);
-        CVodeSetLinearSolver(w->mem, w->LS, w->A);   // internal DQ dense Jac (mf=22)
-    } else {
-        for (int i = 0; i < nspec; i++) {
-            NV_Ith_S(w->yv, i) = y[i];
-            NV_Ith_S(w->atolv, i) = tol_scale * atol[i];
-        }
-        if (CVodeReInit(w->mem, t0, w->yv) < 0) return nullptr;
-    }
-    CVodeSVtolerances(w->mem, tol_scale * CHEM_RTOL, w->atolv);
-    CVodeSetMaxNumSteps(w->mem, 200000);             // iwork(6) = 200000
-    return w;
-}
-
 // Explicit energy-only subcycle at frozen composition (TNOCHEM bypass, .F:296-320): 10% of e/|edot| per
 // step, RHS retval ignored (a flagged evaluation leaves ydot zero, as the Fortran ipar-clear path).
 // Returns 1 at t_end, 0 when stop() asks to hand off, 2 when the budget is spent, -1 on an RHS ABORT.
 template <class Stop>
-static int energy_only_subcycle(double& t_start, double t_end, double* y, double* ydot, int itmp,
+KOKKOS_INLINE_FUNCTION int energy_only_subcycle(double& t_start, double t_end, double* y, double* ydot, int itmp,
                                 ChemCell& c, Stop stop)
 {
     for (long n = 1; n <= 100000; n++) {
         int rerr = rhs_dispatch(t_start, y, ydot, c);
         if (c.fatal_code) return -1;
 #ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
-        if (chem_test_flag_rhs[3] && n == 1) { rerr = 1; c.cr_ion_heat = 1e30; for (int i = 0; i <= itmp; i++) ydot[i] = 0.0; }
+        if (c.test_flag_rhs[3] && n == 1) { rerr = 1; c.cr_ion_heat = 1e30; for (int i = 0; i <= itmp; i++) ydot[i] = 0.0; }
 #endif
         if (rerr == CHEM_RHS_OK) cxx_identity_account(c, ydot[itmp]);
         if (rerr && ydot[itmp] == 0.0) c.cr_ion_heat = 0.0;   // flagged evaluation: nothing applied, nothing booked
@@ -511,7 +353,7 @@ static int energy_only_subcycle(double& t_start, double t_end, double* y, double
 // TNOCHEM (R7, D-59); 2 = negative/zero dt (ABORT(1)/(2)); 3 = CVODE setup failure.
 // 101 = non-finite input state.
 // Net 3: an RHS ABORT (comp_equilib 9751/9752, index 1) returns that code.
-int cxx_evolve_abundances(double time, double dl, double yn, double divv,
+KOKKOS_INLINE_FUNCTION int cxx_evolve_abundances(double time, double dl, double yn, double divv,
                           double* energy, double* non_eq_abundances, ChemCell& c)
 {
     const int nspec = c.nspec;
@@ -527,7 +369,7 @@ int cxx_evolve_abundances(double time, double dl, double yn, double divv,
     }
 #endif
 
-    cxx_stat_calls++;
+    c.st.calls++;
     c.yn = yn; c.dl = dl; c.divv = divv;
     c.fatal_code = 0;
     c.cr_ion_heat_int = 0.0; c.id_diff = 0.0; c.id_gross = 0.0; c.id_n = 0;
@@ -552,14 +394,14 @@ int cxx_evolve_abundances(double time, double dl, double yn, double divv,
 
     // a non-finite state or density handed in by the caller is a bug upstream: fail now, with context
     {
-        int bad = !std::isfinite(yn) || !std::isfinite(time);
-        for (int i = 0; i < nspec; i++) bad |= !std::isfinite(y[i]);
+        int bad = !isfinite(yn) || !isfinite(time);
+        for (int i = 0; i < nspec; i++) bad |= !isfinite(y[i]);
         if (bad) {
             dump("FATAL non-finite input state (code 101)", 101, 0.0, y);
             return 101;
         }
     }
-    const long nan_states0 = chem_nan_states;   // NaN trial states rejected during this solve
+    const long nan_states0 = c.st.nan_states;   // NaN trial states rejected during this solve
     double nan_h = 0.0, nan_t = 0.0, nan_dt = 0.0;
     long floor_hits = 0;
 
@@ -674,14 +516,17 @@ int cxx_evolve_abundances(double time, double dl, double yn, double divv,
     };
 
     double tol_scale = 1.0;
-    CvWork* w = nullptr;
+    ChemBdf<CHEM_NSPEC> bdf;     // the integrator workspace of this call (CVodeCreate)
+    bdf.create();
+    int bdf_live = 0;            // bdf holds this attempt's integration (its steps not yet counted)
+    auto bdf_rhs = [&](double tt, const double* yy, double* yd) { c.st.rhs_evals++; return rhs_dispatch(tt, yy, yd, c); };
     int retcode = 1;             // if the loop exhausts: "nstep exceeded"
     double crh_prev = 0.0, crh_dt = 0.0; // CR ionisation heating at the last accepted state, pending accepted interval
     int crh_valid = 0;           // crh_prev holds an unflagged evaluation (else the pending interval is booked as a rectangle)
 
 attempt_start:
 #ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
-    if (attempt == 1) { for (int i = 0; i < nspec; i++) chem_test_retry_start_y[i] = y[i]; chem_test_retry_start_t = t_start; chem_test_retry_start_tdust = c.tdust; }
+    if (attempt == 1) { for (int i = 0; i < nspec; i++) c.test_retry_start_y[i] = y[i]; c.test_retry_start_t = t_start; c.test_retry_start_tdust = c.tdust; }
 #endif
     // ---- TNOCHEM hot bypass (.F:200-260); the retry is always a CVODE retry (D-59) ----
     if (attempt == 0 && bypass_temp() > SGCHEM_TNOCHEM) {
@@ -704,9 +549,12 @@ attempt_start:
 
     {
     // ---- CVODE setup (cached workspace; ReInit == istate=1) ----
-    w = cv_get(nspec, atol, t_start, y, tol_scale);
-    if (!w) { dump("CVODE setup failure (code 3)", 3, t_start, y); return 3; }
-    CVodeSetUserData(w->mem, &c);
+    {
+        double atol_s[CHEM_NSPEC];
+        for (int i = 0; i < nspec; i++) atol_s[i] = tol_scale * atol[i];
+        bdf.reinit(t_start, y, tol_scale * CHEM_RTOL, atol_s, 200000);   // iwork(6) = 200000
+        bdf_live = 1;
+    }
 
     int new_step = 1;
     int need_reinit = 0;         // istate=1 equivalent pending
@@ -714,7 +562,7 @@ attempt_start:
     double tdust_old = c.tdust;
     retcode = 1;
 #ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
-    const int force = chem_test_force_failure[attempt];
+    const int force = c.test_force_failure[attempt];
     const long nstep_max = (force == 1) ? 1 : (attempt ? CHEM_NSTEP_RETRY : CHEM_NSTEP);
 #else
     const int force = 0;
@@ -733,7 +581,7 @@ attempt_start:
             if (rerr == CHEM_RHS_OK) cxx_identity_account(c, ydot[itmp]);
             if (c.fatal_code) { retcode = c.fatal_code; goto out; }
 #ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
-            if (chem_test_flag_rhs[0] == nsub_start || nsub_start <= chem_test_flag_rhs[4]) { rerr = 1; c.cr_ion_heat = 1e30; }   // test: flagged, stale CR heating
+            if (c.test_flag_rhs[0] == nsub_start || nsub_start <= c.test_flag_rhs[4]) { rerr = 1; c.cr_ion_heat = 1e30; }   // test: flagged, stale CR heating
 #endif
             if (rerr) c.cr_ion_heat = crh_prev;          // flagged evaluation: no fresh CR heating
             if (crh_valid || !rerr) {                   // no valid value yet and flagged: the interval stays pending
@@ -756,7 +604,7 @@ attempt_start:
                 c.tdust = tdust_old;
                 dt = dt / 2.0;
                 if (dt < 1e-8) { retcode = 100; goto recover; }
-                cxx_stat_retries++;
+                c.st.retries++;
                 new_step = 0; need_reinit = 1;
                 continue;
             }
@@ -770,30 +618,33 @@ attempt_start:
 
         {
             if (need_reinit) {
-                for (int i = 0; i < nspec; i++) NV_Ith_S(w->yv, i) = y[i];
-                CVodeReInit(w->mem, t_start, w->yv);         // istate = 1
+                double atol_s[CHEM_NSPEC];
+                for (int i = 0; i < nspec; i++) atol_s[i] = tol_scale * atol[i];
+                c.st.cvode_steps += bdf.nst;
+                bdf.reinit(t_start, y, tol_scale * CHEM_RTOL, atol_s, 200000);   // istate = 1
                 need_reinit = 0;
             }
             double tret = t_start;
             const double hmin = CHEM_HMIN_EPS * (t_start + dt);
-            CVodeSetMinStep(w->mem, hmin);
-            const long nan_before = chem_nan_states;
-            if (c.net == 17) CVodeSetStopTime(w->mem, t_start + dt);   // net 17: no step past the substep end (D-60)
-            int flag = CVode(w->mem, t_start + dt, w->yv, &tret, CV_NORMAL);
-            if (force == 100) flag = CV_ERR_FAILURE;          // test: every substep rejected
-            cxx_stat_substeps++;
+            bdf.set_min_step(hmin);
+            const long nan_before = c.st.nan_states;
+            if (c.net == 17) bdf.set_stop_time(t_start + dt);   // net 17: no step past the substep end (D-60)
+            double ybdf[CHEM_NSPEC];
+            int flag = bdf.solve(bdf_rhs, t_start + dt, ybdf, &tret);
+            if (force == 100) flag = CVB_ERR_FAILURE;          // test: every substep rejected
+            c.st.substeps++;
             if (c.fatal_code) { retcode = c.fatal_code; goto out; }
-            if (chem_nan_states > nan_before && nan_states0 == nan_before) {
-                CVodeGetCurrentStep(w->mem, &nan_h);
+            if (c.st.nan_states > nan_before && nan_states0 == nan_before) {
+                nan_h = bdf.current_step();
                 nan_t = t_start; nan_dt = dt;
             }
             if (flag < 0) {
                 double hcur = 0.0;
-                CVodeGetCurrentStep(w->mem, &hcur);
+                hcur = bdf.current_step();
                 const int at_floor = (std::fabs(hcur) <= hmin * (1.0 + 1e-6));
-                cxx_stat_floor_hits += at_floor;
+                c.st.floor_hits += at_floor;
                 if (at_floor && floor_hits++ == 0) {
-                    std::fprintf(stderr, "cxx_evolve: CVODE step reached the floor h=%g (time resolution at t=%g, substep dt=%g, flag %d) of %g; substep rejected\n",
+                    printf("cxx_evolve: CVODE step reached the floor h=%g (time resolution at t=%g, substep dt=%g, flag %d) of %g; substep rejected\n",
                                  hcur, t_start + dt, dt, flag, t_end);
                     dump("CVODE step-size floor (state at the substep start)", flag, t_start, y_old);
                     dumped = 0;                           // informational; a later failure still prints
@@ -802,7 +653,7 @@ attempt_start:
 
             int fail = (flag < 0);
             if (!fail) {
-                for (int i = 0; i < nspec; i++) y[i] = NV_Ith_S(w->yv, i);
+                for (int i = 0; i < nspec; i++) y[i] = ybdf[i];
                 fail = chem_check_abundances(y, c, atol);
             }
 
@@ -811,13 +662,13 @@ attempt_start:
                 c.tdust = tdust_old;
                 dt = dt / 2.0;
                 if (dt < 1e-8) {
-                    std::fprintf(stderr,
+                    printf(
                         "cxx_evolve: excessively small timestep! dt=%g dt_est=%g "
                         "t=[%g,%g] ID=%ld yn=%g\n",
                         dt, dt_est, t_start, t_end, c.id_current, yn);
                     retcode = 100; goto recover;
                 }
-                cxx_stat_retries++;
+                c.st.retries++;
                 new_step = 0;
                 need_reinit = 1;                          // istate = 1
             } else {
@@ -833,7 +684,7 @@ attempt_start:
 
         if (t_start >= t_end - 1e-10 * t_end) { retcode = 0; goto out; }
     }
-    std::fprintf(stderr, "cxx_evolve: nstep exceeded (ID %ld)\n", c.id_current);
+    printf("cxx_evolve: nstep exceeded (ID %ld)\n", c.id_current);
     retcode = 1;
     }
 
@@ -843,7 +694,7 @@ recover:
         const double tdust_acc = c.tdust;                     // the evaluation must not move the accepted dust temperature
         int rerr = rhs_dispatch(t_start, y, ydot, c);         // CR heating at the accepted state closes the pending trapezoid
 #ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
-        if (chem_test_flag_rhs[2]) { rerr = 1; c.cr_ion_heat = 1e30; c.tdust = 1e3; }   // test: flagged, stale CR heating, moved tdust
+        if (c.test_flag_rhs[2]) { rerr = 1; c.cr_ion_heat = 1e30; c.tdust = 1e3; }   // test: flagged, stale CR heating, moved tdust
 #endif
         c.tdust = tdust_acc;
         if (c.fatal_code) { retcode = c.fatal_code; goto out; }
@@ -853,38 +704,32 @@ recover:
             crh_dt = 0.0;
         }
         crh_valid |= !rerr; crh_prev = c.cr_ion_heat;
-        long ns = 0;
-        if (w && w->mem && CVodeGetNumSteps(w->mem, &ns) == CV_SUCCESS) cxx_stat_cvode_steps += ns;
+        if (bdf_live) { c.st.cvode_steps += bdf.nst; bdf_live = 0; }
         if (attempt == 0) {
-            cxx_stat_failure_retries++;
-            std::fprintf(stderr, "cxx_evolve: solver failure code %d at t=%.17g of %.17g s (ID %ld); retry from the last "
-                         "accepted state with rtol/atol and substep safety x0.1 (retry %ld on this thread)\n",
-                         retcode, t_start, t_end, c.id_current, cxx_stat_failure_retries);
-            attempt = 1; tol_scale = 0.1; w = nullptr;
+            c.st.failure_retries++;
+            printf("cxx_evolve: solver failure code %d at t=%.17g of %.17g s (ID %ld); retry from the last "
+                         "accepted state with rtol/atol and substep safety x0.1\n",
+                         retcode, t_start, t_end, c.id_current);
+            attempt = 1; tol_scale = 0.1;
             goto attempt_start;
         }
         const double Tb = bypass_temp();
         if (Tb > SGCHEM_TNOCHEM) {
-            cxx_stat_tnochem_finishes++;
-            char why[256];
-            std::snprintf(why, sizeof(why), "retry failed with code %d in hot gas (bypass T %g > %g); rest of the step via "
-                          "the TNOCHEM path (energy only, hot-CIE ions; %ld on this thread)",
-                          retcode, Tb, (double)SGCHEM_TNOCHEM, cxx_stat_tnochem_finishes);
-            dump(why, retcode, t_start, y);
+            c.st.tnochem_finishes++;
+            printf("cxx_evolve: retry failed with code %d in hot gas (bypass T %g > %g, ID %ld); rest of the step via "
+                   "the TNOCHEM path (energy only, hot-CIE ions)\n", retcode, Tb, (double)SGCHEM_TNOCHEM, c.id_current);
+            dump("retry failed in hot gas: rest of the step via the TNOCHEM path", retcode, t_start, y);
             set_hot_cie();
             const int s = energy_only_subcycle(t_start, t_end, y, ydot, itmp, c, []() { return false; });
             if (c.fatal_code) { retcode = c.fatal_code; dumped = 0; goto out; }
             if (s == 2)
-                std::fprintf(stderr, "cxx_evolve: energy-only budget spent at t=%g of %g s (ID %ld); state accepted\n",
+                printf("cxx_evolve: energy-only budget spent at t=%g of %g s (ID %ld); state accepted\n",
                              t_start, t_end, c.id_current);
             retcode = 0;
-            w = nullptr;
             goto out;
         }
-        char why[256];
-        std::snprintf(why, sizeof(why), "retry failed with code %d, bypass T %g <= %g: abort", retcode, Tb, (double)SGCHEM_TNOCHEM);
-        dump(why, retcode, t_start, y);
-        w = nullptr;
+        printf("cxx_evolve: retry failed with code %d, bypass T %g <= %g (ID %ld): abort\n", retcode, Tb, (double)SGCHEM_TNOCHEM, c.id_current);
+        dump("retry failed below TNOCHEM: abort", retcode, t_start, y);
     }
 
 out:
@@ -899,13 +744,13 @@ out:
         // that was actually returned -- and it is the breakdown that lands in
         // snapshots and in every "why did this cell cool" post-mortem.
         // One extra RHS evaluation at the ACCEPTED (t_end, y) fixes that.
-        // Cost: one extra RHS per cell call.  Set CHEMCXX_LEGACY_LAMBDA=1 to restore the
+        // Cost: one extra RHS per cell call.  TEST_SGCHEM_LEGACY_LAST_RHS_LAMBDA restores the
         // Fortran semantics.
         if (!chem_legacy_lambda()) {
             double ydot_final[CHEM_NSPEC_MAX];
             int rerr_final = rhs_dispatch(t_start, y, ydot_final, c);
 #ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
-            if (chem_test_flag_rhs[1]) { rerr_final = 1; c.cr_ion_heat = 1e30; }   // test: flagged, stale CR heating
+            if (c.test_flag_rhs[1]) { rerr_final = 1; c.cr_ion_heat = 1e30; }   // test: flagged, stale CR heating
 #endif
             if (rerr_final) c.cr_ion_heat = crh_prev;    // flagged: no fresh CR heating
             else cxx_identity_account(c, ydot_final[itmp]);
@@ -916,16 +761,14 @@ out:
 out_nocopy:
     if (retcode != 0 && !dumped) dump("solver failure returned to the caller", retcode, t_start, y);
     if (floor_hits > 0)
-        std::fprintf(stderr, "cxx_evolve: CVODE step floor reached in %ld substeps (ID %ld); solve rc=%d\n",
+        printf("cxx_evolve: CVODE step floor reached in %ld substeps (ID %ld); solve rc=%d\n",
                      floor_hits, c.id_current, retcode);
-    if (chem_nan_states > nan_states0) {
-        std::fprintf(stderr, "cxx_evolve: %ld NaN trial states rejected by CVODE (ID %ld; first in substep t=%g dt=%g, CVODE h=%g); solve rc=%d\n",
-                     chem_nan_states - nan_states0, c.id_current, nan_t, nan_dt, nan_h, retcode);
+    if (c.st.nan_states > nan_states0) {
+        printf("cxx_evolve: %ld NaN trial states rejected by CVODE (ID %ld; first in substep t=%g dt=%g, CVODE h=%g); solve rc=%d\n",
+                     c.st.nan_states - nan_states0, c.id_current, nan_t, nan_dt, nan_h, retcode);
     }
-    {
-        long ns = 0;
-        if (w && w->mem && CVodeGetNumSteps(w->mem, &ns) == CV_SUCCESS)
-            cxx_stat_cvode_steps += ns;
-    }
+    if (bdf_live) c.st.cvode_steps += bdf.nst;
     return retcode;
 }
+
+#endif /* CHEM_DRIVER_FUNCTIONS_H */

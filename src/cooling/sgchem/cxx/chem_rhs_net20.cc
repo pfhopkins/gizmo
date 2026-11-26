@@ -4,6 +4,8 @@
 // Neutral H, C, O and electrons follow from conservation inside n20_solve_state, so the
 // element and charge budgets close by construction.
 
+#include "../../../GIZMO_config.h"
+#if CHEMISTRYNETWORK == 20 /* only the compiled network */
 #include "chem_net20.h"
 #include "chem_rhs_common.h"
 #include <cstdio>
@@ -13,7 +15,7 @@ int chem_rhs_net20(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     const int nspec = 3, itmp = 2;
     double y[3];
     for (int i = 0; i < nspec; i++) { y[i] = y_in[i]; ydot[i] = 0.0; }
-    if (chem_validate_input(y, nspec, itmp, C20_IH2, c.id_current)) return CHEM_RHS_RECOVERABLE;
+    if (chem_validate_input(y, nspec, itmp, C20_IH2, c)) return CHEM_RHS_RECOVERABLE;
 
     N20State s;
     if (n20_solve_state(y[C20_IH2], y[C20_IHP], y[itmp], c, s)) return CHEM_RHS_RECOVERABLE;
@@ -29,3 +31,5 @@ int chem_rhs_net20(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     }
     return CHEM_RHS_OK;
 }
+
+#endif

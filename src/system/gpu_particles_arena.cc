@@ -532,6 +532,7 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
     catch(const std::exception &) { return NULL; }
 }
+extern "C" void gizmo_gpu_free_shared(void *ptr) {if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);}}
 
 /*! Place a shared-space buffer that one side reads far more than the other.
  *

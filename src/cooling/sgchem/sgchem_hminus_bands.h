@@ -11,7 +11,7 @@
 #define SGCHEM_HM_NU0_EV 0.755
 #define SGCHEM_HM_BAND_SED_TEMP_K 3.0e4
 
-static inline double sgchem_hminus_sigma(double nu_hz)
+KOKKOS_INLINE_FUNCTION double sgchem_hminus_sigma(double nu_hz)
 {
     const double nu0 = SGCHEM_HM_NU0_EV * 1.602176634e-12 / 6.62607015e-27;
     if(nu_hz <= nu0) {return 0;}
@@ -19,7 +19,7 @@ static inline double sgchem_hminus_sigma(double nu_hz)
 }
 
 /* <sigma/(h nu)> over [E_lo, E_hi] eV weighted by a blackbody u_nu at T [cm^2 erg^-1] (Simpson, 4000 intervals) */
-static inline double sgchem_hminus_band_mean(double E_lo_eV, double E_hi_eV, double T)
+KOKKOS_INLINE_FUNCTION double sgchem_hminus_band_mean(double E_lo_eV, double E_hi_eV, double T)
 {
     const double h = 6.62607015e-27, k = 1.380649e-16, eV = 1.602176634e-12;
     const int n = 4000; double w = 0, a = 0, dnu = (E_hi_eV - E_lo_eV) * eV / h / n;
@@ -32,7 +32,7 @@ static inline double sgchem_hminus_band_mean(double E_lo_eV, double E_hi_eV, dou
 }
 
 /* rate [s^-1] from the band energy densities [erg cm^-3]: optical/NIR 0.4133-3.444 eV, NUV 3.444-6 eV, FUV 6-13.6 eV */
-static inline double sgchem_hminus_rate_from_bands(double u_opt, double u_nuv, double u_fuv)
+KOKKOS_INLINE_FUNCTION double sgchem_hminus_rate_from_bands(double u_opt, double u_nuv, double u_fuv)
 {
     static const double a_opt = sgchem_hminus_band_mean(0.4133, 3.444, SGCHEM_HM_BAND_SED_TEMP_K);
     static const double a_nuv = sgchem_hminus_band_mean(3.444, 6.0, SGCHEM_HM_BAND_SED_TEMP_K);

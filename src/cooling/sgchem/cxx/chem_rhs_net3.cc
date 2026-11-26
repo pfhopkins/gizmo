@@ -18,7 +18,13 @@
 //  - not included: ADIABATIC_DENSITY_THRESHOLD, FF_COLLAPSE_TEST, COLLECT_EQB_DATA,
 //    DEBUG_RATE_EQ (all off in production).
 
+#include "../../../GIZMO_config.h"
+#if CHEMISTRYNETWORK == 3 /* only the compiled network's right-hand side */
 #include "chem_types.h"
+#include "chem_calc_temp_functions.h"
+#include "chem_cool_util_functions.h"
+#include "chem_calc_photo_functions.h"
+#include "chem_cool_func_functions.h"
 #include "chem_rhs_common.h"
 #include <cstdio>
 #include <cmath>
@@ -67,7 +73,7 @@ int chem_rhs_net3(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     // --- validate_input on a local copy (.F:172-182) ---
     double y[20];
     for (int i = 0; i < nspec; i++) { y[i] = y_in[i]; ydot[i] = 0.0; }
-    if (chem_validate_input_full(y, nspec, itmp, ih2, c.id_current) != 0)
+    if (chem_validate_input_full(y, nspec, itmp, ih2, c) != 0)
         return CHEM_RHS_RECOVERABLE;
     int flagged = 0;
 
@@ -932,7 +938,7 @@ int chem_rhs_net3(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     rc[3] = -(2.0 * CHEM_EV * abh2 * yn * ykdis * 6.94 * fpheat);
     double f_ex;
     if (RH2 > 0.0) {
-        f_ex = cxx_compute_h2_heating_fraction(temp, yn, abh2);
+        f_ex = cxx_compute_h2_heating_fraction(*c.tab, temp, yn, abh2);
         f_ex = f_ex * c.h2_form_ex;
     } else {
         f_ex = 0.0;
@@ -1016,3 +1022,5 @@ int chem_rhs_net3(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     }
     return flagged ? CHEM_RHS_RECOVERABLE : CHEM_RHS_OK;
 }
+
+#endif

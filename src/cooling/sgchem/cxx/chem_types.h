@@ -15,6 +15,14 @@
 #define CHEM_TYPES_H
 
 #include <cmath>
+#include <math.h>   /* isfinite in the global namespace (GIZMO device code may define it as a macro) */
+#ifndef KOKKOS_INLINE_FUNCTION   /* as declarations/macros.h, for the standalone drivers that include these headers alone */
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define KOKKOS_INLINE_FUNCTION __host__ __device__ inline
+#else
+#define KOKKOS_INLINE_FUNCTION inline
+#endif
+#endif
 #include "../../../GIZMO_config.h"   /* CHEMISTRYNETWORK sets the chtab/crphot/cst widths below */
 #include "../sgchem_config.h"   /* NPIX and the chemistry-private switches */
 
@@ -128,10 +136,10 @@
 #define CHEM_NSPEC_MAX 20
 
 // nets 15 and 16 share species slots, driver policy and pools
-static inline int chem_net_nl99(int net) { return net == 15 || net == 16; }
+KOKKOS_INLINE_FUNCTION int chem_net_nl99(int net) { return net == 15 || net == 16; }
 
 // tracked species per network (sgchem_consts.h TRAC_NUM)
-static inline int chem_trac_num(int net)
+KOKKOS_INLINE_FUNCTION int chem_trac_num(int net)
 { return (net == 5) ? 3 : chem_net_nl99(net) ? 9 : (net == 3) ? 19 : (net == 20) ? 2 : 7; }
 // net 20 ODE slots (H2, H+; energy is slot 2); GIZMO TracAbund adds CO (slot 2, equilibrium value)
 #define C20_IH2   0
@@ -216,26 +224,43 @@ struct ChemTables {
     const double* eh2_table;          // [CHEM_ISIZE2]
     // high-n gamma (highn_gamma.h)
     const double* hng;                // [CHEM_NHNG]
+    // fixed data the kernels read (chem_tables_data.h), copied here so the device reads them too
+    const double* h2_rv_heat;         // compute_h2_heating_fraction grid
+    const double* vis_co_columns;     // Visser+09 CO shielding: N_CO [47], N_H2 [42], factors [47 x 42]
+    const double* vis_h2_columns;
+    const double* vis_co_factors;
 
     // opaque owner (non-null only for C++-built tables; see chem_tables_build.cc)
     void* owner;
 };
 
 // Fortran (i,j) with the FIRST index fast, leading dimension ld.
-static inline double chem_f2(const double* a, int ld, int i1, int j1)
+KOKKOS_INLINE_FUNCTION double chem_f2(const double* a, int ld, int i1, int j1)
 { return a[(size_t)(j1 - 1) * ld + (i1 - 1)]; }
 
 // REAL**INTEGER with EXACTLY gfortran's expansion (gfc_conv_cst_int_power):
 // powi(n) = powi(n/2)*powi(n-n/2).  Same helper as rates_gen.cc; kept here so
 // the hand-written kernels associate their integer powers identically.
-static inline double chem_fpowi(double x, int n)
+KOKKOS_INLINE_FUNCTION double chem_fpowi(double x, int n)
 {
+    const int neg = (n < 0);
+    if (neg) n = -n;
     if (n == 0) return 1.0;
-    if (n < 0)  return 1.0 / chem_fpowi(x, -n);
-    if (n == 1) return x;
-    double a = chem_fpowi(x, n / 2);
-    double b = chem_fpowi(x, n - n / 2);
-    return a * b;
+    /* the recursion visits at most two consecutive exponents per level (lo, lo + 1): record them top-down, then
+       evaluate bottom-up with the same products (no recursion: a fixed device stack) */
+    int lo[32], nlev = 0, m = n;
+    while (m > 1) { lo[nlev++] = m; m = m / 2; }
+    /* level values: p0 = powi(m), p1 = powi(m + 1), starting at m = 1 (powi(1) = x, powi(2) = x * x) */
+    double p0 = x, p1 = x * x; int base = 1;
+    for (int L = nlev - 1; L >= 0; L--) {
+        const int t = lo[L];   /* this level needs powi(t) and powi(t + 1), from base = t / 2 */
+        const int a = t / 2, b = t - t / 2;          /* powi(t) = powi(a) * powi(b) */
+        const int c = (t + 1) / 2, d = (t + 1) - (t + 1) / 2;
+        const double pa = (a == base) ? p0 : p1, pb = (b == base) ? p0 : p1;
+        const double pc = (c == base) ? p0 : p1, pd = (d == base) ? p0 : p1;
+        p0 = pa * pb; p1 = pc * pd; base = t;
+    }
+    return neg ? 1.0 / p0 : p0;
 }
 
 // temperature index into the rate tables -- EXACT Fortran semantics
@@ -248,7 +273,7 @@ struct ChemTIdx {
     int flag_bad;
 };
 
-inline ChemTIdx chem_temp_index(double temp, const ChemTables& T)
+KOKKOS_INLINE_FUNCTION ChemTIdx chem_temp_index(double temp, const ChemTables& T)
 {
     ChemTIdx r; r.flag_bad = 0;
     if (temp <= 0.0)          { r.itemp = 1; r.dtemp = 0.0; r.temp = T.tmin; r.flag_bad = 1; }
@@ -265,15 +290,24 @@ inline ChemTIdx chem_temp_index(double temp, const ChemTables& T)
 }
 
 // Fortran-style 1-based accessors: ch(k) = chtab(k,itemp) + dtemp*dtchtab(k,itemp)
-inline double chem_CH(const ChemTables& T, int k, const ChemTIdx& ti)
+KOKKOS_INLINE_FUNCTION double chem_CH(const ChemTables& T, int k, const ChemTIdx& ti)
 { return T.chtab[ti.itemp-1][k-1] + ti.dtemp * T.dtchtab[ti.itemp-1][k-1]; }
-inline double chem_CL(const ChemTables& T, int k, const ChemTIdx& ti)
+KOKKOS_INLINE_FUNCTION double chem_CL(const ChemTables& T, int k, const ChemTIdx& ti)
 { return T.cltab[ti.itemp-1][k-1] + ti.dtemp * T.dtcltab[ti.itemp-1][k-1]; }
 
 // ---------------------------------------------------------------------------
 // Per-cell context: everything do_sgchem_step writes into the COMMONs,
 // as one explicit struct.  Passed as CVODE user_data.
 // ---------------------------------------------------------------------------
+// solver statistics of one cell call (the caller sums them)
+struct ChemStats {
+    long calls, substeps, retries, rhs_evals, cvode_steps, floor_hits;
+    long nan_states, excess_states, excess_species[CHEM_NSPEC_MAX], clip_excess_fail[CHEM_NSPEC_MAX];
+    long failure_retries, tnochem_finishes;     // D-59: solver failures retried, failed retries finished via TNOCHEM
+    long dust_iters, dust_bisections, dust_bisect_evals;   // D-61 dust-temperature solves
+    long equilib_warnings;                       // net 17 comp_equilib messages printed
+};
+
 struct ChemCell {
     int net;               // 3, 5, 15, 16 or 17
     int trac_num;          // 3, 9 (15/16), 19 (3) or 7
@@ -381,6 +415,14 @@ struct ChemCell {
     double n18_df25;             // pixel-averaged exp(-2.5 A_V) for the FUV field
     double n18_T, n18_xe;        // last evaluated T and x_e
 
+    ChemStats st;                // this call's statistics
+#ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
+    // test hooks: per attempt 1 = substep budget of one, 100 = every substep rejected; flagged RHS evaluations
+    // (substep-start number [0], final [1], at recover [2], first bypass [3], first substep starts [4]); retry start state
+    int    test_force_failure[2];
+    long   test_flag_rhs[5];
+    double test_retry_start_y[CHEM_NSPEC_MAX], test_retry_start_t, test_retry_start_tdust;
+#endif
     const ChemTables* tab;
 };
 
@@ -401,57 +443,62 @@ int chem_cell_parse(const char* text, ChemCell& c, ChemCellEntry& e);
 // 9=e-,10=H+,11=HI,12=HD,13=HeI,14=HeII,15=HeIII.
 // Returns 0 ok; nonzero = the Fortran ABORT cases (bad T index / H2>0.5+eps),
 // which the caller maps to a recoverable RHS failure.
-int cxx_cool_func(double temp, double yn, double dl, double divv, double G_dust,
+KOKKOS_INLINE_FUNCTION int cxx_cool_func(double temp, double yn, double dl, double divv, double G_dust,
                   const double abundances[16], double* ylam, double rates[CHEM_NRATES],
                   int iflag_cmb, ChemCell& c);
 
 // dust energy balance and its Newton slope at tdust (shared by the solve and the test)
-void cxx_dust_newton_terms(double yn, double temp, double abHI, double isrf_heat, double cl14, double ch7, double tdust,
+KOKKOS_INLINE_FUNCTION void cxx_dust_newton_terms(double yn, double temp, double abHI, double isrf_heat, double cl14, double ch7, double tdust,
                            const ChemCell& c, double* F_nr, double* dF_nr, double* Rdust, double* RH2,
                            double* dust_cool, double* gas_dust, double* dust_h2_heat);
 // calc_dust_temp port (cool_util.F:802-1007).  Mutates c.tdust; outputs the H2
 // grain-formation rates.  nocalc=1 skips the Newton solve (RT_INFRARED path).
-void cxx_calc_dust_temp(double yn, double chi_isrf, double temp, double abHI,
+KOKKOS_INLINE_FUNCTION void cxx_calc_dust_temp(double yn, double chi_isrf, double temp, double abHI,
                         double* RH2, double* Rdust, int nocalc, ChemCell& c);
 
 // DB96 H2 self-shielding with live abh2/temp (calc_photo.F:745-823, iphoto=6
 // TreeCol path; iphoto=0 handled by caller with fshield=1).
-double cxx_calc_H2_shielding_factor(double temp, double abh2, double NH, ChemCell& c);
+KOKKOS_INLINE_FUNCTION double cxx_calc_H2_shielding_factor(double temp, double abh2, double NH, ChemCell& c);
 
 // ---- cool_util.F kernels (chem_cool_util.cc) ------------------------------
 struct CoCool  { double L0, lte, alpha, n05, vib_lte; };
 struct H2oCool { double L0, lte, alpha, n05; };
-void cxx_co_cool (const ChemTables& T, double temp, double N_co_eff,
+KOKKOS_INLINE_FUNCTION void cxx_co_cool (const ChemTables& T, double temp, double N_co_eff,
                   double N_co_eff_vib, CoCool* out);
-void cxx_h2o_rot_cool(const ChemTables& T, double temp, double N_h2o_eff,
+KOKKOS_INLINE_FUNCTION void cxx_h2o_rot_cool(const ChemTables& T, double temp, double N_h2o_eff,
                       int iop_flag, H2oCool* out);
-double cxx_h2o_vib_cool(const ChemTables& T, double temp, double N_h2o_eff);
-void cxx_three_level_pops(double r01, double r02, double r12,
+KOKKOS_INLINE_FUNCTION double cxx_h2o_vib_cool(const ChemTables& T, double temp, double N_h2o_eff);
+KOKKOS_INLINE_FUNCTION void cxx_three_level_pops(double r01, double r02, double r12,
                           double r10, double r20, double r21,
                           double* n0, double* n1, double* n2);
-double cxx_compute_stim(double a10, double e10, double rad_temp);
-double cxx_compute_h2_opacity(const ChemTables& T, double temp, double N_H2_eff);
-double cxx_compute_h2_heating_fraction(double T, double n, double xh2);
+KOKKOS_INLINE_FUNCTION double cxx_compute_stim(double a10, double e10, double rad_temp);
+KOKKOS_INLINE_FUNCTION double cxx_compute_h2_opacity(const ChemTables& T, double temp, double N_H2_eff);
+KOKKOS_INLINE_FUNCTION double cxx_compute_h2_heating_fraction(const ChemTables& tab, double T, double n, double xh2);
 
 // WSS CIE metal-line cooling (wss_z_collis.F get_coolrates_wssCIE)
-double cxx_wss_cie_rate(const ChemTables& T, double temp, const double Zm[12]);
+KOKKOS_INLINE_FUNCTION double cxx_wss_cie_rate(const ChemTables& T, double temp, const double Zm[12]);
 
 // ---- calc_photo.F (chem_calc_photo.cc) -----------------------------------
-double cxx_chi(const ChemTables& T, double AV, int isrf_option);
-double cxx_calc_HD_shielding_factor(double temp, double abh2, double abhd,
+KOKKOS_INLINE_FUNCTION double cxx_chi(const ChemTables& T, double AV, int isrf_option);
+KOKKOS_INLINE_FUNCTION double cxx_calc_HD_shielding_factor(double temp, double abh2, double abhd,
                                     double NH, ChemCell& c);
 // Fills c.phrates / c.G_dust / c.chi_isrf / c.fshield_CO (once per
 // cell call).  yn and dl come from c.
-void cxx_calc_photo(double temp, double abh2, double abhd, double abco,
+KOKKOS_INLINE_FUNCTION void cxx_calc_photo(double temp, double abh2, double abhd, double abco,
                     ChemCell& c);
 
 // ---- calc_temp.F / compute_gamma.F (chem_calc_temp.cc) -------------------
-void cxx_lookup_temp_gamma(double abh2, double abhe, double ekn, double* temp, double* gamma,
+KOKKOS_INLINE_FUNCTION void cxx_lookup_temp_gamma(double abh2, double abhe, double ekn, double* temp, double* gamma,
                            const ChemTables& T);
-double cxx_calc_spec(const ChemTables& T, double temp);
-double cxx_calc_gamma_temp(const ChemTables& T, double abh2, double temp,
+KOKKOS_INLINE_FUNCTION double cxx_calc_spec(const ChemTables& T, double temp);
+KOKKOS_INLINE_FUNCTION double cxx_calc_gamma_temp(const ChemTables& T, double abh2, double temp,
                            double abhe);
-double cxx_compute_gamma(const ChemTables& T, double abh2, double ekn);
+KOKKOS_INLINE_FUNCTION double cxx_compute_gamma(const ChemTables& T, double abh2, double ekn);
+
+// memory for the tables that the host and the device read (GIZMO: Kokkos shared space, chem_gizmo_backend.cc;
+// the standalone drivers give plain host memory)
+void* chem_table_alloc(size_t bytes);
+void  chem_table_free(void* p);
 
 // ---- table construction (chem_tables_build.cc) ---------------------------
 // Builds every table above in C++ (coolinmo + cheminmo + photoinit +
@@ -488,8 +535,8 @@ void chem_cxx_cell_defaults(ChemCell& c, const ChemTables& T, int net);
 #define CHEM_RHS_OK 0
 #define CHEM_RHS_RECOVERABLE 1
 #define CHEM_RHS_FATAL (-1)   /* Fortran ABORT: c.fatal_code holds the code */
-int chem_rhs_net5 (double t, const double* y, double* ydot, ChemCell& c);
-int chem_rhs_net17(double t, const double* y, double* ydot, ChemCell& c);
+KOKKOS_INLINE_FUNCTION int chem_rhs_net5 (double t, const double* y, double* ydot, ChemCell& c);
+KOKKOS_INLINE_FUNCTION int chem_rhs_net17(double t, const double* y, double* ydot, ChemCell& c);
 int chem_rhs_net15(double t, const double* y, double* ydot, ChemCell& c);
 int chem_rhs_net16(double t, const double* y, double* ydot, ChemCell& c);
 int chem_rhs_net3 (double t, const double* y, double* ydot, ChemCell& c);
@@ -510,7 +557,7 @@ void chem_bind_tables(ChemTables& T);
 void chem_bind_cell(ChemCell& c, const ChemTables& T, int net);
 
 // driver entry point (cvode_driver.cc) -- signature mirrors EVOLVE_ABUNDANCES
-int cxx_evolve_abundances(double time, double dl, double yn, double divv,
+KOKKOS_INLINE_FUNCTION int cxx_evolve_abundances(double time, double dl, double yn, double divv,
                           double* energy, double* non_eq_abundances, ChemCell& c);
 
 #endif

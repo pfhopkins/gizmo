@@ -13,7 +13,13 @@
 //  - NaN ydot: recoverable return (the Fortran has no validate_output here).
 //  - default-REAL literals (PI, 1.4) are float32, as compiled.
 
+#include "../../../GIZMO_config.h"
+#if CHEMISTRYNETWORK == 15 /* only the compiled network's right-hand side */
 #include "chem_types.h"
+#include "chem_calc_temp_functions.h"
+#include "chem_cool_util_functions.h"
+#include "chem_calc_photo_functions.h"
+#include "chem_cool_func_functions.h"
 #include "chem_rhs_common.h"
 #include <cstdio>
 
@@ -31,7 +37,7 @@ int chem_rhs_net15(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     // --- validate_input on a local copy ---
     double y[10];
     for (int i = 0; i < nspec; i++) { y[i] = y_in[i]; ydot[i] = 0.0; }
-    int flagged = chem_validate_input_full(y, nspec, itmp, ih2, c.id_current);
+    int flagged = chem_validate_input_full(y, nspec, itmp, ih2, c);
     if (flagged < 0) return CHEM_RHS_RECOVERABLE;
 
     // --- tracked species (.F:85-93) ---
@@ -249,7 +255,7 @@ int chem_rhs_net15(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
 
     double f_ex;
     if (RH2 > 0.0) {
-        f_ex = cxx_compute_h2_heating_fraction(temp, yn, abh2);
+        f_ex = cxx_compute_h2_heating_fraction(*c.tab, temp, yn, abh2);
         f_ex = f_ex * c.h2_form_ex;
     } else {
         f_ex = 0.0;
@@ -300,3 +306,5 @@ int chem_rhs_net15(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     }
     return flagged ? CHEM_RHS_RECOVERABLE : CHEM_RHS_OK;
 }
+
+#endif

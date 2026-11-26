@@ -233,16 +233,26 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
    KOKKOS_FUNCTION marks them __device__ __host__ so nvcc recognizes them as device-callable
    when they appear in call expressions within other KOKKOS_FUNCTION bodies in this TU.
    nvcc may issue advisory warning #20040 (consistent redeclaration) but this is harmless. */
-/* CHIMES, Grackle and SGChem solve the cooling in host-only external libraries. Their builds cool on the host loop alone, and the
+#ifdef SGCHEM
+#include "sgchem/sgchem_functions.h"
+/* the chemistry's read-only start-up state, as the device reads it (set once by sgchem_init through sgchem_set_device_data) */
+#if defined(GIZMO_GPU_COMPILER)
+__managed__ const struct SGChemDeviceData *SGChemDev = NULL;
+#else
+static const struct SGChemDeviceData *SGChemDev = NULL;
+#endif
+void sgchem_set_device_data(const struct SGChemDeviceData *sg) {SGChemDev = sg;}
+#endif
+/* CHIMES and Grackle solve the cooling in host-only external libraries. Their builds cool on the host loop alone, and the
    entry points that reach the library are compiled for the host only; every other build keeps them device-callable. */
-#if defined(CHIMES) || defined(COOL_GRACKLE) || defined(SGCHEM)
+#if defined(CHIMES) || defined(COOL_GRACKLE)
 #define COOLING_SOLVE_IN_HOST_LIBRARY
 #define COOLING_SOLVE_FUNCTION
 #else
 #define COOLING_SOLVE_FUNCTION KOKKOS_FUNCTION
 #endif
-COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell);
-COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
+COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingSlotReport *rep);
+COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingSlotReport *rep);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -371,6 +381,32 @@ static inline void finish_cooling_host_deferred_dust_updates(int i, double dtime
    place, the kernels work on P and CellP directly through a list of the active cells (kernel slot -> cell; the per-slot timestep
    array is indexed by slot); otherwise each batch is gathered into compact copies indexed 0..batch-1 and scattered back. Below that
    count the host cools the cells in place. */
+#ifdef SGCHEM
+static long sgchem_cum_retries = 0, sgchem_cum_tnochem = 0, sgchem_cum_bisections = 0; /* this rank, since start-up */
+#endif
+/* the host side of the cooling reports of n slots, in slot order: energy-trace and ledger bookings, solver counts, failures */
+static void cooling_fold_reports(const struct CoolingSlotReport *r, int n)
+{
+    for(int j = 0; j < n; j++)
+    {
+        if(r[j].overflow) {printf("cooling: more bookings than report slots for cell ID=%llu\n", r[j].id); endrun(78003);}
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+        for(int k = 0; k < r[j].n_estep; k++) {ESTEP_BOOK(r[j].estep_ch[k], r[j].estep_val[k]);}
+#endif
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
+        for(int k = 0; k < r[j].n_ledger; k++) {ledger_add(r[j].ledger_row[k], r[j].ledger_val[k]);}
+#endif
+#ifdef SGCHEM
+        sgchem_cum_retries += r[j].failure_retries; sgchem_cum_tnochem += r[j].tnochem_finishes; sgchem_cum_bisections += r[j].dust_bisections;
+        if(r[j].cr_capped) {static long n_capped = 0; if(n_capped++ == 0) {printf("SGCHEM: CR ionisation heating %g exceeds e_CR %g (ID %llu); capped at e_CR (first of possibly more)\n", r[j].cr_capped_de, r[j].cr_capped_ecr, r[j].id);}}
+#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_RESOLVEDISM_TREECOL_PIXELS)
+        if(r[j].check_dgr_ran) {SINGLE_STAR_CHECK("dgr_consistent", !r[j].check_dgr_fail, "ID=%llu T=%g Temp_stored=%g", r[j].id, r[j].check_dgr_T, r[j].check_dgr_Tstored); SINGLE_STAR_CHECK_RAN("dgr_consistent", 1);}
+#endif
+        if(r[j].rc) {printf("SGCHEM FATAL: code %d on task %d (cell ID=%llu)\n", r[j].rc, ThisTask, r[j].id); fflush(stdout); endrun(78100 + r[j].rc);}
+#endif
+    }
+}
+
 void cooling_parent_routine(void)
 {
     PRINT_STATUS("Cooling and Chemistry update");
@@ -437,13 +473,15 @@ void cooling_parent_routine(void)
        against 3080 for the structs, a third buffer plus a third copy would cost more
        than the shared-memory read it saves. */
     double *compact_dtime = (double *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(double), NULL);
-    if(!buffers_ready || !compact_dtime) {
+    struct CoolingSlotReport *reports = (struct CoolingSlotReport *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(struct CoolingSlotReport), NULL);   /* batch_cap x 248 B */
+    if(!buffers_ready || !compact_dtime || !reports) {
         /* No batch buffers means this rank cools nothing this step. The count is
          * zeroed rather than returning, so the loop below runs zero batches and
          * any collective past it is still reached by every rank. */
         char msg[256];
-        const size_t wanted = in_place ? ((size_t) N_active * sizeof(int) + (size_t) batch_cap * sizeof(double))
-                                       : ((size_t) batch_cap * (2 * (sizeof(struct particle_data) + sizeof(struct gas_cell_data)) + sizeof(int) + sizeof(double)));   /* host + device copies, index, timestep */
+        const size_t wanted = (in_place ? ((size_t) N_active * sizeof(int) + (size_t) batch_cap * sizeof(double))
+                                        : ((size_t) batch_cap * (2 * (sizeof(struct particle_data) + sizeof(struct gas_cell_data)) + sizeof(int) + sizeof(double))))   /* host + device copies, index, timestep */
+                              + (size_t) batch_cap * sizeof(struct CoolingSlotReport);   /* the reports */
         snprintf(msg, sizeof(msg),
                  "cooling: could not allocate the buffers for a batch of %d cells (%.1f MB); "
                  "no cooling is applied on this rank",
@@ -481,9 +519,12 @@ void cooling_parent_routine(void)
         }
 
         /* Dispatch batch to GPU */
+        memset(reports, 0, (size_t) count * sizeof(struct CoolingSlotReport));
+        struct CoolingSlotReport *krep = reports;
         gizmo_gpu_kernel_launch("cooling_loop", count, KOKKOS_LAMBDA(int j) {
-            do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
+            do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc, krep + j);
         }, batch_start);
+        cooling_fold_reports(reports, count);
 
 
         /* Post-cooling tail device kernel. Three blocks, each independently
@@ -556,6 +597,7 @@ void cooling_parent_routine(void)
     if(!in_place) {particle_staging_release(&batch);}
     if(cool_map) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(cool_map);}
     if(compact_dtime) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_dtime);}
+    if(reports) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(reports);}
 
   } else
 #endif
@@ -571,20 +613,24 @@ void cooling_parent_routine(void)
 #ifdef OUTPUT_ENERGY_STEP_TRACE
     double estep_saved[EBK_N]; memcpy(estep_saved, EstepBooked, sizeof(estep_saved)); /* the serial reference pass is undone: so are its bookings */
 #endif
-    for(int j = 0; j < N_active; j++) {do_the_cooling_for_particle(cool_indices[j], P, CellP);}
+    {std::vector<struct CoolingSlotReport> xrep(N_active); memset(xrep.data(), 0, (size_t) N_active * sizeof(struct CoolingSlotReport)); /* not folded: this pass is undone */
+     for(int j = 0; j < N_active; j++) {do_the_cooling_for_particle(cool_indices[j], P, CellP, &xrep[j]);}}
 #ifdef OUTPUT_ENERGY_STEP_TRACE
     memcpy(EstepBooked, estep_saved, sizeof(estep_saved));
 #endif
     for(int j = 0; j < N_active; j++) {int i = cool_indices[j]; xref_P[j] = P[i]; xref_C[j] = CellP[i]; P[i] = xin_P[j]; CellP[i] = xin_C[j];}
 #endif
+    std::vector<struct CoolingSlotReport> host_reports(N_active);   /* N_active x 248 B */
+    memset(host_reports.data(), 0, (size_t) N_active * sizeof(struct CoolingSlotReport));
 #ifdef _OPENMP
     const int cool_chunk = gizmo_omp_particle_chunk((long long) N_active);
 #pragma omp parallel for schedule(dynamic, cool_chunk)
 #endif
     for(int j = 0; j < N_active; j++)
     {
-        do_the_cooling_for_particle(cool_indices[j], P, CellP);
+        do_the_cooling_for_particle(cool_indices[j], P, CellP, &host_reports[j]);
     }
+    cooling_fold_reports(host_reports.data(), N_active);
 #ifdef TEST_COOLING_ADDS_1PCT_HEAT_AFTER_CHEMISTRY /* test only: unbooked heat the energy trace must report */
     for(int j = 0; j < N_active; j++) {CellP[cool_indices[j]].InternalEnergy *= 1.01; CellP[cool_indices[j]].InternalEnergyPred *= 1.01;}
 #endif
@@ -619,9 +665,7 @@ void cooling_parent_routine(void)
   } /* end CPU/GPU path selection */
 #ifdef SGCHEM
     { /* on this rank (no collective): D-59 solver failures retried / finished via TNOCHEM, D-61 dust-temperature bisections */
-        void chem_cxx_failure_counts(long *retried, long *tnochem_finished, long *dust_bisections);
-        static long last_r = 0, last_f = 0, last_d = 0; long r = 0, f = 0, d = 0;
-        chem_cxx_failure_counts(&r, &f, &d);
+        static long last_r = 0, last_f = 0, last_d = 0; long r = sgchem_cum_retries, f = sgchem_cum_tnochem, d = sgchem_cum_bisections;
         if(r != last_r || f != last_f || d != last_d) {
             printf("SGCHEM: task %d: %ld solver failures retried, %ld finished via TNOCHEM, %ld dust temperatures by bisection this step (cumulative %ld, %ld, %ld)\n",
                 ThisTask, r - last_r, f - last_f, d - last_d, r, f, d);
@@ -655,7 +699,7 @@ void cooling_parent_routine(void)
 
 /* subroutine which actually sends the particle data to the cooling routine and updates the entropies */
 COOLING_SOLVE_FUNCTION
-void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
+void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingSlotReport *rep)
 {
 #ifdef HYDRO_MULTIFLUID_DM
     /* Dark-fluid early return: adiabatic by default. Under HYDRO_MULTIFLUID_DM_COOLING
@@ -679,8 +723,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
     if((dtime>0)&&(cell[i].Mass>0)&&(pp[i].Type==0))  // upon start-up, need to protect against dt==0 //
     {
         double uold = DMAX(All.MinEgySpec, cell[i].InternalEnergy); int k; k=0; ne_in=0; ne_out=0;
-#ifdef SGCHEM /* host code here; without SGChem this function is device code and the cooling stage is not exact */
-        ESTEP_BOOK(EBK_COOL_FLOOR, (uold - cell[i].InternalEnergy) * pp[i].Mass); /* input floor */
+#ifdef SGCHEM
+        rep->id = (unsigned long long) pp[i].ID;
+        sgchem_report_estep(rep, EBK_COOL_FLOOR, (uold - cell[i].InternalEnergy) * pp[i].Mass); /* input floor */
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
 #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
@@ -742,7 +787,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #if !defined(CHIMES)
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
-        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell);
+        unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell, rep);
 #if !defined(CHIMES)
         cell[i].Ne = ne_out; /* update the free electron variable */
 #endif
@@ -776,7 +821,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #endif
         CR_cooling_and_losses(i, cell[i].Ne, cell[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS, dtime*UNIT_TIME_IN_CGS , pp, cell);
 #if defined(SGCHEM) && defined(OUTPUT_MASS_METAL_ENERGY_LEDGER)
-         for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {e1 += cell[i].CosmicRayEnergy[kb];} ledger_add(LEDGER_E_CR_LOSSES, e0 - e1);}
+         for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {e1 += cell[i].CosmicRayEnergy[kb];} sgchem_report_ledger(rep, LEDGER_E_CR_LOSSES, e0 - e1);}
 #endif
 #endif
         
@@ -943,8 +988,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
  * Arguments are passed in code units, density is proper density.
  */
 COOLING_SOLVE_FUNCTION
-double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
+double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, struct CoolingSlotReport *rep)
 {
+    (void)rep;
     double u, du; u=0; du=0;
     if(rho <= 0 || dt == 0) {return DMAX(u,All.MinEgySpec);}
 
@@ -978,8 +1024,10 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #endif
 
 #ifdef SGCHEM
-    if(cell != CellP || pp != P) {endrun(78002);} /* SGChem reads the global P/CellP; its builds cool them in place on the host loop */
-    return sgchem_docooling(target, u_old, dt, ne_eval);
+    {
+        double uvb[6] = {CoolTables.gJH0, CoolTables.gJHe0, CoolTables.gJHep, CoolTables.epsH0, CoolTables.epsHe0, CoolTables.epsHep}; /* UV background of the current redshift (TREECOOL) */
+        return sgchem_docooling(SGChemDev, uvb, pp, cell, target, u_old, dt, ne_eval, rep);
+    }
 #endif
 #ifdef CHIMES
     chimes_update_gas_vars(target, pp, cell);

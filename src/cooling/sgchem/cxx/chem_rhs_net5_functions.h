@@ -21,12 +21,18 @@
 //  - RT_INFRARED is OFF in the one-zone/production-subgrid config: the
 //    calc_dust_temp call uses nocalc=0.
 
+#ifndef CHEM_RHS_NET5_FUNCTIONS_H
+#define CHEM_RHS_NET5_FUNCTIONS_H
 #include "../../../GIZMO_config.h"
 #include "chem_types.h"
 #include "chem_rhs_common.h"
+#include "chem_calc_temp_functions.h"
+#include "chem_cool_util_functions.h"
+#include "chem_calc_photo_functions.h"
+#include "chem_cool_func_functions.h"
 #include <cstdio>
 
-int chem_rhs_net5(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
+KOKKOS_INLINE_FUNCTION int chem_rhs_net5(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
 {
     const ChemTables& T = *c.tab;
     const int nspec = 4;
@@ -38,7 +44,7 @@ int chem_rhs_net5(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     // --- validate_input on a local copy ---
     double y[4];
     for (int i = 0; i < nspec; i++) { y[i] = y_in[i]; ydot[i] = 0.0; }
-    if (chem_validate_input(y, nspec, itmp, ih2, c.id_current))
+    if (chem_validate_input(y, nspec, itmp, ih2, c))
         return CHEM_RHS_RECOVERABLE;
 
     // --- tracked species (floors as in .F:92-97) ---
@@ -177,7 +183,7 @@ int chem_rhs_net5(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     rates_chem[2] = -2.0 * CHEM_EV * abh2 * yn * ykdis * 6.94 * fpheat;
 
     double f_ex = (RH2 > 0.0)
-        ? cxx_compute_h2_heating_fraction(temp, yn, abh2) * c.h2_form_ex : 0.0;
+        ? cxx_compute_h2_heating_fraction(*c.tab, temp, yn, abh2) * c.h2_form_ex : 0.0;
     double f_tot = c.h2_form_kin + f_ex;
     rates_chem[3] = -4.48 * CHEM_EV * f_tot * RH2;
 
@@ -231,7 +237,7 @@ int chem_rhs_net5(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     // --- validate_output: NaN ydot (.F:502; unified recoverable) ---
     for (int i = 0; i < nspec; i++) {
         if (ydot[i] != ydot[i]) {
-            std::fprintf(stderr,
+            printf(
                 "chem_rhs_net5: NaN ydot[%d] (ID %ld, T=%g yn=%g)\n",
                 i, c.id_current, temp, yn);
             for (int j = 0; j < nspec; j++) ydot[j] = 0.0;
@@ -240,3 +246,5 @@ int chem_rhs_net5(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     }
     return CHEM_RHS_OK;
 }
+
+#endif /* CHEM_RHS_NET5_FUNCTIONS_H */

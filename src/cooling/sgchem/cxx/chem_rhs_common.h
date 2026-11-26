@@ -18,21 +18,16 @@
 #include "chem_types.h"
 #include <cstdio>
 
-// NaN states seen by validate_input on this thread; the driver reports them once per solve
-extern thread_local long chem_nan_states;
-// evaluations validate_input rejected for an excess abundance (> 1 + EPS_MAX, H2 > 0.5 + EPS_MAX) on this thread,
-// in total and per species
-extern thread_local long chem_excess_states;
-extern thread_local long chem_excess_species[CHEM_NSPEC_MAX];
+// counted in c.st: NaN states seen by validate_input (the driver reports them once per solve), evaluations rejected
+// for an excess abundance (> 1 + EPS_MAX, H2 > 0.5 + EPS_MAX) in total and per species
 
 // returns 0 ok, 1 flagged (reject evaluation)
-inline int chem_validate_input(double* y, int nspec, int itmp0 /*0-based energy slot*/,
-                               int ih2_0 /*0-based H2 slot*/, long id_current)
+KOKKOS_INLINE_FUNCTION int chem_validate_input(double* y, int nspec, int itmp0 /*0-based energy slot*/,
+                               int ih2_0 /*0-based H2 slot*/, ChemCell& c)
 {
     for (int i = 0; i < nspec; i++) {
         if (y[i] != y[i]) {
-            (void)id_current;
-            chem_nan_states++;
+            c.st.nan_states++;
             return 1;
         }
         if (y[i] < 0.0) y[i] = 0.0;
@@ -40,13 +35,13 @@ inline int chem_validate_input(double* y, int nspec, int itmp0 /*0-based energy 
             if (y[i] > 1.0) {
                 int flag = (y[i] > 1.0 + CHEM_EPS_MAX);
                 y[i] = 1.0;
-                if (flag) { chem_excess_states++; chem_excess_species[i]++; return 1; }
+                if (flag) { c.st.excess_states++; c.st.excess_species[i]++; return 1; }
             }
         } else if (i == ih2_0) {
             if (y[i] > 0.5) {
                 int flag = (y[i] > 0.5 + CHEM_EPS_MAX);
                 y[i] = 0.5;
-                if (flag) { chem_excess_states++; chem_excess_species[i]++; return 1; }
+                if (flag) { c.st.excess_states++; c.st.excess_species[i]++; return 1; }
             }
         }
     }
@@ -55,14 +50,13 @@ inline int chem_validate_input(double* y, int nspec, int itmp0 /*0-based energy 
 
 // full validate_input sweep: clips every species like the Fortran, which keeps
 // going after an excess flag.  Returns 0 ok, 1 excess flagged, -1 NaN.
-inline int chem_validate_input_full(double* y, int nspec, int itmp0, int ih2_0,
-                                    long id_current)
+KOKKOS_INLINE_FUNCTION int chem_validate_input_full(double* y, int nspec, int itmp0, int ih2_0,
+                                    ChemCell& c)
 {
     int flag = 0;
     for (int i = 0; i < nspec; i++) {
         if (y[i] != y[i]) {
-            (void)id_current;
-            chem_nan_states++;
+            c.st.nan_states++;
             return -1;
         }
         if (y[i] < 0.0) y[i] = 0.0;
@@ -83,7 +77,7 @@ inline int chem_validate_input_full(double* y, int nspec, int itmp0, int ih2_0,
 
 // grain-surface H+ recombination rate (identical blocks in rate_eq_simple.F:232-253
 // and rate_eq_ulli.F:575-594)
-inline double chem_h_gr(double temp, double yn, double abe, double G_dust,
+KOKKOS_INLINE_FUNCTION double chem_h_gr(double temp, double yn, double abe, double G_dust,
                         double dust_to_gas_ratio, double ch34, double ch35)
 {
     double phi = (abe == 0.0) ? 1e20 : G_dust * std::sqrt(temp) / (yn * abe);
@@ -99,7 +93,7 @@ inline double chem_h_gr(double temp, double yn, double abe, double G_dust,
 }
 
 // as chem_h_gr with phi floored at 100, where the fits are valid (nets 5, 15)
-inline double chem_h_gr_phi100(double temp, double yn, double abe, double G_dust,
+KOKKOS_INLINE_FUNCTION double chem_h_gr_phi100(double temp, double yn, double abe, double G_dust,
                                double dust_to_gas_ratio, double ch34, double ch35)
 {
     double phi = (abe == 0.0) ? 1e20 : G_dust * std::sqrt(temp) / (yn * abe);

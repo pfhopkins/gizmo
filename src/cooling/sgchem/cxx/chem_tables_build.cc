@@ -32,6 +32,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <new>
 
 // from chem_spline.cc (spline.F)
 void chem_spline_eval(int nval, const double* positions, const double* values,
@@ -58,33 +59,45 @@ static const int chem_rate_registry16_n =
 #endif
 
 // ---------------------------------------------------------------------------
-// owned storage
+// owned storage: in memory the device reads too (chem_table_alloc, chem_types.h)
 // ---------------------------------------------------------------------------
+template <class T> struct ChemTableAlloc {
+    typedef T value_type;
+    ChemTableAlloc() = default;
+    template <class U> ChemTableAlloc(const ChemTableAlloc<U>&) {}
+    T* allocate(size_t n) { T* p = (T*)chem_table_alloc(n * sizeof(T)); if (!p) throw std::bad_alloc(); return p; }
+    void deallocate(T* p, size_t) { chem_table_free(p); }
+    template <class U> bool operator==(const ChemTableAlloc<U>&) const { return true; }
+    template <class U> bool operator!=(const ChemTableAlloc<U>&) const { return false; }
+};
+typedef std::vector<double, ChemTableAlloc<double> > tvec;
+
 struct ChemTableStore {
-    std::vector<double> temptab, cltab, dtcltab, chtab, dtchtab;
-    std::vector<double> crtab, crphot, phtab, cst;
-    std::vector<double> co_temptab, co_colntab, co_L0, dTco_L0;
-    std::vector<double> co_lte, co_n05, co_alp, dTco_lte, dTco_n05, dTco_alp;
-    std::vector<double> co_vib_temptab, co_vib_colntab, co_vib_LTE, dTco_vib_LTE;
-    std::vector<double> h2o_temptab, h2o_colntab;
-    std::vector<double> h2o_L0_o, dTh2o_L0_o, h2o_L0_p, dTh2o_L0_p;
-    std::vector<double> h2o_LTE_o, h2o_n05_o, h2o_alp_o;
-    std::vector<double> h2o_LTE_p, h2o_n05_p, h2o_alp_p;
-    std::vector<double> dTh2o_LTE_o, dTh2o_n05_o, dTh2o_alp_o;
-    std::vector<double> dTh2o_LTE_p, dTh2o_n05_p, dTh2o_alp_p;
-    std::vector<double> h2o_vib_temptab, h2o_vib_colntab;
-    std::vector<double> h2o_vib_LTE, dTh2o_vib_LTE;
-    std::vector<double> h2_opac_temp, h2_opac_column, h2_opac;
-    std::vector<double> wss[9];
-    std::vector<double> HeI, HeII;
-    std::vector<double> CO_ss, CO_H2;
-    std::vector<double> chi_mathis, chi_black;
-    std::vector<double> temp_table, gamma_table, eh2_table;
-    std::vector<double> hng;
+    tvec temptab, cltab, dtcltab, chtab, dtchtab;
+    tvec crtab, crphot, phtab, cst;
+    tvec co_temptab, co_colntab, co_L0, dTco_L0;
+    tvec co_lte, co_n05, co_alp, dTco_lte, dTco_n05, dTco_alp;
+    tvec co_vib_temptab, co_vib_colntab, co_vib_LTE, dTco_vib_LTE;
+    tvec h2o_temptab, h2o_colntab;
+    tvec h2o_L0_o, dTh2o_L0_o, h2o_L0_p, dTh2o_L0_p;
+    tvec h2o_LTE_o, h2o_n05_o, h2o_alp_o;
+    tvec h2o_LTE_p, h2o_n05_p, h2o_alp_p;
+    tvec dTh2o_LTE_o, dTh2o_n05_o, dTh2o_alp_o;
+    tvec dTh2o_LTE_p, dTh2o_n05_p, dTh2o_alp_p;
+    tvec h2o_vib_temptab, h2o_vib_colntab;
+    tvec h2o_vib_LTE, dTh2o_vib_LTE;
+    tvec h2_opac_temp, h2_opac_column, h2_opac;
+    tvec wss[9];
+    tvec HeI, HeII;
+    tvec CO_ss, CO_H2;
+    tvec chi_mathis, chi_black;
+    tvec temp_table, gamma_table, eh2_table;
+    tvec hng;
+    tvec h2_rv_heat, vis_co_columns, vis_h2_columns, vis_co_factors;
 };
 
 // Fortran a(i,j) with i fast, leading dimension ld -> writable reference
-static inline double& F2(std::vector<double>& v, int ld, int i1, int j1)
+static inline double& F2(tvec& v, int ld, int i1, int j1)
 { return v[(size_t)(j1 - 1) * ld + (i1 - 1)]; }
 
 // ---------------------------------------------------------------------------
@@ -96,7 +109,7 @@ static void build_2d_table(int nT_raw, const double* T_raw,
                            const double* data_raw,   // [nN_raw*nT_raw], T fast
                            int nT, const double* Ttab,
                            int nN, const double* Ntab,
-                           std::vector<double>& out)   // [nT*nN], N fast
+                           tvec& out)   // [nT*nN], N fast
 {
     std::vector<double> smalltab((size_t)nN_raw * nT);   // (i_Nraw, j_T)
     std::vector<double> raw(nT_raw), fit(nT);
@@ -115,8 +128,8 @@ static void build_2d_table(int nT_raw, const double* T_raw,
 }
 
 // forward difference in T, last row copied (coolinmo.F:1235-1249 pattern)
-static void tderiv_2d(const std::vector<double>& v, int nT, int nN,
-                      std::vector<double>& d)
+static void tderiv_2d(const tvec& v, int nT, int nN,
+                      tvec& d)
 {
     d.assign((size_t)nT * nN, 0.0);
     for (int j = 1; j <= nT - 1; j++)
@@ -127,7 +140,7 @@ static void tderiv_2d(const std::vector<double>& v, int nT, int nN,
         d[(size_t)(nT-1)*nN + (i-1)] = d[(size_t)(nT-2)*nN + (i-1)];
 }
 
-static void tderiv_1d(const std::vector<double>& v, int nT, std::vector<double>& d)
+static void tderiv_1d(const tvec& v, int nT, tvec& d)
 {
     d.assign(nT, 0.0);
     for (int j = 0; j < nT - 1; j++) d[j] = v[j+1] - v[j];
@@ -228,7 +241,7 @@ static int read_temp_gamma(const std::string& dir, ChemTableStore& S)
 // ---------------------------------------------------------------------------
 // photoinit_ism.F (phtab, f_rsc)
 // ---------------------------------------------------------------------------
-static void build_phtab(std::vector<double>& p)
+static void build_phtab(tvec& p)
 {
     p.assign(CHEM_NPHTAB, 0.0);
     p[0]  = 3.3e-11;    // H2 photodissociation (DB96 table 2, 3:1 o:p)
@@ -608,6 +621,10 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
     S->chi_mathis.assign(dat_chi_tab_mathis, dat_chi_tab_mathis + CHEM_NCHI);
     S->chi_black .assign(dat_chi_tab_black,  dat_chi_tab_black  + CHEM_NCHI);
     S->hng.assign(dat_hng, dat_hng + CHEM_NHNG);
+    S->h2_rv_heat.assign(dat_h2_rv_heat, dat_h2_rv_heat + sizeof(dat_h2_rv_heat) / sizeof(double));
+    S->vis_co_columns.assign(dat_vis_co_columns, dat_vis_co_columns + sizeof(dat_vis_co_columns) / sizeof(double));
+    S->vis_h2_columns.assign(dat_vis_h2_columns, dat_vis_h2_columns + sizeof(dat_vis_h2_columns) / sizeof(double));
+    S->vis_co_factors.assign(dat_vis_co_factors, dat_vis_co_factors + sizeof(dat_vis_co_factors) / sizeof(double));
 
     // ---- data files ----
     if (cfg.wss_cie && read_wss(dir, *S))    { delete S; return 1; }
@@ -669,6 +686,9 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
     T.gamma_table = S->gamma_table.data();
     T.eh2_table = S->eh2_table.data();
     T.hng = S->hng.data();
+    T.h2_rv_heat = S->h2_rv_heat.data();
+    T.vis_co_columns = S->vis_co_columns.data(); T.vis_h2_columns = S->vis_h2_columns.data();
+    T.vis_co_factors = S->vis_co_factors.data();
     return 0;
 }
 

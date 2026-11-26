@@ -17,8 +17,12 @@
 //  * integer powers use chem_fpowi (gfortran's association), real powers use
 //    pow(), matching gfortran's lowering.
 
+#ifndef CHEM_COOL_FUNC_FUNCTIONS_H
+#define CHEM_COOL_FUNC_FUNCTIONS_H
 #include "../../../GIZMO_config.h"
 #include "chem_types.h"
+#include "chem_cool_util_functions.h"
+#include "chem_calc_temp_functions.h"
 #include <cmath>
 #include <cstdio>
 
@@ -50,15 +54,15 @@
 // cool_func.F:131-136.  log_fp_h2o is spelled `-0.602060` (no D exponent) and
 // is therefore a default-REAL literal -- float32-rounded.  log_fo_h2o has a
 // `d0` and is a true double.  Kept distinct on purpose.
-static const double F_ORTHO_H2O = 0.75;
-static const double LOG_FO_H2O  = -0.1249387;
-static const double F_PARA_H2O  = 0.25;
-static const double LOG_FP_H2O  = -0.602060f;
+static constexpr double F_ORTHO_H2O = 0.75;
+static constexpr double LOG_FO_H2O  = -0.1249387;
+static constexpr double F_PARA_H2O  = 0.25;
+static constexpr double LOG_FP_H2O  = -0.602060f;
 
 // ===========================================================================
 // get_coolrates_wssCIE (wss_z_collis.F:66-168)
 // ===========================================================================
-double cxx_wss_cie_rate(const ChemTables& T, double temp, const double Zm[12])
+KOKKOS_INLINE_FUNCTION double cxx_wss_cie_rate(const ChemTables& T, double temp, const double Zm[12])
 {
     // wss_z_collis.F:91 spells `lT_range = 6.98185` with no D exponent, and
     // the nine solar reference abundances below are likewise default-REAL
@@ -98,7 +102,7 @@ double cxx_wss_cie_rate(const ChemTables& T, double temp, const double Zm[12])
 // ===========================================================================
 // cool_func (cool_func.F:10-1323)
 // ===========================================================================
-int cxx_cool_func(double temp, double yn, double dl, double divv, double G_dust,
+KOKKOS_INLINE_FUNCTION int cxx_cool_func(double temp, double yn, double dl, double divv, double G_dust,
                   const double abundances[16], double* ylam,
                   double rates[CHEM_NRATES], int iflag_cmb, ChemCell& c)
 {
@@ -108,8 +112,8 @@ int cxx_cool_func(double temp, double yn, double dl, double divv, double G_dust,
     // Verify that the temperature is valid.  NB the Fortran RETURNS here
     // WITHOUT touching ylam or rates -- they keep their previous values.
     if (temp < 0.0) {
-        std::printf("COOL_FUNC: initial temperature is unphysical,\n");
-        std::printf(" temp = %12.5e\n", temp);
+        printf("COOL_FUNC: initial temperature is unphysical,\n");
+        printf(" temp = %12.5e\n", temp);
         return 0;
     }
 
@@ -122,7 +126,7 @@ int cxx_cool_func(double temp, double yn, double dl, double divv, double G_dust,
     } else {
         itemp = (int)(std::log10(temp) / T.dtlog) + 1;
         if (itemp <= 0 || itemp > CHEM_NMD) {
-            std::printf("Fatal error in cool_func %d %g\n", itemp, temp);
+            printf("Fatal error in cool_func %d %g\n", itemp, temp);
             c.cool_func_failed = 1;
             return 1;                       // ABORT(0)
         }
@@ -171,8 +175,8 @@ int cxx_cool_func(double temp, double yn, double dl, double divv, double G_dust,
 #endif
 
     if (abh2 > (0.5 + CHEM_COOL_EPS) || abh2 < 0.0) {
-        std::printf("COOL_FUNC: initial  H2 fraction is unphysical,\n");
-        std::printf(" fraction = %12.5e\n", abh2);
+        printf("COOL_FUNC: initial  H2 fraction is unphysical,\n");
+        printf(" fraction = %12.5e\n", abh2);
         c.cool_func_failed = 1;
         return 2;                           // ABORT(2)
     }
@@ -660,3 +664,5 @@ int cxx_cool_func(double temp, double yn, double dl, double divv, double G_dust,
     *ylam = s;
     return 0;
 }
+
+#endif /* CHEM_COOL_FUNC_FUNCTIONS_H */

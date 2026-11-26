@@ -21,8 +21,10 @@
 #include "chem_types.h"
 #include "chem_net20.h"
 #include "chem_net18.h"
+#include "chem_driver_functions.h"
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 
 // ---------------------------------------------------------------------------
 // process-global, immutable-after-init table set
@@ -168,3 +170,51 @@ const double* chemcxx_pure_lambda(void) { return tl_cell.lambda; }
 const double* chemcxx_pure_lambda_chem(void) { return tl_cell.lambda_chem; }
 
 }  // extern "C"
+
+// value of "key=" in this cell's dump lines ("  cell <ID> ...: key=v"); 1 if found
+static int parse_key(const char* text, long id, const char* key, double* v)
+{
+    char tag[64];
+    std::snprintf(tag, sizeof(tag), "  cell %ld ", id);
+    const size_t kl = std::strlen(key);
+    for (const char* line = std::strstr(text, tag); line; line = std::strstr(line + 1, tag)) {
+        const char* eol = std::strchr(line, '\n');
+        for (const char* p = std::strstr(line, key); p && (!eol || p < eol); p = std::strstr(p + 1, key)) {
+            if ((p[-1] != ' ') || p[kl] != '=') continue;
+            char* end; v[0] = std::strtod(p + kl + 1, &end);
+            return end != p + kl + 1;
+        }
+    }
+    return 0;
+}
+
+// Rebuild a cell and its call from the chem_dump_cell lines of cell ID (the first "(ID <n>," in text); c.tab is
+// left to the caller. Returns 0 ok, else the number of fields missing.
+int chem_cell_parse(const char* text, ChemCell& c, ChemCellEntry& e)
+{
+    int bad = 0;
+    double v;
+    const char* p = std::strstr(text, "(ID ");
+    if (!p) return 1;
+    const long id = std::strtol(p + 4, nullptr, 10);
+    c.id_current = id;
+    char key[64];
+#define PARSE_S(f) { if (parse_key(text, id, #f, &v)) c.f = (decltype(c.f))v; else bad++; }
+#define PARSE_A(f, n) for (int i = 0; i < (n); i++) { std::snprintf(key, sizeof(key), #f "[%d]", i); if (parse_key(text, id, key, &v)) c.f[i] = v; else bad++; }
+    CHEM_CELL_SCALARS(PARSE_S)
+    CHEM_CELL_ARRAYS(PARSE_A)
+#undef PARSE_S
+#undef PARSE_A
+    const char* sk[] = {"dt", "t_start", "t_end", "tdust_entry", "attempt", "code", "tdust_now", "n20_xe_entry"};
+    double sc[8];
+    for (int i = 0; i < 8; i++) { if (parse_key(text, id, sk[i], &v)) sc[i] = v; else { sc[i] = 0; bad++; } }
+    e.time = sc[0]; e.t_start = sc[1]; e.t_end = sc[2]; e.tdust_entry = sc[3];
+    e.attempt = (int)sc[4]; e.code = (int)sc[5]; e.tdust_now = sc[6]; e.n20_xe_entry = sc[7];
+    c.n20_xe = e.n20_xe_entry;
+    for (int i = 0; i < c.nspec; i++) {
+        std::snprintf(key, sizeof(key), "y_entry[%d]", i); if (parse_key(text, id, key, &v)) e.y_entry[i] = v; else bad++;
+        std::snprintf(key, sizeof(key), "y_now[%d]", i);   if (parse_key(text, id, key, &v)) e.y_now[i] = v; else bad++;
+    }
+    c.tdust = e.tdust_entry;
+    return bad;
+}

@@ -3,6 +3,8 @@
 // chem_cool_net20.cc -- network 20 (TIGRESS-NCR): rates, equilibrium species, heating, cooling,
 // dust temperature and the per-cell radiation inputs.
 
+#include "../../../GIZMO_config.h"
+#if CHEMISTRYNETWORK == 20 /* only the compiled network */
 #include "chem_net20.h"
 #include "chem_net20_cie.h"
 #include <algorithm>
@@ -644,3 +646,5 @@ void n20_source_terms(const N20State& s, ChemCell& c, double* dxH2, double* dxHp
     for (int i = 0; i < C20_NRATES_CHEM; i++) sum += LC[i];
     *dedt = -sum;
 }
+
+#endif

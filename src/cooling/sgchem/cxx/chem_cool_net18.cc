@@ -4,6 +4,8 @@
 // Species per H; neutral stages from the element pools and n_e from the ion charges, so every element and the
 // charge are conserved by construction.
 
+#include "../../../GIZMO_config.h"
+#if CHEMISTRYNETWORK == 18 /* only the compiled network */
 #include "chem_net18.h"
 #include "chem_net18_tables.h"
 #include <cvode/cvode.h>
@@ -957,3 +959,5 @@ int n18_tables_load(const char* dir)
     if (bad) std::fprintf(stderr, "net 18: %s does not have the size these sources expect\n", p.c_str());
     return bad ? 1 : 0;
 }
+
+#endif

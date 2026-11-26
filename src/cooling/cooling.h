@@ -18,6 +18,23 @@
 /* Reader of the state the cooling solver saved on the cell -- no tables, no solve.
    One form, callable from anywhere. */
 struct PhysicsTablesView;
+
+/* What one cell's cooling call books on the host after the cooling kernel, folded in slot order (cooling.cc): energy-trace
+   channels, ledger rows, solver counts, a failure code. Device code cannot reach the host accumulators; the slot keeps the
+   booking exact and its order fixed. */
+#ifndef COOLING_REPORT_MAX_BOOKINGS
+#define COOLING_REPORT_MAX_BOOKINGS 6
+struct CoolingSlotReport {
+    int n_estep, n_ledger, overflow;                                     /* overflow: more bookings than slots (a bug) */
+    int estep_ch[COOLING_REPORT_MAX_BOOKINGS];   double estep_val[COOLING_REPORT_MAX_BOOKINGS];
+    int ledger_row[COOLING_REPORT_MAX_BOOKINGS]; double ledger_val[COOLING_REPORT_MAX_BOOKINGS];
+    unsigned long long id;                                               /* the cell */
+    int rc;                                                              /* SGChem solver failure code, 0 = none */
+    long failure_retries, tnochem_finishes, dust_bisections;             /* SGChem D-59 retries and TNOCHEM finishes, D-61 bisections */
+    int cr_capped; double cr_capped_de, cr_capped_ecr;                   /* CR ionisation heating capped at the CR energy */
+    int check_dgr_ran, check_dgr_fail; double check_dgr_T, check_dgr_Tstored;   /* TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS */
+};
+#endif
 /* defined inline in eos/eos_functions.h; declared here for host callers that do not include it */
 GIZMO_GPU_FUNCTION double ThermalProperties(double u, double rho, int target, double *mu_guess, double *ne_guess, double *nH0_guess, double *nHp_guess, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double return_uvb_shieldfac(int target, double gamma_12, double nHcgs, double logT, struct gas_cell_data *cell);

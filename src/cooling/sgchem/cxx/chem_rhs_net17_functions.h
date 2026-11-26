@@ -1,6 +1,6 @@
 /* C++ implementation: Ulrich Steinwandel (uli@mpa-garching.mpg.de).
    Based on the SGChem Fortran networks by Simon Glover (GNU GPL, as distributed in Arepo). */
-// chem_rhs_net17.cc -- C++ version of rate_eq_ulli.F, same structure
+// chem_rhs_net17_functions.h -- C++ version of rate_eq_ulli.F, same structure
 // (CHEMISTRYNETWORK=17) + comp_equilib.
 // Source: SGChem rate_eq_ulli.F
 // (includes metal electrons: abe += abundsi (line 172); NH is assigned
@@ -17,25 +17,32 @@
 //    diagnostic-only choice does not affect the ODE).
 //  - RT_INFRARED off: calc_dust_temp nocalc=0.
 
+#ifndef CHEM_RHS_NET17_FUNCTIONS_H
+#define CHEM_RHS_NET17_FUNCTIONS_H
+#include "../../../GIZMO_config.h"
 #include "chem_types.h"
+#include "chem_calc_temp_functions.h"
+#include "chem_cool_util_functions.h"
+#include "chem_calc_photo_functions.h"
+#include "chem_cool_func_functions.h"
 #include "chem_rhs_common.h"
 #include <cstdio>
 #include <algorithm>
 
 // comp_equilib (rate_eq_ulli.F:1063-1093).  Returns -1 sentinel on
 // creation-without-destruction or over-saturated equilibrium (callers clamp).
-static double comp_equilib(double num, double denom, double max_abundance, int id)
+KOKKOS_INLINE_FUNCTION double comp_equilib(double num, double denom, double max_abundance, int id, ChemCell& c)
 {
-    static thread_local int nwarn = 0;
+    long& nwarn = c.st.equilib_warnings;   // messages: at most 50 per cell call
     if (num == 0.0) return 0.0;
     if (denom == 0.0) {
-        if (nwarn < 50) { std::fprintf(stderr,
+        if (nwarn < 50) { printf(
             "comp_equilib: creation without destruction, species %d\n", id); nwarn++; }
         return -1.0;
     }
     double r = num / denom;
     if (r > max_abundance) {
-        if (nwarn < 50) { std::fprintf(stderr,
+        if (nwarn < 50) { printf(
             "comp_equilib: impossible abundance, species %d (%g/%g=%g)\n",
             id, num, denom, r); nwarn++; }
         return -1.0;
@@ -43,7 +50,7 @@ static double comp_equilib(double num, double denom, double max_abundance, int i
     return r;
 }
 
-int chem_rhs_net17(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
+KOKKOS_INLINE_FUNCTION int chem_rhs_net17(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
 {
     const ChemTables& T = *c.tab;
     const int nspec = 8;
@@ -58,7 +65,7 @@ int chem_rhs_net17(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     // --- validate_input on a local copy ---
     double y[8];
     for (int i = 0; i < nspec; i++) { y[i] = y_in[i]; ydot[i] = 0.0; }
-    if (chem_validate_input(y, nspec, itmp, ih2, c.id_current))
+    if (chem_validate_input(y, nspec, itmp, ih2, c))
         return CHEM_RHS_RECOVERABLE;
 
     // --- species unpack (.F:145-177) ---
@@ -89,7 +96,7 @@ int chem_rhs_net17(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     double energy = y[itmp];
     double yntot = (1.0 + c.abhe + abe - abh2) * yn;
     if (yntot <= 0.0 || yntot != yntot) {
-        std::fprintf(stderr, "chem_rhs_net17: bad yntot=%g (ID %ld)\n",
+        printf( "chem_rhs_net17: bad yntot=%g (ID %ld)\n",
                      yntot, c.id_current);
         return CHEM_RHS_RECOVERABLE;
     }
@@ -266,7 +273,7 @@ int chem_rhs_net17(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
         double denom = ch22 * abHI + ch26 * abe + ch27 * abHI + ch28 * abhp
                      + ch29 * abhp + (ph4 / yn) + ch8 * abhep
                      + ch31 * abheI + 2.0 * ch127 * abh2p;
-        abhm = comp_equilib(num, denom, 1.0, 1);
+        abhm = comp_equilib(num, denom, 1.0, 1, c);
         if (abhm < 0.0) abhm = 0.0;
         abe  = abe  - (abhm - abhm_old); if (abe  < 0.0) abe  = 0.0;
         abHI = abHI - (abhm - abhm_old); if (abHI < 0.0) abHI = 0.0;
@@ -282,7 +289,7 @@ int chem_rhs_net17(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
               + h2p_cdh * abM;
         // H2+ DR also on its own electrons: h2p_dr*x^2 + denom*x = num
         denom = 0.5 * (denom + std::sqrt(denom * denom + 4.0 * std::max(0.0, h2p_dr) * num));
-        abh2p = comp_equilib(num, denom, 0.5, 2);
+        abh2p = comp_equilib(num, denom, 0.5, 2, c);
         if (abh2p < 0.0) abh2p = 0.0;
         abe  = abe  + (abh2p - abh2p_old);        if (abe  < 0.0) abe  = 0.0;
         abHI = abHI - 2.0 * (abh2p - abh2p_old);  if (abHI < 0.0) abHI = 0.0;
@@ -290,7 +297,7 @@ int chem_rhs_net17(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
         // HeH+
         num   = ch155 * abheI * abhp + ch154 * abheI * abh2p;
         denom = ch156 * abHI + ch153 * abe;
-        abhehp = comp_equilib(num, denom, c.abhe, 3);
+        abhehp = comp_equilib(num, denom, c.abhe, 3, c);
         if (abhehp < 0.0) abhehp = 0.0;           // clamp
         abe   = abe   + (abhehp - abhehp_old); if (abe   < 0.0) abe   = 0.0;
         abHI  = abHI  - (abhehp - abhehp_old); if (abHI  < 0.0) abHI  = 0.0;
@@ -475,7 +482,7 @@ int chem_rhs_net17(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     rc[19] = -(ph42 * abHI + ph43 * abheI + ph44 * abhep) * yn;
     rc[20] = (0.75 * CHEM_EV + CHEM_KBOLTZ * temp) * ch21 * abHI * abe * ynsq;
     double f_ex = (RH2 > 0.0)
-        ? cxx_compute_h2_heating_fraction(temp, yn, abh2) * c.h2_form_ex : 0.0;
+        ? cxx_compute_h2_heating_fraction(*c.tab, temp, yn, abh2) * c.h2_form_ex : 0.0;
     rc[21] = -4.48 * CHEM_EV * (c.h2_form_kin + f_ex) * RH2;
 
     double ylam_chem = 0.0;
@@ -519,7 +526,7 @@ int chem_rhs_net17(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     // --- final NaN sweep (.F:1026-1044) ---
     for (int i = 0; i < nspec; i++) {
         if (ydot[i] != ydot[i]) {
-            std::fprintf(stderr,
+            printf(
                 "chem_rhs_net17: NaN ydot[%d] (ID %ld, T=%g yn=%g e=%g)\n",
                 i, c.id_current, temp, yn, energy);
             for (int j = 0; j < nspec; j++) ydot[j] = 0.0;
@@ -528,3 +535,5 @@ int chem_rhs_net17(double /*t*/, const double* y_in, double* ydot, ChemCell& c)
     }
     return CHEM_RHS_OK;
 }
+
+#endif /* CHEM_RHS_NET17_FUNCTIONS_H */

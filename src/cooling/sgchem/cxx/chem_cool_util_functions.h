@@ -21,19 +21,20 @@
 // Every integer index below is the Fortran 1-based index; the accessors
 // chem_f2()/[i-1] do the translation, so the code reads like the .F source.
 
+#ifndef CHEM_COOL_UTIL_FUNCTIONS_H
+#define CHEM_COOL_UTIL_FUNCTIONS_H
 #include "../../../GIZMO_config.h"
 #include "chem_types.h"
-#include "chem_tables_data.h"
 #include <cmath>
 #include <cstdio>
 
 // Fortran INT() truncates toward zero; C's (int) cast does the same.
-static inline int f_int(double x) { return (int)x; }
+KOKKOS_INLINE_FUNCTION int f_int(double x) { return (int)x; }
 
 // ===========================================================================
 // co_cool (cool_util.F:10-152)
 // ===========================================================================
-void cxx_co_cool(const ChemTables& T, double temp, double N_co_eff,
+KOKKOS_INLINE_FUNCTION void cxx_co_cool(const ChemTables& T, double temp, double N_co_eff,
                  double N_co_eff_vib, CoCool* out)
 {
     const int nTco = CHEM_NTCO, ncdco = CHEM_NCDCO;
@@ -130,7 +131,7 @@ void cxx_co_cool(const ChemTables& T, double temp, double N_co_eff,
 // ===========================================================================
 // h2o_rot_cool (cool_util.F:168-288).  iop_flag: 0 == para, 1 == ortho
 // ===========================================================================
-void cxx_h2o_rot_cool(const ChemTables& T, double temp, double N_h2o_eff,
+KOKKOS_INLINE_FUNCTION void cxx_h2o_rot_cool(const ChemTables& T, double temp, double N_h2o_eff,
                       int iop_flag, H2oCool* out)
 {
     const int nTh2o = CHEM_NTH2O, ncdh2o = CHEM_NCDH2O;
@@ -200,7 +201,7 @@ void cxx_h2o_rot_cool(const ChemTables& T, double temp, double N_h2o_eff,
 // ===========================================================================
 // h2o_vib_cool (cool_util.F:304-369)
 // ===========================================================================
-double cxx_h2o_vib_cool(const ChemTables& T, double temp, double N_h2o_eff)
+KOKKOS_INLINE_FUNCTION double cxx_h2o_vib_cool(const ChemTables& T, double temp, double N_h2o_eff)
 {
     const int nTh2o_vib = CHEM_NTH2O_VIB, ncdh2o_vib = CHEM_NCDH2O_VIB;
     int itemp_h2o, iN_h2o;
@@ -240,7 +241,7 @@ double cxx_h2o_vib_cool(const ChemTables& T, double temp, double N_h2o_eff)
 // ===========================================================================
 // three_level_pops (cool_util.F:385-422)
 // ===========================================================================
-void cxx_three_level_pops(double r01, double r02, double r12,
+KOKKOS_INLINE_FUNCTION void cxx_three_level_pops(double r01, double r02, double r12,
                           double r10, double r20, double r21,
                           double* n0, double* n1, double* n2)
 {
@@ -258,7 +259,7 @@ void cxx_three_level_pops(double r01, double r02, double r12,
 // ===========================================================================
 // compute_stim (cool_util.F:439-456)
 // ===========================================================================
-double cxx_compute_stim(double a10, double e10, double rad_temp)
+KOKKOS_INLINE_FUNCTION double cxx_compute_stim(double a10, double e10, double rad_temp)
 {
     double x = e10 / (CHEM_KBOLTZ * rad_temp);
     return (x < 5.0) ? a10 / (std::exp(x) - 1.0) : 0.0;
@@ -267,7 +268,7 @@ double cxx_compute_stim(double a10, double e10, double rad_temp)
 // ===========================================================================
 // compute_h2_opacity (cool_util.F:506-560)
 // ===========================================================================
-double cxx_compute_h2_opacity(const ChemTables& T, double temp, double N_H2_eff)
+KOKKOS_INLINE_FUNCTION double cxx_compute_h2_opacity(const ChemTables& T, double temp, double N_H2_eff)
 {
     const int nh2op = CHEM_NH2OP;
     double column_min = std::pow(10.0, T.h2_opac_column[0]);
@@ -311,9 +312,9 @@ double cxx_compute_h2_opacity(const ChemTables& T, double temp, double N_H2_eff)
 // ===========================================================================
 // compute_h2_heating_fraction (cool_util.F:574-680)
 // ===========================================================================
-double cxx_compute_h2_heating_fraction(double T, double n, double xh2)
+KOKKOS_INLINE_FUNCTION double cxx_compute_h2_heating_fraction(const ChemTables& tab, double T, double n, double xh2)
 {
-    auto h2_rv_heat = [](int k) { return dat_h2_rv_heat[k - 1]; };   // Fortran 1-based; NOLINT(clang-analyzer-core.uninitialized.UndefReturn): analyzer cannot track dT == 0.0
+    auto h2_rv_heat = [&tab](int k) { return tab.h2_rv_heat[k - 1]; };   // Fortran 1-based; NOLINT(clang-analyzer-core.uninitialized.UndefReturn): analyzer cannot track dT == 0.0
     double logT = std::log10(T);
     double logn = std::log10(n);
     int idx1, idx2, idx3, offset;
@@ -396,11 +397,9 @@ double cxx_compute_h2_heating_fraction(double T, double n, double xh2)
     return frac1 + dh2 * (frac2 - frac1);
 }
 
-// dust-temperature solver statistics of this thread (tests): Newton iterations, solves that needed bisection
-thread_local long chem_dust_iters = 0, chem_dust_bisections = 0, chem_dust_bisect_evals = 0;
 
 // dust energy balance F(tdust), its slope dF/dtdust, and the grain H2 formation rates at tdust (Newton terms of calc_dust_temp)
-void cxx_dust_newton_terms(double yn, double temp, double abHI, double isrf_heat, double cl14, double ch7, double tdust,
+KOKKOS_INLINE_FUNCTION void cxx_dust_newton_terms(double yn, double temp, double abHI, double isrf_heat, double cl14, double ch7, double tdust,
                            const ChemCell& c, double* F_nr, double* dF_nr, double* Rdust, double* RH2,
                            double* dust_cool, double* gas_dust, double* dust_h2_heat)
 {
@@ -455,7 +454,7 @@ void cxx_dust_newton_terms(double yn, double temp, double abHI, double isrf_heat
 // tdust is an in/out algebraic state and lives in
 // c.tdust; the driver snapshots and restores it on substep retries.
 // ===========================================================================
-void cxx_calc_dust_temp(double yn, double chi_isrf, double temp, double abHI,
+KOKKOS_INLINE_FUNCTION void cxx_calc_dust_temp(double yn, double chi_isrf, double temp, double abHI,
                         double* RH2, double* Rdust, int nocalc, ChemCell& c)
 {
     const ChemTables& T = *c.tab;
@@ -507,7 +506,7 @@ void cxx_calc_dust_temp(double yn, double chi_isrf, double temp, double abHI,
         int converged = 0;
         for (int K = 1; K <= ndust_iter; K++) {
             c.tdust = tdust_new;
-            chem_dust_iters++;
+            c.st.dust_iters++;
 
             double F_nr, dF_nr;
             cxx_dust_newton_terms(yn, temp, abHI, isrf_heat, cl14, ch7, c.tdust, c, &F_nr, &dF_nr, Rdust, RH2,
@@ -544,7 +543,7 @@ void cxx_calc_dust_temp(double yn, double chi_isrf, double temp, double abHI,
 #else
                 const double hh = (*Rdust == 0.0) ? 0.0 : (*RH2) * (1.0 - c.h2_form_ex - c.h2_form_kin) * 4.48 * CHEM_EV;
 #endif
-                chem_dust_iters++; chem_dust_bisect_evals++;
+                c.st.dust_iters++; c.st.dust_bisect_evals++;
                 return isrf_heat - dc + gd + hh;
             };
             double lo = T.tmin, hi = 1.5e3;
@@ -560,7 +559,7 @@ void cxx_calc_dust_temp(double yn, double chi_isrf, double temp, double abHI,
             }
             (void)balance(td);                         // RH2, Rdust at the returned tdust
             c.tdust = td;
-            chem_dust_bisections++;
+            c.st.dust_bisections++;
             c.dust_iter_failed = 1;                    // Newton did not converge (diagnostic)
         }
     } else {
@@ -570,7 +569,9 @@ void cxx_calc_dust_temp(double yn, double chi_isrf, double temp, double abHI,
     }
 
     if (c.tdust == 0.0) {
-        std::printf("Zero dust temp!\n%g %g %g %g\n",
+        printf("Zero dust temp!\n%g %g %g %g\n",
                     isrf_heat, dust_cool, gas_dust, dust_h2_heat);
     }
 }
+
+#endif /* CHEM_COOL_UTIL_FUNCTIONS_H */

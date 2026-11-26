@@ -21,10 +21,11 @@
 // H2 self-shielding is applied ONCE, in the RHS (ykdis = phrates(1)*fshield),
 // for nets != 1 -- NOT baked into phrates(1) here.  phrates(1) below therefore carries only the dust factor.
 
+#ifndef CHEM_CALC_PHOTO_FUNCTIONS_H
+#define CHEM_CALC_PHOTO_FUNCTIONS_H
 #include "../../../GIZMO_config.h"
 #include "chem_types.h"
 #include "chem_net20.h"
-#include "chem_tables_data.h"
 #include "chem_net18.h"
 #include <algorithm>
 #include <cmath>
@@ -33,7 +34,7 @@
 // ===========================================================================
 // chi(AV) -- ISRF attenuation factor (calc_photo.F:683-735)
 // ===========================================================================
-double cxx_chi(const ChemTables& T, double AV, int isrf_option)
+KOKKOS_INLINE_FUNCTION double cxx_chi(const ChemTables& T, double AV, int isrf_option)
 {
     const double* tab = (isrf_option == 1) ? T.chi_tab_mathis : T.chi_tab_black;
     if (AV == 0.0) return 1.0;
@@ -45,7 +46,7 @@ double cxx_chi(const ChemTables& T, double AV, int isrf_option)
         // a bare stop kills one MPI rank and deadlocks the job).  Unreachable:
         // AV > 200 returned above and AV == 200.0 exactly gives index 200 only
         // if AV == 200, which the `AV > 2e2` test lets through -- so guard.
-        std::printf("Index = 200... Whoops.\n");
+        printf("Index = 200... Whoops.\n");
         return tab[199];
     }
     double dchi, dAV = AV - index;
@@ -58,7 +59,7 @@ double cxx_chi(const ChemTables& T, double AV, int isrf_option)
 // calc_H2_shielding_factor (calc_photo.F:745-823)
 // Evaluated at EVERY RHS call with the live abh2 and T.
 // ===========================================================================
-double cxx_calc_H2_shielding_factor(double temp, double abh2, double NH,
+KOKKOS_INLINE_FUNCTION double cxx_calc_H2_shielding_factor(double temp, double abh2, double NH,
                                     ChemCell& c)
 {
     double b  = std::sqrt(CHEM_KBOLTZ * temp / CHEM_PROTONMASS);
@@ -68,15 +69,15 @@ double cxx_calc_H2_shielding_factor(double temp, double abh2, double NH,
 
     if (c.iphoto == 2) {
 #ifndef RAYTRACE
-        std::printf("CALC_PHOTO: invalid photodissociation option\n");
-        std::printf("CALC_PHOTO: recompile with RAYTRACE enabled\n");
+        printf("CALC_PHOTO: invalid photodissociation option\n");
+        printf("CALC_PHOTO: recompile with RAYTRACE enabled\n");
         c.cool_func_failed = 1;              // ABORT(121)
         return 1.0;
 #endif
     } else if (c.iphoto == 6) {
 #ifndef RT_TREECOL_H2_CO
-        std::printf("CALC_PHOTO: invalid photodissociation option\n");
-        std::printf("CALC_PHOTO: needs HEALPix tree columns\n");
+        printf("CALC_PHOTO: invalid photodissociation option\n");
+        printf("CALC_PHOTO: needs HEALPix tree columns\n");
         c.cool_func_failed = 1;              // ABORT(122)
         return 1.0;
 #else
@@ -98,7 +99,7 @@ double cxx_calc_H2_shielding_factor(double temp, double abh2, double NH,
         return fshield;
 #endif
     } else if (c.iphoto > 6) {
-        std::printf("CALC_PHOTO: invalid photodissociation option \n");
+        printf("CALC_PHOTO: invalid photodissociation option \n");
         c.cool_func_failed = 1;              // ABORT(123)
         return 1.0;
     } else {
@@ -113,7 +114,7 @@ double cxx_calc_H2_shielding_factor(double temp, double abh2, double NH,
 // ===========================================================================
 // calc_HD_shielding_factor (calc_photo.F:825-914)
 // ===========================================================================
-double cxx_calc_HD_shielding_factor(double temp, double abh2, double abhd,
+KOKKOS_INLINE_FUNCTION double cxx_calc_HD_shielding_factor(double temp, double abh2, double abhd,
                                     double NH, ChemCell& c)
 {
     double b  = std::sqrt(CHEM_KBOLTZ * temp / CHEM_PROTONMASS);
@@ -171,13 +172,13 @@ double cxx_calc_HD_shielding_factor(double temp, double abh2, double abhd,
 
 // CO self-shielding and shielding of CO by H2, Visser et al (2009): log-linear
 // interpolation in the (N_CO, N_H2) grid (calc_photo.F co_shielding_visser)
-static double co_shielding_visser(double NCO, double NH2)
+KOKKOS_INLINE_FUNCTION double co_shielding_visser(const ChemTables& tab, double NCO, double NH2)
 {
     const int nco = 47, nh2 = 42, nfac = nco * nh2;
     const double NCO_min = 1e10, NCO_max = 1e19, NH2_min = 1e15, NH2_max = 1e23;
-    const double* col = dat_vis_co_columns;   // Fortran 1-based: X(k) = x[k-1]
-    const double* h2c = dat_vis_h2_columns;
-    const double* f   = dat_vis_co_factors;
+    const double* col = tab.vis_co_columns;   // Fortran 1-based: X(k) = x[k-1]
+    const double* h2c = tab.vis_h2_columns;
+    const double* f   = tab.vis_co_factors;
     if (NCO <= NCO_min) {
         if (NH2 < NH2_min)  return 1.0;
         if (NH2 == NH2_min) return f[nco];
@@ -230,7 +231,7 @@ static double co_shielding_visser(double NCO, double NH2)
 // calc_photo (calc_photo.F:73-666).  Fills c.phrates / c.G_dust / c.chi_isrf /
 // c.fshield_CO.  Called once per cell call.
 // ===========================================================================
-void cxx_calc_photo(double temp, double abh2, double abhd, double abco,
+KOKKOS_INLINE_FUNCTION void cxx_calc_photo(double temp, double abh2, double abhd, double abco,
                     ChemCell& c)
 {
 #if CHEMISTRYNETWORK == 20
@@ -448,7 +449,7 @@ void cxx_calc_photo(double temp, double abh2, double abhd, double abco,
 #if CHEMISTRYNETWORK != 1 && CHEMISTRYNETWORK != 4
 #ifdef CO_SHIELDING
     if (c.iphoto != 2 && c.iphoto != 6) {
-        fshield_CO = co_shielding_visser(abco * NH, abh2 * NH);
+        fshield_CO = co_shielding_visser(*c.tab, abco * NH, abh2 * NH);
     } else {
 #if defined RAYTRACE || defined RT_TREECOL_H2_CO
         fshield_CO = 0.0;
@@ -459,7 +460,7 @@ void cxx_calc_photo(double temp, double abh2, double abhd, double abco,
 #else
             double fac_uv_pix = 1.0 / nray;
 #endif
-            fshield_CO += fac_uv_pix * co_shielding_visser(c.col_co[I], c.col_h2[I]);
+            fshield_CO += fac_uv_pix * co_shielding_visser(*c.tab, c.col_co[I], c.col_h2[I]);
         }
 #endif
     }
@@ -602,3 +603,5 @@ done:
     c.G_dust = c.f_rsc * c.G0 * df25;
 #endif
 }
+
+#endif /* CHEM_CALC_PHOTO_FUNCTIONS_H */
