@@ -36,15 +36,16 @@ KOKKOS_INLINE_FUNCTION double hbt_so_mass_within_image(const hbt_tree_view &t, c
 }
 
 /* the same with the periodic images of the sphere (box = 0: none); R must be below half the box */
-KOKKOS_INLINE_FUNCTION double hbt_so_mass_within(const hbt_tree_view &t, const double *c, double R, double box)
+KOKKOS_INLINE_FUNCTION double hbt_so_mass_within(const hbt_tree_view &t, const double *c_abs, double R, double box)
 {
-    if(!(box > 0)) {return hbt_so_mass_within_image(t, c, R);}
+    const double c[3] = {c_abs[0], c_abs[1], c_abs[2]};
+    if(!(box > 0)) {const double s[3] = {c[0] - t.ref[0], c[1] - t.ref[1], c[2] - t.ref[2]}; return hbt_so_mass_within_image(t, s, R);}
     int lo[3], hi[3];
     for(int k = 0; k < 3; k++) {lo[k] = (c[k] + R >= box) ? -1 : 0; hi[k] = (c[k] - R < 0) ? 1 : 0;}
     double sum = 0;
     for(int a = lo[0]; a <= hi[0]; a++) {for(int b = lo[1]; b <= hi[1]; b++) {for(int d = lo[2]; d <= hi[2]; d++)
     {
-        const double s[3] = {c[0] + a * box, c[1] + b * box, c[2] + d * box};
+        const double s[3] = {c[0] + a * box - t.ref[0], c[1] + b * box - t.ref[1], c[2] + d * box - t.ref[2]};   /* the tree's frame (built with box 0: x - ref) */
         sum += hbt_so_mass_within_image(t, s, R);
     }}}
     return sum;
