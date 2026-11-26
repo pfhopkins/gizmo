@@ -41,6 +41,11 @@
 #endif
 #endif
 extern const unsigned int RestartfileLayoutVersion; /* external linkage keeps it in the binary for scripts/restart_convert.py */
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
+static const unsigned int restart_layout_without_birth_records = RESTARTFILE_LAYOUT_VERSION;
+#undef RESTARTFILE_LAYOUT_VERSION
+#define RESTARTFILE_LAYOUT_VERSION (restart_layout_without_birth_records | 0x20000u) /* + pending birth records */
+#endif
 const unsigned int RestartfileLayoutVersion = RESTARTFILE_LAYOUT_VERSION;
 struct restart_layout_header {unsigned int magic, layout_version; unsigned long long size_all, size_p, size_cell;};
 
@@ -365,6 +370,9 @@ void restart(int modus)
 	  byten(&TreeReconstructFlag, sizeof(TreeReconstructFlag), modus);
 	  byten(&TreeMomentsStaleFlag, sizeof(TreeMomentsStaleFlag), modus);
 	  byten(&DomainReconstructFlag, sizeof(DomainReconstructFlag), modus);
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
+	  {size_t nb_ = stella_birth_records_restart_bytes(); byten(&nb_, sizeof(nb_), modus); byten(stella_birth_records_restart_buffer(nb_), nb_, modus);} /* this rank's records not yet in a birth_records file */
+#endif
 
 #ifdef GALSF_RESOLVEDISM_FB
 	  /* per-rank cumulative ledger totals (ENERGYinfo, feedback log) */

@@ -241,6 +241,9 @@ void savepositions(int num)
         CPU_Step[CPU_FOF] += measure_time();
     }
 #endif
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
+    if(RestartFlag != 4) {stella_birth_records_write(num);} /* stars formed since the previous output -> birth_records_NNN.hdf5 */
+#endif
 
 #if defined(OUTPUT_POWERSPEC) && defined(PMGRID) && defined(BOX_PERIODIC)
     if(RestartFlag != 4)
@@ -1224,13 +1227,25 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {fp[k] = (MyOutputFloat) P[pindex].BirthMetalMassFrom[k];}
+                    fp += N_METAL_ORIGIN_SLOTS;
+                    n++;
+                }
+#endif
+            break;
+
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
-                    for(k=0;k<4;k++) {fp[k] = (MyOutputFloat) CellP[pindex].MetalMassFrom[k];}
-                    fp += 4;
+                    for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {fp[k] = (MyOutputFloat) CellP[pindex].MetalMassFrom[k];}
+                    fp += N_METAL_ORIGIN_SLOTS;
                     n++;
                 }
 #endif
@@ -2590,12 +2605,13 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
 #endif
             break;
 
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
             if(mode)
-                bytes_per_blockelement = 4 * sizeof(MyInputFloat);
+                bytes_per_blockelement = N_METAL_ORIGIN_SLOTS * sizeof(MyInputFloat);
             else
-                bytes_per_blockelement = 4 * sizeof(MyOutputFloat);
+                bytes_per_blockelement = N_METAL_ORIGIN_SLOTS * sizeof(MyOutputFloat);
 #endif
             break;
 
@@ -3051,8 +3067,9 @@ int get_values_per_blockelement(enum iofields blocknr)
             values = 1;
             break;
 
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
         case IO_RESOLVEDISM_METAL_ORIGIN:
-            values = 4;
+            values = N_METAL_ORIGIN_SLOTS;
             break;
 
         case IO_KETJU_FINAL_VEL:
@@ -3432,6 +3449,11 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_RESOLVEDISM_UV_LUM:
         case IO_RESOLVEDISM_LW_LUM:
         case IO_RESOLVEDISM_LYMAN_Q:
+            for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
+            return nstars;
+            break;
+
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
             for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
             return nstars;
             break;
@@ -3850,6 +3872,12 @@ int blockpresent(enum iofields blocknr)
 
         case IO_RESOLVEDISM_LYMAN_Q:
 #if defined(GALSF_RESOLVEDISM_G0_VARIABLE) && defined(GALSF_RESOLVEDISM_PHOTOION)
+            return 1;
+#endif
+            break;
+
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
             return 1;
 #endif
             break;
@@ -4578,6 +4606,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_RESOLVEDISM_LYMAN_Q:
             strncpy(label, "LYQN", 4);
             break;
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+            strncpy(label, "SBOR", 4);
+            break;
         case IO_RESOLVEDISM_METAL_ORIGIN:
             strncpy(label, "MTOR", 4);
             break;
@@ -5116,6 +5147,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             break;
         case IO_RESOLVEDISM_LYMAN_Q:
             strcpy(buf, "Lyman_PhotonRate");
+            break;
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+            strcpy(buf, "BirthMetalOrigin");
             break;
         case IO_RESOLVEDISM_METAL_ORIGIN:
             strcpy(buf, "MetalOrigin");

@@ -964,6 +964,7 @@ INCL    += 	declarations/allvars.h \
 			structure/subcluster/subcluster_track.h \
 			structure/subcluster/subcluster_io.h \
 			structure/subcluster/subcluster_gizmo.h \
+			galaxy_sf/baryon_cycle.h \
 			cooling/cooling.h \
 			Makefile
 
@@ -1084,6 +1085,9 @@ endif
 # GALSF_RESOLVEDISM_HYBRID_DEFAULTS sets GALSF_RESOLVEDISM_SAMPLE_IMF in precompiler_logic.h
 ifneq (,$(findstring GALSF_RESOLVEDISM_SAMPLE_IMF,$(CONFIGVARS))$(findstring GALSF_RESOLVEDISM_HYBRID_DEFAULTS,$(CONFIGVARS)))
 OBJS    += galaxy_sf/resolvedism_imf_sampling.o
+endif
+ifeq (STELLA_WRITE_STAR_BIRTH_RECORDS,$(findstring STELLA_WRITE_STAR_BIRTH_RECORDS,$(CONFIGVARS)))
+OBJS    += galaxy_sf/stella_birth_records.o
 endif
 
 # Stella stellar + SGCHEM tables are an installed dependency, not built or fetched by make: install them once with

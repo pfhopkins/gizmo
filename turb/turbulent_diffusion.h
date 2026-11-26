@@ -171,7 +171,7 @@
                 double a0 = td_share * td_s * td_amt[0];
                 double z_d = (a0 > 0) ? P[j].Metallicity[0] : local.Metallicity[0];
                 if(a0 != 0 && z_d > 0) {
-                    for(kk = 0; kk < 4; kk++) {
+                    for(kk = 0; kk < N_METAL_ORIGIN_SLOTS; kk++) {
                         double t_c = a0 * ((a0 > 0) ? CellP[j].MetalMassFrom[kk] : local.MetalMassFrom[kk]) / z_d;
                         if(t_c == 0) {continue;}
                         out.DMetalFrom[kk] += t_c;

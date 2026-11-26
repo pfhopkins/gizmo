@@ -1245,6 +1245,19 @@ constexpr double STARFORGE_GMC_TURBINIT_CLOUD_MASS_FRACTION = 0.808;
 #endif
 
 
+/* slots of the metal-origin labels (CellP.MetalMassFrom, per unit cell mass): 0-3 metals by the channel that ejected them last (SN, AGB, wind, Ia) */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+#if !defined(GALSF_RESOLVEDISM_FB) || !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || !defined(GALSF_RESOLVEDISM_STELLAR_TABLES) || !defined(METALS)
+#error "STELLA_ORIGIN_LABELS_THROUGH_STARS needs GALSF_RESOLVEDISM_FB, GALSF_RESOLVEDISM_SAMPLE_IMF, GALSF_RESOLVEDISM_STELLAR_TABLES and METALS"
+#endif
+#ifndef STELLA_RECYCLING_GENERATIONS
+#define STELLA_RECYCLING_GENERATIONS 3
+#endif
+#define N_METAL_ORIGIN_SLOTS (8 + (STELLA_RECYCLING_GENERATIONS)) /* 4-7 fresh yields by the channel that made them; 8.. mass fraction that has been inside a star at least 1, 2, ... times */
+#else
+#define N_METAL_ORIGIN_SLOTS 4
+#endif
+
 #include "particle_data.h"
 #include "cell_data.h"
 #ifdef RT_TREECOL_GAS_TARGETS_ONLY
@@ -1691,6 +1704,7 @@ enum iofields
   IO_POPIII_STAR,
   IO_SHOCKMACHNUM,
   IO_STAR_MODEL,
+  IO_STELLA_STAR_BIRTH_METAL_ORIGIN, /* last: no earlier block number moves */
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 
