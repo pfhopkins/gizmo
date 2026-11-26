@@ -51,7 +51,7 @@ def run(bias):
         f.attrs["NumRecords"] = 1
         f["ParentIDs"] = np.array([2], np.uint64); f["ParentChildIDsNumber"] = np.array([0], np.uint64)
         f["ParticleIDs"] = np.array([2], np.uint64); f["ParticleChildIDsNumber"] = np.array([2], np.uint64); f["BirthMass"] = np.array([0.25])
-    r = subprocess.run([sys.executable, "-I", TOOL, d, "0", "1"], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-I", TOOL, d, "0", "1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)  # python 3.6
     print(r.stdout.strip()); print(r.stderr.strip())
     return d, r.returncode
 
