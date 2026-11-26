@@ -1,54 +1,54 @@
 /* C++ implementation: Ulrich Steinwandel (uli@mpa-garching.mpg.de).
    Based on the SGChem Fortran networks by Simon Glover (GNU GPL, as distributed in Arepo). */
-// chem_cool_net20.cc -- network 20 (TIGRESS-NCR): rates, equilibrium species, heating, cooling,
+// chem_net20_functions.h -- network 20 (TIGRESS-NCR): rates, equilibrium species, heating, cooling,
 // dust temperature and the per-cell radiation inputs.
 
+#ifndef CHEM_NET20_FUNCTIONS_H
+#define CHEM_NET20_FUNCTIONS_H
 #include "../../../GIZMO_config.h"
-#if CHEMISTRYNETWORK == 20 /* only the compiled network */
 #include "chem_net20.h"
-#include "chem_net20_cie.h"
 #include <algorithm>
 #include <cmath>
 
-namespace {
+namespace n20 {
 
-const double EV = CHEM_EV;
-const double KB = CHEM_KBOLTZ;
-const double CLIGHT = 2.99792458e10;
-const double ARAD = 7.57e-15;
-const double FOURPI = 4.0 * 3.14159265358979323846;
+static constexpr double EV = CHEM_EV;
+static constexpr double KB = CHEM_KBOLTZ;
+static constexpr double CLIGHT = 2.99792458e10;
+static constexpr double ARAD = 7.57e-15;
+static constexpr double FOURPI = 4.0 * 3.14159265358979323846;
 
-const double SIG_PE = 1.0e-21;                      // PE dust cross section per H at Z'_d = 1
-const double J_PE_D = 1.8e-4, J_LW_D = 3.0e-5;     // standard-ISRF mean intensities (chi = 1) [erg cm^-2 s^-1 sr^-1]
-const double ZETA_PD0 = 5.7e-11;                   // unshielded H2 photodissociation [s^-1]
-const double ZETA_PIC0 = 3.5e-10;                  // unshielded C photoionization [s^-1]
-const double SIG_PI_RATIO = 4.6 / 3.1;             // sigma_pi,H2 / sigma_pi,H
-const double Q_PI_H2 = 4.4 * EV;
-const double N0_CR = 9.35e20;
-const double TT1 = 2e4, TT2 = 3.5e4;
-const double ALPHA_GD = 3.2e-34;
-const double B5 = 3.0;
-const double TAU_OPT_RATIO = 1.87;
-const double TFLOOR = 1.0;                          // floor for rate-coefficient evaluation only
+static constexpr double SIG_PE = 1.0e-21;                      // PE dust cross section per H at Z'_d = 1
+static constexpr double J_PE_D = 1.8e-4, J_LW_D = 3.0e-5;     // standard-ISRF mean intensities (chi = 1) [erg cm^-2 s^-1 sr^-1]
+static constexpr double ZETA_PD0 = 5.7e-11;                   // unshielded H2 photodissociation [s^-1]
+static constexpr double ZETA_PIC0 = 3.5e-10;                  // unshielded C photoionization [s^-1]
+static constexpr double SIG_PI_RATIO = 4.6 / 3.1;             // sigma_pi,H2 / sigma_pi,H
+static constexpr double Q_PI_H2 = 4.4 * EV;
+static constexpr double N0_CR = 9.35e20;
+static constexpr double TT1 = 2e4, TT2 = 3.5e4;
+static constexpr double ALPHA_GD = 3.2e-34;
+static constexpr double B5 = 3.0;
+static constexpr double TAU_OPT_RATIO = 1.87;
+static constexpr double TFLOOR = 1.0;                          // floor for rate-coefficient evaluation only
 
-inline double sq(double x) { return x * x; }
+KOKKOS_INLINE_FUNCTION double sq(double x) { return x * x; }
 
 // H2 self-shielding (DB96, b5 = 3)
-inline double f_shld_h2(double NH2)
+KOKKOS_INLINE_FUNCTION double f_shld_h2(double NH2)
 {
     double x = std::max(NH2, 0.0) / 5e14, s = std::sqrt(1.0 + x);
     return 0.965 / sq(1.0 + x / B5) + 0.035 / s * std::exp(-8.5e-4 * s);
 }
 
 // C self-shielding with H2 cross-shielding (TH85 A6/A7)
-inline double f_shld_c(double NC, double NH2)
+KOKKOS_INLINE_FUNCTION double f_shld_c(double NC, double NH2)
 {
     double y = 1.17e-8 * 1.2e-14 * 2.0 * std::max(NH2, 0.0);
     return std::exp(-1.6e-17 * std::max(NC, 0.0)) * std::exp(-y) / (1.0 + y);
 }
 
 // chi_H2 and chi_C from the per-pixel LW weights and the live local H2 column
-void shield(const ChemCell& c, double xH2, double* chi_h2, double* chi_c)
+KOKKOS_INLINE_FUNCTION void shield(const ChemCell& c, double xH2, double* chi_h2, double* chi_c)
 {
     const int pix = (c.iphoto == 6 && c.npix > 0);
     const int n = pix ? c.npix : 1;
@@ -74,7 +74,7 @@ struct TCoef {
     double k1619;     // MH+ + e
 };
 
-void tcoef(double T, TCoef& k)
+KOKKOS_INLINE_FUNCTION void tcoef(double T, TCoef& k)
 {
     k.T = T; k.lnT = std::log(T); k.sqT = std::sqrt(T); k.T4 = T * 1e-4;
     {
@@ -101,22 +101,24 @@ struct Ctx {
 };
 
 // grain-assisted recombination coefficient (fit form of the W01c Table 1 rates) [cm^3 s^-1]
-inline double alpha_gr(double psi, double TC4, double lnT, const double* cf, double Zd)
+KOKKOS_INLINE_FUNCTION double alpha_gr(double psi, double TC4, double lnT, const double* cf, double Zd)
 {
     return 1e-14 * cf[0] / (1.0 + cf[1] * std::pow(psi, cf[2])
            * (1.0 + cf[3] * TC4 * std::pow(psi, -cf[5] - cf[6] * lnT))) * Zd;
 }
-const double CF_HP[7] = {12.25, 8.074e-6, 1.378, 5.087e2, 1.586e-2, 0.4723, 1.102e-5};
-const double CF_CP[7] = {45.58, 6.089e-3, 1.128, 4.331e2, 4.845e-2, 0.8120, 1.333e-4};
+// W01c fit coefficients, H+ and C+ (local constexpr copies where used: device code)
+#define N20_CF_HP {12.25, 8.074e-6, 1.378, 5.087e2, 1.586e-2, 0.4723, 1.102e-5}
+#define N20_CF_CP {45.58, 6.089e-3, 1.128, 4.331e2, 4.845e-2, 0.8120, 1.333e-4}
 
 // x_C+ in equilibrium at trial x_e
-double xcp_of(double xe, const TCoef& k, const Ctx& q)
+KOKKOS_INLINE_FUNCTION double xcp_of(double xe, const TCoef& k, const Ctx& q)
 {
     if (q.xCtot <= 0.0 || q.zetaC <= 0.0) return 0.0;
     double ne = std::max(xe, 0.0) * q.nH;
     double agr = 0.0;
     if (q.Zd > 0.0) {
         double psi = q.G0 * k.sqT / (ne + 1e-50) + 1e-50;
+        constexpr double CF_CP[7] = N20_CF_CP;
         agr = alpha_gr(psi, k.gr_c, k.lnT, CF_CP, q.Zd);
     }
     double den = k.k_cpe * ne + agr * q.nH + k.k_cph2 * q.xH2 * q.nH + q.zetaC;
@@ -124,7 +126,7 @@ double xcp_of(double xe, const TCoef& k, const Ctx& q)
 }
 
 // x_MH+ (molecular ions) at trial x_e, times 2 x_H2
-double xmh_of(double xe, const TCoef& k, const Ctx& q)
+KOKKOS_INLINE_FUNCTION double xmh_of(double xe, const TCoef& k, const Ctx& q)
 {
     if (q.xH2 <= 0.0 || q.Zd <= 0.0 || q.xi <= 0.0) return 0.0;
     const double xe_max = 1.2006199779862501;
@@ -137,7 +139,7 @@ double xmh_of(double xe, const TCoef& k, const Ctx& q)
 }
 
 // x_e = x_H+ + x_O+ + x_C+(x_e) + x_MH+(x_e): the right side falls with x_e, so the root is unique
-double solve_xe(const TCoef& k, const Ctx& q, double guess, double* xcp, double* xmh)
+KOKKOS_INLINE_FUNCTION double solve_xe(const TCoef& k, const Ctx& q, double guess, double* xcp, double* xmh)
 {
     const double base = q.xHp + q.xOp;
     auto f = [&](double xe) { return base + xcp_of(xe, k, q) + xmh_of(xe, k, q) - xe; };
@@ -165,26 +167,28 @@ double solve_xe(const TCoef& k, const Ctx& q, double guess, double* xcp, double*
 }
 
 // CIE tables: He and metal cooling [per nH^2] and electrons per H
-void cie(double T, double* lam_he, double* lam_met, double* xe_he, double* xe_met)
+KOKKOS_INLINE_FUNCTION void cie(const ChemTables& tab, double T, double* lam_he, double* lam_met, double* xe_he, double* xe_met)
 {
     if (T < 1e4) { *lam_he = *lam_met = *xe_he = *xe_met = 0.0; return; }
-    const double* g = chem20_cie_log10T;
-    double lt = std::min(std::log10(T), g[CHEM20_NCIE - 1]);
-    int i = (int)(std::upper_bound(g, g + CHEM20_NCIE, lt) - g) - 1;
-    i = std::max(0, std::min(i, CHEM20_NCIE - 2));
+    const double* g = tab.n20_cie_log10T;
+    double lt = std::min(std::log10(T), g[CHEM_N20_NCIE - 1]);
+    int iu = 0; while (iu < CHEM_N20_NCIE && !(lt < g[iu])) iu++;   // std::upper_bound
+    int i = iu - 1;
+    i = std::max(0, std::min(i, CHEM_N20_NCIE - 2));
     double w = (lt - g[i]) / (g[i + 1] - g[i]);
-    *lam_he  = std::pow(10.0, chem20_cie_log10_lam_he[i]  + w * (chem20_cie_log10_lam_he[i + 1]  - chem20_cie_log10_lam_he[i]));
-    *lam_met = std::pow(10.0, chem20_cie_log10_lam_met[i] + w * (chem20_cie_log10_lam_met[i + 1] - chem20_cie_log10_lam_met[i]));
-    *xe_he  = chem20_cie_xe_he[i]  + w * (chem20_cie_xe_he[i + 1]  - chem20_cie_xe_he[i]);
-    *xe_met = chem20_cie_xe_met[i] + w * (chem20_cie_xe_met[i + 1] - chem20_cie_xe_met[i]);
+    const double *lhe = tab.n20_cie_log10_lam_he, *lme = tab.n20_cie_log10_lam_met, *xhe = tab.n20_cie_xe_he, *xme = tab.n20_cie_xe_met;
+    *lam_he  = std::pow(10.0, lhe[i] + w * (lhe[i + 1] - lhe[i]));
+    *lam_met = std::pow(10.0, lme[i] + w * (lme[i + 1] - lme[i]));
+    *xe_he  = xhe[i] + w * (xhe[i + 1] - xhe[i]);
+    *xe_met = xme[i] + w * (xme[i + 1] - xme[i]);
 }
 
 // ---- cooling functions returning per-H rates [erg s^-1] ----
-inline double cool2(double q01, double q10, double A10, double E10, double xs)
+KOKKOS_INLINE_FUNCTION double cool2(double q01, double q10, double A10, double E10, double xs)
 {
     return q01 / (q01 + q10 + A10) * A10 * E10 * xs;
 }
-inline double cool3(double q01, double q10, double q02, double q20, double q12, double q21,
+KOKKOS_INLINE_FUNCTION double cool3(double q01, double q10, double q02, double q20, double q12, double q21,
                     double A10, double A20, double A21, double E10, double E20, double E21, double xs)
 {
     double R10 = q10 + A10, R20 = q20 + A20, R21 = q21 + A21;
@@ -195,9 +199,9 @@ inline double cool3(double q01, double q10, double q02, double q20, double q12, 
     return (a1 / de * A10 * E10 + a2 / de * (A20 * E20 + A21 * E21)) * xs;
 }
 
-const double FO = 0.75, FP = 0.25;   // H2 ortho / para
+static constexpr double FO = 0.75, FP = 0.25;   // H2 ortho / para
 
-double cool_cii(double nH, double T, double xe, double xHI, double xH2, double xCp)
+KOKKOS_INLINE_FUNCTION double cool_cii(double nH, double T, double xe, double xHI, double xH2, double xCp)
 {
     double T2 = T * 1e-2;
     double k10e = 4.53e-8 * std::sqrt(1.0e4 / T);
@@ -211,7 +215,7 @@ double cool_cii(double nH, double T, double xe, double xHI, double xH2, double x
     return cool2(q01, q10, A10, E10, xCp);
 }
 
-double cool_ci(double nH, double T, double xe, double xHI, double xH2, double xC)
+KOKKOS_INLINE_FUNCTION double cool_ci(double nH, double T, double xe, double xHI, double xH2, double xC)
 {
     const double A10 = 7.880e-08, A20 = 1.810e-14, A21 = 2.650e-07;
     const double E10 = 3.261e-15, E20 = 8.624e-15, E21 = 5.363e-15;
@@ -243,7 +247,7 @@ double cool_ci(double nH, double T, double xe, double xHI, double xH2, double xC
     return cool3(q01, q10, q02, q20, q12, q21, A10, A20, A21, E10, E20, E21, xC);
 }
 
-double cool_oi(double nH, double T, double xe, double xHI, double xH2, double xO)
+KOKKOS_INLINE_FUNCTION double cool_oi(double nH, double T, double xe, double xHI, double xH2, double xO)
 {
     const double A10 = 8.910e-05, A20 = 1.340e-10, A21 = 1.750e-05;
     const double E10 = 3.144e-14, E20 = 4.509e-14, E21 = 1.365e-14;
@@ -267,49 +271,49 @@ double cool_oi(double nH, double T, double xe, double xHI, double xH2, double xO
 }
 
 // CO rotational cooling, LVG tables; T and log N_eff interpolated linearly
-const int NT_CO = 11, NN_CO = 11;
-const double TCO[NT_CO] = {10, 20, 30, 50, 80, 100, 300, 600, 1000, 1500, 2000};
-const double NCO[NN_CO] = {14.0, 14.5, 15.0, 15.5, 16.0, 16.5, 17.0, 17.5, 18.0, 18.5, 19.0};
-const double L0CO[NT_CO] = {24.77, 24.38, 24.21, 24.03, 23.89, 23.82,
-                            23.34238089, 22.99832519, 22.75384686, 22.56640625, 22.43740866};
-const double LLTECO[NN_CO * NT_CO] = {
-    21.08, 20.35, 19.94, 19.45, 19.01, 18.80, 17.81, 17.23, 16.86, 16.66, 16.55,
-    21.09, 20.35, 19.95, 19.45, 19.01, 18.80, 17.81, 17.23, 16.86, 16.66, 16.55,
-    21.11, 20.37, 19.96, 19.46, 19.01, 18.80, 17.81, 17.23, 16.86, 16.66, 16.55,
-    21.18, 20.40, 19.98, 19.47, 19.02, 18.81, 17.82, 17.23, 16.87, 16.66, 16.55,
-    21.37, 20.51, 20.05, 19.52, 19.05, 18.83, 17.82, 17.23, 16.87, 16.66, 16.55,
-    21.67, 20.73, 20.23, 19.64, 19.13, 18.90, 17.85, 17.25, 16.88, 16.67, 16.56,
-    22.04, 21.05, 20.52, 19.87, 19.32, 19.06, 17.92, 17.28, 16.90, 16.69, 16.58,
-    22.44, 21.42, 20.86, 20.19, 19.60, 19.33, 18.08, 17.38, 16.97, 16.75, 16.63,
-    22.87, 21.82, 21.24, 20.55, 19.95, 19.66, 18.34, 17.59, 17.15, 16.91, 16.78,
-    23.30, 22.23, 21.65, 20.94, 20.32, 20.03, 18.67, 17.89, 17.48, 17.26, 17.12,
-    23.76, 22.66, 22.06, 21.35, 20.71, 20.42, 19.03, 18.26, 17.93, 17.74, 17.61};
-const double NHALFCO[NN_CO * NT_CO] = {
-    3.29, 3.49, 3.67, 3.97, 4.30, 4.46, 5.17, 5.47, 5.53, 5.30, 4.70,
-    3.27, 3.48, 3.66, 3.96, 4.30, 4.45, 5.16, 5.47, 5.53, 5.30, 4.70,
-    3.22, 3.45, 3.64, 3.94, 4.29, 4.45, 5.16, 5.47, 5.53, 5.30, 4.70,
-    3.07, 3.34, 3.56, 3.89, 4.26, 4.42, 5.15, 5.46, 5.52, 5.30, 4.70,
-    2.72, 3.09, 3.35, 3.74, 4.16, 4.34, 5.13, 5.45, 5.51, 5.29, 4.68,
-    2.24, 2.65, 2.95, 3.42, 3.92, 4.14, 5.06, 5.41, 5.48, 5.26, 4.64,
-    1.74, 2.15, 2.47, 2.95, 3.49, 3.74, 4.86, 5.30, 5.39, 5.17, 4.53,
-    1.24, 1.65, 1.97, 2.45, 3.00, 3.25, 4.47, 5.02, 5.16, 4.94, 4.27,
-    0.742, 1.15, 1.47, 1.95, 2.50, 2.75, 3.98, 4.57, 4.73, 4.52, 3.84,
-    0.242, 0.652, 0.966, 1.45, 2.00, 2.25, 3.48, 4.07, 4.24, 4.03, 3.35,
-    -0.258, 0.152, 0.466, 0.95, 1.50, 1.75, 2.98, 3.57, 3.74, 3.53, 2.85};
-const double ALPHACO[NN_CO * NT_CO] = {
-    0.439, 0.409, 0.392, 0.370, 0.361, 0.357, 0.385, 0.437, 0.428, 0.354, 0.322,
-    0.436, 0.407, 0.391, 0.368, 0.359, 0.356, 0.385, 0.437, 0.427, 0.354, 0.322,
-    0.428, 0.401, 0.385, 0.364, 0.356, 0.352, 0.383, 0.436, 0.427, 0.352, 0.320,
-    0.416, 0.388, 0.373, 0.353, 0.347, 0.345, 0.380, 0.434, 0.425, 0.349, 0.316,
-    0.416, 0.378, 0.360, 0.338, 0.332, 0.330, 0.371, 0.429, 0.421, 0.341, 0.307,
-    0.450, 0.396, 0.367, 0.334, 0.322, 0.317, 0.355, 0.419, 0.414, 0.329, 0.292,
-    0.492, 0.435, 0.403, 0.362, 0.339, 0.329, 0.343, 0.406, 0.401, 0.317, 0.276,
-    0.529, 0.473, 0.441, 0.404, 0.381, 0.370, 0.362, 0.410, 0.392, 0.316, 0.272,
-    0.555, 0.503, 0.473, 0.440, 0.423, 0.414, 0.418, 0.446, 0.404, 0.335, 0.289,
-    0.582, 0.528, 0.499, 0.469, 0.457, 0.451, 0.470, 0.487, 0.432, 0.364, 0.310,
-    0.596, 0.546, 0.519, 0.492, 0.483, 0.479, 0.510, 0.516, 0.448, 0.372, 0.313};
+static constexpr int NT_CO = 11, NN_CO = 11;   /* the tables below: local constexpr copies in cool_co (device code) */
+#define N20_TCO {10, 20, 30, 50, 80, 100, 300, 600, 1000, 1500, 2000}
+#define N20_NCO {14.0, 14.5, 15.0, 15.5, 16.0, 16.5, 17.0, 17.5, 18.0, 18.5, 19.0}
+#define N20_L0CO {24.77, 24.38, 24.21, 24.03, 23.89, 23.82, \
+                            23.34238089, 22.99832519, 22.75384686, 22.56640625, 22.43740866}
+#define N20_LLTECO { \
+    21.08, 20.35, 19.94, 19.45, 19.01, 18.80, 17.81, 17.23, 16.86, 16.66, 16.55, \
+    21.09, 20.35, 19.95, 19.45, 19.01, 18.80, 17.81, 17.23, 16.86, 16.66, 16.55, \
+    21.11, 20.37, 19.96, 19.46, 19.01, 18.80, 17.81, 17.23, 16.86, 16.66, 16.55, \
+    21.18, 20.40, 19.98, 19.47, 19.02, 18.81, 17.82, 17.23, 16.87, 16.66, 16.55, \
+    21.37, 20.51, 20.05, 19.52, 19.05, 18.83, 17.82, 17.23, 16.87, 16.66, 16.55, \
+    21.67, 20.73, 20.23, 19.64, 19.13, 18.90, 17.85, 17.25, 16.88, 16.67, 16.56, \
+    22.04, 21.05, 20.52, 19.87, 19.32, 19.06, 17.92, 17.28, 16.90, 16.69, 16.58, \
+    22.44, 21.42, 20.86, 20.19, 19.60, 19.33, 18.08, 17.38, 16.97, 16.75, 16.63, \
+    22.87, 21.82, 21.24, 20.55, 19.95, 19.66, 18.34, 17.59, 17.15, 16.91, 16.78, \
+    23.30, 22.23, 21.65, 20.94, 20.32, 20.03, 18.67, 17.89, 17.48, 17.26, 17.12, \
+    23.76, 22.66, 22.06, 21.35, 20.71, 20.42, 19.03, 18.26, 17.93, 17.74, 17.61}
+#define N20_NHALFCO { \
+    3.29, 3.49, 3.67, 3.97, 4.30, 4.46, 5.17, 5.47, 5.53, 5.30, 4.70, \
+    3.27, 3.48, 3.66, 3.96, 4.30, 4.45, 5.16, 5.47, 5.53, 5.30, 4.70, \
+    3.22, 3.45, 3.64, 3.94, 4.29, 4.45, 5.16, 5.47, 5.53, 5.30, 4.70, \
+    3.07, 3.34, 3.56, 3.89, 4.26, 4.42, 5.15, 5.46, 5.52, 5.30, 4.70, \
+    2.72, 3.09, 3.35, 3.74, 4.16, 4.34, 5.13, 5.45, 5.51, 5.29, 4.68, \
+    2.24, 2.65, 2.95, 3.42, 3.92, 4.14, 5.06, 5.41, 5.48, 5.26, 4.64, \
+    1.74, 2.15, 2.47, 2.95, 3.49, 3.74, 4.86, 5.30, 5.39, 5.17, 4.53, \
+    1.24, 1.65, 1.97, 2.45, 3.00, 3.25, 4.47, 5.02, 5.16, 4.94, 4.27, \
+    0.742, 1.15, 1.47, 1.95, 2.50, 2.75, 3.98, 4.57, 4.73, 4.52, 3.84, \
+    0.242, 0.652, 0.966, 1.45, 2.00, 2.25, 3.48, 4.07, 4.24, 4.03, 3.35, \
+    -0.258, 0.152, 0.466, 0.95, 1.50, 1.75, 2.98, 3.57, 3.74, 3.53, 2.85}
+#define N20_ALPHACO { \
+    0.439, 0.409, 0.392, 0.370, 0.361, 0.357, 0.385, 0.437, 0.428, 0.354, 0.322, \
+    0.436, 0.407, 0.391, 0.368, 0.359, 0.356, 0.385, 0.437, 0.427, 0.354, 0.322, \
+    0.428, 0.401, 0.385, 0.364, 0.356, 0.352, 0.383, 0.436, 0.427, 0.352, 0.320, \
+    0.416, 0.388, 0.373, 0.353, 0.347, 0.345, 0.380, 0.434, 0.425, 0.349, 0.316, \
+    0.416, 0.378, 0.360, 0.338, 0.332, 0.330, 0.371, 0.429, 0.421, 0.341, 0.307, \
+    0.450, 0.396, 0.367, 0.334, 0.322, 0.317, 0.355, 0.419, 0.414, 0.329, 0.292, \
+    0.492, 0.435, 0.403, 0.362, 0.339, 0.329, 0.343, 0.406, 0.401, 0.317, 0.276, \
+    0.529, 0.473, 0.441, 0.404, 0.381, 0.370, 0.362, 0.410, 0.392, 0.316, 0.272, \
+    0.555, 0.503, 0.473, 0.440, 0.423, 0.414, 0.418, 0.446, 0.404, 0.335, 0.289, \
+    0.582, 0.528, 0.499, 0.469, 0.457, 0.451, 0.470, 0.487, 0.432, 0.364, 0.310, \
+    0.596, 0.546, 0.519, 0.492, 0.483, 0.479, 0.510, 0.516, 0.448, 0.372, 0.313}
 
-inline int seg(const double* x, int n, double v)
+KOKKOS_INLINE_FUNCTION int seg(const double* x, int n, double v)
 {
     if (v < x[0]) return 0;
     if (v > x[n - 1]) return n - 2;
@@ -317,17 +321,19 @@ inline int seg(const double* x, int n, double v)
     while (v > x[i]) i++;
     return std::max(i - 1, 0);
 }
-inline double lin(double x0, double x1, double y0, double y1, double x) { return y0 + (y1 - y0) / (x1 - x0) * (x - x0); }
-inline double lin2(int iT, int iN, const double* d, double T, double N)
+KOKKOS_INLINE_FUNCTION double lin(double x0, double x1, double y0, double y1, double x) { return y0 + (y1 - y0) / (x1 - x0) * (x - x0); }
+KOKKOS_INLINE_FUNCTION double lin2(const double* TCO, const double* NCO, int iT, int iN, const double* d, double T, double N)
 {
     double a = lin(TCO[iT], TCO[iT + 1], d[iN * NT_CO + iT], d[iN * NT_CO + iT + 1], T);
     double b = lin(TCO[iT], TCO[iT + 1], d[(iN + 1) * NT_CO + iT], d[(iN + 1) * NT_CO + iT + 1], T);
     return lin(NCO[iN], NCO[iN + 1], a, b, N);
 }
 
-double cool_co(double nH, double T, double xe, double xHI, double xH2, double xCO, double dvdr)
+KOKKOS_INLINE_FUNCTION double cool_co(double nH, double T, double xe, double xHI, double xH2, double xCO, double dvdr)
 {
     if (xCO <= 0.0) return 0.0;
+    constexpr double TCO[NT_CO] = N20_TCO, NCO[NN_CO] = N20_NCO, L0CO[NT_CO] = N20_L0CO;
+    constexpr double LLTECO[NN_CO * NT_CO] = N20_LLTECO, NHALFCO[NN_CO * NT_CO] = N20_NHALFCO, ALPHACO[NN_CO * NT_CO] = N20_ALPHACO;
     const double mCO = 4.68e-23, Lmax = 3.086e20;
     double grad = std::max(dvdr, std::sqrt(2.0 * KB * T / mCO) / Lmax);
     double Neff = nH * xCO / grad;
@@ -338,15 +344,15 @@ double cool_co(double nH, double T, double xe, double xHI, double xH2, double xC
     double neff = nH * (xH2 + 1.75 * r4 * xHI + 680.1 / r4 * xe);
     int iT = seg(TCO, NT_CO, T1), iN = seg(NCO, NN_CO, lN);
     double L0 = std::pow(10.0, -lin(TCO[iT], TCO[iT + 1], L0CO[iT], L0CO[iT + 1], T1));
-    double LLTE = std::pow(10.0, -lin2(iT, iN, LLTECO, T1, lN));
-    double nhalf = std::pow(10.0, lin2(iT, iN, NHALFCO, T1, lN));
-    double alpha = lin2(iT, iN, ALPHACO, T1, lN);
+    double LLTE = std::pow(10.0, -lin2(TCO, NCO, iT, iN, LLTECO, T1, lN));
+    double nhalf = std::pow(10.0, lin2(TCO, NCO, iT, iN, NHALFCO, T1, lN));
+    double alpha = lin2(TCO, NCO, iT, iN, ALPHACO, T1, lN);
     double inv = 1.0 / L0 + neff / LLTE + 1.0 / L0 * std::pow(neff / nhalf, alpha) * (1.0 - nhalf * L0 / LLTE);
     return neff * xCO * facT / inv;
 }
 
 // H2 ro-vibrational cooling (analytic fit valid over density, T and f_H2)
-double cool_h2rovib(double nH, double T, double xHI, double xH2)
+KOKKOS_INLINE_FUNCTION double cool_h2rovib(double nH, double T, double xHI, double xH2)
 {
     if (xH2 <= 0.0) return 0.0;
     double T3 = T * 1e-3, s3 = std::sqrt(T3);
@@ -360,7 +366,7 @@ double cool_h2rovib(double nH, double T, double xHI, double xH2)
 }
 
 // H2 collisional dissociation rate per H2 [s^-1] (H and H2 partners, density dependent)
-double zeta_cd_h2(double nH, double T, double xHI, double xH2)
+KOKKOS_INLINE_FUNCTION double zeta_cd_h2(double nH, double T, double xHI, double xH2)
 {
     if (T <= 7.0e2) return 0.0;
     double Ti = 1.0 / T, l4 = std::log10(T * 1e-4);
@@ -377,7 +383,7 @@ double zeta_cd_h2(double nH, double T, double xHI, double xH2)
 }
 
 // CR heating per primary ionization in molecular gas [eV]
-double q_cr_h2(double nH)
+KOKKOS_INLINE_FUNCTION double q_cr_h2(double nH)
 {
     double l = std::log10(nH);
     if (l < 2.0) return 10.0;
@@ -388,7 +394,7 @@ double q_cr_h2(double nH)
 }
 
 // equilibrium dust temperature: UV + optical + blackbody + gas collisions = IR emission
-double dust_temp(const ChemCell& c, double T, double Zd)
+KOKKOS_INLINE_FUNCTION double dust_temp(const ChemCell& c, double T, double Zd)
 {
     if (Zd <= 0.0) return c.n20_tbb;
     const double C6 = 2.0e-25 * Zd / 100.0 * CLIGHT * ARAD;   // sigma_IR(T_d) c a T_d^4 = C6 T_d^6
@@ -407,10 +413,11 @@ double dust_temp(const ChemCell& c, double T, double Zd)
     return td;
 }
 
-}  // namespace
+}  // namespace n20
+using namespace n20;
 
 // ===========================================================================
-void n20_cell_defaults(ChemCell& c)
+KOKKOS_INLINE_FUNCTION void n20_cell_defaults(ChemCell& c)
 {
     c.dvdr = 0.0;
     c.Zg = 1.0;
@@ -422,7 +429,7 @@ void n20_cell_defaults(ChemCell& c)
 }
 
 // ===========================================================================
-void cxx_calc_photo_net20(ChemCell& c)
+KOKKOS_INLINE_FUNCTION void cxx_calc_photo_net20(ChemCell& c)
 {
     const double Zd = std::max(c.dust_to_gas_ratio, 0.0);
     const double chi_pe0 = std::max(c.G0, 0.0) / 1.7, chi_lw0 = std::max(c.G0_LW, 0.0) / 1.7;
@@ -464,7 +471,7 @@ void cxx_calc_photo_net20(ChemCell& c)
 }
 
 // ===========================================================================
-int n20_solve_state(double xH2, double xHp, double energy, ChemCell& c, N20State& s)
+KOKKOS_INLINE_FUNCTION int n20_solve_state(double xH2, double xHp, double energy, ChemCell& c, N20State& s)
 {
     if (!(energy > 0.0) || !(c.yn > 0.0)) return 1;
     s.xH2 = std::min(std::max(xH2, 0.0), 0.5);
@@ -493,7 +500,7 @@ int n20_solve_state(double xH2, double xHp, double energy, ChemCell& c, N20State
         double xe_new;
         if (T >= TT1) {
             double lhe, lme, xhe, xme;
-            cie(T, &lhe, &lme, &xhe, &xme);
+            cie(*c.tab, T, &lhe, &lme, &xhe, &xme);
             xe_new = s.xHp + xhe + q.Zg * xme;
             xcp = xcp_of(xe_new, k, q);
             xmh = 0.0;
@@ -525,7 +532,7 @@ int n20_solve_state(double xH2, double xHp, double energy, ChemCell& c, N20State
 }
 
 // ===========================================================================
-void n20_source_terms(const N20State& s, ChemCell& c, double* dxH2, double* dxHp, double* dedt)
+KOKKOS_INLINE_FUNCTION void n20_source_terms(const N20State& s, ChemCell& c, double* dxH2, double* dxHp, double* dedt)
 {
     const double nH = c.yn, T = std::max(s.T, TFLOOR);
     TCoef k;
@@ -555,6 +562,7 @@ void n20_source_terms(const N20State& s, ChemCell& c, double* dxH2, double* dxHp
     double agr_h = 0.0;
     if (Zd > 0.0) {
         double psi_gr = G0 * k.sqT / (ne + 1e-50) + 1e-50;
+        constexpr double CF_HP[7] = N20_CF_HP;
         agr_h = alpha_gr(psi_gr, k.gr_h, k.lnT, CF_HP, Zd);
     }
     *dxHp = (zpi_h + zcr_h + zci) * s.xHI - (k.a_rr * ne + agr_h * nH) * s.xHp;
@@ -610,7 +618,7 @@ void n20_source_terms(const N20State& s, ChemCell& c, double* dxH2, double* dxHp
     c.tdust = dust_temp(c, T, Zd);
     const double l_gd = ALPHA_GD * std::sqrt(T) * (T - c.tdust) * Zd;
     double lhe, lme, xhe, xme;
-    cie(T, &lhe, &lme, &xhe, &xme);
+    cie(*c.tab, T, &lhe, &lme, &xhe, &xme);
     const double l_cie = lhe + Zg * lme;
     const double S = 1.0 / (1.0 + std::exp(-10.0 * (T - 0.5 * (TT1 + TT2)) / (TT2 - TT1)));
 
@@ -647,4 +655,4 @@ void n20_source_terms(const N20State& s, ChemCell& c, double* dxH2, double* dxHp
     *dedt = -sum;
 }
 
-#endif
+#endif /* CHEM_NET20_FUNCTIONS_H */

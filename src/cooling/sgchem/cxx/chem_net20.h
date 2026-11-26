@@ -15,15 +15,15 @@ struct N20State {
 };
 
 // one-time per-cell defaults of the net-20 fields
-void n20_cell_defaults(ChemCell& c);
+KOKKOS_INLINE_FUNCTION void n20_cell_defaults(ChemCell& c);
 
 // fields, CR attenuation and dust heating from G0/G0_LW, the pixel columns and Z'_d (once per cell call)
-void cxx_calc_photo_net20(ChemCell& c);
+KOKKOS_INLINE_FUNCTION void cxx_calc_photo_net20(ChemCell& c);
 
 // joint T / x_e fixed point and equilibrium C, O, e species; 0 ok, 1 bad input
-int n20_solve_state(double xH2, double xHp, double energy, ChemCell& c, N20State& s);
+KOKKOS_INLINE_FUNCTION int n20_solve_state(double xH2, double xHp, double energy, ChemCell& c, N20State& s);
 
 // d x_H2/dt, d x_H+/dt [s^-1] and d e/dt [erg cm^-3 s^-1]; fills c.lambda / c.lambda_chem and c.tdust
-void n20_source_terms(const N20State& s, ChemCell& c, double* dxH2, double* dxHp, double* dedt);
+KOKKOS_INLINE_FUNCTION void n20_source_terms(const N20State& s, ChemCell& c, double* dxH2, double* dxHp, double* dedt);
 
 #endif

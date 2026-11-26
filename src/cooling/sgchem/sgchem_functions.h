@@ -160,6 +160,18 @@ KOKKOS_INLINE_FUNCTION void chem_cxx_read_outputs(const ChemCell &c, struct Chem
 #endif
 }
 
+#if CHEMISTRYNETWORK == 20
+/* final temperature and equilibrium CO of the (evolved or forced) state of the cell; 0 ok, 4 if the state has no solution */
+KOKKOS_INLINE_FUNCTION int chem_cxx_net20_finish(ChemCell &c, double *abundances, double energy, double *temp)
+{
+    N20State s;
+    if (n20_solve_state(abundances[C20_IH2], abundances[C20_IHP], energy, c, s)) {return 4;}
+    abundances[ICO] = s.xCO;
+    *temp = s.T;
+    return 0;
+}
+#endif
+
 #if CHEMISTRYNETWORK == 18
 KOKKOS_INLINE_FUNCTION double chem_cxx_net18_temp(const double *abundances, double energy, double yn, double abhe)
 {
@@ -553,7 +565,7 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
 #if CHEMISTRYNETWORK == 18
     temp = chem_cxx_net18_temp(ab, energy, c.yn, c.abhe);
 #elif CHEMISTRYNETWORK == 20
-    chem_cxx_net20_finish(ab, energy, &temp);
+    {int rc20 = chem_cxx_net20_finish(c, ab, energy, &temp); if(rc20 != 0 && rep->rc == 0) {rep->rc = rc20;}} /* the host stops the run (endrun 78104) */
 #else
     temp = chem_cxx_calc_temp(sg, ab[IH2], in.abhe, energy / (BOLTZMANN_CGS * (1.0 + ABHE - ab[IH2] + sgchem_temperature_electrons(ab, &in)) * yn));
 #endif
@@ -574,7 +586,11 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
 #ifdef OUTPUT_SGCHEM_RADIATION_FIELDS
     cell[i].ShieldFacDust = (float) out.fac_shield_dust;
 #endif
+#if CHEMISTRYNETWORK == 20
+    cell[i].Ne = c.n20_xe;   /* the equilibrium x_e of this cell's solve */
+#else
     cell[i].Ne = sgchem_electrons(ab, &in);
+#endif
 #if defined(RADTRANSFER) && defined(RT_INFRARED)
     sgchem_rt_cooling_to_infrared(i, out.lambda, temp);
 #endif

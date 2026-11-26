@@ -26,6 +26,10 @@
 #include "chem_types.h"
 #include "chem_tables_data.h"
 #include "rates_gen.h"
+#if CHEMISTRYNETWORK == 20
+#include "chem_net20_cie.h"
+static_assert(CHEM20_NCIE == CHEM_N20_NCIE, "CHEM_N20_NCIE (chem_types.h) must equal the table length");
+#endif
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -94,6 +98,7 @@ struct ChemTableStore {
     tvec temp_table, gamma_table, eh2_table;
     tvec hng;
     tvec h2_rv_heat, vis_co_columns, vis_h2_columns, vis_co_factors;
+    tvec n20_cie[5];
 };
 
 // Fortran a(i,j) with i fast, leading dimension ld -> writable reference
@@ -625,6 +630,12 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
     S->vis_co_columns.assign(dat_vis_co_columns, dat_vis_co_columns + sizeof(dat_vis_co_columns) / sizeof(double));
     S->vis_h2_columns.assign(dat_vis_h2_columns, dat_vis_h2_columns + sizeof(dat_vis_h2_columns) / sizeof(double));
     S->vis_co_factors.assign(dat_vis_co_factors, dat_vis_co_factors + sizeof(dat_vis_co_factors) / sizeof(double));
+#if CHEMISTRYNETWORK == 20
+    {
+        const double* src[5] = {chem20_cie_log10T, chem20_cie_log10_lam_he, chem20_cie_log10_lam_met, chem20_cie_xe_he, chem20_cie_xe_met};
+        for (int k = 0; k < 5; k++) S->n20_cie[k].assign(src[k], src[k] + CHEM20_NCIE);
+    }
+#endif
 
     // ---- data files ----
     if (cfg.wss_cie && read_wss(dir, *S))    { delete S; return 1; }
@@ -689,6 +700,10 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
     T.h2_rv_heat = S->h2_rv_heat.data();
     T.vis_co_columns = S->vis_co_columns.data(); T.vis_h2_columns = S->vis_h2_columns.data();
     T.vis_co_factors = S->vis_co_factors.data();
+#if CHEMISTRYNETWORK == 20
+    T.n20_cie_log10T = S->n20_cie[0].data(); T.n20_cie_log10_lam_he = S->n20_cie[1].data(); T.n20_cie_log10_lam_met = S->n20_cie[2].data();
+    T.n20_cie_xe_he = S->n20_cie[3].data(); T.n20_cie_xe_met = S->n20_cie[4].data();
+#endif
     return 0;
 }
 

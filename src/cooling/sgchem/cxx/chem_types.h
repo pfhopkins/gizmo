@@ -67,6 +67,7 @@
 #define CHEM_IMAX_COH2   181
 #define CHEM_NCHI        200    /* isrf.h chi tables */
 #define CHEM_NHNG        125    /* highn_gamma.h */
+#define CHEM_N20_NCIE    201    /* chem_net20_cie.h CHEM20_NCIE */
 
 // ---- physical constants ----
 // NOT the decimal values in sgchem_consts.h: those macros are spelled
@@ -229,6 +230,9 @@ struct ChemTables {
     const double* vis_co_columns;     // Visser+09 CO shielding: N_CO [47], N_H2 [42], factors [47 x 42]
     const double* vis_h2_columns;
     const double* vis_co_factors;
+    // network 20 CIE tables (chem_net20_cie.h): log10 T, He and metal cooling, electrons
+    const double* n20_cie_log10T; const double* n20_cie_log10_lam_he; const double* n20_cie_log10_lam_met;
+    const double* n20_cie_xe_he; const double* n20_cie_xe_met;
 
     // opaque owner (non-null only for C++-built tables; see chem_tables_build.cc)
     void* owner;
@@ -540,7 +544,7 @@ KOKKOS_INLINE_FUNCTION int chem_rhs_net17(double t, const double* y, double* ydo
 KOKKOS_INLINE_FUNCTION int chem_rhs_net15(double t, const double* y, double* ydot, ChemCell& c);
 KOKKOS_INLINE_FUNCTION int chem_rhs_net16(double t, const double* y, double* ydot, ChemCell& c);
 KOKKOS_INLINE_FUNCTION int chem_rhs_net3 (double t, const double* y, double* ydot, ChemCell& c);
-int chem_rhs_net20(double t, const double* y, double* ydot, ChemCell& c);
+KOKKOS_INLINE_FUNCTION int chem_rhs_net20(double t, const double* y, double* ydot, ChemCell& c);
 
 // ---------------------------------------------------------------------------
 // Binding to the Fortran /coolr/ COMMON, for use with the Fortran leaf kernels

@@ -39,15 +39,14 @@ KOKKOS_INLINE_FUNCTION double sgchem_temperature_electrons(const double *ab, con
 #endif
 }
 
-/* electrons per H; species not tracked by the network count as singly ionized at their full pool */
+/* electrons per H; species not tracked by the network count as singly ionized at their full pool (network 20: the
+   equilibrium x_e of the solve, ChemCell n20_xe, taken by the callers) */
+#if CHEMISTRYNETWORK != 20
 KOKKOS_INLINE_FUNCTION double sgchem_electrons(const double *ab, const struct ChemInputs *in)
 {
 #if CHEMISTRYNETWORK == 18
     (void)in;
     return n18_electrons_trac(ab);
-#elif CHEMISTRYNETWORK == 20
-    (void)ab; (void)in;
-    return chem_cxx_net20_electrons();   /* equilibrium x_e of the cell just finished */
 #elif CHEMISTRYNETWORK == 5 || CHEMISTRYNETWORK == 17
     return sgchem_temperature_electrons(ab, in); /* the network's own count */
 #elif CHEMISTRYNETWORK == 15 || CHEMISTRYNETWORK == 16
@@ -56,6 +55,7 @@ KOKKOS_INLINE_FUNCTION double sgchem_electrons(const double *ab, const struct Ch
     return ab[IHP] + ab[IDP] + ab[IHEP] + ab[IC] + ab[IO] + ab[ISi] + ab[IHCOP] + 2.0*ab[ISIPP] + ab[ICH3P] + 2.0*ab[IHEPP];
 #endif
 }
+#endif
 
 /* uniform ISRF-shaped (Draine 1978) field of strength G0 (6-13.6 eV) and G0_LW (11.2-13.6 eV), Habing units: band energies
    through the shared chem_fuv_field_from_band_energy; no floor, the parameters are the field */
