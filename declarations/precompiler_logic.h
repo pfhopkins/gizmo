@@ -999,6 +999,11 @@
 #endif
 #endif
 
+#ifdef SUBCLOUD /* molecular clouds among the gas of the FOF groups (structure/subcloud/) */
+#if !defined(SUBFIND_HBT)
+#error "SUBCLOUD needs SUBFIND_HBT"
+#endif
+#endif
 #ifdef SUBCLUSTER /* star clusters inside the galaxies SUBFIND_HBT finds (structure/subcluster/) */
 #if !defined(SUBFIND_HBT)
 #error "SUBCLUSTER needs SUBFIND_HBT"
