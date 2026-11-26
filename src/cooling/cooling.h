@@ -34,6 +34,7 @@ struct CoolingSlotReport {
     int rc;                                                              /* SGChem solver failure code, 0 = none */
     long failure_retries, tnochem_finishes, dust_bisections;             /* SGChem D-59 retries and TNOCHEM finishes, D-61 bisections */
     long equilib_warnings;                                               /* SGChem network 17: comp_equilib warnings of the cell call */
+    int equilib_first_kind, equilib_first_id; double equilib_first_num, equilib_first_denom;   /* the first of them */
     int cr_capped; double cr_capped_de, cr_capped_ecr;                   /* CR ionisation heating capped at the CR energy */
     int check_dgr_ran, check_dgr_fail; double check_dgr_T, check_dgr_Tstored;   /* TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS */
 };

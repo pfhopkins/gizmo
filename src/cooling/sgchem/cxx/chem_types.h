@@ -309,7 +309,9 @@ struct ChemStats {
     long nan_states, excess_states, excess_species[CHEM_NSPEC_MAX], clip_excess_fail[CHEM_NSPEC_MAX];
     long failure_retries, tnochem_finishes;     // D-59: solver failures retried, failed retries finished via TNOCHEM
     long dust_iters, dust_bisections, dust_bisect_evals;   // D-61 dust-temperature solves
-    long equilib_warnings;                       // net 17 comp_equilib messages printed
+    long equilib_warnings;                       // net 17 comp_equilib warnings (the caller prints them)
+    int equilib_first_kind, equilib_first_id;    // the first: 1 creation without destruction, 2 impossible abundance; species
+    double equilib_first_num, equilib_first_denom;
 };
 
 struct ChemCell {

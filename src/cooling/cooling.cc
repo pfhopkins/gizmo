@@ -402,6 +402,13 @@ static void cooling_fold_reports(const struct CoolingSlotReport *r, int n)
 #endif
 #ifdef SGCHEM
         sgchem_cum_retries += r[j].failure_retries; sgchem_cum_tnochem += r[j].tnochem_finishes; sgchem_cum_bisections += r[j].dust_bisections;
+        if(r[j].equilib_warnings > 0) { /* the first 50 cells with comp_equilib warnings in full, per rank and run; then the per-step count only */
+            static long n_cells_printed = 0;
+            if(n_cells_printed++ < 50) {
+                if(r[j].equilib_first_kind == 1) {printf("comp_equilib: creation without destruction, species %d (cell ID=%llu, %ld warnings in its solve)\n", r[j].equilib_first_id, r[j].id, r[j].equilib_warnings);}
+                else {printf("comp_equilib: impossible abundance, species %d (%g/%g=%g; cell ID=%llu, %ld warnings in its solve)\n", r[j].equilib_first_id, r[j].equilib_first_num, r[j].equilib_first_denom, r[j].equilib_first_num / r[j].equilib_first_denom, r[j].id, r[j].equilib_warnings);}
+            }
+        }
         sgchem_cum_equilib += r[j].equilib_warnings;
         if(r[j].cr_capped) {static long n_capped = 0; if(n_capped++ == 0) {printf("SGCHEM: CR ionisation heating %g exceeds e_CR %g (ID %llu); capped at e_CR (first of possibly more)\n", r[j].cr_capped_de, r[j].cr_capped_ecr, r[j].id);}}
 #if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_RESOLVEDISM_TREECOL_PIXELS)
@@ -698,7 +705,7 @@ void cooling_parent_routine(void)
                 ThisTask, r - last_r, f - last_f, d - last_d, r, f, d);
             last_r = r; last_f = f; last_d = d;
         }
-        static long last_e = 0; long e = sgchem_cum_equilib; /* network 17: each cell call prints its first comp_equilib warning */
+        static long last_e = 0; long e = sgchem_cum_equilib; /* network 17: comp_equilib warnings (the first 50 cells printed in full by the fold) */
         if(e != last_e) {printf("SGCHEM: task %d: %ld comp_equilib warnings this step (cumulative %ld)\n", ThisTask, e - last_e, e); last_e = e;}
     }
 #endif
