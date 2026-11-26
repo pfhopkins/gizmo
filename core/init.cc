@@ -190,6 +190,9 @@ void init(void)
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
     All.TimeNextOnTheFlyFoF = All.TimeBegin;
 #endif
+#if defined(FOF) && defined(SUBFIND_HBT)
+    All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.TimeBegin * All.TimeBetOnTheFlySubfind : All.TimeBegin + All.TimeBetOnTheFlySubfind;
+#endif
 
     for(i = 0; i < GRAVCOSTLEVELS; i++) {All.LevelToTimeBin[i] = 0;}
 

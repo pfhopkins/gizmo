@@ -199,6 +199,7 @@
 #SUBFIND_HBT_BACKGROUND_BY_LENGTH   # background subhalo = candidate with the most members in the group (default: largest summed previous length, as GADGET-4)
 #SUBFIND_HBT_NO_TREE_FALLBACK       # merger-tree links only through the 16 most-bound members of the rank types (default: a subhalo none of whose tracked members is found again is linked through all its shared members, flagged)
 #SUBFIND_HBT_NO_LINEAGE             # match previous members by exact (ID, child) key only (default: a split child or spawned star inherits from its nearest ancestor in the previous groups)
+#                                   # parameter TimeBetOnTheFlySubfind (optional, default 0: off): catalogue-only calls of the finders between snapshots, written to groups_1000, groups_1001, ...; OutputDir/hbt_catalogues.txt lists all catalogues
 #SUBCLUSTER                         # star clusters of every FOF group, each with its host subhalo (structure/subcluster/): stars-only FOF, bound multiples first, unbinding with the gas as external potential; own catalogue groups_NNN/subcluster_tab_NNN.hdf5 with host references; clusters of the previous catalogue are tracked through their member keys. Needs SUBFIND_HBT. Runs on task 0
 #SUBCLUSTER_LINK_LENGTH_PC=1.0      # physical linking length [pc]
 #SUBCLUSTER_MIN_STARS=10            # smallest cluster (linked and bound stars)
