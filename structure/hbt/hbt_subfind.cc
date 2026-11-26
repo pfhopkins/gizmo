@@ -521,7 +521,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
                prevnum, num, nwithdesc, nprev, ndescfb, nwithprog, (long long)ns, nprogfb, nrows);
     }
 #ifdef SUBCLUSTER
-    {   /* star clusters in every subhalo and in every group's unbound stars */
+    {   /* star clusters of every FOF group, with their host subhaloes */
         std::vector<long long> sgroup(ns + 1), sfirst(ns + 1), slen(ns + 1); std::vector<double> spos(3 * ns + 3); std::vector<unsigned long long> smb(ns + 1), smc(ns + 1);
         for(size_t g = 0; g < ng; g++)
         {

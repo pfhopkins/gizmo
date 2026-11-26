@@ -323,7 +323,7 @@ int main()
         const double m[8] = {1, 1, 1, 3, 2, 2, 0.5, 0.5}; const long all8[8] = {0, 1, 2, 3, 4, 5, 6, 7};
         const long long s1[8] = {7, 7, 7, 2, -1, -1, 5, 5};      /* 7: 3, 2: 3, none: 4, 5: 1  -> none */
         check("T-S12 most mass bound to no subhalo: host -1", subcluster_majority_host(all8, 8, m, s1) == -1, 0, 0);
-        const long long s2[8] = {7, 7, 7, 2, 5, 5, 5, 9};        /* 7: 3, 2: 3, 5: 4.5 -> 5 although 7 has more stars */
+        const long long s2[8] = {7, 7, 7, 2, 5, 5, 9, 9};        /* 7: 3 (three stars), 2: 3, 5: 4 (two stars), 9: 1 -> 5 */
         check("T-S12 mass decides, not the star count (5)", subcluster_majority_host(all8, 8, m, s2) == 5, 0, 0);
         const long long s3[8] = {7, 7, 7, 2, 9, 9, 4, 4};        /* 7: 3, 2: 3, 9: 4 ... 9 wins; without the last four: tie 7 / 2 -> 2 */
         check("T-S12 equal mass: the lower subhalo number (2)", subcluster_majority_host(all8, 4, m, s3) == 2, 0, 0);
@@ -331,6 +331,11 @@ int main()
         check("T-S12 equal mass of a subhalo and of the unbound stars: the subhalo (6)", subcluster_majority_host(all8, 4, m, s4) == 6, 0, 0);
         const long rev[4] = {3, 2, 1, 0};
         check("T-S12 the member order does not matter", subcluster_majority_host(rev, 4, m, s3) == 2 && subcluster_majority_host(rev, 4, m, s4) == 6, 0, 0);
+        const double mf[5] = {0.1, 0.2, 0.3, 0.6, 1e-3}; const long long sf[5] = {8, 8, 8, 4, 4}; const long o1[4] = {0, 1, 2, 3}, o2[4] = {2, 0, 3, 1}, o3[4] = {3, 2, 1, 0};   /* 0.1 + 0.2 + 0.3 against 0.6: the sum depends on the order unless it is fixed */
+        const long long r1 = subcluster_majority_host(o1, 4, mf, sf);
+        check("T-S12 sums that are not exact: the same host for every member order", r1 == subcluster_majority_host(o2, 4, mf, sf) && r1 == subcluster_majority_host(o3, 4, mf, sf), (double)r1, (double)r1);
+        const double m3[3] = {2, 2, 2}; const long long s5[3] = {-1, 9, 4}; const long o5[3] = {0, 1, 2};
+        check("T-S12 three equal shares (unbound, 9, 4): the lower subhalo number (4)", subcluster_majority_host(o5, 3, m3, s5) == 4, 0, 0);
         check("T-S12 no member: -1", subcluster_majority_host(all8, 0, m, s3) == -1, 0, 0);
     }
     printf("failures=%d\n", nfail);

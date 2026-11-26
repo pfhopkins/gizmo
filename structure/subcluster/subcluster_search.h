@@ -27,7 +27,7 @@ struct subcluster_catalogue
     long member_end(long c) const {return (c + 1 < ncluster()) ? member_offset[c + 1] : (long)member.size();}
 };
 
-/* host of a cluster found in a search over a whole FOF group: the subhalo holding most of the members' mass; sub[p]: subhalo of
+/* host of a cluster found in a search over a whole FOF group: the subhalo holding the largest share of the members' mass; sub[p]: subhalo of
    particle p, -1: bound to none. Equal mass: a subhalo before -1, then the lower number. No member: -1. */
 static inline long long subcluster_majority_host(const long *member, long n, const double *mass, const long long *sub)
 {

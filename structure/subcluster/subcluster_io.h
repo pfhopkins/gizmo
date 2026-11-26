@@ -10,7 +10,7 @@
    /Cluster     ClusterLen, ClusterOffset, ClusterMass, ClusterPos, ClusterVel, ClusterHalfmassRad, ClusterVelDisp,
                 ClusterJacobiRad (0: undefined), ClusterHostDistance, ClusterGasMass, ClusterAge{Mean,Std,Min,Max},
                 ClusterMetallicity{Mean,Std,Min,Max}, ClusterNmultiples, ClusterMostBoundKey, ClusterHostSubhaloNr
-                (the subhalo with most of the member mass; -1: most of it bound to no subhalo), ClusterHostGroupNr, ClusterHostMostBoundKey,
+                (the subhalo with the largest share of the member mass; -1: the largest share is bound to no subhalo), ClusterHostGroupNr, ClusterHostMostBoundKey,
                 ClusterPrevNr (-1: none), ClusterTracked
    /IDs         ParticleIDs, ParticleChildIDsNumber: members, cluster after cluster, most bound first
    /Multiples   MultipleCluster, MultipleMemberA, MultipleMemberB (index into /IDs, or -(row + 1)),
