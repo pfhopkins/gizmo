@@ -4,6 +4,7 @@
    multiples, gas near its stars as a constant external potential, unbinding of the candidate's nodes (single stars and
    centres of mass of multiples) with hbt_unbind_ext, expansion to stars, properties. See subcluster_core.h.
    The catalogue is appended to, so several hosts (and the tracking pass of subcluster_track.h) fill one catalogue. */
+#include <utility>
 #include "subcluster_core.h"
 #include "../hbt/hbt_tree_potential.h"
 
@@ -25,6 +26,24 @@ struct subcluster_catalogue
     long ncluster() const {return (long)nstar.size();}
     long member_end(long c) const {return (c + 1 < ncluster()) ? member_offset[c + 1] : (long)member.size();}
 };
+
+/* host of a cluster found in a search over a whole FOF group: the subhalo holding most of the members' mass; sub[p]: subhalo of
+   particle p, -1: bound to none. Equal mass: a subhalo before -1, then the lower number. No member: -1. */
+static inline long long subcluster_majority_host(const long *member, long n, const double *mass, const long long *sub)
+{
+    std::vector<std::pair<long long, double> > v((size_t)(n > 0 ? n : 0));
+    for(long j = 0; j < n; j++) {v[j] = std::make_pair(sub[member[j]], mass[member[j]]);}
+    std::sort(v.begin(), v.end());   /* by subhalo, then by mass: the sums do not depend on the member order */
+    long long best = -1; double mbest = -1;
+    for(size_t i = 0; i < v.size();)
+    {
+        size_t j = i; double m = 0;
+        for(; j < v.size() && v[j].first == v[i].first; j++) {m += v[j].second;}
+        if(m > mbest || (m == mbest && best < 0)) {best = v[i].first; mbest = m;}   /* ascending numbers: an equal later one does not replace a subhalo */
+        i = j;
+    }
+    return best;
+}
 
 /* mass of the particles list[0..n) within comoving distance R of centre */
 static inline double subcluster_enclosed_mass(const hbt_particles &q, const long *list, long n, const double *centre, double box, double R)

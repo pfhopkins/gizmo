@@ -28,6 +28,7 @@ typedef struct
     long unbind_min_removed;   /* per-pass minimum of the unbinding (hbt_unbind_params.min_removed_per_pass) */
     long min_host_stars;       /* a host with fewer stars is not searched */
     double min_host_stellar_mass; /* a host with less stellar mass is not searched (0: off) */
+    int search_per_host;       /* 0: one star search over each FOF group, host = subhalo with most member mass; 1: each subhalo and each group's unbound stars by themselves */
     int track_previous;        /* 1: previous clusters without descendant are tried again from their own surviving stars (subcluster_track.h) */
 } subcluster_params;
 /* Stated, not parameters: min_stars is both the FOF and the bound-star threshold; the half-mass radius holds half the
@@ -42,7 +43,7 @@ static inline subcluster_params subcluster_params_default(double pc)
     subcluster_params p;
     p.link_length = 1.0 * pc; p.min_stars = 10; p.find_multiples = 1; p.multiple_isolation = 3.0;
     p.gas_in_binding_energy = 1; p.gas_attach_length = 1.0 * pc; p.star_softening = 0.1 * pc; p.star_softening_override = 0; p.kernel_radius_per_softening = 2.8; p.jacobi_factor = 3.0; p.unbind_min_removed = 1;
-    p.min_host_stars = p.min_stars; p.min_host_stellar_mass = 0.; p.track_previous = 1;   /* Q8 (Uli 2026-11-23): host threshold = cluster minimum, mass threshold off */
+    p.min_host_stars = p.min_stars; p.min_host_stellar_mass = 0.; p.track_previous = 1; p.search_per_host = 0;   /* Q8 (Uli 2026-11-23): host threshold = cluster minimum, mass threshold off */
     return p;
 }
 
