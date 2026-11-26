@@ -135,9 +135,8 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
         for(const auto &pp : prev.params) {if(prevnum == k && pp.first == "SearchPerHost" && !(pp.second == (double)sp.search_per_host))
             {printf("SUBCLUSTER: NOTE: the previous catalogue %d was searched %s, this one is not; a cluster it lists in two parts has one progenitor here\n", k, pp.second == 0 ? "over whole groups" : "host by host");}}
     }
-    subcluster_track_result tr;
+    subcluster_track_result tr; std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank;
     {
-        std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank;
         for(long long c = 0; c < nprevc; c++) {for(long long j = 0; j < prev.len[c]; j++) {tk.push_back(hbt_key_make(prev.id[prev.offset[c] + j], prev.child[prev.offset[c] + j])); tsub.push_back(c); trank.push_back(j);}}
         std::vector<long> work(tk.size() + 1);
         if(hbt_history_build(tk.data(), tsub.data(), trank.data(), (long)tk.size(), work.data()) != 0)
@@ -195,6 +194,22 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
     }
     snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_tab_%03d.hdf5", All.OutputDir, num, num);
     if(subcluster_write(fname, f) != 0) {printf("SUBCLUSTER: cannot write %s\n", fname); endrun(1214);}
+    /* tree links to the previous catalogue (file names as the subhalo link files); stale link files of this number go */
+    long long nwithdesc = 0, ndissolved = 0;
+    {
+        char dn[DEFAULT_PATH_BUFFERSIZE_TOUSE], pn[DEFAULT_PATH_BUFFERSIZE_TOUSE];
+        snprintf(dn, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_desc_%03d.hdf5", All.OutputDir, num, num); remove(dn);
+        snprintf(pn, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_prog_%03d.hdf5", All.OutputDir, num, num); remove(pn);
+        if(prevnum >= 0)
+        {
+            subcluster_links L; subcluster_link(hp, pkey.data(), mass.data(), cat, tk.data(), tsub.data(), trank.data(), (long)tk.size(), nprevc, L);
+            if(L.status != 0) {printf("SUBCLUSTER: links: cluster number out of range\n"); endrun(1215);}
+            snprintf(dn, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/subcluster_desc_%03d.hdf5", All.OutputDir, prevnum, prevnum);
+            if(subcluster_write_links(dn, pn, L, nprevc, cat.ncluster(), prevnum, num) != 0) {printf("SUBCLUSTER: cannot write the link files %s, %s\n", dn, pn); endrun(1216);}
+            for(long long c = 0; c < nprevc; c++) {nwithdesc += (L.desc[c] != HBT_NONE); ndissolved += L.dissolved[c];}
+            printf("SUBCLUSTER: links %03d -> %03d: %lld of %lld previous clusters have a descendant, %lld dissolved\n", prevnum, num, nwithdesc, nprevc, ndissolved);
+        }
+    }
     long long nstars = 0, nhoststars = 0; for(const sc_unit &H : hosts) {nhoststars += (long long)H.stars.size();}
     for(long c = 0; c < cat.ncluster(); c++) {nstars += cat.nstar[c];}
     if(nfailed_hosts > 0) {printf("SUBCLUSTER: WARNING: %ld hosts could not be searched\n", nfailed_hosts);}

@@ -224,4 +224,39 @@ static inline int subcluster_file_differences(const subcluster_file &a, const su
     return nd;
 }
 
+/* Link files of two cluster catalogues (names as the subhalo link files): desc file next to the previous catalogue
+   (/Cluster: ClusterNr, DescClusterNr, FirstDescClusterNr, NextProgClusterNr, DescByFallback, Dissolved), prog file next to
+   the current one (/Cluster: ClusterNr, ProgClusterNr, FirstProgClusterNr, NextDescClusterNr, ProgByFallback). -1: none.
+   Returns 0, or nonzero on failure. */
+static inline int subcluster_write_links(const char *desc_name, const char *prog_name, const subcluster_links &L, long long nprev, long long ncurr, long long prevnum, long long num)
+{
+    int bad = 0;
+    for(int which = 0; which < 2; which++)
+    {
+        const hid_t f = H5Fcreate(which ? prog_name : desc_name, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
+        if(f < 0) {return 1;}
+        const long long n = which ? ncurr : nprev, other = which ? prevnum : num; long long one = 1;
+        hid_t g = H5Gcreate2(f, "/Header", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        bad += sc_wr_attr(g, "Nclusters_ThisFile", H5T_NATIVE_LLONG, &n) + sc_wr_attr(g, "Nclusters_Total", H5T_NATIVE_LLONG, &n) + sc_wr_attr(g, "NumFiles", H5T_NATIVE_LLONG, &one);
+        bad += sc_wr_attr(g, which ? "ProgenitorCatalogueNumber" : "DescendantCatalogueNumber", H5T_NATIVE_LLONG, &other);
+        H5Gclose(g);
+        g = H5Gcreate2(f, "/Cluster", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        std::vector<long long> nr((size_t)n + 1), fl((size_t)n + 1), ds((size_t)n + 1);
+        for(long long q = 0; q < n; q++) {nr[q] = q; fl[q] = which ? L.prog_fallback[q] : L.desc_fallback[q]; ds[q] = which ? 0 : L.dissolved[q];}
+        bad += sc_wr(g, "ClusterNr", H5T_NATIVE_LLONG, nr.data(), n, 1);
+        if(which == 0)
+        {
+            bad += sc_wr(g, "DescClusterNr", H5T_NATIVE_LLONG, L.desc.data(), n, 1) + sc_wr(g, "FirstDescClusterNr", H5T_NATIVE_LLONG, L.first_desc.data(), n, 1);
+            bad += sc_wr(g, "NextProgClusterNr", H5T_NATIVE_LLONG, L.next_prog.data(), n, 1) + sc_wr(g, "DescByFallback", H5T_NATIVE_LLONG, fl.data(), n, 1) + sc_wr(g, "Dissolved", H5T_NATIVE_LLONG, ds.data(), n, 1);
+        }
+        else
+        {
+            bad += sc_wr(g, "ProgClusterNr", H5T_NATIVE_LLONG, L.prog.data(), n, 1) + sc_wr(g, "FirstProgClusterNr", H5T_NATIVE_LLONG, L.first_prog.data(), n, 1);
+            bad += sc_wr(g, "NextDescClusterNr", H5T_NATIVE_LLONG, L.next_desc.data(), n, 1) + sc_wr(g, "ProgByFallback", H5T_NATIVE_LLONG, fl.data(), n, 1);
+        }
+        H5Gclose(g); H5Fclose(f);
+    }
+    return bad;
+}
+
 #endif
