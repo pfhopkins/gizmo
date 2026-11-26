@@ -210,6 +210,11 @@
 #SUBCLUSTER_MULTIPLE_ISOLATION=3.0  # a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis)
 #SUBCLUSTER_NO_TRACKING             # do not try previous clusters again from their surviving stars
 #SUBCLUSTER_JACOBI_FACTOR=3.0       # Jacobi radius R (M_cl / (factor M_host(<R)))^(1/3), reported only
+#SUBCLOUD                           # molecular clouds among the gas of every FOF group (structure/subcloud/; needs SUBFIND_HBT): linked sets of dense molecular cells, boundness recorded only; own catalogue groups_NNN/subcloud_tab_NNN.hdf5 with host
+                                    # subhalo, stars and star clusters inside, and descendant/progenitor links between outputs (subcloud_desc / subcloud_prog) by shared gas mass through the (ID, child) lineage. All choices are optional
+                                    # parameter-file entries (defaults): SubcloudMinDensityNH (100 cm^-3), SubcloudMinH2Fraction (0.5), SubcloudMaxTemperature (0 = off), SubcloudLinkMode (1: kernel-radius linking; 0: fixed length),
+                                    # SubcloudLinkFactor (1.0), SubcloudLinkMaxPc (10), SubcloudLinkLengthPc (1), SubcloudMinCells (32), SubcloudMinMassMsun (100), SubcloudSearchWholeGroup (0: per subhalo and per group's unbound gas; 1: whole group),
+                                    # SubcloudMinSharedFraction (0.1), SubcloudLineage (1), SubcloudClusterMinFraction (0.5)
 #FOF_WRITE_KEYED_CATALOGUE          # also write groups_NNN/fof_subhalo_tab_NNN.hdf5: GADGET-4 dataset names, member keys (ID, child number) per type in group order (GroupOffsetType points into them)
 #FOF_DENSITY_SPLIT_TYPES=1+2+16+32  # bitflag: sum of 2^type for which the densities should be calculated seperately (i.e. if 1+2+16+32, fof densities are separately calculated for types 0,1,4,5, and shared for types 2,3)
 #FOF_GROUP_MIN_SIZE=32              # minimum number of identified members required to qualify as a 'group': default is 32
