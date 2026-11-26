@@ -11,8 +11,8 @@
 #include "../core/proto.h"
 
 #ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
-#ifndef HAVE_HDF5
-#error "STELLA_WRITE_STAR_BIRTH_RECORDS needs HDF5"
+#ifdef SGCHEM
+#include "../cooling/sgchem/sgchem_consts.h"
 #endif
 #if !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || !defined(METALS)
 #error "STELLA_WRITE_STAR_BIRTH_RECORDS needs GALSF_RESOLVEDISM_SAMPLE_IMF and METALS"
