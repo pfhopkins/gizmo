@@ -1279,6 +1279,17 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+        case IO_KETJU_CHAINID:   /* chain of a star (0: none): the star-cluster finder needs it in a snapshot run */
+#ifdef KETJU_REGULARIZATION
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    *ip++ = (MyIDType) P[pindex].KetjuChainID;
+                    n++;
+                }
+#endif
+            break;
+
         case IO_KETJU_REMNANT_TYPE:
 #ifdef KETJU_PN_REMNANT_TAG
             for(n = 0; n < pc; pindex++)
@@ -2435,6 +2446,7 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_ID:
         case IO_CHILD_ID:
         case IO_GENERATION_ID:
+        case IO_KETJU_CHAINID:
             bytes_per_blockelement = sizeof(MyIDType);
             break;
 
@@ -2884,6 +2896,7 @@ int get_datatype_in_block(enum iofields blocknr)
         case IO_ID:
         case IO_CHILD_ID:
         case IO_GENERATION_ID:
+        case IO_KETJU_CHAINID:
             typekey = 2;		/* native long long */
             break;
 
@@ -3070,6 +3083,7 @@ int get_values_per_blockelement(enum iofields blocknr)
 
         case IO_POPIII_STAR:
         case IO_KETJU_REMNANT_TYPE:
+        case IO_KETJU_CHAINID:
             values = 1;
             break;
 
@@ -3461,6 +3475,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
 
         case IO_POPIII_STAR:
         case IO_KETJU_REMNANT_TYPE:
+        case IO_KETJU_CHAINID:
             /* Star particles (Type 4) only — that's where the tag lives */
             for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
             return header.npart[4];
@@ -3885,6 +3900,12 @@ int blockpresent(enum iofields blocknr)
 
         case IO_KETJU_REMNANT_TYPE:
 #ifdef KETJU_PN_REMNANT_TAG
+            return 1;
+#endif
+            break;
+
+        case IO_KETJU_CHAINID:
+#ifdef KETJU_REGULARIZATION
             return 1;
 #endif
             break;
@@ -4601,6 +4622,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_KETJU_REMNANT_TYPE:
             strncpy(label, "KRMT", 4);
             break;
+        case IO_KETJU_CHAINID:
+            strncpy(label, "KCID", 4);
+            break;
         case IO_POPIII_STAR:
             strncpy(label, "P3ST", 4);
             break;
@@ -5139,6 +5163,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             break;
         case IO_KETJU_REMNANT_TYPE:
             strcpy(buf, "KetjuRemnantType");
+            break;
+        case IO_KETJU_CHAINID:
+            strcpy(buf, "KetjuChainID");
             break;
         case IO_POPIII_STAR:
             strcpy(buf, "PopIIIStar");

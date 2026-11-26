@@ -1712,6 +1712,7 @@ enum iofields
   IO_POPIII_STAR,
   IO_SHOCKMACHNUM,
   IO_STAR_MODEL,
+  IO_KETJU_CHAINID,
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 
