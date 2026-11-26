@@ -1633,17 +1633,10 @@ double sgchem_startup_electrons(int i);
 #ifdef SGCHEM_TEMPERATURE_FROM_CHEMISTRY_AT_SNAPSHOT_RESTART
 double sgchem_startup_temperature(int i);
 #endif
-#ifdef RADTRANSFER
-struct ChemFUVField sgchem_rt_field(int i, double *fac_uv, double *pix_att); /* host only */
-#ifdef RT_INFRARED
-void sgchem_rt_cooling_to_infrared(int i, const double *lambda, double temp); /* host only */
-#endif
-#ifdef RT_CHEM_PHOTOION
+#if defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION) /* the moment solver's per-cell chemistry inputs are in cooling/sgchem/sgchem_functions.h */
 void sgchem_rt_init(void);
-struct ChemInputs;
-void sgchem_rt_ionising_rates(int i, struct ChemInputs *in); /* host only */
-void sgchem_rt_absorbers(int i, const double *ab); /* host only */
-#endif
+double sgchem_rt_h2_ratio(void);
+void sgchem_rt_absorbers(int i, const double *ab); /* the start-up state of the absorbers, cell i of CellP */
 #endif
 #endif
 #ifdef CHIMES

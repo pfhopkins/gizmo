@@ -59,6 +59,9 @@ void chem_cxx_tables_init(const struct ChemInitParams* p)
     if (!g_sg) { int c = 3; sgchem_fatal_(&c); return; }
     std::memset((void*)g_sg, 0, sizeof(struct SGChemDeviceData));
     g_sg->tab = chem_cxx_tables();
+#if defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION)
+    g_sg->rt_r_h2 = sgchem_rt_h2_ratio();   /* sgchem_rt_init ran before the tables */
+#endif
 
     // init-time constants; per-cell fields are overwritten in chem_cxx_begin_cell
     ChemCell& c = g_sg->tmpl;

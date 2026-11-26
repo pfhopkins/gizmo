@@ -15,6 +15,9 @@
 #include "sgchem_hminus_bands.h"
 #include "../../gravity/gravtree_treecol_pixels.h"
 #include "cxx/chem_driver_functions.h"
+#ifdef RADTRANSFER
+#include "../../radiation/rt_functions.h"
+#endif
 #ifdef SGCHEM_UVB_TREECOL_SHIELDING
 #include "sgchem_uvb_shield.h"
 #endif
@@ -26,6 +29,7 @@
 struct SGChemDeviceData {
     ChemTables tab;   /* pointers into the shared-memory table storage */
     ChemCell tmpl;    /* init-time constants of every cell; tmpl.tab points at tab */
+    double rt_r_h2;   /* RADTRANSFER + RT_CHEM_PHOTOION, network 5: sigma_H2 per molecule / sigma_HI per atom over the ionising bins */
 };
 const struct SGChemDeviceData *sgchem_device_data(void);   /* host: the start-up copy (chem_gizmo_backend.cc) */
 void chem_cxx_tables_init(const struct ChemInitParams *p);
@@ -340,7 +344,9 @@ KOKKOS_INLINE_FUNCTION void sgchem_cr_ionisation_from_fluid(struct particle_data
     if(de > ecr) {rep->cr_capped = 1; rep->cr_capped_de = de; rep->cr_capped_ecr = ecr; de = ecr;} /* the host prints the first case */
     double q = 1. - de / ecr;
     for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {cell[i].CosmicRayEnergy[k] *= q; cell[i].CosmicRayEnergyPred[k] *= q; cell[i].CosmicRayFlux[k] *= q; cell[i].CosmicRayFluxPred[k] *= q;}
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
     sgchem_report_ledger(rep, LEDGER_E_CR_IONISATION_FROM_FLUID, de); sgchem_report_ledger(rep, LEDGER_E_CHEM_CR_IONISATION, DMAX(de_heat, 0));
+#endif
 }
 #endif
 
@@ -371,6 +377,118 @@ KOKKOS_INLINE_FUNCTION void sgchem_treecol_photoion_rates(const struct particle_
 }
 #endif
 
+#ifdef RADTRANSFER
+/* SGChem reads the moment solver's bins (GALSF_SINGLE_STARS_RT_TABLE_BANDS): G0, G0_LW and G0_dust; the band law matches
+   rt_kappa, so the transported field arrives attenuated */
+
+/* energy density of bin k [erg/cm^3] */
+KOKKOS_INLINE_FUNCTION double sgchem_rt_band_u_cgs(const struct particle_data *pp, const struct gas_cell_data *cell, int i, int k)
+{return cell[i].Rad_E_gamma[k] * (cell[i].Density * All.cf_a3inv / pp[i].Mass) * UNIT_PRESSURE_IN_CGS;}
+
+/* the stellar field of cell i, as sgchem_treecol_field with the bins in place of the pixels: the part along the M1 flux goes
+   to the pixel facing the source, the rest is isotropic; pixels are floored at SGCHEM_G0_FLOOR_HABING / NPIX,
+   only floor pixels take the dust column (pix_att) */
+KOKKOS_INLINE_FUNCTION struct ChemFUVField sgchem_rt_field_of(const struct particle_data *pp, const struct gas_cell_data *cell, int i, double *fac_uv, double *pix_att)
+{
+    const int k_uv[2] = {RT_FREQ_BIN_NUV, RT_FREQ_BIN_PHOTOELECTRIC}; /* 6-8 and 8-13.6 eV; the Lyman-Werner bin lies inside the second */
+    double u_uv = 0, E_uv = 0, f_beam = 0; int pix_src = 0; Vec3<double> F = {};
+    for(int k = 0; k < 2; k++) {u_uv += sgchem_rt_band_u_cgs(pp, cell, i, k_uv[k]); E_uv += cell[i].Rad_E_gamma[k_uv[k]]; F += cell[i].Rad_Flux[k_uv[k]];}
+    double F_mag = sqrt(F.norm_sq());
+    if(F_mag > 0 && E_uv > 0) {
+        f_beam = DMIN(1., F_mag / (C_LIGHT_CODE_REDUCED * E_uv));
+        pix_src = treecol_hpx_pixel(F * (-1.)); /* radiation flows away from its source */
+    }
+    double g0 = u_uv / HABING_EGY_DENSITY_6_13P6EV_CGS, g0_lw = sgchem_rt_band_u_cgs(pp, cell, i, RT_FREQ_BIN_LYMAN_WERNER) / HABING_EGY_DENSITY_11P2_13P6EV_CGS;
+    double bg = SGCHEM_G0_FLOOR_HABING, floor_pix = bg / NPIX, floor_lw = 0.1 * floor_pix * HABING_EGY_DENSITY_6_13P6EV_CGS / HABING_EGY_DENSITY_11P2_13P6EV_CGS;
+    double g0_tot = 0, g0_lw_tot = 0, g_pix[NPIX];
+    for(int k = 0; k < NPIX; k++) {
+        double w = (1. - f_beam) / NPIX + ((k == pix_src) ? f_beam : 0.), s = g0 * w;
+        pix_att[k] = (s < floor_pix) ? 1. : 0.;
+        g_pix[k] = DMAX(s, floor_pix); g0_tot += g_pix[k];
+        g0_lw_tot += DMAX(g0_lw * w, floor_lw);
+    }
+    for(int k = 0; k < NPIX; k++) {fac_uv[k] = (g0_tot > 0) ? g_pix[k] / g0_tot : 1. / NPIX;}
+    struct ChemFUVField f = {g0_tot, g0_lw_tot, 0};
+#ifdef RT_OPTICAL_NIR
+    f.G0_dust = chem_grain_heating_g0(g0_tot, 0, sgchem_rt_band_u_cgs(pp, cell, i, RT_FREQ_BIN_OPTICAL_NIR), 0, 1, bg); /* 3.4-6 eV ISRF-shaped */
+#else
+    f.G0_dust = g0_tot; /* ISRF-shaped */
+#endif
+    return f;
+}
+
+#ifdef RT_CHEM_PHOTOION
+/* rates per atom [1/s] and heating [erg/s per atom]: H and H2 from the H0 bin, HeI from He0, HeII from He1, heat = rate x
+   (mean photon energy - threshold). With SGCHEM_RT_ABSORBERS_FOLLOW_THE_NETWORK every ionising bin counts, as CoolingRate */
+KOKKOS_INLINE_FUNCTION double sgchem_rt_gamma(struct gas_cell_data *cell, int i, int k, double sigma) {return C_LIGHT_CGS / UNIT_LENGTH_IN_CGS * rt_ionizing_band_photon_number_density(i, k, cell) * sigma;}
+KOKKOS_INLINE_FUNCTION void sgchem_rt_ionising_rates_of(const struct SGChemDeviceData *sg, struct gas_cell_data *cell, int i, struct ChemInputs *in)
+{
+    (void)sg;
+#ifdef SGCHEM_RT_ABSORBERS_FOLLOW_THE_NETWORK
+    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+        if(!RT_BAND_IS_IONIZING(k)) {continue;}
+        double g = sgchem_rt_gamma(cell, i, k, All.rt_ion_sigma_HI[k]);
+        in->rt_phot_HI += g; in->rt_heat_HI += g * All.rt_ion_G_HI[k] * UNIT_ENERGY_IN_CGS;
+#if CHEMISTRYNETWORK == 5
+        in->rt_phot_H2 += sg->rt_r_h2 * g;
+        in->rt_heat_H2 += sg->rt_r_h2 * g * DMAX(All.rt_nu_eff_eV[k] - 15.2, 0.) * ELECTRONVOLT_IN_ERGS;
+#endif
+#ifdef RT_CHEM_PHOTOION_HE
+        double ge = sgchem_rt_gamma(cell, i, k, All.rt_ion_sigma_HeI[k]), gi = sgchem_rt_gamma(cell, i, k, All.rt_ion_sigma_HeII[k]);
+        in->rt_phot_HeI += ge; in->rt_heat_HeI += ge * All.rt_ion_G_HeI[k] * UNIT_ENERGY_IN_CGS;
+        in->rt_phot_HeII += gi; in->rt_heat_HeII += gi * All.rt_ion_G_HeII[k] * UNIT_ENERGY_IN_CGS;
+#endif
+    }
+#else
+    double g = sgchem_rt_gamma(cell, i, RT_FREQ_BIN_H0, All.rt_ion_sigma_HI[RT_FREQ_BIN_H0]), nu = All.rt_nu_eff_eV[RT_FREQ_BIN_H0];
+    in->rt_phot_HI = g; in->rt_heat_HI = g * (nu - 13.6) * ELECTRONVOLT_IN_ERGS;
+#if CHEMISTRYNETWORK == 5
+    in->rt_phot_H2 = sg->rt_r_h2 * g; in->rt_heat_H2 = sg->rt_r_h2 * g * DMAX(nu - 15.2, 0.) * ELECTRONVOLT_IN_ERGS;
+#endif
+#ifdef RT_PHOTOION_MULTIFREQUENCY
+    in->rt_phot_HeI = sgchem_rt_gamma(cell, i, RT_FREQ_BIN_He0, All.rt_ion_sigma_HeI[RT_FREQ_BIN_He0]);
+    in->rt_heat_HeI = in->rt_phot_HeI * (All.rt_nu_eff_eV[RT_FREQ_BIN_He0] - 24.6) * ELECTRONVOLT_IN_ERGS;
+    in->rt_phot_HeII = sgchem_rt_gamma(cell, i, RT_FREQ_BIN_He1, All.rt_ion_sigma_HeII[RT_FREQ_BIN_He1]);
+    in->rt_heat_HeII = in->rt_phot_HeII * (All.rt_nu_eff_eV[RT_FREQ_BIN_He1] - 54.4) * ELECTRONVOLT_IN_ERGS;
+#endif
+#endif
+}
+
+/* what rt_kappa reads: atomic H. With SGCHEM_RT_ABSORBERS_FOLLOW_THE_NETWORK what the network consumes photons on:
+   net 5 atomic H plus H2 by the same ratio as its rate and no He, net 17 its He */
+KOKKOS_INLINE_FUNCTION void sgchem_rt_absorbers_of(const struct SGChemDeviceData *sg, struct gas_cell_data *cell, int i, const MyFloat *ab)
+{
+    (void)sg;
+    double xHI = DMAX(0, 1. - 2. * ab[IH2] - ab[IHP]);
+    cell[i].HII = ab[IHP];
+    cell[i].HI = xHI;
+#ifdef SGCHEM_RT_ABSORBERS_FOLLOW_THE_NETWORK
+#if CHEMISTRYNETWORK == 5
+    cell[i].HI = xHI + sg->rt_r_h2 * ab[IH2];
+#ifdef RT_CHEM_PHOTOION_HE
+    cell[i].HeI = cell[i].HeII = cell[i].HeIII = 0;
+#endif
+#elif defined(RT_CHEM_PHOTOION_HE)
+    cell[i].HeII = ab[IHEP]; cell[i].HeIII = ab[IHEPP]; cell[i].HeI = DMAX(0, ABHE - ab[IHEP] - ab[IHEPP]);
+#endif
+#endif
+}
+#endif /* RT_CHEM_PHOTOION */
+
+#ifdef RT_INFRARED
+/* the gas's radiative losses of this step go to the infrared bin; the solver's balance sets the dust temperature. Gas-dust exchange
+   (0) is in rt_ir_lambdadust, CR and photoelectric heating (10, 11) are no cooling */
+KOKKOS_INLINE_FUNCTION void sgchem_rt_cooling_to_infrared_of(struct particle_data *pp, struct gas_cell_data *cell, int i, const double *lambda, double temp)
+{
+    double nH = cell[i].nHcgs(), L = 0;
+    for(int k = 0; k < 28; k++) {if(k != 0 && k != 10 && k != 11 && isfinite(lambda[k])) {L += lambda[k];}}
+    cell[i].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] = L / (nH * nH);
+    rt_ir_lambdadust(i, temp, pp, cell);
+    cell[i].DustTemp = cell[i].Dust_Temperature;
+}
+#endif
+#endif /* RADTRANSFER */
+
 /* ---- one cell over one step ---- */
 
 /* evolves cell i from specific energy u_code over dt_code [code units]; writes TracAbund, Temp, DustTemp, Ne; returns the
@@ -396,7 +514,7 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
     for(int k = 0; k < NPIX; k++) {in.pix_att[k] = (TREECOL_PIXELS_EGY_UV(cell[i], k) < SGCHEM_G0_FLOOR_HABING / NPIX * HABING_EGY_DENSITY_6_13P6EV_CGS) ? 1. : 0.;}
 #endif
 #elif defined(RADTRANSFER)
-    struct ChemFUVField fuv = sgchem_rt_field(i, in.fac_uv, in.pix_att); /* the stars' field from the moment bins */
+    struct ChemFUVField fuv = sgchem_rt_field_of(pp, cell, i, in.fac_uv, in.pix_att); /* the stars' field from the moment bins */
 #elif defined(ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR)
     struct ChemFUVField fuv; fuv.G0 = fuv.G0_LW = fuv.G0_dust = sgchem_recent_sfr_g0_of(); /* uniform, scaled with the recent SFR */
 #else
@@ -421,7 +539,7 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
     }
 #endif
 #if defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION)
-    sgchem_rt_ionising_rates(i, &in);
+    sgchem_rt_ionising_rates_of(sg, cell, i, &in);
 #endif
     in.cosmic_ray_ion_rate = sgchem_cr_ion_rate_of(pp, cell, i, fuv.G0);
 #ifdef COSMIC_RAY_FLUID
@@ -493,7 +611,9 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
         int ionised = (All.Ti_Current < cell[i].PhotoionizedUntil);
         if(ionised) {
             skip = 1; sgchem_set_ionized(ab, &in);
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
             if(energy < e_HII) {sgchem_report_ledger(rep, LEDGER_PI_HEATING, (e_HII - energy) / rho * pp[i].Mass * UNIT_MASS_IN_CGS / UNIT_ENERGY_IN_CGS);}
+#endif
             energy = DMAX(energy, e_HII);
         }
 #ifdef TEST_PHOTOIONIZATION_FIXED_RATE_TWO_TEMPERATURE_GAS
@@ -592,7 +712,7 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
     cell[i].Ne = sgchem_electrons(ab, &in);
 #endif
 #if defined(RADTRANSFER) && defined(RT_INFRARED)
-    sgchem_rt_cooling_to_infrared(i, out.lambda, temp);
+    sgchem_rt_cooling_to_infrared_of(pp, cell, i, out.lambda, temp);
 #endif
     return energy * pow(UNIT_LENGTH_IN_CGS, 3) / UNIT_ENERGY_IN_CGS / (rho / UNIT_DENSITY_IN_CGS);
 }
@@ -624,11 +744,15 @@ KOKKOS_INLINE_FUNCTION double sgchem_docooling(const struct SGChemDeviceData *sg
     if(!isfinite(u)) {printf("SGCHEM: non-finite energy after cooling, ID=%llu u=%g, keeping %g\n", (unsigned long long) pp[i].ID, u, u_before); u = u_solve = u_before;}
     sgchem_report_estep(rep, EBK_COOL_FLOOR, (DMAX(u, All.MinEgySpec) - u) * pp[i].Mass); /* output floor */
     u = DMAX(u, All.MinEgySpec);
+#ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
     if(!skipped) {double dE = (u_solve - u_in) * pp[i].Mass; sgchem_report_ledger(rep, dE > 0 ? LEDGER_CHEM_HEATING : LEDGER_CHEM_COOLING, fabs(dE));} /* the solve only */
+#else
+    (void)skipped; (void)u_in;
+#endif
     *ne_eval = cell[i].Ne;
     cell[i].HI = DMAX(0, 1. - cell[i].TracAbund[IHP]); /* neutral H nuclei (atomic and molecular) per H */
 #if defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION)
-    sgchem_rt_absorbers(i, cell[i].TracAbund); /* with the moment solver HI holds what absorbs in the ionising bins */
+    sgchem_rt_absorbers_of(sg, cell, i, cell[i].TracAbund); /* with the moment solver HI holds what absorbs in the ionising bins */
 #endif
     cell[i].Gamma = cell[i].gamma_eos_value();
     if(u_solve > 0) {cell[i].MeanMolecularWeight = cell[i].Temp / ((cell[i].Gamma - 1.) * U_TO_TEMP_UNITS * u_solve);}
