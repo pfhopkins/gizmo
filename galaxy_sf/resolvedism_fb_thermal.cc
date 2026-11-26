@@ -63,6 +63,7 @@ struct INPUT_STRUCT_NAME
 
 #ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
 double FB_TestIaFe = 0; /* test: Ia-composition iron delivered (code mass) */
+double FB_TestIaNegCells = 0, FB_TestIaMinX = 0; /* test: Ia receivers left with a mass fraction below zero, and the lowest such fraction */
 #endif
 #ifdef GALSF_RESOLVEDISM_TYPE_IA
 long FB_IaClampCells = 0; double FB_IaClampShort = 0; /* Ia conversion share above the cell mass: cells, mass not converted */
@@ -435,6 +436,9 @@ int resolvedismFB_thermal_evaluate(int target, int mode, int *exportflag, int *e
                      * Evidence: stella/tests/validation/sne_set/figures/fig_B_table.png.
                      * Residual is O(dt) impulsive-injection truncation; structural fix if
                      * <1% at m0.01 ever needed: sync-boundary injection (post-KICK2). */
+#if defined(RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED) || defined(TEST_KICK_FLOOR_DUMP)
+                    resolvedism_fb_receiver_deposit_done(j, 0, 1);
+#endif
                     P[j].wakeup = -1;
                     NeedToWakeupParticles_local = 1;
                     wakeup_list_note(j);
@@ -560,6 +564,28 @@ int resolvedismFB_thermal_evaluate(int target, int mode, int *exportflag, int *e
                         #pragma omp atomic
                         CumulElemToGas[m] += dMX; /* element ledger: what the deposit books */
                     }
+                    /* a slot the blend's round-off left below zero (whole-cell Ia conversion) is set to zero and the amount booked;
+                     * a metal slot's amount also goes to slot 0, H follows from the closure below (STL-329) */
+                    for(k = 0; k < NUM_RESOLVEDISM_ELEMENTS; k++) {
+                        int m = MET_OF(k);
+                        double x_neg;
+                        if(k == ELEM_H) {continue;}
+                        #pragma omp atomic read
+                        x_neg = P[j].Metallicity[m];
+                        if(x_neg >= 0) {continue;}
+                        #pragma omp atomic
+                        P[j].Metallicity[m] -= x_neg;
+                        #pragma omp atomic
+                        CumulElemToGas[m] -= x_neg * (Mass_j + dM);
+                        if(k != ELEM_He) {
+                            #pragma omp atomic
+                            P[j].Metallicity[0] -= x_neg;
+                            #pragma omp atomic
+                            CumulElemToGas[0] -= x_neg * (Mass_j + dM);
+                            #pragma omp critical (metal_ledger_sum)
+                            CumulMetalYieldToGas -= x_neg * (Mass_j + dM);
+                        }
+                    }
                     /* Force ΣMet = 1 by construction: recompute H from conservation
                      * X_H = 1 − Z − Y.  Absorbs float32 roundoff that accumulates
                      * across the 27-element mass-fraction blend above. */
@@ -606,6 +632,13 @@ int resolvedismFB_thermal_evaluate(int target, int mode, int *exportflag, int *e
                     {
                         double dbg_sumX_post = 0;
                         for(int kk = 1; kk < NUM_METAL_SPECIES; kk++) dbg_sumX_post += P[j].Metallicity[kk];
+                        if(local.fb_channel == 3) { /* STL-329: no slot of an Ia receiver below zero */
+                            double xmin_ = 0; for(int kk = 0; kk < NUM_METAL_SPECIES; kk++) {if(P[j].Metallicity[kk] < xmin_) {xmin_ = P[j].Metallicity[kk];}}
+                            if(xmin_ < 0) {
+                                #pragma omp critical (ia_neg_test)
+                                {FB_TestIaNegCells += 1; if(xmin_ < FB_TestIaMinX) {FB_TestIaMinX = xmin_;}}
+                            }
+                        }
                         printf("FBDBG_TH_RECV cell=%llu wk=%.6e Mass_pre=%.6e dM=%.6e SumdMX=%.6e ratio_SumdMX_dM=%.6e SumX_pre=%.9e SumX_post=%.9e\n",
                             (unsigned long long)P[j].ID, wk, Mass_j, dM, dbg_sumdMX,
                             (dM>0?dbg_sumdMX/dM:0.0), dbg_sumX_pre, dbg_sumX_post);
@@ -649,6 +682,10 @@ int resolvedismFB_thermal_evaluate(int target, int mode, int *exportflag, int *e
 #endif
 #ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
                     out.SumWK += wk; out.Nrecv++;
+#endif
+#if defined(RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED) || defined(TEST_KICK_FLOOR_DUMP)
+                    {double dv2_ej = 0; for(k = 0; k < 3; k++) {double d_ = (local.StarVel[k] - P[j].Vel[k]) * dM / Mass_j; dv2_ej += d_ * d_;} /* |v_new - v_old| of the ejecta merge above */
+                    resolvedism_fb_receiver_deposit_done(j, sqrt(dv2_ej) / All.cf_atime, 2);}
 #endif
                     P[j].wakeup = -1;
                     NeedToWakeupParticles_local = 1;

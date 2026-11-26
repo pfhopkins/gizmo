@@ -27,6 +27,9 @@ GALSF_RESOLVEDISM_INSTANT_SN             % SNe before TimeInstantSN (param) expl
 GALSF_RESOLVEDISM_TYPE_IA                % Type Ia SNe from WD DTD (W7 yields)
 #RESOLVED_ISM_VARIABLE_SN_ENERGY        % Stella SN energies by type: PISN 1e52 erg, ECSN 5e50 erg; default: every SN 1e51 erg
 #RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB    % with RESOLVED_ISM_FB_AFTER_CLOSING_KICK: wind, AGB and radiation-pressure deposits also redo the hydro pass (not only SN/Ia); off by default and in no production config: +15 % per step on the L10 zoom, energy gain not measurable (docs/stella_options.md)
+#RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED % a feedback deposit raises the receiver's signal speed to the post-injection value; needs WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP (docs/stella_options.md; off by default)
+#WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP    % a cell woken by a merge, a split or a feedback deposit starts on its own timestep (capped at the highest active bin)
+#MERGE_INACTIVE_PARENT_COMPLETES_STEP_WITH_OWN_RATES % a merge kicks an inactive parent to the current time with its own rates first (MFM/SPH; docs/stella_options.md; off by default)
 #RESOLVED_ISM_FB_AFTER_CLOSING_KICK               % feedback deposited after the closing kick, then the hydro pass is redone on SN/Ia steps (gizmo2017 order; wind heating does not trigger the redo, STL-296); opt-in, in no default config  [excl MFV]
 #GALSF_RESOLVEDISM_SN_SPAWN              % spawn ejecta cells when the FB kernel holds too little gas (prototype)
 #RESOLVEDISM_HOTSYNC_CLAMP               % clamp timebins in hot regions (validated with SN_SPAWN)
@@ -115,6 +118,11 @@ TIDAL_TIMESTEP_CRITERION                 % tidal-tensor timestep criterion
 KETJU_REGULARIZATION                     % MSTAR chain regularisation for stellar encounters  [excl FORCE_EQUAL_TIMESTEPS]
 KETJU_MERGE_STARS                        % stellar collisions (Type 4+4)  [req KETJU_REGULARIZATION]
 #KETJU_MERGE_BH                          % BH mergers  [req KETJU_REGULARIZATION]
+#KETJU_MSTAR_MPI                         % regions of KETJU_MSTAR_MPI_MIN_N or more bodies are integrated by all their compute tasks together; results bitwise as without; needs an MSTAR install built with MSTAR_ENABLE_MPI at KETJU_PATH  [req KETJU_REGULARIZATION]
+#KETJU_MSTAR_MPI_MIN_N=128               % smallest region shared over its compute tasks  [req KETJU_MSTAR_MPI]
+#TEST_KETJU_MSTAR_TIMING=64              % test: one log line (bodies, tasks, steps, wall time) per MSTAR call of a region with at least this many bodies  [req KETJU_REGULARIZATION]
+#TEST_KETJU_MSTAR_ERROR_NORM=1            % test: MSTAR GBS error of a variable against the norm of its 3-vector, not its own magnitude (changes the accuracy criterion)  [req KETJU_MSTAR_MPI]
+#TEST_KETJU_MSTAR_GROWTH_LIMIT=1          % test: MSTAR step growth after an accepted step limited as in ODEX  [req KETJU_MSTAR_MPI]
 #STARS_INTEGRATED_BY_RUMI                % EXPERIMENTAL: all Type-4 stars integrated by the RUMI++ library (BRIDGE: gas kicks at star steps, star-star pairs out of the tree; make RUMI_LIB_DIR=<prefix>)  [excl KETJU_REGULARIZATION]
 #STARS_HERMITE_DIRECT_GRAVITY            % EXPERIMENTAL prototype (A-lite): Type-4 stars on 4th-order Hermite with direct star-star gravity, Aarseth steps (STARS_HERMITE_AARSETH_ETA=0.02)  [excl sinks, KETJU-free Hermite, adaptive Type-4 softening]
 #STARS_APPROACH_TIMESTEP_OFF  % opt out of the default-on STARS_APPROACH_TIMESTEP (set by GALSF_RESOLVEDISM_SAMPLE_IMF)
