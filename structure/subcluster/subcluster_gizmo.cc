@@ -63,7 +63,11 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
     for(size_t i = 0; i < n; i++)
     {
         for(int k = 0; k < 3; k++) {pos[3 * i + k] = M[i].Pos[k]; vel[3 * i + k] = M[i].Vel[k];}
-        mass[i] = M[i].Mass; h[i] = (M[i].Type == 4 && M[i].Chain != 0) ? 0. : M[i].H; u[i] = M[i].U; age[i] = M[i].Age; met[i] = M[i].Metal; pkey[i] = hbt_key_make((uint64_t)M[i].ID, (uint64_t)M[i].Child);
+        mass[i] = M[i].Mass; h[i] = M[i].H;
+#ifndef SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS
+        if(M[i].Type == 4 && M[i].Chain != 0) {h[i] = 0;}   /* KETJU integrates these pairs unsoftened */
+#endif
+        u[i] = M[i].U; age[i] = M[i].Age; met[i] = M[i].Metal; pkey[i] = hbt_key_make((uint64_t)M[i].ID, (uint64_t)M[i].Child);
     }
     hbt_particles q; q.pos = pos.data(); q.vel = vel.data(); q.mass = mass.data(); q.h = h.data(); q.utherm = u.data();
 
