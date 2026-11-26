@@ -227,7 +227,7 @@ static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vec
     for(size_t i = 0; i < st.size(); i++) {som[i] = st[i].mlo; sor[i] = st[i].lo;}
 }
 
-void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem)
+void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem, const void *stars, long nstars)
 {
     const double t0 = my_second();
     if(All.DesLinkNgb > FOF_GROUP_MIN_SIZE || All.DesLinkNgb < 1)
@@ -253,6 +253,11 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
 #endif
     hbt_sf_gather(mem, nmem, sizeof(hbt_member_t), gmem);
     hbt_sf_gather(sfr.data(), ngroups, sizeof(float), gsfr);
+#ifdef SUBCLUSTER
+    std::vector<char> gstars; hbt_sf_gather(stars, nstars, sizeof(hbt_star_t), gstars);
+#else
+    (void)stars; (void)nstars;
+#endif
     long long ngtot = 0, nloc = ngroups;
     MPI_Allreduce(&nloc, &ngtot, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
@@ -654,7 +659,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             }
         }
         subcluster_gizmo(num, up, M, nm, ngtot, gfirst.data(), outorder.data(), (long long)ns, sgroup.data(), sfirst.data(), slen.data(), spos.data(), smb.data(), smc.data(),
-                         gfirstsub.data(), gnsub.data(), gposv.data());
+                         gfirstsub.data(), gnsub.data(), gposv.data(), (const hbt_star_t *)gstars.data(), (long long)(gstars.size() / sizeof(hbt_star_t)));
     }
 #endif
     printf("SUBFIND_HBT: %s: %lld groups, %lld subhaloes (%lld bound of %lld members), previous catalogue %d with %lld subhaloes\n", fname, ngtot, (long long)ns, nbound, nm, prevnum, nprev);

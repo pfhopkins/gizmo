@@ -10,7 +10,8 @@
    length, position (3), most-bound key; per group: first subhalo, number of subhaloes, position (3) */
 void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *M, long long nm, long long ngroups, const long long *gfirst, const long long *outorder,
                       long long nsub, const long long *sub_group, const long long *sub_first, const long long *sub_len, const double *sub_pos,
-                      const unsigned long long *sub_mbid, const unsigned long long *sub_mbchild, const long long *gfirstsub, const long long *gnsub, const double *gpos);
+                      const unsigned long long *sub_mbid, const unsigned long long *sub_mbchild, const long long *gfirstsub, const long long *gnsub, const double *gpos,
+                      const hbt_star_t *stars, long long nstars);   /* stars: records of the member stars, any order (may hold fewer: then the star quantities are 0) */
 #endif
 
 #endif

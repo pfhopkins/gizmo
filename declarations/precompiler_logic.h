@@ -1020,6 +1020,12 @@
 #ifndef SUBCLUSTER_MULTIPLE_ISOLATION
 #define SUBCLUSTER_MULTIPLE_ISOLATION 3.0 /* a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis) */
 #endif
+#ifndef SUBCLUSTER_CORE_MAX_STARS
+#define SUBCLUSTER_CORE_MAX_STARS 20000 /* core radius and density by a direct sum over pairs: only for clusters up to this size */
+#endif
+#ifndef SUBCLUSTER_CFE_WINDOW_MYR
+#define SUBCLUSTER_CFE_WINDOW_MYR 10.0 /* stars younger than this count as recently formed (cluster formation efficiency) */
+#endif
 #ifndef SUBCLUSTER_JACOBI_FACTOR
 #define SUBCLUSTER_JACOBI_FACTOR 3.0 /* r_J = R (M_cl / (factor M_host(<R)))^(1/3) */
 #endif

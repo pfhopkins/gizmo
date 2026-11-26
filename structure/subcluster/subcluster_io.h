@@ -37,6 +37,13 @@ struct subcluster_file
     std::vector<sc_uint> id, child;
     std::vector<sc_int> mcl, ma, mb;
     std::vector<double> msma, mecc, me;
+    /* analysis columns, written and not read back: /Cluster datasets (rows = clusters), /Hosts datasets (rows = searched FOF groups or hosts),
+       extra /Header numbers and texts (units, definitions) */
+    struct column {std::string name; int ncol; std::vector<double> v;};
+    std::vector<column> extra, hosts;
+    std::vector<std::pair<std::string, double> > header_extra; std::vector<std::pair<std::string, std::string> > notes;
+    std::vector<double> &col(const char *name, int ncol) {for(auto &c : extra) {if(c.name == name) {return c.v;}} extra.push_back(column{name, ncol, {}}); return extra.back().v;}
+    std::vector<double> &hostcol(const char *name, int ncol) {for(auto &c : hosts) {if(c.name == name) {return c.v;}} hosts.push_back(column{name, ncol, {}}); return hosts.back().v;}
 };
 
 /* names and values of all parameters, in file order */
@@ -143,6 +150,8 @@ static inline int subcluster_write(const char *fname, const subcluster_file &f)
         const hid_t st = H5Tcopy(H5T_C_S1); H5Tset_size(st, f.previous.size() + 1);
         bad += sc_wr_attr(g, "PreviousCatalogue", st, f.previous.c_str()); H5Tclose(st);
     }
+    for(const auto &p : f.header_extra) {bad += sc_wr_attr(g, p.first.c_str(), H5T_NATIVE_DOUBLE, &p.second);}
+    for(const auto &p : f.notes) {const hid_t st = H5Tcopy(H5T_C_S1); H5Tset_size(st, p.second.size() + 1); bad += sc_wr_attr(g, p.first.c_str(), st, p.second.c_str()); H5Tclose(st);}
     H5Gclose(g);
     g = H5Gcreate2(file, "/Parameters", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     for(const auto &p : f.params) {bad += sc_wr_attr(g, p.first.c_str(), H5T_NATIVE_DOUBLE, &p.second);}
@@ -152,7 +161,14 @@ static inline int subcluster_write(const char *fname, const subcluster_file &f)
     for(const auto &e : subcluster_cluster_doubles()) {bad += sc_wr(g, e.first, H5T_NATIVE_DOUBLE, (f.*(e.second)).data(), nc, 1);}
     bad += sc_wr(g, "ClusterPos", H5T_NATIVE_DOUBLE, f.pos.data(), nc, 3) + sc_wr(g, "ClusterVel", H5T_NATIVE_DOUBLE, f.vel.data(), nc, 3);
     bad += sc_wr(g, "ClusterMostBoundKey", H5T_NATIVE_ULLONG, f.mostbound.data(), nc, 2) + sc_wr(g, "ClusterHostMostBoundKey", H5T_NATIVE_ULLONG, f.host_mostbound.data(), nc, 2);
+    for(const auto &c : f.extra) {if(c.v.size() != (size_t)nc * c.ncol) {bad++;} else {bad += sc_wr(g, c.name.c_str(), H5T_NATIVE_DOUBLE, c.v.data(), nc, c.ncol);}}
     H5Gclose(g);
+    if(!f.hosts.empty())
+    {
+        g = H5Gcreate2(file, "/Hosts", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        for(const auto &c : f.hosts) {bad += sc_wr(g, c.name.c_str(), H5T_NATIVE_DOUBLE, c.v.data(), c.v.size() / c.ncol, c.ncol);}
+        H5Gclose(g);
+    }
     g = H5Gcreate2(file, "/IDs", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
     bad += sc_wr(g, "ParticleIDs", H5T_NATIVE_ULLONG, f.id.data(), f.id.size(), 1) + sc_wr(g, "ParticleChildIDsNumber", H5T_NATIVE_ULLONG, f.child.data(), f.child.size(), 1);
     H5Gclose(g);

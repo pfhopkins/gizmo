@@ -17,11 +17,26 @@ struct hbt_member_t
 #endif
 };
 
+#ifdef SUBCLUSTER
+/* what SUBCLUSTER needs of a star beyond hbt_member_t (stars are few; kept out of the member record of all types) */
+#define HBT_STAR_NELEM 7     /* He, C, N, O, Na, Mg, Fe */
+#define HBT_STAR_NTHRESH 4   /* birth masses of at least 1, 8, 20, 100 Msun */
+struct hbt_star_t
+{
+    MyIDType ID, Child;
+    double BirthMass;                   /* stellar mass the particle was born with [Msun]: the sum of its sampled stars, else its mass */
+    double MaxStar;                     /* its most massive sampled star at birth [Msun] */
+    double MassAbove[HBT_STAR_NTHRESH]; /* birth mass in its sampled stars at or above each threshold [Msun] */
+    double Abund[HBT_STAR_NELEM];       /* mass fractions; -1: the run does not carry the element */
+    int Remnant, HasRemnantTag;         /* StellarRemnantType (-1: a live star, or no tag in this build); 1 if the build carries the tag */
+};
+#endif
+
 /* Grp: this task's groups, sorted by GrNr and contiguous in GrNr across tasks; mem: this task's group members */
 void hbt_write_keyed_catalogue(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem);
 #ifdef SUBFIND_HBT
 /* SUBFIND_HBT: subhaloes of all groups and the whole catalogue (groups, subhaloes, member keys in subhalo order); collective */
-void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem);
+void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem, const void *stars = 0, long nstars = 0);   /* stars: this task's hbt_star_t records of the member stars (SUBCLUSTER) */
 /* Catalogues of a run: at snapshots groups_NNN (NNN = snapshot number), between snapshots (TimeBetOnTheFlySubfind) groups_NNNN with
    NNNN from HBT_CATALOGUE_ONLY_FIRST. OutputDir/hbt_catalogues.txt lists every catalogue written (number, time; the last line of a
    number counts), so the previous catalogue is the latest earlier one of either series, also after a restart. Task 0 only:
