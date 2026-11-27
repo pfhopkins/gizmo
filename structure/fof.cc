@@ -679,16 +679,28 @@ int fof_find_dmparticles_evaluate(int target, int mode, int *nexport, int *nsend
 
 		      Len[Head[p]] += Len[Head[s]];
 
-		      ss = Head[s];
-		      do
-			Head[ss] = Head[p];
-		      while((ss = Next[ss]) >= 0);
-
+#if defined(SUBFIND_HBT) || defined(FOF_WRITE_KEYED_CATALOGUE)
+		      /* before the relabelling: afterwards Head[s] == Head[p] and the comparison never fires, so MinID (the tie-break of the
+		         group order) would depend on the local linking order, i.e. on the task count */
 		      if(MinID[Head[s]] < MinID[Head[p]])
 			{
 			  MinID[Head[p]] = MinID[Head[s]];
 			  MinIDTask[Head[p]] = MinIDTask[Head[s]];
 			}
+#endif
+
+		      ss = Head[s];
+		      do
+			Head[ss] = Head[p];
+		      while((ss = Next[ss]) >= 0);
+
+#if !defined(SUBFIND_HBT) && !defined(FOF_WRITE_KEYED_CATALOGUE)
+		      if(MinID[Head[s]] < MinID[Head[p]])
+			{
+			  MinID[Head[p]] = MinID[Head[s]];
+			  MinIDTask[Head[p]] = MinIDTask[Head[s]];
+			}
+#endif
 		    }
 		}
 	      else		/* mode is 1 */
