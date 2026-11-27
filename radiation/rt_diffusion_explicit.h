@@ -278,9 +278,8 @@
 #endif
 #endif
 
-//#ifndef RT_ENHANCED_NUMERICAL_DIFFUSION
-                if(sign_c0 < 0) {thold_hll *= 1.e-2;} // if opposing signs, restrict this term //
-//#endif
+                /* no extra restriction when the advective and diffusive terms have opposite signs: a bound on the transfer per
+                   step makes the steady state depend on the step, and 1% of the usual bound binds at the RT Courant step */
                 if(fabs(cmag)>thold_hll) {cmag *= thold_hll/fabs(cmag);}
                 cmag /= dt_hydrostep;
                 Fluxes_Rad_E_gamma[k_freq] += cmag; // returned in physical units //
