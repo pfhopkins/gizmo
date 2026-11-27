@@ -13,6 +13,7 @@
 static FILE *out;
 static int n_fail = 0, n_check = 0;
 static const double RTOL = 1e-13;
+static const double ORIGIN_RTOL = 1e-14; /* origin labels, per slot */
 
 static void check(const char *name, bool ok, double got, double want)
 {
@@ -87,7 +88,7 @@ static void make_gas(int i, double x, double y, double z, double mass, double X_
     for(int k = 0; k < NUM_METAL_SPECIES + NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION; k++) {CellP[i].Dyield_pending[k] = 1e-3 * mass * (k % 2 ? -1. : 1.) * (1. + seed + 0.1 * k);}
 #endif
 #if defined(GALSF_RESOLVEDISM_FB)
-    for(int k = 0; k < 4; k++) {CellP[i].MetalMassFrom[k] = 0.05 * (k + 1) * Z_met * (1. + 0.7 * seed);} /* metal mass by channel per unit cell mass, different in every cell */
+    for(int k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {CellP[i].MetalMassFrom[k] = (k < 8) ? 0.05 * (k % 4 + 1) * Z_met * (1. + 0.7 * seed) * (k < 4 ? 1. : 0.3) : 0.6 * (1. + 0.4 * seed) / (k - 6);} /* every slot, different in every cell: metal labels, fresh yields, recycled fractions (decreasing with generation) */
 #endif
 #if defined(GALSF_RESOLVEDISM_DUST)
     for(int k = 0; k < NUM_RESOLVEDISM_DUST; k++) {CellP[i].Dust[k] = 1e-3 * (k + 1) * (1. + seed);}
@@ -148,8 +149,8 @@ static Totals totals(int n)
         for(int k = 0; k < NUM_RESOLVEDISM_DUST; k++) {t.dust[k] += P[i].Mass * CellP[i].Dust[k];}
 #endif
 #if defined(GALSF_RESOLVEDISM_FB)
-        if(t.origin.empty()) {t.origin.assign(4, 0.);}
-        for(int k = 0; k < 4; k++) {t.origin[k] += P[i].Mass * CellP[i].MetalMassFrom[k];}
+        if(t.origin.empty()) {t.origin.assign(N_METAL_ORIGIN_SLOTS, 0.);}
+        for(int k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {t.origin[k] += P[i].Mass * CellP[i].MetalMassFrom[k];}
 #endif
 #ifdef MAGNETIC
         for(int k = 0; k < 3; k++) {t.B[k] += CellP[i].B[k];}
@@ -176,7 +177,7 @@ static void check_totals(const char *what, const Totals &a, const Totals &b)
     double pend_scale = 0; for(int k = 0; k < NPEND; k++) {pend_scale += fabs(a.pend[k]);}
     for(int k = 0; k < NPEND; k++) {snprintf(name, sizeof(name), "%s:pending_metal_exchange[%d]", what, k); check_rel(name, b.pend[k], a.pend[k], pend_scale);}
     for(size_t k = 0; k < a.dust.size(); k++) {snprintf(name, sizeof(name), "%s:dust_mass[%zu]", what, k); check_rel(name, b.dust[k], a.dust[k], a.dust[k]);}
-    for(size_t k = 0; k < a.origin.size(); k++) {snprintf(name, sizeof(name), "%s:metal_origin_mass[%zu]", what, k); check_rel(name, b.origin[k], a.origin[k], a.origin[k]);} /* STL-336 */
+    for(size_t k = 0; k < a.origin.size(); k++) {snprintf(name, sizeof(name), "%s:metal_origin_mass[%zu]", what, k); check(name, fabs(b.origin[k] - a.origin[k]) <= ORIGIN_RTOL * fabs(a.origin[k]) && a.origin[k] != 0, b.origin[k], a.origin[k]);} /* STL-336, every slot */
 #ifdef MAGNETIC
     double bscale = fabs(a.B[0]) + fabs(a.B[1]) + fabs(a.B[2]);
     for(int k = 0; k < 3; k++) {snprintf(name, sizeof(name), "%s:B_conserved[%d]", what, k); check_rel(name, b.B[k], a.B[k], bscale);}
@@ -370,9 +371,28 @@ static void test_sn_spawn()
     for(int i = 0; i < 6; i++) {make_gas(i, 0.3 + 0.05 * i, 0.5, 0.5, 1.0, 0.72, 0.27, 0.01, 0.1 * i);}
     make_sn_star(6, 20.0, 5.0, 40.0, 0.31);
     NumPart = 7; N_gas = 6;
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+    const double zb = 0.02; P[6].BirthMetallicity = zb; /* the star's birth labels: metals by channel, fresh yields, recycled fractions */
+    for(int k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {P[6].BirthMetalMassFrom[k] = (k < 8) ? 1.e-3 * (k + 1) : 0.5 / (k - 7);}
+    long double led0[N_METAL_ORIGIN_SLOTS]; for(int k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {led0[k] = CumulOriginToGas[k];}
+#endif
     double m_before = 0; for(int i = 0; i < NumPart; i++) {m_before += P[i].Mass;}
     merge_and_split_particles();
     int j = 7; /* new cell, before rearrange_particle_sequence */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+    { /* slots 4.. of the ejecta cell from the star's birth labels, by hand: birth metals returned keep their fresh labels, the rest is fresh SN yield; all of it has been in this star once, and the star's own recycled fractions move up one generation */
+        double z = P[j].Metallicity[0], ret = (z < zb) ? z : zb, s = ret / zb, fresh = z - ret;
+        check("sn_spawn_labels:ejecta_above_birth_Z", fresh > 0, fresh, 0);
+        for(int k = 4; k < N_METAL_ORIGIN_SLOTS; k++) {
+            double want = (k < 8) ? s * P[6].BirthMetalMassFrom[k] + ((k == 4) ? fresh : 0) : ((k == 8) ? 1. : P[6].BirthMetalMassFrom[k - 1]);
+            char nm[96]; snprintf(nm, sizeof(nm), "sn_spawn_labels:slot[%d]_from_star", k);
+            check(nm, fabs(CellP[j].MetalMassFrom[k] - want) <= ORIGIN_RTOL * fabs(want), CellP[j].MetalMassFrom[k], want);
+            snprintf(nm, sizeof(nm), "sn_spawn_labels:ledger_slot[%d]", k);
+            double booked = (double)(CumulOriginToGas[k] - led0[k]), held = P[j].Mass * CellP[j].MetalMassFrom[k];
+            check(nm, fabs(booked - held) <= ORIGIN_RTOL * fabs(held), booked, held);
+        }
+    }
+#endif
     double m_after = 0; for(int i = 0; i <= j; i++) {m_after += P[i].Mass;}
     check("sn_spawn:cell_created", P[j].Type == 0 && P[j].Mass > 0, P[j].Mass, 5.0);
     check_rel("sn_spawn:mass_conserved", m_after, m_before, m_before);

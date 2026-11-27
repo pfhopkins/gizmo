@@ -691,6 +691,11 @@ void merge_and_split_particles(void)
             CellP[j_sp].MetalMassFrom[0] = P[j_sp].Metallicity[0]; CumulOriginToGas[0] += P[j_sp].Mass * P[j_sp].Metallicity[0];
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
             stella_origin_spawn_cell_slots(j_sp, i_sp);
+#ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
+            {printf("ORIGINSPAWN star=%llu child=%llu z_birth=%.17g z_cell=%.17g star", (unsigned long long)P[i_sp].ID, (unsigned long long)P[i_sp].ID_child_number, (double)P[i_sp].BirthMetallicity, (double)P[j_sp].Metallicity[0]); /* test: the ejecta cell's labels against the star's */
+            for(int c_ = 0; c_ < N_METAL_ORIGIN_SLOTS; c_++) {printf(" %.17g", (double)P[i_sp].BirthMetalMassFrom[c_]);}
+            printf(" cell"); for(int c_ = 0; c_ < N_METAL_ORIGIN_SLOTS; c_++) {printf(" %.17g", (double)CellP[j_sp].MetalMassFrom[c_]);} printf("\n");}
+#endif
 #endif
 #endif
 #if defined(GALSF_RESOLVEDISM_FB) && defined(METALS) && defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL)

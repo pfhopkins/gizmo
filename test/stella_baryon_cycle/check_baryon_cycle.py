@@ -2,7 +2,13 @@
 """Checks of the baryon-cycle flags on a stella_dense_sf run (work plan item 23; bars in reports/subfind_hbt_study.md 23.1).
   same OUT_A OUT_B            : every snapshot dataset and header attribute identical (flags-off twin)
   run OUT NSLOTS              : run with STELLA_WRITE_STAR_BIRTH_RECORDS and STELLA_ORIGIN_LABELS_THROUGH_STARS (B3)
-  roundtrip SNAP CONVERTED    : MetalOrigin, BirthMetalOrigin, Masses, keys bitwise equal (B4)
+  roundtrip SNAP CONVERTED [nolabels] : MetalOrigin, Metallicity, BirthMetalOrigin, Masses, keys bitwise equal (B4)
+  ledger OUT [SLOT ...]       : origin ledger over all slots, bounds per cell; the listed slots hold gas mass at the end
+  spawn OUT LOG               : SN ejecta cells (ORIGINSPAWN lines): slots from the star's birth labels; star labels = record = snapshot
+  restart OUT_A OUT_B T_STOP T_PREV : records of a run continued from restart files at T_STOP against the uninterrupted run
+  replay OUT_B OUT_C          : a continuation replayed from the same restart files: no record twice, records = stars
+  recycle OUT                 : a second recycling generation in the gas, formed through stars that formed from recycled gas
+  records_same OUT_A OUT_B [info] : all birth records of two runs identical (info: printed, not a bar)
 Prints PASS / FAIL lines; exit code 1 on any failure."""
 import glob, os, sys
 import numpy as np
@@ -109,10 +115,13 @@ def run(out, nslots):
         "max rec1 %.6f" % rec[:, 0].max())
 
 
-def roundtrip(a, b):
+def roundtrip(a, b, stars="labels"):
+    """stars: 'labels' (BirthMetalOrigin compared too) or 'nolabels' (flags-off build)."""
+    star_names = ("ParticleIDs", "ParticleChildIDsNumber", "Masses") + (("BirthMetalOrigin",) if stars == "labels" else ())
     with h5py.File(a, "r") as fa, h5py.File(b, "r") as fb:
         print("times: %r -> %r" % (float(fa["Header"].attrs["Time"]), float(fb["Header"].attrs["Time"])))
-        for t, names in ((0, ("ParticleIDs", "ParticleChildIDsNumber", "Masses", "Metallicity", "MetalOrigin")), (4, ("ParticleIDs", "ParticleChildIDsNumber", "Masses", "BirthMetalOrigin"))):
+        bar("star block present", "PartType4" in fa and "PartType4" in fb)
+        for t, names in ((0, ("ParticleIDs", "ParticleChildIDsNumber", "Masses", "Metallicity", "MetalOrigin")), (4, star_names)):
             g = "PartType%d/" % t
             oa = np.argsort(keys(fa[g + "ParticleIDs"][:], fa[g + "ParticleChildIDsNumber"][:]), kind="stable")
             ob = np.argsort(keys(fb[g + "ParticleIDs"][:], fb[g + "ParticleChildIDsNumber"][:]), kind="stable")
@@ -127,7 +136,159 @@ def roundtrip(a, b):
                 bar("round trip %s (paired by key)" % p, ok, info)
 
 
+def ledger_rows(out):
+    """mass_balance_origin.txt rows: (dL/S by slot, gas by slot, cells above Z, cells below zero)."""
+    rows = []
+    for l in open(os.path.join(out, "mass_balance_origin.txt")):
+        if not l.strip() or l.startswith("#"):
+            continue
+        r = l.split(); nl = (len(r) - 8) // 3; f = [float(x) for x in r[5:]]
+        rows.append((f[:nl], f[nl:2 * nl], f[2 * nl], f[2 * nl + 1]))
+    return rows
+
+
+def last_snapshot(out):
+    return sorted(glob.glob(os.path.join(out, "snapshot_[0-9]*.hdf5")))[-1]
+
+
+def ledger(out, *need):
+    rows = ledger_rows(out)
+    bar("ledger rows", len(rows) > 0 and len(rows[0][0]) > 4, "%d rows, %d slots" % (len(rows), len(rows[0][0]) if rows else 0))
+    if not rows:
+        return
+    worst = max(max(abs(x) for x in r[0]) for r in rows)
+    bar("origin ledger closes, all slots (<= 1e-12)", worst <= 1e-12, "worst |dL|/S %.3e" % worst)
+    bar("no cell above Z, none below zero", max(r[2] for r in rows) == 0 and max(r[3] for r in rows) == 0)
+    with h5py.File(last_snapshot(out), "r") as f:
+        g = f["PartType0"]; m = g["Masses"][:].astype(np.float64); mo = g["MetalOrigin"][:].astype(np.float64); z = g["Metallicity"][:, 0].astype(np.float64)
+    tot = (m[:, None] * mo).sum(0)
+    print("final gas mass by slot [code]: " + " ".join("%.4e" % x for x in tot))
+    fr = mo[:, 4:8].sum(1)
+    bar("fresh yields per cell <= Z (float32: 1e-6)", np.all(fr <= z * (1 + 1e-6) + 1e-12), "max (sum 4-7) / Z %.6f" % np.max(np.where(z > 0, fr / np.maximum(z, 1e-300), 0)))
+    rec = mo[:, 8:]
+    mono = np.all(rec[:, :-1] >= rec[:, 1:] - 1e-6) if rec.shape[1] > 1 else True
+    bar("recycled fractions in [0, 1], non-increasing with generation", np.all(rec >= -1e-6) and np.all(rec[:, 0] <= 1 + 1e-6) and mono)
+    for k in need:
+        bar("slot %s holds gas mass" % k, tot[int(k)] > 0, "%.4e" % tot[int(k)])
+
+
+def load_records(out):
+    """All birth records of a run (every birth_records_NNN.hdf5), dataset name -> array, plus the file of each record."""
+    cols, src = {}, []
+    for fn in sorted(glob.glob(os.path.join(out, "birth_records_*.hdf5"))):
+        with h5py.File(fn, "r") as f:
+            n = int(f.attrs["NumRecords"])
+            for k in f.keys():
+                cols.setdefault(k, []).append(f[k][()])
+            src += [os.path.basename(fn)] * n
+    cols = {k: np.concatenate(v) for k, v in cols.items()}
+    cols["key"] = keys(cols["ParticleIDs"], cols["ParticleChildIDsNumber"]) if cols else np.zeros(0, np.uint64)
+    return cols, np.array(src)
+
+
+def spawn(out, log):
+    lines = [l.split() for l in open(log) if l.startswith("ORIGINSPAWN ")]
+    bar("SN ejecta cells made", len(lines) > 0, "%d" % len(lines))
+    rec, _ = load_records(out)
+    with h5py.File(last_snapshot(out), "r") as f:
+        s = f["PartType4"]; sk = keys(s["ParticleIDs"][:], s["ParticleChildIDsNumber"][:]); sbo = s["BirthMetalOrigin"][:]
+    for l in lines:
+        kv = dict(x.split("=") for x in l[1:5]); i0 = l.index("star"); i1 = l.index("cell")
+        star = np.array([float(x) for x in l[i0 + 1:i1]]); cell = np.array([float(x) for x in l[i1 + 1:]]); nl = star.size
+        zb, z = float(kv["z_birth"]), float(kv["z_cell"]); key = keys([int(kv["star"])], [int(kv["child"])])[0]
+        bar("star %s: birth labels all above zero (the test is not trivial)" % key, np.all(star > 0), str(star.tolist()))
+        ret = min(z, zb); s_ = ret / zb if zb > 0 else 0.0; fresh = max(z - ret, 0.0)
+        want = np.zeros(nl); want[0] = z
+        for k in range(4, 8):
+            want[k] = s_ * star[k] + (fresh if k == 4 else 0.0)
+        want[8] = 1.0; want[9:] = star[8:nl - 1]
+        dev = np.abs(cell - want) / np.maximum(np.abs(want), 1e-300)
+        bar("star %s: ejecta cell slots = star's labels by hand (1e-14)" % key, np.all(np.where(want == 0, cell == 0, dev <= 1e-14)) and fresh > 0,
+            "worst rel %.3e, fresh %.4e" % (np.max(np.where(want == 0, 0, dev)), fresh))
+        j = np.nonzero(rec["key"] == key)[0] if "MetalOrigin" in rec else []
+        bar("star %s: labels = its birth record (exact)" % key, len(j) == 1 and np.array_equal(rec["MetalOrigin"][j[0]], star))
+        js = np.nonzero(sk == key)[0]
+        bar("star %s: labels = BirthMetalOrigin in the final snapshot (float32)" % key, len(js) == 1 and np.array_equal(sbo[js[0]], star.astype(np.float32)))
+    ledger(out, 4)
+
+
+def records_equal(ra, rb, sel_a=None, sel_b=None):
+    """Same records (paired by key), every dataset equal; returns (equal, number compared, differing datasets)."""
+    ia = np.arange(ra["key"].size) if sel_a is None else sel_a; ib = np.arange(rb["key"].size) if sel_b is None else sel_b
+    oa = ia[np.argsort(ra["key"][ia], kind="stable")]; ob = ib[np.argsort(rb["key"][ib], kind="stable")]
+    if oa.size != ob.size or not np.array_equal(ra["key"][oa], rb["key"][ob]):
+        return False, oa.size, ["key sets differ (%d / %d)" % (oa.size, ob.size)]
+    bad = [k for k in ra if k != "key" and (k not in rb or not np.array_equal(ra[k][oa], rb[k][ob]))]
+    return not bad, oa.size, bad
+
+
+def restart(outA, outB, t_stop, t_prev):
+    t_stop, t_prev = float(t_stop), float(t_prev)
+    ra, _ = load_records(outA); rb, srcb = load_records(outB)
+    pend = np.nonzero((rb["FormationTime"] > t_prev) & (rb["FormationTime"] <= t_stop))[0]
+    bar("restart files carried pending records", pend.size > 0, "%d records formed after the output at %g and before the stop at %g" % (pend.size, t_prev, t_stop))
+    early_same = True
+    for fa in sorted(glob.glob(os.path.join(outA, "snapshot_[0-9]*.hdf5"))):
+        with h5py.File(fa, "r") as f:
+            t = float(f["Header"].attrs["Time"])
+        fb = os.path.join(outB, os.path.basename(fa))
+        if t <= t_stop:
+            with h5py.File(fa, "r") as x, h5py.File(fb, "r") as y:
+                for g in ("PartType0", "PartType4"):
+                    if g in x:
+                        for d in x[g]:
+                            early_same = early_same and g in y and d in y[g] and np.array_equal(x[g][d][()], y[g][d][()], equal_nan=True)
+    print("snapshots up to the stop identical in both runs: %s" % early_same)
+    if not early_same:
+        bar("records before the stop = uninterrupted run (NOT PROVEN: runs differ before the stop)", False)
+    else:
+        ok, n, bad = records_equal(ra, rb, np.nonzero(ra["FormationTime"] <= t_stop)[0], np.nonzero(rb["FormationTime"] <= t_stop)[0])
+        bar("records formed up to the stop = uninterrupted run, every field", ok, "%d records, differing %s" % (n, bad))
+    later = np.nonzero(rb["FormationTime"] > t_stop)[0]
+    ok, n, bad = records_equal(ra, rb, np.nonzero(ra["FormationTime"] > t_stop)[0], later)
+    print("INFO records formed after the stop identical to the uninterrupted run: %s (%d, %s)" % (ok, n, bad[:4]))
+
+
+def stars_with_mass(out):
+    with h5py.File(last_snapshot(out), "r") as f:
+        s = f["PartType4"]; sk = keys(s["ParticleIDs"][:], s["ParticleChildIDsNumber"][:]); sm = s["Masses"][:]
+    return np.sort(sk[sm > 0])
+
+
+def replay(outB, outC):
+    rc, srcc = load_records(outC)
+    nsn = len(glob.glob(os.path.join(outC, "snapshot_[0-9]*.hdf5"))); nbr = len(glob.glob(os.path.join(outC, "birth_records_*.hdf5")))
+    bar("one record file per snapshot", nsn == nbr and nsn > 0, "%d / %d" % (nbr, nsn))
+    bar("no record twice after the replay", np.unique(rc["key"]).size == rc["key"].size, "%d records" % rc["key"].size)
+    bar("record keys = stars with mass in the final snapshot", np.array_equal(np.sort(rc["key"]), stars_with_mass(outC)))
+    rb, _ = load_records(outB)
+    with h5py.File(last_snapshot(outB), "r") as x, h5py.File(last_snapshot(outC), "r") as y:
+        same = all(np.array_equal(x[g][d][()], y[g][d][()], equal_nan=True) for g in ("PartType0", "PartType4") for d in x[g]) and \
+            os.path.basename(last_snapshot(outB)) == os.path.basename(last_snapshot(outC))
+    if same:
+        ok, n, bad = records_equal(rb, rc)
+        bar("replayed records = first continuation's (same final snapshot)", ok, "%d records, differing %s" % (n, bad))
+    else:
+        bar("replayed records = first continuation's (NOT PROVEN: the final snapshots differ)", False)
+
+
+def recycle(out):
+    rec, _ = load_records(out)
+    n2 = int(np.count_nonzero(rec["MetalOrigin"][:, 8] > 0)) if "MetalOrigin" in rec else 0
+    bar("stars formed from recycled gas (record slot 8 > 0)", n2 > 0, "%d of %d stars, largest birth rec1 %.3e" % (n2, rec["key"].size if "MetalOrigin" in rec else 0, rec["MetalOrigin"][:, 8].max() if "MetalOrigin" in rec else 0))
+    ledger(out, 8, 9)
+
+
+def records_same(a, b, mode="bar"):
+    ok, n, bad = records_equal(load_records(a)[0], load_records(b)[0])
+    if mode == "info":
+        print("INFO birth records identical: %s (%d records, differing %s)" % (ok, n, bad[:6]))
+    else:
+        bar("birth records identical", ok, "%d records, differing %s" % (n, bad[:6]))
+
+
 if __name__ == "__main__":
-    {"same": same, "run": run, "roundtrip": roundtrip}[sys.argv[1]](*sys.argv[2:])
+    {"same": same, "run": run, "roundtrip": roundtrip, "ledger": ledger, "spawn": spawn, "restart": restart, "replay": replay,
+     "recycle": recycle, "records_same": records_same}[sys.argv[1]](*sys.argv[2:])
     print("RESULT %s (%d failures: %s)" % ("PASS" if not FAILS else "FAIL", len(FAILS), FAILS))
     sys.exit(1 if FAILS else 0)
