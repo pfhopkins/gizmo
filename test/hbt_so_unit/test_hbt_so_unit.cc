@@ -1,6 +1,7 @@
-/* Unit test (T-O1 to T-O4) for structure/hbt/hbt_so_core.h: mass inside a sphere from the tree against the direct count,
-   with periodic images and with the particles split over several trees (as over MPI tasks), and the radius search
-   against an analytic profile. Exit 0 only if every check passes. */
+/* Unit test (T-O1 to T-O5) for structure/hbt/hbt_so_core.h: mass inside a sphere from the tree against the direct count,
+   with periodic images and with the particles split over several trees (as over MPI tasks), the radius search against an
+   analytic profile and GADGET-4's zero rules, and the search against a transcription of GADGET-4's loop. Exit 0 only if
+   every check passes. */
 #define NUMDIMS 3
 #include <math.h>
 #include <stdio.h>
@@ -95,26 +96,65 @@ int main()
         check("T-O3 an empty tree holds nothing", hbt_so_mass_within(E.view(), c, 5., box) == 0, 0, 0);
     }
 
-    /* T-O4: radius search on an analytic profile M(<r) = M0 r / (r + a) (mean density falls monotonically): mean density = rho at the root of
-       M0 / (r + a) = rho 4 pi / 3 r^2; from first guesses far too large, far too small and exact */
+    /* T-O4: radius search (GADGET-4's bisection of [0, 3 r_guess]) on an analytic profile M(<r) = M0 r / (r + a) (mean density falls
+       monotonically): mean density = rho at the root of M0 / (r + a) = rho 4 pi / 3 r^2; first brackets from 1.01 to 30 x the root */
     {
         const double M0 = 10, a = 2, rho = 0.01, pi = M_PI;
         double lo = 0, hi = 100; for(int i = 0; i < 200; i++) {const double r = 0.5 * (lo + hi); if(M0 / (r + a) >= rho * 4 * pi / 3 * r * r) {lo = r;} else {hi = r;}}
-        const double rtrue = lo; double worstr = 0, worstm = 0; int maxit = 0;
-        const double guess[5] = {rtrue, 30 * rtrue, rtrue / 500, 1.01 * rtrue, 0.99 * rtrue};
+        const double rtrue = lo; double worstr = 0; int maxit = 0; bool mass_is_last = true, nonzero = true;
+        const double rguess[5] = {rtrue / 2.9, rtrue, 10 * rtrue, 0.5 * rtrue, 0.4 * rtrue};
         for(int g = 0; g < 5; g++)
         {
-            hbt_so_state s = hbt_so_start(guess[g]);
-            while(hbt_so_bracket_step(&s, M0 * s.r / (s.r + a), rho, 1e30)) {}
-            worstr = std::max(worstr, fabs(s.lo / rtrue - 1)); worstm = std::max(worstm, fabs(s.mlo / (M0 * rtrue / (rtrue + a)) - 1)); maxit = std::max(maxit, s.iter);
+            hbt_so_state s = hbt_so_start(rguess[g], 1e30);
+            while(hbt_so_bisect_step(&s, M0 * s.r / (s.r + a), rho)) {}
+            double m, r; hbt_so_result(&s, rho, 0., &m, &r);
+            worstr = std::max(worstr, fabs(r / rtrue - 1)); maxit = std::max(maxit, s.iter); mass_is_last = mass_is_last && m == M0 * r / (r + a); nonzero = nonzero && m > 0;
         }
-        check("T-O4 radius of the analytic profile from five first guesses, largest relative error", worstr <= 1e-9, worstr, 1e-9);
-        check("T-O4 mass inside it, largest relative error", worstm <= 1e-9, worstm, 1e-9);
-        check("T-O4 evaluations needed at most", maxit <= 80, maxit, 80);
-        hbt_so_state s = hbt_so_start(1.0); while(hbt_so_bracket_step(&s, 1e-30, rho, 1e30)) {}
-        check("T-O4 a profile below the threshold everywhere: radius 0, mass 0", s.lo == 0 && s.mlo == 0, s.lo, 0);
-        s = hbt_so_start(1.0); while(hbt_so_bracket_step(&s, 1e30, rho, 50.)) {}
-        check("T-O4 a profile above the threshold everywhere: stops at the largest radius allowed (50)", s.lo == 50., s.lo, 50);
+        check("T-O4 radius of the analytic profile from five first brackets, largest relative error (GADGET-4's stop at 1e-4)", worstr <= 1e-4 && nonzero, worstr, 1e-4);
+        check("T-O4 mass = the profile at the radius returned", mass_is_last, mass_is_last, 1);
+        check("T-O4 evaluations needed at most", maxit <= 60, maxit, 60);
+        double m, r; hbt_so_state s = hbt_so_start(1.0, 1e30); while(hbt_so_bisect_step(&s, 1e30, rho)) {}
+        hbt_so_result(&s, rho, 0., &m, &r);
+        check("T-O4 above the threshold everywhere: the search ends at the bracket's right end and gives 0 (GADGET-4: density > 1.1 rho)", s.r > 2.99 && m == 0 && r == 0, s.r, 3);
+        s = hbt_so_start(1.0, 1e30); while(hbt_so_bisect_step(&s, 1e-300 * s.r * s.r * s.r, rho)) {}
+        hbt_so_result(&s, rho, 0., &m, &r);
+        check("T-O4 below the threshold everywhere: the bracket shrinks to radius 0, result 0", s.phase >= 2 && m == 0 && r == 0, s.r, 0);
+        s = hbt_so_start(rtrue, 1e30); while(hbt_so_bisect_step(&s, M0 * s.r / (s.r + a), rho)) {}
+        hbt_so_result(&s, rho, 1.01 * M0 * rtrue / (rtrue + a), &m, &r);
+        check("T-O4 mass below the floor of 5 mean particle masses: 0", m == 0 && r == 0, m, 0);
+        s = hbt_so_start(0., 1e30); hbt_so_result(&s, rho, 0., &m, &r);
+        check("T-O4 no first bracket (a group without subhalo): 0 without any evaluation", m == 0 && r == 0 && hbt_so_bisect_step(&s, 1., rho) == 0, m, 0);
+        s = hbt_so_start(100., 50.);
+        check("T-O4 right end capped at rmax", s.right == 50. && s.r == 25., s.right, 50);
+    }
+
+    /* T-O5: the search is GADGET-4's loop (src/subfind/subfind_so.cc:282-400, transcribed below with rhoback = 1) step by step: profiles
+       with a core, an underdense gap and a dense shell, so the mean density crosses rho more than once inside the bracket; radius and mass
+       must be bitwise those of the transcription */
+    {
+        const double pi = M_PI; int ncases = 0, identical = 0, multi = 0, not_outermost = 0;
+        for(int c = 0; c < 40; c++)
+        {
+            const double M0 = 5 + 10 * rnd(), a = 0.5 + rnd(), rs = 3 + 6 * rnd(), Ms = 20 + 200 * rnd(), rho = 0.02 + 0.05 * rnd(), rg = 2 + 4 * rnd(), mfl = 0.01;
+            auto prof = [&](double r) {return M0 * r / (r + a) + ((r > rs) ? Ms * fmin(1., (r - rs) / 0.5) : 0.);};
+            double L = 0, Rr = 3 * rg, R = 0.5 * (L + Rr), M = 0; int it = 0;
+            for(;;)
+            {
+                M = prof(R); const double od = M / (4.0 * pi / 3.0 * R * R * R);
+                if((Rr - L) > 1.0e-4 * L) {if(od > rho) {L = R;} else {Rr = R;} R = 0.5 * (L + Rr); if(++it > 10000) {break;}}
+                else {break;}
+            }
+            {const double od = M / (4.0 * pi / 3.0 * R * R * R); if((od - rho) > 0.1 * rho) {R = M = 0;} else if(M < mfl) {R = M = 0;}}
+            hbt_so_state s = hbt_so_start(rg, 1e30); while(hbt_so_bisect_step(&s, prof(s.r), rho)) {}
+            double m, r; hbt_so_result(&s, rho, mfl, &m, &r);
+            ncases++; identical += (m == M && r == R);
+            int ncross = 0; double rout = 0; bool above = true;
+            for(int k = 1; k <= 30000; k++) {const double x = 3 * rg * k / 30000., ab = prof(x) / (4 * pi / 3 * x * x * x) > rho; if(ab != above) {ncross++; if(!ab) {rout = x;}} above = ab;}
+            multi += (ncross >= 3); not_outermost += (ncross >= 3 && r > 0 && fabs(r - rout) > 1e-3 * rout);
+        }
+        check("T-O5 radius and mass bitwise as GADGET-4's loop, 40 profiles", identical == ncases, identical, ncases);
+        check("T-O5 control: profiles with three or more crossings inside the bracket (at least 5)", multi >= 5, multi, 5);
+        printf("REPORT T-O5: %d of the profiles with several crossings end on an inner crossing (an outward search would take the outermost)\n", not_outermost);
     }
     printf("failures=%d\n", nfail);
     return nfail ? 1 : 0;

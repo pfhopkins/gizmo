@@ -193,13 +193,15 @@ int hbt_next_catalogue_only_number(double scheduled)
 /* Spherical-overdensity masses (collective): for every group position gpos (3 per group, valid on task 0; sent to all) the radius at
    which the mean density of ALL particles inside equals rho[d] (comoving; <= 0: not computed), and the mass inside it. Every task
    builds a tree of its particles; the radii of all groups are searched together: masses of all tasks are added, then every task takes
-   the same search step (hbt_so_core.h). guess: mass for the first radius per group (task 0). Results on task 0: som, sor[nd * g + d]. */
-static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vector<double> &guess, const double *rho, int nd, double box, std::vector<double> &som, std::vector<double> &sor, long long *nrounds)
+   the same search step (hbt_so_core.h: GADGET-4's bisection and final rules). guess: group mass for GADGET-4's first bracket, 0 = not
+   computed (GADGET-4: a group without subhalo); mfloor: 5 mean particle masses of the group (task 0). Results on task 0: som, sor[nd * g + d]. */
+static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vector<double> &guess, std::vector<double> &mfloor, const double *rho, int nd, double box, std::vector<double> &som, std::vector<double> &sor, long long *nrounds)
 {
     *nrounds = 0; som.assign((size_t)(nd * ng) + 1, 0.); sor.assign((size_t)(nd * ng) + 1, 0.);
     if(ng <= 0 || 3 * ng > INT_MAX / 2) {return;}
-    gpos.resize(3 * (size_t)ng + 3); guess.resize((size_t)ng + 1);
+    gpos.resize(3 * (size_t)ng + 3); guess.resize((size_t)ng + 1); mfloor.resize((size_t)ng + 1);
     MPI_Bcast(gpos.data(), (int)(3 * ng), MPI_DOUBLE, 0, MPI_COMM_WORLD); MPI_Bcast(guess.data(), (int)ng, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(mfloor.data(), (int)ng, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     hbt_tree_storage T;
     {
         const size_t n = (size_t)NumPart; std::vector<double> x(3 * n + 3), m(n + 1), zero(n + 1, 0.); std::vector<long> idx(n + 1);
@@ -218,22 +220,22 @@ static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vec
         T.build(q, 0., idx.data(), (long)n, 8);
     }
     const hbt_tree_view tv = T.view();
-    const double pi = 3.14159265358979323846, rmax = (box > 0) ? 0.49 * box : 1e30;
+    const double rmax = (box > 0) ? 0.49 * box : 1e30, h0 = All.Hubble_H0_CodeUnits;
     std::vector<hbt_so_state> st((size_t)(nd * ng)); std::vector<double> mloc((size_t)(nd * ng)), mtot((size_t)(nd * ng));
     for(long long g = 0; g < ng; g++) {for(int d = 0; d < nd; d++)
     {
-        hbt_so_state &q = st[nd * g + d]; const double r0 = (rho[d] > 0 && guess[g] > 0) ? cbrt(3. * guess[g] / (4. * pi * rho[d])) : 0;
-        q = hbt_so_start(r0 < rmax ? r0 : rmax); if(!(r0 > 0)) {q.phase = 2;}
+        const double rg = (rho[d] > 0 && guess[g] > 0 && h0 > 0) ? cbrt(All.G * guess[g] / (100. * h0 * h0)) : 0;   /* GADGET-4: comoving, with H0 */
+        st[nd * g + d] = hbt_so_start(rg, rmax);
     }}
     for(long long active = 1; active > 0;)
     {
-        for(size_t i = 0; i < st.size(); i++) {mloc[i] = (st[i].phase != 2) ? hbt_so_mass_within(tv, gpos.data() + 3 * (i / nd), st[i].r, box) : 0;}
+        for(size_t i = 0; i < st.size(); i++) {mloc[i] = (st[i].phase == 0) ? hbt_so_mass_within(tv, gpos.data() + 3 * (i / nd), st[i].r, box) : 0;}
         MPI_Allreduce(mloc.data(), mtot.data(), (int)st.size(), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         active = 0;
-        for(size_t i = 0; i < st.size(); i++) {if(st[i].phase != 2) {active += hbt_so_bracket_step(&st[i], mtot[i], rho[i % nd], rmax);}}
+        for(size_t i = 0; i < st.size(); i++) {active += hbt_so_bisect_step(&st[i], mtot[i], rho[i % nd]);}
         (*nrounds)++;
     }
-    for(size_t i = 0; i < st.size(); i++) {som[i] = st[i].mlo; sor[i] = st[i].lo;}
+    for(size_t i = 0; i < st.size(); i++) {hbt_so_result(&st[i], rho[i % nd], mfloor[i / nd], &som[i], &sor[i]);}
 }
 
 void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem, const void *stars, long nstars)
@@ -474,8 +476,9 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             const double x = rhomean / rhocrit - 1.;   /* Omega_matter(z) - 1 */
             so_rho[0] = 200. * rhocrit; so_rho[1] = 200. * rhomean; so_rho[2] = (18. * pi * pi + 82. * x - 39. * x * x) * rhocrit; so_rho[3] = 500. * rhocrit;
         }
-        std::vector<double> guess(gm);
-        hbt_sf_overdensity(ngtot, gpos, guess, so_rho, HBT_NSO, box, som, sor, &so_rounds);
+        std::vector<double> guess(gm), mfloor(ng + 1, 0.);   /* GADGET-4: groups without subhalo get 0; floor 5 mean particle masses */
+        for(size_t g = 0; g < ng; g++) {if(nsubs[g] <= 0) {guess[g] = 0;} if(len[g] > 0) {mfloor[g] = 5. * gm[g] / (double)len[g];}}
+        hbt_sf_overdensity(ngtot, gpos, guess, mfloor, so_rho, HBT_NSO, box, som, sor, &so_rounds);
     }
     const double t3 = my_second();
     if(ThisTask != 0) {return;}

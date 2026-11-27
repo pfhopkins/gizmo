@@ -6,8 +6,8 @@
    they are, inside [0, box)); nodes wholly inside add their mass, nodes wholly outside are skipped, leaves that are cut
    are summed particle by particle, so the result is the exact sum (up to the summation order). Periodic boxes: the
    images of the sphere that reach into the box are added (radius below half the box).
-   hbt_so_bracket_step: one step of the bracketing and bisection of the radius, the same on every task once the masses
-   of all tasks are added, so a distributed caller iterates: masses (all tasks) -> sum -> step.
+   hbt_so_bisect_step: one step of GADGET-4's bisection of the radius, the same on every task once the masses of all
+   tasks are added, so a distributed caller iterates: masses (all tasks) -> sum -> step.
    Device-callable (no recursion, flat arrays). No MPI, no GIZMO globals. */
 #include <math.h>
 #include "hbt_tree_potential.h"
@@ -51,33 +51,42 @@ KOKKOS_INLINE_FUNCTION double hbt_so_mass_within(const hbt_tree_view &t, const d
     return sum;
 }
 
-/* Radius search for one sphere: state = {lo, hi, r, phase}. lo: a radius with mean density >= rho (0: none yet), hi: one
-   below rho (0: none yet), r: the radius to evaluate next. Start: hbt_so_start(r0) with a first guess r0 > 0.
-   hbt_so_bracket_step(state, m, rho, rmax): m = mass inside state.r. Returns 1 while more evaluations are needed.
-   Result when done: radius state.lo (0: the density is below rho at every radius tried, down to r0 / 2^30), the
-   mass inside it is the caller's last evaluation at that radius (hbt_so_state.mlo). */
-typedef struct {double lo, hi, r, mlo; int phase, iter;} hbt_so_state;
+/* Radius search for one sphere, GADGET-4's rule (src/subfind/subfind_so.cc): bisection of [0, 3 r_guess] with
+   r_guess = (G M_group / (100 H0^2))^(1/3) (right end capped at rmax), first radius the midpoint; after each evaluation
+   the bracket is updated (mean density > rho: left = r, else right = r) while right - left > 1e-4 left, else the search
+   stops with radius s.r and the mass inside it s.m (the last evaluation). More than 10000 evaluations: failed (phase 3).
+   hbt_so_start(rguess, rmax); hbt_so_bisect_step(state, m, rho): m = mass inside state.r; returns 1 while more
+   evaluations are needed. hbt_so_result: GADGET-4's final rules: 0 for a group without subhalo, a search that did not
+   converge, a mean density above 1.1 rho at the end (no crossing inside the bracket) or a mass below 5 mean particle
+   masses of the group (mfloor). */
+typedef struct {double left, right, r, m; int phase, iter;} hbt_so_state;
 
-KOKKOS_INLINE_FUNCTION hbt_so_state hbt_so_start(double r0) {hbt_so_state s; s.lo = 0; s.hi = 0; s.r = r0; s.mlo = 0; s.phase = 0; s.iter = 0; return s;}
-
-KOKKOS_INLINE_FUNCTION int hbt_so_bracket_step(hbt_so_state *s, double m, double rho, double rmax)
+KOKKOS_INLINE_FUNCTION hbt_so_state hbt_so_start(double rguess, double rmax)
 {
-    if(s->phase == 2) {return 0;}
-    const double pi = 3.14159265358979323846, dens = (s->r > 0) ? m / (4. * pi / 3. * s->r * s->r * s->r) : 0;
-    const int above = (dens >= rho);
-    s->iter++;
-    if(above) {s->lo = s->r; s->mlo = m;} else {s->hi = s->r;}
-    if(s->phase == 0)   /* bracketing: grow while above, shrink while below */
-    {
-        if(s->lo > 0 && s->hi > 0) {s->phase = 1;}
-        else if(above) {s->r *= 1.25; if(s->r > rmax) {if(s->lo >= rmax) {s->phase = 2; return 0;} s->r = rmax;}}
-        else {s->r *= 0.5; if(s->iter > 30) {s->phase = 2; return 0;}}
-        if(s->phase == 0) {return 1;}
-    }
-    /* bisection of [lo, hi] */
-    if(s->hi - s->lo <= 1e-10 * s->hi || s->iter > 120) {s->phase = 2; return 0;}
-    s->r = 0.5 * (s->lo + s->hi);
+    hbt_so_state s; s.left = 0; s.right = 3. * rguess; if(s.right > rmax) {s.right = rmax;}
+    s.r = 0.5 * (s.left + s.right); s.m = 0; s.iter = 0; s.phase = (rguess > 0 && s.right > 0) ? 0 : 3; return s;
+}
+
+KOKKOS_INLINE_FUNCTION int hbt_so_bisect_step(hbt_so_state *s, double m, double rho)
+{
+    if(s->phase != 0) {return 0;}
+    const double pi = 3.14159265358979323846;
+    s->m = m; s->iter++;
+    if(!(s->right - s->left > 1e-4 * s->left)) {s->phase = 2; return 0;}
+    if(m / (4. * pi / 3. * s->r * s->r * s->r) > rho) {s->left = s->r;} else {s->right = s->r;}
+    s->r = 0.5 * (s->left + s->right);
+    if(s->iter > 10000) {s->phase = 3; return 0;}
     return 1;
+}
+
+KOKKOS_INLINE_FUNCTION void hbt_so_result(const hbt_so_state *s, double rho, double mfloor, double *mass, double *radius)
+{
+    const double pi = 3.14159265358979323846;
+    *mass = 0; *radius = 0;
+    if(s->phase != 2 || !(s->r > 0)) {return;}
+    const double dens = s->m / (4. * pi / 3. * s->r * s->r * s->r);
+    if(dens - rho > 0.1 * rho || s->m < mfloor) {return;}
+    *mass = s->m; *radius = s->r;
 }
 
 #endif
