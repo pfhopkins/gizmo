@@ -54,6 +54,7 @@ static int evolve_hooked(double dt, double dl, double yn, double divv, double* e
 #ifdef TEST_SGCHEM_FORCED_SOLVER_FAILURE
     for (int a = 0; a < 2; a++) c.test_force_failure[a] = chem_test_force_failure[a];
     for (int k = 0; k < 5; k++) c.test_flag_rhs[k] = chem_test_flag_rhs[k];
+    for (int i = 0; i < CHEM_NSPEC_MAX; i++) c.test_retry_start_y[i] = chem_test_retry_start_y[i];   // a solve without a retry hands them back unchanged
     c.test_retry_start_t = chem_test_retry_start_t; c.test_retry_start_tdust = chem_test_retry_start_tdust;
 #endif
     std::fflush(stdout);
