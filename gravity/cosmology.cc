@@ -50,25 +50,24 @@ void set_cosmo_factors_for_current_time(void)
     in whatever code units of time (e.g. scale-factor for cosmological runs) and the present time, in Gyr units. written by PFH */
 double evaluate_time_since_t_initial_in_Gyr(double t_initial)
 {
-    double age,a0,a1,a2,x0,x1,x2;
+    double age,a0,a2;
     if(All.ComovingIntegrationOn)
     {
         a0 = t_initial;
         a2 = All.Time;
+        if(a0 <= 0) {return 0;} /* not a scale factor */
         if(fabs(1-(All.OmegaMatter+All.OmegaLambda))<=0.01)
         {
             /* use exact solution for flat universe, ignoring the radiation-dominated epoch [no stars forming then] */
-            x0 = (All.OmegaMatter/(1-All.OmegaMatter))/(a0*a0*a0);
-            x2 = (All.OmegaMatter/(1-All.OmegaMatter))/(a2*a2*a2);
-            age = (2./(3.*sqrt(1-All.OmegaMatter)))*log(sqrt(x0*x2)/((sqrt(1+x2)-1)*(sqrt(1+x0)+1)));
+            double omega_L = 1-All.OmegaMatter, y0 = a0*sqrt(a0), y2 = a2*sqrt(a2); /* H0 t(a) = 2/(3 sqrt(omega_L)) asinh(sqrt(omega_L/omega_m) a^1.5) */
+            if(omega_L > 0) {double s = sqrt(omega_L/All.OmegaMatter); age = (2./(3.*sqrt(omega_L))) * (asinh(s*y2) - asinh(s*y0));}
+            else {age = (2./(3.*sqrt(All.OmegaMatter))) * (y2 - y0);} /* Einstein-de Sitter */
             age *= 1./All.Hubble_H0_CodeUnits;
         } else {
-            /* use simple trap rule integration */
-            a1 = 0.5*(a0+a2);
-            x0 = 1./(a0*hubble_function(a0));
-            x1 = 1./(a1*hubble_function(a1));
-            x2 = 1./(a2*hubble_function(a2));
-            age = (a2-a0)*(x0+4.*x1+x2)/6.;
+            /* composite Simpson rule in u = sqrt(a), where dt = 2 du / (u H) is smooth for matter, curvature, Lambda and radiation */
+            const int n_panels = 64; double u0 = sqrt(a0), du = (sqrt(a2)-u0)/n_panels; age = 0;
+            for(int k=0; k<=n_panels; k++) {double u = u0 + k*du, w = ((k==0)||(k==n_panels)) ? 1 : ((k & 1) ? 4 : 2); age += w * 2./(u*hubble_function(u*u));}
+            age *= du/3.;
         }
     } else {
         /* time variable is simple time, when not in comoving coordinates */
