@@ -264,6 +264,9 @@ void init(void)
 
     for(i = 0; i < NumPart; i++)	/*  start-up initialization */
     {
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        if(RestartFlag == 0) {for(j = 0; j < N_METAL_ORIGIN_SLOTS; j++) {P[i].BirthMetalMassFrom[j] = 0;}} /* IC stars carry no labels */
+#endif
 #ifdef GALSF_RESOLVEDISM_SN_SPAWN
         P[i].SN_SpawnPending = 0; P[i].SpawnEjMass = 0; P[i].SpawnEjEnergy = 0; P[i].FB_KernelGasMass = 0;
         {int ksp0; for(ksp0=0;ksp0<NUM_RESOLVEDISM_ELEMENTS;ksp0++) P[i].SpawnEjZ[ksp0]=0;}
@@ -1004,7 +1007,7 @@ void init(void)
         for(j=0;j<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;j++) {CellP[i].Dyield_pending[j] = 0;}
 #endif
 #ifdef GALSF_RESOLVEDISM_FB
-        if(RestartFlag == 0) {for(j=0;j<4;j++) {CellP[i].MetalMassFrom[j] = 0;}} /* ICs carry no labels: the MetalOrigin block is read only from snapshots */
+        if(RestartFlag == 0) {for(j=0;j<N_METAL_ORIGIN_SLOTS;j++) {CellP[i].MetalMassFrom[j] = 0;}} /* ICs carry no labels: the MetalOrigin block is read only from snapshots */
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
         for(j=0;j<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;j++) {CellP[i].Dyield[j] = 0;}
