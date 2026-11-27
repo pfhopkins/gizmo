@@ -315,10 +315,6 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
 }
 
 
-#ifdef MERGE_SPLIT_NEIGHBOR_SEARCH_ACROSS_RANKS
-#include "merge_split_across_ranks.h"
-#endif
-
 /*! This is the parent routine to actually determine if mergers/splits need to be performed, and if so, to do them
   modified by Takashi Okamoto (t.t.okamoto@gmail.com) on 20/6/2019
  */
@@ -344,14 +340,6 @@ void merge_and_split_particles(void)
       Ptmp[i].r_nearest = 0;
     }
 
-#ifdef MERGE_SPLIT_NEIGHBOR_SEARCH_ACROSS_RANKS
-    { /* partner and nearest neighbour over all ranks, order-free choice; the merges are done here, the splits below */
-        (void) target_for_merger; (void) dummy; (void) numngb_inbox; (void) startnode; (void) j; (void) n; (void) threshold_val;
-        std::vector<double> r_nearest_split;
-        n_particles_merged = msx::merge_and_find_splits(r_nearest_split);
-        for(i = 0; i < NumPart; i++) {if(r_nearest_split[i] > 0 && P[i].Mass > 0) {Ptmp[i].flag = 2; Ptmp[i].r_nearest = r_nearest_split[i];}}
-    }
-#else
     /* merged positions claimed so far in this pass (primary-box image): two merges of equal masses on a regular lattice can share a
        centre of mass and would leave two cells at one point; the later one, in loop order, waits for the next pass. Only this rank's
        merges are seen. A merge that would land exactly on a cell already there waits too. (gpu_kokkos_unified 95a7aaa7c) */
@@ -562,7 +550,6 @@ void merge_and_split_particles(void)
             }
         }
     }
-#endif /* MERGE_SPLIT_NEIGHBOR_SEARCH_ACROSS_RANKS */
 
     // actual merge-splitting loop loop. No tree-walk is allowed below here
     int failed_splits = 0; /* record failed splits to output warning message */
@@ -970,30 +957,6 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         int min_eigvec_index = 0; double max_eigval = -MAX_REAL_NUMBER; //
         for(k=0;k<NUMDIMS;k++) {if(gsl_vector_get(eigvals,k) > max_eigval) {max_eigval = gsl_vector_get(eigvals,k); min_eigvec_index=k;}}
         for(k=0;k<NUMDIMS;k++) {dp[k] = gsl_matrix_get(eigvecs, k, min_eigvec_index);}
-#ifdef MERGE_SPLIT_NEIGHBOR_SEARCH_ACROSS_RANKS
-        { /* the axis must not hang on round-off (on a lattice the eigenvalues coincide, and which one is largest follows the neighbour order): if the largest eigenvalue is not separated from the next, the axis comes from the cell's own random stream, kept perpendicular to the direction of the smallest eigenvalue if that one is separated; otherwise the eigenvector's sign is fixed by its first component above 0.45 of its length (not the largest one: two of equal size, as along a lattice diagonal, would leave it to round-off) */
-            double lam[3] = {0, 0, 0}; int imin = 0; for(k=0;k<NUMDIMS;k++) {lam[k] = gsl_vector_get(eigvals,k); if(lam[k] < lam[imin]) {imin = k;}}
-            double lmax = lam[min_eigvec_index], lmin = lam[imin], lmid = (NUMDIMS == 3) ? (lam[0] + lam[1] + lam[2] - lmax - lmin) : lmin;
-            const double tol = 1.e-6 * fabs(lmax);
-            if(lmax - lmid <= tol)
-            {
-                static constexpr uint64_t SPLIT_AXIS_DEGENERATE_RNG_SALT = gizmo_loop_rng_salt("split_axis_degenerate");
-                double u1 = particle_random_number(i, SPLIT_AXIS_DEGENERATE_RNG_SALT, (uint64_t)All.Ti_Current, 0), u2 = particle_random_number(i, SPLIT_AXIS_DEGENERATE_RNG_SALT, (uint64_t)All.Ti_Current, 1);
-                double ct = (NUMDIMS == 3) ? 2.*u1 - 1. : 0., st = sqrt(1. - ct*ct), ph = 2.*M_PI*u2;
-                dp[0] = st*cos(ph); dp[1] = st*sin(ph); dp[2] = ct;
-                if(NUMDIMS == 3) {if(lmid - lmin > tol) {
-                    double e_min[3], dot_min = 0, n2 = 0; for(k=0;k<3;k++) {e_min[k] = gsl_matrix_get(eigvecs, k, imin); dot_min += dp[k]*e_min[k]; n2 += e_min[k]*e_min[k];}
-                    if(n2 > 0) {double q[3], q2 = 0; for(k=0;k<3;k++) {q[k] = dp[k] - dot_min*e_min[k]/n2; q2 += q[k]*q[k];} if(q2 > 1.e-4) {for(k=0;k<3;k++) {dp[k] = q[k];}}}
-                }}
-            }
-            else
-            {
-                double n2 = 0; for(k=0;k<NUMDIMS;k++) {n2 += dp[k]*dp[k];}
-                int kfix = 0; for(k=NUMDIMS-1;k>=0;k--) {if(fabs(dp[k]) > 0.45*sqrt(n2)) {kfix = k;}}
-                if(dp[kfix] < 0) {for(k=0;k<NUMDIMS;k++) {dp[k] = -dp[k];}}
-            }
-        }
-#endif
         gsl_eigen_symmv_free(v); gsl_vector_free(eigvals); gsl_matrix_free(eigvecs);
         for(k=0;k<NUMDIMS;k++) {norm += dp[k] * dp[k];}
         if(norm > 0)
@@ -1036,10 +999,6 @@ int split_particle_i(int i, int n_particles_split, double r_near)
     /* this is allowed to push particles over the 'edges' of periodic boxes, because we will call the box-wrapping routine immediately below.
      but it is important that the periodicity of the box be accounted for in relative positions and that we correct for this before allowing
      any other operations on the particles */
-#ifdef TEST_WAKEUP_DUMP
-    printf("TEST_SPLIT_DUMP step %lld task %d ID %llu h %.9e r_near %.9e d_r %.9e parent %.12e %.12e %.12e offset %.12e %.12e %.12e\n", (long long) All.NumCurrentTiStep, ThisTask, (unsigned long long) P[i].ID,
-           (double) P[i].KernelRadius, (double) r_near, (double) d_r, (double) P[i].Pos[0], (double) P[i].Pos[1], (double) P[i].Pos[2], dx, dy, dz); /* daughters at parent +- offset */
-#endif
     P[i].Pos[0] += dx; P[j].Pos[0] -= dx; P[i].Pos[1] += dy; P[j].Pos[1] -= dy; P[i].Pos[2] += dz; P[j].Pos[2] -= dz;
 
 #if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
