@@ -697,7 +697,7 @@ static const char *rt_diag_sc_names[RT_DIAG_NSC] = {"gas_dE_cooling", "gas_Q_dt"
     "band_clip_min_deu", "band_clip_min_zero", "deu_work", "deu_radabs", "n_deu_touse_pos", "n_cool", "band_coolstep_dust_abs_IR",
     "band_coolstep_dust_abs_nonIR", "band_coolstep_dust_emit", "band_coolstep_dust_coupling", "band_kick_dust_reemit",
     "band_kick_dust_emit_implied", "band_kick_dust_coupling_implied", "M_cool", "MT_gas", "MT_dust_cool", "MT_rad", "M_kick",
-    "MT_dust_kick", "MT_gas_kick", "gas_kick_dE", "band_kick_dE", "gas_DtIE_discarded", "gas_IR_share_K1", "gas_IR_share_K2"};
+    "MT_dust_kick", "MT_gas_kick", "gas_kick_dE", "band_kick_dE", "gas_DtIE_discarded", "gas_IR_share_K1", "gas_IR_share_K2", "gas_IR_exchange"};
 int rt_diag_kick_mode = 0;
 thread_local struct rt_diag_cool_terms rt_diag_cr;
 static thread_local double rt_diag_dc_last[4]; /* dust_dE_cooling's last absorption (IR, other bands), emission, gas coupling */
@@ -943,16 +943,8 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
             if(donation_target_bin == RT_FREQ_BIN_INFRARED) {donation_target_bin = -1;} /* already reaches the IR band as E_abs_tot_toIR, the source term of its update (IR is processed last): donating it too would count it twice */
             if(kf==RT_FREQ_BIN_INFRARED) {
 #ifdef COOLING
-                ef += de_abs*(1.-IRBand_opacity_fraction_from_gas_absorption); /* update: assume a fraction de_abs * IRBand_opacity_fraction_from_gas_absorption is absorbed by the gas, which will not be instantly re-emitted here, but later in the cooling subroutines */
-                if(mode==0) {
-                    double du_gas = de_abs * IRBand_opacity_fraction_from_gas_absorption / cell[i].Mass;
-#ifdef COOLING_OPERATOR_SPLIT
-                    cell[i].InternalEnergy += du_gas; cell[i].InternalEnergyPred += du_gas; /* split cooling never consumes DtInternalEnergy and the thermal kick has already used it: heat the gas directly */
-#else
-                    if(cell[i].CoolingIsOperatorSplitThisTimestep) {cell[i].InternalEnergy += du_gas; cell[i].InternalEnergyPred += du_gas;} /* a cell split this step has had its kick: heat it directly, as above */
-                    else {cell[i].InternalEnergy_FromIR_Pending += du_gas;} /* held until the cell's next cooling call, which balances it implicitly against cooling (a rate in DtInternalEnergy was reset by hydro or applied over the wrong interval) */
-#endif
-                }
+                ef += de_abs; /* all of it is re-emitted here: the band's exchange with the gas through the gas-phase opacity is integrated
+                    over the whole step in the cooling solve (rt_ir_gas_exchange_rate); taken per kick it is capped at the band's content */
 #else
                 ef = e0 + total_de_dt * dt_entr; // previous version: assumes all self-absorption is re-emitted
 #endif
@@ -964,9 +956,7 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
                 rt_diag_add(RT_DIAG_ABSORBED, kf, de_abs); if(donation_target_bin >= 0) {rt_diag_add(RT_DIAG_DONATED_IN, donation_target_bin, de_abs);}
                 rt_diag_add(RT_DIAG_KICK_SOURCE, kf, (cell[i].Rad_Je[kf] + dt_e_gamma_band) * dt_entr);
 #ifdef COOLING
-                if(kf==RT_FREQ_BIN_INFRARED) {rt_diag_add(RT_DIAG_IR_GAS_SHARE, kf, de_abs*IRBand_opacity_fraction_from_gas_absorption);
-                    rt_diag_sc(RT_DIAG_SC_DK_REEMIT, de_abs*(1.-IRBand_opacity_fraction_from_gas_absorption));
-                    rt_diag_sc((rt_diag_kick_mode==0) ? RT_DIAG_SC_DEPOSIT_K1 : RT_DIAG_SC_DEPOSIT_K2, de_abs*IRBand_opacity_fraction_from_gas_absorption);}
+                if(kf==RT_FREQ_BIN_INFRARED) {rt_diag_sc(RT_DIAG_SC_DK_REEMIT, de_abs);}
 #endif
             }
 #endif
@@ -1434,6 +1424,37 @@ double get_min_allowed_dustIRrad_temperature(void)
 #endif
     return MIN_REAL_NUMBER;
 }
+
+#ifdef COOLING
+/* Net heating of the gas by the IR band through the gas-phase part of the IR opacity over the cooling step, in CoolingRate's units
+   (erg s^-1 cm^3, positive = gas heating), for the gas at T_gas: absorption of the band at c_tilde k_gas rho against the gas's own
+   emission through the same opacity (Kirchhoff, the band filled to a T_gas blackbody, E_bb), the band as the reservoir:
+       dE/dt = S - k (E - E_bb),  k = w c_tilde k_gas rho,  over dt:  E_to_gas = (E - E_bb)(1 - e^-x) + S dt (1 - (1 - e^-x)/x),  x = k dt,
+   with S the band's source rate as the kicks take it, and no more than the band holds. The gas receives E_to_gas c/c_tilde (radiation
+   energy at c_tilde stands for c/c_tilde as much gas energy). w is the weight of the gas opacity in the exchange. */
+double rt_ir_gas_exchange_rate(int i, double T_gas, double w, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    double dt = get_particle_timestep_in_physical(i, pp);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+    dt *= All.Transport_Subcycle_dt_fraction;
+#endif
+    if(!(dt > 0) || !(cell[i].Mass > 0) || !(w > 0)) {return 0;}
+    double rho = cell[i].Density*All.cf_a3inv, vol = cell[i].Mass / rho;
+    double x = w * C_LIGHT_CODE_REDUCED * rt_kappa_adaptive_IR_band(i, cell[i].Dust_Temperature, cell[i].Radiation_Temperature, -1, -1, pp, cell) * rho * dt;
+    if(!(x > 0)) {return 0;}
+    double f_abs = -expm1(-x), f_src = (x > 1.e-5) ? 1. + expm1(-x)/x : 0.5*x*(1. - x/3.); /* 1-e^-x and 1-(1-e^-x)/x */
+    double e0 = DMAX(0, cell[i].Rad_E_gamma[RT_FREQ_BIN_INFRARED]), e_bb = (4.*5.67e-5/C_LIGHT_CGS) * pow(T_gas, 4) / UNIT_PRESSURE_IN_CGS * vol, de_src = 0;
+#ifdef RT_EVOLVE_ENERGY
+    de_src = (cell[i].Rad_Je[RT_FREQ_BIN_INFRARED] + cell[i].Dt_Rad_E_gamma[RT_FREQ_BIN_INFRARED]) * dt;
+#ifdef RT_COMOVING
+    de_src -= (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * e0 * cell[i].ET[RT_FREQ_BIN_INFRARED].double_contract(cell[i].Gradients.Velocity) * All.cf_a2inv * dt;
+#endif
+#endif
+    double de_to_gas = DMIN((e0 - e_bb) * f_abs + de_src * f_src, e0); /* band units, over dt */
+    double nHcgs = HYDROGEN_MASSFRAC * rho * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS;
+    return (C_LIGHT_CODE/C_LIGHT_CODE_REDUCED) * (de_to_gas / vol) * UNIT_PRESSURE_IN_CGS / (dt * UNIT_TIME_IN_CGS) / (nHcgs * nHcgs);
+}
+#endif
 
 /* dust_dE_cooling
 Returns the derivative of the dust energy, to be root-solved to 0 to obtain
