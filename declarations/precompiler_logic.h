@@ -1114,6 +1114,13 @@
 
 #define N_RT_FREQ_BINS (RT_FREQ_BIN_INFRARED+1)
 
+/* radiation energy exchanged between neighbours is booked as energy for both cells, by the one on the shorter step, and applied
+   by the kicks, so the exchange conserves energy across timebins (rt_diffusion_explicit.h, rt_update_driftkick). Intensities and
+   transport subcycling have their own loops and are not covered. Opt out: RT_CONSERVATIVE_EXCHANGE_OFF. */
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY) && !defined(RT_EVOLVE_INTENSITIES) && !defined(TRANSPORT_SUBCYCLE) && !defined(RT_CONSERVATIVE_EXCHANGE_OFF)
+#define RT_CONSERVATIVE_EXCHANGE
+#endif
+
 #endif // #if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
 
 

@@ -353,6 +353,14 @@ struct OUTPUT_STRUCT_NAME
     MyFloat Dt_Rad_E_gamma_IR_inflow;
     MyFloat Dt_Rad_E_gamma_T_weighted_IR_inflow;
 #endif
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    MyFloat Dt_Rad_E_gamma_Exch[N_RT_FREQ_BINS];
+    MyDouble dRad_E_gamma_Exch[N_RT_FREQ_BINS], dRad_E_gamma_Exch_Open[N_RT_FREQ_BINS];
+#if defined(RT_INFRARED)
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR_Exch;
+    MyDouble dRad_E_gamma_T_weighted_IR_Exch, dRad_E_gamma_T_weighted_IR_Exch_Open;
+#endif
+#endif
 #if defined(RT_EVOLVE_INTENSITIES)
     MyFloat Dt_Rad_Intensity[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS];
 #endif
@@ -613,6 +621,23 @@ static inline void out2particle_hydra(struct OUTPUT_STRUCT_NAME *out, int i, int
     CellP[i].Dt_Rad_E_gamma_T_weighted_IR += out->Dt_Rad_E_gamma_T_weighted_IR;
     CellP[i].Dt_Rad_E_gamma_IR_inflow += out->Dt_Rad_E_gamma_IR_inflow;
     CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow += out->Dt_Rad_E_gamma_T_weighted_IR_inflow;
+#endif
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    for(k=0;k<N_RT_FREQ_BINS;k++)
+    {
+        CellP[i].Dt_Rad_E_gamma_Exch[k] += out->Dt_Rad_E_gamma_Exch[k];
+        #pragma omp atomic /* neighbours book exchanges concurrently (rt_diffusion_explicit.h) */
+        CellP[i].dRad_E_gamma_Exch[k] += out->dRad_E_gamma_Exch[k];
+        #pragma omp atomic
+        CellP[i].dRad_E_gamma_Exch_Open[k] += out->dRad_E_gamma_Exch_Open[k];
+    }
+#if defined(RT_INFRARED)
+    CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch += out->Dt_Rad_E_gamma_T_weighted_IR_Exch;
+    #pragma omp atomic
+    CellP[i].dRad_E_gamma_T_weighted_IR_Exch += out->dRad_E_gamma_T_weighted_IR_Exch;
+    #pragma omp atomic
+    CellP[i].dRad_E_gamma_T_weighted_IR_Exch_Open += out->dRad_E_gamma_T_weighted_IR_Exch_Open;
+#endif
 #endif
 #if defined(RT_EVOLVE_INTENSITIES)
     for(k=0;k<N_RT_FREQ_BINS;k++) {int k_dir; for(k_dir=0;k_dir<N_RT_INTENSITY_BINS;k_dir++) {CellP[i].Dt_Rad_Intensity[k][k_dir] += out->Dt_Rad_Intensity[k][k_dir];}}
@@ -1028,6 +1053,12 @@ void hydro_force_initial_operations_preloop(void)
 #if defined(RT_INFRARED)
             CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
             CellP[i].Dt_Rad_E_gamma_IR_inflow = 0; CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow = 0;
+#endif
+#ifdef RT_CONSERVATIVE_EXCHANGE /* the rates only: the booked exchanges wait for the kicks */
+            for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma_Exch[k] = 0;}
+#if defined(RT_INFRARED)
+            CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch = 0;
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_Flux[k] = {};}

@@ -333,6 +333,44 @@
 #endif
     
     // assign the actual fluxes //
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    /* the cell on the shorter step evaluates the pair at each of its steps, the other only at its own syncs, so rates applied by
+       each over its own step do not add to zero. The exchange over the shorter step is booked as energy for both cells (half by
+       each side when both evaluate the pair on equal steps); the kicks apply it, half at the closing and half at the opening
+       half-kick of this sync for cells active now, the rest at the next kick. The rates below are used by the drift only. */
+    {
+        double wt_exch = 0;
+        if(dt_hydrostep_i < dt_hydrostep_j) {wt_exch = 1;} else {if(dt_hydrostep_i == dt_hydrostep_j) {wt_exch = j_is_active_for_fluxes ? 1 : 0.5;}}
+        double open_j = TimeBinActive[P[j].TimeBin] ? 0.5 : 0;
+        for(k=0;k<N_RT_FREQ_BINS;k++)
+        {
+            out.Dt_Rad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];
+            if(j_is_active_for_fluxes) {CellP[j].Dt_Rad_E_gamma_Exch[k] -= FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma[k];}
+            if(wt_exch > 0)
+            {
+                double dE = Fluxes_Rad_E_gamma[k] * dt_hydrostep_i * wt_exch;
+                out.dRad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * dE; out.dRad_E_gamma_Exch_Open[k] += 0.5 * FluxCorrectionFactor_to_i * dE;
+                #pragma omp atomic
+                CellP[j].dRad_E_gamma_Exch[k] -= FluxCorrectionFactor_to_j * dE;
+                #pragma omp atomic
+                CellP[j].dRad_E_gamma_Exch_Open[k] -= open_j * FluxCorrectionFactor_to_j * dE;
+            }
+        }
+#if defined(RT_INFRARED)
+        out.Dt_Rad_E_gamma_T_weighted_IR_Exch += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR;
+        if(j_is_active_for_fluxes) {CellP[j].Dt_Rad_E_gamma_T_weighted_IR_Exch -= FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma_T_weighted_IR;}
+        if(wt_exch > 0)
+        {
+            double dT = Fluxes_Rad_E_gamma_T_weighted_IR * dt_hydrostep_i * wt_exch;
+            out.dRad_E_gamma_T_weighted_IR_Exch += FluxCorrectionFactor_to_i * dT; out.dRad_E_gamma_T_weighted_IR_Exch_Open += 0.5 * FluxCorrectionFactor_to_i * dT;
+            #pragma omp atomic
+            CellP[j].dRad_E_gamma_T_weighted_IR_Exch -= FluxCorrectionFactor_to_j * dT;
+            #pragma omp atomic
+            CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open -= open_j * FluxCorrectionFactor_to_j * dT;
+        }
+#endif
+    }
+#endif
     for(k=0;k<N_RT_FREQ_BINS;k++) {out.Dt_Rad_E_gamma[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];}
     if(j_is_active_for_fluxes) {for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].Dt_Rad_E_gamma[k] -= FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma[k];}}
 #if defined(RT_INFRARED)

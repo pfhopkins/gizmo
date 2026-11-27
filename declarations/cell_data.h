@@ -339,6 +339,11 @@ extern struct gas_cell_data
 #ifdef RT_EVOLVE_ENERGY
     MyFloat Rad_E_gamma_Pred[N_RT_FREQ_BINS]; /*!< predicted Rad_E_gamma for drift operations (needed for adaptive timestepping) */
     MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS]; /*!< time derivative of photon number in particle (used only with explicit solvers) */
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    MyFloat Dt_Rad_E_gamma_Exch[N_RT_FREQ_BINS]; /*!< part of Dt_Rad_E_gamma exchanged with neighbours: drift only, the kicks apply dRad_E_gamma_Exch */
+    MyDouble dRad_E_gamma_Exch[N_RT_FREQ_BINS]; /*!< energy exchanged with neighbours and not yet applied (each pair books the same amount for both cells) */
+    MyDouble dRad_E_gamma_Exch_Open[N_RT_FREQ_BINS]; /*!< the part of dRad_E_gamma_Exch left for this sync's opening half-kick */
+#endif
 #else
 #define Rad_E_gamma_Pred Rad_E_gamma        /*! define a useful shortcut for use throughout code so we don't have to worry about Pred-vs-true difference */
 #endif
@@ -348,6 +353,10 @@ extern struct gas_cell_data
 #endif
 #ifdef RT_INFRARED
     MyFloat Radiation_Temperature; /* IR radiation field temperature (evolved variable ^4 power, for convenience) */
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR_Exch; /* as the _Exch fields above, for Dt_Rad_E_gamma_T_weighted_IR */
+    MyDouble dRad_E_gamma_T_weighted_IR_Exch, dRad_E_gamma_T_weighted_IR_Exch_Open;
+#endif
     MyFloat Dt_Rad_E_gamma_T_weighted_IR; /* IR radiation temperature-weighted time derivative of photon energy (evolved variable ^4 power, for convenience) */
     MyFloat Dt_Rad_E_gamma_IR_inflow; /* gross IR energy inflow rate: the sum over the faces through which energy enters the cell */
     MyFloat Dt_Rad_E_gamma_T_weighted_IR_inflow; /* the same, each face weighted by 1/T_rad of the donor cell: their ratio is the temperature of the incoming radiation */

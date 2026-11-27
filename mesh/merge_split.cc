@@ -695,6 +695,9 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         /* ideally, particle-splits should be accompanied by a re-partition of the density via the density() call for the particles affected, after the tree-reconstruction, with quantities like B used to re-calculate after */
 #endif
 #ifdef RADTRANSFER
+#if defined(RT_CONSERVATIVE_EXCHANGE) && defined(RT_INFRARED)
+        CellP[j].dRad_E_gamma_T_weighted_IR_Exch = CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open = 0; /* booked exchange stays with the parent */
+#endif
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
             int k_dir; k_dir=0;
@@ -702,6 +705,10 @@ int split_particle_i(int i, int n_particles_split, double r_near)
 #if defined(RT_EVOLVE_ENERGY)
             CellP[j].Rad_E_gamma_Pred[k] = mass_of_new_particle * CellP[i].Rad_E_gamma_Pred[k]; CellP[i].Rad_E_gamma_Pred[k] -= CellP[j].Rad_E_gamma_Pred[k];
             CellP[j].Dt_Rad_E_gamma[k] = mass_of_new_particle * CellP[i].Dt_Rad_E_gamma[k]; CellP[i].Dt_Rad_E_gamma[k] -= CellP[j].Dt_Rad_E_gamma[k];
+#ifdef RT_CONSERVATIVE_EXCHANGE
+            CellP[j].Dt_Rad_E_gamma_Exch[k] = mass_of_new_particle * CellP[i].Dt_Rad_E_gamma_Exch[k]; CellP[i].Dt_Rad_E_gamma_Exch[k] -= CellP[j].Dt_Rad_E_gamma_Exch[k];
+            CellP[j].dRad_E_gamma_Exch[k] = CellP[j].dRad_E_gamma_Exch_Open[k] = 0; /* booked exchange stays with the parent */
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
             for(k_dir=0;k_dir<3;k_dir++)
@@ -1104,6 +1111,10 @@ int merge_particles_ij(int i, int j)
 
     // below, we need to take care of additional physics //
 #if defined(RADTRANSFER)
+#if defined(RT_CONSERVATIVE_EXCHANGE) && defined(RT_INFRARED)
+    CellP[j].Dt_Rad_E_gamma_T_weighted_IR_Exch += CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch;
+    CellP[j].dRad_E_gamma_T_weighted_IR_Exch += CellP[i].dRad_E_gamma_T_weighted_IR_Exch; CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open += CellP[i].dRad_E_gamma_T_weighted_IR_Exch_Open;
+#endif
     int k_dir;
     for(k=0;k<N_RT_FREQ_BINS;k++)
     {
@@ -1112,6 +1123,10 @@ int merge_particles_ij(int i, int j)
 #if defined(RT_EVOLVE_ENERGY)
         CellP[j].Rad_E_gamma_Pred[k] = CellP[j].Rad_E_gamma_Pred[k] + CellP[i].Rad_E_gamma_Pred[k];
         CellP[j].Dt_Rad_E_gamma[k] = CellP[j].Dt_Rad_E_gamma[k] + CellP[i].Dt_Rad_E_gamma[k];
+#ifdef RT_CONSERVATIVE_EXCHANGE
+        CellP[j].Dt_Rad_E_gamma_Exch[k] += CellP[i].Dt_Rad_E_gamma_Exch[k];
+        CellP[j].dRad_E_gamma_Exch[k] += CellP[i].dRad_E_gamma_Exch[k]; CellP[j].dRad_E_gamma_Exch_Open[k] += CellP[i].dRad_E_gamma_Exch_Open[k];
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
         for(k_dir=0;k_dir<3;k_dir++)

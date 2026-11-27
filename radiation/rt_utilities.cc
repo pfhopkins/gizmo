@@ -811,6 +811,32 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
             if(mode==0) {e0 = cell[i].Rad_E_gamma[kf];} else {e0 = cell[i].Rad_E_gamma_Pred[kf];}
             dt_e_gamma_band = cell[i].Dt_Rad_E_gamma[kf];
 #endif
+#ifdef RT_CONSERVATIVE_EXCHANGE
+#ifdef RT_INFRARED
+            double dt_T_weighted_IR_exch = 0;
+#endif
+            if((mode==0) && (dt_entr!=0)) /* a kick applies the booked exchange, not the exchange rate; what is left is for the next kick */
+            {
+                dt_e_gamma_band -= cell[i].Dt_Rad_E_gamma_Exch[kf];
+#ifdef RT_INFRARED
+                if(kf == RT_FREQ_BIN_INFRARED) {dt_T_weighted_IR_exch = -cell[i].Dt_Rad_E_gamma_T_weighted_IR_Exch;}
+#endif
+                if(dt_entr > 0) /* a reversed kick leaves the booked exchange alone */
+                {
+                    double dE_kick = cell[i].dRad_E_gamma_Exch[kf] - cell[i].dRad_E_gamma_Exch_Open[kf];
+                    cell[i].dRad_E_gamma_Exch[kf] = cell[i].dRad_E_gamma_Exch_Open[kf]; cell[i].dRad_E_gamma_Exch_Open[kf] = 0;
+                    dt_e_gamma_band += dE_kick / dt_entr;
+#ifdef RT_INFRARED
+                    if(kf == RT_FREQ_BIN_INFRARED)
+                    {
+                        double dT_kick = cell[i].dRad_E_gamma_T_weighted_IR_Exch - cell[i].dRad_E_gamma_T_weighted_IR_Exch_Open;
+                        cell[i].dRad_E_gamma_T_weighted_IR_Exch = cell[i].dRad_E_gamma_T_weighted_IR_Exch_Open; cell[i].dRad_E_gamma_T_weighted_IR_Exch_Open = 0;
+                        dt_T_weighted_IR_exch += dT_kick / dt_entr;
+                    }
+#endif
+                }
+            }
+#endif
 #ifdef RT_COMOVING
             double ET_dotdot_GradVcom = cell[i].ET[kf].double_contract(cell[i].Gradients.Velocity);
             double VolP_dotdot_GradV = e0 * ET_dotdot_GradVcom * All.cf_a2inv; // convert to physical units and multiply by radiation energy density to get into appropriate units
@@ -826,6 +852,9 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
                     // advected radiation changes temperature of radiation field, before absorption //
                     double dE_fac = dt_e_gamma_band * dt_entr; // change in energy from advection
                     double dTE_fac = cell[i].Dt_Rad_E_gamma_T_weighted_IR * dt_entr; // T-weighted change from advection
+#ifdef RT_CONSERVATIVE_EXCHANGE
+                    dTE_fac += dt_T_weighted_IR_exch * dt_entr;
+#endif
                     double dE_abs = -e0 * (1. - exp(a0_abs*dt_entr)); // change in energy from absorption
                     /* mixing cannot heat the cell above the hotter of its own and the incoming radiation. The net sums cannot give that bound
                        (inflow at the donors' temperature less outflow at this cell's: for radiation streaming through they nearly cancel) */
@@ -1181,6 +1210,9 @@ void rt_set_simple_inits(int RestartFlag)
 #endif
             CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
             CellP[i].Dt_Rad_E_gamma_IR_inflow = 0; CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow = 0;
+#ifdef RT_CONSERVATIVE_EXCHANGE
+            CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch = 0; CellP[i].dRad_E_gamma_T_weighted_IR_Exch = CellP[i].dRad_E_gamma_T_weighted_IR_Exch_Open = 0;
+#endif
 #endif
 #ifdef RT_CHEM_PHOTOION
             if(flag_to_reset_values_on_startup)
@@ -1229,6 +1261,9 @@ void rt_set_simple_inits(int RestartFlag)
 #ifdef RT_EVOLVE_ENERGY
                 CellP[i].Rad_E_gamma_Pred[k] = CellP[i].Rad_E_gamma[k]; 
                 CellP[i].Dt_Rad_E_gamma[k] = 0;
+#ifdef RT_CONSERVATIVE_EXCHANGE
+                CellP[i].Dt_Rad_E_gamma_Exch[k] = 0; CellP[i].dRad_E_gamma_Exch[k] = CellP[i].dRad_E_gamma_Exch_Open[k] = 0;
+#endif
 #endif
 #ifdef RT_EVOLVE_FLUX
                 int k_dir, flag_to_reset_values_on_startup_flux = flag_to_reset_values_on_startup;
