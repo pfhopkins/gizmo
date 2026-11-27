@@ -247,19 +247,42 @@ def test_rt_grey_source_step_invariance():
     assert dm < TOL_STEP_MOM, f"momentum differs between dt/4 and dt/16 by {dm:.4f}"
 
 
+def test_rt_grey_source_own_step_ledger():
+    """the energy ledger at the own step, where the star's neighbours are on a shorter timebin than the other cells
+    (feedback timestep guard): the exchange between cells on different timebins must conserve energy"""
+    led = ledger_closure(cached("inv_own", flags_for(), n_side=16))
+    print(f"own step: ledger residual {led:+.3g}")
+    assert abs(led) < TOL_LEDGER, f"energy ledger at the own step: 1 - (absorbed + field) / injected = {led:+.4g}"
+
+
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the M1 exchange between cells on different timebins is not conservative: at the own step the star's neighbours are "
-    "on a shorter bin (feedback timestep guard) and 5.8% of the injected energy is lost (16^3); the steady e is 10% "
-    "below the short-step one"))
+    "the own step is not in the converged regime at 16^3: e differs from dt/16 by 2.6-3.3%, of which 0.7 points come from "
+    "the per-step cap on pairs whose M1 diffusive and advective terms have opposite signs (rt_diffusion_explicit.h, "
+    "thold_hll *= 1.e-2) and the rest is the time error (dt/4 against dt/16: 1.1-1.3%)"))
 def test_rt_grey_source_own_step():
-    """the own step against a 16 times shorter one, and the energy ledger at the own step"""
+    """the steady e at the own step against a 16 times shorter step"""
     base, _, f16, _ = invariance_runs()
     report("own step", base)
     de, dm = step_change(base, f16)
-    led = ledger_closure(cached("inv_own", flags_for(), n_side=16))
-    print(f"own step against dt/16: max |e ratio - 1| {de:.4f}, max |p ratio - 1| {dm:.4f}; ledger residual {led:+.3g}")
-    assert abs(led) < TOL_LEDGER, f"energy ledger at the own step: 1 - (absorbed + field) / injected = {led:+.4g}"
+    print(f"own step against dt/16: max |e ratio - 1| {de:.4f}, max |p ratio - 1| {dm:.4f}")
     assert de < TOL_STEP_E, f"steady e differs between the own step and dt/16 by {de:.4f}"
+
+
+DT_OWN_32 = 2.34375e-3  # the longest step at 32^3 (the star's neighbours are on half of it)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "the steady state depends on the step length: the M1 energy flux of a pair whose diffusive and advective terms have "
+    "opposite signs is capped per step at 1% of the usual bound (rt_diffusion_explicit.h, thold_hll *= 1.e-2), which binds "
+    "at the own step and not at shorter ones: at 32^3 e/e_exact falls outward at the own step and rises at dt/4"))
+def test_rt_grey_source_own_step_32():
+    """at 32^3, the steady e at the own step against a 4 times shorter uniform step"""
+    _, base = steady_run()
+    f4 = steady(cached("steady_dt4", flags_for(), overrides={"MaxSizeTimestep": f"{DT_OWN_32 / 4 * 1.0001:.6g}"}))
+    report("32^3 dt/4", f4)
+    de, dm = step_change(base, f4)
+    print(f"32^3 own step against dt/4: max |e ratio - 1| {de:.4f}, max |p ratio - 1| {dm:.4f}")
+    assert de < TOL_STEP_E, f"steady e at 32^3 differs between the own step and dt/4 by {de:.4f}"
 
 
 def test_rt_grey_source_cred_invariance():
