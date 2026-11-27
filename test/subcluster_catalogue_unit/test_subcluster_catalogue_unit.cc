@@ -170,6 +170,56 @@ int main(int argc, char **argv)
         check("T-F5 dissolved cluster: tried, not recovered, no descendant; A unaffected", on.cat.ncluster() == 1 && on.tr.ntried == 1 && on.tr.nrecovered == 0 && on.tr.desc[1] == HBT_NONE && on.tr.desc[0] == 0 && on.tr.prev_nr[0] == 0, on.tr.ntried, 1);
         check("T-F5 matched stars: every member of the two previous clusters", on.tr.nmatched == r1.cat.nstar[0] + r1.cat.nstar[1], on.tr.nmatched, r1.cat.nstar[0] + r1.cat.nstar[1]);
     }
+    { /* T-CT1: cluster trees on hand-written catalogues (independent of the search and of the tracking). Stars = particle indices, key = (index + 1, 0), mass 1.
+         Previous clusters (members most bound first): P0 0..29, P1 30..49, P2 50..69, P3 70..89, P4 90..109, P5 110..129.
+         Current: C0 = 0..29 (P0 unchanged); C1 = 30..69 (P1 and P2 merged, P1's stars most bound); C2 = 70..81 and C3 = 82..89 + four new stars
+         (P3 split, its 12 most bound in C2); P4's stars in no cluster (dissolved); C4 = twelve new stars; C5 = 126..129 + ten new stars (P5's 16 most
+         bound are in no cluster: linked through its other members, flagged). */
+        const long np = 500; std::vector<hbt_key_t> key(np); std::vector<double> mass(np, 1.);
+        for(long i = 0; i < np; i++) {key[i] = hbt_key_make((uint64_t)(i + 1), 0);}
+        std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank; const long pfirst[6] = {0, 30, 50, 70, 90, 110}, plen[6] = {30, 20, 20, 20, 20, 20};
+        for(int c = 0; c < 6; c++) {for(long j = 0; j < plen[c]; j++) {tk.push_back(key[pfirst[c] + j]); tsub.push_back(c); trank.push_back(j);}}
+        std::vector<long> work(tk.size() + 1); const long ndup = hbt_history_build(tk.data(), tsub.data(), trank.data(), (long)tk.size(), work.data());
+        subcluster_catalogue cat;
+        auto add = [&cat](const std::vector<long> &mem) {cat.member_offset.push_back((long)cat.member.size()); cat.nstar.push_back((long)mem.size()); cat.member.insert(cat.member.end(), mem.begin(), mem.end());};
+        auto range = [](long a, long b) {std::vector<long> v; for(long i = a; i < b; i++) {v.push_back(i);} return v;};
+        auto join = [](std::vector<long> a, const std::vector<long> &b) {a.insert(a.end(), b.begin(), b.end()); return a;};
+        add(range(0, 30)); add(range(30, 70)); add(range(70, 82)); add(join(range(82, 90), range(200, 204))); add(range(300, 312)); add(join(range(126, 130), range(400, 410)));
+        subcluster_links L; hbt_history_params hp = hbt_history_params_default();
+        subcluster_link(hp, key.data(), mass.data(), cat, tk.data(), tsub.data(), trank.data(), (long)tk.size(), 6, L);
+        const long long N = HBT_NONE;
+        const long long e_desc[6] = {0, 1, 1, 2, N, 5}, e_fdesc[6] = {0, 1, N, 2, N, 5}, e_nprog[6] = {N, 2, N, N, N, N};
+        const long long e_prog[6] = {0, 1, 3, 3, N, 5}, e_fprog[6] = {0, 1, 3, N, N, 5}, e_ndesc[6] = {N, N, 3, N, N, N};
+        const char e_dfb[6] = {0, 0, 0, 0, 0, 1}, e_diss[6] = {0, 0, 0, 0, 1, 0};
+        int bad[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for(int q = 0; q < 6; q++)
+        {
+            bad[0] += (L.desc[q] != e_desc[q]); bad[1] += (L.first_desc[q] != e_fdesc[q]); bad[2] += (L.next_prog[q] != e_nprog[q]); bad[3] += (L.prog[q] != e_prog[q]);
+            bad[4] += (L.first_prog[q] != e_fprog[q]); bad[5] += (L.next_desc[q] != e_ndesc[q]); bad[6] += (L.desc_fallback[q] != e_dfb[q]) + (L.prog_fallback[q] != 0); bad[7] += (L.dissolved[q] != e_diss[q]);
+        }
+        printf("T-CT1: desc %lld %lld %lld %lld %lld %lld  prog %lld %lld %lld %lld %lld %lld  rows %lld\n", L.desc[0], L.desc[1], L.desc[2], L.desc[3], L.desc[4], L.desc[5], L.prog[0], L.prog[1], L.prog[2], L.prog[3], L.prog[4], L.prog[5], L.nrows);
+        check("T-CT1 table built, links computed", ndup == 0 && L.status == 0, L.status, 0);
+        check("T-CT1 descendants: unchanged 0, merged 1 and 1, split 2 (the most bound part), dissolved none, core lost 5", bad[0] == 0, bad[0], 0);
+        check("T-CT1 progenitors: 0, 1 (the more bound of the merged), 3 and 3 (both parts of the split), new none, 5", bad[3] == 0, bad[3], 0);
+        check("T-CT1 progenitor chain of the merger: first P1, next P2", bad[4] == 0 && bad[2] == 0, bad[4] + bad[2], 0);
+        check("T-CT1 descendant chain of the split: first C2, next C3", bad[1] == 0 && bad[5] == 0, bad[1] + bad[5], 0);
+        check("T-CT1 only the cluster whose tracked members are gone is linked by fallback", bad[6] == 0, bad[6], 0);
+        check("T-CT1 dissolved flag: only the cluster without descendant", bad[7] == 0, bad[7], 0);
+        check("T-CT1 rows = members with a previous cluster (30 + 40 + 12 + 8 + 4)", L.nrows == 94, (double)L.nrows, 94);
+        /* without fallback the cluster that lost its core has no descendant and counts as dissolved */
+        hbt_history_params h0 = hp; h0.fallback = 0; subcluster_links L0;
+        subcluster_link(h0, key.data(), mass.data(), cat, tk.data(), tsub.data(), trank.data(), (long)tk.size(), 6, L0);
+        check("T-CT1 control without fallback: P5 has no descendant and is flagged dissolved; the others as before", L0.desc[5] == N && L0.dissolved[5] == 1 && L0.desc[3] == 2 && L0.desc[2] == 1 && L0.prog[5] == 5, (double)L0.desc[5], (double)N);
+        /* the same clusters given in another order: links follow the renumbering (C order reversed) */
+        subcluster_catalogue rev; cat.member_offset.push_back((long)cat.member.size());
+        for(int c = 5; c >= 0; c--) {rev.member_offset.push_back((long)rev.member.size()); rev.nstar.push_back(cat.nstar[c]); rev.member.insert(rev.member.end(), cat.member.begin() + cat.member_offset[c], cat.member.begin() + cat.member_offset[c + 1]);}
+        subcluster_links LR; subcluster_link(hp, key.data(), mass.data(), rev, tk.data(), tsub.data(), trank.data(), (long)tk.size(), 6, LR);
+        int badr = 0; for(int q = 0; q < 6; q++) {badr += (LR.desc[q] != (e_desc[q] == N ? N : 5 - e_desc[q])) + (LR.prog[5 - q] != e_prog[q]) + (LR.dissolved[q] != e_diss[q]);}
+        check("T-CT1 current clusters numbered in reverse: the same links under the renumbering", badr == 0, badr, 0);
+        /* files */
+        const std::string dn = dir + "/subcluster_desc_test.hdf5", pn = dir + "/subcluster_prog_test.hdf5";
+        check("T-CT2 link files written", subcluster_write_links(dn.c_str(), pn.c_str(), L, 6, 6, 3, 4) == 0, 0, 0);
+    }
     printf("failures=%d\n", nfail);
     return nfail ? 1 : 0;
 }

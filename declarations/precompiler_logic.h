@@ -1026,6 +1026,12 @@
 #ifndef SUBCLUSTER_MULTIPLE_ISOLATION
 #define SUBCLUSTER_MULTIPLE_ISOLATION 3.0 /* a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis) */
 #endif
+#ifndef SUBCLUSTER_CORE_MAX_STARS
+#define SUBCLUSTER_CORE_MAX_STARS 20000 /* core radius and density by a direct sum over pairs: only for clusters up to this size */
+#endif
+#ifndef SUBCLUSTER_CFE_WINDOW_MYR
+#define SUBCLUSTER_CFE_WINDOW_MYR 10.0 /* stars younger than this count as recently formed (cluster formation efficiency) */
+#endif
 #ifndef SUBCLUSTER_JACOBI_FACTOR
 #define SUBCLUSTER_JACOBI_FACTOR 3.0 /* r_J = R (M_cl / (factor M_host(<R)))^(1/3) */
 #endif
@@ -2106,8 +2112,11 @@
 #if defined(KETJU_MERGE_BH) && !defined(KETJU_REGULARIZATION)
 #error "KETJU_MERGE_BH requires KETJU_REGULARIZATION"
 #endif
-#if defined(KETJU_MSTAR_MPI) && !defined(KETJU_REGULARIZATION)
-#error "KETJU_MSTAR_MPI requires KETJU_REGULARIZATION"
+#if defined(KETJU_MSTAR_SINGLE_TASK) && !defined(KETJU_REGULARIZATION)
+#error "KETJU_MSTAR_SINGLE_TASK requires KETJU_REGULARIZATION"
+#endif
+#if defined(KETJU_REGULARIZATION) && !defined(KETJU_MSTAR_SINGLE_TASK) && !defined(KETJU_MSTAR_MPI)
+#define KETJU_MSTAR_MPI /* default: regions of KETJU_MSTAR_MPI_MIN_N or more bodies are integrated by all their compute tasks (MSTAR MPI sharing) */
 #endif
 #ifdef KETJU_LEGACY_C_LIBRARY
 #error "KETJU_LEGACY_C_LIBRARY was removed: KETJU uses the Kokkos MSTAR (mstar::mstar)"

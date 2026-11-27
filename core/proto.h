@@ -693,6 +693,9 @@ double evaluate_NH_from_GradRho(MyFloat gradrho[3], double rkern, double rho, do
 inline double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho, double rkern, double rho, double numngb_ndim, double include_h, int target, struct particle_data *pp = P) { return evaluate_NH_from_GradRho(const_cast<MyFloat*>(gradrho.data), rkern, rho, numngb_ndim, include_h, target, pp); }
 double evaluate_time_since_t_initial_in_Gyr(double t_initial);
 
+#if defined(FOF) && defined(SUBFIND_HBT)
+int hbt_next_catalogue_only_number(double scheduled);
+#endif
 #ifdef GALSF
 int is_particle_single_star_eligible(long i);
 #ifdef GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL
@@ -982,6 +985,7 @@ extern long double CumulMetalYieldToGas, CumulMetalEjectedFromStars; /* metal le
 #if defined(METALS) && defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL)
 extern double CumulElemToGas[NUM_METAL_SPECIES], CumulElemFromStars[NUM_METAL_SPECIES]; /* element ledger on this rank, per Metallicity slot: deposited, removed from stars [code mass] */
 #endif
+extern long double CumulOriginToGas[4], CumulOriginFromGas[4]; /* metal-origin ledger on this rank, per channel [code mass]; long double as the metal ledger: many small terms */
 extern int CumulSNe, CumulAGB, CumulIa; /* cumulative event counts */
 #endif
 #if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || defined(GALSF_RESOLVEDISM_STOCHASTIC_IMF) || defined(GALSF_RESOLVEDISM_G0_VARIABLE)
