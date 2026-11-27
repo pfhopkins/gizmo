@@ -400,6 +400,14 @@ def test_ia_conversion_leaves_no_negative_fraction(clamp_run):
     traces_ok(out)
 
 
+def ocols(r):
+    """Columns of a mass_balance_origin.txt row with NL slots per block (4; 8 + generations with STELLA_ORIGIN_LABELS_THROUGH_STARS):
+    dL/S by slot, gas by slot, cells above Z, cells with a label below zero, L by slot."""
+    nl = (len(r) - 8) // 3
+    f = [float(x) for x in r[5:]]
+    return {"rel": f[:nl], "gas": np.array(f[nl:2 * nl]), "above": f[2 * nl], "neg": f[2 * nl + 1], "L": np.array(f[2 * nl + 3:3 * nl + 3])}
+
+
 def origin_check(out, channels, text=None):
     """STL-336 metal-origin ledger (mass_balance_origin.txt): per channel the labelled metal mass in the gas, less what was booked
     into it, plus what left it, changes by at most BAR of its scale per checkpoint; no cell holds more labelled metal than metal
@@ -408,8 +416,8 @@ def origin_check(out, channels, text=None):
     assert os.path.isfile(path), "no mass_balance_origin.txt"
     rows = [l.split() for l in open(path) if l.strip() and not l.startswith("#")]
     assert rows
-    worst = max(max(abs(float(x)) for x in r[5:9]) for r in rows)
-    n_above = max(float(r[13]) for r in rows); n_neg = max(float(r[14]) for r in rows)
+    worst = max(max(abs(x) for x in ocols(r)["rel"]) for r in rows)
+    n_above = max(ocols(r)["above"] for r in rows); n_neg = max(ocols(r)["neg"] for r in rows)
     snaps = sorted(f for f in os.listdir(out) if f.startswith("snapshot_") and f.endswith(".hdf5"))
     with h5py.File(join(out, snaps[-1]), "r") as f:
         p = f["PartType0"]
@@ -484,11 +492,11 @@ def test_metal_origin_restart_files(build, clamp_run):
     assert r.returncode == 0 and "Simulation ends." in text, "the continued run did not reach TimeMax: " + text[-1500:]
     rows = origin_rows(out)[n_first:]
     assert rows, "the continued run logged no origin checkpoint"
-    gas = np.array([float(x) for x in rows[0][9:13]]); L = np.array([float(x) for x in rows[0][16:20]])
+    gas = ocols(rows[0])["gas"]; L = ocols(rows[0])["L"]
     assert gas[1] > 0 and gas[3] > 0, "the restart files carried no AGB / Ia labels: stop step too early"
     rel_L = max(abs(L[c]) / gas[c] for c in (1, 3))
-    worst = max(max(abs(float(x)) for x in r_[5:9]) for r_ in rows)
-    n_above = max(float(r_[13]) for r_ in rows); n_neg = max(float(r_[14]) for r_ in rows)
+    worst = max(max(abs(x) for x in ocols(r_)["rel"]) for r_ in rows)
+    n_above = max(ocols(r_)["above"] for r_ in rows); n_neg = max(ocols(r_)["neg"] for r_ in rows)
     A, zA = labels_by_cell(join(out0, sorted(f for f in os.listdir(out0) if f.startswith("snapshot_"))[-1]))
     B, zB = labels_by_cell(join(out, sorted(f for f in os.listdir(out) if f.startswith("snapshot_"))[-1]))
     assert cell_keys(join(out0, sorted(f for f in os.listdir(out0) if f.startswith("snapshot_"))[-1])) == \
@@ -516,10 +524,10 @@ def test_metal_origin_start_from_snapshot(build, clamp_run):
     text, out = run_case("origin_snap", build, {"InitCondFile": "origin_snap_000", "TestNumStars": 0, "TestStarMass": 0, "TestStarMass2": 0, "TestStarMass3": 0,
                                                 "TestIaTime": 0, "TimeMax": 5.5e-6, **zpar(np.log10(ZSUN))}, restart_flag=2)
     rows = origin_rows(out)
-    gas = np.array([float(x) for x in rows[0][9:13]])
+    gas = ocols(rows[0])["gas"]
     read = max(abs(gas[c] - A[:, c].sum()) / A[:, c].sum() for c in (1, 3))
-    worst = max(max(abs(float(x)) for x in r_[5:9]) for r_ in rows)
-    n_above = max(float(r_[13]) for r_ in rows); n_neg = max(float(r_[14]) for r_ in rows)
+    worst = max(max(abs(x) for x in ocols(r_)["rel"]) for r_ in rows)
+    n_above = max(ocols(r_)["above"] for r_ in rows); n_neg = max(ocols(r_)["neg"] for r_ in rows)
     B, _ = labels_by_cell(join(out, sorted(f for f in os.listdir(out) if f.startswith("snapshot_"))[-1]))
     evals = sum(r_["evals"] for r_ in kv_lines(text, "DIFFSLOT"))
     assert cell_keys(snap) == cell_keys(join(out, sorted(f for f in os.listdir(out) if f.startswith("snapshot_"))[-1])), \
