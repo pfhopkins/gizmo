@@ -4,6 +4,7 @@
    multiples, gas near its stars as a constant external potential, unbinding of the candidate's nodes (single stars and
    centres of mass of multiples) with hbt_unbind_ext, expansion to stars, properties. See subcluster_core.h.
    The catalogue is appended to, so several hosts (and the tracking pass of subcluster_track.h) fill one catalogue. */
+#include <utility>
 #include "subcluster_core.h"
 #include "../hbt/hbt_tree_potential.h"
 
@@ -11,6 +12,7 @@ struct subcluster_catalogue
 {
     /* per cluster */
     std::vector<long> nstar, nmultiple, member_offset, host;
+    std::vector<long> fof_nstar; std::vector<double> fof_mass;   /* the star FOF group (candidate) the cluster was unbound from: stars, stellar mass */
     std::vector<double> mass, pos, vel, rhalf, sigma, gas_mass; /* pos: comoving, of the member at the potential minimum; vel: code units, mass-weighted;
                                                                   rhalf: physical, half the stellar mass about pos; sigma: physical, 3D, of the bound
                                                                   nodes; gas_mass: gas counted in the potential */
@@ -25,6 +27,24 @@ struct subcluster_catalogue
     long ncluster() const {return (long)nstar.size();}
     long member_end(long c) const {return (c + 1 < ncluster()) ? member_offset[c + 1] : (long)member.size();}
 };
+
+/* host of a cluster found in a search over a whole FOF group: the subhalo holding the largest share of the members' mass; sub[p]: subhalo of
+   particle p, -1: bound to none. Equal mass: a subhalo before -1, then the lower number. No member: -1. */
+static inline long long subcluster_majority_host(const long *member, long n, const double *mass, const long long *sub)
+{
+    std::vector<std::pair<long long, double> > v((size_t)(n > 0 ? n : 0));
+    for(long j = 0; j < n; j++) {v[j] = std::make_pair(sub[member[j]], mass[member[j]]);}
+    std::sort(v.begin(), v.end());   /* by subhalo, then by mass: the sums do not depend on the member order */
+    long long best = -1; double mbest = -1;
+    for(size_t i = 0; i < v.size();)
+    {
+        size_t j = i; double m = 0;
+        for(; j < v.size() && v[j].first == v[i].first; j++) {m += v[j].second;}
+        if(m > mbest || (m == mbest && best < 0)) {best = v[i].first; mbest = m;}   /* ascending numbers: an equal later one does not replace a subhalo */
+        i = j;
+    }
+    return best;
+}
 
 /* mass of the particles list[0..n) within comoving distance R of centre */
 static inline double subcluster_enclosed_mass(const hbt_particles &q, const long *list, long n, const double *centre, double box, double R)
@@ -74,15 +94,15 @@ static inline int subcluster_process_candidate(const subcluster_params &sp, cons
     }
     /* local particle set: the nodes, then the attached gas (sources of the external term only) */
     const long ngl = (long)gl.size(), nloc = nnode + ngl;
-    std::vector<double> lpos(3 * nloc), lvel(3 * nloc, 0.), lmass(nloc), lh(nloc), lu(nloc, 0.), pext(nloc, 0.), pot(nloc), energy(nloc), work(nloc);
-    for(long i = 0; i < nnode; i++) {for(int k = 0; k < 3; k++) {lpos[3 * i + k] = nd.pos[3 * i + k]; lvel[3 * i + k] = nd.vel[3 * i + k];} lmass[i] = nd.mass[i]; lh[i] = nd.h[i];}
+    std::vector<double> lpos(3 * nloc), lvel(3 * nloc, 0.), lmass(nloc), lh(nloc), lu(nloc, 0.), pext(nloc, 0.), pot(nloc), energy(nloc), work(nloc); std::vector<long long> lchain(nloc, 0);
+    for(long i = 0; i < nnode; i++) {for(int k = 0; k < 3; k++) {lpos[3 * i + k] = nd.pos[3 * i + k]; lvel[3 * i + k] = nd.vel[3 * i + k];} lmass[i] = nd.mass[i]; lh[i] = nd.h[i]; lchain[i] = nd.chain[i];}
     for(long c = 0; c < ngl; c++)
     {
         const long p = gas[gl[c]], i = nnode + c;
         for(int k = 0; k < 3; k++) {lpos[3 * i + k] = hbt_nearest(q.pos[3 * p + k] - q.pos[3 * idx[0] + k], up.box);}
         lmass[i] = q.mass[p]; lh[i] = q.h[p];
     }
-    hbt_particles lq; lq.pos = lpos.data(); lq.vel = lvel.data(); lq.mass = lmass.data(); lq.h = lh.data(); lq.utherm = lu.data();
+    hbt_particles lq; lq.pos = lpos.data(); lq.vel = lvel.data(); lq.mass = lmass.data(); lq.h = lh.data(); lq.utherm = lu.data(); if(q.chain) {lq.chain = lchain.data();}
     hbt_unbind_params lpar = up; lpar.min_removed_per_pass = sp.unbind_min_removed; lpar.min_len = 2; lpar.box = 0;   /* local coordinates are unwrapped */
     hbt_tree_potential<Kernel> prov; prov.q = lq; prov.box = 0; prov.phi = phi; prov.par = tp;
     std::vector<long> d, removed, gsrc(ngl);
@@ -132,6 +152,7 @@ static inline int subcluster_process_candidate(const subcluster_params &sp, cons
     cat.member_offset.push_back((long)cat.member.size());
     for(long i : ms) {cat.member.push_back(idx[i]);}
     cat.nstar.push_back((long)ms.size()); cat.mass.push_back(mtot); cat.rhalf.push_back(a * rhalf); cat.sigma.push_back(sqrt(s2 / mtot)); cat.gas_mass.push_back(gmass); cat.host.push_back(host);
+    {double mf = 0; for(long i = 0; i < n; i++) {mf += q.mass[idx[i]];} cat.fof_nstar.push_back(n); cat.fof_mass.push_back(mf);}
     for(int k = 0; k < 3; k++)
     {
         double x = nd.pos[3 * pmin + k] + q.pos[3 * idx[0] + k];

@@ -289,6 +289,13 @@ void begrun(void)
       All.ResubmitOn = all.ResubmitOn;
       All.SnapFormat = all.SnapFormat;
       All.TimeBetSnapshot = all.TimeBetSnapshot;
+#if defined(FOF) && defined(SUBFIND_HBT)
+      if(all.TimeBetOnTheFlySubfind != All.TimeBetOnTheFlySubfind)   /* cadence changed or switched on at the restart: next call one interval from now */
+      {
+          All.TimeBetOnTheFlySubfind = all.TimeBetOnTheFlySubfind;
+          All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.Time * All.TimeBetOnTheFlySubfind : All.Time + All.TimeBetOnTheFlySubfind;
+      }
+#endif
       All.TimeOfFirstSnapshot = all.TimeOfFirstSnapshot;
       All.TimeBetStatistics = all.TimeBetStatistics;
       All.CpuTimeBetRestartFile = all.CpuTimeBetRestartFile;
@@ -1771,6 +1778,11 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.TimeBetOnTheFlyFoF;
       id[nt++] = REAL;
 #endif
+#if defined(FOF) && defined(SUBFIND_HBT)
+      strcpy(tag[nt], "TimeBetOnTheFlySubfind");
+      addr[nt] = &All.TimeBetOnTheFlySubfind;
+      id[nt++] = REAL;
+#endif
 
 #ifdef SINK_PARTICLES
         strcpy(tag[nt], "SinkAccretionFactor");
@@ -2858,6 +2870,7 @@ void read_parameter_file(char *fname)
                 if(strcmp("SnapFormat",tag[i])==0) {*((int *)addr[i])=3; printf("Tag %s (%s) not set in parameter file: defaulting to standard hdf5 snapshot format (=%d) \n",tag[i],alternate_tag[i],All.SnapFormat); continue;}
                 if(strcmp("RestartFile",tag[i])==0) {strcpy((char *)addr[i],"restart"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'restart' \n",tag[i],alternate_tag[i]); continue;}
                 if(strcmp("SnapshotFileBase",tag[i])==0) {strcpy((char *)addr[i],"snapshot"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'snapshot' \n",tag[i],alternate_tag[i]); continue;}
+                if(strcmp("TimeBetOnTheFlySubfind",tag[i])==0) {*((double *)addr[i])=0; continue;}   /* default: the finders run at snapshots only */
                 if(All.ComovingIntegrationOn==0)
                 {
                     if(strcmp("TimeBegin",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: since this is a non-cosmological simulation, defaulting to assume time starts at t = %g \n",tag[i],alternate_tag[i],All.TimeBegin); continue;}

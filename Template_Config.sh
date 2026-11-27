@@ -199,16 +199,21 @@
 #SUBFIND_HBT_BACKGROUND_BY_LENGTH   # background subhalo = candidate with the most members in the group (default: largest summed previous length, as GADGET-4)
 #SUBFIND_HBT_NO_TREE_FALLBACK       # merger-tree links only through the 16 most-bound members of the rank types (default: a subhalo none of whose tracked members is found again is linked through all its shared members, flagged)
 #SUBFIND_HBT_NO_LINEAGE             # match previous members by exact (ID, child) key only (default: a split child or spawned star inherits from its nearest ancestor in the previous groups)
-#SUBCLUSTER                         # star clusters inside every galaxy SUBFIND_HBT finds and in each group's unbound stars (structure/subcluster/): stars-only FOF, bound multiples first, unbinding with the gas as external potential; own catalogue groups_NNN/subcluster_tab_NNN.hdf5 with host references; clusters of the previous catalogue are tracked through their member keys. Needs SUBFIND_HBT. Runs on task 0
+#                                   # parameter TimeBetOnTheFlySubfind (optional, default 0: off): catalogue-only calls of the finders between snapshots, written to groups_1000, groups_1001, ...; OutputDir/hbt_catalogues.txt lists all catalogues
+#SUBCLUSTER                         # star clusters of every FOF group, each with its host subhalo (structure/subcluster/): stars-only FOF, bound multiples first, unbinding with the gas as external potential; own catalogue groups_NNN/subcluster_tab_NNN.hdf5 with host references; clusters of the previous catalogue are tracked through their member keys. Needs SUBFIND_HBT. Runs on task 0
 #SUBCLUSTER_LINK_LENGTH_PC=1.0      # physical linking length [pc]
 #SUBCLUSTER_MIN_STARS=10            # smallest cluster (linked and bound stars)
-#SUBCLUSTER_MIN_HOST_STARS=10       # hosts with fewer stars are not searched (default: SUBCLUSTER_MIN_STARS)
-#SUBCLUSTER_MIN_HOST_STELLAR_MASS=0 # hosts with less stellar mass [code units] are not searched (default 0: off)
+#SUBCLUSTER_MIN_HOST_STARS=10       # FOF groups (with SUBCLUSTER_SEARCH_PER_HOST: hosts) with fewer stars are not searched (default: SUBCLUSTER_MIN_STARS)
+#SUBCLUSTER_MIN_HOST_STELLAR_MASS=0 # FOF groups (with SUBCLUSTER_SEARCH_PER_HOST: hosts) with less stellar mass [code units] are not searched (default 0: off)
 #SUBCLUSTER_GAS_ATTACH_PC=1.0       # gas within this distance [pc] of a candidate's stars adds to its potential (default: the linking length)
 #SUBCLUSTER_NO_GAS_IN_BINDING_ENERGY # stars only in the potential
 #SUBCLUSTER_NO_MULTIPLES            # do not look for bound multiples before the unbinding
 #SUBCLUSTER_MULTIPLE_ISOLATION=3.0  # a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis)
+#SUBCLUSTER_SEARCH_PER_HOST         # search every subhalo and every group's unbound stars by themselves (default: all stars of a FOF group at once; host = subhalo with most of the cluster's member mass)
+#SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS # with KETJU_REGULARIZATION: all star pairs softened in the cluster's binding energy (default: the run's force law, two stars of one chain unsoftened)
 #SUBCLUSTER_NO_TRACKING             # do not try previous clusters again from their surviving stars
+#SUBCLUSTER_CORE_MAX_STARS=20000    # core radius and central density (Casertano-Hut) by a direct sum over pairs: only for clusters up to this many stars
+#SUBCLUSTER_CFE_WINDOW_MYR=10.0     # stars younger than this [Myr] count as recently formed in the cluster formation efficiency of the /Hosts table
 #SUBCLUSTER_JACOBI_FACTOR=3.0       # Jacobi radius R (M_cl / (factor M_host(<R)))^(1/3), reported only
 #SUBCLOUD                           # molecular clouds among the gas of every FOF group (structure/subcloud/; needs SUBFIND_HBT): linked sets of dense molecular cells, boundness recorded only; own catalogue groups_NNN/subcloud_tab_NNN.hdf5 with host
                                     # subhalo, stars and star clusters inside, and descendant/progenitor links between outputs (subcloud_desc / subcloud_prog) by shared gas mass through the (ID, child) lineage. All choices are optional
@@ -673,6 +678,7 @@
 # ----- Particle Merging/Splitting/Deletion/Boundaries
 #MAINTAIN_TREE_IN_REARRANGE        # don't rebuild the domains/tree every time a particle is spawned - salvage the existing one by redirecting pointers as needed. cite Grudic+ arXiv:2010.11254 Forced on for any SINK_PARTICLES run (nuclear zoom excepted): swallows and spawns rearrange the particle list mid-step and the walks that follow do not rebuild first
 #MERGE_SPLIT_NEIGHBOR_SEARCH_ACROSS_RANKS # the merge partner and the nearest neighbour that sets a split's daughter spacing are found over the cells of all ranks, and the merge choice does not depend on index order (best partner by mass and IDs; a proposal is accepted if it is the best one touching either cell; at most one merge per cell and pass), so a merge/split pass gives the same result for any number of ranks. A merge with a partner on another rank is done on the partner's rank from a copy of the absorbed cell. Not the same choice as without the flag, also on one rank. Not with the spawned-wind, star-cluster or RIAF merge clauses, nor CHIMES (an #error). Off by default (STL-324; mesh/merge_split_across_ranks.h; test/merge_split_rank_independence)
+#MERGE_SPLIT_REPORT_PASS_COST      # with MERGE_SPLIT_NEIGHBOR_SEARCH_ACROSS_RANKS: one log line per merge/split pass with queries (rounds, queries, merges, seconds); MERGE_SPLIT_MATCHING_ROUNDS=<n> sets the cap on the matching rounds of a pass (default 16)
 #PREVENT_PARTICLE_MERGE_SPLIT      # don't allow gas particle splitting/merging operations
 #PREVENT_PARTICLE_MERGE            # don't allow gas MERGING but still allow splitting (cf. PREVENT_PARTICLE_MERGE_SPLIT, which disables both). Gives a diffusion-free, finest-resolution reference for spawned outflows; cf. SINK_SPAWN_NO_MERGE, which protects only spawned cells.
 

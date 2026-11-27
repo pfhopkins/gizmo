@@ -682,16 +682,28 @@ int fof_find_dmparticles_evaluate(int target, int mode, int *nexport, int *nsend
 
 		      Len[Head[p]] += Len[Head[s]];
 
-		      ss = Head[s];
-		      do
-			Head[ss] = Head[p];
-		      while((ss = Next[ss]) >= 0);
-
+#if defined(SUBFIND_HBT) || defined(FOF_WRITE_KEYED_CATALOGUE)
+		      /* before the relabelling: afterwards Head[s] == Head[p] and the comparison never fires, so MinID (the tie-break of the
+		         group order) would depend on the local linking order, i.e. on the task count */
 		      if(MinID[Head[s]] < MinID[Head[p]])
 			{
 			  MinID[Head[p]] = MinID[Head[s]];
 			  MinIDTask[Head[p]] = MinIDTask[Head[s]];
 			}
+#endif
+
+		      ss = Head[s];
+		      do
+			Head[ss] = Head[p];
+		      while((ss = Next[ss]) >= 0);
+
+#if !defined(SUBFIND_HBT) && !defined(FOF_WRITE_KEYED_CATALOGUE)
+		      if(MinID[Head[s]] < MinID[Head[p]])
+			{
+			  MinID[Head[p]] = MinID[Head[s]];
+			  MinIDTask[Head[p]] = MinIDTask[Head[s]];
+			}
+#endif
 		    }
 		}
 	      else		/* mode is 1 */
@@ -1157,6 +1169,32 @@ void fof_finish_group_properties(void)
 
 
 
+#if defined(SUBFIND_HBT) && defined(SUBCLUSTER)
+/* star record for the cluster catalogue (hbt_catalogue.h) */
+static hbt_star_t fof_star_record(int p)
+{
+    static const double thr[HBT_STAR_NTHRESH] = {1., 8., 20., 100.};
+    hbt_star_t s; memset(&s, 0, sizeof(s)); s.ID = P[p].ID; s.Child = P[p].ID_child_number; s.Remnant = -1;
+    s.BirthMass = s.MaxStar = P[p].Mass * UNIT_MASS_IN_SOLAR;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    {   /* one star per particle: MstarSampleIMF[4] = birth mass [code], [0] = star mass [Msun]; other slots are bookkeeping */
+        const double mb = (P[p].MstarSampleIMF[4] > 0) ? P[p].MstarSampleIMF[4] * UNIT_MASS_IN_SOLAR : ((P[p].MstarSampleIMF[0] > 0) ? P[p].MstarSampleIMF[0] : s.BirthMass);
+        s.BirthMass = s.MaxStar = mb; for(int t = 0; t < HBT_STAR_NTHRESH; t++) {if(mb >= thr[t]) {s.MassAbove[t] = mb;}}
+    }
+#else
+    s.MaxStar = -1;   /* population particle: no single stars (MassAbove 0, BirthMass = current mass) */
+#endif
+    for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = -1;}
+#if defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+    {static const int el[HBT_STAR_NELEM] = {ELEM_He, ELEM_C, ELEM_N, ELEM_O, ELEM_Na, ELEM_Mg, ELEM_Fe}; for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = P[p].Metallicity[MET_OF(el[e])];}}
+#endif
+#ifdef KETJU_PN_REMNANT_TAG
+    s.Remnant = P[p].RemnantType; s.HasRemnantTag = 1;
+#endif
+    return s;
+}
+#endif
+
 void fof_save_groups(int num)
 {
   int i, j, start, lenloc, nprocgroup, primaryTask, groupTask, ngr, totlen;
@@ -1262,6 +1300,9 @@ void fof_save_groups(int num)
   ID_list = (fof_id_list *)mymalloc("ID_list", sizeof(fof_id_list) * NumPart);
 #ifdef FOF_WRITE_KEYED_CATALOGUE
   std::vector<hbt_member_t> keyed_members;
+#ifdef SUBCLUSTER
+  std::vector<hbt_star_t> keyed_stars;
+#endif
 #endif
 
 
@@ -1313,7 +1354,11 @@ void fof_save_groups(int num)
 #ifdef SUBCLOUD
 	     subcloud_fill_member(p, m);
 #endif
-	     keyed_members.push_back(m);}
+	     keyed_members.push_back(m);
+#ifdef SUBCLUSTER
+	     if(P[p].Type == 4) {keyed_stars.push_back(fof_star_record(p));}
+#endif
+	     }
 #endif
 	    Nids++;
 	    lenloc++;
@@ -1369,7 +1414,12 @@ void fof_save_groups(int num)
   subcloud_count_selected(); /* collective: selected cells of the whole volume, for the cloud catalogue header */
 #endif
 #ifdef SUBFIND_HBT
-  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size()); /* collective: all tasks; groups, subhaloes and member keys */
+#ifdef SUBCLUSTER
+  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size(), keyed_stars.data(), (long)keyed_stars.size());
+#else
+  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size());
+#endif
+  // /* collective: all tasks; groups, subhaloes and member keys */
 #elif defined(FOF_WRITE_KEYED_CATALOGUE)
   hbt_write_keyed_catalogue(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size()); /* collective: all tasks */
 #endif
