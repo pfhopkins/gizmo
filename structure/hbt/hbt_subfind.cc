@@ -238,7 +238,9 @@ static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vec
         for(size_t i = 0; i < st.size(); i++) {active += hbt_so_bisect_step(&st[i], mtot[i], rho[i % nd]);}
         (*nrounds)++;
     }
-    for(size_t i = 0; i < st.size(); i++) {hbt_so_result(&st[i], rho[i % nd], mfloor[i / nd], &som[i], &sor[i]);}
+    long long nunconv = 0;
+    for(size_t i = 0; i < st.size(); i++) {hbt_so_result(&st[i], rho[i % nd], mfloor[i / nd], &som[i], &sor[i]); nunconv += (st[i].phase == 3 && guess[i / nd] > 0);}
+    if(ThisTask == 0 && nunconv > 0) {printf("SUBFIND_HBT: WARNING: %lld spherical-overdensity searches did not converge in 10000 steps and are written as 0 (GADGET-4 stops the run)\n", nunconv);}
 }
 
 void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem, const void *stars, long nstars)

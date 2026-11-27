@@ -118,7 +118,7 @@ int main()
         check("T-O4 above the threshold everywhere: the search ends at the bracket's right end and gives 0 (GADGET-4: density > 1.1 rho)", s.r > 2.99 && m == 0 && r == 0, s.r, 3);
         s = hbt_so_start(1.0, 1e30); while(hbt_so_bisect_step(&s, 1e-300 * s.r * s.r * s.r, rho)) {}
         hbt_so_result(&s, rho, 0., &m, &r);
-        check("T-O4 below the threshold everywhere: the bracket shrinks to radius 0, result 0", s.phase >= 2 && m == 0 && r == 0, s.r, 0);
+        check("T-O4 below the threshold everywhere: the bracket shrinks to radius 0 (converged, not the step limit), result 0", s.phase == 2 && m == 0 && r == 0, s.r, 0);
         s = hbt_so_start(rtrue, 1e30); while(hbt_so_bisect_step(&s, M0 * s.r / (s.r + a), rho)) {}
         hbt_so_result(&s, rho, 1.01 * M0 * rtrue / (rtrue + a), &m, &r);
         check("T-O4 mass below the floor of 5 mean particle masses: 0", m == 0 && r == 0, m, 0);
@@ -132,7 +132,7 @@ int main()
        with a core, an underdense gap and a dense shell, so the mean density crosses rho more than once inside the bracket; radius and mass
        must be bitwise those of the transcription */
     {
-        const double pi = M_PI; int ncases = 0, identical = 0, multi = 0, not_outermost = 0;
+        const double pi = M_PI; int ncases = 0, identical = 0, multi = 0, not_outermost = 0, nonzero = 0;
         for(int c = 0; c < 40; c++)
         {
             const double M0 = 5 + 10 * rnd(), a = 0.5 + rnd(), rs = 3 + 6 * rnd(), Ms = 20 + 200 * rnd(), rho = 0.02 + 0.05 * rnd(), rg = 2 + 4 * rnd(), mfl = 0.01;
@@ -147,13 +147,14 @@ int main()
             {const double od = M / (4.0 * pi / 3.0 * R * R * R); if((od - rho) > 0.1 * rho) {R = M = 0;} else if(M < mfl) {R = M = 0;}}
             hbt_so_state s = hbt_so_start(rg, 1e30); while(hbt_so_bisect_step(&s, prof(s.r), rho)) {}
             double m, r; hbt_so_result(&s, rho, mfl, &m, &r);
-            ncases++; identical += (m == M && r == R);
+            ncases++; identical += (m == M && r == R); nonzero += (m > 0);
             int ncross = 0; double rout = 0; bool above = true;
             for(int k = 1; k <= 30000; k++) {const double x = 3 * rg * k / 30000., ab = prof(x) / (4 * pi / 3 * x * x * x) > rho; if(ab != above) {ncross++; if(!ab) {rout = x;}} above = ab;}
             multi += (ncross >= 3); not_outermost += (ncross >= 3 && r > 0 && fabs(r - rout) > 1e-3 * rout);
         }
         check("T-O5 radius and mass bitwise as GADGET-4's loop, 40 profiles", identical == ncases, identical, ncases);
         check("T-O5 control: profiles with three or more crossings inside the bracket (at least 5)", multi >= 5, multi, 5);
+        check("T-O5 control: profiles with a nonzero result (at least 20 of 40)", nonzero >= 20, nonzero, 20);
         printf("REPORT T-O5: %d of the profiles with several crossings end on an inner crossing (an outward search would take the outermost)\n", not_outermost);
     }
     printf("failures=%d\n", nfail);

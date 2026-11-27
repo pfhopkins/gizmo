@@ -1,4 +1,4 @@
-"""Unit tests (T-O1 to T-O4) for the spherical-overdensity kernel in
+"""Unit tests (T-O1 to T-O5) for the spherical-overdensity kernel in
 structure/hbt/hbt_so_core.h. Compiles the driver from this checkout and runs it serially.
 """
 
