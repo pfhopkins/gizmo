@@ -348,8 +348,9 @@ int main()
         check("T-S13 without chain numbers every pair is softened", hbt_potential_row(0, src1, 1, q, 0., phi) == soft, soft, soft);
         q.chain = kc;
         check("T-S13 two stars of one chain: unsoftened (-1/r)", hbt_potential_row(0, src1, 1, q, 0., phi) == newton && fabs(newton + 10.) < 1e-12 && soft > newton, newton, -10);
-        check("T-S13 stars of two different chains: softened", hbt_potential_row(0, src2, 1, q, 0., phi) == soft && hbt_potential_row(2, src1, 1, q, 0., phi) == soft, 0, 0);
-        check("T-S13 a chain star and a star in no chain: softened", hbt_potential_row(0, src3, 1, q, 0., phi) == soft && hbt_potential_row(3, src1, 1, q, 0., phi) == soft, 0, 0);
+        const long src0[1] = {0};   /* stars 1, 2, 3 are each 0.1 from star 0 (and 0.141 from each other): both directions of a pair at 0.1 */
+        check("T-S13 stars of two different chains: softened", hbt_potential_row(0, src2, 1, q, 0., phi) == soft && hbt_potential_row(2, src0, 1, q, 0., phi) == soft, 0, 0);
+        check("T-S13 a chain star and a star in no chain: softened", hbt_potential_row(0, src3, 1, q, 0., phi) == soft && hbt_potential_row(3, src0, 1, q, 0., phi) == soft, 0, 0);
         /* tree against direct sum with chains: 4000 stars in clumps, kernel radius 0.5, chains of 2 to 6 neighbours and close pairs of different chains */
         Set t; std::vector<long long> tc;
         for(int c = 0; c < 800; c++)
