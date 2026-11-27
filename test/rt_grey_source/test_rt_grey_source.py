@@ -271,10 +271,6 @@ def test_rt_grey_source_own_step():
 DT_OWN_32 = 2.34375e-3  # the longest step at 32^3 (the star's neighbours are on half of it)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the steady state depends on the step length: the M1 energy flux of a pair whose diffusive and advective terms have "
-    "opposite signs is capped per step at 1% of the usual bound (rt_diffusion_explicit.h, thold_hll *= 1.e-2), which binds "
-    "at the own step and not at shorter ones: at 32^3 e/e_exact falls outward at the own step and rises at dt/4"))
 def test_rt_grey_source_own_step_32():
     """at 32^3, the steady e at the own step against a 4 times shorter uniform step"""
     _, base = steady_run()
