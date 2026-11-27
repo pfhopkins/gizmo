@@ -147,7 +147,7 @@ struct ChemBdf {
         if ((t - tp) * (t - tn1) > 0.0) return -1;
         double s = (t - tn) / h;
         int nvec = 0;
-        double c[QMAX + 1]; int jj[QMAX + 1];
+        double c[QMAX + 1] = {}; int jj[QMAX + 1] = {};
         for (int j = q; j >= 0; j--) {
             c[nvec] = 1.0;
             for (int i = 0; i < j; i++) c[nvec] *= s;
