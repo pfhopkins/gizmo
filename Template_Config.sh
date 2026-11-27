@@ -411,6 +411,7 @@
 #RT_FREEFREE                            # scattering from Thompson, absorption+emission from free-free, appropriate for fully-ionized plasma
 #RT_INFRARED                            # infrared: photons absorbed in other bands are down-graded to IR: IR radiation + dust + gas temperatures evolved independently. Requires METALS and COOLING.
 #RT_GENERIC_USER_FREQ                   # example of an easily-customizable, grey or narrow band: modify this to add your own custom wavebands easily!
+#RT_GREY_ABSORBER_TEST                  # test problems only: the RT_GENERIC_USER_FREQ band becomes a pure absorber of constant opacity GreyTest_Kappa_cgs, and every non-gas source emits GreyTest_Luminosity_Lsun x (1 + GreyTest_PulseAmplitude sin(2 pi t/GreyTest_PulsePeriod)) in it
 #RT_OPACITY_FROM_EXPLICIT_GRAINS        # calculate opacities back-and-forth from explicitly-resolved grain populations. Cite Hopkins et al., arXiv:2107.04608, if used.
 # -------------------- radiation pressure options -------------------------------------------------
 #RT_DISABLE_RAD_PRESSURE                # turn off radiation pressure forces (included by default)

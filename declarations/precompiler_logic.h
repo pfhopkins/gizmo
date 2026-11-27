@@ -1094,6 +1094,9 @@
 #endif
 
 
+#if defined(RT_GREY_ABSORBER_TEST) && !defined(RT_GENERIC_USER_FREQ)
+#define RT_GENERIC_USER_FREQ /* the grey test band */
+#endif
 #ifndef RT_GENERIC_USER_FREQ
 #define RT_FREQ_BIN_GENERIC_USER_FREQ (RT_FREQ_BIN_FREEFREE+0)
 #else

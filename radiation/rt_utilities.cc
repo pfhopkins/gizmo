@@ -112,8 +112,16 @@ int rt_get_source_luminosity(int i, int mode, double *lum, struct particle_data 
 #endif
     }
 #endif
-    
-    
+
+#if defined(RT_GREY_ABSORBER_TEST) /* test problem: every non-gas source emits L(t) in the grey band, whatever else it emits */
+    if(pp[i].Type != 0)
+    {
+        SET_ACTIVE_RT_CHECK();
+        lum[RT_FREQ_BIN_GENERIC_USER_FREQ] = All.GreyTest_Luminosity_Lsun * (SOLAR_LUM_CGS / UNIT_LUM_IN_CGS) * (1. + All.GreyTest_PulseAmplitude * sin(2.*M_PI*All.Time/All.GreyTest_PulsePeriod));
+    }
+#endif
+
+
 #ifdef RADTRANSFER
     if(pp[i].Type == 0) /* generic sub routines for gas as a source term, should go at the very end of this routine */
     {
@@ -134,6 +142,9 @@ int rt_get_source_luminosity(int i, int mode, double *lum, struct particle_data 
 /***********************************************************************************************************/
 double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#if defined(RT_GREY_ABSORBER_TEST)
+    if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ) {return All.GreyTest_Kappa_cgs * UNIT_SURFDEN_IN_CGS;} /* constant grey opacity */
+#endif
 
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
 #ifdef GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION /* special test problem implementation */
@@ -252,6 +263,9 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
 /***********************************************************************************************************/
 double rt_absorb_frac_albedo(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#if defined(RT_GREY_ABSORBER_TEST)
+    if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ) {return 1.-1.e-6;} /* pure absorber */
+#endif
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && defined(RT_GENERIC_USER_FREQ)
     if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ) {return DMAX(1.e-6, DMIN(1.0 - 1.e-6, All.Grain_Absorbed_Fraction_vs_Total_Extinction));}
 #endif
@@ -1394,7 +1408,7 @@ int check_if_absorbed_photons_can_be_reemitted_into_same_band(int kfreq)
 #if defined(RT_FREEFREE)
     if(kfreq==RT_FREQ_BIN_FREEFREE) {checker=1;} // skip
 #endif
-#if defined(RT_GENERIC_USER_FREQ)
+#if defined(RT_GENERIC_USER_FREQ) && !defined(RT_GREY_ABSORBER_TEST) /* the grey test band is a pure absorber */
     if(kfreq==RT_FREQ_BIN_GENERIC_USER_FREQ) {checker=1;} // skip
 #endif
 #if defined(RT_INFRARED)

@@ -2026,6 +2026,24 @@ void read_parameter_file(char *fname)
         id[nt++] = REAL;
 #endif
 
+#ifdef RT_GREY_ABSORBER_TEST
+        strcpy(tag[nt], "GreyTest_Kappa_cgs");
+        addr[nt] = &All.GreyTest_Kappa_cgs;
+        id[nt++] = REAL;
+
+        strcpy(tag[nt], "GreyTest_Luminosity_Lsun");
+        addr[nt] = &All.GreyTest_Luminosity_Lsun;
+        id[nt++] = REAL;
+
+        strcpy(tag[nt], "GreyTest_PulseAmplitude");
+        addr[nt] = &All.GreyTest_PulseAmplitude;
+        id[nt++] = REAL;
+
+        strcpy(tag[nt], "GreyTest_PulsePeriod");
+        addr[nt] = &All.GreyTest_PulsePeriod;
+        id[nt++] = REAL;
+#endif
+
 #ifdef RT_ISRF_BACKGROUND
 	strcpy(tag[nt], "InterstellarRadiationFieldStrength");
 	strcpy(alternate_tag[nt], "ISRF");
@@ -2603,6 +2621,10 @@ void read_parameter_file(char *fname)
                 if(strcmp("Cell_Spawn_Mass_ratio_MS",tag[i])==0) {*((double *)addr[i])=0.0; printf("Tag %s (%s) not set in parameter file, Sink_outflow_particlemass will be used instead \n",tag[i],alternate_tag[i]); continue;}
 #endif
 #endif
+#endif
+#if defined(RT_GREY_ABSORBER_TEST)
+                if(strcmp("GreyTest_PulseAmplitude",tag[i])==0) {*((double *)addr[i])=0.0; printf("Tag %s (%s) not set in parameter file: defaulting to a constant grey-test luminosity \n",tag[i],alternate_tag[i]); continue;}
+                if(strcmp("GreyTest_PulsePeriod",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to 1 \n",tag[i],alternate_tag[i]); continue;}
 #endif
 #if defined(RT_ISRF_BACKGROUND)
                 if(strcmp("InterstellarRadiationFieldStrength",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to assuming Solar neighborhood (Draine) background radiation field (=%g) \n",tag[i],alternate_tag[i],All.InterstellarRadiationFieldStrength); continue;}
