@@ -169,3 +169,39 @@ def test_gmc_cooling_rt(num_mpi_ranks, num_omp_threads, extra_config_flags):
         assert test_stats[name] == pytest.approx(
             benchmark_stats[name], rel=0.10
         ), f"{name}: max rel diff = {np.max(np.abs(test_stats[name] - benchmark_stats[name]) / np.abs(benchmark_stats[name] + 1e-300)):.3f}"
+
+
+def test_gmc_cooling_rt_repeat_invariance():
+    """Two runs of one binary at the same thread count must agree bit for bit. Radiation exchanged across a face is
+    booked into the neighbouring cell by whichever thread evaluates the pair; summed in the order the threads deliver
+    them, those bookings changed the last bits from run to run. Snapshots are written in double precision so that a
+    last-bit difference after a few steps is not rounded away."""
+    import glob
+    import os
+    import shutil
+    from gizmo.test import build_gizmo_for_test, download_test_files, run_test
+    if os.environ.get("GIZMO_TEST_SKIP_BUILD_RUN"):
+        pytest.skip("compares two runs it makes itself")
+    name, nthreads = "gmc_cooling_rt", min(4, len(os.sched_getaffinity(0)))
+    if nthreads < 2:
+        pytest.skip("needs at least 2 cores")
+    build_gizmo_for_test(name, num_openmp_threads=nthreads, extra_config_flags=("OUTPUT_IN_DOUBLEPRECISION",))
+    outdirs = ("output_repeat_a", "output_repeat_b")
+    cwd = os.getcwd()
+    try:
+        os.chdir(f"test/{name}")
+        download_test_files(name, ())
+        get_cooling_tables()
+        for d in outdirs:
+            shutil.rmtree(d, ignore_errors=True)
+            run_test(name, 1, nthreads, param_overrides={"OutputDir": d, "TimeMax": 0.02, "TimeBetSnapshot": 0.02})
+    finally:
+        os.chdir(cwd)
+    snaps = [sorted(glob.glob(f"test/{name}/{d}/snapshot_*.hdf5"))[-1] for d in outdirs]
+    differ = []
+    with h5py.File(snaps[0], "r") as A, h5py.File(snaps[1], "r") as B:
+        ia, ib = np.argsort(A["PartType0/ParticleIDs"][:]), np.argsort(B["PartType0/ParticleIDs"][:])
+        for key in A["PartType0"]:
+            if not np.array_equal(A[f"PartType0/{key}"][:][ia], B[f"PartType0/{key}"][:][ib]):
+                differ.append(key)
+    assert not differ, f"two runs at 1 rank x {nthreads} threads differ in {differ}"
