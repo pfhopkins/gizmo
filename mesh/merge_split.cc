@@ -1219,39 +1219,22 @@ int merge_particles_ij(int i, int j)
      P[j].Vel += dv_frame; CellP[j].VelPred += dv_frame;}
 #endif
     Vec3<double> pos_new = merged_position(i, j);
-    Vec3<double> dr_j = (P[i].Pos + dp - pos_new) * All.cf_atime; // displacement of j relative to new pos (physical)
-    Vec3<double> dr_i = (P[i].Pos - pos_new) * All.cf_atime;       // displacement of i relative to new pos (physical)
 
     egy_old += mtot*wt_j * 0.5 * P[j].Vel.norm_sq() * All.cf_a2inv; // kinetic energy (j) //
     egy_old += mtot*wt_i * 0.5 * P[i].Vel.norm_sq() * All.cf_a2inv; // kinetic energy (i) //
-    const double estep_egy_mech = egy_old; (void)estep_egy_mech; /* energy step trace: before the work terms */
-    // gravitational energy terms need to be added (including work for moving particles 'together') //
-    // Egrav = m*g*h = m * (-grav_acc) * (position relative to zero point) //
-    egy_old -= mtot*wt_j * dot(dr_j, P[j].GravAccel) * All.cf_a2inv; // work (j) //
-    egy_old -= mtot*wt_i * dot(dr_i, P[i].GravAccel) * All.cf_a2inv; // work (i) //
-#ifdef PMGRID
-    egy_old -= mtot*wt_j * dot(dr_j, P[j].GravPM) * All.cf_a2inv; // work (j) [PMGRID] //
-    egy_old -= mtot*wt_i * dot(dr_i, P[i].GravPM) * All.cf_a2inv; // work (i) [PMGRID] //
-#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    CellP[j].GravWorkTerm = {}; // since we're accounting for the work above and dont want to accidentally double-count //
+    CellP[j].GravWorkTerm = {}; /* accumulated per pair over a hydro pass: after a merge it describes neither parent (the split zeroes it on both) */
 #endif
+    /* internal + kinetic only: the relocation work would be built from GravAccel, which also carries non-gravitational forces (radiation pressure etc.), so it is not thermalized (gpu_kokkos_unified ddd1337a3) */
 #ifdef MERGE_SPLIT_CONSERVE_ENERGY
     /* Same accounting for the PREDICTED state, which carries its own (VelPred, InternalEnergyPred) pair
        and is mass-weighted separately below. The true-state residual does not balance it, since VelPred
        != Vel mid-step, so reusing it leaves the predicted state inconsistent -- and the hydro builds its
        fluxes from the predicted state, so that error propagates. Must be captured here, before the
-       assignments below overwrite VelPred/InternalEnergyPred. GravAccel has no predicted variant, so the
-       work terms are the same ones. */
+       assignments below overwrite VelPred/InternalEnergyPred. */
     double egy_old_pred = mtot * (wt_j*CellP[j].InternalEnergyPred + wt_i*CellP[i].InternalEnergyPred);
     egy_old_pred += mtot*wt_j * 0.5 * CellP[j].VelPred.norm_sq() * All.cf_a2inv;
     egy_old_pred += mtot*wt_i * 0.5 * CellP[i].VelPred.norm_sq() * All.cf_a2inv;
-    egy_old_pred -= mtot*wt_j * dot(dr_j, P[j].GravAccel) * All.cf_a2inv;
-    egy_old_pred -= mtot*wt_i * dot(dr_i, P[i].GravAccel) * All.cf_a2inv;
-#ifdef PMGRID
-    egy_old_pred -= mtot*wt_j * dot(dr_j, P[j].GravPM) * All.cf_a2inv;
-    egy_old_pred -= mtot*wt_i * dot(dr_i, P[i].GravPM) * All.cf_a2inv;
-#endif
 #endif
 
 
@@ -1292,7 +1275,6 @@ int merge_particles_ij(int i, int j)
     egy_new = (egy_old - egy_new) / mtot; /* this residual needs to be put into the thermal energy */
     const double estep_res_raw = egy_new; (void)estep_res_raw;
     if(egy_new < -0.5*CellP[j].InternalEnergy) egy_new = -0.5 * CellP[j].InternalEnergy;
-    ESTEP_BOOK(EBK_MERGE_GRAVWORK, egy_old - estep_egy_mech); /* the merge moves both cells to their centre of mass */
 #ifdef MERGE_SPLIT_CONSERVE_ENERGY
     /* The merge sets the velocity momentum-conservingly, so the pair's COM-frame kinetic energy
        (1/2)*mu*|dv|^2 leaves the kinetic budget; returning it here as heat makes the operation
