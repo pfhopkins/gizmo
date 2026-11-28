@@ -19,7 +19,7 @@ void sgchem_set_device_data(const struct SGChemDeviceData *) {}
 
 extern "C" void sgchem_fatal_(int* code) { std::printf("sgchem_fatal %d\n", *code); std::exit(2); }
 
-static const double KB = 1.380649e-16;   // BOLTZMANN_CGS as chem_interface.cc uses it
+static const double KB_REF = 1.380649e-16;   // BOLTZMANN_CGS as chem_interface.cc uses it
 static std::string g_out;
 
 // ---------------------------------------------------------------------------
@@ -187,7 +187,7 @@ static void dump_onezone()
         y[IC] = 1.4e-4 * Zs;
 #endif
         double abe0 = y[IHP];
-        double energy = 1.5 * KB * yn * (1.0 + ABHE - y[IH2] + abe0) * T0;
+        double energy = 1.5 * KB_REF * yn * (1.0 + ABHE - y[IH2] + abe0) * T0;
         double tdust = 10.0, t = 0.0;
         for (int s = 0; s < NZSTEP; s++) {
             double dt = 3.156e9 * std::pow(10.0, 0.2 * s);   // 100 yr .. ~1e8 yr per step
@@ -198,7 +198,7 @@ static void dump_onezone()
             double abhd = 0.0;
 #endif
             double abco = y[ICO];
-            double ekn = energy / (KB * (1.0 + ABHE - abh2 + abe) * yn);
+            double ekn = energy / (KB_REF * (1.0 + ABHE - abh2 + abe) * yn);
             double temp, divv = 0.0, ddl = dl, dyn = yn, dtt = dt;
             ChemInputs in; fill_cell(in, yn, dl, Zs, abh2, abco, tdust);
             int rc = 0;
@@ -209,7 +209,7 @@ static void dump_onezone()
             tdust = c.tdust;
             t += dt;
             abh2 = y[IH2]; abe = y[IHP];
-            ekn = energy / (KB * (1.0 + ABHE - abh2 + abe) * yn);
+            ekn = energy / (KB_REF * (1.0 + ABHE - abh2 + abe) * yn);
             temp = chem_cxx_calc_temp(sgchem_device_data(), abh2, in.abhe, ekn);
             std::fprintf(f, "%d,%d,%.17g,%.17g,%.17g,%.17g,%d,%.17g,%.17g,%.17g", zone, s, t, yn, T0, Zs, rc, temp, energy, tdust);
             for (int k = 0; k < TRAC_NUM; k++) std::fprintf(f, ",%.17g", y[k]);
