@@ -189,6 +189,16 @@
 #error "GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL sets the SF criteria itself (FIRE-3 would silently override GALSF_SFR_CRITERION): remove it from Config.sh"
 #endif
 
+/* ---- Stellar-mass BH promotion: auto-enable sink framework at top level, before any check reads SINK_PARTICLES (STL-423) ---- */
+#if defined(GALSF_RESOLVEDISM_BH_PROMOTION)
+#ifndef SINK_PARTICLES
+#define SINK_PARTICLES
+#endif
+#ifndef SINK_GRAVCAPTURE_GAS
+#define SINK_GRAVCAPTURE_GAS
+#endif
+#endif
+
 /* set 'default' options for FIRE module packages as a whole */
 #ifdef FIRE_PHYSICS_DEFAULTS
 
@@ -1632,15 +1642,7 @@
 
 
 
-/* ---- Stellar-mass BH promotion: auto-enable sink framework ---- */
-#if defined(GALSF_RESOLVEDISM_BH_PROMOTION)
-#ifndef SINK_PARTICLES
-#define SINK_PARTICLES
-#endif
-#ifndef SINK_GRAVCAPTURE_GAS
-#define SINK_GRAVCAPTURE_GAS
-#endif
-#endif
+/* ---- Stellar-mass BH promotion: sink framework enabled near the top of this file, before the checks that read SINK_PARTICLES (STL-423) ---- */
 
 
 /* ??? this should be done with an inline function inside the particle data, not a compiler directive */
@@ -1910,6 +1912,12 @@
 #if defined(GALSF_RESOLVEDISM_BH_PROMOTION) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
 #error "GALSF_RESOLVEDISM_BH_PROMOTION requires GALSF_RESOLVEDISM_STELLAR_TABLES"
 #endif
+#if defined(GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+#error "GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP requires GALSF_RESOLVEDISM_STELLAR_TABLES"
+#endif
+#if defined(GALSF_RESOLVEDISM_SNAPSHOT_KEEPS_LAST_WIND_AGE) && !defined(GALSF_RESOLVEDISM_WINDS)
+#error "GALSF_RESOLVEDISM_SNAPSHOT_KEEPS_LAST_WIND_AGE requires GALSF_RESOLVEDISM_WINDS (the field exists only there)"
+#endif
 
 #if defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL) || defined(GALSF_RESOLVEDISM_DUST)
 #undef NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION
@@ -2106,6 +2114,12 @@
 #endif
 #if defined(KETJU_MERGE_BH) && !defined(KETJU_REGULARIZATION)
 #error "KETJU_MERGE_BH requires KETJU_REGULARIZATION"
+#endif
+#if defined(KETJU_REGULARIZATION) && (defined(KETJU_PN_REMNANT_TAG) || defined(GALSF_RESOLVEDISM_BH_PROMOTION)) && !defined(KETJU_MERGE_STARS) && !defined(KETJU_MERGE_BH)
+#error "KETJU_PN_REMNANT_TAG or GALSF_RESOLVEDISM_BH_PROMOTION with KETJU_REGULARIZATION: MSTAR mergers zero the merged body, which only handle_mergers (KETJU_MERGE_STARS or KETJU_MERGE_BH) passes on (STL-427)"
+#endif
+#if defined(KETJU_REGULARIZATION) && defined(GALSF_RESOLVEDISM_BH_PROMOTION) && !defined(KETJU_MERGE_BH)
+#error "GALSF_RESOLVEDISM_BH_PROMOTION with KETJU_REGULARIZATION needs KETJU_MERGE_BH: a merger with a Type 5 body is otherwise refused after its mass was zeroed (STL-427)"
 #endif
 #if defined(KETJU_MSTAR_SINGLE_TASK) && !defined(KETJU_REGULARIZATION)
 #error "KETJU_MSTAR_SINGLE_TASK requires KETJU_REGULARIZATION"
