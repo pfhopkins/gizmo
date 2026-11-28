@@ -67,6 +67,8 @@ TOL_BOOST_E = 0.02       # boosted / rest e per shell: within 0.4% on the accept
 TOL_BOOST_MOM = 0.02     # momentum given to the gas in the star frame: identical to 1e-4 on the tag
 TOL_BOOST_U = 0.02       # 99th percentile of |u/u0 - 1|: 0.0066 at rest and boosted on the tag (radiation-driven compression)
 TOL_CAVITY_DIPOLE = 0.15  # dipole of e on 2-3 pc with no cell closer than 0.9 cavity cells: 0.09-0.12
+TOL_NET_MOMENTUM = 0.02  # |sum m v| / sum m v.r_hat of the gas within 0.35 box: 0.040 between cells, 0.43 on a cell before the
+                         # injection weights were balanced about the source; 0.009 / 0.009 after
 
 
 def flags_for(c_ratio=C_RATIO, static=True):
@@ -176,8 +178,9 @@ def steady_run():
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "E25-E27 (M1 flux profile does not converge; stored flux is not the transported flux): L1 of F_r 0.209 (tolerance 0.20), "
-    "and |F|/(c_r e) 0.72 / 0.63 in the two outer shells (tolerance 0.75); L1 of e 0.244 passes (0.25)"))
+    "E25-E27 (M1 flux profile does not converge; stored flux is not the transported flux): L1 of e 0.257 (tolerance 0.25; "
+    "0.244 before the source's deposit was balanced about it), L1 of F_r 0.223 (tolerance 0.20), and |F|/(c_r e) below 0.75 "
+    "in the two outer shells"))
 def test_rt_grey_source_profile():
     """e and F_r against the exact solution between 0.25 and 0.45 box from the star (2 to 3.6 pc, 8 to 14 cells), the
     flux direction and its ratio to c_r e (free streaming), and the absorption rate inside R"""
@@ -209,18 +212,22 @@ def test_rt_grey_source_momentum():
     assert np.all(np.abs(r["mom"] - 1) < TOL_MOMENTUM), f"momentum / exact {np.round(r['mom'], 4)}"
 
 
-@pytest.mark.parametrize("on_cell", [pytest.param(False, id="between_cells", marks=pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason=("N16 (photon injection is not isotropic) and E23 (cap removed): quadrupole 0.310 "
-                                                "(tolerance 0.25); the dipole 0.082 passes (0.10)"))),
-    pytest.param(True, id="on_a_cell", marks=pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason=("N16: the angle-weighted coupling gives a cell 1e-3 cell sizes from the star "
-                                                "about half the sky: dipole 0.64 of e on the shell 2-2.8 pc at 32^3")))])
+def net_momentum(s, r_max):
+    """|sum m v| / sum m v.r_hat of the gas within r_max of the star (static runs: the momentum the source has given it)"""
+    sel = s["r"] < r_max
+    mv = s["m"][sel, None] * s["v"][sel]
+    return np.linalg.norm(mv.sum(0)) / (mv * (s["d"][sel] / s["r"][sel, None])).sum()
+
+
+@pytest.mark.parametrize("on_cell", [pytest.param(False, id="between_cells"), pytest.param(True, id="on_a_cell")])
 def test_rt_grey_source_isotropy(on_cell):
-    """dipole and quadrupole of e / e_exact on the shell 0.25-0.35 box"""
+    """dipole and quadrupole of e / e_exact on the shell 0.25-0.35 box, and the net momentum given to the gas within 0.35 box"""
     r = steady(cached("oncell", flags_for(), star_on_cell=True)) if on_cell else steady_run()[1]
-    print(f"\n{'on a cell' if on_cell else 'between cells'}: dipole {r['dipole']:.4f} {np.round(r['dipole_vec'], 4)}  quadrupole {r['quadrupole']:.4f}")
+    p = net_momentum(r["s"], 0.35 * r["s"]["box"])
+    print(f"\n{'on a cell' if on_cell else 'between cells'}: dipole {r['dipole']:.4f} {np.round(r['dipole_vec'], 4)}  quadrupole {r['quadrupole']:.4f}  net momentum {p:.4f}")
     assert r["dipole"] < TOL_DIPOLE, f"dipole {r['dipole']:.4f}"
     assert r["quadrupole"] < TOL_QUADRUPOLE, f"quadrupole {r['quadrupole']:.4f}"
+    assert p < TOL_NET_MOMENTUM, f"net momentum {p:.4f} of the radial momentum"
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -424,10 +431,7 @@ def test_rt_grey_source_convergence():
 # isotropy of the source coupling for a star inside a low-density cavity (the geometry of a star in the HII region it has
 # evacuated): cells 2x larger (8x lower density) within 2 pc, one of them placed at q cavity-cell sizes from the star
 # ---------------------------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("q", [pytest.param(q, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    f"N16: a cell {q} cavity cells from the star takes a large share of the angle-weighted coupling: dipole on 2-3 pc "
-    f"{ {0.1: '0.44-0.54', 0.3: '0.34-0.44'}[q] } at fa72ecede ({ {0.1: '0.21-0.25', 0.3: '0.24-0.30'}[q] } with the 0.5-cell floor, "
-    f"{ {0.1: '0.06-0.07', 0.3: '0.10-0.11'}[q] } with a 1-cell floor)"))) for q in (0.1, 0.3)] + [1.0])
+@pytest.mark.parametrize("q", [0.1, 0.3, 1.0])
 def test_rt_grey_source_cavity_isotropy(q):
     """dipole of e on the shells 1.25-2 pc (just outside the injection kernel) and 2-3 pc, early (t = 0.1) and late (t = 0.6)"""
     out = cached(f"cavity_q{q}", flags_for(), cavity=(2.0, 2.0, q))
