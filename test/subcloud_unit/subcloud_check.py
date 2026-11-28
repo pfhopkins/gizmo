@@ -106,17 +106,17 @@ def snapshot(outdir, num, snapname):
     hd, par, cl = dict(f["Header"].attrs), dict(f["Parameters"].attrs), f["Cloud"]
     n = int(hd["Nclouds_Total"]); ln = cl["CloudLen"][:]; off = cl["CloudOffset"][:]; xh = float(hd["HydrogenMassFraction"])
     s = h5py.File(snapname, "r"); sh = dict(s["Header"].attrs); g = s["PartType0"]
-    a = float(sh["Time"]); h = float(sh["HubbleParam"])
+    como = int(sh.get("ComovingIntegrationOn", 1)); a = float(sh["Time"]) if como else 1.0; h = float(sh["HubbleParam"])   # non-cosmological: Time is a time, lengths physical
     # GIZMO writes UnitLength_In_CGS / UnitMass_In_CGS with the 1/h already applied (file_io/io.cc); the fallbacks are per h
     ul = float(sh["UnitLength_In_CGS"]) if "UnitLength_In_CGS" in sh else 3.085678e21 / h
     um = float(sh["UnitMass_In_CGS"]) if "UnitMass_In_CGS" in sh else 1.989e43 / h
-    check(abs(a / float(hd["Time"]) - 1) < 1e-12, "catalogue and snapshot at the same time (a = %.6f, z = %.3f)" % (a, 1 / a - 1))
+    check(abs(float(sh["Time"]) / float(hd["Time"]) - 1) < 1e-12, "catalogue and snapshot at the same time (Time = %.6f%s)" % (float(sh["Time"]), ", z = %.3f" % (1 / a - 1) if como else ", not comoving"))
     gk = pack(g["ParticleIDs"][:], g["ParticleChildIDsNumber"][:]); order = np.argsort(gk, kind="stable"); gks = gk[order]
     pos = np.searchsorted(gks, keys); pos[pos >= gks.size] = 0
     found = gks[pos] == keys
     check(bool(found.all()), "every member is a gas cell of the snapshot (%d of %d)" % (found.sum(), keys.size))
     nh_all = g["Density"][:].astype(np.float64) * um / ul ** 3 / a ** 3 * xh / PROTONMASS
-    fh2_all = 2.0 * g["SGChemTracAbund"][:, 0].astype(np.float64)
+    fh2_all = 2.0 * g["SGChemTracAbund"][:, 0].astype(np.float64) if "SGChemTracAbund" in g else np.zeros(g["Density"].shape[0])   # no SGChem: the finder sees f_H2 = 0
     tol = 1e-9
     sel = np.ones(nh_all.size, bool); near = np.zeros(nh_all.size, bool)
     if par["MinDensityNH"] > 0:
@@ -129,7 +129,7 @@ def snapshot(outdir, num, snapname):
     check(abs(float(hd["MassSelected_AllCells"]) / max(mall[sel].sum(), 1e-300) - 1) < 1e-6 or nsel == 0, "mass of the selected cells of the whole volume: header %.6e, snapshot %.6e" % (hd["MassSelected_AllCells"], mall[sel].sum()))
     midx = order[pos[found]]
     check(bool((sel[midx] | near[midx]).all()), "every member passes the selection recomputed from the snapshot")
-    m = mall[midx]; nh = nh_all[midx]; fh2 = fh2_all[midx]; z = g["Metallicity"][:, 0].astype(np.float64)[midx]
+    m = mall[midx]; nh = nh_all[midx]; fh2 = fh2_all[midx]; z = g["Metallicity"][...].astype(np.float64); z = (z[:, 0] if z.ndim > 1 else z)[midx]
     pmass = f["IDs/ParticleMass"][:]
     check(n == 0 or np.max(np.abs(pmass[found] / m - 1)) < 1e-12, "ParticleMass = snapshot mass of the member")
     if n and found.all():
