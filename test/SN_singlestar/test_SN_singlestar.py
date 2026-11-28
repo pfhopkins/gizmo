@@ -377,3 +377,36 @@ def test_SN_singlestar_spawned_eos_cache():
     counts = dict(kv.split("=") for kv in lines[-1].split()[1:])
     assert int(counts["checked"]) > 0, "the audit checked no cells"
     assert int(counts["stale"]) == 0, f"active cells with a stale equation-of-state cache when their timestep was set: {lines[-1].strip()}"
+
+
+def test_SN_singlestar_repeat_invariance():
+    """Two runs of one binary at the same thread count must agree bit for bit. The metal exchange with a neighbour is
+    booked into the neighbour's pending buffer by whichever thread evaluates the pair; summed in the order the threads
+    deliver them, those bookings changed the last bits from run to run. Snapshots are written in double precision so
+    that a last-bit difference is not rounded away."""
+    import os
+    if os.environ.get("GIZMO_TEST_SKIP_BUILD_RUN"):
+        pytest.skip("compares two runs it makes itself")
+    nthreads = min(4, len(os.sched_getaffinity(0)))
+    if nthreads < 2:
+        pytest.skip("needs at least 2 cores")
+    generate_ics()
+    build_gizmo_for_test(TEST_NAME, num_openmp_threads=nthreads, extra_config_flags=("OUTPUT_IN_DOUBLEPRECISION",))
+    outdirs = ("output_repeat_a", "output_repeat_b")
+    cwd = getcwd()
+    try:
+        chdir(TEST_DIR)
+        for d in outdirs:
+            shutil.rmtree(d, ignore_errors=True)
+            run_test(TEST_NAME, 1, nthreads, param_overrides={"OutputDir": d, "TimeMax": 0.003, "TimeBetSnapshot": 0.003,
+                                                               "MaxMemSize": 16000})  # one rank holds the whole box
+    finally:
+        chdir(cwd)
+    snaps = [sorted(glob(str(TEST_DIR / d / "snapshot_*.hdf5")))[-1] for d in outdirs]
+    differ = []
+    with h5py.File(snaps[0], "r") as A, h5py.File(snaps[1], "r") as B:
+        ia, ib = np.argsort(A["PartType0/ParticleIDs"][:]), np.argsort(B["PartType0/ParticleIDs"][:])
+        for key in A["PartType0"]:
+            if not np.array_equal(A[f"PartType0/{key}"][:][ia], B[f"PartType0/{key}"][:][ib]):
+                differ.append(key)
+    assert not differ, f"two runs at 1 rank x {nthreads} threads differ in {differ}"
