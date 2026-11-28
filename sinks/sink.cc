@@ -158,6 +158,10 @@ int sink_check_boundedness(int j, double vrel, double vesc, double dr_code, doub
 
 
 
+#ifndef SINK_ANGLEWEIGHT_RMIN_FAC
+#define SINK_ANGLEWEIGHT_RMIN_FAC 1.0 /* floor on the source-cell distance below, in units of the cell size; 0 restores the unfloored weight */
+#endif
+
 /* weight function for local (short-range) coupling terms from the sink particle, including the single-scattering radiation pressure and the bal winds */
 double sink_fb_angleweight_localcoupling(int j, double cos_theta, double r, double H_kernel)
 {
@@ -165,6 +169,10 @@ double sink_fb_angleweight_localcoupling(int j, double cos_theta, double r, doub
     if(r <= 0 || H_kernel <= 0) return 0;
     double H_j = P[j].KernelRadius;
     if((r >= H_j && r >= H_kernel) || (H_j <= 0) || (P[j].Mass <= 0) || (CellP[j].Density <= 0)) return 0;
+    /* No cell is treated as closer to the source than the floor. Unfloored, the weight tends to half the sky as r->0 and one
+       cell takes most of the coupled luminosity. The floored distance is kept inside the larger kernel, so that no value of
+       the factor can make every weight vanish. */
+    r = DMAX(r, DMIN((SINK_ANGLEWEIGHT_RMIN_FAC) * P[j].Get_Particle_Size(), 0.5*DMAX(H_j, H_kernel)));
     /* now calculate all the kernel quantities we need */
     double hinv=1./H_kernel,hinv_j=1./H_j,hinv3_j=hinv_j*hinv_j*hinv_j,wk_j=0,u=r/H_kernel; /* note these lines and many below assume 3D sims! */
     double dwk_j=0,u_j=r*hinv_j,hinv4_j=hinv_j*hinv3_j,V_j=P[j].Mass/CellP[j].Density;
