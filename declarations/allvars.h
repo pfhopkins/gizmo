@@ -1253,6 +1253,9 @@ constexpr double STARFORGE_GMC_TURBINIT_CLOUD_MASS_FRACTION = 0.808;
 #ifndef STELLA_RECYCLING_GENERATIONS
 #define STELLA_RECYCLING_GENERATIONS 3
 #endif
+#if (STELLA_RECYCLING_GENERATIONS) < 1
+#error "STELLA_RECYCLING_GENERATIONS must be at least 1"
+#endif
 #define N_METAL_ORIGIN_SLOTS (8 + (STELLA_RECYCLING_GENERATIONS)) /* 4-7 fresh yields by the channel that made them; 8.. mass fraction that has been inside a star at least 1, 2, ... times */
 #else
 #define N_METAL_ORIGIN_SLOTS 4
@@ -1704,7 +1707,9 @@ enum iofields
   IO_POPIII_STAR,
   IO_SHOCKMACHNUM,
   IO_STAR_MODEL,
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
   IO_STELLA_STAR_BIRTH_METAL_ORIGIN, /* last: no earlier block number moves */
+#endif
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 

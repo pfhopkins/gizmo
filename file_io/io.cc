@@ -1227,8 +1227,8 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
-        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
@@ -1236,8 +1236,8 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                     fp += N_METAL_ORIGIN_SLOTS;
                     n++;
                 }
-#endif
             break;
+#endif
 
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
@@ -2605,7 +2605,9 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
 #endif
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+#endif
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
             if(mode)
@@ -3067,7 +3069,9 @@ int get_values_per_blockelement(enum iofields blocknr)
             values = 1;
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+#endif
         case IO_RESOLVEDISM_METAL_ORIGIN:
             values = N_METAL_ORIGIN_SLOTS;
             break;
@@ -3453,10 +3457,12 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             return nstars;
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
             for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
             return nstars;
             break;
+#endif
 
         case IO_RESOLVEDISM_METAL_ORIGIN:
             for(i = 0; i < 6; i++) {if(i != 0) {typelist[i] = 0;}}
@@ -3876,11 +3882,13 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
             return 1;
 #endif
             break;
+#endif
 
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
@@ -4606,9 +4614,11 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_RESOLVEDISM_LYMAN_Q:
             strncpy(label, "LYQN", 4);
             break;
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
             strncpy(label, "SBOR", 4);
             break;
+#endif
         case IO_RESOLVEDISM_METAL_ORIGIN:
             strncpy(label, "MTOR", 4);
             break;
@@ -5148,9 +5158,11 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_RESOLVEDISM_LYMAN_Q:
             strcpy(buf, "Lyman_PhotonRate");
             break;
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
             strcpy(buf, "BirthMetalOrigin");
             break;
+#endif
         case IO_RESOLVEDISM_METAL_ORIGIN:
             strcpy(buf, "MetalOrigin");
             break;
