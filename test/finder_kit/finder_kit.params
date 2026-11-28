@@ -6,12 +6,11 @@ SnapshotFileBase                snapshot
 ICFormat                        3                     % HDF5
 SnapFormat                      3
 ComovingIntegrationOn           0                     % SET: 1 for a cosmological run (then Omega0, OmegaLambda, OmegaBaryon, HubbleParam of the run)
-BoxSize                         1000.0                % SET: the converted file's BoxSize (non-periodic: any size > twice the extent; convert.py sets it)
+BoxSize                         1000.0                % SET: the converted file's BoxSize (GIZMO takes BoxSize, Omegas and h from this file, not from the snapshot header; the check tools use the header)
 TimeBegin                       0.0                   % SET: comoving runs: the first snapshot's scale factor; not used for the time of a snapshot run
 TimeMax                         1e10                  % above every snapshot time
 TimeBetSnapshot                 1e10
 TimeOfFirstSnapshot             1e10
-TimeBetStatistics               1e10
 MaxSizeTimestep                 0.01
 MinSizeTimestep                 0
 TreeDomainUpdateFrequency       0.05
@@ -22,15 +21,19 @@ HubbleParam                     1.0                   % SET: the run's h (1 if i
 UnitLength_in_cm                3.085678e21           % kit standard: kpc/h
 UnitMass_in_g                   1.989e43              % 1e10 Msun/h
 UnitVelocity_in_cm_per_s        1.0e5                 % km/s
-UnitMagneticField_in_gauss      1.0
 SofteningGas                    0.01                  % SET: the run's softening per type [kpc/h]; the binding energies use these (SUBFIND_HBT_FIXED_SOFTENING)
 SofteningHalo                   0.1                   % SET (dark matter)
 SofteningDisk                   0.02                  % SET (type 2)
 SofteningBulge                  0.02                  % SET (type 3)
 SofteningStars                  0.01                  % SET (type 4)
 SofteningBndry                  0.1
+SofteningGasMaxPhys             0.0                   % SET: comoving runs: the physical maximum per type [kpc/h] (non-comoving runs ignore these)
+SofteningHaloMaxPhys            0.0                   
+SofteningDiskMaxPhys            0.0                   
+SofteningBulgeMaxPhys           0.0                   
+SofteningStarsMaxPhys           0.0                   
+SofteningBndryMaxPhys           0.0                   
 DesNumNgb                       32                    % neighbours of the gas density computed at start-up (SUBCLOUD uses the snapshot's own density and kernel radius)
-AGS_DesNumNgb                   32
 MaxMemSize                      4000                  % SET: MB per MPI task (README: memory guidance)
 PartAllocFactor                 2.0
 BufferSize                      100

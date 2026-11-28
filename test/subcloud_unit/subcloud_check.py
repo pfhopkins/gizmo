@@ -116,7 +116,7 @@ def snapshot(outdir, num, snapname):
     found = gks[pos] == keys
     check(bool(found.all()), "every member is a gas cell of the snapshot (%d of %d)" % (found.sum(), keys.size))
     nh_all = g["Density"][:].astype(np.float64) * um / ul ** 3 / a ** 3 * xh / PROTONMASS
-    fh2_all = 2.0 * g["SGChemTracAbund"][:, 0].astype(np.float64) if "SGChemTracAbund" in g else np.zeros(g["Density"].shape[0])   # no SGChem: the finder sees f_H2 = 0
+    ab = next((g[x] for x in ("SGChemTracAbund", "ChemcoolTracAbund") if x in g), None); fh2_all = 2.0 * ab[:, 0].astype(np.float64) if ab is not None else np.zeros(g["Density"].shape[0])   # no SGChem: the finder sees f_H2 = 0
     tol = 1e-9
     sel = np.ones(nh_all.size, bool); near = np.zeros(nh_all.size, bool)
     if par["MinDensityNH"] > 0:

@@ -5,7 +5,7 @@ Bars (exit 1 if one fails), each also printed:
   M1 every member key appears once per catalogue (subhaloes, clusters, clouds) at p and n;
   M2 SubhaloMass = sum of the snapshot masses of its members (relative 1e-6, float32 snapshots), at p and n;
   M3 every dark-matter key of a previous subhalo with >= 100 members exists in snapshot n (dark matter is never created or destroyed);
-  M4 clouds: for every previous cloud the shared mass summed over its descendants and GasMassSurviving do not exceed its mass (1e-6);
+  M4 clouds: for every previous cloud the shared mass of its main descendant (DescSharedMass) and GasMassSurviving do not exceed its mass (1e-6);
      DescSharedMass >= 0, StellarMassFormed >= 0;
 Reported (no bar): objects per catalogue; previous objects with a descendant; current objects with two or more progenitors (merger
 signature; the two galaxies of a merger: two subhaloes with >= 100 members at p having one descendant at n); fraction of the stars of
@@ -64,7 +64,10 @@ def main(out, p, n, sp, sn):
             k = keys(f, "IDs/PartType1"); sel = np.concatenate([k[sot[s_, 1]:sot[s_, 1] + slt[s_, 1]] for s_ in np.where(big)[0]]) if big.any() else k[:0]
             hit, _ = lookup(I[n], 1, sel) if 1 in I[n] else (np.zeros(sel.size, bool), None)
             ok["M3 dark matter of previous subhaloes >= 100 present at %03d (%d of %d)" % (n, int(hit.sum()), sel.size)] = bool(hit.all())
-    with h5py.File("%s/groups_%03d/subhalo_desc_%03d.hdf5" % (out, p, p), "r") as d, h5py.File("%s/groups_%03d/subhalo_prog_%03d.hdf5" % (out, n, n), "r") as g:
+    if not big.any():
+        r["subhaloes_ge100_with_descendant"] = "no subhalo >= 100 members at p"
+    else:
+      with h5py.File("%s/groups_%03d/subhalo_desc_%03d.hdf5" % (out, p, p), "r") as d, h5py.File("%s/groups_%03d/subhalo_prog_%03d.hdf5" % (out, n, n), "r") as g:
         desc = d["Subhalo/DescSubhaloNr"][...].astype(np.int64)
         r["subhaloes_ge100_with_descendant"] = "%d of %d" % (int((desc[big] >= 0).sum()), int(big.sum()))
         dd = desc[big & (desc >= 0)]; u, c = np.unique(dd, return_counts=True); r["current_subhaloes_with_two_or_more_progenitors_ge100"] = int((c >= 2).sum())
@@ -77,7 +80,7 @@ def main(out, p, n, sp, sn):
             k = keys(f, "IDs"); hit, _ = lookup(I[n], 4, k) if 4 in I[n] else (np.zeros(k.size, bool), None)
             r["stars_of_previous_clusters_present_at_n"] = "%d of %d" % (int(hit.sum()), k.size)
     except (OSError, KeyError) as e:
-        r["clusters"] = "not checked: %s" % e
+        ok["cluster catalogues readable (%s)" % e] = False
     # clouds
     try:
         with h5py.File("%s/groups_%03d/subcloud_tab_%03d.hdf5" % (out, p, p), "r") as f, h5py.File("%s/groups_%03d/subcloud_tab_%03d.hdf5" % (out, n, n), "r") as g:
@@ -85,6 +88,8 @@ def main(out, p, n, sp, sn):
                 k = keys(h, "IDs"); ok["M1 cloud keys unique %03d" % q] = int(k.size - np.unique(k).size) == 0
                 r["clouds_%03d" % q] = int(h["Cloud/CloudLen"].shape[0]); r["cloud_mass_%03d" % q] = float(h["Cloud/CloudMass"][...].sum())
             mp = f["Cloud/CloudMass"][...].astype(np.float64)
+        if mp.size == 0:
+            raise StopIteration
         with h5py.File("%s/groups_%03d/subcloud_desc_%03d.hdf5" % (out, p, p), "r") as d:
             C = {x: d["Cloud/" + x][...] for x in d["Cloud"]}
             # every link p -> c: the shared mass of the main descendant is DescSharedMass; the chain FirstDesc / NextProg lists all
@@ -92,8 +97,10 @@ def main(out, p, n, sp, sn):
             okm = bool(np.all(sh <= mp * (1 + 1e-6) + 1e-30) and np.all(gs <= mp * (1 + 1e-6) + 1e-30) and np.all(sh >= 0) and np.all(sf >= 0))
             ok["M4 cloud shared and surviving mass <= cloud mass, >= 0 (%d previous clouds)" % mp.size] = okm
             r["previous_clouds_with_descendant"] = "%d of %d" % (int((C["DescCloudNr"] >= 0).sum()), mp.size)
+    except StopIteration:
+        r["previous_clouds_with_descendant"] = "no cloud at p"
     except (OSError, KeyError) as e:
-        r["clouds"] = "not checked: %s" % e
+        ok["cloud catalogues and link file readable (%s)" % e] = False
     for k_, v in ok.items():
         print("%s %s" % ("PASS" if v else "FAIL", k_))
     print("REPORT " + json.dumps(r))
