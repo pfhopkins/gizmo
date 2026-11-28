@@ -1355,7 +1355,7 @@ void init(void)
     if(RestartFlag == 4)
     {
         All.Time = All.TimeBegin = header.time;
-        snprintf(All.SnapshotFileBase, 100, "%s_converted", All.SnapshotFileBase);
+        {char base_[100]; strncpy(base_, All.SnapshotFileBase, 99); base_[99] = 0; snprintf(All.SnapshotFileBase, 100, "%s_converted", base_);} /* source and target of snprintf must not overlap (the name came out as "_converted") */
         if(ThisTask == 0) {printf("Start writing file %s\n", All.SnapshotFileBase);}
         printf("RestartSnapNum %d\n", RestartSnapNum);
 
