@@ -361,6 +361,13 @@ struct OUTPUT_STRUCT_NAME
     MyDouble dRad_E_gamma_T_weighted_IR_Exch, dRad_E_gamma_T_weighted_IR_Exch_Open;
 #endif
 #endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    MyDouble dRad_E_gamma_Edge[2][N_RT_FREQ_BINS], dRad_E_gamma_Edge_Open[2][N_RT_FREQ_BINS];
+#else
+    MyFloat Dt_Rad_E_gamma_Edge[2][N_RT_FREQ_BINS];
+#endif
+#endif
 #if defined(RT_EVOLVE_INTENSITIES)
     MyFloat Dt_Rad_Intensity[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS];
 #endif
@@ -613,6 +620,20 @@ static inline void out2particle_hydra(struct OUTPUT_STRUCT_NAME *out, int i, int
 #if defined(RT_SOLVER_EXPLICIT)
 #if defined(RT_EVOLVE_ENERGY)
     for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma[k] += out->Dt_Rad_E_gamma[k];}
+#endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+    for(k=0;k<N_RT_FREQ_BINS;k++)
+    {
+        int m; for(m=0;m<2;m++)
+        {
+#ifdef RT_CONSERVATIVE_EXCHANGE /* no other thread writes these: a partner books into them only under HYDRO_PAIR_ONCE (pure MPI) */
+            CellP[i].dRad_E_gamma_Edge[m][k] += out->dRad_E_gamma_Edge[m][k];
+            CellP[i].dRad_E_gamma_Edge_Open[m][k] += out->dRad_E_gamma_Edge_Open[m][k];
+#else
+            CellP[i].Dt_Rad_E_gamma_Edge[m][k] += out->Dt_Rad_E_gamma_Edge[m][k];
+#endif
+        }
+    }
 #endif
 #if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_Flux[k] += out->Dt_Rad_Flux[k];}
@@ -1087,6 +1108,9 @@ void hydro_force_initial_operations_preloop(void)
 #if defined(RT_SOLVER_EXPLICIT)
 #if defined(RT_EVOLVE_ENERGY)
             for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma[k] = 0;}
+#if defined(RT_OPEN_BOX_BOUNDARY) && !defined(RT_CONSERVATIVE_EXCHANGE) /* rates; booked energies (RT_CONSERVATIVE_EXCHANGE) wait for the kicks */
+            for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma_Edge[0][k] = CellP[i].Dt_Rad_E_gamma_Edge[1][k] = 0;}
+#endif
 #ifdef TRANSPORT_SUBCYCLE
             for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma_Work[k] = 0;}
 #endif

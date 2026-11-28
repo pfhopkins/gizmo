@@ -1165,6 +1165,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
             CellP[j].Rad_E_gamma_Pred[k] = 0; CellP[j].Dt_Rad_E_gamma[k] = 0;
 #ifdef RT_CONSERVATIVE_EXCHANGE
             CellP[j].Dt_Rad_E_gamma_Exch[k] = 0; CellP[j].dRad_E_gamma_Exch[k] = CellP[j].dRad_E_gamma_Exch_Open[k] = 0;
+#ifdef RT_OPEN_BOX_BOUNDARY
+            CellP[j].dRad_E_gamma_Edge[0][k] = CellP[j].dRad_E_gamma_Edge[1][k] = CellP[j].dRad_E_gamma_Edge_Open[0][k] = CellP[j].dRad_E_gamma_Edge_Open[1][k] = 0;
+#endif
 #ifdef RT_INFRARED
             CellP[j].Dt_Rad_E_gamma_T_weighted_IR_Exch = 0; CellP[j].dRad_E_gamma_T_weighted_IR_Exch = CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open = 0;
 #endif

@@ -936,6 +936,9 @@
 #if defined(RT_M1)
 #define RT_EVOLVE_FLUX // evolve flux moment [not just energy moment assumed by FLD/OTVET]
 #endif
+#if defined(RT_OPEN_BOX_BOUNDARY) && (!defined(BOX_PERIODIC) || !defined(RT_EVOLVE_FLUX) || defined(BOX_SHEARING) || defined(RT_EVOLVE_INTENSITIES))
+#error "RT_OPEN_BOX_BOUNDARY needs BOX_PERIODIC and the M1 solver (RT_EVOLVE_FLUX), and does not handle shearing boxes or RT_EVOLVE_INTENSITIES"
+#endif
 
 /* options for direct/exact Jiang et al. method for direct evolution on an intensity grid */
 #if defined(RT_LOCALRAYGRID)

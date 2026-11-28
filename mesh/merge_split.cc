@@ -708,6 +708,9 @@ int split_particle_i(int i, int n_particles_split, double r_near)
 #ifdef RT_CONSERVATIVE_EXCHANGE
             CellP[j].Dt_Rad_E_gamma_Exch[k] = mass_of_new_particle * CellP[i].Dt_Rad_E_gamma_Exch[k]; CellP[i].Dt_Rad_E_gamma_Exch[k] -= CellP[j].Dt_Rad_E_gamma_Exch[k];
             CellP[j].dRad_E_gamma_Exch[k] = CellP[j].dRad_E_gamma_Exch_Open[k] = 0; /* booked exchange stays with the parent */
+#ifdef RT_OPEN_BOX_BOUNDARY
+            CellP[j].dRad_E_gamma_Edge[0][k] = CellP[j].dRad_E_gamma_Edge[1][k] = CellP[j].dRad_E_gamma_Edge_Open[0][k] = CellP[j].dRad_E_gamma_Edge_Open[1][k] = 0;
+#endif
 #endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
@@ -1126,6 +1129,9 @@ int merge_particles_ij(int i, int j)
 #ifdef RT_CONSERVATIVE_EXCHANGE
         CellP[j].Dt_Rad_E_gamma_Exch[k] += CellP[i].Dt_Rad_E_gamma_Exch[k];
         CellP[j].dRad_E_gamma_Exch[k] += CellP[i].dRad_E_gamma_Exch[k]; CellP[j].dRad_E_gamma_Exch_Open[k] += CellP[i].dRad_E_gamma_Exch_Open[k];
+#ifdef RT_OPEN_BOX_BOUNDARY
+        {int m; for(m=0;m<2;m++) {CellP[j].dRad_E_gamma_Edge[m][k] += CellP[i].dRad_E_gamma_Edge[m][k]; CellP[j].dRad_E_gamma_Edge_Open[m][k] += CellP[i].dRad_E_gamma_Edge_Open[m][k];}}
+#endif
 #endif
 #endif
 #if defined(RT_EVOLVE_FLUX)

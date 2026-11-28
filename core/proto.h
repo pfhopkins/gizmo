@@ -1097,6 +1097,10 @@ void rt_set_simple_inits(int RestartFlag);
 void rt_init_intensity_directions(void);
 #endif
 void rt_get_lum_gas(int target, double *je, struct particle_data *pp, struct gas_cell_data *cell);
+#ifdef RT_OPEN_BOX_BOUNDARY
+void rt_open_boundary_tally(int k, double de_out, double de_in);
+void rt_open_boundary_report(void);
+#endif
 #ifdef RT_ISRF_BACKGROUND
 void rt_apply_boundary_conditions(int i, struct particle_data *pp, struct gas_cell_data *cell);
 void get_background_isrf_urad(int i, double *urad);

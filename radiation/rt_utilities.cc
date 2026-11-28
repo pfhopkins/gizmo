@@ -766,6 +766,37 @@ void rt_diag_ir_double_count_report(void)
 }
 #endif
 
+#ifdef RT_OPEN_BOX_BOUNDARY
+/* energy deleted at and entering through the box faces, summed over the kicks; written to <OutputDir>/rt_open_boundary.txt */
+static double rt_open_boundary_sum[2][N_RT_FREQ_BINS];
+void rt_open_boundary_tally(int k, double de_out, double de_in)
+{
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+    rt_open_boundary_sum[0][k] += de_out;
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+    rt_open_boundary_sum[1][k] += de_in;
+}
+void rt_open_boundary_report(void)
+{
+    static FILE *fd = NULL; int i, k; double loc[3*N_RT_FREQ_BINS], glob[3*N_RT_FREQ_BINS];
+    for(k=0;k<N_RT_FREQ_BINS;k++) {loc[k] = rt_open_boundary_sum[0][k]; loc[N_RT_FREQ_BINS+k] = rt_open_boundary_sum[1][k]; loc[2*N_RT_FREQ_BINS+k] = 0;}
+    for(i=0;i<NumPart;i++) {if(P[i].Type==0 && P[i].Mass>0) {for(k=0;k<N_RT_FREQ_BINS;k++) {loc[2*N_RT_FREQ_BINS+k] += CellP[i].Rad_E_gamma[k];}}}
+    MPI_Reduce(loc, glob, 3*N_RT_FREQ_BINS, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask != 0) {return;}
+    if(!fd)
+    {
+        char buf[MAX_PATH_BUFFERSIZE_TOUSE]; snprintf(buf, MAX_PATH_BUFFERSIZE_TOUSE, "%srt_open_boundary.txt", All.OutputDir);
+        if(!(fd = fopen(buf, "a"))) {return;}
+        fprintf(fd, "# time deleted[0..%d] entered[0..%d] E_rad[0..%d]  (code units; deleted <= 0 and entered >= 0 are summed since the start of this run)\n", N_RT_FREQ_BINS-1, N_RT_FREQ_BINS-1, N_RT_FREQ_BINS-1);
+    }
+    fprintf(fd, "%.12g", All.Time); for(k=0;k<3*N_RT_FREQ_BINS;k++) {fprintf(fd, " %.12g", glob[k]);} fprintf(fd, "\n"); fflush(fd);
+}
+#endif
+
 void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #if defined(RT_EVOLVE_ENERGY) || defined(RT_EVOLVE_INTENSITIES)
@@ -810,6 +841,9 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
 #else
             if(mode==0) {e0 = cell[i].Rad_E_gamma[kf];} else {e0 = cell[i].Rad_E_gamma_Pred[kf];}
             dt_e_gamma_band = cell[i].Dt_Rad_E_gamma[kf];
+#if defined(RT_OPEN_BOX_BOUNDARY) && !defined(RT_CONSERVATIVE_EXCHANGE)
+            if((mode==0) && (dt_entr>0)) {rt_open_boundary_tally(kf, cell[i].Dt_Rad_E_gamma_Edge[0][kf]*dt_entr, cell[i].Dt_Rad_E_gamma_Edge[1][kf]*dt_entr);}
+#endif
 #endif
 #ifdef RT_CONSERVATIVE_EXCHANGE
 #ifdef RT_INFRARED
@@ -826,6 +860,14 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
                     double dE_kick = cell[i].dRad_E_gamma_Exch[kf] - cell[i].dRad_E_gamma_Exch_Open[kf];
                     cell[i].dRad_E_gamma_Exch[kf] = cell[i].dRad_E_gamma_Exch_Open[kf]; cell[i].dRad_E_gamma_Exch_Open[kf] = 0;
                     dt_e_gamma_band += dE_kick / dt_entr;
+#ifdef RT_OPEN_BOX_BOUNDARY
+                    { /* the exchange with outside the box, booked and applied as the pair exchanges are, and tallied as it is applied */
+                        double dE_edge[2]; int m;
+                        for(m=0;m<2;m++) {dE_edge[m] = cell[i].dRad_E_gamma_Edge[m][kf] - cell[i].dRad_E_gamma_Edge_Open[m][kf]; cell[i].dRad_E_gamma_Edge[m][kf] = cell[i].dRad_E_gamma_Edge_Open[m][kf]; cell[i].dRad_E_gamma_Edge_Open[m][kf] = 0;}
+                        dt_e_gamma_band += (dE_edge[0] + dE_edge[1]) / dt_entr;
+                        rt_open_boundary_tally(kf, dE_edge[0], dE_edge[1]);
+                    }
+#endif
 #ifdef RT_INFRARED
                     if(kf == RT_FREQ_BIN_INFRARED)
                     {
@@ -1127,7 +1169,11 @@ void rt_apply_boundary_conditions(int i, struct particle_data *pp, struct gas_ce
     double urad[N_RT_FREQ_BINS]; int k, k_dir;
     get_background_isrf_urad(i, urad);
     // if we are within 10% of the box length of the edge:
+#ifdef RT_OPEN_BOX_BOUNDARY
+    if(0) /* the background enters through the box faces instead (rt_diffusion_explicit.h) */
+#else
     if(DMAX(DMAX(pp[i].Pos[0],pp[i].Pos[1]),pp[i].Pos[2]) > 0.9*All.BoxSize || DMIN(DMIN(pp[i].Pos[0],pp[i].Pos[1]),pp[i].Pos[2]) < 0.1*All.BoxSize)
+#endif
     {
         for(k = 0; k < N_RT_FREQ_BINS; k++)
         {
@@ -1263,6 +1309,9 @@ void rt_set_simple_inits(int RestartFlag)
                 CellP[i].Dt_Rad_E_gamma[k] = 0;
 #ifdef RT_CONSERVATIVE_EXCHANGE
                 CellP[i].Dt_Rad_E_gamma_Exch[k] = 0; CellP[i].dRad_E_gamma_Exch[k] = CellP[i].dRad_E_gamma_Exch_Open[k] = 0;
+#ifdef RT_OPEN_BOX_BOUNDARY
+                CellP[i].dRad_E_gamma_Edge[0][k] = CellP[i].dRad_E_gamma_Edge[1][k] = CellP[i].dRad_E_gamma_Edge_Open[0][k] = CellP[i].dRad_E_gamma_Edge_Open[1][k] = 0;
+#endif
 #endif
 #endif
 #ifdef RT_EVOLVE_FLUX

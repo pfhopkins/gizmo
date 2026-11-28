@@ -344,6 +344,14 @@ extern struct gas_cell_data
     MyDouble dRad_E_gamma_Exch[N_RT_FREQ_BINS]; /*!< energy exchanged with neighbours and not yet applied (each pair books the same amount for both cells) */
     MyDouble dRad_E_gamma_Exch_Open[N_RT_FREQ_BINS]; /*!< the part of dRad_E_gamma_Exch left for this sync's opening half-kick */
 #endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    MyDouble dRad_E_gamma_Edge[2][N_RT_FREQ_BINS]; /*!< energy through the box faces, booked and not yet applied: [0] leaving (<=0), [1] entering (>=0) */
+    MyDouble dRad_E_gamma_Edge_Open[2][N_RT_FREQ_BINS]; /*!< the part of dRad_E_gamma_Edge left for this sync's opening half-kick */
+#else
+    MyFloat Dt_Rad_E_gamma_Edge[2][N_RT_FREQ_BINS]; /*!< part of Dt_Rad_E_gamma through the box faces: [0] leaving (<=0), [1] entering (>=0) */
+#endif
+#endif
 #else
 #define Rad_E_gamma_Pred Rad_E_gamma        /*! define a useful shortcut for use throughout code so we don't have to worry about Pred-vs-true difference */
 #endif

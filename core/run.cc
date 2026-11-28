@@ -141,6 +141,9 @@ void run(void)
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
         rt_diag_ir_double_count_report();
 #endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+        rt_open_boundary_report();
+#endif
 
         write_cpu_log();		/* output some CPU usage log-info (accounts for everything needed up to the current sync-point) */
 
