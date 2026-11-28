@@ -11,6 +11,18 @@
 #include "../core/proto.h"
 #include "../declarations/gpu_rng.h"
 
+#ifdef DOMAIN_CHECKSUM
+/* Opt-in reproducibility check: after each decomposition rank 0 prints an order-independent hash of every particle's
+   decomposition cost and of the rank it ended on ("Domain checksum:"). Two runs of one binary at the same ranks and
+   threads must print the same lines. */
+static unsigned long long domain_checksum_cost = 0;
+static inline unsigned long long domain_checksum_mix(unsigned long long a, unsigned long long b)
+{
+    unsigned long long z = a * 0x9E3779B97F4A7C15ULL + b + 0x632BE59BD9B4E019ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL; return z ^ (z >> 31);
+}
+#endif
+
 
 /*! \file domain.c
  *  \brief code for domain decomposition
@@ -775,6 +787,11 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
   PRINT_STATUS(" ..freed %g MByte in top-level domain structure", (MaxTopNodes - NTopnodes) * sizeof(struct topnode_data) / (1024.0 * 1024.0));
   DomainTask = (int *) (TopNodes + NTopnodes);
   force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPart);
+#ifdef DOMAIN_CHECKSUM
+  {unsigned long long h = 0, hg = 0; for(i = 0; i < NumPart; i++) {h += domain_checksum_mix((unsigned long long)P[i].ID, (unsigned long long)ThisTask);}
+   MPI_Allreduce(&h, &hg, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+   if(ThisTask == 0) {printf("Domain checksum: step=%lld cost=%016llx owner=%016llx\n", (long long)All.NumCurrentTiStep, domain_checksum_cost, hg);}}
+#endif
   reconstruct_timebins();
 }
 
@@ -1341,6 +1358,10 @@ int domain_decompose(void)
 
     MPI_Allreduce(&gravcost, &totgravcost, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     MPI_Allreduce(&gascost, &totgascost, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+#ifdef DOMAIN_CHECKSUM
+    {unsigned long long h = 0; for(i = 0; i < NumPart; i++) {unsigned int b; memcpy(&b, &particle_total_cost[i], 4); h += domain_checksum_mix((unsigned long long)P[i].ID, b);}
+     MPI_Allreduce(&h, &domain_checksum_cost, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);}
+#endif
 
 #ifdef DEVELOPER_MODE
     { /* What this decomposition balances on. Plain printf: PRINT_STATUS is silent on sub-steps,
