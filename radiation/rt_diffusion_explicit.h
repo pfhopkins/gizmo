@@ -338,9 +338,11 @@
 #endif
 #endif
 
+//#ifndef RT_ENHANCED_NUMERICAL_DIFFUSION
+                if(sign_c0 < 0) {thold_hll *= 1.e-2;} // if opposing signs, restrict this term //
+//#endif
                 /* with opposite signs the transfer runs up the gradient, out of the cell with the lower energy density, which the bound
-                   above (set by the larger energy of the two) does not protect: limit it to a quarter of the donor's energy, as the
-                   bound above does for a transfer down the gradient. A bound on the energy per step, not on the rate */
+                   above (set by the larger energy of the two) does not protect: also limit it to a quarter of the donor's energy */
                 if(sign_c0 < 0) {double e_donor = (cmag > 0) ? CellP[j].Rad_E_gamma_Pred[k_freq] : local.Rad_E_gamma[k_freq]; thold_hll = DMIN(thold_hll, 0.25*DMAX(e_donor, 0.));}
                 if(fabs(cmag)>thold_hll) {cmag *= thold_hll/fabs(cmag);}
                 cmag /= dt_hydrostep;
