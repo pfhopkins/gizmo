@@ -340,7 +340,7 @@
     {
         double wt_exch = 0;
         if(dt_hydrostep_i < dt_hydrostep_j) {wt_exch = 1;} else {if(dt_hydrostep_i == dt_hydrostep_j) {wt_exch = j_is_active_for_fluxes ? 1 : 0.5;}}
-        double open_j = TimeBinActive[P[j].TimeBin] ? 0.5 : 0, booked_j[N_RT_FREQ_BINS+1] = {0};
+        double booked_j[N_RT_FREQ_BINS+1] = {0};
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
             out.Dt_Rad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];

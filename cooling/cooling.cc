@@ -391,7 +391,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                     de_rad = DMAX(DMIN(de_rad, de_rad_max), de_rad_min); // limit de_rad appropriately
                 } else {de_rad = 0;}
             }
+#if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
             double de_rad_returned = de_rad; /* the gas's own emission, as limited */
+#endif
 #ifdef RT_INFRARED
             if(k==RT_FREQ_BIN_INFRARED) {de_rad += de_rad_IR_exchange;}
 #endif

@@ -626,16 +626,24 @@ static inline void out2particle_hydra(struct OUTPUT_STRUCT_NAME *out, int i, int
     for(k=0;k<N_RT_FREQ_BINS;k++)
     {
         CellP[i].Dt_Rad_E_gamma_Exch[k] += out->Dt_Rad_E_gamma_Exch[k];
+#ifdef _OPENMP
         #pragma omp atomic /* neighbours book exchanges concurrently (rt_diffusion_explicit.h) */
+#endif
         CellP[i].dRad_E_gamma_Exch[k] += out->dRad_E_gamma_Exch[k];
+#ifdef _OPENMP
         #pragma omp atomic
+#endif
         CellP[i].dRad_E_gamma_Exch_Open[k] += out->dRad_E_gamma_Exch_Open[k];
     }
 #if defined(RT_INFRARED)
     CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch += out->Dt_Rad_E_gamma_T_weighted_IR_Exch;
+#ifdef _OPENMP
     #pragma omp atomic
+#endif
     CellP[i].dRad_E_gamma_T_weighted_IR_Exch += out->dRad_E_gamma_T_weighted_IR_Exch;
+#ifdef _OPENMP
     #pragma omp atomic
+#endif
     CellP[i].dRad_E_gamma_T_weighted_IR_Exch_Open += out->dRad_E_gamma_T_weighted_IR_Exch_Open;
 #endif
 #endif
