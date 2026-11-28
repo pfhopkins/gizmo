@@ -776,7 +776,7 @@ void gravity_tree(void)
         {
             double L_emit_uv = 0, A_abs_uv = 0;
             for(i = 0; i < NumPart; i++) {
-#ifdef EXPERIMENTAL_RADIATION_DISJOINT_BANDS
+#ifdef GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT
                 if(P[i].Type == 4 && P[i].Mass > 0) {L_emit_uv += P[i].UV_luminosity;} /* LW is inside UV */
 #else
                 if(P[i].Type == 4 && P[i].Mass > 0) {L_emit_uv += P[i].UV_luminosity + P[i].LW_luminosity;}
@@ -787,7 +787,7 @@ void gravity_tree(void)
                 /* implied absorbed luminosity of this cell, code units:
                  * L_abs = F_tot(code L/len^2) * sigma_eff(code len^2), with
                  * sigma_eff = sigma_cgs*DGR * N_H(cell) / UNIT_LENGTH^2 */
-#ifdef EXPERIMENTAL_RADIATION_DISJOINT_BANDS
+#ifdef GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT
                 double F_tot = 0; int pfx2; for(pfx2 = 0; pfx2 < NPIX; pfx2++) {F_tot += CellP[i].UV_flux[pfx2] * (tr_sig_fuv / tr_sig_lw);} /* LW is inside UV */
 #else
                 double F_tot = 0; int pfx2; for(pfx2 = 0; pfx2 < NPIX; pfx2++) {F_tot += CellP[i].UV_flux[pfx2] * (tr_sig_fuv / tr_sig_lw) + CellP[i].LW_flux[pfx2];} /* UV absorbs with its sweep sigma */
