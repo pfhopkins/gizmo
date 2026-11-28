@@ -50,6 +50,7 @@ GALSF_RESOLVEDISM_G0_VARIABLE            % variable ISRF from stellar FUV  [req 
 #GALSF_RESOLVEDISM_G0_FROM_PE_PLUS_NUV_6_8EV_SHARE  % tree bands PE/LW/NUV/OPT + per-source 6-8 eV share of NUV; G0 = PE + share (GPU-port band set)  [tree path only]
 #GALSF_RESOLVEDISM_OPT_VARIABLE          % optical/NIR band field  [auto by RADPRESSURE or the upstream flag RT_OPTICAL_NIR]
 GALSF_RESOLVEDISM_RADPRESSURE            % radiation pressure (direct + IR boost)  [auto NUV/OPT_VARIABLE] [excl RADTRANSFER]
+GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT  % radp and photon caps on disjoint bands (LW inside UV not counted again, NUV pixel flux 3.4-6 eV); removes the 6-8 eV cell field: older restart files stop with a layout message (STL-401) [was EXPERIMENTAL_RADIATION_DISJOINT_BANDS]
 #GALSF_RESOLVEDISM_RADPRESSURE_TREERAD   % per-cell direct radp from tree per-pixel fluxes  [auto by G0_VARIABLE without RADTRANSFER]
 #GHOSDT_G0_CR                            % GHOSDT defaults: uniform G0 (and CR rate with CR_SCALE_WITH_G0) scaled with the 30 Myr SFR; G0_VARIABLE/M1/CR fluid override it
 RT_USE_TREECOL_FOR_NH=12                 % tree columns, 12*NSIDE^2 HEALPix bins: gas + dust-weighted (G0_VARIABLE), H2 + CO (SGCHEM), cut at ShieldingLength
@@ -175,7 +176,6 @@ OUTPUT_INDIVIDUAL_COOLRATES              % output per-process cooling rates
 ########## Experimental (default OFF; unvalidated development, see the merge commits) ##########
 #EXPERIMENTAL_SNAPSHOT_RESTART_TEMP_FROM_CHEMISTRY  % RestartFlag 2: set CellP.Temp from chemistry after density()
 #EXPERIMENTAL_G0_STELLAR_LUM_CODE_UNITS  % PHYSICS: tree node stellar_lum[] in code units (pixel fluxes convert back to erg/s)
-#EXPERIMENTAL_RADIATION_DISJOINT_BANDS  % PHYSICS: radp/caps on disjoint bands (drop LW inside UV, NUV pixel flux 3.4-6 eV)
 #GALSF_RESOLVEDISM_HYBRID_DEFAULTS=(1000)  % EXPERIMENTAL prototype: Stella x FIRE-3 coupled mode, FIRE SSPs from cells above M_SSP [Msun], Stella stars below (docs/stella_hybrid/DESIGN.md)
 #GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL  % EXPERIMENTAL: per-star owner tag StarModel, each model's physics acts on its own stars  [auto by HYBRID_DEFAULTS]
 #GALSF_RESOLVEDISM_HYBRID_STELLA_SFR_CRITERION=(64)  % EXPERIMENTAL: SF criteria bits of Stella-channel cells (2 and/or 64)  [req PER_PARTICLE_STAR_MODEL]
