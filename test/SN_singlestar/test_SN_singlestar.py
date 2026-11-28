@@ -359,3 +359,21 @@ def test_merged_away_sn_star_spawns_nothing(unspawned_mass):
           f"spawn events logged: {log.count('Sink-Spawn Event')}")
     assert abs(dm) < 1e-4, f"total mass changed by {dm:+.6f} Msun"
     assert "Sink-Spawn Event" not in log, "the absorbed star spawned cells after it was merged away"
+
+
+def test_SN_singlestar_spawned_eos_cache():
+    """Ejecta cells are clones of a gas cell given their own energy and density. When timesteps are set, every active
+    cell's cached pressure must match a fresh equation-of-state call (EOS_CACHE_AUDIT counts those that do not): a clone
+    that kept its template's pressure would take its first timestep from the template's sound speed."""
+    import os
+    if os.environ.get("GIZMO_TEST_SKIP_BUILD_RUN"):
+        pytest.skip("reads the audit summary of a run it makes itself")
+    generate_ics()
+    build_and_run_test(TEST_NAME, default_mpi_ranks(), default_omp_threads(), ("EOS_CACHE_AUDIT",),
+                       param_overrides={"TimeMax": 0.003, "TimeBetSnapshot": 0.0015})
+    with open(f"test/{TEST_NAME}/test_{TEST_NAME}.out") as f:
+        lines = [l for l in f if l.startswith("EOS_CACHE_AUDIT")]
+    assert lines, "no EOS_CACHE_AUDIT summary: the binary was not built with the audit"
+    counts = dict(kv.split("=") for kv in lines[-1].split()[1:])
+    assert int(counts["checked"]) > 0, "the audit checked no cells"
+    assert int(counts["stale"]) == 0, f"active cells with a stale equation-of-state cache when their timestep was set: {lines[-1].strip()}"
