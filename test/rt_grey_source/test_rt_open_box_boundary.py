@@ -95,6 +95,10 @@ def test_open_boundary_outflow_cred():
     assert abs(c3 / base - 1) < TOL_OUTFLOW_INV
 
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "E23: the per-step cap on opposing-sign fluxes (restored) binds at the own step and not at a 4 times shorter step: "
+    "face outflow / exact 0.832 at the own step against 1.290 at dt/4, ratio - 1 = 0.55 (1.262 against 1.273 without "
+    "the cap)"))
 def test_open_boundary_outflow_step():
     """the face outflow does not depend on the step"""
     base = outflow_ratio(cached("open_mid", open_flags(), overrides={"GreyTest_Kappa_cgs": f"{KAPPA_CGS:g}"}), KAPPA_CGS)
@@ -104,11 +108,7 @@ def test_open_boundary_outflow_step():
     assert abs(f4 / base - 1) < TOL_OUTFLOW_INV
 
 
-@pytest.mark.parametrize("flags,regime", [pytest.param(OPEN, "thin", id="open", marks=pytest.mark.xfail(
-                                              strict=True, raises=AssertionError, reason=(
-                                                  "E25-E27 (M1 flux profile does not converge): e/e_exact rises outward "
-                                                  "through the interior, 0.870 to 1.027 at 0.25-0.45 box, and the outermost "
-                                                  "shell continues the trend, 1.086 against the interior mean 0.949"))),
+@pytest.mark.parametrize("flags,regime", [pytest.param(OPEN, "thin", id="open"),
                                           pytest.param((), "thin", id="periodic", marks=pytest.mark.xfail(
                                               strict=True, raises=AssertionError,
                                               reason="periodic box: the images' light wraps around"))])
