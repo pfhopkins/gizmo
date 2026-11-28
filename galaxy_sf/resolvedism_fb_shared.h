@@ -80,6 +80,53 @@ static inline double get_star_table_age(double star_age_yr, double logM, double 
 #endif
 }
 
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+#if !defined(GALSF_RESOLVEDISM_STELLAR_TABLES) || !defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL)
+#error "GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION needs GALSF_RESOLVEDISM_STELLAR_TABLES and GALSF_RESOLVEDISM_METALS_INDIVIDUAL"
+#endif
+#ifdef GALSF_RESOLVEDISM_SN_SPAWN
+#error "GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION does not reach the SN_SPAWN payload (SpawnEjZ): not combinable yet"
+#endif
+extern double CumulEjectaBirthClip; /* ejecta mass clipped from slots below zero by the birth-composition swap [Msun] */
+/* net-yield form (STL-403): the table's unprocessed share carries the star's birth composition instead of the table's X_init,
+ * m_k += M_ej (X_star,k - X_init,k(Z)); slots below zero are set to zero and the sum restored by one common factor.
+ * Returns the clipped mass (same units as m_k). */
+static inline double resolvedism_ejecta_birth_composition(int i, double logZ, double *m_k)
+{
+    double Mej = 0, sum = 0, clip = 0; int k;
+    for(k = 0; k < STBL_NELEM; k++) {Mej += m_k[k];}
+    if(!(Mej > 0)) {return 0;}
+    for(k = 0; k < STBL_NELEM; k++) {
+        m_k[k] += Mej * (P[i].Metallicity[MET_OF(k)] - stellar_X_init(logZ, k));
+        if(m_k[k] < 0) {clip -= m_k[k]; m_k[k] = 0;}
+        sum += m_k[k];
+    }
+    if(sum > 0) {double f = Mej / sum; for(k = 0; k < STBL_NELEM; k++) {m_k[k] *= f;}}
+    return clip;
+}
+#endif
+
+#if defined(GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE) && !defined(COSMIC_RAY_FLUID)
+#error "GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE needs COSMIC_RAY_FLUID"
+#endif
+#ifdef COSMIC_RAY_FLUID
+#ifdef GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE
+#if (N_CR_PARTICLE_BINS > 1)
+#error "GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE divides out the injection's reduced-speed factor of a single CR bin"
+#endif
+#endif
+/* CR energy dEcr into cell j at a Stella deposit; with GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE the cell receives all of it (STL-356):
+ * inject_cosmic_rays scales an injection by the reduced-speed factor, which is divided out here (transport and losses keep it) */
+static inline void resolvedism_inject_cr(double dEcr, double v_inj, int j, double *dir)
+{
+#ifdef GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE
+    double r = evaluate_cr_transport_reductionfactor(j, 0, 0, CellP);
+    if(r > 0 && r < 1) {dEcr /= r;}
+#endif
+    inject_cosmic_rays(dEcr, v_inj, 0, j, dir, CellP, -1);
+}
+#endif
+
 /* =========================================================================== */
 /*  Coupled mode: Stella yields collapsed onto the FIRE metal slots            */
 /* =========================================================================== */
