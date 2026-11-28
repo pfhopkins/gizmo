@@ -2628,12 +2628,22 @@ int force_treeevaluate(int target, int mode, int *exportflag, int *exportnodecou
             } // closes (if((r2 > 0) && (mass > 0))) check
             
             
-            /* advance for used nodes: note this used to be above, now handled down here so we can use the 'no/nop' structures above */
+            /* advance for used nodes: note this used to be above, now handled down here so we can use the 'no/nop' structures above.
+               The cost counters are shared by all threads' walks: atomic, or concurrent increments are lost and the
+               next domain decomposition depends on thread timing. */
             if(no < maxPart) {
-                if(TakeLevel >= 0) {P[no].GravCost[TakeLevel] += 1.0;} /* node was used */
+                if(TakeLevel >= 0) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                    P[no].GravCost[TakeLevel] += 1.0f;} /* node was used */
                 no = Nextnode[no];
             } else {
-                if(TakeLevel >= 0) {nop->GravCost += 1.0;}
+                if(TakeLevel >= 0) {
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+                    nop->GravCost += 1.0;}
                 no = nop->u.d.sibling;
             }
             
