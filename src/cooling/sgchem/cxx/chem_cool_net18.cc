@@ -8,6 +8,7 @@
 #if CHEMISTRYNETWORK == 18 /* only the compiled network */
 #include "chem_net18.h"
 #include "chem_net18_tables.h"
+#include "chem_calc_photo_functions.h"   /* cxx_calc_H2_shielding_factor (inline, defined there) */
 #include <cvode/cvode.h>
 #include <nvector/nvector_serial.h>
 #include <sunmatrix/sunmatrix_dense.h>
