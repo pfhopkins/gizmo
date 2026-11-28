@@ -133,7 +133,7 @@ def check(outdir, n, snap, jsonfile, prevn=None, standalone=None):
         myoung_host = {}
         for c in range(nc):
             ii = idx[off[c]:off[c] + ln[c]]; m = sm[ii]; M = m.sum()
-            dx = sx[ii] - cpos[c]; dx = (dx + 0.5 * sbox) % sbox - 0.5 * sbox; x = a_now * dx; v = sv[ii] * np.sqrt(a_now) + Hz * x
+            dx = sx[ii] - cpos[c]; dx = ((dx + 0.5 * sbox) % sbox - 0.5 * sbox) if sbox > 0 else dx; x = a_now * dx; v = sv[ii] * np.sqrt(a_now) + Hz * x
             xc = (m[:, None] * x).sum(0) / M; vc = (m[:, None] * v).sum(0) / M
             scale_x = float(np.sqrt((x ** 2).sum(1)).max()) + 1e-300; var = float((m[:, None] * (v - vc) ** 2).sum()); s1 = np.sqrt(var / (3 * M))
             upd("cm", (C["ClusterCM"][c] - cpos[c] + 0.5 * sbox) % sbox - 0.5 * sbox, xc / a_now, scale_x / a_now); upd("vcm", C["ClusterVelCM"][c], vc, s1)
