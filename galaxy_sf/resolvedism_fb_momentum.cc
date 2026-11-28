@@ -17,7 +17,7 @@
 
 /* Resolved-ISM momentum feedback injection: winds, AGB, and radiation pressure.
  * Injects momentum kicks + ejecta mass + metal yields + dust (AGB only).
- * Uses ngb_treefind_pairs_threads (mutual visibility for momentum conservation).
+ * Uses ngb_treefind_pairs_threads, but deposits only into cells with r < h_star (a gather in the star's kernel; STL-406).
  *
  * Called from resolvedism_inject_fb_energy() BEFORE the thermal pass.
  * Pass 0: wind + AGB ejecta (mass + metals + momentum)
@@ -259,8 +259,8 @@ void particle2in_resolvedismFB_momentum(struct INPUT_STRUCT_NAME *in, int i, int
     if(STELLA_FB_EVENT(P[i]) == 3) {
         /* Mass-conservation principle: gas-injected = star-removed = P[i].WindMassAccum,
          * which was set in the accumulator (fb.cc) to (cum_table - cum_injected_so_far).
-         * Star Mass is reduced by exactly WindMassAccum in the cleanup loop, so we
-         * use the same value here. Per-element composition comes from table delta,
+         * The star loses what the walk deposits (M_coupled in out2particle), which sums
+         * to WindMassAccum with the weighting pass's sum wk = 1. Per-element composition comes from table delta,
          * rescaled so Σ ElemYields == WindMassAccum exactly. */
         double dM_wind_solar = P[i].WindMassAccum;
         double dp_cgs = P[i].WindMomentumAccum * SOLAR_MASS_CGS * 1.0e5;
@@ -285,13 +285,22 @@ void particle2in_resolvedismFB_momentum(struct INPUT_STRUCT_NAME *in, int i, int
             for(int k = 0; k < STBL_NELEM; k++) {delta_solar[k] = stellar_surface_abundance(logM, logZ, log_age_now, k); delta_sum += delta_solar[k];}
         }
         double scale = (delta_sum > 0 && dM_wind_solar > 0) ? dM_wind_solar / delta_sum : 0;
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+        double m_wind[STBL_NELEM];
+        for(int k = 0; k < STBL_NELEM; k++) {m_wind[k] = delta_solar[k] * scale;}
+        resolvedism_ejecta_birth_composition(i, logZ, m_wind); /* sum kept; the clip is booked once per event in resolvedism_fb.cc */
+#endif
 
         double metal_mass_solar = 0, sum_m_k = 0;
 #ifdef STELLA_FIRE_YIELD_SLOTS
         double y_fire[STBL_NELEM];
 #endif
         for(int k = 0; k < STBL_NELEM; k++) {
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+            double m_k = m_wind[k];
+#else
             double m_k = delta_solar[k] * scale;
+#endif
 #ifdef GALSF_RESOLVEDISM_METALS_INDIVIDUAL
             in->ElemYields[k] = m_k / UNIT_MASS_IN_SOLAR;
 #endif
@@ -377,6 +386,9 @@ void particle2in_resolvedismFB_momentum(struct INPUT_STRUCT_NAME *in, int i, int
     double m_k_ej[STBL_NELEM]; /* AGB element ejecta of this star (stellar_death_ejecta) */
     double rem_mass = stellar_death_ejecta(logM, logZ, M_particle_solar, m_k_ej);
     double Mej_solar = 0; for(k = 0; k < STBL_NELEM; k++) {Mej_solar += m_k_ej[k];} /* = M_particle - rem */
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+    resolvedism_ejecta_birth_composition(i, logZ, m_k_ej); /* sum kept; the clip is booked once per event in resolvedism_fb.cc */
+#endif
     in->Mej = Mej_solar / UNIT_MASS_IN_SOLAR;
 
     /* AGB momentum: planetary nebula ejection at 30 km/s */
@@ -712,10 +724,14 @@ int resolvedismFB_momentum_evaluate(int target, int mode, int *exportflag, int *
                         Z_now = P[j].Metallicity[0];
                         #pragma omp atomic read
                         Y_now = P[j].Metallicity[MET_OF(ELEM_He)];
-                        double X_H_new = 1.0 - Z_now - Y_now;
+                        double X_H_new = 1.0 - Z_now - Y_now, X_H_blend, M_book = Mass_j + dM;
+                        #pragma omp atomic read
+                        X_H_blend = P[j].Metallicity[MET_OF(ELEM_H)];
                         if(X_H_new >= 0) {
                             #pragma omp atomic write
                             P[j].Metallicity[MET_OF(ELEM_H)] = (MyFloat)X_H_new;
+                            #pragma omp atomic
+                            CumulElemToGas[MET_OF(ELEM_H)] += (X_H_new - X_H_blend) * M_book; /* the closure's change of H, booked (STL-393) */
                         } else {
                             /* metal-dominated pathological case (massive ejecta >> cell
                              * mass): the old X_H=0 clamp left ΣX = He+Σmetals > 1 (the
@@ -735,13 +751,24 @@ int resolvedismFB_momentum_evaluate(int target, int mode, int *exportflag, int *
                                 double inv = 1.0 / snorm;
                                 for(mm = 1; mm < NUM_METAL_SPECIES; mm++) {
                                     if(mm == mH) continue;
+                                    double xb;
+                                    #pragma omp atomic read
+                                    xb = P[j].Metallicity[mm];
                                     #pragma omp atomic
                                     P[j].Metallicity[mm] *= inv;
+                                    #pragma omp atomic
+                                    CumulElemToGas[mm] += xb * (inv - 1) * M_book; /* the renormalisation, booked (STL-393) */
                                 }
                                 #pragma omp atomic
                                 P[j].Metallicity[0] *= inv;
+                                #pragma omp atomic
+                                CumulElemToGas[0] += Z_now * (inv - 1) * M_book;
+                                #pragma omp critical (metal_ledger_sum)
+                                CumulMetalYieldToGas += Z_now * (inv - 1) * M_book;
                                 #pragma omp atomic write
                                 P[j].Metallicity[mH] = 0;
+                                #pragma omp atomic
+                                CumulElemToGas[mH] -= X_H_blend * M_book;
                             }
                         }
                     }
@@ -945,7 +972,7 @@ int resolvedismFB_momentum_evaluate(int target, int mode, int *exportflag, int *
                 }
 #endif /* GALSF_RESOLVEDISM_WINDS_THERMAL_ONLY (kick block ends here) */
 #ifdef COSMIC_RAY_FLUID
-                if(loop_iteration == 0 && local.WindCREnergy > 0) {inject_cosmic_rays(wk * local.WindCREnergy, local.WindMomentum / local.Mej, 0, j, rhat, CellP, -1);}
+                if(loop_iteration == 0 && local.WindCREnergy > 0) {resolvedism_inject_cr(wk * local.WindCREnergy, local.WindMomentum / local.Mej, j, rhat);}
 #endif
 
                 } /* critical (fb_mom_receiver) */

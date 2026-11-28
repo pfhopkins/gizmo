@@ -99,6 +99,9 @@ double CumulFeedbackEnergy = 0;  /* cumulative feedback energy injected, all cha
 double CumulFeedbackCoupled = 0; /* cumulative measured coupled energy, channels 0-5 [erg] */
 #ifdef COSMIC_RAY_FLUID
 double CumulCRInjectedErg = 0;   /* CR energy measured at the feedback deposit [erg] */
+#ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
+static double FBTestCRAsked = 0; /* test: CR energy the events of this call ask for [erg] */
+#endif
 #endif
 double CumulSFEnergyRemoved = 0; /* gas thermal+kinetic energy removed by star formation [erg] */
 double CumulFeedbackMass = 0;    /* cumulative mass returned to gas by feedback [Msun] */
@@ -108,6 +111,28 @@ long double CumulMetalYieldToGas = 0, CumulMetalEjectedFromStars = 0; /* metal l
 double CumulElemToGas[NUM_METAL_SPECIES], CumulElemFromStars[NUM_METAL_SPECIES]; /* element ledger on this rank, per Metallicity slot [code mass] */
 #endif
 long double CumulOriginToGas[4], CumulOriginFromGas[4]; /* metal-origin ledger on this rank, per channel: labelled metal mass booked into the gas, and taken out of it (stars, outflow) [code mass] */
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+double CumulEjectaBirthClip = 0; /* ejecta mass clipped by the birth-composition swap on this rank [Msun] */
+static void resolvedism_book_birth_clip(int i, int channel, double clip)
+{
+    if(!(clip > 0)) {return;}
+    CumulEjectaBirthClip += clip;
+    printf("RESOLVEDISM EJECTA BIRTH CLIP: Task=%d ID=%llu channel=%d clipped=%.10e Msun cumul=%.10e Msun\n", ThisTask, (unsigned long long)P[i].ID, channel, clip, CumulEjectaBirthClip);
+}
+#ifdef GALSF_RESOLVEDISM_WINDS
+/* the wind deposit's element masses as the momentum walk computes them (table interval since last_wind_log_age, rescaled to dM),
+ * then the birth-composition swap; returns its clip [Msun] */
+static double resolvedism_wind_birth_clip(int i, double logM, double logZ, double dM)
+{
+    double log_now = log10(DMAX(get_star_table_age(resolvedism_star_age_yr(i), logM, logZ), 100.0)), d[STBL_NELEM], s = 0;
+    for(int k = 0; k < STBL_NELEM; k++) {d[k] = stellar_elem_ej_wind_cumulative(logM, logZ, log_now, k) - stellar_elem_ej_wind_cumulative(logM, logZ, P[i].last_wind_log_age, k); s += d[k];}
+    if(s <= 0 && dM > 0) {s = 0; for(int k = 0; k < STBL_NELEM; k++) {d[k] = stellar_surface_abundance(logM, logZ, log_now, k); s += d[k];}}
+    double f = (s > 0 && dM > 0) ? dM / s : 0;
+    for(int k = 0; k < STBL_NELEM; k++) {d[k] *= f;}
+    return resolvedism_ejecta_birth_composition(i, logZ, d);
+}
+#endif
+#endif
 int CumulSNe = 0, CumulAGB = 0, CumulIa = 0; /* cumulative event counts */
 double CumulStarMassFormed = 0;  /* cumulative stellar mass formed [Msun] — set in IMF sampling */
 double RadPressure_dp_thisStep = 0; /* total radpressure momentum this step [g*cm/s] */
@@ -356,6 +381,9 @@ void resolvedism_determine_SNe(void)
          * read of P[i].Mass would give Mej~0.  This snapshot preserves the
          * correct value for the FeedbackBudget log. */
         P[i].M_at_SN_trigger = (MyFloat)(P[i].Mass * UNIT_MASS_IN_SOLAR);
+#ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
+        printf("STARDEATH ID=%llu M_birth=%.17g M_pre=%.17g t=%.17g\n", (unsigned long long)P[i].ID, resolvedism_birth_mass_solar(i), P[i].Mass * UNIT_MASS_IN_SOLAR, All.Time); fflush(stdout);
+#endif
         /* NOTE: do NOT zero MstarSampleIMF here — particle2in needs it */
         STELLA_CHECK("sn_log_buffer", n_logged < DMAX(n_death_count,1), "ID=%llu n_logged=%d allocated=%d", (unsigned long long)P[i].ID, n_logged, (int)DMAX(n_death_count,1));
         STELLA_CHECK_RAN("sn_log_buffer", 1);
@@ -742,6 +770,7 @@ static void resolvedism_zero_disrupted_star(int i, double M_pre_solar, const cha
 {
     double resid = P[i].Mass * UNIT_MASS_IN_SOLAR;
     if(fabs(resid) > 1.0e-10 * M_pre_solar) {printf("RESOLVEDISM FB WARNING: %s ID=%llu kept %g of %g Msun after full disruption\n", what, (unsigned long long)P[i].ID, resid, M_pre_solar); fflush(stdout);}
+    mbary_book_removed(i); /* the residue leaves the box: booked in the mass and element traces (STL-407) */
     P[i].Mass = 0; TreeMomentsStaleFlag = 1;
 }
 
@@ -931,6 +960,9 @@ void resolvedism_inject_fb_energy(void)
     double E_mech0 = resolvedism_mech_energy_local(), E_mech1 = E_mech0, E_mech2, E_mech3;
 #ifdef COSMIC_RAY_FLUID
     double E_cr0 = resolvedism_cr_energy_local(), E_cr3 = E_cr0; /* CR injection by winds and SNe */
+#ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
+    FBTestCRAsked = 0;
+#endif
 #endif
 
     /* ---- Pass 0: wind + AGB (momentum + mass + metals).  Fires first so final
@@ -1150,8 +1182,14 @@ void resolvedism_inject_fb_energy(void)
             if(dM_wind > 0) {E_injected[2] += 0.5 * dp_wind * dp_wind / (dM_wind * SOLAR_MASS_CGS);}
 #ifdef COSMIC_RAY_FLUID
             if(dM_wind > 0 && P[i].WindMomentumAccum > 1000. * dM_wind) {dp_injected[2] -= dp_wind * (1. - sqrt(1. - All.CosmicRay_SNeFraction));} /* fast wind: f_CR of the KE went to CRs */
+#ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
+            if(dM_wind > 0 && P[i].WindMomentumAccum > 1000. * dM_wind) {FBTestCRAsked += All.CosmicRay_SNeFraction * 0.5 * dp_wind * dp_wind / (dM_wind * SOLAR_MASS_CGS);}
+#endif
 #endif
             Z_injected[2] += P[i].FB_DepositedZ * UNIT_MASS_IN_SOLAR; /* wind metals the walk delivered */
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+            {double Ms_, lM_, lZ_; if(dM_wind > 0 && get_star_info(i, &Ms_, &lM_, &lZ_)) {resolvedism_book_birth_clip(i, 2, resolvedism_wind_birth_clip(i, lM_, lZ_, dM_wind));}}
+#endif
 
             /* Log wind event */
             if(n_wind_logged < n_wind_alloc) {
@@ -1181,6 +1219,9 @@ void resolvedism_inject_fb_energy(void)
                 double logM_log  = log10(DMAX(Mstar_log, 0.08));
                 double logZ_log  = log10(DMAX(P[i].BirthMetallicity, 1e-10));
                 double table_age_now = get_star_table_age(age_yr_now, logM_log, logZ_log);
+#ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
+                printf("WINDAGES ID=%llu t=%.17g log_age_prev=%.17g log_age_now=%.17g dM=%.17g\n", (unsigned long long)P[i].ID, All.Time, (double)P[i].last_wind_log_age, log10(DMAX(table_age_now, 100.0)), dM_wind); fflush(stdout);
+#endif
                 P[i].last_wind_log_age = log10(DMAX(table_age_now, 100.0));
             }
             STELLA_FB_EVENT(P[i]) = -1;
@@ -1241,6 +1282,9 @@ void resolvedism_inject_fb_energy(void)
             int rem_type = stellar_remnant_type(logM, logZ);
             double m_led[STBL_NELEM]; /* the deposit's element ejecta (stellar_death_ejecta of the pre-walk mass) */
             double rem_mass = stellar_death_ejecta(logM, logZ, M_star_old, m_led);
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+            resolvedism_book_birth_clip(i, channel, resolvedism_ejecta_birth_composition(i, logZ, m_led)); /* as the deposit */
+#endif
             double Mej_solar = 0, Z_ej = 0;
             for(int kk = 0; kk < STBL_NELEM; kk++) {Mej_solar += m_led[kk];}
             for(int kk = ELEM_C; kk < STBL_NELEM; kk++) {Z_ej += m_led[kk];}
@@ -1260,6 +1304,9 @@ void resolvedism_inject_fb_energy(void)
             Z_injected[channel] += P[i].FB_DepositedZ * UNIT_MASS_IN_SOLAR; /* metals the walk delivered */
             if(channel == 0) { /* SN: resolvedism_sn_energy_erg (1e51; PISN 1e52 and ECSN 5e50 with RESOLVED_ISM_VARIABLE_SN_ENERGY), 0 for FSN/DBH */
                 E_injected[channel] += Esne_erg;
+#if defined(COSMIC_RAY_FLUID) && defined(GALSF_RESOLVEDISM_ISOLATED_FB_TEST)
+                FBTestCRAsked += All.CosmicRay_SNeFraction * Esne_erg;
+#endif
             }
             if(channel == 1 && Mej_solar > 0) { /* AGB: delivered momentum and its kinetic energy 1/2 p^2 / M_ej (kick + inelastic heat), as winds */
                 double p_agb = P[i].FB_DepositedP * UNIT_MASS_IN_CGS * All.UnitVelocity_in_cm_per_s; /* g cm/s */
@@ -1526,7 +1573,12 @@ void resolvedism_inject_fb_energy(void)
     MPI_Reduce(Z_injected, glob_Z, NFBCH, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce(E_coupled, glob_Ec, NFBCH, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
 #ifdef COSMIC_RAY_FLUID
-    {double dcr = E_cr3 - E_cr0, dcr_glob = 0; MPI_Reduce(&dcr, &dcr_glob, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD); if(ThisTask == 0) {CumulCRInjectedErg += dcr_glob;}}
+    {double dcr = E_cr3 - E_cr0, dcr_glob = 0; MPI_Reduce(&dcr, &dcr_glob, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD); if(ThisTask == 0) {CumulCRInjectedErg += dcr_glob;}
+#ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
+     double ask_glob = 0; MPI_Reduce(&FBTestCRAsked, &ask_glob, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+     if(ThisTask == 0 && (ask_glob > 0 || dcr_glob != 0)) {printf("CRSTEP t=%.17e asked=%.17e got=%.17e\n", All.Time, ask_glob, dcr_glob); fflush(stdout);} /* test: CR share asked by this call's events vs arrived */
+#endif
+    }
 #endif
 
     if(ThisTask == 0) {

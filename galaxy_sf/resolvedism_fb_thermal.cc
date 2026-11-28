@@ -175,6 +175,9 @@ void particle2in_resolvedismFB_thermal(struct INPUT_STRUCT_NAME *in, int i, int 
     double m_k_table[STBL_NELEM]; /* element ejecta of this star at death (stellar_death_ejecta; lifetime winds included without WINDS) */
     double rem_mass = stellar_death_ejecta(logM, logZ, M_pre_solar, m_k_table);
     double Mej_actual = 0; for(k = 0; k < STBL_NELEM; k++) {Mej_actual += m_k_table[k];} /* = M_pre - rem */
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+    resolvedism_ejecta_birth_composition(i, logZ, m_k_table); /* sum kept; the clip is booked once per event in resolvedism_fb.cc */
+#endif
 
     double metal_mass_solar = 0;
 #ifdef STELLA_FIRE_YIELD_SLOTS
@@ -452,13 +455,13 @@ int resolvedismFB_thermal_evaluate(int target, int mode, int *exportflag, int *e
 #ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
                     { static int crdbg=0; if(crdbg<40 && dEcr>0) { crdbg++;
                         double ecr_before=CellP[j].CosmicRayEnergy[0];
-                        inject_cosmic_rays(dEcr, v_ej, 0, j, crdir, CellP, -1);
+                        resolvedism_inject_cr(dEcr, v_ej, j, crdir);
                         printf("CRDBG cell=%llu Esne=%.4e cr_frac=%.4e wk=%.4e dEcr_in=%.4e v_ej=%.4e | CR_egy[0] %.4e->%.4e (d=%.4e)\n",
                             (unsigned long long)P[j].ID, local.Esne, cr_frac, wk, dEcr, v_ej,
                             ecr_before, CellP[j].CosmicRayEnergy[0], CellP[j].CosmicRayEnergy[0]-ecr_before);
-                        fflush(stdout); } else { inject_cosmic_rays(dEcr, v_ej, 0, j, crdir, CellP, -1); } }
+                        fflush(stdout); } else { resolvedism_inject_cr(dEcr, v_ej, j, crdir); } }
 #else
-                    inject_cosmic_rays(dEcr, v_ej, 0, j, crdir, CellP, -1);
+                    resolvedism_inject_cr(dEcr, v_ej, j, crdir);
 #endif
 #endif
                 }
@@ -599,18 +602,22 @@ int resolvedismFB_thermal_evaluate(int target, int mode, int *exportflag, int *e
                         }
                     }
                     /* Force ΣMet = 1 by construction: recompute H from conservation
-                     * X_H = 1 − Z − Y.  Absorbs float32 roundoff that accumulates
-                     * across the 27-element mass-fraction blend above. */
+                     * X_H = 1 − Z − Y; whatever this moves (slot 0 against the sum of the
+                     * metal slots, the blend's rounding) is booked in the element ledger. */
                     {
                         double Z_now, Y_now;
                         #pragma omp atomic read
                         Z_now = P[j].Metallicity[0];
                         #pragma omp atomic read
                         Y_now = P[j].Metallicity[MET_OF(ELEM_He)];
-                        double X_H_new = 1.0 - Z_now - Y_now;
+                        double X_H_new = 1.0 - Z_now - Y_now, X_H_blend, M_book = Mass_j + dM;
+                        #pragma omp atomic read
+                        X_H_blend = P[j].Metallicity[MET_OF(ELEM_H)];
                         if(X_H_new >= 0) {
                             #pragma omp atomic write
                             P[j].Metallicity[MET_OF(ELEM_H)] = (MyFloat)X_H_new;
+                            #pragma omp atomic
+                            CumulElemToGas[MET_OF(ELEM_H)] += (X_H_new - X_H_blend) * M_book; /* the closure's change of H, booked (STL-393) */
                         } else {
                             /* metal-dominated pathological case (massive ejecta >> cell
                              * mass): the old X_H=0 clamp left ΣX = He+Σmetals > 1 (the
@@ -630,13 +637,24 @@ int resolvedismFB_thermal_evaluate(int target, int mode, int *exportflag, int *e
                                 double inv = 1.0 / snorm;
                                 for(mm = 1; mm < NUM_METAL_SPECIES; mm++) {
                                     if(mm == mH) continue;
+                                    double xb;
+                                    #pragma omp atomic read
+                                    xb = P[j].Metallicity[mm];
                                     #pragma omp atomic
                                     P[j].Metallicity[mm] *= inv;
+                                    #pragma omp atomic
+                                    CumulElemToGas[mm] += xb * (inv - 1) * M_book; /* the renormalisation, booked (STL-393) */
                                 }
                                 #pragma omp atomic
                                 P[j].Metallicity[0] *= inv;
+                                #pragma omp atomic
+                                CumulElemToGas[0] += Z_now * (inv - 1) * M_book;
+                                #pragma omp critical (metal_ledger_sum)
+                                CumulMetalYieldToGas += Z_now * (inv - 1) * M_book;
                                 #pragma omp atomic write
                                 P[j].Metallicity[mH] = 0;
+                                #pragma omp atomic
+                                CumulElemToGas[mH] -= X_H_blend * M_book;
                             }
                         }
                     }
