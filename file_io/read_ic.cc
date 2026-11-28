@@ -765,11 +765,13 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
             for(n = 0; n < pc; n++) {for(k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {P[offset + n].BirthMetalMassFrom[k] = *fp++;}}
 #endif
             break;
+#endif
 
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
@@ -1461,6 +1463,15 @@ void read_file(char *fname, int readTask, int lastTask)
                                                 H5Dclose(hdf5_dataset); hdf5_dataset = -1;
                                             }
                                             else {IC_Metallicity_Columns[type] = (int) filedims[1];}
+                                        }
+#endif
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+                                        if(hdf5_dataset >= 0 && (blocknr == IO_RESOLVEDISM_METAL_ORIGIN || blocknr == IO_STELLA_STAR_BIRTH_METAL_ORIGIN))
+                                        { /* label columns of another build (4 without the flag, another STELLA_RECYCLING_GENERATIONS) cannot be read (STL-388) */
+                                            hsize_t filedims[2] = {0, 0}; hid_t filespace = H5Dget_space(hdf5_dataset);
+                                            int filerank = H5Sget_simple_extent_ndims(filespace); if(filerank == 2) {H5Sget_simple_extent_dims(filespace, filedims, NULL);}
+                                            H5Sclose(filespace);
+                                            if(filerank != 2 || filedims[1] != (hsize_t) N_METAL_ORIGIN_SLOTS) {printf("snapshot block %s of type %d has %d label columns, this build has %d (STL-388)\n", buf, type, (int) filedims[1], N_METAL_ORIGIN_SLOTS); endrun(1233);}
                                         }
 #endif
 

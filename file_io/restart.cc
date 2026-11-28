@@ -371,7 +371,11 @@ void restart(int modus)
 	  byten(&TreeMomentsStaleFlag, sizeof(TreeMomentsStaleFlag), modus);
 	  byten(&DomainReconstructFlag, sizeof(DomainReconstructFlag), modus);
 #ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
-	  {size_t nb_ = stella_birth_records_restart_bytes(); byten(&nb_, sizeof(nb_), modus); byten(stella_birth_records_restart_buffer(nb_), nb_, modus);} /* this rank's records not yet in a birth_records file */
+	  {size_t rs_ = stella_birth_records_record_size(), rs_file_ = rs_; byten(&rs_file_, sizeof(rs_file_), modus); /* record size: another build's records cannot be read */
+	   if(rs_file_ != rs_) {printf("BIRTH RECORDS: restart file holds records of %zu bytes, this build %zu\n", rs_file_, rs_); endrun(1234);}
+	   size_t nb_ = stella_birth_records_restart_bytes(); byten(&nb_, sizeof(nb_), modus);
+	   if(nb_ % rs_) {printf("BIRTH RECORDS: restart file holds %zu bytes of records, not a multiple of %zu\n", nb_, rs_); endrun(1235);}
+	   byten(stella_birth_records_restart_buffer(nb_), nb_, modus);} /* this rank's records not yet in a birth_records file */
 #endif
 
 #ifdef GALSF_RESOLVEDISM_FB

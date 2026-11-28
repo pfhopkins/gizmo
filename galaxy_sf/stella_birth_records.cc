@@ -59,6 +59,7 @@ void stella_birth_record_add(int i, int iparent, double m_drawn_solar)
 }
 
 /* restart file: count, then the records (called from restart() with its byte reader / writer) */
+size_t stella_birth_records_record_size(void) {return sizeof(stella_birth_record);}
 size_t stella_birth_records_restart_bytes(void) {return BirthRecords.size() * sizeof(stella_birth_record);}
 void *stella_birth_records_restart_buffer(size_t nbytes) {BirthRecords.resize(nbytes / sizeof(stella_birth_record)); return BirthRecords.data();}
 
