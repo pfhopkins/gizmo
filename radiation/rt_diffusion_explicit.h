@@ -340,7 +340,7 @@
     {
         double wt_exch = 0;
         if(dt_hydrostep_i < dt_hydrostep_j) {wt_exch = 1;} else {if(dt_hydrostep_i == dt_hydrostep_j) {wt_exch = j_is_active_for_fluxes ? 1 : 0.5;}}
-        double open_j = TimeBinActive[P[j].TimeBin] ? 0.5 : 0;
+        double open_j = TimeBinActive[P[j].TimeBin] ? 0.5 : 0, booked_j[N_RT_FREQ_BINS+1] = {0};
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
             out.Dt_Rad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];
@@ -349,10 +349,7 @@
             {
                 double dE = Fluxes_Rad_E_gamma[k] * dt_hydrostep_i * wt_exch;
                 out.dRad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * dE; out.dRad_E_gamma_Exch_Open[k] += 0.5 * FluxCorrectionFactor_to_i * dE;
-                #pragma omp atomic
-                CellP[j].dRad_E_gamma_Exch[k] -= FluxCorrectionFactor_to_j * dE;
-                #pragma omp atomic
-                CellP[j].dRad_E_gamma_Exch_Open[k] -= open_j * FluxCorrectionFactor_to_j * dE;
+                booked_j[k] = FluxCorrectionFactor_to_j * dE;
             }
         }
 #if defined(RT_INFRARED)
@@ -362,12 +359,10 @@
         {
             double dT = Fluxes_Rad_E_gamma_T_weighted_IR * dt_hydrostep_i * wt_exch;
             out.dRad_E_gamma_T_weighted_IR_Exch += FluxCorrectionFactor_to_i * dT; out.dRad_E_gamma_T_weighted_IR_Exch_Open += 0.5 * FluxCorrectionFactor_to_i * dT;
-            #pragma omp atomic
-            CellP[j].dRad_E_gamma_T_weighted_IR_Exch -= FluxCorrectionFactor_to_j * dT;
-            #pragma omp atomic
-            CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open -= open_j * FluxCorrectionFactor_to_j * dT;
+            booked_j[N_RT_FREQ_BINS] = FluxCorrectionFactor_to_j * dT;
         }
 #endif
+        if(wt_exch > 0) {rt_exchange_book(j, local.Pos, booked_j);} /* j's share is applied after the loop, in a fixed order */
     }
 #endif
     for(k=0;k<N_RT_FREQ_BINS;k++) {out.Dt_Rad_E_gamma[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];}

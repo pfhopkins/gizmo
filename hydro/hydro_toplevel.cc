@@ -678,6 +678,42 @@ static inline void out2particle_hydra(struct OUTPUT_STRUCT_NAME *out, int i, int
 /* --------------------------------------------------------------------------------- */
 /* need to link to the file "hydro_evaluate" which actually contains the computation part of the loop! */
 /* --------------------------------------------------------------------------------- */
+#ifdef RT_CONSERVATIVE_EXCHANGE
+/* An exchange booked for neighbour j is summed into j after the loop, sorted by (j, position of the booking cell), not as
+   the threads deliver it: a floating-point sum of three or more terms depends on their order, which varies from run to run. */
+#include <algorithm>
+#include <vector>
+struct rt_exchange_booking {int j; double key[3]; double dE[N_RT_FREQ_BINS+1];}; /* last entry: the temperature-weighted IR term */
+static std::vector<std::vector<rt_exchange_booking>> rt_exchange_bookings;
+static inline void rt_exchange_book(int j, const Vec3<MyDouble>& key, const double *dE)
+{
+#ifdef _OPENMP
+    int t = omp_get_thread_num();
+#else
+    int t = 0;
+#endif
+    rt_exchange_booking b; b.j = j; for(int k=0;k<3;k++) {b.key[k] = key[k];} for(int k=0;k<=N_RT_FREQ_BINS;k++) {b.dE[k] = dE[k];}
+    rt_exchange_bookings[t].push_back(b);
+}
+static void rt_exchange_apply_bookings(void)
+{
+    std::vector<rt_exchange_booking> all; size_t n = 0;
+    for(auto &v : rt_exchange_bookings) {n += v.size();}
+    all.reserve(n); for(auto &v : rt_exchange_bookings) {all.insert(all.end(), v.begin(), v.end()); v.clear();}
+    std::sort(all.begin(), all.end(), [](const rt_exchange_booking &a, const rt_exchange_booking &b) {
+        if(a.j != b.j) {return a.j < b.j;}
+        for(int k=0;k<3;k++) {if(a.key[k] != b.key[k]) {return a.key[k] < b.key[k];}}
+        return false;});
+    for(const auto &b : all)
+    {
+        int j = b.j; double open_j = TimeBinActive[P[j].TimeBin] ? 0.5 : 0;
+        for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].dRad_E_gamma_Exch[k] -= b.dE[k]; CellP[j].dRad_E_gamma_Exch_Open[k] -= open_j * b.dE[k];}
+#if defined(RT_INFRARED)
+        CellP[j].dRad_E_gamma_T_weighted_IR_Exch -= b.dE[N_RT_FREQ_BINS]; CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open -= open_j * b.dE[N_RT_FREQ_BINS];
+#endif
+    }
+}
+#endif
 #include "hydro_evaluate.h"
 
 /* --------------------------------------------------------------------------------- */
@@ -1124,7 +1160,17 @@ void hydro_force(void)
     #include "../system/code_block_xchange_perform_ops_malloc.h" /* this calls the large block of code which contains the memory allocations for the MPI/OPENMP/Pthreads parallelization block which must appear below */
     double t_malloc = timediff(t_malloc_start, my_second());
     double t_xchange_start = my_second();
+#ifdef RT_CONSERVATIVE_EXCHANGE
+#ifdef _OPENMP
+    rt_exchange_bookings.resize(omp_get_max_threads());
+#else
+    rt_exchange_bookings.resize(1);
+#endif
+#endif
     #include "../system/code_block_xchange_perform_ops.h" /* this calls the large block of code which actually contains all the loops, MPI/OPENMP/Pthreads parallelization */
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    rt_exchange_apply_bookings();
+#endif
     double t_xchange_all = timediff(t_xchange_start, my_second());
     double t_demalloc_start = my_second();
     #include "../system/code_block_xchange_perform_ops_demalloc.h" /* this de-allocates the memory for the MPI/OPENMP/Pthreads parallelization block which must appear above */
