@@ -533,7 +533,6 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
     catch(const std::exception &) { return NULL; }
 }
-extern "C" void gizmo_gpu_free_shared(void *ptr) {if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);}}
 
 /* where a per-element stage kernel (gizmo_stage_for and siblings in gpu_dispatch_templates.h) runs: on the device when the particle
  * storage is device-visible in place (shared space, as the drift requires), the device is not the host, and the per-particle-loop
