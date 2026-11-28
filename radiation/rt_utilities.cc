@@ -902,8 +902,11 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
                        (inflow at the donors' temperature less outflow at this cell's: for radiation streaming through they nearly cancel) */
                     double T_inflow = 0; if(cell[i].Dt_Rad_E_gamma_T_weighted_IR_inflow > 0) {T_inflow = cell[i].Dt_Rad_E_gamma_IR_inflow / cell[i].Dt_Rad_E_gamma_T_weighted_IR_inflow;}
                     double T_max = DMAX(cell[i].Radiation_Temperature , T_inflow);
-                    double rfac=1; if(dE_fac < -0.5*(e0+dE_abs)) {rfac=fabs(0.5*(e0+dE_abs))/fabs(dE_fac);} else {if(dE_fac > 0.5*e0) {rfac=0.5*e0/dE_fac;}}
-                    dE_fac*=rfac; dTE_fac*=rfac; // limit temperature change from advection to prevent spurious divergences
+                    /* limit a net loss of more than half the content, which could leave the last radiation at a spurious temperature. A net gain
+                       is not limited: T_max bounds the result, and scaling the gain down would label all the energy received with a temperature
+                       mixed from only part of it */
+                    double rfac=1; if(dE_fac < -0.5*(e0+dE_abs)) {rfac=fabs(0.5*(e0+dE_abs))/fabs(dE_fac);}
+                    dE_fac*=rfac; dTE_fac*=rfac;
                     
                     cell[i].Radiation_Temperature = (e0 + dE_fac) / (MIN_REAL_NUMBER + DMAX(0., e0 / cell[i].Radiation_Temperature + dTE_fac));
                     cell[i].Radiation_Temperature = DMIN(cell[i].Radiation_Temperature, T_max);
