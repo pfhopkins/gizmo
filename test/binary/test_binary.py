@@ -124,6 +124,36 @@ def _ensure_ic():
     )
 
 
+# --- string parameters longer than their field ----------------------------------------------------------------------
+# String parameters are copied into fixed-size fields. A value that does not fit must stop the run with a message that
+# names the parameter, not run on into the next field: an overlong OutputDir did that into SnapshotFileBase, and the
+# run wrote its output to a different path without a word.
+OVERLONG_OUTPUT_DIR = "output_overlong_" + "d" * 120
+
+
+def test_binary_overlong_string_parameter():
+    """An OutputDir too long for its field is either used as given or stops the run with a message naming it."""
+    import shutil
+    _ensure_ic()
+    for p in glob.glob(f"{TEST_DIR}/output_overlong_*"):
+        shutil.rmtree(p) if path.isdir(p) else os.remove(p)
+    try:
+        build_and_run_test(TEST_NAME, 1, param_overrides={"OutputDir": OVERLONG_OUTPUT_DIR, "TimeMax": 0.25 * P_ORB,
+                                                          "TimeBetSnapshot": 0.125 * P_ORB})
+    except RuntimeError:
+        pass  # a run stopped at start-up never reaches TimeMax
+    with open(f"{TEST_DIR}/test_{TEST_NAME}.out") as f:
+        log = f.read()
+    as_asked = glob.glob(f"{TEST_DIR}/{OVERLONG_OUTPUT_DIR}/snapshot_*.hdf5")
+    elsewhere = sorted(set(glob.glob(f"{TEST_DIR}/output_overlong_*")) - {f"{TEST_DIR}/{OVERLONG_OUTPUT_DIR}"})
+    stopped = re.search(r"OutputDir.*at most \d+ characters", log)
+    print(f"  snapshots where asked: {len(as_asked)}; other paths written: {[p[:60] + '...' for p in elsewhere]}; "
+          f"stopped with a message: {bool(stopped)}")
+    assert as_asked or stopped, (
+        f"a {len(OVERLONG_OUTPUT_DIR)}-character OutputDir neither received the snapshots nor stopped the run "
+        f"(paths written instead: {elsewhere})")
+
+
 def _read(snap):
     """Prefer the IO_HERMITE_SYNC datasets, which are a consistent (r,v) pair.
 
