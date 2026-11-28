@@ -34,6 +34,9 @@
         
         int k_species;
         double rho_i = local.Density*All.cf_a3inv, rho_j = CellP[j].Density*All.cf_a3inv, rho_ij = 0.5*(rho_i+rho_j); // physical
+#ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
+        double booked_j[NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION] = {0}; int any_booked_j = 0;
+#endif
         for(k_species=0;k_species<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;k_species++)
         {
             cmag = 0.0; double grad_dot_x_ij = 0.0; double Z_j = 0;
@@ -76,8 +79,7 @@
                 /* each side moves half the exchange over its own timestep; j's share waits in its pending buffer */
                 cmag *= 0.5 * dt_hydrostep_i / dt_hydrostep; // limiters above used dt_hydrostep >= dt_hydrostep_i
                 out.Dyield[k_species] += cmag;
-                #pragma omp atomic
-                CellP[j].Dyield_pending[k_species] -= cmag;
+                booked_j[k_species] = cmag; any_booked_j = 1; /* j's share is applied after the loop, in a fixed order */
 #else
                 /* the limiters above bound the exchange over the pair step dt_hydrostep: each side applies the share for its own step */
                 out.Dyield[k_species] += FluxCorrectionFactor_to_i * cmag * (dt_hydrostep_i / dt_hydrostep);
@@ -85,6 +87,9 @@
 #endif
             }
         }
+#ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
+        if(any_booked_j) {metal_diffusion_book(j, local.Pos, booked_j);}
+#endif
     }
 #endif
 }

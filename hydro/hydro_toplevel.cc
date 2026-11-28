@@ -743,6 +743,37 @@ static void rt_exchange_apply_bookings(void)
     }
 }
 #endif
+#ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
+/* Metal exchange booked for neighbour j's pending buffer: summed after the loop in a fixed order, sorted by (j, position
+   of the booking cell, value), not as the threads deliver it, for the same reason as the radiation exchange above. */
+#include <algorithm>
+#include <vector>
+#define METAL_DIFFUSION_NSPEC (NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION)
+struct metal_diffusion_booking {int j; double key[3]; double dZ[METAL_DIFFUSION_NSPEC];};
+static std::vector<std::vector<metal_diffusion_booking>> metal_diffusion_bookings;
+static inline void metal_diffusion_book(int j, const Vec3<MyDouble>& key, const double *dZ)
+{
+#ifdef _OPENMP
+    int t = omp_get_thread_num();
+#else
+    int t = 0;
+#endif
+    metal_diffusion_booking b; b.j = j; for(int k=0;k<3;k++) {b.key[k] = key[k];} for(int k=0;k<METAL_DIFFUSION_NSPEC;k++) {b.dZ[k] = dZ[k];}
+    metal_diffusion_bookings[t].push_back(b);
+}
+static void metal_diffusion_apply_bookings(void)
+{
+    std::vector<metal_diffusion_booking> all; size_t n = 0;
+    for(auto &v : metal_diffusion_bookings) {n += v.size();}
+    all.reserve(n); for(auto &v : metal_diffusion_bookings) {all.insert(all.end(), v.begin(), v.end()); v.clear();}
+    std::sort(all.begin(), all.end(), [](const metal_diffusion_booking &a, const metal_diffusion_booking &b) {
+        if(a.j != b.j) {return a.j < b.j;}
+        for(int k=0;k<3;k++) {if(a.key[k] != b.key[k]) {return a.key[k] < b.key[k];}}
+        for(int k=0;k<METAL_DIFFUSION_NSPEC;k++) {if(a.dZ[k] != b.dZ[k]) {return a.dZ[k] < b.dZ[k];}}
+        return false;});
+    for(const auto &b : all) {for(int k=0;k<METAL_DIFFUSION_NSPEC;k++) {CellP[b.j].Dyield_pending[k] -= b.dZ[k];}}
+}
+#endif
 #include "hydro_evaluate.h"
 
 /* --------------------------------------------------------------------------------- */
@@ -1199,9 +1230,19 @@ void hydro_force(void)
     rt_exchange_bookings.resize(1);
 #endif
 #endif
+#ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
+#ifdef _OPENMP
+    metal_diffusion_bookings.resize(omp_get_max_threads());
+#else
+    metal_diffusion_bookings.resize(1);
+#endif
+#endif
     #include "../system/code_block_xchange_perform_ops.h" /* this calls the large block of code which actually contains all the loops, MPI/OPENMP/Pthreads parallelization */
 #ifdef RT_CONSERVATIVE_EXCHANGE
     rt_exchange_apply_bookings();
+#endif
+#ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
+    metal_diffusion_apply_bookings();
 #endif
     double t_xchange_all = timediff(t_xchange_start, my_second());
     double t_demalloc_start = my_second();
