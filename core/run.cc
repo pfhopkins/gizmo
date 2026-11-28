@@ -156,7 +156,11 @@ void mbary_step_checkpoint(const char *tag)
     for(i = 0; i < N_gas; i++) {
         if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
         double fsum = 0; int neg = 0;
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         for(int c = 0; c < NL; c++) {red_loc[NRED0 + c] += (long double)P[i].Mass * CellP[i].MetalMassFrom[c]; if(c < 4) {fsum += CellP[i].MetalMassFrom[c];} if(CellP[i].MetalMassFrom[c] < 0) {neg = 1;}}
+#else
+        for(int c = 0; c < 4; c++) {red_loc[NRED0 + c] += (long double)P[i].Mass * CellP[i].MetalMassFrom[c]; fsum += CellP[i].MetalMassFrom[c]; if(CellP[i].MetalMassFrom[c] < 0) {neg = 1;}}
+#endif
         if(fsum > P[i].Metallicity[0] + 1.0e-12) {red_loc[NRED0 + 3 * NL] += 1; red_loc[NRED0 + 3 * NL + 2] += (long double)P[i].Mass * (fsum - P[i].Metallicity[0]);} /* more labelled metal than metal */
         red_loc[NRED0 + 3 * NL + 1] += neg;
     }
@@ -173,7 +177,13 @@ void mbary_step_checkpoint(const char *tag)
 #if defined(GALSF_RESOLVEDISM_FB) && defined(METALS)
     if(ThisTask == 0) { /* metal-origin ledger per channel: L = gas - booked in + taken out, constant to round-off (STL-336) */
         static long double last_OL[N_METAL_ORIGIN_SLOTS]; static int have_OL = 0; static double last_above = 0, last_neg = 0;
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         static const char *ch_name[12] = {"SN", "AGB", "Wind", "Ia", "fSN", "fAGB", "fWnd", "fIa", "rec1", "rec2", "rec3", "rec+"};
+#define ORIGIN_CH_NAME(c) ch_name[(c) < 12 ? (c) : 11]
+#else
+        static const char *ch_name[4] = {"SN", "AGB", "Wind", "Ia"};
+#define ORIGIN_CH_NAME(c) ch_name[c]
+#endif
         double rel[N_METAL_ORIGIN_SLOTS] = {0}, worst_rel = 0; int worst = -1;
         long double OL[N_METAL_ORIGIN_SLOTS];
         for(int c = 0; c < NL; c++) {
@@ -201,7 +211,7 @@ void mbary_step_checkpoint(const char *tag)
                     fprintf(f, "### STELLA_ORIGIN_LABELS_THROUGH_STARS: each block above has %d columns, not 4: SN AGB Wind Ia, then fresh yields fSN fAGB fWnd fIa, then mass that has been in a star >= 1..%d times; (6+%d..) gas, then counts, then L\n", NL, STELLA_RECYCLING_GENERATIONS, NL);
 #endif
                 }
-                fprintf(f, "%8lld  %-22s  %.10e  %-4s  %+.6e", call_count, tag, All.Time, ch_name[worst < 12 ? worst : 11], worst_rel);
+                fprintf(f, "%8lld  %-22s  %.10e  %-4s  %+.6e", call_count, tag, All.Time, ORIGIN_CH_NAME(worst), worst_rel);
                 for(int c = 0; c < NL; c++) {fprintf(f, "  %+.3e", rel[c]);}
                 for(int c = 0; c < NL; c++) {fprintf(f, "  %.10e", (double)red[NRED0 + c]);}
                 fprintf(f, "  %.0f  %.0f  %.6e", n_above, n_neg, (double)red[NRED0 + 3 * NL + 2]);
