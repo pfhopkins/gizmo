@@ -13,6 +13,7 @@
 
 #ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
 void stella_birth_record_add(int i, int iparent, double m_drawn_solar); /* star i just got its mass; iparent = the cell that spawned it (same rank) */
+size_t stella_birth_records_record_size(void);                          /* restart file: bytes per record (checked on reading) */
 size_t stella_birth_records_restart_bytes(void);                        /* restart file: size of this rank's pending records */
 void *stella_birth_records_restart_buffer(size_t nbytes);               /* restart file: the pending records, resized to nbytes */
 void stella_birth_records_write(int num);                               /* collective: all pending records -> birth_records_NNN.hdf5 */
