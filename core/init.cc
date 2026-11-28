@@ -1093,9 +1093,8 @@ void init(void)
 
     All.Ti_Current = 0;
 
-    if(RestartFlag != 3 && RestartFlag != 5) {setup_smoothinglengths();}
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-    if(RestartFlag == 3 || RestartFlag == 4) /* snapshots carry no non-gas kernel radius (uninitialised here) and density() stops on 0: seed it (STL-451) */
+    if(RestartFlag == 3 || RestartFlag == 4) /* snapshots carry no non-gas kernel radius (uninitialised here) and density() stops on 0: seed it before setup_smoothinglengths, which ends in density() (STL-451) */
     {
         for(i = 0; i < NumPart; i++)
         {
@@ -1107,6 +1106,7 @@ void init(void)
         }
     }
 #endif
+    if(RestartFlag != 3 && RestartFlag != 5) {setup_smoothinglengths();}
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
     if(RestartFlag != 3 && RestartFlag != 5) {ags_setup_smoothinglengths();}
