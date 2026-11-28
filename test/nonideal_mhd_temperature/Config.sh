@@ -1,0 +1,9 @@
+# STARFORGE build with non-ideal MHD from the ionization model (no fixed coefficients), no radiation transport.
+SINGLE_STAR_STARFORGE_DEFAULTS
+MAGNETIC
+MHD_NON_IDEAL
+COOLING
+METALS
+COOL_METAL_LINES_BY_SPECIES
+BOX_PERIODIC
+GRAVITY_NOT_PERIODIC
