@@ -41,7 +41,11 @@ void mbary_book_outflow(int i)
 #endif
 #if defined(GALSF_RESOLVEDISM_FB) && defined(METALS)
     if(P[i].Type == 0) {
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         for(int c = 0; c < N_METAL_ORIGIN_SLOTS; c++) {
+#else
+        for(int c = 0; c < 4; c++) {
+#endif
             #pragma omp atomic
             CumulOriginFromGas[c] += P[i].Mass * CellP[i].MetalMassFrom[c];
         }
@@ -113,7 +117,11 @@ void mbary_step_checkpoint(const char *tag)
     const int NRED0 = 9;
 #endif
 #if defined(GALSF_RESOLVEDISM_FB) && defined(METALS)
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
     const int NL = N_METAL_ORIGIN_SLOTS, NRED = NRED0 + 3 * NL + 3; /* metal-origin ledger: per channel gas, booked in, taken out; cells with labels above Z, with a label below zero, the excess mass */
+#else
+    const int NRED = NRED0 + 15; /* metal-origin ledger: per channel gas, booked in, taken out; cells with labels above Z, with a label below zero, the excess mass */
+#endif
 #else
     const int NRED = NRED0;
 #endif
@@ -163,13 +171,19 @@ void mbary_step_checkpoint(const char *tag)
         double fsum = 0; int neg = 0;
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         for(int c = 0; c < NL; c++) {red_loc[NRED0 + c] += (long double)P[i].Mass * CellP[i].MetalMassFrom[c]; if(c < 4) {fsum += CellP[i].MetalMassFrom[c];} if(CellP[i].MetalMassFrom[c] < 0) {neg = 1;}}
-#else
-        for(int c = 0; c < 4; c++) {red_loc[NRED0 + c] += (long double)P[i].Mass * CellP[i].MetalMassFrom[c]; fsum += CellP[i].MetalMassFrom[c]; if(CellP[i].MetalMassFrom[c] < 0) {neg = 1;}}
-#endif
         if(fsum > P[i].Metallicity[0] + 1.0e-12) {red_loc[NRED0 + 3 * NL] += 1; red_loc[NRED0 + 3 * NL + 2] += (long double)P[i].Mass * (fsum - P[i].Metallicity[0]);} /* more labelled metal than metal */
         red_loc[NRED0 + 3 * NL + 1] += neg;
+#else
+        for(int c = 0; c < 4; c++) {red_loc[NRED0 + c] += (long double)P[i].Mass * CellP[i].MetalMassFrom[c]; fsum += CellP[i].MetalMassFrom[c]; if(CellP[i].MetalMassFrom[c] < 0) {neg = 1;}}
+        if(fsum > P[i].Metallicity[0] + 1.0e-12) {red_loc[NRED0 + 12] += 1; red_loc[NRED0 + 14] += (long double)P[i].Mass * (fsum - P[i].Metallicity[0]);} /* more labelled metal than metal */
+        red_loc[NRED0 + 13] += neg;
+#endif
     }
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
     for(int c = 0; c < NL; c++) {red_loc[NRED0 + NL + c] = CumulOriginToGas[c]; red_loc[NRED0 + 2 * NL + c] = CumulOriginFromGas[c];}
+#else
+    for(int c = 0; c < 4; c++) {red_loc[NRED0 + 4 + c] = CumulOriginToGas[c]; red_loc[NRED0 + 8 + c] = CumulOriginFromGas[c];}
+#endif
 #endif
     MPI_Reduce(red_loc.data(), red.data(), NRED, MPI_LONG_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD); /* only rank 0 reads the sums */
     long double ml[3] = {red[0], red[1], red[2]};
@@ -181,24 +195,32 @@ void mbary_step_checkpoint(const char *tag)
     long double M_L = M_Z + ml[0] + ml[1] + red[8] - ml[2];
 #if defined(GALSF_RESOLVEDISM_FB) && defined(METALS)
     if(ThisTask == 0) { /* metal-origin ledger per channel: L = gas - booked in + taken out, constant to round-off (STL-336) */
-        static long double last_OL[N_METAL_ORIGIN_SLOTS]; static int have_OL = 0; static double last_above = 0, last_neg = 0;
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        static long double last_OL[N_METAL_ORIGIN_SLOTS]; static int have_OL = 0; static double last_above = 0, last_neg = 0;
         static const char *ch_name[12] = {"SN", "AGB", "Wind", "Ia", "fSN", "fAGB", "fWnd", "fIa", "rec1", "rec2", "rec3", "rec+"};
-#define ORIGIN_CH_NAME(c) ch_name[(c) < 12 ? (c) : 11]
-#else
-        static const char *ch_name[4] = {"SN", "AGB", "Wind", "Ia"};
-#define ORIGIN_CH_NAME(c) ch_name[c]
-#endif
         double rel[N_METAL_ORIGIN_SLOTS] = {0}, worst_rel = 0; int worst = -1;
         long double OL[N_METAL_ORIGIN_SLOTS];
         for(int c = 0; c < NL; c++) {
             OL[c] = red[NRED0 + c] - red[NRED0 + NL + c] + red[NRED0 + 2 * NL + c];
             long double S = fabsl(red[NRED0 + c]) + fabsl(red[NRED0 + 2 * NL + c]), d = have_OL ? OL[c] - last_OL[c] : 0.0L;
+#else
+        static long double last_OL[4]; static int have_OL = 0; static double last_above = 0, last_neg = 0;
+        static const char *ch_name[4] = {"SN", "AGB", "Wind", "Ia"};
+        double rel[4] = {0, 0, 0, 0}, worst_rel = 0; int worst = -1;
+        long double OL[4];
+        for(int c = 0; c < 4; c++) {
+            OL[c] = red[NRED0 + c] - red[NRED0 + 4 + c] + red[NRED0 + 8 + c];
+            long double S = fabsl(red[NRED0 + c]) + fabsl(red[NRED0 + 8 + c]), d = have_OL ? OL[c] - last_OL[c] : 0.0L;
+#endif
             rel[c] = (S > 0) ? (double)(d / S) : ((d != 0) ? HUGE_VAL : 0);
             if(worst < 0 || fabs(rel[c]) > fabs(worst_rel)) {worst_rel = rel[c]; worst = c;}
             last_OL[c] = OL[c];
         }
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
         double n_above = (double)red[NRED0 + 3 * NL], n_neg = (double)red[NRED0 + 3 * NL + 1];
+#else
+        double n_above = (double)red[NRED0 + 12], n_neg = (double)red[NRED0 + 13];
+#endif
         if(!have_OL || fabs(worst_rel) > 1.0e-14 || n_above != last_above || n_neg != last_neg) { /* the counts are logged when they change, not at every checkpoint */
             last_above = n_above; last_neg = n_neg;
             char path[DEFAULT_PATH_BUFFERSIZE_TOUSE];
@@ -216,11 +238,19 @@ void mbary_step_checkpoint(const char *tag)
                     fprintf(f, "### STELLA_ORIGIN_LABELS_THROUGH_STARS: each block above has %d columns, not 4: SN AGB Wind Ia, then fresh yields fSN fAGB fWnd fIa, then mass that has been in a star >= 1..%d times; (6+%d..) gas, then counts, then L\n", NL, STELLA_RECYCLING_GENERATIONS, NL);
 #endif
                 }
-                fprintf(f, "%8lld  %-22s  %.10e  %-4s  %+.6e", call_count, tag, All.Time, ORIGIN_CH_NAME(worst), worst_rel);
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+                fprintf(f, "%8lld  %-22s  %.10e  %-4s  %+.6e", call_count, tag, All.Time, ch_name[worst < 12 ? worst : 11], worst_rel);
                 for(int c = 0; c < NL; c++) {fprintf(f, "  %+.3e", rel[c]);}
                 for(int c = 0; c < NL; c++) {fprintf(f, "  %.10e", (double)red[NRED0 + c]);}
                 fprintf(f, "  %.0f  %.0f  %.6e", n_above, n_neg, (double)red[NRED0 + 3 * NL + 2]);
                 for(int c = 0; c < NL; c++) {fprintf(f, "  %+.6e", (double)OL[c]);}
+#else
+                fprintf(f, "%8lld  %-22s  %.10e  %-4s  %+.6e", call_count, tag, All.Time, ch_name[worst], worst_rel);
+                for(int c = 0; c < 4; c++) {fprintf(f, "  %+.3e", rel[c]);}
+                for(int c = 0; c < 4; c++) {fprintf(f, "  %.10e", (double)red[NRED0 + c]);}
+                fprintf(f, "  %.0f  %.0f  %.6e", n_above, n_neg, (double)red[NRED0 + 14]);
+                for(int c = 0; c < 4; c++) {fprintf(f, "  %+.6e", (double)OL[c]);}
+#endif
                 fprintf(f, "\n");
                 fclose(f);
             }
