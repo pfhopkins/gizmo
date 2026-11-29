@@ -35,6 +35,20 @@ injection kick together.
 See the module docstring and each assertion's comment for the tolerance and where it comes from. Known defects are
 strict expected failures that name the defect and the measured value.
 
+## FREEZE_HYDRO_FULL
+
+`test_rt_grey_source_freeze_full.py` runs the 16^3 own-step case with `FREEZE_HYDRO_FULL` in place of `FREEZE_HYDRO`.
+Under `FREEZE_HYDRO` the cells do not move, but the radiation force and the injection kick still accumulate in the gas
+velocity, and densities and kernel sizes drift with div v between density updates. With `FREEZE_HYDRO_FULL` the gas
+velocity stays at its initial value (no force or kick is applied to gas), density and kernel size do not drift, and the
+momentum the gas would have received from radiation is written per cell to `FrozenGasRadMomentumForce` (M1 force) and
+`FrozenGasRadMomentumInjection` (injection kick), in code units, summed over the run. Internal energy, chemistry, dust
+and radiation keep their own source terms. Sinks and stars are unchanged: as under `FREEZE_HYDRO` they do not move
+(positions are frozen for every particle type), their velocities are still kicked by gravity, and accretion and feedback
+run as usual (discrete stellar feedback that kicks gas directly is not frozen). The test asserts that the gas velocity,
+density, kernel size, mass, position and internal energy are identical in the first and last snapshots, that the energy
+ledger closes, and that the recorded momentum matches what the gas receives under `FREEZE_HYDRO` alone.
+
 ## Convergence
 
 `python test/rt_convergence.py grey --out <dir>` runs the space, time and reduced-speed-of-light matrix on the tree it is
