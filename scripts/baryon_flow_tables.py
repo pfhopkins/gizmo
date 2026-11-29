@@ -18,6 +18,9 @@ For a current object c with main progenitor p (the catalogue's ...PrevNr; -1: no
        drawn into stars, merged away), star mass loss in place (stellar winds and ejecta of p's stars).
 Reported besides (not in the balance): birth mass of stars formed with the parent cell in p (birth records), and the
 change in place of the gas's labelled metal mass by origin slot (ejecta metals by channel, fresh yields, recycled mass).
+SFR per current object (Stella rule, Uli 2026-11-29): from the ages and IMF masses (BirthMassIMF_Msun) of the birth records of
+stars that are members of the object at N, averaged over the last 1, 5, 10, 20 and 40 Myr (dataset SFR_Msun_per_yr, one column per
+window), never from the gas StarFormationRate; ages from FormationTime (scale factor in comoving runs: the header cosmology).
 Bars: per current object |M_N - (M_P + IN - OUT)| <= 1e-12 M; member mass of types 0+4 equals the catalogue's mass to 1e-6
 (float32 snapshot masses). Hosts of the birth records: the objects at P of the parent cell's carrier.
 Usage: baryon_flow_tables.py RUN_OUTPUT_DIR P N [--snapbase snapshot] [--out FILE]
@@ -27,6 +30,8 @@ import numpy as np
 import h5py
 
 TYPES = (0, 4)
+SFR_WINDOWS_MYR = (1.0, 5.0, 10.0, 20.0, 40.0)
+SEC_PER_MYR = 3.15576e13
 
 
 def keys_of(ids, child):
@@ -212,6 +217,57 @@ def flows(sP, sN, oP, oN, prev, ncur, car):
     return IN, OUT, rows
 
 
+def snapshot_header(rundir, base, num):
+    fn = (sorted(glob.glob(os.path.join(rundir, "%s_%03d.hdf5" % (base, num)))) or
+          sorted(glob.glob(os.path.join(rundir, "snapdir_%03d" % num, "%s_%03d.*.hdf5" % (base, num)))))[0]
+    with h5py.File(fn, "r") as f:
+        return dict(f["Header"].attrs)
+
+
+def ages_myr(t_form, hdr):
+    """time since formation at the header's time [Myr]; t_form = code time, or scale factor in comoving runs"""
+    t_now = float(hdr["Time"]); t_form = np.asarray(t_form, np.float64)
+    if int(hdr.get("ComovingIntegrationOn", 0)):
+        h = float(hdr["HubbleParam"]); om = float(hdr["Omega0"]); ol = float(hdr["OmegaLambda"])
+        H0 = h * 100.0e5 / 3.085678e24                                  # 1/s
+        def cosmic_time(a):                                             # t(a) for flat or curved LCDM by quadrature in ln a
+            x = np.linspace(-30.0, 0.0, 20001); aa = np.exp(x)
+            ok = 1.0 - om - ol
+            dt = 1.0 / (H0 * np.sqrt(om / aa**3 + ok / aa**2 + ol))      # dt / dln a
+            ct = np.concatenate([[0.0], np.cumsum(0.5 * (dt[1:] + dt[:-1]) * np.diff(x))])
+            return np.interp(np.log(np.maximum(a, 1e-13)), x, ct)
+        return (cosmic_time(t_now) - cosmic_time(t_form)) / SEC_PER_MYR
+    tu = float(hdr["UnitLength_In_CGS"]) / float(hdr["UnitVelocity_In_CGS"]) / float(hdr.get("HubbleParam", 1.0) or 1.0)
+    return (t_now - t_form) * tu / SEC_PER_MYR
+
+
+def sfr_by_object(rundir, N, hdr, sN, onow):
+    """SFR [Msun/yr] per object and window from the birth records (files up to N) of member stars at N"""
+    tf, mi, sk = [], [], []
+    for r in sorted(glob.glob(os.path.join(rundir, "birth_records_[0-9][0-9][0-9].hdf5"))):
+        if int(os.path.basename(r)[14:17]) > N:
+            continue
+        with h5py.File(r, "r") as h:
+            if h.attrs["NumRecords"] == 0:
+                continue
+            tf.append(h["FormationTime"][:]); mi.append(h["BirthMassIMF_Msun"][:])
+            sk.append(keys_of(h["ParticleIDs"][:], h["ParticleChildIDsNumber"][:]))
+    out = {}
+    if not tf:
+        return out
+    tf = np.concatenate(tf); mi = np.concatenate(mi); sk = np.concatenate(sk)
+    age = ages_myr(tf, hdr)
+    pos = np.searchsorted(sN["key"], sk); posc = np.minimum(pos, max(sN["key"].size - 1, 0))
+    hit = (pos < sN["key"].size) & (sN["key"][posc] == sk) & (sN["type"][posc] == 4)
+    for name, (oN, ncur) in onow.items():
+        o = np.where(hit, oN[posc], -1); sfr = np.zeros((ncur, len(SFR_WINDOWS_MYR)))
+        for w, win in enumerate(SFR_WINDOWS_MYR):
+            sel = (o >= 0) & (age >= 0) & (age < win)
+            np.add.at(sfr[:, w], o[sel], mi[sel] / (win * 1.0e6))
+        out[name] = sfr
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("rundir"); ap.add_argument("P", type=int); ap.add_argument("N", type=int)
@@ -231,6 +287,7 @@ def main():
         f.attrs["InClasses"] = np.array(IN_CLASSES, dtype="S"); f.attrs["OutClasses"] = np.array(OUT_CLASSES, dtype="S")
         f.attrs["CarriedByAncestor"] = int(np.count_nonzero((car >= 0) & (sP["key"][np.maximum(car, 0)] != sN["key"])))
         f.attrs["WithoutCarrier"] = int(np.count_nonzero(car < 0))
+        onow = {}
         for name in sorted(set(levP) | set(levN)):
             if name not in levN:
                 continue
@@ -241,6 +298,7 @@ def main():
             nPo = max(int(oP.max()) + 1 if oP.size else 0, int(prev.max()) + 1 if ncur else 0, 1)
             mP_obj = np.zeros(nPo); np.add.at(mP_obj, oP[oP >= 0], sP["mass"][oP >= 0])
             mN_obj = np.zeros(ncur); np.add.at(mN_obj, oN[oN >= 0], sN["mass"][oN >= 0])
+            onow[name] = (oN, ncur)
             before = np.where(prev >= 0, mP_obj[np.maximum(prev, 0)], 0.0)
             IN, OUT, rows = flows(sP, sN, oP, oN, prev, ncur, car)
             resid = mN_obj - (before + IN.sum(1) - OUT.sum(1))
@@ -290,6 +348,9 @@ def main():
                     fp = np.zeros(n_fp); np.add.at(fp, host[host >= 0], bm[host >= 0])
                     f[name]["BirthMassOfStarsFormedFromProgenitor"] = np.where(prev >= 0, fp[np.maximum(prev, 0)], 0.0)
             f.attrs["StarsFormed"] = int(bm.size); f.attrs["StarMassFormed"] = float(bm.sum())
+        for name, sfr in sfr_by_object(a.rundir, a.N, snapshot_header(a.rundir, a.snapbase, a.N), sN, onow).items():
+            f[name]["SFR_Msun_per_yr"] = sfr; f[name]["SFR_Msun_per_yr"].attrs["WindowsMyr"] = np.array(SFR_WINDOWS_MYR)
+        f.attrs["SFRWindowsMyr"] = np.array(SFR_WINDOWS_MYR)
         f.attrs["Failures"] = fails
     print("baryon_flow_tables: %s, failures %d" % (out, fails))
     return 1 if fails else 0
