@@ -171,13 +171,61 @@
                 double a0 = td_share * td_s * td_amt[0];
                 double z_d = (a0 > 0) ? P[j].Metallicity[0] : local.Metallicity[0];
                 if(a0 != 0 && z_d > 0) {
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+                    for(kk = 0; kk < 8; kk++) { /* recycled fractions 8..: own flux below (STL-450) */
+#else
                     for(kk = 0; kk < N_METAL_ORIGIN_SLOTS; kk++) {
+#endif
                         double t_c = a0 * ((a0 > 0) ? CellP[j].MetalMassFrom[kk] : local.MetalMassFrom[kk]) / z_d;
                         if(t_c == 0) {continue;}
                         out.DMetalFrom[kk] += t_c;
                         #pragma omp atomic
                         CellP[j].DMetalFrom[kk] -= t_c;
                     }
+                }
+            }
+#endif
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+            { /* recycled fractions F_g (slots 8..): own passive-scalar flux, the metals' operator on grad F_g (direct gradient, as the extra
+                 species), one factor on the pair from the exclusive shares E_g = F_g - F_g+1 (E_0 = 1 - F_1): each cell gives at most
+                 its E_g / N, so every E_g stays >= 0 and 1 >= F_1 >= F_2 >= ... >= 0 (STL-450, STL-485a) */
+                const int G = STELLA_RECYCLING_GENERATIONS;
+                double r_amt[STELLA_RECYCLING_GENERATIONS], r_s = 1;
+                for(int g = 0; g < G; g++) {
+                    double F_i = local.MetalMassFrom[8+g], F_j = CellP[j].MetalMassFrom[8+g], ds = F_i - F_j, c_ = 0, gx = 0;
+                    r_amt[g] = 0;
+                    if(ds == 0) {continue;}
+                    for(k=0;k<3;k++) {double gd = ds * kernel.dp[k] * rinv*rinv; gx += gd * kernel.dp[k]; c_ += Face_Area_Vec[k] * gd;}
+                    c_ /= All.cf_atime;
+                    double ds_hll = MINMOD(ds, ds - gx);
+                    double c_corr = c_ + rho_ij * HLL_correction(ds_hll, 0, rho_ij, diffusion_wt) / (-diffusion_wt);
+                    c_ = MINMOD(1.5*c_, c_corr);
+                    double f_dir = Face_Area_Norm*ds*rinv/All.cf_atime;
+                    if((f_dir*c_ < 0) && (fabs(f_dir) > HLL_DIFFUSION_OVERSHOOT_FACTOR*fabs(c_))) {c_ = 0;}
+                    c_ *= -diffusion_wt * dt_td;
+                    if(c_ == 0) {continue;}
+                    double zl = 0.25 * DMIN(DMIN(local.Mass,P[j].Mass)*fabs(ds), DMAX(local.Mass*F_i, P[j].Mass*F_j));
+                    if(fabs(c_) > zl) {c_ *= zl/fabs(c_);}
+#ifndef HYDRO_SPH
+                    c_ = MINMOD(-ds * fabs(mdot_estimated) * dt_td, c_);
+#endif
+                    r_amt[g] = td_share * c_;
+                }
+                for(int g = 0; g <= G; g++) {
+                    double t_lo = (g > 0) ? r_amt[g-1] : 0, t_hi = (g < G) ? r_amt[g] : 0, a = t_lo - t_hi; /* into i of E_g */
+                    if(a == 0) {continue;}
+                    const MyFloat *Fd = (a > 0) ? CellP[j].MetalMassFrom : local.MetalMassFrom;
+                    double m_d = (a > 0) ? P[j].Mass : local.Mass, nd = (a > 0) ? CellP[j].TD_NumPairs : local.TD_NumPairs;
+                    double e_d = ((g > 0) ? Fd[8+g-1] : 1) - ((g < G) ? Fd[8+g] : 0);
+                    double lim = (1 - 1e-12) * DMAX(m_d * e_d, 0) / DMAX(nd, 1);
+                    if(fabs(a) * r_s > lim) {r_s = lim / fabs(a);}
+                }
+                for(int g = 0; g < G; g++) {
+                    double a = r_s * r_amt[g];
+                    if(a == 0) {continue;}
+                    out.DMetalFrom[8+g] += a;
+                    #pragma omp atomic
+                    CellP[j].DMetalFrom[8+g] -= a;
                 }
             }
 #endif

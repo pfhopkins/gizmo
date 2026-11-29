@@ -9,7 +9,8 @@
      0-3  metal mass by the channel that ejected it last (SN, AGB, wind, Ia): all metals of the ejecta (as before)
      4-7  fresh yields by the channel that made them: ejecta metals above the star's birth metals; birth metals that carried
           such a label keep it when the star returns them
-     8..  mass that has been inside a star at least 1, 2, ... STELLA_RECYCLING_GENERATIONS times */
+     8..  mass that has been inside a star at least 1, 2, ... STELLA_RECYCLING_GENERATIONS times; in pair diffusion its own passive-scalar
+          flux on grad of the fraction, bounded so that 1 >= F_1 >= F_2 ... >= 0 (turb/turbulent_diffusion.h); 4-7 move with total Z */
 
 #ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
 void stella_birth_record_add(int i, int iparent, double m_drawn_solar); /* star i just got its mass; iparent = the cell that spawned it (same rank) */

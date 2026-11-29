@@ -837,6 +837,13 @@ static void td_apply_and_clear(void)
                     #pragma omp atomic
                     CumulOriginToGas[k] -= x * P[i].Mass;
                     x = 0;}
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+                if(k >= 8 && x > 1 && CellP[i].DMetalFrom[k] > 0) { /* recycled fraction above 1 (excluded by the pair bound but for round-off): to 1, booked */
+                    if(x > 1 + 1e-12) {nlabfloor++;}
+                    #pragma omp atomic
+                    CumulOriginToGas[k] -= (x - 1) * P[i].Mass;
+                    x = 1;}
+#endif
                 CellP[i].MetalMassFrom[k] = x;
             }
 #endif
