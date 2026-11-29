@@ -11,7 +11,8 @@ For a current object c with main progenitor p (the catalogue's ...PrevNr; -1: no
   M_N(c) = M_P(p) + IN(c) - OUT(c), exact by construction, with
   IN : gas / stars carried by keys that were outside all objects at P (accreted from outside), carried by keys of
        another object at P (exchange), with no carrier, stars formed in place (new stars carried by gas keys of p),
-       gas spawned in place by stars of p (SN ejecta cells), gas gain in place (gas keys of p whose gas carriers in c
+       gas spawned in place by stars of p (SN ejecta cells, from the SNEjectaCells records: their keys come from a gas template,
+       so each recorded cell key enters the P side as a massless star-typed carrier in its star's P object), gas gain in place (gas keys of p whose gas carriers in c
        weigh more than the key did: ejecta received, merges into it)
   OUT: mass of p's keys now carried outside all objects (gas: outflow or stripped; stars: dissolved or stripped),
        now in another object (exchange), gas loss in place (gas keys of p whose carriers weigh less, or that vanished:
@@ -268,6 +269,36 @@ def sfr_by_object(rundir, N, hdr, sN, onow):
     return out
 
 
+def read_ejecta_cells(rundir, P, N):
+    """SN ejecta cells spawned in (P, N]: cell keys and the keys of their stars (birth_records_NNN.hdf5, group SNEjectaCells)"""
+    ck, sk = [], []
+    for k in range(P + 1, N + 1):
+        fn = os.path.join(rundir, "birth_records_%03d.hdf5" % k)
+        if not os.path.exists(fn):
+            continue
+        with h5py.File(fn, "r") as h:
+            if "SNEjectaCells" in h and h["SNEjectaCells/ParticleIDs"].shape[0]:
+                g = h["SNEjectaCells"]
+                ck.append(keys_of(g["ParticleIDs"][:], g["ParticleChildIDsNumber"][:])); sk.append(keys_of(g["StarIDs"][:], g["StarChildIDsNumber"][:]))
+    return (np.concatenate(ck), np.concatenate(sk)) if ck else (np.zeros(0, np.uint64), np.zeros(0, np.uint64))
+
+
+def add_ejecta_carriers(sP, ck, sk):
+    """P side plus one massless type-4 entry per ejecta-cell key (STL-510); returns it, the entries' indices, their stars' carriers"""
+    if ck.size == 0:
+        return sP, np.zeros(0, np.int64), np.zeros(0, np.int64)
+    scar = carriers(sP, {"key": sk})
+    n0 = sP["key"].size; nl = sP["lab"].shape[1]
+    a = {"key": np.concatenate([sP["key"], ck]), "mass": np.concatenate([sP["mass"], np.zeros(ck.size)]),
+         "type": np.concatenate([sP["type"], np.full(ck.size, 4, np.int8)]), "lab": np.concatenate([sP["lab"], np.zeros((ck.size, nl))]), "time": sP["time"]}
+    order = np.argsort(a["key"], kind="stable"); inv = np.empty_like(order); inv[order] = np.arange(order.size)
+    for k in ("key", "mass", "type", "lab"):
+        a[k] = a[k][order]
+    if np.any(a["key"][1:] == a["key"][:-1]):
+        raise SystemExit("baryon_flow_tables: an ejecta-cell key exists at P")
+    return a, inv[n0 + np.arange(ck.size)], np.where(scar >= 0, inv[np.maximum(scar, 0)], -1)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("rundir"); ap.add_argument("P", type=int); ap.add_argument("N", type=int)
@@ -278,6 +309,8 @@ def main():
     a = ap.parse_args()
     sP = read_snapshot(a.rundir, a.snapbase, a.P); sN = read_snapshot(a.rundir, a.snapbase, a.N)
     levP = read_levels(a.rundir, a.P); levN = read_levels(a.rundir, a.N)
+    ej_ck, ej_sk = read_ejecta_cells(a.rundir, a.P, a.N)
+    sP, ej_idx, ej_star = add_ejecta_carriers(sP, ej_ck, ej_sk)
     car = carriers(sP, sN)
     out = a.out or os.path.join(a.rundir, "groups_%03d" % a.N, "baryon_flow_%03d.hdf5" % a.N)
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
@@ -293,6 +326,8 @@ def main():
                 continue
             kN = levN[name]; ncur = kN[2].size
             oN = object_of(sN, kN); oP = object_of(sP, levP[name]) if name in levP else np.full(sP["key"].size, -1, np.int64)
+            if ej_idx.size:
+                oP[ej_idx] = np.where(ej_star >= 0, oP[np.maximum(ej_star, 0)], -1)  # an ejecta cell belongs to its star's object
             use_cat = (a.prog == "catalogue") and kN[3] is not None and name in levP
             prev = np.asarray(kN[3], np.int64) if use_cat else progenitor_by_mass(oP, oN, car, sN["mass"], ncur) if name in levP else np.full(ncur, -1, np.int64)
             nPo = max(int(oP.max()) + 1 if oP.size else 0, int(prev.max()) + 1 if ncur else 0, 1)
@@ -351,6 +386,7 @@ def main():
         for name, sfr in sfr_by_object(a.rundir, a.N, snapshot_header(a.rundir, a.snapbase, a.N), sN, onow).items():
             f[name]["SFR_Msun_per_yr"] = sfr; f[name]["SFR_Msun_per_yr"].attrs["WindowsMyr"] = np.array(SFR_WINDOWS_MYR)
         f.attrs["SFRWindowsMyr"] = np.array(SFR_WINDOWS_MYR)
+        f.attrs["SNEjectaCells"] = int(ej_ck.size)
         f.attrs["Failures"] = fails
     print("baryon_flow_tables: %s, failures %d" % (out, fails))
     return 1 if fails else 0

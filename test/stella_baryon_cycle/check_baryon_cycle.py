@@ -8,6 +8,7 @@
   restart OUT_A OUT_B T_STOP T_PREV : records of a run continued from restart files at T_STOP against the uninterrupted run
   replay OUT_B OUT_C          : a continuation replayed from the same restart files: no record twice, records = stars
   recycle OUT                 : a second recycling generation in the gas, formed through stars that formed from recycled gas
+  ejecta OUT LOG              : SN ejecta-cell records (SNEjectaCells) against the ORIGINSPAWN lines of the run (STL-510)
   diffuse OUT SNAP0           : own flux of the recycled fractions from a sharp step (label_snapshot.py recycled-step): bounds exact
   records_same OUT_A OUT_B [info] : all birth records of two runs identical (info: printed, not a bar)
 Prints PASS / FAIL lines; exit code 1 on any failure."""
@@ -332,6 +333,24 @@ def diffuse(out, snap0, control=None):
         "%d of %d cells; seeded: %d at 1, %d at 0.5" % (np.count_nonzero(mid), r1.size, np.count_nonzero(r0 == 1), np.count_nonzero(r0 == 0.5)))
 
 
+def ejecta(out, log):
+    """STL-510: every SN ejecta cell spawned (ORIGINSPAWN line) has one SNEjectaCells record with its star's key, a mass > 0 and a
+    cell key that is not a star key; the cell keys are unique."""
+    sp = [l.split() for l in open(log) if l.startswith("ORIGINSPAWN ")]
+    star_sp = sorted((int(r[1].split("=")[1]), int(r[2].split("=")[1])) for r in sp)
+    ck, sk, m = [], [], []
+    for fn in sorted(glob.glob(os.path.join(out, "birth_records_[0-9][0-9][0-9].hdf5"))):
+        with h5py.File(fn, "r") as f:
+            if "SNEjectaCells" not in f:
+                continue
+            g = f["SNEjectaCells"]
+            ck += list(zip(g["ParticleIDs"][:].tolist(), g["ParticleChildIDsNumber"][:].tolist()))
+            sk += list(zip(g["StarIDs"][:].tolist(), g["StarChildIDsNumber"][:].tolist())); m += g["Mass"][:].tolist()
+    bar("ejecta-cell records = spawned cells", len(sp) > 0 and len(ck) == len(sp), "%d records, %d ORIGINSPAWN lines" % (len(ck), len(sp)))
+    bar("record star keys = the spawning stars", sorted(sk) == star_sp)
+    bar("record masses > 0, cell keys unique and not star keys", all(x > 0 for x in m) and len(set(ck)) == len(ck) and not (set(ck) & set(sk)))
+
+
 def records_same(a, b, mode="bar"):
     ok, n, bad = records_equal(load_records(a)[0], load_records(b)[0])
     if mode == "info":
@@ -342,6 +361,6 @@ def records_same(a, b, mode="bar"):
 
 if __name__ == "__main__":
     {"same": same, "run": run, "roundtrip": roundtrip, "ledger": ledger, "spawn": spawn, "restart": restart, "replay": replay,
-     "recycle": recycle, "diffuse": diffuse, "records_same": records_same}[sys.argv[1]](*sys.argv[2:])
+     "recycle": recycle, "diffuse": diffuse, "ejecta": ejecta, "records_same": records_same}[sys.argv[1]](*sys.argv[2:])
     print("RESULT %s (%d failures: %s)" % ("PASS" if not FAILS else "FAIL", len(FAILS), FAILS))
     sys.exit(1 if FAILS else 0)

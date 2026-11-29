@@ -1257,6 +1257,15 @@ constexpr double STARFORGE_GMC_TURBINIT_CLOUD_MASS_FRACTION = 0.808;
 #error "STELLA_RECYCLING_GENERATIONS must be at least 1"
 #endif
 #define N_METAL_ORIGIN_SLOTS (8 + (STELLA_RECYCLING_GENERATIONS)) /* 4-7 fresh yields by the channel that made them; 8.. mass fraction that has been inside a star at least 1, 2, ... times */
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#define ORIGIN_LABELS_MFV_ADVECTION /* the labels move with the MFV mass flux, as the metals (STL-511) */
+#ifndef MFV_METAL_FLUX_ALL_SPECIES_TO_RECEIVER
+#error "STELLA_ORIGIN_LABELS_THROUGH_STARS under HYDRO_MESHLESS_FINITE_VOLUME needs MFV_METAL_FLUX_ALL_SPECIES_TO_RECEIVER: labels and metals move with the same flux (STL-513)"
+#endif
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+#error "STELLA_ORIGIN_LABELS_THROUGH_STARS with TURB_DIFF_METALS needs METALS_EXACT_PAIRWISE_EXCHANGE (MFM): the labels diffuse only in that exchange (STL-512)"
+#endif
 #else
 #define N_METAL_ORIGIN_SLOTS 4
 #endif

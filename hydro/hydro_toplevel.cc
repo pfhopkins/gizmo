@@ -237,6 +237,9 @@ struct INPUT_STRUCT_NAME
     MyFloat MetalMassFrom[N_METAL_ORIGIN_SLOTS];
 #endif
 #endif
+#ifdef ORIGIN_LABELS_MFV_ADVECTION
+    MyFloat MetalMassFrom[N_METAL_ORIGIN_SLOTS];
+#endif
     
 #ifdef CHIMES_TURB_DIFF_IONS
     MyDouble ChimesNIons[CHIMES_TOTSIZE];
@@ -363,6 +366,9 @@ struct OUTPUT_STRUCT_NAME
     int TD_NumEvals;
 #endif
 #if defined(METALS_EXACT_PAIRWISE_EXCHANGE) && defined(GALSF_RESOLVEDISM_FB)
+    MyFloat DMetalFrom[N_METAL_ORIGIN_SLOTS];
+#endif
+#ifdef ORIGIN_LABELS_MFV_ADVECTION
     MyFloat DMetalFrom[N_METAL_ORIGIN_SLOTS];
 #endif
 
@@ -537,6 +543,9 @@ static inline void particle2in_hydra(struct INPUT_STRUCT_NAME *in, int i, int lo
     for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {in->MetalMassFrom[k] = CellP[i].MetalMassFrom[k];}
 #endif
 #endif
+#ifdef ORIGIN_LABELS_MFV_ADVECTION
+    for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {in->MetalMassFrom[k] = CellP[i].MetalMassFrom[k];}
+#endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
     for(k=NUM_METAL_SPECIES;k<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;k++) {in->Metallicity[k] = return_ismdustchem_species_of_interest_for_diffusion_and_yields(i,k,0);}
 #endif
@@ -707,6 +716,11 @@ static inline void out2particle_hydra(struct OUTPUT_STRUCT_NAME *out, int i, int
 #else
     for(k=0;k<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;k++) {CellP[i].Dyield[k] += out->Dyield[k];}
 #endif
+#endif
+#ifdef ORIGIN_LABELS_MFV_ADVECTION
+    for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {if(out->DMetalFrom[k] != 0) {
+        #pragma omp atomic
+        CellP[i].DMetalFrom[k] += out->DMetalFrom[k];}}
 #endif
 
 #ifdef CHIMES_TURB_DIFF_IONS
@@ -1160,6 +1174,17 @@ void hydro_final_operations_and_cleanup(void)
 #endif
                 dMZ_clamp_loc += P[i].Mass * (P[i].Metallicity[0] - Z0_before) - Dy0;
             }
+#ifdef ORIGIN_LABELS_MFV_ADVECTION
+            for(int k = 0; k < N_METAL_ORIGIN_SLOTS; k++) { /* labels carried by the mass flux, applied as the metals; a value below zero (round-off) is set to 0 and booked */
+                if(CellP[i].DMetalFrom[k] == 0) {continue;}
+                double x = CellP[i].MetalMassFrom[k] + CellP[i].DMetalFrom[k] / P[i].Mass;
+                if(x < 0) {
+                    #pragma omp atomic
+                    CumulOriginToGas[k] -= x * P[i].Mass;
+                    x = 0;}
+                CellP[i].MetalMassFrom[k] = x; CellP[i].DMetalFrom[k] = 0;
+            }
+#endif
 #ifdef TEST_PRINT_DIFFUSION_H_CLOSURE
             {double f_ = 0; int fired_ = 0; /* a floor fired: some slot's mass differs from m X + Dyield by more than 1e-12 m */
              for(int k = 0; k < NUM_METAL_SPECIES; k++) {double e_ = fabs(P[i].Mass * P[i].Metallicity[k] - th_pre[k]); f_ += e_; if(e_ > 1e-12 * P[i].Mass) {fired_ = 1;}}
@@ -1446,6 +1471,9 @@ void hydro_force_initial_operations_preloop(void)
 #endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
             for(int k=0;k<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;k++) {CellP[i].Dyield[k] = 0;}
+#endif
+#ifdef ORIGIN_LABELS_MFV_ADVECTION
+            for(int k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {CellP[i].DMetalFrom[k] = 0;}
 #endif
 #if defined(RT_SOLVER_EXPLICIT)
 #if defined(RT_EVOLVE_ENERGY)

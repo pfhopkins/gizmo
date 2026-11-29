@@ -32,6 +32,7 @@ struct stella_birth_record {
     double metals[NUM_METAL_SPECIES];      /* the star's mass-weighted donor composition, layout as P[].Metallicity */
     double origin[N_METAL_ORIGIN_SLOTS];   /* origin labels: the star's (STELLA_ORIGIN_LABELS_THROUGH_STARS) else the parent cell's slots 0-3 */
     long long host[3];                     /* subhalo, cloud, cluster of the latest catalogue; -1: filled afterwards (scripts/baryon_flow_tables.py) */
+    long long kind;                        /* 0: a star; 1: an SN ejecta cell (key = the cell's, parent = the star's, mass = the cell's) */
 };
 
 static std::vector<stella_birth_record> BirthRecords; /* this rank's records since the last snapshot */
@@ -57,6 +58,20 @@ void stella_birth_record_add(int i, int iparent, double m_drawn_solar)
     if(iparent >= 0 && P[iparent].Type == 0) {for(int k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {r.origin[k] = CellP[iparent].MetalMassFrom[k];}}
 #endif
     r.host[0] = r.host[1] = r.host[2] = -1;
+    #pragma omp critical (stella_birth_records)
+    BirthRecords.push_back(r);
+}
+
+/* SN ejecta cell j just spawned from star i (GALSF_RESOLVEDISM_SN_SPAWN): its key comes from a gas template, so the flow tables
+   need this record to class it as gas spawned by the star (STL-510) */
+void stella_ejecta_cell_record_add(int j, int i)
+{
+    stella_birth_record r; memset(&r, 0, sizeof(r));
+    r.kind = 1; r.time = All.Time; r.id = P[j].ID; r.child = P[j].ID_child_number; r.generation = P[j].ID_generation;
+    r.parent_id = P[i].ID; r.parent_child = P[i].ID_child_number; r.mass = P[j].Mass;
+    for(int k = 0; k < 3; k++) {r.pos[k] = P[j].Pos[k]; r.vel[k] = P[j].Vel[k] / All.cf_atime;}
+    for(int k = 0; k < NUM_METAL_SPECIES; k++) {r.metals[k] = P[j].Metallicity[k];}
+    for(int k = 0; k < 3; k++) {r.host[k] = -1;}
     #pragma omp critical (stella_birth_records)
     BirthRecords.push_back(r);
 }
@@ -90,7 +105,9 @@ void stella_birth_records_write(int num)
     BirthRecords.clear(); BirthRecords.shrink_to_fit();
     if(ThisTask != 0) {return;}
     std::sort(all.begin(), all.end(), [](const stella_birth_record &a, const stella_birth_record &b) { /* order independent of the rank count */
-        if(a.time != b.time) {return a.time < b.time;} if(a.id != b.id) {return a.id < b.id;} return a.child < b.child;});
+        if(a.kind != b.kind) {return a.kind < b.kind;} if(a.time != b.time) {return a.time < b.time;} if(a.id != b.id) {return a.id < b.id;} return a.child < b.child;});
+    std::vector<stella_birth_record> ej; /* SN ejecta cells: their own group */
+    {size_t ns = 0; while(ns < all.size() && all[ns].kind == 0) {ns++;} ej.assign(all.begin() + ns, all.end()); all.resize(ns); ntot = (long long)ns;}
     char fname[DEFAULT_PATH_BUFFERSIZE_TOUSE]; snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/birth_records_%03d.hdf5", All.OutputDir, num);
     hid_t f = H5Fcreate(fname, H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
     if(f < 0) {printf("BIRTH RECORDS: cannot create %s\n", fname); endrun(1232);}
@@ -124,6 +141,15 @@ void stella_birth_records_write(int num)
     col_l("HostSubhaloNr", 1, [](const stella_birth_record &r, int) {return r.host[0];});
     col_l("HostCloudNr", 1, [](const stella_birth_record &r, int) {return r.host[1];});
     col_l("HostClusterNr", 1, [](const stella_birth_record &r, int) {return r.host[2];});
+    {
+        hid_t g = H5Gcreate2(f, "SNEjectaCells", H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT); const hsize_t ne = ej.size();
+        std::vector<double> t(ne), m(ne); std::vector<unsigned long long> a1(ne), a2(ne), a3(ne), a4(ne);
+        for(hsize_t r = 0; r < ne; r++) {t[r] = ej[r].time; m[r] = ej[r].mass; a1[r] = ej[r].id; a2[r] = ej[r].child; a3[r] = ej[r].parent_id; a4[r] = ej[r].parent_child;}
+        br_write(g, "Time", H5T_NATIVE_DOUBLE, t.data(), ne, 1); br_write(g, "Mass", H5T_NATIVE_DOUBLE, m.data(), ne, 1);
+        br_write(g, "ParticleIDs", H5T_NATIVE_ULLONG, a1.data(), ne, 1); br_write(g, "ParticleChildIDsNumber", H5T_NATIVE_ULLONG, a2.data(), ne, 1);
+        br_write(g, "StarIDs", H5T_NATIVE_ULLONG, a3.data(), ne, 1); br_write(g, "StarChildIDsNumber", H5T_NATIVE_ULLONG, a4.data(), ne, 1);
+        H5Gclose(g);
+    }
     hid_t sa = H5Screate(H5S_SCALAR);
     hid_t a = H5Acreate2(f, "Time", H5T_NATIVE_DOUBLE, sa, H5P_DEFAULT, H5P_DEFAULT); H5Awrite(a, H5T_NATIVE_DOUBLE, &All.Time); H5Aclose(a);
     a = H5Acreate2(f, "NumRecords", H5T_NATIVE_LLONG, sa, H5P_DEFAULT, H5P_DEFAULT); H5Awrite(a, H5T_NATIVE_LLONG, &ntot); H5Aclose(a);

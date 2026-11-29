@@ -398,6 +398,9 @@ int hydro_force_evaluate(int target, int mode, int *exportflag, int *exportnodec
 #ifdef METALS   /* if we have mass fluxes, we need to have metal fluxes if we're using them (or any other passive scalars) */
                 if(Fluxes.rho > 0) {for(k=0;k<NUM_METAL_SPECIES;k++) {out.Dyield[k] += FluxCorrectionFactor_to_i * (P[j].Metallicity[k] - local.Metallicity[k]) * dmass_holder;}}
 #endif
+#ifdef ORIGIN_LABELS_MFV_ADVECTION /* the labels with the same flux as the metals (STL-511) */
+                if(Fluxes.rho > 0) {for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {out.DMetalFrom[k] += FluxCorrectionFactor_to_i * (CellP[j].MetalMassFrom[k] - local.MetalMassFrom[k]) * dmass_holder;}}
+#endif
 #endif
                 out.Acc += FluxCorrectionFactor_to_i * Fluxes.v;
                 out.DtInternalEnergy += FluxCorrectionFactor_to_i * Fluxes.p;
@@ -490,7 +493,18 @@ int hydro_force_evaluate(int target, int mode, int *exportflag, int *exportnodec
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                     CellP[j].DtMass -= FluxCorrectionFactor_to_j * Fluxes.rho; /* GravWorkTerm: i repays the whole transfer it made above */
 #ifdef METALS       /* if we have mass fluxes, we need to have metal fluxes if we're using them (or any other passive scalars) */
+#ifdef MFV_METAL_FLUX_ALL_SPECIES_TO_RECEIVER
+                    if(Fluxes.rho < 0) {for(k=0;k<NUM_METAL_SPECIES;k++) { /* every species, accumulated (STL-513: the line below writes only the slot k left by the last loop, k = 3, and overwrites) */
+                        #pragma omp atomic
+                        CellP[j].Dyield[k] += FluxCorrectionFactor_to_j * (P[j].Metallicity[k] - local.Metallicity[k]) * dmass_holder;}}
+#else
                     if(Fluxes.rho < 0) {CellP[j].Dyield[k] = FluxCorrectionFactor_to_j * (P[j].Metallicity[k] - local.Metallicity[k]) * dmass_holder;}
+#endif
+#endif
+#ifdef ORIGIN_LABELS_MFV_ADVECTION
+                    if(Fluxes.rho < 0) {for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {
+                        #pragma omp atomic
+                        CellP[j].DMetalFrom[k] += FluxCorrectionFactor_to_j * (CellP[j].MetalMassFrom[k] - local.MetalMassFrom[k]) * dmass_holder;}}
 #endif
 #endif
                     CellP[j].HydroAccel -= FluxCorrectionFactor_to_j * Fluxes.v;
