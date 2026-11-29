@@ -29,7 +29,7 @@
 #endif
 #include "../../declarations/resolvedism_dgr.h"
 #include "sgchem_hminus_bands.h"
-#if defined(SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS) && (defined(SGCHEM_FORTRAN) || !defined(GALSF_RESOLVEDISM_G0_VARIABLE) || !defined(GALSF_RESOLVEDISM_OPT_VARIABLE) || !defined(GALSF_RESOLVEDISM_NUV_VARIABLE) || !(defined(EXPERIMENTAL_RADIATION_DISJOINT_BANDS) || defined(GALSF_RESOLVEDISM_CELL_FLUX_6_8EV_TOTAL)) || defined(TREE_RAY) || defined(RADTRANSFER))
+#if defined(SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS) && (defined(SGCHEM_FORTRAN) || !defined(GALSF_RESOLVEDISM_G0_VARIABLE) || !defined(GALSF_RESOLVEDISM_OPT_VARIABLE) || !defined(GALSF_RESOLVEDISM_NUV_VARIABLE) || !(defined(GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT) || defined(GALSF_RESOLVEDISM_CELL_FLUX_6_8EV_TOTAL)) || defined(TREE_RAY) || defined(RADTRANSFER))
 #error "SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS needs the C++ backend and the tree band fields: GALSF_RESOLVEDISM_G0_VARIABLE with RT_NUV and RT_OPTICAL_NIR (or GALSF_RESOLVEDISM_RADPRESSURE), not TREE_RAY/RADTRANSFER"
 #endif
 #include "../../declarations/resolvedism_depletion.h"
@@ -394,7 +394,7 @@ void chem_fill_inputs(int target, struct ChemInputs *in)
     }
 
     double u_nuv36 = 0, u_opt = 0; int has_nuv36 = 0, has_opt = 0;
-#if defined(GALSF_RESOLVEDISM_NUV_VARIABLE) && !defined(TREE_RAY) && (defined(EXPERIMENTAL_RADIATION_DISJOINT_BANDS) || defined(GALSF_RESOLVEDISM_CELL_FLUX_6_8EV_TOTAL))
+#if defined(GALSF_RESOLVEDISM_NUV_VARIABLE) && !defined(TREE_RAY) && (defined(GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT) || defined(GALSF_RESOLVEDISM_CELL_FLUX_6_8EV_TOTAL))
     { /* 3.4-6 eV: NUV_flux minus its 6-8 eV part (NUV_flux is 3.4-6 eV with disjoint bands) */
         double s = 0; for(i = 0; i < NPIX; i++) {s += CellP[target].NUV_flux[i];}
 #ifdef GALSF_RESOLVEDISM_CELL_FLUX_6_8EV_TOTAL

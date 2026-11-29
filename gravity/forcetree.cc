@@ -2957,7 +2957,7 @@ int force_treeevaluate(int target, int mode, int *exportflag, int *exportnodecou
                 const double uv_lum = (mass_stellarlum[RT_FREQ_BIN_FUV_6_8EV] + mass_stellarlum[RT_FREQ_BIN_PHOTOELECTRIC]) * RESOLVEDISM_STELLAR_LUM_TO_CGS; /* 6-13.6 eV */
                 const double lw_lum = mass_stellarlum[RT_FREQ_BIN_LYMAN_WERNER] * RESOLVEDISM_STELLAR_LUM_TO_CGS;
 #ifdef RT_NUV
-#ifdef EXPERIMENTAL_RADIATION_DISJOINT_BANDS
+#ifdef GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT
                 const double nuv_lum = DMAX(0., mass_stellarlum[RT_FREQ_BIN_NUV] - mass_stellarlum[RT_FREQ_BIN_FUV_6_8EV]) * RESOLVEDISM_STELLAR_LUM_TO_CGS; /* 3.4-6 eV: 6-8 eV is in uv_lum */
 #else
                 const double nuv_lum = mass_stellarlum[RT_FREQ_BIN_NUV] * RESOLVEDISM_STELLAR_LUM_TO_CGS;
