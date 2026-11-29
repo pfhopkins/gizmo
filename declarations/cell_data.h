@@ -233,7 +233,7 @@ extern struct gas_cell_data
     int TD_NumPairs; /*!< exchange evaluations that can touch this cell in this hydro pass, counted in the gradient pass */
     int TD_Touched; /*!< Dyield or TD_NumPairs written in this hydro pass */
 #ifdef GALSF_RESOLVEDISM_FB
-    MyFloat DMetalFrom[N_METAL_ORIGIN_SLOTS]; /*!< pair exchange of the metal-origin labels booked in this hydro pass (they move with the total-Z exchange) */
+    MyFloat DMetalFrom[N_METAL_ORIGIN_SLOTS]; /*!< pair exchange of the metal-origin labels booked in this hydro pass (with the total-Z exchange; recycled fractions 8.. by their own flux) */
 #endif
 #ifdef TEST_PRINT_DIFFUSION_H_CLOSURE
     int TD_NumEvals; /*!< test: exchange evaluations booked to this cell in this hydro pass */
