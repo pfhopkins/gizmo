@@ -229,6 +229,9 @@ extern struct gas_cell_data
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
     MyFloat Dyield[NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION];
 #endif
+#ifdef ORIGIN_LABELS_MFV_ADVECTION
+    MyFloat DMetalFrom[N_METAL_ORIGIN_SLOTS]; /*!< labels carried by the MFV mass flux in this hydro pass (STL-511) */
+#endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     int TD_NumPairs; /*!< exchange evaluations that can touch this cell in this hydro pass, counted in the gradient pass */
     int TD_Touched; /*!< Dyield or TD_NumPairs written in this hydro pass */

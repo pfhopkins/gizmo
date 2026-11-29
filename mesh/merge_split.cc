@@ -636,6 +636,9 @@ void merge_and_split_particles(void)
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
             {int kd_sp; for(kd_sp=0;kd_sp<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;kd_sp++) {CellP[j_sp].Dyield[kd_sp] = 0;}}
 #endif
+#ifdef ORIGIN_LABELS_MFV_ADVECTION
+            for(int c_ = 0; c_ < N_METAL_ORIGIN_SLOTS; c_++) {CellP[j_sp].DMetalFrom[c_] = 0;}
+#endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
             CellP[j_sp].TD_NumPairs = 0; CellP[j_sp].TD_Touched = 0; /* nothing booked to the new cell */
 #ifdef GALSF_RESOLVEDISM_FB
@@ -672,6 +675,9 @@ void merge_and_split_particles(void)
              P[j_sp].Metallicity[0] = zs_sp;}
             /* star bookkeeping: mass moves star -> new cell atomically here */
             P[i_sp].Mass -= P[j_sp].Mass;
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
+            stella_ejecta_cell_record_add(j_sp, i_sp);
+#endif
 #if defined(GALSF_RESOLVEDISM_FB) && defined(METALS)
             CumulMetalYieldToGas += P[j_sp].Mass * P[j_sp].Metallicity[0]; CumulMetalEjectedFromStars += P[j_sp].Mass * P[i_sp].Metallicity[0]; /* metal ledger, as the kernel deposit */
             for(int c_ = 0; c_ < N_METAL_ORIGIN_SLOTS; c_++) {CellP[j_sp].MetalMassFrom[c_] = 0;} /* the ejecta cell's metals are SN metals, not the template cell's labels (STL-336) */

@@ -18,6 +18,7 @@ size_t stella_birth_records_record_size(void);                          /* resta
 size_t stella_birth_records_restart_bytes(void);                        /* restart file: size of this rank's pending records */
 void *stella_birth_records_restart_buffer(size_t nbytes);               /* restart file: the pending records, resized to nbytes */
 void stella_birth_records_write(int num);                               /* collective: all pending records -> birth_records_NNN.hdf5 */
+void stella_ejecta_cell_record_add(int j, int i);                       /* SN ejecta cell j spawned from star i -> group SNEjectaCells */
 #endif
 
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
