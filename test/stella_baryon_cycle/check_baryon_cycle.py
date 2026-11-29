@@ -293,10 +293,23 @@ def recycle(out):
     ledger(out, 8, 9)
 
 
-def diffuse(out, snap0):
+def n_between(out):
+    """cells of the last snapshot with F_1 more than 1e-6 from the seeded values 0, 0.5, 1"""
+    with h5py.File(last_snapshot(out), "r") as f:
+        r1 = f["PartType0/MetalOrigin"][:, 8].astype(np.float64)
+    return int(np.count_nonzero((np.abs(r1) > 1e-6) & (np.abs(r1 - 0.5) > 1e-6) & (np.abs(r1 - 1) > 1e-6))), r1.size
+
+
+def diffuse(out, snap0, control=None):
     """D16 (STL-450): recycled fractions move by their own bounded flux. From a sharp step every snapshot keeps 0 <= F_g <= 1 and
     F_1 >= F_2 >= F_3 exactly (float32 rounding is monotone), the ledger closes, the in-code counts stay zero, and the flux is
-    exercised: cells with F_1 strictly between the seeded values 0, 0.5, 1."""
+    exercised: cells with F_1 strictly between the seeded values 0, 0.5, 1; with CONTROL (the same run with
+    TurbDiffusionCoefficient 0) at least 10 more such cells than there, so star formation, feedback and merge/split are not counted."""
+    if not glob.glob(os.path.join(out, "snapshot_[0-9]*.hdf5")):
+        bar("snapshots present", False); return
+    if control is not None:
+        n, _ = n_between(out); nc, _ = n_between(control)
+        bar("own flux exercised: >= 10 more cells with F_1 between the seeded values than without diffusion", n - nc >= 10, "%d with, %d without" % (n, nc))
     rows = ledger_rows(out)
     worst = max(max(abs(x) for x in r[0]) for r in rows) if rows else 1
     bar("origin ledger closes, all slots (<= 1e-12)", worst <= 1e-12, "%d rows, worst |dL|/S %.3e" % (len(rows), worst))
