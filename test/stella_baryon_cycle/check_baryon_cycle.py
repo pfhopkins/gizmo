@@ -194,7 +194,8 @@ def load_records(out):
         with h5py.File(fn, "r") as f:
             n = int(f.attrs["NumRecords"])
             for k in f.keys():
-                cols.setdefault(k, []).append(f[k][()])
+                if isinstance(f[k], h5py.Dataset):  # group SNEjectaCells: mode ejecta
+                    cols.setdefault(k, []).append(f[k][()])
             src += [os.path.basename(fn)] * n
     cols = {k: np.concatenate(v) for k, v in cols.items()}
     cols["key"] = keys(cols["ParticleIDs"], cols["ParticleChildIDsNumber"]) if cols else np.zeros(0, np.uint64)

@@ -1013,9 +1013,6 @@ void init(void)
 #ifdef GALSF_RESOLVEDISM_FB
         if(RestartFlag == 0) {for(j=0;j<N_METAL_ORIGIN_SLOTS;j++) {CellP[i].MetalMassFrom[j] = 0;}} /* ICs carry no labels: the MetalOrigin block is read only from snapshots */
 #endif
-#ifdef ORIGIN_LABELS_MFV_ADVECTION
-        for(j=0;j<N_METAL_ORIGIN_SLOTS;j++) {CellP[i].DMetalFrom[j] = 0;}
-#endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
         for(j=0;j<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;j++) {CellP[i].Dyield[j] = 0;}
         CellP[i].TD_NumPairs = 0; CellP[i].TD_Touched = 0;
