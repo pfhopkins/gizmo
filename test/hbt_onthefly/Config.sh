@@ -1,4 +1,5 @@
 OUTPUT_IN_DOUBLEPRECISION
+INPUT_IN_DOUBLEPRECISION           # the ICs are double (make_hbt_onthefly_ics.py) and the snapshot runs read double snapshots
 FOF
 FOF_PRIMARY_LINK_TYPES=2
 FOF_SECONDARY_LINK_TYPES=16

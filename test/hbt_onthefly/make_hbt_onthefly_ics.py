@@ -37,7 +37,7 @@ def main():
         h.attrs["NumPart_ThisFile"] = [0, n, 0, 0, 0, 0]; h.attrs["NumPart_Total"] = [0, n, 0, 0, 0, 0]
         h.attrs["NumPart_Total_HighWord"] = [0] * 6; h.attrs["MassTable"] = [0.0] * 6
         h.attrs["Time"] = 0.0; h.attrs["Redshift"] = 0.0; h.attrs["BoxSize"] = 100.0; h.attrs["NumFilesPerSnapshot"] = 1
-        h.attrs["Omega0"] = 1.0; h.attrs["OmegaLambda"] = 0.0; h.attrs["HubbleParam"] = 1.0
+        h.attrs["Omega0"] = 1.0; h.attrs["OmegaLambda"] = 0.0; h.attrs["HubbleParam"] = 1.0; h.attrs["Flag_DoublePrecision"] = 1   # fields are float64
         for k in ("Flag_Sfr", "Flag_Cooling", "Flag_StellarAge", "Flag_Metals", "Flag_Feedback"):
             h.attrs[k] = 0
         g = f.create_group("PartType1")
