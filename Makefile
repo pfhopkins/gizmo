@@ -1136,6 +1136,7 @@ RUMI_REPO   ?= https://github.com/Ulli1991/rumi-cpp.git
 RUMI_BRANCH ?= main
 STELLA_DEPS_PREFIX ?= $(HOME)/.stella-deps
 ifeq ($(strip $(RUMI_LIB_DIR)),)
+$(if $(strip $(KOKKOS_ROOT)),,$(error STARS_INTEGRATED_BY_RUMI: set RUMI_LIB_DIR, or KOKKOS_ROOT for the default install of scripts/get_stella_deps.sh --rumi))
 RUMI_LIB_DIR := $(STELLA_DEPS_PREFIX)/rumi-$(RUMI_BRANCH)-kokkos-$(shell printf '%s' '$(KOKKOS_ROOT)' | cksum | cut -d' ' -f1)
 endif
 ifeq ($(MAKECMDGOALS),rumi-path)
@@ -1145,10 +1146,7 @@ rumi-path:
 endif
 endif
 ifeq (STARS_INTEGRATED_BY_RUMI,$(findstring STARS_INTEGRATED_BY_RUMI,$(CONFIGVARS)))
-ifneq ($(filter clean rumi-path,$(MAKECMDGOALS)),)
-RUMI_LIB_INCL =
-RUMI_LIB_LIBS =
-else
+ifneq ($(filter-out clean rumi-path,$(MAKECMDGOALS))$(if $(MAKECMDGOALS),,all),)
 $(if $(wildcard $(RUMI_LIB_DIR)/rumi-lib.mk),,$(error STARS_INTEGRATED_BY_RUMI: no RUMI++ install at RUMI_LIB_DIR=$(RUMI_LIB_DIR); run scripts/get_stella_deps.sh --rumi or set RUMI_LIB_DIR))
 include $(RUMI_LIB_DIR)/rumi-lib.mk
 # interface check: the installed librumi.a must embed the API version rumi_coupling.cc is written for
@@ -1159,13 +1157,19 @@ ifneq ($(RUMI_LIB_API),$(RUMI_COUPLING_API))
 $(error STARS_INTEGRATED_BY_RUMI: $(RUMI_LIB_DIR)/lib/librumi.a has RUMI++ interface version '$(RUMI_LIB_API)' ($(RUMI_LIB_ID)), galaxy_sf/rumi_coupling.cc expects '$(RUMI_COUPLING_API)': rebuild RUMI++ at the matching version)
 endif
 $(info RUMI++ library: $(RUMI_LIB_ID))
-$(info RUMI++ install: $(or $(shell sed -n 's/^\(commit\|mstar\|branch\): /\1=/p' $(RUMI_LIB_DIR)/rumi.stamp 2> /dev/null | tr '\n' ' '),no rumi.stamp (an install not made by scripts/get_stella_deps.sh)))
+RUMI_STAMP := $(strip $(shell sed -n 's/^\(commit\|mstar\|branch\): /\1=/p' $(RUMI_LIB_DIR)/rumi.stamp 2> /dev/null | tr '\n' ' '))
+ifeq ($(MAKELEVEL),0)
+$(info RUMI++ install: $(or $(RUMI_STAMP),no rumi.stamp (an install not made by scripts/get_stella_deps.sh)))
+endif
 RUMI_LIB_INCL += -DRUMI_LIB_ID_MK='"$(RUMI_LIB_ID)"'
-RUMI_LIB_INCL += -DRUMI_INSTALL_STAMP='"$(shell sed -n 's/^\(commit\|mstar\|branch\): /\1=/p' $(RUMI_LIB_DIR)/rumi.stamp 2> /dev/null | tr '\n' ' ')"'
+RUMI_LIB_INCL += -DRUMI_INSTALL_STAMP='"$(or $(RUMI_STAMP),no rumi.stamp)"'
 ifeq ($(RUMI_LIB_MPI),ON)
 RUMI_LIB_INCL += -DRUMI_LIB_HAS_MPI
 endif
 RUMI_LIB_DEP = $(RUMI_LIB_DIR)/lib/librumi.a
+else
+RUMI_LIB_INCL =
+RUMI_LIB_LIBS =
 endif
 OBJS    += galaxy_sf/rumi_coupling.o galaxy_sf/stella_star_mergers.o
 else
@@ -1174,7 +1178,7 @@ RUMI_LIB_LIBS =
 endif
 
 # a reinstalled RUMI++ library recompiles the coupling (it embeds the library's id) and relinks
-galaxy_sf/rumi_coupling.o: $(RUMI_LIB_DEP)
+galaxy_sf/rumi_coupling.o: $(RUMI_LIB_DEP) $(if $(RUMI_LIB_DEP),$(wildcard $(RUMI_LIB_DIR)/rumi.stamp))
 
 # HEALPix library for the RT_USE_TREECOL_FOR_NH angular column bins
 ifeq (NEED_HEALPIX,$(findstring NEED_HEALPIX,$(CONFIGVARS)))
