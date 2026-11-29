@@ -8,6 +8,7 @@
   restart OUT_A OUT_B T_STOP T_PREV : records of a run continued from restart files at T_STOP against the uninterrupted run
   replay OUT_B OUT_C          : a continuation replayed from the same restart files: no record twice, records = stars
   recycle OUT                 : a second recycling generation in the gas, formed through stars that formed from recycled gas
+  diffuse OUT SNAP0           : own flux of the recycled fractions from a sharp step (label_snapshot.py recycled-step): bounds exact
   records_same OUT_A OUT_B [info] : all birth records of two runs identical (info: printed, not a bar)
 Prints PASS / FAIL lines; exit code 1 on any failure."""
 import glob, os, sys
@@ -106,6 +107,7 @@ def run(out, nslots):
     n_above = max(float(r[5 + 2 * nl]) for r in rows); n_neg = max(float(r[6 + 2 * nl]) for r in rows)
     bar("origin ledger closes, all slots", worst <= 1e-12, "%d rows, worst |dL|/S %.3e" % (len(rows), worst))
     bar("no cell above Z, none below zero", n_above == 0 and n_neg == 0, "above %g, below zero %g" % (n_above, n_neg))
+    incode_counts(ledger_rows(out))
     tot = (gm[:, None] * mo).sum(0)
     print("gas mass by slot [code]: " + " ".join("%.4e" % x for x in tot))
     bar("gas holds recycled mass (slot 8)", tot[8] > 0)
@@ -137,14 +139,25 @@ def roundtrip(a, b, stars="labels"):
 
 
 def ledger_rows(out):
-    """mass_balance_origin.txt rows: (dL/S by slot, gas by slot, cells above Z, cells below zero)."""
+    """mass_balance_origin.txt rows: (dL/S by slot, gas by slot, cells above Z, cells below zero, cells with fresh yields above Z,
+    cells with recycled fractions out of order or outside [0, 1]; the last two -1 where the build does not write them)."""
     rows = []
     for l in open(os.path.join(out, "mass_balance_origin.txt")):
         if not l.strip() or l.startswith("#"):
             continue
         r = l.split(); nl = (len(r) - 8) // 3; f = [float(x) for x in r[5:]]
-        rows.append((f[:nl], f[nl:2 * nl], f[2 * nl], f[2 * nl + 1]))
+        ex = (f[3 * nl + 3], f[3 * nl + 4]) if len(f) == 3 * nl + 5 else (-1.0, -1.0)
+        rows.append((f[:nl], f[nl:2 * nl], f[2 * nl], f[2 * nl + 1]) + ex)
     return rows
+
+
+def incode_counts(rows):
+    """in-code counts of cells with fresh yields above Z and with recycled fractions out of order (STL-485b, STL-450)"""
+    if rows and rows[0][4] >= 0:
+        bar("in-code ledger: no cell with fresh yields above Z, none with recycled fractions out of order (every row)",
+            max(r[4] for r in rows) == 0 and max(r[5] for r in rows) == 0, "fresh %g, recycled %g" % (max(r[4] for r in rows), max(r[5] for r in rows)))
+    else:
+        bar("in-code ledger counts written", False)
 
 
 def last_snapshot(out):
@@ -159,6 +172,7 @@ def ledger(out, *need):
     worst = max(max(abs(x) for x in r[0]) for r in rows)
     bar("origin ledger closes, all slots (<= 1e-12)", worst <= 1e-12, "worst |dL|/S %.3e" % worst)
     bar("no cell above Z, none below zero", max(r[2] for r in rows) == 0 and max(r[3] for r in rows) == 0)
+    incode_counts(rows)
     with h5py.File(last_snapshot(out), "r") as f:
         g = f["PartType0"]; m = g["Masses"][:].astype(np.float64); mo = g["MetalOrigin"][:].astype(np.float64); z = g["Metallicity"][:, 0].astype(np.float64)
     tot = (m[:, None] * mo).sum(0)
@@ -279,6 +293,32 @@ def recycle(out):
     ledger(out, 8, 9)
 
 
+def diffuse(out, snap0):
+    """D16 (STL-450): recycled fractions move by their own bounded flux. From a sharp step every snapshot keeps 0 <= F_g <= 1 and
+    F_1 >= F_2 >= F_3 exactly (float32 rounding is monotone), the ledger closes, the in-code counts stay zero, and the flux is
+    exercised: cells with F_1 strictly between the seeded values 0, 0.5, 1."""
+    rows = ledger_rows(out)
+    worst = max(max(abs(x) for x in r[0]) for r in rows) if rows else 1
+    bar("origin ledger closes, all slots (<= 1e-12)", worst <= 1e-12, "%d rows, worst |dL|/S %.3e" % (len(rows), worst))
+    bar("no cell above Z, none below zero", bool(rows) and max(r[2] for r in rows) == 0 and max(r[3] for r in rows) == 0)
+    incode_counts(rows)
+    snaps = sorted(glob.glob(os.path.join(out, "snapshot_[0-9]*.hdf5")))
+    bad = []
+    for fn in snaps:
+        with h5py.File(fn, "r") as f:
+            r = f["PartType0/MetalOrigin"][:, 8:]
+        if not (np.all(r >= 0) and np.all(r <= 1) and np.all(r[:, :-1] >= r[:, 1:])):
+            bad.append(os.path.basename(fn))
+    bar("every snapshot: 0 <= F_g <= 1, F_1 >= F_2 >= ... exactly", len(snaps) > 1 and not bad, "%d snapshots, failing %s" % (len(snaps), bad))
+    with h5py.File(snap0, "r") as f:
+        r0 = f["PartType0/MetalOrigin"][:, 8].astype(np.float64)
+    with h5py.File(snaps[-1], "r") as f:
+        r1 = f["PartType0/MetalOrigin"][:, 8].astype(np.float64)
+    mid = (np.abs(r1) > 1e-6) & (np.abs(r1 - 0.5) > 1e-6) & (np.abs(r1 - 1) > 1e-6)
+    bar("own flux exercised: >= 10 cells with F_1 between the seeded values", np.count_nonzero(mid) >= 10,
+        "%d of %d cells; seeded: %d at 1, %d at 0.5" % (np.count_nonzero(mid), r1.size, np.count_nonzero(r0 == 1), np.count_nonzero(r0 == 0.5)))
+
+
 def records_same(a, b, mode="bar"):
     ok, n, bad = records_equal(load_records(a)[0], load_records(b)[0])
     if mode == "info":
@@ -289,6 +329,6 @@ def records_same(a, b, mode="bar"):
 
 if __name__ == "__main__":
     {"same": same, "run": run, "roundtrip": roundtrip, "ledger": ledger, "spawn": spawn, "restart": restart, "replay": replay,
-     "recycle": recycle, "records_same": records_same}[sys.argv[1]](*sys.argv[2:])
+     "recycle": recycle, "diffuse": diffuse, "records_same": records_same}[sys.argv[1]](*sys.argv[2:])
     print("RESULT %s (%d failures: %s)" % ("PASS" if not FAILS else "FAIL", len(FAILS), FAILS))
     sys.exit(1 if FAILS else 0)
