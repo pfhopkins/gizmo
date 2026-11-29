@@ -1,6 +1,7 @@
 /* Copyright (c) 2026 Ulrich Steinwandel
  * Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
-/* Startup check of the installed Stella tables against the hashes this source version expects.
+/* Startup record and check of the installed Stella tables (no pinned version): each file is checked against the hash its
+ * install recorded (stella_tables.stamp next to the resolved file) and the stella-tables commit of that install is printed.
  * Hash definition as scripts/stella_tables_hash.py: HDF5 = sha256 over the datasets sorted by path (path, zero byte,
  * native-order data); other files = sha256 of the bytes. Tables come from scripts/get_stella_tables.sh; never fetched here. */
 #ifndef STELLA_TABLES_CHECK_H
@@ -14,18 +15,6 @@
 #include <vector>
 #include <algorithm>
 #include <hdf5.h>
-
-#define STELLA_TABLES_REF "e3a707aa142f3096010085c9c9f79175d94b3ae2" /* stella-tables commit; keep in step with scripts/get_stella_tables.sh */
-
-static const char *const StellaTablesExpected[][2] = { /* basename, content hash */
-    {"stellar_tables_unified.hdf5",  "b94a4edc596ba04af2143a5982b0777b9297adc43e12cd4c39d2709aea2a5c62"},
-    {"stellar_wind_cumulative.hdf5", "89f40e36aa5abe3ed3846973204dba5fec0b2598f5af2d9b0a9fbd9495d49285"},
-    {"energy-table-x.txt",           "e1b03445ee95b020e611f73d3d84ca395378c607517e3367ceb18d95a712b96d"},
-    {"eh2-table.txt",                "d423c682d6e9036edc9100e9e2ee990084ee191d500289dc485ce0a486f4450b"},
-    {"H2-cooling-ratios.dat",        "13cf3c756a6b9e4e993ba9fb5fa93883e1dedd788d6415149497ef1fee893a0d"},
-    {"wss_z_collis.txt",             "eaa290e0895be4846147e99880f18e5b981d9293cde632e4b3c4be71f10f8372"},
-    {"sgchem_net18_tables.bin",      "e3c41f2c5a676557d06f44854b14a1ee64b0d98142e1459779b1b8c8631f928d"}, /* SGChem network 18 only */
-};
 
 struct StellaSha256 {
     uint32_t h[8]; uint64_t len; unsigned char buf[64]; size_t nbuf;
@@ -120,20 +109,40 @@ static std::string stella_tables_hash(const char *path)
     return sh.hex();
 }
 
-/* 0 if every file matches its expected hash; prints each mismatch. STELLA_TABLES_ALLOW_MISMATCH=1 turns mismatches into warnings. */
+/* stamp of the install holding path (symlinks resolved): its commit and the hash it recorded for base; false if no stamp */
+static bool stella_tables_stamp(const char *path, const char *base, std::string &commit, std::string &hash)
+{
+    char *rp = realpath(path, NULL);
+    if(!rp) {return false;}
+    std::string dir(rp); free(rp);
+    size_t k = dir.rfind('/'); dir = (k == std::string::npos) ? std::string(".") : dir.substr(0, k);
+    FILE *fd = fopen((dir + "/stella_tables.stamp").c_str(), "r");
+    if(!fd) {return false;}
+    char line[1024], h[256], b[512];
+    while(fgets(line, sizeof(line), fd)) {
+        if(strncmp(line, "stella-tables: ", 15) == 0) {commit = line + 15; commit.erase(commit.find_last_not_of(" \n\r") + 1);}
+        if(sscanf(line, "hash: %255s %511s", h, b) == 2 && strcmp(b, base) == 0) {hash = h;}
+    }
+    fclose(fd);
+    return true;
+}
+
+/* 0 if every file can be read and matches the hash its install recorded; prints the stella-tables commit and hash of each.
+ * STELLA_TABLES_ALLOW_MISMATCH=1 turns mismatches into warnings. */
 static int stella_tables_verify(const std::vector<std::string> &paths)
 {
     int bad = 0;
     for(const std::string &p : paths) {
         const char *base = strrchr(p.c_str(), '/'); base = base ? base + 1 : p.c_str();
-        const char *want = NULL;
-        for(size_t k = 0; k < sizeof(StellaTablesExpected) / sizeof(StellaTablesExpected[0]); k++) {if(strcmp(base, StellaTablesExpected[k][0]) == 0) {want = StellaTablesExpected[k][1];}}
-        if(!want) {continue;}
-        std::string got = stella_tables_hash(p.c_str());
-        if(got == want) {printf("STELLA TABLES: %s ok\n", p.c_str()); continue;}
-        printf("STELLA TABLES: %s %s (expected %s, stella-tables %s); install with scripts/get_stella_tables.sh\n",
-               p.c_str(), got.empty() ? "cannot be read" : ("has hash " + got).c_str(), want, STELLA_TABLES_REF);
-        bad++;
+        std::string got = stella_tables_hash(p.c_str()), commit, want;
+        bool st = stella_tables_stamp(p.c_str(), base, commit, want);
+        if(got.empty()) {printf("STELLA TABLES: %s cannot be read; install with scripts/get_stella_tables.sh\n", p.c_str()); bad++; continue;}
+        if(commit.empty()) {commit = st ? "unknown (stamp without commit)" : "unknown (no stella_tables.stamp)";}
+        if(!want.empty() && got != want) {
+            printf("STELLA TABLES: %s has hash %s, its install (stella-tables %s) recorded %s\n", p.c_str(), got.c_str(), commit.c_str(), want.c_str());
+            bad++; continue;
+        }
+        printf("STELLA TABLES: %s stella-tables %s hash %s%s\n", p.c_str(), commit.c_str(), got.c_str(), want.empty() ? " (no recorded hash)" : " ok");
     }
     const char *allow = getenv("STELLA_TABLES_ALLOW_MISMATCH");
     if(bad && allow && atoi(allow) == 1) {printf("STELLA TABLES: STELLA_TABLES_ALLOW_MISMATCH=1, continuing with %d mismatched table(s)\n", bad); bad = 0;}

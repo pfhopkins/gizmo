@@ -16,12 +16,13 @@ The tests launch GIZMO with `srun` inside a SLURM allocation and with Open MPI's
 
 ## Step 2c: Stella and SGCHEM tables
 Tests built with `SGCHEM` or `GALSF_RESOLVEDISM_STELLAR_TABLES` need the installed tables. `build_gizmo_for_test.sh` runs
-`scripts/get_stella_tables.sh --into-tree .`, which installs them once into `$STELLA_TABLES_PREFIX` (default
-`~/.stella-tables/<ref>`; `STELLA_TABLES_FROM=<dir>` copies existing tables instead), checks their hashes
-and links them to the default paths the test parameter files use. GIZMO checks the same hashes at startup; tables are
-never fetched at run time. Production runs set `StellarTablesFile` and `SGCHEMTablesDir` to the install directory.
-By default the script downloads the prebuilt files of release `tables-<ref>` (github.com/Ulli1991/stella-tables);
-`STELLA_TABLES_BUILD=1` builds from source instead, which reproduces the hashes only in the build environment stella-tables pins.
+`scripts/get_stella_tables.sh --update --into-tree .`, which installs the newest commit of stella-tables main (no pinned
+version) into `$STELLA_TABLES_PREFIX` (default `~/.stella-tables/main`; `STELLA_TABLES_FROM=<dir>` copies existing tables
+instead) and links them to the default paths the test parameter files use. `stella_tables.stamp` in the install records the
+commit and the hash of every file; GIZMO prints that commit and checks the files against those hashes at startup, so every
+run log states the tables it used. Tables are never fetched at run time. Production runs set `StellarTablesFile` and
+`SGCHEMTablesDir` to the install directory. The script takes the prebuilt release `tables-<commit>` when one exists
+(github.com/Ulli1991/stella-tables), else builds that commit from source (in the build environment stella-tables checks).
 
 ## Step 3: run pytest
 

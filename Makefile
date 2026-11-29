@@ -1126,17 +1126,30 @@ KETJU_INCL =
 KETJU_LIBS =
 endif
 
-# RUMI++ collisional N-body library integrating the Type-4 stars (STARS_INTEGRATED_BY_RUMI): build RUMI++ with
-# -DBUILD_RUMI_LIBRARY=ON and install it; RUMI_LIB_DIR is that prefix, whose rumi-lib.mk holds the include and link
-# flags of the Kokkos backend it was built for (OpenMP, CUDA or HIP)
+# RUMI++ collisional N-body library integrating the Type-4 stars (STARS_INTEGRATED_BY_RUMI): RUMI_LIB_DIR is an install
+# (-DBUILD_RUMI_LIBRARY=ON) whose rumi-lib.mk holds the include and link flags of its Kokkos backend (OpenMP, CUDA or HIP).
+# There is no pinned commit: by default RUMI_LIB_DIR is the install scripts/get_stella_deps.sh --rumi makes from the latest
+# commit of branch $(RUMI_BRANCH) (with MSTAR from the latest $(KETJU_BRANCH) of ketju-integrator), named by the branch and the
+# Kokkos install; rumi.stamp there records both commits, and make and the run log print the library id.
 ifeq (STARS_INTEGRATED_BY_RUMI,$(findstring STARS_INTEGRATED_BY_RUMI,$(CONFIGVARS)))
-ifeq ($(MAKECMDGOALS),clean)
+RUMI_REPO   ?= https://github.com/Ulli1991/rumi-cpp.git
+RUMI_BRANCH ?= main
+STELLA_DEPS_PREFIX ?= $(HOME)/.stella-deps
+ifeq ($(strip $(RUMI_LIB_DIR)),)
+RUMI_LIB_DIR := $(STELLA_DEPS_PREFIX)/rumi-$(RUMI_BRANCH)-kokkos-$(shell printf '%s' '$(KOKKOS_ROOT)' | cksum | cut -d' ' -f1)
+endif
+ifeq ($(MAKECMDGOALS),rumi-path)
+rumi-path:
+	@echo "RUMI_LIB_DIR='$(RUMI_LIB_DIR)'"; echo "RUMI_REPO='$(RUMI_REPO)'"; echo "RUMI_BRANCH='$(RUMI_BRANCH)'"; echo "RUMI_KOKKOS='$(KOKKOS_ROOT)'"
+	@echo "RUMI_OK='$(if $(wildcard $(RUMI_LIB_DIR)/rumi-lib.mk),1,0)'"
+endif
+endif
+ifeq (STARS_INTEGRATED_BY_RUMI,$(findstring STARS_INTEGRATED_BY_RUMI,$(CONFIGVARS)))
+ifneq ($(filter clean rumi-path,$(MAKECMDGOALS)),)
 RUMI_LIB_INCL =
 RUMI_LIB_LIBS =
 else
-ifeq ($(RUMI_LIB_DIR),)
-$(error STARS_INTEGRATED_BY_RUMI: set RUMI_LIB_DIR to the RUMI++ library install prefix)
-endif
+$(if $(wildcard $(RUMI_LIB_DIR)/rumi-lib.mk),,$(error STARS_INTEGRATED_BY_RUMI: no RUMI++ install at RUMI_LIB_DIR=$(RUMI_LIB_DIR); run scripts/get_stella_deps.sh --rumi or set RUMI_LIB_DIR))
 include $(RUMI_LIB_DIR)/rumi-lib.mk
 # interface check: the installed librumi.a must embed the API version rumi_coupling.cc is written for
 RUMI_LIB_ID := $(shell strings $(RUMI_LIB_DIR)/lib/librumi.a 2>/dev/null | grep -m1 '^RUMI_LIB_ID ')
@@ -1146,7 +1159,9 @@ ifneq ($(RUMI_LIB_API),$(RUMI_COUPLING_API))
 $(error STARS_INTEGRATED_BY_RUMI: $(RUMI_LIB_DIR)/lib/librumi.a has RUMI++ interface version '$(RUMI_LIB_API)' ($(RUMI_LIB_ID)), galaxy_sf/rumi_coupling.cc expects '$(RUMI_COUPLING_API)': rebuild RUMI++ at the matching version)
 endif
 $(info RUMI++ library: $(RUMI_LIB_ID))
+$(info RUMI++ install: $(or $(shell sed -n 's/^\(commit\|mstar\|branch\): /\1=/p' $(RUMI_LIB_DIR)/rumi.stamp 2> /dev/null | tr '\n' ' '),no rumi.stamp (an install not made by scripts/get_stella_deps.sh)))
 RUMI_LIB_INCL += -DRUMI_LIB_ID_MK='"$(RUMI_LIB_ID)"'
+RUMI_LIB_INCL += -DRUMI_INSTALL_STAMP='"$(shell sed -n 's/^\(commit\|mstar\|branch\): /\1=/p' $(RUMI_LIB_DIR)/rumi.stamp 2> /dev/null | tr '\n' ' ')"'
 ifeq ($(RUMI_LIB_MPI),ON)
 RUMI_LIB_INCL += -DRUMI_LIB_HAS_MPI
 endif

@@ -53,6 +53,9 @@ static_assert(RUMI_LIB_API_VERSION == RUMI_COUPLING_API_VERSION, "rumi_lib.h is 
 #ifndef RUMI_LIB_ID_MK
 #define RUMI_LIB_ID_MK "unknown"
 #endif
+#ifndef RUMI_INSTALL_STAMP
+#define RUMI_INSTALL_STAMP "no rumi.stamp"
+#endif
 
 namespace {
 
@@ -196,6 +199,7 @@ void rumi_init(void)
     if(ThisTask == 0) {
         printf("RUMI++: %s (built against %s), Kokkos %s on %d rank(s); G = %.10e pc^3/Msun (km/s)^2 (All.G = %.10e); units pc %.10g Msun %.10g km/s %.10g\n",
                rumi_lib::build_id(), RUMI_LIB_ID_MK, rumi_lib::backend_name(), nr, rumi_G(), All.G, UL, UM, UV);
+        printf("RUMI++: install %s\n", RUMI_INSTALL_STAMP);
         if(strcmp(rumi_lib::build_id(), RUMI_LIB_ID_MK) != 0) {printf("RUMI++: the linked library is not the one the Makefile checked\n"); endrun(9307);}
         mkdir(All.OutputDir, 02755); /* begrun runs this before open_outputfiles creates OutputDir */
         char buf[MAX_PATH_BUFFERSIZE_TOUSE]; snprintf(buf, sizeof(buf), "%s/rumi.txt", All.OutputDir);
