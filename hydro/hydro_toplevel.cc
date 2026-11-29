@@ -712,19 +712,28 @@ static inline void out2particle_hydra(struct OUTPUT_STRUCT_NAME *out, int i, int
    the threads deliver it: a floating-point sum of three or more terms depends on their order, which varies from run to run. */
 #include <algorithm>
 #include <vector>
-struct rt_exchange_booking {int j; double key[3]; double dE[N_RT_FREQ_BINS+1];}; /* last entry: the temperature-weighted IR term */
+struct rt_exchange_booking {int j; double key[3]; double dE[RT_EXCHANGE_NBOOK];}; /* energy per band, then the temperature-weighted IR term */
 static std::vector<std::vector<rt_exchange_booking>> rt_exchange_bookings;
-static inline void rt_exchange_book(int j, const Vec3<MyDouble>& key, const double *dE)
+void rt_exchange_bookings_begin(void)
+{
+#ifdef _OPENMP
+    rt_exchange_bookings.resize(omp_get_max_threads());
+#else
+    rt_exchange_bookings.resize(1);
+#endif
+}
+void rt_exchange_book(int j, const Vec3<MyDouble>& key, const double *dE) {rt_exchange_book(j, key.data, dE);}
+void rt_exchange_book(int j, const MyDouble *key, const double *dE)
 {
 #ifdef _OPENMP
     int t = omp_get_thread_num();
 #else
     int t = 0;
 #endif
-    rt_exchange_booking b; b.j = j; for(int k=0;k<3;k++) {b.key[k] = key[k];} for(int k=0;k<=N_RT_FREQ_BINS;k++) {b.dE[k] = dE[k];}
+    rt_exchange_booking b; b.j = j; for(int k=0;k<3;k++) {b.key[k] = key[k];} for(int k=0;k<RT_EXCHANGE_NBOOK;k++) {b.dE[k] = dE[k];}
     rt_exchange_bookings[t].push_back(b);
 }
-static void rt_exchange_apply_bookings(void)
+void rt_exchange_apply_bookings(void)
 {
     std::vector<rt_exchange_booking> all; size_t n = 0;
     for(auto &v : rt_exchange_bookings) {n += v.size();}
@@ -735,7 +744,7 @@ static void rt_exchange_apply_bookings(void)
         return false;});
     for(const auto &b : all)
     {
-        int j = b.j; double open_j = TimeBinActive[P[j].TimeBin] ? 0.5 : 0;
+        int j = b.j; double open_j = TimeBinActive[P[j].TimeBin] ? RT_EXCHANGE_OPEN_FRAC : 0;
         for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].dRad_E_gamma_Exch[k] -= b.dE[k]; CellP[j].dRad_E_gamma_Exch_Open[k] -= open_j * b.dE[k];}
 #if defined(RT_INFRARED)
         CellP[j].dRad_E_gamma_T_weighted_IR_Exch -= b.dE[N_RT_FREQ_BINS]; CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open -= open_j * b.dE[N_RT_FREQ_BINS];
@@ -1224,11 +1233,7 @@ void hydro_force(void)
     double t_malloc = timediff(t_malloc_start, my_second());
     double t_xchange_start = my_second();
 #ifdef RT_CONSERVATIVE_EXCHANGE
-#ifdef _OPENMP
-    rt_exchange_bookings.resize(omp_get_max_threads());
-#else
-    rt_exchange_bookings.resize(1);
-#endif
+    rt_exchange_bookings_begin();
 #endif
 #ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
 #ifdef _OPENMP

@@ -407,7 +407,7 @@
             out.Dt_Rad_E_gamma[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];
 #ifdef RT_CONSERVATIVE_EXCHANGE
             out.Dt_Rad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];
-            for(m=0;m<2;m++) {double dE = FluxCorrectionFactor_to_i * rt_edge_rate[0][m][k] * dt_hydrostep_i; out.dRad_E_gamma_Edge[m][k] += dE; out.dRad_E_gamma_Edge_Open[m][k] += 0.5 * dE;}
+            for(m=0;m<2;m++) {double dE = FluxCorrectionFactor_to_i * rt_edge_rate[0][m][k] * dt_hydrostep_i; out.dRad_E_gamma_Edge[m][k] += dE; out.dRad_E_gamma_Edge_Open[m][k] += RT_EXCHANGE_OPEN_FRAC * dE;}
 #else
             for(m=0;m<2;m++) {out.Dt_Rad_E_gamma_Edge[m][k] += FluxCorrectionFactor_to_i * rt_edge_rate[0][m][k];}
 #endif
@@ -419,7 +419,7 @@
         out.Dt_Rad_E_gamma_T_weighted_IR += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR;
 #ifdef RT_CONSERVATIVE_EXCHANGE
         out.Dt_Rad_E_gamma_T_weighted_IR_Exch += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR;
-        {double dT = FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR * dt_hydrostep_i; out.dRad_E_gamma_T_weighted_IR_Exch += dT; out.dRad_E_gamma_T_weighted_IR_Exch_Open += 0.5 * dT;}
+        {double dT = FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR * dt_hydrostep_i; out.dRad_E_gamma_T_weighted_IR_Exch += dT; out.dRad_E_gamma_T_weighted_IR_Exch_Open += RT_EXCHANGE_OPEN_FRAC * dT;}
 #endif
         out.Dt_Rad_E_gamma_IR_inflow += FluxCorrectionFactor_to_i * rt_edge_rate[0][1][RT_FREQ_BIN_INFRARED]; /* the background's inflow and its temperature */
         if(rt_edge_rate[0][1][RT_FREQ_BIN_INFRARED] > 0) {out.Dt_Rad_E_gamma_T_weighted_IR_inflow += FluxCorrectionFactor_to_i * (Fluxes_Rad_E_gamma_T_weighted_IR - rt_edge_rate[0][0][RT_FREQ_BIN_INFRARED]/(MIN_REAL_NUMBER+local.Radiation_Temperature));}
@@ -466,7 +466,7 @@
     {
         double wt_exch = 0;
         if(dt_hydrostep_i < dt_hydrostep_j) {wt_exch = 1;} else {if(dt_hydrostep_i == dt_hydrostep_j) {wt_exch = j_is_active_for_fluxes ? 1 : 0.5;}}
-        double booked_j[N_RT_FREQ_BINS+1] = {0};
+        double booked_j[RT_EXCHANGE_NBOOK] = {0};
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
             out.Dt_Rad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];
@@ -474,7 +474,7 @@
             if(wt_exch > 0)
             {
                 double dE = Fluxes_Rad_E_gamma[k] * dt_hydrostep_i * wt_exch;
-                out.dRad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * dE; out.dRad_E_gamma_Exch_Open[k] += 0.5 * FluxCorrectionFactor_to_i * dE;
+                out.dRad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * dE; out.dRad_E_gamma_Exch_Open[k] += RT_EXCHANGE_OPEN_FRAC * FluxCorrectionFactor_to_i * dE;
                 booked_j[k] = FluxCorrectionFactor_to_j * dE;
             }
         }
@@ -484,7 +484,7 @@
         if(wt_exch > 0)
         {
             double dT = Fluxes_Rad_E_gamma_T_weighted_IR * dt_hydrostep_i * wt_exch;
-            out.dRad_E_gamma_T_weighted_IR_Exch += FluxCorrectionFactor_to_i * dT; out.dRad_E_gamma_T_weighted_IR_Exch_Open += 0.5 * FluxCorrectionFactor_to_i * dT;
+            out.dRad_E_gamma_T_weighted_IR_Exch += FluxCorrectionFactor_to_i * dT; out.dRad_E_gamma_T_weighted_IR_Exch_Open += RT_EXCHANGE_OPEN_FRAC * FluxCorrectionFactor_to_i * dT;
             booked_j[N_RT_FREQ_BINS] = FluxCorrectionFactor_to_j * dT;
         }
 #endif

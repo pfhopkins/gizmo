@@ -32,7 +32,7 @@ int transport_flux_evaluate(int target, int mode, int *exportflag, int *exportno
     V_i = local.Mass / local.Density;
     Particle_Size_i = pow(V_i, 1./NUMDIMS) * All.cf_atime;
 
-    dt_hydrostep_i = local.dt_hydrostep_i; /* the target's own step, also when it was imported from another task */
+    dt_hydrostep_i = local.dt_hydrostep_i * All.Transport_Subcycle_dt_fraction; /* this cell's sub-step */
 
     /* condition number criterion for face area computation */
     double cnumcrit2 = ((double)CONDITION_NUMBER_DANGER)*((double)CONDITION_NUMBER_DANGER) - local.ConditionNumber*local.ConditionNumber;
@@ -59,9 +59,14 @@ int transport_flux_evaluate(int target, int mode, int *exportflag, int *exportno
                 if(P[j].Mass <= 0 || CellP[j].Density <= 0) continue;
 
                 /* compute kernel geometry */
-                kernel.dp = P[target].Pos - P[j].Pos;
-                if(mode == 1) { for(k=0;k<3;k++) kernel.dp[k] = local.Pos[k] - P[j].Pos[k]; }
+                for(k=0;k<3;k++) {kernel.dp[k] = local.Pos[k] - P[j].Pos[k];}
+#ifdef RT_OPEN_BOX_BOUNDARY
+                Vec3<double> dp_unwrapped = kernel.dp; /* as in hydro_evaluate.h: a pair joined only through the periodic wrap is across a box face */
+#endif
                 NEAREST_XYZ(kernel.dp[0], kernel.dp[1], kernel.dp[2], -1);
+#ifdef RT_OPEN_BOX_BOUNDARY
+                int rt_pair_across_box_edge = (dp_unwrapped[0] != kernel.dp[0]) || (dp_unwrapped[1] != kernel.dp[1]) || (dp_unwrapped[2] != kernel.dp[2]);
+#endif
                 double r2 = kernel.dp.norm_sq();
                 kernel.h_j = P[j].KernelRadius;
                 if(r2 <= 0 || (r2 > kernel.h_i*kernel.h_i && r2 > kernel.h_j*kernel.h_j)) continue;
@@ -84,8 +89,8 @@ int transport_flux_evaluate(int target, int mode, int *exportflag, int *exportno
                 if(Face_Area_Norm <= 0) continue;
 
                 /* timestep for flux limiting */
-                dt_hydrostep_j = get_particle_timestep_in_physical(j);
-                dt_hydrostep = DMAX(dt_hydrostep_i, dt_hydrostep_j) * All.Transport_Subcycle_dt_fraction; /* use sub-step dt for stability limiting — each sub-step must be stable independently */
+                dt_hydrostep_j = get_particle_timestep_in_physical(j) * All.Transport_Subcycle_dt_fraction; /* j's sub-step (if j is active now) */
+                dt_hydrostep = DMAX(dt_hydrostep_i, dt_hydrostep_j); /* the flux limiters act per sub-step */
 
                 /* face velocities for HLL */
                 face_vel_i = dot(local.Vel, kernel.dp) * rinv / All.cf_atime;

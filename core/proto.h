@@ -1052,6 +1052,12 @@ double rt_absorb_frac_albedo(int j, int k_freq, struct particle_data *pp, struct
 double rt_absorption_rate(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 double rt_diffusion_coefficient(int i, int k_freq, struct gas_cell_data *cell);
 void rt_eddington_update_calculation(int j, struct gas_cell_data *cell);
+#ifdef RT_CONSERVATIVE_EXCHANGE
+void rt_exchange_bookings_begin(void); /* exchanges booked for a neighbour during a flux pass are applied after it, in a fixed order */
+void rt_exchange_book(int j, const Vec3<MyDouble>& key, const double *dE);
+void rt_exchange_book(int j, const MyDouble *key, const double *dE);
+void rt_exchange_apply_bookings(void);
+#endif
 void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
 void rt_diag_ir_double_count_report(void);

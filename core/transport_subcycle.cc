@@ -104,6 +104,17 @@ static struct OUTPUT_STRUCT_NAME
     MyFloat Dt_Rad_E_gamma_IR_inflow;
     MyFloat Dt_Rad_E_gamma_T_weighted_IR_inflow;
 #endif
+#ifdef RT_CONSERVATIVE_EXCHANGE /* the exchange booked over this sub-step, as in the hydro pass */
+    MyFloat Dt_Rad_E_gamma_Exch[N_RT_FREQ_BINS];
+    MyDouble dRad_E_gamma_Exch[N_RT_FREQ_BINS], dRad_E_gamma_Exch_Open[N_RT_FREQ_BINS];
+#if defined(RT_INFRARED)
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR_Exch;
+    MyDouble dRad_E_gamma_T_weighted_IR_Exch, dRad_E_gamma_T_weighted_IR_Exch_Open;
+#endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+    MyDouble dRad_E_gamma_Edge[2][N_RT_FREQ_BINS], dRad_E_gamma_Edge_Open[2][N_RT_FREQ_BINS];
+#endif
+#endif
 }
 *DATARESULT_NAME, *DATAOUT_NAME;
 
@@ -161,6 +172,20 @@ void out2particle_transport(struct OUTPUT_STRUCT_NAME *out, int i, int mode, int
     CellP[i].Dt_Rad_E_gamma_IR_inflow += out->Dt_Rad_E_gamma_IR_inflow;
     CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow += out->Dt_Rad_E_gamma_T_weighted_IR_inflow;
 #endif
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    for(k=0; k<N_RT_FREQ_BINS; k++)
+    {
+        CellP[i].Dt_Rad_E_gamma_Exch[k] += out->Dt_Rad_E_gamma_Exch[k];
+        CellP[i].dRad_E_gamma_Exch[k] += out->dRad_E_gamma_Exch[k]; CellP[i].dRad_E_gamma_Exch_Open[k] += out->dRad_E_gamma_Exch_Open[k];
+#ifdef RT_OPEN_BOX_BOUNDARY
+        for(int m=0; m<2; m++) {CellP[i].dRad_E_gamma_Edge[m][k] += out->dRad_E_gamma_Edge[m][k]; CellP[i].dRad_E_gamma_Edge_Open[m][k] += out->dRad_E_gamma_Edge_Open[m][k];}
+#endif
+    }
+#if defined(RT_INFRARED)
+    CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch += out->Dt_Rad_E_gamma_T_weighted_IR_Exch;
+    CellP[i].dRad_E_gamma_T_weighted_IR_Exch += out->dRad_E_gamma_T_weighted_IR_Exch; CellP[i].dRad_E_gamma_T_weighted_IR_Exch_Open += out->dRad_E_gamma_T_weighted_IR_Exch_Open;
+#endif
+#endif
 }
 
 
@@ -185,6 +210,12 @@ void transport_flux_initial_operations(void)
         CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
         CellP[i].Dt_Rad_E_gamma_IR_inflow = 0; CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow = 0;
 #endif
+#ifdef RT_CONSERVATIVE_EXCHANGE /* rates for the drift; the booked amounts (dRad_*) carry over until a kick applies them */
+        for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_E_gamma_Exch[k] = 0;
+#if defined(RT_INFRARED)
+        CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch = 0;
+#endif
+#endif
     }
 }
 
@@ -195,7 +226,13 @@ void transport_subcycle_exchange_fluxes(void)
     CPU_Step[CPU_MISC] += measure_time();
     transport_flux_initial_operations();
     #include "../system/code_block_xchange_perform_ops_malloc.h"
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    rt_exchange_bookings_begin();
+#endif
     #include "../system/code_block_xchange_perform_ops.h"
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    rt_exchange_apply_bookings();
+#endif
     #include "../system/code_block_xchange_perform_ops_demalloc.h"
 
     /* add back the radiation pressure work terms saved during the hydro pass.
