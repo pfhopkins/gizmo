@@ -17,6 +17,9 @@
 #if !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || !defined(METALS)
 #error "STELLA_WRITE_STAR_BIRTH_RECORDS needs GALSF_RESOLVEDISM_SAMPLE_IMF and METALS"
 #endif
+#if defined(GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL) || defined(SINK_SEED_FROM_LOCALGAS) || defined(SINGLE_STAR_SINK_DYNAMICS)
+#error "STELLA_WRITE_STAR_BIRTH_RECORDS records only the sampled IMF draw: not with whole-cell conversion (PER_PARTICLE_STAR_MODEL) or sink formation (STL-389)"
+#endif
 #include <hdf5.h>
 
 struct stella_birth_record {
