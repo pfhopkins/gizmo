@@ -20,9 +20,13 @@ N_GAS = [(1, 0, 0.625, 0), (1, 1, 0.5, 0), (2, 0, 0.75, 0), (8, 1, 0.0625, 0), (
 N_STAR = [(2, 2, 0.25, 0), (8, 0, 0.4375, 0)]
 
 
+TU_MYR = 3.085678e21 / 1.0e5 / 3.15576e13  # code time unit [Myr]
+
+
 def write_output(d, num, gas, star, prev, time, catmass_bias=0.0):
     with h5py.File(os.path.join(d, "snapshot_%03d.hdf5" % num), "w") as f:
-        f.create_group("Header").attrs["Time"] = time
+        hd = f.create_group("Header"); hd.attrs["Time"] = time
+        hd.attrs["UnitLength_In_CGS"] = 3.085678e21; hd.attrs["UnitVelocity_In_CGS"] = 1.0e5; hd.attrs["HubbleParam"] = 1.0
         for t, lst in ((0, gas), (4, star)):
             g = f.create_group("PartType%d" % t)
             g["ParticleIDs"] = np.array([r[0] for r in lst], np.uint32); g["ParticleChildIDsNumber"] = np.array([r[1] for r in lst], np.uint32)
@@ -51,6 +55,7 @@ def run(bias):
         f.attrs["NumRecords"] = 1
         f["ParentIDs"] = np.array([2], np.uint64); f["ParentChildIDsNumber"] = np.array([0], np.uint64)
         f["ParticleIDs"] = np.array([2], np.uint64); f["ParticleChildIDsNumber"] = np.array([2], np.uint64); f["BirthMass"] = np.array([0.25])
+        f["FormationTime"] = np.array([0.2 - 3.0 / TU_MYR]); f["BirthMassIMF_Msun"] = np.array([2.0])  # age 3 Myr, IMF mass 2 Msun
     r = subprocess.run([sys.executable, TOOL, d, "0", "1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)  # python 3.6
     print(r.stdout.strip()); print(r.stderr.strip())
     return d, r.returncode
@@ -80,6 +85,10 @@ def main():
         for k, v in want.items():
             check("exchange %s" % (k,), rows.get(k, (np.nan, np.nan)), v)
         check("birth host", f["BirthRecords/HostSubhaloNr"][:], [0]); check("birth mass from progenitor", g["BirthMassOfStarsFormedFromProgenitor"][:], [0.25, 0])
+        # star (2, 2) of subhalo 0, age 3 Myr, IMF mass 2 Msun: nothing in 1 Myr, 2 Msun / window in 5, 10, 20, 40 Myr
+        check("SFR windows", f.attrs["SFRWindowsMyr"], [1, 5, 10, 20, 40])
+        check("SFR subhalo 0 [Msun/yr]", f["Subhalo/SFR_Msun_per_yr"][0], [0, 4e-7, 2e-7, 1e-7, 5e-8])
+        check("SFR subhalo 1", f["Subhalo/SFR_Msun_per_yr"][1], [0, 0, 0, 0, 0])
     d, rc = run(1e-3)
     check("control: wrong catalogue mass fails", rc, 1)
     print("baryon_flow_unit: %s (%d failures)" % ("PASS" if fails == 0 else "FAIL", fails))
