@@ -195,13 +195,21 @@ KOKKOS_INLINE_FUNCTION double stbl_interp4d_clamped(const StellarTablesView &T, 
 }
 
 /* Death ejecta of element k at one grid star as a fraction of its mass at death: ej_k / (rem + sum ej), from the AGB table for
- * white dwarfs and the SN table for the rest; complete disruption (PISN) has rem = 0 */
+ * white dwarfs and the SN table for the rest; complete disruption (PISN) has rem = 0. Without GALSF_SINGLE_STARS_WINDS the star
+ * returned no winds during its life, so its mass at death includes them: ej_k adds the table's cumulative wind of element k up to
+ * the lifetime */
 KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int inode, double *e)
 {
     const int rt = T.remnant_type[inode];
     const double *ej = ((rt == REM_WD) ? T.elem_ej_AGB_mass : T.elem_ej_SN_mass) + (size_t)inode * STBL_NELEM;
     double sum = 0;
-    for(int k = 0; k < STBL_NELEM; k++) {e[k] = (ej[k] > 0) ? ej[k] : 0; sum += e[k];}
+    for(int k = 0; k < STBL_NELEM; k++) {e[k] = (ej[k] > 0) ? ej[k] : 0;}
+#ifndef GALSF_SINGLE_STARS_WINDS
+    const int iz = inode / STBL_NM, im = inode % STBL_NM;
+    const double log_end = log10((T.lifetime_yr[inode] > 100.) ? T.lifetime_yr[inode] : 100.);
+    for(int k = 0; k < STBL_NELEM; k++) {e[k] += stbl_interp4d_clamped(T, T.elem_ej_wind_cumulative, T.log_M[im], T.log_Z[iz], log_end, k);}
+#endif
+    for(int k = 0; k < STBL_NELEM; k++) {sum += e[k];}
     const double D = sum + ((rt == REM_PISN) ? 0 : ((T.remnant_mass[inode] > 0) ? T.remnant_mass[inode] : 0));
     for(int k = 0; k < STBL_NELEM; k++) {e[k] = (D > 0) ? e[k] / D : 0;}
 }
