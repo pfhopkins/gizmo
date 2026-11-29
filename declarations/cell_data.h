@@ -407,6 +407,10 @@ extern struct gas_cell_data
 #ifdef RT_RAD_PRESSURE_OUTPUT
     Vec3<MyFloat> Rad_Accel;
 #endif
+#ifdef FREEZE_HYDRO_FULL
+    Vec3<double> FrozenRadMom_Force;     /*!< momentum (code units) the radiation force would have given this frozen cell, summed over the run */
+    Vec3<double> FrozenRadMom_Injection; /*!< the same, from the discrete photon-injection kick */
+#endif
     
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     MyFloat SubGrid_CosmicRayEnergyDensity;

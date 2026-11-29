@@ -283,6 +283,13 @@ int rt_sourceinjection_evaluate(int target, int mode, int *exportflag, int *expo
                     if(k==N_RT_FREQ_BINS-1) {dE_emitted -= wk * local.Reinjected_Energy; if(dE_emitted < 0) {dE_emitted = 0;}}
 #endif
                     double dv = -slabfac_x * dE_emitted / (C_LIGHT_CODE_REDUCED * P[j].Mass); // total absorbed momentum (needs multiplication by dp[kv]/r for directionality)
+#ifdef FREEZE_HYDRO_FULL
+                    for(kv=0;kv<3;kv++) { /* frozen gas keeps its velocity: record the momentum instead */
+                        double dp_tmp = dv*(dp[kv]/r)*All.cf_atime * P[j].Mass;
+                        #pragma omp atomic
+                        CellP[j].FrozenRadMom_Injection[kv] += dp_tmp;
+                    }
+#else
                     for(kv=0;kv<3;kv++) {
                         double dv_tmp = dv*(dp[kv]/r)*All.cf_atime;
                         #pragma omp atomic
@@ -293,6 +300,7 @@ int rt_sourceinjection_evaluate(int target, int mode, int *exportflag, int *expo
                         P[j].dp[kv] += dv_tmp * P[j].Mass;
                     } // applies direction and converts to code units
                     force_note_motion_change(j); /* this cell now moves faster than the nodes above it know */
+#endif
 #endif
 #endif
 

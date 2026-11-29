@@ -105,6 +105,9 @@ void reconstruct_timebins(void)
  *  node's hmax) grows by force_drift_node's uncapped rule instead. */
 double drift_divv_factor(int i, double dt_drift)
 {
+#ifdef FREEZE_HYDRO_FULL
+    if(P[i].Type == 0) {return 0;} /* frozen gas keeps its density and kernel size */
+#endif
     const double divv_fac_max = 0.3;
     double divv_fac = P[i].Particle_DivVel * dt_drift;
     if(divv_fac > +divv_fac_max) divv_fac = +divv_fac_max;
@@ -198,6 +201,7 @@ void drift_particle(int i, integertime time1)
         {
             double dt_gravkick, dt_gravkick_pm, dt_hydrokick, dt_entr;
             dt_entr = dt_hydrokick = (time1 - time0) * unit_integertime_in_physical(i);
+#ifndef FREEZE_HYDRO_FULL /* frozen gas keeps its velocity */
             dt_gravkick = get_gravkick_factor(time0, time1, i, 0);
             
 #ifdef PMGRID
@@ -212,6 +216,7 @@ void drift_particle(int i, integertime time1)
 #endif
 #ifdef RT_RAD_PRESSURE_OUTPUT
             CellP[i].VelPred += CellP[i].Rad_Accel * (All.cf_atime * dt_hydrokick);
+#endif
 #endif
             
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME

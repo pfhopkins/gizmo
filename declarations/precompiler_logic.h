@@ -9,6 +9,9 @@
 #ifdef NOGRAVITY
 #define SELFGRAVITY_OFF
 #endif
+#if defined(FREEZE_HYDRO_FULL) && !defined(FREEZE_HYDRO)
+#define FREEZE_HYDRO
+#endif
 #define DO_PREPROCESSOR_EXPAND_(VAL)  VAL ## 1
 #define EXPAND_PREPROCESSOR_(VAL)     DO_PREPROCESSOR_EXPAND_(VAL) /* checks for a NON-ZERO value of this parameter */
 #define CHECK_IF_PREPROCESSOR_HAS_NUMERICAL_VALUE_(VAL) !(EXPAND_PREPROCESSOR_(VAL) == 1) /* returns True if a non-zero int value of VAL is set */
@@ -958,6 +961,14 @@
 /* enable radiation pressure forces unless they have been explicitly disabled */
 #if defined(RADTRANSFER) && !defined(RT_DISABLE_RAD_PRESSURE) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
 #define RT_RAD_PRESSURE_FORCES
+#endif
+#if defined(FREEZE_HYDRO_FULL) && defined(RT_RAD_PRESSURE_FORCES)
+#if !defined(RT_EVOLVE_FLUX) || defined(RT_RADPRESSURE_IN_HYDRO)
+#error "FREEZE_HYDRO_FULL records the radiation momentum only for the M1 force and the injection kick: use RT_M1, or RT_DISABLE_RAD_PRESSURE"
+#endif
+#ifndef RT_RAD_PRESSURE_OUTPUT
+#define RT_RAD_PRESSURE_OUTPUT /* keeps the radiation force out of HydroAccel, so the kick can record it */
+#endif
 #endif
 
 #ifdef RT_SOURCE_INJECTION
