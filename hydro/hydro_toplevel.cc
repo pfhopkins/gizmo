@@ -1155,7 +1155,7 @@ void hydro_force_initial_operations_preloop(void)
 #if defined(RT_OPEN_BOX_BOUNDARY) && !defined(RT_CONSERVATIVE_EXCHANGE) /* rates; booked energies (RT_CONSERVATIVE_EXCHANGE) wait for the kicks */
             for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma_Edge[0][k] = CellP[i].Dt_Rad_E_gamma_Edge[1][k] = 0;}
 #endif
-#ifdef TRANSPORT_SUBCYCLE
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_RAD_PRESSURE_FORCES) /* declared only with radiation pressure (cell_data.h) */
             for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma_Work[k] = 0;}
 #endif
 #endif
