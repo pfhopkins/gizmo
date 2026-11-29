@@ -91,7 +91,7 @@ void begrun(void)
     {if(ThisTask == 0) {printf("PopIII IMF: type %d on [%g, %g] Msun, Mchar %g: type must be 0 or 1 and the range inside the stellar tables (0.09-500 Msun)\n", All.PopIII_IMF_Type, All.PopIII_IMF_Mmin, All.PopIII_IMF_Mmax, All.PopIII_IMF_Mchar);} endrun(6575);}
 #endif
 #if defined(SGCHEM) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
-  { /* installed tables must be the version these sources expect */
+  { /* record the tables used (commit, hash) and check them against their install */
     int bad = 0;
     if(ThisTask == 0) {
       std::vector<std::string> paths;
