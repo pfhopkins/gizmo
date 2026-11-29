@@ -268,6 +268,7 @@ int main(int argc, char **argv)
 #ifdef STARS_INTEGRATED_BY_RUMI
   rumi_finalize();          /* RUMI++ views go before Kokkos */
 #endif
+  mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
   gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
   MPI_Finalize();		/* clean up & finalize MPI */
 
