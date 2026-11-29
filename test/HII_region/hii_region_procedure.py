@@ -33,9 +33,11 @@ from gizmo.test import (
 HII_REGION_DIR = Path(__file__).parent
 HII_REGION_NAME = "HII_region"
 
-# Physical HII-region temperature window (photoionization equilibrium at ~solar Z).
+# Physical HII-region temperature window (photoionization equilibrium at ~solar Z), applied to the mass-weighted
+# temperature of the photoionized gas (HII fraction above T_HII_ION_MIN).
 T_HII_MIN = 7000.0
 T_HII_MAX = 11000.0
+T_HII_ION_MIN = 0.9
 
 # Size, ionized mass and radial momentum of the HII region at TimeMax, against values measured with starforge_dev
 # 46a591299 (4 ranks x 2 threads). Three identical runs of the HII_region setup repeated them to
@@ -128,6 +130,7 @@ def compute_profiles(snap_file):
         T_gas = F["PartType0/Temperature"][:]
         rho = F["PartType0/Density"][:]
         mass = F["PartType0/Masses"][:]
+        x_hii = F["PartType0/HII"][:]
         photon_energy = F["PartType0/PhotonEnergy"][:]
 
     # Band indices (full config): 0=EUV, 1=FUV, 2=NUV, 3=ONIR, 4=FIR. The 'simple'
@@ -155,18 +158,34 @@ def compute_profiles(snap_file):
     profiles["_urad_NUV"] = urad_NUV
     profiles["_urad_ONIR"] = urad_ONIR
     profiles["_T"] = T_gas
+    profiles["_m"] = mass
+    profiles["_hii"] = x_hii
     return profiles
+
+
+def hii_ionized_temperature(profiles, x_min=T_HII_ION_MIN):
+    """Mass-weighted temperature of the cells with HII fraction above x_min."""
+    sel = profiles["_hii"] > x_min
+    if not sel.any():
+        return np.nan
+    m = profiles["_m"][sel].astype(np.float64)
+    return float(np.sum(m * profiles["_T"][sel]) / np.sum(m))
 
 
 def assert_hii_temperature(profiles, lo=T_HII_MIN, hi=T_HII_MAX):
     """Photoionized gas should sit at a physical HII-region temperature (~1e4 K). Guards
     against the too-hot regime (missing nebular cooling and/or an over-hard ionizing band
-    -> tens of kK) as well as spurious over-cooling. Uses the peak of the binned-median
-    T(r) profile, robust to single-cell spikes near the source/front."""
-    T_hii_peak = np.nanmax(profiles["T"])
-    assert lo < T_hii_peak < hi, \
-        f"HII-region peak temperature {T_hii_peak:.0f} K outside expected [{lo:.0f}, {hi:.0f}] K"
-    return T_hii_peak
+    -> tens of kK) as well as spurious over-cooling. Uses the mass-weighted temperature of
+    the photoionized gas. The peak of the binned-median T(r) profile is printed only: the
+    innermost bins hold a few cells left in the evacuated cavity, whose equilibrium
+    temperature rises as their density falls (dust photoelectric heating), so the peak
+    follows how far the cavity has emptied rather than the thermal balance."""
+    T_ion = hii_ionized_temperature(profiles)
+    print(f"HII-region temperature: mass-weighted over HII > {T_HII_ION_MIN:g} {T_ion:.0f} K "
+          f"(peak of the binned-median profile {np.nanmax(profiles['T']):.0f} K)")
+    assert lo < T_ion < hi, \
+        f"mass-weighted temperature of the photoionized gas {T_ion:.0f} K outside expected [{lo:.0f}, {hi:.0f}] K"
+    return T_ion
 
 
 def hii_region_size_mass_momentum(snap_file):
