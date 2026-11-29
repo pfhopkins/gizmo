@@ -175,7 +175,7 @@ void mbary_step_checkpoint(const char *tag)
         if(fsum > P[i].Metallicity[0] + 1.0e-12) {red_loc[NRED0 + 3 * NL] += 1; red_loc[NRED0 + 3 * NL + 2] += (long double)P[i].Mass * (fsum - P[i].Metallicity[0]);} /* more labelled metal than metal */
         red_loc[NRED0 + 3 * NL + 1] += neg;
         if(fresh > P[i].Metallicity[0] + 1.0e-12) {red_loc[NRED0 + 3 * NL + 3] += 1;} /* more fresh yields than metal (STL-485b) */
-        for(int c = 8; c < NL; c++) {if(CellP[i].MetalMassFrom[c] > ((c == 8) ? 1.0 : CellP[i].MetalMassFrom[c-1]) + 1.0e-12) {rbad = 1;}}
+        for(int c = 8; c < NL; c++) {if(CellP[i].MetalMassFrom[c] > ((c == 8) ? 1.0 : CellP[i].MetalMassFrom[c-1]) + 1.0e-12 || CellP[i].MetalMassFrom[c] < -1.0e-12) {rbad = 1;}}
         red_loc[NRED0 + 3 * NL + 4] += rbad;
 #else
         for(int c = 0; c < 4; c++) {red_loc[NRED0 + c] += (long double)P[i].Mass * CellP[i].MetalMassFrom[c]; fsum += CellP[i].MetalMassFrom[c]; if(CellP[i].MetalMassFrom[c] < 0) {neg = 1;}}
