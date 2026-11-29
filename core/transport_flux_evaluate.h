@@ -32,8 +32,7 @@ int transport_flux_evaluate(int target, int mode, int *exportflag, int *exportno
     V_i = local.Mass / local.Density;
     Particle_Size_i = pow(V_i, 1./NUMDIMS) * All.cf_atime;
 
-    if(mode == 0) { dt_hydrostep_i = get_particle_timestep_in_physical(target); }
-    else { dt_hydrostep_i = All.MaxSizeTimestep; /* conservative fallback for imported particles */ }
+    dt_hydrostep_i = local.dt_hydrostep_i; /* the target's own step, also when it was imported from another task */
 
     /* condition number criterion for face area computation */
     double cnumcrit2 = ((double)CONDITION_NUMBER_DANGER)*((double)CONDITION_NUMBER_DANGER) - local.ConditionNumber*local.ConditionNumber;

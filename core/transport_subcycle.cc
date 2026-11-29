@@ -66,6 +66,7 @@ static struct INPUT_STRUCT_NAME
     MyFloat KernelRadius;
     MyFloat ConditionNumber;
     MyFloat SoundSpeed;
+    MyDouble dt_hydrostep_i;          /* the target's own step, sent along so an imported target is limited with it too */
 #if (defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)) || defined(HYDRO_SPH)
     SymmetricTensor2<MyDouble> ET[N_RT_FREQ_BINS];
 #endif
@@ -117,6 +118,7 @@ void particle2in_transport(struct INPUT_STRUCT_NAME *in, int i, int loop_iterati
     in->KernelRadius = P[i].KernelRadius;
     in->ConditionNumber = CellP[i].ConditionNumber;
     in->SoundSpeed = CellP[i].effective_soundspeed();
+    in->dt_hydrostep_i = get_particle_timestep_in_physical(i);
     for(int kf=0; kf<N_RT_FREQ_BINS; kf++) {
         in->Rad_E_gamma[kf] = CellP[i].Rad_E_gamma_Pred[kf];
         in->Rad_Kappa[kf] = CellP[i].Rad_Kappa[kf];
