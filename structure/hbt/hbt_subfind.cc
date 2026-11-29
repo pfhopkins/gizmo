@@ -504,7 +504,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
     const size_t ns = subs.size();
     std::vector<std::vector<unsigned long long> > lid(6), lch(6); std::vector<std::vector<long long> > lrank(6), lrankall(6);   /* rank over the type mask; rank over all members of the subhalo */
     std::vector<long long> goff(6 * ng + 6, 0), glen(6 * ng + 6, 0), run(6, 0);
-    std::vector<double> gsfr(HBT_SFR_NWIN * ng + HBT_SFR_NWIN, 0.), ssfr(HBT_SFR_NWIN * ns + HBT_SFR_NWIN, 0.);   /* windowed SFR from member stars (hbt_sfr_core.h) */
+    std::vector<double> gsfrw(HBT_SFR_NWIN * ng + HBT_SFR_NWIN, 0.), ssfrw(HBT_SFR_NWIN * ns + HBT_SFR_NWIN, 0.);   /* windowed SFR from member stars (hbt_sfr_core.h) */
     {
         size_t s = 0;
         for(size_t g = 0; g < ng; g++)
@@ -516,17 +516,17 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
                 for(int t = 0; t < 6; t++) {subs[s].off[t] = run[t];}
                 for(long long c = 0; c < subs[s].p.len; c++, j++) {const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(outrank[j]); lrankall[m.Type].push_back(c); run[m.Type]++;
 #ifdef GALSF
-                    hbt_sfr_add(m.StarAgeMyr, m.StarBirthMsun, &ssfr[HBT_SFR_NWIN * s]); hbt_sfr_add(m.StarAgeMyr, m.StarBirthMsun, &gsfr[HBT_SFR_NWIN * g]);
+                    hbt_sfr_add(m.StarAgeMyr, m.StarBirthMsun, &ssfrw[HBT_SFR_NWIN * s]); hbt_sfr_add(m.StarAgeMyr, m.StarBirthMsun, &gsfrw[HBT_SFR_NWIN * g]);
 #endif
                 }
-                hbt_sfr_finish(&ssfr[HBT_SFR_NWIN * s]);
+                hbt_sfr_finish(&ssfrw[HBT_SFR_NWIN * s]);
             }
             for(; j < gfirst[g + 1]; j++) {const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(HBT_NONE); lrankall[m.Type].push_back(HBT_NONE); run[m.Type]++;
 #ifdef GALSF
-                hbt_sfr_add(m.StarAgeMyr, m.StarBirthMsun, &gsfr[HBT_SFR_NWIN * g]);
+                hbt_sfr_add(m.StarAgeMyr, m.StarBirthMsun, &gsfrw[HBT_SFR_NWIN * g]);
 #endif
             }
-            hbt_sfr_finish(&gsfr[HBT_SFR_NWIN * g]);
+            hbt_sfr_finish(&gsfrw[HBT_SFR_NWIN * g]);
             for(int t = 0; t < 6; t++) {glen[6 * g + t] = run[t] - goff[6 * g + t];}
         }
     }
@@ -571,7 +571,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         hbt_sf_wr(gg, "GroupMass", H5T_NATIVE_DOUBLE, gm.data(), ng, 1); hbt_sf_wr(gg, "GroupMassType", H5T_NATIVE_DOUBLE, gmt.data(), ng, 6);
         hbt_sf_wr(gg, "GroupCM", H5T_NATIVE_DOUBLE, cm.data(), ng, 3); hbt_sf_wr(gg, "GroupPos", H5T_NATIVE_DOUBLE, gpos.data(), ng, 3); hbt_sf_wr(gg, "GroupVel", H5T_NATIVE_DOUBLE, gv.data(), ng, 3);
         hbt_sf_wr(gg, "GroupSFR", H5T_NATIVE_FLOAT, gs.data(), ng, 1);
-        hbt_sf_wr(gg, "GroupSFRStars", H5T_NATIVE_DOUBLE, gsfr.data(), ng, HBT_SFR_NWIN);   /* Msun/yr over the last 1, 5, 10, 20, 40 Myr from member stars' birth masses (0 without GALSF) */
+        hbt_sf_wr(gg, "GroupSFRStars", H5T_NATIVE_DOUBLE, gsfrw.data(), ng, HBT_SFR_NWIN);   /* Msun/yr over the last 1, 5, 10, 20, 40 Myr from member stars' birth masses (0 without GALSF) */
         {
             const char *nm_[HBT_NSO] = {"Crit200", "Mean200", "TopHat200", "Crit500"}; std::vector<double> col(ng + 1);
             for(int d = 0; d < HBT_NSO; d++)
@@ -603,7 +603,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         hbt_sf_wr(sg, "SubhaloIDMostbound", H5T_NATIVE_ULLONG, mb.data(), ns, 1); hbt_sf_wr(sg, "SubhaloChildIDMostbound", H5T_NATIVE_ULLONG, mc.data(), ns, 1);
         hbt_sf_wr(sg, "SubhaloGroupNr", H5T_NATIVE_LLONG, gr.data(), ns, 1); hbt_sf_wr(sg, "SubhaloRankInGr", H5T_NATIVE_LLONG, rk.data(), ns, 1); hbt_sf_wr(sg, "SubhaloParentRank", H5T_NATIVE_LLONG, par.data(), ns, 1);
         hbt_sf_wr(sg, "SubhaloNrPrev", H5T_NATIVE_LLONG, pr.data(), ns, 1); hbt_sf_wr(sg, "SubhaloFromBackground", H5T_NATIVE_LLONG, fp.data(), ns, 1);
-        hbt_sf_wr(sg, "SubhaloSFRStars", H5T_NATIVE_DOUBLE, ssfr.data(), ns, HBT_SFR_NWIN);   /* as GroupSFRStars, over the subhalo's members */
+        hbt_sf_wr(sg, "SubhaloSFRStars", H5T_NATIVE_DOUBLE, ssfrw.data(), ns, HBT_SFR_NWIN);   /* as GroupSFRStars, over the subhalo's members */
         H5Gclose(sg);
     }
     {
