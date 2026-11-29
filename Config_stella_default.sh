@@ -26,6 +26,7 @@ GALSF_RESOLVEDISM_WINDS_THERMAL      % ADOPTED 2026-07-05: inelastic-residual he
 #RESOLVEDISM_HOTSYNC_CLAMP     % hot-region timebin clamp (validated with spawn; production adoption undecided)
 GALSF_RESOLVEDISM_METALS_INDIVIDUAL
 GALSF_RESOLVEDISM_RADPRESSURE
+GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT   % radiation pressure and photon caps on disjoint bands: LW not counted again inside UV, NUV 3.4-6 eV (STL-401; no ionising momentum)
 GALSF_RESOLVEDISM_TYPE_IA
 #GALSF_RESOLVEDISM_DUST          % off: dust-to-gas ratio fixed from metallicity
 #SGCHEM_DGR_INDEPENDENT_OF_METALLICITY  % off: DGR = DGRnormalized x MW at every Z; with DGRnormalized 0.01 (relative to MW) reproduces gizmo2017

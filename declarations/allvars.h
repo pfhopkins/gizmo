@@ -1383,7 +1383,7 @@ extern struct gravdata_out
     MyDouble UV_flux[NPIX];               /*!< HEALPix FUV flux per pixel, 6-13.6 eV (bins FUV_6_8EV + PHOTOELECTRIC) */
     MyDouble LW_flux[NPIX];               /*!< HEALPix LW flux per pixel, 11.2-13.6 eV (subset of FUV) */
 #ifdef GALSF_RESOLVEDISM_NUV_VARIABLE
-    MyDouble NUV_flux[NPIX];              /*!< HEALPix NUV flux per pixel, 3.4-8 eV (3.4-6 eV with EXPERIMENTAL_RADIATION_DISJOINT_BANDS) */
+    MyDouble NUV_flux[NPIX];              /*!< HEALPix NUV flux per pixel, 3.4-8 eV (3.4-6 eV with GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT) */
 #endif
 #ifdef GALSF_RESOLVEDISM_CELL_FLUX_6_8EV_TOTAL
     MyDouble F68_flux_tot;                /*!< 6-8 eV flux summed over pixels */
