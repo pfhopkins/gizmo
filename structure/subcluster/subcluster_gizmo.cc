@@ -31,6 +31,7 @@
 #include "subcluster_io.h"
 #include "subcluster_props.h"
 #include "subcluster_gizmo.h"
+#include "../hbt/hbt_sfr_core.h"
 
 struct sc_unit {long long sub, group; std::vector<long> stars, gas;};   /* one search: sub >= 0 a subhalo, -1 a group's unbound members, -2 a whole group */
 
@@ -262,15 +263,18 @@ void subcluster_gizmo(int num, const hbt_unbind_params &up, const hbt_member_t *
             /* stars: birth masses, massive stars, remnants, elements; recent formation */
             double birth = 0, mx = 0, above[HBT_STAR_NTHRESH] = {0, 0, 0, 0}, es[HBT_STAR_NELEM], es2[HBT_STAR_NELEM], mel = 0, myoung = 0; long nrem = 0, nbh = 0, nrec = 0;
             for(int e = 0; e < HBT_STAR_NELEM; e++) {es[e] = es2[e] = 0;}
+            double sfrw[HBT_SFR_NWIN] = {0, 0, 0, 0, 0};   /* windowed SFR from the members' ages and birth masses (hbt_sfr_core.h) */
             for(long j = 0; j < ncm; j++)
             {
                 const long i = cm[j]; if(age[i] < window) {myoung += mass[i];}
                 if(rec[i] < 0) {continue;}
                 const hbt_star_t &S = stars[rec[i]]; nrec++; birth += S.BirthMass; if(S.MaxStar > mx) {mx = S.MaxStar;}
+                hbt_sfr_add(1000. * age[i], S.BirthMass, sfrw);
                 for(int t = 0; t < HBT_STAR_NTHRESH; t++) {above[t] += S.MassAbove[t];}
                 if(S.HasRemnantTag) {have_tag = 1; if(S.Remnant >= 0) {nrem++; if(S.Remnant == 3 || S.Remnant == 4 || S.Remnant == 6) {nbh++;}}}   /* failed SN, pulsational pair instability, direct collapse */
                 if(S.Abund[0] >= 0) {have_elem = 1; mel += mass[i]; for(int e = 0; e < HBT_STAR_NELEM; e++) {es[e] += mass[i] * S.Abund[e]; es2[e] += mass[i] * S.Abund[e] * S.Abund[e];}}
             }
+            hbt_sfr_finish(sfrw); for(int w = 0; w < HBT_SFR_NWIN; w++) {f.col("ClusterSFRStars", HBT_SFR_NWIN).push_back(sfrw[w]);}   /* Msun/yr over 1, 5, 10, 20, 40 Myr */
             f.col("ClusterBirthMass", 1).push_back(birth / msun); f.col("ClusterMaxStarMass", 1).push_back(mx); f.col("ClusterMembersWithStarRecord", 1).push_back((double)nrec);
             for(int t = 0; t < HBT_STAR_NTHRESH; t++) {f.col("ClusterBirthMassAboveThreshold", HBT_STAR_NTHRESH).push_back(above[t] / msun);}
             f.col("ClusterNremnants", 1).push_back((double)nrem); f.col("ClusterNblackholes", 1).push_back((double)nbh);

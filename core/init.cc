@@ -1141,6 +1141,9 @@ void init(void)
 #endif
 
 
+#if defined(SUBFIND_HBT) && !defined(SUBFIND_HBT_FIXED_SOFTENING)
+    if(RestartFlag == 3) {for(i = 0; i < NumPart; i++) {P[i].HBTSnapSoftening = ForceSoftening_KernelRadius(i);}} /* the snapshot's softening (density() below recomputes it); the finders of a snapshot run use it, as the run did on the fly */
+#endif
 #ifdef SUBCLOUD
     if(RestartFlag == 3) {for(i = 0; i < N_gas; i++) {CellP[i].SubcloudSnapDensity = CellP[i].Density; CellP[i].SubcloudSnapKernelRadius = P[i].KernelRadius;}} /* the snapshot's own values: the cloud selection must not depend on the density loop below */
 #endif

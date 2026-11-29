@@ -10,6 +10,9 @@ struct hbt_member_t
     int GrNr; int Type; MyIDType ID; MyIDType Child; double Mass, Pos[3], Vel[3];
 #ifdef SUBFIND_HBT
     double H, U; /* gravitational kernel radius; thermal energy per unit mass (gas, else 0) */
+#ifdef GALSF
+    double StarAgeMyr, StarBirthMsun; /* star: age [Myr] and birth stellar mass [Msun] (else 0, 0), for the windowed SFR of hbt_sfr_windows */
+#endif
 #endif
 #ifdef SUBCLUSTER
     double Age, Metal; /* stellar age in Gyr (stars, else 0); total metal mass fraction */

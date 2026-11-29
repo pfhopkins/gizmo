@@ -1169,6 +1169,19 @@ void fof_finish_group_properties(void)
 
 
 
+#if defined(SUBFIND_HBT) && defined(GALSF)
+/* birth stellar mass of star particle p [Msun]: its sampled star's birth mass, else its mass */
+static double fof_star_birth_mass_msun(int p)
+{
+    double mb = P[p].Mass * UNIT_MASS_IN_SOLAR;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    /* one star per particle: MstarSampleIMF[4] = birth mass [code], [0] = star mass [Msun]; other slots are bookkeeping */
+    mb = (P[p].MstarSampleIMF[4] > 0) ? P[p].MstarSampleIMF[4] * UNIT_MASS_IN_SOLAR : ((P[p].MstarSampleIMF[0] > 0) ? P[p].MstarSampleIMF[0] : mb);
+#endif
+    return mb;
+}
+#endif
+
 #if defined(SUBFIND_HBT) && defined(SUBCLUSTER)
 /* star record for the cluster catalogue (hbt_catalogue.h) */
 static hbt_star_t fof_star_record(int p)
@@ -1177,8 +1190,8 @@ static hbt_star_t fof_star_record(int p)
     hbt_star_t s; memset(&s, 0, sizeof(s)); s.ID = P[p].ID; s.Child = P[p].ID_child_number; s.Remnant = -1;
     s.BirthMass = s.MaxStar = P[p].Mass * UNIT_MASS_IN_SOLAR;
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
-    {   /* one star per particle: MstarSampleIMF[4] = birth mass [code], [0] = star mass [Msun]; other slots are bookkeeping */
-        const double mb = (P[p].MstarSampleIMF[4] > 0) ? P[p].MstarSampleIMF[4] * UNIT_MASS_IN_SOLAR : ((P[p].MstarSampleIMF[0] > 0) ? P[p].MstarSampleIMF[0] : s.BirthMass);
+    {
+        const double mb = fof_star_birth_mass_msun(p);
         s.BirthMass = s.MaxStar = mb; for(int t = 0; t < HBT_STAR_NTHRESH; t++) {if(mb >= thr[t]) {s.MassAbove[t] = mb;}}
     }
 #else
@@ -1330,12 +1343,16 @@ void fof_save_groups(int num)
 #ifdef SUBFIND_HBT_FIXED_SOFTENING
 	     m.H = All.ForceSoftening[P[p].Type];
 #else
-	     m.H = ForceSoftening_KernelRadius(p);
+	     m.H = (RestartFlag == 3) ? P[p].HBTSnapSoftening : ForceSoftening_KernelRadius(p);   /* snapshot run: the stored softening (STL-504, D36) */
 #endif
 #ifdef SUBFIND_HBT_NO_THERMAL_ENERGY
 	     m.U = 0;
 #else
 	     m.U = (P[p].Type == 0) ? CellP[p].InternalEnergyPred : 0;
+#endif
+#ifdef GALSF
+	     m.StarAgeMyr = 0; m.StarBirthMsun = 0;
+	     if(P[p].Type == 4) {m.StarAgeMyr = 1000. * evaluate_stellar_age_Gyr(p); m.StarBirthMsun = fof_star_birth_mass_msun(p);}
 #endif
 #endif
 #ifdef SUBCLUSTER

@@ -456,6 +456,9 @@ extern ALIGN(32) struct particle_data
     MyScratchFloat AGS_zeta;               /*!< correction term for adaptive gravitational softening lengths */
 #endif
     
+#if defined(SUBFIND_HBT) && !defined(SUBFIND_HBT_FIXED_SOFTENING)
+    MyDouble HBTSnapSoftening;          /*!< snapshot run (RestartFlag 3): gravitational kernel radius as stored in the snapshot, for the finders */
+#endif
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
     MyDouble AGS_KernelRadius;          /*!< smoothing length (for gravitational forces) */
     MyDouble AGS_vsig;          /*!< signal velocity of particle approach, to properly time-step */
