@@ -23,7 +23,7 @@ GIZMO="$(cd "$(dirname "$0")/.." && pwd)"
 UPDATE=0; TREE=""
 while [ $# -gt 0 ]; do case "$1" in
     --update) UPDATE=1;;
-    --into-tree) TREE="$(cd "$2" && pwd)"; shift;;
+    --into-tree) [ $# -ge 2 ] || { echo "usage: get_stella_tables.sh [--update] [--into-tree GIZMO_DIR] [PREFIX]" >&2; exit 2; }; TREE="$(cd "$2" && pwd)"; shift;;
     -*) echo "usage: get_stella_tables.sh [--update] [--into-tree GIZMO_DIR] [PREFIX]" >&2; exit 2;;
     *) break;; esac; shift; done
 BRANCH="${STELLA_TABLES_BRANCH:-main}"
@@ -47,9 +47,13 @@ mkdir -p "$(dirname "$PREFIX")"; PREFIX="$(cd "$(dirname "$PREFIX")" && pwd)/$(b
 exec 9> "$PREFIX.lock"; flock 9   # one installer at a time per PREFIX
 HAVE=""; complete "$PREFIX" 2> /dev/null && HAVE="$(stamp "$PREFIX" stella-tables)"
 if [ -n "${STELLA_TABLES_FROM:-}" ]; then HEAD_NOW=""; else
-    HEAD_NOW="$(timeout 30 git ls-remote "$REPO" "refs/heads/$BRANCH" 2> /dev/null | cut -f1 || true)"   # empty if it cannot be asked
+    HEAD_NOW="$(GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote "$REPO" "refs/heads/$BRANCH" 2> /dev/null | cut -f1 || true)"   # empty if it cannot be asked
 fi
 INSTALL=1
+if [ -z "$HAVE" ] && [ -z "${STELLA_TABLES_FROM:-}" ] && complete "$PREFIX" 2> /dev/null; then   # an install without stamp
+    echo "get_stella_tables: $PREFIX holds tables without stella_tables.stamp (commit unknown)"
+    { [ "$UPDATE" = 1 ] && [ -n "$HEAD_NOW" ]; } || INSTALL=0
+fi
 if [ -n "$HAVE" ] && [ -z "${STELLA_TABLES_FROM:-}" ]; then
     if [ -z "$HEAD_NOW" ]; then S="$BRANCH could not be asked for its newest commit"; INSTALL=0
     elif [ "$HEAD_NOW" = "$HAVE" ]; then S="this is the newest commit of $BRANCH"; INSTALL=0
@@ -62,7 +66,8 @@ if [ "$INSTALL" = 1 ]; then
     if [ -n "${STELLA_TABLES_FROM:-}" ]; then
         SRC="$(cd "$STELLA_TABLES_FROM" && pwd)"; ORIGIN="copy of $SRC"
         COMMIT="$(stamp "$SRC" stella-tables)"
-        [ -n "$COMMIT" ] || COMMIT="$(git -C "$SRC" rev-parse HEAD 2> /dev/null || true)"
+        TOP="$(git -C "$SRC" rev-parse --show-toplevel 2> /dev/null || true)"   # only a stella-tables clone or its build/
+        if [ -z "$COMMIT" ] && [ -n "$TOP" ] && { [ "$TOP" = "$SRC" ] || [ "$TOP/build" = "$SRC" ]; } && [ -x "$TOP/build.sh" ]; then COMMIT="$(git -C "$TOP" rev-parse HEAD)"; fi
         if [ -n "$COMMIT" ] && [ -n "$(git -C "$SRC" status --porcelain -uno 2> /dev/null || true)" ]; then COMMIT="$COMMIT-dirty"; fi
         COMMIT="${COMMIT:-unknown}"
     else

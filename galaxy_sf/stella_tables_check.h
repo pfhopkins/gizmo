@@ -109,8 +109,8 @@ static std::string stella_tables_hash(const char *path)
     return sh.hex();
 }
 
-/* stamp of the install holding path (symlinks resolved): its commit and the hash it recorded for base; false if no stamp */
-static bool stella_tables_stamp(const char *path, const char *base, std::string &commit, std::string &hash)
+/* stamp of the install holding path (symlinks resolved): its commit, the hash it recorded for base, whether it records hashes; false if no stamp */
+static bool stella_tables_stamp(const char *path, const char *base, std::string &commit, std::string &hash, bool &hashes)
 {
     char *rp = realpath(path, NULL);
     if(!rp) {return false;}
@@ -121,7 +121,7 @@ static bool stella_tables_stamp(const char *path, const char *base, std::string 
     char line[1024], h[256], b[512];
     while(fgets(line, sizeof(line), fd)) {
         if(strncmp(line, "stella-tables: ", 15) == 0) {commit = line + 15; commit.erase(commit.find_last_not_of(" \n\r") + 1);}
-        if(sscanf(line, "hash: %255s %511s", h, b) == 2 && strcmp(b, base) == 0) {hash = h;}
+        if(sscanf(line, "hash: %255s %511s", h, b) == 2) {hashes = true; if(strcmp(b, base) == 0) {hash = h;}}
     }
     fclose(fd);
     return true;
@@ -135,14 +135,15 @@ static int stella_tables_verify(const std::vector<std::string> &paths)
     for(const std::string &p : paths) {
         const char *base = strrchr(p.c_str(), '/'); base = base ? base + 1 : p.c_str();
         std::string got = stella_tables_hash(p.c_str()), commit, want;
-        bool st = stella_tables_stamp(p.c_str(), base, commit, want);
+        bool hashes = false, st = stella_tables_stamp(p.c_str(), base, commit, want, hashes);
         if(got.empty()) {printf("STELLA TABLES: %s cannot be read; install with scripts/get_stella_tables.sh\n", p.c_str()); bad++; continue;}
         if(commit.empty()) {commit = st ? "unknown (stamp without commit)" : "unknown (no stella_tables.stamp)";}
+        if(hashes && want.empty()) {printf("STELLA TABLES: %s: its install (stella-tables %s) records hashes, none for this file\n", p.c_str(), commit.c_str()); bad++; continue;}
         if(!want.empty() && got != want) {
             printf("STELLA TABLES: %s has hash %s, its install (stella-tables %s) recorded %s\n", p.c_str(), got.c_str(), commit.c_str(), want.c_str());
             bad++; continue;
         }
-        printf("STELLA TABLES: %s stella-tables %s hash %s%s\n", p.c_str(), commit.c_str(), got.c_str(), want.empty() ? " (no recorded hash)" : " ok");
+        printf("STELLA TABLES: %s stella-tables %s hash %s%s\n", p.c_str(), commit.c_str(), got.c_str(), want.empty() ? " (install records no hashes)" : " ok");
     }
     const char *allow = getenv("STELLA_TABLES_ALLOW_MISMATCH");
     if(bad && allow && atoi(allow) == 1) {printf("STELLA TABLES: STELLA_TABLES_ALLOW_MISMATCH=1, continuing with %d mismatched table(s)\n", bad); bad = 0;}
