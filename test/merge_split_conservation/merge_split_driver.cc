@@ -273,6 +273,27 @@ static void test_merge_energy()
 #endif
 }
 
+static void test_merge_energy_with_acceleration()
+{
+    /* as test_merge_energy with GravAccel set on both cells: the heat return uses internal + kinetic energy only, no relocation work (gpu_kokkos_unified ddd1337a3) */
+    setup(64, 64);
+    make_gas(0, 0.5, 0.5, 0.5, 0.4, 0.72, 0.27, 0.01, 0.);
+    make_gas(1, 0.55, 0.5, 0.5, 1.0, 0.72, 0.27, 0.01, 0.);
+    P[0].Vel = Vec3<double>{5., 0., 0.}; P[1].Vel = Vec3<double>{-3., 0., 0.};
+    CellP[0].VelPred = Vec3<double>{5.5, 0., 0.}; CellP[1].VelPred = Vec3<double>{-3.2, 0., 0.};
+    P[0].GravAccel = Vec3<double>{80., 20., 0.}; P[1].GravAccel = Vec3<double>{-60., 0., 10.};
+    NumPart = N_gas = 2;
+    double e0 = gas_energy(2, 0), e0p = gas_energy(2, 1);
+    int ok = merge_particles_ij(0, 1);
+    check("merge_energy_accel:succeeded", ok == 1, ok, 1);
+    double e1 = gas_energy(2, 0), e1p = gas_energy(2, 1);
+    fprintf(out, "INFO merge_energy_accel: E_before=%.10g E_after=%.10g dE/E=%.4e\n", e0, e1, (e1 - e0) / e0);
+#if defined(MERGE_SPLIT_CONSERVE_ENERGY) || defined(GALSF_RESOLVEDISM)
+    check_rel("merge_energy_accel:thermal_plus_kinetic_conserved", e1, e0, e0);
+    check_rel("merge_energy_accel:predicted_state_conserved", e1p, e0p, e0p);
+#endif
+}
+
 static void test_merge_rates()
 {
     /* the merged cell's rates are per unit mass and carry both parents' total momentum and energy rates (MFM: no DtMass) */
@@ -484,6 +505,7 @@ int main(int argc, char **argv)
     test_split();
     test_merge();
     test_merge_energy();
+    test_merge_energy_with_acceleration();
     test_merge_rates();
 #if defined(MAGNETIC) && defined(SGCHEM) && defined(GALSF_RESOLVEDISM_FB)
     test_merge_mhd_ledger_rate();
