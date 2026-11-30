@@ -102,7 +102,11 @@ NUV cooling return without RT_INFRARED (test_rt_closed_box_nuv_return, _evaluati
 at n_H = 1 (16^3), 1e6 K and solar metallicity, cooling to ~3.5e5 K at c_tilde = 1e-4 c and 3e-4 c. Snapshot ledger
 E_gas + (E_NUV + dust-absorbed) c/c_tilde: the band must gain what the gas loses, short only by the collisional-ionization
 and recombination cooling routed to no band (1.1%), and the gain per unit loss must not change when the cooling solve
-skips its redundant final rate evaluation (it summed every evaluation's emission, 6.9x the loss, before)."""
+skips its redundant final rate evaluation (it summed every evaluation's emission, 6.9x the loss, before).
+
+IR cooling return without RT_NUV (test_rt_closed_box_ir_return_without_nuv): the plain COOLING variant less RT_NUV at
+n_H = 1e7 (16^3), gas at 300 K: the IR band must be offered, and receive, c_tilde/c of the gas's IR-channel loss, from the
+diagnostic ledger as in the cooling-return test (the IR accumulator summed every rate evaluation without RT_NUV)."""
 
 import os
 import re
@@ -891,3 +895,60 @@ def test_rt_closed_box_nuv_return_evaluations(num_mpi_ranks):
         f"{r[False][1]:.3f} and {r[True][1]:.3f} evaluations per cell-step: the check is not exercised"
     assert abs(r[True][0] / r[False][0] - 1) < TOL_NUV_EVALS, \
         f"the band gain per unit gas loss changes by {r[True][0] / r[False][0] - 1:+.3e} with the redundant final evaluation skipped"
+
+
+# The cooling step's return of the gas's IR emission in a build without RT_NUV (see test_rt_closed_box_ir_return_without_nuv)
+IR_NO_NUV = tuple(f for f in PLAIN_COOLING if f != "RT_NUV") + ("COOLING_ITERATION_COUNTERS",)
+IRRET_N_H = 1e7
+IRRET_T_GAS = 300.0  # K: the gas cools into the IR band through the dust and its molecular lines
+
+
+@pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(max_ranks=8),))
+def test_rt_closed_box_ir_return_without_nuv(num_mpi_ranks):
+    """CoolingRate fills the IR band's accumulator once per rate evaluation, and the cooling solve evaluates the rate ~9 times
+    per cell-step; only the last (converged) evaluation may reach the band. The accumulator was reset per evaluation only
+    inside the RT_NUV block, so an RT_INFRARED build without RT_NUV summed the evaluations, and the dust-temperature solve read
+    the running sum as the gas's IR emission. Build: the plain COOLING variant without RT_NUV, 16^3 glass in the 8 pc box at
+    n_H = 1e7, gas at 300 K, dust and IR band at 11.75 K equilibrium, to t = 0.048. From the RT_DIAG_IR_DOUBLE_COUNT ledger
+    (rt_cool_diag.txt) over the run, as in test_rt_closed_box_cooling_return: the IR band receives what it is offered
+    (TOL_RETURN), and the offer is c_tilde/c times the gas's loss through the IR channels (dust coupling, molecular lines,
+    Compton; free-free bracketed by the H/He cooling). With the sum it was offered 8.2e5x that and received 5.9e4x (the
+    runaway cap, 10 u m per cell-step, withheld the rest); measured 1.00000000 with the reset."""
+    get_cooling_tables(str(TEST_DIR))
+    ic = f"{TEST_NAME}_n{tag(IRRET_N_H)}_irnonuv_ics"
+    make_rt_closed_box_ics(str(TEST_DIR / f"{ic}.hdf5"), glass="glass_16.hdf5", n_h=IRRET_N_H, t_gas=IRRET_T_GAS,
+                           u_bands_ev=(20.0, 20.0, 30.0), metallicity=Z_SOLAR_SPECIES)  # photoelectric, optical-NIR, IR
+    if _built.get("flags") != IR_NO_NUV or not (TEST_DIR / "GIZMO").is_file():
+        _built.clear()
+        build_gizmo_for_test(TEST_NAME, 0, IR_NO_NUV)
+        _built["flags"] = IR_NO_NUV
+    out = OUT_ROOT / f"output_irnonuv_n{tag(IRRET_N_H)}"
+    shutil.rmtree(out, ignore_errors=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    overrides = {"InitCondFile": ic, "OutputDir": out.name if OUT_ROOT == TEST_DIR else str(out),
+                 "TimeMax": str(COOLRET_TIME_MAX), "TimeBetSnapshot": str(COOLRET_TIME_MAX / 2)}
+    cwd = getcwd()
+    try:
+        chdir(TEST_DIR)
+        run_test(TEST_NAME, num_mpi_ranks, 0, timeout=600, restart_flag=2, param_overrides=overrides)
+    finally:
+        chdir(cwd)
+    shutil.copy(TEST_DIR / f"test_{TEST_NAME}.out", out)
+    assert_final_time(sorted(glob(f"{out}/snapshot_*.hdf5"))[-1], TEST_NAME, time_max=COOLRET_TIME_MAX)
+    c = cool_diag(None, None, None, out=out)
+    offered = c["band_offered_IR"] + c["gas_IR_exchange"] * C_RATIO  # less the band side of the gas-opacity exchange
+    returned = c["band_returned_IR"]
+    ir_loss = -c["gas_dust_coupling"] - c["gas_mol"] - c["gas_compton"]
+    cells = evals = 0
+    for line in open(f"{out}/cpu.txt"):
+        m = re.search(r"CoolIter\(sum/max over ranks\): cells=(\d+)/\d+ rate_evals=(\d+)/", line)
+        if m:
+            cells, evals = cells + int(m.group(1)), evals + int(m.group(2))
+    print(f"\nIR cooling return, no RT_NUV, n_H = {IRRET_N_H:g}: {evals / max(cells, 1):.3f} rate evaluations per cell-step; IR band "
+          f"offered {offered:.8g}, returned {returned:.8g}; offered / (c_tilde/c x IR-channel loss) = {offered / (C_RATIO * ir_loss):.8f}")
+    assert ir_loss > 0 and evals > 2 * cells, \
+        f"IR-channel loss {ir_loss:.4g}, {evals / max(cells, 1):.2f} evaluations per cell-step: the check is not exercised"
+    assert abs(returned / offered - 1) < TOL_RETURN, f"the IR band receives {returned / offered:.6f} x what the gas emitted to it"
+    free_free = offered - C_RATIO * ir_loss  # band units
+    assert -TOL_ROUND * offered <= free_free <= -C_RATIO * c["gas_HHe"] + TOL_ROUND * offered, \
+        f"the IR band is offered {offered / (C_RATIO * ir_loss):.8f} x c_tilde/c x the gas's IR-channel loss"
