@@ -274,6 +274,27 @@ static void test_merge_rates()
     check_rel("merge_rates:energy_rate_conserved_per_unit_mass", e_rate1, e_rate, fabs(e_rate));
 }
 
+#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+static void test_merge_sf_cooldown()
+{
+    /* a cell under the star-formation cool-down and spawn block merged with a free one, either way round: the merged cool-down is the
+       mass-weighted one (bar 1e-12, or 4 ulp of a single-precision MyFloat) and the block is kept */
+    const double tau = (MyFloat) 3.0e-4, m_rem = 0.4, m_sur = 1.0, rtol = (sizeof(MyFloat) == sizeof(float)) ? 4.8e-7 : 1e-12;
+    for(int c = 0; c < 2; c++) /* c: the cell under the cool-down, 0 removed, 1 surviving */
+    {
+        setup(64, 64);
+        make_gas(0, 0.5, 0.5, 0.5, m_rem, 0.72, 0.27, 0.01, 0.);
+        make_gas(1, 0.55, 0.5, 0.5, m_sur, 0.72, 0.27, 0.01, 0.3);
+        CellP[c].SingleStarSFCooldown = tau; CellP[c].SingleStarSpawnBlock = 1; CellP[1 - c].SingleStarSFCooldown = 0; CellP[1 - c].SingleStarSpawnBlock = 0;
+        NumPart = N_gas = 2;
+        int ok = merge_particles_ij(0, 1);
+        double want = (c == 0 ? m_rem : m_sur) / (m_rem + m_sur) * tau;
+        check(c == 0 ? "merge_sf_cooldown:removed_cell_mass_weighted" : "merge_sf_cooldown:surviving_cell_mass_weighted", ok == 1 && fabs(CellP[1].SingleStarSFCooldown - want) <= rtol * want, CellP[1].SingleStarSFCooldown, want);
+        check("merge_sf_cooldown:spawn_block_kept", CellP[1].SingleStarSpawnBlock == 1, CellP[1].SingleStarSpawnBlock, 1);
+    }
+}
+#endif
+
 static void test_nongas_never_touches_CellP()
 {
     /* gas 0..3, collisionless filler, then two stars at indices past MaxPartGas */
@@ -339,6 +360,9 @@ int main(int argc, char **argv)
     test_merge();
     test_merge_energy();
     test_merge_rates();
+#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+    test_merge_sf_cooldown();
+#endif
     test_nongas_never_touches_CellP();
     fprintf(out, "DONE checks=%d failed=%d\n", n_check, n_fail);
     fflush(out);
