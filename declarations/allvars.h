@@ -504,6 +504,10 @@ extern struct global_data_all_processes
 #ifdef SUBFIND_HBT
   int DesLinkNgb;       /*!< smallest subhalo of SUBFIND_HBT (members) */
 #endif
+#ifdef SUBCLOUD /* cloud finder (structure/subcloud/); defaults in begrun.cc */
+  double SubcloudMinDensityNH, SubcloudMinH2Fraction, SubcloudMaxTemperature, SubcloudLinkFactor, SubcloudLinkMaxPc, SubcloudLinkLengthPc, SubcloudMinMassMsun, SubcloudMinSharedFraction, SubcloudClusterMinFraction;
+  int SubcloudLinkMode, SubcloudMinCells, SubcloudSearchWholeGroup, SubcloudLineage;
+#endif
 
   double MaxNumNgbDeviation;	/*!< Maximum allowed deviation neighbour number */
   double ArtBulkViscConst;	/*!< Sets the parameter \f$\alpha\f$ of the artificial viscosity */
@@ -1124,6 +1128,10 @@ extern struct global_data_all_processes
   double TimeNextOnTheFlyFoF;
   double TimeBetOnTheFlyFoF;
 #endif
+#if defined(FOF) && defined(SUBFIND_HBT)
+  double TimeBetOnTheFlySubfind;   /* catalogue-only calls of the finders between snapshots (0: none); a factor in comoving runs, as TimeBetSnapshot */
+  double TimeNextOnTheFlySubfind;
+#endif
 
 #ifdef SINK_PARTICLES
   double SinkAccretionFactor;	/*!< Rescale sink accretion rate normaliation */
@@ -1714,6 +1722,7 @@ enum iofields
   IO_POPIII_STAR,
   IO_SHOCKMACHNUM,
   IO_STAR_MODEL,
+  IO_KETJU_CHAINID,
 #ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
   IO_STELLA_STAR_BIRTH_METAL_ORIGIN, /* last: no earlier block number moves */
 #endif

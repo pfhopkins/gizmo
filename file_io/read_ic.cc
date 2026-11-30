@@ -242,6 +242,12 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             if(RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
             break;
 
+        case IO_KETJU_CHAINID:		// chain of a star: read for a snapshot run of the finders only (a run sets its chains itself) //
+#ifdef KETJU_REGULARIZATION
+            if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].KetjuChainID = *ip++;}}
+#endif
+            break;
+
         case IO_MASS:		/* particle mass */
             for(n = 0; n < pc; n++) {P[offset + n].Mass = *fp++;}
             break;
@@ -1251,6 +1257,7 @@ void read_file(char *fname, int readTask, int lastTask)
 
 
             if(RestartFlag == 0 && (blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID)) {continue;}
+            if(RestartFlag != 3 && blocknr == IO_KETJU_CHAINID) {continue;}
 #if defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS)
             if(blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID) {continue;}
 #endif
@@ -1407,6 +1414,10 @@ void read_file(char *fname, int readTask, int lastTask)
                             H5Eset_auto(old_func, old_client_data);
                             if(probe < 0)
                             {
+#ifdef GALSF_RESOLVEDISM_METALS_INDIVIDUAL
+                                if(blocknr == IO_ELEMENT_ABUNDANCE && (RestartFlag == 2 || RestartFlag == 3))
+                                    {printf("PartType%d/%s not in %s: the element slots would read as zeros (pure H, Z = 0) (STL-468)\n", type, buf, fname); endrun(8477);}
+#endif
                                 n_blocks_zerofilled++;
                                 if(RestartFlag >= 2)
                                     {printf("WARNING: PartType%d/%s not in %s: %lld values zero-filled\n", type, buf, fname, n_in_file); fflush(stdout);}
