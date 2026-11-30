@@ -270,6 +270,14 @@ KOKKOS_INLINE_FUNCTION void sgchem_uvb_treecol_shielding(const struct gas_cell_d
 #endif
 
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES
+/* the chemistry reads the stars' 3.444-6 eV and optical light (grain heating, H- photodetachment) with radiation pressure or
+   SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS, as stella_dev with its NUV and optical tree bands; otherwise grain heating takes the
+   ISRF shape of the 6-13.6 eV field and the H- rate has no stellar NUV or optical light */
+#if defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS)
+#define SGCHEM_HAS_STELLAR_NUV_OPTICAL 1
+#else
+#define SGCHEM_HAS_STELLAR_NUV_OPTICAL 0
+#endif
 /* the unattenuated stellar field of cell i from the gravity walk: each 6-13.6 eV pixel floored at
    SGCHEM_G0_FLOOR_HABING / NPIX, the pixel weights fac_uv, G0 / G0_LW / band-resolved G0_dust */
 KOKKOS_INLINE_FUNCTION struct ChemFUVField sgchem_treecol_field_of(const struct gas_cell_data *cell, int i, double *fac_uv)
@@ -278,7 +286,7 @@ KOKKOS_INLINE_FUNCTION struct ChemFUVField sgchem_treecol_field_of(const struct 
     for(int k = 0; k < NPIX; k++) {u_pix[k] = DMAX(TREECOL_PIXELS_EGY_UV(cell[i], k), floor_pix); u_uv += u_pix[k];}
     for(int k = 0; k < NPIX; k++) {fac_uv[k] = (u_uv > 0) ? u_pix[k] / u_uv : 1.0 / NPIX;}
     return chem_fuv_field_from_band_energy(u_uv, HABING_EGY_DENSITY_6_13P6EV_CGS, cell[i].TreeColEgyLW, cell[i].TreeColEgyNUV,
-                                           cell[i].TreeColEgyOPT, 1, 1, SGCHEM_G0_FLOOR_HABING);
+                                           cell[i].TreeColEgyOPT, SGCHEM_HAS_STELLAR_NUV_OPTICAL, SGCHEM_HAS_STELLAR_NUV_OPTICAL, SGCHEM_G0_FLOOR_HABING);
 }
 struct ChemFUVField sgchem_treecol_field(int i, double *fac_uv); /* host: cell i of CellP (sgchem_cell.cc) */
 #endif
@@ -535,7 +543,7 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
     { /* stellar 6-13.6 eV = pixel energy above the floor; NUV (3.444-6 eV) and optical (0.4133-3.444 eV) are stellar only */
         double floor_pix = SGCHEM_G0_FLOOR_HABING / NPIX * HABING_EGY_DENSITY_6_13P6EV_CGS, u_fuv_star = 0;
         for(int k = 0; k < NPIX; k++) {u_fuv_star += DMAX(TREECOL_PIXELS_EGY_UV(cell[i], k) - floor_pix, 0.);}
-        in.hm_detach_stellar = sgchem_hminus_rate_from_bands(sg->hm_band_mean, cell[i].TreeColEgyOPT, cell[i].TreeColEgyNUV, u_fuv_star);
+        in.hm_detach_stellar = sgchem_hminus_rate_from_bands(sg->hm_band_mean, SGCHEM_HAS_STELLAR_NUV_OPTICAL * cell[i].TreeColEgyOPT, SGCHEM_HAS_STELLAR_NUV_OPTICAL * cell[i].TreeColEgyNUV, u_fuv_star);
         in.G0_hm_isrf = DMAX(in.G0 - u_fuv_star / HABING_EGY_DENSITY_6_13P6EV_CGS, 0.);
     }
 #endif

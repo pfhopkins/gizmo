@@ -8,6 +8,7 @@ SGCHEM
 CHEMISTRYNETWORK=17                 # zoom: primordial H/He + D/HD + CO
 SGCHEM_PRIMORDIAL_HELIUM            # zoom: He/H = 0.079 (Y = 0.24), X_H = 0.76
 SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS  # zoom: H- photodetachment from the stellar band fields
+SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS  # zoom: grain heating and the H- rate read the stars' NUV and optical light without radiation pressure (stella_dev zoom: RT_NUV, RT_OPTICAL_NIR)
 GALSF_SINGLE_STARS_POPIII           # zoom: Pop III channel in gas below PopIII_Zcrit_solar (the Remy-Ruyer+14 dust-to-gas ratio comes with STELLA_DEFAULTS)
 METALS
 GALSF_RESOLVEDISM_TREECOL_PIXELS=12
