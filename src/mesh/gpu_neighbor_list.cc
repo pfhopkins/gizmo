@@ -351,6 +351,66 @@ static void *ngl_alloc_device(size_t bytes, const char *label)
     return gizmo_gpu_alloc_device(bytes, label);
 }
 
+/* The list build's per-call managed buffers (a list's active indices and CSR offsets, a build's query radii and
+ * positions).  With GPU_SPEEDUP_PERSISTENT_STAGING they come from a reuse pool instead of fresh allocations, for the
+ * reason given at nlr_stage_alloc (the first device touch of fresh managed memory).  A block returns to the pool where
+ * the list, or the build's temporary, is freed, and serves the next request it is large enough for (the smallest such
+ * block); when none is, the idle blocks are freed and one of the requested size is allocated.  When the tree is freed
+ * (ngl_reuse_pool_tree_freed, from force_treefree) an idle block more than a quarter larger than the largest request
+ * it served under that tree is freed, and the idle blocks go when the run ends (ngl_reuse_pool_release).  Memory:
+ * the pool never has more blocks than there were buffers in use at one time (two per live list, two more during a
+ * build), and an idle block holds at most max(R, 1.25 x R'), with R the largest request since the tree was last freed
+ * and R' that of the calls of the tree before; the largest request is 24 bytes per query of a build (the positions).
+ * A block in use belongs to a live list, as its buffer does without the pool. */
+#ifdef GPU_SPEEDUP_PERSISTENT_STAGING
+struct NglPoolBlock {void *ptr; size_t bytes; int in_use; size_t high;};   /* high: largest request served since the tree was last freed */
+static std::vector<NglPoolBlock> g_ngl_pool;
+static void *ngl_pool_get(size_t bytes, const char *label)
+{
+    if(bytes == 0) {return NULL;}
+    int best = -1;
+    for(int k = 0; k < (int) g_ngl_pool.size(); k++) {
+        const NglPoolBlock &b = g_ngl_pool[k];
+        if(!b.in_use && b.bytes >= bytes && (best < 0 || b.bytes < g_ngl_pool[best].bytes)) {best = k;}
+    }
+    if(best >= 0) {NglPoolBlock &b = g_ngl_pool[best]; b.in_use = 1; if(bytes > b.high) {b.high = bytes;} return b.ptr;}
+    Kokkos::fence();
+    for(int k = (int) g_ngl_pool.size() - 1; k >= 0; k--) {
+        if(!g_ngl_pool[k].in_use) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_ngl_pool[k].ptr); g_ngl_pool.erase(g_ngl_pool.begin() + k);}
+    }
+    void *p = gizmo_gpu_alloc_shared(bytes, label);
+    if(p) {g_ngl_pool.push_back(NglPoolBlock{p, bytes, 1, bytes});}
+    return p;
+}
+static void ngl_pool_put(void *p)
+{
+    if(!p) {return;}
+    for(NglPoolBlock &b : g_ngl_pool) {if(b.ptr == p) {b.in_use = 0; return;}}
+    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);   /* not from the pool: a stub, or a block whose pool entry was dropped */
+}
+void ngl_reuse_pool_tree_freed(void)
+{
+    Kokkos::fence();
+    for(int k = (int) g_ngl_pool.size() - 1; k >= 0; k--) {
+        NglPoolBlock &b = g_ngl_pool[k];
+        if(!b.in_use && b.bytes > b.high + b.high / 4) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(b.ptr); g_ngl_pool.erase(g_ngl_pool.begin() + k); continue;}
+        b.high = 0;
+    }
+}
+void ngl_reuse_pool_release(void)
+{
+    /* Idle blocks only: a block in use belongs to a live list, whose owner frees it (directly, once it is no
+     * longer in the pool). */
+    for(const NglPoolBlock &b : g_ngl_pool) {if(!b.in_use) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(b.ptr);}}
+    g_ngl_pool.clear();
+}
+#else
+static void *ngl_pool_get(size_t bytes, const char *label) {return ngl_alloc_shared(bytes, label);}
+static void ngl_pool_put(void *p) {if(p) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}}
+void ngl_reuse_pool_tree_freed(void) {}
+void ngl_reuse_pool_release(void) {}
+#endif
+
 
 /* ---- Keeping the kept index's bounds true (sfc_tiles.h) ----------------------------------------
  * A member's velocity range is re-read when its velocity changes, and its reach when its radius does;
@@ -1733,7 +1793,7 @@ static void ngl_leave_csr_empty(gpu_neighbor_list_t *gnl, int num_active)
      * reads a null row index and dies where it would have died anyway; there is no
      * smaller allocation left to fall back to. */
     if(!gnl->offsets) {
-        gnl->offsets = (int64_t *) ngl_alloc_shared((size_t)(num_active + 1) * sizeof(int64_t),
+        gnl->offsets = (int64_t *) ngl_pool_get((size_t)(num_active + 1) * sizeof(int64_t),
                                                     "ngl_pairs_offsets");
     }
     if(gnl->offsets) {for(int aa = 0; aa <= num_active; aa++) {gnl->offsets[aa] = 0;}}
@@ -1766,8 +1826,8 @@ static void ngl_build_leave_empty(gpu_neighbor_list_t *gnl, int num_active,
 {
     if(d_counts)     {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_counts);}
     if(d_scratch)    {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_scratch);}
-    if(d_source_pos) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);}
-    if(d_radii)      {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);}
+    if(d_source_pos) {ngl_pool_put(d_source_pos);}
+    if(d_radii)      {ngl_pool_put(d_radii);}
     ngl_leave_csr_empty(gnl, num_active);
     char msg[256];
     snprintf(msg, sizeof(msg),
@@ -2237,7 +2297,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 
     /* Active indices: always re-uploaded (changes per call) */
     size_t active_bytes = (size_t)((num_active > 0) ? num_active : 1) * sizeof(int);
-    gnl->d_active = (int *) ngl_alloc_shared(active_bytes, "ngl_pairs_active");
+    gnl->d_active = (int *) ngl_pool_get(active_bytes, "ngl_pairs_active");
     if(!gnl->d_active) {ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the active-index list", active_bytes); return;}
     memcpy(gnl->d_active, active_indices_host, num_active * sizeof(int));
 
@@ -2249,10 +2309,10 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
      * rows, which describe members at the index's reference time.  Positions:
      * [aa*3 + k] for axis k. */
     size_t radii_bytes = (size_t)((num_active > 0) ? num_active : 1) * sizeof(double);
-    double *d_radii = (double *) ngl_alloc_shared(radii_bytes, "ngl_pairs_radii");
+    double *d_radii = (double *) ngl_pool_get(radii_bytes, "ngl_pairs_radii");
     if(!d_radii) {ngl_build_leave_empty(gnl, num_active, NULL, NULL, NULL, NULL, "the per-active search radii", radii_bytes); return;}
     size_t srcpos_bytes = (size_t)((num_active > 0) ? num_active : 1) * 3 * sizeof(double);
-    double *d_source_pos = (double *) ngl_alloc_shared(srcpos_bytes, "ngl_pairs_source_pos");
+    double *d_source_pos = (double *) ngl_pool_get(srcpos_bytes, "ngl_pairs_source_pos");
     if(!d_source_pos) {ngl_build_leave_empty(gnl, num_active, d_radii, NULL, NULL, NULL, "the per-active source positions", srcpos_bytes); return;}
     /* A query named by its particle index is searched from where that particle is, so it must be at the time of
      * the search: the import that brought its neighbours, the walk on the other route and the pair kernels all
@@ -2273,8 +2333,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
         }
     }
     if(queries_not_current > 0) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+        ngl_pool_put(d_source_pos);
+        ngl_pool_put(d_radii);
         ngl_stop_empty(gnl, num_active, 7743, __LINE__, "gpu_ngb_list_build (caller '%s'): %ld of %d queries named by "
                        "particle index are not at the time of the search, so they have no position the rest of the step "
                        "agrees on; neighbour list left empty", caller_label ? caller_label : "?", queries_not_current, num_active);
@@ -2283,7 +2343,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 
     /* Allocate CSR offsets (64-bit row pointers) */
     size_t offsets_bytes = (size_t)(num_active + 1) * sizeof(int64_t);
-    gnl->offsets = (int64_t *) ngl_alloc_shared(offsets_bytes, "ngl_pairs_offsets");
+    gnl->offsets = (int64_t *) ngl_pool_get(offsets_bytes, "ngl_pairs_offsets");
     if(!gnl->offsets) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the CSR row offsets", offsets_bytes); return;}
 
     /* Per-particle scratchpad for fused single-pass build. Each active particle
@@ -2514,8 +2574,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                                    walk_ghosts ? ghost_base : num_total);
         }
     }
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
+    ngl_pool_put(d_radii);
+    ngl_pool_put(d_source_pos);
 
     /* Release this call's own index now, so its fence and frees are charged to this
      * build (the release at scope exit then finds nothing to do). */
@@ -2530,8 +2590,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 void gpu_ngb_list_free(gpu_neighbor_list_t *gnl)
 {
     if(gnl->neighbors) Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(gnl->neighbors);
-    if(gnl->offsets)   Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(gnl->offsets);
-    if(gnl->d_active)  Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(gnl->d_active);
+    if(gnl->offsets)   ngl_pool_put(gnl->offsets);
+    if(gnl->d_active)  ngl_pool_put(gnl->d_active);
     gnl->neighbors = NULL;
     gnl->offsets = NULL;
     gnl->d_active = NULL;

@@ -1919,18 +1919,24 @@ static void *nlr_shared_alloc_bytes(size_t bytes, const char *label)
 
 /* Per-call staging buffers the device writes first.  A fresh managed (SharedSpace) allocation costs its first device
  * touch -- measured ~1 ms per MB on MI300A (mechanism not measured), while a second touch runs at device-memory speed -- so the
- * largest per-call buffers can instead be kept across calls in fixed slots: a slot grows to the largest size asked of
- * it and is released when the run ends (nlr_staging_release, from gizmo_kokkos_finalize).  Memory: the peak size of
- * each slot, which every call reaches anyway, kept for the run.  A slot serves one buffer of one call at a time; the
- * runner's loops do not nest. */
+ * largest per-call buffers can instead be kept across calls in fixed slots.  A slot grows to the largest size asked
+ * of it; when the tree is freed (nlr_staging_tree_freed, from force_treefree) a slot more than a quarter larger than
+ * the largest request made of it by that tree's calls is released, and the rest go when the run ends
+ * (nlr_staging_release, from gizmo_kokkos_finalize).  Memory: a slot holds at most
+ * max(largest request since the last tree was freed, 1.25 x largest request of the calls of the tree before), where a
+ * request is n*sizeof(int) (twice), n*sizeof(double) and n*sizeof(AccumData) for a fused Mode D call with n sources,
+ * and K*sizeof(AccumData) for a Mode A chunk of K sources; a slot no call of a tree used is released with that tree.
+ * A slot serves one buffer of one call at a time; the runner's loops do not nest. */
 enum NlrStagingSlot {NLR_STAGE_MODED_IDX = 0, NLR_STAGE_MODED_SLOT, NLR_STAGE_MODED_RADII, NLR_STAGE_MODED_ACCUM,
                      NLR_STAGE_MODEA_ACCUM, NLR_STAGE_SLOTS};
 #ifdef GPU_SPEEDUP_PERSISTENT_STAGING
 static void  *g_nlr_stage_ptr[NLR_STAGE_SLOTS];
-static size_t g_nlr_stage_bytes[NLR_STAGE_SLOTS];
+static size_t g_nlr_stage_bytes[NLR_STAGE_SLOTS];   /* capacity of each slot */
+static size_t g_nlr_stage_high[NLR_STAGE_SLOTS];    /* largest request of each slot since the last tree was freed */
 static void *nlr_stage_alloc(int slot, size_t bytes, const char *label)
 {
     if(bytes == 0) {return NULL;}
+    if(bytes > g_nlr_stage_high[slot]) {g_nlr_stage_high[slot] = bytes;}
     if(g_nlr_stage_ptr[slot] && g_nlr_stage_bytes[slot] >= bytes) {return g_nlr_stage_ptr[slot];}
     if(g_nlr_stage_ptr[slot]) {Kokkos::fence(); Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nlr_stage_ptr[slot]);}
     g_nlr_stage_ptr[slot] = gizmo_gpu_alloc_shared(bytes, label);
@@ -1942,13 +1948,24 @@ void nlr_staging_release(void)
 {
     for(int s = 0; s < NLR_STAGE_SLOTS; s++) {
         if(g_nlr_stage_ptr[s]) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nlr_stage_ptr[s]);}
-        g_nlr_stage_ptr[s] = NULL; g_nlr_stage_bytes[s] = 0;
+        g_nlr_stage_ptr[s] = NULL; g_nlr_stage_bytes[s] = 0; g_nlr_stage_high[s] = 0;
+    }
+}
+void nlr_staging_tree_freed(void)
+{
+    for(int s = 0; s < NLR_STAGE_SLOTS; s++) {
+        if(g_nlr_stage_ptr[s] && g_nlr_stage_bytes[s] > g_nlr_stage_high[s] + g_nlr_stage_high[s] / 4) {
+            Kokkos::fence();
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_nlr_stage_ptr[s]); g_nlr_stage_ptr[s] = NULL; g_nlr_stage_bytes[s] = 0;
+        }
+        g_nlr_stage_high[s] = 0;
     }
 }
 #else
 static void *nlr_stage_alloc(int /*slot*/, size_t bytes, const char *label) {return nlr_shared_alloc_bytes(bytes, label);}
 static void nlr_stage_free(int /*slot*/, void *p) {if(p) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}}
 void nlr_staging_release(void) {}
+void nlr_staging_tree_freed(void) {}
 #endif
 
 /* One wording for every runner staging buffer that could not be had. The stop is
@@ -2272,9 +2289,8 @@ struct NlrModeATeamPairKernel {
  * changed and the order of no sum did.  The price is occupancy: a kernel that did not spill can use more
  * registers than it needs (the sink swallow kernel goes from 111 to 152 vector registers, occupancy 4 -> 1 on
  * MI250X; measured on a STARFORGE run with 761 sinks, its device time was unchanged).  CUDA keeps the unbounded
- * launch: on GB200 the bound removed no spill and gave no measured gain.  GPU_SPEEDUP_TEAM_LAUNCH_BOUNDS asks for the bound on the other
- * backends as well. */
-#if defined(KOKKOS_ENABLE_HIP) || defined(GPU_SPEEDUP_TEAM_LAUNCH_BOUNDS)
+ * launch: on GB200 the bound removed no spill and gave no measured gain. */
+#if defined(KOKKOS_ENABLE_HIP)
 static constexpr int nlr_mode_a_team_max_lanes = NLR_TEAM_WIDTH_SYMMETRIC;
 static_assert(NLR_TEAM_WIDTH_ONEWAY <= nlr_mode_a_team_max_lanes && NLR_TEAM_WIDTH_FAT_ACCUM <= nlr_mode_a_team_max_lanes &&
               NLR_TEAM_WIDTH_LOWDIM <= nlr_mode_a_team_max_lanes, "a Mode-A team width exceeds the declared launch bound");
@@ -3777,7 +3793,8 @@ void run_neighbor_loop(const neighbor_loop_args& args_in)
  * ========================================================================== */
 template <typename Spec>
 NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
-                                   const typename Spec::CallScalars& s)
+                                   const typename Spec::CallScalars& s,
+                                   bool iterates_on_device)
     : args(a), cs(s), iter_index(0),
       local_active_total(0), global_active_total(-1),
       local_active_per_sg (a.num_subgroups, 0),
@@ -3816,6 +3833,9 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
         bool consistent = (base == args.num_active);
         for (int sg = 0; consistent && sg < args.num_subgroups; sg++) {
             const NlrSubgroup& sgr = args.subgroups[sg];
+#ifdef GPU_SPEEDUP_HOST_THREADED_ITER_STATE
+            if (args.active_list + call_slot_base[sg] == sgr.active_indices) {continue;}   /* the subgroup's list is this part of the call's */
+#endif
             for (int k = 0; k < sgr.num_active_local; k++) {
                 if (args.active_list[call_slot_base[sg] + k] != sgr.active_indices[k]) {consistent = false; break;}
             }
@@ -3857,7 +3877,23 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
         }
 
         /* Byte-zero IterScratch ONCE — persists across iters. */
+#ifdef GPU_SPEEDUP_HOST_THREADED_ITER_STATE
+        const bool threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n);
+        (void) threaded;
+        if (!iterates_on_device) {
+            const int block = 16384, n_blocks = (n + block - 1) / block;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(threaded)
+#endif
+            for (int b = 0; b < n_blocks; b++) {
+                const size_t first = (size_t) b * block, n_here = ((size_t) n - first < (size_t) block) ? (size_t) n - first : (size_t) block;
+                std::memset((void *) (scratch_uvm[sg] + first), 0, n_here * sizeof(IterScratch));
+            }
+        }
+#else
+        (void) iterates_on_device;
         std::memset(scratch_uvm[sg], 0, n * sizeof(IterScratch));
+#endif
         /* AccumData NOT zeroed here; runner zeros via Spec::zero_accum at start of each iter. */
 
         /* Build a sub-args view for Spec::search_radius. Mirrors the per-
@@ -3867,6 +3903,10 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
         sub.active_list = sgr.active_indices;
         sub.num_active  = n;
 
+        /* search_radius reads the particle (and the call's aux) and returns; no slot depends on another. */
+#if defined(GPU_SPEEDUP_HOST_THREADED_ITER_STATE) && defined(_OPENMP)
+#pragma omp parallel for schedule(static) if(threaded)
+#endif
         for (int slot = 0; slot < n; slot++) {
             radii_uvm[sg][slot]      = Spec::search_radius(sub, slot, sgr.active_indices[slot]);
             active_set_uvm[sg][slot] = slot;     /* {0..n-1} initial */
@@ -7174,7 +7214,8 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
     /* Declared before the driver so it closes after the driver has finished
      * (destructors run in reverse): the raise sees the final velocities. */
     NlrMotionTargetScope<Spec> motion_target_scope;
-    NlrIterDriver<Spec> drv(args, cs);
+    const bool iterates_on_device = nlr_mode_d_iterates_on_device_v<Spec> && path == DispatchPath::ModeD_DeviceFused && NTask > 1;
+    NlrIterDriver<Spec> drv(args, cs, iterates_on_device);
 
     /* ===== Path-specific DeviceContext init =====
      * Mode B: bind ctx.P=args.P/CellP directly (no arena).
@@ -7186,7 +7227,7 @@ void run_neighbor_loop_iterative(const neighbor_loop_args_iterative& args_in)
         drv.mode_d_tree = mode_d_lease.tree;
         drv.mode_d_lease = &mode_d_lease;
         drv.acquire_arena_and_init_ctx_mode_d();
-        if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {if(NTask > 1) {nlr_mode_d_iteration_begin<Spec>(drv);}}
+        if constexpr (nlr_mode_d_iterates_on_device_v<Spec>) {if(iterates_on_device) {nlr_mode_d_iteration_begin<Spec>(drv);}}
     } else if (path == DispatchPath::ModeA_GPU_NGL) {
         /* Both read P/CellP from the device-resident arena; Mode D differs in
          * how it finds the neighbours, not in where the particles live. */
