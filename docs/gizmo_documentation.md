@@ -2006,6 +2006,8 @@ Single-star events of one step that can deposit into the same cells are applied 
 
 **GALSF\_SINGLE\_STARS\_EVENT\_LOGS**: Per-event logs of the single-star feedback: `SNinfo.txt`, `AGBinfo.txt` and `WINDinfo.txt` (rows stay on their rank until the next snapshot or restart file, so no collective between outputs), `IMFinfo.txt` (one row per star and donor cell) and `sfr_rism.txt` (star-formation rate in several windows, on tree-build steps). Requires the single-star table feedback. Enabled in all Stella configurations. Test: `test/single_stars_event_logs`.
 
+**GALSF\_SINGLE\_STARS\_IC\_ELEMENTS\_FROM\_METALLICITY**: On a fresh start from HDF5 initial conditions, a `Metallicity` block gives only each particle's total Z (column 0), and the elements take the solar pattern of the stellar tables, as `InitMetallicity` would set them for that Z (helium primordial plus the scaled enrichment; origin tracers zero). The block may have this build's width or, when the Header's `Flag_Metals` is smaller, that width (one column as a 1-D dataset). Without it a block of this build's full width is kept as it is and one of another width is ignored. On in `STELLA_DEFAULTS` (stella_dev `GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY`). No parameters.
+
 **GALSF\_SINGLE\_STARS\_WINDS**: Stellar winds of single stars of drawn mass 8 Msun and up during their lives (stella_dev: `GALSF_RESOLVEDISM_WINDS`). Not part of `STELLA_DEFAULTS`; set in the Stella configurations of `scripts/stella`. Without it a star keeps its mass to its death, and the death ejecta add the table's lifetime winds. Requires the single-star table feedback; full description with the feedback flags below.
 
 **GALSF\_SINGLE\_STARS\_WINDS\_IN\_CHUNKS**: A star holds its wind until the mass owed passes 1% (8 Msun) to 20% (350 Msun) of its drawn mass, then returns it at once at the current wind speed; the default returns it every star step. Requires `GALSF_SINGLE_STARS_WINDS`. No parameters; not enabled in any Stella configuration. Test: `test/single_stars_winds_in_chunks`.
@@ -2184,6 +2186,7 @@ Single-star events of one step that can deposit into the same cells are applied 
 | `GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF` | `GALSF_SINGLE_STARS_SF_INSTANT_ABOVE_DENSITY` |
 | `GALSF_RESOLVEDISM_SN_SPAWN` | `GALSF_SINGLE_STARS_SN_EJECTA_CELL` |
 | `GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN` | always with `GALSF_SINGLE_STARS_SF_CRITERION` |
+| `GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY` | `GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY` (on in `STELLA_DEFAULTS`) |
 | `CellP.MetalMassFrom[4]`, snapshot block `MetalOrigin` (always on with `GALSF_RESOLVEDISM_FB`) | `GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS`: Metallicity slots labelled -4..-7 |
 | `STELLA_SELFCHECK` (log lines `STELLA_SELFCHECK <tag> RAN\|FAIL`, `STELLA_FIRE_YIELDS`) | `TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS` (log lines `SINGLE_STAR_CHECK <tag> RAN\|FAIL`, `SINGLE_STAR_YIELDS`; same tags) |
 | `GALSF_RESOLVEDISM_DUST` (fields `Dust[0..4]`, snapshot `DustMassFraction`) | `GALSF_ISMDUSTCHEM_FIVE_ELEMENT_MODEL` with `GALSF_ISMDUSTCHEM_MODEL=(1)` (`ISMDustChem_Dust_Metal[2,4,6,7,10]`, snapshot `DustMetallicity`) |

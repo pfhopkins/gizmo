@@ -477,12 +477,19 @@ void init(void)
 
 
 #ifdef METALS
+#ifdef GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY
+        if(RestartFlag == 0) { /* an IC Metallicity of any width read gives only the total Z (column 0); the elements take the solar pattern */
+            if(Metallicity_LoadedFromIC_PType[P[i].Type] != 1 && Metallicity_LoadedFromIC_PType[P[i].Type] != 3) {
+#else
         if(RestartFlag == 0 && Metallicity_LoadedFromIC_PType[P[i].Type] != 1) { /* types whose ICs held this build's full Metallicity keep it */
+            {
+#endif
 #if defined(INIT_STELLAR_METALS_AGES_DEFINED)
             P[i].Metallicity[0] = All.InitMetallicityinSolar*All.SolarAbundances[0];
 #else
             P[i].Metallicity[0] = 0;
 #endif
+            }
             /* initialize abundance ratios. for now, assume solar. only set the base cooling/tracer species,
                not dustchem or nuclear passive scalars which are initialized from ICs or their own modules. */
             {int n_base = 1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS;

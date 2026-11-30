@@ -8,6 +8,15 @@
 
 
 #include "../declarations/allvars.h"
+#ifdef METALS
+/* a snapshot restart, and with GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY a fresh start, read the Header's Flag_Metals columns of
+   an HDF5 Metallicity block that has fewer than this build's species */
+#ifdef GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY
+#define IO_Z_READS_FLAG_METALS_COLUMNS ((RestartFlag==2 || RestartFlag==0) && All.ICFormat==3 && header.flag_metals<NUM_METAL_SPECIES && header.flag_metals>0)
+#else
+#define IO_Z_READS_FLAG_METALS_COLUMNS (RestartFlag==2 && All.ICFormat==3 && header.flag_metals<NUM_METAL_SPECIES && header.flag_metals>0)
+#endif
+#endif
 #include "../core/proto.h"
 #ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
 #include "../galaxy_sf/stellar_solar_abundances.h"
@@ -335,7 +344,8 @@ void read_ic(char *fname)
     MPI_Allreduce(MPI_IN_PLACE, Metallicity_LoadedFromIC_PType, 6, MPI_INT, MPI_MAX, MPI_COMM_WORLD); /* set only on the tasks that read a file */
     if(ThisTask == 0) {for(int t = 0; t < 6; t++) {
         if(Metallicity_LoadedFromIC_PType[t] == 1) {printf("IC Metallicity kept for particle type %d (%d species) in place of InitMetallicity\n", t, (int) NUM_METAL_SPECIES);}
-        if(Metallicity_LoadedFromIC_PType[t] == 2) {printf("IC Metallicity of particle type %d does not have this build's %d species: it is initialized from InitMetallicity as before\n", t, (int) NUM_METAL_SPECIES);}}}
+        if(Metallicity_LoadedFromIC_PType[t] == 2) {printf("IC Metallicity of particle type %d does not have this build's %d species: it is initialized from InitMetallicity as before\n", t, (int) NUM_METAL_SPECIES);}
+        if(Metallicity_LoadedFromIC_PType[t] == 3) {printf("IC Metallicity of particle type %d has the Header's %d columns: its total Z sets the solar element pattern\n", t, header.flag_metals);}}}
 #endif
 
     if(header.flag_ic_info != FLAG_SECOND_ORDER_ICS)
@@ -603,7 +613,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #ifdef METALS
             for(n = 0; n < pc; n++) {
                 int nmax=NUM_METAL_SPECIES;
-                if(RestartFlag==2 && All.ICFormat==3 && header.flag_metals<NUM_METAL_SPECIES && header.flag_metals>0) {nmax=header.flag_metals;} // special clause to catch cases where read-in snapshot did not use all the metals fields we want to read now
+                if(IO_Z_READS_FLAG_METALS_COLUMNS) {nmax=header.flag_metals;} // special clause to catch cases where read-in snapshot did not use all the metals fields we want to read now
                 for(k=0;k<nmax;k++) {P[offset + n].Metallicity[k] = *fp++;} // normal read-in
                 if(nmax<NUM_METAL_SPECIES) {for(k=nmax;k<NUM_METAL_SPECIES;k++) {P[offset + n].Metallicity[k]=0;}} // any extra fields zero'd
             }
@@ -1736,7 +1746,7 @@ int read_file(char *fname, int readTask, int lastTask)
             if(RestartFlag == 2 && blocknr == IO_COSMICRAY_ENERGY) {bytes_per_blockelement = (1) * get_input_float_bytes(blocknr);}
 #endif
 #ifdef METALS /* some trickery here to enable snapshot-restarts from runs with different numbers of metal species */
-            if(blocknr==IO_Z && RestartFlag==2 && All.ICFormat==3 && header.flag_metals<NUM_METAL_SPECIES && header.flag_metals>0) {bytes_per_blockelement = (header.flag_metals) * get_input_float_bytes(blocknr);}
+            if(blocknr==IO_Z && IO_Z_READS_FLAG_METALS_COLUMNS) {bytes_per_blockelement = (header.flag_metals) * get_input_float_bytes(blocknr);}
 #endif
             blockmaxlen = (size_t) (comm_chunk_bytes() / bytes_per_blockelement);
             npart = get_particles_in_block(blocknr, &typelist[0], npart_in_file);
@@ -1867,6 +1877,10 @@ int read_file(char *fname, int readTask, int lastTask)
                                             H5Sclose(filespace);
                                             int width_ok = (NUM_METAL_SPECIES == 1) ? (ndims == 1) : (ndims == 2 && filedims[1] == (hsize_t) NUM_METAL_SPECIES);
                                             Metallicity_LoadedFromIC_PType[type] = width_ok ? 1 : 2;
+#ifdef GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY
+                                            if(!width_ok && header.flag_metals > 0 && header.flag_metals < NUM_METAL_SPECIES) /* the Header's narrower width: its first column, total Z, is used */
+                                                {width_ok = (header.flag_metals == 1) ? (ndims == 1) : (ndims == 2 && filedims[1] == (hsize_t) header.flag_metals); if(width_ok) {Metallicity_LoadedFromIC_PType[type] = 3;}}
+#endif
 #ifndef NUCLEAR_NETWORK /* the nuclear network reads this block on a fresh start regardless, for its species */
                                             if(!width_ok) {H5Dclose(hdf5_dataset); hdf5_dataset = -1;}
 #endif
@@ -1881,7 +1895,7 @@ int read_file(char *fname, int readTask, int lastTask)
                                         if(RestartFlag == 2 && blocknr == IO_COSMICRAY_ENERGY) {dims[1] = 1;}
 #endif
 #ifdef METALS /* some trickery here to enable snapshot-restarts from runs with different numbers of metal species */
-                                        if(blocknr==IO_Z && RestartFlag==2 && All.ICFormat==3 && header.flag_metals<NUM_METAL_SPECIES && header.flag_metals>0) {dims[1] = header.flag_metals;}
+                                        if(blocknr==IO_Z && IO_Z_READS_FLAG_METALS_COLUMNS) {dims[1] = header.flag_metals;}
 #endif
                                         if(dims[1] == 1) {rank = 1;} else {rank = 2;}
                                         hdf5_dataspace_in_file = H5Screate_simple(rank, dims, NULL);
@@ -1898,7 +1912,7 @@ int read_file(char *fname, int readTask, int lastTask)
                                         if(RestartFlag == 2 && blocknr == IO_COSMICRAY_ENERGY) {count[1] = 1;}
 #endif
 #ifdef METALS /* some trickery here to enable snapshot-restarts from runs with different numbers of metal species */
-                                        if(blocknr==IO_Z && RestartFlag==2 && All.ICFormat==3 && header.flag_metals<NUM_METAL_SPECIES && header.flag_metals>0) {count[1] = header.flag_metals;}
+                                        if(blocknr==IO_Z && IO_Z_READS_FLAG_METALS_COLUMNS) {count[1] = header.flag_metals;}
 #endif
                                         pcsum += pc;
 

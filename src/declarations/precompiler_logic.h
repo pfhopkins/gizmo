@@ -63,6 +63,9 @@
 #if defined(GALSF_FB_PHOTOIONIZATION_PER_DIRECTION) && !defined(GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP)
 #define GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP /* every ionising star solves at every step, overlaps in star ID order (stella_dev's scheme) */
 #endif
+#ifndef GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY
+#define GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY /* an IC Metallicity sets the total Z of the solar element pattern, as stella_dev */
+#endif
 #endif
 
 
