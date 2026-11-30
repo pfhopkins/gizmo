@@ -420,18 +420,15 @@ def test_remnants_and_yields(tbl):
 
 
 def test_type_ia(tbl):
-    """Type Ia yields: sum = Chandrasekhar mass, Fe-dominated."""
+    """Type Ia yields per Z (Gronow+21 M10_03, 1.0 Msun core + 0.03 Msun He shell): sum 1.0-1.1 Msun, Fe-dominated."""
     print("\n--- 1.11 Type Ia yields ---")
     ia_y = tbl['type_ia_yields']
-    total = ia_y.sum()
-    check(abs(total - 1.4) < 0.15,
-          f"Type Ia yield sum={total:.4f} (expected ~1.3-1.4 MCh)")
-    # Fe should be the largest
-    elems = tbl['elems']
-    fe_idx = elems.index('Fe')
-    check(ia_y[fe_idx] > 0.5,
-          f"Type Ia Fe yield={ia_y[fe_idx]:.3f} (expected > 0.5)")
-    check(np.all(ia_y >= 0), "Type Ia has negative yields")
+    check(ia_y.shape == (len(tbl['Z']), len(tbl['elems'])), f"Type Ia yields shape {ia_y.shape}, expected (N_Z, N_elem)")
+    fe_idx = tbl['elems'].index('Fe')
+    for row in np.atleast_2d(ia_y):
+        check(1.0 < row.sum() < 1.1, f"Type Ia yield sum={row.sum():.4f} (expected ~1.03-1.05 Msun)")
+        check(row[fe_idx] > 0.5, f"Type Ia Fe yield={row[fe_idx]:.3f} (expected > 0.5)")
+        check(np.all(row >= 0), "Type Ia has negative yields")
     print("  done")
 
 

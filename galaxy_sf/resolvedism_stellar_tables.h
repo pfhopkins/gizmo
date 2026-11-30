@@ -149,8 +149,11 @@ struct StellarTables {
      * — used to undo X_init when applying the star's actual P[i].ElementAbundance. */
     double X_init[STBL_NZ * STBL_NELEM];
 
-    /* Type Ia yields [NELEM] */
-    double type_ia_yields[STBL_NELEM];
+    /* All wind ejecta per element over the life [NZ * NM * NELEM] [Msun] (elem_ej_wind_total) */
+    double elem_ej_wind_total[STBL_NZ * STBL_NM * STBL_NELEM];
+
+    /* Type Ia yields per Z [NZ * NELEM] [Msun per event] */
+    double type_ia_yields[STBL_NZ * STBL_NELEM];
 
     int loaded;
 };
@@ -209,8 +212,8 @@ double stellar_elem_ej_wind_cumulative(double logM, double logZ, double log_age,
 double stellar_elem_ej_SN(double logM, double logZ, int elem);  /* absolute SN ejecta [Msun], X_init baked in */
 double stellar_elem_ej_AGB(double logM, double logZ, int elem); /* absolute AGB ejecta [Msun], X_init baked in */
 double stellar_X_init(double logZ, int elem);                   /* table's assumed birth mass fraction */
-double stellar_type_ia_yield(int elem);
-double stellar_type_ia_yield_total(void);
+double stellar_type_ia_yield(int elem, double logZ);   /* per event at the progenitor log10 Z [Msun] */
+double stellar_type_ia_yield_total(double logZ);
 void   stellar_ia_fdead_init(void);
 double stellar_ia_fdead(double t_yr, double logZ);
 

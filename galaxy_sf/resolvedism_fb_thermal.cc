@@ -109,13 +109,14 @@ void particle2in_resolvedismFB_thermal(struct INPUT_STRUCT_NAME *in, int i, int 
                                                       : P[i].Mass * UNIT_MASS_IN_SOLAR;
         in->Mej = MIa_solar / UNIT_MASS_IN_SOLAR;
         double Mej_actual_solar = MIa_solar;
-        double yield_rescale = Mej_actual_solar / stellar_type_ia_yield_total(); /* yields sum to the ejecta mass */
+        double logZ_ia = log10(DMAX(P[i].BirthMetallicity, 1e-10));   /* as get_star_info */
+        double yield_rescale = Mej_actual_solar / stellar_type_ia_yield_total(logZ_ia); /* yields sum to the ejecta mass */
         double metal_mass_solar = 0;
 #ifdef STELLA_FIRE_YIELD_SLOTS
         double y_fire[STBL_NELEM];
 #endif
         for(int k = 0; k < STBL_NELEM; k++) {
-            double y_k = stellar_type_ia_yield(k) * yield_rescale;
+            double y_k = stellar_type_ia_yield(k, logZ_ia) * yield_rescale;
 #ifdef GALSF_RESOLVEDISM_METALS_INDIVIDUAL
             in->ElemYields[k] = y_k / UNIT_MASS_IN_SOLAR;
 #endif
@@ -126,10 +127,10 @@ void particle2in_resolvedismFB_thermal(struct INPUT_STRUCT_NAME *in, int i, int 
         }
         in->MetalMass = metal_mass_solar / UNIT_MASS_IN_SOLAR;
         {
-            double dM_conv = DMAX(stellar_type_ia_yield_total() - MIa_solar, 0) / UNIT_MASS_IN_SOLAR;
+            double dM_conv = DMAX(stellar_type_ia_yield_total(logZ_ia) - MIa_solar, 0) / UNIT_MASS_IN_SOLAR;
             in->IaConvertMass = dM_conv;
 #ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST
-            if(loop_iteration >= 0) {printf("IACONVSRC id=%llu dM_conv=%.17e Mej=%.17e Mch=%.17e\n", (unsigned long long)P[i].ID, dM_conv, in->Mej, stellar_type_ia_yield_total() / UNIT_MASS_IN_SOLAR); fflush(stdout);}
+            if(loop_iteration >= 0) {printf("IACONVSRC id=%llu dM_conv=%.17e Mej=%.17e Mch=%.17e\n", (unsigned long long)P[i].ID, dM_conv, in->Mej, stellar_type_ia_yield_total(logZ_ia) / UNIT_MASS_IN_SOLAR); fflush(stdout);}
 #endif
         }
 #ifdef STELLA_FIRE_YIELD_SLOTS
