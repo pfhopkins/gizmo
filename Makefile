@@ -1130,6 +1130,7 @@ $(info KETJU: MSTAR commit $(if $(KETJU_COMMIT),$(KETJU_COMMIT),unknown (no ketj
 endif
 endif
 KETJU_INCL = -I$(KETJU_PATH)/include -DKETJU_MSTAR_COMMIT='"$(if $(KETJU_COMMIT),$(KETJU_COMMIT),unknown)"'
+KETJU_INCL += -DSTELLA_KOKKOS_VERSION='"$(shell sed -n 's/^set(PACKAGE_VERSION "\([^"]*\)")/\1/p' $(wildcard $(KOKKOS_ROOT)/lib*/cmake/Kokkos/KokkosConfigVersion.cmake) | head -1) ($(KOKKOS_ROOT))"'
 # the C++/Kokkos MSTAR library mstar::mstar; the C structs of ketju_integrator.h stay GIZMO's data model
 OBJS    += galaxy_sf/ketju_mstar_kokkos.o
 KETJU_LIBS = -L$(KETJU_PATH)/lib -L$(KETJU_PATH)/lib64 -lmstar $(KOKKOS_LIBS) -lstdc++
@@ -1175,6 +1176,8 @@ ifeq ($(MAKELEVEL),0)
 $(info RUMI++ install: $(or $(RUMI_STAMP),no rumi.stamp (an install not made by scripts/get_stella_deps.sh)))
 endif
 RUMI_LIB_INCL += -DRUMI_LIB_ID_MK='"$(RUMI_LIB_ID)"'
+RUMI_KOKKOS_LIBDIR := $(patsubst %/libkokkoscore.a,%,$(firstword $(filter %libkokkoscore.a,$(RUMI_LIB_LIBS))))
+RUMI_LIB_INCL += -DSTELLA_KOKKOS_VERSION='"$(shell sed -n 's/^set(PACKAGE_VERSION "\([^"]*\)")/\1/p' $(wildcard $(RUMI_KOKKOS_LIBDIR)/cmake/Kokkos/KokkosConfigVersion.cmake) | head -1) ($(RUMI_KOKKOS_LIBDIR))"'
 RUMI_LIB_INCL += -DRUMI_INSTALL_STAMP='"$(or $(RUMI_STAMP),no rumi.stamp)"'
 ifeq ($(RUMI_LIB_MPI),ON)
 RUMI_LIB_INCL += -DRUMI_LIB_HAS_MPI

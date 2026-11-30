@@ -7,6 +7,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <gsl/gsl_rng.h>
+#include <gsl/gsl_version.h>
+#if defined(SGCHEM) && !defined(SGCHEM_FORTRAN) && defined(__has_include)
+#if __has_include(<sundials/sundials_config.h>)
+#include <sundials/sundials_config.h>
+#endif
+#endif
 #include <ctype.h>
 
 #include "../declarations/allvars.h"
@@ -126,6 +132,20 @@ void begrun(void)
 #endif
   if(ThisTask == 0) {printf("KETJU: MSTAR install commit %s (ketju.stamp of KETJU_PATH at build time)\n", KETJU_MSTAR_COMMIT); fflush(stdout);}
 #endif
+  { /* versions kept fixed on purpose (STL-535): printed so every run log states them */
+    char mv[MPI_MAX_LIBRARY_VERSION_STRING] = ""; int ml = 0; MPI_Get_library_version(mv, &ml); char *nl = strchr(mv, '\n'); if(nl) {*nl = 0;}
+    if(ThisTask == 0) {
+      printf("BUILD LIBRARIES: compiler %s; MPI %s; GSL %s", __VERSION__, mv, GSL_VERSION);
+      {unsigned hm = 0, hn = 0, hr = 0; H5get_libversion(&hm, &hn, &hr); printf("; HDF5 %u.%u.%u", hm, hn, hr);}
+#ifdef SUNDIALS_VERSION
+      printf("; SUNDIALS %s", SUNDIALS_VERSION);
+#endif
+#ifdef STELLA_KOKKOS_VERSION
+      printf("; Kokkos %s", STELLA_KOKKOS_VERSION);
+#endif
+      printf("\n"); fflush(stdout);
+    }
+  }
 
   mymalloc_init();
 

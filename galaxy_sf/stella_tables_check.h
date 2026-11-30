@@ -127,6 +127,32 @@ static bool stella_tables_stamp(const char *path, const char *base, std::string 
     return true;
 }
 
+/* root attribute build_environment of an HDF5 table (the stella-tables build environment, STL-535); "" if absent */
+static std::string stella_tables_build_env(const char *path)
+{
+    std::string out;
+    size_t n = strlen(path);
+    if(n <= 5 || strcmp(path + n - 5, ".hdf5") != 0) {return out;}
+    hid_t f = H5Fopen(path, H5F_ACC_RDONLY, H5P_DEFAULT);
+    if(f < 0) {return out;}
+    if(H5Aexists(f, "build_environment") > 0) {
+        hid_t a = H5Aopen(f, "build_environment", H5P_DEFAULT), t = H5Aget_type(a);
+        if(H5Tget_class(t) == H5T_STRING) {
+            if(H5Tis_variable_str(t) > 0) {
+                hid_t m = H5Tcopy(H5T_C_S1); H5Tset_size(m, H5T_VARIABLE); char *v = NULL;
+                if(H5Aread(a, m, &v) >= 0 && v) {out = v; H5free_memory(v);}
+                H5Tclose(m);
+            } else {
+                size_t sz = H5Tget_size(t); std::vector<char> b(sz + 1, 0);
+                if(H5Aread(a, t, b.data()) >= 0) {out = b.data();}
+            }
+        }
+        H5Tclose(t); H5Aclose(a);
+    }
+    H5Fclose(f);
+    return out;
+}
+
 /* 0 if every file can be read and matches the hash its install recorded; prints the stella-tables commit and hash of each.
  * STELLA_TABLES_ALLOW_MISMATCH=1 turns mismatches into warnings. */
 static int stella_tables_verify(const std::vector<std::string> &paths)
@@ -144,6 +170,8 @@ static int stella_tables_verify(const std::vector<std::string> &paths)
             bad++; continue;
         }
         printf("STELLA TABLES: %s stella-tables %s hash %s%s\n", p.c_str(), commit.c_str(), got.c_str(), want.empty() ? " (install records no hashes)" : " ok");
+        std::string env = stella_tables_build_env(p.c_str());
+        if(!env.empty()) {printf("STELLA TABLES: %s built with %s\n", base, env.c_str());}
     }
     const char *allow = getenv("STELLA_TABLES_ALLOW_MISMATCH");
     if(bad && allow && atoi(allow) == 1) {printf("STELLA TABLES: STELLA_TABLES_ALLOW_MISMATCH=1, continuing with %d mismatched table(s)\n", bad); bad = 0;}
