@@ -341,9 +341,6 @@ void domain_init_timebin_costs(void)
 
     for(int i = 0; i < NumPart; i++)
     {
-#ifdef SUBFIND
-        if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;} /* the same particles the cost loop costed: the others have no cost set */
-#endif
         double gc = (double)particle_total_cost[i];
         if(gc <= 0) gc = 1.0;
         for(int n = 0; n < NumTimeBinsToBeBalanced; n++)
@@ -504,9 +501,6 @@ static int domain_mb_global_refine(void)
         std::vector<int> cnt((size_t) ncand * K, 0);
         for(int i = 0; i < NumPart; i++)
         {
-#ifdef SUBFIND
-            if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
-#endif
             int k = MB_LevOfBin[P[i].TimeBin] - k0; if(k >= K) {continue;} if(k < 0) {k = 0;}
             int no = pnode[i];
             if(iter > 0 && topNodes[no].Daughter < 0) {continue;} /* its leaf was not split: not a candidate */
@@ -546,9 +540,6 @@ static void domain_mb_segment_levels(int nseg)
     std::vector<double> loc((size_t) nseg * MB_K, 0.0);
     for(int i = 0; i < NumPart; i++)
     {
-#ifdef SUBFIND
-        if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
-#endif
         int k = MB_LevOfBin[P[i].TimeBin]; if(k >= MB_K) {continue;}
         int s = leaf_seg[domain_toptree_leaf(Key[i], topNodes)]; if(s >= 0) {loc[(size_t) s * MB_K + k] += 1;}
     }
@@ -606,7 +597,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     t_drift_loop = timediff(t_tmp, my_second());
 
 #ifdef RANDOMIZE_GRAVTREE_PERIODIC
-    /* main-integration decompositions only. FOF/SUBFIND pass UseAllTimeBins=1 and must not
+    /* main-integration decompositions only. FOF passes UseAllTimeBins=1 and must not
      * change the frame: their group catalogs bypass fill_write_buffer and are never
      * un-shifted. Group-finding is translation-invariant, so the stable frame is fine. */
     if(UseAllTimeBins == 0) {domain_apply_random_shift();}
@@ -755,9 +746,6 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 
     for(i = 0; i < NumPart; i++) {if(P[i].Type > 5 || P[i].Type < 0) {printf("task=%d:  P[i=%d].Type=%d\n", ThisTask, i, P[i].Type); endrun(111111);}}
 
-#ifdef SUBFIND
-    if(GrNr < 0)			/* we don't do it when SUBFIND is executed for a certain group */
-#endif
     {peano_hilbert_order();}
     CPU_Step[CPU_PEANO] += measure_time();
 
@@ -1185,9 +1173,6 @@ static void domain_keep_owner_census(int nseg)
     for(int s = 0; s < nseg; s++) {loc[s].count = 0; loc[s].rank = ThisTask;}
     for(int i = 0; i < NumPart; i++)
     {
-#ifdef SUBFIND
-        if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
-#endif
         int s = leaf_seg[domain_toptree_leaf(Key[i], topNodes)]; if(s >= 0) {loc[s].count++;}
     }
     MPI_Allreduce(loc, glob, nseg, MPI_2INT, MPI_MAXLOC, MPI_COMM_WORLD);
@@ -1213,9 +1198,6 @@ int domain_decompose(void)
     particle_costfactor = (float *) mymalloc("particle_costfactor", NumPart * sizeof(float));
     for(i = 0, gravcost = gascost = 0; i < NumPart; i++)
     {
-#ifdef SUBFIND
-        if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
-#endif
         NtypeLocal[P[i].Type]++;
         double wt_0 = domain_particle_costfactor(i);
         double wt_mult = domain_particle_cost_multiplier(i);
@@ -1357,9 +1339,6 @@ int domain_decompose(void)
 
     for(i = 0; i < NumPart; i++)
     {
-#ifdef SUBFIND
-      if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
-#endif
 
       no = domain_toptree_leaf(Key[i], topNodes);
       int task = DomainTask[no];
@@ -1433,24 +1412,6 @@ int domain_check_memory_bound(int multipledomains)
       if(gasload > max_gasload) {max_gasload = gasload;}
     }
 
-#ifdef SUBFIND
-  if(GrNr >= 0)
-    {
-      load = max_load;
-      gasload = max_gasload;
-
-      for(i = 0; i < NumPart; i++)
-	  {
-	    if(P[i].GrNr != GrNr)
-	    {
-	      load++;
-	      if(P[i].Type == 0) {gasload++;}
-	    }
-	  }
-      MPI_Allreduce(&load, &max_load, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-      MPI_Allreduce(&gasload, &max_gasload, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    }
-#endif
 
     if(max_load > maxLoad)
     {
@@ -2717,9 +2678,6 @@ int domain_countToGo(size_t nlimit)
 
     for(n = 0; n < NumPart && package < nlimit; n++)
     {
-#ifdef SUBFIND
-        if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
-#endif
         if(P[n].Type & 32)
         {
             no = domain_toptree_leaf(Key[n], topNodes);
@@ -3174,24 +3132,7 @@ int domain_determineTopTree(void)
   mp = (struct peano_hilbert_data *) mymalloc("mp", sizeof(struct peano_hilbert_data) * NumPart);
 
   /* Compute Peano-Hilbert keys for all particles */
-#ifdef SUBFIND
-  /* With SUBFIND, some particles may be skipped, so compute keys in parallel then compact */
-  #ifdef _OPENMP
-  #pragma omp parallel for schedule(static)
-  #endif
-  for(i = 0; i < NumPart; i++)
-    {
-      Key[i] = domain_peano_key(i, NULL);
-    }
-  for(i = 0, count = 0; i < NumPart; i++)
-    {
-      if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
-      mp[count].key = Key[i];
-      mp[count].index = i;
-      count++;
-    }
-#else
-  /* Without SUBFIND, count == i always, so the loop is embarrassingly parallel */
+  /* count == i always, so the loop is embarrassingly parallel */
   #ifdef _OPENMP
   #pragma omp parallel for schedule(static)
   #endif
@@ -3201,12 +3142,7 @@ int domain_determineTopTree(void)
       mp[i].index = i;
     }
   count = NumPart;
-#endif
 
-#ifdef SUBFIND
-  if(GrNr >= 0 && count != NumPartGroup)
-    endrun(1222);
-#endif
 
   mysort_domain(mp, count, sizeof(struct peano_hilbert_data));
 
@@ -3486,9 +3422,6 @@ void domain_sumCost(void)
     #pragma omp for schedule(static)
     for(n = 0; n < NumPart; n++)
       {
-#ifdef SUBFIND
-        if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
-#endif
         int no = domain_toptree_leaf(Key[n], topNodes); /* per-thread: declared outside the loop it was shared */
         DOMAIN_SUMCOST_PARTICLE_BODY(n, no, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
       }
@@ -3517,9 +3450,6 @@ void domain_sumCost(void)
 #else
   for(n = 0; n < NumPart; n++)
     {
-#ifdef SUBFIND
-      if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
-#endif
       int no = domain_toptree_leaf(Key[n], topNodes);
 #if (DOMAIN_TIMEBINS == 1)
       /* In the serial path, my_binGravCost/my_binHydroCost are just the global arrays */
@@ -3539,9 +3469,6 @@ void domain_sumCost(void)
       std::vector<float> loc(NTopleaves, 0.f);
       for(n = 0; n < NumPart; n++)
       {
-#ifdef SUBFIND
-          if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
-#endif
           double w = MB_SplitW[P[n].TimeBin]; if(w > 0) {loc[domain_toptree_leaf(Key[n], topNodes)] += (float) w;}
       }
       MPI_Allreduce(loc.data(), domainWorkMB, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
@@ -3672,9 +3599,6 @@ void domain_findExtent(void)
 
   for(i = 0; i < NumPart; i++)
     {
-#ifdef SUBFIND
-      if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
-#endif
 
       for(j = 0; j < 3; j++)
 	{

@@ -30,8 +30,12 @@
 #include <vector>
 #include "hbt/hbt_key_mpi.h"
 #endif
-#ifdef SUBFIND
-#include "subfind/subfind.h"
+#ifdef FOF_WRITE_KEYED_CATALOGUE
+#include <vector>
+#include "hbt/hbt_catalogue.h"
+#endif
+#ifdef SUBCLOUD
+#include "subcloud/subcloud_gizmo.h"
 #endif
 
 
@@ -120,9 +124,6 @@ void fof_fof(int num)
   struct unbind_data *d;
   long long ndmtot;
 
-#ifdef IO_SUBFIND_READFOF_FROMIC
-  read_fof(num);
-#endif
 
   MyFOF_PRIMARY_LINK_TYPES = FOF_PRIMARY_LINK_TYPES;
   MyFOF_SECONDARY_LINK_TYPES = FOF_SECONDARY_LINK_TYPES;
@@ -352,10 +353,6 @@ void fof_fof(int num)
   if(num >= 0)
     {
       fof_save_groups(num);
-#ifdef SUBFIND
-      if(DumpFlag != 2)
-	subfind(num);
-#endif
     }
 
   myfree(Group);
@@ -367,11 +364,7 @@ void fof_fof(int num)
 
   CPU_Step[CPU_FOF] += measure_time();
 
-#ifdef SUBFIND
-  domain_Decomposition(1, 0, 0);
-#else
   force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPart);
-#endif
 
   if(ThisTask == 0)
     printf("Tree construction.\n");
@@ -689,16 +682,28 @@ int fof_find_dmparticles_evaluate(int target, int mode, int *nexport, int *nsend
 
 		      Len[Head[p]] += Len[Head[s]];
 
-		      ss = Head[s];
-		      do
-			Head[ss] = Head[p];
-		      while((ss = Next[ss]) >= 0);
-
+#if defined(SUBFIND_HBT) || defined(FOF_WRITE_KEYED_CATALOGUE)
+		      /* before the relabelling: afterwards Head[s] == Head[p] and the comparison never fires, so MinID (the tie-break of the
+		         group order) would depend on the local linking order, i.e. on the task count */
 		      if(MinID[Head[s]] < MinID[Head[p]])
 			{
 			  MinID[Head[p]] = MinID[Head[s]];
 			  MinIDTask[Head[p]] = MinIDTask[Head[s]];
 			}
+#endif
+
+		      ss = Head[s];
+		      do
+			Head[ss] = Head[p];
+		      while((ss = Next[ss]) >= 0);
+
+#if !defined(SUBFIND_HBT) && !defined(FOF_WRITE_KEYED_CATALOGUE)
+		      if(MinID[Head[s]] < MinID[Head[p]])
+			{
+			  MinID[Head[p]] = MinID[Head[s]];
+			  MinIDTask[Head[p]] = MinIDTask[Head[s]];
+			}
+#endif
 		    }
 		}
 	      else		/* mode is 1 */
@@ -1164,6 +1169,45 @@ void fof_finish_group_properties(void)
 
 
 
+#if defined(SUBFIND_HBT) && defined(GALSF)
+/* birth stellar mass of star particle p [Msun]: its sampled star's birth mass, else its mass */
+static double fof_star_birth_mass_msun(int p)
+{
+    double mb = P[p].Mass * UNIT_MASS_IN_SOLAR;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    /* one star per particle: MstarSampleIMF[4] = birth mass [code], [0] = star mass [Msun]; other slots are bookkeeping */
+    mb = (P[p].MstarSampleIMF[4] > 0) ? P[p].MstarSampleIMF[4] * UNIT_MASS_IN_SOLAR : ((P[p].MstarSampleIMF[0] > 0) ? P[p].MstarSampleIMF[0] : mb);
+#endif
+    return mb;
+}
+#endif
+
+#if defined(SUBFIND_HBT) && defined(SUBCLUSTER)
+/* star record for the cluster catalogue (hbt_catalogue.h) */
+static hbt_star_t fof_star_record(int p)
+{
+    static const double thr[HBT_STAR_NTHRESH] = {1., 8., 20., 100.};
+    hbt_star_t s; memset(&s, 0, sizeof(s)); s.ID = P[p].ID; s.Child = P[p].ID_child_number; s.Remnant = -1;
+    s.BirthMass = s.MaxStar = P[p].Mass * UNIT_MASS_IN_SOLAR;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    {
+        const double mb = fof_star_birth_mass_msun(p);
+        s.BirthMass = s.MaxStar = mb; for(int t = 0; t < HBT_STAR_NTHRESH; t++) {if(mb >= thr[t]) {s.MassAbove[t] = mb;}}
+    }
+#else
+    s.MaxStar = -1;   /* population particle: no single stars (MassAbove 0, BirthMass = current mass) */
+#endif
+    for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = -1;}
+#if defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+    {static const int el[HBT_STAR_NELEM] = {ELEM_He, ELEM_C, ELEM_N, ELEM_O, ELEM_Na, ELEM_Mg, ELEM_Fe}; for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = P[p].Metallicity[MET_OF(el[e])];}}
+#endif
+#ifdef KETJU_PN_REMNANT_TAG
+    s.Remnant = P[p].RemnantType; s.HasRemnantTag = 1;
+#endif
+    return s;
+}
+#endif
+
 void fof_save_groups(int num)
 {
   int i, j, start, lenloc, nprocgroup, primaryTask, groupTask, ngr, totlen;
@@ -1267,11 +1311,13 @@ void fof_save_groups(int num)
   /* prepare list of ids with assigned group numbers */
 
   ID_list = (fof_id_list *)mymalloc("ID_list", sizeof(fof_id_list) * NumPart);
-
-#ifdef SUBFIND
-  for(i = 0; i < NumPart; i++)
-    P[i].GrNr = TotNgroups + 1;	/* will mark particles that are not in any group */
+#ifdef FOF_WRITE_KEYED_CATALOGUE
+  std::vector<hbt_member_t> keyed_members;
+#ifdef SUBCLUSTER
+  std::vector<hbt_star_t> keyed_stars;
 #endif
+#endif
+
 
   for(i = 0, start = 0, Nids = 0; i < NgroupsExt; i++)
     {
@@ -1290,8 +1336,46 @@ void fof_save_groups(int num)
 	  {
 	    ID_list[Nids].GrNr = FOF_GList[i].GrNr;
 	    ID_list[Nids].ID = P[FOF_PList[start + lenloc].Pindex].ID;
-#ifdef SUBFIND
-	    P[FOF_PList[start + lenloc].Pindex].GrNr = FOF_GList[i].GrNr;
+#ifdef FOF_WRITE_KEYED_CATALOGUE
+	    {int p = FOF_PList[start + lenloc].Pindex; hbt_member_t m; m.GrNr = (int)FOF_GList[i].GrNr; m.Type = (int)P[p].Type; m.ID = P[p].ID; m.Child = P[p].ID_child_number; m.Mass = P[p].Mass;
+	     for(int k = 0; k < 3; k++) {m.Pos[k] = P[p].Pos[k]; m.Vel[k] = P[p].Vel[k];}
+#ifdef SUBFIND_HBT
+#ifdef SUBFIND_HBT_FIXED_SOFTENING
+	     m.H = All.ForceSoftening[P[p].Type];
+#else
+	     m.H = (RestartFlag == 3) ? P[p].HBTSnapSoftening : ForceSoftening_KernelRadius(p);   /* snapshot run: the stored softening (STL-504, D36) */
+#endif
+#ifdef SUBFIND_HBT_NO_THERMAL_ENERGY
+	     m.U = 0;
+#else
+	     m.U = (P[p].Type == 0) ? CellP[p].InternalEnergyPred : 0;
+#endif
+#ifdef GALSF
+	     m.StarAgeMyr = 0; m.StarBirthMsun = 0;
+	     if(P[p].Type == 4) {m.StarAgeMyr = 1000. * evaluate_stellar_age_Gyr(p); m.StarBirthMsun = fof_star_birth_mass_msun(p);}
+#endif
+#endif
+#ifdef SUBCLUSTER
+	     m.Age = 0; m.Metal = 0; /* the kernel radius m.H stays the run's own: the subhalo finder must not depend on SUBCLUSTER */
+#ifdef GALSF
+	     if(P[p].Type == 4) {m.Age = evaluate_stellar_age_Gyr(p);}
+#endif
+#ifdef METALS
+	     m.Metal = P[p].Metallicity[0];
+#endif
+	     m.Chain = 0;
+#ifdef KETJU_REGULARIZATION
+	     if(P[p].Type == 4) {m.Chain = (unsigned long long)P[p].KetjuChainID;}
+#endif
+#endif
+#ifdef SUBCLOUD
+	     subcloud_fill_member(p, m);
+#endif
+	     keyed_members.push_back(m);
+#ifdef SUBCLUSTER
+	     if(P[p].Type == 4) {keyed_stars.push_back(fof_star_record(p));}
+#endif
+	     }
 #endif
 	    Nids++;
 	    lenloc++;
@@ -1342,6 +1426,20 @@ void fof_save_groups(int num)
 	fof_save_local_catalogue(num);
       MPI_Barrier(MPI_COMM_WORLD);	/* wait inside the group */
     }
+
+#ifdef SUBCLOUD
+  subcloud_count_selected(); /* collective: selected cells of the whole volume, for the cloud catalogue header */
+#endif
+#ifdef SUBFIND_HBT
+#ifdef SUBCLUSTER
+  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size(), keyed_stars.data(), (long)keyed_stars.size());
+#else
+  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size());
+#endif
+  // /* collective: all tasks; groups, subhaloes and member keys */
+#elif defined(FOF_WRITE_KEYED_CATALOGUE)
+  hbt_write_keyed_catalogue(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size()); /* collective: all tasks */
+#endif
 
   myfree(ID_list);
 
@@ -2193,553 +2291,5 @@ int fof_compare_ID_list_GrNrID(const void *a, const void *b)
 
 
 
-#ifdef IO_SUBFIND_READFOF_FROMIC		/* read already existing FOF instead of recomputing it */
-
-void read_fof(int num)
-{
-  FILE *fd;
-  double t0, t1;
-  char fname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
-  float *mass, *cm;
-  int i, j, ntask, *len, count;
-  MyIDType *ids;
-  int *list_of_ngroups, *list_of_nids, *list_of_allgrouplen;
-  int *recvoffset;
-  int grnr, ngrp, sendTask, recvTask;
-  int nprocgroup, primaryTask, groupTask, nid_previous;
-  int fof_compare_P_SubNr(const void *a, const void *b);
-    PRINT_STATUS("Trying to read preexisting FoF group catalogues...  (presently allocated=%g MB)",AllocatedBytes / (1024.0 * 1024.0));
-  domain_Decomposition(1, 0, 0);
-
-  force_treefree();
-
-
-  /* start reading of group catalogue */
-
-  if(ThisTask == 0)
-    {
-      snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/%s_%03d.%d", All.OutputDir, num, "group_tab", num, 0);
-      if(!(fd = fopen(fname, "r")))
-	{
-	  printf("can't read file `%s`\n", fname);
-	  endrun(11831);
-	}
-
-      my_fread(&Ngroups, sizeof(int), 1, fd);
-      my_fread(&TotNgroups, sizeof(int), 1, fd);
-      my_fread(&Nids, sizeof(int), 1, fd);
-      my_fread(&TotNids, sizeof(long long), 1, fd);
-      my_fread(&ntask, sizeof(int), 1, fd);
-      fclose(fd);
-    }
-
-  MPI_Bcast(&ntask, 1, MPI_INT, 0, MPI_COMM_WORLD);
-  MPI_Bcast(&TotNgroups, 1, MPI_INT, 0, MPI_COMM_WORLD);
-  MPI_Bcast(&TotNids, sizeof(long long), MPI_BYTE, 0, MPI_COMM_WORLD);
-
-  t0 = my_second();
-
-  if(NTask != ntask)
-    {
-      if(ThisTask == 0)
-	printf
-	  ("number of files (%d) in group catalogues does not match MPI-Tasks, I'm working around this.\n",
-	   ntask);
-
-      Group =
-	(group_properties *) mymalloc("Group",
-					     sizeof(group_properties) * (TotNgroups / NTask + NTask));
-
-      ID_list = (fof_id_list *) mymalloc("ID_list", (TotNids / NTask + NTask) * sizeof(fof_id_list));
-
-
-      int filenr, target, ngroups, nids, nsend, stored;
-
-      int *ngroup_to_get = (int *) mymalloc("ngroup_to_get", NTask * sizeof(NTask));
-      int *nids_to_get = (int *) mymalloc("nids_to_get", NTask * sizeof(NTask));
-      int *ngroup_obtained = (int *) mymalloc("ngroup_obtained", NTask * sizeof(NTask));
-      int *nids_obtained = (int *) mymalloc("nids_obtained", NTask * sizeof(NTask));
-
-      for(i = 0; i < NTask; i++)
-	ngroup_obtained[i] = nids_obtained[i] = 0;
-
-      for(i = 0; i < NTask - 1; i++)
-	ngroup_to_get[i] = TotNgroups / NTask;
-      ngroup_to_get[NTask - 1] = TotNgroups - (NTask - 1) * (TotNgroups / NTask);
-
-      for(i = 0; i < NTask - 1; i++)
-	nids_to_get[i] = (int) (TotNids / NTask);
-      nids_to_get[NTask - 1] = (int) (TotNids - (NTask - 1) * (TotNids / NTask));
-
-      Ngroups = ngroup_to_get[ThisTask];
-      Nids = nids_to_get[ThisTask];
-
-
-
-      if(ThisTask == 0)
-	{
-	  for(filenr = 0; filenr < ntask; filenr++)
-	    {
-	      snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/%s_%03d.%d", All.OutputDir, num, "group_tab", num, filenr);
-	      if(!(fd = fopen(fname, "r")))
-		{
-		  printf("can't read file `%s`\n", fname);
-		  endrun(11831);
-		}
-
-	      printf("reading '%s'\n", fname);
-	      my_fread(&ngroups, sizeof(int), 1, fd);
-	      my_fread(&TotNgroups, sizeof(int), 1, fd);
-	      my_fread(&nids, sizeof(int), 1, fd);
-	      my_fread(&TotNids, sizeof(long long), 1, fd);
-	      my_fread(&ntask, sizeof(int), 1, fd);
-
-	      group_properties *tmpGroup =
-		(group_properties *) mymalloc("tmpGroup", sizeof(group_properties) * ngroups);
-
-	      /* group len */
-	      len = (int *) mymalloc("len", ngroups * sizeof(int));
-	      my_fread(len, ngroups, sizeof(int), fd);
-	      for(i = 0; i < ngroups; i++)
-		tmpGroup[i].Len = len[i];
-	      myfree(len);
-
-	      /* offset into id-list */
-	      len = (int *) mymalloc("len", ngroups * sizeof(int));
-	      my_fread(len, ngroups, sizeof(int), fd);
-	      for(i = 0; i < ngroups; i++)
-		tmpGroup[i].Offset = len[i];
-	      myfree(len);
-
-	      /* mass */
-	      mass = (float *) mymalloc("mass", ngroups * sizeof(float));
-	      my_fread(mass, ngroups, sizeof(float), fd);
-	      for(i = 0; i < ngroups; i++)
-		tmpGroup[i].Mass = mass[i];
-	      myfree(mass);
-
-	      /* CM */
-	      cm = (float *) mymalloc("cm", ngroups * 3 * sizeof(float));
-	      my_fread(cm, ngroups, 3 * sizeof(float), fd);
-	      for(i = 0; i < ngroups; i++)
-		for(j = 0; j < 3; j++)
-		  tmpGroup[i].CM[j] = cm[i * 3 + j];
-	      myfree(cm);
-
-	      fclose(fd);
-
-	      target = 0;
-	      stored = 0;
-	      while(ngroups > 0)
-		{
-		  while(ngroup_to_get[target] == 0)
-		    target++;
-
-		  if(ngroups > ngroup_to_get[target])
-		    nsend = ngroup_to_get[target];
-		  else
-		    nsend = ngroups;
-
-		  if(target == 0)
-		    memcpy(&Group[ngroup_obtained[target]], &tmpGroup[stored],
-			   nsend * sizeof(group_properties));
-		  else
-		    {
-		      MPI_Send(&nsend, 1, MPI_INT, target, TAG_N, MPI_COMM_WORLD);
-		      MPI_Send(&tmpGroup[stored], nsend * sizeof(group_properties), MPI_BYTE,
-			       target, TAG_PDATA, MPI_COMM_WORLD);
-		    }
-
-		  ngroup_to_get[target] -= nsend;
-		  ngroup_obtained[target] += nsend;
-		  ngroups -= nsend;
-		  stored += nsend;
-		}
-
-	      myfree(tmpGroup);
-	    }
-
-
-
-	      /**** now ids ****/
-	  for(filenr = 0; filenr < ntask; filenr++)
-	    {
-	      snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/%s_%03d.%d", All.OutputDir, num, "group_ids", num, filenr);
-	      if(!(fd = fopen(fname, "r")))
-		{
-		  printf("can't read file `%s`\n", fname);
-		  endrun(1184132);
-		}
-	      my_fread(&ngroups, sizeof(int), 1, fd);
-	      my_fread(&TotNgroups, sizeof(int), 1, fd);
-	      my_fread(&nids, sizeof(int), 1, fd);
-	      my_fread(&TotNids, sizeof(long long), 1, fd);
-	      my_fread(&ntask, sizeof(int), 1, fd);
-	      my_fread(&nid_previous, sizeof(int), 1, fd);	/* this is the number of IDs in previous files */
-
-
-	      fof_id_list *tmpID_list = (fof_id_list *) mymalloc("tmpID_list", nids * sizeof(fof_id_list));
-
-	      ids = (MyIDType *) mymalloc("ids", nids * sizeof(MyIDType));
-
-	      my_fread(ids, sizeof(MyIDType), nids, fd);
-
-	      for(i = 0; i < nids; i++)
-		tmpID_list[i].ID = ids[i];
-
-	      myfree(ids);
-
-	      fclose(fd);
-
-	      target = 0;
-	      stored = 0;
-	      while(nids > 0)
-		{
-		  while(nids_to_get[target] == 0)
-		    target++;
-
-		  if(nids > nids_to_get[target])
-		    nsend = nids_to_get[target];
-		  else
-		    nsend = nids;
-
-		  if(target == 0)
-		    memcpy(&ID_list[nids_obtained[target]], &tmpID_list[stored],
-			   nsend * sizeof(fof_id_list));
-		  else
-		    {
-		      MPI_Send(&nsend, 1, MPI_INT, target, TAG_HEADER, MPI_COMM_WORLD);
-		      MPI_Send(&tmpID_list[stored], nsend * sizeof(fof_id_list), MPI_BYTE,
-			       target, TAG_GASDATA, MPI_COMM_WORLD);
-		    }
-
-		  nids_to_get[target] -= nsend;
-		  nids_obtained[target] += nsend;
-		  nids -= nsend;
-		  stored += nsend;
-		}
-
-	      myfree(tmpID_list);
-	    }
-	}
-      else
-	{
-	  while(ngroup_to_get[ThisTask])
-	    {
-	      MPI_Recv(&nsend, 1, MPI_INT, 0, TAG_N, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-	      MPI_Recv(&Group[ngroup_obtained[ThisTask]], nsend * sizeof(group_properties), MPI_BYTE,
-		       0, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-
-	      ngroup_to_get[ThisTask] -= nsend;
-	      ngroup_obtained[ThisTask] += nsend;
-	    }
-
-	  while(nids_to_get[ThisTask])
-	    {
-	      MPI_Recv(&nsend, 1, MPI_INT, 0, TAG_HEADER, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-	      MPI_Recv(&ID_list[nids_obtained[ThisTask]], nsend * sizeof(fof_id_list), MPI_BYTE,
-		       0, TAG_GASDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-
-	      nids_to_get[ThisTask] -= nsend;
-	      nids_obtained[ThisTask] += nsend;
-	    }
-	}
-
-      myfree(nids_obtained);
-      myfree(ngroup_obtained);
-      myfree(nids_to_get);
-      myfree(ngroup_to_get);
-    }
-
-  else
-    {
-      /* read routine can continue in parallel */
-
-      nprocgroup = NTask / All.NumFilesWrittenInParallel;
-      if((NTask % All.NumFilesWrittenInParallel))
-	nprocgroup++;
-      primaryTask = (ThisTask / nprocgroup) * nprocgroup;
-      for(groupTask = 0; groupTask < nprocgroup; groupTask++)
-	{
-	  if(ThisTask == (primaryTask + groupTask))	/* ok, it's this processor's turn */
-	    {
-
-	      snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/%s_%03d.%d", All.OutputDir, num, "group_tab", num, ThisTask);
-	      if(!(fd = fopen(fname, "r")))
-		{
-		  printf("can't read file `%s`\n", fname);
-		  endrun(11831);
-		}
-	      my_fread(&Ngroups, sizeof(int), 1, fd);
-	      my_fread(&TotNgroups, sizeof(int), 1, fd);
-	      my_fread(&Nids, sizeof(int), 1, fd);
-	      my_fread(&TotNids, sizeof(long long), 1, fd);
-	      my_fread(&ntask, sizeof(int), 1, fd);
-	      if(NTask != ntask)
-		{
-		  if(ThisTask == 0)
-		    printf("number of files in group catalogues needs to match MPI-Tasks\n");
-		  endrun(0);
-		}
-
-	      if(ThisTask == 0)
-		printf("TotNgroups=%d\n", TotNgroups);
-
-	      Group = (group_properties *) mymalloc("Group", sizeof(group_properties) *
-							   IMAX(Ngroups, TotNgroups / NTask + 1));
-
-	      /* group len */
-	      len = (int *) mymalloc("len", Ngroups * sizeof(int));
-	      my_fread(len, Ngroups, sizeof(int), fd);
-	      for(i = 0; i < Ngroups; i++)
-		Group[i].Len = len[i];
-	      myfree(len);
-
-	      /* offset into id-list */
-	      len = (int *) mymalloc("len", Ngroups * sizeof(int));
-	      my_fread(len, Ngroups, sizeof(int), fd);
-	      for(i = 0; i < Ngroups; i++)
-		Group[i].Offset = len[i];
-	      myfree(len);
-
-	      /* mass */
-	      mass = (float *) mymalloc("mass", Ngroups * sizeof(float));
-	      my_fread(mass, Ngroups, sizeof(float), fd);
-	      for(i = 0; i < Ngroups; i++)
-		Group[i].Mass = mass[i];
-	      myfree(mass);
-
-	      /* CM */
-	      cm = (float *) mymalloc("cm", Ngroups * 3 * sizeof(float));
-	      my_fread(cm, Ngroups, 3 * sizeof(float), fd);
-	      for(i = 0; i < Ngroups; i++)
-		for(j = 0; j < 3; j++)
-		  Group[i].CM[j] = cm[i * 3 + j];
-	      myfree(cm);
-
-	      fclose(fd);
-
-	      snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/%s_%03d.%d", All.OutputDir, num, "group_ids", num, ThisTask);
-	      if(!(fd = fopen(fname, "r")))
-		{
-		  printf("can't read file `%s`\n", fname);
-		  endrun(1184132);
-		}
-	      my_fread(&Ngroups, sizeof(int), 1, fd);
-	      my_fread(&TotNgroups, sizeof(int), 1, fd);
-	      my_fread(&Nids, sizeof(int), 1, fd);
-	      my_fread(&TotNids, sizeof(long long), 1, fd);
-	      my_fread(&ntask, sizeof(int), 1, fd);
-	      my_fread(&nid_previous, sizeof(int), 1, fd);	/* this is the number of IDs in previous files */
-
-	      ID_list = (fof_id_list *) mymalloc("ID_list", Nids * sizeof(fof_id_list));
-	      ids = (MyIDType *) mymalloc("ids", Nids * sizeof(MyIDType));
-
-	      my_fread(ids, sizeof(MyIDType), Nids, fd);
-
-	      for(i = 0; i < Nids; i++)
-		ID_list[i].ID = ids[i];
-
-	      myfree(ids);
-
-	      fclose(fd);
-	    }
-
-	  MPI_Barrier(MPI_COMM_WORLD);	/* wait inside the group */
-	}
-    }
-
-  t1 = my_second();
-  if(ThisTask == 0)
-    printf("reading  took %g sec\n", timediff(t0, t1));
-
-
-
-  t0 = my_second();
-
-  /* now need to assign group numbers */
-
-
-  list_of_ngroups = (int *) mymalloc("list_of_ngroups", NTask * sizeof(int));
-  list_of_nids = (int *) mymalloc("list_of_nids", NTask * sizeof(int));
-
-  MPI_Allgather(&Ngroups, 1, MPI_INT, list_of_ngroups, 1, MPI_INT, MPI_COMM_WORLD);
-  MPI_Allgather(&Nids, 1, MPI_INT, list_of_nids, 1, MPI_INT, MPI_COMM_WORLD);
-
-  list_of_allgrouplen = (int *) mymalloc("list_of_allgrouplen", TotNgroups * sizeof(int));
-
-  recvoffset = (int *) mymalloc("recvoffset", NTask * sizeof(int));
-  for(i = 1, recvoffset[0] = 0; i < NTask; i++)
-    recvoffset[i] = recvoffset[i - 1] + list_of_ngroups[i - 1];
-  len = (int *) mymalloc("len", Ngroups * sizeof(int));
-  for(i = 0; i < Ngroups; i++)
-    len[i] = Group[i].Len;
-  MPI_Allgatherv(len, Ngroups, MPI_INT, list_of_allgrouplen, list_of_ngroups, recvoffset, MPI_INT,
-		 MPI_COMM_WORLD);
-  myfree(len);
-  myfree(recvoffset);
-
-  /* do a check */
-  long long totlen;
-
-  for(i = 0, totlen = 0; i < TotNgroups; i++)
-    totlen += list_of_allgrouplen[i];
-  if(totlen != TotNids)
-    endrun(8881);
-
-
-  for(i = 0, count = 0; i < ThisTask; i++)
-    count += list_of_ngroups[i];
-
-  for(i = 0; i < Ngroups; i++)
-    Group[i].GrNr = 1 + count + i;
-
-  /* fix Group.Offset (may have overflown) */
-  if(Ngroups > 0)
-    for(i = 0, count = 0, Group[0].Offset = 0; i < ThisTask; i++)
-      for(j = 0; j < list_of_ngroups[i]; j++)
-	Group[0].Offset += list_of_allgrouplen[count++];
-
-  for(i = 1; i < Ngroups; i++)
-    Group[i].Offset = Group[i - 1].Offset + Group[i - 1].Len;
-
-
-  long long *idoffset = (long long *) mymalloc("idoffset", NTask * sizeof(long long));
-
-  for(i = 1, idoffset[0] = 0; i < NTask; i++)
-    idoffset[i] = idoffset[i - 1] + list_of_nids[i - 1];
-
-  count = 0;
-
-  for(i = 0, grnr = 1, totlen = 0; i < TotNgroups; totlen += list_of_allgrouplen[i++], grnr++)
-    {
-      if(totlen + list_of_allgrouplen[i] - 1 >= idoffset[ThisTask] && totlen < idoffset[ThisTask] + Nids)
-	{
-	  for(j = 0; j < list_of_allgrouplen[i]; j++)
-	    {
-	      if((totlen + j) >= idoffset[ThisTask] && (totlen + j) < (idoffset[ThisTask] + Nids))
-		{
-		  ID_list[(totlen + j) - idoffset[ThisTask]].GrNr = grnr;
-		  count++;
-		}
-	    }
-	}
-    }
-  if(count != Nids)
-    endrun(1231);
-
-  myfree(idoffset);
-
-  t1 = my_second();
-  if(ThisTask == 0)
-    printf("assigning took %g sec\n", timediff(t0, t1));
-
-
-
-  t0 = my_second();
-
-  for(i = 0; i < NumPart; i++)
-    P[i].SubNr = i;
-
-  qsort(P, NumPart, sizeof(struct particle_data), io_compare_P_ID);
-  wakeup_list_invalidate();
-  qsort(ID_list, Nids, sizeof(fof_id_list), fof_compare_ID_list_ID);
-
-  for(i = 0; i < NumPart; i++)
-    P[i].GrNr = TotNgroups + 1;	/* will mark particles that are not in any group */
-
-  t1 = my_second();
-  if(ThisTask == 0)
-    printf("sorting took %g sec\n", timediff(t0, t1));
-
-
-  static fof_id_list *recv_ID_list;
-
-  t0 = my_second();
-
-  int matches = 0;
-
-  /* exchange  data */
-  for(ngrp = 0; ngrp < (1 << PTask); ngrp++)
-    {
-      sendTask = ThisTask;
-      recvTask = ThisTask ^ ngrp;
-
-      if(recvTask < NTask)
-	{
-	  if(list_of_nids[sendTask] > 0 || list_of_nids[recvTask] > 0)
-	    {
-	      if(ngrp == 0)
-		{
-		  recv_ID_list = ID_list;
-		}
-	      else
-		{
-		  recv_ID_list = (fof_id_list *) mymalloc("recv_ID_list", list_of_nids[recvTask] * sizeof(fof_id_list));
-
-		  /* get the particles */
-		  MPI_Sendrecv(ID_list, Nids * sizeof(fof_id_list), MPI_BYTE, recvTask, TAG_FOF_H,
-			       recv_ID_list, list_of_nids[recvTask] * sizeof(fof_id_list), MPI_BYTE,
-			       recvTask, TAG_FOF_H, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-		}
-
-	      for(i = 0, j = 0; i < list_of_nids[recvTask]; i++)
-		{
-		  while(j < NumPart - 1 && P[j].ID < recv_ID_list[i].ID)
-		    j++;
-
-		  if(recv_ID_list[i].ID == P[j].ID)
-		    {
-		      P[j].GrNr = recv_ID_list[i].GrNr;
-		      matches++;
-		    }
-		}
-
-	      if(ngrp != 0)
-		myfree(recv_ID_list);
-	    }
-	}
-    }
-
-  sumup_large_ints(1, &matches, &totlen);
-  if(totlen != TotNids)
-    endrun(543);
-
-  t1 = my_second();
-  if(ThisTask == 0)
-    printf("assigning GrNr to P[] took %g sec\n", timediff(t0, t1));
-
-  MPI_Barrier(MPI_COMM_WORLD);
-
-  myfree(list_of_allgrouplen);
-  myfree(list_of_nids);
-  myfree(list_of_ngroups);
-
-  /* restore peano-hilbert order */
-  qsort(P, NumPart, sizeof(struct particle_data), fof_compare_P_SubNr);
-  wakeup_list_invalidate();
-  subfind(num);
-  endrun(0);
-
-}
-
-
-
-int fof_compare_ID_list_ID(const void *a, const void *b)
-{
-  if(((fof_id_list *) a)->ID < ((fof_id_list *) b)->ID) {return -1;}
-  if(((fof_id_list *) a)->ID > ((fof_id_list *) b)->ID) {return +1;}
-  return 0;
-}
-
-
-int fof_compare_P_SubNr(const void *a, const void *b)
-{
-  if(((struct particle_data *) a)->SubNr < (((struct particle_data *) b)->SubNr)) {return -1;}
-  if(((struct particle_data *) a)->SubNr > (((struct particle_data *) b)->SubNr)) {return +1;}
-  return 0;
-}
-
-#endif // IO_SUBFIND_READFOF_FROMIC
 
 #endif /* of FOF */

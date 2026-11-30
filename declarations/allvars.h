@@ -428,10 +428,6 @@ extern double GravKickTable[DRIFT_TABLE_LENGTH]; /*! table for the cosmological 
 extern void *CommBuffer;    /*!< points to communication buffer, which is used at a few places */
 
 
-#ifdef SUBFIND
-extern int GrNr;
-extern int NumPartGroup;
-#endif
 
 extern peanokey *DomainKeyBuf;
 
@@ -460,19 +456,6 @@ extern struct topnode_data
 
 
 
-#ifdef SUBFIND
-extern struct Subfind_DensityOtherPropsEval_data_out
-{
-    MyOutputFloat M200, R200;
-#ifdef SUBFIND_ADDIO_VELDISP
-    MyOutputFloat V200[3], Disp200;
-#endif
-#ifdef SUBFIND_ADDIO_BARYONS
-    MyOutputFloat gas_mass, star_mass, temp, xlum;
-#endif
-}
-*Subfind_DensityOtherPropsEval_DataResult, *Subfind_DensityOtherPropsEval_DataOut, *Subfind_DensityOtherPropsEval_GlobalPasser;
-#endif
 
 
 
@@ -518,8 +501,12 @@ extern struct global_data_all_processes
 
   /* some gas/fluid arbitrary-mesh parameters */
   double DesNumNgb;		/*!< Desired number of gas cell neighbours */
-#ifdef SUBFIND
-  int DesLinkNgb;       /*! < Number of neighbors used for linking and density estimation in SUBFIND */
+#ifdef SUBFIND_HBT
+  int DesLinkNgb;       /*!< smallest subhalo of SUBFIND_HBT (members) */
+#endif
+#ifdef SUBCLOUD /* cloud finder (structure/subcloud/); defaults in begrun.cc */
+  double SubcloudMinDensityNH, SubcloudMinH2Fraction, SubcloudMaxTemperature, SubcloudLinkFactor, SubcloudLinkMaxPc, SubcloudLinkLengthPc, SubcloudMinMassMsun, SubcloudMinSharedFraction, SubcloudClusterMinFraction;
+  int SubcloudLinkMode, SubcloudMinCells, SubcloudSearchWholeGroup, SubcloudLineage;
 #endif
 
   double MaxNumNgbDeviation;	/*!< Maximum allowed deviation neighbour number */
@@ -1141,6 +1128,10 @@ extern struct global_data_all_processes
   double TimeNextOnTheFlyFoF;
   double TimeBetOnTheFlyFoF;
 #endif
+#if defined(FOF) && defined(SUBFIND_HBT)
+  double TimeBetOnTheFlySubfind;   /* catalogue-only calls of the finders between snapshots (0: none); a factor in comoving runs, as TimeBetSnapshot */
+  double TimeNextOnTheFlySubfind;
+#endif
 
 #ifdef SINK_PARTICLES
   double SinkAccretionFactor;	/*!< Rescale sink accretion rate normaliation */
@@ -1261,6 +1252,28 @@ constexpr double STARFORGE_GMC_TURBINIT_CLOUD_RADIUS_IN_BOXSIZE = 0.1;
 constexpr double STARFORGE_GMC_TURBINIT_CLOUD_MASS_FRACTION = 0.808;
 #endif
 
+
+/* slots of the metal-origin labels (CellP.MetalMassFrom, per unit cell mass): 0-3 metals by the channel that ejected them last (SN, AGB, wind, Ia) */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+#if !defined(GALSF_RESOLVEDISM_FB) || !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || !defined(GALSF_RESOLVEDISM_STELLAR_TABLES) || !defined(METALS)
+#error "STELLA_ORIGIN_LABELS_THROUGH_STARS needs GALSF_RESOLVEDISM_FB, GALSF_RESOLVEDISM_SAMPLE_IMF, GALSF_RESOLVEDISM_STELLAR_TABLES and METALS"
+#endif
+#ifndef STELLA_RECYCLING_GENERATIONS
+#define STELLA_RECYCLING_GENERATIONS 3
+#endif
+#if (STELLA_RECYCLING_GENERATIONS) < 1
+#error "STELLA_RECYCLING_GENERATIONS must be at least 1"
+#endif
+#define N_METAL_ORIGIN_SLOTS (8 + (STELLA_RECYCLING_GENERATIONS)) /* 4-7 fresh yields by the channel that made them; 8.. mass fraction that has been inside a star at least 1, 2, ... times */
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#error "STELLA_ORIGIN_LABELS_THROUGH_STARS: MFM only; the labels do not move with the MFV mass flux, and the MFV metal advection they would follow is itself not exact (STL-511)"
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+#error "STELLA_ORIGIN_LABELS_THROUGH_STARS with TURB_DIFF_METALS needs METALS_EXACT_PAIRWISE_EXCHANGE (MFM): the labels diffuse only in that exchange (STL-512)"
+#endif
+#else
+#define N_METAL_ORIGIN_SLOTS 4
+#endif
 
 #include "particle_data.h"
 #include "cell_data.h"
@@ -1709,6 +1722,10 @@ enum iofields
   IO_POPIII_STAR,
   IO_SHOCKMACHNUM,
   IO_STAR_MODEL,
+  IO_KETJU_CHAINID,
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+  IO_STELLA_STAR_BIRTH_METAL_ORIGIN, /* last: no earlier block number moves */
+#endif
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 

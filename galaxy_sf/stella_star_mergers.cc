@@ -46,8 +46,13 @@ void star_mergers_apply(std::vector<star_merger_action> &actions, const char *ta
 #else
     const int n_met = 0;
 #endif
-    /* [metals][MstarSampleIMF 0][MstarSampleIMF 4][birth Z][age yr] */
-    const int buf_size = n_met + 4;
+    /* [metals][MstarSampleIMF 0][MstarSampleIMF 4][birth Z][age yr][birth origin labels] */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+    const int n_lab = N_METAL_ORIGIN_SLOTS;
+#else
+    const int n_lab = 0;
+#endif
+    const int buf_size = n_met + 4 + n_lab;
     struct survivor_acc {double M_old; std::vector<double> buf_sum; std::vector<std::vector<double>> victims; std::vector<double> victim_mass;};
     std::unordered_map<int, survivor_acc> acc; /* by local survivor index */
 
@@ -69,6 +74,9 @@ void star_mergers_apply(std::vector<star_merger_action> &actions, const char *ta
 #endif
 #ifdef STELLA_MERGER_PRODUCT
             if(P[v].Type == 4) {buf[n_met + 2] = P[v].BirthMetallicity; buf[n_met + 3] = resolvedism_star_age_yr(v);}
+#endif
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+            if(P[v].Type == 4) {for(int k = 0; k < n_lab; k++) {buf[n_met + 4 + k] = P[v].BirthMetalMassFrom[k];}}
 #endif
         }
         if(act.task_merged != act.task_survivor) {
@@ -111,6 +119,15 @@ void star_mergers_apply(std::vector<star_merger_action> &actions, const char *ta
         {double X_H_new = 1.0 - P[s_idx].Metallicity[0] - P[s_idx].Metallicity[MET_OF(ELEM_He)]; /* close sum(Met[1..]) = 1 via H */
          P[s_idx].Metallicity[MET_OF(ELEM_H)] = (MyFloat)DMAX(X_H_new, 0);}
 #endif
+#endif
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        if(P[s_idx].Type == 4) { /* birth labels mass-weighted like the metals (a non-star victim brings none) */
+            for(int k = 0; k < n_lab; k++) {
+                double q = a.M_old * P[s_idx].BirthMetalMassFrom[k];
+                for(size_t v = 0; v < a.victims.size(); v++) {q += a.victim_mass[v] * a.victims[v][n_met + 4 + k];}
+                P[s_idx].BirthMetalMassFrom[k] = q / M_sum;
+            }
+        }
 #endif
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
         if(P[s_idx].Type != 4) continue;

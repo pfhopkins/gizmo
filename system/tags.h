@@ -54,7 +54,6 @@
 #define TAG_FOF_E         51
 #define TAG_FOF_F         52
 #define TAG_FOF_G         53
-#define TAG_FOF_H         54
 #define TAG_FOF_I         55
 #define TAG_FOF_J         56
 
@@ -70,7 +69,6 @@
 #define TAG_DMDENS_A      63
 #define TAG_DMDENS_B      64
 
-#define TAG_PSRT_A        65
 #define TAG_PDATA_GAS     66
 #define TAG_KEY_GAS       67
 

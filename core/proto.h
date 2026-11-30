@@ -274,8 +274,6 @@ double hydrogen_molecule_energy(double temp);
 double hydrogen_molecule_gamma(double temp);
 #endif
 
-void read_fof(int num);
-int fof_compare_ID_list_ID(const void *a, const void *b);
 
 void myfree_msg(void *p, char *msg);
 void kspace_neutrinos_init(void);
@@ -319,7 +317,6 @@ void sort_based_on_field(void *data, int field_offset, int n_items, int item_siz
 void mpi_distribute_items_to_tasks(void *data, int task_offset, int *n_items, int *max_n, int item_size);
 int getNodeCount(void);
 
-void parallel_sort_special_P_GrNr_ID(void);
 void calculate_power_spectra(int num, long long *ntot_type_all);
 
 
@@ -369,8 +366,6 @@ void parallel_sort_comm(void *base, size_t nmemb, size_t size, int (*compar) (co
 int compare_IDs(const void *a, const void *b);
 void test_id_uniqueness(void);
 int compare_densities_for_sort(const void *a, const void *b);
-int io_compare_P_ID(const void *a, const void *b);
-int io_compare_P_GrNr_SubNr(const void *a, const void *b);
 void drift_particle(int i, integertime time1);
 double drift_divv_factor(int i, double dt_drift);
 double particle_motion_speed_bound(int i);
@@ -574,7 +569,6 @@ void fof_link_special(void);
 void fof_link_specialpair(int p, int s);
 void fof_make_sink_particles(void);
 
-int io_compare_P_GrNr_ID(const void *a, const void *b);
 void write_file(char *fname, int readTask, int lastTask);
 void distribute_file(int nfiles, int firstfile, int firsttask, int lasttask, int *filenr, int *primary_taskID, int *last);
 int get_values_per_blockelement(enum iofields blocknr);
@@ -699,6 +693,9 @@ double evaluate_NH_from_GradRho(MyFloat gradrho[3], double rkern, double rho, do
 inline double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho, double rkern, double rho, double numngb_ndim, double include_h, int target, struct particle_data *pp = P) { return evaluate_NH_from_GradRho(const_cast<MyFloat*>(gradrho.data), rkern, rho, numngb_ndim, include_h, target, pp); }
 double evaluate_time_since_t_initial_in_Gyr(double t_initial);
 
+#if defined(FOF) && defined(SUBFIND_HBT)
+int hbt_next_catalogue_only_number(double scheduled);
+#endif
 #ifdef GALSF
 int is_particle_single_star_eligible(long i);
 #ifdef GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL
@@ -988,7 +985,7 @@ extern long double CumulMetalYieldToGas, CumulMetalEjectedFromStars; /* metal le
 #if defined(METALS) && defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL)
 extern double CumulElemToGas[NUM_METAL_SPECIES], CumulElemFromStars[NUM_METAL_SPECIES]; /* element ledger on this rank, per Metallicity slot: deposited, removed from stars [code mass] */
 #endif
-extern long double CumulOriginToGas[4], CumulOriginFromGas[4]; /* metal-origin ledger on this rank, per channel [code mass]; long double as the metal ledger: many small terms */
+extern long double CumulOriginToGas[N_METAL_ORIGIN_SLOTS], CumulOriginFromGas[N_METAL_ORIGIN_SLOTS]; /* metal-origin ledger on this rank, per channel [code mass]; long double as the metal ledger: many small terms */
 extern int CumulSNe, CumulAGB, CumulIa; /* cumulative event counts */
 #endif
 #if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || defined(GALSF_RESOLVEDISM_STOCHASTIC_IMF) || defined(GALSF_RESOLVEDISM_G0_VARIABLE)
@@ -1506,4 +1503,8 @@ static inline double particle_hydrogen_massfrac(int i)
     return HYDROGEN_MASSFRAC;
 #endif
 }
+#endif
+
+#if defined(STELLA_WRITE_STAR_BIRTH_RECORDS) || defined(STELLA_ORIGIN_LABELS_THROUGH_STARS)
+#include "../galaxy_sf/baryon_cycle.h"
 #endif

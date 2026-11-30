@@ -53,7 +53,7 @@ void init(void)
 
     if(RestartFlag == 3 && RestartSnapNum < 0)
     {
-        if(ThisTask == 0) {printf("Need to give the snapshot number if FOF/SUBFIND is selected for output\n");}
+        if(ThisTask == 0) {printf("Need to give the snapshot number if FOF is selected for output\n");}
         endrun(0);
     }
 
@@ -190,6 +190,9 @@ void init(void)
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
     All.TimeNextOnTheFlyFoF = All.TimeBegin;
 #endif
+#if defined(FOF) && defined(SUBFIND_HBT)
+    All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.TimeBegin * All.TimeBetOnTheFlySubfind : All.TimeBegin + All.TimeBetOnTheFlySubfind;
+#endif
 
     for(i = 0; i < GRAVCOSTLEVELS; i++) {All.LevelToTimeBin[i] = 0;}
 
@@ -264,6 +267,9 @@ void init(void)
 
     for(i = 0; i < NumPart; i++)	/*  start-up initialization */
     {
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        if(RestartFlag == 0) {for(j = 0; j < N_METAL_ORIGIN_SLOTS; j++) {P[i].BirthMetalMassFrom[j] = 0;}} /* IC stars carry no labels */
+#endif
 #ifdef GALSF_RESOLVEDISM_SN_SPAWN
         P[i].SN_SpawnPending = 0; P[i].SpawnEjMass = 0; P[i].SpawnEjEnergy = 0; P[i].FB_KernelGasMass = 0;
         {int ksp0; for(ksp0=0;ksp0<NUM_RESOLVEDISM_ELEMENTS;ksp0++) P[i].SpawnEjZ[ksp0]=0;}
@@ -421,7 +427,7 @@ void init(void)
 #endif
 #ifdef KETJU_REGULARIZATION
             P[i].KetjuIntegrated = 0;
-            P[i].KetjuChainID = 0;
+            if(RestartFlag != 3 || P[i].Type != 4) {P[i].KetjuChainID = 0;}   /* a snapshot run of the finders keeps the star chains read from the snapshot */
 #ifdef HERMITE_INTEGRATION
             P[i].HermiteHistoryStale = 0;
 #endif
@@ -1017,13 +1023,13 @@ void init(void)
         for(j=0;j<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;j++) {CellP[i].Dyield_pending[j] = 0;}
 #endif
 #ifdef GALSF_RESOLVEDISM_FB
-        if(RestartFlag == 0) {for(j=0;j<4;j++) {CellP[i].MetalMassFrom[j] = 0;}} /* ICs carry no labels: the MetalOrigin block is read only from snapshots */
+        if(RestartFlag == 0) {for(j=0;j<N_METAL_ORIGIN_SLOTS;j++) {CellP[i].MetalMassFrom[j] = 0;}} /* ICs carry no labels: the MetalOrigin block is read only from snapshots */
 #endif
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
         for(j=0;j<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;j++) {CellP[i].Dyield[j] = 0;}
         CellP[i].TD_NumPairs = 0; CellP[i].TD_Touched = 0;
 #ifdef GALSF_RESOLVEDISM_FB
-        for(j=0;j<4;j++) {CellP[i].DMetalFrom[j] = 0;}
+        for(j=0;j<N_METAL_ORIGIN_SLOTS;j++) {CellP[i].DMetalFrom[j] = 0;}
 #endif
 #ifdef TEST_PRINT_DIFFUSION_H_CLOSURE
         CellP[i].TD_NumEvals = 0;
@@ -1103,9 +1109,8 @@ void init(void)
 
     All.Ti_Current = 0;
 
-    if(RestartFlag != 3 && RestartFlag != 5) {setup_smoothinglengths();}
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
-    if(RestartFlag == 3) /* snapshots carry no non-gas kernel radius (uninitialised here) and density() stops on 0: seed it */
+    if(RestartFlag == 3 || RestartFlag == 4) /* snapshots carry no non-gas kernel radius (uninitialised here) and density() stops on 0: seed it before setup_smoothinglengths, which ends in density() (STL-451) */
     {
         for(i = 0; i < NumPart; i++)
         {
@@ -1117,6 +1122,7 @@ void init(void)
         }
     }
 #endif
+    if(RestartFlag != 3 && RestartFlag != 5) {setup_smoothinglengths();}
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
     if(RestartFlag != 3 && RestartFlag != 5) {ags_setup_smoothinglengths();}
@@ -1147,6 +1153,12 @@ void init(void)
 #endif
 
 
+#if defined(SUBFIND_HBT) && !defined(SUBFIND_HBT_FIXED_SOFTENING)
+    if(RestartFlag == 3) {for(i = 0; i < NumPart; i++) {P[i].HBTSnapSoftening = ForceSoftening_KernelRadius(i);}} /* the snapshot's softening (density() below recomputes it); the finders of a snapshot run use it, as the run did on the fly */
+#endif
+#ifdef SUBCLOUD
+    if(RestartFlag == 3) {for(i = 0; i < N_gas; i++) {CellP[i].SubcloudSnapDensity = CellP[i].Density; CellP[i].SubcloudSnapKernelRadius = P[i].KernelRadius;}} /* the snapshot's own values: the cloud selection must not depend on the density loop below */
+#endif
 
     density();
 #if defined(SGCHEM) && defined(EXPERIMENTAL_SNAPSHOT_RESTART_TEMP_FROM_CHEMISTRY)
@@ -1361,7 +1373,7 @@ void init(void)
     if(RestartFlag == 4)
     {
         All.Time = All.TimeBegin = header.time;
-        snprintf(All.SnapshotFileBase, 100, "%s_converted", All.SnapshotFileBase);
+        {char base_[100]; strncpy(base_, All.SnapshotFileBase, 99); base_[99] = 0; snprintf(All.SnapshotFileBase, 100, "%s_converted", base_);} /* source and target of snprintf must not overlap (the name came out as "_converted") */
         if(ThisTask == 0) {printf("Start writing file %s\n", All.SnapshotFileBase);}
         printf("RestartSnapNum %d\n", RestartSnapNum);
 

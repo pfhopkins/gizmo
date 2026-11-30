@@ -1,0 +1,59 @@
+% Finder kit: post-processing run (GIZMO finder_kit.params 3 <snapshot number>) of SUBFIND_HBT + SUBCLUSTER + SUBCLOUD on a converted snapshot.
+% DENSITY-ONLY VARIANT of finder_kit.params: identical except SubcloudMinH2Fraction 0.
+InitCondFile                    output/snapshot_000   % not read in a snapshot run (RestartFlag 3 reads OutputDir/SnapshotFileBase_NNN.hdf5)
+OutputDir                       output                % holds snapshot_NNN.hdf5 (or links); catalogues go to output/groups_NNN/
+SnapshotFileBase                snapshot
+ICFormat                        3                     % HDF5
+SnapFormat                      3
+ComovingIntegrationOn           0                     % SET: 1 for a cosmological run (then Omega0, OmegaLambda, OmegaBaryon, HubbleParam of the run)
+BoxSize                         1000.0                % SET: the converted file's BoxSize (GIZMO takes BoxSize, Omegas and h from this file, not from the snapshot header; the check tools use the header)
+TimeBegin                       0.0                   % SET: comoving runs: the first snapshot's scale factor; not used for the time of a snapshot run
+TimeMax                         1e10                  % above every snapshot time
+TimeBetSnapshot                 1e10
+TimeOfFirstSnapshot             1e10
+MaxSizeTimestep                 0.01
+MinSizeTimestep                 0
+TreeDomainUpdateFrequency       0.05
+Omega0                          1                     % SET for cosmological runs; non-cosmological: 1 (FOF linking length from rho_crit, see preflight.py)
+OmegaLambda                     0
+OmegaBaryon                     0
+HubbleParam                     1.0                   % SET: the run's h (1 if its units carry no h)
+UnitLength_in_cm                3.085678e21           % kit standard: kpc/h
+UnitMass_in_g                   1.989e43              % 1e10 Msun/h
+UnitVelocity_in_cm_per_s        1.0e5                 % km/s
+SofteningGas                    0.01                  % SET: the run's softening per type [kpc/h]; the binding energies use these (SUBFIND_HBT_FIXED_SOFTENING)
+SofteningHalo                   0.1                   % SET (dark matter)
+SofteningDisk                   0.02                  % SET (type 2)
+SofteningBulge                  0.02                  % SET (type 3)
+SofteningStars                  0.01                  % SET (type 4)
+SofteningBndry                  0.1
+SofteningGasMaxPhys             0.0                   % SET: comoving runs: the physical maximum per type [kpc/h] (non-comoving runs ignore these)
+SofteningHaloMaxPhys            0.0                   
+SofteningDiskMaxPhys            0.0                   
+SofteningBulgeMaxPhys           0.0                   
+SofteningStarsMaxPhys           0.0                   
+SofteningBndryMaxPhys           0.0                   
+DesNumNgb                       32                    % neighbours of the gas density computed at start-up (SUBCLOUD uses the snapshot's own density and kernel radius)
+MaxMemSize                      4000                  % SET: MB per MPI task (README: memory guidance)
+PartAllocFactor                 2.0
+BufferSize                      100
+TimeLimitCPU                    86000
+CpuTimeBetRestartFile           1e10
+CritPhysDensity                 100                   % star formation parameters (GALSF): not used in a snapshot run
+SfEffPerFreeFall                1
+DesLinkNgb                      20                    % SUBFIND_HBT: smallest subhalo (members); must not exceed the minimum FOF group length (32)
+TimeBetOnTheFlySubfind          0                     % snapshot runs only
+% SUBCLOUD: agreed defaults (study section 14/15); a missing line takes the same value
+SubcloudMinDensityNH            100                   % n_H >= 100 cm^-3
+SubcloudMinH2Fraction           0                     % DENSITY-ONLY VARIANT: no H2 cut (runs without H2, or H2 not in SGChem form); clouds = dense gas, n_H >= 100 cm^-3
+SubcloudMaxTemperature          0                     % no temperature cut
+SubcloudLinkMode                1                     % 1: link two selected cells closer than LinkFactor x the larger hydro kernel radius, at most LinkMaxPc; 0: fixed length
+SubcloudLinkFactor              1.0
+SubcloudLinkMaxPc               10
+SubcloudLinkLengthPc            1                     % used with LinkMode 0
+SubcloudMinCells                32                    % smallest cloud: 32 cells AND 100 Msun
+SubcloudMinMassMsun             100
+SubcloudSearchWholeGroup        0                     % 0: each subhalo's bound gas and each group's unbound gas separately; 1: all selected gas of a group at once
+SubcloudMinSharedFraction       0.1                   % link between outputs if shared gas >= 0.1 x the smaller cloud
+SubcloudLineage                 1                     % split cells and spawned stars inherit from their nearest ancestor
+SubcloudClusterMinFraction      0.5                   % a cluster is inside the cloud that holds >= half of its stars

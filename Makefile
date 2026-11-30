@@ -820,7 +820,6 @@ SYSTEM_OBJS =   system/system.o \
 				system/mymalloc.o \
 				system/parallel_sort.o \
                 system/peano.o \
-                system/parallel_sort_special.o \
                 system/mpi_util.o \
                 system/pinning.o
 
@@ -879,18 +878,11 @@ RHD_OBJS =  radiation/rt_utilities.o \
 
 FOF_OBJS =	structure/fof.o \
 			structure/hbt/hbt_key_mpi.o \
-			structure/subfind/subfind.o \
-			structure/subfind/subfind_vars.o \
-			structure/subfind/subfind_collective.o \
-			structure/subfind/subfind_serial.o \
-			structure/subfind/subfind_so.o \
-			structure/subfind/subfind_cont.o \
-			structure/subfind/subfind_distribute.o \
-			structure/subfind/subfind_findlinkngb.o \
-			structure/subfind/subfind_nearesttwo.o \
-			structure/subfind/subfind_loctree.o \
-			structure/subfind/subfind_potential.o \
-			structure/subfind/subfind_density.o \
+			structure/hbt/hbt_catalogue.o \
+			structure/hbt/hbt_catalogue_mpi.o \
+			structure/hbt/hbt_subfind.o \
+			structure/subcluster/subcluster_gizmo.o \
+			structure/subcloud/subcloud_gizmo.o \
 			structure/twopoint.o \
 			structure/lineofsight.o
 
@@ -960,7 +952,25 @@ INCL    += 	declarations/allvars.h \
 			structure/fof.h \
 			structure/hbt/hbt_key.h \
 			structure/hbt/hbt_key_mpi.h \
-			structure/subfind/subfind.h \
+			structure/hbt/hbt_catalogue.h \
+			structure/hbt/hbt_catalogue_core.h \
+			structure/hbt/hbt_catalogue_mpi.h \
+			structure/hbt/hbt_unbind_core.h \
+			structure/hbt/hbt_kernel_gizmo.h \
+			structure/hbt/hbt_history_core.h \
+			structure/hbt/hbt_tree_potential.h \
+			structure/hbt/hbt_group_core.h \
+			structure/subcluster/subcluster_core.h \
+			structure/subcluster/subcluster_search.h \
+			structure/subcluster/subcluster_track.h \
+			structure/subcluster/subcluster_io.h \
+			structure/subcluster/subcluster_gizmo.h \
+			structure/subcloud/subcloud_core.h \
+			structure/subcloud/subcloud_track.h \
+			structure/subcloud/subcloud_io.h \
+			structure/subcloud/subcloud_run.h \
+			structure/subcloud/subcloud_gizmo.h \
+			galaxy_sf/baryon_cycle.h \
 			cooling/cooling.h \
 			Makefile
 
@@ -1081,6 +1091,9 @@ endif
 # GALSF_RESOLVEDISM_HYBRID_DEFAULTS sets GALSF_RESOLVEDISM_SAMPLE_IMF in precompiler_logic.h
 ifneq (,$(findstring GALSF_RESOLVEDISM_SAMPLE_IMF,$(CONFIGVARS))$(findstring GALSF_RESOLVEDISM_HYBRID_DEFAULTS,$(CONFIGVARS)))
 OBJS    += galaxy_sf/resolvedism_imf_sampling.o
+endif
+ifeq (STELLA_WRITE_STAR_BIRTH_RECORDS,$(findstring STELLA_WRITE_STAR_BIRTH_RECORDS,$(CONFIGVARS)))
+OBJS    += galaxy_sf/stella_birth_records.o
 endif
 
 # Stella stellar + SGCHEM tables are an installed dependency, not built or fetched by make: install them once with

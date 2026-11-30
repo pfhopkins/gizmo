@@ -219,9 +219,6 @@
 #define FOF_GROUP_MIN_SIZE 32
 #endif
 #endif
-#ifndef SUBFIND_ADDIO_NUMOVERDEN
-#define SUBFIND_ADDIO_NUMOVERDEN 1
-#endif
 
 
 
