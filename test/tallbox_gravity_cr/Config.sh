@@ -118,3 +118,6 @@ OUTPUT_COOLRATE
 OUTPUT_INDIVIDUAL_COOLRATES
 OUTPUT_ENERGY_STEP_TRACE                 % test only: the step trace's E_pot is checked
 ENERGY_BUDGET_DIAGNOSTIC                 % test only: the BUDGET gravity report's E_pot is checked
+GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN        % a gas merge keeps the SF cooldown mass-weighted and the spawn block of either cell (STL-429, Uli 2026-11-29)
+GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY   % fresh start: an IC Metallicity sets the total Z of the solar element pattern (STL-468, Uli 2026-11-29)
+SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE        % sink builds (BH promotion) maintain the tree through swallow rearranges (STL-467, Uli 2026-11-29)

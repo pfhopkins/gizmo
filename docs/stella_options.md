@@ -217,6 +217,18 @@ with the data-layout message): continue such runs from a snapshot. Tallbox (no G
   reaches the CR fluid in full (the injection's reduced-speed factor divided out); transport and losses keep it.
 Tests: test/stella_audit_round1.
 
+- GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN (STL-429): a gas merge keeps the SF cooldown mass-weighted and the spawn block if
+  either cell has it; a split already copies both to the children. OUTPUT_MERGE_SF_COOLDOWN_COUNTS counts merges with either.
+- GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY (STL-468): on a fresh start an IC Metallicity sets the total Z of the solar
+  element pattern (InitMetallicity only where the IC has none). A snapshot start (RestartFlag 2, 3) without ElementAbundance
+  stops (endrun 8477), with or without the flag.
+- SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE (STL-467): sink builds outside SINGLE_STAR_SINK_DYNAMICS (BH promotion, FIRE BHs)
+  get MAINTAIN_TREE_IN_REARRANGE, as STARFORGE sink runs always do; off: upstream behaviour.
+The three flags are on in the Stella configs (Uli 2026-11-29).
+- TEST_RAISE_METAL_SLOT0_AFTER_READ=<dZ> (test only): raises every gas cell's Metallicity[0] by dZ after the start-up read, so a
+  deposit's H closure moves that mass (STL-393 test).
+Tests: test/stella_small_fixes.
+
 ## TEST_KETJU_LIMITER_SCAN_CROSSCHECK_ABORTS (test only)
 
 Each step, recomputes the KETJU limiting-particle steps by a full particle scan and aborts if the cell grid gives a
