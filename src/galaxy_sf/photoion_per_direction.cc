@@ -182,6 +182,9 @@ static int photoion_timebin(void)
    steps; a cap, can be smaller, no floor); a star that will ionise steps onto its onset age */
 double photoion_max_timestep(int p)
 {
+#ifdef GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP
+    return 0; /* every star solves at every step: no cap */
+#endif
     double t_on = single_star_ionizing_onset_yr(p);
     if(t_on < 0) {return 0;}
     if(photoion_source_rate(p) > 0) {
@@ -506,18 +509,135 @@ static void pi_table_update(const std::vector<pi_src>& S, const std::vector<PiLe
     if(pi_tab_n > 0) {std::memcpy((void *)pi_tab, (void *)all.data(), (size_t) pi_tab_n * sizeof(PiFrontRecord));}
 }
 
+#ifdef GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP
+/* every live ionising star solves at every step; overlaps are settled in star ID order: a star finishes only when no unfinished
+   star of smaller P.ID has a search sphere overlapping its own; it then claims the cells inside its marking fronts, and stars that
+   finish later see those cells at no cost and spend their photons beyond them. Stars of equal P.ID do not wait for each other;
+   on the last pass (20 + number of sources, at most 1000) all finish. The cells are ionised until the next step. */
+static void photoionization_every_step(double max_r, double t_start)
+{
+    std::vector<pi_src> S;
+    for(int i = 0; i < NumPart; i++) {
+        if(P[i].StarIdx <= 0) {continue;}
+        double Q = photoion_source_rate(i);
+        if(Q <= 0) {continue;}
+        pi_src s; std::memset(&s, 0, sizeof(s)); s.i = i; s.Q = Q; s.prev = -1;
+        for(int k = 0; k < PI_NPIX; k++) {s.held[k] = -1; s.mark[k] = -1;}
+        double nH = (P[i].DensityAroundParticle > 0) ? HYDROGEN_MASSFRAC * P[i].DensityAroundParticle * All.cf_a3inv * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS : 1.0;
+        double R = pow(3.0 * Q / (4.0 * M_PI * PI_ALPHA_B * nH * nH), 1.0/3.0) / (UNIT_LENGTH_IN_CGS * All.cf_atime); /* the mean-density guess */
+        R = DMAX(R, P[i].KernelRadius); if(R <= 0) {R = All.ForceSoftening[P[i].Type];}
+        if(max_r > 0 && R > max_r) {R = max_r;}
+        s.R = R; S.push_back(s);
+    }
+    long long n_loc = (long long) S.size();
+    std::vector<long long> cnt(NTask), off(NTask + 1, 0);
+    pi_calls++; MPI_Allgather(&n_loc, 1, MPI_LONG_LONG, cnt.data(), 1, MPI_LONG_LONG, MPI_COMM_WORLD);
+    for(int t = 0; t < NTask; t++) {off[t + 1] = off[t] + cnt[t];}
+    const long long n_tot = off[NTask];
+    for(size_t a = 0; a < S.size(); a++) {S[a].g = (int)(off[ThisTask] + (long long) a);}
+    if(n_tot == 0) {pi_calls = 0; return;}
+    int no_buffer = (pi_claim_sums(N_gas) == nullptr), any_no_buffer = 0;
+    pi_calls++; MPI_Allreduce(&no_buffer, &any_no_buffer, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(any_no_buffer) {return;}
+    pi_pool_reset((int) n_tot, DMAX(pi_pool_cap, 16));
+    PRINT_STATUS(" ..per-direction photoionisation around %lld single stars", n_tot);
+
+    const integertime stamp = All.Ti_Current + 1; /* ionised for the rest of this step: the next step solves again */
+    const int max_iter = (int) DMIN(20 + n_tot, 1000);
+    std::vector<char> done(S.size(), 0);
+    std::vector<PiLedgerOut> L(S.size() + 1);
+    for(PiLedgerOut& l : L) {l.bill = l.n_new = l.m_new = l.mr_new = 0;}
+    std::vector<int> nb, db;
+    int iter = 0, incomplete = 0;
+    do {
+        const int allow_iter = (iter < max_iter - 1);
+        std::vector<pi_sphere> mine;
+        for(size_t a = 0; a < S.size(); a++) {if(!done[a]) {pi_sphere m; m.id = (uint64_t) P[S[a].i].ID; m.R = S[a].R; for(int k = 0; k < 3; k++) {m.Pos[k] = P[S[a].i].Pos[k];} mine.push_back(m);}}
+        std::vector<long long> ucnt(NTask), uoff(NTask + 1, 0); long long n_mine = (long long) mine.size();
+        pi_calls++; MPI_Allgather(&n_mine, 1, MPI_LONG_LONG, ucnt.data(), 1, MPI_LONG_LONG, MPI_COMM_WORLD);
+        for(int t = 0; t < NTask; t++) {uoff[t + 1] = uoff[t] + ucnt[t];}
+        std::vector<pi_sphere> all(DMAX(uoff[NTask], 1));
+        pi_counts_in_bytes(ucnt, uoff, sizeof(pi_sphere), nb, db);
+        pi_calls++; MPI_Allgatherv(mine.data(), (int)(mine.size() * sizeof(pi_sphere)), MPI_BYTE, all.data(), nb.data(), db.data(), MPI_BYTE, MPI_COMM_WORLD);
+        int n_gated = 0;
+        std::vector<int> which;
+        for(size_t a = 0; a < S.size(); a++) {
+            if(done[a]) {continue;}
+            int gated = 0;
+            if(allow_iter && uoff[NTask] > 1) {
+                const uint64_t id = (uint64_t) P[S[a].i].ID;
+                for(long long m = 0; m < uoff[NTask] && !gated; m++) {
+                    if(all[m].id >= id) {continue;}
+                    Vec3<double> d; for(int k = 0; k < 3; k++) {d[k] = all[m].Pos[k] - P[S[a].i].Pos[k];}
+                    nearest_xyz(d);
+                    const double reach = S[a].R + all[m].R;
+                    if(d.norm_sq() < reach * reach) {gated = 1;}
+                }
+            }
+            if(gated) {n_gated++;} else {which.push_back((int) a);}
+        }
+        std::vector<PiHistOut> H;
+        pi_histograms(S, which, 2, off, H);
+        int n_open = pi_analyse_all(S, which, H, 0, allow_iter, max_r);
+        std::vector<int> list, fin; std::vector<PiSourceIn> in;
+        for(int a : which) {if(!S[a].open) {done[a] = 1; fin.push_back(a); list.push_back(S[a].i); in.push_back(pi_source_in(S[a]));}}
+        std::vector<PiLedgerOut> out(fin.size() + 1);
+        PiSpecBase::Aux aux = {nullptr, out.data(), stamp, 0};
+        pi_run<PiMarkSpec>(list, in, aux);
+        for(size_t f = 0; f < fin.size(); f++) {PiLedgerOut& l = L[fin[f]]; l.bill += out[f].bill; l.n_new += out[f].n_new; l.m_new += out[f].m_new; l.mr_new += out[f].mr_new;}
+        int incomplete_local = n_gated + n_open;
+        pi_calls++; MPI_Allreduce(&incomplete_local, &incomplete, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        iter++;
+    } while(incomplete > 0 && iter < max_iter);
+
+    /* drain the claims */
+    std::vector<int> list; std::vector<PiSourceIn> in;
+    for(pi_src& s : S) {list.push_back(s.i); in.push_back(pi_source_in(s));}
+    PiSpecBase::Aux aux = {nullptr, L.data(), stamp, 0};
+    pi_run<PiDrainSpec>(list, in, aux);
+
+    /* log row (HIIheating.txt), as below; the rounds column is 0, the passes column counts the ID-order passes */
+    double loc[5] = {0, 0, 0, 0, 0}, tot[5], ext[3] = {0, -MAX_REAL_NUMBER, 0}, ext_tot[3], led[2] = {MAX_REAL_NUMBER, 0}, led_tot[2];
+    for(size_t a = 0; a < S.size(); a++) {
+        loc[0] += S[a].Q; loc[1] += L[a].bill; loc[2] += L[a].n_new; loc[3] += L[a].m_new; loc[4] += L[a].mr_new;
+        for(int k = 0; k < PI_NPIX; k++) {ext[0] = DMAX(ext[0], S[a].front[k]); ext[1] = DMAX(ext[1], -S[a].front[k]);}
+        led[0] = DMIN(led[0], L[a].bill / S[a].Q); led[1] = DMAX(led[1], L[a].bill / S[a].Q);
+    }
+    led[0] = -led[0];
+    pi_calls++; MPI_Reduce(loc, tot, 5, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    ext[2] = MPI_Wtime() - t_start;
+    pi_calls++; MPI_Reduce(ext, ext_tot, 3, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    pi_calls++; MPI_Reduce(led, led_tot, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    if(ThisTask == 0) {
+        double to_kpc = All.cf_atime * UNIT_LENGTH_IN_KPC;
+        fprintf(FdHIIHeating, "%.16g %lld %g %g %g %g %.8g %d %d %.10g %.10g %lld %.4g %.6g %.6g\n", All.Time, n_tot, tot[0] / HYDROGEN_MASSFRAC, tot[2], tot[3] * UNIT_MASS_IN_SOLAR,
+                (tot[3] > 0) ? tot[4] / tot[3] * to_kpc : 0., (tot[0] > 0) ? tot[1] / tot[0] : 0., 0, iter, -ext_tot[1] * to_kpc, ext_tot[0] * to_kpc, pi_calls, ext_tot[2], -led_tot[0], led_tot[1]);
+        fflush(FdHIIHeating);
+    }
+    pi_calls = 0;
+}
+#endif
+
 /* solve for the sources active on this step. Collectives: the source count; per pass the runner call and one reduction;
    off the cap step the partner spheres; claims; per sharing round the runner calls and one reduction; stamp, drain; the
    table; the log row. A step without an active source returns here (pi_any_active, from the sync point). */
 void photoionization_per_direction(void)
 {
+#ifdef GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP
+    if(All.HIIRegion_fLum_Coupled <= 0 || All.Time <= 0) {return;}
+#else
     if(All.HIIRegion_fLum_Coupled <= 0 || All.Time <= 0 || pi_any_active == 0) {return;} /* quiet: no work, no collective */
+#endif
     const int b_pi = photoion_timebin();
     const integertime dti = (integertime)1 << b_pi;
     const double t_start = MPI_Wtime();
     double max_r = All.PhotoionMaxSearchRadius / (UNIT_LENGTH_IN_KPC * All.cf_atime);
 #ifdef BOX_PERIODIC /* cells are seen at their nearest image, none beyond half the box diagonal: a larger sphere only widens the bins of R/PI_NBIN */
     {double r_box = 0.5 * sqrt(boxSize_X * boxSize_X + boxSize_Y * boxSize_Y + boxSize_Z * boxSize_Z); if(!(max_r > 0) || max_r > r_box) {max_r = r_box;}}
+#endif
+#ifdef GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP
+    photoionization_every_step(max_r, t_start);
+    return;
 #endif
     std::vector<pi_src> S;
     for(int i : ActiveParticleList) {
