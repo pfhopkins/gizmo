@@ -8,8 +8,9 @@
    - larger candidates, one after the other, and the background set: unbound by all ranks together (hbt_unbind_dist): positions,
      masses and kernel radii broadcast (40 B per member, plus the tree every rank builds from them), velocities and thermal energies
      scattered in whole blocks; the outcome (potential and energy of the bound members) gathered on the owner.
-   Requires the group's particle index to be the list position (idx[i] = i) and no chains. MPI counts are int: a group above
-   2^31 / 9 members stops (MPI_Abort). */
+   Requires the group's particle index to be the list position (idx[i] = i) and no chains (stops otherwise). MPI counts are int:
+   a group above 2^31 / 9 members stops (MPI_Abort). The bitwise claim assumes IEEE arithmetic without reassociation: with
+   -ffast-math the separate sum loops may be vectorised differently from the one-task loop (equal at round-off only). */
 #include <mpi.h>
 #include <stdio.h>
 #include <limits.h>
@@ -55,6 +56,7 @@ template <typename Kernel>
 static inline void hbt_coll_set(MPI_Comm comm, int owner, const hbt_coll_params &cp, const Kernel &phi, const hbt_particles *q, const std::vector<long> *set, hbt_set_outcome *o)
 {
     const hbt_dist_comm c = hbt_coll_comm(comm); const bool me = (c.rank == owner);
+    if(me && q->chain) {printf("SUBFIND_HBT: chains are not supported by the collective unbinding\n"); fflush(stdout); MPI_Abort(comm, 1);}
     long long n = me ? (long long)set->size() : 0;
     MPI_Bcast(&n, 1, MPI_LONG_LONG, owner, comm); hbt_coll_check(n, comm);
     if(me) {*o = hbt_set_outcome();}

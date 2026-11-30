@@ -111,7 +111,7 @@ int main(int argc, char **argv)
     {
         long nbad = 0;
         for(long i = 0; i < n; i++) {if(a.sub[i] != b.sub[i] || (a.sub[i] >= 0 && (memcmp(&a.pot[i], &b.pot[i], 8) || memcmp(&a.energy[i], &b.energy[i], 8)))) {nbad++;}}
-        const bool same = a.order == b.order && a.len == b.len && a.prev_nr == b.prev_nr && a.from_pool == b.from_pool && a.ncand_lost == b.ncand_lost && a.nfail == b.nfail;
+        const bool same = a.order == b.order && a.len == b.len && a.first == b.first && a.prev_nr == b.prev_nr && a.from_pool == b.from_pool && a.ncand == b.ncand && a.ncand_short == b.ncand_short && a.ncand_lost == b.ncand_lost && a.nfail == b.nfail;
         printf("%s collective vs one task: subhaloes, member order, potentials, energies bitwise equal (members differing: %ld)\n", (same && nbad == 0) ? "PASS" : "FAIL", nbad);
         rc = (same && nbad == 0) ? 0 : 1;
     }
