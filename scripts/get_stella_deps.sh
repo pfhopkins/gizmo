@@ -37,8 +37,8 @@ if [ "$RUMI" = 1 ]; then # RUMI++ library: latest commit of RUMI_BRANCH, MSTAR m
     rstamp() { [ -f "$RUMI_LIB_DIR/rumi.stamp" ] || return 0; sed -n "s/^$1: //p" "$RUMI_LIB_DIR/rumi.stamp" | head -1; }
     HAVE="$(rstamp commit)"; HAVEM="$(rstamp mstar)"
     if [ "$RUMI_OK" = 1 ] && [ -z "$HAVE" ]; then echo "get_stella_deps: RUMI++ $RUMI_LIB_DIR: an install without rumi.stamp (yours, not managed here)"; exit 0; fi
-    HEAD_NOW="$(timeout 30 git ls-remote "$RUMI_REPO" "refs/heads/$RUMI_BRANCH" 2> /dev/null | cut -f1 || true)"
-    MHEAD="$(timeout 30 git ls-remote "$KETJU_REPO" "refs/heads/$KETJU_BRANCH" 2> /dev/null | cut -f1 || true)"
+    HEAD_NOW="$(timeout 30 git ls-remote "$RUMI_REPO" "refs/heads/$RUMI_BRANCH" 2> /dev/null | awk -v r="refs/heads/$RUMI_BRANCH" '$2 == r {print $1}' || true)"
+    MHEAD="$(timeout 30 git ls-remote "$KETJU_REPO" "refs/heads/$KETJU_BRANCH" 2> /dev/null | awk -v r="refs/heads/$KETJU_BRANCH" '$2 == r {print $1}' || true)"
     [ "${RUMI_MSTAR:-1}" = 1 ] || MHEAD=none
     if [ "$RUMI_OK" = 1 ]; then
         if [ -z "$HEAD_NOW" ] || [ -z "$MHEAD" ]; then S="the branches could not be asked for their newest commits"
@@ -76,7 +76,7 @@ if [ "$KETJU_OK" = 1 ] && [ -z "$HAVE" ]; then
     exit 0
 fi
 # newest commit of the branch (needs the network or a local KETJU_REPO; empty if it cannot be asked)
-HEAD_NOW="$(timeout 30 git ls-remote "$KETJU_REPO" "refs/heads/$KETJU_BRANCH" 2> /dev/null | cut -f1 || true)"
+HEAD_NOW="$(timeout 30 git ls-remote "$KETJU_REPO" "refs/heads/$KETJU_BRANCH" 2> /dev/null | awk -v r="refs/heads/$KETJU_BRANCH" '$2 == r {print $1}' || true)"
 if [ "$KETJU_OK" = 1 ] && [ "$UPDATE" = 0 ]; then
     if [ -z "$HEAD_NOW" ]; then S="$KETJU_BRANCH could not be asked for its newest commit"
     elif [ "$HEAD_NOW" = "$HAVE" ]; then S="this is the newest commit of $KETJU_BRANCH"
