@@ -1,11 +1,11 @@
-"""D63 (STL-396, STL-530): Type Ia normalisation 1.6e-3 per Msun formed, Gronow+21 M10_03 yields per Z.
+"""D63 (STL-396, STL-530): Type Ia realised 1.6e-3 per Msun formed (nominal IA_N_PER_MSUN 1.656e-3), Gronow+21 M10_03 yields per Z.
 
 Table-only emulation of the code's hazard (resolvedism_fb.cc Type Ia block, stellar_ia_fdead*), as the D8 test of fcdc8e115:
 a coeval Kroupa population (0.08..350 Msun); each WD from its progenitor's death on carries P = NORM / t * M * F_WD / f_dead(t)
 per unit time and explodes at most once. NORM, F_WD, N and the delay limits are read from galaxy_sf/resolvedism_fb_shared.h
 (the one place they live). Ia iron per Msun formed = Ia count x the table's Fe per event at that Z (type_ia_yields, linear in
 log Z as stellar_type_ia_yield), from the tables in the tree (STELLA_AUDIT_TABLES overrides).
-Bars (D63, fixed before the run), Zsun and 0.1 Zsun: Ia count per Msun formed within 1 % of IA_N_PER_MSUN; Ia Fe per Msun
+Bars (D63, fixed before the run), Zsun and 0.1 Zsun: Ia count per Msun formed within 1 % of IA_N_PER_MSUN_REALISED; Ia Fe per Msun
 formed printed against ~1.0e-3 (reported, the "~" is not a bar)."""
 
 import os
@@ -19,9 +19,9 @@ REPO = os.path.abspath(join(os.path.dirname(__file__), "..", ".."))
 TABLES = os.environ.get("STELLA_AUDIT_TABLES", join(REPO, "galaxy_sf", "stellar_tables"))
 TRAPZ = getattr(np, "trapezoid", None) or np.trapz
 HDR = open(join(REPO, "galaxy_sf", "resolvedism_fb_shared.h")).read()
-C = {k: float(re.search(r"#define %s\s+([0-9.eE+-]+)" % k, HDR).group(1)) for k in ("IA_T_MIN_GYR", "IA_T_MAX_GYR", "IA_N_PER_MSUN", "IA_F_WD")}
-N_IA, F_WD = C["IA_N_PER_MSUN"], C["IA_F_WD"]
-NORM = N_IA / (F_WD * np.log(C["IA_T_MAX_GYR"] / C["IA_T_MIN_GYR"]))
+C = {k: float(re.search(r"#define %s\s+([0-9.eE+-]+)" % k, HDR).group(1)) for k in ("IA_T_MIN_GYR", "IA_T_MAX_GYR", "IA_N_PER_MSUN", "IA_N_PER_MSUN_REALISED", "IA_F_WD")}
+N_NOM, N_IA, F_WD = C["IA_N_PER_MSUN"], C["IA_N_PER_MSUN_REALISED"], C["IA_F_WD"]
+NORM = N_NOM / (F_WD * np.log(C["IA_T_MAX_GYR"] / C["IA_T_MIN_GYR"]))
 TMIN, TMAX = C["IA_T_MIN_GYR"] * 1e9, C["IA_T_MAX_GYR"] * 1e9
 T = h5py.File(join(TABLES, "stellar_tables_unified.hdf5"), "r")
 lZ, lM = T["log_Z"][:], T["log_M_init"][:]
@@ -85,7 +85,7 @@ def fe_per_event(lz):
 
 def test_ia_normalisation():
     print(f"tables {TABLES}: type_ia_yields {YIA.shape}, {T['type_ia_yields'].attrs.get('source', '')}")
-    print(f"IA_N_PER_MSUN {N_IA:.3e}, IA_F_WD {F_WD}, NORM {NORM:.5e} per Msun (delays {TMIN:.3g}-{TMAX:.3g} yr)")
+    print(f"IA_N_PER_MSUN (nominal) {N_NOM:.4e}, target {N_IA:.3e}, IA_F_WD {F_WD}, NORM {NORM:.5e} per Msun (delays {TMIN:.3g}-{TMAX:.3g} yr)")
     ok = True
     for name, Z in (("Zsun", 0.014), ("0.1Zsun", 0.0014)):
         lz = np.log10(Z)
