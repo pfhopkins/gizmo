@@ -1063,7 +1063,10 @@ void resolvedism_inject_fb_energy(void)
     { /* test: iron of Ia composition delivered this step [Msun] */
         double fe_loc = FB_TestIaFe * UNIT_MASS_IN_SOLAR, fe_glob = 0;
         MPI_Allreduce(&fe_loc, &fe_glob, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        if(ThisTask == 0 && fe_glob > 0) {printf("IAFE t=%.17e Fe=%.17e Fe_table=%.17e\n", All.Time, fe_glob, stellar_type_ia_yield(ELEM_Fe)); fflush(stdout);}
+        double fet_loc = 0, fet_glob = 0; /* table Ia iron of this step's events, each at its star's birth Z */
+        for(int s = 0; s < NumPart; s++) {if(P[s].Type == 4 && STELLA_FB_EVENT(P[s]) == 4) {fet_loc += stellar_type_ia_yield(ELEM_Fe, log10(DMAX(P[s].BirthMetallicity, 1e-10)));}}
+        MPI_Allreduce(&fet_loc, &fet_glob, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        if(ThisTask == 0 && fe_glob > 0) {printf("IAFE t=%.17e Fe=%.17e Fe_table=%.17e\n", All.Time, fe_glob, fet_glob); fflush(stdout);}
         FB_TestIaFe = 0;
         extern double FB_TestIaNegCells, FB_TestIaMinX;
         double ng_loc[2] = {FB_TestIaNegCells, -FB_TestIaMinX}, ng_glob[2] = {0, 0}; /* count summed; lowest fraction as the maximum of its negative */
@@ -1237,15 +1240,16 @@ void resolvedism_inject_fb_energy(void)
             /* Use pre-walk snapshot — P[i].Mass has already been drained by thermal walk */
             double M_WD = (P[i].M_at_SN_trigger > 0) ? (double)P[i].M_at_SN_trigger
                                                      : P[i].Mass * UNIT_MASS_IN_SOLAR;
+            double logZ_ia = log10(DMAX(P[i].BirthMetallicity, 1e-10));   /* as get_star_info */
             n_events[4] += 1;
             M_injected[4] += M_WD;     /* actual injected mass (= WD mass) */
             M_removed[4] += M_WD;      /* particle mass removed */
             E_injected[4] += IA_ENERGY_ERG;
             double Z_ia = 0; /* the table's Ia metals: the deposit delivers the full M_Ch of Ia matter */
-            for(int kk = ELEM_C; kk < STBL_NELEM; kk++) Z_ia += stellar_type_ia_yield(kk);
+            for(int kk = ELEM_C; kk < STBL_NELEM; kk++) Z_ia += stellar_type_ia_yield(kk, logZ_ia);
             Z_injected[4] += P[i].FB_DepositedZ * UNIT_MASS_IN_SOLAR; /* metals the walk delivered */
-            {double yia[6] = {M_WD, Z_ia, stellar_type_ia_yield(ELEM_C), stellar_type_ia_yield(ELEM_O),
-                              stellar_type_ia_yield(ELEM_Si), stellar_type_ia_yield(ELEM_Fe)};
+            {double yia[6] = {M_WD, Z_ia, stellar_type_ia_yield(ELEM_C, logZ_ia), stellar_type_ia_yield(ELEM_O, logZ_ia),
+                              stellar_type_ia_yield(ELEM_Si, logZ_ia), stellar_type_ia_yield(ELEM_Fe, logZ_ia)};
              fb_death_row_push(i, 0, 7, FB_LOG_EXPLODED, IA_ENERGY_ERG, yia, resolvedism_star_age_yr(i), 0.0);}
             printf("RESOLVEDISM TYPE_IA: Task=%d ID=%llu M_WD=%.3f E=%.2e[erg]\n",
                 ThisTask, (unsigned long long)P[i].ID, M_WD, IA_ENERGY_ERG);
