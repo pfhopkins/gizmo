@@ -1402,6 +1402,10 @@ void read_file(char *fname, int readTask, int lastTask)
                             H5Eset_auto(old_func, old_client_data);
                             if(probe < 0)
                             {
+#ifdef GALSF_RESOLVEDISM_METALS_INDIVIDUAL
+                                if(blocknr == IO_ELEMENT_ABUNDANCE && (RestartFlag == 2 || RestartFlag == 3))
+                                    {printf("PartType%d/%s not in %s: the element slots would read as zeros (pure H, Z = 0) (STL-468)\n", type, buf, fname); endrun(8477);}
+#endif
                                 n_blocks_zerofilled++;
                                 if(RestartFlag >= 2)
                                     {printf("WARNING: PartType%d/%s not in %s: %lld values zero-filled\n", type, buf, fname, n_in_file); fflush(stdout);}
