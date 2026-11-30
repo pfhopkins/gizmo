@@ -24,6 +24,20 @@
 
 namespace {
 
+#ifdef KETJU_MSTAR_MPI
+/* whether MSTAR shares a region on this engine: the device engine too when the install says so
+   (MSTAR_MPI_DEVICE_SHARING); an older install shares host engines only (on the device every task would integrate the
+   whole region) */
+bool kj_mstar_shares_on(bool host_engine)
+{
+#ifdef MSTAR_MPI_DEVICE_SHARING
+    (void)host_engine; return true;
+#else
+    return host_engine;
+#endif
+}
+#endif
+
 struct KjMstarSide {           /* kept in ketju_system::internal_state */
     MPI_Comm comm;
     mstar::System *sys;        /* rank 0 of comm (shared regions: every task that integrates), reused across calls */
@@ -67,8 +81,8 @@ void kj_kokkos_initialize()
 #ifdef KETJU_MSTAR_MPI
     if(!mstar::mpi_enabled()) kj_fail("the MSTAR install at KETJU_PATH has no MPI sharing: rerun scripts/get_stella_deps.sh --update, or build with KETJU_MSTAR_SINGLE_TASK", 7813);
     const bool on_host = (strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) == 0);
-    if(wrank == 0 && on_host) printf("KETJU: regions of %d or more bodies are integrated by all their compute tasks (MSTAR MPI sharing)\n", KETJU_MSTAR_MPI_MIN_N);
-    if(wrank == 0 && !on_host) printf("KETJU: MSTAR MPI sharing works in CPU (host) builds only: each region stays on one task\n");
+    if(wrank == 0 && kj_mstar_shares_on(on_host)) printf("KETJU: regions of %d or more bodies are integrated by all their compute tasks (MSTAR MPI sharing)\n", KETJU_MSTAR_MPI_MIN_N);
+    if(wrank == 0 && !kj_mstar_shares_on(on_host)) printf("KETJU: the MSTAR install shares host engines only (rerun scripts/get_stella_deps.sh --update): each region stays on one task\n");
 #endif
 }
 
@@ -173,8 +187,8 @@ void kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
     std::vector<double> crad_in;
     if(rank == 0 && R->collision_radius) crad_in.assign(R->collision_radius, R->collision_radius + n0);
 #ifdef KETJU_MSTAR_MPI
-    /* host builds only: MSTAR shares on host memory; on a device every task would integrate the whole region */
-    if(size > 1 && n0 >= KETJU_MSTAR_MPI_MIN_N && mstar::mpi_enabled() && strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) == 0)
+    if(size > 1 && n0 >= KETJU_MSTAR_MPI_MIN_N && mstar::mpi_enabled()
+       && kj_mstar_shares_on(n0 < KETJU_KOKKOS_DEVICE_MIN_N || strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) == 0))
         {shared = true; kj_bcast_input(R, n0, side->comm, crad_in);}
 #endif
 #ifdef TEST_KETJU_MSTAR_TIMING
@@ -232,8 +246,9 @@ void kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
             tf = S.perf.t_force; tc = S.perf.t_comm; nt = S.perf.mpi_tasks;
 #endif
             /* stderr: tests parse stdout, and lines of several tasks interleave there */
-            fprintf(stderr, "KETJU MSTAR TIMING: n %d comm %d sharing %d steps %ld + %ld failed wall %.3f s force %.3f s messages %.3f s dE/E %.3e\n",
-                    n0, size, nt, S.perf.successful_steps, S.perf.failed_steps, MPI_Wtime() - tw0, tf, tc, S.perf.relative_energy_error);
+            const bool dev = !q.host_engine && strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) != 0;
+            fprintf(stderr, "KETJU MSTAR TIMING: n %d comm %d sharing %d steps %ld + %ld failed wall %.3f s force %.3f s messages %.3f s dE/E %.3e engine %s\n",
+                    n0, size, nt, S.perf.successful_steps, S.perf.failed_steps, MPI_Wtime() - tw0, tf, tc, S.perf.relative_energy_error, dev ? "device" : "host");
         }
 #endif
     } while(0);
