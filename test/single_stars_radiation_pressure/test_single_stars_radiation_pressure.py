@@ -7,9 +7,9 @@ lattice at n_H ~ 100 cm^-3 (dust optical depths 0.2-0.8 over the kernel column),
     times (1 + tau_IR), tau_IR = 5 DGR Sigma, over dt / c (2 %); every neighbour gets its share, so the momentum coupled equals it (5 %).
   test_count_6_8ev_twice: GALSF_FB_RADPRESSURE_COUNT_6_8EV_TWICE adds f_NUV L_6-8: the ratio of
     the two budgets equals the table ratio (1e-3, density estimate cancels to first order).
-  test_sources: stars of 40, 3 and 1.5 Msun push, a 0.4 Msun star does not (sources above IMFSampleStellarMassCut,
-    0.5 Msun, as stella_dev) and neither does a 40 Msun star particle without a single-star record: three sources every
-    step, offered momentum = the sum of the three estimators (2 %).
+  test_sources: stars of 40 and 3 Msun push, a 1.5 Msun star does not (sources from 2 Msun) and neither does
+    a 40 Msun star particle without a single-star record: two sources every step, offered momentum = the sum of the two
+    estimators (2 %).
   test_outward: the gas around the star gains radial momentum away from it, over half the momentum coupled.
   test_anisotropic_budget (build with the production weighting, GALSF_FB_MECHANICAL + GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS,
     which STELLA_DEFAULTS sets): cells on the -x side of the star 100 x lighter (u 100 x higher), so the neighbour weights are
@@ -130,15 +130,14 @@ def test_count_6_8ev_twice(tables):
 
 
 def test_sources(tables):
-    stars = ((40.0, (0.25, 0.25, 0.25), True), (3.0, (0.75, 0.25, 0.75), True), (1.5, (0.25, 0.75, 0.75), True), (0.4, (0.75, 0.25, 0.25), True),
-             (40.0, (0.75, 0.75, 0.25), False))
+    stars = ((40.0, (0.25, 0.25, 0.25), True), (3.0, (0.75, 0.25, 0.75), True), (1.5, (0.25, 0.75, 0.75), True), (40.0, (0.75, 0.75, 0.25), False))
     rows, tab, _, rho = run(build("default"), "sources", tables, stars=stars)
     offered, _, t = supply_per_time(rows)
     offered, t = offered[offered > 0], t[offered > 0]
-    assert len(offered) >= 5 and (rows[1:, 2] == 3).all(), rows[:, 2]  # three sources every step (no feedback step at t = 0)
+    assert len(offered) >= 5 and (rows[1:, 2] == 2).all(), rows[:, 2]  # two sources every step (no feedback step at t = 0)
     lZ = np.log10(0.0142)
-    age = {M: tab._i2(tab.t_pms, np.log10(M), lZ) + F_LIFE * tab._i2(tab.life, np.log10(M), lZ) for M in (40.0, 3.0, 1.5)}
-    want = np.array([sum(expected_per_time(tab, age[M] + ti * YR_PER_TIME_UNIT, rho, M=M) for M in (40.0, 3.0, 1.5)) for ti in t])
+    age = {M: tab._i2(tab.t_pms, np.log10(M), lZ) + F_LIFE * tab._i2(tab.life, np.log10(M), lZ) for M in (40.0, 3.0)}
+    want = np.array([sum(expected_per_time(tab, age[M] + ti * YR_PER_TIME_UNIT, rho, M=M) for M in (40.0, 3.0)) for ti in t])
     np.testing.assert_allclose(offered, want, rtol=2e-2)
 
 

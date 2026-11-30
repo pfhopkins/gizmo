@@ -125,11 +125,13 @@ void single_star_ion_photon_energy_update(void)
    over the kernel column at the star, f_b = 1 - exp(-sigma_b DGR N_H) with sigma = 2.0 (PE + 6-8), 1.3 (NUV), 0.5 (OPT)
    x 1e-21 cm^2, LW not counted (inside PE), capped at L_bol; plus the IR boost tau_IR = 5 DGR Sigma [cm^2/g] on the
    absorbed light. GALSF_FB_RADPRESSURE_COUNT_6_8EV_TWICE adds 6-8 eV to the NUV term.
-   Every shining star pushes: those at or below IMFSampleStellarMassCut have no band light */
+   Stars below SINGLE_STAR_RADPRESSURE_MIN_MASS push nothing */
+#define SINGLE_STAR_RADPRESSURE_MIN_MASS 2.0 /* [Msun] drawn mass */
 double single_star_radpressure_momentum_cgs(int i, double dt_cgs, double *tau_IR)
 {
     double L[SINGLE_STAR_NBANDS], L_bol;
     *tau_IR = 0;
+    if(P[i].StarIdx <= 0 || SingleStars.M_drawn[single_star_slot(P[i].StarIdx)] < SINGLE_STAR_RADPRESSURE_MIN_MASS) {return 0;}
     if(!single_star_band_luminosities_cgs(i, L, &L_bol)) {return 0;}
 #ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
 #ifndef SGCHEM_LIVE_DUST_MILKY_WAY
