@@ -171,7 +171,7 @@ def test_snapshot_restart(reference):
         assert f["Header"].attrs["PreviousCatalogueNumber"] == 3 and f["Header"].attrs["MembersWithPreviousSubhalo"] > 0
         assert f["Header"].attrs["Nsubhalos_Total"] == r["Header"].attrs["Nsubhalos_Total"] and np.array_equal(f["Subhalo/SubhaloNrPrev"][...], r["Subhalo/SubhaloNrPrev"][...])
     # a snapshot restart is another trajectory (job 245812: positions up to 0.2, velocities 15% apart at t = 0.4), so the lengths
-    # against run a are reported only; the finder must reproduce its own catalogue from the restarted run's output (STL-519)
+    # against run a are reported only; the finder must reproduce its own catalogue from the restarted run's output (STL-525)
     n4 = int(os.path.basename(new[0]).split("_")[-1].split(".")[0]); pp = "out_dpp"; os.makedirs(f"{TEST_DIR}/{pp}/groups_003")
     shutil.copy(f"{TEST_DIR}/{out}/snapshot_{n4:03d}.hdf5", f"{TEST_DIR}/{pp}/")
     for f_ in (_cat(out, 3), _sc(out, 3)):
