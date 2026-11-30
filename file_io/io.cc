@@ -241,6 +241,9 @@ void savepositions(int num)
         CPU_Step[CPU_FOF] += measure_time();
     }
 #endif
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
+    if(RestartFlag != 4) {stella_birth_records_write(num);} /* stars formed since the previous output -> birth_records_NNN.hdf5 */
+#endif
 
 #if defined(OUTPUT_POWERSPEC) && defined(PMGRID) && defined(BOX_PERIODIC)
     if(RestartFlag != 4)
@@ -691,14 +694,6 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_HSMS:		/* kernel length for star particles */
-#ifdef SUBFIND
-            for(n = 0; n < pc; pindex++)
-                if(P[pindex].Type == type)
-                {
-                    *fp++ = (MyOutputFloat) P[pindex].DM_KernelRadius;
-                    n++;
-                }
-#endif
             break;
 
         case IO_Z:			/* gas and star metallicity */
@@ -1232,13 +1227,25 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {fp[k] = (MyOutputFloat) P[pindex].BirthMetalMassFrom[k];}
+                    fp += N_METAL_ORIGIN_SLOTS;
+                    n++;
+                }
+            break;
+#endif
+
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
-                    for(k=0;k<4;k++) {fp[k] = (MyOutputFloat) CellP[pindex].MetalMassFrom[k];}
-                    fp += 4;
+                    for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {fp[k] = (MyOutputFloat) CellP[pindex].MetalMassFrom[k];}
+                    fp += N_METAL_ORIGIN_SLOTS;
                     n++;
                 }
 #endif
@@ -1274,6 +1281,17 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                 if(P[pindex].Type == type)
                 {
                     *fp++ = (MyOutputFloat) P[pindex].PopIIIStar;
+                    n++;
+                }
+#endif
+            break;
+
+        case IO_KETJU_CHAINID:   /* chain of a star (0: none): the star-cluster finder needs it in a snapshot run */
+#ifdef KETJU_REGULARIZATION
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    *ip++ = (MyIDType) P[pindex].KetjuChainID;
                     n++;
                 }
 #endif
@@ -2446,6 +2464,7 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_ID:
         case IO_CHILD_ID:
         case IO_GENERATION_ID:
+        case IO_KETJU_CHAINID:
             bytes_per_blockelement = sizeof(MyIDType);
             break;
 
@@ -2609,12 +2628,15 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
 #endif
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+#endif
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
             if(mode)
-                bytes_per_blockelement = 4 * sizeof(MyInputFloat);
+                bytes_per_blockelement = N_METAL_ORIGIN_SLOTS * sizeof(MyInputFloat);
             else
-                bytes_per_blockelement = 4 * sizeof(MyOutputFloat);
+                bytes_per_blockelement = N_METAL_ORIGIN_SLOTS * sizeof(MyOutputFloat);
 #endif
             break;
 
@@ -2896,6 +2918,7 @@ int get_datatype_in_block(enum iofields blocknr)
         case IO_ID:
         case IO_CHILD_ID:
         case IO_GENERATION_ID:
+        case IO_KETJU_CHAINID:
             typekey = 2;		/* native long long */
             break;
 
@@ -3071,8 +3094,11 @@ int get_values_per_blockelement(enum iofields blocknr)
             values = 1;
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+#endif
         case IO_RESOLVEDISM_METAL_ORIGIN:
-            values = 4;
+            values = N_METAL_ORIGIN_SLOTS;
             break;
 
         case IO_KETJU_FINAL_VEL:
@@ -3082,6 +3108,7 @@ int get_values_per_blockelement(enum iofields blocknr)
 
         case IO_POPIII_STAR:
         case IO_KETJU_REMNANT_TYPE:
+        case IO_KETJU_CHAINID:
             values = 1;
             break;
 
@@ -3457,6 +3484,13 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             return nstars;
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+            for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
+            return nstars;
+            break;
+#endif
+
         case IO_RESOLVEDISM_METAL_ORIGIN:
             for(i = 0; i < 6; i++) {if(i != 0) {typelist[i] = 0;}}
             return ngas;
@@ -3474,6 +3508,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
 
         case IO_POPIII_STAR:
         case IO_KETJU_REMNANT_TYPE:
+        case IO_KETJU_CHAINID:
             /* Star particles (Type 4) only — that's where the tag lives */
             for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
             return header.npart[4];
@@ -3634,9 +3669,6 @@ int blockpresent(enum iofields blocknr)
             break;
 
         case IO_HSMS:
-#if defined(SUBFIND)
-            return 1;
-#endif
             break;
 
         case IO_SFR:
@@ -3879,6 +3911,14 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+            return 1;
+#endif
+            break;
+#endif
+
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
             return 1;
@@ -3899,6 +3939,12 @@ int blockpresent(enum iofields blocknr)
 
         case IO_KETJU_REMNANT_TYPE:
 #ifdef KETJU_PN_REMNANT_TAG
+            return 1;
+#endif
+            break;
+
+        case IO_KETJU_CHAINID:
+#ifdef KETJU_REGULARIZATION
             return 1;
 #endif
             break;
@@ -4609,6 +4655,11 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_RESOLVEDISM_LYMAN_Q:
             strncpy(label, "LYQN", 4);
             break;
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+            strncpy(label, "SBOR", 4);
+            break;
+#endif
         case IO_RESOLVEDISM_METAL_ORIGIN:
             strncpy(label, "MTOR", 4);
             break;
@@ -4620,6 +4671,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
             break;
         case IO_KETJU_REMNANT_TYPE:
             strncpy(label, "KRMT", 4);
+            break;
+        case IO_KETJU_CHAINID:
+            strncpy(label, "KCID", 4);
             break;
         case IO_POPIII_STAR:
             strncpy(label, "P3ST", 4);
@@ -5151,6 +5205,11 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_RESOLVEDISM_LYMAN_Q:
             strcpy(buf, "Lyman_PhotonRate");
             break;
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+            strcpy(buf, "BirthMetalOrigin");
+            break;
+#endif
         case IO_RESOLVEDISM_METAL_ORIGIN:
             strcpy(buf, "MetalOrigin");
             break;
@@ -5162,6 +5221,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             break;
         case IO_KETJU_REMNANT_TYPE:
             strcpy(buf, "KetjuRemnantType");
+            break;
+        case IO_KETJU_CHAINID:
+            strcpy(buf, "KetjuChainID");
             break;
         case IO_POPIII_STAR:
             strcpy(buf, "PopIIIStar");
@@ -6009,10 +6071,6 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
     hdf5_dataspace=H5Screate(H5S_SCALAR); hdf5_attribute=H5Acreate(handle,"Effective_Kernel_NeighborNumber",H5T_NATIVE_DOUBLE,hdf5_dataspace,H5P_DEFAULT);
     H5Awrite(hdf5_attribute,H5T_NATIVE_DOUBLE,&All.DesNumNgb); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
 
-#ifdef SUBFIND
-    hdf5_dataspace=H5Screate(H5S_SCALAR); hdf5_attribute=H5Acreate(handle,"Subfind_FOFLink_NeighborNumber",H5T_NATIVE_INT,hdf5_dataspace,H5P_DEFAULT);
-    H5Awrite(hdf5_attribute,H5T_NATIVE_INT,&All.DesLinkNgb); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
-#endif
 
 #if defined(COSMIC_RAY_FLUID) && (CRFLUID_DIFFUSION_MODEL == 0)
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "CosmicRayDiffusionCoeff_at_GV_CodeUnits", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
@@ -6507,30 +6565,3 @@ void mpi_printf(const char *fmt, ...)
     }
 }
 
-#if defined(IO_SUBFIND_READFOF_FROMIC)
-int io_compare_P_ID(const void *a, const void *b)
-{
-    if(((struct particle_data *) a)->ID < (((struct particle_data *) b)->ID)) {return -1;}
-    if(((struct particle_data *) a)->ID > (((struct particle_data *) b)->ID)) {return +1;}
-    return 0;
-}
-
-int io_compare_P_GrNr_SubNr(const void *a, const void *b)
-{
-    if(((struct particle_data *) a)->GrNr < (((struct particle_data *) b)->GrNr)) {return -1;}
-    if(((struct particle_data *) a)->GrNr > (((struct particle_data *) b)->GrNr)) {return +1;}
-    if(((struct particle_data *) a)->SubNr < (((struct particle_data *) b)->SubNr)) {return -1;}
-    if(((struct particle_data *) a)->SubNr > (((struct particle_data *) b)->SubNr)) {return +1;}
-    return 0;
-}
-
-int io_compare_P_GrNr_ID(const void *a, const void *b)
-{
-    if(((struct particle_data *) a)->GrNr < (((struct particle_data *) b)->GrNr)) {return -1;}
-    if(((struct particle_data *) a)->GrNr > (((struct particle_data *) b)->GrNr)) {return +1;}
-    if(((struct particle_data *) a)->ID < (((struct particle_data *) b)->ID)) {return -1;}
-    if(((struct particle_data *) a)->ID > (((struct particle_data *) b)->ID)) {return +1;}
-    return 0;
-}
-
-#endif

@@ -190,18 +190,42 @@
 #FOF_SECONDARY_LINK_TYPES=1+16+32   # bitflag: sum of 2^type for the seconary types which can be linked to nearest primaries (will be 'seen' when calculating group properties)
 #FOF_SECONDARY_LINK_TARGET_TYPES=4  # bitflag: extra types searched as nearest target of a secondary; a secondary whose nearest target is not a primary type stays ungrouped (zooms: gas next to low-res DM)
 #FOF_UNIQUE_KEY_CHECK               # at each FoF call abort unless the particle key (ID, child number) is unique (needed by catalogues and SUBFIND-HBT tracking)
+#SUBFIND_HBT                        # history-based subhalo finder (GADGET-4's SUBFIND-HBT; structure/hbt/): subhaloes of each FOF group from the previous catalogue's subhaloes, written with the groups to groups_NNN/fof_subhalo_tab_NNN.hdf5 (GADGET-4 dataset names, member keys in subhalo and binding-energy order). Needs FOF and DesLinkNgb (<= FOF_GROUP_MIN_LEN); implies FOF_WRITE_KEYED_CATALOGUE and FOF_UNIQUE_KEY_CHECK; not with SUBFIND. Groups are processed whole on one task each; task 0 gathers the group members (about 0.3 kB each) and writes the file; particle data are not touched
+#SUBFIND_HBT_LARGE_GROUP_FACTOR=0.9 # a group with more members than this times (all particles / tasks) counts as large (reported; same unbinding routine)
+#SUBFIND_HBT_RANK_TYPES=62         # bitflag of the types whose members carry SubhaloRank (binding-energy rank, used for merger trees); default all but gas
+#SUBFIND_HBT_TREE_THETA=0.5         # opening angle of the unbinding potential tree
+#SUBFIND_HBT_FIXED_SOFTENING        # unbinding with the fixed softening of each type instead of the run's own kernel radii (adaptive gas)
+#SUBFIND_HBT_NO_THERMAL_ENERGY      # do not add the gas thermal energy to the binding energy
+#SUBFIND_HBT_BACKGROUND_BY_LENGTH   # background subhalo = candidate with the most members in the group (default: largest summed previous length, as GADGET-4)
+#SUBFIND_HBT_NO_TREE_FALLBACK       # merger-tree links only through the 16 most-bound members of the rank types (default: a subhalo none of whose tracked members is found again is linked through all its shared members, flagged)
+#SUBFIND_HBT_NO_LINEAGE             # match previous members by exact (ID, child) key only (default: a split child or spawned star inherits from its nearest ancestor in the previous groups)
+#                                   # parameter TimeBetOnTheFlySubfind (optional, default 0: off): catalogue-only calls of the finders between snapshots, written to groups_1000, groups_1001, ...; OutputDir/hbt_catalogues.txt lists all catalogues
+#SUBCLUSTER                         # star clusters of every FOF group, each with its host subhalo (structure/subcluster/): stars-only FOF, bound multiples first, unbinding with the gas as external potential; own catalogue groups_NNN/subcluster_tab_NNN.hdf5 with host references; clusters of the previous catalogue are tracked through their member keys. Needs SUBFIND_HBT. Runs on task 0
+#SUBCLUSTER_LINK_LENGTH_PC=1.0      # physical linking length [pc]
+#SUBCLUSTER_MIN_STARS=10            # smallest cluster (linked and bound stars)
+#SUBCLUSTER_MIN_HOST_STARS=10       # FOF groups (with SUBCLUSTER_SEARCH_PER_HOST: hosts) with fewer stars are not searched (default: SUBCLUSTER_MIN_STARS)
+#SUBCLUSTER_MIN_HOST_STELLAR_MASS=0 # FOF groups (with SUBCLUSTER_SEARCH_PER_HOST: hosts) with less stellar mass [code units] are not searched (default 0: off)
+#SUBCLUSTER_GAS_ATTACH_PC=1.0       # gas within this distance [pc] of a candidate's stars adds to its potential (default: the linking length)
+#SUBCLUSTER_NO_GAS_IN_BINDING_ENERGY # stars only in the potential
+#SUBCLUSTER_NO_MULTIPLES            # do not look for bound multiples before the unbinding
+#SUBCLUSTER_MULTIPLE_ISOLATION=3.0  # a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis)
+#SUBCLUSTER_SEARCH_PER_HOST         # search every subhalo and every group's unbound stars by themselves (default: all stars of a FOF group at once; host = subhalo with most of the cluster's member mass)
+#SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS # with KETJU_REGULARIZATION: all star pairs softened in the cluster's binding energy (default: the run's force law, two stars of one chain unsoftened)
+#SUBCLUSTER_NO_TRACKING             # do not try previous clusters again from their surviving stars
+#SUBCLUSTER_CORE_MAX_STARS=20000    # core radius and central density (Casertano-Hut) by a direct sum over pairs: only for clusters up to this many stars
+#SUBCLUSTER_CFE_WINDOW_MYR=10.0     # stars younger than this [Myr] count as recently formed in the cluster formation efficiency of the /Hosts table
+#SUBCLUSTER_JACOBI_FACTOR=3.0       # Jacobi radius R (M_cl / (factor M_host(<R)))^(1/3), reported only
+#SUBCLOUD                           # molecular clouds among the gas of every FOF group (structure/subcloud/; needs SUBFIND_HBT): linked sets of dense molecular cells, boundness recorded only; own catalogue groups_NNN/subcloud_tab_NNN.hdf5 with host
+                                    # subhalo, stars and star clusters inside, and descendant/progenitor links between outputs (subcloud_desc / subcloud_prog) by shared gas mass through the (ID, child) lineage. All choices are optional
+                                    # parameter-file entries (defaults): SubcloudMinDensityNH (100 cm^-3), SubcloudMinH2Fraction (0.5), SubcloudMaxTemperature (0 = off), SubcloudLinkMode (1: kernel-radius linking; 0: fixed length),
+                                    # SubcloudLinkFactor (1.0), SubcloudLinkMaxPc (10), SubcloudLinkLengthPc (1), SubcloudMinCells (32), SubcloudMinMassMsun (100), SubcloudSearchWholeGroup (0: per subhalo and per group's unbound gas; 1: whole group),
+                                    # SubcloudMinSharedFraction (0.1), SubcloudLineage (1), SubcloudClusterMinFraction (0.5)
+#FOF_WRITE_KEYED_CATALOGUE          # also write groups_NNN/fof_subhalo_tab_NNN.hdf5: GADGET-4 dataset names, member keys (ID, child number) per type in group order (GroupOffsetType points into them)
 #FOF_DENSITY_SPLIT_TYPES=1+2+16+32  # bitflag: sum of 2^type for which the densities should be calculated seperately (i.e. if 1+2+16+32, fof densities are separately calculated for types 0,1,4,5, and shared for types 2,3)
 #FOF_GROUP_MIN_SIZE=32              # minimum number of identified members required to qualify as a 'group': default is 32
 ## ----------------------------------------------------------------------------------------------------
-# -------------------------------------  Subhalo on-the-fly finder options (uses "subfind" source code).
+# -------------------------------------  Subhalo finder: SUBFIND_HBT (above, with FOF). The GADGET-3-era SUBFIND and its SUBFIND_* options were removed.
 ## ----------------------------------------------------------------------------------------------------
-#SUBFIND                            # top-level switch to enable substructure-finding with the SubFind algorithm
-#SUBFIND_ADDIO_NUMOVERDEN=1         # for M200,R200-type properties, compute values within in this number of different overdensities (default=1=)
-#SUBFIND_ADDIO_VELDISP              # add the mass-weighted 1D velocity dispersions to properties computed in parent group[s], within the chosen overdensities
-#SUBFIND_ADDIO_BARYONS              # add gas mass, mass-weighted temperature, and x-ray luminosity (assuming ionized primoridal gas), and stellar masses, to properties computed in parent group[s], within the chosen overdensities
-## ----------------------------------------------------------------------------------------------------
-#SUBFIND_REMOVE_GAS_STRUCTURES      # delete (do not save) any structures which are entirely gas (or have fewer than target number of elements which are non-gas, with the rest in gas)
-#SUBFIND_SAVE_PARTICLEDATA          # save all particle positions,velocity,type,mass in subhalo file (in addition to IDs: this is highly redundant with snapshots, so makes subhalo info more like a snapshot)
 ####################################################################################################
 
 
@@ -261,6 +285,9 @@
 #GALSF_RESOLVEDISM_STOCHASTIC_IMF # quick-and-dirty: assign single massive-star mass per particle (Salpeter draw)
 #GALSF_RESOLVEDISM_SAMPLE_IMF   # full Kroupa IMF sampling into N_STELLAR_MASS slots (mutually exclusive with STOCHASTIC_IMF)
 #N_STELLAR_MASS=300             # number of individual stellar mass slots per star particle (default=300)
+#STELLA_WRITE_STAR_BIRTH_RECORDS # one record per sampled star at formation (keys, parent key, masses, position, velocity, parent-cell density, T, H2/H+ fractions, pressure, abundances, origin labels) -> <OutputDir>/birth_records_NNN.hdf5 at each output; pending records travel in the restart files; needs HDF5; off by default (galaxy_sf/stella_birth_records.cc; flow tables: scripts/baryon_flow_tables.py)
+#STELLA_ORIGIN_LABELS_THROUGH_STARS # origin labels go through the stars: a star inherits the mass-weighted labels of its donor cells (snapshot block BirthMetalOrigin) and returns them with its ejecta; gas labels gain slots 4-7 (fresh yields by the channel that made them) and 8.. (mass fraction that has been inside a star at least 1, 2, ... times); slots 8.. diffuse by their own bounded passive-scalar flux (TURB_DIFF_METALS); labels written as MetalOrigin with 8+STELLA_RECYCLING_GENERATIONS columns; off by default (galaxy_sf/baryon_cycle.h)
+#STELLA_RECYCLING_GENERATIONS=3 # with STELLA_ORIGIN_LABELS_THROUGH_STARS: number of recycling-counter slots (default 3)
 #GALSF_RESOLVEDISM_G0_VARIABLE  # per-star UV luminosity tracked in tree walk for spatially-varying G0
 #GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF # instant SF above nHcutoffSF density (prob=1) [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #GALSF_RESOLVEDISM_INSTANT_SN  # all SNe fire instantly before TimeInstantSN
@@ -600,7 +627,6 @@
 #OUTPUT_TWOPOINT_ENABLED        # allows user to calculate mass 2-point function by enabling and setting restartflag=5
 #IO_COMPRESS_HDF5     		    # write HDF5 in compressed form (will slow down snapshot I/O and may cause issues on old machines, but reduce snapshots 2x)
 #IO_SUPPRESS_TIMEBIN_STDOUT=10  # only prints timebin-list to log file if highest active timebin index is within N (value set) of the highest timebin (dt_bin=2^(-N)*dt_bin,max)
-#IO_SUBFIND_READFOF_FROMIC      # try read already existing FOF files associated with a run instead of recomputing them: not de-bugged
 #OUTPUT_TURB_DIFF_DYNAMIC_ERROR # save error terms from localized dynamic Smagorinsky model to snapshots
 #IO_MOLECFRAC_NOT_IN_ICFILE     # special flag needed if using certain molecular modules with restart flag=2 where molecular data was not in that snapshot, to tell code not to read it
 #IO_REDUNDANT_BACKUP_RESTARTFILE_FREQUENCY=3  # keep an extra set of backup files that are IO_REDUNDANT_BACKUP_RESTARTFILE_FREQUENCY number of restarts old (allows for soft restarts from an older position)

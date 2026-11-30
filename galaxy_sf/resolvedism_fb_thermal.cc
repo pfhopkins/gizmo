@@ -42,6 +42,9 @@ struct INPUT_STRUCT_NAME
     MyDouble FB_Area_weighted_sum_in;
     MyDouble MetalMass;
     int fb_channel; /* 0=SN, 3=Ia */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+    MyFloat StarOrigin[N_METAL_ORIGIN_SLOTS], StarBirthZ; /* the star's inherited origin labels and birth Z */
+#endif
 #ifdef GALSF_RESOLVEDISM_TYPE_IA
     MyDouble IaConvertMass; /* Ia: gas mass turned into Ia composition in place (M_Ch - M_WD), spread with the ejecta weight */
 #endif
@@ -83,6 +86,9 @@ void particle2in_resolvedismFB_thermal(struct INPUT_STRUCT_NAME *in, int i, int 
     {int hp_; for(hp_=0;hp_<12;hp_++) {in->HpxCount[hp_] = P[i].FB_HpxCount[hp_];}}
 #endif
     in->fb_channel = DMAX(STELLA_FB_EVENT(P[i]) - 1, 0);
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+    for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {in->StarOrigin[k] = P[i].BirthMetalMassFrom[k];} in->StarBirthZ = P[i].BirthMetallicity;
+#endif
 #ifdef GALSF_RESOLVEDISM_METALS_INDIVIDUAL
     for(k=0; k<NUM_RESOLVEDISM_ELEMENTS; k++) in->ElemYields[k] = 0;
 #endif
@@ -533,6 +539,9 @@ int resolvedismFB_thermal_evaluate(int target, int mode, int *exportflag, int *e
                             #pragma omp atomic
                             CumulOriginToGas[c] -= F_neg * Mnew_j;
                         }
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+                        stella_origin_deposit_slots(j, Mass_j, dM, c_ia, local.Mej, yield_metals, ch, local.StarOrigin, local.StarBirthZ);
+#endif
                     }
 #endif
 #ifdef STELLA_FIRE_YIELD_SLOTS

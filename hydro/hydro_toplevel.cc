@@ -234,7 +234,7 @@ struct INPUT_STRUCT_NAME
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     int TD_NumPairs;
 #ifdef GALSF_RESOLVEDISM_FB
-    MyFloat MetalMassFrom[4];
+    MyFloat MetalMassFrom[N_METAL_ORIGIN_SLOTS];
 #endif
 #endif
     
@@ -363,7 +363,7 @@ struct OUTPUT_STRUCT_NAME
     int TD_NumEvals;
 #endif
 #if defined(METALS_EXACT_PAIRWISE_EXCHANGE) && defined(GALSF_RESOLVEDISM_FB)
-    MyFloat DMetalFrom[4];
+    MyFloat DMetalFrom[N_METAL_ORIGIN_SLOTS];
 #endif
 
 #ifdef CHIMES_TURB_DIFF_IONS
@@ -534,7 +534,7 @@ static inline void particle2in_hydra(struct INPUT_STRUCT_NAME *in, int i, int lo
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     in->TD_NumPairs = CellP[i].TD_NumPairs;
 #ifdef GALSF_RESOLVEDISM_FB
-    for(k=0;k<4;k++) {in->MetalMassFrom[k] = CellP[i].MetalMassFrom[k];}
+    for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {in->MetalMassFrom[k] = CellP[i].MetalMassFrom[k];}
 #endif
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
@@ -692,7 +692,7 @@ static inline void out2particle_hydra(struct OUTPUT_STRUCT_NAME *out, int i, int
             #pragma omp atomic
             CellP[i].Dyield[k] += out->Dyield[k];}}
 #ifdef GALSF_RESOLVEDISM_FB
-        for(k=0;k<4;k++) {if(out->DMetalFrom[k] != 0) {any_ = 1;
+        for(k=0;k<N_METAL_ORIGIN_SLOTS;k++) {if(out->DMetalFrom[k] != 0) {any_ = 1;
             #pragma omp atomic
             CellP[i].DMetalFrom[k] += out->DMetalFrom[k];}}
 #endif
@@ -829,7 +829,7 @@ static void td_apply_and_clear(void)
                 {P[i].Metallicity[k] = x;}
             }
 #ifdef GALSF_RESOLVEDISM_FB
-            for(int k = 0; k < 4; k++) { /* the labels' share of the total-Z exchange; a debit below zero (excluded by the pair bound) is floored, counted apart from the metal slots and booked */
+            for(int k = 0; k < N_METAL_ORIGIN_SLOTS; k++) { /* the labels' share of the total-Z exchange; a debit below zero (excluded by the pair bound) is floored, counted apart from the metal slots and booked */
                 if(CellP[i].DMetalFrom[k] == 0) {continue;}
                 double x = CellP[i].MetalMassFrom[k] + CellP[i].DMetalFrom[k] / P[i].Mass;
                 if(x < 0 && CellP[i].DMetalFrom[k] < 0) {
@@ -837,6 +837,12 @@ static void td_apply_and_clear(void)
                     #pragma omp atomic
                     CumulOriginToGas[k] -= x * P[i].Mass;
                     x = 0;}
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+                if(k >= 8 && x > 1 && CellP[i].DMetalFrom[k] > 0) { /* recycled fraction above 1 (excluded by the pair bound but for round-off): to 1, booked; more than 1e-12 is counted by the ledger */
+                    #pragma omp atomic
+                    CumulOriginToGas[k] -= (x - 1) * P[i].Mass;
+                    x = 1;}
+#endif
                 CellP[i].MetalMassFrom[k] = x;
             }
 #endif
@@ -852,7 +858,7 @@ static void td_apply_and_clear(void)
         }
         for(int k = 0; k < NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION; k++) {CellP[i].Dyield[k] = 0;}
 #ifdef GALSF_RESOLVEDISM_FB
-        for(int k = 0; k < 4; k++) {CellP[i].DMetalFrom[k] = 0;}
+        for(int k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {CellP[i].DMetalFrom[k] = 0;}
 #endif
         CellP[i].TD_NumPairs = 0; CellP[i].TD_Touched = 0;
 #ifdef TEST_PRINT_DIFFUSION_H_CLOSURE

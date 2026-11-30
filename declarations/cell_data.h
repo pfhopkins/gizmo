@@ -8,6 +8,9 @@ extern struct gas_cell_data
 {
     /* the PRIMITIVE and CONSERVED hydro variables used in STATE reconstruction */
     MyDouble Mass;                  /*!< gas cell mass — authoritative for gas (Type==0); synced to P[i].Mass at tree builds and type conversions */
+#ifdef SUBCLOUD
+    MyFloat SubcloudSnapDensity, SubcloudSnapKernelRadius; /*!< snapshot run (RestartFlag 3): density and kernel radius as read from the snapshot */
+#endif
     MyDouble Density;               /*!< current baryonic mass density of particle */
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     MyDouble MassTrue;              /*!< true particle mass ('mass' now is -predicted- mass */
@@ -233,7 +236,7 @@ extern struct gas_cell_data
     int TD_NumPairs; /*!< exchange evaluations that can touch this cell in this hydro pass, counted in the gradient pass */
     int TD_Touched; /*!< Dyield or TD_NumPairs written in this hydro pass */
 #ifdef GALSF_RESOLVEDISM_FB
-    MyFloat DMetalFrom[4]; /*!< pair exchange of the metal-origin labels booked in this hydro pass (they move with the total-Z exchange) */
+    MyFloat DMetalFrom[N_METAL_ORIGIN_SLOTS]; /*!< pair exchange of the metal-origin labels booked in this hydro pass (with the total-Z exchange; recycled fractions 8.. by their own flux) */
 #endif
 #ifdef TEST_PRINT_DIFFUSION_H_CLOSURE
     int TD_NumEvals; /*!< test: exchange evaluations booked to this cell in this hydro pass */
@@ -397,7 +400,7 @@ extern struct gas_cell_data
     MyFloat CR_ionization_rate;
 #endif
 #ifdef GALSF_RESOLVEDISM_FB
-    MyFloat MetalMassFrom[4];             /*!< metal mass ejected by channel ([0]=SN, [1]=AGB, [2]=Wind, [3]=Ia) per unit cell mass, like Z: all metals of the ejecta, the star's birth metals included; sum <= Metallicity[0] */
+    MyFloat MetalMassFrom[N_METAL_ORIGIN_SLOTS];             /*!< metal mass ejected by channel ([0]=SN, [1]=AGB, [2]=Wind, [3]=Ia) per unit cell mass, like Z: all metals of the ejecta, the star's birth metals included; sum <= Metallicity[0] */
 #endif
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
     short int IMFSpawnBlock;              /*!< flag: 1 = recently spawned a star, skip SF until density is recomputed */

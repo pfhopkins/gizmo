@@ -235,11 +235,17 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
         case IO_CHILD_ID:		// particle child ID //
-            if(RestartFlag == 2 || RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}} /* RestartFlag 3: group catalogues key on (ID, child) */
+            if(RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}} /* RestartFlag 3: group catalogues key on (ID, child); 4: the converted snapshot keeps the keys (STL-451) */
             break;
 
         case IO_GENERATION_ID:		// particle generation ID //
-            if(RestartFlag == 2 || RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
+            if(RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
+            break;
+
+        case IO_KETJU_CHAINID:		// chain of a star: read for a snapshot run of the finders only (a run sets its chains itself) //
+#ifdef KETJU_REGULARIZATION
+            if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].KetjuChainID = *ip++;}}
+#endif
             break;
 
         case IO_MASS:		/* particle mass */
@@ -765,9 +771,17 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        case IO_STELLA_STAR_BIRTH_METAL_ORIGIN:
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+            for(n = 0; n < pc; n++) {for(k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {P[offset + n].BirthMetalMassFrom[k] = *fp++;}}
+#endif
+            break;
+#endif
+
         case IO_RESOLVEDISM_METAL_ORIGIN:
 #ifdef GALSF_RESOLVEDISM_FB
-            for(n = 0; n < pc; n++) {for(k = 0; k < 4; k++) {CellP[offset + n].MetalMassFrom[k] = *fp++;}}
+            for(n = 0; n < pc; n++) {for(k = 0; k < N_METAL_ORIGIN_SLOTS; k++) {CellP[offset + n].MetalMassFrom[k] = *fp++;}}
 #endif
             break;
 
@@ -1243,6 +1257,7 @@ void read_file(char *fname, int readTask, int lastTask)
 
 
             if(RestartFlag == 0 && (blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID)) {continue;}
+            if(RestartFlag != 3 && blocknr == IO_KETJU_CHAINID) {continue;}
 #if defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS)
             if(blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID) {continue;}
 #endif
@@ -1256,9 +1271,6 @@ void read_file(char *fname, int readTask, int lastTask)
             if(RestartFlag == 0 && blocknr == IO_BFLD) {continue;}
 #endif
 
-#ifdef SUBFIND
-            if(RestartFlag == 2 && blocknr == IO_HSMS) {continue;}
-#endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
 #ifndef AGS_OUTPUTZETA
@@ -1468,6 +1480,15 @@ void read_file(char *fname, int readTask, int lastTask)
                                                 H5Dclose(hdf5_dataset); hdf5_dataset = -1;
                                             }
                                             else {IC_Metallicity_Columns[type] = (int) filedims[1];}
+                                        }
+#endif
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+                                        if(hdf5_dataset >= 0 && (blocknr == IO_RESOLVEDISM_METAL_ORIGIN || blocknr == IO_STELLA_STAR_BIRTH_METAL_ORIGIN))
+                                        { /* label columns of another build (4 without the flag, another STELLA_RECYCLING_GENERATIONS) cannot be read (STL-388) */
+                                            hsize_t filedims[2] = {0, 0}; hid_t filespace = H5Dget_space(hdf5_dataset);
+                                            int filerank = H5Sget_simple_extent_ndims(filespace); if(filerank == 2) {H5Sget_simple_extent_dims(filespace, filedims, NULL);}
+                                            H5Sclose(filespace);
+                                            if(filerank != 2 || filedims[1] != (hsize_t) N_METAL_ORIGIN_SLOTS) {printf("snapshot block %s of type %d has %d label columns, this build has %d (STL-388)\n", buf, type, (int) filedims[1], N_METAL_ORIGIN_SLOTS); endrun(1233);}
                                         }
 #endif
 #if defined(SGCHEM) && defined(SGCHEM_KEEP_IC_ABUNDANCES)

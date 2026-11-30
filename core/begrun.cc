@@ -239,9 +239,6 @@ void begrun(void)
   if(RestartFlag != 3 && RestartFlag != 4) {long_range_init();}
 #endif
 
-#ifdef SUBFIND
-  GrNr = -1;
-#endif
 
 #if defined(EOS_TABULATED) && !defined(EOS_ANEOS)
     int ierr = eos_init(All.EosTable);
@@ -302,6 +299,13 @@ void begrun(void)
       All.ResubmitOn = all.ResubmitOn;
       All.SnapFormat = all.SnapFormat;
       All.TimeBetSnapshot = all.TimeBetSnapshot;
+#if defined(FOF) && defined(SUBFIND_HBT)
+      if(all.TimeBetOnTheFlySubfind != All.TimeBetOnTheFlySubfind)   /* cadence changed or switched on at the restart: next call one interval from now */
+      {
+          All.TimeBetOnTheFlySubfind = all.TimeBetOnTheFlySubfind;
+          All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.Time * All.TimeBetOnTheFlySubfind : All.Time + All.TimeBetOnTheFlySubfind;
+      }
+#endif
       All.TimeOfFirstSnapshot = all.TimeOfFirstSnapshot;
       All.TimeBetStatistics = all.TimeBetStatistics;
       All.CpuTimeBetRestartFile = all.CpuTimeBetRestartFile;
@@ -1614,11 +1618,18 @@ void read_parameter_file(char *fname)
         id[nt++] = REAL;
 
 
-#ifdef SUBFIND
+#ifdef SUBFIND_HBT
       strcpy(tag[nt], "DesLinkNgb");
       strcpy(alternate_tag[nt], "Subfind_FOFLink_NeighborNumber");
       addr[nt] = &All.DesLinkNgb;
       id[nt++] = INT;
+#endif
+#ifdef SUBCLOUD /* cloud finder; all optional, defaults where the missing tags are handled */
+      {const char *sn[13] = {"SubcloudMinDensityNH", "SubcloudMinH2Fraction", "SubcloudMaxTemperature", "SubcloudLinkFactor", "SubcloudLinkMaxPc", "SubcloudLinkLengthPc", "SubcloudMinMassMsun", "SubcloudMinSharedFraction", "SubcloudClusterMinFraction",
+                             "SubcloudLinkMode", "SubcloudMinCells", "SubcloudSearchWholeGroup", "SubcloudLineage"};
+       void *sa[13] = {&All.SubcloudMinDensityNH, &All.SubcloudMinH2Fraction, &All.SubcloudMaxTemperature, &All.SubcloudLinkFactor, &All.SubcloudLinkMaxPc, &All.SubcloudLinkLengthPc, &All.SubcloudMinMassMsun, &All.SubcloudMinSharedFraction, &All.SubcloudClusterMinFraction,
+                       &All.SubcloudLinkMode, &All.SubcloudMinCells, &All.SubcloudSearchWholeGroup, &All.SubcloudLineage};
+       for(int q = 0; q < 13; q++) {strcpy(tag[nt], sn[q]); addr[nt] = sa[q]; id[nt++] = (q < 9) ? REAL : INT;}}
 #endif
 
 #ifdef DEVELOPER_MODE
@@ -1775,6 +1786,11 @@ void read_parameter_file(char *fname)
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
       strcpy(tag[nt], "TimeBetOnTheFlyFoF");
       addr[nt] = &All.TimeBetOnTheFlyFoF;
+      id[nt++] = REAL;
+#endif
+#if defined(FOF) && defined(SUBFIND_HBT)
+      strcpy(tag[nt], "TimeBetOnTheFlySubfind");
+      addr[nt] = &All.TimeBetOnTheFlySubfind;
       id[nt++] = REAL;
 #endif
 
@@ -2735,6 +2751,9 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.TimeInstantSN;
       id[nt++] = REAL;
 #endif
+#ifdef SUBCLOUD
+      if(nt > MAXTAGS) {printf("read_parameter_file: %d parameter tags exceed MAXTAGS = %d\n", nt, MAXTAGS); endrun(1216);}
+#endif
 
         if((fd = fopen(fname, "r")))
         {
@@ -2861,6 +2880,7 @@ void read_parameter_file(char *fname)
                 if(strcmp("SnapFormat",tag[i])==0) {*((int *)addr[i])=3; printf("Tag %s (%s) not set in parameter file: defaulting to standard hdf5 snapshot format (=%d) \n",tag[i],alternate_tag[i],All.SnapFormat); continue;}
                 if(strcmp("RestartFile",tag[i])==0) {strcpy((char *)addr[i],"restart"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'restart' \n",tag[i],alternate_tag[i]); continue;}
                 if(strcmp("SnapshotFileBase",tag[i])==0) {strcpy((char *)addr[i],"snapshot"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'snapshot' \n",tag[i],alternate_tag[i]); continue;}
+                if(strcmp("TimeBetOnTheFlySubfind",tag[i])==0) {*((double *)addr[i])=0; continue;}   /* default: the finders run at snapshots only */
                 if(All.ComovingIntegrationOn==0)
                 {
                     if(strcmp("TimeBegin",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: since this is a non-cosmological simulation, defaulting to assume time starts at t = %g \n",tag[i],alternate_tag[i],All.TimeBegin); continue;}
@@ -2895,6 +2915,13 @@ void read_parameter_file(char *fname)
                 if(strcmp("DesNumNgb",tag[i])==0) {*((double *)addr[i])=(0.5*(KERNEL_NMIN+KERNEL_NMAX)); printf("Tag %s (%s) not set in parameter file: you did not set a target effective neighbor number for the interaction kernel. Trying to set a reasonable guess of =%g based on the kernel specified, but PLEASE CHECK that this is intended and experiment with different values or set your own for safety. \n",tag[i],alternate_tag[i],All.DesNumNgb); continue;}
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
                 if(strcmp("AGS_DesNumNgb",tag[i])==0) {*((double *)addr[i])=(0.5*(KERNEL_NMIN+KERNEL_NMAX)); printf("Tag %s (%s) not set in parameter file: you did not set a target effective neighbor number for the adaptive-gravity (non-fluid) interaction kernel. Trying to set a reasonable guess (=%g) based on the kernel specified, but PLEASE CHECK that this is intended and experiment with different values or set your own for safety. \n",tag[i],alternate_tag[i],All.AGS_DesNumNgb); continue;}
+#endif
+#ifdef SUBCLOUD /* agreed defaults (reports/subfind_hbt_study.md section 14): n_H >= 100 cm^-3, f_H2 >= 0.5, no temperature cut, link at 1 x kernel radius up to 10 pc (fixed length 1 pc in mode 0), 100 Msun, shared fraction 0.1, cluster fraction 0.5; adaptive linking, 32 cells, per host, lineage on */
+                {const char *sn[13] = {"SubcloudMinDensityNH", "SubcloudMinH2Fraction", "SubcloudMaxTemperature", "SubcloudLinkFactor", "SubcloudLinkMaxPc", "SubcloudLinkLengthPc", "SubcloudMinMassMsun", "SubcloudMinSharedFraction", "SubcloudClusterMinFraction",
+                                       "SubcloudLinkMode", "SubcloudMinCells", "SubcloudSearchWholeGroup", "SubcloudLineage"};
+                 const double sv[13] = {100., 0.5, 0., 1.0, 10., 1.0, 100., 0.1, 0.5, 1, 32, 0, 1}; int sfound = 0;
+                 for(int q = 0; q < 13; q++) {if(strcmp(sn[q], tag[i]) == 0) {if(q < 9) {*((double *)addr[i]) = sv[q];} else {*((int *)addr[i]) = (int)sv[q];} printf("Tag %s not set in parameter file: SUBCLOUD default %g \n", tag[i], sv[q]); sfound = 1;}}
+                 if(sfound) {continue;}}
 #endif
                 if(strcmp("InitGasTemp",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to assume temperatures defined in ICs (=%g) \n",tag[i],alternate_tag[i],All.InitGasTemp); continue;}
                 if(strcmp("MinGasTemp",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to assume no mininum (=%g) \n",tag[i],alternate_tag[i],All.MinGasTemp); continue;}

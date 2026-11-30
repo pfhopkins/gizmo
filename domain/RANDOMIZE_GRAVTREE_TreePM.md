@@ -219,16 +219,16 @@ not cached bounds, so it needs nothing.)
 
 ### 6. Group catalogs — guarded, not yet un-shifted
 
-FOF/SUBFIND write group positions (`Group.CM/Pos`, `SubGroup.Pos/CM`) via `my_fwrite`,
+FOF writes group positions (`Group.CM`; the classic SUBFIND, since removed, wrote `Group.Pos`, `SubGroup.Pos/CM`) via `my_fwrite`,
 **not** `fill_write_buffer`, so the single output un-shift does not cover them. Rather than
 ship untested un-shifts into halo-finder output, the frame is (a) never re-randomized during
 group-finding — `domain_apply_random_shift` is gated to the main-integration decomposition
-(`UseAllTimeBins == 0`; FOF/SUBFIND pass `1`), and (b) `fof_save_groups` / `subfind_save_final`
+(`UseAllTimeBins == 0`; FOF passes `1`), and (b) `fof_save_groups`
 `endrun` if called while `RandomShift != 0`. On-the-fly FOF for sink/BH seeding never reaches
 those save routines and runs fine (translation-invariant). Postprocessing group-finding on a
 snapshot never applies the shift (`RandomShift == 0`), so it works. **Follow-up:** to enable
 on-the-fly catalogs, subtract `All.RandomShift` (and wrap) at the ~5 group position-output
-sites in `fof.cc`/`subfind*.cc`, then drop the guards.
+sites in `fof.cc`, then drop the guards.
 
 ### 7. Guardrails — where the periodic shift refuses to run
 
