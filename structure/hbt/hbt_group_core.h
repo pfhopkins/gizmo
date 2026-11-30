@@ -29,30 +29,38 @@ typedef struct
 
 static inline hbt_group_params hbt_group_params_default(void) {hbt_group_params p; p.min_len = 20; p.background_by_prevlen = 1; return p;}
 
-/* Collective processing of one group by several ranks that all hold the whole group (STL-541): candidate c is unbound on rank
-   c mod size, the background with the potential targets split over the ranks; every rank ends with the same result, bitwise the
-   one-rank result. allgather(mine, all): all = the ranks' vectors concatenated in rank order (MPI supplied by the caller). */
-struct hbt_group_collective
+/* outcome of the unbinding of one set: st 0 too short or dissolved, 1 a subhalo, 2 failed unbinding; the bound members (list
+   positions, increasing) with potential and binding energy */
+struct hbt_set_outcome {int st = 0; std::vector<long> mem; std::vector<double> pot, en;};
+
+/* Optional evaluation of the sets elsewhere (collective processing of a large group by several ranks, STL-548; hbt_collective_mpi.h):
+   cands(sets, out): every candidate except the background, in candidate order (called once per group, also with no sets);
+   pool(set, out): the background set (called once per group). Each must give the outcome of hbt_process_group's own unbinding of
+   that set, which holds for a set unbound on its own compact copy (hbt_unbind_compact) when idx is increasing in the list position. */
+struct hbt_group_runner
 {
-    int rank = 0, size = 1;
-    std::function<void(const std::vector<double> &, std::vector<double> &)> allgather;
+    std::function<void(const std::vector<std::vector<long> > &, std::vector<hbt_set_outcome> &)> cands;
+    std::function<void(const std::vector<long> &, hbt_set_outcome &)> pool;
 };
 
-/* potential provider evaluating the targets in contiguous chunks, one per rank, then exchanging the values */
-template <typename Prov>
-struct hbt_split_provider
+/* Unbinding of a set held as its own particle arrays q (members 0 .. m-1 in increasing particle index of the original set):
+   the outcome hbt_process_group's unbinding gives for that set, with members as positions 0 .. m-1 (renumbering keeps the
+   order, and with it every sum, tie and block of the unbinding). par.min_len: the group's smallest subhalo. */
+template <typename Kernel>
+static inline void hbt_unbind_compact(const hbt_unbind_params &par, const hbt_tree_params &tp, const hbt_particles &q, long m, const Kernel &phi, hbt_set_outcome &o)
 {
-    const Prov *p; const hbt_group_collective *c;
-    void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const
-    {
-        const long i0 = (long)((long long)ntgt * c->rank / c->size), i1 = (long)((long long)ntgt * (c->rank + 1) / c->size);
-        p->sum_part(tgt, ntgt, src, nsrc, out, i0, i1);
-        std::vector<double> mine(i1 - i0), all;
-        for(long i = i0; i < i1; i++) {mine[i - i0] = out[tgt[i]];}
-        c->allgather(mine, all);
-        for(long i = 0; i < ntgt; i++) {out[tgt[i]] = all[i];}   /* the chunks are contiguous and in rank order */
-    }
-};
+    o = hbt_set_outcome();
+    if(m < par.min_len) {return;}
+    std::vector<long> d(m), removed(m); std::vector<double> pot(m), energy(m), work(m);
+    for(long i = 0; i < m; i++) {d[i] = i;}
+    hbt_tree_potential<Kernel> prov; prov.q = q; prov.box = par.box; prov.phi = phi; prov.par = tp;
+    hbt_unbind_info info;
+    const long nb = hbt_unbind(par, q, prov, d.data(), m, pot.data(), energy.data(), removed.data(), work.data(), &info);
+    if(info.status != 0) {o.st = 2; return;}
+    if(nb < par.min_len) {return;}
+    o.st = 1;
+    for(long k = 0; k < nb; k++) {o.mem.push_back(d[k]); o.pot.push_back(pot[d[k]]); o.en.push_back(energy[d[k]]);}
+}
 
 struct hbt_group_result
 {
@@ -75,9 +83,8 @@ struct hbt_group_result
 template <typename Kernel>
 static inline void hbt_process_group(const hbt_group_params &gp, const hbt_unbind_params &up, const hbt_tree_params &tp, const hbt_particles &q, const long *idx, long n,
                                      const long long *prev_sub, const long long *prev_size, const Kernel &phi, long npart_arrays, hbt_group_result &res,
-                                     const hbt_group_collective *coll = nullptr)
+                                     const hbt_group_runner *runner = nullptr)
 {
-    const bool col = coll && coll->size > 1;
     res = hbt_group_result();
     res.sub.assign(n, -1); res.pot.assign(n, 0.); res.energy.assign(n, 0.);
     if(n <= 0) {return;}
@@ -109,15 +116,16 @@ static inline void hbt_process_group(const hbt_group_params &gp, const hbt_unbin
     const long long bg_prev = (bg >= 0) ? cands[bg].prev : HBT_NONE;
     res.ncand = (long)cands.size() - (bg >= 0 ? 1 : 0);
     /* work arrays indexed by particle, as hbt_unbind wants them */
-    std::vector<double> pot(npart_arrays), energy(npart_arrays), work(npart_arrays);
-    std::vector<long> d, removed(n), posof;   /* posof: list position of a particle of the set being unbound */
+    const long na = runner ? 0 : npart_arrays;   /* not needed when the sets are unbound elsewhere */
+    std::vector<double> pot(na), energy(na), work(na);
+    std::vector<long> d, removed(runner ? 0 : n);
     hbt_tree_potential<Kernel> prov; prov.q = q; prov.box = up.box; prov.phi = phi; prov.par = tp;
     hbt_unbind_params par = up; par.min_len = gp.min_len;
     struct sub {long long prev; std::vector<long> mem; char pool;};
     std::vector<sub> subs;
     std::vector<char> assigned(n, 0);
     /* outcome of one set: st 0 too short or dissolved, 1 a subhalo, 2 failed unbinding; members (list positions) with potential and energy */
-    struct outcome {int st = 0; std::vector<long> mem; std::vector<double> pot, en;};
+    typedef hbt_set_outcome outcome;
     auto run_set = [&](const std::vector<long> &set, const auto &pv) -> outcome
     {
         outcome o;
@@ -147,27 +155,24 @@ static inline void hbt_process_group(const hbt_group_params &gp, const hbt_unbin
         return 1;
     };
     std::vector<outcome> oc(cands.size());
-    for(size_t c = 0; c < cands.size(); c++)
+    if(runner)
     {
-        if((long)c == bg || (col && (int)(c % (size_t)coll->size) != coll->rank)) {continue;}
-        std::vector<long> set(byprev.begin() + cands[c].first, byprev.begin() + cands[c].first + cands[c].len);
-        oc[c] = run_set(set, prov);
-    }
-    if(col)
-    {   /* exchange: per own candidate [c, st, nb, nb x (member, pot, energy)] */
-        std::vector<double> mine, all;
+        std::vector<std::vector<long> > sets; std::vector<size_t> which; std::vector<outcome> out;
         for(size_t c = 0; c < cands.size(); c++)
         {
-            if((long)c == bg || (int)(c % (size_t)coll->size) != coll->rank) {continue;}
-            const outcome &o = oc[c]; mine.push_back((double)c); mine.push_back((double)o.st); mine.push_back((double)o.mem.size());
-            for(size_t k = 0; k < o.mem.size(); k++) {mine.push_back((double)o.mem[k]); mine.push_back(o.pot[k]); mine.push_back(o.en[k]);}
+            if((long)c == bg) {continue;}
+            sets.push_back(std::vector<long>(byprev.begin() + cands[c].first, byprev.begin() + cands[c].first + cands[c].len)); which.push_back(c);
         }
-        coll->allgather(mine, all);
-        for(size_t j = 0; j < all.size();)
+        out.resize(sets.size()); runner->cands(sets, out);
+        for(size_t t = 0; t < which.size(); t++) {oc[which[t]] = std::move(out[t]);}
+    }
+    else
+    {
+        for(size_t c = 0; c < cands.size(); c++)
         {
-            const size_t c = (size_t)all[j]; outcome &o = oc[c]; o.st = (int)all[j + 1]; const long nb = (long)all[j + 2]; j += 3;
-            o.mem.resize(nb); o.pot.resize(nb); o.en.resize(nb);
-            for(long k = 0; k < nb; k++, j += 3) {o.mem[k] = (long)all[j]; o.pot[k] = all[j + 1]; o.en[k] = all[j + 2];}
+            if((long)c == bg) {continue;}
+            std::vector<long> set(byprev.begin() + cands[c].first, byprev.begin() + cands[c].first + cands[c].len);
+            oc[c] = run_set(set, prov);
         }
     }
     for(size_t c = 0; c < cands.size(); c++)
@@ -178,7 +183,7 @@ static inline void hbt_process_group(const hbt_group_params &gp, const hbt_unbin
     std::vector<outcome>().swap(oc);
     std::vector<long> pool;
     for(long i = 0; i < n; i++) {if(!assigned[i]) {pool.push_back(i);}}
-    if(col) {hbt_split_provider<hbt_tree_potential<Kernel> > sp; sp.p = &prov; sp.c = coll; apply(run_set(pool, sp), bg_prev, 1);}
+    if(runner) {outcome o; runner->pool(pool, o); apply(o, bg_prev, 1);}
     else {apply(run_set(pool, prov), bg_prev, 1);}
     /* rank by length (stable: equal lengths keep candidate order), members by binding energy */
     std::vector<long> rank(subs.size());

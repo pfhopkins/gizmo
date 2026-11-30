@@ -52,3 +52,14 @@ def test_hbt_group_file_driver(tmp_path):
     assert subs[0][:3] == (60, 8, 1) and subs[1][:3] == (40, 3, 0)
     assert abs(subs[0][4] - 60.0) < 1e-12 and abs(subs[1][4] - 40.0) < 1e-12 and abs(subs[1][5] - 50.0) < 2.0
     assert energy[subs[0][3]] == min(energy[:60]) and energy[subs[1][3]] == min(energy[60:])
+
+
+def test_hbt_collective_unit():
+    """STL-548: collective unbinding (hbt_unbind_dist.h, hbt_group_runner) on 1-8 ranks (threads) bitwise equal to one rank."""
+    exe = join(TEST_DIR, "test_hbt_collective_unit")
+    cmd = ["mpicxx", "-std=c++17", "-O2", "-pthread", "-Wall", "-Wno-unknown-pragmas", "-I", REPO, exe + ".cc", "-o", exe]
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    assert result.returncode == 0, "Compilation failed:\n%s" % result.stderr
+    result = subprocess.run([exe], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, cwd=TEST_DIR)
+    print(result.stdout)
+    assert result.returncode == 0, "hbt collective unit test failed:\n%s\n%s" % (result.stdout, result.stderr)

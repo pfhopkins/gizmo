@@ -6,14 +6,17 @@
    Task 0 gathers the members in global (group, type, key) order, matches their keys against the previous catalogue
    and sends every group whole to one task (largest first, to the task with the least work so far); every task
    processes its groups with the kernels (hbt_group_core.h, hbt_unbind_core.h, hbt_tree_potential.h); task 0 collects
-   the subhaloes and the member order and writes the file. One unbinding routine serves all group sizes; a group
-   above SUBFIND_HBT_LARGE_GROUP_FACTOR x particles / tasks is counted as large (it sets the wall time: its potential
-   is not yet computed across tasks). Task 0 holds all group members once (about 0.3 kB per member).
+   the subhaloes and the member order and writes the file. A group above SUBFIND_HBT_LARGE_GROUP_FACTOR x particles /
+   tasks is large: after the others, the task holding it processes it with all other tasks (hbt_collective_mpi.h: candidates
+   spread over the tasks, the large sets unbound by all tasks with only positions, masses and kernel radii replicated;
+   bitwise the one-task result; SUBFIND_HBT_ONE_TASK_PER_GROUP: every group on one task). Task 0 holds all group members
+   once (about 0.3 kB per member).
    History lives in the last catalogue on disk: the nearest earlier catalogue with subhaloes is the previous one;
    without one every group becomes one subhalo (seed). */
 #include <mpi.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <limits.h>
 #include <math.h>
 #include <vector>
@@ -28,6 +31,7 @@
 #include "hbt_unbind_core.h"
 #include "hbt_kernel_gizmo.h"
 #include "hbt_group_core.h"
+#include "hbt_collective_mpi.h"
 #include "hbt_so_core.h"
 #ifdef SUBCLUSTER
 #include "../subcluster/subcluster_gizmo.h"
@@ -398,20 +402,24 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             lm[i] = my[i].mass; lh[i] = my[i].h; lu[i] = my[i].u; lt[i] = my[i].type; lps[i] = my[i].psub; lpz[i] = my[i].psize;
         }
         std::vector<long> idx;
-        /* one group: members [f, f + n) of the arrays given (pp, pv, ... indexed from 0); owner: keep the result in this task's rows */
-        auto process = [&](const double *pp, const double *pv, const double *pm, const double *ph, const double *pu, const long long *pps, const long long *ppz,
-                           long f, long n, long long grnr, const hbt_group_collective *coll, bool owner)
+        /* large groups (STL-541, STL-548): more members than SUBFIND_HBT_LARGE_GROUP_FACTOR x particles / tasks, processed after the others
+           by all tasks together (hbt_collective_mpi.h: the task holding the group runs it, the others serve; bitwise the one-task result);
+           SUBFIND_HBT_ONE_TASK_PER_GROUP keeps every group on its own task */
+        const double large = (SUBFIND_HBT_LARGE_GROUP_FACTOR) * (double)All.TotNumPart / NTask;
+        hbt_coll_params cpar; cpar.up = up; cpar.gp = gp; cpar.tp = tp; cpar.coll_min = (long)large;
+        /* one group: members [f, f + n) of this task's arrays; collective: with the other tasks serving */
+        auto process = [&](long f, long n, long long grnr, bool collective)
         {
             if((long)idx.size() < n) {const long o = (long)idx.size(); idx.resize(n); for(long i = o; i < n; i++) {idx[i] = i;}}
-            hbt_particles q; q.pos = pp; q.vel = pv; q.mass = pm; q.h = ph; q.utherm = pu;
+            hbt_particles q; q.pos = lp.data() + 3 * f; q.vel = lv.data() + 3 * f; q.mass = lm.data() + f; q.h = lh.data() + f; q.utherm = lu.data() + f;
             hbt_unbind_params upg = up;
 #ifdef SUBFIND_HBT_PRINT_PROGRESS
-            if(owner) {upg.progress_seconds = 60; upg.progress_min_len = 100000;}
-            if(owner && n >= 100000) {printf("SUBFIND_HBT progress: task %d starts group %lld with %ld members%s\n", ThisTask, grnr, n, coll ? " (collective)" : ""); fflush(stdout);}
+            upg.progress_seconds = 60; upg.progress_min_len = 100000;
+            if(n >= 100000) {printf("SUBFIND_HBT progress: task %d starts group %lld with %ld members%s\n", ThisTask, grnr, n, collective ? " (collective)" : ""); fflush(stdout);}
 #endif
-            hbt_group_result r;
-            hbt_process_group(gp, upg, tp, q, idx.data(), n, pps, ppz, phi, n, r, coll);
-            if(!owner) {return;}
+            hbt_group_result r; hbt_group_runner runner;
+            if(collective) {hbt_coll_params cp = cpar; cp.up = upg; runner = hbt_coll_owner(MPI_COMM_WORLD, cp, phi, q);}
+            hbt_process_group(gp, upg, tp, q, idx.data(), n, lps.data() + f, lpz.data() + f, phi, n, r, collective ? &runner : nullptr);
             cnts[0] += r.ncand; cnts[1] += r.ncand_short; cnts[2] += r.ncand_lost; cnts[3] += r.nfail;
             for(long s = 0; s < r.nsub(); s++)
             {
@@ -423,8 +431,6 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             }
             for(long j = 0; j < n; j++) {myord[f + j] = r.order[j];}
         };
-        /* large groups (STL-541): more members than SUBFIND_HBT_LARGE_GROUP_FACTOR x particles / tasks, unbound by all tasks together
-           after the others (bitwise the one-task result); SUBFIND_HBT_ONE_TASK_PER_GROUP keeps every group on its own task */
         std::vector<long long> lgr;   /* group numbers (1-based) of the large groups, in increasing order */
 #ifndef SUBFIND_HBT_ONE_TASK_PER_GROUP
         if(NTask > 1)
@@ -432,7 +438,6 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             long long nl = 0;
             if(ThisTask == 0)
             {
-                const double large = (SUBFIND_HBT_LARGE_GROUP_FACTOR) * (double)All.TotNumPart / NTask;
                 for(long long g = 0; g < ngtot; g++) {if((double)(gfirst[g + 1] - gfirst[g]) > large) {lgr.push_back(g + 1);}}
                 nl = (long long)lgr.size();
             }
@@ -446,41 +451,31 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         {
             long e = f; while(e < mycnt && my[e].grnr == my[f].grnr) {e++;}
             if(is_large(my[f].grnr)) {mylarge.push_back(std::make_pair(f, e - f));}
-            else {process(lp.data() + 3 * f, lv.data() + 3 * f, lm.data() + f, lh.data() + f, lu.data() + f, lps.data() + f, lpz.data() + f, f, e - f, my[f].grnr, nullptr, true);}
+            else {process(f, e - f, my[f].grnr, false);}
             f = e;
         }
-        if(!lgr.empty())
+        size_t k = 0;
+        for(long long g : lgr)
         {
-            hbt_group_collective coll; coll.rank = ThisTask; coll.size = NTask;
-            coll.allgather = [](const std::vector<double> &mine, std::vector<double> &all)
-            {
-                int nmine = (int)mine.size(); std::vector<int> cn(NTask), ds(NTask);
-                MPI_Allgather(&nmine, 1, MPI_INT, cn.data(), 1, MPI_INT, MPI_COMM_WORLD);
-                long long tot = 0; for(int t = 0; t < NTask; t++) {ds[t] = (int)tot; tot += cn[t];}
-                all.resize((size_t)tot + 1);
-                MPI_Allgatherv(mine.data(), nmine, MPI_DOUBLE, all.data(), cn.data(), ds.data(), MPI_DOUBLE, MPI_COMM_WORLD); all.resize((size_t)tot);
-            };
-            size_t k = 0;
-            for(long long g : lgr)
-            {
-                /* owner: the task holding the group; it broadcasts the members to all */
-                long long info[3] = {-1, 0, 0};   /* owner, first member there, length */
-                if(k < mylarge.size() && my[mylarge[k].first].grnr == g) {info[0] = ThisTask; info[1] = mylarge[k].first; info[2] = mylarge[k].second;}
-                long long inf[3]; MPI_Allreduce(info, inf, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-                const int own = (int)inf[0]; const long f = (long)inf[1], n = (long)inf[2]; const bool me = (own == ThisTask);
-                if(me) {k++;}
-                std::vector<double> bp, bv, bm, bh, bu; std::vector<long long> bs, bz;
-                if(!me) {bp.resize(3 * (size_t)n); bv.resize(3 * (size_t)n); bm.resize(n); bh.resize(n); bu.resize(n); bs.resize(n); bz.resize(n);}
-                double *pp = me ? lp.data() + 3 * f : bp.data(), *pv = me ? lv.data() + 3 * f : bv.data(), *pm = me ? lm.data() + f : bm.data(), *ph = me ? lh.data() + f : bh.data(), *pu = me ? lu.data() + f : bu.data();
-                long long *ps = me ? lps.data() + f : bs.data(), *pz = me ? lpz.data() + f : bz.data();
-                MPI_Bcast(pp, (int)(3 * n), MPI_DOUBLE, own, MPI_COMM_WORLD); MPI_Bcast(pv, (int)(3 * n), MPI_DOUBLE, own, MPI_COMM_WORLD);
-                MPI_Bcast(pm, (int)n, MPI_DOUBLE, own, MPI_COMM_WORLD); MPI_Bcast(ph, (int)n, MPI_DOUBLE, own, MPI_COMM_WORLD); MPI_Bcast(pu, (int)n, MPI_DOUBLE, own, MPI_COMM_WORLD);
-                MPI_Bcast(ps, (int)n, MPI_LONG_LONG, own, MPI_COMM_WORLD); MPI_Bcast(pz, (int)n, MPI_LONG_LONG, own, MPI_COMM_WORLD);
-                process(pp, pv, pm, ph, pu, ps, pz, me ? f : 0, n, g, &coll, me);
-            }
+            /* owner: the task holding the group */
+            long long info[3] = {-1, 0, 0};   /* owner, first member there, length */
+            if(k < mylarge.size() && my[mylarge[k].first].grnr == g) {info[0] = ThisTask; info[1] = mylarge[k].first; info[2] = mylarge[k].second;}
+            long long inf[3]; MPI_Allreduce(info, inf, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+            const int own = (int)inf[0];
+            if(own == ThisTask) {k++; process((long)inf[1], (long)inf[2], g, true);}
+            else {hbt_coll_serve(MPI_COMM_WORLD, own, cpar, phi);}
         }
     }
     const double t2 = my_second();
+#ifdef SUBFIND_HBT_PRINT_PROGRESS
+    {   /* peak resident memory of every task so far (VmHWM) */
+        long long kb = 0; char line[256]; FILE *fs = fopen("/proc/self/status", "r");
+        if(fs) {while(fgets(line, sizeof(line), fs)) {if(!strncmp(line, "VmHWM:", 6)) {kb = atoll(line + 6);}} fclose(fs);}
+        struct {double v; int r;} mine = {(double)kb, ThisTask}, mx; double sum = 0, v = (double)kb;
+        MPI_Reduce(&mine, &mx, 1, MPI_DOUBLE_INT, MPI_MAXLOC, 0, MPI_COMM_WORLD); MPI_Reduce(&v, &sum, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("SUBFIND_HBT progress: peak resident memory after the unbinding: largest %.2f GB (task %d), sum over tasks %.1f GB\n", mx.v / 1048576., mx.r, sum / 1048576.); fflush(stdout);}
+    }
+#endif
     /* results to task 0 */
     std::vector<long long> allord, allrank; std::vector<char> gsubs; long long tot[5] = {0, 0, 0, 0, 0}; double tmine = timediff(t1, t2), tmaxall = 0, tsumall = 0;
     if(ThisTask == 0) {allord.resize((size_t)nm + 1); allrank.resize((size_t)nm + 1);}

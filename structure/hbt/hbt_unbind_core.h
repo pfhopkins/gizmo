@@ -7,7 +7,8 @@
    Differences from GADGET-4:
    - the member list stays in index order (stable removal), so the result does not depend on the order of the input
      list; sums run in index order (a parallel reduction has to keep that order for bit-identical results, and a
-     different storage order of the particles changes results at roundoff);
+     different storage order of the particles changes results at roundoff); the velocity sum of the frame runs in
+     fixed blocks of the initial list (hbt_block_sum), so that a set distributed over ranks gives the same bits;
    - the self term is skipped instead of subtracted;
    - the rank of the energy limit is capped at the last member (GADGET-4 assumes more than 5 members);
    - utherm is added for every particle (the caller sets 0 for non-gas);
@@ -20,6 +21,7 @@
    Units: positions and kernel radii comoving, pot = G * sum / fac_comov_to_phys and energies physical per unit mass. */
 #include <math.h>
 #include <algorithm>
+#include <vector>
 #include <functional>
 #include <chrono>
 #include <stdio.h>
@@ -88,16 +90,41 @@ KOKKOS_INLINE_FUNCTION double hbt_potential_row(long p, const long *src, long ns
     return sum;
 }
 
-/* binding energy per unit mass of p in the frame (cm, vcm): potential + kinetic (peculiar + Hubble flow) + thermal */
-KOKKOS_INLINE_FUNCTION double hbt_binding_energy(long p, const hbt_particles &q, double pot, const double *cm, const double *vcm, const hbt_unbind_params &par)
+/* binding energy per unit mass in the frame (cm, vcm) of a particle at x with velocity w and thermal energy u: potential + kinetic (peculiar + Hubble flow) + thermal */
+KOKKOS_INLINE_FUNCTION double hbt_binding_energy_at(const double *x, const double *w, double u, double pot, const double *cm, const double *vcm, const hbt_unbind_params &par)
 {
     double v2 = 0;
     for(int k = 0; k < 3; k++)
     {
-        const double dv = par.fac_vel_to_phys * (q.vel[3 * p + k] - vcm[k]) + par.fac_hubbleflow * par.fac_comov_to_phys * hbt_nearest(q.pos[3 * p + k] - cm[k], par.box);
+        const double dv = par.fac_vel_to_phys * (w[k] - vcm[k]) + par.fac_hubbleflow * par.fac_comov_to_phys * hbt_nearest(x[k] - cm[k], par.box);
         v2 += dv * dv;
     }
-    return pot + 0.5 * v2 + q.utherm[p];
+    return pot + 0.5 * v2 + u;
+}
+KOKKOS_INLINE_FUNCTION double hbt_binding_energy(long p, const hbt_particles &q, double pot, const double *cm, const double *vcm, const hbt_unbind_params &par)
+{
+    return hbt_binding_energy_at(q.pos + 3 * p, q.vel + 3 * p, q.utherm[p], pot, cm, vcm, par);
+}
+
+/* Velocity sums of the frame in fixed blocks of HBT_UNBIND_BLOCK members of the set's initial (index-ordered) list: within a block in
+   list order, the block sums in block order, the first non-empty block starting the total. A set split over ranks in whole blocks
+   gives the same bits for any number of ranks (hbt_unbind_dist.h); a set within one block gives the plain sequential sum. */
+#define HBT_UNBIND_BLOCK 4096
+struct hbt_block_sum
+{
+    double tot[3] = {0, 0, 0}, part[3] = {0, 0, 0}; int any = 0, open = 0;
+    void add_block(const double *b) {for(int k = 0; k < 3; k++) {tot[k] = any ? tot[k] + b[k] : b[k];} any = 1;}
+    void flush() {if(open) {add_block(part); for(int k = 0; k < 3; k++) {part[k] = 0;} open = 0;}}
+};
+
+/* rank (from the top) of the energy limit of a removal pass over num members: at most this many leave */
+static inline long hbt_unbind_limit_rank(const hbt_unbind_params &par, long num)
+{
+    long j = (long)(par.frac_frame_update * num);
+    if(j < par.min_removed_per_pass) {j = par.min_removed_per_pass;}
+    if(j < 1) {j = 1;}
+    if(j > num - 1) {j = num - 1;}
+    return j;
 }
 
 /* exact potential by direct summation; out is indexed by particle */
@@ -128,6 +155,9 @@ static inline long hbt_unbind_ext(const hbt_unbind_params &par, const hbt_partic
     const double potfac = par.G / par.fac_comov_to_phys;
     long num_removed = 0, totremoved = 0; int recompute_all = 1, iter = 0;
     const long num0 = num; const auto tstart = std::chrono::steady_clock::now(); double tlast = 0;
+    std::vector<long> bstart;   /* first particle of every block of the initial list */
+    for(long i = 0; i < num; i += HBT_UNBIND_BLOCK) {bstart.push_back(d[i]);}
+    const long nblk = (long)bstart.size();
     do
     {
         if(recompute_all)
@@ -146,13 +176,19 @@ static inline long hbt_unbind_ext(const hbt_unbind_params &par, const hbt_partic
         long unbound;
         do
         {
-            double mass = 0, s[3] = {0, 0, 0}, v[3] = {0, 0, 0};
+            double mass = 0, s[3] = {0, 0, 0}, v[3];
+            hbt_block_sum vs; long b = 0;
             for(long i = 0; i < num; i++)
             {
                 const long p = d[i]; const double m = q.mass[p];
                 mass += m;
-                for(int k = 0; k < 3; k++) {s[k] += m * hbt_nearest(q.pos[3 * p + k] - q.pos[3 * pmin + k], par.box); v[k] += m * q.vel[3 * p + k];}
+                for(int k = 0; k < 3; k++) {s[k] += m * hbt_nearest(q.pos[3 * p + k] - q.pos[3 * pmin + k], par.box);}
+                while(b + 1 < nblk && p >= bstart[b + 1]) {vs.flush(); b++;}
+                for(int k = 0; k < 3; k++) {vs.part[k] += m * q.vel[3 * p + k];}
+                vs.open = 1;
             }
+            vs.flush();
+            for(int k = 0; k < 3; k++) {v[k] = vs.tot[k];}
             double cm[3];
             unbound = 0;
             if(!(mass > 0)) {info->status = 2; break;}
@@ -161,10 +197,7 @@ static inline long hbt_unbind_ext(const hbt_unbind_params &par, const hbt_partic
             for(long i = 0; i < num; i++) {energy[d[i]] = hbt_binding_energy(d[i], q, pot[d[i]], cm, v, par); work[i] = energy[d[i]]; if(!isfinite(work[i])) {nbad++;}}
             if(nbad > 0) {info->status = 2; break;}
             /* energy of rank j from the top: at most j members leave in this pass */
-            long j = (long)(par.frac_frame_update * num);
-            if(j < par.min_removed_per_pass) {j = par.min_removed_per_pass;}
-            if(j < 1) {j = 1;}
-            if(j > num - 1) {j = num - 1;}
+            const long j = hbt_unbind_limit_rank(par, num);
             std::nth_element(work, work + j, work + num, std::greater<double>());
             const double energy_limit = work[j];
             long keep = 0;
