@@ -1,41 +1,82 @@
 # Stella cosmological zoom of a small dwarf galaxy
 # ComovingIntegrationOn 1 in the parameter file; the UV background (TREECOOL, copied from data/cooling if the run
 # directory has none) reaches the chemistry only where SGChem reads the UV background; the tree is built on the
-# periodic box with the PM grid and a nested PM grid around the zoom region.
-STELLA_DEFAULTS
+# periodic box with the PM grid and a nested PM grid around the zoom region. No radiation pressure and no
+# GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES (zoom reference).
+# Complete: every switch of the model is an active line. [SD] = switched on by STELLA_DEFAULTS (precompiler_logic.h), written
+# out here; [SG] = set by the SGChem module itself (cooling/sgchem/sgchem_config.h) from SGCHEM, METALS and the TreeCol flags
+# whatever this file says: listed so the file shows the whole model, deleting such a line does not turn it off.
+# The flags precompiler_logic.h derives from these are named at the end (comments: they are not set by hand).
+STELLA_DEFAULTS                         # the Stella model; the code reads the name itself (begrun banner, a build check)
+## hydro and gravity
+HYDRO_MESHLESS_FINITE_MASS              # MFM hydro
+MAGNETIC                                # MHD
+MHD_B_SET_IN_PARAMS                     # initial uniform B from the params (BiniX/Y/Z)
+ADAPTIVE_GRAVSOFT_FORALL=1              # adaptive softening for gas only; stars at fixed SofteningStars
+EVALPOTENTIAL                           # gravitational potential (energy books, outputs)
+TIDAL_TIMESTEP_CRITERION                # [SD] tidal-tensor timestep limit
+DO_DENSITY_AROUND_NONGAS_PARTICLES      # [SD] kernel lengths and densities around stars (feedback kernels)
+BOX_PERIODIC                            # periodic box
+PMGRID=256                              # PM grid for the long-range gravity
+PM_PLACEHIGHRESREGION=1+2               # nested PM grid around the zoom region (types 1 and 2)
+## star formation
+GALSF                                   # [SD] star formation
+GALSF_SINGLE_STARS_FROM_IMF             # [SD] single stars with masses drawn from the IMF
+GALSF_SINGLE_STARS_EVOLUTION_TABLES     # [SD] stellar evolution from the stella-tables tables
+GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS  # [SD] a new star collects its drawn mass from the gas around it
+GALSF_SINGLE_STARS_SF_CRITERION         # [SD] Stella star-formation criterion
+GALSF_SINGLE_STARS_POPIII               # Pop III channel in gas below PopIII_Zcrit_solar
+## feedback
+GALSF_FB_MECHANICAL                     # [SD] mechanical feedback (SNe, winds, AGB, Type Ia)
+GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS # [SD] feedback shared over the source kernel, weights mass x kernel
 GALSF_SINGLE_STARS_WINDS                # stellar winds during the stars' lives (not part of STELLA_DEFAULTS)
-SGCHEM
-CHEMISTRYNETWORK=17                 # zoom: primordial H/He + D/HD + CO
-SGCHEM_PRIMORDIAL_HELIUM            # zoom: He/H = 0.079 (Y = 0.24), X_H = 0.76
-SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS  # zoom: H- photodetachment from the stellar band fields
-SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS  # zoom: grain heating and the H- rate read the stars' NUV and optical light without radiation pressure (stella_dev zoom: RT_NUV, RT_OPTICAL_NIR)
-GALSF_SINGLE_STARS_POPIII           # zoom: Pop III channel in gas below PopIII_Zcrit_solar (the Remy-Ruyer+14 dust-to-gas ratio comes with STELLA_DEFAULTS)
-METALS
-GALSF_RESOLVEDISM_TREECOL_PIXELS=12
-GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES
-HYDRO_MESHLESS_FINITE_MASS
-MAGNETIC
-MHD_B_SET_IN_PARAMS
-TURB_DIFF_METALS
-GALSF_SINGLE_STARS_27_ELEMENT_YIELDS
-GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-GALSF_FB_PHOTOIONIZATION_PER_DIRECTION
-CR_SCALE_WITH_G0                    # zoom: SGChem cosmic-ray rate clamp(G0/1.7 x SGChemCosmicRayIonRate, 1e-21, 2e-16), as stella_dev
-SGCHEM_COSMIC_RAYS_ZERO_BEFORE_FIRST_STAR  # zoom: that rate is 0 until the first star of the run has formed (or stars are in the IC or snapshot)
-ADAPTIVE_GRAVSOFT_FORALL=1
-EVALPOTENTIAL
-BOX_PERIODIC
-PMGRID=256
-PM_PLACEHIGHRESREGION=1+2
-INPUT_POSITIONS_IN_DOUBLE              # positions of a large box need more than float precision
+GALSF_SINGLE_STARS_TYPE_IA              # [SD] Type Ia supernovae of white-dwarf remnants
+GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER  # [SD] a Type Ia is the table's M_Ch of Ia matter
+GALSF_FB_PHOTOIONIZATION_PER_DIRECTION  # photoionisation per HEALPix direction
+GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP  # [SD] every ionising star solves every step, overlaps in star ID order
+## radiation (TreeCol)
+GALSF_RESOLVEDISM_TREECOL_PIXELS=12     # TreeCol columns in 12 HEALPix pixels from the gravity walk
+GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES  # stellar band fluxes per pixel from the tree (the FUV field)
+RT_TREECOL_DUST_WEIGHTED                # [SG] per-pixel dust columns
+RT_TREECOL_H2_CO                        # [SG] per-pixel H2 and CO columns
+GALSF_RESOLVEDISM_G0_VARIABLE           # [SG] per-pixel FUV field from the stellar band fluxes
+## chemistry, cooling and metals
+COOLING                                 # [SD] radiative cooling
+COOLING_OPERATOR_SPLIT                  # [SD] cooling operator-split from the hydro
+COOL_METAL_LINES_BY_SPECIES             # [SD] metal-line cooling by species
+SGCHEM                                  # SGChem non-equilibrium chemistry
+CHEMISTRYNETWORK=17                     # network 17: primordial H/He + D/HD + CO
+SGCHEM_PRIMORDIAL_HELIUM                # He/H = 0.079 (Y = 0.24), X_H = 0.76
+SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS  # H- photodetachment from the stellar band fields
+SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS   # grain heating and H- read the stars' NUV/optical light without radiation pressure
+CR_SCALE_WITH_G0                        # cosmic-ray rate clamp(G0/1.7 x SGChemCosmicRayIonRate, 1e-21, 2e-16)
+SGCHEM_COSMIC_RAYS_ZERO_BEFORE_FIRST_STAR  # that rate is 0 until the first star (or stars in the IC or snapshot)
+SGCHEM_DGR_REMY_RUYER14                 # [SD] dust-to-gas ratio of Remy-Ruyer+14 below 0.26 Zsun
+WSS_CIE_COOL                            # [SG] WSS CIE metal-line cooling above 1e4 K
+CO_SHIELDING                            # [SG] CO self- and H2 cross-shielding (Visser+09)
+SGCHEM_CELL_GRAIN_HEATING_FIELD         # [SG] grain heating from the cell's field
+GALSF_RESOLVEDISM_METALS_INDIVIDUAL     # [SG] chemistry element abundances from the cell metals
+METALS                                  # metals
+GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY  # [SD] an IC Metallicity sets the total Z of the solar element pattern
+TURB_DIFF_METALS                        # turbulent metal diffusion
+GALSF_SINGLE_STARS_27_ELEMENT_YIELDS    # 27-element yields from the tables
+GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS # metal tracers by source (SN, AGB, winds, Type Ia)
+## outputs
+INPUT_POSITIONS_IN_DOUBLE               # positions of a large box need more than float precision
 OUTPUT_TEMPERATURE
 OUTPUT_GRADIENT_VEL
 OUTPUT_TIMESTEP
 OUTPUT_COOLRATE
 OUTPUT_INDIVIDUAL_COOLRATES
 OUTPUT_SGCHEM_RADIATION_FIELDS
-OUTPUT_MASS_METAL_ENERGY_LEDGER
-GALSF_SINGLE_STARS_EVENT_LOGS
+OUTPUT_MASS_METAL_ENERGY_LEDGER         # mass, metal and energy books (ledger.txt)
+GALSF_SINGLE_STARS_EVENT_LOGS           # per-event logs of the single stars
+## derived by precompiler_logic.h from the lines above (not set by hand; the run prints them under the effective settings):
+#   ADAPTIVE_GRAVSOFT_FORGAS ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY
+#   GALSF_GENERATIONS HYDRO_FIX_MESH_MOTION MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION METALS_EXACT_PAIRWISE_EXCHANGE
+#   METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING RT_GENERIC_USER_FREQ RT_LYMAN_WERNER RT_NUV RT_OPTICAL_NIR RT_PHOTOELECTRIC
+#   RT_SEPARATELY_TRACK_LUMPOS RT_SOURCES RT_SPEEDOFLIGHT_REDUCTION SINK_CALC_DISTANCES SLOPE_LIMITER_TOLERANCE
+#   STARS_APPROACH_TIMESTEP STOP_WHEN_BELOW_MINTIMESTEP WAKEUP_TARGET_BIN_PARAMETER
 # split and merge thresholds are 2.01 x the largest and 0.49 x the smallest gas mass in the IC (init.cc); a zoom IC
 # carries gas of several masses, so set them from the target cell mass instead (code units, 1e10 Msun/h per unit):
 #MERGE_SPLIT_HARDCODE_MAX_MASS=(2.01*1.0e-10)

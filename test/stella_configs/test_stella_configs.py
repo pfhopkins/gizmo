@@ -36,7 +36,8 @@ def run_check(*files):
 
 
 def test_every_setting_is_read():
-    r = run_check(*sorted(CFG.glob("Config_stella_*.sh")), CFG / "Template_Config_stella.sh", *sorted(CFG.glob("*.params")))
+    r = run_check(*sorted(CFG.glob("Config_stella_*.sh")), *sorted((CFG / "acceptance").glob("Config_*.sh")), CFG / "Template_Config_stella.sh",
+                  *sorted(CFG.glob("*.params")))
     assert r.returncode == 0, r.stdout
 
 
@@ -55,7 +56,7 @@ def par(name):
 
 def test_setups():
     for c in ("default", "cloud", "galaxy", "zoom", "tallbox"):
-        assert re.search(r"^STELLA_DEFAULTS$", (CFG / f"Config_stella_{c}.sh").read_text(), re.M), c
+        assert "STELLA_DEFAULTS" in active_flags(CFG / f"Config_stella_{c}.sh"), c
     z = par("stella_zoom.params")
     assert z["ComovingIntegrationOn"] == "1" and float(z["TimeBetSnapshot"]) > 1.0 and float(z["OmegaBaryon"]) > 0
     for p in ("stella_cloud.params", "stella_galaxy.params", "stella_tallbox.params"):
@@ -103,9 +104,9 @@ RADP = ("GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_FB_FIRE_RT_LOCALRP", "G
 WITH_RADP = ("cloud", "default", "galaxy", "tallbox")  # stella_dev: cloud, default, tallbox; the zoom reference has none (Uli 2026-11-18)
 
 
-def macros(tmp_path, lines):
+def macros(tmp_path, lines, extra_include=""):
     """the macros a build of these Config.sh lines sees: GIZMO_config.h as file_io/prepare-config.perl writes it, then
-    declarations/precompiler_logic.h through the C preprocessor"""
+    declarations/precompiler_logic.h (and extra_include) through the C preprocessor"""
     hdr = ["#ifndef GIZMO_config_H", "#define GIZMO_config_H"]
     for l in lines:
         f = l.split()
@@ -113,10 +114,11 @@ def macros(tmp_path, lines):
             k, _, v = f[0].partition("=")
             hdr.append(f"#define {k} {v}")
     (tmp_path / "GIZMO_config.h").write_text("\n".join(hdr + ["#endif"]) + "\n")
-    (tmp_path / "probe.cc").write_text('#include "GIZMO_config.h"\n#include "declarations/precompiler_logic.h"\n')
+    (tmp_path / "probe.cc").write_text('#include "GIZMO_config.h"\n#include "declarations/precompiler_logic.h"\n' +
+                                       (f'#include "{extra_include}"\n' if extra_include else ""))
     r = subprocess.run(["c++", "-std=c++20", "-E", "-dM", f"-I{tmp_path}", f"-I{REPO / 'src'}", str(tmp_path / "probe.cc")],
                        capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr[-2000:]
+    assert r.returncode == 0 and not r.stderr, r.stderr[-2000:]
     return {l.split()[1].split("(")[0] for l in r.stdout.splitlines() if l.startswith("#define ")}
 
 
@@ -180,3 +182,52 @@ def test_no_environment_options_or_abort(tree):
     bad = [f"{f.relative_to(REPO)}:{i + 1}" for f in files for i, l in enumerate(f.read_text(errors="replace").splitlines())
            if re.search(r"\bgetenv\s*\(|\bMPI_Abort\s*\(", l.split("//")[0])]
     assert not bad, bad
+
+
+COMPLETE_CONFIGS = sorted(CFG.glob("Config_stella_*.sh")) + sorted((CFG / "acceptance").glob("Config_set*.sh"))
+SGCHEM_CONFIG = "cooling/sgchem/sgchem_config.h"
+SET1_OFF = {"GALSF_SINGLE_STARS_WINDS", "GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_SINGLE_STARS_TYPE_IA",
+            "GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER"}
+
+
+def sgchem_switches():
+    """the switches sgchem_config.h sets: its empty #defines (the values NPIX, NSIDE, SGCHEM_SOLAR_Z, SGCHEM_DEPL_* are not switches)"""
+    return {m.group(1) for l in (REPO / "src" / SGCHEM_CONFIG).read_text().splitlines()
+            for m in [re.match(r"^\s*#\s*define\s+([A-Z][A-Z0-9_]+)\s*(/\*.*)?$", l)] if m} - {"SGCHEM_CONFIG_H"}
+
+
+def template_names():
+    """option names as file_io/prepare-config.perl reads them from Template_Config.sh"""
+    return {m.group(1) for l in (REPO / "src" / "Template_Config.sh").read_text().splitlines()
+            for m in [re.match(r"^\s*#*\s*([A-Z][A-Z0-9_]{2,})(\s|=|$)", l)] if m}
+
+
+@pytest.mark.parametrize("config", COMPLETE_CONFIGS, ids=lambda p: p.name)
+def test_config_is_complete(tmp_path, config):
+    """every switch of the model is an active line: STELLA_DEFAULTS adds nothing to the lines (set 1, without it, lacks only the
+    Type Ia pair it would add), the SGChem switches listed are exactly those sgchem_config.h sets for these flags, and the comment
+    block at the end names exactly the options precompiler_logic.h derives from them"""
+    lines = config.read_text().splitlines()
+    act = active_flags(config)
+    without_sd = [l for l in lines if l.split("#")[0].strip() != "STELLA_DEFAULTS"]
+    with_sd = without_sd + ["STELLA_DEFAULTS"]
+    m = macros(tmp_path, without_sd)
+    added = macros(tmp_path, with_sd) - m - {"STELLA_DEFAULTS"}
+    if "STELLA_DEFAULTS" in act:
+        assert not added, f"STELLA_DEFAULTS still switches on {sorted(added)}: write them out in {config.name}"
+    else:
+        assert added == {"GALSF_SINGLE_STARS_TYPE_IA", "GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER"}, sorted(added)
+    sg = sgchem_switches()
+    module = macros(tmp_path, [l for l in lines if l.split("#")[0].strip() not in sg], SGCHEM_CONFIG) & sg
+    assert act & sg == module, f"SGChem switches: listed {sorted(act & sg)}, set by {SGCHEM_CONFIG} {sorted(module)}"
+    i = next(k for k, l in enumerate(lines) if l.startswith("## derived by precompiler_logic.h"))
+    named = [w for l in lines[i + 1:] if l.startswith("#   ") for w in l[1:].split()]
+    assert named == sorted((macros(tmp_path, lines) & template_names()) - act), "derived block out of date"
+
+
+@pytest.mark.parametrize("c", ["cloud", "default", "tallbox"])
+def test_acceptance_sets(c):
+    """set 2 is the production config, set 1 is set 2 without winds, radiation pressure and Type Ia (and so without STELLA_DEFAULTS)"""
+    set1, set2 = (active_flags(CFG / "acceptance" / f"Config_set{k}_{c}.sh") for k in (1, 2))
+    assert set2 == active_flags(CFG / f"Config_stella_{c}.sh")
+    assert set1 == set2 - SET1_OFF - {"STELLA_DEFAULTS"}

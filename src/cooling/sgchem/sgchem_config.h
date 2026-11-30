@@ -4,7 +4,9 @@
    With GALSF_RESOLVEDISM_TREECOL_PIXELS the gravity walk gives per-pixel dust, H2 and CO columns (and, with
    ..._STELLAR_BAND_FLUXES, the stellar field per pixel); without it the chemistry is optically thin (no dust, H2 or CO
    shielding) under a uniform field. TEST_SGCHEM_ONEZONE_WITH_12_PIXEL_COLUMNS gives the standalone
-   one-zone drivers the 12-pixel input layout of the Fortran reference; GIZMO builds reject it (sgchem.cc). */
+   one-zone drivers the 12-pixel input layout of the Fortran reference; GIZMO builds reject it (sgchem.cc).
+   The Stella Configs (scripts/stella) list the switches set here as Config lines too: identical empty definitions. Deleting
+   such a line does not turn the switch off; test/stella_configs checks that the lines match what this header sets. */
 #ifndef SGCHEM_CONFIG_H
 #define SGCHEM_CONFIG_H
 

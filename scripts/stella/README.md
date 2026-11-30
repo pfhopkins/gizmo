@@ -2,8 +2,13 @@
 
 `Config_stella_{default,cloud,galaxy,zoom,tallbox}.sh`, `stella_{cloud,galaxy,zoom,tallbox}.params`: the production
 set in this tree's flag and parameter names; `Template_Config_stella.sh` lists the options of the paper runs
-(CR fluid, KETJU, nets 15 and 17, moment transport). `STELLA_DEFAULTS` is the default set; the configs add the
-opt-ins for the production runs: `GALSF_FB_PHOTOIONIZATION_PER_DIRECTION`, `GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES` (the deposit before the forces; not in the zoom), and radiation pressure
+(CR fluid, KETJU, nets 15 and 17, moment transport). The configs are complete: every switch of the model is an active line,
+grouped (hydro and gravity, star formation, feedback, radiation, chemistry/cooling/metals, outputs). The flags `STELLA_DEFAULTS`
+switches on (`[SD]`) are written out; the `STELLA_DEFAULTS` line stays because the code reads the name (begrun banner, a build
+check). The SGChem module's own switches (`[SG]`, set in `src/cooling/sgchem/sgchem_config.h` from SGCHEM, METALS and the TreeCol
+flags) are listed too; deleting such a line does not turn it off. The flags `precompiler_logic.h` derives from the lines are named
+in a comment block at the end (setting them by hand can stop the build). `test/stella_configs` checks all three. Acceptance
+configs and parameter files: `acceptance/`. The configs add these opt-ins to `STELLA_DEFAULTS` for the production runs: `GALSF_FB_PHOTOIONIZATION_PER_DIRECTION`, `GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES` (the deposit before the forces; not in the zoom), and radiation pressure
 (`GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS`, disjoint bands as stella_dev's `GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT`) in cloud, default, galaxy and tall box; the zoom has no radiation pressure (zoom reference, Uli 2026-11-18).
 Set `InitCondFile` (and `BoxSize` for the zoom) in the params. `StellarTablesFile` and `SGChemTablesPath` stay `SET_ME`:
 GIZMO then reads the tables from the cache of `scripts/get_stella_deps.sh`.

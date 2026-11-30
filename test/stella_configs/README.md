@@ -7,7 +7,7 @@ Static test of the production set in `scripts/stella`: `Config_stella_{default,c
   `begrun.cc`. GIZMO only warns about an unknown parameter and ignores an unknown flag, so nothing may be set that the code
   does not read. `MULTIPLEDOMAINS`, `NO_ISEND_IRECV_IN_DOMAIN`, `MaxMemSize` and `BufferSize` were taken out for this reason.
 - `test_checker_reports_unread`: the checker names an unknown flag and an unknown parameter and exits 1.
-- `test_setups`: the four setups start from `STELLA_DEFAULTS`; only the zoom is comoving, with `TimeBetSnapshot` > 1.
+- `test_setups`: the five setups carry the `STELLA_DEFAULTS` line; only the zoom is comoving, with `TimeBetSnapshot` > 1.
 
 Limit: a flag read somewhere in `src/` can still be inert in this combination; the check is by name.
 The zoom needs the SGChem UV background (comoving floor): SGChem stops on `ComovingIntegrationOn` without it.
@@ -20,3 +20,9 @@ The zoom needs the SGChem UV background (comoving floor): SGChem stops on `Comov
   `STELLA_DEFAULTS` alone sets none.
 
 `test_zoom_cr_rate_scales_with_g0`: the zoom build defines CR_SCALE_WITH_G0, as stella_dev's zoom configuration (GKS-26).
+- `test_config_is_complete`: every Stella and acceptance Config lists every switch of the model as an active line:
+  `STELLA_DEFAULTS` adds nothing to the lines (set 1, which has no `STELLA_DEFAULTS`, lacks only the Type Ia pair it would add); the
+  SGChem switches listed are exactly those `cooling/sgchem/sgchem_config.h` sets for the other flags; the derived-flags comment
+  block at the end names exactly the options `precompiler_logic.h` derives. A new switch in `STELLA_DEFAULTS` fails this test until
+  the Configs list it. `test_acceptance_sets`: set 2 = the production Config, set 1 = set 2 without winds, radiation pressure and
+  Type Ia.

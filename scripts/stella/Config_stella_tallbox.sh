@@ -1,33 +1,73 @@
 # Stella tall box: the usual set with the uniform FUV field and CR rate scaled with the recent SFR (no band fluxes), radiation
 # pressure at the star, x/y-periodic gravity by 2D Ewald plus the Hu+21 potential
-STELLA_DEFAULTS
+# Complete: every switch of the model is an active line. [SD] = switched on by STELLA_DEFAULTS (precompiler_logic.h), written
+# out here; [SG] = set by the SGChem module itself (cooling/sgchem/sgchem_config.h) from SGCHEM, METALS and the TreeCol flags
+# whatever this file says: listed so the file shows the whole model, deleting such a line does not turn it off.
+# The flags precompiler_logic.h derives from these are named at the end (comments: they are not set by hand).
+STELLA_DEFAULTS                         # the Stella model; the code reads the name itself (begrun banner, a build check)
+## hydro and gravity
+HYDRO_MESHLESS_FINITE_MASS              # MFM hydro
+MAGNETIC                                # MHD
+MHD_B_SET_IN_PARAMS                     # initial uniform B from the params (BiniX/Y/Z)
+ADAPTIVE_GRAVSOFT_FORALL=1              # adaptive softening for gas only; stars at fixed SofteningStars
+EVALPOTENTIAL                           # gravitational potential (energy books, outputs)
+TIDAL_TIMESTEP_CRITERION                # [SD] tidal-tensor timestep limit
+DO_DENSITY_AROUND_NONGAS_PARTICLES      # [SD] kernel lengths and densities around stars (feedback kernels)
+BOX_PERIODIC                            # periodic box
+BOX_LONG_Z=20                           # box 20 times taller in z
+BOX_OUTFLOW_Z                           # outflow boundaries in z
+GRAVITY_PERIODIC_XY                     # 2D Ewald x/y-periodic gravity (exact sheet field)
+GRAVITY_ANALYTIC_TALLBOX_HU21           # Hu+21 stellar disk + vertical NFW at R0
+## star formation
+GALSF                                   # [SD] star formation
+GALSF_SINGLE_STARS_FROM_IMF             # [SD] single stars with masses drawn from the IMF
+GALSF_SINGLE_STARS_EVOLUTION_TABLES     # [SD] stellar evolution from the stella-tables tables
+GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS  # [SD] a new star collects its drawn mass from the gas around it
+GALSF_SINGLE_STARS_SF_CRITERION         # [SD] Stella star-formation criterion
+## feedback
+GALSF_FB_MECHANICAL                     # [SD] mechanical feedback (SNe, winds, AGB, Type Ia)
+GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS # [SD] feedback shared over the source kernel, weights mass x kernel
+GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES # deposit in the force call, before the hydro forces
 GALSF_SINGLE_STARS_WINDS                # stellar winds during the stars' lives (not part of STELLA_DEFAULTS)
-SGCHEM
-CHEMISTRYNETWORK=5
-METALS
-GALSF_RESOLVEDISM_TREECOL_PIXELS=12
-ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR
-CR_SCALE_WITH_G0
-HYDRO_MESHLESS_FINITE_MASS
-MAGNETIC
-MHD_B_SET_IN_PARAMS
-TURB_DIFF_METALS
-GALSF_SINGLE_STARS_27_ELEMENT_YIELDS
-GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-GALSF_FB_PHOTOIONIZATION_PER_DIRECTION
-GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES
-GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS
-ADAPTIVE_GRAVSOFT_FORALL=1
-EVALPOTENTIAL
+GALSF_SINGLE_STARS_TYPE_IA              # [SD] Type Ia supernovae of white-dwarf remnants
+GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER  # [SD] a Type Ia is the table's M_Ch of Ia matter
+GALSF_FB_PHOTOIONIZATION_PER_DIRECTION  # photoionisation per HEALPix direction
+GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP  # [SD] every ionising star solves every step, overlaps in star ID order
+GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS  # radiation pressure of single stars in the table bands
+## radiation (TreeCol)
+GALSF_RESOLVEDISM_TREECOL_PIXELS=12     # TreeCol columns in 12 HEALPix pixels from the gravity walk
+ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR  # uniform FUV field and CR rate scaled with the recent SFR
+RT_TREECOL_DUST_WEIGHTED                # [SG] per-pixel dust columns
+RT_TREECOL_H2_CO                        # [SG] per-pixel H2 and CO columns
+## chemistry, cooling and metals
+COOLING                                 # [SD] radiative cooling
+COOLING_OPERATOR_SPLIT                  # [SD] cooling operator-split from the hydro
+COOL_METAL_LINES_BY_SPECIES             # [SD] metal-line cooling by species
+SGCHEM                                  # SGChem non-equilibrium chemistry
+CHEMISTRYNETWORK=5                      # network 5: H, H2, CO
+#SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS   # off: on only in the zoom (with radiation pressure the bands reach the chemistry anyway; set 1 keeps stella_dev's set-1 chemistry)
+CR_SCALE_WITH_G0                        # cosmic-ray rate clamp(G0/1.7 x SGChemCosmicRayIonRate, 1e-21, 2e-16)
+SGCHEM_DGR_REMY_RUYER14                 # [SD] dust-to-gas ratio of Remy-Ruyer+14 below 0.26 Zsun
+WSS_CIE_COOL                            # [SG] WSS CIE metal-line cooling above 1e4 K
+CO_SHIELDING                            # [SG] CO self- and H2 cross-shielding (Visser+09)
+SGCHEM_CELL_GRAIN_HEATING_FIELD         # [SG] grain heating from the cell's field
+GALSF_RESOLVEDISM_METALS_INDIVIDUAL     # [SG] chemistry element abundances from the cell metals
+METALS                                  # metals
+GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY  # [SD] an IC Metallicity sets the total Z of the solar element pattern
+TURB_DIFF_METALS                        # turbulent metal diffusion
+GALSF_SINGLE_STARS_27_ELEMENT_YIELDS    # 27-element yields from the tables
+GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS # metal tracers by source (SN, AGB, winds, Type Ia)
+## outputs
 OUTPUT_TEMPERATURE
 OUTPUT_GRADIENT_VEL
 OUTPUT_TIMESTEP
 OUTPUT_COOLRATE
 OUTPUT_INDIVIDUAL_COOLRATES
-OUTPUT_MASS_METAL_ENERGY_LEDGER
-GALSF_SINGLE_STARS_EVENT_LOGS
-BOX_PERIODIC
-BOX_LONG_Z=20
-BOX_OUTFLOW_Z
-GRAVITY_PERIODIC_XY                 # 2D Ewald x/y-periodic gravity (exact sheet field)
-GRAVITY_ANALYTIC_TALLBOX_HU21       # Hu+21 stellar disk + vertical NFW at R0
+OUTPUT_MASS_METAL_ENERGY_LEDGER         # mass, metal and energy books (ledger.txt)
+GALSF_SINGLE_STARS_EVENT_LOGS           # per-event logs of the single stars
+## derived by precompiler_logic.h from the lines above (not set by hand; the run prints them under the effective settings):
+#   ADAPTIVE_GRAVSOFT_FORGAS ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING GALSF_FB_FIRE_RT_LOCALRP
+#   GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY GALSF_GENERATIONS GRAVITY_NOT_PERIODIC HYDRO_FIX_MESH_MOTION
+#   MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION METALS_EXACT_PAIRWISE_EXCHANGE METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING
+#   RT_SPEEDOFLIGHT_REDUCTION SINK_CALC_DISTANCES SLOPE_LIMITER_TOLERANCE STARS_APPROACH_TIMESTEP STOP_WHEN_BELOW_MINTIMESTEP
+#   WAKEUP_TARGET_BIN_PARAMETER

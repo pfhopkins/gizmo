@@ -77,3 +77,6 @@ sources, one particle read per active particle. Memory: +8 B per gas
 cell in the cell struct (368 vs 360 B), +8 B per local gas cell in the claim buffer from the first solve, about 200 kB
 per rank of histogram pool; nothing per particle; 4 B per single star (birth density); 160 B per live ionising source on
 every rank (front table).
+
+Variant: `Config_photoion_every_step.sh` is this Config with `GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP` (the scheme `STELLA_DEFAULTS` sets): copy it to
+`Config.sh` to run the test with every source solving at every step (the `PhotoionMaxTimestep` cap and the quarter-step star then do not apply).
