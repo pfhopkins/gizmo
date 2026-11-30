@@ -6,6 +6,13 @@
 #include <cstdio>
 #include "src/cooling/sgchem/sgchem_hminus_bands.h"
 
+// the rate as GIZMO evaluates it: band means computed once on the host, then the device-callable rate
+static double band_rate(double u_opt, double u_nuv, double u_fuv)
+{
+    double a[3]; sgchem_hminus_band_means(a);
+    return sgchem_hminus_rate_from_bands(a, u_opt, u_nuv, u_fuv);
+}
+
 static const double H = 6.62607015e-27, KB = 1.380649e-16, EV = 1.602176634e-12, C = 2.99792458e10;
 
 // energy density of a blackbody shape u_nu = A nu^3/(e^{h nu/kT}-1) between E_lo and E_hi [eV], and its direct rate
@@ -23,7 +30,7 @@ static double rate_ratio(double T, double *k_per_G0)
 {
     double uo, ko, un, kn, uf, kf;
     bb_band(T, 1.0, 0.4133, 3.444, &uo, &ko); bb_band(T, 1.0, 3.444, 6.0, &un, &kn); bb_band(T, 1.0, 6.0, 13.6, &uf, &kf);
-    double k_direct = ko + kn + kf, k_band = sgchem_hminus_rate_from_bands(uo, un, uf);
+    double k_direct = ko + kn + kf, k_band = band_rate(uo, un, uf);
     *k_per_G0 = k_band / (uf / 5.257e-14); // per Habing G0 in 6-13.6 eV
     return k_band / k_direct;
 }
@@ -46,8 +53,8 @@ TEST_CASE("band rate against the direct blackbody integral") {
 }
 
 TEST_CASE("linear in the band energies, zero without light") {
-    CHECK(sgchem_hminus_rate_from_bands(0, 0, 0) == 0);
-    CHECK_CLOSE(sgchem_hminus_rate_from_bands(2e-14, 4e-15, 6e-15), 2 * sgchem_hminus_rate_from_bands(1e-14, 2e-15, 3e-15), 1e-20);
+    CHECK(band_rate(0, 0, 0) == 0);
+    CHECK_CLOSE(band_rate(2e-14, 4e-15, 6e-15), 2 * band_rate(1e-14, 2e-15, 3e-15), 1e-20);
 }
 
 TEST_MAIN()

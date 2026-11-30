@@ -38,12 +38,19 @@ KOKKOS_INLINE_FUNCTION double sgchem_hminus_band_mean(double E_lo_eV, double E_h
     return a / w;
 }
 
-/* rate [s^-1] from the band energy densities [erg cm^-3]: optical/NIR 0.4133-3.444 eV, NUV 3.444-6 eV, FUV 6-13.6 eV */
-KOKKOS_INLINE_FUNCTION double sgchem_hminus_rate_from_bands(double u_opt, double u_nuv, double u_fuv)
+/* the three band means <sigma/(h nu)> [cm^2 erg^-1] (optical/NIR, NUV, FUV), computed once on the host and passed to the
+   rate below (device code cannot hold run-time initialised statics) */
+inline void sgchem_hminus_band_means(double a[3])
 {
-    static const double a_opt = sgchem_hminus_band_mean(0.4133, 3.444, SGCHEM_HM_BAND_SED_TEMP_K);
-    static const double a_nuv = sgchem_hminus_band_mean(3.444, 6.0, SGCHEM_HM_BAND_SED_TEMP_K);
-    static const double a_fuv = sgchem_hminus_band_mean(6.0, 13.6, SGCHEM_HM_BAND_SED_TEMP_K);
-    return 2.99792458e10 * (u_opt * a_opt + u_nuv * a_nuv + u_fuv * a_fuv);
+    a[0] = sgchem_hminus_band_mean(0.4133, 3.444, SGCHEM_HM_BAND_SED_TEMP_K);
+    a[1] = sgchem_hminus_band_mean(3.444, 6.0, SGCHEM_HM_BAND_SED_TEMP_K);
+    a[2] = sgchem_hminus_band_mean(6.0, 13.6, SGCHEM_HM_BAND_SED_TEMP_K);
+}
+
+/* rate [s^-1] from the band energy densities [erg cm^-3]: optical/NIR 0.4133-3.444 eV, NUV 3.444-6 eV, FUV 6-13.6 eV;
+   a: the band means of sgchem_hminus_band_means */
+KOKKOS_INLINE_FUNCTION double sgchem_hminus_rate_from_bands(const double *a, double u_opt, double u_nuv, double u_fuv)
+{
+    return 2.99792458e10 * (u_opt * a[0] + u_nuv * a[1] + u_fuv * a[2]);
 }
 #endif

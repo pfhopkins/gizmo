@@ -70,7 +70,7 @@ int main(int argc, char** argv)
         for (int b = 0; b < 3; b++) ub[b] *= norm;
         k_hm_direct *= norm;
         c.G0 = fG0;
-        if (hm_bands) c.hm_detach_stellar = sgchem_hminus_rate_from_bands(ub[0], ub[1], ub[2]); else c.G0_hm_isrf = fG0;
+        if (hm_bands) {double a[3]; sgchem_hminus_band_means(a); c.hm_detach_stellar = sgchem_hminus_rate_from_bands(a, ub[0], ub[1], ub[2]);} else c.G0_hm_isrf = fG0;
     }
     c.cosmic_ray_ion_rate = 1e-21;        // CR_SCALE_WITH_G0 floor at G0 = 0
     c.dust_to_gas_ratio = Z * (rr14 ? sgchem_dgr_rr14_over_linear(Z) : 1.0);   // solar units, DGRnormalized = 1

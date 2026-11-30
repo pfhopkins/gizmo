@@ -62,6 +62,9 @@ void chem_cxx_tables_init(const struct ChemInitParams* p)
 #if defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION)
     g_sg->rt_r_h2 = sgchem_rt_h2_ratio();   /* sgchem_rt_init ran before the tables */
 #endif
+#ifdef SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS
+    sgchem_hminus_band_means(g_sg->hm_band_mean);
+#endif
 
     // init-time constants; per-cell fields are overwritten in chem_cxx_begin_cell
     ChemCell& c = g_sg->tmpl;

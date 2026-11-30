@@ -30,6 +30,7 @@ struct SGChemDeviceData {
     ChemTables tab;   /* pointers into the shared-memory table storage */
     ChemCell tmpl;    /* init-time constants of every cell; tmpl.tab points at tab */
     double rt_r_h2;   /* RADTRANSFER + RT_CHEM_PHOTOION, network 5: sigma_H2 per molecule / sigma_HI per atom over the ionising bins */
+    double hm_band_mean[3];   /* SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS: H- band means (sgchem_hminus_band_means) */
 };
 const struct SGChemDeviceData *sgchem_device_data(void);   /* host: the start-up copy (chem_gizmo_backend.cc) */
 void chem_cxx_tables_init(const struct ChemInitParams *p);
@@ -534,7 +535,7 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
     { /* stellar 6-13.6 eV = pixel energy above the floor; NUV (3.444-6 eV) and optical (0.4133-3.444 eV) are stellar only */
         double floor_pix = SGCHEM_G0_FLOOR_HABING / NPIX * HABING_EGY_DENSITY_6_13P6EV_CGS, u_fuv_star = 0;
         for(int k = 0; k < NPIX; k++) {u_fuv_star += DMAX(TREECOL_PIXELS_EGY_UV(cell[i], k) - floor_pix, 0.);}
-        in.hm_detach_stellar = sgchem_hminus_rate_from_bands(cell[i].TreeColEgyOPT, cell[i].TreeColEgyNUV, u_fuv_star);
+        in.hm_detach_stellar = sgchem_hminus_rate_from_bands(sg->hm_band_mean, cell[i].TreeColEgyOPT, cell[i].TreeColEgyNUV, u_fuv_star);
         in.G0_hm_isrf = DMAX(in.G0 - u_fuv_star / HABING_EGY_DENSITY_6_13P6EV_CGS, 0.);
     }
 #endif
