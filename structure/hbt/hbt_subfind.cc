@@ -398,25 +398,86 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             lm[i] = my[i].mass; lh[i] = my[i].h; lu[i] = my[i].u; lt[i] = my[i].type; lps[i] = my[i].psub; lpz[i] = my[i].psize;
         }
         std::vector<long> idx;
-        for(long f = 0; f < mycnt;)
+        /* one group: members [f, f + n) of the arrays given (pp, pv, ... indexed from 0); owner: keep the result in this task's rows */
+        auto process = [&](const double *pp, const double *pv, const double *pm, const double *ph, const double *pu, const long long *pps, const long long *ppz,
+                           long f, long n, long long grnr, const hbt_group_collective *coll, bool owner)
         {
-            long e = f; while(e < mycnt && my[e].grnr == my[f].grnr) {e++;}
-            const long n = e - f;
             if((long)idx.size() < n) {const long o = (long)idx.size(); idx.resize(n); for(long i = o; i < n; i++) {idx[i] = i;}}
-            hbt_particles q; q.pos = lp.data() + 3 * f; q.vel = lv.data() + 3 * f; q.mass = lm.data() + f; q.h = lh.data() + f; q.utherm = lu.data() + f;
+            hbt_particles q; q.pos = pp; q.vel = pv; q.mass = pm; q.h = ph; q.utherm = pu;
+            hbt_unbind_params upg = up;
+#ifdef SUBFIND_HBT_PRINT_PROGRESS
+            if(owner) {upg.progress_seconds = 60; upg.progress_min_len = 100000;}
+            if(owner && n >= 100000) {printf("SUBFIND_HBT progress: task %d starts group %lld with %ld members%s\n", ThisTask, grnr, n, coll ? " (collective)" : ""); fflush(stdout);}
+#endif
             hbt_group_result r;
-            hbt_process_group(gp, up, tp, q, idx.data(), n, lps.data() + f, lpz.data() + f, phi, n, r);
+            hbt_process_group(gp, upg, tp, q, idx.data(), n, pps, ppz, phi, n, r, coll);
+            if(!owner) {return;}
             cnts[0] += r.ncand; cnts[1] += r.ncand_short; cnts[2] += r.ncand_lost; cnts[3] += r.nfail;
             for(long s = 0; s < r.nsub(); s++)
             {
-                subrow row; memset(&row, 0, sizeof(row)); row.group = my[f].grnr - 1; row.rank = s; row.prev = r.prev_nr[s]; row.from_pool = r.from_pool[s];
+                subrow row; memset(&row, 0, sizeof(row)); row.group = grnr - 1; row.rank = s; row.prev = r.prev_nr[s]; row.from_pool = r.from_pool[s];
                 hbt_subhalo_properties(up, q, idx.data(), lt.data() + f, r.order.data() + r.first[s], r.len[s], r.pot.data(), r.energy.data(), row.p);
                 long long rk = 0;
                 for(long j = r.first[s]; j < r.first[s] + r.len[s]; j++) {if((1 << lt[f + r.order[j]]) & (SUBFIND_HBT_RANK_TYPES)) {myrank[f + j] = rk++;}}
                 cnts[4] += r.len[s]; mysubs.push_back(row);
             }
             for(long j = 0; j < n; j++) {myord[f + j] = r.order[j];}
+        };
+        /* large groups (STL-541): more members than SUBFIND_HBT_LARGE_GROUP_FACTOR x particles / tasks, unbound by all tasks together
+           after the others (bitwise the one-task result); SUBFIND_HBT_ONE_TASK_PER_GROUP keeps every group on its own task */
+        std::vector<long long> lgr;   /* group numbers (1-based) of the large groups, in increasing order */
+#ifndef SUBFIND_HBT_ONE_TASK_PER_GROUP
+        if(NTask > 1)
+        {
+            long long nl = 0;
+            if(ThisTask == 0)
+            {
+                const double large = (SUBFIND_HBT_LARGE_GROUP_FACTOR) * (double)All.TotNumPart / NTask;
+                for(long long g = 0; g < ngtot; g++) {if((double)(gfirst[g + 1] - gfirst[g]) > large) {lgr.push_back(g + 1);}}
+                nl = (long long)lgr.size();
+            }
+            MPI_Bcast(&nl, 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD); lgr.resize(nl);
+            if(nl > 0) {MPI_Bcast(lgr.data(), (int)nl, MPI_LONG_LONG, 0, MPI_COMM_WORLD);}
+        }
+#endif
+        auto is_large = [&lgr](long long g) {return std::binary_search(lgr.begin(), lgr.end(), g);};
+        std::vector<std::pair<long, long> > mylarge;   /* this task's large groups: first member, length */
+        for(long f = 0; f < mycnt;)
+        {
+            long e = f; while(e < mycnt && my[e].grnr == my[f].grnr) {e++;}
+            if(is_large(my[f].grnr)) {mylarge.push_back(std::make_pair(f, e - f));}
+            else {process(lp.data() + 3 * f, lv.data() + 3 * f, lm.data() + f, lh.data() + f, lu.data() + f, lps.data() + f, lpz.data() + f, f, e - f, my[f].grnr, nullptr, true);}
             f = e;
+        }
+        if(!lgr.empty())
+        {
+            hbt_group_collective coll; coll.rank = ThisTask; coll.size = NTask;
+            coll.allgather = [](const std::vector<double> &mine, std::vector<double> &all)
+            {
+                int nmine = (int)mine.size(); std::vector<int> cn(NTask), ds(NTask);
+                MPI_Allgather(&nmine, 1, MPI_INT, cn.data(), 1, MPI_INT, MPI_COMM_WORLD);
+                long long tot = 0; for(int t = 0; t < NTask; t++) {ds[t] = (int)tot; tot += cn[t];}
+                all.resize((size_t)tot + 1);
+                MPI_Allgatherv(mine.data(), nmine, MPI_DOUBLE, all.data(), cn.data(), ds.data(), MPI_DOUBLE, MPI_COMM_WORLD); all.resize((size_t)tot);
+            };
+            size_t k = 0;
+            for(long long g : lgr)
+            {
+                /* owner: the task holding the group; it broadcasts the members to all */
+                long long info[3] = {-1, 0, 0};   /* owner, first member there, length */
+                if(k < mylarge.size() && my[mylarge[k].first].grnr == g) {info[0] = ThisTask; info[1] = mylarge[k].first; info[2] = mylarge[k].second;}
+                long long inf[3]; MPI_Allreduce(info, inf, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+                const int own = (int)inf[0]; const long f = (long)inf[1], n = (long)inf[2]; const bool me = (own == ThisTask);
+                if(me) {k++;}
+                std::vector<double> bp, bv, bm, bh, bu; std::vector<long long> bs, bz;
+                if(!me) {bp.resize(3 * (size_t)n); bv.resize(3 * (size_t)n); bm.resize(n); bh.resize(n); bu.resize(n); bs.resize(n); bz.resize(n);}
+                double *pp = me ? lp.data() + 3 * f : bp.data(), *pv = me ? lv.data() + 3 * f : bv.data(), *pm = me ? lm.data() + f : bm.data(), *ph = me ? lh.data() + f : bh.data(), *pu = me ? lu.data() + f : bu.data();
+                long long *ps = me ? lps.data() + f : bs.data(), *pz = me ? lpz.data() + f : bz.data();
+                MPI_Bcast(pp, (int)(3 * n), MPI_DOUBLE, own, MPI_COMM_WORLD); MPI_Bcast(pv, (int)(3 * n), MPI_DOUBLE, own, MPI_COMM_WORLD);
+                MPI_Bcast(pm, (int)n, MPI_DOUBLE, own, MPI_COMM_WORLD); MPI_Bcast(ph, (int)n, MPI_DOUBLE, own, MPI_COMM_WORLD); MPI_Bcast(pu, (int)n, MPI_DOUBLE, own, MPI_COMM_WORLD);
+                MPI_Bcast(ps, (int)n, MPI_LONG_LONG, own, MPI_COMM_WORLD); MPI_Bcast(pz, (int)n, MPI_LONG_LONG, own, MPI_COMM_WORLD);
+                process(pp, pv, pm, ph, pu, ps, pz, me ? f : 0, n, g, &coll, me);
+            }
         }
     }
     const double t2 = my_second();

@@ -21,6 +21,8 @@
 #include <math.h>
 #include <algorithm>
 #include <functional>
+#include <chrono>
+#include <stdio.h>
 
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
@@ -38,6 +40,8 @@ typedef struct
     long min_removed_per_pass;    /* lower limit of the per-pass removal count (values below 1 count as 1) */
     long min_len;                 /* unbinding stops below this length (the caller discards such sets) */
     int max_iter;                 /* potential evaluations before giving up (status 1) */
+    double progress_seconds;      /* > 0: print a progress line at most this often (sets of >= progress_min_len members); 0: silent */
+    long progress_min_len;
 } hbt_unbind_params;
 
 /* status: 0 done, 1 iteration limit, 2 invalid input; last_removed: entries of removed[] taken out in the last pass
@@ -50,6 +54,7 @@ static inline hbt_unbind_params hbt_unbind_params_default(void)
     hbt_unbind_params p;
     p.G = 1; p.fac_vel_to_phys = 1; p.fac_hubbleflow = 0; p.fac_comov_to_phys = 1; p.box = 0;
     p.frac_frame_update = 0.02; p.frac_potential_update = 0.20; p.min_removed_per_pass = 5; p.min_len = 20; p.max_iter = 500;
+    p.progress_seconds = 0; p.progress_min_len = 100000;
     return p;
 }
 
@@ -122,6 +127,7 @@ static inline long hbt_unbind_ext(const hbt_unbind_params &par, const hbt_partic
     std::sort(d, d + num);
     const double potfac = par.G / par.fac_comov_to_phys;
     long num_removed = 0, totremoved = 0; int recompute_all = 1, iter = 0;
+    const long num0 = num; const auto tstart = std::chrono::steady_clock::now(); double tlast = 0;
     do
     {
         if(recompute_all)
@@ -171,6 +177,11 @@ static inline long hbt_unbind_ext(const hbt_unbind_params &par, const hbt_partic
         }
         while(unbound > 0 && num >= par.min_len && num_removed < par.frac_potential_update * num);
         totremoved = num_removed; info->last_removed = num_removed; info->iterations = ++iter;
+        if(par.progress_seconds > 0 && num0 >= par.progress_min_len)
+        {
+            const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - tstart).count();
+            if(now - tlast >= par.progress_seconds || num_removed == 0) {printf("SUBFIND_HBT progress: set of %ld: potential evaluation %d, bound %ld, removed %ld, %.1f s\n", num0, iter, num, num_removed, now); fflush(stdout); tlast = now;}
+        }
         if(info->status != 0) {break;}
         if(iter > par.max_iter) {info->status = 1; break;}
         if(recompute_all) {if(totremoved > 0) {recompute_all = 0;}}

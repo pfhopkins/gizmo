@@ -29,6 +29,31 @@ typedef struct
 
 static inline hbt_group_params hbt_group_params_default(void) {hbt_group_params p; p.min_len = 20; p.background_by_prevlen = 1; return p;}
 
+/* Collective processing of one group by several ranks that all hold the whole group (STL-541): candidate c is unbound on rank
+   c mod size, the background with the potential targets split over the ranks; every rank ends with the same result, bitwise the
+   one-rank result. allgather(mine, all): all = the ranks' vectors concatenated in rank order (MPI supplied by the caller). */
+struct hbt_group_collective
+{
+    int rank = 0, size = 1;
+    std::function<void(const std::vector<double> &, std::vector<double> &)> allgather;
+};
+
+/* potential provider evaluating the targets in contiguous chunks, one per rank, then exchanging the values */
+template <typename Prov>
+struct hbt_split_provider
+{
+    const Prov *p; const hbt_group_collective *c;
+    void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const
+    {
+        const long i0 = (long)((long long)ntgt * c->rank / c->size), i1 = (long)((long long)ntgt * (c->rank + 1) / c->size);
+        p->sum_part(tgt, ntgt, src, nsrc, out, i0, i1);
+        std::vector<double> mine(i1 - i0), all;
+        for(long i = i0; i < i1; i++) {mine[i - i0] = out[tgt[i]];}
+        c->allgather(mine, all);
+        for(long i = 0; i < ntgt; i++) {out[tgt[i]] = all[i];}   /* the chunks are contiguous and in rank order */
+    }
+};
+
 struct hbt_group_result
 {
     /* per member (list position) */
@@ -49,8 +74,10 @@ struct hbt_group_result
    (HBT_NONE: none) and previous size of that subhalo for member i. q's arrays are indexed by particle. */
 template <typename Kernel>
 static inline void hbt_process_group(const hbt_group_params &gp, const hbt_unbind_params &up, const hbt_tree_params &tp, const hbt_particles &q, const long *idx, long n,
-                                     const long long *prev_sub, const long long *prev_size, const Kernel &phi, long npart_arrays, hbt_group_result &res)
+                                     const long long *prev_sub, const long long *prev_size, const Kernel &phi, long npart_arrays, hbt_group_result &res,
+                                     const hbt_group_collective *coll = nullptr)
 {
+    const bool col = coll && coll->size > 1;
     res = hbt_group_result();
     res.sub.assign(n, -1); res.pot.assign(n, 0.); res.energy.assign(n, 0.);
     if(n <= 0) {return;}
@@ -89,36 +116,70 @@ static inline void hbt_process_group(const hbt_group_params &gp, const hbt_unbin
     struct sub {long long prev; std::vector<long> mem; char pool;};
     std::vector<sub> subs;
     std::vector<char> assigned(n, 0);
-    auto unbind_set = [&](const std::vector<long> &set, long long prevnr, char pool) -> int
+    /* outcome of one set: st 0 too short or dissolved, 1 a subhalo, 2 failed unbinding; members (list positions) with potential and energy */
+    struct outcome {int st = 0; std::vector<long> mem; std::vector<double> pot, en;};
+    auto run_set = [&](const std::vector<long> &set, const auto &pv) -> outcome
     {
-        /* set: list positions; returns 1 if a subhalo was made */
-        if((long)set.size() < gp.min_len) {return 0;}
+        outcome o;
+        if((long)set.size() < gp.min_len) {return o;}
         d.resize(set.size());
         std::vector<std::pair<long, long> > map(set.size());
         for(size_t k = 0; k < set.size(); k++) {d[k] = idx[set[k]]; map[k] = std::make_pair(idx[set[k]], set[k]);}
         std::sort(map.begin(), map.end());
         hbt_unbind_info info;
-        const long nb = hbt_unbind(par, q, prov, d.data(), (long)d.size(), pot.data(), energy.data(), removed.data(), work.data(), &info);
-        if(info.status != 0) {res.nfail++; return 0;}
-        if(nb < gp.min_len) {return 0;}
-        sub s; s.prev = prevnr; s.pool = pool;
+        const long nb = hbt_unbind(par, q, pv, d.data(), (long)d.size(), pot.data(), energy.data(), removed.data(), work.data(), &info);
+        if(info.status != 0) {o.st = 2; return o;}
+        if(nb < gp.min_len) {return o;}
+        o.st = 1;
         for(long k = 0; k < nb; k++)
         {
-            const long i = std::lower_bound(map.begin(), map.end(), std::make_pair(d[k], (long)-1))->second;
-            s.mem.push_back(i); assigned[i] = 1; res.pot[i] = pot[d[k]]; res.energy[i] = energy[d[k]];
+            o.mem.push_back(std::lower_bound(map.begin(), map.end(), std::make_pair(d[k], (long)-1))->second); o.pot.push_back(pot[d[k]]); o.en.push_back(energy[d[k]]);
         }
+        return o;
+    };
+    auto apply = [&](const outcome &o, long long prevnr, char pool) -> int
+    {
+        if(o.st == 2) {res.nfail++;}
+        if(o.st != 1) {return 0;}
+        sub s; s.prev = prevnr; s.pool = pool;
+        for(size_t k = 0; k < o.mem.size(); k++) {const long i = o.mem[k]; s.mem.push_back(i); assigned[i] = 1; res.pot[i] = o.pot[k]; res.energy[i] = o.en[k];}
         subs.push_back(s);
         return 1;
     };
+    std::vector<outcome> oc(cands.size());
+    for(size_t c = 0; c < cands.size(); c++)
+    {
+        if((long)c == bg || (col && (int)(c % (size_t)coll->size) != coll->rank)) {continue;}
+        std::vector<long> set(byprev.begin() + cands[c].first, byprev.begin() + cands[c].first + cands[c].len);
+        oc[c] = run_set(set, prov);
+    }
+    if(col)
+    {   /* exchange: per own candidate [c, st, nb, nb x (member, pot, energy)] */
+        std::vector<double> mine, all;
+        for(size_t c = 0; c < cands.size(); c++)
+        {
+            if((long)c == bg || (int)(c % (size_t)coll->size) != coll->rank) {continue;}
+            const outcome &o = oc[c]; mine.push_back((double)c); mine.push_back((double)o.st); mine.push_back((double)o.mem.size());
+            for(size_t k = 0; k < o.mem.size(); k++) {mine.push_back((double)o.mem[k]); mine.push_back(o.pot[k]); mine.push_back(o.en[k]);}
+        }
+        coll->allgather(mine, all);
+        for(size_t j = 0; j < all.size();)
+        {
+            const size_t c = (size_t)all[j]; outcome &o = oc[c]; o.st = (int)all[j + 1]; const long nb = (long)all[j + 2]; j += 3;
+            o.mem.resize(nb); o.pot.resize(nb); o.en.resize(nb);
+            for(long k = 0; k < nb; k++, j += 3) {o.mem[k] = (long)all[j]; o.pot[k] = all[j + 1]; o.en[k] = all[j + 2];}
+        }
+    }
     for(size_t c = 0; c < cands.size(); c++)
     {
         if((long)c == bg) {continue;}
-        std::vector<long> set(byprev.begin() + cands[c].first, byprev.begin() + cands[c].first + cands[c].len);
-        if(!unbind_set(set, cands[c].prev, 0)) {res.ncand_lost++;}
+        if(!apply(oc[c], cands[c].prev, 0)) {res.ncand_lost++;}
     }
+    std::vector<outcome>().swap(oc);
     std::vector<long> pool;
     for(long i = 0; i < n; i++) {if(!assigned[i]) {pool.push_back(i);}}
-    unbind_set(pool, bg_prev, 1);
+    if(col) {hbt_split_provider<hbt_tree_potential<Kernel> > sp; sp.p = &prov; sp.c = coll; apply(run_set(pool, sp), bg_prev, 1);}
+    else {apply(run_set(pool, prov), bg_prev, 1);}
     /* rank by length (stable: equal lengths keep candidate order), members by binding energy */
     std::vector<long> rank(subs.size());
     for(size_t s = 0; s < subs.size(); s++) {rank[s] = (long)s;}
