@@ -91,7 +91,12 @@ raise the untallied loss per unit time and band energy by more than STEP_RATIO_M
 
 IR gas exchange (test_rt_closed_box_ir_gas_exchange): uniform boxes that start with gas, dust and the IR band at one
 temperature, run at the own step and 16x shorter; the band energy and the gas temperature must not depend on the step,
-and gas, dust and radiation must stay at that temperature."""
+and gas, dust and radiation must stay at that temperature.
+
+Cooling return (test_rt_closed_box_cooling_return): STARFORGE build at n_H = 1e8 (16^3), no star, at c_tilde = 1e-4 c and
+3e-4 c. Cosmic-ray heating, which no band pays for, offsets much of the gas's loss to the dust, so the gas's net energy
+change is a small remainder of its emission. The IR band must receive c_tilde/c of what the cooling solve charged the gas
+for its IR channels (dust coupling, molecular lines, Compton, free-free), whatever that remainder is."""
 
 import os
 import re
@@ -668,3 +673,84 @@ def test_rt_closed_box_ir_gas_exchange(n_h, t, num_mpi_ranks):
         assert max(abs(x / t - 1) for x in s["T"]) < TOL_EQUILIBRIUM, \
             f"{name}: T_gas, T_dust, T_rad = {s['T'][0]:.4g}, {s['T'][1]:.4g}, {s['T'][2]:.4g} K, not {t:g} K"
         assert s["ledger_rest"] < TOL_RSOL_LEDGER, f"{name}: the ledger moves by {s['ledger_rest']:.3e} beyond the tallied flows"
+
+
+# The cooling step's return of the gas's own emission to the bands (see test_rt_closed_box_cooling_return)
+COOLRET_N_H = 1e8
+COOLRET_C_RATIOS = (1e-4, 3e-4)  # RT_SPEEDOFLIGHT_REDUCTION
+COOLRET_TIME_MAX = 0.048
+TOL_RETURN = 1e-6  # band_returned_IR against the IR emission offered to it: 0 measured
+TOL_ROUND = 1e-9  # round-off of the ledger sums, of the offered emission
+
+
+def coolret_flags(c_ratio):
+    """STARFORGE at c_tilde = c_ratio c: Config.sh sets 1e-4, an appended value redefines it (the later #define wins)"""
+    return STARFORGE if c_ratio == C_RATIO else STARFORGE + (f"RT_SPEEDOFLIGHT_REDUCTION={c_ratio:g}",)
+
+
+def run_cooling_return(c_ratio, num_mpi_ranks):
+    """STARFORGE build at c_tilde = c_ratio c, no star, 16^3 glass in the 8 pc box at COOLRET_N_H, the bands as in the
+    STARFORGE variants, to COOLRET_TIME_MAX"""
+    get_cooling_tables(str(TEST_DIR))
+    ic = f"{TEST_NAME}_n{tag(COOLRET_N_H)}_coolret_ics"
+    make_rt_closed_box_ics(str(TEST_DIR / f"{ic}.hdf5"), glass="glass_16.hdf5", n_h=COOLRET_N_H,
+                           u_bands_ev=U_BANDS_EV_IONIZING, metallicity=Z_SOLAR_SPECIES, neutral_hydrogen=True)
+    flags = coolret_flags(c_ratio)
+    if _built.get("flags") != flags or not (TEST_DIR / "GIZMO").is_file():
+        _built.clear()
+        build_gizmo_for_test(TEST_NAME, 0, flags)
+        _built["flags"] = flags
+    out = OUT_ROOT / f"output_coolret_c{c_ratio:g}_n{tag(COOLRET_N_H)}"
+    shutil.rmtree(out, ignore_errors=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    overrides = {"InitCondFile": ic, "OutputDir": out.name if OUT_ROOT == TEST_DIR else str(out),
+                 "TimeMax": str(COOLRET_TIME_MAX), "TimeBetSnapshot": str(COOLRET_TIME_MAX / 2), **STARFORGE_PARAMS}
+    cwd = getcwd()
+    try:
+        chdir(TEST_DIR)
+        run_test(TEST_NAME, num_mpi_ranks, 0, timeout=600, restart_flag=2, param_overrides=overrides)
+    finally:
+        chdir(cwd)
+    shutil.copy(TEST_DIR / f"test_{TEST_NAME}.out", out)
+    assert_final_time(sorted(glob(f"{out}/snapshot_*.hdf5"))[-1], TEST_NAME, time_max=COOLRET_TIME_MAX)
+    return out
+
+
+@pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(max_ranks=8),))
+@pytest.mark.parametrize("c_ratio", COOLRET_C_RATIOS, ids=lambda c: f"c{c:g}")
+def test_rt_closed_box_cooling_return(c_ratio, num_mpi_ranks):
+    """The cooling solve charges the gas for its emission into each band and the cooling step gives the band c_tilde/c of
+    it. In dense, dusty gas with cosmic-ray heating the gas loses energy mostly to the dust, and the heating, which no
+    band pays for, offsets much of that loss, so the gas's net energy change over a step is a small remainder of its
+    emission, of either sign. From the RT_DIAG_IR_DOUBLE_COUNT ledger (rt_cool_diag.txt) over the run:
+      - the IR band receives all of what the cooling step offers it from the gas's own emission (band_offered_IR less the
+        band side of the gas-opacity exchange, which is applied separately): band_returned_IR equals it (TOL_RETURN);
+      - that offer is c_tilde/c times the gas's loss through the IR channels: dust coupling, molecular lines, Compton,
+        and free-free, which the ledger reports only inside gas_HHe (H/He cooling, all losses), so it is bracketed by
+        0 and c_tilde/c x that (measured 9.6e-7 of the offer at 1e-4 c); the dust coupling is > 99% of it.
+    Limiting the return by the gas's net change (in gas units, against a return in band units) withheld all of it in
+    every cell-step where the net change was heating, and part of it where the net loss was smaller than the return."""
+    out = run_cooling_return(c_ratio, num_mpi_ranks)
+    c = cool_diag(None, None, None, out=out)
+    exchange_band = -c["gas_IR_exchange"] * c_ratio
+    offered = c["band_offered_IR"] - exchange_band
+    returned = c["band_returned_IR"]
+    dust_loss = -c["gas_dust_coupling"]
+    ir_loss = dust_loss - c["gas_mol"] - c["gas_compton"]
+    clips = {k: c[k] for k in c if k.startswith("band_clip_")}
+    print(f"\ncooling return, c_tilde = {c_ratio:g} c, n_H = {COOLRET_N_H:g}, {c['n_cool']:.0f} cell-steps: gas dust coupling "
+          f"{-dust_loss:.6g}, cosmic-ray heating {c['gas_CR']:.6g} ({c['gas_CR'] / dust_loss:.4f} of the dust loss), "
+          f"molecular {c['gas_mol']:.6g}, Compton {c['gas_compton']:.6g}, net cooling-step change {c['gas_dE_cooling']:.6g}")
+    print(f"  IR band: offered {offered:.8g} (own emission; band side of the gas-opacity exchange {exchange_band:.6g}), "
+          f"returned {returned:.8g}, returned / offered = {returned / offered:.8f}")
+    print(f"  offered / (c_tilde/c x IR-channel loss) = {offered / (c_ratio * ir_loss):.8f} (H/He cooling "
+          f"{-c['gas_HHe'] / ir_loss:.3e} of that loss), / (c_tilde/c x dust loss) = {offered / (c_ratio * dust_loss):.8f}")
+    print("  clips (band units): " + ", ".join(f"{k[10:]} {v:.4g}" for k, v in clips.items()))
+    assert dust_loss > 0 and c["gas_CR"] > 0.1 * dust_loss, \
+        f"dust loss {dust_loss:.4g}, cosmic-ray heating {c['gas_CR']:.4g}: the check is not exercised"
+    assert abs(returned / offered - 1) < TOL_RETURN, f"the IR band receives {returned / offered:.6f} x what the gas emitted to it"
+    free_free = offered - c_ratio * ir_loss  # band units
+    assert -TOL_ROUND * offered <= free_free <= -c_ratio * c["gas_HHe"] + TOL_ROUND * offered, \
+        f"the IR band is offered {offered / (c_ratio * ir_loss):.8f} x c_tilde/c x the gas's IR-channel loss " \
+        f"(H/He cooling {-c['gas_HHe'] / ir_loss:.3e} of it)"
+    assert dust_loss > 0.99 * ir_loss, f"the dust coupling is {dust_loss / ir_loss:.4f} of the IR-channel loss"
