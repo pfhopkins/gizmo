@@ -27,3 +27,15 @@ Both must hold at the own step and at steps 4 and 16 times shorter (`MaxSizeTime
   failure).
 - `RT_OPEN_BOX_BOUNDARY` (when the tree has it): no reset; at the box faces the background enters at c u / 4 and the
   cells' own field leaves at its outgoing half-range flux. Both limits must hold.
+
+## Known limit: compact absorbers in the isotropic background
+
+The tests above use a plane absorber, for which M1 delivers the exact inflow (1.01 of it). A compact optically thick
+absorber (a clump much smaller than the box) is different: an isotropic field converging on a sphere cannot be
+represented by two moments, and M1 delivers about twice the exact power, pi R^2 c u (c the reduced speed of light), to a black sphere of radius R
+(1.94-2.05 for the Levermore closure solved exactly; 2.00-2.03 for the Kershaw and Minerbo closures, so the choice of
+closure does not help). With the default flux update the code gives 2.5-2.9 at 3 to 26 cells per radius, falling by
+about 4% per doubling of the resolution. Photoelectric heating and dissociation rates inside dense clumps bathed in
+`RT_ISRF_BACKGROUND` are overestimated accordingly. This is a property of the method, not of the boundary treatment, and
+is not tested here.
+
