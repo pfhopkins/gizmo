@@ -146,35 +146,32 @@ struct hbt_tree_storage
         if(n <= 0) {return;}
         if(leaf_size < 1) {leaf_size = 1;}
         for(int k = 0; k < 3; k++) {ref[k] = q.pos[3 * src[0] + k];}
-        /* unwrapped coordinates and their cube */
-        std::vector<double> u(3 * n);
-        for(long i = 0; i < n; i++) {for(int k = 0; k < 3; k++) {u[3 * i + k] = hbt_nearest(q.pos[3 * src[i] + k] - ref[k], box);}}
-        for(int k = 0; k < 3; k++) {lo[k] = hi[k] = u[k];}
-        for(long i = 0; i < n; i++) {for(int k = 0; k < 3; k++) {if(u[3 * i + k] < lo[k]) {lo[k] = u[3 * i + k];} if(u[3 * i + k] > hi[k]) {hi[k] = u[3 * i + k];}}}
+        /* unwrapped coordinates (recomputed where needed, not stored) and their cube */
+        auto u = [&q, src, box, this](long i, int k) {return hbt_nearest(q.pos[3 * src[i] + k] - ref[k], box);};
+        for(int k = 0; k < 3; k++) {lo[k] = hi[k] = u(0, k);}
+        for(long i = 0; i < n; i++) {for(int k = 0; k < 3; k++) {const double v = u(i, k); if(v < lo[k]) {lo[k] = v;} if(v > hi[k]) {hi[k] = v;}}}
         double edge = 0, c0[3];
         for(int k = 0; k < 3; k++) {if(hi[k] - lo[k] > edge) {edge = hi[k] - lo[k];} c0[k] = 0.5 * (lo[k] + hi[k]);}
         edge = (edge > 0) ? edge * (1 + 1e-9) : 1.;
-        /* Morton keys (x bit highest within a level) and order */
-        std::vector<uint64_t> key(n); std::vector<long> ord(n);
+        /* Morton keys (x bit highest within a level) and order: (key, source position) */
+        std::vector<std::pair<uint64_t, long> > ko(n);
         const double scale = (double)(1ULL << HBT_TREE_BITS) / edge;
         for(long i = 0; i < n; i++)
         {
             uint64_t c[3];
             for(int k = 0; k < 3; k++)
             {
-                double f = (u[3 * i + k] - (c0[k] - 0.5 * edge)) * scale;
+                double f = (u(i, k) - (c0[k] - 0.5 * edge)) * scale;
                 if(f < 0) {f = 0;}
                 c[k] = (uint64_t)f; if(c[k] > (1ULL << HBT_TREE_BITS) - 1) {c[k] = (1ULL << HBT_TREE_BITS) - 1;}
             }
-            key[i] = (hbt_tree_spread(c[0]) << 2) | (hbt_tree_spread(c[1]) << 1) | hbt_tree_spread(c[2]);
-            ord[i] = i;
+            ko[i] = std::make_pair((hbt_tree_spread(c[0]) << 2) | (hbt_tree_spread(c[1]) << 1) | hbt_tree_spread(c[2]), i);
         }
-        std::sort(ord.begin(), ord.end(), [&key](long a, long b) {return (key[a] != key[b]) ? (key[a] < key[b]) : (a < b);});
-        std::vector<uint64_t> skey(n);
+        std::sort(ko.begin(), ko.end());
         for(long j = 0; j < n; j++)
         {
-            const long i = ord[j]; skey[j] = key[i]; id[j] = src[i]; m[j] = q.mass[src[i]]; h[j] = q.h[src[i]]; if(q.chain) {ch[j] = q.chain[src[i]];}
-            for(int k = 0; k < 3; k++) {x[3 * j + k] = u[3 * i + k];}
+            const long i = ko[j].second; id[j] = src[i]; m[j] = q.mass[src[i]]; h[j] = q.h[src[i]]; if(q.chain) {ch[j] = q.chain[src[i]];}
+            for(int k = 0; k < 3; k++) {x[3 * j + k] = u(i, k);}
         }
         /* nodes in preorder with an explicit stack */
         struct item {long start, end, parent; int level; double c[3], l;};
@@ -201,8 +198,8 @@ struct hbt_tree_storage
             long bound[9]; bound[0] = it.start; bound[8] = it.end;
             for(uint64_t o = 1; o < 8; o++)
             {
-                const uint64_t prefix = ((skey[it.start] >> shift) & ~7ULL) | o;
-                bound[o] = std::lower_bound(skey.begin() + it.start, skey.begin() + it.end, prefix, [shift](uint64_t a, uint64_t b) {return (a >> shift) < b;}) - skey.begin();
+                const uint64_t prefix = ((ko[it.start].first >> shift) & ~7ULL) | o;
+                bound[o] = std::lower_bound(ko.begin() + it.start, ko.begin() + it.end, prefix, [shift](const std::pair<uint64_t, long> &a, uint64_t b) {return (a.first >> shift) < b;}) - ko.begin();
             }
             for(int o = 7; o >= 0; o--)
             {
@@ -248,6 +245,7 @@ struct hbt_tree_storage
             for(int d = 0; d <= depth[i]; d++) {if(next_at[d] < s) {s = next_at[d];}}
             skip[i] = s; next_at[depth[i]] = i;
         }
+        std::vector<long>().swap(parent); std::vector<int>().swap(depth);   /* needed by the build only */
     }
 };
 
@@ -255,9 +253,9 @@ template <typename Kernel>
 struct hbt_tree_potential
 {
     hbt_particles q; double box; Kernel phi; hbt_tree_params par;
-    void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const {sum_part(tgt, ntgt, src, nsrc, out, 0, ntgt);}
-    /* the same, filling only the targets tgt[i0 .. i1) (the choice direct / tree is made on the full sizes: values equal sum's) */
-    void sum_part(const long *tgt, long ntgt, const long *src, long nsrc, double *out, long i0, long i1) const
+    void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const {sum_part(tgt, ntgt, src, nsrc, out, 0, ntgt, 0);}
+    /* the same for the targets tgt[i0 .. i1) only, into out[tgt[i] - off] (direct or tree, and the tree, decided on the full sizes: values equal sum's) */
+    void sum_part(const long *tgt, long ntgt, const long *src, long nsrc, double *out, long i0, long i1, long off) const
     {
         int direct = (nsrc <= 0) || ((double)nsrc * (double)ntgt <= (double)par.direct_below * (double)par.direct_below);
         hbt_tree_storage store;
@@ -275,7 +273,7 @@ struct hbt_tree_potential
         if(direct)
         {
 #pragma omp parallel for schedule(dynamic, 64)
-            for(long i = i0; i < i1; i++) {out[tgt[i]] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
+            for(long i = i0; i < i1; i++) {out[tgt[i] - off] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
             return;
         }
         const hbt_tree_view t = store.view(); const double theta2 = (par.theta > 0) ? par.theta * par.theta : 0.;
@@ -284,7 +282,7 @@ struct hbt_tree_potential
         {
             const long p = tgt[i]; double xt[3];
             for(int k = 0; k < 3; k++) {xt[k] = hbt_nearest(q.pos[3 * p + k] - store.ref[k], box);}
-            out[p] = hbt_tree_walk(t, xt, q.h[p], p, theta2, phi, q.chain ? q.chain[p] : 0);
+            out[p - off] = hbt_tree_walk(t, xt, q.h[p], p, theta2, phi, q.chain ? q.chain[p] : 0);
         }
     }
 };
