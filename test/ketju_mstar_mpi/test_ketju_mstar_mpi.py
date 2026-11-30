@@ -116,16 +116,18 @@ def test_ketju_mstar_mpi():
     out_of = {}  # input hash -> output hash over both arms: equal inputs must give equal outputs
     clash = [x for x in off + on if out_of.setdefault(x[4], x[5]) != x[5]]
     common = len({x[4] for x in off} & {x[4] for x in on})
+    common_shared = len({x[4] for x in off} & {x[4] for x in shared})  # single-task call inputs met again by a shared call
     base = variant_output_dir(TEST_NAME, SINGLE)
     with open(f"{TEST_DIR}/{TEST_NAME}_compare.txt", "w") as log:
         log.write(f"MSTAR calls logged (rank 0 of the region's tasks, 4+ bodies): single task {len(off)}, with several compute tasks "
                   f"{sum(x[1] > 1 for x in off)}; default {len(on)}, shared {len(shared)}, largest shared region "
                   f"{max(x[0] for x in shared)} bodies on {max(x[2] for x in shared)} tasks; shared calls on the device engine "
-                  f"{sum(x[3] == 'device' for x in shared)}; call inputs in both arms {common}, of them with different outputs {len(clash)}\n"
+                  f"{sum(x[3] == 'device' for x in shared)}; call inputs in both arms {common} (shared in the default arm {common_shared}), with different outputs {len(clash)}\n"
                   f"ETOT_INCODE max |dE/|E0||: single task {max((abs(d) for t, d in e_off), default=-1):.3e} ({len(e_off)} lines), "
                   f"shared {max((abs(d) for t, d in e_on), default=-1):.3e} ({len(e_on)} lines), bar {ENERGY_BAR:g}\n"
                   f"snapshots compared {'000 bitwise, 001 within %g (GPU build)' % GPU_SNAPSHOT_TOL if gpu else 'bitwise'}\n")
-        assert common > 0 and not clash, f"MSTAR calls with equal input: {common}, with different outputs: {len(clash)}"
+        assert common_shared > 0 and not clash, \
+            f"MSTAR call inputs in both arms: {common}, shared in the default arm: {common_shared}, with different outputs: {len(clash)}"
         for label, e in (("single task", e_off), ("shared", e_on)):
             assert len(e) >= 2, f"{label}: no ETOT_INCODE lines"
             assert max(abs(d) for t, d in e) < ENERGY_BAR, f"{label}: energy error {max(abs(d) for t, d in e):.3e}"

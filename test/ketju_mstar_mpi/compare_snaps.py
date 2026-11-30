@@ -45,9 +45,13 @@ def compare(fa, fb, tol):
                     continue
                 d = np.abs(a.astype(np.float64) - b.astype(np.float64))
                 s = np.maximum(np.abs(a.astype(np.float64)), 1e-300)
-                scaled = np.nanmax(d) / max(np.nanmax(np.abs(a.astype(np.float64))), 1e-300)
-                if not np.all(np.isnan(a) == np.isnan(b)):
+                fa_, fb_ = a.astype(np.float64), b.astype(np.float64)
+                differ = ~((fa_ == fb_) | (np.isnan(fa_) & np.isnan(fb_)))
+                finite = np.isfinite(fa_) & np.isfinite(fb_)
+                if np.any(differ & ~finite):  # a NaN or an infinity on one side only, or infinities of opposite sign
                     scaled = np.inf
+                else:
+                    scaled = np.max(d[differ]) / max(np.max(np.abs(fa_[finite]), initial=0.0), 1e-300)
                 print(f"  {pt}/{name}: max|d|={np.nanmax(d):.3e} max rel={np.nanmax(d / s):.3e} max|d|/max|A|={scaled:.3e} "
                       f"n_diff={np.count_nonzero(d > 0)}")
                 worst = max(worst, scaled)
