@@ -201,6 +201,9 @@ void gizmo_mark_type_dirty(int particle);                           /* the parti
 void gpu_leaf_mirror_note_slots_moved(void);   /* particles changed slots (decomposition, rearrangement): refill it whole */
 void gpu_leaf_mirror_release(void);            /* the tree is freed: the mirror goes with it */
 void nlr_staging_release(void);   /* the run ends: the neighbour-loop runner's kept per-call staging buffers */
+void ngl_reuse_pool_release(void);    /* the run ends: the list build's idle reuse blocks */
+void ngl_reuse_pool_tree_freed(void); /* the tree is freed: idle reuse blocks larger than its calls needed are released */
+void nlr_staging_tree_freed(void); /* the tree is freed: the kept staging buffers its calls did not need at their size are released */
 void nlr_mode_d_packet_workspace_release(void); /* the tree is freed (or the run ends): the packet walk's workspace, whose top-level order it
                                                    held, goes too, with the device storage Mode D calls gave back */
 void nlr_mode_d_packet_tree_rebuilt(void);       /* a tree is being built: the packet walk's top-level order is no longer known */
