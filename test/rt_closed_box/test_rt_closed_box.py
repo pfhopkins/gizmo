@@ -96,7 +96,13 @@ and gas, dust and radiation must stay at that temperature.
 Cooling return (test_rt_closed_box_cooling_return): STARFORGE build at n_H = 1e8 (16^3), no star, at c_tilde = 1e-4 c and
 3e-4 c. Cosmic-ray heating, which no band pays for, offsets much of the gas's loss to the dust, so the gas's net energy
 change is a small remainder of its emission. The IR band must receive c_tilde/c of what the cooling solve charged the gas
-for its IR channels (dust coupling, molecular lines, Compton, free-free), whatever that remainder is."""
+for its IR channels (dust coupling, molecular lines, Compton, free-free), whatever that remainder is.
+
+NUV cooling return without RT_INFRARED (test_rt_closed_box_nuv_return, _evaluations): a build whose only band is the NUV,
+at n_H = 1 (16^3), 1e6 K and solar metallicity, cooling to ~3.5e5 K at c_tilde = 1e-4 c and 3e-4 c. Snapshot ledger
+E_gas + (E_NUV + dust-absorbed) c/c_tilde: the band must gain what the gas loses, short only by the collisional-ionization
+and recombination cooling routed to no band (1.1%), and the gain per unit loss must not change when the cooling solve
+skips its redundant final rate evaluation (it summed every evaluation's emission, 6.9x the loss, before)."""
 
 import os
 import re
@@ -754,3 +760,134 @@ def test_rt_closed_box_cooling_return(c_ratio, num_mpi_ranks):
         f"the IR band is offered {offered / (c_ratio * ir_loss):.8f} x c_tilde/c x the gas's IR-channel loss " \
         f"(H/He cooling {-c['gas_HHe'] / ir_loss:.3e} of it)"
     assert dust_loss > 0.99 * ir_loss, f"the dust coupling is {dust_loss / ir_loss:.4f} of the IR-channel loss"
+
+
+# The cooling step's return of the gas's NUV emission in a build without RT_INFRARED (see test_rt_closed_box_nuv_return)
+NUV_ONLY = ("RT_M1", "RT_COMOVING", "RT_SOURCES=32", "RT_NUV", "RT_DISABLE_RAD_PRESSURE", "IO_SUPPRESS_OUTPUT_EDDINGTON_TENSOR",
+            "COOLING", "COOL_LOW_TEMPERATURES", "COOL_METAL_LINES_BY_SPECIES", "COOLING_ITERATION_COUNTERS")
+NUVRET_C_RATIOS = (1e-4, 3e-4)  # RT_SPEEDOFLIGHT_REDUCTION
+NUVRET_T_IC = 2.1e6  # K, as make_rt_closed_box_ics sets u (neutral atomic gas): 1.05e6 K at the code's ionized mu
+NUVRET_TIME_MAX = 0.036  # the gas cools to ~3.5e5 K, losing ~60% of its thermal energy
+NUVRET_DT_SNAP = 0.006
+TOL_NUV_SHORT = 2e-2  # gain short of the loss: collisional-ionization + recombination cooling, routed to no band (1.1e-2)
+TOL_NUV_OVER = 2e-3  # band gain beyond the gas loss: the cooling solve's backward-Euler residual (< 4e-4 of the loss here)
+TOL_NUV_EVALS = 1e-4  # band gain per unit gas loss with the final rate evaluation skipped where redundant (0 measured)
+C_KMS = 2.9979e5  # speed of light in code units
+
+
+def nuv_flags(c_ratio, skip_final_eval=False):
+    """NUV_ONLY at c_tilde = c_ratio c (an appended value redefines Config.sh's), optionally without the cooling solve's
+    redundant final rate evaluation"""
+    return (NUV_ONLY + (() if c_ratio == C_RATIO else (f"RT_SPEEDOFLIGHT_REDUCTION={c_ratio:g}",))
+            + (("COOLING_SKIP_REDUNDANT_FINAL_EVAL",) if skip_final_eval else ()))
+
+
+def run_nuv_return(c_ratio, num_mpi_ranks, skip_final_eval=False):
+    """NUV_ONLY build: 16^3 glass in the 8 pc box at n_H = 1, solar metallicity, ~1e6 K, the band empty, to NUVRET_TIME_MAX"""
+    get_cooling_tables(str(TEST_DIR))
+    ic = f"{TEST_NAME}_nuvret_ics"
+    make_rt_closed_box_ics(str(TEST_DIR / f"{ic}.hdf5"), glass="glass_16.hdf5", n_h=1.0, t_gas=NUVRET_T_IC, u_bands_ev=(0.0,),
+                           metallicity=Z_SOLAR_SPECIES)
+    flags = nuv_flags(c_ratio, skip_final_eval)
+    if _built.get("flags") != flags or not (TEST_DIR / "GIZMO").is_file():
+        _built.clear()
+        build_gizmo_for_test(TEST_NAME, 0, flags)
+        _built["flags"] = flags
+    out = OUT_ROOT / f"output_nuvret_c{c_ratio:g}{'_skip' if skip_final_eval else ''}"
+    shutil.rmtree(out, ignore_errors=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    overrides = {"InitCondFile": ic, "OutputDir": out.name if OUT_ROOT == TEST_DIR else str(out),
+                 "TimeMax": str(NUVRET_TIME_MAX), "TimeBetSnapshot": str(NUVRET_DT_SNAP)}
+    cwd = getcwd()
+    try:
+        chdir(TEST_DIR)
+        run_test(TEST_NAME, num_mpi_ranks, 0, timeout=600, restart_flag=2, param_overrides=overrides)
+    finally:
+        chdir(cwd)
+    shutil.copy(TEST_DIR / f"test_{TEST_NAME}.out", out)
+    assert_final_time(sorted(glob(f"{out}/snapshot_*.hdf5"))[-1], TEST_NAME, time_max=NUVRET_TIME_MAX)
+    return out
+
+
+def nuv_return_ledger(out, c_ratio):
+    """From the IC and every snapshot: times, gas thermal energy, NUV band energy, and the band energy absorbed by dust since
+    the start (c_tilde (1 - albedo) kappa rho E from each output's PhotonOpacity, trapezoid in time; a build without
+    RT_INFRARED donates it nowhere). Rate evaluations per cell-step, from the cooling counters in cpu.txt"""
+    t, e_gas, e_band, rate = [], [], [], []
+    for fn in [TEST_DIR / f"{TEST_NAME}_nuvret_ics.hdf5"] + sorted(glob(f"{out}/snapshot_*.hdf5")):
+        with h5py.File(fn, "r") as F:
+            g = F["PartType0"]
+            t.append(float(F["Header"].attrs["Time"]))
+            m, u = g["Masses"][:].astype(np.float64), g["InternalEnergy"][:].astype(np.float64)
+            e = g["PhotonEnergy"][:].astype(np.float64).reshape(len(m), -1)[:, 0]
+            e_gas.append(np.sum(m * u))
+            e_band.append(e.sum())
+            kappa = g["PhotonOpacity"][:].astype(np.float64).reshape(len(m), -1)[:, 0] if "PhotonOpacity" in g else 0.0
+            rate.append(np.sum(c_ratio * C_KMS * (1 - ALBEDO) * kappa * g["Density"][:].astype(np.float64) * e))
+    t, rate = np.array(t), np.array(rate)
+    absorbed = np.concatenate([[0.0], np.cumsum(0.5 * (rate[1:] + rate[:-1]) * np.diff(t))])
+    cells = evals = 0
+    for line in open(f"{out}/cpu.txt"):
+        m = re.search(r"CoolIter\(sum/max over ranks\): cells=(\d+)/\d+ rate_evals=(\d+)/", line)
+        if m:
+            cells, evals = cells + int(m.group(1)), evals + int(m.group(2))
+    return t, np.array(e_gas), np.array(e_band), absorbed, evals / max(cells, 1)
+
+
+def nuv_band_gain_per_loss(out, c_ratio):
+    """the band's gain (plus what dust absorbed from it) at c/c_tilde over the gas's thermal loss, from the start to each
+    snapshot; the gas's fractional loss at the end; evaluations per cell-step"""
+    t, e_gas, e_band, absorbed, evals = nuv_return_ledger(out, c_ratio)
+    gain = (e_band[1:] - e_band[0] + absorbed[1:]) / c_ratio
+    loss = e_gas[0] - e_gas[1:]
+    return t[1:], gain / loss, loss[-1] / e_gas[0], absorbed[-1] / c_ratio / loss[-1], evals
+
+
+@pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(max_ranks=8),))
+@pytest.mark.parametrize("c_ratio", NUVRET_C_RATIOS, ids=lambda c: f"c{c:g}")
+def test_rt_closed_box_nuv_return(c_ratio, num_mpi_ranks):
+    """Without RT_INFRARED the cooling step returns the gas's NUV-routed emission (metal lines, collisional excitation, and
+    free-free above 1e5 K) to the NUV band at c_tilde/c, the only band the cooling fills. A static, periodic box of hot
+    (1e6 K), solar-metallicity gas at n_H = 1 with the band empty cools to ~3.5e5 K, so nearly all of its loss is
+    NUV-routed emission, and the closed box conserves E_gas + E_NUV c/c_tilde up to the flows that leave it by design:
+      - dust absorption of the band (no donation target without RT_INFRARED): booked from the snapshots, 8e-4 of the gas
+        loss at 1e-4 c and 2.5e-3 at 3e-4 c;
+      - the gas's collisional-ionization and recombination cooling, which the cooling charges but routes to no band (1.1e-2
+        of the loss; molecular and dust cooling are cut off at these temperatures, and the UV-background and cosmic-ray
+        heating, 1.5e-6 of the loss, are the only heating: no hydro work, no radiation pressure). These, and the solve's
+        backward-Euler residual (< 4e-4), bound the band's gain per unit gas loss from both sides (TOL_NUV_SHORT, TOL_NUV_OVER),
+        at every output. Measured: 0.98879 at 1e-4 c, 0.98885 at 3e-4 c.
+    The optically-thick cap on the cooling rate is not active at this density. The cooling solve evaluates the rate ~7 times
+    per cell-step (more than 2 is asserted, so a per-evaluation sum would show): each evaluation added its NUV emission to
+    the band's accumulator, and the band received the sum, 6.90x the gas loss at both c_tilde, before the accumulator was
+    reset at each evaluation."""
+    out = run_nuv_return(c_ratio, num_mpi_ranks)
+    t, ratio, lost, absorbed, evals = nuv_band_gain_per_loss(out, c_ratio)
+    print(f"\nNUV cooling return, no RT_INFRARED, c_tilde = {c_ratio:g} c: the gas loses {lost:.4f} of its thermal energy by "
+          f"t = {t[-1]:.4g}; band absorbed by dust {absorbed:.3e} of the loss; {evals:.3f} rate evaluations per cell-step")
+    print("  band gain (+ absorbed) c/c_tilde / gas loss: " + ", ".join(f"t={a:.4g} {r:.6f}" for a, r in zip(t, ratio)))
+    assert lost > 0.3 and evals > 2, f"the gas loses {lost:.3f} of its energy, {evals:.2f} evaluations per cell-step: not exercised"
+    worst = ratio[np.argmax(np.abs(ratio - 1))]
+    assert np.all(ratio > 1 - TOL_NUV_SHORT) and np.all(ratio < 1 + TOL_NUV_OVER), \
+        f"the NUV band gains {worst:.6f} x c_tilde/c x the gas's thermal loss"
+
+
+@pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(max_ranks=8),))
+def test_rt_closed_box_nuv_return_evaluations(num_mpi_ranks):
+    """The NUV band's gain per unit gas loss in the box of test_rt_closed_box_nuv_return (1e-4 c) must not depend on how many
+    times the cooling solve evaluates the rate: with COOLING_SKIP_REDUNDANT_FINAL_EVAL the solve skips its final evaluation
+    whenever the root it returns is the point it evaluated last (6.999 -> 6.820 evaluations per cell-step), and the gain per
+    unit loss must not change (TOL_NUV_EVALS; identical to 8 digits measured). The evaluation count must change by more than
+    100 x TOL_NUV_EVALS, so that a gain proportional to it would show. With the emission summed over evaluations the gain per
+    unit loss fell by 2.4% (6.893 -> 6.725)."""
+    r = {}
+    for skip in (False, True):
+        out = run_nuv_return(C_RATIO, num_mpi_ranks, skip_final_eval=skip)
+        t, ratio, _, _, evals = nuv_band_gain_per_loss(out, C_RATIO)
+        r[skip] = (ratio[-1], evals)
+    print(f"\nNUV cooling return, no RT_INFRARED: band gain / gas loss {r[False][0]:.8f} with {r[False][1]:.3f} rate evaluations "
+          f"per cell-step, {r[True][0]:.8f} with {r[True][1]:.3f} (final evaluation skipped)")
+    assert 1 - r[True][1] / r[False][1] > 100 * TOL_NUV_EVALS, \
+        f"{r[False][1]:.3f} and {r[True][1]:.3f} evaluations per cell-step: the check is not exercised"
+    assert abs(r[True][0] / r[False][0] - 1) < TOL_NUV_EVALS, \
+        f"the band gain per unit gas loss changes by {r[True][0] / r[False][0] - 1:+.3e} with the redundant final evaluation skipped"
