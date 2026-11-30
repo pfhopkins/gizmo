@@ -8,6 +8,9 @@
 #   get_stella_tables.sh [--update] [--into-tree GIZMO_DIR] [PREFIX]
 #   (no option)          install if there is none; otherwise report which commit is installed and whether main has moved on
 #   --update             install the newest commit unless PREFIX already holds it (the old install is kept as PREFIX.prev)
+#                        Rule (Uli 2026-11-30): a run keeps its tables for its whole life (restarts included); new runs use main.
+#                        So --update only between campaigns, never while runs or test campaigns read PREFIX; a run that must
+#                        outlive an update points at its own copy (StellarTablesFile/SGCHEMTablesDir) and its log names the commit.
 #   PREFIX               install directory (default: $STELLA_TABLES_PREFIX, else ~/.stella-tables/<branch>)
 #   STELLA_TABLES_BRANCH branch (default main);  STELLA_TABLES_REPO git URL or local path (default: the public GitHub repo)
 #   source of the files: the prebuilt release tables-<commit> if there is one (STELLA_TABLES_RELEASES), else a build from
