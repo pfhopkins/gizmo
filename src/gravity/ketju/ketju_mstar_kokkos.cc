@@ -60,19 +60,24 @@ void kj_kokkos_finalize()
     kj_kokkos_owned = false;
 }
 
-/* once per run, on first use; GPU builds map devices by MPI rank; Kokkos warnings on world rank 0 only */
+/* on first use: start Kokkos unless the run already has (GIZMO's own Kokkos builds start it in main; GPU builds map
+   devices by MPI rank, Kokkos warnings on world rank 0 only), then report the MSTAR install and check it, once per run */
 void kj_kokkos_initialize()
 {
-    if(mstar::is_initialized()) return;
+    static bool checked = false;
+    if(checked) return;
+    checked = true;
     int wrank = 0; MPI_Comm_rank(MPI_COMM_WORLD, &wrank);
-    static char a0[] = "gizmo", a1[] = "--kokkos-map-device-id-by=mpi_rank", a2[] = "--kokkos-disable-warnings";
-    char *argv[4]; int argc = 0; argv[argc++] = a0;
-    if(strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) != 0) argv[argc++] = a1;
-    if(wrank != 0) argv[argc++] = a2;
-    argv[argc] = nullptr;
-    mstar::initialize(argc, argv);
-    kj_kokkos_owned = true;
-    std::atexit(kj_kokkos_finalize);
+    if(!mstar::is_initialized()) {
+        static char a0[] = "gizmo", a1[] = "--kokkos-map-device-id-by=mpi_rank", a2[] = "--kokkos-disable-warnings";
+        char *argv[4]; int argc = 0; argv[argc++] = a0;
+        if(strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) != 0) argv[argc++] = a1;
+        if(wrank != 0) argv[argc++] = a2;
+        argv[argc] = nullptr;
+        mstar::initialize(argc, argv);
+        kj_kokkos_owned = true;
+        std::atexit(kj_kokkos_finalize);
+    }
 #ifndef KETJU_MSTAR_COMMIT
 #define KETJU_MSTAR_COMMIT "unknown"
 #endif
