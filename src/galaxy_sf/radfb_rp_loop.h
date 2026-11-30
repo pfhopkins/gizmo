@@ -108,6 +108,7 @@ RadFBRPCallScalars radfb_rp_build_call_scalars(void);
  * ========================================================================== */
 #if defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) && defined(GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS)
 #define RADFB_RP_KICK_ITER 2 /* iter 1 sums |w (r - m)|, the norm of the balanced kick directions, as the winds' (stella_dev 14c0d2795) */
+#define RADFB_RP_QNORM_MIN 1.0e-6 /* sum |w (r - m)| / sum w below this: the gas lies along one ray (or is one cell), no balanced split exists; kick radially with weights w / sum w, as stella_dev (FB_QNORM_MIN) */
 #else
 #define RADFB_RP_KICK_ITER 1
 #endif
@@ -283,7 +284,8 @@ static void radfb_rp_pair_kick(
     double rkern = (double)loc.KernelRadius;
 #ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
 #if RADFB_RP_KICK_ITER == 2
-    double wk    = (loc.q_abs_sum > 0) ? radfb_rp_mass_kernel_weight(Mass_j, r2, rkern) / loc.q_abs_sum : 0; /* |dp_j| = wk |r - m| dE sums to dE */
+    const bool radial_only = !(loc.q_abs_sum > RADFB_RP_QNORM_MIN * (double)loc.wt_sum); /* gas along one ray: radial kicks with weights w / sum w */
+    double wk    = radfb_rp_mass_kernel_weight(Mass_j, r2, rkern) / (radial_only ? (double)loc.wt_sum : loc.q_abs_sum); /* |dp_j| = wk |r - m| dE sums to dE */
 #else
     double wk    = radfb_rp_mass_kernel_weight(Mass_j, r2, rkern) / (double)loc.wt_sum;
 #endif
@@ -355,6 +357,9 @@ static void radfb_rp_pair_kick(
         double norm = sqrt(dv_kick.norm_sq()), scale = (norm > 0) ? dv_ss * scalars.common.cf_atime / norm : 0;
         dv_kick[0] *= scale; dv_kick[1] *= scale; dv_kick[2] *= scale;
 #ifdef GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS
+#if RADFB_RP_KICK_ITER == 2
+        if(!radial_only)
+#endif
         for(int k = 0; k < 3; k++) {dv_kick[k] -= dv_ss * scalars.common.cf_atime * loc.mean_dir[k];} /* no net momentum */
 #endif
     }
@@ -625,7 +630,7 @@ struct RadFBRPSpec {
 #if RADFB_RP_KICK_ITER == 2
         if (iter == 1) {
             if (per_active_local != nullptr) {per_active_local[call_slot].q_abs_sum = accum.q_abs;}
-            return IterResult{(accum.q_abs > 0) ? IterStatus::NeedsMore : IterStatus::Converged, h_search_current};
+            return IterResult{IterStatus::NeedsMore, h_search_current}; /* kick also when sum |q| = 0: radially */
         }
 #endif
         /* iter >= 1 — kicks applied; we're done. */
