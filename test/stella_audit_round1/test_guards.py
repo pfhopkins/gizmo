@@ -4,11 +4,11 @@ Compile-time (a translation unit that includes allvars.h, compiled with the buil
 - STL-423: GALSF_RESOLVEDISM_BH_PROMOTION defines SINK_PARTICLES and SINK_GRAVCAPTURE_GAS at top level, before the checks that
   read them: the unit sees both defined (it compiles), and STARS_HERMITE_DIRECT_GRAVITY must hit its "not combinable with
   sinks" #error. Before: the unit compiles (the old block defined them at the end), Hermite compiles.
-  (The first version required MAINTAIN_TREE_IN_REARRANGE; that rule sits inside SINGLE_STAR_SINK_DYNAMICS and never applies
+  (The first version required MAINTAIN_TREE_IN_REARRANGE; that rule then sat inside SINGLE_STAR_SINK_DYNAMICS (moved out by STL-467) and never applied
   to a Stella build, so the case was wrong. It is replaced by the sinks-defined case, which catches the block landing inside
   a conditional region, as it did in the first fix, inside FIRE_PHYSICS_DEFAULTS.)
-- STL-427: KETJU_REGULARIZATION + KETJU_PN_REMNANT_TAG without a merge flag, and BH promotion without KETJU_MERGE_BH, stop
-  at the preprocessor with an STL-427 message. Before: no such message.
+- STL-427: the preprocessor stop for KETJU mergers without a handler was replaced by a start-up stop when MSTAR mergers are on (STL-471,
+  test/stella_small_fixes: test_guards_sinks_ketju.py); its two cases are removed here.
 Runtime (one start each, stopped at the first sync point):
 - STL-417: the cloud build (SGCHEM_KEEP_IC_ABUNDANCES) refuses an IC without SGChemTracAbund (endrun 8472) or with the wrong
   width (8473), and starts with the right one. Before: it starts with zero abundances.
@@ -39,8 +39,6 @@ int main() {return 0;}
 COMPILE_CASES = {  # name: (added flags, unit define, message that must appear (None: must compile))
     "stl423_sinks_defined": (("GALSF_RESOLVEDISM_BH_PROMOTION",), "GUARD_EXPECT_SINKS", None),
     "stl423_hermite": (("GALSF_RESOLVEDISM_BH_PROMOTION", "STARS_HERMITE_DIRECT_GRAVITY"), None, "not combinable with sinks"),
-    "stl427_pn_tag": (("KETJU_REGULARIZATION", "KETJU_PN_REMNANT_TAG"), None, "STL-427"),
-    "stl427_bh_promotion": (("KETJU_REGULARIZATION", "KETJU_MERGE_STARS", "GALSF_RESOLVEDISM_BH_PROMOTION"), None, "needs KETJU_MERGE_BH"),
 }
 
 

@@ -86,6 +86,10 @@ void begrun(void)
 #endif // CHIMES_TURB_DIFF_IONS
 
   read_parameter_file(ParameterFile);	/* ... read in parameters for this run */
+#if defined(KETJU_REGULARIZATION) && ((defined(KETJU_PN_REMNANT_TAG) && !defined(KETJU_MERGE_STARS) && !defined(KETJU_MERGE_BH)) || (defined(GALSF_RESOLVEDISM_BH_PROMOTION) && !defined(KETJU_MERGE_BH)))
+  if(All.KetjuEnableBHMergerKicks >= 0) /* STL-427/471: MSTAR zeroes the merged body, which only handle_mergers passes on */
+    {if(ThisTask == 0) {printf("KETJU: MSTAR mergers are on (KetjuEnableBHMergerKicks %d) but this build has no merge flag for its PN bodies (KETJU_PN_REMNANT_TAG: KETJU_MERGE_STARS or KETJU_MERGE_BH; GALSF_RESOLVEDISM_BH_PROMOTION: KETJU_MERGE_BH); set KetjuEnableBHMergerKicks -1 or add the flag (STL-471)\n", All.KetjuEnableBHMergerKicks);} endrun(8476);}
+#endif
 #ifdef GALSF_RESOLVEDISM_POPIII_STARS
   if(All.PopIII_IMF_Type < 0 || All.PopIII_IMF_Type > 1 || All.PopIII_IMF_Mmin < 0.09 || All.PopIII_IMF_Mmax > 500. || All.PopIII_IMF_Mmin >= All.PopIII_IMF_Mmax || All.PopIII_IMF_Mchar <= 0)
     {if(ThisTask == 0) {printf("PopIII IMF: type %d on [%g, %g] Msun, Mchar %g: type must be 0 or 1 and the range inside the stellar tables (0.09-500 Msun)\n", All.PopIII_IMF_Type, All.PopIII_IMF_Mmin, All.PopIII_IMF_Mmax, All.PopIII_IMF_Mchar);} endrun(6575);}
