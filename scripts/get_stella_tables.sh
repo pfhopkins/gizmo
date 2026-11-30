@@ -47,7 +47,7 @@ mkdir -p "$(dirname "$PREFIX")"; PREFIX="$(cd "$(dirname "$PREFIX")" && pwd)/$(b
 exec 9> "$PREFIX.lock"; flock 9   # one installer at a time per PREFIX
 HAVE=""; complete "$PREFIX" 2> /dev/null && HAVE="$(stamp "$PREFIX" stella-tables)"
 if [ -n "${STELLA_TABLES_FROM:-}" ]; then HEAD_NOW=""; else
-    HEAD_NOW="$(GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote "$REPO" "refs/heads/$BRANCH" 2> /dev/null | cut -f1 || true)"   # empty if it cannot be asked
+    HEAD_NOW="$(GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote "$REPO" "refs/heads/$BRANCH" 2> /dev/null | awk -v r="refs/heads/$BRANCH" '$2 == r {print $1}' || true)"   # empty if it cannot be asked
 fi
 INSTALL=1
 if [ -z "$HAVE" ] && [ -z "${STELLA_TABLES_FROM:-}" ] && complete "$PREFIX" 2> /dev/null; then   # an install without stamp
