@@ -199,17 +199,27 @@
 #SUBFIND_HBT_BACKGROUND_BY_LENGTH   # background subhalo = candidate with the most members in the group (default: largest summed previous length, as GADGET-4)
 #SUBFIND_HBT_NO_TREE_FALLBACK       # merger-tree links only through the 16 most-bound members of the rank types (default: a subhalo none of whose tracked members is found again is linked through all its shared members, flagged)
 #SUBFIND_HBT_NO_LINEAGE             # match previous members by exact (ID, child) key only (default: a split child or spawned star inherits from its nearest ancestor in the previous groups)
-#SUBCLUSTER                         # star clusters inside every galaxy SUBFIND_HBT finds and in each group's unbound stars (structure/subcluster/): stars-only FOF, bound multiples first, unbinding with the gas as external potential; own catalogue groups_NNN/subcluster_tab_NNN.hdf5 with host references; clusters of the previous catalogue are tracked through their member keys. Needs SUBFIND_HBT. Runs on task 0
+#                                   # parameter TimeBetOnTheFlySubfind (optional, default 0: off): catalogue-only calls of the finders between snapshots, written to groups_1000, groups_1001, ...; OutputDir/hbt_catalogues.txt lists all catalogues
+#SUBCLUSTER                         # star clusters of every FOF group, each with its host subhalo (structure/subcluster/): stars-only FOF, bound multiples first, unbinding with the gas as external potential; own catalogue groups_NNN/subcluster_tab_NNN.hdf5 with host references; clusters of the previous catalogue are tracked through their member keys. Needs SUBFIND_HBT. Runs on task 0
 #SUBCLUSTER_LINK_LENGTH_PC=1.0      # physical linking length [pc]
 #SUBCLUSTER_MIN_STARS=10            # smallest cluster (linked and bound stars)
-#SUBCLUSTER_MIN_HOST_STARS=10       # hosts with fewer stars are not searched (default: SUBCLUSTER_MIN_STARS)
-#SUBCLUSTER_MIN_HOST_STELLAR_MASS=0 # hosts with less stellar mass [code units] are not searched (default 0: off)
+#SUBCLUSTER_MIN_HOST_STARS=10       # FOF groups (with SUBCLUSTER_SEARCH_PER_HOST: hosts) with fewer stars are not searched (default: SUBCLUSTER_MIN_STARS)
+#SUBCLUSTER_MIN_HOST_STELLAR_MASS=0 # FOF groups (with SUBCLUSTER_SEARCH_PER_HOST: hosts) with less stellar mass [code units] are not searched (default 0: off)
 #SUBCLUSTER_GAS_ATTACH_PC=1.0       # gas within this distance [pc] of a candidate's stars adds to its potential (default: the linking length)
 #SUBCLUSTER_NO_GAS_IN_BINDING_ENERGY # stars only in the potential
 #SUBCLUSTER_NO_MULTIPLES            # do not look for bound multiples before the unbinding
 #SUBCLUSTER_MULTIPLE_ISOLATION=3.0  # a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis)
+#SUBCLUSTER_SEARCH_PER_HOST         # search every subhalo and every group's unbound stars by themselves (default: all stars of a FOF group at once; host = subhalo with most of the cluster's member mass)
+#SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS # with KETJU_REGULARIZATION: all star pairs softened in the cluster's binding energy (default: the run's force law, two stars of one chain unsoftened)
 #SUBCLUSTER_NO_TRACKING             # do not try previous clusters again from their surviving stars
+#SUBCLUSTER_CORE_MAX_STARS=20000    # core radius and central density (Casertano-Hut) by a direct sum over pairs: only for clusters up to this many stars
+#SUBCLUSTER_CFE_WINDOW_MYR=10.0     # stars younger than this [Myr] count as recently formed in the cluster formation efficiency of the /Hosts table
 #SUBCLUSTER_JACOBI_FACTOR=3.0       # Jacobi radius R (M_cl / (factor M_host(<R)))^(1/3), reported only
+#SUBCLOUD                           # molecular clouds among the gas of every FOF group (structure/subcloud/; needs SUBFIND_HBT): linked sets of dense molecular cells, boundness recorded only; own catalogue groups_NNN/subcloud_tab_NNN.hdf5 with host
+                                    # subhalo, stars and star clusters inside, and descendant/progenitor links between outputs (subcloud_desc / subcloud_prog) by shared gas mass through the (ID, child) lineage. All choices are optional
+                                    # parameter-file entries (defaults): SubcloudMinDensityNH (100 cm^-3), SubcloudMinH2Fraction (0.5), SubcloudMaxTemperature (0 = off), SubcloudLinkMode (1: kernel-radius linking; 0: fixed length),
+                                    # SubcloudLinkFactor (1.0), SubcloudLinkMaxPc (10), SubcloudLinkLengthPc (1), SubcloudMinCells (32), SubcloudMinMassMsun (100), SubcloudSearchWholeGroup (0: per subhalo and per group's unbound gas; 1: whole group),
+                                    # SubcloudMinSharedFraction (0.1), SubcloudLineage (1), SubcloudClusterMinFraction (0.5)
 #FOF_WRITE_KEYED_CATALOGUE          # also write groups_NNN/fof_subhalo_tab_NNN.hdf5: GADGET-4 dataset names, member keys (ID, child number) per type in group order (GroupOffsetType points into them)
 #FOF_DENSITY_SPLIT_TYPES=1+2+16+32  # bitflag: sum of 2^type for which the densities should be calculated seperately (i.e. if 1+2+16+32, fof densities are separately calculated for types 0,1,4,5, and shared for types 2,3)
 #FOF_GROUP_MIN_SIZE=32              # minimum number of identified members required to qualify as a 'group': default is 32
@@ -286,6 +296,10 @@
 #GALSF_RESOLVEDISM_PHOTOION_BILL_HE_ELECTRONS # network 17 only: the photoionisation recombination bill counts the He+ electrons (STL-409); off by default [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #GALSF_RESOLVEDISM_SNAPSHOT_KEEPS_LAST_WIND_AGE # last_wind_log_age written to and read from snapshots (LastWindLogAge, STL-36); off by default [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE # with COSMIC_RAY_FLUID: the CR share of Stella SNe and fast winds reaches the CR fluid in full (STL-356); off by default [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
+#GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN # a gas merge keeps the SF cooldown mass-weighted and the spawn block if either cell has it (STL-429); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
+#OUTPUT_MERGE_SF_COOLDOWN_COUNTS # diagnostic: counts gas merges with an SF cooldown or spawn block on either cell, printed per merge pass (STL-429)
+#GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY # fresh start: an IC Metallicity sets the total Z of the solar element pattern instead of InitMetallicity (STL-468); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
+#SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE # sink builds outside SINGLE_STAR_SINK_DYNAMICS (BH promotion, FIRE BHs) maintain the tree through swallow rearranges (STL-467); off by default (upstream); on in the Stella configs
 ## note: convergent flow (bit 2) and Jeans mass (bit 64) criteria use GALSF_SFR_CRITERION bitflag
 ## with GALSF_RESOLVEDISM-specific implementations (Particle_DivVel, FacSfThreshMJ param)
 #GALSF_RESOLVEDISM_OUTPUT_SFINFO # log SF/SN events to stdout

@@ -190,6 +190,9 @@ void init(void)
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
     All.TimeNextOnTheFlyFoF = All.TimeBegin;
 #endif
+#if defined(FOF) && defined(SUBFIND_HBT)
+    All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.TimeBegin * All.TimeBetOnTheFlySubfind : All.TimeBegin + All.TimeBetOnTheFlySubfind;
+#endif
 
     for(i = 0; i < GRAVCOSTLEVELS; i++) {All.LevelToTimeBin[i] = 0;}
 
@@ -424,7 +427,7 @@ void init(void)
 #endif
 #ifdef KETJU_REGULARIZATION
             P[i].KetjuIntegrated = 0;
-            P[i].KetjuChainID = 0;
+            if(RestartFlag != 3 || P[i].Type != 4) {P[i].KetjuChainID = 0;}   /* a snapshot run of the finders keeps the star chains read from the snapshot */
 #ifdef HERMITE_INTEGRATION
             P[i].HermiteHistoryStale = 0;
 #endif
@@ -578,6 +581,12 @@ void init(void)
                — isotope splitting done at first feedback event or from IC file. */
             const double *solar_elem = resolvedism_solar_massfrac;
             double Zfrac = All.InitMetallicityinSolar; /* fraction of solar metallicity */
+#ifdef GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY
+            if(IC_Metallicity_Columns[P[i].Type] > 0) { /* STL-468: the IC's total Z with the solar pattern */
+                double zsun = 0; for(j = ELEM_C; j < STBL_NELEM; j++) {zsun += solar_elem[j];} /* the 27 tabulated elements */
+                Zfrac = P[i].Metallicity[0] / zsun;
+            }
+#endif
             double Zmetal = 0;
             /* 28-slot FIRE-pattern layout:
              *   Met[0]      = total Z
@@ -597,6 +606,9 @@ void init(void)
             /* H from conservation: X_H = 1 − Z − Y, stored at Met[1] */
             P[i].Metallicity[MET_OF(ELEM_H)] = 1.0 - P[i].Metallicity[0] - P[i].Metallicity[MET_OF(ELEM_He)];
         } // Metallicity[] init
+#ifdef TEST_RAISE_METAL_SLOT0_AFTER_READ
+        if(P[i].Type == 0) {P[i].Metallicity[0] += (TEST_RAISE_METAL_SLOT0_AFTER_READ);} /* STL-393 test: slot 0 above the element sum */
+#endif
 #endif
 
 #ifdef GALSF_RESOLVEDISM_DUST
@@ -1141,6 +1153,12 @@ void init(void)
 #endif
 
 
+#if defined(SUBFIND_HBT) && !defined(SUBFIND_HBT_FIXED_SOFTENING)
+    if(RestartFlag == 3) {for(i = 0; i < NumPart; i++) {P[i].HBTSnapSoftening = ForceSoftening_KernelRadius(i);}} /* the snapshot's softening (density() below recomputes it); the finders of a snapshot run use it, as the run did on the fly */
+#endif
+#ifdef SUBCLOUD
+    if(RestartFlag == 3) {for(i = 0; i < N_gas; i++) {CellP[i].SubcloudSnapDensity = CellP[i].Density; CellP[i].SubcloudSnapKernelRadius = P[i].KernelRadius;}} /* the snapshot's own values: the cloud selection must not depend on the density loop below */
+#endif
 
     density();
 #if defined(SGCHEM) && defined(EXPERIMENTAL_SNAPSHOT_RESTART_TEMP_FROM_CHEMISTRY)

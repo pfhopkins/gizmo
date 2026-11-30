@@ -882,6 +882,7 @@ FOF_OBJS =	structure/fof.o \
 			structure/hbt/hbt_catalogue_mpi.o \
 			structure/hbt/hbt_subfind.o \
 			structure/subcluster/subcluster_gizmo.o \
+			structure/subcloud/subcloud_gizmo.o \
 			structure/twopoint.o \
 			structure/lineofsight.o
 
@@ -964,6 +965,11 @@ INCL    += 	declarations/allvars.h \
 			structure/subcluster/subcluster_track.h \
 			structure/subcluster/subcluster_io.h \
 			structure/subcluster/subcluster_gizmo.h \
+			structure/subcloud/subcloud_core.h \
+			structure/subcloud/subcloud_track.h \
+			structure/subcloud/subcloud_io.h \
+			structure/subcloud/subcloud_run.h \
+			structure/subcloud/subcloud_gizmo.h \
 			galaxy_sf/baryon_cycle.h \
 			cooling/cooling.h \
 			Makefile

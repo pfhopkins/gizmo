@@ -701,22 +701,6 @@
    configs set only to expose accuracy parameters. Without it only the always-on checks run
    (force_validate_tree_links and the treebuild bookkeeping reduce). */
 
-#if defined(SINK_PARTICLES) && !defined(MAINTAIN_TREE_IN_REARRANGE) && (defined(HERMITE_INTEGRATION) || !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM))
-/* Every sink pass that swallows ends with a cleanup rearrange (run.cc) that eliminates the victims,
-   spawning or not. Without maintenance that rearrange only condemns the tree, and the consumers
-   that follow in the same step walk it without rebuilding: the Hermite passes (which skip the
-   rebuild by design, the HermiteOnlyFlag gate in gravtree.cc), RT source injection from the sink,
-   and the feedback neighbour loops. The threading still points at the vacated slots, so each of
-   those walks sees a duplicated particle per swallow, and Hermite also refreshes moments on, and
-   takes sink forces from, that tree. The parent-only carry is not enough for a tree that keeps
-   being walked, so every sink run gets the full per-swap maintenance. Nuclear zoom keeps its
-   upstream exclusion above unless Hermite is on; the condemned walks it then makes are reported
-   by force_tree_check_walkable. (cf. gizmo-cpp a06e0073) */
-#ifdef DISABLE_MAINTAIN_TREE_IN_REARRANGE
-#warning "DISABLE_MAINTAIN_TREE_IN_REARRANGE overridden: SINK_PARTICLES requires tree maintenance (this config cannot serve as the no-MAINTAIN A/B arm)"
-#endif
-#define MAINTAIN_TREE_IN_REARRANGE
-#endif
 
 #if defined(SINGLE_STAR_FB_LOCAL_RP) // use standard angle-weighted local coupling to impart photon momentum from stars
 #if !defined(SINK_PHOTONMOMENTUM)
@@ -738,6 +722,24 @@
 #endif
 
 #endif // SINGLE_STAR_SINK_DYNAMICS
+
+#if defined(SINK_PARTICLES) && (defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE)) && !defined(MAINTAIN_TREE_IN_REARRANGE) && (defined(HERMITE_INTEGRATION) || !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM))
+/* Every sink pass that swallows ends with a cleanup rearrange (run.cc) that eliminates the victims,
+   spawning or not. Without maintenance that rearrange only condemns the tree, and the consumers
+   that follow in the same step walk it without rebuilding: the Hermite passes (which skip the
+   rebuild by design, the HermiteOnlyFlag gate in gravtree.cc), RT source injection from the sink,
+   and the feedback neighbour loops. The threading still points at the vacated slots, so each of
+   those walks sees a duplicated particle per swallow, and Hermite also refreshes moments on, and
+   takes sink forces from, that tree. The parent-only carry is not enough for a tree that keeps
+   being walked, so every sink run gets the full per-swap maintenance. Nuclear zoom keeps its
+   upstream exclusion above unless Hermite is on; the condemned walks it then makes are reported
+   by force_tree_check_walkable. (cf. gizmo-cpp a06e0073) STARFORGE sink runs always; other sink
+   builds (BH promotion, FIRE BHs) with SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE (STL-467; off: upstream behaviour). */
+#ifdef DISABLE_MAINTAIN_TREE_IN_REARRANGE
+#warning "DISABLE_MAINTAIN_TREE_IN_REARRANGE overridden: SINK_PARTICLES requires tree maintenance (this config cannot serve as the no-MAINTAIN A/B arm)"
+#endif
+#define MAINTAIN_TREE_IN_REARRANGE
+#endif
 
 
 #if (SINGLE_STAR_SINK_FORMATION & 16)
@@ -1009,6 +1011,11 @@
 #endif
 #endif
 
+#ifdef SUBCLOUD /* molecular clouds among the gas of the FOF groups (structure/subcloud/) */
+#if !defined(SUBFIND_HBT)
+#error "SUBCLOUD needs SUBFIND_HBT"
+#endif
+#endif
 #ifdef SUBCLUSTER /* star clusters inside the galaxies SUBFIND_HBT finds (structure/subcluster/) */
 #if !defined(SUBFIND_HBT)
 #error "SUBCLUSTER needs SUBFIND_HBT"
@@ -1030,6 +1037,12 @@
 #endif
 #ifndef SUBCLUSTER_MULTIPLE_ISOLATION
 #define SUBCLUSTER_MULTIPLE_ISOLATION 3.0 /* a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis) */
+#endif
+#ifndef SUBCLUSTER_CORE_MAX_STARS
+#define SUBCLUSTER_CORE_MAX_STARS 20000 /* core radius and density by a direct sum over pairs: only for clusters up to this size */
+#endif
+#ifndef SUBCLUSTER_CFE_WINDOW_MYR
+#define SUBCLUSTER_CFE_WINDOW_MYR 10.0 /* stars younger than this count as recently formed (cluster formation efficiency) */
 #endif
 #ifndef SUBCLUSTER_JACOBI_FACTOR
 #define SUBCLUSTER_JACOBI_FACTOR 3.0 /* r_J = R (M_cl / (factor M_host(<R)))^(1/3) */
@@ -2112,12 +2125,8 @@
 #if defined(KETJU_MERGE_BH) && !defined(KETJU_REGULARIZATION)
 #error "KETJU_MERGE_BH requires KETJU_REGULARIZATION"
 #endif
-#if defined(KETJU_REGULARIZATION) && (defined(KETJU_PN_REMNANT_TAG) || defined(GALSF_RESOLVEDISM_BH_PROMOTION)) && !defined(KETJU_MERGE_STARS) && !defined(KETJU_MERGE_BH)
-#error "KETJU_PN_REMNANT_TAG or GALSF_RESOLVEDISM_BH_PROMOTION with KETJU_REGULARIZATION: MSTAR mergers zero the merged body, which only handle_mergers (KETJU_MERGE_STARS or KETJU_MERGE_BH) passes on (STL-427)"
-#endif
-#if defined(KETJU_REGULARIZATION) && defined(GALSF_RESOLVEDISM_BH_PROMOTION) && !defined(KETJU_MERGE_BH)
-#error "GALSF_RESOLVEDISM_BH_PROMOTION with KETJU_REGULARIZATION needs KETJU_MERGE_BH: a merger with a Type 5 body is otherwise refused after its mass was zeroed (STL-427)"
-#endif
+/* STL-427/471: PN remnant tag or BH promotion with MSTAR mergers on needs the merge flag that handles them; checked at start-up
+   (begrun.cc), since KetjuEnableBHMergerKicks < 0 turns the mergers off. */
 #if defined(KETJU_MSTAR_SINGLE_TASK) && !defined(KETJU_REGULARIZATION)
 #error "KETJU_MSTAR_SINGLE_TASK requires KETJU_REGULARIZATION"
 #endif

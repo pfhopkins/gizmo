@@ -34,6 +34,9 @@
 #include <vector>
 #include "hbt/hbt_catalogue.h"
 #endif
+#ifdef SUBCLOUD
+#include "subcloud/subcloud_gizmo.h"
+#endif
 
 
 int Ngroups, TotNgroups;
@@ -679,16 +682,28 @@ int fof_find_dmparticles_evaluate(int target, int mode, int *nexport, int *nsend
 
 		      Len[Head[p]] += Len[Head[s]];
 
-		      ss = Head[s];
-		      do
-			Head[ss] = Head[p];
-		      while((ss = Next[ss]) >= 0);
-
+#if defined(SUBFIND_HBT) || defined(FOF_WRITE_KEYED_CATALOGUE)
+		      /* before the relabelling: afterwards Head[s] == Head[p] and the comparison never fires, so MinID (the tie-break of the
+		         group order) would depend on the local linking order, i.e. on the task count */
 		      if(MinID[Head[s]] < MinID[Head[p]])
 			{
 			  MinID[Head[p]] = MinID[Head[s]];
 			  MinIDTask[Head[p]] = MinIDTask[Head[s]];
 			}
+#endif
+
+		      ss = Head[s];
+		      do
+			Head[ss] = Head[p];
+		      while((ss = Next[ss]) >= 0);
+
+#if !defined(SUBFIND_HBT) && !defined(FOF_WRITE_KEYED_CATALOGUE)
+		      if(MinID[Head[s]] < MinID[Head[p]])
+			{
+			  MinID[Head[p]] = MinID[Head[s]];
+			  MinIDTask[Head[p]] = MinIDTask[Head[s]];
+			}
+#endif
 		    }
 		}
 	      else		/* mode is 1 */
@@ -1154,6 +1169,45 @@ void fof_finish_group_properties(void)
 
 
 
+#if defined(SUBFIND_HBT) && defined(GALSF)
+/* birth stellar mass of star particle p [Msun]: its sampled star's birth mass, else its mass */
+static double fof_star_birth_mass_msun(int p)
+{
+    double mb = P[p].Mass * UNIT_MASS_IN_SOLAR;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    /* one star per particle: MstarSampleIMF[4] = birth mass [code], [0] = star mass [Msun]; other slots are bookkeeping */
+    mb = (P[p].MstarSampleIMF[4] > 0) ? P[p].MstarSampleIMF[4] * UNIT_MASS_IN_SOLAR : ((P[p].MstarSampleIMF[0] > 0) ? P[p].MstarSampleIMF[0] : mb);
+#endif
+    return mb;
+}
+#endif
+
+#if defined(SUBFIND_HBT) && defined(SUBCLUSTER)
+/* star record for the cluster catalogue (hbt_catalogue.h) */
+static hbt_star_t fof_star_record(int p)
+{
+    static const double thr[HBT_STAR_NTHRESH] = {1., 8., 20., 100.};
+    hbt_star_t s; memset(&s, 0, sizeof(s)); s.ID = P[p].ID; s.Child = P[p].ID_child_number; s.Remnant = -1;
+    s.BirthMass = s.MaxStar = P[p].Mass * UNIT_MASS_IN_SOLAR;
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    {
+        const double mb = fof_star_birth_mass_msun(p);
+        s.BirthMass = s.MaxStar = mb; for(int t = 0; t < HBT_STAR_NTHRESH; t++) {if(mb >= thr[t]) {s.MassAbove[t] = mb;}}
+    }
+#else
+    s.MaxStar = -1;   /* population particle: no single stars (MassAbove 0, BirthMass = current mass) */
+#endif
+    for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = -1;}
+#if defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+    {static const int el[HBT_STAR_NELEM] = {ELEM_He, ELEM_C, ELEM_N, ELEM_O, ELEM_Na, ELEM_Mg, ELEM_Fe}; for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = P[p].Metallicity[MET_OF(el[e])];}}
+#endif
+#ifdef KETJU_PN_REMNANT_TAG
+    s.Remnant = P[p].RemnantType; s.HasRemnantTag = 1;
+#endif
+    return s;
+}
+#endif
+
 void fof_save_groups(int num)
 {
   int i, j, start, lenloc, nprocgroup, primaryTask, groupTask, ngr, totlen;
@@ -1259,6 +1313,9 @@ void fof_save_groups(int num)
   ID_list = (fof_id_list *)mymalloc("ID_list", sizeof(fof_id_list) * NumPart);
 #ifdef FOF_WRITE_KEYED_CATALOGUE
   std::vector<hbt_member_t> keyed_members;
+#ifdef SUBCLUSTER
+  std::vector<hbt_star_t> keyed_stars;
+#endif
 #endif
 
 
@@ -1286,12 +1343,16 @@ void fof_save_groups(int num)
 #ifdef SUBFIND_HBT_FIXED_SOFTENING
 	     m.H = All.ForceSoftening[P[p].Type];
 #else
-	     m.H = ForceSoftening_KernelRadius(p);
+	     m.H = (RestartFlag == 3) ? P[p].HBTSnapSoftening : ForceSoftening_KernelRadius(p);   /* snapshot run: the stored softening (STL-504, D36) */
 #endif
 #ifdef SUBFIND_HBT_NO_THERMAL_ENERGY
 	     m.U = 0;
 #else
 	     m.U = (P[p].Type == 0) ? CellP[p].InternalEnergyPred : 0;
+#endif
+#ifdef GALSF
+	     m.StarAgeMyr = 0; m.StarBirthMsun = 0;
+	     if(P[p].Type == 4) {m.StarAgeMyr = 1000. * evaluate_stellar_age_Gyr(p); m.StarBirthMsun = fof_star_birth_mass_msun(p);}
 #endif
 #endif
 #ifdef SUBCLUSTER
@@ -1307,7 +1368,14 @@ void fof_save_groups(int num)
 	     if(P[p].Type == 4) {m.Chain = (unsigned long long)P[p].KetjuChainID;}
 #endif
 #endif
-	     keyed_members.push_back(m);}
+#ifdef SUBCLOUD
+	     subcloud_fill_member(p, m);
+#endif
+	     keyed_members.push_back(m);
+#ifdef SUBCLUSTER
+	     if(P[p].Type == 4) {keyed_stars.push_back(fof_star_record(p));}
+#endif
+	     }
 #endif
 	    Nids++;
 	    lenloc++;
@@ -1359,8 +1427,16 @@ void fof_save_groups(int num)
       MPI_Barrier(MPI_COMM_WORLD);	/* wait inside the group */
     }
 
+#ifdef SUBCLOUD
+  subcloud_count_selected(); /* collective: selected cells of the whole volume, for the cloud catalogue header */
+#endif
 #ifdef SUBFIND_HBT
-  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size()); /* collective: all tasks; groups, subhaloes and member keys */
+#ifdef SUBCLUSTER
+  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size(), keyed_stars.data(), (long)keyed_stars.size());
+#else
+  hbt_subfind(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size());
+#endif
+  // /* collective: all tasks; groups, subhaloes and member keys */
 #elif defined(FOF_WRITE_KEYED_CATALOGUE)
   hbt_write_keyed_catalogue(num, Group, Ngroups, keyed_members.data(), (long)keyed_members.size()); /* collective: all tasks */
 #endif
