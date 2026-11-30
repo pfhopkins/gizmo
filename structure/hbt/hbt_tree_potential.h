@@ -255,7 +255,9 @@ template <typename Kernel>
 struct hbt_tree_potential
 {
     hbt_particles q; double box; Kernel phi; hbt_tree_params par;
-    void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const
+    void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const {sum_part(tgt, ntgt, src, nsrc, out, 0, ntgt);}
+    /* the same, filling only the targets tgt[i0 .. i1) (the choice direct / tree is made on the full sizes: values equal sum's) */
+    void sum_part(const long *tgt, long ntgt, const long *src, long nsrc, double *out, long i0, long i1) const
     {
         int direct = (nsrc <= 0) || ((double)nsrc * (double)ntgt <= (double)par.direct_below * (double)par.direct_below);
         hbt_tree_storage store;
@@ -273,12 +275,12 @@ struct hbt_tree_potential
         if(direct)
         {
 #pragma omp parallel for schedule(dynamic, 64)
-            for(long i = 0; i < ntgt; i++) {out[tgt[i]] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
+            for(long i = i0; i < i1; i++) {out[tgt[i]] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
             return;
         }
         const hbt_tree_view t = store.view(); const double theta2 = (par.theta > 0) ? par.theta * par.theta : 0.;
 #pragma omp parallel for schedule(dynamic, 256)
-        for(long i = 0; i < ntgt; i++)
+        for(long i = i0; i < i1; i++)
         {
             const long p = tgt[i]; double xt[3];
             for(int k = 0; k < 3; k++) {xt[k] = hbt_nearest(q.pos[3 * p + k] - store.ref[k], box);}
