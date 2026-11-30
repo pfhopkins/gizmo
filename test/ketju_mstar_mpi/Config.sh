@@ -10,3 +10,4 @@ DEVELOPER_MODE
 IO_HERMITE_SYNC
 KETJU_REGULARIZATION
 KETJU_VERBOSE_INTEGRATION         # region sizes and compute-task ranges in stdout, asserted by the test
+OUTPUT_STAR_ENERGY_DIRECT_SUM     # ETOT_INCODE lines (in-code double-precision star energy at the snapshot times), asserted by the test

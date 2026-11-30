@@ -9,13 +9,21 @@ Setup: a Plummer sphere of 256 equal-mass circular binaries (`make_ketju_mstar_m
 Type 5) runs to t = 0.648 on 4 MPI ranks. KetjuRegionRadius = 0.1 pc merges neighbouring binaries into regions of 4 and
 more members, and KetjuMinParticlesPerTask = 2 lets the cost allocator give such regions several compute tasks. The
 shared arm sets `KETJU_MSTAR_MPI_MIN_N=4` so that these small regions are shared. `TEST_KETJU_MSTAR_TIMING=4` logs every
-MSTAR call of a region with 4 or more bodies (bodies, compute tasks, tasks that shared it, steps, wall time, engine) to
+MSTAR call of a region with 4 or more bodies (bodies, compute tasks, tasks that shared it, steps, wall time, engine, hashes of input and output state) to
 stderr. Both arms set `KETJU_KOKKOS_DEVICE_MIN_N=4`: in a GPU build every such region then runs on MSTAR's device engine
 (by default regions below 32 bodies run on the host engine); no effect in CPU builds.
 
-- Control: single task twice, bitwise equal.
-- Shared: every snapshot bitwise equal to single task; the log must show that every region with several compute tasks
-  was shared by all of them, and that the single-task build shared none.
+- Calls: the log must show that every region with several compute tasks was shared by all of them, that the
+  single-task build shared none, and that every MSTAR call whose input (hashed on the `TEST_KETJU_MSTAR_TIMING` line)
+  appears in both arms gave the same output bit for bit. GPU builds: every logged call must have run on the device engine.
+- Energy: the code's own double-precision direct-sum energy (`OUTPUT_STAR_ENERGY_DIRECT_SUM`, the `ETOT_INCODE` lines at
+  the snapshot times, as in `test/ketju_binary`) stays within `ENERGY_BAR` in both arms, CPU and GPU builds.
+- Snapshots, CPU builds: control (single task twice) and shared vs single task, every snapshot bitwise equal.
+- Snapshots, GPU builds: snapshot 000 bitwise, 001 within `GPU_SNAPSHOT_TOL` (in units of each dataset's largest value),
+  later snapshots are not compared. The sharing itself is bitwise on the device (MSTAR's own `tests/mpi_share.cpp`, and
+  the per-call check above), but a GPU run of this problem is not bitwise reproducible: the single-task binary run 8
+  times on one node differed by up to 6.7e-7 at snapshot 001 and by order one at snapshot 002 (the binaries' orbits
+  amplify any difference), so the energy check carries the later times.
 
 The counts are written to `ketju_mstar_mpi_compare.txt`. Needs the KETJU install of scripts/get_stella_deps.sh (built
 with MSTAR's MPI sharing).

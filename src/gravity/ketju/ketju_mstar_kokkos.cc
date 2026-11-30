@@ -88,6 +88,23 @@ void kj_kokkos_initialize()
 
 KjMstarSide *kj_side(struct ketju_system *R) {return reinterpret_cast<KjMstarSide *>(R->internal_state);}
 
+#ifdef TEST_KETJU_MSTAR_TIMING
+/* FNV-1a over the bytes of the MSTAR state (time, masses, positions, velocities, spins) and the call interval: equal hashes
+   of two calls' inputs mean bitwise equal inputs, so their output hashes must be equal too */
+unsigned long long kj_state_hash(const mstar::System &S, double time_interval)
+{
+    unsigned long long h = 1469598103934665603ULL;
+    auto add = [&h](const double *x, size_t n) {
+        const unsigned char *b = reinterpret_cast<const unsigned char *>(x);
+        for(size_t i = 0; i < n * sizeof(double); i++) {h ^= b[i]; h *= 1099511628211ULL;}
+    };
+    add(&S.time, 1); add(&time_interval, 1);
+    add(S.mass.data(), S.num_particles); add(S.pos.data(), 3 * (size_t)S.num_particles); add(S.vel.data(), 3 * (size_t)S.num_particles);
+    add(S.spin.data(), 3 * (size_t)S.num_pn_particles);
+    return h;
+}
+#endif
+
 /* the C state after a call, from rank 0 of comm to the others */
 void kj_bcast_state(struct ketju_system *R, int n0, MPI_Comm comm)
 {
@@ -235,6 +252,9 @@ void kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
         if(shared) {S.set_mpi_fcomm((int)MPI_Comm_c2f(side->comm)); q.mpi_min_n = KETJU_MSTAR_MPI_MIN_N;} else {S.clear_mpi_comm();}
         q.tree_sweep = shared; /* vertex coordinates by a parents-first sweep: bitwise the path sums, O(N) on one thread */
 #endif
+#ifdef TEST_KETJU_MSTAR_TIMING
+        const unsigned long long hash_in = kj_state_hash(S, time_interval);
+#endif
         bool ok = false; std::string why = "Exceeded options->max_step_count steps!";
         try {ok = S.run(time_interval);} catch(const std::exception &e) {why = e.what();}
         if(!ok) {kj_fail(why.c_str(), 7812); break;}
@@ -247,8 +267,9 @@ void kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
 #endif
             /* stderr: tests parse stdout, and lines of several tasks interleave there */
             const bool dev = !q.host_engine && strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) != 0;
-            fprintf(stderr, "KETJU MSTAR TIMING: n %d comm %d sharing %d steps %ld + %ld failed wall %.3f s force %.3f s messages %.3f s dE/E %.3e engine %s\n",
-                    n0, size, nt, S.perf.successful_steps, S.perf.failed_steps, MPI_Wtime() - tw0, tf, tc, S.perf.relative_energy_error, dev ? "device" : "host");
+            fprintf(stderr, "KETJU MSTAR TIMING: n %d comm %d sharing %d steps %ld + %ld failed wall %.3f s force %.3f s messages %.3f s dE/E %.3e engine %s in %016llx out %016llx\n",
+                    n0, size, nt, S.perf.successful_steps, S.perf.failed_steps, MPI_Wtime() - tw0, tf, tc, S.perf.relative_energy_error, dev ? "device" : "host",
+                    hash_in, kj_state_hash(S, time_interval));
         }
 #endif
     } while(0);

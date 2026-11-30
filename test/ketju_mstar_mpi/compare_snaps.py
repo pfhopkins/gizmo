@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Compare GIZMO snapshot pairs dataset by dataset after sorting each particle type by (ID, child ID).
-Prints IDENTICAL when every dataset and the header (Time, NumPart_Total) are bitwise equal, else the differences.
-usage: compare_snaps.py A1.hdf5 B1.hdf5 [A2.hdf5 B2.hdf5 ...]; exit status 0 only if every pair is identical."""
+Prints IDENTICAL when every dataset and the header (Time, NumPart_Total) are bitwise equal, else the differences, each
+floating-point one also as max|d| / max|A| (the largest difference in units of the largest value of that dataset).
+With --tol T a pair whose floating-point datasets all differ by at most T in these units (integers and header still
+exact) is reported as WITHIN T and passes.
+usage: compare_snaps.py [--tol T] A1.hdf5 B1.hdf5 [A2.hdf5 B2.hdf5 ...]; exit status 0 only if every pair passes."""
 import sys
 
 import h5py
@@ -15,8 +18,9 @@ def order(g):
     return np.argsort(ids, kind="stable")
 
 
-def compare(fa, fb):
-    same = True
+def compare(fa, fb, tol):
+    """0 identical, 1 within tol (floating-point datasets only), 2 different"""
+    same, worst = True, 0.0
     with h5py.File(fa, "r") as A, h5py.File(fb, "r") as B:
         for key in ("Time", "NumPart_Total"):
             if not np.array_equal(A["Header"].attrs[key], B["Header"].attrs[key]):
@@ -41,15 +45,24 @@ def compare(fa, fb):
                     continue
                 d = np.abs(a.astype(np.float64) - b.astype(np.float64))
                 s = np.maximum(np.abs(a.astype(np.float64)), 1e-300)
-                print(f"  {pt}/{name}: max|d|={np.nanmax(d):.3e} max rel={np.nanmax(d / s):.3e} n_diff={np.count_nonzero(d > 0)}")
-                same = False
-    return same
+                scaled = np.nanmax(d) / max(np.nanmax(np.abs(a.astype(np.float64))), 1e-300)
+                if not np.all(np.isnan(a) == np.isnan(b)):
+                    scaled = np.inf
+                print(f"  {pt}/{name}: max|d|={np.nanmax(d):.3e} max rel={np.nanmax(d / s):.3e} max|d|/max|A|={scaled:.3e} "
+                      f"n_diff={np.count_nonzero(d > 0)}")
+                worst = max(worst, scaled)
+    if not same:
+        return 2
+    return 0 if worst == 0.0 else (1 if worst <= tol else 2)
 
 
-ok = True
 args = sys.argv[1:]
+tol = -1.0
+if args[:1] == ["--tol"]:
+    tol, args = float(args[1]), args[2:]
+ok = True
 for i in range(0, len(args), 2):
-    s = compare(args[i], args[i + 1])
-    print(("IDENTICAL " if s else "DIFFERENT ") + args[i] + " " + args[i + 1])
-    ok = ok and s
+    r = compare(args[i], args[i + 1], tol)
+    print(("IDENTICAL ", f"WITHIN {tol:g} ", "DIFFERENT ")[r] + args[i] + " " + args[i + 1])
+    ok = ok and r < 2
 sys.exit(0 if ok else 1)
