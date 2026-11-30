@@ -227,6 +227,7 @@ static void test_merge_energy()
     make_gas(1, 0.55, 0.5, 0.5, 1.0, 0.72, 0.27, 0.01, 0.);
     P[0].Vel = Vec3<double>{5., 0., 0.}; P[1].Vel = Vec3<double>{-3., 0., 0.};
     CellP[0].VelPred = Vec3<double>{5.5, 0., 0.}; CellP[1].VelPred = Vec3<double>{-3.2, 0., 0.};
+    P[0].GravAccel = Vec3<double>{40., -7., 3.}; P[1].GravAccel = Vec3<double>{-25., 11., -2.}; /* the work of moving the pair is not heat */
     NumPart = N_gas = 2;
     double e0 = gas_energy(2, 0), e0p = gas_energy(2, 1);
     double mu = 0.4 * 1.0 / 1.4, ke_com = 0.5 * mu * 64. * All.cf_a2inv;
