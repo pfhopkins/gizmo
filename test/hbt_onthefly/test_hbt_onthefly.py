@@ -170,7 +170,15 @@ def test_snapshot_restart(reference):
         print("catalogue after the snapshot restart:", new[0], "previous", f["Header"].attrs["PreviousCatalogueNumber"], "subhaloes", f["Header"].attrs["Nsubhalos_Total"], "lengths", f["Subhalo/SubhaloLen"][...].tolist(), "reference", r["Subhalo/SubhaloLen"][...].tolist())
         assert f["Header"].attrs["PreviousCatalogueNumber"] == 3 and f["Header"].attrs["MembersWithPreviousSubhalo"] > 0
         assert f["Header"].attrs["Nsubhalos_Total"] == r["Header"].attrs["Nsubhalos_Total"] and np.array_equal(f["Subhalo/SubhaloNrPrev"][...], r["Subhalo/SubhaloNrPrev"][...])
-        assert np.all(np.abs(f["Subhalo/SubhaloLen"][...] / r["Subhalo/SubhaloLen"][...] - 1) <= 0.01)
+    # a snapshot restart is another trajectory (job 245812: positions up to 0.2, velocities 15% apart at t = 0.4), so the lengths
+    # against run a are reported only; the finder must reproduce its own catalogue from the restarted run's output (STL-519)
+    n4 = int(os.path.basename(new[0]).split("_")[-1].split(".")[0]); pp = "out_dpp"; os.makedirs(f"{TEST_DIR}/{pp}/groups_003")
+    shutil.copy(f"{TEST_DIR}/{out}/snapshot_{n4:03d}.hdf5", f"{TEST_DIR}/{pp}/")
+    for f_ in (_cat(out, 3), _sc(out, 3)):
+        shutil.copy(f_, f"{TEST_DIR}/{pp}/groups_003/")
+    _gizmo("dpp", 4, "3", str(n4), OutputDir=pp)
+    diff = {os.path.basename(b): _same(a, b) for a, b in ((_cat(out, n4), _cat(pp, n4)), (_sc(out, n4), _sc(pp, n4))) if _same(a, b)}
+    assert not diff, f"snapshot run of the restarted run's output {n4} differs from its on-the-fly files: {diff}"
     sc = new[0].replace("fof_subhalo_tab_", "subcluster_tab_")
     with h5py.File(sc, "r") as f, h5py.File(_sc(reference, 4), "r") as r:
         print("clusters after the snapshot restart:", f["Cluster/ClusterLen"][...].tolist(), f["Cluster/ClusterPrevNr"][...].tolist(), "on the fly:", r["Cluster/ClusterLen"][...].tolist(), r["Cluster/ClusterPrevNr"][...].tolist())
