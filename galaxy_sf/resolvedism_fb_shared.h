@@ -15,7 +15,8 @@
 #ifdef GALSF_RESOLVEDISM_TYPE_IA
 #define IA_T_MIN_GYR     0.04    /* 40 Myr minimum delay time [Gyr] */
 #define IA_T_MAX_GYR     13.7    /* end of the DTD integral that sets IA_DTD_NORM [Gyr] */
-#define IA_N_PER_MSUN    1.6e-3  /* total Ia per Msun formed (D63: Gronow+21 M10_03, Ia Fe ~1e-3 per Msun formed) */
+#define IA_N_PER_MSUN    1.656e-3 /* NOMINAL Ia per Msun formed; realised 1.6e-3 (D63): exploded WDs leave the hazard, ~3.5 % lower */
+#define IA_N_PER_MSUN_REALISED 1.6e-3 /* D63 target per Msun formed (test/stella_small_fixes/test_ia_normalisation.py) */
 #define IA_F_WD          0.76    /* mass fraction in WD progenitors (Kroupa IMF) */
 #define IA_DTD_NORM      (IA_N_PER_MSUN / (IA_F_WD * log(IA_T_MAX_GYR / IA_T_MIN_GYR))) /* [Msun^{-1}] rate = NORM/t */
 #define IA_EJECTA_MASS   1.378   /* total ejecta mass [Msun] (Chandrasekhar mass) */
