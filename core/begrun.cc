@@ -120,6 +120,12 @@ void begrun(void)
     if(bad) {endrun(6574);}
   }
 #endif
+#ifdef KETJU_REGULARIZATION
+#ifndef KETJU_MSTAR_COMMIT
+#define KETJU_MSTAR_COMMIT "unknown"
+#endif
+  if(ThisTask == 0) {printf("KETJU: MSTAR install commit %s (ketju.stamp of KETJU_PATH at build time)\n", KETJU_MSTAR_COMMIT); fflush(stdout);}
+#endif
 
   mymalloc_init();
 
