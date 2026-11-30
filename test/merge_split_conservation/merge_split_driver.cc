@@ -340,6 +340,39 @@ static void test_merge_mhd_ledger_rate()
 }
 #endif
 
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+static void test_merge_sf_cooldown()
+{
+    /* STL-429: a merge of a cell under an SF cooldown (and spawn block) with a free one, either way round. Printed as SFCOOL lines
+       (test/stella_small_fixes reads them); checked only with GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN, where the merged cooldown
+       is the mass-weighted one (bar 1e-12, or 4 ulp of a single-precision MyFloat) and the block is kept. A split copies both. */
+    const double tau = (MyFloat) 3.0e-4, m_rem = 0.4, m_sur = 1.0, rtol = (sizeof(MyFloat) == sizeof(float)) ? 4.8e-7 : 1e-12;
+    for(int c = 0; c < 2; c++) { /* c: the cell under the cooldown, 0 removed, 1 surviving */
+        setup(64, 64);
+        make_gas(0, 0.5, 0.5, 0.5, m_rem, 0.72, 0.27, 0.01, 0.);
+        make_gas(1, 0.55, 0.5, 0.5, m_sur, 0.72, 0.27, 0.01, 0.3);
+        CellP[c].SFCooldown = tau; CellP[c].IMFSpawnBlock = 1; CellP[1 - c].SFCooldown = 0; CellP[1 - c].IMFSpawnBlock = 0;
+        NumPart = N_gas = 2;
+        int ok = merge_particles_ij(0, 1);
+        double want = (c == 0 ? m_rem : m_sur) / (m_rem + m_sur) * tau;
+        fprintf(out, "SFCOOL merge cooling=%s ok=%d cooldown=%.17g want=%.17g rtol=%g block=%d\n", c == 0 ? "removed" : "surviving", ok, (double) CellP[1].SFCooldown, want, rtol, (int) CellP[1].IMFSpawnBlock);
+#ifdef GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN
+        check(c == 0 ? "merge_sf_cooldown:removed_cell_mass_weighted" : "merge_sf_cooldown:surviving_cell_mass_weighted", ok == 1 && fabs(CellP[1].SFCooldown - want) <= rtol * want, CellP[1].SFCooldown, want);
+        check("merge_sf_cooldown:spawn_block_kept", CellP[1].IMFSpawnBlock == 1, CellP[1].IMFSpawnBlock, 1);
+#endif
+    }
+    setup(64, 64);
+    make_gas(0, 0.5, 0.5, 0.5, 2.0, 0.70, 0.28, 0.02, 0.0);
+    make_gas(1, 0.6, 0.5, 0.5, 1.0, 0.72, 0.27, 0.01, 0.3);
+    make_gas(2, 0.5, 0.7, 0.5, 1.0, 0.72, 0.27, 0.01, 0.6);
+    CellP[0].SFCooldown = tau; CellP[0].IMFSpawnBlock = 1;
+    NumPart = N_gas = 3;
+    int ok = split_particle_i(0, 0, 0.1);
+    fprintf(out, "SFCOOL split ok=%d parent=%.17g child=%.17g want=%.17g block=%d,%d\n", ok, (double) CellP[0].SFCooldown, (double) CellP[3].SFCooldown, tau, (int) CellP[0].IMFSpawnBlock, (int) CellP[3].IMFSpawnBlock);
+    check("split_sf_cooldown:children_keep_it", ok == 1 && CellP[0].SFCooldown == tau && CellP[3].SFCooldown == tau && CellP[0].IMFSpawnBlock == 1 && CellP[3].IMFSpawnBlock == 1, CellP[3].SFCooldown, tau);
+}
+#endif
+
 static void test_hydrogen_massfrac()
 {
 #ifdef HAVE_PARTICLE_HYDROGEN_MASSFRAC
@@ -509,6 +542,9 @@ int main(int argc, char **argv)
     test_merge_rates();
 #if defined(MAGNETIC) && defined(SGCHEM) && defined(GALSF_RESOLVEDISM_FB)
     test_merge_mhd_ledger_rate();
+#endif
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+    test_merge_sf_cooldown();
 #endif
     test_hydrogen_massfrac();
     test_nongas_never_touches_CellP();

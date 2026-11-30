@@ -319,6 +319,9 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
   modified by Takashi Okamoto (t.t.okamoto@gmail.com) on 20/6/2019
  */
 /*!   -- this subroutine is not openmp parallelized at present, so there's not any issue about conflicts over shared memory. if you make it openmp, make sure you protect the writes to shared memory here! -- */
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(OUTPUT_MERGE_SF_COOLDOWN_COUNTS)
+long long MergeSFCooldownCounts[5];
+#endif
 void merge_and_split_particles(void)
 {
     struct flags_merg_split {
@@ -575,6 +578,12 @@ void merge_and_split_particles(void)
     myfree(Ptmp);
     
     MPI_Allreduce(&n_particles_merged, &MPI_n_particles_merged, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(OUTPUT_MERGE_SF_COOLDOWN_COUNTS)
+    if(MPI_n_particles_merged > 0) { /* cumulative since the start of this run */
+        long long tot[5]; MPI_Allreduce(MergeSFCooldownCounts, tot, 5, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("MERGE SF COOLDOWN COUNTS: time=%g merges=%lld removed_cooldown=%lld surviving_cooldown=%lld removed_block=%lld surviving_block=%lld\n", All.Time, tot[0], tot[1], tot[2], tot[3], tot[4]); fflush(stdout);}
+    }
+#endif
 #if defined(GALSF_RESOLVEDISM_SN_SPAWN) && defined(GALSF_RESOLVEDISM_FB)
     /* ---- SN ejecta-spawn executor (prototype, 2026-07-05) ----
      * Pending payloads (stored by the FB serialized pass when the kernel held less
@@ -1384,6 +1393,17 @@ int merge_particles_ij(int i, int j)
     for(k=0;k<NUM_METAL_SPECIES;k++) {P[j].Metallicity[k] = wt_j*P[j].Metallicity[k] + wt_i*P[i].Metallicity[k];} /* metal-mass conserving */
 #ifdef GALSF_RESOLVEDISM_FB
     for(k=0;k<4;k++) {CellP[j].MetalMassFrom[k] = wt_j*CellP[j].MetalMassFrom[k] + wt_i*CellP[i].MetalMassFrom[k];} /* metal mass by channel per unit cell mass: mass-weighted like Z */
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(OUTPUT_MERGE_SF_COOLDOWN_COUNTS)
+    MergeSFCooldownCounts[0]++; /* STL-429: gas merges; [1],[2] cooldown on the removed / surviving cell, [3],[4] spawn block on them */
+    if(CellP[i].SFCooldown > 0) {MergeSFCooldownCounts[1]++;}
+    if(CellP[j].SFCooldown > 0) {MergeSFCooldownCounts[2]++;}
+    if(CellP[i].IMFSpawnBlock) {MergeSFCooldownCounts[3]++;}
+    if(CellP[j].IMFSpawnBlock) {MergeSFCooldownCounts[4]++;}
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN)
+    CellP[j].SFCooldown = wt_j*CellP[j].SFCooldown + wt_i*CellP[i].SFCooldown; /* STL-429: the cooldown follows the gas mass */
+    CellP[j].IMFSpawnBlock = (CellP[i].IMFSpawnBlock || CellP[j].IMFSpawnBlock) ? 1 : 0; /* the merged density is stale if either part's is */
 #endif
 #ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
     for(k=0;k<NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION;k++) {CellP[j].Dyield_pending[k] += CellP[i].Dyield_pending[k];} /* pending exchange adds */
