@@ -575,6 +575,12 @@ void init(void)
                — isotope splitting done at first feedback event or from IC file. */
             const double *solar_elem = resolvedism_solar_massfrac;
             double Zfrac = All.InitMetallicityinSolar; /* fraction of solar metallicity */
+#ifdef GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY
+            if(IC_Metallicity_Columns[P[i].Type] > 0) { /* STL-468: the IC's total Z with the solar pattern */
+                double zsun = 0; for(j = ELEM_C; j < STBL_NELEM; j++) {zsun += solar_elem[j];} /* the 27 tabulated elements */
+                Zfrac = P[i].Metallicity[0] / zsun;
+            }
+#endif
             double Zmetal = 0;
             /* 28-slot FIRE-pattern layout:
              *   Met[0]      = total Z
@@ -594,6 +600,9 @@ void init(void)
             /* H from conservation: X_H = 1 − Z − Y, stored at Met[1] */
             P[i].Metallicity[MET_OF(ELEM_H)] = 1.0 - P[i].Metallicity[0] - P[i].Metallicity[MET_OF(ELEM_He)];
         } // Metallicity[] init
+#ifdef TEST_RAISE_METAL_SLOT0_AFTER_READ
+        if(P[i].Type == 0) {P[i].Metallicity[0] += (TEST_RAISE_METAL_SLOT0_AFTER_READ);} /* STL-393 test: slot 0 above the element sum */
+#endif
 #endif
 
 #ifdef GALSF_RESOLVEDISM_DUST
