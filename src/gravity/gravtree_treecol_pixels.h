@@ -22,14 +22,15 @@
 #define TREECOL_PIXELS_HEII (TREECOL_PIXELS_NCOLUMNS + 2) /* with helium: He+ ions */
 #define TREECOL_SHELLS_H2_PER_HI 1.34
 
-/* a particle's species masses [code units]; zero for non-gas. H nuclei per mass as the chemistry, 1/((1+4 ABHE) m_p) */
+/* a particle's species masses [code units]; zero for non-gas. H2 and CO masses from the abundances per H nucleus with the hydrogen mass
+   fraction HYDROGEN_MASSFRAC, as stella_dev's TreeCol columns */
 KOKKOS_INLINE_FUNCTION void treecol_pixels_species_masses(const struct particle_data *pp, const struct gas_cell_data *cell, int i, double *m)
 {
     for(int s = 0; s < TREECOL_PIXELS_NSPECIES; s++) {m[s] = 0;}
     if(pp[i].Type != 0) {return;}
     double dgr = (cell[i].Temp > 1.0e5) ? 0 : fmax(sgchem_cell_dust_to_gas_ratio(pp, cell, i), 0.); /* hot gas: grains sputtered */
     m[TREECOL_PIXELS_DUST] = dgr * pp[i].Mass;
-    double m_H = pp[i].Mass / (1.0 + 4.0 * ABHE);
+    double m_H = pp[i].Mass * HYDROGEN_MASSFRAC;
     m[TREECOL_PIXELS_H2] = 2.0 * cell[i].TracAbund[IH2] * m_H;
     m[TREECOL_PIXELS_CO] = 28.0 * cell[i].TracAbund[ICO] * m_H;
 #ifdef SGCHEM_UVB_TREECOL_SHIELDING
