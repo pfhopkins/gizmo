@@ -2923,12 +2923,16 @@ void chimes_gizmo_exit(void)
 void gizmo_kokkos_initialize(int argc, char *argv[]) {
     Kokkos::initialize(argc, argv);
 #if defined(__CUDACC__)
-    {size_t stack_size = 65536; /* 64KB per thread — cooling kernel is deeply nested:
-         DoCooling → CoolingRateFromU → convert_u_to_temp → find_abundances_and_rates
-         plus metal cooling table lookups. 32KB may overflow on some GPU architectures. */
+    {/* Per-thread stack. The device reserves this for every thread it can hold at once (~20 GB per
+        context at 64 KB on a GB200), so it is kept near what the kernels need: 16 KB covers the
+        deepest compiled stack frame of any kernel in the build (about 10 KB when last measured).
+        It is a floor -- CUDA raises it by itself, at that kernel's first launch, for a kernel that
+        needs more -- so check the resource report if a new kernel's frame approaches it. */
+     size_t stack_size = 16384, stack_held = 0;
      cudaError_t _e = cudaDeviceSetLimit(cudaLimitStackSize, stack_size);
-     if(_e != cudaSuccess) {printf("[GPU] WARNING: cudaDeviceSetLimit(stack,%zu) failed: %s\n", stack_size, cudaGetErrorString(_e)); fflush(stdout);}
-     else {printf("[GPU] CUDA thread stack size set to %zu bytes\n", stack_size); fflush(stdout);}}
+     if(_e == cudaSuccess) {_e = cudaDeviceGetLimit(&stack_held, cudaLimitStackSize);}
+     if(_e != cudaSuccess) {printf("[GPU] WARNING: setting the CUDA thread stack size to %zu bytes failed: %s\n", stack_size, cudaGetErrorString(_e)); fflush(stdout);}
+     else {printf("[GPU] CUDA thread stack size %zu bytes (requested %zu)\n", stack_held, stack_size); fflush(stdout);}}
 #elif defined(__HIPCC__)
     {size_t stack_size = 65536;
      hipError_t _e = hipDeviceSetLimit(hipLimitStackSize, stack_size);
