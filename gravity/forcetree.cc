@@ -33,6 +33,9 @@ static std::vector<char> AuditNodeFresh; /* else: per node, derived (or installe
 static void force_refresh_audit(const char *tag);
 static void force_tree_moments_audit(const char *tag);
 #endif
+#ifdef SUBFIND
+#include "../structure/subfind/subfind.h"
+#endif
 
 /*! \file forcetree.c
  *  \brief gravitational tree and code for Ewald correction
@@ -261,7 +264,7 @@ int force_treebuild(int npart, struct unbind_data *mp)
      * absent from every multipole moment and the error is otherwise completely silent. This is an
      * integer comparison, which matters -- node masses are MyFloat, so one lost particle in ~1e6
      * is below the accumulated summation error and a mass-based check would miss it.
-     * Only meaningful for whole-tree builds; FOF builds over subsets (mp != NULL).
+     * Only meaningful for whole-tree builds; FOF/SUBFIND build over subsets (mp != NULL).
      * Zero-mass particles (e.g. swallowed sinks awaiting cleanup) are legitimately uncounted when
      * they occupy a subtree by themselves, since internal nodes only propagate N_part when mass > 0,
      * so they are allowed for before flagging. Warn rather than abort: a false positive should not
@@ -270,8 +273,8 @@ int force_treebuild(int npart, struct unbind_data *mp)
     {
         int i; long long red_loc[3] = {0, 0, 0}, red_tot[3] = {0, 0, 0};
         for(i = 0; i < NumPart; i++) {if(P[i].Mass <= 0) {red_loc[0]++;}}
-        /* whole-set veto, reduced with (not gated on) the zero-mass count: a caller that
-           passes mp == NULL with npart != NumPart (none today) has a root that legitimately holds fewer
+        /* whole-set veto, reduced with (not gated on) the zero-mass count: collective SUBFIND builds
+           pass mp == NULL with npart = NumPartGroup != NumPart, whose root legitimately holds fewer
            than TotNumPart -- comparing there is a false alarm, not a detached particle. The predicate
            is rank-local, so it rides this reduction (SUM of 0/1 flags is an OR) rather than gating it,
            which would let ranks disagree about entering the collective. */
@@ -4046,6 +4049,173 @@ int force_treeevaluate_potential(int target, int mode, int *nexport, int *nsend_
 
 
 
+#ifdef SUBFIND
+int subfind_force_treeevaluate_potential(int target, int mode, int *nexport, int *nsend_local)
+{
+    struct NODE *nop = 0;
+    MyDouble pot;
+    int no, ptype, task, nexport_save, listindex = 0;
+    double r2, dx, dy, dz, mass, r, u, h, h_inv, pos_x, pos_y, pos_z, soft=0;
+    
+    nexport_save = *nexport;
+    pot = 0;
+    if(mode == 0)
+    {
+        pos_x = P[target].Pos[0];
+        pos_y = P[target].Pos[1];
+        pos_z = P[target].Pos[2];
+        ptype = P[target].Type;
+        soft  = ForceSoftening_KernelRadius(target);
+    }
+    else
+    {
+        pos_x = GravDataGet[target].Pos[0];
+        pos_y = GravDataGet[target].Pos[1];
+        pos_z = GravDataGet[target].Pos[2];
+        ptype = GravDataGet[target].Type;
+        soft  = GravDataGet[target].Soft;
+    }
+    
+    h = soft; h_inv = 1.0 / h;
+    
+    if(mode == 0)
+    {
+        no = All.MaxPart;        /* root node */
+    }
+    else
+    {
+        no = GravDataGet[target].NodeList[0];
+        no = Nodes[no].u.d.nextnode;    /* open it */
+    }
+    
+    while(no >= 0)
+    {
+        while(no >= 0)
+        {
+            if(no < All.MaxPart)    /* single particle */
+            {
+                /* the index of the node is the index of the particle */
+                /* observe the sign */
+                
+                dx = P[no].Pos[0] - pos_x;
+                dy = P[no].Pos[1] - pos_y;
+                dz = P[no].Pos[2] - pos_z;
+                mass = P[no].Mass;
+            }
+            else
+            {
+                if(no >= All.MaxPart + MaxNodes)    /* pseudo particle */
+                {
+                    if(mode == 0)
+                    {
+                        if(Exportflag[task = DomainTask[no - (All.MaxPart + MaxNodes)]] != target)
+                        {
+                            Exportflag[task] = target;
+                            Exportnodecount[task] = NODELISTLENGTH;
+                        }
+                        
+                        if(Exportnodecount[task] == NODELISTLENGTH)
+                        {
+                            if(*nexport >= All.BunchSize)
+                            {
+                                *nexport = nexport_save;
+                                if(nexport_save == 0) {endrun(13001);} /* in this case, the buffer is too small to process even a single particle */
+                                for(task = 0; task < NTask; task++) {nsend_local[task] = 0;}
+                                for(no = 0; no < nexport_save; no++) {nsend_local[DataIndexTable[no].Task]++;}
+                                return -1; /* buffer has filled -- important that only this and other buffer-full conditions return the negative condition for the routine */
+                            }
+                            Exportnodecount[task] = 0;
+                            Exportindex[task] = *nexport;
+                            DataIndexTable[*nexport].Task = task;
+                            DataIndexTable[*nexport].Index = target;
+                            DataIndexTable[*nexport].IndexGet = *nexport;
+                            *nexport = *nexport + 1;
+                            nsend_local[task]++;
+                        }
+                        
+                        DataNodeList[Exportindex[task]].NodeList[Exportnodecount[task]++] = DomainNodeIndex[no - (All.MaxPart + MaxNodes)];
+                        if(Exportnodecount[task] < NODELISTLENGTH) {DataNodeList[Exportindex[task]].NodeList[Exportnodecount[task]] = -1;}
+                    }
+                    no = Nextnode[no - MaxNodes];
+                    continue;
+                }
+                
+                nop = &Nodes[no];
+                if(mode == 1)
+                {
+                    if(nop->u.d.bitflags & (1 << BITFLAG_TOPLEVEL))    /* we reached a top-level node again, which means that we are done with the branch */
+                    {
+                        no = -1;
+                        continue;
+                    }
+                }
+                
+                mass = nop->u.d.mass;
+                //if(nop->N_part <= 1)
+                if(!(nop->u.d.bitflags & (1 << BITFLAG_MULTIPLEPARTICLES)))
+                {
+                    if(mass) /* open cell */
+                    {
+                        no = nop->u.d.nextnode;
+                        continue;
+                    }
+                }
+                
+                dx = nop->u.d.s[0] - pos_x;
+                dy = nop->u.d.s[1] - pos_y;
+                dz = nop->u.d.s[2] - pos_z;
+            }
+            GRAVITY_NEAREST_XYZ(dx,dy,dz,-1);
+            r2 = dx * dx + dy * dy + dz * dz;
+            if(no < All.MaxPart)
+            {
+                no = Nextnode[no];
+            }
+            else            /* we have an internal node. Need to check opening criterion */
+            {
+                /* check Barnes-Hut opening criterion */
+                double ErrTolThetaSubfind = All.ErrTolTheta;
+                if(nop->len * nop->len > r2 * ErrTolThetaSubfind * ErrTolThetaSubfind)
+                {
+                    /* open cell */
+                    if(mass)
+                    {
+                        no = nop->u.d.nextnode;
+                        continue;
+                    }
+                }
+                no = nop->u.d.sibling;    /* node can be used */
+            }
+            
+            r = sqrt(r2);
+            if(r >= h)
+            {pot += (-mass / r);}
+            else
+            {
+                u = r * h_inv;
+                pot += ( mass * kernel_gravity(u, h_inv, 1, -1) );
+            }
+        }
+        if(mode == 1)
+        {
+            listindex++;
+            if(listindex < NODELISTLENGTH)
+            {
+                no = GravDataGet[target].NodeList[listindex];
+                if(no >= 0) {no = Nodes[no].u.d.nextnode;}    /* open it */
+            }
+        }
+    }
+    
+    /* store result at the proper place */
+    
+    if(mode == 0)
+        P[target].u.DM_Potential = pot;
+    else
+        PotDataResult[target].Potential = pot;
+    return 0;
+}
+#endif // SUBFIND //
 
 
 
