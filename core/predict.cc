@@ -234,7 +234,7 @@ void drift_particle(int i, integertime time1)
             if(erad_tot > 0)
             {
                 int_e_min=DMAX(0.025*CellP[i].InternalEnergyPred, u_floor); tot_e_min=0.025*(erad_tot/rsol_fac+CellP[i].InternalEnergyPred*P[i].Mass);
-                enew=DMAX(erad_tot/rsol_fac+etmp*P[i].Mass,tot_e_min); etmp=(enew-erad_tot/rsol_fac)/P[i].Mass; if(etmp<int_e_min) {dErad=rsol_fac*(etmp-int_e_min); etmp=int_e_min;}
+                enew=DMAX(erad_tot/rsol_fac+etmp*P[i].Mass,tot_e_min); if(enew > erad_tot/rsol_fac+etmp*P[i].Mass) {etmp=(enew-erad_tot/rsol_fac)/P[i].Mass;} /* only where the floor binds, as in the kick */ if(etmp<int_e_min) {dErad=rsol_fac*(etmp-int_e_min); etmp=int_e_min;}
                 if(dErad<-0.975*erad_tot) {dErad=-0.975*erad_tot;} CellP[i].InternalEnergyPred = etmp; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {CellP[i].Rad_E_gamma_Pred[kfreq] *= 1 + dErad/erad_tot;}
             } else {
                 CellP[i].InternalEnergyPred = internal_energy_positivity_catch(CellP[i].InternalEnergyPred, etmp, u_floor);
