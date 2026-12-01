@@ -63,6 +63,8 @@ OUTPUT_COOLRATE
 OUTPUT_INDIVIDUAL_COOLRATES
 OUTPUT_SGCHEM_RADIATION_FIELDS
 OUTPUT_MASS_METAL_ENERGY_LEDGER         # mass, metal and energy books (ledger.txt)
+OUTPUT_ADDITIONAL_RUNINFO               # energy.txt, and cpu.txt every step (energy books, timings)
+OUTPUT_ENERGY_STEP_TRACE=1              # per-stage energy closure every step (energy_step_trace.txt)
 GALSF_SINGLE_STARS_EVENT_LOGS           # per-event logs of the single stars
 ## derived by precompiler_logic.h from the lines above (not set by hand; the run prints them under the effective settings):
 #   ADAPTIVE_GRAVSOFT_FORGAS ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING GALSF_FB_FIRE_RT_LOCALRP

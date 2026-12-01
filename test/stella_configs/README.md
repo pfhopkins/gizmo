@@ -24,5 +24,6 @@ The zoom needs the SGChem UV background (comoving floor): SGChem stops on `Comov
   `STELLA_DEFAULTS` adds nothing to the lines (set 1, which has no `STELLA_DEFAULTS`, lacks only the Type Ia pair it would add); the
   SGChem switches listed are exactly those `cooling/sgchem/sgchem_config.h` sets for the other flags; the derived-flags comment
   block at the end names exactly the options `precompiler_logic.h` derives. A new switch in `STELLA_DEFAULTS` fails this test until
-  the Configs list it. `test_acceptance_sets`: set 2 = the production Config, set 1 = set 2 without winds, radiation pressure and
+  the Configs list it. `test_acceptance_sets`: set 2 = the production Config plus the energy-book outputs (`OUTPUT_ADDITIONAL_RUNINFO`,
+  `OUTPUT_ENERGY_STEP_TRACE`), set 1 = set 2 without winds, radiation pressure and
   Type Ia.

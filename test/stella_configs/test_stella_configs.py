@@ -188,6 +188,7 @@ COMPLETE_CONFIGS = sorted(CFG.glob("Config_stella_*.sh")) + sorted((CFG / "accep
 SGCHEM_CONFIG = "cooling/sgchem/sgchem_config.h"
 SET1_OFF = {"GALSF_SINGLE_STARS_WINDS", "GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_SINGLE_STARS_TYPE_IA",
             "GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER"}
+ACCEPTANCE_BOOKS = {"OUTPUT_ADDITIONAL_RUNINFO", "OUTPUT_ENERGY_STEP_TRACE"}  # output-only energy books the acceptance runs add
 
 
 def sgchem_switches():
@@ -227,7 +228,9 @@ def test_config_is_complete(tmp_path, config):
 
 @pytest.mark.parametrize("c", ["cloud", "default", "tallbox"])
 def test_acceptance_sets(c):
-    """set 2 is the production config, set 1 is set 2 without winds, radiation pressure and Type Ia (and so without STELLA_DEFAULTS)"""
+    """set 2 is the production config plus the energy-book outputs, set 1 is set 2 without winds, radiation pressure and Type Ia
+    (and so without STELLA_DEFAULTS)"""
     set1, set2 = (active_flags(CFG / "acceptance" / f"Config_set{k}_{c}.sh") for k in (1, 2))
-    assert set2 == active_flags(CFG / f"Config_stella_{c}.sh")
+    assert ACCEPTANCE_BOOKS <= set2
+    assert set2 - ACCEPTANCE_BOOKS == active_flags(CFG / f"Config_stella_{c}.sh") - ACCEPTANCE_BOOKS
     assert set1 == set2 - SET1_OFF - {"STELLA_DEFAULTS"}
