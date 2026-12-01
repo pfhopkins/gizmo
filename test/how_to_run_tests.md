@@ -22,8 +22,8 @@ instead) and links them to the default paths the test parameter files use. `stel
 commit and the hash of every file; GIZMO prints that commit and checks the files against those hashes at startup, so every
 run log states the tables it used. Tables are never fetched at run time. A run keeps its tables for its whole life, restarts included, and new runs use
 main: move an install to the newest main with `scripts/get_stella_tables.sh --update` only between campaigns, never while
-runs or a test campaign read it; a run that must outlive an update points its parameter file at its own copy. Production runs set `StellarTablesFile` and
-`SGCHEMTablesDir` to the install directory. The script takes the prebuilt release `tables-<commit>` when one exists
+runs or a test campaign read it; a run that must outlive an update points its parameter file at its own copy. Production runs (stella_cloud.params, stella_tallbox.params) read
+`tables/` in the run directory: link it to the install (`ln -s ~/.stella-tables/main tables`). The script takes the prebuilt release `tables-<commit>` when one exists
 (github.com/Ulli1991/stella-tables), else builds that commit from source (in the build environment stella-tables checks).
 
 ## Step 3: run pytest

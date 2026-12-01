@@ -81,7 +81,8 @@ ResolvedISM_SFCooldownFreeFallFraction 0.1         % after a spawn the cell form
 IMFSampleStellarMassCut         0.5               % skip UV/LW computation for M < 0.5 Msun (perf only)
 
 %---- Stellar tables (GALSF_RESOLVEDISM_STELLAR_TABLES)
-StellarTablesFile               gizmo/galaxy_sf/stellar_tables/stellar_tables_unified.hdf5
+StellarTablesFile               tables/stellar_tables_unified.hdf5   % run-dir link to the stella-tables install: ln -s ~/.stella-tables/main tables (a run keeps it for its whole life)
+SGCHEMTablesDir                 tables            % same install: energy and cooling tables (stella_wind_cumulative.hdf5 beside the stellar tables)
 MaxStellarTimestep              10000.0           % 10 kyr max stellar evolution timestep [yr]
 
 %---- Initial metallicity (METALS + INIT_STELLAR_METALS_AGES_DEFINED)
