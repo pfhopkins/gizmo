@@ -8,15 +8,15 @@
 #include <unistd.h>
 #include <gsl/gsl_rng.h>
 #include <gsl/gsl_version.h>
+#include <ctype.h>
+
+#include "../declarations/allvars.h"
+#include "../core/proto.h"
 #if defined(SGCHEM) && !defined(SGCHEM_FORTRAN) && defined(__has_include)
 #if __has_include(<sundials/sundials_config.h>)
 #include <sundials/sundials_config.h>
 #endif
 #endif
-#include <ctype.h>
-
-#include "../declarations/allvars.h"
-#include "../core/proto.h"
 #include "../mesh/kernel.h"
 #if defined(SGCHEM) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
 #include "../galaxy_sf/stella_tables_check.h"
