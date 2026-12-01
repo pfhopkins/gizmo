@@ -44,6 +44,11 @@ def _variant_label(extra_config_flags):
     return "+".join(extra_config_flags) if extra_config_flags else "baseline"
 
 
+# Regression reference, regenerated 2026-12 (2 ranks x 6 threads): three runs in two rank/thread layouts agree with it to
+# 4% in the innermost bin and 1.3% elsewhere, sink mass to 0.2%. Versioned so older checkouts keep their reference.
+BENCHMARK = "shu_M120_exact_2026-12.hdf5"
+
+
 def _load_shu_data(f):
     with h5py.File(f, "r") as F:
         # code energy density -> eV/cm^3. The velocity unit is read per file rather
@@ -66,7 +71,7 @@ def _load_shu_data(f):
 
 def _render_combined_shu_plots(test_dir):
     """Re-render r-vs-X plots with the reference solution + all accumulated variants overlaid."""
-    ref = _load_shu_data(f"{test_dir}/shu_M120_exact.hdf5")
+    ref = _load_shu_data(f"{test_dir}/{BENCHMARK}")
     plot_specs = [
         ("T", r"$T (\rm K)$", "r_vs_T.png"),
         ("Tdust", r"$T_{\rm dust} (\rm K)$", "r_vs_Tdust.png"),
@@ -128,14 +133,14 @@ def test_shu_M120(num_mpi_ranks, num_omp_threads, extra_config_flags):
     test_name = "shu_M120"
     test_dir = "test/shu_M120"
     get_cooling_tables(test_dir)
-    build_and_run_test(test_name, num_mpi_ranks, num_omp_threads, extra_config_flags, timeout=600)
+    build_and_run_test(test_name, num_mpi_ranks, num_omp_threads, extra_config_flags, timeout=600, exact_files=(BENCHMARK,))
     final_snap = get_final_snapshot(test_name, extra_config_flags)
     assert_final_time(final_snap, test_name)
 
     from gizmo.test import variant_output_dir
     test_snap = variant_output_dir(test_name, extra_config_flags) + "/snapshot_005.hdf5"
     test_stats = compute_test_statistic(test_snap)
-    benchmark_stats = compute_test_statistic(test_dir + "/shu_M120_exact.hdf5")
+    benchmark_stats = compute_test_statistic(f"{test_dir}/{BENCHMARK}")
 
     # Accumulate this variant and re-render combined comparison plots
     _variant_data[_variant_label(extra_config_flags)] = _load_shu_data(test_snap)
@@ -146,7 +151,7 @@ def test_shu_M120(num_mpi_ranks, num_omp_threads, extra_config_flags):
 
     with h5py.File(test_snap, "r") as F:
         m_test = F["PartType5/Masses"][:]
-    with h5py.File(test_dir + "/shu_M120_exact.hdf5", "r") as F:
+    with h5py.File(f"{test_dir}/{BENCHMARK}", "r") as F:
         m_bench = F["PartType5/Masses"][:]
 
     assert len(m_test) == 1
