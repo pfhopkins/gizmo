@@ -86,7 +86,7 @@ InitMetallicity                 0.1             % 0.1 solar in the code's units 
 InitStellarAge                  10.0              % pre-existing stars: 10 Gyr old
 
 %---- MHD (MAGNETIC + MHD_B_SET_IN_PARAMS)
-BiniX                           0               % [Gauss] uniform B along z as MakeCloud (STARFORGE)
+BiniX                           1.0e-8          % 10 nG seed field along x (as the tallbox): with B = 0 the field stays exactly zero
 BiniY                           0
 BiniZ                           0
 
