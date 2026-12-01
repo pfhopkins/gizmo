@@ -3,8 +3,10 @@
 `GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS`: four extra passive metal slots, after the 16 extra elements of
 `GALSF_SINGLE_STARS_27_ELEMENT_YIELDS`, carry the metal mass fraction each single-star source brought into a cell: SN, AGB
 deaths, winds, Type Ia (Metallicity columns 27-30 in this build, labelled -4, -5, -6, -7 in the snapshot header attribute
-`Metals_Atomic_Number_Or_Key`). The feedback loop deposits them like every other slot, so they are carried, mixed,
-merged/split, diffused and written by the existing metal machinery.
+`Metals_Atomic_Number_Or_Key`). The feedback loop deposits them like every other slot; they are carried, mixed by mass on merges, copied on splits and
+written by the existing metal machinery. They have no diffusive flux of their own: with turbulent metal diffusion and
+the exact pairwise exchange they move with the total-metal exchange in the giving cell's proportions (this build has no
+metal diffusion).
 
 Build: the `single_stars_metals` build (SGChem network 5, single stars from the tables, Type Ia with the test-only rate
 multiplier) with `GALSF_SINGLE_STARS_27_ELEMENT_YIELDS` and the switch (31 metal slots). Problem: the 16^3 lattice of

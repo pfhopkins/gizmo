@@ -71,7 +71,7 @@ void turb_diff_metals_compute_pair(
     for(int k_species=0; k_species<NUM_METAL_SPECIES; k_species++)
     {
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-        if(k_species >= SINGLE_STAR_METAL_ORIGIN_OFFSET && k_species < SINGLE_STAR_METAL_ORIGIN_OFFSET + 4) {continue;} /* the origin labels stay with their cell */
+        if(k_species >= SINGLE_STAR_METAL_ORIGIN_OFFSET && k_species < SINGLE_STAR_METAL_ORIGIN_OFFSET + 4) {continue;} /* the origin labels have no flux of their own: they move with the total-Z exchange below */
 #endif
         double cmag = 0.0, grad_dot_x_ij = 0.0;
         double Z_j = Pj.Metallicity[k_species];
@@ -142,8 +142,19 @@ void turb_diff_metals_compute_pair(
         const double lim = (1. - 1.e-12) * DMAX(hold, 0) / DMAX(nd, 1.); /* margin for the round-off of the sum */
         if(fabs(a) * td_s > lim) {td_s = lim / fabs(a);}
     }
+    for(int k = 0; k < NUM_METAL_SPECIES; k++) {cmag_slot[k] *= td_s;}
+#ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
+    { /* the metal-origin labels move with the total-Z exchange, in the giving cell's proportions F_c / Z: each label's debit is
+         then within the same bound as slot 0, and a cell never holds more labelled metal than metal */
+        const double a0 = cmag_slot[0];
+        const double z_d = (a0 > 0) ? Pj.Metallicity[0] : local.Metallicity[0]; /* a0 > 0: j gives */
+        if(a0 != 0 && z_d > 0) {
+            for(int k = SINGLE_STAR_METAL_ORIGIN_OFFSET; k < SINGLE_STAR_METAL_ORIGIN_OFFSET + 4; k++) {cmag_slot[k] = a0 * ((a0 > 0) ? Pj.Metallicity[k] : local.Metallicity[k]) / z_d;}
+        }
+    }
+#endif
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {
-        const double a = td_s * cmag_slot[k];
+        const double a = cmag_slot[k];
         if(a != 0) {out.Dyield[k] += a; Kokkos::atomic_add(const_cast<MyFloat *>(&CPj.Dyield[k]), (MyFloat)(-a));} /* CellP[j] itself */
     }
 #ifdef TEST_METALS_PAIRWISE_COUNT_EVALUATIONS
