@@ -34,6 +34,8 @@ GALSF_SINGLE_STARS_TYPE_IA              # [SD] Type Ia supernovae of white-dwarf
 GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER  # [SD] a Type Ia is the table's M_Ch of Ia matter
 GALSF_FB_PHOTOIONIZATION_PER_DIRECTION  # photoionisation per HEALPix direction
 GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP  # [SD] every ionising star solves every step, overlaps in star ID order
+WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP    # receiver wake after feedback deposits (STL-183/STL-559): woken cells start on their own timestep
+RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED  # receiver wake after feedback deposits (STL-183/STL-559): a deposit raises the receiver's signal speed
 ## radiation (TreeCol)
 GALSF_RESOLVEDISM_TREECOL_PIXELS=12     # TreeCol columns in 12 HEALPix pixels from the gravity walk
 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES  # stellar band fluxes per pixel from the tree (the FUV field)
