@@ -15,6 +15,5 @@ Three problems, two physics sets each; the Configs are complete (every switch of
   no `STELLA_DEFAULTS` line, since that always sets `GALSF_SINGLE_STARS_TYPE_IA`; its other flags are written out.
 
 The parameter files are the same for both sets. `TimeLimitCPU` is machine-specific (set for the job limit of the machine the
-runs were made on), as is `MaxMemSize`, which this tree does not read and the files do not set. `tallbox.params` still sets
-`GravityPeriodicXYImages`, a parameter of a removed variant: GIZMO prints that it is ignored. Copy the tables
+runs were made on), as is `MaxMemSize`, which this tree does not read and the files do not set. Copy the tables
 (`scripts/get_stella_deps.sh`) to `tables/` in the run directory, or point `StellarTablesFile` and `SGChemTablesPath` at them.
