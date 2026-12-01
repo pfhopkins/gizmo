@@ -1138,12 +1138,14 @@ void compute_global_quantities_of_system(void);
 void star_formation_parent_routine(void);
 int spawn_star_from_gas(int i, double mass_of_star, int stars_spawned);
 void single_star_record_publish(void); /* the star records' addresses into All.SingleStarRecDev (device kernels) */
+#ifdef SGCHEM
+double sgchem_cr_ion_rate(int i, double G0); /* host: cell i (sgchem_cell.cc) */
+#endif
 #ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
 double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_gas_collection);
 #ifdef ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR
 void recent_sfr_young_mass_add(double t_birth, double dm);
 double sgchem_recent_sfr_g0(void);
-double sgchem_cr_ion_rate(int i, double G0);
 #endif
 void single_star_attach_to_new_star(int i_star, int i, double M_drawn);
 #ifdef TEST_SINGLE_STARS_BIRTH_AT_GIVEN_CELLS

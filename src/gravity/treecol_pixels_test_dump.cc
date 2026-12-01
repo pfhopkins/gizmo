@@ -12,7 +12,7 @@
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
 #endif
 #ifdef GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES
-#include "../cooling/sgchem/sgchem_network.h"
+#include "../cooling/sgchem/sgchem_functions.h"
 #endif
 
 #ifdef TEST_DUMP_TREECOL_PIXELS_AND_EXIT
