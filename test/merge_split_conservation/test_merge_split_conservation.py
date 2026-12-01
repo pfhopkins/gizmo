@@ -14,7 +14,7 @@ from os.path import abspath, dirname, join
 
 import pytest
 
-from gizmo.test import build_gizmo_for_test, get_cooling_tables
+from gizmo.test import build_gizmo_for_test, get_cooling_tables, mpi_launch_command
 
 DRIVER_SRC = join(dirname(abspath(__file__)), "merge_split_driver.cc")
 REPO = abspath(join(dirname(abspath(__file__)), "..", ".."))
@@ -56,7 +56,7 @@ def run_merge_split_checks(test_name, cooling_tables=False):
         os.chdir(cwd)
     if cooling_tables:
         get_cooling_tables(test_dir)
-    r = subprocess.run([join(test_dir, "output", "merge_split_driver"), f"{test_name}.params"],
+    r = subprocess.run(mpi_launch_command(1, 1) + [join(test_dir, "output", "merge_split_driver"), f"{test_name}.params"],
                        capture_output=True, text=True, cwd=test_dir, env={**os.environ, "OMP_NUM_THREADS": "1", "OMP_PROC_BIND": "false"})
     lines = r.stdout.splitlines()
     with open(join(test_dir, "output", "checks.txt"), "w") as f:
