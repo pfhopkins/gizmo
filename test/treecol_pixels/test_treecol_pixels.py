@@ -19,7 +19,8 @@ stops) and checks them against exact values.
   test_host_equals_device: the device walk (team-scratch sums, fixed fold order) gives the same cell outputs as the
     host walk, and repeats bitwise (2 ranks x 2 threads; 1 rank x 4 threads, where every target takes the device walk).
   test_chemistry_inputs: the SGChem field of every cell from the tree energy densities (pixels floored at
-    0.324e-2 / 12 Habing): G0, G0_LW and the band-resolved grain-heating G0_dust (1e-6).
+    0.324e-2 / 12 Habing): G0, G0_LW and the grain-heating G0_dust (1e-6), band-resolved with radiation pressure or
+    SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS, else G0.
   test_radial_shells_attenuate_bands: with GALSF_RESOLVEDISM_TREECOL_PIXELS_RADIAL_SHELLS the stored stellar bands are
     dust-attenuated per (pixel, shell) in the walk: 6-13.6, 11.2-13.6, 3.444-6 and 0.4133-3.444 eV against a direct
     sweep over all particles (tree-error bars, 1 and 2 ranks).
@@ -436,13 +437,23 @@ def test_host_equals_device(tables, ranks, threads):
     np.testing.assert_allclose(runs["dev_a"], runs["host"], rtol=2.5e-7, atol=0)  # float storage: at most a rounding step
 
 
+def has_stellar_nuv_optical():
+    """SGCHEM_HAS_STELLAR_NUV_OPTICAL of the build (sgchem_functions.h): the chemistry reads the stars' NUV and optical light
+    only with GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS or SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS"""
+    flags = [l.split("#")[0].split("=")[0].strip() for l in (TEST_DIR / "Config.sh").read_text().splitlines()]
+    return any(f in flags for f in ("GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS"))
+
+
 def test_chemistry_inputs(tables):
     cells = pixel_run(tables, 1, tag="_chem")[0]
     g0bg = 0.324e-2
     uv = np.maximum(cells[:, 40:52], g0bg / 12 * 5.257e-14).sum(1)
     G0 = uv / 5.257e-14
     G0_LW = cells[:, 52] / 7.799e-15
-    G0_dust = 0.2362 * G0 + 0.1496 * (cells[:, 53] / 4.696e-14 + g0bg) + 0.6142 * (cells[:, 54] / 5.141e-13 + g0bg)
+    if has_stellar_nuv_optical():  # band-resolved grain heating (chem_grain_heating_g0)
+        G0_dust = 0.2362 * G0 + 0.1496 * (cells[:, 53] / 4.696e-14 + g0bg) + 0.6142 * (cells[:, 54] / 5.141e-13 + g0bg)
+    else:  # no stellar NUV/optical: ISRF-shaped, G0_dust = G0
+        G0_dust = G0
     for got, want in ((cells[:, 56], G0), (cells[:, 57], G0_LW), (cells[:, 58], G0_dust)):
         np.testing.assert_allclose(got, want, rtol=1e-6)
     assert np.median(G0) > 10 * g0bg  # the stars dominate the floor
