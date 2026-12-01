@@ -1,4 +1,4 @@
-# Stella with the five-element live dust, chemistry network 17, no photoionization, and the supernova ejecta cell
+# Stella with chemistry network 17, no photoionization, the supernova ejecta cell and the origin labels through the stars (no live dust: with it the metal exchange is not the exact pairwise one the labels need)
 STELLA_DEFAULTS
 SGCHEM
 CHEMISTRYNETWORK=17
@@ -15,8 +15,6 @@ GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES
 GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS
 ADAPTIVE_GRAVSOFT_FORALL=1
 EVALPOTENTIAL
-GALSF_ISMDUSTCHEM_MODEL=(1)
-GALSF_ISMDUSTCHEM_FIVE_ELEMENT_MODEL
 GALSF_SINGLE_STARS_SN_EJECTA_CELL=1
 GALSF_SINGLE_STARS_WINDS
 GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS   # this variant: all 8 + GALSF_SINGLE_STARS_RECYCLING_GENERATIONS label slots
