@@ -501,7 +501,7 @@ void init(void)
             for(j=0;j<STELLAR_EXTRA_NELEM;j++) {P[i].Metallicity[METALS_EXTRA_PASSIVE_SPECIES_OFFSET+j]=stellar_solar_massfrac[stellar_extra_slot_elem[j]]*(P[i].Metallicity[0]/All.SolarAbundances[0]);} /* the other 16 elements, solar */
 #endif
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-            for(j=0;j<4;j++) {P[i].Metallicity[SINGLE_STAR_METAL_ORIGIN_OFFSET+j]=0;} /* initial metals have no stellar source */
+            for(j=0;j<SINGLE_STAR_METAL_ORIGIN_NSLOTS;j++) {P[i].Metallicity[SINGLE_STAR_METAL_ORIGIN_OFFSET+j]=0;} /* initial gas and stars have no stellar source and have never been inside a star */
 #endif
         } // if(RestartFlag == 0)
 

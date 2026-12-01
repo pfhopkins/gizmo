@@ -1171,6 +1171,9 @@ STARFORM_OBJS = galaxy_sf/sfr_eff.o \
 ifeq (GALSF_SINGLE_STARS_EVENT_LOGS,$(findstring GALSF_SINGLE_STARS_EVENT_LOGS,$(CONFIGVARS)))
 GPU_OBJS += galaxy_sf/single_star_event_logs.o
 endif
+ifeq (GALSF_SINGLE_STARS_BIRTH_RECORDS,$(findstring GALSF_SINGLE_STARS_BIRTH_RECORDS,$(CONFIGVARS)))
+STARFORM_OBJS += galaxy_sf/single_star_birth_records.o
+endif
 # galaxy_sf/thermal_fb.o is in GPU_OBJS (3e.2): the runner-template caller
 # transitively includes thermal_fb_loop.h → Kokkos_Core.hpp, so the TU must
 # build with $(GPU_CC) (nvcc_wrapper on Vista) like sinks/sink_feed.o.

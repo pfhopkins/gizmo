@@ -2296,10 +2296,39 @@
 #else
 #define SINGLE_STAR_METAL_ORIGIN_FIRST_EXTRA_SLOT 0
 #endif
+#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS /* the labels go through the stars: slots 4-7 fresh yields by channel, 8.. mass fraction that has been inside a star 1, 2, ... times */
+#ifndef GALSF_SINGLE_STARS_RECYCLING_GENERATIONS
+#define GALSF_SINGLE_STARS_RECYCLING_GENERATIONS 3
+#endif
+#if (GALSF_SINGLE_STARS_RECYCLING_GENERATIONS) < 1
+#error "GALSF_SINGLE_STARS_RECYCLING_GENERATIONS must be at least 1"
+#endif
+#define SINGLE_STAR_METAL_ORIGIN_NSLOTS (8 + (GALSF_SINGLE_STARS_RECYCLING_GENERATIONS)) /* 0-3 metals by the channel that ejected them last, 4-7 fresh yields by the channel that made them, 8.. recycled mass fractions */
+#define SINGLE_STAR_METAL_ORIGIN_METAL_LABELS 8 /* slots 0-7 are metal mass fractions (they move with the total-Z exchange); 8.. are mass fractions */
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+#error "GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS: MFM only, as on stella_dev, where the MFV metal advection the labels would follow is not exact"
+#endif
+#if defined(TURB_DIFF_METALS) && !defined(METALS_EXACT_PAIRWISE_EXCHANGE)
+#error "GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS with TURB_DIFF_METALS needs METALS_EXACT_PAIRWISE_EXCHANGE: the labels diffuse only in that exchange"
+#endif
+#else
+#define SINGLE_STAR_METAL_ORIGIN_NSLOTS 4 /* metals by the channel that ejected them last: SN, AGB, winds, Type Ia */
+#define SINGLE_STAR_METAL_ORIGIN_METAL_LABELS 4
+#endif
 #ifndef METALS_EXTRA_PASSIVE_SPECIES
-#define METALS_EXTRA_PASSIVE_SPECIES (SINGLE_STAR_METAL_ORIGIN_FIRST_EXTRA_SLOT+4)
-#elif (METALS_EXTRA_PASSIVE_SPECIES < SINGLE_STAR_METAL_ORIGIN_FIRST_EXTRA_SLOT+4)
-#error "GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS needs 4 extra passive metal slots (20 with GALSF_SINGLE_STARS_27_ELEMENT_YIELDS)"
+#define METALS_EXTRA_PASSIVE_SPECIES (SINGLE_STAR_METAL_ORIGIN_FIRST_EXTRA_SLOT+SINGLE_STAR_METAL_ORIGIN_NSLOTS)
+#elif (METALS_EXTRA_PASSIVE_SPECIES < SINGLE_STAR_METAL_ORIGIN_FIRST_EXTRA_SLOT+SINGLE_STAR_METAL_ORIGIN_NSLOTS)
+#error "GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS needs SINGLE_STAR_METAL_ORIGIN_NSLOTS extra passive metal slots (16 more with GALSF_SINGLE_STARS_27_ELEMENT_YIELDS)"
+#endif
+#elif defined(GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS)
+#error "GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS needs GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS"
+#endif
+#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS /* one record per star at formation, written at each snapshot */
+#if !defined(GALSF_SINGLE_STARS_FROM_IMF) || !defined(METALS)
+#error "GALSF_SINGLE_STARS_BIRTH_RECORDS needs GALSF_SINGLE_STARS_FROM_IMF and METALS"
+#endif
+#if defined(GALSF_SINGLE_STARS_STOCHASTIC_IMF) || defined(SINK_SEED_FROM_LOCALGAS) || defined(SINGLE_STAR_SINK_DYNAMICS)
+#error "GALSF_SINGLE_STARS_BIRTH_RECORDS records the stars of the gas collection: not with GALSF_SINGLE_STARS_STOCHASTIC_IMF or sink formation"
 #endif
 #endif
 #ifdef GALSF_SINGLE_STARS_27_ELEMENT_YIELDS /* the 16 table elements outside the FIRE slots go into the first 16 extra passive slots */

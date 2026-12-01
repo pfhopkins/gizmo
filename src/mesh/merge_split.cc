@@ -821,6 +821,16 @@ static int make_sn_ejecta_cell(int i, int n_particles_split)
 #ifdef METALS
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {P[j].Metallicity[k] = in.yields[k];}
 #endif
+#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+    single_star_birth_record_ejecta_cell(j, i); /* the cell's key is a split of its template's: the record ties it to its star */
+#endif
+#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS)
+    { /* test: the ejecta cell's origin labels against the star's (test/stella_baryon_cycle, modes spawn and ejecta) */
+        printf("ORIGINSPAWN star=%llu child=%llu z_birth=%.17g z_cell=%.17g star", (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (double)P[i].Metallicity[0], (double)P[j].Metallicity[0]);
+        for(int c = 0; c < SINGLE_STAR_METAL_ORIGIN_NSLOTS; c++) {printf(" %.17g", (double)P[i].Metallicity[SINGLE_STAR_METAL_ORIGIN_OFFSET + c]);}
+        printf(" cell"); for(int c = 0; c < SINGLE_STAR_METAL_ORIGIN_NSLOTS; c++) {printf(" %.17g", (double)P[j].Metallicity[SINGLE_STAR_METAL_ORIGIN_OFFSET + c]);} printf("\n");
+    }
+#endif
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER /* the ejecta reach the gas as a new cell: booked as a deposit (the star side books in single_star_ejecta_cell_done) */
     ledger_add(LEDGER_M_FB_TO_GAS, in.Msne);
 #ifdef METALS

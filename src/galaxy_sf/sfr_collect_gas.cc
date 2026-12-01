@@ -375,6 +375,9 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
             if(!popIII_gas_is_pristine(P[t.i].Metallicity[0], All.PopIII_Zcrit_solar * All.SolarAbundances[0])) {SingleStars.popIII[single_star_slot(P[t.i].StarIdx)] = 0;} /* collected above Z_crit: keeps its mass, labelled Pop II */
 #endif
 #endif
+#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+            single_star_birth_record_add(t.i, t.parent, t.M_drawn, t.rho_form);
+#endif
             moved.push_back(t.i); M_collected_here += M;
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
             ledger_add(LEDGER_M_STARS_FORMED, M); ledger_add(LEDGER_MZ_STARS_FORMED, M * P[t.i].Metallicity[0]);

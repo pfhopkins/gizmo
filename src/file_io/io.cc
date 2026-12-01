@@ -254,6 +254,10 @@ void savepositions(int num)
     }
 #endif
 
+#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+    if(RestartFlag != 4) {single_star_birth_records_write(num);} /* stars formed since the previous output -> birth_records_NNN.hdf5 */
+#endif
+
 #if defined(OUTPUT_POWERSPEC) && defined(PMGRID) && defined(BOX_PERIODIC)
     if(RestartFlag != 4)
     {
@@ -6371,6 +6375,10 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
         for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {zkey[STARFORGE_FEEDBACK_TRACER_OFFSET+k]=-3;}
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
         for(k=0;k<4;k++) {zkey[SINGLE_STAR_METAL_ORIGIN_OFFSET+k]=-4-k;} /* single-star metals by source: -4 SN, -5 AGB, -6 winds, -7 Type Ia */
+#endif
+#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
+        for(k=4;k<8;k++) {zkey[SINGLE_STAR_METAL_ORIGIN_OFFSET+k]=-4-k;} /* fresh yields by the channel that made them: -8 SN, -9 AGB, -10 winds, -11 Type Ia */
+        for(k=8;k<SINGLE_STAR_METAL_ORIGIN_NSLOTS;k++) {zkey[SINGLE_STAR_METAL_ORIGIN_OFFSET+k]=-4-k;} /* mass fraction that has been inside a star at least 1, 2, ... times: -12, -13, ... */
 #endif
         H5Awrite(hdf5_attribute, H5T_NATIVE_INT, zkey); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);}
 

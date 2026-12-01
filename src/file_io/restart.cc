@@ -570,6 +570,15 @@ void restart(int modus)
 	  }
 #endif
 #endif
+#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+	  { /* this rank's star birth records not yet in a birth_records file */
+	      size_t rs = single_star_birth_records_record_size(), rs_file = rs; byten(&rs_file, sizeof(rs_file), modus); /* another build's records cannot be read */
+	      if(rs_file != rs) {printf("BIRTH RECORDS: restart file holds records of %zu bytes, this build %zu\n", rs_file, rs); endrun(1234); rs_file = rs;}
+	      size_t nb = single_star_birth_records_restart_bytes(); byten(&nb, sizeof(nb), modus);
+	      if(nb % rs) {printf("BIRTH RECORDS: restart file holds %zu bytes of records, not a multiple of %zu\n", nb, rs); endrun(1235); nb = 0;}
+	      void *buf = single_star_birth_records_restart_buffer(nb); if(nb > 0) {byten(buf, nb, modus);}
+	  }
+#endif
 #ifdef HYDRO_EXACT_PAIR_FLUX_EXCHANGE
 	  { /* pair-flux records waiting for the opening kick, and the cells active at their pass */
 	      long long npf = pairflux_restart_count(), npa = pairflux_restart_count_active();

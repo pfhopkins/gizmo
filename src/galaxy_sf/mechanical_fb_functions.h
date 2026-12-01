@@ -648,6 +648,9 @@ static void mechanical_fb_pair_kernel(
             M_ia_conv_pair = c_ia;
             for(int k = 0; k < NUM_METAL_SPECIES; k++) {
                 if(k >= k_age_begin && k < k_age_end) {continue;}
+#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
+                if(k >= SINGLE_STAR_METAL_ORIGIN_OFFSET + 8 && k < SINGLE_STAR_METAL_ORIGIN_OFFSET + SINGLE_STAR_METAL_ORIGIN_NSLOTS) {continue;} /* converted gas keeps its recycled fractions: its metals become Ia yields, its mass was not inside the star */
+#endif
                 double dmz = c_ia * ((double)local.yields[k] - Metallicity_j_0[k]);
                 Metallicity_j[k] += dmz / Mass_j; Z_ia_conv_pair[k] = dmz;
             }

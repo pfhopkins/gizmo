@@ -359,6 +359,24 @@ static void single_star_dust_yields(const struct single_star_event *ev, double *
 }
 #endif
 
+#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
+/* origin-label slots 4.. of star i's ejecta, per unit ejecta mass, from the labels the star inherited from its birth gas (its own
+   Metallicity label slots, mass-weighted over its donor cells) and the ejecta's metal fraction yields[0]: birth metals come back
+   unprocessed up to the birth Z and keep their fresh-yield labels; metals above it are fresh yields of this channel (ch: 0 SN,
+   1 AGB, 2 winds, 3 Type Ia); all ejecta have been inside this star once, and the star's own recycled fractions move up one
+   generation */
+static void single_star_origin_ejecta_slots(int i, int ch, double *yields)
+{
+    const MyFloat *star = &P[i].Metallicity[SINGLE_STAR_METAL_ORIGIN_OFFSET];
+    double *e = &yields[SINGLE_STAR_METAL_ORIGIN_OFFSET];
+    const double z_birth = P[i].Metallicity[0], z_ej = yields[0]; /* a star's metallicity is its birth gas's */
+    const double ret = DMIN(z_ej, z_birth), fresh = DMAX(z_ej - ret, 0), s = (z_birth > 0) ? ret / z_birth : 0;
+    for(int c = 0; c < 4; c++) {e[4 + c] = s * star[4 + c] + ((c == ch) ? fresh : 0);}
+    e[8] = 1;
+    for(int g = 1; g < GALSF_SINGLE_STARS_RECYCLING_GENERATIONS; g++) {e[8 + g] = star[8 + g - 1];}
+}
+#endif
+
 #ifdef GALSF_SINGLE_STARS_SN_EJECTA_CELL
 static int ssfb_making_ejecta_cell = 0;
 /* a supernova with too little gas in the kernel: the ejecta become a new cell, not a deposit */
@@ -401,6 +419,9 @@ void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_l
 #endif
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
     in->yields[SINGLE_STAR_METAL_ORIGIN_OFFSET + kind - SSE_SN] = in->yields[0]; /* the event's metals in its source slot: SN, AGB, winds, Type Ia */
+#endif
+#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
+    single_star_origin_ejecta_slots(i, kind - SSE_SN, in->yields);
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (NUM_LIVE_SPECIES_FOR_COOLTABLES >= 10)
     single_star_dust_yields(&ev, in->yields);

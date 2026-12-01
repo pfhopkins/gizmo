@@ -1148,6 +1148,14 @@ void recent_sfr_young_mass_add(double t_birth, double dm);
 double sgchem_recent_sfr_g0(void);
 #endif
 void single_star_attach_to_new_star(int i_star, int i, double M_drawn);
+#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+void single_star_birth_record_add(int i, int iparent, double M_drawn_solar, double rho_form); /* star i just got its mass from the collection; iparent = the cell that spawned it (this rank), rho_form = its comoving density then */
+void single_star_birth_record_ejecta_cell(int j, int i); /* SN ejecta cell j was just made from star i */
+size_t single_star_birth_records_record_size(void);     /* restart file: bytes per record */
+size_t single_star_birth_records_restart_bytes(void);   /* restart file: bytes of this rank's pending records */
+void *single_star_birth_records_restart_buffer(size_t nbytes); /* restart file: the pending records, resized to nbytes */
+void single_star_birth_records_write(int num);          /* collective: all pending records -> birth_records_NNN.hdf5 */
+#endif
 #ifdef TEST_SINGLE_STARS_BIRTH_AT_GIVEN_CELLS
 int single_star_test_births(int stars_spawned);
 #endif
