@@ -3208,6 +3208,7 @@ static int ketju_output_tstep_index = 0;
 
 void ketju_open_output_file(void)
 {
+    kj_mstar_startup(); /* every task, before the first region */
     if(ThisTask != 0) return;
     char buf[512];
     snprintf(buf, sizeof(buf), "%sketju_output.hdf5", All.OutputDir);
