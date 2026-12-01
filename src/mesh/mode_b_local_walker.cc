@@ -29,7 +29,7 @@
 #include "../gravity/ags_functions.h"     /* ags_density_isactive_P, ags_return_minsoft_P */
 #endif
 #include "../gravity/forcetree.h"
-#include "../gravity/force_node_drift_sync.h"  /* modeb_node_ti_current_acquire */
+#include "../gravity/force_node_drift_sync.h"  /* tree_node_bring_current */
 #include "ghost_writeback.h"      /* ghost_get_num_local */
 #include "ghost_exchange_functions.h" /* gx_extended_overlap_wrap_and_test: canonical-wrap SSOT */
 #include "gpu_neighbor_list.h"    /* gizmo_mark_kernel_radius_dirty_indices */
@@ -310,21 +310,8 @@ static void mode_b_walk_impl(const double pos[3],
             /* Receiver (legacy mode==1): re-entering the top-level tree means
              * the exported branch is done. */
             if(stop_at_toplevel && (nop->u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) return;
-            /* Drift if stale, then prune. Acquire-load Ti_current so a threaded
-             * walk that sees it fresh also sees the drifter's fresh geometry
-             * (paired with the release store in force_drift_node). */
-            if(modeb_node_ti_current_acquire(no) != All.Ti_Current) {
-#ifdef _OPENMP
-#pragma omp critical(_modebdrift_)
-#endif
-                {
-                    /* Re-check inside the lock: another thread may have drifted
-                     * this node between the fast-path load and here. */
-                    if(modeb_node_ti_current_acquire(no) != All.Ti_Current) {
-                        force_drift_node(no, All.Ti_Current);
-                    }
-                }
-            }
+            /* Drift if stale, then prune (force_node_drift_sync.h: acquire fast path, per-node lock). */
+            tree_node_bring_current(no, All.Ti_Current);
             /* Single open predicate for traversal AND export: the per-type band
              * for SYMMETRIC (dominant + cross-rank-fresh -> bounds every loop's
              * remote reach), h_q for ONEWAY.  No scalar/per-type dual path. */

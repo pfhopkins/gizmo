@@ -16,6 +16,7 @@
 #include "gravtree_ewald.h"          /* shared CPU/GPU Ewald image-correction trilinear interp (SSOT) */
 #include "pm_highres_region.h"       /* pmforce_is_particle_high_res SSOT (device-callable) */
 #include "let_data.h"   /* LET wire format + per-rank payload structs */
+#include "force_node_drift_sync.h"   /* tree_node_bring_current: the walks' lazy node drift */
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
 #include "../mesh/source_reach_map.h"  /* symmetric export routing, built when its measured-cost gate wants it */
@@ -3004,15 +3005,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     }
                 }
             }
-            if(nop->Ti_current != ti_Current) // add this so that threads arriving here after the the node has been drifted do not have to enter critical at all!
-            {
-#ifdef _OPENMP
-#pragma omp critical(_nodedriftforce_)
-#endif
-                {
-                    if(nop->Ti_current != ti_Current) {force_drift_node(no, ti_Current);}
-                }
-            }
+            tree_node_bring_current(no, ti_Current);   /* acquire fast path, per-node lock (force_node_drift_sync.h) */
 
             for(int m = 0; m < n_members; m++)
             {
@@ -3372,15 +3365,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                         continue;
                     }
                 }
-                if(nop->Ti_current != All.Ti_Current)
-                {
-#ifdef _OPENMP
-#pragma omp critical(_nodedriftewald_)
-#endif
-                    {
-                        if(nop->Ti_current != All.Ti_Current) {force_drift_node(no, All.Ti_Current);}
-                    }
-                }
+                tree_node_bring_current(no, All.Ti_Current);   /* acquire fast path, per-node lock (force_node_drift_sync.h) */
 
                 mass = nop->u.d.mass;
                 dr = nop->u.d.s - pos;

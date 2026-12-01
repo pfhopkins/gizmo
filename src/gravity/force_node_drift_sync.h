@@ -1,26 +1,25 @@
 #ifndef FORCE_NODE_DRIFT_SYNC_H
 #define FORCE_NODE_DRIFT_SYNC_H
 
-/* Release/acquire pairing for a tree node's drift timestamp Nodes[no].Ti_current.
+/* The lazy per-node drift inside the threaded host tree walks (the Mode-B neighbour walk and the gravity and
+ * Ewald walks), where one thread may read a node's geometry while another drifts that same stale node.
  *
- * SCOPE: this protects ONE race — the host lazy per-node drift inside the threaded
- * Mode-B neighbor walk, where one thread may read a node's geometry while another
- * drifts that same stale node via force_drift_node. force_drift_node writes
- * Ti_current LAST (after every center/len/Extnodes update), so publishing it with a
- * release store and reading it with an acquire load guarantees a thread that
- * observes the fresh Ti_current also observes the fresh geometry: the
- * "Ti_current == All.Ti_Current => geometry fresh" fast path becomes race-free with
- * no atomic node fields and no broad fences (x86-64, ARM64). Both freshness-gating
- * reads on that path acquire: the walk's fast-path check and force_drift_node's own
- * early-return. Other Ti_current writers (gravity tree walk, LET unpack,
- * treebuild/finalize) run in phases not concurrent with the Mode-B walk and are not
- * part of this pairing.
+ * Publication: force_drift_node writes Nodes[no].Ti_current LAST (after every center/len/Extnodes update), with a
+ * release store; every freshness test on these paths is an acquire load.  So a thread that observes the fresh
+ * Ti_current also observes the fresh geometry, and the "Ti_current == time => geometry fresh" fast path is
+ * race-free with no atomic node fields.  Other Ti_current writers (tree build / finalize, LET unpack, the serial
+ * drift loops) run in phases that never overlap these walks.
  *
- * GCC/Clang atomic builtins (not std::atomic_ref) so one source compiles under both
- * c++17 (Vista/Frontera) and c++20 (Mac). Requires allvars.h (Nodes, integertime)
- * already in scope. */
+ * Mutual exclusion: two threads must not drift the same node at once.  tree_node_bring_current takes a lock
+ * chosen by the node's index from a fixed table of cache-line-padded locks, re-checks under it, and drifts.
+ * force_drift_node touches only node `no` (its Nodes / Extnodes entries) plus atomics, so threads drifting
+ * different nodes need not wait for each other; one global lock made every drifting thread queue behind every
+ * other.  All three walks share the one table, defined once in forcetree_update.cc.
+ *
+ * GCC/Clang atomic builtins (not std::atomic_ref) so one source compiles under c++17 and c++20.  Requires
+ * allvars.h (Nodes, integertime) already in scope. */
 
-static inline integertime modeb_node_ti_current_acquire(int no)
+static inline integertime tree_node_ti_current_acquire(int no)
 {
     return __atomic_load_n(&Nodes[no].Ti_current, __ATOMIC_ACQUIRE);
 }
@@ -28,6 +27,15 @@ static inline integertime modeb_node_ti_current_acquire(int no)
 static inline void force_drift_node_publish_current(int no, integertime time1)
 {
     __atomic_store_n(&Nodes[no].Ti_current, time1, __ATOMIC_RELEASE);
+}
+
+/* Drift node `no` to time1 under its lock, unless another thread got there first (defined in forcetree_update.cc). */
+void tree_node_bring_current_locked(int no, integertime time1);
+
+/* For a threaded walk: make node `no` current at time1.  A node already current costs one acquire load. */
+static inline void tree_node_bring_current(int no, integertime time1)
+{
+    if(tree_node_ti_current_acquire(no) != time1) {tree_node_bring_current_locked(no, time1);}
 }
 
 #endif

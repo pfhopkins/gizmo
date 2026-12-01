@@ -1014,8 +1014,8 @@ struct gx_query_t {
  * THREADING (host): the sender-query loop and the received-envelope walk are both
  * `omp parallel for` — per-thread export sink and per-thread send buffers on the sender,
  * pre-sized per-envelope candidate slots on the receiver, so each thread writes only its own
- * index.  The walker's lazy node drift is the one shared mutation and is serialized under
- * critical(_modebdrift_).  The candidates' drift is threaded over distinct particles
+ * index.  The walker's lazy node drift is the one shared mutation, each node drifted under its own lock
+ * (tree_node_bring_current).  The candidates' drift is threaded over distinct particles
  * (gx_send_set_accept_rows), and so is the accept, each row compacting only its own list;
  * merge and send-set emission run serially, which keeps the resulting SET order-independent
  * and therefore deterministic across thread counts.
@@ -1062,7 +1062,7 @@ static void gx_walk_export_discover(
      * THREADED, following the same shape the runner uses: the topleaf map is built once
      * and READ-ONLY during the walk (shared); each thread uses its own ModeBExportSink + its own
      * per-peer send buffers; the walker's node lazy-drift is race-safe (omp
-     * critical(_modebdrift_) + release/acquire).  Merge is serial.  The routed SET is
+     * per-node locks + release/acquire).  Merge is serial.  The routed SET is
      * unchanged (order-independent bitmap); only per-peer envelope ORDER differs (D6: FP-reorder only). */
     const ModeBTopleafMap &map = mode_b_topleaf_map_current();
     std::vector<std::vector<struct gx_export_envelope_t>> send(NTask);

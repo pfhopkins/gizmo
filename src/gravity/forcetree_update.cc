@@ -715,7 +715,7 @@ void force_drift_node(int no, integertime time1)
 {
   /* Acquire-load: if another thread already drifted this node to time1, we both
    * skip AND observe its published geometry (paired with the release store below). */
-  if(time1 == modeb_node_ti_current_acquire(no))
+  if(time1 == tree_node_ti_current_acquire(no))
     return;
 
   /* A kicked node was brought current when its kick was added, so its pending momentum
@@ -754,8 +754,10 @@ void force_drift_node(int no, integertime time1)
     /* Record that this rank has now drifted at least one node to time1 without
      * updating that node's device SoA mirror. Relaxed: every caller passes
      * All.Ti_Current, so concurrent writers store the same value, and the only reader
-     * is the device sweep's invariant check, which runs between phases. */
-    __atomic_store_n(&host_lazy_drift_ti, time1, __ATOMIC_RELAXED);
+     * is the device sweep's invariant check, which runs between phases. Written only
+     * when it changes: threads drifting at once would otherwise keep taking this one
+     * cache line from each other to store the value it already holds. */
+    if(__atomic_load_n(&host_lazy_drift_ti, __ATOMIC_RELAXED) != time1) {__atomic_store_n(&host_lazy_drift_ti, time1, __ATOMIC_RELAXED);}
 
     /* Release store: publishes Ti_current after all geometry/Extnodes writes so a
      * threaded walk's acquire-load fast path sees fresh Ti => fresh geometry. */
@@ -772,6 +774,24 @@ void force_drift_node(int no, integertime time1)
      * anyone remembering. */
     gpu_node_dirty_claim(no);
 
+}
+
+
+/* The locks of tree_node_bring_current (force_node_drift_sync.h): one per group of nodes, chosen by the node's
+ * index, each on its own cache line.  Consecutive indices -- a parent and its first child, neighbouring subtrees --
+ * fall on different locks.  A lock is held only for one node's drift, never two at once, and force_drift_node
+ * takes no other lock, so they cannot deadlock. */
+enum { TREE_NODE_DRIFT_LOCKS = 1024 };   /* a power of two */
+struct alignas(64) tree_node_drift_lock { int held; };
+static struct tree_node_drift_lock tree_node_drift_locks[TREE_NODE_DRIFT_LOCKS];
+
+void tree_node_bring_current_locked(int no, integertime time1)
+{
+  int *held = &tree_node_drift_locks[(unsigned int) no & (TREE_NODE_DRIFT_LOCKS - 1)].held;
+  while(__atomic_exchange_n(held, 1, __ATOMIC_ACQUIRE)) {while(__atomic_load_n(held, __ATOMIC_RELAXED)) {}}
+  /* Re-check under the lock: another thread may have drifted this node since the caller looked. */
+  if(tree_node_ti_current_acquire(no) != time1) {force_drift_node(no, time1);}
+  __atomic_store_n(held, 0, __ATOMIC_RELEASE);
 }
 
 
