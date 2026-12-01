@@ -63,6 +63,9 @@ void begrun(void)
 
       printf("\nSize of particle structure       %d  [bytes]\n", (int) sizeof(struct particle_data));
       printf("Size of hydro-cell structure   %d  [bytes]\n\n", (int) sizeof(struct gas_cell_data));
+#ifdef SUBFIND
+      printf("SUBFIND (legacy, classic density-based finder; superseded by SUBFIND_HBT) is on.\n");
+#endif
 
     }
 
@@ -233,6 +236,9 @@ void begrun(void)
   if(RestartFlag != 3 && RestartFlag != 4) {long_range_init();}
 #endif
 
+#ifdef SUBFIND
+  GrNr = -1;
+#endif
 
 #if defined(EOS_TABULATED) && !defined(EOS_ANEOS)
     int ierr = eos_init(All.EosTable);
@@ -1612,7 +1618,7 @@ void read_parameter_file(char *fname)
         id[nt++] = REAL;
 
 
-#ifdef SUBFIND_HBT
+#if defined(SUBFIND) || defined(SUBFIND_HBT)
       strcpy(tag[nt], "DesLinkNgb");
       strcpy(alternate_tag[nt], "Subfind_FOFLink_NeighborNumber");
       addr[nt] = &All.DesLinkNgb;

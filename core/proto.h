@@ -274,6 +274,8 @@ double hydrogen_molecule_energy(double temp);
 double hydrogen_molecule_gamma(double temp);
 #endif
 
+void read_fof(int num);
+int fof_compare_ID_list_ID(const void *a, const void *b);
 
 void myfree_msg(void *p, char *msg);
 void kspace_neutrinos_init(void);
@@ -317,6 +319,7 @@ void sort_based_on_field(void *data, int field_offset, int n_items, int item_siz
 void mpi_distribute_items_to_tasks(void *data, int task_offset, int *n_items, int *max_n, int item_size);
 int getNodeCount(void);
 
+void parallel_sort_special_P_GrNr_ID(void);
 void calculate_power_spectra(int num, long long *ntot_type_all);
 
 
@@ -366,6 +369,8 @@ void parallel_sort_comm(void *base, size_t nmemb, size_t size, int (*compar) (co
 int compare_IDs(const void *a, const void *b);
 void test_id_uniqueness(void);
 int compare_densities_for_sort(const void *a, const void *b);
+int io_compare_P_ID(const void *a, const void *b);
+int io_compare_P_GrNr_SubNr(const void *a, const void *b);
 void drift_particle(int i, integertime time1);
 double drift_divv_factor(int i, double dt_drift);
 double particle_motion_speed_bound(int i);
@@ -569,6 +574,7 @@ void fof_link_special(void);
 void fof_link_specialpair(int p, int s);
 void fof_make_sink_particles(void);
 
+int io_compare_P_GrNr_ID(const void *a, const void *b);
 void write_file(char *fname, int readTask, int lastTask);
 void distribute_file(int nfiles, int firstfile, int firsttask, int lasttask, int *filenr, int *primary_taskID, int *last);
 int get_values_per_blockelement(enum iofields blocknr);
