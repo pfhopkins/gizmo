@@ -31,7 +31,7 @@ DT_UNIFORM_32 = 5.859375e-4  # half the own step at 32^3: every cell on one bin,
 TOL_LEDGER = 1e-6            # measured -4e-8 at the uniform and at the own step (4 ranks)
 # deleted at the faces / exact face outflow at the own step: 1.024 (thin), 1.262 (mid; 0.816 / 0.760 before the conservative
 # exchange across timebins and without the opposing-sign cap). The ledger closes, so the excess in the mid regime is not
-# made at the faces: the interior absorbs less than the exact solution does (M1 flux profile, E25-E27).
+# made at the faces: the interior absorbs less than the exact solution does (M1 flux profile).
 TOL_OUTFLOW = {"thin": 0.25, "mid": 0.30}
 TOL_OUTFLOW_INV = 0.03       # c_r = 3e-4 c against 1e-4 c: 1.2583 against 1.2620; a 4 times shorter uniform step: 1.2726
 TOL_EDGE = 0.08              # outermost shell over the interior shells (e/e_exact): 1.321 / 1.387 = 0.952 (thin, open, before)
@@ -96,7 +96,7 @@ def test_open_boundary_outflow_cred():
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "E23: the per-step cap on opposing-sign fluxes (restored) binds at the own step and not at a 4 times shorter step: "
+    "the per-step cap on opposing-sign fluxes binds at the own step and not at a 4 times shorter step: "
     "face outflow / exact 0.832 at the own step against 1.290 at dt/4, ratio - 1 = 0.55 (1.262 against 1.273 without "
     "the cap)"))
 def test_open_boundary_outflow_step():

@@ -41,15 +41,16 @@ T_RELAX = 8.0  # the field and the gas are steady by t = 3 (flux and outflow cha
 T_MORE = 3.0
 _built, _runs = {}, {}
 DT_FORCED = 9.2e-5          # 16 times shorter than the own step after the restart (1.46e-3)
-# Tolerances; measured on fa72ecede + RT_OPEN_BOX_BOUNDARY (16^3, mean |ratio - 1| over shells 2-7 cells, t = 11), and on
-# the accepted branch with the flag (N22, A5, E22, E23 in), 4 ranks:
-TOL_OUTFLOW = 0.05          # outflow - 1: -0.323 (N22); +0.0010 on the branch
-TOL_FLUX = 0.45             # 0.381 (0.203 on the branch): the stored M1 flux is not the transported energy flux
-TOL_FORCE_RULE = 0.02       # 0.521 (A5); 0.0088 on the branch
-TOL_LTE = 0.02              # 0.0002 (0.0067 on the branch)
-TOL_GAS_DUST = 0.02         # 0.0005 (0.0006 on the branch)
-TOL_INV_E = 0.05            # c_r x3: 0.4% (3.4% on the branch); a 16 x shorter step: 8-14% (N22), 1.6% on the branch
-TOL_INV_OUTFLOW = 0.02      # c_r x3: 0.0007 (0.0011); 16 x shorter step: 0.043 (N22), 0.0003 on the branch
+# Tolerances; measured (16^3, mean |ratio - 1| over shells 2-7 cells, t = 11, 4 ranks) before and after four fixes: the IR
+# band's exchange with the gas inside the cooling solve, the radiation-pressure slab factors, the conservative M1 exchange
+# across timebins and the donor bound on opposing-sign pair fluxes. "Before" values are given first.
+TOL_OUTFLOW = 0.05          # outflow - 1: -0.323 before (IR exchange); +0.0010 after
+TOL_FLUX = 0.45             # 0.381 (0.203 after): the stored M1 flux is not the transported energy flux
+TOL_FORCE_RULE = 0.02       # 0.521 before (slab factors); 0.0088 after
+TOL_LTE = 0.02              # 0.0002 (0.0067 after)
+TOL_GAS_DUST = 0.02         # 0.0005 (0.0006 after)
+TOL_INV_E = 0.05            # c_r x3: 0.4% (3.4% after); a 16 x shorter step: 8-14% before (IR exchange), 1.6% after
+TOL_INV_OUTFLOW = 0.02      # c_r x3: 0.0007 (0.0011); 16 x shorter step: 0.043 before (IR exchange), 0.0003 after
 
 
 def flags_for(c_ratio=C_RATIO):

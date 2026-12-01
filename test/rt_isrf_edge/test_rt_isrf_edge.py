@@ -45,10 +45,10 @@ EV_ERG, EGY_UNIT = 1.602177e-12, 1.989e33 / 3.085678e18**3 * 1e10
 # Absorbing box: a moment method cannot hold the angular distribution of the background between the box face and the
 # absorber, so even an exact boundary does not give exactly c u A / 4 here. Measured with RT_OPEN_BOX_BOUNDARY: 1.134 /
 # 1.133 / 1.133 at dt, dt/4, dt/16 (fa72ecede + the flag: 1.245 / 1.173 / 1.130, falling 12% with the step through the
-# interior transport, as the E10 half-range option did: 1.430 / 1.287 / 1.246); the edge layer: 0.168 / 0.043 / 0.011.
+# interior transport, as a half-range inflow at the edge would: 1.430 / 1.287 / 1.246); the edge layer: 0.168 / 0.043 / 0.011.
 TOL_INFLOW = 0.30
 # Transparent box (n_H = 1, starting at 1e-3 of the background, 4.5 crossing times): the edge layer fills to 0.986 / 0.984
-# at dt / dt/16 (the dust at n_H = 1 absorbs about 1%); the E10 half-range option over-fills to 1.045.
+# at dt / dt/16 (the dust at n_H = 1 absorbs about 1%); a half-range inflow at the edge over-fills to 1.045.
 TOL_THIN = 0.05  # the open boundary over-fills by 1.3% at the own step, 1.0% at dt/16 (lagged face exchange; 4.1% before)
 _built = {}
 
@@ -109,9 +109,9 @@ REPO = TEST_DIR.parent.parent
 HAS_OPEN_BOUNDARY = "RT_OPEN_BOX_BOUNDARY" in (REPO / "radiation" / "rt_diffusion_explicit.h").read_text()
 BASE = (f"RT_SPEEDOFLIGHT_REDUCTION={C_RATIO:g}",)
 OPEN = BASE + ("RT_OPEN_BOX_BOUNDARY",)
-E10 = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "E10: the edge layer's flux is zeroed at every kick, so the inflow is rebuilt within each step and is proportional to "
-    "it: 0.17 / 0.04 / 0.01 of c_r u A / 4 at dt, dt/4, dt/16 (fa72ecede and the accepted branch)"))
+EDGE_LAYER_STEP = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "the edge layer's flux is zeroed at every kick, so the inflow is rebuilt within each step and is proportional to "
+    "it: 0.17 / 0.04 / 0.01 of c_r u A / 4 at dt, dt/4, dt/16"))
 needs_open = pytest.mark.skipif(not HAS_OPEN_BOUNDARY, reason="this tree has no RT_OPEN_BOX_BOUNDARY")
 DENSE = {"n_h_interior": 1e5, "n_h_edge": 10.0}
 THIN = {"n_h_interior": 1.0, "n_h_edge": 1.0, "start_fraction": 1e-3}  # starts nearly empty and must fill to the background
@@ -126,7 +126,7 @@ def check_inflow(flags, factor, name):
 
 
 @pytest.mark.parametrize("factor", (1, 4, 16))
-@pytest.mark.parametrize("flags,name", [pytest.param(BASE, "edge_layer", id="edge_layer", marks=E10),
+@pytest.mark.parametrize("flags,name", [pytest.param(BASE, "edge_layer", id="edge_layer", marks=EDGE_LAYER_STEP),
                                         pytest.param(OPEN, "open", id="open_boundary", marks=needs_open)])
 def test_rt_isrf_edge_inflow(flags, name, factor):
     """absorbing limit: the dense interior absorbs c_r u A / 4 per time, at the own step and at 4 and 16 times shorter"""

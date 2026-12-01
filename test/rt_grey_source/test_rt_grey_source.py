@@ -178,8 +178,8 @@ def steady_run():
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "E25-E27 (M1 flux profile does not converge; stored flux is not the transported flux), and E23: the per-step cap on "
-    "opposing-sign fluxes (restored): L1 of e 0.304 (tolerance 0.25; 0.257 without the cap), L1 of F_r 0.267 (tolerance "
+    "the M1 flux profile does not converge and the stored flux is not the transported flux; and the per-step cap on "
+    "opposing-sign fluxes: L1 of e 0.304 (tolerance 0.25; 0.257 without the cap), L1 of F_r 0.267 (tolerance "
     "0.20; 0.223 without the cap); |F|/(c_r e) 0.82-0.90 is inside its tolerance"))
 def test_rt_grey_source_profile():
     """e and F_r against the exact solution between 0.25 and 0.45 box from the star (2 to 3.6 pc, 8 to 14 cells), the
@@ -203,7 +203,7 @@ def test_rt_grey_source_luminosity():
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "N13, E11: the gas gets the local-extinction kick at injection (0.49 L/c at 32^3) and the M1 force on the retained "
+    "the gas gets the local-extinction kick at injection (0.49 L/c at 32^3) and the M1 force on the retained "
     "flux as well: 1.71 / 1.47 / 1.41 of (L/c)(1 - exp(-kappa rho R)) at R = 1, 2, 4 pc (1.69 / 1.43 / 1.36 without the "
     "per-step cap on opposing-sign fluxes)"))
 def test_rt_grey_source_momentum():
@@ -286,7 +286,7 @@ DT_OWN_32 = 2.34375e-3  # the longest step at 32^3 (the star's neighbours are on
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "E23: the per-step cap on opposing-sign fluxes (restored): the M1 energy transfer of a pair whose diffusive and "
+    "the per-step cap on opposing-sign fluxes: the M1 energy transfer of a pair whose diffusive and "
     "advective terms have opposite signs is capped per step at 1% of the usual bound (rt_diffusion_explicit.h, "
     "thold_hll *= 1.e-2), which binds at the own step and not at dt/4: e differs by 0.270 (0.006 without the cap)"))
 def test_rt_grey_source_own_step_32():

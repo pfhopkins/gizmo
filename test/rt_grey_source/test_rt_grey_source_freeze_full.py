@@ -5,7 +5,7 @@ absorbed (energy ledger), and the momentum the radiation would have given the ga
 FrozenGasRadMomentumForce + FrozenGasRadMomentumInjection: per time inside R, over the exact (L/c)(1 - exp(-kappa rho R)),
 it must equal the same ratio for the momentum the gas receives under FREEZE_HYDRO alone, measured from its velocity, and
 1, both within TOL_MOMENTUM of test_rt_grey_source_momentum (the same quantity). The second is the known defect that test
-marks (N13, E11)."""
+marks."""
 
 import shutil
 import sys
@@ -115,7 +115,7 @@ def test_freeze_hydro_full_momentum_ledger():
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "N13, E11 (as test_rt_grey_source_momentum): the gas gets the local-extinction kick at injection and the M1 force on "
+    "as test_rt_grey_source_momentum: the gas gets the local-extinction kick at injection and the M1 force on "
     "the retained flux as well: 2.12 / 1.71 / 1.59 of (L/c)(1 - exp(-kappa rho R)) at 16^3, R = 1, 2, 4 pc (injection "
     "1.52 / 0.99 / 0.78, force 0.59 / 0.71 / 0.81)"))
 def test_freeze_hydro_full_momentum_exact():
