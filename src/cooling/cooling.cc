@@ -11,6 +11,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
+#include "../galaxy_sf/single_star_checks.h" /* SINGLE_STAR_CHECK (TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) */
 
 #ifdef HYDRO_MULTIFLUID_DM_COOLING
 /* DMCoolTables OWNER (mirrors the CoolTables pattern below at line ~94 for
