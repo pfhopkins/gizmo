@@ -120,5 +120,7 @@ OUTPUT_TEMPERATURE
 OUTPUT_COOLRATE
 OUTPUT_INDIVIDUAL_COOLRATES
 GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN        % a gas merge keeps the SF cooldown mass-weighted and the spawn block of either cell (STL-429, Uli 2026-11-29)
+WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP             % a cell woken by a merge, a split or a feedback deposit starts on its own timestep (capped at the highest active bin)
+RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED     % a feedback deposit raises the receiver's signal speed to the post-injection value (STL-183, STL-559)
 GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY   % fresh start: an IC Metallicity sets the total Z of the solar element pattern (STL-468, Uli 2026-11-29)
 SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE        % sink builds (BH promotion) maintain the tree through swallow rearranges (STL-467, Uli 2026-11-29)
