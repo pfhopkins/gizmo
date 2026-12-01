@@ -510,8 +510,12 @@ integertime get_timestep(int p,		/*!< particle index */
         double tt2 = P[p].tidal_tensorps.frobenius_norm_sq();
         double tracett = P[p].tidal_tensorps.trace(); /* compute numbers needed below */
         double H_eff = ForceSoftening_KernelRadius(p); /* get value to calculate H we need to use in the equations below */
-        if(tidal_mag > 0) {P[p].tidal_zeta *= -All.G*(H_eff-All.ForceSoftening[P[p].Type])/(2.*NUMDIMS*tt2 - 0 * 8.*M_PI*tracett*(All.G*P[p].Mass/pow(H_eff,NUMDIMS)));} else {P[p].tidal_zeta = 0;}
-        P[p].tidal_tensorps_prevstep = P[p].tidal_zeta * P[p].tidal_tensorps; /* save for next iteration in gravtree */
+        /* P[p].tidal_zeta is the raw kernel sum of this particle's last tree walk and stays unconverted until the next walk:
+           a step that reuses the last walk's force (ADAPTIVE_TREEFORCE_UPDATE) still comes here, so the conversion goes into a
+           local and is never stored back, which would apply it again on every such step */
+        double zeta = 0;
+        if(tidal_mag > 0) {zeta = P[p].tidal_zeta * (-All.G*(H_eff-All.ForceSoftening[P[p].Type])/(2.*NUMDIMS*tt2 - 0 * 8.*M_PI*tracett*(All.G*P[p].Mass/pow(H_eff,NUMDIMS))));}
+        P[p].tidal_tensorps_prevstep = zeta * P[p].tidal_tensorps; /* save for next iteration in gravtree */
     }
 #endif
 
