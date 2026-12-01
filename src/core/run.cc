@@ -712,7 +712,7 @@ void run(void)
         ketju_finish_step(); /* chain-external field for the next find_timesteps */
 #endif
 #ifdef TEST_RESTART_AT_STEP
-        if(RestartFlag == 0 && getenv("GIZMO_TEST_RESTART_AT_STEP") && All.NumCurrentTiStep == atoll(getenv("GIZMO_TEST_RESTART_AT_STEP"))) {restart(0); endrun(0);} /* restart files part-way through the long steps */
+        if((RestartFlag == 0 || RestartFlag == 2) && getenv("GIZMO_TEST_RESTART_AT_STEP") && All.NumCurrentTiStep == atoll(getenv("GIZMO_TEST_RESTART_AT_STEP"))) {restart(0); endrun(0);} /* restart files part-way through the long steps */
 #endif
         /* Check whether we need to interrupt the run */
         int stopflag = 0;
