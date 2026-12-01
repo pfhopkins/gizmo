@@ -82,7 +82,7 @@ SGChemTablesPath                 tables            % same install: energy and co
 MaxStellarTimestep              10000.0           % 50 kyr max stellar evolution timestep [yr]
 
 %---- Initial metallicity (METALS + INIT_STELLAR_METALS_AGES_DEFINED)
-InitMetallicity                 0.0907          % Smith 2026: 0.1 x 0.0127 = 0.00127 absolute; our solar pattern sums to 0.014
+InitMetallicity                 0.1             % 0.1 solar in the code's units (Z_sun = 0.014 -> Z = 0.0014)
 InitStellarAge                  10.0              % pre-existing stars: 10 Gyr old
 
 %---- MHD (MAGNETIC + MHD_B_SET_IN_PARAMS)
