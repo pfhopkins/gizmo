@@ -472,22 +472,22 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
         case IO_CHILD_ID:		// particle child ID //
-            if(RestartFlag == 2 || RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}} /* RestartFlag 3: group catalogues key on (ID, child) */
+            if(RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}} /* RestartFlag 3: group catalogues key on (ID, child); 4: the converted snapshot keeps the keys */
             break;
 
         case IO_GENERATION_ID:		// particle generation ID //
-            if(RestartFlag == 2 || RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
+            if(RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
             break;
 
         case IO_ID_WRAPS:		/* identity, as the child and generation numbers: snapshot restarts only (absent: zero-filled) */
 #ifdef GALSF_SINGLE_STARS_FROM_IMF
-            if(RestartFlag == 2) {for(n = 0; n < pc; n++) {P[offset + n].ID_wraps = *ip_int++;}}
+            if(RestartFlag == 2 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_wraps = *ip_int++;}}
 #endif
             break;
 
         case IO_ID_LINEAGE:
 #ifdef GALSF_SINGLE_STARS_FROM_IMF
-            if(RestartFlag == 2) {for(n = 0; n < pc; n++) {P[offset + n].ID_lineage = *ip++;}}
+            if(RestartFlag == 2 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_lineage = *ip++;}}
 #endif
             break;
 
