@@ -698,6 +698,13 @@ extern struct global_data_all_processes
     double GreyTest_Luminosity_Lsun; /* mean luminosity of each non-gas source in the grey band [Lsun] */
     double GreyTest_PulseAmplitude, GreyTest_PulsePeriod; /* L(t) = L0 (1 + A sin(2 pi t / period)), period in code time units */
 #endif
+#ifdef RT_LTE_GREY
+    double LTE_Kappa_Abs_cgs, LTE_Kappa_Scat_cgs; /* absorption and scattering opacities [cm^2/g] at (LTE_Kappa_Rho0_cgs, LTE_Kappa_T0) */
+    double LTE_Kappa_Abs_RhoExponent, LTE_Kappa_Abs_TExponent, LTE_Kappa_Scat_RhoExponent, LTE_Kappa_Scat_TExponent; /* kappa = kappa0 (rho/rho0)^a (T/T0)^b */
+    double LTE_Kappa_Rho0_cgs, LTE_Kappa_T0; /* [g/cm^3], [K] */
+    double LTE_MeanMolecularWeight; /* T = mu m_p (gamma-1) u / k_B */
+    double LTE_HeatCapacity_Alpha_cgs; /* if > 0: gas energy density alpha T^4 [erg/cm^3/K^4] in place of the ideal gas, for T only */
+#endif
 #if defined(SINGLE_STAR_SINK_DYNAMICS) && (defined(RADTRANSFER) || defined(RT_USE_GRAVTREE))
     double StellarLuminosityFactor; /* multiplies the radiation single-star sinks emit into RT, all bands */
 #endif

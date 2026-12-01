@@ -2044,6 +2044,16 @@ void read_parameter_file(char *fname)
         id[nt++] = REAL;
 #endif
 
+#ifdef RT_LTE_GREY
+        {
+            const char *lte_tags[10] = {"LTE_Kappa_Abs_cgs", "LTE_Kappa_Scat_cgs", "LTE_Kappa_Abs_RhoExponent", "LTE_Kappa_Abs_TExponent", "LTE_Kappa_Scat_RhoExponent",
+                "LTE_Kappa_Scat_TExponent", "LTE_Kappa_Rho0_cgs", "LTE_Kappa_T0", "LTE_MeanMolecularWeight", "LTE_HeatCapacity_Alpha_cgs"};
+            double *lte_addr[10] = {&All.LTE_Kappa_Abs_cgs, &All.LTE_Kappa_Scat_cgs, &All.LTE_Kappa_Abs_RhoExponent, &All.LTE_Kappa_Abs_TExponent, &All.LTE_Kappa_Scat_RhoExponent,
+                &All.LTE_Kappa_Scat_TExponent, &All.LTE_Kappa_Rho0_cgs, &All.LTE_Kappa_T0, &All.LTE_MeanMolecularWeight, &All.LTE_HeatCapacity_Alpha_cgs};
+            int k_lte; for(k_lte=0; k_lte<10; k_lte++) {strcpy(tag[nt], lte_tags[k_lte]); addr[nt] = lte_addr[k_lte]; id[nt++] = REAL;}
+        }
+#endif
+
 #ifdef RT_ISRF_BACKGROUND
 	strcpy(tag[nt], "InterstellarRadiationFieldStrength");
 	strcpy(alternate_tag[nt], "ISRF");
@@ -2625,6 +2635,10 @@ void read_parameter_file(char *fname)
 #if defined(RT_GREY_ABSORBER_TEST)
                 if(strcmp("GreyTest_PulseAmplitude",tag[i])==0) {*((double *)addr[i])=0.0; printf("Tag %s (%s) not set in parameter file: defaulting to a constant grey-test luminosity \n",tag[i],alternate_tag[i]); continue;}
                 if(strcmp("GreyTest_PulsePeriod",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to 1 \n",tag[i],alternate_tag[i]); continue;}
+#endif
+#if defined(RT_LTE_GREY) /* only the absorption opacity and the mean molecular weight are required */
+                if(strcmp("LTE_Kappa_Rho0_cgs",tag[i])==0 || strcmp("LTE_Kappa_T0",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s not set in parameter file: defaulting to 1 \n",tag[i]); continue;}
+                if((strncmp("LTE_Kappa_",tag[i],10)==0 && strcmp("LTE_Kappa_Abs_cgs",tag[i])!=0) || strcmp("LTE_HeatCapacity_Alpha_cgs",tag[i])==0) {*((double *)addr[i])=0.0; printf("Tag %s not set in parameter file: defaulting to 0 \n",tag[i]); continue;}
 #endif
 #if defined(RT_ISRF_BACKGROUND)
                 if(strcmp("InterstellarRadiationFieldStrength",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to assuming Solar neighborhood (Draine) background radiation field (=%g) \n",tag[i],alternate_tag[i],All.InterstellarRadiationFieldStrength); continue;}

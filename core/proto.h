@@ -1041,6 +1041,12 @@ double chimes_ion_luminosity(double stellar_age, double stellar_mass);
 int rt_get_source_luminosity_chimes(int i, int mode, double *lum, double *chimes_lum_G0, double *chimes_lum_ion, struct particle_data *pp, struct gas_cell_data *cell);
 #endif
 int rt_get_source_luminosity(int i, int mode, double *lum, struct particle_data *pp, struct gas_cell_data *cell);
+#ifdef RT_LTE_GREY
+double rt_lte_gas_temperature(double u, double rho);
+double rt_lte_kappa(int which, double rho, double T);
+double rt_lte_exchange(int i, double E, double dt, int mode, struct gas_cell_data *cell);
+void rt_lte_ledger_report(void);
+#endif
 int rt_get_donation_target_bin(int bin);
 int rt_get_lum_band_stellarpopulation(int i, int mode, double *lum, struct particle_data *pp, struct gas_cell_data *cell);
 int rt_get_lum_band_agn(int i, int mode, double *lum, struct particle_data *pp, struct gas_cell_data *cell);
