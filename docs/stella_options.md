@@ -166,7 +166,7 @@ production config, the zoom included (Uli 2026-11-19); with continuous winds
 the recompute then runs on almost every step. Cost on the zoom smoke test (L10 zoom, 17.7M particles, restart from snapshot 17, 8 ranks, 23 steps): 245 s without, 282 s with the flag (+15 %, a recompute on 23 of 23 steps). Adiabatic 60 Msun wind + AGB box (test/stella_fb_boundary_wind): energy excess +0.0017/+0.0020 % with, +0.0028/+0.0031 % without (100 K / 1e4 K), so no measurable energy gain there.
 Test: test/stella_fb_boundary_wind (flag on and off).
 
-## RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED: feedback receivers on their own timestep (off by default)
+## RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED + WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP: feedback receivers on their own timestep (part of the Stella model, on in default, cloud, zoom, tallbox)
 
 A feedback deposit (wind, AGB, SN, Ia ejecta) raises the receiving cell's signal speed to 2 c_s of the post-injection u plus the
 velocity change of the deposit. Together with WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP, which it requires, a woken receiver then starts
@@ -174,7 +174,9 @@ on the timestep of its heated state instead of the highest active bin. Without i
 the forces of the heated state over a step that is too long at their next closing kick; the u limiter catches them and creates
 energy of about the wind energy at the first wind (STL-183). r26 cloud without MHD, first wind (job 242310): energy added by the
 limiter 1.05 x the booked wind energy without, 2.0e-3 with the flags (exact kick), 3.1e-3 with the pair-flux exchange.
-For configs that deposit feedback before the hydro forces (cloud, default, galaxy, tallbox). Set in no config yet.
+Part of the Stella model since 2026-12-01 (Uli, D75): both flags on in Config_stella_default, _cloud, _zoom and _tallbox and in
+the test copies of these configs. Cloud run 10 (network 17, M2e4 0.1 Msun) gained 3.7e52 erg in the two half-kicks after the
+first wind of a 141.8 Msun star with the flags off (STL-555, STL-559).
 Test: test/stella_fb_receiver_wake. TEST_KICK_FLOOR_DUMP=<energy> (test only) prints one line per kick whose u limiter adds more
 than that energy and one line per feedback receiver.
 

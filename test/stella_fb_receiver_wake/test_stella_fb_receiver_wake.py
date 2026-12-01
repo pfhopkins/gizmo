@@ -5,7 +5,7 @@ an inactive receiver is put on the highest active bin with its pre-injection sig
 the heated state act over that long step, the u limiter catches the cell and the energy it adds is created (booked as kick_floor).
 With the flags the deposit raises the receiver's signal speed and the wake puts it on its own timestep.
 
-Config_stella_default.sh (feedback before the hydro forces) plus the isolated-feedback test hooks, adiabatic, the
+Config_stella_default.sh without the two flags (on there since 2026-12-01; each arm sets its own) plus the isolated-feedback test hooks, adiabatic, the
 total-energy-exact kick (it books what the limiter adds), TEST_KICK_FLOOR_DUMP and TEST_WAKEUP_DUMP. Uniform 100 K gas of 1 Msun
 cells in a periodic box, one 60 Msun star blowing its wind from birth, stellar radiation off, 250 kyr, steps up to 50 kyr (as
 the cloud runs), so the gas sits on longer bins than the star and receivers are inactive at a deposit. Two boxes:
@@ -97,7 +97,8 @@ def runs():
     import importlib.util
     spec = importlib.util.spec_from_file_location("fbc", join(REPO, "test", "stella_fb_conservation", "test_stella_fb_conservation.py"))
     fbc = importlib.util.module_from_spec(spec); spec.loader.exec_module(fbc)
-    cfg = open(join(REPO, "Config_stella_default.sh")).read()
+    cfg = "".join(l for l in open(join(REPO, "Config_stella_default.sh"))  # the pair is on in the Stella configs: the arms set it
+                  if l.split("%")[0].split("#")[0].strip() not in FLAGS)
     open(join(TEST_DIR, "Config.sh"), "w").write(cfg + "\n# test hooks\n" + "\n".join(EXTRA_FLAGS) + "\n")
     binaries = {}
     cwd = os.getcwd(); os.chdir(REPO)

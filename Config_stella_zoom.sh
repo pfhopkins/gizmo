@@ -128,5 +128,7 @@ PM_PLACEHIGHRESREGION=1+2        % gas (type 0) + high-res DM (type 1) on the hi
 CR_SCALE_WITH_G0                 % zoom: zeta = clamp(G0/1.7 x CosmicRayIonRate, 1e-21, 2e-16); CosmicRayIonRate 3e-19 in the zoom parameter file (then the clamp's 1e-21 wherever G0 < 5.7e-3)
 SGCHEM_COSMIC_RAYS_ZERO_BEFORE_FIRST_STAR  % zoom: zeta = 0 until the first star of the run has formed (or stars are in the IC or snapshot), then the line above
 GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN        % a gas merge keeps the SF cooldown mass-weighted and the spawn block of either cell (STL-429, Uli 2026-11-29)
+WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP             % a cell woken by a merge, a split or a feedback deposit starts on its own timestep (capped at the highest active bin)
+RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED     % a feedback deposit raises the receiver's signal speed to the post-injection value (STL-183, STL-559)
 GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY   % fresh start: an IC Metallicity sets the total Z of the solar element pattern (STL-468, Uli 2026-11-29)
 SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE        % sink builds (BH promotion) maintain the tree through swallow rearranges (STL-467, Uli 2026-11-29)
