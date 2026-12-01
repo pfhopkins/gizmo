@@ -16,7 +16,7 @@ SnapFormat                      3                 % HDF5
 %---- Box & simulation time
 BoxSize                         0.0             % isolated, no periodic box
 TimeBegin                       0.0
-TimeMax                         1.3295          % 1.3 Gyr = 300 Myr settling + 1 Gyr (Smith 2026)
+TimeMax                         0.511           % ~500 Myr: 300 Myr settling + 200 Myr (acceptance window)
 ComovingIntegrationOn           0                 % non-cosmological
 
 %---- Timestep control
