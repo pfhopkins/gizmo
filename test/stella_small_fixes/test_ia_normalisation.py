@@ -1,4 +1,4 @@
-"""D63 (STL-396, STL-530): Type Ia realised 1.6e-3 per Msun formed (nominal IA_N_PER_MSUN 1.656e-3), Gronow+21 M10_03 yields per Z.
+"""D63 (STL-396, STL-530): Type Ia realised 1.6e-3 per Msun formed (nominal IA_N_PER_MSUN 1.664e-3), Gronow+21 M10_03 yields per Z.
 
 Table-only emulation of the code's hazard (resolvedism_fb.cc Type Ia block, stellar_ia_fdead*), as the D8 test of fcdc8e115:
 a coeval Kroupa population (0.08..350 Msun); each WD from its progenitor's death on carries P = NORM / t * M * F_WD / f_dead(t)
