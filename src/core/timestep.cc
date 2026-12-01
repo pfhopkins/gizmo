@@ -1683,6 +1683,11 @@ void process_wake_ups(void)
 
 	    if(bin != binold)
 	    {
+		/* Only the active set is drifted each step, so a particle woken here can still be behind the current
+		   time. Its old step ends now, so it is drifted to now first: moving its clock forward without the
+		   drift would drop that interval's motion and every predicted quantity. The neighbour indexes are told
+		   right after find_timesteps returns (run.cc). */
+		if(P[i].Ti_current < All.Ti_Current) {drift_particle(i, All.Ti_Current);}
 		integertime tstart = P[i].Ti_begstep + P[i].integertime_step(); /* the step this particle is actually on, which a previous demotion may have truncated below its bin length */
 #ifdef TURB_DRIVING
 		const integertime ti_previous_step_start = P[i].Ti_begstep;
@@ -1692,7 +1697,7 @@ void process_wake_ups(void)
 		integertime tend = All.Ti_Current;
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		const integertime old_midpoint = P[i].Ti_begstep + P[i].integertime_step() / 2;
-		const int new_step_starts_now = (P[i].Ti_current == All.Ti_Current) && TimeBinActive[bin] && (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a particle not drifted to now keeps the truncated step below, a bin not active now cannot be kicked, and a step an earlier wake-up truncated without a kick has no midpoint to continue from */
+		const int new_step_starts_now = TimeBinActive[bin] && (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a bin not active now cannot be kicked, and a truncated step (a spawned element's first step, sink_swallow_and_kick.cc) has no midpoint to continue from */
 #endif
 
 		TimeBinCount[binold]--;
@@ -1735,19 +1740,14 @@ void process_wake_ups(void)
 		   below. Only the interval the old step really applied is undone, not the second half it
 		   never reached. (Finite-volume gas runs its first kick by time bin, so it gets the first
 		   half-kick but not this completion of the old step. A particle in the cases excluded above
-		   keeps the truncated step below and no kick.) */
+		   gets no kick.) */
 		if(new_step_starts_now) {do_the_kick(i, old_midpoint, All.Ti_Current, P[i].Ti_current, 1);}
 #endif
 		if(tend < tstart) {set_predicted_quantities_for_extra_physics(i);}
-		/* End the step at the current system time, so the interval the applied kick already covered is
-		   not integrated twice. dt_step stays authoritative, but is no longer a power-of-two bin length
-		   and so deliberately disagrees with TimeBin: a step must be read from integertime_step(), never
-		   derived from the bin. */
-		{
-		    integertime dt_truncated = All.Ti_Current - P[i].Ti_current;
-		    if(dt_truncated > 0) {P[i].Ti_begstep = P[i].Ti_current; P[i].dt_step = dt_truncated;}
-		    else {P[i].Ti_begstep = All.Ti_Current; P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);}
-		}
+		/* The old step ends at the current system time, so the interval the applied kick already covered is
+		   not integrated twice, and the new step starts there. A step is still read from integertime_step(),
+		   never derived from the bin. */
+		P[i].Ti_begstep = All.Ti_Current; P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
         /* a wakeup starts a new step for this particle, so freeze its dilation factor at the
            position it now holds, as a normal timestep assignment would. Where the old step was
@@ -1755,7 +1755,6 @@ void process_wake_ups(void)
            first; the interval of the new step is converted with the factor frozen here. */
         P[i].TimestepDilationFactor = return_timestep_dilation_factor(i, P);
 #endif
-		if(P[i].Ti_current < All.Ti_Current) {P[i].Ti_current=All.Ti_Current;}
 #ifdef TURB_DRIVING
 		turb_accel_refresh_for_new_step(i, ti_previous_step_start);
 #endif
