@@ -337,14 +337,15 @@ def test_gas_column_for_uvb_shielding(tables):
     assert np.median(st) <= 1e-2 and np.percentile(st, 99) <= 5e-2
 
 
-def test_columns_unsoftened(tables):
-    """softening of 1 pc on a 1.7 pc lattice: the columns still follow the unsoftened direct sum, m / (4 pi / 12 r^2)"""
+def test_columns_softened(tables):
+    """softening of 1 pc (kernel radius 2.8 pc) on a 1.7 pc lattice: the columns follow the direct sum with 1/r^2 softened by
+    the gravity kernel inside 2.8 pc (bars of test_pixel_columns_and_fluxes)"""
     soft = {f"Softening{t}": 1.0 for t in ("Gas", "Halo", "Disk", "Bulge", "Stars", "Bndry")}
     cells, _, _ = pixel_run(tables, 1, tag="_soft", overrides=soft)
     gpos, msp = cells[:, -3:], cells[:, 1:4]
     col = cells[:, 4:40].reshape(-1, 3, 12)
     for s in range(3):
-        d = [rel(col[i, s].sum(), direct_columns(gpos[i], gpos, msp[:, s], r_max=SHIELD).sum()) for i in range(len(cells))]
+        d = [rel(col[i, s].sum(), direct_columns(gpos[i], gpos, msp[:, s], r_max=SHIELD, h=2.8).sum()) for i in range(len(cells))]
         assert np.median(d) <= 1e-2 and np.percentile(d, 99) <= 5e-2, (s, np.median(d), np.percentile(d, 99))
 
 

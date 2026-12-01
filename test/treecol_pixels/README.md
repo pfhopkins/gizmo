@@ -8,7 +8,7 @@ computation: `TEST_DUMP_TREECOL_PIXELS_AND_EXIT` (test only) writes the tree rad
 | test | checks |
 |---|---|
 | `test_pixel_columns_and_fluxes` | every cell's 12 pixel columns (dust-weighted, H2, CO; within `TreeColShieldingLength`) and stellar band energy densities against direct sums over all particles: columns median <= 1e-2, p99 <= 5e-2 (tree error); fluxes median <= 2e-3, p99 <= 3e-2; 1 and 2 ranks |
-| `test_columns_unsoftened` | softening of 1 pc on a 1.7 pc lattice: the columns follow the unsoftened direct sum |
+| `test_columns_softened` | softening of 1 pc (kernel radius 2.8 pc) on a 1.7 pc lattice: the columns follow the direct sum with 1/r^2 softened by the gravity kernel inside 2.8 pc (median <= 1e-2, p99 <= 5e-2) |
 | `test_chemistry_inputs` | SGChem field per cell from the tree energy densities (6-13.6 eV pixels floored at 0.324e-2/12): G0, G0_LW, G0_dust (1e-6): band-resolved with `GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS` or `SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS`, else = G0 |
 | `test_radial_shells_attenuate_bands` | `GALSF_RESOLVEDISM_TREECOL_PIXELS_RADIAL_SHELLS`: stored stellar bands attenuated by dust per (pixel, shell) in the walk, against a direct sweep over all particles (tree-error bars; 1, 2 ranks) |
 | `test_radial_shells_without_dust` | without dust the sweep returns the unattenuated pixels (3e-6, float storage) |

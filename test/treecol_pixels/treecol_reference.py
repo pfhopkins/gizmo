@@ -26,13 +26,23 @@ def ring_pixel(d, nside=1):
     return out
 
 
-def direct_columns(target, pos, m, npix=12, r_max=0.0):
-    """per-pixel sum of m / (4 pi / npix r^2) over the sources (excluding the target itself)"""
+def softened_inverse_square(r, h):
+    """1/r^2, inside the softening kernel radius h r x the cubic-spline gravity force kernel (kernel.h kernel_gravity, mode 1)"""
+    if h <= 0:
+        return 1.0 / r ** 2
+    u = r / h
+    wk = np.where(u < 0.5, 32. / 3. + u * u * (32.0 * u - 38.4),
+                  64. / 3. - 48.0 * u + 38.4 * u * u - (32. / 3.) * u ** 3 - (1. / 15.) / np.maximum(u, 1e-300) ** 3)
+    return np.where(u < 1, r * wk / h ** 3, 1.0 / r ** 2)
+
+
+def direct_columns(target, pos, m, npix=12, r_max=0.0, h=0.0):
+    """per-pixel sum of m / (4 pi / npix) x 1/r^2 over the sources (excluding the target itself), 1/r^2 softened inside h"""
     d = pos - target; r2 = (d ** 2).sum(1); ok = r2 > 0
     if r_max > 0:
         ok &= r2 < r_max ** 2
     col = np.zeros(npix)
-    np.add.at(col, ring_pixel(d[ok], int(np.sqrt(npix / 12))), m[ok] / (4 * np.pi / npix * r2[ok]))
+    np.add.at(col, ring_pixel(d[ok], int(np.sqrt(npix / 12))), m[ok] * softened_inverse_square(np.sqrt(r2[ok]), h) / (4 * np.pi / npix))
     return col
 
 
