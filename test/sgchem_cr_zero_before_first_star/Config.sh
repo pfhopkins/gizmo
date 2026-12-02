@@ -127,6 +127,7 @@ SGCHEM_COSMIC_RAYS_ZERO_BEFORE_FIRST_STAR  % zeta = 0 until a star or sink exist
 GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN        % a gas merge keeps the SF cooldown mass-weighted and the spawn block of either cell (STL-429, Uli 2026-11-29)
 WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP             % a cell woken by a merge, a split or a feedback deposit starts on its own timestep (capped at the highest active bin)
 RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED     % a feedback deposit raises the receiver's signal speed to the post-injection value (STL-183, STL-559)
+RESOLVED_ISM_FB_AFTER_CLOSING_KICK        % Stella default (Uli 2026-12-02, STL-618): feedback after the closing kick, hydro pass redone after SN/Ia deposits
 GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY   % fresh start: an IC Metallicity sets the total Z of the solar element pattern (STL-468, Uli 2026-11-29)
 GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT   % radiation pressure and photon caps on disjoint bands: LW not counted again inside UV, NUV 3.4-6 eV (STL-401; no ionising momentum)
 ## -- gku_stella_dev names of always-on Stella behaviour --

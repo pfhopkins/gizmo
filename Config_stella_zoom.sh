@@ -1,6 +1,6 @@
 # Stella cosmological zoom of a small dwarf galaxy (stella_zoom.params): ComovingIntegrationOn 1, periodic box
 # with the PM grid and a nested PM grid around the zoom region; high-z chemistry (network 17, Pop III), no
-# radiation pressure, feedback before the hydro forces (no RESOLVED_ISM_FB_AFTER_CLOSING_KICK).
+# radiation pressure.
 # Complete: every switch of the model is an active line, in the order and groups of gku_stella_dev's
 # scripts/stella/Config_stella_*.sh; flag names are stella_dev's (no STELLA_DEFAULTS: its switches are written out).
 # (gku: X) names gku_stella_dev's line for the same physics; trailing comments use % (stella_dev tools strip only %).
@@ -25,7 +25,7 @@ GALSF_SFR_CRITERION=(64)                % Stella star-formation criterion, Jeans
 GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN % a gas merge keeps the SF cooldown (gku: always with the criterion)
 GALSF_RESOLVEDISM_POPIII_STARS          % Pop III channel in gas below PopIII_Zcrit_solar
 ## feedback
-GALSF_RESOLVEDISM_FB                    % single-star feedback, deposited before the hydro forces (gku: GALSF_FB_MECHANICAL, _MASS_KERNEL_WEIGHTS, _BEFORE_HYDRO_FORCES)
+GALSF_RESOLVEDISM_FB                    % single-star feedback (gku: GALSF_FB_MECHANICAL, _MASS_KERNEL_WEIGHTS)
 GALSF_RESOLVEDISM_INSTANT_SN            % SNe before TimeInstantSN (0 in the params: inert; gku: not set)
 GALSF_RESOLVEDISM_WINDS                 % stellar winds during the stars' lives
 GALSF_RESOLVEDISM_WINDS_CONTINUOUS      % the wind a star owes goes out every star step
@@ -36,6 +36,7 @@ GALSF_RESOLVEDISM_PHOTOION              % photoionisation, every ionising star e
 GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP   % every ionising star solves every step, overlaps in star ID order (gku name; required, no off path)
 WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP    % receiver wake after feedback deposits (STL-183/STL-559): woken cells start on their own timestep
 RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED % receiver wake after feedback deposits (STL-183/STL-559): a deposit raises the receiver's signal speed
+RESOLVED_ISM_FB_AFTER_CLOSING_KICK      % feedback after the closing kick, hydro pass redone after SN/Ia deposits (Stella default, Uli 2026-12-02, STL-618; gku: deposit after the closing kick, no GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES)
 ## radiation (TreeCol)
 RT_USE_TREECOL_FOR_NH=12                % TreeCol columns in 12 HEALPix pixels from the gravity walk (gku: GALSF_RESOLVEDISM_TREECOL_PIXELS=12)
 NEED_HEALPIX                            % HEALPix pixel functions (stella_dev only)

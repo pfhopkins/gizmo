@@ -154,7 +154,7 @@ Checks (reports/sn_boundary_and_approach_dt.md; Stella builds before D71, when t
 
 Feedback is deposited after the closing kick, and the hydro pass is redone on feedback steps (gizmo2017 order). The redone
 pass no longer repeats the turbulent metal exchange, which is applied in the pass itself rather than by the kicks. Not
-combinable with MFV. Set in no Stella config (Config_stella_zoom.sh dropped it in 1694d0c79, STL-296). Adiabatic SN at 1 Msun: energy excess +0.96% (max) with mid-step
+combinable with MFV. The Stella default since 2026-12-02 (Uli): set in every Stella configuration (the matrix, Config_stella_default.sh); RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB stays off. STL-618: in the first-wind box the energy the deposit order creates falls from 2265x to 1.3e-5x of the wind energy with the flag. gku_stella_dev deposits after the closing kick when GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES is off (its zoom). Adiabatic SN at 1 Msun: energy excess +0.96% (max) with mid-step
 deposit, +0.40% at the boundary.
 
 ## RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB: hydro recompute after every boundary deposit
@@ -301,7 +301,7 @@ Stella builds (GALSF_RESOLVEDISM_SAMPLE_IMF without the hybrid model) stop with 
 Config_stella_{cloud,tallbox,wlm,zoom}.sh: the Stella model (acceptance set 2) with parameter files stella_{cloud,tallbox,wlm,zoom}.params;
 Config_stella_<system>_nowinds_norp.sh: the same without stellar winds and radiation pressure, Type Ia on. Lines in gku's order and
 groups with stella_dev's names. The zoom keeps network 17, Pop III and no radiation pressure. Config_stella_wlm.sh has the active
-lines of Config_stella_default.sh.
+lines of Config_stella_default.sh. Every Stella configuration sets RESOLVED_ISM_FB_AFTER_CLOSING_KICK.
 
 ## Feedback audit 2026-11-17: changes that affect runs
 
