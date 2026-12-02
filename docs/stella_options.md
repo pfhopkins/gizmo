@@ -286,6 +286,13 @@ with GALSF_RESOLVEDISM_ names have no stella_dev switch:
 Stars use a fixed gravitational softening (adaptive softening for gas only), set per run from the gas mass resolution:
 eps_star = 1 pc x (m_gas/Msun)^(1/3) x (n_SF / 1e3 cm^-3)^(-1/3), with n_SF = the hard star-formation threshold (1e6 cm^-3), i.e. eps_star = 0.1 pc x (m_gas/Msun)^(1/3) (0.1 pc at 1 Msun, 0.047 pc at 0.1 Msun). This is 3x the Hopkins et al. (2018) / RIGEL scaling: it keeps stars clearly above the smallest gas cells, so birth clusters do not shrink below the softening and set the global timestep. Comoving runs set it as a physical cap (SofteningStarsMaxPhys) with a comoving value large enough that the cap binds before the first stars form. The gas smoothing length is not capped (tiny gas softening floor).
 
+## Configuration matrix (same file names as gku_stella_dev)
+
+Config_stella_{cloud,tallbox,wlm,zoom}.sh: the Stella model (acceptance set 2) with parameter files stella_{cloud,tallbox,wlm,zoom}.params;
+Config_stella_<system>_nowinds_norp.sh: the same without stellar winds and radiation pressure, Type Ia on. Lines in gku's order and
+groups with stella_dev's names. The zoom keeps network 17, Pop III and no radiation pressure. Config_stella_wlm.sh has the active
+lines of Config_stella_default.sh.
+
 ## Feedback audit 2026-11-17: changes that affect runs
 
 - **Feedback tests.** test/stella_fb_conservation, stella_fb_wakeup and stella_fb_boundary_wind build with

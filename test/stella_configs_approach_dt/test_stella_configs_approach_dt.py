@@ -1,4 +1,4 @@
-"""Static check: no shipped Stella production config (cloud, default, tallbox, zoom) has an effective SINK_*, STARFORGE_*,
+"""Static check: no shipped Stella production config (Config_stella_*.sh) has an effective SINK_*, STARFORGE_*,
 STARS_APPROACH_* or SINGLE_STAR_* macro (Uli 2026-12-02: nothing sink-related in Stella; D71) except the upstream alias
 SINGLE_STAR_SINK_FORMATION = GALSF_SFR_CRITERION = 64 (kept, STL-599 decision b), the SF criterion is
 GALSF_RESOLVEDISM_SF_CRITERION = 64, any other criterion bit stops the build, and the files that read them still compile. Needs the build modules (mpicxx, gsl, hdf5, fftw) like any build."""
@@ -11,7 +11,7 @@ import tempfile
 import pytest
 
 REPO = os.getcwd()
-CONFIGS = ["Config_stella_cloud.sh", "Config_stella_default.sh", "Config_stella_tallbox.sh", "Config_stella_zoom.sh"]
+CONFIGS = sorted(f for f in os.listdir(REPO) if f.startswith("Config_stella_") and f.endswith(".sh"))  # the matrix and Config_stella_default.sh
 SOURCES = ["core/timestep.cc", "gravity/forcetree.cc", "gravity/gravtree.cc"]
 
 
