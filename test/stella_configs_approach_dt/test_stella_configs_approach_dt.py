@@ -1,6 +1,7 @@
-"""Static check: no shipped Stella production config (cloud, default, tallbox, zoom) defines STARS_APPROACH_TIMESTEP (dropped
-from Stella, Uli 2026-12-02, D71) or any sink/STARFORGE-family macro it does not set itself (Uli 2026-12-02), and the files
-that read them still compile. Needs the build modules (mpicxx, gsl, hdf5, fftw) like any build."""
+"""Static check: no shipped Stella production config (cloud, default, tallbox, zoom) has an effective SINK_*, STARFORGE_*,
+STARS_APPROACH_*, SINGLE_STAR_* or BH_* macro (Uli 2026-12-02: nothing sink-related in Stella; D71), the SF criterion is
+GALSF_RESOLVEDISM_SF_CRITERION = 64 (STL-599), any other criterion bit stops the build, and the files that read them still
+compile. Needs the build modules (mpicxx, gsl, hdf5, fftw) like any build."""
 import os
 import re
 import shutil
@@ -37,36 +38,46 @@ def dry_compile(d, src):
 
 
 SINK_FAMILY = re.compile(r"^#define ((?:SINK_|STARFORGE_|STARS_APPROACH_|SINGLE_STAR_|BH_)\w*)\b", re.M)  # feature prefixes (TAG_SINK_*, CPU_SINKS are not features)
-ALIAS = {"SINGLE_STAR_SINK_FORMATION"}  # upstream alias of the Config's GALSF_SFR_CRITERION (precompiler_logic.h): the SF criterion itself
+PROBE = '#include "declarations/allvars.h"\n#if !defined(GALSF_RESOLVEDISM_SF_CRITERION) || ((GALSF_RESOLVEDISM_SF_CRITERION) != 64)\n#error "GALSF_RESOLVEDISM_SF_CRITERION != 64"\n#endif\n'
 
 
-def config_names(cfg):
-    out = set()
-    for line in open(os.path.join(REPO, cfg)):
-        s = line.split("%")[0].split("#")[0].strip()
-        if s:
-            out.add(s.split("=")[0].strip())
-    return out
+def header_unit(d, mode):
+    """the timestep.cc compile line on a header-only unit (allvars.h; no .cc-local defines); mode -E -dM or -fsyntax-only"""
+    with open(os.path.join(d, "probe_allvars.cc"), "w") as fh:
+        fh.write(PROBE)
+    cmd = dry_compile(d, "core/timestep.cc").replace(" -c ", " " + mode + " ").split(" -o ")[0]
+    assert "core/timestep.cc" in cmd, cmd
+    return subprocess.run(cmd.replace("core/timestep.cc", "probe_allvars.cc"), shell=True, cwd=d, capture_output=True, text=True)
 
 
 @pytest.mark.parametrize("cfg", CONFIGS)
-def test_stella_config_has_no_approach_timestep_or_implicit_sink_macros(cfg):
+def test_stella_config_has_no_sink_family_macro(cfg):
     d = prepare(cfg, "")
     try:
         r = subprocess.run(["make", "GIZMO_config.h"], cwd=d, capture_output=True, text=True)
         assert r.returncode == 0, r.stderr[-1500:]
-        with open(os.path.join(d, "probe_allvars.cc"), "w") as fh:  # header-only unit: no .cc-local defines
-            fh.write('#include "declarations/allvars.h"\n')
-        cmd = dry_compile(d, "core/timestep.cc").replace(" -c ", " -E -dM ").split(" -o ")[0]
-        assert "core/timestep.cc" in cmd, cmd
-        defs = subprocess.run(cmd.replace("core/timestep.cc", "probe_allvars.cc"), shell=True, cwd=d, capture_output=True, text=True, check=True).stdout
-        assert not re.search(r"^#define STARS_APPROACH_TIMESTEP\b", defs, re.M), cfg + ": STARS_APPROACH_TIMESTEP defined"
-        implicit = sorted(set(SINK_FAMILY.findall(defs)) - config_names(cfg) - ALIAS)
-        assert not implicit, cfg + ": implicitly derived sink/STARFORGE macros " + ", ".join(implicit)
-        for src in SOURCES:
+        r = header_unit(d, "-E -dM")
+        assert r.returncode == 0, r.stderr[-1500:]
+        effective = sorted(set(SINK_FAMILY.findall(r.stdout)))
+        assert not effective, cfg + ": effective sink/STARFORGE-family macros " + ", ".join(effective)
+        for src in SOURCES + ["galaxy_sf/sfr_eff.cc"]:
             cmd = dry_compile(d, src).replace(" -c ", " -fsyntax-only ").split(" -o ")[0]
             r = subprocess.run(cmd, shell=True, cwd=d, capture_output=True, text=True)
             assert r.returncode == 0, f"{cfg} {src}:\n" + r.stderr[-1500:]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_stella_sf_criterion_other_bits_stop_the_build():
+    d = prepare("Config_stella_cloud.sh", "")
+    try:
+        c = open(os.path.join(d, "Config.sh")).read()
+        assert "GALSF_SFR_CRITERION=(64)" in c
+        open(os.path.join(d, "Config.sh"), "w").write(c.replace("GALSF_SFR_CRITERION=(64)", "GALSF_SFR_CRITERION=(64+2)"))
+        r = subprocess.run(["make", "GIZMO_config.h"], cwd=d, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-1500:]
+        r = header_unit(d, "-fsyntax-only")
+        assert r.returncode != 0 and "only bit 64" in r.stderr, r.stderr[-1500:]
     finally:
         shutil.rmtree(d, ignore_errors=True)
 

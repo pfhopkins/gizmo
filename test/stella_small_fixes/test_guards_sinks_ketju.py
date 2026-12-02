@@ -3,7 +3,7 @@
 A unit including allvars.h (or galaxy_sf/ketju_coupling.cc), compiled -fsyntax-only with the build's own flags on a scratch
 copy of the tree (STELLA_SMALL_GUARD_TREE: the tree to check, default this one); base Config_stella_default.sh.
 - STL-467: GALSF_RESOLVEDISM_BH_PROMOTION (sinks that swallow) defines MAINTAIN_TREE_IN_REARRANGE in the Stella config, which
-  sets SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE; without that flag it stays undefined, and an upstream sink build
+  sets SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE (added by the test; not in the Stella configs since STL-599); without that flag it stays undefined, and an upstream sink build
   (test/merge_split_conservation_nometals_sinkfb/Config.sh) leaves it undefined (upstream behaviour unchanged). Before
   (origin/stella_dev): undefined with BH promotion, the rule sat inside SINGLE_STAR_SINK_DYNAMICS.
 - STL-471: KETJU_REGULARIZATION + KETJU_PN_REMNANT_TAG without a merge flag, and with BH promotion and KETJU_MERGE_STARS only,
@@ -36,7 +36,7 @@ UNIT_UNDEF = """#include "declarations/allvars.h"
 int main() {return 0;}
 """
 CASES = {  # name: (added flags, unit, needs KETJU[, base config, dropped flags])
-    "stl467_bh_promotion_maintains_tree": (("GALSF_RESOLVEDISM_BH_PROMOTION",), UNIT, False),
+    "stl467_bh_promotion_maintains_tree": (("GALSF_RESOLVEDISM_BH_PROMOTION", "SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE"), UNIT, False),
     "stl467_without_flag_unchanged": (("GALSF_RESOLVEDISM_BH_PROMOTION",), UNIT_UNDEF, False, "Config_stella_default.sh", ("SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE",)),
     "stl467_upstream_sinks_unchanged": ((), UNIT_UNDEF, False, "test/merge_split_conservation_nometals_sinkfb/Config.sh", ()),
     "stl471_pn_tag_without_merge_flag": (("KETJU_REGULARIZATION", "KETJU_PN_REMNANT_TAG"), '#include "declarations/allvars.h"\nint main() {return 0;}\n', True),

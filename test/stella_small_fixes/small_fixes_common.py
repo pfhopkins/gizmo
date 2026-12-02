@@ -24,7 +24,7 @@ def run(name, exe, params, nranks=2, restart_flag=0, base=None, expect_ok=True):
     return audit_round1_common.run(name, exe, params, nranks=nranks, restart_flag=restart_flag, base=base or ROUND1_BASE, expect_ok=expect_ok)
 
 CONFIG_FLAGS = ("GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN", "GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY",
-                "SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE")  # on in the Stella configs (Uli 2026-11-29); the "off" arms drop them
+                "SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE")  # on in the Stella configs (Uli 2026-11-29; the last one removed 2026-12-02, STL-599); the "off" arms drop them
 SMALL_FLAGS = ("OUTPUT_MERGE_SF_COOLDOWN_COUNTS",)  # added to the "on" arms
 
 
