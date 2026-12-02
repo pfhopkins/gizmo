@@ -2167,7 +2167,7 @@ void read_parameter_file(char *fname)
         id[nt++] = REAL;
 
 
-#ifdef SUBFIND
+#if defined(SUBFIND) || defined(SUBFIND_HBT)
       strcpy(tag[nt], "DesLinkNgb");
       strcpy(alternate_tag[nt], "Subfind_FOFLink_NeighborNumber");
       addr[nt] = &All.DesLinkNgb;

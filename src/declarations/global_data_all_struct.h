@@ -95,8 +95,8 @@ struct global_data_all_processes
 
   /* some gas/fluid arbitrary-mesh parameters */
   double DesNumNgb;		/*!< Desired number of gas cell neighbours */
-#ifdef SUBFIND
-  int DesLinkNgb;       /*! < Number of neighbors used for linking and density estimation in SUBFIND */
+#if defined(SUBFIND) || defined(SUBFIND_HBT)
+  int DesLinkNgb;       /*! < Number of neighbors used for linking and density estimation in SUBFIND; smallest subhalo (members) of SUBFIND_HBT */
 #endif
 
   double MaxNumNgbDeviation;	/*!< Maximum allowed deviation neighbour number */
