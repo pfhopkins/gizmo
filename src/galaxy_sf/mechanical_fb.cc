@@ -195,7 +195,7 @@ void verify_and_assign_local_mechfb_integrals(void)
             for(k=1;k<NUM_METAL_SPECIES;k++)
             {
                 double x_neg=P[j].Metallicity[k]; if(x_neg >= 0) {continue;}
-                int is_metal_element = (k >= 2 && k <= NUM_LIVE_SPECIES_FOR_COOLTABLES);
+                int is_metal_element = (k >= 2 && k <= NUM_LIVE_ELEMENT_SPECIES);
 #ifdef GALSF_SINGLE_STARS_27_ELEMENT_YIELDS
                 if(k >= METALS_EXTRA_PASSIVE_SPECIES_OFFSET && k < METALS_EXTRA_PASSIVE_SPECIES_OFFSET+STELLAR_EXTRA_NELEM) {is_metal_element = 1;} /* the table elements outside the cooling slots */
 #endif

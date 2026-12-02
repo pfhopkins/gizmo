@@ -196,7 +196,7 @@ void init(void)
     All.SolarAbundances[0]=0.02;        // all metals (by mass); present photospheric abundances from Asplund et al. 2009 (Z=0.0134, proto-solar=0.0142) in notes;
 #endif
     //   also Anders+Grevesse 1989 (older, but hugely-cited compilation; their Z=0.0201, proto-solar=0.0213)
-#ifdef COOL_METAL_LINES_BY_SPECIES
+#if (NUM_LIVE_ELEMENT_SPECIES >= 10)
     All.SolarAbundances[1]=0.28;    // He  (10.93 in units where log[H]=12, so photospheric mass fraction -> Y=0.2485 [Hydrogen X=0.7381]; Anders+Grevesse Y=0.2485, X=0.7314), with proto-solar Y=0.27
     All.SolarAbundances[2]=3.26e-3; // C   (8.43 -> 2.38e-3, AG=3.18e-3); proto-solar from Asplund=8.47 -> 2.53e-3
     All.SolarAbundances[3]=1.32e-3; // N   (7.83 -> 0.70e-3, AG=1.15e-3); PS=7.87->7.41e-4
@@ -214,7 +214,7 @@ void init(void)
 #endif
 #endif
 #if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
-    stellar_solar_abundances_fire_slots(All.SolarAbundances, NUM_LIVE_SPECIES_FOR_COOLTABLES); /* the stellar tables' solar composition (Z = 0.014) */
+    stellar_solar_abundances_fire_slots(All.SolarAbundances, NUM_LIVE_ELEMENT_SPECIES); /* the stellar tables' solar composition (Z = 0.014) */
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
     Initialize_ISMDustChem_Global_Variables();
@@ -492,10 +492,10 @@ void init(void)
             }
             /* initialize abundance ratios. for now, assume solar. only set the base cooling/tracer species,
                not dustchem or nuclear passive scalars which are initialized from ICs or their own modules. */
-            {int n_base = 1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS;
+            {int n_base = 1+NUM_LIVE_ELEMENT_SPECIES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS;
             for(j=0;j<n_base;j++) {P[i].Metallicity[j]=All.SolarAbundances[j]*(P[i].Metallicity[0]/All.SolarAbundances[0]);}
             /* need to allow for a primordial He abundance */
-            if(NUM_LIVE_SPECIES_FOR_COOLTABLES>=10) P[i].Metallicity[1]=(1.-HYDROGEN_MASSFRAC)+(All.SolarAbundances[1]-(1.-HYDROGEN_MASSFRAC))*P[i].Metallicity[0]/All.SolarAbundances[0];
+            if(NUM_LIVE_ELEMENT_SPECIES>=10) P[i].Metallicity[1]=(1.-HYDROGEN_MASSFRAC)+(All.SolarAbundances[1]-(1.-HYDROGEN_MASSFRAC))*P[i].Metallicity[0]/All.SolarAbundances[0];
             }
 #ifdef GALSF_SINGLE_STARS_27_ELEMENT_YIELDS
             for(j=0;j<STELLAR_EXTRA_NELEM;j++) {P[i].Metallicity[METALS_EXTRA_PASSIVE_SPECIES_OFFSET+j]=stellar_solar_massfrac[stellar_extra_slot_elem[j]]*(P[i].Metallicity[0]/All.SolarAbundances[0]);} /* the other 16 elements, solar */

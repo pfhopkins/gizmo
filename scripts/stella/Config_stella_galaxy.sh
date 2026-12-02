@@ -42,7 +42,6 @@ GALSF_RESOLVEDISM_G0_VARIABLE           # [SG] per-pixel FUV field from the stel
 ## chemistry, cooling and metals
 COOLING                                 # [SD] radiative cooling
 COOLING_OPERATOR_SPLIT                  # [SD] cooling operator-split from the hydro
-COOL_METAL_LINES_BY_SPECIES             # [SD] metal-line cooling by species
 SGCHEM                                  # SGChem non-equilibrium chemistry
 CHEMISTRYNETWORK=5                      # network 5: H, H2, CO
 #SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS   # off: on only in the zoom (with radiation pressure the bands reach the chemistry anyway; set 1 keeps stella_dev's set-1 chemistry)

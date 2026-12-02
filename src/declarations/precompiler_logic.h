@@ -21,9 +21,6 @@
 #ifndef COOLING_OPERATOR_SPLIT
 #define COOLING_OPERATOR_SPLIT
 #endif
-#ifndef COOL_METAL_LINES_BY_SPECIES
-#define COOL_METAL_LINES_BY_SPECIES
-#endif
 #ifndef GALSF
 #define GALSF
 #endif
@@ -2200,8 +2197,16 @@
 #define NUM_STARFORGE_FEEDBACK_TRACERS 0
 #endif
 
+/* element slots Metallicity[1..10] = He C N O Ne Mg Si S Ca Fe (slot 0 = total Z, H implicit as 1 - Z - Y): the species of the
+   FIRE metal-line cooling tables, and the layout the SGChem network and the single-star yields read (SGCHEM sets it without the
+   tables). NUM_LIVE_SPECIES_FOR_COOLTABLES counts the species the cooling tables are read for (only with COOL_METAL_LINES_BY_SPECIES). */
+#if defined(COOL_METAL_LINES_BY_SPECIES) || defined(SGCHEM)
+#define NUM_LIVE_ELEMENT_SPECIES 10
+#else
+#define NUM_LIVE_ELEMENT_SPECIES 0
+#endif
 #ifdef COOL_METAL_LINES_BY_SPECIES
-#define NUM_LIVE_SPECIES_FOR_COOLTABLES 10
+#define NUM_LIVE_SPECIES_FOR_COOLTABLES NUM_LIVE_ELEMENT_SPECIES
 #else
 #define NUM_LIVE_SPECIES_FOR_COOLTABLES 0
 #endif
@@ -2233,8 +2238,8 @@
 #endif
 #endif
 #ifdef GALSF_ISMDUSTCHEM_FIVE_ELEMENT_MODEL
-#if defined(GALSF_ISMDUSTCHEM_HU_MODEL) || (GALSF_ISMDUSTCHEM_MODEL & 12) || defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO) || (NUM_LIVE_SPECIES_FOR_COOLTABLES < 10)
-#error "GALSF_ISMDUSTCHEM_FIVE_ELEMENT_MODEL needs COOL_METAL_LINES_BY_SPECIES and GALSF_ISMDUSTCHEM_MODEL=(1) or (1+2), without GALSF_ISMDUSTCHEM_HU_MODEL or GALSF_ISMDUSTCHEM_GRAINSIZEEVO"
+#if defined(GALSF_ISMDUSTCHEM_HU_MODEL) || (GALSF_ISMDUSTCHEM_MODEL & 12) || defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO) || (NUM_LIVE_ELEMENT_SPECIES < 10)
+#error "GALSF_ISMDUSTCHEM_FIVE_ELEMENT_MODEL needs the element slots (COOL_METAL_LINES_BY_SPECIES or SGCHEM) and GALSF_ISMDUSTCHEM_MODEL=(1) or (1+2), without GALSF_ISMDUSTCHEM_HU_MODEL or GALSF_ISMDUSTCHEM_GRAINSIZEEVO"
 #endif
 #ifndef GALSF_ISMDUSTCHEM_SILICATE_COMPOSITION
 #define GALSF_ISMDUSTCHEM_SILICATE_COMPOSITION (16) /* FeMgSiO4 */
@@ -2246,7 +2251,7 @@
 #ifndef GALSF_ISMDUSTCHEM_SILICATE_COMPOSITION
 #define GALSF_ISMDUSTCHEM_SILICATE_COMPOSITION (1) /* default: olivine-pyroxene mix; the module reads this as a plain integer, so it must always be defined when GALSF_ISMDUSTCHEM_MODEL is active */
 #endif
-#define NUM_ISMDUSTCHEM_ELEMENTS (1+NUM_LIVE_SPECIES_FOR_COOLTABLES) // number of metal species evolved for dust
+#define NUM_ISMDUSTCHEM_ELEMENTS (1+NUM_LIVE_ELEMENT_SPECIES) // number of metal species evolved for dust
 #define NUM_ISMDUSTCHEM_SOURCES (4) // Sources of dust creation/growth 0=gas-dust accretion, 1=SNe Ia, 2=SNe II, 3=AGB outflows
 #define NUM_ISMDUSTCHEM_SPECIES (2*(GALSF_ISMDUSTCHEM_MODEL & 1) + (GALSF_ISMDUSTCHEM_MODEL & 2)/2 + (GALSF_ISMDUSTCHEM_MODEL & 4)/4 + (GALSF_ISMDUSTCHEM_MODEL & 8)/8) /* number of dust species tracked, depends on the model */
 #define NUM_ISMDUSTCHEM_SPECIES_IDS (5) /* number of possible species IDs (0=silicate,1=carbon,2=free iron,3=O reservoir,4=iron inclusions); the sparse SpeciesFieldIndexTable is indexed by these fixed IDs, not the packed tracked-species count */
@@ -2330,8 +2335,8 @@
 #endif
 #endif
 #ifdef GALSF_SINGLE_STARS_27_ELEMENT_YIELDS /* the 16 table elements outside the FIRE slots go into the first 16 extra passive slots */
-#if !defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) || !defined(COOL_METAL_LINES_BY_SPECIES)
-#error "GALSF_SINGLE_STARS_27_ELEMENT_YIELDS needs GALSF_SINGLE_STARS_EVOLUTION_TABLES and COOL_METAL_LINES_BY_SPECIES"
+#if !defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) || (NUM_LIVE_ELEMENT_SPECIES < 10)
+#error "GALSF_SINGLE_STARS_27_ELEMENT_YIELDS needs GALSF_SINGLE_STARS_EVOLUTION_TABLES and the element slots (COOL_METAL_LINES_BY_SPECIES or SGCHEM)"
 #endif
 #ifndef METALS_EXTRA_PASSIVE_SPECIES
 #define METALS_EXTRA_PASSIVE_SPECIES 16
@@ -2345,7 +2350,7 @@
 #if (METALS_EXTRA_PASSIVE_SPECIES > 0) && !defined(METALS)
 #error "METALS_EXTRA_PASSIVE_SPECIES requires METALS"
 #endif
-#define NUM_METAL_SPECIES (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS+NUM_ISMDUSTCHEM_PASSIVE_SCALARS+NUM_NUCLEAR_PASSIVE_SCALARS+METALS_EXTRA_PASSIVE_SPECIES)
+#define NUM_METAL_SPECIES (1+NUM_LIVE_ELEMENT_SPECIES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS+NUM_ISMDUSTCHEM_PASSIVE_SCALARS+NUM_NUCLEAR_PASSIVE_SCALARS+METALS_EXTRA_PASSIVE_SPECIES)
 #define METALS_EXTRA_PASSIVE_SPECIES_OFFSET (NUM_METAL_SPECIES-METALS_EXTRA_PASSIVE_SPECIES) /* first appended slot */
 #define NUM_METAL_SPECIES_BASE (NUM_METAL_SPECIES-METALS_EXTRA_PASSIVE_SPECIES) /* species count without the appended slots, for the checks on the cooling-species layout */
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
@@ -2353,11 +2358,11 @@
 #endif
 
 /* offset of ISM dustchem species within Metallicity array */
-#define AGE_TRACER_OFFSET (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES) /* first enrichment-age-tracer slot in Metallicity[]; other tracers and scalars follow */
+#define AGE_TRACER_OFFSET (1+NUM_LIVE_ELEMENT_SPECIES+NUM_RPROCESS_SPECIES) /* first enrichment-age-tracer slot in Metallicity[]; other tracers and scalars follow */
 #ifdef STARFORGE_FEEDBACK_TRACERS
-#define STARFORGE_FEEDBACK_TRACER_OFFSET (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS) /* first feedback-tracer slot in Metallicity[]; dust-chemistry and nuclear scalars follow the tracers */
+#define STARFORGE_FEEDBACK_TRACER_OFFSET (1+NUM_LIVE_ELEMENT_SPECIES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS) /* first feedback-tracer slot in Metallicity[]; dust-chemistry and nuclear scalars follow the tracers */
 #endif
-#define ISMDUSTCHEM_SPECIES_OFFSET_IN_METALLICITY (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS)
+#define ISMDUSTCHEM_SPECIES_OFFSET_IN_METALLICITY (1+NUM_LIVE_ELEMENT_SPECIES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS)
 
 /* Sub-block offsets within Metallicity[] / yields[] / Z_injected[] for the dustchem layout.
    Dustchem block begins at ISMDUSTCHEM_SPECIES_OFFSET_IN_METALLICITY and contains, in order:
@@ -2473,9 +2478,6 @@
 #endif
 #if defined(COSMIC_RAY_FLUID) && (defined(CR_SCALE_WITH_G0) || defined(CR_BACKGROUND_IONRATE_ATTENUATED))
 #error "CR_SCALE_WITH_G0 and CR_BACKGROUND_IONRATE_ATTENUATED set the SGChem cosmic-ray rate without the CR fluid; with COSMIC_RAY_FLUID it comes from the fluid"
-#endif
-#if !defined(COOL_METAL_LINES_BY_SPECIES)
-#error "SGCHEM reads the element slots: set COOL_METAL_LINES_BY_SPECIES"
 #endif
 #if defined(CR_SCALE_WITH_G0) && !defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) && !defined(ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR)
 #error "CR_SCALE_WITH_G0 scales the SGChem cosmic-ray rate with the stars' field (GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) or the recent SFR (ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR)"

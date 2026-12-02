@@ -27,7 +27,7 @@
 /* sum of the C..Fe slots 2-10 does not exceed total Z (slot 0) */
 static inline int single_star_check_slots_below_z(const MyFloat *Z)
 {
-    if(NUM_LIVE_SPECIES_FOR_COOLTABLES < 10) {return 1;}
+    if(NUM_LIVE_ELEMENT_SPECIES < 10) {return 1;}
     double sub = 0; for(int k = 2; k <= 10; k++) {sub += Z[k];}
     return sub <= Z[0];
 }

@@ -89,7 +89,7 @@ void particle2in_addFB_fromstars(struct addFB_evaluate_data_in_ *in, int i, int 
 #endif
 #ifdef METALS
     int k; for(k=0;k<NUM_METAL_SPECIES;k++) {in->yields[k]=0.178*All.SolarAbundances[k]/All.SolarAbundances[0];} // assume a universal solar-type yield with ~2.63 Msun of metals
-    if(NUM_LIVE_SPECIES_FOR_COOLTABLES>=10) {in->yields[1] = 0.4;} // (catch for Helium, which the above scaling would give bad values for)
+    if(NUM_LIVE_ELEMENT_SPECIES>=10) {in->yields[1] = 0.4;} // (catch for Helium, which the above scaling would give bad values for)
 #endif
 #endif
 }
@@ -345,7 +345,7 @@ void particle2in_addFB_Rprocess(struct addFB_evaluate_data_in_ *in, int i)
         if(k==1) {tcrit=0.003; pcrit=0.3333333333;}  // model 1: tmin > 3e6 yr, rate = 1e-5
         if(k==2) {tcrit=0.03;  pcrit=0.03333333333;} // model 2: tmin > 3e7 yr, rate = 1e-6
         if(k==3) {tcrit=0.003; pcrit=0.03333333333;} // model 3: tmin > 3e6 yr, rate = 1e-6
-        if((star_age>=tcrit)&&(p<=pcrit)) {in->yields[1+NUM_LIVE_SPECIES_FOR_COOLTABLES+k]=1;} // units irrelevant//
+        if((star_age>=tcrit)&&(p<=pcrit)) {in->yields[1+NUM_LIVE_ELEMENT_SPECIES+k]=1;} // units irrelevant//
     }
     in->Msne = 0.01 * (double)P[i].RProcessEvent_ThisTimeStep / ((double)(UNIT_MASS_IN_SOLAR)); // mass ejected ~0.01*M_sun; only here for bookkeeping //
 #endif
@@ -510,7 +510,7 @@ void get_SNe_yields(double *yields, int i, double t_gyr, int SNeIaFlag, double *
         }}
     if(NUM_METAL_SPECIES_BASE==3 || NUM_METAL_SPECIES_BASE==4) {if(SNeIaFlag) {yields[0]=1; yields[1]=0.00614; yields[2]=0.531; /* All Z, Mg, Fe in total mass (SnIa) */} else {yields[0]=2.0; yields[1]=0.12; yields[2]=0.0741; /* SnII (per-SNe IMF-weighted averages) */}}
     if(NUM_METAL_SPECIES_BASE==1) {if(SNeIaFlag) {yields[0]=1;} else {yields[0]=0.19;}} /* toy model to use if only evolving one species */
-    int k; for(k=0;k<=NUM_LIVE_SPECIES_FOR_COOLTABLES;k++) {yields[k]=yields[k]*(1.-P[i].Metallicity[0]) + (P[i].Metallicity[k]-All.SolarAbundances[k]);} /* add a check to allow for larger abundances in the progenitor stars (usually irrelevant) */
+    int k; for(k=0;k<=NUM_LIVE_ELEMENT_SPECIES;k++) {yields[k]=yields[k]*(1.-P[i].Metallicity[0]) + (P[i].Metallicity[k]-All.SolarAbundances[k]);} /* add a check to allow for larger abundances in the progenitor stars (usually irrelevant) */
     if(SNeIaFlag) {if(NUM_METAL_SPECIES_BASE>=10) {yields[1]=0.0;}} // no He yield for Ia SNe //
 #endif // fire-2 vs fire-2.x yields clause
 #ifdef STARFORGE_FEEDBACK_TRACERS
@@ -600,12 +600,12 @@ void get_wind_yields(double *yields, int i)
         double y_H_to_C = (1.-(yields[0]+yields[1])) * y, y_He_to_C = f_He_0 * y; // simply multiple initial He by this factor to get final production
         yields[1] -= y_He_to_C; yields[2] += y_H_to_C + y_He_to_C; // transfer this mass fraction from H+He to C; gives stable results if 0 < f_He_0_to_C < 1
         // model S-process production: currently no S-process tracers -explicitly- followed, so we skip this step
-        yields[0]=0.0; for(k=2;k<=NUM_LIVE_SPECIES_FOR_COOLTABLES;k++) {yields[0]+=yields[k];} // finally, add up metals [not He!] to get actual metal yield
+        yields[0]=0.0; for(k=2;k<=NUM_LIVE_ELEMENT_SPECIES;k++) {yields[0]+=yields[k];} // finally, add up metals [not He!] to get actual metal yield
 #else
         /* the interesting species are He & CNO: below is based on a compilation of van den Hoek & Groenewegen 1997, Marigo 2001, Izzard 2004 */
         yields[1]=0.36; /*He*/ yields[2]=0.016; /*C*/ yields[3]=0.0041; /*N*/ yields[4]=0.0118; /*O*/
         if(P[i].Metallicity[0]<0.033) {yields[4] *= P[i].Metallicity[0]/All.SolarAbundances[0];} else {yields[4] *= 1.65;} // metal-dependent yields: O scaling is strongly dependent on initial metallicity of the star //
-        yields[0]=0.0; for(k=2;k<=NUM_LIVE_SPECIES_FOR_COOLTABLES;k++) {yields[0]+=yields[k];}
+        yields[0]=0.0; for(k=2;k<=NUM_LIVE_ELEMENT_SPECIES;k++) {yields[0]+=yields[k];}
 #endif
     } else {yields[0]=0.032; for(k=1;k<NUM_METAL_SPECIES;k++) {yields[k]=0.0;}} /* if <10 species, adopt toy model for simple enrichment [not using extended networks] */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)

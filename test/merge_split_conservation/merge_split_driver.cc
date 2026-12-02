@@ -77,7 +77,7 @@ static void make_gas(int i, double x, double y, double z, double mass, double X_
 #ifdef METALS
     P[i].Metallicity[0] = Z_met;
     for(int k = 1; k < NUM_METAL_SPECIES; k++) {P[i].Metallicity[k] = Z_met * 0.01 * k;}
-#if (NUM_LIVE_SPECIES_FOR_COOLTABLES >= 10)
+#if (NUM_LIVE_ELEMENT_SPECIES >= 10)
     P[i].Metallicity[1] = Y_He; /* helium is tracked: the hydrogen mass fraction is 1 - Z - Y */
 #endif
 #ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS /* every origin-label slot, different in every cell: metal labels, fresh yields, recycled fractions falling with generation */
@@ -144,7 +144,7 @@ static Totals totals(int n)
 #endif
 #if defined(SGCHEM)
         double X_H = 1; /* TracAbund are n_X/n_H: the mass in a species goes with the cell's hydrogen mass */
-#if (NUM_LIVE_SPECIES_FOR_COOLTABLES >= 10)
+#if (NUM_LIVE_ELEMENT_SPECIES >= 10)
         X_H = 1. - P[i].Metallicity[0] - P[i].Metallicity[1];
 #endif
         t.H2 += CellP[i].TracAbund[0] * 2. * X_H * P[i].Mass;

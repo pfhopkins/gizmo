@@ -46,7 +46,6 @@ GALSF_RESOLVEDISM_G0_VARIABLE           # [SG] per-pixel FUV field from the stel
 ## chemistry, cooling and metals
 COOLING                                 # [SD] radiative cooling
 COOLING_OPERATOR_SPLIT                  # [SD] cooling operator-split from the hydro
-COOL_METAL_LINES_BY_SPECIES             # [SD] metal-line cooling by species
 SGCHEM                                  # SGChem non-equilibrium chemistry
 CHEMISTRYNETWORK=17                     # network 17: primordial H/He + D/HD + CO
 SGCHEM_PRIMORDIAL_HELIUM                # He/H = 0.079 (Y = 0.24), X_H = 0.76

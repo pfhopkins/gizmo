@@ -1478,7 +1478,7 @@ int merge_particles_ij(int i, int j, double target_share)
 #endif
 #ifdef SGCHEM
     { /* abundances per H nucleus mix by hydrogen mass (each cell's X_H, before the metals mix below), dust and gas temperature by mass */
-#if (NUM_LIVE_SPECIES_FOR_COOLTABLES >= 10)
+#if (NUM_LIVE_ELEMENT_SPECIES >= 10)
         const double h_j = wt_j * DMAX(1. - P[j].Metallicity[0] - P[j].Metallicity[1], 1.e-10), h_i = wt_i * DMAX(1. - P[i].Metallicity[0] - P[i].Metallicity[1], 1.e-10);
 #else
         const double h_j = wt_j, h_i = wt_i;

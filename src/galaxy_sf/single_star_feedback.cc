@@ -324,7 +324,7 @@ double single_star_eventrates(int i, double dt)
     return 1;
 }
 
-#if defined(GALSF_ISMDUSTCHEM_MODEL) && (NUM_LIVE_SPECIES_FOR_COOLTABLES >= 10)
+#if defined(GALSF_ISMDUSTCHEM_MODEL) && (NUM_LIVE_ELEMENT_SPECIES >= 10)
 /* dust condensed in the event's ejecta (Choban+22 efficiencies), in the species of
    GALSF_ISMDUSTCHEM_MODEL: SN carbon 0.15 of C, silicate 3.5e-4 and iron 1e-3 of the key element; Type Ia iron 5e-3;
    AGB deaths and slow winds (< 100 km/s) by C/O: carbon = C not in CO, else silicate 0.8 with the O not in CO */
@@ -411,7 +411,7 @@ void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_l
     double z = 0; for(int k = ELEM_C; k < STBL_NELEM; k++) {z += ev.y[k];}
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {in->yields[k] = 0;} /* other slots (tracers) are only diluted */
     in->yields[0] = z / ev.Mej;
-#if (NUM_LIVE_SPECIES_FOR_COOLTABLES >= 10)
+#if (NUM_LIVE_ELEMENT_SPECIES >= 10)
     for(int k = 1; k <= 10; k++) {in->yields[k] = ev.y[single_star_fire_slot_elem[k]] / ev.Mej;}
 #endif
 #ifdef GALSF_SINGLE_STARS_27_ELEMENT_YIELDS
@@ -423,7 +423,7 @@ void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_l
 #ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
     single_star_origin_ejecta_slots(i, kind - SSE_SN, in->yields);
 #endif
-#if defined(GALSF_ISMDUSTCHEM_MODEL) && (NUM_LIVE_SPECIES_FOR_COOLTABLES >= 10)
+#if defined(GALSF_ISMDUSTCHEM_MODEL) && (NUM_LIVE_ELEMENT_SPECIES >= 10)
     single_star_dust_yields(&ev, in->yields);
 #endif
 #endif

@@ -136,7 +136,7 @@ void turb_diff_metals_compute_pair(
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
 #ifdef GALSF_SINGLE_STARS_27_ELEMENT_YIELDS
     cmag_slot[0] = 0;
-    for(int k = 2; k <= NUM_LIVE_SPECIES_FOR_COOLTABLES; k++) {cmag_slot[0] += cmag_slot[k];} /* slot 1 is He */
+    for(int k = 2; k <= NUM_LIVE_ELEMENT_SPECIES; k++) {cmag_slot[0] += cmag_slot[k];} /* slot 1 is He */
     for(int k = 0; k < 16; k++) {cmag_slot[0] += cmag_slot[METALS_EXTRA_PASSIVE_SPECIES_OFFSET + k];}
 #endif
     /* debit bound: a cell gives at most (its holding) / N per evaluation; one factor for all slots keeps the pair antisymmetric and
