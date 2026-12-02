@@ -368,7 +368,14 @@
 
 
 #ifdef GALSF_SFR_CRITERION // flag for pure cross-compatibility [identical functionality, just ease-of-use for galaxy simulators here]
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL) /* Stella: own name, no STARFORGE alias (STL-599) */
+#define GALSF_RESOLVEDISM_SF_CRITERION (GALSF_SFR_CRITERION)
+#if ((GALSF_RESOLVEDISM_SF_CRITERION) & ~64)
+#error "Stella (GALSF_RESOLVEDISM_SAMPLE_IMF): GALSF_SFR_CRITERION has only bit 64 (Jeans mass) in Stella; other bits would do nothing"
+#endif
+#else
 #define SINGLE_STAR_SINK_FORMATION GALSF_SFR_CRITERION
+#endif
 #endif
 
 
