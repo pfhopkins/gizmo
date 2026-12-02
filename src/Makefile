@@ -1372,6 +1372,21 @@ LIBS = $(HDF5LIB) -g $(MPICHLIB) \
 	   $(FFTW_LIBS) $(FFTW_LIBNAMES) -lm $(GRACKLELIBS) $(CHIMESLIBS) $(SKYNETLIBS) $(TORCHLIBS) $(HYPRE_LIBS) $(MKL_LIBS)
 
 
+# `make` first checks that every active Config.sh option is read by some source file, then builds;
+# `make build` builds without the check. check and build run one after the other, also under -j.
+PYTHON = python3
+all:
+	@$(MAKE) --no-print-directory check
+	@$(MAKE) --no-print-directory build
+
+check:
+	@if command -v $(PYTHON) >/dev/null 2>&1; then $(PYTHON) buildsystem/check_config_flags.py . $(CONFIG); \
+	else echo "warning: $(PYTHON) not found, skipping the Config.sh option check"; fi
+
+build: $(EXEC)
+
+.PHONY: all check build clean
+
 $(EXEC): $(OBJS) $(GPU_OBJS)
 	$(CXX) $(OPTIMIZE) $(GPU_LDFLAGS) $(OBJS) $(GPU_OBJS) $(KOKKOS_LIBS) $(LIBS) -o $(EXEC)
 
