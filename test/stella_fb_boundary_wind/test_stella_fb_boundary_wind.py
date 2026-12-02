@@ -53,7 +53,8 @@ def _run(binary, fbc, name, T):
     fbc.make_box(join(d, "box_ics.hdf5"), fbc.ZSUN, T=T)
     base = open(join(REPO, "test", "stella_fb_conservation", "stella_fb_conservation.params")).read().splitlines()
     over = {"TestNumStars": 2, "TestStarMass": 60.0, "TestStarMass2": 3.0, "TestSNTime0": 1.0e-3, "TestSNSpacing": -0.998e-3,
-            "TimeMax": 2.0e-5, "TimeBetStatistics": 2.0e-7, "TestFUVZero": 1}
+            "TimeMax": 2.0e-5, "TimeBetStatistics": 2.0e-7, "TestFUVZero": 1,
+            "ShieldingLength": 0.0075}  # below half the 16 pc periodic side (begrun guard, STL-446)
     lines = [l for l in base if not (l.split() and l.split()[0] in over)] + [f"{k} {v}" for k, v in over.items()]
     open(join(d, "run.params"), "w").write("\n".join(lines) + "\n")
     with open(join(d, "run.log"), "w") as log:
