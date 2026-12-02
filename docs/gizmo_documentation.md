@@ -934,7 +934,7 @@ The `Template_Config.sh` also contains critical information (also listed below, 
 
 Whenever you change one of the makefile options described below, a full recompilation of the code is necessary: it must be done "from scratch" so you have to type "make clean" in the source directory followed by "make".
 
-Plain `make` first checks that every active option in `Config.sh` is read by some source file or the Makefile, and stops with the option's name if not (a typo or a removed option would otherwise be ignored silently). `make build` builds without this check, e.g. for an option in development or an external patch.
+Plain `make` first checks that every active option in `Config.sh` is read by some source file or the Makefile, and stops with the option's name if not (a typo or a removed option would otherwise be ignored silently). `make build` builds without this check, e.g. for an option in development or an external patch. Plain `make` also prints a one-line warning when `Template_Config.sh` and the source disagree (options read nowhere; names the source tests that the template does not list); `make check_template` gives the lists. This never stops the build.
 
 Below, we describe the entire contents of the `Template_Config.sh` file, in groups based on their type.
 

@@ -1377,15 +1377,19 @@ LIBS = $(HDF5LIB) -g $(MPICHLIB) \
 PYTHON = python3
 all:
 	@$(MAKE) --no-print-directory check
+	@$(PYTHON) buildsystem/check_template.py . 2>/dev/null || true
 	@$(MAKE) --no-print-directory build
 
 check:
 	@if command -v $(PYTHON) >/dev/null 2>&1; then $(PYTHON) buildsystem/check_config_flags.py . $(CONFIG); \
 	else echo "warning: $(PYTHON) not found, skipping the Config.sh option check"; fi
 
+check_template:
+	@$(PYTHON) buildsystem/check_template.py . --list
+
 build: $(EXEC)
 
-.PHONY: all check build clean
+.PHONY: all check check_template build clean
 
 $(EXEC): $(OBJS) $(GPU_OBJS)
 	$(CXX) $(OPTIMIZE) $(GPU_LDFLAGS) $(OBJS) $(GPU_OBJS) $(KOKKOS_LIBS) $(LIBS) -o $(EXEC)
