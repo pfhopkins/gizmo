@@ -187,7 +187,8 @@ def test_no_environment_options_or_abort(tree):
 COMPLETE_CONFIGS = sorted(CFG.glob("Config_stella_*.sh")) + sorted((CFG / "acceptance").glob("Config_set*.sh"))
 SGCHEM_CONFIG = "cooling/sgchem/sgchem_config.h"
 SET1_OFF = {"GALSF_SINGLE_STARS_WINDS", "GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_SINGLE_STARS_TYPE_IA",
-            "GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER"}
+            "GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER",
+            "GALSF_FB_FIRE_RT_LOCALRP", "GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL"}  # the last two written out with radiation pressure
 ACCEPTANCE_BOOKS = {"OUTPUT_ADDITIONAL_RUNINFO", "OUTPUT_ENERGY_STEP_TRACE"}  # output-only energy books the acceptance runs add
 
 

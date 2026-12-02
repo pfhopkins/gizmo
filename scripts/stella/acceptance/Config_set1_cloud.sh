@@ -4,7 +4,8 @@
 # [SD] flags, those STELLA_DEFAULTS sets, are written out; [SG] = set by the SGChem module itself (cooling/sgchem/sgchem_config.h)
 # from SGCHEM, METALS and the TreeCol flags whatever this file says: listed so the file shows the whole model, deleting such a
 # line does not turn it off.
-# The flags precompiler_logic.h derives from these are named at the end (comments: they are not set by hand).
+# [PL] = switched on by precompiler_logic.h for the other lines, written out at the end (same definitions); the other
+# derived options are named in the comment block after them.
 ## hydro and gravity
 HYDRO_MESHLESS_FINITE_MASS              # MFM hydro
 MAGNETIC                                # MHD
@@ -66,9 +67,26 @@ OUTPUT_MASS_METAL_ENERGY_LEDGER         # mass, metal and energy books (ledger.t
 OUTPUT_ADDITIONAL_RUNINFO               # energy.txt, and cpu.txt every step (energy books, timings)
 OUTPUT_ENERGY_STEP_TRACE=1              # per-stage energy closure every step (energy_step_trace.txt)
 GALSF_SINGLE_STARS_EVENT_LOGS           # per-event logs of the single stars
+## [PL] options precompiler_logic.h switches on for the lines above, written out so the file shows the physics (deleting one does not turn it off)
+ADAPTIVE_GRAVSOFT_FORGAS                # [PL] adaptive softening for gas (from ADAPTIVE_GRAVSOFT_FORALL=1)
+ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING  # [PL] pair forces inside the softening symmetrised by averaging
+DIVBCLEANING_DEDNER                     # [PL] Dedner div-B cleaning (from MAGNETIC)
+GALSF_GENERATIONS=1                     # [PL] star particles one gas cell may form
+GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY    # [PL] single-star supernovae: thermal energy only
+GALSF_FB_MASS_RETURN_EVENTS             # [PL] the mechanical feedback loop also returns stellar mass
+RT_SOURCES=16                           # [PL] Type-4 stars are the light sources
+RT_SEPARATELY_TRACK_LUMPOS              # [PL] the tree carries the light centroid of its nodes
+RT_PHOTOELECTRIC                        # [PL] tree band 8-13.6 eV
+RT_LYMAN_WERNER                         # [PL] tree band 11.2-13.6 eV
+RT_NUV                                  # [PL] tree band 3.444-6 eV
+RT_OPTICAL_NIR                          # [PL] tree band 0.4133-3.444 eV
+RT_GENERIC_USER_FREQ                    # [PL] tree band 6-8 eV
+RT_NUV_SPLIT_AT_6EV_WITH_6_8EV_IN_GENERIC_USER_BAND  # [PL] the NUV band ends at 6 eV, 6-8 eV in its own band
+METALS_EXACT_PAIRWISE_EXCHANGE          # [PL] pairwise metal exchange conserving metal mass to round-off
+MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION   # [PL] merges that would dissipate too much kinetic energy are vetoed
+MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION_ALL_GAS  # [PL] that veto for all gas pairs
+SLOPE_LIMITER_TOLERANCE=1               # [PL] hydro slope-limiter tolerance
+WAKEUP_TARGET_BIN_PARAMETER             # [PL] woken cells' bin set by the parameter WakeupTargetBin
+STOP_WHEN_BELOW_MINTIMESTEP             # [PL] the run stops if a step falls below MinSizeTimestep
 ## derived by precompiler_logic.h from the lines above (not set by hand; the run prints them under the effective settings):
-#   ADAPTIVE_GRAVSOFT_FORGAS ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY
-#   GALSF_GENERATIONS HYDRO_FIX_MESH_MOTION MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION METALS_EXACT_PAIRWISE_EXCHANGE
-#   METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING RT_GENERIC_USER_FREQ RT_LYMAN_WERNER RT_NUV RT_OPTICAL_NIR RT_PHOTOELECTRIC
-#   RT_SEPARATELY_TRACK_LUMPOS RT_SOURCES RT_SPEEDOFLIGHT_REDUCTION SINK_CALC_DISTANCES SLOPE_LIMITER_TOLERANCE
-#   STOP_WHEN_BELOW_MINTIMESTEP WAKEUP_TARGET_BIN_PARAMETER
+#   HYDRO_FIX_MESH_MOTION METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING RT_SPEEDOFLIGHT_REDUCTION SINK_CALC_DISTANCES
