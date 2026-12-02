@@ -35,7 +35,7 @@ UnitMagneticField_in_gauss      1.0
 
 %---- Gravity softening (ADAPTIVE_GRAVSOFT_FORALL for gas+stars)
 %---- These are MINIMUM softenings when adaptive softening is on
-SofteningGas                    1.0e-4            % 0.1 pc min for gas (Type 0)
+SofteningGas                    1.0e-7 % adaptive softening: floor 2.8 x SofteningGas = 2.8e-04 pc
 MinGasKernelRadiusFractional    1                 % = gas force softening floor, as the User Guide recommends with adaptive gas softening
 SofteningHalo                   0.00590         % 5.9 pc = 0.75 (9749/20)^(1/3) pc (Smith 2026 rule)
 SofteningDisk                   0.000595        % 0.6 pc = 0.75 (10/20)^(1/3) pc, IC disc stars (type 2, gravity only)

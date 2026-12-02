@@ -25,7 +25,7 @@ Omega0                          0
 OmegaLambda                     0
 OmegaBaryon                     0
 HubbleParam                     1.0
-SofteningGas                    1.0e-4
+SofteningGas                    1.0e-7 % adaptive softening: floor 2.8 x SofteningGas = 2.8e-04 pc
 MinGasKernelRadiusFractional 1 % = gas force softening floor, as the User Guide recommends with adaptive gas softening
 SofteningHalo                   0.050
 SofteningDisk                   0.020

@@ -22,7 +22,7 @@ SGChemTablesPath            SET_BY_TEST
 SGChemCosmicRayIonRate      2.0e-16
 SGChemDustToGasRatio        1.0
 SGChemDeuteriumAbundance    2.6e-5
-SofteningGas                0.01
+SofteningGas                1.0e-4 % adaptive softening: floor 2.8 x SofteningGas = 2.8e-04 pc
 MinGasKernelRadiusFractional 1 % = gas force softening floor, as the User Guide recommends with adaptive gas softening
 SofteningHalo               0.01
 SofteningDisk               0.01

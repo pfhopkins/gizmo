@@ -16,7 +16,8 @@ The zoom needs the SGChem UV background (comoving floor): SGChem stops on `Comov
 - `test_gas_kernel_radius_floor_is_set`: every tracked params file of a Stella build (`STELLA_DEFAULTS` or `GALSF_RESOLVEDISM`;
   scripts/stella and the test problems) whose Config has adaptive gas softening sets
   `MinGasKernelRadiusFractional` explicitly to 1: the gas kernel radius is floored at the gas force softening, as the User Guide
-  recommends with adaptive gas softening.
+  recommends with adaptive gas softening; that floor, 2.8 x `SofteningGas` (physical), is at most 1e-3 pc, since with
+  adaptive softening `SofteningGas` is only a floor.
 - `test_radiation_pressure_per_config`: each Config through the preprocessor with `precompiler_logic.h`: cloud, tall box and
   wlm set `GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS` themselves and push the gas; the zoom and the `_nowinds_norp` builds define
   no radiation-pressure macro (zoom reference, Uli 2026-11-18). `test_stella_defaults_without_radiation_pressure`:

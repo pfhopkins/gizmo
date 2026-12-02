@@ -11,7 +11,7 @@ UnitLength_in_cm                   3.085678e21
 UnitMass_in_g                      1.989e43
 UnitVelocity_in_cm_per_s           1.0e5
 UnitMagneticField_in_gauss         1.0
-SofteningGas                       1.0e-4
+SofteningGas                       1.0e-7 % adaptive softening: floor 2.8 x SofteningGas = 2.8e-04 pc
 MinGasKernelRadiusFractional 1 % = gas force softening floor, as the User Guide recommends with adaptive gas softening
 SofteningHalo                      0.050
 SofteningDisk                      0.020

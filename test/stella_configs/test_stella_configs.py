@@ -5,7 +5,8 @@
   test_setups: cloud, zoom, tall box and wlm start from STELLA_DEFAULTS (the _nowinds_norp variants differ only by winds and
     radiation pressure); the zoom is comoving with TimeBetSnapshot > 1 (run.cc stops otherwise); cloud, tall box and wlm are not; no config sets RESOLVED_ISM_FB_AFTER_CLOSING_KICK or RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB.
   test_gas_kernel_radius_floor_is_set: every tracked params file of a Stella build with adaptive gas softening (scripts/stella and
-    the test problems) sets MinGasKernelRadiusFractional explicitly to 1, the gas force softening floor (User Guide, Uli 2026-12-02).
+    the test problems) sets MinGasKernelRadiusFractional explicitly to 1, the gas force softening floor (User Guide, Uli 2026-12-02),
+    and that floor, 2.8 x SofteningGas (physical), is at most 1e-3 pc: with adaptive softening SofteningGas is only a floor.
   test_radiation_pressure_per_config: Config through the preprocessor with precompiler_logic.h: cloud, tall box and wlm set
     GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS themselves, the zoom and the _nowinds_norp builds have no radiation pressure (Uli 2026-11-18).
   test_stella_defaults_without_radiation_pressure: STELLA_DEFAULTS alone sets no radiation pressure.
@@ -23,6 +24,7 @@
   test_sf_criterion_is_64_only: GALSF_SFR_CRITERION with another bit, GALSF_RESOLVEDISM_SF_CRITERION set by hand and
     STELLA_DEFAULTS without GALSF_SFR_CRITERION stop the build.
 """
+import math
 import re
 import subprocess
 import sys
@@ -79,6 +81,10 @@ def active_flags(config):
     return {l.split("#")[0].strip().split("=")[0] for l in config.read_text().splitlines()} - {""}
 
 
+KERNEL_FAC = 2.8  # gas force softening = 2.8 x SofteningGas (cubic spline); with MinGasKernelRadiusFractional 1 the kernel floor
+FLOOR_MAX_PC = 1e-3  # with adaptive gas softening SofteningGas is only a floor, far below a fixed softening
+
+
 def stella_params_files():
     """tracked params files of Stella builds (STELLA_DEFAULTS or GALSF_RESOLVEDISM) with adaptive gas softening: scripts/stella
     (Config_<stem>.sh) and the test problems (their Config.sh)"""
@@ -97,10 +103,15 @@ def stella_params_files():
 @pytest.mark.parametrize("params", stella_params_files(), ids=str)
 def test_gas_kernel_radius_floor_is_set(params):
     """with adaptive gas softening, MinGasKernelRadiusFractional is set explicitly to 1 (gas kernel radius >= the gas force
-    softening floor, as the User Guide recommends), not left to the default of begrun.cc"""
+    softening floor, as the User Guide recommends), and SofteningGas is only that floor: 2.8 x SofteningGas (physical, in pc)
+    is at most FLOOR_MAX_PC"""
     p = {l.split()[0]: l.split()[1] for l in (REPO / params).read_text().splitlines() if l.split() and not l.startswith(("%", "#"))}
     assert "MinGasKernelRadiusFractional" in p, f"{params}: MinGasKernelRadiusFractional not set"
     assert float(p["MinGasKernelRadiusFractional"]) == 1.0, f"{params}: MinGasKernelRadiusFractional {p['MinGasKernelRadiusFractional']}, not 1"
+    comoving = p.get("ComovingIntegrationOn", "0") == "1"
+    soft = float(p["SofteningGasMaxPhys"]) / float(p.get("HubbleParam", 1)) if comoving else float(p["SofteningGas"])
+    floor_pc = KERNEL_FAC * soft * float(p.get("UnitLength_in_cm", 3.085678e21)) / 3.085678e18
+    assert math.isfinite(floor_pc) and floor_pc <= FLOOR_MAX_PC, f"{params}: gas kernel floor 2.8 x SofteningGas = {floor_pc:.3g} pc"
 
 
 RADP = ("GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_FB_FIRE_RT_LOCALRP", "GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL",
