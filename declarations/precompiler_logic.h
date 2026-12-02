@@ -926,7 +926,7 @@
 #if defined(SPECIAL_POINT_MOTION) || defined(GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE)
 #error "STARS_APPROACH_TIMESTEP: SPECIAL_POINT_MOTION and GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE use the sink node moments"
 #endif
-#elif !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || defined(SINK_APPROACH_TIME_TRACKED) /* no unused implicit sink macros in Stella (Uli 2026-12-02) */
+#elif !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) /* no implicit sink macros in Stella (Uli 2026-12-02) */
 #define SINK_APPROACH_SOURCE_SOFTENING SinkParticle_GravityKernelRadius
 #endif
 #if defined(STARS_INTEGRATED_BY_RUMI) && defined(GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE)
@@ -1601,7 +1601,7 @@
 #define NUM_METAL_SPECIES (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS)
 #endif
 #define AGE_TRACER_OFFSET (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES) /* first enrichment-age-tracer slot in Metallicity[] */
-#if !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || defined(STARFORGE_FEEDBACK_TRACERS) /* no implicit STARFORGE macros in Stella (Uli 2026-12-02) */
+#ifndef GALSF_RESOLVEDISM_SAMPLE_IMF /* no implicit STARFORGE macros in Stella (Uli 2026-12-02) */
 #define STARFORGE_FEEDBACK_TRACER_OFFSET (AGE_TRACER_OFFSET+NUM_AGE_TRACERS) /* first feedback-tracer slot in Metallicity[] */
 #endif
 #endif // METALS //
@@ -2140,6 +2140,9 @@
 #endif
 #if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(SINGLE_STAR_SINK_DYNAMICS)
 #error "GALSF_RESOLVEDISM_SAMPLE_IMF: stars merge only on contact; STARFORGE sink dynamics merges bound sinks within the softening"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && (defined(STARS_APPROACH_TIMESTEP) || defined(SINK_APPROACH_TIME_TRACKED) || defined(SINGLE_STAR_TIMESTEPPING) || defined(SINK_OPACITY_LIMIT_THERMODYNAMICS) || defined(SINGLE_STAR_STARFORGE_DEFAULTS) || defined(STARFORGE_FEEDBACK_TRACERS) || defined(STARFORGE_FEEDBACK_TRACER_OFFSET))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: STARS_APPROACH_TIMESTEP and the STARFORGE timestep/thermodynamics/tracer macros are not part of Stella (Uli 2026-12-02, D71)"
 #endif
 #if defined(KETJU_REGULARIZATION) && (defined(GALSF_RESOLVEDISM) || !defined(SINGLE_STAR_SINK_DYNAMICS)) && !defined(KETJU_TYPE4_STARS)
 #define KETJU_TYPE4_STARS /* Type-4 stars are chain centers/members (Stella, pure N-body); STARFORGE sink runs keep Type 5 only */
