@@ -1,4 +1,4 @@
-"""element_abundance_block test: with GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK a snapshot restart reads the 27 element mass fractions
+"""element_abundance_block test: with GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK a snapshot restart reads the 27 element mass fractions
 (H..Zn) of an IC into the metal slots (FIRE layout slots 1-10 and the 16 extra slots; total Z = sum of C..Zn), and the snapshot
 writes them back. Gas lattice and star of single_stars_metals, 27-element build. See README.md."""
 import os

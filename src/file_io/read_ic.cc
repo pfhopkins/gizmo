@@ -9,16 +9,16 @@
 
 #include "../declarations/allvars.h"
 #ifdef METALS
-/* a snapshot restart, and with GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY a fresh start, read the Header's Flag_Metals columns of
+/* a snapshot restart, and with GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY a fresh start, read the Header's Flag_Metals columns of
    an HDF5 Metallicity block that has fewer than this build's species */
-#ifdef GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY
+#ifdef GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY
 #define IO_Z_READS_FLAG_METALS_COLUMNS ((RestartFlag==2 || RestartFlag==0) && All.ICFormat==3 && header.flag_metals<NUM_METAL_SPECIES && header.flag_metals>0)
 #else
 #define IO_Z_READS_FLAG_METALS_COLUMNS (RestartFlag==2 && All.ICFormat==3 && header.flag_metals<NUM_METAL_SPECIES && header.flag_metals>0)
 #endif
 #endif
 #include "../core/proto.h"
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
 #include "../galaxy_sf/stellar_solar_abundances.h"
 #endif
 #include "../galaxy_sf/single_star_record.h"
@@ -480,13 +480,13 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
         case IO_ID_WRAPS:		/* identity, as the child and generation numbers: snapshot restarts only (absent: zero-filled) */
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
             if(RestartFlag == 2 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_wraps = *ip_int++;}}
 #endif
             break;
 
         case IO_ID_LINEAGE:
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
             if(RestartFlag == 2 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_lineage = *ip++;}}
 #endif
             break;
@@ -755,12 +755,12 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
         case IO_ELEMENT_ABUNDANCE: /* snapshot restart: the 27 element mass fractions fill the metal slots (H is implicit) */
             for(n = 0; n < pc; n++) {double x[STELLAR_SOLAR_NELEM]; for(k = 0; k < STELLAR_SOLAR_NELEM; k++) {x[k] = *fp++;} stellar_element_abundance_to_slots(x, P[offset + n].Metallicity);}
             break;
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS: /* a star with a drawn mass > 0 gets a record; the birth metallicity fills it */
         case IO_SINGLE_STAR_BIRTH_Z:
             for(n = 0; n < pc; n++) {
@@ -771,17 +771,17 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
                 } else if(P[offset + n].StarIdx > 0) {SingleStars.Z_birth[single_star_slot(P[offset + n].StarIdx)] = v;}
             }
             break;
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY: /* fills an existing record */
             for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {SingleStars.rho_birth[single_star_slot(P[offset + n].StarIdx)] = (float) v;}}
             break;
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
         case IO_SINGLE_STAR_POPIII: /* fills an existing record */
             for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {SingleStars.popIII[single_star_slot(P[offset + n].StarIdx)] = (int8_t) v;}}
             break;
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
         case IO_SINGLE_STAR_EVENT_BITS: /* fills an existing record */
             for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {SingleStars.event_bits[single_star_slot(P[offset + n].StarIdx)] = (uint8_t) v;}}
             break;
@@ -1548,15 +1548,15 @@ int read_file(char *fname, int readTask, int lastTask)
 #ifdef INPUT_READ_EOSTEMP
                    && blocknr != IO_EOSTEMP
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
                    && blocknr != IO_SINGLE_STAR_DRAWN_MASS && blocknr != IO_SINGLE_STAR_BIRTH_Z /* initial conditions may carry single stars */
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                    && blocknr != IO_SINGLE_STAR_BIRTH_DENSITY
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
                    && blocknr != IO_SINGLE_STAR_POPIII
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
                    && blocknr != IO_SINGLE_STAR_EVENT_BITS && blocknr != IO_SINGLE_STAR_LAST_WIND_LOG_AGE && blocknr != IO_SINGLE_STAR_BIRTH_MASS
 #endif
 #endif
@@ -1877,7 +1877,7 @@ int read_file(char *fname, int readTask, int lastTask)
                                             H5Sclose(filespace);
                                             int width_ok = (NUM_METAL_SPECIES == 1) ? (ndims == 1) : (ndims == 2 && filedims[1] == (hsize_t) NUM_METAL_SPECIES);
                                             Metallicity_LoadedFromIC_PType[type] = width_ok ? 1 : 2;
-#ifdef GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY
+#ifdef GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY
                                             if(!width_ok && header.flag_metals > 0 && header.flag_metals < NUM_METAL_SPECIES) /* the Header's narrower width: its first column, total Z, is used */
                                                 {width_ok = (header.flag_metals == 1) ? (ndims == 1) : (ndims == 2 && filedims[1] == (hsize_t) header.flag_metals); if(width_ok) {Metallicity_LoadedFromIC_PType[type] = 3;}}
 #endif
@@ -1886,13 +1886,13 @@ int read_file(char *fname, int readTask, int lastTask)
 #endif
                                         }
 #endif
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
                                         if(hdf5_dataset >= 0 && blocknr == IO_Z && RestartFlag != 0) /* the label slots of another build (4 without the flag, another number of recycling generations) cannot be read */
                                         {
                                             hid_t filespace = H5Dget_space(hdf5_dataset); int ndims = H5Sget_simple_extent_ndims(filespace); hsize_t filedims[2] = {0, 1};
                                             if(ndims == 1 || ndims == 2) {H5Sget_simple_extent_dims(filespace, filedims, NULL);}
                                             H5Sclose(filespace);
-                                            if(ndims != 2 || filedims[1] != (hsize_t) NUM_METAL_SPECIES) {printf("snapshot Metallicity of type %d has %d columns, this build %d with %d origin-label slots: the labels cannot be read\n", type, (int) filedims[1], (int) NUM_METAL_SPECIES, (int) GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS); endrun(1233); H5Dclose(hdf5_dataset); hdf5_dataset = -1;}
+                                            if(ndims != 2 || filedims[1] != (hsize_t) NUM_METAL_SPECIES) {printf("snapshot Metallicity of type %d has %d columns, this build %d with %d origin-label slots: the labels cannot be read\n", type, (int) filedims[1], (int) NUM_METAL_SPECIES, (int) GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS); endrun(1233); H5Dclose(hdf5_dataset); hdf5_dataset = -1;}
                                         }
 #endif
 

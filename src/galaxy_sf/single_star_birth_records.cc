@@ -12,16 +12,16 @@
 #include "../cooling/sgchem/sgchem_consts.h"
 #endif
 
-/* GALSF_SINGLE_STARS_BIRTH_RECORDS: one record per single star at formation (when the gas collection gives it its mass), kept on
+/* STELLA_WRITE_STAR_BIRTH_RECORDS: one record per single star at formation (when the gas collection gives it its mass), kept on
    the rank that formed it, carried in that rank's restart file, and gathered into <OutputDir>/birth_records_NNN.hdf5 at each
    snapshot (the stars formed since the previous one). A run continued from restart files after a snapshot replays from the last
    restart file and rewrites the same file number, so no record is lost or written twice. SN ejecta cells
-   (GALSF_SINGLE_STARS_SN_EJECTA_CELL) get a record too, in the group SNEjectaCells: their key comes from a gas template, so the flow
+   (GALSF_RESOLVEDISM_SN_SPAWN) get a record too, in the group SNEjectaCells: their key comes from a gas template, so the flow
    tables (scripts/baryon_flow_tables.py) need it to class the cell as gas made by its star. */
-#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
 
-#ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-#define BR_NORIGIN GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS
+#ifdef GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS
+#define BR_NORIGIN GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS
 #else
 #define BR_NORIGIN 4 /* written as zeros: the build has no origin labels */
 #endif
@@ -34,7 +34,7 @@ struct single_star_birth_record {
     double pos[3], vel[3];                 /* comoving code position; physical peculiar velocity [code] */
     double density, temperature, x_h2, x_hp, pressure; /* parent cell: physical density [code], T [K] (0 without SGCHEM), H2 and H+ per H (-1 without SGCHEM), comoving pressure [code] */
     double metals[NUM_METAL_SPECIES];      /* the star's mass-weighted donor composition, layout as P[].Metallicity */
-    double origin[BR_NORIGIN];             /* origin labels: the star's (GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS), else the parent cell's slots 0-3 */
+    double origin[BR_NORIGIN];             /* origin labels: the star's (STELLA_ORIGIN_LABELS_THROUGH_STARS), else the parent cell's slots 0-3 */
     long long host[3];                     /* subhalo, cloud, cluster of the latest catalogue; -1: filled afterwards (scripts/baryon_flow_tables.py) */
     long long kind;                        /* 0: a star; 1: an SN ejecta cell (key = the cell's, parent = the star's, mass = the cell's) */
 };
@@ -56,10 +56,10 @@ void single_star_birth_record_add(int i, int iparent, double M_drawn_solar, doub
 #endif
     }
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {r.metals[k] = P[i].Metallicity[k];}
-#if defined(GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS)
-    for(int k = 0; k < BR_NORIGIN; k++) {r.origin[k] = P[i].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + k];}
-#elif defined(GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS)
-    if(iparent >= 0 && P[iparent].Type == 0) {for(int k = 0; k < BR_NORIGIN; k++) {r.origin[k] = P[iparent].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + k];}}
+#if defined(STELLA_ORIGIN_LABELS_THROUGH_STARS)
+    for(int k = 0; k < BR_NORIGIN; k++) {r.origin[k] = P[i].Metallicity[GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + k];}
+#elif defined(GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS)
+    if(iparent >= 0 && P[iparent].Type == 0) {for(int k = 0; k < BR_NORIGIN; k++) {r.origin[k] = P[iparent].Metallicity[GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + k];}}
 #endif
     r.host[0] = r.host[1] = r.host[2] = -1;
     BirthRecords.push_back(r);

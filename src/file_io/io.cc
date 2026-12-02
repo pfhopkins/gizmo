@@ -16,7 +16,7 @@
 #ifdef OUTPUT_TREECOL_PIXEL_COLUMNS
 #include "../gravity/gravtree_treecol_pixels.h"
 #endif
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
 #include "../galaxy_sf/stellar_solar_abundances.h"
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
@@ -111,10 +111,10 @@ void savepositions(int num)
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
     ledger_output(); /* the ledger's only reduction */
 #endif
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
     single_star_ia_conversion_output();
 #endif
-#ifdef GALSF_SINGLE_STARS_EVENT_LOGS
+#ifdef GALSF_RESOLVEDISM_EVENT_LOGS
     single_star_event_logs_write();
 #endif
 
@@ -254,7 +254,7 @@ void savepositions(int num)
     }
 #endif
 
-#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
     if(RestartFlag != 4) {single_star_birth_records_write(num);} /* stars formed since the previous output -> birth_records_NNN.hdf5 */
 #endif
 
@@ -395,7 +395,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_ID_WRAPS:	/* roll-overs of the generation counter (galaxy_sf/single_star_identity.h) */
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
@@ -406,7 +406,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_ID_LINEAGE:	/* lineage key past a roll-over (galaxy_sf/single_star_identity.h) */
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
@@ -755,7 +755,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
         case IO_ELEMENT_ABUNDANCE: /* 27 element mass fractions H..Zn from the metal slots */
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type) {double x[STELLAR_SOLAR_NELEM]; stellar_element_abundance_from_slots(P[pindex].Metallicity, x); for(k = 0; k < STELLAR_SOLAR_NELEM; k++) {*fp++ = (MyOutputFloat) x[k];} n++;}
@@ -1634,16 +1634,16 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                 }
             break;
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
         case IO_SINGLE_STAR_POPIII:
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
         case IO_SINGLE_STAR_EVENT_BITS:
         case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
         case IO_SINGLE_STAR_BIRTH_MASS:
@@ -1653,13 +1653,13 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                 {
                     struct single_star_record r; single_star_record_get(P[pindex].StarIdx, &r); /* zeros without a record */
                     double v = (blocknr == IO_SINGLE_STAR_DRAWN_MASS) ? r.M_drawn : r.Z_birth;
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                     if(blocknr == IO_SINGLE_STAR_BIRTH_DENSITY) {v = r.rho_birth;}
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
                     if(blocknr == IO_SINGLE_STAR_POPIII) {v = r.popIII;}
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
                     if(blocknr == IO_SINGLE_STAR_EVENT_BITS) {v = r.event_bits;}
                     if(blocknr == IO_SINGLE_STAR_LAST_WIND_LOG_AGE) {v = r.last_wind_log_age;}
                     if(blocknr == IO_SINGLE_STAR_BIRTH_MASS) {v = r.M_birth;}
@@ -2506,16 +2506,16 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
 #ifdef GALSF_FB_PHOTOIONIZATION_PER_DIRECTION
         case IO_PHOTOIONIZED_UNTIL:
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
         case IO_SINGLE_STAR_POPIII:
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
         case IO_SINGLE_STAR_EVENT_BITS:
         case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
         case IO_SINGLE_STAR_BIRTH_MASS:
@@ -2645,7 +2645,7 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
             break;
 #endif
 
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
         case IO_ELEMENT_ABUNDANCE:
             bytes_per_blockelement = STELLAR_SOLAR_NELEM * (mode ? sizeof(MyInputFloat) : sizeof(MyOutputFloat));
             break;
@@ -2977,16 +2977,16 @@ int get_values_per_blockelement(enum iofields blocknr)
 #ifdef GALSF_FB_PHOTOIONIZATION_PER_DIRECTION
         case IO_PHOTOIONIZED_UNTIL:
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
         case IO_SINGLE_STAR_POPIII:
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
         case IO_SINGLE_STAR_EVENT_BITS:
         case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
         case IO_SINGLE_STAR_BIRTH_MASS:
@@ -3095,7 +3095,7 @@ int get_values_per_blockelement(enum iofields blocknr)
 #endif
             break;
 
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
         case IO_ELEMENT_ABUNDANCE:
             values = STELLAR_SOLAR_NELEM;
             break;
@@ -3470,7 +3470,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             return nstars + npart_in_file[5];
             break;
 
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
         case IO_ELEMENT_ABUNDANCE:
             for(i = 0; i < 6; i++) {if(i != 0 && i != 4) {typelist[i] = 0;}}
             return ngas + nstars;
@@ -3512,16 +3512,16 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             return ngas;
             break;
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
         case IO_SINGLE_STAR_POPIII:
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
         case IO_SINGLE_STAR_EVENT_BITS:
         case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
         case IO_SINGLE_STAR_BIRTH_MASS:
@@ -3571,7 +3571,7 @@ int blockpresent(enum iofields blocknr)
 
         case IO_ID_WRAPS:
         case IO_ID_LINEAGE:
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
             return 1;
 #endif
             break;
@@ -3662,7 +3662,7 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
 
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
         case IO_ELEMENT_ABUNDANCE:
             return 1;
             break;
@@ -4141,16 +4141,16 @@ int blockpresent(enum iofields blocknr)
             return 1;
             break;
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
         case IO_SINGLE_STAR_BIRTH_Z:
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
         case IO_SINGLE_STAR_POPIII:
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
         case IO_SINGLE_STAR_EVENT_BITS:
         case IO_SINGLE_STAR_LAST_WIND_LOG_AGE:
         case IO_SINGLE_STAR_BIRTH_MASS:
@@ -4463,7 +4463,7 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_HSMS:
             strncpy(label, "HSMS", 4);
             break;
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
         case IO_ELEMENT_ABUNDANCE:
             strncpy(label, "EABU", 4);
             break;
@@ -4751,24 +4751,24 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
             strncpy(label, "PIUT", 4);
             break;
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
             strncpy(label, "SSMD", 4);
             break;
         case IO_SINGLE_STAR_BIRTH_Z:
             strncpy(label, "SSZB", 4);
             break;
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
             strncpy(label, "SSRB", 4);
             break;
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
         case IO_SINGLE_STAR_POPIII:
             strncpy(label, "SSP3", 4);
             break;
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
         case IO_SINGLE_STAR_EVENT_BITS:
             strncpy(label, "SSEB", 4);
             break;
@@ -5058,7 +5058,7 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_HSMS:
             strcpy(buf, "StellarKernelMaxRadius");
             break;
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
         case IO_ELEMENT_ABUNDANCE:
             strcpy(buf, "ElementAbundance");
             break;
@@ -5340,24 +5340,24 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             strcpy(buf, "PhotoionizedUntilTime");
             break;
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
         case IO_SINGLE_STAR_DRAWN_MASS:
             strcpy(buf, "SingleStarDrawnMass");
             break;
         case IO_SINGLE_STAR_BIRTH_Z:
             strcpy(buf, "SingleStarBirthMetallicity");
             break;
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         case IO_SINGLE_STAR_BIRTH_DENSITY:
             strcpy(buf, "SingleStarBirthDensity");
             break;
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
         case IO_SINGLE_STAR_POPIII:
             strcpy(buf, "SingleStarPopIII");
             break;
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
         case IO_SINGLE_STAR_EVENT_BITS:
             strcpy(buf, "SingleStarEventBits");
             break;
@@ -6379,12 +6379,12 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
 #ifdef STARFORGE_FEEDBACK_TRACERS
         for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {zkey[STARFORGE_FEEDBACK_TRACER_OFFSET+k]=-3;}
 #endif
-#ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-        for(k=0;k<4;k++) {zkey[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET+k]=-4-k;} /* single-star metals by source: -4 SN, -5 AGB, -6 winds, -7 Type Ia */
+#ifdef GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS
+        for(k=0;k<4;k++) {zkey[GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET+k]=-4-k;} /* single-star metals by source: -4 SN, -5 AGB, -6 winds, -7 Type Ia */
 #endif
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
-        for(k=4;k<8;k++) {zkey[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET+k]=-4-k;} /* fresh yields by the channel that made them: -8 SN, -9 AGB, -10 winds, -11 Type Ia */
-        for(k=8;k<GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS;k++) {zkey[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET+k]=-4-k;} /* mass fraction that has been inside a star at least 1, 2, ... times: -12, -13, ... */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        for(k=4;k<8;k++) {zkey[GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET+k]=-4-k;} /* fresh yields by the channel that made them: -8 SN, -9 AGB, -10 winds, -11 Type Ia */
+        for(k=8;k<GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS;k++) {zkey[GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET+k]=-4-k;} /* mass fraction that has been inside a star at least 1, 2, ... times: -12, -13, ... */
 #endif
         H5Awrite(hdf5_attribute, H5T_NATIVE_INT, zkey); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);}
 

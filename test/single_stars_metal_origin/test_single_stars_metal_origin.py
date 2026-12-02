@@ -1,4 +1,4 @@
-"""single_stars_metal_origin test: GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS keeps the metal mass fraction each single-star source
+"""single_stars_metal_origin test: GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS keeps the metal mass fraction each single-star source
 (SN, AGB, winds, Type Ia) brought into a cell in four extra Metallicity slots. Lattice, chemistry and stars of single_stars_metals,
 27-element build. See README.md."""
 import os

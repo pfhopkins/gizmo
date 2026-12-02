@@ -1,4 +1,4 @@
-"""single_stars_sf_converging_flow test: with GALSF_SINGLE_STARS_SF_CONVERGING_FLOW_ONLY a cell forms stars only where the
+"""single_stars_sf_converging_flow test: with GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY a cell forms stars only where the
 single-star Jeans criterion passes and the velocity divergence is negative. Same lattice as single_stars_sf_criterion
 (random velocities, so both signs of div v occur). See README.md."""
 import os

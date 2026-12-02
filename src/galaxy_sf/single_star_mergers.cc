@@ -56,9 +56,9 @@ void star_mergers_apply(std::vector<star_merger_action> &actions, const char *ta
 #ifdef METALS
             for(int k = 0; k < NUM_METAL_SPECIES; k++) buf[k] = P[v].Metallicity[k];
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
             if(P[v].StarIdx > 0) {buf[n_met] = SingleStars.M_drawn[single_star_slot(P[v].StarIdx)]; buf[n_met + 1] = SingleStars.Z_birth[single_star_slot(P[v].StarIdx)];}
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
             if(P[v].StarIdx > 0) {buf[n_met + 3] = single_star_birth_mass(single_star_slot(P[v].StarIdx));}
 #endif
 #ifdef SINGLE_STAR_MERGER_PRODUCT
@@ -91,7 +91,7 @@ void star_mergers_apply(std::vector<star_merger_action> &actions, const char *ta
 #ifdef METALS
         for(int k = 0; k < NUM_METAL_SPECIES; k++) P[s_idx].Metallicity[k] = (a.M_old * P[s_idx].Metallicity[k] + a.buf_sum[k]) / M_sum;
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
 #ifdef SINGLE_STAR_MERGER_PRODUCT
         if(P[s_idx].StarIdx > 0 && SingleStars.M_drawn[single_star_slot(P[s_idx].StarIdx)] > 0 && SingleStars.event_bits[single_star_slot(P[s_idx].StarIdx)] == 0) {
             /* a main-sequence star of the merged mass, birth Z mass-weighted, MS fraction 0.1 sum_i M_i f_i / M (Hurley, Pols & Tout 2002 eq. 80) */
@@ -107,7 +107,7 @@ void star_mergers_apply(std::vector<star_merger_action> &actions, const char *ta
             double t0 = stellar_t_MS_start(logM, logZ), t1 = stellar_t_MS_end(logM, logZ), tab = t0 + 0.1 * (fsum / Mtot) * DMAX(t1 - t0, 0.0);
             SingleStars.Z_birth[s] = Zb; SingleStars.M_drawn[s] = Mnew;
             P[s_idx].StellarAge = star_formation_time_for_age(stellar_t_PMS(logM, logZ) + tab);
-#if defined(GALSF_FB_MECHANICAL) && defined(GALSF_SINGLE_STARS_WINDS)
+#if defined(GALSF_FB_MECHANICAL) && defined(GALSF_RESOLVEDISM_WINDS)
             SingleStars.last_wind_log_age[s] = log10(DMAX(tab, 100.0)); /* the wind table restarts at the product's age */
             SingleStars.M_birth[s] = Mnew + single_star_wind_cumulative(logM, logZ, SingleStars.last_wind_log_age[s]); /* no wind owed now */
 #elif defined(GALSF_FB_MECHANICAL)
@@ -121,7 +121,7 @@ void star_mergers_apply(std::vector<star_merger_action> &actions, const char *ta
             printf("%s STAR MERGER INTO REMNANT: ID %llu M=%g Msun\n", tag, (unsigned long long)P[s_idx].ID, P[s_idx].Mass * UNIT_MASS_IN_SOLAR);
             continue;
         }
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
         if(P[s_idx].StarIdx > 0) { /* the birth mass too: the winds returned so far are reckoned from it */
             int s = single_star_slot(P[s_idx].StarIdx); double Mb = single_star_birth_mass(s);
             for(const std::vector<double> &b : a.victims) {Mb += b[n_met + 3];}

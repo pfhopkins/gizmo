@@ -11,12 +11,12 @@
 #include "../system/loop_routes.h"
 #include "single_star_record.h"
 
-/* Per-event logs of single stars (GALSF_SINGLE_STARS_EVENT_LOGS): SNinfo.txt, AGBinfo.txt and
+/* Per-event logs of single stars (GALSF_RESOLVEDISM_EVENT_LOGS): SNinfo.txt, AGBinfo.txt and
  * WINDinfo.txt. A rank keeps its rows until the next snapshot or restart file, where rank 0 gathers them and writes them
  * sorted by time and ID, so the files do not depend on the rank count and no step between outputs has a collective. */
-#ifdef GALSF_SINGLE_STARS_EVENT_LOGS
-#if !defined(GALSF_SINGLE_STARS_FROM_IMF) || !defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) || !defined(GALSF_FB_MECHANICAL)
-#error "GALSF_SINGLE_STARS_EVENT_LOGS needs single stars with table feedback (GALSF_SINGLE_STARS_FROM_IMF, GALSF_SINGLE_STARS_EVOLUTION_TABLES, GALSF_FB_MECHANICAL)"
+#ifdef GALSF_RESOLVEDISM_EVENT_LOGS
+#if !defined(GALSF_RESOLVEDISM) || !defined(GALSF_RESOLVEDISM_STELLAR_TABLES) || !defined(GALSF_FB_MECHANICAL)
+#error "GALSF_RESOLVEDISM_EVENT_LOGS needs single stars with table feedback (GALSF_RESOLVEDISM, GALSF_RESOLVEDISM_STELLAR_TABLES, GALSF_FB_MECHANICAL)"
 #endif
 
 static std::vector<struct single_star_log_row> ssl_rows;

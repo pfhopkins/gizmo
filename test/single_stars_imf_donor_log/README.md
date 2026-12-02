@@ -1,6 +1,6 @@
 # single_stars_imf_donor_log
 
-Per-donor log of the gas that new single stars collect (`GALSF_SINGLE_STARS_EVENT_LOGS`), `IMFinfo.txt`: one row per
+Per-donor log of the gas that new single stars collect (`GALSF_RESOLVEDISM_EVENT_LOGS`), `IMFinfo.txt`: one row per
 (star, donor cell) in each step that spawned stars: time, star ID, donor gas ID, mass taken [Msun]. The rows come from the
 grant records of the gas collection (`SscGrantRecord`, merged over the passes; failed draws are not logged), gathered on rank 0
 and sorted by star and donor, so the file does not depend on the rank count. Steps without a new star do nothing.

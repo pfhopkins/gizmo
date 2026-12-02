@@ -1,6 +1,6 @@
 # stella_sfr_log
 
-`sfr.txt` in Stella builds (`GALSF_SINGLE_STARS_FROM_IMF`): rows are written on full-sync steps only, so each row must book the
+`sfr.txt` in Stella builds (`GALSF_RESOLVEDISM`): rows are written on full-sync steps only, so each row must book the
 stars formed on every step since the previous row. Columns 2, 4 and 5 cover that interval; column 4 is column 5 over the
 interval, in Msun/yr; column 3 is the SFR at the row.
 

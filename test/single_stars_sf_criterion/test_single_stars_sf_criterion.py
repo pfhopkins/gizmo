@@ -1,5 +1,5 @@
-"""single_stars_sf_criterion test: the star-formation criterion of IMF-sampled single stars (GALSF_SINGLE_STARS_SF_CRITERION,
-which implies the gas collection and the star record) and the cool-down after a birth, on a magnetised lattice at n_H ~ 1e4 cm^-3 whose temperatures put the
+"""single_stars_sf_criterion test: the star-formation criterion of IMF-sampled single stars (GALSF_SFR_CRITERION=(64)
+with the gas collection GALSF_RESOLVEDISM_SAMPLE_IMF) and the cool-down after a birth, on a magnetised lattice at n_H ~ 1e4 cm^-3 whose temperatures put the
 Jeans mass on either side of the limit. See README.md."""
 import os
 import shutil

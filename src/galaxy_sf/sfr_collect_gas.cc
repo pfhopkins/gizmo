@@ -7,7 +7,7 @@
  * later pass widens the last radius by 1.5. A star is done when it holds its drawn mass to within 1%. A star still
  * short after 10 passes is a failed draw: everything granted to it goes back to its donors (exact integer quanta) and
  * the star is removed. No mass is created. The drawn mass is kept in the star record (single_star_record.h). Every cell that gives
- * mass gets the parent's spawn block and SF cool-down (GALSF_SINGLE_STARS_SF_CRITERION). Stars a parent formed together are set
+ * mass gets the parent's spawn block and SF cool-down (GALSF_RESOLVEDISM_SF_CRITERION). Stars a parent formed together are set
  * apart by 0.01 of its kernel radius, keeping their centre of mass and momentum (single_star_birth_offsets.h). */
 #include <mpi.h>
 #include <cstdio>
@@ -28,7 +28,7 @@
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "single_star_imf.h"
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
 #include "single_star_popIII.h"
 #endif
 #include "single_star_record.h"
@@ -37,7 +37,7 @@
 #include "single_star_birth_offsets.h"
 #include "../declarations/gpu_rng.h"
 
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 
 #define SSC_MAX_PASSES 10
 #define SSC_TOLERANCE 0.01   /* accepted |M_star - M_drawn| / M_drawn */
@@ -57,7 +57,7 @@ struct ssc_star {
 static double ssc_mu(void) /* the mass quantum: a power of two, so that ulp(m) <= mu for every star and donor mass */
 {
     double M_ref = DMAX(SINGLE_STAR_IMF_MASS_MAX / UNIT_MASS_IN_SOLAR, 2. * All.MaxMassForParticleSplit);
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
     M_ref = DMAX(M_ref, All.PopIII_IMF_Mmax / UNIT_MASS_IN_SOLAR);
 #endif
     return ldexp(1.0, (int)ceil(log2(M_ref)) - 52);
@@ -84,7 +84,7 @@ static SscDonorSums *ssc_donor_sums(int n_gas)
     return ssc_donor;
 }
 
-#if defined(OUTPUT_ENERGY_STEP_TRACE) || (defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_SINGLE_STARS_SF_CRITERION))
+#if defined(OUTPUT_ENERGY_STEP_TRACE) || (defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && (GALSF_RESOLVEDISM_SF_CRITERION & 64))
 /* this rank's cells that granted mass, each once */
 static std::vector<int> ssc_record_donors(const std::vector<SscGrantRecord> &records)
 {
@@ -217,7 +217,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
         for(size_t a = 0; a < in.size(); a++) {
             const ssc_star& t = S[which[a]];
             in[a].f = (E[a] > 0) ? DMIN((double)(t.N_drawn - t.N_got) / (double)E[a], 0.5) : 0;
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
             if(SingleStars.popIII[single_star_slot(P[t.i].StarIdx)] && 2 * (t.N_drawn - t.N_got) > E[a]) {in[a].f = 0;} /* Pop III: take mass only once the whole remainder is in reach (the radius grows meanwhile); a draw still short after the last pass returns its gas */
 #endif
         }
@@ -271,7 +271,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
     if(tot_awaiting_gas_collection > (long long) failed_all.size()) {All.StarFormationHasSetIn = 1;} /* a star was kept (a failed draw is removed again): totals over all tasks, so on every task alike */
 #endif
 
-#ifdef GALSF_SINGLE_STARS_EVENT_LOGS
+#ifdef GALSF_RESOLVEDISM_EVENT_LOGS
     { /* IMFinfo.txt: one row per (star, donor cell) with the mass taken over all passes (failed draws left out), written by rank 0 sorted by star and donor */
         std::map<std::tuple<unsigned long long, int, int, unsigned long long>, long long> taken;
         for(const SscGrantRecord& r : records) {
@@ -300,7 +300,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
     }
 #endif
 
-#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_SINGLE_STARS_SF_CRITERION)
+#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && (GALSF_RESOLVEDISM_SF_CRITERION & 64)
     std::vector<int> net_donors; /* donors that lose mass in this collection */
     for(int j : ssc_record_donors(records)) {if(ssc_donor[j].grant > 0 && P[j].Type == 0) {net_donors.push_back(j);}}
 #endif
@@ -333,7 +333,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
     }
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(counters);
 
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
     /* donors cool down like the parent: no star until their density is recomputed, then none for the same fraction of
        their own free-fall time (kept if already longer).  Every cell a star drew gas from, including the donors of a
        failed draw whose gas went back (as on stella_dev, a06484e1f).  The records are kept on the donors' ranks, so
@@ -355,7 +355,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
     std::vector<int> moved;
     for(ssc_star& t : S) {
         int ok = !t.active;
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION /* the parent forms no star until its density is recomputed, then for a fraction of its free-fall time, whether or not the draw got its gas */
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64) /* the parent forms no star until its density is recomputed, then for a fraction of its free-fall time, whether or not the draw got its gas */
         CellP[t.parent].SingleStarSpawnBlock = 1;
         if(All.SFCooldownFreeFallFraction > 0) {CellP[t.parent].SingleStarSFCooldown = All.SFCooldownFreeFallFraction * sqrt(3. * M_PI / (32. * All.G * t.rho_form * All.cf_a3inv));}
 #endif
@@ -363,7 +363,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
             double M = (double)t.N_got * mu;
             ESTEP_BOOK(EBK_SF_STAR_KIN, -0.5 * P[t.i].Mass * P[t.i].Vel.norm_sq() * All.cf_a2inv);
             P[t.i].Mass = M;
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
             SingleStars.M_birth[single_star_slot(P[t.i].StarIdx)] = M * UNIT_MASS_IN_SOLAR;
 #endif
             for(int k = 0; k < 3; k++) {P[t.i].Vel[k] = (double)t.p[k] * ssc_pow2_at_least(t.N_drawn * mu) * ldexp(1.0, -60) / M;}
@@ -371,11 +371,11 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
 #ifdef METALS
             for(int k = 0; k < NUM_METAL_SPECIES; k++) {P[t.i].Metallicity[k] = (double)t.Z[k] * ssc_pow2_at_least(t.N_drawn * mu) * ldexp(1.0, -100) / M;}
             SingleStars.Z_birth[single_star_slot(P[t.i].StarIdx)] = P[t.i].Metallicity[0];
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
             if(!popIII_gas_is_pristine(P[t.i].Metallicity[0], All.PopIII_Zcrit_solar * All.SolarAbundances[0])) {SingleStars.popIII[single_star_slot(P[t.i].StarIdx)] = 0;} /* collected above Z_crit: keeps its mass, labelled Pop II */
 #endif
 #endif
-#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
             single_star_birth_record_add(t.i, t.parent, t.M_drawn, t.rho_form);
 #endif
             moved.push_back(t.i); M_collected_here += M;
@@ -391,7 +391,7 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
                          t.M_drawn, (double)t.N_got * mu * UNIT_MASS_IN_SOLAR, t.R, (double)t.passes, (double)ok, (double)t.n_split, (double)t.n_remote, t.rho_form};
         rows.insert(rows.end(), row, row + SSC_LOG_COLS);
     }
-#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_SINGLE_STARS_SF_CRITERION)
+#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && (GALSF_RESOLVEDISM_SF_CRITERION & 64)
     for(int j : net_donors) { /* every donor is blocked and cools down as the parent does */
         double t_cool = (CellP[j].Density > 0) ? All.SFCooldownFreeFallFraction * sqrt(3. * M_PI / (32. * All.G * CellP[j].Density * All.cf_a3inv)) : 0;
         SINGLE_STAR_CHECK("donor_cooldown", CellP[j].SingleStarSpawnBlock == 1 && CellP[j].SingleStarSFCooldown >= (1 - 1.0e-12) * t_cool,
@@ -466,10 +466,10 @@ void single_star_attach_to_new_star(int i_star, int i, double M_drawn)
 #endif
     force_tree_note_type_presence(i_star);
     struct single_star_record r; memset(&r, 0, sizeof(r)); r.M_drawn = M_drawn;
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     r.rho_birth = (float)(CellP[i].Density * All.cf_a3inv); /* physical */
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
     r.popIII = popIII_gas_is_pristine(P[i].Metallicity[0], All.PopIII_Zcrit_solar * All.SolarAbundances[0]) ? 1 : 0; /* the Pop III channel drew it */
 #endif
     P[i_star].StarIdx = single_star_record_new(&r);
@@ -508,4 +508,4 @@ int single_star_test_births(int stars_spawned)
 }
 #endif
 
-#endif /* GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS */
+#endif /* GALSF_RESOLVEDISM_SAMPLE_IMF */

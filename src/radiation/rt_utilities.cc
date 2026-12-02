@@ -61,7 +61,7 @@
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING) || (defined(RT_CHEM_PHOTOION) && defined(GALSF))
 double particle_ionizing_luminosity_in_cgs(long i)
 {
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
     if(P[i].StarIdx > 0) {return single_star_ionizing_luminosity_cgs((int)i);} /* single star: table ionising luminosity */
 #endif
     return particle_ionizing_luminosity_in_cgs_core(i, P);
@@ -128,7 +128,7 @@ void rt_define_effective_frequencies_in_bands(void)
     k=RT_FREQ_BIN_NUV; rhd_bins_nu_max_ev[k]=6.; /* disjoint bands: 6-8 eV is carried by the generic bin */
     k=RT_FREQ_BIN_GENERIC_USER_FREQ; rhd_bins_nu_min_ev[k]=6.; rhd_bins_nu_max_ev[k]=8.;
 #endif
-#ifdef GALSF_SINGLE_STARS_RT_TABLE_BANDS
+#ifdef GALSF_RESOLVEDISM_RT_TABLE_BANDS
     k=RT_FREQ_BIN_NUV; rhd_bins_nu_min_ev[k]=6.; rhd_bins_nu_max_ev[k]=8.; /* with the photoelectric bin the 6-13.6 eV of G0 */
 #endif
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE

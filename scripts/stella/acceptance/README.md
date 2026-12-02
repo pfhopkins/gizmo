@@ -10,9 +10,9 @@ Three problems, two physics sets each; the Configs are complete (every switch of
 | tall box | `Config_set{1,2}_tallbox.sh` | `tallbox.params` | `tallbox` (Hu+21 patch, 1 Msun cells) |
 
 - set 2: the complete Stella model, the same switches as `../Config_stella_{cloud,default,tallbox}.sh`.
-- set 1: set 2 without stellar winds (`GALSF_SINGLE_STARS_WINDS`), radiation pressure (`GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS`, and
-  what it derives) and Type Ia supernovae (`GALSF_SINGLE_STARS_TYPE_IA`, `GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER`). It has
-  no `STELLA_DEFAULTS` line, since that always sets `GALSF_SINGLE_STARS_TYPE_IA`; its other flags are written out.
+- set 1: set 2 without stellar winds (`GALSF_RESOLVEDISM_WINDS`), radiation pressure (`GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS`, and
+  what it derives) and Type Ia supernovae (`GALSF_RESOLVEDISM_TYPE_IA`, `GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER`). It has
+  no `STELLA_DEFAULTS` line, since that always sets `GALSF_RESOLVEDISM_TYPE_IA`; its other flags are written out.
 
 The parameter files are the same for both sets. `TimeLimitCPU` is machine-specific (set for the job limit of the machine the
 runs were made on), as is `MaxMemSize`, which this tree does not read and the files do not set. Copy the tables

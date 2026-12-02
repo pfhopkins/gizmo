@@ -48,7 +48,7 @@ static const int estep_stage_exact[] = {
 #else
     0,
 #endif
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) /* the single-star spawn and gas collection book their changes; other SF paths do not yet */
+#if defined(GALSF_RESOLVEDISM) /* the single-star spawn and gas collection book their changes; other SF paths do not yet */
     1,
 #else
     0,

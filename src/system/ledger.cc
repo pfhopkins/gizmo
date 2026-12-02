@@ -296,7 +296,7 @@ void ledger_step_checkpoint(const char *tag)
     enum {N_SCALAR = 8}; /* M_gas, M_stars, MZ_gas, MZ_stars, net yield (cumulative rows of this rank), diffusion exchange in flight, mass and metals gone through an outflow face */
 #ifdef LEDGER_SLOTS
     enum {EL_GAS, EL_STARS, EL_NET, EL_OUT, EL_TO_GAS, EL_N}; /* per slot: gas, stars, booked net yield, gone through an outflow face, booked into the gas */
-#ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
+#ifdef GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS
     enum {OC_ABOVE, OC_NEG, OC_EXCESS, OC_FRESH, OC_RBAD, OC_N}; /* origin labels: cells with labels above Z, with a label < 0, labelled mass above Z; cells with fresh yields above Z, with recycled fractions out of order */
     const int n_oc0 = N_SCALAR + EL_N * NUM_METAL_SPECIES, n_red = n_oc0 + OC_N;
 #else
@@ -315,15 +315,15 @@ void ledger_step_checkpoint(const char *tag)
             long double *el = &loc[N_SCALAR + ((P[i].Type == 0) ? EL_GAS : EL_STARS) * NUM_METAL_SPECIES];
             for(int k = 0; k < NUM_METAL_SPECIES; k++) {el[k] += (long double) P[i].Mass * P[i].Metallicity[k];}
         }
-#ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
+#ifdef GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS
         if(P[i].Type == 0) { /* the per-cell bounds of the labels */
-            const MyFloat *F = &P[i].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET];
+            const MyFloat *F = &P[i].Metallicity[GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET];
             double fsum = 0, fresh = 0; int neg = 0, rbad = 0;
-            for(int c = 0; c < GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS; c++) {if(c < 4) {fsum += F[c];} else if(c < 8) {fresh += F[c];} if(F[c] < 0) {neg = 1;}}
+            for(int c = 0; c < GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS; c++) {if(c < 4) {fsum += F[c];} else if(c < 8) {fresh += F[c];} if(F[c] < 0) {neg = 1;}}
             if(fsum > P[i].Metallicity[0] + 1.0e-12) {loc[n_oc0 + OC_ABOVE] += 1; loc[n_oc0 + OC_EXCESS] += (long double) P[i].Mass * (fsum - P[i].Metallicity[0]);} /* more labelled metal than metal */
             loc[n_oc0 + OC_NEG] += neg;
             if(fresh > P[i].Metallicity[0] + 1.0e-12) {loc[n_oc0 + OC_FRESH] += 1;} /* more fresh yields than metal */
-            for(int c = 8; c < GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS; c++) {if(F[c] > ((c == 8) ? 1.0 : (double) F[c-1]) + 1.0e-12 || F[c] < -1.0e-12) {rbad = 1;}}
+            for(int c = 8; c < GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS; c++) {if(F[c] > ((c == 8) ? 1.0 : (double) F[c-1]) + 1.0e-12 || F[c] < -1.0e-12) {rbad = 1;}}
             loc[n_oc0 + OC_RBAD] += rbad;
         }
 #endif
@@ -336,7 +336,7 @@ void ledger_step_checkpoint(const char *tag)
         loc[6] = (long double) ledger_value(&ledger_total[LEDGER_M_OUTFLOW]); loc[7] = (long double) ledger_value(&ledger_total[LEDGER_MZ_OUTFLOW]);
     }
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
     if(ledger_thread) {
         for(int t = 0; t < ledger_nthreads; t++) {for(int r = 0; r < LEDGER_NROWS; r++) {ledger_merge(&ledger_total[r], &ledger_thread[(size_t) t * LEDGER_NROWS + r]);}}
         loc[4] = (long double) ledger_value(&ledger_total[LEDGER_MZ_FB_TO_GAS]) - (long double) ledger_value(&ledger_total[LEDGER_MZ_STARS_LOST]);
@@ -401,17 +401,17 @@ void ledger_step_checkpoint(const char *tag)
         }
         last_L = L;
     }
-#ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
+#ifdef GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS
     { /* metal-origin ledger per label slot (mass_balance_origin.txt, the format of stella_dev): L = labelled mass in the gas - booked
          into the gas + taken out of it, constant to round-off. Here the stars carry the labels of their birth gas, so taken out =
          what the stars hold + what they returned (booked as taken from stars) + what left through an outflow face; L is then the
          slot's closure of mass_balance_elements.txt */
-        const int NL = GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS, o0 = GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET;
+        const int NL = GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS, o0 = GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET;
         const long double *el = &glob[N_SCALAR];
-        static long double last_OL[GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS]; static int have_OL = 0; static double last_cnt[OC_N] = {0};
+        static long double last_OL[GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS]; static int have_OL = 0; static double last_cnt[OC_N] = {0};
         static const char *ch_name[12] = {"SN", "AGB", "Wind", "Ia", "fSN", "fAGB", "fWnd", "fIa", "rec1", "rec2", "rec3", "rec+"};
-        long double gas[GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS], OL[GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS];
-        double rel[GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS], cnt[OC_N], worst_rel = 0; int worst = -1;
+        long double gas[GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS], OL[GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS];
+        double rel[GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS], cnt[OC_N], worst_rel = 0; int worst = -1;
         for(int c = 0; c < NL; c++) {
             const int k = o0 + c;
             long double booked_in = el[EL_TO_GAS * NUM_METAL_SPECIES + k], from_stars = booked_in - el[EL_NET * NUM_METAL_SPECIES + k];
@@ -436,8 +436,8 @@ void ledger_step_checkpoint(const char *tag)
                     fprintf(f, "### returned, outflow. The labels diffuse only with METALS_EXACT_PAIRWISE_EXCHANGE. After a start from a single-precision snapshot cells that are almost fully labelled can\n");
                     fprintf(f, "### count as above Z (labels and Z are rounded separately). The first checkpoint after a restart is logged: its L (17-20) shows the ledger came through.\n");
                     fprintf(f, "###  (1) call_num  (2) tag  (3) t  (4) worst channel  (5) its dL/S  (6-9) dL/S SN AGB Wind Ia  (10-13) gas mass by channel  (14) cells with sum of labels > Z + 1e-12  (15) cells with a label < 0  (16) labelled mass above Z  (17-20) L by channel (0 through a run that began without labels, restarts included)\n");
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
-                    fprintf(f, "### GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS: each block above has %d columns, not 4: SN AGB Wind Ia, then fresh yields fSN fAGB fWnd fIa, then mass that has been in a star >= 1..%d times; (6+%d..) gas, then counts, then L, then cells with fresh yields > Z + 1e-12, cells with recycled fractions not 1 >= rec1 >= rec2 .. >= 0 (1e-12)\n", NL, GALSF_SINGLE_STARS_RECYCLING_GENERATIONS, NL);
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+                    fprintf(f, "### STELLA_ORIGIN_LABELS_THROUGH_STARS: each block above has %d columns, not 4: SN AGB Wind Ia, then fresh yields fSN fAGB fWnd fIa, then mass that has been in a star >= 1..%d times; (6+%d..) gas, then counts, then L, then cells with fresh yields > Z + 1e-12, cells with recycled fractions not 1 >= rec1 >= rec2 .. >= 0 (1e-12)\n", NL, STELLA_RECYCLING_GENERATIONS, NL);
 #endif
                 }
                 fprintf(f, "%8lld  %-22s  %.10e  %-4s  %+.6e", calls, tag, All.Time, ch_name[worst < 12 ? worst : 11], worst_rel);
@@ -445,7 +445,7 @@ void ledger_step_checkpoint(const char *tag)
                 for(int c = 0; c < NL; c++) {fprintf(f, "  %.10e", (double) gas[c]);}
                 fprintf(f, "  %.0f  %.0f  %.6e", cnt[OC_ABOVE], cnt[OC_NEG], cnt[OC_EXCESS]);
                 for(int c = 0; c < NL; c++) {fprintf(f, "  %+.6e", (double) OL[c]);}
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
                 fprintf(f, "  %.0f  %.0f", cnt[OC_FRESH], cnt[OC_RBAD]);
 #endif
                 fprintf(f, "\n"); fclose(f);

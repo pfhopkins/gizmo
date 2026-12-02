@@ -14,7 +14,7 @@
 #include "../declarations/allvars.h"
 #include "stellar_evolution_tables.h"
 
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
 
 #define STELLAR_TABLES_REF "e3a707aa142f3096010085c9c9f79175d94b3ae2" /* stella-tables commit; keep in step with scripts/get_stella_tables.sh */
 
@@ -135,4 +135,4 @@ int stellar_tables_verify(const std::vector<std::string> &paths)
     return bad;
 }
 
-#endif /* GALSF_SINGLE_STARS_EVOLUTION_TABLES */
+#endif /* GALSF_RESOLVEDISM_STELLAR_TABLES */

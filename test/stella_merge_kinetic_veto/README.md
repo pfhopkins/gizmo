@@ -4,7 +4,7 @@ A gas merge keeps momentum, so the pair's centre-of-mass kinetic energy (1/2) mu
 returns it as heat (`merge_particles_ij`). Where that energy dominates, the merge acts as an unresolved shock whose heat
 cooling then radiates. `MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION` refuses a merge when KE_com / (KE_com + E_light) exceeds
 `MERGE_SPLIT_MAX_KINETIC_DISSIPATION_FRACTION` (0.5), E_light the thermal plus magnetic energy of the lighter cell. In Stella
-builds (`GALSF_SINGLE_STARS_FROM_IMF`) it is on for every gas merge, as on stella_dev (fix/stella-merge-energy 530136337);
+builds (`GALSF_RESOLVEDISM`) it is on for every gas merge, as on stella_dev (fix/stella-merge-energy 530136337);
 elsewhere it acts on spawned cells only, as before. `MERGE_SPLIT_ALLOW_KINETIC_DISSIPATION` switches it off.
 
 Problem: the Stella cloud flags (`scripts/stella/Config_stella_cloud.sh`) plus `TEST_GAS_ENERGY_LEDGER_OUTPUT`; 16^3 lattice of

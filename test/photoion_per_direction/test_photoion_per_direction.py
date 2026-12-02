@@ -392,7 +392,7 @@ def test_run_shorter_than_the_photoionisation_step(built):
     assert (until >= t).sum() > 0
 
 
-SFCUT = ("GALSF_SINGLE_STARS_SF_CRITERION", "GALSF_SINGLE_STARS_SF_INSTANT_ABOVE_DENSITY")
+SFCUT = ("GALSF_RESOLVEDISM_SAMPLE_IMF", "GALSF_SFR_CRITERION=(64)", "GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF")
 
 
 @pytest.fixture(scope="module")

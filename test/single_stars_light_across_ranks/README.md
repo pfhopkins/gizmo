@@ -3,9 +3,9 @@
 A star that starts to shine or goes dark between tree builds should light the gas the same on every rank. By default
 (Phil's bounded staleness, Uli 2026-11-19) other ranks see it through the node copies of the last build and the ranks disagree
 until the next build; `test_default_light_causes_no_tree_build` measures by how much (printed, not a bar). The opt-in
-`GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES` (GKS-95 option c) adds such a change, or a drift of more than 1 % of a star's own
+`GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES` (GKS-95 option c) adds such a change, or a drift of more than 1 % of a star's own
 light, up the star's node chain and sends it only to the ranks holding copies of those nodes or of the star's leaf; no build.
-The opt-in `GALSF_SINGLE_STARS_LIGHT_REFRESHES_TREE` refreshes the node luminosities (one rank) or rebuilds the tree (several).
+The opt-in `GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE` refreshes the node luminosities (one rank) or rebuilds the tree (several).
 
 Problem: 16^3 lattice of 1 Msun cells at n_H = 1 (thin), SGChem network 5, TreeCol band fluxes from the gravity walk,
 radiation pressure per cell, 2 kyr, no tree or domain rebuild after the start (`DomainBuild_ActiveFraction`,
@@ -27,7 +27,7 @@ Inputs: `SUNDIALS_DIR`; tables from `GIZMO_STELLA_TABLES_DIR` (else `scripts/get
 - `test_default_light_causes_no_tree_build` (2, 4 ranks; default build): bar set before the run: `switch` has as many tree
   builds as `control`. The ranks' disagreement (G0_FUV, momentum per step against 1 rank) and the faint group's deviation from
   the rebuild-every-step reference are printed: the documented default behaviour, not bars.
-- `test_node_copies_ranks_agree` (2, 4 ranks; `GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES`): bars set before the run: as many
+- `test_node_copies_ranks_agree` (2, 4 ranks; `GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES`): bars set before the run: as many
   builds in `switch` as in `control`; G0_FUV and the momentum per step of N ranks agree with 1 rank within the bar of
   `test_light_switch_seen_across_ranks`.
 - `test_node_copies_match_refresh` (1, 2, 4 ranks): the final G0_FUV of `switch` with the node-copy updates agrees with the

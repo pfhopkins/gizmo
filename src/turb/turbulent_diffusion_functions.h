@@ -70,11 +70,11 @@ void turb_diff_metals_compute_pair(
 #endif
     for(int k_species=0; k_species<NUM_METAL_SPECIES; k_species++)
     {
-#ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-        if(k_species >= GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET && k_species < GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + GALSF_SINGLE_STARS_METAL_ORIGIN_METAL_LABELS) {continue;} /* the metal labels have no flux of their own: they move with the total-Z exchange below */
+#ifdef GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS
+        if(k_species >= GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET && k_species < GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + GALSF_RESOLVEDISM_METAL_ORIGIN_METAL_LABELS) {continue;} /* the metal labels have no flux of their own: they move with the total-Z exchange below */
 #endif
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
-        const int recycled_fraction = (k_species >= GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + 8 && k_species < GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS); /* own flux on the direct gradient, bounded below */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        const int recycled_fraction = (k_species >= GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + 8 && k_species < GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS); /* own flux on the direct gradient, bounded below */
 #else
         const int recycled_fraction = 0;
 #endif
@@ -134,7 +134,7 @@ void turb_diff_metals_compute_pair(
         (void)recycled_fraction;
     }
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
-#ifdef GALSF_SINGLE_STARS_27_ELEMENT_YIELDS
+#ifdef GALSF_RESOLVEDISM_METALS_INDIVIDUAL
     cmag_slot[0] = 0;
     for(int k = 2; k <= NUM_LIVE_ELEMENT_SPECIES; k++) {cmag_slot[0] += cmag_slot[k];} /* slot 1 is He */
     for(int k = 0; k < 16; k++) {cmag_slot[0] += cmag_slot[METALS_EXTRA_PASSIVE_SPECIES_OFFSET + k];}
@@ -143,8 +143,8 @@ void turb_diff_metals_compute_pair(
        slot 0 the sum of the metal slots. The apply loop's floor at zero then never acts on the diffusive exchange */
     double td_s = 1;
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
-        if(k >= GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + 8 && k < GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS) {continue;} /* the recycled fractions have their own bound below */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        if(k >= GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + 8 && k < GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS) {continue;} /* the recycled fractions have their own bound below */
 #endif
         const double a = cmag_slot[k];
         if(a == 0) {continue;}
@@ -154,24 +154,24 @@ void turb_diff_metals_compute_pair(
         if(fabs(a) * td_s > lim) {td_s = lim / fabs(a);}
     }
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
-        if(k >= GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + 8 && k < GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS) {continue;}
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+        if(k >= GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + 8 && k < GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS) {continue;}
 #endif
         cmag_slot[k] *= td_s;}
-#ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
+#ifdef GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS
     { /* the metal-origin labels move with the total-Z exchange, in the giving cell's proportions F_c / Z: each label's debit is
          then within the same bound as slot 0, and a cell never holds more labelled metal than metal */
         const double a0 = cmag_slot[0];
         const double z_d = (a0 > 0) ? Pj.Metallicity[0] : local.Metallicity[0]; /* a0 > 0: j gives */
         if(a0 != 0 && z_d > 0) {
-            for(int k = GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET; k < GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + GALSF_SINGLE_STARS_METAL_ORIGIN_METAL_LABELS; k++) {cmag_slot[k] = a0 * ((a0 > 0) ? Pj.Metallicity[k] : local.Metallicity[k]) / z_d;}
+            for(int k = GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET; k < GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + GALSF_RESOLVEDISM_METAL_ORIGIN_METAL_LABELS; k++) {cmag_slot[k] = a0 * ((a0 > 0) ? Pj.Metallicity[k] : local.Metallicity[k]) / z_d;}
         }
     }
 #endif
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
     { /* the recycled fractions F_g (slots 8..): one factor on the pair from the exclusive shares E_g = F_g - F_g+1 (E_0 = 1 - F_1,
          E_G = F_G); each cell gives at most its E_g / N of every share, so 1 >= F_1 >= F_2 >= ... >= 0 stays true */
-        const int G = GALSF_SINGLE_STARS_RECYCLING_GENERATIONS, r0 = GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + 8;
+        const int G = STELLA_RECYCLING_GENERATIONS, r0 = GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + 8;
         double r_s = 1;
         for(int g = 0; g <= G; g++) {
             const double a = ((g > 0) ? cmag_slot[r0 + g - 1] : 0) - ((g < G) ? cmag_slot[r0 + g] : 0); /* share g into i */

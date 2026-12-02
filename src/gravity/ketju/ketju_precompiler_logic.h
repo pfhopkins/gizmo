@@ -10,10 +10,10 @@
 #if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINK_PARTICLES)
 #define KETJU_SINKS /* Type-5 sinks (STARFORGE stars or BHs) carry KETJU spin and PN class */
 #endif
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
-#error "GALSF_SINGLE_STARS_FROM_IMF: stars merge only on contact; GALSF_MERGER_STARCLUSTER_PARTICLES merges by distance"
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
+#error "GALSF_RESOLVEDISM: stars merge only on contact; GALSF_MERGER_STARCLUSTER_PARTICLES merges by distance"
 #endif
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(SINGLE_STAR_SINK_DYNAMICS)
-#error "GALSF_SINGLE_STARS_FROM_IMF: stars merge only on contact; STARFORGE sink dynamics merges bound sinks within the softening"
+#if defined(GALSF_RESOLVEDISM) && defined(SINGLE_STAR_SINK_DYNAMICS)
+#error "GALSF_RESOLVEDISM: stars merge only on contact; STARFORGE sink dynamics merges bound sinks within the softening"
 #endif
 #endif /* KETJU_PRECOMPILER_LOGIC_H */

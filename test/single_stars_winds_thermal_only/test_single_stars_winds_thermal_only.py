@@ -1,4 +1,4 @@
-"""single_stars_winds_thermal_only: GALSF_SINGLE_STARS_WINDS_THERMAL_ONLY gives the mass-return mode no kick: the whole
+"""single_stars_winds_thermal_only: GALSF_RESOLVEDISM_WINDS_THERMAL_ONLY gives the mass-return mode no kick: the whole
 1/2 M v^2 of winds and AGB ejecta lands as heat, mass and metals as usual. 12^3 cells of 1 Msun, SGChem, 2 ranks, about
 100 yr; a 35 Msun star halfway through its life, or a 3 Msun star at its AGB death.
 

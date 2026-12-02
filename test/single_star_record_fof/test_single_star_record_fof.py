@@ -1,4 +1,4 @@
-"""single_star_record_fof test: the single-star records survive FOF + SUBFIND (GALSF_SINGLE_STARS_FROM_IMF with FOF, SUBFIND,
+"""single_star_record_fof test: the single-star records survive FOF + SUBFIND (GALSF_RESOLVEDISM with FOF, SUBFIND,
 FOF_UNIQUE_KEY_CHECK). SUBFIND ships particles between ranks with raw struct copies (subfind_distribute_particles, subfind_exchange),
 so a star's record has to travel with it. FOF and SUBFIND run at every snapshot (io.cc), 5 snapshots, 4 ranks, 64 stars of
 0.1-50 Msun in a 5.28 pc box with 8 gas clumps (8 FOF groups of at least 8 members, all handled by the serial SUBFIND code on

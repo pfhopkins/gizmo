@@ -536,7 +536,7 @@ enum {
   GIZMO_MEM_PARTICLE_SOA = 0,   /* P / CellP / WakeupDirty persistent particle storage (UVM) */
   GIZMO_MEM_TREE_NODES,         /* local + foreign tree-node arrays (UVM) */
   GIZMO_MEM_STL_TIMEBIN,        /* ActiveParticleList / Next- / PrevInTimeBin (host STL) */
-#if defined(GALSF_SINGLE_STARS_RECORDS) || defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM_RECORDS) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
   GIZMO_MEM_SINGLE_STARS,       /* single-star records, gas-collection sums, stellar-evolution tables (galaxy_sf/) */
 #endif
   GIZMO_MEM_NFAMILY
@@ -1141,14 +1141,14 @@ void single_star_record_publish(void); /* the star records' addresses into All.S
 #ifdef SGCHEM
 double sgchem_cr_ion_rate(int i, double G0); /* host: cell i (sgchem_cell.cc) */
 #endif
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_gas_collection);
 #ifdef ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR
 void recent_sfr_young_mass_add(double t_birth, double dm);
 double sgchem_recent_sfr_g0(void);
 #endif
 void single_star_attach_to_new_star(int i_star, int i, double M_drawn);
-#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
 void single_star_birth_record_add(int i, int iparent, double M_drawn_solar, double rho_form); /* star i just got its mass from the collection; iparent = the cell that spawned it (this rank), rho_form = its comoving density then */
 void single_star_birth_record_ejecta_cell(int j, int i); /* SN ejecta cell j was just made from star i */
 size_t single_star_birth_records_record_size(void);     /* restart file: bytes per record */
@@ -1177,7 +1177,7 @@ double st_return_driving_scale(void);
 GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(MyFloat gradrho[3], double rkern, double rho, double numngb_ndim, double include_h, int target, struct particle_data *pp = P);
 GIZMO_GPU_FUNCTION inline double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho, double rkern, double rho, double numngb_ndim, double include_h, int target, struct particle_data *pp = P) { return evaluate_NH_from_GradRho(const_cast<MyFloat*>(gradrho.data), rkern, rho, numngb_ndim, include_h, target, pp); }
 double evaluate_time_since_t_initial_in_Gyr(double t_initial);
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
 static inline double single_star_age_yr(int i) {return DMAX(evaluate_time_since_t_initial_in_Gyr(P[i].StellarAge), 0.) * 1.e9;} /* true time since birth: evaluate_stellar_age_Gyr is never below 1e4 yr */
 #endif
 
@@ -1190,18 +1190,18 @@ double calculate_individual_stellar_luminosity(double mdot, double mass, long i)
 double return_probability_of_this_forming_sink_from_seed_model(int i);
 
 void particle2in_addFB_fromstars(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
 double single_star_ionizing_luminosity_cgs(int i);
 double single_star_ionizing_photon_rate(int i);
 double single_star_ionizing_onset_yr(int i);
-#if defined(GALSF_SINGLE_STARS_LIGHT_REFRESHES_TREE) || defined(GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES)
+#if defined(GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE) || defined(GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES)
 #define SINGLE_STAR_TREE_LUM_TOL 1.e-2 /* a star's band luminosity may drift this fraction of its own before the nodes follow it */
 #endif
-#ifdef GALSF_SINGLE_STARS_LIGHT_REFRESHES_TREE
+#ifdef GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE
 void single_star_light_switch_check(void);
 void single_star_tree_lum_store(void);
 #endif
-#ifdef GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES
+#ifdef GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES
 void single_star_tree_lum_set_from_build(void);
 int single_star_light_exchange_scan(double tol);
 void single_star_light_exchange(void);
@@ -1219,12 +1219,12 @@ size_t photoion_front_record_bytes(void);
 void *photoion_front_table(int n);
 void photoion_halve_timeline(void);
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
 double single_star_eventrates(int i, double dt);
 double single_star_max_timestep(int p);
 void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
 double single_star_ejecta_mass_this_step(int i);
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
 double single_star_ia_convert_mass(int i, int fb_loop_iteration);
 void single_star_ia_conversion_book(const double *dmz, int n_clamped);
 void single_star_ia_conversion_output(void);
@@ -1236,14 +1236,14 @@ void single_star_feedback_set_log_rows(int any);
 #ifdef HOT_GAS_TIMESTEP_SYNC
 extern int HotGasSyncArmed;
 #endif
-#ifdef GALSF_SINGLE_STARS_SN_EJECTA_CELL
+#ifdef GALSF_RESOLVEDISM_SN_SPAWN
 int single_star_ejecta_cell_pending(int i);
 void single_star_ejecta_cell_payload(int i, struct addFB_evaluate_data_in_ *in, double *E_code);
 void single_star_ejecta_cell_done(int i, double M_ejecta);
 void single_star_ejecta_cells_flush(void);
 #endif
 int single_star_feedback_uncoupled(const int *list, int n, int *out);
-#ifdef GALSF_SINGLE_STARS_EVENT_LOGS
+#ifdef GALSF_RESOLVEDISM_EVENT_LOGS
 void single_star_event_logs_write(void);
 void single_star_sfr_windows_write(void);
 #endif
@@ -1251,11 +1251,11 @@ void single_star_sfr_windows_write(void);
 #ifdef RESOLVEDISM_HOTSYNC_CLAMP
 extern int HotsyncClampArmed;
 #endif
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
 enum {SINGLE_STAR_BAND_PE, SINGLE_STAR_BAND_LW, SINGLE_STAR_BAND_68, SINGLE_STAR_BAND_NUV, SINGLE_STAR_BAND_OPT, SINGLE_STAR_BAND_ION_H0, SINGLE_STAR_BAND_ION_HE0, SINGLE_STAR_BAND_ION_HE1, SINGLE_STAR_BAND_ION_HE2, SINGLE_STAR_BAND_Q, SINGLE_STAR_NBANDS}; /* Q: photons/s */
 int single_star_band_luminosities_cgs(int i, double *L, double *L_bol); /* host only */
 #endif
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
 int single_star_rt_band_luminosities(int i, int mode, double *lum, struct particle_data *pp); /* host only */
 #endif
 #ifdef SINGLE_STAR_ION_PHOTON_ENERGY_FROM_TABLES
@@ -1499,12 +1499,12 @@ GIZMO_GPU_FUNCTION double cr_get_source_shieldfac(int i, struct particle_data *p
 #else
 #define LEDGER_ROWS_FB(X)
 #endif
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
 #define LEDGER_ROWS_IA_CONVERSION(X) X(LEDGER_MZ_IA_CONVERSION, "MZ_ia_conversion_Msun", UNIT_MASS_IN_SOLAR, 0)
 #else
 #define LEDGER_ROWS_IA_CONVERSION(X)
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
 #define LEDGER_ROWS_SINGLE_STARS(X) X(LEDGER_M_EJECTA, "M_single_star_ejecta_Msun", UNIT_MASS_IN_SOLAR, 0) \
     X(LEDGER_MZ_EJECTA, "MZ_single_star_ejecta_Msun", UNIT_MASS_IN_SOLAR, 0) X(LEDGER_M_REMNANT_RESET, "M_remnant_reset_Msun", UNIT_MASS_IN_SOLAR, 0) \
     X(LEDGER_MZ_STARS_LOST, "MZ_stars_lost_Msun", UNIT_MASS_IN_SOLAR, 0) X(LEDGER_E_EJECTA, "E_single_star_ejecta_erg", UNIT_ENERGY_IN_CGS, 0) LEDGER_ROWS_IA_CONVERSION(X)
@@ -1622,7 +1622,7 @@ void ledger_restart_io(void (*io)(void *, size_t, int), int modus);
 void ledger_step_checkpoint(const char *tag);
 long long ledger_step_ncalls(void);
 #define LEDGER_STEP(tag) ledger_step_checkpoint(tag)
-#if defined(METALS) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_FB_MECHANICAL)
+#if defined(METALS) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
 #define LEDGER_SLOTS /* element ledger: per metal slot, mass deposited into gas by feedback and taken from stars (mass_balance_elements.txt) */
 enum {LEDGER_SLOT_TO_GAS, LEDGER_SLOT_FROM_STARS, LEDGER_SLOT_OUTFLOW, LEDGER_SLOT_ROWS};
 void ledger_add_slot(int row, int k, double x);

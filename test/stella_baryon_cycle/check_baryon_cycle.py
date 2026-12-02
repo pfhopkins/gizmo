@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Checks of the baryon-cycle flags (GALSF_SINGLE_STARS_BIRTH_RECORDS, GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS) on a run with
+"""Checks of the baryon-cycle flags (STELLA_WRITE_STAR_BIRTH_RECORDS, STELLA_ORIGIN_LABELS_THROUGH_STARS) on a run with
 star formation and feedback. The origin labels are the Metallicity columns keyed -4, -5, ... (Header Metals_Atomic_Number_Or_Key),
 in gas and stars alike; the stars' columns are the labels they inherited at birth. The SN ejecta-cell modes read the ORIGINSPAWN
 lines that TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS prints to stdout.
   same OUT_A OUT_B            : every snapshot dataset and header attribute identical (flags-off twin)
-  run OUT NSLOTS              : run with GALSF_SINGLE_STARS_BIRTH_RECORDS and GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
+  run OUT NSLOTS              : run with STELLA_WRITE_STAR_BIRTH_RECORDS and STELLA_ORIGIN_LABELS_THROUGH_STARS
   roundtrip SNAP CONVERTED [nolabels] : Metallicity (labels included), Masses, keys of gas and stars bitwise equal
   ledger OUT [SLOT ...]       : origin ledger over all slots, bounds per cell; the listed slots hold gas mass at the end
   spawn OUT LOG               : SN ejecta cells (ORIGINSPAWN lines): slots from the star's birth labels; star labels = record = snapshot

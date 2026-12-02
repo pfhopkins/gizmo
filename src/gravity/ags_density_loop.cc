@@ -403,7 +403,7 @@ void ags_density(void)
             if((P[i].Mass > 0) && (P[i].AGS_KernelRadius > 0) && (P[i].NumNgb > 0)) {
                 double minsoft = ags_return_minsoft(i);
                 double maxsoft = ags_return_maxsoft(i);
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
                 const double minsoft_floor = minsoft;
 #endif
                 minsoft = DMAX(minsoft, AGS_Prev[i] * AGS_DSOFT_TOL);
@@ -411,7 +411,7 @@ void ags_density(void)
 #ifdef AGS_ZETA_IN_FORCE
                 P[i].AGS_zeta = 1;   /* the pair sum is taken by AGSForce_calc, which multiplies it into what this pass stores */
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF /* zeta is kept at the softening floor itself, as the gravity walk uses it there */
+#ifdef GALSF_RESOLVEDISM /* zeta is kept at the softening floor itself, as the gravity walk uses it there */
                 const int held_at_minsoft = (P[i].AGS_KernelRadius <= minsoft) && (minsoft > minsoft_floor);
 #else
                 const int held_at_minsoft = (P[i].AGS_KernelRadius <= minsoft);

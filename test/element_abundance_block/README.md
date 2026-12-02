@@ -1,6 +1,6 @@
 # element_abundance_block
 
-`GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK` (with `GALSF_SINGLE_STARS_27_ELEMENT_YIELDS`): the `ElementAbundance` block holds
+`GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK` (with `GALSF_RESOLVEDISM_METALS_INDIVIDUAL`): the `ElementAbundance` block holds
 the 27 element mass fractions H..Zn of a gas cell or star (H = 1 minus the rest). A snapshot restart (start flag 2) reads it
 into the metal slots (FIRE slots 1-10 for He, C, N, O, Ne, Mg, Si, S, Ca, Fe and the 16 extra slots for the other elements; total
 Z = the sum over C..Zn); the block follows `Metallicity` in the read order and wins over it. Snapshots write it back from the

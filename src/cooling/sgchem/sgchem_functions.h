@@ -310,7 +310,7 @@ KOKKOS_INLINE_FUNCTION double sgchem_radioactive_ion_rate(const struct particle_
     double zeta = 0;
 #ifdef METALS
     zeta += 1.e-21 * pp[i].Metallicity[0] / All.SolarAbundances[0];
-#if (NUM_METAL_SPECIES_BASE > 10)
+#if (NUM_METAL_SPECIES_BASE > 10) && (defined(COSMIC_RAY_FLUID) || defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL)) /* short-lived radioisotopes scaled to Fe: always with the CR fluid (its share of Get_CosmicRayIonizationRate_cgs), with the attenuated background only for the 27-element metals */
     zeta += 1.e-19 * pp[i].Metallicity[10] / All.SolarAbundances[10];
 #endif
 #endif
@@ -387,7 +387,7 @@ KOKKOS_INLINE_FUNCTION void sgchem_treecol_photoion_rates(const struct particle_
 #endif
 
 #ifdef RADTRANSFER
-/* SGChem reads the moment solver's bins (GALSF_SINGLE_STARS_RT_TABLE_BANDS): G0, G0_LW and G0_dust; the band law matches
+/* SGChem reads the moment solver's bins (GALSF_RESOLVEDISM_RT_TABLE_BANDS): G0, G0_LW and G0_dust; the band law matches
    rt_kappa, so the transported field arrives attenuated */
 
 /* energy density of bin k [erg/cm^3] */

@@ -1,7 +1,7 @@
 # single_stars_metal_origin
 
-`GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS`: four extra passive metal slots, after the 16 extra elements of
-`GALSF_SINGLE_STARS_27_ELEMENT_YIELDS`, carry the metal mass fraction each single-star source brought into a cell: SN, AGB
+`GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS`: four extra passive metal slots, after the 16 extra elements of
+`GALSF_RESOLVEDISM_METALS_INDIVIDUAL`, carry the metal mass fraction each single-star source brought into a cell: SN, AGB
 deaths, winds, Type Ia (Metallicity columns 27-30 in this build, labelled -4, -5, -6, -7 in the snapshot header attribute
 `Metals_Atomic_Number_Or_Key`). The feedback loop deposits them like every other slot; they are carried, mixed by mass on merges, copied on splits and
 written by the existing metal machinery. They have no diffusive flux of their own: with turbulent metal diffusion and
@@ -9,7 +9,7 @@ the exact pairwise exchange they move with the total-metal exchange in the givin
 metal diffusion).
 
 Build: the `single_stars_metals` build (SGChem network 5, single stars from the tables, Type Ia with the test-only rate
-multiplier) with `GALSF_SINGLE_STARS_27_ELEMENT_YIELDS` and the switch (31 metal slots). Problem: the 16^3 lattice of
+multiplier) with `GALSF_RESOLVEDISM_METALS_INDIVIDUAL` and the switch (31 metal slots). Problem: the 16^3 lattice of
 1 Msun cells at n_H = 10 cm^-3, 100 K, the tables' solar composition, and the four stars of `single_stars_metals`, each
 in its own octant: a 20 Msun core collapse, a 3 Msun AGB death (its white dwarf then explodes as a Type Ia), a 1 Gyr
 white dwarf (Type Ia at once), a 35 Msun star 1 Myr old (winds). 5e-3 time units (4.9 kyr), 2 ranks.

@@ -3,7 +3,7 @@
 /* Identity of a particle created from a parent (a spawned star, a split cell, an SN ejecta cell) and of a merged cell, in one
    place: shared by sfr_eff.cc, merge_split.cc and the unit test (templates on any struct with the identity fields).
    The generation counter rolls over after 30, so (ID, child number, generation) repeats after 31 children of one particle.
-   Structs with ID_wraps and ID_lineage (Stella builds, GALSF_SINGLE_STARS_FROM_IMF) also count the roll-overs and, once a
+   Structs with ID_wraps and ID_lineage (Stella builds, GALSF_RESOLVEDISM) also count the roll-overs and, once a
    lineage has rolled over, give each new particle a hash of its parent's state at creation (stella_dev 18150a30d, 5c11a92a9).
    Both enter the random-number key only when nonzero, so particles whose lineage never rolled over keep their streams. */
 #ifndef SINGLE_STAR_IDENTITY_H

@@ -1,6 +1,6 @@
 # single_stars_sf_instant_above_density
 
-`GALSF_SINGLE_STARS_SF_INSTANT_ABOVE_DENSITY` (parameter `nHcutoffSF`, cm^-3): every cell above that hydrogen number
+`GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF` (parameter `nHcutoffSF`, cm^-3): every cell above that hydrogen number
 density that is eligible for star formation (density threshold, cool-down) forms a single star in its step, with
 probability 1 and whatever the Jeans criterion and the rate say. The mass is drawn from the number-weighted Kroupa IMF
 (the mass-weighted draw accepted with M_min / M); the usual draw would give a 1/M-biased mass.

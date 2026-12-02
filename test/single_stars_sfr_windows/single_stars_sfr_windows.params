@@ -1,4 +1,4 @@
-% star-formation rate windows of the single stars (GALSF_SINGLE_STARS_EVENT_LOGS)
+% star-formation rate windows of the single stars (GALSF_RESOLVEDISM_EVENT_LOGS)
 InitCondFile                       snapshot
 OutputDir                          output
 TimeMax                            0.008

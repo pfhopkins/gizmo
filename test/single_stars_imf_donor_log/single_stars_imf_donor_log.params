@@ -1,4 +1,4 @@
-% per-donor log of the gas a new single star collects (GALSF_SINGLE_STARS_EVENT_LOGS)
+% per-donor log of the gas a new single star collects (GALSF_RESOLVEDISM_EVENT_LOGS)
 InitCondFile                       single_stars_collect_gas_ics
 OutputDir                          output
 TimeMax                            1e-5

@@ -1,6 +1,6 @@
 # single_star_record
 
-The compact record of IMF-sampled single stars (`GALSF_SINGLE_STARS_FROM_IMF`): drawn IMF mass and birth metallicity,
+The compact record of IMF-sampled single stars (`GALSF_RESOLVEDISM`): drawn IMF mass and birth metallicity,
 reached through `P[i].StarIdx`. It travels with its star in the domain exchange, is written to restart files and
 snapshots (`SingleStarDrawnMass`, `SingleStarBirthMetallicity`), and is read from initial conditions for stars with a
 drawn mass > 0. A star with a record is one physical star and is never merged.
@@ -14,7 +14,7 @@ Checks:
    to the initial conditions;
 2. a run stopped halfway and continued from its restart files ends with the same records;
 3. a 1-rank run ends with the same records;
-4. built with GALSF_SINGLE_STARS_EVOLUTION_TABLES (GIZMO_tables), the record also holds the birth density (
+4. built with GALSF_RESOLVEDISM_STELLAR_TABLES (GIZMO_tables), the record also holds the birth density (
    FormationDensity, a float: the physical parent-cell density at birth, set in single_star_attach_to_new_star); it
    follows the stars as in 1 and 2 on 4 ranks, bitwise.
 

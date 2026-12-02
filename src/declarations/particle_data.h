@@ -17,10 +17,10 @@ extern ALIGN(32) struct particle_data
 #else
     MyIDType ID_generation;
 #endif
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
     int StarIdx;                    /*!< single-star record slot + 1, 0 = none (galaxy_sf/single_star_record.h); in the padding after ID_generation */
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
     int ID_wraps;                   /*!< roll-overs of this particle's generation counter: part of its identity (and random streams) once > 0 */
     MyIDType ID_lineage;            /*!< hash of the parent's identity state at creation once the lineage has rolled over (0 before); galaxy_sf/single_star_identity.h */
 #endif
@@ -157,10 +157,10 @@ extern ALIGN(32) struct particle_data
 #endif
 #endif
 #ifdef GALSF_FB_MECHANICAL
-#ifdef GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER
-#define GALSF_SINGLE_STARS_IA_COMPANION_SHARE /* a Type Ia is the table's M_Ch of Ia matter: M_WD plus M_Ch - M_WD of the kernel gas converted in place */
+#ifdef GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER
+#define GALSF_RESOLVEDISM_IA_COMPANION_SHARE /* a Type Ia is the table's M_Ch of Ia matter: M_WD plus M_Ch - M_WD of the kernel gas converted in place */
 #endif
-#if defined(GALSF_SINGLE_STARS_SN_EJECTA_CELL) || defined(GALSF_SINGLE_STARS_IA_COMPANION_SHARE)
+#if defined(GALSF_RESOLVEDISM_SN_SPAWN) || defined(GALSF_RESOLVEDISM_IA_COMPANION_SHARE)
 #define AREA_WEIGHTED_SUM_HAS_KERNEL_GAS /* the ejecta cell test and the Type Ia companion share need the gas mass in the star's kernel */
 #endif
 #ifdef GALSF_FB_MECHANICAL_HEALPIX_WEIGHTS

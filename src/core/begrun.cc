@@ -13,7 +13,7 @@
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
 #include "../galaxy_sf/stellar_evolution_tables.h"
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) || defined(SGCHEM)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) || defined(SGCHEM)
 #include "../galaxy_sf/stella_tables_check.h"
 #endif
 #include "../sidm/dm_cooling_tables.h"   /* InitCool_dm() declaration only; the full dm_fluid_functions.h chain belongs in GPU_OBJS TUs where Kokkos_Core.hpp is in-scope, not in host TUs like this one */
@@ -102,7 +102,7 @@ void begrun(void)
 #endif
 
   read_parameter_file(ParameterFile);	/* ... read in parameters for this run */
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
   if(All.PopIII_IMF_Type < 0 || All.PopIII_IMF_Type > 1 || All.PopIII_IMF_Mmin < 0.09 || All.PopIII_IMF_Mmax > 500. || All.PopIII_IMF_Mmin >= All.PopIII_IMF_Mmax || All.PopIII_IMF_Mchar <= 0)
     {if(ThisTask == 0) {printf("PopIII IMF: type %d on [%g, %g] Msun, Mchar %g: type must be 0 or 1 and the range inside the stellar tables (0.09-500 Msun)\n", All.PopIII_IMF_Type, All.PopIII_IMF_Mmin, All.PopIII_IMF_Mmax, All.PopIII_IMF_Mchar);} endrun(6575);}
 #endif
@@ -316,7 +316,7 @@ void begrun(void)
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
     ledger_init(); /* before the restart files are read */
 #endif
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     stellar_evolution_tables_init();
     if(gizmo_poll_controlled_stop()) return;
     stellar_evolution_tables_load();
@@ -358,9 +358,9 @@ void begrun(void)
       All.GR_MetricTable = all.GR_MetricTable; All.GR_MetricTableN = all.GR_MetricTableN; All.GR_MetricTableLog = all.GR_MetricTableLog;
       strcpy(All.GR_MetricTableFile, all.GR_MetricTableFile);
 #endif
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
       All.StellarTablesDev = all.StellarTablesDev; /* the restart file holds the previous run's addresses: keep the tables loaded above */
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
       single_star_record_publish(); /* and the star records read above */
 #endif
 #endif
@@ -1134,7 +1134,7 @@ void open_outputfiles(void)
       fprintf(FdSfr,"%s   (3) Total star formation rate [SFR] summed over gas cells [code units] \n",prefix_char);
       fprintf(FdSfr,"%s   (4) Discretized mass formed / timestep, in solar masses per year \n",prefix_char);
       fprintf(FdSfr,"%s   (5) Total mass actually formed this timestep [code units] \n",prefix_char);
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
       fprintf(FdSfr,"%s Stella: rows are written on full-sync steps and (2), (4), (5) cover all steps since the previous row; (4) is (5) over that interval in Msun/yr, (5) the collected masses of the stars formed; (3) is the SFR at the row, in Msun/yr \n",prefix_char);
 #endif
   }
@@ -1970,7 +1970,7 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.TestNumStars;
         id[nt++] = INT;
 #endif
-#ifdef GALSF_SINGLE_STARS_INSTANT_SN_BEFORE_TIME
+#ifdef GALSF_RESOLVEDISM_INSTANT_SN
         strcpy(tag[nt], "TimeInstantSN");
         addr[nt] = &All.TimeInstantSN;
         id[nt++] = REAL;
@@ -1999,11 +1999,11 @@ void read_parameter_file(char *fname)
         id[nt++] = REAL;
 #endif
 
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         strcpy(tag[nt], "StellarTablesFile");
         addr[nt] = All.StellarTablesFile;
         id[nt++] = STRING;
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
         strcpy(tag[nt], "MaxStellarTimestep");
         addr[nt] = &All.MaxStellarTimestep;
         id[nt++] = REAL;
@@ -2634,12 +2634,12 @@ void read_parameter_file(char *fname)
             density given above. use the dimensionless SfEffPerFreeFall
             to calculate this */
 #endif
-#ifdef GALSF_SINGLE_STARS_STOCHASTIC_IMF
+#ifdef GALSF_RESOLVEDISM_STOCHASTIC_IMF
       strcpy(tag[nt], "MinMassIMF"); addr[nt] = &All.MinMassIMF; id[nt++] = REAL;
       strcpy(tag[nt], "MaxMassIMF"); addr[nt] = &All.MaxMassIMF; id[nt++] = REAL;
       strcpy(tag[nt], "MassPerStarIMF"); addr[nt] = &All.MassPerStarIMF; id[nt++] = REAL;
 #endif
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
       strcpy(tag[nt], "IMFSampleMinMass");
       addr[nt] = &All.IMFSampleMinMass;
       id[nt++] = REAL;
@@ -2648,7 +2648,7 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.SingleStarsRNGRealisation;
       id[nt++] = INT;
 #endif
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
       strcpy(tag[nt], "IMFSampleStellarMassCut");
       addr[nt] = &All.IMFSampleStellarMassCut;
       id[nt++] = REAL;
@@ -2662,7 +2662,7 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.DustGrowthCoulombFactor;
       id[nt++] = REAL;
 #endif
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
       strcpy(tag[nt], "FacSfThreshMJ");
       addr[nt] = &All.FacSfThreshMJ;
       id[nt++] = REAL;
@@ -2671,7 +2671,7 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.SFCooldownFreeFallFraction;
       id[nt++] = REAL;
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
       strcpy(tag[nt], "PopIII_Zcrit_solar"); addr[nt] = &All.PopIII_Zcrit_solar; id[nt++] = REAL;
       strcpy(tag[nt], "PopIII_nH_thresh"); addr[nt] = &All.PopIII_nH_thresh; id[nt++] = REAL;
       strcpy(tag[nt], "PopIII_xH2_min"); addr[nt] = &All.PopIII_xH2_min; id[nt++] = REAL;
@@ -2681,7 +2681,7 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "PopIII_IMF_Mmin"); addr[nt] = &All.PopIII_IMF_Mmin; id[nt++] = REAL;
       strcpy(tag[nt], "PopIII_IMF_Mmax"); addr[nt] = &All.PopIII_IMF_Mmax; id[nt++] = REAL;
 #endif
-#ifdef GALSF_SINGLE_STARS_SF_INSTANT_ABOVE_DENSITY
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
       strcpy(tag[nt], "nHcutoffSF");
       addr[nt] = &All.nHcutoffSF;
       id[nt++] = REAL;
@@ -3556,7 +3556,7 @@ void read_parameter_file(char *fname)
 #ifdef TURB_DIFFUSION
                 if(strcmp("TurbDiffusionCoefficient",tag[i])==0) {*((double *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: code was compiled with turbulent diffusion, so will default to calculating the coefficients without arbitrary re-normalization (i.e. user-specified additional coefficient/multipler=%g) \n",tag[i],alternate_tag[i],All.TurbDiffusion_Coefficient); continue;}
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
                 if(strcmp("PopIII_Zcrit_solar",tag[i])==0) {*((double *)addr[i])=1.e-4; printf("Tag %s not set in parameter file: defaulting to 1e-4 Zsun\n",tag[i]); continue;}
                 if(strcmp("PopIII_nH_thresh",tag[i])==0) {*((double *)addr[i])=1.e6; printf("Tag %s not set in parameter file: defaulting to 1e6 cm^-3\n",tag[i]); continue;}
                 if(strcmp("PopIII_xH2_min",tag[i])==0) {*((double *)addr[i])=1.e-3; printf("Tag %s not set in parameter file: defaulting to 1e-3\n",tag[i]); continue;}
@@ -3566,14 +3566,14 @@ void read_parameter_file(char *fname)
                 if(strcmp("PopIII_IMF_Mmin",tag[i])==0) {*((double *)addr[i])=1.; printf("Tag %s not set in parameter file: defaulting to 1 Msun\n",tag[i]); continue;}
                 if(strcmp("PopIII_IMF_Mmax",tag[i])==0) {*((double *)addr[i])=300.; printf("Tag %s not set in parameter file: defaulting to 300 Msun\n",tag[i]); continue;}
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
                 if(strcmp("MaxStellarTimestep",tag[i])==0) {*((double *)addr[i])=50000.; printf("Tag %s not set in parameter file: defaulting to 50 kyr\n",tag[i]); continue;}
 #endif
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
                 if(strcmp("SingleStarsRNGRealisation",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set in parameter file: defaulting to realisation 0\n",tag[i]); continue;}
                 if(strcmp("IMFSampleMinMass",tag[i])==0) {*((double *)addr[i])=0.08; printf("Tag %s not set in parameter file: defaulting to the full IMF (0.08 Msun)\n",tag[i]); continue;}
 #endif
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
                 if(strcmp("IMFSampleStellarMassCut",tag[i])==0) {*((double *)addr[i])=0.5; printf("Tag %s not set in parameter file: defaulting to 0.5 Msun (stars at or below emit no radiation)\n",tag[i]); continue;}
 #endif
 #if defined(INIT_STELLAR_METALS_AGES_DEFINED)
@@ -3763,14 +3763,14 @@ void read_parameter_file(char *fname)
 #ifdef STARS_INTEGRATED_BY_RUMI
                 if(rumi_param_default(tag[i], addr[i])) {continue;}
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) || defined(SGCHEM)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) || defined(SGCHEM)
                 if(strcmp("StellarTablesFile",tag[i])==0 || strcmp("SGChemTablesPath",tag[i])==0) {*((char *)addr[i])=0; continue;} /* set below */
 #endif
                 printf("ERROR. I miss a required value for tag '%s' (or alternate name '%s') in parameter file '%s'.\n", tag[i], alternate_tag[i], fname);
                 errorFlag = 1;
             }
         }
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         stella_tables_default_path(All.StellarTablesFile, sizeof(All.StellarTablesFile), "StellarTablesFile", "stellar_tables_unified.hdf5");
 #endif
 #ifdef SGCHEM

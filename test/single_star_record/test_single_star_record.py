@@ -1,4 +1,4 @@
-"""single_star_record test: the compact record of IMF-sampled single stars (GALSF_SINGLE_STARS_FROM_IMF) follows its
+"""single_star_record test: the compact record of IMF-sampled single stars (GALSF_RESOLVEDISM) follows its
 star, and such stars are never merged. 64 stars of 0.1-50 Msun (some below the merge threshold of 0.49 Msun set by the
 1 Msun gas cells) with drawn masses and birth metallicities from the initial conditions move at 20-60 km/s through a
 5.3 pc periodic box (1.5-4.5 crossings by the end), so on 4 ranks they change rank many times.
@@ -6,7 +6,7 @@ star, and such stars are never merged. 64 stars of 0.1-50 Msun (some below the m
      initial conditions (without the merge guard one star, ID 532, is merged in the first 0.1 time units);
   2. a run stopped halfway and continued from its restart files ends with the same records;
   3. 1 rank gives the same records;
-  4. with GALSF_SINGLE_STARS_EVOLUTION_TABLES the record also holds the birth density: as 1 and 2, on 4 ranks.
+  4. with GALSF_RESOLVEDISM_STELLAR_TABLES the record also holds the birth density: as 1 and 2, on 4 ranks.
 """
 import os
 import shutil
@@ -102,7 +102,7 @@ def test_split_threshold(built):
 @pytest.fixture(scope="module")
 def built_tables():
     tables = get_stellar_evolution_tables()
-    build_gizmo_for_test(TEST_NAME, extra_config_flags=("GALSF_SINGLE_STARS_EVOLUTION_TABLES",))
+    build_gizmo_for_test(TEST_NAME, extra_config_flags=("GALSF_RESOLVEDISM_STELLAR_TABLES",))
     os.replace(TEST_DIR / "GIZMO", TEST_DIR / "GIZMO_tables")
     return f"StellarTablesFile                  {tables['StellarTablesFile']}\n"
 

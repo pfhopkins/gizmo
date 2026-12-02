@@ -92,7 +92,7 @@ int does_particle_need_to_be_merged(int i)
        diffusion-free, finest-resolution reference case. */
     return 0;
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
     if(P[i].Type == 4 && P[i].StarIdx > 0) {return 0;} /* an IMF-sampled star is one physical star, never merged */
 #endif
 #ifdef PREVENT_PARTICLE_MERGE_SPLIT
@@ -315,7 +315,7 @@ double target_mass_renormalization_factor_for_mergesplit(int i, int split_key)
 /* a star pair can merge only inside this many of the larger of their two softenings (evaluate_starstar_merger_for_starcluster_particle_pair) */
 #define STARCLUSTER_MERGER_MAX_SEPARATION_IN_SOFTENINGS 1.
 #endif
-#ifdef GALSF_SINGLE_STARS_SN_EJECTA_CELL
+#ifdef GALSF_RESOLVEDISM_SN_SPAWN
 static int make_sn_ejecta_cell(int i, int n_particles_split);
 #endif
 
@@ -630,7 +630,7 @@ void merge_and_split_particles(void)
                     }
 #endif
                     if ((j<0)||(j==i)||(P[j].Type!=P[i].Type)||(P[j].Mass<=0)||(Ptmp[j].flag!=0)||(m_eff>=threshold_val)) {do_allow_merger=0;}
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
                     if ((j>=0) && (P[j].Type==4) && (P[j].StarIdx>0)) {do_allow_merger=0;} /* nor the target of a merger */
 #endif
 #ifdef HYDRO_MULTIFLUID
@@ -731,7 +731,7 @@ void merge_and_split_particles(void)
     do_box_wrapping();
 #endif
     myfree(Ptmp);
-#ifdef GALSF_SINGLE_STARS_SN_EJECTA_CELL
+#ifdef GALSF_RESOLVEDISM_SN_SPAWN
     for(i = 0; i < NumPart; i++) {
         if(P[i].Type == 4 && single_star_ejecta_cell_pending(i) && make_sn_ejecta_cell(i, n_particles_split)) {n_particles_split++; n_particles_gas_split++;}
     }
@@ -742,7 +742,7 @@ void merge_and_split_particles(void)
         MPI_Allreduce(local, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
         MPI_n_particles_merged = total[0]; MPI_n_particles_split = total[1]; MPI_n_particles_gas_split = total[2];
     }
-#ifdef GALSF_SINGLE_STARS_SN_EJECTA_CELL
+#ifdef GALSF_RESOLVEDISM_SN_SPAWN
     if(MPI_n_particles_split > 0) {single_star_ejecta_cells_flush(); HotGasSyncArmed = 1;
 #ifdef RESOLVEDISM_HOTSYNC_CLAMP
         HotsyncClampArmed = 1;
@@ -781,7 +781,7 @@ static int UnmetSplitDemand = 0;
 int gizmo_get_unmet_split_demand(void) {return UnmetSplitDemand;}
 void gizmo_reset_unmet_split_demand(void) {UnmetSplitDemand = 0;}
 
-#ifdef GALSF_SINGLE_STARS_SN_EJECTA_CELL
+#ifdef GALSF_RESOLVEDISM_SN_SPAWN
 /* the pending supernova of star i becomes a new gas cell: a copy of the nearest local cell, holding only the ejecta at the
    star, with its velocity, the explosion energy as heat and the yields. 0 = not now (no local gas or no storage): retried */
 static int make_sn_ejecta_cell(int i, int n_particles_split)
@@ -821,14 +821,14 @@ static int make_sn_ejecta_cell(int i, int n_particles_split)
 #ifdef METALS
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {P[j].Metallicity[k] = in.yields[k];}
 #endif
-#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
     single_star_birth_record_ejecta_cell(j, i); /* the cell's key is a split of its template's: the record ties it to its star */
 #endif
-#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS)
+#if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS)
     { /* test: the ejecta cell's origin labels against the star's (test/stella_baryon_cycle, modes spawn and ejecta) */
         printf("ORIGINSPAWN star=%llu child=%llu z_birth=%.17g z_cell=%.17g star", (unsigned long long)P[i].ID, (unsigned long long)P[i].ID_child_number, (double)P[i].Metallicity[0], (double)P[j].Metallicity[0]);
-        for(int c = 0; c < GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS; c++) {printf(" %.17g", (double)P[i].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + c]);}
-        printf(" cell"); for(int c = 0; c < GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS; c++) {printf(" %.17g", (double)P[j].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + c]);} printf("\n");
+        for(int c = 0; c < GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS; c++) {printf(" %.17g", (double)P[i].Metallicity[GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + c]);}
+        printf(" cell"); for(int c = 0; c < GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS; c++) {printf(" %.17g", (double)P[j].Metallicity[GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + c]);} printf("\n");
     }
 #endif
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER /* the ejecta reach the gas as a new cell: booked as a deposit (the star side books in single_star_ejecta_cell_done) */
@@ -954,7 +954,7 @@ int split_particle_i(int i, int n_particles_split, double r_near)
     double mass_before_split = 0, density_before_split = 0, volume_before_split = 0; mass_before_split = P[i].Mass; // save for use below
     if(P[i].Type==0) {density_before_split = CellP[i].Density; volume_before_split = mass_before_split/density_before_split;} // save for use below
     P[j].Mass = mass_of_new_particle * P[i].Mass;
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
     P[j].dp = mass_of_new_particle * P[i].dp; P[i].dp -= P[j].dp; /* the copy took the parent's pending kick: share it, or the tree gets it twice */
 #endif
     P[i].Mass -= P[j].Mass;
@@ -1226,7 +1226,7 @@ int merge_particles_ij(int i, int j, double target_share)
 #if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)
     if((P[i].Type==0) && (CellP[i].CompositionType != CellP[j].CompositionType)) {printf("WARNING: code is trying to merge cells of two different materials (CompositionType %d and %d). Exiting the merge subroutine.\n", (int)CellP[i].CompositionType, (int)CellP[j].CompositionType); fflush(stdout); return 0;}
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
     if((P[i].Type==4 && P[i].StarIdx>0) || (P[j].Type==4 && P[j].StarIdx>0)) { /* IMF-sampled stars are never merged */
         static int warned = 0; if(!warned) {warned = 1; printf("WARNING: merge of IMF-sampled star refused (ID %llu, %llu) on task %d\n", (unsigned long long)P[i].ID, (unsigned long long)P[j].ID, ThisTask); fflush(stdout);}
         return 0;}
@@ -1509,7 +1509,7 @@ int merge_particles_ij(int i, int j, double target_share)
         CellP[j].MolecularMassFraction = f_neutral * CellP[j].MolecularMassFraction_perNeutralH;
     }
 #endif
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
     CellP[j].SingleStarSFCooldown = wt_j*CellP[j].SingleStarSFCooldown + wt_i*CellP[i].SingleStarSFCooldown; /* the star-formation cool-down follows the gas mass */
     CellP[j].SingleStarSpawnBlock = (CellP[i].SingleStarSpawnBlock || CellP[j].SingleStarSpawnBlock) ? 1 : 0; /* the merged density is stale if either part's is */
 #endif
@@ -2027,7 +2027,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 #ifdef LEDGER_OUTFLOW_BOUNDARY
             ledger_book_outflow(i);
 #endif
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
             if(P[i].StarIdx > 0) {single_star_record_free(P[i].StarIdx); P[i].StarIdx = 0;}
 #endif
             P[i].Mass = 0; if(P[i].Type==0) {CellP[i].Mass = P[i].Mass;}

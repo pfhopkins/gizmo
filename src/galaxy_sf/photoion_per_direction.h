@@ -55,7 +55,7 @@ struct PiCallScalars {
     integertime stamp;            /* stamp: ionised until this time */
     long long *claim;             /* A_c by local gas index */
     int n_claim;
-    int share;                    /* histogram: 1 shared bills, 2 claimed cells cost nothing (GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP) */
+    int share;                    /* histogram: 1 shared bills, 2 claimed cells cost nothing (GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP) */
     int *pool_slot, *pool_g, *pool_n, *pool_full; /* histogram pool: slot of global source g (-1: none), g of a slot, slots used, overflow */
     long long *pool_cost;         /* [slot][PI_NPIX * PI_NBIN] */
     double *pool_rmin;
@@ -277,7 +277,7 @@ struct PiClaimSpec : PiStampSpec {
     }
 };
 
-#ifdef GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP
+#ifdef GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP
 /* mark: cells inside the marking fronts not claimed yet are claimed (A_c = 1) and ionised until cs.stamp; ledger of the cells it
    claimed (a cell two sources finishing together both reach goes to whichever claims it first: the log only) */
 struct PiMarkSpec : PiStampSpec {

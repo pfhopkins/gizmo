@@ -175,7 +175,7 @@ void verify_and_assign_local_mechfb_integrals(void)
             for(k=0;k<NUM_METAL_SPECIES;k++) {ledger_add_slot(LEDGER_SLOT_TO_GAS, k, LocalGasMechFBInfoTemp[j].Z_injected[k]);}
 #endif
 #endif
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
             single_star_ia_conversion_book(LocalGasMechFBInfoTemp[j].Z_ia_conv, LocalGasMechFBInfoTemp[j].N_ia_clamped);
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -189,14 +189,14 @@ void verify_and_assign_local_mechfb_integrals(void)
 #if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(METALS)
             single_star_check_receiver(j, m0, mf, Z_before, LocalGasMechFBInfoTemp[j].Z_injected);
 #endif
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(METALS)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(METALS)
             /* a slot the blend's round-off left below zero (a Type Ia converting the cell whole) is set to zero and the amount booked
                as deposited; a metal element's amount also goes to total Z (slot 0). Helium and the tracer slots: the slot only */
             for(k=1;k<NUM_METAL_SPECIES;k++)
             {
                 double x_neg=P[j].Metallicity[k]; if(x_neg >= 0) {continue;}
                 int is_metal_element = (k >= 2 && k <= NUM_LIVE_ELEMENT_SPECIES);
-#ifdef GALSF_SINGLE_STARS_27_ELEMENT_YIELDS
+#ifdef GALSF_RESOLVEDISM_METALS_INDIVIDUAL
                 if(k >= METALS_EXTRA_PASSIVE_SPECIES_OFFSET && k < METALS_EXTRA_PASSIVE_SPECIES_OFFSET+STELLAR_EXTRA_NELEM) {is_metal_element = 1;} /* the table elements outside the cooling slots */
 #endif
                 P[j].Metallicity[k] = 0; if(is_metal_element) {P[j].Metallicity[0] -= x_neg;}
@@ -209,7 +209,7 @@ void verify_and_assign_local_mechfb_integrals(void)
             }
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
             if(LocalGasMechFBInfoTemp[j].M_ia_conv > 0) { /* converted gas keeps no dust */
 #ifdef TEST_SINGLE_STARS_PRINT_IA_DUST_REMOVAL
                 double d_before = CellP[j].ISMDustChem_Dust_Metal[0], s_before = 0; for(int q = 0; q < NUM_ISMDUSTCHEM_SPECIES; q++) {s_before += CellP[j].ISMDustChem_Dust_Species[q];}
@@ -226,7 +226,7 @@ void verify_and_assign_local_mechfb_integrals(void)
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
             double TE_cell_0 = m0*CellP[j].InternalEnergy; /* the heat row is the change of the cell's energy over this step */
 #endif
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
             /* single stars: the density stays the cell's own until its next density pass, as the reference implementation */
             CellP[j].InternalEnergy *= m0/mf; CellP[j].InternalEnergyPred *= m0/mf; /* cold ejecta dilute u at once, whatever the energy of the event */
 #else
@@ -239,7 +239,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                 dTE += LocalGasMechFBInfoTemp[j].KE_injected - (pf_2/(2.*mf) - p0_2/(2.*m0));
             }
 #endif
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
             if(dTE > 0 || dm > 0) /* the dilution of a cell given mass and no heat */
 #else
             if(dTE > 0)
@@ -247,13 +247,13 @@ void verify_and_assign_local_mechfb_integrals(void)
             {
                 double TE_0=m0*CellP[j].InternalEnergy; dTE=DMAX(-TE_0,dTE); /* ensure against non-negative values */
                 double dU = (-dm/mf)*CellP[j].InternalEnergy + (1./mf)*dTE; /* using new mass get updated internal energy */
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
                 dU = (1./mf)*dTE; /* the dilution is done above */
 #endif
                 double dt = get_particle_timestep_in_physical(j, P), implied_heating_cgs=(dU*UNIT_SPECEGY_IN_CGS*PROTONMASS_CGS)/(dt*UNIT_TIME_IN_CGS), typical_cooling_cgs=1.e-23*(CellP[j].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS);
                 int weak_heating = (implied_heating_cgs < 0.3*typical_cooling_cgs) && (dt > MIN_REAL_NUMBER) && ((dU < 4.*CellP[j].InternalEnergy) || ((dU < 1000.*CellP[j].InternalEnergy) && ((dU+CellP[j].InternalEnergy)*U_TO_TEMP_UNITS*2./3.*1.28 < 5.e5)));
                 CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred += dU; /* always injected now: a heating rate here would be reset by the hydro pass before any kick applied it */
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
                 weak_heating = 1; /* every receiver is woken below, whatever the heat */
 #endif
                 if(!weak_heating) {
@@ -279,7 +279,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                     }
                 }
             }
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
             if(!TimeBinActive[P[j].TimeBin]) {P[j].wakeup = -1; wakeup_sidecar_mark(j); NeedToWakeupParticles_local = 1;} /* single stars: every receiver off its sync point starts a new step now, in the highest active bin */
 #endif
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
@@ -441,7 +441,7 @@ void mechanical_fb_calc_toplevel(void)
          * on whether to call it. MPI_Allreduce first; if no rank has any source,
          * every rank skips the mech_fb path entirely (no allocation, no kernel). */
         int any_local = (num_active > 0) ? 1 : 0, any_active = 0;
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         int rounds_possible = 0; /* a death this step with another death or a wind anywhere: events may share receivers */
         { /* whether any rank may write an event row rides this reduction; slot 2: a supernova this step (gates the causal wake);
              slots 3-6: the highest and lowest rank with a death (AGB, supernova, Type Ia), the most deaths on one rank (up to 2), any wind */
@@ -496,7 +496,7 @@ void mechanical_fb_calc_toplevel(void)
         if(n_wind_all > 0) {mechfb_test_state_dump(0);}
 #endif
         int *nl_round = nl_active, n_round = num_active, n_rounds = 1; /* the sources of one round; all of them unless single-star events share receivers */
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         std::vector<int> round_of, round_list;
         if(rounds_possible) {round_of.resize(num_active > 0 ? num_active : 1); round_list.reserve(num_active > 0 ? num_active : 1); n_rounds = single_star_feedback_rounds(nl_active, num_active, round_of.data());}
 #endif
@@ -505,7 +505,7 @@ void mechanical_fb_calc_toplevel(void)
 #endif
         for(int round = 0; round < n_rounds; round++)
         {
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         if(n_rounds > 1) { /* events sharing receivers: each round weighs and deposits on the gas the earlier rounds left */
             if(round > 0) {verify_and_assign_local_mechfb_integrals(); gpu_particles_arena_invalidate();}
             round_list.clear(); for(int a = 0; a < num_active; a++) {if(round_of[a] == round) {round_list.push_back(nl_active[a]);}}
@@ -519,7 +519,7 @@ void mechanical_fb_calc_toplevel(void)
 #endif
         mechfb_run_iterative(nl_loop, n_loop,
                               LocalGasMechFBInfoTemp, N_gas);
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         for(int retry = 0; retry < 3; retry++) { /* an event that reached no gas widens its kernel x1.4 and tries again this step */
 #ifdef TEST_SINGLE_STARS_NO_GAS_IN_REACH_UNTIL_TIME
             if(All.Time < All.TestFBNoGasUntilTime) {break;}
@@ -531,7 +531,7 @@ void mechanical_fb_calc_toplevel(void)
             mechfb_run_iterative(again.data(), n_again, LocalGasMechFBInfoTemp, N_gas);
         }
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
         single_star_feedback_finalize(nl_round, n_round); /* remnant = table, or the event stays pending */
 #endif
         }

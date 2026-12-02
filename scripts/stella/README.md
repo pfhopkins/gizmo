@@ -31,6 +31,6 @@ Details: Stella section of `docs/gizmo_documentation.md`; test: `test/stella_dep
 `check_config_reads.py SRC_DIR FILES...` lists every flag and parameter the code does not read (test/stella_configs).
 `MULTIPLEDOMAINS`, `NO_ISEND_IRECV_IN_DOMAIN`, `MaxMemSize` and `BufferSize` are not read in this tree and are not set. `TimeBetStatistics` is the cadence of ledger.txt rows (read with
 `OUTPUT_MASS_METAL_ENERGY_LEDGER`; unset, one row at the start).
-`TimeInstantSN` is read only with `GALSF_SINGLE_STARS_INSTANT_SN_BEFORE_TIME`, which no config sets. Absent from the params: `MaxMassForParticleSplit` (derived from the IC), `CritOverDensity` (fixed 1000).
+`TimeInstantSN` is read only with `GALSF_RESOLVEDISM_INSTANT_SN`, which no config sets. Absent from the params: `MaxMassForParticleSplit` (derived from the IC), `CritOverDensity` (fixed 1000).
 `PhotoionMaxTimestep` is not set: the default of 10 kyr applies, so a source need not solve every step.
 `MaxStellarTimestep` 1e4 yr (code default 50 kyr) is the whole single-star step rule: a star dies at its first step past its lifetime, at most one step late.

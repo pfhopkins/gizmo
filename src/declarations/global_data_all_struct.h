@@ -42,7 +42,7 @@
 #include "../galaxy_sf/stellar_evolution_tables.h" /* struct StellarTablesView */
 struct global_data_all_processes
 {
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
   struct StellarTablesView StellarTablesDev; /*!< the stellar-evolution tables where kernels of the default execution space read them (galaxy_sf/stellar_evolution_tables.cc); kept across a restart (core/begrun.cc) */
   struct SingleStarRecordView SingleStarRecDev; /*!< the star-record columns device kernels read (galaxy_sf/single_star_record.cc), set at every growth of the records and after a restart */
 #endif
@@ -277,7 +277,7 @@ struct global_data_all_processes
   double TimeLimitCPU;
   double CPU_Sum[CPU_PARTS];    /*!< sums wallclock time/CPU consumption in whole run */
 
-#ifdef GALSF_SINGLE_STARS_STOCHASTIC_IMF
+#ifdef GALSF_RESOLVEDISM_STOCHASTIC_IMF
   double MinMassIMF, MaxMassIMF; /*!< stochastic IMF: mass range of the drawn massive star [Msun] */
   double MassPerStarIMF;         /*!< stochastic IMF: stellar mass per drawn massive star [Msun] */
 #endif
@@ -510,22 +510,22 @@ struct global_data_all_processes
   double OverDensThresh;
   double PhysDensThresh;
   double MaxSfrTimescale;
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
   double IMFSampleMinMass;           /*!< lower end of the sampled IMF [Msun] (0.08 = full IMF) */
   int SingleStarsRNGRealisation;     /*!< folded into the keys of the IMF draws: another value gives another realisation */
 #endif
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
   double IMFSampleStellarMassCut;    /*!< single stars at or below this drawn mass [Msun] emit no radiation */
 #endif
 #ifdef GALSF_ISMDUSTCHEM_HU_MODEL
   double DustGrowthTimescaleGyr;     /*!< dust growth time at n=1, T=100 K, solar metallicity [Gyr] */
   double DustGrowthCoulombFactor;    /*!< Coulomb enhancement of growth (1 = none) */
 #endif
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
   double FacSfThreshMJ;              /*!< SF only where the Jeans mass is below FacSfThreshMJ x DesNumNgb x cell mass */
   double SFCooldownFreeFallFraction; /*!< after a birth the parent cell forms no star for this fraction of its free-fall time */
 #endif
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
   double PopIII_Zcrit_solar;         /*!< gas below this Z [Zsun] forms Pop III stars */
   double PopIII_nH_thresh;           /*!< Pop III SF: n_H threshold [cm^-3] */
   double PopIII_xH2_min;             /*!< Pop III SF: minimum n(H2)/n_H */
@@ -533,7 +533,7 @@ struct global_data_all_processes
   int PopIII_IMF_Type;               /*!< 0: characteristic-mass IMF, 1: log-flat */
   double PopIII_IMF_Mchar, PopIII_IMF_Mmin, PopIII_IMF_Mmax; /*!< Pop III IMF characteristic mass and range [Msun] */
 #endif
-#ifdef GALSF_SINGLE_STARS_SF_INSTANT_ABOVE_DENSITY
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
   double nHcutoffSF;                 /*!< hydrogen number density [cm^-3] above which an eligible cell forms its star at once */
 #endif
 
@@ -903,7 +903,7 @@ struct global_data_all_processes
     double TestSNTime0, TestSNSpacing; /*!< test only: star ID k of the first TestNumStars explodes at TestSNTime0 + (k-1) TestSNSpacing [code time] */
     int TestNumStars;
 #endif
-#ifdef GALSF_SINGLE_STARS_INSTANT_SN_BEFORE_TIME
+#ifdef GALSF_RESOLVEDISM_INSTANT_SN
     double TimeInstantSN; /*!< single stars of 8 Msun and up explode at their first feedback step while the code time is below this */
 #endif
 #ifdef TEST_SINGLE_STARS_WIND_PINNED_RATE_AND_SPEED
@@ -918,9 +918,9 @@ struct global_data_all_processes
 #ifdef TEST_SINGLE_STARS_NO_GAS_IN_REACH_UNTIL_TIME
     double TestFBNoGasUntilTime; /*!< test only: before this code time single-star feedback couples to no gas */
 #endif
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     char StellarTablesFile[256]; /*!< stella-tables main table (scripts/get_stella_tables.sh); the wind table is read from the same directory */
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
     double MaxStellarTimestep; /*!< largest timestep of a single star [yr] */
 #endif
 #endif

@@ -1,4 +1,4 @@
-"""stellar_evolution_tables test: start-up check of the externally installed single-star tables (GALSF_SINGLE_STARS_EVOLUTION_TABLES).
+"""stellar_evolution_tables test: start-up check of the externally installed single-star tables (GALSF_RESOLVEDISM_STELLAR_TABLES).
 The tables are installed once by scripts/get_stella_tables.sh (via the harness); StellarTablesFile names the main table,
 the wind table is read from the same directory; GIZMO checks the content hashes of both at start-up.
   1. the installed files: GIZMO reports both ok and runs to TimeMax;
@@ -119,7 +119,7 @@ def test_lookups(built):
     exe, out = unit / "lookup_grid", unit / "lookups"
     src = TEST_DIR.parent.parent / "src" / "galaxy_sf"
     subprocess.run(["bash", str(unit / "build_lookup_grid.sh"), str(src / "stellar_evolution_tables.cc"), str(src / "stellar_evolution_tables.h"),
-                    str(exe), "-DGALSF_SINGLE_STARS_EVOLUTION_TABLES", "-DGALSF_SINGLE_STARS_TYPE_IA", "-DLOAD_TABLES=stellar_evolution_tables_load"], check=True)
+                    str(exe), "-DGALSF_RESOLVEDISM_STELLAR_TABLES", "-DGALSF_RESOLVEDISM_TYPE_IA", "-DLOAD_TABLES=stellar_evolution_tables_load"], check=True)
     subprocess.run(mpi_launch_command(2) + [str(exe), built["StellarTablesFile"], str(out)], check=True, capture_output=True)
     v = np.fromfile(f"{out}.0")
     assert np.fromfile(f"{out}.1").tobytes() == v.tobytes()

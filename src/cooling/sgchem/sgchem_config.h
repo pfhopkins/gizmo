@@ -13,11 +13,8 @@
 #ifdef SGCHEM
 #define WSS_CIE_COOL   /* WSS CIE metal-line cooling above 1e4 K from the cell metals (nets 5, 15) */
 #define CO_SHIELDING   /* Visser+09 CO self- and H2 cross-shielding */
-#ifdef METALS
-#define GALSF_RESOLVEDISM_METALS_INDIVIDUAL /* N and the CIE element masses come from the cell metals */
-#endif
 #define SGCHEM_CELL_GRAIN_HEATING_FIELD /* the cell call sets G0_dust (uniform field from parameters, or the tree field) */
-#ifdef GALSF_SINGLE_STARS_RT_TABLE_BANDS
+#ifdef GALSF_RESOLVEDISM_RT_TABLE_BANDS
 #define RT_TREECOL_STELLAR_PIXELS_PREATTENUATED /* transported stellar field arrives attenuated: the chemistry attenuates only the floor pixels (all chemistry files read this header) */
 #endif
 #define SGCHEM_SOLAR_Z  0.014  /* Asplund+09 present-day solar Z: the chemistry's metallicity unit */

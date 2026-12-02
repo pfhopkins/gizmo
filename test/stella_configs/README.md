@@ -11,7 +11,7 @@ Static test of the production set in `scripts/stella`: `Config_stella_{default,c
 
 Limit: a flag read somewhere in `src/` can still be inert in this combination; the check is by name.
 The zoom needs the SGChem UV background (comoving floor): SGChem stops on `ComovingIntegrationOn` without it.
-- `test_gas_kernel_radius_uncapped`: every tracked params file of a Stella build (`STELLA_DEFAULTS` or `GALSF_SINGLE_STARS_FROM_IMF`)
+- `test_gas_kernel_radius_uncapped`: every tracked params file of a Stella build (`STELLA_DEFAULTS` or `GALSF_RESOLVEDISM`)
   with adaptive gas softening sets `MinGasKernelRadiusFractional`: unset, it defaults to 1 there (`begrun.cc`) and floors every gas
   kernel radius at 2.8 x `SofteningGas` (`gravtree.cc`). The floor it gives (`SofteningGasMaxPhys` / h for comoving runs) is below 1e-3 pc.
 - `test_radiation_pressure_per_config`: each production Config through the preprocessor with `precompiler_logic.h`: cloud,
@@ -27,3 +27,8 @@ The zoom needs the SGChem UV background (comoving floor): SGChem stops on `Comov
   the Configs list it. `test_acceptance_sets`: set 2 = the production Config plus the energy-book outputs (`OUTPUT_ADDITIONAL_RUNINFO`,
   `OUTPUT_ENERGY_STEP_TRACE`), set 1 = set 2 without winds, radiation pressure and
   Type Ia.
+- `test_no_sink_machinery`: no Stella or acceptance Config, nor `STELLA_DEFAULTS` alone, defines a `SINGLE_STAR_*`, `SINK_*`,
+  `STARFORGE_*`, `STARS_APPROACH*` or `SPECIAL_POINT*` macro, except `SINGLE_STAR_SINK_FORMATION` (the upstream alias of
+  `GALSF_SFR_CRITERION`), which a probe checks to be 64, as is the derived `GALSF_RESOLVEDISM_SF_CRITERION`; a Config that does
+  not preprocess fails. `test_sink_guard_fails_when_it_should`: `GALSF_SFR_CRITERION=(80)` and an injected `SINK_CALC_DISTANCES` fail it. `test_sf_criterion_is_64_only`: another bit in `GALSF_SFR_CRITERION`,
+  `GALSF_RESOLVEDISM_SF_CRITERION` set by hand, or `STELLA_DEFAULTS` without `GALSF_SFR_CRITERION` stop the build.

@@ -135,7 +135,7 @@ void mech_fb_local_fill(int i, int loop_iteration, struct MechFBLocalIn *loc) {
 
     if ((P[i].DensityAroundParticle > 0) && (P[i].Mass > 0)) {
         if (loop_iteration < 0) {
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
             fb.Msne = P[i].Mass; /* any positive number: this pass only needs a source */
             if (loop_iteration == -1) {double M_ej = mech_fb_ejecta_mass_this_step(i); if (M_ej > 0) {fb.Msne = M_ej;}} /* the sums of this pass use the ejecta mass */
 #else
@@ -167,7 +167,7 @@ void mech_fb_local_fill(int i, int loop_iteration, struct MechFBLocalIn *loc) {
             fb.unit_mom_SNe = fb.Msne * fb.SNe_v_ejecta;
         }
     }
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
     if (loop_iteration == -1 && fb.Msne > 0) {double M_ej = single_star_ejecta_mass_this_step(i); if (M_ej > 0) {fb.Msne = M_ej;}} /* the sums of this pass use the ejecta mass, not the star's */
 #endif
 
@@ -182,7 +182,7 @@ void mech_fb_local_fill(int i, int loop_iteration, struct MechFBLocalIn *loc) {
 #ifdef METALS
     for (int k = 0; k < NUM_METAL_SPECIES; ++k) loc->yields[k] = fb.yields[k];
 #endif
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
     loc->IaConvertMass = (loop_iteration >= 0 && fb.Msne > 0 && P[i].StarIdx > 0) ? single_star_ia_convert_mass(i, loop_iteration) : 0;
 #endif
 }
@@ -545,7 +545,7 @@ static void mechfb_gas_delta_zero(struct MechFBGasDelta *d) {
     d->TE_injected = 0;
     for (int k = 0; k < 3; ++k) d->p_injected[k] = 0;
     for (int k = 0; k < NUM_METAL_SPECIES; ++k) d->Z_injected[k] = 0;
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
     for (int k = 0; k < NUM_METAL_SPECIES; ++k) d->Z_ia_conv[k] = 0;
     d->N_ia_clamped = 0;
     d->M_ia_conv = 0;
@@ -578,7 +578,7 @@ static void mechfb_gas_delta_add(struct MechFBGasDelta *dst,
     dst->TE_injected += src->TE_injected;
     for (int k = 0; k < 3; ++k) dst->p_injected[k] += src->p_injected[k];
     for (int k = 0; k < NUM_METAL_SPECIES; ++k) dst->Z_injected[k] += src->Z_injected[k];
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
     for (int k = 0; k < NUM_METAL_SPECIES; ++k) dst->Z_ia_conv[k] += src->Z_ia_conv[k];
     dst->N_ia_clamped += src->N_ia_clamped;
     dst->M_ia_conv += src->M_ia_conv;

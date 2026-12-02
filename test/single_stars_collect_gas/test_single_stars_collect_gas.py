@@ -1,5 +1,5 @@
 """single_stars_collect_gas test: new single stars collect their drawn IMF mass from the gas around them
-(GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS), with stars placed by TEST_SINGLE_STARS_BIRTH_AT_GIVEN_CELLS on a regular
+(GALSF_RESOLVEDISM_SAMPLE_IMF), with stars placed by TEST_SINGLE_STARS_BIRTH_AT_GIVEN_CELLS on a regular
 lattice of 1 Msun cells (uniform density and temperature; metallicity varying across the box; bulk velocity plus a shear
 v_y(x)). The main build switches merging of light cells off (MERGE_SPLIT_HARDCODE_MIN_MASS), so the snapshot after the
 first step shows the collection itself; one variant keeps the default merging. See README.md.

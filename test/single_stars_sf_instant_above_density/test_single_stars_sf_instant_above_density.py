@@ -1,4 +1,4 @@
-"""single_stars_sf_instant_above_density test: with GALSF_SINGLE_STARS_SF_INSTANT_ABOVE_DENSITY every cell above nHcutoffSF
+"""single_stars_sf_instant_above_density test: with GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF every cell above nHcutoffSF
 forms a single star at once, whatever the Jeans test and the rate say, with the mass drawn from the number-weighted Kroupa
 IMF. Lattice of single_stars_sf_criterion (n_H ~ 7e3 cm^-3, efficiency 1e-12). See README.md."""
 import os

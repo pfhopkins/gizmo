@@ -34,13 +34,13 @@ def _flag_value(text, name):
 
 
 def test_no_adaptive_star_softening_in_single_star_tests():
-    """bar: no test or Stella script config with single stars (STELLA_DEFAULTS or GALSF_SINGLE_STARS_*) gives stars (Type 4,
+    """bar: no test or Stella script config with single stars (STELLA_DEFAULTS or a single-star switch GALSF_RESOLVEDISM*, STELLA_*) gives stars (Type 4,
     bit 16) adaptive softening; Stella runs use fixed star softening"""
     files = sorted((ROOT / "test").glob("*/Config.sh")) + sorted((ROOT / "scripts" / "stella").glob("Config_stella_*.sh"))
     bad = []
     for f in files:
         text = f.read_text(errors="ignore")
-        if not re.search(r"^\s*(STELLA_DEFAULTS|GALSF_SINGLE_STARS_\w+)\b", text, re.M):
+        if not re.search(r"^\s*(STELLA_\w+|GALSF_RESOLVEDISM(?!_TREECOL_PIXELS|_G0_VARIABLE)\w*)\b", text, re.M):
             continue
         v = _flag_value(text, "ADAPTIVE_GRAVSOFT_FORALL")
         if v is not None and v & 16:

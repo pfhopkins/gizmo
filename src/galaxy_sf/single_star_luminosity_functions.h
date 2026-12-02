@@ -11,7 +11,7 @@
 #include "stellar_evolution_tables.h"
 #include "../gravity/cosmology_functions.h"   /* evaluate_time_since_t_initial_in_Gyr_core */
 
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
 
 /* the host records as a view (SingleStars lives in shared space: the same addresses as All.SingleStarRecDev) */
 #define SINGLE_STAR_RECORD_HOST_VIEW() (SingleStarRecordView{SingleStars.M_drawn, SingleStars.Z_birth, SingleStars.rho_birth})
@@ -45,7 +45,7 @@ KOKKOS_INLINE_FUNCTION double single_star_ionizing_onset_yr_core(const StellarTa
     return t_on;
 }
 
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
 
 /* L[SINGLE_STAR_BAND_*] [erg/s] and the bolometric luminosity; returns 0 (all zero) before the main sequence, after death,
    without a record or at or below IMFSampleStellarMassCut. 6-8 eV = L(6-13.6) - L(8-13.6), unclipped */
@@ -75,7 +75,7 @@ KOKKOS_INLINE_FUNCTION int single_star_band_luminosities_core(const StellarTable
     L[SINGLE_STAR_BAND_NUV] = DMAX(0., single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_NUV, logM, logZ, la)) - L[SINGLE_STAR_BAND_68]); /* 3.444-6 eV */
     L[SINGLE_STAR_BAND_OPT] = single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_OPT_NIR, logM, logZ, la));
     *L_bol = single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_bol, logM, logZ, la));
-#ifdef GALSF_SINGLE_STARS_RT_TABLE_BANDS
+#ifdef GALSF_RESOLVEDISM_RT_TABLE_BANDS
     L[SINGLE_STAR_BAND_ION_H0] = single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_ion_H0, logM, logZ, la));
     L[SINGLE_STAR_BAND_ION_HE0] = single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_ion_He0, logM, logZ, la));
     L[SINGLE_STAR_BAND_ION_HE1] = single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_ion_He1, logM, logZ, la));
@@ -121,7 +121,7 @@ KOKKOS_INLINE_FUNCTION void single_star_ionizing_rates_core(const StellarTablesV
 }
 #endif
 
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
 /* as rt_get_source_luminosity: fills lum[] [code units], returns 1 for a shining star */
 KOKKOS_INLINE_FUNCTION int single_star_rt_band_luminosities_core(const StellarTablesView &T, const SingleStarRecordView &R, int i, int mode, double *lum, const struct particle_data *pp)
 {
@@ -134,7 +134,7 @@ KOKKOS_INLINE_FUNCTION int single_star_rt_band_luminosities_core(const StellarTa
     if(mode < 0) {return 1;}
     lum[RT_FREQ_BIN_PHOTOELECTRIC] = L[SINGLE_STAR_BAND_PE] / UNIT_LUM_IN_CGS;
     lum[RT_FREQ_BIN_LYMAN_WERNER] = L[SINGLE_STAR_BAND_LW] / UNIT_LUM_IN_CGS;
-#ifdef GALSF_SINGLE_STARS_RT_TABLE_BANDS
+#ifdef GALSF_RESOLVEDISM_RT_TABLE_BANDS
     lum[RT_FREQ_BIN_NUV] = DMAX(0., L[SINGLE_STAR_BAND_68]) / UNIT_LUM_IN_CGS; /* 6-8 eV */
 #ifdef RT_OPTICAL_NIR
     lum[RT_FREQ_BIN_OPTICAL_NIR] = L[SINGLE_STAR_BAND_OPT] / UNIT_LUM_IN_CGS;
@@ -151,7 +151,7 @@ KOKKOS_INLINE_FUNCTION int single_star_rt_band_luminosities_core(const StellarTa
     }
 #endif
 #endif
-#ifdef GALSF_SINGLE_STARS_RT_TABLE_BANDS
+#ifdef GALSF_RESOLVEDISM_RT_TABLE_BANDS
 #ifdef RT_CHEM_PHOTOION
 #ifdef RT_PHOTOION_MULTIFREQUENCY
     lum[RT_FREQ_BIN_H0] = L[SINGLE_STAR_BAND_ION_H0] / UNIT_LUM_IN_CGS;

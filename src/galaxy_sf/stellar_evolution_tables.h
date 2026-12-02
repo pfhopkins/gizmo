@@ -4,7 +4,7 @@
 #ifndef STELLAR_EVOLUTION_TABLES_H
 #define STELLAR_EVOLUTION_TABLES_H
 
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) || defined(KETJU_PN_REMNANT_TAG)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) || defined(KETJU_PN_REMNANT_TAG)
 #include <math.h>
 #include <string>
 #include <vector>
@@ -195,7 +195,7 @@ KOKKOS_INLINE_FUNCTION double stbl_interp4d_clamped(const StellarTablesView &T, 
 }
 
 /* Death ejecta of element k at one grid star as a fraction of its mass at death: ej_k / (rem + sum ej), from the AGB table for
- * white dwarfs and the SN table for the rest; complete disruption (PISN) has rem = 0. Without GALSF_SINGLE_STARS_WINDS the star
+ * white dwarfs and the SN table for the rest; complete disruption (PISN) has rem = 0. Without GALSF_RESOLVEDISM_WINDS the star
  * returned no winds during its life, so its mass at death includes them: ej_k adds the table's cumulative wind of element k up to
  * the lifetime */
 KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int inode, double *e)
@@ -204,7 +204,7 @@ KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int
     const double *ej = ((rt == REM_WD) ? T.elem_ej_AGB_mass : T.elem_ej_SN_mass) + (size_t)inode * STBL_NELEM;
     double sum = 0;
     for(int k = 0; k < STBL_NELEM; k++) {e[k] = (ej[k] > 0) ? ej[k] : 0;}
-#ifndef GALSF_SINGLE_STARS_WINDS
+#ifndef GALSF_RESOLVEDISM_WINDS
     const int iz = inode / STBL_NM, im = inode % STBL_NM;
     const double log_end = log10((T.lifetime_yr[inode] > 100.) ? T.lifetime_yr[inode] : 100.);
     for(int k = 0; k < STBL_NELEM; k++) {e[k] += stbl_interp4d_clamped(T, T.elem_ej_wind_cumulative, T.log_M[im], T.log_Z[iz], log_end, k);}
@@ -290,7 +290,7 @@ double stellar_elem_ej_SN(double logM, double logZ, int elem);   /* [Msun], tabl
 double stellar_elem_ej_AGB(double logM, double logZ, int elem);  /* [Msun], table birth composition */
 double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_k); /* [Msun]: element ejecta of a death, returns the remnant mass */
 double stellar_type_ia_yield(int elem);                          /* [Msun] per Ia */
-#ifdef GALSF_SINGLE_STARS_TYPE_IA
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
 void   stellar_ia_fdead_init(void);
 double stellar_ia_fdead(double t_yr, double logZ);              /* dead white-dwarf-progenitor mass fraction at age t */
 #endif

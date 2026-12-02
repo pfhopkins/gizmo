@@ -45,7 +45,7 @@
 #include "../../mesh/gpu_neighbor_list.h"   /* gizmo_motion_bound_raise */
 #include "../../system/gpu_particles_arena.h"
 #include "ketju_mstar_kokkos.h"
-#if defined(KETJU_PN_REMNANT_TAG) || defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(KETJU_PN_REMNANT_TAG) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
 #include "../../galaxy_sf/stellar_evolution_tables.h" /* remnant types, radii */
 #endif
 #include "../../galaxy_sf/single_star_mergers.h"
@@ -118,7 +118,7 @@ static struct ketju_member_state &ketju_member_open(int i)
 static void ketju_member_close(int i)
 {
     if(P[i].StarIdx <= 0) {return;}
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
     memset(&ketju_member(i), 0, sizeof(struct ketju_member_state));
 #else
     single_star_record_free(P[i].StarIdx); P[i].StarIdx = 0;
@@ -148,11 +148,11 @@ void ketju_init_particle(int i)
 #endif
 #ifdef KETJU_SINKS
     if(RestartFlag == 0 || P[i].Type != 5) {for(int j = 0; j < 3; j++) {P[i].KetjuSpin[j] = 0;}} /* a snapshot restart has read the sinks' spins (KetjuBHSpin) */
-#if !defined(GALSF_SINGLE_STARS_BH_PROMOTION)
+#if !defined(GALSF_RESOLVEDISM_BH_PROMOTION)
     if(RestartFlag == 0 && P[i].Type == 5) {P[i].SinkSubType = 0;} /* IC-placed sinks are SMBHs */
 #endif
 #endif
-#ifndef GALSF_SINGLE_STARS_FROM_IMF
+#ifndef GALSF_RESOLVEDISM
     P[i].StarIdx = 0;
 #endif
     P[i].KetjuOpenRadius = 0;
@@ -233,7 +233,7 @@ void ketju_test_mstar_pair(void)
  * fall back to non-PN/star (relativistic terms only matter when KetjuPNTerms != "none"). */
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
 #define KETJU_PN_CLASS(i) ((P[(i)].ProtoStellarStage == 7) ? 0 : 1)
-#elif defined(SINK_PARTICLES) && !defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(GALSF_SINGLE_STARS_BH_PROMOTION) /* sinks beside Type-4 stars, with a stored subtype */
+#elif defined(SINK_PARTICLES) && !defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(GALSF_RESOLVEDISM_BH_PROMOTION) /* sinks beside Type-4 stars, with a stored subtype */
 #define KETJU_PN_CLASS(i) (P[(i)].SinkSubType) /* sinks: 0 = BH, 1 = promoted stellar remnant */
 #else
 #define KETJU_PN_CLASS(i) (1)
@@ -1068,10 +1068,10 @@ static double ketju_star_contact_radius(int i)
     if(ketju_remnant_type(i) >= 0) return 0;
 #endif
     double R_cm;
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
     if(P[i].StarIdx > 0 && SingleStars.event_bits[single_star_slot(P[i].StarIdx)] != 0) {return 0;} /* a remnant */
 #endif
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
     if(P[i].StarIdx <= 0 || SingleStars.M_drawn[single_star_slot(P[i].StarIdx)] <= 0) {return 0;}
     {
         int s = single_star_slot(P[i].StarIdx);

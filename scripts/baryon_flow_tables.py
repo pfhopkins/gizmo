@@ -52,7 +52,7 @@ def parent_child(child):
 
 def origin_label_columns(f):
     """columns of the origin labels in the Metallicity block (keys -4, -5, ... in Header Metals_Atomic_Number_Or_Key,
-    GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS), or None"""
+    GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS), or None"""
     key = f["Header"].attrs.get("Metals_Atomic_Number_Or_Key")
     if key is None:
         return None

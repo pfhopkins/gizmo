@@ -7,7 +7,7 @@
 #include TABLES_HEADER
 struct stub_all All; int ThisTask, NTask; MPI_Comm GizmoNodeComm = MPI_COMM_NULL; int GizmoNodeRankOfTask;
 void gizmo_node_comm_init(void) {if(GizmoNodeComm == MPI_COMM_NULL) {MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &GizmoNodeComm); MPI_Comm_rank(GizmoNodeComm, &GizmoNodeRankOfTask);}}
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
 int stellar_tables_verify(const std::vector<std::string> &) {return 0;} /* the hash check is GIZMO's start-up test */
 #endif
 void gizmo_request_controlled_stop(int code, const char *reason, const char *file, int line, const char *func) {printf("STOP %d %s\n", code, reason); MPI_Abort(MPI_COMM_WORLD, code);}
@@ -39,7 +39,7 @@ int main(int argc, char **argv)
     }
     for(int k = 0; k < STBL_NELEM; k++) {W(stellar_type_ia_yield(k));}
     fclose(fd);
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     snprintf(fn, sizeof(fn), "%s.nodes.%d", argv[2], ThisTask);
     fd = fopen(fn, "wb");
     for(int iz = 0; iz < STBL_NZ; iz++) {
@@ -52,7 +52,7 @@ int main(int argc, char **argv)
     }
     fclose(fd);
 #endif
-#if defined(GALSF_SINGLE_STARS_TYPE_IA) || defined(GALSF_RESOLVEDISM_TYPE_IA)
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) || defined(GALSF_RESOLVEDISM_TYPE_IA)
     /* dead white-dwarf-progenitor fraction (Type Ia hazard normalisation) at 40 ages, 10^6.3 to 10^10.5 yr, past both ends of its table */
     snprintf(fn, sizeof(fn), "%s.ia.%d", argv[2], ThisTask);
     fd = fopen(fn, "wb");

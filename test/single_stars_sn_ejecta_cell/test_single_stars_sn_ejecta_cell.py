@@ -1,4 +1,4 @@
-"""single_stars_sn_ejecta_cell: a supernova whose kernel holds less gas than f x its ejecta mass (GALSF_SINGLE_STARS_SN_EJECTA_CELL=f, here 5)
+"""single_stars_sn_ejecta_cell: a supernova whose kernel holds less gas than f x its ejecta mass (GALSF_RESOLVEDISM_SN_SPAWN=f, here 5)
 is not deposited: its ejecta, explosion energy and yields become one new gas cell at the star, made at the merge/split point, and the
 split routine refines it. Production model (SGChem net 5, tables, 2 ranks). A 16^3 lattice of 1 Msun cells at n_H = 10, three stars past
 their lifetime at Z = 0.014, 100 yr. The kernels hold 72 to 84 Msun (printed at the decision, h = 3.5 to 3.8 pc): 12 Msun (10.7 Msun ejecta,

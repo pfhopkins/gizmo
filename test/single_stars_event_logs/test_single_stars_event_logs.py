@@ -1,4 +1,4 @@
-"""single_stars_event_logs test: SNinfo.txt, AGBinfo.txt and WINDinfo.txt of single stars (GALSF_SINGLE_STARS_EVENT_LOGS),
+"""single_stars_event_logs test: SNinfo.txt, AGBinfo.txt and WINDinfo.txt of single stars (GALSF_RESOLVEDISM_EVENT_LOGS),
 checked against the source model's own event record and the tables. See README.md."""
 import os
 import shutil

@@ -1,5 +1,5 @@
 """single_stars_rt_bands: IMF-sampled single stars source the moment solver's bins from the tables
-(GALSF_SINGLE_STARS_RT_TABLE_BANDS; reports/design/design_m1_coupling.md). Two 40 Msun main-sequence stars at opposite
+(GALSF_RESOLVEDISM_RT_TABLE_BANDS; reports/design/design_m1_coupling.md). Two 40 Msun main-sequence stars at opposite
 corners of a periodic box of very thin gas (2 ranks, so each rank holds a star), and one dead star. Periodic and thin, so
 every photon stays in the bins.
   test_band_energy: energy per bin over the box = sum over stars of L_table(band) x t x c_red / c (2 %). Bins PE 8-13.6,

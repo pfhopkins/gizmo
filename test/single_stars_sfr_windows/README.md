@@ -1,6 +1,6 @@
 # single_stars_sfr_windows
 
-`sfr_rism.txt` (`GALSF_SINGLE_STARS_EVENT_LOGS`): in the steps that build the gravity tree (one reduction there, nothing on
+`sfr_rism.txt` (`GALSF_RESOLVEDISM_EVENT_LOGS`): in the steps that build the gravity tree (one reduction there, nothing on
 other steps), the star-formation rate [Msun/yr] over the last 50, 40, 30, 20, 5 and 1 Myr from the drawn masses of the stars of the
 record, and the number of stars.
 

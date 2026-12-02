@@ -1,6 +1,6 @@
 # single_stars_type_ia_rate
 
-Rate of Type Ia supernovae of single white dwarfs (`GALSF_SINGLE_STARS_TYPE_IA`): per star and step the hazard is
+Rate of Type Ia supernovae of single white dwarfs (`GALSF_RESOLVEDISM_TYPE_IA`): per star and step the hazard is
 (IA_DTD_NORM / t) * M_drawn * dt * IA_F_WD / f_dead(t), with f_dead the table's dead white-dwarf-progenitor fraction at age t and
 metallicity (the constants and the form of the source model), compared with a keyed random number.
 

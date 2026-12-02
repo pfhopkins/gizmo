@@ -8,9 +8,9 @@ mechanical feedback loop.
   the last delivery.
 - AGB death (white-dwarf remnant): winds the table still owes would leave first as one wind delivery (the table has none below
   8 Msun, so the 3 Msun star dies at its whole mass); ejecta = the table's fraction of the mass at death, at 30 km/s, AGB element ejecta.
-- Type Ia (`GALSF_SINGLE_STARS_TYPE_IA`): per-step hazard of a white dwarf (t^-1 delay-time distribution normalised to the
+- Type Ia (`GALSF_RESOLVEDISM_TYPE_IA`): per-step hazard of a white dwarf (t^-1 delay-time distribution normalised to the
   dead-progenitor fraction, keyed random number); the whole mass at 1e51 erg with the table Type Ia composition. With the
-  opt-in `GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER` the table's M_Ch of Ia matter per event: M_Ch - M_WD of the gas in
+  opt-in `GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER` the table's M_Ch of Ia matter per event: M_Ch - M_WD of the gas in
   the star's kernel also becomes Ia composition in place.
 
 Problem: a 24^3 lattice of 1 Msun cells at n_H = 10 cm^-3, 100 K, Z = 0.014, no gravity, no cooling, with a 35 Msun star
@@ -37,7 +37,7 @@ Checks:
    In both runs each metal slot gains exactly the table cumulative of its elements between the start and the last delivery age
    (1e-12), and the star loses what the gas gains (1e-12). Before winds were owed element by element, an interpolation
    rounding below zero in one element swapped the whole delivery to the surface composition: up to 2.4e-2 off.
-9. (`test_ia_delivers_m_ch_of_ia_matter`, FIRE metal layout with the ledger step checkpoints and the opt-in `GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER`) the white dwarf alone in solar-scaled
+9. (`test_ia_delivers_m_ch_of_ia_matter`, FIRE metal layout with the ledger step checkpoints and the opt-in `GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER`) the white dwarf alone in solar-scaled
    gas: one Ia; gas mass gain = M_WD (1e-12); each slot gains M_Ch f_k - (M_Ch - M_WD) X_k (1e-10 of the larger term; f_k the
    table's Ia fraction, X_k the gas's initial fraction); the metal ledger and every slot of the element ledger close to 1e-12 at
    every checkpoint. Bars set before the first run.

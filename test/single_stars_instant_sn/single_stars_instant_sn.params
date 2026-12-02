@@ -1,4 +1,4 @@
-% massive stars explode at once before TimeInstantSN (GALSF_SINGLE_STARS_INSTANT_SN_BEFORE_TIME)
+% massive stars explode at once before TimeInstantSN (GALSF_RESOLVEDISM_INSTANT_SN)
 InitCondFile                       snapshot
 OutputDir                          output
 TimeMax                            0.004

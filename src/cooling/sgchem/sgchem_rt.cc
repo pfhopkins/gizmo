@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Ulrich Steinwandel
    Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
-/* SGChem and the moment solver (GALSF_SINGLE_STARS_RT_TABLE_BANDS), host side: the start-up H2 cross-section ratio and the
+/* SGChem and the moment solver (GALSF_RESOLVEDISM_RT_TABLE_BANDS), host side: the start-up H2 cross-section ratio and the
    host callers' entries; the per-cell functions the cooling kernel uses are in sgchem_functions.h. */
 #include <math.h>
 #include "../../declarations/allvars.h"

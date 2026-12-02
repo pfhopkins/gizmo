@@ -11,16 +11,13 @@
 #ifdef ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR
 #include <map>
 #endif
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 #include "single_star_imf.h"
 #include "single_star_sf_event.h"
 #endif
 #include "single_star_identity.h"
-#ifdef GALSF_SINGLE_STARS_STOCHASTIC_IMF
+#ifdef GALSF_RESOLVEDISM_STOCHASTIC_IMF
 #include "single_star_record.h"
-#endif
-#if defined(GALSF_SINGLE_STARS_SF_CRITERION) && defined(GALSF_SFR_CRITERION)
-#error "GALSF_SINGLE_STARS_SF_CRITERION replaces GALSF_SFR_CRITERION"
 #endif
 #if defined(SINK_FOLLOW_ACCRETED_ANGMOM)
 static constexpr uint64_t NEW_SINK_SPIN_RNG_SALT = gizmo_loop_rng_salt("new_sink_spin"); /* the spin direction of a sink made here */
@@ -31,7 +28,7 @@ static constexpr uint64_t SINK_SEED_MASS_RNG_SALT = gizmo_loop_rng_salt("sink_se
 #define GRAVTREE_SOURCE_HOST_OWNER_TU  /* expose the source-helper core bodies (host-inline) for the wrappers below */
 #include "stellar_evolution_functions.h"
 #undef GRAVTREE_SOURCE_HOST_OWNER_TU
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
 #include "single_star_popIII.h"
 #include "../cooling/sgchem/sgchem_consts.h" /* IH2 */
 static constexpr uint64_t SINGLE_STAR_POPIII_IMF_RNG_SALT = gizmo_loop_rng_salt("single_star_popIII_imf");
@@ -231,7 +228,7 @@ double get_starformation_rate(int i, int mode)
     tsfr = sqrt(All.PhysDensThresh / (CellP[i].Density * All.cf_a3inv)) * All.MaxSfrTimescale; /* set default SFR timescale to scale appropriately with the gas dynamical time */
     rateOfSF = P[i].Mass / tsfr; /* 'normal' sfr from density law above */
     if(tsfr<=0 || rateOfSF<=0 || flag==0) {return 0;} /* nonsense here, return 0 */
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION /* single stars (the reference implementation's criterion): no SF in ionised cells, Jeans mass below FacSfThreshMJ x N_ngb x m */
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64) /* single stars (the reference implementation's criterion): no SF in ionised cells, Jeans mass below FacSfThreshMJ x N_ngb x m */
     {
 #ifdef GALSF_FB_FIRE_RT_HIIHEATING
         if(CellP[i].DelayTimeHII > 0) {return 0;}
@@ -241,7 +238,7 @@ double get_starformation_rate(int i, int mode)
 #endif
         double rho_phys = CellP[i].Density * All.cf_a3inv, cs = CellP[i].effective_soundspeed(); /* physical, from the gas pressure (no magnetic term), as the reference implementation */
         double MJ = 2.9155697 * cs*cs*cs / (pow(All.G, 1.5) * sqrt(rho_phys)); /* pi^(5/2)/6 c_s^3 / (G^(3/2) rho^(1/2)) */
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
         if(single_star_popIII_cell(i)) { /* pristine gas: the Pop III criterion in place of the Jeans test */
             struct popIII_sf_params p = {All.PopIII_Zcrit_solar * All.SolarAbundances[0], All.PopIII_nH_thresh, All.PopIII_xH2_min, All.PopIII_Mreservoir};
             double nH = rho_phys * UNIT_DENSITY_IN_CGS * HYDROGEN_MASSFRAC / PROTONMASS_CGS;
@@ -250,7 +247,7 @@ double get_starformation_rate(int i, int mode)
         }
 #endif
         if(MJ >= All.FacSfThreshMJ * All.DesNumNgb * P[i].Mass) {return 0;}
-#ifdef GALSF_SINGLE_STARS_SF_CONVERGING_FLOW_ONLY
+#ifdef GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY
         if(P[i].Particle_DivVel * All.cf_a2inv + (All.ComovingIntegrationOn ? 3 * All.cf_hubble_a : 0) >= 0) {return 0;} /* physical flow (Hubble flow included) diverging or static: no SF */
 #endif
         return rateOfSF;
@@ -557,7 +554,7 @@ void star_formation_parent_routine(void)
     stars_spawned = stars_converted = 0; sum_sm = sum_mass_stars = 0;
     for(bits = 0; GALSF_GENERATIONS > (1 << bits); bits++);
 
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
     std::vector<double> sf_event_mass; /* stellar masses [Msun] formed by one SF event */
 #endif
     for (int i : ActiveParticleList)
@@ -578,7 +575,7 @@ void star_formation_parent_routine(void)
 #ifdef GALSF_FB_TURNOFF_COOLING
             if(CellP[i].DelayTimeCoolingSNe > 0) {flag=1; CellP[i].DelayTimeCoolingSNe -= dtime;} /* no star formation for particles in the wind; update our wind delay-time calculations */
 #endif
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
             if(CellP[i].SingleStarSpawnBlock) {flag=1;} /* a star formed here: wait for the density to be recomputed */
             if(CellP[i].SingleStarSFCooldown > 0) {flag=1; CellP[i].SingleStarSFCooldown -= dtime; if(CellP[i].SingleStarSFCooldown < 0) {CellP[i].SingleStarSFCooldown = 0;}} /* free-fall cool-down after a birth */
 #endif
@@ -602,15 +599,15 @@ void star_formation_parent_routine(void)
                 if(dtime>0) {TimeBinSfr[P[i].TimeBin] += CellP[i].Sfr;}
                 
                 prob = P[i].Mass / mass_of_star * pfac;
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS /* draw the star's mass first; P = (m_cell / M_star) pfac keeps the SFR on average (LYRA, Gutcke+21; as the reference implementation, P may exceed 1 when M_star < m_cell) */
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF /* draw the star's mass first; P = (m_cell / M_star) pfac keeps the SFR on average (LYRA, Gutcke+21; as the reference implementation, P may exceed 1 when M_star < m_cell) */
                 double M_drawn = single_star_imf_draw_massweighted(All.IMFSampleMinMass, gizmo_rng_combine(single_star_draw_rng_key(i), (uint64_t)All.SingleStarsRNGRealisation), (uint64_t)All.Ti_Current);
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
                 const bool popIII_draw = single_star_popIII_cell(i);
                 if(popIII_draw) {M_drawn = single_star_popIII_draw(gizmo_rng_combine(single_star_draw_rng_key(i), (uint64_t)All.SingleStarsRNGRealisation), (uint64_t)All.Ti_Current);}
 #endif
-#ifdef GALSF_SINGLE_STARS_SF_INSTANT_ABOVE_DENSITY /* above nHcutoffSF the star forms now, its mass drawn number-weighted */
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF /* above nHcutoffSF the star forms now, its mass drawn number-weighted */
                 bool instant_sf = (CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS * HYDROGEN_MASSFRAC / PROTONMASS_CGS > All.nHcutoffSF) && (P[i].Mass > 0);
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
                 if(popIII_draw) {instant_sf = false;} /* pristine cells form only through their own criterion */
 #endif
 #ifdef GALSF_FB_FIRE_RT_HIIHEATING
@@ -631,21 +628,21 @@ void star_formation_parent_routine(void)
 #endif
                 
                 static constexpr uint64_t STAR_FORMATION_RNG_SALT = gizmo_loop_rng_salt("star_formation");
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS /* one event of expected mass X = m_cell pfac: ceil(X/M_lo) sub-events (single_star_sf_event.h), sub-event k on draw index k */
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF /* one event of expected mass X = m_cell pfac: ceil(X/M_lo) sub-events (single_star_sf_event.h), sub-event k on draw index k */
                 {
                     const uint64_t imf_key = gizmo_rng_combine(single_star_draw_rng_key(i), (uint64_t)All.SingleStarsRNGRealisation);
                     double M_lo = DMAX(All.IMFSampleMinMass, 0.08);
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
                     if(popIII_draw) {M_lo = All.PopIII_IMF_Mmin;}
 #endif
                     auto draw_k = [&](long k) {const uint64_t key_k = gizmo_rng_combine(imf_key, (uint64_t)k);
-#ifdef GALSF_SINGLE_STARS_POPIII
+#ifdef GALSF_RESOLVEDISM_POPIII_STARS
                         if(popIII_draw) {return single_star_popIII_draw(key_k, (uint64_t)All.Ti_Current);}
 #endif
                         return single_star_imf_draw_massweighted(All.IMFSampleMinMass, key_k, (uint64_t)All.Ti_Current);};
                     auto accept_k = [&](long k) {return single_star_random_number(i, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, (uint64_t)k);};
                     bool one_star = false; double M_first = M_drawn;
-#ifdef GALSF_SINGLE_STARS_SF_INSTANT_ABOVE_DENSITY
+#ifdef GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF
                     if(instant_sf) { /* X/M0 < 2: one star now, drawn by number; else the sub-event split, from a fresh draw (M0 only picks the path) */
                         if(prob < 2.) {one_star = true; M_first = single_star_imf_draw_numberweighted(All.IMFSampleMinMass, gizmo_rng_combine(imf_key, (uint64_t)1 << 62), (uint64_t)All.Ti_Current);}
                         else {M_first = draw_k(0);}
@@ -755,8 +752,8 @@ void star_formation_parent_routine(void)
                         ledger_add(LEDGER_M_STARS_FORMED, P[i_star].Mass); ledger_add(LEDGER_MZ_STARS_FORMED, P[i_star].Mass * P[i_star].Metallicity[0]);
 #endif
                         P[i_star].StellarAge = All.Time;
-#ifdef GALSF_SINGLE_STARS_STOCHASTIC_IMF
-                        { /* stochastic IMF (stella_dev GALSF_RESOLVEDISM_STOCHASTIC_IMF): the particle carries one massive star with probability
+#ifdef GALSF_RESOLVEDISM_STOCHASTIC_IMF
+                        { /* stochastic IMF: the particle carries one massive star with probability
                              m / MassPerStarIMF, drawn from dN/dM ~ M^-2.3 in [MinMassIMF, MaxMassIMF]; else no star of its own (no feedback) */
                             P[i_star].StarIdx = 0;
                             static constexpr uint64_t STOCH_IMF_RNG_SALT = gizmo_loop_rng_salt("single_star_stochastic_imf");
@@ -765,7 +762,7 @@ void star_formation_parent_routine(void)
                                 struct single_star_record r; memset(&r, 0, sizeof(r));
                                 r.M_drawn = pow(pow(xmin, -1.3) + (pow(xmax, -1.3) - pow(xmin, -1.3)) * y, -1. / 1.3);
                                 r.Z_birth = P[i_star].Metallicity[0]; /* the tables' metallicity */
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
                                 r.rho_birth = (float)(CellP[i].Density * All.cf_a3inv);
 #endif
                                 P[i_star].StarIdx = single_star_record_new(&r);
@@ -959,7 +956,7 @@ void star_formation_parent_routine(void)
         /* Note: N_gas is only reduced once rearrange_particle_sequence is called */
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */
     } //(tot_spawned > 0 || tot_converted > 0)
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
     LEDGER_STEP_BREAKDOWN("pre_collect_gas");
     sum_mass_stars += single_stars_collect_gas(tot_spawned, tot_awaiting_gas_collection); /* new single stars take their drawn mass from the gas around them */
     LEDGER_STEP_BREAKDOWN("post_collect_gas");
@@ -970,7 +967,7 @@ void star_formation_parent_routine(void)
 #endif
     
     for(bin = 0, sfrrate = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin]) {sfrrate += TimeBinSfr[bin];}}
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
     static double sfr_row_sm = 0, sfr_row_mass = 0, sfr_row_t0 = -1; /* Stella: a row books every step since the previous row */
     if(sfr_row_t0 < 0) {sfr_row_t0 = All.Time;}
     sfr_row_sm += sum_sm; sfr_row_mass += sum_mass_stars;
@@ -980,7 +977,7 @@ void star_formation_parent_routine(void)
     if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin)
 #endif
     {
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
         sum_sm = sfr_row_sm; sum_mass_stars = sfr_row_mass; sfr_row_sm = sfr_row_mass = 0;
         double dt_row = All.Time - sfr_row_t0; sfr_row_t0 = All.Time;
 #endif
@@ -989,7 +986,7 @@ void star_formation_parent_routine(void)
         total_sm = total_log[0]; totsfrrate = total_log[1]; total_sum_mass_stars = total_log[2];
         if(ThisTask == 0)
         {
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
             rate = (dt_row > 0) ? total_sum_mass_stars / (dt_row / (All.cf_atime*All.cf_hubble_a)) : 0; /* mass formed since the previous row over that time */
 #else
             if(All.TimeStep > 0) {rate = total_sm / (All.TimeStep / (All.cf_atime*All.cf_hubble_a));} else {rate = 0;}

@@ -132,7 +132,7 @@ struct MechFBLocalIn
 #ifdef METALS
     MyDouble yields[NUM_METAL_SPECIES];
 #endif
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
     MyDouble IaConvertMass; /* Type Ia: M_Ch - M_WD of receiver gas that becomes Ia matter in place, spread like the ejecta (0: not an Ia) */
 #endif
 };
@@ -165,7 +165,7 @@ struct MechFBSourceMode
     int retain_thermal_flag;
 #if defined(CR_DYNAMICAL_INJECTION_IN_SNE)
     double CR_energy_to_inject;  /* total CR energy budget for this source in this mode */
-#if defined(MECHFB_CR_INJECTION) && defined(GALSF_SINGLE_STARS_FROM_IMF)
+#if defined(MECHFB_CR_INJECTION) && defined(GALSF_RESOLVEDISM)
     double v_ej_after_cr; /* ejecta speed left after the CR share */
 #endif
 #endif
@@ -340,7 +340,7 @@ static void mechanical_fb_per_source_setup(
     m.momentum_to_couple_term_units = 0;
     m.U_thermal_residual_tocouple = 0;
     double v_ej = (double)local.SNe_v_ejecta;
-#if defined(MECHFB_CR_INJECTION) && defined(GALSF_SINGLE_STARS_FROM_IMF)
+#if defined(MECHFB_CR_INJECTION) && defined(GALSF_RESOLVEDISM)
     m.CR_energy_to_inject = 0;
     if(v_ej > 0 && (m.feedback_type_is_SNe || v_ej > 1000.0 / scalars.unit_vel_in_kms)) { /* the CRs take f of every explosion and of fast winds; the ejecta go on with the rest */
         m.CR_energy_to_inject = scalars.CosmicRay_SNeFraction * 0.5 * (double)local.Msne * v_ej * v_ej;
@@ -380,11 +380,11 @@ static void mechanical_fb_per_source_setup(
 #ifdef GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY
     if(m.feedback_type_is_SNe) {m.momentum_to_couple_term_units = 0;} /* pure-thermal SNe: no radial ejecta momentum; the cell's closure below gives the whole energy as heat */
 #endif
-#ifdef GALSF_SINGLE_STARS_WINDS_THERMAL_ONLY
+#ifdef GALSF_RESOLVEDISM_WINDS_THERMAL_ONLY
     if(loop_iteration == 1) {m.momentum_to_couple_term_units = 0;} /* winds and AGB ejecta: no kick, the cell's closure gives the whole energy as heat */
 #endif
 
-#if defined(CR_DYNAMICAL_INJECTION_IN_SNE) && !(defined(MECHFB_CR_INJECTION) && defined(GALSF_SINGLE_STARS_FROM_IMF))
+#if defined(CR_DYNAMICAL_INJECTION_IN_SNE) && !(defined(MECHFB_CR_INJECTION) && defined(GALSF_RESOLVEDISM))
     /* Mirror CPU lines 548-555 in mechanical_fb.cc: compute CR energy budget
      * for this source at current velocity, subtracting it from the ejecta KE.
      * All.CosmicRay_SNeFraction and UNIT_VEL_IN_KMS routed through
@@ -405,7 +405,7 @@ static void mechanical_fb_per_source_setup(
     m.Esne51 = Energy_injected_codeunits / unit_egy_SNe;
     double r2max = 2.0 / unitlength_in_kpc;
     m.r2max_phys = r2max * r2max;
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
     m.r2max_phys = MAX_REAL_NUMBER; /* single stars reach every cell of their kernel */
 #endif
 }
@@ -509,7 +509,7 @@ static void mechanical_fb_pair_kernel(
     for(int k = 0; k < NUM_METAL_SPECIES; k++) Metallicity_j[k] = P[j].Metallicity[k];
     for(int k = 0; k < NUM_METAL_SPECIES; k++) Metallicity_j_0[k] = Metallicity_j[k];
 #endif
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
     double Z_ia_conv_pair[NUM_METAL_SPECIES]; for(int k = 0; k < NUM_METAL_SPECIES; k++) Z_ia_conv_pair[k] = 0; /* this pair's Ia conversion, per slot */
     int ia_clamped = 0; double M_ia_conv_pair = 0;
 #endif
@@ -596,7 +596,7 @@ static void mechanical_fb_pair_kernel(
 #ifdef GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY
     if(m.feedback_type_is_SNe) {pnorm = wk_local_norm;} /* heat needs no balance: the plain share */
 #endif
-#ifdef GALSF_SINGLE_STARS_WINDS_THERMAL_ONLY
+#ifdef GALSF_RESOLVEDISM_WINDS_THERMAL_ONLY
     if(loop_iteration == 1) {pnorm = wk_local_norm;}
 #endif
 #endif
@@ -641,15 +641,15 @@ static void mechanical_fb_pair_kernel(
 #ifdef GALSF_FB_FIRE_STELLAREVOLUTION
         if(loop_iteration >= 2) couple_anything_but_scalar_mass_and_metals = 0;
 #endif
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
         if(local.IaConvertMass > 0 && pnorm > 0) { /* Type Ia: this cell's share of M_Ch - M_WD, with the ejecta's weight, becomes Ia matter in place (no mass moves) */
             double c_ia = pnorm * (double)local.IaConvertMass;
             if(c_ia > Mass_j_0) {c_ia = Mass_j_0; ia_clamped = 1;} /* booked through Z_ia_conv, counted */
             M_ia_conv_pair = c_ia;
             for(int k = 0; k < NUM_METAL_SPECIES; k++) {
                 if(k >= k_age_begin && k < k_age_end) {continue;}
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
-                if(k >= GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + 8 && k < GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS) {continue;} /* converted gas keeps its recycled fractions: its metals become Ia yields, its mass was not inside the star */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+                if(k >= GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + 8 && k < GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS) {continue;} /* converted gas keeps its recycled fractions: its metals become Ia yields, its mass was not inside the star */
 #endif
                 double dmz = c_ia * ((double)local.yields[k] - Metallicity_j_0[k]);
                 Metallicity_j[k] += dmz / Mass_j; Z_ia_conv_pair[k] = dmz;
@@ -682,7 +682,7 @@ static void mechanical_fb_pair_kernel(
                                        home_gas_delta, ghost_gas_delta);
 #endif
         double mom_prefactor = scalars.common.cf_atime * m.momentum_to_couple_term_units / Mass_j;
-#if defined(GALSF_SINGLE_STARS_WINDS_THERMAL_ONLY)
+#if defined(GALSF_RESOLVEDISM_WINDS_THERMAL_ONLY)
         if(mom_prefactor > 0 || m.feedback_type_is_SNe || loop_iteration == 1) { /* no kick: the ejecta carry the star's velocity */
 #elif defined(GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY)
         if(mom_prefactor > 0 || m.feedback_type_is_SNe) { /* pure-thermal SNe: the ejecta carry the star's velocity */
@@ -703,7 +703,7 @@ static void mechanical_fb_pair_kernel(
         }
         double d_Egy_internal = pnorm * m.U_thermal_residual_tocouple;
         if(m.retain_thermal_flag == 0) d_Egy_internal = 0;
-#if (defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)) || defined(GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY)
+#if (defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)) || defined(GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY)
         if(m.retain_thermal_flag) { /* the cell closes its own share in the star's frame: its share of the ejecta energy less the kinetic energy it gained */
             double dKE_star_frame = 0;
             for(int k = 0; k < 3; k++) {
@@ -735,7 +735,7 @@ static void mechanical_fb_pair_kernel(
      * convention encoding: wakeup_val = source.TimeBin + 1. */
     Kokkos::atomic_max(&gd->max_source_wakeup, wakeup_flag_from_timebin(local.TimeBin));
     Kokkos::atomic_add(&gd->m_injected, Mass_j - Mass_j_0);
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
     Kokkos::atomic_add(&gd->TE_injected, Mass_j * (InternalEnergy_j - InternalEnergy_j_0)); /* cold ejecta: the added mass carries no ambient u */
 #else
     Kokkos::atomic_add(&gd->TE_injected, Mass_j * InternalEnergy_j - Mass_j_0 * InternalEnergy_j_0);
@@ -745,7 +745,7 @@ static void mechanical_fb_pair_kernel(
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {
         Kokkos::atomic_add(&gd->Z_injected[k], Mass_j * Metallicity_j[k] - Mass_j_0 * Metallicity_j_0[k]);
     }
-#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_RESOLVEDISM_IA_COMPANION_SHARE
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {if(Z_ia_conv_pair[k] != 0) {Kokkos::atomic_add(&gd->Z_ia_conv[k], Z_ia_conv_pair[k]);}}
     if(ia_clamped) {Kokkos::atomic_add(&gd->N_ia_clamped, 1);}
     if(M_ia_conv_pair > 0) {Kokkos::atomic_add(&gd->M_ia_conv, M_ia_conv_pair);}

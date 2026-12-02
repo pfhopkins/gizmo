@@ -23,7 +23,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
 #include "../galaxy_sf/stellar_evolution_tables.h"
 #endif
 /* Kokkos lifecycle wrappers declared in proto.h, defined in cooling/cooling.cc */
@@ -262,7 +262,7 @@ int main(int argc, char **argv)
    * exit statuses). Node still releases cleanly: MPI_Finalize, not MPI_Abort. */
   int badstop_exit = (gizmo_controlled_stop_code() != 0) ? 1 : 0;
 
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
   stellar_evolution_tables_free();
 #endif
 #ifdef STARS_INTEGRATED_BY_RUMI

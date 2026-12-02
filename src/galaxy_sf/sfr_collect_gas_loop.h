@@ -17,9 +17,9 @@
 #define SFR_COLLECT_GAS_LOOP_H
 #include <Kokkos_Core.hpp>
 #include "../declarations/allvars.h"
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
-#if defined(SINK_PARTICLES) || (defined(RADTRANSFER) && !defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS))
-#error "GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS: removing gas does not yet scale radiation (outside the table bins) or sink-feedback quantities of the donor cells"
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
+#if defined(SINK_PARTICLES) || (defined(RADTRANSFER) && !defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: removing gas does not yet scale radiation (outside the table bins) or sink-feedback quantities of the donor cells"
 #endif
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/mode_b_local_walker.h"
@@ -292,5 +292,5 @@ struct SscApplySpec : SscSpecBase {
     }
 };
 
-#endif /* GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS */
+#endif /* GALSF_RESOLVEDISM_SAMPLE_IMF */
 #endif /* SFR_COLLECT_GAS_LOOP_H */

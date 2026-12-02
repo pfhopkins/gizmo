@@ -28,7 +28,7 @@
    rt_kappa, rt_absorb_frac_albedo and rt_update_driftkick. Defined inline there
    so the device pass has a definition rather than an unresolvable extern call. */
 #include "../nuclear/nuclear_physics_functions.h"
-#if defined(SGCHEM) && defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(SGCHEM) && defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
 #include "../cooling/sgchem/sgchem_dust_to_gas.h"
 #endif
 
@@ -618,7 +618,7 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
     if(k_freq==RT_FREQ_BIN_FIRE_OPT) {return (180.)  * fac;}
     if(k_freq==RT_FREQ_BIN_FIRE_IR)  {return (10.) * fac * (0.1 + Zfac);}
 #endif
-#if defined(SGCHEM) && defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS) /* the chemistry's dust cross sections per H (MW dust) with its dust-to-gas ratio; tree radiation pressure uses the same */
+#if defined(SGCHEM) && defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS) /* the chemistry's dust cross sections per H (MW dust) with its dust-to-gas ratio; tree radiation pressure uses the same */
     if(k_freq==RT_FREQ_BIN_PHOTOELECTRIC || k_freq==RT_FREQ_BIN_LYMAN_WERNER || k_freq==RT_FREQ_BIN_NUV) {
         double sig_H = (k_freq==RT_FREQ_BIN_LYMAN_WERNER) ? 2.0e-21 : 1.337e-21;
         double dgr = (i>=0) ? sgchem_dust_to_gas_ratio(pp[i].Metallicity[0]) : All.SGChemDustToGasRatio;
@@ -675,7 +675,7 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
 KOKKOS_INLINE_FUNCTION
 double rt_absorb_frac_albedo(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell)
 {
-#if defined(SGCHEM) && defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS) /* the chemistry's attenuation laws are extinction: no separate scattering */
+#if defined(SGCHEM) && defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS) /* the chemistry's attenuation laws are extinction: no separate scattering */
     if(k_freq==RT_FREQ_BIN_PHOTOELECTRIC || k_freq==RT_FREQ_BIN_LYMAN_WERNER || k_freq==RT_FREQ_BIN_NUV) {return 1.-1.e-6;}
 #endif
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && defined(RT_GENERIC_USER_FREQ)
@@ -1452,7 +1452,7 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
 #include "../sinks/sink_functions.h"
 #include "../core/predict_functions.h"
 #endif
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
 #include "../galaxy_sf/single_star_luminosity_functions.h"   /* single_star_rt_band_luminosities_core (device pass below) */
 #endif
 
@@ -1510,7 +1510,7 @@ KOKKOS_INLINE_FUNCTION int rt_get_source_luminosity(int i, int mode, double *lum
     if(!((1 << pp[i].Type) & (RT_SOURCES))) {return 0;}; // boolean test of whether i is a source or not - end if not a valid source particle
     if(pp[i].Mass <= 0 || !isfinite(pp[i].Mass)) {return 0;} // reject invalid particles scheduled for deletion (P[].Mass is the SSOT for particle mass; CellP[].Mass is gas-only and is uninitialized for non-gas types, which would silently filter Type 4/5 sources)
     int active_check = 0; // default to inactive //
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
     /* single stars: table bands only (STELLAR_BAND_FLUXES) or in the transported bins (RT_TABLE_BANDS). One lookup: on the device
        with the device tables and records (All is the unit's mirror there), on the host through single_star_rt_band_luminosities */
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)

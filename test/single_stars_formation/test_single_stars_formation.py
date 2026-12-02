@@ -1,4 +1,4 @@
-"""single_stars_formation test: star formation of IMF-sampled single stars (GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS):
+"""single_stars_formation test: star formation of IMF-sampled single stars (GALSF_RESOLVEDISM_SAMPLE_IMF):
 the IMF mass is drawn first, the acceptance probability is (m / M_drawn)(1 - e^-p), and an accepted cell spawns a
 zero-mass star that collects its drawn mass. Dense lattice, the density threshold is the only criterion. See README.md."""
 import os

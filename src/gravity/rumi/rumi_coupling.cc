@@ -21,7 +21,7 @@
 #include "../../galaxy_sf/single_star_record.h"
 #include "../../galaxy_sf/single_star_mergers.h"
 #include "../../system/gpu_particles_arena.h"
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
 #include "../../galaxy_sf/stellar_evolution_tables.h" /* star radii */
 #endif
 #include "rumi_lib.h"
@@ -101,7 +101,7 @@ double rumi_G(void) {return All.G * UL * UV * UV / UM;} /* G in pc^3 Msun^-1 (km
 
 double star_radius_rsun(int i) /* contact radius as KETJU's: Stella tables, else the main-sequence fit */
 {
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
     if(P[i].StarIdx <= 0 || SingleStars.M_drawn[single_star_slot(P[i].StarIdx)] <= 0) {return 0;}
     int s = single_star_slot(P[i].StarIdx);
     double logM = log10(SingleStars.M_drawn[s]), logZ = log10(DMAX(SingleStars.Z_birth[s], 1e-10));

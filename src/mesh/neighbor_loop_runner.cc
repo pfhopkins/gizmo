@@ -89,7 +89,7 @@
 #include "../galaxy_sf/thermal_fb_loop.h"
 #endif
 
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 #include "../galaxy_sf/sfr_collect_gas_loop.h"
 #endif
 #ifdef GALSF_FB_PHOTOIONIZATION_PER_DIRECTION
@@ -7792,7 +7792,7 @@ template void run_neighbor_loop<ThermalFBSpec>(const neighbor_loop_args&);
 
 /* single-star gas collection: five one-way Specs over the new stars, evaluated where the donors live.
  * See galaxy_sf/sfr_collect_gas_loop.h. */
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
 template void run_neighbor_loop<SscCountSpec>(const neighbor_loop_args&);
 template void run_neighbor_loop<SscRequestSpec>(const neighbor_loop_args&);
 template void run_neighbor_loop<SscGrantSpec>(const neighbor_loop_args&);
@@ -7807,7 +7807,7 @@ template void run_neighbor_loop<PiHistSpec>(const neighbor_loop_args&);
 template void run_neighbor_loop<PiStampSpec>(const neighbor_loop_args&);
 template void run_neighbor_loop<PiClaimSpec>(const neighbor_loop_args&);
 template void run_neighbor_loop<PiDrainSpec>(const neighbor_loop_args&);
-#ifdef GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP
+#ifdef GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP
 template void run_neighbor_loop<PiMarkSpec>(const neighbor_loop_args&);
 #endif
 #endif

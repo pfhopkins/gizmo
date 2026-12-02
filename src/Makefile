@@ -1180,10 +1180,10 @@ STARFORM_OBJS = galaxy_sf/sfr_eff.o \
                 galaxy_sf/mechanical_fb.o \
                 galaxy_sf/radfb_local.o \
                 galaxy_sf/dm_heating.o
-ifeq (GALSF_SINGLE_STARS_EVENT_LOGS,$(findstring GALSF_SINGLE_STARS_EVENT_LOGS,$(CONFIGVARS)))
+ifeq (GALSF_RESOLVEDISM_EVENT_LOGS,$(findstring GALSF_RESOLVEDISM_EVENT_LOGS,$(CONFIGVARS)))
 GPU_OBJS += galaxy_sf/single_star_event_logs.o
 endif
-ifeq (GALSF_SINGLE_STARS_BIRTH_RECORDS,$(findstring GALSF_SINGLE_STARS_BIRTH_RECORDS,$(CONFIGVARS)))
+ifeq (STELLA_WRITE_STAR_BIRTH_RECORDS,$(findstring STELLA_WRITE_STAR_BIRTH_RECORDS,$(CONFIGVARS)))
 STARFORM_OBJS += galaxy_sf/single_star_birth_records.o
 endif
 # galaxy_sf/thermal_fb.o is in GPU_OBJS (3e.2): the runner-template caller

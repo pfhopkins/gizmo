@@ -9,8 +9,8 @@ momentum per step (MomWinds.txt) of N ranks are compared with 1 rank.
 Bar (set before the first run): in 'switch', for every cell with G0_FUV(1 rank) above 1e-3 of its maximum and for every step,
 |X_N / X_1 - 1| <= max(2 x the control's largest deviation, 1 %) (1 % = the node refresh tolerance), for X = G0_FUV and the momentum.
 Mass constant to 1e-12; gas energy change minus the ledger's chemistry, floor and radiation-pressure kick rows below 1e-3 of the initial thermal energy.
-These runs use the opt-in GALSF_SINGLE_STARS_LIGHT_REFRESHES_TREE.
-Opt-in GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES (Uli 2026-11-19, GKS-95 option c: a star's light change is added up its
+These runs use the opt-in GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE.
+Opt-in GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES (Uli 2026-11-19, GKS-95 option c: a star's light change is added up its
 node chain and sent to the ranks holding copies of those nodes, no build), bars set before the run: star light alone never
 causes a tree build (on 2 and 4 ranks 'switch' has as many builds as 'control'); G0_FUV and the momentum per step of N ranks
 agree with 1 rank within the same bar as above; on 1, 2 and 4 ranks the final G0_FUV of 'switch' agrees with the refresh
@@ -30,8 +30,8 @@ import pytest
 from gizmo.test import build_gizmo_for_test, get_stellar_evolution_tables, get_cooling_tables, mpi_launch_command
 
 NAME = "single_stars_light_across_ranks"
-OPT_IN = "GALSF_SINGLE_STARS_LIGHT_REFRESHES_TREE"
-COPIES = "GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES"
+OPT_IN = "GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE"
+COPIES = "GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES"
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE.parent / "treecol_pixels"))
 from make_treecol_pixels_ics import make_treecol_pixels_ics, lattice  # noqa: E402
@@ -201,7 +201,7 @@ def test_faint_star_drift_seen(built, ranks):
 
 @pytest.mark.parametrize("ranks", RANKS)
 def test_node_copies_match_refresh(built, ranks):
-    """GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES: the light the walk sees after the switches equals the refresh build's on
+    """GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES: the light the walk sees after the switches equals the refresh build's on
     the same ranks to 1 %"""
     a, b = run(built, "switch", ranks, "GIZMO_copies"), run(built, "switch", ranks)
     lit = b["g0"] > 1e-3 * b["g0"].max()
@@ -214,7 +214,7 @@ def test_node_copies_match_refresh(built, ranks):
 
 @pytest.mark.parametrize("ranks", RANKS[1:])
 def test_node_copies_ranks_agree(built, ranks):
-    """GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES: light switches cause no build and the ranks agree (the changes reach every
+    """GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES: light switches cause no build and the ranks agree (the changes reach every
     copy of the nodes)"""
     exe = "GIZMO_copies"
     cg, cp, _ = deviations(built, "control", ranks, exe)

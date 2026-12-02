@@ -17,19 +17,20 @@ BOX_PERIODIC                            # periodic box
 GRAVITY_NOT_PERIODIC                    # isolated (non-periodic) gravity
 ## star formation
 GALSF                                   # [SD] star formation
-GALSF_SINGLE_STARS_FROM_IMF             # [SD] single stars with masses drawn from the IMF
-GALSF_SINGLE_STARS_EVOLUTION_TABLES     # [SD] stellar evolution from the stella-tables tables
-GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS  # [SD] a new star collects its drawn mass from the gas around it
-GALSF_SINGLE_STARS_SF_CRITERION         # [SD] Stella star-formation criterion
+GALSF_RESOLVEDISM                       # [SD] single stars with masses drawn from the IMF
+GALSF_RESOLVEDISM_STELLAR_TABLES        # [SD] stellar evolution from the stella-tables tables
+GALSF_RESOLVEDISM_SAMPLE_IMF            # [SD] a new star collects its drawn mass from the gas around it
+GALSF_SFR_CRITERION=(64)                # Stella star-formation criterion, Jeans mass (defines GALSF_RESOLVEDISM_SF_CRITERION)
 ## feedback
 GALSF_FB_MECHANICAL                     # [SD] mechanical feedback (SNe, winds, AGB, Type Ia)
 GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS # [SD] feedback shared over the source kernel, weights mass x kernel
 GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES # deposit in the force call, before the hydro forces
-GALSF_SINGLE_STARS_WINDS                # stellar winds during the stars' lives (not part of STELLA_DEFAULTS)
-GALSF_SINGLE_STARS_TYPE_IA              # [SD] Type Ia supernovae of white-dwarf remnants
-GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER  # [SD] a Type Ia is the table's M_Ch of Ia matter
+GALSF_RESOLVEDISM_WINDS                 # stellar winds during the stars' lives (not part of STELLA_DEFAULTS)
+GALSF_RESOLVEDISM_WINDS_CONTINUOUS      # the wind a star owes goes out every star step
+GALSF_RESOLVEDISM_TYPE_IA               # [SD] Type Ia supernovae of white-dwarf remnants
+GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER # [SD] a Type Ia is the table's M_Ch of Ia matter
 GALSF_FB_PHOTOIONIZATION_PER_DIRECTION  # photoionisation per HEALPix direction
-GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP  # [SD] every ionising star solves every step, overlaps in star ID order
+GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP   # [SD] every ionising star solves every step, overlaps in star ID order
 GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS  # radiation pressure of single stars in the table bands
 WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP    # receiver wake after feedback deposits (STL-183/STL-559): woken cells start on their own timestep
 RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED  # receiver wake after feedback deposits (STL-183/STL-559): a deposit raises the receiver's signal speed
@@ -51,12 +52,11 @@ SGCHEM_DGR_REMY_RUYER14                 # [SD] dust-to-gas ratio of Remy-Ruyer+1
 WSS_CIE_COOL                            # [SG] WSS CIE metal-line cooling above 1e4 K
 CO_SHIELDING                            # [SG] CO self- and H2 cross-shielding (Visser+09)
 SGCHEM_CELL_GRAIN_HEATING_FIELD         # [SG] grain heating from the cell's field
-GALSF_RESOLVEDISM_METALS_INDIVIDUAL     # [SG] chemistry element abundances from the cell metals
 METALS                                  # metals
-GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY  # [SD] an IC Metallicity sets the total Z of the solar element pattern
+GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY # [SD] an IC Metallicity sets the total Z of the solar element pattern
 TURB_DIFF_METALS                        # turbulent metal diffusion
-GALSF_SINGLE_STARS_27_ELEMENT_YIELDS    # 27-element yields from the tables
-GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS # metal tracers by source (SN, AGB, winds, Type Ia)
+GALSF_RESOLVEDISM_METALS_INDIVIDUAL     # 27 elements: yields from the tables; SGChem takes N and the CIE metals from the cell metals
+GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS  # metal tracers by source (SN, AGB, winds, Type Ia)
 ## outputs
 OUTPUT_TEMPERATURE
 OUTPUT_GRADIENT_VEL
@@ -68,7 +68,7 @@ OUTPUT_MASS_METAL_ENERGY_LEDGER         # mass, metal and energy books (ledger.t
 OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS    # mass balance at checkpoints in the step (mass_balance_steps.txt) and by metal origin (mass_balance_origin.txt), as stella_dev
 OUTPUT_ADDITIONAL_RUNINFO               # energy.txt, and cpu.txt every step (energy books, timings)
 OUTPUT_ENERGY_STEP_TRACE=1              # per-stage energy closure every step (energy_step_trace.txt)
-GALSF_SINGLE_STARS_EVENT_LOGS           # per-event logs of the single stars
+GALSF_RESOLVEDISM_EVENT_LOGS            # per-event logs of the single stars
 ## [PL] options precompiler_logic.h switches on for the lines above, written out so the file shows the physics (deleting one does not turn it off)
 ADAPTIVE_GRAVSOFT_FORGAS                # [PL] adaptive softening for gas (from ADAPTIVE_GRAVSOFT_FORALL=1)
 ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING  # [PL] pair forces inside the softening symmetrised by averaging
@@ -93,4 +93,4 @@ SLOPE_LIMITER_TOLERANCE=1               # [PL] hydro slope-limiter tolerance
 WAKEUP_TARGET_BIN_PARAMETER             # [PL] woken cells' bin set by the parameter WakeupTargetBin
 STOP_WHEN_BELOW_MINTIMESTEP             # [PL] the run stops if a step falls below MinSizeTimestep
 ## derived by precompiler_logic.h from the lines above (not set by hand; the run prints them under the effective settings):
-#   HYDRO_FIX_MESH_MOTION METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING RT_SPEEDOFLIGHT_REDUCTION
+#   HYDRO_FIX_MESH_MOTION METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING RT_SPEEDOFLIGHT_REDUCTION SINGLE_STAR_SINK_FORMATION

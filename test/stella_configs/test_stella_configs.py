@@ -10,13 +10,19 @@
   test_radiation_pressure_per_config: Config through the preprocessor with precompiler_logic.h: cloud, default, galaxy and tall
     box set GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS themselves, the zoom build has no radiation pressure (Uli 2026-11-18).
   test_stella_defaults_without_radiation_pressure: STELLA_DEFAULTS alone sets no radiation pressure.
-  test_stella_with_fire_or_starforge_stops: single stars (GALSF_SINGLE_STARS_FROM_IMF) with FIRE stellar evolution or with
+  test_stella_with_fire_or_starforge_stops: single stars (GALSF_RESOLVEDISM) with FIRE stellar evolution or with
     STARFORGE sinks stop the build with the message (Uli 2026-11-19: no hybrid yet; a star without a single-star record is no
     feedback source in a single-star build); FIRE-3 and STARFORGE defaults alone preprocess.
   test_no_environment_options_or_abort: the SGChem host code and the KETJU coupling read no option from the environment and stop
     through endrun, not MPI_Abort (#154; the standalone Fortran reference tool is not GIZMO code).
   test_no_sn_broadcast_by_default: STELLA_DEFAULTS alone and every production config build without SNE_BROADCAST_TIMESTEP
     (Uli 2026-11-19: opt-in only, never a default; the form trunk declined).
+  test_no_sink_machinery: no Stella or acceptance config (nor STELLA_DEFAULTS alone) defines a SINGLE_STAR_*, SINK_*,
+    STARFORGE_*, STARS_APPROACH* or SPECIAL_POINT* macro; the one exempt name is the upstream alias SINGLE_STAR_SINK_FORMATION of
+    GALSF_SFR_CRITERION, checked to be 64, as is the derived GALSF_RESOLVEDISM_SF_CRITERION. A config that does not preprocess
+    fails. test_sink_guard_fails_when_it_should: GALSF_SFR_CRITERION=(80) and an injected SINK_CALC_DISTANCES fail the check.
+  test_sf_criterion_is_64_only: GALSF_SFR_CRITERION with another bit, GALSF_RESOLVEDISM_SF_CRITERION set by hand and
+    STELLA_DEFAULTS without GALSF_SFR_CRITERION stop the build.
 """
 import math
 import re
@@ -75,7 +81,7 @@ def active_flags(config):
 
 
 def stella_params_files():
-    """tracked params files of Stella builds (STELLA_DEFAULTS or GALSF_SINGLE_STARS_FROM_IMF) with adaptive gas softening"""
+    """tracked params files of Stella builds (STELLA_DEFAULTS or GALSF_RESOLVEDISM) with adaptive gas softening"""
     files = subprocess.run(["git", "ls-files", "*.params"], cwd=REPO, capture_output=True, text=True).stdout.split()
     out = []
     for f in map(Path, files):
@@ -83,7 +89,7 @@ def stella_params_files():
         if not config.exists():
             continue
         flags = active_flags(config)
-        if flags & {"STELLA_DEFAULTS", "GALSF_SINGLE_STARS_FROM_IMF"} and flags & {"ADAPTIVE_GRAVSOFT_FORALL", "ADAPTIVE_GRAVSOFT_FORGAS"}:
+        if flags & {"STELLA_DEFAULTS", "GALSF_RESOLVEDISM"} and flags & {"ADAPTIVE_GRAVSOFT_FORALL", "ADAPTIVE_GRAVSOFT_FORGAS"}:
             out.append(f)
     return out
 
@@ -100,7 +106,7 @@ def test_gas_kernel_radius_uncapped(params):
 
 
 RADP = ("GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_FB_FIRE_RT_LOCALRP", "GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL",
-        "GALSF_FB_RADPRESSURE_COUNT_6_8EV_TWICE", "GALSF_SINGLE_STARS_RT_TABLE_BANDS")
+        "GALSF_FB_RADPRESSURE_COUNT_6_8EV_TWICE", "GALSF_RESOLVEDISM_RT_TABLE_BANDS")
 WITH_RADP = ("cloud", "default", "galaxy", "tallbox")  # stella_dev: cloud, default, tallbox; the zoom reference has none (Uli 2026-11-18)
 
 
@@ -136,8 +142,8 @@ def test_radiation_pressure_per_config(tmp_path, c):
 
 def test_stella_defaults_without_radiation_pressure(tmp_path):
     """STELLA_DEFAULTS alone (the compile-suite set) defines no radiation-pressure macro"""
-    m = macros(tmp_path, "SGCHEM CHEMISTRYNETWORK=5 METALS GALSF_RESOLVEDISM_TREECOL_PIXELS=12 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES STELLA_DEFAULTS".split())
-    assert "GALSF_SINGLE_STARS_FROM_IMF" in m and not [k for k in RADP if k in m], [k for k in RADP if k in m]
+    m = macros(tmp_path, "SGCHEM CHEMISTRYNETWORK=5 METALS GALSF_SFR_CRITERION=(64) GALSF_RESOLVEDISM_TREECOL_PIXELS=12 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES STELLA_DEFAULTS".split())
+    assert "GALSF_RESOLVEDISM" in m and not [k for k in RADP if k in m], [k for k in RADP if k in m]
 
 
 def test_zoom_cr_rate_scales_with_g0(tmp_path):
@@ -150,18 +156,18 @@ def test_zoom_cr_rate_scales_with_g0(tmp_path):
 @pytest.mark.parametrize("c", ["defaults_only", "cloud", "default", "galaxy", "tallbox", "zoom"])
 def test_no_sn_broadcast_by_default(tmp_path, c):
     """SNE_BROADCAST_TIMESTEP is an opt-in option: neither STELLA_DEFAULTS nor a production config switches it on"""
-    lines = ("SGCHEM CHEMISTRYNETWORK=5 METALS GALSF_RESOLVEDISM_TREECOL_PIXELS=12 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES STELLA_DEFAULTS".split()
+    lines = ("SGCHEM CHEMISTRYNETWORK=5 METALS GALSF_SFR_CRITERION=(64) GALSF_RESOLVEDISM_TREECOL_PIXELS=12 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES STELLA_DEFAULTS".split()
              if c == "defaults_only" else (CFG / f"Config_stella_{c}.sh").read_text().splitlines())
     m = macros(tmp_path, lines)
-    assert "GALSF_SINGLE_STARS_FROM_IMF" in m and "SNE_BROADCAST_TIMESTEP" not in m
+    assert "GALSF_RESOLVEDISM" in m and "SNE_BROADCAST_TIMESTEP" not in m
 
 
-STELLA_SET = "SGCHEM CHEMISTRYNETWORK=5 METALS GALSF_RESOLVEDISM_TREECOL_PIXELS=12 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES STELLA_DEFAULTS".split()
-NO_HYBRID = "single stars (GALSF_SINGLE_STARS_FROM_IMF) are not combined with FIRE stellar evolution or STARFORGE sinks"
+STELLA_SET = "SGCHEM CHEMISTRYNETWORK=5 METALS GALSF_SFR_CRITERION=(64) GALSF_RESOLVEDISM_TREECOL_PIXELS=12 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES STELLA_DEFAULTS".split()
+NO_HYBRID = "single stars (GALSF_RESOLVEDISM) are not combined with FIRE stellar evolution or STARFORGE sinks"
 
 
-@pytest.mark.parametrize("lines", [STELLA_SET + ["FIRE_PHYSICS_DEFAULTS=3"], ["GALSF", "GALSF_SINGLE_STARS_FROM_IMF", "GALSF_FB_FIRE_STELLAREVOLUTION=3"],
-                                   STELLA_SET + ["SINGLE_STAR_SINK_DYNAMICS"], ["SINGLE_STAR_STARFORGE_DEFAULTS", "GALSF_SINGLE_STARS_FROM_IMF"],
+@pytest.mark.parametrize("lines", [STELLA_SET + ["FIRE_PHYSICS_DEFAULTS=3"], ["GALSF", "GALSF_RESOLVEDISM", "GALSF_FB_FIRE_STELLAREVOLUTION=3"],
+                                   STELLA_SET + ["SINGLE_STAR_SINK_DYNAMICS"], ["SINGLE_STAR_STARFORGE_DEFAULTS", "GALSF_RESOLVEDISM"],
                                    ["FIRE_PHYSICS_DEFAULTS=3"], ["SINGLE_STAR_STARFORGE_DEFAULTS"]],
                          ids=["stella_fire3", "imf_fire_stellarevolution", "stella_sink_dynamics", "starforge_imf", "fire3_alone", "starforge_alone"])
 def test_stella_with_fire_or_starforge_stops(tmp_path, lines):
@@ -169,7 +175,7 @@ def test_stella_with_fire_or_starforge_stops(tmp_path, lines):
     (tmp_path / "GIZMO_config.h").write_text("\n".join(hdr) + "\n")
     (tmp_path / "probe.cc").write_text('#include "GIZMO_config.h"\n#include "declarations/precompiler_logic.h"\n')
     r = subprocess.run(["c++", "-std=c++20", "-E", "-dM", f"-I{tmp_path}", f"-I{REPO / 'src'}", str(tmp_path / "probe.cc")], capture_output=True, text=True)
-    if "GALSF_SINGLE_STARS_FROM_IMF" in lines or "STELLA_DEFAULTS" in lines:
+    if "GALSF_RESOLVEDISM" in lines or "STELLA_DEFAULTS" in lines:
         assert r.returncode != 0 and NO_HYBRID in r.stderr
     else:
         assert r.returncode == 0 and NO_HYBRID not in r.stderr
@@ -186,8 +192,8 @@ def test_no_environment_options_or_abort(tree):
 
 COMPLETE_CONFIGS = sorted(CFG.glob("Config_stella_*.sh")) + sorted((CFG / "acceptance").glob("Config_set*.sh"))
 SGCHEM_CONFIG = "cooling/sgchem/sgchem_config.h"
-SET1_OFF = {"GALSF_SINGLE_STARS_WINDS", "GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_SINGLE_STARS_TYPE_IA",
-            "GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER",
+SET1_OFF = {"GALSF_RESOLVEDISM_WINDS", "GALSF_RESOLVEDISM_WINDS_CONTINUOUS", "GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_RESOLVEDISM_TYPE_IA",
+            "GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER",
             "GALSF_FB_FIRE_RT_LOCALRP", "GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL"}  # the last two written out with radiation pressure
 ACCEPTANCE_BOOKS = {"OUTPUT_ADDITIONAL_RUNINFO", "OUTPUT_ENERGY_STEP_TRACE"}  # output-only energy books the acceptance runs add
 
@@ -218,7 +224,7 @@ def test_config_is_complete(tmp_path, config):
     if "STELLA_DEFAULTS" in act:
         assert not added, f"STELLA_DEFAULTS still switches on {sorted(added)}: write them out in {config.name}"
     else:
-        assert added == {"GALSF_SINGLE_STARS_TYPE_IA", "GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER"}, sorted(added)
+        assert added == {"GALSF_RESOLVEDISM_TYPE_IA", "GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER"}, sorted(added)
     sg = sgchem_switches()
     module = macros(tmp_path, [l for l in lines if l.split("#")[0].strip() not in sg], SGCHEM_CONFIG) & sg
     assert act & sg == module, f"SGChem switches: listed {sorted(act & sg)}, set by {SGCHEM_CONFIG} {sorted(module)}"
@@ -235,3 +241,90 @@ def test_acceptance_sets(c):
     assert ACCEPTANCE_BOOKS <= set2
     assert set2 - ACCEPTANCE_BOOKS == active_flags(CFG / f"Config_stella_{c}.sh") - ACCEPTANCE_BOOKS
     assert set1 == set2 - SET1_OFF - {"STELLA_DEFAULTS"}
+
+
+def macro_values(tmp_path, lines):
+    """name -> value of every object-like macro a build of these Config.sh lines sees (GIZMO_config.h, precompiler_logic.h)"""
+    hdr = ["#ifndef GIZMO_config_H", "#define GIZMO_config_H"]
+    for l in lines:
+        f = l.split()
+        if f and f[0][0] != "#":
+            k, _, v = f[0].partition("=")
+            hdr.append(f"#define {k} {v}")
+    (tmp_path / "GIZMO_config.h").write_text("\n".join(hdr + ["#endif"]) + "\n")
+    (tmp_path / "probe.cc").write_text('#include "GIZMO_config.h"\n#include "declarations/precompiler_logic.h"\n')
+    r = subprocess.run(["c++", "-std=c++20", "-E", "-dM", f"-I{tmp_path}", f"-I{REPO / 'src'}", str(tmp_path / "probe.cc")],
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and not r.stderr, r.stderr[-2000:]
+    return {m.group(1): m.group(2).strip() for l in r.stdout.splitlines() for m in [re.match(r"^#define (\w+)(?:\s+(.*))?$", l)] if m}
+
+
+def macro_int(values, name):
+    """the integer a macro expands to (only digits, + and brackets after expanding the names it refers to)"""
+    v = values[name]
+    while re.search(r"[A-Za-z_]\w*", v):
+        v = re.sub(r"[A-Za-z_]\w*", lambda m: "(" + values[m.group(0)] + ")", v)
+    return eval(v, {"__builtins__": {}})
+
+
+SINK_FAMILY = re.compile(r"^(SINGLE_STAR_|SINK_|STARFORGE_|STARS_APPROACH|SPECIAL_POINT)")
+SINK_ALIAS = "SINGLE_STAR_SINK_FORMATION"  # upstream alias of GALSF_SFR_CRITERION; exempt by name and value (64)
+ALIAS_PROBE = ("#if defined(SINGLE_STAR_SINK_FORMATION) && ((SINGLE_STAR_SINK_FORMATION) != 64)\n"
+               "#error \"SINGLE_STAR_SINK_FORMATION is not 64\"\n#endif\n")
+
+
+def sink_guard(tmp_path, lines):
+    """None if a build of these Config.sh lines defines no sink/STARFORGE-family macro but the alias SINGLE_STAR_SINK_FORMATION
+    = 64; else the reason. A Config that does not preprocess fails (its macro list would be empty)."""
+    hdr = ["#ifndef GIZMO_config_H", "#define GIZMO_config_H"]
+    for l in lines:
+        f = l.split()
+        if f and f[0][0] != "#":
+            k, _, v = f[0].partition("=")
+            hdr.append(f"#define {k} {v}")
+    (tmp_path / "GIZMO_config.h").write_text("\n".join(hdr + ["#endif"]) + "\n")
+    (tmp_path / "probe.cc").write_text('#include "GIZMO_config.h"\n#include "declarations/precompiler_logic.h"\n' + ALIAS_PROBE)
+    r = subprocess.run(["c++", "-std=c++20", "-E", "-dM", f"-I{tmp_path}", f"-I{REPO / 'src'}", str(tmp_path / "probe.cc")],
+                       capture_output=True, text=True)
+    if r.returncode != 0 or r.stderr:
+        return "does not preprocess: " + r.stderr[-1500:]
+    names = {l.split()[1].split("(")[0] for l in r.stdout.splitlines() if l.startswith("#define ")}
+    bad = sorted(k for k in names if SINK_FAMILY.match(k) and k != SINK_ALIAS)
+    return f"sink/STARFORGE-family macros: {bad}" if bad else None
+
+
+@pytest.mark.parametrize("config", COMPLETE_CONFIGS + ["defaults_only"], ids=lambda p: p if isinstance(p, str) else p.name)
+def test_no_sink_machinery(tmp_path, config):
+    """Stella runs no sink or STARFORGE machinery: no SINGLE_STAR_*, SINK_*, STARFORGE_*, STARS_APPROACH* or SPECIAL_POINT*
+    macro but SINGLE_STAR_SINK_FORMATION = 64, and the derived GALSF_RESOLVEDISM_SF_CRITERION is 64"""
+    lines = STELLA_SET if config == "defaults_only" else config.read_text().splitlines()
+    assert sink_guard(tmp_path, lines) is None, sink_guard(tmp_path, lines)
+    v = macro_values(tmp_path, lines)
+    assert macro_int(v, SINK_ALIAS) == 64 and macro_int(v, "GALSF_RESOLVEDISM_SF_CRITERION") == 64
+
+
+@pytest.mark.parametrize("change,reason", [(("GALSF_SFR_CRITERION=(64)", "GALSF_SFR_CRITERION=(80)"), "#error"),
+                                           (("GALSF_SFR_CRITERION=(64)", "GALSF_SFR_CRITERION=(64)\nSINK_CALC_DISTANCES"), "SINK_CALC_DISTANCES")],
+                         ids=["criterion_80", "sink_calc_distances"])
+def test_sink_guard_fails_when_it_should(tmp_path, change, reason):
+    """the guard is not blind: a criterion with bit 16 and an injected sink macro fail it, naming the cause"""
+    msg = sink_guard(tmp_path, (CFG / "Config_stella_default.sh").read_text().replace(*change).splitlines())
+    assert msg is not None and reason in msg, msg
+
+
+@pytest.mark.parametrize("change,message", [
+    (("GALSF_SFR_CRITERION=(64)", "GALSF_SFR_CRITERION=(64+2)"), "GALSF_SFR_CRITERION=(64) (Jeans mass) is the only"),
+    (("GALSF_SFR_CRITERION=(64)", "GALSF_SFR_CRITERION=(64)\nGALSF_RESOLVEDISM_SF_CRITERION=(64)"), "is derived from GALSF_SFR_CRITERION"),
+    (("GALSF_SFR_CRITERION=(64)", ""), "STELLA_DEFAULTS: set SGCHEM")], ids=["other_bit", "set_by_hand", "missing"])
+def test_sf_criterion_is_64_only(tmp_path, change, message):
+    lines = (CFG / "Config_stella_default.sh").read_text().replace(*change).splitlines()
+    hdr = ["#ifndef GIZMO_config_H", "#define GIZMO_config_H"]
+    for l in lines:
+        f = l.split()
+        if f and f[0][0] != "#":
+            k, _, val = f[0].partition("=")
+            hdr.append(f"#define {k} {val}")
+    (tmp_path / "GIZMO_config.h").write_text("\n".join(hdr + ["#endif"]) + "\n")
+    (tmp_path / "probe.cc").write_text('#include "GIZMO_config.h"\n#include "declarations/precompiler_logic.h"\n')
+    r = subprocess.run(["c++", "-std=c++20", "-E", f"-I{tmp_path}", f"-I{REPO / 'src'}", str(tmp_path / "probe.cc")], capture_output=True, text=True)
+    assert r.returncode != 0 and message in r.stderr, r.stderr[-2000:]

@@ -22,7 +22,7 @@
 #include "../mesh/ghost_symlist_lifecycle.h" /* gizmo_ghost_safety_factor + hydro_density_redo (post-finalize downstream refresh) */
 #include "../system/gpu_particles_arena.h"   /* gpu_particles_arena_invalidate — pre-runner prepass mirrors legacy density.cc:183 */
 #include "density_loop.h"
-#if defined(GALSF_SINGLE_STARS_EVENT_LOGS) || defined(SINGLE_STAR_RADPRESSURE_LIVE_DUST)
+#if defined(GALSF_RESOLVEDISM_EVENT_LOGS) || defined(SINGLE_STAR_RADPRESSURE_LIVE_DUST)
 #include "../galaxy_sf/single_star_record.h"
 #endif
 #include "../mesh/gpu_neighbor_list.h"      /* gizmo_mark_kernel_radius_dirty_indices */
@@ -93,7 +93,7 @@ int density_isactive(int n)
             double star_age = evaluate_stellar_age_Gyr(n);
             if(star_age < 0.035) return 1;
         }
-#if defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
         else if(P[n].StarIdx > 0 && evaluate_stellar_age_Gyr(n) < 0.035) {return 1;} /* young single stars in comoving runs too: their radiation and wind radii follow the gas */
 #endif
 #endif
@@ -359,7 +359,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
         if (P[i].Type == 0) {
             /* Type==0 scatters: CellP[i].* fields. */
             CellP[i].Density = (MyFloat)accum.Rho;
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
             CellP[i].SingleStarSpawnBlock = 0; /* density is fresh after a birth: the cell may form stars again */
 #endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
@@ -424,7 +424,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
 
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
         P[i].DensityAroundParticle = (MyFloat)accum.Rho;
-#ifdef GALSF_SINGLE_STARS_EVENT_LOGS
+#ifdef GALSF_RESOLVEDISM_EVENT_LOGS
         if(P[i].StarIdx > 0 && accum.Rho > 0) {SingleStars.u_ambient[single_star_slot(P[i].StarIdx)] = accum.UAround / accum.Rho;}
 #endif
 #ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST

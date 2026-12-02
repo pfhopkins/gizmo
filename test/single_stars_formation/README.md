@@ -1,6 +1,6 @@
 # single_stars_formation
 
-Star formation of IMF-sampled single stars (`GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS`). In the star-formation
+Star formation of IMF-sampled single stars (`GALSF_RESOLVEDISM_SAMPLE_IMF`). In the star-formation
 step the IMF mass is drawn first (keyed draw from the mass-weighted Kroupa IMF), the acceptance probability is
 (m / M_drawn)(1 - e^-p), and an accepted cell spawns a zero-mass single star (`spawn_star_from_gas`) that then collects
 its drawn mass from the gas around it. With this acceptance the formed stars follow the number-weighted Kroupa IMF

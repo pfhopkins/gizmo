@@ -80,8 +80,8 @@ static void make_gas(int i, double x, double y, double z, double mass, double X_
 #if (NUM_LIVE_ELEMENT_SPECIES >= 10)
     P[i].Metallicity[1] = Y_He; /* helium is tracked: the hydrogen mass fraction is 1 - Z - Y */
 #endif
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS /* every origin-label slot, different in every cell: metal labels, fresh yields, recycled fractions falling with generation */
-    for(int k = 0; k < GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS; k++) {P[i].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + k] = (k < 8) ? 0.05 * (k % 4 + 1) * Z_met * (1. + 0.7 * seed) * (k < 4 ? 1. : 0.3) : 0.6 * (1. + 0.4 * seed) / (k - 6);}
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS /* every origin-label slot, different in every cell: metal labels, fresh yields, recycled fractions falling with generation */
+    for(int k = 0; k < GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS; k++) {P[i].Metallicity[GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + k] = (k < 8) ? 0.05 * (k % 4 + 1) * Z_met * (1. + 0.7 * seed) * (k < 4 ? 1. : 0.3) : 0.6 * (1. + 0.4 * seed) / (k - 6);}
 #endif
 #endif
     (void) X_H; (void) Y_He; (void) Z_met;
@@ -278,7 +278,7 @@ static void test_merge_rates()
     check_rel("merge_rates:energy_rate_conserved_per_unit_mass", e_rate1, e_rate, fabs(e_rate));
 }
 
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
 static void test_merge_sf_cooldown()
 {
     /* a cell under the star-formation cool-down and spawn block merged with a free one, either way round: the merged cool-down is the
@@ -364,12 +364,12 @@ int main(int argc, char **argv)
     test_merge();
     test_merge_energy();
     test_merge_rates();
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
     test_merge_sf_cooldown();
 #endif
     test_nongas_never_touches_CellP();
-#ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-    fprintf(out, "ORIGIN_LABEL_SLOTS first=%d n=%d\n", (int)GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET, (int)GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS); /* the metal_mass checks of these slots are the labels' */
+#ifdef GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS
+    fprintf(out, "ORIGIN_LABEL_SLOTS first=%d n=%d\n", (int)GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET, (int)GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS); /* the metal_mass checks of these slots are the labels' */
 #endif
     fprintf(out, "DONE checks=%d failed=%d\n", n_check, n_fail);
     fflush(out);

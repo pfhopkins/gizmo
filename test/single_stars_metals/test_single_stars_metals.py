@@ -18,7 +18,7 @@ from make_single_stars_metals_ics import make_single_stars_metals_ics  # noqa: E
 FIRE_ELEMENTS = [1, 2, 3, 4, 6, 8, 10, 12, 16, 22]  # table element (H=0 .. Zn=26) of slots 1..10
 X_H_PRIMORDIAL = 0.7065  # HYDROGEN_MASSFRAC of SGChem builds
 EXTRA_ELEMENTS = [5, 7, 9, 11, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24, 25, 26]  # F Na Al P Cl Ar K Sc Ti V Cr Mn Co Ni Cu Zn
-ELEMENTS27 = ("GALSF_SINGLE_STARS_27_ELEMENT_YIELDS", "METALS_EXTRA_PASSIVE_SPECIES=16")
+ELEMENTS27 = ("GALSF_RESOLVEDISM_METALS_INDIVIDUAL", "METALS_EXTRA_PASSIVE_SPECIES=16")
 BUILDS = {}
 
 

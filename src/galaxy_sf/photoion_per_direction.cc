@@ -25,8 +25,8 @@
 #include "../system/loop_routes.h"   /* OUTPUT_LOOP_ROUTES */
 
 #ifdef GALSF_FB_PHOTOIONIZATION_PER_DIRECTION
-#if !defined(GALSF_SINGLE_STARS_FROM_IMF) || !defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
-#error "GALSF_FB_PHOTOIONIZATION_PER_DIRECTION: the sources are single stars (GALSF_SINGLE_STARS_FROM_IMF, GALSF_SINGLE_STARS_EVOLUTION_TABLES)"
+#if !defined(GALSF_RESOLVEDISM) || !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+#error "GALSF_FB_PHOTOIONIZATION_PER_DIRECTION: the sources are single stars (GALSF_RESOLVEDISM, GALSF_RESOLVEDISM_STELLAR_TABLES)"
 #endif
 #ifdef GALSF_FB_FIRE_RT_HIIHEATING
 #error "GALSF_FB_PHOTOIONIZATION_PER_DIRECTION replaces the HII-region loop (GALSF_FB_FIRE_RT_HIIHEATING): switch on one of them"
@@ -182,7 +182,7 @@ static int photoion_timebin(void)
    steps; a cap, can be smaller, no floor); a star that will ionise steps onto its onset age */
 double photoion_max_timestep(int p)
 {
-#ifdef GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP
+#ifdef GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP
     return 0; /* every star solves at every step: no cap */
 #endif
     double t_on = single_star_ionizing_onset_yr(p);
@@ -509,7 +509,7 @@ static void pi_table_update(const std::vector<pi_src>& S, const std::vector<PiLe
     if(pi_tab_n > 0) {std::memcpy((void *)pi_tab, (void *)all.data(), (size_t) pi_tab_n * sizeof(PiFrontRecord));}
 }
 
-#ifdef GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP
+#ifdef GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP
 /* every live ionising star solves at every step; overlaps are settled in star ID order: a star finishes only when no unfinished
    star of smaller P.ID has a search sphere overlapping its own; it then claims the cells inside its marking fronts, and stars that
    finish later see those cells at no cost and spend their photons beyond them. Stars of equal P.ID do not wait for each other;
@@ -623,7 +623,7 @@ static void photoionization_every_step(double max_r, double t_start)
    table; the log row. A step without an active source returns here (pi_any_active, from the sync point). */
 void photoionization_per_direction(void)
 {
-#ifdef GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP
+#ifdef GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP
     if(All.HIIRegion_fLum_Coupled <= 0 || All.Time <= 0) {return;}
 #else
     if(All.HIIRegion_fLum_Coupled <= 0 || All.Time <= 0 || pi_any_active == 0) {return;} /* quiet: no work, no collective */
@@ -635,7 +635,7 @@ void photoionization_per_direction(void)
 #ifdef BOX_PERIODIC /* cells are seen at their nearest image, none beyond half the box diagonal: a larger sphere only widens the bins of R/PI_NBIN */
     {double r_box = 0.5 * sqrt(boxSize_X * boxSize_X + boxSize_Y * boxSize_Y + boxSize_Z * boxSize_Z); if(!(max_r > 0) || max_r > r_box) {max_r = r_box;}}
 #endif
-#ifdef GALSF_SINGLE_STARS_PHOTOION_EVERY_STEP
+#ifdef GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP
     photoionization_every_step(max_r, t_start);
     return;
 #endif

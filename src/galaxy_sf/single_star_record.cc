@@ -7,19 +7,19 @@
 #include "single_star_record.h"
 
 /* compact per-star record of IMF-sampled single stars; see single_star_record.h */
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
 /* until the single-star source model drives them, the stellar-population feedback and radiation would treat a sampled star as a population */
-#if (defined(GALSF_FB_MECHANICAL) && !defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)) || defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
-#error "GALSF_SINGLE_STARS_FROM_IMF: single stars drive only the mechanical feedback loop, and only with GALSF_SINGLE_STARS_EVOLUTION_TABLES; other feedback would give sampled stars stellar-population rates"
+#if (defined(GALSF_FB_MECHANICAL) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)) || defined(GALSF_FB_THERMAL) || defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+#error "GALSF_RESOLVEDISM: single stars drive only the mechanical feedback loop, and only with GALSF_RESOLVEDISM_STELLAR_TABLES; other feedback would give sampled stars stellar-population rates"
 #endif
-#if (defined(GALSF_FB_FIRE_RT_LOCALRP) && !defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS)) || (defined(GALSF_FB_FIRE_RT_HIIHEATING) && !defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || (defined(RADTRANSFER) && !defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)) || (defined(RT_USE_GRAVTREE) && !defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES))
-#error "GALSF_SINGLE_STARS_FROM_IMF: single stars are radiation sources only of the band-resolved radiation pressure, the TreeCol band fluxes and the HII-region loop (with GALSF_SINGLE_STARS_EVOLUTION_TABLES); other radiation sources would give them stellar-population luminosities"
+#if (defined(GALSF_FB_FIRE_RT_LOCALRP) && !defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS)) || (defined(GALSF_FB_FIRE_RT_HIIHEATING) && !defined(GALSF_RESOLVEDISM_STELLAR_TABLES)) || defined(GALSF_FB_FIRE_RT_LONGRANGE) || (defined(RADTRANSFER) && !defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)) || (defined(RT_USE_GRAVTREE) && !defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES))
+#error "GALSF_RESOLVEDISM: single stars are radiation sources only of the band-resolved radiation pressure, the TreeCol band fluxes and the HII-region loop (with GALSF_RESOLVEDISM_STELLAR_TABLES); other radiation sources would give them stellar-population luminosities"
 #endif
 #if defined(GALSF_SFR_IMF_SAMPLING) || defined(GALSF_SFR_IMF_VARIATION) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
-#error "GALSF_SINGLE_STARS_FROM_IMF: another stellar-mass model is switched on (GALSF_SFR_IMF_SAMPLING, GALSF_SFR_IMF_VARIATION, SINGLE_STAR_SINK_DYNAMICS or GALSF_MERGER_STARCLUSTER_PARTICLES)"
+#error "GALSF_RESOLVEDISM: another stellar-mass model is switched on (GALSF_SFR_IMF_SAMPLING, GALSF_SFR_IMF_VARIATION, SINGLE_STAR_SINK_DYNAMICS or GALSF_MERGER_STARCLUSTER_PARTICLES)"
 #endif
 #endif
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
 
 struct single_star_records SingleStars;
 static int *single_star_free_slots = NULL, single_star_n_free = 0; /* stack of unused slots */
@@ -38,7 +38,7 @@ static size_t ssr_slot_bytes(void)
 static void *ssr_grow(void *p, size_t elem, int n_old, int n_new)
 {
     void *q = gizmo_gpu_alloc_shared((size_t)n_new * elem, "single_star_records");
-    if(!q) {printf("GALSF_SINGLE_STARS_RECORDS: rank %d cannot grow the star records to %d slots\n", ThisTask, n_new); fflush(stdout); endrun(7821);}
+    if(!q) {printf("GALSF_RESOLVEDISM_RECORDS: rank %d cannot grow the star records to %d slots\n", ThisTask, n_new); fflush(stdout); endrun(7821);}
     if(p && n_old > 0) {memcpy(q, p, (size_t)n_old * elem);}
     memset((char *)q + (size_t)n_old * elem, 0, (size_t)(n_new - n_old) * elem);
     gizmo_gpu_free_shared(p);
@@ -62,7 +62,7 @@ void single_star_record_resize(int capacity)
 
 void single_star_record_publish(void)
 {
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     All.SingleStarRecDev.M_drawn = SingleStars.M_drawn; All.SingleStarRecDev.Z_birth = SingleStars.Z_birth; All.SingleStarRecDev.rho_birth = SingleStars.rho_birth;
 #endif
 }

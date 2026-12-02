@@ -1,7 +1,7 @@
 # single_stars_supernovae
 
 IMF-sampled single stars as supernova sources of the shared mechanical feedback loop (`GALSF_FB_MECHANICAL` with
-`GALSF_SINGLE_STARS_FROM_IMF` and `GALSF_SINGLE_STARS_EVOLUTION_TABLES`): death time, class, ejecta, energy, yields and
+`GALSF_RESOLVEDISM` and `GALSF_RESOLVEDISM_STELLAR_TABLES`): death time, class, ejecta, energy, yields and
 remnant come from the stellar-evolution tables; the coupling is the loop's, with the pure-thermal supernova variant
 (`GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY`, on by default for single stars): the whole explosion energy as heat over the same
 weights as the ejecta mass, no radial ejecta momentum, the ejecta carrying the star's velocity.

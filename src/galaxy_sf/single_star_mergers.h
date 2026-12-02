@@ -5,7 +5,7 @@
 #if (defined(KETJU_REGULARIZATION) && (defined(KETJU_MERGE_STARS) || defined(KETJU_MERGE_BH))) || defined(STARS_INTEGRATED_BY_RUMI)
 #define STAR_MERGERS_SHARED
 #endif
-#if ((defined(KETJU_REGULARIZATION) && defined(KETJU_MERGE_STARS)) || defined(STARS_INTEGRATED_BY_RUMI)) && defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_FB_MECHANICAL)
+#if ((defined(KETJU_REGULARIZATION) && defined(KETJU_MERGE_STARS)) || defined(STARS_INTEGRATED_BY_RUMI)) && defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
 #define SINGLE_STAR_MERGER_PRODUCT /* collision products get table state (Hurley+2002 rejuvenation) */
 #endif
 #ifdef STAR_MERGERS_SHARED

@@ -524,8 +524,8 @@ void hydro_final_operations_and_cleanup(void)
             if(CellP[i].Dyield[k] == 0) {continue;}
             double x = P[i].Metallicity[k] + CellP[i].Dyield[k] / m_metal_ref;
             if(x < 0 && CellP[i].Dyield[k] < 0) {td_fired = 1; td_floor_mass -= x * m_metal_ref; x = 0;} /* floor at zero for a debit only: never with the pair bound (MFM), counted */
-#ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
-            if(x > 1 && CellP[i].Dyield[k] > 0 && k >= GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + 8 && k < GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS) { /* a recycled fraction above 1 (excluded by the pair bound but for round-off): to 1, booked; more than 1e-12 is counted by the ledger */
+#ifdef STELLA_ORIGIN_LABELS_THROUGH_STARS
+            if(x > 1 && CellP[i].Dyield[k] > 0 && k >= GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + 8 && k < GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET + GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS) { /* a recycled fraction above 1 (excluded by the pair bound but for round-off): to 1, booked; more than 1e-12 is counted by the ledger */
 #if defined(OUTPUT_MASS_METAL_ENERGY_LEDGER) && defined(LEDGER_SLOTS)
                 ledger_add_slot(LEDGER_SLOT_TO_GAS, k, -(x - 1) * m_metal_ref);
 #endif

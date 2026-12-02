@@ -144,7 +144,7 @@ void subfind_distribute_particles(int mode)
   gizmo_exit_bad_stop_if_requested("subfind_distribute_particles:maxpart_preflight");
 
   partBuf = (struct particle_data *) mymalloc("partBuf", nexport * sizeof(struct particle_data));
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
   struct single_star_xfer ssx; single_star_xfer_init(ssx, NTask); /* star records follow their particles */
 #endif
 
@@ -169,7 +169,7 @@ void subfind_distribute_particles(int mode)
 
       if(target != ThisTask)
 	{
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
 	  single_star_xfer_detach(ssx, P[n], target);
 #endif
 	  partBuf[Send_offset[target] + Send_count[target]] = P[n];
@@ -180,7 +180,7 @@ void subfind_distribute_particles(int mode)
 	  n--;
 	}
     }
-#if defined(GALSF_SINGLE_STARS_RECORDS) && defined(FOF_UNIQUE_KEY_CHECK)
+#if defined(GALSF_RESOLVEDISM_RECORDS) && defined(FOF_UNIQUE_KEY_CHECK)
   single_star_xfer_report(ssx, "subfind_distribute_particles"); /* the check build reports how many records this exchange moves */
 #endif
 
@@ -193,12 +193,12 @@ void subfind_distribute_particles(int mode)
 		       MPI_BYTE, target, TAG_PDATA,
 		       P + NumPart + Recv_offset[target], Recv_count[target] * sizeof(struct particle_data),
 		       MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 0);
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
 	  single_star_xfer_swap(ssx, target, P + NumPart + Recv_offset[target], Recv_count[target]);
 #endif
 	}
     }
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
   for(target = 0; target < NTask; target++) {single_star_xfer_attach(ssx, target, P + NumPart + Recv_offset[target], Recv_count[target]);}
 #endif
   NumPart += nimport;
@@ -307,7 +307,7 @@ void subfind_exchange(void)
 
   partBuf = (struct particle_data *) mymalloc("partBuf", count_togo * sizeof(struct particle_data));
   gasBuf = (struct gas_cell_data *) mymalloc("gasBuf", count_togo_gas * sizeof(struct gas_cell_data));
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
   struct single_star_xfer ssx; single_star_xfer_init(ssx, NTask); /* star records follow their particles (stars are never gas) */
 #endif
 
@@ -329,7 +329,7 @@ void subfind_exchange(void)
 	    }
 	  else
 	    {
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
 	      single_star_xfer_detach(ssx, P[n], target);
 #endif
 	      partBuf[offset[target] + count[target]] = P[n];
@@ -356,7 +356,7 @@ void subfind_exchange(void)
 	    }
 	}
     }
-#if defined(GALSF_SINGLE_STARS_RECORDS) && defined(FOF_UNIQUE_KEY_CHECK)
+#if defined(GALSF_RESOLVEDISM_RECORDS) && defined(FOF_UNIQUE_KEY_CHECK)
   single_star_xfer_report(ssx, "subfind_exchange"); /* the check build reports how many records this exchange moves */
 #endif
 
@@ -411,13 +411,13 @@ void subfind_exchange(void)
 			   P + offset_recv[target], count_recv[target] * sizeof(struct particle_data),
 			   MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 0);
 	    }
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
 	  single_star_xfer_swap(ssx, target, P + offset_recv[target], count_recv[target]);
 #endif
 	}
     }
 
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
   for(target = 0; target < NTask; target++) {single_star_xfer_attach(ssx, target, P + offset_recv[target], count_recv[target]);}
 #endif
   NumPart += count_get;

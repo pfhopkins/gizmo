@@ -1,5 +1,5 @@
 """single_stars_supernovae test: IMF-sampled single stars as supernova sources of the shared mechanical feedback loop,
-from the stellar-evolution tables (GALSF_SINGLE_STARS_EVOLUTION_TABLES + GALSF_SINGLE_STARS_FROM_IMF +
+from the stellar-evolution tables (GALSF_RESOLVEDISM_STELLAR_TABLES + GALSF_RESOLVEDISM +
 GALSF_FB_MECHANICAL, pure-thermal coupling). See README.md."""
 import os
 import re

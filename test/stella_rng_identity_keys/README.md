@@ -1,6 +1,6 @@
 # stella_rng_identity_keys
 
-With `GALSF_SINGLE_STARS_FROM_IMF` (on in every Stella build), the per-particle random draws of the single-star model are
+With `GALSF_RESOLVEDISM` (on in every Stella build), the per-particle random draws of the single-star model are
 keyed on the particle's identity (`gizmo_rng_particle_identity_key`: ID, child number, generation, type) and the integer
 time, through `single_star_draw_rng_key` / `single_star_random_number` (`system/system.cc`) and `rp_draw_rng_key`
 (`galaxy_sf/radfb_rp_loop.h`): IMF mass draws and the star-formation acceptance (`sfr_eff.cc`), Type Ia

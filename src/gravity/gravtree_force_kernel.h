@@ -127,7 +127,7 @@ KOKKOS_INLINE_FUNCTION double grav_weight_function_for_weighted_motion_smoothing
 KOKKOS_INLINE_FUNCTION void grav_target_select_soft_and_zeta(int ptype, double ags_zeta, double &soft, double &zeta)
 {
     zeta = 0;
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
     const double zeta_at_floor = ags_zeta; /* single stars keep the correction at the floor, on both sides of a pair */
 #else
     const double zeta_at_floor = 0;

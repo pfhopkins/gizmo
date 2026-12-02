@@ -10,7 +10,7 @@
 #include "../declarations/gpu_rng.h"
 #include "../mesh/kernel.h"
 #include "../eos/composition_registry.h"
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
 #include "../galaxy_sf/stellar_solar_abundances.h"
 #endif
 
@@ -213,7 +213,7 @@ void init(void)
         All.SolarAbundances[6]=7.57e-4; All.SolarAbundances[7]=7.12e-4; All.SolarAbundances[8]=3.31e-4; All.SolarAbundances[9]=6.87e-5; All.SolarAbundances[10]=1.38e-3;}
 #endif
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
     stellar_solar_abundances_fire_slots(All.SolarAbundances, NUM_LIVE_ELEMENT_SPECIES); /* the stellar tables' solar composition (Z = 0.014) */
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
@@ -231,7 +231,7 @@ void init(void)
 #ifdef NO_CHILD_IDS_IN_ICS
     if(RestartFlag != 1) {for(i = 0; i < NumPart; i++) {P[i].ID_child_number = 0; P[i].ID_generation = 0;}}
 #endif
-#ifdef GALSF_SINGLE_STARS_FROM_IMF /* roll-over count and lineage key: read from snapshots (zero-filled when absent), zeroed with the child numbers */
+#ifdef GALSF_RESOLVEDISM /* roll-over count and lineage key: read from snapshots (zero-filled when absent), zeroed with the child numbers */
     if(RestartFlag == 0) {for(i = 0; i < NumPart; i++) {P[i].ID_wraps = 0; P[i].ID_lineage = 0;}}
 #if defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS)
     if(RestartFlag != 1) {for(i = 0; i < NumPart; i++) {P[i].ID_wraps = 0; P[i].ID_lineage = 0;}}
@@ -477,7 +477,7 @@ void init(void)
 
 
 #ifdef METALS
-#ifdef GALSF_SINGLE_STARS_IC_ELEMENTS_FROM_METALLICITY
+#ifdef GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY
         if(RestartFlag == 0) { /* an IC Metallicity of any width read gives only the total Z (column 0); the elements take the solar pattern */
             if(Metallicity_LoadedFromIC_PType[P[i].Type] != 1 && Metallicity_LoadedFromIC_PType[P[i].Type] != 3) {
 #else
@@ -497,11 +497,11 @@ void init(void)
             /* need to allow for a primordial He abundance */
             if(NUM_LIVE_ELEMENT_SPECIES>=10) P[i].Metallicity[1]=(1.-HYDROGEN_MASSFRAC)+(All.SolarAbundances[1]-(1.-HYDROGEN_MASSFRAC))*P[i].Metallicity[0]/All.SolarAbundances[0];
             }
-#ifdef GALSF_SINGLE_STARS_27_ELEMENT_YIELDS
+#ifdef GALSF_RESOLVEDISM_METALS_INDIVIDUAL
             for(j=0;j<STELLAR_EXTRA_NELEM;j++) {P[i].Metallicity[METALS_EXTRA_PASSIVE_SPECIES_OFFSET+j]=stellar_solar_massfrac[stellar_extra_slot_elem[j]]*(P[i].Metallicity[0]/All.SolarAbundances[0]);} /* the other 16 elements, solar */
 #endif
-#ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-            for(j=0;j<GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS;j++) {P[i].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET+j]=0;} /* initial gas and stars have no stellar source and have never been inside a star */
+#ifdef GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS
+            for(j=0;j<GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS;j++) {P[i].Metallicity[GALSF_RESOLVEDISM_METAL_ORIGIN_OFFSET+j]=0;} /* initial gas and stars have no stellar source and have never been inside a star */
 #endif
         } // if(RestartFlag == 0)
 
@@ -1156,7 +1156,7 @@ void init(void)
         int k __attribute__((unused)) = 0;
         CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
         CellP[i].recent_refinement_flag = 0; // always initialize to zero, no recent refinements
-#ifdef GALSF_SINGLE_STARS_SF_CRITERION
+#if (GALSF_RESOLVEDISM_SF_CRITERION & 64)
         CellP[i].SingleStarSFCooldown = 0; CellP[i].SingleStarSpawnBlock = 0; /* not in snapshots: a start from one has no cooldown */
 #endif
 
@@ -1312,7 +1312,7 @@ void init(void)
             All.MinMassForParticleMerger /= (float)GALSF_GENERATIONS;
 #endif
         } else {All.MinMassForParticleMerger = mpi_splitmerge_readmin;} /* use the version from the ICs */
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
         if(mpi_splitmerge_readmax <= 0) {All.MaxMassForParticleSplit  = 2.01 * mpi_mass_max;} else {All.MaxMassForParticleSplit = mpi_splitmerge_readmax;}
 #else
         if(mpi_splitmerge_readmax <= 0) {All.MaxMassForParticleSplit  = 3.01 * mpi_mass_max;} else {All.MaxMassForParticleSplit = mpi_splitmerge_readmax;}

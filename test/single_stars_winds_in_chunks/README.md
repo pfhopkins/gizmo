@@ -1,8 +1,8 @@
 # single_stars_winds_in_chunks
 
-`GALSF_SINGLE_STARS_WINDS_IN_CHUNKS`: a massive star keeps its wind until the mass owed exceeds a fraction of its drawn mass, 1 % at
-8 Msun rising linearly to 20 % at 350 Msun, and returns it in one delivery at the wind speed of that moment. Without
-GALSF_RESOLVEDISM_WINDS_CONTINUOUS. The default returns the wind every star step.
+`GALSF_RESOLVEDISM_WINDS` without `GALSF_RESOLVEDISM_WINDS_CONTINUOUS`: a massive star keeps its wind until the mass owed exceeds a
+fraction of its drawn mass, 1 % at 8 Msun rising linearly to 20 % at 350 Msun, and returns it in one delivery at the wind speed of
+that moment. With GALSF_RESOLVEDISM_WINDS_CONTINUOUS (the Stella configurations) the wind goes out every star step.
 
 Problem: 12^3 cells of 1 Msun, SGChem net 5, table stars, 2 ranks, 100 yr, one 35 Msun star (threshold 2.5 %, 0.875 Msun); the last
 delivery age in the initial conditions sets the mass owed.

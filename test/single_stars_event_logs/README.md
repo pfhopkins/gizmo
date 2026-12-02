@@ -1,6 +1,6 @@
 # single_stars_event_logs
 
-Per-event logs of single stars (`GALSF_SINGLE_STARS_EVENT_LOGS`): `SNinfo.txt`, `AGBinfo.txt` and `WINDinfo.txt`, in the columns of
+Per-event logs of single stars (`GALSF_RESOLVEDISM_EVENT_LOGS`): `SNinfo.txt`, `AGBinfo.txt` and `WINDinfo.txt`, in the columns of
 the source model. A rank keeps its rows until the next snapshot or restart file, where rank 0 gathers them and writes them sorted by
 time and ID; between outputs there is no collective.
 

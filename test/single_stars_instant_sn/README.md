@@ -1,6 +1,6 @@
 # single_stars_instant_sn
 
-`GALSF_SINGLE_STARS_INSTANT_SN_BEFORE_TIME` (test only): while the code time is below the parameter `TimeInstantSN`, every
+`GALSF_RESOLVEDISM_INSTANT_SN` (test only): while the code time is below the parameter `TimeInstantSN`, every
 single star of drawn mass of at least 8 Msun explodes at its first feedback step, whatever its age (lifetime 0).
 `TimeInstantSN` 0 has no effect.
 

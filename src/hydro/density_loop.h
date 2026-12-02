@@ -140,7 +140,7 @@ struct DensityAccumData {
 #ifdef HYDRO_PRESSURE_SPH
     MyDouble                   EgyRho;
 #endif
-#ifdef GALSF_SINGLE_STARS_EVENT_LOGS
+#ifdef GALSF_RESOLVEDISM_EVENT_LOGS
     MyDouble                   UAround;
 #endif
 #ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
@@ -410,7 +410,7 @@ struct DensitySpec {
         /* Core (always ADD) */
         local.Ngb              += peer.Ngb;
         local.Rho              += peer.Rho;
-#ifdef GALSF_SINGLE_STARS_EVENT_LOGS
+#ifdef GALSF_RESOLVEDISM_EVENT_LOGS
         local.UAround          += peer.UAround;
 #endif
 #ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
@@ -991,7 +991,7 @@ struct DensitySpec {
     static void zero_accum(AccumData& accum) {
         accum.Ngb              = 0;
         accum.Rho              = 0;
-#ifdef GALSF_SINGLE_STARS_EVENT_LOGS
+#ifdef GALSF_RESOLVEDISM_EVENT_LOGS
         accum.UAround          = 0;
 #endif
 #ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
@@ -1254,7 +1254,7 @@ struct DensitySpec {
         /* Always-on accumulators (legacy line 206-217). */
         accum.Ngb += wk;
         accum.Rho += mj_wk;
-#ifdef GALSF_SINGLE_STARS_EVENT_LOGS
+#ifdef GALSF_RESOLVEDISM_EVENT_LOGS
         accum.UAround += mj_wk * (double)CellPj->InternalEnergyPred;
 #endif
 #ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST

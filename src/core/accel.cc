@@ -46,12 +46,12 @@ void compute_grav_accelerations(void)
 #endif
 
   {
-#ifdef GALSF_SINGLE_STARS_LIGHT_REFRESHES_TREE
+#ifdef GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE
     single_star_light_switch_check(); /* node luminosities follow a star that starts to shine, goes dark or drifts */
     TreeMomentsRenewed = 0;
 #endif
     gravity_tree();		/* computes gravity accel. */
-#ifdef GALSF_SINGLE_STARS_LIGHT_REFRESHES_TREE
+#ifdef GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE
     single_star_tree_lum_store();
 #endif
 

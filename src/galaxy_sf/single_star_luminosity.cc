@@ -32,7 +32,7 @@ typedef Kokkos::DefaultHostExecutionSpace SslLightSpace;
 #include "single_star_checks.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/loop_routes.h"   /* OUTPUT_LOOP_ROUTES */
-#if defined(GALSF_SINGLE_STARS_LIGHT_REFRESHES_TREE) || defined(GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES)
+#if defined(GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE) || defined(GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES)
 /* the light kernels call rt_get_source_luminosity: its device bodies are opened here, as gravity/gpu_gravtree.cc does */
 #include "../radiation/rt_functions.h"
 #endif
@@ -40,7 +40,7 @@ typedef Kokkos::DefaultHostExecutionSpace SslLightSpace;
 #include "../cooling/sgchem/sgchem_dust_to_gas.h"
 #endif
 
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
 
 /* L[SINGLE_STAR_BAND_*] [erg/s] and the bolometric luminosity (single_star_band_luminosities_core) */
 int single_star_band_luminosities_cgs(int i, double *L, double *L_bol)
@@ -57,7 +57,7 @@ int single_star_band_luminosities_cgs(int i, double *L, double *L_bol)
 }
 #endif
 
-#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_SINGLE_STARS_RT_TABLE_BANDS)
+#if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
 /* as rt_get_source_luminosity: fills lum[] [code units], returns 1 for a shining star (pp is P here) */
 int single_star_rt_band_luminosities(int i, int mode, double *lum, struct particle_data *pp)
 {
@@ -162,7 +162,7 @@ double single_star_radpressure_momentum_cgs(int i, double dt_cgs, double *tau_IR
 
 /* GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL: the absorbed sum and the per-cell kick are Kokkos kernels in radfb_rp_loop.cc */
 
-#if defined(GALSF_SINGLE_STARS_LIGHT_REFRESHES_TREE) || defined(GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES)
+#if defined(GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE) || defined(GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES)
 /* The light scans and stores below are Kokkos kernels over the particles, on the device or the host execution space
    (gizmo_gpu_stage_on_device). A star's band light is rt_get_source_luminosity there: the device lookup on the device, the
    host lookup on the host (equal to round-off). The stored light (tree_lum) and the light a scan compares with it come from
@@ -188,7 +188,7 @@ static void single_star_tree_lum_fill_all(void)
 }
 #endif
 
-#ifdef GALSF_SINGLE_STARS_LIGHT_UPDATES_NODE_COPIES /* opt-in (Uli 2026-11-19, GKS-95 option c); default: bounded staleness */
+#ifdef GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES /* opt-in (Uli 2026-11-19, GKS-95 option c); default: bounded staleness */
 #include "../gravity/forcetree.h"
 #include "../gravity/gpu_pseudo_update.h"
 #include "../gravity/gravtree_moment_kernel.h"   /* moment_light_centre_weight */
@@ -366,7 +366,7 @@ void single_star_light_exchange(void)
 void single_star_light_exchange_stats(double *out4) {for(int k = 0; k < 4; k++) {out4[k] = light_stats[k];}}
 #endif
 
-#ifdef GALSF_SINGLE_STARS_LIGHT_REFRESHES_TREE /* opt-in: by default the nodes keep the light of the last build (trunk's bounded staleness) */
+#ifdef GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE /* opt-in: by default the nodes keep the light of the last build (trunk's bounded staleness) */
 /* before a gravity call: refresh the tree node moments (luminosities) if a single star started to shine, started to ionise or went
    dark since the last call, or its band luminosity moved by more than SINGLE_STAR_TREE_LUM_TOL of its own since the nodes last
    saw it; reduced in gravity_tree, so no collective here. A switch or a drift sets 2: on several ranks gravity_tree then

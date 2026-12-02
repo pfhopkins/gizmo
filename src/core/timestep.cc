@@ -623,7 +623,7 @@ integertime get_timestep(int p,		/*!< particle index */
     if(h_for_accel_dt <= 0) {h_for_accel_dt = P[p].Get_Particle_Size() * All.cf_atime;} /* a particle without a force softening (e.g. grains without gravity, or an element whose type changed this step before its softening was refreshed) uses the inter-particle spacing as the characteristic length scale */
     dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * h_for_accel_dt / ac);}
 
-#if (defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)) && defined(GALSF) && defined(GALSF_FB_MECHANICAL) && !defined(GALSF_SINGLE_STARS_FROM_IMF) /* single stars keep the step of their own softening */
+#if (defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)) && defined(GALSF) && defined(GALSF_FB_MECHANICAL) && !defined(GALSF_RESOLVEDISM) /* single stars keep the step of their own softening */
     if(is_galsf_stellar_candidate_type(P[p].Type, All.ComovingIntegrationOn) && (P[p].Mass>0))
     {
         if((All.ComovingIntegrationOn)) // sort of a hack here, but acceptable in applications
@@ -1400,7 +1400,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC_GAS) > 0.0 && (TIDAL_TIMESTEP_PREFAC_GAS) <
         if(dt_stellar_evol>0) {if(dt_stellar_evol<dt) {dt = dt_stellar_evol;}}
     }
 #endif
-#if defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES) && defined(GALSF_SINGLE_STARS_FROM_IMF) && defined(GALSF_FB_MECHANICAL)
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
     if(P[p].StarIdx > 0) {double dt_star = single_star_max_timestep(p); if(dt_star > 0 && dt_star < dt) {dt = dt_star;}} /* MaxStellarTimestep */
 #endif
 #ifdef GALSF_FB_PHOTOIONIZATION_PER_DIRECTION

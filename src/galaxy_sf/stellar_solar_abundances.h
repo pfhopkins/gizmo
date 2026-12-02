@@ -29,7 +29,7 @@ static inline void stellar_solar_abundances_fire_slots(double *solar, int n_cool
     if(n_cooling_species >= 10) {for(int k = 1; k <= 10; k++) {solar[k] = stellar_solar_massfrac[stellar_fire_slot_elem[k]];}}
 }
 
-#ifdef GALSF_SINGLE_STARS_ELEMENT_ABUNDANCE_BLOCK
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
 /* the 27 element mass fractions (H..Zn) of a particle's metal slots, H = 1 minus the rest; and back (H is implicit, slot 0 = metals C..Zn) */
 static inline void stellar_element_abundance_from_slots(const MyFloat *Z, double *x)
 {

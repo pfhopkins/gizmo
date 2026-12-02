@@ -19,7 +19,7 @@
    parameter StellarTablesFile names the main table, the wind table is read from the same directory. Both must have the
    content hashes compiled in (stellar_tables_check.cc). */
 
-#ifdef GALSF_SINGLE_STARS_EVOLUTION_TABLES
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
 
 /* the wind table sits next to the main table */
 static std::string stellar_wind_tables_path(void)
@@ -48,7 +48,7 @@ struct StellarEvolutionTables StellarTbl;
 
 /* the lookups are KOKKOS_INLINE_FUNCTIONs in stellar_evolution_tables.h, on a StellarTablesView; the host accessors below
    call them with this view of StellarTbl */
-#ifdef GALSF_SINGLE_STARS_TYPE_IA
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
 static double IaFdead[STBL_NZ * IA_FDEAD_NT]; /* f_dead(t, Z), [iz * IA_FDEAD_NT + it] */
 #endif
 struct StellarTablesView stellar_tables_host_view(void)
@@ -57,7 +57,7 @@ struct StellarTablesView stellar_tables_host_view(void)
     const struct StellarEvolutionTables &T = StellarTbl;
     v.log_Z = T.log_Z; v.log_M = T.log_M; v.log_age = T.log_age; v.lifetime_yr = T.lifetime_yr; v.remnant_mass = T.remnant_mass; v.t_PMS = T.t_PMS;
     v.elem_ej_SN_mass = T.elem_ej_SN_mass; v.elem_ej_AGB_mass = T.elem_ej_AGB_mass; v.type_ia_yields = T.type_ia_yields; v.remnant_type = T.remnant_type;
-#ifdef GALSF_SINGLE_STARS_TYPE_IA
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
     v.ia_fdead = IaFdead;
 #endif
     v.v_wind = T.v_wind; v.log_L_LW = T.log_L_LW; v.log_L_FUV_total = T.log_L_FUV_total; v.log_L_FUV_M1 = T.log_L_FUV_M1; v.log_L_NUV = T.log_L_NUV;
@@ -232,7 +232,7 @@ void stellar_evolution_tables_load(void)
     MPI_Win_fence(0, stbl_win); MPI_Barrier(GizmoNodeComm); MPI_Win_fence(0, stbl_win);
     StellarTbl.loaded = 1;
     stbl_host = stellar_tables_host_view();
-#ifdef GALSF_SINGLE_STARS_TYPE_IA
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
     stellar_ia_fdead_init();
 #endif
     stellar_tables_device_build();
@@ -376,14 +376,14 @@ double stellar_elem_ej_wind_cumulative(double logM, double logZ, double log_age,
     return stbl_interp4d_clamped(stbl_host, StellarTbl.elem_ej_wind_cumulative, logM, logZ, log_age, elem);
 }
 
-#ifdef GALSF_SINGLE_STARS_TYPE_IA
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
 /* f_dead(t, Z): fraction of the formed mass (Kroupa, IMF lower end .. 350 Msun) in white-dwarf progenitors that have died
    by age t; normalises the per-white-dwarf Type Ia hazard (as the reference implementation) */
 
 void stellar_ia_fdead_init(void)
 {
     const int NM = 4000;
-#ifdef GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS
+#ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
     double Mmin = DMAX(All.IMFSampleMinMass, 0.08), Mmax = 350.;
 #else
     double Mmin = 0.08, Mmax = 350.;
@@ -409,4 +409,4 @@ void stellar_ia_fdead_init(void)
 double stellar_ia_fdead(double t_yr, double logZ) {return stbl_ia_fdead(stbl_host, t_yr, logZ);}
 #endif
 
-#endif /* GALSF_SINGLE_STARS_EVOLUTION_TABLES */
+#endif /* GALSF_RESOLVEDISM_STELLAR_TABLES */

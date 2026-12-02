@@ -1,4 +1,4 @@
-"""Remnants of failed supernovae and pair pulsations become Type-5 sinks (GALSF_SINGLE_STARS_BH_PROMOTION): the supernova test's stars, built with the flag."""
+"""Remnants of failed supernovae and pair pulsations become Type-5 sinks (GALSF_RESOLVEDISM_BH_PROMOTION): the supernova test's stars, built with the flag."""
 import sys
 
 import h5py
@@ -17,7 +17,7 @@ SinkRadiativeEfficiency 0.1
 Softening_Type5 1.0
 Softening_Type5_MaxPhysLimit 1.0
 """
-FLAGS = ("SINK_PARTICLES", "GALSF_SINGLE_STARS_BH_PROMOTION")
+FLAGS = ("SINK_PARTICLES", "GALSF_RESOLVEDISM_BH_PROMOTION")
 
 
 def test_bh_promotion():

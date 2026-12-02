@@ -27,7 +27,7 @@ RHO = N_H * 1.4 * MP * PC ** 3 / MSUN  # Msun / pc^3
 L = N * (1.0 / RHO) ** (1.0 / 3.0)
 UNIT_P = MSUN * 1e10 / PC ** 3  # erg / cm^3 per code pressure
 U = dict(u68=1.877e-14, upe=3.380e-14, ulw=7.799e-15, uopt=5.141e-13)  # per Habing (chem_interface.h)
-RT = ("GALSF_SINGLE_STARS_RT_TABLE_BANDS", "RT_M1", "RT_OPTICAL_NIR", "RT_SPEEDOFLIGHT_REDUCTION=1.0e-5", "RT_DISABLE_RAD_PRESSURE")
+RT = ("GALSF_RESOLVEDISM_RT_TABLE_BANDS", "RT_M1", "RT_OPTICAL_NIR", "RT_SPEEDOFLIGHT_REDUCTION=1.0e-5", "RT_DISABLE_RAD_PRESSURE")
 BUILDS = {}
 
 

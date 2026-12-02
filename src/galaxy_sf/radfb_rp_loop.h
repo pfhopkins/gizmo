@@ -45,11 +45,11 @@
 #include "../radiation/rt_functions.h"          /* rt_kappa, RT_FREQ_BIN_FIRE_* */
 #include "single_star_identity.h"               /* single_star_identity_extra */
 
-/* key of a radiation-pressure draw: with GALSF_SINGLE_STARS_FROM_IMF the identity key (any rank count shares the draws), else the event key */
+/* key of a radiation-pressure draw: with GALSF_RESOLVEDISM the identity key (any rank count shares the draws), else the event key */
 template <class Particle>
 GIZMO_RNG_INLINE uint64_t rp_draw_rng_key(const Particle &p)
 {
-#ifdef GALSF_SINGLE_STARS_FROM_IMF
+#ifdef GALSF_RESOLVEDISM
     const uint64_t x = single_star_identity_extra(p); /* roll-over count and lineage key, once nonzero */
     return x ? gizmo_rng_combine(gizmo_rng_particle_identity_key(p), x) : gizmo_rng_particle_identity_key(p);
 #else

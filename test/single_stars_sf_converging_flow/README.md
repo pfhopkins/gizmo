@@ -1,6 +1,6 @@
 # single_stars_sf_converging_flow
 
-`GALSF_SINGLE_STARS_SF_CONVERGING_FLOW_ONLY` adds the convergent-flow requirement (bit 2 of the old `GALSF_SFR_CRITERION`) to
+`GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY` adds the convergent-flow requirement (bit 2 of the old `GALSF_SFR_CRITERION`) to
 the single-star criterion: no star formation in a cell whose velocity divergence is zero or positive.
 
 Problem: the lattice of `single_stars_sf_criterion` (random velocity field, temperatures on both sides of the Jeans limit),

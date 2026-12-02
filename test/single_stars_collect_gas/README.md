@@ -1,6 +1,6 @@
 # single_stars_collect_gas
 
-A new single star (`GALSF_SINGLE_STARS_COLLECT_GAS_FROM_NEIGHBORS`) is spawned with zero mass and then collects its drawn
+A new single star (`GALSF_RESOLVEDISM_SAMPLE_IMF`) is spawned with zero mass and then collects its drawn
 IMF mass from the gas around it, in passes with a growing radius (LYRA, Gutcke et al. 2021; radius rule, 50% per-pass
 cap, mass floor, 1% acceptance and 10-pass limit as in the reference implementation). Donors shared by several new stars
 split what they can give in proportion to the requests; every transfer is a whole multiple of one power-of-two mass

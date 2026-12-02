@@ -1,4 +1,4 @@
-"""single_stars_metal_origin with GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER (Config_ia_mch.sh; the STELLA_DEFAULTS default since
+"""single_stars_metal_origin with GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER (Config_ia_mch.sh; the STELLA_DEFAULTS default since
 GKS-100): each Type Ia is the table's M_Ch of Ia matter, M_Ch - M_WD of receiver gas converted in place with the ejecta's weights
 (stella_dev 579e0bf93, STL-180). The conversion's per-slot change is written to ia_conversion_slots.txt.
 Bars (written before the run): per logged source slot (SN, AGB, Ia) gas = events + that slot's conversion (1e-10 of the larger);

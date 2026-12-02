@@ -56,7 +56,7 @@ static struct restart_layout_header restart_layout_header_of_this_run(void)
 #ifdef TURB_DRIVING
     hdr.item_size[RESTART_ITEM_TURB_MODES] = (unsigned long long) StNModes; /* set by init_turb from the parameters, before any restart read; the mode arrays are allocated at it */
 #endif
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
 #define SSR_BYTES(type, name, comment) + sizeof(type)
     hdr.item_size[RESTART_ITEM_SINGLE_STAR] = 0 SINGLE_STAR_RECORD_FIELDS(SSR_BYTES) + sizeof(uint8_t); /* bytes per record slot */
 #undef SSR_BYTES
@@ -183,7 +183,7 @@ void restart(int modus)
     if(modus == 0) {eos_limits_emit(0);} /* every restart write (periodic, stop file, wall time, final time) flushes the interval so far */
 #endif
     
-#ifdef GALSF_SINGLE_STARS_EVENT_LOGS
+#ifdef GALSF_RESOLVEDISM_EVENT_LOGS
     if(modus == 0) {single_star_event_logs_write();}
 #endif
     if(ThisTask == 0 && modus == 0) // writing re-start files: move old files to .bak
@@ -548,7 +548,7 @@ void restart(int modus)
 #endif
 	    }
 
-#ifdef GALSF_SINGLE_STARS_RECORDS
+#ifdef GALSF_RESOLVEDISM_RECORDS
 	  { /* single-star records, slot by slot (P[].StarIdx above points into them) */
 	      int cap = SingleStars.capacity;
 	      in(&cap, modus);
@@ -570,7 +570,7 @@ void restart(int modus)
 	  }
 #endif
 #endif
-#ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
+#ifdef STELLA_WRITE_STAR_BIRTH_RECORDS
 	  { /* this rank's star birth records not yet in a birth_records file */
 	      size_t rs = single_star_birth_records_record_size(), rs_file = rs; byten(&rs_file, sizeof(rs_file), modus); /* another build's records cannot be read */
 	      if(rs_file != rs) {printf("BIRTH RECORDS: restart file holds records of %zu bytes, this build %zu\n", rs_file, rs); endrun(1234); rs_file = rs;}

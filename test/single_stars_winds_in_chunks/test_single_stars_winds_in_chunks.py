@@ -1,9 +1,9 @@
-"""single_stars_winds_in_chunks: GALSF_SINGLE_STARS_WINDS_IN_CHUNKS holds the wind of a massive star until the mass owed exceeds
+"""single_stars_winds_in_chunks: GALSF_RESOLVEDISM_WINDS without GALSF_RESOLVEDISM_WINDS_CONTINUOUS holds the wind of a massive star until the mass owed exceeds
 a fraction of the drawn mass (1 % at 8 Msun, 20 % at 350 Msun), then returns it at once at the current wind speed; at the end of
 life the rest goes out whatever its size, before the supernova. 12^3 cells of 1 Msun, SGChem, 2 ranks, 100 yr, one 35 Msun star.
 
 Bars, written before the runs: (1) mass owed reaches the threshold 50 yr in: exactly one delivery, after 25 yr, mass = threshold to
-1e-3, speed = table speed to 1 %, star mass down by that delivery to 1e-9; every step delivers without the flag. (2) death 80 yr in
+1e-3, speed = table speed to 1 %, star mass down by that delivery to 1e-9; every step delivers with GALSF_RESOLVEDISM_WINDS_CONTINUOUS. (2) death 80 yr in
 owing half the threshold: no delivery before the death, one delivery of half the threshold to 1e-3 at or after it, one supernova.
 """
 import os
