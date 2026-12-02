@@ -154,7 +154,7 @@ Checks (reports/sn_boundary_and_approach_dt.md; Stella builds before D71, when t
 
 Feedback is deposited after the closing kick, and the hydro pass is redone on feedback steps (gizmo2017 order). The redone
 pass no longer repeats the turbulent metal exchange, which is applied in the pass itself rather than by the kicks. Not
-combinable with MFV. On in Config_stella_zoom.sh. Adiabatic SN at 1 Msun: energy excess +0.96% (max) with mid-step
+combinable with MFV. Off in every Stella configuration (out of Config_stella_zoom.sh since 1694d0c79, STL-296). Adiabatic SN at 1 Msun: energy excess +0.96% (max) with mid-step
 deposit, +0.40% at the boundary.
 
 ## RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB: hydro recompute after every boundary deposit
@@ -255,16 +255,31 @@ Tests: test/merge_split_conservation_stella_default (with the Stella default con
 
 ## Names on gku_stella_dev
 
-| stella_dev | gku_stella_dev |
+gku_stella_dev caa644948 takes stella_dev's names for the shared switches (GALSF_RESOLVEDISM, _SAMPLE_IMF, _STELLAR_TABLES,
+_METALS_INDIVIDUAL, _POPIII_STARS, _SF_INSTANT_CUTOFF, _SN_SPAWN, _INSTANT_SN, _WINDS, _WINDS_CONTINUOUS, _TYPE_IA,
+STELLA_ORIGIN_LABELS_THROUGH_STARS, STELLA_RECYCLING_GENERATIONS, STELLA_WRITE_STAR_BIRTH_RECORDS, ...). Its own switches
+with GALSF_RESOLVEDISM_ names have no stella_dev switch:
+
+| gku_stella_dev | stella_dev |
 |---|---|
-| GALSF_RESOLVEDISM_POPIII_STARS | GALSF_SINGLE_STARS_POPIII (same PopIII_* parameters) |
-| SGCHEM_DGR_REMY_RUYER14 | SGCHEM_DGR_REMY_RUYER14 |
-| SGCHEM_PRIMORDIAL_HELIUM | SGCHEM_PRIMORDIAL_HELIUM |
-| SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS | SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS |
-| SGCHEM_UVB_TREECOL_SHIELDING | SGCHEM_UVB_TREECOL_SHIELDING |
-| GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF (nHcutoffSF) | GALSF_SINGLE_STARS_SF_INSTANT_ABOVE_DENSITY (nHcutoffSF) |
-| GALSF_RESOLVEDISM_SN_SPAWN | GALSF_SINGLE_STARS_SN_EJECTA_CELL |
-| TEST_KETJU_LIMITER_SCAN_CROSSCHECK_ABORTS | TEST_KETJU_LIMITER_SCAN_CROSSCHECK_ABORTS |
+| GALSF_RESOLVEDISM_RT_TABLE_BANDS | no switch: with RADTRANSFER the tables source the moment bins (rt_get_lum_band_resolvedism) |
+| GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS (Metallicity slots -4..-7) | no switch: CellP.MetalMassFrom, block MetalOrigin, always with GALSF_RESOLVEDISM_FB |
+| GALSF_RESOLVEDISM_EVENT_LOGS | no switch: SNinfo, AGBinfo, WINDinfo with GALSF_RESOLVEDISM_FB, IMFinfo, sfr_rism with GALSF_RESOLVEDISM |
+| GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP (mode of GALSF_FB_PHOTOIONIZATION_PER_DIRECTION) | GALSF_RESOLVEDISM_PHOTOION |
+| GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES, GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE | none (node light of the last tree build) |
+| GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK | no switch: ElementAbundance written with GALSF_RESOLVEDISM_METALS_INDIVIDUAL |
+| GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY | none (bit 2 of GALSF_SFR_CRITERION stops a Stella build) |
+| GALSF_RESOLVEDISM_SNE_MECHANICAL_COUPLING | none (Stella SNe are thermal, resolvedism_fb_thermal.cc) |
+| GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER, GALSF_RESOLVEDISM_IA_COMPANION_SHARE | no switch: always with GALSF_RESOLVEDISM_TYPE_IA |
+| GALSF_RESOLVEDISM_TYPE_IA_WD_MASS_ONLY | none |
+| GALSF_RESOLVEDISM_RECORDS (star records, P.StarIdx) | none |
+| GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS, _OFFSET, _FIRST_EXTRA_SLOT, _METAL_LABELS | N_METAL_ORIGIN_SLOTS (size of CellP.MetalMassFrom) |
+| GALSF_FB_PHOTOIONIZATION_PER_DIRECTION | GALSF_RESOLVEDISM_PHOTOION |
+| GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS | GALSF_RESOLVEDISM_RADPRESSURE + GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT |
+| GALSF_RESOLVEDISM_TREECOL_PIXELS=12, _TREECOL_PIXELS_STELLAR_BAND_FLUXES | RT_USE_TREECOL_FOR_NH=12, GALSF_RESOLVEDISM_G0_VARIABLE |
+| ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR, GRAVITY_ANALYTIC_TALLBOX_HU21 | GHOSDT_G0_CR, GALSF_RESOLVEDISM_TALLBOX |
+| SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS | RT_NUV + RT_OPTICAL_NIR with GALSF_RESOLVEDISM_G0_VARIABLE |
+| SGCHEM_DGR_REMY_RUYER14, SGCHEM_PRIMORDIAL_HELIUM, SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS, SGCHEM_UVB_TREECOL_SHIELDING, TEST_KETJU_LIMITER_SCAN_CROSSCHECK_ABORTS | same names |
 | star density refresh, death-log columns | no switch on either branch |
 
 ### Star softening rule (in development)
