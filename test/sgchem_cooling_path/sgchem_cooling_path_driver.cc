@@ -1,7 +1,7 @@
 /* Driver for test_sgchem_cooling_path.py: begrun() on a small Stella IC builds a real SGCHEM cell; do_the_cooling_for_particle
    then runs on copies of it in pairs of calls that differ in one input, and prints PASS|FAIL for the steps the standard cooling
-   path owns: the solver's energy handed back, the electron abundance, sink thermal energy (SINK_THERMALFEEDBACK) and hydro
-   heating (applied and consumed when unsplit; left to the kick under COOLING_OPERATOR_SPLIT). */
+   path owns: the solver's energy handed back, the electron abundance and hydro heating; no sink energy (no sinks in
+   Stella, STL-628) (applied and consumed when unsplit; left to the kick under COOLING_OPERATOR_SPLIT). */
 #include <mpi.h>
 #include <unistd.h>
 #include <cstdio>
@@ -27,7 +27,7 @@ static void check(const char *name, bool ok, double got, double want)
 /* the template cell at nH=1, T=8000 K */
 static void set_template(double injected, double heating_code, int unsplit, double dt_code)
 {
-    (void)injected; (void)unsplit; /* unused without sinks / under the split */
+    (void)injected; (void)unsplit; /* injected: no sinks in Stella (STL-628); unsplit: unused under the split */
     P[c] = p0; CellP[c] = c0;
     double X_H = 1. - p0.Metallicity[0] - p0.Metallicity[2];
     CellP[c].Density = 1.0 * PROTONMASS_CGS / X_H / UNIT_DENSITY_IN_CGS;
@@ -35,9 +35,6 @@ static void set_template(double injected, double heating_code, int unsplit, doub
     CellP[c].InternalEnergy = CellP[c].InternalEnergyPred = 8000. / (mu * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS);
     CellP[c].Temp = 8000.; CellP[c].Ne = -1; /* sentinel: the cooling path must set it */
     P[c].dt_step = (integertime) llround(dt_code / All.Timebase_interval);
-#ifdef SINK_THERMALFEEDBACK
-    CellP[c].Injected_Sink_Energy = injected;
-#endif
     CellP[c].DtInternalEnergy = heating_code;
 #ifndef COOLING_OPERATOR_SPLIT
     CellP[c].CoolingIsOperatorSplitThisTimestep = unsplit ? 0 : 1;
@@ -88,14 +85,6 @@ int main(int argc, char **argv)
     check("handback:pred_is_energy", u_pred == u_ref, u_pred, u_ref);
     check("handback:solver_changed_energy", u_solver != u_in, u_solver, u_in);
 
-#ifdef SINK_THERMALFEEDBACK
-    /* sink thermal energy: added after the solve, exactly E/m, then consumed */
-    double E = 0.3 * u_ref * P[c].Mass;
-    double u_sink = cool_once(E, 0, 0, dt);
-    check("sink_energy:deposited_exactly", fabs((u_sink - u_ref) - E / P[c].Mass) <= 1e-12 * u_sink, u_sink - u_ref, E / P[c].Mass);
-    check("sink_energy:consumed", CellP[c].Injected_Sink_Energy == 0, CellP[c].Injected_Sink_Energy, 0);
-
-#endif
     double heat = 0.3 * u_ref / dt; /* code specific energy per code time */
 #ifndef COOLING_OPERATOR_SPLIT
     /* unsplit hydro heating: the kick skips it on such steps, so the cooling path must apply it */
