@@ -3,7 +3,6 @@
 %        HYDRO_MESHLESS_FINITE_MASS
 %        BOX_PERIODIC
 %        PMGRID=32
-%        PM_HIRES_REGION_CLIPPING=1000
 %        ADAPTIVE_GRAVSOFT_FORGAS
 %
 InitCondFile                       sbcluster_ics
