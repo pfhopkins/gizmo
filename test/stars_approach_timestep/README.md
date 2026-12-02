@@ -1,7 +1,7 @@
 # stars_approach_timestep
 
-`STARS_APPROACH_TIMESTEP` (stella_dev 64dd07bf7, a694e2761; set in the Stella configurations, on only where Config.sh sets
-it): a Type-4 star's step is limited by STARFORGE's two-body step,
+`STARS_APPROACH_TIMESTEP` (stella_dev 64dd07bf7, a694e2761; on only where Config.sh sets it, not in the Stella
+configurations): a Type-4 star's step is limited by STARFORGE's two-body step,
 dt = sqrt(2 eta) S / (1/t_approach + 1/t_freefall), to the nearest star found in the gravity walk (the sink proximity
 machinery with Type 4 as the node-distance type); KETJU chain members skip their partners, which MSTAR integrates.
 

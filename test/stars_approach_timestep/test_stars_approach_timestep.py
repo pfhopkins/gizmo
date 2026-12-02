@@ -1,6 +1,6 @@
 """stars_approach_timestep: a star's step resolves its approach to the nearest star (STARS_APPROACH_TIMESTEP, stella_dev
 64dd07bf7 + a694e2761: STARFORGE's two-body step dt = sqrt(2 eta) S / (1/t_approach + 1/t_freefall) to the nearest star from the
-gravity walk, set in the Stella configurations; Config.sh here is the cloud set without it, the run adds it).
+gravity walk; not in the Stella configurations: Config.sh here is the cloud set, the run adds it).
 
 Problem: Stella cloud production flags; two 2 Msun main-sequence stars 1 pc apart approaching at 50 km/s with impact parameter
 0.05 pc (outside the softened kernel, 2.8 x 0.01 pc, so the pair potential is Newtonian) in thin gas (n_H = 1e-3, 0.035 Msun in

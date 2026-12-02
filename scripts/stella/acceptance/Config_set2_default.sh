@@ -12,7 +12,6 @@ MHD_B_SET_IN_PARAMS                     # initial uniform B from the params (Bin
 ADAPTIVE_GRAVSOFT_FORALL=1              # adaptive softening for gas only; stars at fixed SofteningStars
 EVALPOTENTIAL                           # gravitational potential (energy books, outputs)
 TIDAL_TIMESTEP_CRITERION                # [SD] tidal-tensor timestep limit
-STARS_APPROACH_TIMESTEP                 # stars' two-body step to the nearest star (STARFORGE rule, from the gravity walk)
 DO_DENSITY_AROUND_NONGAS_PARTICLES      # [SD] kernel lengths and densities around stars (feedback kernels)
 ## star formation
 GALSF                                   # [SD] star formation
@@ -90,4 +89,4 @@ SLOPE_LIMITER_TOLERANCE=1               # [PL] hydro slope-limiter tolerance
 WAKEUP_TARGET_BIN_PARAMETER             # [PL] woken cells' bin set by the parameter WakeupTargetBin
 STOP_WHEN_BELOW_MINTIMESTEP             # [PL] the run stops if a step falls below MinSizeTimestep
 ## derived by precompiler_logic.h from the lines above (not set by hand; the run prints them under the effective settings):
-#   HYDRO_FIX_MESH_MOTION METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING RT_SPEEDOFLIGHT_REDUCTION SINK_CALC_DISTANCES
+#   HYDRO_FIX_MESH_MOTION METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING RT_SPEEDOFLIGHT_REDUCTION

@@ -1101,7 +1101,7 @@
 #error "STARS_APPROACH_TIMESTEP: GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE uses the sink node moments"
 #endif
 #define SINK_APPROACH_SOURCE_SOFTENING (All.ForceSoftening[4])
-#else
+#elif defined(SINK_APPROACH_TIME_TRACKED)
 #define SINK_APPROACH_SOURCE_SOFTENING SinkParticle_GravityKernelRadius
 #endif
 
