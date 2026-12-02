@@ -229,7 +229,7 @@ Tests: test/stella_audit_round1.
   sink macro in Stella, Uli 2026-12-02); add it to a BH-promotion build.
 The first two flags are on in the Stella configs (Uli 2026-11-29).
 - GALSF_RESOLVEDISM_SF_CRITERION (no switch, STL-599): Stella's name for the GALSF_SFR_CRITERION bitmask (the upstream alias
-  SINGLE_STAR_SINK_FORMATION is not defined in Stella); only bit 64 (Jeans mass, galaxy_sf/sfr_eff.cc) is allowed, others stop the build.
+  SINGLE_STAR_SINK_FORMATION stays defined, = 64, read by nothing else in Stella); only bit 64 (Jeans mass, galaxy_sf/sfr_eff.cc) is allowed, others stop the build.
 - TEST_RAISE_METAL_SLOT0_AFTER_READ=<dZ> (test only): raises every gas cell's Metallicity[0] by dZ after the start-up read, so a
   deposit's H closure moves that mass (STL-393 test).
 Tests: test/stella_small_fixes.
