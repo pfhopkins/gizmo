@@ -34,7 +34,7 @@ SGChemG0                    1.7
 SGChemG0_LW                 0
 TreeColShieldingLength      0.050
 PhotoionMaxSearchRadius     0.05
-SofteningGas                1.0e-4
+SofteningGas                1.0e-6     % kernel floor 2.8e-3 pc, below the clump kernels (~0.06 pc)
 MinGasKernelRadiusFractional 1 % = gas force softening floor, as the User Guide recommends with adaptive gas softening
 SofteningHalo               0.050
 SofteningDisk               0.020
