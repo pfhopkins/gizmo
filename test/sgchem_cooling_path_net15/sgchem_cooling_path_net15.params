@@ -114,11 +114,3 @@ ShieldingLength                 0.05              % max distance for self-shield
 %KetjuUseStarStarSoftening      0                 % keep softening between stars inside chain (0=unsoftened)
 %KetjuPNTerms                   all               % PN term flags: "all", "none", "no_spin"
 %KetjuTimestepLimitingFactor    100               % radius factor for timestep limiting
-%---- sinks (SINK_THERMALFEEDBACK)
-SinkAccretionFactor 1
-SinkEddingtonFactor 1
-SeedSinkMass 1e-10
-SinkNgbFactor 2
-SinkMaxAccretionRadius 0.1
-SinkRadiativeEfficiency 0.1
-SinkFeedbackFactor 1
