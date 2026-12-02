@@ -32,7 +32,9 @@ GALSF_RESOLVEDISM_INSTANT_SN            % SNe before TimeInstantSN (0 in the par
 #GALSF_RESOLVEDISM_WINDS_CONTINUOUS     % the wind a star owes goes out every star step
 #GALSF_RESOLVEDISM_WINDS_THERMAL        % inelastic residual of the wind deposit as heat (stella_dev only)
 GALSF_RESOLVEDISM_TYPE_IA               % Type Ia SNe of white-dwarf remnants, the table's M_Ch of Ia matter (gku: + _TYPE_IA_CHANDRASEKHAR_MATTER)
+GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER % a Type Ia is the table's M_Ch of Ia matter (gku name; required, no off path)
 GALSF_RESOLVEDISM_PHOTOION              % photoionisation, every ionising star every step, overlaps in star ID order (gku: GALSF_FB_PHOTOIONIZATION_PER_DIRECTION + GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP)
+GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP   % every ionising star solves every step, overlaps in star ID order (gku name; required, no off path)
 #GALSF_RESOLVEDISM_RADPRESSURE          % radiation pressure of single stars in the table bands (off: no radiation pressure) (gku: GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS)
 #GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT % disjoint bands, no ionising momentum (gku: the default)
 WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP    % receiver wake after feedback deposits (STL-183/STL-559): woken cells start on their own timestep
@@ -54,12 +56,14 @@ METALS                                  % metals
 GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY % an IC Metallicity sets the total Z of the solar element pattern
 TURB_DIFF_METALS                        % turbulent metal diffusion
 GALSF_RESOLVEDISM_METALS_INDIVIDUAL     % 27 elements: yields from the tables
+GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS  % metal tracers by source (SN, AGB, winds, Type Ia) (gku name; required, no off path)
 ## outputs
 OUTPUT_TEMPERATURE
 OUTPUT_GRADIENT_VEL
 OUTPUT_TIMESTEP
 OUTPUT_COOLRATE
 OUTPUT_INDIVIDUAL_COOLRATES
+GALSF_RESOLVEDISM_EVENT_LOGS            % per-event logs of the single stars (gku name; required, no off path)
 ## domain decomposition (read on stella_dev only)
 NO_ISEND_IRECV_IN_DOMAIN
 MULTIPLEDOMAINS=16

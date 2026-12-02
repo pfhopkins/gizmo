@@ -118,3 +118,8 @@ OUTPUT_INDIVIDUAL_COOLRATES
 
 # ---- this test (wlm_tallbox_nets_2026-11-16) ----
 OUTPUT_ENERGY_STEP_TRACE
+## -- gku_stella_dev names of always-on Stella behaviour --
+GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS   % required in Stella builds (no off path; gku name)
+GALSF_RESOLVEDISM_EVENT_LOGS             % required in Stella builds (no off path; gku name)
+GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP    % required with GALSF_RESOLVEDISM_PHOTOION (no off path; gku name)
+GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER % required with GALSF_RESOLVEDISM_TYPE_IA (no off path; gku name)

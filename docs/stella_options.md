@@ -258,19 +258,20 @@ Tests: test/merge_split_conservation_stella_default (with the Stella default con
 gku_stella_dev caa644948 takes stella_dev's names for the shared switches (GALSF_RESOLVEDISM, _SAMPLE_IMF, _STELLAR_TABLES,
 _METALS_INDIVIDUAL, _POPIII_STARS, _SF_INSTANT_CUTOFF, _SN_SPAWN, _INSTANT_SN, _WINDS, _WINDS_CONTINUOUS, _TYPE_IA,
 STELLA_ORIGIN_LABELS_THROUGH_STARS, STELLA_RECYCLING_GENERATIONS, STELLA_WRITE_STAR_BIRTH_RECORDS, ...). Its own switches
-with GALSF_RESOLVEDISM_ names have no stella_dev switch:
+with GALSF_RESOLVEDISM_ names, and what stella_dev has:
 
 | gku_stella_dev | stella_dev |
 |---|---|
 | GALSF_RESOLVEDISM_RT_TABLE_BANDS | no switch: with RADTRANSFER the tables source the moment bins (rt_get_lum_band_resolvedism) |
-| GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS (Metallicity slots -4..-7) | no switch: CellP.MetalMassFrom, block MetalOrigin, always with GALSF_RESOLVEDISM_FB |
-| GALSF_RESOLVEDISM_EVENT_LOGS | no switch: SNinfo, AGBinfo, WINDinfo with GALSF_RESOLVEDISM_FB, IMFinfo, sfr_rism with GALSF_RESOLVEDISM |
-| GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP (mode of GALSF_FB_PHOTOIONIZATION_PER_DIRECTION) | GALSF_RESOLVEDISM_PHOTOION |
+| GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS (Metallicity slots -4..-7) | same name, required (CellP.MetalMassFrom, block MetalOrigin) |
+| GALSF_RESOLVEDISM_EVENT_LOGS | same name, required |
+| GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP (mode of GALSF_FB_PHOTOIONIZATION_PER_DIRECTION) | same name, required with GALSF_RESOLVEDISM_PHOTOION |
 | GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES, GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE | none (node light of the last tree build) |
 | GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK | no switch: ElementAbundance written with GALSF_RESOLVEDISM_METALS_INDIVIDUAL |
 | GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY | none (bit 2 of GALSF_SFR_CRITERION stops a Stella build) |
 | GALSF_RESOLVEDISM_SNE_MECHANICAL_COUPLING | none (Stella SNe are thermal, resolvedism_fb_thermal.cc) |
-| GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER, GALSF_RESOLVEDISM_IA_COMPANION_SHARE | no switch: always with GALSF_RESOLVEDISM_TYPE_IA |
+| GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER | same name, required with GALSF_RESOLVEDISM_TYPE_IA |
+| GALSF_RESOLVEDISM_IA_COMPANION_SHARE | no switch: always with GALSF_RESOLVEDISM_TYPE_IA |
 | GALSF_RESOLVEDISM_TYPE_IA_WD_MASS_ONLY | none |
 | GALSF_RESOLVEDISM_RECORDS (star records, P.StarIdx) | none |
 | GALSF_RESOLVEDISM_METAL_ORIGIN_NSLOTS, _OFFSET, _FIRST_EXTRA_SLOT, _METAL_LABELS | N_METAL_ORIGIN_SLOTS (size of CellP.MetalMassFrom) |
@@ -285,6 +286,15 @@ with GALSF_RESOLVEDISM_ names have no stella_dev switch:
 ### Star softening rule (in development)
 Stars use a fixed gravitational softening (adaptive softening for gas only), set per run from the gas mass resolution:
 eps_star = 1 pc x (m_gas/Msun)^(1/3) x (n_SF / 1e3 cm^-3)^(-1/3), with n_SF = the hard star-formation threshold (1e6 cm^-3), i.e. eps_star = 0.1 pc x (m_gas/Msun)^(1/3) (0.1 pc at 1 Msun, 0.047 pc at 0.1 Msun). This is 3x the Hopkins et al. (2018) / RIGEL scaling: it keeps stars clearly above the smallest gas cells, so birth clusters do not shrink below the softening and set the global timestep. Comoving runs set it as a physical cap (SofteningStarsMaxPhys) with a comoving value large enough that the cap binds before the first stars form. The gas smoothing length is not capped (tiny gas softening floor).
+
+## gku_stella_dev names of always-on Stella behaviour
+
+Stella builds (GALSF_RESOLVEDISM_SAMPLE_IMF without the hybrid model) stop with an #error without them; the code is not gated on them.
+
+- GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS: gku: metal mass fraction each source brought (SN, AGB deaths, winds, Type Ia) in four extra passive metal slots. stella_dev: CellP.MetalMassFrom, snapshot block MetalOrigin. Required on stella_dev (no off path) in Stella builds with GALSF_RESOLVEDISM_FB.
+- GALSF_RESOLVEDISM_EVENT_LOGS: gku: per-event logs SNinfo.txt, AGBinfo.txt, WINDinfo.txt, IMFinfo.txt and sfr_rism.txt. Required on stella_dev (no off path) in Stella builds.
+- GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP: gku: every live ionising star solves at every step, overlaps in star ID order (stella_dev's GALSF_RESOLVEDISM_PHOTOION scheme). Required on stella_dev (no off path) with GALSF_RESOLVEDISM_PHOTOION.
+- GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER: gku: each Type Ia is the table's M_Ch of Ia matter, the white dwarf plus M_Ch - M_WD of receiver gas turned into Ia composition in place. Required on stella_dev (no off path) with GALSF_RESOLVEDISM_TYPE_IA.
 
 ## Configuration matrix (same file names as gku_stella_dev)
 
