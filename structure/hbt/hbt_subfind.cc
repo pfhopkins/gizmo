@@ -49,22 +49,41 @@
 #define SUBFIND_HBT_COLLECTIVE_MEM_FRACTION 0.6
 #endif
 
-/* free memory of this node in bytes: MemAvailable, capped by the room under every cgroup v2 memory.max above this task
-   (reclaimable inactive file pages counted as free); -1 if unknown */
+/* free memory of this node in bytes: MemAvailable, capped by the room under every cgroup memory limit above this task
+   (v2 memory.max, else the v1 memory controller; reclaimable inactive file pages counted as free); -1 if unknown */
 static double hbt_node_free_bytes(void)
 {
-    double fr = -1; char line[4096]; std::string cg; FILE *fs = fopen("/proc/meminfo", "r");
+    double fr = -1; char line[4096]; std::string cg2, cg1; bool has2 = false, has1 = false; FILE *fs = fopen("/proc/meminfo", "r");
     if(fs) {while(fgets(line, sizeof(line), fs)) {if(!strncmp(line, "MemAvailable:", 13)) {fr = 1024. * atof(line + 13);}} fclose(fs);}
-    if((fs = fopen("/proc/self/cgroup", "r"))) {while(fgets(line, sizeof(line), fs)) {if(!strncmp(line, "0::", 3)) {cg = line + 3;}} fclose(fs);}
-    while(!cg.empty() && (cg.back() == '\n' || cg.back() == '/')) {cg.pop_back();}
-    for(std::string p = cg;; p = p.substr(0, p.rfind('/')))
+    if((fs = fopen("/proc/self/cgroup", "r")))
     {
-        const std::string d = "/sys/fs/cgroup" + p; double mx = -1, cur = -1, inact = 0;
-        if((fs = fopen((d + "/memory.max").c_str(), "r"))) {if(fgets(line, sizeof(line), fs) && strncmp(line, "max", 3)) {mx = atof(line);} fclose(fs);}
-        if(mx > 0 && (fs = fopen((d + "/memory.current").c_str(), "r"))) {if(fgets(line, sizeof(line), fs)) {cur = atof(line);} fclose(fs);}
-        if(mx > 0 && (fs = fopen((d + "/memory.stat").c_str(), "r"))) {while(fgets(line, sizeof(line), fs)) {if(!strncmp(line, "inactive_file ", 14)) {inact = atof(line + 14);}} fclose(fs);}
+        while(fgets(line, sizeof(line), fs))
+        {
+            const char *c1 = strchr(line, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : NULL; if(!c2) {continue;}
+            const std::string ctl(c1 + 1, c2 - c1 - 1);
+            if(!strncmp(line, "0::", 3)) {cg2 = c2 + 1; has2 = true;}
+            else if(("," + ctl + ",").find(",memory,") != std::string::npos) {cg1 = c2 + 1; has1 = true;}
+        }
+        fclose(fs);
+    }
+    static bool warned = false;
+    if(!has2 && !has1 && !warned) {printf("SUBFIND_HBT: no cgroup memory controller found, free memory from MemAvailable only\n"); fflush(stdout); warned = true;}
+    const bool v2 = has2 && !has1;   /* hybrid hosts: the memory controller is in v1 */
+    std::string cg = v2 ? cg2 : cg1; const std::string root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+    if(!v2 && !has1) {return fr;}
+    while(!cg.empty() && (cg.back() == '\n' || cg.back() == '/')) {cg.pop_back();}
+    for(std::string p = cg;;)
+    {
+        const std::string d = root + p; double mx = -1, cur = -1, inact = 0;
+        if((fs = fopen((d + (v2 ? "/memory.max" : "/memory.limit_in_bytes")).c_str(), "r"))) {if(fgets(line, sizeof(line), fs) && strncmp(line, "max", 3)) {mx = atof(line);} fclose(fs);}
+        if(mx >= 1e18) {mx = -1;}   /* v1 without a limit */
+        if(mx > 0 && (fs = fopen((d + (v2 ? "/memory.current" : "/memory.usage_in_bytes")).c_str(), "r"))) {if(fgets(line, sizeof(line), fs)) {cur = atof(line);} fclose(fs);}
+        const char *ik = v2 ? "inactive_file " : "total_inactive_file "; const size_t il = strlen(ik);
+        if(mx > 0 && (fs = fopen((d + "/memory.stat").c_str(), "r"))) {while(fgets(line, sizeof(line), fs)) {if(!strncmp(line, ik, il)) {inact = atof(line + il);}} fclose(fs);}
         if(mx > 0 && cur >= 0) {const double r = mx - cur + inact; if(fr < 0 || r < fr) {fr = r;}}
-        if(p.empty()) {break;}
+        const size_t sl = p.rfind('/');
+        if(p.empty() || sl == std::string::npos) {break;}
+        p = p.substr(0, sl);
     }
     return fr;
 }
