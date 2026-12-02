@@ -1,9 +1,9 @@
-"""Stella parameter files leave gas smoothing lengths uncapped.
+"""Gas kernel-length floor of the Stella parameter files.
 
-With adaptive gas softening, MinGasKernelRadiusFractional defaults to 1 (begrun.cc), which floors every gas kernel radius
-at 2.8 x SofteningGas (gravtree.cc: MinKernelRadius = fraction x ForceSoftening[0]). Stella runs keep a FIRE-style tiny
-floor instead, so each Stella parameter file built with adaptive gas softening must set the fraction explicitly, low
-enough that the floor stays below 1e-3 pc."""
+With adaptive gas softening the floor is MinGasKernelRadiusFractional x 2.8 x the gas softening (gravtree.cc set_softenings,
+physical cap in comoving runs); unset, the fraction defaults to 1 (begrun.cc). The Stella parameter files of the matrix
+(stella_*.params) set it to 1 explicitly (User Guide: 1 with adaptive softening; Uli 2026-12-02). Test parameter files of
+Stella builds set it explicitly and keep the floor below 1e-3 pc."""
 
 import re
 import subprocess
@@ -43,9 +43,12 @@ def param(text, name):
 
 
 @pytest.mark.parametrize("params", stella_params_files(), ids=str)
-def test_gas_kernel_radius_uncapped(params):
+def test_gas_kernel_radius_floor(params):
     text = (REPO / params).read_text()
     frac = param(text, "MinGasKernelRadiusFractional")
-    assert frac is not None, f"{params}: MinGasKernelRadiusFractional not set (defaults to 1: h floored at 2.8 x SofteningGas)"
+    assert frac is not None, f"{params}: MinGasKernelRadiusFractional not set"
+    if params.parent == Path("."):
+        assert frac == 1, f"{params}: MinGasKernelRadiusFractional {frac}, the matrix sets 1 (adaptive gas softening)"
+        return
     floor = frac * KERNEL_FAC * param(text, "SofteningGas")
     assert floor < FLOOR_MAX_KPC, f"{params}: gas kernel radius floored at {1e3 * floor:.3g} pc"

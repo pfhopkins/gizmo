@@ -39,7 +39,7 @@ UnitMagneticField_in_gauss      1.0
 %---- Gravity softening (ADAPTIVE_GRAVSOFT_FORALL=1: gas adaptive, stars fixed)
 %---- SofteningGas is the minimum of the adaptive gas softening; the others are fixed
 SofteningGas                    1.0e-7            % 0.0001 pc: no effective floor, gas smoothing length uncapped
-MinGasKernelRadiusFractional    0                 % gas smoothing lengths uncapped (FIRE-style tiny floor, not SofteningGas)
+MinGasKernelRadiusFractional    1                 % = 1 with adaptive gas softening (User Guide; Uli 2026-12-02): kernel floor 2.8 x the gas softening
 SofteningHalo                   0.050             % 50 pc DM (Type 1)
 SofteningDisk                   0.020             % 20 pc disk stars (Type 2)
 SofteningBulge                  0.020             % 20 pc bulge (Type 3)
