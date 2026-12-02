@@ -12,6 +12,9 @@
      h2form : nH T t f Tdust fdg   f = molecular mass fraction per neutral H after a time t [s] (given in the dt column, taken in
                                 300 steps) from atomic gas with no dissociating radiation; T, Tdust and fdg are the gas and dust
                                 temperatures and the dust abundance relative to solar that the grain-surface formation rate takes
+     h2eq   : nH T NH f Tdust fdg G0 zeta   f = equilibrium molecular mass fraction per neutral H in a dissociating field of G0
+                                Habing behind a column NH of hydrogen nuclei [cm^-2] (given in the dt column); T is the final
+                                gas temperature, NH the column the cell reports, zeta the cosmic-ray ionization rate [1/s]
    GIZMO's own stdout chatter is diverted to a temp file. */
 #include <mpi.h>
 #include <unistd.h>
@@ -105,7 +108,7 @@ int main(int argc, char **argv)
         if(line[0] == '#' || line[0] == '\n') {continue;}
         double nH, T, dt;
         if(sscanf(line, "%lf %lf %lf", &nH, &T, &dt) < 3) {fprintf(stderr, "bad line: %s", line); return 1;}
-        setup_cell(nH, T, strcmp(mode, "h2form") ? dt : 1.e-5);
+        setup_cell(nH, T, (strcmp(mode, "h2form") && strcmp(mode, "h2eq")) ? dt : 1.e-5);
         const double rho_code = cell[0].Density, rho_cgs = rho_code * UNIT_DENSITY_IN_CGS;
         if(!strcmp(mode, "lambda"))
         {
@@ -151,6 +154,26 @@ int main(int argc, char **argv)
             fprintf(out, "RESULT %.6g %.6g %.6e %.10e %.6g %.6g\n", nH, T0, dt, (double)cell[0].MolecularMassFraction_perNeutralH, Tdust, fdg);
 #else
             fprintf(stderr, "h2form needs the non-equilibrium H2 network and a radiative-transfer build\n"); return 1;
+#endif
+        }
+        else if(!strcmp(mode, "h2eq"))
+        {
+#if defined(COOL_MOLECFRAC_NONEQM) && defined(RADTRANSFER)
+            const double G0 = 10., sigma = dt * PROTONMASS_CGS / HYDROGEN_MASSFRAC / UNIT_SURFDEN_IN_CGS; /* gas mass column for the requested hydrogen column */
+            cell[0].MolecularMassFraction = cell[0].MolecularMassFraction_perNeutralH = 0; set_internal_energy(T);
+            cell[0].Rad_E_gamma[RT_FREQ_BIN_PHOTOELECTRIC] = cell[0].Rad_E_gamma_Pred[RT_FREQ_BIN_PHOTOELECTRIC] = G0 * (pp[0].Mass / rho_code) / UNIT_EGY_DENSITY_IN_HABING;
+            pp[0].KernelRadius = 0; pp[0].GradRho[0] = rho_code * rho_code / sigma;
+#ifdef RT_USE_TREECOL_FOR_NH
+            pp[0].SigmaEff = sigma;
+#endif
+            const double NH = evaluate_NH_from_GradRho(pp[0].GradRho, pp[0].KernelRadius, rho_code, pp[0].NumNgb, 1, 0, pp) * UNIT_SURFDEN_IN_CGS * HYDROGEN_MASSFRAC / PROTONMASS_CGS;
+            for(int it = 0; it < 200; it++) {update_explicit_molecular_fraction(0, 30. / (3.e-17 * nH), pp, cell);}
+            double mu, ne, x[5]; const double T1 = ThermalProperties(cell[0].InternalEnergy, rho_code, 0, &mu, &ne, &x[0], &x[1], &x[2], &x[3], &x[4], pp, cell);
+            double Tdust = get_equilibrium_dust_temperature_estimate(0, 1., T1, pp, cell);
+            double fdg = (pp[0].Metallicity[0] / All.SolarAbundances[0]) * return_dust_to_metals_ratio_vs_solar(0, 0, pp, cell);
+            fprintf(out, "RESULT %.6g %.6g %.6e %.10e %.6g %.6g %.6g %.6e\n", nH, T1, NH, (double)cell[0].MolecularMassFraction_perNeutralH, Tdust, fdg, G0, Get_CosmicRayIonizationRate_cgs(0, pp, cell));
+#else
+            fprintf(stderr, "h2eq needs the non-equilibrium H2 network and a radiative-transfer build\n"); return 1;
 #endif
         }
         else {fprintf(stderr, "unknown mode %s\n", mode); return 1;}

@@ -10,6 +10,9 @@ cooling_onezone_driver.cc against its objects, and calls the production routines
   H2 formation  in cold atomic gas with no dissociating radiation the molecular mass fraction f = 2 n_H2 / n_H0 grows by
                 grain-surface formation alone, df/dt = 2 R n_H (1 - f), with R the grain coefficient of the network
                 (Glover & Jappsen 2007) and n_H the density of hydrogen nuclei, X rho / m_p.
+  H2 shielding  in a dissociating field the equilibrium fraction balances that formation against photodissociation at
+                3.3e-11 G0 /s times the self-shielding function of Draine & Bertoldi (1996) as modified by Gnedin &
+                Draine (2014), evaluated at the column of H2 molecules, N_H2 = f N_H / 2.
 No simulation is run; the two builds are the only slow part.
 """
 
@@ -88,3 +91,21 @@ def test_h2_formation_rate_per_hydrogen_nucleus():
     print("\nnH, T, f, formation rate / (2 R n_H): " + "  ".join("(%g, %g) %.4f: %.4f" % x for x in zip(nH, T, f, rate / expected)))
     assert np.all((f > 0.01) & (f < 0.1)), "the molecular fraction left the range the estimate is made for: %s" % f
     assert np.all(np.abs(rate / expected - 1) < 0.03), "H2 formation rate / (2 R n_H) = %s" % np.round(rate / expected, 4)
+
+
+def h2_self_shielding(N_H2, T):
+    """Draine & Bertoldi (1996) self-shielding function with the Gnedin & Draine (2014) weights, for thermal broadening only"""
+    x, b5 = N_H2 / 5e14, np.sqrt(2) * 0.111 * np.sqrt(T)
+    return (1 - 0.035) / (1 + x / b5) ** 2 + 0.035 / np.sqrt(1 + x) * np.exp(-8.5e-4 * np.sqrt(1 + x))
+
+
+def test_h2_photodissociation_equilibrium_shielded_by_h2_column():
+    from scipy.optimize import brentq
+
+    r = _run(RT_FLAGS, "h2eq", [(1e2, 50.0, 1e20), (1e2, 50.0, 1e21), (1e3, 20.0, 1e20)])
+    nH, T, NH, f, Tdust, fdg, G0, zeta = r.T
+    expected = np.array([brentq(lambda x: 2 * grain_h2_coefficient(T[k], Tdust[k], fdg[k]) * nH[k] * (1 - x)
+                                - (3.3e-11 * G0[k] * h2_self_shielding(x * NH[k] / 2, T[k]) + zeta[k]) * x, 1e-12, 1.0) for k in range(len(f))])
+    print("\nnH, N_H, f, f / expected: " + "  ".join("(%g, %.3g) %.4f: %.3f" % x for x in zip(nH, NH, f, f / expected)))
+    assert np.all((expected > 3e-3) & (expected < 0.6)), "the cases left the partly molecular range: %s" % expected
+    assert np.all(np.abs(f / expected - 1) < 0.05), "equilibrium H2 fraction / expected = %s" % np.round(f / expected, 3)
