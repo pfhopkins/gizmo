@@ -24,6 +24,16 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/buildsystem
 if(NOT rc EQUAL 0)
   message(FATAL_ERROR "reading ${GIZMO_CONFIG} failed")
 endif()
+
+# stop on options that no source file reads (as plain `make` does)
+option(GIZMO_SKIP_CONFIG_CHECK "skip the check that every active Config.sh option is read by a source file" OFF)
+if(NOT GIZMO_SKIP_CONFIG_CHECK)
+  execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/buildsystem/check_config_flags.py" "${CMAKE_SOURCE_DIR}" "${GIZMO_CONFIG}"
+                  "configure with -DGIZMO_SKIP_CONFIG_CHECK=ON" OUTPUT_VARIABLE check_out RESULT_VARIABLE rc)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "${check_out}")
+  endif()
+endif()
 file(READ "${GEN}/GIZMO_config.h" CONFIGVARS)
 string(APPEND CONFIGVARS " OPENMP")
 

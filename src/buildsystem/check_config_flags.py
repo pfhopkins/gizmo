@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stop the build if an active Config.sh option is read by no source file.
 
-usage: check_config_flags.py SRC_DIR CONFIG_FILE
+usage: check_config_flags.py SRC_DIR CONFIG_FILE [HOW_TO_SKIP]
 
 An option is "known" if its name appears, outside comments, in a source or
 header file under SRC_DIR or in a Makefile there (Makefiles test options
@@ -57,9 +57,10 @@ def active_options(config):
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         sys.exit(__doc__)
-    src_dir, config = sys.argv[1:]
+    src_dir, config = sys.argv[1:3]
+    skip = sys.argv[3] if len(sys.argv) == 4 else "build with 'make build' instead of 'make'"
     known = source_words(src_dir)
     unknown = [o for o in active_options(config) if o not in known]
     if not unknown:
@@ -68,7 +69,7 @@ def main():
     print('source files or Makefiles. Check for typos or removed options and deactivate them:\n')
     for o in dict.fromkeys(unknown):
         print('   ' + o)
-    print("\nIn case you want to suppress this check, build with 'make build' instead of 'make'.\n")
+    print('\nIn case you want to suppress this check, %s.\n' % skip)
     return 1
 
 
