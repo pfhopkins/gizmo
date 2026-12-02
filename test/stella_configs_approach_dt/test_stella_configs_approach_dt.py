@@ -82,6 +82,19 @@ def test_stella_sf_criterion_other_bits_stop_the_build():
         shutil.rmtree(d, ignore_errors=True)
 
 
+@pytest.mark.parametrize("extra,message", [("SINGLE_STAR_SINK_FORMATION=(64)\n", "SINGLE_STAR_SINK_FORMATION is not supported"),
+                                           ("GALSF_RESOLVEDISM_SF_CRITERION=(64)\n", "not a Config switch")])
+def test_stella_sf_criterion_set_directly_stops_the_build(extra, message):
+    d = prepare("Config_stella_cloud.sh", extra)
+    try:
+        r = subprocess.run(["make", "GIZMO_config.h"], cwd=d, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-1500:]
+        r = header_unit(d, "-fsyntax-only")
+        assert r.returncode != 0 and message in r.stderr, r.stderr[-1500:]
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 @pytest.mark.parametrize("merge", ["", "KETJU_MERGE_STARS\n", "KETJU_MERGE_BH\n"])
 def test_ketju_coupling_compiles_without_or_with_merge_flags(merge):
     """galaxy_sf/ketju_coupling.cc must compile with and without KETJU_MERGE_STARS / KETJU_MERGE_BH. Needs the KETJU headers:
