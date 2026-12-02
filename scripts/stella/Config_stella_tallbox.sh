@@ -1,5 +1,6 @@
-# Stella tall box: the usual set with the uniform FUV field and CR rate scaled with the recent SFR (no band fluxes), radiation
-# pressure at the star, x/y-periodic gravity by 2D Ewald plus the Hu+21 potential
+# Stella model (stella), tall box: the uniform FUV field and CR rate scaled with the recent SFR (no band fluxes), radiation
+# pressure at the star, x/y-periodic gravity by 2D Ewald plus the Hu+21 potential. The physics of acceptance set 2
+# (acceptance/Config_set2_tallbox.sh) without the per-stage energy trace (OUTPUT_ENERGY_STEP_TRACE, off by default).
 # Complete: every switch of the model is an active line. [SD] = switched on by STELLA_DEFAULTS (precompiler_logic.h), written
 # out here; [SG] = set by the SGChem module itself (cooling/sgchem/sgchem_config.h) from SGCHEM, METALS and the TreeCol flags
 # whatever this file says: listed so the file shows the whole model, deleting such a line does not turn it off.
@@ -67,6 +68,7 @@ OUTPUT_COOLRATE
 OUTPUT_INDIVIDUAL_COOLRATES
 OUTPUT_MASS_METAL_ENERGY_LEDGER         # mass, metal and energy books (ledger.txt)
 OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS    # mass balance at checkpoints in the step (mass_balance_steps.txt) and by metal origin (mass_balance_origin.txt), as stella_dev
+OUTPUT_ADDITIONAL_RUNINFO               # energy.txt, and cpu.txt every step (energy books, timings)
 GALSF_RESOLVEDISM_EVENT_LOGS            # per-event logs of the single stars
 ## [PL] options precompiler_logic.h switches on for the lines above, written out so the file shows the physics (deleting one does not turn it off)
 ADAPTIVE_GRAVSOFT_FORGAS                # [PL] adaptive softening for gas (from ADAPTIVE_GRAVSOFT_FORALL=1)

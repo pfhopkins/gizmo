@@ -1,4 +1,5 @@
-# Stella molecular cloud: periodic box with isolated gravity, MakeCloud ICs.
+# Stella model (stella), molecular cloud: periodic box with isolated gravity, MakeCloud ICs. The physics of acceptance set 2
+# (acceptance/Config_set2_cloud.sh) without the per-stage energy trace (OUTPUT_ENERGY_STEP_TRACE, off by default).
 # Complete: every switch of the model is an active line. [SD] = switched on by STELLA_DEFAULTS (precompiler_logic.h), written
 # out here; [SG] = set by the SGChem module itself (cooling/sgchem/sgchem_config.h) from SGCHEM, METALS and the TreeCol flags
 # whatever this file says: listed so the file shows the whole model, deleting such a line does not turn it off.
@@ -66,6 +67,7 @@ OUTPUT_INDIVIDUAL_COOLRATES
 OUTPUT_SGCHEM_RADIATION_FIELDS
 OUTPUT_MASS_METAL_ENERGY_LEDGER         # mass, metal and energy books (ledger.txt)
 OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS    # mass balance at checkpoints in the step (mass_balance_steps.txt) and by metal origin (mass_balance_origin.txt), as stella_dev
+OUTPUT_ADDITIONAL_RUNINFO               # energy.txt, and cpu.txt every step (energy books, timings)
 GALSF_RESOLVEDISM_EVENT_LOGS            # per-event logs of the single stars
 ## [PL] options precompiler_logic.h switches on for the lines above, written out so the file shows the physics (deleting one does not turn it off)
 ADAPTIVE_GRAVSOFT_FORGAS                # [PL] adaptive softening for gas (from ADAPTIVE_GRAVSOFT_FORALL=1)

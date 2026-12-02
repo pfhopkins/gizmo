@@ -1,7 +1,11 @@
 # Stella production configurations
 
-`Config_stella_{default,cloud,galaxy,zoom,tallbox}.sh`, `stella_{cloud,galaxy,zoom,tallbox}.params`: the production
-set in this tree's flag and parameter names; `Template_Config_stella.sh` lists the options of the paper runs
+`Config_stella_{default,cloud,galaxy,zoom,tallbox,wlm}.sh`, `stella_{cloud,galaxy,zoom,tallbox,wlm}.params`: the production
+set in this tree's flag and parameter names. The Stella model ("stella") is `Config_stella_{cloud,tallbox,wlm}.sh`: the physics of
+acceptance set 2 without the per-stage energy trace (`OUTPUT_ENERGY_STEP_TRACE`, off by default); `Config_stella_zoom.sh` is the
+model with high-z chemistry (network 17, primordial helium, Pop III, no radiation pressure). Each has a `_nowinds_norp`
+variant without stellar winds and radiation pressure (Type Ia stays). `stella_wlm.params` is `acceptance/wlm_m10.params` with
+the tables from the cache, `InitCondFile` to set, uncapped gas smoothing lengths and the production `TimeLimitCPU`; `Template_Config_stella.sh` lists the options of the paper runs
 (CR fluid, KETJU, nets 15 and 17, moment transport). The configs are complete: every switch of the model is an active line,
 grouped (hydro and gravity, star formation, feedback, radiation, chemistry/cooling/metals, outputs). The flags `STELLA_DEFAULTS`
 switches on (`[SD]`) are written out; the `STELLA_DEFAULTS` line stays because the code reads the name (begrun banner, a build
@@ -21,10 +25,11 @@ Details: Stella section of `docs/gizmo_documentation.md`; test: `test/stella_dep
 - cloud: periodic box with isolated gravity, `SGCHEM_KEEP_IC_ABUNDANCES`, attenuated CR rate (MakeCloud ICs).
 - galaxy: open boundaries; dwarf-galaxy parameters (0.1 solar, 400 kpc box, 1 Gyr).
 - zoom: comoving, periodic with a PM grid and nested PM grid; needs SGChem's UV background support. Softenings, `InitGasTemp`,
-  the PM grid and the split and merge masses are placeholders to be set from the IC. `RESOLVED_ISM_FB_AFTER_CLOSING_KICK`: all
+  the PM grid and the split and merge masses are placeholders to be set from the IC. The zoom sets neither
+  `GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES` nor `RESOLVED_ISM_FB_AFTER_CLOSING_KICK`: the mechanical feedback is deposited at its
+  default place in the step; its feedback timing is not final yet. `RESOLVED_ISM_FB_AFTER_CLOSING_KICK` (in no Stella config): all
   feedback after the closing kick, and the hydro pass redone after SN/Ia deposits (gizmo2017 order; the repeat applies no second
-  metal exchange). `RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB` (off; decision pending its cost) adds wind, AGB and radiation-pressure
-  deposits. The old names `FB_G17_BOUNDARY_INJECTION` and `GALSF_FB_HYDRO_RECOMPUTE_AFTER_FEEDBACK` stop the build.
+  metal exchange); `RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB` adds wind, AGB and radiation-pressure deposits. The old names `FB_G17_BOUNDARY_INJECTION` and `GALSF_FB_HYDRO_RECOMPUTE_AFTER_FEEDBACK` stop the build.
 - tall box: `GRAVITY_PERIODIC_XY` (2D Ewald) plus the Hu+21 potential; `STELLA_DEFAULTS` without band fluxes: a uniform FUV field and CR rate
   scaled with the recent SFR (`ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR`), radiation pressure at the star.
 

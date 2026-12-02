@@ -2,9 +2,9 @@
   test_every_setting_is_read: each flag of Config_stella_*.sh and the template appears in src/ outside Template_Config.sh, each
     parameter of stella_*.params is registered in begrun.cc (scripts/stella/check_config_reads.py, exit 0).
   test_checker_reports_unread: a flag and a parameter the code does not know are named and the exit code is 1.
-  test_setups: default, cloud, galaxy, zoom and tall box start from STELLA_DEFAULTS; the zoom is comoving with TimeBetSnapshot > 1 and has
-    RESOLVED_ISM_FB_AFTER_CLOSING_KICK without RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB (as stella_dev);
-    (run.cc stops otherwise); cloud, galaxy and tall box are not.
+  test_setups: default, cloud, galaxy, zoom, tall box and wlm start from STELLA_DEFAULTS (the _nowinds_norp variants differ only
+    by winds and radiation pressure); the zoom is comoving with TimeBetSnapshot > 1 (run.cc stops otherwise); cloud, galaxy,
+    tall box and wlm are not; no config sets RESOLVED_ISM_FB_AFTER_CLOSING_KICK or RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB.
   test_gas_kernel_radius_uncapped: every tracked params file of a Stella build with adaptive gas softening sets
     MinGasKernelRadiusFractional, and the gas kernel radius floor it gives is below 1e-3 pc.
   test_radiation_pressure_per_config: Config through the preprocessor with precompiler_logic.h: cloud, default, galaxy and tall
@@ -61,15 +61,18 @@ def par(name):
 
 
 def test_setups():
-    for c in ("default", "cloud", "galaxy", "zoom", "tallbox"):
+    for c in ("default", "cloud", "galaxy", "zoom", "tallbox", "wlm"):
         assert "STELLA_DEFAULTS" in active_flags(CFG / f"Config_stella_{c}.sh"), c
+        nowr = CFG / f"Config_stella_{c}_nowinds_norp.sh"
+        if nowr.exists():  # the model without winds and radiation pressure: those lines only
+            assert active_flags(CFG / f"Config_stella_{c}.sh") - active_flags(nowr) <= NOWINDS_NORP, c
     z = par("stella_zoom.params")
     assert z["ComovingIntegrationOn"] == "1" and float(z["TimeBetSnapshot"]) > 1.0 and float(z["OmegaBaryon"]) > 0
-    for p in ("stella_cloud.params", "stella_galaxy.params", "stella_tallbox.params"):
+    for p in ("stella_cloud.params", "stella_galaxy.params", "stella_tallbox.params", "stella_wlm.params"):
         assert par(p)["ComovingIntegrationOn"] == "0", p
-    for c in ("default", "galaxy", "tallbox", "zoom"):  # feedback after the closing kick is opt-in, in no Stella config (stella_dev 1694d0c79)
-        cf = active_flags(CFG / f"Config_stella_{c}.sh")
-        assert "RESOLVED_ISM_FB_AFTER_CLOSING_KICK" not in cf and "RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB" not in cf, c
+    for f in sorted(CFG.glob("Config_stella_*.sh")):  # feedback after the closing kick is opt-in, in no Stella config (stella_dev 1694d0c79)
+        cf = active_flags(f)
+        assert "RESOLVED_ISM_FB_AFTER_CLOSING_KICK" not in cf and "RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB" not in cf, f.name
 
 
 KERNEL_FAC = 2.8  # MinKernelRadius = MinGasKernelRadiusFractional x ForceSoftening[0], ForceSoftening = 2.8 x SofteningGas (cubic spline)
@@ -107,7 +110,9 @@ def test_gas_kernel_radius_uncapped(params):
 
 RADP = ("GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_FB_FIRE_RT_LOCALRP", "GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL",
         "GALSF_FB_RADPRESSURE_COUNT_6_8EV_TWICE", "GALSF_RESOLVEDISM_RT_TABLE_BANDS")
-WITH_RADP = ("cloud", "default", "galaxy", "tallbox")  # stella_dev: cloud, default, tallbox; the zoom reference has none (Uli 2026-11-18)
+WITH_RADP = ("cloud", "default", "galaxy", "tallbox", "wlm")  # stella_dev: cloud, default, tallbox; the zoom reference has none (Uli 2026-11-18)
+NOWINDS_NORP = {"GALSF_RESOLVEDISM_WINDS", "GALSF_RESOLVEDISM_WINDS_CONTINUOUS", "GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS",
+                "GALSF_FB_FIRE_RT_LOCALRP", "GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL"}
 
 
 def macros(tmp_path, lines, extra_include=""):
@@ -128,7 +133,8 @@ def macros(tmp_path, lines, extra_include=""):
     return {l.split()[1].split("(")[0] for l in r.stdout.splitlines() if l.startswith("#define ")}
 
 
-@pytest.mark.parametrize("c", ["cloud", "default", "galaxy", "tallbox", "zoom"])
+@pytest.mark.parametrize("c", ["cloud", "default", "galaxy", "tallbox", "zoom", "wlm", "cloud_nowinds_norp", "tallbox_nowinds_norp",
+                               "wlm_nowinds_norp", "zoom_nowinds_norp"])
 def test_radiation_pressure_per_config(tmp_path, c):
     """radiation pressure is set by GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS in the configs that have it, not by STELLA_DEFAULTS:
     cloud, default, galaxy and tall box push the gas, the zoom build defines no radiation-pressure macro"""
@@ -153,7 +159,7 @@ def test_zoom_cr_rate_scales_with_g0(tmp_path):
     assert "CR_SCALE_WITH_G0" in m
 
 
-@pytest.mark.parametrize("c", ["defaults_only", "cloud", "default", "galaxy", "tallbox", "zoom"])
+@pytest.mark.parametrize("c", ["defaults_only", "cloud", "default", "galaxy", "tallbox", "zoom", "wlm"])
 def test_no_sn_broadcast_by_default(tmp_path, c):
     """SNE_BROADCAST_TIMESTEP is an opt-in option: neither STELLA_DEFAULTS nor a production config switches it on"""
     lines = ("SGCHEM CHEMISTRYNETWORK=5 METALS GALSF_SFR_CRITERION=(64) GALSF_RESOLVEDISM_TREECOL_PIXELS=12 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES STELLA_DEFAULTS".split()
@@ -233,13 +239,15 @@ def test_config_is_complete(tmp_path, config):
     assert named == sorted((macros(tmp_path, lines) & template_names()) - act), "derived block out of date"
 
 
-@pytest.mark.parametrize("c", ["cloud", "default", "tallbox"])
-def test_acceptance_sets(c):
+@pytest.mark.parametrize("c,model", [("cloud", "cloud"), ("default", "default"), ("default", "wlm"), ("tallbox", "tallbox")])
+def test_acceptance_sets(c, model):
     """set 2 is the production config plus the energy-book outputs, set 1 is set 2 without winds, radiation pressure and Type Ia
-    (and so without STELLA_DEFAULTS)"""
+    (and so without STELLA_DEFAULTS); the model configs cloud, wlm and tall box are set 2 without the energy trace"""
     set1, set2 = (active_flags(CFG / "acceptance" / f"Config_set{k}_{c}.sh") for k in (1, 2))
     assert ACCEPTANCE_BOOKS <= set2
-    assert set2 - ACCEPTANCE_BOOKS == active_flags(CFG / f"Config_stella_{c}.sh") - ACCEPTANCE_BOOKS
+    assert set2 - ACCEPTANCE_BOOKS == active_flags(CFG / f"Config_stella_{model}.sh") - ACCEPTANCE_BOOKS
+    if model != "default":
+        assert set2 - active_flags(CFG / f"Config_stella_{model}.sh") == {"OUTPUT_ENERGY_STEP_TRACE"}
     assert set1 == set2 - SET1_OFF - {"STELLA_DEFAULTS"}
 
 

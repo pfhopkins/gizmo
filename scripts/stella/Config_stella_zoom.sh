@@ -1,8 +1,12 @@
-# Stella cosmological zoom of a small dwarf galaxy
+# Stella model with high-z chemistry (stella + high-z chemistry), cosmological zoom of a small dwarf galaxy: network 17 with
+# primordial helium, H- photodetachment and NUV/optical light from the stellar bands, Pop III stars, cosmic-ray rate scaled
+# with G0 and zero before the first star.
 # ComovingIntegrationOn 1 in the parameter file; the UV background (TREECOOL, copied from data/cooling if the run
 # directory has none) reaches the chemistry only where SGChem reads the UV background; the tree is built on the
 # periodic box with the PM grid and a nested PM grid around the zoom region. No radiation pressure and no
 # GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES (zoom reference).
+# Feedback timing not final yet: neither GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES nor RESOLVED_ISM_FB_AFTER_CLOSING_KICK, the
+# mechanical feedback is deposited at its default place in the step.
 # Complete: every switch of the model is an active line. [SD] = switched on by STELLA_DEFAULTS (precompiler_logic.h), written
 # out here; [SG] = set by the SGChem module itself (cooling/sgchem/sgchem_config.h) from SGCHEM, METALS and the TreeCol flags
 # whatever this file says: listed so the file shows the whole model, deleting such a line does not turn it off.
