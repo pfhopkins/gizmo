@@ -1623,7 +1623,7 @@ void process_wake_ups(void)
 		double aphys_sn; integertime ti_sn = get_timestep(i, &aphys_sn, 0), ti_p2 = TIMEBASE; while(ti_p2 > ti_sn) {ti_p2 >>= 1;}
 		bin = get_timestep_bin(ti_p2);
 	    } else {
-		/* generic wakeup (sinks, merge, etc.): use highest active bin */
+		/* generic wakeup (sinks, merge, etc.): the highest bin active at the next kick, lowered below to one active now */
 		bin = max_time_bin_active;
 #ifdef WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP
 		if(P[i].wakeup == -1 || P[i].wakeup == -2) { /* merged or split cell: its new state sets its step, as for -4 */
@@ -1634,6 +1634,7 @@ void process_wake_ups(void)
 	    }
 	    if(bin > max_time_bin_active) {bin = max_time_bin_active;} /* must be active at next kick */
 	    if(bin >= binold) {bin = binold;} /* don't increase timestep */
+	    else {while(bin > 0 && !TimeBinActive[bin]) {bin--;}} /* and active now: the new step starts now, so it must end on its bin's schedule */
 
 	    if(bin != binold)
 	    {
@@ -1644,7 +1645,7 @@ void process_wake_ups(void)
 		integertime tend = All.Ti_Current;
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		const integertime old_midpoint = P[i].Ti_begstep + P[i].integertime_step() / 2;
-		const int new_step_starts_now = TimeBinActive[bin] && (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* bin not active now, or step already truncated (a spawned cell's first step): no kick */
+		const int new_step_starts_now = (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a truncated step (only from a pre-port restart) has no midpoint to continue from */
 #endif
 #ifdef MERGE_INACTIVE_PARENT_COMPLETES_STEP_WITH_OWN_RATES
 		const int old_step_completed_by_merge = P[i].MergeOldStepCompleted; P[i].MergeOldStepCompleted = 0; /* merge_particles_ij already brought the old step to now */
@@ -1679,7 +1680,7 @@ void process_wake_ups(void)
 		TimeBinCount[bin]++;
 		if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
 		P[i].TimeBin = bin;
-        if(TimeBinActive[bin]) {NumForceUpdate++;}
+		NumForceUpdate++;
 		n++;
 #ifdef TEST_WAKEUP_DUMP
 		printf("TEST_WAKEUP_DUMP woken step %lld ID %llu from %d to %d wakeup %d\n", (long long) All.NumCurrentTiStep, (unsigned long long) P[i].ID, binold, bin, (int) P[i].wakeup);
