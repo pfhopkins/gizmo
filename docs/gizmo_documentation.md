@@ -785,7 +785,7 @@ The GIZMO code package includes various .c and .h files, folders with different 
 
     Leave `CMAKE_BUILD_TYPE` empty: the compiler flags are `CMAKE_CXX_FLAGS` alone, as `OPTIMIZE` in a machine block (a build type adds its own, e.g. `-O3 -DNDEBUG` for Release). The build information printed at start-up (branch, commit, host) is taken when CMake configures: after a commit, configure again (`cmake build`) before building.
 
-    A `Config.sh` that needs HYPRE, SUNDIALS (CHIMES), Grackle or SkyNet is built with the Makefile.
+    External packages are separate installs that the build finds, nothing is downloaded: HYPRE under `HYPRE_ROOT`, SUNDIALS (for CHIMES) under `SUNDIALS_DIR`, Grackle under `GRACKLE_PATH` (or its `grackle.pc` on `PKG_CONFIG_PATH`), SkyNet under `SKYNET_PATH` with `SKYNET_EXTRA_INCL` and `SKYNET_EXTRA_LIBS` for what SkyNet itself needs; each given with `-D` or in the environment, as for the Makefile.
 
 
 <a name="tutorial-running"></a>
