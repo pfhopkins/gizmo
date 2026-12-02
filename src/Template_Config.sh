@@ -5,6 +5,8 @@
 #  From the list below, please activate/deactivate the
 #       options that apply to your run. If you modify any of these options,
 #       make sure that you recompile the whole code by typing "make clean; make".
+#  Plain "make" stops if an active option here is read by no source file or Makefile (a typo or a
+#       removed option); "make build" skips that check.
 #
 #  Consult the User Guide before enabling any option. Modules still in development name their developers:
 #    please contact them before using one, or it may be broken or not behave as intended.
