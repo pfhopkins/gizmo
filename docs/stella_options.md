@@ -146,7 +146,7 @@ Without it, star encounters are resolved only by MaxStellarTimestep. Not combina
 or STARS_INTEGRATED_BY_RUMI. Not part of Stella (Uli 2026-12-02, D71): no Stella config sets it and Stella builds no longer
 turn it on by default; the flag stays available for explicit non-Stella use.
 
-Checks (reports/sn_boundary_and_approach_dt.md): 1 + 10 Msun flyby, eps = b = 0.033 pc, v = 3 km/s, cloud build. With a
+Checks (reports/sn_boundary_and_approach_dt.md; Stella builds before D71, when the switch was on by default): 1 + 10 Msun flyby, eps = b = 0.033 pc, v = 3 km/s, cloud build. With a
 50 kyr step cap the deflection is 0.31 deg off and dE/E = -4e-3; with no cap 63 deg off. With the switch, 0.002 deg and
 |dE/E| <= 5e-5 at any cap. Cost in the 1e4 Msun cloud: 9% more steps, 19% more time per step.
 
