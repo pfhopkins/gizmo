@@ -337,7 +337,7 @@ CONFIGS=(
     "SELFGRAVITY_OFF HYDRO_MESHLESS_FINITE_MASS"                                         # N.1a: stale gate removal verification
     "SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM=1 GALSF"                                           # N.5b/cache: nuclear-zoom softening via ForceSoftening cache
     "HERMITE_INTEGRATION=32 SINGLE_STAR_SINK_DYNAMICS"                                   # N.1b: HERMITE unblocked by sphere-box criterion (jerk path)
-    "SGCHEM CHEMISTRYNETWORK=17 METALS GALSF_RESOLVEDISM_TREECOL_PIXELS=12 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES STELLA_DEFAULTS GALSF_FB_PHOTOIONIZATION_PER_DIRECTION GALSF_SINGLE_STARS_WINDS"  # Stella with SGChem network 17 (device chemistry of net 17)
+    "SGCHEM CHEMISTRYNETWORK=17 METALS GALSF_RESOLVEDISM_TREECOL_PIXELS=12 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES STELLA_DEFAULTS STARS_APPROACH_TIMESTEP GALSF_FB_PHOTOIONIZATION_PER_DIRECTION GALSF_SINGLE_STARS_WINDS"  # Stella with SGChem network 17 (device chemistry of net 17)
 )
 
 echo "============================================================"

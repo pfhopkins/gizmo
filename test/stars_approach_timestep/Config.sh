@@ -1,4 +1,4 @@
-# Stella cloud production flags (scripts/stella/Config_stella_cloud.sh); abundances from the start values
+# Stella cloud production flags (scripts/stella/Config_stella_cloud.sh) without STARS_APPROACH_TIMESTEP, which the run adds; abundances from the start values
 STELLA_DEFAULTS
 SGCHEM
 CHEMISTRYNETWORK=5

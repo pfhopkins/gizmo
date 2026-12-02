@@ -1,6 +1,6 @@
 """stars_approach_timestep: a star's step resolves its approach to the nearest star (STARS_APPROACH_TIMESTEP, stella_dev
 64dd07bf7 + a694e2761: STARFORGE's two-body step dt = sqrt(2 eta) S / (1/t_approach + 1/t_freefall) to the nearest star from the
-gravity walk, on by default for Stella single stars).
+gravity walk, set in the Stella configurations; Config.sh here is the cloud set without it, the run adds it).
 
 Problem: Stella cloud production flags; two 2 Msun main-sequence stars 1 pc apart approaching at 50 km/s with impact parameter
 0.05 pc (outside the softened kernel, 2.8 x 0.01 pc, so the pair potential is Newtonian) in thin gas (n_H = 1e-3, 0.035 Msun in
@@ -20,7 +20,7 @@ test_encounter_kick: the change of the pair's relative velocity
   (the potential at closest approach; the kinetic energy is 3600 x larger, so the final pair energy is not a check:
   the leapfrog returns it whatever the step); the closest sampled separation is below 0.1 pc.
 test_mass: gas plus star mass constant to 1e-12 (snapshots in double precision).
-test_control_without_the_step_fails_the_bar: negative control, built with STARS_APPROACH_TIMESTEP_OFF the kick error exceeds 1 %.
+test_control_without_the_step_fails_the_bar: negative control, built without STARS_APPROACH_TIMESTEP the kick error exceeds 1 %.
 """
 import glob
 import os
@@ -88,12 +88,12 @@ def pair(s):
 
 @pytest.fixture(scope="module")
 def run_off():
-    return _run("run_off", ("STARS_APPROACH_TIMESTEP_OFF",))
+    return _run("run_off")
 
 
 @pytest.fixture(scope="module")
 def run(run_off):  # the control first: both builds share src/ and the test directory's GIZMO
-    return _run("run")
+    return _run("run", ("STARS_APPROACH_TIMESTEP",))
 
 
 def kick_error(snaps):
@@ -106,7 +106,7 @@ def kick_error(snaps):
 
 
 def test_control_without_the_step_fails_the_bar(run_off):
-    """negative control: built with STARS_APPROACH_TIMESTEP_OFF the encounter is under-resolved and the kick bar fails"""
+    """negative control: built without STARS_APPROACH_TIMESTEP the encounter is under-resolved and the kick bar fails"""
     err = kick_error(run_off)
     print(f"step off: perpendicular kick rel. error {err:.3e}")
     assert abs(err) > 1e-2
@@ -158,13 +158,13 @@ def effective_macros(lines):
         return r.returncode, r.stdout + r.stderr
 
 
-@pytest.mark.parametrize("flags", [("SINGLE_STAR_DIRECT_GRAVITY",), ("STARS_APPROACH_TIMESTEP", "SINGLE_STAR_DIRECT_GRAVITY")], ids=["default", "explicit"])
+@pytest.mark.parametrize("flags", [("SINGLE_STAR_DIRECT_GRAVITY",), ("STARS_APPROACH_TIMESTEP", "SINGLE_STAR_DIRECT_GRAVITY")], ids=["without", "explicit"])
 def test_direct_star_gravity(flags):
-    """SINGLE_STAR_DIRECT_GRAVITY sums Type 5 directly against the tree's sink node moments: with STELLA_DEFAULTS it does not switch
-    the approach step on (no STARS_APPROACH_TIMESTEP, node distances not on Type 4; SINK_CALC_DISTANCES stays, the direct sum's
-    own node mask needs it); asked for explicitly with it, the build stops"""
+    """SINGLE_STAR_DIRECT_GRAVITY sums Type 5 directly against the tree's sink node moments: with STELLA_DEFAULTS and without the
+    flag the approach step is off (no STARS_APPROACH_TIMESTEP, node distances not on Type 4; SINK_CALC_DISTANCES stays, the direct
+    sum's own node mask needs it); with STARS_APPROACH_TIMESTEP the build stops"""
     rc, out = effective_macros((HERE / "Config.sh").read_text().splitlines() + list(flags))
-    msg = "STARS_APPROACH_TIMESTEP uses the tree's sink node moments for Type 4: not combinable with STARS_APPROACH_TIMESTEP_OFF, sinks, SINGLE_STAR_DIRECT_GRAVITY"
+    msg = "STARS_APPROACH_TIMESTEP uses the tree's sink node moments for Type 4: not combinable with sinks, SINGLE_STAR_DIRECT_GRAVITY"
     if flags[0] == "STARS_APPROACH_TIMESTEP":
         assert rc != 0 and msg in out
     else:

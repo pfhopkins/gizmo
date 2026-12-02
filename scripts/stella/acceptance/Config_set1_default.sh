@@ -12,6 +12,7 @@ MHD_B_SET_IN_PARAMS                     # initial uniform B from the params (Bin
 ADAPTIVE_GRAVSOFT_FORALL=1              # adaptive softening for gas only; stars at fixed SofteningStars
 EVALPOTENTIAL                           # gravitational potential (energy books, outputs)
 TIDAL_TIMESTEP_CRITERION                # [SD] tidal-tensor timestep limit
+STARS_APPROACH_TIMESTEP                 # stars' two-body step to the nearest star (STARFORGE rule, from the gravity walk)
 DO_DENSITY_AROUND_NONGAS_PARTICLES      # [SD] kernel lengths and densities around stars (feedback kernels)
 ## star formation
 GALSF                                   # [SD] star formation
@@ -66,4 +67,4 @@ GALSF_SINGLE_STARS_EVENT_LOGS           # per-event logs of the single stars
 #   GALSF_GENERATIONS HYDRO_FIX_MESH_MOTION MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION METALS_EXACT_PAIRWISE_EXCHANGE
 #   METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING RT_GENERIC_USER_FREQ RT_LYMAN_WERNER RT_NUV RT_OPTICAL_NIR RT_PHOTOELECTRIC
 #   RT_SEPARATELY_TRACK_LUMPOS RT_SOURCES RT_SPEEDOFLIGHT_REDUCTION SINK_CALC_DISTANCES SLOPE_LIMITER_TOLERANCE
-#   STARS_APPROACH_TIMESTEP STOP_WHEN_BELOW_MINTIMESTEP WAKEUP_TARGET_BIN_PARAMETER
+#   STOP_WHEN_BELOW_MINTIMESTEP WAKEUP_TARGET_BIN_PARAMETER
