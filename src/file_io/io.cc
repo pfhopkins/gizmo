@@ -111,7 +111,7 @@ void savepositions(int num)
 #ifdef OUTPUT_MASS_METAL_ENERGY_LEDGER
     ledger_output(); /* the ledger's only reduction */
 #endif
-#ifdef SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
     single_star_ia_conversion_output();
 #endif
 #ifdef GALSF_SINGLE_STARS_EVENT_LOGS
@@ -6376,11 +6376,11 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
         for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {zkey[STARFORGE_FEEDBACK_TRACER_OFFSET+k]=-3;}
 #endif
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-        for(k=0;k<4;k++) {zkey[SINGLE_STAR_METAL_ORIGIN_OFFSET+k]=-4-k;} /* single-star metals by source: -4 SN, -5 AGB, -6 winds, -7 Type Ia */
+        for(k=0;k<4;k++) {zkey[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET+k]=-4-k;} /* single-star metals by source: -4 SN, -5 AGB, -6 winds, -7 Type Ia */
 #endif
 #ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
-        for(k=4;k<8;k++) {zkey[SINGLE_STAR_METAL_ORIGIN_OFFSET+k]=-4-k;} /* fresh yields by the channel that made them: -8 SN, -9 AGB, -10 winds, -11 Type Ia */
-        for(k=8;k<SINGLE_STAR_METAL_ORIGIN_NSLOTS;k++) {zkey[SINGLE_STAR_METAL_ORIGIN_OFFSET+k]=-4-k;} /* mass fraction that has been inside a star at least 1, 2, ... times: -12, -13, ... */
+        for(k=4;k<8;k++) {zkey[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET+k]=-4-k;} /* fresh yields by the channel that made them: -8 SN, -9 AGB, -10 winds, -11 Type Ia */
+        for(k=8;k<GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS;k++) {zkey[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET+k]=-4-k;} /* mass fraction that has been inside a star at least 1, 2, ... times: -12, -13, ... */
 #endif
         H5Awrite(hdf5_attribute, H5T_NATIVE_INT, zkey); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);}
 

@@ -2290,9 +2290,9 @@
 #error "GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS needs GALSF_SINGLE_STARS_EVOLUTION_TABLES, GALSF_SINGLE_STARS_FROM_IMF, GALSF_FB_MECHANICAL and METALS"
 #endif
 #ifdef GALSF_SINGLE_STARS_27_ELEMENT_YIELDS
-#define SINGLE_STAR_METAL_ORIGIN_FIRST_EXTRA_SLOT 16
+#define GALSF_SINGLE_STARS_METAL_ORIGIN_FIRST_EXTRA_SLOT 16
 #else
-#define SINGLE_STAR_METAL_ORIGIN_FIRST_EXTRA_SLOT 0
+#define GALSF_SINGLE_STARS_METAL_ORIGIN_FIRST_EXTRA_SLOT 0
 #endif
 #ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS /* the labels go through the stars: slots 4-7 fresh yields by channel, 8.. mass fraction that has been inside a star 1, 2, ... times */
 #ifndef GALSF_SINGLE_STARS_RECYCLING_GENERATIONS
@@ -2301,8 +2301,8 @@
 #if (GALSF_SINGLE_STARS_RECYCLING_GENERATIONS) < 1
 #error "GALSF_SINGLE_STARS_RECYCLING_GENERATIONS must be at least 1"
 #endif
-#define SINGLE_STAR_METAL_ORIGIN_NSLOTS (8 + (GALSF_SINGLE_STARS_RECYCLING_GENERATIONS)) /* 0-3 metals by the channel that ejected them last, 4-7 fresh yields by the channel that made them, 8.. recycled mass fractions */
-#define SINGLE_STAR_METAL_ORIGIN_METAL_LABELS 8 /* slots 0-7 are metal mass fractions (they move with the total-Z exchange); 8.. are mass fractions */
+#define GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS (8 + (GALSF_SINGLE_STARS_RECYCLING_GENERATIONS)) /* 0-3 metals by the channel that ejected them last, 4-7 fresh yields by the channel that made them, 8.. recycled mass fractions */
+#define GALSF_SINGLE_STARS_METAL_ORIGIN_METAL_LABELS 8 /* slots 0-7 are metal mass fractions (they move with the total-Z exchange); 8.. are mass fractions */
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
 #error "GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS: MFM only, as on stella_dev, where the MFV metal advection the labels would follow is not exact"
 #endif
@@ -2310,13 +2310,13 @@
 #error "GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS with TURB_DIFF_METALS needs METALS_EXACT_PAIRWISE_EXCHANGE: the labels diffuse only in that exchange"
 #endif
 #else
-#define SINGLE_STAR_METAL_ORIGIN_NSLOTS 4 /* metals by the channel that ejected them last: SN, AGB, winds, Type Ia */
-#define SINGLE_STAR_METAL_ORIGIN_METAL_LABELS 4
+#define GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS 4 /* metals by the channel that ejected them last: SN, AGB, winds, Type Ia */
+#define GALSF_SINGLE_STARS_METAL_ORIGIN_METAL_LABELS 4
 #endif
 #ifndef METALS_EXTRA_PASSIVE_SPECIES
-#define METALS_EXTRA_PASSIVE_SPECIES (SINGLE_STAR_METAL_ORIGIN_FIRST_EXTRA_SLOT+SINGLE_STAR_METAL_ORIGIN_NSLOTS)
-#elif (METALS_EXTRA_PASSIVE_SPECIES < SINGLE_STAR_METAL_ORIGIN_FIRST_EXTRA_SLOT+SINGLE_STAR_METAL_ORIGIN_NSLOTS)
-#error "GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS needs SINGLE_STAR_METAL_ORIGIN_NSLOTS extra passive metal slots (16 more with GALSF_SINGLE_STARS_27_ELEMENT_YIELDS)"
+#define METALS_EXTRA_PASSIVE_SPECIES (GALSF_SINGLE_STARS_METAL_ORIGIN_FIRST_EXTRA_SLOT+GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS)
+#elif (METALS_EXTRA_PASSIVE_SPECIES < GALSF_SINGLE_STARS_METAL_ORIGIN_FIRST_EXTRA_SLOT+GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS)
+#error "GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS needs GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS extra passive metal slots (16 more with GALSF_SINGLE_STARS_27_ELEMENT_YIELDS)"
 #endif
 #elif defined(GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS)
 #error "GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS needs GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS"
@@ -2349,7 +2349,7 @@
 #define METALS_EXTRA_PASSIVE_SPECIES_OFFSET (NUM_METAL_SPECIES-METALS_EXTRA_PASSIVE_SPECIES) /* first appended slot */
 #define NUM_METAL_SPECIES_BASE (NUM_METAL_SPECIES-METALS_EXTRA_PASSIVE_SPECIES) /* species count without the appended slots, for the checks on the cooling-species layout */
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-#define SINGLE_STAR_METAL_ORIGIN_OFFSET (METALS_EXTRA_PASSIVE_SPECIES_OFFSET+SINGLE_STAR_METAL_ORIGIN_FIRST_EXTRA_SLOT) /* slots SN, AGB, winds, Type Ia */
+#define GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET (METALS_EXTRA_PASSIVE_SPECIES_OFFSET+GALSF_SINGLE_STARS_METAL_ORIGIN_FIRST_EXTRA_SLOT) /* slots SN, AGB, winds, Type Ia */
 #endif
 
 /* offset of ISM dustchem species within Metallicity array */
@@ -2722,7 +2722,7 @@
 #include "../gravity/ketju/ketju_precompiler_logic.h"
 #endif
 #if defined(GALSF_SINGLE_STARS_FROM_IMF) || defined(KETJU_REGULARIZATION) || defined(STARS_INTEGRATED_BY_RUMI)
-#define SINGLE_STAR_RECORDS /* compact star records and P[i].StarIdx */
+#define GALSF_SINGLE_STARS_RECORDS /* compact star records and P[i].StarIdx */
 #endif
 
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */

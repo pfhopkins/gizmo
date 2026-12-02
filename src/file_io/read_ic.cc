@@ -1892,7 +1892,7 @@ int read_file(char *fname, int readTask, int lastTask)
                                             hid_t filespace = H5Dget_space(hdf5_dataset); int ndims = H5Sget_simple_extent_ndims(filespace); hsize_t filedims[2] = {0, 1};
                                             if(ndims == 1 || ndims == 2) {H5Sget_simple_extent_dims(filespace, filedims, NULL);}
                                             H5Sclose(filespace);
-                                            if(ndims != 2 || filedims[1] != (hsize_t) NUM_METAL_SPECIES) {printf("snapshot Metallicity of type %d has %d columns, this build %d with %d origin-label slots: the labels cannot be read\n", type, (int) filedims[1], (int) NUM_METAL_SPECIES, (int) SINGLE_STAR_METAL_ORIGIN_NSLOTS); endrun(1233); H5Dclose(hdf5_dataset); hdf5_dataset = -1;}
+                                            if(ndims != 2 || filedims[1] != (hsize_t) NUM_METAL_SPECIES) {printf("snapshot Metallicity of type %d has %d columns, this build %d with %d origin-label slots: the labels cannot be read\n", type, (int) filedims[1], (int) NUM_METAL_SPECIES, (int) GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS); endrun(1233); H5Dclose(hdf5_dataset); hdf5_dataset = -1;}
                                         }
 #endif
 

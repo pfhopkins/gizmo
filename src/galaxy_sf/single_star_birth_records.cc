@@ -21,7 +21,7 @@
 #ifdef GALSF_SINGLE_STARS_BIRTH_RECORDS
 
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-#define BR_NORIGIN SINGLE_STAR_METAL_ORIGIN_NSLOTS
+#define BR_NORIGIN GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS
 #else
 #define BR_NORIGIN 4 /* written as zeros: the build has no origin labels */
 #endif
@@ -57,9 +57,9 @@ void single_star_birth_record_add(int i, int iparent, double M_drawn_solar, doub
     }
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {r.metals[k] = P[i].Metallicity[k];}
 #if defined(GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS)
-    for(int k = 0; k < BR_NORIGIN; k++) {r.origin[k] = P[i].Metallicity[SINGLE_STAR_METAL_ORIGIN_OFFSET + k];}
+    for(int k = 0; k < BR_NORIGIN; k++) {r.origin[k] = P[i].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + k];}
 #elif defined(GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS)
-    if(iparent >= 0 && P[iparent].Type == 0) {for(int k = 0; k < BR_NORIGIN; k++) {r.origin[k] = P[iparent].Metallicity[SINGLE_STAR_METAL_ORIGIN_OFFSET + k];}}
+    if(iparent >= 0 && P[iparent].Type == 0) {for(int k = 0; k < BR_NORIGIN; k++) {r.origin[k] = P[iparent].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + k];}}
 #endif
     r.host[0] = r.host[1] = r.host[2] = -1;
     BirthRecords.push_back(r);

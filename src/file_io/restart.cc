@@ -56,7 +56,7 @@ static struct restart_layout_header restart_layout_header_of_this_run(void)
 #ifdef TURB_DRIVING
     hdr.item_size[RESTART_ITEM_TURB_MODES] = (unsigned long long) StNModes; /* set by init_turb from the parameters, before any restart read; the mode arrays are allocated at it */
 #endif
-#ifdef SINGLE_STAR_RECORDS
+#ifdef GALSF_SINGLE_STARS_RECORDS
 #define SSR_BYTES(type, name, comment) + sizeof(type)
     hdr.item_size[RESTART_ITEM_SINGLE_STAR] = 0 SINGLE_STAR_RECORD_FIELDS(SSR_BYTES) + sizeof(uint8_t); /* bytes per record slot */
 #undef SSR_BYTES
@@ -548,7 +548,7 @@ void restart(int modus)
 #endif
 	    }
 
-#ifdef SINGLE_STAR_RECORDS
+#ifdef GALSF_SINGLE_STARS_RECORDS
 	  { /* single-star records, slot by slot (P[].StarIdx above points into them) */
 	      int cap = SingleStars.capacity;
 	      in(&cap, modus);

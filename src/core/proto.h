@@ -536,7 +536,7 @@ enum {
   GIZMO_MEM_PARTICLE_SOA = 0,   /* P / CellP / WakeupDirty persistent particle storage (UVM) */
   GIZMO_MEM_TREE_NODES,         /* local + foreign tree-node arrays (UVM) */
   GIZMO_MEM_STL_TIMEBIN,        /* ActiveParticleList / Next- / PrevInTimeBin (host STL) */
-#if defined(SINGLE_STAR_RECORDS) || defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
+#if defined(GALSF_SINGLE_STARS_RECORDS) || defined(GALSF_SINGLE_STARS_EVOLUTION_TABLES)
   GIZMO_MEM_SINGLE_STARS,       /* single-star records, gas-collection sums, stellar-evolution tables (galaxy_sf/) */
 #endif
   GIZMO_MEM_NFAMILY
@@ -1224,7 +1224,7 @@ double single_star_eventrates(int i, double dt);
 double single_star_max_timestep(int p);
 void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_loop_iteration);
 double single_star_ejecta_mass_this_step(int i);
-#ifdef SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
 double single_star_ia_convert_mass(int i, int fb_loop_iteration);
 void single_star_ia_conversion_book(const double *dmz, int n_clamped);
 void single_star_ia_conversion_output(void);
@@ -1499,7 +1499,7 @@ GIZMO_GPU_FUNCTION double cr_get_source_shieldfac(int i, struct particle_data *p
 #else
 #define LEDGER_ROWS_FB(X)
 #endif
-#ifdef SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
 #define LEDGER_ROWS_IA_CONVERSION(X) X(LEDGER_MZ_IA_CONVERSION, "MZ_ia_conversion_Msun", UNIT_MASS_IN_SOLAR, 0)
 #else
 #define LEDGER_ROWS_IA_CONVERSION(X)

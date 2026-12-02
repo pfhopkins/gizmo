@@ -367,8 +367,8 @@ static void single_star_dust_yields(const struct single_star_event *ev, double *
    generation */
 static void single_star_origin_ejecta_slots(int i, int ch, double *yields)
 {
-    const MyFloat *star = &P[i].Metallicity[SINGLE_STAR_METAL_ORIGIN_OFFSET];
-    double *e = &yields[SINGLE_STAR_METAL_ORIGIN_OFFSET];
+    const MyFloat *star = &P[i].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET];
+    double *e = &yields[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET];
     const double z_birth = P[i].Metallicity[0], z_ej = yields[0]; /* a star's metallicity is its birth gas's */
     const double ret = DMIN(z_ej, z_birth), fresh = DMAX(z_ej - ret, 0), s = (z_birth > 0) ? ret / z_birth : 0;
     for(int c = 0; c < 4; c++) {e[4 + c] = s * star[4 + c] + ((c == ch) ? fresh : 0);}
@@ -418,7 +418,7 @@ void single_star_particle2in(struct addFB_evaluate_data_in_ *in, int i, int fb_l
     for(int k = 0; k < STELLAR_EXTRA_NELEM; k++) {in->yields[METALS_EXTRA_PASSIVE_SPECIES_OFFSET + k] = ev.y[stellar_extra_slot_elem[k]] / ev.Mej;}
 #endif
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-    in->yields[SINGLE_STAR_METAL_ORIGIN_OFFSET + kind - SSE_SN] = in->yields[0]; /* the event's metals in its source slot: SN, AGB, winds, Type Ia */
+    in->yields[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + kind - SSE_SN] = in->yields[0]; /* the event's metals in its source slot: SN, AGB, winds, Type Ia */
 #endif
 #ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
     single_star_origin_ejecta_slots(i, kind - SSE_SN, in->yields);
@@ -438,7 +438,7 @@ double single_star_ejecta_mass_this_step(int i)
     return DMAX(ev.Mej, 0) / UNIT_MASS_IN_SOLAR;
 }
 
-#ifdef SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
 /* Type Ia (stella_dev 579e0bf93, STL-180): the event is the table's M_Ch of Ia matter, the white dwarf's M_WD plus M_Ch - M_WD of
    receiver gas turned into Ia composition in place, spread with the ejecta's own weights; returns M_Ch - M_WD [code mass] */
 double single_star_ia_convert_mass(int i, int fb_loop_iteration)

@@ -17,7 +17,7 @@ extern ALIGN(32) struct particle_data
 #else
     MyIDType ID_generation;
 #endif
-#ifdef SINGLE_STAR_RECORDS
+#ifdef GALSF_SINGLE_STARS_RECORDS
     int StarIdx;                    /*!< single-star record slot + 1, 0 = none (galaxy_sf/single_star_record.h); in the padding after ID_generation */
 #endif
 #ifdef GALSF_SINGLE_STARS_FROM_IMF
@@ -158,9 +158,9 @@ extern ALIGN(32) struct particle_data
 #endif
 #ifdef GALSF_FB_MECHANICAL
 #ifdef GALSF_SINGLE_STARS_TYPE_IA_CHANDRASEKHAR_MATTER
-#define SINGLE_STARS_IA_COMPANION_SHARE /* a Type Ia is the table's M_Ch of Ia matter: M_WD plus M_Ch - M_WD of the kernel gas converted in place */
+#define GALSF_SINGLE_STARS_IA_COMPANION_SHARE /* a Type Ia is the table's M_Ch of Ia matter: M_WD plus M_Ch - M_WD of the kernel gas converted in place */
 #endif
-#if defined(GALSF_SINGLE_STARS_SN_EJECTA_CELL) || defined(SINGLE_STARS_IA_COMPANION_SHARE)
+#if defined(GALSF_SINGLE_STARS_SN_EJECTA_CELL) || defined(GALSF_SINGLE_STARS_IA_COMPANION_SHARE)
 #define AREA_WEIGHTED_SUM_HAS_KERNEL_GAS /* the ejecta cell test and the Type Ia companion share need the gas mass in the star's kernel */
 #endif
 #ifdef GALSF_FB_MECHANICAL_HEALPIX_WEIGHTS

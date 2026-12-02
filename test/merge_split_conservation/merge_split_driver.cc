@@ -81,7 +81,7 @@ static void make_gas(int i, double x, double y, double z, double mass, double X_
     P[i].Metallicity[1] = Y_He; /* helium is tracked: the hydrogen mass fraction is 1 - Z - Y */
 #endif
 #ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS /* every origin-label slot, different in every cell: metal labels, fresh yields, recycled fractions falling with generation */
-    for(int k = 0; k < SINGLE_STAR_METAL_ORIGIN_NSLOTS; k++) {P[i].Metallicity[SINGLE_STAR_METAL_ORIGIN_OFFSET + k] = (k < 8) ? 0.05 * (k % 4 + 1) * Z_met * (1. + 0.7 * seed) * (k < 4 ? 1. : 0.3) : 0.6 * (1. + 0.4 * seed) / (k - 6);}
+    for(int k = 0; k < GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS; k++) {P[i].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + k] = (k < 8) ? 0.05 * (k % 4 + 1) * Z_met * (1. + 0.7 * seed) * (k < 4 ? 1. : 0.3) : 0.6 * (1. + 0.4 * seed) / (k - 6);}
 #endif
 #endif
     (void) X_H; (void) Y_He; (void) Z_met;
@@ -369,7 +369,7 @@ int main(int argc, char **argv)
 #endif
     test_nongas_never_touches_CellP();
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
-    fprintf(out, "ORIGIN_LABEL_SLOTS first=%d n=%d\n", (int)SINGLE_STAR_METAL_ORIGIN_OFFSET, (int)SINGLE_STAR_METAL_ORIGIN_NSLOTS); /* the metal_mass checks of these slots are the labels' */
+    fprintf(out, "ORIGIN_LABEL_SLOTS first=%d n=%d\n", (int)GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET, (int)GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS); /* the metal_mass checks of these slots are the labels' */
 #endif
     fprintf(out, "DONE checks=%d failed=%d\n", n_check, n_fail);
     fflush(out);

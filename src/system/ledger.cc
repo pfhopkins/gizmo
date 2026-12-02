@@ -317,13 +317,13 @@ void ledger_step_checkpoint(const char *tag)
         }
 #ifdef GALSF_SINGLE_STARS_METAL_ORIGIN_TRACERS
         if(P[i].Type == 0) { /* the per-cell bounds of the labels */
-            const MyFloat *F = &P[i].Metallicity[SINGLE_STAR_METAL_ORIGIN_OFFSET];
+            const MyFloat *F = &P[i].Metallicity[GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET];
             double fsum = 0, fresh = 0; int neg = 0, rbad = 0;
-            for(int c = 0; c < SINGLE_STAR_METAL_ORIGIN_NSLOTS; c++) {if(c < 4) {fsum += F[c];} else if(c < 8) {fresh += F[c];} if(F[c] < 0) {neg = 1;}}
+            for(int c = 0; c < GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS; c++) {if(c < 4) {fsum += F[c];} else if(c < 8) {fresh += F[c];} if(F[c] < 0) {neg = 1;}}
             if(fsum > P[i].Metallicity[0] + 1.0e-12) {loc[n_oc0 + OC_ABOVE] += 1; loc[n_oc0 + OC_EXCESS] += (long double) P[i].Mass * (fsum - P[i].Metallicity[0]);} /* more labelled metal than metal */
             loc[n_oc0 + OC_NEG] += neg;
             if(fresh > P[i].Metallicity[0] + 1.0e-12) {loc[n_oc0 + OC_FRESH] += 1;} /* more fresh yields than metal */
-            for(int c = 8; c < SINGLE_STAR_METAL_ORIGIN_NSLOTS; c++) {if(F[c] > ((c == 8) ? 1.0 : (double) F[c-1]) + 1.0e-12 || F[c] < -1.0e-12) {rbad = 1;}}
+            for(int c = 8; c < GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS; c++) {if(F[c] > ((c == 8) ? 1.0 : (double) F[c-1]) + 1.0e-12 || F[c] < -1.0e-12) {rbad = 1;}}
             loc[n_oc0 + OC_RBAD] += rbad;
         }
 #endif
@@ -406,12 +406,12 @@ void ledger_step_checkpoint(const char *tag)
          into the gas + taken out of it, constant to round-off. Here the stars carry the labels of their birth gas, so taken out =
          what the stars hold + what they returned (booked as taken from stars) + what left through an outflow face; L is then the
          slot's closure of mass_balance_elements.txt */
-        const int NL = SINGLE_STAR_METAL_ORIGIN_NSLOTS, o0 = SINGLE_STAR_METAL_ORIGIN_OFFSET;
+        const int NL = GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS, o0 = GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET;
         const long double *el = &glob[N_SCALAR];
-        static long double last_OL[SINGLE_STAR_METAL_ORIGIN_NSLOTS]; static int have_OL = 0; static double last_cnt[OC_N] = {0};
+        static long double last_OL[GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS]; static int have_OL = 0; static double last_cnt[OC_N] = {0};
         static const char *ch_name[12] = {"SN", "AGB", "Wind", "Ia", "fSN", "fAGB", "fWnd", "fIa", "rec1", "rec2", "rec3", "rec+"};
-        long double gas[SINGLE_STAR_METAL_ORIGIN_NSLOTS], OL[SINGLE_STAR_METAL_ORIGIN_NSLOTS];
-        double rel[SINGLE_STAR_METAL_ORIGIN_NSLOTS], cnt[OC_N], worst_rel = 0; int worst = -1;
+        long double gas[GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS], OL[GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS];
+        double rel[GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS], cnt[OC_N], worst_rel = 0; int worst = -1;
         for(int c = 0; c < NL; c++) {
             const int k = o0 + c;
             long double booked_in = el[EL_TO_GAS * NUM_METAL_SPECIES + k], from_stars = booked_in - el[EL_NET * NUM_METAL_SPECIES + k];

@@ -19,7 +19,7 @@
 #error "GALSF_SINGLE_STARS_FROM_IMF: another stellar-mass model is switched on (GALSF_SFR_IMF_SAMPLING, GALSF_SFR_IMF_VARIATION, SINGLE_STAR_SINK_DYNAMICS or GALSF_MERGER_STARCLUSTER_PARTICLES)"
 #endif
 #endif
-#ifdef SINGLE_STAR_RECORDS
+#ifdef GALSF_SINGLE_STARS_RECORDS
 
 struct single_star_records SingleStars;
 static int *single_star_free_slots = NULL, single_star_n_free = 0; /* stack of unused slots */
@@ -38,7 +38,7 @@ static size_t ssr_slot_bytes(void)
 static void *ssr_grow(void *p, size_t elem, int n_old, int n_new)
 {
     void *q = gizmo_gpu_alloc_shared((size_t)n_new * elem, "single_star_records");
-    if(!q) {printf("SINGLE_STAR_RECORDS: rank %d cannot grow the star records to %d slots\n", ThisTask, n_new); fflush(stdout); endrun(7821);}
+    if(!q) {printf("GALSF_SINGLE_STARS_RECORDS: rank %d cannot grow the star records to %d slots\n", ThisTask, n_new); fflush(stdout); endrun(7821);}
     if(p && n_old > 0) {memcpy(q, p, (size_t)n_old * elem);}
     memset((char *)q + (size_t)n_old * elem, 0, (size_t)(n_new - n_old) * elem);
     gizmo_gpu_free_shared(p);

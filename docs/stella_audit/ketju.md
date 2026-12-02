@@ -175,7 +175,7 @@ Growth to an IMBH can only come from these: sink accretion and repeated mergers.
 
 **Evidence before.** Narrow test. `1 failed in 42.88s` (assert not <re.Match object; span=(6544, 6581), match="Tag 'KetjuRegionRadius' was specified">) (older base; to be re-measured on `<TIP>`)
 
-**Change.** `ketju_params.cc`, `ketju_particle_fields.h`, `ketju_global_fields.h`, `ketju_member_state.h`; guards `SINGLE_STAR_RECORDS` (= IMF stars or KETJU) in domain, restart, merge_split, ledger; parameters KetjuRegionRadius, KetjuMinStarMass, KetjuIntegrationTolerance, KetjuUseStarStarSoftening, KetjuMaxStepCount. Restart layout is the v3 table with `RESTARTFILE_LAYOUT_VERSION` 4; the record bytes are to be re-counted on `<TIP>`.
+**Change.** `ketju_params.cc`, `ketju_particle_fields.h`, `ketju_global_fields.h`, `ketju_member_state.h`; guards `GALSF_SINGLE_STARS_RECORDS` (= IMF stars or KETJU) in domain, restart, merge_split, ledger; parameters KetjuRegionRadius, KetjuMinStarMass, KetjuIntegrationTolerance, KetjuUseStarStarSoftening, KetjuMaxStepCount. Restart layout is the v3 table with `RESTARTFILE_LAYOUT_VERSION` 4; the record bytes are to be re-counted on `<TIP>`.
 
 **Cost.** 16 B per particle under the flag (short, 8-byte chain ID, float opening radius; reference implementation about 200 B), 4 B StarIdx, 160 B per star that is in a chain, only while it is in one. Byte counts predate the v3 layout table; to be re-checked on `<TIP>`.
 

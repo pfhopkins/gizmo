@@ -132,7 +132,7 @@ struct MechFBLocalIn
 #ifdef METALS
     MyDouble yields[NUM_METAL_SPECIES];
 #endif
-#ifdef SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
     MyDouble IaConvertMass; /* Type Ia: M_Ch - M_WD of receiver gas that becomes Ia matter in place, spread like the ejecta (0: not an Ia) */
 #endif
 };
@@ -509,7 +509,7 @@ static void mechanical_fb_pair_kernel(
     for(int k = 0; k < NUM_METAL_SPECIES; k++) Metallicity_j[k] = P[j].Metallicity[k];
     for(int k = 0; k < NUM_METAL_SPECIES; k++) Metallicity_j_0[k] = Metallicity_j[k];
 #endif
-#ifdef SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
     double Z_ia_conv_pair[NUM_METAL_SPECIES]; for(int k = 0; k < NUM_METAL_SPECIES; k++) Z_ia_conv_pair[k] = 0; /* this pair's Ia conversion, per slot */
     int ia_clamped = 0; double M_ia_conv_pair = 0;
 #endif
@@ -641,7 +641,7 @@ static void mechanical_fb_pair_kernel(
 #ifdef GALSF_FB_FIRE_STELLAREVOLUTION
         if(loop_iteration >= 2) couple_anything_but_scalar_mass_and_metals = 0;
 #endif
-#ifdef SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
         if(local.IaConvertMass > 0 && pnorm > 0) { /* Type Ia: this cell's share of M_Ch - M_WD, with the ejecta's weight, becomes Ia matter in place (no mass moves) */
             double c_ia = pnorm * (double)local.IaConvertMass;
             if(c_ia > Mass_j_0) {c_ia = Mass_j_0; ia_clamped = 1;} /* booked through Z_ia_conv, counted */
@@ -649,7 +649,7 @@ static void mechanical_fb_pair_kernel(
             for(int k = 0; k < NUM_METAL_SPECIES; k++) {
                 if(k >= k_age_begin && k < k_age_end) {continue;}
 #ifdef GALSF_SINGLE_STARS_ORIGIN_LABELS_THROUGH_STARS
-                if(k >= SINGLE_STAR_METAL_ORIGIN_OFFSET + 8 && k < SINGLE_STAR_METAL_ORIGIN_OFFSET + SINGLE_STAR_METAL_ORIGIN_NSLOTS) {continue;} /* converted gas keeps its recycled fractions: its metals become Ia yields, its mass was not inside the star */
+                if(k >= GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + 8 && k < GALSF_SINGLE_STARS_METAL_ORIGIN_OFFSET + GALSF_SINGLE_STARS_METAL_ORIGIN_NSLOTS) {continue;} /* converted gas keeps its recycled fractions: its metals become Ia yields, its mass was not inside the star */
 #endif
                 double dmz = c_ia * ((double)local.yields[k] - Metallicity_j_0[k]);
                 Metallicity_j[k] += dmz / Mass_j; Z_ia_conv_pair[k] = dmz;
@@ -745,7 +745,7 @@ static void mechanical_fb_pair_kernel(
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {
         Kokkos::atomic_add(&gd->Z_injected[k], Mass_j * Metallicity_j[k] - Mass_j_0 * Metallicity_j_0[k]);
     }
-#ifdef SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {if(Z_ia_conv_pair[k] != 0) {Kokkos::atomic_add(&gd->Z_ia_conv[k], Z_ia_conv_pair[k]);}}
     if(ia_clamped) {Kokkos::atomic_add(&gd->N_ia_clamped, 1);}
     if(M_ia_conv_pair > 0) {Kokkos::atomic_add(&gd->M_ia_conv, M_ia_conv_pair);}

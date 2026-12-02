@@ -175,7 +175,7 @@ void verify_and_assign_local_mechfb_integrals(void)
             for(k=0;k<NUM_METAL_SPECIES;k++) {ledger_add_slot(LEDGER_SLOT_TO_GAS, k, LocalGasMechFBInfoTemp[j].Z_injected[k]);}
 #endif
 #endif
-#ifdef SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
             single_star_ia_conversion_book(LocalGasMechFBInfoTemp[j].Z_ia_conv, LocalGasMechFBInfoTemp[j].N_ia_clamped);
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -209,7 +209,7 @@ void verify_and_assign_local_mechfb_integrals(void)
             }
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-#ifdef SINGLE_STARS_IA_COMPANION_SHARE
+#ifdef GALSF_SINGLE_STARS_IA_COMPANION_SHARE
             if(LocalGasMechFBInfoTemp[j].M_ia_conv > 0) { /* converted gas keeps no dust */
 #ifdef TEST_SINGLE_STARS_PRINT_IA_DUST_REMOVAL
                 double d_before = CellP[j].ISMDustChem_Dust_Metal[0], s_before = 0; for(int q = 0; q < NUM_ISMDUSTCHEM_SPECIES; q++) {s_before += CellP[j].ISMDustChem_Dust_Species[q];}

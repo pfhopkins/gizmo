@@ -7,7 +7,7 @@
 #define SINGLE_STAR_RECORD_H
 #include <stdint.h>
 #include <vector>
-#ifdef SINGLE_STAR_RECORDS
+#ifdef GALSF_SINGLE_STARS_RECORDS
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_member_state.h"
 #ifdef KETJU_PN_REMNANT_TAG
