@@ -7,8 +7,9 @@
    and sends every group whole to one task (largest first, to the task with the least work so far); every task
    processes its groups with the kernels (hbt_group_core.h, hbt_unbind_core.h, hbt_tree_potential.h); task 0 collects
    the subhaloes and the member order and writes the file. A group above SUBFIND_HBT_LARGE_GROUP_FACTOR x particles /
-   tasks is large: after the others, the task holding it processes it with all other tasks (hbt_collective_mpi.h: candidates
-   spread over the tasks, the large sets unbound by all tasks with only positions, masses and kernel radii replicated;
+   tasks is large: after the others, the task holding it processes it with the tasks whose node memory holds the replicated
+   set (hbt_coll_takes_part; hbt_collective_mpi.h: candidates spread over them, the large sets unbound by them together with only
+   positions, masses and kernel radii replicated;
    bitwise the one-task result; SUBFIND_HBT_ONE_TASK_PER_GROUP: every group on one task). Task 0 holds all group members
    once (about 0.3 kB per member).
    History lives in the last catalogue on disk: the nearest earlier catalogue with subhaloes is the previous one;
@@ -20,6 +21,7 @@
 #include <limits.h>
 #include <math.h>
 #include <vector>
+#include <string>
 #include "../../declarations/allvars.h"
 #include "../../core/proto.h"
 
@@ -39,6 +41,50 @@
 #ifdef SUBCLOUD
 #include "../subcloud/subcloud_gizmo.h"
 #endif
+
+#ifndef SUBFIND_HBT_COLLECTIVE_BYTES_PER_MEMBER
+#define SUBFIND_HBT_COLLECTIVE_BYTES_PER_MEMBER 200.
+#endif
+#ifndef SUBFIND_HBT_COLLECTIVE_MEM_FRACTION
+#define SUBFIND_HBT_COLLECTIVE_MEM_FRACTION 0.6
+#endif
+
+/* free memory of this node in bytes: MemAvailable, capped by the room under every cgroup v2 memory.max above this task
+   (reclaimable inactive file pages counted as free); -1 if unknown */
+static double hbt_node_free_bytes(void)
+{
+    double fr = -1; char line[4096]; std::string cg; FILE *fs = fopen("/proc/meminfo", "r");
+    if(fs) {while(fgets(line, sizeof(line), fs)) {if(!strncmp(line, "MemAvailable:", 13)) {fr = 1024. * atof(line + 13);}} fclose(fs);}
+    if((fs = fopen("/proc/self/cgroup", "r"))) {while(fgets(line, sizeof(line), fs)) {if(!strncmp(line, "0::", 3)) {cg = line + 3;}} fclose(fs);}
+    while(!cg.empty() && (cg.back() == '\n' || cg.back() == '/')) {cg.pop_back();}
+    for(std::string p = cg;; p = p.substr(0, p.rfind('/')))
+    {
+        const std::string d = "/sys/fs/cgroup" + p; double mx = -1, cur = -1, inact = 0;
+        if((fs = fopen((d + "/memory.max").c_str(), "r"))) {if(fgets(line, sizeof(line), fs) && strncmp(line, "max", 3)) {mx = atof(line);} fclose(fs);}
+        if(mx > 0 && (fs = fopen((d + "/memory.current").c_str(), "r"))) {if(fgets(line, sizeof(line), fs)) {cur = atof(line);} fclose(fs);}
+        if(mx > 0 && (fs = fopen((d + "/memory.stat").c_str(), "r"))) {while(fgets(line, sizeof(line), fs)) {if(!strncmp(line, "inactive_file ", 14)) {inact = atof(line + 14);}} fclose(fs);}
+        if(mx > 0 && cur >= 0) {const double r = mx - cur + inact; if(fr < 0 || r < fr) {fr = r;}}
+        if(p.empty()) {break;}
+    }
+    return fr;
+}
+
+/* does this task take part in the collective processing of a set of n members held by task own? Per node as many tasks as fit
+   SUBFIND_HBT_COLLECTIVE_MEM_FRACTION of the node's free memory at SUBFIND_HBT_COLLECTIVE_BYTES_PER_MEMBER per member (owner always,
+   then the lowest node ranks); the result does not depend on the number of tasks taking part (STL-549) */
+static bool hbt_coll_takes_part(long long n, int own, MPI_Comm node)
+{
+    int nr, nn; MPI_Comm_rank(node, &nr); MPI_Comm_size(node, &nn);
+    double fr = (nr == 0) ? hbt_node_free_bytes() : 0; MPI_Bcast(&fr, 1, MPI_DOUBLE, 0, node);
+    int ownr = (ThisTask == own) ? nr : -1, on; MPI_Allreduce(&ownr, &on, 1, MPI_INT, MPI_MAX, node);
+    double k = (fr < 0) ? nn : floor((SUBFIND_HBT_COLLECTIVE_MEM_FRACTION) * fr / ((SUBFIND_HBT_COLLECTIVE_BYTES_PER_MEMBER) * (double)n));
+#ifdef SUBFIND_HBT_COLLECTIVE_MAX_TASKS_PER_NODE
+    if(k > (SUBFIND_HBT_COLLECTIVE_MAX_TASKS_PER_NODE)) {k = (SUBFIND_HBT_COLLECTIVE_MAX_TASKS_PER_NODE);}
+#endif
+    if(ThisTask == own) {return true;}
+    const int i = nr - ((on >= 0 && on < nr) ? 1 : 0);   /* index among this node's tasks other than the owner */
+    return (double)i < k - (on >= 0 ? 1 : 0);
+}
 
 static int hbt_sf_member_cmp(const void *a, const void *b)
 {
@@ -408,7 +454,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         const double large = (SUBFIND_HBT_LARGE_GROUP_FACTOR) * (double)All.TotNumPart / NTask;
         hbt_coll_params cpar; cpar.up = up; cpar.gp = gp; cpar.tp = tp; cpar.coll_min = (long)large;
         /* one group: members [f, f + n) of this task's arrays; collective: with the other tasks serving */
-        auto process = [&](long f, long n, long long grnr, bool collective)
+        auto process = [&](long f, long n, long long grnr, bool collective, MPI_Comm ccomm)
         {
             if((long)idx.size() < n) {const long o = (long)idx.size(); idx.resize(n); for(long i = o; i < n; i++) {idx[i] = i;}}
             hbt_particles q; q.pos = lp.data() + 3 * f; q.vel = lv.data() + 3 * f; q.mass = lm.data() + f; q.h = lh.data() + f; q.utherm = lu.data() + f;
@@ -418,7 +464,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             if(n >= 100000) {printf("SUBFIND_HBT progress: task %d starts group %lld with %ld members%s\n", ThisTask, grnr, n, collective ? " (collective)" : ""); fflush(stdout);}
 #endif
             hbt_group_result r; hbt_group_runner runner;
-            if(collective) {hbt_coll_params cp = cpar; cp.up = upg; runner = hbt_coll_owner(MPI_COMM_WORLD, cp, phi, q);}
+            if(collective) {hbt_coll_params cp = cpar; cp.up = upg; runner = hbt_coll_owner(ccomm, cp, phi, q);}
             hbt_process_group(gp, upg, tp, q, idx.data(), n, lps.data() + f, lpz.data() + f, phi, n, r, collective ? &runner : nullptr);
             cnts[0] += r.ncand; cnts[1] += r.ncand_short; cnts[2] += r.ncand_lost; cnts[3] += r.nfail;
             for(long s = 0; s < r.nsub(); s++)
@@ -451,10 +497,11 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         {
             long e = f; while(e < mycnt && my[e].grnr == my[f].grnr) {e++;}
             if(is_large(my[f].grnr)) {mylarge.push_back(std::make_pair(f, e - f));}
-            else {process(f, e - f, my[f].grnr, false);}
+            else {process(f, e - f, my[f].grnr, false, MPI_COMM_NULL);}
             f = e;
         }
-        size_t k = 0;
+        size_t k = 0; MPI_Comm node = MPI_COMM_NULL;
+        if(!lgr.empty()) {MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, ThisTask, MPI_INFO_NULL, &node);}
         for(long long g : lgr)
         {
             /* owner: the task holding the group */
@@ -462,9 +509,22 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             if(k < mylarge.size() && my[mylarge[k].first].grnr == g) {info[0] = ThisTask; info[1] = mylarge[k].first; info[2] = mylarge[k].second;}
             long long inf[3]; MPI_Allreduce(info, inf, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
             const int own = (int)inf[0];
-            if(own == ThisTask) {k++; process((long)inf[1], (long)inf[2], g, true);}
-            else {hbt_coll_serve(MPI_COMM_WORLD, own, cpar, phi);}
+            /* the tasks whose node memory holds the replicated set (owner always): bitwise the same result for any number of them */
+            const bool part = hbt_coll_takes_part(inf[2], own, node);
+            MPI_Comm sub; MPI_Comm_split(MPI_COMM_WORLD, part ? 0 : MPI_UNDEFINED, ThisTask, &sub);
+            if(!part) {continue;}
+            int srank, ssize, sown, mine = -1; MPI_Comm_rank(sub, &srank); MPI_Comm_size(sub, &ssize);
+            if(own == ThisTask) {mine = srank;}
+            MPI_Allreduce(&mine, &sown, 1, MPI_INT, MPI_MAX, sub);
+            if(own == ThisTask)
+            {
+                printf("SUBFIND_HBT: large group %lld with %lld members on %d of %d tasks\n", g, inf[2], ssize, NTask); fflush(stdout);
+                k++; process((long)inf[1], (long)inf[2], g, ssize > 1, sub);
+            }
+            else {hbt_coll_serve(sub, sown, cpar, phi);}
+            MPI_Comm_free(&sub);
         }
+        if(node != MPI_COMM_NULL) {MPI_Comm_free(&node);}
     }
     const double t2 = my_second();
 #ifdef SUBFIND_HBT_PRINT_PROGRESS
