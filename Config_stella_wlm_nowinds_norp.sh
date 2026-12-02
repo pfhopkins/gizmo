@@ -1,0 +1,59 @@
+# Stella WLM-like dwarf galaxy (wlm_m10 ICs, stella_wlm.params): open boundaries, tree gravity.
+# Same active lines as Config_stella_default.sh.
+# Variant: no stellar winds and no radiation pressure (the zoom has none anyway); Type Ia stays on.
+# Complete: every switch of the model is an active line, in the order and groups of gku_stella_dev's
+# scripts/stella/Config_stella_*.sh; flag names are stella_dev's (no STELLA_DEFAULTS: its switches are written out).
+# (gku: X) names gku_stella_dev's line for the same physics; trailing comments use % (stella_dev tools strip only %).
+# Options precompiler_logic.h derives are not set here (the build prints them under the effective settings).
+## hydro and gravity
+HYDRO_MESHLESS_FINITE_MASS              % MFM hydro
+MAGNETIC                                % MHD
+MHD_B_SET_IN_PARAMS                     % initial uniform B from the params (BiniX/Y/Z)
+ADAPTIVE_GRAVSOFT_FORALL=1              % adaptive softening for gas only; stars at fixed SofteningStars
+EVALPOTENTIAL                           % gravitational potential (energy books, outputs)
+TIDAL_TIMESTEP_CRITERION                % tidal-tensor timestep limit
+DO_DENSITY_AROUND_NONGAS_PARTICLES      % kernel lengths and densities around stars (feedback kernels)
+## star formation
+GALSF_RESOLVEDISM                       % single stars with masses drawn from the IMF
+GALSF_RESOLVEDISM_STELLAR_TABLES        % stellar evolution from the stella-tables tables
+GALSF_RESOLVEDISM_SAMPLE_IMF            % a new star collects its drawn mass from the gas around it
+N_STELLAR_MASS=5                        % sampled-star slots per star particle (stella_dev only)
+GALSF_SFR_CRITERION=(64)                % Stella star-formation criterion, Jeans mass (defines GALSF_RESOLVEDISM_SF_CRITERION)
+GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN % a gas merge keeps the SF cooldown (gku: always with the criterion)
+## feedback
+GALSF_RESOLVEDISM_FB                    % single-star feedback, deposited before the hydro forces (gku: GALSF_FB_MECHANICAL, _MASS_KERNEL_WEIGHTS, _BEFORE_HYDRO_FORCES)
+GALSF_RESOLVEDISM_INSTANT_SN            % SNe before TimeInstantSN (0 in the params: inert; gku: not set)
+#GALSF_RESOLVEDISM_WINDS                % stellar winds during the stars' lives (off: no winds)
+#GALSF_RESOLVEDISM_WINDS_CONTINUOUS     % the wind a star owes goes out every star step
+#GALSF_RESOLVEDISM_WINDS_THERMAL        % inelastic residual of the wind deposit as heat (stella_dev only)
+GALSF_RESOLVEDISM_TYPE_IA               % Type Ia SNe of white-dwarf remnants, the table's M_Ch of Ia matter (gku: + _TYPE_IA_CHANDRASEKHAR_MATTER)
+GALSF_RESOLVEDISM_PHOTOION              % photoionisation, every ionising star every step, overlaps in star ID order (gku: GALSF_FB_PHOTOIONIZATION_PER_DIRECTION + GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP)
+#GALSF_RESOLVEDISM_RADPRESSURE          % radiation pressure of single stars in the table bands (off: no radiation pressure) (gku: GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS)
+#GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT % disjoint bands, no ionising momentum (gku: the default)
+WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP    % receiver wake after feedback deposits (STL-183/STL-559): woken cells start on their own timestep
+RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED % receiver wake after feedback deposits (STL-183/STL-559): a deposit raises the receiver's signal speed
+## radiation (TreeCol)
+RT_USE_TREECOL_FOR_NH=12                % TreeCol columns in 12 HEALPix pixels from the gravity walk (gku: GALSF_RESOLVEDISM_TREECOL_PIXELS=12)
+NEED_HEALPIX                            % HEALPix pixel functions (stella_dev only)
+GALSF_RESOLVEDISM_G0_VARIABLE           % stellar band fluxes per pixel from the tree, the FUV field (gku: GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES)
+## chemistry, cooling and metals
+COOLING                                 % radiative cooling
+COOLING_OPERATOR_SPLIT                  % cooling operator-split from the hydro
+SGCHEM                                  % SGChem non-equilibrium chemistry
+CHEMISTRYNETWORK=5                      % network 5: H, H2, CO
+SGCHEM_DGR_REMY_RUYER14                 % dust-to-gas ratio of Remy-Ruyer+14 below 0.26 Zsun
+WSS_CIE_COOL                            % WSS CIE metal-line cooling above 1e4 K
+CO_SHIELDING                            % CO self- and H2 cross-shielding (Visser+09)
+METALS                                  % metals
+GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY % an IC Metallicity sets the total Z of the solar element pattern
+TURB_DIFF_METALS                        % turbulent metal diffusion
+GALSF_RESOLVEDISM_METALS_INDIVIDUAL     % 27 elements: yields from the tables
+## outputs
+OUTPUT_TEMPERATURE
+OUTPUT_GRADIENT_VEL
+OUTPUT_TIMESTEP
+OUTPUT_COOLRATE
+OUTPUT_INDIVIDUAL_COOLRATES
+## domain decomposition (read on stella_dev only)
+NO_ISEND_IRECV_IN_DOMAIN
+MULTIPLEDOMAINS=16

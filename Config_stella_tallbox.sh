@@ -1,122 +1,64 @@
-# Stella tallbox configuration (Hu+21 stratified box): the Stella default (net 5 on the C++ chemistry backend,
-# no dust model, subgrid photoionization and FUV) plus a periodic x/y, outflow-z long box and the tallbox
-# external potential, GHOSDT defaults for G0 and CR rate. Gravity, shielding columns and (opt-in) dynamic G0 are periodic in x/y, open in z.
-BOX_PERIODIC
-BOX_LONG_Z=20
-BOX_OUTFLOW_Z
-GRAVITY_PERIODIC_XY               % x/y-periodic self-gravity by 2D Ewald (upstream ewald_xy.cc, exact sheet field at any height), open z; tree radiation/columns use the x/y nearest image
-GALSF_RESOLVEDISM_TALLBOX         % Hu+21 stellar-disk + vertical NFW potential (gravity/analytic_gravity.h)
-#!/bin/bash
-# Config.sh for resolved-ISM single-star galaxy formation (gizmo-cpp)
-# Mapped from gizmo2017 configuration
-
-## -- Hydro solver --
-HYDRO_MESHLESS_FINITE_MASS
-
-## -- Star formation & resolved ISM --
-GALSF_RESOLVEDISM
-GALSF_RESOLVEDISM_FB
-GALSF_RESOLVEDISM_PHOTOION       % subgrid photoionization (Stromgren)
-GALSF_RESOLVEDISM_SAMPLE_IMF
-N_STELLAR_MASS=5
-#GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF    % disabled — using pure Jeans criterion (Hu 2023)
-GALSF_RESOLVEDISM_INSTANT_SN
-GHOSDT_G0_CR                     % GHOSDT defaults: uniform G0 and CR rate scaled with the 30 Myr SFR (gizmo2017 tallbox)
-#GALSF_RESOLVEDISM_G0_VARIABLE   % opt in: Stella dynamic G0 overrides GHOSDT
-#GALSF_RESOLVEDISM_NUV_VARIABLE
-#GALSF_RESOLVEDISM_OPT_VARIABLE
-GALSF_RESOLVEDISM_STELLAR_TABLES
-GALSF_RESOLVEDISM_WINDS
-GALSF_RESOLVEDISM_WINDS_CONTINUOUS   % ADOPTED 2026-07-05: per-step Mdot dt injection, exact int(Mdot v)dt, one batched walk/step (six-way matrix verdict)
-GALSF_RESOLVEDISM_WINDS_THERMAL      % ADOPTED 2026-07-05: inelastic-residual heating; with CONTINUOUS -> energy-driven bubbles at 1 Msun res (p_r x3.7 vs momentum-only)
-#GALSF_RESOLVEDISM_FB_HEALPIX  % HEALPix FB weighting (candidate default; enable deliberately)
-#RESOLVEDISM_HOTSYNC_CLAMP     % hot-region timebin clamp (validated with spawn; production adoption undecided)
-GALSF_RESOLVEDISM_METALS_INDIVIDUAL
-GALSF_RESOLVEDISM_RADPRESSURE
-GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT   % radiation pressure and photon caps on disjoint bands: LW not counted again inside UV, NUV 3.4-6 eV (STL-401; no ionising momentum)
-GALSF_RESOLVEDISM_TYPE_IA
-#GALSF_RESOLVEDISM_DUST          % off: dust-to-gas ratio fixed from metallicity
-#SGCHEM_DGR_INDEPENDENT_OF_METALLICITY  % off: DGR = DGRnormalized x MW at every Z; with DGRnormalized 0.01 (relative to MW) reproduces gizmo2017
-SGCHEM_DGR_REMY_RUYER14          % DGR: Remy-Ruyer+14 broken power law below 0.26 Zsun (linear in Z above)
-GALSF_SFR_CRITERION=(64)       % Jeans mass only (Hu & Sternberg 2023): M_J < N_ngb * m_gas
-
-## -- Cooling & chemistry --
-COOLING
-COOLING_OPERATOR_SPLIT
-SGCHEM
-CHEMISTRYNETWORK=5
-CO_SHIELDING
-WSS_CIE_COOL
-#GALSF_SGCHEM_VARIABLE_XH_AND_ABHE     % per-particle X_H and abhe driven from ElementAbundance[H/He]
-#GALSF_SGCHEM_DEBUG_INPUT      % validate species-vs-pool invariants on DVODE entry, print full context on violation (debug runs)
-CR_SCALE_WITH_G0                 % GHOSDT defaults: CR rate scaled with FactorG0
-TURB_DIFF_METALS
-
-## -- Tree column densities --
-RT_USE_TREECOL_FOR_NH=12         % HEALPix NSIDE=1; gas, dust-weighted, H2, CO columns
-NEED_HEALPIX
-
-## -- Metals & MHD --
-METALS
-MAGNETIC
-MHD_B_SET_IN_PARAMS
-
-## -- M1 Radiation Transport (alternative to subgrid PHOTOION/G0_VARIABLE/RADPRESSURE) --
-## When enabling, comment out: GALSF_RESOLVEDISM_PHOTOION, GALSF_RESOLVEDISM_G0_VARIABLE, GALSF_RESOLVEDISM_RADPRESSURE
-#RT_M1                           % M1 moment method (triggers RT_EVOLVE_FLUX + RADTRANSFER)
-#RT_CHEM_PHOTOION=2              % 4 ionizing bins: H0, He0, He1, He2
-#RT_PHOTOION_MULTIFREQUENCY
-#RT_PHOTOELECTRIC                % 8-13.6 eV (dust PE heating)
-#RT_LYMAN_WERNER                 % 11.2-13.6 eV (H2 photodissociation)
-#RT_INFRARED                     % dust-reprocessed IR
-#RT_SPEEDOFLIGHT_REDUCTION=0.1   % reduced speed of light (10% of c; 0.003 too slow, 0.1 standard)
-#RT_RAD_PRESSURE_FORCES          % radiation pressure on gas
-
-## -- Cosmic ray fluid (alternative to CR_SCALE_WITH_G0) --
-## When enabling, comment out: CR_SCALE_WITH_G0
-#COSMIC_RAY_FLUID
-#CRFLUID_DIFFUSION_MODEL=0       % constant diffusivity (set CosmicRayDiffusionCoeff in params)
-#INPUT_READ_COSMICRAYENERGY      % keep CosmicRayEnergy from the IC on fresh starts (CR transport tests; default zeroes it)
-
-## -- Turbulent metal diffusion --
-#TURB_DIFF_METALS
-
-## -- SMBH (gravitational capture) --
-#SINK_PARTICLES
-#SINK_GRAVCAPTURE_GAS
-#SINK_CALC_DISTANCES
-
-## -- Stellar-mass BH promotion (dead stars -> accreting Type 5 sinks) --
-#GALSF_RESOLVEDISM_BH_PROMOTION    % auto-enables SINK_PARTICLES + SINK_GRAVCAPTURE_GAS
-
-## -- Box geometry & PM grid (for zoom-ins, molecular clouds) --
-#BOX_PERIODIC
-#PMGRID=256
-#SHIFT_BY_HALF_BOX
-#SHIFTBACK_ON_OUTPUT
-
-## -- Gravity & density --
-ADAPTIVE_GRAVSOFT_FORALL=1    % adaptive softening for gas only; stars use fixed SofteningStars
-TIDAL_TIMESTEP_CRITERION         % tidal tensor timestep (more accurate for few-body, Grudic+2021)
-#ADAPTIVE_TREEFORCE_UPDATE=0.0625 % disabled — stales the tree columns and radiation fields
-DO_DENSITY_AROUND_NONGAS_PARTICLES
-
-## -- KETJU regularized integrator for close encounters --
-#KETJU_REGULARIZATION              % MSTAR chain regularization; needs ADAPTIVE_GRAVSOFT_FORALL=1 (fixed star softening <= KetjuRegionRadius)
-#KETJU_MERGE_STARS                 % enable stellar collision mergers (Type 4+4) in KETJU
-#KETJU_MERGE_BH                    % enable BH mergers (Type 5+5, Type 5+4) in KETJU
-#KETJU_PN_REMNANT_TAG              % stamp StellarRemnantType at SN time + dispatch PN on Type 4 NS/BH remnants (needs GALSF_RESOLVEDISM_FB; no sink/BH_PROMOTION required)
-
-## -- Misc --
-NO_ISEND_IRECV_IN_DOMAIN
-MULTIPLEDOMAINS=16
-EVALPOTENTIAL
+# Stella tall box: uniform FUV field and CR rate scaled with the recent SFR (no tree FUV field), radiation
+# pressure, x/y-periodic gravity by 2D Ewald plus the Hu+21 potential (stella_tallbox.params).
+# Complete: every switch of the model is an active line, in the order and groups of gku_stella_dev's
+# scripts/stella/Config_stella_*.sh; flag names are stella_dev's (no STELLA_DEFAULTS: its switches are written out).
+# (gku: X) names gku_stella_dev's line for the same physics; trailing comments use % (stella_dev tools strip only %).
+# Options precompiler_logic.h derives are not set here (the build prints them under the effective settings).
+## hydro and gravity
+HYDRO_MESHLESS_FINITE_MASS              % MFM hydro
+MAGNETIC                                % MHD
+MHD_B_SET_IN_PARAMS                     % initial uniform B from the params (BiniX/Y/Z)
+ADAPTIVE_GRAVSOFT_FORALL=1              % adaptive softening for gas only; stars at fixed SofteningStars
+EVALPOTENTIAL                           % gravitational potential (energy books, outputs)
+TIDAL_TIMESTEP_CRITERION                % tidal-tensor timestep limit
+DO_DENSITY_AROUND_NONGAS_PARTICLES      % kernel lengths and densities around stars (feedback kernels)
+BOX_PERIODIC                            % periodic box
+BOX_LONG_Z=20                           % box 20 times taller in z
+BOX_OUTFLOW_Z                           % outflow boundaries in z
+GRAVITY_PERIODIC_XY                     % 2D Ewald x/y-periodic gravity (exact sheet field)
+GALSF_RESOLVEDISM_TALLBOX               % Hu+21 stellar disk + vertical NFW at R0 (gku: GRAVITY_ANALYTIC_TALLBOX_HU21)
+## star formation
+GALSF_RESOLVEDISM                       % single stars with masses drawn from the IMF
+GALSF_RESOLVEDISM_STELLAR_TABLES        % stellar evolution from the stella-tables tables
+GALSF_RESOLVEDISM_SAMPLE_IMF            % a new star collects its drawn mass from the gas around it
+N_STELLAR_MASS=5                        % sampled-star slots per star particle (stella_dev only)
+GALSF_SFR_CRITERION=(64)                % Stella star-formation criterion, Jeans mass (defines GALSF_RESOLVEDISM_SF_CRITERION)
+GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN % a gas merge keeps the SF cooldown (gku: always with the criterion)
+## feedback
+GALSF_RESOLVEDISM_FB                    % single-star feedback, deposited before the hydro forces (gku: GALSF_FB_MECHANICAL, _MASS_KERNEL_WEIGHTS, _BEFORE_HYDRO_FORCES)
+GALSF_RESOLVEDISM_INSTANT_SN            % SNe before TimeInstantSN (0 in the params: inert; gku: not set)
+GALSF_RESOLVEDISM_WINDS                 % stellar winds during the stars' lives
+GALSF_RESOLVEDISM_WINDS_CONTINUOUS      % the wind a star owes goes out every star step
+GALSF_RESOLVEDISM_WINDS_THERMAL         % inelastic residual of the wind deposit as heat (stella_dev only)
+GALSF_RESOLVEDISM_TYPE_IA               % Type Ia SNe of white-dwarf remnants, the table's M_Ch of Ia matter (gku: + _TYPE_IA_CHANDRASEKHAR_MATTER)
+GALSF_RESOLVEDISM_PHOTOION              % photoionisation, every ionising star every step, overlaps in star ID order (gku: GALSF_FB_PHOTOIONIZATION_PER_DIRECTION + GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP)
+GALSF_RESOLVEDISM_RADPRESSURE           % radiation pressure of single stars in the table bands (gku: GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS)
+GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT % disjoint bands, no ionising momentum (gku: the default)
+WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP    % receiver wake after feedback deposits (STL-183/STL-559): woken cells start on their own timestep
+RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED % receiver wake after feedback deposits (STL-183/STL-559): a deposit raises the receiver's signal speed
+## radiation (TreeCol)
+RT_USE_TREECOL_FOR_NH=12                % TreeCol columns in 12 HEALPix pixels from the gravity walk (gku: GALSF_RESOLVEDISM_TREECOL_PIXELS=12)
+NEED_HEALPIX                            % HEALPix pixel functions (stella_dev only)
+GHOSDT_G0_CR                            % uniform FUV field and CR rate scaled with the recent SFR (gku: ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR)
+## chemistry, cooling and metals
+COOLING                                 % radiative cooling
+COOLING_OPERATOR_SPLIT                  % cooling operator-split from the hydro
+SGCHEM                                  % SGChem non-equilibrium chemistry
+CHEMISTRYNETWORK=5                      % network 5: H, H2, CO
+CR_SCALE_WITH_G0                        % cosmic-ray rate clamp(G0/1.7 x CosmicRayIonRate, 1e-21, 2e-16)
+SGCHEM_DGR_REMY_RUYER14                 % dust-to-gas ratio of Remy-Ruyer+14 below 0.26 Zsun
+WSS_CIE_COOL                            % WSS CIE metal-line cooling above 1e4 K
+CO_SHIELDING                            % CO self- and H2 cross-shielding (Visser+09)
+METALS                                  % metals
+GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY % an IC Metallicity sets the total Z of the solar element pattern
+TURB_DIFF_METALS                        % turbulent metal diffusion
+GALSF_RESOLVEDISM_METALS_INDIVIDUAL     % 27 elements: yields from the tables
+## outputs
+OUTPUT_TEMPERATURE
 OUTPUT_GRADIENT_VEL
 OUTPUT_TIMESTEP
-OUTPUT_TEMPERATURE
 OUTPUT_COOLRATE
 OUTPUT_INDIVIDUAL_COOLRATES
-GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN        % a gas merge keeps the SF cooldown mass-weighted and the spawn block of either cell (STL-429, Uli 2026-11-29)
-WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP             % a cell woken by a merge, a split or a feedback deposit starts on its own timestep (capped at the highest active bin)
-RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED     % a feedback deposit raises the receiver's signal speed to the post-injection value (STL-183, STL-559)
-GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY   % fresh start: an IC Metallicity sets the total Z of the solar element pattern (STL-468, Uli 2026-11-29)
+## domain decomposition (read on stella_dev only)
+NO_ISEND_IRECV_IN_DOMAIN
+MULTIPLEDOMAINS=16
