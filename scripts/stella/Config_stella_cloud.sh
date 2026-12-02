@@ -65,6 +65,7 @@ OUTPUT_COOLRATE
 OUTPUT_INDIVIDUAL_COOLRATES
 OUTPUT_SGCHEM_RADIATION_FIELDS
 OUTPUT_MASS_METAL_ENERGY_LEDGER         # mass, metal and energy books (ledger.txt)
+OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS    # mass balance at checkpoints in the step (mass_balance_steps.txt) and by metal origin (mass_balance_origin.txt), as stella_dev
 GALSF_SINGLE_STARS_EVENT_LOGS           # per-event logs of the single stars
 ## [PL] options precompiler_logic.h switches on for the lines above, written out so the file shows the physics (deleting one does not turn it off)
 ADAPTIVE_GRAVSOFT_FORGAS                # [PL] adaptive softening for gas (from ADAPTIVE_GRAVSOFT_FORALL=1)
