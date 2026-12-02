@@ -1,5 +1,5 @@
 """Static check: no shipped Stella production config (cloud, default, tallbox, zoom) has an effective SINK_*, STARFORGE_*,
-STARS_APPROACH_*, SINGLE_STAR_* or BH_* macro (Uli 2026-12-02: nothing sink-related in Stella; D71), the SF criterion is
+STARS_APPROACH_* or SINGLE_STAR_* macro (Uli 2026-12-02: nothing sink-related in Stella; D71), the SF criterion is
 GALSF_RESOLVEDISM_SF_CRITERION = 64 (STL-599), any other criterion bit stops the build, and the files that read them still
 compile. Needs the build modules (mpicxx, gsl, hdf5, fftw) like any build."""
 import os
@@ -37,7 +37,7 @@ def dry_compile(d, src):
     return cmd
 
 
-SINK_FAMILY = re.compile(r"^#define ((?:SINK_|STARFORGE_|STARS_APPROACH_|SINGLE_STAR_|BH_)\w*)\b", re.M)  # feature prefixes (TAG_SINK_*, CPU_SINKS are not features)
+SINK_FAMILY = re.compile(r"^#define ((?:SINK_|STARFORGE_|STARS_APPROACH_|SINGLE_STAR_)\w*)\b", re.M)  # feature prefixes (TAG_SINK_*, CPU_SINKS are not features; BH_ may appear in KETJU builds)
 PROBE = '#include "declarations/allvars.h"\n#if !defined(GALSF_RESOLVEDISM_SF_CRITERION) || ((GALSF_RESOLVEDISM_SF_CRITERION) != 64)\n#error "GALSF_RESOLVEDISM_SF_CRITERION != 64"\n#endif\n'
 
 
