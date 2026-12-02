@@ -1,6 +1,6 @@
-"""Static check: every shipped Stella production config (cloud, default, tallbox, zoom) gets STARS_APPROACH_TIMESTEP from
-declarations/precompiler_logic.h and compiles the files that use it (timestep, gravity tree); the opt-out
-STARS_APPROACH_TIMESTEP_OFF removes it. Needs the build modules (mpicxx, gsl, hdf5, fftw) like any build."""
+"""Static check: no shipped Stella production config (cloud, default, tallbox, zoom) defines STARS_APPROACH_TIMESTEP (dropped
+from Stella, Uli 2026-12-02, D71) or any sink/STARFORGE-family macro it does not set itself (Uli 2026-12-02), and the files
+that read them still compile. Needs the build modules (mpicxx, gsl, hdf5, fftw) like any build."""
 import os
 import re
 import shutil
@@ -36,29 +36,33 @@ def dry_compile(d, src):
     return cmd
 
 
+SINK_FAMILY = re.compile(r"^#define ((?:SINK_|STARFORGE_|SINGLE_STAR_|BH_)\w*|\w*SINK\w*)\b", re.M)
+ALIAS = {"SINGLE_STAR_SINK_FORMATION"}  # upstream alias of the Config's GALSF_SFR_CRITERION (precompiler_logic.h): the SF criterion itself
+
+
+def config_names(cfg):
+    out = set()
+    for line in open(os.path.join(REPO, cfg)):
+        s = line.split("%")[0].split("#")[0].strip()
+        if s:
+            out.add(s.split("=")[0].strip())
+    return out
+
+
 @pytest.mark.parametrize("cfg", CONFIGS)
-def test_stella_config_has_approach_timestep(cfg):
+def test_stella_config_has_no_approach_timestep_or_implicit_sink_macros(cfg):
     d = prepare(cfg, "")
     try:
         r = subprocess.run(["make", "GIZMO_config.h"], cwd=d, capture_output=True, text=True)
         assert r.returncode == 0, r.stderr[-1500:]
         defs = subprocess.run(dry_compile(d, "core/timestep.cc").replace(" -c ", " -E -dM ").split(" -o ")[0], shell=True, cwd=d, capture_output=True, text=True, check=True).stdout
-        assert re.search(r"^#define STARS_APPROACH_TIMESTEP\b", defs, re.M), cfg + ": STARS_APPROACH_TIMESTEP not defined"
+        assert not re.search(r"^#define STARS_APPROACH_TIMESTEP\b", defs, re.M), cfg + ": STARS_APPROACH_TIMESTEP defined"
+        implicit = sorted(set(SINK_FAMILY.findall(defs)) - config_names(cfg) - ALIAS)
+        assert not implicit, cfg + ": implicitly derived sink/STARFORGE macros " + ", ".join(implicit)
         for src in SOURCES:
             cmd = dry_compile(d, src).replace(" -c ", " -fsyntax-only ").split(" -o ")[0]
             r = subprocess.run(cmd, shell=True, cwd=d, capture_output=True, text=True)
             assert r.returncode == 0, f"{cfg} {src}:\n" + r.stderr[-1500:]
-    finally:
-        shutil.rmtree(d, ignore_errors=True)
-
-
-def test_stella_approach_timestep_opt_out():
-    d = prepare("Config_stella_cloud.sh", "STARS_APPROACH_TIMESTEP_OFF\n")
-    try:
-        r = subprocess.run(["make", "GIZMO_config.h"], cwd=d, capture_output=True, text=True)
-        assert r.returncode == 0, r.stderr[-1500:]
-        defs = subprocess.run(dry_compile(d, "core/timestep.cc").replace(" -c ", " -E -dM ").split(" -o ")[0], shell=True, cwd=d, capture_output=True, text=True, check=True).stdout
-        assert not re.search(r"^#define STARS_APPROACH_TIMESTEP\b", defs, re.M)
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
