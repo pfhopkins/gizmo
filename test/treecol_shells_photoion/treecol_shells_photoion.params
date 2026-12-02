@@ -35,7 +35,7 @@ DomainBuild_ActiveFraction         0.005
 InitGasTemp                        1.0e3
 MinGasTemp                         10.0
 DesNumNgb                          32
-MinGasKernelRadiusFractional       0
+MinGasKernelRadiusFractional       1 % = gas force softening floor, as the User Guide recommends with adaptive gas softening
 SofteningGas                       1e-10
 SofteningHalo                      0.050
 SofteningDisk                      0.020

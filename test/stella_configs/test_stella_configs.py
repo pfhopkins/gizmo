@@ -4,8 +4,8 @@
   test_checker_reports_unread: a flag and a parameter the code does not know are named and the exit code is 1.
   test_setups: cloud, zoom, tall box and wlm start from STELLA_DEFAULTS (the _nowinds_norp variants differ only by winds and
     radiation pressure); the zoom is comoving with TimeBetSnapshot > 1 (run.cc stops otherwise); cloud, tall box and wlm are not; no config sets RESOLVED_ISM_FB_AFTER_CLOSING_KICK or RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB.
-  test_gas_kernel_radius_floor_is_set: every Stella params file (scripts/stella) of a build with adaptive gas softening sets
-    MinGasKernelRadiusFractional explicitly to 1, the gas force softening floor (User Guide, Uli 2026-12-02).
+  test_gas_kernel_radius_floor_is_set: every tracked params file of a Stella build with adaptive gas softening (scripts/stella and
+    the test problems) sets MinGasKernelRadiusFractional explicitly to 1, the gas force softening floor (User Guide, Uli 2026-12-02).
   test_radiation_pressure_per_config: Config through the preprocessor with precompiler_logic.h: cloud, tall box and wlm set
     GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS themselves, the zoom and the _nowinds_norp builds have no radiation pressure (Uli 2026-11-18).
   test_stella_defaults_without_radiation_pressure: STELLA_DEFAULTS alone sets no radiation pressure.
@@ -80,12 +80,17 @@ def active_flags(config):
 
 
 def stella_params_files():
-    """the Stella params files (scripts/stella/stella_*.params) whose Config has adaptive gas softening"""
+    """tracked params files of Stella builds (STELLA_DEFAULTS or GALSF_RESOLVEDISM) with adaptive gas softening: scripts/stella
+    (Config_<stem>.sh) and the test problems (their Config.sh)"""
+    files = subprocess.run(["git", "ls-files", "*.params"], cwd=REPO, capture_output=True, text=True).stdout.split()
     out = []
-    for f in sorted(CFG.glob("stella_*.params")):
-        config = CFG / ("Config_" + f.stem + ".sh")
-        if config.exists() and active_flags(config) & {"ADAPTIVE_GRAVSOFT_FORALL", "ADAPTIVE_GRAVSOFT_FORGAS"}:
-            out.append(f.relative_to(REPO))
+    for f in map(Path, files):
+        config = REPO / f.parent / ("Config_" + f.stem + ".sh" if f.parent == Path("scripts/stella") else "Config.sh")
+        if not config.exists():
+            continue
+        flags = active_flags(config)
+        if flags & {"STELLA_DEFAULTS", "GALSF_RESOLVEDISM"} and flags & {"ADAPTIVE_GRAVSOFT_FORALL", "ADAPTIVE_GRAVSOFT_FORGAS"}:
+            out.append(f)
     return out
 
 

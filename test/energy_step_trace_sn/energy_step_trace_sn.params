@@ -30,7 +30,7 @@ SGChemG0_LW                 0
 MaxStellarTimestep          10000.0
 IMFSampleStellarMassCut     0.5
 SofteningGas                0.0001
-MinGasKernelRadiusFractional 0
+MinGasKernelRadiusFractional 1 % = gas force softening floor, as the User Guide recommends with adaptive gas softening
 SofteningHalo               0.01
 SofteningDisk               0.01
 SofteningBulge              0.01

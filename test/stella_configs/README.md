@@ -13,7 +13,8 @@ variants, `Template_Config_stella.sh` and `stella_{cloud,tallbox,wlm,zoom}.param
 
 Limit: a flag read somewhere in `src/` can still be inert in this combination; the check is by name.
 The zoom needs the SGChem UV background (comoving floor): SGChem stops on `ComovingIntegrationOn` without it.
-- `test_gas_kernel_radius_floor_is_set`: every Stella params file whose Config has adaptive gas softening sets
+- `test_gas_kernel_radius_floor_is_set`: every tracked params file of a Stella build (`STELLA_DEFAULTS` or `GALSF_RESOLVEDISM`;
+  scripts/stella and the test problems) whose Config has adaptive gas softening sets
   `MinGasKernelRadiusFractional` explicitly to 1: the gas kernel radius is floored at the gas force softening, as the User Guide
   recommends with adaptive gas softening.
 - `test_radiation_pressure_per_config`: each Config through the preprocessor with `precompiler_logic.h`: cloud, tall box and
