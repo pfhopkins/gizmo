@@ -9,6 +9,9 @@
                                 implicit equation below the starting energy, found by a fine scan and bisection (-1 if none
                                 above 1e-3 of the floor)
      eos    : nH T ne ratio     ratio = P/(rho u) for the cell in ionization equilibrium at T
+     h2form : nH T t f Tdust fdg   f = molecular mass fraction per neutral H after a time t [s] (given in the dt column, taken in
+                                300 steps) from atomic gas with no dissociating radiation; T, Tdust and fdg are the gas and dust
+                                temperatures and the dust abundance relative to solar that the grain-surface formation rate takes
    GIZMO's own stdout chatter is diverted to a temp file. */
 #include <mpi.h>
 #include <unistd.h>
@@ -28,6 +31,19 @@ static struct particle_data pp[1];
 static struct gas_cell_data cell[1];
 
 /* a solar-metallicity cell at (nH, T) in ionization equilibrium, molecular below 1000 K, in a weak interstellar radiation field */
+/* internal energy of the cell at temperature T for its current molecular fraction */
+static void set_internal_energy(double T)
+{
+    const double rho_cgs = cell[0].Density * UNIT_DENSITY_IN_CGS;
+    cell[0].InternalEnergy = cell[0].InternalEnergyPred = 1.5 * BOLTZMANN_CGS * T / (0.6 * PROTONMASS_CGS) / UNIT_SPECEGY_IN_CGS; /* placeholder for the first T(u) guess */
+    double cv, ne = cell[0].Ne, nH0 = 0, nHp = 0, nHe0, nHep, nHepp, mu, u = 0;
+    for(int it = 0; it < 30; it++) {u = convert_temp_to_u(T, rho_cgs, 0, &cv, &ne, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, pp, cell); cell[0].Ne = ne;}
+#ifdef RADTRANSFER
+    cell[0].HI = nH0; cell[0].HII = nHp;
+#endif
+    cell[0].InternalEnergy = cell[0].InternalEnergyPred = u / UNIT_SPECEGY_IN_CGS;
+}
+
 static void setup_cell(double nH, double T, double dt)
 {
     const double mass = 1.e-3;
@@ -48,14 +64,7 @@ static void setup_cell(double nH, double T, double dt)
     cell[0].HII = (T > 2.e4) ? 1. : 0.; cell[0].HI = 1. - cell[0].HII;
     for(int k = 0; k < N_RT_FREQ_BINS; k++) {cell[0].Rad_E_gamma_Pred[k] = cell[0].Rad_E_gamma[k];}
 #endif
-    const double rho_cgs = cell[0].Density * UNIT_DENSITY_IN_CGS;
-    cell[0].InternalEnergy = cell[0].InternalEnergyPred = 1.5 * BOLTZMANN_CGS * T / (0.6 * PROTONMASS_CGS) / UNIT_SPECEGY_IN_CGS; /* placeholder for the first T(u) guess */
-    double cv, ne = cell[0].Ne, nH0 = 0, nHp = 0, nHe0, nHep, nHepp, mu, u = 0;
-    for(int it = 0; it < 30; it++) {u = convert_temp_to_u(T, rho_cgs, 0, &cv, &ne, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, pp, cell); cell[0].Ne = ne;}
-#ifdef RADTRANSFER
-    cell[0].HI = nH0; cell[0].HII = nHp;
-#endif
-    cell[0].InternalEnergy = cell[0].InternalEnergyPred = u / UNIT_SPECEGY_IN_CGS;
+    set_internal_energy(T);
 }
 
 int main(int argc, char **argv)
@@ -96,7 +105,7 @@ int main(int argc, char **argv)
         if(line[0] == '#' || line[0] == '\n') {continue;}
         double nH, T, dt;
         if(sscanf(line, "%lf %lf %lf", &nH, &T, &dt) < 3) {fprintf(stderr, "bad line: %s", line); return 1;}
-        setup_cell(nH, T, dt);
+        setup_cell(nH, T, strcmp(mode, "h2form") ? dt : 1.e-5);
         const double rho_code = cell[0].Density, rho_cgs = rho_code * UNIT_DENSITY_IN_CGS;
         if(!strcmp(mode, "lambda"))
         {
@@ -129,6 +138,20 @@ int main(int argc, char **argv)
         {
             set_eos_pressure(0, pp, cell);
             fprintf(out, "RESULT %.6g %.6g %.6g %.10f\n", nH, T, (double)cell[0].Ne, cell[0].Pressure / (cell[0].Density * cell[0].InternalEnergyPred));
+        }
+        else if(!strcmp(mode, "h2form"))
+        {
+#if defined(COOL_MOLECFRAC_NONEQM) && defined(RADTRANSFER)
+            cell[0].MolecularMassFraction = cell[0].MolecularMassFraction_perNeutralH = 0; set_internal_energy(T);
+            double mu, ne, x[5]; const double T0 = ThermalProperties(cell[0].InternalEnergy, rho_code, 0, &mu, &ne, &x[0], &x[1], &x[2], &x[3], &x[4], pp, cell);
+            cell[0].Rad_E_gamma[RT_FREQ_BIN_PHOTOELECTRIC] = cell[0].Rad_E_gamma_Pred[RT_FREQ_BIN_PHOTOELECTRIC] = MIN_REAL_NUMBER; /* no photodissociation */
+            for(int it = 0; it < 300; it++) {update_explicit_molecular_fraction(0, dt / 300., pp, cell);}
+            double Tdust = get_equilibrium_dust_temperature_estimate(0, 1., T, pp, cell);
+            double fdg = (pp[0].Metallicity[0] / All.SolarAbundances[0]) * return_dust_to_metals_ratio_vs_solar(0, 0, pp, cell);
+            fprintf(out, "RESULT %.6g %.6g %.6e %.10e %.6g %.6g\n", nH, T0, dt, (double)cell[0].MolecularMassFraction_perNeutralH, Tdust, fdg);
+#else
+            fprintf(stderr, "h2form needs the non-equilibrium H2 network and a radiative-transfer build\n"); return 1;
+#endif
         }
         else {fprintf(stderr, "unknown mode %s\n", mode); return 1;}
         fflush(out);

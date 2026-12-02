@@ -7,6 +7,9 @@ cooling_onezone_driver.cc against its objects, and calls the production routines
                 dust is destroyed in hot gas, and what is left is the same H/He/metal cooling in both builds.
   floor         a cell that is still cooling at the temperature floor ends the step at the floor, whatever the
                 timestep (non-RT build with MinGasTemp = 10 K, where dense gas is still cooling at the floor).
+  H2 formation  in cold atomic gas with no dissociating radiation the molecular mass fraction f = 2 n_H2 / n_H0 grows by
+                grain-surface formation alone, df/dt = 2 R n_H (1 - f), with R the grain coefficient of the network
+                (Glover & Jappsen 2007) and n_H the density of hydrogen nuclei, X rho / m_p.
 No simulation is run; the two builds are the only slow part.
 """
 
@@ -70,3 +73,18 @@ def test_cooling_stops_at_floor():
     print("\nnH, T, dt, u_new/u_floor: " + "  ".join("(%g, %g, %g): %.4g" % tuple(x[:4]) for x in r))
     assert np.all(r[:, 3] >= 1 - 1e-10), "DoCooling returned an energy below the floor: u/u_floor = %.3g" % r[:, 3].min()
 
+
+
+def grain_h2_coefficient(T, Tdust, fdg):
+    """Grain-surface H2 formation coefficient R [cm^3/s] of the non-equilibrium network: dn_H2/dt = R n_H n_HI"""
+    return 3e-18 * np.sqrt(T) / ((1 + 4e-2 * np.sqrt(T + Tdust) + 2e-3 * T + 8e-6 * T * T) * (1 + 1e4 / np.exp(np.minimum(90.0, 600.0 / Tdust)))) * fdg
+
+
+def test_h2_formation_rate_per_hydrogen_nucleus():
+    cases = [(nH, T, 0.03 / (2 * grain_h2_coefficient(T, 15.0, 1.0) * nH)) for nH, T in ((1e2, 50.0), (1e3, 50.0), (1e3, 20.0), (1e4, 20.0))]
+    r = _run(RT_FLAGS, "h2form", cases)
+    nH, T, t, f, Tdust, fdg = r.T
+    rate, expected = -np.log1p(-f) / t, 2 * grain_h2_coefficient(T, Tdust, fdg) * nH
+    print("\nnH, T, f, formation rate / (2 R n_H): " + "  ".join("(%g, %g) %.4f: %.4f" % x for x in zip(nH, T, f, rate / expected)))
+    assert np.all((f > 0.01) & (f < 0.1)), "the molecular fraction left the range the estimate is made for: %s" % f
+    assert np.all(np.abs(rate / expected - 1) < 0.03), "H2 formation rate / (2 R n_H) = %s" % np.round(rate / expected, 4)
