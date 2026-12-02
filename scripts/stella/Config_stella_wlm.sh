@@ -1,5 +1,5 @@
-# Stella model (stella), WLM-like dwarf galaxy (stella_wlm.params). The physics of acceptance set 2
-# (acceptance/Config_set2_default.sh) without the per-stage energy trace (OUTPUT_ENERGY_STEP_TRACE, off by default).
+# Stella model (stella), WLM-like dwarf galaxy (stella_wlm.params).
+# Without the per-stage energy trace (OUTPUT_ENERGY_STEP_TRACE, off by default).
 # Complete: every switch of the model is an active line. [SD] = switched on by STELLA_DEFAULTS (precompiler_logic.h), written
 # out here; [SG] = set by the SGChem module itself (cooling/sgchem/sgchem_config.h) from SGCHEM, METALS and the TreeCol flags
 # whatever this file says: listed so the file shows the whole model, deleting such a line does not turn it off.
@@ -44,7 +44,7 @@ COOLING                                 # [SD] radiative cooling
 COOLING_OPERATOR_SPLIT                  # [SD] cooling operator-split from the hydro
 SGCHEM                                  # SGChem non-equilibrium chemistry
 CHEMISTRYNETWORK=5                      # network 5: H, H2, CO
-#SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS   # off: on only in the zoom (with radiation pressure the bands reach the chemistry anyway; set 1 keeps stella_dev's set-1 chemistry)
+#SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS   # off: on only in the zoom (with radiation pressure the bands reach the chemistry anyway)
 SGCHEM_DGR_REMY_RUYER14                 # [SD] dust-to-gas ratio of Remy-Ruyer+14 below 0.26 Zsun
 WSS_CIE_COOL                            # [SG] WSS CIE metal-line cooling above 1e4 K
 CO_SHIELDING                            # [SG] CO self- and H2 cross-shielding (Visser+09)

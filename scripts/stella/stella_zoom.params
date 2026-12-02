@@ -16,13 +16,13 @@ UnitMass_in_g 1.989e43
 UnitVelocity_in_cm_per_s 1.0e5
 UnitMagneticField_in_gauss 1.0
 SofteningGas 4.0e-6 % comoving kpc/h, above SofteningGasMaxPhys/TimeBegin: the physical cap binds from the start
-MinGasKernelRadiusFractional 0 % gas smoothing lengths uncapped (unset, adaptive softening floors them at 2.8 x SofteningGas)
+MinGasKernelRadiusFractional 1 % = gas force softening floor, as the User Guide recommends with adaptive gas softening
 SofteningHalo 0.02
 SofteningDisk 0.02
 SofteningBulge 0.02
 SofteningStars 4.0e-3 % comoving kpc/h, above SofteningStarsMaxPhys/TimeBegin: the physical cap binds from the start
 SofteningBndry 0.005
-SofteningGasMaxPhys 6.8e-8 % 0.0001 pc physical (h = 0.68): no effective floor, gas smoothing length uncapped
+SofteningGasMaxPhys 6.8e-8 % 0.0001 pc physical (h = 0.68): no effective floor
 SofteningHaloMaxPhys 0.02
 SofteningDiskMaxPhys 0.02
 SofteningBulgeMaxPhys 0.02

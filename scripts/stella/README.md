@@ -1,19 +1,18 @@
 # Stella production configurations
 
-`Config_stella_{default,cloud,galaxy,zoom,tallbox,wlm}.sh`, `stella_{cloud,galaxy,zoom,tallbox,wlm}.params`: the production
-set in this tree's flag and parameter names. The Stella model ("stella") is `Config_stella_{cloud,tallbox,wlm}.sh`: the physics of
-acceptance set 2 without the per-stage energy trace (`OUTPUT_ENERGY_STEP_TRACE`, off by default); `Config_stella_zoom.sh` is the
+`Config_stella_{cloud,tallbox,wlm,zoom}.sh`, `stella_{cloud,tallbox,wlm,zoom}.params`: the production
+set in this tree's flag and parameter names. The Stella model ("stella") is `Config_stella_{cloud,tallbox,wlm}.sh`, without the
+per-stage energy trace (`OUTPUT_ENERGY_STEP_TRACE`, off by default); `Config_stella_zoom.sh` is the
 model with high-z chemistry (network 17, primordial helium, Pop III, no radiation pressure). Each has a `_nowinds_norp`
-variant without stellar winds and radiation pressure (Type Ia stays). `stella_wlm.params` is `acceptance/wlm_m10.params` with
-the tables from the cache, `InitCondFile` to set, uncapped gas smoothing lengths and the production `TimeLimitCPU`; `Template_Config_stella.sh` lists the options of the paper runs
+variant without stellar winds and radiation pressure (Type Ia stays). `stella_wlm.params`: a WLM-like isolated dwarf (Smith 2026, m10
+spec at 10 Msun gas, 0.1 solar), initial conditions `wlm_m10_mg10.dat`; `Template_Config_stella.sh` lists the options of the paper runs
 (CR fluid, KETJU, nets 15 and 17, moment transport). The configs are complete: every switch of the model is an active line,
 grouped (hydro and gravity, star formation, feedback, radiation, chemistry/cooling/metals, outputs). The flags `STELLA_DEFAULTS`
 switches on (`[SD]`) are written out; the `STELLA_DEFAULTS` line stays because the code reads the name (begrun banner, a build
 check). The SGChem module's own switches (`[SG]`, set in `src/cooling/sgchem/sgchem_config.h` from SGCHEM, METALS and the TreeCol
 flags) are listed too; deleting such a line does not turn it off. The flags `precompiler_logic.h` derives from the lines are named
-in a comment block at the end (setting them by hand can stop the build). `test/stella_configs` checks all three. Acceptance
-configs and parameter files: `acceptance/`. The configs add these opt-ins to `STELLA_DEFAULTS` for the production runs: `GALSF_FB_PHOTOIONIZATION_PER_DIRECTION`, `GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES` (the deposit before the forces; not in the zoom), and radiation pressure
-(`GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS`, disjoint bands as stella_dev's `GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT`) in cloud, default, galaxy and tall box; the zoom has no radiation pressure (zoom reference, Uli 2026-11-18).
+in a comment block at the end (setting them by hand can stop the build). `test/stella_configs` checks all three. The configs add these opt-ins to `STELLA_DEFAULTS` for the production runs: `GALSF_FB_PHOTOIONIZATION_PER_DIRECTION`, `GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES` (the deposit before the forces; not in the zoom), and radiation pressure
+(`GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS`, disjoint bands as stella_dev's `GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT`) in cloud, tall box and wlm; the zoom has no radiation pressure (zoom reference, Uli 2026-11-18).
 Set `InitCondFile` (and `BoxSize` for the zoom) in the params. `StellarTablesFile` and `SGChemTablesPath` stay `SET_ME`:
 GIZMO then reads the tables from the cache of `scripts/get_stella_deps.sh`.
 
@@ -23,7 +22,7 @@ environment; a rerun only checks. Cache: `~/.stella-deps`, or `$STELLA_DEPS_PREF
 Details: Stella section of `docs/gizmo_documentation.md`; test: `test/stella_deps`.
 
 - cloud: periodic box with isolated gravity, `SGCHEM_KEEP_IC_ABUNDANCES`, attenuated CR rate (MakeCloud ICs).
-- galaxy: open boundaries; dwarf-galaxy parameters (0.1 solar, 400 kpc box, 1 Gyr).
+- wlm: isolated dwarf galaxy, open boundaries (0.1 solar, about 500 Myr).
 - zoom: comoving, periodic with a PM grid and nested PM grid; needs SGChem's UV background support. Softenings, `InitGasTemp`,
   the PM grid and the split and merge masses are placeholders to be set from the IC. The zoom sets neither
   `GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES` nor `RESOLVED_ISM_FB_AFTER_CLOSING_KICK`: the mechanical feedback is deposited at its

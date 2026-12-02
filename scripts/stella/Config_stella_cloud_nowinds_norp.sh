@@ -1,4 +1,4 @@
-# Stella model without stellar winds and radiation pressure (stella_nowinds_norp), molecular cloud: periodic box with isolated gravity, MakeCloud ICs. The physics of acceptance set 2
+# Stella model without stellar winds and radiation pressure (stella_nowinds_norp), molecular cloud: periodic box with isolated gravity, MakeCloud ICs.
 # Config_stella_cloud.sh without GALSF_RESOLVEDISM_WINDS, GALSF_RESOLVEDISM_WINDS_CONTINUOUS and GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS
 # (and the radiation-pressure options it derives); Type Ia supernovae stay.
 # Complete: every switch of the model is an active line. [SD] = switched on by STELLA_DEFAULTS (precompiler_logic.h), written
@@ -44,7 +44,7 @@ COOLING                                 # [SD] radiative cooling
 COOLING_OPERATOR_SPLIT                  # [SD] cooling operator-split from the hydro
 SGCHEM                                  # SGChem non-equilibrium chemistry
 CHEMISTRYNETWORK=5                      # network 5: H, H2, CO
-#SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS   # off: on only in the zoom (with radiation pressure the bands reach the chemistry anyway; set 1 keeps stella_dev's set-1 chemistry)
+#SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS   # off: on only in the zoom (with radiation pressure the bands reach the chemistry anyway)
 SGCHEM_KEEP_IC_ABUNDANCES               # chemical abundances from the ICs
 CR_BACKGROUND_IONRATE_ATTENUATED        # cosmic-ray ionisation rate attenuated by the pixel columns
 SGCHEM_DGR_REMY_RUYER14                 # [SD] dust-to-gas ratio of Remy-Ruyer+14 below 0.26 Zsun

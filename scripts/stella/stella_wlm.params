@@ -3,7 +3,7 @@
 % Units: kpc, 1e10 Msun, km/s. Merge/split ON (Stella default; no PREVENT_PARTICLE_MERGE_SPLIT).
 
 %---- Files
-InitCondFile                    SET_ME            % wlm_m10_mg10.dat (Gadget binary, acceptance/README.md)
+InitCondFile                    SET_ME            % wlm_m10_mg10.dat (Gadget binary)
 ICFormat                        1               % Gadget binary (format 1)
 OutputDir                       output
 
@@ -16,7 +16,7 @@ SnapFormat                      3                 % HDF5
 %---- Box & simulation time
 BoxSize                         0.0             % isolated, no periodic box
 TimeBegin                       0.0
-TimeMax                         0.511           % ~500 Myr: 300 Myr settling + 200 Myr (acceptance window)
+TimeMax                         0.511           % ~500 Myr: 300 Myr settling + 200 Myr
 ComovingIntegrationOn           0                 % non-cosmological
 
 %---- Timestep control
@@ -36,7 +36,7 @@ UnitMagneticField_in_gauss      1.0
 %---- Gravity softening (ADAPTIVE_GRAVSOFT_FORALL for gas+stars)
 %---- These are MINIMUM softenings when adaptive softening is on
 SofteningGas                    1.0e-4            % 0.1 pc min for gas (Type 0)
-MinGasKernelRadiusFractional    0                 % gas smoothing lengths uncapped (unset, adaptive softening floors them at 2.8 x SofteningGas)
+MinGasKernelRadiusFractional    1                 % = gas force softening floor, as the User Guide recommends with adaptive gas softening
 SofteningHalo                   0.00590         % 5.9 pc = 0.75 (9749/20)^(1/3) pc (Smith 2026 rule)
 SofteningDisk                   0.000595        % 0.6 pc = 0.75 (10/20)^(1/3) pc, IC disc stars (type 2, gravity only)
 SofteningBulge                  0.020             % 20 pc bulge (Type 3)

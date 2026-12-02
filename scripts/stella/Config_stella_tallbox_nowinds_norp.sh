@@ -1,4 +1,5 @@
-# Stella model without stellar winds and radiation pressure (stella_nowinds_norp), tall box: the uniform FUV field and CR rate scaled with the recent SFR (no band fluxes), radiation
+# Stella model without stellar winds and radiation pressure (stella_nowinds_norp), tall box: the uniform FUV field and CR rate
+# scaled with the recent SFR (no band fluxes), x/y-periodic gravity by 2D Ewald plus the Hu+21 potential.
 # Config_stella_tallbox.sh without GALSF_RESOLVEDISM_WINDS, GALSF_RESOLVEDISM_WINDS_CONTINUOUS and GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS
 # (and the radiation-pressure options it derives); Type Ia supernovae stay.
 # Complete: every switch of the model is an active line. [SD] = switched on by STELLA_DEFAULTS (precompiler_logic.h), written
@@ -46,7 +47,7 @@ COOLING                                 # [SD] radiative cooling
 COOLING_OPERATOR_SPLIT                  # [SD] cooling operator-split from the hydro
 SGCHEM                                  # SGChem non-equilibrium chemistry
 CHEMISTRYNETWORK=5                      # network 5: H, H2, CO
-#SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS   # off: on only in the zoom (with radiation pressure the bands reach the chemistry anyway; set 1 keeps stella_dev's set-1 chemistry)
+#SGCHEM_NUV_OPTICAL_FROM_STELLAR_BANDS   # off: on only in the zoom (with radiation pressure the bands reach the chemistry anyway)
 CR_SCALE_WITH_G0                        # cosmic-ray rate clamp(G0/1.7 x SGChemCosmicRayIonRate, 1e-21, 2e-16)
 SGCHEM_DGR_REMY_RUYER14                 # [SD] dust-to-gas ratio of Remy-Ruyer+14 below 0.26 Zsun
 WSS_CIE_COOL                            # [SG] WSS CIE metal-line cooling above 1e4 K

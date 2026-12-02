@@ -1,4 +1,4 @@
-# Stella options on top of Config_stella_default.sh / _cloud.sh / _galaxy.sh (flag names of this tree). Uncomment what a run needs.
+# Stella options on top of Config_stella_cloud.sh / _tallbox.sh / _wlm.sh (flag names of this tree). Uncomment what a run needs.
 ## cloud variants of the paper runs
 #CHEMISTRYNETWORK=15                    # replaces =5 (net 17: the same line with 17)
 #COSMIC_RAY_FLUID                       # CR fluid: drop CR_BACKGROUND_IONRATE_ATTENUATED; zeta then comes from the fluid

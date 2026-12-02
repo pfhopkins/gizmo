@@ -1,4 +1,4 @@
-# Stella default configuration (scripts/stella/Config_stella_default.sh), the production merge/split path
+# Stella default configuration (scripts/stella/Config_stella_wlm.sh), the production merge/split path
 STELLA_DEFAULTS
 GALSF_SFR_CRITERION=(64)
 SGCHEM

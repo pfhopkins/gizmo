@@ -1,4 +1,4 @@
-"""test/merge_split_conservation under the Stella default configuration (Config_stella_default.sh): conservation, plus merge energy."""
+"""test/merge_split_conservation under the Stella default configuration (scripts/stella/Config_stella_wlm.sh): conservation, plus merge energy."""
 
 import os
 import sys
