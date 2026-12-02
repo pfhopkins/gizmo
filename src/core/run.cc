@@ -264,6 +264,12 @@ void run(void)
             break;
         }
 
+        {   /* the wake-ups in find_timesteps drifted the particles they woke to now: their positions and radii moved,
+               which the neighbour indexes and the device leaf mirror must hear before anything walks (the Hermite pass below) */
+            const int *woken = NULL;
+            const int n_woken = particles_woken_last(&woken);
+            gizmo_mark_kernel_radius_dirty_indices(woken, n_woken);
+        }
         int TreeReconstructFlag_local = TreeReconstructFlag;
         /* Auto-rebuild guardrail.  force_add_element_to_tree
          * insertions stale the LET / pseudo-particle moments shipped on
