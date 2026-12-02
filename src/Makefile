@@ -1294,6 +1294,9 @@ ifeq (SUBFIND_HBT,$(findstring SUBFIND_HBT,$(CONFIGVARS)))
 INCL     += structure/hbt/hbt_key.h
 GPU_OBJS += structure/hbt/hbt_kokkos.o
 INCL     += structure/hbt/hbt_unbind_core.h structure/hbt/hbt_kernel_gizmo.h structure/hbt/hbt_tree_potential.h structure/hbt/hbt_kokkos.h structure/hbt/hbt_kokkos_kernels.h
+OBJS     += structure/hbt/hbt_subfind.o
+INCL     += structure/hbt/hbt_catalogue.h structure/hbt/hbt_history_core.h structure/hbt/hbt_group_core.h structure/hbt/hbt_unbind_dist.h \
+            structure/hbt/hbt_collective_mpi.h structure/hbt/hbt_so_core.h
 endif
 
 # nuclear reaction network — nuclear.o is GPU-compiled; physics functions are header-only
