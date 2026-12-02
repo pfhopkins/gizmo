@@ -1,4 +1,4 @@
-"""Boundary feedback (RESOLVED_ISM_FB_AFTER_CLOSING_KICK, set here: Config_stella_zoom.sh dropped it in 1694d0c79): with RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB, wind, AGB
+"""Boundary feedback (RESOLVED_ISM_FB_AFTER_CLOSING_KICK, the Stella default, set in Config_stella_zoom.sh): with RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB, wind, AGB
 and radiation-pressure deposits made after the closing kick redo the hydro pass as SN deposits do; without it only SN/Ia deposits
 do (the control arm).
 
@@ -31,7 +31,7 @@ from gizmo.conservation_trace import keep_and_check_traces
 TEST_NAME = "stella_fb_boundary_wind"
 TEST_DIR = dirname(abspath(__file__))
 REPO = abspath(join(TEST_DIR, "..", ".."))
-EXTRA_FLAGS = ("RESOLVED_ISM_FB_AFTER_CLOSING_KICK", "GALSF_RESOLVEDISM_ISOLATED_FB_TEST", "RESOLVEDISM_ADIABATIC_NOCOOL", "OUTPUT_ENERGY_STEP_TRACE",
+EXTRA_FLAGS = ("GALSF_RESOLVEDISM_ISOLATED_FB_TEST", "RESOLVEDISM_ADIABATIC_NOCOOL", "OUTPUT_ENERGY_STEP_TRACE",
                "HYDRO_EXACT_PAIR_FLUX_EXCHANGE", "HYDRO_TIMESTEP_FROM_PAIR_FORCE")  # both arms; Uli 2026-11-21
 FLAG = "RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB"
 BAR_PERCENT = 0.40
