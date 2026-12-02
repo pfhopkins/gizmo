@@ -198,7 +198,7 @@ struct global_data_all_processes
   int HighestOccupiedTimeBin;
 
   /* parameters determining output frequency */
-  int SnapshotFileCount;	/*!< number of snapshot that is written next */
+  int SnapshotFileCount;	/*!< number of snapshot that is written next */ HBT_GLOBAL_FIELDS()
   double TimeBetSnapshot,	/*!< simulation time interval between snapshot files */
     TimeOfFirstSnapshot,	/*!< simulation time of first snapshot files */
     CpuTimeBetRestartFile,	/*!< cpu-time between regularly generated restart files */

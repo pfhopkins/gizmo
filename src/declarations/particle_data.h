@@ -107,7 +107,7 @@ extern ALIGN(32) struct particle_data
 #endif
 #endif
     
-    MyFloat KernelRadius;           /*!< search radius around particle for neighbors/interactions */
+    MyFloat KernelRadius;           /*!< search radius around particle for neighbors/interactions */ HBT_PARTICLE_FIELDS()
     MyFloat ForceSoftening;         /*!< host-cached value of ForceSoftening_KernelRadius(p): single source of
                                          truth for both CPU and GPU walks. Recomputed for active particles each
                                          gravity_tree() call by compute_all_force_softening() in forcetree.cc;

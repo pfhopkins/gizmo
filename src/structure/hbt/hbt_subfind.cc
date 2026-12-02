@@ -700,4 +700,110 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
     gizmo_exit_bad_stop_if_requested("hbt_subfind:write");   /* all tasks: a failure of the output on task 0 ends the run here */
 }
 
+/* ---------- entry points of the hooks (hbt_hooks.h) ---------- */
+
+/* read_parameter_file: DesLinkNgb and the catalogue-only cadence */
+void hbt_check_parameters(void)
+{
+    if(All.DesLinkNgb > FOF_GROUP_MIN_SIZE || All.DesLinkNgb < 1) /* a subhalo is never smaller than DesLinkNgb, a group never smaller than FOF_GROUP_MIN_SIZE */
+    {
+        if(ThisTask == 0) {printf("DesLinkNgb = %d must be between 1 and FOF_GROUP_MIN_SIZE = %d (SUBFIND_HBT) \n", All.DesLinkNgb, (int)(FOF_GROUP_MIN_SIZE));} endrun(1);
+    }
+    if(All.TimeBetOnTheFlySubfind < 0 || (All.ComovingIntegrationOn && All.TimeBetOnTheFlySubfind > 0 && All.TimeBetOnTheFlySubfind <= 1))
+    {
+        if(ThisTask == 0) {printf("TimeBetOnTheFlySubfind = %g: use 0 (off) or, in a comoving run, a scale-factor ratio above 1 \n", All.TimeBetOnTheFlySubfind);} endrun(1);
+    }
+}
+
+/* restart from restart files: a changed (or newly switched on) cadence starts one interval from now */
+void hbt_restart_parameters(double time_between_catalogues)
+{
+    if(time_between_catalogues == All.TimeBetOnTheFlySubfind) {return;}
+    All.TimeBetOnTheFlySubfind = time_between_catalogues;
+    All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.Time * All.TimeBetOnTheFlySubfind : All.Time + All.TimeBetOnTheFlySubfind;
+}
+
+/* calculate_non_standard_physics: catalogue-only output between snapshots (a denser history than the snapshots give) */
+void hbt_run_cadence(void)
+{
+    if(!(All.TimeBetOnTheFlySubfind > (All.ComovingIntegrationOn ? 1. : 0.) && All.Time >= All.TimeNextOnTheFlySubfind)) {return;}
+    const int nr = hbt_next_catalogue_only_number(All.TimeNextOnTheFlySubfind);   /* -1: a snapshot's catalogue was written since the scheduled time */
+    if(nr >= 0) {fof_fof(nr);}
+    while(All.Time >= All.TimeNextOnTheFlySubfind) {if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlySubfind *= All.TimeBetOnTheFlySubfind;} else {All.TimeNextOnTheFlySubfind += All.TimeBetOnTheFlySubfind;}}
+    gizmo_exit_bad_stop_if_requested("run:after_hbt_catalogue");
+}
+
+/* snapshot run (RestartFlag 3): the softening each particle had in the run, computed as on the fly (compute_force_softening_kernel_radius)
+   from the snapshot's adaptive radii: stage 0 (before init's gas loop resets the adaptive radii of gas) keeps the snapshot's
+   AGS radius, stage 1 (after set_softenings, before density() recomputes kernel radii) evaluates the softening with it */
+void hbt_snapshot_softening(int stage)
+{
+    if(RestartFlag != 3) {return;}
+#ifdef PMGRID
+    if(stage == 1 && All.Asmth[0] <= 0)
+    {   /* a snapshot run skips long_range_init: the scales of the TreePM split, which cap the softening at 0.5 Asmth as in the run,
+           set as pm_init_periodic (pm_periodic.cc) and long_range_init_regionsize do, without any PM work or allocation */
+#ifdef BOX_PERIODIC
+        All.Asmth[0] = PM_ASMTH * All.BoxSize / PMGRID; All.Rcut[0] = PM_RCUT * All.Asmth[0];   /* as pm_periodic.cc:305-306, before the region (its enlargement reads Rcut[0]) */
+#endif
+#if defined(PM_PLACEHIGHRESREGION) || !defined(BOX_PERIODIC)
+        pm_init_regionsize();   /* collective; the high-resolution region (Asmth[1]) from the snapshot's positions, not the run's (begrun's or its last recompute) */
+#endif
+    }
+#endif
+    for(int i = 0; i < NumPart; i++)
+    {
+#if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+        if(stage == 0) {P[i].HBTSnapSoftening = P[i].AGS_KernelRadius; continue;}
+        const MyDouble ags = P[i].AGS_KernelRadius; P[i].AGS_KernelRadius = P[i].HBTSnapSoftening;
+        P[i].HBTSnapSoftening = compute_force_softening_kernel_radius(i); P[i].AGS_KernelRadius = ags;
+#else
+        if(stage == 1) {P[i].HBTSnapSoftening = compute_force_softening_kernel_radius(i);}
+#endif
+    }
+}
+
+/* every FOF call that writes a catalogue: stop unless the particle key (ID, child number) is unique, since the subhalo history and the
+   merger-tree links follow particles by it. As test_id_uniqueness: keys sorted over all tasks, neighbours compared, also across task
+   boundaries (tasks without particles skipped) */
+static int hbt_key_compare_qsort(const void *a, const void *b) {return hbt_key_cmp(*(const hbt_key_t *)a, *(const hbt_key_t *)b);}
+struct hbt_key_ends {hbt_key_t first, last; int n;};
+void hbt_fof_check_keys(void)
+{
+    hbt_key_t *keys = (hbt_key_t *) mymalloc("hbt_keys", (NumPart > 0 ? NumPart : 1) * sizeof(hbt_key_t));
+    hbt_key_ends *ends = (hbt_key_ends *) mymalloc("hbt_key_ends", NTask * sizeof(hbt_key_ends));
+    for(int i = 0; i < NumPart; i++) {keys[i] = hbt_key_make((uint64_t)P[i].ID, (uint64_t)P[i].ID_child_number);}
+    parallel_sort(keys, NumPart, sizeof(hbt_key_t), hbt_key_compare_qsort);
+    long long ndup = 0, ndup_all = 0;
+    for(int i = 1; i < NumPart; i++) {ndup += hbt_key_equal(keys[i - 1], keys[i]);}
+    hbt_key_ends me; memset(&me, 0, sizeof(me)); me.n = NumPart;
+    if(NumPart > 0) {me.first = keys[0]; me.last = keys[NumPart - 1];}
+    MPI_Allgather(&me, sizeof(me), MPI_BYTE, ends, sizeof(me), MPI_BYTE, MPI_COMM_WORLD);
+    if(NumPart > 0) {for(int t = ThisTask + 1; t < NTask; t++) {if(ends[t].n > 0) {ndup += hbt_key_equal(me.last, ends[t].first); break;}}}
+    MPI_Allreduce(&ndup, &ndup_all, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    myfree(ends); myfree(keys);
+    if(ThisTask == 0) {printf("FOF: particle keys (ID, child number): %lld duplicates among %lld particles\n", ndup_all, (long long)All.TotNumPart);}
+    if(ndup_all != 0) {if(ThisTask == 0) {printf("FOF: particle keys are not unique; SUBFIND_HBT needs unique keys\n");} endrun(1186);}
+}
+
+/* fof_save_groups: this task's group members (copies; P[] is not changed), then the finder on all tasks */
+static std::vector<hbt_member_t> hbt_fof_members;
+void hbt_fof_members_begin(void) {hbt_fof_members.clear();}
+void hbt_fof_member(int p, long long grnr)
+{
+    hbt_member_t m; m.GrNr = (int)grnr; m.Type = (int)P[p].Type; m.ID = P[p].ID; m.Child = P[p].ID_child_number; m.Mass = P[p].Mass;
+    for(int k = 0; k < 3; k++) {m.Pos[k] = P[p].Pos[k]; m.Vel[k] = P[p].Vel[k];}
+    /* the softening computed from the current state (not the cache of the last active step), so a snapshot run (HBTSnapSoftening,
+       computed the same way from the snapshot) gets the same value */
+    m.H = (RestartFlag == 3) ? P[p].HBTSnapSoftening : compute_force_softening_kernel_radius(p);
+    m.U = (P[p].Type == 0) ? CellP[p].InternalEnergyPred : 0;
+    hbt_fof_members.push_back(m);
+}
+void hbt_fof_subfind(int num, void *groups, int ngroups)
+{
+    if(DumpFlag != 2 || num >= HBT_CATALOGUE_ONLY_FIRST)   /* as SUBFIND: no subhaloes at a snapshot written with DumpFlag 2 (a catalogue-only output is not one) */
+        {hbt_subfind(num, (group_properties *)groups, ngroups, hbt_fof_members.data(), (long)hbt_fof_members.size());}
+    std::vector<hbt_member_t>().swap(hbt_fof_members);
+}
+
 #endif
