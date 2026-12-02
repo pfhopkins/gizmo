@@ -644,11 +644,11 @@ extern "C" void gpu_nextnode_backup_suns(int n)
 
 /* ============================================================================
  * THE NODE DIRTY SET — see gpu_gravity_tree.h for why this shape and not a byte
- * array.  HOST ONLY: force_drift_node claims, under three different omp critical
- * sections and from serial callers, and gpu_node_dirty_bring_gravity_current
- * answers, between phases.  No kernel reads any of it, so its pages stay on the
- * host.  The claim is a relaxed atomic rather than a plain store because two
- * threads holding different locks can claim at once.
+ * array.  HOST ONLY: force_drift_node claims, from the threaded walks (each node
+ * under its own lock, so threads drifting different nodes claim at once) and from
+ * serial callers, and gpu_node_dirty_bring_gravity_current answers, between
+ * phases.  No kernel reads any of it, so its pages stay on the host.  The claim is
+ * a relaxed atomic rather than a plain store because several threads claim at once.
  * ========================================================================== */
 static unsigned int *nd_seen_   = NULL;   /* [cap] generation stamps, never cleared */
 static int          *nd_list_   = NULL;   /* [cap] compacted node indices */

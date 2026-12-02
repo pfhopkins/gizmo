@@ -56,6 +56,18 @@ static inline int analytic_gravity_adds_to(int i, int ii)
 #endif
 }
 
+/* The tidal tensor has no retained part: only a walk resets it, and a skipped walk keeps its last walk's tensor, analytic term
+   included. So the analytic tensor term goes only onto a tensor this gravity call rebuilt, also where analytic_gravity_adds_to
+   above lets the analytic forces onto skipped walks. */
+static inline int analytic_tidal_tensor_adds_to(int i, int ii)
+{
+#ifdef GRAVACCEL_RETAINED_ON_SKIPPED_WALK
+    return gravity_treewalk_candidate_prewalk(i, ii);
+#else
+    (void) i; (void) ii; return 1; /* analytic_gravity_adds_to already admits only rebuilt tensors (or, without self-gravity, zeroed ones) */
+#endif
+}
+
 /* parent routine which decides which (if any) analytic gravitational forces are applied */
 void add_analytic_gravitational_forces()
 {
@@ -258,7 +270,7 @@ void GravAccel_StaticPlummerSphere()
         P[i].GravAccel += dp * (-1.0 / pow(r2 + 1, 1.5));
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
         int k; double f=pow(1+r2, 1.5), f2=pow(1+r2, 2.5);
-        for(k=0;k<3;k++) {P[i].tidal_tensorps[k][k]-=1/f; int j; for(j=k;j<3;j++) {P[i].tidal_tensorps[k][j]+=3*dp[k]*dp[j]/f2;}}
+        if(analytic_tidal_tensor_adds_to(i, ii)) {for(k=0;k<3;k++) {P[i].tidal_tensorps[k][k]-=1/f; int j; for(j=k;j<3;j++) {P[i].tidal_tensorps[k][j]+=3*dp[k]*dp[j]/f2;}}}
 #endif
     }
 }
@@ -321,7 +333,7 @@ void GravAccel_StaticHernquist()
         P[i].GravAccel += dp * (-All.G * m / (r2*r));
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
         int k; double f0=All.G*HQ_Mtot, fa=f0*(2/f+1/r)/(r2*f*f), fxx=-f0/(r*f*f);
-        for(k=0;k<3;k++) {P[i].tidal_tensorps[k][k]+=fxx; int j; for(j=k;j<3;j++) {P[i].tidal_tensorps[k][j]+=fa*dp[k]*dp[j];}}
+        if(analytic_tidal_tensor_adds_to(i, ii)) {for(k=0;k<3;k++) {P[i].tidal_tensorps[k][k]+=fxx; int j; for(j=k;j<3;j++) {P[i].tidal_tensorps[k][j]+=fa*dp[k]*dp[j];}}}
 #endif
     }
 }

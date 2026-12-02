@@ -639,16 +639,24 @@ integertime get_timestep(int p,		/*!< particle index */
 
 
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    double tidal_mag = P[p].tidal_tensorps.frobenius_norm(); // can estimate time derivative here, via: dt_ttmag = (tidal_mag-P[p].tidal_tensor_mag_prev) / get_particle_timestep_in_physical(p);
-    double dt_tidalsoft = All.CourantFac * NUMDIMS * DMAX(DMAX(get_particle_timestep_in_physical(p, P), dt), All.MinSizeTimestep) * (tidal_mag+P[p].tidal_tensor_mag_prev) / (fabs(tidal_mag-P[p].tidal_tensor_mag_prev) + MIN_REAL_NUMBER);
+    double tidal_mag = P[p].tidal_tensorps.frobenius_norm();
+    if(tidal_mag != P[p].tidal_tensor_mag_prev) { /* a new tree walk measured the tensor: refresh its fractional change since the last measurement (steps that reuse the walk's force keep the last one) */
+        double tidal_mag_old = P[p].tidal_tensor_mag_prev;
+        P[p].tidal_tensor_frac_change = (tidal_mag_old > 0) ? fabs(tidal_mag - tidal_mag_old) / (tidal_mag + tidal_mag_old) : 0;
+        P[p].tidal_tensor_mag_prev = tidal_mag;
+    }
+    double dt_tidalsoft = All.CourantFac * NUMDIMS * DMAX(DMAX(get_particle_timestep_in_physical(p, P), dt), All.MinSizeTimestep) / (P[p].tidal_tensor_frac_change + MIN_REAL_NUMBER);
     if(((1 << P[p].Type) & (ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)) && (P[p].tidal_tensor_mag_prev>0 && All.Time>All.TimeBegin)) {dt = DMIN(dt, dt_tidalsoft);} // use as a timestep criterion for tidal-ags-active particles
-    P[p].tidal_tensor_mag_prev = tidal_mag; // save it (overwriting previous value)
     {
         double tt2 = P[p].tidal_tensorps.frobenius_norm_sq();
         double tracett = P[p].tidal_tensorps.trace(); /* compute numbers needed below */
         double H_eff = ForceSoftening_KernelRadius(p); /* get value to calculate H we need to use in the equations below */
-        if(tidal_mag > 0) {P[p].tidal_zeta *= -All.G*(H_eff-All.ForceSoftening[P[p].Type])/(2.*NUMDIMS*tt2 - 0 * 8.*M_PI*tracett*(All.G*P[p].Mass/pow(H_eff,NUMDIMS)));} else {P[p].tidal_zeta = 0;}
-        P[p].tidal_tensorps_prevstep = P[p].tidal_zeta * P[p].tidal_tensorps; /* save for next iteration in gravtree */
+        /* P[p].tidal_zeta is the raw kernel sum of this particle's last tree walk and stays unconverted until the next walk:
+           a step that reuses the last walk's force (ADAPTIVE_TREEFORCE_UPDATE) still comes here, so the conversion goes into a
+           local and is never stored back, which would apply it again on every such step */
+        double zeta = 0;
+        if(tidal_mag > 0) {zeta = P[p].tidal_zeta * (-All.G*(H_eff-All.ForceSoftening[P[p].Type])/(2.*NUMDIMS*tt2 - 0 * 8.*M_PI*tracett*(All.G*P[p].Mass/pow(H_eff,NUMDIMS))));}
+        P[p].tidal_tensorps_prevstep = zeta * P[p].tidal_tensorps; /* save for next iteration in gravtree */
     }
 #endif
 
@@ -1883,7 +1891,7 @@ void process_wake_ups(void)
 		bin = get_timestep_bin(ti_p2);
 #endif
 	    } else {
-		/* generic wakeup (sinks, merge, etc.): use highest active bin */
+		/* generic wakeup (sinks, merge, etc.): the highest bin active at the next kick, lowered below to one active now */
 		bin = max_time_bin_active;
 #ifdef WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP
 		if(P[i].wakeup == -1 || P[i].wakeup == -2) { /* merged or split cell: its new state sets its step, as for -4 */
@@ -1894,9 +1902,15 @@ void process_wake_ups(void)
 	    }
 	    if(bin > max_time_bin_active) {bin = max_time_bin_active;} /* must be active at next kick */
 	    if(bin >= binold) {bin = binold;} /* don't increase timestep */
+	    else {while(bin > 0 && !TimeBinActive[bin]) {bin--;}} /* and active now: the new step starts now, so it must end on its bin's schedule */
 
 	    if(bin != binold)
 	    {
+		/* Only the active set is drifted each step, so a particle woken here can still be behind the current
+		   time. Its old step ends now, so it is drifted to now first: moving its clock forward without the
+		   drift would drop that interval's motion and every predicted quantity. The neighbour indexes are told
+		   right after find_timesteps returns (run.cc). */
+		if(P[i].Ti_current < All.Ti_Current) {drift_particle(i, All.Ti_Current);}
 		integertime tstart = P[i].Ti_begstep + P[i].integertime_step(); /* the step this particle is actually on, which a previous demotion may have truncated below its bin length */
 #ifdef TURB_DRIVING
 		const integertime ti_previous_step_start = P[i].Ti_begstep;
@@ -1906,7 +1920,7 @@ void process_wake_ups(void)
 		integertime tend = All.Ti_Current;
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		const integertime old_midpoint = P[i].Ti_begstep + P[i].integertime_step() / 2;
-		const int new_step_starts_now = (P[i].Ti_current == All.Ti_Current) && TimeBinActive[bin] && (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a particle not drifted to now keeps the truncated step below, a bin not active now cannot be kicked, and a step an earlier wake-up truncated without a kick has no midpoint to continue from */
+		const int new_step_starts_now = (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a truncated step (a spawned element's first step, sink_swallow_and_kick.cc) has no midpoint to continue from */
 #endif
 
 		TimeBinCount[binold]--;
@@ -1935,7 +1949,7 @@ void process_wake_ups(void)
 		TimeBinCount[bin]++;
 		if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
 		P[i].TimeBin = bin;
-        if(TimeBinActive[bin]) {NumForceUpdate++;}
+		NumForceUpdate++;
 		n++;
 #ifdef TEST_WAKEUP_DUMP
 		printf("TEST_WAKEUP_DUMP woken step %lld ID %llu from %d to %d wakeup %d\n", (long long) All.NumCurrentTiStep, (unsigned long long) P[i].ID, binold, bin, (int) P[i].wakeup);
@@ -1952,7 +1966,7 @@ void process_wake_ups(void)
 		   below. Only the interval the old step really applied is undone, not the second half it
 		   never reached. (Finite-volume gas runs its first kick by time bin, so it gets the first
 		   half-kick but not this completion of the old step. A particle in the cases excluded above
-		   keeps the truncated step below and no kick.) */
+		   gets no kick.) */
 #ifdef MERGE_INACTIVE_PARENT_COMPLETES_STEP_WITH_OWN_RATES
 		const int old_step_completed_by_merge = P[i].MergeOldStepCompleted; P[i].MergeOldStepCompleted = 0; /* merge_particles_ij already brought the old step to now */
 #else
@@ -1964,15 +1978,10 @@ void process_wake_ups(void)
 #endif
 #endif
 		if(tend < tstart) {set_predicted_quantities_for_extra_physics(i);}
-		/* End the step at the current system time, so the interval the applied kick already covered is
-		   not integrated twice. dt_step stays authoritative, but is no longer a power-of-two bin length
-		   and so deliberately disagrees with TimeBin: a step must be read from integertime_step(), never
-		   derived from the bin. */
-		{
-		    integertime dt_truncated = All.Ti_Current - P[i].Ti_current;
-		    if(dt_truncated > 0) {P[i].Ti_begstep = P[i].Ti_current; P[i].dt_step = dt_truncated;}
-		    else {P[i].Ti_begstep = All.Ti_Current; P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);}
-		}
+		/* The old step ends at the current system time, so the interval the applied kick already covered is
+		   not integrated twice, and the new step starts there. A step is still read from integertime_step(),
+		   never derived from the bin. */
+		P[i].Ti_begstep = All.Ti_Current; P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
         /* a wakeup starts a new step for this particle, so freeze its dilation factor at the
            position it now holds, as a normal timestep assignment would. Where the old step was
@@ -1980,7 +1989,6 @@ void process_wake_ups(void)
            first; the interval of the new step is converted with the factor frozen here. */
         P[i].TimestepDilationFactor = return_timestep_dilation_factor(i, P);
 #endif
-		if(P[i].Ti_current < All.Ti_Current) {P[i].Ti_current=All.Ti_Current;}
 #ifdef TURB_DRIVING
 		turb_accel_refresh_for_new_step(i, ti_previous_step_start);
 #endif
@@ -2005,8 +2013,8 @@ void process_wake_ups(void)
 
 /* The particles the last process_wake_ups moved to a shorter step, and how many.  A wake-up changes how
    fast a particle moves without kicking it through the active list: it re-freezes the particle's dilation
-   factor, and under the finite-volume kick, which runs by active bin, a particle woken into a bin active
-   now is kicked with the active set although ActiveParticleList was built before it woke.  So the motion
+   factor, and under the finite-volume kick, which runs by active bin, a woken particle (always in a bin
+   active now) is kicked with the active set although ActiveParticleList was built before it woke.  So the motion
    bounds that hold these particles are raised over them once the first half-kick has run. */
 int particles_woken_last(const int **idx)
 {

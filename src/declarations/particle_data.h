@@ -86,9 +86,10 @@ extern ALIGN(32) struct particle_data
 #define COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
     SymmetricTensor2<MyFloat> tidal_tensorps;            /*!< tidal tensor (=second derivatives of grav. potential) */
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    MyFloat tidal_tensor_mag_prev;                       /*!< saved frobenius norm of the tidal tensor, from the previous timestep >*/
+    MyFloat tidal_tensor_mag_prev;                       /*!< frobenius norm of the tidal tensor at its latest measurement (tree walk) >*/
+    MyFloat tidal_tensor_frac_change;                    /*!< fractional change of that norm between its last two measurements, for the timestep >*/
     SymmetricTensor2<MyFloat> tidal_tensorps_prevstep;   /*!< save the entire tensor if this is active >*/
-    MyFloat tidal_zeta;                                  /*!< also need to calculate an analog of the ags zeta variable here >*/
+    MyFloat tidal_zeta;                                  /*!< raw kernel sum from the last tree walk; the timestep converts it into the zeta correction (an analog of the AGS zeta) without storing that back >*/
 #endif
 #ifdef PMGRID
     SymmetricTensor2<MyFloat> tidal_tensorpsPM;          /*!< for TreePM simulations, long range tidal field */

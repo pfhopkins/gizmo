@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <Kokkos_Core.hpp>
 #include <exception>
@@ -468,9 +469,90 @@ static void particle_storage_apply_placement(void *p, size_t nbytes, size_t part
     }
 }
 
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY && defined(KOKKOS_ENABLE_CUDA)
+/*! The bulk particle records (P, CellP) in ordinary page-aligned system memory with a host preferred-location hint, instead of
+ *  CUDA managed memory. On a GPU that reaches pageable memory through the host page tables (cudaDevAttrPageableMemoryAccess and
+ *  cudaDevAttrPageableMemoryAccessUsesHostPageTables both 1: the hardware path over a coherent link, as on Grace-Blackwell) the
+ *  device reads and writes the records in place, while host loops find them in their own memory; the first attribute alone would
+ *  also admit a software-managed path, which this storage is not meant for. Every other shared-space buffer is unchanged. Asked for
+ *  on a GPU without both, the storage is refused by name rather than served from managed memory. */
+static void *system_particle_buffers[4] = {};
+
+/* The two device attributes the storage needs: access to pageable memory at all, and access through the host page tables (the
+   hardware path over the coherent link, not a software-managed one); each is 1 or 0, -1 when it could not be read. */
+static int pageable_access = -1, pageable_access_host_page_tables = -1;
+
+static int node_reaches_pageable_memory(void)
+{
+    static int ok = -1;
+    if(ok < 0)
+    {
+        int dev = 0, a = 0, b = 0;
+        if(cudaGetDevice(&dev) == cudaSuccess)
+        {
+            if(cudaDeviceGetAttribute(&a, cudaDevAttrPageableMemoryAccess, dev) == cudaSuccess) {pageable_access = a ? 1 : 0;}
+            if(cudaDeviceGetAttribute(&b, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess) {pageable_access_host_page_tables = b ? 1 : 0;}
+        }
+        ok = (pageable_access == 1 && pageable_access_host_page_tables == 1) ? 1 : 0;
+    }
+    return ok;
+}
+
+static void *system_particle_alloc(size_t nbytes)
+{
+    if(!node_reaches_pageable_memory())
+    {
+        static int reported = 0;
+        if(!reported && ThisTask == 0)
+        {
+            reported = 1;
+            printf("GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY is set, but this GPU does not reach pageable system memory through the host "
+                   "page tables (cudaDevAttrPageableMemoryAccess = %d, cudaDevAttrPageableMemoryAccessUsesHostPageTables = %d; -1 = could "
+                   "not be read; both must be 1): the particle storage is not allocated.\n", pageable_access, pageable_access_host_page_tables);
+            fflush(stdout);
+        }
+        return NULL;
+    }
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE), rounded = ((nbytes + page - 1) / page) * page;
+    void *p = aligned_alloc(page, rounded);
+    if(!p) {return NULL;}
+    if(cuda_memory_advise(p, rounded, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId) != cudaSuccess) {free(p); return NULL;}
+    for(auto &slot : system_particle_buffers) {if(!slot) {slot = p; return p;}}
+    free(p);   /* more live particle arrays than the table holds: refuse rather than lose track of how to free one */
+    return NULL;
+}
+
+static int system_particle_release(void *ptr)
+{
+    for(auto &slot : system_particle_buffers) {if(slot == ptr) {slot = NULL; free(ptr); return 1;}}
+    return 0;
+}
+#endif
+
 extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_t particle_arena_bytes)
 {
     if(nbytes == 0) {return NULL;}
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY && defined(KOKKOS_ENABLE_CUDA)
+    if(particle_arena_bytes != 0)   /* the bulk particle records only; sidecars and every other buffer stay in shared space */
+    {
+        void *sp = system_particle_alloc(nbytes);
+        if(sp)
+        {
+            memset(sp, 0, nbytes);   /* first touch on the host, so the pages start in system memory */
+            particle_storage_placement_record(sp, PARTICLE_STORAGE_PLACEMENT_NONE);
+            static int reported = 0;
+            if(!reported && ThisTask == 0)
+            {
+                reported = 1;
+                printf("Particle storage: the particle records are in system memory with a host preferred-location hint "
+                       "(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY); rank 0's first buffer: %g MByte of %s.\n",
+                       (double) nbytes / (1024.0 * 1024.0), label ? label : "particle records");
+                fflush(stdout);
+            }
+        }
+        return sp;
+    }
+#endif
     /* kokkos_malloc THROWS on host-OOM; catch -> NULL so the caller's NULL-check
        (allocate.cc alloc_fail_local) fires instead of a hard terminate. The label
        names the buffer in the Kokkos allocation stream and any future OOM message. */
@@ -665,6 +747,9 @@ extern "C" void gpu_particles_uvm_free(void *ptr)
        the alloc does: that TU must not include <Kokkos_Core.hpp>. */
     if(ptr) {
         for(auto &r : particle_storage_placements) {if(r.buffer == ptr) {r.buffer = NULL; r.placement = PARTICLE_STORAGE_PLACEMENT_NONE;}}
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY && defined(KOKKOS_ENABLE_CUDA)
+        if(system_particle_release(ptr)) {return;}
+#endif
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);
     }
 }
