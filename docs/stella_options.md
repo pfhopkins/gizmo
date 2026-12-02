@@ -154,7 +154,7 @@ Checks (reports/sn_boundary_and_approach_dt.md; Stella builds before D71, when t
 
 Feedback is deposited after the closing kick, and the hydro pass is redone on feedback steps (gizmo2017 order). The redone
 pass no longer repeats the turbulent metal exchange, which is applied in the pass itself rather than by the kicks. Not
-combinable with MFV. Off in every Stella configuration (out of Config_stella_zoom.sh since 1694d0c79, STL-296). Adiabatic SN at 1 Msun: energy excess +0.96% (max) with mid-step
+combinable with MFV. Set in no Stella config (Config_stella_zoom.sh dropped it in 1694d0c79, STL-296). Adiabatic SN at 1 Msun: energy excess +0.96% (max) with mid-step
 deposit, +0.40% at the boundary.
 
 ## RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB: hydro recompute after every boundary deposit
