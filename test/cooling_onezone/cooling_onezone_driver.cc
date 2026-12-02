@@ -15,6 +15,9 @@
      h2eq   : nH T NH f Tdust fdg G0 zeta   f = equilibrium molecular mass fraction per neutral H in a dissociating field of G0
                                 Habing behind a column NH of hydrogen nuclei [cm^-2] (given in the dt column); T is the final
                                 gas temperature, NH the column the cell reports, zeta the cosmic-ray ionization rate [1/s]
+     h2est  : nH T NH f Tdust fdg G0   f = molecular fraction from the equilibrium estimator (COOL_MOLECFRAC=5) for neutral gas in a
+                                field of G0 Habing, in a cell whose own hydrogen column is NH [cm^-2] (given in the dt column);
+                                Tdust and fdg are the dust temperature and abundance its grain-surface formation rate takes
    GIZMO's own stdout chatter is diverted to a temp file. */
 #include <mpi.h>
 #include <unistd.h>
@@ -37,14 +40,16 @@ static struct gas_cell_data cell[1];
 /* internal energy of the cell at temperature T for its current molecular fraction */
 static void set_internal_energy(double T)
 {
-    const double rho_cgs = cell[0].Density * UNIT_DENSITY_IN_CGS;
     cell[0].InternalEnergy = cell[0].InternalEnergyPred = 1.5 * BOLTZMANN_CGS * T / (0.6 * PROTONMASS_CGS) / UNIT_SPECEGY_IN_CGS; /* placeholder for the first T(u) guess */
+#ifdef EOS_SUBSTELLAR_ISM /* otherwise the placeholder stands: the modes that need the energy need this equation of state */
+    const double rho_cgs = cell[0].Density * UNIT_DENSITY_IN_CGS;
     double cv, ne = cell[0].Ne, nH0 = 0, nHp = 0, nHe0, nHep, nHepp, mu, u = 0;
     for(int it = 0; it < 30; it++) {u = convert_temp_to_u(T, rho_cgs, 0, &cv, &ne, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, pp, cell); cell[0].Ne = ne;}
 #ifdef RADTRANSFER
     cell[0].HI = nH0; cell[0].HII = nHp;
 #endif
     cell[0].InternalEnergy = cell[0].InternalEnergyPred = u / UNIT_SPECEGY_IN_CGS;
+#endif
 }
 
 static void setup_cell(double nH, double T, double dt)
@@ -58,7 +63,12 @@ static void setup_cell(double nH, double T, double dt)
     integertime ti = (integertime)(dt / All.Timebase_interval); if(ti < 1) {ti = 1;}
     pp[0].dt_step = ti; {int b = 0; while(((integertime)1 << (b+1)) <= ti && b < TIMEBINS-1) {b++;} pp[0].TimeBin = b;}
     cell[0].Temperature = T; cell[0].Ne = (T > 2.e4) ? 1.2 : 1.e-4;
-    cell[0].MolecularMassFraction = cell[0].MolecularMassFraction_perNeutralH = (T < 1000.) ? 1. : 0.;
+#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM)
+    cell[0].MolecularMassFraction = (T < 1000.) ? 1. : 0.;
+#endif
+#ifdef COOL_MOLECFRAC_NONEQM
+    cell[0].MolecularMassFraction_perNeutralH = cell[0].MolecularMassFraction;
+#endif
 #ifdef RADTRANSFER
     const double eV_to_code = ELECTRONVOLT_IN_ERGS / UNIT_PRESSURE_IN_CGS, vol = mass / cell[0].Density;
     for(int k = 0; k < N_RT_FREQ_BINS; k++) {cell[0].Rad_E_gamma[k] = MIN_REAL_NUMBER;}
@@ -108,7 +118,7 @@ int main(int argc, char **argv)
         if(line[0] == '#' || line[0] == '\n') {continue;}
         double nH, T, dt;
         if(sscanf(line, "%lf %lf %lf", &nH, &T, &dt) < 3) {fprintf(stderr, "bad line: %s", line); return 1;}
-        setup_cell(nH, T, (strcmp(mode, "h2form") && strcmp(mode, "h2eq")) ? dt : 1.e-5);
+        setup_cell(nH, T, (strcmp(mode, "h2form") && strcmp(mode, "h2eq") && strcmp(mode, "h2est")) ? dt : 1.e-5);
         const double rho_code = cell[0].Density, rho_cgs = rho_code * UNIT_DENSITY_IN_CGS;
         if(!strcmp(mode, "lambda"))
         {
@@ -174,6 +184,19 @@ int main(int argc, char **argv)
             fprintf(out, "RESULT %.6g %.6g %.6e %.10e %.6g %.6g %.6g %.6e\n", nH, T1, NH, (double)cell[0].MolecularMassFraction_perNeutralH, Tdust, fdg, G0, Get_CosmicRayIonizationRate_cgs(0, pp, cell));
 #else
             fprintf(stderr, "h2eq needs the non-equilibrium H2 network and a radiative-transfer build\n"); return 1;
+#endif
+        }
+        else if(!strcmp(mode, "h2est"))
+        {
+#if (COOL_MOLECFRAC == 5) && !defined(COOL_MOLECFRAC_NONEQM) && !defined(RADTRANSFER) && !defined(GALSF_FB_FIRE_RT_LONGRANGE) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+            const double G0 = 10.; /* without a tracked field the estimator takes 1 Habing plus the background passed to it */
+            pp[0].NumNgb = 1; pp[0].KernelRadius = 1; pp[0].KernelRadius = (dt / nH) / UNIT_LENGTH_IN_CGS / pp[0].Get_Particle_Size(); /* cell size for the requested column */
+            const double NH = HYDROGEN_MASSFRAC * rho_cgs / PROTONMASS_CGS * pp[0].Get_Particle_Size() * UNIT_LENGTH_IN_CGS;
+            const double f = Get_Gas_Molecular_Mass_Fraction(0, T, 1., 0., G0 - 1., pp, cell);
+            const double fdg = 0.5 * (pp[0].Metallicity[0] / All.SolarAbundances[0]) * return_dust_to_metals_ratio_vs_solar(0, 0, pp, cell);
+            fprintf(out, "RESULT %.6g %.6g %.6e %.10e %.6g %.6g %.6g\n", nH, T, NH, f, 30., fdg, G0); /* 30 K is the dust temperature the estimator assumes in such a build */
+#else
+            fprintf(stderr, "h2est needs COOL_MOLECFRAC=5 in a build without radiative transfer or the non-equilibrium H2 network\n"); return 1;
 #endif
         }
         else {fprintf(stderr, "unknown mode %s\n", mode); return 1;}

@@ -13,7 +13,10 @@ cooling_onezone_driver.cc against its objects, and calls the production routines
   H2 shielding  in a dissociating field the equilibrium fraction balances that formation against photodissociation at
                 3.3e-11 G0 /s times the self-shielding function of Draine & Bertoldi (1996) as modified by Gnedin &
                 Draine (2014), evaluated at the column of H2 molecules, N_H2 = f N_H / 2.
-No simulation is run; the two builds are the only slow part.
+  H2 estimator  the equilibrium estimator of the molecular fraction (COOL_MOLECFRAC=5, in a cooling build without the
+                non-equilibrium network) solves the same balance in closed form, with its own dust abundance, cosmic-ray
+                rate and shielding weight, for the cell's own column.
+No simulation is run; the three builds are the only slow part.
 """
 
 import os
@@ -30,27 +33,29 @@ TEST_DIR = dirname(abspath(__file__))
 REPO = abspath(join(TEST_DIR, "..", ".."))
 PARAMS = join("..", "dust_temp_solvers", "dust_temp_solvers.params")  # any STARFORGE parameter file; relative, GIZMO truncates long paths
 RT_FLAGS = ("SINGLE_STAR_FB_RAD",)
+EQM_TEST = "isodisk_dmdispersion"  # a cooling configuration without the non-equilibrium H2 network or the molecular star formation criterion
+EQM_PARAMS = join("..", EQM_TEST, EQM_TEST + ".params")
 
 _drivers = {}
 
 
-def _driver(flags=()):
-    """Build GIZMO with the test's Config.sh plus flags and link the driver against it (once per pytest session)."""
-    if flags not in _drivers:
-        exe = join(TEST_DIR, "output", "cooling_onezone_driver" + variant_suffix(flags))
+def _driver(flags=(), config=TEST_NAME):
+    """Build GIZMO with a test's Config.sh plus flags and link the driver against it (once per pytest session)."""
+    if (config, flags) not in _drivers:
+        exe = join(TEST_DIR, "output", "cooling_onezone_driver" + ("" if config == TEST_NAME else "_" + config) + variant_suffix(flags))
         cwd = os.getcwd()
         os.chdir(REPO)
         try:
-            build_gizmo_for_test(TEST_NAME, extra_config_flags=flags, post_build=lambda: link_test_driver(join(TEST_DIR, "cooling_onezone_driver.cc"), exe))
+            build_gizmo_for_test(config, extra_config_flags=flags, post_build=lambda: link_test_driver(join(TEST_DIR, "cooling_onezone_driver.cc"), exe))
         finally:
             os.chdir(cwd)
         get_cooling_tables(TEST_DIR)
-        _drivers[flags] = exe
-    return _drivers[flags]
+        _drivers[(config, flags)] = exe
+    return _drivers[(config, flags)]
 
 
-def _run(flags, mode, cases, min_gas_temp=None):
-    args = [_driver(flags), PARAMS, mode] + ([str(min_gas_temp)] if min_gas_temp is not None else [])
+def _run(flags, mode, cases, min_gas_temp=None, config=TEST_NAME, params=PARAMS):
+    args = [_driver(flags, config), params, mode] + ([str(min_gas_temp)] if min_gas_temp is not None else [])
     stdin = "".join("%g %g %g\n" % c for c in cases)
     r = subprocess.run(args, input=stdin, capture_output=True, text=True, cwd=TEST_DIR)
     assert r.returncode == 0, "driver failed:\n%s" % r.stderr[-4000:]
@@ -93,10 +98,10 @@ def test_h2_formation_rate_per_hydrogen_nucleus():
     assert np.all(np.abs(rate / expected - 1) < 0.03), "H2 formation rate / (2 R n_H) = %s" % np.round(rate / expected, 4)
 
 
-def h2_self_shielding(N_H2, T):
+def h2_self_shielding(N_H2, T, w=0.035):
     """Draine & Bertoldi (1996) self-shielding function with the Gnedin & Draine (2014) weights, for thermal broadening only"""
     x, b5 = N_H2 / 5e14, np.sqrt(2) * 0.111 * np.sqrt(T)
-    return (1 - 0.035) / (1 + x / b5) ** 2 + 0.035 / np.sqrt(1 + x) * np.exp(-8.5e-4 * np.sqrt(1 + x))
+    return (1 - w) / (1 + x / b5) ** 2 + w / np.sqrt(1 + x) * np.exp(-8.5e-4 * np.sqrt(1 + x))
 
 
 def test_h2_photodissociation_equilibrium_shielded_by_h2_column():
@@ -109,3 +114,23 @@ def test_h2_photodissociation_equilibrium_shielded_by_h2_column():
     print("\nnH, N_H, f, f / expected: " + "  ".join("(%g, %.3g) %.4f: %.3f" % x for x in zip(nH, NH, f, f / expected)))
     assert np.all((expected > 3e-3) & (expected < 0.6)), "the cases left the partly molecular range: %s" % expected
     assert np.all(np.abs(f / expected - 1) < 0.05), "equilibrium H2 fraction / expected = %s" % np.round(f / expected, 3)
+
+
+def test_h2_equilibrium_estimator():
+    from scipy.optimize import brentq
+
+    zeta, w = 7.525e-16, 0.2  # the estimator's cosmic-ray destruction rate [1/s] and shielding weight
+    # Two unshielded cells and three where shielding lowers the dissociation rate by 20-25%. At stronger shielding the
+    # estimator's iteration stops after one secant step, up to a factor 2 below the root of its own equation, so
+    # those columns say nothing about the density and column it is given.
+    cases = [(1e3, 50.0, 1e12), (1e4, 50.0, 1e12), (1e2, 50.0, 3e19), (1e3, 50.0, 3e18), (1e3, 20.0, 3e18)]
+    r = _run(("COOL_MOLECFRAC=5",), "h2est", cases, config=EQM_TEST, params=EQM_PARAMS)
+    nH, T, NH, f, Tdust, fdg, G0 = r.T
+    expected = np.array([brentq(lambda x: 2 * grain_h2_coefficient(T[k], Tdust[k], fdg[k]) * nH[k] * (1 - x)
+                                - (3.3e-11 * G0[k] * h2_self_shielding(x * NH[k] / 2, T[k], w) + zeta) * x, 1e-12, 1.0) for k in range(len(f))])
+    shielding = h2_self_shielding(expected * NH / 2, T, w)
+    print("\nnH, N_H, shielding, f, f / expected: " + "  ".join("(%g, %.3g) %.3g, %.3e: %.3f" % x for x in zip(nH, NH, shielding, f, f / expected)))
+    thin = shielding > 0.99
+    assert thin.sum() == 2 and np.all((shielding[~thin] > 0.7) & (shielding[~thin] < 0.85)), "the cases are not two unshielded and three partly shielded ones: %s" % shielding
+    assert np.all(np.abs(f[thin] / expected[thin] - 1) < 0.02), "unshielded equilibrium H2 fraction / expected = %s" % np.round(f[thin] / expected[thin], 3)
+    assert np.all(np.abs(f[~thin] / expected[~thin] - 1) < 0.05), "partly shielded equilibrium H2 fraction / expected = %s" % np.round(f[~thin] / expected[~thin], 3)
