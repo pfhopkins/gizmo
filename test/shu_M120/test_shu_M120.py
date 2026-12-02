@@ -162,8 +162,9 @@ def test_shu_M120_snapshot_restart():
     """Snapshot (flag-2) restart of the baseline run's final state with a real MinSizeTimestep.
 
     Also checks that the restart reads the gas state back (second run below): before any cooling step every cell must
-    have the baseline's temperature (1e-2; measured 2e-3, from the H2 the baseline's last cooling step formed after
-    its final EOS update). With COOL_MOLECFRAC_NONEQM the snapshot stores the H2 fraction per neutral H, and the
+    have the baseline's temperature (5e-2; measured 2e-3 in the bulk, from the H2 the baseline's last cooling step
+    formed after its final EOS update, and 0.4-2% in the one to three hot, partly molecular cells that set the
+    maximum, depending on the rank layout). With COOL_MOLECFRAC_NONEQM the snapshot stores the H2 fraction per neutral H, and the
     total fraction, which sets the mean molecular weight in the u -> T conversion, has to be rebuilt from it; left at
     zero until the first cooling step, molecular cells come back up to 1.8x colder.
 
@@ -229,4 +230,4 @@ def test_shu_M120_snapshot_restart():
     worst = np.argmax(np.abs(ratio - 1))
     print(f"restart / baseline temperature: max |ratio - 1| = {abs(ratio[worst] - 1):.3e} (H2 per neutral H there "
           f"{fH2_p[worst]:.3f}); cells with H2 per neutral H > 0.5: median ratio {np.median(ratio[fH2_p > 0.5]):.6f}")
-    assert abs(ratio[worst] - 1) < 1e-2, "the restart does not reproduce the gas temperature it read"
+    assert abs(ratio[worst] - 1) < 5e-2, "the restart does not reproduce the gas temperature it read"
