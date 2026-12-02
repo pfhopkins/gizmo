@@ -382,6 +382,21 @@
 #error "Stella (GALSF_RESOLVEDISM_SAMPLE_IMF): GALSF_SFR_CRITERION supports only bit 64 (Jeans mass) in Stella"
 #endif
 #endif
+/* gku_stella_dev's names for behaviour stella_dev always has: required in Stella builds, no off path (GKS-243) */
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL)
+#if defined(GALSF_RESOLVEDISM_FB) && !defined(GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS)
+#error "stella_dev has no off path for GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS; set it (same name as gku)"
+#endif
+#if !defined(GALSF_RESOLVEDISM_EVENT_LOGS)
+#error "stella_dev has no off path for GALSF_RESOLVEDISM_EVENT_LOGS; set it (same name as gku)"
+#endif
+#if defined(GALSF_RESOLVEDISM_PHOTOION) && !defined(GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP)
+#error "stella_dev has no off path for GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP; set it (same name as gku)"
+#endif
+#if defined(GALSF_RESOLVEDISM_TYPE_IA) && !defined(GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER)
+#error "stella_dev has no off path for GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER; set it (same name as gku)"
+#endif
+#endif
 
 
 /* set default modules for different cosmic ray transport settings/packages */

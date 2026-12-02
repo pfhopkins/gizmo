@@ -38,3 +38,7 @@ MULTIPLEDOMAINS=16
 EVALPOTENTIAL
 STOP_WHEN_BELOW_MINTIMESTEP
 OUTPUT_ENERGY_STEP_TRACE                 % energy step trace (gizmo.conservation_trace)
+## -- gku_stella_dev names of always-on Stella behaviour --
+GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS   % required in Stella builds (no off path; gku name)
+GALSF_RESOLVEDISM_EVENT_LOGS             % required in Stella builds (no off path; gku name)
+GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER % required with GALSF_RESOLVEDISM_TYPE_IA (no off path; gku name)

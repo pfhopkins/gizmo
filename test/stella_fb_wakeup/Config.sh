@@ -44,3 +44,8 @@ WAKEUP_GATE_AUDIT
 OUTPUT_ENERGY_STEP_TRACE                 % energy step trace (gizmo.conservation_trace)
 HYDRO_EXACT_PAIR_FLUX_EXCHANGE      % cross-timebin pair fluxes exchanged exactly (Uli 2026-11-21: the feedback tests run with it)
 HYDRO_TIMESTEP_FROM_PAIR_FORCE
+## -- gku_stella_dev names of always-on Stella behaviour --
+GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS   % required in Stella builds (no off path; gku name)
+GALSF_RESOLVEDISM_EVENT_LOGS             % required in Stella builds (no off path; gku name)
+GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP    % required with GALSF_RESOLVEDISM_PHOTOION (no off path; gku name)
+GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER % required with GALSF_RESOLVEDISM_TYPE_IA (no off path; gku name)

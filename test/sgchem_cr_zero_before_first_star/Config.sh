@@ -129,3 +129,8 @@ WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP             % a cell woken by a merge, a sp
 RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED     % a feedback deposit raises the receiver's signal speed to the post-injection value (STL-183, STL-559)
 GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY   % fresh start: an IC Metallicity sets the total Z of the solar element pattern (STL-468, Uli 2026-11-29)
 GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT   % radiation pressure and photon caps on disjoint bands: LW not counted again inside UV, NUV 3.4-6 eV (STL-401; no ionising momentum)
+## -- gku_stella_dev names of always-on Stella behaviour --
+GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS   % required in Stella builds (no off path; gku name)
+GALSF_RESOLVEDISM_EVENT_LOGS             % required in Stella builds (no off path; gku name)
+GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP    % required with GALSF_RESOLVEDISM_PHOTOION (no off path; gku name)
+GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER % required with GALSF_RESOLVEDISM_TYPE_IA (no off path; gku name)

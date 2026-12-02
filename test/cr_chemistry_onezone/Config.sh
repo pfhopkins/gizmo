@@ -114,3 +114,8 @@ STELLA_SELFCHECK
 COSMIC_RAY_FLUID
 CRFLUID_DIFFUSION_MODEL=0
 CRFLUID_SPEEDOFLIGHT_REDUCTION=(1.e8/C_LIGHT_CGS)
+## -- gku_stella_dev names of always-on Stella behaviour --
+GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS   % required in Stella builds (no off path; gku name)
+GALSF_RESOLVEDISM_EVENT_LOGS             % required in Stella builds (no off path; gku name)
+GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP    % required with GALSF_RESOLVEDISM_PHOTOION (no off path; gku name)
+GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER % required with GALSF_RESOLVEDISM_TYPE_IA (no off path; gku name)

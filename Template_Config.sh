@@ -309,6 +309,10 @@
 #GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN # a gas merge keeps the SF cooldown mass-weighted and the spawn block if either cell has it (STL-429); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #OUTPUT_MERGE_SF_COOLDOWN_COUNTS # diagnostic: counts gas merges with an SF cooldown or spawn block on either cell, printed per merge pass (STL-429)
 #GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY # fresh start: an IC Metallicity sets the total Z of the solar element pattern instead of InitMetallicity (STL-468); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
+#GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS # metal mass by source (SN, AGB, winds, Type Ia); gku: extra passive metal slots, here CellP.MetalMassFrom and the MetalOrigin block; required with GALSF_RESOLVEDISM_FB in Stella builds (no off path) (gku_stella_dev name)
+#GALSF_RESOLVEDISM_EVENT_LOGS # per-event logs SNinfo, AGBinfo, WINDinfo, IMFinfo, sfr_rism; required in Stella builds (no off path) (gku_stella_dev name)
+#GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP # every live ionising star solves at every step, overlaps in star ID order (the GALSF_RESOLVEDISM_PHOTOION scheme); required with it in Stella builds (no off path) (gku_stella_dev name)
+#GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER # each Type Ia is the table's M_Ch of Ia matter: the white dwarf plus M_Ch - M_WD of receiver gas turned into Ia composition in place; required with GALSF_RESOLVEDISM_TYPE_IA in Stella builds (no off path) (gku_stella_dev name)
 #SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE # sink builds outside SINGLE_STAR_SINK_DYNAMICS (BH promotion, FIRE BHs) maintain the tree through swallow rearranges (STL-467); off by default (upstream); not in the Stella configs (no sink macros in Stella, 2026-12-02)
 ## note: convergent flow (bit 2) and Jeans mass (bit 64) criteria use GALSF_SFR_CRITERION bitflag
 ## with GALSF_RESOLVEDISM-specific implementations (Particle_DivVel, FacSfThreshMJ param)
