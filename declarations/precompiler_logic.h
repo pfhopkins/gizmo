@@ -929,7 +929,7 @@
 #if defined(SPECIAL_POINT_MOTION) || defined(GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE)
 #error "STARS_APPROACH_TIMESTEP: SPECIAL_POINT_MOTION and GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE use the sink node moments"
 #endif
-#else
+#elif !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || defined(SINK_APPROACH_TIME_TRACKED) /* no unused implicit sink macros in Stella (Uli 2026-12-02) */
 #define SINK_APPROACH_SOURCE_SOFTENING SinkParticle_GravityKernelRadius
 #endif
 #if defined(STARS_INTEGRATED_BY_RUMI) && defined(GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE)
@@ -1072,7 +1072,7 @@
 /* the thermodynamics follows gas into the optically thick regime (cooling not restricted to optically thin gas, the infrared
    radiation that traps it, or a barotropic equation of state), so a collapsing core stalls at the opacity limit: sink formation
    (sfr_eff.cc) and sink capture (sink.cc) both ask this one question, after every block above that can switch on one of its inputs */
-#if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC)
+#if ((defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC)) && !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) /* no implicit sink macros in Stella (Uli 2026-12-02) */
 #define SINK_OPACITY_LIMIT_THERMODYNAMICS
 #endif
 
@@ -1604,7 +1604,9 @@
 #define NUM_METAL_SPECIES (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS)
 #endif
 #define AGE_TRACER_OFFSET (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES) /* first enrichment-age-tracer slot in Metallicity[] */
+#if !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) || defined(STARFORGE_FEEDBACK_TRACERS) /* no implicit STARFORGE macros in Stella (Uli 2026-12-02) */
 #define STARFORGE_FEEDBACK_TRACER_OFFSET (AGE_TRACER_OFFSET+NUM_AGE_TRACERS) /* first feedback-tracer slot in Metallicity[] */
+#endif
 #endif // METALS //
 
 
