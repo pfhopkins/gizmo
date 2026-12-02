@@ -778,6 +778,15 @@ The GIZMO code package includes various .c and .h files, folders with different 
 
 + **Config.sh**: This file contains a number of compile-time options, which determine the type of simulations, physics included -- most everything you need to control at compile time. Once you've got the libraries linked and Makefile.systype set for your machine, all different types of simulations will just amount to changing settings in Config.sh (as well as the run-time initial conditions and paramterfiles, of course). On another page, we explain these options. 
 
++ **CMakeLists.txt** (optional, instead of the Makefile): `src/CMakeLists.txt` builds the same code with CMake. `Config.sh` stays the place where options are chosen, and the source files compiled are the ones the Makefile's lists name for that `Config.sh` (read from the Makefile itself, so the two cannot drift apart); `GIZMO_config.h` and `compile_time_info.cc` are written to the build directory. Machine settings are the usual CMake variables (`CMAKE_CXX_COMPILER`, `CMAKE_CXX_FLAGS`, `Kokkos_ROOT`, `FFTW_ROOT` or the environment's `FFTW_HOME`); `src/CMakePresets.json` holds a generic preset and presets matching some machine blocks of the Makefile. For example:
+
+        cmake -S src --preset generic -DGIZMO_CONFIG=$PWD/src/Config.sh -DKokkos_ROOT=/path/to/kokkos
+        cmake --build build -j 8
+
+    Leave `CMAKE_BUILD_TYPE` empty: the compiler flags are `CMAKE_CXX_FLAGS` alone, as `OPTIMIZE` in a machine block (a build type adds its own, e.g. `-O3 -DNDEBUG` for Release). The build information printed at start-up (branch, commit, host) is taken when CMake configures: after a commit, configure again (`cmake build`) before building.
+
+    A `Config.sh` that needs HYPRE, SUNDIALS (CHIMES), Grackle or SkyNet is built with the Makefile.
+
 
 <a name="tutorial-running"></a>
 ## Starting and Running the Code 

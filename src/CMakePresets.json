@@ -1,0 +1,35 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "generic",
+      "description": "MPI compiler wrappers on PATH; Kokkos found through Kokkos_ROOT, HDF5/FFTW through their usual variables",
+      "binaryDir": "${sourceDir}/../build",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "mpicxx",
+        "CMAKE_C_COMPILER": "mpicc",
+        "CMAKE_CXX_FLAGS": "-O2 -g -Wall"
+      }
+    },
+    {
+      "name": "orion-kokkos",
+      "description": "MPCDF Orion, Kokkos OpenMP backend: flags of Orion_Kokkos in the Makefile; Kokkos_ROOT from KOKKOS_HOME_ORION",
+      "inherits": "generic",
+      "binaryDir": "${sourceDir}/../build-orion",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS": "-O2 -funroll-loops -g -Wall",
+        "Kokkos_ROOT": "$env{KOKKOS_HOME_ORION}"
+      }
+    },
+    {
+      "name": "rusty-genoa",
+      "description": "Flatiron Rusty AMD Genoa nodes, Kokkos OpenMP backend: flags of RUSTY_GENOA in the Makefile; Kokkos_ROOT defaults to $HOME/opt/kokkos-openmp",
+      "inherits": "generic",
+      "binaryDir": "${sourceDir}/../build-rusty",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS": "-O2 -funroll-loops -g -Wall",
+        "Kokkos_ROOT": "$env{HOME}/opt/kokkos-openmp"
+      }
+    }
+  ]
+}

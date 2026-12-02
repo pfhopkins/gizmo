@@ -19,6 +19,7 @@ src/.build_clean_stamp
 /src/Makefile.systype.*
 /src/compiler_test_stdout
 /src/compiler_test_stderr
+/build*/
 
 # Loose test/run artifacts in src/ (and legacy repo-root copies)
 /src/TREECOOL
