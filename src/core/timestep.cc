@@ -1675,11 +1675,12 @@ void process_wake_ups(void)
 		}
 #endif
 	    } else {
-		/* generic wakeup (sinks, merge, etc.): use highest active bin */
+		/* generic wakeup (sinks, merge, etc.): the highest bin active at the next kick, lowered below to one active now */
 		bin = max_time_bin_active;
 	    }
 	    if(bin > max_time_bin_active) {bin = max_time_bin_active;} /* must be active at next kick */
 	    if(bin >= binold) {bin = binold;} /* don't increase timestep */
+	    else {while(bin > 0 && !TimeBinActive[bin]) {bin--;}} /* and active now: the new step starts now, so it must end on its bin's schedule */
 
 	    if(bin != binold)
 	    {
@@ -1697,7 +1698,7 @@ void process_wake_ups(void)
 		integertime tend = All.Ti_Current;
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		const integertime old_midpoint = P[i].Ti_begstep + P[i].integertime_step() / 2;
-		const int new_step_starts_now = TimeBinActive[bin] && (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a bin not active now cannot be kicked, and a truncated step (a spawned element's first step, sink_swallow_and_kick.cc) has no midpoint to continue from */
+		const int new_step_starts_now = (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a truncated step (a spawned element's first step, sink_swallow_and_kick.cc) has no midpoint to continue from */
 #endif
 
 		TimeBinCount[binold]--;
@@ -1726,7 +1727,7 @@ void process_wake_ups(void)
 		TimeBinCount[bin]++;
 		if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
 		P[i].TimeBin = bin;
-        if(TimeBinActive[bin]) {NumForceUpdate++;}
+		NumForceUpdate++;
 		n++;
 		WokenParticles.push_back(i);
 
@@ -1773,8 +1774,8 @@ void process_wake_ups(void)
 
 /* The particles the last process_wake_ups moved to a shorter step, and how many.  A wake-up changes how
    fast a particle moves without kicking it through the active list: it re-freezes the particle's dilation
-   factor, and under the finite-volume kick, which runs by active bin, a particle woken into a bin active
-   now is kicked with the active set although ActiveParticleList was built before it woke.  So the motion
+   factor, and under the finite-volume kick, which runs by active bin, a woken particle (always in a bin
+   active now) is kicked with the active set although ActiveParticleList was built before it woke.  So the motion
    bounds that hold these particles are raised over them once the first half-kick has run. */
 int particles_woken_last(const int **idx)
 {
