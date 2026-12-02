@@ -135,7 +135,7 @@ SNinfo.txt gains columns 21-26 and AGBinfo.txt gains columns 19-24. They hold th
 (n_H, T, kernel radius, NumNgb), the birth density, and the birth density at the current scale factor.
 Details: docs/stella_death_log.md.
 
-## STARS_APPROACH_TIMESTEP: approach-time step for stars
+## STARS_APPROACH_TIMESTEP: approach-time step for stars (not part of Stella)
 
 Type-4 stars also take STARFORGE's two-body step: dt <= sqrt(2 eta) 0.3 / (1/t_approach + 1/t_freefall), with
 t_approach = r/|dv| and t_freefall = sqrt(r^3 / G (m1 + m2)) to the nearest star (softened r). The gravity walk fills both
@@ -143,8 +143,8 @@ times (Min_Sink_Approach_Time, Min_Sink_Freefall_time; stars are the "special" t
 is no extra walk. Comoving runs convert them to physical time. With KETJU, a chain member ignores its own chain partners
 within the region radius (MSTAR integrates them); it is still limited by approaching stars outside the chain.
 Without it, star encounters are resolved only by MaxStellarTimestep. Not combinable with sinks, STARS_HERMITE_DIRECT_GRAVITY
-or STARS_INTEGRATED_BY_RUMI. On by default in every Stella build with single stars (GALSF_RESOLVEDISM_SAMPLE_IMF), set in
-declarations/precompiler_logic.h; skipped where one of those is set; opt out with STARS_APPROACH_TIMESTEP_OFF.
+or STARS_INTEGRATED_BY_RUMI. Not part of Stella (Uli 2026-12-02, D71): no Stella config sets it and Stella builds no longer
+turn it on by default; the flag stays available for explicit non-Stella use.
 
 Checks (reports/sn_boundary_and_approach_dt.md): 1 + 10 Msun flyby, eps = b = 0.033 pc, v = 3 km/s, cloud build. With a
 50 kyr step cap the deflection is 0.31 deg off and dE/E = -4e-3; with no cap 63 deg off. With the switch, 0.002 deg and
