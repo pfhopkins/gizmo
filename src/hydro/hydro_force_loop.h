@@ -504,7 +504,7 @@ struct HydroForceSpec
             neighbor.P, neighbor.CellP,
             neighbor.TimeBinActive_ptr,
             neighbor.need_wakeup_ptr,
-            neighbor.wakeup_dirty_ptr);
+            neighbor.wakeup_dirty_ptr, 1);
     }
 
     /* Host writebacks (post-dispatch). Body in hydro_force_loop.cc.

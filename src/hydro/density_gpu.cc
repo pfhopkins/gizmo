@@ -91,9 +91,7 @@
        kout[aa]                            — per-active output (flux deltas, MaxSignalVel, etc.)
      j-side (neighbors, indexed by j = neighbors[idx]):
        P_gpu[j].wakeup                     — HYDRO_ATOMIC_MAX
-     #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-       CellP_gpu[j].dMass                  — HYDRO_ATOMIC_ADD
-     #endif
+     (no MFV mass flux to j: the hydro pass already moved it this step)
      scalar:
        *NeedToWakeup                       — HYDRO_ATOMIC_STORE on wakeup trigger
 
@@ -411,7 +409,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 memset(&Fluxes, 0, sizeof(Fluxes));
                 hydro_accumulate_neighbor(local, out, kernel, Fluxes, j,
                                           local.dt_hydrostep_i, kp, kc,
-                                          kTimeBinActive, kNeedWakeup, kWakeupDirty);
+                                          kTimeBinActive, kNeedWakeup, kWakeupDirty, 0);
             }
 
             /* Store output for this particle */
@@ -429,21 +427,17 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
     if(*d_NeedToWakeup) NeedToWakeupParticles_local = 1;
 
     /* SPARSE scatter (replaces former full-num_total loop). The kernel writes
-     * only P_gpu[j].wakeup (atomic_max) and, MFV-only, CellP_gpu[j].dMass
-     * (atomic_add) — and only for j's that appear in the CSR neighbors[].
+     * only P_gpu[j].wakeup (atomic_max) — and only for j's that appear in the CSR neighbors[].
      * Walk the host-side CSR directly; idempotent assignment makes duplicate
      * j's across active-i ranges correct without a dedupe pass.
-     * Ghost writeback below handles MPI communication of these deltas. */
+     * Marks on ghost copies are not sent back to their owners on this path. */
     for(int64_t idx = 0; idx < csr_total_pairs; idx++) {
         int j = csr_neighbors_host[idx];
         P_host[j].wakeup = P_gpu[j].wakeup;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        CellP_host[j].dMass = CellP_gpu[j].dMass;
-#endif
     }
 
     /* Cleanup SharedSpace (P/CellP owned by arena — do NOT free here).
-     * The scatter above syncs wakeup+dMass; any other arena-side writes by
+     * The scatter above syncs wakeup; any other arena-side writes by
      * the kernel may be unscattered, so invalidate to force the next kernel
      * to re-acquire from host. */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
