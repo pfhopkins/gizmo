@@ -1,7 +1,7 @@
-"""SGCHEM through the standard cooling path (cooling/cooling.cc, Stella Config without COOLING_OPERATOR_SPLIT, with
-SINK_THERMALFEEDBACK). The driver builds a real cell with begrun() on a small Stella box and checks that the cooling path
-stores the solver's energy, deposits sink thermal energy, applies unsplit hydro heating, and returns the chemistry's electron
-abundance. With SGCHEM_LEGACY_COOLING the last three fail: the legacy path bypasses them.
+"""SGCHEM through the standard cooling path (cooling/cooling.cc, Stella Config without COOLING_OPERATOR_SPLIT). The driver
+builds a real cell with begrun() on a small Stella box and checks that the cooling path stores the solver's energy, applies
+unsplit hydro heating, and returns the chemistry's electron abundance. No sinks in a Stella build (STL-628): the driver's
+SINK_THERMALFEEDBACK checks are not compiled. With SGCHEM_LEGACY_COOLING the last two fail: the legacy path bypasses them.
 sgchem_cooling_path_net15/16/3 run the same checks with other networks; sgchem_cooling_path_production on the production path.
 """
 

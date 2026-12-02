@@ -32,8 +32,6 @@ GALSF_SFR_CRITERION=(64)       % Jeans mass only (Hu & Sternberg 2023): M_J < N_
 COOLING
 SGCHEM
 SGCHEM_FORTRAN                % legacy Fortran backend (SGCHEM alone = C++/CVODE)
-SINK_PARTICLES                  % sink thermal feedback through the cooling path
-SINK_THERMALFEEDBACK
 CHEMISTRYNETWORK=3
 CO_SHIELDING
 WSS_CIE_COOL
