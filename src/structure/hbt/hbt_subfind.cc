@@ -376,4 +376,328 @@ int hbt_next_catalogue_only_number(double scheduled)
     return n;
 }
 
+/* Spherical-overdensity masses (collective): for every group position gpos (3 per group, valid on task 0; sent to all) the radius at
+   which the mean density of ALL particles inside equals rho[d] (comoving; <= 0: not computed), and the mass inside it. Every task
+   builds a tree of its particles; the radii of all groups are searched together: masses of all tasks are added, then every task takes
+   the same search step (hbt_so_core.h: GADGET-4's bisection and final rules). guess: group mass for GADGET-4's first bracket, 0 = not
+   computed (GADGET-4: a group without subhalo); mfloor: 5 mean particle masses of the group (task 0). Results on task 0: som, sor[nd * g + d]. */
+static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vector<double> &guess, std::vector<double> &mfloor, const double *rho, int nd, double box, std::vector<double> &som, std::vector<double> &sor, long long *nrounds)
+{
+    *nrounds = 0; som.assign((size_t)(nd * ng) + 1, 0.); sor.assign((size_t)(nd * ng) + 1, 0.);
+    if(ng <= 0 || 3 * ng > INT_MAX / 2) {return;}
+    gpos.resize(3 * (size_t)ng + 3); guess.resize((size_t)ng + 1); mfloor.resize((size_t)ng + 1);
+    MPI_Bcast(gpos.data(), (int)(3 * ng), MPI_DOUBLE, 0, MPI_COMM_WORLD); MPI_Bcast(guess.data(), (int)ng, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(mfloor.data(), (int)ng, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    hbt_tree_storage T;
+    {
+        const size_t n = (size_t)NumPart; std::vector<double> x(3 * n + 3), m(n + 1), zero(n + 1, 0.); std::vector<long> idx(n + 1);
+        for(size_t i = 0; i < n; i++)   /* masses summed in double, in the tree's fixed order on each task, then over tasks */
+        {
+            for(int k = 0; k < 3; k++) {double y = P[i].Pos[k]; if(box > 0) {y -= box * floor(y / box); if(y >= box) {y = 0;}} x[3 * i + k] = y;}
+            m[i] = P[i].Mass; idx[i] = (long)i;
+        }
+        hbt_particles q; q.pos = x.data(); q.vel = x.data(); q.mass = m.data(); q.h = zero.data(); q.utherm = zero.data();
+        T.build(q, 0., idx.data(), (long)n, 8);
+    }
+    const hbt_tree_view tv = T.view();
+    const double rmax = (box > 0) ? 0.49 * box : 1e30, h0 = All.Hubble_H0_CodeUnits;
+    std::vector<hbt_so_state> st((size_t)(nd * ng)); std::vector<double> mloc((size_t)(nd * ng)), mtot((size_t)(nd * ng));
+    for(long long g = 0; g < ng; g++) {for(int d = 0; d < nd; d++)
+    {
+        const double rg = (rho[d] > 0 && guess[g] > 0 && h0 > 0) ? cbrt(All.G * guess[g] / (100. * h0 * h0)) : 0;   /* GADGET-4: comoving, with H0 */
+        st[nd * g + d] = hbt_so_start(rg, rmax);
+    }}
+    for(long long active = 1; active > 0;)
+    {
+        for(size_t i = 0; i < st.size(); i++) {mloc[i] = (st[i].phase == 0) ? hbt_so_mass_within(tv, gpos.data() + 3 * (i / nd), st[i].r, box) : 0;}
+        MPI_Allreduce(mloc.data(), mtot.data(), (int)st.size(), MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        active = 0;
+        for(size_t i = 0; i < st.size(); i++) {active += hbt_so_bisect_step(&st[i], mtot[i], rho[i % nd]);}
+        (*nrounds)++;
+    }
+    long long nunconv = 0;
+    for(size_t i = 0; i < st.size(); i++) {hbt_so_result(&st[i], rho[i % nd], mfloor[i / nd], &som[i], &sor[i]); nunconv += (st[i].phase == 3 && guess[i / nd] > 0);}
+    if(ThisTask == 0 && nunconv > 0) {printf("SUBFIND_HBT: WARNING: %lld spherical-overdensity searches did not converge in 10000 steps and are written as 0 (GADGET-4 stops the run)\n", nunconv);}
+}
+
+void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem)
+{
+    const double t0 = my_second();
+    hbt_sf_err = 0;
+#ifdef BOX_PERIODIC
+    const double box = All.BoxSize;
+#else
+    const double box = 0;
+#endif
+    parallel_sort(mem, nmem, sizeof(hbt_member_t), hbt_sf_member_cmp);   /* global (group, type, key) order: task order = group order */
+    std::vector<char> gmem, gsfr; std::vector<float> sfr(ngroups > 0 ? ngroups : 1, 0.f);
+#ifdef GALSF
+    for(int g = 0; g < ngroups; g++) {sfr[g] = (float)Grp[g].Sfr;}
+#endif
+    hbt_sf_gather(mem, nmem, sizeof(hbt_member_t), gmem);
+    hbt_sf_gather(sfr.data(), ngroups, sizeof(float), gsfr);
+    long long ngtot = 0, nloc = ngroups;
+    MPI_Allreduce(&nloc, &ngtot, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(hbt_sf_err) {gizmo_exit_bad_stop_if_requested("hbt_subfind:gather"); return;}   /* set on every task (hbt_sf_gather) */
+
+    /* parameters of the kernels (all tasks) */
+    hbt_unbind_params up = hbt_unbind_params_default();
+    up.G = All.G; up.box = box;
+    if(All.ComovingIntegrationOn) {up.fac_vel_to_phys = 1. / All.Time; up.fac_hubbleflow = hubble_function(All.Time); up.fac_comov_to_phys = All.Time;}
+    hbt_group_params gp = hbt_group_params_default(); gp.min_len = All.DesLinkNgb;
+    hbt_tree_params tp = hbt_tree_params_default(); tp.theta = HBT_TREE_THETA;
+    const hbt_gizmo_pair_potential phi{};   /* the Kokkos backend of hbt_kokkos.cc is compiled for this kernel and no other */
+    hbt_history_params hp = hbt_history_params_default();
+
+    /* task 0: members in global order, previous subhalo of every member, target task of every group */
+    const hbt_member_t *M = (const hbt_member_t *)gmem.data(); const float *SFR = (const float *)gsfr.data();
+    long long nm = 0, nprev = 0, nlarge = 0; int prevnum = -1; char fname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
+    std::vector<double> pos, vel, mass; std::vector<int> type; std::vector<long long> gfirst;
+    long long n_exact = 0, n_lineage = 0, n_unbound = 0, n_stopped = 0, n_new = 0;
+    struct xmem {double pos[3], vel[3], mass, h, u; long long psub, psize; int type, grnr;};   /* what the processing task needs of a member */
+    std::vector<xmem> sendbuf; std::vector<int> target, cnt(NTask, 0), dsp(NTask, 0);
+    std::vector<hbt_key_t> tk; std::vector<long long> tsub, trank, sublen; std::vector<long> pidxv;   /* previous catalogue's table; table entry of every member with a previous subhalo (task 0) */
+    auto setup = [&]() -> void
+    {
+        nm = (ngtot > 0) ? (long long)(gmem.size() / sizeof(hbt_member_t)) : 0;
+        /* gfirst[g] = first member of group g (0-based; group numbers in the members are 1-based) */
+        pos.resize(3 * (size_t)nm + 3); vel.resize(3 * (size_t)nm + 3); mass.resize((size_t)nm + 1); type.resize((size_t)nm + 1); gfirst.assign((size_t)ngtot + 2, 0);
+        for(long long i = 0; i < nm; i++)
+        {
+            for(int k = 0; k < 3; k++) {pos[3 * i + k] = M[i].Pos[k]; vel[3 * i + k] = M[i].Vel[k];}
+            mass[i] = M[i].Mass; type[i] = M[i].Type;
+            if(M[i].GrNr < 1 || M[i].GrNr > ngtot || (i > 0 && M[i].GrNr < M[i - 1].GrNr) || M[i].Type < 0 || M[i].Type > 5) {printf("SUBFIND_HBT: members not in group order\n"); HBT_SF_FAIL(1198); return;}
+            gfirst[M[i].GrNr]++;   /* count of group g = GrNr - 1 in slot g + 1 */
+        }
+        for(long long g = 0; g < ngtot; g++) {gfirst[g + 1] += gfirst[g];}   /* exclusive prefix sums: gfirst[0] = 0, gfirst[ngtot] = nm */
+
+        /* previous catalogue: the nearest earlier one that has subhaloes (a FOF-only or a later-time file is passed over) */
+        for(int k : hbt_previous_catalogues(num))
+        {
+            if(prevnum >= 0) {break;}
+            snprintf(fname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s/groups_%03d/fof_subhalo_tab_%03d.hdf5", All.OutputDir, k, k);
+            FILE *fd = fopen(fname, "r"); if(!fd) {continue;}
+            fclose(fd);
+            nprev = hbt_sf_read_previous(fname, All.Time, tk, tsub, trank, sublen);
+            if(hbt_sf_err) {return;}
+            if(nprev > 0) {prevnum = k;}
+        }
+        /* every member is one of: previous subhalo by its own key / through an ancestor; itself unbound in a previous group; ancestor unbound
+           in a previous group; not in the previous groups (new, or it or its ancestors were outside all groups) */
+        std::vector<long long> psub((size_t)nm + 1, HBT_NONE), psize((size_t)nm + 1, 0); pidxv.assign((size_t)nm + 1, -1);
+        for(long long i = 0; i < nm; i++)
+        {
+            int exact = 0; const long idx = (nprev > 0) ? hbt_history_lookup(tk.data(), (long)tk.size(), hbt_key_make((uint64_t)M[i].ID, (uint64_t)M[i].Child), hp.lineage, &exact) : -1;
+            if(idx < 0) {n_new++; continue;}
+            if(tsub[idx] == HBT_NONE) {if(exact) {n_unbound++;} else {n_stopped++;} continue;}
+            psub[i] = tsub[idx]; psize[i] = sublen[tsub[idx]]; pidxv[i] = idx; if(exact) {n_exact++;} else {n_lineage++;}
+        }
+        /* every group goes whole to one task: largest first, each to the task with the least work so far (work ~ n log n);
+           a group above HBT_LARGE_GROUP_FACTOR x particles / tasks is "large" (counted here) */
+        target.assign((size_t)ngtot + 1, 0);
+        std::vector<long long> order((size_t)ngtot);
+        for(long long g = 0; g < ngtot; g++) {order[g] = g;}
+        std::sort(order.begin(), order.end(), [&gfirst](long long a, long long b) {const long long la = gfirst[a + 1] - gfirst[a], lb = gfirst[b + 1] - gfirst[b]; return (la != lb) ? (la > lb) : (a < b);});
+        std::vector<std::pair<double, int> > heap(NTask);
+        for(int t = 0; t < NTask; t++) {heap[t] = std::make_pair(0., t);}
+        auto worse = [](const std::pair<double, int> &a, const std::pair<double, int> &b) {return (a.first != b.first) ? (a.first > b.first) : (a.second > b.second);};
+        std::make_heap(heap.begin(), heap.end(), worse);
+        const double large = (HBT_LARGE_GROUP_FACTOR) * (double)All.TotNumPart / NTask;
+        for(long long j = 0; j < ngtot; j++)
+        {
+            const long long g = order[j]; const double len = (double)(gfirst[g + 1] - gfirst[g]);
+            if(len > large) {nlarge++;}
+            std::pop_heap(heap.begin(), heap.end(), worse); std::pair<double, int> &b = heap.back();
+            target[g] = b.second; b.first += len * log2(len + 2.); cnt[b.second] += (int)len;
+            std::push_heap(heap.begin(), heap.end(), worse);
+        }
+        long long run = 0; for(int t = 0; t < NTask; t++) {dsp[t] = (int)run; run += cnt[t];}
+        std::vector<int> cur(dsp); sendbuf.resize((size_t)nm + 1);
+        for(long long g = 0; g < ngtot; g++)   /* each task receives its groups in increasing group number */
+        {
+            for(long long i = gfirst[g]; i < gfirst[g + 1]; i++)
+            {
+                xmem &x = sendbuf[cur[target[g]]++];
+                for(int k = 0; k < 3; k++) {x.pos[k] = M[i].Pos[k]; x.vel[k] = M[i].Vel[k];}
+                x.mass = M[i].Mass; x.h = M[i].H; x.u = M[i].U; x.psub = psub[i]; x.psize = psize[i]; x.type = M[i].Type; x.grnr = M[i].GrNr;
+            }
+        }
+    };
+    if(ThisTask == 0) {setup();}
+    {   /* a failure of the set-up on task 0 stops all tasks here, before any of them waits for its groups */
+        int err = hbt_sf_err; MPI_Bcast(&err, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        if(err) {if(hbt_sf_err == 0) {hbt_sf_err = err;} gizmo_exit_bad_stop_if_requested("hbt_subfind:setup"); return;}
+    }
+    int mycnt = 0;
+    MPI_Scatter(cnt.data(), 1, MPI_INT, &mycnt, 1, MPI_INT, 0, MPI_COMM_WORLD);
+    std::vector<xmem> my((size_t)mycnt + 1);
+    MPI_Datatype xtype; MPI_Type_contiguous((int)sizeof(xmem), MPI_BYTE, &xtype); MPI_Type_commit(&xtype);
+    MPI_Scatterv(sendbuf.data(), cnt.data(), dsp.data(), xtype, my.data(), mycnt, xtype, 0, MPI_COMM_WORLD);
+    MPI_Type_free(&xtype);
+    std::vector<xmem>().swap(sendbuf);
+    const double t1 = my_second();
+
+    /* every task: its groups, one after the other */
+    struct subrow {long long group, rank, prev; int from_pool; hbt_subhalo_props p; unsigned long long mbid, mbchild; long long off[6];};
+    std::vector<subrow> mysubs; std::vector<long long> myord((size_t)mycnt + 1), myrank((size_t)mycnt + 1, HBT_NONE);   /* per member in the group's output order: list position, rank over the type mask */
+    long long cnts[5] = {0, 0, 0, 0, 0};   /* candidates, too short, dissolved, failed unbindings, bound members */
+    {
+        std::vector<double> lp(3 * (size_t)mycnt + 3), lv(3 * (size_t)mycnt + 3), lm((size_t)mycnt + 1), lh((size_t)mycnt + 1), lu((size_t)mycnt + 1); std::vector<int> lt((size_t)mycnt + 1);
+        std::vector<long long> lps((size_t)mycnt + 1), lpz((size_t)mycnt + 1);
+        for(int i = 0; i < mycnt; i++)
+        {
+            for(int k = 0; k < 3; k++) {lp[3 * i + k] = my[i].pos[k]; lv[3 * i + k] = my[i].vel[k];}
+            lm[i] = my[i].mass; lh[i] = my[i].h; lu[i] = my[i].u; lt[i] = my[i].type; lps[i] = my[i].psub; lpz[i] = my[i].psize;
+        }
+        std::vector<long> idx;
+        /* large groups: processed after the others by the task holding the group with the tasks taking part (hbt_coll_takes_part),
+           which serve it (hbt_collective_mpi.h; in a CPU build bitwise the one-task result) */
+        const double large = (HBT_LARGE_GROUP_FACTOR) * (double)All.TotNumPart / NTask;
+        hbt_coll_params cpar; cpar.up = up; cpar.gp = gp; cpar.tp = tp; cpar.coll_min = (long)large;
+        /* one group: members [f, f + n) of this task's arrays; collective: with the other tasks serving */
+        auto process = [&](long f, long n, long long grnr, bool collective, MPI_Comm ccomm)
+        {
+            if((long)idx.size() < n) {const long o = (long)idx.size(); idx.resize(n); for(long i = o; i < n; i++) {idx[i] = i;}}
+            hbt_particles q; q.pos = lp.data() + 3 * f; q.vel = lv.data() + 3 * f; q.mass = lm.data() + f; q.h = lh.data() + f; q.utherm = lu.data() + f;
+            hbt_group_result r; hbt_group_runner runner;
+            if(collective) {runner = hbt_coll_owner(ccomm, cpar, phi, q);}
+            hbt_process_group(gp, up, tp, q, idx.data(), n, lps.data() + f, lpz.data() + f, phi, n, r, collective ? &runner : nullptr);
+            cnts[0] += r.ncand; cnts[1] += r.ncand_short; cnts[2] += r.ncand_lost; cnts[3] += r.nfail;
+            for(long s = 0; s < r.nsub(); s++)
+            {
+                subrow row; memset(&row, 0, sizeof(row)); row.group = grnr - 1; row.rank = s; row.prev = r.prev_nr[s]; row.from_pool = r.from_pool[s];
+                hbt_subhalo_properties(up, q, idx.data(), lt.data() + f, r.order.data() + r.first[s], r.len[s], r.pot.data(), r.energy.data(), row.p);
+                long long rk = 0;
+                for(long j = r.first[s]; j < r.first[s] + r.len[s]; j++) {if((1 << lt[f + r.order[j]]) & (HBT_RANK_TYPES)) {myrank[f + j] = rk++;}}
+                cnts[4] += r.len[s]; mysubs.push_back(row);
+            }
+            for(long j = 0; j < n; j++) {myord[f + j] = r.order[j];}
+        };
+        std::vector<long long> lgr;   /* group numbers (1-based) of the large groups, in increasing order */
+        if(NTask > 1)
+        {
+            long long nl = 0;
+            if(ThisTask == 0)
+            {
+                for(long long g = 0; g < ngtot; g++) {if((double)(gfirst[g + 1] - gfirst[g]) > large) {lgr.push_back(g + 1);}}
+                nl = (long long)lgr.size();
+            }
+            MPI_Bcast(&nl, 1, MPI_LONG_LONG, 0, MPI_COMM_WORLD); lgr.resize(nl);
+            if(nl > 0) {MPI_Bcast(lgr.data(), (int)nl, MPI_LONG_LONG, 0, MPI_COMM_WORLD);}
+        }
+        auto is_large = [&lgr](long long g) {return std::binary_search(lgr.begin(), lgr.end(), g);};
+        std::vector<std::pair<long, long> > mylarge;   /* this task's large groups: first member, length */
+        for(long f = 0; f < mycnt;)
+        {
+            long e = f; while(e < mycnt && my[e].grnr == my[f].grnr) {e++;}
+            if(is_large(my[f].grnr)) {mylarge.push_back(std::make_pair(f, e - f));}
+            else {process(f, e - f, my[f].grnr, false, MPI_COMM_NULL);}
+            f = e;
+        }
+        size_t k = 0;
+        for(long long g : lgr)
+        {
+            /* owner: the task holding the group */
+            long long info[3] = {-1, 0, 0};   /* owner, first member there, length */
+            if(k < mylarge.size() && my[mylarge[k].first].grnr == g) {info[0] = ThisTask; info[1] = mylarge[k].first; info[2] = mylarge[k].second;}
+            long long inf[3]; MPI_Allreduce(info, inf, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+            const int own = (int)inf[0];
+            /* the tasks whose node memory holds the replicated sources (owner always) */
+            const bool part = hbt_coll_takes_part(inf[2], own);
+            MPI_Comm sub; MPI_Comm_split(MPI_COMM_WORLD, part ? 0 : MPI_UNDEFINED, ThisTask, &sub);
+            if(!part) {continue;}
+            int srank, ssize, sown, mine = -1; MPI_Comm_rank(sub, &srank); MPI_Comm_size(sub, &ssize);
+            if(own == ThisTask) {mine = srank;}
+            MPI_Allreduce(&mine, &sown, 1, MPI_INT, MPI_MAX, sub);
+            if(own == ThisTask)
+            {
+                printf("SUBFIND_HBT: large group %lld with %lld members on %d of %d tasks\n", g, inf[2], ssize, NTask); fflush(stdout);
+                k++; process((long)inf[1], (long)inf[2], g, ssize > 1, sub);
+            }
+            else {hbt_coll_serve(sub, sown, cpar, phi);}
+            MPI_Comm_free(&sub);
+        }
+    }
+    const double t2 = my_second();
+    /* results to task 0 */
+    std::vector<long long> allord, allrank; std::vector<char> gsubs; long long tot[5] = {0, 0, 0, 0, 0}; double tmine = timediff(t1, t2), tmaxall = 0, tsumall = 0;
+    if(ThisTask == 0) {allord.resize((size_t)nm + 1); allrank.resize((size_t)nm + 1);}
+    MPI_Gatherv(myord.data(), mycnt, MPI_LONG_LONG, allord.data(), cnt.data(), dsp.data(), MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+    MPI_Gatherv(myrank.data(), mycnt, MPI_LONG_LONG, allrank.data(), cnt.data(), dsp.data(), MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+    hbt_sf_gather(mysubs.data(), (long)mysubs.size(), sizeof(subrow), gsubs);
+    MPI_Reduce(cnts, tot, 5, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(&tmine, &tmaxall, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD); MPI_Reduce(&tmine, &tsumall, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+
+    /* task 0: results back into global member order (each task's block holds its groups in increasing group number) */
+    const long long ncand = tot[0], nshort = tot[1], nlost = tot[2], nfail = tot[3], nbound = tot[4];
+    std::vector<long long> outorder((size_t)nm + 1), outrank((size_t)nm + 1, HBT_NONE);
+    if(ThisTask == 0)
+    {
+        std::vector<long long> cur(NTask); for(int t = 0; t < NTask; t++) {cur[t] = dsp[t];}
+        for(long long g = 0; g < ngtot; g++)
+        {
+            const long long f = gfirst[g], n = gfirst[g + 1] - f; long long &c = cur[target[g]];
+            for(long long j = 0; j < n; j++) {outorder[f + j] = f + allord[c + j]; outrank[f + j] = allrank[c + j];}
+            c += n;
+        }
+    }
+    std::vector<subrow> subs; std::vector<long long> gfirstsub((size_t)ngtot + 1, -1), gnsub((size_t)ngtot + 1, 0);
+    if(ThisTask == 0)
+    {
+        const long long nsall = (nbound > 0) ? (long long)(gsubs.size() / sizeof(subrow)) : 0;
+        const subrow *S = (const subrow *)gsubs.data();
+        subs.assign(S, S + nsall);
+        std::sort(subs.begin(), subs.end(), [](const subrow &a, const subrow &b) {return (a.group != b.group) ? (a.group < b.group) : (a.rank < b.rank);});
+        for(size_t s = 0; s < subs.size(); s++)
+        {
+            const long long g = subs[s].group; if(gnsub[g]++ == 0) {gfirstsub[g] = (long long)s;}
+            const long long f = gfirst[g];
+            subs[s].mbid = (unsigned long long)M[f + subs[s].p.mostbound].ID; subs[s].mbchild = (unsigned long long)M[f + subs[s].p.mostbound].Child;
+        }
+    }
+    /* task 0: group properties in double from the members; GroupVel is the mean internal velocity, as GADGET-4 writes it (fof/fof.cc: no conversion) */
+    const size_t ng = (size_t)ngtot;
+    std::vector<long long> len(ng + 1), first(ng + 1), nsubs(ng + 1); std::vector<double> gm(ng + 1), gmt(6 * ng + 6, 0.), cm(3 * ng + 3), gv(3 * ng + 3), gpos(3 * ng + 3); std::vector<float> gs(ng + 1);
+    if(ThisTask == 0)
+    {
+        for(size_t g = 0; g < ng; g++)
+        {
+            const long long f = gfirst[g], e = gfirst[g + 1]; double m = 0, sx[3] = {0, 0, 0}, sv[3] = {0, 0, 0};
+            for(long long i = f; i < e; i++)
+            {
+                m += mass[i]; gmt[6 * g + type[i]] += mass[i];
+                double dx[3]; for(int k = 0; k < 3; k++) {dx[k] = pos[3 * i + k] - pos[3 * f + k];}
+                box_nearest_image(dx[0], dx[1], dx[2], -1);
+                for(int k = 0; k < 3; k++) {sx[k] += mass[i] * dx[k]; sv[k] += mass[i] * vel[3 * i + k];}
+            }
+            len[g] = e - f; first[g] = gfirstsub[g]; nsubs[g] = gnsub[g]; gm[g] = m; gs[g] = SFR[g];
+            for(int k = 0; k < 3; k++)
+            {
+                double c = pos[3 * f + k] + sx[k] / m; if(box > 0) {if(c < 0) {c += box;} else if(c >= box) {c -= box;}}
+                cm[3 * g + k] = c; gv[3 * g + k] = sv[k] / m; gpos[3 * g + k] = (gnsub[g] > 0) ? subs[gfirstsub[g]].p.pos[k] : c;
+            }
+        }
+    }
+    /* all tasks: spherical-overdensity masses about the group positions (GADGET-4's names and thresholds; comoving densities) */
+    enum {HBT_NSO = 4};
+    std::vector<double> som, sor; long long so_rounds = 0; double so_rho[HBT_NSO] = {0, 0, 0, 0};
+    {
+        const double pi = 3.14159265358979323846, hub = All.ComovingIntegrationOn ? hubble_function(All.Time) : All.Hubble_H0_CodeUnits, a3 = All.ComovingIntegrationOn ? All.Time * All.Time * All.Time : 1.;
+        const double rhocrit = 3. * hub * hub / (8. * pi * All.G) * a3, rhomean = All.OmegaMatter * 3. * All.Hubble_H0_CodeUnits * All.Hubble_H0_CodeUnits / (8. * pi * All.G);
+        if(rhocrit > 0) {so_rho[0] = 200. * rhocrit; so_rho[3] = 500. * rhocrit;}
+        if(rhomean > 0) {so_rho[1] = 200. * rhomean;}
+        if(rhocrit > 0 && rhomean > 0)
+        {
+            const double x = rhomean / rhocrit - 1.;   /* Omega_matter(z) - 1 */
+            so_rho[2] = (18. * pi * pi + 82. * x - 39. * x * x) * rhocrit;
+        }
+        std::vector<double> guess(gm), mfloor(ng + 1, 0.);   /* GADGET-4: groups without subhalo get 0; floor 5 mean particle masses */
+        for(size_t g = 0; g < ng; g++) {if(nsubs[g] <= 0) {guess[g] = 0;} if(len[g] > 0) {mfloor[g] = 5. * gm[g] / (double)len[g];}}
+        hbt_sf_overdensity(ngtot, gpos, guess, mfloor, so_rho, HBT_NSO, box, som, sor, &so_rounds);
+    }
+    const double t3 = my_second();
+    if(ThisTask == 0) {printf("SUBFIND_HBT: %lld groups, %lld subhaloes (%lld bound of %lld members); %g s on task 0\n", ngtot, (long long)subs.size(), nbound, nm, timediff(t0, t3)); fflush(stdout);}
+    gizmo_exit_bad_stop_if_requested("hbt_subfind:write");   /* all tasks: a failure of the output on task 0 ends the run here */
+}
+
 #endif
