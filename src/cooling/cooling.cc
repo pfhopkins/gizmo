@@ -2164,7 +2164,7 @@ static void ensure_cooling_tables_exist(void) {
             printf(" *** WARNING: TREECOOL not found in run directory. Copying default from %s — make sure this is the table you want! ***\n", treecool_src.c_str());
             rank0_run_or_die(("cp '" + treecool_src + "' TREECOOL").c_str(), "Could not copy TREECOOL from source tree. Place it in the run directory manually.");
         }
-#ifdef COOL_METAL_LINES_BY_SPECIES
+#if defined(COOL_METAL_LINES_BY_SPECIES) && !defined(SGCHEM) /* SGChem computes its own metal-line cooling and never reads the spcool tables */
         if(!file_exists(GetMultiSpeciesFilename(0, 0))) {
             const char *url = "https://users.flatironinstitute.org/~mgrudic/gizmo_tests/spcool_tables.tgz";
             printf(" *** WARNING: spcool_tables not found in run directory. Downloading from %s — make sure these are the tables you want! ***\n", url);
@@ -2244,11 +2244,24 @@ void InitCool(void)
 #else // CHIMES
     if(!InitCoolMemory()) { return; }   /* tables absent: the stop is already requested */
     MakeCoolingTable();
+#ifdef SGCHEM
+    /* SGChem reads the UV background (get_uvb_rates) only in comoving runs; otherwise it stays zero */
+    if(All.ComovingIntegrationOn) {
+        if(ThisTask == 0) {printf("SGCHEM: UV background from TREECOOL (comoving run), as a floor on the chemistry's field and photo rates; no FIRE cooling tables\n");}
+        ensure_cooling_tables_exist();
+        ReadIonizeParams("TREECOOL");
+        IonizeParams();
+    } else {
+        if(ThisTask == 0) {printf("SGCHEM: no UV background (non-comoving run, TREECOOL not read); no FIRE cooling tables\n");}
+        SetZeroIonization();
+    }
+#else
     ensure_cooling_tables_exist();
     ReadIonizeParams("TREECOOL");
     IonizeParams();
 #ifdef COOL_METAL_LINES_BY_SPECIES
     LoadMultiSpeciesTables();
+#endif
 #endif
     /* Cooling tables are allocated via Kokkos SharedSpace (__managed__ / UVM),
        so they are automatically accessible from device. No explicit

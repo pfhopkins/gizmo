@@ -810,7 +810,7 @@ void set_non_standard_physics_for_current_time(void)
     IonizeParams();
 #endif
 
-#if defined(COOL_METAL_LINES_BY_SPECIES) && !defined(CHIMES)
+#if defined(COOL_METAL_LINES_BY_SPECIES) && !defined(CHIMES) && !defined(SGCHEM)
     /* load the metal-line cooling tables appropriate for the UV background */
     if(All.ComovingIntegrationOn) {LoadMultiSpeciesTables();}
 #endif
