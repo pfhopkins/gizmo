@@ -714,6 +714,14 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
     for(int k = 0; k < 28; k++) {cell[i].SGChemLambda[k] = (float) (out.lambda[k] / yn / yn);}
     for(int k = 0; k < 6; k++) {cell[i].SGChemLambdaChem[k] = (float) (out.lambda_chem[k] / yn / yn);}
 #endif
+#ifdef OUTPUT_COOLRATE
+    {
+        double cooling_rate = 0; /* erg cm^-3 s^-1, summed over every cooling and chemistry term of the solve */
+        for(int k = 0; k < 28; k++) {cooling_rate += out.lambda[k];}
+        for(int k = 0; k < NRATES_CHEM; k++) {cooling_rate += out.lambda_chem[k];}
+        cell[i].CoolingRate_SGCHEM = cooling_rate * (UNIT_LENGTH_IN_CGS * pow(UNIT_TIME_IN_CGS, 3) / UNIT_MASS_IN_CGS);
+    }
+#endif
 #ifdef OUTPUT_CHEM_PHOTORATES
     for(int k = 0; k < 6; k++) {cell[i].SGChemPhotoRates[k] = (float) out.photorates[k];}
 #endif

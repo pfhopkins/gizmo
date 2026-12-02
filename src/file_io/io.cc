@@ -307,7 +307,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
     MyIDType *ip;
     int *ip_int;
     float *fp_single;
-#ifdef OUTPUT_COOLRATE
+#if defined(OUTPUT_COOLRATE) && !defined(SGCHEM)
     double u;
 #endif
 #ifdef MAGNETIC /* NOTE: we always work -internally- in code units where MU_0 = 1; hence the 4pi here; [much simpler, but be sure of your conversions!] */
@@ -1511,8 +1511,12 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
+#ifdef SGCHEM
+                    *fp++ = (MyOutputFloat) CellP[pindex].CoolingRate_SGCHEM; /* the chemistry's net cooling rate per volume of the last solve: positive cooling, negative heating */
+#else
                     double ne = CellP[pindex].Ne, ne_out=ne; u = CellP[pindex].InternalEnergyPred;
                     *fp++ = (MyOutputFloat) GetNetCoolingRate(u, CellP[pindex].Density * All.cf_a3inv, ne, &ne_out, pindex, P, CellP); /* net -du/dt: positive cooling, negative heating */
+#endif
                     n++;
                 }
 #endif
