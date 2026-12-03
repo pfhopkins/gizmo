@@ -728,6 +728,7 @@ void calculate_non_standard_physics(void)
     transport_subcycle_prepare_topology();
     for(int transport_sub = 0; transport_sub < All.Transport_Subcycle_N; transport_sub++) {
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_substep");
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's previous sub-step */
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
     transport_subcycle_kick();
@@ -763,6 +764,7 @@ void calculate_non_standard_physics(void)
        above (active list + shared CSR + gas ghost pool). */
     gizmo_sym_neighbor_list_free();
     ghost_exchange_cleanup();
+    cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     /* zero DtInternalEnergy after the subcycle loop — the hydro work has been fully applied across all sub-steps */
     for(int idx : ActiveParticleList) {
@@ -772,6 +774,9 @@ void calculate_non_standard_physics(void)
 #endif
 #if defined(RT_CHEM_PHOTOION) && defined(COOL_GRACKLE) && !(COOL_GRACKLE_CHEMISTRY > 0) && defined(TRANSPORT_SUBCYCLE_COOLING) && defined(OUTPUT_ADDITIONAL_RUNINFO)
     if(Flag_FullStep) {rt_write_chemistry_stats();} /* after the sub-steps that advanced the ionization states */
+#endif
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+    cpu_charge(CPU_COOLINGSFR, measure_time());
 #endif
 #endif
 
@@ -1394,7 +1399,7 @@ void write_cpu_log(void)
       fprintf(FdCPU, "Nactive=%lld, Imbal(Max/Mean)=%g \n", (long long) GlobNumForceUpdate, (max_CPU_Step[0]/(MIN_REAL_NUMBER + avg_CPU_Step[0])-1.)*NTask+1.);
       /* One line per row: its label and the buckets it sums, in this order (so a row prints the same sum it
        * always has).  The total is CPU_ALL, the sum of every bucket. */
-      static const struct {const char *label; int bucket[6];} rows[] = {
+      static const struct {const char *label; int bucket[8];} rows[] = {
           {"total",         {CPU_ALL, -1}},
           {"tree+gravity",  {CPU_TREEWALK1, CPU_TREEWAIT2, CPU_TREEBUILD, CPU_TREEMISC, -1}},
           {"   treebuild",  {CPU_TREEBUILD, -1}},
@@ -1467,6 +1472,15 @@ void write_cpu_log(void)
 #endif
 #if defined(RADTRANSFER)
           {"rt_nonfluxops", {CPU_RTNONFLUXOPS, -1}},
+#endif
+#ifdef TRANSPORT_SUBCYCLE
+          {"transport sub", {CPU_TRANSPORT_TOPO, CPU_TRANSPORT_GHOST, CPU_TRANSPORT_FLUX1, CPU_TRANSPORT_FLUXN, CPU_TRANSPORT_SYNC, CPU_TRANSPORT_KICK, -1}},
+          {"   tsub_topo",  {CPU_TRANSPORT_TOPO, -1}},
+          {"   tsub_ghost", {CPU_TRANSPORT_GHOST, -1}},
+          {"   tsub_flux1", {CPU_TRANSPORT_FLUX1, -1}},
+          {"   tsub_fluxn", {CPU_TRANSPORT_FLUXN, -1}},
+          {"   tsub_sync",  {CPU_TRANSPORT_SYNC, -1}},
+          {"   tsub_kick",  {CPU_TRANSPORT_KICK, -1}},
 #endif
           {"sidx refresh",  {CPU_SIDX_REFRESH, -1}},
           {"tree update",   {CPU_FORCE_UPDATE_TREE, -1}},

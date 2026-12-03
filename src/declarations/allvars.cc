@@ -119,12 +119,12 @@ double CPU_Step[CPU_PARTS];
  * in BOTH arrays, checked unique against every other entry in both. */
 char CPU_Symbol[CPU_PARTS] = {
     '_', '*', '_', '_', '<', '_', '_', ':', '.', '~', '|', '+', '"', '_',  '`', ',', '_', '_', '_', '&',
-    '$', '_', '(', '?', ')', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '\\', '%', '{', '}', 'Z',
-    '_', '_', '_', 'a', '_', '_', 'd', 'e', 'q', ']', '_', '!', 'j', 'k', 'l', 'm',  '/', '@'};
+    '$', '_', '(', '?', ')', '1', '2', '3', '4', '5', '6', '7', '8', '_', '0', '\\', '%', '{', '}', 'Z',
+    '_', '_', '_', 'a', '_', '_', 'd', 'e', 'q', ']', '_', '!', 'j', 'k', 'l', 'm',  '/', '@', 'u', '9', 'v', 'L', '[', 'w'};
 char CPU_SymbolImbalance[CPU_PARTS] = {
     '_', 't', '_', '_', 'b', '_', '_', 'r', 'h', 'B', 'n', 'C', 'o', '_',  's', 'f', '_', '_', '_', 'D', // 20 columns here
-    'x', '_', 'z', 'E', 'I', 'W', 'T', 'V', 'F', 'G', 'H', 'J', 'K', 'L', 'M', 'N',  'O', 'P', 'Q', 'R',
-    '_', '_', '_', 'S', '_', '_', 'U', 'X', 'Y', '\'', '_', 'y', 'c', 'g', 'i', 'p',  '>', '='};
+    'x', '_', 'z', 'E', 'I', 'W', 'T', 'V', 'F', 'G', 'H', 'J', 'K', '_', 'M', 'N',  'O', 'P', 'Q', 'R',
+    '_', '_', '_', 'S', '_', '_', 'U', 'X', 'Y', '\'', '_', 'y', 'c', 'g', 'i', 'p',  '>', '=', 'A', ';', '_', '_', '_', '^'};
 char CPU_String[CPU_STRING_LEN + 1];
 double WallclockTime;		/*!< This holds the last wallclock time measurement for timings measurements */
 double CPU_ChildCharged;

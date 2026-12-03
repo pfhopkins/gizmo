@@ -4919,7 +4919,9 @@ Various optional physics modules will add their own blocks to the table here, so
 
 **localwindkik**: FIRE local radiation pressure calculation (`GALSF_FB_FIRE_RT_LOCALRP`).
 
-**rt\_nonfluxops**: Collects radiation-hydrodynamics operations (with `RADTRANSFER` active) not included already in the hydrodynamics solvers total above (those contain the cell-cell fluxes) and basic drift/kick operations (also already included above).
+**rt\_nonfluxops**: Collects radiation-hydrodynamics operations (with `RADTRANSFER` active) not included already in the hydrodynamics solvers total above (those contain the cell-cell fluxes) and basic drift/kick operations (also already included above): source injection and, where no cooling chemistry evolves them, the ionization states.
+
+**transport sub**: With `TRANSPORT_SUBCYCLE`, the transport sub-steps (cosmic rays, radiation) taken inside each hydro step, split into building and freeing the neighbour topology the sub-steps share (`tsub_topo`; its ghost import and neighbour-list build are counted in those rows; a topology rebuilt when a refresh fails also lands here), refreshing the ghost copies before every sub-step after the first (`tsub_ghost`), the first sub-step's flux exchange, which also solves the Riemann problems and returns neighbour wake-ups (`tsub_flux1`), the later sub-steps' flux exchanges, transport-only where they reuse the first's Riemann solve (`tsub_fluxn`), the synchronization at the start of every sub-step, which is the wait for the slowest rank (`tsub_sync`; large when the cells active in the sub-steps are unevenly spread over the ranks; with `TRANSPORT_SUBCYCLE_COOLING` that wait is taken after each sub-step's cooling and shows in `cooling+chem`), and the kick of every sub-step (`tsub_kick`).
 
 **Where the time goes (`OUTPUT_TIMING_BREAKDOWN`)**: with this flag each row gets six more columns, and each block a line for the step itself (mean per MPI task):
 

@@ -142,9 +142,13 @@ static int transport_subcycle_reuse_kept_topology(void)
  * loop (run.cc: gizmo_sym_neighbor_list_free + ghost_exchange_cleanup). */
 void transport_subcycle_prepare_topology(void)
 {
-    if(transport_subcycle_reuse_kept_topology()) {return;}
-    const double gsl_safety = gizmo_ghost_safety_factor();
-    gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);   /* the sub-steps read only the host list */
+    cpu_charge(CPU_MISC, measure_time());
+    if(!transport_subcycle_reuse_kept_topology())
+    {
+        const double gsl_safety = gizmo_ghost_safety_factor();
+        gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);   /* the sub-steps read only the host list */
+    }
+    cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
 }
 
 /* ======================================================================================== */
@@ -291,6 +295,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(transport_sub == 0 && All.Transport_Subcycle_N > 1) {transport_substep_vsig_acquire();}
 #endif
 #endif
+    if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
     int refreshed = GHOST_REFRESH_OK;
     if(transport_sub > 0 && NTask > 1) {
 #if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
@@ -301,11 +306,14 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
     }
     if(refreshed != GHOST_REFRESH_OK) {
+        cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
         const double gsl_safety = gizmo_ghost_safety_factor();
         gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
         transport_substep_vsig_release();   /* the rebuilt list indexes different pairs */
         later_ok = 0;
+        cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
     }
+    cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && defined(GALSF)
     if(!g_substep_vsig) {later_ok = 0;}
 #endif
@@ -381,7 +389,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
 
     if(transport_sub == All.Transport_Subcycle_N - 1) {transport_substep_vsig_release();}
-    cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());
 }
 
 
@@ -391,6 +399,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 
 void transport_subcycle_kick(void)
 {
+    cpu_charge(CPU_MISC, measure_time());
     double sub_frac = All.Transport_Subcycle_dt_fraction;
     /* Per-i pure-local kernel: body writes only to P[i]/CellP[i]; the
      * mutating drift-kick helpers (rt_update_driftkick,
@@ -442,6 +451,7 @@ void transport_subcycle_kick(void)
         }
 #endif
     }
+    cpu_charge(CPU_TRANSPORT_KICK, measure_time());
 }
 
 

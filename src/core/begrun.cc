@@ -1060,6 +1060,12 @@ void open_outputfiles(void)
     fprintf(FdBalance, "HII-module     = '%c' / '%c'\n", CPU_Symbol[CPU_HIIHEATING], CPU_SymbolImbalance[CPU_HIIHEATING]);
     fprintf(FdBalance, "Local wind kick= '%c' / '%c'\n", CPU_Symbol[CPU_LOCALWIND], CPU_SymbolImbalance[CPU_LOCALWIND]);
     fprintf(FdBalance, "RHD-nonfluxops = '%c' / '%c'\n", CPU_Symbol[CPU_RTNONFLUXOPS], CPU_SymbolImbalance[CPU_RTNONFLUXOPS]);
+    fprintf(FdBalance, "Transport-topo = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_TOPO], CPU_SymbolImbalance[CPU_TRANSPORT_TOPO]);
+    fprintf(FdBalance, "Transport-ghost= '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_GHOST], CPU_SymbolImbalance[CPU_TRANSPORT_GHOST]);
+    fprintf(FdBalance, "Transport-flx1 = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_FLUX1], CPU_SymbolImbalance[CPU_TRANSPORT_FLUX1]);
+    fprintf(FdBalance, "Transport-flxN = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_FLUXN], CPU_SymbolImbalance[CPU_TRANSPORT_FLUXN]);
+    fprintf(FdBalance, "Transport-sync = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_SYNC], CPU_SymbolImbalance[CPU_TRANSPORT_SYNC]);
+    fprintf(FdBalance, "Transport-kick = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_KICK], CPU_SymbolImbalance[CPU_TRANSPORT_KICK]);
     fprintf(FdBalance, "AGS-nongas-comp= '%c' / '%c'\n", CPU_Symbol[CPU_AGSDENSCOMPUTE], CPU_SymbolImbalance[CPU_AGSDENSCOMPUTE]);
     fprintf(FdBalance, "AGS-imbal      = '%c' / '%c'\n", CPU_Symbol[CPU_AGSDENSWAIT], CPU_SymbolImbalance[CPU_AGSDENSWAIT]);
     fprintf(FdBalance, "AGS-comm       = '%c' / '%c'\n", CPU_Symbol[CPU_AGSDENSCOMM], CPU_SymbolImbalance[CPU_AGSDENSCOMM]);
