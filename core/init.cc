@@ -27,6 +27,17 @@
  *  intial domain decomposition is performed. If gas cells are present,
  *  the initial gas kernel lengths are determined.
  */
+#if defined(INIT_STELLAR_METALS_AGES_DEFINED) && defined(GALSF)
+/* scale factor at which a star that is age_Gyr old at the start formed; capped at the oldest age the cosmology allows */
+static double comoving_stamp_for_age_at_start(double age_Gyr)
+{
+    double lo = 1.e-6 * All.Time, hi = All.Time; /* the elapsed time falls as the stamp rises */
+    if(evaluate_time_since_t_initial_in_Gyr(lo) <= age_Gyr) {return lo;}
+    for(int it = 0; it < 64; it++) {double mid = 0.5*(lo+hi); if(evaluate_time_since_t_initial_in_Gyr(mid) > age_Gyr) {lo = mid;} else {hi = mid;}}
+    return 0.5*(lo+hi);
+}
+#endif
+
 void init(void)
 {
     int i, j; double a3, atime, a2_fac;
@@ -375,7 +386,9 @@ void init(void)
             if(P[i].Type != 5) /* sink particles have their formation time read from the IC */
 #endif
             {static constexpr uint64_t INITIAL_STELLAR_AGE_RNG_SALT = gizmo_loop_rng_salt("initial_stellar_age");
-             set_particle_formation_time(i, -2.0 * All.InitStellarAgeinGyr / (UNIT_TIME_IN_GYR) * particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0));}
+             double u_age = particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0);
+             if(All.ComovingIntegrationOn) {set_particle_formation_time(i, comoving_stamp_for_age_at_start(2.0 * All.InitStellarAgeinGyr * u_age));} /* a scale factor */
+             else {set_particle_formation_time(i, -2.0 * All.InitStellarAgeinGyr / (UNIT_TIME_IN_GYR) * u_age);}}
         }
 #endif
         
