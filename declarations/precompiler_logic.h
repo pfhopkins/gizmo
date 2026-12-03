@@ -522,6 +522,14 @@
      tree on Bate-type runs (deep-bin disks around sinks) and the bundle regresses there (1.02-1.04x). Changes the layout.
    - HYDRO_PAIR_ONCE (opt out: HYDRO_PAIR_ONCE_OFF), pure-MPI MFM builds only: see its definition below (after the hydro
      and threading flags are final).
+   - REARRANGE_INCREMENTAL_TIMEBINS (opt out: REARRANGE_INCREMENTAL_TIMEBINS_OFF): mid-step rearranges (sink swallow and
+     spawn cleanup) relink only the slots they move. Changes the order of the active list, so results change as a
+     reordered summation does. Alone, one Genoa node, 48x1 per socket, full cycle, both socket orders, repeated: M2e4
+     stress case 0.987, M2e4 production without RT 0.988, Bate et al. 2003 M50 after sink formation (9 sinks) 0.965.
+   - DOMAIN_KEEP_BOUNDARIES=0.5 (opt out: DOMAIN_KEEP_BOUNDARIES_OFF), with DOMAIN_KEEP_OWNERS: segment ends snap to the
+     standing owner changes, so a decomposition moves fewer particles. Pays where ranks hold many segments: M2e4 stress
+     case on one Genoa node (62 segments per rank) 0.977, both socket orders, repeated, half the particles exchanged per
+     decomposition. At ~9 segments per rank (Bate et al. 2003 M50) it snaps a few segment ends and changes nothing measurable.
    Measured: wall over one full top-level timestep cycle, time-matched, vs the same code with STARFORGE_OPTIMIZATIONS_OFF
    on the same nodes; pairs repeated with the order swapped.
      one Genoa node, 48x1 per socket:  STARFORGE M2e4 stress case 0.810/0.805; M2e4 production without RT 0.858/0.862;
@@ -541,6 +549,12 @@
 #endif
 #if defined(DOMAIN_FREQ_WEIGHT) && !defined(DOMAIN_FREQ_WEIGHT_SPLIT_ONLY) && !defined(DOMAIN_FREQ_WEIGHT_SPLIT_ONLY_OFF)
 #define DOMAIN_FREQ_WEIGHT_SPLIT_ONLY
+#endif
+#if !defined(REARRANGE_INCREMENTAL_TIMEBINS) && !defined(REARRANGE_INCREMENTAL_TIMEBINS_OFF)
+#define REARRANGE_INCREMENTAL_TIMEBINS
+#endif
+#if defined(DOMAIN_KEEP_OWNERS) && !defined(DOMAIN_KEEP_BOUNDARIES) && !defined(DOMAIN_KEEP_BOUNDARIES_OFF) && !(defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)) /* domain.cc drops KEEP_OWNERS there */
+#define DOMAIN_KEEP_BOUNDARIES 0.5
 #endif
 #endif // STARFORGE_OPTIMIZATIONS
 
