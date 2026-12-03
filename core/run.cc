@@ -60,6 +60,9 @@ void energy_budget_sync_report(void)
         printf("Energy (synced) t=%.10g E_int=%.10e E_kin=%.10e E_tot=%.10e M_gas=%.10e E_fb=%.10e\n",
                All.Time, glob[0], glob[1], glob[0]+glob[1], glob[2], glob[3]); fflush(stdout);
     }
+#ifdef WAKEUP
+    energy_budget_wakeup_placement_report();
+#endif
 }
 
 #ifdef EVALPOTENTIAL
