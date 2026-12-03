@@ -1,6 +1,6 @@
 % Stella cosmological zoom (Config_stella_zoom.sh). Order of gku_stella_dev caa644948 scripts/stella/stella_zoom.params, stella_dev
 % parameter names, the zoom values Uli set 2026-12-02 (else the pilot zoom's, runs/pilot_11990_L11_259da5881, 8 Msun gas).
-% Set InitCondFile, BoxSize and the softenings from the IC; tables from the stella-tables install.
+% Set InitCondFile, BoxSize and the softenings from the IC; tables through the run-directory link tables/ (no pin, newest main).
 InitCondFile                    SET_ME
 ICFormat                        1               % MUSIC IC (Gadget binary)
 OutputDir                       output
@@ -53,7 +53,7 @@ TimeInstantSN                   0.0             % stella_dev only (GALSF_RESOLVE
 IMFSampleMinMass                0.08
 ResolvedISM_SFCooldownFreeFallFraction 0.1      % gku: SFCooldownFreeFallFraction
 IMFSampleStellarMassCut         0.5
-StellarTablesFile               SET_ME
+StellarTablesFile               tables/stellar_tables_unified.hdf5   % run-dir link to the stella-tables install (ln -s ~/.stella-tables/main tables), as stella_cloud.params
 MaxStellarTimestep              10000.0
 InitMetallicity                 1.0e-5          % solar units, floor 1e-5 Zsun (Uli 2026-11-12, 2026-12-02; gku 0.0)
 InitialMetallicity              1.0e-5          % stella_dev only, same as InitMetallicity
@@ -66,7 +66,7 @@ CosmicRayIonRate                3.0e-19         % zero before the first star (gk
 DGRnormalized                   1.0             % gku: SGChemDustToGasRatio
 DeutAbund                       2.6e-5          % gku: SGChemDeuteriumAbundance
 MaxPISearchRadius               0.05            % physical kpc (gku: PhotoionMaxSearchRadius)
-SGCHEMTablesDir                 SET_ME          % gku: SGChemTablesPath
+SGCHEMTablesDir                 tables          % same install (gku: SGChemTablesPath)
 G0                              0.0             % no uniform FUV field (Uli 2026-11-10, 2026-12-02; gku SGChemG0 1.7, SGChemG0_LW 0). With GALSF_RESOLVEDISM_G0_VARIABLE
 %                                                 the field floor is the fixed G0_FLOOR_BACKGROUND = 3.24e-3 Habing (allvars.h) at every z, not this
 %                                                 parameter; the TREECOOL UVB enters as HI/HeI/HeII photo-rates only. A floor 0 until the UVB needs a code change.
