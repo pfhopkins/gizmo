@@ -1623,7 +1623,7 @@ void process_wake_ups(void)
 		double aphys_sn; integertime ti_sn = get_timestep(i, &aphys_sn, 0), ti_p2 = TIMEBASE; while(ti_p2 > ti_sn) {ti_p2 >>= 1;}
 		bin = get_timestep_bin(ti_p2);
 	    } else {
-		/* generic wakeup (sinks, merge, etc.): use highest active bin */
+		/* generic wakeup (sinks, merge, etc.): the highest bin active at the next kick, lowered below to one active now */
 		bin = max_time_bin_active;
 #ifdef WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP
 		if(P[i].wakeup == -1 || P[i].wakeup == -2) { /* merged or split cell: its new state sets its step, as for -4 */
@@ -1634,16 +1634,18 @@ void process_wake_ups(void)
 	    }
 	    if(bin > max_time_bin_active) {bin = max_time_bin_active;} /* must be active at next kick */
 	    if(bin >= binold) {bin = binold;} /* don't increase timestep */
+	    else {while(bin > 0 && !TimeBinActive[bin]) {bin--;}} /* and active now: the new step starts now, so it must end on its bin's schedule */
 
 	    if(bin != binold)
 	    {
+		if(P[i].Ti_current < All.Ti_Current) {drift_particle(i, All.Ti_Current);} /* only the active set is drifted, so a woken particle can lag; its old step ends now */
 		integertime tstart = P[i].Ti_begstep + P[i].integertime_step(); /* the particle's ACTUAL step end: for one already truncated below, dt_step is shorter than the bin length, so deriving from the bin over-reports (cf. the same fix in density.cc) */
 		integertime t_2 = P[i].Ti_current;
 		if(t_2 > tstart) {tstart = t_2;}
 		integertime tend = All.Ti_Current;
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		const integertime old_midpoint = P[i].Ti_begstep + P[i].integertime_step() / 2;
-		const int new_step_starts_now = (P[i].Ti_current == All.Ti_Current) && TimeBinActive[bin] && (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* not drifted to now, bin not active now, or step already truncated: keep the old handling, no kick */
+		const int new_step_starts_now = (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a truncated step (only from a pre-port restart) has no midpoint to continue from */
 #endif
 #ifdef MERGE_INACTIVE_PARENT_COMPLETES_STEP_WITH_OWN_RATES
 		const int old_step_completed_by_merge = P[i].MergeOldStepCompleted; P[i].MergeOldStepCompleted = 0; /* merge_particles_ij already brought the old step to now */
@@ -1678,7 +1680,7 @@ void process_wake_ups(void)
 		TimeBinCount[bin]++;
 		if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
 		P[i].TimeBin = bin;
-        if(TimeBinActive[bin]) {NumForceUpdate++;}
+		NumForceUpdate++;
 		n++;
 #ifdef TEST_WAKEUP_DUMP
 		printf("TEST_WAKEUP_DUMP woken step %lld ID %llu from %d to %d wakeup %d\n", (long long) All.NumCurrentTiStep, (unsigned long long) P[i].ID, binold, bin, (int) P[i].wakeup);
@@ -1697,7 +1699,7 @@ void process_wake_ups(void)
 #endif
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		    /* the old step kicked this cell only to its midpoint and kick 1 (ActiveParticleList) skips it: complete the old step to now here, first half-kick of the new one below */
-		    if(new_step_starts_now && !old_step_completed_by_merge) {do_the_kick(i, old_midpoint, All.Ti_Current, P[i].Ti_current, 1);} /* otherwise no kick: the step is truncated below */
+		    if(new_step_starts_now && !old_step_completed_by_merge) {do_the_kick(i, old_midpoint, All.Ti_Current, P[i].Ti_current, 1);}
 #ifdef HYDRO_EXACT_PAIR_FLUX_EXCHANGE
 		    if(new_step_starts_now && !old_step_completed_by_merge) {pairflux_wake_kick_correction(i, (double)(All.Ti_Current - old_midpoint) * unit_integertime_in_physical(i), 1);}
 #endif
@@ -1721,21 +1723,7 @@ void process_wake_ups(void)
 		    {long eb_depth = (long)binold - (long)bin; WakeDepth_sum += eb_depth; if(eb_depth > WakeDepth_max) {WakeDepth_max = eb_depth;}}
 #endif
 		}
-#if defined(WAKEUP_TRUNCATE_STEP_ON_DEMOTION) || !defined(HYDRO_MESHLESS_FINITE_VOLUME)
-		/* End the step at the current system time, so the interval the applied kick already covered is
-		   not integrated twice and no reversal is needed. dt_step stays authoritative (integertime_step()
-		   returns it under WAKEUP) but is no longer a power-of-two bin length, so it deliberately
-		   disagrees with TimeBin: anything reading a step off TimeBin over-reports it, cf. density.cc. */
-		{
-		    integertime dt_trunc = All.Ti_Current - P[i].Ti_current;
-		    if(dt_trunc > 0) {P[i].Ti_begstep = P[i].Ti_current; P[i].dt_step = dt_trunc;}
-		    else {P[i].Ti_begstep = All.Ti_Current; P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);}
-		}
-#else
-		P[i].Ti_begstep = All.Ti_Current;
-		P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
-#endif
-		if(P[i].Ti_current < All.Ti_Current) {P[i].Ti_current=All.Ti_Current;}
+		P[i].Ti_begstep = All.Ti_Current; P[i].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin); /* the old step ends now, the new one starts here; read a step from integertime_step(), never from the bin */
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		if(new_step_starts_now) {do_the_kick(i, P[i].Ti_begstep, P[i].Ti_begstep + P[i].integertime_step() / 2, P[i].Ti_current, 0);} /* the first half-kick of the new step, as do_first_halfstep_kick gives an active particle */
 #ifdef HYDRO_EXACT_PAIR_FLUX_EXCHANGE

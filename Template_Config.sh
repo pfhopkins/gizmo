@@ -224,8 +224,15 @@
 #FOF_DENSITY_SPLIT_TYPES=1+2+16+32  # bitflag: sum of 2^type for which the densities should be calculated seperately (i.e. if 1+2+16+32, fof densities are separately calculated for types 0,1,4,5, and shared for types 2,3)
 #FOF_GROUP_MIN_SIZE=32              # minimum number of identified members required to qualify as a 'group': default is 32
 ## ----------------------------------------------------------------------------------------------------
-# -------------------------------------  Subhalo finder: SUBFIND_HBT (above, with FOF). The GADGET-3-era SUBFIND and its SUBFIND_* options were removed.
+# -------------------------------------  Subhalo on-the-fly finder options (uses "subfind" source code). Legacy: superseded by SUBFIND_HBT (above); not with SUBFIND_HBT.
 ## ----------------------------------------------------------------------------------------------------
+#SUBFIND                            # (legacy, classic density-based finder; superseded by SUBFIND_HBT) top-level switch to enable substructure-finding with the SubFind algorithm
+#SUBFIND_ADDIO_NUMOVERDEN=1         # for M200,R200-type properties, compute values within in this number of different overdensities (default=1=)
+#SUBFIND_ADDIO_VELDISP              # add the mass-weighted 1D velocity dispersions to properties computed in parent group[s], within the chosen overdensities
+#SUBFIND_ADDIO_BARYONS              # add gas mass, mass-weighted temperature, and x-ray luminosity (assuming ionized primoridal gas), and stellar masses, to properties computed in parent group[s], within the chosen overdensities
+## ----------------------------------------------------------------------------------------------------
+#SUBFIND_REMOVE_GAS_STRUCTURES      # delete (do not save) any structures which are entirely gas (or have fewer than target number of elements which are non-gas, with the rest in gas)
+#SUBFIND_SAVE_PARTICLEDATA          # save all particle positions,velocity,type,mass in subhalo file (in addition to IDs: this is highly redundant with snapshots, so makes subhalo info more like a snapshot)
 ####################################################################################################
 
 
@@ -299,7 +306,7 @@
 #GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN # a gas merge keeps the SF cooldown mass-weighted and the spawn block if either cell has it (STL-429); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #OUTPUT_MERGE_SF_COOLDOWN_COUNTS # diagnostic: counts gas merges with an SF cooldown or spawn block on either cell, printed per merge pass (STL-429)
 #GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY # fresh start: an IC Metallicity sets the total Z of the solar element pattern instead of InitMetallicity (STL-468); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
-#SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE # sink builds outside SINGLE_STAR_SINK_DYNAMICS (BH promotion, FIRE BHs) maintain the tree through swallow rearranges (STL-467); off by default (upstream); on in the Stella configs
+#SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE # sink builds outside SINGLE_STAR_SINK_DYNAMICS (BH promotion, FIRE BHs) maintain the tree through swallow rearranges (STL-467); off by default (upstream); not in the Stella configs (no sink macros in Stella, 2026-12-02)
 ## note: convergent flow (bit 2) and Jeans mass (bit 64) criteria use GALSF_SFR_CRITERION bitflag
 ## with GALSF_RESOLVEDISM-specific implementations (Particle_DivVel, FacSfThreshMJ param)
 #GALSF_RESOLVEDISM_OUTPUT_SFINFO # log SF/SN events to stdout
@@ -627,6 +634,7 @@
 #OUTPUT_TWOPOINT_ENABLED        # allows user to calculate mass 2-point function by enabling and setting restartflag=5
 #IO_COMPRESS_HDF5     		    # write HDF5 in compressed form (will slow down snapshot I/O and may cause issues on old machines, but reduce snapshots 2x)
 #IO_SUPPRESS_TIMEBIN_STDOUT=10  # only prints timebin-list to log file if highest active timebin index is within N (value set) of the highest timebin (dt_bin=2^(-N)*dt_bin,max)
+#IO_SUBFIND_READFOF_FROMIC      # try read already existing FOF files associated with a run instead of recomputing them: not de-bugged
 #OUTPUT_TURB_DIFF_DYNAMIC_ERROR # save error terms from localized dynamic Smagorinsky model to snapshots
 #IO_MOLECFRAC_NOT_IN_ICFILE     # special flag needed if using certain molecular modules with restart flag=2 where molecular data was not in that snapshot, to tell code not to read it
 #IO_REDUNDANT_BACKUP_RESTARTFILE_FREQUENCY=3  # keep an extra set of backup files that are IO_REDUNDANT_BACKUP_RESTARTFILE_FREQUENCY number of restarts old (allows for soft restarts from an older position)

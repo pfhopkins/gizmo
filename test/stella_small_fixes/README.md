@@ -12,7 +12,7 @@ guards have no flag. Bars and expected-before values are in each file's docstrin
 | test_ketju_sinks_merger_without_merge_flag.py | STL-471 | none (KETJU_SINKS merger without a merge flag: handled, no stop) |
 | test_h_closure_slot0.py | STL-393 | none (test hook TEST_RAISE_METAL_SLOT0_AFTER_READ) |
 
-GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN, GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY and SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE are on
+GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN and GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY are on
 in the Stella configs (Uli 2026-11-29); the flag-off arms drop them from the config. OUTPUT_MERGE_SF_COOLDOWN_COUNTS (diagnostic) prints the number of gas merges with an SF cooldown or spawn block on either cell.
 
 Binaries: `STELLA_AUDIT_BIN_<KIND>` as in test/stella_audit_round1 (kinds sf_off, sf_on, cfg_off, cfg_on, h393, ketju_nomerge, ketju_pntag); otherwise each

@@ -367,8 +367,20 @@
 #endif
 
 
+#ifdef GALSF_RESOLVEDISM_SF_CRITERION
+#error "GALSF_RESOLVEDISM_SF_CRITERION is derived from GALSF_SFR_CRITERION, not a Config switch (STL-599)"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL) && defined(SINGLE_STAR_SINK_FORMATION)
+#error "Stella (GALSF_RESOLVEDISM_SAMPLE_IMF): SINGLE_STAR_SINK_FORMATION is not supported as a Config switch; set GALSF_SFR_CRITERION=(64) (STL-599)"
+#endif
 #ifdef GALSF_SFR_CRITERION // flag for pure cross-compatibility [identical functionality, just ease-of-use for galaxy simulators here]
 #define SINGLE_STAR_SINK_FORMATION GALSF_SFR_CRITERION
+#endif
+#if defined(GALSF_SFR_CRITERION) && defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL) /* Stella's name for the SF criterion (STL-599) */
+#define GALSF_RESOLVEDISM_SF_CRITERION (GALSF_SFR_CRITERION)
+#if ((GALSF_RESOLVEDISM_SF_CRITERION) & ~64)
+#error "Stella (GALSF_RESOLVEDISM_SAMPLE_IMF): GALSF_SFR_CRITERION supports only bit 64 (Jeans mass) in Stella"
+#endif
 #endif
 
 
@@ -859,9 +871,6 @@
 #define SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES (4)
 #define TREE_STAR_STAR_EXCLUDED_TYPE 4
 #endif
-#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(STARS_APPROACH_TIMESTEP) && !defined(STARS_APPROACH_TIMESTEP_OFF) && !defined(SINK_CALC_DISTANCES) && !defined(SINGLE_STAR_TIMESTEPPING) && !defined(STARS_HERMITE_DIRECT_GRAVITY) && !defined(STARS_INTEGRATED_BY_RUMI) && !defined(SPECIAL_POINT_MOTION) && !defined(GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE)
-#define STARS_APPROACH_TIMESTEP /* default for Stella single stars: resolves star encounters in clusters; skipped where the sink node moments are taken, opt out with STARS_APPROACH_TIMESTEP_OFF */
-#endif
 #ifdef STARS_APPROACH_TIMESTEP /* Type-4 stars: STARFORGE's two-body step (approach and free-fall time to the nearest star, from the gravity walk) */
 #if defined(SINK_CALC_DISTANCES) || defined(SINGLE_STAR_TIMESTEPPING) || defined(STARS_HERMITE_DIRECT_GRAVITY) || defined(STARS_INTEGRATED_BY_RUMI)
 #error "STARS_APPROACH_TIMESTEP uses the tree's sink node moments for Type 4: not combinable with sinks, STARFORGE timestepping, other SINK_CALC_DISTANCES users, STARS_HERMITE_DIRECT_GRAVITY or STARS_INTEGRATED_BY_RUMI"
@@ -929,7 +938,7 @@
 #if defined(SPECIAL_POINT_MOTION) || defined(GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE)
 #error "STARS_APPROACH_TIMESTEP: SPECIAL_POINT_MOTION and GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE use the sink node moments"
 #endif
-#else
+#elif !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) /* no implicit sink macros in Stella (Uli 2026-12-02) */
 #define SINK_APPROACH_SOURCE_SOFTENING SinkParticle_GravityKernelRadius
 #endif
 #if defined(STARS_INTEGRATED_BY_RUMI) && defined(GRAVITY_ANALYTIC_ANCHOR_TO_PARTICLE)
@@ -985,13 +994,12 @@
 #define CRFLUID_REDUCED_C_CODE(k) (return_CRbin_M1speed(k)) // allow for bin-to-bin variations in RSOL
 
 
-#if defined(SUBFIND) || defined(IO_SUBFIND_READFOF_FROMIC)
-#error "The classic SUBFIND (and IO_SUBFIND_READFOF_FROMIC) was removed. Use SUBFIND_HBT: history-based subhalo finder, structure/hbt/, see Template_Config.sh."
-#endif
-
-#ifdef SUBFIND_HBT /* history-based subhalo finder (structure/hbt/): needs FOF with the keyed catalogue and unique keys */
+#ifdef SUBFIND_HBT /* history-based subhalo finder (structure/hbt/): needs FOF with the keyed catalogue and unique keys; alternative to the legacy SUBFIND */
 #if !defined(FOF)
 #error "SUBFIND_HBT needs FOF"
+#endif
+#if defined(SUBFIND)
+#error "SUBFIND_HBT and the legacy SUBFIND (classic) are alternatives: set only one of them"
 #endif
 /* self-gravity and the box geometry are checked in structure/hbt/hbt_subfind.cc, after all flags are resolved */
 #ifndef FOF_WRITE_KEYED_CATALOGUE
@@ -1049,7 +1057,7 @@
 #endif
 #endif
 
-#ifdef FOF /* the group finder is the only user of the link types */
+#if defined(FOF) || defined(SUBFIND) /* the group finders are the only users of the link types */
 #ifndef FOF_PRIMARY_LINK_TYPES
 #define FOF_PRIMARY_LINK_TYPES 2
 #endif
@@ -1072,7 +1080,7 @@
 /* the thermodynamics follows gas into the optically thick regime (cooling not restricted to optically thin gas, the infrared
    radiation that traps it, or a barotropic equation of state), so a collapsing core stalls at the opacity limit: sink formation
    (sfr_eff.cc) and sink capture (sink.cc) both ask this one question, after every block above that can switch on one of its inputs */
-#if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC)
+#if ((defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC)) && !defined(GALSF_RESOLVEDISM_SAMPLE_IMF) /* no implicit sink macros in Stella (Uli 2026-12-02) */
 #define SINK_OPACITY_LIMIT_THERMODYNAMICS
 #endif
 
@@ -1604,7 +1612,9 @@
 #define NUM_METAL_SPECIES (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS)
 #endif
 #define AGE_TRACER_OFFSET (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES) /* first enrichment-age-tracer slot in Metallicity[] */
+#ifndef GALSF_RESOLVEDISM_SAMPLE_IMF /* no implicit STARFORGE macros in Stella (Uli 2026-12-02) */
 #define STARFORGE_FEEDBACK_TRACER_OFFSET (AGE_TRACER_OFFSET+NUM_AGE_TRACERS) /* first feedback-tracer slot in Metallicity[] */
+#endif
 #endif // METALS //
 
 
@@ -2141,6 +2151,9 @@
 #endif
 #if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && defined(SINGLE_STAR_SINK_DYNAMICS)
 #error "GALSF_RESOLVEDISM_SAMPLE_IMF: stars merge only on contact; STARFORGE sink dynamics merges bound sinks within the softening"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && (defined(STARS_APPROACH_TIMESTEP) || defined(SINK_APPROACH_TIME_TRACKED) || defined(SINGLE_STAR_TIMESTEPPING) || defined(SINK_OPACITY_LIMIT_THERMODYNAMICS) || defined(SINGLE_STAR_STARFORGE_DEFAULTS) || defined(STARFORGE_FEEDBACK_TRACERS) || defined(STARFORGE_FEEDBACK_TRACER_OFFSET))
+#error "GALSF_RESOLVEDISM_SAMPLE_IMF: STARS_APPROACH_TIMESTEP and the STARFORGE timestep/thermodynamics/tracer macros are not part of Stella (Uli 2026-12-02, D71)"
 #endif
 #if defined(KETJU_REGULARIZATION) && (defined(GALSF_RESOLVEDISM) || !defined(SINGLE_STAR_SINK_DYNAMICS)) && !defined(KETJU_TYPE4_STARS)
 #define KETJU_TYPE4_STARS /* Type-4 stars are chain centers/members (Stella, pure N-body); STARFORGE sink runs keep Type 5 only */

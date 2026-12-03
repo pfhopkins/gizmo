@@ -395,7 +395,7 @@ double get_starformation_rate(int i, int mode)
     gsl_eigen_symm_free(v); gsl_vector_free(eval1);
 #endif
 
-#if (SINGLE_STAR_SINK_FORMATION & 64) /* check if Jeans mass is low enough for conceivable formation of 'stars' */
+#if (SINGLE_STAR_SINK_FORMATION & 64) || (GALSF_RESOLVEDISM_SF_CRITERION & 64) /* Stella: GALSF_RESOLVEDISM_SF_CRITERION; check if Jeans mass is low enough for conceivable formation of 'stars' */
 #if defined(GALSF_RESOLVEDISM)
 #ifdef GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL
     if(sf_channel == SF_CHANNEL_STELLA && (GALSF_RESOLVEDISM_HYBRID_STELLA_SFR_CRITERION & 64))

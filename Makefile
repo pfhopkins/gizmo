@@ -820,6 +820,7 @@ SYSTEM_OBJS =   system/system.o \
 				system/mymalloc.o \
 				system/parallel_sort.o \
                 system/peano.o \
+                system/parallel_sort_special.o \
                 system/mpi_util.o \
                 system/pinning.o
 
@@ -883,6 +884,18 @@ FOF_OBJS =	structure/fof.o \
 			structure/hbt/hbt_subfind.o \
 			structure/subcluster/subcluster_gizmo.o \
 			structure/subcloud/subcloud_gizmo.o \
+			structure/subfind/subfind.o \
+			structure/subfind/subfind_vars.o \
+			structure/subfind/subfind_collective.o \
+			structure/subfind/subfind_serial.o \
+			structure/subfind/subfind_so.o \
+			structure/subfind/subfind_cont.o \
+			structure/subfind/subfind_distribute.o \
+			structure/subfind/subfind_findlinkngb.o \
+			structure/subfind/subfind_nearesttwo.o \
+			structure/subfind/subfind_loctree.o \
+			structure/subfind/subfind_potential.o \
+			structure/subfind/subfind_density.o \
 			structure/twopoint.o \
 			structure/lineofsight.o
 
@@ -971,6 +984,7 @@ INCL    += 	declarations/allvars.h \
 			structure/subcloud/subcloud_run.h \
 			structure/subcloud/subcloud_gizmo.h \
 			galaxy_sf/baryon_cycle.h \
+			structure/subfind/subfind.h \
 			cooling/cooling.h \
 			Makefile
 

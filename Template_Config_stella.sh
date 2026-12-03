@@ -126,8 +126,7 @@ KETJU_MERGE_STARS                        % stellar collisions (Type 4+4)  [req K
 #TEST_KETJU_MSTAR_GROWTH_LIMIT=1          % test: MSTAR step growth after an accepted step limited as in ODEX  [req KETJU_REGULARIZATION, excl KETJU_MSTAR_SINGLE_TASK]
 #STARS_INTEGRATED_BY_RUMI                % EXPERIMENTAL: all Type-4 stars integrated by the RUMI++ library (BRIDGE: gas kicks at star steps, star-star pairs out of the tree; install: scripts/get_stella_deps.sh --rumi, or set RUMI_LIB_DIR)  [excl KETJU_REGULARIZATION]
 #STARS_HERMITE_DIRECT_GRAVITY            % EXPERIMENTAL prototype (A-lite): Type-4 stars on 4th-order Hermite with direct star-star gravity, Aarseth steps (STARS_HERMITE_AARSETH_ETA=0.02)  [excl sinks, KETJU-free Hermite, adaptive Type-4 softening]
-#STARS_APPROACH_TIMESTEP_OFF  % opt out of the default-on STARS_APPROACH_TIMESTEP (set by GALSF_RESOLVEDISM_SAMPLE_IMF)
-#STARS_APPROACH_TIMESTEP                 % Type-4 stars also limited by STARFORGE's two-body step: approach and free-fall time to the nearest star from the gravity walk (no extra walk)  [excl sinks, STARS_HERMITE_DIRECT_GRAVITY, STARS_INTEGRATED_BY_RUMI] [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
+#STARS_APPROACH_TIMESTEP                 % Type-4 stars also limited by STARFORGE's two-body step: approach and free-fall time to the nearest star from the gravity walk (no extra walk)  [excl sinks, STARS_HERMITE_DIRECT_GRAVITY, STARS_INTEGRATED_BY_RUMI] [not part of Stella (Uli 2026-12-02, D71): non-Stella use only] [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #KETJU_PN_REMNANT_TAG                    % tag remnant type at SN; PN on Type-4 NS/BH remnants
 #GALSF_RESOLVEDISM_BH_PROMOTION          % promote massive remnants to sinks  [req STELLAR_TABLES] [auto SINK_PARTICLES]
 #GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION % SN, AGB and wind ejecta carry the star's birth composition (net-yield form, STL-403); off by default [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
@@ -138,7 +137,6 @@ KETJU_MERGE_STARS                        % stellar collisions (Type 4+4)  [req K
 #GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN   % a gas merge keeps the SF cooldown mass-weighted and the spawn block if either cell has it (STL-429); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #OUTPUT_MERGE_SF_COOLDOWN_COUNTS   % diagnostic: counts gas merges with an SF cooldown or spawn block on either cell, printed per merge pass (STL-429)
 #GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY   % fresh start: an IC Metallicity sets the total Z of the solar element pattern instead of InitMetallicity (STL-468); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
-#SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE   % sink builds outside SINGLE_STAR_SINK_DYNAMICS (BH promotion, FIRE BHs) maintain the tree through swallow rearranges (STL-467); off by default (upstream); on in the Stella configs
 
 ########## MHD ##########
 MAGNETIC                                 % ideal MHD

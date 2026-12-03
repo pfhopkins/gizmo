@@ -59,15 +59,6 @@ void kj_kokkos_initialize()
     mstar::initialize(argc, argv);
     kj_kokkos_owned = true;
     std::atexit(kj_kokkos_finalize);
-#ifndef KETJU_MSTAR_COMMIT
-#define KETJU_MSTAR_COMMIT "unknown"
-#endif
-    if(wrank == 0) printf("KETJU: MSTAR commit %s on Kokkos %s (host %s), regions below %d bodies on the host engine\n",
-                          KETJU_MSTAR_COMMIT, mstar::execution_space_name(), mstar::host_execution_space_name(), KETJU_KOKKOS_DEVICE_MIN_N);
-#ifdef KETJU_MSTAR_MPI
-    if(!mstar::mpi_enabled()) kj_abort("the MSTAR install at KETJU_PATH has no MPI sharing: rerun scripts/get_stella_deps.sh --update, or build with KETJU_MSTAR_SINGLE_TASK", 7813);
-    if(wrank == 0) printf("KETJU: regions of %d or more bodies are integrated by all their compute tasks (MSTAR MPI sharing)\n", KETJU_MSTAR_MPI_MIN_N);
-#endif
 }
 
 KjMstarSide *kj_side(struct ketju_system *R) {return reinterpret_cast<KjMstarSide *>(R->internal_state);}
@@ -120,6 +111,22 @@ void kj_bcast_input(struct ketju_system *R, int n0, MPI_Comm comm, std::vector<d
 #endif
 
 } // namespace
+
+/* at start-up on every task (no Kokkos needed): the MSTAR commit in the run log, and a stop for an install without MPI sharing */
+void kj_mstar_startup(void)
+{
+    int wrank = 0; MPI_Comm_rank(MPI_COMM_WORLD, &wrank);
+#ifndef KETJU_MSTAR_COMMIT
+#define KETJU_MSTAR_COMMIT "unknown"
+#endif
+    if(wrank == 0) printf("KETJU: MSTAR commit %s on Kokkos %s (host %s), regions below %d bodies on the host engine\n",
+                          KETJU_MSTAR_COMMIT, mstar::execution_space_name(), mstar::host_execution_space_name(), KETJU_KOKKOS_DEVICE_MIN_N);
+#ifdef KETJU_MSTAR_MPI
+    if(!mstar::mpi_enabled()) kj_abort("the MSTAR install at KETJU_PATH has no MPI sharing: rerun scripts/get_stella_deps.sh --update, or build with KETJU_MSTAR_SINGLE_TASK", 7813);
+    if(wrank == 0) printf("KETJU: regions of %d or more bodies are integrated by all their compute tasks (MSTAR MPI sharing)\n", KETJU_MSTAR_MPI_MIN_N);
+#endif
+    if(wrank == 0) fflush(stdout);
+}
 
 void kj_mstar_create_system(struct ketju_system *R, int num_pn_particles, int num_other_particles, MPI_Comm comm)
 {
