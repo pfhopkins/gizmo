@@ -9,7 +9,7 @@
 HYDRO_MESHLESS_FINITE_MASS              % MFM hydro
 MAGNETIC                                % MHD
 MHD_B_SET_IN_PARAMS                     % initial uniform B from the params (BiniX/Y/Z)
-ADAPTIVE_GRAVSOFT_FORALL=1              % adaptive softening for gas only; stars at fixed SofteningStars
+ADAPTIVE_GRAVSOFT_FORGAS                % adaptive softening for gas only; stars at fixed SofteningStars
 EVALPOTENTIAL                           % gravitational potential (energy books, outputs)
 TIDAL_TIMESTEP_CRITERION                % tidal-tensor timestep limit
 DO_DENSITY_AROUND_NONGAS_PARTICLES      % kernel lengths and densities around stars (feedback kernels)
