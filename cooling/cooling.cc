@@ -2253,6 +2253,9 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
     f_dustgas_solar=1; urad_G0=1; // initialize metal/dust and radiation fields. will assume solar-Z and spatially-uniform Habing field for incident FUV radiation unless reset below.
 #ifdef RT_ISRF_BACKGROUND
     urad_G0 = All.InterstellarRadiationFieldStrength;
+#if !defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
+    urad_G0 = get_FUV_G0(i, 0, 0, pp, cell); /* no transported FUV band: the background as photoelectric heating takes it (Draine field, dust-attenuated along the column); H2 self-shielding is applied below */
+#endif
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
     if(cell[i].DelayTimeHII > 0) {cell[i].MolecularMassFraction_perNeutralH=cell[i].MolecularMassFraction=0; return;} // force gas flagged as in HII regions to have zero molecular fraction

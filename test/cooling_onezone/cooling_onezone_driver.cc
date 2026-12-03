@@ -14,7 +14,9 @@
                                 temperatures and the dust abundance relative to solar that the grain-surface formation rate takes
      h2eq   : nH T NH f Tdust fdg G0 zeta   f = equilibrium molecular mass fraction per neutral H in a dissociating field of G0
                                 Habing behind a column NH of hydrogen nuclei [cm^-2] (given in the dt column); T is the final
-                                gas temperature, NH the column the cell reports, zeta the cosmic-ray ionization rate [1/s]
+                                gas temperature, NH the column the cell reports, zeta the cosmic-ray ionization rate [1/s].
+                                The field is a band field of 10 Habing in a radiative-transfer build; without, it is the
+                                interstellar background, and G0 is that background as photoelectric heating takes it.
      h2est  : nH T NH f Tdust fdg G0   f = molecular fraction from the equilibrium estimator (COOL_MOLECFRAC=5) for neutral gas in a
                                 field of G0 Habing, in a cell whose own hydrogen column is NH [cm^-2] (given in the dt column);
                                 Tdust and fdg are the dust temperature and abundance its grain-surface formation rate takes
@@ -168,13 +170,19 @@ int main(int argc, char **argv)
         }
         else if(!strcmp(mode, "h2eq"))
         {
-#if defined(COOL_MOLECFRAC_NONEQM) && defined(RADTRANSFER)
-            const double G0 = 10., sigma = dt * PROTONMASS_CGS / HYDROGEN_MASSFRAC / UNIT_SURFDEN_IN_CGS; /* gas mass column for the requested hydrogen column */
+#if defined(COOL_MOLECFRAC_NONEQM)
+            const double sigma = dt * PROTONMASS_CGS / HYDROGEN_MASSFRAC / UNIT_SURFDEN_IN_CGS; /* gas mass column for the requested hydrogen column */
             cell[0].MolecularMassFraction = cell[0].MolecularMassFraction_perNeutralH = 0; set_internal_energy(T);
+#ifdef RADTRANSFER
+            const double G0 = 10.;
             cell[0].Rad_E_gamma[RT_FREQ_BIN_PHOTOELECTRIC] = cell[0].Rad_E_gamma_Pred[RT_FREQ_BIN_PHOTOELECTRIC] = G0 * (pp[0].Mass / rho_code) / UNIT_EGY_DENSITY_IN_HABING;
+#endif
             pp[0].KernelRadius = 0; pp[0].GradRho[0] = rho_code * rho_code / sigma;
 #ifdef RT_USE_TREECOL_FOR_NH
             pp[0].SigmaEff = sigma;
+#endif
+#ifndef RADTRANSFER
+            const double G0 = get_FUV_G0(0, 0, 0, pp, cell); /* the interstellar background behind the column, as photoelectric heating takes it */
 #endif
             const double NH = evaluate_NH_from_GradRho(pp[0].GradRho, pp[0].KernelRadius, rho_code, pp[0].NumNgb, 1, 0, pp) * UNIT_SURFDEN_IN_CGS * HYDROGEN_MASSFRAC / PROTONMASS_CGS;
             for(int it = 0; it < 200; it++) {update_explicit_molecular_fraction(0, 30. / (3.e-17 * nH), pp, cell);}
@@ -183,7 +191,7 @@ int main(int argc, char **argv)
             double fdg = (pp[0].Metallicity[0] / All.SolarAbundances[0]) * return_dust_to_metals_ratio_vs_solar(0, 0, pp, cell);
             fprintf(out, "RESULT %.6g %.6g %.6e %.10e %.6g %.6g %.6g %.6e\n", nH, T1, NH, (double)cell[0].MolecularMassFraction_perNeutralH, Tdust, fdg, G0, Get_CosmicRayIonizationRate_cgs(0, pp, cell));
 #else
-            fprintf(stderr, "h2eq needs the non-equilibrium H2 network and a radiative-transfer build\n"); return 1;
+            fprintf(stderr, "h2eq needs the non-equilibrium H2 network\n"); return 1;
 #endif
         }
         else if(!strcmp(mode, "h2est"))

@@ -12,7 +12,8 @@ cooling_onezone_driver.cc against its objects, and calls the production routines
                 (Glover & Jappsen 2007) and n_H the density of hydrogen nuclei, X rho / m_p.
   H2 shielding  in a dissociating field the equilibrium fraction balances that formation against photodissociation at
                 3.3e-11 G0 /s times the self-shielding function of Draine & Bertoldi (1996) as modified by Gnedin &
-                Draine (2014), evaluated at the column of H2 molecules, N_H2 = f N_H / 2.
+                Draine (2014), evaluated at the column of H2 molecules, N_H2 = f N_H / 2. Without radiative transfer
+                the field is the interstellar background as photoelectric heating takes it, dust-attenuated.
   H2 estimator  the equilibrium estimator of the molecular fraction (COOL_MOLECFRAC=5, in a cooling build without the
                 non-equilibrium network) solves the same balance in closed form, with its own dust abundance, cosmic-ray
                 rate and shielding weight, for the cell's own column.
@@ -122,6 +123,20 @@ def test_h2_photodissociation_equilibrium_shielded_by_h2_column():
     expected = np.array([brentq(lambda x: 2 * grain_h2_coefficient(T[k], Tdust[k], fdg[k]) * nH[k] * (1 - x)
                                 - (3.3e-11 * G0[k] * h2_self_shielding(x * NH[k] / 2, T[k]) + zeta[k]) * x, 1e-12, 1.0) for k in range(len(f))])
     print("\nnH, N_H, f, f / expected: " + "  ".join("(%g, %.3g) %.4f: %.3f" % x for x in zip(nH, NH, f, f / expected)))
+    assert np.all((expected > 3e-3) & (expected < 0.6)), "the cases left the partly molecular range: %s" % expected
+    assert np.all(np.abs(f / expected - 1) < 0.05), "equilibrium H2 fraction / expected = %s" % np.round(f / expected, 3)
+
+
+def test_h2_photodissociation_by_interstellar_background():
+    from scipy.optimize import brentq
+
+    # without radiative transfer the field is the interstellar background, attenuated by dust along the cell's column:
+    # 1.5-1.6 Habing at the two thinner columns, 0.57 at the thickest
+    r = _run((), "h2eq", [(30.0, 50.0, 1e20), (10.0, 50.0, 1e21), (1e2, 50.0, 3e19)])
+    nH, T, NH, f, Tdust, fdg, G0, zeta = r.T
+    expected = np.array([brentq(lambda x: 2 * grain_h2_coefficient(T[k], Tdust[k], fdg[k]) * nH[k] * (1 - x)
+                                - (3.3e-11 * G0[k] * h2_self_shielding(x * NH[k] / 2, T[k]) + zeta[k]) * x, 1e-12, 1.0) for k in range(len(f))])
+    print("\nnH, N_H, G0, f, f / expected: " + "  ".join("(%g, %.3g) %.3g, %.4f: %.3f" % x for x in zip(nH, NH, G0, f, f / expected)))
     assert np.all((expected > 3e-3) & (expected < 0.6)), "the cases left the partly molecular range: %s" % expected
     assert np.all(np.abs(f / expected - 1) < 0.05), "equilibrium H2 fraction / expected = %s" % np.round(f / expected, 3)
 
