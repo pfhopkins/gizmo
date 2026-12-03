@@ -2,6 +2,7 @@
 
 ## G0 consistency test: one Stella star in a fixed medium; the radiation path is appended per run
 ## (test_g0_consistency.py: TREE_RAD = G0_VARIABLE, TREE_RAY = + TREE_RAY, M1 = RT_M1 bands)
+## Not built alone: OUTPUT_CHEM_PHOTORATES needs the path's GALSF_RESOLVEDISM_G0_VARIABLE or RT_M1 (exclusive, so neither is set here; STL-635)
 HYDRO_MESHLESS_FINITE_MASS
 GALSF_RESOLVEDISM
 GALSF_RESOLVEDISM_FB                   % required by Stella; no feedback channel is enabled
