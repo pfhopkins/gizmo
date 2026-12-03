@@ -64,7 +64,6 @@ OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS    # mass balance at checkpoints in the ste
 OUTPUT_ADDITIONAL_RUNINFO               # energy.txt, and cpu.txt every step (energy books, timings)
 GALSF_RESOLVEDISM_EVENT_LOGS            # per-event logs of the single stars
 ## [PL] options precompiler_logic.h switches on for the lines above, written out so the file shows the physics (deleting one does not turn it off)
-ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING  # [PL] pair forces inside the softening symmetrised by averaging
 DIVBCLEANING_DEDNER                     # [PL] Dedner div-B cleaning (from MAGNETIC)
 GALSF_GENERATIONS=1                     # [PL] star particles one gas cell may form
 GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY    # [PL] single-star supernovae: thermal energy only

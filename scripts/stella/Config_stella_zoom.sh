@@ -77,7 +77,6 @@ OUTPUT_MASS_METAL_ENERGY_LEDGER         # mass, metal and energy books (ledger.t
 OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS    # mass balance at checkpoints in the step (mass_balance_steps.txt) and by metal origin (mass_balance_origin.txt), as stella_dev
 GALSF_RESOLVEDISM_EVENT_LOGS            # per-event logs of the single stars
 ## [PL] options precompiler_logic.h switches on for the lines above, written out so the file shows the physics (deleting one does not turn it off)
-ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING  # [PL] pair forces inside the softening symmetrised by averaging
 DIVBCLEANING_DEDNER                     # [PL] Dedner div-B cleaning (from MAGNETIC)
 GALSF_GENERATIONS=1                     # [PL] star particles one gas cell may form
 GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY    # [PL] single-star supernovae: thermal energy only
