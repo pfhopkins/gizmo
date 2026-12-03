@@ -59,6 +59,9 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
 #ifdef COOLING_ITERATION_COUNTERS
 long long CoolIterCount[COOL_ITER_NCOUNTERS] = {0};
 #endif
+#if defined(RT_INFRARED)
+thread_local double Lambda_IR_gas_exchange_last = 0;
+#endif
 
 /* forward declarations for functions used before their definitions (needed because pp/cell params changed signatures) */
 double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -289,6 +292,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #if !defined(CHIMES)
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
+#if defined(RT_INFRARED)
+        Lambda_IR_gas_exchange_last = 0; /* set by this cell's CoolingRate calls inside DoCooling, if any */
+#endif
         unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell);
 #if !defined(CHIMES)
         cell[i].Ne = ne_out; /* update the free electron variable */
@@ -320,10 +326,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         double ratefact = (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * nHcgs * nHcgs / (cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS) * (dtime*UNIT_TIME_IN_CGS) / (UNIT_SPECEGY_IN_CGS) * cell[i].Mass; /* need to account for RSOL factors in emission/absorption rates */
         double de_u = (unew - cell[i].InternalEnergy) * cell[i].Mass; /* change in the total internal energy of the gas cell [integrating over everything] */
         double de_rad_tot_final = 0, de_rad_tot = 0; for(k=0;k<N_RT_FREQ_BINS;k++) {de_rad_tot += cell[i].Lambda_RadiativeCooling_toRHDBins[k] * ratefact;} /* energy gained by gas needs to be subtracted from radiation. positive lambda means gas cooling (gas energy loss, so radiation energy gain, so positive here) */
-        double de_u_rad = -de_rad_tot, de_u_work = de_u - de_u_rad; /* variables for below showing total change in gas energy from radiation, and placeholder for the hydro work term */
-        de_u_work = (cell[i].DtInternalEnergy*(UNIT_SPECEGY_IN_CGS/UNIT_TIME_IN_CGS)*(PROTONMASS_CGS/HYDROGEN_MASSFRAC)) / nHcgs * ratefact; /* account for hydro work going into the system as an energy source */
+        double de_u_work = 0; /* hydro work inside de_u: only an unsplit cell's cooling solve takes it (DtInternalEnergy then in cgs per H nucleus); a split cell gets it from the kick */
 #ifndef COOLING_OPERATOR_SPLIT
-        de_u_work = cell[i].DtInternalEnergy / nHcgs * ratefact; /* use the combined and rate-limited value which is more accurately computed above */
+        if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {de_u_work = cell[i].DtInternalEnergy / nHcgs * ratefact;}
 #endif
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
         rt_diag_add(RT_DIAG_COOL_GAS, 0, de_u); rt_diag_add(RT_DIAG_COOL_OFFERED, 0, de_rad_tot);
@@ -341,6 +346,16 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         rt_diag_sc(RT_DIAG_SC_DEU_WORK, de_u_work); rt_diag_sc(RT_DIAG_SC_N_COOL, 1);
         rt_diag_sc(RT_DIAG_SC_DC_ABS_IR, cr.dc_abs_ir); rt_diag_sc(RT_DIAG_SC_DC_ABS_NONIR, cr.dc_abs_nonir); rt_diag_sc(RT_DIAG_SC_DC_EMIT, cr.dc_emit); rt_diag_sc(RT_DIAG_SC_DC_COUPLE, cr.dc_couple);
 #endif
+#if defined(RT_INFRARED)
+        /* the exchange with the IR band through the gas opacity (solved with the gas above, at the converged u): its band side,
+           c_tilde/c of the gas side, is applied in full below, outside the limits on the return of the gas's own emission */
+        double de_rad_IR_exchange = Lambda_IR_gas_exchange_last * ratefact; /* band units, positive = band gains */
+        cell[i].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] -= Lambda_IR_gas_exchange_last;
+        de_u_work -= de_rad_IR_exchange * (C_LIGHT_CODE/C_LIGHT_CODE_REDUCED); /* gas energy from the band: not for the limits below */
+#if defined(RT_DIAG_IR_DOUBLE_COUNT)
+        rt_diag_sc(RT_DIAG_SC_IR_EXCHANGE, -de_rad_IR_exchange * (C_LIGHT_CODE/C_LIGHT_CODE_REDUCED));
+#endif
+#endif
         double de_u_radabs=0; /* need to collect absorbed photon energy to know how much energy to limit the 'dumped' energy to */
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
@@ -348,11 +363,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
             double tau = fabs(rt_absorption_rate(i,k, pp, cell) * dtime), f_abs = 1.-exp(-tau); if(tau<0.01) {f_abs=tau*(1.-tau/2.);} /* fraction of energy absorbed in the timestep */
             double absorpted_rad_energy = DMIN(cell[i].Rad_E_gamma[k],cell[i].Rad_E_gamma_Pred[k]) * f_abs; /* estimate energy from the band that is absorbed in this timestep */
 #ifdef RT_INFRARED
-            if(k==RT_FREQ_BIN_INFRARED) {
-                k_donor = -1; /* we use this below to indicate radiation which hasn't been re-radiated, which is handled in a special way for the adaptive bin here [which by default re-emits to itself], so set this here */
-                double opacity_fraction_from_gas_absorption = rt_kappa_adaptive_IR_band(i,cell[i].Dust_Temperature,cell[i].Radiation_Temperature,-1,-1, pp, cell) / (rt_kappa_adaptive_IR_band(i,cell[i].Dust_Temperature,cell[i].Radiation_Temperature,0,0, pp, cell) + MIN_REAL_NUMBER); /* want the opacity from gas absorption as a fraction of total, because this is -not- assumed to re-radiate immediately in the drift/kick routine */
-                absorpted_rad_energy *= opacity_fraction_from_gas_absorption;
-            }
+            if(k==RT_FREQ_BIN_INFRARED) {continue;} /* the kicks re-emit all of it; its exchange with the gas is taken above */
 #endif
             if(k_donor >= 0) {continue;} /* re-emitted immediately, ignore */
             de_u_radabs += fabs(absorpted_rad_energy); /* sum up absorbed photon energy */
@@ -365,9 +376,10 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
+            double de_rad = 0;
             if((fabs(cell[i].Lambda_RadiativeCooling_toRHDBins[k]) > MIN_REAL_NUMBER) && (fabs(de_rad_tot) > MIN_REAL_NUMBER))
             {
-                double de_rad = cell[i].Lambda_RadiativeCooling_toRHDBins[k] * ratefact; /* energy gained by gas needs to be subtracted from radiation. positive lambda means gas cooling (gas energy loss, so radiation energy gain, so positive here) */
+                de_rad = cell[i].Lambda_RadiativeCooling_toRHDBins[k] * ratefact; /* energy gained by gas needs to be subtracted from radiation. positive lambda means gas cooling (gas energy loss, so radiation energy gain, so positive here) */
                 if(fabs(de_rad) > MIN_REAL_NUMBER)
                 {
                     double de_rad_min = DMIN(DMAX(-0.99*cell[i].Rad_E_gamma[k], -de_u_touse), 0); // don't let the radiation loss take all the radiation energy into negative, or more than the energy gained from cooling+heating
@@ -377,32 +389,42 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                     if(de_rad < de_rad_min) {rt_diag_sc((-de_u_touse >= 0) ? RT_DIAG_SC_CLIP_MIN_ZERO : ((-0.99*cell[i].Rad_E_gamma[k] > -de_u_touse) ? RT_DIAG_SC_CLIP_MIN_099E : RT_DIAG_SC_CLIP_MIN_DEU), de_rad_min - de_rad);}
 #endif
                     de_rad = DMAX(DMIN(de_rad, de_rad_max), de_rad_min); // limit de_rad appropriately
-                    if(fabs(de_rad) > MIN_REAL_NUMBER)
-                    {
-                        de_rad_tot_final += de_rad; // add to our running total                        
-#ifdef RT_INFRARED  
-                        if(k==RT_FREQ_BIN_INFRARED) {cell[i].Radiation_Temperature = cell[i].Radiation_Temperature_CoolingWeighted;} // need to also update the IR band temperature measure
-#endif
-                        double Rad_E_gamma_before = cell[i].Rad_E_gamma[k]; // save for immediate use below
-                        cell[i].Rad_E_gamma[k] += de_rad; /* energy gained by gas is lost here (or vice versa if dust is acting as a net coolant) */
+                } else {de_rad = 0;}
+            }
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
-                        rt_diag_add(RT_DIAG_COOLING_TO_BAND, k, de_rad);
-                        if(k==RT_FREQ_BIN_NUV) {rt_diag_sc(RT_DIAG_SC_RET_NUV, de_rad);}
-                        if(k==RT_FREQ_BIN_INFRARED) {rt_diag_sc(RT_DIAG_SC_RET_IR, de_rad);}
+            double de_rad_returned = de_rad; /* the gas's own emission, as limited */
 #endif
-                        cell[i].Rad_E_gamma_Pred[k] = cell[i].Rad_E_gamma[k]; /* updated drifted */
+#ifdef RT_INFRARED
+            if(k==RT_FREQ_BIN_INFRARED) {de_rad += de_rad_IR_exchange;}
+#endif
+            if(fabs(de_rad) > MIN_REAL_NUMBER)
+            {
+                de_rad_tot_final += de_rad; // add to our running total
+#ifdef RT_INFRARED  
+                if(k==RT_FREQ_BIN_INFRARED) {cell[i].Radiation_Temperature = cell[i].Radiation_Temperature_CoolingWeighted;} // need to also update the IR band temperature measure
+#endif
+                double Rad_E_gamma_before = cell[i].Rad_E_gamma[k]; // save for immediate use below
+                cell[i].Rad_E_gamma[k] += de_rad; /* energy gained by gas is lost here (or vice versa if dust is acting as a net coolant) */
+#if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
+                rt_diag_add(RT_DIAG_COOLING_TO_BAND, k, de_rad_returned);
+                if(k==RT_FREQ_BIN_NUV) {rt_diag_sc(RT_DIAG_SC_RET_NUV, de_rad_returned);}
+                if(k==RT_FREQ_BIN_INFRARED) {rt_diag_sc(RT_DIAG_SC_RET_IR, de_rad_returned); rt_diag_add(RT_DIAG_IR_GAS_SHARE, k, -de_rad_IR_exchange);}
+#endif
+                cell[i].Rad_E_gamma_Pred[k] = cell[i].Rad_E_gamma[k]; /* updated drifted */
 #if defined(RT_EVOLVE_INTENSITIES)
-                        int k_tmp; for(k_tmp=0;k_tmp<N_RT_INTENSITY_BINS;k_tmp++) {cell[i].Rad_Intensity[k][k_tmp] += de_rad/RT_INTENSITY_BINS_DOMEGA; cell[i].Rad_Intensity_Pred[k][k_tmp] += de_rad/RT_INTENSITY_BINS_DOMEGA;}
+                int k_tmp; for(k_tmp=0;k_tmp<N_RT_INTENSITY_BINS;k_tmp++) {cell[i].Rad_Intensity[k][k_tmp] += de_rad/RT_INTENSITY_BINS_DOMEGA; cell[i].Rad_Intensity_Pred[k][k_tmp] += de_rad/RT_INTENSITY_BINS_DOMEGA;}
 #endif
-                        int kv; // add leading-order relativistic corrections here, accounting for gas motion in the addition/subtraction to the flux
+                int kv; // add leading-order relativistic corrections here, accounting for gas motion in the addition/subtraction to the flux
 #if defined(RT_EVOLVE_FLUX)
-                        double corrfac = 0; if(Rad_E_gamma_before > 0 && cell[i].Rad_E_gamma[k] > 0) {corrfac = cell[i].Rad_E_gamma[k] / (MIN_REAL_NUMBER + Rad_E_gamma_before);}
-                        if(corrfac > 0) {cell[i].Rad_Flux[k] *= corrfac; cell[i].Rad_Flux_Pred[k] *= corrfac;} else {for(kv=0;kv<3;kv++) {double fluxfac = RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS*cell[i].VelPred[kv]/All.cf_atime * de_rad; cell[i].Rad_Flux[k][kv] += fluxfac; cell[i].Rad_Flux_Pred[k][kv] += fluxfac;}}
+                double corrfac = 0; if(Rad_E_gamma_before > 0 && cell[i].Rad_E_gamma[k] > 0) {corrfac = cell[i].Rad_E_gamma[k] / (MIN_REAL_NUMBER + Rad_E_gamma_before);}
+                if(corrfac > 0) {cell[i].Rad_Flux[k] *= corrfac; cell[i].Rad_Flux_Pred[k] *= corrfac;} else {for(kv=0;kv<3;kv++) {double fluxfac = RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS*cell[i].VelPred[kv]/All.cf_atime * de_rad; cell[i].Rad_Flux[k][kv] += fluxfac; cell[i].Rad_Flux_Pred[k][kv] += fluxfac;}}
 #endif
-                        double momfac = 1. - de_rad / (cell[i].Mass * C_LIGHT_CODE*C_LIGHT_CODE_REDUCED); // back-reaction on gas from emission [note peculiar units here, its b/c of how we fold in the existing value of v and tilde[u] in our derivation - one rsol factor in denominator needed]
-                        pp[i].dp += pp[i].Vel * ((momfac - 1.) * cell[i].Mass); pp[i].Vel *= momfac; cell[i].VelPred *= momfac;
-                    }
-                }
+                double momfac = 1. - de_rad / (cell[i].Mass * C_LIGHT_CODE*C_LIGHT_CODE_REDUCED); // back-reaction on gas from emission [note peculiar units here, its b/c of how we fold in the existing value of v and tilde[u] in our derivation - one rsol factor in denominator needed]
+#ifdef FREEZE_HYDRO_FULL
+                cell[i].FrozenRadMom_Force += pp[i].Vel * ((momfac - 1.) * cell[i].Mass); /* frozen gas keeps its velocity */
+#else
+                pp[i].dp += pp[i].Vel * ((momfac - 1.) * cell[i].Mass); pp[i].Vel *= momfac; cell[i].VelPred *= momfac;
+#endif
             }
         }
         
@@ -1233,6 +1255,10 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
     if(target >= 0) {rt_diag_cr = {}; rt_diag_cr.fcorr = 1;}
 #endif
+#if defined(RT_INFRARED)
+    double Lambda_IR_gas_exchange = 0; /* exchange with the IR band through the gas opacity (lambda-type), set below */
+    if(target >= 0) {Lambda_IR_gas_exchange_last = 0;}
+#endif
     if(logT <= Tmin) {logT = Tmin + 0.5 * deltaT;}	/* floor at Tmin */
     if(!isfinite(rho)) {return 0;}
     T = pow(10.0, logT);
@@ -1526,6 +1552,12 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 #ifdef RT_DIAG_IR_DOUBLE_COUNT
         rt_diag_cr.fcorr = fcorr;
 #endif
+        /* the self-absorbed part of the gas's IR emission, 1-fcorr, exchanges with the IR band through the gas opacity as an
+           absorption-emission pair at T (the optically thin part escapes as the cooling above; the band's absorption by it is
+           re-emitted in the kick) */
+        Lambda_IR_gas_exchange = -rt_ir_gas_exchange_rate(target, T, 1.-fcorr, pp, cell);
+        if(Lambda_IR_gas_exchange > 0) {Lambda += Lambda_IR_gas_exchange;} else {Heat -= Lambda_IR_gas_exchange;}
+        Lambda_IR_gas_exchange_last = Lambda_IR_gas_exchange;
     }
 #endif
 
@@ -1560,6 +1592,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 #if !defined(RT_FREEFREE) // if this module is active, these photons are accounted for explicitly in the free-free bands
     if(logT < 5.) {Lambda_rad_IR += LambdaFF;} // this can be coming at a wide range of wavelengths of course, but if not explicitly followed, it will go in one bin or another depending on the gas temperature
 #endif
+    Lambda_rad_IR += Lambda_IR_gas_exchange;
     if(target>=0) {cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] += Lambda_rad_IR;} // save this to be used later (include all misc terms that will appear in our IR radiation umbrella)
 #endif
 

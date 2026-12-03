@@ -133,7 +133,27 @@
 #else /* RT_EVOLVE_FLUX is ON, so we don't solve a diffusion equation, but a system of two standard advection-like equations */
 
 
-    int k_freq; Vec3<double> Fluxes_Rad_Flux[N_RT_FREQ_BINS]; double V_i_phys = V_i / All.cf_a3inv, V_j_phys = V_j / All.cf_a3inv;
+    int k_freq; double V_i_phys = V_i / All.cf_a3inv, V_j_phys = V_j / All.cf_a3inv;
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR) /* face fluxes of the flux moment: needed only if its update does not take the pressure-tensor divergence from the gradients */
+    Vec3<double> Fluxes_Rad_Flux[N_RT_FREQ_BINS];
+#endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+    /* a pair whose separation wraps across a periodic face: each cell sees outside the box instead of the other cell.
+       Energy leaves through the face at the outgoing half-range flux of the cell's own (E, F) and is deleted; the background
+       (zero without RT_ISRF_BACKGROUND) enters at the half-range flux of an isotropic field, c u / 4. The pressure across
+       the face is the cell's own. */
+    double rt_edge_rate[2][2][N_RT_FREQ_BINS] = {}; /* [i or j][leaving, entering][band], energy per time */
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    Vec3<double> Fluxes_Rad_Flux_j[N_RT_FREQ_BINS];
+#endif
+    double rt_edge_urad[N_RT_FREQ_BINS]; {int kb; for(kb=0;kb<N_RT_FREQ_BINS;kb++) {rt_edge_urad[kb] = 0;}}
+#ifdef RT_ISRF_BACKGROUND
+    get_background_isrf_urad(-1, rt_edge_urad);
+#endif
+#if defined(RT_INFRARED)
+    double Fluxes_Rad_E_gamma_T_weighted_IR_j = 0;
+#endif
+#endif
 #ifdef RT_M1_SECONDORDER
     /* face distances for second-order reconstruction: face lies at midpoint, s_star_ij=0 */
     double dist_rt_i[3], dist_rt_j[3];
@@ -142,7 +162,9 @@
     for(k_freq=0;k_freq<N_RT_FREQ_BINS;k_freq++)
     {
         Fluxes_Rad_E_gamma[k_freq] = 0;
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         Fluxes_Rad_Flux[k_freq] = {};
+#endif
         double scalar_i = local.Rad_E_gamma[k_freq] / V_i_phys; // volumetric photon number density in this frequency bin (E_phys/L_phys^3)//
         double scalar_j = CellP[j].Rad_E_gamma_Pred[k_freq] / V_j_phys;
 #ifdef RT_M1_SECONDORDER
@@ -158,11 +180,54 @@
             scalar_i = scalar_i_face; scalar_j = scalar_j_face;
         }
 #endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        Fluxes_Rad_Flux_j[k_freq] = {};
+#endif
+        if(rt_pair_across_box_edge)
+        {
+            if((local.Mass>0)&&(P[j].Mass>0)&&(dt_hydrostep>0)&&(Face_Area_Norm>0))
+            {
+                /* the box face this pair crosses: n_box is its outward normal seen from i (j's image lies beyond it), and the
+                   pair's share of the face is the face area projected on it, so the shares of a cell's pairs add up to its
+                   part of the box face even though the pair faces themselves are oblique */
+                Vec3<double> n_box = {}; {int kd; for(kd=0;kd<3;kd++) {if(dp_unwrapped[kd] != kernel.dp[kd]) {n_box[kd] = (kernel.dp[kd] < 0) ? 1. : -1.;}}}
+                n_box /= sqrt(n_box.norm_sq());
+                double A_box = DMAX(0., -dot(Face_Area_Vec, n_box)); /* Face_Area_Vec points from j to i */
+                double s_c[2] = {scalar_i, scalar_j}, v_c[2] = {V_i_phys, V_j_phys};
+                double fn_c[2] = {dot(local.Rad_Flux[k_freq], n_box) / V_i_phys, -dot(CellP[j].Rad_Flux_Pred[k_freq], n_box) / V_j_phys};
+                int m; for(m=0;m<2;m++)
+                {
+                    /* outgoing half-range flux through the box face: F.n for a beamed field, c e/4 + F.n/2 (Marshak) for a diffuse one */
+                    double f_out = DMAX(0., DMAX(fn_c[m], 0.25*c_light_eff*s_c[m] + 0.5*fn_c[m]));
+                    if(A_box > 0) {f_out = DMIN(f_out, 0.5*s_c[m]*v_c[m] / (A_box*dt_hydrostep));} /* as the interior limiter: at most half the cell per step */
+                    rt_edge_rate[m][0][k_freq] = -A_box * f_out;
+                    rt_edge_rate[m][1][k_freq] = A_box * 0.25 * c_light_eff * rt_edge_urad[k_freq];
+                }
+                Fluxes_Rad_E_gamma[k_freq] = rt_edge_rate[0][0][k_freq] + rt_edge_rate[0][1][k_freq];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                Fluxes_Rad_Flux[k_freq] = (c_light_eff*c_light_eff*scalar_i/3.) * Face_Area_Vec;
+                Fluxes_Rad_Flux_j[k_freq] = (-c_light_eff*c_light_eff*scalar_j/3.) * Face_Area_Vec;
+#endif
+#ifdef RT_INFRARED
+                if(k_freq==RT_FREQ_BIN_INFRARED) {
+                    double T_bg = MIN_REAL_NUMBER;
+#ifdef RT_ISRF_BACKGROUND
+                    T_bg = background_isrf_cmb_Teff();
+#endif
+                    Fluxes_Rad_E_gamma_T_weighted_IR = rt_edge_rate[0][0][k_freq]/(MIN_REAL_NUMBER+local.Radiation_Temperature) + rt_edge_rate[0][1][k_freq]/(MIN_REAL_NUMBER+T_bg);
+                    Fluxes_Rad_E_gamma_T_weighted_IR_j = rt_edge_rate[1][0][k_freq]/(MIN_REAL_NUMBER+CellP[j].Radiation_Temperature) + rt_edge_rate[1][1][k_freq]/(MIN_REAL_NUMBER+T_bg);
+                }
+#endif
+            }
+            continue;
+        }
+#endif
         if((scalar_i+scalar_j>0)&&(local.Mass>0)&&(P[j].Mass>0)&&(dt_hydrostep>0)&&(Face_Area_Norm>0))
         {
             double d_scalar = scalar_i - scalar_j;
             double cmag=0., thold_hll;
-            Vec3<double> cmag_flux = {}, flux_i = local.Rad_Flux[k_freq]/V_i_phys - rsol_corr*v_frame*scalar_i, flux_j = CellP[j].Rad_Flux_Pred[k_freq]/V_j_phys - rsol_corr*v_frame*scalar_j; // units (E_phys/[t_phys*L_phys^2]) [physical]. include advective flux terms here
+            Vec3<double> flux_i = local.Rad_Flux[k_freq]/V_i_phys - rsol_corr*v_frame*scalar_i, flux_j = CellP[j].Rad_Flux_Pred[k_freq]/V_j_phys - rsol_corr*v_frame*scalar_j; // units (E_phys/[t_phys*L_phys^2]) [physical]. include advective flux terms here
             double kappa_i = local.RT_DiffusionCoeff[k_freq], kappa_j = rt_diffusion_coefficient(j,k_freq, CellP), kappa_ij = 0.5*(kappa_i+kappa_j); // physical units
 
             /* calculate the eigenvalues for the HLLE flux-weighting */
@@ -202,13 +267,16 @@
             /* the flux is already known (its explicitly evolved, rather than determined by the gradient of the energy density */
             cmag = dot(Face_Area_Vec, hlle_wtfac_f*flux_i + (1.-hlle_wtfac_f)*flux_j); /* remember, our 'flux' variable is a volume-integral [all physical units here] */
 
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             /* now compute the 'flux source term' - divergence of the radiation pressure tensor */
+            Vec3<double> cmag_flux = {};
             Vec3<double> ET_dot_Face_i = local.ET[k_freq].matvec(Face_Area_Vec); /* compute face dotted into eddington tensors for both sides */
             Vec3<double> ET_dot_Face_j = CellP[j].ET[k_freq].matvec(Face_Area_Vec);
 #ifdef RT_ENHANCED_NUMERICAL_DIFFUSION
             cmag_flux += (c_light_eff*c_light_eff * 0.5*(scalar_i + scalar_j)/3.) * Face_Area_Vec;
 #else
             for(k=0;k<3;k++) {cmag_flux[k] += c_light_eff*c_light_eff * (hlle_wtfac_f*scalar_i*ET_dot_Face_i[k] + (1.-hlle_wtfac_f)*scalar_j*ET_dot_Face_j[k]);}
+#endif
 #endif
             
             /* add asymptotic-preserving correction so that numerical flux doesn't unphysically dominate in optically thick limit */
@@ -273,6 +341,9 @@
 //#ifndef RT_ENHANCED_NUMERICAL_DIFFUSION
                 if(sign_c0 < 0) {thold_hll *= 1.e-2;} // if opposing signs, restrict this term //
 //#endif
+                /* with opposite signs the transfer runs up the gradient, out of the cell with the lower energy density, which the bound
+                   above (set by the larger energy of the two) does not protect: also limit it to a quarter of the donor's energy */
+                if(sign_c0 < 0) {double e_donor = (cmag > 0) ? CellP[j].Rad_E_gamma_Pred[k_freq] : local.Rad_E_gamma[k_freq]; thold_hll = DMIN(thold_hll, 0.25*DMAX(e_donor, 0.));}
                 if(fabs(cmag)>thold_hll) {cmag *= thold_hll/fabs(cmag);}
                 cmag /= dt_hydrostep;
                 Fluxes_Rad_E_gamma[k_freq] += cmag; // returned in physical units //
@@ -281,6 +352,7 @@
 #endif
             } // cmag != 0
             
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             /* alright, now we calculate and limit the HLL diffusive fluxes for the radiative fluxes */
             double hll_mult_dmin = 1;
             for(k=0;k<3;k++)
@@ -317,21 +389,131 @@
                     Fluxes_Rad_Flux[k_freq][k] += cmag_flux[k] / dt_hydrostep; // all returned in physical units
                 }
             }
+#endif
         } // close check that energy and masses are positive
     }
 
 #endif
     
     // assign the actual fluxes //
+#ifdef RT_OPEN_BOX_BOUNDARY
+    if(rt_pair_across_box_edge) /* each side keeps its own exchange with outside the box: nothing passes between i and j */
+    {
+        /* each cell's exchange with outside is evaluated once per step of that cell (by itself, or by the partner that evaluates
+           the pair for both); with RT_CONSERVATIVE_EXCHANGE it is booked as energy over that step and applied by the kicks as the
+           pair exchanges are, and the rates are used by the drift only */
+        int m;
+        for(k=0;k<N_RT_FREQ_BINS;k++) {
+            out.Dt_Rad_E_gamma[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];
+#ifdef RT_CONSERVATIVE_EXCHANGE
+            out.Dt_Rad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];
+            for(m=0;m<2;m++) {double dE = FluxCorrectionFactor_to_i * rt_edge_rate[0][m][k] * dt_hydrostep_i; out.dRad_E_gamma_Edge[m][k] += dE; out.dRad_E_gamma_Edge_Open[m][k] += 0.5 * dE;}
+#else
+            for(m=0;m<2;m++) {out.Dt_Rad_E_gamma_Edge[m][k] += FluxCorrectionFactor_to_i * rt_edge_rate[0][m][k];}
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+            out.Dt_Rad_Flux[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_Flux[k];
+#endif
+        }
+#if defined(RT_INFRARED)
+        out.Dt_Rad_E_gamma_T_weighted_IR += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR;
+#ifdef RT_CONSERVATIVE_EXCHANGE
+        out.Dt_Rad_E_gamma_T_weighted_IR_Exch += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR;
+        {double dT = FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR * dt_hydrostep_i; out.dRad_E_gamma_T_weighted_IR_Exch += dT; out.dRad_E_gamma_T_weighted_IR_Exch_Open += 0.5 * dT;}
+#endif
+        out.Dt_Rad_E_gamma_IR_inflow += FluxCorrectionFactor_to_i * rt_edge_rate[0][1][RT_FREQ_BIN_INFRARED]; /* the background's inflow and its temperature */
+        if(rt_edge_rate[0][1][RT_FREQ_BIN_INFRARED] > 0) {out.Dt_Rad_E_gamma_T_weighted_IR_inflow += FluxCorrectionFactor_to_i * (Fluxes_Rad_E_gamma_T_weighted_IR - rt_edge_rate[0][0][RT_FREQ_BIN_INFRARED]/(MIN_REAL_NUMBER+local.Radiation_Temperature));}
+#endif
+        if(j_is_active_for_fluxes) /* HYDRO_PAIR_ONCE, pure MPI only: j's own exchange with outside, written directly as j's rates are */
+        {
+            for(k=0;k<N_RT_FREQ_BINS;k++) {
+                double rate_j = FluxCorrectionFactor_to_j * (rt_edge_rate[1][0][k] + rt_edge_rate[1][1][k]);
+                CellP[j].Dt_Rad_E_gamma[k] += rate_j;
+#ifdef RT_CONSERVATIVE_EXCHANGE
+                CellP[j].Dt_Rad_E_gamma_Exch[k] += rate_j;
+                for(m=0;m<2;m++)
+                {
+                    double dE = FluxCorrectionFactor_to_j * rt_edge_rate[1][m][k] * dt_hydrostep_j;
+                    CellP[j].dRad_E_gamma_Edge[m][k] += dE; CellP[j].dRad_E_gamma_Edge_Open[m][k] += 0.5 * dE;
+                }
+#else
+                for(m=0;m<2;m++) {CellP[j].Dt_Rad_E_gamma_Edge[m][k] += FluxCorrectionFactor_to_j * rt_edge_rate[1][m][k];}
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                CellP[j].Dt_Rad_Flux[k] += FluxCorrectionFactor_to_j * Fluxes_Rad_Flux_j[k];
+#endif
+            }
+#if defined(RT_INFRARED)
+            CellP[j].Dt_Rad_E_gamma_T_weighted_IR += FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma_T_weighted_IR_j;
+#ifdef RT_CONSERVATIVE_EXCHANGE
+            CellP[j].Dt_Rad_E_gamma_T_weighted_IR_Exch += FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma_T_weighted_IR_j;
+            {
+                double dT = FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma_T_weighted_IR_j * dt_hydrostep_j;
+                CellP[j].dRad_E_gamma_T_weighted_IR_Exch += dT; CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open += 0.5 * dT;
+            }
+#endif
+            CellP[j].Dt_Rad_E_gamma_IR_inflow += FluxCorrectionFactor_to_j * rt_edge_rate[1][1][RT_FREQ_BIN_INFRARED];
+            if(rt_edge_rate[1][1][RT_FREQ_BIN_INFRARED] > 0) {CellP[j].Dt_Rad_E_gamma_T_weighted_IR_inflow += FluxCorrectionFactor_to_j * (Fluxes_Rad_E_gamma_T_weighted_IR_j - rt_edge_rate[1][0][RT_FREQ_BIN_INFRARED]/(MIN_REAL_NUMBER+CellP[j].Radiation_Temperature));}
+#endif
+        }
+    } else {
+#endif
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    /* the cell on the shorter step evaluates the pair at each of its steps, the other only at its own syncs, so rates applied by
+       each over its own step do not add to zero. The exchange over the shorter step is booked as energy for both cells (half by
+       each side when both evaluate the pair on equal steps); the kicks apply it, half at the closing and half at the opening
+       half-kick of this sync for cells active now, the rest at the next kick. The rates below are used by the drift only. */
+    {
+        double wt_exch = 0;
+        if(dt_hydrostep_i < dt_hydrostep_j) {wt_exch = 1;} else {if(dt_hydrostep_i == dt_hydrostep_j) {wt_exch = j_is_active_for_fluxes ? 1 : 0.5;}}
+        double booked_j[N_RT_FREQ_BINS+1] = {0};
+        for(k=0;k<N_RT_FREQ_BINS;k++)
+        {
+            out.Dt_Rad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];
+            if(j_is_active_for_fluxes) {CellP[j].Dt_Rad_E_gamma_Exch[k] -= FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma[k];}
+            if(wt_exch > 0)
+            {
+                double dE = Fluxes_Rad_E_gamma[k] * dt_hydrostep_i * wt_exch;
+                out.dRad_E_gamma_Exch[k] += FluxCorrectionFactor_to_i * dE; out.dRad_E_gamma_Exch_Open[k] += 0.5 * FluxCorrectionFactor_to_i * dE;
+                booked_j[k] = FluxCorrectionFactor_to_j * dE;
+            }
+        }
+#if defined(RT_INFRARED)
+        out.Dt_Rad_E_gamma_T_weighted_IR_Exch += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR;
+        if(j_is_active_for_fluxes) {CellP[j].Dt_Rad_E_gamma_T_weighted_IR_Exch -= FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma_T_weighted_IR;}
+        if(wt_exch > 0)
+        {
+            double dT = Fluxes_Rad_E_gamma_T_weighted_IR * dt_hydrostep_i * wt_exch;
+            out.dRad_E_gamma_T_weighted_IR_Exch += FluxCorrectionFactor_to_i * dT; out.dRad_E_gamma_T_weighted_IR_Exch_Open += 0.5 * FluxCorrectionFactor_to_i * dT;
+            booked_j[N_RT_FREQ_BINS] = FluxCorrectionFactor_to_j * dT;
+        }
+#endif
+        if(wt_exch > 0) {rt_exchange_book(j, local.Pos, booked_j);} /* j's share is applied after the loop, in a fixed order */
+    }
+#endif
     for(k=0;k<N_RT_FREQ_BINS;k++) {out.Dt_Rad_E_gamma[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[k];}
     if(j_is_active_for_fluxes) {for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].Dt_Rad_E_gamma[k] -= FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma[k];}}
 #if defined(RT_INFRARED)
     out.Dt_Rad_E_gamma_T_weighted_IR += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR;
     if(j_is_active_for_fluxes) {CellP[j].Dt_Rad_E_gamma_T_weighted_IR -= FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma_T_weighted_IR;}
+    /* gross inflow, for whichever side of the face gains: bounds the temperature the receiving cell can be mixed up to */
+    if(Fluxes_Rad_E_gamma[RT_FREQ_BIN_INFRARED] > 0)
+    {
+        out.Dt_Rad_E_gamma_IR_inflow += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma[RT_FREQ_BIN_INFRARED];
+        out.Dt_Rad_E_gamma_T_weighted_IR_inflow += FluxCorrectionFactor_to_i * Fluxes_Rad_E_gamma_T_weighted_IR;
+    }
+    else if(j_is_active_for_fluxes)
+    {
+        CellP[j].Dt_Rad_E_gamma_IR_inflow -= FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma[RT_FREQ_BIN_INFRARED];
+        CellP[j].Dt_Rad_E_gamma_T_weighted_IR_inflow -= FluxCorrectionFactor_to_j * Fluxes_Rad_E_gamma_T_weighted_IR;
+    }
 #endif
-#ifdef RT_EVOLVE_FLUX
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(k=0;k<N_RT_FREQ_BINS;k++) {out.Dt_Rad_Flux[k] += FluxCorrectionFactor_to_i * Fluxes_Rad_Flux[k];}
     if(j_is_active_for_fluxes) {for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].Dt_Rad_Flux[k] -= FluxCorrectionFactor_to_j * Fluxes_Rad_Flux[k];}}
+#endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+    }
 #endif
     
 }

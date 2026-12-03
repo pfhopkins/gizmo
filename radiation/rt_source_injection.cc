@@ -7,6 +7,8 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
+#include <unordered_map>
+#include <vector>
 
 /*! \file rt_source_injection.c
  *  \brief inject luminosity from point sources to neighboring gas particles
@@ -28,15 +30,48 @@
 #define CONDITIONFUNCTION_FOR_EVALUATION if(rt_sourceinjection_active_check(i)) /*! function for which elements will be 'active' and allowed to undergo operations. can be a function call, e.g. 'density_is_active(i)', or a direct function call like 'if(P[i].Mass>0)' */
 #include "../system/code_block_xchange_initialize.h" /*! pre-define all the ALL_CAPS variables we will use below, so their naming conventions are consistent and they compile together, as well as defining some of the function calls needed */
 
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+/* The angle weights w are corrected to w (1 + lam.n), n the unit vector from the source to the cell, with lam chosen so that
+   the deposit has no first moment about the source: sum w (1 + lam.n) n = 0. The energy, the outward flux and (in a uniform
+   medium) the momentum given to the gas are then balanced about the source, however close one cell sits to it.
+   Pass 0 sums w, w n and w n n over the source's neighbours; pass 1 deposits. */
+#define RT_INJ_NSUM 10 /* sum w; sum w n (x, y, z); sum w n n (xx, yy, zz, xy, yz, xz) */
+static std::unordered_map<int,int> rt_inj_slot; /* local source index -> row of rt_inj_sum */
+static std::vector<double> rt_inj_sum;
+
+/* factor (1 + lam.n) / sum w (1 + lam.n) from the pass-0 sums S, for a cell in direction n = -kdir from the source */
+static double rt_injection_moment_correction(const MyDouble *S, const Vec3<double>& kdir)
+{
+    double b0=S[1], b1=S[2], b2=S[3], a00=S[4], a11=S[5], a22=S[6], a01=S[7], a12=S[8], a02=S[9], lam[3]={0,0,0};
+    double c00=a11*a22-a12*a12, c01=a02*a12-a01*a22, c02=a01*a12-a02*a11, c11=a00*a22-a02*a02, c12=a01*a02-a00*a12, c22=a00*a11-a01*a01;
+    double det = a00*c00 + a01*c01 + a02*c02;
+    if(det > 1.e-12*S[0]*S[0]*S[0]) /* lam = -M^-1 sum w n, with M = sum w n n */
+    {
+        lam[0] = -(c00*b0+c01*b1+c02*b2)/det; lam[1] = -(c01*b0+c11*b1+c12*b2)/det; lam[2] = -(c02*b0+c12*b1+c22*b2)/det;
+        double lmag = sqrt(lam[0]*lam[0]+lam[1]*lam[1]+lam[2]*lam[2]);
+        if(lmag > 1) {lam[0]/=lmag; lam[1]/=lmag; lam[2]/=lmag;} /* keeps every weight >= 0; the moment is then only reduced (gas on one side of the source) */
+    }
+    double norm = S[0] + lam[0]*b0 + lam[1]*b1 + lam[2]*b2;
+    if(!(norm > 0)) {return 0;}
+    return (1. - lam[0]*kdir[0] - lam[1]*kdir[1] - lam[2]*kdir[2]) / norm;
+}
+#endif
+
 
 /*! Structure for communication during the kernel computation. Holds data that is sent to other processors  */
 static struct INPUT_STRUCT_NAME
 {
     Vec3<MyDouble> Pos; MyFloat KernelRadius, KernelSum_Around_RT_Source, Luminosity[N_RT_FREQ_BINS]; Vec3<MyFloat> Vel;
+#ifdef RT_REINJECT_ACCRETED_PHOTONS
+    MyFloat Reinjected_Energy; /* the part of the last band's Luminosity that is returned accreted radiation, not emission */
+#endif
     int NodeList[NODELISTLENGTH];
 #if defined(RT_REPROCESS_INJECTED_PHOTONS) && defined(RT_CHEM_PHOTOION)
     MyDouble Dt;
     MyDouble Density;
+#endif
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    MyDouble WtSum[RT_INJ_NSUM];
 #endif
 }
 *DATAIN_NAME, *DATAGET_NAME;
@@ -64,11 +99,14 @@ void INPUTFUNCTION_NAME(struct INPUT_STRUCT_NAME *in, int i, int loop_iteration)
 #endif
     for(k=0; k<N_RT_FREQ_BINS; k++) {if(P[i].Type==0 || active_check==0) {in->Luminosity[k]=0;} else {in->Luminosity[k] = lum[k] * dt;}}
 #ifdef RT_REINJECT_ACCRETED_PHOTONS // if this is enabled, we track how many photons the sink has accreted from gas cells and reinject them here
-    if(P[i].Type==5 && active_check) {in->Luminosity[N_RT_FREQ_BINS-1] += P[i].Sink_accreted_photon_energy;} // do NOT reset here: this function is called twice per exported source (once for local eval, once for export packing), so resetting on the first call would give remote tasks zero reinjection energy; reset happens in a post-loop instead
+    in->Reinjected_Energy = 0; if(P[i].Type==5 && active_check) {in->Luminosity[N_RT_FREQ_BINS-1] += P[i].Sink_accreted_photon_energy; in->Reinjected_Energy = P[i].Sink_accreted_photon_energy;} // do NOT reset here: this function is called twice per exported source (once for local eval, once for export packing), so resetting on the first call would give remote tasks zero reinjection energy; reset happens in a post-loop instead
 #endif
 #if defined(RT_REPROCESS_INJECTED_PHOTONS) && defined(RT_CHEM_PHOTOION)
     in->Dt = dt;
     if(P[i].Type>0) {in->Density = P[i].DensityAroundParticle;} else {in->Density = CellP[i].Density;}
+#endif
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    {auto it = rt_inj_slot.find(i); for(k=0;k<RT_INJ_NSUM;k++) {in->WtSum[k] = (it == rt_inj_slot.end()) ? 0 : rt_inj_sum[(size_t)it->second*RT_INJ_NSUM + k];}}
 #endif
 }
 
@@ -76,6 +114,9 @@ void INPUTFUNCTION_NAME(struct INPUT_STRUCT_NAME *in, int i, int loop_iteration)
 /*! this structure defines the variables that need to be sent -back to- the 'searching' element */
 struct OUTPUT_STRUCT_NAME
 { /* define variables below as e.g. "double X;" */
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    MyDouble WtSum[RT_INJ_NSUM];
+#endif
 }
 *DATARESULT_NAME, *DATAOUT_NAME; /* dont mess with these names, they get filled-in by your definitions automatically */
 
@@ -84,6 +125,14 @@ static inline void OUTPUTFUNCTION_NAME(struct OUTPUT_STRUCT_NAME *out, int i, in
 {  /* "i" is the particle to which data from structure "out" will be assigned. mode=0 for local communication,
     =1 for data sent back from other processors. you must account for this. */
     /* example: ASSIGN_ADD(P[i].X,out->X,mode); which is short for: if(mode==0) {P[i].X=out->X;} else {P[i].X+=out->X;} */
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    if(loop_iteration == 0)
+    {
+        auto it = rt_inj_slot.find(i); if(it == rt_inj_slot.end()) {return;}
+        double *sum = &rt_inj_sum[(size_t)it->second*RT_INJ_NSUM];
+        int k; for(k=0;k<RT_INJ_NSUM;k++) {if(mode == 0) {sum[k] = out->WtSum[k];} else {sum[k] += out->WtSum[k];}}
+    }
+#endif
 }
 
 
@@ -140,9 +189,10 @@ int rt_sourceinjection_evaluate(int target, int mode, int *exportflag, int *expo
     /* Load the data for the particle */
     int j, k, n, startnode, numngb_inbox, listindex = 0;
     struct INPUT_STRUCT_NAME local;
+    struct OUTPUT_STRUCT_NAME out; memset(&out, 0, sizeof(struct OUTPUT_STRUCT_NAME));
     if(mode == 0) {INPUTFUNCTION_NAME(&local, target, loop_iteration);} else {local = DATAGET_NAME[target];}
     /* basic calculations */
-    if(local.KernelRadius<=0) return 0; // zero-extent kernel, no particles //
+    if(local.KernelRadius<=0) {if(mode == 0) {OUTPUTFUNCTION_NAME(&out, target, 0, loop_iteration);} else {DATARESULT_NAME[target] = out;} return 0;} // zero-extent kernel, no particles //
     double hinv, hinv3, hinv4, h2=local.KernelRadius*local.KernelRadius;
     kernel_hinv(local.KernelRadius, &hinv, &hinv3, &hinv4);
     
@@ -180,8 +230,21 @@ int rt_sourceinjection_evaluate(int target, int mode, int *exportflag, int *expo
                 r = sqrt(r2); // useful variables for below
                 
                 /* calculate the kernel weight used to apply photons to the neighbor */
-#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION // use the angle-weighted coupling
-                if(All.TimeStep > 0) {wk = sink_fb_angleweight_localcoupling(j,0,r,local.KernelRadius) / local.KernelSum_Around_RT_Source;} else {wk = (1 - r2*hinv*hinv) / local.KernelSum_Around_RT_Source;}
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION // use the angle-weighted coupling, corrected to have no first moment about the source
+                if(All.TimeStep > 0)
+                {
+                    wk = sink_fb_angleweight_localcoupling(j,0,r,local.KernelRadius);
+                    if((wk <= 0) || isnan(wk)) {continue;}
+                    Vec3<double> kdir = dp / r; /* from the cell to the source */
+                    if(loop_iteration == 0)
+                    {
+                        int m; for(m=0;m<3;m++) {out.WtSum[1+m] -= wk*kdir[m]; out.WtSum[4+m] += wk*kdir[m]*kdir[m];}
+                        out.WtSum[0] += wk; out.WtSum[7] += wk*kdir[0]*kdir[1]; out.WtSum[8] += wk*kdir[1]*kdir[2]; out.WtSum[9] += wk*kdir[0]*kdir[2];
+                        continue;
+                    }
+                    wk *= rt_injection_moment_correction(local.WtSum, kdir); /* the shares sum to one over the cells summed in pass 0 */
+                    if(!(wk > 0)) {continue;}
+                } else {wk = (1 - r2*hinv*hinv) / local.KernelSum_Around_RT_Source;}
 #else
                 wk = (1 - r2*hinv*hinv) / local.KernelSum_Around_RT_Source;
 #endif
@@ -215,7 +278,18 @@ int rt_sourceinjection_evaluate(int target, int mode, int *exportflag, int *expo
                     double slabfac_x = x_abs * slab_averaging_function(x_abs); // 1-exp(-x)
                     if(isnan(slabfac_x)||(slabfac_x<=0)) {slabfac_x=0;} else if(slabfac_x>1) {slabfac_x=1;}
 #if !defined(RT_DISABLE_RAD_PRESSURE) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
-                    double dv = -slabfac_x * dE / (C_LIGHT_CODE_REDUCED * P[j].Mass); // total absorbed momentum (needs multiplication by dp[kv]/r for directionality)
+                    double dE_emitted = dE; /* returned accreted radiation was diffuse when captured: it is given back as energy, without the momentum of a first absorption */
+#ifdef RT_REINJECT_ACCRETED_PHOTONS
+                    if(k==N_RT_FREQ_BINS-1) {dE_emitted -= wk * local.Reinjected_Energy; if(dE_emitted < 0) {dE_emitted = 0;}}
+#endif
+                    double dv = -slabfac_x * dE_emitted / (C_LIGHT_CODE_REDUCED * P[j].Mass); // total absorbed momentum (needs multiplication by dp[kv]/r for directionality)
+#ifdef FREEZE_HYDRO_FULL
+                    for(kv=0;kv<3;kv++) { /* frozen gas keeps its velocity: record the momentum instead */
+                        double dp_tmp = dv*(dp[kv]/r)*All.cf_atime * P[j].Mass;
+                        #pragma omp atomic
+                        CellP[j].FrozenRadMom_Injection[kv] += dp_tmp;
+                    }
+#else
                     for(kv=0;kv<3;kv++) {
                         double dv_tmp = dv*(dp[kv]/r)*All.cf_atime;
                         #pragma omp atomic
@@ -226,6 +300,7 @@ int rt_sourceinjection_evaluate(int target, int mode, int *exportflag, int *expo
                         P[j].dp[kv] += dv_tmp * P[j].Mass;
                     } // applies direction and converts to code units
                     force_note_motion_change(j); /* this cell now moves faster than the nodes above it know */
+#endif
 #endif
 #endif
 
@@ -253,7 +328,7 @@ int rt_sourceinjection_evaluate(int target, int mode, int *exportflag, int *expo
                     if(do_donation) {dE_donation=slabfac_x*dE; dE *= fabs(1-slabfac_x);}
 #endif // RT_REPROCESS_INJECTED_PHOTONS
 
-#if defined(RT_EVOLVE_FLUX) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION) /* when we use these flags, we add the 'full' optically-thin flux directly to the neighbor cells. a more general formulation allows these fluxes to build up self-consistently, since we don't know a-priori what these 'should' be */
+#if defined(RT_EVOLVE_FLUX) && (defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION) || (defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION) && defined(RT_INJECT_PHOTONS_DISCRETELY))) /* also without radiation pressure, so that M1 need not infer the direction of the injected photons from gradients next to the source */ /* when we use these flags, we add the 'full' optically-thin flux directly to the neighbor cells. a more general formulation allows these fluxes to build up self-consistently, since we don't know a-priori what these 'should' be */
                     double dflux = -dE * C_LIGHT_CODE_REDUCED / r;
                     dfluxes += dflux*dp;
 #endif
@@ -340,6 +415,7 @@ int rt_sourceinjection_evaluate(int target, int mode, int *exportflag, int *expo
             }
         } // if(mode == 1)
     } // while(startnode >= 0)
+    if(mode == 0) {OUTPUTFUNCTION_NAME(&out, target, 0, loop_iteration);} else {DATARESULT_NAME[target] = out;}
     return 0;
 } 
 
@@ -359,8 +435,19 @@ void rt_source_injection(void)
     MPI_Allreduce(&any_source_local, &any_source_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(any_source_global)
     {
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    rt_inj_slot.clear();
+    for(int i : ActiveParticleList) {if(rt_sourceinjection_active_check(i)) {int n_slot = (int)rt_inj_slot.size(); rt_inj_slot[i] = n_slot;}}
+    rt_inj_sum.assign(rt_inj_slot.size()*RT_INJ_NSUM, 0.);
+    int loop_first = (All.TimeStep > 0) ? 0 : 1; /* no angle weights before the first sink pass: deposit only, with kernel weights */
+#else
+    int loop_first = 1;
+#endif
     #include "../system/code_block_xchange_perform_ops_malloc.h" /* this calls the large block of code which contains the memory allocations for the MPI/OPENMP/Pthreads parallelization block which must appear below */
+    for(loop_iteration=loop_first; loop_iteration<=1; loop_iteration++)
+    {
     #include "../system/code_block_xchange_perform_ops.h" /* this calls the large block of code which actually contains all the loops, MPI/OPENMP/Pthreads parallelization */
+    }
     #include "../system/code_block_xchange_perform_ops_demalloc.h" /* this de-allocates the memory for the MPI/OPENMP/Pthreads parallelization block which must appear above */
     }
     force_raise_noted_motion_bounds(); /* kicked cells: raise the bounds above them before the next node drift */

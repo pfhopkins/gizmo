@@ -486,6 +486,16 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+#ifdef FREEZE_HYDRO_FULL
+        case IO_FROZEN_RADMOM_FORCE:
+        case IO_FROZEN_RADMOM_INJECTION:
+            for(n = 0; n < pc; n++) {
+                Vec3<double> &mom = (blocknr == IO_FROZEN_RADMOM_FORCE) ? CellP[offset + n].FrozenRadMom_Force : CellP[offset + n].FrozenRadMom_Injection;
+                for(k=0;k<3;k++) {mom[k] = *fp++;}
+            }
+            break;
+#endif
+
         case IO_RAD_FLUX:
 #if defined(RADTRANSFER) && defined(OUTPUT_RT_RAD_FLUX) && defined(RT_EVOLVE_FLUX)
             for(n = 0; n < pc; n++) {

@@ -693,6 +693,11 @@ extern struct global_data_all_processes
     double InterstellarRadiationFieldStrength;
     double RadiationBackgroundRedshift;
 #endif
+#ifdef RT_GREY_ABSORBER_TEST
+    double GreyTest_Kappa_cgs; /* opacity of the grey test band [cm^2/g] */
+    double GreyTest_Luminosity_Lsun; /* mean luminosity of each non-gas source in the grey band [Lsun] */
+    double GreyTest_PulseAmplitude, GreyTest_PulsePeriod; /* L(t) = L0 (1 + A sin(2 pi t / period)), period in code time units */
+#endif
 #if defined(SINGLE_STAR_SINK_DYNAMICS) && (defined(RADTRANSFER) || defined(RT_USE_GRAVTREE))
     double StellarLuminosityFactor; /* multiplies the radiation single-star sinks emit into RT, all bands */
 #endif
@@ -1419,6 +1424,10 @@ enum iofields
   IO_DUST_TEMP,
   IO_RAD_ACCEL,
   IO_RAD_FLUX,
+#ifdef FREEZE_HYDRO_FULL
+  IO_FROZEN_RADMOM_FORCE,
+  IO_FROZEN_RADMOM_INJECTION,
+#endif
   IO_EDDINGTON_TENSOR,
   IO_VDIV,
   IO_VORT,

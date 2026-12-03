@@ -168,7 +168,13 @@ int hydro_force_evaluate(int target, int mode, int *exportflag, int *exportnodec
                 }
 #endif
                 kernel.dp = local.Pos - P[j].Pos;
+#ifdef RT_OPEN_BOX_BOUNDARY
+                Vec3<double> dp_unwrapped = kernel.dp;
+#endif
                 nearest_xyz(kernel.dp); /* find the closest image in the given box size  */
+#ifdef RT_OPEN_BOX_BOUNDARY
+                int rt_pair_across_box_edge = (dp_unwrapped[0] != kernel.dp[0]) || (dp_unwrapped[1] != kernel.dp[1]) || (dp_unwrapped[2] != kernel.dp[2]);
+#endif
                 r2 = kernel.dp.norm_sq();
                 kernel.h_j = P[j].KernelRadius;
 

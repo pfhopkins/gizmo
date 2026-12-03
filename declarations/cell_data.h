@@ -330,13 +330,28 @@ extern struct gas_cell_data
 #ifdef RT_EVOLVE_FLUX
     Vec3<MyFloat> Rad_Flux[N_RT_FREQ_BINS];    /*!< photon energy flux density (energy/time/area), for methods which track this explicitly (e.g. M1) */
     Vec3<MyFloat> Rad_Flux_Pred[N_RT_FREQ_BINS];/*!< predicted photon energy flux density for drift operations (needed for adaptive timestepping) */
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS]; /*!< time derivative of photon energy flux density */
+#endif
 #else
 #define Rad_Flux_Pred Rad_Flux
 #endif
 #ifdef RT_EVOLVE_ENERGY
     MyFloat Rad_E_gamma_Pred[N_RT_FREQ_BINS]; /*!< predicted Rad_E_gamma for drift operations (needed for adaptive timestepping) */
     MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS]; /*!< time derivative of photon number in particle (used only with explicit solvers) */
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    MyFloat Dt_Rad_E_gamma_Exch[N_RT_FREQ_BINS]; /*!< part of Dt_Rad_E_gamma exchanged with neighbours: drift only, the kicks apply dRad_E_gamma_Exch */
+    MyDouble dRad_E_gamma_Exch[N_RT_FREQ_BINS]; /*!< energy exchanged with neighbours and not yet applied (each pair books the same amount for both cells) */
+    MyDouble dRad_E_gamma_Exch_Open[N_RT_FREQ_BINS]; /*!< the part of dRad_E_gamma_Exch left for this sync's opening half-kick */
+#endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    MyDouble dRad_E_gamma_Edge[2][N_RT_FREQ_BINS]; /*!< energy through the box faces, booked and not yet applied: [0] leaving (<=0), [1] entering (>=0) */
+    MyDouble dRad_E_gamma_Edge_Open[2][N_RT_FREQ_BINS]; /*!< the part of dRad_E_gamma_Edge left for this sync's opening half-kick */
+#else
+    MyFloat Dt_Rad_E_gamma_Edge[2][N_RT_FREQ_BINS]; /*!< part of Dt_Rad_E_gamma through the box faces: [0] leaving (<=0), [1] entering (>=0) */
+#endif
+#endif
 #else
 #define Rad_E_gamma_Pred Rad_E_gamma        /*! define a useful shortcut for use throughout code so we don't have to worry about Pred-vs-true difference */
 #endif
@@ -346,7 +361,13 @@ extern struct gas_cell_data
 #endif
 #ifdef RT_INFRARED
     MyFloat Radiation_Temperature; /* IR radiation field temperature (evolved variable ^4 power, for convenience) */
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR_Exch; /* as the _Exch fields above, for Dt_Rad_E_gamma_T_weighted_IR */
+    MyDouble dRad_E_gamma_T_weighted_IR_Exch, dRad_E_gamma_T_weighted_IR_Exch_Open;
+#endif
     MyFloat Dt_Rad_E_gamma_T_weighted_IR; /* IR radiation temperature-weighted time derivative of photon energy (evolved variable ^4 power, for convenience) */
+    MyFloat Dt_Rad_E_gamma_IR_inflow; /* gross IR energy inflow rate: the sum over the faces through which energy enters the cell */
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR_inflow; /* the same, each face weighted by 1/T_rad of the donor cell: their ratio is the temperature of the incoming radiation */
     MyFloat Dust_Temperature; /* Dust temperature (evolved variable ^4 power, for convenience) */
 #ifdef COOLING
     MyFloat Radiation_Temperature_CoolingWeighted; /* Radiation temperature weighted to combine dust+gas emission with existing SED in cooling solver */
@@ -385,6 +406,10 @@ extern struct gas_cell_data
     
 #ifdef RT_RAD_PRESSURE_OUTPUT
     Vec3<MyFloat> Rad_Accel;
+#endif
+#ifdef FREEZE_HYDRO_FULL
+    Vec3<double> FrozenRadMom_Force;     /*!< momentum (code units) the radiation force would have given this frozen cell, summed over the run */
+    Vec3<double> FrozenRadMom_Injection; /*!< the same, from the discrete photon-injection kick */
 #endif
     
 #ifdef COSMIC_RAY_SUBGRID_LEBRON

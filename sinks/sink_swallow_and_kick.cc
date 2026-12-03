@@ -288,6 +288,9 @@ int sink_swallow_and_kick_evaluate(int target, int mode, int *exportflag, int *e
 		            if(P[j].Type == 0) { // we have to keep track of how much radiation energy is lost when we accrete this gas cell, and reinject it later
 			        double photon_energy = 0; int kfreq;
 			        for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {photon_energy += CellP[j].Rad_E_gamma[kfreq];}
+#ifdef RT_CONSERVATIVE_EXCHANGE
+			        for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {photon_energy += CellP[j].dRad_E_gamma_Exch[kfreq];} /* booked, not yet applied */
+#endif
                     out.accreted_photon_energy += photon_energy;
 		            }
 #endif
@@ -1160,6 +1163,15 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
             CellP[j].Rad_E_gamma[k] = 0;
 #if defined(RT_EVOLVE_ENERGY)
             CellP[j].Rad_E_gamma_Pred[k] = 0; CellP[j].Dt_Rad_E_gamma[k] = 0;
+#ifdef RT_CONSERVATIVE_EXCHANGE
+            CellP[j].Dt_Rad_E_gamma_Exch[k] = 0; CellP[j].dRad_E_gamma_Exch[k] = CellP[j].dRad_E_gamma_Exch_Open[k] = 0;
+#ifdef RT_OPEN_BOX_BOUNDARY
+            CellP[j].dRad_E_gamma_Edge[0][k] = CellP[j].dRad_E_gamma_Edge[1][k] = CellP[j].dRad_E_gamma_Edge_Open[0][k] = CellP[j].dRad_E_gamma_Edge_Open[1][k] = 0;
+#endif
+#ifdef RT_INFRARED
+            CellP[j].Dt_Rad_E_gamma_T_weighted_IR_Exch = 0; CellP[j].dRad_E_gamma_T_weighted_IR_Exch = CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open = 0;
+#endif
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
             int kdir; for(kdir=0;kdir<3;kdir++){CellP[j].Rad_Flux[k][kdir] = 0;}

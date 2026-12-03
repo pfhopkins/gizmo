@@ -723,6 +723,9 @@ void init(void)
             CellP[i].MolecularMassFraction = DMIN(1,DMAX(0, 1.-CellP[i].Ne/1.25)) * CellP[i].MolecularMassFraction_perNeutralH;
         }
 #endif
+#ifdef FREEZE_HYDRO_FULL
+        if(RestartFlag == 0) {CellP[i].FrozenRadMom_Force = {}; CellP[i].FrozenRadMom_Injection = {};} /* a snapshot restart reads them (zero if absent) */
+#endif
 #ifdef GALSF_SUBGRID_WINDS
         if(RestartFlag == 0) {CellP[i].DelayTime = 0;}
 #if (GALSF_SUBGRID_WIND_SCALING==1)

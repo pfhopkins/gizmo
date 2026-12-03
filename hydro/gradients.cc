@@ -1491,7 +1491,13 @@ int GasGrad_evaluate(int target, int mode, int *exportflag, int *exportnodecount
                 j = ngblist[n]; /* since we use the -threaded- version above of ngb-finding, its super-important this is the lower-case ngblist here! */
                 if(GasGrad_isactive(j, P, CellP)==0) continue;
                 kernel.dp = local.Pos - P[j].Pos;
+#ifdef RT_OPEN_BOX_BOUNDARY
+                Vec3<double> dp_unwrapped = kernel.dp;
+#endif
                 nearest_xyz(kernel.dp); /*  now find the closest image in the given box size  */
+#ifdef RT_OPEN_BOX_BOUNDARY
+                int rt_pair_across_box_edge = (dp_unwrapped[0] != kernel.dp[0]) || (dp_unwrapped[1] != kernel.dp[1]) || (dp_unwrapped[2] != kernel.dp[2]);
+#endif
                 r2 = kernel.dp.norm_sq();
                 double h_j = P[j].KernelRadius;
 #if !defined(HYDRO_SPH) && !defined(KERNEL_CRK_FACES)
@@ -1734,6 +1740,14 @@ int GasGrad_evaluate(int target, int mode, int *exportflag, int *exportnodecount
                         dnET[k] = (CellP[j].Rad_E_gamma_Pred[k]*V_j_inv) * CellP[j].ET[k] - (local.GQuant.Rad_E_gamma[k]*V_i_inv) * local.GQuant.Rad_E_gamma_ET[k];
 #endif
                         dn[k] = CellP[j].Rad_E_gamma_Pred[k]*V_j_inv - local.GQuant.Rad_E_gamma[k]*V_i_inv;
+#ifdef RT_OPEN_BOX_BOUNDARY
+                        if(rt_pair_across_box_edge) { /* outside the box: the cell's own state (zero gradient across the face) */
+                            dn[k] = 0;
+#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
+                            dnET[k] = {};
+#endif
+                        }
+#endif
                         MINMAX_CHECK(dn[k],out.Minima.Rad_E_gamma[k],out.Maxima.Rad_E_gamma[k]);
                     }
 #if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
@@ -1741,6 +1755,9 @@ int GasGrad_evaluate(int target, int mode, int *exportflag, int *exportnodecount
                     {int k_f; for(k_f=0;k_f<N_RT_FREQ_BINS;k_f++) {
                         int k_d; for(k_d=0;k_d<3;k_d++) {
                             dflux_rt[k_f][k_d] = CellP[j].Rad_Flux_Pred[k_f][k_d]*V_j_inv - local.GQuant.Rad_Flux[k_f][k_d]*V_i_inv;
+#ifdef RT_OPEN_BOX_BOUNDARY
+                            if(rt_pair_across_box_edge) {dflux_rt[k_f][k_d] = 0;}
+#endif
                             MINMAX_CHECK(dflux_rt[k_f][k_d], out.Minima.Rad_Flux[k_f][k_d], out.Maxima.Rad_Flux[k_f][k_d]);
                         }
                     }}

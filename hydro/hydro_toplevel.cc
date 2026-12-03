@@ -233,7 +233,7 @@ struct INPUT_STRUCT_NAME
     MyDouble Rad_E_gamma[N_RT_FREQ_BINS];
     MyCommFloat Rad_Kappa[N_RT_FREQ_BINS];
     MyCommFloat RT_DiffusionCoeff[N_RT_FREQ_BINS];
-#if defined(RT_EVOLVE_FLUX) || defined(HYDRO_SPH)
+#if (defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)) || defined(HYDRO_SPH)
     SymmetricTensor2<MyCommFloat> ET[N_RT_FREQ_BINS];
 #endif
 #ifdef RT_EVOLVE_FLUX
@@ -345,11 +345,28 @@ struct OUTPUT_STRUCT_NAME
 #if defined(RT_EVOLVE_ENERGY)
     MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS];
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS];
 #endif
 #if defined(RT_INFRARED)
     MyFloat Dt_Rad_E_gamma_T_weighted_IR;
+    MyFloat Dt_Rad_E_gamma_IR_inflow;
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR_inflow;
+#endif
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    MyFloat Dt_Rad_E_gamma_Exch[N_RT_FREQ_BINS];
+    MyDouble dRad_E_gamma_Exch[N_RT_FREQ_BINS], dRad_E_gamma_Exch_Open[N_RT_FREQ_BINS];
+#if defined(RT_INFRARED)
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR_Exch;
+    MyDouble dRad_E_gamma_T_weighted_IR_Exch, dRad_E_gamma_T_weighted_IR_Exch_Open;
+#endif
+#endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    MyDouble dRad_E_gamma_Edge[2][N_RT_FREQ_BINS], dRad_E_gamma_Edge_Open[2][N_RT_FREQ_BINS];
+#else
+    MyFloat Dt_Rad_E_gamma_Edge[2][N_RT_FREQ_BINS];
+#endif
 #endif
 #if defined(RT_EVOLVE_INTENSITIES)
     MyFloat Dt_Rad_Intensity[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS];
@@ -472,7 +489,7 @@ static inline void particle2in_hydra(struct INPUT_STRUCT_NAME *in, int i, int lo
         in->Rad_E_gamma[k] = CellP[i].Rad_E_gamma_Pred[k];
         in->Rad_Kappa[k] = CellP[i].Rad_Kappa[k];
         in->RT_DiffusionCoeff[k] = rt_diffusion_coefficient(i,k, CellP);
-#if defined(RT_EVOLVE_FLUX) || defined(HYDRO_SPH)
+#if (defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)) || defined(HYDRO_SPH)
         in->ET[k] = CellP[i].ET[k];
 #endif
 #ifdef RT_EVOLVE_FLUX
@@ -604,11 +621,52 @@ static inline void out2particle_hydra(struct OUTPUT_STRUCT_NAME *out, int i, int
 #if defined(RT_EVOLVE_ENERGY)
     for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma[k] += out->Dt_Rad_E_gamma[k];}
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#ifdef RT_OPEN_BOX_BOUNDARY
+    for(k=0;k<N_RT_FREQ_BINS;k++)
+    {
+        int m; for(m=0;m<2;m++)
+        {
+#ifdef RT_CONSERVATIVE_EXCHANGE /* no other thread writes these: a partner books into them only under HYDRO_PAIR_ONCE (pure MPI) */
+            CellP[i].dRad_E_gamma_Edge[m][k] += out->dRad_E_gamma_Edge[m][k];
+            CellP[i].dRad_E_gamma_Edge_Open[m][k] += out->dRad_E_gamma_Edge_Open[m][k];
+#else
+            CellP[i].Dt_Rad_E_gamma_Edge[m][k] += out->Dt_Rad_E_gamma_Edge[m][k];
+#endif
+        }
+    }
+#endif
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_Flux[k] += out->Dt_Rad_Flux[k];}
 #endif
 #if defined(RT_INFRARED)
     CellP[i].Dt_Rad_E_gamma_T_weighted_IR += out->Dt_Rad_E_gamma_T_weighted_IR;
+    CellP[i].Dt_Rad_E_gamma_IR_inflow += out->Dt_Rad_E_gamma_IR_inflow;
+    CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow += out->Dt_Rad_E_gamma_T_weighted_IR_inflow;
+#endif
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    for(k=0;k<N_RT_FREQ_BINS;k++)
+    {
+        CellP[i].Dt_Rad_E_gamma_Exch[k] += out->Dt_Rad_E_gamma_Exch[k];
+#ifdef _OPENMP
+        #pragma omp atomic /* neighbours book exchanges concurrently (rt_diffusion_explicit.h) */
+#endif
+        CellP[i].dRad_E_gamma_Exch[k] += out->dRad_E_gamma_Exch[k];
+#ifdef _OPENMP
+        #pragma omp atomic
+#endif
+        CellP[i].dRad_E_gamma_Exch_Open[k] += out->dRad_E_gamma_Exch_Open[k];
+    }
+#if defined(RT_INFRARED)
+    CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch += out->Dt_Rad_E_gamma_T_weighted_IR_Exch;
+#ifdef _OPENMP
+    #pragma omp atomic
+#endif
+    CellP[i].dRad_E_gamma_T_weighted_IR_Exch += out->dRad_E_gamma_T_weighted_IR_Exch;
+#ifdef _OPENMP
+    #pragma omp atomic
+#endif
+    CellP[i].dRad_E_gamma_T_weighted_IR_Exch_Open += out->dRad_E_gamma_T_weighted_IR_Exch_Open;
+#endif
 #endif
 #if defined(RT_EVOLVE_INTENSITIES)
     for(k=0;k<N_RT_FREQ_BINS;k++) {int k_dir; for(k_dir=0;k_dir<N_RT_INTENSITY_BINS;k_dir++) {CellP[i].Dt_Rad_Intensity[k][k_dir] += out->Dt_Rad_Intensity[k][k_dir];}}
@@ -649,6 +707,42 @@ static inline void out2particle_hydra(struct OUTPUT_STRUCT_NAME *out, int i, int
 /* --------------------------------------------------------------------------------- */
 /* need to link to the file "hydro_evaluate" which actually contains the computation part of the loop! */
 /* --------------------------------------------------------------------------------- */
+#ifdef RT_CONSERVATIVE_EXCHANGE
+/* An exchange booked for neighbour j is summed into j after the loop, sorted by (j, position of the booking cell), not as
+   the threads deliver it: a floating-point sum of three or more terms depends on their order, which varies from run to run. */
+#include <algorithm>
+#include <vector>
+struct rt_exchange_booking {int j; double key[3]; double dE[N_RT_FREQ_BINS+1];}; /* last entry: the temperature-weighted IR term */
+static std::vector<std::vector<rt_exchange_booking>> rt_exchange_bookings;
+static inline void rt_exchange_book(int j, const Vec3<MyDouble>& key, const double *dE)
+{
+#ifdef _OPENMP
+    int t = omp_get_thread_num();
+#else
+    int t = 0;
+#endif
+    rt_exchange_booking b; b.j = j; for(int k=0;k<3;k++) {b.key[k] = key[k];} for(int k=0;k<=N_RT_FREQ_BINS;k++) {b.dE[k] = dE[k];}
+    rt_exchange_bookings[t].push_back(b);
+}
+static void rt_exchange_apply_bookings(void)
+{
+    std::vector<rt_exchange_booking> all; size_t n = 0;
+    for(auto &v : rt_exchange_bookings) {n += v.size();}
+    all.reserve(n); for(auto &v : rt_exchange_bookings) {all.insert(all.end(), v.begin(), v.end()); v.clear();}
+    std::sort(all.begin(), all.end(), [](const rt_exchange_booking &a, const rt_exchange_booking &b) {
+        if(a.j != b.j) {return a.j < b.j;}
+        for(int k=0;k<3;k++) {if(a.key[k] != b.key[k]) {return a.key[k] < b.key[k];}}
+        return false;});
+    for(const auto &b : all)
+    {
+        int j = b.j; double open_j = TimeBinActive[P[j].TimeBin] ? 0.5 : 0;
+        for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].dRad_E_gamma_Exch[k] -= b.dE[k]; CellP[j].dRad_E_gamma_Exch_Open[k] -= open_j * b.dE[k];}
+#if defined(RT_INFRARED)
+        CellP[j].dRad_E_gamma_T_weighted_IR_Exch -= b.dE[N_RT_FREQ_BINS]; CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open -= open_j * b.dE[N_RT_FREQ_BINS];
+#endif
+    }
+}
+#endif
 #include "hydro_evaluate.h"
 
 /* --------------------------------------------------------------------------------- */
@@ -795,6 +889,9 @@ void hydro_final_operations_and_cleanup(void)
                 Vec3<double> vel_i = {}, vdot_h = {}, flux_i = {}, radacc_thisband = {};
                 erad_i = CellP[i].Rad_E_gamma_Pred[kfreq]*vol_inv; // radiation energy density, needed below
                 flux_i = CellP[i].Rad_Flux_Pred[kfreq] * vol_inv; vel_i = CellP[i].VelPred * ((C_LIGHT_CODE_REDUCED/C_LIGHT_CODE)/All.cf_atime); flux_mag = flux_i.norm_sq();
+#ifdef RT_COMOVING
+                vel_i = {}; // the comoving-frame equations have no v.F work term: the P:grad(v) term of the radiation energy equation takes its place
+#endif
                 vdot_h = (RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS*C_LIGHT_CODE/C_LIGHT_CODE_REDUCED) * erad_i * (vel_i + CellP[i].ET[kfreq].matvec(vel_i)); // P_rad term + eI term //
                 double flux_thin = erad_i * C_LIGHT_CODE_REDUCED; if(flux_mag>0) {flux_mag=sqrt(flux_mag);} else {flux_mag=1.e-20*flux_thin;}
                 if(flux_mag > 0) {flux_corr = DMIN(1., flux_thin/flux_mag); // restrict flux here (b/c drifted can exceed physical b/c of integration errors
@@ -803,8 +900,7 @@ void hydro_final_operations_and_cleanup(void)
 #endif
                 }
                 double L_particle=P[i].Get_Particle_Size()*All.cf_atime, Sigma_particle=P[i].Mass/(M_PI*L_particle*L_particle), abs_per_kappa_dt=C_LIGHT_CODE_REDUCED*(CellP[i].Density*All.cf_a3inv)*dt; // effective surface density through particle & fractional absorption over timestep
-                int checker_int = 0; // normal default: only use the corrections below for bands which dont re-emit to the same band
-                checker_int = 1; // actually here and above now changed to use the slabfac corrections for all bands. in the resolved limit this should still be correct because the re-emitted photons should be isotropic: otherwise you run into linear momentum conservation problems. this is only an issue if the source is at the center of the distribution.
+                int checker_int = 0; // slab-averaging factors and the absorbed-momentum cap only for bands which dont re-emit to the same band
                 double slabfac_rp=1; if(check_if_absorbed_photons_can_be_reemitted_into_same_band(kfreq)<=checker_int) {slabfac_rp=slab_averaging_function(f_kappa_abs*CellP[i].Rad_Kappa[kfreq]*Sigma_particle) * slab_averaging_function(f_kappa_abs*CellP[i].Rad_Kappa[kfreq]*abs_per_kappa_dt);} // reduction factor for absorption over dt
                 radacc_thisband = (slabfac_rp * (CellP[i].Rad_Kappa[kfreq]/C_LIGHT_CODE_REDUCED)) * (flux_corr * flux_i - vdot_h); rmag = radacc_thisband.norm_sq(); // acceleration term before accounting for the 'work' term, which is calculated separately in the absorption/emission loop
                 if(check_if_absorbed_photons_can_be_reemitted_into_same_band(kfreq)<=checker_int && f_kappa_abs > MIN_REAL_NUMBER && rmag > MIN_REAL_NUMBER && dt > 0 && P[i].Mass > 0) { // bands that destroy photons upon absorption (e.g. ionization, dust absorption) should limit the imparted momentum to the total photon momentum available - the flux in the solver normally prevents this but this addresses some edge cases with e.g. pathological ICs, rapidly-varying kappa, etc.
@@ -1012,17 +1108,27 @@ void hydro_force_initial_operations_preloop(void)
 #if defined(RT_SOLVER_EXPLICIT)
 #if defined(RT_EVOLVE_ENERGY)
             for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma[k] = 0;}
+#if defined(RT_OPEN_BOX_BOUNDARY) && !defined(RT_CONSERVATIVE_EXCHANGE) /* rates; booked energies (RT_CONSERVATIVE_EXCHANGE) wait for the kicks */
+            for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma_Edge[0][k] = CellP[i].Dt_Rad_E_gamma_Edge[1][k] = 0;}
+#endif
 #ifdef TRANSPORT_SUBCYCLE
             for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma_Work[k] = 0;}
 #endif
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_Flux[k] = {};}
 #endif
 #if defined(RT_INFRARED)
             CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
+            CellP[i].Dt_Rad_E_gamma_IR_inflow = 0; CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow = 0;
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#ifdef RT_CONSERVATIVE_EXCHANGE /* the rates only: the booked exchanges wait for the kicks */
+            for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma_Exch[k] = 0;}
+#if defined(RT_INFRARED)
+            CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch = 0;
+#endif
+#endif
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             for(int k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_Flux[k] = {};}
 #endif
 #if defined(RT_EVOLVE_INTENSITIES)
@@ -1086,7 +1192,17 @@ void hydro_force(void)
     #include "../system/code_block_xchange_perform_ops_malloc.h" /* this calls the large block of code which contains the memory allocations for the MPI/OPENMP/Pthreads parallelization block which must appear below */
     double t_malloc = timediff(t_malloc_start, my_second());
     double t_xchange_start = my_second();
+#ifdef RT_CONSERVATIVE_EXCHANGE
+#ifdef _OPENMP
+    rt_exchange_bookings.resize(omp_get_max_threads());
+#else
+    rt_exchange_bookings.resize(1);
+#endif
+#endif
     #include "../system/code_block_xchange_perform_ops.h" /* this calls the large block of code which actually contains all the loops, MPI/OPENMP/Pthreads parallelization */
+#ifdef RT_CONSERVATIVE_EXCHANGE
+    rt_exchange_apply_bookings();
+#endif
     double t_xchange_all = timediff(t_xchange_start, my_second());
     double t_demalloc_start = my_second();
     #include "../system/code_block_xchange_perform_ops_demalloc.h" /* this de-allocates the memory for the MPI/OPENMP/Pthreads parallelization block which must appear above */

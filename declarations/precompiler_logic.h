@@ -9,6 +9,9 @@
 #ifdef NOGRAVITY
 #define SELFGRAVITY_OFF
 #endif
+#if defined(FREEZE_HYDRO_FULL) && !defined(FREEZE_HYDRO)
+#define FREEZE_HYDRO
+#endif
 #define DO_PREPROCESSOR_EXPAND_(VAL)  VAL ## 1
 #define EXPAND_PREPROCESSOR_(VAL)     DO_PREPROCESSOR_EXPAND_(VAL) /* checks for a NON-ZERO value of this parameter */
 #define CHECK_IF_PREPROCESSOR_HAS_NUMERICAL_VALUE_(VAL) !(EXPAND_PREPROCESSOR_(VAL) == 1) /* returns True if a non-zero int value of VAL is set */
@@ -936,6 +939,9 @@
 #if defined(RT_M1)
 #define RT_EVOLVE_FLUX // evolve flux moment [not just energy moment assumed by FLD/OTVET]
 #endif
+#if defined(RT_OPEN_BOX_BOUNDARY) && (!defined(BOX_PERIODIC) || !defined(RT_EVOLVE_FLUX) || defined(BOX_SHEARING) || defined(RT_EVOLVE_INTENSITIES))
+#error "RT_OPEN_BOX_BOUNDARY needs BOX_PERIODIC and the M1 solver (RT_EVOLVE_FLUX), and does not handle shearing boxes or RT_EVOLVE_INTENSITIES"
+#endif
 
 /* options for direct/exact Jiang et al. method for direct evolution on an intensity grid */
 #if defined(RT_LOCALRAYGRID)
@@ -955,6 +961,14 @@
 /* enable radiation pressure forces unless they have been explicitly disabled */
 #if defined(RADTRANSFER) && !defined(RT_DISABLE_RAD_PRESSURE) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
 #define RT_RAD_PRESSURE_FORCES
+#endif
+#if defined(FREEZE_HYDRO_FULL) && defined(RT_RAD_PRESSURE_FORCES)
+#if !defined(RT_EVOLVE_FLUX) || defined(RT_RADPRESSURE_IN_HYDRO)
+#error "FREEZE_HYDRO_FULL records the radiation momentum only for the M1 force and the injection kick: use RT_M1, or RT_DISABLE_RAD_PRESSURE"
+#endif
+#ifndef RT_RAD_PRESSURE_OUTPUT
+#define RT_RAD_PRESSURE_OUTPUT /* keeps the radiation force out of HydroAccel, so the kick can record it */
+#endif
 #endif
 
 #ifdef RT_SOURCE_INJECTION
@@ -1094,6 +1108,9 @@
 #endif
 
 
+#if defined(RT_GREY_ABSORBER_TEST) && !defined(RT_GENERIC_USER_FREQ)
+#define RT_GENERIC_USER_FREQ /* the grey test band */
+#endif
 #ifndef RT_GENERIC_USER_FREQ
 #define RT_FREQ_BIN_GENERIC_USER_FREQ (RT_FREQ_BIN_FREEFREE+0)
 #else
@@ -1110,6 +1127,13 @@
 #endif
 
 #define N_RT_FREQ_BINS (RT_FREQ_BIN_INFRARED+1)
+
+/* radiation energy exchanged between neighbours is booked as energy for both cells, by the one on the shorter step, and applied
+   by the kicks, so the exchange conserves energy across timebins (rt_diffusion_explicit.h, rt_update_driftkick). Intensities and
+   transport subcycling have their own loops and are not covered. Opt out: RT_CONSERVATIVE_EXCHANGE_OFF. */
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY) && !defined(RT_EVOLVE_INTENSITIES) && !defined(TRANSPORT_SUBCYCLE) && !defined(RT_CONSERVATIVE_EXCHANGE_OFF)
+#define RT_CONSERVATIVE_EXCHANGE
+#endif
 
 #endif // #if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
 
