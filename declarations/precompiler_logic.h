@@ -1812,6 +1812,9 @@
 #error "GALSF_RESOLVEDISM_G0_VARIABLE and RADTRANSFER are mutually exclusive: M1 RT handles FUV via RT_PHOTOELECTRIC/RT_LYMAN_WERNER"
 #endif
 #endif
+#if defined(TEST_RESTART_AT_STEP) && ((TEST_RESTART_AT_STEP+0) <= 0)
+#error "TEST_RESTART_AT_STEP=N: N is the sync-point after which restart files are written and the run stops (Config value; the env GIZMO_TEST_RESTART_AT_STEP is gone)"
+#endif
 #if defined(OUTPUT_CHEM_PHOTORATES) && !defined(GALSF_RESOLVEDISM_G0_VARIABLE) && !defined(RADTRANSFER)
 #error "OUTPUT_CHEM_PHOTORATES writes CellP.ChemPhotoRates, which exists only with GALSF_RESOLVEDISM_G0_VARIABLE or RADTRANSFER (e.g. RT_M1): set one (STL-635)"
 #endif

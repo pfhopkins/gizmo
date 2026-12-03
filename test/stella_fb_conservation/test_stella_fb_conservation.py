@@ -51,7 +51,7 @@ from gizmo.conservation_trace import keep_and_check_traces
 TEST_NAME = "stella_fb_conservation"
 TEST_DIR = dirname(abspath(__file__))
 REPO = abspath(join(TEST_DIR, "..", ".."))
-EXTRA_FLAGS = ("TEST_RESTART_AT_STEP", "BOX_PERIODIC", "GRAVITY_NOT_PERIODIC", "GALSF_RESOLVEDISM_ISOLATED_FB_TEST", "OUTPUT_ENERGY_STEP_TRACE",
+EXTRA_FLAGS = ("BOX_PERIODIC", "GRAVITY_NOT_PERIODIC", "GALSF_RESOLVEDISM_ISOLATED_FB_TEST", "OUTPUT_ENERGY_STEP_TRACE",
                "TEST_PRINT_DIFFUSION_H_CLOSURE")
 # cross-timebin pair fluxes exchanged exactly, so the traces test the feedback itself (Uli 2026-11-21, B1 option a)
 PAIR_FLUX_FLAGS = ("HYDRO_EXACT_PAIR_FLUX_EXCHANGE", "HYDRO_TIMESTEP_FROM_PAIR_FORCE")
@@ -475,13 +475,19 @@ def test_metal_origin_restart_files(build, clamp_run):
     text0, out0 = clamp_run
     sync = re.findall(r"Sync-Point (\d+), Time: ([0-9.e+-]+)", text0)
     stop = min(int(n) for n, t in sync if float(t) >= 4.2e-6)
+    _write_config(); cwd = os.getcwd(); os.chdir(REPO)
+    try:  # the default build with TEST_RESTART_AT_STEP=stop (a Config value): stops there, then continues from the restart files
+        build_gizmo_for_test(TEST_NAME, extra_config_flags=PAIR_FLUX_FLAGS + (f"TEST_RESTART_AT_STEP={stop}",))
+        shutil.move(join(TEST_DIR, "GIZMO"), join(TEST_DIR, "GIZMO_restart_at_stop"))
+    finally:
+        os.chdir(cwd)
+    build = join(TEST_DIR, "GIZMO_restart_at_stop")
     d = join(TEST_DIR, "run_ia_clamp_restart"); out = join(d, "output")
     shutil.rmtree(d, ignore_errors=True); os.makedirs(out)
     os.symlink(REPO, join(d, "gizmo"))
     shutil.copy(join(TEST_DIR, "run_ia_clamp", "box_ics.hdf5"), d); shutil.copy(join(TEST_DIR, "run_ia_clamp", "run.params"), d)
     with open(join(d, "first.log"), "w") as log:
-        r = run_killable(mpi_launch_command(2) + [build, "run.params", "0"], RUN_TIMEOUT, stdout=log, stderr=subprocess.STDOUT, cwd=d,
-                         env=dict(os.environ, GIZMO_TEST_RESTART_AT_STEP=str(stop)))
+        r = run_killable(mpi_launch_command(2) + [build, "run.params", "0"], RUN_TIMEOUT, stdout=log, stderr=subprocess.STDOUT, cwd=d)
     first = open(join(d, "first.log")).read()
     assert r.returncode == 0 and "Simulation ends." not in first, "the first part did not stop at the restart step"
     assert os.path.isdir(join(out, "restartfiles"))

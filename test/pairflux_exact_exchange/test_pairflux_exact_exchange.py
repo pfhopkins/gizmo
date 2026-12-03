@@ -100,6 +100,7 @@ def test_pairflux_exact_exchange():
     hook = lambda mode: ("TEST_PAIRFLUX_ADD_MASS_AND_WAKE=40", f"TEST_PAIRFLUX_HOOK_MODE={mode}")
     mhd = ("MAGNETIC", "MHD_B_SET_IN_PARAMS")
     _build((), "hydro")
+    _build((f"TEST_RESTART_AT_STEP={STOP_STEP}",), "hydro_stop")
     _build(hook(1), "mass")
     _build(("MERGE_SPLIT_CONSERVE_ENERGY",), "merge")
     _build(("MERGE_SPLIT_CONSERVE_ENERGY",), "split")
@@ -117,7 +118,8 @@ def test_pairflux_exact_exchange():
         _check(plain, plain)
         assert filecmp.cmp("plain1_totals.txt", "plain2_totals.txt", shallow=False), "two identical runs differ"
         shutil.rmtree("output", ignore_errors=True)
-        res = _run(["0"], "first.out", env=dict(os.environ, GIZMO_TEST_RESTART_AT_STEP=str(STOP_STEP)))
+        shutil.copy("GIZMO_hydro_stop", "GIZMO")  # the hydro build with TEST_RESTART_AT_STEP=STOP_STEP: stop, then restart with it
+        res = _run(["0"], "first.out")
         assert res.returncode == 0, open("first.out").read()[-400:]
         first = _totals("output/conserved_totals.txt"); shutil.copy("output/conserved_totals.txt", "first_totals.txt")
         assert int(first["steps"][-1]) in (STOP_STEP - 1, STOP_STEP), f"the stopping run ended at step {first['steps'][-1]}, not at {STOP_STEP}"

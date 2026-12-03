@@ -153,8 +153,7 @@ static std::string stella_tables_build_env(const char *path)
     return out;
 }
 
-/* 0 if every file can be read and matches the hash its install recorded; prints the stella-tables commit and hash of each.
- * STELLA_TABLES_ALLOW_MISMATCH=1 turns mismatches into warnings. */
+/* 0 if every file can be read and matches the hash its install recorded; prints the stella-tables commit and hash of each. */
 static int stella_tables_verify(const std::vector<std::string> &paths)
 {
     int bad = 0;
@@ -173,8 +172,6 @@ static int stella_tables_verify(const std::vector<std::string> &paths)
         std::string env = stella_tables_build_env(p.c_str());
         if(!env.empty()) {printf("STELLA TABLES: %s built with %s\n", base, env.c_str());}
     }
-    const char *allow = getenv("STELLA_TABLES_ALLOW_MISMATCH");
-    if(bad && allow && atoi(allow) == 1) {printf("STELLA TABLES: STELLA_TABLES_ALLOW_MISMATCH=1, continuing with %d mismatched table(s)\n", bad); bad = 0;}
     fflush(stdout);
     return bad;
 }
