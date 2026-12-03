@@ -25,14 +25,14 @@ int main(int argc, char** argv)
     const char* out = argv[4];
     const double zred = (argc > 5) ? atof(argv[5]) : 17.0;
     const double n_end = (argc > 6) ? atof(argv[6]) : 1e12;
-    const int flag3b = getenv("FLAG3B") ? atoi(getenv("FLAG3B")) : 5;
+    const int flag3b = getenv("TEST_POPIII_FLAG3B") ? atoi(getenv("TEST_POPIII_FLAG3B")) : 5;
 
     ChemBuildConfig cfg;
     cfg.net = 17; cfg.iflag_atom = 2; cfg.iflag_mn = 4; cfg.iflag_ad = 6;
     cfg.iflag_3bh2a = flag3b; cfg.iflag_3bh2b = 4; cfg.iflag_h3pra = 1;
     cfg.wss_cie = 1; cfg.deff = 1.0; cfg.phi_pah = 0.5;
     cfg.dust_to_gas_ratio = 1.0; cfg.cosmic_ray_ion_rate = 3e-17;
-    cfg.abhe = (double)(float)(getenv("ABHE") ? atof(getenv("ABHE")) : 0.1);   // He/H by number, as compiled (float literal, coolinmo)
+    cfg.abhe = (double)(float)(getenv("TEST_POPIII_ABHE") ? atof(getenv("TEST_POPIII_ABHE")) : 0.1);   // He/H by number, as compiled (float literal, coolinmo)
     if (chem_cxx_tables_init(cfg, datadir)) { std::printf("table init failed\n"); return 1; }
     const ChemTables& T = chem_cxx_tables();
 
@@ -46,10 +46,10 @@ int main(int argc, char** argv)
     c.abundM  = c.abundsi;
     c.abundD  = 2.6e-5;
     c.G0 = 0; c.G0_LW = 0; c.G0_dust = 0;
-    // optional stellar blackbody field (HM_FIELD_T [K], HM_FIELD_G0 [Habing, 6-13.6 eV]); LW off to isolate H- detachment.
-    // HM_MODE=bands: H- rate from the band energies (SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS); isrf: 4.2e-7 G0
-    const double fT = getenv("HM_FIELD_T") ? atof(getenv("HM_FIELD_T")) : 0, fG0 = getenv("HM_FIELD_G0") ? atof(getenv("HM_FIELD_G0")) : 0;
-    const int hm_bands = getenv("HM_MODE") && !std::strcmp(getenv("HM_MODE"), "bands");
+    // optional stellar blackbody field (TEST_POPIII_HM_FIELD_T [K], TEST_POPIII_HM_FIELD_G0 [Habing, 6-13.6 eV]); LW off to isolate H- detachment.
+    // TEST_POPIII_HM_MODE=bands: H- rate from the band energies (SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS); isrf: 4.2e-7 G0
+    const double fT = getenv("TEST_POPIII_HM_FIELD_T") ? atof(getenv("TEST_POPIII_HM_FIELD_T")) : 0, fG0 = getenv("TEST_POPIII_HM_FIELD_G0") ? atof(getenv("TEST_POPIII_HM_FIELD_G0")) : 0;
+    const int hm_bands = getenv("TEST_POPIII_HM_MODE") && !std::strcmp(getenv("TEST_POPIII_HM_MODE"), "bands");
     double k_hm_direct = 0;
     c.G0_hm_isrf = 0; c.hm_detach_stellar = 0;
     if (fT > 0 && fG0 > 0) {

@@ -197,7 +197,7 @@ Audit **R2 closed** (ChemTables immutable-after-init; ChemCell per cell; CVODE
 workspace + stats `thread_local`; 64 concurrent solves bit-identical to serial)
 and **R10 applied** (one extra RHS evaluation at the accepted state so the
 published `lambda` breakdown describes the state that was returned;
-`CHEMCXX_LEGACY_LAMBDA=1` restores the Fortran semantics).
+`TEST_SGCHEM_LEGACY_LAMBDA` (was env `CHEMCXX_LEGACY_LAMBDA=1`) restores the Fortran semantics).
 
 Six bugs were found *by* the Gate-3 goldens — five Fortran default-REAL literal
 kinds (the DEVIATIONS D-10 class) and one silent build bug where the net-5

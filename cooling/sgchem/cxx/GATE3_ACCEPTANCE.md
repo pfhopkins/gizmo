@@ -213,7 +213,7 @@ this cell cool" post-mortem, does not describe the state that was returned.
 
 The driver now performs one extra RHS evaluation at the accepted `(t_end, y)`
 before returning. Cost: one RHS per cell call against the ~240 a typical call
-already makes (~0.4%). `CHEMCXX_LEGACY_LAMBDA=1` restores the Fortran
+already makes (~0.4%). `TEST_SGCHEM_LEGACY_LAMBDA` (was env `CHEMCXX_LEGACY_LAMBDA=1`) restores the Fortran
 semantics for a bit-comparable A/B. This changes *diagnostics only* — the
 trajectory is untouched, which the acceptance numbers below confirm.
 
@@ -260,8 +260,8 @@ Four of the sixteen net-5 case/scale combinations are **exactly zero**.
 #### A real finding this gate produced
 
 The first Gate-3 run of (c) showed **3 zones per net above 1%**, all at
-nH = 1e6. Rather than accept it, it was bisected: `CHEMCXX_TABLES=fortran` gave
-the same answer (so not the tables), `CHEMCXX_LEGACY_LAMBDA=1` gave the same
+nH = 1e6. Rather than accept it, it was bisected: `TEST_SGCHEM_FORTRAN_TABLES` (was env `CHEMCXX_TABLES=fortran`) gave
+the same answer (so not the tables), `TEST_SGCHEM_LEGACY_LAMBDA` (was env `CHEMCXX_LEGACY_LAMBDA=1`) gave the same
 answer (so not R10), and the result was independent of the step count (so not a
 transient). The cause was a **harness plumbing gap**: `tdust` is a *carried*
 per-cell state. In GIZMO it lives in `CellP[i].DustTemp` and

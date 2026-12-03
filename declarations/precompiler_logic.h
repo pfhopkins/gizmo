@@ -1812,6 +1812,12 @@
 #error "GALSF_RESOLVEDISM_G0_VARIABLE and RADTRANSFER are mutually exclusive: M1 RT handles FUV via RT_PHOTOELECTRIC/RT_LYMAN_WERNER"
 #endif
 #endif
+#ifdef TEST_SGCHEM_FORTRAN_TABLES
+#error "TEST_SGCHEM_FORTRAN_TABLES applies to the golden harness (cooling/sgchem/cxx/chem_backend_c_api.cc, not compiled into GIZMO)"
+#endif
+#if defined(TEST_SGCHEM_LEGACY_LAMBDA) && (!defined(SGCHEM) || defined(SGCHEM_FORTRAN))
+#error "TEST_SGCHEM_LEGACY_LAMBDA acts in the C++ SGChem backend: needs SGCHEM without SGCHEM_FORTRAN"
+#endif
 #if defined(TEST_RESTART_AT_STEP) && ((TEST_RESTART_AT_STEP+0) <= 0)
 #error "TEST_RESTART_AT_STEP=N: N is the sync-point after which restart files are written and the run stops (Config value; the env GIZMO_TEST_RESTART_AT_STEP is gone)"
 #endif

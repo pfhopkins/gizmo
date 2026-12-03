@@ -116,7 +116,7 @@ void begrun(void)
 #ifdef SGCHEM_FORTRAN
       std::string cd = "gizmo/cooling/sgchem"; /* hard-wired in the Fortran readers */
 #else
-      const char *dd = getenv("CHEMCXX_DATADIR"); std::string cd = dd ? dd : All.SGCHEMTablesDir;
+      std::string cd = All.SGCHEMTablesDir;
 #endif
       for(const char *f : {"energy-table-x.txt", "eh2-table.txt", "H2-cooling-ratios.dat", "wss_z_collis.txt"}) {paths.push_back(cd + "/" + f);}
 #if CHEMISTRYNETWORK == 18 && !defined(SGCHEM_FORTRAN)

@@ -4,7 +4,7 @@ The driver evaluates the code's Pop III criterion (galaxy_sf/resolvedism_popIII.
 the Pop III criterion first passes at n_H = 1e6-3e6 (the design density), while the Stella Jeans criterion
 (M_J < 32 Msun) only passes above 1e9; gas at 1e-3 Zsun is not pristine and fragments at the CMB floor (n < 1e6).
 With a stellar 3e4 K field the H- photodetachment rate from the band energies matches the direct spectral integral.
-Needs SUNDIALS_DIR (CVODE >= 6) and CHEMCXX_DATADIR (the SGChem tables); skipped without them.
+Needs SUNDIALS_DIR (CVODE >= 6) and TEST_SGCHEM_TABLES_DIR (the SGChem tables); skipped without them.
 """
 
 import os
@@ -60,10 +60,10 @@ def driver(tmp_path_factory):
 
 
 def run_track(exe, tmp_path, Z, dgr="rr14", n_end=1e10, env=None):
-    data = _env_dir("CHEMCXX_DATADIR")
+    data = _env_dir("TEST_SGCHEM_TABLES_DIR")
     out = tmp_path / f"Z{Z}_{dgr}.csv"
     r = subprocess.run([str(exe), str(data), str(Z), dgr, str(out), "17", str(n_end)], capture_output=True, text=True,
-                       env=dict(os.environ, ABHE="0.079", **(env or {})), timeout=600)
+                       env=dict(os.environ, TEST_POPIII_ABHE="0.079", **(env or {})), timeout=600)
     line = [l for l in r.stdout.splitlines() if l.startswith("RESULT")]
     assert r.returncode == 0 and line, r.stdout + r.stderr
     res = dict(re.findall(r"(\w+)=(\S+)", line[0]))
@@ -97,9 +97,9 @@ def test_linear_dgr_delays_fragmentation_at_1e_3_zsun(driver, tmp_path):
 def test_hminus_detachment_from_stellar_bands(driver, tmp_path):
     """3e4 K stellar field, G0 = 1 in 6-13.6 eV, LW off: the band rate equals the direct integral over the spectrum,
     ~1e-2 of the ISRF-calibrated 4.2e-7 G0, and H2 forms early enough for Pop III near 1e6 instead of above 1e7."""
-    field = {"HM_FIELD_T": "3e4", "HM_FIELD_G0": "1"}
-    b = run_track(driver, tmp_path, 0.0, env=dict(field, HM_MODE="bands"))
-    i = run_track(driver, tmp_path, 0.0, env=dict(field, HM_MODE="isrf"))
+    field = {"TEST_POPIII_HM_FIELD_T": "3e4", "TEST_POPIII_HM_FIELD_G0": "1"}
+    b = run_track(driver, tmp_path, 0.0, env=dict(field, TEST_POPIII_HM_MODE="bands"))
+    i = run_track(driver, tmp_path, 0.0, env=dict(field, TEST_POPIII_HM_MODE="isrf"))
     assert abs(b["hm_ph3"] / b["hm_direct"] - 1) < 1e-3
     assert abs(i["hm_ph3"] / 4.2e-7 - 1) < 1e-6
     assert b["n_popIII"] < 5e6 and i["n_popIII"] > 1e7
