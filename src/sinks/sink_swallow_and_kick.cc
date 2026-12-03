@@ -933,7 +933,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
             CellP[j].CosmicRayFlux[k_CRegy] = {}; CellP[j].CosmicRayFluxPred[k_CRegy] = {};
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-            CellP[j].CosmicRayAlfvenEnergy[k_CRegy] = {}; CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy] = {}; CellP[j].DtCosmicRayAlfvenEnergy[k_CRegy] = {};
+            for(int kAlf = 0; kAlf < 2; kAlf++) {CellP[j].CosmicRayAlfvenEnergy[k_CRegy][kAlf] = CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy][kAlf] = CellP[j].DtCosmicRayAlfvenEnergy[k_CRegy][kAlf] = 0;}
 #endif
         } /* complete CR initialization to null */
 #endif
