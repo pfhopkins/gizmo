@@ -85,6 +85,7 @@
                                 # 0=minimal (safest), 1=intermediate (recommended), 2=aggressive (less stable); values above 2 are the same as 2. [Please cite Hopkins, MNRAS, 2016, 462, 576]
 #MHD_MODIFIED_GRADIENT          # use MG method (Tu, Wang, Gao & Tang 2026) to correct B-field gradients via global sparse-matrix solve for exact divB=0 (to machine precision). applied after gradient calculation + slope limiting, before hydro force loop. mutually exclusive with MHD_CONSTRAINED_GRADIENT. can also enable MHD_MODIFIED_GRADIENT_USE_PARDISO to use MKL PARDISO direct sparse solver instead of Hypre AMG for the MG matrix solve. requires Intel MKL. gathers matrix to rank 0 (best for small-medium problems).
 #MHD_NON_IDEAL_CORRECTIONTERMS  # enable approximate corrections for anomalous resistivity and Epstein-like (drift/slip-dependent) cross sections in non-ideal MHD coefficients. Please cite Hopkins et al., https://arxiv.org/abs/2405.06026, where the scalings here are derived and presented
+#MHD_NON_IDEAL_FIXED_COEFFICIENTS # with MHD_NON_IDEAL: prescribed coefficients instead of the ionization model, for idealised tests. Set (code units) MHD_NON_IDEAL_FIXED_ETA_AD, _ETA_AD_PER_VA2 (times B^2/rho), _ETA_OHM, _ETA_OHM_PER_AD (times eta_AD), _ETA_HALL; each defaults to 0
 ## ----------------------------------------------------------------------------------------------------
 # -------------------------------------- Conduction
 # ----------------------------------------- [Please cite and read the methods paper Hopkins 2017, MNRAS, 466, 3387]
@@ -460,7 +461,7 @@
 ####################################################################################################
 # --------------------------------------- Multi-Threading and Parallelization options
 ####################################################################################################
-#OPENMP                         # top-level switch for explicit OpenMP implementation (can turn on here, or enable in Makefile for your machine)
+#OPENMP                         # top-level switch for explicit OpenMP implementation (can turn on here, or enable in Makefile for your machine); a plain flag: the thread count comes from OMP_NUM_THREADS at run time
 #MULTIPLEDOMAINS=16             # Multi-Domain option for the top-tree level (alters load-balancing)
 #DOMAIN_TARGET_PARTICLES_PER_SEGMENT=8000 # choose segments per rank from particles per rank at each decomposition, MULTIPLEDOMAINS = upper bound, DOMAIN_MIN_SEGMENTS_PER_TASK (default 8) = floor (default under SINGLE_STAR_STARFORGE_DEFAULTS unless MULTIPLEDOMAINS is set)
 #DOMAIN_KEEP_OWNERS            # assign domain segments preferring the rank that already holds their particles, if no less balanced than the fresh assignment (cuts the decomposition exchange; changes layout; default under SINGLE_STAR_STARFORGE_DEFAULTS, opt out with DOMAIN_KEEP_OWNERS_OFF)

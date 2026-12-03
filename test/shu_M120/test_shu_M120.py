@@ -103,6 +103,7 @@ _SUBCYCLE_XFAIL = pytest.mark.xfail(
     reason="TRANSPORT_SUBCYCLE does not yet reproduce the un-subcycled result: T "
            "drifts ~30% from baseline. Tracked; the baseline variant is the live gate",
     strict=False,
+    raises=AssertionError,  # a run that crashes or stops early is not the known miss
 )
 
 

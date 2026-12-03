@@ -251,7 +251,8 @@ def test_wind_singlestar(request, num_mpi_ranks, num_omp_threads, Mdot_vw, res, 
         # Not strict: mode 2 injects stochastically, so the size of the miss varies between runs and
         # a strict marker would make the suite flaky rather than informative.
         request.node.add_marker(pytest.mark.xfail(
-            reason="mode-2 local injection over-delivers energy per unit mass by ~25%", strict=False))
+            reason="mode-2 local injection over-delivers energy per unit mass by ~25%", strict=False,
+            raises=AssertionError))  # a run that crashes or stops early is not the known miss
     Mdot, v_w = Mdot_vw
     L_w = wind_luminosity_code(Mdot, v_w)
 
@@ -262,27 +263,11 @@ def test_wind_singlestar(request, num_mpi_ranks, num_omp_threads, Mdot_vw, res, 
 
     generate_ics(res=res)
 
-    # Set Sink_outflow_particlemass = 1e-2 * gas mass resolution
+    # Sink_outflow_particlemass = 1e-2 * gas mass resolution, through a generated override file so that the
+    # tracked params file is never rewritten (a killed run used to leave it modified)
     m_gas = 50000.0 / res**3
-    params_file = TEST_DIR / f"{TEST_NAME}.params"
-    params_text = params_file.read_text()
-    import re
-
-    params_text = re.sub(
-        r"Sink_outflow_particlemass\s+\S+",
-        f"Sink_outflow_particlemass {1e-2 * m_gas:.6g}",
-        params_text,
-    )
-
-    # The params file is tracked, so restore it afterwards rather than leaving this run's rewritten
-    # Sink_outflow_particlemass behind for the next run or for a manual invocation. GIZMO records what
-    # it actually used in <name>.params-usedvalues, so provenance is kept.
-    original_params = params_file.read_text()
-    params_file.write_text(params_text)
-    try:
-        build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags)
-    finally:
-        params_file.write_text(original_params)
+    build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags,
+                       param_overrides={"Sink_outflow_particlemass": f"{1e-2 * m_gas:.6g}"})
 
     snaps = get_snapshots(TEST_NAME, extra_config_flags)
     assert len(snaps) > 1, f"No snapshots produced for {extra_config_flags}"

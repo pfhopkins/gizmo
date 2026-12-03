@@ -12,6 +12,7 @@ not match the flags it was supposed to build with. Note the sbatch wrapper does 
 a worktree despite its name; it cds to $SLURM_SUBMIT_DIR."""
 
 import os
+import subprocess
 import sys
 import warnings
 from pathlib import Path
@@ -49,3 +50,44 @@ def restore_cwd():
                 "Wrap the chdir in try/finally (or use build_and_run_test, which does).",
                 stacklevel=1,
             )
+
+
+def _tracked_changes():
+    """{path: diff text} for tracked files that differ from HEAD, or None outside a git checkout. Tracked .pyc files are
+    left out: Python rewrites them on import."""
+    try:
+        r = subprocess.run(["git", "-C", str(REPO_ROOT), "--no-optional-locks", "diff", "--no-ext-diff", "--binary", "HEAD",
+                            "--", ".", ":(exclude)*.pyc"], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    changes, path = {}, None
+    for line in r.stdout.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            path = line.split(" b/", 1)[-1].strip()
+            changes[path] = ""
+        if path is not None:
+            changes[path] += line
+    return changes
+
+
+@pytest.fixture(autouse=True)
+def tracked_files_unchanged(request):
+    """Fail a test that leaves a tracked file of the checkout different from how it found it.
+
+    Generated inputs (Config variants, rewritten params) belong in the run directory or an ignored path, or in a
+    *_override.params file (run_test's param_overrides); a tracked file left modified changes the next run in this tree
+    and stamps every later build "-tracked-dirty". Edits made before the test are allowed; only the test's own change
+    is reported.
+    """
+    before = _tracked_changes()
+    yield
+    if before is None:
+        return
+    after = _tracked_changes()
+    if after is None:
+        return
+    changed = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+    if changed:
+        pytest.fail(f"{request.node.nodeid} changed tracked files: {', '.join(changed)}", pytrace=False)
