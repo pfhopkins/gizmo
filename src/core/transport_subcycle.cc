@@ -187,6 +187,59 @@ void transport_flux_initial_operations(void)
 }
 
 
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+/* The gas-cell fields a sub-step's kick changes that a neighbour's pair evaluation reads:
+   all the later sub-steps' ghost refresh has to carry. Everything else a pair reads is
+   fixed for the step. (With cooling inside the sub-steps the thermal and chemical state
+   changes too, and the whole cells are refreshed.) A change to what the pair functions
+   read from a neighbour must be made here as well: e.g. the neighbour's Eddington tensor
+   ET, read by the M1 flux only without RT_ENHANCED_NUMERICAL_DIFFUSION (always defined in
+   rt_diffusion_explicit_functions.h), is not carried. */
+template <typename Visit>
+static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit &&visit)
+{
+#ifdef COSMIC_RAY_FLUID
+    visit(c.CosmicRayEnergyPred); visit(c.CosmicRayFluxPred); visit(c.CosmicRayEnergy);
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    visit(c.CosmicRay_Number_in_Bin); visit(c.Flux_Number_to_Energy_Correction_Factor);
+#endif
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    visit(c.CosmicRayAlfvenEnergyPred); visit(c.CosmicRayDiffusionCoeff);
+#endif
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_E_gamma_Pred); visit(c.Rad_Kappa);
+#ifdef RT_EVOLVE_FLUX
+    visit(c.Rad_Flux_Pred);
+#endif
+#ifdef RT_EVOLVE_INTENSITIES
+    visit(c.Rad_Intensity_Pred);
+#endif
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
+#endif
+#endif
+    (void)c; (void)visit;
+}
+static size_t transport_substep_ghost_record_bytes(void)
+{
+    static struct gas_cell_data probe;
+    size_t bytes = 0;
+    transport_substep_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
+    return bytes;
+}
+static void transport_substep_ghost_pack(int index, char *dst)
+{
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, transport_substep_ghost_record_bytes()); return;}
+    transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+}
+static void transport_substep_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+}
+#endif
+
 /* One pair signal speed per entry of the shared CSR, written by the first sub-step and
    read by the later ones (hydro_accumulate_neighbor). Device memory, held only while the
    sub-steps of one step run. If any rank cannot hold it, every sub-step solves the
@@ -238,7 +291,16 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(transport_sub == 0 && All.Transport_Subcycle_N > 1) {transport_substep_vsig_acquire();}
 #endif
 #endif
-    if(transport_sub > 0 && NTask > 1 && ghost_refresh_values() != GHOST_REFRESH_OK) {
+    int refreshed = GHOST_REFRESH_OK;
+    if(transport_sub > 0 && NTask > 1) {
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack};
+        if(transport_record.bytes > 0) {refreshed = ghost_refresh_values_compact(&transport_record);}   /* nothing to carry: nothing to refresh */
+#else
+        refreshed = ghost_refresh_values();
+#endif
+    }
+    if(refreshed != GHOST_REFRESH_OK) {
         const double gsl_safety = gizmo_ghost_safety_factor();
         gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
         transport_substep_vsig_release();   /* the rebuilt list indexes different pairs */

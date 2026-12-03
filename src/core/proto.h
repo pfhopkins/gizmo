@@ -1008,8 +1008,7 @@ void gizmo_reset_unmet_split_demand(void);
  * a ghost_refresh_status; on any GHOST_REFRESH_FAIL_* the caller must fall back
  * to a full ghost_exchange_cleanup() + reimport (fail-closed, never a silent
  * partial refresh). The outcome is collective: every rank refreshes or none
- * does, so the fallback is entered by all ranks together. Production callers
- * use ghost_refresh_values() only. */
+ * does, so the fallback is entered by all ranks together. */
 enum ghost_refresh_status {
     GHOST_REFRESH_OK              = 0,  /* in-place value refresh done */
     GHOST_REFRESH_SKIP_SERIAL,          /* NTask<=1: no remote ghosts, nothing to do */
@@ -1019,6 +1018,16 @@ enum ghost_refresh_status {
     GHOST_REFRESH_FAIL_ON_PEER          /* this rank could refresh, another could not */
 };
 int ghost_refresh_values(void);
+/* The same refresh carrying only a compact record per ghost: a subset of the gas-cell
+   fields, for a caller that knows only those changed (the transport sub-steps). The
+   record's pack copies a local cell's fields out (a zeroed record for a non-gas slot);
+   unpack copies them into a ghost slot. */
+struct ghost_compact_record {
+    size_t bytes;                                   /* per ghost */
+    void (*pack)(int index, char *dst);
+    void (*unpack)(int index, const char *src);
+};
+int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.
  * Restore is local and returns 0 when the layout it needs is not there; callers decide
