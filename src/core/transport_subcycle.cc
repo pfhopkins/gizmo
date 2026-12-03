@@ -196,7 +196,8 @@ void transport_flux_initial_operations(void)
    changes too, and the whole cells are refreshed.) A change to what the pair functions
    read from a neighbour must be made here as well: e.g. the neighbour's Eddington tensor
    ET, read by the M1 flux only without RT_ENHANCED_NUMERICAL_DIFFUSION (always defined in
-   rt_diffusion_explicit_functions.h), is carried only for the gradient refresh. With the
+   rt_diffusion_explicit_functions.h), so never carried for the flux; it is carried only for
+   the gradient refresh with FLD/OTVET (RT_COMPGRAD_ET_IN_NGB_LOOP), which differences it. With the
    gradient refresh (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) the fields it recomputes are sent
    after it instead (transport_gradient_ghost_fields), so this record carries what that
    refresh reads of the neighbours. */
