@@ -3,7 +3,9 @@
     parameter of stella_*.params is registered in begrun.cc (scripts/stella/check_config_reads.py, exit 0).
   test_checker_reports_unread: a flag and a parameter the code does not know are named and the exit code is 1.
   test_setups: cloud, zoom, tall box and wlm start from STELLA_DEFAULTS (the _nowinds_norp variants differ only by winds and
-    radiation pressure); the zoom is comoving with TimeBetSnapshot > 1 (run.cc stops otherwise); cloud, tall box and wlm are not; no config sets RESOLVED_ISM_FB_AFTER_CLOSING_KICK or RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB.
+    radiation pressure); the zoom is comoving with TimeBetSnapshot > 1 (run.cc stops otherwise); cloud, tall box and wlm are not; every config deposits the stellar
+    feedback after the closing kick (Uli 2026-12-03): it sets RESOLVED_ISM_FB_AFTER_CLOSING_KICK and neither
+    GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES nor RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB.
   test_gas_kernel_radius_floor_is_set: every tracked params file of a Stella build with adaptive gas softening (scripts/stella and
     the test problems) sets MinGasKernelRadiusFractional explicitly to 1, the gas force softening floor (User Guide, Uli 2026-12-02),
     and that floor, 2.8 x SofteningGas (physical), is at most 1e-3 pc: with adaptive softening SofteningGas is only a floor.
@@ -70,9 +72,12 @@ def test_setups():
     assert z["ComovingIntegrationOn"] == "1" and float(z["TimeBetSnapshot"]) > 1.0 and float(z["OmegaBaryon"]) > 0
     for p in ("stella_cloud.params", "stella_tallbox.params", "stella_wlm.params"):
         assert par(p)["ComovingIntegrationOn"] == "0", p
-    for f in sorted(CFG.glob("Config_stella_*.sh")):  # feedback after the closing kick is opt-in, in no Stella config (stella_dev 1694d0c79)
+    configs = sorted(CFG.glob("Config_stella_*.sh"))
+    assert len(configs) >= 8, [f.name for f in configs]  # the four models and their _nowinds_norp variants
+    for f in configs:  # all stellar feedback after the closing kick, the hydro pass repeated after SN/Ia deposits only (Uli 2026-12-03)
         cf = active_flags(f)
-        assert "RESOLVED_ISM_FB_AFTER_CLOSING_KICK" not in cf and "RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB" not in cf, f.name
+        assert "RESOLVED_ISM_FB_AFTER_CLOSING_KICK" in cf, f.name
+        assert "GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES" not in cf and "RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB" not in cf, f.name
 
 
 

@@ -8,8 +8,9 @@ variants, `Template_Config_stella.sh` and `stella_{cloud,tallbox,wlm,zoom}.param
   does not read. `MULTIPLEDOMAINS`, `NO_ISEND_IRECV_IN_DOMAIN`, `MaxMemSize` and `BufferSize` were taken out for this reason.
 - `test_checker_reports_unread`: the checker names an unknown flag and an unknown parameter and exits 1.
 - `test_setups`: the setups carry the `STELLA_DEFAULTS` line; each `_nowinds_norp` variant differs from its model only by the
-  winds and radiation-pressure lines; only the zoom is comoving, with `TimeBetSnapshot` > 1; no config sets
-  `RESOLVED_ISM_FB_AFTER_CLOSING_KICK`.
+  winds and radiation-pressure lines; only the zoom is comoving, with `TimeBetSnapshot` > 1; every config deposits the
+  stellar feedback after the closing kick: it sets `RESOLVED_ISM_FB_AFTER_CLOSING_KICK` and neither
+  `GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES` nor `RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB`.
 
 Limit: a flag read somewhere in `src/` can still be inert in this combination; the check is by name.
 The zoom needs the SGChem UV background (comoving floor): SGChem stops on `ComovingIntegrationOn` without it.

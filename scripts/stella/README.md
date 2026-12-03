@@ -11,7 +11,7 @@ grouped (hydro and gravity, star formation, feedback, radiation, chemistry/cooli
 switches on (`[SD]`) are written out; the `STELLA_DEFAULTS` line stays because the code reads the name (begrun banner, a build
 check). The SGChem module's own switches (`[SG]`, set in `src/cooling/sgchem/sgchem_config.h` from SGCHEM, METALS and the TreeCol
 flags) are listed too; deleting such a line does not turn it off. The flags `precompiler_logic.h` derives from the lines are named
-in a comment block at the end (setting them by hand can stop the build). `test/stella_configs` checks all three. The configs add these opt-ins to `STELLA_DEFAULTS` for the production runs: `GALSF_FB_PHOTOIONIZATION_PER_DIRECTION`, `GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES` (the deposit before the forces; not in the zoom), and radiation pressure
+in a comment block at the end (setting them by hand can stop the build). `test/stella_configs` checks all three. The configs add these opt-ins to `STELLA_DEFAULTS` for the production runs: `GALSF_FB_PHOTOIONIZATION_PER_DIRECTION`, `RESOLVED_ISM_FB_AFTER_CLOSING_KICK` (all stellar feedback after the closing kick; in every config), and radiation pressure
 (`GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS`, disjoint bands as stella_dev's `GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT`) in cloud, tall box and wlm; the zoom has no radiation pressure (zoom reference, Uli 2026-11-18).
 Set `InitCondFile` (and `BoxSize` for the zoom) in the params. `StellarTablesFile` and `SGChemTablesPath` stay `SET_ME`:
 GIZMO then reads the tables from the cache of `scripts/get_stella_deps.sh`.
@@ -24,13 +24,15 @@ Details: Stella section of `docs/gizmo_documentation.md`; test: `test/stella_dep
 - cloud: periodic box with isolated gravity, `SGCHEM_KEEP_IC_ABUNDANCES`, attenuated CR rate (MakeCloud ICs).
 - wlm: isolated dwarf galaxy, open boundaries (0.1 solar, about 500 Myr).
 - zoom: comoving, periodic with a PM grid and nested PM grid; needs SGChem's UV background support. Softenings, `InitGasTemp`,
-  the PM grid and the split and merge masses are placeholders to be set from the IC. The zoom sets neither
-  `GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES` nor `RESOLVED_ISM_FB_AFTER_CLOSING_KICK`: the mechanical feedback is deposited at its
-  default place in the step; its feedback timing is not final yet. `RESOLVED_ISM_FB_AFTER_CLOSING_KICK` (in no Stella config): all
-  feedback after the closing kick, and the hydro pass redone after SN/Ia deposits (gizmo2017 order; the repeat applies no second
-  metal exchange); `RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB` adds wind, AGB and radiation-pressure deposits. The old names `FB_G17_BOUNDARY_INJECTION` and `GALSF_FB_HYDRO_RECOMPUTE_AFTER_FEEDBACK` stop the build.
+  the PM grid and the split and merge masses are placeholders to be set from the IC.
 - tall box: `GRAVITY_PERIODIC_XY` (2D Ewald) plus the Hu+21 potential; `STELLA_DEFAULTS` without band fluxes: a uniform FUV field and CR rate
   scaled with the recent SFR (`ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR`), radiation pressure at the star.
+
+Feedback timing, the same in every config: `RESOLVED_ISM_FB_AFTER_CLOSING_KICK`, all stellar feedback after the closing kick, and
+the hydro pass redone after SN/Ia deposits (gizmo2017 order; the repeat applies no second metal exchange). A deposit before the
+hydro forces (`GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES`) creates energy and is in no config; `RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB`
+(also wind, AGB and radiation-pressure deposits redo the hydro pass) is off. The old names `FB_G17_BOUNDARY_INJECTION` and
+`GALSF_FB_HYDRO_RECOMPUTE_AFTER_FEEDBACK` stop the build.
 
 `check_config_reads.py SRC_DIR FILES...` lists every flag and parameter the code does not read (test/stella_configs).
 `MULTIPLEDOMAINS`, `NO_ISEND_IRECV_IN_DOMAIN`, `MaxMemSize` and `BufferSize` are not read in this tree and are not set. `TimeBetStatistics` is the cadence of ledger.txt rows (read with
