@@ -623,3 +623,82 @@ def test_binary_restart_numbering():
         "snapshot numbers after a restart do not match the uninterrupted run (restart k, first mismatching number n, "
         f"its time / P, the reference's time / P for n): {bad}. A restart that rewrites its starting state as k+1 "
         "shifts every later number by one")
+
+
+# --- snapshot restart from a state that is not, or is exactly, an output time ---------------------------------------
+# A run's last snapshot is written at its TimeMax, which is usually not an output time, and a restart may change the
+# output cadence. A restart from such a snapshot k must not write its starting state again: its first output is the
+# first output time after the start, numbered k+1. That is one more than an uninterrupted run gives the same output,
+# because the starting file holds k. With TimeMax a power of two and output times exact binary fractions, every header
+# time equals its output time exactly, and a restart numbers its outputs as the uninterrupted run does.
+OFFGRID_LEG_ORBITS = 2.6
+OFFGRID_CADENCE_START = 58
+OFFGRID_CADENCE_DT = 0.3 * P_ORB
+EXACT_DT_SNAP = 2.0 ** -13     # code units, about P/8
+EXACT_REF_TMAX = 2.0 ** -8     # 32 outputs, each a whole number of ticks
+EXACT_SNAPS = (8, 13, 21, 30)
+
+
+def _snapshot_times(d):
+    """{snapshot number: header Time} of the snapshots in directory d."""
+    out = {}
+    for snap in glob.glob(f"{d}/snapshot_*.hdf5"):
+        with h5py.File(snap, "r") as f:
+            out[int(re.search(r"snapshot_(\d+)", snap).group(1))] = float(f["Header"].attrs["Time"])
+    return out
+
+
+def test_binary_restart_numbering_off_grid():
+    """Restarts from a snapshot at TimeMax, with a new cadence, and at exact output times write output k+1 next."""
+    import shutil
+    _ensure_ic()
+    ic_dp = f"{TEST_DIR}/{TEST_NAME}_dp_ics.hdf5"  # snapshots are written in double precision, so read doubles
+    shutil.copy(IC_FILE, ic_dp)
+    with h5py.File(ic_dp, "a") as f:
+        f["Header"].attrs["Flag_DoublePrecision"] = 1
+    build_gizmo_for_test(TEST_NAME, extra_config_flags=("INPUT_IN_DOUBLEPRECISION",))
+
+    ref, ref_exact = "output_offgrid_ref", "output_offgrid_exactref"
+    ics = {"InitCondFile": f"{TEST_NAME}_dp_ics", "TimeBetStatistics": NUMBERING_DT_SNAP}
+    cwd = getcwd()
+    chdir(TEST_DIR)
+    try:
+        for d in glob.glob("output_offgrid_*"):
+            shutil.rmtree(d)
+        run_test(TEST_NAME, 1, param_overrides={**ics, "OutputDir": ref, "TimeBetSnapshot": NUMBERING_DT_SNAP,
+                                                "TimeMax": NUMBERING_REF_ORBITS * P_ORB})
+        run_test(TEST_NAME, 1, param_overrides={**ics, "OutputDir": ref_exact, "TimeBetSnapshot": EXACT_DT_SNAP,
+                                                "TimeMax": EXACT_REF_TMAX})
+        t_ref, t_exact = _snapshot_times(ref), _snapshot_times(ref_exact)
+        last, k_cad = max(t_ref), OFFGRID_CADENCE_START
+        assert abs(t_ref[last] / NUMBERING_DT_SNAP - round(t_ref[last] / NUMBERING_DT_SNAP)) > 1e-3, \
+            "the reference's last snapshot should be at its TimeMax, off the output grid"
+        assert all(t_exact[k] == k * EXACT_DT_SNAP for k in EXACT_SNAPS), "exact output times are not exact"
+        legs = {  # name: (start file, k, TimeBetSnapshot); outputs lie on the grid n * TimeBetSnapshot
+            "final": (f"{ref}/snapshot_{last:03d}", last, NUMBERING_DT_SNAP),
+            "cadence": (f"{ref}/snapshot_{k_cad:03d}", k_cad, OFFGRID_CADENCE_DT),
+            **{f"exact{k:03d}": (f"{ref_exact}/snapshot_{k:03d}", k, EXACT_DT_SNAP) for k in EXACT_SNAPS},
+        }
+        t_start = {"final": t_ref[last], "cadence": t_ref[k_cad], **{f"exact{k:03d}": t_exact[k] for k in EXACT_SNAPS}}
+        for name, (start, k, dt) in legs.items():
+            run_test(TEST_NAME, 1, restart_flag=2, param_overrides={
+                **ics, "InitCondFile": start, "OutputDir": f"output_offgrid_{name}", "TimeBetSnapshot": dt,
+                "TimeMax": t_start[name] + OFFGRID_LEG_ORBITS * P_ORB})
+    finally:
+        chdir(cwd)
+
+    bad = []
+    for name, (start, k, dt) in legs.items():
+        leg = _snapshot_times(f"{TEST_DIR}/output_offgrid_{name}")
+        first_grid = int(np.floor(t_start[name] / dt * (1 + 1e-12))) + 1  # first output time after the start
+        assert leg and min(leg) == k + 1, f"{name}: restart from snapshot {k} wrote {sorted(leg)[:3]}, not {k + 1}"
+        for n in sorted(leg)[:-1]:  # the last is written at the leg's own TimeMax
+            want = (first_grid + n - (k + 1)) * dt
+            if abs(leg[n] - want) > 1e-6 * P_ORB:
+                bad.append((name, n, leg[n] / P_ORB, want / P_ORB))
+                break
+        print(f"  {name}: start {k:03d} at t/P = {t_start[name] / P_ORB:.6f}; first written {k + 1:03d} at "
+              f"{leg[k + 1] / P_ORB:.6f}, next output time {first_grid * dt / P_ORB:.6f}")
+    assert not bad, (
+        "after a restart, snapshots are not at the output times that follow the start (leg, number, time / P, "
+        f"expected / P): {bad}. A first snapshot at the start time is the starting state written again")
