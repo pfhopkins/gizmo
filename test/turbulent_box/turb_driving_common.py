@@ -120,6 +120,24 @@ def controller_log(stdout_file):
     return np.array(rows, dtype=float).T if rows else np.zeros((3, 0))
 
 
+def driving_table(stdout_file):
+    """Wavevectors of the driving-mode table, from the line init_turb prints for each entry."""
+    pat = re.compile(r"\s*Mode: \d+,.* kx=(\S+), ky=(\S+), kz=(\S+),")
+    rows = [m.groups() for m in map(pat.match, open(stdout_file)) if m] if path.isfile(stdout_file) else []
+    return np.array(rows, dtype=float).reshape(-1, 3)
+
+
+def check_driving_table(stdout_file):
+    """Every entry carries its own cos and sin coefficients, so k and -k are the same real Fourier mode: a table
+    holding both drives that mode with twice the power of the others."""
+    k = driving_table(stdout_file)
+    entries = set(map(tuple, k))
+    pairs = sum(tuple(-k_i) in entries for k_i in k) // 2
+    print(f"driving table: {len(k)} entries, {pairs} pairs of them at k and -k")
+    assert len(k) > 0, f"no driving modes in {stdout_file}"
+    assert pairs == 0, f"the driving table holds {pairs} real modes twice, at k and -k ({len(k)} entries)"
+
+
 # fixed per run, so rerunning some variants does not repaint the others
 RUN_COLORS = {("hydro", False): "#2a78d6", ("mhd", False): "#eb6834", ("hydro", True): "#1baf7a", ("mhd", True): "#eda100"}
 
@@ -178,6 +196,7 @@ def run_and_check(test_name, variant, r_region=None, lazy=False, max_ranks=8):
     log = f"test/{test_name}/test_{test_name}.out"
     if not flags and path.isfile(log):  # the harness keeps a variant's stdout with its output, but not the baseline's
         shutil.copy(log, outdir)
+    check_driving_table(f"{outdir}/test_{test_name}.out")
     t, mach, beta, r_half = history(outdir, r_region)
     plot_runs(test_name, r_region)
 
