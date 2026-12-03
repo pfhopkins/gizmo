@@ -23,5 +23,6 @@ CFLAGS += $(RUMI_LIB_INCL) -DRUMI_LIB_ID_MK='"$(RUMI_LIB_ID)"'
 ifeq ($(RUMI_LIB_MPI),ON)
 CFLAGS += -DRUMI_LIB_HAS_MPI
 endif
-LIBS += $(filter-out %libkokkoscore.a %libkokkoscontainers.a,$(RUMI_LIB_LIBS))
+# Keep Kokkos static archives after librumi.a so single-pass GNU ld resolves Kokkos symbols referenced only by librumi.a
+LIBS += $(RUMI_LIB_LIBS)
 endif

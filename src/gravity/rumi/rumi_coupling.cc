@@ -101,6 +101,9 @@ double rumi_G(void) {return All.G * UL * UV * UV / UM;} /* G in pc^3 Msun^-1 (km
 
 double star_radius_rsun(int i) /* contact radius as KETJU's: Stella tables, else the main-sequence fit */
 {
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+    if(P[i].StarIdx > 0 && SingleStars.event_bits[single_star_slot(P[i].StarIdx)] != 0) {return 0;} /* compact remnant */
+#endif
 #if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
     if(P[i].StarIdx <= 0 || SingleStars.M_drawn[single_star_slot(P[i].StarIdx)] <= 0) {return 0;}
     int s = single_star_slot(P[i].StarIdx);
@@ -112,6 +115,19 @@ double star_radius_rsun(int i) /* contact radius as KETJU's: Stella tables, else
     double M = P[i].Mass * UNIT_MASS_IN_SOLAR;
     return (M < 1) ? pow(M, 0.8) : pow(M, 0.57);
 #endif
+}
+
+int star_hurley_kw(int i) /* Hurley stellar type for RUMI++: 14 BH, 13 NS, 11 WD for dead remnants, else 0/1 MS */
+{
+    double M = P[i].Mass * UNIT_MASS_IN_SOLAR;
+#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+    if(P[i].StarIdx > 0) {
+        uint8_t bits = SingleStars.event_bits[single_star_slot(P[i].StarIdx)];
+        if(bits & SINGLE_STAR_EVENT_SN_DONE) {return (M >= 3.0) ? 14 : 13;}
+        if(bits & SINGLE_STAR_EVENT_AGB_DONE) {return 11;}
+    }
+#endif
+    return (M < 0.7) ? 0 : 1;
 }
 
 void move_to_bin(int i, int new_bin) /* as ketju_coupling.cc move_particle_timebin */
@@ -299,7 +315,7 @@ void rumi_integrate(void)
         }
         RumiStar s; s.ID = star_key(i); s.task = ThisTask; s.index = i; s.ti_step = GET_INTEGERTIME_FROM_TIMEBIN(P[i].TimeBin);
         s.m = P[i].Mass; for(int k = 0; k < 3; k++) {s.pos[k] = P[i].Pos[k]; s.vel[k] = P[i].Vel[k];}
-        s.r_rsun = star_radius_rsun(i); s.kw = (P[i].Mass * UNIT_MASS_IN_SOLAR < 0.7) ? 0 : 1;
+        s.r_rsun = star_radius_rsun(i); s.kw = star_hurley_kw(i);
         mine.push_back(s);
     }
     int nl = (int)mine.size(), ntot = 0;
