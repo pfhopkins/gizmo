@@ -33,8 +33,6 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
 GHOST_WRITEBACK_BUNDLE_BEGIN(transport_substep)
     GHOST_WRITEBACK_PARTICLE_MAX(wakeup)
 GHOST_WRITEBACK_BUNDLE_END(transport_substep)
-#include "../radiation/rt_direct_ray_transport_functions.h"
-#include "../radiation/rt_diffusion_explicit_functions.h"
 
 /* The sub-steps run on the topology the hydro pass already built -- its active-gas list, its
  * gas ghost pool and its shared symmetric list -- whenever nothing between the end of
