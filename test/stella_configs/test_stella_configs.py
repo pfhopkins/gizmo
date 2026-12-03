@@ -327,3 +327,27 @@ def test_sf_criterion_is_64_only(tmp_path, change, message):
     (tmp_path / "probe.cc").write_text('#include "GIZMO_config.h"\n#include "declarations/precompiler_logic.h"\n')
     r = subprocess.run(["c++", "-std=c++20", "-E", f"-I{tmp_path}", f"-I{REPO / 'src'}", str(tmp_path / "probe.cc")], capture_output=True, text=True)
     assert r.returncode != 0 and message in r.stderr, r.stderr[-2000:]
+
+
+@pytest.mark.parametrize("change,message", [
+    (("GALSF_RESOLVEDISM_WINDS_CONTINUOUS", ""), "needs GALSF_RESOLVEDISM_WINDS_CONTINUOUS"),
+    (("GALSF_RESOLVEDISM_WINDS_CONTINUOUS", "TEST_RESOLVEDISM_WINDS_IN_CHUNKS\nGALSF_RESOLVEDISM_WINDS_CONTINUOUS"), "TEST_RESOLVEDISM_WINDS_IN_CHUNKS tests the chunked winds")],
+    ids=["winds_without_continuous", "chunk_escape_with_continuous"])
+def test_wind_guard(tmp_path, change, message):
+    """winds without continuous winds stop the build (Uli 2026-12-03); the chunk-test escape cannot ride along continuous winds"""
+    lines = (CFG / "Config_stella_cloud.sh").read_text().replace(*change).splitlines()
+    hdr = ["#ifndef GIZMO_config_H", "#define GIZMO_config_H"]
+    for l in lines:
+        f = l.split()
+        if f and f[0][0] != "#":
+            k, _, val = f[0].partition("=")
+            hdr.append(f"#define {k} {val}")
+    (tmp_path / "GIZMO_config.h").write_text("\n".join(hdr + ["#endif"]) + "\n")
+    (tmp_path / "probe.cc").write_text('#include "GIZMO_config.h"\n#include "declarations/precompiler_logic.h"\n')
+    r = subprocess.run(["c++", "-std=c++20", "-E", f"-I{tmp_path}", f"-I{REPO / 'src'}", str(tmp_path / "probe.cc")], capture_output=True, text=True)
+    assert r.returncode != 0 and message in r.stderr, r.stderr[-2000:]
+
+
+def test_no_stella_config_sets_the_chunk_escape():
+    for c in sorted(CFG.glob("Config_stella_*.sh")):
+        assert not any(l.split() and l.split()[0] == "TEST_RESOLVEDISM_WINDS_IN_CHUNKS" for l in c.read_text().splitlines()), c.name
