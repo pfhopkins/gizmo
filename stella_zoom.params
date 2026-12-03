@@ -56,7 +56,6 @@ IMFSampleStellarMassCut         0.5
 StellarTablesFile               tables/stellar_tables_unified.hdf5   % run-dir link to the stella-tables install (ln -s ~/.stella-tables/main tables), as stella_cloud.params
 MaxStellarTimestep              10000.0
 InitMetallicity                 1.0e-5          % solar units, floor 1e-5 Zsun (Uli 2026-11-12, 2026-12-02; gku 0.0)
-InitialMetallicity              1.0e-5          % stella_dev only, same as InitMetallicity
 InitStellarAge                  10.0
 BiniX                           0
 BiniY                           0

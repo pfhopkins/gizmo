@@ -103,7 +103,6 @@ G0                              1.7               % Habing; not used by the SGCH
 CosmicRayIonRate                3.0e-17           % solar neighbourhood [s^-1]; GHOSDT: zeta = (G0 u_Hab/u_UV,0) x this, 5.7e-20 before the first star
 DGRnormalized                   1.0               % dust-to-metal efficiency (1.0 = MW); DGR scales with local Z per particle
 DeutAbund                       2.6e-5            % primordial D/H ratio (BBN)
-InitialMetallicity              1.0             % same as InitMetallicity
 MaxPISearchRadius               0.05              % maximum PI search radius [kpc] (50 pc, matching gizmo2017)
 
 %---- KETJU regularized integrator (KETJU_REGULARIZATION — all commented out)

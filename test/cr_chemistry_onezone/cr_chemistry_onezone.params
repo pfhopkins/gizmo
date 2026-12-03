@@ -99,7 +99,6 @@ G0                              1.7               % initial Habing FUV field (Dr
 CosmicRayIonRate                3.0e-17           % CR ionization rate [s^-1], Milky-Way-like cloud value
 DGRnormalized                   1.0               % dust-to-metal efficiency (1.0 = MW); DGR scales with local Z per particle
 DeutAbund                       2.6e-5            % primordial D/H ratio (BBN)
-InitialMetallicity              1.0             % same as InitMetallicity
 MaxPISearchRadius               0.05              % maximum PI search radius [kpc] (50 pc, matching gizmo2017)
 
 %---- KETJU regularized integrator (KETJU_REGULARIZATION — all commented out)

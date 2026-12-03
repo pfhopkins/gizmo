@@ -108,7 +108,6 @@ CosmicRayIonRate                3.0e-17           % CR ionization rate [s^-1], M
 %CosmicRayInitialCloudThreshold_nH 10.0            % cloud/ambient split [cm^-3] (MakeCloud ambient is 1e-3 of the cloud)
 DGRnormalized                   1.0               % dust-to-metal efficiency (1.0 = MW); DGR scales with local Z per particle
 DeutAbund                       2.6e-5            % primordial D/H ratio (BBN)
-InitialMetallicity              1.0             % same as InitMetallicity
 MaxPISearchRadius               0.05              % maximum PI search radius [kpc] (50 pc, matching gizmo2017)
 
 %---- KETJU (KETJU_REGULARIZATION + KETJU_MERGE_STARS, ADAPTIVE_GRAVSOFT_FORALL=1): best set of the N-body matrix (KOf); uncomment all

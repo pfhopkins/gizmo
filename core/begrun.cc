@@ -2508,9 +2508,11 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.DeutAbund;
       id[nt++] = REAL;
 
+#if !defined(GALSF_RESOLVEDISM_METALS_INDIVIDUAL) || defined(SGCHEM_DGR_INDEPENDENT_OF_METALLICITY) /* read only there */
       strcpy(tag[nt], "InitialMetallicity");
       addr[nt] = &All.InitialMetallicity;
       id[nt++] = REAL;
+#endif
 #endif
 
 #ifdef GALSF_RESOLVEDISM_ISOLATED_FB_TEST

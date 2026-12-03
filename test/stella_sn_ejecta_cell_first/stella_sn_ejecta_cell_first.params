@@ -53,7 +53,6 @@ G0                              1.7               % initial Habing FUV field (Dr
 CosmicRayIonRate                3.0e-17           % CR ionization rate [s^-1]
 DGRnormalized                   1.0               % dust-to-metal efficiency (1.0 = MW); DGR scales with local Z per particle
 DeutAbund                       2.6e-5            % primordial D/H ratio (BBN)
-InitialMetallicity              0.1
 ResolvedISM_SFCooldownFreeFallFraction 0.1   % SF cooldown after a spawn, fraction of t_ff (0: off)
 ResolvedISM_RNGRealisation      0               % Stella random-stream realisation (0: default)
 MaxMemSize                      3500
