@@ -396,6 +396,9 @@
 #if defined(GALSF_RESOLVEDISM_TYPE_IA) && !defined(GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER)
 #error "stella_dev has no off path for GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER; set it (same name as gku)"
 #endif
+#if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_RESOLVEDISM_WINDS_CONTINUOUS)
+#error "chunked winds are not the Stella model; set GALSF_RESOLVEDISM_WINDS_CONTINUOUS (continuous + thermal adopted)"
+#endif
 #endif
 
 
