@@ -17,7 +17,7 @@ TEST_NAME = "timeline_restart_tree"
 TEST_DIR = f"test/{TEST_NAME}"
 T2 = 0.002
 DV_MAX = 1e-10
-STOP_STEP = 8
+STOP_STEP = 8  # = TEST_RESTART_AT_STEP in Config.sh
 
 
 def _final(out):
@@ -28,8 +28,7 @@ def _final(out):
 
 def _stop_and_restart(first_params):
     shutil.rmtree("output", ignore_errors=True)
-    subprocess.run(mpi_launch_command(2, 1) + ["./GIZMO", first_params, "0"], stdout=open("first.out", "w"), stderr=subprocess.STDOUT,
-                   env=dict(os.environ, GIZMO_TEST_RESTART_AT_STEP=str(STOP_STEP)))
+    subprocess.run(mpi_launch_command(2, 1) + ["./GIZMO", first_params, "0"], stdout=open("first.out", "w"), stderr=subprocess.STDOUT)
     res = subprocess.run(mpi_launch_command(2, 1) + ["./GIZMO", f"{TEST_NAME}.params", "1"], stdout=open("restart.out", "w"), stderr=subprocess.STDOUT)
     log = open("restart.out").read()
     assert res.returncode == 0, "restart run failed: " + log[-400:]

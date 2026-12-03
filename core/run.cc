@@ -1047,7 +1047,7 @@ void run(void)
         EB_GRAV_REPORT(); /* after Hermite, so Vel is the corrected end-of-step velocity */
         ESTEP_REPORT(); /* energy step trace: window closure; E_tot at full syncs */
 #ifdef TEST_RESTART_AT_STEP
-        if((RestartFlag == 0 || RestartFlag == 2) && getenv("GIZMO_TEST_RESTART_AT_STEP") && All.NumCurrentTiStep == atoll(getenv("GIZMO_TEST_RESTART_AT_STEP"))) {restart(0); endrun(0);} /* restart files part-way through the long steps */
+        if((RestartFlag == 0 || RestartFlag == 2) && All.NumCurrentTiStep == (long long) (TEST_RESTART_AT_STEP)) {restart(0); endrun(0);} /* restart files part-way through the long steps */
 #endif
         /* Check whether we need to interrupt the run */
         int stopflag = 0;
