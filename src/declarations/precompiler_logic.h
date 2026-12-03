@@ -1270,6 +1270,9 @@
 #if defined(RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB) && !defined(RESOLVED_ISM_FB_AFTER_CLOSING_KICK)
 #error "RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB extends the hydro recompute of RESOLVED_ISM_FB_AFTER_CLOSING_KICK: set both"
 #endif
+#if defined(TEST_RESTART_AT_STEP) && !(TEST_RESTART_AT_STEP + 0 > 0)
+#error "TEST_RESTART_AT_STEP takes the step at which to write restart files and stop: set TEST_RESTART_AT_STEP=N with N > 0"
+#endif
 #if defined(TEST_PRINT_METAL_CHANGE_OF_REPEATED_HYDRO_PASS) && !(defined(RESOLVED_ISM_FB_AFTER_CLOSING_KICK) && defined(METALS))
 #error "TEST_PRINT_METAL_CHANGE_OF_REPEATED_HYDRO_PASS reports on the hydro pass RESOLVED_ISM_FB_AFTER_CLOSING_KICK repeats (needs METALS)"
 #endif

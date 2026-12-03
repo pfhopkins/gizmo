@@ -61,8 +61,8 @@ def _check(ref, t):
     assert dE <= TOL
 
 
-def _run(args, out, env=None, params=f"{TEST_NAME}.params"):
-    return subprocess.run(mpi_launch_command(NRANKS, 1) + ["./GIZMO", params] + args, stdout=open(out, "w"), stderr=subprocess.STDOUT, env=env)
+def _run(args, out, params=f"{TEST_NAME}.params"):
+    return subprocess.run(mpi_launch_command(NRANKS, 1) + ["./GIZMO", params] + args, stdout=open(out, "w"), stderr=subprocess.STDOUT)
 
 
 def _build(flags, name):
@@ -86,6 +86,7 @@ def test_pairflux_exact_exchange():
     subprocess.run([sys.executable, f"make_{TEST_NAME}_ics.py"], cwd=TEST_DIR, check=True)
     hook = lambda mode: ("TEST_PAIRFLUX_ADD_MASS_AND_WAKE=40", f"TEST_PAIRFLUX_HOOK_MODE={mode}")
     _build((), "hydro")
+    _build((f"TEST_RESTART_AT_STEP={STOP_STEP}",), "restart")
     _build(hook(1), "mass")
     _build(("HYDRO_TIMESTEP_FROM_PAIR_FORCE",), "pfdt")
     build_gizmo_for_test(TEST_NAME, config_file="Config_noexchange.sh")
@@ -114,8 +115,8 @@ def test_pairflux_exact_exchange():
         arm("identical rerun", rerun_arm)
 
         def restart_arm():
-            shutil.rmtree("output", ignore_errors=True)
-            res = _run(["0"], "first.out", env=dict(os.environ, GIZMO_TEST_RESTART_AT_STEP=str(STOP_STEP)))
+            shutil.copy("GIZMO_restart", "GIZMO"); shutil.rmtree("output", ignore_errors=True)
+            res = _run(["0"], "first.out")
             assert res.returncode == 0, open("first.out").read()[-400:]
             first = _totals("output/conserved_totals.txt"); shutil.copy("output/conserved_totals.txt", "first_totals.txt")
             assert int(first["steps"][-1]) in (STOP_STEP - 1, STOP_STEP), f"the stopping run ended at step {first['steps'][-1]}, not at {STOP_STEP}"

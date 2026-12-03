@@ -128,7 +128,7 @@ static inline std::string stella_tables_hash(const char *path)
     return sh.hex();
 }
 
-/* 0 if every file matches its expected hash; prints each mismatch. STELLA_TABLES_ALLOW_MISMATCH=1 turns mismatches into warnings. */
+/* 0 if every file matches its expected hash; prints each mismatch. */
 static inline int stella_tables_verify(const std::vector<std::string> &paths)
 {
     int bad = 0;
@@ -143,8 +143,6 @@ static inline int stella_tables_verify(const std::vector<std::string> &paths)
                p.c_str(), got.empty() ? "cannot be read" : ("has hash " + got).c_str(), want, STELLA_TABLES_REF);
         bad++;
     }
-    const char *allow = getenv("STELLA_TABLES_ALLOW_MISMATCH");
-    if(bad && allow && atoi(allow) == 1) {printf("STELLA TABLES: STELLA_TABLES_ALLOW_MISMATCH=1, continuing with %d mismatched table(s)\n", bad); bad = 0;}
     fflush(stdout);
     return bad;
 }

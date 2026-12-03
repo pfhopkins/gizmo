@@ -3111,6 +3111,8 @@ These are miscellaneous flags for de-bugging and special purpose behaviors. If y
 #FORCE_EQUAL_TIMESTEPS          # force the code to use a single universal timestep (can change in time, but all particles advance together). chosen as minimum of any particle that step.
 #STOP_WHEN_BELOW_MINTIMESTEP    # forces code to quit when stepsize wants to go below MinSizeTimestep specified in the parameterfile
 #CONTINUE_BELOW_MINTIMESTEP        # opts out of the above, clamping the stepsize to MinSizeTimestep and carrying on. only for a problem where reaching the floor is expected and survivable
+#TEST_RESTART_AT_STEP=100          # test only: a run started from the ICs or a snapshot (RestartFlag 0 or 2) writes restart files at the end of step N (the value, N > 0) and stops, for restart tests
+#TEST_LEDGER_WAKEUP_OFF            # test only: drops every timestep wake-up request (with TEST_GAS_ENERGY_LEDGER_OUTPUT, test/sn_driven_box)
 # --------------------
 # ----- Hydrodynamics
 #FREEZE_HYDRO                   # zeros all fluxes from RP and doesn't let particles move (for testing additional physics layers)
@@ -3227,6 +3229,10 @@ These are miscellaneous flags for de-bugging and special purpose behaviors. If y
 **STOP\_WHEN\_BELOW\_MINTIMESTEP**: Forces code to quit when stepsize wants to go below MinSizeTimestep specified in the parameterfile.
 
 **CONTINUE\_BELOW\_MINTIMESTEP**: Opts out of the above. `STOP_WHEN_BELOW_MINTIMESTEP` is on by default, because a run whose timestep has collapsed to the floor has almost always gone unstable, and allowing it to continue will burn an entire allocation making no progress. Setting this instead clamps the stepsize at `MinSizeTimestep` and carries on. Use it only for a problem where reaching the floor is both expected and survivable -- if you are not certain that it is, you want the default.
+
+**TEST\_RESTART\_AT\_STEP**: Test only. Set to a step number N > 0 (`TEST_RESTART_AT_STEP=N`; the build stops with an error without a positive value). A run started from the initial conditions or a snapshot (`RestartFlag` 0 or 2) writes restart files at the end of system step N and stops; a run resumed from restart files (`RestartFlag` 1) runs on. Used by the restart tests (`test/timeline_restart`, `test/timeline_restart_tree`, `test/pairflux_exact_exchange`, `test/stars_integrated_by_rumi`).
+
+**TEST\_LEDGER\_WAKEUP\_OFF**: Test only. Drops every timestep wake-up request, so no cell is woken (by the neighbour limiter, feedback, a merge or a split). Wrong physics on purpose: `test/sn_driven_box` builds it with `TEST_GAS_ENERGY_LEDGER_OUTPUT` to show that the gas energy ledger sees the energy the hydro creates around a supernova without the wake-ups.
 
 <a name="config-debug-hydro"></a>
 ### _Hydrodynamics_ 

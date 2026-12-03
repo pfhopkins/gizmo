@@ -92,9 +92,10 @@ STOP_STEP = 40
 def test_restart():
     """stopped at a step and restarted from the restart files (RUMI++'s state among them), the run ends where the
     uninterrupted run ends"""
-    flags = ("TEST_RESTART_AT_STEP",)
     subprocess.run([sys.executable, os.path.abspath(f"{REF_DIR}/fewbody_reference.py")], cwd=TEST_DIR, check=True)
-    build_gizmo_for_test(TEST_NAME, 1, flags)
+    for case, flags in (("restarted", (f"TEST_RESTART_AT_STEP={STOP_STEP}",)), ("plain", ())):  # the build removes test/*/GIZMO
+        build_gizmo_for_test(TEST_NAME, 1, flags)
+        shutil.move(f"{TEST_DIR}/GIZMO", f"{TEST_DIR}/GIZMO_{case}")
     cwd = os.getcwd(); os.chdir(TEST_DIR)
     try:
         prm = "restart_test.params"
@@ -103,11 +104,11 @@ def test_restart():
                 k = line.split()[0] if line.split() else ""
                 g.write({"InitCondFile": "InitCondFile triple_ics\n", "TimeMax": f"TimeMax {T_TRIPLE}\n", "TimeBetSnapshot": f"TimeBetSnapshot {T_TRIPLE}\n"}.get(k, line))
         out = {}
-        for case, env in (("plain", {}), ("restarted", {"GIZMO_TEST_RESTART_AT_STEP": str(STOP_STEP)})):
+        for case in ("plain", "restarted"):
             shutil.rmtree("output", ignore_errors=True)
-            subprocess.run(mpi_launch_command(1, 1) + ["./GIZMO", prm, "0"], stdout=open(f"{case}.out", "w"), stderr=subprocess.STDOUT, env=dict(os.environ, **env), check=False)
-            if env:
-                res = subprocess.run(mpi_launch_command(1, 1) + ["./GIZMO", prm, "1"], stdout=open("restart.out", "w"), stderr=subprocess.STDOUT)
+            subprocess.run(mpi_launch_command(1, 1) + [f"./GIZMO_{case}", prm, "0"], stdout=open(f"{case}.out", "w"), stderr=subprocess.STDOUT, check=False)
+            if case == "restarted":
+                res = subprocess.run(mpi_launch_command(1, 1) + [f"./GIZMO_{case}", prm, "1"], stdout=open("restart.out", "w"), stderr=subprocess.STDOUT)
                 assert res.returncode == 0 and "RUMI++: restarted from" in open("restart.out").read()
             x, v, _, t = ref.read(sorted(glob.glob("output/snapshot_*.hdf5"))[-1]); out[case] = (x, v, t)
     finally:

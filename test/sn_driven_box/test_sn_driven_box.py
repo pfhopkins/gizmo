@@ -30,10 +30,10 @@ def params(d, tables, cooling, L_pc, t_max, t_out, driving=5.0):
     (d / f"{TEST_NAME}.params").write_text("\n".join(out) + "\n")
 
 
-def run(d, env=None):
+def run(d, binary="GIZMO"):
     with open(d / "gizmo.out", "w") as f:
-        rc = subprocess.run(mpi_launch_command(RANKS) + [str(TEST_DIR / "GIZMO"), f"{TEST_NAME}.params", "2", "0"], cwd=d, stdout=f,
-                            stderr=subprocess.STDOUT, env={**os.environ, "OMP_NUM_THREADS": "1", **(env or {})}, check=False).returncode
+        rc = subprocess.run(mpi_launch_command(RANKS) + [str(TEST_DIR / binary), f"{TEST_NAME}.params", "2", "0"], cwd=d, stdout=f,
+                            stderr=subprocess.STDOUT, env={**os.environ, "OMP_NUM_THREADS": "1"}, check=False).returncode
     assert rc == 0, f"GIZMO exited with {rc}, see {d}/gizmo.out"
     assert "Stella: radiation pressure of single stars ON" in (d / "gizmo.out").read_text()  # STELLA_DEFAULTS + GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS says so at start
 
@@ -58,7 +58,7 @@ def driven(built):
     return sorted((d / "output").glob("snapshot_*.hdf5"))[-1], tables, cooling
 
 
-def sn_stage(driven, tag, env=None):
+def sn_stage(driven, tag, binary="GIZMO"):
     snap, tables, cooling = driven
     d = TEST_DIR / f"run_{tag}"
     shutil.rmtree(d, ignore_errors=True)
@@ -68,7 +68,7 @@ def sn_stage(driven, tag, env=None):
     add_stars(d / "output" / "snapshot_000.hdf5", M, age, pos, tables)
     t_end = SUITE["t_drive"] + SUITE["window_yr"] / 9.78e8 + SUITE["t_after"]
     params(d, tables, cooling, SUITE["L_pc"], t_end, t_end)
-    run(d, env)
+    run(d, binary)
     (d / "events.json").write_text(json.dumps(dict(M=M.tolist(), age=age.tolist())))
     return read(d / "output")
 
@@ -118,7 +118,10 @@ def test_ledger_residual_bounded(wake_on):
 
 
 def test_wakeup_off_shows_the_hydro_gain(driven, wake_on):
-    off = sn_stage(driven, "wake_off", {"LEDGER_WAKEUP_OFF": "1"})
+    shutil.move(TEST_DIR / "GIZMO", TEST_DIR / "GIZMO_wake_on")  # the build removes test/*/GIZMO
+    build_gizmo_for_test(TEST_NAME, extra_config_flags=("TEST_LEDGER_WAKEUP_OFF",))
+    shutil.move(TEST_DIR / "GIZMO", TEST_DIR / "GIZMO_wake_off"); shutil.move(TEST_DIR / "GIZMO_wake_on", TEST_DIR / "GIZMO")
+    off = sn_stage(driven, "wake_off", "GIZMO_wake_off")
     assert G_cum(off[0], SUITE["n_sn"]) > G_cum(wake_on[0], SUITE["n_sn"]) + 0.1
 
 

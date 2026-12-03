@@ -14,7 +14,7 @@ real SN path fires; winds and radiation of those stars are on and booked as thei
 - `ledger_mass.txt`: at full syncs gas and star masses, gas element masses, element masses offered so far.
 - `ledger_events_<task>.txt`: cells with a single kick above 0.01e51 erg.
 
-The environment variable `LEDGER_WAKEUP_OFF` drops all wake-up requests in such a build, to show the test can see the
+`TEST_LEDGER_WAKEUP_OFF` (test only) drops all wake-up requests; a second build with it shows the test can see the
 hydro energy gain after an SN.
 
 Energy: `test_energy_conserved_over_the_events` holds the gas gain over the 12 events to the explosion energy within 2 %

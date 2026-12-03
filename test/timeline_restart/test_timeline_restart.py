@@ -16,7 +16,6 @@ TEST_NAME = "timeline_restart"
 TEST_DIR = f"test/{TEST_NAME}"
 T2 = 0.0004
 DV_MAX = 1e-12
-STOP_STEP = 507
 
 
 def _final(out):
@@ -26,10 +25,9 @@ def _final(out):
 
 
 def _stop_and_restart(first_params):
-    """Stop at step STOP_STEP with first_params, restart with the full TimeMax; returns the restart log."""
+    """Stop at step TEST_RESTART_AT_STEP (Config.sh) with first_params, restart with the full TimeMax; returns the restart log."""
     shutil.rmtree("output", ignore_errors=True)
-    subprocess.run(mpi_launch_command(1, 1) + ["./GIZMO", first_params, "0"], stdout=open("first.out", "w"), stderr=subprocess.STDOUT,
-                   env=dict(os.environ, GIZMO_TEST_RESTART_AT_STEP=str(STOP_STEP)))
+    subprocess.run(mpi_launch_command(1, 1) + ["./GIZMO", first_params, "0"], stdout=open("first.out", "w"), stderr=subprocess.STDOUT)
     res = subprocess.run(mpi_launch_command(1, 1) + ["./GIZMO", f"{TEST_NAME}.params", "1"], stdout=open("restart.out", "w"), stderr=subprocess.STDOUT)
     assert res.returncode == 0, "restart run failed"
     return open("restart.out").read()

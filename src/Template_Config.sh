@@ -750,6 +750,7 @@
 #FORCE_EQUAL_TIMESTEPS             # force the code to use a single universal timestep (can change in time, but all particles advance together). chosen as minimum of any particle that step.
 #STOP_WHEN_BELOW_MINTIMESTEP       # forces code to quit when stepsize wants to go below MinSizeTimestep specified in the parameterfile. this is ON BY DEFAULT: a run that hits the floor has almost always gone unstable, and continuing burns the whole allocation making no progress
 #CONTINUE_BELOW_MINTIMESTEP        # opts out of the above, clamping the stepsize to MinSizeTimestep and carrying on. only for a problem where reaching the floor is expected and survivable
+#TEST_RESTART_AT_STEP=100          # test only: a run started from the ICs or a snapshot (RestartFlag 0 or 2) writes restart files at the end of step N (the value, N > 0) and stops, for restart tests
 # --------------------
 # ----- Hydrodynamics (and MHD)
 #FREEZE_HYDRO                      # zeros all fluxes from RP and doesn't let particles move (for testing additional physics layers)
@@ -918,3 +919,4 @@
 #GALSF_FB_MECHANICAL_SNE_SPAWN              # (experimental) supernovae from ordinary star particles (type 4) deliver half their ejecta mass as spawned gas cells of 0.5 Msun, the rest coupled as mechanical feedback. Cosmic rays from SNe (if evolved) are carried by both in the same proportion. Requires GALSF_FB_MECHANICAL, GALSF_FB_FIRE_STELLAREVOLUTION (which sets the SNe properties), and SINK_WIND_SPAWN (whose value sets how many cells are spawned at once).
 ####################################################################################################-
 #TEST_GAS_ENERGY_LEDGER_OUTPUT                     # diagnostic gas energy ledger
+#TEST_LEDGER_WAKEUP_OFF                            # test only: drops every timestep wake-up request, so the gas energy ledger shows the hydro energy error without wake-ups (test/sn_driven_box)

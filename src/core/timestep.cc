@@ -1750,9 +1750,9 @@ static std::vector<int> WokenParticles;
 void process_wake_ups(void)
 {
     WokenParticles.clear();
-#ifdef TEST_GAS_ENERGY_LEDGER_OUTPUT
-    {static int ledger_wake_off = -1; if(ledger_wake_off < 0) {ledger_wake_off = (getenv("LEDGER_WAKEUP_OFF") != NULL);} /* drop every wake-up request: sensitivity runs only */
-    if(ledger_wake_off) {for(int ii = 0; ii < NumPart; ii++) {P[ii].wakeup = 0;} NeedToWakeupParticles_local = 0; NeedToWakeupParticles = 0; return;}}
+#ifdef TEST_LEDGER_WAKEUP_OFF /* drop every wake-up request: sensitivity runs of the gas energy ledger only */
+    for(int ii = 0; ii < NumPart; ii++) {P[ii].wakeup = 0;}
+    NeedToWakeupParticles_local = 0; NeedToWakeupParticles = 0; return;
 #endif
 #ifdef FORCE_EQUAL_TIMESTEPS
     return; /* no wakeups if all particles are on the same timestep */
