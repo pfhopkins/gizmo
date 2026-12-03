@@ -310,7 +310,7 @@ void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct pa
     if(P_effective_visc > P_magnetic) {cell[i].Eta_ShearViscosity = P_magnetic / fabs(double_dot_dv);}
 #endif
 #ifdef DIFFUSION_OPTIMIZERS
-    double eta_sat = rho * vf_lim / (ion_free_path * (1 + 4.2 * ion_free_path / vel_scale_length));
+    double eta_sat = rho * vf_lim * ion_free_path / (1 + 4.2 * ion_free_path / vel_scale_length); /* a dynamic viscosity (density x speed x length): rho v lambda when collisional, rho v L / 4.2 when saturated */
     if(eta_sat <= 0) {cell[i].Eta_ShearViscosity=0;}
     if(cell[i].Eta_ShearViscosity>0) {cell[i].Eta_ShearViscosity = 1. / (1./cell[i].Eta_ShearViscosity + 1./eta_sat);} // again, all physical units //
 #endif
