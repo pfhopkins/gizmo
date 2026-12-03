@@ -135,7 +135,7 @@ SNinfo.txt gains columns 21-26 and AGBinfo.txt gains columns 19-24. They hold th
 (n_H, T, kernel radius, NumNgb), the birth density, and the birth density at the current scale factor.
 Details: docs/stella_death_log.md.
 
-## STARS_APPROACH_TIMESTEP: approach-time step for stars
+## STARS_APPROACH_TIMESTEP: approach-time step for stars (not part of Stella)
 
 Type-4 stars also take STARFORGE's two-body step: dt <= sqrt(2 eta) 0.3 / (1/t_approach + 1/t_freefall), with
 t_approach = r/|dv| and t_freefall = sqrt(r^3 / G (m1 + m2)) to the nearest star (softened r). The gravity walk fills both
@@ -143,10 +143,10 @@ times (Min_Sink_Approach_Time, Min_Sink_Freefall_time; stars are the "special" t
 is no extra walk. Comoving runs convert them to physical time. With KETJU, a chain member ignores its own chain partners
 within the region radius (MSTAR integrates them); it is still limited by approaching stars outside the chain.
 Without it, star encounters are resolved only by MaxStellarTimestep. Not combinable with sinks, STARS_HERMITE_DIRECT_GRAVITY
-or STARS_INTEGRATED_BY_RUMI. On by default in every Stella build with single stars (GALSF_RESOLVEDISM_SAMPLE_IMF), set in
-declarations/precompiler_logic.h; skipped where one of those is set; opt out with STARS_APPROACH_TIMESTEP_OFF.
+or STARS_INTEGRATED_BY_RUMI. Not part of Stella (Uli 2026-12-02, D71): no Stella config sets it and Stella builds no longer
+turn it on by default; the flag stays available for explicit non-Stella use.
 
-Checks (reports/sn_boundary_and_approach_dt.md): 1 + 10 Msun flyby, eps = b = 0.033 pc, v = 3 km/s, cloud build. With a
+Checks (reports/sn_boundary_and_approach_dt.md; Stella builds before D71, when the switch was on by default): 1 + 10 Msun flyby, eps = b = 0.033 pc, v = 3 km/s, cloud build. With a
 50 kyr step cap the deflection is 0.31 deg off and dE/E = -4e-3; with no cap 63 deg off. With the switch, 0.002 deg and
 |dE/E| <= 5e-5 at any cap. Cost in the 1e4 Msun cloud: 9% more steps, 19% more time per step.
 
@@ -225,8 +225,11 @@ Tests: test/stella_audit_round1.
   element pattern (InitMetallicity only where the IC has none). A snapshot start (RestartFlag 2, 3) without ElementAbundance
   stops (endrun 8477), with or without the flag.
 - SINK_PARTICLES_MAINTAIN_TREE_IN_REARRANGE (STL-467): sink builds outside SINGLE_STAR_SINK_DYNAMICS (BH promotion, FIRE BHs)
-  get MAINTAIN_TREE_IN_REARRANGE, as STARFORGE sink runs always do; off: upstream behaviour.
-The three flags are on in the Stella configs (Uli 2026-11-29).
+  get MAINTAIN_TREE_IN_REARRANGE, as STARFORGE sink runs always do; off: upstream behaviour. Not in the Stella configs (no
+  sink macro in Stella, Uli 2026-12-02); add it to a BH-promotion build.
+The first two flags are on in the Stella configs (Uli 2026-11-29).
+- GALSF_RESOLVEDISM_SF_CRITERION (no switch, STL-599): Stella's name for the GALSF_SFR_CRITERION bitmask (the upstream alias
+  SINGLE_STAR_SINK_FORMATION stays defined, = 64, read by nothing else in Stella); only bit 64 (Jeans mass, galaxy_sf/sfr_eff.cc) is allowed, others stop the build.
 - TEST_RAISE_METAL_SLOT0_AFTER_READ=<dZ> (test only): raises every gas cell's Metallicity[0] by dZ after the start-up read, so a
   deposit's H closure moves that mass (STL-393 test).
 Tests: test/stella_small_fixes.

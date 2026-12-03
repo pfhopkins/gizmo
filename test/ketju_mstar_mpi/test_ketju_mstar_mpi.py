@@ -72,6 +72,8 @@ def test_ketju_mstar_mpi():
     assert any(c > 1 for n, c, s in off), "no region got several compute tasks: nothing to share"
     assert all(s == 1 for n, c, s in off), "KETJU_MSTAR_SINGLE_TASK shared an integration"
     build_and_run_test(TEST_NAME, NUM_MPI_RANKS, 1, MPI)
+    head = open(f"{variant_output_dir(TEST_NAME, MPI)}/test_{TEST_NAME}.out", errors="replace").read().split("Sync-Point 0,")[0]
+    assert "KETJU: MSTAR commit " in head and "(MSTAR MPI sharing)" in head, "MSTAR commit and sharing lines not printed at start-up"
     on = _calls("on")
     shared = [(n, c, s) for n, c, s in on if s > 1]
     assert shared and all(s == c for n, c, s in shared), f"{len(shared)} shared calls of {len(on)}"

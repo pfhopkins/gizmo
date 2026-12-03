@@ -70,6 +70,14 @@ typedef struct
 #endif
 #endif
     
+#ifdef SUBFIND
+  int Nsubs;
+  int FirstSub;
+  Vec3<MyDouble> Pos;
+  int ContaminationLen;
+  MyOutputFloat ContaminationMass;
+  struct Subfind_DensityOtherPropsEval_data_out SubHaloProps_vsDelta[SUBFIND_ADDIO_NUMOVERDEN];
+#endif
 
 } group_properties;
 extern group_properties *Group;

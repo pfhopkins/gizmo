@@ -11,6 +11,7 @@
 void kj_mstar_create_system(struct ketju_system *R, int num_pn_particles, int num_other_particles, MPI_Comm comm);
 void kj_mstar_run_integrator(struct ketju_system *R, double time_interval);
 void kj_mstar_free_system(struct ketju_system *R);
+void kj_mstar_startup(void); /* start-up, every task: MSTAR commit in the log, stop 7813 for an install without MPI sharing */
 
 #endif
 #endif
