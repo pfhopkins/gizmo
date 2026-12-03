@@ -233,25 +233,15 @@ def get_snapshots(test_name, extra_config_flags=()):
 def test_wind_singlestar(request, num_mpi_ranks, num_omp_threads, Mdot_vw, res, wind_mode,
                          cooling_flags):
     if wind_mode == 2 and cooling_flags:
-        # KNOWN DEFECT, local mechanical injection with cooling: the shell comes out ~28% inside
-        # Weaver. Mode 2 over-delivers energy per unit injected mass by ~25%, so the bubble is
-        # over-pressured early, radiates the excess, and ends up too small. Two separable causes,
-        # both in the FIRE coupling in galaxy_sf/mechanical_fb.cc:
-        #   - the injection weight is a vector magnitude (wk = pnorm), and the sum of per-neighbour
-        #     magnitudes exceeds one by ~2%, which is exactly the excess mass delivered;
-        #   - e_shock includes the relative star-gas motion, v_ej^2 + 2 v_ej (phat.dv) + dv^2. The
-        #     cross term does not average away, since phat is radial and the gas outflows radially,
-        #     and it grows as the gas accelerates -- consistent with the excess drifting 1.22 -> 1.30
-        #     over a run, and with 2*dv/v_ej for the measured dv ~ 300 km/s.
-        # Arguably a test-premise mismatch rather than a code bug: for a SN ploughing into moving gas
-        # the shock energy in the gas frame genuinely includes relative motion, whereas L_w*t here is
-        # the wind's own mechanical luminosity and excludes it. Resolving that decides whether the
-        # fix belongs in the coupling or in the comparison. The adiabatic mode-2 case shows the same
-        # excess as a ~30% energy surplus, tolerated by the wind_mode-dependent bound below.
+        # KNOWN DEFECT, local mechanical injection with cooling (with or without RAD): the shell peak ends
+        # at 0.64 of Weaver's radius (5.1 against 7.9 pc at t = 0.1). The injection itself is not short:
+        # the same mode without cooling holds dE/(L_w t) at 1.01-1.04. So the deficit is energy the gas
+        # radiates, not energy the injection fails to deliver.
         # Not strict: mode 2 injects stochastically, so the size of the miss varies between runs and
         # a strict marker would make the suite flaky rather than informative.
         request.node.add_marker(pytest.mark.xfail(
-            reason="mode-2 local injection over-delivers energy per unit mass by ~25%", strict=False,
+            reason="mode-2 local injection with cooling: shell at 0.64 of Weaver's radius, although the "
+                   "adiabatic energy budget closes to 4%", strict=False,
             raises=AssertionError))  # a run that crashes or stops early is not the known miss
     Mdot, v_w = Mdot_vw
     L_w = wind_luminosity_code(Mdot, v_w)
@@ -373,17 +363,13 @@ def test_wind_singlestar(request, num_mpi_ranks, num_omp_threads, Mdot_vw, res, 
         # ratio ill-conditioned early, hence the mask. ENERGY_BUDGET_DIAGNOSTIC's 'Energy (synced)' line
         # is the authoritative test; use that, not this, to chase a real conservation question.
         #
-        # KNOWN OPEN DEFECT, wind_mode=2 (local mechanical injection): delivers ~30% MORE energy than
-        # L_w*t. Held at a loose tolerance so the spawning path can still be tested at 10% -- this is an
-        # unexplained bug, not an accepted error budget. It is unrelated to the merge and wakeup fixes:
-        # local injection heats existing gas rather than spawning fast cells, so there is no spawned-cell
-        # merging for either to act on, and the discrepancy is a steady excess rather than a loss. Either
-        # local injection over-delivers, or WIND_LUMINOSITY means something different for mode 2 than the
-        # L_w*t compared against here; check the code's own tracked injected energy against L_w*t first.
-        tol = 0.10 if wind_mode == 1 else 0.35
+        # wind_mode=2 (local mechanical injection) holds dE/(L_w t) at 1.01-1.04 once established; its bound
+        # is twice that worst deviation.
+        tol = 0.10 if wind_mode == 1 else 0.08
         established = snap_times > 0.25 * snap_times.max()  # past the startup transient
         if established.any():
             ratio = (E_kin_x[established] + E_therm_x[established]) / E_inj[established]
+            print(f"wind_mode={wind_mode}: dE/E_injected {ratio.min():.3f}-{ratio.max():.3f}, worst deviation {np.abs(ratio - 1.0).max():.3f}")
             assert np.all(np.abs(ratio - 1.0) < tol), (
                 f"Adiabatic energy conservation outside {tol:.0%} for wind_mode={wind_mode}: "
                 f"ratio dE/E_injected = {ratio[-1]:.3f} "
@@ -432,6 +418,7 @@ def test_wind_singlestar(request, num_mpi_ranks, num_omp_threads, Mdot_vw, res, 
         # 10%, matching the adiabatic bound: the radiative shell tracks Weaver's 0.76 to ~1.6%
         # without spawned-cell merging, and to ~5.7% with it.
         rel_err = abs(r_peak - R_weaver) / R_weaver
+        print(f"wind_mode={wind_mode}: shell peak {r_peak:.3f} pc, Weaver {R_weaver:.3f} pc, ratio {r_peak / R_weaver:.3f}")
         assert rel_err < 0.10, (
             f"Shell-radius mismatch: peak at {r_peak:.3f} pc vs Weaver {R_weaver:.3f} pc "
             f"(relative error {rel_err:.4f})"
