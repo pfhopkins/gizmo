@@ -333,7 +333,8 @@ int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_
   fclose(fd);
   if(mem_available < 0 || commit_limit < 0 || committed < 0) {return 0;}
   /* Host memory only: the memory-only (GPU HBM) NUMA nodes' free memory is inside MemAvailable but no host allocation can
-     use it; it holds no reclaimable page cache, so its free memory is all of its part of MemAvailable. */
+     use it. Their page cache is negligible (Horizon, mid-run: FilePages 0.0-0.1 GB per 184 GB HBM node), so their free
+     memory is all but that much of their part of MemAvailable; the remainder is left in, which errs generous by at most it. */
   long long gpu_total_kb = 0, gpu_free_kb = 0;
   report_memory_only_numa_kb(&gpu_total_kb, &gpu_free_kb);
   mem_available = (gpu_free_kb < mem_available) ? mem_available - gpu_free_kb : 0;
