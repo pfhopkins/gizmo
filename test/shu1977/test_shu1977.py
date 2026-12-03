@@ -110,7 +110,6 @@ def _make_sinkveto_ics(src, dst, sink_pos, sink_mass):
         hdr = fo.create_group("Header")
         for k, v in fi["Header"].attrs.items():
             hdr.attrs[k] = v
-        n_gas = fi["Header"].attrs["NumPart_ThisFile"][0]
         npf = np.array(fi["Header"].attrs["NumPart_ThisFile"]); npf[5] = 1; hdr.attrs["NumPart_ThisFile"] = npf
         npt = np.array(fi["Header"].attrs["NumPart_Total"]); npt[5] = 1; hdr.attrs["NumPart_Total"] = npt
         g = fo.create_group("PartType5")
