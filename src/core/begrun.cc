@@ -3918,12 +3918,15 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
       StTPrev /= 2;
       StTUpdatedAt /= 2;
 #endif
+      if(All.HighestActiveTimeBin > 0) {All.HighestActiveTimeBin--;} /* every occupied bin moves down by one below */
+      if(All.HighestOccupiedTimeBin > 0) {All.HighestOccupiedTimeBin--;}
 
     for(i = 0; i < NumPart; i++)
 	{
         P[i].Ti_begstep /= 2;
         P[i].Ti_current /= 2;
         P[i].dt_step /= 2;
+        if(P[i].wakeup > 0 && wakeup_timebin_from_flag(P[i].wakeup) > 0) {P[i].wakeup = wakeup_flag_from_timebin(wakeup_timebin_from_flag(P[i].wakeup) - 1);} /* a pending request names its waker's bin, which moves down with the others */
         if(P[i].TimeBin > 0)
 	    {
 	      P[i].TimeBin--;
@@ -3931,5 +3934,10 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
 	    }
 	}
   }
+  /* The flags restored from the restart files mark the bins synchronised now in the OLD bin numbering, and the resume
+     builds its first active list from them before any sync point recomputes them: with the particles' bins lowered,
+     particles in the middle of a step would be treated as active. Recompute them in the new numbering, by the same rule
+     find_next_sync_point_and_drift uses. */
+  for(i = 1, TimeBinActive[0] = 1; i < TIMEBINS; i++) {TimeBinActive[i] = ((All.Ti_Current % GET_INTEGERTIME_FROM_TIMEBIN(i)) == 0) ? 1 : 0;}
   All.TimeMax = TimeMax_new;
 }
