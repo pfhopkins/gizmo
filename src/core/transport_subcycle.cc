@@ -17,8 +17,9 @@
 #include "../mesh/neighbor_list.h"
 #include "../hydro/hydro_structs.h"
 #include "../hydro/compute_finitevol_faces_functions.h"
+#include "../hydro/hydro_pair_types.h"
 extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
-                               int, int *, int, int64_t *, int *, int64_t, void *);
+                               int, int *, int, int64_t *, int *, int64_t, void *, int, double *);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -178,6 +179,40 @@ void transport_flux_initial_operations(void)
 }
 
 
+/* One pair signal speed per entry of the shared CSR, written by the first sub-step and
+   read by the later ones (hydro_accumulate_neighbor). Device memory, held only while the
+   sub-steps of one step run. If any rank cannot hold it, every sub-step solves the
+   Riemann problems again: the same result, at the cost of the solves. */
+static double *g_substep_vsig = NULL;
+
+static void transport_substep_vsig_release(void)
+{
+    if(g_substep_vsig) {gizmo_gpu_free_device(g_substep_vsig); g_substep_vsig = NULL;}
+}
+
+/* Collective (every rank runs the same sub-steps). Taken only if it and what each sub-step
+   stages for its pair kernel (neighbour list, offsets, active list, outputs) fit in half of
+   this rank's free device memory, so it cannot crowd out the kernel it serves. */
+static void transport_substep_vsig_acquire(void)
+{
+    const size_t pairs = (size_t)(gizmo_sym_neighbor_list.total_pairs > 0 ? gizmo_sym_neighbor_list.total_pairs : 1);
+    const size_t n_act = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1);
+    const size_t nbytes = pairs * sizeof(double);
+    const size_t substep_staging = pairs * sizeof(int) + (n_act + 1) * sizeof(int64_t) + n_act * (sizeof(int) + sizeof(struct hydro_data_out));
+    if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {g_substep_vsig = (double *) gizmo_gpu_alloc_device(nbytes, "transport_substep_vsig");}
+    int got = g_substep_vsig ? 1 : 0, all_got = 0;
+    MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!all_got) {
+        transport_substep_vsig_release();
+        static int reported = 0;
+        if(!reported && !got) {
+            reported = 1;
+            printf("Transport sub-steps (task %d): no device room for the stored pair signal speeds (%.1f MB); "
+                   "every sub-step solves its Riemann problems (reported once)\n", ThisTask, (double) nbytes / (1024. * 1024.));
+        }
+    }
+}
+
 /* ===== PUBLIC ENTRY POINT ===== */
 void transport_subcycle_exchange_fluxes(int transport_sub)
 {
@@ -186,10 +221,25 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        topology is unchanged (nothing drifts inside the loop), so bring the ghost
        copies current in place. If the pool cannot be refreshed, rebuild it and
        the shared CSR collectively rather than flux against stale values. */
+    /* Every sub-step is a first one unless the later ones can reuse its Riemann solve; with
+       MFM+GALSF that needs the stored pair signal speeds of the current list. */
+    int substep_mode = HYDRO_PAIR_SUBSTEP_FIRST, later_ok = 0;
+#ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
+    later_ok = 1;
+#ifdef GALSF
+    if(transport_sub == 0 && All.Transport_Subcycle_N > 1) {transport_substep_vsig_acquire();}
+#endif
+#endif
     if(transport_sub > 0 && NTask > 1 && ghost_refresh_values() != GHOST_REFRESH_OK) {
         const double gsl_safety = gizmo_ghost_safety_factor();
         gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
+        transport_substep_vsig_release();   /* the rebuilt list indexes different pairs */
+        later_ok = 0;
     }
+#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && defined(GALSF)
+    if(!g_substep_vsig) {later_ok = 0;}
+#endif
+    if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
     transport_flux_initial_operations();
 
     /* GPU/neighbor-list path: reuse the hydro GPU kernel with the symmetric CSR list.
@@ -205,7 +255,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                            gizmo_sym_neighbor_list.offsets,
                            gizmo_sym_neighbor_list.neighbors,
                            gizmo_sym_neighbor_list.total_pairs,
-                           (void *)hydro_out);
+                           (void *)hydro_out, substep_mode, g_substep_vsig);
 
         /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
         for(int aa = 0; aa < gizmo_sym_num_active; aa++) {
@@ -254,6 +304,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
 #endif
 
+    if(transport_sub == All.Transport_Subcycle_N - 1) {transport_substep_vsig_release();}
     cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 }
 

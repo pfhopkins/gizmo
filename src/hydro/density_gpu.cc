@@ -84,8 +84,12 @@
  * hydro/gradients_loop.{h,cc}. */
 
 /* ================================================================
-   GPU hydro force kernel
+   Transport sub-step pair kernel (core/transport_subcycle.cc)
    ----------------------------------------------------------------
+   substep_mode is HYDRO_PAIR_SUBSTEP_FIRST or HYDRO_PAIR_SUBSTEP_LATER
+   (hydro_accumulate_neighbor). substep_vsig, when not NULL, holds one pair
+   signal speed per CSR entry: the first sub-step writes it, later ones read
+   it (it must then be non-NULL). Only the first sub-step raises wake-ups.
    Kernel writes (host-visible, by index):
      i-side (active sources, indexed by aa->ii):
        kout[aa]                            — per-active output (flux deltas, MaxSignalVel, etc.)
@@ -104,7 +108,7 @@
 void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                         int num_total, int *active_indices_host, int num_active,
                         int64_t *csr_offsets_host, int *csr_neighbors_host, int64_t csr_total_pairs,
-                        void *out_host_void)
+                        void *out_host_void, int substep_mode, double *substep_vsig)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct hydro_data_out *out_host = (struct hydro_data_out *)out_host_void;
@@ -205,6 +209,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         struct hydro_data_out *kout = d_out;
         int *kTimeBinActive = d_TimeBinActive;
         int *kNeedWakeup = d_NeedToWakeup;
+        const int kmode = substep_mode;
+        double *kvsig = substep_vsig;
         unsigned char *kWakeupDirty = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
         double *ismdc = d_ismdc;
@@ -409,7 +415,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 memset(&Fluxes, 0, sizeof(Fluxes));
                 hydro_accumulate_neighbor(local, out, kernel, Fluxes, j,
                                           local.dt_hydrostep_i, kp, kc,
-                                          kTimeBinActive, kNeedWakeup, kWakeupDirty, 0);
+                                          kTimeBinActive, kNeedWakeup, kWakeupDirty,
+                                          kmode, kvsig ? &kvsig[idx] : nullptr);
             }
 
             /* Store output for this particle */
@@ -431,9 +438,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
      * Walk the host-side CSR directly; idempotent assignment makes duplicate
      * j's across active-i ranges correct without a dedupe pass.
      * Marks on ghost copies are not sent back to their owners on this path. */
-    for(int64_t idx = 0; idx < csr_total_pairs; idx++) {
-        int j = csr_neighbors_host[idx];
-        P_host[j].wakeup = P_gpu[j].wakeup;
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {   /* later sub-steps raise no wake-ups */
+        for(int64_t idx = 0; idx < csr_total_pairs; idx++) {
+            int j = csr_neighbors_host[idx];
+            P_host[j].wakeup = P_gpu[j].wakeup;
+        }
     }
 
     /* Cleanup SharedSpace (P/CellP owned by arena — do NOT free here).

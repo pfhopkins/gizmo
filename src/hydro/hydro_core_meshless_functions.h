@@ -78,7 +78,8 @@ void hydro_core_meshless_compute_pair(
     struct Input_vec_Riemann &Riemann_vec,
     struct Riemann_outputs &Riemann_out,
     struct Conserved_var_Riemann &Fluxes,
-    struct hydro_data_out &out)
+    struct hydro_data_out &out,
+    int substep_mode)
 {
 #ifndef HYDRO_SPH
     int k;
@@ -165,6 +166,9 @@ void hydro_core_meshless_compute_pair(
 #endif
     face_vel_i /= All.cf_atime; face_vel_j /= All.cf_atime;
     face_area_dot_vel = rinv * (-s_i * face_vel_j + s_j * face_vel_i);
+#ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {return;} /* a later transport sub-step needs only the face geometry and velocities */
+#endif
 
     double v2_approach = 0;
     double vdotr2_phys = kernel.vdotr2;
@@ -455,6 +459,9 @@ void hydro_core_meshless_compute_pair(
 #if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF)
     kernel.vsig = 2. * Riemann_out.S_M + DMAX(0, face_vel_j - face_vel_i);
 #endif
+#ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {return;} /* the first transport sub-step needs the solve only for kernel.vsig and S_M */
+#endif
 
     /* de-boost to simulation frame (Pakmor et al. 2011) */
     Riemann_out.Fluxes.p += dot(v_frame, Riemann_out.Fluxes.v);
@@ -611,7 +618,7 @@ void hydro_core_meshless_compute_pair(
     (void)epsilon_entropic_eos_big; (void)epsilon_entropic_eos_small;
     (void)CosmicRayPressure_j; (void)Face_Area_Vec; (void)Face_Area_Norm;
     (void)face_vel_i; (void)face_vel_j; (void)face_area_dot_vel;
-    (void)mdot_estimated; (void)Riemann_vec; (void)Riemann_out; (void)Fluxes; (void)out;
+    (void)mdot_estimated; (void)Riemann_vec; (void)Riemann_out; (void)Fluxes; (void)out; (void)substep_mode;
 #endif /* !HYDRO_SPH */
 }
 
