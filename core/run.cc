@@ -539,9 +539,7 @@ void calculate_non_standard_physics(void)
 #ifdef RADTRANSFER
     CPU_Step[CPU_MISC] += measure_time();
 #if defined(RT_SOURCE_INJECTION)
-#ifdef TRANSPORT_SUBCYCLE
-    if(transport_sub == 0) /* source injection only on first sub-step */
-#endif
+#ifndef TRANSPORT_SUBCYCLE /* subcycled: after the sub-step loop (below) */
     {
         int flag; flag=1;
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
@@ -551,6 +549,7 @@ void calculate_non_standard_physics(void)
         if(flag) {rt_source_injection();} /* source injection into neighbor gas particles (only on full timesteps, if using non-discrete scheme) */
 #endif
     }
+#endif
 #endif
 #if defined(RT_DIFFUSION_CG) /* use the CG method to solve the RT diffusion equation implicitly for all particles; do only on full timesteps, requires synchronous timestepping right now */
     if(Flag_FullStep) {All.Radiation_Ti_endstep = All.Ti_Current; rt_diffusion_cg_solve(); All.Radiation_Ti_begstep = All.Radiation_Ti_endstep;}
@@ -596,6 +595,16 @@ void calculate_non_standard_physics(void)
 
 #ifdef TRANSPORT_SUBCYCLE
     } /* end transport subcycle loop */
+#if defined(RT_SOURCE_INJECTION) && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)
+    { /* the sub-steps above advanced the step that ends now: the sources' photons for the coming step are transported by the
+         sub-steps of the next sync, as the half-kick scheme does without subcycling */
+        int flag = 1;
+#if !defined(RT_INJECT_PHOTONS_DISCRETELY)
+        flag = Flag_FullStep;
+#endif
+        if(flag) {rt_source_injection();}
+    }
+#endif
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     /* zero DtInternalEnergy after the subcycle loop — the hydro work has been fully applied across all sub-steps */
     for(int idx : ActiveParticleList) {
