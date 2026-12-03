@@ -3809,14 +3809,19 @@ void domain_apply_random_shift(void)
         /* OldPos is the reference do_hermite_prediction() rebuilds Pos from every step, so a shift
            that lands between a particle's Hermite seed and its next prediction would snap it back
            to the frame before this one. Everything else integrates Pos forward from Vel and needs
-           no such carry. */
+           no such carry. Its fold back into the box is the one do_box_wrapping() gives Pos, applied
+           there to both, so the two stay on the same side of a face (folded separately, a particle
+           that crossed a face during its step would have them on opposite sides); in a shearing box,
+           where that routine does not move OldPos, it is folded here on its own. */
         if((1 << P[i].Type) & HERMITE_INTEGRATION)
         {
             for(k = 0; k < 3; k++)
             {
                 P[i].OldPos[k] += delta[k];
+#ifdef BOX_SHEARING
                 while(P[i].OldPos[k] < 0) {P[i].OldPos[k] += box[k];}
                 while(P[i].OldPos[k] >= box[k]) {P[i].OldPos[k] -= box[k];}
+#endif
             }
         }
 #endif
