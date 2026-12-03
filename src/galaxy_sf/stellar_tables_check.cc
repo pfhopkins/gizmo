@@ -16,11 +16,11 @@
 
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
 
-#define STELLAR_TABLES_REF "e3a707aa142f3096010085c9c9f79175d94b3ae2" /* stella-tables commit; keep in step with scripts/get_stella_tables.sh */
+#define STELLAR_TABLES_REF "9a6847e941ad20f2fce31bc3eed37f4dcb6fc762" /* stella-tables commit; keep in step with scripts/get_stella_tables.sh */
 
 static const char *const StellarTablesExpected[][2] = { /* basename, content hash */
-    {"stellar_tables_unified.hdf5",  "b94a4edc596ba04af2143a5982b0777b9297adc43e12cd4c39d2709aea2a5c62"},
-    {"stellar_wind_cumulative.hdf5", "89f40e36aa5abe3ed3846973204dba5fec0b2598f5af2d9b0a9fbd9495d49285"},
+    {"stellar_tables_unified.hdf5",  "9e09a203c4d23235a5b80c3a10719160c1c021e853575a99956ace59459d9dce"},
+    {"stellar_wind_cumulative.hdf5", "1fff3f620561bc2d5c7be9b08119aa0fcb95319304d65f89dd7a467eda1253eb"},
 };
 
 struct StellarTablesSha256 {

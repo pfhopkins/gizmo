@@ -37,7 +37,9 @@ int main(int argc, char **argv)
             for(int k = 0; k < STBL_NELEM; k++) {W(stellar_elem_ej_SN(logM, logZ, k)); W(stellar_elem_ej_AGB(logM, logZ, k));}
         }
     }
-    for(int k = 0; k < STBL_NELEM; k++) {W(stellar_type_ia_yield(k));}
+    for(int iz = 0; iz < (int)(sizeof(logZs) / sizeof(double)); iz++) {
+        for(int k = 0; k < STBL_NELEM; k++) {W(stellar_type_ia_yield(logZs[iz], k));}
+    }
     fclose(fd);
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     snprintf(fn, sizeof(fn), "%s.nodes.%d", argv[2], ThisTask);

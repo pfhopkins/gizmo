@@ -56,9 +56,10 @@ struct StellarEvolutionTables {
 #endif
     /* [NZ * NM * NAGE * NELEM], node-shared */
     float *surface_abundances, *elem_ej_wind_cumulative; /* mass fraction; cumulative wind ejecta [Msun] */
-    /* [NZ * NM * NELEM]: absolute SN and AGB ejecta [Msun] with the table's birth composition */
+    /* [NZ * NM * NELEM]: absolute SN, AGB and total wind ejecta [Msun] with the table's birth composition */
     double elem_ej_SN_mass[STBL_NZ * STBL_NM * STBL_NELEM], elem_ej_AGB_mass[STBL_NZ * STBL_NM * STBL_NELEM];
-    double type_ia_yields[STBL_NELEM];
+    double elem_ej_wind_total[STBL_NZ * STBL_NM * STBL_NELEM];
+    double type_ia_yields[STBL_NZ * STBL_NELEM];
     int loaded;
 };
 extern struct StellarEvolutionTables StellarTbl;
@@ -73,7 +74,7 @@ extern struct StellarEvolutionTables StellarTbl;
    space reads host memory (host backends, APUs). Every lookup below is one KOKKOS_INLINE_FUNCTION used on both: the host
    accessors further down call it with the host view. */
 struct StellarTablesView {
-    const double *log_Z, *log_M, *log_age, *lifetime_yr, *remnant_mass, *t_PMS, *elem_ej_SN_mass, *elem_ej_AGB_mass, *type_ia_yields, *ia_fdead;
+    const double *log_Z, *log_M, *log_age, *lifetime_yr, *remnant_mass, *t_PMS, *elem_ej_SN_mass, *elem_ej_AGB_mass, *elem_ej_wind_total, *type_ia_yields, *ia_fdead;
     const int *remnant_type;
     const float *v_wind, *log_L_LW, *log_L_FUV_total, *log_L_FUV_M1, *log_L_NUV, *log_L_OPT_NIR, *log_L_bol, *log_Q_ion, *log_L_ion_tot, *log_L_ion_H0, *log_L_ion_He0, *log_L_ion_He1, *log_L_ion_He2, *log_Q_ion_H0;
     const float *surface_abundances, *elem_ej_wind_cumulative;
@@ -171,33 +172,123 @@ KOKKOS_INLINE_FUNCTION int stbl_remnant_type(const StellarTablesView &T, double 
     return T.remnant_type[STBL_IDX2(iz_near, im_near)];
 }
 
-/* a [NZ x NM x NAGE x NELEM] table (surface abundances, cumulative wind ejecta) at one element: per-corner age clamp at the
-   corner's lifetime (each corner dies at its own age: no mixing of live values with post-death ones), then bilinear */
-KOKKOS_INLINE_FUNCTION double stbl_interp4d_clamped(const StellarTablesView &T, const float *arr, double logM, double logZ, double log_age, int elem)
+/* Phase-matched corner age: each grid star (iz, im) of the (M, Z) cell is read at the same fraction of its own lifetime as the
+   star, age_c = age * t_life(iz, im) / t_life(M, Z), so all four corners reach death together at log_age = log_lt_star */
+KOKKOS_INLINE_FUNCTION double stbl_corner_log_age(const StellarTablesView &T, double log_age, double log_lt_star, int iz, int im)
 {
-    if(!arr || elem < 0 || elem >= STBL_NELEM) return 0;
+    double lt_c = T.lifetime_yr[STBL_IDX2(iz, im)];
+    if(!(lt_c > 0) || !isfinite(log_lt_star)) return log_age;
+    return log_age + (log10(lt_c) - log_lt_star);
+}
+KOKKOS_INLINE_FUNCTION double stbl_log_lifetime(const StellarTablesView &T, double logM, double logZ)
+{
+    double lt = stbl_interp2d(T, T.lifetime_yr, logM, logZ);
+    return (lt > 0) ? log10(lt) : NAN;
+}
+
+/* Wind speed [km/s]: each (Z, M) corner at its phase-matched age clamped at its lifetime, holding the last alive grid entry ia
+   when log_age[ia + 1] > log10(lt_c) so post-death 0.0 entries never dilute the speed */
+KOKKOS_INLINE_FUNCTION double stbl_v_wind(const StellarTablesView &T, double logM, double logZ, double log_age)
+{
+    if(!T.v_wind) return 0;
     int iz, im; double fz, fm; stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
-    double corners[4]; /* [00, 01, 10, 11] = [(iz,im), (iz,im+1), (iz+1,im), (iz+1,im+1)] */
+    const double log_lt_star = stbl_log_lifetime(T, logM, logZ);
+    double corners[4];
     const int iz_c[4] = {iz, iz, iz+1, iz+1};
     const int im_c[4] = {im, im+1, im, im+1};
     for(int c = 0; c < 4; c++) {
-        double lt = T.lifetime_yr[STBL_IDX2(iz_c[c], im_c[c])];
-        double log_age_c = (lt > 0 && pow(10.0, log_age) > lt) ? log10(lt) : log_age;
-        int ia_c; double fa_c;
-        stbl_idx_bsearch(T.log_age, STBL_NAGE, log_age_c, &ia_c, &fa_c);
-        double v0 = arr[STBL_IDX4(iz_c[c], im_c[c], ia_c,   elem)];
-        double v1 = arr[STBL_IDX4(iz_c[c], im_c[c], ia_c+1, elem)];
-        corners[c] = v0*(1-fa_c) + v1*fa_c;
+        double lt_c = T.lifetime_yr[STBL_IDX2(iz_c[c], im_c[c])];
+        double la_c = stbl_corner_log_age(T, log_age, log_lt_star, iz_c[c], im_c[c]);
+        double llt_c = (lt_c > 0) ? log10(lt_c) : la_c;
+        if(lt_c > 0 && la_c > llt_c) la_c = llt_c;
+        int ia; double fa;
+        stbl_idx_bsearch(T.log_age, STBL_NAGE, la_c, &ia, &fa);
+        if(lt_c > 0 && T.log_age[ia + 1] > llt_c) {
+            corners[c] = T.v_wind[STBL_IDX3(iz_c[c], im_c[c], ia)];
+        } else {
+            double v0 = T.v_wind[STBL_IDX3(iz_c[c], im_c[c], ia  )];
+            double v1 = T.v_wind[STBL_IDX3(iz_c[c], im_c[c], ia+1)];
+            corners[c] = v0*(1-fa) + v1*fa;
+        }
     }
-    double c0 = corners[0]*(1-fm) + corners[1]*fm;
-    double c1 = corners[2]*(1-fm) + corners[3]*fm;
-    return c0*(1-fz) + c1*fz;
+    return (corners[0]*(1-fm) + corners[1]*fm)*(1-fz) + (corners[2]*(1-fm) + corners[3]*fm)*fz;
+}
+
+/* Surface abundance (mass fraction) of element `elem`: each corner at its phase-matched age clamped at its lifetime, holding the
+   last alive grid entry ia when log_age[ia + 1] > log10(lt_c) so post-death 0.0 entries never dilute the composition */
+KOKKOS_INLINE_FUNCTION double stbl_surface_abundance(const StellarTablesView &T, double logM, double logZ, double log_age, int elem)
+{
+    if(!T.surface_abundances || elem < 0 || elem >= STBL_NELEM) return 0;
+    int iz, im; double fz, fm; stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
+    const double log_lt_star = stbl_log_lifetime(T, logM, logZ);
+    double corners[4];
+    const int iz_c[4] = {iz, iz, iz+1, iz+1};
+    const int im_c[4] = {im, im+1, im, im+1};
+    for(int c = 0; c < 4; c++) {
+        double lt_c = T.lifetime_yr[STBL_IDX2(iz_c[c], im_c[c])];
+        double la_c = stbl_corner_log_age(T, log_age, log_lt_star, iz_c[c], im_c[c]);
+        double llt_c = (lt_c > 0) ? log10(lt_c) : la_c;
+        if(lt_c > 0 && la_c > llt_c) la_c = llt_c;
+        int ia; double fa;
+        stbl_idx_bsearch(T.log_age, STBL_NAGE, la_c, &ia, &fa);
+        if(lt_c > 0 && T.log_age[ia + 1] > llt_c) {
+            corners[c] = T.surface_abundances[STBL_IDX4(iz_c[c], im_c[c], ia, elem)];
+        } else {
+            double v0 = T.surface_abundances[STBL_IDX4(iz_c[c], im_c[c], ia,   elem)];
+            double v1 = T.surface_abundances[STBL_IDX4(iz_c[c], im_c[c], ia+1, elem)];
+            corners[c] = v0*(1-fa) + v1*fa;
+        }
+    }
+    return (corners[0]*(1-fm) + corners[1]*fm)*(1-fz) + (corners[2]*(1-fm) + corners[3]*fm)*fz;
+}
+
+/* Cumulative wind ejecta [Msun] of element `elem` from birth up to log_age: each corner at its phase-matched age clamped at its
+   lifetime, ramping linearly in log_age from the last alive grid entry ia to elem_ej_wind_total at log10(lt_c) so that at
+   log_age = log_lt_star every star (on- or off-grid) delivers bilinear(elem_ej_wind_total) */
+KOKKOS_INLINE_FUNCTION double stbl_wind_cumulative(const StellarTablesView &T, double logM, double logZ, double log_age, int elem)
+{
+    if(!T.elem_ej_wind_cumulative || elem < 0 || elem >= STBL_NELEM) return 0;
+    int iz, im; double fz, fm; stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
+    const double log_lt_star = stbl_log_lifetime(T, logM, logZ);
+    double corners[4];
+    const int iz_c[4] = {iz, iz, iz+1, iz+1};
+    const int im_c[4] = {im, im+1, im, im+1};
+    for(int c = 0; c < 4; c++) {
+        const int inode_c = STBL_IDX2(iz_c[c], im_c[c]);
+        double lt_c = T.lifetime_yr[inode_c];
+        double la_c = stbl_corner_log_age(T, log_age, log_lt_star, iz_c[c], im_c[c]);
+        double llt_c = (lt_c > 0) ? log10(lt_c) : la_c;
+        if(lt_c > 0 && la_c >= llt_c && T.elem_ej_wind_total) {
+            corners[c] = T.elem_ej_wind_total[inode_c * STBL_NELEM + elem];
+            continue;
+        }
+        if(lt_c > 0 && la_c > llt_c) la_c = llt_c;
+        int ia; double fa;
+        stbl_idx_bsearch(T.log_age, STBL_NAGE, la_c, &ia, &fa);
+        double v0 = T.elem_ej_wind_cumulative[STBL_IDX4(iz_c[c], im_c[c], ia, elem)];
+        if(lt_c > 0 && T.elem_ej_wind_total && T.log_age[ia + 1] > llt_c && llt_c > T.log_age[ia]) {
+            double v_tot = T.elem_ej_wind_total[inode_c * STBL_NELEM + elem];
+            double f_ramp = (la_c - T.log_age[ia]) / (llt_c - T.log_age[ia]);
+            corners[c] = v0*(1-f_ramp) + v_tot*f_ramp;
+        } else {
+            double v1 = T.elem_ej_wind_cumulative[STBL_IDX4(iz_c[c], im_c[c], ia+1, elem)];
+            corners[c] = v0*(1-fa) + v1*fa;
+        }
+    }
+    return (corners[0]*(1-fm) + corners[1]*fm)*(1-fz) + (corners[2]*(1-fm) + corners[3]*fm)*fz;
+}
+
+/* Type Ia yield [Msun] of element `elem` at metallicity logZ (Gronow+2021 M10_03, linear in logZ) */
+KOKKOS_INLINE_FUNCTION double stbl_type_ia_yield(const StellarTablesView &T, double logZ, int elem)
+{
+    if(!T.type_ia_yields || elem < 0 || elem >= STBL_NELEM) return 0;
+    int iz; double fz; stbl_idx_bsearch(T.log_Z, STBL_NZ, logZ, &iz, &fz);
+    return (1-fz)*T.type_ia_yields[iz * STBL_NELEM + elem] + fz*T.type_ia_yields[(iz+1) * STBL_NELEM + elem];
 }
 
 /* Death ejecta of element k at one grid star as a fraction of its mass at death: ej_k / (rem + sum ej), from the AGB table for
  * white dwarfs and the SN table for the rest; complete disruption (PISN) has rem = 0. Without GALSF_RESOLVEDISM_WINDS the star
- * returned no winds during its life, so its mass at death includes them: ej_k adds the table's cumulative wind of element k up to
- * the lifetime */
+ * returned no winds during its life, so its mass at death includes them: ej_k adds the table's total lifetime wind of element k */
 KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int inode, double *e)
 {
     const int rt = T.remnant_type[inode];
@@ -205,9 +296,14 @@ KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int
     double sum = 0;
     for(int k = 0; k < STBL_NELEM; k++) {e[k] = (ej[k] > 0) ? ej[k] : 0;}
 #ifndef GALSF_RESOLVEDISM_WINDS
-    const int iz = inode / STBL_NM, im = inode % STBL_NM;
-    const double log_end = log10((T.lifetime_yr[inode] > 100.) ? T.lifetime_yr[inode] : 100.);
-    for(int k = 0; k < STBL_NELEM; k++) {e[k] += stbl_interp4d_clamped(T, T.elem_ej_wind_cumulative, T.log_M[im], T.log_Z[iz], log_end, k);}
+    if(T.elem_ej_wind_total) {
+        const double *wt = T.elem_ej_wind_total + (size_t)inode * STBL_NELEM;
+        for(int k = 0; k < STBL_NELEM; k++) {if(wt[k] > 0) e[k] += wt[k];}
+    } else {
+        const int iz = inode / STBL_NM, im = inode % STBL_NM;
+        const double log_end = log10((T.lifetime_yr[inode] > 100.) ? T.lifetime_yr[inode] : 100.);
+        for(int k = 0; k < STBL_NELEM; k++) {e[k] += stbl_wind_cumulative(T, T.log_M[im], T.log_Z[iz], log_end, k);}
+    }
 #endif
     for(int k = 0; k < STBL_NELEM; k++) {sum += e[k];}
     const double D = sum + ((rt == REM_PISN) ? 0 : ((T.remnant_mass[inode] > 0) ? T.remnant_mass[inode] : 0));
@@ -289,7 +385,7 @@ double stellar_elem_ej_wind_cumulative(double logM, double logZ, double log_age,
 double stellar_elem_ej_SN(double logM, double logZ, int elem);   /* [Msun], table birth composition */
 double stellar_elem_ej_AGB(double logM, double logZ, int elem);  /* [Msun], table birth composition */
 double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_k); /* [Msun]: element ejecta of a death, returns the remnant mass */
-double stellar_type_ia_yield(int elem);                          /* [Msun] per Ia */
+double stellar_type_ia_yield(double logZ, int elem);             /* [Msun] per Ia */
 #ifdef GALSF_RESOLVEDISM_TYPE_IA
 void   stellar_ia_fdead_init(void);
 double stellar_ia_fdead(double t_yr, double logZ);              /* dead white-dwarf-progenitor mass fraction at age t */

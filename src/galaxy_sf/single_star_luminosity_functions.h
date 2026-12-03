@@ -48,7 +48,7 @@ KOKKOS_INLINE_FUNCTION double single_star_ionizing_onset_yr_core(const StellarTa
 #if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
 
 /* L[SINGLE_STAR_BAND_*] [erg/s] and the bolometric luminosity; returns 0 (all zero) before the main sequence, after death,
-   without a record or at or below IMFSampleStellarMassCut. 6-8 eV = L(6-13.6) - L(8-13.6), unclipped */
+   without a record or at or below IMFSampleStellarMassCut. 6-8 eV = max(0, L(6-13.6) - L(8-13.6)) */
 KOKKOS_INLINE_FUNCTION int single_star_band_luminosities_core(const StellarTablesView &T, const SingleStarRecordView &R, const struct particle_data *pp, int i, double *L, double *L_bol)
 {
     for(int b = 0; b < SINGLE_STAR_NBANDS; b++) {L[b] = 0;}
@@ -70,7 +70,7 @@ KOKKOS_INLINE_FUNCTION int single_star_band_luminosities_core(const StellarTable
     double la = log10(DMAX(age_yr - t_pms, 100.));
     double L_uv = single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_FUV_total, logM, logZ, la)); /* 6-13.6 eV */
     L[SINGLE_STAR_BAND_PE] = (L_uv > 0) ? single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_FUV_M1, logM, logZ, la)) : 0;
-    L[SINGLE_STAR_BAND_68] = L_uv - L[SINGLE_STAR_BAND_PE];
+    L[SINGLE_STAR_BAND_68] = DMAX(0., L_uv - L[SINGLE_STAR_BAND_PE]);
     L[SINGLE_STAR_BAND_LW] = single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_LW, logM, logZ, la));
     L[SINGLE_STAR_BAND_NUV] = DMAX(0., single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_NUV, logM, logZ, la)) - L[SINGLE_STAR_BAND_68]); /* 3.444-6 eV */
     L[SINGLE_STAR_BAND_OPT] = single_star_band_lum_cgs(stbl_interp3d(T, T.log_L_OPT_NIR, logM, logZ, la));

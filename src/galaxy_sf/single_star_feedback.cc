@@ -209,7 +209,7 @@ static void single_star_event_of(int i, int kind, struct single_star_event *ev)
     ev->M_trigger = SingleStars.M_at_SN_trigger[s] * UNIT_MASS_IN_SOLAR;
     if(kind == SSE_IA) {
         ev->M_rem = 0; ev->E = 1.e51; ev->Mej = ev->M_trigger;
-        for(int k = 0; k < STBL_NELEM; k++) {ev->y[k] = stellar_type_ia_yield(k);}
+        for(int k = 0; k < STBL_NELEM; k++) {ev->y[k] = stellar_type_ia_yield(logZ, k);}
         single_star_scale(ev->y, ev->Mej);
         return;
     }
@@ -444,8 +444,10 @@ double single_star_ejecta_mass_this_step(int i)
 double single_star_ia_convert_mass(int i, int fb_loop_iteration)
 {
     if(fb_loop_iteration != 0 || single_star_kind_this_step(i) != SSE_IA) {return 0;}
+    int s = single_star_slot(P[i].StarIdx);
+    double logM, logZ; single_star_logMZ(s, &logM, &logZ);
     struct single_star_event ev; single_star_event_of(i, SSE_IA, &ev);
-    double M_ch = 0; for(int k = 0; k < STBL_NELEM; k++) {M_ch += stellar_type_ia_yield(k);}
+    double M_ch = 0; for(int k = 0; k < STBL_NELEM; k++) {M_ch += stellar_type_ia_yield(logZ, k);}
     double dM = DMAX(M_ch - ev.Mej, 0) / UNIT_MASS_IN_SOLAR, M_kernel = P[i].Area_weighted_sum[AREA_WEIGHTED_SUM_KERNEL_GAS];
     if(dM <= 0 || M_kernel <= 0) {return 0;}
     if(dM > M_kernel) {printf("SINGLE_STAR TYPE_IA: ID=%llu kernel gas %g Msun < companion share %g Msun: receivers clamp at their mass\n", (unsigned long long)P[i].ID, M_kernel * UNIT_MASS_IN_SOLAR, dM * UNIT_MASS_IN_SOLAR);}
