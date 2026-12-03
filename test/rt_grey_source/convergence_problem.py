@@ -10,7 +10,6 @@ absorber. Error measures (all against the exact solution of rt_grey_exact.py, si
   edge_e         (outermost shell mean, 0.45-0.5 box) / exact - 1
   ledger         1 - (absorbed + deleted at the faces + field) / injected over the run (RT_DIAG_IR_DOUBLE_COUNT)"""
 
-import re
 from pathlib import Path
 
 import numpy as np
