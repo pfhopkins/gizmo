@@ -437,7 +437,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
      * only P_gpu[j].wakeup (atomic_max) — and only for j's that appear in the CSR neighbors[].
      * Walk the host-side CSR directly; idempotent assignment makes duplicate
      * j's across active-i ranges correct without a dedupe pass.
-     * Marks on ghost copies are not sent back to their owners on this path. */
+     * The caller returns marks on ghost copies to their owners (transport_subcycle.cc). */
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {   /* later sub-steps raise no wake-ups */
         for(int64_t idx = 0; idx < csr_total_pairs; idx++) {
             int j = csr_neighbors_host[idx];

@@ -25,6 +25,14 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
 
 #include "transport_subcycle.h"
 #include "../mesh/ghost_symlist_lifecycle.h"   /* gizmo_gradients_prep_symlist (topology build) */
+#include "../mesh/ghost_writeback.h"
+#include "../mesh/ghost_writeback_ops.h"
+
+/* The first sub-step's pair evaluation can raise wake-ups on neighbours that are ghost
+   copies; their owners take the largest, as after the hydro pass. */
+GHOST_WRITEBACK_BUNDLE_BEGIN(transport_substep)
+    GHOST_WRITEBACK_PARTICLE_MAX(wakeup)
+GHOST_WRITEBACK_BUNDLE_END(transport_substep)
 #include "../radiation/rt_direct_ray_transport_functions.h"
 #include "../radiation/rt_diffusion_explicit_functions.h"
 
@@ -250,12 +258,18 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         struct hydro_data_out *hydro_out = (struct hydro_data_out *) mymalloc("transport_hydro_out",
             (gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(struct hydro_data_out));
 
+        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
+            const int num_local = ghost_get_num_local();
+            for(int g = 0; g < ghost_get_num_ghosts(); g++) {P[num_local + g].wakeup = 0;}
+            ghost_writeback_begin_bundle(transport_substep_ghost_writeback_bundle_ptr());
+        }
         hydro_evaluate_gpu(P, CellP, NumPart,
                            gizmo_sym_active_indices, gizmo_sym_num_active,
                            gizmo_sym_neighbor_list.offsets,
                            gizmo_sym_neighbor_list.neighbors,
                            gizmo_sym_neighbor_list.total_pairs,
                            (void *)hydro_out, substep_mode, g_substep_vsig);
+        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {ghost_writeback_end_bundle(transport_substep_ghost_writeback_bundle_ptr());}
 
         /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
         for(int aa = 0; aa < gizmo_sym_num_active; aa++) {
