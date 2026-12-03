@@ -91,7 +91,7 @@ SLOPE_LIMITER_TOLERANCE=1               # [PL] hydro slope-limiter tolerance
 WAKEUP_TARGET_BIN_PARAMETER             # [PL] woken cells' bin set by the parameter WakeupTargetBin
 STOP_WHEN_BELOW_MINTIMESTEP             # [PL] the run stops if a step falls below MinSizeTimestep
 ## derived by precompiler_logic.h from the lines above (not set by hand; the run prints them under the effective settings):
-#   HYDRO_FIX_MESH_MOTION METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING RT_SPEEDOFLIGHT_REDUCTION SINGLE_STAR_SINK_FORMATION
+#   HYDRO_FIX_MESH_MOTION METALS_EXTRA_PASSIVE_SPECIES RT_SPEEDOFLIGHT_REDUCTION SINGLE_STAR_SINK_FORMATION
 # split and merge thresholds are 2.01 x the largest and 0.49 x the smallest gas mass in the IC (init.cc); a zoom IC
 # carries gas of several masses, so set them from the target cell mass instead (code units, 1e10 Msun/h per unit):
 #MERGE_SPLIT_HARDCODE_MAX_MASS=(2.01*1.0e-10)
