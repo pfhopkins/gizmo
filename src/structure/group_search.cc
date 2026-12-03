@@ -420,8 +420,10 @@ void group_search_import_particles_around_points(int import_type_mask, const std
 }
 
 void group_search_build_cross_type_nl(std::vector<particle_data> &particles, int *sources, int nsources,
-                                      double *radii, int j_type_mask, neighbor_list_t *nl)
+                                      double *radii, int j_type_mask, neighbor_list_t *nl,
+                                      gpu_spatial_index_t *cached_idx, int64_t max_pairs, int *fit_sources)
 {
+  if(fit_sources) {*fit_sources = nsources;}
   int npool = 0;
   for(size_t p = 0; p < particles.size(); p++)
     if(particles[p].Mass > 0 && ((1 << particles[p].Type) & j_type_mask))
@@ -437,7 +439,8 @@ void group_search_build_cross_type_nl(std::vector<particle_data> &particles, int
       return;
     }
   gpu_build_cross_type_neighbor_list(particles.data(), particles.size(), sources, nsources, radii,
-                                     j_type_mask, NGB_SEARCH_ONEWAY, nl);
+                                     j_type_mask, NGB_SEARCH_ONEWAY, nl, cached_idx, max_pairs, fit_sources);
+  if(fit_sources && *fit_sources < nsources) {return;}   /* over the bound: the empty list, searched again by the caller */
   std::vector<int64_t> offsets(nsources + 1, 0);
   std::vector<int> neighbors;
   neighbors.reserve((size_t)nl->total_pairs);
