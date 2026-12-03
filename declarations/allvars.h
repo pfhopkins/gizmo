@@ -538,6 +538,7 @@ extern struct global_data_all_processes
 
   int HighestActiveTimeBin;
   int HighestOccupiedTimeBin;
+  int LowestOccupiedTimeBin;	/*!< lowest occupied timebin over all tasks at the last sync point */
 
   /* parameters determining output frequency */
   int SnapshotFileCount;	/*!< number of snapshot that is written next */
@@ -987,6 +988,9 @@ extern struct global_data_all_processes
 #endif
 #ifdef SINK_ALPHADISK_ACCRETION
   double SeedReservoirMass;         /*!< Seed alpha disk mass */
+#endif
+#if defined(GALSF) && defined(SINGLE_STAR_SINK_DYNAMICS)
+  MyIDType FreshSinkIDNext; /*!< lowest ID a sink may be given when its cell's ID is shared; above every such ID handed out so far */
 #endif
 #ifdef SINK_WIND_SPAWN
   double Sink_outflow_particlemass; /*!< target mass for feedback particles to be spawned */

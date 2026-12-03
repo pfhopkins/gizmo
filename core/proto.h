@@ -629,6 +629,9 @@ inline double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho, double rker
 double evaluate_time_since_t_initial_in_Gyr(double t_initial);
 
 #ifdef GALSF
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+void init_fresh_sink_ids(void);
+#endif
 int is_particle_single_star_eligible(long i);
 double evaluate_stellar_age_Gyr(long i);
 double evaluate_light_to_mass_ratio(double stellar_age_in_gyr, int i);
@@ -947,6 +950,9 @@ size_t my_fwrite(void *ptr, size_t size, size_t nmemb, FILE * stream);
 size_t my_fread(void *ptr, size_t size, size_t nmemb, FILE * stream);
 void mpi_printf(const char *fmt, ...);
 void open_outputfiles(void);
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+void open_sn_details_log(void);
+#endif
 void write_outputfiles_header(void);
 void peano_hilbert_order(void);
 double pot_integrand(double xx);

@@ -163,7 +163,7 @@ static inline void OUTPUTFUNCTION_NAME(struct OUTPUT_STRUCT_NAME *out, int i, in
 #ifdef SINK_COUNTPROGS
     P[i].Sink_CountProgs += out->Sink_CountProgs;
 #endif
-#ifdef GALSF
+#if defined(GALSF) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* with protostellar evolution StellarAge is the survivor's own stage clock (ZAMS time on the main sequence), not a formation time to inherit */
     if(P[i].StellarAge > out->Accreted_Age) {P[i].StellarAge = out->Accreted_Age;}
 #endif
 }
@@ -368,6 +368,14 @@ int sink_swallow_and_kick_evaluate(int target, int mode, int *exportflag, int *e
                         P[j].Sink_Mdot = 0; // make sure the mass is -actually- zero'd here
                         #pragma omp atomic write
                         P[j].Sink_Mass = 0; // make sure the mass is -actually- zero'd here
+#ifdef SINK_WIND_SPAWN
+                        #pragma omp atomic write
+                        P[j].unspawned_wind_mass = 0; // handed to the survivor above: the absorbed sink must not spawn it as well before it is removed
+#ifdef SINGLE_STAR_FB_JETS
+                        #pragma omp atomic write
+                        P[j].unspawned_jet_mass = 0;
+#endif
+#endif
 #ifdef GALSF
                         out.Accreted_Age = P[j].StellarAge;
 #endif
@@ -600,7 +608,7 @@ void spawn_sink_wind_feedback(void)
 #if defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type==5) {if((P[i].Mass <= 3.5*P[i].Sink_Formation_Mass) || (P[i].Sink_Mass*UNIT_MASS_IN_SOLAR < 0.01)) {sink_eligible_to_spawn=0;}}  // spawning causes problems in these modules for low-mass sinks, so arbitrarily restrict to this, since it's roughly a criterion on the minimum particle mass. and for <0.01 Msun, in pre-collapse phase, no jets
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-            if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {sink_eligible_to_spawn=1;}} // spawn the SNe ejecta no matter what the sink or 'unspawned' mass flag actually is
+            if(P[i].Type==5) {if((P[i].ProtoStellarStage == 6) && (P[i].Mass > 0)) {sink_eligible_to_spawn=1;}} // spawn the SNe ejecta no matter what the sink or 'unspawned' mass flag actually is; a sink with no mass left (e.g. merged away this step) has none
 #endif
 #endif
             if(sink_eligible_to_spawn)
@@ -697,19 +705,21 @@ void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<d
 #if !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
         theta0=1.e-4; thetamax=10.*(M_PI/180.); // narrower opening angle distribution for agn jets
 #endif
-        double theta=atan(theta0*tan(particle_random_number(i, SPAWN_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, draw0+2)*atan(sqrt(1+theta0*theta0)*tan(thetamax)/theta0))/sqrt(1+theta0*theta0)); // biased sampling to get collimation
+        double s_mm=sqrt(1+theta0*theta0), mu_min=cos(thetamax), F_min=log((s_mm+mu_min)/(s_mm-mu_min)), F_max=log((s_mm+1.)/(s_mm-1.)); // cells have equal mass and speed, so their number per unit solid angle is the momentum distribution 1/(theta0^2+sin^2(theta)), cut off at thetamax: its cumulative distribution in mu=cos(theta) is F(mu)=ln[(s+mu)/(s-mu)], s^2=1+theta0^2
+        cos_theta = DMIN(1., s_mm*tanh(0.5*(F_min + particle_random_number(i, SPAWN_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, draw0+2)*(F_max-F_min)))); // biased sampling to get collimation
         phi=2.*M_PI*particle_random_number(i, SPAWN_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, draw0+3);
-        cos_theta = cos(theta), sin_theta=sin(theta), sin_phi=sin(phi), cos_phi=cos(phi);
+        sin_theta=sqrt(1-cos_theta*cos_theta), sin_phi=sin(phi), cos_phi=cos(phi);
         veldir = nx*(sin_theta*cos_phi) + ny*(sin_theta*sin_phi) + nz*cos_theta; dpdir = veldir; //converted from angular momentum relative to into standard coordinates
     }
 #if defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     else if (mode==2){ //random 3-axis isotropized - spawn along z axis, then y, then x
-        if(((P[i].ID_generation-1) % 6) == 0) { // need to generate a brand new coordinate frame
+        int wind_axis = ((P[i].ID_generation-1) / 2) % 3; // counts spawned pairs, so the three axes are cycled whatever the parity of the generation counter
+        if(wind_axis == 0) { // need to generate a brand new coordinate frame
             static constexpr uint64_t ISOTROPIZED_WIND_BASIS_RNG_SALT = gizmo_loop_rng_salt("isotropized_wind_basis");
             get_random_orthonormal_basis(i, ISOTROPIZED_WIND_BASIS_RNG_SALT, (uint64_t)All.Ti_Current, nx, ny, nz);
             veldir = nz; for(k=0; k<3; k++) {P[i].Wind_direction[k]=nx[k]; P[i].Wind_direction[k+3]=ny[k];} dpdir = veldir;
         }
-        else if(((P[i].ID_generation-1) % 6) == 2) {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k];} dpdir = veldir;}
+        else if(wind_axis == 1) {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k];} dpdir = veldir;}
         else {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k+3];} dpdir = veldir;}
     }
 #endif
@@ -1325,8 +1335,10 @@ double* active_unspawned_mass_ptr(int i)
 {
 #ifdef SINGLE_STAR_FB_JETS
     if(P[i].Type==5) {
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+        if(P[i].ProtoStellarStage == 6) {return &P[i].unspawned_wind_mass;} // SNe ejecta: banked on the wind side whether or not winds are compiled in
+#endif
 #if defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-        if(P[i].ProtoStellarStage == 6) {return &P[i].unspawned_wind_mass;} // SNe ejecta
         if((P[i].ProtoStellarStage == 5) && (P[i].wind_mode == 1)) {return &P[i].unspawned_wind_mass;} // MS, winds dominant
 #endif
         return &P[i].unspawned_jet_mass; // pre-MS, or MS with jets dominant, or relic

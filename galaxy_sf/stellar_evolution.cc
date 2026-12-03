@@ -958,7 +958,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
 #ifdef SINGLE_STAR_FB_SNE
             // Check age and see if we need to blow up this star
             double age_Gyr = evaluate_stellar_age_Gyr(n);
-            if ( age_Gyr > stellar_lifetime_in_Gyr(n) ) {
+            if ( (P[n].Mass > 0) && (age_Gyr > stellar_lifetime_in_Gyr(n)) ) { // a sink already merged away (mass 0) is only awaiting removal: it must not be given a mass and a remnant stage here
                 P[n].ProtoStellarStage = 6; // time to explode
                 P[n].Mass_final = P[n].Sink_Mass; // record the final mass the star had
                 double n_stars_within_star_particle = 1; // allow for compact binary representations that might evolve differently
@@ -971,14 +971,16 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
                 if(P[n].Sink_Mass >= 20./UNIT_MASS_IN_SOLAR) {P[n].ProtoStellarStage = 7;} // direct-collapse to relic (BH), skipping SNe entirely
 #endif
 #if defined(SINK_ALPHADISK_ACCRETION)
-                P[n].Sink_Mass_Reservoir = 0; // probably does not matter, but let's make sure these don't cause issues
-                P[n].Mass = P[n].Sink_Mass;
+                if(P[n].ProtoStellarStage == 6) { /* a star that collapses without exploding (stage 7) keeps its disk and its banked outflow mass, both part of P.Mass: it goes on accreting the one and spawning the other */
+                    P[n].Sink_Mass_Reservoir = 0; // probably does not matter, but let's make sure these don't cause issues
+                    P[n].Mass = P[n].Sink_Mass;
+                }
 #endif
                 // Save properties of SN progenitor.
                 char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE]; FILE *FdSinkSNDetails;
                 snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "SN_details.txt");
                 FdSinkSNDetails = fopen(buf, "a");
-                if(FdSinkSNDetails) {fprintf(FdSinkSNDetails, "%.16g %llu %g %g %g %g %g %g %g \n", All.Time, (unsigned long long)P[n].ID, P[n].Sink_Mass, P[n].Pos[0], P[n].Pos[1],P[n].Pos[2],P[n].Vel[0], P[n].Vel[1],P[n].Vel[2]); fflush(FdSinkSNDetails);
+                if(FdSinkSNDetails) {if(P[n].ProtoStellarStage == 6) {fprintf(FdSinkSNDetails, "%.16g %llu %g %g %g %g %g %g %g \n", All.Time, (unsigned long long)P[n].ID, P[n].Sink_Mass, P[n].Pos[0], P[n].Pos[1],P[n].Pos[2],P[n].Vel[0], P[n].Vel[1],P[n].Vel[2]); fflush(FdSinkSNDetails);} // only for a star that explodes, not one that collapses without ejecta
                 fclose(FdSinkSNDetails);}
             }
 #endif
@@ -1076,9 +1078,10 @@ double single_star_wind_mdot(int n, int set_mode) { //if set_mode is zero then t
         // let's calculate N_wind = Mdot_wind * t_wind / dm_wind, where t_wind is solved from: Mdot_wind * t_wind = material swept up = 4/3 pi rho (v_wind*t_wind)^3
         double v_wind = single_star_wind_velocity(n);
         double t_wind =sqrt( wind_mass_loss_rate * (3.0/(4.0*M_PI*P[n].DensityAroundParticle)) / (v_wind*v_wind*v_wind));
-        double N_wind = wind_mass_loss_rate * t_wind / target_mass_for_wind_spawning(n);
-
         int old_wind_mode = P[n].wind_mode;
+        P[n].wind_mode = 1; double dm_wind_cell = target_mass_for_wind_spawning(n); P[n].wind_mode = old_wind_mode; // cell mass winds are spawned with: evaluated as if winds held the discrete channel, whichever channel holds it now
+        double N_wind = wind_mass_loss_rate * t_wind / dm_wind_cell;
+
 #ifdef SINGLE_STAR_WIND_MODE
         P[n].wind_mode = SINGLE_STAR_WIND_MODE;
 #else
@@ -1100,7 +1103,7 @@ double single_star_wind_mdot(int n, int set_mode) { //if set_mode is zero then t
         /* All.Time is a scale factor under comoving integration, so the elapsed time comes from the
            same helper the stellar ages use rather than from differencing it directly */
         double dt_since_mode_change = evaluate_time_since_t_initial_in_Gyr(P[n].wind_mode_time) / UNIT_TIME_IN_GYR; // physical elapsed time, code units
-        double N_spawn_since_change = (wind_mass_loss_rate > 0) ? dt_since_mode_change * wind_mass_loss_rate / target_mass_for_wind_spawning(n) : 0;
+        double N_spawn_since_change = (wind_mass_loss_rate > 0) ? dt_since_mode_change * wind_mass_loss_rate / dm_wind_cell : 0;
         if((desired_wind_mode != old_wind_mode) && (old_wind_mode != 0) && (N_spawn_since_change < 8)) {desired_wind_mode = old_wind_mode;} // not enough time has elapsed; keep current mode
         P[n].wind_mode = desired_wind_mode;
 #endif
@@ -1135,6 +1138,7 @@ double single_star_escape_speed(int n){
     return (617.7 / UNIT_VEL_IN_KMS) * sqrt(P[n].Mass*UNIT_MASS_IN_SOLAR / P[n].ProtoStellarRadius_inSolar);
 }
 #endif // SINGLE_STAR_FB_WINDS
+#endif // SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION, paused: the timestep signal velocity below is needed without it too
 
 
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
@@ -1142,7 +1146,7 @@ double single_star_escape_speed(int n){
 double single_star_feedback_velocity_fortimestep(int n) {
     if(P[n].Type != 5) {return 0;}
     double v_fb, force, h, rho, v_shell; v_fb=0; force=0; h=P[n].Get_Particle_Size(); rho=P[n].DensityAroundParticle; v_shell=0;
-#ifdef SINGLE_STAR_FB_WINDS
+#if defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     double v_wind = single_star_wind_velocity(n);
     double mdot = single_star_wind_mdot(n, 0);
     force += mdot * v_wind;
@@ -1161,7 +1165,10 @@ double single_star_feedback_velocity_fortimestep(int n) {
     } else {v_shell = 0;}
     v_fb = DMAX(v_fb, v_shell);
 #endif
-#ifdef SINGLE_STAR_FB_SNE
+#ifdef SINGLE_STAR_FB_JETS
+    if(single_star_jet_mdot(n) > 0) {v_fb = DMAX(v_fb, single_star_jet_velocity(n));} /* jet cells are launched at this speed while the star accretes */
+#endif
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     if(P[n].ProtoStellarStage == 6) {v_fb = DMAX(v_fb, single_star_SN_velocity(n));}
 #endif    
 #ifdef RADTRANSFER
@@ -1172,12 +1179,16 @@ double single_star_feedback_velocity_fortimestep(int n) {
 }
 
 #endif
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
 
 
 double stellar_lifetime_in_Gyr(int n) { //Estimate lifetime of star, using simple MS approximation t/Gyr ~ 9.6 M/L in solar
     double m_solar = P[n].Mass * UNIT_MASS_IN_SOLAR, lum = P[n].StarLuminosity_Solar; // mass in units of Msun
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
     lum = ps_lum_MS(P[n].ZAMS_Mass) * UNIT_LUM_IN_SOLAR; // just calculate the ZAMS luminosity
+#endif
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(SINGLE_STAR_FB_SNE)
+    if(P[n].ProtoStellarStage == 6) {m_solar = P[n].Mass_final * UNIT_MASS_IN_SOLAR;} // exploding: P.Mass is being drained into the ejecta, so use the mass the star had when it exploded
 #endif
     return 9.6*(m_solar/lum) + 0.0034; // gives ~10Gyr for solar-type stars, ~40Myr for 8msun ZAMS, and asymptotes to 3.7 Myr at high mass [assuming those stars are near-Eddington-limited, where the 9.6*(M/L) term becomes -> 0.3 Myr
 }

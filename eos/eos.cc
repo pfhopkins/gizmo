@@ -291,6 +291,9 @@ double gas_dust_heating_coeff(int i, double T, double Tdust, struct particle_dat
     if(i>=0) {Z_sol = pp[i].Metallicity[0]/All.SolarAbundances[0];}
 #endif
     double fdust = return_dust_to_metals_ratio_vs_solar(i,Tdust, pp, cell); // accounting for dust destruction; we avoid calling the function for this because it can create a circular dependency
+#if !defined(GALSF_ISMDUSTCHEM_MODEL)
+    if(T>3.e5) {double dx=(T-3.e5)/2.e5; fdust *= exp(-DMIN(dx*dx,40.));} /* grains are sputtered in hot gas: without an explicit dust model, cut the coupling off above ~3e5 K. Here, not in the cooling function, so the gas cooling rate and both dust-temperature solves use the same coupling */
+#endif
     return 1.116e-32 * sqrt(T)*(1.-0.8*exp(-75./T)) * Z_sol * fdust;  // Meijerink & Spaans 2005; Hollenbach & McKee 1979,1989. Assumes 10 Angstrom minimum grain size.
 }
 

@@ -18,10 +18,14 @@ from scipy.stats import binned_statistic
 from matplotlib import pyplot as plt
 from glob import glob
 import h5py
+import shutil
+from os import chdir, getcwd
 
 from meshoid import Meshoid
 from gizmo.test import (
     build_and_run_test,
+    build_gizmo_for_test,
+    run_test,
     default_mpi_ranks,
     default_omp_threads,
     flush_colorbar,
@@ -108,6 +112,23 @@ def plot_density_slice(coords, rho, box_center, output_dir=".", suffix=""):
     plt.close(fig)
 
 
+def _first_star_step_time(extra_config_flags):
+    """End of the star's first step: the first sync point after t = 0 at which a non-cell particle (the star is the only
+    one in this IC) is active, read from the run's log. None if the log is not found."""
+    for log in (Path(variant_output_dir(TEST_NAME, extra_config_flags)) / f"test_{TEST_NAME}.out", TEST_DIR / f"test_{TEST_NAME}.out"):
+        if log.is_file():
+            break
+    else:
+        return None
+    t = None
+    for line in open(log, errors="replace"):
+        if line.startswith("Sync-Point"):
+            t = float(line.split("Time:")[1].split(",")[0])
+        elif line.startswith("Total active:") and t is not None and t > 0 and int(line.split()[2]) > 0:
+            return t
+    return None
+
+
 @pytest.mark.parametrize(
     "num_mpi_ranks,num_omp_threads",
     [(default_mpi_ranks(), default_omp_threads())],
@@ -127,6 +148,22 @@ def test_SN_singlestar(num_mpi_ranks, num_omp_threads, extra_config_flags):
 
     final_snap = get_final_snapshot(TEST_NAME, extra_config_flags)
     assert_final_time(final_snap, TEST_NAME)
+
+    # The star is past its lifetime in the ICs, so it explodes at once: during initialisation (t = 0) where start-up
+    # updates the stellar stage, or at the star's first step where the stage read from the ICs is kept until then
+    # (INPUT_READ_SINKPROPS). Either way exactly one SN_details line records it; a line written during initialisation
+    # was lost when the file was created after it.
+    with h5py.File(TEST_DIR / f"{TEST_NAME}_ics.hdf5", "r") as F:
+        star_id, star_mass = int(F["PartType5/ParticleIDs"][0]), float(F["PartType5/Masses"][0])
+    sn_details = Path(variant_output_dir(TEST_NAME, extra_config_flags)) / "SN_details.txt"
+    sn_lines = [l.split() for l in open(sn_details) if l.strip() and not l.startswith("#")]
+    assert len(sn_lines) == 1, f"{sn_details} should hold one line, for the one supernova; it has {len(sn_lines)}"
+    t_sn, id_sn, m_sn = float(sn_lines[0][0]), int(sn_lines[0][1]), float(sn_lines[0][2])
+    t_first = _first_star_step_time(extra_config_flags)
+    at_start = (t_sn == 0.0) or (t_first is not None and abs(t_sn - t_first) <= 1e-12 * t_first)
+    assert at_start and (id_sn == star_id) and (abs(m_sn / star_mass - 1) < 1e-6), (
+        f"SN_details line (t={t_sn}, ID={id_sn}, mass={m_sn}) is not the star's explosion at t = 0 or at its first step "
+        f"(t = {t_first}) (ID={star_id}, mass={star_mass})")
 
     suffix = ""
     if extra_config_flags:
@@ -208,3 +245,117 @@ def test_SN_singlestar(num_mpi_ranks, num_omp_threads, extra_config_flags):
 
     # Outflow at the shock
     assert vr_binned[i_peak] > 0, f"No outflow at shock: vr = {vr_binned[i_peak]}"
+
+
+def _final_radial_momentum(extra_config_flags):
+    """(time, radial gas momentum about the star) of a variant's last snapshot, or None if it has not run"""
+    snaps = sorted(glob(f"{variant_output_dir(TEST_NAME, extra_config_flags)}/snapshot_*.hdf5"))
+    if not snaps:
+        return None
+    time, _, _, _, _, vr = load_snapshot_radial(snaps[-1])
+    with h5py.File(snaps[-1], "r") as F:
+        masses = F["PartType0/Masses"][:]
+    return time, float(np.sum(masses * vr))
+
+
+def test_SN_singlestar_radiative_momentum():
+    """The radiative remnant's momentum must not depend on whether the build carries radiation.
+
+    With cooling the remnant is past shell formation long before TimeMax (t_sf ~ 0.004 at n_H = 100), so its
+    radial momentum, not a Sedov radius, is what the run determines. The star explodes on the first step and
+    emits nothing afterwards, so the 'rad' build differs from the 'cooling' build only in how the gas cools,
+    and both must give the same terminal momentum: measured 2.6% apart. Needs both variants to have run.
+    """
+    a = _final_radial_momentum(("COOLING",))
+    b = _final_radial_momentum(("COOLING", "SINGLE_STAR_FB_RAD"))
+    if a is None or b is None:
+        pytest.skip("needs both the cooling and the rad variant to have run")
+    if abs(a[0] - b[0]) > 1e-6 * abs(a[0]):
+        pytest.skip(f"the two variants end at different times ({a[0]:.6g}, {b[0]:.6g}); rerun both")
+    ratio = b[1] / a[1]
+    print(f"radial momentum at t = {a[0]:.4g}: cooling {a[1]:.5g}, rad {b[1]:.5g} Msun km/s, ratio {ratio:.4f}")
+    assert abs(ratio - 1.0) < 0.10, (
+        f"radial momentum of the remnant: {b[1]:.5g} with radiation compiled in against {a[1]:.5g} without "
+        f"(ratio {ratio:.3f}); the two builds cool the hot interior differently"
+    )
+
+
+def write_merged_sn_star_ic(filename, unspawned_mass):
+    """Snapshot-restart IC: 4096 gas cells of 0.05 Msun at n_H = 100 on a jittered lattice, and two stars at rest
+    0.003 pc apart at the centre, inside each other's 0.01 pc sink radius. Star 4098 (1 Msun, mid-supernova with
+    `unspawned_mass` of ejecta not yet spawned) is lighter than star 4097 (2 Msun, main sequence), so 4097 absorbs it."""
+    n_side, m_cell = 16, 0.05
+    box = (n_side**3 * m_cell / RHO_AMBIENT_CODE) ** (1.0 / 3.0)
+    rng = np.random.default_rng(1)
+    g = (np.arange(n_side) + 0.5) / n_side * box
+    x = np.array(np.meshgrid(g, g, g, indexing="ij")).reshape(3, -1).T
+    x = (x + rng.uniform(-0.05, 0.05, x.shape) * box / n_side) % box
+    n = len(x)
+    c = np.full(3, 0.5 * box)
+    with h5py.File(filename, "w") as f:
+        hd = f.create_group("Header").attrs
+        hd["NumPart_ThisFile"] = np.array([n, 0, 0, 0, 0, 2], dtype=np.uint32)
+        hd["NumPart_Total"] = np.array([n, 0, 0, 0, 0, 2], dtype=np.uint32)
+        hd["NumPart_Total_HighWord"] = np.zeros(6, dtype=np.uint32)
+        hd["MassTable"] = np.zeros(6)
+        hd["Time"], hd["Redshift"], hd["BoxSize"], hd["NumFilesPerSnapshot"] = 0.0, 0.0, box, 1
+        hd["Flag_DoublePrecision"], hd["Flag_Metals"] = 0, 1
+        hd["Minimum_Mass_For_Cell_Merge"], hd["Maximum_Mass_For_Cell_Split"] = 0.49 * m_cell, 3.01 * m_cell
+        p = f.create_group("PartType0")
+        p["Coordinates"], p["Velocities"] = x, np.zeros_like(x)
+        p["ParticleIDs"] = np.arange(1, n + 1, dtype=np.uint32)
+        p["Masses"] = np.full(n, m_cell)
+        p["InternalEnergy"] = np.full(n, 100.0 * 206.58684 / 1e4)  # 100 K
+        p["Metallicity"] = np.full(n, 0.02)
+        p["KernelMaxRadius"] = np.full(n, (3 * 32 / (4 * np.pi)) ** (1 / 3) * box / n_side)
+        s = f.create_group("PartType5")
+        s["Coordinates"] = np.array([c - [0.0015, 0, 0], c + [0.0015, 0, 0]])
+        s["Velocities"] = np.zeros((2, 3))
+        s["ParticleIDs"] = np.array([n + 1, n + 2], dtype=np.uint32)
+        s["Masses"] = np.array([2.0, 1.0 + unspawned_mass])
+        s["Sink_Mass"] = np.array([2.0, 1.0])
+        s["Unspawned_Wind_Mass"] = np.array([0.0, unspawned_mass])
+        s["ProtoStellarStage"] = np.array([5, 6], dtype=np.uint32)
+        s["ZAMS_Mass"] = np.array([2.0, 1.0])
+        s["StellarFormationTime"] = np.full(2, -10.0)
+        s["ProtoStellarRadius_inSolar"] = np.array([1.6, 1.0])
+        s["Sink_InitialMass"] = np.full(2, m_cell)
+        s["Sink_Radius"] = np.full(2, 0.01)
+        s["Metallicity"] = np.full(2, 0.02)
+    return x.shape[0] * m_cell + 3.0 + unspawned_mass
+
+
+@pytest.mark.parametrize("unspawned_mass", (0.5, 0.0))
+def test_merged_away_sn_star_spawns_nothing(unspawned_mass):
+    """A star absorbed by a sink merger while it is going supernova hands its unspawned ejecta to the survivor and is
+    removed. It must not also spawn that ejecta itself before its removal (which would create mass), nor spawn a shell
+    of empty cells when it has none. SinkMergerMaxMass admits the absorbed star: the default ceiling (10 gas cells) is
+    below the mass of any star still going supernova."""
+    build_gizmo_for_test(TEST_NAME, 0)
+    out = f"output_merged_sn_star_{unspawned_mass:g}"
+    cwd = getcwd()
+    try:
+        chdir(TEST_DIR)
+        shutil.rmtree(out, ignore_errors=True)
+        Path(out).mkdir()
+        m_ic = write_merged_sn_star_ic("merged_sn_star_ics.hdf5", unspawned_mass)
+        overrides = {"InitCondFile": "merged_sn_star_ics", "OutputDir": out, "TimeMax": 1e-5, "TimeBetSnapshot": 5e-6,
+                     "TimeBetStatistics": 5e-6, "MaxSizeTimestep": 1e-6, "SinkMergerMaxMass": 100, "SeedReservoirMass": 0}
+        run_test(TEST_NAME, 2, 0, restart_flag=2, param_overrides=overrides)
+        log = Path(f"test_{TEST_NAME}.out").read_text()
+        snap = sorted(glob(f"{out}/snapshot_*.hdf5"))[-1]
+        with h5py.File(snap, "r") as f:
+            m_gas = f["PartType0/Masses"][:].astype(np.float64)
+            ids = f["PartType0/ParticleIDs"][:]
+            sid = f["Header"].attrs["Spawned_Cell_ID"]
+            m_sink = f["PartType5/Masses"][:].astype(np.float64)
+    finally:
+        chdir(cwd)
+    assert "Sink-Sink Merger" in log, "the stars did not merge"
+    assert len(m_sink) == 1, f"expected one star after the merger, found {len(m_sink)}"
+    n_spawned = int(np.sum((ids == sid) | (ids == sid + 1)))
+    dm = m_gas.sum() + m_sink.sum() - m_ic
+    print(f"\n  unspawned ejecta {unspawned_mass}: total mass change {dm:+.6f} Msun, {n_spawned} spawned cells, "
+          f"spawn events logged: {log.count('Sink-Spawn Event')}")
+    assert abs(dm) < 1e-4, f"total mass changed by {dm:+.6f} Msun"
+    assert "Sink-Spawn Event" not in log, "the absorbed star spawned cells after it was merged away"
