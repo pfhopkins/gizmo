@@ -77,6 +77,8 @@ void set_eos_pressure(int i, struct particle_data *pp, struct gas_cell_data *cel
 #ifdef COOLING
     double ne=1, nh0=0, nHe0, nHepp, nhp, nHeII, rho_fortemp=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergyPred;
     temp = ThermalProperties(u0, rho_fortemp, i, &mu_meanwt, &ne, &nh0, &nhp, &nHe0, &nHeII, &nHepp, pp, cell); // get thermodynamic properties
+#elif defined(RT_LTE_GREY)
+    temp = rt_lte_gas_temperature(cell[i].InternalEnergyPred, cell[i].Density*All.cf_a3inv); /* with the mode's mean molecular weight (or e = alpha T^4) */
 #else
     temp = cell[i].InternalEnergyPred * (gamma_eos_index-1.) * PROTONMASS_CGS / (BOLTZMANN_CGS) * UNIT_ENERGY_IN_CGS / UNIT_MASS_IN_CGS; // convert to temperature for caching
 #endif

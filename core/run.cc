@@ -152,6 +152,9 @@ void run(void)
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion */
+#ifdef RT_LTE_GREY
+        rt_lte_ledger_report();
+#endif
     }
 
     while(1)			/* main timestep iteration loop */
@@ -331,6 +334,9 @@ void run(void)
 #endif
         
         do_second_halfstep_kick();	/* this does the half-step kick at the end of the timestep */
+#ifdef RT_LTE_GREY
+        rt_lte_ledger_report();
+#endif
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion */
         EB_SYNC_REPORT();

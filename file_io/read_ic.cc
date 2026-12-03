@@ -1000,6 +1000,9 @@ void read_file(char *fname, int readTask, int lastTask)
 #ifdef EOS_CARRIES_ABAR
                    && blocknr != IO_EOSABAR
 #endif
+#ifdef RT_LTE_GREY
+                   && blocknr != IO_RADGAMMA /* optional: without it the band starts in LTE with the gas */
+#endif
 #ifdef EOS_CARRIES_YE
                    && blocknr != IO_EOSYE
 #endif

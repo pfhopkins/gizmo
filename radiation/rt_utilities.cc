@@ -145,6 +145,14 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
 #if defined(RT_GREY_ABSORBER_TEST)
     if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ) {return All.GreyTest_Kappa_cgs * UNIT_SURFDEN_IN_CGS;} /* constant grey opacity */
 #endif
+#if defined(RT_LTE_GREY)
+    if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ) /* absorption + scattering at the cell's density and gas temperature */
+    {
+        if(i < 0 || pp[i].Type != 0) {return (All.LTE_Kappa_Abs_cgs + All.LTE_Kappa_Scat_cgs) * UNIT_SURFDEN_IN_CGS;}
+        double rho = cell[i].Density*All.cf_a3inv, T = rt_lte_gas_temperature(cell[i].InternalEnergyPred, rho);
+        return rt_lte_kappa(0, rho, T) + rt_lte_kappa(1, rho, T);
+    }
+#endif
 
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
 #ifdef GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION /* special test problem implementation */
@@ -297,7 +305,15 @@ double rt_absorb_frac_albedo(int i, int k_freq, struct particle_data *pp, struct
         return kappa_abs / (0.35 + kappa_abs);
     }
 #endif
-    
+#if defined(RT_LTE_GREY)
+    if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ)
+    {
+        double k_a = All.LTE_Kappa_Abs_cgs, k_s = All.LTE_Kappa_Scat_cgs;
+        if(i >= 0 && pp[i].Type == 0) {double rho = cell[i].Density*All.cf_a3inv, T = rt_lte_gas_temperature(cell[i].InternalEnergyPred, rho); k_a = rt_lte_kappa(0, rho, T); k_s = rt_lte_kappa(1, rho, T);}
+        return (k_a > 0) ? k_a / (k_a + k_s) : 0;
+    }
+#endif
+
     return 0.5; /* default to assuming kappa_scattering = kappa_absorption (pretty reasonable for dust at most wavelengths) */
 }
 
@@ -835,6 +851,9 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
         {
             kf = k_tmp; // normal loop
             double e0, dt_e_gamma_band=0, total_de_dt=0, a0_abs = -rt_absorption_rate(i,kf, pp, cell);
+#ifdef RT_LTE_GREY
+            if(kf == RT_FREQ_BIN_GENERIC_USER_FREQ) {a0_abs = 0;} /* absorption and emission are the gas exchange below */
+#endif
 #if defined(RT_EVOLVE_INTENSITIES)
             if(mode==0) {e0 = RT_INTENSITY_BINS_DOMEGA*cell[i].Rad_Intensity[kf][k_angle];} else {e0 = RT_INTENSITY_BINS_DOMEGA*cell[i].Rad_Intensity_Pred[kf][k_angle];}
             dt_e_gamma_band = RT_INTENSITY_BINS_DOMEGA*cell[i].Dt_Rad_Intensity[kf][k_angle];
@@ -968,6 +987,9 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
             if(isnan(ef)) {PRINT_WARNING("\n ef energy prediction is NaN for cell-ID=%llu, e0=%g e_abs_0=%g abs_0=%g a0_abs=%g total_de_dt=%g dt_entr=%g slabfac=%g\n", (unsigned long long) (long long)i /* particle index */,e0, e_abs_0,abs_0, a0_abs, total_de_dt,dt_entr,slabfac);}
 #endif
             if(ef < 0) {ef=0;}
+#ifdef RT_LTE_GREY
+            if((kf == RT_FREQ_BIN_GENERIC_USER_FREQ) && (dt_entr > 0)) {ef = rt_lte_exchange(i, ef, dt_entr, mode, cell);} /* after transport: Lie splitting */
+#endif
             double de_abs = e0 + total_de_dt * dt_entr - ef; // energy removed by absorption alone
             double de_emission_minus_absorption = (ef - DMAX(0, (e0 + dt_e_gamma_band * dt_entr * slabfac))); // total change, relative to what we would get with just advection (positive = net energy increase in the gas)
             if((dt_entr <= 0) || (de_abs <= 0)) {de_abs = 0;}
@@ -1288,6 +1310,9 @@ void rt_set_simple_inits(int RestartFlag)
 #endif
             for(k = 0; k < N_RT_FREQ_BINS; k++)
             {
+#ifdef RT_LTE_GREY
+                double e_lte_ic = CellP[i].Rad_E_gamma[k]; /* PhotonEnergy from the ICs (zero if they have none) */
+#endif
                 if(flag_to_reset_values_on_startup) {CellP[i].Rad_E_gamma[k] = MIN_REAL_NUMBER;}
                 int flag_to_reset_values_on_startup_et = flag_to_reset_values_on_startup;
 #if !defined(OUTPUT_EDDINGTON_TENSOR)
@@ -1306,6 +1331,13 @@ void rt_set_simple_inits(int RestartFlag)
 #endif
 #ifdef RT_ISRF_BACKGROUND
                 if(flag_to_reset_values_on_startup) {CellP[i].Rad_E_gamma[k] = urad[k] * P[i].Mass / (CellP[i].Density*All.cf_a3inv);}
+#endif
+#ifdef RT_LTE_GREY
+                if(flag_to_reset_values_on_startup && k==RT_FREQ_BIN_GENERIC_USER_FREQ) /* new run: the ICs' PhotonEnergy, or else the gas's LTE value a T^4 V */
+                {
+                    double rho = CellP[i].Density*All.cf_a3inv, T = rt_lte_gas_temperature(CellP[i].InternalEnergy, rho);
+                    CellP[i].Rad_E_gamma[k] = (e_lte_ic > 0) ? e_lte_ic : (4.*5.670374e-5/C_LIGHT_CGS) / UNIT_PRESSURE_IN_CGS * T*T*T*T * P[i].Mass / rho;
+                }
 #endif
 #ifdef RT_EVOLVE_ENERGY
                 CellP[i].Rad_E_gamma_Pred[k] = CellP[i].Rad_E_gamma[k]; 
@@ -1413,6 +1445,105 @@ void rt_init_intensity_directions(void)
 }
 #endif
 
+
+#ifdef RT_LTE_GREY
+/***********************************************************************************************************/
+/* RT_LTE_GREY: the grey band in local thermodynamic equilibrium with the gas */
+/***********************************************************************************************************/
+#define RT_LTE_A_RAD_CODE ((4.*5.670374e-5/C_LIGHT_CGS) / UNIT_PRESSURE_IN_CGS) /* radiation constant a = 4 sigma/c [code energy density / K^4] */
+
+double rt_lte_gas_temperature(double u, double rho) /* specific internal energy and density, physical code units */
+{
+    u = DMAX(u, 0.);
+    if(All.LTE_HeatCapacity_Alpha_cgs > 0) {return sqrt(sqrt(rho*u*UNIT_PRESSURE_IN_CGS / All.LTE_HeatCapacity_Alpha_cgs));} /* rho u = alpha T^4 */
+    return All.LTE_MeanMolecularWeight * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS * u;
+}
+
+double rt_lte_kappa(int which, double rho, double T) /* which = 0: absorption, 1: scattering. kappa0 (rho/rho0)^a (T/T0)^b in code units */
+{
+    double k0 = which ? All.LTE_Kappa_Scat_cgs : All.LTE_Kappa_Abs_cgs, a = which ? All.LTE_Kappa_Scat_RhoExponent : All.LTE_Kappa_Abs_RhoExponent, b = which ? All.LTE_Kappa_Scat_TExponent : All.LTE_Kappa_Abs_TExponent;
+    if(k0 <= 0) {return 0;}
+    if(a != 0) {k0 *= pow(rho*UNIT_DENSITY_IN_CGS / All.LTE_Kappa_Rho0_cgs, a);}
+    if(b != 0) {k0 *= pow(DMAX(T, 1.e-10*All.LTE_Kappa_T0) / All.LTE_Kappa_T0, b);}
+    return k0 * UNIT_SURFDEN_IN_CGS;
+}
+
+/* Exchange between gas cell i and its band energy E (physical, code units, after this step's transport) over dt:
+     dE/dt = c_r kappa_a rho (a T^4 V - E),   d(M u)/dt = -(c/c_r) dE/dt,
+   i.e. the band emits and absorbs at the reduced rate and the gas at the true one, so that M u + (c/c_r) E is conserved and the
+   equilibrium a T^4 V = E does not depend on c_r. With eps = c_r/c, w = u + E/(eps M) is fixed and the gas obeys
+   d(u - u_eq)/dt = -Lambda(u) (u - u_eq), Lambda > 0, with kappa_a evaluated at T(u) along the solution. This is integrated
+   exactly up to quadrature: in s = ln|u - u_eq| the time is the integral of ds/Lambda, taken with 5-point Gauss-Legendre panels
+   over which ln Lambda changes by at most 0.25. Sets the gas specific energy (mode 0: conserved, else predicted) and returns
+   the band energy. */
+double rt_lte_exchange(int i, double E, double dt, int mode, struct gas_cell_data *cell)
+{
+    double rho = cell[i].Density*All.cf_a3inv, M = cell[i].Mass, eps = C_LIGHT_CODE_REDUCED/C_LIGHT_CODE;
+    double u0 = (mode==0) ? cell[i].InternalEnergy : cell[i].InternalEnergyPred;
+    if(!(dt > 0) || !(M > 0) || !(rho > 0) || !(E >= 0) || !(u0 >= 0) || !(All.LTE_Kappa_Abs_cgs > 0)) {return E;}
+    double w = u0 + E/(eps*M), a_rad = RT_LTE_A_RAD_CODE, alpha = All.LTE_HeatCapacity_Alpha_cgs / UNIT_PRESSURE_IN_CGS, A = 0, u_eq;
+    int ideal = (alpha <= 0);
+    if(ideal) /* u_eq solves A u^4 + eps u = eps w; both starting values are above the root, where Newton descends monotonically */
+    {
+        double th = All.LTE_MeanMolecularWeight * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS; A = a_rad*th*th*th*th/rho;
+        u_eq = DMIN(w, sqrt(sqrt(eps*w/A)));
+        int it; for(it=0; it<200; it++) {double du = (A*u_eq*u_eq*u_eq*u_eq + eps*(u_eq-w)) / (4.*A*u_eq*u_eq*u_eq + eps); u_eq -= du; if(!(fabs(du) > 1.e-15*u_eq)) {break;}}
+    } else {u_eq = eps*w / (eps + a_rad/alpha);} /* rho u = alpha T^4: linear */
+    double x0 = u0 - u_eq; if(x0 == 0) {return E;}
+    double sgn = (x0 > 0) ? 1. : -1., s = log(fabs(x0)), t_rem = dt, b_T = All.LTE_Kappa_Abs_TExponent * (ideal ? 1. : 0.25);
+    auto h_of = [&](double u) {return ideal ? eps + A*(u*u*u + u*u*u_eq + u*u_eq*u_eq + u_eq*u_eq*u_eq) : eps + a_rad/alpha;}; /* (eps w - eps u - a T^4/rho) / (u_eq - u) */
+    auto Lam = [&](double s_) {double u = u_eq + sgn*exp(s_); return C_LIGHT_CODE * rho * rt_lte_kappa(0, rho, rt_lte_gas_temperature(u, rho)) * h_of(u);};
+    auto panel = [&](double s_hi, double width) { /* integral of ds/Lambda over [s_hi - width, s_hi], 5-point Gauss-Legendre */
+        const double xg[5] = {-0.9061798459386640, -0.5384693101056831, 0., 0.5384693101056831, 0.9061798459386640};
+        const double wg[5] = {0.2369268850561891, 0.4786286704993665, 0.5688888888888889, 0.4786286704993665, 0.2369268850561891};
+        double sum = 0; int m; for(m=0;m<5;m++) {sum += wg[m] / Lam(s_hi - 0.5*width*(1. + xg[m]));}
+        return 0.5*width*sum;};
+    {double L_start = Lam(s); if(!(L_start > 0) || !isfinite(L_start)) {return E;}}
+    int n; for(n=0; n<100000; n++)
+    {
+        double xs = exp(s), u = u_eq + sgn*xs, L0 = Lam(s);
+        double dh = ideal ? A*(3.*u*u + 2.*u*u_eq + u_eq*u_eq) : 0, slope = xs * fabs(dh/h_of(u) + b_T/DMAX(u, MIN_REAL_NUMBER)); /* |d ln Lambda / ds| */
+        if(slope < 1.e-9) {s -= L0 * t_rem; break;} /* Lambda is constant from here on (slope falls as e^s): exponential decay */
+        double width = 0.25/slope, I_full = panel(s, width);
+        if(I_full < t_rem) {t_rem -= I_full; s -= width; continue;}
+        double lo = 0, hi = width, d = DMIN(L0*t_rem, width); int it; /* the remaining time ends inside this panel */
+        for(it=0; it<60; it++)
+        {
+            double F = panel(s, d) - t_rem; if(F > 0) {hi = d;} else {lo = d;}
+            if(fabs(F) <= 1.e-13*t_rem || (hi - lo) <= 1.e-15*(1. + fabs(s))) {break;}
+            double dn = d - F*Lam(s - d); d = (dn > lo && dn < hi) ? dn : 0.5*(lo + hi);
+        }
+        s -= d; break;
+    }
+    double u1 = u_eq + sgn*exp(s), E1 = E - eps*M*(u1 - u0);
+    if(E1 < 0) {E1 = 0; u1 = w;}
+    if(mode==0) {cell[i].InternalEnergy = u1;} else {cell[i].InternalEnergyPred = u1;}
+    return E1;
+}
+
+/* the closed-system ledger, written by task 0 to <OutputDir>/rt_lte_ledger.txt at each sync point where every gas cell is active:
+   time, sum M u, sum M v^2/2, sum E_band (code units) and E_thermal + E_kinetic + (c/c_r) E_band */
+void rt_lte_ledger_report(void)
+{
+    double loc[5] = {0,0,0,0,0}, glob[5]; int i;
+    for(i=0;i<NumPart;i++)
+    {
+        if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+        loc[0] += P[i].Mass * CellP[i].InternalEnergy; loc[1] += 0.5 * P[i].Mass * P[i].Vel.norm_sq() * All.cf_a2inv;
+        loc[2] += CellP[i].Rad_E_gamma[RT_FREQ_BIN_GENERIC_USER_FREQ]; loc[3] += 1; if(TimeBinActive[P[i].TimeBin]) {loc[4] += 1;}
+    }
+    MPI_Reduce(loc, glob, 5, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask != 0 || glob[4] < glob[3]) {return;}
+    static FILE *fd = NULL;
+    if(!fd)
+    {
+        char buf[MAX_PATH_BUFFERSIZE_TOUSE]; snprintf(buf, MAX_PATH_BUFFERSIZE_TOUSE, "%srt_lte_ledger.txt", All.OutputDir);
+        if(!(fd = fopen(buf, "a"))) {return;}
+        fprintf(fd, "# time E_thermal E_kinetic E_band E_thermal+E_kinetic+(c/c_r)E_band   (code units)\n");
+    }
+    fprintf(fd, "%.17g %.17g %.17g %.17g %.17g\n", All.Time, glob[0], glob[1], glob[2], glob[0] + glob[1] + glob[2]*(C_LIGHT_CODE/C_LIGHT_CODE_REDUCED)); fflush(fd);
+}
+#endif
 
 /***********************************************************************************************************/
 /* optional routine to distribute cooling or other sources from gas: currently empty */

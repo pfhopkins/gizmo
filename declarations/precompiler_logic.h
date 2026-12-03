@@ -1112,6 +1112,14 @@
 #if defined(RT_GREY_ABSORBER_TEST) && !defined(RT_GENERIC_USER_FREQ)
 #define RT_GENERIC_USER_FREQ /* the grey test band */
 #endif
+#if defined(RT_LTE_GREY) /* one grey band in LTE with an ideal gas: no thermochemistry, no other bands */
+#if !defined(RT_M1) || defined(COOLING) || defined(GALSF) || defined(RT_GREY_ABSORBER_TEST) || defined(RT_INFRARED) || defined(RT_CHEM_PHOTOION) || defined(RT_NUV) || defined(RT_OPTICAL_NIR) || defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER) || defined(RT_FREEFREE) || defined(RT_SOFT_XRAY) || defined(RT_HARD_XRAY) || defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(RT_ISRF_BACKGROUND) || defined(EOS_GAMMA_VARIABLE) || defined(TRANSPORT_SUBCYCLE)
+#error "RT_LTE_GREY needs RT_M1 and is its own band: not with COOLING, GALSF, TRANSPORT_SUBCYCLE, a variable adiabatic index, or any other radiation band"
+#endif
+#ifndef RT_GENERIC_USER_FREQ
+#define RT_GENERIC_USER_FREQ /* the LTE band */
+#endif
+#endif
 #ifndef RT_GENERIC_USER_FREQ
 #define RT_FREQ_BIN_GENERIC_USER_FREQ (RT_FREQ_BIN_FREEFREE+0)
 #else
