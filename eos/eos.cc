@@ -328,7 +328,7 @@ double Get_Gas_Molecular_Mass_Fraction(int i, double temperature, double neutral
     if(temperature > 3.e5) {return 0;} else {T=temperature;} // approximations below not designed for high temperatures, should simply give null
     xH0 = DMIN(DMAX(neutral_fraction,0.),1.); // get neutral fraction [given by call to this program]
     x_e = DMIN(DMAX(free_electron_ratio,0.),2.); // get free electron ratio [number per H nucleon]
-    nH_cgs = cell[i].Density*All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; // get nH defined as number of nucleons per cm^3
+    nH_cgs = HYDROGEN_MASSFRAC * cell[i].Density*All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; // number density of hydrogen nuclei, which the fractions above and the estimators below are relative to
     Z_Zsol=1; urad_G0=1; // initialize metal and radiation fields. will assume solar-Z and spatially-uniform Habing field for incident FUV radiation unless reset below.
 #ifdef METALS
     Z_Zsol = pp[i].Metallicity[0]/All.SolarAbundances[0]; // metallicity in solar units [scale to total Z, since this mixes dust and C opacity], and enforce a low-Z floor to prevent totally unphysical behaviors at super-low Z [where there is still finite opacity in reality; e.g. Kramer's type and other opacities enforce floor around ~1e-3]
@@ -384,8 +384,8 @@ double Get_Gas_Molecular_Mass_Fraction(int i, double temperature, double neutral
         double fH2_min = fH2; // we have just calculated fH2 with -no- molecular self-shielding, so this number can only go up from here
         // calculate a bundle of variables we will need below, to account for the velocity-gradient Sobolev approximation and slab attenuation of G0 //
         double dx_cell = pp[i].Get_Particle_Size() * All.cf_atime; // cell size
-        double surface_density_H2_0 = 5.e14 * PROTONMASS_CGS, x_exp_fac=0.00085, w0=0.2; // characteristic cgs column for -molecular line- self-shielding
-        double surface_density_local = xH0 * cell[i].Density * All.cf_a3inv * dx_cell * UNIT_SURFDEN_IN_CGS; // this is -just- the [neutral] depth through the local cell/slab. that's closer to what we want here, since G0 is -already- attenuated in the pre-processing step!
+        double surface_density_H2_0 = 5.e14 * 2.*PROTONMASS_CGS, x_exp_fac=0.00085, w0=0.2; // mass column of the characteristic H2 column [5e14 molecules per cm^2] for -molecular line- self-shielding
+        double surface_density_local = HYDROGEN_MASSFRAC * xH0 * cell[i].Density * All.cf_a3inv * dx_cell * UNIT_SURFDEN_IN_CGS; // this is -just- the [neutral hydrogen] mass depth through the local cell/slab. that's closer to what we want here, since G0 is -already- attenuated in the pre-processing step!
         double v_thermal_rms = 0.111*sqrt(T); // sqrt(3*kB*T/2*mp), since want rms thermal speed of -molecular H2- in kms
         double gradv=cell[i].velocity_gradient_norm();
         double dv_turb=gradv*dx_cell*UNIT_VEL_IN_KMS; // delta-velocity across cell
@@ -572,7 +572,11 @@ void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data 
 #ifdef METALS
     f_dustgas = 0.5 * pp[i].Metallicity[0] * return_dust_to_metals_ratio_vs_solar(i,0, pp, cell); // appropriate dust-to-metals ratio
 #endif
+#ifdef COOLING
+    double temperature = cell[i].Temperature; // the gas temperature the EOS last computed from the current internal energy and chemistry
+#else
     double temperature = mean_molecular_weight * (cell[i].gamma_eos_value()-1.) * U_TO_TEMP_UNITS * cell[i].InternalEnergyPred; // will use appropriate EOS to estimate temperature
+#endif
     // now everything should be fully-determined (given the inputs above and the known properties of the gas) //
     double m_neutral = mean_molecular_weight; // in units of the proton mass
     double ag01 = a_grain_micron/0.1, m_grain = 7.51e9 * ag01*ag01*ag01; // grain mass [internal density =3 g/cm^3]

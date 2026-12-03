@@ -1626,7 +1626,7 @@ double dust_dE_cooling(int i, double Tgas, double Tdust, double* Tdust_fixedpoin
 
 /* Returns the dust cooling rate LambdaDust in erg s^-1 cm^3, accounting for dust emission */
 double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_cell_data *cell){
-    double Tdust, T_lower, T_upper, dE, dE1, dE2, dE_lower, dE_upper, dE_guess, dTdust_tol=1e-6;
+    double Tdust, T_lower, T_upper, dE, dE_lower, dE_upper, dE_guess, dTdust_tol=1e-6;
     double Tdust_fixedpoint_1, Tdust_fixedpoint_2, dummy;
     COOL_ITER_COUNT(6);
     auto dE_of_dTdust = [&](double dTdust) {return dust_dE_cooling(i, T, T+dTdust, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell);}; // solved in Tdust-T: LambdaDust ~ (T-Tdust) needs the difference resolved, not just Tdust
@@ -1640,22 +1640,15 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
     if(Tdust_fixedpoint_1 <= 0) {Tdust_fixedpoint_1 = T;} // this means overshot to <0 from dust-gas coupling term, so set to equilibrium with gas temp as a guess
     if(Tdust_fixedpoint_1 > MAX_DUST_TEMP) {Tdust_fixedpoint_1 = MAX_DUST_TEMP;} // cap the guess
     if(Tdust_fixedpoint_2 > MAX_DUST_TEMP) {Tdust_fixedpoint_2 = MAX_DUST_TEMP;} // cap the guess
-    /* a fixed point capped at the ceiling is not a usable start: it sits above the unstable upper root of a two-root residual */
-    if(Tdust_fixedpoint_1 > 0 && Tdust_fixedpoint_1 < MAX_DUST_TEMP) {dE1 =  dust_dE_cooling(i, T, Tdust_fixedpoint_1, &dummy, &dummy, pp, cell);} else {dE1 = MAX_REAL_NUMBER;}
-    if(Tdust_fixedpoint_2 > 0 && Tdust_fixedpoint_2 < MAX_DUST_TEMP) {dE2 =  dust_dE_cooling(i, T, Tdust_fixedpoint_2, &dummy, &dummy, pp, cell);} else {dE2 = MAX_REAL_NUMBER;}
+    // distance to the fixed-point estimates: sets the size of the first bracketing step
+    double fixedpoint_error = DMIN(fabs(Tdust-Tdust_fixedpoint_2), fabs(Tdust-Tdust_fixedpoint_1))/Tdust;
 
-    // error estimate of the fixed-point guesses, used for bracketing below
-    double fixedpoint_error = DMIN(fabs(Tdust-Tdust_fixedpoint_2), fabs(Tdust-Tdust_fixedpoint_1))/Tdust; 
-    /* a guess is admitted only on the side of the entry temperature toward which the dust is moving (net heating: above it;
-       net cooling: below it). The equilibrium solve stands in for a dust temperature evolving with finite heat capacity, which
-       reaches the first equilibrium in its direction and cannot cross it; a radiative-equilibrium guess sitting at the unstable
-       root between the dusty and the sublimated branches would otherwise capture a cell entering from the sublimated side. */
-    const double Td_entry = Tdust, dE_entry = dE;
-    auto on_entry_branch = [&](double Tg) {return (dE_entry > 0) ? (Tg > Td_entry) : (Tg < Td_entry);};
-    if(on_entry_branch(Tdust_fixedpoint_1) && fabs(dE1) < fabs(dE)){Tdust = Tdust_fixedpoint_1; dE=dE_guess=dE1;}
-    if(on_entry_branch(Tdust_fixedpoint_2) && fabs(dE2) < fabs(dE)){Tdust = Tdust_fixedpoint_2; dE=dE_guess=dE2;}
-    
-    /* bracketing the dust temperature. Both directions are bounded: unbounded, the cooling-side
+    /* bracketing the dust temperature, stepping from the entry temperature in the direction of the net heating. The
+       equilibrium solve stands in for a dust temperature evolving with finite heat capacity, which reaches the first
+       equilibrium in its direction and cannot cross it, so the search must not jump: not to a fixed-point guess, not across
+       an opacity-zone boundary (the residual can change sign just short of one and again just past it), and by at most a
+       factor 1.25 per step either way (wider steps cross both roots of a narrow pair, e.g. near sublimation).
+       Both directions are bounded: unbounded, the cooling-side
        loop underflows Tdust to zero and spins forever when dE never crosses zero -- a hung rank.
        The floor is also physical: dust cannot radiatively cool below the ambient radiation bath. */
     int n_iter = 0;
@@ -1667,10 +1660,10 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
         dE_upper = dE_guess;
         while(dE < 0 && Tdust > Tdust_floor && n_iter < MAXITER) {
             T_upper = Tdust; dE_upper = dE; /* keep the bracket tight */
-            Tdust *= scalefac; Tdust = DMAX(Tdust,Tdust_floor);
+            Tdust = dust_opacity_zone_clip(Tdust, DMAX(Tdust*scalefac, Tdust_floor));
             dE = dE_of_dTdust(Tdust-T);
             if(dE==0){break;}
-            scalefac *= 0.9;
+            scalefac = DMAX(0.8, scalefac*0.9);
             n_iter++;
         }
         if(dE < 0) { /* could not bracket downward: equilibrium is at/below the radiation-bath floor, or the cap was hit. Warn only on the cap -- the floor is a physical outcome */
@@ -1683,7 +1676,7 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
         double scalefac = DMIN(1.1, 1+fixedpoint_error);
         while(dE > 0 && Tdust < MAX_DUST_TEMP && n_iter < MAXITER) {
             T_lower = Tdust; dE_lower = dE; /* keep the bracket tight */
-            Tdust *= scalefac; Tdust = DMIN(Tdust,MAX_DUST_TEMP);
+            Tdust = dust_opacity_zone_clip(Tdust, DMIN(Tdust*scalefac, MAX_DUST_TEMP));
             dE = dE_of_dTdust(Tdust-T);
             if(dE==0){break;}
             scalefac = DMIN(1.25, scalefac*1.1);
@@ -1701,7 +1694,11 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
     if(dE_lower * dE_upper > 0) {PRINT_WARNING("Failed to bracket Tdust solution for ID=%lld T=%g T_lower=%g T_upper=%g dE_lower=%g dE_upper=%g\n", (long long)(long long)i /* particle index */, T, T_lower,T_upper, dE_lower, dE_upper);}
 
     if(dE!=0){  // root-solve for Tdust
-        Tdust = brent_rootfind(dE_of_dTdust, T_lower-T, T_upper-T, dE_lower, dE_upper, dTdust_tol, 1.e-12*T, MAXITER).x + T; /* the absolute tolerance, on the temperature scale, ends the solve when the root is at Tdust = T, where a relative one is zero */
+        /* solved in Tdust-T, with the tolerance relative to the smaller of |T-Tdust| and Tdust: in hot gas |T-Tdust| >> Tdust, and a
+           tolerance relative to it alone leaves Tdust itself unresolved. The absolute tolerance, on the temperature scale, ends the
+           solve when the root is at Tdust = T, where a relative one is zero */
+        double rel_tol = dTdust_tol * DMIN(1., T_lower / DMAX(fabs(T_lower-T), fabs(T_upper-T)));
+        Tdust = brent_rootfind(dE_of_dTdust, T_lower-T, T_upper-T, dE_lower, dE_upper, rel_tol, 1.e-12*T, MAXITER).x + T;
     }
     double LambdaDust = gas_dust_heating_coeff(i,T,Tdust, pp, cell) * (T-Tdust);
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(COOLING)
@@ -1789,7 +1786,7 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
 	T_upper = DMIN(Tmax,Tdust), dEdt_upper = dEdt_guess; 
 	while(dEdt<0 && Tdust > Tdust_floor && n_iter < MAXITER) {
 	    T_upper = Tdust; dEdt_upper = dEdt; /* keep the bracket tight */
-	    Tdust *= scalefac; Tdust = DMAX(Tdust,Tdust_floor);
+	    Tdust = dust_opacity_zone_clip(Tdust, DMAX(Tdust*scalefac, Tdust_floor)); /* never step across an opacity-zone boundary: a root can sit just short of one */
 	    dEdt = dust_dEdt(i,T,Tdust,dust_absorption_rate,fdustmet_init, pp, cell);
         if(dEdt==0){return Tdust;}
 	    scalefac *= 0.9; 
@@ -1808,7 +1805,7 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
 	scalefac = 1.1;
 	while(dEdt>0 && Tdust < Tmax && n_iter < MAXITER) {
 	    T_lower = Tdust; dEdt_lower = dEdt; /* keep the bracket tight */
-	    Tdust *= scalefac; Tdust = DMIN(Tdust,Tmax);
+	    Tdust = dust_opacity_zone_clip(Tdust, DMIN(Tdust*scalefac, Tmax));
 	    dEdt = dust_dEdt(i,T,Tdust,dust_absorption_rate,fdustmet_init, pp, cell);
         if(dEdt==0){return Tdust;}
 	    scalefac *= 1.1; 
@@ -1824,12 +1821,17 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
        temperature, where this secant iteration proved more robust. */
 
     /* secant iterations on the bracket tightened above, bisection as the fallback. Convergence is on the bracket
-       width: a step-size test cannot tell a converged secant step from one that stalled on a bracket end. */
+       width: a step-size test cannot tell a converged secant step from one that stalled on a bracket end. The width is
+       taken to 1e-12 of Tdust: with a looser stop the answer depends on the path to it, so inputs differing in the last
+       bit (as between runs on different numbers of ranks) gave dust temperatures differing by up to the tolerance. A
+       secant step shorter than half the tolerance is lengthened to that, toward the root, so the bracket closes from the
+       other side instead of creeping in by bisection. */
     T_old = T_lower; double dEdt_old = dEdt_lower; Tdust = T_upper; dEdt = dEdt_upper;
-    double Tdust_reltol = 1.e-4;
-    while((T_upper - T_lower) > DMAX(1.e-12*T_upper, DMIN(Tdust_reltol * T_upper, 1.e-3 * DMIN(fabs(T - T_lower), fabs(T - T_upper))))) /* resolve Tdust to 1e-4 AND T-Tdust (the coupling term) to 1e-3 */
+    const double Tdust_reltol = 1.e-12;
+    while((T_upper - T_lower) > Tdust_reltol * T_upper)
     {
         T_secant = Tdust - dEdt * (Tdust - T_old) / (dEdt - dEdt_old);
+        if(fabs(T_secant - Tdust) < 0.5 * Tdust_reltol * T_upper) {T_secant = Tdust + ((dEdt > 0) ? 0.5 : -0.5) * Tdust_reltol * T_upper;}
         if(T_secant > T_lower && T_secant < T_upper && fabs(T_secant - Tdust) < 0.5*(T_upper - T_lower)) {
             T_old = Tdust; dEdt_old = dEdt; Tdust = T_secant;
         } else { // secant step left the bracket or stopped moving: bisect in log space instead

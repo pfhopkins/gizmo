@@ -10,6 +10,28 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 
+#ifdef EOS_CACHE_AUDIT
+/* Test aid (opt-in): when timesteps are set, compare each active gas cell's cached pressure with a fresh equation-of-state
+   call on a copy of the cell. A cell whose energy or density was set without refreshing its cache is counted as stale. */
+static long long eos_cache_audit_n[2] = {0, 0}; static double eos_cache_audit_worst = 0;
+static void eos_cache_audit(int report)
+{
+    for(int i : ActiveParticleList)
+    {
+        if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+        struct gas_cell_data c = CellP[i]; struct particle_data p = P[i]; set_eos_pressure(0, &p, &c);
+        double rel = fabs(CellP[i].Pressure / c.Pressure - 1); eos_cache_audit_n[0]++;
+        if(rel > 1.e-6) {eos_cache_audit_n[1]++;}
+        if(rel > eos_cache_audit_worst) {eos_cache_audit_worst = rel;}
+    }
+    if(report)
+    {
+        long long n[2]; double w; MPI_Allreduce(eos_cache_audit_n, n, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD); MPI_Allreduce(&eos_cache_audit_worst, &w, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("EOS_CACHE_AUDIT checked=%lld stale=%lld worst_rel=%.3e\n", n[0], n[1], w);}
+    }
+}
+#endif
+
 #ifdef ENERGY_BUDGET_DIAGNOSTIC
 /*! Total gas energy, reported ONLY at full synchronization (HighestActiveTimeBin ==
     HighestOccupiedTimeBin) -- the only point where Vel and InternalEnergy share a clock and the sum is
@@ -149,6 +171,9 @@ void run(void)
 
         if((All.Ti_Current >= TIMEBASE) || (All.Time > All.TimeMax)) /* check whether we reached the final time */
         {
+#ifdef EOS_CACHE_AUDIT
+            eos_cache_audit(1);
+#endif
             if(ThisTask == 0) {printf("\nFinal time=%g reached. Simulation ends.\n", All.TimeMax);}
             restart(0); /* write a restart file to allow continuation of the run for a larger value of TimeMax */
             if(All.Ti_lastoutput != All.Ti_Current) {savepositions(All.SnapshotFileCount++);} /* make a snapshot at the final time in case none has produced at this time; this will be overwritten if All.TimeMax is increased and the run is continued */
@@ -161,6 +186,9 @@ void run(void)
            other ranks' copies only here, one step later. */
         force_flush_motion_bounds();
 
+#ifdef EOS_CACHE_AUDIT
+        eos_cache_audit(0);
+#endif
         find_timesteps();		/* find-timesteps */
 #ifdef HERMITE_INTEGRATION
         HermiteOnlyFlag = 1;
