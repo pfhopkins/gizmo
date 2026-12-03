@@ -16,6 +16,8 @@ cooling_onezone_driver.cc against its objects, and calls the production routines
   H2 estimator  the equilibrium estimator of the molecular fraction (COOL_MOLECFRAC=5, in a cooling build without the
                 non-equilibrium network) solves the same balance in closed form, with its own dust abundance, cosmic-ray
                 rate and shielding weight, for the cell's own column.
+  ionized EOS   pressure and internal energy count the same particles: P/(rho u) = 2/3 for monatomic gas, ionized
+                or not.
 No simulation is run; the three builds are the only slow part.
 """
 
@@ -80,6 +82,14 @@ def test_cooling_stops_at_floor():
     r = _run((), "docool", cases, min_gas_temp=10)
     print("\nnH, T, dt, u_new/u_floor: " + "  ".join("(%g, %g, %g): %.4g" % tuple(x[:4]) for x in r))
     assert np.all(r[:, 3] >= 1 - 1e-10), "DoCooling returned an energy below the floor: u/u_floor = %.3g" % r[:, 3].min()
+
+
+def test_pressure_counts_the_particles_of_the_energy():
+    # the 3e-4 left in ionized gas is the electron mass, which u's denominator includes
+    cases = [(1.0, 1e6, 1e-5), (100.0, 1e5, 1e-5), (100.0, 3e4, 1e-5), (100.0, 5000.0, 1e-5)]
+    r = _run((), "eos", cases)
+    print("\nT, n_e/n_H, P/(rho u): " + "  ".join("(%g, %.3g): %.5f" % (x[1], x[2], x[3]) for x in r))
+    assert np.all(np.abs(r[:, 3] - 2.0 / 3.0) < 2e-3), "P/(rho u) = %.4f for monatomic gas (should be 2/3)" % r[np.argmax(np.abs(r[:, 3] - 2.0 / 3.0)), 3]
 
 
 
