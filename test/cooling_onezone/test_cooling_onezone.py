@@ -7,6 +7,8 @@ cooling_onezone_driver.cc against its objects, and calls the production routines
                 dust is destroyed in hot gas, and what is left is the same H/He/metal cooling in both builds.
   floor         a cell that is still cooling at the temperature floor ends the step at the floor, whatever the
                 timestep (non-RT build with MinGasTemp = 10 K, where dense gas is still cooling at the floor).
+  stiff step    a cell that cools by a large factor in one step lands on the root of the implicit equation, not
+                merely within a small fraction of its starting energy.
   H2 formation  in cold atomic gas with no dissociating radiation the molecular mass fraction f = 2 n_H2 / n_H0 grows by
                 grain-surface formation alone, df/dt = 2 R n_H (1 - f), with R the grain coefficient of the network
                 (Glover & Jappsen 2007) and n_H the density of hydrogen nuclei, X rho / m_p.
@@ -83,6 +85,15 @@ def test_cooling_stops_at_floor():
     r = _run((), "docool", cases, min_gas_temp=10)
     print("\nnH, T, dt, u_new/u_floor: " + "  ".join("(%g, %g, %g): %.4g" % tuple(x[:4]) for x in r))
     assert np.all(r[:, 3] >= 1 - 1e-10), "DoCooling returned an energy below the floor: u/u_floor = %.3g" % r[:, 3].min()
+
+
+def test_stiff_cooling_step_lands_on_root():
+    cases = [(nH, 1e6, dt) for nH, dt in ((1e4, 1e-4), (1e4, 1e-3), (1e6, 1e-6), (1e6, 1e-5), (1e6, 1e-4), (1e6, 1e-3))]
+    r = _run((), "docool", cases)
+    assert np.all(r[:, 4] > 0), "reference root not found"
+    ratio = r[:, 3] / r[:, 4]
+    print("\nnH, dt, u_root/u_floor, u_new/u_root: " + "  ".join("(%g, %g) %.3g: %.4g" % (x[0], x[2], x[4], q) for x, q in zip(r, ratio)))
+    assert np.all(np.abs(ratio - 1) < 0.05), "DoCooling missed the root of its implicit equation by up to a factor %.3g" % ratio[np.argmax(np.abs(ratio - 1))]
 
 
 def test_pressure_counts_the_particles_of_the_energy():
