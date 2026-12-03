@@ -197,15 +197,14 @@ int chem_cell_parse(const char* text, ChemCell& c, ChemCellEntry& e)
     return bad;
 }
 
-// audit R10 switch: 1 = keep the Fortran "last RHS evaluation wins" semantics
+// audit R10 switch (test only): TEST_SGCHEM_LEGACY_LAMBDA keeps the Fortran "last RHS evaluation wins" semantics
 static int chem_legacy_lambda()
 {
-    static int cached = -1;
-    if (cached < 0) {
-        const char* e = std::getenv("CHEMCXX_LEGACY_LAMBDA");
-        cached = (e && e[0] == '1') ? 1 : 0;
-    }
-    return cached;
+#ifdef TEST_SGCHEM_LEGACY_LAMBDA
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 static inline int rhs_dispatch(double t, const double* y, double* ydot, ChemCell& c)
@@ -865,7 +864,7 @@ out:
         // snapshots and in every "why did this cell cool" post-mortem.
         // One extra RHS evaluation at the ACCEPTED (t_end, y) fixes that.
         // Cost: one RHS per cell call, ~0.4% of the ~240 evaluations a typical
-        // call already makes.  Set CHEMCXX_LEGACY_LAMBDA=1 to restore the
+        // call already makes.  Config TEST_SGCHEM_LEGACY_LAMBDA restores the
         // Fortran semantics for a bit-comparable A/B (DEVIATIONS D-19).
         if (!chem_legacy_lambda()) {
             double ydot_final[CHEM_NSPEC_MAX];

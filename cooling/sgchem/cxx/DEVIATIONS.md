@@ -448,7 +448,7 @@ at 1e-12; RHS ydot vs `rate_eq` at <= 4e-15 over 3960 states; one-zone A/B (87 p
 G0 0.1-17, Z 0.1-1, atomic and molecular starts, 300 Myr) final T within 2.3e-3, trajectory 3.6e-3.
 
 Also fixed: `chem_backend_fortran.cc` declared /gamma_data/ with the pre-netab_x size (250000),
-so the Fortran-bound gamma/eh2 view (goldens, `CHEMCXX_TABLES=fortran`) was misaligned.
+so the Fortran-bound gamma/eh2 view (goldens, `TEST_SGCHEM_FORTRAN_TABLES` (was env `CHEMCXX_TABLES=fortran`)) was misaligned.
 
 ## D-26. (2026-10-21) element/charge conservation fixes, both backends (Uli ruling: fix all)
 - nets 15/16: free H excludes HCO+ and 3 H3+ (floored at 0, H3+ NOT capped: capping zeroed H3+ in fully

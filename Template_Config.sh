@@ -699,6 +699,8 @@
 # ----- Particle IDs
 #TEST_FOR_IDUNIQUENESS             # explicitly check if particles have unique id numbers (only use for special behaviors)
 #TEST_RESTART_AT_STEP=N           # test hook: write restart files after sync-point N and stop (fresh start or snapshot restart, not a restart from restart files)
+#TEST_SGCHEM_LEGACY_LAMBDA        # test only, C++ SGChem backend: keep the Fortran "last RHS evaluation wins" semantics of the cooling rate (audit R10; was env CHEMCXX_LEGACY_LAMBDA=1)
+#TEST_SGCHEM_FORTRAN_TABLES       # golden harness only (chem_backend_c_api.cc, -D at its build): view the Fortran /coolr/ tables instead of the C++ table build (was env CHEMCXX_TABLES=fortran); a GIZMO build stops
 #ASSIGN_NEW_IDS                    # assign IDs on startup instead of reading from ICs
 #NO_CHILD_IDS_IN_ICS               # IC file does not have child IDs: do not read them (used for compatibility with snapshot restarts from old versions of the code)
 # --------------------

@@ -126,7 +126,7 @@ C++ leaves no longer write COOLR as a side effect → cxx re-enters every step
 with the stale initial guess (10 K). The GIZMO ON path is NOT affected
 (chem_evolve_cxx does round-trip tdust); this is a harness defect that
 contaminates precisely the dust-coupled corner. Ruled out by direct test:
-`CHEMCXX_TABLES=fortran` and `CHEMCXX_LEGACY_LAMBDA=1` both leave the corner
+`TEST_SGCHEM_FORTRAN_TABLES` (was env `CHEMCXX_TABLES=fortran`) and `TEST_SGCHEM_LEGACY_LAMBDA` (was env `CHEMCXX_LEGACY_LAMBDA=1`) both leave the corner
 result bit-identical — the drift is in the kernel/tdust layer, not tables or
 the lambda deviation.
 
@@ -150,7 +150,7 @@ DEVIATIONS.md cites "D-19" twice (R10 bullet, cvode_driver comment) — there is
 no D-19 section. Worse, the KEPT bullet says "R10 is NOT applied … lambda keeps
 the Fortran last-RHS-evaluation-wins semantics", while `cvode_driver.cc`'s
 **default** DOES apply the R10 redesign (extra RHS evaluation at the accepted
-state; legacy only via `CHEMCXX_LEGACY_LAMBDA=1`). The acceptance numbers were
+state; legacy only via `TEST_SGCHEM_LEGACY_LAMBDA` (was env `CHEMCXX_LEGACY_LAMBDA=1`)). The acceptance numbers were
 produced with the non-legacy default. Measured: in one-zone the toggle is
 bit-neutral for the trajectory (verified — cold corner identical), but under
 GIZMO ON the extra eval changes the published `DustTemp` and the next step's
@@ -159,8 +159,8 @@ fix the KEPT bullet, and decide the default consciously.
 
 ### F7 (LOW — hygiene): production-binary behavior depends on undocumented environment variables
 
-`CHEMCXX_TABLES=fortran` flips table provenance, `CHEMCXX_LEGACY_LAMBDA` flips
-driver semantics, `CHEMCXX_DATADIR` redirects data files, `CHEMCXX_VERBOSE`
+`TEST_SGCHEM_FORTRAN_TABLES` (was env `CHEMCXX_TABLES=fortran`) flips table provenance, `TEST_SGCHEM_LEGACY_LAMBDA` flips
+driver semantics, `CHEMCXX_DATADIR` redirected data files (removed: SGCHEMTablesDir, or the in-tree tables in the harness), `CHEMCXX_VERBOSE`
 gates CVODE errors — all read inside the ON path of a science binary. A stray
 sbatch export silently changes physics with only an easily-lost stderr line.
 Before default-ON: freeze these to compile-time choices or log the active

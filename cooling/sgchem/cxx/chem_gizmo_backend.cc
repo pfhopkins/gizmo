@@ -63,8 +63,7 @@ void chem_cxx_tables_init(const struct ChemInitParams* p)
     cfg.dust_to_gas_ratio = p->dust_to_gas_ratio;
     cfg.cosmic_ray_ion_rate = p->cosmic_ray_ion_rate;
     cfg.abhe = g_abhe;
-    const char* dd = std::getenv("CHEMCXX_DATADIR");
-    if (!dd) dd = (p->tables_dir && *p->tables_dir) ? p->tables_dir : "gizmo/cooling/sgchem";
+    const char* dd = (p->tables_dir && *p->tables_dir) ? p->tables_dir : "gizmo/cooling/sgchem";   /* SGCHEMTablesDir only */
     if (chem_cxx_tables_init(cfg, dd)) { int c = 3; sgchem_fatal_(&c); }
 #if CHEMISTRYNETWORK == 18
     if (n18_tables_load(dd)) { int c = 3; sgchem_fatal_(&c); }

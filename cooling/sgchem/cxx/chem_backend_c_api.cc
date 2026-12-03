@@ -18,7 +18,7 @@
 // REFERENCE wrappers the goldens drive side by side).  So in this harness the
 // `cxx` backend differs from the `f77` backend in EVERY layer -- tables,
 // kernels, RHS, integrator.  Set
-//     CHEMCXX_TABLES=fortran
+//     -DTEST_SGCHEM_FORTRAN_TABLES (compile flag of the harness build)
 // to restore the Gate-2 behaviour (view the Fortran tables), which is the way
 // to bisect an A/B difference into "table build" vs "solver".
 
@@ -58,18 +58,16 @@ int chemcxx_init(int net)
 {
     if (net != 5 && net != 15 && net != 16 && net != 17) return 1;
     if (!g_bound) {
-        const char* mode = std::getenv("CHEMCXX_TABLES");
-        if (mode && std::strcmp(mode, "fortran") == 0) {
-            chem_bind_tables(g_tab);
-            std::fprintf(stderr, "[chemcxx] tables: FORTRAN /coolr/ view\n");
-        } else {
-            ChemBuildConfig cfg;
-            chem_bind_build_config(cfg, net);
-            const char* dd = std::getenv("CHEMCXX_DATADIR");
-            if (chem_tables_build(g_tab, cfg, dd ? dd : "gizmo/cooling/sgchem"))
-                return 1;
-            std::fprintf(stderr, "[chemcxx] tables: built in C++ (Gate 3)\n");
-        }
+#ifdef TEST_SGCHEM_FORTRAN_TABLES
+        chem_bind_tables(g_tab);
+        std::fprintf(stderr, "[chemcxx] tables: FORTRAN /coolr/ view\n");
+#else
+        ChemBuildConfig cfg;
+        chem_bind_build_config(cfg, net);
+        if (chem_tables_build(g_tab, cfg, "gizmo/cooling/sgchem"))   /* the in-tree tables (get_stella_tables.sh --into-tree) */
+            return 1;
+        std::fprintf(stderr, "[chemcxx] tables: built in C++ (Gate 3)\n");
+#endif
         g_bound = 1;
     }
     chem_bind_cell(g_cell, g_tab, net);
