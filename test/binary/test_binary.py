@@ -411,13 +411,8 @@ def test_binary(num_mpi_ranks, num_omp_threads, extra_config_flags, request):
     # The growth law distinguishes a bug from discretisation noise, and is asserted only when the
     # drift is large enough for the exponent to be meaningful, so a well-behaved run cannot fail
     # on fitting noise. With the shared timestep normalization the pair's bins fuse and the drift
-    # sits at round-off, so this branch no longer fires for the default variant -- it remains as
-    # the guard for a regression that reintroduces a secular leak.
-    if drift_env > 1e-6 and p_drift >= SECULAR_EXPONENT:
-        pytest.xfail(
-            f"known secular momentum leak: COM drift grows as t^{p_drift:.2f} (>= "
-            f"{SECULAR_EXPONENT}), envelope {drift_env:.3e}. Energy leaks too, t^{p_energy:+.2f}. "
-            f"Two particles, Newtonian at "
-            f"{sep.min()/1e-7:.0f}x the softening, so this is the block-timestep scheme, not "
-            f"the tree or the kernel. Energy is fine (|da/a| ~ t^{p_energy:+.2f})."
-        )
+    # sits at round-off (~1e-14), so this fails only on a regression that reintroduces a secular leak.
+    assert not (drift_env > 1e-6 and p_drift >= SECULAR_EXPONENT), (
+        f"secular momentum leak: COM drift grows as t^{p_drift:.2f} (>= {SECULAR_EXPONENT}), envelope "
+        f"{drift_env:.3e}; energy error grows as t^{p_energy:+.2f}. Two particles, Newtonian at "
+        f"{sep.min()/1e-7:.0f}x the softening, with no external force: the pair's momentum must be conserved.")

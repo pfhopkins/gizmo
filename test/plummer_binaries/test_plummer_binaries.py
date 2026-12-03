@@ -437,8 +437,9 @@ def test_plummer_binaries(num_mpi_ranks, num_omp_threads, extra_config_flags, re
     )
     _plot_summary()
 
-    e0, ke0, pe0 = _total_energy(vel0, mass0, pot0)
-    ef, _, _ = _total_energy(velf, massf, potf)
+    # potential summed at the HermiteSync positions, so it shares a clock with the velocities (see _potential_energy)
+    e0, ke0, pe0 = _total_energy(vel0, mass0, pos=pos0, boxsize=boxsize, periodic=PERIODIC)
+    ef, _, _ = _total_energy(velf, massf, pos=posf, boxsize=boxsize, periodic=PERIODIC)
     rel_e_err = abs(ef - e0) / abs(ke0)
     assert rel_e_err < 0.01, (
         f"Energy not conserved: |dE|/KE_0 = {rel_e_err:.4f} (>1%)  "

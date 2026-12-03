@@ -577,6 +577,9 @@
 #define METALS  // metals should be active for stellar return
 #define SINK_PARTICLES // need to have sink particles active since these are our sink particles
 #define SINK_INTERACT_ON_GAS_TIMESTEP // BH-gas interactions (feedback and accretion) occur with frequency set by the gas timestep
+#if !defined(DOMAIN_ESCAPE_REPAIR) && !defined(DISABLE_DOMAIN_ESCAPE_REPAIR)
+#define DOMAIN_ESCAPE_REPAIR // a tree rebuild that finds particles in other ranks' top-leaves moves just those, rather than decomposing
+#endif
 #define SINK_CALC_DISTANCES // calculate distance to nearest sink in gravity tree
 
 #ifdef SINGLE_STAR_ACCRETION // figure out flags needed for the chosen sink accretion model

@@ -895,7 +895,7 @@ void hydro_gradient_calc(void)
                 for(k=0;k<3;k++) {construct_gradient(CellP[i].Gradients.B[k],i);}
                 /* slope limit it */
                 double v_tmp = P[i].Mass / CellP[i].Density;
-                double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime/ CellP[i].Pressure*v_tmp*v_tmp) + CellP[i].BPred.norm_sq());
+                double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime * CellP[i].Pressure*v_tmp*v_tmp) + CellP[i].BPred.norm_sq());
                 double tmp = 3.0e3 * fabs(CellP[i].divB) * P[i].KernelRadius / tmp_d;
                 double alim; alim = 1. + DMIN(1.,tmp*tmp);
 #if (MHD_CONSTRAINED_GRADIENT <= 1)
@@ -1267,7 +1267,7 @@ void hydro_gradient_calc(void)
 #ifdef MAGNETIC
 #ifndef MHD_CONSTRAINED_GRADIENT
             double v_tmp = P[i].Mass / CellP[i].Density;
-            double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime/ CellP[i].Pressure*v_tmp*v_tmp) +
+            double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime * CellP[i].Pressure*v_tmp*v_tmp) +
                                 CellP[i].BPred.norm_sq());
             double q = fabs(CellP[i].divB) * P[i].KernelRadius / tmp_d, alim2 = a_limiter * (1. + q*q); if(alim2 > 0.5) alim2=0.5;
             stol_tmp = stol;
@@ -1446,6 +1446,9 @@ int GasGrad_evaluate(int target, int mode, int *exportflag, int *exportnodecount
     kernel_hinv(kernel.h_i, &hinv, &hinv3, &hinv4);
     int sph_gradients_flag_i = 0;
     if(local.Mass < 0) {sph_gradients_flag_i=1; local.Mass*=-1;}
+#ifdef MHD_CONSTRAINED_GRADIENT
+    if(SHOULD_I_USE_SPH_GRADIENTS(local.ConditionNumber)) {sph_gradients_flag_i=1;} /* the later passes zero the mass of unflagged cells, and with it the sign that carries this flag */
+#endif
     double V_i;
     V_i = local.Mass / local.GQuant.Density;
 

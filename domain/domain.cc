@@ -995,6 +995,115 @@ void domain_Decomposition_light(int UseAllTimeBins)
 }
 
 
+#ifdef DOMAIN_ESCAPE_REPAIR
+#ifndef DOMAIN_ESCAPE_REPAIR_MAX_FRACTION
+#define DOMAIN_ESCAPE_REPAIR_MAX_FRACTION 1.0e-3 /*!< escaped fraction of any rank's particles above which the repair declines */
+#endif
+/*! Ownership repair: the cheap answer when a tree rebuild finds particles keyed into another rank's top-leaf
+ *  (the escape test in the run.cc ladder). The top tree and the segment->rank assignment are kept and only the
+ *  escaped particles are sent to the ranks owning their leaves, which restores what the rebuild needs -- every
+ *  local particle keys into a local top-leaf -- without a new top tree, re-split, near-total exchange or Peano
+ *  reorder. Balance is what the last decomposition left plus the moved particles; the next big-step
+ *  decomposition rebalances. The standing tree stays allocated and is rebuilt by the next gravity_tree.
+ *
+ *  Runs the merge/split + rearrange prelude of the decomposition it replaces first, so those keep their
+ *  cadence, then declines -- nothing moved, flags cleared -- if any rank holds a particle outside the domain
+ *  extent (its key names some other cell; only a decomposition re-measures the extent), more than
+ *  DOMAIN_ESCAPE_REPAIR_MAX_FRACTION of any rank's particles escaped (the layout is stale enough to rebalance),
+ *  the repaired layout would break the decomposition's memory bound, or a restart's capacity change is still
+ *  pending. On decline the caller decomposes, without repeating merge/split.
+ *  Collective; every decision is reduced, so all ranks return the same value: 1 repaired, 0 declined. */
+int domain_repair_escaped_ownership(void)
+{
+    int i, n_esc = 0, outside = 0;
+    double t_start = my_second(), t_prelude, t_keys;
+    TreeDiscardImminent = 1; /* the standing tree is rebuilt before the next walk: split daughters are not inserted */
+    wakeup_list_invalidate(); /* merge/split, rearrange and the exchange move particles */
+#ifndef DOMAIN_LIGHTWEIGHT_REPARTITION /* the escalation it replaces there (the light path) does no merge/split */
+    if(All.Ti_Current > All.TimeBegin) {merge_and_split_particles();}
+#endif
+    rearrange_particle_sequence(1);
+    TreeDiscardImminent = 0;
+    t_prelude = my_second();
+
+    if(PersistentKeySize < All.MaxPart) /* scratch key storage, as the light path uses it; contents are not needed */
+    {
+        if(PersistentKey) {free(PersistentKey);}
+        PersistentKey = (peanokey *) malloc(All.MaxPart * sizeof(peanokey));
+        PersistentKeySize = All.MaxPart;
+    }
+    Key = PersistentKey;
+    topNodes = (struct local_topnode_data *) mymalloc("topNodes_repair", NTopnodes * sizeof(struct local_topnode_data));
+    for(i = 0; i < NTopnodes; i++)
+    {
+        topNodes[i].StartKey = TopNodes[i].StartKey;
+        topNodes[i].Size = TopNodes[i].Size;
+        topNodes[i].Daughter = TopNodes[i].Daughter;
+        topNodes[i].Leaf = TopNodes[i].Leaf;
+    }
+    toGo = (int *) mymalloc("toGo", NTask * sizeof(int));
+    toGoGas = (int *) mymalloc("toGoGas", NTask * sizeof(int));
+    toGet = (int *) mymalloc("toGet", NTask * sizeof(int));
+    toGetGas = (int *) mymalloc("toGetGas", NTask * sizeof(int));
+    list_NumPart = (int *) mymalloc("list_NumPart", NTask * sizeof(int));
+    list_N_gas = (int *) mymalloc("list_N_gas", NTask * sizeof(int));
+
+    for(i = 0; i < NumPart; i++)
+    {
+        if(domain_particle_outside_extent(i)) {outside = 1; continue;}
+        Key[i] = domain_peano_key(i, NULL);
+        if(DomainTask[domain_toptree_leaf(Key[i], topNodes)] != ThisTask) {P[i].Type |= 32; n_esc++;}
+    }
+    t_keys = my_second();
+
+    /* [0] extent outgrown, [1] too many escapes, [2] repaired layout over the memory bound or the exchange would
+       need more than one round, [3] restart capacity pending, [4] escapes on the worst rank */
+    int bad[5] = {outside, (n_esc > DOMAIN_ESCAPE_REPAIR_MAX_FRACTION * NumPart), 0, (old_MaxPart != 0), n_esc}, bad_any[5];
+    MPI_Allreduce(bad, bad_any, 5, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    long long n_esc_tot = 0, n_esc_loc = n_esc;
+    MPI_Allreduce(&n_esc_loc, &n_esc_tot, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    int ok = !bad_any[0] && !bad_any[1] && !bad_any[3];
+    if(ok)
+    {
+        maxLoad = (int) (All.MaxPart * REDUC_FAC_FOR_MEMORY_IN_DOMAIN);
+        maxLoadgas = (int) (All.MaxPartGas * REDUC_FAC_FOR_MEMORY_IN_DOMAIN);
+        size_t exchange_limit = FreeBytes - NTask * (24 * sizeof(int) + 16 * sizeof(MPI_Request));
+        int partial = domain_countToGo(exchange_limit); /* reduced inside: rank-uniform */
+        long long load = NumPart, loadgas = N_gas;
+        for(i = 0; i < NTask; i++) {load += toGet[i] - toGo[i]; loadgas += toGetGas[i] - toGoGas[i];}
+        bad[2] = (partial || load > maxLoad || loadgas > maxLoadgas);
+        MPI_Allreduce(&bad[2], &bad_any[2], 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        ok = !bad_any[2];
+    }
+    if(ok) {domain_exchange();} /* clears the flags of what it sends */
+    else {for(i = 0; i < NumPart; i++) {P[i].Type &= 15;}}
+
+    myfree(list_N_gas); myfree(list_NumPart);
+    myfree(toGetGas); myfree(toGet); myfree(toGoGas); myfree(toGo);
+    myfree(topNodes);
+    Key = NULL;
+
+    if(ThisTask == 0)
+    {
+        if(ok) {printf(" ..escape repair: moved %lld particles (at most %d from one rank) in %.4f s (prelude %.4f, keys %.4f)\n", n_esc_tot, bad_any[4],
+                       timediff(t_start, my_second()), timediff(t_start, t_prelude), timediff(t_prelude, t_keys));}
+        else {printf(" ..escape repair declined (%s): %lld escaped (at most %d on one rank); decomposing\n",
+                     bad_any[0] ? "outside extent" : bad_any[3] ? "capacity change pending" : bad_any[1] ? "too many" : "memory bound", n_esc_tot, bad_any[4]);}
+    }
+    if(!ok) {return 0;}
+
+    TreeReconstructFlag = 1;
+    TreeOpsCount[TREEOPS_REPAIR]++;
+    reconstruct_timebins();
+#ifdef TREE_INTEGRITY_AUDITS
+    if(domain_any_local_particle_escaped()) {printf("Task %d: a particle is still outside this rank's top-leaves after the escape repair\n", ThisTask); fflush(stdout); endrun(91575);}
+#endif
+    CPU_Step[CPU_DOMAIN] += measure_time();
+    return 1;
+}
+#endif
+
+
 /*! This function allocates all the stuff that will be required for the tree-construction/walk later on */
 void domain_allocate(void)
 {
@@ -3590,7 +3699,7 @@ __attribute__((noinline)) peanokey domain_peano_key(int i, peanokey *morton)
  *  sitting in a foreign top-leaf lands under a node the pseudo-particle exchange will overwrite
  *  (u.d aliases u.suns), detaching its subtree -- its mass then enters no rank's moments. Until the
  *  kokkos retained-attachment machinery (068b4f33) is ported, the only safe answer to an escape is
- *  to restore ownership, i.e. decompose. Rank-local; callers reduce. Uses the same key mapping the
+ *  to restore ownership: decompose, or move the escaped particles (domain_repair_escaped_ownership). Rank-local; callers reduce. Uses the same key mapping the
  *  decomposition assigned ownership with (domain_peano_key). Returns 2 for a particle outside the
  *  domain extent, whose key would name some other cell -- possibly a local one, which the ownership
  *  test alone would pass; only a full decomposition re-measures the extent. */

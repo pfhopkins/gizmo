@@ -486,3 +486,75 @@ def test_wind_channel_resolvability(num_mpi_ranks, num_omp_threads, m_wind, m_je
         assert modes[0] == 1, f"resolvable winds must take the discrete channel; channel sequence {modes}"
     else:
         assert 1 not in modes, f"unresolvable winds must not take the discrete channel; channel sequence {modes}"
+
+
+def _launch_until(cmd, outdir, last_snapshot, flag, log, stop_first=False):
+    """Run GIZMO in the test directory until snapshot `last_snapshot` exists, then end it with the stop file (restart files
+    are written). With stop_first the stop file is there from the start, so the leg ends after exactly one step."""
+    import os, subprocess, time
+    stop, snap = TEST_DIR / outdir / "stop", TEST_DIR / outdir / f"snapshot_{last_snapshot:03d}.hdf5"
+    (TEST_DIR / outdir).mkdir(exist_ok=True)
+    if stop_first:
+        stop.touch()
+    env = dict(os.environ, OMP_NUM_THREADS="1", GIZMO_STOPFILE_INTERVAL_SEC="0")  # poll the stop file every step
+    with open(TEST_DIR / log, "a") as fh:
+        proc = subprocess.Popen(cmd + [str(flag)], cwd=TEST_DIR, stdout=fh, stderr=subprocess.STDOUT, env=env)
+        while proc.poll() is None:
+            if not stop_first and snap.exists():
+                stop.touch()
+                proc.wait()
+                break
+            time.sleep(0.2)
+    assert proc.returncode == 0, f"GIZMO exited with {proc.returncode}; see {TEST_DIR / log}"
+
+
+def test_wind_singlestar_resume_identity():
+    """A run stopped with restart files and resumed with flag 1 must reproduce the uninterrupted run bit for bit,
+    wherever the stop falls.
+
+    Pure MPI (no OPENMP flag), so that STARFORGE's pair-once hydro is compiled: a cell that two active neighbours hand a
+    flux to accumulates them in the order of the active-particle list, and a resume rebuilds that list. Stops that fall on
+    a domain-decomposition step are harmless (the list is rebuilt there anyway), so the chain stops once early in the wind
+    phase and then after every single step for 30 steps, which is sure to include steps without a decomposition."""
+    import os
+    from gizmo.test import build_gizmo_for_test, mpi_launch_command, write_params_with_overrides
+
+    Mdot, v_w, res, n_single, k_stop, k_end = 1e-4, 3000.0, 64, 30, 3, 6
+    flags = make_wind_config_flags(Mdot, v_w, wind_mode=1) + (f"WIND_TEST_NRES={res}", "OUTPUT_IN_DOUBLEPRECISION")
+    generate_ics(res=res)
+    build_gizmo_for_test(TEST_NAME, 0, flags)
+    ranks = min(4, default_mpi_ranks())
+    cwd = os.getcwd()
+    os.chdir(TEST_DIR)
+    try:
+        params = {}
+        for name in ("ref", "chain"):
+            params[name] = write_params_with_overrides(f"{TEST_NAME}.params", {
+                "OutputDir": f"output_resume_{name}", "TimeBetSnapshot": 1e-4, "Sink_outflow_particlemass": f"{1e-2 * 50000.0 / res**3:.6g}"})
+            os.replace(params[name], f"{TEST_NAME}_resume_{name}.params")
+            params[name] = f"{TEST_NAME}_resume_{name}.params"
+            for f in glob(f"output_resume_{name}/*.hdf5") + glob(f"output_resume_{name}/restartfiles/*") + glob(f"resume_{name}.log"):
+                os.remove(f)
+    finally:
+        os.chdir(cwd)
+    cmd = mpi_launch_command(ranks, 0) + ["./GIZMO"]
+    _launch_until(cmd + [params["ref"]], "output_resume_ref", k_end, 0, "resume_ref.log")
+    _launch_until(cmd + [params["chain"]], "output_resume_chain", k_stop, 0, "resume_chain.log")
+    for _ in range(n_single):
+        _launch_until(cmd + [params["chain"]], "output_resume_chain", k_end, 1, "resume_chain.log", stop_first=True)
+    _launch_until(cmd + [params["chain"]], "output_resume_chain", k_end, 1, "resume_chain.log")
+
+    differing = []
+    for k in range(k_stop + 1, k_end + 1):
+        with h5py.File(TEST_DIR / "output_resume_ref" / f"snapshot_{k:03d}.hdf5", "r") as A, \
+             h5py.File(TEST_DIR / "output_resume_chain" / f"snapshot_{k:03d}.hdf5", "r") as B:
+            for group in ("PartType0", "PartType5"):
+                if group not in A:
+                    continue
+                assert set(A[group]) == set(B[group])
+                for name in A[group]:
+                    a, b = A[group][name][...], B[group][name][...]
+                    if a.shape != b.shape or not np.array_equal(a, b):
+                        n = int(np.sum(np.any((a != b).reshape(len(a), -1), axis=1))) if a.shape == b.shape else -1
+                        differing.append(f"snapshot {k} {group}/{name}: {n} of {len(a)} elements")
+    assert not differing, ("the resumed run is not bit-identical to the uninterrupted one:\n  " + "\n  ".join(differing[:12]))

@@ -340,6 +340,9 @@ void do_box_wrapping(void)
             while(P[i].Pos[j] < 0)
             {
                 P[i].Pos[j] += boxsize[j];
+#if defined(HERMITE_INTEGRATION) && !defined(GRAVITY_NOT_PERIODIC) && !defined(BOX_SHEARING)
+                if((1 << P[i].Type) & HERMITE_INTEGRATION) {P[i].OldPos[j] += boxsize[j];} /* the end-of-step Hermite passes rebuild Pos from this step base, and would undo the wrap (not done for a shearing box, where the base would need the shear offsets of its own time) */
+#endif
 #ifdef BOX_SHEARING
                 if(j==0)
                 {
@@ -363,6 +366,9 @@ void do_box_wrapping(void)
             while(P[i].Pos[j] >= boxsize[j])
             {
                 P[i].Pos[j] -= boxsize[j];
+#if defined(HERMITE_INTEGRATION) && !defined(GRAVITY_NOT_PERIODIC) && !defined(BOX_SHEARING)
+                if((1 << P[i].Type) & HERMITE_INTEGRATION) {P[i].OldPos[j] -= boxsize[j];}
+#endif
 #ifdef BOX_SHEARING
                 if(j==0)
                 {

@@ -347,6 +347,49 @@ static void test_sn_spawn()
 }
 #endif
 
+#if defined(WAKEUP) && !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+/* A merge, split or spawn wakes an inactive cell (a 'generic' wake-up). Here it happens at an odd multiple of the shortest
+   occupied step, when the bin active at the next kick is not active now. The cell has been kicked to its old step's
+   midpoint; after process_wake_ups it must be kicked to the midpoint of its new step, so that the closing kick of that
+   step synchronises it. Uniform acceleration g: the velocity change must be g times the change of that midpoint. */
+static void test_generic_wake_kick_ledger()
+{
+    setup(8, 8);
+    make_gas(0, 0.3, 0.5, 0.5, 1.0, 0.72, 0.27, 0.01, 0.0);
+    make_gas(1, 0.35, 0.5, 0.5, 1.0, 0.72, 0.27, 0.01, 0.1);
+    NumPart = N_gas = 2;
+    const int b_pace = 20, b_old = 23; const integertime u = ((integertime)1) << b_pace;
+    All.Ti_Current = 9 * u; /* only bins <= b_pace are active now; the next kick, 10u, is also a boundary of bin b_pace+1 */
+    for(int b = 0; b < TIMEBINS; b++) {TimeBinActive[b] = (b <= b_pace); TimeBinCount[b] = TimeBinCountGas[b] = 0; FirstInTimeBin[b] = LastInTimeBin[b] = -1;}
+    const int bins[2] = {b_pace, b_old};
+    for(int i = 0; i < 2; i++)
+    {
+        P[i].TimeBin = bins[i]; TimeBinCount[bins[i]] = TimeBinCountGas[bins[i]] = 1; FirstInTimeBin[bins[i]] = LastInTimeBin[bins[i]] = i;
+        NextInTimeBin[i] = PrevInTimeBin[i] = -1; P[i].Ti_current = All.Ti_Current; P[i].wakeup = 0;
+        P[i].GravAccel = {}; CellP[i].HydroAccel = {}; CellP[i].DtInternalEnergy = 0;
+#ifdef MAGNETIC
+        CellP[i].DtB = {};
+#ifdef DIVBCLEANING_DEDNER
+        CellP[i].DtPhi = 0;
+#endif
+#endif
+    }
+    P[0].Ti_begstep = 9 * u; P[0].dt_step = u;      /* the pacer, active now */
+    P[1].Ti_begstep = 8 * u; P[1].dt_step = 8 * u;  /* the woken cell: step [8u, 16u), kicked to 12u */
+    const double g = 1. / ((double)u * All.Timebase_interval); /* velocity change per u ticks = 1 */
+    P[1].GravAccel[0] = g; P[1].Vel = {}; CellP[1].VelPred = {};
+    P[1].wakeup = -1; NeedToWakeupParticles_local = 1; wakeup_list_invalidate();
+    const integertime mid_old = P[1].Ti_begstep + P[1].dt_step / 2;
+    process_wake_ups();
+    const integertime mid_new = P[1].Ti_begstep + P[1].integertime_step() / 2;
+    check_rel("generic_wake:velocity_matches_new_step_midpoint", P[1].Vel[0], g * (double)(mid_new - mid_old) * All.Timebase_interval, 1.0);
+    check("generic_wake:new_step_starts_now_on_an_active_bin", (P[1].Ti_begstep == All.Ti_Current) && TimeBinActive[P[1].TimeBin], P[1].TimeBin, b_pace);
+    check("generic_wake:demoted", P[1].TimeBin < b_old, P[1].TimeBin, b_pace);
+    All.Ti_Current = 0; NeedToWakeupParticles_local = 0; wakeup_list_invalidate(); /* leave the timeline as the other checks expect it */
+    for(int b = 0; b < TIMEBINS; b++) {TimeBinCount[b] = TimeBinCountGas[b] = 0; FirstInTimeBin[b] = LastInTimeBin[b] = -1;}
+}
+#endif
+
 int main(int argc, char **argv)
 {
     MPI_Init(&argc, &argv);
@@ -389,6 +432,9 @@ int main(int argc, char **argv)
 #endif
 #if defined(GALSF_RESOLVEDISM_SN_SPAWN) && defined(GALSF_RESOLVEDISM_FB)
     test_sn_spawn();
+#endif
+#if defined(WAKEUP) && !defined(HYDRO_MESHLESS_FINITE_VOLUME)
+    test_generic_wake_kick_ledger();
 #endif
     fprintf(out, "DONE checks=%d failed=%d\n", n_check, n_fail);
     fflush(out);

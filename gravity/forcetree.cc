@@ -2319,7 +2319,7 @@ int force_treeevaluate(int target, int mode, int *exportflag, int *exportnodecou
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
                     double fac_corr = 0; int add_ags_zeta_terms_primary=1, add_ags_zeta_terms_secondary=1; u_p=r/h_p; // define the correction factor but also a clause to see if we should apply any 'correction' term at all
                     if((r<=0) || (pmass<=0) || (mass<=0) || (ptype_sec<0)) {add_ags_zeta_terms_primary=0; add_ags_zeta_terms_secondary=0;} // define conditions to add these terms at all (don't go forward if any of these conditions are met)
-                    if((zeta == 0) || (u >= 1) || (h <= 0)) {add_ags_zeta_terms_primary=0;} // other conditions that mean -dont- use the term for the ab side
+                    if((zeta == 0) || (r >= h) || (h <= 0)) {add_ags_zeta_terms_primary=0;} // other conditions that mean -dont- use the term for the ab side
                     if((zeta_sec == 0) || (u_p >= 1) || (h_p <= 0)) {add_ags_zeta_terms_secondary=0;} // other conditions that mean -dont- use the term for the ba side
                     // correction only applies to 'shared-kernel' particles: so this needs to check if these are the same particles for which the 'shared' kernel lengths are computed
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS)
@@ -2330,7 +2330,8 @@ int force_treeevaluate(int target, int mode, int *exportflag, int *exportnodecou
 #endif
                     if(add_ags_zeta_terms_primary) // ab side
                     {
-                        double dWdr, wp; kernel_main(u, h3_inv, h3_inv*h_inv, &wp, &dWdr, 1);
+                        double dWdr, wp, h_own_inv=1./h, h_own3_inv=h_own_inv*h_own_inv*h_own_inv; // zeta multiplies the gradient of the target's own kernel: u and h_inv above may refer to the larger softening of the pair
+                        kernel_main(r*h_own_inv, h_own3_inv, h_own3_inv*h_own_inv, &wp, &dWdr, 1);
                         fac_corr += -(zeta/pmass) * dWdr / r; // go ahead and add the term
                     }
                     if(add_ags_zeta_terms_secondary) // ba side
@@ -4783,6 +4784,19 @@ double TreeMomAuditWorstCOM = 0, TreeMomAuditWorstCOMWiden = 0, TreeMomAuditWors
 enum {MA_M = 0, MA_MX = 1, MA_MV = 4, MA_GASM = 7, MA_SINKM = 8, MA_SMX = 9, MA_SMV = 12, MA_OWN_M = 15, MA_OWN_SINKM = 16, MA_NSUM = 17};
 enum {MA_N = 0, MA_NZERO, MA_NSINK, MA_OWN_N, MA_OWN_NSINK, MA_NI};
 enum {MA_HMAX = 0, MA_VMAX, MA_VABS, MA_SOFT, MA_SOFTP, MA_NMAX};
+/* Whether offsets from node no's centre are taken as nearest images. The build and the refresh sum each member
+   at its stored coordinate. A node at least as wide as the box (the root: its length is the padded particle
+   extent, and its centre moves only at a full decomposition, while positions are also wrapped without one) can
+   hold both images of a point, and a member more than half a box from the centre would be counted at the other
+   one; offsets from such a node are taken as stored. */
+static inline int moments_audit_nearest_image(int no)
+{
+#ifdef BOX_PERIODIC
+    return Nodes[no].len < DMIN(boxSize_X, DMIN(boxSize_Y, boxSize_Z));
+#else
+    (void) no; return 1;
+#endif
+}
 static void force_tree_moments_audit(const char *tag)
 {
     double xtmp, ytmp, ztmp; (void) xtmp; (void) ytmp; (void) ztmp; /* scratch for the periodic macros */
@@ -4856,7 +4870,7 @@ static void force_tree_moments_audit(const char *tag)
             size_t o = f - All.MaxPart;
             double *d = ds + MA_NSUM * o, *dmx = dm + MA_NMAX * o; long long *ii = is + MA_NI * o;
             double r0 = x[0] - Nodes[f].center[0], r1 = x[1] - Nodes[f].center[1], r2 = x[2] - Nodes[f].center[2];
-            NEAREST_XYZ(r0, r1, r2, -1);
+            if(moments_audit_nearest_image(f)) {NEAREST_XYZ(r0, r1, r2, -1);}
             double r[3] = {r0, r1, r2};
             d[MA_M] += m; d[MA_GASM] += gm;
             for(k = 0; k < 3; k++) {d[MA_MX + k] += m * r[k]; d[MA_MV + k] += m * P[i].Vel[k] - P[i].dp[k];} /* a kick still pending in dp has not reached the nodes yet */
@@ -4949,7 +4963,7 @@ static void force_tree_moments_audit(const char *tag)
         {
             double off = 0, dv = 0;
             for(k = 0; k < 3; k++) {dv = DMAX(dv, fabs(pr.vs[k] - d[MA_MV + k] / m));}
-            {double r0 = pr.s[0] - Nodes[no].center[0], r1 = pr.s[1] - Nodes[no].center[1], r2 = pr.s[2] - Nodes[no].center[2]; NEAREST_XYZ(r0, r1, r2, -1);
+            {double r0 = pr.s[0] - Nodes[no].center[0], r1 = pr.s[1] - Nodes[no].center[1], r2 = pr.s[2] - Nodes[no].center[2]; if(moments_audit_nearest_image(no)) {NEAREST_XYZ(r0, r1, r2, -1);}
             off = DMAX(fabs(r0 - d[MA_MX] / m), DMAX(fabs(r1 - d[MA_MX + 1] / m), fabs(r2 - d[MA_MX + 2] / m)));}
             if(fresh)
             {
@@ -4977,7 +4991,7 @@ static void force_tree_moments_audit(const char *tag)
         if(d[MA_SINKM] > 0) /* sinks' ancestors are re-derived at every refresh on both paths */
         {
             double sm = d[MA_SINKM], off = 0, dv = 0;
-            {double r0 = pr.sink_pos[0] - Nodes[no].center[0], r1 = pr.sink_pos[1] - Nodes[no].center[1], r2 = pr.sink_pos[2] - Nodes[no].center[2]; NEAREST_XYZ(r0, r1, r2, -1);
+            {double r0 = pr.sink_pos[0] - Nodes[no].center[0], r1 = pr.sink_pos[1] - Nodes[no].center[1], r2 = pr.sink_pos[2] - Nodes[no].center[2]; if(moments_audit_nearest_image(no)) {NEAREST_XYZ(r0, r1, r2, -1);}
             off = DMAX(fabs(r0 - d[MA_SMX] / sm), DMAX(fabs(r1 - d[MA_SMX + 1] / sm), fabs(r2 - d[MA_SMX + 2] / sm)));}
             if(off > tol_x) {MOM_AUDIT_FAIL("node %d (%s, %lld sinks) sink_pos off by %.3g (tol %.3g)", no, where, ii[MA_NSINK], off, tol_x);}
 #ifdef SINK_NODE_MOTION_TRACKED
