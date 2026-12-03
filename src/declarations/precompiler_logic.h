@@ -1222,6 +1222,10 @@
 #if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (defined(RT_FLUXLIMITER) || defined(RT_OTVET))
 #define RT_COMPGRAD_ET_IN_NGB_LOOP
 #endif
+/* the transport sub-steps recompute the cosmic-ray and radiation gradients before each sub-step only if there are any */
+#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) && (defined(COSMIC_RAY_FLUID) || defined(RT_COMPGRAD_EDDINGTON_TENSOR))
+#define TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+#endif
 
 /* enable appropriate chemistry flags if we are using the photoionization modules */
 #if defined(RT_CHEM_PHOTOION)

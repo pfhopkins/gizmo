@@ -135,6 +135,203 @@ void construct_gradient(Vec3<MyDouble>& grad, int i)
     }
 }
 
+/* ============================================================================
+ * Gradient finalization pieces shared by the main gradient pass and the
+ * transported-fields-only pass the transport sub-steps run.
+ * ========================================================================== */
+
+/* The slope-limiter settings of cell i (max_distance: the farthest neighbour in its kernel). */
+struct gradient_slope_limiter_settings { double a_limiter, h_lim, stol, stol_diffusion, d_max; };
+static struct gradient_slope_limiter_settings gradient_slope_limiter_settings_for(int i, double max_distance)
+{
+    struct gradient_slope_limiter_settings s;
+    s.stol = 0.0;
+    s.stol_diffusion = 0.1;
+    s.d_max = DMAX(P[i].KernelRadius, max_distance);
+    s.h_lim = s.d_max;
+    s.a_limiter = 0.25;
+    if(CellP[i].ConditionNumber > 100)
+        s.a_limiter = DMIN(0.5, 0.25 + 0.25 * (CellP[i].ConditionNumber - 100) / 100);
+#if defined(SELFGRAVITY_OFF) && (!defined(MAGNETIC) && !defined(GALSF))
+    s.h_lim = P[i].KernelRadius; s.stol = 0.1;
+#endif
+#if (SLOPE_LIMITER_TOLERANCE == 2)
+    s.h_lim = P[i].KernelRadius; s.a_limiter *= 0.5; s.stol = 0.125;
+#endif
+#if (SLOPE_LIMITER_TOLERANCE == 0)
+    s.a_limiter *= 2.0; s.stol = 0.0;
+#endif
+    return s;
+}
+
+/* Zero cell i's transported-field gradients before a pass sums into them. */
+static void gradient_transport_zero(int i)
+{
+#ifdef COSMIC_RAY_FLUID
+    for(int k2 = 0; k2 < N_CR_PARTICLE_BINS; k2++) { CellP[i].Gradients.CosmicRayPressure[k2] = {}; }
+#endif
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+    for(int k2 = 0; k2 < N_RT_FREQ_BINS; k2++) { CellP[i].Gradients.Rad_E_gamma_ET[k2] = {}; }
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    for(int k2 = 0; k2 < N_RT_FREQ_BINS; k2++) {
+        for(int k3 = 0; k3 < 3; k3++) { CellP[i].Gradients.Rad_E_gamma_Grad[k2][k3] = 0; }
+        for(int k4 = 0; k4 < 3; k4++) for(int k5 = 0; k5 < 3; k5++) {
+            CellP[i].Gradients.Rad_Flux_Grad[k2][k4][k5] = 0;
+        }
+    }
+#endif
+    (void)i;
+}
+
+/* Write a pass's transported-field sums for cell i: the cosmic-ray pressure gradients into the
+ * cell, the radiation-energy gradient into the pass scratch, the second-order M1 flux gradients
+ * into the cell, the Eddington-tensor-weighted gradient (NV_T applied) into the cell, and the
+ * extrema the limiter reads into the scratch. `pass` is the per-cell scratch (main pass:
+ * temporary_data_topass; sub-step pass: transport_gradient_passer), `out` the pass's sums. */
+template <class Passer, class Out>
+static void gradient_transport_writeback(int i, Passer &pass, const Out &out)
+{
+#ifdef COSMIC_RAY_FLUID
+    for(int j = 0; j < N_CR_PARTICLE_BINS; j++) {
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+        MAX_ADD(pass.Maxima.CosmicRayPressure[j], out.Maxima.CosmicRayPressure[j], 0);
+        MIN_ADD(pass.Minima.CosmicRayPressure[j], out.Minima.CosmicRayPressure[j], 0);
+#endif
+        for(int k = 0; k < 3; k++) { ASSIGN_ADD_PRESET(CellP[i].Gradients.CosmicRayPressure[j][k], out.Gradients[k].CosmicRayPressure[j], 0); }
+    }
+#endif
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+    for(int j = 0; j < N_RT_FREQ_BINS; j++) {
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+        MAX_ADD(pass.Maxima.Rad_E_gamma[j], out.Maxima.Rad_E_gamma[j], 0);
+        MIN_ADD(pass.Minima.Rad_E_gamma[j], out.Minima.Rad_E_gamma[j], 0);
+#endif
+        for(int k = 0; k < 3; k++) { ASSIGN_ADD_PRESET(pass.Gradients_Rad_E_gamma[j][k], out.Gradients[k].Rad_E_gamma[j], 0); }
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+        for(int k_d = 0; k_d < 3; k_d++) {
+            MAX_ADD(pass.Maxima.Rad_Flux[j][k_d], out.Maxima.Rad_Flux[j][k_d], 0);
+            MIN_ADD(pass.Minima.Rad_Flux[j][k_d], out.Minima.Rad_Flux[j][k_d], 0);
+            for(int k = 0; k < 3; k++) {
+                ASSIGN_ADD_PRESET(CellP[i].Gradients.Rad_Flux_Grad[j][k_d][k], out.Gradients[k].Rad_Flux[j][k_d], 0);
+            }
+        }
+#endif
+    }
+#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
+    /* The gradient dotted into the Eddington tensor (NV_T matvec replay). */
+    for(int k_freq = 0; k_freq < N_RT_FREQ_BINS; k_freq++) {
+        for(int k_xyz = 0; k_xyz < 3; k_xyz++) {
+            for(int j_xyz = 0; j_xyz < 3; j_xyz++) {
+                for(int i_xyz = 0; i_xyz < 3; i_xyz++) {
+                    CellP[i].Gradients.Rad_E_gamma_ET[k_freq][k_xyz] +=
+                        CellP[i].NV_T[j_xyz][i_xyz] *
+                        out.Gradients[i_xyz].Rad_E_gamma_ET[k_freq][k_xyz][j_xyz];
+                }
+            }
+        }
+    }
+#endif
+#endif
+    (void)i; (void)pass; (void)out;
+}
+
+/* Finish cell i's transported-field gradients and what derives from them: the NV_T (or SPH)
+ * normalization, the radiation opacities, flux limiters and Eddington-tensor gradients, the
+ * radiation slope limiters, and the cosmic-ray diffusion coefficients. Reads the cell's other,
+ * already finished gradients (velocity, magnetic field) but writes none of them. */
+template <class Passer>
+static void gradient_transport_finalize(int i, Passer &pass, const struct gradient_slope_limiter_settings &limiter)
+{
+#ifdef COSMIC_RAY_FLUID
+    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) { construct_gradient(CellP[i].Gradients.CosmicRayPressure[k], i); }
+#endif
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+    for(int k = 0; k < N_RT_FREQ_BINS; k++) { construct_gradient(pass.Gradients_Rad_E_gamma[k], i); }
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    for(int k_f = 0; k_f < N_RT_FREQ_BINS; k_f++) {
+        for(int k_d = 0; k_d < 3; k_d++) { construct_gradient(CellP[i].Gradients.Rad_Flux_Grad[k_f][k_d], i); }
+    }
+#endif
+#endif
+
+#ifdef RADTRANSFER
+    for(int k_freq = 0; k_freq < N_RT_FREQ_BINS; k_freq++) {
+        CellP[i].Rad_Kappa[k_freq] = rt_kappa(i, k_freq, P, CellP);
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        double lambda = 1;
+        if(CellP[i].Rad_E_gamma_Pred[k_freq] > 0) {
+            double R_ET = CellP[i].Gradients.Rad_E_gamma_ET[k_freq].norm()
+                          / (MIN_REAL_NUMBER + CellP[i].Rad_E_gamma_Pred[k_freq]
+                                                * CellP[i].Density / (MIN_REAL_NUMBER + P[i].Mass));
+            R_ET = 3. * DMAX(R_ET, 1.e-6 / P[i].Get_Particle_Size())
+                    / (1.e-55 + All.cf_atime * CellP[i].Rad_Kappa[k_freq]
+                                 * (CellP[i].Density * All.cf_a3inv));
+            lambda = DMIN(1., DMAX(3. * (2. + R_ET) / (6. + 3. * R_ET + R_ET * R_ET), MIN_REAL_NUMBER));
+#ifdef RT_OTVET
+            double chi = DMAX(1./3., DMIN(1., (3. + 4. * lambda * lambda)
+                          / (5. + 2. * sqrt(4. - 3. * lambda * lambda))));
+            double chifac_iso = 3. * (1 - chi) / 2., chifac_ot = (3. * chi - 1.) / 2.;
+            CellP[i].Gradients.Rad_E_gamma_ET[k_freq] =
+                chifac_ot * CellP[i].Gradients.Rad_E_gamma_ET[k_freq]
+              + (chifac_iso / 3.) * pass.Gradients_Rad_E_gamma[k_freq];
+#endif
+        }
+        CellP[i].Rad_Flux_Limiter[k_freq] = lambda;
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_OTVET)
+        {
+            Vec3<MyDouble> g{pass.Gradients_Rad_E_gamma[k_freq][0],
+                             pass.Gradients_Rad_E_gamma[k_freq][1],
+                             pass.Gradients_Rad_E_gamma[k_freq][2]};
+            CellP[i].Gradients.Rad_E_gamma_ET[k_freq] = CellP[i].ET[k_freq].matvec(g);
+        }
+#endif
+    }
+#endif /* RADTRANSFER */
+
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
+    for(int k1 = 0; k1 < N_RT_FREQ_BINS; k1++) {
+        local_slopelimiter(CellP[i].Gradients.Rad_E_gamma_ET[k1],
+                           pass.Maxima.Rad_E_gamma[k1], pass.Minima.Rad_E_gamma[k1],
+                           limiter.a_limiter, limiter.h_lim, limiter.stol, 1, limiter.d_max,
+                           CellP[i].Rad_E_gamma_Pred[k1] * CellP[i].Density / P[i].Mass);
+        local_slopelimiter(pass.Gradients_Rad_E_gamma[k1],
+                           pass.Maxima.Rad_E_gamma[k1], pass.Minima.Rad_E_gamma[k1],
+                           limiter.a_limiter, limiter.h_lim, DMAX(limiter.stol, limiter.stol_diffusion), 1, limiter.d_max,
+                           CellP[i].Rad_E_gamma_Pred[k1] * CellP[i].Density / P[i].Mass);
+    }
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    {
+        double V_i_inv_rt = CellP[i].Density / P[i].Mass;
+        for(int k1 = 0; k1 < N_RT_FREQ_BINS; k1++) {
+            double val_cen_e = CellP[i].Rad_E_gamma_Pred[k1] * V_i_inv_rt;
+            local_slopelimiter(pass.Gradients_Rad_E_gamma[k1],
+                               pass.Maxima.Rad_E_gamma[k1], pass.Minima.Rad_E_gamma[k1],
+                               limiter.a_limiter, limiter.h_lim, limiter.stol, 1, limiter.d_max, val_cen_e);
+            for(int k = 0; k < 3; k++) {
+                CellP[i].Gradients.Rad_E_gamma_Grad[k1][k] = pass.Gradients_Rad_E_gamma[k1][k];
+            }
+            for(int k_d = 0; k_d < 3; k_d++) {
+                double val_cen_f = CellP[i].Rad_Flux_Pred[k1][k_d] * V_i_inv_rt;
+                local_slopelimiter(CellP[i].Gradients.Rad_Flux_Grad[k1][k_d],
+                                   pass.Maxima.Rad_Flux[k1][k_d], pass.Minima.Rad_Flux[k1][k_d],
+                                   limiter.a_limiter, limiter.h_lim, limiter.stol, 0, limiter.d_max, val_cen_f);
+            }
+        }
+    }
+#endif
+
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) { CellP[i].CosmicRayDiffusionCoeff[k] = 0; }
+    if(CellP[i].Density > 0 && P[i].Mass > 0) {
+        CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(i, P, CellP);
+    }
+#endif
+    (void)pass; (void)limiter;
+}
+
 #ifdef TURB_DIFF_DYNAMIC
 /* ============================================================================
  * Search reach under TURB_DIFF_DYNAMIC. The pair body accumulates Velocity_hat
@@ -293,13 +490,6 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
             for(k = 0; k < 3; k++) { ASSIGN_ADD_PRESET(CellP[i].Gradients.E_battery_T2[j][k], out->Gradients[k].E_battery_T2[j], 0); }
         }
 #endif
-#ifdef COSMIC_RAY_FLUID
-        for(j = 0; j < N_CR_PARTICLE_BINS; j++) {
-            MAX_ADD(passer[i].Maxima.CosmicRayPressure[j], out->Maxima.CosmicRayPressure[j], 0);
-            MIN_ADD(passer[i].Minima.CosmicRayPressure[j], out->Minima.CosmicRayPressure[j], 0);
-            for(k = 0; k < 3; k++) { ASSIGN_ADD_PRESET(CellP[i].Gradients.CosmicRayPressure[j][k], out->Gradients[k].CosmicRayPressure[j], 0); }
-        }
-#endif
 #ifdef DOGRAD_SOUNDSPEED
         MAX_ADD(passer[i].Maxima.SoundSpeed, out->Maxima.SoundSpeed, 0);
         MIN_ADD(passer[i].Minima.SoundSpeed, out->Minima.SoundSpeed, 0);
@@ -354,36 +544,7 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
         }
 #endif
 
-#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
-        for(j = 0; j < N_RT_FREQ_BINS; j++) {
-            MAX_ADD(passer[i].Maxima.Rad_E_gamma[j], out->Maxima.Rad_E_gamma[j], 0);
-            MIN_ADD(passer[i].Minima.Rad_E_gamma[j], out->Minima.Rad_E_gamma[j], 0);
-            for(k = 0; k < 3; k++) { ASSIGN_ADD_PRESET(passer[i].Gradients_Rad_E_gamma[j][k], out->Gradients[k].Rad_E_gamma[j], 0); }
-#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-            for(int k_d = 0; k_d < 3; k_d++) {
-                MAX_ADD(passer[i].Maxima.Rad_Flux[j][k_d], out->Maxima.Rad_Flux[j][k_d], 0);
-                MIN_ADD(passer[i].Minima.Rad_Flux[j][k_d], out->Minima.Rad_Flux[j][k_d], 0);
-                for(k = 0; k < 3; k++) {
-                    ASSIGN_ADD_PRESET(CellP[i].Gradients.Rad_Flux_Grad[j][k_d][k], out->Gradients[k].Rad_Flux[j][k_d], 0);
-                }
-            }
-#endif
-        }
-#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
-        /* The gradient dotted into the Eddington tensor (NV_T matvec replay). */
-        for(int k_freq = 0; k_freq < N_RT_FREQ_BINS; k_freq++) {
-            for(int k_xyz = 0; k_xyz < 3; k_xyz++) {
-                for(int j_xyz = 0; j_xyz < 3; j_xyz++) {
-                    for(int i_xyz = 0; i_xyz < 3; i_xyz++) {
-                        CellP[i].Gradients.Rad_E_gamma_ET[k_freq][k_xyz] +=
-                            CellP[i].NV_T[j_xyz][i_xyz] *
-                            out->Gradients[i_xyz].Rad_E_gamma_ET[k_freq][k_xyz][j_xyz];
-                    }
-                }
-            }
-        }
-#endif
-#endif
+        gradient_transport_writeback(i, passer[i], *out);
 
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
         ASSIGN_ADD_PRESET(P[i].AGS_zeta, out->AGS_zeta, 0);
@@ -428,6 +589,78 @@ void GradientsIterSpec::apply_active_writeback(const neighbor_loop_args& args,
 
 
 #endif /* MHD_CONSTRAINED_GRADIENT */
+
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+/* ============================================================================
+ * The transported-fields-only gradient pass of the transport sub-steps.
+ * Row scratch and the rows' search radii are sized to the active rows and held
+ * across the sub-steps of one step (released by
+ * hydro_transport_gradients_release after the last).
+ * ========================================================================== */
+static std::vector<struct transport_gradient_passer> g_transport_grad_passer;
+static std::vector<double> g_transport_grad_query_radii;
+
+void TransportGradientsSpec::apply_active_writeback(const neighbor_loop_args& args, int active_slot, int i,
+                                                    const AccumData& accum)
+{
+    Aux *aux = nlr_aux<TransportGradientsSpec>(args);
+    gradient_transport_writeback(i, aux->passer[active_slot], accum);
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+    MAX_ADD(aux->passer[active_slot].MaxDistance, accum.MaxDistance, 0);   /* as GradientsSpec's writeback: the limiter's reach */
+#endif
+}
+
+/* Recompute, for the active gas of the shared symmetric list (gizmo_sym_*, the
+ * sub-steps' topology, with ghost values current), the transported-field
+ * gradients and what derives from them (gradient_transport_finalize), from the
+ * current transported values. Collective: every rank calls it on every sub-step. */
+void hydro_transport_gradients_refresh(void)
+{
+    if(!gizmo_sym_any_active_global) {return;}   /* the same answer on every rank */
+    const int n_rows = gizmo_sym_num_active;
+    g_transport_grad_passer.resize((size_t)(n_rows > 0 ? n_rows : 1));
+    struct transport_gradient_passer *passer = g_transport_grad_passer.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+    for(int aa = 0; aa < n_rows; aa++) {
+        memset(&passer[aa], 0, sizeof(struct transport_gradient_passer));
+        gradient_transport_zero(gizmo_sym_active_indices[aa]);
+    }
+
+    nlr_external_csr csr;
+    gizmo_sym_external_csr_view(&csr, g_transport_grad_query_radii, "transport sub-steps", nullptr);
+    TransportGradientsAux aux;
+    aux.passer = passer;
+    neighbor_loop_args args = nlr_default_args();
+    args.aux               = &aux;
+    args.active_list       = csr.active_indices;
+    args.num_active        = csr.num_active;
+    args.external_csr      = &csr;
+    args.dispatch_override = NlrForceMode::A;
+    run_neighbor_loop<TransportGradientsSpec>(args);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+    for(int aa = 0; aa < n_rows; aa++) {
+        const int i = gizmo_sym_active_indices[aa];
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+        const struct gradient_slope_limiter_settings limiter = gradient_slope_limiter_settings_for(i, passer[aa].MaxDistance);
+#else
+        const struct gradient_slope_limiter_settings limiter = {0, 0, 0, 0, 0};   /* no limiter acts on these fields */
+#endif
+        gradient_transport_finalize(i, passer[aa], limiter);
+    }
+}
+
+void hydro_transport_gradients_release(void)
+{
+    std::vector<struct transport_gradient_passer>().swap(g_transport_grad_passer);
+    std::vector<double>().swap(g_transport_grad_query_radii);
+}
+#endif /* TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS */
+
 
 /* ============================================================================
  * Toplevel: hydro_gradient_calc — replaces the legacy walker in the retired
@@ -570,9 +803,7 @@ void hydro_gradient_calc(void)
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
         CellP[i].Gradients.E_battery_T2 = {};
 #endif
-#ifdef COSMIC_RAY_FLUID
-        for(k2 = 0; k2 < N_CR_PARTICLE_BINS; k2++) { CellP[i].Gradients.CosmicRayPressure[k2] = {}; }
-#endif
+        gradient_transport_zero(i);
 #ifdef DOGRAD_SOUNDSPEED
         CellP[i].Gradients.SoundSpeed = {};
 #endif
@@ -588,17 +819,6 @@ void hydro_gradient_calc(void)
 #endif
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
         for(k2 = 0; k2 < NUM_METAL_SPECIES; k2++) { CellP[i].Gradients.Metallicity[k2] = {}; }
-#endif
-#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
-        for(k2 = 0; k2 < N_RT_FREQ_BINS; k2++) { CellP[i].Gradients.Rad_E_gamma_ET[k2] = {}; }
-#endif
-#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-        for(k2 = 0; k2 < N_RT_FREQ_BINS; k2++) {
-            for(int k3 = 0; k3 < 3; k3++) { CellP[i].Gradients.Rad_E_gamma_Grad[k2][k3] = 0; }
-            for(int k4 = 0; k4 < 3; k4++) for(int k5 = 0; k5 < 3; k5++) {
-                CellP[i].Gradients.Rad_Flux_Grad[k2][k4][k5] = 0;
-            }
-        }
 #endif
         (void)k2;
     }
@@ -875,11 +1095,6 @@ void hydro_gradient_calc(void)
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
         for(k = 0; k < 3; k++) { construct_gradient(CellP[i].Gradients.E_battery_T2[k], i); }
 #endif
-#ifdef COSMIC_RAY_FLUID
-        for(k = 0; k < N_CR_PARTICLE_BINS; k++) { construct_gradient(CellP[i].Gradients.CosmicRayPressure[k], i); }
-        int is_particle_local_extremum[N_CR_PARTICLE_BINS] = {0};
-        is_particle_local_extremum[0] = 0;
-#endif
 #ifdef DOGRAD_SOUNDSPEED
         construct_gradient(CellP[i].Gradients.SoundSpeed, i);
 #endif
@@ -893,14 +1108,6 @@ void hydro_gradient_calc(void)
 #endif
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
         for(k = 0; k < NUM_METAL_SPECIES; k++) { construct_gradient(CellP[i].Gradients.Metallicity[k], i); }
-#endif
-#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
-        for(k = 0; k < N_RT_FREQ_BINS; k++) { construct_gradient(passer_base[i].Gradients_Rad_E_gamma[k], i); }
-#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-        for(int k_f = 0; k_f < N_RT_FREQ_BINS; k_f++) {
-            for(int k_d = 0; k_d < 3; k_d++) { construct_gradient(CellP[i].Gradients.Rad_Flux_Grad[k_f][k_d], i); }
-        }
-#endif
 #endif
 
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
@@ -1007,51 +1214,17 @@ void hydro_gradient_calc(void)
         calculate_and_assign_conduction_and_viscosity_coefficients(i, P, CellP);
         calculate_and_assign_nonideal_mhd_coefficients(i, P, CellP);
 
-#ifdef RADTRANSFER
-        for(int k_freq = 0; k_freq < N_RT_FREQ_BINS; k_freq++) {
-            CellP[i].Rad_Kappa[k_freq] = rt_kappa(i, k_freq, P, CellP);
-#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-            double lambda = 1;
-            if(CellP[i].Rad_E_gamma_Pred[k_freq] > 0) {
-                double R_ET = CellP[i].Gradients.Rad_E_gamma_ET[k_freq].norm()
-                              / (MIN_REAL_NUMBER + CellP[i].Rad_E_gamma_Pred[k_freq]
-                                                    * CellP[i].Density / (MIN_REAL_NUMBER + P[i].Mass));
-                R_ET = 3. * DMAX(R_ET, 1.e-6 / P[i].Get_Particle_Size())
-                        / (1.e-55 + All.cf_atime * CellP[i].Rad_Kappa[k_freq]
-                                     * (CellP[i].Density * All.cf_a3inv));
-                lambda = DMIN(1., DMAX(3. * (2. + R_ET) / (6. + 3. * R_ET + R_ET * R_ET), MIN_REAL_NUMBER));
-#ifdef RT_OTVET
-                double chi = DMAX(1./3., DMIN(1., (3. + 4. * lambda * lambda)
-                              / (5. + 2. * sqrt(4. - 3. * lambda * lambda))));
-                double chifac_iso = 3. * (1 - chi) / 2., chifac_ot = (3. * chi - 1.) / 2.;
-                CellP[i].Gradients.Rad_E_gamma_ET[k_freq] =
-                    chifac_ot * CellP[i].Gradients.Rad_E_gamma_ET[k_freq]
-                  + (chifac_iso / 3.) * passer_base[i].Gradients_Rad_E_gamma[k_freq];
-#endif
+#if defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)
+        if(CellP[i].Interpolated_Opacity[0] < 1.e-3 * All.Dust_to_Gas_Mass_Ratio * 0.75
+                 * All.Grain_Q_at_MaxGrainSize
+                 / ((All.Grain_Internal_Density / UNIT_DENSITY_IN_CGS)
+                    * (All.Grain_Size_Max / UNIT_LENGTH_IN_CGS))) {
+            double gmax = -1;
+            if(P[i].GravAccel[GRAV_DIRECTION_RDI] < gmax) {
+                P[i].GravAccel[GRAV_DIRECTION_RDI] = gmax;
             }
-            CellP[i].Rad_Flux_Limiter[k_freq] = lambda;
-#endif
-#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_OTVET)
-            {
-                Vec3<MyDouble> g{passer_base[i].Gradients_Rad_E_gamma[k_freq][0],
-                                 passer_base[i].Gradients_Rad_E_gamma[k_freq][1],
-                                 passer_base[i].Gradients_Rad_E_gamma[k_freq][2]};
-                CellP[i].Gradients.Rad_E_gamma_ET[k_freq] = CellP[i].ET[k_freq].matvec(g);
-            }
-#endif
-#if defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)
-            if(CellP[i].Interpolated_Opacity[0] < 1.e-3 * All.Dust_to_Gas_Mass_Ratio * 0.75
-                     * All.Grain_Q_at_MaxGrainSize
-                     / ((All.Grain_Internal_Density / UNIT_DENSITY_IN_CGS)
-                        * (All.Grain_Size_Max / UNIT_LENGTH_IN_CGS))) {
-                double gmax = -1;
-                if(P[i].GravAccel[GRAV_DIRECTION_RDI] < gmax) {
-                    P[i].GravAccel[GRAV_DIRECTION_RDI] = gmax;
-                }
-            }
-#endif
         }
-#endif /* RADTRANSFER */
+#endif
 
 #ifdef SOLID_OWN_VELOCITY_GRADIENT
         /* a solid beside gas deforms with its own material, not with the gas flowing past it: its stress rate and the velocity
@@ -1075,25 +1248,11 @@ void hydro_gradient_calc(void)
 #endif
 
         /* Slope limiter block */
+        const struct gradient_slope_limiter_settings limiter = gradient_slope_limiter_settings_for(i, passer_base[i].MaxDistance);
         {
-            double stol = 0.0, stol_tmp, stol_diffusion;
-            stol_diffusion = 0.1;
-            stol_tmp = stol;
-            double h_lim = P[i].KernelRadius;
-            double d_max = DMAX(P[i].KernelRadius, passer_base[i].MaxDistance);
-            h_lim = d_max;
-            double a_limiter = 0.25;
-            if(CellP[i].ConditionNumber > 100)
-                a_limiter = DMIN(0.5, 0.25 + 0.25 * (CellP[i].ConditionNumber - 100) / 100);
-#if defined(SELFGRAVITY_OFF) && (!defined(MAGNETIC) && !defined(GALSF))
-            h_lim = P[i].KernelRadius; stol = 0.1;
-#endif
-#if (SLOPE_LIMITER_TOLERANCE == 2)
-            h_lim = P[i].KernelRadius; a_limiter *= 0.5; stol = 0.125;
-#endif
-#if (SLOPE_LIMITER_TOLERANCE == 0)
-            a_limiter *= 2.0; stol = 0.0;
-#endif
+            const double stol = limiter.stol, stol_diffusion = limiter.stol_diffusion, h_lim = limiter.h_lim, d_max = limiter.d_max, a_limiter = limiter.a_limiter;
+            double stol_tmp = stol;
+            (void)stol_diffusion; (void)stol_tmp;
 
 #if (SINGLE_STAR_SINK_FORMATION & 4)
             CellP[i].Density_Relative_Maximum_in_Kernel = passer_base[i].Maxima.Density;
@@ -1164,38 +1323,6 @@ void hydro_gradient_calc(void)
                                    a_limiter, h_lim, DMAX(stol, stol_diffusion), 1, d_max, P[i].Metallicity[k1]);
             }
 #endif
-#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
-            for(k1 = 0; k1 < N_RT_FREQ_BINS; k1++) {
-                local_slopelimiter(CellP[i].Gradients.Rad_E_gamma_ET[k1],
-                                   passer_base[i].Maxima.Rad_E_gamma[k1], passer_base[i].Minima.Rad_E_gamma[k1],
-                                   a_limiter, h_lim, stol, 1, d_max,
-                                   CellP[i].Rad_E_gamma_Pred[k1] * CellP[i].Density / P[i].Mass);
-                local_slopelimiter(passer_base[i].Gradients_Rad_E_gamma[k1],
-                                   passer_base[i].Maxima.Rad_E_gamma[k1], passer_base[i].Minima.Rad_E_gamma[k1],
-                                   a_limiter, h_lim, DMAX(stol, stol_diffusion), 1, d_max,
-                                   CellP[i].Rad_E_gamma_Pred[k1] * CellP[i].Density / P[i].Mass);
-            }
-#endif
-#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-            {
-                double V_i_inv_rt = CellP[i].Density / P[i].Mass;
-                for(k1 = 0; k1 < N_RT_FREQ_BINS; k1++) {
-                    double val_cen_e = CellP[i].Rad_E_gamma_Pred[k1] * V_i_inv_rt;
-                    local_slopelimiter(passer_base[i].Gradients_Rad_E_gamma[k1],
-                                       passer_base[i].Maxima.Rad_E_gamma[k1], passer_base[i].Minima.Rad_E_gamma[k1],
-                                       a_limiter, h_lim, stol, 1, d_max, val_cen_e);
-                    for(k = 0; k < 3; k++) {
-                        CellP[i].Gradients.Rad_E_gamma_Grad[k1][k] = passer_base[i].Gradients_Rad_E_gamma[k1][k];
-                    }
-                    for(int k_d = 0; k_d < 3; k_d++) {
-                        double val_cen_f = CellP[i].Rad_Flux_Pred[k1][k_d] * V_i_inv_rt;
-                        local_slopelimiter(CellP[i].Gradients.Rad_Flux_Grad[k1][k_d],
-                                           passer_base[i].Maxima.Rad_Flux[k1][k_d], passer_base[i].Minima.Rad_Flux[k1][k_d],
-                                           a_limiter, h_lim, stol, 0, d_max, val_cen_f);
-                    }
-                }
-            }
-#endif
 #ifdef MAGNETIC
 #ifndef MHD_CONSTRAINED_GRADIENT
             {
@@ -1234,12 +1361,7 @@ void hydro_gradient_calc(void)
         calculate_and_assign_turbulent_diffusion_coefficients(i, P, CellP);
 #endif
 
-#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
-        for(k = 0; k < N_CR_PARTICLE_BINS; k++) { CellP[i].CosmicRayDiffusionCoeff[k] = 0; }
-        if(CellP[i].Density > 0 && P[i].Mass > 0) {
-            CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(i, P, CellP);
-        }
-#endif
+        gradient_transport_finalize(i, passer_base[i], limiter);
 
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION==6)
         if(All.Time > 0) {

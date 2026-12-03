@@ -196,7 +196,10 @@ void transport_flux_initial_operations(void)
    changes too, and the whole cells are refreshed.) A change to what the pair functions
    read from a neighbour must be made here as well: e.g. the neighbour's Eddington tensor
    ET, read by the M1 flux only without RT_ENHANCED_NUMERICAL_DIFFUSION (always defined in
-   rt_diffusion_explicit_functions.h), is not carried. */
+   rt_diffusion_explicit_functions.h), is carried only for the gradient refresh. With the
+   gradient refresh (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) the fields it recomputes are sent
+   after it instead (transport_gradient_ghost_fields), so this record carries what that
+   refresh reads of the neighbours. */
 template <typename Visit>
 static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit &&visit)
 {
@@ -210,15 +213,21 @@ static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit
 #endif
 #endif
 #ifdef RT_SOLVER_EXPLICIT
-    visit(c.Rad_E_gamma_Pred); visit(c.Rad_Kappa);
+    visit(c.Rad_E_gamma_Pred);
+#ifndef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+    visit(c.Rad_Kappa);
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
+#endif
+#endif
 #ifdef RT_EVOLVE_FLUX
     visit(c.Rad_Flux_Pred);
 #endif
 #ifdef RT_EVOLVE_INTENSITIES
     visit(c.Rad_Intensity_Pred);
 #endif
-#ifdef RT_INFRARED
-    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
+#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
+    visit(c.ET);   /* the kick's Eddington tensors: the gradient refresh differences the neighbours' ET-weighted energies */
 #endif
 #endif
     (void)c; (void)visit;
@@ -239,6 +248,54 @@ static void transport_substep_ghost_unpack(int index, const char *src)
 {
     if(P[index].Type != 0) {return;}
     transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+}
+#endif
+
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+/* The fields the gradient refresh before a sub-step rewrites (hydro_transport_gradients_refresh:
+   transported-field gradients, opacities and the temperatures their call floors, flux limiters,
+   cosmic-ray diffusion coefficients) that a neighbour's pair evaluation reads, i.e. what the ghost
+   copies need after it; the kick's opacities and temperatures reach the ghosts here too. A change to
+   what the pair functions read from a neighbour must be made here as well. */
+template <typename Visit>
+static inline void transport_gradient_ghost_fields(struct gas_cell_data &c, Visit &&visit)
+{
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    visit(c.CosmicRayDiffusionCoeff);   /* cosmic-ray pair flux (kappa_j); evolved, and carried above, with scattering waves */
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_Kappa);                 /* radiation pair fluxes (optical depth, diffusion coefficient of j) */
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);   /* the opacity call floors them; read by the IR pair flux */
+#endif
+#endif
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    visit(c.Rad_Flux_Limiter);          /* diffusion coefficient of j (FLD, OTVET) */
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
+    visit(c.Gradients.Rad_E_gamma_ET);  /* face slope of j's radiation energy (FLD, OTVET; the M1 flux reads only its own, RT_ENHANCED_NUMERICAL_DIFFUSION being always defined) */
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    visit(c.Gradients.Rad_E_gamma_Grad); visit(c.Gradients.Rad_Flux_Grad);   /* second-order M1 face reconstruction of j */
+#endif
+    (void)c; (void)visit;
+}
+static size_t transport_gradient_ghost_record_bytes(void)
+{
+    static struct gas_cell_data probe;
+    size_t bytes = 0;
+    transport_gradient_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
+    return bytes;
+}
+static void transport_gradient_ghost_pack(int index, char *dst)
+{
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, transport_gradient_ghost_record_bytes()); return;}
+    transport_gradient_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+}
+static void transport_gradient_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    transport_gradient_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
 }
 #endif
 
@@ -276,6 +333,16 @@ static void transport_substep_vsig_acquire(void)
     }
 }
 
+/* Collective. The ghost pool could not be refreshed in place: re-import it and rebuild the shared
+   list (charged to the topology), which also drops the stored pair signal speeds. */
+static void transport_substep_rebuild_topology(void)
+{
+    const double gsl_safety = gizmo_ghost_safety_factor();
+    gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
+    transport_substep_vsig_release();   /* the rebuilt list indexes different pairs */
+    cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
+}
+
 /* ===== PUBLIC ENTRY POINT ===== */
 void transport_subcycle_exchange_fluxes(int transport_sub)
 {
@@ -305,13 +372,26 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
     if(refreshed != GHOST_REFRESH_OK) {
         cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
-        const double gsl_safety = gizmo_ghost_safety_factor();
-        gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
-        transport_substep_vsig_release();   /* the rebuilt list indexes different pairs */
+        transport_substep_rebuild_topology();
         later_ok = 0;
-        cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
     }
     cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+    /* Gradients from the values this sub-step starts from (sub-step 0: the main pass's are stale by
+       the source injection and chemistry since), then what the neighbours read of them to the ghosts. */
+    hydro_transport_gradients_refresh();
+    if(transport_sub == All.Transport_Subcycle_N - 1) {hydro_transport_gradients_release();}
+    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());   /* part of the sub-step's flux evaluation */
+    if(NTask > 1 && gizmo_sym_any_active_global) {   /* the same on every rank: the refresh is collective */
+        static struct ghost_compact_record gradient_record = {transport_gradient_ghost_record_bytes(), transport_gradient_ghost_pack, transport_gradient_ghost_unpack};
+        if(gradient_record.bytes > 0 && ghost_refresh_values_compact(&gradient_record) != GHOST_REFRESH_OK) {
+            cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+            transport_substep_rebuild_topology();   /* re-imports whole cells, refreshed gradients with them */
+            later_ok = 0;
+        }
+    }
+    cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+#endif
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && defined(GALSF)
     if(!g_substep_vsig) {later_ok = 0;}
 #endif
