@@ -677,6 +677,45 @@ extern "C" void gizmo_gpu_copy_to_device(void *dst_device, const void *src_host,
                       Kokkos::View<const char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_host, nbytes));
 }
 
+/* A large copy from PAGEABLE host memory to the device, through one small page-locked staging buffer in chunks.
+   One deep_copy of a gigabyte-sized pageable buffer stalls for seconds at random on Grace + Blackwell (the device LET
+   install, fire2ics on one node: 1.3-6.6 s on ~6% of exchanges for 1.2-2.2 GB, mean 0.1 s), and every rank then waits for
+   the one that stalled; staged in 64 MB chunks it did not stall once in 160 exchanges (max 0.19 s). Pinning the whole
+   buffer instead also removed the stalls, but holding gigabytes page-locked per rank slowed the next large managed
+   allocation 5-13x on a node short of host memory, so only the staging buffer is pinned: 64 MB per rank, allocated on
+   first use, kept (counted in the ledger's pinned-host family) and released by gizmo_gpu_copy_staging_release at teardown.
+   Each chunk's copy completes before the next chunk is written into the buffer (deep_copy is blocking), so the buffer is
+   never refilled under a copy still reading it. Without the staging buffer (it could not be had) the plain copy runs. */
+static void  *g_copy_staging = NULL;
+static size_t g_copy_staging_bytes = 0;
+static const size_t COPY_STAGING_CHUNK_BYTES = (size_t) 64 << 20;
+
+extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes)
+{
+    if(nbytes == 0) {return;}
+    if(!g_copy_staging && nbytes > COPY_STAGING_CHUNK_BYTES)
+    {
+        g_copy_staging = gizmo_gpu_alloc_pinned_host(COPY_STAGING_CHUNK_BYTES, "copy_to_device_staging");
+        if(g_copy_staging) {g_copy_staging_bytes = COPY_STAGING_CHUNK_BYTES; gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) g_copy_staging_bytes);}
+    }
+    if(!g_copy_staging || nbytes <= COPY_STAGING_CHUNK_BYTES) {gizmo_gpu_copy_to_device(dst_device, src_host, nbytes); return;}
+    for(size_t off = 0; off < nbytes; off += g_copy_staging_bytes)
+    {
+        const size_t n = (nbytes - off < g_copy_staging_bytes) ? nbytes - off : g_copy_staging_bytes;
+        memcpy(g_copy_staging, (const char *) src_host + off, n);
+        Kokkos::deep_copy(Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device + off, n),
+                          Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) g_copy_staging, n));
+    }
+}
+
+extern "C" void gizmo_gpu_copy_staging_release(void)
+{
+    if(!g_copy_staging) {return;}
+    gizmo_gpu_free_pinned_host(g_copy_staging);
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) g_copy_staging_bytes);
+    g_copy_staging = NULL; g_copy_staging_bytes = 0;
+}
+
 extern "C" void gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, size_t nbytes)
 {
     if(nbytes == 0) {return;}

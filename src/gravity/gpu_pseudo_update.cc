@@ -790,9 +790,7 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         return -2;
     }
     {
-        Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> to(buf_dev, recv_bytes);
-        Kokkos::View<const unsigned char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> from(recv_buf, recv_bytes);
-        if(recv_bytes > 0) {Kokkos::deep_copy(to, from);}
+        gizmo_gpu_copy_to_device_staged(buf_dev, recv_buf, recv_bytes);   /* the receive buffer is pageable and 1-2 GB: staged */
         Kokkos::View<struct let_install_block *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bto(blk_dev, (size_t) nblocks);
         Kokkos::View<const struct let_install_block *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> bfrom(blocks_host, (size_t) nblocks);
         Kokkos::deep_copy(bto, bfrom);
