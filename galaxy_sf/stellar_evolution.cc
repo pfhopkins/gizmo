@@ -813,7 +813,7 @@ double single_star_jet_mdot(int n)
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* begins large block of 'fancy' protostar-through-MS stellar evolution models */
 
 /* 'top-level' function to update the size (and other properties like effective temperature) of accreting protostars along relevant stellar evolution tracks */
-void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt)
+void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt, int allow_stage_change) /* allow_stage_change = 0: update the track but keep the stage and its clock */
 {
     if(P[n].Type != 5) {return;} // only type-5 particles are eligible here
     
@@ -839,7 +839,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
     if (m_solar < 0.012) {r_new =  5.24 * pow(m_solar, 1./3);} // constant density for Jupiter-type objects
     P[n].ProtoStellarRadius_inSolar = (P[n].ProtoStellarRadius_inSolar * contraction_factor + r_new * mu) / (1. + mu); // new size (contraction + accretion both accounted for)
     if(m_solar <= 1) {R_main_sequence_ignition = pow(m_solar,0.8);} else {R_main_sequence_ignition = pow(m_solar,0.57);}
-    if(P[n].ProtoStellarRadius_inSolar <= R_main_sequence_ignition)
+    if(P[n].ProtoStellarRadius_inSolar <= R_main_sequence_ignition && allow_stage_change)
     {
         P[n].ProtoStellarRadius_inSolar = R_main_sequence_ignition; P[n].ProtoStellarStage = 5; // using same notation for MS as SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 1
     }
@@ -946,7 +946,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
                 stage_increase = 1; // particle qualifies to the "no burning stage"
             }
         }
-        if(stage_increase) {
+        if(stage_increase && allow_stage_change) {
             P[n].ProtoStellarStage += stage_increase;
             P[n].StellarAge = All.Time; // store the time of the last promotion
             if(P[n].ProtoStellarStage == 5) {P[n].ZAMS_Mass = P[n].Sink_Mass;} // store the mass at which we reached the main sequence
@@ -958,7 +958,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
 #ifdef SINGLE_STAR_FB_SNE
             // Check age and see if we need to blow up this star
             double age_Gyr = evaluate_stellar_age_Gyr(n);
-            if ( (P[n].Mass > 0) && (age_Gyr > stellar_lifetime_in_Gyr(n)) ) { // a sink already merged away (mass 0) is only awaiting removal: it must not be given a mass and a remnant stage here
+            if ( (P[n].Mass > 0) && (age_Gyr > stellar_lifetime_in_Gyr(n)) && allow_stage_change ) { // a sink already merged away (mass 0) is only awaiting removal: it must not be given a mass and a remnant stage here
                 P[n].ProtoStellarStage = 6; // time to explode
                 P[n].Mass_final = P[n].Sink_Mass; // record the final mass the star had
                 double n_stars_within_star_particle = 1; // allow for compact binary representations that might evolve differently

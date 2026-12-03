@@ -261,6 +261,7 @@ void begrun(void)
       All.ErrTolIntAccuracy = all.ErrTolIntAccuracy;
       All.MinGasKernelRadiusFractional = all.MinGasKernelRadiusFractional;
       All.MinGasTemp = all.MinGasTemp;
+      All.MinEgySpec = all.MinEgySpec; /* the energy floor set_units() derives from MinGasTemp */
 #ifdef CHIMES
       All.ChimesThermEvolOn = all.ChimesThermEvolOn;
 #endif
@@ -304,6 +305,7 @@ void begrun(void)
 #ifdef GALSF
         All.CritPhysDensity = all.CritPhysDensity;
         All.MaxSfrTimescale = all.MaxSfrTimescale;
+        All.PhysDensThresh = all.PhysDensThresh; /* the code-unit threshold set_units_sfr() derives from CritPhysDensity */
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
         All.ArtBulkViscConst = all.ArtBulkViscConst;
@@ -531,7 +533,15 @@ void begrun(void)
   if(All.ComovingIntegrationOn) {init_drift_table();}
 
   if(RestartFlag == 2)
-    {All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + 100);}
+    { /* the snapshot we start from was written at an output time that its header time matches only to a few ulps.
+         One ulp is ~256*TimeBegin/(TimeMax-TimeBegin) ticks of the 2^60-tick timeline, so a fixed skip of 100 ticks can
+         pick that output time again and rewrite the starting state under the next number. Skip every output time
+         within 4 ulps (relative 4*DBL_EPSILON) of TimeBegin instead, and never fewer than 100 ticks. */
+        double ticks_tol = 4. * DBL_EPSILON * (All.ComovingIntegrationOn ? 1. : fabs(All.TimeBegin)) / All.Timebase_interval;
+        integertime ti_skip = 100;
+        if(ticks_tol > (double)ti_skip) {ti_skip = (ticks_tol < (double)TIMEBASE) ? (integertime)ticks_tol : TIMEBASE;}
+        All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + ti_skip);
+    }
   else if(RestartFlag == 1)
     {All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + 1);}
   else
@@ -899,6 +909,7 @@ void read_parameter_file(char *fname)
     char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf1[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf2[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf3[DEFAULT_PATH_BUFFERSIZE_TOUSE], tag[MAXTAGS][50], alternate_tag[MAXTAGS][50];
     int i, j, nt, id[MAXTAGS], errorFlag = 0;
     void *addr[MAXTAGS];
+    size_t strcap[MAXTAGS]; /* size of the field behind each STRING tag */
     double safe_memorypertask = mpi_report_comittable_memory(0,0); /* used for some checks below */
 #ifdef CHIMES
     double Tdust_buf, Tmol_buf, relTol_buf, absTol_buf, expTol_buf, z_reion_buf;
@@ -937,21 +948,25 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "InitCondFile");
       strcpy(alternate_tag[nt], "Initial_Conditions_File");
       addr[nt] = All.InitCondFile;
+      strcap[nt] = sizeof(All.InitCondFile);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "OutputDir");
       strcpy(alternate_tag[nt], "Output_Directory");
       addr[nt] = All.OutputDir;
+      strcap[nt] = sizeof(All.OutputDir);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "SnapshotFileBase");
       strcpy(alternate_tag[nt], "Snapshot_Filename_Base");
       addr[nt] = All.SnapshotFileBase;
+      strcap[nt] = sizeof(All.SnapshotFileBase);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "RestartFile");
       strcpy(alternate_tag[nt], "Restart_Filename_Base");
       addr[nt] = All.RestartFile;
+      strcap[nt] = sizeof(All.RestartFile);
       id[nt++] = STRING;
 
 #ifdef DEVELOPER_MODE
@@ -963,12 +978,14 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "ResubmitCommand");
       strcpy(alternate_tag[nt], "Shell_Resubmission_Command");
       addr[nt] = All.ResubmitCommand;
+      strcap[nt] = sizeof(All.ResubmitCommand);
       id[nt++] = STRING;
 #endif
 
       strcpy(tag[nt], "OutputListFilename");
       strcpy(alternate_tag[nt], "Snapshot_Times_Table_Filename");
       addr[nt] = All.OutputListFilename;
+      strcap[nt] = sizeof(All.OutputListFilename);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "OutputListOn");
@@ -1368,6 +1385,7 @@ void read_parameter_file(char *fname)
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         strcpy(tag[nt], "AgeTracerListFilename");
         addr[nt] = &All.AgeTracerListFilename;
+        strcap[nt] = sizeof(All.AgeTracerListFilename);
         id[nt++] = STRING;
 #else
         strcpy(tag[nt], "AgeTracerBinStart");
@@ -1505,6 +1523,7 @@ void read_parameter_file(char *fname)
 #ifdef COOL_GRACKLE
         strcpy(tag[nt], "GrackleDataFile");
         addr[nt] = All.GrackleDataFile;
+        strcap[nt] = sizeof(All.GrackleDataFile);
         id[nt++] = STRING;
 #endif
 
@@ -1834,6 +1853,7 @@ void read_parameter_file(char *fname)
 #if defined(GR_TABULATED_COSMOLOGY_W) || defined(GR_TABULATED_COSMOLOGY_G) || defined(GR_TABULATED_COSMOLOGY_H)
       strcpy(tag[nt], "TabulatedCosmologyFile");
       addr[nt] = All.TabulatedCosmologyFile;
+      strcap[nt] = sizeof(All.TabulatedCosmologyFile);
       id[nt++] = STRING;
 #endif
 #endif
@@ -1925,6 +1945,7 @@ void read_parameter_file(char *fname)
 #if defined(EOS_TABULATED) && !defined(EOS_ANEOS)
         strcpy(tag[nt], "EosTable");
         addr[nt] = All.EosTable;
+        strcap[nt] = sizeof(All.EosTable);
         id[nt++] = STRING;
 #endif
 
@@ -1980,6 +2001,7 @@ void read_parameter_file(char *fname)
             snprintf(aneos_tagname, sizeof(aneos_tagname), "AneosTable%d", aneos_k);
             strcpy(tag[nt], aneos_tagname);
             addr[nt] = All.AneosTableFiles[aneos_k];
+            strcap[nt] = sizeof(All.AneosTableFiles[aneos_k]);
             id[nt++] = STRING;
         }
 #endif
@@ -2152,14 +2174,17 @@ void read_parameter_file(char *fname)
 #ifdef CHIMES
       strcpy(tag[nt], "Chimes_data_path");
       addr[nt] = ChimesDataPath;
+      strcap[nt] = sizeof(ChimesDataPath);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "PhotoIonTable");
       addr[nt] = ChimesPhotoIonTable;
+      strcap[nt] = sizeof(ChimesPhotoIonTable);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "EqAbundanceTable");
       addr[nt] = ChimesEqAbundanceTable;
+      strcap[nt] = sizeof(ChimesEqAbundanceTable);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "Thermal_Evolution_On");
@@ -2331,6 +2356,13 @@ void read_parameter_file(char *fname)
                                 fprintf(stdout, "%-50s%g\n", buf1, *((double *) addr[j]));
                                 break;
                             case STRING:
+                                if(strlen(buf2) >= strcap[j]) /* would run on into the next field */
+                                {
+                                    printf("ERROR. Parameter '%s' in parameter file '%s' is %d characters long, but at most %d characters are allowed.\n",
+                                           buf1, fname, (int) strlen(buf2), (int) strcap[j] - 1);
+                                    errorFlag = 1;
+                                    break;
+                                }
                                 strcpy((char *) addr[j], buf2);
                                 fprintf(fdout, "%-50s%s\n", buf1, buf2);
                                 fprintf(stdout, "%-50s%s\n", buf1, buf2);
@@ -2352,12 +2384,21 @@ void read_parameter_file(char *fname)
                 printf("\n");
 
                 i = strlen(All.OutputDir);
-                if(i > 0) {if(All.OutputDir[i - 1] != '/') {strcat(All.OutputDir, "/");}}
+                if(i > 0 && All.OutputDir[i - 1] != '/')
+                {
+                    if(i + 1 < (int) sizeof(All.OutputDir)) {strcat(All.OutputDir, "/");}
+                    else
+                    {
+                        printf("ERROR. Parameter 'OutputDir' in parameter file '%s' is %d characters long, but at most %d characters are allowed without a trailing '/'.\n",
+                               fname, i, (int) sizeof(All.OutputDir) - 2);
+                        errorFlag = 1;
+                    }
+                }
 
                 snprintf(buf1, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", fname, "-usedvalues");
                 snprintf(buf2, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "parameters-usedvalues");
                 snprintf(buf3, DEFAULT_PATH_BUFFERSIZE_TOUSE, "cp %s %s", buf1, buf2);
-                int ret; ret = system(buf3);
+                int ret; if(errorFlag == 0) {ret = system(buf3);}
             }
         }
         else
