@@ -1819,7 +1819,7 @@
 #error "TEST_SGCHEM_LEGACY_LAMBDA acts in the C++ SGChem backend: needs SGCHEM without SGCHEM_FORTRAN"
 #endif
 #if defined(TEST_RESTART_AT_STEP) && ((TEST_RESTART_AT_STEP+0) <= 0)
-#error "TEST_RESTART_AT_STEP=N: N is the sync-point after which restart files are written and the run stops (Config value; the env GIZMO_TEST_RESTART_AT_STEP is gone)"
+#error "TEST_RESTART_AT_STEP=N: N is the sync-point after which restart files are written and the run stops (a Config value, not an environment variable)"
 #endif
 #if defined(OUTPUT_CHEM_PHOTORATES) && !defined(GALSF_RESOLVEDISM_G0_VARIABLE) && !defined(RADTRANSFER)
 #error "OUTPUT_CHEM_PHOTORATES writes CellP.ChemPhotoRates, which exists only with GALSF_RESOLVEDISM_G0_VARIABLE or RADTRANSFER (e.g. RT_M1): set one (STL-635)"
