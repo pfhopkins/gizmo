@@ -62,7 +62,7 @@ void hydro_accumulate_neighbor(
     int j, double dt_hydrostep_i,
     struct particle_data *P, struct gas_cell_data *CellP,
     int *TimeBinActive_arr, int *NeedToWakeup_flag,
-    unsigned char *WakeupDirty_arr)
+    unsigned char *WakeupDirty_arr, int apply_mass_flux_to_neighbor)
 {
     int k;
     if(P[j].Mass <= 0) return;
@@ -535,12 +535,12 @@ void hydro_accumulate_neighbor(
     if(vsig_timestep > out.MaxSignalVel) {out.MaxSignalVel = vsig_timestep;}
 
     /* ---- J-particle writes (Kokkos atomics for thread safety) ---- */
-
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     /* MFV mass conservation: machine-accurate two-sided mass exchange, using
        timestep-conditional logic to avoid double-counting when both i and j
-       evaluate the same pair. */
-    {
+       evaluate the same pair. Only the hydro pass moves mass: the transport
+       sub-steps re-evaluate the same pairs for their transport fluxes. */
+    if(apply_mass_flux_to_neighbor) {
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
         if(dmass_holder > 0) {dmass_limiter = P[j].Mass;} else {dmass_limiter = local.Mass;}
         dmass_limiter *= 0.1;

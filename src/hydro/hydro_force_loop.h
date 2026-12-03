@@ -531,7 +531,7 @@ struct HydroForceSpec
             neighbor.P, neighbor.CellP,
             neighbor.TimeBinActive_ptr,
             neighbor.need_wakeup_ptr,
-            neighbor.wakeup_dirty_ptr);
+            neighbor.wakeup_dirty_ptr, 1);
 #ifdef HYDRO_EXACT_PAIR_FLUX_EXCHANGE
         if(neighbor.pf_rec && (Fluxes.v[0] != 0 || Fluxes.v[1] != 0 || Fluxes.v[2] != 0 || Fluxes.p != 0)) { /* exactly what this pair added to the active cell's rates */
             long long k = Kokkos::atomic_fetch_add(neighbor.pf_count, 1LL);
