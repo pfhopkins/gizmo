@@ -273,7 +273,7 @@ struct AgsForceActiveState {
     Vec3<double>        pos;
     double              h_search;          /* the runner's search radius */
     AgsForceLocalIn     local;
-    short int           TimeBin;           /* for hydro-convention wakeup write */
+    short int           TimeBin;           /* for the wakeup write */
     int                 origin_local_idx;
     int                 origin_rank;
 };
@@ -364,7 +364,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
         CbeFluxResult cbe_r = cbe_integrator_flux_compute_pair(
             local, j, P_base, kernel, accum, scalars.TimeBinActive);
         if(cbe_r.set_wakeup_j) {
-            /* Hydro-convention wakeup: active.TimeBin+1 (positive), MAX
+            /* Wakeup: wakeup_flag_from_timebin(active.TimeBin) (positive), MAX
              * reverse-comm safe (legacy -1 sentinel silently dropped). */
             int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
             Kokkos::atomic_max(&Pj.wakeup, wakeup_val);

@@ -177,9 +177,12 @@ GIZMO_GPU_FUNCTION static inline double MINMOD(double a, double b) {return (a>0)
 GIZMO_GPU_FUNCTION static inline double MINMOD_G(double a, double b) {return a;}
 /* the smaller of two domain-work timebin keys (P[].MinGravWorkBin and its siblings), where -1 means none recorded */
 GIZMO_GPU_FUNCTION static inline signed char min_work_bin(signed char a, signed char b) {return (a < 0) ? b : ((b < 0) ? a : ((a < b) ? a : b));}
-/* the positive P[].wakeup flag a particle active in timebin `bin` leaves on a neighbour it must wake (0 means none), and its inverse */
-GIZMO_GPU_FUNCTION static inline int wakeup_flag_from_timebin(int bin) {return bin + 1;}
-GIZMO_GPU_FUNCTION static inline int wakeup_timebin_from_flag(int flag) {return flag - 1;}
+/* the positive P[].wakeup flag a particle active in timebin `bin` leaves on a neighbour it must wake (0 means none, -1 a wake-up
+   without a requested bin), and its inverse. The flag grows as the bin shrinks, so that every place requests meet -- device atomics,
+   ghost write-back, feedback accumulators -- keeps the request of the neighbour with the SHORTEST step by taking the maximum: the
+   woken particle's step is limited relative to its fastest neighbour. Flags run from 1 (bin TIMEBINS-1) to TIMEBINS (bin 0). */
+GIZMO_GPU_FUNCTION static inline int wakeup_flag_from_timebin(int bin) {return TIMEBINS - bin;}
+GIZMO_GPU_FUNCTION static inline int wakeup_timebin_from_flag(int flag) {return TIMEBINS - flag;}
 #ifdef MHD_MODIFIED_GRADIENT
 /* The MG face shift factor kappa: the correction moves both states of a face by (c_j - c_i) kappa A, and that face's coefficient in
    the solve is kappa |A|^2, so the solve minimises sum_faces (flux change)^2 / (kappa |A|^2). By default kappa = r^2/8 (Tu et al.).

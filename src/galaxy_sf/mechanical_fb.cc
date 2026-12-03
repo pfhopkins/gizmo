@@ -185,7 +185,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                      * Coupled to the process_wake_ups floor at lowest_occupied_
                      * active_bin, this gets the receiver active at the right pace
                      * immediately, killing the cascade at its root. Standard
-                     * hydro-convention encoding via max_source_wakeup accumulator
+                     * wakeup encoding via max_source_wakeup accumulator
                      * -- no special encoding, no EOS/MaxSignalVel refresh (which
                      * would be silent suppression of legitimate wakeup; only a receiver active now,
                      * whose next step is chosen right after the deposit, has its signal speed raised).
