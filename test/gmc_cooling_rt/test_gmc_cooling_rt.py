@@ -123,7 +123,8 @@ _baseline_stats_cache = {}
 
 _SUBCYCLE_XFAIL = pytest.mark.xfail(
     reason="TRANSPORT_SUBCYCLE does not yet reproduce the un-subcycled result: urad_FUV "
-           "drifts ~17% from baseline. Tracked; the baseline variant is the live gate",
+           "differs from baseline by 9-11% against the 10% bound, so it passes or fails with the machine. "
+           "Tracked; the baseline variant is the live gate",
     strict=False,
     raises=AssertionError,  # a run that crashes or stops early is not the known miss
 )
