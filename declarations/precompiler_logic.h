@@ -1809,6 +1809,9 @@
 #error "GALSF_RESOLVEDISM_G0_VARIABLE and RADTRANSFER are mutually exclusive: M1 RT handles FUV via RT_PHOTOELECTRIC/RT_LYMAN_WERNER"
 #endif
 #endif
+#if defined(OUTPUT_CHEM_PHOTORATES) && !defined(GALSF_RESOLVEDISM_G0_VARIABLE) && !defined(RADTRANSFER)
+#error "OUTPUT_CHEM_PHOTORATES writes CellP.ChemPhotoRates, which exists only with GALSF_RESOLVEDISM_G0_VARIABLE or RADTRANSFER (e.g. RT_M1): set one (STL-635)"
+#endif
 
 #if defined(CR_BACKGROUND_IONRATE_ATTENUATED) && defined(COSMIC_RAY_FLUID)
 #error "CR_BACKGROUND_IONRATE_ATTENUATED is the CR-fluid-off mode: with COSMIC_RAY_FLUID the ionisation rate comes from the CR fluid only"
