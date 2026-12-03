@@ -1071,11 +1071,7 @@ integertime get_timestep(int p,		/*!< particle index */
             double dt_cour_sink = All.CourantFac * (L_particle*All.cf_atime) / vsig;
             if(dt > dt_cour_sink && dt_cour_sink > 0 && isfinite(dt_cour_sink)) {dt = 1.01 * dt_cour_sink;}
         }
-        double t_newborn_start = P[p].FormationTime;
-#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-        t_newborn_start = P[p].ProtoStellarStageStartTime; // start of the current protostellar stage
-#endif
-        if(t_newborn_start == All.Time)
+        if(P[p].FormationTime == All.Time) // formed at this time (an exact time stamp, so also exact for a scale factor)
         {   // want a brand new sink to be on the lowest occupied timebin
             double dt_min =  get_physical_timestep_from_timebin(All.LowestOccupiedTimeBin, p); // over all tasks, not this task's own particles
             if(dt > dt_min && dt_min > 0) dt = 1.01 * dt_min;

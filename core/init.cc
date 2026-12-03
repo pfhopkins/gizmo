@@ -544,6 +544,7 @@ void init(void)
                 P[i].Sink_Mass = P[i].Mass;
 #endif
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION // properly initialize luminosity
+                P[i].FormationTime = DMIN(P[i].FormationTime, P[i].ProtoStellarStageStartTime); /* an IC may give only StellarFormationTime (the stage start) and zero-fill ProtoStellarAge: a sink cannot form after its stage began */
                 if(P[i].ProtoStellarRadius_inSolar <= 0) {P[i].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(P[i].Sink_Mass);} /* initialize protostellar radius if not set */
 #ifdef INPUT_READ_SINKPROPS
                 singlestar_subgrid_protostellar_evolution_update_track(i,0,0,0); /* stage and stage clock as read from the file: any promotion waits for the first step */

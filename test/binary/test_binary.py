@@ -491,6 +491,78 @@ def test_binary_ic_stage_kept_at_startup():
     assert np.all(clock == IC_STAGE_CLOCK), f"start-up reset the stage clocks read from the IC to {list(clock)}"
 
 
+# --- a protostellar promotion is not a birth ---------------------------------------------------------
+# A promotion restarts the star's stage clock, not its life: the newborn rules (plain kick-drift-kick instead of Hermite
+# for the first steps, the lowest occupied timebin) must key on the formation time. Two snapshot restarts from the same
+# state approaching pericentre, one with the secondary's stage clock (StellarFormationTime under protostellar evolution)
+# set to the restart time, as a promotion at that instant leaves it, and one without, must follow the same orbit.
+PROMO_T0_ORBITS = 0.45     # restart point, approaching pericentre, where the step is shortest
+PROMO_LEG_ORBITS = 0.3     # through pericentre
+PROMO_FLAGS = ("SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION=2", "INPUT_IN_DOUBLEPRECISION")
+
+
+def test_binary_promotion_is_not_a_birth():
+    import shutil
+    _ensure_ic()
+    ic = f"{TEST_DIR}/{TEST_NAME}_promo_ics.hdf5"
+    shutil.copy(IC_FILE, ic)
+    with h5py.File(ic, "a") as f:
+        f["Header"].attrs["Flag_DoublePrecision"] = 1
+        g = f["PartType5"]
+        for name, val, dt in (("ProtoStellarStage", (5, 5), np.int32), ("StellarFormationTime", (-1.0, -1.0), np.float64),
+                              ("ProtoStellarAge", (-1.0, -1.0), np.float64)):
+            if name in g:
+                del g[name]
+            g.create_dataset(name, data=np.array(val, dtype=dt))
+    build_gizmo_for_test(TEST_NAME, extra_config_flags=PROMO_FLAGS)
+    t0, t1 = PROMO_T0_ORBITS * P_ORB, (PROMO_T0_ORBITS + PROMO_LEG_ORBITS) * P_ORB
+    cwd = getcwd()
+    chdir(TEST_DIR)
+    try:
+        for d in glob.glob("output_promo_*"):
+            shutil.rmtree(d)
+        run_test(TEST_NAME, 1, param_overrides={"InitCondFile": f"{TEST_NAME}_promo_ics", "OutputDir": "output_promo_ref",
+                                                "TimeMax": t0, "TimeBetSnapshot": t0})
+        start = sorted(glob.glob("output_promo_ref/snapshot_*.hdf5"))[-1]
+        for arm in ("control", "promoted"):
+            shutil.copy(start, f"{TEST_NAME}_promo_{arm}_ics.hdf5")
+            if arm == "promoted":
+                with h5py.File(f"{TEST_NAME}_promo_{arm}_ics.hdf5", "a") as f:
+                    g, t = f["PartType5"], f["Header"].attrs["Time"]
+                    clock = g["StellarFormationTime"][:]
+                    clock[np.argmin(g["Masses"][:])] = t
+                    g["StellarFormationTime"][...] = clock
+            run_test(TEST_NAME, 1, restart_flag=2, param_overrides={
+                "InitCondFile": f"{TEST_NAME}_promo_{arm}_ics", "OutputDir": f"output_promo_{arm}", "TimeMax": t1,
+                "TimeBetSnapshot": 0.05 * P_ORB})
+    finally:
+        chdir(cwd)
+
+    def states(arm):
+        out = []
+        for snap in sorted(glob.glob(f"{TEST_DIR}/output_promo_{arm}/snapshot_*.hdf5")):
+            with h5py.File(snap, "r") as f:
+                g = f["PartType5"]
+                o = np.argsort(g["ParticleIDs"][:])
+                out.append((f["Header"].attrs["Time"], g["HermiteSyncCoordinates"][:][o], g["HermiteSyncVelocities"][:][o], g["Masses"][:][o]))
+        return out
+
+    ctl, pro = states("control"), states("promoted")
+    assert len(ctl) == len(pro) >= 3, f"the two restarts wrote {len(ctl)} and {len(pro)} snapshots"
+
+    def energy(x, v, m):
+        return 0.5 * np.sum(m * np.sum(v * v, axis=1)) - G_CODE * m[0] * m[1] / np.linalg.norm(x[0] - x[1])
+
+    dx = max(np.abs(p[1] - c[1]).max() for c, p in zip(ctl, pro)) / A0
+    dv = max(np.abs(p[2] - c[2]).max() for c, p in zip(ctl, pro)) / V_ORB
+    de = energy(*pro[-1][1:]) / energy(*ctl[-1][1:]) - 1
+    p_com = np.abs(np.sum(pro[-1][3][:, None] * pro[-1][2], axis=0)).max() / (MTOT * V_ORB)
+    print(f"  promoted against control over {PROMO_LEG_ORBITS} orbits through pericentre: max |dx|/a {dx:.3e}, "
+          f"max |dv|/v_orb {dv:.3e}, final dE/E {de:+.3e}; promoted |v_com|/v_orb {p_com:.3e}")
+    assert dx < 1e-12 and dv < 1e-12, (f"a promotion changed the orbit (max |dx|/a {dx:.3e}, |dv|/v_orb {dv:.3e}, "
+                                       f"dE/E {de:+.3e}): it was integrated as a newborn sink")
+
+
 # --- snapshot (RestartFlag 2) restart: output numbering ------------------------------------------
 # A restart from snapshot k must write its first output as k+1, at the uninterrupted run's time for k+1. The output
 # times here are not exactly representable, and a snapshot's header time can sit an ulp or two below the output time
