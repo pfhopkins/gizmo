@@ -1214,6 +1214,9 @@
 #if defined(TRANSPORT_SUBCYCLE) && defined(RT_EVOLVE_INTENSITIES)
 #error "TRANSPORT_SUBCYCLE does not carry the radiation intensities (Dt_Rad_Intensity is not in the subcycle flux pass); run intensities without subcycling"
 #endif
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_M1_SECONDORDER)
+#error "TRANSPORT_SUBCYCLE does not support RT_M1_SECONDORDER (the subcycle flux pass has no radiation gradients); run the second-order M1 scheme without subcycling"
+#endif
 
 #if defined(TURB_DIFF_ENERGY) || defined(TURB_DIFF_VELOCITY) || defined(TURB_DIFF_MASS) || defined(TURB_DIFF_METALS)
 #define TURB_DIFFUSION /* top-level switch to calculate properties needed for scalar turbulent diffusion/mixing: must enable with any specific version */
