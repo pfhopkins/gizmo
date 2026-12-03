@@ -555,12 +555,17 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
-        case IO_AGE:		/* stellar formation time */
+        case IO_AGE:		/* "StellarFormationTime": the formation time, except that for sinks with protostellar evolution this
+                                   dataset has always held the start of the current stage; their formation time is "ProtoStellarAge" */
 #ifdef GALSF
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].StellarAge;
+                    MyFloat t_stamp = P[pindex].FormationTime;
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+                    if(type == 5) {t_stamp = P[pindex].ProtoStellarStageStartTime;}
+#endif
+                    *fp++ = (MyOutputFloat) t_stamp;
                     n++;
                 }
 #endif
@@ -1429,7 +1434,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
-                    *fp++ = (MyOutputFloat) P[pindex].ProtoStellarAge;
+                    *fp++ = (MyOutputFloat) P[pindex].FormationTime; /* "ProtoStellarAge" on disk */
                     n++;
                 }
 #endif

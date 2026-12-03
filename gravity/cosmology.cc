@@ -78,6 +78,9 @@ double evaluate_time_since_t_initial_in_Gyr(double t_initial)
     return age;
 }
 
+/* physical time since the code time t_code (an earlier All.Time, so a scale factor in comoving runs), in code units */
+double time_since_code_time_in_physical(double t_code) {return evaluate_time_since_t_initial_in_Gyr(t_code) / UNIT_TIME_IN_GYR;}
+
 
 
 /* this function gets called regardless of the cosmology choices: 

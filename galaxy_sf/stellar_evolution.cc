@@ -737,7 +737,7 @@ void update_stellarnumber_and_timedistribofstarformation(void)
     {
         if(P[i].Type == 4 && P[i].Mass > 0)
         {
-            double dt_since_form_code = evaluate_time_since_t_initial_in_Gyr(P[i].StellarAge) / UNIT_TIME_IN_GYR; // time since spawn in code [physical] units
+            double dt_since_form_code = particle_time_since_formation_in_physical(i); // time since spawn in code [physical] units
             if((dt_since_form_code < P[i].TimeDistribOfStarFormation) && (P[i].TimeDistribOfStarFormation > 0)) // candidate for 'spawning'
             {
                 double dt_remaining = P[i].TimeDistribOfStarFormation - dt_since_form_code; // time remaining to spawn
@@ -757,7 +757,7 @@ void update_stellarnumber_and_timedistribofstarformation(void)
                 unsigned int n_to_add = (unsigned int)gizmo_gpu_rand_poisson(particle_event_rng_key(i), gizmo_rng_event_counter(NEW_MASSIVE_STARS_RNG_SALT, (uint64_t)All.Ti_Current, 0), dn_expected_in_dt);
                 if(n_to_add > 0) // hey, new stars!
                 {
-                    P[i].IMF_WeightedMeanStellarFormationTime = (P[i].IMF_NumMassiveStars * P[i].StellarAge + n_to_add * All.Time) / (P[i].IMF_NumMassiveStars + n_to_add); // update the effective stellar age (so e.g. if we lose stars, this can keep updating)
+                    P[i].IMF_WeightedMeanStellarFormationTime = (P[i].IMF_NumMassiveStars * P[i].FormationTime + n_to_add * All.Time) / (P[i].IMF_NumMassiveStars + n_to_add); // update the effective stellar age (so e.g. if we lose stars, this can keep updating)
                     P[i].IMF_NumMassiveStars += n_to_add; // add this to the number of massive stars that we are tracking explicitly
                 }
             }
@@ -921,7 +921,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
             // Debug message
             // Check whether the star can progress to the next state
             // move from "no burn" to "burning at fixed Tc" phase when central temperature gets high enough for D ignition
-            if ( (stage==1) && (Tc >= 1.5e6) && ((All.Time-P[n].StellarAge) > DMAX(3.*dt, 1e-4/(UNIT_TIME_IN_MYR)) ) ){ // further check that the sink has been promoted at least a couple of timesteps and 100 yr ago, so that we don't start D burning immediately after forming the sink (relevant in low res cases)
+            if ( (stage==1) && (Tc >= 1.5e6) && ((All.Time-P[n].ProtoStellarStageStartTime) > DMAX(3.*dt, 1e-4/(UNIT_TIME_IN_MYR)) ) ){ // further check that the sink has been promoted at least a couple of timesteps and 100 yr ago, so that we don't start D burning immediately after forming the sink (relevant in low res cases)
                 stage_increase = 1; // particle qualifies to the "fixed Tc burn" phase
             }
             // move from "burning at fixed Tc" to "variable Tc burn" phase when D runs out
@@ -948,7 +948,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
         }
         if(stage_increase && allow_stage_change) {
             P[n].ProtoStellarStage += stage_increase;
-            P[n].StellarAge = All.Time; // store the time of the last promotion
+            P[n].ProtoStellarStageStartTime = All.Time; // store the time of the last promotion
             if(P[n].ProtoStellarStage == 5) {P[n].ZAMS_Mass = P[n].Sink_Mass;} // store the mass at which we reached the main sequence
         } //increase evolutionary stage if the particle satisfies the requirements
     }
@@ -1102,13 +1102,13 @@ double single_star_wind_mdot(int n, int set_mode) { //if set_mode is zero then t
         /* hysteresis: only switch mode after at least 8 spawn events have elapsed since the last change */
         /* All.Time is a scale factor under comoving integration, so the elapsed time comes from the
            same helper the stellar ages use rather than from differencing it directly */
-        double dt_since_mode_change = evaluate_time_since_t_initial_in_Gyr(P[n].wind_mode_time) / UNIT_TIME_IN_GYR; // physical elapsed time, code units
+        double dt_since_mode_change = time_since_code_time_in_physical(P[n].wind_mode_change_time); // physical elapsed time, code units
         double N_spawn_since_change = (wind_mass_loss_rate > 0) ? dt_since_mode_change * wind_mass_loss_rate / dm_wind_cell : 0;
         if((desired_wind_mode != old_wind_mode) && (old_wind_mode != 0) && (N_spawn_since_change < 8)) {desired_wind_mode = old_wind_mode;} // not enough time has elapsed; keep current mode
         P[n].wind_mode = desired_wind_mode;
 #endif
         if (old_wind_mode != P[n].wind_mode){
-            P[n].wind_mode_time = All.Time;
+            P[n].wind_mode_change_time = All.Time;
             printf("Wind mode change for star %llu to %d at %g. Mdot_wind %g\n",(unsigned long long)P[n].ID,P[n].wind_mode,All.Time, wind_mass_loss_rate);
         }
     }

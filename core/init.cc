@@ -276,9 +276,9 @@ void init(void)
 #ifdef GALSF
         if(RestartFlag == 0) {
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
-            if(P[i].Type != 5) /* sink particles have their age read from the IC */
+            if(P[i].Type != 5) /* sink particles have their formation time read from the IC */
 #endif
-            {P[i].StellarAge = 0;}
+            {set_particle_formation_time(i, 0);}
         }
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
         /* a star's softening is its effective size (ForceSoftening_KernelRadius): one that brings none from the
@@ -338,7 +338,7 @@ void init(void)
             P[i].Mass_final = P[i].Mass; // best guess, only matters if we restart in the middle of spawning an SN
 #endif
 #if defined(SINGLE_STAR_FB_WINDS)
-            P[i].wind_mode = 0; P[i].wind_mode_time = All.Time; // wind_mode=0 triggers reset on first call; time initialised for hysteresis
+            P[i].wind_mode = 0; P[i].wind_mode_change_time = All.Time; // wind_mode=0 triggers reset on first call; time initialised for hysteresis
             static constexpr uint64_t INITIAL_WIND_BASIS_RNG_SALT = gizmo_loop_rng_salt("initial_wind_basis");
             Vec3<double> nx,ny,nz; int kw; get_random_orthonormal_basis(i, INITIAL_WIND_BASIS_RNG_SALT, 0, nx,ny,nz); for(kw=0;kw<3;kw++) {P[i].Wind_direction[kw] = nx[kw]; P[i].Wind_direction[kw+3] = ny[kw];}
 #endif
@@ -372,10 +372,10 @@ void init(void)
 #if defined(INIT_STELLAR_METALS_AGES_DEFINED) && defined(GALSF)
         if(RestartFlag == 0) {
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
-            if(P[i].Type != 5) /* sink particles have their age read from the IC */
+            if(P[i].Type != 5) /* sink particles have their formation time read from the IC */
 #endif
             {static constexpr uint64_t INITIAL_STELLAR_AGE_RNG_SALT = gizmo_loop_rng_salt("initial_stellar_age");
-             P[i].StellarAge = -2.0 * All.InitStellarAgeinGyr / (UNIT_TIME_IN_GYR) * particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0);}
+             set_particle_formation_time(i, -2.0 * All.InitStellarAgeinGyr / (UNIT_TIME_IN_GYR) * particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0));}
         }
 #endif
         
