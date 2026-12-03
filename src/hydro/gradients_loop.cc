@@ -698,7 +698,7 @@ void hydro_gradient_calc(void)
             }
             for(k = 0; k < 3; k++) { construct_gradient(CellP[i].Gradients.B[k], i); }
             double v_tmp = P[i].Mass / CellP[i].Density;
-            double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime / CellP[i].Pressure * v_tmp * v_tmp)
+            double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime * CellP[i].Pressure * v_tmp * v_tmp)
                                 + CellP[i].BPred.norm_sq());
             double tmp   = 3.0e3 * fabs(CellP[i].divB) * P[i].KernelRadius / tmp_d;
             double alim  = 1. + DMIN(1., tmp * tmp);
@@ -1200,7 +1200,7 @@ void hydro_gradient_calc(void)
 #ifndef MHD_CONSTRAINED_GRADIENT
             {
                 double v_tmp = P[i].Mass / CellP[i].Density;
-                double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime / CellP[i].Pressure * v_tmp * v_tmp)
+                double tmp_d = sqrt(1.0e-37 + (2. * All.cf_atime * CellP[i].Pressure * v_tmp * v_tmp)
                                     + CellP[i].BPred.norm_sq());
                 double q = fabs(CellP[i].divB) * P[i].KernelRadius / tmp_d;
                 double alim2 = a_limiter * (1. + q * q);
