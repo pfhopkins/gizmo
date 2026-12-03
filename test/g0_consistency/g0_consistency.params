@@ -73,7 +73,6 @@ MaxStellarTimestep              10000.0
 %---- Metallicity (solar; DGR = 1)
 InitMetallicity                 1.0
 InitStellarAge                  10.0
-InitialMetallicity              1.0
 
 %---- Radiation / chemistry
 ShieldingLength                 0.050             % production 50 pc

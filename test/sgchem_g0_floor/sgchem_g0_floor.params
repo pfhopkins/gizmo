@@ -98,7 +98,6 @@ G0                              0                 % WLM showcase: no ISRF parame
 CosmicRayIonRate                3.0e-18           % WLM (Uli 2026-11-17)
 DGRnormalized                   0.01               % dust-to-metal efficiency (1.0 = MW); DGR scales with local Z per particle
 DeutAbund                       2.6e-5            % primordial D/H ratio (BBN)
-InitialMetallicity              0.1               % SGCHEM fallback (dead code with METALS_INDIVIDUAL, but required param)
 MaxPISearchRadius               0.05              % maximum PI search radius [kpc] (50 pc, matching gizmo2017)
 ShieldingLength                 0.05              % max distance for self-shielding column density [kpc] (50 pc)
 

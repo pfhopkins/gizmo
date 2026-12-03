@@ -173,7 +173,7 @@ def test_timeout_kills_the_launched_step():
 
 
 def zpar(logZ):
-    return {"InitMetallicity": 10 ** logZ / ZSUN, "InitialMetallicity": 10 ** logZ / ZSUN}
+    return {"InitMetallicity": 10 ** logZ / ZSUN}
 
 
 def run_case(name, binary, params, nranks=2, restart_flag=0):

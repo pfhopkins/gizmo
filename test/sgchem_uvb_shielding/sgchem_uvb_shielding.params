@@ -59,7 +59,6 @@ IMFSampleStellarMassCut         0.5
 StellarTablesFile               gizmo/galaxy_sf/stellar_tables/stellar_tables_unified.hdf5
 MaxStellarTimestep              10000.0
 InitMetallicity                 0.0             % pristine (net 17), as the zooms
-InitialMetallicity              0.0
 InitStellarAge                  10.0
 BiniX                           0
 BiniY                           0

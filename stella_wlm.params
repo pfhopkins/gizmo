@@ -2,7 +2,7 @@
 % IN DEVELOPMENT: please contact the developer (Ulrich Steinwandel, GitHub Ulli1991) before using this set. Data: CC BY 4.0.
 % Units: kpc, 1e10 Msun, km/s. Merge/split ON (Stella default; no PREVENT_PARTICLE_MERGE_SPLIT).
 % stella_dev copy of gku_stella_dev caa644948 scripts/stella/acceptance/wlm_m10.params: stella_dev parameter names, plus the
-% stella_dev-only TimeInstantSN, InitialMetallicity, MaxMemSize, BufferSize; no SGChemG0_LW.
+% stella_dev-only TimeInstantSN, MaxMemSize, BufferSize; no SGChemG0_LW.
 
 %---- Files
 InitCondFile                    wlm_m10_mg10.dat   % Gadget binary, see README
@@ -89,7 +89,6 @@ MaxStellarTimestep              10000.0           % 50 kyr max stellar evolution
 
 %---- Initial metallicity (METALS + INIT_STELLAR_METALS_AGES_DEFINED)
 InitMetallicity                 0.1             % 0.1 solar in the code's units (Z_sun = 0.014 -> Z = 0.0014)
-InitialMetallicity              0.1             % stella_dev: same as InitMetallicity
 InitStellarAge                  10.0              % pre-existing stars: 10 Gyr old
 
 %---- MHD (MAGNETIC + MHD_B_SET_IN_PARAMS)
