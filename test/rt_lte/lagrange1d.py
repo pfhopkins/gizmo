@@ -137,7 +137,7 @@ class Lagrange1D:
 
     # --- radiation ---
     def radiation(self, dt, n_newton=8):
-        rho, dx, n = self.rho, self.dx, len(self.dx)
+        rho, dx = self.rho, self.dx
         E0 = self.rho * self.er
         u0 = self.u.copy()
         D, _ = self._face_D(E0)

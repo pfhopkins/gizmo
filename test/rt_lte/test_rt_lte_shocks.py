@@ -22,7 +22,7 @@ T- = 315, T+ = 1075 K)."""
 import numpy as np
 import pytest
 
-from rt_lte_common import SCHEMES, ledger, prune, read_gas, run, snapshots, OUT_ROOT
+from rt_lte_common import SCHEMES, prune, read_gas, run, snapshots, OUT_ROOT
 from make_rt_lte_ics import write_ics
 import lte_reference as ref
 
