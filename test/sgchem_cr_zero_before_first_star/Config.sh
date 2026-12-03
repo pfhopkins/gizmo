@@ -97,13 +97,13 @@ MHD_B_SET_IN_PARAMS
 #SHIFTBACK_ON_OUTPUT
 
 ## -- Gravity & density --
-ADAPTIVE_GRAVSOFT_FORALL=1    % adaptive softening for gas only; stars use fixed SofteningStars
+ADAPTIVE_GRAVSOFT_FORGAS      % adaptive softening for gas only; stars use fixed SofteningStars
 TIDAL_TIMESTEP_CRITERION         % tidal tensor timestep (more accurate for few-body, Grudic+2021)
 #ADAPTIVE_TREEFORCE_UPDATE=0.0625 % disabled — stales the tree columns and radiation fields
 DO_DENSITY_AROUND_NONGAS_PARTICLES
 
 ## -- KETJU regularized integrator for close encounters --
-#KETJU_REGULARIZATION              % MSTAR chain regularization; needs ADAPTIVE_GRAVSOFT_FORALL=1 (fixed star softening <= KetjuRegionRadius)
+#KETJU_REGULARIZATION              % MSTAR chain regularization; needs fixed star softening (no adaptive softening on stars, SofteningStars <= KetjuRegionRadius)
 #KETJU_MERGE_STARS                 % enable stellar collision mergers (Type 4+4) in KETJU
 #KETJU_MERGE_BH                    % enable BH mergers (Type 5+5, Type 5+4) in KETJU
 #KETJU_PN_REMNANT_TAG              % stamp StellarRemnantType at SN time + dispatch PN on Type 4 NS/BH remnants (needs GALSF_RESOLVEDISM_FB; no sink/BH_PROMOTION required)
