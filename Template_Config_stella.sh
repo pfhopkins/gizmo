@@ -30,7 +30,7 @@ GALSF_RESOLVEDISM_TYPE_IA                % Type Ia SNe from WD DTD (W7 yields)
 #RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED % ON in the Stella configs (model, 2026-12-01): a feedback deposit raises the receiver's signal speed to the post-injection value; needs WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP (docs/stella_options.md; off by default)
 #WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP    % ON in the Stella configs (model, 2026-12-01): a cell woken by a merge, a split or a feedback deposit starts on its own timestep (capped at the highest active bin)
 #MERGE_INACTIVE_PARENT_COMPLETES_STEP_WITH_OWN_RATES % a merge kicks an inactive parent to the current time with its own rates first (MFM/SPH; docs/stella_options.md; off by default)
-#RESOLVED_ISM_FB_AFTER_CLOSING_KICK               % feedback deposited after the closing kick, then the hydro pass is redone on SN/Ia steps (gizmo2017 order; wind heating does not trigger the redo, STL-296); opt-in, in no default config  [excl MFV]
+RESOLVED_ISM_FB_AFTER_CLOSING_KICK                % Stella default (Uli 2026-12-02, STL-618): feedback deposited after the closing kick, then the hydro pass is redone on SN/Ia steps (gizmo2017 order; wind heating does not trigger the redo, STL-296); opt-in, in no default config  [excl MFV]
 #GALSF_RESOLVEDISM_SN_SPAWN              % spawn ejecta cells when the FB kernel holds too little gas (prototype)
 #RESOLVEDISM_HOTSYNC_CLAMP               % clamp timebins in hot regions (validated with SN_SPAWN)
 #GALSF_RESOLVEDISM_FB_HEALPIX            % HEALPix FB weighting (weights are mass-blind)
@@ -137,10 +137,10 @@ KETJU_MERGE_STARS                        % stellar collisions (Type 4+4)  [req K
 #GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN   % a gas merge keeps the SF cooldown mass-weighted and the spawn block if either cell has it (STL-429); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #OUTPUT_MERGE_SF_COOLDOWN_COUNTS   % diagnostic: counts gas merges with an SF cooldown or spawn block on either cell, printed per merge pass (STL-429)
 #GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY   % fresh start: an IC Metallicity sets the total Z of the solar element pattern instead of InitMetallicity (STL-468); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
-#GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS % metal mass by source (SN, AGB, winds, Type Ia); gku: extra passive metal slots, here CellP.MetalMassFrom and the MetalOrigin block; required with GALSF_RESOLVEDISM_FB in Stella builds (no off path) (gku_stella_dev name)
-#GALSF_RESOLVEDISM_EVENT_LOGS % per-event logs SNinfo, AGBinfo, WINDinfo, IMFinfo, sfr_rism; required in Stella builds (no off path) (gku_stella_dev name)
-#GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP % every live ionising star solves at every step, overlaps in star ID order (the GALSF_RESOLVEDISM_PHOTOION scheme); required with it in Stella builds (no off path) (gku_stella_dev name)
-#GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER % each Type Ia is the table's M_Ch of Ia matter: the white dwarf plus M_Ch - M_WD of receiver gas turned into Ia composition in place; required with GALSF_RESOLVEDISM_TYPE_IA in Stella builds (no off path) (gku_stella_dev name)
+GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS % metal mass by source (SN, AGB, winds, Type Ia); gku: extra passive metal slots, here CellP.MetalMassFrom and the MetalOrigin block; required with GALSF_RESOLVEDISM_FB in Stella builds (no off path) (gku_stella_dev name)
+GALSF_RESOLVEDISM_EVENT_LOGS % per-event logs SNinfo, AGBinfo, WINDinfo, IMFinfo, sfr_rism; required in Stella builds (no off path) (gku_stella_dev name)
+GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP % every live ionising star solves at every step, overlaps in star ID order (the GALSF_RESOLVEDISM_PHOTOION scheme); required with it in Stella builds (no off path) (gku_stella_dev name)
+GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER % each Type Ia is the table's M_Ch of Ia matter: the white dwarf plus M_Ch - M_WD of receiver gas turned into Ia composition in place; required with GALSF_RESOLVEDISM_TYPE_IA in Stella builds (no off path) (gku_stella_dev name)
 
 ########## MHD ##########
 MAGNETIC                                 % ideal MHD
