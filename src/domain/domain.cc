@@ -2040,6 +2040,165 @@ void domain_exchange(void)
   for(i = 0; i < NTask; i++) {count[i] = count_gas[i] = 0;}
 
 
+#ifndef CHIMES
+  if(count_togo > 0)
+    {
+      const int old_N_gas = N_gas;
+      const int old_NumPart = NumPart;
+      std::vector<int> dst_rank((size_t) old_NumPart, -1);
+      int nthreads = 1;
+#ifdef _OPENMP
+      if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, old_NumPart)) {nthreads = omp_get_max_threads();}
+#endif
+      if(nthreads < 1) {nthreads = 1;}
+      std::vector<long> thr_gas((size_t) nthreads * (size_t) NTask, 0);
+      std::vector<long> thr_oth((size_t) nthreads * (size_t) NTask, 0);
+
+      /* Pass 1: classify outgoing particles and count per-thread, per-destination totals. */
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nthreads) if(nthreads > 1)
+#endif
+      {
+#ifdef _OPENMP
+        const int tid = (nthreads > 1) ? omp_get_thread_num() : 0;
+#else
+        const int tid = 0;
+#endif
+        const int lo = (int)(((long long) old_NumPart * tid) / nthreads);
+        const int hi = (int)(((long long) old_NumPart * (tid + 1)) / nthreads);
+        long *cg = thr_gas.data() + (size_t) tid * (size_t) NTask;
+        long *co = thr_oth.data() + (size_t) tid * (size_t) NTask;
+        for(int k = lo; k < hi; k++)
+          {
+            if((P[k].Type & (32 + 16)) == (32 + 16))
+              {
+                P[k].Type &= 15;
+                const int t_dst = DomainTask[domain_toptree_leaf(Key[k], topNodes)];
+                dst_rank[k] = t_dst;
+                if(P[k].Type == 0) {cg[t_dst]++;} else {co[t_dst]++;}
+              }
+          }
+      }
+
+      /* Compute per-thread disjoint write offsets into partBuf/gasBuf/keyBuf. */
+      for(int r = 0; r < NTask; r++)
+        {
+          long cg = 0, co = 0;
+          for(int tid = 0; tid < nthreads; tid++)
+            {
+              const size_t idx = (size_t) tid * (size_t) NTask + (size_t) r;
+              const long dg = thr_gas[idx]; thr_gas[idx] = offset_gas[r] + cg; cg += dg;
+              const long do_ = thr_oth[idx]; thr_oth[idx] = offset[r] + co; co += do_;
+            }
+          count_gas[r] = cg;
+          count[r] = co;
+        }
+
+      /* Pass 2: pack outgoing payloads in parallel across threads. */
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nthreads) if(nthreads > 1)
+#endif
+      {
+#ifdef _OPENMP
+        const int tid = (nthreads > 1) ? omp_get_thread_num() : 0;
+#else
+        const int tid = 0;
+#endif
+        const int lo = (int)(((long long) old_NumPart * tid) / nthreads);
+        const int hi = (int)(((long long) old_NumPart * (tid + 1)) / nthreads);
+        long *og = thr_gas.data() + (size_t) tid * (size_t) NTask;
+        long *oo = thr_oth.data() + (size_t) tid * (size_t) NTask;
+        for(int k = lo; k < hi; k++)
+          {
+            const int t_dst = dst_rank[k];
+            if(t_dst < 0) {continue;}
+            if(P[k].Type == 0)
+              {
+                const long dst = og[t_dst]++;
+                partBuf[dst] = P[k];
+                gasBuf[dst]  = CellP[k];
+                keyBuf[dst]  = Key[k];
+              }
+            else
+              {
+                const long dst = oo[t_dst]++;
+                partBuf[dst] = P[k];
+                keyBuf[dst]  = Key[k];
+              }
+          }
+      }
+
+      /* Pass 3: minimal-copy parallel compaction of gas [0, old_N_gas) and non-gas [old_N_gas, old_NumPart). */
+      const int new_N_gas = old_N_gas - (int) count_togo_gas;
+      const int n_other_keep = (old_NumPart - old_N_gas) - (int)(count_togo - count_togo_gas);
+      std::vector<int> swap_dst, swap_src;
+      if(count_togo_gas > 0 && new_N_gas > 0)
+        {
+          swap_dst.reserve((size_t) std::min<long>(count_togo_gas, new_N_gas));
+          swap_src.reserve(swap_dst.capacity());
+          int lo = 0, hi = old_N_gas - 1;
+          while(lo < new_N_gas)
+            {
+              if(dst_rank[lo] < 0) {lo++; continue;}
+              while(hi >= new_N_gas && dst_rank[hi] >= 0) {hi--;}
+              if(hi < new_N_gas) {break;}
+              swap_dst.push_back(lo);
+              swap_src.push_back(hi);
+              lo++; hi--;
+            }
+          const int n_swaps = (int) swap_dst.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_swaps))
+#endif
+          for(int s = 0; s < n_swaps; s++)
+            {
+              const int d = swap_dst[s], src = swap_src[s];
+              P[d]     = P[src];
+              CellP[d] = CellP[src];
+              Key[d]   = Key[src];
+            }
+        }
+      if((count_togo - count_togo_gas) > 0 && n_other_keep > 0)
+        {
+          swap_dst.clear(); swap_src.clear();
+          const int other_end = old_N_gas + n_other_keep;
+          int lo = old_N_gas, hi = old_NumPart - 1;
+          while(lo < other_end)
+            {
+              if(dst_rank[lo] < 0) {lo++; continue;}
+              while(hi >= other_end && dst_rank[hi] >= 0) {hi--;}
+              if(hi < other_end) {break;}
+              swap_dst.push_back(lo);
+              swap_src.push_back(hi);
+              lo++; hi--;
+            }
+          const int n_swaps = (int) swap_dst.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_swaps))
+#endif
+          for(int s = 0; s < n_swaps; s++)
+            {
+              const int d = swap_dst[s], src = swap_src[s];
+              P[d]   = P[src];
+              Key[d] = Key[src];
+            }
+        }
+      /* Place surviving non-gas directly at its final post-receive offset (single shift). */
+      const int final_other_start = new_N_gas + (int) count_get_gas;
+      if(final_other_start != old_N_gas && n_other_keep > 0)
+        {
+          memmove(P + final_other_start, P + old_N_gas, (size_t) n_other_keep * sizeof(struct particle_data));
+          memmove(Key + final_other_start, Key + old_N_gas, (size_t) n_other_keep * sizeof(peanokey));
+        }
+      N_gas = new_N_gas;
+      NumPart = new_N_gas + n_other_keep;
+    }
+  else if(count_get_gas > 0 && NumPart > N_gas)
+    {
+      memmove(P + N_gas + count_get_gas, P + N_gas, (size_t)(NumPart - N_gas) * sizeof(struct particle_data));
+      memmove(Key + N_gas + count_get_gas, Key + N_gas, (size_t)(NumPart - N_gas) * sizeof(peanokey));
+    }
+#else
   for(n = 0; n < NumPart; n++)
     {
       if((P[n].Type & (32 + 16)) == (32 + 16)) /* flagged with both 16 and 32 */
@@ -2054,7 +2213,6 @@ void domain_exchange(void)
 	    {
 	      partBuf[offset_gas[target] + count_gas[target]] = P[n];
 	      keyBuf[offset_gas[target] + count_gas[target]] = Key[n];
-#ifdef CHIMES
 	      for(i = 0; i < ChimesGlobalVars.totalNumberOfSpecies; i++) {gasAbundancesBuf[((offset_gas[target] + count_gas[target]) * ChimesGlobalVars.totalNumberOfSpecies) + i] = ChimesGasVars[n].abundances[i];}
 	      free_gas_abundances_memory(&(ChimesGasVars[n]), &ChimesGlobalVars);
 	      ChimesGasVars[n].abundances = NULL;
@@ -2062,7 +2220,6 @@ void domain_exchange(void)
 	      ChimesGasVars[n].G0_parameter = NULL;
 	      ChimesGasVars[n].H2_dissocJ = NULL;
 	      gasChimesBuf[offset_gas[target] + count_gas[target]] = ChimesGasVars[n];
-#endif
 	      gasBuf[offset_gas[target] + count_gas[target]] = CellP[n];
 	      count_gas[target]++;
 	    }
@@ -2073,14 +2230,12 @@ void domain_exchange(void)
 	      count[target]++;
 	    }
 
-
 	  if(P[n].Type == 0)
 	    {
 	      P[n] = P[N_gas - 1];
 	      CellP[n] = CellP[N_gas - 1];
 	      Key[n] = Key[N_gas - 1];
 
-#ifdef CHIMES
 	      if (n < N_gas - 1)
 		{
 		  for(abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++)
@@ -2095,7 +2250,6 @@ void domain_exchange(void)
 		  for (abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++)
 		    {ChimesGasVars[n].abundances[abunIndex] = tempAbundanceArray[abunIndex];}
 		}
-#endif
 
 	      P[N_gas - 1] = P[NumPart - 1];
 	      Key[N_gas - 1] = Key[NumPart - 1];
@@ -2114,19 +2268,16 @@ void domain_exchange(void)
 	}
     }
 
-#ifdef CHIMES 
-  free(tempAbundanceArray); 
-#endif 
+  free(tempAbundanceArray);
 
   long count_totget;
-
   count_totget = count_get_gas;
-
   if(count_totget)
     {
       memmove(P + N_gas + count_totget, P + N_gas, (NumPart - N_gas) * sizeof(struct particle_data));
       memmove(Key + N_gas + count_totget, Key + N_gas, (NumPart - N_gas) * sizeof(peanokey));
     }
+#endif
 
 
   for(i = 0; i < NTask; i++)
@@ -2147,6 +2298,95 @@ void domain_exchange(void)
     {offset_recv[i] = offset_recv[i - 1] + count_recv[i - 1];}
 
 
+#if !defined(CHIMES)
+  if(!gizmo_particle_storage_needs_staged_mpi_receive())
+    {
+      /* Bounded-window non-blocking peer exchange: symmetric shift windows overlap up to
+       * 32 partner transfers concurrently while preserving exact tag/peer matching. Any rare
+       * single-pair message exceeding the single-call byte cap falls back to chunked Sendrecv. */
+      size_t max_nb_bytes = comm_chunk_bytes();
+      if(max_nb_bytes > (size_t) INT_MAX) {max_nb_bytes = (size_t) INT_MAX;}
+      const int shift_window = 32;
+      std::vector<MPI_Request> reqs;
+      reqs.reserve((size_t) shift_window * 10);
+      int any_oversized = 0;
+
+      auto post_irecv = [&](void *buf, size_t bytes, int src, int tag) {
+          if(bytes == 0) {return;}
+          if(bytes > max_nb_bytes) {any_oversized = 1; return;}
+          reqs.push_back(MPI_REQUEST_NULL);
+          MPI_Irecv(buf, (int) bytes, MPI_BYTE, src, tag, MPI_COMM_WORLD, &reqs.back());
+      };
+      auto post_isend = [&](void *buf, size_t bytes, int dst, int tag) {
+          if(bytes == 0) {return;}
+          if(bytes > max_nb_bytes) {any_oversized = 1; return;}
+          reqs.push_back(MPI_REQUEST_NULL);
+          MPI_Isend(buf, (int) bytes, MPI_BYTE, dst, tag, MPI_COMM_WORLD, &reqs.back());
+      };
+
+      for(int s0 = 1; s0 < NTask; s0 += shift_window)
+        {
+          const int s1 = (s0 + shift_window < NTask) ? (s0 + shift_window) : NTask;
+          reqs.clear();
+          for(int sh = s0; sh < s1; sh++)
+            {
+              const int src = (ThisTask - sh + NTask) % NTask;
+              post_irecv(P + offset_recv_gas[src],     (size_t) count_recv_gas[src] * sizeof(struct particle_data), src, TAG_PDATA_GAS);
+              post_irecv(CellP + offset_recv_gas[src], (size_t) count_recv_gas[src] * sizeof(struct gas_cell_data), src, TAG_GASDATA);
+              post_irecv(Key + offset_recv_gas[src],   (size_t) count_recv_gas[src] * sizeof(peanokey),             src, TAG_KEY_GAS);
+              post_irecv(P + offset_recv[src],         (size_t) count_recv[src]     * sizeof(struct particle_data), src, TAG_PDATA);
+              post_irecv(Key + offset_recv[src],       (size_t) count_recv[src]     * sizeof(peanokey),             src, TAG_KEY);
+            }
+          for(int sh = s0; sh < s1; sh++)
+            {
+              const int dst = (ThisTask + sh) % NTask;
+              post_isend(partBuf + offset_gas[dst], (size_t) count_gas[dst] * sizeof(struct particle_data), dst, TAG_PDATA_GAS);
+              post_isend(gasBuf + offset_gas[dst],  (size_t) count_gas[dst] * sizeof(struct gas_cell_data), dst, TAG_GASDATA);
+              post_isend(keyBuf + offset_gas[dst],  (size_t) count_gas[dst] * sizeof(peanokey),             dst, TAG_KEY_GAS);
+              post_isend(partBuf + offset[dst],     (size_t) count[dst]     * sizeof(struct particle_data), dst, TAG_PDATA);
+              post_isend(keyBuf + offset[dst],      (size_t) count[dst]     * sizeof(peanokey),             dst, TAG_KEY);
+            }
+          if(!reqs.empty()) {MPI_Waitall((int) reqs.size(), reqs.data(), MPI_STATUSES_IGNORE);}
+        }
+
+      if(any_oversized)
+        {
+          for(ngrp = 1; ngrp < (1 << PTask); ngrp++)
+            {
+              target = ThisTask ^ ngrp;
+              if(target < NTask)
+                {
+                  const size_t sg_p = (size_t) count_gas[target] * sizeof(struct particle_data);
+                  const size_t rg_p = (size_t) count_recv_gas[target] * sizeof(struct particle_data);
+                  if(sg_p > max_nb_bytes || rg_p > max_nb_bytes)
+                    {MPI_Sizelimited_Sendrecv(partBuf + offset_gas[target], sg_p > max_nb_bytes ? sg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS,
+                                              P + offset_recv_gas[target],  rg_p > max_nb_bytes ? rg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                  const size_t sg_c = (size_t) count_gas[target] * sizeof(struct gas_cell_data);
+                  const size_t rg_c = (size_t) count_recv_gas[target] * sizeof(struct gas_cell_data);
+                  if(sg_c > max_nb_bytes || rg_c > max_nb_bytes)
+                    {MPI_Sizelimited_Sendrecv(gasBuf + offset_gas[target],      sg_c > max_nb_bytes ? sg_c : 0, MPI_BYTE, target, TAG_GASDATA,
+                                              CellP + offset_recv_gas[target],  rg_c > max_nb_bytes ? rg_c : 0, MPI_BYTE, target, TAG_GASDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                  const size_t sg_k = (size_t) count_gas[target] * sizeof(peanokey);
+                  const size_t rg_k = (size_t) count_recv_gas[target] * sizeof(peanokey);
+                  if(sg_k > max_nb_bytes || rg_k > max_nb_bytes)
+                    {MPI_Sizelimited_Sendrecv(keyBuf + offset_gas[target], sg_k > max_nb_bytes ? sg_k : 0, MPI_BYTE, target, TAG_KEY_GAS,
+                                              Key + offset_recv_gas[target], rg_k > max_nb_bytes ? rg_k : 0, MPI_BYTE, target, TAG_KEY_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                  const size_t so_p = (size_t) count[target] * sizeof(struct particle_data);
+                  const size_t ro_p = (size_t) count_recv[target] * sizeof(struct particle_data);
+                  if(so_p > max_nb_bytes || ro_p > max_nb_bytes)
+                    {MPI_Sizelimited_Sendrecv(partBuf + offset[target], so_p > max_nb_bytes ? so_p : 0, MPI_BYTE, target, TAG_PDATA,
+                                              P + offset_recv[target],  ro_p > max_nb_bytes ? ro_p : 0, MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                  const size_t so_k = (size_t) count[target] * sizeof(peanokey);
+                  const size_t ro_k = (size_t) count_recv[target] * sizeof(peanokey);
+                  if(so_k > max_nb_bytes || ro_k > max_nb_bytes)
+                    {MPI_Sizelimited_Sendrecv(keyBuf + offset[target], so_k > max_nb_bytes ? so_k : 0, MPI_BYTE, target, TAG_KEY,
+                                              Key + offset_recv[target], ro_k > max_nb_bytes ? ro_k : 0, MPI_BYTE, target, TAG_KEY, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                }
+            }
+        }
+    }
+  else
+#endif
   for(ngrp = 1; ngrp < (1 << PTask); ngrp++)
     {
       target = ThisTask ^ ngrp;
