@@ -24,16 +24,17 @@ CHEM_TABLES = ("energy-table-x.txt", "eh2-table.txt", "H2-cooling-ratios.dat", "
 
 
 def chemistry_tables_dir(net):
-    """Directory with the four chemistry tables, their content hashes checked against galaxy_sf/stella_tables_check.h."""
+    """Directory with the four chemistry tables, their content hashes checked against the hashes their install recorded
+    (stella_tables.stamp of scripts/get_stella_tables.sh), as GIZMO checks them at start-up."""
     d = environ.get("SGCHEM_TABLES_DIR")
     if not d:
         out = subprocess.run(["bash", path.join(ROOT, "scripts", "get_stella_tables.sh")], capture_output=True, text=True,
                              env={**environ, "PYTHON": environ.get("PYTHON", sys.executable)})
         assert out.returncode == 0, f"get_stella_tables.sh failed:\n{out.stdout}\n{out.stderr}"
-        d = [l for l in out.stdout.splitlines() if " holds " in l][-1].split()[1]
-    hdr = open(path.join(ROOT, "src", "galaxy_sf", "stella_tables_check.h")).read()
+        d = [l for l in out.stdout.splitlines() if l.startswith("parameter file: ")][-1].split()[-1]
+    stamp = open(path.join(d, "stella_tables.stamp")).read()
     for f in CHEM_TABLES + (("sgchem_net18_tables.bin",) if net == 18 else ()):
-        want = re.search(r'\{"' + re.escape(f) + r'",\s*"([0-9a-f]+)"\}', hdr).group(1)
+        want = re.search(r'^hash: ([0-9a-f]+)\s+' + re.escape(f) + r'$', stamp, re.M).group(1)
         got = subprocess.run([sys.executable, "-I", path.join(ROOT, "scripts", "stella_tables_hash.py"), path.join(d, f)],
                              capture_output=True, text=True).stdout.split()
         assert got and got[0] == want, f"{d}/{f}: hash {got[:1]}, expected {want}"

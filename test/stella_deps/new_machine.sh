@@ -9,7 +9,7 @@ set -euo pipefail
 S="$(mkdir -p "$1" && cd "$1" && pwd)"; HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="${GIZMO_REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}"; BRANCH="${GIZMO_BRANCH:-$(git -C "$HERE" rev-parse --abbrev-ref HEAD)}"
 NP="${NP:-4}"; G="$S/gizmo"
-export HOME="$S/home"; mkdir -p "$HOME"; unset STELLA_DEPS_PREFIX KETJU_PATH
+export HOME="$S/home"; mkdir -p "$HOME"; unset STELLA_DEPS_PREFIX STELLA_TABLES_PREFIX KETJU_PATH
 step() { echo "new_machine: $*"; }
 fail() { echo "new_machine: FAILED: $*"; exit 1; }
 
@@ -27,15 +27,15 @@ build() { # name config
     cp "$2" "$G/src/Config.sh"
     (cd "$G" && make clean > /dev/null 2>&1; make -j "$NP" > "$S/build_$1.log" 2>&1)
 }
-run_cloud() { # name [extra params line]: a few steps of the shipped cloud params, tables from the cache
-    local d="$S/run_$1"; mkdir -p "$d"
+run_cloud() { # name [extra params line]: a few steps of the shipped cloud params, tables through the run-dir link tables/
+    local d="$S/run_$1"; mkdir -p "$d"; ln -sfn "$HOME/.stella-tables/main" "$d/tables"
     sed -e "s|^InitCondFile .*|InitCondFile $IC|" -e "s|^OutputDir .*|OutputDir $d/output|" -e "s|^TimeMax .*|TimeMax 0.00002|" \
         -e "s|^TimeBetSnapshot .*|TimeBetSnapshot 0.00001|" "$G/scripts/stella/stella_cloud.params" > "$d/cloud.params"
     [ -z "${2:-}" ] || echo "$2" >> "$d/cloud.params"
     (cd "$d" && OMP_NUM_THREADS=1 mpirun -np "$NP" "$G/src/GIZMO" cloud.params > run.log 2>&1) || fail "run $1, see $d/run.log"
     grep -q "Final time=" "$d/run.log" || fail "run $1 did not reach TimeMax"
-    grep -q "$HOME/.stella-deps/tables-.*/stellar_tables_unified.hdf5 ok" "$d/run.log" || fail "run $1: stellar tables not from the cache"
-    grep -q "$HOME/.stella-deps/tables-.*/wss_z_collis.txt ok" "$d/run.log" || fail "run $1: chemistry tables not from the cache"
+    grep -q "tables/stellar_tables_unified.hdf5 stella-tables [0-9a-f]\{40\} hash [0-9a-f]* ok" "$d/run.log" || fail "run $1: stellar tables not from the install"
+    grep -q "tables/wss_z_collis.txt stella-tables [0-9a-f]\{40\} hash [0-9a-f]* ok" "$d/run.log" || fail "run $1: chemistry tables not from the install"
 }
 
 step "build + run cloud"
@@ -56,12 +56,12 @@ run_cloud ketju "KetjuRegionRadius 1e-5"   # 0.01 pc, as test/ketju_cloud_restar
 
 step "rerun of the setup"
 t0=$(date +%s); bash "$G/scripts/get_stella_deps.sh" > "$S/setup3.log" || fail "rerun"
-[ "$(grep -c "already installed" "$S/setup3.log")" = 3 ] && grep -q "KETJU .*MSTAR [0-9a-f]\{7\} (built " "$S/setup3.log" && ! grep -qE "downloading|building" "$S/setup3.log" || fail "rerun did work, see $S/setup3.log"
+[ "$(grep -c "already installed" "$S/setup3.log")" = 2 ] && grep -q "KETJU .*MSTAR [0-9a-f]\{7\} (built " "$S/setup3.log" && ! grep -qE "downloading|building" "$S/setup3.log" || fail "rerun did work, see $S/setup3.log"
 step "rerun took $(( $(date +%s) - t0 )) s"
 
-step "run without the cache stops at start-up"
-mkdir -p "$S/empty"
-(cd "$S/run_ketju" && STELLA_DEPS_PREFIX="$S/empty" OMP_NUM_THREADS=1 mpirun -np 2 "$G/src/GIZMO" cloud.params > nocache.log 2>&1) && fail "run without tables succeeded"
-grep -q "run scripts/get_stella_deps.sh" "$S/run_ketju/nocache.log" || fail "start-up message, see $S/run_ketju/nocache.log"
+step "run without the tables stops at start-up"
+mkdir -p "$S/empty"; ln -sfn "$S/empty" "$S/run_ketju/tables"
+(cd "$S/run_ketju" && OMP_NUM_THREADS=1 mpirun -np 2 "$G/src/GIZMO" cloud.params > nocache.log 2>&1) && fail "run without tables succeeded"
+grep -q "install with scripts/get_stella_tables.sh" "$S/run_ketju/nocache.log" || fail "start-up message, see $S/run_ketju/nocache.log"
 
 step "all steps passed"

@@ -1,7 +1,7 @@
 """stella_deps test: scripts/get_stella_deps.sh, the one setup command for the Stella dependencies outside this repository.
-  1. a clean HOME: the setup installs the stella-tables release of the pinned commit into ~/.stella-deps/tables-<ref>, hash
-     checked, and SUNDIALS at the version pinned in src/Makefile; the stamp holds no machine-local path; a rerun builds and
-     downloads nothing;
+  1. a clean HOME: the setup installs the newest commit of stella-tables main (no pinned commit) into ~/.stella-tables/main
+     (scripts/get_stella_tables.sh; its stamp records the commit and the hash of every file), and SUNDIALS at the version
+     pinned in src/Makefile into ~/.stella-deps; a rerun builds and downloads nothing;
   2. make reports the KETJU install it will use: under the cache, keyed by the pinned commits and by the Kokkos install;
      an explicit KETJU_PATH wins;
   3. a KETJU or SGChem build without the install stops in make, naming the setup command;
@@ -17,20 +17,19 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SETUP = ROOT / "scripts" / "get_stella_deps.sh"
-REF = re.search(r'#define STELLA_TABLES_REF "([0-9a-f]+)"', (ROOT / "src/galaxy_sf/stella_tables_check.h").read_text()).group(1)
 SUNDIALS = re.search(r"^SUNDIALS_VERSION *= *(\S+)", (ROOT / "src/Makefile").read_text(), re.M).group(1)
 
 
 def online():
-    url = f"https://github.com/Ulli1991/stella-tables/releases/download/tables-{REF[:7]}/SHA256SUMS"
-    return subprocess.run(["curl", "-fsSL", "-m", "20", "-o", os.devnull, url], capture_output=True).returncode == 0
+    return subprocess.run(["git", "ls-remote", "https://github.com/Ulli1991/stella-tables.git", "refs/heads/main"], capture_output=True,
+                          timeout=30, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}).returncode == 0
 
 
 needs_network = pytest.mark.skipif(not online(), reason="no network")
 
 
 def env_with(**kw):
-    env = {k: v for k, v in os.environ.items() if k not in ("STELLA_DEPS_PREFIX", "KETJU_PATH", "SUNDIALS_DIR")}
+    env = {k: v for k, v in os.environ.items() if k not in ("STELLA_DEPS_PREFIX", "STELLA_TABLES_PREFIX", "KETJU_PATH", "SUNDIALS_DIR")}
     env.update({k: str(v) for k, v in kw.items()})
     return env
 
@@ -41,18 +40,21 @@ def test_setup_tables_clean_home(tmp_path):
     home.mkdir()
     out = subprocess.run(["bash", str(SETUP)], capture_output=True, text=True, env=env_with(HOME=home))
     assert out.returncode == 0, out.stdout + out.stderr
-    tables = home / ".stella-deps" / f"tables-{REF[:7]}"
-    for f in ("stellar_tables_unified.hdf5", "stellar_wind_cumulative.hdf5", "energy-table-x.txt", "eh2-table.txt",
-              "H2-cooling-ratios.dat", "wss_z_collis.txt"):
+    tables = home / ".stella-tables" / "main"
+    files = ("stellar_tables_unified.hdf5", "stellar_wind_cumulative.hdf5", "energy-table-x.txt", "eh2-table.txt",
+             "H2-cooling-ratios.dat", "wss_z_collis.txt")
+    for f in files:
         assert (tables / f).is_file(), f
     stamp = (tables / "stella_tables.stamp").read_text()
-    assert REF in stamp and f"release tables-{REF[:7]}" in stamp and str(tmp_path) not in stamp and "/tmp" not in stamp
+    assert re.search(r"^stella-tables: [0-9a-f]{40}$", stamp, re.M) and "branch: main" in stamp
+    assert all(re.search(r"^hash: [0-9a-f]{64}\s+" + re.escape(f) + "$", stamp, re.M) for f in files)
     assert "all checks passed" in out.stdout
     assert (home / ".stella-deps" / f"sundials-{SUNDIALS}" / "include" / "cvode" / "cvode.h").is_file()
-    assert sorted(p.name for p in (home / ".stella-deps").iterdir()) == [f"sundials-{SUNDIALS}", f"tables-{REF[:7]}"]   # no leftovers
+    assert sorted(p.name for p in (home / ".stella-deps").iterdir()) == [f"sundials-{SUNDIALS}"]   # no leftovers
+    assert sorted(p.name for p in (home / ".stella-tables").iterdir()) == ["main", "main.lock"]
     t0 = time.time()
     again = subprocess.run(["bash", str(SETUP)], capture_output=True, text=True, env=env_with(HOME=home))
-    assert again.returncode == 0 and again.stdout.count("already installed") == 2
+    assert again.returncode == 0 and again.stdout.count("already installed") == 1 and "this is the newest commit of main" in again.stdout
     assert "downloading" not in again.stdout and "building" not in again.stdout
     assert time.time() - t0 < 30
 

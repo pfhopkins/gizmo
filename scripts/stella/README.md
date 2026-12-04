@@ -13,12 +13,14 @@ check). The SGChem module's own switches (`[SG]`, set in `src/cooling/sgchem/sgc
 flags) are listed too; deleting such a line does not turn it off. The flags `precompiler_logic.h` derives from the lines are named
 in a comment block at the end (setting them by hand can stop the build). `test/stella_configs` checks all three. The configs add these opt-ins to `STELLA_DEFAULTS` for the production runs: `GALSF_FB_PHOTOIONIZATION_PER_DIRECTION`, `RESOLVED_ISM_FB_AFTER_CLOSING_KICK` (all stellar feedback after the closing kick; in every config), and radiation pressure
 (`GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS`, disjoint bands as stella_dev's `GALSF_RESOLVEDISM_RADIATION_BANDS_DISJOINT`) in cloud, tall box and wlm; the zoom has no radiation pressure (zoom reference, Uli 2026-11-18).
-Set `InitCondFile` (and `BoxSize` for the zoom) in the params. `StellarTablesFile` and `SGChemTablesPath` stay `SET_ME`:
-GIZMO then reads the tables from the cache of `scripts/get_stella_deps.sh`.
+Set `InitCondFile` (and `BoxSize` for the zoom) in the params. The tables come through the run-directory link `tables/`
+(`StellarTablesFile tables/stellar_tables_unified.hdf5`, `SGChemTablesPath tables`; no pin, the newest stella-tables main):
+`ln -s ~/.stella-tables/main tables`, the install of `scripts/get_stella_tables.sh`. A run keeps its tables for its whole life.
 
-New machine (in development): clone, then once `scripts/get_stella_deps.sh` (tables and SUNDIALS; with `--ketju`, or a `Config.sh` with
-`KETJU_REGULARIZATION`, also MSTAR against the Kokkos of your `SYSTYPE`), then `make` and run. Run the setup in the build
-environment; a rerun only checks. Cache: `~/.stella-deps`, or `$STELLA_DEPS_PREFIX` (export it for `make` and runs too).
+New machine (in development): clone, then once `scripts/get_stella_deps.sh` (tables through `scripts/get_stella_tables.sh` into
+`~/.stella-tables/main`, and SUNDIALS; with `--ketju`, or a `Config.sh` with `KETJU_REGULARIZATION`, also MSTAR against the Kokkos
+of your `SYSTYPE`), then `make` and run. Run the setup in the build environment; a rerun only checks. Cache for SUNDIALS and KETJU:
+`~/.stella-deps`, or `$STELLA_DEPS_PREFIX` (export it for `make` too).
 Details: Stella section of `docs/gizmo_documentation.md`; test: `test/stella_deps`.
 
 - cloud: periodic box with isolated gravity, `SGCHEM_KEEP_IC_ABUNDANCES`, attenuated CR rate (MakeCloud ICs).

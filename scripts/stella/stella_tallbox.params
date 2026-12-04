@@ -40,7 +40,7 @@ FacSfThreshMJ 1.0
 IMFSampleMinMass 0.08
 SFCooldownFreeFallFraction 0.1
 IMFSampleStellarMassCut 0.5
-StellarTablesFile SET_ME
+StellarTablesFile tables/stellar_tables_unified.hdf5   % run-dir link to the stella-tables install: ln -s ~/.stella-tables/main tables (a run keeps it for its whole life)
 MaxStellarTimestep 10000.0
 InitMetallicity 1.0
 InitStellarAge 10.0
@@ -52,6 +52,6 @@ SGChemCosmicRayIonRate 3.0e-17
 SGChemDustToGasRatio 1.0
 SGChemDeuteriumAbundance 2.6e-5
 PhotoionMaxSearchRadius 0.05
-SGChemTablesPath SET_ME
+SGChemTablesPath tables   % same install: energy and cooling tables (stellar_wind_cumulative.hdf5 beside the stellar tables)
 SGChemG0 1.7
 SGChemG0_LW 0

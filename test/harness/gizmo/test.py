@@ -443,19 +443,20 @@ def get_cooling_tables(test_directory="."):
 
 
 def get_stellar_evolution_tables() -> dict:
-    """Install the stella-tables tables once with scripts/get_stella_deps.sh (the release of the commit these sources
-    expect, hash-checked, in the cache GIZMO reads by default) and return the parameter values pointing at them.
-    With GIZMO_STELLA_TABLES_DIR set, scripts/get_stella_tables.sh installs into that directory instead (built from the
-    stella-tables repo unless already there). Both are reused while their hashes match. The scripts run with this
-    interpreter as PYTHON (it has numpy and h5py, which the harness needs anyway); set PYTHON to override."""
+    """Install the stella-tables tables once with scripts/get_stella_deps.sh (scripts/get_stella_tables.sh: the newest commit
+    of stella-tables main, no pinned commit, into the default install GIZMO reads when no path is set) and return the
+    parameter values pointing at them. With GIZMO_STELLA_TABLES_DIR set, scripts/get_stella_tables.sh installs into that
+    directory instead. An install is reused as it is (get_stella_tables.sh --update moves it to the newest commit); GIZMO
+    checks the files against the hashes their install recorded. The scripts run with this interpreter as PYTHON (it has
+    numpy and h5py, which the harness needs anyway); set PYTHON to override."""
     repo_root = path.dirname(path.dirname(path.dirname(path.dirname(path.abspath(__file__)))))
     own = environ.get("GIZMO_STELLA_TABLES_DIR")
     cmd = ["bash", path.join(repo_root, "scripts", "get_stella_tables.sh"), own] if own else ["bash", path.join(repo_root, "scripts", "get_stella_deps.sh"), "--tables"]
     out = subprocess.run(cmd, capture_output=True, text=True, env={**environ, "PYTHON": environ.get("PYTHON", sys.executable)})
     if out.returncode != 0:
         raise RuntimeError(f"{path.basename(cmd[1])} failed:\n{out.stdout}\n{out.stderr}")
-    prefix = [l.split()[1] if " holds " in l else l.split()[2] for l in out.stdout.splitlines()
-              if (l.startswith("get_stella_tables: ") and " holds " in l) or l.startswith("get_stella_deps: tables ")][-1]
+    prefix = [l.split()[3][:-len("/stellar_tables_unified.hdf5")] if l.startswith("parameter file: ") else l.split()[2]
+              for l in out.stdout.splitlines() if l.startswith("parameter file: StellarTablesFile ") or l.startswith("get_stella_deps: tables ")][-1]
     return {"StellarTablesFile": path.join(prefix, "stellar_tables_unified.hdf5")}
 
 

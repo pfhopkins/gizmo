@@ -9,8 +9,9 @@
 #   --update      KETJU: rebuild from the newest commit unless the install is already at it (the old install is kept as
 #                 <dir>.prev); implies --ketju. Without it an existing install is only reported, with whether the branch
 #                 has moved on
-# Tables: the stella-tables release of STELLA_TABLES_REF (src/galaxy_sf/stella_tables_check.h), installed and checked by
-# scripts/get_stella_tables.sh. SUNDIALS (CVODE, for SGChem): the release pinned in src/Makefile. KETJU: MSTAR (the C++/Kokkos
+# Tables: the newest commit of stella-tables main (no pinned commit), installed by scripts/get_stella_tables.sh into its default
+# install (${STELLA_TABLES_PREFIX:-~/.stella-tables/main}; see there for --update), which GIZMO reads when StellarTablesFile or
+# SGChemTablesPath is not set. SUNDIALS (CVODE, for SGChem): the release pinned in src/Makefile. KETJU: MSTAR (the C++/Kokkos
 # ketju-integrator) with its C interface header, from the LATEST commit of the branch src/gravity/ketju/Makefile.ketju names
 # (main; there is no pinned commit), built with this SYSTYPE's compiler against its Kokkos and with MPI sharing
 # (MSTAR_ENABLE_MPI), at the KETJU_PATH make reports. The install directory carries no commit in its name; ketju.stamp in
@@ -28,21 +29,10 @@ mkdir -p "$PREFIX"; PREFIX="$(cd "$PREFIX" && pwd)"; export STELLA_DEPS_PREFIX="
 die() { echo "get_stella_deps: $*" >&2; exit 1; }
 sumcheck() { if command -v sha256sum > /dev/null; then sha256sum --status -c SHA256SUMS; else shasum -a 256 --status -c SHA256SUMS; fi; }
 
-REF="$(sed -n 's/^#define STELLA_TABLES_REF "\([0-9a-f]*\)".*/\1/p' "$GIZMO/src/galaxy_sf/stella_tables_check.h")"
-TAG="tables-${REF:0:7}"; TABLES="$PREFIX/$TAG"
-if (cd "$TABLES" 2> /dev/null && sumcheck); then T="already installed"
-else
-    URL="https://github.com/Ulli1991/stella-tables/releases/download/$TAG"; DL="$PREFIX/.download-$TAG"
-    echo "get_stella_deps: downloading stella-tables release $TAG"
-    rm -rf "$DL"; mkdir -p "$DL"
-    curl -fsSL --retry 3 -o "$DL/SHA256SUMS" "$URL/SHA256SUMS" || die "cannot download $URL/SHA256SUMS"
-    for f in $(awk '{print $2}' "$DL/SHA256SUMS"); do curl -fsSL --retry 3 -o "$DL/$f" "$URL/$f" || die "cannot download $URL/$f"; done
-    (cd "$DL" && sumcheck) || die "release $TAG does not match its SHA256SUMS"
-    STELLA_TABLES_FROM="$DL" STELLA_TABLES_SOURCE="release $TAG" bash "$GIZMO/scripts/get_stella_tables.sh" "$TABLES" > /dev/null
-    while read -r h f; do [ -e "$TABLES/$f" ] && echo "$h  $f"; done < "$DL/SHA256SUMS" > "$TABLES/SHA256SUMS"   # the files installed
-    rm -rf "$DL"; T="installed from release $TAG"
-fi
-SUMMARY="get_stella_deps: tables  $TABLES (stella-tables $REF, $T, hashes checked)"
+TOUT="$(bash "$GIZMO/scripts/get_stella_tables.sh")" || die "scripts/get_stella_tables.sh failed"
+echo "$TOUT" | grep -v "^parameter file:" || true
+TABLES="$(echo "$TOUT" | sed -n 's/^parameter file: StellarTablesFile \(.*\)\/stellar_tables_unified.hdf5 .*/\1/p')"
+SUMMARY="get_stella_deps: tables  $TABLES (stella-tables $(sed -n 's/^stella-tables: //p' "$TABLES/stella_tables.stamp" | head -1), hashes recorded in its stella_tables.stamp)"
 
 if [ $ONLY_TABLES = 0 ]; then
     SV="$(sed -n 's/^SUNDIALS_VERSION *= *//p' "$GIZMO/src/Makefile")"; SH="$(sed -n 's/^SUNDIALS_SHA256 *= *//p' "$GIZMO/src/Makefile")"
