@@ -11,6 +11,7 @@
 #include <vector>
 #include "../mesh/kernel.h"
 #include "mechanical_fb_types.h"  /* provides struct MechFBGasDelta */
+#include "mechanical_fb_cell_energy.h" /* the thermal energy of one deposit into one cell */
 #include "galsf_gpu_decls.h"      /* mechfb_{alloc,free,run_iterative,fill_call_scalars} prototypes */
 #include "single_star_checks.h"
 #include "stellar_solar_abundances.h" /* STELLAR_EXTRA_NELEM */
@@ -228,7 +229,7 @@ void verify_and_assign_local_mechfb_integrals(void)
 #endif
 #if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
             /* single stars: the density stays the cell's own until its next density pass, as the reference implementation */
-            CellP[j].InternalEnergy *= m0/mf; CellP[j].InternalEnergyPred *= m0/mf; /* cold ejecta dilute u at once, whatever the energy of the event */
+            CellP[j].InternalEnergy *= m0/mf; CellP[j].InternalEnergyPred *= m0/mf; /* cold ejecta dilute u at once, whatever the energy of the event (mechanical_fb_cell_energy.h) */
 #else
             CellP[j].Density *= mf/m0; /* update density [semi-drift] */
 #endif
@@ -239,20 +240,15 @@ void verify_and_assign_local_mechfb_integrals(void)
                 dTE += LocalGasMechFBInfoTemp[j].KE_injected - (pf_2/(2.*mf) - p0_2/(2.*m0));
             }
 #endif
-            if(dTE > 0 || dm > 0) /* the added mass shares the cell's specific energy even when no thermal energy is coupled */
+            if(mechfb_cell_takes_deposit(dTE, dm)) /* the added mass shares the cell's specific energy even when no thermal energy is coupled */
             {
-                double TE_0=m0*CellP[j].InternalEnergy; dTE=DMAX(-TE_0,dTE); /* ensure against non-negative values */
-                double dU = (-dm/mf)*CellP[j].InternalEnergy + (1./mf)*dTE; /* using new mass get updated internal energy */
-#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
-                dU = (1./mf)*dTE; /* the dilution is done above */
-#endif
+                double dU = mechfb_cell_dU(m0, mf, dm, CellP[j].InternalEnergy, &dTE); /* dTE clamped: the cell keeps non-negative energy */
                 double dt = get_particle_timestep_in_physical(j, P), implied_heating_cgs=(dU*UNIT_SPECEGY_IN_CGS*PROTONMASS_CGS)/(dt*UNIT_TIME_IN_CGS), typical_cooling_cgs=1.e-23*(CellP[j].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS);
                 int weak_heating = (dU <= 0) || ((implied_heating_cgs < 0.3*typical_cooling_cgs) && (dt > MIN_REAL_NUMBER) && ((dU < 4.*CellP[j].InternalEnergy) || ((dU < 1000.*CellP[j].InternalEnergy) && ((dU+CellP[j].InternalEnergy)*U_TO_TEMP_UNITS*2./3.*1.28 < 5.e5))));
+                CellP[j].InternalEnergyPred = mechfb_cell_u_pred_after(CellP[j].InternalEnergyPred, dU, dTE, m0, mf);
+                CellP[j].InternalEnergy += dU; /* always injected now: a heating rate here would be reset by the hydro pass before any kick applied it */
 #if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
-                CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred += dU; /* both were diluted above, dU is the heat alone */
                 weak_heating = 1; /* every receiver is woken below, whatever the heat */
-#else
-                CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred = (m0/mf)*CellP[j].InternalEnergyPred + (1./mf)*dTE; /* always injected now: a heating rate here would be reset by the hydro pass before any kick applied it. The predicted energy is diluted the same way (equal to adding dU when it equals the energy), so it cannot go negative */
 #endif
                 if(!weak_heating) {
                     /* Strong heating: mark this receiver for positive wakeup

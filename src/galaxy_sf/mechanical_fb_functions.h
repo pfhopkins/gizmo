@@ -20,6 +20,7 @@
 #endif
 
 #include "mechanical_fb_types.h"  /* provides struct MechFBGasDelta */
+#include "mechanical_fb_cell_energy.h"  /* the thermal energy of one deposit into one cell (pair kernel and host) */
 #if defined(COSMIC_RAY_FLUID)
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"  /* KOKKOS_INLINE CR helpers */
 #endif
@@ -614,9 +615,7 @@ static void mechanical_fb_pair_kernel(
     }
     rho_j *= 1 + dM_ejecta_in / Mass_j;
     Mass_j += dM_ejecta_in;
-#if !(defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)) /* the Stella arm dilutes on the host and books cold ejecta in TE_injected */
-    InternalEnergy_j *= Mass_j_0 / Mass_j; /* the ejecta bring no thermal energy of their own beyond what is coupled below: the cell's specific energy is shared over the added mass */
-#endif
+    InternalEnergy_j = mechfb_pair_u_after_mass(InternalEnergy_j, Mass_j_0, Mass_j); /* shared over the added mass; not on the Stella arm (mechanical_fb_cell_energy.h) */
     myout.M_coupled += (MyFloat)dM_ejecta_in;
 
 #ifdef METALS
@@ -738,11 +737,7 @@ static void mechanical_fb_pair_kernel(
      * wakeup_val = wakeup_flag_from_timebin(source.TimeBin). */
     Kokkos::atomic_max(&gd->max_source_wakeup, wakeup_flag_from_timebin(local.TimeBin));
     Kokkos::atomic_add(&gd->m_injected, Mass_j - Mass_j_0);
-#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
-    Kokkos::atomic_add(&gd->TE_injected, Mass_j * (InternalEnergy_j - InternalEnergy_j_0)); /* cold ejecta: the added mass carries no ambient u */
-#else
-    Kokkos::atomic_add(&gd->TE_injected, Mass_j * InternalEnergy_j - Mass_j_0 * InternalEnergy_j_0);
-#endif
+    Kokkos::atomic_add(&gd->TE_injected, mechfb_pair_TE_injected(Mass_j_0, Mass_j, InternalEnergy_j_0, InternalEnergy_j)); /* Stella arm: cold ejecta */
     Kokkos::atomic_add(&gd->KE_injected, KE_final - KE_initial);
 #ifdef METALS
     for(int k = 0; k < NUM_METAL_SPECIES; k++) {
