@@ -3612,20 +3612,26 @@ void domain_sumCost(void)
         DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
       }
 
-    #pragma omp critical
+    /* add the per-thread sums in thread order, not arrival order: float sums of three or more terms depend on the order,
+       and for a given thread count the decomposition built from them should not depend on thread timing */
+    for(int t_ = 0; t_ < omp_get_num_threads(); t_++)
     {
-      for(i = 0; i < NTopleaves; i++) {
-        local_domainWork[i] += my_domainWork[i];
-        local_domainWorkGas[i] += my_domainWorkGas[i];
-        local_domainCount[i] += my_domainCount[i];
-        local_domainCountGas[i] += my_domainCountGas[i];
-      }
+      if(t_ == omp_get_thread_num())
+      {
+        for(int k_ = 0; k_ < NTopleaves; k_++) {
+          local_domainWork[k_] += my_domainWork[k_];
+          local_domainWorkGas[k_] += my_domainWorkGas[k_];
+          local_domainCount[k_] += my_domainCount[k_];
+          local_domainCountGas[k_] += my_domainCountGas[k_];
+        }
 #if (DOMAIN_TIMEBINS == 1)
-      for(i = 0; i < ntb * NTopleaves; i++) {
-        domainBinGravCost[i] += my_binGravCost[i];
-        domainBinHydroCost[i] += my_binHydroCost[i];
-      }
+        for(int k_ = 0; k_ < ntb * NTopleaves; k_++) {
+          domainBinGravCost[k_] += my_binGravCost[k_];
+          domainBinHydroCost[k_] += my_binHydroCost[k_];
+        }
 #endif
+      }
+      #pragma omp barrier
     }
     free(my_domainWork); free(my_domainWorkGas);
     free(my_domainCount); free(my_domainCountGas);
