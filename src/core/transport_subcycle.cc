@@ -165,7 +165,7 @@ void transport_flux_initial_operations(void)
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
         for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_E_gamma[k] = 0;
 #endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX)
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_Flux[k] = {};
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_INFRARED)
@@ -427,7 +427,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
                 CellP[ii].Dt_Rad_E_gamma[kf] += hydro_out[aa].Dt_Rad_E_gamma[kf];
 #endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX)
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
                 CellP[ii].Dt_Rad_Flux[kf] += hydro_out[aa].Dt_Rad_Flux[kf];
 #endif

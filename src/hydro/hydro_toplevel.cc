@@ -517,14 +517,11 @@ void hydro_force_initial_operations_preloop(void)
             for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma_Work[k] = 0;}
 #endif
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_Flux[k] = {};}
 #endif
 #if defined(RT_INFRARED)
             CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
-#endif
-#if defined(RT_EVOLVE_FLUX)
-            for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_Flux[k] = {};}
 #endif
 #if defined(RT_EVOLVE_INTENSITIES)
             for(k=0;k<N_RT_FREQ_BINS;k++) {int k_dir; for(k_dir=0;k_dir<N_RT_INTENSITY_BINS;k_dir++) {CellP[i].Dt_Rad_Intensity[k][k_dir] = 0;}}

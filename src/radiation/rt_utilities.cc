@@ -288,7 +288,9 @@ void rt_set_simple_inits(int RestartFlag)
                     CellP[i].Rad_Flux_Pred[k] *= P[i].Mass/(CellP[i].Density*All.cf_a3inv); // need to correct the units here before using
                 }
                 CellP[i].Rad_Flux[k] = CellP[i].Rad_Flux_Pred[k];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
                 CellP[i].Dt_Rad_Flux[k] = {};
+#endif
 #endif
                 
 #ifdef GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION

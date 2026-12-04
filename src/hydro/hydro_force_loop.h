@@ -562,7 +562,7 @@ struct HydroForceSpec
 #if defined(RT_EVOLVE_ENERGY)
         for(int k = 0; k < N_RT_FREQ_BINS; k++) { dst.Dt_Rad_E_gamma[k] += src.Dt_Rad_E_gamma[k]; }
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         for(int k = 0; k < N_RT_FREQ_BINS; k++) { for(int kv = 0; kv < 3; kv++) { dst.Dt_Rad_Flux[k][kv] += src.Dt_Rad_Flux[k][kv]; } }
 #endif
 #if defined(RT_INFRARED)
