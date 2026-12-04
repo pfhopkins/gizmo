@@ -375,7 +375,8 @@ double stellar_elem_ej_AGB(double logM, double logZ, int elem)
 
 double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_k) {return stbl_death_ejecta(stbl_host, logM, logZ, M_death, m_k);}
 
-/* Cumulative wind ejecta of element `elem` [Msun] from birth up to log_age (phase-matched per corner, ramping to elem_ej_wind_total). */
+/* Cumulative wind ejecta of element `elem` [Msun] from birth up to log_age, ramping to elem_ej_wind_total at death (each corner
+   phase-matched with GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP, at the star's age without it). */
 double stellar_elem_ej_wind_cumulative(double logM, double logZ, double log_age, int elem)
 {
     return stbl_wind_cumulative(stbl_host, logM, logZ, log_age, elem);

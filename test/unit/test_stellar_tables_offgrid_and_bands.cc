@@ -8,9 +8,15 @@
 //   4. stbl_death_ejecta closure: WINDS on and off, FSN/DBH Mej == 0, PISN M_rem == 0, M_rem + sum_k m_k == M_death.
 //   5. single_star_band_luminosities_core and single_star_rt_band_luminosities_core: L_68 >= 0 under float32 rounding
 //      (when log_L_FUV_M1 > log_L_FUV_total by a few ulps), and TreeCol vs M1 6-13.6 eV (G0) conservation.
+// Both arms of GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP: tests 1, 2 and 4 (winds off) above run with the flag on; with it
+// off (the default, as stella_dev) wind speed, surface abundances and cumulative wind must equal stella_dev's lookups without
+// the flag bit for bit (resolvedism_wind_lookup.h, resolvedism_stellar_tables.cc at c550ee584, copied below as the reference),
+// the late-wind release to elem_ej_wind_total is there without the flag too, and the death closure holds with WINDS on and off.
 #include "test_harness.h"
 #include <cmath>
 #include <cstring>
+#include <math.h>
+#include <string> /* the tables header includes it: inside the namespaces below it would land in them */
 #include <vector>
 
 #ifndef KOKKOS_INLINE_FUNCTION
@@ -57,6 +63,7 @@ namespace winds_on_ns {
 #define GALSF_RESOLVEDISM
 #define GALSF_RESOLVEDISM_STELLAR_TABLES
 #define GALSF_RESOLVEDISM_WINDS
+#define GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP
 #define GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES
 #include "src/galaxy_sf/stellar_evolution_tables.h"
 #include "src/galaxy_sf/single_star_luminosity_functions.h"
@@ -73,6 +80,19 @@ namespace winds_off_ns {
 #include "src/galaxy_sf/stellar_evolution_tables.h"
 #include "src/galaxy_sf/single_star_luminosity_functions.h"
 } // namespace winds_off_ns
+
+namespace pm_off_ns { /* GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP off (the default), winds on */
+#undef STELLAR_EVOLUTION_TABLES_H
+#undef GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP
+#define GALSF_RESOLVEDISM_WINDS
+#include "src/galaxy_sf/stellar_evolution_tables.h"
+} // namespace pm_off_ns
+
+namespace pm_off_nowinds_ns { /* GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP off, winds off */
+#undef STELLAR_EVOLUTION_TABLES_H
+#undef GALSF_RESOLVEDISM_WINDS
+#include "src/galaxy_sf/stellar_evolution_tables.h"
+} // namespace pm_off_nowinds_ns
 
 struct SyntheticTables {
     std::vector<double> log_Z, log_M, log_age;
@@ -235,6 +255,18 @@ struct SyntheticTables {
         v.log_Q_ion = log_Q_ion.data(); v.log_L_ion_tot = log_L_ion_tot.data();
         v.log_L_ion_H0 = log_L_ion_H0.data(); v.log_L_ion_He0 = log_L_ion_He0.data();
         v.log_L_ion_He1 = log_L_ion_He1.data(); v.log_L_ion_He2 = log_L_ion_He2.data();
+        return v;
+    }
+
+    template <class V> V view_as() const { /* the same tables as the view of another build of the header */
+        V v; std::memset(&v, 0, sizeof(v));
+        v.log_Z = log_Z.data(); v.log_M = log_M.data(); v.log_age = log_age.data();
+        v.lifetime_yr = lifetime_yr.data(); v.remnant_mass = remnant_mass.data(); v.t_PMS = t_PMS.data();
+        v.remnant_type = remnant_type.data();
+        v.elem_ej_SN_mass = elem_ej_SN_mass.data(); v.elem_ej_AGB_mass = elem_ej_AGB_mass.data();
+        v.elem_ej_wind_total = elem_ej_wind_total.data(); v.type_ia_yields = type_ia_yields.data();
+        v.v_wind = v_wind.data(); v.surface_abundances = surface_abundances.data();
+        v.elem_ej_wind_cumulative = elem_ej_wind_cumulative.data();
         return v;
     }
 
@@ -451,6 +483,157 @@ TEST_CASE("Band luminosities: L_68 >= 0 under float32 rounding & TreeCol vs M1 6
     double L0[SINGLE_STAR_NBANDS], Lbol0 = 0.0;
     single_star_band_luminosities_core(T_tc, R_tc, pp, 0, L0, &Lbol0);
     CHECK(L0[SINGLE_STAR_BAND_68] == 0.0);
+}
+
+// ---- GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP off: stella_dev's lookups without the flag (c550ee584), copied as reference ----
+static void sd_bsearch(const double *grid, int N, double val, int *i0, double *f)
+{
+    if(val <= grid[0])   { *i0 = 0;     *f = 0.0; return; }
+    if(val >= grid[N-1]) { *i0 = N - 2; *f = 1.0; return; }
+    int lo = 0, hi = N - 1;
+    while(hi - lo > 1) { int mid = (lo + hi) / 2; if(grid[mid] <= val) lo = mid; else hi = mid; }
+    *i0 = lo;
+    *f  = (val - grid[lo]) / (grid[hi] - grid[lo]);
+}
+static double sd_cum_wind_star(const float *cum, int stride, const double *log_age, int N, double lifetime_yr, double total, double log_age_q)
+{
+    double llt = (lifetime_yr > 0) ? std::log10(lifetime_yr) : log_age[N - 1];
+    double la = (log_age_q > llt) ? llt : log_age_q;
+    int ia; double fa;
+    sd_bsearch(log_age, N, la, &ia, &fa);
+    double c0 = cum[(size_t)ia * stride];
+    if(log_age[ia + 1] > llt && llt > log_age[ia])
+        return c0 + (total - c0) * (la > log_age[ia] ? (la - log_age[ia]) / (llt - log_age[ia]) : 0.0);
+    return c0 * (1 - fa) + cum[(size_t)(ia + 1) * stride] * fa;
+}
+static double sd_v_wind_star(const float *v, int stride, const double *log_age, int N, double lifetime_yr, double log_age_q)
+{
+    double llt = (lifetime_yr > 0) ? std::log10(lifetime_yr) : log_age[N - 1];
+    int ia; double fa;
+    sd_bsearch(log_age, N, log_age_q, &ia, &fa);
+    if(log_age[ia + 1] > llt && llt > log_age[ia] && log_age_q <= llt)
+        return v[(size_t)ia * stride];
+    return v[(size_t)ia * stride] * (1 - fa) + v[(size_t)(ia + 1) * stride] * fa;
+}
+static double sd_v_wind(const SyntheticTables &S, double logM, double logZ, double log_age)
+{
+    int iz, im; double fz, fm;
+    sd_bsearch(S.log_Z.data(), STBL_NZ, logZ, &iz, &fz); sd_bsearch(S.log_M.data(), STBL_NM, logM, &im, &fm);
+    double c[2][2];
+    for(int a = 0; a < 2; a++) for(int b = 0; b < 2; b++)
+        c[a][b] = sd_v_wind_star(&S.v_wind[STBL_IDX3(iz + a, im + b, 0)], 1, S.log_age.data(), STBL_NAGE, S.lifetime_yr[STBL_IDX2(iz + a, im + b)], log_age);
+    return (c[0][0]*(1-fm) + c[0][1]*fm)*(1-fz) + (c[1][0]*(1-fm) + c[1][1]*fm)*fz;
+}
+static double sd_surface_abundance(const SyntheticTables &S, double logM, double logZ, double log_age, int elem)
+{
+    int iz, im; double fz, fm;
+    sd_bsearch(S.log_Z.data(), STBL_NZ, logZ, &iz, &fz); sd_bsearch(S.log_M.data(), STBL_NM, logM, &im, &fm);
+    double corners[4]; int iz_c[4] = {iz, iz, iz+1, iz+1}, im_c[4] = {im, im+1, im, im+1};
+    for(int c = 0; c < 4; c++) {
+        double lt = S.lifetime_yr[STBL_IDX2(iz_c[c], im_c[c])];
+        double log_age_c = (lt > 0 && std::pow(10.0, log_age) > lt) ? std::log10(lt) : log_age;
+        int ia_c; double fa_c;
+        sd_bsearch(S.log_age.data(), STBL_NAGE, log_age_c, &ia_c, &fa_c);
+        double v0 = S.surface_abundances[STBL_IDX4(iz_c[c], im_c[c], ia_c,   elem)];
+        double v1 = S.surface_abundances[STBL_IDX4(iz_c[c], im_c[c], ia_c+1, elem)];
+        corners[c] = v0*(1-fa_c) + v1*fa_c;
+    }
+    double c0 = corners[0]*(1-fm) + corners[1]*fm, c1 = corners[2]*(1-fm) + corners[3]*fm;
+    return c0*(1-fz) + c1*fz;
+}
+static double sd_wind_cumulative(const SyntheticTables &S, double logM, double logZ, double log_age, int elem)
+{
+    int iz, im; double fz, fm;
+    sd_bsearch(S.log_Z.data(), STBL_NZ, logZ, &iz, &fz); sd_bsearch(S.log_M.data(), STBL_NM, logM, &im, &fm);
+    double corners[4]; int iz_c[4] = {iz, iz, iz+1, iz+1}, im_c[4] = {im, im+1, im, im+1};
+    for(int c = 0; c < 4; c++)
+        corners[c] = sd_cum_wind_star(&S.elem_ej_wind_cumulative[STBL_IDX4(iz_c[c], im_c[c], 0, elem)], STBL_NELEM, S.log_age.data(), STBL_NAGE,
+                                      S.lifetime_yr[STBL_IDX2(iz_c[c], im_c[c])], S.elem_ej_wind_total[STBL_IDX2(iz_c[c], im_c[c]) * STBL_NELEM + elem], log_age);
+    double c0 = corners[0]*(1-fm) + corners[1]*fm, c1 = corners[2]*(1-fm) + corners[3]*fm;
+    return c0*(1-fz) + c1*fz;
+}
+
+TEST_CASE("flag off: v_wind, surface abundances and cumulative wind equal stella_dev's lookups without the flag, bit for bit") {
+    SyntheticTables S;
+    pm_off_ns::StellarTablesView T = S.view_as<pm_off_ns::StellarTablesView>();
+    StellarTablesView T_on = S.view();
+    int n = 0, n_differ_from_on = 0;
+    for(double M : {0.3, 1.0, 3.2, 9.3, 14.7, 23.6, 25.0, 32.4, 48.7, 68.5, 115.2, 185.0, 290.0}) {
+        for(double Z : {0.00005, 0.00015, 0.0014, 0.0095, 0.014, 0.024, 0.2}) {
+            double logM = std::log10(M), logZ = std::log10(Z);
+            double lt_star = stbl_interp2d(T_on, T_on.lifetime_yr, logM, logZ);
+            for(double frac : {1.0e-3, 0.1, 0.5, 0.9, 0.98, 0.99, 0.999, 1.0, 1.001, 1.2, 3.0}) {
+                double la = std::log10(frac * lt_star);
+                CHECK(pm_off_ns::stbl_v_wind(T, logM, logZ, la) == sd_v_wind(S, logM, logZ, la));
+                if(pm_off_ns::stbl_v_wind(T, logM, logZ, la) != stbl_v_wind(T_on, logM, logZ, la)) {n_differ_from_on++;}
+                for(int k = 0; k < STBL_NELEM; k++) {
+                    CHECK(pm_off_ns::stbl_surface_abundance(T, logM, logZ, la, k) == sd_surface_abundance(S, logM, logZ, la, k));
+                    CHECK(pm_off_ns::stbl_wind_cumulative(T, logM, logZ, la, k) == sd_wind_cumulative(S, logM, logZ, la, k));
+                }
+                n++;
+            }
+        }
+    }
+    std::printf("  flag off: %d (M, Z, age) points equal to stella_dev's lookups; v_wind differs from the flag-on arm at %d of them\n", n, n_differ_from_on);
+    CHECK(n_differ_from_on > 0); /* the flag changes the lookup */
+}
+
+TEST_CASE("flag off: the late wind is released without the flag (grid star at death: elem_ej_wind_total)") {
+    SyntheticTables S;
+    pm_off_ns::StellarTablesView T = S.view_as<pm_off_ns::StellarTablesView>();
+    double max_rel = 0, max_late = 0;
+    for(int iz = 0; iz < STBL_NZ; iz += 3) {
+        for(int im = 40; im < STBL_NM; im += 7) {
+            int inode = STBL_IDX2(iz, im);
+            double llt = std::log10(S.lifetime_yr[inode]);
+            for(int k = 0; k < STBL_NELEM; k++) {
+                double w_tot = S.elem_ej_wind_total[inode * STBL_NELEM + k];
+                double w_end = pm_off_ns::stbl_wind_cumulative(T, S.log_M[im], S.log_Z[iz], llt, k);
+                double w_past = pm_off_ns::stbl_wind_cumulative(T, S.log_M[im], S.log_Z[iz], llt + 0.3, k);
+                CHECK_CLOSE(w_end, w_tot, 1e-12 * DMAX(1.0, w_tot));
+                CHECK_CLOSE(w_past, w_tot, 1e-12 * DMAX(1.0, w_tot));
+                if(w_tot > 0) {max_rel = DMAX(max_rel, std::fabs(w_end / w_tot - 1));}
+                int ia_last = 0; for(int ia = 0; ia < STBL_NAGE; ia++) {if(S.log_age[ia] <= llt) ia_last = ia;}
+                max_late = DMAX(max_late, w_tot - S.elem_ej_wind_cumulative[STBL_IDX4(iz, im, ia_last, k)]); /* what the ramp adds */
+            }
+        }
+    }
+    std::printf("  flag off: grid stars at death deliver elem_ej_wind_total to %.3e (late wind released: up to %.2f Msun per element)\n", max_rel, max_late);
+    CHECK(max_late > 0.1);
+}
+
+TEST_CASE("flag off: stbl_death_ejecta closure, WINDS on and off; without WINDS the death adds the cumulative wind at the lifetime (stella_dev)") {
+    SyntheticTables S;
+    pm_off_ns::StellarTablesView T_on = S.view_as<pm_off_ns::StellarTablesView>();
+    pm_off_nowinds_ns::StellarTablesView T_off = S.view_as<pm_off_nowinds_ns::StellarTablesView>();
+    for(double M : {3.2, 7.8, 14.7, 37.4, 42.0, 185.0, 290.0}) {
+        for(double Z : {0.0005, 0.014}) {
+            double logM = std::log10(M), logZ = std::log10(Z);
+            int rt = pm_off_ns::stbl_remnant_type(T_on, logM, logZ);
+            double lt = pm_off_ns::stbl_interp2d(T_on, T_on.lifetime_yr, logM, logZ), w_deliv = 0;
+            for(int k = 0; k < STBL_NELEM; k++) {w_deliv += pm_off_ns::stbl_wind_cumulative(T_on, logM, logZ, std::log10(lt), k);}
+            double mk_on[STBL_NELEM] = {0}, sum_on = 0;
+            double rem_on = pm_off_ns::stbl_death_ejecta(T_on, logM, logZ, M - w_deliv, mk_on);
+            for(int k = 0; k < STBL_NELEM; k++) {CHECK(mk_on[k] >= 0.0); sum_on += mk_on[k];}
+            CHECK_CLOSE(rem_on + sum_on, M - w_deliv, 1e-13 * M);
+            if(rt == REM_FSN || rt == REM_DBH) {CHECK_CLOSE(sum_on, 0.0, 1e-15);}
+            if(rt == REM_PISN) {CHECK_CLOSE(rem_on, 0.0, 1e-15);}
+            double mk_off[STBL_NELEM] = {0}, sum_off = 0;
+            double rem_off = pm_off_nowinds_ns::stbl_death_ejecta(T_off, logM, logZ, M, mk_off);
+            for(int k = 0; k < STBL_NELEM; k++) {CHECK(mk_off[k] >= 0.0); sum_off += mk_off[k];}
+            CHECK_CLOSE(rem_off + sum_off, M, 1e-13 * M);
+            if(rt == REM_PISN) {CHECK_CLOSE(rem_off, 0.0, 1e-15);}
+            if(rt == REM_FSN) {CHECK(sum_off > 0.0);}
+        }
+    }
+    /* one grid star: its death fractions hold the cumulative wind at its lifetime, as stella_dev's stbl_build_death_fractions */
+    int iz = 4, im = 70, inode = STBL_IDX2(iz, im);
+    double e[STBL_NELEM]; pm_off_nowinds_ns::stbl_death_fractions(T_off, inode, e);
+    double log_end = std::log10(DMAX(S.lifetime_yr[inode], 100.0)), ref[STBL_NELEM], sum = 0;
+    const std::vector<double> &ej = (S.remnant_type[inode] == REM_WD) ? S.elem_ej_AGB_mass : S.elem_ej_SN_mass;
+    for(int k = 0; k < STBL_NELEM; k++) {ref[k] = DMAX(ej[inode * STBL_NELEM + k], 0) + sd_wind_cumulative(S, S.log_M[im], S.log_Z[iz], log_end, k); sum += ref[k];}
+    double D = sum + ((S.remnant_type[inode] == REM_PISN) ? 0 : DMAX(S.remnant_mass[inode], 0));
+    for(int k = 0; k < STBL_NELEM; k++) {CHECK(e[k] == ((D > 0) ? ref[k] / D : 0));}
 }
 
 TEST_MAIN()

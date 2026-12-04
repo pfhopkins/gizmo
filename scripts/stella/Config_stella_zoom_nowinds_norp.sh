@@ -22,6 +22,7 @@ PM_PLACEHIGHRESREGION=1+2               # nested PM grid around the zoom region 
 GALSF                                   # [SD] star formation
 GALSF_RESOLVEDISM                       # [SD] single stars with masses drawn from the IMF
 GALSF_RESOLVEDISM_STELLAR_TABLES        # [SD] stellar evolution from the stella-tables tables
+#GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP # off: table age lookups at the star's own age, as stella_dev (STL-391, 392, 411)
 GALSF_RESOLVEDISM_SAMPLE_IMF            # [SD] a new star collects its drawn mass from the gas around it
 GALSF_SFR_CRITERION=(64)                # Stella star-formation criterion, Jeans mass (defines GALSF_RESOLVEDISM_SF_CRITERION)
 GALSF_RESOLVEDISM_POPIII_STARS          # Pop III channel in gas below PopIII_Zcrit_solar
