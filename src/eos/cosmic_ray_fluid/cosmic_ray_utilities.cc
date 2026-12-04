@@ -545,6 +545,7 @@ void CR_initialize_multibin_quantities(void)
 {
     if(ThisTask==0) {printf("Initializing global cosmic ray spectral variables:\n"); fflush(stdout);}
     int k; CR_spectrum_define_bins(); // call this to define the actual list of bins, needs to be done before basically anything else!
+    for(k=0;k<N_CR_PARTICLE_BINS;k++) {All.CR_gamma_eos_in_bin[k] = gamma_eos_of_crs_in_bin_at_bin_center(k);} // the adiabatic index of each bin depends only on the bin: set it before anything reads it
     double R0[N_CR_PARTICLE_BINS], Z[N_CR_PARTICLE_BINS];
     for(k=0;k<N_CR_PARTICLE_BINS;k++) {R0[k]=All.CR_global_rigidity_at_bin_center[k]; Z[k]=return_CRbin_CR_charge_in_e(-1,k);}
     double R0_bins[N_CR_PARTICLE_BINS], R0_bin_m[N_CR_PARTICLE_BINS], R0_bin_p[N_CR_PARTICLE_BINS];

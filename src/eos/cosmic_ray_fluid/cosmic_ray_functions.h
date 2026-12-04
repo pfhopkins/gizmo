@@ -107,9 +107,18 @@ KOKKOS_INLINE_FUNCTION double return_CRbin_kinetic_energy_in_GeV(int target, int
     return R_GV * Z * KE_fac;
 }
 
-KOKKOS_INLINE_FUNCTION double gamma_eos_of_crs_in_bin(int k_CRegy)
+/* adiabatic index of the CRs in bin k_CRegy, evaluated at the bin-center rigidity: depends only on the bin */
+KOKKOS_INLINE_FUNCTION double gamma_eos_of_crs_in_bin_at_bin_center(int k_CRegy)
 {
     return (4. + 1./return_CRbin_gamma_factor(-1,k_CRegy,nullptr)) / 3.;
+}
+KOKKOS_INLINE_FUNCTION double gamma_eos_of_crs_in_bin(int k_CRegy)
+{
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    return All.CR_gamma_eos_in_bin[k_CRegy];   /* set once per run in CR_initialize_multibin_quantities */
+#else
+    return gamma_eos_of_crs_in_bin_at_bin_center(k_CRegy);
+#endif
 }
 
 KOKKOS_INLINE_FUNCTION double return_CRbin_M1speed(int k_CRegy)
