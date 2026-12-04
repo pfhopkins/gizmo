@@ -1912,6 +1912,11 @@ struct GravPacketMaskedPolicy {
  * at large N under the FIRE physics). */
 struct GravPacketMaskedTeamPolicy : GravPacketMaskedPolicy {
     static constexpr bool team_evaluates = true;
+    /* Cooperative teams back up each walker's local ring with a shared frontier,
+     * so a 4-deep local stack keeps total team scratch under 32 KiB (allowing
+     * 2 resident teams per 64 KiB CU/SM) while overflowing excess continuations
+     * directly to idle walkers via the full frontier. */
+    static constexpr int  local_stack    = 4;
 };
 
 template <class Policy>
@@ -2306,7 +2311,7 @@ struct gpu_grav_sched_row_t {
  * to GRAV_SCHED_FLAT -- still on the device -- rather than quietly narrowing, which would answer a
  * pricing arm with a shape nobody chose. */
 static const struct gpu_grav_sched_row_t g_grav_coop_rows[] = {
-    {GRAV_SCHED_COOPERATIVE, 64, 64, 4, 256, 32},
+    {GRAV_SCHED_COOPERATIVE, 64, 64, 4, 128, 32},
     {GRAV_SCHED_COOPERATIVE, 32, 32, 4, 256, 64},
     {GRAV_SCHED_COOPERATIVE, 16, 16, 4, 256, 64},
     {GRAV_SCHED_COOPERATIVE,  8,  8, 4, 256, 64},
@@ -2356,10 +2361,18 @@ static int gpu_grav_dense_walks_flat(int n_cand)
  * to win, and adds the member sharing on top. Relaxing it toward what the shape actually costs
  * (a full team per PACKET) is a MEASUREMENT, not an adjustment, and the last time a criterion here
  * was chosen by argument it cost 42 s of imbalance. */
+/* Cooperative eligibility: engage the full cooperative team whenever the device
+ * can assign a whole team per packet of targets. Each cooperative team already
+ * evaluates TREE_QUERY_PACKET_SIZE targets in parallel across its 64 lanes, so
+ * sizing against packets rather than individual targets extends 64-lane
+ * wavefront utilization across the mid-N band without starving the device. */
 static int gpu_grav_coop_first_row(int n_cand)
 {
     if(n_cand <= 0) {return -1;}
-    if(gizmo_gpu_lane_count() / n_cand < GRAV_COOP_MAX_LANES_PER_TARGET) {return -1;}
+    const int q = (TREE_QUERY_PACKET_SIZE < GRAV_PACKET_Q_DEV_MAX) ? TREE_QUERY_PACKET_SIZE : GRAV_PACKET_Q_DEV_MAX;
+    const int q_eff = (q > 1) ? q : 1;
+    const int n_packets = (n_cand + q_eff - 1) / q_eff;
+    if(gizmo_gpu_lane_count() / n_packets < GRAV_COOP_MAX_LANES_PER_TARGET) {return -1;}
     return 0;
 }
 
