@@ -672,6 +672,9 @@ void star_formation_parent_routine(void)
                             if (P[i_star].Mass*UNIT_MASS_IN_SOLAR < 0.012) {P[i_star].ProtoStellarRadius_inSolar =  5.24 * pow(P[i_star].Mass*UNIT_MASS_IN_SOLAR, 1./3);} // constant density
                             else {P[i_star].ProtoStellarRadius_inSolar = 10. * (P[i_star].Mass*UNIT_MASS_IN_SOLAR);} // M propto R above this mass
 #endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+                            P[i_star].MaxFeedbackVel = single_star_feedback_velocity_fortimestep(i_star); // the progenitor cell still holds the start-up placeholder, which would make the new sink's first timestep needlessly short
+#endif
 #ifdef OUTPUT_SINK_FORMATION_PROPS //save the at-formation properties of sink particles
                             double NH = evaluate_NH_from_GradRho(P[i].GradRho,P[i].KernelRadius,CellP[i].Density,P[i].NumNgb,1,i);
                             double dv2_abs = 0; /* calculate local velocity dispersion (including hubble-flow correction) in physical units */
