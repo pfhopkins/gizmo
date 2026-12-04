@@ -353,7 +353,8 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
         min_nodes += AllocatedForeignNodes;
     }
 
-    if(soa_capacity_ >= min_nodes && soa_.center) {
+    if(soa_capacity_ >= min_nodes && soa_.center && soa_.foreign_leaf_cap >= AllocatedForeignNodes) {
+        soa_valid_ = 1;
         return;   /* fast path: capacity already sufficient */
     }
 
@@ -392,7 +393,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes)
      * AllocatedForeignNodes, so it has to be checked on its own terms or a grow that only widened
      * the foreign range would leave the install's mirror copy silently dropping leaf identities. */
     if(min_nodes <= soa_capacity_ && soa_.center
-       && soa_.foreign_leaf_cap >= AllocatedForeignNodes) {return 1;}   /* already large enough */
+       && soa_.foreign_leaf_cap >= AllocatedForeignNodes) {soa_valid_ = 1; return 1;}   /* already large enough */
     if(!soa_.center)
     {
         /* Nothing has been allocated yet, so there is nothing to preserve and this is simply the
@@ -515,6 +516,14 @@ extern "C" void gpu_gravity_tree_release(void)
     gpu_gravtree_tables_release();
 }
 
+extern "C" void gpu_gravity_tree_retire(void)
+{
+    gpu_gravity_soa_invalidate_drift_stamp_();
+    gpu_gravity_soa_invalidate_born_stamp_();
+    soa_valid_  = 0;
+    soa_.nnodes = 0;
+}
+
 /* Record node geometry drifted to `ti` (snapshot current treebuild gen). Set by
  * the drift sweep's success path; read by the read-only certification query
  * below, which is its only consumer. */
@@ -598,13 +607,13 @@ extern "C" void gpu_nextnode_backup_suns(int n)
     /* Include whatever foreign-node storage exists: what force_treeallocate reserved.  An import
      * larger than that is counted, and the mirror extended to fit it, only once the tree is built. */
     if(AllocatedForeignNodes > 0) {cap += AllocatedForeignNodes;}
-    if(soa_capacity_ < cap || !soa_.suns_backup) {
+    if(soa_capacity_ < cap || !soa_.suns_backup || soa_.foreign_leaf_cap < AllocatedForeignNodes) {
         free_arrays_();
         if(!alloc_arrays_(cap)) {endrun(913401); soa_capacity_ = 0; soa_valid_ = 0; return;}  /* soft bad-stop: leave SoA invalid before the suns_backup seed reads NULL; drains at next poll */
         soa_capacity_ = cap;
-        soa_valid_ = 1;   /* SoA is populated end-to-end by the build kernels;
-                           * no AoS-seed needed.  Keep valid so acquire() fast-paths. */
     }
+    soa_valid_ = 1;   /* SoA is populated end-to-end by the build kernels;
+                       * no AoS-seed needed.  Keep valid so acquire() fast-paths. */
     /* Seed the topnode range (centers / lengths / suns_backup)
      * directly from UVM AoS into the SoA.  Nodes_base / Extnodes_base are
      * SharedSpace; read/write happens inside the lambda.  emit_bfs

@@ -942,8 +942,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     PRINT_STATUS("Domain decomposition (lightweight)...");
     t0 = my_second();
 
-    /* free force tree but keep domain structures (TopNodes, DomainTask) */
-    force_treefree();
+    /* logically retire force tree while retaining its SharedSpace buffers for the immediate
+     * reallocation at the end of this repartition; keep domain structures (TopNodes, DomainTask) */
+    force_tree_retire_for_repartition();
 
     TreeReconstructFlag = 1;
 

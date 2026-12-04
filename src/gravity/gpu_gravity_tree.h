@@ -192,6 +192,9 @@ void gpu_gravity_tree_alias_nextnode(int *Nextnode_host, int n);
  * the arrays valid without seeding them, so a read there sees uninitialized topology
  * rather than the NULL a stale-pointer check would catch. */
 void gpu_gravity_tree_release(void);
+/* Logically retire the mirror and its currency/dirty state while retaining its
+ * underlying SharedSpace allocations for reuse across lightweight repartitions. */
+void gpu_gravity_tree_retire(void);
 
 /* Accessors. Returns NULL pointers / 0 capacity when not held or stale. */
 struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void);
