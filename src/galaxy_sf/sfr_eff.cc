@@ -223,7 +223,7 @@ double get_starformation_rate(int i, int mode)
     if(All.ComovingIntegrationOn && CellP[i].Density < All.OverDensThresh) {flag=0;} /* below overdensity threshold required for SF */
     if(CellP[i].Density*All.cf_a3inv < All.PhysDensThresh) {flag=0;} /* below physical density threshold */
 #if defined(GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED) && (GALSF_SFR_VIRIAL_SCALING <= 0)
-    if(flag==0) {CellP[i].AlphaVirial_SF_TimeSmoothed=0;} /* for time-smoothed virial param, reset to nil if fall below threshold */
+    if(flag==0 && mode==0) {CellP[i].AlphaVirial_SF_TimeSmoothed=0;} /* for time-smoothed virial param, reset to nil if fall below threshold (not when only evaluating the rate for output) */
 #endif
     tsfr = sqrt(All.PhysDensThresh / (CellP[i].Density * All.cf_a3inv)) * All.MaxSfrTimescale; /* set default SFR timescale to scale appropriately with the gas dynamical time */
     rateOfSF = P[i].Mass / tsfr; /* 'normal' sfr from density law above */
@@ -308,8 +308,9 @@ double get_starformation_rate(int i, int mode)
 #if defined(GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED) /* compute and prepare to use our time-rolling average virial criterion */
     double dtime = get_particle_timestep_in_physical(i, P); /* the physical time-step */
     double alpha_0=1./(1.+alpha_vir), dtau=DMIN(1.,DMAX(0.,exp(-(DMIN(DMAX(8.*dtime/tsfr,0.),20.))))); /* dimensionless units for below */
-    CellP[i].AlphaVirial_SF_TimeSmoothed = DMIN(DMAX(CellP[i].AlphaVirial_SF_TimeSmoothed * dtau + alpha_0 * (1.-dtau) , 1.e-10), 1.); /* update rolling time-averaged virial parameter */
-    alpha_vir = 1./CellP[i].AlphaVirial_SF_TimeSmoothed - 1.; /* use the rolling average below */
+    double alpha_smoothed = DMIN(DMAX(CellP[i].AlphaVirial_SF_TimeSmoothed * dtau + alpha_0 * (1.-dtau) , 1.e-10), 1.); /* rolling time-averaged virial parameter */
+    if(mode == 0) {CellP[i].AlphaVirial_SF_TimeSmoothed = alpha_smoothed;} /* the stored average advances once per timestep, not when only evaluating the rate for output */
+    alpha_vir = 1./alpha_smoothed - 1.; /* use the rolling average below */
 #endif
     if(exceeds_force_softening_threshold) {alpha_vir /= 10.;} /* account for gravitational softening effects here, making this threshold less steep */
 #if (GALSF_SFR_VIRIAL_SCALING == -1)
@@ -375,7 +376,7 @@ double get_starformation_rate(int i, int mode)
     if(exceeds_force_softening_threshold==0 && rateOfSF>0) {
         if(P[i].tidal_tensorps[0][0]+P[i].tidal_tensorps[1][1]+P[i].tidal_tensorps[2][2] >= 0) {rateOfSF=0;} else { /* first check the trace: if this is positive, overall divergence, one eigenvalue must be positive, so don't need to check individual eigenvalues */
             /* ok, the trace is negative, and SFR non-zero so its possible this could get through, and gravity sufficiently reliable to check individual eigenvalues */
-            double h_i=ForceSoftening_KernelRadius(i), fac_self=-P[i].Mass*kernel_gravity(0.,1.,1.,1)/(h_i*h_i*h_i); /* add the self-contribution (tree loop currently excludes the self-self force, since not needed normally for gravity */
+            double h_i=ForceSoftening_KernelRadius(i), fac_self=-All.G*P[i].Mass*kernel_gravity(0.,1.,1.,1)/(h_i*h_i*h_i); /* tidal_tensorps already carries G. add the self-contribution (tree loop currently excludes the self-self force, since not needed normally for gravity */
             double tt[9]; for(j=0;j<3;j++) {for(k=0;k<3;k++) {tt[3*j+k] = P[i].tidal_tensorps[j][k]; if(j==k) {tt[3*j+k] += fac_self;}}} /* copy the tidal tensor to a convenient vector, adding the self-contribution since that is -definitely- potentially important for this self-gravity criterion. note the self-contribution is strictly diagonal for a spherically-symmetric softening */
             double eval_tt[3]={0}; eigen_symmetric_values(tt, eval_tt, 3);
             for(k=0; k<3; k++) {if(eval_tt[k] >= 0) {rateOfSF=0;}} /* check each eigenvalue, if any is >= 0, we set the SFR=0 */
@@ -861,6 +862,9 @@ void star_formation_parent_routine(void)
                             P[i_star].StarLuminosity_Solar = 0; // start with zero luminosity
                             if (P[i_star].Mass*UNIT_MASS_IN_SOLAR < 0.012) {P[i_star].ProtoStellarRadius_inSolar =  5.24 * pow(P[i_star].Mass*UNIT_MASS_IN_SOLAR, 1./3);} // constant density
                             else {P[i_star].ProtoStellarRadius_inSolar = 10. * (P[i_star].Mass*UNIT_MASS_IN_SOLAR);} // M propto R above this mass
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+                            P[i_star].MaxFeedbackVel = single_star_feedback_velocity_fortimestep(i_star); // the progenitor cell still holds the start-up placeholder, which would make the new sink's first timestep needlessly short
 #endif
 #ifdef OUTPUT_SINK_FORMATION_PROPS //save the at-formation properties of sink particles
                             double NH = evaluate_NH_from_GradRho(P[i].GradRho,P[i].KernelRadius,CellP[i].Density,P[i].NumNgb,1,i);

@@ -326,6 +326,7 @@ void rt_set_simple_inits(int RestartFlag)
 #endif
                 CellP[i].Rad_Kappa[k] = rt_kappa(i,k, P, CellP); // let everything else get reset first before calling this //
             }
+            if(!flag_to_reset_values_on_startup) {rt_eddington_update_calculation(i, P, CellP);} /* closure from the energies and fluxes read from the snapshot, as each kick leaves it, in place of the isotropic placeholder */
         }
     }
 }

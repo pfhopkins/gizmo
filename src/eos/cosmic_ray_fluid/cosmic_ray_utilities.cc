@@ -194,8 +194,7 @@ double diffusion_coefficient_constant(int target, int k_CRegy, struct gas_cell_d
 {
     double dimensionless_kappa_relative_to_GV_protons = 1;
 #if (N_CR_PARTICLE_BINS > 1)    /* insert physics here */
-    int target_bin_centering_for_CR_quantities = -1; // the correction terms depend on these being evaluated at their bin-centered locations
-    dimensionless_kappa_relative_to_GV_protons = return_CRbin_beta_factor(target_bin_centering_for_CR_quantities,k_CRegy,cell) * pow( All.CR_global_min_rigidity_in_bin[k_CRegy]*All.CR_global_max_rigidity_in_bin[k_CRegy] , 0.5 * 0.6 ); // assume a quasi-empirical scaling here, and for these correction terms its important that the 'bin center' being used for the zero point here is the geometric mean of the bin edges, hence the 0.5 term b/c geometric mean is sqrt[min*max] //
+    dimensionless_kappa_relative_to_GV_protons = All.CR_diffusion_coeff_bin_factor[k_CRegy]; // a quasi-empirical scaling evaluated at the bin center, which depends only on the bin: set once in CR_initialize_multibin_quantities //
 #endif
     return All.CosmicRayDiffusionCoeff * dimensionless_kappa_relative_to_GV_protons;
 }
@@ -431,7 +430,7 @@ void CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(int i, struc
 #endif
 #if (CRFLUID_DIFFUSION_MODEL == 8) /* set diffusivity to a universal power-law scaling (constant per-bin), plus constant-streaming-speed correction term as implied by some CGM observations  */
         DiffusionCoeff = diffusion_coefficient_constant(i,k_CRegy, cell); //  this is the input value of the diffusivity, for constant-kappa models
-        double vst_asymptotic_kms=100., vst00=vst_asymptotic_kms/100., beta=return_CRbin_beta_factor(i,k_CRegy,cell), RGV=return_CRbin_CR_rigidity_in_GV(i,k_CRegy,cell), l00=4./UNIT_LENGTH_IN_KPC;
+        double vst_asymptotic_kms=100., vst00=vst_asymptotic_kms/100., RGV=return_CRbin_CR_rigidity_in_GV(i,k_CRegy,cell), beta=return_CRbin_beta_factor_at_rigidity(i,k_CRegy,RGV), l00=4./UNIT_LENGTH_IN_KPC;
         double lstar = CRPressureGradScaleLength, l0 = l00*(0.1 + beta*sqrt(RGV))/vst00, diff_corrfac = 1. + lstar/l0;
         DiffusionCoeff *= diff_corrfac;
 #endif
@@ -550,6 +549,7 @@ void CR_initialize_multibin_quantities(void)
 {
     if(ThisTask==0) {printf("Initializing global cosmic ray spectral variables:\n"); fflush(stdout);}
     int k; CR_spectrum_define_bins(); // call this to define the actual list of bins, needs to be done before basically anything else!
+    for(k=0;k<N_CR_PARTICLE_BINS;k++) {All.CR_gamma_eos_in_bin[k] = gamma_eos_of_crs_in_bin_at_bin_center(k);} // the adiabatic index of each bin depends only on the bin: set it before anything reads it
     double R0[N_CR_PARTICLE_BINS], Z[N_CR_PARTICLE_BINS];
     for(k=0;k<N_CR_PARTICLE_BINS;k++) {R0[k]=All.CR_global_rigidity_at_bin_center[k]; Z[k]=return_CRbin_CR_charge_in_e(-1,k);}
     double R0_bins[N_CR_PARTICLE_BINS], R0_bin_m[N_CR_PARTICLE_BINS], R0_bin_p[N_CR_PARTICLE_BINS];
@@ -571,6 +571,7 @@ void CR_initialize_multibin_quantities(void)
        }
     }
     for(k=0;k<N_CR_PARTICLE_BINS;k++) {All.CR_global_min_rigidity_in_bin[k] = R0_bin_m[k]; All.CR_global_max_rigidity_in_bin[k] = R0_bin_p[k];} // set the variables we just defined
+    for(k=0;k<N_CR_PARTICLE_BINS;k++) {All.CR_diffusion_coeff_bin_factor[k] = return_CRbin_beta_factor_at_rigidity(-1,k,All.CR_global_rigidity_at_bin_center[k]) * pow( All.CR_global_min_rigidity_in_bin[k]*All.CR_global_max_rigidity_in_bin[k] , 0.5 * 0.6 );} // quasi-empirical scaling of the diffusivity with rigidity, evaluated at the bin center (the geometric mean of the bin edges, hence the 0.5): used by diffusion_coefficient_constant
 
     /* ok, now we need to build the lookup tables */
     double gamma_limit = 120.;

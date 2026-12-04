@@ -52,7 +52,18 @@
 
 
 /* Per-neighbor-pair hydro flux accumulation for particle i: kernel evaluation,
- * face reconstruction, Riemann solve, and flux accumulation into 'out'. */
+ * face reconstruction, Riemann solve, and flux accumulation into 'out'.
+ *
+ * substep_mode selects what a transport sub-step (TRANSPORT_SUBCYCLE) needs; the
+ * hydro pass uses HYDRO_PAIR_HYDRO_PASS and computes everything. A sub-step keeps
+ * only the cosmic-ray and radiation pair fluxes, which need the face geometry and
+ * the pair signal speed kernel.vsig (with MFM+GALSF the Riemann solve sets it).
+ * Where nothing the Riemann problem feeds changes between sub-steps
+ * (HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN), the first sub-step solves it, stores
+ * kernel.vsig in *substep_vsig (if given) and raises the neighbours' wake-ups;
+ * later sub-steps restore kernel.vsig and compute only the face geometry and the
+ * transport fluxes. No sub-step computes the other modules, the hydro fluxes or the
+ * MFV mass flux to the neighbour. */
 KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor(
     struct INPUT_STRUCT_NAME &local,
@@ -62,7 +73,7 @@ void hydro_accumulate_neighbor(
     int j, double dt_hydrostep_i,
     struct particle_data *P, struct gas_cell_data *CellP,
     int *TimeBinActive_arr, int *NeedToWakeup_flag,
-    unsigned char *WakeupDirty_arr, int apply_mass_flux_to_neighbor)
+    unsigned char *WakeupDirty_arr, int substep_mode, double *substep_vsig)
 {
     int k;
     if(P[j].Mass <= 0) return;
@@ -73,6 +84,9 @@ void hydro_accumulate_neighbor(
 
     double dt_hydrostep_j = get_particle_timestep_in_physical(j, P);
     double dt_hydrostep = DMAX(dt_hydrostep_i, dt_hydrostep_j);
+#ifdef TRANSPORT_SUBCYCLE
+    if(substep_mode != HYDRO_PAIR_HYDRO_PASS) {dt_hydrostep *= All.Transport_Subcycle_dt_fraction;} /* transport flux limiters act per sub-step */
+#endif
 
     kernel.dp = local.Pos - P[j].Pos;
     nearest_xyz(kernel.dp);
@@ -307,8 +321,11 @@ void hydro_accumulate_neighbor(
                                          cr_pressure_j_ptr,
                                          Face_Area_Vec, Face_Area_Norm,
                                          face_vel_i, face_vel_j, face_area_dot_vel,
-                                         mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out);
+                                         mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out, substep_mode);
     }
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_vsig) {*substep_vsig = kernel.vsig;}
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER && substep_vsig) {kernel.vsig = *substep_vsig;} /* S_M is not solved on later sub-steps: the
+       cosmic-ray pair term's Face_DivVel_ForAdOps, its only use, is not kept from a sub-step */
 #endif
 
 #ifdef FREEZE_HYDRO
@@ -338,7 +355,9 @@ void hydro_accumulate_neighbor(
     v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(kernel.sound_i,kernel.sound_j);
 #endif
 
-    /* ---- Physics sub-modules ---- */
+    /* ---- Physics sub-modules (hydro pass only) ---- */
+    Vec3<double> bflux_from_nonideal_effects = {};
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
     int in_impedance_scope = elastic_stress_tensor_force_compute_pair(local, P[j], CellP[j], VelPred_j, kernel, face_velocity_jump, rinv,
                                              Face_Area_Vec, Face_Area_Norm,
                                              tensile_correction_factor, dt_hydrostep, Fluxes);
@@ -347,7 +366,6 @@ void hydro_accumulate_neighbor(
 #else
     (void)in_impedance_scope;
 #endif
-    Vec3<double> bflux_from_nonideal_effects = {};
     /* nonideal_mhd_compute_pair handles classical non-ideal MHD only
        (Ohmic / Hall / ambipolar). Battery sources are now applied as
        cell-centered host source terms in hydro_toplevel.cc. */
@@ -379,6 +397,7 @@ void hydro_accumulate_neighbor(
                                   face_density_for_diffusion, v_hll, dt_hydrostep, dt_hydrostep_i, mdot_estimated, out);
     chimes_turb_diff_ions_compute_pair(local, P[j], CellP[j], kernel, rinv, Face_Area_Vec, Face_Area_Norm,
                                        face_density_for_diffusion, v_hll, dt_hydrostep, dt_hydrostep_i, mdot_estimated, out);
+    }
     {
         /* Riemann_out / face_area_dot_vel exist only under !HYDRO_SPH; local
            shims default to zero so the function signature stays the same. */
@@ -416,7 +435,8 @@ void hydro_accumulate_neighbor(
                                            face_vel_i, face_vel_j, tau_c_i_ptr, dt_hydrostep, out);
     }
 
-    /* ---- Flux assignment to particle i ---- */
+    /* ---- Flux assignment to particle i (hydro pass only) ---- */
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     {
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
@@ -511,6 +531,8 @@ void hydro_accumulate_neighbor(
 #endif
 #endif
 #endif
+    }
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {return;} /* signal speed and wake-ups are those of the first sub-step */
 
     /* Signal velocity for timestepping. This is an i-side accumulation and
      * MUST stay here, updated on every pair, ABOVE the j-side writes below.
@@ -540,7 +562,7 @@ void hydro_accumulate_neighbor(
        timestep-conditional logic to avoid double-counting when both i and j
        evaluate the same pair. Only the hydro pass moves mass: the transport
        sub-steps re-evaluate the same pairs for their transport fluxes. */
-    if(apply_mass_flux_to_neighbor) {
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
         if(dmass_holder > 0) {dmass_limiter = P[j].Mass;} else {dmass_limiter = local.Mass;}
         dmass_limiter *= 0.1;

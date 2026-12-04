@@ -41,12 +41,28 @@
 #endif
 
 
-/* define a common 'gradients' structure to hold everything we take derivatives of.
-   Also defined in gradients.cc (for the CPU tree-walk path). The two definitions
-   must remain identical. Guard prevents redefinition if both are visible. */
+/* the transported fields (cosmic rays, radiation) we take derivatives of: the part of
+   Quantities_for_Gradients the transport sub-steps can recompute on their own */
+struct Quantities_for_Transport_Gradients
+{
+#ifdef COSMIC_RAY_FLUID
+    MyDouble CosmicRayPressure[N_CR_PARTICLE_BINS];
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+    MyFloat Rad_E_gamma[N_RT_FREQ_BINS];
+#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
+    SymmetricTensor2<MyFloat> Rad_E_gamma_ET[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    MyFloat Rad_Flux[N_RT_FREQ_BINS][3];
+#endif
+#endif
+};
+
+/* define a common 'gradients' structure to hold everything we take derivatives of */
 #ifndef QUANTITIES_FOR_GRADIENTS_DEFINED
 #define QUANTITIES_FOR_GRADIENTS_DEFINED
-struct Quantities_for_Gradients
+struct Quantities_for_Gradients : Quantities_for_Transport_Gradients
 {
     MyDouble Density;
     MyDouble Pressure;
@@ -63,15 +79,6 @@ struct Quantities_for_Gradients
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
     MyDouble Metallicity[NUM_METAL_SPECIES];
 #endif
-#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
-    MyFloat Rad_E_gamma[N_RT_FREQ_BINS];
-#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
-    SymmetricTensor2<MyFloat> Rad_E_gamma_ET[N_RT_FREQ_BINS];
-#endif
-#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-    MyFloat Rad_Flux[N_RT_FREQ_BINS][3];
-#endif
-#endif
 #ifdef DOGRAD_INTERNAL_ENERGY
     MyDouble InternalEnergy;
 #endif
@@ -81,9 +88,6 @@ struct Quantities_for_Gradients
 #endif
 #if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (2|4|8))
     Vec3<MyDouble> E_battery_T2;     /* Tier-2 battery EMF (sum of radiative + dust). Gradient pass produces grad(E_battery_T2); curl is taken in hydro_toplevel. */
-#endif
-#ifdef COSMIC_RAY_FLUID
-    MyDouble CosmicRayPressure[N_CR_PARTICLE_BINS];
 #endif
 #ifdef DOGRAD_SOUNDSPEED
     MyDouble SoundSpeed;
@@ -200,6 +204,123 @@ struct GasGraddata_out_iter_
 #endif
 
 
+/* The radiation gradients a slope limiter acts on (FLD/OTVET energy, second-order M1); the
+   cosmic-ray pressure gradient and the M1 energy gradient are not limited. */
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_M1_SECONDORDER))
+#define GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+#endif
+
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+/* Output of the transported-fields-only gradient pass the transport sub-steps run: the same
+   sums as the matching members of GasGraddata_out_, and the extrema the limiter reads. */
+struct GasGraddata_out_transport_
+{
+    struct Quantities_for_Transport_Gradients Gradients[3];
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+    struct Quantities_for_Transport_Gradients Maxima;
+    struct Quantities_for_Transport_Gradients Minima;
+    MyFloat MaxDistance;
+#endif
+};
+#endif
+
+/* The transported fields of cell i, as the gradient estimator differences them. */
+KOKKOS_INLINE_FUNCTION
+void gradient_load_transport_quantities(struct Quantities_for_Transport_Gradients &q, int i, struct gas_cell_data *CellP)
+{
+#ifdef COSMIC_RAY_FLUID
+    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {q.CosmicRayPressure[k] = Get_Gas_CosmicRayPressure(i, k, CellP);}
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+        q.Rad_E_gamma[k] = CellP[i].Rad_E_gamma_Pred[k];
+#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
+        q.Rad_E_gamma_ET[k] = CellP[i].ET[k];
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+        for(int k2 = 0; k2 < 3; k2++) {q.Rad_Flux[k][k2] = CellP[i].Rad_Flux_Pred[k][k2];}
+#endif
+    }
+#endif
+    (void)q; (void)i; (void)CellP;
+}
+
+/* Differences of the transported fields between neighbour j and the searching cell (whose
+   values are 'local', volume V_i), with the extrema of those differences in the kernel. */
+struct gradient_transport_differences
+{
+#ifdef COSMIC_RAY_FLUID
+    double dpCR[N_CR_PARTICLE_BINS];
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+    double dn[N_RT_FREQ_BINS];
+#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
+    SymmetricTensor2<double> dnET[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    double dflux_rt[N_RT_FREQ_BINS][3];
+#endif
+#endif
+};
+
+template <bool track_extrema>
+KOKKOS_INLINE_FUNCTION
+void gradient_transport_pair_differences(const struct Quantities_for_Transport_Gradients &local, double V_i, int j,
+                                         struct particle_data *P, struct gas_cell_data *CellP,
+                                         struct Quantities_for_Transport_Gradients &minima, struct Quantities_for_Transport_Gradients &maxima,
+                                         struct gradient_transport_differences &d)
+{
+#ifdef COSMIC_RAY_FLUID
+    for(int k=0;k<N_CR_PARTICLE_BINS;k++) {
+        d.dpCR[k] = Get_Gas_CosmicRayPressure(j, k, CellP) - local.CosmicRayPressure[k];
+        if constexpr (track_extrema) {MINMAX_CHECK(d.dpCR[k], minima.CosmicRayPressure[k], maxima.CosmicRayPressure[k]);}
+    }
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+    double V_i_inv = 1/V_i, V_j_inv = CellP[j].Density/P[j].Mass;
+    for(int k=0;k<N_RT_FREQ_BINS;k++) {
+#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
+        d.dnET[k] = (CellP[j].Rad_E_gamma_Pred[k]*V_j_inv) * CellP[j].ET[k] - (local.Rad_E_gamma[k]*V_i_inv) * local.Rad_E_gamma_ET[k];
+#endif
+        d.dn[k] = CellP[j].Rad_E_gamma_Pred[k]*V_j_inv - local.Rad_E_gamma[k]*V_i_inv;
+        if constexpr (track_extrema) {MINMAX_CHECK(d.dn[k], minima.Rad_E_gamma[k], maxima.Rad_E_gamma[k]);}
+    }
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    for(int k_f=0;k_f<N_RT_FREQ_BINS;k_f++) {
+        for(int k_d=0;k_d<3;k_d++) {
+            d.dflux_rt[k_f][k_d] = CellP[j].Rad_Flux_Pred[k_f][k_d]*V_j_inv - local.Rad_Flux[k_f][k_d]*V_i_inv;
+            if constexpr (track_extrema) {MINMAX_CHECK(d.dflux_rt[k_f][k_d], minima.Rad_Flux[k_f][k_d], maxima.Rad_Flux[k_f][k_d]);}
+        }
+    }
+#endif
+#endif
+    (void)local; (void)V_i; (void)j; (void)P; (void)CellP; (void)minima; (void)maxima; (void)d;
+}
+
+/* Add neighbour j's term to component k of the transported-field gradient sums (wk_xyz_i = -weight * dp[k]). */
+KOKKOS_INLINE_FUNCTION
+void gradient_transport_pair_accumulate(struct Quantities_for_Transport_Gradients &grad_k, double wk_xyz_i,
+                                        const struct gradient_transport_differences &d)
+{
+#ifdef COSMIC_RAY_FLUID
+    for(int k2=0;k2<N_CR_PARTICLE_BINS;k2++) {grad_k.CosmicRayPressure[k2] += wk_xyz_i * d.dpCR[k2];}
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+    for(int k2=0;k2<N_RT_FREQ_BINS;k2++) {
+        grad_k.Rad_E_gamma[k2] += wk_xyz_i * d.dn[k2];
+#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
+        grad_k.Rad_E_gamma_ET[k2] += wk_xyz_i * d.dnET[k2];
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+        for(int k_d=0;k_d<3;k_d++) {grad_k.Rad_Flux[k2][k_d] += wk_xyz_i * d.dflux_rt[k2][k_d];}
+#endif
+    }
+#endif
+    (void)grad_k; (void)wk_xyz_i; (void)d;
+}
+
+
+
 /* check if particle j is valid for gradient computation */
 KOKKOS_INLINE_FUNCTION
 int GasGrad_isactive_gpu(int j, struct particle_data *P, struct gas_cell_data *CellP)
@@ -221,6 +342,66 @@ double gradient_pair_weight(const struct kernel_GasGrad *kernel, int sph_gradien
     double wk_for_grad = kernel->wk_i;
     if(sph_gradients_flag_i && kernel->r > 0) {wk_for_grad = -kernel->dwk_i/kernel->r * mass_j;}
     return wk_for_grad;
+}
+
+/* Pair geometry shared by the gradient passes. First: whether j enters at all, and the
+   separation dp = x_i - x_j (box-wrapped), r2 = |dp|^2 and h_j. */
+KOKKOS_INLINE_FUNCTION
+int gradient_pair_separation(const Vec3<MyDouble> &pos_i, struct kernel_GasGrad *kernel, int j,
+                             struct particle_data *P, struct gas_cell_data *CellP, double *r2, double *h_j)
+{
+    if(GasGrad_isactive_gpu(j, P, CellP) == 0) return 0;
+    kernel->dp = pos_i - P[j].Pos;
+    nearest_xyz(kernel->dp);
+    *r2 = kernel->dp.norm_sq();
+    *h_j = P[j].KernelRadius;
+#if !defined(HYDRO_SPH) && !defined(KERNEL_CRK_FACES)
+    if(*r2 <= 0) return 0;
+#endif
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
+    if(gr_pair_crosses_excised_hole(pos_i, kernel->h_i, kernel->dp, *h_j)) return 0; /* a black hole lies between i and j */
+#endif
+    return 1;
+}
+
+/* Second: whether the pair lies inside either kernel, and the kernel values there. The j-side
+   kernel only builds faces (constrained gradients, CRK), which a pass may not need. */
+template <bool j_side_kernel_wanted>
+KOKKOS_INLINE_FUNCTION
+int gradient_pair_kernels(struct kernel_GasGrad *kernel, double r2, double h_j,
+                          double hinv, double hinv3, double hinv4, int kernel_mode_i)
+{
+    double h2_i = kernel->h_i * kernel->h_i;
+    if((r2 >= h2_i) && (r2 >= h_j * h_j)) return 0;
+
+    kernel->r = sqrt(r2);
+    double u;
+    if(kernel->r < kernel->h_i)
+    {
+        u = kernel->r * hinv;
+        kernel_main(u, hinv3, hinv4, &kernel->wk_i, &kernel->dwk_i, kernel_mode_i);
+    }
+    else
+    {
+        kernel->dwk_i = kernel->wk_i = 0;
+    }
+
+#if defined(MHD_CONSTRAINED_GRADIENT) || defined(KERNEL_CRK_FACES)
+    if(j_side_kernel_wanted && kernel->r < h_j)
+    {
+        /* the j-side kernel only builds the face, which reads the derivative in its fallback and CRK branches */
+        double hinv_j, hinv3_j, hinv4_j;
+        kernel_hinv(h_j, &hinv_j, &hinv3_j, &hinv4_j);
+        u = kernel->r * hinv_j;
+        kernel_main(u, hinv3_j, hinv4_j, &kernel->wk_j, &kernel->dwk_j, 0);
+    }
+    else
+#endif
+    {
+        kernel->dwk_j = kernel->wk_j = 0;
+    }
+    (void)u;
+    return 1;
 }
 
 
@@ -312,21 +493,8 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
                                   int kernel_mode_i,
                                   struct particle_data *P, struct gas_cell_data *CellP)
 {
-    if(GasGrad_isactive_gpu(j, P, CellP) == 0) return;
-
-    kernel->dp = local->Pos - P[j].Pos;
-    nearest_xyz(kernel->dp);
-    double r2 = kernel->dp.norm_sq();
-    double h_j = P[j].KernelRadius;
-
-#if !defined(HYDRO_SPH) && !defined(KERNEL_CRK_FACES)
-    if(r2 <= 0) return;
-#endif
-#if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
-    if(gr_pair_crosses_excised_hole(local->Pos, kernel->h_i, kernel->dp, h_j)) return; /* a black hole lies between i and j */
-#endif
-
-    double h2_i = kernel->h_i * kernel->h_i;
+    double r2, h_j;
+    if(!gradient_pair_separation(local->Pos, kernel, j, P, CellP, &r2, &h_j)) return;
 
 #ifdef TURB_DIFF_DYNAMIC
 #ifdef GALSF_SUBGRID_WINDS
@@ -351,37 +519,10 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
     }
 #endif
 
-    if((r2 >= h2_i) && (r2 >= h_j * h_j)) return;
+    if(!gradient_pair_kernels<true>(kernel, r2, h_j, hinv, hinv3, hinv4, kernel_mode_i)) return;
 #ifdef METALS_EXACT_PAIRWISE_EXCHANGE
     out->TD_NumPairs += 1; Kokkos::atomic_add(&CellP[j].TD_NumPairs, 1); /* both cells of the pair: an upper bound on the metal exchange evaluations touching each */
 #endif
-
-    kernel->r = sqrt(r2);
-    double u;
-    if(kernel->r < kernel->h_i)
-    {
-        u = kernel->r * hinv;
-        kernel_main(u, hinv3, hinv4, &kernel->wk_i, &kernel->dwk_i, kernel_mode_i);
-    }
-    else
-    {
-        kernel->dwk_i = kernel->wk_i = 0;
-    }
-
-#if defined(MHD_CONSTRAINED_GRADIENT) || defined(KERNEL_CRK_FACES)
-    if(kernel->r < h_j)
-    {
-        /* the j-side kernel only builds the face, which reads the derivative in its fallback and CRK branches */
-        double hinv_j, hinv3_j, hinv4_j;
-        kernel_hinv(h_j, &hinv_j, &hinv3_j, &hinv4_j);
-        u = kernel->r * hinv_j;
-        kernel_main(u, hinv3_j, hinv4_j, &kernel->wk_j, &kernel->dwk_j, 0);
-    }
-    else
-#endif
-    {
-        kernel->dwk_j = kernel->wk_j = 0;
-    }
 
     double Particle_Size_j = pow(P[j].Mass / CellP[j].Density, 1./NUMDIMS); /* same cell-volume definition on both sides */
     double Particle_Size_i = pow(local->Mass / local->GQuant.Density, 1./NUMDIMS);
@@ -514,13 +655,8 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
     }
 #endif
 
-#ifdef COSMIC_RAY_FLUID
-    double dpCR[N_CR_PARTICLE_BINS];
-    for(int k=0;k<N_CR_PARTICLE_BINS;k++) {
-        dpCR[k] = Get_Gas_CosmicRayPressure(j, k, CellP) - local->GQuant.CosmicRayPressure[k];
-        MINMAX_CHECK(dpCR[k], out->Minima.CosmicRayPressure[k], out->Maxima.CosmicRayPressure[k]);
-    }
-#endif
+    struct gradient_transport_differences d_transport;
+    gradient_transport_pair_differences<true>(local->GQuant, V_i, j, P, CellP, out->Minima, out->Maxima, d_transport);
 
 #ifdef DOGRAD_SOUNDSPEED
     double dc = CellP[j].effective_soundspeed() - local->GQuant.SoundSpeed;
@@ -549,29 +685,6 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
     }
 #endif
 
-#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
-#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
-    SymmetricTensor2<double> dnET[N_RT_FREQ_BINS];
-#endif
-    double dn[N_RT_FREQ_BINS];
-    double V_i_inv = 1/V_i, V_j_inv = CellP[j].Density/P[j].Mass;
-    for(int k=0;k<N_RT_FREQ_BINS;k++) {
-#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
-        dnET[k] = (CellP[j].Rad_E_gamma_Pred[k]*V_j_inv) * CellP[j].ET[k] - (local->GQuant.Rad_E_gamma[k]*V_i_inv) * local->GQuant.Rad_E_gamma_ET[k];
-#endif
-        dn[k] = CellP[j].Rad_E_gamma_Pred[k]*V_j_inv - local->GQuant.Rad_E_gamma[k]*V_i_inv;
-        MINMAX_CHECK(dn[k], out->Minima.Rad_E_gamma[k], out->Maxima.Rad_E_gamma[k]);
-    }
-#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-    double dflux_rt[N_RT_FREQ_BINS][3];
-    {int k_f; for(k_f=0;k_f<N_RT_FREQ_BINS;k_f++) {
-        int k_d; for(k_d=0;k_d<3;k_d++) {
-            dflux_rt[k_f][k_d] = CellP[j].Rad_Flux_Pred[k_f][k_d]*V_j_inv - local->GQuant.Rad_Flux[k_f][k_d]*V_i_inv;
-            MINMAX_CHECK(dflux_rt[k_f][k_d], out->Minima.Rad_Flux[k_f][k_d], out->Maxima.Rad_Flux[k_f][k_d]);
-        }
-    }}
-#endif
-#endif
 
 
     /* ---- Additional operators fitted into the gradients loop ---- */
@@ -636,9 +749,7 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
             out->Gradients[k].ElectronNumberDensity += wk_xyz_i * d_ne;
             out->Gradients[k].ElectronTemperature   += wk_xyz_i * d_Te;
 #endif
-#ifdef COSMIC_RAY_FLUID
-            for(int k2=0;k2<N_CR_PARTICLE_BINS;k2++) {out->Gradients[k].CosmicRayPressure[k2] += wk_xyz_i * dpCR[k2];}
-#endif
+            gradient_transport_pair_accumulate(out->Gradients[k], wk_xyz_i, d_transport);
 #ifdef DOGRAD_SOUNDSPEED
             out->Gradients[k].SoundSpeed += wk_xyz_i * dc;
 #endif
@@ -654,17 +765,6 @@ void gradient_accumulate_neighbor(struct GasGraddata_in_ *local, struct GasGradd
 #endif
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
             for(int k2=0;k2<NUM_METAL_SPECIES;k2++) {out->Gradients[k].Metallicity[k2] += wk_xyz_i * dmetal[k2];}
-#endif
-#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
-            for(int k2=0;k2<N_RT_FREQ_BINS;k2++) {
-                out->Gradients[k].Rad_E_gamma[k2] += wk_xyz_i * dn[k2];
-#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
-                out->Gradients[k].Rad_E_gamma_ET[k2] += wk_xyz_i * dnET[k2];
-#endif
-#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-                int k_d; for(k_d=0;k_d<3;k_d++) {out->Gradients[k].Rad_Flux[k2][k_d] += wk_xyz_i * dflux_rt[k2][k_d];}
-#endif
-            }
 #endif
         }
     }
@@ -689,53 +789,11 @@ void gradient_accumulate_neighbor_iter(struct GasGraddata_in_ *local, struct Gas
                                        int kernel_mode_i,
                                        struct particle_data *P, struct gas_cell_data *CellP)
 {
-    if(GasGrad_isactive_gpu(j, P, CellP) == 0) return;
-
-    kernel->dp = local->Pos - P[j].Pos;
-    nearest_xyz(kernel->dp);
-    double r2 = kernel->dp.norm_sq();
-    double h_j = P[j].KernelRadius;
-
-#if !defined(HYDRO_SPH) && !defined(KERNEL_CRK_FACES)
-    if(r2 <= 0) return;
-#endif
-#if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
-    if(gr_pair_crosses_excised_hole(local->Pos, kernel->h_i, kernel->dp, h_j)) return; /* a black hole lies between i and j */
-#endif
-
-    double h2_i = kernel->h_i * kernel->h_i;
-
+    double r2, h_j;
+    if(!gradient_pair_separation(local->Pos, kernel, j, P, CellP, &r2, &h_j)) return;
     /* (main-pass TURB_DIFF_DYNAMIC Velocity_hat accumulation intentionally
      * omitted — Velocity_hat is not an iter>0 output.) */
-
-    if((r2 >= h2_i) && (r2 >= h_j * h_j)) return;
-
-    kernel->r = sqrt(r2);
-    double u;
-    if(kernel->r < kernel->h_i)
-    {
-        u = kernel->r * hinv;
-        kernel_main(u, hinv3, hinv4, &kernel->wk_i, &kernel->dwk_i, kernel_mode_i);
-    }
-    else
-    {
-        kernel->dwk_i = kernel->wk_i = 0;
-    }
-
-#if defined(MHD_CONSTRAINED_GRADIENT) || defined(KERNEL_CRK_FACES)
-    if(kernel->r < h_j)
-    {
-        /* the j-side kernel only builds the face, which reads the derivative in its fallback and CRK branches */
-        double hinv_j, hinv3_j, hinv4_j;
-        kernel_hinv(h_j, &hinv_j, &hinv3_j, &hinv4_j);
-        u = kernel->r * hinv_j;
-        kernel_main(u, hinv3_j, hinv4_j, &kernel->wk_j, &kernel->dwk_j, 0);
-    }
-    else
-#endif
-    {
-        kernel->dwk_j = kernel->wk_j = 0;
-    }
+    if(!gradient_pair_kernels<true>(kernel, r2, h_j, hinv, hinv3, hinv4, kernel_mode_i)) return;
 
     double Particle_Size_j = pow(P[j].Mass / CellP[j].Density, 1./NUMDIMS); /* same cell-volume definition on both sides */
     double Particle_Size_i = pow(local->Mass / local->GQuant.Density, 1./NUMDIMS);
@@ -781,6 +839,37 @@ void gradient_accumulate_neighbor_iter(struct GasGraddata_in_ *local, struct Gas
     }
 }
 #endif /* MHD_CONSTRAINED_GRADIENT */
+
+
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+/* Per-neighbor-pair accumulation for the transported-fields-only gradient pass of the transport
+   sub-steps: the same pair geometry, weights and transported-field differences as
+   gradient_accumulate_neighbor, so its sums equal that function's on the same state. 'local' holds
+   the searching cell's transported fields, pos_i its position. */
+KOKKOS_INLINE_FUNCTION
+void gradient_accumulate_neighbor_transport(const struct Quantities_for_Transport_Gradients &local, const Vec3<MyDouble> &pos_i,
+                                            struct GasGraddata_out_transport_ *out, struct kernel_GasGrad *kernel, int j,
+                                            int sph_gradients_flag_i, double V_i, double hinv, double hinv3, double hinv4,
+                                            int kernel_mode_i, struct particle_data *P, struct gas_cell_data *CellP)
+{
+    double r2, h_j;
+    if(!gradient_pair_separation(pos_i, kernel, j, P, CellP, &r2, &h_j)) return;
+    if(!gradient_pair_kernels<false>(kernel, r2, h_j, hinv, hinv3, hinv4, kernel_mode_i)) return;
+    struct gradient_transport_differences d;
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+    /* the limiter reads the extrema over both kernels, as in the main pass */
+    if(kernel->r > out->MaxDistance) {out->MaxDistance = kernel->r;}
+    gradient_transport_pair_differences<true>(local, V_i, j, P, CellP, out->Minima, out->Maxima, d);
+    if(kernel->r >= kernel->h_i) return;
+#else
+    if(kernel->r >= kernel->h_i) return;   /* only i's own kernel contributes to i's gradient */
+    struct Quantities_for_Transport_Gradients no_extrema;
+    gradient_transport_pair_differences<false>(local, V_i, j, P, CellP, no_extrema, no_extrema, d);
+#endif
+    double wk_for_grad = gradient_pair_weight(kernel, sph_gradients_flag_i, P[j].Mass);
+    for(int k=0;k<3;k++) {gradient_transport_pair_accumulate(out->Gradients[k], -wk_for_grad * kernel->dp[k], d);}
+}
+#endif
 
 
 #endif /* GRADIENT_FUNCTIONS_H */

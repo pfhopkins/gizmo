@@ -22,7 +22,7 @@
 
 
 void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_file);
-int read_header_attributes_in_hdf5(char *fname);   /* 0 on success; nonzero if the file or its Header group cannot be opened */
+int read_header_attributes_in_hdf5(char *fname, int check_units = 0);   /* 0 on success; 1/2 if the file or its Header group cannot be opened; 3 on unit mismatch when check_units != 0 and RestartFlag == 2 */
 
 void output_compile_time_options(void);
 const char *compile_time_config_literal(void);              /* the Config.sh lines, one per line */
@@ -214,9 +214,12 @@ GIZMO_GPU_FUNCTION static inline double MINMOD(double a, double b) {return (a>0)
 GIZMO_GPU_FUNCTION static inline double MINMOD_G(double a, double b) {return a;}
 /* the smaller of two domain-work timebin keys (P[].MinGravWorkBin and its siblings), where -1 means none recorded */
 GIZMO_GPU_FUNCTION static inline signed char min_work_bin(signed char a, signed char b) {return (a < 0) ? b : ((b < 0) ? a : ((a < b) ? a : b));}
-/* the positive P[].wakeup flag a particle active in timebin `bin` leaves on a neighbour it must wake (0 means none), and its inverse */
-GIZMO_GPU_FUNCTION static inline int wakeup_flag_from_timebin(int bin) {return bin + 1;}
-GIZMO_GPU_FUNCTION static inline int wakeup_timebin_from_flag(int flag) {return flag - 1;}
+/* the positive P[].wakeup flag a particle active in timebin `bin` leaves on a neighbour it must wake (0 means none, -1 a wake-up
+   without a requested bin), and its inverse. The flag grows as the bin shrinks, so that every place requests meet -- device atomics,
+   ghost write-back, feedback accumulators -- keeps the request of the neighbour with the SHORTEST step by taking the maximum: the
+   woken particle's step is limited relative to its fastest neighbour. Flags run from 1 (bin TIMEBINS-1) to TIMEBINS (bin 0). */
+GIZMO_GPU_FUNCTION static inline int wakeup_flag_from_timebin(int bin) {return TIMEBINS - bin;}
+GIZMO_GPU_FUNCTION static inline int wakeup_timebin_from_flag(int flag) {return TIMEBINS - flag;}
 #ifdef MHD_MODIFIED_GRADIENT
 /* The MG face shift factor kappa: the correction moves both states of a face by (c_j - c_i) kappa A, and that face's coefficient in
    the solve is kappa |A|^2, so the solve minimises sum_faces (flux change)^2 / (kappa |A|^2). By default kappa = r^2/8 (Tu et al.).
@@ -1066,8 +1069,7 @@ void gizmo_reset_unmet_split_demand(void);
  * a ghost_refresh_status; on any GHOST_REFRESH_FAIL_* the caller must fall back
  * to a full ghost_exchange_cleanup() + reimport (fail-closed, never a silent
  * partial refresh). The outcome is collective: every rank refreshes or none
- * does, so the fallback is entered by all ranks together. Production callers
- * use ghost_refresh_values() only. */
+ * does, so the fallback is entered by all ranks together. */
 enum ghost_refresh_status {
     GHOST_REFRESH_OK              = 0,  /* in-place value refresh done */
     GHOST_REFRESH_SKIP_SERIAL,          /* NTask<=1: no remote ghosts, nothing to do */
@@ -1077,6 +1079,16 @@ enum ghost_refresh_status {
     GHOST_REFRESH_FAIL_ON_PEER          /* this rank could refresh, another could not */
 };
 int ghost_refresh_values(void);
+/* The same refresh carrying only a compact record per ghost: a subset of the gas-cell
+   fields, for a caller that knows only those changed (the transport sub-steps). The
+   record's pack copies a local cell's fields out (a zeroed record for a non-gas slot);
+   unpack copies them into a ghost slot. */
+struct ghost_compact_record {
+    size_t bytes;                                   /* per ghost */
+    void (*pack)(int index, char *dst);
+    void (*unpack)(int index, const char *src);
+};
+int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.
  * Restore is local and returns 0 when the layout it needs is not there; callers decide
@@ -1370,7 +1382,7 @@ double single_star_jet_mdot(int n);
 double single_star_feedback_velocity_fortimestep(int n);
 #endif
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt);
+void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt, int allow_stage_change = 1);
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
 double ps_polytropic_index(int stage, double mdot, double mass);
 double ps_rhoc(double m, double n_ad, double r);
@@ -1738,6 +1750,9 @@ size_t my_fwrite(void *ptr, size_t size, size_t nmemb, FILE * stream);
 size_t my_fread(void *ptr, size_t size, size_t nmemb, FILE * stream);
 void mpi_printf(const char *fmt, ...);
 void open_outputfiles(void);
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+void open_sn_details_log(void);
+#endif
 int peano_hilbert_order(void);   /* 1 if it ordered the particles */
 void predict(double time);
 void read_ic(char *fname);

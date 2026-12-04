@@ -100,7 +100,7 @@ struct ThermalFBLocalIn {
     MyFloat Esne;         /* ejecta kinetic energy = 0.5*Msne*v_ej^2 */
     MyFloat kernel_zero;  /* kernel_main(0.0, 1.0, 1.0, ...) at u=0 */
     short int TimeBin;    /* source.TimeBin -- encoded as wakeup_val
-                           * (TimeBin+1) on the receiver via atomic_max in the
+                           * wakeup_flag_from_timebin(TimeBin) on the receiver via atomic_max in the
                            * pair kernel, so direct thermal-energy receivers
                            * are marked for positive wakeup at deposition. */
 #ifdef METALS
@@ -224,7 +224,7 @@ static void thermal_fb_pair_kernel(
     Kokkos::atomic_add(&Cj.InternalEnergyPred, (MyDouble)dIE);
 
     /* Mark this directly-perturbed gas receiver for positive wakeup using
-     * the standard hydro-convention encoding (source.TimeBin + 1). atomic_max
+     * the standard encoding wakeup_flag_from_timebin(source.TimeBin). atomic_max
      * preserves any earlier-written more-aggressive wakeup. Coupled with the
      * process_wake_ups floor at lowest_occupied_active_bin, the receiver
      * wakes at the right pace immediately, killing the multi-

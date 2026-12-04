@@ -16,6 +16,10 @@
 void transport_subcycle_exchange_fluxes(int transport_sub);  /* recompute the RT + CR transport rates for sub-step transport_sub */
 void transport_subcycle_kick(void);
 void transport_subcycle_prepare_topology(void); /* build active list + ghost pool + shared CSR just before the subcycle loop (run.cc) */
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+void hydro_transport_gradients_refresh(void);   /* the transported-field gradients of the sub-steps' active gas, from the current values (hydro/gradients_loop.cc) */
+void hydro_transport_gradients_release(void);   /* free its row scratch after the last sub-step */
+#endif
 
 #endif // TRANSPORT_SUBCYCLE
 #endif // TRANSPORT_SUBCYCLE_H

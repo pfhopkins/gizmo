@@ -209,8 +209,8 @@ IterResult AgsDensitySpec::after_iter(const AfterIterContext<AgsDensitySpec>& ct
  * GHOST WRITEBACK MANIFEST (first iterative ghost-writeback user).
  *
  * Single op: PARTICLE_MAX(wakeup). Operates on positive-int wakeup values
- * (TimeBin+1 hydro convention) after the writer fix —
- * cross-rank propagation now correctly delivers the largest TimeBin+1 to
+ * (wakeup_flag_from_timebin encoding) after the writer fix —
+ * cross-rank propagation now correctly delivers the shortest-step request to
  * the home rank's P[j].wakeup.
  *
  * The bundle only applies P[j].wakeup on the home rank (PARTICLE_MAX merge);

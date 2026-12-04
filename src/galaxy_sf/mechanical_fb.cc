@@ -239,11 +239,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                 dTE += LocalGasMechFBInfoTemp[j].KE_injected - (pf_2/(2.*mf) - p0_2/(2.*m0));
             }
 #endif
-#if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
-            if(dTE > 0 || dm > 0) /* the dilution of a cell given mass and no heat */
-#else
-            if(dTE > 0)
-#endif
+            if(dTE > 0 || dm > 0) /* the added mass shares the cell's specific energy even when no thermal energy is coupled */
             {
                 double TE_0=m0*CellP[j].InternalEnergy; dTE=DMAX(-TE_0,dTE); /* ensure against non-negative values */
                 double dU = (-dm/mf)*CellP[j].InternalEnergy + (1./mf)*dTE; /* using new mass get updated internal energy */
@@ -251,10 +247,12 @@ void verify_and_assign_local_mechfb_integrals(void)
                 dU = (1./mf)*dTE; /* the dilution is done above */
 #endif
                 double dt = get_particle_timestep_in_physical(j, P), implied_heating_cgs=(dU*UNIT_SPECEGY_IN_CGS*PROTONMASS_CGS)/(dt*UNIT_TIME_IN_CGS), typical_cooling_cgs=1.e-23*(CellP[j].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS);
-                int weak_heating = (implied_heating_cgs < 0.3*typical_cooling_cgs) && (dt > MIN_REAL_NUMBER) && ((dU < 4.*CellP[j].InternalEnergy) || ((dU < 1000.*CellP[j].InternalEnergy) && ((dU+CellP[j].InternalEnergy)*U_TO_TEMP_UNITS*2./3.*1.28 < 5.e5)));
-                CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred += dU; /* always injected now: a heating rate here would be reset by the hydro pass before any kick applied it */
+                int weak_heating = (dU <= 0) || ((implied_heating_cgs < 0.3*typical_cooling_cgs) && (dt > MIN_REAL_NUMBER) && ((dU < 4.*CellP[j].InternalEnergy) || ((dU < 1000.*CellP[j].InternalEnergy) && ((dU+CellP[j].InternalEnergy)*U_TO_TEMP_UNITS*2./3.*1.28 < 5.e5))));
 #if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
+                CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred += dU; /* both were diluted above, dU is the heat alone */
                 weak_heating = 1; /* every receiver is woken below, whatever the heat */
+#else
+                CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred = (m0/mf)*CellP[j].InternalEnergyPred + (1./mf)*dTE; /* always injected now: a heating rate here would be reset by the hydro pass before any kick applied it. The predicted energy is diluted the same way (equal to adding dU when it equals the energy), so it cannot go negative */
 #endif
                 if(!weak_heating) {
                     /* Strong heating: mark this receiver for positive wakeup
@@ -266,7 +264,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                      * Coupled to the process_wake_ups floor at lowest_occupied_
                      * active_bin, this gets the receiver active at the right pace
                      * immediately, killing the cascade at its root. Standard
-                     * hydro-convention encoding via max_source_wakeup accumulator
+                     * wakeup encoding via max_source_wakeup accumulator
                      * -- no special encoding, no EOS/MaxSignalVel refresh (which
                      * would be silent suppression of legitimate wakeup; only a receiver active now,
                      * whose next step is chosen right after the deposit, has its signal speed raised).

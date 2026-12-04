@@ -48,6 +48,19 @@ static double sink_vesc_gpu(const struct particle_data& kp_j,
 }
 
 
+/* Free-fall time of a gas element onto a sink, for gravitational capture. The environment pass keeps the shortest one over all
+ * sinks and the feed pass captures only for the sink that set it, so both evaluate it here. The element's size is the larger of
+ * its kernel radius and its gravitational softening: the scale of the softened force between the two. */
+KOKKOS_INLINE_FUNCTION
+static double sink_capture_freefall_time(const struct particle_data& kp_j, double r_code, double ags_h_i, double mass_i, double sink_radius_grav)
+{
+    double soft_j = kp_j.ForceSoftening;
+    if(soft_j <= 0) {soft_j = sink_radius_grav;}
+    double eps = DMAX(r_code, DMAX(DMAX((double)kp_j.KernelRadius, soft_j), ags_h_i) * KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER);
+    return eps * eps * eps / (mass_i + (double)kp_j.Mass);
+}
+
+
 KOKKOS_INLINE_FUNCTION
 static int sink_check_boundedness_gpu(const struct particle_data& kp_j,
                                       const struct gas_cell_data& kc_j,

@@ -713,7 +713,7 @@ double single_star_jet_mdot(int n)
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* begins large block of 'fancy' protostar-through-MS stellar evolution models */
 
 /* 'top-level' function to update the size (and other properties like effective temperature) of accreting protostars along relevant stellar evolution tracks */
-void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt)
+void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt, int allow_stage_change) /* allow_stage_change = 0: update the track but keep the stage and its clock */
 {
     if(P[n].Type != 5) {return;} // only type-5 particles are eligible here
     
@@ -739,7 +739,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
     if (m_solar < 0.012) {r_new =  5.24 * pow(m_solar, 1./3);} // constant density for Jupiter-type objects
     P[n].ProtoStellarRadius_inSolar = (P[n].ProtoStellarRadius_inSolar * contraction_factor + r_new * mu) / (1. + mu); // new size (contraction + accretion both accounted for)
     if(m_solar <= 1) {R_main_sequence_ignition = pow(m_solar,0.8);} else {R_main_sequence_ignition = pow(m_solar,0.57);}
-    if(P[n].ProtoStellarRadius_inSolar <= R_main_sequence_ignition)
+    if(P[n].ProtoStellarRadius_inSolar <= R_main_sequence_ignition && allow_stage_change)
     {
         P[n].ProtoStellarRadius_inSolar = R_main_sequence_ignition; P[n].ProtoStellarStage = 5; // using same notation for MS as SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 1
     }
@@ -838,25 +838,28 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
             P[n].ProtoStellarRadius_inSolar = r * UNIT_LENGTH_IN_SOLAR;
             P[n].Mass_D = mass_D;
             // Debug message
-            // Check whether the star can progress to the next state
-            // move from "no burn" to "burning at fixed Tc" phase when central temperature gets high enough for D ignition
-            if ( (stage==1) && (Tc >= 1.5e6) && ((All.Time-P[n].StellarAge) > DMAX(3.*dt, 1e-4/(UNIT_TIME_IN_MYR)) ) ){ // further check that the sink has been promoted at least a couple of timesteps and 100 yr ago, so that we don't start D burning immediately after forming the sink (relevant in low res cases)
-                stage_increase = 1; // particle qualifies to the "fixed Tc burn" phase
-            }
-            // move from "burning at fixed Tc" to "variable Tc burn" phase when D runs out
-            if ( (stage==2) && (P[n].Mass_D <= 0) ){
-                P[n].Mass_D = 0;
-                stage_increase = 1; // particle qualifies to the "variable Tc burn" phase
-            }
-            // move from "variable Tc burn" to "shell burn" phase when radiation becomes strong enough to form a radiative zone
-            if ( (stage==3) && (t_KH/t_acc < 3.) ){
-                stage_increase = 1; // particle qualifies to the "shell burn" phase
-                P[n].ProtoStellarRadius_inSolar *= 3; //star swells due to the formation of radiative barrier
-            }
-            // move from "shell burn" to "main sequence" phase when the radius reaches the main sequence radius
-            if ( (stage<5) && (P[n].ProtoStellarRadius_inSolar <= ps_radius_MS_in_solar(mass)) ){
-                stage_increase = 1; // particle qualifies to become a ZAMS star
-                P[n].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(mass);
+            // Check whether the star can progress to the next state (including transition side effects such as swelling/clamping)
+            if(allow_stage_change)
+            {
+                // move from "no burn" to "burning at fixed Tc" phase when central temperature gets high enough for D ignition
+                if ( (stage==1) && (Tc >= 1.5e6) && ((All.Time-P[n].StellarAge) > DMAX(3.*dt, 1e-4/(UNIT_TIME_IN_MYR)) ) ){ // further check that the sink has been promoted at least a couple of timesteps and 100 yr ago, so that we don't start D burning immediately after forming the sink (relevant in low res cases)
+                    stage_increase = 1; // particle qualifies to the "fixed Tc burn" phase
+                }
+                // move from "burning at fixed Tc" to "variable Tc burn" phase when D runs out
+                if ( (stage==2) && (P[n].Mass_D <= 0) ){
+                    P[n].Mass_D = 0;
+                    stage_increase = 1; // particle qualifies to the "variable Tc burn" phase
+                }
+                // move from "variable Tc burn" to "shell burn" phase when radiation becomes strong enough to form a radiative zone
+                if ( (stage==3) && (t_KH/t_acc < 3.) ){
+                    stage_increase = 1; // particle qualifies to the "shell burn" phase
+                    P[n].ProtoStellarRadius_inSolar *= 3; //star swells due to the formation of radiative barrier
+                }
+                // move from "shell burn" to "main sequence" phase when the radius reaches the main sequence radius
+                if ( (stage<5) && (P[n].ProtoStellarRadius_inSolar <= ps_radius_MS_in_solar(mass)) ){
+                    stage_increase = 1; // particle qualifies to become a ZAMS star
+                    P[n].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(mass);
+                }
             }
         }
         else{ // the protostar is in the "pre-collapse" state, no internal evolution, just check if it can be promoted to the next stage
@@ -865,7 +868,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
                 stage_increase = 1; // particle qualifies to the "no burning stage"
             }
         }
-        if(stage_increase) {
+        if(stage_increase && allow_stage_change) {
             P[n].ProtoStellarStage += stage_increase;
             P[n].StellarAge = All.Time; // store the time of the last promotion
             if(P[n].ProtoStellarStage == 5) {P[n].ZAMS_Mass = P[n].Sink_Mass;} // store the mass at which we reached the main sequence
@@ -877,12 +880,12 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
 #ifdef SINGLE_STAR_FB_SNE
             // Check age and see if we need to blow up this star
             double age_Gyr = evaluate_stellar_age_Gyr(n);
-            if ( age_Gyr > stellar_lifetime_in_Gyr(n) ) {
+            if ( (P[n].Mass > 0) && (age_Gyr > stellar_lifetime_in_Gyr(n)) && allow_stage_change ) { // a sink already merged away (mass 0) is only awaiting removal: it must not be given a remnant stage and mass here
                 P[n].ProtoStellarStage = 6; // time to explode
                 P[n].Mass_final = P[n].Sink_Mass; // record the final mass the star had
                 double n_stars_within_star_particle = 1; // allow for compact binary representations that might evolve differently
 #if defined(SINK_COUNTPROGS) && defined(SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES)
-                n_stars_within_star_particle = (double)P[i].Sink_CountProgs; // this was our tracker of binary consolidation events
+                n_stars_within_star_particle = (double)P[n].Sink_CountProgs; // this was our tracker of binary consolidation events
 #endif
                 if(P[n].Sink_Mass/n_stars_within_star_particle <= 1.4/UNIT_MASS_IN_SOLAR) {P[n].ProtoStellarStage = 7;} // should collapse to WD, no explosion
 #ifdef SINGLE_STAR_RELICS
@@ -890,8 +893,9 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
                 if(P[n].Sink_Mass >= 20./UNIT_MASS_IN_SOLAR) {P[n].ProtoStellarStage = 7;} // direct-collapse to relic (BH), skipping SNe entirely
 #endif
 #if defined(SINK_ALPHADISK_ACCRETION)
-                P[n].Sink_Mass_Reservoir = 0; // probably does not matter, but let's make sure these don't cause issues
-                P[n].Mass = P[n].Sink_Mass;
+                if(P[n].ProtoStellarStage == 6) { /* P.Mass holds the star, its disk and its banked outflow mass. An exploding star takes its disk out with the ejecta: move the disk into Sink_Mass, which the explosion drains, and leave P.Mass as it is, so the banked outflow is still spawned from it. Mass_final and the remnant checks above use the star alone. A star that collapses without exploding (stage 7) keeps its disk and goes on accreting it */
+                    P[n].Sink_Mass += P[n].Sink_Mass_Reservoir; P[n].Sink_Mass_Reservoir = 0;
+                }
 #endif
                 // Save properties of SN progenitor.
                 char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE]; FILE *FdSinkSNDetails;
@@ -917,7 +921,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
     if(P[n].ProtoStellarStage == 7) {
         P[n].StarLuminosity_Solar = 0; // default to no luminosity for safety
 #ifdef SINGLE_STAR_RELICS
-        if(P[n].Mass_final > 1.4) { // only interested here in the systems with -compact- remnants, for this calculation
+        if(P[n].Mass_final * UNIT_MASS_IN_SOLAR > 1.4) { // only interested here in the systems with -compact- remnants, for this calculation
             P[n].ProtoStellarRadius_inSolar = 6. * (2.12e-6 * P[n].Sink_Mass*UNIT_MASS_IN_SOLAR); // relics 'radius' = 6 * (G*Mbh/c^2), for ISCO
             double eps_r = evaluate_sink_radiative_efficiency(mdot,mass,n); // get compact remnant radiative efficiency
             P[n].StarLuminosity_Solar = eps_r * (1.44e13 * mdot_m_solar_per_year); // radiative efficiency times Mdot*c^2, in units of Lsolar
@@ -996,9 +1000,9 @@ double single_star_wind_mdot(int n, int set_mode) { //if set_mode is zero then t
         // let's calculate N_wind = Mdot_wind * t_wind / dm_wind, where t_wind is solved from: Mdot_wind * t_wind = material swept up = 4/3 pi rho (v_wind*t_wind)^3
         double v_wind = single_star_wind_velocity(n);
         double t_wind =sqrt( wind_mass_loss_rate * (3.0/(4.0*M_PI*P[n].DensityAroundParticle)) / (v_wind*v_wind*v_wind));
-        double N_wind = wind_mass_loss_rate * t_wind / target_mass_for_wind_spawning(n);
-
         int old_wind_mode = P[n].wind_mode;
+        P[n].wind_mode = 1; double dm_wind_cell = target_mass_for_wind_spawning(n); P[n].wind_mode = old_wind_mode; // the mass winds are spawned with, as if winds held the discrete channel, whichever channel holds it now
+        double N_wind = wind_mass_loss_rate * t_wind / dm_wind_cell;
 #ifdef SINGLE_STAR_FB_WINDS_TEST_MODE
         P[n].wind_mode = SINGLE_STAR_FB_WINDS_TEST_MODE; /* pin the mode, so a run can exercise one injection path on its own */
 #else
@@ -1021,7 +1025,7 @@ double single_star_wind_mdot(int n, int set_mode) { //if set_mode is zero then t
            All.Time is a scale factor under comoving integration, so the elapsed time comes from the same
            helper the stellar ages use rather than from differencing it. */
         double dt_since_mode_change = evaluate_time_since_t_initial_in_Gyr(P[n].wind_mode_time) / UNIT_TIME_IN_GYR; // physical elapsed time, code units
-        double N_spawn_since_change = (wind_mass_loss_rate > 0) ? dt_since_mode_change * wind_mass_loss_rate / target_mass_for_wind_spawning(n) : 0;
+        double N_spawn_since_change = (wind_mass_loss_rate > 0) ? dt_since_mode_change * wind_mass_loss_rate / dm_wind_cell : 0;
         if((desired_wind_mode != old_wind_mode) && (old_wind_mode != 0) && (N_spawn_since_change < 8)) {desired_wind_mode = old_wind_mode;} // not enough has elapsed: keep the current mode
         P[n].wind_mode = desired_wind_mode;
 #endif
@@ -1056,6 +1060,7 @@ double single_star_escape_speed(int n){
     return (617.7 / UNIT_VEL_IN_KMS) * sqrt(P[n].Mass*UNIT_MASS_IN_SOLAR / P[n].ProtoStellarRadius_inSolar);
 }
 #endif // SINGLE_STAR_FB_WINDS
+#endif // SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION: closed here and reopened below, because the timestep feedback speed is needed without it too
 
 
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
@@ -1066,7 +1071,7 @@ double single_star_feedback_velocity_fortimestep(int n) {
 #endif    
     if(P[n].Type != 5) {return 0;}
     double v_fb, force, h, rho, v_shell; v_fb=0; force=0; h=P[n].Get_Particle_Size(); rho=P[n].DensityAroundParticle; v_shell=0;
-#ifdef SINGLE_STAR_FB_WINDS
+#if defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     double v_wind = single_star_wind_velocity(n);
     double mdot = single_star_wind_mdot(n, 0);
     force += mdot * v_wind;
@@ -1085,7 +1090,10 @@ double single_star_feedback_velocity_fortimestep(int n) {
     } else {v_shell = 0;}
     v_fb = DMAX(v_fb, v_shell);
 #endif
-#ifdef SINGLE_STAR_FB_SNE
+#ifdef SINGLE_STAR_FB_JETS
+    if(single_star_jet_mdot(n) > 0) {v_fb = DMAX(v_fb, single_star_jet_velocity(n));} /* jet cells are launched at this speed while the star accretes */
+#endif
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     if(P[n].ProtoStellarStage == 6) {v_fb = DMAX(v_fb, single_star_SN_velocity(n));}
 #endif    
 #ifdef RADTRANSFER
@@ -1096,12 +1104,16 @@ double single_star_feedback_velocity_fortimestep(int n) {
 }
 
 #endif
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
 
 
 double stellar_lifetime_in_Gyr(int n) { //Estimate lifetime of star, using simple MS approximation t/Gyr ~ 9.6 M/L in solar
     double m_solar = P[n].Mass * UNIT_MASS_IN_SOLAR, lum = P[n].StarLuminosity_Solar; // mass in units of Msun
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
     lum = ps_lum_MS(P[n].ZAMS_Mass) * UNIT_LUM_IN_SOLAR; // just calculate the ZAMS luminosity
+#endif
+#ifdef SINGLE_STAR_FB_SNE
+    if(P[n].ProtoStellarStage == 6) {m_solar = P[n].Mass_final * UNIT_MASS_IN_SOLAR;} // exploding: P.Mass is being drained into the ejecta, so use the mass the star had when it exploded
 #endif
     return 9.6*(m_solar/lum) + 0.0034; // gives ~10Gyr for solar-type stars, ~40Myr for 8msun ZAMS, and asymptotes to 3.7 Myr at high mass [assuming those stars are near-Eddington-limited, where the 9.6*(M/L) term becomes -> 0.3 Myr
 }

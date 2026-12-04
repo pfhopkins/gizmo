@@ -499,6 +499,8 @@ struct global_data_all_processes
     int CR_secondary_target_bin[N_CR_PARTICLE_BINS][N_CR_PARTICLE_SPECIES];
     double CR_frag_secondary_coeff[N_CR_PARTICLE_BINS][N_CR_PARTICLE_SPECIES];
     double CR_frag_coeff[N_CR_PARTICLE_BINS];
+    double CR_diffusion_coeff_bin_factor[N_CR_PARTICLE_BINS]; /* each bin's diffusivity relative to GV protons, for the constant-coefficient models (diffusion_coefficient_constant) */
+    double CR_gamma_eos_in_bin[N_CR_PARTICLE_BINS]; /* each bin's CR adiabatic index (gamma_eos_of_crs_in_bin) */
     double CR_rad_decay_coeff[N_CR_PARTICLE_BINS];
     int CR_species_ID_active_list[N_CR_PARTICLE_SPECIES];
 #endif

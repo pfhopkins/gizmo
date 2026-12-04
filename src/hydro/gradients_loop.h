@@ -351,27 +351,10 @@ struct GradientsSpec
 #ifdef DOGRAD_SOUNDSPEED
         local.GQuant.SoundSpeed = kc[i].effective_soundspeed();
 #endif
-#ifdef COSMIC_RAY_FLUID
-        for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-            local.GQuant.CosmicRayPressure[k] = Get_Gas_CosmicRayPressure(i, k, kc);
-        }
-#endif
+        gradient_load_transport_quantities(local.GQuant, i, kc);
 #if defined(TURB_DIFF_METALS) && !defined(TURB_DIFF_METALS_LOWORDER)
         for(int k = 0; k < NUM_METAL_SPECIES; k++) {
             local.GQuant.Metallicity[k] = kp[i].Metallicity[k];
-        }
-#endif
-#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
-        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
-            local.GQuant.Rad_E_gamma[k]    = kc[i].Rad_E_gamma_Pred[k];
-#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
-            local.GQuant.Rad_E_gamma_ET[k] = kc[i].ET[k];
-#endif
-#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
-            for(int k2 = 0; k2 < 3; k2++) {
-                local.GQuant.Rad_Flux[k][k2] = kc[i].Rad_Flux_Pred[k][k2];
-            }
-#endif
         }
 #endif
 #ifdef TURB_DIFF_DYNAMIC
@@ -731,5 +714,195 @@ struct GradientsIterSpec
     }
 };
 #endif /* MHD_CONSTRAINED_GRADIENT */
+
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+/* ============================================================================
+ * TransportGradientsSpec -- the transported-fields-only gradient pass the
+ * transport sub-steps run (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) before each
+ * sub-step, on the topology the sub-steps share: the cosmic-ray pressure and
+ * radiation-energy gradients of the active gas from the current transported
+ * values, through the same pair geometry, weights and field differences as
+ * GradientsSpec (gradient_accumulate_neighbor_transport), so on the same state
+ * its sums equal the main pass's. Every other gradient keeps its value from the
+ * step's main pass: the hydro state does not change inside the sub-steps.
+ * ========================================================================== */
+
+/* Per-active scratch the writeback fills and the finalization reads (sized to the
+ * active rows, indexed by row): the radiation-energy gradient before it is dotted
+ * into the Eddington tensor, and the extrema and farthest neighbour the limiter reads. */
+struct transport_gradient_passer
+{
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+    struct Quantities_for_Transport_Gradients Maxima;
+    struct Quantities_for_Transport_Gradients Minima;
+    MyFloat MaxDistance;
+#endif
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+    Vec3<MyFloat> Gradients_Rad_E_gamma[N_RT_FREQ_BINS];
+#endif
+};
+
+struct TransportGradientsAux
+{
+    struct transport_gradient_passer *passer;   /* one per active row */
+};
+
+struct TransportGradientsActiveData
+{
+    Vec3<double> pos;          /* runner contract: geometry of the row */
+    double       h_search;
+    Vec3<MyDouble> Pos;
+    struct Quantities_for_Transport_Gradients q;
+    MyFloat KernelRadius;
+    double hinv, hinv3, hinv4, V_i;
+    int    sph_gradients_flag_i, kernel_mode_i;
+    bool   enabled;            /* as GradientsActiveData::enabled */
+#ifdef HYDRO_MULTIFLUID
+    unsigned char FluidType;
+#endif
+};
+
+struct TransportGradientsSpec
+{
+    static constexpr const char *loop_name = "transport gradients";
+    static constexpr bool writeback_writes_only_own_particle = true;   /* writes its own cell's transported gradients and its row's scratch */
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only; no j-write, no atomics */
+
+    static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
+    static constexpr unsigned int            neighbor_type_mask = (1u << 0);
+    static constexpr mode_b_radius_policy_t  radius_policy      = MODE_B_RADIUS_DEFAULT;
+    /* gradient_accumulate_neighbor_transport drops every pair with r >= max(h_i, h_j),
+     * so the sub-steps' list (searched with the ghost safety factor) is exact. */
+    static constexpr bool accepts_wider_neighbor_list = true;
+    static constexpr WritePattern   write_pattern              = WritePattern::ActiveReduceOnly;
+    static constexpr SidxCacheKind  sidx_cache_kind            = SidxCacheKind::GasOnly;
+    static constexpr bool           uses_ghost_writeback       = false;
+    static constexpr bool           uses_ghost_write_detector  = false;
+    /* The pair kernel reads only transported values, densities, masses, positions and
+     * kernel radii; the writeback writes only gradients and the row scratch. */
+    static constexpr bool           mode_a_chunked_active_staging = true;
+
+    using CallScalars   = NlrCommonScalars;
+    using ActiveData    = TransportGradientsActiveData;
+    using AccumData     = struct GasGraddata_out_transport_;
+    using NeighborData  = GradientsNeighborData;
+    using Aux           = TransportGradientsAux;
+
+    using ScatterData    = NoScatter;
+    using IdentityFields = NoIdentity;
+    using IterControl    = NotIterative;
+    using DeviceContext  = NeighborLoopDeviceContextBase;
+
+    static bool is_active(int i) { return GradientsSpec::is_active(i); }
+    static double search_radius(const neighbor_loop_args& /*args*/, int /*active_slot*/, int i) {
+        return (double)P[i].KernelRadius;
+    }
+    static CallScalars populate_call_scalars(const neighbor_loop_args& args) {
+        return GradientsSpec::populate_call_scalars(args);
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static void zero_accum(AccumData& accum)
+    {
+        for(size_t b = 0; b < sizeof(accum); b++) ((char*)&accum)[b] = 0;
+    }
+
+    /* The row's values as GradientsSpec::load_active derives them (mass, volume,
+     * kernel triple, gradient-estimator choice). The kernel derivative is needed
+     * only by the ill-conditioned fallback: this pass builds no faces. */
+    KOKKOS_INLINE_FUNCTION
+    static ActiveData load_active(const DeviceContext& ctx, int /*active_slot*/, int i,
+                                   double h_search, const CallScalars& /*scalars*/)
+    {
+        ActiveData active;
+        for(size_t b = 0; b < sizeof(active); b++) ((char*)&active)[b] = 0;
+        struct particle_data *kp = ctx.P;
+        struct gas_cell_data *kc = ctx.CellP;
+        active.pos          = kp[i].Pos;
+        active.h_search     = h_search;
+        active.Pos          = kp[i].Pos;
+        active.KernelRadius = kp[i].KernelRadius;
+        active.enabled      = (kp[i].Mass > 0 && kc[i].Density > 0);
+        MyFloat mass = kp[i].Mass;
+        if(mass < 0) { mass = 0; }
+        gradient_load_transport_quantities(active.q, i, kc);
+        active.sph_gradients_flag_i = SHOULD_I_USE_SPH_GRADIENTS(kc[i].ConditionNumber);
+        double h_i = active.KernelRadius;
+        kernel_hinv(h_i, &active.hinv, &active.hinv3, &active.hinv4);
+        active.V_i = active.enabled ? (mass / (MyDouble) kc[i].Density) : 0;   /* as GradientsSpec: MyFloat mass over the MyDouble density */
+        active.kernel_mode_i = active.sph_gradients_flag_i ? 0 : -1;
+#ifdef HYDRO_MULTIFLUID
+        active.FluidType = kp[i].FluidType;
+#endif
+        return active;
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static NeighborData load_neighbor(const DeviceContext& ctx, int j,
+                                       const IdentitySidecar& /*id*/, const ActiveData& /*active*/)
+    {
+        NeighborData nb{j, ctx.P, ctx.CellP};
+        return nb;
+    }
+
+    KOKKOS_INLINE_FUNCTION
+    static void pair_kernel(const ActiveData& active, const NeighborData& neighbor,
+                            AccumData& accum, NoScatter& /*scatter*/, const CallScalars& /*cs*/)
+    {
+        if(!active.enabled) return;
+#if defined(HYDRO_MULTIFLUID)
+        if (!same_lagrangian_fluid_id(active.FluidType, neighbor.P[neighbor.j].FluidType)) return;
+#endif
+        struct kernel_GasGrad kernel;
+        kernel.h_i = active.KernelRadius;
+        gradient_accumulate_neighbor_transport(active.q, active.Pos, &accum, &kernel, neighbor.j,
+                                               active.sph_gradients_flag_i, active.V_i,
+                                               active.hinv, active.hinv3, active.hinv4, active.kernel_mode_i,
+                                               neighbor.P, neighbor.CellP);
+    }
+
+    /* Body in gradients_loop.cc. */
+    static void apply_active_writeback(const neighbor_loop_args& args, int active_slot, int i,
+                                        const AccumData& accum);
+
+    /* Peer-rank accum merge (Mode B remote): additive sums, MAX/MIN extrema. */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& dst, const AccumData& src)
+    {
+        for(int k = 0; k < 3; k++) {
+#ifdef COSMIC_RAY_FLUID
+            for(int j = 0; j < N_CR_PARTICLE_BINS; j++) { dst.Gradients[k].CosmicRayPressure[j] += src.Gradients[k].CosmicRayPressure[j]; }
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+            for(int j = 0; j < N_RT_FREQ_BINS; j++) {
+                dst.Gradients[k].Rad_E_gamma[j] += src.Gradients[k].Rad_E_gamma[j];
+#ifdef RT_COMPGRAD_ET_IN_NGB_LOOP
+                for(int kd = 0; kd < 6; kd++) { dst.Gradients[k].Rad_E_gamma_ET[j].data[kd] += src.Gradients[k].Rad_E_gamma_ET[j].data[kd]; }
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+                for(int kd = 0; kd < 3; kd++) { dst.Gradients[k].Rad_Flux[j][kd] += src.Gradients[k].Rad_Flux[j][kd]; }
+#endif
+            }
+#endif
+        }
+#ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+#define TG_MERGE_EXTREMA(field) do { if(src.Maxima.field > dst.Maxima.field) {dst.Maxima.field = src.Maxima.field;} \
+                                     if(src.Minima.field < dst.Minima.field) {dst.Minima.field = src.Minima.field;} } while(0)
+#ifdef COSMIC_RAY_FLUID
+        for(int j = 0; j < N_CR_PARTICLE_BINS; j++) { TG_MERGE_EXTREMA(CosmicRayPressure[j]); }
+#endif
+        for(int j = 0; j < N_RT_FREQ_BINS; j++) {
+            TG_MERGE_EXTREMA(Rad_E_gamma[j]);
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+            for(int kd = 0; kd < 3; kd++) { TG_MERGE_EXTREMA(Rad_Flux[j][kd]); }
+#endif
+        }
+#undef TG_MERGE_EXTREMA
+        if(src.MaxDistance > dst.MaxDistance) { dst.MaxDistance = src.MaxDistance; }
+#endif
+        (void)dst; (void)src;
+    }
+};
+#endif /* TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS */
 
 #endif /* GRADIENTS_LOOP_H */

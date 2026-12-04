@@ -435,11 +435,17 @@
 #define CPU_KICKS             56  /* first+second half-step kicks, Hermite predict/correct */
 #define CPU_LOGMSG            57  /* per-step statistics + log-file writes (a barrier-sync absorber) */
 
+#define CPU_TRANSPORT_TOPO    58  /* TRANSPORT_SUBCYCLE: building and freeing the topology the sub-steps share (beyond its ghost import and list build, counted in their own rows) */
+#define CPU_TRANSPORT_GHOST   59  /* TRANSPORT_SUBCYCLE: refreshing the ghost copies before every sub-step after the first */
+#define CPU_TRANSPORT_FLUX1   60  /* TRANSPORT_SUBCYCLE: the first sub-step's flux exchange (Riemann solve, wake-ups, stored pair signal speeds) */
+#define CPU_TRANSPORT_FLUXN   61  /* TRANSPORT_SUBCYCLE: the later sub-steps' flux exchanges (transport-only where they reuse the first's Riemann solve) */
+#define CPU_TRANSPORT_SYNC    62  /* TRANSPORT_SUBCYCLE: the synchronization at the start of every sub-step (waiting for the slowest rank) */
+#define CPU_TRANSPORT_KICK    63  /* TRANSPORT_SUBCYCLE: the transport kick of every sub-step */
 #ifdef STARS_INTEGRATED_BY_RUMI
-#define CPU_RUMI              58  /* RUMI++ star integration: common-bin limiter, gather, library calls, scatter */
-#define CPU_PARTS          59  /* this gives the number of parts above (must be last) */
+#define CPU_RUMI              64  /* RUMI++ star integration: common-bin limiter, gather, library calls, scatter */
+#define CPU_PARTS          65  /* this gives the number of parts above (must be last) */
 #else
-#define CPU_PARTS          58  /* this gives the number of parts above (must be last) */
+#define CPU_PARTS          64  /* this gives the number of parts above (must be last) */
 #endif
 
 #define CPU_STRING_LEN 120

@@ -252,9 +252,8 @@ void find_timesteps(void)
 #endif
 
 #ifndef FORCE_EQUAL_TIMESTEPS
-    /* Each particle's desired step depends only on that particle, except for a sink in single-star timestepping, which can look
-       up the lowest occupied timebin as the loop below has left it so far. So when there are enough active particles, every
-       other step is computed first, on all threads, and those sinks are computed in order in the loop, exactly as before. */
+    /* Each particle's desired step depends only on that particle (a brand-new sink reads the lowest bin occupied at the last
+       sync point, fixed during this loop). So when there are enough active particles, every step is computed first, on all threads. */
     const long n_steps = (long) ActiveParticleList.size();
     const int steps_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_steps);
     std::vector<integertime> ti_desired;
@@ -270,9 +269,6 @@ void find_timesteps(void)
         for(long k = 0; k < n_steps; k++)
         {
             const int i = act[k];
-#if defined(SINGLE_STAR_TIMESTEPPING)
-            if(P[i].Type == 5) {continue;}   /* reads the timebin counts as the in-order loop leaves them */
-#endif
             double aphys_k;
             const integertime t = get_timestep(i, &aphys_k, 0);
             ti_desired[k] = (integertime)(((double)t) / timestep_dilation_factor(i, P)); /* get_timestep froze the factor for this particle */
@@ -1480,16 +1476,15 @@ static_assert((TIDAL_TIMESTEP_PREFAC_GAS) > 0.0 && (TIDAL_TIMESTEP_PREFAC_GAS) <
         }
         if(P[p].StellarAge == All.Time)
         {   // want a brand new sink to be on the lowest occupied timebin
-            long bin; for(bin = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin] > 0) break;}
-            double dt_min =  get_physical_timestep_from_timebin(bin, p, P);
+            double dt_min =  get_physical_timestep_from_timebin(LowestOccupiedTimeBinGlobal, p, P); /* over all tasks: this task's own lowest bin would tie the step to the domain decomposition */
             if(dt > dt_min && dt_min > 0) dt = 1.01 * dt_min;
         }
 #endif // SINGLE_STAR_TIMESTEPPING
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
 #ifdef SINGLE_STAR_FB_WINDS
         if(P[p].ProtoStellarStage == 5) {
-            double mdot_spawn = single_star_wind_mdot(p,1);
-            if(mdot_spawn > 0) {
+            double mdot_spawn = single_star_wind_mdot(p,1); // also (re)decides the star's wind_mode
+            if((mdot_spawn > 0) && (P[p].wind_mode == 1)) { // one wind cell per step at most; when the winds are injected continuously instead, there is no wind cell to pace
                 double dm_spawn = target_mass_for_wind_spawning(p), dt_spawn = dm_spawn / mdot_spawn;
                 if(dt > dt_spawn && dt_spawn > 0) {dt = 1.01 * dt_spawn;}
             }}

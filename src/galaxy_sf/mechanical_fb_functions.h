@@ -614,6 +614,7 @@ static void mechanical_fb_pair_kernel(
     }
     rho_j *= 1 + dM_ejecta_in / Mass_j;
     Mass_j += dM_ejecta_in;
+    InternalEnergy_j *= Mass_j_0 / Mass_j; /* the ejecta bring no thermal energy of their own beyond what is coupled below: the cell's specific energy is shared over the added mass */
     myout.M_coupled += (MyFloat)dM_ejecta_in;
 
 #ifdef METALS
@@ -731,8 +732,8 @@ static void mechanical_fb_pair_kernel(
 #endif
     /* Track max wakeup_val across all source events into this receiver,
      * for the host-side direct-dU branch in mechanical_fb.cc to apply as
-     * P[j].wakeup = max(P[j].wakeup, max_source_wakeup). Standard hydro-
-     * convention encoding: wakeup_val = source.TimeBin + 1. */
+     * P[j].wakeup = max(P[j].wakeup, max_source_wakeup). Encoding:
+     * wakeup_val = wakeup_flag_from_timebin(source.TimeBin). */
     Kokkos::atomic_max(&gd->max_source_wakeup, wakeup_flag_from_timebin(local.TimeBin));
     Kokkos::atomic_add(&gd->m_injected, Mass_j - Mass_j_0);
 #if defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
