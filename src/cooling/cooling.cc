@@ -1496,6 +1496,16 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 #endif
 
 
+#if defined(RT_NUV) || defined(RT_INFRARED)
+    if(target>=0) { /* the bins hold this evaluation's emission only: the cooling solve evaluates the rate several times per step */
+#if defined(RT_NUV)
+        cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_NUV] = 0;
+#endif
+#if defined(RT_INFRARED)
+        cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] = 0;
+#endif
+    }
+#endif
 #if defined(RT_NUV)
     double Lambda_rad_NUV = LambdaMetal; // most of LambdaMetal coming out in the NUV, as we define it
     Lambda_rad_NUV += LambdaNeb; // the nebular forbidden lines of photoionized gas, handed over from the metal tables above: they come out with the rest of LambdaMetal
@@ -1511,7 +1521,6 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
     if(target>=0) {
         int which_bin_to_cool_to = RT_FREQ_BIN_NUV; // default to NUV bin
 #if defined(RT_INFRARED)
-        cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_NUV] = cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] = 0; // set to nil before deciding if we will add radiation here, to avoid double-counting with previous-loop information
         if(cell[target].Radiation_Temperature > 1.e4) {which_bin_to_cool_to = RT_FREQ_BIN_INFRARED;} // our more-accurate effective/adaptive IR band is already covering these wavelengths, rather than do the noisy step of cooling to NUV, re-absorbing with less accurate opacities and down-grading to the grey-band, just dump directly to the grey-band
 #endif
 #if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) /* may want to make broader, but restrict to these flags for now */
