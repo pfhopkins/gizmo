@@ -90,37 +90,6 @@ void sink_accretion(void)
 
 
 
-/* weight function for local (short-range) coupling terms from the sink particle, including the single-scattering radiation pressure and the bal winds */
-double sink_fb_angleweight_localcoupling(int j, double cos_theta, double r, double H_kernel)
-{
-    // this follows what we do with SNe, and applies a normalized weight based on the fraction of the solid angle subtended by the particle //
-    if(r <= 0 || H_kernel <= 0) return 0;
-    double H_j = P[j].KernelRadius;
-    if((r >= H_j && r >= H_kernel) || (H_j <= 0) || (P[j].Mass <= 0) || (CellP[j].Density <= 0)) return 0;
-    /* now calculate all the kernel quantities we need */
-    double hinv=1./H_kernel,hinv_j=1./H_j,hinv3_j=hinv_j*hinv_j*hinv_j,wk_j=0,u=r/H_kernel; /* note these lines and many below assume 3D sims! */
-    double dwk_j=0,u_j=r*hinv_j,hinv4_j=hinv_j*hinv3_j,V_j=P[j].Mass/CellP[j].Density;
-    double hinv3=hinv*hinv*hinv,hinv4=hinv*hinv3,wk=0,dwk=0;
-    if(u<1) {kernel_main(u,hinv3,hinv4,&wk,&dwk,0);} else {wk=dwk=0;}
-    if(u_j<1) {kernel_main(u_j,hinv3_j,hinv4_j,&wk_j,&dwk_j,0);} else {wk_j=dwk_j=0;}
-    double V_i = 4.*M_PI/3. * H_kernel*H_kernel*H_kernel / (All.DesNumNgb * All.SinkNgbFactor); // this is approximate, will be wrong (but ok b/c just increases weight to neighbors) when not enough neighbors found //
-    if(V_i<0 || isnan(V_i)) {V_i=0;}
-    if(V_j<0 || isnan(V_j)) {V_j=0;}
-    double face_area = fabs(V_i*V_i*dwk + V_j*V_j*dwk_j); // effective face area //
-    wk = 0.5 * (1. - 1./sqrt(1. + face_area / (M_PI*r*r))); // corresponding geometric weight //
-#if defined(SINK_FB_VOLUMEWEIGHTED)
-    wk = 0.5 * (V_j/V_i) * (V_i*wk + V_j*wk_j); // weight in the limit N_particles >> 1 for equal-mass particles (accounts for self-shielding if some in dense disk)
-#endif
-#if defined(SINK_FB_COLLIMATED)
-    double costheta2=cos_theta*cos_theta, eps_width_jet=0.35; eps_width_jet*=eps_width_jet; /* eps_width^2 is approximate with in radians of 'core' of jet */
-    wk *= eps_width_jet * (eps_width_jet + costheta2) / ((eps_width_jet + 1) * (eps_width_jet + (1-costheta2)));
-#endif
-    if((wk <= 0)||(isnan(wk))) return 0; // no point in going further, there's no physical weight here
-    return wk;
-}
-
-
-
 /* function below is used for long-range sink particle radiation fields -- used only in the forcetree routines (where they
     rely this for things like the long-range radiation pressure and compton heating) */
 double sink_fb_angleweight(double sink_lum_input, Vec3<double>& sink_angle, double dx, double dy, double dz)

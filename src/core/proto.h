@@ -1286,7 +1286,6 @@ char *GetMultiSpeciesFilename(int i, int hk);
 #endif
 
 double sink_fb_angleweight(double sink_lum_input, Vec3<double>& sink_angle, double dx, double dy, double dz);
-double sink_fb_angleweight_localcoupling(int j, double cos_theta, double r, double H_kernel);
 
 #if defined(GALSF_SUBGRID_WINDS)
 void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double* pvtau_return);
