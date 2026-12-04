@@ -11,7 +11,7 @@ STELLA_DEFAULTS                         # the Stella model; the code reads the n
 HYDRO_MESHLESS_FINITE_MASS              # MFM hydro
 MAGNETIC                                # MHD
 MHD_B_SET_IN_PARAMS                     # initial uniform B from the params (BiniX/Y/Z)
-ADAPTIVE_GRAVSOFT_FORALL=1              # adaptive softening for gas only; stars at fixed SofteningStars
+ADAPTIVE_GRAVSOFT_FORGAS                # adaptive softening for gas (hydro kernel); stars and DM at fixed softening (Uli 2026-12-03: FORGAS, not FORALL=1)
 EVALPOTENTIAL                           # gravitational potential (energy books, outputs)
 TIDAL_TIMESTEP_CRITERION                # [SD] tidal-tensor timestep limit
 DO_DENSITY_AROUND_NONGAS_PARTICLES      # [SD] kernel lengths and densities around stars (feedback kernels)
@@ -71,8 +71,6 @@ OUTPUT_MASS_BALANCE_STEP_CHECKPOINTS    # mass balance at checkpoints in the ste
 OUTPUT_ADDITIONAL_RUNINFO               # energy.txt, and cpu.txt every step (energy books, timings)
 GALSF_RESOLVEDISM_EVENT_LOGS            # per-event logs of the single stars
 ## [PL] options precompiler_logic.h switches on for the lines above, written out so the file shows the physics (deleting one does not turn it off)
-ADAPTIVE_GRAVSOFT_FORGAS                # [PL] adaptive softening for gas (from ADAPTIVE_GRAVSOFT_FORALL=1)
-ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING  # [PL] pair forces inside the softening symmetrised by averaging
 DIVBCLEANING_DEDNER                     # [PL] Dedner div-B cleaning (from MAGNETIC)
 GRAVITY_NOT_PERIODIC                    # [PL] gravity not periodic (from the box settings)
 GALSF_GENERATIONS=1                     # [PL] star particles one gas cell may form
@@ -86,4 +84,4 @@ SLOPE_LIMITER_TOLERANCE=1               # [PL] hydro slope-limiter tolerance
 WAKEUP_TARGET_BIN_PARAMETER             # [PL] woken cells' bin set by the parameter WakeupTargetBin
 STOP_WHEN_BELOW_MINTIMESTEP             # [PL] the run stops if a step falls below MinSizeTimestep
 ## derived by precompiler_logic.h from the lines above (not set by hand; the run prints them under the effective settings):
-#   HYDRO_FIX_MESH_MOTION METALS_EXTRA_PASSIVE_SPECIES OUTPUT_SOFTENING RT_SPEEDOFLIGHT_REDUCTION SINGLE_STAR_SINK_FORMATION
+#   HYDRO_FIX_MESH_MOTION METALS_EXTRA_PASSIVE_SPECIES RT_SPEEDOFLIGHT_REDUCTION SINGLE_STAR_SINK_FORMATION

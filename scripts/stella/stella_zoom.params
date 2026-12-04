@@ -47,7 +47,7 @@ SFCooldownFreeFallFraction 0.1
 IMFSampleStellarMassCut 0.5
 StellarTablesFile SET_ME
 MaxStellarTimestep 10000.0
-InitMetallicity 0.0
+InitMetallicity 1.0e-5          % solar units, floor 1e-5 Zsun (Uli 2026-11-12, 2026-12-02, 2026-12-03; as stella_dev)
 InitStellarAge 10.0
 BiniX 0
 BiniY 0
