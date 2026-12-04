@@ -130,6 +130,32 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
  * when the simulation ends because we arrived at TimeMax.
  */
 
+#ifdef TRANSPORT_SUBCYCLE
+/* Establish the current step's global transport subcycle count before hydro_force()
+   consumes All.Transport_Subcycle_dt_fraction (radiation-pressure slab factor and
+   momentum cap) and before calculate_non_standard_physics() runs the sub-step loop. */
+static void compute_transport_subcycle_count(void)
+{
+    double min_transport_dt_local = MAX_REAL_NUMBER, max_hydro_dt_local = 0;
+    for(int idx : ActiveParticleList) {
+        if(P[idx].Type != 0 || P[idx].Mass <= 0) continue;
+        double hydro_dt = get_particle_timestep_in_physical(idx, P);
+        if(CellP[idx].Transport_Dt_Subcycle > 0) {min_transport_dt_local = DMIN(min_transport_dt_local, (double)CellP[idx].Transport_Dt_Subcycle);}
+        max_hydro_dt_local = DMAX(max_hydro_dt_local, hydro_dt);
+    }
+    double min_transport_dt_global, max_hydro_dt_global;
+    MPI_Allreduce(&min_transport_dt_local, &min_transport_dt_global, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
+    MPI_Allreduce(&max_hydro_dt_local, &max_hydro_dt_global, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    All.Transport_Subcycle_N = 1;
+    if(min_transport_dt_global > 0 && min_transport_dt_global < MAX_REAL_NUMBER && max_hydro_dt_global > min_transport_dt_global)
+        All.Transport_Subcycle_N = IMIN((int)ceil(max_hydro_dt_global / min_transport_dt_global), TRANSPORT_SUBCYCLE);
+    All.Transport_Subcycle_dt_fraction = 1.0 / (double)All.Transport_Subcycle_N;
+    if(ThisTask == 0 && All.Transport_Subcycle_N > 1)
+        printf("Transport subcycling: %d sub-steps (hydro_dt/transport_dt = %.1f)\n",
+               All.Transport_Subcycle_N, max_hydro_dt_global / min_transport_dt_global);
+}
+#endif
+
 void run(void)
 {
     cpu_charge(CPU_MISC, measure_time());
@@ -144,6 +170,9 @@ void run(void)
 
         compute_grav_accelerations();	/* compute gravitational accelerations for synchronous particles */
 
+#ifdef TRANSPORT_SUBCYCLE
+        compute_transport_subcycle_count();
+#endif
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
 #endif
@@ -484,6 +513,9 @@ void run(void)
         cpu_charge(CPU_SNIIHEATING, measure_time());
 #endif
 
+#ifdef TRANSPORT_SUBCYCLE
+        compute_transport_subcycle_count();
+#endif
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
 #endif
@@ -668,37 +700,14 @@ void calculate_non_standard_physics(void)
         if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlyFoF *= All.TimeBetOnTheFlyFoF;} else {All.TimeNextOnTheFlyFoF += All.TimeBetOnTheFlyFoF;}}
 #endif
 
-#ifdef TRANSPORT_SUBCYCLE
-    /* --- compute the global number of transport subcycles --- */
-    {
-        double min_transport_dt_local = MAX_REAL_NUMBER, max_hydro_dt_local = 0;
-        for(int idx : ActiveParticleList) {
-            if(P[idx].Type != 0 || P[idx].Mass <= 0) continue;
-            double hydro_dt = get_particle_timestep_in_physical(idx, P);
-            min_transport_dt_local = DMIN(min_transport_dt_local, CellP[idx].Transport_Dt_Subcycle);
-            max_hydro_dt_local = DMAX(max_hydro_dt_local, hydro_dt);
-        }
-        double min_transport_dt_global, max_hydro_dt_global;
-        MPI_Allreduce(&min_transport_dt_local, &min_transport_dt_global, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
-        MPI_Allreduce(&max_hydro_dt_local, &max_hydro_dt_global, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-        All.Transport_Subcycle_N = 1;
-        if(min_transport_dt_global > 0 && min_transport_dt_global < MAX_REAL_NUMBER && max_hydro_dt_global > min_transport_dt_global)
-            All.Transport_Subcycle_N = IMIN((int)ceil(max_hydro_dt_global / min_transport_dt_global), TRANSPORT_SUBCYCLE);
-        All.Transport_Subcycle_dt_fraction = 1.0 / (double)All.Transport_Subcycle_N;
-        if(ThisTask == 0 && All.Transport_Subcycle_N > 1)
-            printf("Transport subcycling: %d sub-steps (hydro_dt/transport_dt = %.1f)\n",
-                   All.Transport_Subcycle_N, max_hydro_dt_global / min_transport_dt_global);
-    }
-#endif // TRANSPORT_SUBCYCLE
-
 #ifdef RADTRANSFER
-    /* Under TRANSPORT_SUBCYCLE this whole block runs ONCE, before the subcycle
-       topology build below (it used to run inside the loop gated on the first
-       sub-step; hoisted because rt_source_injection's neighbor loop runs its
-       own ghost import + cleanup, which must not touch the topology the
-       subcycle loop consumes). Non-subcycle builds: unchanged. */
+    /* Under TRANSPORT_SUBCYCLE, standalone RT chemistry (when not subcycled with cooling)
+       runs here before the subcycle topology build, while rt_source_injection() runs after
+       the subcycle loop and all current-step cooling/chemistry below so newly injected
+       photons are transported by the next sync's sub-steps rather than one step early.
+       Non-subcycle builds: unchanged. */
     cpu_charge(CPU_MISC, measure_time());
-#if defined(RT_SOURCE_INJECTION)
+#if defined(RT_SOURCE_INJECTION) && !defined(TRANSPORT_SUBCYCLE)
     {
         int flag; flag=1;
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
@@ -800,6 +809,22 @@ void calculate_non_standard_physics(void)
 #ifdef COOL_PLANET_HEATING
     planet_heating_parent_routine(); // radiogenic decay + accretional background heating for solid bodies //
     gizmo_exit_bad_stop_if_requested("run:after_cooling_sfr"); cpu_charge(CPU_COOLINGSFR, measure_time());
+#endif
+
+#if defined(TRANSPORT_SUBCYCLE) && defined(RADTRANSFER) && defined(RT_SOURCE_INJECTION) && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)
+    /* The sub-steps and current-step cooling/chemistry above have finished advancing the step that ends now:
+       inject the sources' photons for the coming step here (after ghost_exchange_cleanup() and every
+       current-step radiation consumer, and before star formation) so they are transported by the next sync's
+       sub-steps, as the half-kick scheme does without subcycling. */
+    cpu_charge(CPU_MISC, measure_time());
+    {
+        int flag = 1;
+#if !defined(RT_INJECT_PHOTONS_DISCRETELY)
+        flag = Flag_FullStep;
+#endif
+        if(flag) {rt_source_injection();}
+    }
+    gizmo_exit_bad_stop_if_requested("run:after_rt_source_injection"); cpu_charge(CPU_RTNONFLUXOPS, measure_time());
 #endif
 
 
