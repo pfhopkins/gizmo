@@ -196,8 +196,10 @@ void rt_source_injection_fill_local(int i,
         else                                          { loc->Luminosity[k] = lum[k] * dt; }
     }
 #ifdef RT_REINJECT_ACCRETED_PHOTONS
+    loc->Reinjected_Energy = 0;
     if (P_host[i].Type == 5 && active_check) {
         loc->Luminosity[N_RT_FREQ_BINS - 1] += P_host[i].Sink_accreted_photon_energy;
+        loc->Reinjected_Energy = P_host[i].Sink_accreted_photon_energy;
         P_host[i].Sink_accreted_photon_energy = 0;
     }
 #endif

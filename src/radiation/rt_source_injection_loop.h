@@ -167,11 +167,22 @@ static void rt_source_injection_pair_body(
         angle_wt_Inu[kx] = wt;
         angle_wt_Inu_sum += wt;
     }
+    if (!(angle_wt_Inu_sum > 0)) { /* no direction bin faces away from the source: deposit isotropically */
+        for (kx = 0; kx < N_RT_INTENSITY_BINS; kx++) { angle_wt_Inu[kx] = 1; }
+        angle_wt_Inu_sum = N_RT_INTENSITY_BINS;
+    }
 #endif
 
     for (int k = 0; k < N_RT_FREQ_BINS; k++) {
         double dE = wk * local.Luminosity[k];
         Vec3<double> dfluxes = {};
+        /* returned accreted radiation (in the last band) had no direction when the sink captured it: it is given back as energy
+           only (spread over the neighbours with the same weights), with isotropic intensities, no first-absorption kick and no
+           outward flux. f_beamed is the emitted share of this band's deposit */
+        double f_beamed = 1;
+#ifdef RT_REINJECT_ACCRETED_PHOTONS
+        if (k == N_RT_FREQ_BINS - 1 && dE > 0) { f_beamed = DMAX(0., 1. - wk * local.Reinjected_Energy / dE); }
+#endif
 
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
         Kokkos::atomic_add(&Cj.Rad_Je[k], dE);
@@ -183,7 +194,7 @@ static void rt_source_injection_pair_body(
         double slabfac_x = x_abs * rt_slab_avg_loop(x_abs);
         if (slabfac_x != slabfac_x || slabfac_x <= 0) { slabfac_x = 0; } else if (slabfac_x > 1) { slabfac_x = 1; }
 #if !defined(RT_DISABLE_RAD_PRESSURE) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
-        double dv = -slabfac_x * dE / (C_LIGHT_CODE_REDUCED * Pj.Mass);
+        double dv = -slabfac_x * f_beamed * dE / (C_LIGHT_CODE_REDUCED * Pj.Mass);
         for (int kv = 0; kv < 3; kv++) {
             double dv_tmp = dv * (dp[kv] / r) * All.cf_atime;
             Kokkos::atomic_add(&Pj.Vel[kv], dv_tmp);
@@ -221,7 +232,7 @@ static void rt_source_injection_pair_body(
 
 #if defined(RT_EVOLVE_FLUX) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
         {
-            double dflux = -dE * C_LIGHT_CODE_REDUCED / r;
+            double dflux = -f_beamed * dE * C_LIGHT_CODE_REDUCED / r;
             dfluxes += dflux * dp;
         }
 #endif
@@ -241,9 +252,10 @@ static void rt_source_injection_pair_body(
 #endif
 #ifdef RT_EVOLVE_INTENSITIES
         {
-            double dflux_int = dE / (angle_wt_Inu_sum * RT_INTENSITY_BINS_DOMEGA); /* intensities hold energy/DOMEGA per bin */
+            double dflux_int = f_beamed * dE / (angle_wt_Inu_sum * RT_INTENSITY_BINS_DOMEGA); /* intensities hold energy/DOMEGA per bin */
+            double dI_isotropic = (1. - f_beamed) * dE / (4. * M_PI); /* the returned share, isotropic */
             for (int kv = 0; kv < N_RT_INTENSITY_BINS; kv++) {
-                double dI_temp = dflux_int * angle_wt_Inu[kv];
+                double dI_temp = dflux_int * angle_wt_Inu[kv] + dI_isotropic;
                 Kokkos::atomic_add(&Cj.Rad_Intensity[k][kv], dI_temp);
                 Kokkos::atomic_add(&Cj.Rad_Intensity_Pred[k][kv], dI_temp);
             }
@@ -290,7 +302,11 @@ struct RtSrcInjectionSpec {
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::GasOnly;
     static constexpr bool           uses_ghost_writeback      = true;
+#if !defined(RT_DISABLE_RAD_PRESSURE) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
     static constexpr bool writes_neighbour_motion = true;   /* the injected radiation momentum kicks the neighbour */
+#else
+    static constexpr bool writes_neighbour_motion = false;  /* no momentum kick compiled: velocities are not written */
+#endif
     static constexpr bool           uses_ghost_write_detector = true;
 
     /* Real precision bound (not algorithmic-parity floor): the pair kernel

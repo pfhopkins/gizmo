@@ -29,6 +29,9 @@ struct RtSrcLocalIn {
 #if defined(RT_EVOLVE_FLUX)
     Vec3<MyFloat>  Vel;
 #endif
+#if defined(RT_REINJECT_ACCRETED_PHOTONS)
+    MyFloat        Reinjected_Energy;   /* the part of the last band's Luminosity that is returned accreted radiation, not emission */
+#endif
 #if defined(RT_REPROCESS_INJECTED_PHOTONS) && defined(RT_CHEM_PHOTOION)
     MyDouble       Dt;
     MyDouble       Density;
