@@ -84,6 +84,9 @@ void hydro_accumulate_neighbor(
 
     double dt_hydrostep_j = get_particle_timestep_in_physical(j, P);
     double dt_hydrostep = DMAX(dt_hydrostep_i, dt_hydrostep_j);
+#ifdef TRANSPORT_SUBCYCLE
+    if(substep_mode != HYDRO_PAIR_HYDRO_PASS) {dt_hydrostep *= All.Transport_Subcycle_dt_fraction;} /* transport flux limiters act per sub-step */
+#endif
 
     kernel.dp = local.Pos - P[j].Pos;
     nearest_xyz(kernel.dp);
