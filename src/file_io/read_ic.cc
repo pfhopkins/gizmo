@@ -705,6 +705,8 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #ifdef SINK_PARTICLES
             for(n = 0; n < pc; n++) {P[offset + n].Sink_Mdot = *fp++;}
 #endif
+            break;
+
         case IO_R_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
             for(n = 0; n < pc; n++) {P[offset + n].ProtoStellarRadius_inSolar = *fp++;}

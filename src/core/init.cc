@@ -534,23 +534,38 @@ void init(void)
             if(RestartFlag == 0)
             {
                 P[i].Sink_Mass = All.SeedSinkMass;
+#if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
+                /* Sink_Formation_Mass: kept as read from the initial conditions (0 when absent); the default is set further below, once the mean gas cell mass is known */
+#elif defined(INPUT_READ_SINKPROPS)
+                if(!(P[i].Sink_Formation_Mass > 0)) /* keep a value read from the initial conditions */
+                    P[i].Sink_Formation_Mass = P[i].Mass;
+#else
                 P[i].Sink_Formation_Mass = P[i].Mass;
+#endif
 #ifdef SINGLE_STAR_SINK_DYNAMICS
                 P[i].Sink_Mass = P[i].Mass;
 #endif
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION // properly initialize luminosity
                 if(P[i].ProtoStellarRadius_inSolar <= 0) {P[i].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(P[i].Sink_Mass);} /* initialize protostellar radius if not set */
+#if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
+#ifdef INPUT_READ_SINKPROPS
+                if(!(P[i].ZAMS_Mass > 0)) /* keep a value read from the initial conditions */
+#endif
+                    P[i].ZAMS_Mass = P[i].Sink_Mass; /* before the track update, whose lifetime test reads it */
+#endif
                 singlestar_subgrid_protostellar_evolution_update_track(i,0,0);
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
-                P[i].ZAMS_Mass = P[i].Sink_Mass;
                 calculate_individual_stellar_luminosity(P[i].Sink_Mdot, P[i].Sink_Mass, i);
-#endif                
+#endif
 #endif
 #ifdef GRAIN_FLUID
                 P[i].Sink_Dust_Mass = 0;
 #endif
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
-                P[i].SinkRadius = KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER * SinkParticle_GravityKernelRadius;
+#ifdef INPUT_READ_SINKPROPS
+                if(!(P[i].SinkRadius > 0)) /* keep a value read from the initial conditions */
+#endif
+                    P[i].SinkRadius = KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER * SinkParticle_GravityKernelRadius;
 #endif
 #ifdef SINK_ALPHADISK_ACCRETION
                 P[i].Sink_Mass_Reservoir = All.SeedReservoirMass;
@@ -1225,11 +1240,18 @@ void init(void)
 #ifdef SINGLE_STAR_SINK_DYNAMICS
             if(RestartFlag==0){
                 for(i=0; i<NumPart; i++){
-                    if(P[i].Type==5){P[i].Sink_Formation_Mass = All.MeanGasParticleMass;} // will behave as if this sink formed from a gas cell with the average mass
+                    if(P[i].Type==5){
+#ifdef INPUT_READ_SINKPROPS
+                        if(!(P[i].Sink_Formation_Mass > 0)) /* not read from the initial conditions */
+#endif
+                        P[i].Sink_Formation_Mass = All.MeanGasParticleMass;} // will behave as if this sink formed from a gas cell with the average mass
                 }
             }
 #endif
         }
+#if defined(SINGLE_STAR_SINK_DYNAMICS) && defined(INPUT_READ_SINKPROPS)
+        if(RestartFlag==0) {for(i=0; i<NumPart; i++) {if(P[i].Type==5 && !(P[i].Sink_Formation_Mass > 0)) {P[i].Sink_Formation_Mass = P[i].Mass;}}} /* no gas, so no mean gas cell mass: the sink's own mass */
+#endif
 #endif
     }
 
