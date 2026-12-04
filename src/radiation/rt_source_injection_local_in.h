@@ -29,6 +29,9 @@ struct RtSrcLocalIn {
 #if defined(RT_EVOLVE_FLUX)
     Vec3<MyFloat>  Vel;
 #endif
+#if defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+    int            Is_Sink;             /* sinks inject with the angle weights normalised in sink_feed; other sources with the kernel weight */
+#endif
 #if defined(RT_REINJECT_ACCRETED_PHOTONS)
     MyFloat        Reinjected_Energy;   /* the part of the last band's Luminosity that is returned accreted radiation, not emission */
 #endif

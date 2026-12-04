@@ -143,7 +143,7 @@ static void rt_source_injection_pair_body(
 
     double wk;
 #ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
-    if (All.TimeStep > 0) {
+    if (All.TimeStep > 0 && local.Is_Sink) { /* a sink's normaliser is its angle-weighted sum from sink_feed; other sources keep the kernel sum */
         wk = sink_fb_angleweight_localcoupling_gpu(Pj, Cj, 0., r, local.KernelRadius)
              / local.KernelSum_Around_RT_Source;
     } else {
@@ -468,7 +468,7 @@ struct RtSrcInjectionSpec {
         const double h2 = (double)active.local.KernelRadius * (double)active.local.KernelRadius;
 #ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
         if (r2 >= h2) {
-            bool extended_reach = (All.TimeStep > 0) && (r2 < (double)Pj.KernelRadius * (double)Pj.KernelRadius);
+            bool extended_reach = (All.TimeStep > 0) && active.local.Is_Sink && (r2 < (double)Pj.KernelRadius * (double)Pj.KernelRadius); /* only a sink's angle weight reaches past its own kernel */
             if (!extended_reach) return;
         }
 #else

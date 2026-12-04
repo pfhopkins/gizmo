@@ -174,6 +174,9 @@ void rt_source_injection_fill_local(int i,
     loc->Pos                         = P_host[i].Pos;
     loc->KernelRadius                = P_host[i].KernelRadius;
     loc->KernelSum_Around_RT_Source  = P_host[i].KernelSum_Around_RT_Source;
+#if defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+    loc->Is_Sink                     = (P_host[i].Type == 5) ? 1 : 0;
+#endif
 
     double lum[N_RT_FREQ_BINS];
     int active_check = rt_get_source_luminosity(i, 0, lum, P_host, CellP_host);

@@ -1240,7 +1240,7 @@ struct DensitySpec {
 #endif
 #if defined(RT_SOURCE_INJECTION)
   #if defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
-        if (cs.time_step == 0)
+        if (cs.time_step == 0 || i_active.Type != 5) /* after step 0 a sink's normaliser comes from sink_feed (angle-weighted); every other source keeps this one */
   #endif
         if ((1 << i_active.Type) & (RT_SOURCES)) {
             accum.KernelSum_Around_RT_Source += 1.0 - u * u;
