@@ -502,7 +502,7 @@
 #define CRFLUID_DIFFUSION_MODEL 0
 #endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
-#define GAMMA_COSMICRAY(k) ((4.0+gamma_eos_of_crs_in_bin(k))/3.0)
+#define GAMMA_COSMICRAY(k) (gamma_eos_of_crs_in_bin(k)) /*! adiabatic index of the CRs in bin k: 4/3 relativistic to 5/3 non-relativistic */
 #if (CRFLUID_EVOLVE_SPECTRUM == 2)
 #define N_CR_PARTICLE_BINS 70       /*<! set default bin number here -- needs to match hard-coded list in function 'CR_spectrum_define_bins', for now> */
 #define N_CR_PARTICLE_SPECIES 8     /*<! total number of CR species to be evolved. must be set here because of references below*/
