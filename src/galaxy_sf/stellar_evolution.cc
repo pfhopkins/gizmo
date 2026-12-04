@@ -706,7 +706,7 @@ double single_star_jet_mdot(int n)
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* begins large block of 'fancy' protostar-through-MS stellar evolution models */
 
 /* 'top-level' function to update the size (and other properties like effective temperature) of accreting protostars along relevant stellar evolution tracks */
-void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt)
+void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt, int allow_stage_change) /* allow_stage_change = 0: update the track but keep the stage and its clock */
 {
     if(P[n].Type != 5) {return;} // only type-5 particles are eligible here
     
@@ -732,7 +732,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
     if (m_solar < 0.012) {r_new =  5.24 * pow(m_solar, 1./3);} // constant density for Jupiter-type objects
     P[n].ProtoStellarRadius_inSolar = (P[n].ProtoStellarRadius_inSolar * contraction_factor + r_new * mu) / (1. + mu); // new size (contraction + accretion both accounted for)
     if(m_solar <= 1) {R_main_sequence_ignition = pow(m_solar,0.8);} else {R_main_sequence_ignition = pow(m_solar,0.57);}
-    if(P[n].ProtoStellarRadius_inSolar <= R_main_sequence_ignition)
+    if(P[n].ProtoStellarRadius_inSolar <= R_main_sequence_ignition && allow_stage_change)
     {
         P[n].ProtoStellarRadius_inSolar = R_main_sequence_ignition; P[n].ProtoStellarStage = 5; // using same notation for MS as SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 1
     }
@@ -831,25 +831,28 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
             P[n].ProtoStellarRadius_inSolar = r * UNIT_LENGTH_IN_SOLAR;
             P[n].Mass_D = mass_D;
             // Debug message
-            // Check whether the star can progress to the next state
-            // move from "no burn" to "burning at fixed Tc" phase when central temperature gets high enough for D ignition
-            if ( (stage==1) && (Tc >= 1.5e6) && ((All.Time-P[n].StellarAge) > DMAX(3.*dt, 1e-4/(UNIT_TIME_IN_MYR)) ) ){ // further check that the sink has been promoted at least a couple of timesteps and 100 yr ago, so that we don't start D burning immediately after forming the sink (relevant in low res cases)
-                stage_increase = 1; // particle qualifies to the "fixed Tc burn" phase
-            }
-            // move from "burning at fixed Tc" to "variable Tc burn" phase when D runs out
-            if ( (stage==2) && (P[n].Mass_D <= 0) ){
-                P[n].Mass_D = 0;
-                stage_increase = 1; // particle qualifies to the "variable Tc burn" phase
-            }
-            // move from "variable Tc burn" to "shell burn" phase when radiation becomes strong enough to form a radiative zone
-            if ( (stage==3) && (t_KH/t_acc < 3.) ){
-                stage_increase = 1; // particle qualifies to the "shell burn" phase
-                P[n].ProtoStellarRadius_inSolar *= 3; //star swells due to the formation of radiative barrier
-            }
-            // move from "shell burn" to "main sequence" phase when the radius reaches the main sequence radius
-            if ( (stage<5) && (P[n].ProtoStellarRadius_inSolar <= ps_radius_MS_in_solar(mass)) ){
-                stage_increase = 1; // particle qualifies to become a ZAMS star
-                P[n].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(mass);
+            // Check whether the star can progress to the next state (including transition side effects such as swelling/clamping)
+            if(allow_stage_change)
+            {
+                // move from "no burn" to "burning at fixed Tc" phase when central temperature gets high enough for D ignition
+                if ( (stage==1) && (Tc >= 1.5e6) && ((All.Time-P[n].StellarAge) > DMAX(3.*dt, 1e-4/(UNIT_TIME_IN_MYR)) ) ){ // further check that the sink has been promoted at least a couple of timesteps and 100 yr ago, so that we don't start D burning immediately after forming the sink (relevant in low res cases)
+                    stage_increase = 1; // particle qualifies to the "fixed Tc burn" phase
+                }
+                // move from "burning at fixed Tc" to "variable Tc burn" phase when D runs out
+                if ( (stage==2) && (P[n].Mass_D <= 0) ){
+                    P[n].Mass_D = 0;
+                    stage_increase = 1; // particle qualifies to the "variable Tc burn" phase
+                }
+                // move from "variable Tc burn" to "shell burn" phase when radiation becomes strong enough to form a radiative zone
+                if ( (stage==3) && (t_KH/t_acc < 3.) ){
+                    stage_increase = 1; // particle qualifies to the "shell burn" phase
+                    P[n].ProtoStellarRadius_inSolar *= 3; //star swells due to the formation of radiative barrier
+                }
+                // move from "shell burn" to "main sequence" phase when the radius reaches the main sequence radius
+                if ( (stage<5) && (P[n].ProtoStellarRadius_inSolar <= ps_radius_MS_in_solar(mass)) ){
+                    stage_increase = 1; // particle qualifies to become a ZAMS star
+                    P[n].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(mass);
+                }
             }
         }
         else{ // the protostar is in the "pre-collapse" state, no internal evolution, just check if it can be promoted to the next stage
@@ -858,7 +861,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
                 stage_increase = 1; // particle qualifies to the "no burning stage"
             }
         }
-        if(stage_increase) {
+        if(stage_increase && allow_stage_change) {
             P[n].ProtoStellarStage += stage_increase;
             P[n].StellarAge = All.Time; // store the time of the last promotion
             if(P[n].ProtoStellarStage == 5) {P[n].ZAMS_Mass = P[n].Sink_Mass;} // store the mass at which we reached the main sequence
@@ -870,7 +873,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
 #ifdef SINGLE_STAR_FB_SNE
             // Check age and see if we need to blow up this star
             double age_Gyr = evaluate_stellar_age_Gyr(n);
-            if ( (P[n].Mass > 0) && (age_Gyr > stellar_lifetime_in_Gyr(n)) ) { // a sink already merged away (mass 0) is only awaiting removal: it must not be given a remnant stage and mass here
+            if ( (P[n].Mass > 0) && (age_Gyr > stellar_lifetime_in_Gyr(n)) && allow_stage_change ) { // a sink already merged away (mass 0) is only awaiting removal: it must not be given a remnant stage and mass here
                 P[n].ProtoStellarStage = 6; // time to explode
                 P[n].Mass_final = P[n].Sink_Mass; // record the final mass the star had
                 double n_stars_within_star_particle = 1; // allow for compact binary representations that might evolve differently

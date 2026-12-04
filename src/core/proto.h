@@ -22,7 +22,7 @@
 
 
 void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_file);
-int read_header_attributes_in_hdf5(char *fname);   /* 0 on success; nonzero if the file or its Header group cannot be opened */
+int read_header_attributes_in_hdf5(char *fname, int check_units = 0);   /* 0 on success; 1/2 if the file or its Header group cannot be opened; 3 on unit mismatch when check_units != 0 and RestartFlag == 2 */
 
 void output_compile_time_options(void);
 const char *compile_time_config_literal(void);              /* the Config.sh lines, one per line */
@@ -1208,7 +1208,7 @@ double single_star_jet_mdot(int n);
 double single_star_feedback_velocity_fortimestep(int n);
 #endif
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt);
+void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt, int allow_stage_change = 1);
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
 double ps_polytropic_index(int stage, double mdot, double mass);
 double ps_rhoc(double m, double n_ad, double r);

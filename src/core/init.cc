@@ -46,6 +46,9 @@ void init(void)
     set_cosmo_factors_for_current_time();
 
     if(RestartFlag != 1) {All.MinMassForParticleMerger = 0; All.MaxMassForParticleSplit = 0;}
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT)
+    if(RestartFlag != 1) {All.MeanGasParticleMass = 0;} /* 0 = not in the file header */
+#endif
 
     if(RestartFlag == 3 && RestartSnapNum < 0)
     {
@@ -553,7 +556,11 @@ void init(void)
 #endif
                     P[i].ZAMS_Mass = P[i].Sink_Mass; /* before the track update, whose lifetime test reads it */
 #endif
+#ifdef INPUT_READ_SINKPROPS
+                singlestar_subgrid_protostellar_evolution_update_track(i,0,0,0); /* stage and stage clock as read from the file: any promotion waits for the first step */
+#else
                 singlestar_subgrid_protostellar_evolution_update_track(i,0,0);
+#endif
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
                 calculate_individual_stellar_luminosity(P[i].Sink_Mdot, P[i].Sink_Mass, i);
 #endif
@@ -1234,9 +1241,18 @@ void init(void)
         double mpi_mass_tot; long mpi_Ngas; long Ngas_l = (long) N_gas;
         MPI_Allreduce(&mass_tot, &mpi_mass_tot, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(&Ngas_l, &mpi_Ngas, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
-        if(mpi_Ngas > 0) /* a gas-free run has no mean gas mass: keep the sink masses assigned above instead of a 0/0 */
+        double mpi_meanmass_read = 0; /* from the header of a snapshot (set on the ranks that read it): the value the run started with. The cells present now include spawned ones */
+        MPI_Allreduce(&All.MeanGasParticleMass, &mpi_meanmass_read, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(mpi_meanmass_read > 0)
+        {
+            All.MeanGasParticleMass = mpi_meanmass_read;
+        }
+        else if(mpi_Ngas > 0) /* a gas-free run has no mean gas mass: keep the sink masses assigned above instead of a 0/0 */
         {
             All.MeanGasParticleMass = mpi_mass_tot/( (double)mpi_Ngas );
+        }
+        if(All.MeanGasParticleMass > 0)
+        {
 #ifdef SINGLE_STAR_SINK_DYNAMICS
             if(RestartFlag==0){
                 for(i=0; i<NumPart; i++){
