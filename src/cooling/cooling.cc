@@ -981,11 +981,11 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     double u_step_fac = 1.1;
     int bracket_iter = 0, skip_rootfind = 0;
     while(du_net_upper * du_net_lower > 0 && bracket_iter<MAXITER){
-        if((u_lower <= All.MinEgySpec) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
+        if((u_lower <= u_min) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
         u_upper *= u_step_fac; 
         du_net_upper = cooling_rootfind_function(u_upper - u_old);
 	if(du_net*du_net_upper < 0){u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
-	u_lower = DMAX(u_lower/u_step_fac,All.MinEgySpec); // bound u_lower because we don't trust cooling function below this
+	u_lower = DMAX(u_lower/u_step_fac,u_min); // bound u_lower because we don't trust cooling function below this
         du_net_lower = cooling_rootfind_function(u_lower - u_old);
 	if(du_net*du_net_lower < 0){u_upper = u; du_net_upper = du_net; break;} // let u_lower an u_old be the brackets
         u_step_fac *= 1.1;
@@ -1009,7 +1009,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
                 printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, u_upper-u_old, u_lower-u_old, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
             }
             u = DMAX(u_min,u);
-        } else {u = All.MinEgySpec;}
+        } else {u = u_min;}
     }
 
     double specific_energy_codeunits_toreturn = u / UNIT_SPECEGY_IN_CGS;    /* in internal units */
