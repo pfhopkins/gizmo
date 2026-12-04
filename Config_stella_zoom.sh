@@ -37,6 +37,7 @@ GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP   % every ionising star solves every step,
 WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP    % receiver wake after feedback deposits (STL-183/STL-559): woken cells start on their own timestep
 RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED % receiver wake after feedback deposits (STL-183/STL-559): a deposit raises the receiver's signal speed
 RESOLVED_ISM_FB_AFTER_CLOSING_KICK      % feedback after the closing kick, hydro pass redone after SN/Ia deposits (Stella default, Uli 2026-12-02, STL-618; gku: deposit after the closing kick, no GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES)
+GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP   % table age lookups at each grid star's own lifetime fraction (Stella default, Uli 2026-12-04; STL-391, 392, 411)
 ## radiation (TreeCol)
 RT_USE_TREECOL_FOR_NH=12                % TreeCol columns in 12 HEALPix pixels from the gravity walk (gku: GALSF_RESOLVEDISM_TREECOL_PIXELS=12)
 NEED_HEALPIX                            % HEALPix pixel functions (stella_dev only)

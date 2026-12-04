@@ -31,6 +31,7 @@ ROUND1_FLAGS = ("GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION", "GALSF_RESOL
 
 
 def config_text(base="Config_stella_default.sh", drop=(), add=()):
+    drop = tuple(drop) + tuple(f for f in ROUND1_FLAGS if f not in add)  # round-1 switches only where a test adds them (some are Stella defaults)
     lines = [l for l in open(join(REPO, base)).read().splitlines() if not (l.split() and l.split()[0].split("=")[0] in drop)]
     return "\n".join(lines) + "\n# audit round-1 test\n" + "\n".join(add) + "\n"
 

@@ -209,7 +209,7 @@ with the data-layout message): continue such runs from a snapshot. Tallbox (no G
 - GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION (STL-403): SN, AGB and wind ejecta carry the star's birth composition in the
   net-yield form m_k += M_ej (X_star,k - X_init,k(Z)); total ejecta unchanged; a slot that would go below zero is set to zero,
   the sum restored by one factor and the clip logged once per event. Not combinable with GALSF_RESOLVEDISM_SN_SPAWN yet.
-- GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP (STL-391, 392, 411): every age lookup reads each grid star of the (M, Z) cell at
+- GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP (STL-391, 392, 411; Stella default since 2026-12-04, set in every Config_stella_*.sh): every age lookup reads each grid star of the (M, Z) cell at
   the same fraction of its own lifetime; photon tables stay log-averaged; v_wind nodes of 0 after a track's death are dead.
 - GALSF_RESOLVEDISM_PHOTOION_BILL_HE_ELECTRONS (STL-409): network 17 only; the photoionisation recombination bill uses
   n_e = n_H (1 + ABHE), as the network sets He+ in a flagged cell.
