@@ -47,7 +47,7 @@ void read_ic(char *fname)
     long i; int num_files, rest_files, ngroups, gr, filenr, primaryTask, lastTask, groupTaskIterator;
     double u_init, molecular_weight; char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE];
 
-    CPU_Step[CPU_MISC] += measure_time();
+    cpu_charge(CPU_MISC, measure_time());
 
 #ifdef CBE_INTEGRATOR
     /* Reset per-type VlasovMoments-loaded flags before any HDF5 open.
@@ -402,7 +402,7 @@ void read_ic(char *fname)
     gizmo_exit_bad_stop_if_requested("read_ic:done");   /* final all-rank drain (replaces the closing barrier) */
     if(ThisTask == 0) {printf("Reading done. Total number of particles :  %d%09d\n\n", (int) (All.TotNumPart / 1000000000), (int) (All.TotNumPart % 1000000000)); fflush(stdout);}
 
-    CPU_Step[CPU_SNAPSHOT] += measure_time();
+    cpu_charge(CPU_SNAPSHOT, measure_time());
 }
 
 
@@ -705,6 +705,8 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #ifdef SINK_PARTICLES
             for(n = 0; n < pc; n++) {P[offset + n].Sink_Mdot = *fp++;}
 #endif
+            break;
+
         case IO_R_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
             for(n = 0; n < pc; n++) {P[offset + n].ProtoStellarRadius_inSolar = *fp++;}
@@ -1262,7 +1264,12 @@ int read_file(char *fname, int readTask, int lastTask)
         {
             /* the reading task holds the file for the whole read: if it cannot open the file, its header or a particle
                group, every participant stops together at Checkpoint A (the header it sends on is then never used) */
-            if(read_header_attributes_in_hdf5(fname))
+            int hdr_rc = read_header_attributes_in_hdf5(fname, 1);
+            if(hdr_rc == 3)
+            {
+                read_status = 125; /* unit-mismatch message already printed by read_header_attributes_in_hdf5 */
+            }
+            else if(hdr_rc)
             {
                 printf("can't open file `%s' or its Header group for reading initial conditions.\n", fname); fflush(stdout);
                 read_status = 123;
@@ -2175,7 +2182,7 @@ void distribute_file(int nfiles, int firstfile, int firsttask, int lasttask, int
 
 
 
-int read_header_attributes_in_hdf5(char *fname)
+int read_header_attributes_in_hdf5(char *fname, int check_units)
 {
     hid_t hdf5_file, hdf5_headergrp, hdf5_attribute;
 
@@ -2258,6 +2265,39 @@ int read_header_attributes_in_hdf5(char *fname)
         hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Maximum_Mass_For_Cell_Split"); /* open it */
         H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MaxMassForParticleSplit); H5Aclose(hdf5_attribute);} /* read it and close */
 
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT)
+    if(H5Aexists(hdf5_headergrp, "Mean_Gas_Cell_Mass_Of_Initial_Conditions")) {
+        hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Mean_Gas_Cell_Mass_Of_Initial_Conditions");
+        H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MeanGasParticleMass); H5Aclose(hdf5_attribute);}
+#endif
+
+    int unit_mismatch_stop = 0;
+    if(check_units)
+    {
+        /* The file's data are in the code units of the run that wrote it. A snapshot restart continues that run, so
+           different units in the parameterfile would silently rescale everything read: stop cleanly through Checkpoint A.
+           Initial conditions may be reused on purpose with other units, so there this only warns. Files without the attributes are not checked. */
+        const char *unit_name[4] = {"UnitLength_In_CGS", "UnitMass_In_CGS", "UnitVelocity_In_CGS", "UnitMagneticField_In_Gauss"};
+        double unit_now[4] = {UNIT_LENGTH_IN_CGS, UNIT_MASS_IN_CGS, UNIT_VEL_IN_CGS, 0};
+        int n_units = 3, n_mismatch = 0;
+#ifdef MAGNETIC
+        unit_now[3] = All.UnitMagneticField_in_gauss; n_units = 4; /* the unit of the MagneticField dataset */
+#endif
+        for(int k = 0; k < n_units; k++)
+        {
+            if(H5Aexists(hdf5_headergrp, unit_name[k]) <= 0) {continue;}
+            double unit_file = 0; hdf5_attribute = H5Aopen_name(hdf5_headergrp, unit_name[k]); H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &unit_file); H5Aclose(hdf5_attribute);
+            if(fabs(unit_file - unit_now[k]) > 1.e-3 * fabs(unit_now[k]))
+                {printf("%s: %s: %s = %g in the file header, but %g from the parameterfile\n", (RestartFlag == 2) ? "ERROR" : "WARNING", fname, unit_name[k], unit_file, unit_now[k]); n_mismatch++;}
+        }
+        if(n_mismatch > 0)
+        {
+            printf("The file is in different code units than the parameterfile sets: its contents %s.\n", (RestartFlag == 2) ? "would be misread. Fix the parameterfile (or the header attributes, if they are what is wrong)" : "are read as if they were in the parameterfile's units");
+            fflush(stdout);
+            if(RestartFlag == 2) {unit_mismatch_stop = 1;}
+        }
+    }
+
     H5Gclose(hdf5_headergrp);
     H5Fclose(hdf5_file);
 #if H5_VERSION_GE(1,8,0) && !defined(H5_USE_16_API)
@@ -2265,7 +2305,7 @@ int read_header_attributes_in_hdf5(char *fname)
 #else
     H5Eset_auto(old_func, old_client_data);
 #endif
-    return 0;
+    return unit_mismatch_stop ? 3 : 0;
 }
 
 

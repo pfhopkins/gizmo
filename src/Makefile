@@ -113,6 +113,8 @@ include $(HOME_GIZMO)
 SYSTYPE := "$(patsubst "%",%,$(SYSTYPE))"
 else
 include Makefile.systype
+## a selected line with a trailing comment (SYSTYPE="X"     # ...) keeps the spaces before '#'; strip them or no block matches
+SYSTYPE := $(strip $(SYSTYPE))
 endif
 
 ifneq ($(HOME_GIZMO),)
@@ -153,30 +155,61 @@ endif
 
 #----------------------------------------------------------------------------------------------
 ifeq ($(SYSTYPE),"Vista")
+## Vista (TACC), "gh" / "gh-dev" queues: one Grace CPU (72 Arm Neoverse-V2 cores, aarch64) + one GH200 GPU (Hopper, sm_90,
+## NVLink-C2C coherent with the CPU memory) per node, Kokkos CUDA backend. Device TUs (GPU_OBJS) are compiled by nvcc_wrapper
+## with nvc++ (the NVIDIA HPC compiler that mpicxx wraps) as host compiler; host TUs and the link use mpicxx.
+## The same module set as "Horizon_GPU". Load modules ONE AT A TIME, in this order:
+##   nvidia/26.9 cuda/13.3 openmpi/5.0.11 ucc hdf5/1.14.6     (+ cmake/3.31.5 to build Kokkos)
+## (In a non-interactive shell -- a script, a batch job -- the `module` function can print the swaps and change nothing;
+##  `eval "$($LMOD_CMD bash load <module>)"` always works.)
+## Not the older default stack: openmpi/5.0.8's mpicxx runs nvc++ 25.5, whose front end hangs (> 1 h at 100% CPU, measured)
+## on gravity/gpu_morton.cc and gravity/gpu_topology_build.cc with Kokkos 4.7. And not TACC's kokkos/4.5.01-cuda module: it
+## has no OpenMP host backend (Serial + CUDA only), so every Kokkos host-space loop -- tree-build initialisation, the host
+## route of the spatial index, ... -- runs on one core per rank.
+## So each user builds Kokkos 4.7.01 once, into $WORK (login node, ~10 min; VISTA_KOKKOS_CUDA_DIR below is its install prefix),
+## with the modules above:
+##   KV=4.7.01; mkdir -p $WORK/apps/src && cd $WORK/apps/src
+##   git clone --branch $KV --depth 1 https://github.com/kokkos/kokkos.git kokkos-$KV
+##   export NVCC_WRAPPER_DEFAULT_COMPILER=nvc++
+##   cmake -S kokkos-$KV -B kokkos-$KV/build-cuda-omp-gh200 -DCMAKE_BUILD_TYPE=Release \
+##     -DCMAKE_INSTALL_PREFIX=$WORK/apps/kokkos/$KV-cuda-omp-gh200 \
+##     -DCMAKE_CXX_COMPILER=$WORK/apps/src/kokkos-$KV/bin/nvcc_wrapper -DCMAKE_CXX_STANDARD=17 \
+##     -DCMAKE_CXX_FLAGS=-arch=sm_90 -DKokkos_ENABLE_SERIAL=ON -DKokkos_ENABLE_OPENMP=ON -DKokkos_ENABLE_CUDA=ON \
+##     -DKokkos_ARCH_HOPPER90=ON -DKokkos_ARCH_ARMV9_GRACE=ON
+##   cmake --build kokkos-$KV/build-cuda-omp-gh200 -j 8 && cmake --install kokkos-$KV/build-cuda-omp-gh200
+## (-DCMAKE_CXX_FLAGS=-arch=sm_90 is needed because nvcc_wrapper's default sm_70 is rejected by CUDA 13.)
+## There is no fftw3 module for nvidia/26.9, so FFTW 3.3.10 (MPI + single precision, which PMGRID needs) is built once into
+## $WORK (login node, a few minutes; nvc cannot compile its planner.c, so gcc compiles it and mpicc supplies the MPI headers --
+## OMPI_CC must stay exported through make, not only configure, or the mpi/ objects go to nvc):
+##   cd $WORK/apps/src && curl -O https://www.fftw.org/fftw-3.3.10.tar.gz && tar xzf fftw-3.3.10.tar.gz && cd fftw-3.3.10
+##   export OMPI_CC=gcc
+##   for prec in "" "--enable-float"; do mkdir -p build$prec && (cd build$prec && CC=gcc MPICC=mpicc ../configure \
+##     --prefix=$WORK/apps/fftw3/3.3.10 --enable-shared --enable-mpi --enable-openmp --enable-threads $prec && make -j8 && make install); done
+## Login nodes have no GPU driver, so libcuda is linked from the toolkit's stub directory, which is deliberately not on the
+## run-time path: the compute nodes supply the real driver (CUDA 13 needs an R580+ driver there).
+## The "gb" queue (Grace-Blackwell GB200 nodes) is the hardware of "Horizon_GPU": build with that SYSTYPE and point
+## HORIZON_KOKKOS_CUDA_DIR / HORIZON_FFTW_DIR at a Kokkos built as above with -arch=sm_100 -DKokkos_ARCH_BLACKWELL100=ON and
+## at this FFTW (an exported SYSTYPE in the environment overrides Makefile.systype).
+## Submit with idev/sbatch to gh-dev or gh and launch with ibrun. Set UCX_TLS=^xpmem in the job environment (the same UCX
+## runtime as Horizon, where xpmem corrupted same-node MPI messages beyond ~16 KiB). One GPU per node: with several ranks per
+## node, leave KOKKOS_MAP_DEVICE_ID_BY unset so they share it, and give each rank its own block of cores.
 CC       =  mpicc
 CXX      =  mpicxx -std=c++17
 FC       =  mpif90
-OPTIMIZE = -O2 -Wall
+OPTIMIZE = -O2 -tp neoverse-v2 -Wall
 ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
 OPTIMIZE += -fopenmp
 endif
-## Kokkos GPU offload for cooling.cc (and future GPU-ported files).
-## cooling.cc and eos/eos.cc are compiled via nvcc_wrapper → nvcc for device code.
-## TACC's kokkos/4.5.01-cuda module sets TACC_KOKKOS_DIR/INC/LIB/BIN.
-## We set flags manually (no Makefile.kokkos — TACC's Kokkos is CMake-installed).
-## Load modules: nvidia/25.9 cuda kokkos/4.5.01-cuda openmpi hdf5/2.0.0 fftw3
-##   (+ sundials/7.5.0 for CHIMES; Grackle has no module: build it once and point GRACKLE_PATH at its install)
-KOKKOS_PATH    = $(TACC_KOKKOS_DIR)
-## Compile flags: Kokkos includes + CUDA relaxed-constexpr/lambda extensions + sm_90 arch
-KOKKOS_CPPFLAGS = -I$(TACC_KOKKOS_INC)
+VISTA_KOKKOS_CUDA_DIR ?= $(WORK)/apps/kokkos/4.7.01-cuda-omp-gh200
+VISTA_FFTW_DIR ?= $(WORK)/apps/fftw3/3.3.10
+KOKKOS_PATH     = $(VISTA_KOKKOS_CUDA_DIR)
+KOKKOS_CPPFLAGS = -I$(VISTA_KOKKOS_CUDA_DIR)/include
 KOKKOS_CXXFLAGS = --expt-relaxed-constexpr --expt-extended-lambda -arch=sm_90
-## Link flags: Kokkos libs (core + containers) + CUDA runtime
-KOKKOS_LDFLAGS  = -L$(TACC_KOKKOS_LIB) -Wl,-rpath,$(TACC_KOKKOS_LIB) -L$(TACC_CUDA_LIB) -Wl,-rpath,$(TACC_CUDA_LIB)
+KOKKOS_LDFLAGS  = -L$(VISTA_KOKKOS_CUDA_DIR)/lib64 -Wl,-rpath,$(VISTA_KOKKOS_CUDA_DIR)/lib64 -L$(TACC_CUDA_LIB) -Wl,-rpath,$(TACC_CUDA_LIB) -L$(TACC_CUDA_LIB)/stubs
 KOKKOS_LIBS     = -lkokkoscore -lkokkoscontainers -lcudart -lcuda
-## nvcc_wrapper reads NVCC_WRAPPER_DEFAULT_COMPILER as its host compiler.
-## Set it to mpicxx so nvcc_wrapper → nvcc -ccbin mpicxx, bringing in MPI headers/libs.
+## nvcc_wrapper reads NVCC_WRAPPER_DEFAULT_COMPILER as its host compiler: mpicxx, so device TUs see the MPI headers.
 export NVCC_WRAPPER_DEFAULT_COMPILER = mpicxx
-GPU_CXX    = $(TACC_KOKKOS_BIN)/nvcc_wrapper --std=c++17
+GPU_CXX    = $(VISTA_KOKKOS_CUDA_DIR)/bin/nvcc_wrapper --std=c++17
 GPU_CFLAGS = $(KOKKOS_CPPFLAGS) $(KOKKOS_CXXFLAGS)
 GPU_LDFLAGS = $(KOKKOS_LDFLAGS)
 ifeq (CHIMES,$(findstring CHIMES,$(CONFIGVARS)))
@@ -199,13 +232,12 @@ endif
 endif
 MKL_INCL = #-I$(TACC_MKL_INC)
 MKL_LIBS = #-L$(TACC_MKL_LIB) -lmkl_rt
-FFTW_INCL= -I$(TACC_FFTW3_INC)
-FFTW_LIBS= -L$(TACC_FFTW3_LIB)
+FFTW_INCL= -I$(VISTA_FFTW_DIR)/include
+FFTW_LIBS= -L$(VISTA_FFTW_DIR)/lib -Wl,-rpath,$(VISTA_FFTW_DIR)/lib
 HDF5INCL = -I$(TACC_HDF5_INC) -DH5_USE_16_API
 HDF5LIB  = -L$(TACC_HDF5_LIB) -lhdf5 -lz
 MPICHLIB = #
 OPT     += -DHDF5_DISABLE_VERSION_CHECK
-## submit to 'gh' or 'gh-dev' queue on Vista (NVIDIA Grace Hopper H200, sm_90)
 endif
 
 
@@ -730,6 +762,18 @@ OPT     += -DHDF5_DISABLE_VERSION_CHECK
 ifeq (,$(findstring GPU_COOLING_IN_PLACE_BATCH_CELLS,$(CONFIGVARS)))
 OPT     += -DGPU_COOLING_IN_PLACE_BATCH_CELLS=1048576
 endif
+## the GPU reads pageable memory in place here (address translation services over the coherent link): the particle records in Grace memory with a host preferred-location hint run a
+## 36M-cell zoom 9-13% faster per step than CUDA managed storage (measured, repeated); a Config that sets the token keeps its own value.
+## TEMPORARY host placement: goes when the host loops reading the particle records run on the device (priced together with device storage)
+ifeq (,$(findstring GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY,$(CONFIGVARS)))
+OPT     += -DGPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1
+endif
+## the tree arrays the host builds and installs the import into, host-preferred: GPU runs 1.9-6.4% faster here (FIF, fire2ics,
+## FIRE-big; measured). TEMPORARY host placement until the tree build and import install run on the device (priced together with
+## device placement of these arrays); never on Frontier (lost there)
+ifeq (,$(findstring GPU_TREE_HOST_ARRAYS_HOST_PREFERRED,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_HOST_ARRAYS_HOST_PREFERRED=1
+endif
 endif
 
 
@@ -1242,6 +1286,9 @@ OBJS    += eos/aneos.o
 INCL    += eos/aneos.h
 endif
 
+# cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
+GPU_OBJS += system/timing_breakdown.o
+
 # nuclear reaction network — nuclear.o is GPU-compiled; physics functions are header-only
 # (nuclear_physics_functions.h, included by nuclear.cc) so no separate physics .o is needed.
 ifeq (NUCLEAR_NETWORK,$(findstring NUCLEAR_NETWORK,$(CONFIGVARS)))
@@ -1328,6 +1375,21 @@ LIBS = $(HDF5LIB) -g $(MPICHLIB) \
 	   $(FFTW_LIBS) $(FFTW_LIBNAMES) -lm $(GRACKLELIBS) $(CHIMESLIBS) $(SKYNETLIBS) $(TORCHLIBS) $(HYPRE_LIBS) $(MKL_LIBS)
 LIBS += -pthread  # std::mutex in the host timer core
 
+
+# `make` first checks that every active Config.sh option is read by some source file, then builds;
+# `make build` builds without the check. check and build run one after the other, also under -j.
+PYTHON = python3
+all:
+	@$(MAKE) --no-print-directory check
+	@$(MAKE) --no-print-directory build
+
+check:
+	@if command -v $(PYTHON) >/dev/null 2>&1; then $(PYTHON) buildsystem/check_config_flags.py . $(CONFIG); \
+	else echo "warning: $(PYTHON) not found, skipping the Config.sh option check"; fi
+
+build: $(EXEC)
+
+.PHONY: all check build clean
 
 $(EXEC): $(OBJS) $(GPU_OBJS)
 	$(CXX) $(OPTIMIZE) $(GPU_LDFLAGS) $(OBJS) $(GPU_OBJS) $(KOKKOS_LIBS) $(LIBS) -o $(EXEC)
@@ -1432,6 +1494,8 @@ system/gpu_particles_arena.o: system/gpu_particles_arena.cc $(INCL) $(CONFIG) co
 system/kokkos_mem_telemetry.o: system/kokkos_mem_telemetry.cc $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 system/timer_kokkos.o: system/timer_kokkos.cc system/timer.h $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+system/timing_breakdown.o: system/timing_breakdown.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_gravity_tree.o: gravity/gpu_gravity_tree.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

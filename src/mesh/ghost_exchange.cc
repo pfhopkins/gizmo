@@ -705,8 +705,10 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
    them with two typed Alltoallv calls (P always; CellP only when gas exists
    globally) with element-unit counts. Used by BOTH import impls (materialising
    ghosts at &P[NumPart]) and ghost_refresh_values() (overwriting existing ghost
-   slots at &P[NumPart_before_ghost]). Verbose per-impl diagnostics stay at the call
-   sites; only the pack and the transport are factored here.
+   slots at &P[NumPart_before_ghost]). ghost_refresh_values_compact() passes a
+   compact record instead: one Alltoallv of rec->bytes per slot, always received into
+   staging and unpacked by the record into the existing ghost slots. Verbose per-impl
+   diagnostics stay at the call sites; only the pack and the transport are factored here.
 
    The payload is carried in rounds rather than staged whole. A crowded step exports
    a large multiple of a rank's own particles -- a near-all-active FIF step asked for
@@ -726,16 +728,21 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                                   const int *send_count, const int *send_disp,
                                                   struct particle_data *dst_P,
                                                   struct gas_cell_data *dst_CellP,
-                                                  const int *recv_count, const int *recv_disp)
+                                                  const int *recv_count, const int *recv_disp,
+                                                  const struct ghost_compact_record *rec)
 {
     GIZMO_TIMER_FUNCTION();
-    const size_t slot_bytes = sizeof(struct particle_data) + sizeof(struct gas_cell_data);
+    /* rec, when given, carries only a compact record per slot (a value refresh of a few
+       fields of gas cells): packed by rec->pack, always received into staging and
+       unpacked into the ghost slots by rec->unpack. Otherwise each slot is the whole
+       particle and cell. */
+    const size_t slot_bytes = rec ? rec->bytes : sizeof(struct particle_data) + sizeof(struct gas_cell_data);
     /* Where the particle storage is CUDA managed memory, MPI does not write it directly: each round is received
        into host staging and copied in (gizmo_particle_storage_needs_staged_mpi_receive).  Elsewhere the round is
        received in place, as it always was. */
-    const int recv_staged = gizmo_particle_storage_needs_staged_mpi_receive();
-    const int recv_cellp = recv_staged && (All.TotN_gas > 0);
-    const int staging_blocks = 2 + (recv_staged ? 1 : 0) + (recv_cellp ? 1 : 0) + 4 + (recv_staged ? 1 : 0);
+    const int recv_staged = rec ? 1 : gizmo_particle_storage_needs_staged_mpi_receive();
+    const int recv_cellp = !rec && recv_staged && (All.TotN_gas > 0);
+    const int staging_blocks = (rec ? 1 : 2) + (recv_staged ? 1 : 0) + (recv_cellp ? 1 : 0) + 4 + (recv_staged ? 1 : 0);
 
     /* How many slots per peer a round may carry. Sized from the room this rank has
        now, shared out over the peers a round touches, and reduced to what the
@@ -788,13 +795,15 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             first_recv_round += (recv_count[t] < slots_per_peer) ? recv_count[t] : slots_per_peer;
         }
         const size_t first_slots = (size_t) (first_round > 0 ? first_round : 1);
-        staging_bytes = gizmo_mymalloc_rounded_size(first_slots * sizeof(struct particle_data))
-                      + gizmo_mymalloc_rounded_size(first_slots * sizeof(struct gas_cell_data));
+        staging_bytes = rec ? gizmo_mymalloc_rounded_size(first_slots * rec->bytes)
+                            : gizmo_mymalloc_rounded_size(first_slots * sizeof(struct particle_data))
+                              + gizmo_mymalloc_rounded_size(first_slots * sizeof(struct gas_cell_data));
         /* the per-peer count and offset arrays (four, five when staged) are taken before the round's buffers */
         staging_bytes += (size_t) (4 + (recv_staged ? 1 : 0)) * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
         if(recv_staged) {
             const size_t first_recv_slots = (size_t) (first_recv_round > 0 ? first_recv_round : 1);
-            staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct particle_data));
+            if(rec) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * rec->bytes);}
+            else {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct particle_data));}
             if(recv_cellp) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct gas_cell_data));}
         }
         short_local = gizmo_alloc_fits_this_rank(staging_bytes, staging_blocks) ? 0 : 1;
@@ -846,7 +855,7 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        has grown by a quarter since the last word -- the same gating the tree's own
        transport report uses, so a run that never needs a second round says this once
        and a run growing toward one shows it coming. */
-    if(ThisTask == 0)
+    if(ThisTask == 0 && !rec)   /* compact refreshes are a small fraction of an import's load: not reported */
     {
         static int last_rounds_reported = -1;
         static long long last_heaviest_reported = 0;
@@ -891,6 +900,49 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         }
 
         const size_t staging_slots = (size_t) (staged > 0 ? staged : 1);
+        if(rec) {
+            const size_t rb = rec->bytes;
+            char *send_rec = (char *) mymalloc("gx_fwd_sR", staging_slots * rb);
+#ifdef _OPENMP
+#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged))
+#endif
+            for(int t = 0; t < NTask; t++)
+            {
+                if(round_send_count[t] <= 0) {continue;}
+                const int *home = send_home_idx + send_disp[t] + taken;
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+                for(int k = 0; k < round_send_count[t]; k++)
+                {
+                    const int j = home[k];
+                    char *dst = send_rec + (size_t) (round_send_disp[t] + k) * rb;
+                    if(j < 0) {memset(dst, 0, rb); continue;}   /* an unclaimed slot, as in the whole-slot path */
+                    rec->pack(j, dst);
+                }
+            }
+            int staged_total = 0;
+            for(int t = 0; t < NTask; t++) {staged_disp[t] = staged_total; staged_total += round_recv_count[t];}
+            char *recv_rec = (char *) mymalloc("gx_fwd_rR", (size_t) (staged_total > 0 ? staged_total : 1) * rb);
+            gizmo_mpi_alltoallv_typed(send_rec, round_send_count, round_send_disp,
+                                      recv_rec, round_recv_count, staged_disp, rb, MPI_COMM_WORLD);
+            const int slot_base = (int) (dst_P - P);   /* the delivered pool's first slot in P/CellP */
+#ifdef _OPENMP
+#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged_total))
+#endif
+            for(int t = 0; t < NTask; t++)
+            {
+                if(round_recv_count[t] <= 0) {continue;}
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+                for(int k = 0; k < round_recv_count[t]; k++)
+                    {rec->unpack(slot_base + round_recv_disp[t] + k, recv_rec + (size_t) (staged_disp[t] + k) * rb);}
+            }
+            myfree(recv_rec);
+            myfree(send_rec);
+            continue;
+        }
         struct particle_data *send_P = (struct particle_data *) mymalloc("gx_fwd_sP",
             staging_slots * sizeof(struct particle_data));
         struct gas_cell_data *send_CellP = (struct gas_cell_data *) mymalloc("gx_fwd_sC",
@@ -1023,8 +1075,8 @@ struct gx_query_t {
  * THREADING (host): the sender-query loop and the received-envelope walk are both
  * `omp parallel for` — per-thread export sink and per-thread send buffers on the sender,
  * pre-sized per-envelope candidate slots on the receiver, so each thread writes only its own
- * index.  The walker's lazy node drift is the one shared mutation and is serialized under
- * critical(_modebdrift_).  The candidates' drift is threaded over distinct particles
+ * index.  The walker's lazy node drift is the one shared mutation, each node drifted under its own lock
+ * (tree_node_bring_current).  The candidates' drift is threaded over distinct particles
  * (gx_send_set_accept_rows), and so is the accept, each row compacting only its own list;
  * merge and send-set emission run serially, which keeps the resulting SET order-independent
  * and therefore deterministic across thread counts.
@@ -1075,7 +1127,7 @@ static void gx_walk_export_discover(
      * THREADED, following the same shape the runner uses: the topleaf map is built once
      * and READ-ONLY during the walk (shared); each thread uses its own ModeBExportSink + its own
      * per-peer send buffers; the walker's node lazy-drift is race-safe (omp
-     * critical(_modebdrift_) + release/acquire).  Merge is serial.  The routed SET is
+     * per-node locks + release/acquire).  Merge is serial.  The routed SET is
      * unchanged (order-independent bitmap); only per-peer envelope ORDER differs (D6: FP-reorder only). */
     const ModeBTopleafMap &map = mode_b_topleaf_map_current();
     std::vector<std::vector<struct gx_export_envelope_t>> send(NTask);
@@ -1682,7 +1734,7 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
 
     /* === Step 6: pack and Alltoallv particles + cells, then home_idx === */
     gx_pack_and_forward_particle_exchange(send_home_idx, send_count, send_disp,
-                                          &P[NumPart], &CellP[NumPart], recv_count, recv_disp);
+                                          &P[NumPart], &CellP[NumPart], recv_count, recv_disp, NULL);
 
     /* Update counts now so home_idx receive can land at &P[NumPart_before_ghost+...] */
     NumGhostParticles = total_recv;
@@ -1903,7 +1955,7 @@ static inline void ghost_refresh_make_device_visible(int ghost_base, int ghost_c
     (void)ghost_base; (void)ghost_count;
 }
 
-int ghost_refresh_values(void)
+static int ghost_refresh_values_with(const struct ghost_compact_record *rec)
 {
     GIZMO_TIMER_FUNCTION();
     /* Fail-closed guards (production callers fall back to full cleanup+reimport).
@@ -1923,6 +1975,9 @@ int ghost_refresh_values(void)
         if(NumPart != NumPart_before_ghost + NumGhostParticles ||
            recv_tot != (long long)NumGhostParticles ||
            send_tot != (long long)ghost_send_home_count) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+        /* A compact record carries no positions or kernel radii: it may only refresh a pool
+           already current to this time, so nothing it leaves out can have moved. */
+        if(rec && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
     }
     /* The transport below is collective, and so is the caller's fallback (a
        cleanup + re-import): every rank refreshes or none does. */
@@ -1943,7 +1998,7 @@ int ghost_refresh_values(void)
     gx_pack_and_forward_particle_exchange(ghost_send_home_idx,
                                           ghost_wb_send_count, ghost_wb_send_disp,
                                           &P[NumPart_before_ghost], &CellP[NumPart_before_ghost],
-                                          ghost_wb_recv_count, ghost_wb_recv_disp);
+                                          ghost_wb_recv_count, ghost_wb_recv_disp, rec);
     /* The refresh re-packed at the current time, so the pool is current to it --
        re-stamp, or the guarantee would lag the pool it describes. Withheld when the
        advance did not complete, for the same reason the import path withholds it. */
@@ -1951,6 +2006,8 @@ int ghost_refresh_values(void)
     ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
     return GHOST_REFRESH_OK;
 }
+int ghost_refresh_values(void) {return ghost_refresh_values_with(NULL);}
+int ghost_refresh_values_compact(const struct ghost_compact_record *rec) {return ghost_refresh_values_with(rec);}
 
 /* Import-epoch accessor (see g_ghost_provenance_epoch): read by the hydro
    corridor, which fast-paths a value-refresh only when the live pool's epoch

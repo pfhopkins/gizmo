@@ -100,7 +100,7 @@ void savepositions(int num)
     char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE], outputdir[DEFAULT_PATH_BUFFERSIZE_TOUSE];
     int n, filenr, gr, ngroups, primaryTask, lastTask;
 
-    CPU_Step[CPU_MISC] += measure_time();
+    cpu_charge(CPU_MISC, measure_time());
 
 #ifdef CHIMES_REDUCED_OUTPUT
     if (num % N_chimes_full_output_freq == 0) {Chimes_incl_full_output = 1;} else {Chimes_incl_full_output = 0;}
@@ -220,7 +220,7 @@ void savepositions(int num)
 
         All.Ti_lastoutput = All.Ti_Current;
 
-        CPU_Step[CPU_SNAPSHOT] += measure_time();
+        cpu_charge(CPU_SNAPSHOT, measure_time());
 }
 
 #ifdef FOF
@@ -234,7 +234,7 @@ void savepositions(int num)
         if(ThisTask == 0)
             printf("done with group catalogue.\n");
 
-        CPU_Step[CPU_FOF] += measure_time();
+        cpu_charge(CPU_FOF, measure_time());
     }
 #endif
 
@@ -249,7 +249,7 @@ void savepositions(int num)
         if(ThisTask == 0)
             printf("done with power spectra.\n");
 
-        CPU_Step[CPU_MISC] += measure_time();
+        cpu_charge(CPU_MISC, measure_time());
     }
 #endif
 
@@ -5416,6 +5416,10 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MinMassForParticleMerger); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "Maximum_Mass_For_Cell_Split", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MaxMassForParticleSplit); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT)
+    hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "Mean_Gas_Cell_Mass_Of_Initial_Conditions", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
+    H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MeanGasParticleMass); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
+#endif
 
     hdf5_dataspace = H5Screate(H5S_SIMPLE); H5Sset_extent_simple(hdf5_dataspace, 1, adim, NULL);
     hdf5_attribute = H5Acreate(handle, "Fixed_ForceSoftening_Keplerian_Kernel_Extent", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);

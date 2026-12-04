@@ -16,6 +16,34 @@
 #ifndef HYDRO_PAIR_TYPES_H
 #define HYDRO_PAIR_TYPES_H
 
+/* What one call of the hydro pair function (hydro_accumulate_neighbor) computes:
+   the full hydro pass, or the first / a later transport sub-step (TRANSPORT_SUBCYCLE). */
+#define HYDRO_PAIR_HYDRO_PASS     0
+#define HYDRO_PAIR_SUBSTEP_FIRST  1
+#define HYDRO_PAIR_SUBSTEP_LATER  2
+/* Later sub-steps may skip the reconstruction and Riemann solve only where nothing they
+   feed into the transport fluxes changes between sub-steps: not with MFV (each sub-step's
+   mass flux carries cosmic rays across the face), not with cooling inside the sub-steps
+   (it changes the pressure and sound speed), not in GR. Elsewhere every sub-step is a
+   first sub-step. With MFM+GALSF the solve sets the pair signal speed, which the first
+   sub-step then keeps for the later ones. */
+#if defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+#define HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
+#endif
+
+/* With per-cell transport sub-step levels the rows of the sub-steps' shared list are sorted by how often each cell
+   updates: the rows from row_end[c-1] (0 for c = 0) up to row_end[c] update once every 2^c sub-steps, each update
+   covering min(2^c, sub_steps_left) sub-steps of the cell's own step. n_classes = 0: every row updates on every sub-step. */
+#define TRANSPORT_LEVEL_MAX_CLASSES 31
+struct transport_level_rows {int n_classes; int sub_steps_left; int row_end[TRANSPORT_LEVEL_MAX_CLASSES];};
+KOKKOS_INLINE_FUNCTION int transport_level_span_of_row(const struct transport_level_rows &rows, int aa)
+{
+    if(rows.n_classes <= 0) {return 1;}
+    int c = 0; while(c < rows.n_classes - 1 && aa >= rows.row_end[c]) {c++;}
+    const int stride = 1 << c;
+    return (stride < rows.sub_steps_left) ? stride : rows.sub_steps_left;
+}
+
 #ifndef HLL_DIFFUSION_COMPROMISE_FACTOR
 #ifdef MAGNETIC
 #define HLL_DIFFUSION_COMPROMISE_FACTOR 1.1

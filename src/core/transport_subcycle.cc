@@ -17,15 +17,22 @@
 #include "../mesh/neighbor_list.h"
 #include "../hydro/hydro_structs.h"
 #include "../hydro/compute_finitevol_faces_functions.h"
+#include "../hydro/hydro_pair_types.h"
 extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
-                               int, int *, int, int64_t *, int *, int64_t, void *);
+                               int, int *, int, int64_t *, int *, int64_t, void *, int, double *, struct transport_level_rows);
 
 #ifdef TRANSPORT_SUBCYCLE
 
 #include "transport_subcycle.h"
 #include "../mesh/ghost_symlist_lifecycle.h"   /* gizmo_gradients_prep_symlist (topology build) */
-#include "../radiation/rt_direct_ray_transport_functions.h"
-#include "../radiation/rt_diffusion_explicit_functions.h"
+#include "../mesh/ghost_writeback.h"
+#include "../mesh/ghost_writeback_ops.h"
+
+/* The first sub-step's pair evaluation can raise wake-ups on neighbours that are ghost
+   copies; their owners take the largest, as after the hydro pass. */
+GHOST_WRITEBACK_BUNDLE_BEGIN(transport_substep)
+    GHOST_WRITEBACK_PARTICLE_MAX(wakeup)
+GHOST_WRITEBACK_BUNDLE_END(transport_substep)
 
 /* The sub-steps run on the topology the hydro pass already built -- its active-gas list, its
  * gas ghost pool and its shared symmetric list -- whenever nothing between the end of
@@ -131,11 +138,21 @@ static int transport_subcycle_reuse_kept_topology(void)
  * symmetric gas list, gizmo_sym_*): the hydro pass's, when it was kept and is still valid,
  * else built here, after every particle-set mutation of the window above. Freed after the
  * loop (run.cc: gizmo_sym_neighbor_list_free + ghost_exchange_cleanup). */
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+static void transport_level_assign(void);   /* per-cell sub-step levels: below */
+#endif
 void transport_subcycle_prepare_topology(void)
 {
-    if(transport_subcycle_reuse_kept_topology()) {return;}
-    const double gsl_safety = gizmo_ghost_safety_factor();
-    gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);   /* the sub-steps read only the host list */
+    cpu_charge(CPU_MISC, measure_time());
+    if(!transport_subcycle_reuse_kept_topology())
+    {
+        const double gsl_safety = gizmo_ghost_safety_factor();
+        gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);   /* the sub-steps read only the host list */
+    }
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    transport_level_assign();
+#endif
+    cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
 }
 
 /* ======================================================================================== */
@@ -146,15 +163,23 @@ void transport_subcycle_prepare_topology(void)
 
 
 /* ===== INITIAL OPERATIONS (zero rate arrays) ===== */
-void transport_flux_initial_operations(void)
+/* n_rows: the cells updating at this sub-step are the first n_rows rows of the shared list (with per-cell levels;
+   otherwise every active gas cell) */
+void transport_flux_initial_operations(int n_rows)
 {
     int k;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    for(int aa = 0; aa < n_rows; aa++) {
+        int i = gizmo_sym_active_indices[aa];
+#else
+    (void)n_rows;
     for(int i : ActiveParticleList) {
+#endif
         if(P[i].Type != 0 || P[i].Mass <= 0) continue;
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
         for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_E_gamma[k] = 0;
 #endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX)
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_Flux[k] = {};
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_INFRARED)
@@ -178,19 +203,443 @@ void transport_flux_initial_operations(void)
 }
 
 
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+/* The gas-cell fields a sub-step's kick changes that a neighbour's pair evaluation reads:
+   all the later sub-steps' ghost refresh has to carry. Everything else a pair reads is
+   fixed for the step. (With cooling inside the sub-steps the thermal and chemical state
+   changes too, and the whole cells are refreshed.) A change to what the pair functions
+   read from a neighbour must be made here as well: e.g. the neighbour's Eddington tensor
+   ET, read by the M1 flux only without RT_ENHANCED_NUMERICAL_DIFFUSION (always defined in
+   rt_diffusion_explicit_functions.h), so never carried for the flux; it is carried only for
+   the gradient refresh with FLD/OTVET (RT_COMPGRAD_ET_IN_NGB_LOOP), which differences it. With the
+   gradient refresh (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) the fields it recomputes are sent
+   after it instead (transport_gradient_ghost_fields), so this record carries what that
+   refresh reads of the neighbours. */
+template <typename Visit>
+static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit &&visit)
+{
+#ifdef COSMIC_RAY_FLUID
+    visit(c.CosmicRayEnergyPred); visit(c.CosmicRayFluxPred); visit(c.CosmicRayEnergy);
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    visit(c.CosmicRay_Number_in_Bin); visit(c.Flux_Number_to_Energy_Correction_Factor);
+#endif
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    visit(c.CosmicRayAlfvenEnergyPred); visit(c.CosmicRayDiffusionCoeff);
+#endif
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_E_gamma_Pred);
+#ifndef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+    visit(c.Rad_Kappa);
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
+#endif
+#endif
+#ifdef RT_EVOLVE_FLUX
+    visit(c.Rad_Flux_Pred);
+#endif
+#ifdef RT_EVOLVE_INTENSITIES
+    visit(c.Rad_Intensity_Pred);
+#endif
+#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
+    visit(c.ET);   /* the kick's Eddington tensors: the gradient refresh differences the neighbours' ET-weighted energies */
+#endif
+#endif
+    (void)c; (void)visit;
+}
+static size_t transport_substep_ghost_record_bytes(void)
+{
+    static struct gas_cell_data probe;
+    size_t bytes = 0;
+    transport_substep_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
+    return bytes;
+}
+static void transport_substep_ghost_pack(int index, char *dst)
+{
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, transport_substep_ghost_record_bytes()); return;}
+    transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+}
+static void transport_substep_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+}
+#endif
+
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+/* The fields the gradient refresh before a sub-step rewrites (hydro_transport_gradients_refresh:
+   transported-field gradients, opacities and the temperatures their call floors, flux limiters,
+   cosmic-ray diffusion coefficients) that a neighbour's pair evaluation reads, i.e. what the ghost
+   copies need after it; the kick's opacities and temperatures reach the ghosts here too. A change to
+   what the pair functions read from a neighbour must be made here as well. */
+template <typename Visit>
+static inline void transport_gradient_ghost_fields(struct gas_cell_data &c, Visit &&visit)
+{
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    visit(c.CosmicRayDiffusionCoeff);   /* cosmic-ray pair flux (kappa_j); evolved, and carried above, with scattering waves */
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_Kappa);                 /* radiation pair fluxes (optical depth, diffusion coefficient of j) */
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);   /* the opacity call floors them; read by the IR pair flux */
+#endif
+#endif
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    visit(c.Rad_Flux_Limiter);          /* diffusion coefficient of j (FLD, OTVET) */
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
+    visit(c.Gradients.Rad_E_gamma_ET);  /* face slope of j's radiation energy (FLD, OTVET; the M1 flux reads only its own, RT_ENHANCED_NUMERICAL_DIFFUSION being always defined) */
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    visit(c.Gradients.Rad_E_gamma_Grad); visit(c.Gradients.Rad_Flux_Grad);   /* second-order M1 face reconstruction of j */
+#endif
+    (void)c; (void)visit;
+}
+static size_t transport_gradient_ghost_record_bytes(void)
+{
+    static struct gas_cell_data probe;
+    size_t bytes = 0;
+    transport_gradient_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
+    return bytes;
+}
+static void transport_gradient_ghost_pack(int index, char *dst)
+{
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, transport_gradient_ghost_record_bytes()); return;}
+    transport_gradient_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+}
+static void transport_gradient_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    transport_gradient_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+}
+#endif
+
+/* One pair signal speed per entry of the shared CSR, written by the first sub-step and
+   read by the later ones (hydro_accumulate_neighbor). Device memory, held only while the
+   sub-steps of one step run. If any rank cannot hold it, every sub-step solves the
+   Riemann problems again: the same result, at the cost of the solves. */
+static double *g_substep_vsig = NULL;
+
+static void transport_substep_vsig_release(void)
+{
+    if(g_substep_vsig) {gizmo_gpu_free_device(g_substep_vsig); g_substep_vsig = NULL;}
+}
+
+/* Collective (every rank runs the same sub-steps). Taken only if it and what each sub-step
+   stages for its pair kernel (neighbour list, offsets, active list, outputs) fit in half of
+   this rank's free device memory, so it cannot crowd out the kernel it serves. */
+static void transport_substep_vsig_acquire(void)
+{
+    const size_t pairs = (size_t)(gizmo_sym_neighbor_list.total_pairs > 0 ? gizmo_sym_neighbor_list.total_pairs : 1);
+    const size_t n_act = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1);
+    const size_t nbytes = pairs * sizeof(double);
+    const size_t substep_staging = pairs * sizeof(int) + (n_act + 1) * sizeof(int64_t) + n_act * (sizeof(int) + sizeof(struct hydro_data_out));
+    if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {g_substep_vsig = (double *) gizmo_gpu_alloc_device(nbytes, "transport_substep_vsig");}
+    int got = g_substep_vsig ? 1 : 0, all_got = 0;
+    MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!all_got) {
+        transport_substep_vsig_release();
+        static int reported = 0;
+        if(!reported && !got) {
+            reported = 1;
+            printf("Transport sub-steps (task %d): no device room for the stored pair signal speeds (%.1f MB); "
+                   "every sub-step solves its Riemann problems (reported once)\n", ThisTask, (double) nbytes / (1024. * 1024.));
+        }
+    }
+}
+
+/* Collective. The ghost pool could not be refreshed in place: re-import it and rebuild the shared
+   list (charged to the topology), which also drops the stored pair signal speeds. The rows keep their
+   order (the list is rebuilt from gizmo_sym_active_indices), so per-cell levels stay valid. */
+static void transport_substep_rebuild_topology(void)
+{
+    const double gsl_safety = gizmo_ghost_safety_factor();
+    gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
+    transport_substep_vsig_release();   /* the rebuilt list indexes different pairs */
+    cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
+}
+
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+/* ===== PER-CELL SUB-STEP LEVELS (TRANSPORT_SUBCYCLE_PER_CELL_LEVELS) =====================================
+   Each active gas cell updates once every k_i sub-steps (k_i a power of two), each update covering k_i
+   sub-steps of its own hydro step (fewer at the end of the step). k_i follows from the smallest transport
+   step of the cell and its neighbours in the shared list, and neighbouring active cells differ by at most a
+   factor 2. The rows of the shared list are sorted by k_i, so the cells updating at sub-step s (s = 0: all)
+   are the first transport_level_rows_at(s) rows, and every consumer of the list takes that prefix. A cell that
+   does not update at s presents the values of its last update, as a hydro-inactive neighbour does. N is the
+   step's number of sub-steps (run.cc, set before the hydro pass); the sub-steps at which no cell on any rank
+   updates (those that are not multiples of the smallest k_i anywhere) are skipped. */
+static std::vector<int> g_level_slot_stride;   /* k_i by particle slot (local and ghost) while the strides are assigned; zero otherwise */
+static struct transport_level_rows g_level_rows = {0, 1, {0}};   /* the rows by stride class; n_classes = 0: every row on every sub-step */
+static int g_level_round_step = 1;              /* the smallest k_i on any rank */
+
+int transport_subcycle_round_step(void) {return g_level_round_step;}
+static int transport_subcycle_last_round(int transport_sub) {return transport_sub + g_level_round_step >= All.Transport_Subcycle_N;}
+
+static int transport_level_floor_log2(int k) {int l = 0; while(k > 1) {k >>= 1; l++;} return l;}
+
+/* the number of rows updating at sub-step s: every row at s = 0, else the rows with k_i <= the largest power of two dividing s */
+static int transport_level_rows_at(int transport_sub)
+{
+    if(g_level_rows.n_classes <= 0 || transport_sub <= 0) {return gizmo_sym_num_active;}
+    const int c = transport_level_floor_log2(transport_sub & (-transport_sub));
+    return (c < g_level_rows.n_classes) ? g_level_rows.row_end[c] : gizmo_sym_num_active;
+}
+
+/* the row table for sub-step s (how many sub-steps each row's update covers) */
+static struct transport_level_rows transport_level_rows_for(int transport_sub)
+{
+    struct transport_level_rows rows = g_level_rows;
+    rows.sub_steps_left = All.Transport_Subcycle_N - transport_sub;
+    return rows;
+}
+
+/* Sort the rows of the shared list by k_i (counting sort over the power-of-two classes; stable), moving the active list, the
+   row offsets and the neighbours together, through plain-heap copies (the list may sit on the memory manager's stack, which must
+   not see an out-of-order allocation). Only the host list is reordered: the sub-steps never read its device copy. */
+static void transport_level_sort_rows(int n_classes)
+{
+    const int n_rows = gizmo_sym_num_active;
+    int n_class[TRANSPORT_LEVEL_MAX_CLASSES] = {0};
+    for(int aa = 0; aa < n_rows; aa++) {n_class[transport_level_floor_log2(g_level_slot_stride[gizmo_sym_active_indices[aa]])]++;}
+    int first_of_class[TRANSPORT_LEVEL_MAX_CLASSES], sum = 0, n_occupied = 0;
+    for(int c = 0; c < n_classes; c++) {first_of_class[c] = sum; sum += n_class[c]; g_level_rows.row_end[c] = sum; if(n_class[c] > 0) {n_occupied++;}}
+    g_level_rows.n_classes = n_classes;
+    if(n_occupied <= 1) {return;}   /* one class: already in order */
+    std::vector<int> new_row_of(n_rows);
+    for(int aa = 0; aa < n_rows; aa++) {new_row_of[aa] = first_of_class[transport_level_floor_log2(g_level_slot_stride[gizmo_sym_active_indices[aa]])]++;}
+    int64_t *offsets = gizmo_sym_neighbor_list.offsets;
+    int *neighbors = gizmo_sym_neighbor_list.neighbors;
+    std::vector<int> old_active(gizmo_sym_active_indices, gizmo_sym_active_indices + n_rows);
+    std::vector<int64_t> old_offsets(offsets, offsets + n_rows + 1);
+    std::vector<int> old_neighbors(neighbors, neighbors + old_offsets[n_rows]);
+    std::vector<int> old_row_at(n_rows);
+    for(int aa = 0; aa < n_rows; aa++) {old_row_at[new_row_of[aa]] = aa;}
+    offsets[0] = 0;
+    for(int r = 0; r < n_rows; r++) {
+        const int aa = old_row_at[r];
+        const int64_t len = old_offsets[aa + 1] - old_offsets[aa];
+        gizmo_sym_active_indices[r] = old_active[aa];
+        if(len > 0) {memcpy(neighbors + offsets[r], old_neighbors.data() + old_offsets[aa], (size_t)len * sizeof(int));}
+        offsets[r + 1] = offsets[r] + len;
+    }
+}
+
+/* ghost records: a cell's transport step, and its stride */
+static size_t transport_level_tdt_bytes(void) {return sizeof(CellP[0].Transport_Dt_Subcycle);}
+static void transport_level_tdt_pack(int index, char *dst)
+{
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, transport_level_tdt_bytes()); return;}
+    memcpy(dst, &CellP[index].Transport_Dt_Subcycle, transport_level_tdt_bytes());
+}
+static void transport_level_tdt_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    memcpy(&CellP[index].Transport_Dt_Subcycle, src, transport_level_tdt_bytes());
+}
+static void transport_level_stride_pack(int index, char *dst)
+{
+    int k = (index >= 0 && index < (int)g_level_slot_stride.size()) ? g_level_slot_stride[index] : 0;
+    memcpy(dst, &k, sizeof(int));
+}
+static void transport_level_stride_unpack(int index, const char *src)
+{
+    int k; memcpy(&k, src, sizeof(int));
+    if(index >= 0 && index < (int)g_level_slot_stride.size()) {g_level_slot_stride[index] = k;}
+}
+
+/* Collective: send one record to the ghosts. Returns 0 if the pool had to be re-imported (whole cells: the
+   transport steps travel with them; the strides do not). */
+static int transport_level_ghost_send(struct ghost_compact_record *rec)
+{
+    if(NTask == 1) {return 1;}
+    if(ghost_refresh_values_compact(rec) == GHOST_REFRESH_OK) {return 1;}
+    transport_substep_rebuild_topology();
+    return 0;
+}
+
+/* The per-slot strides cover every local and ghost slot (the pool may have been re-imported by a ghost send) */
+static void transport_level_fit_slots(int *ghost_begin, int *ghost_end)
+{
+    const int n_slots = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
+    if((int)g_level_slot_stride.size() < n_slots) {g_level_slot_stride.resize((size_t)n_slots, 0);}   /* grows only; all zero between calls */
+    *ghost_begin = IMIN(*ghost_begin, ghost_get_num_local()); *ghost_end = IMAX(*ghost_end, ghost_get_num_local() + ghost_get_num_ghosts());
+}
+
+/* The transport step of active gas cell i (step dt_i), from the values after the source injection that follows the timestep
+   pass: the step recorded then, or, where none was recorded (it exceeded the cell's step, or the cell carried no CR /
+   radiation energy then), the step the timestep pass would record from the values now (same formulas and conditions). */
+static double transport_level_own_step(int i, double dt_i)
+{
+    double tdt = CellP[i].Transport_Dt_Subcycle;
+    if(tdt > 0 && tdt < dt_i) {return tdt;}
+    double L_particle = P[i].Get_Particle_Size(), tdt_now = MAX_REAL_NUMBER;
+#if defined(COSMIC_RAY_FLUID) && !defined(SUPER_TIMESTEP_DIFFUSION)   /* with super-timestepping the timestep pass records no CR transport step */
+    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+        if(Get_Gas_CosmicRayPressure(i, k, CellP) > 1.0e-20 && CellP[i].CosmicRayEnergy[k] > 0) {tdt_now = DMIN(tdt_now, cosmic_ray_transport_dt(i, k, L_particle));}
+    }
+#endif
+#ifdef RADTRANSFER
+    double dt_courant = gas_courant_dt(i, L_particle), dt_superstep = MAX_REAL_NUMBER;
+    tdt_now = DMIN(tdt_now, radiation_transport_dt(i, dt_i, L_particle, 0.5 * CellP[i].MaxSignalVel, diffusion_timestep_prefactor(), &dt_courant, &dt_superstep));
+#endif
+    return tdt_now;
+}
+
+/* Collective. Per active cell: its transport step (own and neighbours'), the sub-steps it needs (at most N), its stride, the
+   2:1 smoothing over the list, the rows sorted by stride, and the smallest stride on any rank. Work O(rows + their pairs + ghosts). */
+static void transport_level_assign(void)
+{
+    g_level_rows.n_classes = 0; g_level_round_step = 1;
+    if(!gizmo_sym_any_active_global) {return;}   /* no active gas anywhere (the same on every rank) */
+    const int n_rows = gizmo_sym_num_active;
+    int ghost_begin = ghost_get_num_local(), ghost_end = ghost_begin + ghost_get_num_ghosts();   /* the ghost slots written below */
+    transport_level_fit_slots(&ghost_begin, &ghost_end);
+
+    std::vector<double> own_step(n_rows > 0 ? n_rows : 1), hydro_dt(n_rows > 0 ? n_rows : 1);
+    for(int aa = 0; aa < n_rows; aa++) {
+        const int i = gizmo_sym_active_indices[aa];
+        hydro_dt[aa] = get_particle_timestep_in_physical(i, P);
+        own_step[aa] = transport_level_own_step(i, hydro_dt[aa]);
+        CellP[i].Transport_Dt_Subcycle = own_step[aa];
+    }
+    static struct ghost_compact_record tdt_record = {transport_level_tdt_bytes(), transport_level_tdt_pack, transport_level_tdt_unpack};
+    transport_level_ghost_send(&tdt_record);
+    transport_level_fit_slots(&ghost_begin, &ghost_end);
+
+    /* each row's need, from its own and its neighbours' transport steps; N rises to the largest need (a source injection after
+       the timestep pass can raise a cell's), never falls (the hydro pass already used it) */
+    std::vector<int> need(n_rows > 0 ? n_rows : 1, 1);
+    int need_max_local = 1, need_max = 1;
+    for(int aa = 0; aa < n_rows; aa++) {
+        double tdt = own_step[aa];
+        for(int64_t q = gizmo_sym_neighbor_list.offsets[aa]; q < gizmo_sym_neighbor_list.offsets[aa + 1]; q++) {
+            const int j = gizmo_sym_neighbor_list.neighbors[q];   /* hydro-inactive neighbours too, on purpose: the face uses both cells' coefficients */
+            if(P[j].Type == 0 && CellP[j].Transport_Dt_Subcycle > 0) {tdt = DMIN(tdt, CellP[j].Transport_Dt_Subcycle);}
+        }
+        need[aa] = transport_subcycle_need(hydro_dt[aa], tdt, TRANSPORT_SUBCYCLE);
+        need_max_local = IMAX(need_max_local, need[aa]);
+    }
+    MPI_Allreduce(&need_max_local, &need_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(need_max > All.Transport_Subcycle_N) {
+        if(ThisTask == 0) {printf("Transport subcycling: %d sub-steps (raised from %d by a cell's need after source injection)\n", need_max, All.Transport_Subcycle_N);}
+        All.Transport_Subcycle_N = need_max; All.Transport_Subcycle_dt_fraction = 1.0 / (double)need_max;
+    }
+    const int n_sub = All.Transport_Subcycle_N;
+    if(n_sub <= 1) {return;}   /* one sub-step: every row updates on it (the same on every rank) */
+    int sentinel = 1, n_classes = 1; while(sentinel < n_sub && n_classes < TRANSPORT_LEVEL_MAX_CLASSES) {sentinel <<= 1; n_classes++;}   /* a cell needing one update takes it at s = 0 only */
+    for(int aa = 0; aa < n_rows; aa++) {
+        int stride = sentinel;
+        if(need[aa] > 1) {stride = 1; while(2 * stride * need[aa] <= n_sub) {stride <<= 1;}}   /* the largest power of two <= N / need */
+        g_level_slot_stride[gizmo_sym_active_indices[aa]] = stride;
+    }
+
+    /* 2:1 smoothing: a row's stride at most twice the smallest stride among its active neighbours, to convergence */
+    static struct ghost_compact_record stride_record = {sizeof(int), transport_level_stride_pack, transport_level_stride_unpack};
+    int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
+    for(int pass = 0; pass < 32 && strides_ok; pass++) {
+        int changed = 0;
+        for(int aa = 0; aa < n_rows; aa++) {
+            const int i = gizmo_sym_active_indices[aa];
+            int stride = g_level_slot_stride[i];
+            for(int64_t q = gizmo_sym_neighbor_list.offsets[aa]; q < gizmo_sym_neighbor_list.offsets[aa + 1]; q++) {
+                const int j = gizmo_sym_neighbor_list.neighbors[q];
+                const int k_j = (j >= 0 && j < (int)g_level_slot_stride.size()) ? g_level_slot_stride[j] : 0;
+                if(k_j > 0 && stride > 2 * k_j) {stride = 2 * k_j;}
+            }
+            if(stride != g_level_slot_stride[i]) {g_level_slot_stride[i] = stride; changed = 1;}
+        }
+        int any_changed = 0;
+        MPI_Allreduce(&changed, &any_changed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(!any_changed) {converged = 1; break;}
+        strides_ok = transport_level_ghost_send(&stride_record);
+        transport_level_fit_slots(&ghost_begin, &ghost_end);
+    }
+    if(!strides_ok || !converged) {   /* pool re-imported mid-assignment, or no convergence (same answer on every rank): every cell updates on every sub-step */
+        for(int aa = 0; aa < gizmo_sym_num_active; aa++) {g_level_slot_stride[gizmo_sym_active_indices[aa]] = 1;}
+        n_classes = 1;
+        if(ThisTask == 0) {printf("Transport sub-step levels: %s; every cell takes every sub-step this step\n", strides_ok ? "smoothing did not converge" : "ghost pool re-imported");}
+    }
+
+    int k_min_local = sentinel, k_min = sentinel;
+    for(int aa = 0; aa < gizmo_sym_num_active; aa++) {k_min_local = IMIN(k_min_local, g_level_slot_stride[gizmo_sym_active_indices[aa]]);}
+    MPI_Allreduce(&k_min_local, &k_min, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    g_level_round_step = k_min;
+    transport_level_sort_rows(n_classes);
+
+    for(int aa = 0; aa < gizmo_sym_num_active; aa++) {g_level_slot_stride[gizmo_sym_active_indices[aa]] = 0;}   /* back to all zero */
+    for(int g = ghost_begin; g < ghost_end && g < (int)g_level_slot_stride.size(); g++) {g_level_slot_stride[g] = 0;}
+}
+#endif /* TRANSPORT_SUBCYCLE_CELL_LEVELS */
+#ifndef TRANSPORT_SUBCYCLE_CELL_LEVELS
+int transport_subcycle_round_step(void) {return 1;}
+static int transport_subcycle_last_round(int transport_sub) {return transport_sub == All.Transport_Subcycle_N - 1;}
+#endif
+
 /* ===== PUBLIC ENTRY POINT ===== */
 void transport_subcycle_exchange_fluxes(int transport_sub)
 {
-    CPU_Step[CPU_MISC] += measure_time();
+    cpu_charge(CPU_MISC, measure_time());
     /* The previous sub-step's kick moved the owners' transported fields; the
        topology is unchanged (nothing drifts inside the loop), so bring the ghost
        copies current in place. If the pool cannot be refreshed, rebuild it and
        the shared CSR collectively rather than flux against stale values. */
-    if(transport_sub > 0 && NTask > 1 && ghost_refresh_values() != GHOST_REFRESH_OK) {
-        const double gsl_safety = gizmo_ghost_safety_factor();
-        gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
+    /* Every sub-step is a first one unless the later ones can reuse its Riemann solve; with
+       MFM+GALSF that needs the stored pair signal speeds of the current list. */
+    int substep_mode = HYDRO_PAIR_SUBSTEP_FIRST, later_ok = 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    /* the cells updating at this sub-step; the gradient refresh also covers the cells that updated at the previous one */
+    const int n_rows_now = transport_level_rows_at(transport_sub);
+    const int n_rows_grad = (transport_sub == 0) ? n_rows_now : IMAX(n_rows_now, transport_level_rows_at(transport_sub - g_level_round_step));
+    const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
+#else
+    const int n_rows_now = gizmo_sym_num_active, n_rows_grad = gizmo_sym_num_active;
+    const struct transport_level_rows levels_now = {0, 1, {0}};
+#endif
+#ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
+    later_ok = 1;
+#ifdef GALSF
+    if(transport_sub == 0 && All.Transport_Subcycle_N > 1) {transport_substep_vsig_acquire();}
+#endif
+#endif
+    if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
+    int refreshed = GHOST_REFRESH_OK;
+    if(transport_sub > 0 && NTask > 1) {
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack};
+        if(transport_record.bytes > 0) {refreshed = ghost_refresh_values_compact(&transport_record);}   /* nothing to carry: nothing to refresh */
+#else
+        refreshed = ghost_refresh_values();
+#endif
     }
-    transport_flux_initial_operations();
+    if(refreshed != GHOST_REFRESH_OK) {
+        cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+        transport_substep_rebuild_topology();
+        later_ok = 0;
+    }
+    cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+    /* Gradients from the values this sub-step starts from (sub-step 0: the main pass's are stale by
+       the source injection and chemistry since), then what the neighbours read of them to the ghosts. */
+    hydro_transport_gradients_refresh(n_rows_grad);
+    if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
+    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());   /* part of the sub-step's flux evaluation */
+    if(NTask > 1 && gizmo_sym_any_active_global) {   /* the same on every rank: the refresh is collective */
+        static struct ghost_compact_record gradient_record = {transport_gradient_ghost_record_bytes(), transport_gradient_ghost_pack, transport_gradient_ghost_unpack};
+        if(gradient_record.bytes > 0 && ghost_refresh_values_compact(&gradient_record) != GHOST_REFRESH_OK) {
+            cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+            transport_substep_rebuild_topology();   /* re-imports whole cells, refreshed gradients with them */
+            later_ok = 0;
+        }
+    }
+    cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+#endif
+#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && defined(GALSF)
+    if(!g_substep_vsig) {later_ok = 0;}
+#endif
+    if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
+    transport_flux_initial_operations(n_rows_now);
+    (void)n_rows_grad;
 
     /* GPU/neighbor-list path: reuse the hydro GPU kernel with the symmetric CSR list.
        The hydro kernel computes face geometry + RT fluxes (via rt_diffusion_explicit.h);
@@ -198,23 +647,31 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        This eliminates the tree-walk + MPI exchange per subcycle step. */
     {
         struct hydro_data_out *hydro_out = (struct hydro_data_out *) mymalloc("transport_hydro_out",
-            (gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(struct hydro_data_out));
+            (n_rows_now > 0 ? n_rows_now : 1) * sizeof(struct hydro_data_out));
 
-        hydro_evaluate_gpu(P, CellP, NumPart,
-                           gizmo_sym_active_indices, gizmo_sym_num_active,
-                           gizmo_sym_neighbor_list.offsets,
-                           gizmo_sym_neighbor_list.neighbors,
-                           gizmo_sym_neighbor_list.total_pairs,
-                           (void *)hydro_out);
+        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
+            const int num_local = ghost_get_num_local();
+            for(int g = 0; g < ghost_get_num_ghosts(); g++) {P[num_local + g].wakeup = 0;}
+            ghost_writeback_begin_bundle(transport_substep_ghost_writeback_bundle_ptr());
+        }
+        if(transport_sub == 0 || n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
+            hydro_evaluate_gpu(P, CellP, NumPart,
+                               gizmo_sym_active_indices, n_rows_now,
+                               gizmo_sym_neighbor_list.offsets,
+                               gizmo_sym_neighbor_list.neighbors,
+                               (n_rows_now == gizmo_sym_num_active) ? gizmo_sym_neighbor_list.total_pairs : gizmo_sym_neighbor_list.offsets[n_rows_now],
+                               (void *)hydro_out, substep_mode, g_substep_vsig, levels_now);
+        }
+        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {ghost_writeback_end_bundle(transport_substep_ghost_writeback_bundle_ptr());}
 
         /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
-        for(int aa = 0; aa < gizmo_sym_num_active; aa++) {
+        for(int aa = 0; aa < n_rows_now; aa++) {
             int ii = gizmo_sym_active_indices[aa];
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
             for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
                 CellP[ii].Dt_Rad_E_gamma[kf] += hydro_out[aa].Dt_Rad_E_gamma[kf];
 #endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX)
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
                 CellP[ii].Dt_Rad_Flux[kf] += hydro_out[aa].Dt_Rad_Flux[kf];
 #endif
@@ -247,14 +704,20 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        The flux exchange zeroed Dt_Rad_E_gamma and recomputed only transport fluxes;
        the work terms must be re-added so each sub-step's kick includes them. */
 #if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    for(int aa = 0; aa < n_rows_now; aa++) {
+        int i = gizmo_sym_active_indices[aa];
+#else
     for(int i : ActiveParticleList) {
+#endif
         if(P[i].Type != 0 || P[i].Mass <= 0) continue;
         for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
             CellP[i].Dt_Rad_E_gamma[kf] += CellP[i].Dt_Rad_E_gamma_Work[kf];
     }
 #endif
 
-    CPU_Step[CPU_RTNONFLUXOPS] += measure_time();
+    if(transport_subcycle_last_round(transport_sub)) {transport_substep_vsig_release();}
+    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());
 }
 
 
@@ -262,9 +725,25 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 /* ===== KICK ============================================================================= */
 /* ======================================================================================== */
 
-void transport_subcycle_kick(void)
+void transport_subcycle_kick(int transport_sub)
 {
+    cpu_charge(CPU_MISC, measure_time());
     double sub_frac = All.Transport_Subcycle_dt_fraction;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    /* the cells updating at this sub-step (the first rows of the list), each over the sub-steps its update covers */
+    const int n_act = transport_level_rows_at(transport_sub);
+    const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#endif
+    for(int _a = 0; _a < n_act; _a++) {
+        int i = gizmo_sym_active_indices[_a];
+        if(P[i].Type != 0 || P[i].Mass <= 0) continue;
+        const int span = transport_level_span_of_row(levels_now, _a);
+        double sub_dt = get_particle_timestep_in_physical(i, P) * sub_frac;
+        if(sub_dt <= 0) continue;
+#else
+    (void)transport_sub;
     /* Per-i pure-local kernel: body writes only to P[i]/CellP[i]; the
      * mutating drift-kick helpers (rt_update_driftkick,
      * CosmicRay_Update_DriftKick) already have OMP exposure via
@@ -282,10 +761,12 @@ void transport_subcycle_kick(void)
         int i = idx;
         double sub_dt = get_particle_timestep_in_physical(i, P) * sub_frac;
         if(sub_dt <= 0) continue;
+        const int span = 1; (void)span;
+#endif
 
 #ifdef RADTRANSFER
         /* the IR energy the gas absorbs in each sub-step is held per unsplit cell until its next cooling call */
-        rt_update_driftkick(i, sub_dt, 0, P, CellP); /* kick: advance conserved variables */
+        rt_update_driftkick(i, sub_dt * span, 0, P, CellP); /* kick: advance conserved variables over the sub-steps this update covers (exact absorption over the interval) */
         rt_eddington_update_calculation(i, P, CellP);
         /* update opacities — Rad_Kappa (especially IR band) depends on Dust_Temperature and
            Radiation_Temperature which were just modified by rt_update_driftkick. Stale opacities
@@ -305,16 +786,19 @@ void transport_subcycle_kick(void)
 #endif
 
 #ifdef COSMIC_RAY_FLUID
-        CosmicRay_Update_DriftKick(i, sub_dt, 0, P, CellP);
-        for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
-            CellP[i].CosmicRayEnergyPred[kb] = CellP[i].CosmicRayEnergy[kb];
-            CellP[i].CosmicRayFluxPred[kb] = CellP[i].CosmicRayFlux[kb];
+        for(int s_cov = 0; s_cov < span; s_cov++) {   /* once per covered sub-step, each from the values the previous one left (its flux relaxation is capped per call) */
+            CosmicRay_Update_DriftKick(i, sub_dt, 0, P, CellP);
+            for(int kb = 0; kb < N_CR_PARTICLE_BINS; kb++) {
+                CellP[i].CosmicRayEnergyPred[kb] = CellP[i].CosmicRayEnergy[kb];
+                CellP[i].CosmicRayFluxPred[kb] = CellP[i].CosmicRayFlux[kb];
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-            for(int kAlf = 0; kAlf < 2; kAlf++) {CellP[i].CosmicRayAlfvenEnergyPred[kb][kAlf] = CellP[i].CosmicRayAlfvenEnergy[kb][kAlf];}
+                for(int kAlf = 0; kAlf < 2; kAlf++) {CellP[i].CosmicRayAlfvenEnergyPred[kb][kAlf] = CellP[i].CosmicRayAlfvenEnergy[kb][kAlf];}
 #endif
+            }
         }
 #endif
     }
+    cpu_charge(CPU_TRANSPORT_KICK, measure_time());
 }
 
 

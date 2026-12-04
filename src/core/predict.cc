@@ -257,7 +257,16 @@ void do_box_wrapping(void)
 #endif
     for(int i = 0; i < NumPart; i++)
     {
+#if defined(HERMITE_INTEGRATION) && !defined(BOX_SHEARING)
+        const Vec3<MyDouble> pos_before_wrap = P[i].Pos;
+#endif
         struct box_wrap_x_folds folds = box_wrap_position_to_primary_image(P[i].Pos);
+#if defined(HERMITE_INTEGRATION) && !defined(BOX_SHEARING)
+        /* The Hermite passes rebuild Pos from the step's starting position OldPos, so it is moved by the same whole box lengths
+           as Pos; otherwise a particle that crossed a face during its step is put back across it at the step's end. Not done in
+           a shearing box, where the starting position would also need the shear offset of its own time. */
+        if((1 << P[i].Type) & HERMITE_INTEGRATION) {P[i].OldPos += P[i].Pos - pos_before_wrap;}
+#endif
 #ifdef BOX_SHEARING
         for(int f = 0; f < folds.up_from_below; f++)
         {

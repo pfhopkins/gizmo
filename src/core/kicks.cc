@@ -473,8 +473,17 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
             {
                 double u_before_radblock = CellP[i].InternalEnergy;
                 demin=DMAX(0.025*CellP[i].InternalEnergy, u_floor); emin=0.025*(erad_tot/rsol_fac + CellP[i].InternalEnergy*P[i].Mass); enew=DMAX(erad_tot/rsol_fac + dEnt*P[i].Mass, emin);
-                dEnt=(enew - erad_tot/rsol_fac) / P[i].Mass; if(dEnt < demin) {dErad=rsol_fac*(dEnt-demin); dEnt=demin; EOS_LIMIT_RECORD_KICK_RADIATION_FLOOR(CellP[i].CompositionType);}
+                if(enew > erad_tot/rsol_fac + dEnt*P[i].Mass) {dEnt=(enew - erad_tot/rsol_fac) / P[i].Mass;} /* only where the floor binds: recomputing from enew otherwise leaves ~1e-16 of erad_tot/rsol_fac as an error in u */
+                if(dEnt < demin) {dErad=rsol_fac*(dEnt-demin)*P[i].Mass; dEnt=demin; /* dErad is a total energy, like erad_tot */ EOS_LIMIT_RECORD_KICK_RADIATION_FLOOR(CellP[i].CompositionType);}
                 if(dErad<-0.975*erad_tot) {dErad=-0.975*erad_tot;} CellP[i].InternalEnergy = dEnt; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {CellP[i].Rad_E_gamma[kfreq] *= 1 + dErad/erad_tot;}
+                for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) { /* the flux and intensities carry the same radiation: scale them with it (with intensities the band energy is rebuilt from them) */
+#if defined(RT_EVOLVE_FLUX)
+                    CellP[i].Rad_Flux[kfreq] *= 1 + dErad/erad_tot;
+#endif
+#if defined(RT_EVOLVE_INTENSITIES)
+                    {int k_om; for(k_om=0;k_om<N_RT_INTENSITY_BINS;k_om++) {CellP[i].Rad_Intensity[kfreq][k_om] *= 1 + dErad/erad_tot;}}
+#endif
+                }
             } else {
                 EOS_LIMIT_RECORD_KICK_CATCH(CellP[i].CompositionType, CellP[i].InternalEnergy, dEnt, u_floor, P[i].Mass);
                 CellP[i].InternalEnergy = internal_energy_positivity_catch(CellP[i].InternalEnergy, dEnt, u_floor);

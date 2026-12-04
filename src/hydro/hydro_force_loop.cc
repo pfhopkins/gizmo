@@ -349,7 +349,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #if defined(RT_EVOLVE_ENERGY)
     for(k = 0; k < N_RT_FREQ_BINS; k++) { CellP[i].Dt_Rad_E_gamma[k] += out->Dt_Rad_E_gamma[k]; }
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(k = 0; k < N_RT_FREQ_BINS; k++) { CellP[i].Dt_Rad_Flux[k] += out->Dt_Rad_Flux[k]; }
 #endif
 #if defined(RT_INFRARED)
@@ -424,7 +424,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 void hydro_force(void)
 {
     GIZMO_TIMER_FUNCTION();
-    CPU_Step[CPU_MISC] += measure_time();
+    cpu_charge(CPU_MISC, measure_time());
     double t00_truestart = my_second();
     double t_preloop_start = my_second();
     hydro_force_initial_operations_preloop();

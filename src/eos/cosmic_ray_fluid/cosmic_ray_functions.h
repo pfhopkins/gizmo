@@ -80,11 +80,16 @@ KOKKOS_INLINE_FUNCTION double return_CRbin_CRmass_in_mp(int target, int k_CRegy)
     if(Z_abs > 1.5) {return 2.*Z_abs;} else {return 1;}
 }
 
-KOKKOS_INLINE_FUNCTION double return_CRbin_beta_factor(int target, int k_CRegy, struct gas_cell_data *cell) {
+/* v/c of the CRs in bin k_CRegy of cell target, given their rigidity R_GV in GV */
+KOKKOS_INLINE_FUNCTION double return_CRbin_beta_factor_at_rigidity(int target, int k_CRegy, double R_GV) {
     double m_cr_mp = return_CRbin_CRmass_in_mp(target, k_CRegy);
-    double q = return_CRbin_CR_rigidity_in_GV(target, k_CRegy, cell) * 1.06579 * fabs(return_CRbin_CR_charge_in_e(target, k_CRegy)) / m_cr_mp;
+    double q = R_GV * 1.06579 * fabs(return_CRbin_CR_charge_in_e(target, k_CRegy)) / m_cr_mp;
     double gamma = sqrt(1.+q*q), beta = q/gamma;
     return beta;
+}
+
+KOKKOS_INLINE_FUNCTION double return_CRbin_beta_factor(int target, int k_CRegy, struct gas_cell_data *cell) {
+    return return_CRbin_beta_factor_at_rigidity(target, k_CRegy, return_CRbin_CR_rigidity_in_GV(target, k_CRegy, cell));
 }
 
 KOKKOS_INLINE_FUNCTION double return_CRbin_gamma_factor(int target, int k_CRegy, struct gas_cell_data *cell) {
@@ -102,9 +107,18 @@ KOKKOS_INLINE_FUNCTION double return_CRbin_kinetic_energy_in_GeV(int target, int
     return R_GV * Z * KE_fac;
 }
 
-KOKKOS_INLINE_FUNCTION double gamma_eos_of_crs_in_bin(int k_CRegy)
+/* adiabatic index of the CRs in bin k_CRegy, evaluated at the bin-center rigidity: depends only on the bin */
+KOKKOS_INLINE_FUNCTION double gamma_eos_of_crs_in_bin_at_bin_center(int k_CRegy)
 {
     return (4. + 1./return_CRbin_gamma_factor(-1,k_CRegy,nullptr)) / 3.;
+}
+KOKKOS_INLINE_FUNCTION double gamma_eos_of_crs_in_bin(int k_CRegy)
+{
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    return All.CR_gamma_eos_in_bin[k_CRegy];   /* set once per run in CR_initialize_multibin_quantities */
+#else
+    return gamma_eos_of_crs_in_bin_at_bin_center(k_CRegy);
+#endif
 }
 
 KOKKOS_INLINE_FUNCTION double return_CRbin_M1speed(int k_CRegy)
@@ -649,7 +663,7 @@ KOKKOS_INLINE_FUNCTION void CR_cooling_and_losses_multibin(int target, double n_
 
                                     if(split_two_bin==0 && All.CR_species_ID_in_bin[j]==1 && k==0 && (All.CR_species_ID_in_bin[j_s]<0 || All.CR_species_ID_in_bin[j_s]==7)) { /* now code extending the CR spectrum of secondary production to energies higher than our max limit, assuming continued power-law extrapolation of the CR spectrum */
                                         double Rx0=All.CR_global_rigidity_at_bin_center[j_s], U00=U_donor, xm_0=All.CR_global_min_rigidity_in_bin[j_s]/All.CR_global_rigidity_at_bin_center[j_s], xp_0=All.CR_global_max_rigidity_in_bin[j_s]/All.CR_global_rigidity_at_bin_center[j_s];
-                                        int spec_0=All.CR_species_ID_in_bin[j_s], slope_0=2.+slope_inj; slope_0=DMAX(-4.,DMIN(slope_0,0.)); if(spec_0==7) {slope_0=DMIN(slope_0,-0.7);}
+                                        int spec_0=All.CR_species_ID_in_bin[j_s]; double slope_0=2.+slope_inj; slope_0=DMAX(-4.,DMIN(slope_0,0.)); if(spec_0==7) {slope_0=DMIN(slope_0,-0.7);}
                                         j_s++;
                                         while(j_s<N_CR_PARTICLE_BINS && All.CR_species_ID_in_bin[j_s]==spec_0) {
                                             double Rx1=All.CR_global_rigidity_at_bin_center[j_s];
@@ -963,7 +977,7 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
     int k_CRegy;
     for(k_CRegy=0;k_CRegy<N_CR_PARTICLE_BINS;k_CRegy++)
     {
-        int k; double eCR, u0; k=0; if(mode==0) {eCR=cell[i].CosmicRayEnergy[k_CRegy]; u0=cell[i].InternalEnergy;} else {eCR=cell[i].CosmicRayEnergyPred[k_CRegy]; u0=cell[i].InternalEnergyPred;} // initial energy
+        double eCR, u0; if(mode==0) {eCR=cell[i].CosmicRayEnergy[k_CRegy]; u0=cell[i].InternalEnergy;} else {eCR=cell[i].CosmicRayEnergyPred[k_CRegy]; u0=cell[i].InternalEnergyPred;} // initial energy
         if(u0<All.MinEgySpec) {u0=All.MinEgySpec;} // enforced throughout code
         if(eCR < 0) {eCR=0;} // limit to physical values
         double closure_f1, closure_f2; closure_f1=1, closure_f2=0; // prefactors for below
@@ -1060,7 +1074,7 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
         if(mode==0) // only update on kicks, since we worth with a drift-conserved slope determining the ratio of N and E
         {
             double dN = cell[i].DtCosmicRay_Number_in_Bin[k_CRegy]*dt_entr, n0 = cell[i].CosmicRay_Number_in_Bin[k_CRegy], n_new = n0+dN;
-            double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k_CRegy), xm = All.CR_global_min_rigidity_in_bin[k] / All.CR_global_rigidity_at_bin_center[k], xp = All.CR_global_max_rigidity_in_bin[k] / All.CR_global_rigidity_at_bin_center[k], xm_e=xm, xp_e=xp;
+            double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k_CRegy), xm = All.CR_global_min_rigidity_in_bin[k_CRegy] / All.CR_global_rigidity_at_bin_center[k_CRegy], xp = All.CR_global_max_rigidity_in_bin[k_CRegy] / All.CR_global_rigidity_at_bin_center[k_CRegy], xm_e=xm, xp_e=xp;
             if(CR_check_if_bin_is_nonrelativistic(k_CRegy)) {xm_e = xm*xm; xp_e = xp*xp;} // extra power of p in energy equation accounted for here, all that's needed
             double N_min = eCR_tmp / (E_GeV * xp_e * (1.-1.e-4)); // even with arbitrarily large slopes we cannot exceed this limit: all CRs 'piled up' at highest energy
             double N_max = eCR_tmp / (E_GeV * xm_e * (1.+1.e-4)); // even with arbitrarily large slopes we cannot exceed this limit: all CRs 'piled up' at lowest energy
@@ -1573,6 +1587,9 @@ KOKKOS_INLINE_FUNCTION double cr_get_source_injection_rate(int i, struct particl
         double mdot_eff = pp[i].Sink_Mdot; // code units
         mdot_eff = DMIN( mdot_eff , pp[i].Sink_Mass / (100./UNIT_TIME_IN_MYR) ); // if time-averaging over ~Gyr, can't have time-averaged injection rate above Mbh/<t> more or less (modulo order-one corrections for all this)
         Edot = evaluate_sink_cosmicray_efficiency_core(pp[i].Sink_Mdot,pp[i].Sink_Mass,i) * mdot_eff * C_LIGHT_CODE*C_LIGHT_CODE; // injection in code units
+#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+        Edot *= evaluate_sink_jet_efficiency_core(pp[i].Sink_Mdot,pp[i].Sink_Mass); // with this model the CR efficiency is relative to the jet power
+#endif
     }
 #endif
 #endif

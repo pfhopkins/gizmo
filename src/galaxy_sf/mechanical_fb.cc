@@ -168,13 +168,13 @@ void verify_and_assign_local_mechfb_integrals(void)
 #endif
             CellP[j].Density *= mf/m0; /* update density [semi-drift] */
             double dTE=LocalGasMechFBInfoTemp[j].TE_injected;
-            if(dTE > 0)
+            if(dTE > 0 || dm > 0) /* the added mass shares the cell's specific energy even when no thermal energy is coupled */
             {
                 double TE_0=m0*CellP[j].InternalEnergy; dTE=DMAX(-TE_0,dTE); /* ensure against non-negative values */
                 double dU = (-dm/mf)*CellP[j].InternalEnergy + (1./mf)*dTE; /* using new mass get updated internal energy */
                 double dt = get_particle_timestep_in_physical(j, P), implied_heating_cgs=(dU*UNIT_SPECEGY_IN_CGS*PROTONMASS_CGS)/(dt*UNIT_TIME_IN_CGS), typical_cooling_cgs=1.e-23*(CellP[j].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS);
-                int weak_heating = (implied_heating_cgs < 0.3*typical_cooling_cgs) && (dt > MIN_REAL_NUMBER) && ((dU < 4.*CellP[j].InternalEnergy) || ((dU < 1000.*CellP[j].InternalEnergy) && ((dU+CellP[j].InternalEnergy)*U_TO_TEMP_UNITS*2./3.*1.28 < 5.e5)));
-                CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred += dU; /* always injected now: a heating rate here would be reset by the hydro pass before any kick applied it */
+                int weak_heating = (dU <= 0) || ((implied_heating_cgs < 0.3*typical_cooling_cgs) && (dt > MIN_REAL_NUMBER) && ((dU < 4.*CellP[j].InternalEnergy) || ((dU < 1000.*CellP[j].InternalEnergy) && ((dU+CellP[j].InternalEnergy)*U_TO_TEMP_UNITS*2./3.*1.28 < 5.e5))));
+                CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred = (m0/mf)*CellP[j].InternalEnergyPred + (1./mf)*dTE; /* always injected now: a heating rate here would be reset by the hydro pass before any kick applied it. The predicted energy is diluted the same way (equal to adding dU when it equals the energy), so it cannot go negative */
                 if(!weak_heating) {
                     /* Strong heating: mark this receiver for positive wakeup
                      * from the most-aggressive source TimeBin that contributed.
@@ -185,7 +185,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                      * Coupled to the process_wake_ups floor at lowest_occupied_
                      * active_bin, this gets the receiver active at the right pace
                      * immediately, killing the cascade at its root. Standard
-                     * hydro-convention encoding via max_source_wakeup accumulator
+                     * wakeup encoding via max_source_wakeup accumulator
                      * -- no special encoding, no EOS/MaxSignalVel refresh (which
                      * would be silent suppression of legitimate wakeup; only a receiver active now,
                      * whose next step is chosen right after the deposit, has its signal speed raised).
@@ -211,7 +211,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                 if(f0<0 || !isfinite(f0)) {f0=0;} else {if(f0>1.) {f0=1.;}} /* limit to physical values (should never be an issue but again because of float error it could be) */
                 for(k=0;k<3;k++) {
                     double dv = (-dm/mf)*P[j].Vel[k] + f0*(1./mf)*dp[k]*All.cf_atime; /* calculate total momentum change and mass change and therefore final velocity (in code units) */
-                    P[j].Vel[k] += dv; CellP[j].VelPred[k] += dv; P[j].dp[k] += f0*dp[k]; /* update velocities */
+                    P[j].Vel[k] += dv; CellP[j].VelPred[k] += dv; P[j].dp[k] += f0*dp[k]*All.cf_atime; /* update velocities, and the momentum the tree nodes carry, in code units */
                 }
             }
 #if defined(COSMIC_RAY_FLUID)

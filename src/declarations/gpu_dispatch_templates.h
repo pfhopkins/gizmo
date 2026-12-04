@@ -88,6 +88,30 @@ inline int gizmo_gpu_team_size_max(const F& f)
     return probe.team_size_max(f, Kokkos::ParallelForTag());
 }
 
+/* The same pair for a team kernel whose teams never have more than MaxLanes threads, launched with that
+ * bound declared to the compiler (one team per workgroup).  Without a declared bound the backend compiles
+ * every kernel for its largest workgroup (1024 threads on HIP), which on AMD GPUs caps a thread at 128
+ * vector registers; a kernel needing more then spills to scratch memory.  With the bound the compiler may
+ * give each thread as many registers as MaxLanes-thread workgroups allow, trading occupancy for spills.
+ * The probe uses the same bounded policy as the launch, because the bound is part of what the backend
+ * reports as launchable.  What the kernel computes is unchanged. */
+template<int MaxLanes, typename F>
+inline void gizmo_gpu_bounded_team_kernel_launch(const char *tag, int league, int team_size, F&& f)
+{
+    Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, 1> > policy(league, team_size, 1);
+    Kokkos::parallel_for(tag, policy, std::forward<F>(f));
+    Kokkos::fence();
+    gizmo_gpu_check_last_error(tag, league, -1);
+}
+
+template<int MaxLanes, typename F>
+inline int gizmo_gpu_bounded_team_size_max(const F& f)
+{
+    Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, 1> > probe(1, 1, 1);
+    const int hw = probe.team_size_max(f, Kokkos::ParallelForTag());
+    return (hw < MaxLanes) ? hw : MaxLanes;
+}
+
 /* The same pair for a kernel whose teams ask for level-0 scratch.  The bound is asked of a probe
  * carrying the same scratch request as the launch, because that request is part of what limits the
  * team: a probe without it reports a team the launch cannot have.  (A policy constructed at an
@@ -112,6 +136,20 @@ inline int gizmo_gpu_team_size_max(const F& f, size_t scratch_bytes)
      * does not fit this backend".  (Comparing against scratch_size_max(0) instead would refuse requests
      * CUDA launches today: that bound is the default per-block shared memory, not the opt-in maximum.) */
     try {return probe.team_size_max(f, Kokkos::ParallelForTag());}
+    catch(const std::runtime_error &) {return 0;}
+}
+
+/* The same bound for a kernel of rows of vector lanes (vector_length lanes per row) whose rows each ask for
+ * per_row_bytes of level-0 scratch. */
+template<typename F>
+inline int gizmo_gpu_team_size_max_rows(const F& f, int vector_length, size_t per_row_bytes)
+{
+    try
+    {
+        Kokkos::TeamPolicy<> probe(1, 1, vector_length);
+        probe.set_scratch_size(0, Kokkos::PerThread(per_row_bytes));
+        return probe.team_size_max(f, Kokkos::ParallelForTag());
+    }
     catch(const std::runtime_error &) {return 0;}
 }
 
@@ -152,11 +190,14 @@ inline constexpr bool gizmo_gpu_default_space_is_host()
  * not carry on); query() reports NOT_READY, COMPLETE, or ERROR -- any backend status other than those two,
  * which is how a fault in the device work behind it surfaces (it never turns into an endless wait).  A
  * not-ready answer is cleared from the runtime's last-error state, so later launch checks do not read it as
- * a failure.  An event is recorded again only after its previous completion was seen.  Created once and
- * kept; destroyed before Kokkos is finalized.
+ * a failure.  Created once and kept; destroyed before Kokkos is finalized.
+ * An event made with create_timed() also carries a timestamp, for the optional cpu.txt timing breakdown only:
+ * elapsed_seconds(start, stop) is the device time between two such events once both are complete (negative if the
+ * runtime refused).  error_pending() says whether the runtime holds an error it has not yet reported, without clearing it:
+ * the timing code never clears an error, it stops the run on any failure of its own calls.
  *
- * This is the one place GIZMO calls the CUDA / HIP runtime for stream completion: Kokkos has no portable
- * query of whether an instance's work has finished, only a blocking fence.  It covers completion only --
+ * This is the one place GIZMO calls the CUDA / HIP runtime directly: Kokkos has no portable query of whether an
+ * instance's work has finished, only a blocking fence.  It covers completion and that optional timing --
  * allocation, copies and kernels still go through Kokkos.  Host backends run every launch to completion
  * before it returns, so there an event is always COMPLETE. */
 [[noreturn]] void gizmo_fatal_hard_exit_reviewed(int code, const char *reason, const char *file, int line, const char *func);
@@ -188,6 +229,11 @@ struct GizmoGpuEvent {
         return (last == cudaSuccess || last == cudaErrorNotReady) ? GIZMO_GPU_EVENT_NOT_READY : GIZMO_GPU_EVENT_ERROR;
     }
     void destroy() {if(event) {cudaEventDestroy(event); event = nullptr;}}
+    int create_timed() {return (cudaEventCreate(&event) == cudaSuccess) ? 0 : 1;}
+    static int error_pending() {return cudaPeekAtLastError() != cudaSuccess;}
+    static double elapsed_seconds(const GizmoGpuEvent &start, const GizmoGpuEvent &stop) {
+        float ms = 0; return (cudaEventElapsedTime(&ms, start.event, stop.event) == cudaSuccess) ? 1.0e-3 * ms : -1.0;
+    }
 #elif defined(KOKKOS_ENABLE_HIP)
     hipEvent_t event = nullptr;
     int create() {return (hipEventCreateWithFlags(&event, hipEventDisableTiming) == hipSuccess) ? 0 : 1;}
@@ -200,13 +246,26 @@ struct GizmoGpuEvent {
         return (last == hipSuccess || last == hipErrorNotReady) ? GIZMO_GPU_EVENT_NOT_READY : GIZMO_GPU_EVENT_ERROR;
     }
     void destroy() {if(event) {(void) hipEventDestroy(event); event = nullptr;}}
+    int create_timed() {return (hipEventCreate(&event) == hipSuccess) ? 0 : 1;}
+    static int error_pending() {return hipPeekAtLastError() != hipSuccess;}
+    static double elapsed_seconds(const GizmoGpuEvent &start, const GizmoGpuEvent &stop) {
+        float ms = 0; return (hipEventElapsedTime(&ms, start.event, stop.event) == hipSuccess) ? 1.0e-3 * ms : -1.0;
+    }
 #else
     int create() {return 0;}
     int record(const Kokkos::DefaultExecutionSpace &) {return 0;}
     int query() const {return GIZMO_GPU_EVENT_COMPLETE;}
     void destroy() {}
+    int create_timed() {return 0;}
+    static int error_pending() {return 0;}
+    static double elapsed_seconds(const GizmoGpuEvent &, const GizmoGpuEvent &) {return 0.0;}
 #endif
 };
+
+/* OUTPUT_TIMING_BREAKDOWN (system/timing_breakdown.cc) times each device kernel with a pair of timed events in the
+ * queue of the instance that ran it.  The default instance is known to it; any other instance a module creates is
+ * registered here when it is made, or its kernels are counted but not timed. */
+void timing_breakdown_register_instance(const Kokkos::DefaultExecutionSpace &space);   /* a no-op without the flag */
 
 
 #endif /* GIZMO_GPU_DISPATCH_TEMPLATES_H */

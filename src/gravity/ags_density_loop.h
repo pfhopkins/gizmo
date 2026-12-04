@@ -12,7 +12,7 @@
  * Per-pair physics: ports the body at ags_density_gpu.cc:118-205 verbatim,
  * with NlrCommonScalars / per-active host-fill routing instead of direct
  * All.* reads (TRAP 1) and the wakeup write going through the
- * hydro-convention `atomic_max(TimeBin+1)` instead of the buggy
+ * `atomic_max(wakeup_flag_from_timebin(TimeBin))` instead of the buggy
  * `atomic_store(-1)` sentinel.
  *
  * Three hard gates: partition-key assertion (debug-gated, validates `bm
@@ -156,7 +156,7 @@ struct AgsDensityDeviceContext : NeighborLoopDeviceContextBase {
 /* Active-particle state passed into the pair body. `pos` and `h_search`
  * top-level so the runner's Mode B walker can read them directly;
  * `Vel` and `TimeBin` are the only per-active fields the kernel needs
- * (Vel for the dv computation, TimeBin for the hydro-convention wakeup
+ * (Vel for the dv computation, TimeBin for the wakeup
  * write). All read from ctx.P[i] in load_active — no per_active_local
  * UVM staging needed (was prone to subgroup-slot collision under
  * multi-bm partitioning). */
@@ -182,7 +182,7 @@ struct AgsDensityActiveState {
  *      wakeup for type-4 cosmo, type-2/3 non-cosmo); AGS_FACE_CALCULATION_IS_ACTIVE
  *      (NV_T accumulation).
  *
- *   2. Wakeup write uses hydro-convention atomic_max(local.TimeBin + 1)
+ *   2. Wakeup write uses atomic_max(wakeup_flag_from_timebin(local.TimeBin))
  *      instead of legacy atomic_store(-1); the legacy `-1` sentinel would
  *      silently drop under MAX reverse-comm.
  *
@@ -284,7 +284,7 @@ static void ags_density_pair_kernel_body(const AgsDensityActiveState& active,
         }
 #endif
         if(wakeup_condition) {
-            /* Hydro-convention wakeup write — `active.TimeBin + 1` (positive).
+            /* Wakeup write — `wakeup_flag_from_timebin(active.TimeBin)` (positive).
              * Cross-rank propagation works through ghost_writeback's MAX
              * reverse-comm. Legacy wrote (short int)-1, which the MAX path
              * silently dropped against home=0; fixed before this port
@@ -317,7 +317,7 @@ static void ags_density_pair_kernel_body(const AgsDensityActiveState& active,
  *   - actives_partition_by_subgroup = true (each active fixed to one bm
  *     subgroup by P[i].Type — see ags_gravity_kernel_shared_BITFLAG);
  *   - active_subgroup_key returning the bm key (= subgroup's j_type_bitmask);
- *   - hydro-convention `atomic_max(TimeBin+1)` wakeup writes via the
+ *   - `atomic_max(wakeup_flag_from_timebin(TimeBin))` wakeup writes via the
  *     `PARTICLE_MAX(wakeup)` ghost-writeback bundle (vs legacy `-1` sentinel).
  * ========================================================================== */
 struct AgsDensitySpec {

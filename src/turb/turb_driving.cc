@@ -140,48 +140,30 @@ void init_turb(void)
                         ampl = 0;   /* defensive: keep ampl defined if the poll ever returns */
                     }
                     
-                    StAmpl[StNModes] = ampl;
-                    StMode[3*StNModes+0] = kx;
-                    StMode[3*StNModes+1] = ky;
-                    StMode[3*StNModes+2] = kz;
-                    PRINT_STATUS("  Mode: %d, ikx=%d, iky=%d, ikz=%d, kx=%f, ky=%f, kz=%f, ampl=%f",StNModes,ikx,iky,ikz,StMode[3*StNModes+0],StMode[3*StNModes+1],StMode[3*StNModes+2],StAmpl[StNModes]);
-                    amplitude_integrated_allmodes += ampl*ampl;
-                    StNModes++;
-                    
+                    /* k and -k are one real Fourier mode (every entry carries its own cos and sin coefficients), so of the
+                       sign combinations below enter only those that are not +/- a vector already entered for this triple */
+                    const int first_of_triple = StNModes;
+                    auto add_mode = [&](double mx, double my, double mz)
+                    {
+                        for(int m = first_of_triple; m < StNModes; m++)
+                        {
+                            const double *q = &StMode[3*m];
+                            if((q[0] == mx && q[1] == my && q[2] == mz) || (q[0] == -mx && q[1] == -my && q[2] == -mz)) {return;}
+                        }
+                        StAmpl[StNModes] = ampl;
+                        StMode[3*StNModes+0] = mx;
+                        StMode[3*StNModes+1] = my;
+                        StMode[3*StNModes+2] = mz;
+                        PRINT_STATUS("  Mode: %d, kx=%f, ky=%f, kz=%f, ampl=%f",StNModes,mx,my,mz,ampl);
+                        amplitude_integrated_allmodes += ampl*ampl;
+                        StNModes++;
+                    };
+                    add_mode(kx, ky, kz);
 #if (NUMDIMS > 1)
-                    if(ikx>0 || iky>0) // if both of these are zero, only non-degenerate modes are the +/- z modes [ensured below]
-                    {
-                        StAmpl[StNModes] = ampl;
-                        if(iky!=0) {StMode[3*StNModes+0] = kx;} else {StMode[3*StNModes+0] = -kx;}
-                        StMode[3*StNModes+1] = -ky;
-                        StMode[3*StNModes+2] = kz;
-                        PRINT_STATUS("  Mode: %d, ikx=%d, iky=%d, ikz=%d, kx=%f, ky=%f, kz=%f, ampl=%f",StNModes,ikx,-iky,ikz,StMode[3*StNModes+0],StMode[3*StNModes+1],StMode[3*StNModes+2],StAmpl[StNModes]);
-                        amplitude_integrated_allmodes += ampl*ampl;
-                        StNModes++;
-                    }
-
+                    add_mode((iky!=0) ? kx : -kx, -ky, kz);
 #if (NUMDIMS > 2)
-                    if((iky>0 || ikz>0) && (ikx>0 || ikz>0)) // if both of these are zero, only non-degenerate modes are the +/- x or +/- y modes [already ensured above]
-                    {
-                        StAmpl[StNModes] = ampl;
-                        if(ikz!=0) {StMode[3*StNModes+0] = kx;} else {StMode[3*StNModes+0] = -kx;}
-                        StMode[3*StNModes+1] = ky;
-                        StMode[3*StNModes+2] = -kz;
-                        PRINT_STATUS("  Mode: %d, ikx=%d, iky=%d, ikz=%d, kx=%f, ky=%f, kz=%f, ampl=%f",StNModes,ikx,iky,-ikz,StMode[3*StNModes+0],StMode[3*StNModes+1],StMode[3*StNModes+2],StAmpl[StNModes]);
-                        amplitude_integrated_allmodes += ampl*ampl;
-                        StNModes++;
-                    }
-
-                    if((ikx>0 || iky>0) && (ikx>0 || ikz>0) && (iky>0 || ikz>0)) // if both of these are zero, only non-degenerate modes are +/- z or +/- y or +/- x modes already handled above
-                    {
-                        StAmpl[StNModes] = ampl;
-                        if(ikz==0 || iky==0) {StMode[3*StNModes+0] = -kx;} else {StMode[3*StNModes+0] = kx;}
-                        StMode[3*StNModes+1] = -ky;
-                        StMode[3*StNModes+2] = -kz;
-                        PRINT_STATUS("  Mode: %d, ikx=%d, iky=%d, ikz=%d, kx=%f, ky=%f, kz=%f, ampl=%f",StNModes,ikx,-iky,-ikz,StMode[3*StNModes+0],StMode[3*StNModes+1],StMode[3*StNModes+2],StAmpl[StNModes]);
-                        amplitude_integrated_allmodes += ampl*ampl;
-                        StNModes++;
-                    }
+                    add_mode((ikz!=0) ? kx : -kx, ky, -kz);
+                    add_mode((ikz==0 || iky==0) ? -kx : kx, -ky, -kz);
 #endif
 #endif
                 }
@@ -767,7 +749,7 @@ void add_turb_accel()
  * several threads with the same result once there are enough of them. */
 static void turb_driving_energy_half_kick(int second_half)
 {
-    CPU_Step[CPU_MISC] += measure_time();
+    cpu_charge(CPU_MISC, measure_time());
     const int n_act = (int) ActiveParticleList.size();
     const int *act = ActiveParticleList.data();
 #ifdef _OPENMP
@@ -788,7 +770,7 @@ static void turb_driving_energy_half_kick(int second_half)
             CellP[i].EgyDrive += ekin1 - ekin0;
         }
     }
-    CPU_Step[CPU_DRIFT] += measure_time();
+    cpu_charge(CPU_DRIFT, measure_time());
 }
 void do_turb_driving_step_first_half(void) {turb_driving_energy_half_kick(0);}
 void do_turb_driving_step_second_half(void) {turb_driving_energy_half_kick(1);}

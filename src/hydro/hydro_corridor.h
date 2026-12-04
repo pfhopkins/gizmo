@@ -66,6 +66,7 @@
 #define HYDRO_CORRIDOR_H
 
 #include <stdint.h>
+#include <vector>
 
 enum class GizmoHydroCorridorMode : int {
     UNSET  = 0,   /* outside the corridor; never observed by a consumer */
@@ -188,6 +189,12 @@ void gizmo_hydro_corridor_revalidate_ghost_pool(const char *stage);
  * fallback is retired). */
 struct nlr_external_csr;
 const nlr_external_csr * gizmo_hydro_corridor_external_csr(void);
+
+/* The shared symmetric gas list (gizmo_sym_*) as a caller-built list for the runner; the corridor
+ * publishes one, the transport sub-steps build their own. query_radii is resized and filled here. */
+struct gpu_neighbor_list_t;
+void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &query_radii, const char *owner_name,
+                                 const struct gpu_neighbor_list_t *device, int n_rows);
 
 /* The same published view as plain arrays, for consumers that do not include the
  * runner header (the MG solve), with the device copy built with it (*device has no

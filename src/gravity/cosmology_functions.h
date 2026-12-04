@@ -61,19 +61,32 @@ KOKKOS_INLINE_FUNCTION double evaluate_time_since_t_initial_in_Gyr_core(double t
     double age,a0,a1,a2,x0,x1,x2;
     if(All.ComovingIntegrationOn)
     {
-        a0 = t_initial;
+        a0 = DMAX(t_initial, 0); /* a formation scale factor at or below zero (e.g. initial-condition stars given a negative formation time) means formed at the big bang, in every branch below */
         a2 = All.Time;
         if(fabs(1-(All.OmegaMatter+All.OmegaLambda))<=0.01)
         {
             /* use exact solution for flat universe, ignoring the radiation-dominated epoch [no stars forming then] */
-            x0 = (All.OmegaMatter/(1-All.OmegaMatter))/(a0*a0*a0);
-            x2 = (All.OmegaMatter/(1-All.OmegaMatter))/(a2*a2*a2);
-            age = (2./(3.*sqrt(1-All.OmegaMatter)))*log(sqrt(x0*x2)/((sqrt(1+x2)-1)*(sqrt(1+x0)+1)));
+            if(All.OmegaMatter >= 1)
+            {
+                /* Einstein-de Sitter (no cosmological constant): t(a) = 2 a^(3/2) / (3 H0), where the general form below divides by zero */
+                age = (2./(3.*sqrt(All.OmegaMatter))) * (a2*sqrt(a2) - ((a0 > 0) ? a0*sqrt(a0) : 0));
+            } else {
+                x2 = (All.OmegaMatter/(1-All.OmegaMatter))/(a2*a2*a2);
+                if(a0 > 0)
+                {
+                    x0 = (All.OmegaMatter/(1-All.OmegaMatter))/(a0*a0*a0);
+                    age = (2./(3.*sqrt(1-All.OmegaMatter)))*log(sqrt(x0*x2)/((sqrt(1+x2)-1)*(sqrt(1+x0)+1)));
+                } else {
+                    /* formed at a = 0 (e.g. initial-condition stars given formation time zero): the time since the big bang, the a0 -> 0
+                       limit of the form above, which evaluates to inf/inf there */
+                    age = (2./(3.*sqrt(1-All.OmegaMatter))) * asinh(1./sqrt(x2));
+                }
+            }
             age *= 1./All.Hubble_H0_CodeUnits;
         } else {
             /* use simple trap rule integration */
             a1 = 0.5*(a0+a2);
-            x0 = 1./(a0*hubble_function_core(a0));
+            x0 = (a0 > 0) ? 1./(a0*hubble_function_core(a0)) : 0; /* the integrand 1/(a H) goes to zero as a -> 0 when matter or radiation is present */
             x1 = 1./(a1*hubble_function_core(a1));
             x2 = 1./(a2*hubble_function_core(a2));
             age = (a2-a0)*(x0+4.*x1+x2)/6.;

@@ -556,7 +556,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     /* Close the measure_time chain BEFORE this bracket's own t0. The
      * cpu_chain_sync at the end of the bracket advances the clock to its
      * t1, so without this the interval preceding t0 is charged to nobody. */
-    CPU_Step[CPU_DOMAIN] += measure_time();
+    cpu_charge(CPU_DOMAIN, measure_time());
     const double child0_drift = CPU_ChildCharged;
     double t_drift_start = my_second(), t_mergesplit=0, t_rearrange=0, t_drift_loop=0, t_treefree=0, t_boxwrap=0, t_barrier=0;
     if((All.Ti_Current > All.TimeBegin)&&(do_particle_mergesplit_key==1))
@@ -581,7 +581,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
      * named for.  What follows -- freeing the tree, resizing particle storage,
      * wrapping the box -- is decomposition work, so the row closes here rather
      * than swallowing it. */
-    CPU_Step[CPU_DRIFT] += cpu_minus_children(timediff(t_drift_start, my_second()), child0_drift);
+    cpu_charge(CPU_DRIFT, cpu_minus_children(timediff(t_drift_start, my_second()), child0_drift));
     cpu_chain_sync(my_second());
     const double t_dom_rest = my_second();
     const double child0_dom_rest = CPU_ChildCharged;
@@ -641,7 +641,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     t_barrier = timediff(t_tmp, my_second());
     const double t_drift_end = my_second();
     double t_drift_total = cpu_minus_children(timediff(t_dom_rest, t_drift_end), child0_dom_rest);
-    CPU_Step[CPU_DOMAIN] += t_drift_total;
+    cpu_charge(CPU_DOMAIN, t_drift_total);
     cpu_chain_sync(t_drift_end);
     if(ThisTask == 0) {
         printf("  domain_Decomp drift breakdown: mergesplit=%.4f rearrange=%.4f drift_loop=%.4f treefree=%.4f boxwrap=%.4f barrier=%.4f total=%.4f\n",
@@ -782,7 +782,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     t1 = my_second();
 
     PRINT_STATUS(" ..domain decomposition done. (took %g sec)", timediff(t0, t1));
-    CPU_Step[CPU_DOMAIN] += measure_time();
+    cpu_charge(CPU_DOMAIN, measure_time());
 
     /* Per-rank particle-type validation. A bad type must not continue into
      * peano_hilbert_order / topnode compaction / tree alloc below, so soft
@@ -813,7 +813,8 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
         else
           {DomainCallsSincePeanoOrder++;}
     }
-    CPU_Step[CPU_PEANO] += measure_time();
+    cpu_charge(CPU_PEANO, measure_time());
+    mg_free_kept_amg_hierarchy(1); /* every task is here: a reorder frees it before the tree is built */
 
   LightRepartitionCount = 0; /* reset counter: top tree is fresh */
 
@@ -868,7 +869,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     /* Close the measure_time chain BEFORE this bracket's own t0. The
      * cpu_chain_sync at the end of the bracket advances the clock to its
      * t1, so without this the interval preceding t0 is charged to nobody. */
-    CPU_Step[CPU_DOMAIN] += measure_time();
+    cpu_charge(CPU_DOMAIN, measure_time());
     const double child0_light = CPU_ChildCharged;
     double t_light_start = my_second(), t_light_mergesplit=0, t_light_rearrange=0, t_light_drift=0, t_light_boxwrap=0, t_light_barrier=0;
     if((All.Ti_Current > All.TimeBegin) && (do_particle_mergesplit_key == 1))
@@ -903,7 +904,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     t_light_barrier = timediff(t_tmp2, my_second());
     const double t_light_end = my_second();
     double t_light_total = cpu_minus_children(timediff(t_light_start, t_light_end), child0_light);
-    CPU_Step[CPU_DRIFT] += t_light_total;
+    cpu_charge(CPU_DRIFT, t_light_total);
     cpu_chain_sync(t_light_end);
     PRINT_STATUS("  domain_light drift breakdown: mergesplit=%.4f rearrange=%.4f drift_loop=%.4f boxwrap=%.4f barrier=%.4f total=%.4f",
                  t_light_mergesplit, t_light_rearrange, t_light_drift, t_light_boxwrap, t_light_barrier, t_light_total);
@@ -1140,7 +1141,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 
     t1 = my_second();
     PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s)", timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "");
-    CPU_Step[CPU_DOMAIN] += measure_time();
+    cpu_charge(CPU_DOMAIN, measure_time());
 
     /* update persistent keys for moved particles */
 #ifdef _OPENMP
@@ -2059,6 +2060,8 @@ void domain_exchange(void)
       count_get_gas += toGetGas[i];
 
     }
+  if(count_togo + count_get > 0) {mg_note_gas_slots_changed();}
+  mg_free_kept_amg_hierarchy(1); /* every task is here: free it before the exchange buffers are allocated */
 
   partBuf = (struct particle_data *) mymalloc("partBuf", count_togo * sizeof(struct particle_data));
   gasBuf = (struct gas_cell_data *) mymalloc("gasBuf", count_togo_gas * sizeof(struct gas_cell_data));
@@ -3750,20 +3753,26 @@ void domain_sumCost(void)
         DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
       }
 
-    #pragma omp critical
+    /* add the per-thread sums in thread order, not arrival order: float sums of three or more terms depend on the order,
+       and for a given thread count the decomposition built from them should not depend on thread timing */
+    for(int t_ = 0; t_ < omp_get_num_threads(); t_++)
     {
-      for(i = 0; i < NTopleaves; i++) {
-        local_domainWork[i] += my_domainWork[i];
-        local_domainWorkGas[i] += my_domainWorkGas[i];
-        local_domainCount[i] += my_domainCount[i];
-        local_domainCountGas[i] += my_domainCountGas[i];
-      }
+      if(t_ == omp_get_thread_num())
+      {
+        for(int k_ = 0; k_ < NTopleaves; k_++) {
+          local_domainWork[k_] += my_domainWork[k_];
+          local_domainWorkGas[k_] += my_domainWorkGas[k_];
+          local_domainCount[k_] += my_domainCount[k_];
+          local_domainCountGas[k_] += my_domainCountGas[k_];
+        }
 #if (DOMAIN_TIMEBINS == 1)
-      for(i = 0; i < ntb * NTopleaves; i++) {
-        domainBinGravCost[i] += my_binGravCost[i];
-        domainBinHydroCost[i] += my_binHydroCost[i];
-      }
+        for(int k_ = 0; k_ < ntb * NTopleaves; k_++) {
+          domainBinGravCost[k_] += my_binGravCost[k_];
+          domainBinHydroCost[k_] += my_binHydroCost[k_];
+        }
 #endif
+      }
+      #pragma omp barrier
     }
     free(my_domainWork); free(my_domainWorkGas);
     free(my_domainCount); free(my_domainCountGas);
@@ -3972,14 +3981,19 @@ void domain_apply_random_shift(void)
         /* OldPos is the reference do_hermite_prediction() rebuilds Pos from every step, so a shift
            that lands between a particle's Hermite seed and its next prediction would snap it back
            to the frame before this one. Everything else integrates Pos forward from Vel and needs
-           no such carry. */
+           no such carry. Its fold back into the box is the one do_box_wrapping() gives Pos, applied
+           there to both, so the two stay on the same side of a face (folded separately, a particle
+           that crossed a face during its step would have them on opposite sides); in a shearing box,
+           where that routine does not move OldPos, it is folded here on its own. */
         if((1 << P[i].Type) & HERMITE_INTEGRATION)
         {
             for(k = 0; k < 3; k++)
             {
                 P[i].OldPos[k] += delta[k];
+#ifdef BOX_SHEARING
                 while(P[i].OldPos[k] < 0) {P[i].OldPos[k] += box[k];}
                 while(P[i].OldPos[k] >= box[k]) {P[i].OldPos[k] -= box[k];}
+#endif
             }
         }
 #endif

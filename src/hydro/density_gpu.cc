@@ -84,16 +84,20 @@
  * hydro/gradients_loop.{h,cc}. */
 
 /* ================================================================
-   GPU hydro force kernel
+   Transport sub-step pair kernel (core/transport_subcycle.cc)
    ----------------------------------------------------------------
+   substep_mode is HYDRO_PAIR_SUBSTEP_FIRST or HYDRO_PAIR_SUBSTEP_LATER
+   (hydro_accumulate_neighbor). substep_vsig, when not NULL, holds one pair
+   signal speed per CSR entry: the first sub-step writes it, later ones read
+   it (it must then be non-NULL). Only the first sub-step raises wake-ups.
+   levels: with per-cell sub-step levels, how many sub-steps each row's update
+   covers (n_classes = 0: one).
    Kernel writes (host-visible, by index):
      i-side (active sources, indexed by aa->ii):
        kout[aa]                            — per-active output (flux deltas, MaxSignalVel, etc.)
      j-side (neighbors, indexed by j = neighbors[idx]):
        P_gpu[j].wakeup                     — HYDRO_ATOMIC_MAX
-     #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-       CellP_gpu[j].dMass                  — HYDRO_ATOMIC_ADD
-     #endif
+     (no MFV mass flux to j: the hydro pass already moved it this step)
      scalar:
        *NeedToWakeup                       — HYDRO_ATOMIC_STORE on wakeup trigger
 
@@ -106,7 +110,7 @@
 void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                         int num_total, int *active_indices_host, int num_active,
                         int64_t *csr_offsets_host, int *csr_neighbors_host, int64_t csr_total_pairs,
-                        void *out_host_void)
+                        void *out_host_void, int substep_mode, double *substep_vsig, struct transport_level_rows levels)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct hydro_data_out *out_host = (struct hydro_data_out *)out_host_void;
@@ -190,7 +194,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         return;
     }
     memcpy(d_offsets, csr_offsets_host, (size_t)(num_active + 1) * sizeof(int64_t));
-    memcpy(d_neighbors, csr_neighbors_host, (size_t)csr_total_pairs * sizeof(int));
+    if(csr_total_pairs > 0) {memcpy(d_neighbors, csr_neighbors_host, (size_t)csr_total_pairs * sizeof(int));}
     memcpy(d_active, active_indices_host, num_active * sizeof(int));
     memcpy(d_TimeBinActive, TimeBinActive, TIMEBINS * sizeof(int));
     *d_NeedToWakeup = 0;
@@ -207,6 +211,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         struct hydro_data_out *kout = d_out;
         int *kTimeBinActive = d_TimeBinActive;
         int *kNeedWakeup = d_NeedToWakeup;
+        const int kmode = substep_mode;
+        double *kvsig = substep_vsig;
+        const struct transport_level_rows klevels = levels;
         unsigned char *kWakeupDirty = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
         double *ismdc = d_ismdc;
@@ -236,6 +243,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             local.InternalEnergyPred = kc[ii].InternalEnergyPred;
             local.SoundSpeed = kc[ii].effective_soundspeed();
             local.dt_hydrostep_i = get_particle_timestep_in_physical(ii, kp);
+            local.dt_hydrostep_i *= (double)transport_level_span_of_row(klevels, aa);   /* the face limiters act over the sub-steps this row's update covers */
             local.DrkernNgbFactor = kp[ii].DrkernNgbFactor;
 #ifdef EOS_ANEOS
             local.Temperature = kc[ii].Temperature;
@@ -411,7 +419,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 memset(&Fluxes, 0, sizeof(Fluxes));
                 hydro_accumulate_neighbor(local, out, kernel, Fluxes, j,
                                           local.dt_hydrostep_i, kp, kc,
-                                          kTimeBinActive, kNeedWakeup, kWakeupDirty);
+                                          kTimeBinActive, kNeedWakeup, kWakeupDirty,
+                                          kmode, kvsig ? &kvsig[idx] : nullptr);
             }
 
             /* Store output for this particle */
@@ -429,21 +438,19 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
     if(*d_NeedToWakeup) NeedToWakeupParticles_local = 1;
 
     /* SPARSE scatter (replaces former full-num_total loop). The kernel writes
-     * only P_gpu[j].wakeup (atomic_max) and, MFV-only, CellP_gpu[j].dMass
-     * (atomic_add) — and only for j's that appear in the CSR neighbors[].
+     * only P_gpu[j].wakeup (atomic_max) — and only for j's that appear in the CSR neighbors[].
      * Walk the host-side CSR directly; idempotent assignment makes duplicate
      * j's across active-i ranges correct without a dedupe pass.
-     * Ghost writeback below handles MPI communication of these deltas. */
-    for(int64_t idx = 0; idx < csr_total_pairs; idx++) {
-        int j = csr_neighbors_host[idx];
-        P_host[j].wakeup = P_gpu[j].wakeup;
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-        CellP_host[j].dMass = CellP_gpu[j].dMass;
-#endif
+     * The caller returns marks on ghost copies to their owners (transport_subcycle.cc). */
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {   /* later sub-steps raise no wake-ups */
+        for(int64_t idx = 0; idx < csr_total_pairs; idx++) {
+            int j = csr_neighbors_host[idx];
+            P_host[j].wakeup = P_gpu[j].wakeup;
+        }
     }
 
     /* Cleanup SharedSpace (P/CellP owned by arena — do NOT free here).
-     * The scatter above syncs wakeup+dMass; any other arena-side writes by
+     * The scatter above syncs wakeup; any other arena-side writes by
      * the kernel may be unscattered, so invalidate to force the next kernel
      * to re-acquire from host. */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)

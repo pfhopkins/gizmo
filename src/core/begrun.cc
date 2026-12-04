@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <ctype.h>
 #include <limits.h>
+#include <float.h>
 
 #include "../system/timer.h"
 #include "../declarations/allvars.h"
@@ -307,6 +308,9 @@ void begrun(void)
     
   All.TimeLastRestartFile = CPUThisRun;
 
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+  if(RestartFlag <= 2) {open_sn_details_log();} /* before init(): a star in the initial conditions already past its lifetime explodes there. The post-processing modes (3 and up) end inside init() and write no log */
+#endif
   if(RestartFlag == 0 || RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4 || RestartFlag == 5 || RestartFlag == 6)
     {
       init();			/* ... read in initial model */
@@ -352,6 +356,7 @@ void begrun(void)
       All.ErrTolIntAccuracy = all.ErrTolIntAccuracy;
       All.MinGasKernelRadiusFractional = all.MinGasKernelRadiusFractional;
       All.MinGasTemp = all.MinGasTemp;
+      All.MinEgySpec = all.MinEgySpec; /* the energy floor set_units() derives from MinGasTemp */
       /* Which neighbour-loop and gravity-walk paths a step takes is a choice about how to compute,
        * not part of the state being resumed, so a restart is free to be given different values.
        * Without these the restart quietly kept whichever values the chain was first started with,
@@ -466,6 +471,7 @@ void begrun(void)
 #ifdef GALSF
         All.CritPhysDensity = all.CritPhysDensity;
         All.MaxSfrTimescale = all.MaxSfrTimescale;
+        All.PhysDensThresh = all.PhysDensThresh; /* the code-unit threshold set_units_sfr() derives from CritPhysDensity */
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
         All.ArtBulkViscConst = all.ArtBulkViscConst;
@@ -645,6 +651,10 @@ void begrun(void)
   long_range_init_regionsize();
 #endif
   reconstruct_timebins();
+  {   /* the first timesteps of a run come before its first sync point: start the lowest occupied bin from the particles as read */
+      int lowest_occupied_bin = TIMEBINS; for(int n = 0; n < TIMEBINS; n++) {if(TimeBinCount[n] > 0) {lowest_occupied_bin = n; break;}}
+      MPI_Allreduce(&lowest_occupied_bin, &LowestOccupiedTimeBinGlobal, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  }
 
 
 #ifndef BOX_SHEARING
@@ -705,7 +715,15 @@ void begrun(void)
   if(All.ComovingIntegrationOn) {init_drift_table();}
 
   if(RestartFlag == 2)
-    {All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + 100);}
+    { /* the snapshot we start from was written at an output time that its header time matches only to a few ulps.
+         One ulp is ~256*TimeBegin/(TimeMax-TimeBegin) ticks of the 2^60-tick timeline, so a fixed skip of 100 ticks can
+         pick that output time again and rewrite the starting state under the next number. Skip every output time
+         within 4 ulps (relative 4*DBL_EPSILON) of TimeBegin instead, and never fewer than 100 ticks. */
+        double ticks_tol = floor(4. * DBL_EPSILON * (All.ComovingIntegrationOn ? 1. : fabs(All.TimeBegin)) / All.Timebase_interval) + 1.;
+        integertime ti_skip = 100;
+        if(ticks_tol > (double)ti_skip) {ti_skip = (ticks_tol < (double)TIMEBASE) ? (integertime)ticks_tol : TIMEBASE;}
+        All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + ti_skip);
+    }
   else if(RestartFlag == 1)
     {All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + 1);}
   else
@@ -902,6 +920,35 @@ void set_units(void)
 
 /*!  This function opens various log-files that report on the status and performance of the simulation.
         On restart from restart-files, (start-option 1), the code will append to these files. */
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+/* SN_details.txt is appended to, and closed again, by whichever task holds a star that explodes or collapses; that can happen as
+   early as init() (a star in the initial conditions already past its lifetime). So task 0 creates it, with its header on a fresh
+   start, before init() runs; opened later, in open_outputfiles(), it truncated the lines init() had written. */
+void open_sn_details_log(void)
+{
+  if(ThisTask == 0)
+  {
+    char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE], prefix_char[100] = "###";
+    mkdir(All.OutputDir, 02755);
+    snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "SN_details.txt");
+    FILE *FdSinkSNDetails = fopen(buf, (RestartFlag == 0) ? "w" : "a");
+    if(!FdSinkSNDetails) {printf("error in opening file '%s'\n", buf); endrun(1);} /* no return: every rank reaches the barrier below */
+    else {
+    if(RestartFlag == 0) {
+      fprintf(FdSinkSNDetails,"%s Sink Supernova/Explosion log-file [SINK_PARTICLES]. See User Guide for details. Columns represent: \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (1) Simulation time [code units] \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (2) Sink ID to explode/implode \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (3) Sink mass [code units] \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (4,5,6) Sink x,y,z position [code units] \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (7,8,9) Sink x,y,z velocity [code units] \n",prefix_char);
+    }
+    fclose(FdSinkSNDetails);
+    }
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+}
+#endif
+
 void open_outputfiles(void)
 {
   char mode[2], buf[DEFAULT_PATH_BUFFERSIZE_TOUSE];
@@ -1062,6 +1109,12 @@ void open_outputfiles(void)
     fprintf(FdBalance, "HII-module     = '%c' / '%c'\n", CPU_Symbol[CPU_HIIHEATING], CPU_SymbolImbalance[CPU_HIIHEATING]);
     fprintf(FdBalance, "Local wind kick= '%c' / '%c'\n", CPU_Symbol[CPU_LOCALWIND], CPU_SymbolImbalance[CPU_LOCALWIND]);
     fprintf(FdBalance, "RHD-nonfluxops = '%c' / '%c'\n", CPU_Symbol[CPU_RTNONFLUXOPS], CPU_SymbolImbalance[CPU_RTNONFLUXOPS]);
+    fprintf(FdBalance, "Transport-topo = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_TOPO], CPU_SymbolImbalance[CPU_TRANSPORT_TOPO]);
+    fprintf(FdBalance, "Transport-ghost= '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_GHOST], CPU_SymbolImbalance[CPU_TRANSPORT_GHOST]);
+    fprintf(FdBalance, "Transport-flx1 = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_FLUX1], CPU_SymbolImbalance[CPU_TRANSPORT_FLUX1]);
+    fprintf(FdBalance, "Transport-flxN = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_FLUXN], CPU_SymbolImbalance[CPU_TRANSPORT_FLUXN]);
+    fprintf(FdBalance, "Transport-sync = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_SYNC], CPU_SymbolImbalance[CPU_TRANSPORT_SYNC]);
+    fprintf(FdBalance, "Transport-kick = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_KICK], CPU_SymbolImbalance[CPU_TRANSPORT_KICK]);
     fprintf(FdBalance, "AGS-nongas-comp= '%c' / '%c'\n", CPU_Symbol[CPU_AGSDENSCOMPUTE], CPU_SymbolImbalance[CPU_AGSDENSCOMPUTE]);
     fprintf(FdBalance, "AGS-imbal      = '%c' / '%c'\n", CPU_Symbol[CPU_AGSDENSWAIT], CPU_SymbolImbalance[CPU_AGSDENSWAIT]);
     fprintf(FdBalance, "AGS-comm       = '%c' / '%c'\n", CPU_Symbol[CPU_AGSDENSCOMM], CPU_SymbolImbalance[CPU_AGSDENSCOMM]);
@@ -1144,20 +1197,6 @@ void open_outputfiles(void)
   if(!(FdPhotoIonChemStats = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1);}
 #endif
 
-#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-  FILE *FdSinkSNDetails;
-  snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "SN_details.txt");
-  if(!(FdSinkSNDetails = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1); return;}
-  else if(RestartFlag == 0) {
-      fprintf(FdSinkSNDetails,"%s Sink Supernova/Explosion log-file [SINK_PARTICLES]. See User Guide for details. Columns represent: \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (1) Simulation time [code units] \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (2) Sink ID to explode/implode \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (3) Sink mass [code units] \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (4,5,6) Sink x,y,z position [code units] \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (7,8,9) Sink x,y,z velocity [code units] \n",prefix_char);
-  }
-  fclose(FdSinkSNDetails); /* this is special and we close it because we'll risk collisions re-opening it from each task when needed, since it's rare enough we don't need separate files for each */
-#endif
 
 #ifdef SINK_PARTICLES
   snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "sinks.txt");
@@ -1460,6 +1499,7 @@ void read_parameter_file(char *fname)
     char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf1[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf2[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf3[DEFAULT_PATH_BUFFERSIZE_TOUSE], tag[MAXTAGS][50], alternate_tag[MAXTAGS][50];
     int i, j, nt, id[MAXTAGS], errorFlag = 0;
     void *addr[MAXTAGS];
+    size_t strcap[MAXTAGS]; memset(strcap, 0, sizeof(strcap));
 #ifdef CHIMES
     double Tdust_buf, Tmol_buf, relTol_buf, absTol_buf, expTol_buf, z_reion_buf;
 #endif
@@ -1497,21 +1537,25 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "InitCondFile");
       strcpy(alternate_tag[nt], "Initial_Conditions_File");
       addr[nt] = All.InitCondFile;
+      strcap[nt] = sizeof(All.InitCondFile);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "OutputDir");
       strcpy(alternate_tag[nt], "Output_Directory");
       addr[nt] = All.OutputDir;
+      strcap[nt] = sizeof(All.OutputDir);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "SnapshotFileBase");
       strcpy(alternate_tag[nt], "Snapshot_Filename_Base");
       addr[nt] = All.SnapshotFileBase;
+      strcap[nt] = sizeof(All.SnapshotFileBase);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "RestartFile");
       strcpy(alternate_tag[nt], "Restart_Filename_Base");
       addr[nt] = All.RestartFile;
+      strcap[nt] = sizeof(All.RestartFile);
       id[nt++] = STRING;
 
 #ifdef DEVELOPER_MODE
@@ -1523,12 +1567,14 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "ResubmitCommand");
       strcpy(alternate_tag[nt], "Shell_Resubmission_Command");
       addr[nt] = All.ResubmitCommand;
+      strcap[nt] = sizeof(All.ResubmitCommand);
       id[nt++] = STRING;
 #endif
 
       strcpy(tag[nt], "OutputListFilename");
       strcpy(alternate_tag[nt], "Snapshot_Times_Table_Filename");
       addr[nt] = All.OutputListFilename;
+      strcap[nt] = sizeof(All.OutputListFilename);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "OutputListOn");
@@ -1942,6 +1988,7 @@ void read_parameter_file(char *fname)
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         strcpy(tag[nt], "AgeTracerListFilename");
         addr[nt] = &All.AgeTracerListFilename;
+        strcap[nt] = sizeof(All.AgeTracerListFilename);
         id[nt++] = STRING;
 #else
         strcpy(tag[nt], "AgeTracerBinStart");
@@ -2163,12 +2210,14 @@ void read_parameter_file(char *fname)
 #ifdef COOL_GRACKLE
         strcpy(tag[nt], "GrackleDataFile");
         addr[nt] = All.GrackleDataFile;
+        strcap[nt] = sizeof(All.GrackleDataFile);
         id[nt++] = STRING;
 #endif
 
 #ifdef NUCLEAR_NETWORK
         strcpy(tag[nt], "NuclearNetworkDataFile");
         addr[nt] = All.NuclearNetworkDataFile;
+        strcap[nt] = sizeof(All.NuclearNetworkDataFile);
         id[nt++] = STRING;
 
         strcpy(tag[nt], "NuclearBurningFloor_T");
@@ -2550,6 +2599,7 @@ void read_parameter_file(char *fname)
 #if defined(GR_TABULATED_COSMOLOGY_W) || defined(GR_TABULATED_COSMOLOGY_G) || defined(GR_TABULATED_COSMOLOGY_H)
       strcpy(tag[nt], "TabulatedCosmologyFile");
       addr[nt] = All.TabulatedCosmologyFile;
+      strcap[nt] = sizeof(All.TabulatedCosmologyFile);
       id[nt++] = STRING;
 #endif
 #endif
@@ -2608,6 +2658,7 @@ void read_parameter_file(char *fname)
 #if defined(GENERAL_RELATIVITY) && (GR_METRIC<0)
       strcpy(tag[nt], "GR_MetricTableFile");
       addr[nt] = All.GR_MetricTableFile;
+      strcap[nt] = sizeof(All.GR_MetricTableFile);
       id[nt++] = STRING;
 #endif
 
@@ -2656,6 +2707,7 @@ void read_parameter_file(char *fname)
 #if defined(EOS_TABULATED) && !defined(EOS_ANEOS)
         strcpy(tag[nt], "EosTable");
         addr[nt] = All.EosTable;
+        strcap[nt] = sizeof(All.EosTable);
         id[nt++] = STRING;
 #endif
 
@@ -2712,6 +2764,7 @@ void read_parameter_file(char *fname)
             snprintf(aneos_tagname, sizeof(aneos_tagname), "AneosTable%d", aneos_k);
             strcpy(tag[nt], aneos_tagname);
             addr[nt] = All.AneosTableFiles[aneos_k];
+            strcap[nt] = sizeof(All.AneosTableFiles[aneos_k]);
             id[nt++] = STRING;
         }
 #endif
@@ -2931,14 +2984,17 @@ void read_parameter_file(char *fname)
 #ifdef CHIMES
       strcpy(tag[nt], "Chimes_data_path");
       addr[nt] = ChimesDataPath;
+      strcap[nt] = sizeof(ChimesDataPath);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "PhotoIonTable");
       addr[nt] = ChimesPhotoIonTable;
+      strcap[nt] = sizeof(ChimesPhotoIonTable);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "EqAbundanceTable");
       addr[nt] = ChimesEqAbundanceTable;
+      strcap[nt] = sizeof(ChimesEqAbundanceTable);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "Thermal_Evolution_On");
@@ -3115,6 +3171,13 @@ void read_parameter_file(char *fname)
                                 fprintf(stdout, "%-50s%g\n", buf1, *((double *) addr[j]));
                                 break;
                             case STRING:
+                                if(strcap[j] > 0 && strlen(buf2) >= strcap[j]) /* would run on into the next field */
+                                {
+                                    printf("ERROR. Parameter '%s' in parameter file '%s' is %d characters long, but at most %d characters are allowed.\n",
+                                           buf1, fname, (int) strlen(buf2), (int) strcap[j] - 1);
+                                    errorFlag = 1;
+                                    break;
+                                }
                                 strcpy((char *) addr[j], buf2);
                                 fprintf(fdout, "%-50s%s\n", buf1, buf2);
                                 fprintf(stdout, "%-50s%s\n", buf1, buf2);
@@ -3136,7 +3199,16 @@ void read_parameter_file(char *fname)
                 printf("\n");
 
                 i = strlen(All.OutputDir);
-                if(i > 0) {if(All.OutputDir[i - 1] != '/') {strcat(All.OutputDir, "/");}}
+                if(i > 0 && All.OutputDir[i - 1] != '/')
+                {
+                    if(i + 1 < (int) sizeof(All.OutputDir)) {strcat(All.OutputDir, "/");}
+                    else
+                    {
+                        printf("ERROR. Parameter 'OutputDir' in parameter file '%s' is %d characters long, but at most %d characters are allowed without a trailing '/'.\n",
+                               fname, i, (int) sizeof(All.OutputDir) - 2);
+                        errorFlag = 1;
+                    }
+                }
                 if(strlen(All.OutputDir) + DMAX(strlen(All.RestartFile), strlen(All.SnapshotFileBase)) + 64 > DEFAULT_PATH_BUFFERSIZE_TOUSE) /* the room each output path built from them needs */
                 {
                     printf("OutputDir and RestartFile or SnapshotFileBase are too long for the paths built from them (together they must stay about 64 characters under %d).\n", DEFAULT_PATH_BUFFERSIZE_TOUSE);
@@ -3146,8 +3218,8 @@ void read_parameter_file(char *fname)
                 snprintf(buf1, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", fname, "-usedvalues");
                 snprintf(buf2, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "parameters-usedvalues");
                 /* silence cp stderr when output dir does not yet exist; mkdir -p ensures the dest exists */
-                {char copy_command[3*DEFAULT_PATH_BUFFERSIZE_TOUSE + 64]; snprintf(copy_command, sizeof(copy_command), "mkdir -p %s 2>/dev/null; cp %s %s 2>/dev/null", All.OutputDir, buf1, buf2);
-                int ret; ret = system(copy_command);}
+                if(errorFlag == 0) {char copy_command[3*DEFAULT_PATH_BUFFERSIZE_TOUSE + 64]; snprintf(copy_command, sizeof(copy_command), "mkdir -p %s 2>/dev/null; cp %s %s 2>/dev/null", All.OutputDir, buf1, buf2);
+                int ret = system(copy_command); (void)ret;}
             }
         }
         else
@@ -3914,12 +3986,15 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
       StTPrev /= 2;
       StTUpdatedAt /= 2;
 #endif
+      if(All.HighestActiveTimeBin > 0) {All.HighestActiveTimeBin--;} /* every occupied bin moves down by one below */
+      if(All.HighestOccupiedTimeBin > 0) {All.HighestOccupiedTimeBin--;}
 
     for(i = 0; i < NumPart; i++)
 	{
         P[i].Ti_begstep /= 2;
         P[i].Ti_current /= 2;
         P[i].dt_step /= 2;
+        if(P[i].wakeup > 0 && wakeup_timebin_from_flag(P[i].wakeup) > 0) {P[i].wakeup = wakeup_flag_from_timebin(wakeup_timebin_from_flag(P[i].wakeup) - 1);} /* a pending request names its waker's bin, which moves down with the others */
         if(P[i].TimeBin > 0)
 	    {
 	      P[i].TimeBin--;
@@ -3927,5 +4002,10 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
 	    }
 	}
   }
+  /* The flags restored from the restart files mark the bins synchronised now in the OLD bin numbering, and the resume
+     builds its first active list from them before any sync point recomputes them: with the particles' bins lowered,
+     particles in the middle of a step would be treated as active. Recompute them in the new numbering, by the same rule
+     find_next_sync_point_and_drift uses. */
+  for(i = 1, TimeBinActive[0] = 1; i < TIMEBINS; i++) {TimeBinActive[i] = ((All.Ti_Current % GET_INTEGERTIME_FROM_TIMEBIN(i)) == 0) ? 1 : 0;}
   All.TimeMax = TimeMax_new;
 }

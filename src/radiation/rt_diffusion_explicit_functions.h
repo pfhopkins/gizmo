@@ -4,7 +4,7 @@
  * Replaces the fragment radiation/rt_diffusion_explicit.h. Body guarded by
  * RT_SOLVER_EXPLICIT && !RT_EVOLVE_INTENSITIES so callers invoke
  * unconditionally. Pure i-accumulation into out.Dt_Rad_E_gamma,
- * out.Dt_Rad_Flux, out.Dt_Rad_E_gamma_T_weighted_IR. (j-side writes removed
+ * out.Dt_Rad_Flux (only without RT_COMPGRAD_EDDINGTON_TENSOR), out.Dt_Rad_E_gamma_T_weighted_IR. (j-side writes removed
  * with the j_is_active_for_fluxes sweep.)
  *
  * Templated on LocalT and OutT so both the hydro pass (hydro_data_in /
@@ -168,7 +168,9 @@ void rt_diffusion_explicit_compute_pair(
 
 #else  /* RT_EVOLVE_FLUX: two advection-like equations for E and F */
 
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR) /* the flux update reads the face solve of the flux moment only when it does not take the pressure-tensor divergence from the gradients (RT_COMPGRAD_EDDINGTON_TENSOR, set for every explicit M1 build) */
     Vec3<double> Fluxes_Rad_Flux[N_RT_FREQ_BINS];
+#endif
     double V_i_phys = V_i / All.cf_a3inv, V_j_phys = V_j / All.cf_a3inv;
 #ifdef RT_M1_SECONDORDER
     double dist_rt_i[3], dist_rt_j[3];
@@ -177,7 +179,9 @@ void rt_diffusion_explicit_compute_pair(
     for(int k_freq=0; k_freq<N_RT_FREQ_BINS; k_freq++)
     {
         Fluxes_Rad_E_gamma[k_freq] = 0;
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         Fluxes_Rad_Flux[k_freq] = {};
+#endif
         double scalar_i = local.Rad_E_gamma[k_freq] / V_i_phys;
         double scalar_j = CellP[j].Rad_E_gamma_Pred[k_freq] / V_j_phys;
 #ifdef RT_M1_SECONDORDER
@@ -198,7 +202,6 @@ void rt_diffusion_explicit_compute_pair(
 
         double d_scalar = scalar_i - scalar_j;
         double cmag = 0., thold_hll_z;
-        Vec3<double> cmag_flux = {};
         Vec3<double> flux_i = local.Rad_Flux[k_freq] / V_i_phys - rsol_corr * v_frame * scalar_i;
         Vec3<double> flux_j = CellP[j].Rad_Flux_Pred[k_freq] / V_j_phys - rsol_corr * v_frame * scalar_j;
         double kappa_i = local.RT_DiffusionCoeff[k_freq];
@@ -239,6 +242,8 @@ void rt_diffusion_explicit_compute_pair(
         double hlle_wtfac_u = 0.5, hlle_wtfac_f = 0.5;
         cmag = dot(Face_Area_Vec, hlle_wtfac_f * flux_i + (1. - hlle_wtfac_f) * flux_j);
 
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR) /* the face flux of the flux moment: divergence of the radiation pressure tensor */
+        Vec3<double> cmag_flux = {};
         Vec3<double> ET_dot_Face_i = local.ET[k_freq].matvec(Face_Area_Vec);
         Vec3<double> ET_dot_Face_j = CellP[j].ET[k_freq].matvec(Face_Area_Vec);
 #ifdef RT_ENHANCED_NUMERICAL_DIFFUSION
@@ -248,6 +253,7 @@ void rt_diffusion_explicit_compute_pair(
             cmag_flux[k] += c_light_eff * c_light_eff * (hlle_wtfac_f * scalar_i * ET_dot_Face_i[k]
                                                          + (1. - hlle_wtfac_f) * scalar_j * ET_dot_Face_j[k]);
         }
+#endif
 #endif
 
         double v_eff_touse = DMIN(c_light_eff, kappa_ij / DMIN(Particle_Size_i, Particle_Size_j));
@@ -305,7 +311,13 @@ void rt_diffusion_explicit_compute_pair(
             if(local.ConditionNumber < 0 || P[j].ID == All.SpawnedWindCellID) { thold_hll_z *= 0.25; }
 #endif
 #endif
-            if(sign_c0 < 0) { thold_hll_z *= 1.e-2; }
+            if(sign_c0 < 0) {
+                thold_hll_z *= 1.e-2;
+                /* with opposite signs the transfer runs up the gradient, out of the cell with the lower energy, which the bound above
+                   (set by the larger energy of the two) does not protect: also limit it to a quarter of the donor's energy */
+                double e_donor = (cmag > 0) ? (double)CellP[j].Rad_E_gamma_Pred[k_freq] : (double)local.Rad_E_gamma[k_freq];
+                thold_hll_z = DMIN(thold_hll_z, 0.25 * DMAX(e_donor, 0.));
+            }
             if(fabs(cmag) > thold_hll_z) { cmag *= thold_hll_z / fabs(cmag); }
             cmag /= dt_hydrostep;
             Fluxes_Rad_E_gamma[k_freq] += cmag;
@@ -317,6 +329,7 @@ void rt_diffusion_explicit_compute_pair(
 #endif
         }
 
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         double hll_mult_dmin = 1;
         for(k=0; k<3; k++) {
             double f_direct_k = -Face_Area_Norm * c_hll * (flux_i[k] - flux_j[k]);
@@ -347,6 +360,7 @@ void rt_diffusion_explicit_compute_pair(
                 Fluxes_Rad_Flux[k_freq][k] += cmag_flux[k] / dt_hydrostep;
             }
         }
+#endif
     }
 #endif /* RT_EVOLVE_FLUX */
 
@@ -354,7 +368,7 @@ void rt_diffusion_explicit_compute_pair(
 #if defined(RT_INFRARED)
     out.Dt_Rad_E_gamma_T_weighted_IR += Fluxes_Rad_E_gamma_T_weighted_IR;
 #endif
-#ifdef RT_EVOLVE_FLUX
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(k=0; k<N_RT_FREQ_BINS; k++) { out.Dt_Rad_Flux[k] += Fluxes_Rad_Flux[k]; }
 #endif
 #else

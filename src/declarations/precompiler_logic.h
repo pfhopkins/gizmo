@@ -65,7 +65,7 @@
 #define PARTICLE_EXCISION             /* the cells inside GR_EXCISION_RADIUS horizon radii are removed */
 #endif
 #ifndef GR_EXCISION_RADIUS
-#define GR_EXCISION_RADIUS (2.1)      /* in units of the horizon radius */
+#define GR_EXCISION_RADIUS (1.05)     /* in units of the horizon radius */
 #endif
 #endif
 #endif
@@ -502,7 +502,7 @@
 #define CRFLUID_DIFFUSION_MODEL 0
 #endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
-#define GAMMA_COSMICRAY(k) ((4.0+gamma_eos_of_crs_in_bin(k))/3.0)
+#define GAMMA_COSMICRAY(k) (gamma_eos_of_crs_in_bin(k)) /*! adiabatic index of the CRs in bin k: 4/3 relativistic to 5/3 non-relativistic */
 #if (CRFLUID_EVOLVE_SPECTRUM == 2)
 #define N_CR_PARTICLE_BINS 70       /*<! set default bin number here -- needs to match hard-coded list in function 'CR_spectrum_define_bins', for now> */
 #define N_CR_PARTICLE_SPECIES 8     /*<! total number of CR species to be evolved. must be set here because of references below*/
@@ -1222,6 +1222,14 @@
 #if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (defined(RT_FLUXLIMITER) || defined(RT_OTVET))
 #define RT_COMPGRAD_ET_IN_NGB_LOOP
 #endif
+/* the transport sub-steps recompute the cosmic-ray and radiation gradients before each sub-step only if there are any */
+#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) && (defined(COSMIC_RAY_FLUID) || defined(RT_COMPGRAD_EDDINGTON_TENSOR))
+#define TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+#endif
+/* each cell takes only the transport sub-steps it needs; with cooling inside the sub-steps every active cell takes all of them */
+#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_PER_CELL_LEVELS) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+#define TRANSPORT_SUBCYCLE_CELL_LEVELS
+#endif
 
 /* enable appropriate chemistry flags if we are using the photoionization modules */
 #if defined(RT_CHEM_PHOTOION)
@@ -1916,6 +1924,9 @@
  * produce wrong physics with nothing to see. */
 #if defined(GRAVITY_ANALYTIC)
 #error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, and an analytic potential is anchored in space: the matter would move relative to it. Use one or the other."
+#endif
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC != 0)
+#error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, and the prescribed metric is centred on the box: the matter would move relative to the hole or star. Use one or the other."
 #endif
 #if defined(GRAVITY_SPHERICAL_SYMMETRY)
 #error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, and GRAVITY_SPHERICAL_SYMMETRY measures radius from the box centre. Use one or the other."

@@ -17,6 +17,7 @@
 #include "gravtree_ewald.h"          /* shared CPU/GPU Ewald image-correction trilinear interp (SSOT) */
 #include "pm_highres_region.h"       /* pmforce_is_particle_high_res SSOT (device-callable) */
 #include "let_data.h"   /* LET wire format + per-rank payload structs */
+#include "force_node_drift_sync.h"   /* tree_node_bring_current: the walks' lazy node drift */
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
 #include "../mesh/source_reach_map.h"  /* symmetric export routing, built when its measured-cost gate wants it */
@@ -802,6 +803,7 @@ let_build_attempt:
         let_finalize_unredirected_foreign_topleaves();
 #endif
         if(gpu_topnode_moment_resum() != 0)     {endrun(90000074);}
+        g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
         source_reach_map_build(!not_whole_tree_any);   /* needs every rank's top-leaf bounds, just exchanged */
         if(building_gravity_tree && !not_whole_tree_any && foreign_needed > remembered_foreign_slots)
         {
@@ -839,7 +841,6 @@ let_build_attempt:
     }
 
     TimeOfLastTreeConstruction = All.Time;
-    g_force_treebuild_generation++;   /* topology + Father[] + node structure changed */
     /* Only a whole-tree build leaves Father[] describing every local particle; a subset build writes
        links for its own members and leaves the rest at -1, which is no use as an attachment record.
        A whole-tree build whose retained stage was vetoed because some other rank was building a subset
@@ -3034,15 +3035,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     }
                 }
             }
-            if(nop->Ti_current != ti_Current) // add this so that threads arriving here after the the node has been drifted do not have to enter critical at all!
-            {
-#ifdef _OPENMP
-#pragma omp critical(_nodedriftforce_)
-#endif
-                {
-                    if(nop->Ti_current != ti_Current) {force_drift_node(no, ti_Current);}
-                }
-            }
+            tree_node_bring_current(no, ti_Current);   /* acquire fast path, per-node lock (force_node_drift_sync.h) */
 
             for(int m = 0; m < n_members; m++)
             {
@@ -3402,15 +3395,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                         continue;
                     }
                 }
-                if(nop->Ti_current != All.Ti_Current)
-                {
-#ifdef _OPENMP
-#pragma omp critical(_nodedriftewald_)
-#endif
-                    {
-                        if(nop->Ti_current != All.Ti_Current) {force_drift_node(no, All.Ti_Current);}
-                    }
-                }
+                tree_node_bring_current(no, All.Ti_Current);   /* acquire fast path, per-node lock (force_node_drift_sync.h) */
 
                 mass = nop->u.d.mass;
                 dr = nop->u.d.s - pos;
@@ -3840,7 +3825,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
      * Nextnode[] below.  Skip mymalloc accounting; kokkos_malloc has its
      * own. */
     bytes = (size_t) total_node_slots * sizeof(struct NODE);
-    Nodes_base = (struct NODE *) gpu_tree_alloc_bytes(bytes, "tree_nodes");
+    Nodes_base = (struct NODE *) gpu_tree_alloc_host_built_bytes(bytes, "tree_nodes");
     if(!Nodes_base)
     {
         printf("failed to allocate %d tree-nodes (%g MB) in SharedSpace.\n",
@@ -3855,7 +3840,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     }
     gizmo_mem_account_add(GIZMO_MEM_TREE_NODES, (long long) bytes);   /* Nodes_base */
     bytes = (size_t) total_node_slots * sizeof(struct extNODE);
-    Extnodes_base = (struct extNODE *) gpu_tree_alloc_bytes(bytes, "tree_extnodes");
+    Extnodes_base = (struct extNODE *) gpu_tree_alloc_host_built_bytes(bytes, "tree_extnodes");
     if(!Extnodes_base)
     {
         printf("failed to allocate %d tree-extnodes (%g MB) in SharedSpace.\n",
@@ -3912,10 +3897,10 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     ForeignLeafTag = ForeignLeafType = NULL; ForeignLeafZeta = ForeignLeafSoft = NULL;
     if(foreign_slots > 0)
     {
-        ForeignLeafTag  = (int *)     gpu_tree_alloc_bytes((size_t) foreign_slots * sizeof(int),     "tree_foreign_tag");
-        ForeignLeafType = (int *)     gpu_tree_alloc_bytes((size_t) foreign_slots * sizeof(int),     "tree_foreign_type");
-        ForeignLeafZeta = (MyFloat *) gpu_tree_alloc_bytes((size_t) foreign_slots * sizeof(MyFloat), "tree_foreign_zeta");
-        ForeignLeafSoft = (MyFloat *) gpu_tree_alloc_bytes((size_t) foreign_slots * sizeof(MyFloat), "tree_foreign_soft");
+        ForeignLeafTag  = (int *)     gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(int),     "tree_foreign_tag");
+        ForeignLeafType = (int *)     gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(int),     "tree_foreign_type");
+        ForeignLeafZeta = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(MyFloat), "tree_foreign_zeta");
+        ForeignLeafSoft = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) foreign_slots * sizeof(MyFloat), "tree_foreign_soft");
         if(ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft)
         {
             memset(ForeignLeafTag,  0, (size_t) foreign_slots * sizeof(int));
@@ -4050,18 +4035,18 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
      * installed part is empty today; copying the installed count rather than the storage keeps
      * this correct on its own terms without copying room that holds nothing. */
     const long long keep_slots = local_slots + (long long) Numforeignnodes;
-    new_nodes = (struct NODE *) gpu_tree_alloc_bytes((size_t) new_slots * sizeof(struct NODE), "tree_nodes");
+    new_nodes = (struct NODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct NODE), "tree_nodes");
     if(new_nodes) {memcpy(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
-    new_extnodes = (struct extNODE *) gpu_tree_alloc_bytes((size_t) new_slots * sizeof(struct extNODE), "tree_extnodes");
+    new_extnodes = (struct extNODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct extNODE), "tree_extnodes");
     if(new_extnodes) {memcpy(new_extnodes, Extnodes_base, (size_t) keep_slots * sizeof(struct extNODE));}
 
     /* Foreign-leaf identity sidecar: one entry per foreign slot, describing THIS import, so
      * there is nothing to carry over -- allocate fresh and zero, which leaves every slot at the
      * leaf_tag=0 (plain node) default until the install writes it. */
-    new_tag  = (int *)     gpu_tree_alloc_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_tag");
-    new_type = (int *)     gpu_tree_alloc_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_type");
-    new_zeta = (MyFloat *) gpu_tree_alloc_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_zeta");
-    new_soft = (MyFloat *) gpu_tree_alloc_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_soft");
+    new_tag  = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_tag");
+    new_type = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_type");
+    new_zeta = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_zeta");
+    new_soft = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_soft");
 
     /* The mirror sizes its own copy of the sidecar from AllocatedForeignNodes, so that has to
      * read as the new count while it allocates -- and go back if it cannot. */
