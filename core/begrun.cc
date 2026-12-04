@@ -3880,6 +3880,9 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
 #ifdef SINK_PARTICLES
         if(P[i].Sink_TimeBinGasNeighbor > 0 && P[i].Sink_TimeBinGasNeighbor < TIMEBINS) {P[i].Sink_TimeBinGasNeighbor--;} /* a timebin too; TIMEBINS marks no gas neighbour */
 #endif
+#ifdef WAKEUP
+        if(P[i].wakeup > 1) {P[i].wakeup--;} /* a pending hydro request names its waker's bin + 1: renumbered with the bins (requests <= 0 carry no bin) */
+#endif
         if(P[i].TimeBin > 0)
 	    {
 	      P[i].TimeBin--;
