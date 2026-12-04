@@ -517,8 +517,12 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     if(claim_cap > (size_t) Numnodestree) {claim_cap = (size_t) Numnodestree;}
     if(claim_cap < 1) {claim_cap = 1;}
     const size_t rec_bytes = reach_records ? (size_t) n_alloc * sizeof(struct gpu_hmax_reach_record) : 0;
-    /* changed-node list, its count, the active list, claim cursor + overflow flag, the claim list */
-    const size_t int_bytes = ((size_t) ntop + 1 + (size_t) n_alloc + 2 + claim_cap) * sizeof(int);
+    /* Every node the raise grows goes on a second list (repeats allowed), so its mirror is repaired like a node the host drifted
+       (the node dirty set).  Same bound as the claim list; a longer one marks the set unsafe and the next repair sweeps. */
+    const size_t raised_cap = claim_cap;
+    /* changed-node list, its count, the active list, claim cursor + overflow flag, the claim list, raised cursor + overflow flag,
+       the raised list */
+    const size_t int_bytes = ((size_t) ntop + 1 + (size_t) n_alloc + 2 + claim_cap + 2 + raised_cap) * sizeof(int);
     char *scratch = (char *) gizmo_gpu_alloc_shared(rec_bytes + int_bytes, "hmax_update_scratch");
     if(!scratch) {return 1;}
     struct gpu_hmax_reach_record *records_dev = (struct gpu_hmax_reach_record *) scratch;
@@ -527,8 +531,11 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     int *active_dev       = domain_count_dev + 1;
     int *flags_dev        = active_dev + n_alloc;
     int *claim_list_dev   = flags_dev + 2;
+    int *raised_flags_dev = claim_list_dev + claim_cap;
+    int *raised_list_dev  = raised_flags_dev + 2;
     domain_count_dev[0] = 0;
     flags_dev[0] = flags_dev[1] = 0;
+    raised_flags_dev[0] = raised_flags_dev[1] = 0;
     if(n_active > 0) {memcpy(active_dev, ActiveParticleList.data(), (size_t) n_active * sizeof(int));}
 
     gpu_particles_arena_set_site("gpu_force_update_hmax");
@@ -587,6 +594,8 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     {
         const int *act = active_dev;
         int *dlist = domain_list_dev, *dcount = domain_count_dev;
+        int *raised_cursor = raised_flags_dev, *raised_overflow = raised_flags_dev + 1, *raised = raised_list_dev;
+        const int raised_cap_i = (int) raised_cap;
         struct gpu_hmax_reach_record *rec = reach_records ? records_dev : NULL;
         const double max_kernel_radius = (double) All.MaxKernelRadius;
         Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>>(0, n_active, Kokkos::ChunkSize(1)),
@@ -612,6 +621,11 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
                 int scalar_grew = scalar_eligible ? gpu_atomic_raise_myfloat(&Ex[no].hmax, (MyFloat) htmp) : 0;
                 if(divv_eligible && gpu_atomic_raise_myfloat(&Ex[no].divVmax, (MyFloat) divVel)) {scalar_grew = 1;}
                 if(!(scalar_grew || per_type_grew)) {break;}
+                {
+                    const int slot = Kokkos::atomic_fetch_add(raised_cursor, 1);
+                    if(slot < raised_cap_i) {raised[slot] = no;}
+                    else {Kokkos::atomic_store(raised_overflow, 1);}
+                }
                 if(No[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {
                     if(Kokkos::atomic_exchange(&Ex[no].Flag, gband) != gband) {
                         const int slot = Kokkos::atomic_fetch_add(dcount, 1);
@@ -632,6 +646,13 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
         });
         Kokkos::fence();
         gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active);
+    }
+    /* the raised nodes join the node dirty set (one claim per node), whose repair republishes their mirrors from the canonical
+       nodes; a list that overflowed leaves the set unsafe, which the repair answers with a whole-tree sweep */
+    {
+        const int n_raised = (raised_flags_dev[0] < (int) raised_cap) ? raised_flags_dev[0] : (int) raised_cap;
+        for(int k = 0; k < n_raised; k++) {gpu_node_dirty_claim(raised_list_dev[k]);}
+        if(raised_flags_dev[1]) {gpu_node_dirty_mark_unsafe();}
     }
     DomainNumChanged = domain_count_dev[0];
     if(DomainNumChanged > ntop)

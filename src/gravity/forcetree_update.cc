@@ -879,6 +879,7 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
             }
             if(scalar_grew || per_type_grew)
             {
+                gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
                 if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
                 {
                     #pragma omp critical(DomainListAppendHmax)
@@ -1062,6 +1063,7 @@ void force_update_hmax(void)
                 if(v > Extnodes[no].hmax_per_type[t]) {Extnodes[no].hmax_per_type[t] = v; any_grew = 1;}
             }
             if(!any_grew) {break;}
+            gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
 
             no = Nodes[no].u.d.father;
         }

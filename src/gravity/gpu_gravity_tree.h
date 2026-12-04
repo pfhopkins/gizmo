@@ -287,6 +287,7 @@ struct gpu_node_dirty_view_t gpu_node_dirty_view(void);
 void gpu_node_dirty_begin_epoch(void);              /* the claims are ANSWERED: fresh epoch */
 void gpu_node_dirty_claim(int no);                  /* host claim, from force_drift_node */
 int  gpu_node_dirty_count(void);                    /* claims outstanding in this epoch */
+void gpu_node_dirty_mark_unsafe(void);              /* a claimer lost track of a change: the next repair sweeps */
 /* Bring every listed node current at `ti` -- drifting the ones behind it and publishing every
  * mirror field the gravity walk reads -- instead of sweeping the whole tree.  Defined beside
  * the sweep (gpu_force_drift.cc) because it runs the sweep's own per-node units.

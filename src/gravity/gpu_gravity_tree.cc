@@ -720,6 +720,9 @@ void gpu_node_dirty_claim(int no)
 
 int gpu_node_dirty_count(void) {return __atomic_load_n(&nd_count_, __ATOMIC_RELAXED);}
 
+/* A claimer that could not name every node it changed: the next repair sweeps the whole tree. */
+void gpu_node_dirty_mark_unsafe(void) {nd_mark_unsafe_();}
+
 struct gpu_node_dirty_view_t gpu_node_dirty_view(void)
 {
     struct gpu_node_dirty_view_t v;
