@@ -25,7 +25,7 @@ GRAVITY_ANALYTIC_TALLBOX_HU21           # Hu+21 stellar disk + vertical NFW at R
 GALSF                                   # [SD] star formation
 GALSF_RESOLVEDISM                       # [SD] single stars with masses drawn from the IMF
 GALSF_RESOLVEDISM_STELLAR_TABLES        # [SD] stellar evolution from the stella-tables tables
-#GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP # off: table age lookups at the star's own age, as stella_dev (STL-391, 392, 411)
+GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP  # table age lookups read each grid star at the same fraction of its own lifetime (STL-391, 392, 411; Stella default, as stella_dev 2d2ba1828)
 GALSF_RESOLVEDISM_SAMPLE_IMF            # [SD] a new star collects its drawn mass from the gas around it
 GALSF_SFR_CRITERION=(64)                # Stella star-formation criterion, Jeans mass (defines GALSF_RESOLVEDISM_SF_CRITERION)
 ## feedback
