@@ -870,12 +870,12 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
 #ifdef SINGLE_STAR_FB_SNE
             // Check age and see if we need to blow up this star
             double age_Gyr = evaluate_stellar_age_Gyr(n);
-            if ( age_Gyr > stellar_lifetime_in_Gyr(n) ) {
+            if ( (P[n].Mass > 0) && (age_Gyr > stellar_lifetime_in_Gyr(n)) ) { // a sink already merged away (mass 0) is only awaiting removal: it must not be given a remnant stage and mass here
                 P[n].ProtoStellarStage = 6; // time to explode
                 P[n].Mass_final = P[n].Sink_Mass; // record the final mass the star had
                 double n_stars_within_star_particle = 1; // allow for compact binary representations that might evolve differently
 #if defined(SINK_COUNTPROGS) && defined(SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES)
-                n_stars_within_star_particle = (double)P[i].Sink_CountProgs; // this was our tracker of binary consolidation events
+                n_stars_within_star_particle = (double)P[n].Sink_CountProgs; // this was our tracker of binary consolidation events
 #endif
                 if(P[n].Sink_Mass/n_stars_within_star_particle <= 1.4/UNIT_MASS_IN_SOLAR) {P[n].ProtoStellarStage = 7;} // should collapse to WD, no explosion
 #ifdef SINGLE_STAR_RELICS
@@ -883,8 +883,9 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
                 if(P[n].Sink_Mass >= 20./UNIT_MASS_IN_SOLAR) {P[n].ProtoStellarStage = 7;} // direct-collapse to relic (BH), skipping SNe entirely
 #endif
 #if defined(SINK_ALPHADISK_ACCRETION)
-                P[n].Sink_Mass_Reservoir = 0; // probably does not matter, but let's make sure these don't cause issues
-                P[n].Mass = P[n].Sink_Mass;
+                if(P[n].ProtoStellarStage == 6) { /* P.Mass holds the star, its disk and its banked outflow mass. An exploding star takes its disk out with the ejecta: move the disk into Sink_Mass, which the explosion drains, and leave P.Mass as it is, so the banked outflow is still spawned from it. Mass_final and the remnant checks above use the star alone. A star that collapses without exploding (stage 7) keeps its disk and goes on accreting it */
+                    P[n].Sink_Mass += P[n].Sink_Mass_Reservoir; P[n].Sink_Mass_Reservoir = 0;
+                }
 #endif
                 // Save properties of SN progenitor.
                 char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE]; FILE *FdSinkSNDetails;
@@ -910,7 +911,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
     if(P[n].ProtoStellarStage == 7) {
         P[n].StarLuminosity_Solar = 0; // default to no luminosity for safety
 #ifdef SINGLE_STAR_RELICS
-        if(P[n].Mass_final > 1.4) { // only interested here in the systems with -compact- remnants, for this calculation
+        if(P[n].Mass_final * UNIT_MASS_IN_SOLAR > 1.4) { // only interested here in the systems with -compact- remnants, for this calculation
             P[n].ProtoStellarRadius_inSolar = 6. * (2.12e-6 * P[n].Sink_Mass*UNIT_MASS_IN_SOLAR); // relics 'radius' = 6 * (G*Mbh/c^2), for ISCO
             double eps_r = evaluate_sink_radiative_efficiency(mdot,mass,n); // get compact remnant radiative efficiency
             P[n].StarLuminosity_Solar = eps_r * (1.44e13 * mdot_m_solar_per_year); // radiative efficiency times Mdot*c^2, in units of Lsolar
@@ -1095,6 +1096,9 @@ double stellar_lifetime_in_Gyr(int n) { //Estimate lifetime of star, using simpl
     double m_solar = P[n].Mass * UNIT_MASS_IN_SOLAR, lum = P[n].StarLuminosity_Solar; // mass in units of Msun
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
     lum = ps_lum_MS(P[n].ZAMS_Mass) * UNIT_LUM_IN_SOLAR; // just calculate the ZAMS luminosity
+#endif
+#ifdef SINGLE_STAR_FB_SNE
+    if(P[n].ProtoStellarStage == 6) {m_solar = P[n].Mass_final * UNIT_MASS_IN_SOLAR;} // exploding: P.Mass is being drained into the ejecta, so use the mass the star had when it exploded
 #endif
     return 9.6*(m_solar/lum) + 0.0034; // gives ~10Gyr for solar-type stars, ~40Myr for 8msun ZAMS, and asymptotes to 3.7 Myr at high mass [assuming those stars are near-Eddington-limited, where the 9.6*(M/L) term becomes -> 0.3 Myr
 }
