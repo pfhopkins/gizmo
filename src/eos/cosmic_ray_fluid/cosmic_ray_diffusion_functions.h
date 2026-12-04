@@ -100,7 +100,22 @@ void cosmic_ray_diffusion_compute_pair(
                     flux_norm_sq += flux_ij * flux_ij;
                     cmag += Face_Area_Vec[k] * flux_ij;
                 }
-                double cos2_face_flux = (flux_norm_sq > 0) ? DMIN(1.0, (cmag * cmag) / (Face_Area_Norm_sq * flux_norm_sq)) : 0.0;
+                double cos2_face_flux = 0.0;
+                if(flux_norm_sq > 1e-60) {
+                    const double denom_sq = Face_Area_Norm_sq * flux_norm_sq;
+                    const double num_sq = cmag * cmag;
+                    if(isfinite(denom_sq) && denom_sq > 0 && isfinite(num_sq)) {
+                        cos2_face_flux = DMIN(1.0, num_sq / denom_sq);
+                    } else {
+                        double cos_t = cmag / (Face_Area_Norm * (sqrt(flux_norm_sq) + MIN_REAL_NUMBER));
+                        if(cos_t < -1) { cos_t = -1; } else if(cos_t > 1) { cos_t = 1; }
+                        cos2_face_flux = cos_t * cos_t;
+                    }
+                } else if(flux_norm_sq > 0) {
+                    double cos_t = cmag / (Face_Area_Norm * (sqrt(flux_norm_sq) + MIN_REAL_NUMBER));
+                    if(cos_t < -1) { cos_t = -1; } else if(cos_t > 1) { cos_t = 1; }
+                    cos2_face_flux = cos_t * cos_t;
+                }
 
                 double cr_m1_speed_touse = CRFLUID_REDUCED_C_CODE(k_CRegy);
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
@@ -120,7 +135,7 @@ void cosmic_ray_diffusion_compute_pair(
                                        / (4. + CRopticaldepth * (4. + CRopticaldepth * (4. + 3. * CRopticaldepth)));
                 double reducedcM1 = reductionfactor * cr_m1_speed_touse * sqrtthreeinv;
                 double c_light_eff = DMAX(two_vsig, reducedcM1);
-                double v_eff_touse = DMIN(c_light_eff, kappa_ij * inv_L_min);
+                double v_eff_touse = (L_min > 0) ? DMIN(c_light_eff, kappa_ij * inv_L_min) : c_light_eff;
                 double c_hll = half_dfvel + v_eff_touse;
                 double hll_corr = 0.0;
                 if(kappa_i > 0 && kappa_j > 0) {

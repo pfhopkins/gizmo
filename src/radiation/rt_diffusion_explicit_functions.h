@@ -245,12 +245,14 @@ void rt_diffusion_explicit_compute_pair(
 #endif
         cmag = face_dot_flux;
 #else
-        Vec3<double> grad_vec = 0.5 * (flux_i + flux_j);
-        double face_dot_flux = dot(Face_Area_Vec, grad_vec);
 #ifndef RT_ENHANCED_NUMERICAL_DIFFUSION
+        Vec3<double> grad_vec = 0.5 * flux_i + 0.5 * flux_j;
         double grad_norm = sqrt(grad_vec.norm_sq()) + MIN_REAL_NUMBER;
-#endif
+        double face_dot_flux = dot(Face_Area_Vec, grad_vec);
         cmag = face_dot_flux;
+#else
+        cmag = dot(Face_Area_Vec, 0.5 * flux_i + 0.5 * flux_j);
+#endif
 #endif
         double hlle_wtfac_u = 0.5;
 #if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)

@@ -1042,10 +1042,9 @@ KOKKOS_INLINE_FUNCTION double CosmicRay_Update_DriftKick(int i, double dt_entr, 
         double flux_n_over_e_factor_approx = 1. + ((alpha_qN-alpha_qE)*(alpha_v+alpha_mu)/12.)*ln_xi*ln_xi; // approximate series expansion, should use full expressions here
         double c0_a=1.+DMAX(DMIN(alpha_f0,0.),-6.)-alpha_L, d_ab=2.*alpha_v-alpha_nu, c0_b=c0_a+d_ab, c0_a_e=c0_a+alpha_qE, c0_b_e=c0_b+alpha_qE; // define a bunch of the coefficients we'll need (alpha_qN == 0 so c0_a_n == c0_a, c0_b_n == c0_b)
         double exp_a = exp(ln_xi * c0_a);
-        double exp_ab = exp(ln_xi * d_ab);
-        double exp_b = exp_a * exp_ab;
-        double exp_c = 1.0 / sqrt(exp_ab); /* c0_c = -0.5 * d_ab */
-        double exp_qE = (alpha_qE == 1.0) ? xi : exp(ln_xi * alpha_qE);
+        double exp_b = exp(ln_xi * c0_b);
+        double exp_c = exp(ln_xi * (-0.5 * d_ab)); /* c0_c = -alpha_v + 0.5*alpha_nu = -0.5 * d_ab */
+        double exp_qE = (alpha_qE == 1.0) ? xi : exp(ln_xi * alpha_qE); /* alpha_qE in [1, 2], xi > 1: finite O(1) factor */
         double omega_k_e = (c0_a_e/c0_b_e) * ((exp_b*exp_qE - 1.)/(exp_a*exp_qE - 1.)) * exp_c; // this is the exact value for the omega_e term we need here
         double omega_k_n = (c0_a/c0_b) * ((exp_b - 1.)/(exp_a - 1.)) * exp_c; // this is the exact value for the omega_n term we need here
         if(omega_k_e>0.1 && omega_k_e<2. && isfinite(omega_k_e)) {DtCosmicRayFlux *= omega_k_e;} // correct the energy flux (what we evolve by default) by its omega [this absolute correction is less important than the relative correction below, but since we have it, let's use it]
