@@ -13,8 +13,8 @@ import os
 import re
 import sys
 
-SOURCE_SUFFIXES = ('.c', '.cc', '.cpp', '.cu', '.h', '.hpp', '.hh', '.inc',
-                   '.F', '.F90', '.f90', '.perl', '.pl')
+SOURCE_SUFFIXES = ('.c', '.cc', '.cpp', '.cxx', '.C', '.cu', '.h', '.hpp', '.hh', '.hxx', '.H', '.cuh',
+                   '.tpp', '.ipp', '.inc', '.F', '.F90', '.f90', '.perl', '.pl')
 SKIP_FILES = ('GIZMO_config.h', 'compile_time_info.cc', 'Template_Config.sh')
 IDENT = re.compile(r'[A-Za-z_][A-Za-z_0-9]*')
 C_COMMENT = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
@@ -46,13 +46,17 @@ def source_words(src_dir):
 
 
 def active_options(config):
-    """Names of the active options in a Config.sh (NAME or NAME=value per line)."""
+    """Names of the active options in a Config.sh, read as prepare-config.perl reads them: the first
+    whitespace-separated field of a line, skipped if it starts with '#', its name the part before '='.
+    A name that is not a valid identifier is returned whole, so it is reported."""
     opts = []
     with open(config, errors='replace') as f:
         for line in f:
-            m = re.match(r'\s*([A-Za-z_][A-Za-z_0-9]*)', line.split('#')[0])
-            if m:
-                opts.append(m.group(1))
+            fields = line.split()
+            if not fields or fields[0].startswith('#'):
+                continue
+            name = fields[0].split('=')[0]
+            opts.append(name if IDENT.fullmatch(name) else fields[0])
     return opts
 
 
@@ -64,11 +68,12 @@ def main():
     unknown = [o for o in active_options(config) if o not in known]
     if not unknown:
         return 0
-    print('\nThe following options are active in %s, but are not used in any of the' % config)
-    print('source files or Makefiles. Check for typos or removed options and deactivate them:\n')
+    err = sys.stderr
+    print('\nThe following options are active in %s, but are not used in any of the' % config, file=err)
+    print('source files or Makefiles. Check for typos or removed options and deactivate them:\n', file=err)
     for o in dict.fromkeys(unknown):
-        print('   ' + o)
-    print("\nIn case you want to suppress this check, build with 'make build' instead of 'make'.\n")
+        print('error: unknown Config.sh option ' + o, file=err)
+    print("\nIn case you want to suppress this check, build with 'make build' instead of 'make'.\n", file=err)
     return 1
 
 
