@@ -416,7 +416,11 @@ int eligible_for_hermite(int i, struct particle_data *pp)
     if((1 << pp[i].Type) & (GRAIN_PTYPES)) {return 0;} // not compatible with these flags for these types
 #endif
 #if defined(GALSF) /* the formation time only exists, and new particles are only spawned, with GALSF */
-    if(pp[i].StellarAge >=DMAX(All.Time - 2*(get_particle_timestep_in_physical(i, pp)*All.cf_hubble_a), 0)) {return 0;} // if we were literally born yesterday then let things settle down a bit with the less-accurate, but more-robust regular integration
+    double t_form = pp[i].StellarAge;
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+    if(pp[i].Type == 5) {t_form = pp[i].ProtoStellarAge;} /* formation time, not the start of the current protostellar stage */
+#endif
+    if(t_form >= DMAX(All.Time - 2*(get_particle_timestep_in_physical(i, pp)*All.cf_hubble_a), 0)) {return 0;} // if we were literally born yesterday then let things settle down a bit with the less-accurate, but more-robust regular integration
 #endif
     /* An accreting sink stays Hermite-integrated: a per-particle fallback would put the two members of a pair on different
        schemes whenever only one of them accretes, and the force between them would no longer be reciprocal. The accretion

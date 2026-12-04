@@ -1297,7 +1297,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             double dt_cour_sink = All.CourantFac * (L_particle*All.cf_atime) / vsig;
             if(dt > dt_cour_sink && dt_cour_sink > 0 && isfinite(dt_cour_sink)) {dt = 1.01 * dt_cour_sink;}
         }
-        if(P[p].StellarAge == All.Time)
+        double t_sink_born = P[p].StellarAge;
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+        t_sink_born = P[p].ProtoStellarAge; /* formation time, not the start of the current protostellar stage */
+#endif
+        if(t_sink_born == All.Time)
         {   // want a brand new sink to be on the lowest occupied timebin
             double dt_min =  get_physical_timestep_from_timebin(LowestOccupiedTimeBinGlobal, p, P); /* over all tasks: this task's own lowest bin would tie the step to the domain decomposition */
             if(dt > dt_min && dt_min > 0) dt = 1.01 * dt_min;
@@ -1647,39 +1651,47 @@ void process_wake_ups(void)
 	    binold = P[i].TimeBin;
 	    if(TimeBinActive[binold]) {continue;}
 
+	    int waker_bin = -1;
 	    if(P[i].wakeup > 0) {
 		/* hydro wakeup: target timestep = dt_waker / WAKEUP */
-		int waker_bin = wakeup_timebin_from_flag(P[i].wakeup);
+		waker_bin = wakeup_timebin_from_flag(P[i].wakeup);
 		bin = IMAX(0, waker_bin - wakeup_bin_offset);
 		/* Floor at the lowest-currently-occupied-and-active bin (see comment
 		 * above the i-loop). Prevents the multiplicative wakeup cascade. */
 		if(bin < lowest_occupied_active_bin) bin = lowest_occupied_active_bin;
-#ifdef STOP_WHEN_BELOW_MINTIMESTEP
-		/* If wakeup assigns a bin whose physical timestep is below MinSizeTimestep, abort with full
-		 * context. Without this, the wakeup-application path silently floors at bin 0 (dt ~ Timebase_interval) bypassing the get_timestep() warning. */
-		{
-		    double dt_assigned_physical = (double)GET_INTEGERTIME_FROM_TIMEBIN(bin) * All.Timebase_interval;
-		    if(dt_assigned_physical < All.MinSizeTimestep) {
-			printf("\n[WAKEUP-MINTIMESTEP] ABORT: rank=%d i=%d ID=%llu Type=%d  binold=%d -> bin=%d  waker_bin=%d  wakeup_bin_offset=%d  dt_assigned_physical=%g < MinSizeTimestep=%g  Mass=%g\n",
-			    ThisTask, i, (unsigned long long)P[i].ID, P[i].Type, binold, bin,
-			    waker_bin, wakeup_bin_offset,
-			    dt_assigned_physical, All.MinSizeTimestep, P[i].Mass);
-			if(P[i].Type == 0) {
-			    printf("[WAKEUP-MINTIMESTEP]   Pressure=%g Density=%g InternalEnergy=%g MaxSignalVel=%g\n",
-				CellP[i].Pressure, CellP[i].Density, CellP[i].InternalEnergy, CellP[i].MaxSignalVel);
-			}
-			fflush(stdout);
-			endrun(889);
-		    }
-		}
-#endif
 	    } else {
 		/* generic wakeup (sinks, merge, etc.): the highest bin active at the next kick, lowered below to one active now */
 		bin = max_time_bin_active;
 	    }
-	    if(bin > max_time_bin_active) {bin = max_time_bin_active;} /* must be active at next kick */
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+	    /* a hydro-woken cell that closes its old step and opens the new one now (new_step_starts_now below) needs only a bin
+	       that is active now, which its target is (at or below its waker's); a truncated step must still end at the next kick */
+	    const int hydro_wake_starts_now = (P[i].wakeup > 0) && TimeBinActive[bin] && (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold));
+#else
+	    const int hydro_wake_starts_now = 0;
+#endif
+	    if(bin > max_time_bin_active && !hydro_wake_starts_now) {bin = max_time_bin_active;} /* must be active at next kick */
 	    if(bin >= binold) {bin = binold;} /* don't increase timestep */
 	    else {while(bin > 0 && !TimeBinActive[bin]) {bin--;}} /* and active now: the new step starts now, so it must end on its bin's schedule */
+#ifdef STOP_WHEN_BELOW_MINTIMESTEP
+	    /* Check the final assigned bin against MinSizeTimestep (after clamping). Without this, the wakeup-application
+	     * path could silently floor at bin 0 (dt ~ Timebase_interval) bypassing the get_timestep() warning. */
+	    if(bin != binold && P[i].wakeup > 0) {
+		double dt_assigned_physical = (double)GET_INTEGERTIME_FROM_TIMEBIN(bin) * All.Timebase_interval;
+		if(dt_assigned_physical < All.MinSizeTimestep) {
+		    printf("\n[WAKEUP-MINTIMESTEP] ABORT: rank=%d i=%d ID=%llu Type=%d  binold=%d -> bin=%d  waker_bin=%d  wakeup_bin_offset=%d  dt_assigned_physical=%g < MinSizeTimestep=%g  Mass=%g\n",
+			ThisTask, i, (unsigned long long)P[i].ID, P[i].Type, binold, bin,
+			waker_bin, wakeup_bin_offset,
+			dt_assigned_physical, All.MinSizeTimestep, P[i].Mass);
+		    if(P[i].Type == 0) {
+			printf("[WAKEUP-MINTIMESTEP]   Pressure=%g Density=%g InternalEnergy=%g MaxSignalVel=%g\n",
+			    CellP[i].Pressure, CellP[i].Density, CellP[i].InternalEnergy, CellP[i].MaxSignalVel);
+		    }
+		    fflush(stdout);
+		    endrun(889);
+		}
+	    }
+#endif
 
 	    if(bin != binold)
 	    {
@@ -1760,6 +1772,10 @@ void process_wake_ups(void)
 #endif
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		if(new_step_starts_now) {do_the_kick(i, P[i].Ti_begstep, P[i].Ti_begstep + P[i].integertime_step() / 2, P[i].Ti_current, 0);} /* the first half-kick of the new step, as do_first_halfstep_kick gives an active particle */
+		if(new_step_starts_now && P[i].wakeup > 0) {
+		    P[i].wakeup = 0; /* served: left set, it would be read again at sync points before the cell is next active, which may now come after the next kick, and demote it a second time */
+		    if(WakeupDirty) {WakeupDirty[i] = 0;}
+		}
 #endif
 	    }
 	}

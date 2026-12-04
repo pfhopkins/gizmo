@@ -29,6 +29,17 @@
  *  intial domain decomposition is performed. If gas cells are present,
  *  the initial gas kernel lengths are determined.
  */
+#if defined(INIT_STELLAR_METALS_AGES_DEFINED) && defined(GALSF)
+/* scale factor at which a star that is age_Gyr old at the start formed; capped at the oldest age the cosmology allows */
+static double comoving_stamp_for_age_at_start(double age_Gyr)
+{
+    double lo = 1.e-6 * All.Time, hi = All.Time; /* the elapsed time falls as the stamp rises */
+    if(evaluate_time_since_t_initial_in_Gyr(lo) <= age_Gyr) {return lo;}
+    for(int it = 0; it < 64; it++) {double mid = 0.5*(lo+hi); if(evaluate_time_since_t_initial_in_Gyr(mid) > age_Gyr) {lo = mid;} else {hi = mid;}}
+    return 0.5*(lo+hi);
+}
+#endif
+
 void init(void)
 {
     int i, j; double a3, atime, a2_fac;
@@ -367,7 +378,13 @@ void init(void)
             if(P[i].Type != 5) /* sink particles have their age read from the IC */
 #endif
             {static constexpr uint64_t INITIAL_STELLAR_AGE_RNG_SALT = gizmo_loop_rng_salt("initial_stellar_age");
-             P[i].StellarAge = -2.0 * All.InitStellarAgeinGyr / (UNIT_TIME_IN_GYR) * particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0);}
+             double u_age = particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0);
+             double stamp = All.ComovingIntegrationOn ? comoving_stamp_for_age_at_start(2.0 * All.InitStellarAgeinGyr * u_age) : (-2.0 * All.InitStellarAgeinGyr / (UNIT_TIME_IN_GYR) * u_age);
+             P[i].StellarAge = stamp;
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+             if(P[i].Type == 5) {P[i].ProtoStellarAge = stamp;}
+#endif
+            }
         }
 #endif
 #ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
@@ -549,6 +566,7 @@ void init(void)
                 P[i].Sink_Mass = P[i].Mass;
 #endif
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION // properly initialize luminosity
+                P[i].ProtoStellarAge = DMIN(P[i].ProtoStellarAge, P[i].StellarAge); /* an IC may give only StellarFormationTime (the stage start) and zero-fill ProtoStellarAge: a sink cannot form after its stage began */
                 if(P[i].ProtoStellarRadius_inSolar <= 0) {P[i].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(P[i].Sink_Mass);} /* initialize protostellar radius if not set */
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
 #ifdef INPUT_READ_SINKPROPS
