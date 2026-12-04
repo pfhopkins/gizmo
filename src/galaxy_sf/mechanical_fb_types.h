@@ -20,7 +20,7 @@ struct MechFBGasDelta
 {
     int N_injected;
     int max_source_wakeup;  /* MAX over source events into this receiver of
-                             * (source.TimeBin + 1) -- hydro-convention wakeup
+                             * wakeup_flag_from_timebin(source.TimeBin) -- the wakeup
                              * value. Applied by mechanical_fb.cc's direct-dU
                              * branch as P[j].wakeup = max(P[j].wakeup, ...).
                              * Identity = 0 (no source events yet). Rides

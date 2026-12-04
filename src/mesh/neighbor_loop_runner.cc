@@ -7657,6 +7657,13 @@ template void run_neighbor_loop<GradientsSpec>(const neighbor_loop_args&);
 template void run_neighbor_loop<GradientsIterSpec>(const neighbor_loop_args&);
 #endif
 
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+/* TransportGradientsSpec — the transported-fields-only gradient pass the
+ * transport sub-steps run before each sub-step, on their shared list. See
+ * hydro/gradients_loop.{h,cc}. */
+template void run_neighbor_loop<TransportGradientsSpec>(const neighbor_loop_args&);
+#endif
+
 /* HydroForceSpec — runner port of the legacy `hydro_evaluate_gpu` walker.
  * Final hydro-corridor consumer (after CellcorrectionsSpec and
  * GradientsSpec). uses_ghost_writeback=true with a snapshot-diff bundle

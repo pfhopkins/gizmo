@@ -934,6 +934,8 @@ The `Template_Config.sh` also contains critical information (also listed below, 
 
 Whenever you change one of the makefile options described below, a full recompilation of the code is necessary: it must be done "from scratch" so you have to type "make clean" in the source directory followed by "make".
 
+Plain `make` first checks that every active option in `Config.sh` is read by some source file or the Makefile, and stops with the option's name if not (a typo or a removed option would otherwise be ignored silently). `make build` builds without this check, e.g. for an option in development or an external patch.
+
 Below, we describe the entire contents of the `Template_Config.sh` file, in groups based on their type.
 
 
@@ -2578,6 +2580,7 @@ Flags governing the radiation pressure terms (photon momentum transfer to gas), 
 ## ----------------------------------------------------------------------------------------------------
 #TRANSPORT_SUBCYCLE=100                 # max number of transport (RT+CR) subcycles per hydro step. decouples the transport CFL from the hydro timestep.
 #TRANSPORT_SUBCYCLE_COOLING             # also subcycle cooling within the transport subcycle loop (otherwise cooling runs once per hydro step)
+#TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS   # recompute the cosmic-ray and radiation gradients before every transport subcycle (otherwise they are held from the start of the hydro step)
 ############################################################################################################################
 ```
 
@@ -2598,6 +2601,8 @@ Flags governing the radiation pressure terms (photon momentum transfer to gas), 
 **TRANSPORT\_SUBCYCLE**: Lets the explicit radiation transport and cosmic-ray transport take several smaller sub-steps within each hydro step, so the transport Courant condition (often set by a large reduced speed of light) no longer sets the gas timestep. The value is the maximum number of sub-steps per hydro step. Each cell's hydro timestep is limited to (value - 0.5) times its RT timestep, or value times its CR transport timestep, instead of to the transport timestep itself. On each step the code uses $N = {\rm MIN}(\lceil \Delta t_{\rm hydro,max}/\Delta t_{\rm transport,min} \rceil,\ {\rm value})$ sub-steps, taken over the active cells across all tasks. On every sub-step it recomputes the transport fluxes and kicks the radiation and CR fields (and updates opacities) on a neighbor topology frozen for that hydro step. Source injection and the other non-flux RT operations still run once per hydro step. This replaces the retired `RT_DIFFUSION_IMPLICIT` (use `RT_M1` with this instead). It forces the neighbor-list ("Mode A") hydro path on every step. Written by Mike Grudic. This is highly experimental: please contact the developer before using it for production runs.
 
 **TRANSPORT\_SUBCYCLE\_COOLING**: With `TRANSPORT_SUBCYCLE`, also calls the cooling/thermochemistry routine on every transport sub-step (each with $1/N$ of the hydro timestep), instead of once per hydro step after the sub-cycle loop. This keeps the gas temperature, ionization state and dust-radiation exchange coupled to the radiation field as it evolves within the step, which can matter when the thermochemistry responds on the transport timescale. It costs $N$ cooling calls per hydro step. Same development status and contact as `TRANSPORT_SUBCYCLE`.
+
+**TRANSPORT\_SUBCYCLE\_REFRESH\_GRADIENTS**: With `TRANSPORT_SUBCYCLE`, recomputes the gradients of the transported fields before every transport sub-step, from the values that sub-step starts from: the cosmic-ray pressure gradients (which drive the cosmic-ray flux equation) with the cosmic-ray diffusion coefficients that depend on them, and the radiation-energy gradients (the radiation-pressure term of the M1 flux equation, and the face slopes and flux limiters of the other explicit solvers) with the opacities. Without it these are computed once, in the gradient pass at the start of the hydro step, and held through all its sub-steps while the cosmic-ray and radiation energies they describe evolve; a step with $N$ sub-steps then drives the later sub-steps with gradients that can be far from the current ones. The recomputation uses the same estimator, weights and limiters as the main gradient pass, on the neighbour list the sub-steps already share; only the transported fields are recomputed (the hydro state does not change inside the sub-steps), and what neighbours read of the results is sent to the ghost copies. The streaming loss of single-bin cosmic rays (no spectrum, no scattering waves) is not recomputed: it is held at its hydro-step value through the sub-steps together with the gas heating it feeds, so that the two stay equal. It costs one transported-field gradient pass per sub-step (including the first, since source injection and chemistry change the fields between the gradient pass and the sub-steps); in `cpu.txt` it is counted in `tsub_flux1`/`tsub_fluxn` (its pair kernel in `pair kernel`, as for every neighbour loop) and its ghost exchange in `tsub_ghost`. Same development status and contact as `TRANSPORT_SUBCYCLE`.
 
 
 
@@ -2674,7 +2679,6 @@ These flags govern snapshot outputs (what is saved and how it is saved).
 #OUTPUT_COOLRATE                # outputs the net cooling rate (negative where gas is net heating), and conduction rate if enabled
 #OUTPUT_COOLRATE_DETAIL         # outputs cooling rate term by term [saves all individually to snapshot]
 #OUTPUT_POWERSPEC               # compute and output cosmological power spectra. requires BOX_PERIODIC and PMGRID.
-#OUTPUT_RECOMPUTE_POTENTIAL     # update potential every output even it EVALPOTENTIAL is set
 #OUTPUT_DENS_AROUND_NONGAS        # output gas density in neighborhood of stars [collisionless particle types], not just gas
 #OUTPUT_DELAY_TIME_HII          # output DelayTimeHII. Requires GALSF_FB_FIRE_RT_HIIHEATING (and corresponding flags set)
 #OUTPUT_MOLECULAR_FRACTION      # output the code-estimated molecular mass fraction [needs COOLING], for e.g. approximate molecular fraction estimators (as opposed to detailed chemistry modules, which already output this)
@@ -2901,7 +2905,6 @@ These are miscellaneous flags for de-bugging and special purpose behaviors. If y
 # --------------------
 # ----- MPI & Parallel-FFTW De-Bugging
 #DOUBLEPRECISION_FFTW           # FFTW in double precision to match libraries
-#DISABLE_ALIGNED_ALLOC          # retired: the working memory pool is always aligned now. Blocks it hands out are rounded to a 32-byte boundary and some of them hold particle data, which requires that alignment, so the un-aligned variant was unsafe rather than merely slower. 'aligned_alloc' is standard in C11 and later, which this code requires anyway.
 # --------------------
 # ----- Load-Balancing
 #ALLOW_IMBALANCED_GASPARTICLELOAD # retired and has no effect: the gas-cell capacity always follows the particle capacity, so the load-balancing freedom this used to enable is unconditional. A run with no gas allocates no gas-cell storage at all.
@@ -4920,7 +4923,9 @@ Various optional physics modules will add their own blocks to the table here, so
 
 **localwindkik**: FIRE local radiation pressure calculation (`GALSF_FB_FIRE_RT_LOCALRP`).
 
-**rt\_nonfluxops**: Collects radiation-hydrodynamics operations (with `RADTRANSFER` active) not included already in the hydrodynamics solvers total above (those contain the cell-cell fluxes) and basic drift/kick operations (also already included above).
+**rt\_nonfluxops**: Collects radiation-hydrodynamics operations (with `RADTRANSFER` active) not included already in the hydrodynamics solvers total above (those contain the cell-cell fluxes) and basic drift/kick operations (also already included above): source injection and, where no cooling chemistry evolves them, the ionization states.
+
+**transport sub**: With `TRANSPORT_SUBCYCLE`, the transport sub-steps (cosmic rays, radiation) taken inside each hydro step, split into building and freeing the neighbour topology the sub-steps share (`tsub_topo`; its ghost import and neighbour-list build are counted in those rows; a topology rebuilt when a refresh fails also lands here), refreshing the ghost copies before every sub-step after the first (`tsub_ghost`; with `TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS` also sending the refreshed gradients to them before every sub-step), the first sub-step's flux exchange, which also solves the Riemann problems and returns neighbour wake-ups (`tsub_flux1`), the later sub-steps' flux exchanges, transport-only where they reuse the first's Riemann solve (`tsub_fluxn`; with `TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS` both include the gradient recomputation before the sub-step), the synchronization at the start of every sub-step, which is the wait for the slowest rank (`tsub_sync`; large when the cells active in the sub-steps are unevenly spread over the ranks; with `TRANSPORT_SUBCYCLE_COOLING` that wait is taken after each sub-step's cooling and shows in `cooling+chem`), and the kick of every sub-step (`tsub_kick`).
 
 **Where the time goes (`OUTPUT_TIMING_BREAKDOWN`)**: with this flag each row gets six more columns, and each block a line for the step itself (mean per MPI task):
 

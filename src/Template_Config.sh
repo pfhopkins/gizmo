@@ -5,6 +5,8 @@
 #  From the list below, please activate/deactivate the
 #       options that apply to your run. If you modify any of these options,
 #       make sure that you recompile the whole code by typing "make clean; make".
+#  Plain "make" stops if an active option here is read by no source file or Makefile (a typo or a
+#       removed option); "make build" skips that check.
 #
 #  Consult the User Guide before enabling any option. Modules still in development name their developers:
 #    please contact them before using one, or it may be broken or not behave as intended.
@@ -478,6 +480,7 @@
 ## ----------------------------------------------------------------------------------------------------
 #TRANSPORT_SUBCYCLE=100                 # max number of transport (RT+CR) subcycles per hydro step. decouples the transport CFL from the hydro timestep.
 #TRANSPORT_SUBCYCLE_COOLING             # also subcycle cooling within the transport subcycle loop (otherwise cooling runs once per hydro step)
+#TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS   # recompute the cosmic-ray and radiation gradients before every transport subcycle (otherwise they are held from the start of the hydro step)
 ####################################################################################################
 
 
@@ -544,7 +547,6 @@
 #OUTPUT_COOLRATE                # outputs the net cooling rate (negative where gas is net heating), and conduction rate if enabled
 #OUTPUT_COOLRATE_DETAIL         # outputs cooling rate term by term [saves all individually to snapshot]
 #OUTPUT_POWERSPEC               # compute and output cosmological power spectra. requires BOX_PERIODIC and PMGRID.
-#OUTPUT_RECOMPUTE_POTENTIAL     # update potential every output even it EVALPOTENTIAL is set
 #OUTPUT_DENS_AROUND_NONGAS      # output gas density in neighborhood of stars [collisionless particle types], not just gas
 #OUTPUT_DELAY_TIME_HII          # output DelayTimeHII. Requires GALSF_FB_FIRE_RT_HIIHEATING (and corresponding flags set)
 #OUTPUT_MOLECULAR_FRACTION      # output the code-estimated molecular mass fraction [needs COOLING], for e.g. approximate molecular fraction estimators (as opposed to detailed chemistry modules, which already output this)
@@ -555,7 +557,6 @@
 #IO_HERMITE_SYNC                # write HermiteSyncCoordinates/HermiteSyncVelocities: a mutually consistent position-velocity pair at the output time, unlike the ordinary drift-time positions against kick-time velocities. Needed for orbital elements, vis-viva or kinetic energy from a snapshot.
 #OUTPUT_RT_RAD_FLUX             # save flux vector for radiation methods that explictly evolve the flux (e.g. M1)
 #OUTPUT_RT_RAD_OPACITY          # save opacities for the different bands for explicit radiation-hydro methods
-#OUTPUT_UNSPAWNED_SINKMASS      # save the unspawned mass variable used for sink cell-spawning modules
 #OUTPUT_SHOCK_MACH_NUMBER       # compute and output the shock Mach number for each gas cell, using the information in the Riemann problem and reconstruction, plus additional converging flow and spurious compression checks.
 #CBE_INTEGRATOR_OUTPUT_MOREINFO # output additional per-basis diagnostic information in snapshots (enables OUTPUT_ADDITIONAL_RUNINFO)
 #INPUT_READ_KERNELRADIUS        # force reading rkern from IC file (instead of re-computing them; in general this is redundant but useful if special guesses needed)
@@ -704,7 +705,6 @@
 # --------------------
 # ----- MPI & Parallel-FFTW De-Bugging
 #DOUBLEPRECISION_FFTW               # FFTW in double precision to match libraries
-#DISABLE_ALIGNED_ALLOC              # retired: the working memory pool is always aligned now. Blocks it hands out are rounded to a 32-byte boundary and some of them hold particle data, which requires that alignment, so the un-aligned variant was unsafe rather than merely slower. 'aligned_alloc' is standard in C11 and later, which this code requires anyway.
 # --------------------
 # ----- Load-Balancing
 # (ALLOW_IMBALANCED_GASPARTICLELOAD is retired and has no effect: the gas-cell capacity always follows the particle capacity, so the load-balancing freedom it used to enable is unconditional. A run with no gas allocates no gas-cell storage at all.)

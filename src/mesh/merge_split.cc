@@ -549,7 +549,9 @@ void merge_and_split_particles(void)
                         if (P[i].Mass>=MASS_THRESHOLD_FOR_WINDPROMO(i)) {
                             if ((P[j].ID != All.SpawnedWindCellID) || (P[j].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(j))) {do_allow_merger *= 1;} else {do_allow_merger = 0;}
                         } else if (do_allow_merger) {
-                            Vec3<MyDouble> dvel_tmp = P[i].Vel - P[j].Vel; double v2_tmp = dvel_tmp.norm_sq(); double vr_tmp = dot(dvel_tmp, P[i].Pos - P[j].Pos);
+                            Vec3<MyDouble> dvel_tmp = P[i].Vel - P[j].Vel; double v2_tmp = dvel_tmp.norm_sq();
+                            Vec3<double> dpos_tmp = P[i].Pos - P[j].Pos; nearest_xyz(dpos_tmp,-1); /* the image the neighbour was accepted at: a pair across a periodic face would otherwise test the far image */
+                            double vr_tmp = dot(dvel_tmp, dpos_tmp);
                             if (vr_tmp > 0) {do_allow_merger = 0;}
                             if (v2_tmp > 0) {v2_tmp=sqrt(v2_tmp*All.cf_a2inv);} else {v2_tmp=0;}
                             if (v2_tmp > DMIN(CellP[i].effective_soundspeed(),CellP[j].effective_soundspeed())) {do_allow_merger = 0;}
@@ -888,7 +890,9 @@ int split_particle_i(int i, int n_particles_split, double r_near)
             {
                 CellP[j].Rad_Flux[k][k_dir] = mass_of_new_particle * CellP[i].Rad_Flux[k][k_dir]; CellP[i].Rad_Flux[k][k_dir] -= CellP[j].Rad_Flux[k][k_dir];
                 CellP[j].Rad_Flux_Pred[k][k_dir] = mass_of_new_particle * CellP[i].Rad_Flux_Pred[k][k_dir]; CellP[i].Rad_Flux_Pred[k][k_dir] -= CellP[j].Rad_Flux_Pred[k][k_dir];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
                 CellP[j].Dt_Rad_Flux[k][k_dir] = mass_of_new_particle * CellP[i].Dt_Rad_Flux[k][k_dir]; CellP[i].Dt_Rad_Flux[k][k_dir] -= CellP[j].Dt_Rad_Flux[k][k_dir];
+#endif
             }
 #endif
 #ifdef RT_EVOLVE_INTENSITIES
@@ -1475,7 +1479,9 @@ int merge_particles_ij(int i, int j, double target_share)
         {
             CellP[j].Rad_Flux[k][k_dir] = CellP[j].Rad_Flux[k][k_dir] + CellP[i].Rad_Flux[k][k_dir];
             CellP[j].Rad_Flux_Pred[k][k_dir] = CellP[j].Rad_Flux_Pred[k][k_dir] + CellP[i].Rad_Flux_Pred[k][k_dir];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             CellP[j].Dt_Rad_Flux[k][k_dir] = CellP[j].Dt_Rad_Flux[k][k_dir] + CellP[i].Dt_Rad_Flux[k][k_dir];
+#endif
         }
 #endif
 #ifdef RT_EVOLVE_INTENSITIES

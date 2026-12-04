@@ -422,7 +422,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
 
 #if defined(RT_SOURCE_INJECTION)
   #if defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
-        if (host_all->TimeStep == 0)
+        if (host_all->TimeStep == 0 || P[i].Type != 5) /* as in the pair kernel: only a sink's normaliser comes from sink_feed after step 0 */
   #endif
         if ((1 << P[i].Type) & (RT_SOURCES)) {
             P[i].KernelSum_Around_RT_Source = (MyFloat)accum.KernelSum_Around_RT_Source;

@@ -16,6 +16,21 @@
 #ifndef HYDRO_PAIR_TYPES_H
 #define HYDRO_PAIR_TYPES_H
 
+/* What one call of the hydro pair function (hydro_accumulate_neighbor) computes:
+   the full hydro pass, or the first / a later transport sub-step (TRANSPORT_SUBCYCLE). */
+#define HYDRO_PAIR_HYDRO_PASS     0
+#define HYDRO_PAIR_SUBSTEP_FIRST  1
+#define HYDRO_PAIR_SUBSTEP_LATER  2
+/* Later sub-steps may skip the reconstruction and Riemann solve only where nothing they
+   feed into the transport fluxes changes between sub-steps: not with MFV (each sub-step's
+   mass flux carries cosmic rays across the face), not with cooling inside the sub-steps
+   (it changes the pressure and sound speed), not in GR. Elsewhere every sub-step is a
+   first sub-step. With MFM+GALSF the solve sets the pair signal speed, which the first
+   sub-step then keeps for the later ones. */
+#if defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+#define HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
+#endif
+
 #ifndef HLL_DIFFUSION_COMPROMISE_FACTOR
 #ifdef MAGNETIC
 #define HLL_DIFFUSION_COMPROMISE_FACTOR 1.1

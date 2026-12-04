@@ -389,9 +389,8 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
         volatile int do_gravcap = 1;
 #ifdef SINGLE_STAR_SINK_DYNAMICS
         {
-            double eps = DMAX(r, DMAX(heff_j, ags_h_i) * KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER);
-            if(eps * eps * eps / ((double)neighbor_particle.Mass + (double)local.Mass)
-               > neighbor_particle.SwallowTime) do_gravcap = 0;
+            if(sink_capture_freefall_time(neighbor_particle, r, ags_h_i, (double)local.Mass, scalars.sink_radius_grav)
+               > neighbor_particle.SwallowTime * (1. + 1.e-9)) do_gravcap = 0; /* the environment pass stored this same quantity from its own evaluation, which can round differently: an exact comparison drops the capture whenever this one comes out an ulp larger */
         }
 #endif
 #ifdef SINK_ALPHADISK_ACCRETION

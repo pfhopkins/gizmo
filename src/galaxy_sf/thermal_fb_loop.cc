@@ -294,7 +294,7 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(thermalfb)
 #ifdef GALSF_FB_TURNOFF_COOLING
     GHOST_WRITEBACK_GAS_MAX(DelayTimeCoolingSNe)
 #endif
-    /* wakeup written via atomic_max(Pj.wakeup, source.TimeBin+1) in
+    /* wakeup written via atomic_max(Pj.wakeup, wakeup_flag_from_timebin(source.TimeBin)) in
      * thermal_fb_pair_kernel. MAX-reverse-comm semantics match the device
      * side. Pre-zero of imported ghost wakeup happens in ghost_writeback_begin
      * below (same pattern as gravity/ags_force_loop.cc:317-339 -- without

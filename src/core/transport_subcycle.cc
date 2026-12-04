@@ -17,15 +17,22 @@
 #include "../mesh/neighbor_list.h"
 #include "../hydro/hydro_structs.h"
 #include "../hydro/compute_finitevol_faces_functions.h"
+#include "../hydro/hydro_pair_types.h"
 extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
-                               int, int *, int, int64_t *, int *, int64_t, void *);
+                               int, int *, int, int64_t *, int *, int64_t, void *, int, double *);
 
 #ifdef TRANSPORT_SUBCYCLE
 
 #include "transport_subcycle.h"
 #include "../mesh/ghost_symlist_lifecycle.h"   /* gizmo_gradients_prep_symlist (topology build) */
-#include "../radiation/rt_direct_ray_transport_functions.h"
-#include "../radiation/rt_diffusion_explicit_functions.h"
+#include "../mesh/ghost_writeback.h"
+#include "../mesh/ghost_writeback_ops.h"
+
+/* The first sub-step's pair evaluation can raise wake-ups on neighbours that are ghost
+   copies; their owners take the largest, as after the hydro pass. */
+GHOST_WRITEBACK_BUNDLE_BEGIN(transport_substep)
+    GHOST_WRITEBACK_PARTICLE_MAX(wakeup)
+GHOST_WRITEBACK_BUNDLE_END(transport_substep)
 
 /* The sub-steps run on the topology the hydro pass already built -- its active-gas list, its
  * gas ghost pool and its shared symmetric list -- whenever nothing between the end of
@@ -133,9 +140,13 @@ static int transport_subcycle_reuse_kept_topology(void)
  * loop (run.cc: gizmo_sym_neighbor_list_free + ghost_exchange_cleanup). */
 void transport_subcycle_prepare_topology(void)
 {
-    if(transport_subcycle_reuse_kept_topology()) {return;}
-    const double gsl_safety = gizmo_ghost_safety_factor();
-    gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);   /* the sub-steps read only the host list */
+    cpu_charge(CPU_MISC, measure_time());
+    if(!transport_subcycle_reuse_kept_topology())
+    {
+        const double gsl_safety = gizmo_ghost_safety_factor();
+        gizmo_gradients_prep_symlist(gsl_safety, gsl_safety, false, 0, NULL);   /* the sub-steps read only the host list */
+    }
+    cpu_charge(CPU_TRANSPORT_TOPO, measure_time());
 }
 
 /* ======================================================================================== */
@@ -154,7 +165,7 @@ void transport_flux_initial_operations(void)
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
         for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_E_gamma[k] = 0;
 #endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX)
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_Flux[k] = {};
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_INFRARED)
@@ -178,6 +189,161 @@ void transport_flux_initial_operations(void)
 }
 
 
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+/* The gas-cell fields a sub-step's kick changes that a neighbour's pair evaluation reads:
+   all the later sub-steps' ghost refresh has to carry. Everything else a pair reads is
+   fixed for the step. (With cooling inside the sub-steps the thermal and chemical state
+   changes too, and the whole cells are refreshed.) A change to what the pair functions
+   read from a neighbour must be made here as well: e.g. the neighbour's Eddington tensor
+   ET, read by the M1 flux only without RT_ENHANCED_NUMERICAL_DIFFUSION (always defined in
+   rt_diffusion_explicit_functions.h), so never carried for the flux; it is carried only for
+   the gradient refresh with FLD/OTVET (RT_COMPGRAD_ET_IN_NGB_LOOP), which differences it. With the
+   gradient refresh (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) the fields it recomputes are sent
+   after it instead (transport_gradient_ghost_fields), so this record carries what that
+   refresh reads of the neighbours. */
+template <typename Visit>
+static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit &&visit)
+{
+#ifdef COSMIC_RAY_FLUID
+    visit(c.CosmicRayEnergyPred); visit(c.CosmicRayFluxPred); visit(c.CosmicRayEnergy);
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    visit(c.CosmicRay_Number_in_Bin); visit(c.Flux_Number_to_Energy_Correction_Factor);
+#endif
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+    visit(c.CosmicRayAlfvenEnergyPred); visit(c.CosmicRayDiffusionCoeff);
+#endif
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_E_gamma_Pred);
+#ifndef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+    visit(c.Rad_Kappa);
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);
+#endif
+#endif
+#ifdef RT_EVOLVE_FLUX
+    visit(c.Rad_Flux_Pred);
+#endif
+#ifdef RT_EVOLVE_INTENSITIES
+    visit(c.Rad_Intensity_Pred);
+#endif
+#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
+    visit(c.ET);   /* the kick's Eddington tensors: the gradient refresh differences the neighbours' ET-weighted energies */
+#endif
+#endif
+    (void)c; (void)visit;
+}
+static size_t transport_substep_ghost_record_bytes(void)
+{
+    static struct gas_cell_data probe;
+    size_t bytes = 0;
+    transport_substep_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
+    return bytes;
+}
+static void transport_substep_ghost_pack(int index, char *dst)
+{
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, transport_substep_ghost_record_bytes()); return;}
+    transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+}
+static void transport_substep_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    transport_substep_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+}
+#endif
+
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+/* The fields the gradient refresh before a sub-step rewrites (hydro_transport_gradients_refresh:
+   transported-field gradients, opacities and the temperatures their call floors, flux limiters,
+   cosmic-ray diffusion coefficients) that a neighbour's pair evaluation reads, i.e. what the ghost
+   copies need after it; the kick's opacities and temperatures reach the ghosts here too. A change to
+   what the pair functions read from a neighbour must be made here as well. */
+template <typename Visit>
+static inline void transport_gradient_ghost_fields(struct gas_cell_data &c, Visit &&visit)
+{
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
+    visit(c.CosmicRayDiffusionCoeff);   /* cosmic-ray pair flux (kappa_j); evolved, and carried above, with scattering waves */
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    visit(c.Rad_Kappa);                 /* radiation pair fluxes (optical depth, diffusion coefficient of j) */
+#ifdef RT_INFRARED
+    visit(c.Radiation_Temperature); visit(c.Dust_Temperature);   /* the opacity call floors them; read by the IR pair flux */
+#endif
+#endif
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    visit(c.Rad_Flux_Limiter);          /* diffusion coefficient of j (FLD, OTVET) */
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX)
+    visit(c.Gradients.Rad_E_gamma_ET);  /* face slope of j's radiation energy (FLD, OTVET; the M1 flux reads only its own, RT_ENHANCED_NUMERICAL_DIFFUSION being always defined) */
+#endif
+#if defined(RT_M1_SECONDORDER) && defined(RT_EVOLVE_FLUX)
+    visit(c.Gradients.Rad_E_gamma_Grad); visit(c.Gradients.Rad_Flux_Grad);   /* second-order M1 face reconstruction of j */
+#endif
+    (void)c; (void)visit;
+}
+static size_t transport_gradient_ghost_record_bytes(void)
+{
+    static struct gas_cell_data probe;
+    size_t bytes = 0;
+    transport_gradient_ghost_fields(probe, [&](auto &field) {bytes += sizeof(field);});
+    return bytes;
+}
+static void transport_gradient_ghost_pack(int index, char *dst)
+{
+    if(P[index].Type != 0 || index >= N_gas) {memset(dst, 0, transport_gradient_ghost_record_bytes()); return;}
+    transport_gradient_ghost_fields(CellP[index], [&](auto &field) {memcpy(dst, &field, sizeof(field)); dst += sizeof(field);});
+}
+static void transport_gradient_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) {return;}
+    transport_gradient_ghost_fields(CellP[index], [&](auto &field) {memcpy(&field, src, sizeof(field)); src += sizeof(field);});
+}
+#endif
+
+/* One pair signal speed per entry of the shared CSR, written by the first sub-step and
+   read by the later ones (hydro_accumulate_neighbor). Device memory, held only while the
+   sub-steps of one step run. If any rank cannot hold it, every sub-step solves the
+   Riemann problems again: the same result, at the cost of the solves. */
+static double *g_substep_vsig = NULL;
+
+static void transport_substep_vsig_release(void)
+{
+    if(g_substep_vsig) {gizmo_gpu_free_device(g_substep_vsig); g_substep_vsig = NULL;}
+}
+
+/* Collective (every rank runs the same sub-steps). Taken only if it and what each sub-step
+   stages for its pair kernel (neighbour list, offsets, active list, outputs) fit in half of
+   this rank's free device memory, so it cannot crowd out the kernel it serves. */
+static void transport_substep_vsig_acquire(void)
+{
+    const size_t pairs = (size_t)(gizmo_sym_neighbor_list.total_pairs > 0 ? gizmo_sym_neighbor_list.total_pairs : 1);
+    const size_t n_act = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1);
+    const size_t nbytes = pairs * sizeof(double);
+    const size_t substep_staging = pairs * sizeof(int) + (n_act + 1) * sizeof(int64_t) + n_act * (sizeof(int) + sizeof(struct hydro_data_out));
+    if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {g_substep_vsig = (double *) gizmo_gpu_alloc_device(nbytes, "transport_substep_vsig");}
+    int got = g_substep_vsig ? 1 : 0, all_got = 0;
+    MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!all_got) {
+        transport_substep_vsig_release();
+        static int reported = 0;
+        if(!reported && !got) {
+            reported = 1;
+            printf("Transport sub-steps (task %d): no device room for the stored pair signal speeds (%.1f MB); "
+                   "every sub-step solves its Riemann problems (reported once)\n", ThisTask, (double) nbytes / (1024. * 1024.));
+        }
+    }
+}
+
+/* Collective. The ghost pool could not be refreshed in place: re-import it and rebuild the shared
+   list (charged to the topology), which also drops the stored pair signal speeds. */
+static void transport_substep_rebuild_topology(void)
+{
+    const double gsl_safety = gizmo_ghost_safety_factor();
+    gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
+    transport_substep_vsig_release();   /* the rebuilt list indexes different pairs */
+    cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
+}
+
 /* ===== PUBLIC ENTRY POINT ===== */
 void transport_subcycle_exchange_fluxes(int transport_sub)
 {
@@ -186,10 +352,51 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        topology is unchanged (nothing drifts inside the loop), so bring the ghost
        copies current in place. If the pool cannot be refreshed, rebuild it and
        the shared CSR collectively rather than flux against stale values. */
-    if(transport_sub > 0 && NTask > 1 && ghost_refresh_values() != GHOST_REFRESH_OK) {
-        const double gsl_safety = gizmo_ghost_safety_factor();
-        gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
+    /* Every sub-step is a first one unless the later ones can reuse its Riemann solve; with
+       MFM+GALSF that needs the stored pair signal speeds of the current list. */
+    int substep_mode = HYDRO_PAIR_SUBSTEP_FIRST, later_ok = 0;
+#ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
+    later_ok = 1;
+#ifdef GALSF
+    if(transport_sub == 0 && All.Transport_Subcycle_N > 1) {transport_substep_vsig_acquire();}
+#endif
+#endif
+    if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
+    int refreshed = GHOST_REFRESH_OK;
+    if(transport_sub > 0 && NTask > 1) {
+#if !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+        static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack};
+        if(transport_record.bytes > 0) {refreshed = ghost_refresh_values_compact(&transport_record);}   /* nothing to carry: nothing to refresh */
+#else
+        refreshed = ghost_refresh_values();
+#endif
     }
+    if(refreshed != GHOST_REFRESH_OK) {
+        cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+        transport_substep_rebuild_topology();
+        later_ok = 0;
+    }
+    cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+    /* Gradients from the values this sub-step starts from (sub-step 0: the main pass's are stale by
+       the source injection and chemistry since), then what the neighbours read of them to the ghosts. */
+    hydro_transport_gradients_refresh();
+    if(transport_sub == All.Transport_Subcycle_N - 1) {hydro_transport_gradients_release();}
+    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());   /* part of the sub-step's flux evaluation */
+    if(NTask > 1 && gizmo_sym_any_active_global) {   /* the same on every rank: the refresh is collective */
+        static struct ghost_compact_record gradient_record = {transport_gradient_ghost_record_bytes(), transport_gradient_ghost_pack, transport_gradient_ghost_unpack};
+        if(gradient_record.bytes > 0 && ghost_refresh_values_compact(&gradient_record) != GHOST_REFRESH_OK) {
+            cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+            transport_substep_rebuild_topology();   /* re-imports whole cells, refreshed gradients with them */
+            later_ok = 0;
+        }
+    }
+    cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+#endif
+#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && defined(GALSF)
+    if(!g_substep_vsig) {later_ok = 0;}
+#endif
+    if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
     transport_flux_initial_operations();
 
     /* GPU/neighbor-list path: reuse the hydro GPU kernel with the symmetric CSR list.
@@ -200,12 +407,18 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         struct hydro_data_out *hydro_out = (struct hydro_data_out *) mymalloc("transport_hydro_out",
             (gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(struct hydro_data_out));
 
+        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
+            const int num_local = ghost_get_num_local();
+            for(int g = 0; g < ghost_get_num_ghosts(); g++) {P[num_local + g].wakeup = 0;}
+            ghost_writeback_begin_bundle(transport_substep_ghost_writeback_bundle_ptr());
+        }
         hydro_evaluate_gpu(P, CellP, NumPart,
                            gizmo_sym_active_indices, gizmo_sym_num_active,
                            gizmo_sym_neighbor_list.offsets,
                            gizmo_sym_neighbor_list.neighbors,
                            gizmo_sym_neighbor_list.total_pairs,
-                           (void *)hydro_out);
+                           (void *)hydro_out, substep_mode, g_substep_vsig);
+        if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {ghost_writeback_end_bundle(transport_substep_ghost_writeback_bundle_ptr());}
 
         /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
         for(int aa = 0; aa < gizmo_sym_num_active; aa++) {
@@ -214,7 +427,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
                 CellP[ii].Dt_Rad_E_gamma[kf] += hydro_out[aa].Dt_Rad_E_gamma[kf];
 #endif
-#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX)
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
                 CellP[ii].Dt_Rad_Flux[kf] += hydro_out[aa].Dt_Rad_Flux[kf];
 #endif
@@ -254,7 +467,8 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
 #endif
 
-    cpu_charge(CPU_RTNONFLUXOPS, measure_time());
+    if(transport_sub == All.Transport_Subcycle_N - 1) {transport_substep_vsig_release();}
+    cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());
 }
 
 
@@ -264,6 +478,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 
 void transport_subcycle_kick(void)
 {
+    cpu_charge(CPU_MISC, measure_time());
     double sub_frac = All.Transport_Subcycle_dt_fraction;
     /* Per-i pure-local kernel: body writes only to P[i]/CellP[i]; the
      * mutating drift-kick helpers (rt_update_driftkick,
@@ -315,6 +530,7 @@ void transport_subcycle_kick(void)
         }
 #endif
     }
+    cpu_charge(CPU_TRANSPORT_KICK, measure_time());
 }
 
 

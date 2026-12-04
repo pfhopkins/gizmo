@@ -288,7 +288,9 @@ void rt_set_simple_inits(int RestartFlag)
                     CellP[i].Rad_Flux_Pred[k] *= P[i].Mass/(CellP[i].Density*All.cf_a3inv); // need to correct the units here before using
                 }
                 CellP[i].Rad_Flux[k] = CellP[i].Rad_Flux_Pred[k];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
                 CellP[i].Dt_Rad_Flux[k] = {};
+#endif
 #endif
                 
 #ifdef GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION
@@ -310,6 +312,7 @@ void rt_set_simple_inits(int RestartFlag)
 #endif
                 CellP[i].Rad_Kappa[k] = rt_kappa(i,k, P, CellP); // let everything else get reset first before calling this //
             }
+            if(!flag_to_reset_values_on_startup) {rt_eddington_update_calculation(i, P, CellP);} /* closure from the energies and fluxes read from the snapshot, as each kick leaves it, in place of the isotropic placeholder */
         }
     }
 }
@@ -331,10 +334,11 @@ void rt_set_simple_inits(int RestartFlag)
 /***********************************************************************************************************/
 void rt_init_intensity_directions(void)
 {
-    int n_polar = RT_LOCALRAYGRID;
-    if(n_polar < 1) {printf("Number of rays is invalid (<1). Terminating.\n"); fflush(stdout); endrun(5346343); return;} // soft-stop + return: skip the invalid mu[n_polar] VLA (n_polar<1 is stack-UB) below
+    const int n_polar = RT_LOCALRAYGRID; /* a compile-time constant, so the arrays below are fixed-size */
+    if(n_polar < 1) {printf("Number of rays is invalid (<1). Terminating.\n"); fflush(stdout); endrun(5346343); return;} // soft-stop + return: a ray grid needs at least one polar ray
 
-    double mu[n_polar]; int i,j,k,l,n=0,n_oct=n_polar*(n_polar+1)/2;
+    const int n_oct=n_polar*(n_polar+1)/2;
+    double mu[n_polar]; int i,j,k,l,n=0;
     double Rad_Intensity_Direction_tmp[n_oct][3];
     for(j=0;j<n_polar;j++) {mu[j] = sqrt( (j + 1./6.) / (n_polar - 1./2.) );}
     

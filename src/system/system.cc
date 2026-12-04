@@ -215,6 +215,59 @@ size_t sizemax(size_t a, size_t b)
 }
 
 
+/* Parse a sysfs NUMA node list ("0-1", "0,2-3") into a membership mask over node ids 0..maxnodes-1. Returns 1 when read. */
+static int read_numa_node_list(const char *path, unsigned char *mask, int maxnodes)
+{
+  char list[1024];
+  memset(mask, 0, (size_t) maxnodes);
+  FILE *fd = fopen(path, "r");
+  if(!fd) {return 0;}
+  const int got = (fgets(list, sizeof(list), fd) == list);
+  fclose(fd);
+  if(!got) {return 0;}
+  char *save = NULL;
+  for(char *tok = strtok_r(list, ",\n", &save); tok; tok = strtok_r(NULL, ",\n", &save))
+    {
+      int lo = -1, hi = -1;
+      const int nread = sscanf(tok, "%d-%d", &lo, &hi);
+      if(nread < 1 || lo < 0) {continue;}
+      if(nread < 2) {hi = lo;}
+      for(int n = lo; n <= hi && n < maxnodes; n++) {mask[n] = 1;}
+    }
+  return 1;
+}
+
+/* Memory on this node's MEMORY-ONLY NUMA nodes (nodes with memory and no CPUs), in kB: total and free. On Grace + GPU
+   nodes the GPUs' HBM is exposed that way, and /proc/meminfo's MemTotal and MemAvailable include it -- Horizon (GB200):
+   2 CPU nodes of 477.5 + 479.2 GB and 4 memory-only nodes of 184 GB, MemTotal 1.69 TiB -- although host allocations
+   cannot use it (such a node swaps with its HBM free). The /proc/meminfo readers below subtract it, so they describe
+   host memory. Where every NUMA node has CPUs, or there is no sysfs NUMA information, both are zero and nothing changes. */
+static void report_memory_only_numa_kb(long long *total_kb, long long *free_kb)
+{
+  enum {MAX_NUMA = 1024};
+  static unsigned char has_mem[MAX_NUMA], has_cpu[MAX_NUMA];
+  *total_kb = 0; *free_kb = 0;
+  if(!read_numa_node_list("/sys/devices/system/node/has_memory", has_mem, MAX_NUMA)) {return;}
+  if(!read_numa_node_list("/sys/devices/system/node/has_cpu", has_cpu, MAX_NUMA)) {return;}
+  for(int n = 0; n < MAX_NUMA; n++)
+    {
+      if(!has_mem[n] || has_cpu[n]) {continue;}
+      char path[128], buf[256];
+      snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", n);
+      FILE *m = fopen(path, "r");
+      if(!m) {continue;}
+      long long node_total = -1, node_free = -1;
+      while(fgets(buf, sizeof(buf), m))
+        {
+          const char *q;
+          if((q = strstr(buf, "MemTotal:"))) {node_total = atoll(q + 9);}
+          if((q = strstr(buf, "MemFree:")))  {node_free  = atoll(q + 8);}
+        }
+      fclose(m);
+      if(node_total > 0 && node_free >= 0) {*total_kb += node_total; *free_kb += node_free;}
+    }
+}
+
 long long report_comittable_memory(long long *MemTotal,
 				   long long *Committed_AS, long long *SwapTotal, long long *SwapFree)
 {
@@ -252,6 +305,12 @@ long long report_comittable_memory(long long *MemTotal,
 	}
       fclose(fd);
     }
+  if(*MemTotal > 0)
+    {
+      long long gpu_total_kb = 0, gpu_free_kb = 0;
+      report_memory_only_numa_kb(&gpu_total_kb, &gpu_free_kb);
+      if(gpu_total_kb < *MemTotal) {*MemTotal -= gpu_total_kb;}   /* host memory: the memory-only (GPU HBM) NUMA nodes left out */
+    }
 
   return (*MemTotal - *Committed_AS);
 }
@@ -273,6 +332,12 @@ int report_node_memory_headroom(long long *avail_kb, long long *commit_headroom_
     }
   fclose(fd);
   if(mem_available < 0 || commit_limit < 0 || committed < 0) {return 0;}
+  /* Host memory only: the memory-only (GPU HBM) NUMA nodes' free memory is inside MemAvailable but no host allocation can
+     use it. Their page cache is negligible (Horizon, mid-run: FilePages 0.0-0.1 GB per 184 GB HBM node), so their free
+     memory is all but that much of their part of MemAvailable; the remainder is left in, which errs generous by at most it. */
+  long long gpu_total_kb = 0, gpu_free_kb = 0;
+  report_memory_only_numa_kb(&gpu_total_kb, &gpu_free_kb);
+  mem_available = (gpu_free_kb < mem_available) ? mem_available - gpu_free_kb : 0;
   *avail_kb = mem_available; *commit_headroom_kb = commit_limit - committed;
   return 1;
 }

@@ -502,7 +502,7 @@
 #define CRFLUID_DIFFUSION_MODEL 0
 #endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
-#define GAMMA_COSMICRAY(k) ((4.0+gamma_eos_of_crs_in_bin(k))/3.0)
+#define GAMMA_COSMICRAY(k) (gamma_eos_of_crs_in_bin(k)) /*! adiabatic index of the CRs in bin k: 4/3 relativistic to 5/3 non-relativistic */
 #if (CRFLUID_EVOLVE_SPECTRUM == 2)
 #define N_CR_PARTICLE_BINS 70       /*<! set default bin number here -- needs to match hard-coded list in function 'CR_spectrum_define_bins', for now> */
 #define N_CR_PARTICLE_SPECIES 8     /*<! total number of CR species to be evolved. must be set here because of references below*/
@@ -1221,6 +1221,10 @@
    any method without a flux limiter) the gradient finalization replaces it with ET.grad(E) before anything reads it, so it is neither computed nor carried */
 #if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (defined(RT_FLUXLIMITER) || defined(RT_OTVET))
 #define RT_COMPGRAD_ET_IN_NGB_LOOP
+#endif
+/* the transport sub-steps recompute the cosmic-ray and radiation gradients before each sub-step only if there are any */
+#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) && (defined(COSMIC_RAY_FLUID) || defined(RT_COMPGRAD_EDDINGTON_TENSOR))
+#define TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
 #endif
 
 /* enable appropriate chemistry flags if we are using the photoionization modules */
