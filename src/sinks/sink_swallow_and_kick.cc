@@ -373,19 +373,21 @@ void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<d
 #if !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
         theta0=1.e-4; thetamax=10.*(M_PI/180.); // narrower opening angle distribution for agn jets
 #endif
-        double theta=atan(theta0*tan(particle_random_number(i, SPAWN_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, draw0+2)*atan(sqrt(1+theta0*theta0)*tan(thetamax)/theta0))/sqrt(1+theta0*theta0)); // biased sampling to get collimation
+        double s_mm=sqrt(1+theta0*theta0), mu_min=cos(thetamax), F_min=log((s_mm+mu_min)/(s_mm-mu_min)), F_max=log((s_mm+1.)/(s_mm-1.)); // cells have equal mass and speed, so their number per unit solid angle is the momentum distribution 1/(theta0^2+sin^2(theta)), cut off at thetamax: its cumulative distribution in mu=cos(theta) is F(mu)=ln[(s+mu)/(s-mu)], s^2=1+theta0^2
+        cos_theta = DMIN(1., s_mm*tanh(0.5*(F_min + particle_random_number(i, SPAWN_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, draw0+2)*(F_max-F_min)))); // biased sampling to get collimation
         phi=2.*M_PI*particle_random_number(i, SPAWN_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, draw0+3);
-        cos_theta = cos(theta), sin_theta=sin(theta), sin_phi=sin(phi), cos_phi=cos(phi);
+        sin_theta=sqrt(1-cos_theta*cos_theta), sin_phi=sin(phi), cos_phi=cos(phi);
         veldir = nx*(sin_theta*cos_phi) + ny*(sin_theta*sin_phi) + nz*cos_theta; dpdir = veldir; //converted from angular momentum relative to into standard coordinates
     }
 #if defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     else if (mode==2){ //random 3-axis isotropized - spawn along z axis, then y, then x
-        if(((P[i].ID_generation-1) % 6) == 0) { // need to generate a brand new coordinate frame
+        int wind_axis = ((P[i].ID_generation-1) / 2) % 3; // counts spawned pairs, so the three axes are cycled whatever the parity of the generation counter
+        if(wind_axis == 0) { // need to generate a brand new coordinate frame
             static constexpr uint64_t ISOTROPIZED_WIND_BASIS_RNG_SALT = gizmo_loop_rng_salt("isotropized_wind_basis");
             get_random_orthonormal_basis(i, ISOTROPIZED_WIND_BASIS_RNG_SALT, (uint64_t)All.Ti_Current, nx, ny, nz);
             veldir = nz; for(k=0; k<3; k++) {P[i].Wind_direction[k]=nx[k]; P[i].Wind_direction[k+3]=ny[k];} dpdir = veldir;
         }
-        else if(((P[i].ID_generation-1) % 6) == 2) {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k];} dpdir = veldir;}
+        else if(wind_axis == 1) {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k];} dpdir = veldir;}
         else {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k+3];} dpdir = veldir;}
     }
 #endif
