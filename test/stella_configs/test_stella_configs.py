@@ -122,7 +122,7 @@ def test_gas_kernel_radius_floor_is_set(params):
 RADP = ("GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_FB_FIRE_RT_LOCALRP", "GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL",
         "GALSF_FB_RADPRESSURE_COUNT_6_8EV_TWICE", "GALSF_RESOLVEDISM_RT_TABLE_BANDS")
 WITH_RADP = ("default", "cloud", "tallbox", "wlm")  # stella_dev: cloud, default, tallbox; the zoom reference has none (Uli 2026-11-18)
-NOWINDS_NORP = {"GALSF_RESOLVEDISM_WINDS", "GALSF_RESOLVEDISM_WINDS_CONTINUOUS", "GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS",
+NOWINDS_NORP = {"GALSF_RESOLVEDISM_WINDS", "GALSF_RESOLVEDISM_WINDS_CONTINUOUS", "GALSF_RESOLVEDISM_WINDS_THERMAL", "GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS",
                 "GALSF_FB_FIRE_RT_LOCALRP", "GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL"}
 
 
@@ -331,10 +331,13 @@ def test_sf_criterion_is_64_only(tmp_path, change, message):
 
 @pytest.mark.parametrize("change,message", [
     (("GALSF_RESOLVEDISM_WINDS_CONTINUOUS", ""), "needs GALSF_RESOLVEDISM_WINDS_CONTINUOUS"),
-    (("GALSF_RESOLVEDISM_WINDS_CONTINUOUS", "TEST_RESOLVEDISM_WINDS_IN_CHUNKS\nGALSF_RESOLVEDISM_WINDS_CONTINUOUS"), "TEST_RESOLVEDISM_WINDS_IN_CHUNKS tests the chunked winds")],
-    ids=["winds_without_continuous", "chunk_escape_with_continuous"])
+    (("GALSF_RESOLVEDISM_WINDS_CONTINUOUS", "TEST_RESOLVEDISM_WINDS_IN_CHUNKS\nGALSF_RESOLVEDISM_WINDS_CONTINUOUS"), "TEST_RESOLVEDISM_WINDS_IN_CHUNKS tests the chunked winds"),
+    (("GALSF_RESOLVEDISM_WINDS_THERMAL ", "GALSF_RESOLVEDISM_WINDS_THERMAL_ONLY\nGALSF_RESOLVEDISM_WINDS_THERMAL "), "GALSF_RESOLVEDISM_WINDS_THERMAL and _THERMAL_ONLY are mutually exclusive"),
+    (("GALSF_RESOLVEDISM_WINDS ", "#GALSF_RESOLVEDISM_WINDS "), "GALSF_RESOLVEDISM_WINDS_THERMAL is an option of the single-star winds")],
+    ids=["winds_without_continuous", "chunk_escape_with_continuous", "thermal_with_thermal_only", "thermal_without_winds"])
 def test_wind_guard(tmp_path, change, message):
-    """winds without continuous winds stop the build (Uli 2026-12-03); the chunk-test escape cannot ride along continuous winds"""
+    """winds without continuous winds stop the build (Uli 2026-12-03); the chunk-test escape cannot ride along continuous winds;
+    GALSF_RESOLVEDISM_WINDS_THERMAL with _THERMAL_ONLY, or without GALSF_RESOLVEDISM_WINDS, stops the build (as stella_dev; Uli 2026-12-04)"""
     lines = (CFG / "Config_stella_cloud.sh").read_text().replace(*change).splitlines()
     hdr = ["#ifndef GIZMO_config_H", "#define GIZMO_config_H"]
     for l in lines:

@@ -30,6 +30,7 @@ GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS # [SD] feedback shared over the source k
 RESOLVED_ISM_FB_AFTER_CLOSING_KICK      # all stellar feedback after the closing kick, hydro pass redone after SN/Ia deposits
 GALSF_RESOLVEDISM_WINDS                 # stellar winds during the stars' lives (not part of STELLA_DEFAULTS)
 GALSF_RESOLVEDISM_WINDS_CONTINUOUS      # the wind a star owes goes out every star step
+GALSF_RESOLVEDISM_WINDS_THERMAL         # the wind deposit's leftover energy as heat (stella_dev name; off: momentum-only winds)
 GALSF_RESOLVEDISM_TYPE_IA               # [SD] Type Ia supernovae of white-dwarf remnants
 GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER # [SD] a Type Ia is the table's M_Ch of Ia matter
 GALSF_FB_PHOTOIONIZATION_PER_DIRECTION  # photoionisation per HEALPix direction

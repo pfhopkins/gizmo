@@ -334,7 +334,7 @@ static void mechanical_fb_per_source_setup(
     m.wk_norm   = 1.0 / (MIN_REAL_NUMBER + fabs((double)local.Area_weighted_sum[0]));
     m.pnorm_sum = 1.0 / (MIN_REAL_NUMBER + fabs((double)local.Area_weighted_sum[10]));
     double thermal_to_kinetic_ratio_universal = 2.54;
-    m.retain_thermal_flag = 1;
+    m.retain_thermal_flag = mechfb_retain_thermal(loop_iteration); /* 0 for momentum-only winds (GALSF_RESOLVEDISM_WINDS without _THERMAL), else 1 */
     m.feedback_type_is_SNe = (loop_iteration == 0) ? 1 : 0;
     if(m.feedback_type_is_SNe == 0) thermal_to_kinetic_ratio_universal = 1.0e-2;
     double f_sedov_kin = 1.0 / (1.0 + thermal_to_kinetic_ratio_universal);
@@ -703,8 +703,7 @@ static void mechanical_fb_pair_kernel(
             KE_initial *= 0.5 * mj_preshock * scalars.common.cf_a2inv;
             KE_final   *= 0.5 * Mass_j     * scalars.common.cf_a2inv;
         }
-        double d_Egy_internal = pnorm * m.U_thermal_residual_tocouple;
-        if(m.retain_thermal_flag == 0) d_Egy_internal = 0;
+        double d_Egy_internal = mechfb_pair_residual_heat(m.retain_thermal_flag, pnorm, m.U_thermal_residual_tocouple);
 #if (defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)) || defined(GALSF_FB_MECHANICAL_SNE_THERMAL_ONLY)
         if(m.retain_thermal_flag) { /* the cell closes its own share in the star's frame: its share of the ejecta energy less the kinetic energy it gained */
             double dKE_star_frame = 0;

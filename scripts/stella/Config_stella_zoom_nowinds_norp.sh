@@ -1,5 +1,5 @@
 # Stella model with high-z chemistry without stellar winds (stella + high-z chemistry, nowinds_norp), cosmological zoom:
-# Config_stella_zoom.sh without GALSF_RESOLVEDISM_WINDS and GALSF_RESOLVEDISM_WINDS_CONTINUOUS. Radiation pressure is already
+# Config_stella_zoom.sh without GALSF_RESOLVEDISM_WINDS, _WINDS_CONTINUOUS and _WINDS_THERMAL. Radiation pressure is already
 # off in the zoom (no GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS); Type Ia supernovae stay.
 # Complete: every switch of the model is an active line. [SD] = switched on by STELLA_DEFAULTS (precompiler_logic.h), written
 # out here; [SG] = set by the SGChem module itself (cooling/sgchem/sgchem_config.h) from SGCHEM, METALS and the TreeCol flags
@@ -30,6 +30,7 @@ GALSF_RESOLVEDISM_POPIII_STARS          # Pop III channel in gas below PopIII_Zc
 GALSF_FB_MECHANICAL                     # [SD] mechanical feedback (SNe, winds, AGB, Type Ia)
 GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS # [SD] feedback shared over the source kernel, weights mass x kernel
 RESOLVED_ISM_FB_AFTER_CLOSING_KICK      # all stellar feedback after the closing kick, hydro pass redone after SN/Ia deposits
+#GALSF_RESOLVEDISM_WINDS_THERMAL        # off: no winds in this build (needs GALSF_RESOLVEDISM_WINDS), as stella_dev's nowinds Configs
 GALSF_RESOLVEDISM_TYPE_IA               # [SD] Type Ia supernovae of white-dwarf remnants
 GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER # [SD] a Type Ia is the table's M_Ch of Ia matter
 GALSF_FB_PHOTOIONIZATION_PER_DIRECTION  # photoionisation per HEALPix direction

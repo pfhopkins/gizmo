@@ -9,6 +9,27 @@
 #ifndef MECHANICAL_FB_CELL_ENERGY_H
 #define MECHANICAL_FB_CELL_ENERGY_H
 
+/* pair kernel: whether a deposit of this mode (loop_iteration 0 SNe and Type Ia, 1 winds and AGB ejecta) keeps the coupled heat
+   (the cell's closure). GALSF_RESOLVEDISM_WINDS without GALSF_RESOLVEDISM_WINDS_THERMAL (and without _THERMAL_ONLY) is
+   momentum-only winds, as stella_dev: the mass-return mode gives mass, metals and the kick, no heat. */
+KOKKOS_INLINE_FUNCTION int mechfb_retain_thermal(int loop_iteration)
+{
+#if defined(GALSF_RESOLVEDISM_WINDS) && !defined(GALSF_RESOLVEDISM_WINDS_THERMAL) && !defined(GALSF_RESOLVEDISM_WINDS_THERMAL_ONLY)
+    if(loop_iteration == 1) {return 0;} /* momentum-only winds */
+#endif
+    (void)loop_iteration;
+    return 1;
+}
+
+/* pair kernel: the heat of the residual (Energy_injected - kinetic) the cell takes, before the Stella closure; none if the mode
+   keeps no heat */
+KOKKOS_INLINE_FUNCTION double mechfb_pair_residual_heat(int retain_thermal_flag, double pnorm, double U_thermal_residual_tocouple)
+{
+    double d_Egy_internal = pnorm * U_thermal_residual_tocouple;
+    if(retain_thermal_flag == 0) d_Egy_internal = 0;
+    return d_Egy_internal;
+}
+
 /* pair kernel: u of the cell once the ejecta mass is added (m0 -> mf) */
 KOKKOS_INLINE_FUNCTION double mechfb_pair_u_after_mass(double u, double m0, double mf)
 {
