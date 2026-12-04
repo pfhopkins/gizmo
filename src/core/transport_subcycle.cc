@@ -768,10 +768,13 @@ void transport_subcycle_kick(int transport_sub)
         /* the IR energy the gas absorbs in each sub-step is held per unsplit cell until its next cooling call */
         rt_update_driftkick(i, sub_dt * span, 0, P, CellP); /* kick: advance conserved variables over the sub-steps this update covers (exact absorption over the interval) */
         rt_eddington_update_calculation(i, P, CellP);
-        /* update opacities — Rad_Kappa (especially IR band) depends on Dust_Temperature and
-           Radiation_Temperature which were just modified by rt_update_driftkick. Stale opacities
-           cause the transport flux computation in subsequent sub-steps to use the wrong diffusion rate. */
+        /* update opacities — without in-sub-step cooling, gas state (Ne, HI, HeI, Z, dust-to-metals,
+           T_gas) is invariant across sub-steps and only RT_FREQ_BIN_INFRARED depends on Radiation_Temperature. */
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {CellP[i].Rad_Kappa[kf] = rt_kappa(i, kf, P, CellP);}
+#elif defined(RT_INFRARED)
+        CellP[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = rt_kappa(i, RT_FREQ_BIN_INFRARED, P, CellP);
+#endif
         /* sync Pred = conserved for the next sub-step's flux exchange */
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
             CellP[i].Rad_E_gamma_Pred[kf] = CellP[i].Rad_E_gamma[kf];
