@@ -614,7 +614,9 @@ static void mechanical_fb_pair_kernel(
     }
     rho_j *= 1 + dM_ejecta_in / Mass_j;
     Mass_j += dM_ejecta_in;
+#if !(defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES)) /* the Stella arm dilutes on the host and books cold ejecta in TE_injected */
     InternalEnergy_j *= Mass_j_0 / Mass_j; /* the ejecta bring no thermal energy of their own beyond what is coupled below: the cell's specific energy is shared over the added mass */
+#endif
     myout.M_coupled += (MyFloat)dM_ejecta_in;
 
 #ifdef METALS
