@@ -965,8 +965,12 @@ void find_next_sync_point_and_drift(void)
 
   sumup_large_ints(1, &NumForceUpdate, &GlobNumForceUpdate);
   All.NumForcesSinceLastTreeBuild += GlobNumForceUpdate;
-  MPI_Allreduce(&highest_active_bin, &All.HighestActiveTimeBin, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-  MPI_Allreduce(&highest_occupied_bin, &All.HighestOccupiedTimeBin, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  {   /* one reduction for three bins: the highest active and highest occupied, and (negated, so the maximum is the minimum) the lowest occupied */
+      int lowest_occupied_bin = TIMEBINS; for(n = 0; n < TIMEBINS; n++) {if(TimeBinCount[n] > 0) {lowest_occupied_bin = n; break;}}
+      int bins_loc[3] = {highest_active_bin, highest_occupied_bin, -lowest_occupied_bin}, bins_glob[3];
+      MPI_Allreduce(bins_loc, bins_glob, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+      All.HighestActiveTimeBin = bins_glob[0]; All.HighestOccupiedTimeBin = bins_glob[1]; LowestOccupiedTimeBinGlobal = -bins_glob[2];
+  }
 
   if(GlobNumForceUpdate == All.TotNumPart)
     {

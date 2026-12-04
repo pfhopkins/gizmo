@@ -65,6 +65,7 @@ unsigned char *ProcessedFlag;
 int TimeBinCount[TIMEBINS];
 int TimeBinCountGas[TIMEBINS];
 int TimeBinActive[TIMEBINS];
+int LowestOccupiedTimeBinGlobal;
 
 int FirstInTimeBin[TIMEBINS];
 int LastInTimeBin[TIMEBINS];

@@ -643,6 +643,10 @@ void begrun(void)
   long_range_init_regionsize();
 #endif
   reconstruct_timebins();
+  {   /* the first timesteps of a run come before its first sync point: start the lowest occupied bin from the particles as read */
+      int lowest_occupied_bin = TIMEBINS; for(int n = 0; n < TIMEBINS; n++) {if(TimeBinCount[n] > 0) {lowest_occupied_bin = n; break;}}
+      MPI_Allreduce(&lowest_occupied_bin, &LowestOccupiedTimeBinGlobal, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  }
 
 
 #ifndef BOX_SHEARING
