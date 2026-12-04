@@ -768,11 +768,14 @@ endif
 ifeq (,$(findstring GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY,$(CONFIGVARS)))
 OPT     += -DGPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1
 endif
-## the tree arrays the host builds and installs the import into, host-preferred: GPU runs 1.9-6.4% faster here (FIF, fire2ics,
-## FIRE-big; measured). TEMPORARY host placement until the tree build and import install run on the device (priced together with
-## device placement of these arrays); never on Frontier (lost there)
-ifeq (,$(findstring GPU_TREE_HOST_ARRAYS_HOST_PREFERRED,$(CONFIGVARS)))
-OPT     += -DGPU_TREE_HOST_ARRAYS_HOST_PREFERRED=1
+## the tree build's bookkeeping passes and the import install on the device, the tree's node arrays device-preferred: fire2ics 8x18
+## on 4 nodes 1.3-6.6% faster than the same tree code with host passes and host-preferred node arrays (measured, three jobs); a
+## Config that sets either token keeps its own value
+ifeq (,$(findstring GPU_TREE_PASSES_ON_DEVICE,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_PASSES_ON_DEVICE=1
+endif
+ifeq (,$(findstring GPU_TREE_NODE_ARRAYS_PLACEMENT,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_NODE_ARRAYS_PLACEMENT=2
 endif
 endif
 
