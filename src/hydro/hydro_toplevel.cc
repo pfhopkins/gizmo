@@ -258,6 +258,9 @@ void hydro_final_operations_and_cleanup(void)
             double dt_rt = dt; /* the interval over which the radiation is updated once: the sub-step when the transport is subcycled */
 #ifdef TRANSPORT_SUBCYCLE
             if(All.Transport_Subcycle_dt_fraction > 0) {dt_rt *= All.Transport_Subcycle_dt_fraction;}
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+            dt_rt = DMAX(dt_rt, DMIN(dt, (double)CellP[i].Transport_Dt_Subcycle)); /* per-cell levels: the cell's radiation is updated about once per its own transport step */
+#endif
 #endif
             for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++)
             {

@@ -1352,6 +1352,16 @@ double ewald_psi(double x[3]);
 double ewald_pot_corr(double dx, double dy, double dz);
 integertime find_next_outputtime(integertime time);
 integertime get_timestep(int p, double *a, int flag);
+double diffusion_timestep_prefactor(void);
+double gas_courant_dt(int p, double L_particle);
+#ifdef COSMIC_RAY_FLUID
+double cosmic_ray_courant_dt(double L_particle, double cr_speed);
+double cosmic_ray_transport_dt(int p, int k_CRegy, double L_particle);
+#endif
+#ifdef RADTRANSFER
+double radiation_courant_dt(int p, double L_particle);
+double radiation_transport_dt(int p, double dt, double L_particle, double csnd, double dt_prefac_diffusion, double *dt_courant_io, double *dt_superstep_io);
+#endif
 double return_timestep_dilation_factor(int i, struct particle_data *pp);      /* live, host-only: particle */
 double return_node_timestep_dilation_factor(int no);                          /* live, host-only: tree node */
 GIZMO_GPU_FUNCTION double timestep_dilation_factor(int i, const struct particle_data *pp); /* value frozen at timestep assignment */
@@ -1581,7 +1591,7 @@ GIZMO_GPU_FUNCTION MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust)
 int transport_subcycle_keep_wanted(void);
 int transport_subcycle_keep_topology(void);
 void transport_subcycle_exchange_fluxes(int transport_sub);
-void transport_subcycle_kick(void);
+void transport_subcycle_kick(int transport_sub);
 void transport_subcycle_prepare_topology(void);
 #endif
 

@@ -14,10 +14,19 @@
 
 /* function declarations */
 void transport_subcycle_exchange_fluxes(int transport_sub);  /* recompute the RT + CR transport rates for sub-step transport_sub */
-void transport_subcycle_kick(void);
+void transport_subcycle_kick(int transport_sub);
 void transport_subcycle_prepare_topology(void); /* build active list + ghost pool + shared CSR just before the subcycle loop (run.cc) */
+int transport_subcycle_round_step(void);        /* the sub-step loop advances by this (> 1 only with per-cell levels, where the skipped sub-steps update no cell on any rank) */
+
+/* the number of sub-steps of length <= tdt that a step dt_hydro needs, at most n_cap (1 if tdt is unset or >= dt_hydro) */
+static inline int transport_subcycle_need(double dt_hydro, double tdt, int n_cap)
+{
+    if(!(tdt > 0) || tdt >= dt_hydro) {return 1;}
+    const double need = ceil(dt_hydro / tdt);
+    return (need < (double)n_cap) ? (int)need : n_cap;
+}
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
-void hydro_transport_gradients_refresh(void);   /* the transported-field gradients of the sub-steps' active gas, from the current values (hydro/gradients_loop.cc) */
+void hydro_transport_gradients_refresh(int n_rows);   /* the transported-field gradients of the first n_rows rows of the sub-steps' active gas, from the current values (hydro/gradients_loop.cc) */
 void hydro_transport_gradients_release(void);   /* free its row scratch after the last sub-step */
 #endif
 

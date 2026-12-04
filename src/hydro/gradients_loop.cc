@@ -614,10 +614,9 @@ void TransportGradientsSpec::apply_active_writeback(const neighbor_loop_args& ar
  * sub-steps' topology, with ghost values current), the transported-field
  * gradients and what derives from them (gradient_transport_finalize), from the
  * current transported values. Collective: every rank calls it on every sub-step. */
-void hydro_transport_gradients_refresh(void)
+void hydro_transport_gradients_refresh(int n_rows)
 {
     if(!gizmo_sym_any_active_global) {return;}   /* the same answer on every rank */
-    const int n_rows = gizmo_sym_num_active;
     g_transport_grad_passer.resize((size_t)(n_rows > 0 ? n_rows : 1));
     struct transport_gradient_passer *passer = g_transport_grad_passer.data();
 #ifdef _OPENMP
@@ -629,7 +628,7 @@ void hydro_transport_gradients_refresh(void)
     }
 
     nlr_external_csr csr;
-    gizmo_sym_external_csr_view(&csr, g_transport_grad_query_radii, "transport sub-steps", nullptr);
+    gizmo_sym_external_csr_view(&csr, g_transport_grad_query_radii, "transport sub-steps", nullptr, n_rows);
     TransportGradientsAux aux;
     aux.passer = passer;
     neighbor_loop_args args = nlr_default_args();

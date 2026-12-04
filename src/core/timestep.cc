@@ -350,6 +350,164 @@ void find_timesteps(void)
  *  for flag, it returns the physical acceleration that would lead to this timestep, assuming timestep
  *  criterion 0.
  */
+#ifdef COSMIC_RAY_FLUID
+/* Courant step of a cosmic-ray bin moving at speed cr_speed across a cell of (comoving) size L_particle */
+double cosmic_ray_courant_dt(double L_particle, double cr_speed) {return 0.4 * (L_particle*All.cf_atime) / cr_speed;}
+#endif
+#ifdef RADTRANSFER
+/* Courant step of the reduced-speed-of-light radiation (M1, ray-grid) in cell p of (comoving) size L_particle */
+double radiation_courant_dt(int p, double L_particle)
+{
+    double dt_courant = All.CourantFac * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED; /* courant-type criterion, using the reduced speed of light */
+#if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
+    dt_courant = 0.4 * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED; /* hacked here for starforge, where mike's experimentation suggests we can get away with a slightly larger courant factor. remains experimental. courant-type criterion, using the reduced speed of light - here we hardcode the most aggressive possible Courant factor as an optimization */
+#ifdef SINK_WIND_SPAWN
+    if((CellP[p].MaxSignalVel > 0.5*C_LIGHT_CODE_REDUCED) || (P[p].ID == All.SpawnedWindCellID && P[p].Type == 0)) {dt_courant *= 0.5;} // be more careful if this is a jet cell or there are transluminal velocities
+#endif
+#endif
+    return dt_courant;
+}
+#endif
+
+/* the hydro Courant step of gas cell p (comoving size L_particle), at the signal speed csnd = MaxSignalVel / 2 */
+double gas_courant_dt(int p, double L_particle)
+{
+    const double csnd = 0.5 * CellP[p].MaxSignalVel;
+    /* GR: MaxSignalVel is measured by the Eulerian observer, L is a coordinate length and dt a coordinate time. A consistent
+       coordinate form would allow a step larger by sqrt(gamma_nn)/alpha (x2 at the Kerr-Schild horizon); that was too large near
+       the horizon (Bondi failed), so this mixed form is kept on purpose as a safety margin in strongly curved regions. */
+    double courant_fac = All.CourantFac;
+#ifdef EOS_ELASTIC
+#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
+    if(solid_material_is_elastic(CellP[p].CompositionType) || CellP[p].ElasticImpedanceNeighbour) /* in a gas+solid build, only solids and the gas next to them carry the dissipation */
+#endif
+    courant_fac = DMIN(courant_fac, ELASTIC_IMPEDANCE_COURANT_MAX); /* the solids' explicit face impedance dissipation is unstable above ~0.27 (constants.h) */
+#endif
+    double dt_courant = courant_fac * (L_particle*All.cf_atime) / csnd;
+#if defined(SINK_WIND_SPAWN) && !defined(SINK_RIAF_SUBEDDINGTON_MODEL)
+    if(P[p].ID == All.SpawnedWindCellID) {dt_courant *= 0.5;} // be more careful if this is a spawned-in gas cell
+#endif
+    return dt_courant;
+}
+
+/* prefactor of the explicit diffusion timesteps */
+double diffusion_timestep_prefactor(void)
+{
+    double dt_prefac_diffusion;
+    dt_prefac_diffusion = 0.5;
+#if (defined(GALSF) || defined(DIFFUSION_OPTIMIZERS)) && !defined(MHD_NON_IDEAL)
+    dt_prefac_diffusion = 1.8;
+#endif
+    return dt_prefac_diffusion;
+}
+
+#ifdef COSMIC_RAY_FLUID
+/* the transport step of CR bin k_CRegy in gas cell p (comoving size L_particle): the Courant step at the larger of the
+   free-streaming speed (capped by the signal speed) and the diffusion speed, both capped by the reduced speed of light */
+double cosmic_ray_transport_dt(int p, int k_CRegy, double L_particle)
+{
+    double kappa_cr_eff = fabs(CellP[p].CosmicRayDiffusionCoeff[k_CRegy]);
+    kappa_cr_eff *= cosmicrayfluid_rsol_corrfac(k_CRegy); // account for RSOL factor as it actually appears in the flux eqn in code units with this RSOL form
+    double cr_m1_speed = CRFLUID_REDUCED_C_CODE(k_CRegy);
+    double cr_speed = cr_m1_speed;
+    cr_speed = DMAX( DMIN(cr_m1_speed , CellP[p].MaxSignalVel) , DMIN(cr_m1_speed , kappa_cr_eff/(P[p].Get_Particle_Size()*All.cf_atime))); // default to min of free-streaming/diffusion speed
+    return cosmic_ray_courant_dt(L_particle, cr_speed);
+}
+#endif
+
+#ifdef RADTRANSFER
+/* The transport step of the radiation in gas cell p (comoving size L_particle, signal speed csnd), given the step dt found so far:
+   called by get_timestep, and by the transport sub-steps after source injection. Writes the reduced-light Courant step to
+   *dt_courant_io (M1, ray grid) and, with SUPER_TIMESTEP_DIFFUSION, lowers *dt_superstep_io. */
+double radiation_transport_dt(int p, double dt, double L_particle, double csnd, double dt_prefac_diffusion, double *dt_courant_io, double *dt_superstep_io)
+{
+    double dt_courant = *dt_courant_io;
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    double dt_superstep_explicit = *dt_superstep_io;
+#endif
+    double dt_rad = 1.e10 * dt; // make some ridiculously large number here
+        
+    /* first check if we are using an explicit diffusion-type solver (FLD, OTVET). need to consider the standard diffusive timestep, which we calculate below */
+#if (defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION)) && defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX) /* for explicit diffusion, we include the usual second-order diffusion timestep */
+    int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++)
+    {
+#if defined(RT_SOLVER_EXPLICIT) // explicit solver -- need diffusion timestep //
+        double gradETmag = CellP[p].Gradients.Rad_E_gamma_ET[kf].norm_sq();
+        double L_ETgrad_inv = sqrt(gradETmag) / (1.e-37 + CellP[p].Rad_E_gamma[kf] * CellP[p].Density/P[p].Mass);
+        double L_RT_diffusion = DMIN(L_particle , 1./(3.*L_ETgrad_inv)) * All.cf_atime;
+        double dt_rt_diffusion = dt_prefac_diffusion * L_RT_diffusion*L_RT_diffusion / (MIN_REAL_NUMBER + rt_diffusion_coefficient(p,kf, CellP));
+        double dt_advective = dt_rt_diffusion * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + L_ETgrad_inv))*All.cf_atime / L_RT_diffusion);
+        double dt_rt_work = All.CourantFac * DMIN( L_RT_diffusion / csnd , L_particle*All.cf_atime / ((2./3.)*sqrt(CellP[p].Rad_E_gamma[kf]/P[p].Mass)) ); /* time-step related to radiation work, radiation soundspeed, relevant in strongly-coupled limit */
+#ifdef RT_FLUXLIMITER /* if we are flux-limited, we can account for the flux limiter making the timestep advective */
+        if(dt_advective > dt_rt_diffusion) {dt_rt_diffusion *= 1. + (1.-CellP[p].Rad_Flux_Limiter[kf]) * DMAX(0,(dt_advective/dt_rt_diffusion-1.));}
+        dt_advective = All.CourantFac * 0.5 * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED;
+        dt_rt_diffusion = DMAX(dt_rt_diffusion, dt_advective);
+        dt_rt_work /= MIN_REAL_NUMBER + CellP[p].Rad_Flux_Limiter[kf];
+        if((CellP[p].Rad_Flux_Limiter[kf] <= 0)||(dt_rt_diffusion<=0)) {dt_rt_diffusion = 1.e9 * dt;}
+#endif
+        if((CellP[p].Rad_E_gamma[kf] <= MIN_REAL_NUMBER) || (CellP[p].Rad_E_gamma_Pred[kf] <= MIN_REAL_NUMBER)) {dt_rt_diffusion = dt_advective;} /* if the radiation is totally negligible, just use an advective timestep instead */
+#ifdef SUPER_TIMESTEP_DIFFUSION /* if super-timestepping, limit the -super- step with the advective step, since you can still get inaccuracies if this is not respected */
+        if(dt_rt_diffusion < dt_superstep_explicit) dt_superstep_explicit = dt_rt_diffusion; // explicit time-step
+        dt_advective = dt_rt_diffusion * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + L_ETgrad_inv))*All.cf_atime / L_RT_diffusion);
+        if(dt_advective < dt_rad) dt_rad = dt_advective; // 'advective' timestep: needed to limit super-stepping
+#else
+        if(dt_rt_diffusion < dt_rad) dt_rad = dt_rt_diffusion; // normal explicit time-step
+        if(dt_rt_work < dt_rad) {dt_rad = dt_rt_work;} // normal explicit time-step
+#endif
+#endif // explicit-solver check
+#if defined(RT_RAD_PRESSURE_FORCES) // -regardless- of if using an explicit solver, here the acceleration isn't saved to Rad_Accel so we calculate that timestep constraint
+        double gradErad = CellP[p].Gradients.Rad_E_gamma_ET[kf].norm_sq();
+        double radacc = 0; // radiation acceleration for a timestep criterion; needs a density to divide by, and a cell without one imposes no constraint here
+        if(CellP[p].Density > 0) {radacc = CellP[p].flux_limiter(kf) * (sqrt(gradErad) / CellP[p].Density) / All.cf_atime;}
+        if(gradErad > 0 && radacc > 0)
+        {
+            double dt_radacc = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * KERNEL_CORE_SIZE * DMAX(ForceSoftening_KernelRadius(p), P[p].KernelRadius) / radacc);
+            if(dt_radacc < dt_rad) {dt_rad = dt_radacc;}
+        }
+#endif
+    } // end of loop over frequency bins
+#endif // end of conditional to check if we're using FLD or OTVET with an explicit solver
+
+    
+    /* now consider the (simpler) CFL-type condition required for advective solvers like M1 or intensity/ray integrators */
+#if defined(RT_M1) || defined(RT_LOCALRAYGRID)
+    dt_courant = radiation_courant_dt(p, L_particle);
+#if defined(GALSF) && !defined(SINGLE_STAR_SINK_DYNAMICS) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) // custom hacks for FIRE-RT tests; can override CFL condition with diffusion timestep certain limits
+    int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++)
+    {
+        double dt_rt_diffusion = dt_prefac_diffusion * (L_particle*All.cf_atime)*(L_particle*All.cf_atime) / (MIN_REAL_NUMBER + rt_diffusion_coefficient(p,kf, CellP));
+        if((CellP[p].Rad_E_gamma[kf] <= MIN_REAL_NUMBER) || (CellP[p].Rad_E_gamma_Pred[kf] <= MIN_REAL_NUMBER) || (CellP[p].Rad_E_gamma[kf] < 1.e-5*P[p].Mass*CellP[p].InternalEnergy)) {dt_rt_diffusion = 1.e10 * dt;} /* ignore particles where the radiation energy density is negligible */
+        dt_rad = DMIN(dt_rad, dt_rt_diffusion);
+    }
+    /* In the optically-thin / near-zero-opacity limit the FLD-style diffusion estimate above
+       diverges (rt_diffusion_coefficient ~ c_reduced/(kappa*rho) grows without bound as
+       kappa->0), which would demand an unphysical sub-free-streaming step. For the M1
+       advective solver the reduced-c Courant limit is the correct floor in that limit, so the
+       diffusion term may only relax the step upward, never push dt_rad below it. */
+    dt_rad = DMAX(dt_rad, dt_courant);
+    if(All.ComovingIntegrationOn) {dt_courant = DMAX(dt_courant, DMIN(dt_rad, 1.e3*dt_courant));}
+#endif
+    if(dt_courant < dt_rad) {dt_rad = dt_courant;}
+#endif // explicit advective-type solver check
+
+    
+    /* one more check - we can optionally limit the timestep for explicit chemical timesteps: implicit solve is fine locally, but gets propagation somewhat wrong if timesteps too large, as that depends on opacity, which depends on ionization step! */
+#if defined(RT_CHEM_PHOTOION) && defined(RT_TIMESTEP_LIMIT_RECOMBINATION) /* make sure this doesn't overshoot the recombination time for the opacity to change for ionizing photons */
+    double ne_cgs = (CellP[p].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS), dt_recombination = All.CourantFac * (3.3e12/ne_cgs) / UNIT_TIME_IN_CGS;
+    double dt_change = 1.e10*dt; if((CellP[p].Rad_E_gamma[RT_FREQ_BIN_H0] > 0)&&(fabs(CellP[p].Dt_Rad_E_gamma[RT_FREQ_BIN_H0])>0)) {dt_change = CellP[p].Rad_E_gamma[RT_FREQ_BIN_H0] / fabs(CellP[p].Dt_Rad_E_gamma[RT_FREQ_BIN_H0]);}
+    dt_recombination = DMIN(DMAX(dt_recombination,dt_change), DMAX(dt_courant,dt_rad));
+    if(dt_recombination < dt_rad) {dt_rad = dt_recombination;}
+#endif
+
+    *dt_courant_io = dt_courant;
+#ifdef SUPER_TIMESTEP_DIFFUSION
+    *dt_superstep_io = dt_superstep_explicit;
+#endif
+    (void)dt_superstep_io; (void)csnd; (void)dt_prefac_diffusion; (void)L_particle;
+    return dt_rad;
+}
+#endif
+
 integertime get_timestep(int p,		/*!< particle index */
                          double *aphys,	/*!< acceleration (physical units) */
                          int flag	/*!< either 0 for normal operation, or finite timestep to get corresponding aphys */ )
@@ -716,20 +874,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         {
             csnd = 0.5 * CellP[p].MaxSignalVel ;
             double L_particle = P[p].Get_Particle_Size();
-            /* GR: MaxSignalVel is measured by the Eulerian observer, L is a coordinate length and dt a coordinate time. A consistent
-               coordinate form would allow a step larger by sqrt(gamma_nn)/alpha (x2 at the Kerr-Schild horizon); that was too large near
-               the horizon (Bondi failed), so this mixed form is kept on purpose as a safety margin in strongly curved regions. */
-            double courant_fac = All.CourantFac;
-#ifdef EOS_ELASTIC
-#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
-            if(solid_material_is_elastic(CellP[p].CompositionType) || CellP[p].ElasticImpedanceNeighbour) /* in a gas+solid build, only solids and the gas next to them carry the dissipation */
-#endif
-            courant_fac = DMIN(courant_fac, ELASTIC_IMPEDANCE_COURANT_MAX); /* the solids' explicit face impedance dissipation is unstable above ~0.27 (constants.h) */
-#endif
-            dt_courant = courant_fac * (L_particle*All.cf_atime) / csnd;
-#if defined(SINK_WIND_SPAWN) && !defined(SINK_RIAF_SUBEDDINGTON_MODEL)
-            if(P[p].ID == All.SpawnedWindCellID) {dt_courant *= 0.5;} // be more careful if this is a spawned-in gas cell
-#endif
+            dt_courant = gas_courant_dt(p, L_particle);
             if(dt_courant < dt) dt = dt_courant;
 #ifdef GENERAL_RELATIVITY
             {
@@ -785,11 +930,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             }
 #endif
 
-            double dt_prefac_diffusion;
-            dt_prefac_diffusion = 0.5;
-#if (defined(GALSF) || defined(DIFFUSION_OPTIMIZERS)) && !defined(MHD_NON_IDEAL)
-            dt_prefac_diffusion = 1.8;
-#endif
+            double dt_prefac_diffusion = diffusion_timestep_prefactor();
 #ifdef SUPER_TIMESTEP_DIFFUSION
             double dt_superstep_explicit = 1.e10 * dt;
 #endif
@@ -915,14 +1056,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
                     {
                         if(CellP[p].CosmicRayEnergy[k_CRegy] > 0)
                         {
-                            double cr_speed = cr_m1_speed;
-                            //double crv=0; int k; for(k=0;k<3;k++) {crv+=CellP[p].CosmicRayFlux[k_CRegy][k]*CellP[p].CosmicRayFlux[k_CRegy][k];} if(crv > 0) {crv = sqrt(crv) / CellP[p].CosmicRayEnergy[k_CRegy];}
-                            cr_speed = DMAX( DMIN(cr_m1_speed , CellP[p].MaxSignalVel) , DMIN(cr_m1_speed , kappa_cr_eff/(P[p].Get_Particle_Size()*All.cf_atime))); // default to min of free-streaming/diffusion speed
-                            double dt_courant_CR = 0.4 * (L_particle*All.cf_atime) / cr_speed;
+                            double dt_courant_CR = cosmic_ray_transport_dt(p, k_CRegy, L_particle);
                             dt_conduction = dt_courant_CR; // per TK, strictly enforce this timestep //
                         } else {dt_conduction=10.*dt;}
                     } else {
-                        double dt_courant_CR = 0.4 * (L_particle*All.cf_atime) / cr_m1_speed;
+                        double dt_courant_CR = cosmic_ray_courant_dt(L_particle, cr_m1_speed);
                         dt_conduction = dt_courant_CR; // per TK, strictly enforce this timestep //
                     }
                     if(dt_conduction < dt) {
@@ -942,86 +1080,11 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 
 #if defined(RADTRANSFER)
             {
-                double dt_rad = 1.e10 * dt; // make some ridiculously large number here
-                    
-                /* first check if we are using an explicit diffusion-type solver (FLD, OTVET). need to consider the standard diffusive timestep, which we calculate below */
-#if (defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION)) && defined(RT_COMPGRAD_EDDINGTON_TENSOR) && !defined(RT_EVOLVE_FLUX) /* for explicit diffusion, we include the usual second-order diffusion timestep */
-                int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++)
-                {
-#if defined(RT_SOLVER_EXPLICIT) // explicit solver -- need diffusion timestep //
-                    double gradETmag = CellP[p].Gradients.Rad_E_gamma_ET[kf].norm_sq();
-                    double L_ETgrad_inv = sqrt(gradETmag) / (1.e-37 + CellP[p].Rad_E_gamma[kf] * CellP[p].Density/P[p].Mass);
-                    double L_RT_diffusion = DMIN(L_particle , 1./(3.*L_ETgrad_inv)) * All.cf_atime;
-                    double dt_rt_diffusion = dt_prefac_diffusion * L_RT_diffusion*L_RT_diffusion / (MIN_REAL_NUMBER + rt_diffusion_coefficient(p,kf, CellP));
-                    double dt_advective = dt_rt_diffusion * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + L_ETgrad_inv))*All.cf_atime / L_RT_diffusion);
-                    double dt_rt_work = All.CourantFac * DMIN( L_RT_diffusion / csnd , L_particle*All.cf_atime / ((2./3.)*sqrt(CellP[p].Rad_E_gamma[kf]/P[p].Mass)) ); /* time-step related to radiation work, radiation soundspeed, relevant in strongly-coupled limit */
-#ifdef RT_FLUXLIMITER /* if we are flux-limited, we can account for the flux limiter making the timestep advective */
-                    if(dt_advective > dt_rt_diffusion) {dt_rt_diffusion *= 1. + (1.-CellP[p].Rad_Flux_Limiter[kf]) * DMAX(0,(dt_advective/dt_rt_diffusion-1.));}
-                    dt_advective = All.CourantFac * 0.5 * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED;
-                    dt_rt_diffusion = DMAX(dt_rt_diffusion, dt_advective);
-                    dt_rt_work /= MIN_REAL_NUMBER + CellP[p].Rad_Flux_Limiter[kf];
-                    if((CellP[p].Rad_Flux_Limiter[kf] <= 0)||(dt_rt_diffusion<=0)) {dt_rt_diffusion = 1.e9 * dt;}
-#endif
-                    if((CellP[p].Rad_E_gamma[kf] <= MIN_REAL_NUMBER) || (CellP[p].Rad_E_gamma_Pred[kf] <= MIN_REAL_NUMBER)) {dt_rt_diffusion = dt_advective;} /* if the radiation is totally negligible, just use an advective timestep instead */
-#ifdef SUPER_TIMESTEP_DIFFUSION /* if super-timestepping, limit the -super- step with the advective step, since you can still get inaccuracies if this is not respected */
-                    if(dt_rt_diffusion < dt_superstep_explicit) dt_superstep_explicit = dt_rt_diffusion; // explicit time-step
-                    dt_advective = dt_rt_diffusion * DMAX(1,DMAX(L_particle , 1/(MIN_REAL_NUMBER + L_ETgrad_inv))*All.cf_atime / L_RT_diffusion);
-                    if(dt_advective < dt_rad) dt_rad = dt_advective; // 'advective' timestep: needed to limit super-stepping
+#ifdef SUPER_TIMESTEP_DIFFUSION
+                double dt_rad = radiation_transport_dt(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, &dt_superstep_explicit);
 #else
-                    if(dt_rt_diffusion < dt_rad) dt_rad = dt_rt_diffusion; // normal explicit time-step
-                    if(dt_rt_work < dt_rad) {dt_rad = dt_rt_work;} // normal explicit time-step
+                double dt_rad = radiation_transport_dt(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, NULL);
 #endif
-#endif // explicit-solver check
-#if defined(RT_RAD_PRESSURE_FORCES) // -regardless- of if using an explicit solver, here the acceleration isn't saved to Rad_Accel so we calculate that timestep constraint
-                    double gradErad = CellP[p].Gradients.Rad_E_gamma_ET[kf].norm_sq();
-                    double radacc = 0; // radiation acceleration for a timestep criterion; needs a density to divide by, and a cell without one imposes no constraint here
-                    if(CellP[p].Density > 0) {radacc = CellP[p].flux_limiter(kf) * (sqrt(gradErad) / CellP[p].Density) / All.cf_atime;}
-                    if(gradErad > 0 && radacc > 0)
-                    {
-                        double dt_radacc = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * KERNEL_CORE_SIZE * DMAX(ForceSoftening_KernelRadius(p), P[p].KernelRadius) / radacc);
-                        if(dt_radacc < dt_rad) {dt_rad = dt_radacc;}
-                    }
-#endif
-                } // end of loop over frequency bins
-#endif // end of conditional to check if we're using FLD or OTVET with an explicit solver
-
-                
-                /* now consider the (simpler) CFL-type condition required for advective solvers like M1 or intensity/ray integrators */
-#if defined(RT_M1) || defined(RT_LOCALRAYGRID)
-                dt_courant = All.CourantFac * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED; /* courant-type criterion, using the reduced speed of light */
-#if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
-                dt_courant = 0.4 * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED; /* hacked here for starforge, where mike's experimentation suggests we can get away with a slightly larger courant factor. remains experimental. courant-type criterion, using the reduced speed of light - here we hardcode the most aggressive possible Courant factor as an optimization */
-#ifdef SINK_WIND_SPAWN
-                if((CellP[p].MaxSignalVel > 0.5*C_LIGHT_CODE_REDUCED) || (P[p].ID == All.SpawnedWindCellID && P[p].Type == 0)) {dt_courant *= 0.5;} // be more careful if this is a jet cell or there are transluminal velocities
-#endif
-#endif                
-#if defined(GALSF) && !defined(SINGLE_STAR_SINK_DYNAMICS) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) // custom hacks for FIRE-RT tests; can override CFL condition with diffusion timestep certain limits
-                int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++)
-                {
-                    double dt_rt_diffusion = dt_prefac_diffusion * (L_particle*All.cf_atime)*(L_particle*All.cf_atime) / (MIN_REAL_NUMBER + rt_diffusion_coefficient(p,kf, CellP));
-                    if((CellP[p].Rad_E_gamma[kf] <= MIN_REAL_NUMBER) || (CellP[p].Rad_E_gamma_Pred[kf] <= MIN_REAL_NUMBER) || (CellP[p].Rad_E_gamma[kf] < 1.e-5*P[p].Mass*CellP[p].InternalEnergy)) {dt_rt_diffusion = 1.e10 * dt;} /* ignore particles where the radiation energy density is negligible */
-                    dt_rad = DMIN(dt_rad, dt_rt_diffusion);
-                }
-                /* In the optically-thin / near-zero-opacity limit the FLD-style diffusion estimate above
-                   diverges (rt_diffusion_coefficient ~ c_reduced/(kappa*rho) grows without bound as
-                   kappa->0), which would demand an unphysical sub-free-streaming step. For the M1
-                   advective solver the reduced-c Courant limit is the correct floor in that limit, so the
-                   diffusion term may only relax the step upward, never push dt_rad below it. */
-                dt_rad = DMAX(dt_rad, dt_courant);
-                if(All.ComovingIntegrationOn) {dt_courant = DMAX(dt_courant, DMIN(dt_rad, 1.e3*dt_courant));}
-#endif
-                if(dt_courant < dt_rad) {dt_rad = dt_courant;}
-#endif // explicit advective-type solver check
-
-                
-                /* one more check - we can optionally limit the timestep for explicit chemical timesteps: implicit solve is fine locally, but gets propagation somewhat wrong if timesteps too large, as that depends on opacity, which depends on ionization step! */
-#if defined(RT_CHEM_PHOTOION) && defined(RT_TIMESTEP_LIMIT_RECOMBINATION) /* make sure this doesn't overshoot the recombination time for the opacity to change for ionizing photons */
-                double ne_cgs = (CellP[p].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS), dt_recombination = All.CourantFac * (3.3e12/ne_cgs) / UNIT_TIME_IN_CGS;
-                double dt_change = 1.e10*dt; if((CellP[p].Rad_E_gamma[RT_FREQ_BIN_H0] > 0)&&(fabs(CellP[p].Dt_Rad_E_gamma[RT_FREQ_BIN_H0])>0)) {dt_change = CellP[p].Rad_E_gamma[RT_FREQ_BIN_H0] / fabs(CellP[p].Dt_Rad_E_gamma[RT_FREQ_BIN_H0]);}
-                dt_recombination = DMIN(DMAX(dt_recombination,dt_change), DMAX(dt_courant,dt_rad));
-                if(dt_recombination < dt_rad) {dt_rad = dt_recombination;}
-#endif
-
                 if(dt_rad < dt) {
 #ifdef TRANSPORT_SUBCYCLE
                     CellP[p].Transport_Dt_Subcycle = DMIN(CellP[p].Transport_Dt_Subcycle, dt_rad);

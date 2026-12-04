@@ -90,6 +90,8 @@
    (hydro_accumulate_neighbor). substep_vsig, when not NULL, holds one pair
    signal speed per CSR entry: the first sub-step writes it, later ones read
    it (it must then be non-NULL). Only the first sub-step raises wake-ups.
+   levels: with per-cell sub-step levels, how many sub-steps each row's update
+   covers (n_classes = 0: one).
    Kernel writes (host-visible, by index):
      i-side (active sources, indexed by aa->ii):
        kout[aa]                            — per-active output (flux deltas, MaxSignalVel, etc.)
@@ -108,7 +110,7 @@
 void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                         int num_total, int *active_indices_host, int num_active,
                         int64_t *csr_offsets_host, int *csr_neighbors_host, int64_t csr_total_pairs,
-                        void *out_host_void, int substep_mode, double *substep_vsig)
+                        void *out_host_void, int substep_mode, double *substep_vsig, struct transport_level_rows levels)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct hydro_data_out *out_host = (struct hydro_data_out *)out_host_void;
@@ -192,7 +194,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         return;
     }
     memcpy(d_offsets, csr_offsets_host, (size_t)(num_active + 1) * sizeof(int64_t));
-    memcpy(d_neighbors, csr_neighbors_host, (size_t)csr_total_pairs * sizeof(int));
+    if(csr_total_pairs > 0) {memcpy(d_neighbors, csr_neighbors_host, (size_t)csr_total_pairs * sizeof(int));}
     memcpy(d_active, active_indices_host, num_active * sizeof(int));
     memcpy(d_TimeBinActive, TimeBinActive, TIMEBINS * sizeof(int));
     *d_NeedToWakeup = 0;
@@ -211,6 +213,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         int *kNeedWakeup = d_NeedToWakeup;
         const int kmode = substep_mode;
         double *kvsig = substep_vsig;
+        const struct transport_level_rows klevels = levels;
         unsigned char *kWakeupDirty = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
         double *ismdc = d_ismdc;
@@ -240,6 +243,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             local.InternalEnergyPred = kc[ii].InternalEnergyPred;
             local.SoundSpeed = kc[ii].effective_soundspeed();
             local.dt_hydrostep_i = get_particle_timestep_in_physical(ii, kp);
+            local.dt_hydrostep_i *= (double)transport_level_span_of_row(klevels, aa);   /* the face limiters act over the sub-steps this row's update covers */
             local.DrkernNgbFactor = kp[ii].DrkernNgbFactor;
 #ifdef EOS_ANEOS
             local.Temperature = kc[ii].Temperature;
