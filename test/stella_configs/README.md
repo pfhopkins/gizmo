@@ -1,6 +1,6 @@
 # stella_configs
 
-Static test of the Stella set in `scripts/stella`: `Config_stella_{cloud,tallbox,wlm,zoom}.sh` and their `_nowinds_norp`
+Static test of the Stella set in `scripts/stella`: `Config_stella_default.sh`, `Config_stella_{cloud,tallbox,wlm,zoom}.sh` and their `_nowinds_norp`
 variants, `Template_Config_stella.sh` and `stella_{cloud,tallbox,wlm,zoom}.params`. No build, no run.
 
 - `test_every_setting_is_read`: every flag appears in `src/` outside `Template_Config.sh`, every parameter is a tag in

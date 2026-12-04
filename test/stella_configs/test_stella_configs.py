@@ -2,14 +2,14 @@
   test_every_setting_is_read: each flag of Config_stella_*.sh and the template appears in src/ outside Template_Config.sh, each
     parameter of stella_*.params is registered in begrun.cc (scripts/stella/check_config_reads.py, exit 0).
   test_checker_reports_unread: a flag and a parameter the code does not know are named and the exit code is 1.
-  test_setups: cloud, zoom, tall box and wlm start from STELLA_DEFAULTS (the _nowinds_norp variants differ only by winds and
+  test_setups: default, cloud, zoom, tall box and wlm start from STELLA_DEFAULTS (the _nowinds_norp variants differ only by winds and
     radiation pressure); the zoom is comoving with TimeBetSnapshot > 1 (run.cc stops otherwise); cloud, tall box and wlm are not; every config deposits the stellar
     feedback after the closing kick (Uli 2026-12-03): it sets RESOLVED_ISM_FB_AFTER_CLOSING_KICK and neither
     GALSF_FB_MECHANICAL_BEFORE_HYDRO_FORCES nor RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB.
   test_gas_kernel_radius_floor_is_set: every tracked params file of a Stella build with adaptive gas softening (scripts/stella and
     the test problems) sets MinGasKernelRadiusFractional explicitly to 1, the gas force softening floor (User Guide, Uli 2026-12-02),
     and that floor, 2.8 x SofteningGas (physical), is at most 1e-3 pc: with adaptive softening SofteningGas is only a floor.
-  test_radiation_pressure_per_config: Config through the preprocessor with precompiler_logic.h: cloud, tall box and wlm set
+  test_radiation_pressure_per_config: Config through the preprocessor with precompiler_logic.h: default, cloud, tall box and wlm set
     GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS themselves, the zoom and the _nowinds_norp builds have no radiation pressure (Uli 2026-11-18).
   test_stella_defaults_without_radiation_pressure: STELLA_DEFAULTS alone sets no radiation pressure.
   test_stella_with_fire_or_starforge_stops: single stars (GALSF_RESOLVEDISM) with FIRE stellar evolution or with
@@ -63,7 +63,7 @@ def par(name):
 
 
 def test_setups():
-    for c in ("cloud", "zoom", "tallbox", "wlm"):
+    for c in ("default", "cloud", "zoom", "tallbox", "wlm"):
         assert "STELLA_DEFAULTS" in active_flags(CFG / f"Config_stella_{c}.sh"), c
         nowr = CFG / f"Config_stella_{c}_nowinds_norp.sh"
         if nowr.exists():  # the model without winds and radiation pressure: those lines only
@@ -73,7 +73,7 @@ def test_setups():
     for p in ("stella_cloud.params", "stella_tallbox.params", "stella_wlm.params"):
         assert par(p)["ComovingIntegrationOn"] == "0", p
     configs = sorted(CFG.glob("Config_stella_*.sh"))
-    assert len(configs) >= 8, [f.name for f in configs]  # the four models and their _nowinds_norp variants
+    assert len(configs) >= 9, [f.name for f in configs]  # the default, the four models and their _nowinds_norp variants
     for f in configs:  # all stellar feedback after the closing kick, the hydro pass repeated after SN/Ia deposits only (Uli 2026-12-03)
         cf = active_flags(f)
         assert "RESOLVED_ISM_FB_AFTER_CLOSING_KICK" in cf, f.name
@@ -121,7 +121,7 @@ def test_gas_kernel_radius_floor_is_set(params):
 
 RADP = ("GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS", "GALSF_FB_FIRE_RT_LOCALRP", "GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL",
         "GALSF_FB_RADPRESSURE_COUNT_6_8EV_TWICE", "GALSF_RESOLVEDISM_RT_TABLE_BANDS")
-WITH_RADP = ("cloud", "tallbox", "wlm")  # stella_dev: cloud, default, tallbox; the zoom reference has none (Uli 2026-11-18)
+WITH_RADP = ("default", "cloud", "tallbox", "wlm")  # stella_dev: cloud, default, tallbox; the zoom reference has none (Uli 2026-11-18)
 NOWINDS_NORP = {"GALSF_RESOLVEDISM_WINDS", "GALSF_RESOLVEDISM_WINDS_CONTINUOUS", "GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS",
                 "GALSF_FB_FIRE_RT_LOCALRP", "GALSF_FB_RADPRESSURE_ABSORPTION_FROM_TREECOL"}
 
@@ -144,7 +144,7 @@ def macros(tmp_path, lines, extra_include=""):
     return {l.split()[1].split("(")[0] for l in r.stdout.splitlines() if l.startswith("#define ")}
 
 
-@pytest.mark.parametrize("c", ["cloud", "tallbox", "zoom", "wlm", "cloud_nowinds_norp", "tallbox_nowinds_norp",
+@pytest.mark.parametrize("c", ["default", "cloud", "tallbox", "zoom", "wlm", "cloud_nowinds_norp", "tallbox_nowinds_norp",
                                "wlm_nowinds_norp", "zoom_nowinds_norp"])
 def test_radiation_pressure_per_config(tmp_path, c):
     """radiation pressure is set by GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS in the configs that have it, not by STELLA_DEFAULTS:
@@ -170,7 +170,7 @@ def test_zoom_cr_rate_scales_with_g0(tmp_path):
     assert "CR_SCALE_WITH_G0" in m
 
 
-@pytest.mark.parametrize("c", ["defaults_only", "cloud", "tallbox", "zoom", "wlm"])
+@pytest.mark.parametrize("c", ["defaults_only", "default", "cloud", "tallbox", "zoom", "wlm"])
 def test_no_sn_broadcast_by_default(tmp_path, c):
     """SNE_BROADCAST_TIMESTEP is an opt-in option: neither STELLA_DEFAULTS nor a production config switches it on"""
     lines = ("SGCHEM CHEMISTRYNETWORK=5 METALS GALSF_SFR_CRITERION=(64) GALSF_RESOLVEDISM_TREECOL_PIXELS=12 GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES STELLA_DEFAULTS".split()

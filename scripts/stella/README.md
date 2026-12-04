@@ -1,6 +1,6 @@
 # Stella production configurations
 
-`Config_stella_{cloud,tallbox,wlm,zoom}.sh`, `stella_{cloud,tallbox,wlm,zoom}.params`: the production
+`Config_stella_default.sh` (stella_dev's `Config_stella_default.sh`: the cloud model without the cloud-box lines), `Config_stella_{cloud,tallbox,wlm,zoom}.sh`, `stella_{cloud,tallbox,wlm,zoom}.params`: the production
 set in this tree's flag and parameter names. The Stella model ("stella") is `Config_stella_{cloud,tallbox,wlm}.sh`, without the
 per-stage energy trace (`OUTPUT_ENERGY_STEP_TRACE`, off by default); `Config_stella_zoom.sh` is the
 model with high-z chemistry (network 17, primordial helium, Pop III, no radiation pressure). Each has a `_nowinds_norp`
