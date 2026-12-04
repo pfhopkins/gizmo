@@ -964,7 +964,13 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     const double hydro_du_to_e_2T = f_e_2T * hydro_du_2T;
 #endif
 #endif
+#ifdef RT_INFRARED
+    const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
+#endif
     auto cooling_rootfind_function = [&](double du) { /* control the *relative* error on the *change* in u */
+#ifdef RT_INFRARED
+        cell[target].Dust_Temperature = Tdust_entry;
+#endif
 #ifdef TWO_TEMPERATURE_PLASMA
         double u_e_trial = u_e_old_cgs_2T + (du - hydro_du_2T) + hydro_du_to_e_2T;
         if(!(u_e_trial > 0)) {u_e_trial = (u_e_old_cgs_2T > 0) ? 1e-30 * u_e_old_cgs_2T : 1e-30;}
