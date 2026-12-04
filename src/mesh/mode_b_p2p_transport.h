@@ -184,7 +184,7 @@ public:
     void release(int role, int slot);   /* an inbound slot the caller has finished copying out of */
 
     bool round_complete() const;        /* every segment sent, received and released */
-    int  errors_seen() const {return errors_;}
+    int  errors_seen() const {return errors_;}   /* erroneous segments taken this round */
 
 private:
     struct Slot {MPI_Request req = MPI_REQUEST_NULL; int state = 0; int source = -1; int bytes = 0;};   /* 0 free, 1 posted/in flight, 2 completed, held */

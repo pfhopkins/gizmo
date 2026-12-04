@@ -256,7 +256,7 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
         for(int k = 0; k < SLOTS; k++) {if(slots_[r][k].state != 0) {mode_d_stream_broken("a round opened with a slot still in use", ThisTask, r, k);}}
         expected_[r] = posted_[r] = taken_[r] = 0;
     }
-    round_ = round; segment_records_ = segment_records;
+    round_ = round; segment_records_ = segment_records; errors_ = 0;
     record_bytes_[QUERIES_OUT] = record_bytes_[QUERIES_IN] = query_bytes;
     record_bytes_[REPLIES_OUT] = record_bytes_[REPLIES_IN] = reply_bytes;
     core.exchange_counts(counts_to_peer);

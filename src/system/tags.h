@@ -114,9 +114,9 @@
 #define TAG_IC_STATUS               105      /*!< read_ic: participant-only (readTask..lastTask) bad-stop status reconcile, no MPI_COMM_WORLD */
 
 /* Mode B tiny-N P2P transport — reserved tag block, distinct from all
- * other GIZMO collectives/exchanges. Base is well above existing 104 so
- * a future TAG_FOO=105 doesn't collide. */
-#define TAG_MODE_B_BASE              200
+ * other GIZMO collectives/exchanges, including SUBFIND's request server
+ * (201-233, subfind_collective.cc), which probes any source and any tag. */
+#define TAG_MODE_B_BASE              300
 #define TAG_MODE_B_QUERY_PAYLOAD     (TAG_MODE_B_BASE + 2)
 #define TAG_MODE_B_REPLY_COUNT       (TAG_MODE_B_BASE + 3)
 #define TAG_MODE_B_REPLY_PAYLOAD     (TAG_MODE_B_BASE + 4)
