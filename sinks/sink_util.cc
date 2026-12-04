@@ -185,7 +185,7 @@ int is_star_eligible_for_binary_merge_away(int j)
 {
     int merge_key = 1;
     if(P[j].ProtoStellarStage < 5) {merge_key = 0;} /* only allow mergers once the stars reach the main sequence */
-    double star_age = evaluate_stellar_age_Gyr(j) / UNIT_TIME_IN_GYR; /* stellar age */
+    double star_age = DMAX(evaluate_time_since_t_initial_in_Gyr(P[j].ProtoStellarAge), 1.e-5) / UNIT_TIME_IN_GYR; /* time since the sink formed, not since its last stage change (ZAMS) */
     if(P[j].Sink_Mass < 2.*P[j].Sink_Mdot*star_age) {merge_key = 0;} /* dont allow mergers if the star is still growing very rapidly */
     return merge_key;
 }

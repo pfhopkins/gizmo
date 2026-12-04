@@ -51,6 +51,7 @@ from matplotlib import pyplot as plt
 from gizmo.units import G_CODE, AU_PER_PC
 from gizmo.test import (
     build_and_run_test,
+    build_gizmo_for_test,
     clean_test_outputs,
     variant_output_dir,
     run_test,
@@ -121,6 +122,36 @@ def _ensure_ic():
          "--a_au", str(A_AU), "--ecc", str(ECC), "--out", f"{TEST_NAME}_ics.hdf5"],
         cwd=TEST_DIR, check=True,
     )
+
+
+# --- string parameters longer than their field ----------------------------------------------------------------------
+# String parameters are copied into fixed-size fields. A value that does not fit must stop the run with a message that
+# names the parameter, not run on into the next field: an overlong OutputDir did that into SnapshotFileBase, and the
+# run wrote its output to a different path without a word.
+OVERLONG_OUTPUT_DIR = "output_overlong_" + "d" * 120
+
+
+def test_binary_overlong_string_parameter():
+    """An OutputDir too long for its field is either used as given or stops the run with a message naming it."""
+    import shutil
+    _ensure_ic()
+    for p in glob.glob(f"{TEST_DIR}/output_overlong_*"):
+        shutil.rmtree(p) if path.isdir(p) else os.remove(p)
+    try:
+        build_and_run_test(TEST_NAME, 1, param_overrides={"OutputDir": OVERLONG_OUTPUT_DIR, "TimeMax": 0.25 * P_ORB,
+                                                          "TimeBetSnapshot": 0.125 * P_ORB})
+    except RuntimeError:
+        pass  # a run stopped at start-up never reaches TimeMax
+    with open(f"{TEST_DIR}/test_{TEST_NAME}.out") as f:
+        log = f.read()
+    as_asked = glob.glob(f"{TEST_DIR}/{OVERLONG_OUTPUT_DIR}/snapshot_*.hdf5")
+    elsewhere = sorted(set(glob.glob(f"{TEST_DIR}/output_overlong_*")) - {f"{TEST_DIR}/{OVERLONG_OUTPUT_DIR}"})
+    stopped = re.search(r"OutputDir.*at most \d+ characters", log)
+    print(f"  snapshots where asked: {len(as_asked)}; other paths written: {[p[:60] + '...' for p in elsewhere]}; "
+          f"stopped with a message: {bool(stopped)}")
+    assert as_asked or stopped, (
+        f"a {len(OVERLONG_OUTPUT_DIR)}-character OutputDir neither received the snapshots nor stopped the run "
+        f"(paths written instead: {elsewhere})")
 
 
 def _read(snap):
@@ -411,13 +442,112 @@ def test_binary(num_mpi_ranks, num_omp_threads, extra_config_flags, request):
     # The growth law distinguishes a bug from discretisation noise, and is asserted only when the
     # drift is large enough for the exponent to be meaningful, so a well-behaved run cannot fail
     # on fitting noise. With the shared timestep normalization the pair's bins fuse and the drift
-    # sits at round-off, so this branch no longer fires for the default variant -- it remains as
-    # the guard for a regression that reintroduces a secular leak.
-    if drift_env > 1e-6 and p_drift >= SECULAR_EXPONENT:
-        pytest.xfail(
-            f"known secular momentum leak: COM drift grows as t^{p_drift:.2f} (>= "
-            f"{SECULAR_EXPONENT}), envelope {drift_env:.3e}. Energy leaks too, t^{p_energy:+.2f}. "
-            f"Two particles, Newtonian at "
-            f"{sep.min()/1e-7:.0f}x the softening, so this is the block-timestep scheme, not "
-            f"the tree or the kernel. Energy is fine (|da/a| ~ t^{p_energy:+.2f})."
-        )
+    # sits at round-off (~1e-14), so this fails only on a regression that reintroduces a secular leak.
+    assert not (drift_env > 1e-6 and p_drift >= SECULAR_EXPONENT), (
+        f"secular momentum leak: COM drift grows as t^{p_drift:.2f} (>= {SECULAR_EXPONENT}), envelope "
+        f"{drift_env:.3e}; energy error grows as t^{p_energy:+.2f}. Two particles, Newtonian at "
+        f"{sep.min()/1e-7:.0f}x the softening, with no external force: the pair's momentum must be conserved.")
+
+
+# --- initial-condition stars keep their protostellar stage at start-up --------------------------
+# With protostellar evolution and INPUT_READ_SINKPROPS, a star's stage and the time it entered that stage come from
+# the file. Start-up must not promote it: a promotion resets the stage clock to the start time, and a sink whose clock
+# reads "now" is treated as newborn (plain kick-drift-kick for its first steps instead of Hermite). Both stars here
+# qualify for a promotion on their first step (a 1 Msun stage-0 star; a stage-1 star whose clock is old enough).
+IC_STAGES = (0, 1)
+IC_STAGE_CLOCK = -1.0
+
+
+def test_binary_ic_stage_kept_at_startup():
+    """snapshot_000 carries the stage and stage clock the initial conditions gave each star."""
+    import shutil
+    _ensure_ic()
+    ic = f"{TEST_DIR}/{TEST_NAME}_stage_ics.hdf5"
+    shutil.copy(IC_FILE, ic)
+    with h5py.File(ic, "a") as f:
+        g = f["PartType5"]
+        for name, val, dt in (("ProtoStellarStage", IC_STAGES, np.int32), ("StellarFormationTime", (IC_STAGE_CLOCK,) * 2, np.float64),
+                              ("ProtoStellarAge", (IC_STAGE_CLOCK,) * 2, np.float64)):
+            if name in g:
+                del g[name]
+            g.create_dataset(name, data=np.array(val, dtype=dt))
+    build_gizmo_for_test(TEST_NAME, extra_config_flags=("SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION=2",))
+    out = "output_ic_stage"
+    cwd = getcwd()
+    chdir(TEST_DIR)
+    try:
+        if path.isdir(out):
+            shutil.rmtree(out)
+        run_test(TEST_NAME, 1, param_overrides={"InitCondFile": f"{TEST_NAME}_stage_ics", "OutputDir": out,
+                                                "TimeMax": 0.25 * P_ORB, "TimeBetSnapshot": 0.125 * P_ORB})
+    finally:
+        chdir(cwd)
+    with h5py.File(f"{TEST_DIR}/{out}/snapshot_000.hdf5", "r") as f:
+        g = f["PartType5"]
+        o = np.argsort(g["ParticleIDs"][:])
+        stage, clock = g["ProtoStellarStage"][:][o], g["StellarFormationTime"][:][o]
+    print(f"  snapshot_000: stages {list(stage)} (IC {list(IC_STAGES)}), stage clocks {list(clock)} (IC {IC_STAGE_CLOCK})")
+    assert list(stage) == list(IC_STAGES), f"start-up changed the stages read from the IC: {list(stage)}"
+    assert np.all(clock == IC_STAGE_CLOCK), f"start-up reset the stage clocks read from the IC to {list(clock)}"
+
+
+# --- snapshot (RestartFlag 2) restart: output numbering ------------------------------------------
+# A restart from snapshot k must write its first output as k+1, at the uninterrupted run's time for k+1. The output
+# times here are not exactly representable, and a snapshot's header time can sit an ulp or two below the output time
+# it stands for. One ulp is hundreds of ticks of the restarted run's 2^60-tick timeline, so a restart that skips only
+# a fixed few ticks picks output k again and writes its own starting state as k+1, shifting every later number.
+NUMBERING_DT_SNAP = 0.2137 * P_ORB     # incommensurate with the orbit and not representable
+NUMBERING_REF_ORBITS = 30
+NUMBERING_SNAPS = (40, 49, 58, 73, 82, 91, 100, 124)
+NUMBERING_LEG_ORBITS = 2.6
+
+
+def test_binary_restart_numbering():
+    """Snapshots written after a restart from snapshot k carry the uninterrupted run's numbers and times."""
+    import shutil
+    _ensure_ic()
+    ic_dp = f"{TEST_DIR}/{TEST_NAME}_dp_ics.hdf5"  # snapshots are written in double precision, so read doubles
+    shutil.copy(IC_FILE, ic_dp)
+    with h5py.File(ic_dp, "a") as f:
+        f["Header"].attrs["Flag_DoublePrecision"] = 1
+    build_gizmo_for_test(TEST_NAME, extra_config_flags=("INPUT_IN_DOUBLEPRECISION",))
+
+    ref = "output_numbering_ref"
+    common = {"TimeBetSnapshot": NUMBERING_DT_SNAP, "TimeBetStatistics": NUMBERING_DT_SNAP}
+    cwd = getcwd()
+    chdir(TEST_DIR)
+    try:
+        for d in glob.glob("output_numbering_*"):
+            shutil.rmtree(d)
+        run_test(TEST_NAME, 1, param_overrides={**common, "InitCondFile": f"{TEST_NAME}_dp_ics", "OutputDir": ref,
+                                                "TimeMax": NUMBERING_REF_ORBITS * P_ORB})
+        for k in NUMBERING_SNAPS:
+            run_test(TEST_NAME, 1, restart_flag=2, param_overrides={
+                **common, "InitCondFile": f"{ref}/snapshot_{k:03d}", "OutputDir": f"output_numbering_{k:03d}",
+                "TimeMax": k * NUMBERING_DT_SNAP + NUMBERING_LEG_ORBITS * P_ORB})
+    finally:
+        chdir(cwd)
+
+    def numbered_times(d):
+        out = {}
+        for snap in glob.glob(f"{TEST_DIR}/{d}/snapshot_*.hdf5"):
+            with h5py.File(snap, "r") as f:
+                out[int(re.search(r"snapshot_(\d+)", snap).group(1))] = float(f["Header"].attrs["Time"])
+        return out
+
+    t_ref = numbered_times(ref)
+    bad = []
+    for k in NUMBERING_SNAPS:
+        leg = numbered_times(f"output_numbering_{k:03d}")
+        assert leg and min(leg) == k + 1, f"restart from snapshot {k} wrote no snapshot {k + 1}"
+        # the last snapshot of a leg is written at its own TimeMax, which is not an output time of the reference
+        for n in sorted(leg)[:-1]:
+            if n not in t_ref or abs(leg[n] - t_ref[n]) > 1e-6 * P_ORB:
+                bad.append((k, n, leg[n] / P_ORB, t_ref.get(n, np.nan) / P_ORB))
+                break
+        print(f"  restart from {k:03d}: first written {k + 1:03d} at t/P = {leg[k + 1] / P_ORB:.6f}, "
+              f"reference {k + 1:03d} at {t_ref[k + 1] / P_ORB:.6f}, start {t_ref[k] / P_ORB:.6f}")
+    assert not bad, (
+        "snapshot numbers after a restart do not match the uninterrupted run (restart k, first mismatching number n, "
+        f"its time / P, the reference's time / P for n): {bad}. A restart that rewrites its starting state as k+1 "
+        "shifts every later number by one")

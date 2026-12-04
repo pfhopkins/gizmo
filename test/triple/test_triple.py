@@ -14,10 +14,9 @@ masses it shared a bin by symmetry and was blind to it, which made the energy di
 6:1 mixture dominated by a component that could not respond to what was under test. See
 make_triple_ics.py for the full reasoning and for what that trade costs.
 
-What is asserted: an energy ceiling that bounds gross breakage only. This configuration is the
-one the Old*-based source prediction (gravity/forcetree.cc) exists for -- the hierarchy cannot
-fuse -- but the committed assertion does not discriminate that fix, and nothing in the committed
-suite does; see the README for what did and what restoring a guard would take.
+What is asserted: an energy ceiling that bounds gross breakage only, and for the nbody_accuracy variant a ceiling on
+the COM drift, which is what guards the Old*-based source prediction (gravity/forcetree.cc) that this configuration
+exists for -- the hierarchy cannot fuse. See the README for why that variant and that measure.
 
 Measured from the IO_HERMITE_SYNC datasets, for the same reason as test/binary: the plain
 Coordinates/Velocities are a mixed state (positions drifted, velocities at the last kick).
@@ -74,6 +73,13 @@ MAX_DE_OVER_E = 1.7e-4
 # envelope, 4.10e-5 over the same 50 orbits.
 NBODY_ACCURACY_FLAGS = ("HERMITE_CORRECTOR_ITERATIONS=2", "HERMITE_SYMMETRIC_TIMESTEP")
 MAX_DE_OVER_E_NBODY_ACCURACY = 1.2e-4
+
+# nbody_accuracy variant: ceiling on the COM-drift band maximum (in v_out), the guard for the Hermite source prediction.
+# Measured over 50 outer orbits with and without the prediction: 1.32e-4 / 2.94e-4 at eta 1.0e-3, 1.73e-4 / 5.29e-4
+# at this test's 1.25e-3, 2.83e-4 / 8.94e-4 at 1.6e-3; another orientation of the system moves them by 1%. At 1.25e-3
+# the ceiling is 1.7x above the value with the prediction and 1.8x below the value without it. The default variant's
+# drift and the growth exponent of either do not separate the two once eta moves by 20%, so they are not asserted.
+MAX_COM_DRIFT_NBODY_ACCURACY = 3.0e-4
 
 def _ic_matches():
     """Does the IC on disk have the configuration this test is calibrated for?
@@ -239,9 +245,12 @@ def test_triple(num_mpi_ranks, num_omp_threads, extra_config_flags, request):
     print(f"  COM drift   band max {dr_env.max():.3e}   growth t^{p_dr:+.2f}")
     print(f"  inner orbit a/a0 - 1 = {a_in[-1]/a_in[0]-1:+.3e}")
 
-    # One assertion. The COM drift ceiling and growth exponents are reported above but not
-    # asserted: they were calibrated on a configuration this IC no longer produces. The
+    # The growth exponents are reported above but not asserted (see MAX_COM_DRIFT_NBODY_ACCURACY). The
     # convergence sweep was withdrawn; README.md records why and what a valid one would need.
+    if variant_id == "nbody_accuracy":
+        assert dr_env.max() < MAX_COM_DRIFT_NBODY_ACCURACY, (
+            f"COM drift {dr_env.max():.3e} v_out over {n_orbits:.0f} outer orbits (tol {MAX_COM_DRIFT_NBODY_ACCURACY}): "
+            "inactive Hermite sources may be seen at their drifted rather than predicted state")
     max_de = MAX_DE_OVER_E_NBODY_ACCURACY if variant_id == "nbody_accuracy" else MAX_DE_OVER_E
     assert de_env[-1] < max_de, (
         f"relative energy error {de_env[-1]:.3e} over {n_orbits:.0f} outer orbits "

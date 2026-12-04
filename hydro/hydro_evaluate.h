@@ -168,7 +168,13 @@ int hydro_force_evaluate(int target, int mode, int *exportflag, int *exportnodec
                 }
 #endif
                 kernel.dp = local.Pos - P[j].Pos;
+#ifdef RT_OPEN_BOX_BOUNDARY
+                Vec3<double> dp_unwrapped = kernel.dp;
+#endif
                 nearest_xyz(kernel.dp); /* find the closest image in the given box size  */
+#ifdef RT_OPEN_BOX_BOUNDARY
+                int rt_pair_across_box_edge = (dp_unwrapped[0] != kernel.dp[0]) || (dp_unwrapped[1] != kernel.dp[1]) || (dp_unwrapped[2] != kernel.dp[2]);
+#endif
                 r2 = kernel.dp.norm_sq();
                 kernel.h_j = P[j].KernelRadius;
 
@@ -360,7 +366,7 @@ int hydro_force_evaluate(int target, int mode, int *exportflag, int *exportnodec
 #include "../eos/cosmic_ray_fluid/cosmic_ray_diffusion.h"
 #endif
 
-#ifdef RT_SOLVER_EXPLICIT
+#if defined(RT_SOLVER_EXPLICIT) && !defined(TRANSPORT_SUBCYCLE) /* when subcycled, the radiation fluxes are evaluated in the sub-step loop (transport_subcycle.cc) */
 #if defined(RT_EVOLVE_INTENSITIES)
 #include "../radiation/rt_direct_ray_transport.h"
 #else
@@ -560,19 +566,20 @@ int hydro_force_evaluate(int target, int mode, int *exportflag, int *exportnodec
                         double a_pf = Fluxes.v.norm() / P[j].Mass, dt_half = 0.5 * dt_hydrostep_j;
                         if(0.5 * a_pf*a_pf * dt_half*dt_half > HYDRO_PAIR_FORCE_DT_ETA * CellP[j].InternalEnergyPred) {pf_wake = 1;}
                     }
-                    if(kernel.vsig > WAKEUP*CellP[j].MaxSignalVel || pf_wake) {
+                    if(DMAX(kernel.vsig, vsig_j) > WAKEUP*CellP[j].MaxSignalVel || pf_wake) {
 #else
-                    if(kernel.vsig > WAKEUP*CellP[j].MaxSignalVel) {
+                    if(DMAX(kernel.vsig, vsig_j) > WAKEUP*CellP[j].MaxSignalVel) { /* a one-sided vsig is the signal reaching i; the sleeping j is tested against the one reaching it too */
 #endif
-#ifdef WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP
-                        short int wakeup_pending_j; /* a merge, split or feedback request (-1, -2) stays when woken cells go to the highest active bin (WakeupTargetBin 2): its own-timestep wake is capped there, so it is never the weaker one. With the waker's bin as target (0, 1) this request replaces it as before */
-                        #pragma omp atomic read
-                        wakeup_pending_j = P[j].wakeup;
-                        if(All.WakeupTargetBin != 2 || (wakeup_pending_j != -1 && wakeup_pending_j != -2))
-#endif
+                        /* several active neighbours can wake the same cell in one pass: keep the shortest step asked for, whatever
+                           order they are evaluated in (a request <= 0 is a non-hydro one, replaced as before) */
+                        const short int wake_request = (short int)(local.TimeBin + 1);
+                        #pragma omp critical(hydro_wakeup_request)
                         {
-                        #pragma omp atomic write
-                        P[j].wakeup = (short int)(local.TimeBin + 1);
+#ifdef WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP
+                        /* a merge, split or feedback request (-1, -2) stays when woken cells go to the highest active bin (WakeupTargetBin 2) */
+                        if(All.WakeupTargetBin != 2 || (P[j].wakeup != -1 && P[j].wakeup != -2))
+#endif
+                        {if(P[j].wakeup <= 0 || wake_request < P[j].wakeup) {P[j].wakeup = wake_request;}}
                         }
                         #pragma omp atomic write
                         NeedToWakeupParticles_local = 1;

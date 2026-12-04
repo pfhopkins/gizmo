@@ -66,7 +66,7 @@ ENERGY_TOL = 0.01  # PROVISIONAL: untuned, not yet run
 # expose. The code is Galilean invariant (boosts by vx+10 and vy+5 reproduce the plateaus to 4
 # digits), so deleting or smoothing the term is not a fix. MHD_CONSTRAINED_GRADIENT halves divB and
 # brings B_y within 1.7% but still misses the v_y plateaus by 5%. Strict xfail so an improvement is noticed.
-TOTH_XFAIL = pytest.mark.xfail(strict=True, reason="Powell 8-wave induction source at the strong fast shocks "
+TOTH_XFAIL = pytest.mark.xfail(strict=True, raises=AssertionError, reason="Powell 8-wave induction source at the strong fast shocks "
                                "(Toth 2000): B_y +1.4/+4.5% and v_y plateaus +11-12% vs Athena++; see README")
 
 

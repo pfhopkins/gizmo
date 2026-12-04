@@ -287,7 +287,7 @@ int sink_feed_evaluate(int target, int mode, int *exportflag, int *exportnodecou
                         {
 #ifdef SINGLE_STAR_SINK_DYNAMICS
                             double eps = DMAX( r , DMAX(heff_j , ags_h_i) * KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER); // plummer-equivalent
-			                if(eps*eps*eps /(P[j].Mass + local.Mass) <= P[j].SwallowTime)
+			                if(eps*eps*eps /(P[j].Mass + local.Mass) <= P[j].SwallowTime * (1. + 1.e-9)) /* the environment pass stored this same quantity from its own evaluation, which can round differently: an exact comparison drops the capture whenever this one comes out an ulp larger */
 #endif
 #if defined(SINK_ALPHADISK_ACCRETION)
                             if(local.Sink_Mass_Reservoir < SINK_ALPHADISK_ACCRETION*local.Sink_Mass)

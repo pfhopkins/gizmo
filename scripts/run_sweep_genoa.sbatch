@@ -75,6 +75,10 @@ awk '$2 != "rc=0"' "$SWEEP/RESULTS.txt" | grep . || echo "  none"
 # not passes -- they are tests that did not finish.
 echo "=== skipped (did not run to completion) ==="
 grep -a "skipped" "$SWEEP/RESULTS.txt" | grep . || echo "  none"
+# xfail-marked tests exit 0 either way. An xpass means the marker's reason no longer holds; an xfail
+# is listed so that a marked test that died for another reason can be told from its known failure.
+echo "=== xpassed / xfailed (exit 0; check the reason still holds) ==="
+grep -aE "xpassed|xfailed" "$SWEEP/RESULTS.txt" | grep . || echo "  none"
 # A test directory with no .rc never finished: node ran out of walltime, or the task died
 # outside pytest. Silence here would read as a pass.
 echo "=== no result at all ==="

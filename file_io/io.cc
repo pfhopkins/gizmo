@@ -2169,6 +2169,20 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#ifdef FREEZE_HYDRO_FULL
+        case IO_FROZEN_RADMOM_FORCE:
+        case IO_FROZEN_RADMOM_INJECTION:
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    Vec3<double> mom = (blocknr == IO_FROZEN_RADMOM_FORCE) ? CellP[pindex].FrozenRadMom_Force : CellP[pindex].FrozenRadMom_Injection;
+                    for(k=0;k<3;k++) {fp[k] = (MyOutputFloat) mom[k];}
+                    fp += 3;
+                    n++;
+                }
+            break;
+#endif
+
         case IO_EDDINGTON_TENSOR:
 #if defined(OUTPUT_EDDINGTON_TENSOR)
             for(n = 0; n < pc; pindex++)
@@ -2461,6 +2475,10 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_GRADPHI:
         case IO_GRADRHO:
         case IO_RAD_ACCEL:
+#ifdef FREEZE_HYDRO_FULL
+        case IO_FROZEN_RADMOM_FORCE:
+        case IO_FROZEN_RADMOM_INJECTION:
+#endif
         case IO_VORT:
         case IO_SINK_ANGMOM:
             if(mode)
@@ -2966,6 +2984,10 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_GRADPHI:
         case IO_GRADRHO:
         case IO_RAD_ACCEL:
+#ifdef FREEZE_HYDRO_FULL
+        case IO_FROZEN_RADMOM_FORCE:
+        case IO_FROZEN_RADMOM_INJECTION:
+#endif
         case IO_VORT:
         case IO_SINK_ANGMOM:
             values = 3;
@@ -3354,6 +3376,10 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
 
         case IO_PARTVEL:
         case IO_RAD_ACCEL:
+#ifdef FREEZE_HYDRO_FULL
+        case IO_FROZEN_RADMOM_FORCE:
+        case IO_FROZEN_RADMOM_INJECTION:
+#endif
         case IO_HYDROACCEL:
         case IO_RADGAMMA:
         case IO_RAD_OPACITY:
@@ -3675,6 +3701,13 @@ int blockpresent(enum iofields blocknr)
             return 1;
 #endif
             break;
+
+#ifdef FREEZE_HYDRO_FULL
+        case IO_FROZEN_RADMOM_FORCE:
+        case IO_FROZEN_RADMOM_INJECTION:
+            return 1;
+            break;
+#endif
 
         case IO_HSMS:
 #if defined(SUBFIND)
@@ -4893,6 +4926,14 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_RAD_ACCEL:
             strncpy(label, "RADA", 4);
             break;
+#ifdef FREEZE_HYDRO_FULL
+        case IO_FROZEN_RADMOM_FORCE:
+            strncpy(label, "FRMF", 4);
+            break;
+        case IO_FROZEN_RADMOM_INJECTION:
+            strncpy(label, "FRMI", 4);
+            break;
+#endif
         case IO_EDDINGTON_TENSOR:
             strncpy(label, "ET", 4);
             break;
@@ -5030,6 +5071,14 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_RAD_ACCEL:
             strcpy(buf, "RadiativeAcceleration");
             break;
+#ifdef FREEZE_HYDRO_FULL
+        case IO_FROZEN_RADMOM_FORCE:
+            strcpy(buf, "FrozenGasRadMomentumForce");
+            break;
+        case IO_FROZEN_RADMOM_INJECTION:
+            strcpy(buf, "FrozenGasRadMomentumInjection");
+            break;
+#endif
         case IO_HII:
             strcpy(buf, "HII");
             break;
@@ -6046,6 +6095,10 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MinMassForParticleMerger); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
     hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "Maximum_Mass_For_Cell_Split", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MaxMassForParticleSplit); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT) || defined(SNE_BROADCAST_TIMESTEP)
+    hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "Mean_Gas_Cell_Mass_Of_Initial_Conditions", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
+    H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MeanGasParticleMass); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
+#endif
 
     hdf5_dataspace = H5Screate(H5S_SIMPLE); H5Sset_extent_simple(hdf5_dataspace, 1, adim, NULL);
     hdf5_attribute = H5Acreate(handle, "Fixed_ForceSoftening_Keplerian_Kernel_Extent", H5T_NATIVE_DOUBLE, hdf5_dataspace, H5P_DEFAULT);
@@ -6512,6 +6565,10 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
     H5Awrite(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.Sink_outflow_temperature); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);
     {unsigned long long holder = (unsigned long long) All.SpawnedWindCellID; hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "Spawned_Cell_ID", H5T_NATIVE_ULLONG, hdf5_dataspace, H5P_DEFAULT);
     H5Awrite(hdf5_attribute, H5T_NATIVE_ULLONG, &holder); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);}
+#if defined(GALSF) && defined(SINGLE_STAR_SINK_DYNAMICS)
+    {unsigned long long holder = (unsigned long long) All.FreshSinkIDNext; hdf5_dataspace = H5Screate(H5S_SCALAR); hdf5_attribute = H5Acreate(handle, "Fresh_Sink_ID_Next", H5T_NATIVE_ULLONG, hdf5_dataspace, H5P_DEFAULT);
+    H5Awrite(hdf5_attribute, H5T_NATIVE_ULLONG, &holder); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);}
+#endif
 #endif
 #endif
 

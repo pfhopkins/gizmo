@@ -17,7 +17,7 @@ configs = {
     'subcycle_rt_cooling': ('DEVELOPER_MODE', 'TRANSPORT_SUBCYCLE=10', 'TRANSPORT_SUBCYCLE_COOLING'),
 }
 
-benchmark_stats = compute_test_statistic(test_dir + '/shu_M120_exact.hdf5')
+benchmark_stats = compute_test_statistic(test_dir + '/shu_M120_exact_2026-12.hdf5')
 
 results = {}
 for name, flags in configs.items():

@@ -1,0 +1,72 @@
+%---- RT_LTE_GREY tests: cgs code units; every run overrides the problem-specific values below
+InitCondFile  rt_lte_ics
+OutputDir     output
+ICFormat      3
+SnapFormat    3
+RestartFile                 restart
+SnapshotFileBase            snapshot
+OutputListOn                0
+OutputListFilename          output_times.txt
+NumFilesPerSnapshot         1
+NumFilesWrittenInParallel   1
+
+TimeOfFirstSnapshot     0.0
+TimeBetSnapshot         1.0
+TimeBegin   0.0
+TimeMax     1.0
+MaxSizeTimestep         1.0
+MinSizeTimestep         0
+
+TimeLimitCPU            36000
+CpuTimeBetRestartFile   72000
+
+UnitLength_in_cm            1
+UnitMass_in_g               1
+UnitVelocity_in_cm_per_s    1
+GravityConstantInternal     0
+
+ComovingIntegrationOn   0
+BoxSize                 1.0
+Omega0                  0.
+OmegaLambda             0.
+OmegaBaryon             0.
+HubbleParam             1.
+
+MaxMemSize          4000
+PartAllocFactor     5.0
+BufferSize          200
+TreeDomainUpdateFrequency   0.005
+
+InitGasTemp     0
+MinGasTemp      0
+
+SofteningGas    0
+SofteningHalo   0
+SofteningDisk   0
+SofteningBulge  0
+SofteningStars  0
+SofteningBndry  0
+SofteningGasMaxPhys     0
+SofteningHaloMaxPhys    0
+SofteningDiskMaxPhys    0
+SofteningBulgeMaxPhys   0
+SofteningStarsMaxPhys   0
+SofteningBndryMaxPhys   0
+
+DesNumNgb               32
+MaxKernelRadius         1.0e30
+MinGasKernelRadiusFractional    0
+%---- read only with DEVELOPER_MODE (the 4x-shorter-step runs); the values are the defaults the code uses without it
+CourantFac              0.4
+ErrTolIntAccuracy       0.02
+ErrTolTheta             0.7
+ErrTolForceAcc          0.0025
+MaxRMSDisplacementFac   0.25
+TimeBetStatistics       1e10
+ResubmitOn              0
+ResubmitCommand         none
+
+%---- the LTE band: opacities kappa0 (rho/rho0)^a (T/T0)^b [cm^2/g, g/cm^3, K]; ideal gas of mean molecular weight mu
+LTE_Kappa_Abs_cgs           0.4
+LTE_Kappa_Scat_cgs          0
+LTE_MeanMolecularWeight     0.6

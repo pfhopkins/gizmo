@@ -1,4 +1,5 @@
 #include <mpi.h>
+#include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -456,6 +457,28 @@ void resolvedism_mass_balance_log(const char *tag)
 /* MCBAL_LOG is defined in proto.h so other translation units can call it. */
 #endif
 
+#ifdef EOS_CACHE_AUDIT
+/* Test aid (opt-in): when timesteps are set, compare each active gas cell's cached pressure with a fresh equation-of-state
+   call on a copy of the cell. A cell whose energy or density was set without refreshing its cache is counted as stale. */
+static long long eos_cache_audit_n[2] = {0, 0}; static double eos_cache_audit_worst = 0;
+static void eos_cache_audit(int report)
+{
+    for(int i : ActiveParticleList)
+    {
+        if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+        struct gas_cell_data c = CellP[i]; struct particle_data p = P[i]; set_eos_pressure(0, &p, &c);
+        double rel = fabs(CellP[i].Pressure / c.Pressure - 1); eos_cache_audit_n[0]++;
+        if(rel > 1.e-6) {eos_cache_audit_n[1]++;}
+        if(rel > eos_cache_audit_worst) {eos_cache_audit_worst = rel;}
+    }
+    if(report)
+    {
+        long long n[2]; double w; MPI_Allreduce(eos_cache_audit_n, n, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD); MPI_Allreduce(&eos_cache_audit_worst, &w, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(ThisTask == 0) {printf("EOS_CACHE_AUDIT checked=%lld stale=%lld worst_rel=%.3e\n", n[0], n[1], w);}
+    }
+}
+#endif
+
 #ifdef ENERGY_BUDGET_DIAGNOSTIC
 /*! Total gas energy, reported ONLY at full synchronization (HighestActiveTimeBin ==
     HighestOccupiedTimeBin) -- the only point where Vel and InternalEnergy share a clock and the sum is
@@ -749,6 +772,9 @@ void run(void)
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion */
+#ifdef RT_LTE_GREY
+        rt_lte_ledger_report();
+#endif
     }
 
     while(1)			/* main timestep iteration loop */
@@ -764,11 +790,17 @@ void run(void)
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
         rt_diag_ir_double_count_report();
 #endif
+#ifdef RT_OPEN_BOX_BOUNDARY
+        rt_open_boundary_report();
+#endif
 
         write_cpu_log();		/* output some CPU usage log-info (accounts for everything needed up to the current sync-point) */
 
         if((All.Ti_Current >= TIMEBASE) || (All.Time > All.TimeMax)) /* check whether we reached the final time */
         {
+#ifdef EOS_CACHE_AUDIT
+            eos_cache_audit(1);
+#endif
             if(ThisTask == 0) {printf("\nFinal time=%g reached. Simulation ends.\n", All.TimeMax);}
             restart(0); /* write a restart file to allow continuation of the run for a larger value of TimeMax */
             if(All.Ti_lastoutput != All.Ti_Current) {savepositions(All.SnapshotFileCount++);} /* make a snapshot at the final time in case none has produced at this time; this will be overwritten if All.TimeMax is increased and the run is continued */
@@ -781,6 +813,9 @@ void run(void)
            other ranks' copies only here, one step later. */
         force_flush_motion_bounds();
 
+#ifdef EOS_CACHE_AUDIT
+        eos_cache_audit(0);
+#endif
         find_timesteps();		/* find-timesteps */
 #if defined(KETJU_REGULARIZATION)  /* STARFORGE scheme: after find_timesteps */
         ketju_limit_timesteps();    /* force chain particles to shared timebin */
@@ -879,7 +914,7 @@ void run(void)
                particle still keys into a top-leaf this rank owns: a rebuild buckets by position,
                and an escaped particle's subtree is destroyed by the pseudo exchange, so its mass
                enters no rank's moments (cf. kokkos 068b4f33). Ownership drift therefore escalates
-               to a decomposition; benign steps keep the cheap rebuild. */
+               to an ownership repair or a decomposition; benign steps keep the cheap rebuild. */
             move_particles(All.Ti_Current); /* drift first, so the escape check sees the positions
                 the build will bucket (a pre-drift check misses crossings within this step);
                 idempotent, so the build's own drift is then a no-op. */
@@ -888,11 +923,21 @@ void run(void)
             if(esc_any)
             {
                 TreeOpsCount[TREEOPS_ESCALATE]++;
-#ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
-                domain_Decomposition_light(0);
-#else
-                domain_Decomposition(0, 0, 1);
+                int repaired = 0, mergesplit_done = 0;
+#ifdef DOMAIN_ESCAPE_REPAIR
+                /* Escapes are usually a handful of particles: move only those to their leaves' owners and keep
+                   the layout. A particle outside the extent (esc_any==2) needs the decomposition outright. A
+                   decline is rank-uniform and comes after the merge/split prelude, which is not repeated. */
+                if(esc_any == 1) {repaired = domain_repair_escaped_ownership(); mergesplit_done = 1;}
 #endif
+                if(!repaired)
+                {
+#ifdef DOMAIN_LIGHTWEIGHT_REPARTITION
+                    domain_Decomposition_light(0);
+#else
+                    domain_Decomposition(0, 0, !mergesplit_done);
+#endif
+                }
                 reconstructed_tree = 1;
 #ifdef KETJU_REGULARIZATION
                 ketju_mark_regions_stale();
@@ -1023,6 +1068,9 @@ void run(void)
 #endif
         ESTEP_END(ESTEP_INT_KICK2);
 
+#ifdef RT_LTE_GREY
+        rt_lte_ledger_report();
+#endif
 
         calculate_non_standard_physics();	/* source terms are here treated in a strang-split fashion */
         EB_SYNC_REPORT();
@@ -1282,9 +1330,7 @@ void calculate_non_standard_physics(void)
 #ifdef RADTRANSFER
     CPU_Step[CPU_MISC] += measure_time();
 #if defined(RT_SOURCE_INJECTION)
-#ifdef TRANSPORT_SUBCYCLE
-    if(transport_sub == 0) /* source injection only on first sub-step */
-#endif
+#ifndef TRANSPORT_SUBCYCLE /* subcycled: after the sub-step loop (below) */
     {
         int flag; flag=1;
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
@@ -1296,6 +1342,7 @@ void calculate_non_standard_physics(void)
         ESTEP_END(ESTEP_RT_INJECT);
 #endif
     }
+#endif
 #endif
 #if defined(RT_DIFFUSION_CG) /* use the CG method to solve the RT diffusion equation implicitly for all particles; do only on full timesteps, requires synchronous timestepping right now */
     if(Flag_FullStep) {All.Radiation_Ti_endstep = All.Ti_Current; rt_diffusion_cg_solve(); All.Radiation_Ti_begstep = All.Radiation_Ti_endstep;}
@@ -1351,6 +1398,16 @@ void calculate_non_standard_physics(void)
 
 #ifdef TRANSPORT_SUBCYCLE
     } /* end transport subcycle loop */
+#if defined(RT_SOURCE_INJECTION) && !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)
+    { /* the sub-steps above advanced the step that ends now: the sources' photons for the coming step are transported by the
+         sub-steps of the next sync, as the half-kick scheme does without subcycling */
+        int flag = 1;
+#if !defined(RT_INJECT_PHOTONS_DISCRETELY)
+        flag = Flag_FullStep;
+#endif
+        if(flag) {rt_source_injection();}
+    }
+#endif
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && !defined(COOLING_OPERATOR_SPLIT)
     /* zero DtInternalEnergy after the subcycle loop — the hydro work has been fully applied across all sub-steps */
     for(int idx : ActiveParticleList) {
@@ -1492,6 +1549,8 @@ void find_next_sync_point_and_drift(void)
     for(n = 0; n < TIMEBINS; n++) {bincount_loc[n] = TimeBinCount[n];}
     MPI_Allreduce(bincount_loc, bincount_glob, TIMEBINS, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
   }
+  for(n = 0; n < TIMEBINS; n++) {if(bincount_glob[n]) {break;}}
+  All.LowestOccupiedTimeBin = (n < TIMEBINS) ? n : 0;
   for(n = 0, ti_next_kick = TIMEBASE, highest_occupied_bin = 0; n < TIMEBINS; n++)
     {
       if(bincount_glob[n])
@@ -1659,6 +1718,10 @@ void make_list_of_active_particles(void)
             }
         }
     }
+    /* index order, not the order in which particles happened to join their bins: that history is not in a restart
+       file (a resume rebuilds the bin lists by index), and loops over this list are not order-blind (a neighbour
+       shared by two active cells accumulates their contributions in list order) */
+    std::sort(ActiveParticleList.begin(), ActiveParticleList.end());
 }
 
 
@@ -2029,7 +2092,7 @@ void write_cpu_log(void)
               cool_cnt_sum[0], cool_cnt_max[0], cool_cnt_sum[1], cool_cnt_max[1], cool_cnt_sum[2], cool_cnt_max[2], cool_cnt_sum[3], cool_cnt_max[3],
               cool_cnt_sum[4], cool_cnt_max[4], cool_cnt_sum[5], cool_cnt_max[5], cool_cnt_sum[6], cool_cnt_max[6], cool_cnt_sum[7], cool_cnt_max[7]);
 #endif
-      fprintf(FdCPU, "TreeOps: build=%lld refresh=%lld decomp=%lld light=%lld defer=%lld escalate=%lld rearrange=%lld condemned_walk=%lld swap_s=%.2f rearr_s=%.2f swaps=%lld\n", TreeOpsCount[TREEOPS_BUILD], TreeOpsCount[TREEOPS_REFRESH], TreeOpsCount[TREEOPS_DECOMP], TreeOpsCount[TREEOPS_DECOMP_LIGHT], TreeOpsCount[TREEOPS_DEFER], TreeOpsCount[TREEOPS_ESCALATE], TreeOpsCount[TREEOPS_REARRANGE], TreeOpsCount[TREEOPS_CONDEMNED_WALK], maint_max[0], maint_max[1], (long long) maint_max[2]);
+      fprintf(FdCPU, "TreeOps: build=%lld refresh=%lld decomp=%lld light=%lld defer=%lld escalate=%lld rearrange=%lld condemned_walk=%lld swap_s=%.2f rearr_s=%.2f swaps=%lld repair=%lld\n", TreeOpsCount[TREEOPS_BUILD], TreeOpsCount[TREEOPS_REFRESH], TreeOpsCount[TREEOPS_DECOMP], TreeOpsCount[TREEOPS_DECOMP_LIGHT], TreeOpsCount[TREEOPS_DEFER], TreeOpsCount[TREEOPS_ESCALATE], TreeOpsCount[TREEOPS_REARRANGE], TreeOpsCount[TREEOPS_CONDEMNED_WALK], maint_max[0], maint_max[1], (long long) maint_max[2], TreeOpsCount[TREEOPS_REPAIR]);
 #ifdef TREE_INTEGRITY_AUDITS
       fprintf(FdCPU, "TreeGeoAudit: audits=%lld box_excess_audits=%lld worst_excess=%.3g len %.3g h\n", (long long) geo_max[0], (long long) geo_max[1], geo_max[2], geo_max[3]);
       fprintf(FdCPU, "TreeMomAudit: audits=%lld carried_node_checks=%lld worst_carried_com=%.3g len %.3g widening worst_carried_dv=%.3g vmax_short=%lld (worst x%.3g) maxsoft_short_predicted=%lld (worst x%.3g)\n",

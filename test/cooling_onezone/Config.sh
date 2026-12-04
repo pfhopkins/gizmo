@@ -1,0 +1,7 @@
+# STARFORGE cooling without radiative transfer; the test adds SINGLE_STAR_FB_RAD for the radiative-transfer variant.
+SINGLE_STAR_STARFORGE_DEFAULTS
+MAGNETIC
+COOLING
+BOX_PERIODIC
+GRAVITY_NOT_PERIODIC
+ADAPTIVE_TREEFORCE_UPDATE=0.0625

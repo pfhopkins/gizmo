@@ -703,6 +703,9 @@ double evaluate_time_since_t_initial_in_Gyr(double t_initial);
 int hbt_next_catalogue_only_number(double scheduled);
 #endif
 #ifdef GALSF
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+void init_fresh_sink_ids(void);
+#endif
 int is_particle_single_star_eligible(long i);
 #ifdef GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL
 int sf_channel_for_cell(int i);
@@ -815,7 +818,7 @@ void star_direct_gravity_free_table(void);
 double single_star_feedback_velocity_fortimestep(int n);
 #endif
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt);
+void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt, int allow_stage_change = 1);
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
 double ps_polytropic_index(int stage, double mdot, double mass);
 double ps_rhoc(double m, double n_ad, double r);
@@ -856,6 +859,10 @@ double get_min_allowed_dustIRrad_temperature(void);
 double get_rt_ir_lambdadust_effective(double T, double rho, double *nH0_guess, double *ne_guess, int target, int update_Tdust);
 double dust_dE_cooling(int i, double Tgas, double Tdust, double *Tdust_fixedpoint_1, double *Tdust_fixedpoint_2, struct particle_data *pp, struct gas_cell_data *cell);
 double rt_ir_lambdadust(int i, double Tgas, struct particle_data *pp, struct gas_cell_data *cell);
+#ifdef COOLING
+double rt_ir_gas_exchange_rate(int i, double T_gas, double w, struct particle_data *pp, struct gas_cell_data *cell);
+extern thread_local double Lambda_IR_gas_exchange_last; /* the exchange term of the most recent CoolingRate call for a cell (lambda-type) */
+#endif
 #endif
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING) || (defined(RT_CHEM_PHOTOION) && defined(GALSF))
@@ -1197,6 +1204,9 @@ size_t my_fwrite(void *ptr, size_t size, size_t nmemb, FILE * stream);
 size_t my_fread(void *ptr, size_t size, size_t nmemb, FILE * stream);
 void mpi_printf(const char *fmt, ...);
 void open_outputfiles(void);
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+void open_sn_details_log(void);
+#endif
 void write_outputfiles_header(void);
 void peano_hilbert_order(void);
 double pot_integrand(double xx);
@@ -1281,6 +1291,12 @@ double chimes_ion_luminosity(double stellar_age, double stellar_mass);
 int rt_get_source_luminosity_chimes(int i, int mode, double *lum, double *chimes_lum_G0, double *chimes_lum_ion, struct particle_data *pp, struct gas_cell_data *cell);
 #endif
 int rt_get_source_luminosity(int i, int mode, double *lum, struct particle_data *pp, struct gas_cell_data *cell);
+#ifdef RT_LTE_GREY
+double rt_lte_gas_temperature(double u, double rho);
+double rt_lte_kappa(int which, double rho, double T);
+double rt_lte_exchange(int i, double E, double dt, int mode, struct gas_cell_data *cell);
+void rt_lte_ledger_report(void);
+#endif
 int rt_get_donation_target_bin(int bin);
 int rt_get_lum_band_stellarpopulation(int i, int mode, double *lum, struct particle_data *pp, struct gas_cell_data *cell);
 int rt_get_lum_band_agn(int i, int mode, double *lum, struct particle_data *pp, struct gas_cell_data *cell);
@@ -1298,6 +1314,12 @@ double rt_absorb_frac_albedo(int j, int k_freq, struct particle_data *pp, struct
 double rt_absorption_rate(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 double rt_diffusion_coefficient(int i, int k_freq, struct gas_cell_data *cell);
 void rt_eddington_update_calculation(int j, struct gas_cell_data *cell);
+#ifdef RT_CONSERVATIVE_EXCHANGE
+void rt_exchange_bookings_begin(void); /* exchanges booked for a neighbour during a flux pass are applied after it, in a fixed order */
+void rt_exchange_book(int j, const Vec3<MyDouble>& key, const double *dE);
+void rt_exchange_book(int j, const MyDouble *key, const double *dE);
+void rt_exchange_apply_bookings(void);
+#endif
 void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
 void rt_diag_ir_double_count_report(void);
@@ -1312,7 +1334,7 @@ enum {RT_DIAG_SC_DEU, RT_DIAG_SC_Q, RT_DIAG_SC_DTIE, RT_DIAG_SC_DTIE_CODE, RT_DI
       RT_DIAG_SC_N_TOUSE_POS, RT_DIAG_SC_N_COOL, RT_DIAG_SC_DC_ABS_IR, RT_DIAG_SC_DC_ABS_NONIR, RT_DIAG_SC_DC_EMIT, RT_DIAG_SC_DC_COUPLE,
       RT_DIAG_SC_DK_REEMIT, RT_DIAG_SC_DK_EMIT_IMPLIED, RT_DIAG_SC_DK_COUPLE_IMPLIED, RT_DIAG_SC_M_COOL, RT_DIAG_SC_MT_GAS,
       RT_DIAG_SC_MT_DUST_COOL, RT_DIAG_SC_MT_RAD, RT_DIAG_SC_M_KICK, RT_DIAG_SC_MT_DUST_KICK, RT_DIAG_SC_MT_GAS_KICK, RT_DIAG_SC_KICK_DU,
-      RT_DIAG_SC_KICK_DERAD, RT_DIAG_SC_DTIE_DISCARD, RT_DIAG_SC_DEPOSIT_K1, RT_DIAG_SC_DEPOSIT_K2, RT_DIAG_NSC};
+      RT_DIAG_SC_KICK_DERAD, RT_DIAG_SC_DTIE_DISCARD, RT_DIAG_SC_DEPOSIT_K1, RT_DIAG_SC_DEPOSIT_K2, RT_DIAG_SC_IR_EXCHANGE, RT_DIAG_NSC};
 void rt_diag_sc(int idx, double v);
 extern int rt_diag_kick_mode; /* do_the_kick's mode: 0 = opening half-kick, 1 = closing */
 /* terms of the most recent CoolingRate call for a cell, erg cm^3 s^-1 (lambda-type: positive = gas cooling); after DoCooling
@@ -1326,6 +1348,7 @@ extern thread_local struct rt_diag_cool_terms rt_diag_cr;
 void rt_source_injection(void);
 #endif
 MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust);
+double dust_opacity_zone_clip(double Tdust, double Ttarget);
 
 #ifdef TRANSPORT_SUBCYCLE
 void transport_subcycle_build_cache(void);
@@ -1343,6 +1366,10 @@ void rt_set_simple_inits(int RestartFlag);
 void rt_init_intensity_directions(void);
 #endif
 void rt_get_lum_gas(int target, double *je, struct particle_data *pp, struct gas_cell_data *cell);
+#ifdef RT_OPEN_BOX_BOUNDARY
+void rt_open_boundary_tally(int k, double de_out, double de_in);
+void rt_open_boundary_report(void);
+#endif
 #ifdef RT_ISRF_BACKGROUND
 void rt_apply_boundary_conditions(int i, struct particle_data *pp, struct gas_cell_data *cell);
 void get_background_isrf_urad(int i, double *urad);

@@ -20,6 +20,11 @@
 #include <gsl/gsl_math.h>
 
 #include "../declarations/allvars.h"
+
+/* OPENMP is a plain switch; the thread count comes from OMP_NUM_THREADS at run time, and a value given to it is ignored */
+#if defined(OPENMP) && ((OPENMP+0) != 0)
+#warning "OPENMP=<n> is deprecated and its value is ignored: give the plain OPENMP flag and set OMP_NUM_THREADS"
+#endif
 #include "../core/proto.h"
 
 

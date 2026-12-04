@@ -57,22 +57,22 @@ Verified by round-tripping the elements out of the IC: a, e and *i* recover to 6
 
 ## What is asserted
 
-**One thing:** |E/E₀ − 1| below `MAX_DE_OVER_E` = 1.7e-4, as a per-outer-orbit median envelope.
+|E/E₀ − 1| below `MAX_DE_OVER_E` = 1.7e-4, as a per-outer-orbit median envelope.
 That is 3× the 5.66e-5 measured on this configuration, and it bounds gross breakage only.
+For the nbody_accuracy variant, also the COM-drift ceiling described below.
 
-COM drift, growth exponents and the inner semi-major axis are **printed and saved** to
+Growth exponents, the inner semi-major axis and (in the default variant) the COM drift are **printed and saved** to
 `summary_<variant>.npz`, not judged.
 
-> **This test does not currently guard the source-prediction fix — and nothing in the committed
-> suite does.** What discriminated the defect here was the secular growth exponent on the COM
-> drift — t^+0.95 defective vs t^+0.55 fixed, across a 0.85 threshold — which the defect *passed*
-> on magnitude while failing on trend. That check was calibrated on a configuration this IC no
-> longer produces and has been removed pending recalibration. It cannot be delegated:
-> `test/binary`'s pair shares a timebin so the prediction never fires there, and `test/fewbody`'s
-> 10% ceiling passes fixed and unfixed code alike. The evidence for the fix lives off-suite — the
-> fewbody per-problem medians (2.09×/2.44×), the production seed4 A/B (22× leak suppression), and
-> the M2e3 survey. Restoring an in-suite guard means recalibrating the drift-exponent check on
-> this configuration.
+> **The nbody_accuracy variant guards the source-prediction fix** through `MAX_COM_DRIFT_NBODY_ACCURACY` = 3.0e-4,
+> a ceiling on the COM-drift band maximum. Measured over 50 outer orbits with and without the prediction: 1.73e-4
+> against 5.29e-4 at this test's eta = 1.25e-3, and 1.32e-4 / 2.94e-4 at 1.0e-3, 2.83e-4 / 8.94e-4 at 1.6e-3. Nothing
+> else in the suite does: in the default variant neither the drift (1.09e-4 with, 0.93e-4 without at eta 1.0e-3) nor
+> its growth exponent (t^+0.45 with, t^+1.29 without at 1.25e-3, but t^+1.26 with at 1.6e-3) separates the two once eta
+> moves by 20%, which is why the old exponent check is not restored; `test/binary`'s pair shares a timebin so the
+> prediction never fires there; `test/fewbody`'s 10% ceiling passes fixed and unfixed code alike. Further evidence for
+> the fix lives off-suite: the fewbody per-problem medians (2.09×/2.44×), the production seed4 A/B (22× leak
+> suppression), and the M2e3 survey.
 
 An integration-order sweep was also removed. Its KDK control measured leapfrog converging at
 dt^3.4 — above leapfrog's 2nd-order ceiling, therefore impossible — so the metric was not

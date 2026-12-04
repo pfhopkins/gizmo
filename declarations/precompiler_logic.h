@@ -40,6 +40,9 @@
 #ifdef NOGRAVITY
 #define SELFGRAVITY_OFF
 #endif
+#if defined(FREEZE_HYDRO_FULL) && !defined(FREEZE_HYDRO)
+#define FREEZE_HYDRO
+#endif
 #define DO_PREPROCESSOR_EXPAND_(VAL)  VAL ## 1
 #define EXPAND_PREPROCESSOR_(VAL)     DO_PREPROCESSOR_EXPAND_(VAL) /* checks for a NON-ZERO value of this parameter */
 #define CHECK_IF_PREPROCESSOR_HAS_NUMERICAL_VALUE_(VAL) !(EXPAND_PREPROCESSOR_(VAL) == 1) /* returns True if a non-zero int value of VAL is set */
@@ -567,6 +570,7 @@
 #define STARFORGE_FEEDBACK_TRACERS 3 // 0 for jets, 1 for winds, 2 for SNe
 #define TURB_DIFF_METALS
 #define TURB_DIFF_METALS_LOWORDER
+#define TURB_DIFF_METALS_EXACT_CONSERVATION // spawned cells sit far below their neighbours' timesteps, where the unpaired exchange loses scalar mass
 #endif
 #ifdef SINGLE_STAR_FB_RAD
 #define SINGLE_STAR_RT_DEFAULTS
@@ -621,6 +625,14 @@
      tree on Bate-type runs (deep-bin disks around sinks) and the bundle regresses there (1.02-1.04x). Changes the layout.
    - HYDRO_PAIR_ONCE (opt out: HYDRO_PAIR_ONCE_OFF), pure-MPI MFM builds only: see its definition below (after the hydro
      and threading flags are final).
+   - REARRANGE_INCREMENTAL_TIMEBINS (opt out: REARRANGE_INCREMENTAL_TIMEBINS_OFF): mid-step rearranges (sink swallow and
+     spawn cleanup) relink only the slots they move. Changes the order of the active list, so results change as a
+     reordered summation does. Alone, one Genoa node, 48x1 per socket, full cycle, both socket orders, repeated: M2e4
+     stress case 0.987, M2e4 production without RT 0.988, Bate et al. 2003 M50 after sink formation (9 sinks) 0.965.
+   - DOMAIN_KEEP_BOUNDARIES=0.5 (opt out: DOMAIN_KEEP_BOUNDARIES_OFF), with DOMAIN_KEEP_OWNERS: segment ends snap to the
+     standing owner changes, so a decomposition moves fewer particles. Pays where ranks hold many segments: M2e4 stress
+     case on one Genoa node (62 segments per rank) 0.977, both socket orders, repeated, half the particles exchanged per
+     decomposition. At ~9 segments per rank (Bate et al. 2003 M50) it snaps a few segment ends and changes nothing measurable.
    Measured: wall over one full top-level timestep cycle, time-matched, vs the same code with STARFORGE_OPTIMIZATIONS_OFF
    on the same nodes; pairs repeated with the order swapped.
      one Genoa node, 48x1 per socket:  STARFORGE M2e4 stress case 0.810/0.805; M2e4 production without RT 0.858/0.862;
@@ -640,6 +652,12 @@
 #endif
 #if defined(DOMAIN_FREQ_WEIGHT) && !defined(DOMAIN_FREQ_WEIGHT_SPLIT_ONLY) && !defined(DOMAIN_FREQ_WEIGHT_SPLIT_ONLY_OFF)
 #define DOMAIN_FREQ_WEIGHT_SPLIT_ONLY
+#endif
+#if !defined(REARRANGE_INCREMENTAL_TIMEBINS) && !defined(REARRANGE_INCREMENTAL_TIMEBINS_OFF)
+#define REARRANGE_INCREMENTAL_TIMEBINS
+#endif
+#if defined(DOMAIN_KEEP_OWNERS) && !defined(DOMAIN_KEEP_BOUNDARIES) && !defined(DOMAIN_KEEP_BOUNDARIES_OFF) && !(defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)) /* domain.cc drops KEEP_OWNERS there */
+#define DOMAIN_KEEP_BOUNDARIES 0.5
 #endif
 #endif // STARFORGE_OPTIMIZATIONS
 
@@ -680,6 +698,9 @@
 #define METALS  // metals should be active for stellar return
 #define SINK_PARTICLES // need to have sink particles active since these are our sink particles
 #define SINK_INTERACT_ON_GAS_TIMESTEP // BH-gas interactions (feedback and accretion) occur with frequency set by the gas timestep
+#if !defined(DOMAIN_ESCAPE_REPAIR) && !defined(DISABLE_DOMAIN_ESCAPE_REPAIR)
+#define DOMAIN_ESCAPE_REPAIR // a tree rebuild that finds particles in other ranks' top-leaves moves just those, rather than decomposing
+#endif
 #define SINK_CALC_DISTANCES // calculate distance to nearest sink in gravity tree
 
 #ifdef SINGLE_STAR_ACCRETION // figure out flags needed for the chosen sink accretion model
@@ -1206,6 +1227,9 @@
 #if defined(RT_M1)
 #define RT_EVOLVE_FLUX // evolve flux moment [not just energy moment assumed by FLD/OTVET]
 #endif
+#if defined(RT_OPEN_BOX_BOUNDARY) && (!defined(BOX_PERIODIC) || !defined(RT_EVOLVE_FLUX) || defined(BOX_SHEARING) || defined(RT_EVOLVE_INTENSITIES))
+#error "RT_OPEN_BOX_BOUNDARY needs BOX_PERIODIC and the M1 solver (RT_EVOLVE_FLUX), and does not handle shearing boxes or RT_EVOLVE_INTENSITIES"
+#endif
 
 /* options for direct/exact Jiang et al. method for direct evolution on an intensity grid */
 #if defined(RT_LOCALRAYGRID)
@@ -1225,6 +1249,14 @@
 /* enable radiation pressure forces unless they have been explicitly disabled */
 #if defined(RADTRANSFER) && !defined(RT_DISABLE_RAD_PRESSURE) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
 #define RT_RAD_PRESSURE_FORCES
+#endif
+#if defined(FREEZE_HYDRO_FULL) && defined(RT_RAD_PRESSURE_FORCES)
+#if !defined(RT_EVOLVE_FLUX) || defined(RT_RADPRESSURE_IN_HYDRO)
+#error "FREEZE_HYDRO_FULL records the radiation momentum only for the M1 force and the injection kick: use RT_M1, or RT_DISABLE_RAD_PRESSURE"
+#endif
+#ifndef RT_RAD_PRESSURE_OUTPUT
+#define RT_RAD_PRESSURE_OUTPUT /* keeps the radiation force out of HydroAccel, so the kick can record it */
+#endif
 #endif
 
 #ifdef RT_SOURCE_INJECTION
@@ -1370,6 +1402,17 @@
 #endif
 
 
+#if defined(RT_GREY_ABSORBER_TEST) && !defined(RT_GENERIC_USER_FREQ)
+#define RT_GENERIC_USER_FREQ /* the grey test band */
+#endif
+#if defined(RT_LTE_GREY) /* one grey band in LTE with an ideal gas: no thermochemistry, no other bands */
+#if !defined(RT_M1) || defined(COOLING) || defined(GALSF) || defined(RT_GREY_ABSORBER_TEST) || defined(RT_INFRARED) || defined(RT_CHEM_PHOTOION) || defined(RT_NUV) || defined(RT_OPTICAL_NIR) || defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER) || defined(RT_FREEFREE) || defined(RT_SOFT_XRAY) || defined(RT_HARD_XRAY) || defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(RT_ISRF_BACKGROUND) || defined(EOS_GAMMA_VARIABLE) || defined(TRANSPORT_SUBCYCLE)
+#error "RT_LTE_GREY needs RT_M1 and is its own band: not with COOLING, GALSF, TRANSPORT_SUBCYCLE, a variable adiabatic index, or any other radiation band"
+#endif
+#ifndef RT_GENERIC_USER_FREQ
+#define RT_GENERIC_USER_FREQ /* the LTE band */
+#endif
+#endif
 #ifndef RT_GENERIC_USER_FREQ
 #define RT_FREQ_BIN_GENERIC_USER_FREQ (RT_FREQ_BIN_FREEFREE+0)
 #else
@@ -1386,6 +1429,22 @@
 #endif
 
 #define N_RT_FREQ_BINS (RT_FREQ_BIN_INFRARED+1)
+
+/* radiation energy exchanged between neighbours is booked as energy for both cells, by the one on the shorter step, and applied
+   by the kicks, so the exchange conserves energy across timebins (rt_diffusion_explicit.h, rt_update_driftkick). Intensities have
+   their own loop and are not covered. Under TRANSPORT_SUBCYCLE the sub-step loop books over the sub-steps and each sub-step kick
+   applies all that is booked. Opt out: RT_CONSERVATIVE_EXCHANGE_OFF. */
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY) && !defined(RT_EVOLVE_INTENSITIES) && !defined(RT_CONSERVATIVE_EXCHANGE_OFF)
+#define RT_CONSERVATIVE_EXCHANGE
+#endif
+#ifdef RT_CONSERVATIVE_EXCHANGE
+#ifdef TRANSPORT_SUBCYCLE
+#define RT_EXCHANGE_OPEN_FRAC 0    /* fraction of what a cell active now receives that waits for its opening half-kick */
+#else
+#define RT_EXCHANGE_OPEN_FRAC 0.5
+#endif
+#define RT_EXCHANGE_NBOOK (N_RT_FREQ_BINS+1) /* per booking: energy per band and the T-weighted IR term */
+#endif
 
 #endif // #if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
 

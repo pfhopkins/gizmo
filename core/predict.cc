@@ -105,6 +105,9 @@ void reconstruct_timebins(void)
  *  node's hmax) grows by force_drift_node's uncapped rule instead. */
 double drift_divv_factor(int i, double dt_drift)
 {
+#ifdef FREEZE_HYDRO_FULL
+    if(P[i].Type == 0) {return 0;} /* frozen gas keeps its density and kernel size */
+#endif
     const double divv_fac_max = 0.3;
     double divv_fac = P[i].Particle_DivVel * dt_drift;
     if(divv_fac > +divv_fac_max) divv_fac = +divv_fac_max;
@@ -198,6 +201,7 @@ void drift_particle(int i, integertime time1)
         {
             double dt_gravkick, dt_gravkick_pm, dt_hydrokick, dt_entr;
             dt_entr = dt_hydrokick = (time1 - time0) * unit_integertime_in_physical(i);
+#ifndef FREEZE_HYDRO_FULL /* frozen gas keeps its velocity */
             dt_gravkick = get_gravkick_factor(time0, time1, i, 0);
             
 #ifdef PMGRID
@@ -212,6 +216,7 @@ void drift_particle(int i, integertime time1)
 #endif
 #ifdef RT_RAD_PRESSURE_OUTPUT
             CellP[i].VelPred += CellP[i].Rad_Accel * (All.cf_atime * dt_hydrokick);
+#endif
 #endif
             
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -240,7 +245,7 @@ void drift_particle(int i, integertime time1)
             if(erad_tot > 0)
             {
                 int_e_min=DMAX(0.025*CellP[i].InternalEnergyPred, u_floor); tot_e_min=0.025*(erad_tot/rsol_fac+CellP[i].InternalEnergyPred*P[i].Mass);
-                enew=DMAX(erad_tot/rsol_fac+etmp*P[i].Mass,tot_e_min); etmp=(enew-erad_tot/rsol_fac)/P[i].Mass; if(etmp<int_e_min) {dErad=rsol_fac*(etmp-int_e_min); etmp=int_e_min;}
+                enew=DMAX(erad_tot/rsol_fac+etmp*P[i].Mass,tot_e_min); if(enew > erad_tot/rsol_fac+etmp*P[i].Mass) {etmp=(enew-erad_tot/rsol_fac)/P[i].Mass;} /* only where the floor binds, as in the kick */ if(etmp<int_e_min) {dErad=rsol_fac*(etmp-int_e_min); etmp=int_e_min;}
                 if(dErad<-0.975*erad_tot) {dErad=-0.975*erad_tot;} CellP[i].InternalEnergyPred = etmp; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {CellP[i].Rad_E_gamma_Pred[kfreq] *= 1 + dErad/erad_tot;}
             } else {
                 CellP[i].InternalEnergyPred = internal_energy_positivity_catch(CellP[i].InternalEnergyPred, etmp, u_floor);
@@ -359,6 +364,9 @@ void do_box_wrapping(void)
             while(P[i].Pos[j] < 0)
             {
                 P[i].Pos[j] += boxsize[j];
+#if defined(HERMITE_INTEGRATION) && !defined(GRAVITY_NOT_PERIODIC) && !defined(BOX_SHEARING)
+                if((1 << P[i].Type) & HERMITE_INTEGRATION) {P[i].OldPos[j] += boxsize[j];} /* the end-of-step Hermite passes rebuild Pos from this step base, and would undo the wrap (not done for a shearing box, where the base would need the shear offsets of its own time) */
+#endif
 #ifdef BOX_SHEARING
                 if(j==0)
                 {
@@ -382,6 +390,9 @@ void do_box_wrapping(void)
             while(P[i].Pos[j] >= boxsize[j])
             {
                 P[i].Pos[j] -= boxsize[j];
+#if defined(HERMITE_INTEGRATION) && !defined(GRAVITY_NOT_PERIODIC) && !defined(BOX_SHEARING)
+                if((1 << P[i].Type) & HERMITE_INTEGRATION) {P[i].OldPos[j] -= boxsize[j];}
+#endif
 #ifdef BOX_SHEARING
                 if(j==0)
                 {

@@ -386,6 +386,9 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 #endif
             do_entropy = 0;
             if(0.01*e_potential > e_thermal) {do_entropy=1;}
+#ifdef FREEZE_HYDRO_FULL
+            do_entropy = 0; /* frozen gas: no adiabatic compression term */
+#endif
             // note that for the Zeldovich problem, either the gravity or kinetic energy switch is sufficient for good resolution;
             //  both are not needed. we find slightly cleaner results on that test keeping the gravity and removing the KE switch
             
@@ -411,7 +414,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
             }
 #endif // closes ENERGY_ENTROPY_SWITCH_IS_ACTIVE
             
-#ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
+#if defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) && !defined(FREEZE_HYDRO_FULL) /* frozen gas keeps its density */
             CellP[i].Density_ExplicitInt *= exp(-DMIN(1.5,DMAX(-1.5,P[i].Particle_DivVel*All.cf_a2inv * dt_hydrokick))); /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */
             if(CellP[i].KernelDensityForVolumeRelaxation > 0 && isfinite(CellP[i].KernelDensityForVolumeRelaxation)) {double drho2 = CellP[i].Gradients.Density.norm_sq(); /* the evolved density evolves back to the explicit density on a relaxation time of order the sound-crossing or tension wave-crossing time across the density gradient length */
                 if(drho2>0 && CellP[i].Density_ExplicitInt>0 && CellP[i].Density>0) {
@@ -438,7 +441,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
             if(erad_tot > 0) // do some checks if this helps or hurts (identical setup in predict) - seems relatively ok for now, in new form
             {
                 demin=DMAX(0.025*CellP[i].InternalEnergy, u_floor); emin=0.025*(erad_tot/rsol_fac + CellP[i].InternalEnergy*P[i].Mass); enew=DMAX(erad_tot/rsol_fac + dEnt*P[i].Mass, emin);
-                dEnt=(enew - erad_tot/rsol_fac) / P[i].Mass; if(dEnt < demin) {dErad=rsol_fac*(dEnt-demin); dEnt=demin;}
+                if(enew > erad_tot/rsol_fac + dEnt*P[i].Mass) {dEnt=(enew - erad_tot/rsol_fac) / P[i].Mass;} /* only where the floor binds: recomputing dEnt from enew keeps about 1e-16 of the radiation energy/(c_r/c) as its error */ if(dEnt < demin) {dErad=rsol_fac*(dEnt-demin); dEnt=demin;}
                 if(dErad<-0.975*erad_tot) {dErad=-0.975*erad_tot;} CellP[i].InternalEnergy = dEnt; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {CellP[i].Rad_E_gamma[kfreq] *= 1 + dErad/erad_tot;}
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(RT_INFRARED)
                 rt_diag_sc(RT_DIAG_SC_KICK_DERAD, dErad);
@@ -500,6 +503,15 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
              * that pulls chain members apart and unbinds nominally circular binaries. */
             dp += P[i].GravAccel * (mass_pred * dt_gravkick);
         }
+#ifdef FREEZE_HYDRO_FULL
+        if(P[i].Type==0) /* frozen gas keeps its velocity: no force is applied, the radiation force's momentum is recorded */
+        {
+#ifdef RT_RAD_PRESSURE_OUTPUT
+            CellP[i].FrozenRadMom_Force += CellP[i].Rad_Accel * (mass_pred * All.cf_atime * dt_hydrokick);
+#endif
+            dp = {};
+        }
+#endif
 #ifdef HERMITE_INTEGRATION
         // we augment this to a whole-step kick for the initial Hermite prediction step, which is done alongside the first half-step kick.
         if((1<<P[i].Type) & HERMITE_INTEGRATION)

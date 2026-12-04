@@ -16,6 +16,7 @@ from matplotlib import pyplot as plt
 import h5py
 
 from meshoid import Meshoid
+from gizmo.test import build_gizmo_for_test, download_test_files, mpi_launch_command, write_params_with_overrides
 from gizmo.test import build_and_run_test, default_mpi_ranks, flush_colorbar, assert_final_time, get_final_snapshot, default_omp_threads, variant_output_dir, assert_energy_conserved
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -149,3 +150,57 @@ def test_evrard(num_mpi_ranks, num_omp_threads, extra_config_flags, request):
     # certain check here, since ADAPTIVE_GRAVSOFT_FORGAS evolves the softening and the potential is then
     # not a fixed functional of the configuration. A baseline failure is the setup, not a regression.
     assert_energy_conserved(test_name, extra_config_flags, tol=0.1, include_potential=True)
+
+
+def test_evrard_resume_with_longer_timemax():
+    """A restartfile (flag 1) resume with TimeMax raised continues the run unchanged.
+
+    Raising TimeMax by a power of two coarsens the integer timeline without moving any step boundary, so the
+    resumed run must reproduce a resume with TimeMax unchanged, bit for bit. The restart files are written after
+    the first step, when only the shortest occupied timebin is synchronised; MaxSizeTimestep is lifted from the
+    test's value so that the cells are spread over several bins by then. If the set of synchronised bins is not
+    carried over to the coarsened timeline, cells in the middle of a step are treated as active on resume
+    (measured: 20966 cells instead of 3, and velocities 32% rms off at t = 0.02)."""
+    import shutil
+    import subprocess
+    from glob import glob
+
+    test_name, ranks, t0 = "evrard", default_mpi_ranks(), 0.05
+    build_gizmo_for_test(test_name)
+    common = {"TimeBetSnapshot": 0.02, "MaxSizeTimestep": 0.05, "CpuTimeBetRestartFile": 1e6}
+    cwd = os.getcwd()
+    os.chdir(f"test/{test_name}")
+    try:
+        download_test_files(test_name)
+        for d in glob("output_resume_*"):
+            shutil.rmtree(d)
+
+        def gizmo(tag, restart_flag, **overrides):
+            params = write_params_with_overrides(f"{test_name}.params", {**common, "OutputDir": f"output_resume_{tag}", **overrides})
+            with open(f"test_{test_name}_resume_{tag}.out", "w") as out:
+                rc = subprocess.run(mpi_launch_command(ranks) + ["./GIZMO", params, str(restart_flag)], stdout=out,
+                                    stderr=subprocess.STDOUT, timeout=1800).returncode
+            assert rc == 0, f"GIZMO exited with {rc} in the '{tag}' run"
+
+        gizmo("start", 0, TimeMax=t0, TimeLimitCPU=1e-6)  # stops, with restart files, after its first step
+        for tag, tmax in (("same", t0), ("longer", 4 * t0)):
+            shutil.copytree("output_resume_start", f"output_resume_{tag}")
+            gizmo(tag, 1, TimeMax=tmax, TimeLimitCPU=1e6)
+    finally:
+        os.chdir(cwd)
+
+    def load(tag, n):
+        with h5py.File(f"test/{test_name}/output_resume_{tag}/snapshot_{n:03d}.hdf5", "r") as F:
+            g = F["PartType0"]
+            order = np.argsort(g["ParticleIDs"][:])
+            return [g[k][:][order] for k in ("Coordinates", "Velocities", "InternalEnergy")]
+
+    for n in (1, 2):  # t = 0.02 and 0.04, mid-run snapshots of both
+        same, longer = load("same", n), load("longer", n)
+        v_rms = np.sqrt((same[1] ** 2).sum(axis=1).mean())
+        dv = np.sqrt(((longer[1] - same[1]) ** 2).sum(axis=1).mean()) / v_rms
+        print(f"snapshot {n}: rms |dv| / v_rms = {dv:.3e}, max |dx| = {np.abs(longer[0] - same[0]).max():.3e}, "
+              f"max |du/u| = {np.abs(longer[2] / same[2] - 1).max():.3e}")
+        assert all(np.array_equal(a, b) for a, b in zip(same, longer)), (
+            f"snapshot {n} of the resume with TimeMax x4 differs from the resume with TimeMax unchanged "
+            f"(rms velocity difference {dv:.3e} of v_rms)")

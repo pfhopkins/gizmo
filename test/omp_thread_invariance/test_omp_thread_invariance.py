@@ -24,7 +24,8 @@ TEST_NAME = "omp_thread_invariance"
 TEST_DIR = f"test/{TEST_NAME}"
 N_METAL_SPECIES = 14  # 1 + STARFORGE_FEEDBACK_TRACERS in Config.sh
 MAX_THREADS = 8
-SCHEMES = {"mfm": (), "mfv": ("HYDRO_MESHLESS_FINITE_VOLUME",)}  # Config.sh leaves the default, MFM
+SCHEMES = {"mfm": (), "mfv": ("HYDRO_MESHLESS_FINITE_VOLUME",),  # Config.sh leaves the default, MFM
+           "mfm_exact": ("TURB_DIFF_METALS_EXACT_CONSERVATION",)}  # neighbour shares go through a pending buffer
 MASS_RTOL = 1e-12
 
 

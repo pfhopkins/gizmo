@@ -19,34 +19,12 @@ import shlex
 from gizmo.test import default_mpi_ranks, build_gizmo_for_test, download_test_files, mpi_launch_command
 
 
-# Common Config.sh flags shared by all variants
-_BASE_FLAGS = [
-    "HYDRO_MESHLESS_FINITE_MASS",
-    "BOX_PERIODIC",
-    "BOX_SPATIAL_DIMENSION=2",
-    "OUTPUT_BFIELD_DIVCLEAN_INFO",
-    "MAGNETIC",
-    "SELFGRAVITY_OFF",
-    "INPUT_IN_DOUBLEPRECISION",
-    "OUTPUT_IN_DOUBLEPRECISION",
-    "DEVELOPER_MODE",
-]
-
-# Per-variant extra flags
+# Per-variant flags, appended by the harness to the flags all variants share (test/field_loop/Config.sh)
 _VARIANT_EXTRA_FLAGS = {
     "Base": [],
     "CG":   ["MHD_CONSTRAINED_GRADIENT=1"],
     "MG":   ["MHD_MODIFIED_GRADIENT"],
 }
-
-
-def _write_config(test_dir, variant):
-    """Write a Config.sh for the given variant into the test directory."""
-    flags = _BASE_FLAGS + _VARIANT_EXTRA_FLAGS[variant]
-    config_path = os.path.join(test_dir, "Config.sh")
-    with open(config_path, "w") as f:
-        for flag in flags:
-            f.write(flag + "\n")
 
 
 def _run_variant(test_name, variant, num_mpi_ranks, num_omp_threads):
@@ -58,12 +36,10 @@ def _run_variant(test_name, variant, num_mpi_ranks, num_omp_threads):
     if os.path.isdir(output_dir):
         shutil.rmtree(output_dir)
 
-    # write variant-specific Config.sh
-    _write_config(test_dir, variant)
-
-    # patch the params file to use the variant-specific output directory
+    # per-variant params file with the variant's output directory, generated under params/ (not tracked)
     params_src = os.path.join(test_dir, f"{test_name}.params")
-    params_variant = os.path.join(test_dir, f"{test_name}_{variant}.params")
+    params_variant = os.path.join(test_dir, "params", f"{test_name}_{variant}.params")
+    os.makedirs(os.path.dirname(params_variant), exist_ok=True)
     with open(params_src, "r") as f:
         params_text = f.read()
     params_text = params_text.replace("OutputDir                          output",
@@ -71,8 +47,8 @@ def _run_variant(test_name, variant, num_mpi_ranks, num_omp_threads):
     with open(params_variant, "w") as f:
         f.write(params_text)
 
-    # build
-    build_gizmo_for_test(test_name, num_omp_threads)
+    # build: the shared flags from Config.sh plus this variant's
+    build_gizmo_for_test(test_name, num_omp_threads, tuple(_VARIANT_EXTRA_FLAGS[variant]))
 
     # rename binary so variants don't clobber each other
     gizmo_src = os.path.join(test_dir, "GIZMO")
@@ -89,7 +65,7 @@ def _run_variant(test_name, variant, num_mpi_ranks, num_omp_threads):
     from os import environ
     if num_omp_threads > 0:
         environ["OMP_NUM_THREADS"] = str(num_omp_threads)
-    params_basename = f"{test_name}_{variant}.params"
+    params_basename = os.path.join("params", f"{test_name}_{variant}.params")
     launch = shlex.join(mpi_launch_command(num_mpi_ranks, num_omp_threads) + [f"./GIZMO_{variant}", params_basename, "0"])
     os.system(f"{launch} 1>test_{test_name}_{variant}.out 2>test_{test_name}_{variant}.err")
     os.chdir("../../")

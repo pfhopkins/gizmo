@@ -251,7 +251,8 @@ def test_wind_singlestar(request, num_mpi_ranks, num_omp_threads, Mdot_vw, res, 
         # Not strict: mode 2 injects stochastically, so the size of the miss varies between runs and
         # a strict marker would make the suite flaky rather than informative.
         request.node.add_marker(pytest.mark.xfail(
-            reason="mode-2 local injection over-delivers energy per unit mass by ~25%", strict=False))
+            reason="mode-2 local injection over-delivers energy per unit mass by ~25%", strict=False,
+            raises=AssertionError))  # a run that crashes or stops early is not the known miss
     Mdot, v_w = Mdot_vw
     L_w = wind_luminosity_code(Mdot, v_w)
 
@@ -262,27 +263,11 @@ def test_wind_singlestar(request, num_mpi_ranks, num_omp_threads, Mdot_vw, res, 
 
     generate_ics(res=res)
 
-    # Set Sink_outflow_particlemass = 1e-2 * gas mass resolution
+    # Sink_outflow_particlemass = 1e-2 * gas mass resolution, through a generated override file so that the
+    # tracked params file is never rewritten (a killed run used to leave it modified)
     m_gas = 50000.0 / res**3
-    params_file = TEST_DIR / f"{TEST_NAME}.params"
-    params_text = params_file.read_text()
-    import re
-
-    params_text = re.sub(
-        r"Sink_outflow_particlemass\s+\S+",
-        f"Sink_outflow_particlemass {1e-2 * m_gas:.6g}",
-        params_text,
-    )
-
-    # The params file is tracked, so restore it afterwards rather than leaving this run's rewritten
-    # Sink_outflow_particlemass behind for the next run or for a manual invocation. GIZMO records what
-    # it actually used in <name>.params-usedvalues, so provenance is kept.
-    original_params = params_file.read_text()
-    params_file.write_text(params_text)
-    try:
-        build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags)
-    finally:
-        params_file.write_text(original_params)
+    build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags,
+                       param_overrides={"Sink_outflow_particlemass": f"{1e-2 * m_gas:.6g}"})
 
     snaps = get_snapshots(TEST_NAME, extra_config_flags)
     assert len(snaps) > 1, f"No snapshots produced for {extra_config_flags}"
@@ -451,3 +436,110 @@ def test_wind_singlestar(request, num_mpi_ranks, num_omp_threads, Mdot_vw, res, 
             f"Shell-radius mismatch: peak at {r_peak:.3f} pc vs Weaver {R_weaver:.3f} pc "
             f"(relative error {rel_err:.4f})"
         )
+
+
+@pytest.mark.parametrize("num_mpi_ranks,num_omp_threads", [(default_mpi_ranks(), default_omp_threads())])
+@pytest.mark.parametrize("m_wind,m_jet,winds_resolvable", [(0.005, 0.1, True), (0.1, 0.005, False)],
+                         ids=["wind_cells_lighter", "wind_cells_heavier"])
+def test_wind_channel_resolvability(num_mpi_ranks, num_omp_threads, m_wind, m_jet, winds_resolvable):
+    """Automatic channel choice (no SINGLE_STAR_WIND_MODE): with no jets to compete, winds take the
+    discrete-spawn channel exactly when they are resolvable, N_wind = Mdot_w t_wind / m_wind >= 0.1, where
+    m_wind is the mass wind cells are spawned with, whichever channel holds the spawning at the time.
+
+    16^3 box at the usual ambient density, Mdot_w = 1e-4 Msun/yr at 3000 km/s: Mdot_w t_wind = 1.5e-3 Msun.
+    m_wind = 0.005 Msun gives N_wind = 0.31 (winds must spawn), 0.1 Msun gives 0.015 (they must not).
+    Sink_outflow_particlemass, the jet cell mass, is set to the other value, so a comparison made with the
+    jet cell mass reaches the opposite decision. Read from GIZMO's own log of channel changes. Only the first
+    decision is required of resolvable winds: once their cells crowd the star, its kernel density rises well
+    above the ambient value and N_wind can fall below the threshold again.
+    """
+    res = 16
+    Mdot, v_w = 1e-4, 3000.0
+    case = 1 if winds_resolvable else 2
+    extra_config_flags = make_wind_config_flags(Mdot, v_w) + (f"WIND_TEST_NRES={res}", f"WIND_TEST_CHANNEL_CASE={case}")
+    generate_ics(res=res)
+    build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags,
+                       param_overrides={"TimeMax": 4e-3, "TimeBetSnapshot": 1e-3, "TimeBetStatistics": 1e-3,
+                                        "Sink_outflow_particlemass": m_jet, "Cell_Spawn_Mass_ratio_MS": m_wind})
+
+    log = Path(variant_output_dir(TEST_NAME, extra_config_flags)) / f"test_{TEST_NAME}.out"
+    modes = [int(line.split(" to ")[1].split()[0]) for line in log.read_text().splitlines()
+             if line.startswith("Wind mode change for star")]
+    print(f"\n  m_wind {m_wind}, m_jet {m_jet}: channel sequence {modes}")
+    assert modes, "the star never chose a channel"
+    if winds_resolvable:
+        assert modes[0] == 1, f"resolvable winds must take the discrete channel; channel sequence {modes}"
+    else:
+        assert 1 not in modes, f"unresolvable winds must not take the discrete channel; channel sequence {modes}"
+
+
+def _launch_until(cmd, outdir, last_snapshot, flag, log, stop_first=False):
+    """Run GIZMO in the test directory until snapshot `last_snapshot` exists, then end it with the stop file (restart files
+    are written). With stop_first the stop file is there from the start, so the leg ends after exactly one step."""
+    import os, subprocess, time
+    stop, snap = TEST_DIR / outdir / "stop", TEST_DIR / outdir / f"snapshot_{last_snapshot:03d}.hdf5"
+    (TEST_DIR / outdir).mkdir(exist_ok=True)
+    if stop_first:
+        stop.touch()
+    env = dict(os.environ, OMP_NUM_THREADS="1", GIZMO_STOPFILE_INTERVAL_SEC="0")  # poll the stop file every step
+    with open(TEST_DIR / log, "a") as fh:
+        proc = subprocess.Popen(cmd + [str(flag)], cwd=TEST_DIR, stdout=fh, stderr=subprocess.STDOUT, env=env)
+        while proc.poll() is None:
+            if not stop_first and snap.exists():
+                stop.touch()
+                proc.wait()
+                break
+            time.sleep(0.2)
+    assert proc.returncode == 0, f"GIZMO exited with {proc.returncode}; see {TEST_DIR / log}"
+
+
+def test_wind_singlestar_resume_identity():
+    """A run stopped with restart files and resumed with flag 1 must reproduce the uninterrupted run bit for bit,
+    wherever the stop falls.
+
+    Pure MPI (no OPENMP flag), so that STARFORGE's pair-once hydro is compiled: a cell that two active neighbours hand a
+    flux to accumulates them in the order of the active-particle list, and a resume rebuilds that list. Stops that fall on
+    a domain-decomposition step are harmless (the list is rebuilt there anyway), so the chain stops once early in the wind
+    phase and then after every single step for 30 steps, which is sure to include steps without a decomposition."""
+    import os
+    from gizmo.test import build_gizmo_for_test, mpi_launch_command, write_params_with_overrides
+
+    Mdot, v_w, res, n_single, k_stop, k_end = 1e-4, 3000.0, 64, 30, 3, 6
+    flags = make_wind_config_flags(Mdot, v_w, wind_mode=1) + (f"WIND_TEST_NRES={res}", "OUTPUT_IN_DOUBLEPRECISION")
+    generate_ics(res=res)
+    build_gizmo_for_test(TEST_NAME, 0, flags)
+    ranks = min(4, default_mpi_ranks())
+    cwd = os.getcwd()
+    os.chdir(TEST_DIR)
+    try:
+        params = {}
+        for name in ("ref", "chain"):
+            params[name] = write_params_with_overrides(f"{TEST_NAME}.params", {
+                "OutputDir": f"output_resume_{name}", "TimeBetSnapshot": 1e-4, "Sink_outflow_particlemass": f"{1e-2 * 50000.0 / res**3:.6g}"})
+            os.replace(params[name], f"{TEST_NAME}_resume_{name}.params")
+            params[name] = f"{TEST_NAME}_resume_{name}.params"
+            for f in glob(f"output_resume_{name}/*.hdf5") + glob(f"output_resume_{name}/restartfiles/*") + glob(f"resume_{name}.log"):
+                os.remove(f)
+    finally:
+        os.chdir(cwd)
+    cmd = mpi_launch_command(ranks, 0) + ["./GIZMO"]
+    _launch_until(cmd + [params["ref"]], "output_resume_ref", k_end, 0, "resume_ref.log")
+    _launch_until(cmd + [params["chain"]], "output_resume_chain", k_stop, 0, "resume_chain.log")
+    for _ in range(n_single):
+        _launch_until(cmd + [params["chain"]], "output_resume_chain", k_end, 1, "resume_chain.log", stop_first=True)
+    _launch_until(cmd + [params["chain"]], "output_resume_chain", k_end, 1, "resume_chain.log")
+
+    differing = []
+    for k in range(k_stop + 1, k_end + 1):
+        with h5py.File(TEST_DIR / "output_resume_ref" / f"snapshot_{k:03d}.hdf5", "r") as A, \
+             h5py.File(TEST_DIR / "output_resume_chain" / f"snapshot_{k:03d}.hdf5", "r") as B:
+            for group in ("PartType0", "PartType5"):
+                if group not in A:
+                    continue
+                assert set(A[group]) == set(B[group])
+                for name in A[group]:
+                    a, b = A[group][name][...], B[group][name][...]
+                    if a.shape != b.shape or not np.array_equal(a, b):
+                        n = int(np.sum(np.any((a != b).reshape(len(a), -1), axis=1))) if a.shape == b.shape else -1
+                        differing.append(f"snapshot {k} {group}/{name}: {n} of {len(a)} elements")
+    assert not differing, ("the resumed run is not bit-identical to the uninterrupted one:\n  " + "\n  ".join(differing[:12]))
