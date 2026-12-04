@@ -491,6 +491,78 @@ def test_binary_ic_stage_kept_at_startup():
     assert np.all(clock == IC_STAGE_CLOCK), f"start-up reset the stage clocks read from the IC to {list(clock)}"
 
 
+# --- a protostellar promotion is not a birth ---------------------------------------------------------
+# A promotion restarts the star's stage clock, not its life: the newborn rules (plain kick-drift-kick instead of Hermite
+# for the first steps, the lowest occupied timebin) must key on the formation time. Two snapshot restarts from the same
+# state approaching pericentre, one with the secondary's stage clock (StellarFormationTime under protostellar evolution)
+# set to the restart time, as a promotion at that instant leaves it, and one without, must follow the same orbit.
+PROMO_T0_ORBITS = 0.45     # restart point, approaching pericentre, where the step is shortest
+PROMO_LEG_ORBITS = 0.3     # through pericentre
+PROMO_FLAGS = ("SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION=2", "INPUT_IN_DOUBLEPRECISION")
+
+
+def test_binary_promotion_is_not_a_birth():
+    import shutil
+    _ensure_ic()
+    ic = f"{TEST_DIR}/{TEST_NAME}_promo_ics.hdf5"
+    shutil.copy(IC_FILE, ic)
+    with h5py.File(ic, "a") as f:
+        f["Header"].attrs["Flag_DoublePrecision"] = 1
+        g = f["PartType5"]
+        for name, val, dt in (("ProtoStellarStage", (5, 5), np.int32), ("StellarFormationTime", (-1.0, -1.0), np.float64),
+                              ("ProtoStellarAge", (-1.0, -1.0), np.float64)):
+            if name in g:
+                del g[name]
+            g.create_dataset(name, data=np.array(val, dtype=dt))
+    build_gizmo_for_test(TEST_NAME, extra_config_flags=PROMO_FLAGS)
+    t0, t1 = PROMO_T0_ORBITS * P_ORB, (PROMO_T0_ORBITS + PROMO_LEG_ORBITS) * P_ORB
+    cwd = getcwd()
+    chdir(TEST_DIR)
+    try:
+        for d in glob.glob("output_promo_*"):
+            shutil.rmtree(d)
+        run_test(TEST_NAME, 1, param_overrides={"InitCondFile": f"{TEST_NAME}_promo_ics", "OutputDir": "output_promo_ref",
+                                                "TimeMax": t0, "TimeBetSnapshot": t0})
+        start = sorted(glob.glob("output_promo_ref/snapshot_*.hdf5"))[-1]
+        for arm in ("control", "promoted"):
+            shutil.copy(start, f"{TEST_NAME}_promo_{arm}_ics.hdf5")
+            if arm == "promoted":
+                with h5py.File(f"{TEST_NAME}_promo_{arm}_ics.hdf5", "a") as f:
+                    g, t = f["PartType5"], f["Header"].attrs["Time"]
+                    clock = g["StellarFormationTime"][:]
+                    clock[np.argmin(g["Masses"][:])] = t
+                    g["StellarFormationTime"][...] = clock
+            run_test(TEST_NAME, 1, restart_flag=2, param_overrides={
+                "InitCondFile": f"{TEST_NAME}_promo_{arm}_ics", "OutputDir": f"output_promo_{arm}", "TimeMax": t1,
+                "TimeBetSnapshot": 0.05 * P_ORB})
+    finally:
+        chdir(cwd)
+
+    def states(arm):
+        out = []
+        for snap in sorted(glob.glob(f"{TEST_DIR}/output_promo_{arm}/snapshot_*.hdf5")):
+            with h5py.File(snap, "r") as f:
+                g = f["PartType5"]
+                o = np.argsort(g["ParticleIDs"][:])
+                out.append((f["Header"].attrs["Time"], g["HermiteSyncCoordinates"][:][o], g["HermiteSyncVelocities"][:][o], g["Masses"][:][o]))
+        return out
+
+    ctl, pro = states("control"), states("promoted")
+    assert len(ctl) == len(pro) >= 3, f"the two restarts wrote {len(ctl)} and {len(pro)} snapshots"
+
+    def energy(x, v, m):
+        return 0.5 * np.sum(m * np.sum(v * v, axis=1)) - G_CODE * m[0] * m[1] / np.linalg.norm(x[0] - x[1])
+
+    dx = max(np.abs(p[1] - c[1]).max() for c, p in zip(ctl, pro)) / A0
+    dv = max(np.abs(p[2] - c[2]).max() for c, p in zip(ctl, pro)) / V_ORB
+    de = energy(*pro[-1][1:]) / energy(*ctl[-1][1:]) - 1
+    p_com = np.abs(np.sum(pro[-1][3][:, None] * pro[-1][2], axis=0)).max() / (MTOT * V_ORB)
+    print(f"  promoted against control over {PROMO_LEG_ORBITS} orbits through pericentre: max |dx|/a {dx:.3e}, "
+          f"max |dv|/v_orb {dv:.3e}, final dE/E {de:+.3e}; promoted |v_com|/v_orb {p_com:.3e}")
+    assert dx < 1e-12 and dv < 1e-12, (f"a promotion changed the orbit (max |dx|/a {dx:.3e}, |dv|/v_orb {dv:.3e}, "
+                                       f"dE/E {de:+.3e}): it was integrated as a newborn sink")
+
+
 # --- snapshot (RestartFlag 2) restart: output numbering ------------------------------------------
 # A restart from snapshot k must write its first output as k+1, at the uninterrupted run's time for k+1. The output
 # times here are not exactly representable, and a snapshot's header time can sit an ulp or two below the output time
@@ -551,3 +623,82 @@ def test_binary_restart_numbering():
         "snapshot numbers after a restart do not match the uninterrupted run (restart k, first mismatching number n, "
         f"its time / P, the reference's time / P for n): {bad}. A restart that rewrites its starting state as k+1 "
         "shifts every later number by one")
+
+
+# --- snapshot restart from a state that is not, or is exactly, an output time ---------------------------------------
+# A run's last snapshot is written at its TimeMax, which is usually not an output time, and a restart may change the
+# output cadence. A restart from such a snapshot k must not write its starting state again: its first output is the
+# first output time after the start, numbered k+1. That is one more than an uninterrupted run gives the same output,
+# because the starting file holds k. With TimeMax a power of two and output times exact binary fractions, every header
+# time equals its output time exactly, and a restart numbers its outputs as the uninterrupted run does.
+OFFGRID_LEG_ORBITS = 2.6
+OFFGRID_CADENCE_START = 58
+OFFGRID_CADENCE_DT = 0.3 * P_ORB
+EXACT_DT_SNAP = 2.0 ** -13     # code units, about P/8
+EXACT_REF_TMAX = 2.0 ** -8     # 32 outputs, each a whole number of ticks
+EXACT_SNAPS = (8, 13, 21, 30)
+
+
+def _snapshot_times(d):
+    """{snapshot number: header Time} of the snapshots in directory d."""
+    out = {}
+    for snap in glob.glob(f"{d}/snapshot_*.hdf5"):
+        with h5py.File(snap, "r") as f:
+            out[int(re.search(r"snapshot_(\d+)", snap).group(1))] = float(f["Header"].attrs["Time"])
+    return out
+
+
+def test_binary_restart_numbering_off_grid():
+    """Restarts from a snapshot at TimeMax, with a new cadence, and at exact output times write output k+1 next."""
+    import shutil
+    _ensure_ic()
+    ic_dp = f"{TEST_DIR}/{TEST_NAME}_dp_ics.hdf5"  # snapshots are written in double precision, so read doubles
+    shutil.copy(IC_FILE, ic_dp)
+    with h5py.File(ic_dp, "a") as f:
+        f["Header"].attrs["Flag_DoublePrecision"] = 1
+    build_gizmo_for_test(TEST_NAME, extra_config_flags=("INPUT_IN_DOUBLEPRECISION",))
+
+    ref, ref_exact = "output_offgrid_ref", "output_offgrid_exactref"
+    ics = {"InitCondFile": f"{TEST_NAME}_dp_ics", "TimeBetStatistics": NUMBERING_DT_SNAP}
+    cwd = getcwd()
+    chdir(TEST_DIR)
+    try:
+        for d in glob.glob("output_offgrid_*"):
+            shutil.rmtree(d)
+        run_test(TEST_NAME, 1, param_overrides={**ics, "OutputDir": ref, "TimeBetSnapshot": NUMBERING_DT_SNAP,
+                                                "TimeMax": NUMBERING_REF_ORBITS * P_ORB})
+        run_test(TEST_NAME, 1, param_overrides={**ics, "OutputDir": ref_exact, "TimeBetSnapshot": EXACT_DT_SNAP,
+                                                "TimeMax": EXACT_REF_TMAX})
+        t_ref, t_exact = _snapshot_times(ref), _snapshot_times(ref_exact)
+        last, k_cad = max(t_ref), OFFGRID_CADENCE_START
+        assert abs(t_ref[last] / NUMBERING_DT_SNAP - round(t_ref[last] / NUMBERING_DT_SNAP)) > 1e-3, \
+            "the reference's last snapshot should be at its TimeMax, off the output grid"
+        assert all(t_exact[k] == k * EXACT_DT_SNAP for k in EXACT_SNAPS), "exact output times are not exact"
+        legs = {  # name: (start file, k, TimeBetSnapshot); outputs lie on the grid n * TimeBetSnapshot
+            "final": (f"{ref}/snapshot_{last:03d}", last, NUMBERING_DT_SNAP),
+            "cadence": (f"{ref}/snapshot_{k_cad:03d}", k_cad, OFFGRID_CADENCE_DT),
+            **{f"exact{k:03d}": (f"{ref_exact}/snapshot_{k:03d}", k, EXACT_DT_SNAP) for k in EXACT_SNAPS},
+        }
+        t_start = {"final": t_ref[last], "cadence": t_ref[k_cad], **{f"exact{k:03d}": t_exact[k] for k in EXACT_SNAPS}}
+        for name, (start, k, dt) in legs.items():
+            run_test(TEST_NAME, 1, restart_flag=2, param_overrides={
+                **ics, "InitCondFile": start, "OutputDir": f"output_offgrid_{name}", "TimeBetSnapshot": dt,
+                "TimeMax": t_start[name] + OFFGRID_LEG_ORBITS * P_ORB})
+    finally:
+        chdir(cwd)
+
+    bad = []
+    for name, (start, k, dt) in legs.items():
+        leg = _snapshot_times(f"{TEST_DIR}/output_offgrid_{name}")
+        first_grid = int(np.floor(t_start[name] / dt * (1 + 1e-12))) + 1  # first output time after the start
+        assert leg and min(leg) == k + 1, f"{name}: restart from snapshot {k} wrote {sorted(leg)[:3]}, not {k + 1}"
+        for n in sorted(leg)[:-1]:  # the last is written at the leg's own TimeMax
+            want = (first_grid + n - (k + 1)) * dt
+            if abs(leg[n] - want) > 1e-6 * P_ORB:
+                bad.append((name, n, leg[n] / P_ORB, want / P_ORB))
+                break
+        print(f"  {name}: start {k:03d} at t/P = {t_start[name] / P_ORB:.6f}; first written {k + 1:03d} at "
+              f"{leg[k + 1] / P_ORB:.6f}, next output time {first_grid * dt / P_ORB:.6f}")
+    assert not bad, (
+        "after a restart, snapshots are not at the output times that follow the start (leg, number, time / P, "
+        f"expected / P): {bad}. A first snapshot at the start time is the starting state written again")

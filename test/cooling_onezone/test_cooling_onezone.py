@@ -7,15 +7,20 @@ cooling_onezone_driver.cc against its objects, and calls the production routines
                 dust is destroyed in hot gas, and what is left is the same H/He/metal cooling in both builds.
   floor         a cell that is still cooling at the temperature floor ends the step at the floor, whatever the
                 timestep (non-RT build with MinGasTemp = 10 K, where dense gas is still cooling at the floor).
+  stiff step    a cell that cools by a large factor in one step lands on the root of the implicit equation, not
+                merely within a small fraction of its starting energy.
   H2 formation  in cold atomic gas with no dissociating radiation the molecular mass fraction f = 2 n_H2 / n_H0 grows by
                 grain-surface formation alone, df/dt = 2 R n_H (1 - f), with R the grain coefficient of the network
                 (Glover & Jappsen 2007) and n_H the density of hydrogen nuclei, X rho / m_p.
   H2 shielding  in a dissociating field the equilibrium fraction balances that formation against photodissociation at
                 3.3e-11 G0 /s times the self-shielding function of Draine & Bertoldi (1996) as modified by Gnedin &
-                Draine (2014), evaluated at the column of H2 molecules, N_H2 = f N_H / 2.
+                Draine (2014), evaluated at the column of H2 molecules, N_H2 = f N_H / 2. Without radiative transfer
+                the field is the interstellar background as photoelectric heating takes it, dust-attenuated.
   H2 estimator  the equilibrium estimator of the molecular fraction (COOL_MOLECFRAC=5, in a cooling build without the
                 non-equilibrium network) solves the same balance in closed form, with its own dust abundance, cosmic-ray
                 rate and shielding weight, for the cell's own column.
+  ionized EOS   pressure and internal energy count the same particles: P/(rho u) = 2/3 for monatomic gas, ionized
+                or not.
 No simulation is run; the three builds are the only slow part.
 """
 
@@ -82,6 +87,23 @@ def test_cooling_stops_at_floor():
     assert np.all(r[:, 3] >= 1 - 1e-10), "DoCooling returned an energy below the floor: u/u_floor = %.3g" % r[:, 3].min()
 
 
+def test_stiff_cooling_step_lands_on_root():
+    cases = [(nH, 1e6, dt) for nH, dt in ((1e4, 1e-4), (1e4, 1e-3), (1e6, 1e-6), (1e6, 1e-5), (1e6, 1e-4), (1e6, 1e-3))]
+    r = _run((), "docool", cases)
+    assert np.all(r[:, 4] > 0), "reference root not found"
+    ratio = r[:, 3] / r[:, 4]
+    print("\nnH, dt, u_root/u_floor, u_new/u_root: " + "  ".join("(%g, %g) %.3g: %.4g" % (x[0], x[2], x[4], q) for x, q in zip(r, ratio)))
+    assert np.all(np.abs(ratio - 1) < 0.05), "DoCooling missed the root of its implicit equation by up to a factor %.3g" % ratio[np.argmax(np.abs(ratio - 1))]
+
+
+def test_pressure_counts_the_particles_of_the_energy():
+    # the 3e-4 left in ionized gas is the electron mass, which u's denominator includes
+    cases = [(1.0, 1e6, 1e-5), (100.0, 1e5, 1e-5), (100.0, 3e4, 1e-5), (100.0, 5000.0, 1e-5)]
+    r = _run((), "eos", cases)
+    print("\nT, n_e/n_H, P/(rho u): " + "  ".join("(%g, %.3g): %.5f" % (x[1], x[2], x[3]) for x in r))
+    assert np.all(np.abs(r[:, 3] - 2.0 / 3.0) < 2e-3), "P/(rho u) = %.4f for monatomic gas (should be 2/3)" % r[np.argmax(np.abs(r[:, 3] - 2.0 / 3.0)), 3]
+
+
 
 def grain_h2_coefficient(T, Tdust, fdg):
     """Grain-surface H2 formation coefficient R [cm^3/s] of the non-equilibrium network: dn_H2/dt = R n_H n_HI"""
@@ -112,6 +134,20 @@ def test_h2_photodissociation_equilibrium_shielded_by_h2_column():
     expected = np.array([brentq(lambda x: 2 * grain_h2_coefficient(T[k], Tdust[k], fdg[k]) * nH[k] * (1 - x)
                                 - (3.3e-11 * G0[k] * h2_self_shielding(x * NH[k] / 2, T[k]) + zeta[k]) * x, 1e-12, 1.0) for k in range(len(f))])
     print("\nnH, N_H, f, f / expected: " + "  ".join("(%g, %.3g) %.4f: %.3f" % x for x in zip(nH, NH, f, f / expected)))
+    assert np.all((expected > 3e-3) & (expected < 0.6)), "the cases left the partly molecular range: %s" % expected
+    assert np.all(np.abs(f / expected - 1) < 0.05), "equilibrium H2 fraction / expected = %s" % np.round(f / expected, 3)
+
+
+def test_h2_photodissociation_by_interstellar_background():
+    from scipy.optimize import brentq
+
+    # without radiative transfer the field is the interstellar background, attenuated by dust along the cell's column:
+    # 1.5-1.6 Habing at the two thinner columns, 0.57 at the thickest
+    r = _run((), "h2eq", [(30.0, 50.0, 1e20), (10.0, 50.0, 1e21), (1e2, 50.0, 3e19)])
+    nH, T, NH, f, Tdust, fdg, G0, zeta = r.T
+    expected = np.array([brentq(lambda x: 2 * grain_h2_coefficient(T[k], Tdust[k], fdg[k]) * nH[k] * (1 - x)
+                                - (3.3e-11 * G0[k] * h2_self_shielding(x * NH[k] / 2, T[k]) + zeta[k]) * x, 1e-12, 1.0) for k in range(len(f))])
+    print("\nnH, N_H, G0, f, f / expected: " + "  ".join("(%g, %.3g) %.3g, %.4f: %.3f" % x for x in zip(nH, NH, G0, f, f / expected)))
     assert np.all((expected > 3e-3) & (expected < 0.6)), "the cases left the partly molecular range: %s" % expected
     assert np.all(np.abs(f / expected - 1) < 0.05), "equilibrium H2 fraction / expected = %s" % np.round(f / expected, 3)
 

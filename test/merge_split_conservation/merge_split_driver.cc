@@ -223,6 +223,38 @@ static void test_merge()
     check("merge:no_CellP_write_past_MaxPartGas", canary_intact(), canary_intact(), 1);
 }
 
+/* the stored rates are specific: the merged cell's momentum and total-energy rates are the sums of the two inputs',
+   so with no hydro acceleration its DtInternalEnergy is their mass-weighted mean */
+static void test_merge_rates()
+{
+    for(int with_accel = 0; with_accel < 2; with_accel++)
+    {
+        setup(64, 64);
+        make_gas(0, 0.5, 0.5, 0.5, 0.8, 0.30, 0.40, 0.30, 0.1);
+        make_gas(1, 0.55, 0.5, 0.5, 1.5, 0.74, 0.25, 0.01, 0.7);
+        NumPart = N_gas = 2;
+        const double m[2] = {P[0].Mass, P[1].Mass}, mtot = m[0] + m[1], dudt[2] = {3.0, -7.0};
+        const double acc[2][3] = {{2.0, -1.0, 0.5}, {-3.0, 0.25, 1.0}};
+        double pdot[3] = {0, 0, 0}, edot = 0, pscale = 0;
+        for(int c = 0; c < 2; c++)
+        {
+            CellP[c].DtInternalEnergy = dudt[c];
+            for(int k = 0; k < 3; k++) {CellP[c].HydroAccel[k] = with_accel ? acc[c][k] : 0.;}
+            for(int k = 0; k < 3; k++) {pdot[k] += m[c] * CellP[c].HydroAccel[k]; pscale += fabs(m[c] * CellP[c].HydroAccel[k]);}
+            edot += m[c] * (CellP[c].DtInternalEnergy + dot(CellP[c].VelPred, CellP[c].HydroAccel));
+        }
+        int ok = merge_particles_ij(0, 1);
+        const char *tag = with_accel ? "merge_rates_accel" : "merge_rates";
+        char name[256];
+        snprintf(name, sizeof(name), "%s:succeeded", tag); check(name, ok == 1, ok, 1);
+        if(with_accel) {for(int k = 0; k < 3; k++) {snprintf(name, sizeof(name), "%s:momentum_rate[%d]", tag, k); check_rel(name, mtot * CellP[1].HydroAccel[k], pdot[k], pscale);}}
+        double escale = m[0] * fabs(dudt[0]) + m[1] * fabs(dudt[1]);
+        snprintf(name, sizeof(name), "%s:total_energy_rate", tag);
+        check_rel(name, mtot * (CellP[1].DtInternalEnergy + dot(CellP[1].VelPred, CellP[1].HydroAccel)), edot, escale + fabs(edot));
+        if(!with_accel) {snprintf(name, sizeof(name), "%s:DtInternalEnergy_is_mass_weighted_mean", tag); check_rel(name, CellP[1].DtInternalEnergy, (m[0] * dudt[0] + m[1] * dudt[1]) / mtot, escale / mtot);}
+    }
+}
+
 static void test_hydrogen_massfrac()
 {
 #ifdef HAVE_PARTICLE_HYDROGEN_MASSFRAC
@@ -425,6 +457,7 @@ int main(int argc, char **argv)
 
     test_split();
     test_merge();
+    test_merge_rates();
     test_hydrogen_massfrac();
     test_nongas_never_touches_CellP();
 #if defined(TURB_DIFF_METALS_EXACT_CONSERVATION)

@@ -1071,7 +1071,7 @@ integertime get_timestep(int p,		/*!< particle index */
             double dt_cour_sink = All.CourantFac * (L_particle*All.cf_atime) / vsig;
             if(dt > dt_cour_sink && dt_cour_sink > 0 && isfinite(dt_cour_sink)) {dt = 1.01 * dt_cour_sink;}
         }
-        if(P[p].StellarAge == All.Time)
+        if(P[p].FormationTime == All.Time) // formed at this time (an exact time stamp, so also exact for a scale factor)
         {   // want a brand new sink to be on the lowest occupied timebin
             double dt_min =  get_physical_timestep_from_timebin(All.LowestOccupiedTimeBin, p); // over all tasks, not this task's own particles
             if(dt > dt_min && dt_min > 0) dt = 1.01 * dt_min;
@@ -1348,6 +1348,15 @@ static long WakeRev_nrev = 0, WakeRev_nmoved = 0, WakeRev_calls = 0, WakeRev_nno
    vsig > WAKEUP*MaxSignalVel), -1 merge, -2 split, -3 newly-spawned cell. Measures as ~all hydro. */
 static long WakeSrc_n[4] = {0,0,0,0}; static double WakeSrc_dE[4] = {0,0,0,0};
 static long WakeDepth_sum = 0, WakeDepth_max = 0;
+/* hydro wake-ups: requests whose target bin (the waker's minus the WAKEUP margin) is not active at the next kick, and
+   demotions that put the cell more than that margin below its waker */
+static long WakeHydro_n = 0, WakeHydro_above_next_kick = 0, WakeHydro_below_margin = 0;
+void energy_budget_wakeup_placement_report(void)
+{
+    long loc[3] = {WakeHydro_n, WakeHydro_above_next_kick, WakeHydro_below_margin}, glob[3];
+    MPI_Allreduce(loc, glob, 3, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(ThisTask == 0) {printf("Wakeup placement (synced) t=%.10g hydro n=%ld above_next_kick=%ld below_waker_margin=%ld\n", All.Time, glob[0], glob[1], glob[2]); fflush(stdout);}
+}
 #endif
 
 void process_wake_ups(void)
@@ -1457,7 +1466,7 @@ void process_wake_ups(void)
 	{
 	    i = use_list ? cand[c] : c;
 	    if(i >= NumPart || !P[i].wakeup) {continue;}
-	    still_pending = 1; /* still set, serviced or not; nothing below clears it */
+	    still_pending = 1; /* keeps the gate open one more pass even if the request is served and cleared below */
 	    WakeupList.push_back(i);
 #if !defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
 	    if(P[i].Type != 0) {continue;} // only gas particles can be awakened
@@ -1474,6 +1483,9 @@ void process_wake_ups(void)
 		int waker_bin = P[i].wakeup - 1;
 		bin = IMAX(0, waker_bin - wakeup_bin_offset);
 		if(bin < lowest_occupied_active_bin) {bin = lowest_occupied_active_bin;}
+#ifdef ENERGY_BUDGET_DIAGNOSTIC
+		WakeHydro_n++; if(bin > max_time_bin_active) {WakeHydro_above_next_kick++;}
+#endif
 	    } else if(P[i].wakeup == -4) {
 		/* an SN can reach it before its step ends (sne_causal_wake): start now on the step the arrival time allows */
 		double aphys_sn; integertime ti_sn = get_timestep(i, &aphys_sn, 0), ti_p2 = TIMEBASE; while(ti_p2 > ti_sn) {ti_p2 >>= 1;}
@@ -1485,7 +1497,14 @@ void process_wake_ups(void)
 		bin = max_time_bin_active;
 		while(bin > 0 && !TimeBinActive[bin]) {bin--;}
 	    }
-	    if(bin > max_time_bin_active) {bin = max_time_bin_active;} /* must be active at next kick */
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+	    /* a hydro-woken cell that closes its old step and opens the new one now (new_step_starts_now below) needs only a bin
+	       that is active now, which its target is (at or below its waker's); a truncated step must still end at the next kick */
+	    const int hydro_wake_starts_now = (P[i].wakeup > 0) && TimeBinActive[bin] && (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold));
+#else
+	    const int hydro_wake_starts_now = 0;
+#endif
+	    if(bin > max_time_bin_active && !hydro_wake_starts_now) {bin = max_time_bin_active;} /* must be active at next kick */
 	    if(bin >= binold) {bin = binold;} /* don't increase timestep */
 
 	    if(bin != binold)
@@ -1526,6 +1545,9 @@ void process_wake_ups(void)
 		TimeBinCount[bin]++;
 		if(P[i].Type == 0) {TimeBinCountGas[bin]++;}
 		P[i].TimeBin = bin;
+#ifdef ENERGY_BUDGET_DIAGNOSTIC
+		if(P[i].wakeup > 0 && bin < (P[i].wakeup - 1) - wakeup_bin_offset) {WakeHydro_below_margin++;}
+#endif
         if(TimeBinActive[bin]) {NumForceUpdate++;}
 		n++;
 
@@ -1584,6 +1606,7 @@ void process_wake_ups(void)
 		if(P[i].Ti_current < All.Ti_Current) {P[i].Ti_current=All.Ti_Current;}
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
 		if(new_step_starts_now) {do_the_kick(i, P[i].Ti_begstep, P[i].Ti_begstep + P[i].integertime_step() / 2, P[i].Ti_current, 0);} /* the first half-kick of the new step, as do_first_halfstep_kick gives an active particle */
+		if(new_step_starts_now && P[i].wakeup > 0) {P[i].wakeup = 0;} /* served: left set, it would be read again at sync points before the cell is next active, which may now come after the next kick, and demote it a second time */
 #endif
 		force_raise_motion_bound(i); /* the wake-up kicks above changed this particle's velocity outside the sync-point kick */
 	    }

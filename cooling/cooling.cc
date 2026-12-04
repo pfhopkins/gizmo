@@ -523,7 +523,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #else
     auto rate_of_u = [&](double u_trial) {return CoolingRateFromU(u_trial, rho, ne_guess, ne_eval, target, pp, cell);};
 #endif
-    auto du_residual = [&](double du) {COOL_ITER_COUNT(1); u_last_evaluated = u_old+du; return du - ratefact * rate_of_u(u_old+du) * dt;}; // solved for the change in u, so the tolerance is relative to the change
+    auto du_residual = [&](double du) {COOL_ITER_COUNT(1); u_last_evaluated = u_old+du; return du - ratefact * rate_of_u(u_old+du) * dt;}; // residual of the implicit update, as a function of the change in u
     double du_net = du_residual(u - u_old), du_net_upper = du_net, du_net_lower = du_net;
 
     /* bracketing */
@@ -546,13 +546,18 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
             if((du_net_upper * du_net_lower >= 0) || isnan(du_net_lower) || isnan(du_net_upper)) {PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper); endrun(10);}
             
-            /* core iteration to convergence */
-            BrentRootfindResult rf = brent_rootfind(du_residual, u_upper-u_old, u_lower-u_old, du_net_upper, du_net_lower, 1e-2, 1e-15 * u_old, MAXITER);
-            u = rf.x + u_old;
+            /* core iteration to convergence. Net cooling is solved in x = ln(u/u_old): a tolerance relative to |x| is relative to the
+               change in u where that is small, and to u itself where the cell cools by a large factor (relative to the change alone,
+               such a step is resolved only to a fraction of u_old). Net heating is solved for the change in u, the smaller of the two */
+            const int solve_in_log = (du_net > 0);
+            auto x_residual = [&](double x) {return du_residual(solve_in_log ? u_old * expm1(x) : x);};
+            BrentRootfindResult rf = brent_rootfind(x_residual, solve_in_log ? log(u_upper/u_old) : u_upper-u_old, solve_in_log ? log(u_lower/u_old) : u_lower-u_old,
+                                                    du_net_upper, du_net_lower, 1e-2, solve_in_log ? 1e-15 : 1e-15 * u_old, MAXITER);
+            u = u_old + (solve_in_log ? u_old * expm1(rf.x) : rf.x);
             
             /* crash condition */
             if((rf.iter >= MAXITER) || isnan(u)) {
-                printf("failed to converge in DoCooling(cell): du=%g bracket_width=%g iter=%d u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n", rf.x, rf.error, rf.iter, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target /* particle index */); endrun(10);
+                printf("failed to converge in DoCooling(cell): root=%g bracket_width=%g iter=%d u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n", rf.x, rf.error, rf.iter, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target /* particle index */); endrun(10);
             }
             u = DMAX(u_min,u);
         } else {u = u_min;}
@@ -2253,6 +2258,9 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
     f_dustgas_solar=1; urad_G0=1; // initialize metal/dust and radiation fields. will assume solar-Z and spatially-uniform Habing field for incident FUV radiation unless reset below.
 #ifdef RT_ISRF_BACKGROUND
     urad_G0 = All.InterstellarRadiationFieldStrength;
+#if !defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
+    urad_G0 = get_FUV_G0(i, 0, 0, pp, cell); /* no transported FUV band: the background as photoelectric heating takes it (Draine field, dust-attenuated along the column); H2 self-shielding is applied below */
+#endif
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
     if(cell[i].DelayTimeHII > 0) {cell[i].MolecularMassFraction_perNeutralH=cell[i].MolecularMassFraction=0; return;} // force gas flagged as in HII regions to have zero molecular fraction

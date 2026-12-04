@@ -161,7 +161,7 @@ void assign_imf_properties_from_starforming_gas(int i, int i_star)
     P[i_star].IMF_NumMassiveStars = (double)kk;
 #ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
     P[i_star].IMF_NumMassiveStars = 0; // set to zero, these will increase with time now
-    P[i_star].IMF_WeightedMeanStellarFormationTime = All.Time; // set to the code value the same as the normal StellarAge parameter at this time
+    P[i_star].IMF_WeightedMeanStellarFormationTime = All.Time; // equal to FormationTime until O-stars are added
     P[i_star].TimeDistribOfStarFormation = (GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF) * 0.54 / sqrt(All.G * CellP[i].Density * All.cf_a3inv); // distribute over the specified number of free-fall times
 #endif
 #endif
@@ -170,14 +170,39 @@ void assign_imf_properties_from_starforming_gas(int i, int i_star)
 
 
 
-/* return the stellar age in Gyr for a given labeled age, needed throughout for stellar feedback */
+/* Time stamps (FormationTime, ProtoStellarStageStartTime, ...) hold All.Time at the event: the physical time, or the scale
+   factor in comoving runs. Take elapsed times from the functions below, not from differences of All.Time. */
+
+/* record that particle i formed at code time t_code; a sink with protostellar evolution also enters its first stage then */
+void set_particle_formation_time(long i, double t_code)
+{
+    P[i].FormationTime = t_code;
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+    if(P[i].Type == 5) {P[i].ProtoStellarStageStartTime = t_code;}
+#endif
+}
+
+/* physical time since particle i formed, in code units */
+double particle_time_since_formation_in_physical(long i) {return time_since_code_time_in_physical(P[i].FormationTime);}
+
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+/* physical time since sink i entered its current protostellar stage, in code units */
+double protostellar_time_in_current_stage_in_physical(long i) {return time_since_code_time_in_physical(P[i].ProtoStellarStageStartTime);}
+#endif
+
+/* stellar age in Gyr as the stellar-evolution and feedback models use it, floored at 1e-5: the time since formation
+   (since the O-star-weighted mean formation time with GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF); for a sink with
+   protostellar evolution, the time in its current stage, which is its main-sequence age from stage 5 on */
 double evaluate_stellar_age_Gyr(long i)
 {
-    double tform_code = P[i].StellarAge; // formation time as tracked in-code
+    double t_start = P[i].FormationTime;
 #if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)
-    if(P[i].Type==4) {tform_code = P[i].IMF_WeightedMeanStellarFormationTime;} // use this 'effective' age for this module, to reflect the spread-out duration of SF
+    if(P[i].Type==4) {t_start = P[i].IMF_WeightedMeanStellarFormationTime;} // use this 'effective' age for this module, to reflect the spread-out duration of SF
 #endif
-    double age = evaluate_time_since_t_initial_in_Gyr(tform_code);
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+    if(P[i].Type==5) {t_start = P[i].ProtoStellarStageStartTime;}
+#endif
+    double age = evaluate_time_since_t_initial_in_Gyr(t_start);
     age = DMAX(age, 1.e-5); // set a floor for some routines
     return age;
 }
@@ -522,7 +547,7 @@ void star_formation_parent_routine(void)
                         num_sink_formed++;
                         Stars_converted++;
                         stars_converted++;
-                        P[i].StellarAge = All.Time;
+                        set_particle_formation_time(i, All.Time);
                         P[i].Sink_Mass = All.SeedSinkMass;
                         if(All.SeedSinkMassSigma > 0)
                         {
@@ -554,7 +579,7 @@ void star_formation_parent_routine(void)
 #endif
 #endif
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(SINGLE_STAR_FB_WINDS) /* both guard the wind_mode fields */
-                        P[i].wind_mode = 0; P[i].wind_mode_time = All.Time; /* persistent state the spawning hysteresis reads: a recycled slot must not inherit the previous star's channel */
+                        P[i].wind_mode = 0; P[i].wind_mode_change_time = All.Time; /* persistent state the spawning hysteresis reads: a recycled slot must not inherit the previous star's channel */
 #endif
 #ifdef SINK_COUNTPROGS
                         P[i].Sink_CountProgs = 1;
@@ -614,7 +639,7 @@ void star_formation_parent_routine(void)
 
                         /* ok, we're going to make a star!  -- assign all the properties we need now */
                         sum_mass_stars += P[i_star].Mass;
-                        P[i_star].StellarAge = All.Time;
+                        set_particle_formation_time(i_star, All.Time);
 #if defined(GALSF_SFR_IMF_VARIATION) || defined(GALSF_SFR_IMF_SAMPLING)
                         /* if we're allowing for a variable IMF, this is where we will calculate the IMF properties produced from the gas forming stars */
                         assign_imf_properties_from_starforming_gas(i, i_star);
@@ -636,7 +661,7 @@ void star_formation_parent_routine(void)
 #endif
 #endif
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(SINGLE_STAR_FB_WINDS) /* both guard the wind_mode fields */
-                        P[i_star].wind_mode = 0; P[i_star].wind_mode_time = All.Time; /* persistent state the spawning hysteresis reads: a recycled slot must not inherit the previous star's channel */
+                        P[i_star].wind_mode = 0; P[i_star].wind_mode_change_time = All.Time; /* persistent state the spawning hysteresis reads: a recycled slot must not inherit the previous star's channel */
 #endif
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
                         P[i_star].StarParticleEffectiveSize = DMIN(ForceSoftening_KernelRadius(i) , All.ForceSoftening[4]); // assign an initial effective size here, which corresponds to the minimum of the gas force softening or the stellar constant assignment //
@@ -686,8 +711,7 @@ void star_formation_parent_routine(void)
                             P[i_star].Sink_Mdot = 0;
                             P[i_star].DensityAroundParticle = CellP[i].Density;
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-                            P[i_star].ProtoStellarAge = All.Time; // record the proto-stellar age instead of age
-                            P[i_star].StellarAge = All.Time; // record the time at which point the sink entered the current stage of stellar evolution (will become actual stellar age when reaching MS)
+                            set_particle_formation_time(i_star, All.Time); // now a sink: also starts protostellar stage 0
                             P[i_star].ProtoStellarStage = 0;
                             P[i_star].Mass_D = P[i_star].Mass; // initially all the gas has Deuterium
                             P[i_star].ZAMS_Mass = 0; // init as zero, does not mean anything while we are in the protostellar stage

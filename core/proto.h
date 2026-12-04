@@ -627,12 +627,18 @@ double st_return_driving_scale(void);
 double evaluate_NH_from_GradRho(MyFloat gradrho[3], double rkern, double rho, double numngb_ndim, double include_h, int target, struct particle_data *pp = P);
 inline double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho, double rkern, double rho, double numngb_ndim, double include_h, int target, struct particle_data *pp = P) { return evaluate_NH_from_GradRho(const_cast<MyFloat*>(gradrho.data), rkern, rho, numngb_ndim, include_h, target, pp); }
 double evaluate_time_since_t_initial_in_Gyr(double t_initial);
+double time_since_code_time_in_physical(double t_code);
 
 #ifdef GALSF
 #ifdef SINGLE_STAR_SINK_DYNAMICS
 void init_fresh_sink_ids(void);
 #endif
 int is_particle_single_star_eligible(long i);
+void set_particle_formation_time(long i, double t_code);
+double particle_time_since_formation_in_physical(long i);
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+double protostellar_time_in_current_stage_in_physical(long i);
+#endif
 double evaluate_stellar_age_Gyr(long i);
 double evaluate_light_to_mass_ratio(double stellar_age_in_gyr, int i);
 double calculate_relative_light_to_mass_ratio_from_imf(double stellar_age_in_gyr, int i, int mode);
@@ -1254,6 +1260,7 @@ void dm_fuzzy_reconstruct_and_slopelimit(double *u_R, double du_R[3], double *u_
    per-phase breakdown this once accompanied lives on branch diag/energy-budget-phases. */
 void energy_budget_sync_report(void);
 #define EB_SYNC_REPORT() energy_budget_sync_report()
+void energy_budget_wakeup_placement_report(void);
 #if defined(GALSF_FB_MECHANICAL) && !defined(GALSF_USE_SNE_ONELOOP_SCHEME)
 double energy_budget_mechfb_injected_local(void); /* gas energy deposited by mechanical feedback on this rank, cumulative */
 #endif
