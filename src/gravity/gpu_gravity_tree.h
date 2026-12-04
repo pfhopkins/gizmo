@@ -177,7 +177,7 @@ void gpu_gravity_tree_acquire(int min_nodes,
  * add room for them without disturbing the local tree already in the mirror.  Transactional:
  * on failure the previous arrays are still installed and valid.  Returns 1 on success, 0 on
  * failure.  Callers: force_tree_grow_foreign_storage only. */
-int gpu_gravity_tree_grow_foreign(int min_nodes);
+int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes);
 
 /* Nextnode[] is allocated in SharedSpace by force_treeallocate
  * (forcetree.cc).  This setter aliases soa->nextnode_aux to that pointer; no

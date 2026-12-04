@@ -4179,70 +4179,93 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
         fflush(stdout);
         return 1;
     }
-    const int n_foreign = (int) foreign_needed;
+    const int n_foreign_req = (int) foreign_needed;
     const long long local_slots = (long long) MaxNodes + 1LL;   /* the +1 sentinel travels with the local tree */
-    const long long new_slots   = local_slots + (long long) n_foreign;
+    const long long req_slots   = local_slots + (long long) n_foreign_req;
     const int old_foreign = AllocatedForeignNodes;
+    const long long keep_slots = local_slots + (long long) Numforeignnodes;
 
     /* Fast path: retained physical buffers already hold enough slots for the larger import. */
-    if(g_live_node_slots >= new_slots && g_live_foreign_sidecar_slots >= n_foreign
+    if(g_live_node_slots >= req_slots && g_live_foreign_sidecar_slots >= n_foreign_req
        && ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft)
     {
-        AllocatedForeignNodes = n_foreign;
-        int mirror_ok = gpu_gravity_tree_grow_foreign((int) new_slots);
-        if(!mirror_ok) {AllocatedForeignNodes = old_foreign; return 1;}
-        gpu_node_dirty_grow_to((int) new_slots);
-        if(n_foreign > old_foreign)
+        long long usable_foreign = g_live_node_slots - local_slots;
+        if(usable_foreign > g_live_foreign_sidecar_slots) {usable_foreign = g_live_foreign_sidecar_slots;}
+        if(usable_foreign > (long long) MaxForeignNodes) {usable_foreign = (long long) MaxForeignNodes;}
+        const int n_foreign_use = (usable_foreign >= (long long) n_foreign_req) ? (int) usable_foreign : n_foreign_req;
+        AllocatedForeignNodes = n_foreign_use;
+        int mirror_ok = gpu_gravity_tree_grow_foreign((int)(local_slots + (long long) n_foreign_use), (int) keep_slots);
+        if(!mirror_ok && n_foreign_use > n_foreign_req)
         {
-            const size_t extra = (size_t)(n_foreign - old_foreign);
+            AllocatedForeignNodes = n_foreign_req;
+            mirror_ok = gpu_gravity_tree_grow_foreign((int) req_slots, (int) keep_slots);
+        }
+        if(!mirror_ok) {AllocatedForeignNodes = old_foreign; return 1;}
+        gpu_node_dirty_grow_to((int)(local_slots + (long long) AllocatedForeignNodes));
+        if(AllocatedForeignNodes > old_foreign)
+        {
+            const size_t extra = (size_t)(AllocatedForeignNodes - old_foreign);
             memset(ForeignLeafTag  + old_foreign, 0, extra * sizeof(int));
             memset(ForeignLeafType + old_foreign, 0, extra * sizeof(int));
             memset(ForeignLeafZeta + old_foreign, 0, extra * sizeof(MyFloat));
             memset(ForeignLeafSoft + old_foreign, 0, extra * sizeof(MyFloat));
         }
-        node_arrays_foreign_slots = n_foreign;
+        node_arrays_foreign_slots = AllocatedForeignNodes;
         return 0;
     }
 
-    /* Every allocation is made, and the built tree carried across, BEFORE anything the rest of
-     * the code can see changes.  So a shortfall anywhere below leaves the tree exactly as it
-     * was, still complete and still usable, and the only consequence is the status returned. */
+    /* Slow path: physically grow foreign storage with 1.25x geometric headroom (clamped to
+     * MaxForeignNodes) so monotonically creeping LET sizes do not trigger per-build reallocations;
+     * falls back cleanly to exact foreign_needed if the headroom allocation does not fit. */
+    long long alloc_foreign_ll = (long long) n_foreign_req + (long long) n_foreign_req / 4;
+    const long long geo_from_live = g_live_foreign_sidecar_slots + g_live_foreign_sidecar_slots / 4;
+    if(geo_from_live > alloc_foreign_ll) {alloc_foreign_ll = geo_from_live;}
+    if(alloc_foreign_ll > (long long) MaxForeignNodes) {alloc_foreign_ll = (long long) MaxForeignNodes;}
+    if(alloc_foreign_ll < (long long) n_foreign_req) {alloc_foreign_ll = (long long) n_foreign_req;}
+
     struct NODE    *new_nodes    = NULL;
     struct extNODE *new_extnodes = NULL;
     int     *new_tag  = NULL;
     int     *new_type = NULL;
     MyFloat *new_zeta = NULL;
     MyFloat *new_soft = NULL;
-
-    /* Carry across what the old arrays hold: the local tree, and any foreign nodes already
-     * installed in them.  The exchange sizes once per build, before its first install, so the
-     * installed part is empty today; copying the installed count rather than the storage keeps
-     * this correct on its own terms without copying room that holds nothing. */
-    const long long keep_slots = local_slots + (long long) Numforeignnodes;
-    new_nodes = (struct NODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct NODE), "tree_nodes");
-    if(new_nodes) {memcpy(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
-    new_extnodes = (struct extNODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct extNODE), "tree_extnodes");
-    if(new_extnodes) {memcpy(new_extnodes, Extnodes_base, (size_t) keep_slots * sizeof(struct extNODE));}
-
-    /* Foreign-leaf identity sidecar: one entry per foreign slot, describing THIS import, so
-     * there is nothing to carry over -- allocate fresh and zero, which leaves every slot at the
-     * leaf_tag=0 (plain node) default until the install writes it. */
-    new_tag  = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_tag");
-    new_type = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_type");
-    new_zeta = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_zeta");
-    new_soft = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_soft");
-
-    /* The mirror sizes its own copy of the sidecar from AllocatedForeignNodes, so that has to
-     * read as the new count while it allocates -- and go back if it cannot. */
+    int n_foreign = (int) alloc_foreign_ll;
+    long long new_slots = local_slots + (long long) n_foreign;
     int mirror_grown = 0;
-    if(new_nodes && new_extnodes && new_tag && new_type && new_zeta && new_soft)
+
+    for(int attempt = 0; attempt < 2 && !mirror_grown; attempt++)
     {
-        AllocatedForeignNodes = n_foreign;
-        mirror_grown = gpu_gravity_tree_grow_foreign((int) new_slots);
-        if(!mirror_grown) {AllocatedForeignNodes = old_foreign;}
-        /* The dirty set is bounded by the mirror it repairs; grow it with the mirror, or the
-         * claims the walk makes on the new foreign slots fall outside it. */
-        if(mirror_grown) {gpu_node_dirty_grow_to((int) new_slots);}
+        if(attempt == 1)
+        {
+            if(n_foreign == n_foreign_req) {break;}
+            n_foreign = n_foreign_req;
+            new_slots = local_slots + (long long) n_foreign;
+        }
+        new_nodes = (struct NODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct NODE), "tree_nodes");
+        if(new_nodes) {memcpy(new_nodes, Nodes_base, (size_t) keep_slots * sizeof(struct NODE));}
+        new_extnodes = (struct extNODE *) gpu_tree_alloc_host_built_bytes((size_t) new_slots * sizeof(struct extNODE), "tree_extnodes");
+        if(new_extnodes) {memcpy(new_extnodes, Extnodes_base, (size_t) keep_slots * sizeof(struct extNODE));}
+        new_tag  = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_tag");
+        new_type = (int *)     gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(int),     "tree_foreign_type");
+        new_zeta = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_zeta");
+        new_soft = (MyFloat *) gpu_tree_alloc_host_built_bytes((size_t) n_foreign * sizeof(MyFloat), "tree_foreign_soft");
+
+        if(new_nodes && new_extnodes && new_tag && new_type && new_zeta && new_soft)
+        {
+            AllocatedForeignNodes = n_foreign;
+            mirror_grown = gpu_gravity_tree_grow_foreign((int) new_slots, (int) keep_slots);
+            if(!mirror_grown) {AllocatedForeignNodes = old_foreign;}
+            if(mirror_grown) {gpu_node_dirty_grow_to((int) new_slots);}
+        }
+        if(!mirror_grown)
+        {
+            if(new_soft)     {gpu_tree_free_bytes(new_soft);     new_soft = NULL;}
+            if(new_zeta)     {gpu_tree_free_bytes(new_zeta);     new_zeta = NULL;}
+            if(new_type)     {gpu_tree_free_bytes(new_type);     new_type = NULL;}
+            if(new_tag)      {gpu_tree_free_bytes(new_tag);      new_tag = NULL;}
+            if(new_extnodes) {gpu_tree_free_bytes(new_extnodes); new_extnodes = NULL;}
+            if(new_nodes)    {gpu_tree_free_bytes(new_nodes);    new_nodes = NULL;}
+        }
     }
     if(!mirror_grown)
     {
@@ -4251,15 +4274,9 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
                "the GPU node mirror are on top of that, and the mirror is usually the larger of the two. "
                "The ghost import this step does not fit in node memory; feasible: fewer ranks/node, or "
                "lower resolution.\n",
-               ThisTask, n_foreign,
-               (double)((size_t) n_foreign * (sizeof(struct NODE) + sizeof(struct extNODE))) / (1024.0 * 1024.0));
+               ThisTask, n_foreign_req,
+               (double)((size_t) n_foreign_req * (sizeof(struct NODE) + sizeof(struct extNODE))) / (1024.0 * 1024.0));
         fflush(stdout);
-        if(new_soft)     {gpu_tree_free_bytes(new_soft);}
-        if(new_zeta)     {gpu_tree_free_bytes(new_zeta);}
-        if(new_type)     {gpu_tree_free_bytes(new_type);}
-        if(new_tag)      {gpu_tree_free_bytes(new_tag);}
-        if(new_extnodes) {gpu_tree_free_bytes(new_extnodes);}
-        if(new_nodes)    {gpu_tree_free_bytes(new_nodes);}
         return 1;
     }
     memset(new_tag,  0, (size_t) n_foreign * sizeof(int));

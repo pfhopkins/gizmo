@@ -387,7 +387,7 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
  * two are kept adjacent so they can be read side by side.  Only the prefix already in use is
  * copied -- the foreign range is written by the install that follows (gpu_mirror_publish_imported_node).
  * Returns 1 on success, 0 on failure. */
-extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes)
+extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes)
 {
     /* Enough node slots is not enough on its own: the sidecar mirror is sized separately, from
      * AllocatedForeignNodes, so it has to be checked on its own terms or a grow that only widened
@@ -405,7 +405,8 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes)
     }
 
     const struct gpu_gravity_tree_soa_t old_soa = soa_;
-    const int n_old = (soa_capacity_ < min_nodes) ? soa_capacity_ : min_nodes;
+    int n_old = (soa_capacity_ < min_nodes) ? soa_capacity_ : min_nodes;
+    if(keep_nodes >= 0 && keep_nodes < n_old) {n_old = keep_nodes;}
 
     /* Hand alloc_arrays_ a BLANK set to fill.  It returns at the first field it cannot allocate,
      * leaving every later field as it found it -- so if it were given the live set, the rollback
@@ -438,7 +439,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes)
     GIZMO_SOA_COPY(bitflags, n_old);
     GIZMO_SOA_COPY(maxsoft,  n_old);
     GIZMO_SOA_COPY(N_part,   n_old);
-    GIZMO_SOA_COPY(suns_backup, (long) n_old * 8);
+    GIZMO_SOA_COPY(suns_backup, (long)((MaxNodes < n_old) ? MaxNodes : n_old) * 8);
     /* foreign_leaf_* are deliberately NOT copied: they describe the previous import, which the
      * scatter overwrites for every slot it installs. */
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
