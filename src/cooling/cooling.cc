@@ -944,21 +944,23 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #ifdef RT_INFRARED
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
-    auto cooling_rootfind_function = [&](double du) { /* control the *relative* error on the *change* in u */
+    auto cooling_residual_u_du = [&](double u_trial, double du) { /* control the *relative* error on the *change* in u */
 #ifdef RT_INFRARED
         cell[target].Dust_Temperature = Tdust_entry;
 #endif
 #ifdef TWO_TEMPERATURE_PLASMA
-        double u_e_trial = u_e_old_cgs_2T + (du - hydro_du_2T) + hydro_du_to_e_2T;
+        double u_e_trial = (u_trial < 0.5 * u_old)
+            ? (u_trial + (u_e_old_cgs_2T - u_old) - hydro_du_2T + hydro_du_to_e_2T)
+            : (u_e_old_cgs_2T + (du - hydro_du_2T) + hydro_du_to_e_2T);
         if(!(u_e_trial > 0)) {u_e_trial = (u_e_old_cgs_2T > 0) ? 1e-30 * u_e_old_cgs_2T : 1e-30;}
         double T_e_trial = (2./3.) * rho * u_e_trial / (n_e_phys_2T * BOLTZMANN_CGS);
         if(!(T_e_trial > 0)) {T_e_trial = 1.0;}
         return du - ratefact * CoolingRate(log10(T_e_trial), rho, ne_guess, ne_eval, target, pp, cell) * dt;
 #else
-        return du - ratefact * CoolingRateFromU(u_old+du, rho, ne_guess, ne_eval, target, pp, cell) * dt;
+        return du - ratefact * CoolingRateFromU(u_trial, rho, ne_guess, ne_eval, target, pp, cell) * dt;
 #endif
     };
-    double du_net = cooling_rootfind_function(u - u_old), du_net_upper = du_net, du_net_lower = du_net;
+    double du_net = cooling_residual_u_du(u, u - u_old), du_net_upper = du_net, du_net_lower = du_net;
 
     /* bracketing */
     double u_step_fac = 1.1;
@@ -966,10 +968,10 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     while(du_net_upper * du_net_lower > 0 && bracket_iter<MAXITER){
         if((u_lower <= u_min) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
         u_upper *= u_step_fac; 
-        du_net_upper = cooling_rootfind_function(u_upper - u_old);
+        du_net_upper = cooling_residual_u_du(u_upper, u_upper - u_old);
 	if(du_net*du_net_upper < 0){u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
 	u_lower = DMAX(u_lower/u_step_fac,u_min); // bound u_lower because we don't trust cooling function below this
-        du_net_lower = cooling_rootfind_function(u_lower - u_old);
+        du_net_lower = cooling_residual_u_du(u_lower, u_lower - u_old);
 	if(du_net*du_net_lower < 0){u_upper = u; du_net_upper = du_net; break;} // let u_lower an u_old be the brackets
         u_step_fac *= 1.1;
         bracket_iter++;
@@ -980,16 +982,28 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
             if((du_net_upper * du_net_lower >= 0) || isnan(du_net_lower) || isnan(du_net_upper)) {PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper); endrun(10);}
             
-            /* core iteration to convergence */
-            BrentRootfindResult rfr = brent_rootfind(cooling_rootfind_function,
-                                                    u_upper-u_old, u_lower-u_old,
-                                                    du_net_upper, du_net_lower,
-                                                    1e-2, 1e-15 * u_old, MAXITER);
-            u = rfr.x + u_old;
+            /* core iteration to convergence. Net cooling is solved in x = ln(u/u_old), passing u_trial = u_old*exp(x)
+               explicitly (so huge cooling factors never underflow u_old + du to 0) and du = u_old*expm1(x) for accuracy
+               near x = 0. Scaling rel_tol by 1/max(1, |x_b|) keeps the accepted log-width <= 1e-2 even for large cooling
+               factors while remaining relative to |du| near x = 0. Net heating is solved for the change in u. */
+            const int solve_in_log = (du_net > 0);
+            auto x_residual = [&](double x) {
+                return solve_in_log ? cooling_residual_u_du(u_old * exp(x), u_old * expm1(x))
+                                    : cooling_residual_u_du(u_old + x, x);
+            };
+            const double x_a = solve_in_log ? log(u_upper / u_old) : (u_upper - u_old);
+            const double x_b = solve_in_log ? log(u_lower / u_old) : (u_lower - u_old);
+            const double f_a = solve_in_log ? x_residual(x_a) : du_net_upper;
+            const double f_b = solve_in_log ? x_residual(x_b) : du_net_lower;
+            const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, fabs(x_b))) : 1e-2;
+            BrentRootfindResult rfr = brent_rootfind(x_residual, x_a, x_b,
+                                                    f_a, f_b,
+                                                    rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER);
+            u = solve_in_log ? (u_old * exp(rfr.x)) : (u_old + rfr.x);
 
             /* crash condition */
             if((rfr.iter >= MAXITER) || isnan(u)) {
-                printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, u_upper-u_old, u_lower-u_old, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
+                printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
             }
             u = DMAX(u_min,u);
         } else {u = u_min;}
@@ -2208,6 +2222,9 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
     f_dustgas_solar=1; urad_G0=1; // initialize metal/dust and radiation fields. will assume solar-Z and spatially-uniform Habing field for incident FUV radiation unless reset below.
 #ifdef RT_ISRF_BACKGROUND
     urad_G0 = All.InterstellarRadiationFieldStrength;
+#if !defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
+    urad_G0 = get_FUV_G0(i, 0, 0, pp, cell); /* no transported FUV band: the background as photoelectric heating takes it (Draine field, dust-attenuated along the column); H2 self-shielding is applied below */
+#endif
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
     if(cell[i].DelayTimeHII > 0) {cell[i].MolecularMassFraction_perNeutralH=cell[i].MolecularMassFraction=0; return;} // force gas flagged as in HII regions to have zero molecular fraction
@@ -2222,7 +2239,11 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
 #endif
     /* get incident radiation field from whatever module we are using to track it */
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
+#if defined(RT_ISRF_BACKGROUND) && !defined(CHIMES) && (!defined(RADTRANSFER) || defined(RT_USE_GRAVTREE))
+    urad_G0 = DMAX(get_FUV_G0(i, 0, 0, pp, cell), 1.e-10); /* local long-range UV plus dust-attenuated ISRF (UVB added once below) */
+#else
     urad_G0 = DMAX(cell[i].Rad_Flux_UV, 1.e-10); // note this is ALREADY self-shielded by dust, so we need to be careful about 2x-counting the self-shielding approximation below; hence limit this to a rather sizeable value  //
+#endif
 #endif
 #if defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER)
     int whichbin = RT_FREQ_BIN_LYMAN_WERNER;
