@@ -990,9 +990,9 @@ double single_star_wind_mdot(int n, int set_mode) { //if set_mode is zero then t
         // let's calculate N_wind = Mdot_wind * t_wind / dm_wind, where t_wind is solved from: Mdot_wind * t_wind = material swept up = 4/3 pi rho (v_wind*t_wind)^3
         double v_wind = single_star_wind_velocity(n);
         double t_wind =sqrt( wind_mass_loss_rate * (3.0/(4.0*M_PI*P[n].DensityAroundParticle)) / (v_wind*v_wind*v_wind));
-        double N_wind = wind_mass_loss_rate * t_wind / target_mass_for_wind_spawning(n);
-
         int old_wind_mode = P[n].wind_mode;
+        P[n].wind_mode = 1; double dm_wind_cell = target_mass_for_wind_spawning(n); P[n].wind_mode = old_wind_mode; // the mass winds are spawned with, as if winds held the discrete channel, whichever channel holds it now
+        double N_wind = wind_mass_loss_rate * t_wind / dm_wind_cell;
 #ifdef SINGLE_STAR_FB_WINDS_TEST_MODE
         P[n].wind_mode = SINGLE_STAR_FB_WINDS_TEST_MODE; /* pin the mode, so a run can exercise one injection path on its own */
 #else
@@ -1015,7 +1015,7 @@ double single_star_wind_mdot(int n, int set_mode) { //if set_mode is zero then t
            All.Time is a scale factor under comoving integration, so the elapsed time comes from the same
            helper the stellar ages use rather than from differencing it. */
         double dt_since_mode_change = evaluate_time_since_t_initial_in_Gyr(P[n].wind_mode_time) / UNIT_TIME_IN_GYR; // physical elapsed time, code units
-        double N_spawn_since_change = (wind_mass_loss_rate > 0) ? dt_since_mode_change * wind_mass_loss_rate / target_mass_for_wind_spawning(n) : 0;
+        double N_spawn_since_change = (wind_mass_loss_rate > 0) ? dt_since_mode_change * wind_mass_loss_rate / dm_wind_cell : 0;
         if((desired_wind_mode != old_wind_mode) && (old_wind_mode != 0) && (N_spawn_since_change < 8)) {desired_wind_mode = old_wind_mode;} // not enough has elapsed: keep the current mode
         P[n].wind_mode = desired_wind_mode;
 #endif
