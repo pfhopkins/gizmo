@@ -606,9 +606,6 @@ int sink_isactive(int i)
 void sink_final_operations(void)
 {
     int i, k, n, bin; double dt, mass_disk, mdot_disk, MgasBulge, MstarBulge, r0; k=0;
-#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-    int count_sink_elim=0, tot_sink_elim;
-#endif
 
 #ifdef SINK_REPOSITION_ON_POTMIN
     for (int n : ActiveParticleList)
@@ -644,15 +641,9 @@ void sink_final_operations(void)
         /* Skip swallowed-sink slots. sink_swk_pair_kernel zeroes Mass / Sink_Mass / Sink_Mdot
          * on the absorbed sink; running radiation-loss / timebin accounting / protostellar
          * evolution (ps_Tc bisection) on those zeroed fields is the cause of the post-Accretion-done
-         * Vista stall + degenerate-input ps_Tc warnings. Increment count_sink_elim here to preserve
-         * the pre-fix bookkeeping (the prior late-check at end of loop body served the same role
-         * AFTER the bad protostellar-update call). */
-        if(P[n].Type != 5 || P[n].Mass <= 0 || !isfinite(P[n].Mass) || P[n].SwallowID != 0) {
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-            count_sink_elim++;
-#endif
-            continue;
-        }
+         * Vista stall + degenerate-input ps_Tc warnings. They are not counted out of All.TotSinks here: the
+         * rearrange that removes them does that. */
+        if(P[n].Type != 5 || P[n].Mass <= 0 || !isfinite(P[n].Mass) || P[n].SwallowID != 0) {continue;}
         int update_sink_moments = 0; // flag whether to go into the block below updating conserved quantities like mass, momentum, etc
         if(P[n].Mass > 0)
         {
@@ -864,16 +855,10 @@ void sink_final_operations(void)
 
 /* check promotion and clipping flags */
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-        singlestar_subgrid_protostellar_evolution_update_track(n, dm, dt);
-        if((P[n].Type!=5) || (P[n].Mass<=0) || !isfinite(P[n].Mass)) {count_sink_elim++;} // our subroutine has promoted or removed this sink: one fewer BH-type particle exists now //
+        singlestar_subgrid_protostellar_evolution_update_track(n, dm, dt); // a sink left with no mass is removed, and All.TotSinks updated, by the next rearrange_particle_sequence()
 #endif
         
     } // for(i=0; i<N_active_loc_Sink; i++)
-
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-    MPI_Allreduce(&count_sink_elim, &tot_sink_elim, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    All.TotSinks -= tot_sink_elim;
-#endif
 
 }
 

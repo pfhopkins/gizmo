@@ -146,7 +146,7 @@ static void sink_swk_scatter(const int *active_list, int num_active,
 #ifdef SINK_COUNTPROGS
         P[i].Sink_CountProgs += out.Sink_CountProgs;
 #endif
-#ifdef GALSF
+#if defined(GALSF) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* with protostellar evolution StellarAge is the survivor's own stage clock (the time it entered its current stage), not a formation time to inherit */
         SCATTER_MIN(P[i].StellarAge, Accreted_Age)
 #endif
         if(out.swallowed_sink_GravWork > P[i].GravWork) {P[i].GravWork = out.swallowed_sink_GravWork;}
@@ -281,7 +281,7 @@ void spawn_sink_wind_feedback(void)
 #if defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type==5) {if((P[i].Mass <= 3.5*P[i].Sink_Formation_Mass) || (P[i].Sink_Mass*UNIT_MASS_IN_SOLAR < 0.01)) {sink_eligible_to_spawn=0;}}  // spawning causes problems in these modules for low-mass sinks, so arbitrarily restrict to this, since it's roughly a criterion on the minimum particle mass. and for <0.01 Msun, in pre-collapse phase, no jets
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-            if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {sink_eligible_to_spawn=1;}} // spawn the SNe ejecta no matter what the sink or 'unspawned' mass flag actually is
+            if(P[i].Type==5) {if((P[i].ProtoStellarStage == 6) && (P[i].Mass > 0)) {sink_eligible_to_spawn=1;}} // spawn the SNe ejecta no matter what the sink or 'unspawned' mass flag actually is; a sink merged away this step (mass 0) spawns nothing: the survivor took its unspawned mass
 #endif
 #endif
             if(sink_eligible_to_spawn)
