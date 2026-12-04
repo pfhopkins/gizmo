@@ -128,15 +128,41 @@ void hydro_accumulate_neighbor(
     kernel.dv = local.Vel - VelPred_j;
     kernel.rho_ij_inv = 2.0 / (local.Density + CellP[j].Density);
     /* both sides take the cell size from the cell volume, so every pair quantity built from them (face checks, transport speed caps) is the same seen from either cell */
-    double Particle_Size_i = pow(local.Mass / local.Density, 1.0/NUMDIMS) * All.cf_atime;
-    double Particle_Size_j = pow(P[j].Mass / CellP[j].Density, 1.0/NUMDIMS) * All.cf_atime;
+#if (NUMDIMS == 3)
+    double Particle_Size_i = cbrt(local.Mass / local.Density) * All.cf_atime;
+    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
+#elif (NUMDIMS == 2)
+    double Particle_Size_i = sqrt(local.Mass / local.Density) * All.cf_atime;
+    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
+#else
+    double Particle_Size_i = (local.Mass / local.Density) * All.cf_atime;
+    double Particle_Size_j = (P[j].Mass / CellP[j].Density) * All.cf_atime;
+#endif
 
-    kernel.sound_j = CellP[j].effective_soundspeed();
-    kernel.vsig = kernel.sound_i + kernel.sound_j;
+#ifdef HYDRO_SPH
+    const bool skip_vsig_prep = false;
+#else
+    const bool skip_vsig_prep = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER) && (substep_vsig != nullptr);
+#endif
+    if(!skip_vsig_prep) {
+        kernel.sound_j = CellP[j].effective_soundspeed();
+        kernel.vsig = kernel.sound_i + kernel.sound_j;
+    } else {
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+        kernel.sound_j = CellP[j].effective_soundspeed();
+#else
+        kernel.sound_j = 0;
+#endif
+        kernel.vsig = *substep_vsig;
+    }
 
 #ifdef COSMIC_RAY_FLUID
     double CosmicRayPressure_j[N_CR_PARTICLE_BINS];
-    for(k=0; k<N_CR_PARTICLE_BINS; k++) {CosmicRayPressure_j[k] = Get_Gas_CosmicRayPressure(j, k, CellP);}
+    const double cr_inv_vol_j = (CellP[j].Mass > 0 && CellP[j].Density > 0) ? (CellP[j].Density / CellP[j].Mass) : 0.0;
+    for(k=0; k<N_CR_PARTICLE_BINS; k++) {
+        double ecr_j = CellP[j].CosmicRayEnergyPred[k];
+        CosmicRayPressure_j[k] = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_j * cr_inv_vol_j) : 0.0;
+    }
 #endif
     /* BPred_j declared unconditionally so nonideal_mhd can take it as a plain
        arg; zero-init when MAGNETIC is off (function body guards with MHD_NON_IDEAL
@@ -213,19 +239,27 @@ void hydro_accumulate_neighbor(
        them as plain args; zero under !MAGNETIC (unused on that path). */
     double magneticspeed_i = 0, magneticspeed_j = 0;
 #ifdef MAGNETIC
-    kernel.b2_j = BPred_j.norm_sq();
-    kernel.alfven2_j = kernel.b2_j * fac_magnetic_pressure / CellP[j].Density;
-    kernel.alfven2_j = DMIN(kernel.alfven2_j, 1000. * kernel.sound_j*kernel.sound_j);
-    double vcsa2_j = kernel.sound_j*kernel.sound_j + kernel.alfven2_j;
-    double vcsa2_i = kernel.sound_i*kernel.sound_i + kernel.alfven2_i;
-    double Bpro2_j = dot(BPred_j, kernel.dp) / kernel.r; Bpro2_j *= Bpro2_j;
-    magneticspeed_j = sqrt(0.5 * (vcsa2_j + sqrt(DMAX((vcsa2_j*vcsa2_j -
-            4 * kernel.sound_j*kernel.sound_j * Bpro2_j*fac_magnetic_pressure/CellP[j].Density), 0))));
-    double Bpro2_i = dot(local.BPred, kernel.dp) / kernel.r; Bpro2_i *= Bpro2_i;
-    magneticspeed_i = sqrt(0.5 * (vcsa2_i + sqrt(DMAX((vcsa2_i*vcsa2_i -
-            4 * kernel.sound_i*kernel.sound_i * Bpro2_i*fac_magnetic_pressure/local.Density), 0))));
-    kernel.vsig = magneticspeed_i + magneticspeed_j;
-    Bpro2_i /= kernel.b2_i; Bpro2_j /= kernel.b2_j;
+    if(!skip_vsig_prep) {
+        kernel.b2_j = BPred_j.norm_sq();
+        kernel.alfven2_j = kernel.b2_j * fac_magnetic_pressure / CellP[j].Density;
+        kernel.alfven2_j = DMIN(kernel.alfven2_j, 1000. * kernel.sound_j*kernel.sound_j);
+        double vcsa2_j = kernel.sound_j*kernel.sound_j + kernel.alfven2_j;
+        double vcsa2_i = kernel.sound_i*kernel.sound_i + kernel.alfven2_i;
+        double Bpro2_j = dot(BPred_j, kernel.dp) * rinv; Bpro2_j *= Bpro2_j;
+        magneticspeed_j = sqrt(0.5 * (vcsa2_j + sqrt(DMAX((vcsa2_j*vcsa2_j -
+                4 * kernel.sound_j*kernel.sound_j * Bpro2_j*fac_magnetic_pressure/CellP[j].Density), 0))));
+        double Bpro2_i = dot(local.BPred, kernel.dp) * rinv; Bpro2_i *= Bpro2_i;
+        magneticspeed_i = sqrt(0.5 * (vcsa2_i + sqrt(DMAX((vcsa2_i*vcsa2_i -
+                4 * kernel.sound_i*kernel.sound_i * Bpro2_i*fac_magnetic_pressure/local.Density), 0))));
+        kernel.vsig = magneticspeed_i + magneticspeed_j;
+        Bpro2_i /= kernel.b2_i; Bpro2_j /= kernel.b2_j;
+    } else {
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+        kernel.b2_j = BPred_j.norm_sq();
+        kernel.alfven2_j = kernel.b2_j * fac_magnetic_pressure / CellP[j].Density;
+        kernel.alfven2_j = DMIN(kernel.alfven2_j, 1000. * kernel.sound_j*kernel.sound_j);
+#endif
+    }
 #endif
 
     /* relative velocity along separation vector + hubble correction */

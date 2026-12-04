@@ -416,7 +416,19 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #ifdef HYDRO_MULTIFLUID
                 if(!same_lagrangian_fluid_id(kp[ii].FluidType, kp[j].FluidType)) {continue;} /* different fluids exchange no fluxes, as in the hydro pass */
 #endif
-                memset(&Fluxes, 0, sizeof(Fluxes));
+                if(kmode == HYDRO_PAIR_SUBSTEP_LATER) {
+#ifdef COSMIC_RAY_FLUID
+                    for(int k=0; k<N_CR_PARTICLE_BINS; k++) {
+                        Fluxes.CosmicRayPressure[k] = 0;
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+                        Fluxes.CosmicRayAlfvenEnergy[k][0] = 0;
+                        Fluxes.CosmicRayAlfvenEnergy[k][1] = 0;
+#endif
+                    }
+#endif
+                } else {
+                    memset(&Fluxes, 0, sizeof(Fluxes));
+                }
                 hydro_accumulate_neighbor(local, out, kernel, Fluxes, j,
                                           local.dt_hydrostep_i, kp, kc,
                                           kTimeBinActive, kNeedWakeup, kWakeupDirty,
