@@ -241,6 +241,22 @@ def test_wind_elements_independent_of_cadence(built_elements):
         assert abs((m1 - m0) / (40.0 - ms) - 1) < 1e-12 and abs((40.0 - ms) / (M1 - M0) - 1) < 1e-12
 
 
+def ia_yields_at(F, z_birth):
+    """Type Ia yields [Msun] per table element at birth metallicity z_birth, as stbl_type_ia_yield: type_ia_yields is
+    [NZ, NELEM] (stella-tables 9a6847e on), linear in log Z on the log_Z grid, clamped at the ends; a 1D table is used as is."""
+    y = F["type_ia_yields"][()].astype(np.float64)
+    if y.ndim == 1:
+        return y
+    lz, v = F["log_Z"][()].astype(np.float64), np.log10(max(z_birth, 1e-10))
+    if v <= lz[0]:
+        return y[0]
+    if v >= lz[-1]:
+        return y[-1]
+    i = np.searchsorted(lz, v, side="right") - 1
+    f = (v - lz[i]) / (lz[i + 1] - lz[i])
+    return (1 - f) * y[i] + f * y[i + 1]
+
+
 def test_ia_delivers_m_ch_of_ia_matter(built_ia_ledger):
     """Type Ia with GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER (opt-in, stella_dev 579e0bf93): an event is the table's M_Ch of Ia matter. The white dwarf (M_WD) goes to the gas with the
     table's Ia composition, and M_Ch - M_WD of the gas in the star's kernel becomes Ia composition in place (no mass moves). The
@@ -249,7 +265,7 @@ def test_ia_delivers_m_ch_of_ia_matter(built_ia_ledger):
     fraction; 1e-10 of the larger term), so the gas gains the table's M_Ch of Fe less the converted gas's own Fe; the metal ledger
     (mass_balance_steps.txt) and every slot of the element ledger (mass_balance_elements.txt) close to 1e-12 at every checkpoint."""
     with h5py.File(built_ia_ledger["StellarTablesFile"], "r") as F:
-        y = F["type_ia_yields"][()].astype(np.float64)
+        y = ia_yields_at(F, 0.014)  # the white dwarf's birth metallicity in the ICs (make_..._ics default z)
     M_ch = y.sum()
     f = np.r_[y[2:].sum(), y[FIRE_ELEMENTS]] / M_ch
     ic, snaps, rows = run("ia_m_ch", built_ia_ledger, which=("wd",), exe="GIZMO_ia_ledger", ic_args=dict(n_metals=11))
