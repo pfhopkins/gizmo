@@ -748,3 +748,13 @@ extern "C" int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags)
     soa->bitflags[k] = new_bitflags;
     return 0;
 }
+
+extern "C" int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag)
+{
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->foreign_leaf_tag) {return 1;}
+    const int fs = abs_idx - (All.TreeNodeIndexBase + MaxNodes);
+    if(fs < 0 || fs >= soa->foreign_leaf_cap) {return 1;}
+    soa->foreign_leaf_tag[fs] = new_tag;
+    return 0;
+}

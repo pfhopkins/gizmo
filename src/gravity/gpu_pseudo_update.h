@@ -62,6 +62,10 @@ int gpu_set_soa_sibling(int abs_idx, int new_sibling);
 /* Bitflags twin of gpu_set_soa_nextnode: mirror one node's AoS bitflags word into its SoA slot. */
 int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags);
 
+/* Mirror one foreign node's leaf_tag update into the SoA foreign-leaf sidecar (used when
+ * an on-demand LET patch attaches children to a previously truncated foreign node). */
+int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag);
+
 /* Re-sum ancestor topnode moments directly in SoA after the
  * foreign pseudo data is in place (i.e. after gpu_scatter_pseudo_to_soa).
  * Recursive CPU walk of the topnode tree (all NTopnodes nodes; typically

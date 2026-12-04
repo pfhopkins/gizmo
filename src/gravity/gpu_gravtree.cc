@@ -120,13 +120,24 @@ double gpu_get_ags_zeta(const struct particle_data *Pp, int p)
  * gpu_device_error_sentinel.h; on the Mac OpenMP build (no GPU compiler) a plain host static suffices
  * (the Kokkos lambda runs on host threads).  Plain `static long long` here built on Mac but failed the
  * Vista nvcc compile (#20096-D: address of a host variable in device code). */
+#define GPU_GRAV_SHORTFALL_CAP 512
 #if defined(GIZMO_GPU_COMPILER)
 static __managed__ long long g_inv_fterm_aggregate = 0;   /* predicate-OPEN foreign terminal, NOT a leaf -> illegal */
 static __managed__ long long g_unship_aggregate = 0;      /* ... of which the sender could never have shipped */
+static __managed__ int g_shortfall_nodes[GPU_GRAV_SHORTFALL_CAP];
+static __managed__ int g_shortfall_count = 0;
 #else
 static long long g_inv_fterm_aggregate = 0;
 static long long g_unship_aggregate = 0;
+static int g_shortfall_nodes[GPU_GRAV_SHORTFALL_CAP];
+static int g_shortfall_count = 0;
 #endif
+
+static KOKKOS_INLINE_FUNCTION void gpu_grav_record_shortfall_node(int no)
+{
+    const int idx = Kokkos::atomic_fetch_add(&g_shortfall_count, 1);
+    if(idx >= 0 && idx < GPU_GRAV_SHORTFALL_CAP) {g_shortfall_nodes[idx] = no;}
+}
 
 /* The device replicas of weight_function_for_weighted_motion_smoothing and
  * ags_gravity_kernel_shared_BITFLAG were collapsed into gravtree_force_kernel.h
@@ -1616,7 +1627,10 @@ gpu_gravtree_walk_one(const gpu_grav_walk_ctx_t &ctx, int target, grav_pair_opti
         if(!gpu_grav_node_member_geometry(ctx, nd, in.open, s_node, mass_node, dr, r2)) {no = nd.sibling; continue;} /* pure-star node, star target */
         int note;
         const gravtree_open_t pred = gpu_grav_node_member_decide(ctx, nd, in.open, mass_node, r2, note);
-        if(note != GPU_GRAV_NOTE_NONE) {gpu_grav_note_commit(1, (note == GPU_GRAV_NOTE_UNSHIPPABLE) ? 1 : 0);}
+        if(note != GPU_GRAV_NOTE_NONE) {
+            if(note == GPU_GRAV_NOTE_TRUNCATED) {gpu_grav_record_shortfall_node(no);}
+            gpu_grav_note_commit(1, (note == GPU_GRAV_NOTE_UNSHIPPABLE) ? 1 : 0);
+        }
         if(pred == GRAV_SKIP_NODE) {no = nd.sibling; continue;}
         if(pred == GRAV_OPEN_NODE) {no = nd.nextnode; continue;}
         gpu_grav_evaluate_node(ctx, nd, in, core, pair, optional, s_node, mass_node, dr, r2);
@@ -1867,7 +1881,11 @@ struct GravPacketMaskedPolicy {
             if(!gpu_grav_node_member_geometry(e.ctx, nd, open[m], s_node, mass_node, dr, r2)) {continue;}   /* a star member is done with a pure-star node */
             int note;
             const gravtree_open_t pred = gpu_grav_node_member_decide(e.ctx, nd, open[m], mass_node, r2, note);
-            if(note != GPU_GRAV_NOTE_NONE) {n_note++; if(note == GPU_GRAV_NOTE_UNSHIPPABLE) {n_unship++;}}
+            if(note != GPU_GRAV_NOTE_NONE) {
+                n_note++;
+                if(note == GPU_GRAV_NOTE_TRUNCATED) {gpu_grav_record_shortfall_node(no);}
+                if(note == GPU_GRAV_NOTE_UNSHIPPABLE) {n_unship++;}
+            }
             if(pred == GRAV_SKIP_NODE) {continue;}
             if(pred == GRAV_OPEN_NODE) {device_packet_mask_set(open_mask, m); continue;}
             device_packet_mask_set(accept_mask, m);
@@ -2935,7 +2953,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
 #endif
 
     /* Invariant guard: reset the per-walk counter. */
-    g_inv_fterm_aggregate = 0; g_unship_aggregate = 0;
+    g_inv_fterm_aggregate = 0; g_unship_aggregate = 0; g_shortfall_count = 0;
 
     /* The rest of the context: the source payload arrays and the Hermite and Ewald state.  The
      * pointers it holds are SharedSpace / captured-snapshot addresses valid for the launch. */
@@ -3029,6 +3047,10 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * reduces it across ranks and decides collectively whether to rebuild and redo, or stop. */
     gravity_note_incomplete_import_count(g_inv_fterm_aggregate);
     gravity_note_unshippable_import(g_unship_aggregate);
+    if(g_shortfall_count > 0) {
+        const int n_rec = (g_shortfall_count < GPU_GRAV_SHORTFALL_CAP) ? g_shortfall_count : GPU_GRAV_SHORTFALL_CAP;
+        gravity_note_incomplete_import_nodes(g_shortfall_nodes, n_rec, (g_shortfall_count > GPU_GRAV_SHORTFALL_CAP) ? 1 : 0);
+    }
 
     /* Scatter successes back to host; copy RT CellP fields from device mirror */
     int nsucceeded = 0;
@@ -3362,6 +3384,7 @@ gpu_ewald_walk_one(int target,
                     if(!grav_node_is_terminal(node_kind)) { no = tree_soa->nextnode[idx]; continue; }
                     if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED || node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {
                         Kokkos::atomic_add(&g_inv_fterm_aggregate, 1LL);
+                        if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED) {gpu_grav_record_shortfall_node(no);}
                         if(node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {Kokkos::atomic_add(&g_unship_aggregate, 1LL);}
                     }
                 }
@@ -3461,7 +3484,7 @@ extern "C" int gpu_ewald_walk_primary(void)
 #endif
 
     /* Import-completeness guard: reset the per-walk counter (see the primary walk). */
-    g_inv_fterm_aggregate = 0; g_unship_aggregate = 0;
+    g_inv_fterm_aggregate = 0; g_unship_aggregate = 0; g_shortfall_count = 0;
 
     Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>> ewald_policy(0, num_active, Kokkos::ChunkSize(1));   /* as the tree walk: uneven per-target cost */
     Kokkos::parallel_for("gpu_ewald_walk_primary", ewald_policy, KOKKOS_LAMBDA(int a) {
@@ -3487,6 +3510,10 @@ extern "C" int gpu_ewald_walk_primary(void)
      * import no longer covers what the walk asks of it. */
     gravity_note_incomplete_import_count(g_inv_fterm_aggregate);
     gravity_note_unshippable_import(g_unship_aggregate);
+    if(g_shortfall_count > 0) {
+        const int n_rec = (g_shortfall_count < GPU_GRAV_SHORTFALL_CAP) ? g_shortfall_count : GPU_GRAV_SHORTFALL_CAP;
+        gravity_note_incomplete_import_nodes(g_shortfall_nodes, n_rec, (g_shortfall_count > GPU_GRAV_SHORTFALL_CAP) ? 1 : 0);
+    }
 
     int nsucceeded = 0;
     for(int a = 0; a < num_active; a++) {

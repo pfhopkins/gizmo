@@ -11,6 +11,7 @@
 #include "../core/proto.h"
 #include "gpu_gravtree.h"
 #include "gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
+#include "let_data.h"           /* let_patch_shortfalls */
 #include "../mesh/gpu_neighbor_list.h"   /* the touched set's lifecycle counters, reported below */
 #include "../system/gpu_particles_arena.h"
 #include "../core/timestep_functions.h"   /* Hermite pass state, refreshed below */
@@ -417,6 +418,8 @@ void gravity_tree(void)
      * falling behind the particles, and rebuilding again would not address it. */
     const int gravity_let_repair_max = 1;
     int gravity_let_repair_attempts = 0;
+    const int gravity_let_patch_max = 6;
+    int gravity_let_patch_attempts = 0;
     /* Each committed walk adds to its target's GravWork and may lower its MinGravWorkBin
      * (gravity_record_walk_work). Keep the values this call started from, so an import repair that
      * redoes the walks puts both back instead of also counting the abandoned pass. Sized by the active
@@ -553,6 +556,29 @@ gravity_walk_attempt:
              * repair would cost a full tree and exchange and then stop here anyway.  Say so at the
              * first pass instead of at the second. */
             int all_unrepairable = (total[2] >= total[0]);
+            /* Fast path: patch only the missing foreign subtrees in place from their owning ranks
+             * before falling back to a global full-drift + full-tree rebuild. */
+            if(!all_unrepairable && gravity_let_repair_attempts == 0 && gravity_let_patch_attempts < gravity_let_patch_max)
+            {
+                const double t_patch_start = my_second();
+                const double child0_patch = CPU_ChildCharged;
+                long long patched_nodes = 0;
+                if(let_patch_shortfalls(&patched_nodes))
+                {
+                    gravity_let_patch_attempts++;
+                    if(ThisTask == 0)
+                    {
+                        printf("LET targeted patch (%d/%d): patched %lld missing node(s) across %lld of %d ranks in place (+%lld imported nodes).\n",
+                               gravity_let_patch_attempts, gravity_let_patch_max, total[0], total[1], NTask, patched_nodes);
+                        fflush(stdout);
+                    }
+                    gravity_clear_incomplete_import();
+                    Costtotal = 0; Ewaldcount = 0; N_nodesinlist = 0;
+                    for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {P[ActiveParticleList[ii]].GravWork = grav_work_at_call_start[ii]; P[ActiveParticleList[ii]].MinGravWorkBin = grav_work_bin_at_call_start[ii];}
+                    cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_patch_start, my_second()), child0_patch));
+                    goto gravity_walk_attempt;
+                }
+            }
             int repairing = (gravity_let_repair_attempts < gravity_let_repair_max) && !all_unrepairable;
             /* One line for the whole repair, not one per rank: the decision is collective and every
              * rank that saw a shortfall would otherwise say the same thing about it.  Pick the

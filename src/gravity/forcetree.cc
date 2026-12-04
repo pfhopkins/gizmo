@@ -2005,6 +2005,18 @@ static int    IncompleteImportNode = -1, IncompleteImportType = -1;
 static int    IncompleteImportHaveExample = 0;
 static unsigned long long IncompleteImportID = 0;
 static double IncompleteImportLen = 0, IncompleteImportMass = 0;
+#define GRAVITY_SHORTFALL_NODE_CAP 512
+static int    IncompleteImportNodes[GRAVITY_SHORTFALL_NODE_CAP];
+static int    IncompleteImportNodeCount = 0;
+static int    IncompleteImportNodeOverflow = 0;
+
+static void gravity_record_shortfall_node_locked(int node)
+{
+    if(node < 0) {return;}
+    for(int k = 0; k < IncompleteImportNodeCount; k++) {if(IncompleteImportNodes[k] == node) {return;}}
+    if(IncompleteImportNodeCount < GRAVITY_SHORTFALL_NODE_CAP) {IncompleteImportNodes[IncompleteImportNodeCount++] = node;}
+    else {IncompleteImportNodeOverflow = 1;}
+}
 
 void gravity_note_incomplete_import(int node, unsigned long long id, int ptype, double len, double mass)
 {
@@ -2018,6 +2030,7 @@ void gravity_note_incomplete_import(int node, unsigned long long id, int ptype, 
             IncompleteImportLen = len;   IncompleteImportMass = mass;
             IncompleteImportHaveExample = 1;
         }
+        gravity_record_shortfall_node_locked(node);
         IncompleteImportCount++;
     }
 }
@@ -2032,6 +2045,33 @@ void gravity_note_incomplete_import_count(long long n)
     {
         IncompleteImportCount += n;
     }
+}
+
+void gravity_note_incomplete_import_nodes(const int *nodes, int n, int overflow)
+{
+    if(n <= 0 && !overflow) {return;}
+#ifdef _OPENMP
+#pragma omp critical(_incomplete_import_)
+#endif
+    {
+        if(overflow) {IncompleteImportNodeOverflow = 1;}
+        for(int k = 0; k < n; k++) {gravity_record_shortfall_node_locked(nodes[k]);}
+    }
+}
+
+int gravity_get_incomplete_import_nodes(int *out, int cap, int *overflow_out)
+{
+    int n = 0;
+#ifdef _OPENMP
+#pragma omp critical(_incomplete_import_)
+#endif
+    {
+        if(overflow_out) {*overflow_out = IncompleteImportNodeOverflow;}
+        n = (IncompleteImportNodeCount < cap) ? IncompleteImportNodeCount : cap;
+        if(IncompleteImportNodeCount > cap && overflow_out) {*overflow_out = 1;}
+        for(int k = 0; k < n; k++) {out[k] = IncompleteImportNodes[k];}
+    }
+    return n;
 }
 
 /* For both host and device walks: how many of the shortfalls were of the unrepairable kind. */
@@ -2067,6 +2107,8 @@ void gravity_clear_incomplete_import(void)
     UnshippableImportCount = 0;
     IncompleteImportCount = 0;
     IncompleteImportHaveExample = 0;
+    IncompleteImportNodeCount = 0;
+    IncompleteImportNodeOverflow = 0;
 }
 
 /* How many accepted elements a walk holds between traversal and evaluation. The run lives
@@ -2249,11 +2291,18 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     /* Import-completeness notes are held here until the packet completes (a packet of several
      * that is abandoned for a pseudo-particle must leave no trace of the walk it did not
      * finish), then handed to the shared counters through the same calls as before. */
-    struct { long long count, unshippable; int have_example, node, ptype; unsigned long long id; double len, mass; } notes = {0, 0, 0, 0, 0, 0ULL, 0.0, 0.0};
+    struct {
+        long long count, unshippable;
+        int have_example, node, ptype;
+        unsigned long long id;
+        double len, mass;
+        int nodes[64], n_nodes, overflow;
+    } notes = {0, 0, 0, 0, 0, 0ULL, 0.0, 0.0, {0}, 0, 0};
     auto commit_notes = [&]()
     {
         if(notes.have_example) {gravity_note_incomplete_import(notes.node, notes.id, notes.ptype, notes.len, notes.mass);}
         gravity_note_incomplete_import_count(notes.count - (notes.have_example ? 1 : 0));
+        if(notes.n_nodes > 0 || notes.overflow) {gravity_note_incomplete_import_nodes(notes.nodes, notes.n_nodes, notes.overflow);}
         gravity_note_unshippable_import(notes.unshippable);
     };
 
@@ -3076,6 +3125,12 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                 {
                     notes.count++;
                     if(!notes.have_example) {notes.have_example = 1; notes.node = no; notes.id = (unsigned long long) P[members[m].target].ID; notes.ptype = ptype; notes.len = (double) nop->len; notes.mass = (double) nop->u.d.mass;}
+                    if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED)
+                    {
+                        int dup = 0;
+                        for(int k = 0; k < notes.n_nodes; k++) {if(notes.nodes[k] == no) {dup = 1; break;}}
+                        if(!dup) {if(notes.n_nodes < 64) {notes.nodes[notes.n_nodes++] = no;} else {notes.overflow = 1;}}
+                    }
                     if(node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {notes.unshippable++;}
                 }
                 /* ok this member will be using this node */
