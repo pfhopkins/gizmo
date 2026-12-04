@@ -3151,6 +3151,7 @@ int gx_mode_d_staging_acquire(void)
     if(gx_mode_d_staging_refused) {return 1;}
     gx_mode_d_staging_base = (char *) gizmo_gpu_alloc_pinned_host(GX_MODE_D_STAGING_BYTES, "ngl_moded_staging");
     if(!gx_mode_d_staging_base) {return 1;}
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) GX_MODE_D_STAGING_BYTES);
     try {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
         const auto instances = Kokkos::Experimental::partition_space(Kokkos::DefaultExecutionSpace(), 1, 1);
@@ -3173,7 +3174,8 @@ int gx_mode_d_staging_acquire(void)
         for(int k = 0; k < events_made; k++) {gx_mode_d_eval_events[k].destroy();}
         delete gx_mode_d_copy_instance; gx_mode_d_copy_instance = NULL;
         delete gx_mode_d_eval_instance; gx_mode_d_eval_instance = NULL;
-        gizmo_gpu_free_pinned_host(gx_mode_d_staging_base); gx_mode_d_staging_base = NULL; return 1;
+        gizmo_gpu_free_pinned_host(gx_mode_d_staging_base); gx_mode_d_staging_base = NULL;
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_BYTES); return 1;
     }
     return 0;
 }
@@ -3205,6 +3207,7 @@ void gx_mode_d_staging_release(void)
     delete gx_mode_d_eval_instance; gx_mode_d_eval_instance = NULL;
     gizmo_gpu_free_pinned_host(gx_mode_d_staging_base);
     gx_mode_d_staging_base = NULL;
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_BYTES);
 }
 
 /* The top-leaf map (see gpu_neighbor_list.h): one device array per tree, built on first use after a build. */

@@ -474,9 +474,14 @@ static char *g_hmax_update_scratch = NULL;
 static int *g_hmax_claim_list = NULL;   /* in the scratch: the claimed (drifted) nodes, published at release */
 static int g_hmax_claim_n = 0;
 
+/* One of the tree passes GPU_TREE_PASSES_ON_DEVICE moves (a machine choice, set in a SYSTYPE block); never on a host backend. */
 extern "C" int gpu_force_update_hmax_available(void)
 {
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
     return gizmo_gpu_default_space_is_host() ? 0 : 1;
+#else
+    return 0;
+#endif
 }
 
 /* After the exchange: publish the claimed nodes' mirrors from their canonical state, which now holds the local raise and
@@ -565,10 +570,11 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     DomainNumChanged = 0;
     const int n_claimed = flags_dev[0];
 
-    /* 2. bring the claimed nodes current.  A failure here (a drift-table or dilation refusal, an index outside the mirror)
-          may have changed nodes, so it is not answered by the host form: it stops the run, and this rank still joins the
-          exchange with nothing to send. */
-    if(gpu_device_node_list_bring_current(claim_list_dev, n_claimed, All.TreeNodeIndexBase, gpu_gravity_tree_capacity(), ti_now) != 0)
+    /* 2. bring the claimed nodes current.  A list the drift could not take is answered by the full sweep, which brings
+          every node the list would have and more (as in the tree update).  Not by the host form: nodes may already have
+          changed.  Only if the sweep fails too does the run stop, and this rank still joins the exchange with nothing to send. */
+    if(gpu_device_node_list_bring_current(claim_list_dev, n_claimed, All.TreeNodeIndexBase, gpu_gravity_tree_capacity(), ti_now) != 0
+       && gpu_force_drift_nodes(ti_now) != 0)
     {
         printf("Task=%d force_update_hmax (device): the active chains could not be brought current\n", ThisTask); fflush(stdout);
         endrun(929711);

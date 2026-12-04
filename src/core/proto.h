@@ -502,7 +502,7 @@ enum {
   GIZMO_MEM_PARTICLE_SOA = 0,   /* P / CellP / WakeupDirty persistent particle storage (UVM) */
   GIZMO_MEM_TREE_NODES,         /* local + foreign tree-node arrays (UVM) */
   GIZMO_MEM_STL_TIMEBIN,        /* ActiveParticleList / Next- / PrevInTimeBin (host STL) */
-  GIZMO_MEM_PINNED_HOST,        /* persistent page-locked host buffers (the staged host-to-device copy) */
+  GIZMO_MEM_PINNED_HOST,        /* persistent page-locked host buffers (the staged host-to-device copy, Mode D's transfer staging) */
   GIZMO_MEM_NFAMILY
 };
 void gizmo_mem_account_add(int family, long long delta_bytes);

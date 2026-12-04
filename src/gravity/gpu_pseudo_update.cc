@@ -18,6 +18,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
 #include "let_data.h"   /* ForeignLeaf{Tag,Type,Zeta}[] host sidecar (copied into the SoA below) */
 #include "let_wire_codec.h"   /* the record decoder the device install shares with the host install */
@@ -777,16 +778,17 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
 {
     if(nblocks <= 0) {return -1;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
+    /* A build without a device installs on the host: the pass would only copy the receive buffer once more. */
+    if(gizmo_gpu_default_space_is_host()) {return -2;}
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa) {return -2;}
-    unsigned char *buf_dev = (unsigned char *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>("let_install_recv", recv_bytes > 0 ? recv_bytes : 1);
-    struct let_install_block *blk_dev = (struct let_install_block *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>("let_install_blocks", (size_t) nblocks * sizeof(struct let_install_block));
-    long long *bad_dev = (long long *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>("let_install_bad", sizeof(long long));
+    /* Non-throwing: a device that cannot hold one more receive-buffer-sized block sends the install to the host. */
+    unsigned char *buf_dev = (unsigned char *) gizmo_gpu_alloc_device(recv_bytes > 0 ? recv_bytes : 1, "let_install_recv");
+    struct let_install_block *blk_dev = (struct let_install_block *) gizmo_gpu_alloc_device((size_t) nblocks * sizeof(struct let_install_block), "let_install_blocks");
+    long long *bad_dev = (long long *) gizmo_gpu_alloc_device(sizeof(long long), "let_install_bad");
     if(!buf_dev || !blk_dev || !bad_dev)
     {
-        if(buf_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(buf_dev);}
-        if(blk_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(blk_dev);}
-        if(bad_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(bad_dev);}
+        gizmo_gpu_free_device(buf_dev); gizmo_gpu_free_device(blk_dev); gizmo_gpu_free_device(bad_dev);
         return -2;
     }
     {
@@ -861,8 +863,8 @@ extern "C" long long gpu_let_install_blocks(const unsigned char *recv_buf, size_
         Kokkos::View<long long, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d(bad_dev);
         Kokkos::deep_copy(h, d); bad_host = h();
     }
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(buf_dev);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(blk_dev);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(bad_dev);
+    gizmo_gpu_free_device(buf_dev);
+    gizmo_gpu_free_device(blk_dev);
+    gizmo_gpu_free_device(bad_dev);
     return (bad_host < (long long) nblocks) ? bad_host : -1;
 }

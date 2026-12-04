@@ -930,16 +930,22 @@ static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_ou
   const int test_members = source_reach_map_tests_members();
   std::vector<struct gpu_hmax_reach_record> records(test_members ? ActiveParticleList.size() : 0);
   if(gpu_force_update_hmax_local(test_members ? records.data() : NULL) != 0) {return 1;}
-  for(size_t idx = 0; idx < records.size(); idx++)
+  const long long n_records = (long long) records.size();
+  const int record_chunk = gizmo_omp_particle_chunk(n_records);
+  #pragma omp parallel for schedule(dynamic, record_chunk)
+  for(long long idx = 0; idx < n_records; idx++)
   {
     const struct gpu_hmax_reach_record &r = records[idx];
     if(!r.valid || source_reach_map_member_covered(ActiveParticleList[idx], r.reach, r.growth)) {continue;}
     if(r.leaf_node >= 0 && source_reach_map_mark_stale(topleaf_map.topleaf_of(r.leaf_node, All.TreeNodeIndexBase)))
     {
-      if(Extnodes[r.leaf_node].Flag != GlobFlag && DomainNumChanged < NTopleaves)
+      #pragma omp critical(DomainListAppendHmax)
       {
-        Extnodes[r.leaf_node].Flag = GlobFlag;
-        DomainList[DomainNumChanged++] = r.leaf_node;
+        if(Extnodes[r.leaf_node].Flag != GlobFlag && DomainNumChanged < NTopleaves)
+        {
+          Extnodes[r.leaf_node].Flag = GlobFlag;
+          DomainList[DomainNumChanged++] = r.leaf_node;
+        }
       }
     }
   }
