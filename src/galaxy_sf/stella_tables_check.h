@@ -16,14 +16,13 @@
 #include <algorithm>
 #include <hdf5.h>
 
-/* empty or SET_ME: the default install of scripts/get_stella_tables.sh, ${STELLA_TABLES_PREFIX:-$HOME/.stella-tables/main}[/file] */
+/* empty or SET_ME: the run-directory link tables/ (tables[/file]), as the Stella params set it. The paths come from the parameter
+   file only; the binary reads no environment variable for them (as stella_dev's binary) */
 static inline void stella_tables_default_path(char *dst, size_t n, const char *tag, const char *file)
 {
     if(*dst && strcmp(dst, "SET_ME")) {return;}
-    const char *p = getenv("STELLA_TABLES_PREFIX"), *h = getenv("HOME");
-    int own = (p && *p);
-    snprintf(dst, n, "%s%s%s%s", own ? p : (h ? h : "."), own ? "" : "/.stella-tables/main", *file ? "/" : "", file);
-    printf("%-50s%s (not set: the default install of scripts/get_stella_tables.sh)\n", tag, dst);
+    snprintf(dst, n, "tables%s%s", *file ? "/" : "", file);
+    printf("%-50s%s (not set: the run-directory link tables/ to the stella-tables install)\n", tag, dst);
 }
 
 struct StellaSha256 {

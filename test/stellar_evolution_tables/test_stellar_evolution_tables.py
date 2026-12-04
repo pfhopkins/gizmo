@@ -5,8 +5,9 @@ the wind table is read from the same directory; GIZMO checks both against the co
   1. the installed files: GIZMO reports both ok and runs to TimeMax;
   2. a directory without tables: GIZMO stops at start-up, naming the file and the install script;
   3. a file with the right name but other content than its install recorded: same, naming its hash;
-  3b. StellarTablesFile unset or SET_ME: the install of scripts/get_stella_tables.sh at STELLA_TABLES_PREFIX is used; with
-     no install there GIZMO stops at start-up, naming the install script;
+  3b. StellarTablesFile unset or SET_ME: the run-directory link tables/ is used (no environment variable: the binary reads
+     its paths from the parameter file only, as stella_dev); with no tables behind the link GIZMO stops at start-up, naming
+     the install script;
   4. the lookups (node-shared tables, standalone build in unit/): exact at the grid nodes, closure of the ejecta,
      lifetime monotone, agreement with the reference implementation to 1e-12, same on both ranks.
 """
@@ -68,35 +69,44 @@ def test_wrong_table_stops(built, tmp_path):
     assert "Final time" not in log
 
 
-def deps_cache(tmp_path, built):
-    """a STELLA_TABLES_PREFIX linked to the installed tables"""
-    (tmp_path / "main").symlink_to(Path(built["StellarTablesFile"]).parent)
-    return tmp_path / "main" / "stellar_tables_unified.hdf5"
+class run_dir_link:
+    """the run-directory link tables/ (in TEST_DIR, where the runs start) to `target`, removed afterwards"""
+    def __init__(self, target):
+        self.link = TEST_DIR / "tables"; self.target = target
+    def __enter__(self):
+        if self.link.is_symlink() or self.link.exists():
+            self.link.unlink()
+        self.link.symlink_to(self.target)
+        return self.link
+    def __exit__(self, *exc):
+        self.link.unlink()
 
 
-def test_set_me_uses_deps_cache(built, tmp_path, monkeypatch):
-    main = deps_cache(tmp_path, built)
-    monkeypatch.setenv("STELLA_TABLES_PREFIX", str(tmp_path / "main"))
-    log = run({"StellarTablesFile": "SET_ME"}, allow_fail=False)
-    assert re.search(re.escape(str(main)) + r" stella-tables \S+ hash [0-9a-f]{64} ok\n", log) and "Final time" in log
+def test_set_me_uses_run_dir_link(built, monkeypatch):
+    monkeypatch.delenv("STELLA_TABLES_PREFIX", raising=False)
+    with run_dir_link(Path(built["StellarTablesFile"]).parent):
+        log = run({"StellarTablesFile": "SET_ME"}, allow_fail=False)
+    assert re.search(r"tables/stellar_tables_unified\.hdf5 stella-tables \S+ hash [0-9a-f]{64} ok\n", log) and "Final time" in log
 
 
-def test_unset_uses_deps_cache(built, tmp_path, monkeypatch):
-    main = deps_cache(tmp_path, built)
-    monkeypatch.setenv("STELLA_TABLES_PREFIX", str(tmp_path / "main"))
+def test_unset_uses_run_dir_link(built, monkeypatch):
+    monkeypatch.delenv("STELLA_TABLES_PREFIX", raising=False)
     unset = TEST_DIR / f"{TEST_NAME}_unset.params"
     unset.write_text("".join(l for l in (TEST_DIR / f"{TEST_NAME}.params").read_text().splitlines(True) if not l.startswith("StellarTablesFile")))
     try:
-        log = run(None, allow_fail=False, params_name=f"{TEST_NAME}_unset")
+        with run_dir_link(Path(built["StellarTablesFile"]).parent):
+            log = run(None, allow_fail=False, params_name=f"{TEST_NAME}_unset")
     finally:
         unset.unlink()
-    assert re.search(re.escape(str(main)) + r" stella-tables \S+ hash [0-9a-f]{64} ok\n", log) and "Final time" in log
+    assert re.search(r"tables/stellar_tables_unified\.hdf5 stella-tables \S+ hash [0-9a-f]{64} ok\n", log) and "Final time" in log
 
 
-def test_no_deps_cache_stops(built, tmp_path, monkeypatch):
-    monkeypatch.setenv("STELLA_TABLES_PREFIX", str(tmp_path))
-    log = run({"StellarTablesFile": "SET_ME"}, allow_fail=True)
-    assert f"{tmp_path}/stellar_tables_unified.hdf5 cannot be read" in log and "install with scripts/get_stella_tables.sh" in log
+def test_env_is_not_read(built, tmp_path, monkeypatch):
+    """STELLA_TABLES_PREFIX pointing at an install does not stand in for a missing run-directory link"""
+    monkeypatch.setenv("STELLA_TABLES_PREFIX", str(Path(built["StellarTablesFile"]).parent))
+    with run_dir_link(tmp_path):
+        log = run({"StellarTablesFile": "SET_ME"}, allow_fail=True)
+    assert "tables/stellar_tables_unified.hdf5 cannot be read" in log and "install with scripts/get_stella_tables.sh" in log
     assert "Final time" not in log
 
 
