@@ -1997,6 +1997,7 @@ void read_parameter_file(char *fname)
 #ifdef TEST_SINGLE_STARS_BIRTH_AT_GIVEN_CELLS
         strcpy(tag[nt], "TestSingleStarBirths");
         addr[nt] = All.TestSingleStarBirths;
+        strcap[nt] = sizeof(All.TestSingleStarBirths);
         id[nt++] = STRING;
 #endif
 
@@ -2048,6 +2049,7 @@ void read_parameter_file(char *fname)
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
         strcpy(tag[nt], "StellarTablesFile");
         addr[nt] = All.StellarTablesFile;
+        strcap[nt] = sizeof(All.StellarTablesFile);
         id[nt++] = STRING;
 #if defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
         strcpy(tag[nt], "MaxStellarTimestep");
@@ -3191,6 +3193,7 @@ void read_parameter_file(char *fname)
 #ifdef SGCHEM
       strcpy(tag[nt], "SGChemTablesPath");
       addr[nt] = All.SGChemTablesPath;
+      strcap[nt] = sizeof(All.SGChemTablesPath);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "SGChemCosmicRayIonRate");
