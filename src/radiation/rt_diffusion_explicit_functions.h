@@ -311,7 +311,13 @@ void rt_diffusion_explicit_compute_pair(
             if(local.ConditionNumber < 0 || P[j].ID == All.SpawnedWindCellID) { thold_hll_z *= 0.25; }
 #endif
 #endif
-            if(sign_c0 < 0) { thold_hll_z *= 1.e-2; }
+            if(sign_c0 < 0) {
+                thold_hll_z *= 1.e-2;
+                /* with opposite signs the transfer runs up the gradient, out of the cell with the lower energy, which the bound above
+                   (set by the larger energy of the two) does not protect: also limit it to a quarter of the donor's energy */
+                double e_donor = (cmag > 0) ? (double)CellP[j].Rad_E_gamma_Pred[k_freq] : (double)local.Rad_E_gamma[k_freq];
+                thold_hll_z = DMIN(thold_hll_z, 0.25 * DMAX(e_donor, 0.));
+            }
             if(fabs(cmag) > thold_hll_z) { cmag *= thold_hll_z / fabs(cmag); }
             cmag /= dt_hydrostep;
             Fluxes_Rad_E_gamma[k_freq] += cmag;
