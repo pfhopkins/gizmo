@@ -89,7 +89,9 @@ fi
 #   compile_suite -- its 163 variants share build state. Run as one directory, make rebuilds only
 #     what each Config change touches and the whole suite costs ~8 min; split, every task starts
 #     from a clean tree and pays a FULL build, turning 163 incremental builds into 163 full ones.
-NOSPLIT="hernquist_convergence compile_suite"
+#   HII_region_subcycle, gmc_cooling_rt -- the subcycled variants are compared with the baseline run
+#     of the same pytest process and skip ("baseline must run first") when run alone.
+NOSPLIT="hernquist_convergence compile_suite HII_region_subcycle gmc_cooling_rt"
 PY="${GIZMO_TEST_PYTHON:-python3}"
 echo "=== collecting variants ..."
 ( cd "$TREE" && "$PY" -m pytest test/ --collect-only -q --continue-on-collection-errors 2>/dev/null ) \
@@ -192,12 +194,15 @@ t0=$SECONDS
 # this one (16 vs 48), so a pre-computed id would select nothing. Match the variant with the
 # numeric components allowed on either side, mirroring how sweep_prepare stripped them; anchoring
 # both ends keeps it exact, so subcycle_rt cannot also match subcycle_rt_cooling.
-TARGET="test/$TESTDIR"
+# Every match is run, not the first: two test functions of one directory can carry the same variant
+# id (test_turbsphere[hydro] and test_turbsphere_snapshot_restart[hydro]), and the task list holds
+# one entry per (directory, variant).
+TARGETS=("test/$TESTDIR")
 if [ -n "$VARIANT" ]; then
     VRE=$(printf '%s' "$VARIANT" | sed 's/[][\.*^$+?(){}|\\]/\\&/g')
-    TARGET=$("$PY" -m pytest "test/$TESTDIR" --collect-only -q 2>/dev/null \
-               | grep -E "\[([0-9]+-)*${VRE}(-[0-9]+)*\]\$" | head -1)
-    if [ -z "$TARGET" ]; then
+    mapfile -t TARGETS < <("$PY" -m pytest "test/$TESTDIR" --collect-only -q 2>/dev/null \
+               | grep -E "\[([0-9]+-)*${VRE}(-[0-9]+)*\]\$")
+    if [ "${#TARGETS[@]}" -eq 0 ]; then
         echo "FATAL: variant '$VARIANT' did not resolve to a pytest id in test/$TESTDIR" | tee "$LOG"
         printf '%-40s rc=%-3s %6ss  %-14s %s\n' "$TAG" 90 0 "$(hostname)" "UNRESOLVED VARIANT" \
             > "$SWEEP/results/${TAG}.rc"
@@ -209,8 +214,8 @@ fi
 # run_one.sh outright and the result file after it would never be written.
 (
     echo "=== $TAG  node $(hostname)  engine $RANK  cores $(nproc)  $(date '+%F %T')"
-    echo "=== target: $TARGET"
-    "$PY" -u -m pytest "$TARGET" -ra -s -v --tb=short
+    echo "=== target: ${TARGETS[*]}"
+    "$PY" -u -m pytest "${TARGETS[@]}" -ra -s -v --tb=short
     rc=$?
     echo "=== $TAG rc=$rc elapsed=$((SECONDS - t0))s"
     exit $rc
@@ -223,7 +228,7 @@ if [ "$rc" = 5 ] && grep -qa "skipped" "$LOG"; then rc=0; fi
 # rc alone is not the verdict: run_test() calls pytest.skip when GIZMO exceeds
 # GIZMO_TEST_TIMEOUT, and a skipped test exits 0. Carry pytest's own summary line so a
 # timed-out run cannot read as a pass.
-summary=$(grep -aoE '[0-9]+ (passed|failed|skipped|error)[^=]*' "$LOG" | tail -1 | tr -s ' ')
+summary=$(grep -aoE '[0-9]+ (passed|failed|skipped|error|xfailed|xpassed)[^=]*' "$LOG" | tail -1 | tr -s ' ')
 # One result file per test, not a shared append: O_APPEND is not atomic across hosts on
 # Ceph, and a lost line there is a lost failure. The sbatch collates these at the end.
 printf '%-40s rc=%-3s %6ss  %-14s %s\n' \

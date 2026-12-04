@@ -734,6 +734,9 @@ integertime get_timestep(int p,		/*!< particle index */
     if((P[p].Type == 0) && (P[p].Mass > 0))
         {
             csnd = 0.5 * CellP[p].MaxSignalVel ;
+#if defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF)
+            csnd = DMAX(csnd, CellP[p].effective_soundspeed()); /* the one-sided pair signal speed can fall to the cell's own sound speed, i.e. half of c_i + c_j: keep the Courant speed at least c_s */
+#endif
             double L_particle = P[p].Get_Particle_Size();
             dt_courant = All.CourantFac * (L_particle*All.cf_atime) / csnd;
 #if defined(SINK_WIND_SPAWN) && !defined(SINK_RIAF_SUBEDDINGTON_MODEL)
@@ -1219,16 +1222,15 @@ integertime get_timestep(int p,		/*!< particle index */
         }
         if(P[p].StellarAge == All.Time)
         {   // want a brand new sink to be on the lowest occupied timebin
-            long bin; for(bin = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin] > 0) break;}
-            double dt_min =  get_physical_timestep_from_timebin(bin, p);
+            double dt_min =  get_physical_timestep_from_timebin(All.LowestOccupiedTimeBin, p); // over all tasks, not this task's own particles
             if(dt > dt_min && dt_min > 0) dt = 1.01 * dt_min;
         }
 #endif // SINGLE_STAR_TIMESTEPPING
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
 #ifdef SINGLE_STAR_FB_WINDS
         if(P[p].ProtoStellarStage == 5) {
-            double mdot_spawn = single_star_wind_mdot(p,1);
-            if(mdot_spawn > 0) {
+            double mdot_spawn = single_star_wind_mdot(p,1); // also (re)decides the star's wind_mode
+            if((mdot_spawn > 0) && (P[p].wind_mode == 1)) { // one wind cell per step at most; when the winds are injected continuously instead, there is no wind cell to pace
                 double dm_spawn = target_mass_for_wind_spawning(p), dt_spawn = dm_spawn / mdot_spawn;
                 if(dt > dt_spawn && dt_spawn > 0) {dt = 1.01 * dt_spawn;}
             }}
@@ -1265,7 +1267,10 @@ integertime get_timestep(int p,		/*!< particle index */
 
     if(dt >= dt_displacement) {dt = dt_displacement;}
 
-    if(dt > 0.5 * TIMEBASE * All.Timebase_interval) {dt = 0.5 * TIMEBASE * All.Timebase_interval;} /* before the integer conversion below: dt/Timebase_interval must not overflow */
+    /* no step longer than half the run: the integer timeline spans the run, and a step of more than 8 times its length
+       overflows the tick count below, which then reads as a step below MinSizeTimestep */
+    if(dt > 0.5 * TIMEBASE * All.Timebase_interval) {dt = 0.5 * TIMEBASE * All.Timebase_interval;}
+
     if((dt < All.MinSizeTimestep)||(((integertime) (dt / All.Timebase_interval)) <= 1))
     {
         PRINT_WARNING("Timestep wants to be below the limit `MinSizeTimestep'");
@@ -1644,6 +1649,7 @@ void process_wake_ups(void)
 		if(t_2 > tstart) {tstart = t_2;}
 		integertime tend = All.Ti_Current;
 #ifndef HYDRO_MESHLESS_FINITE_VOLUME
+		if(P[i].Ti_current < All.Ti_Current) {drift_particle(i, All.Ti_Current);} /* a step that starts now needs the cell's state now; Ti_current is otherwise advanced below without the drift */
 		const integertime old_midpoint = P[i].Ti_begstep + P[i].integertime_step() / 2;
 		const int new_step_starts_now = (P[i].integertime_step() == GET_INTEGERTIME_FROM_TIMEBIN(binold)); /* a truncated step (only from a pre-port restart) has no midpoint to continue from */
 #endif
@@ -1714,7 +1720,11 @@ void process_wake_ups(void)
 #endif
 		    }
 #endif
+#ifndef HYDRO_MESHLESS_FINITE_VOLUME
+		    if(new_step_starts_now) {set_predicted_quantities_for_extra_physics(i);} /* the kick above synchronised the evolved quantities; without it they are at the old midpoint and must not replace the predicted ones */
+#else
 		    set_predicted_quantities_for_extra_physics(i);
+#endif
 #ifdef ENERGY_BUDGET_DIAGNOSTIC
 		    double eb_d = P[i].Mass * (CellP[i].InternalEnergy + 0.5*P[i].Vel.norm_sq()*All.cf_a2inv) - eb_e0;
 		    WakeRev_dE += eb_d; WakeRev_nrev++;

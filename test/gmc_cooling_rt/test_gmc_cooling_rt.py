@@ -60,10 +60,10 @@ def _load_gmc_data(f):
         }
 
 
-# Reference from the cold neutral start (InitGasTemp 100) with the RT/microphysics fixes, the arithmetic
-# face-normal field under constrained gradients, and the wake-up kick for woken MFM cells (e26d1178);
-# versioned so older checkouts keep their reference.
-BENCHMARK = "gmc_cooling_rt_exact_coldstart_facemean_wakekick.hdf5"
+# Reference from the cold neutral start (InitGasTemp 100), regenerated 2026-12: the conservative M1 exchange across
+# timebins and the radiation and cooling fixes merged with it moved the statistics by up to 20%. Three rank/thread
+# layouts agree with it to 2.5%. Versioned so older checkouts keep their reference.
+BENCHMARK = "gmc_cooling_rt_exact_2026-12.hdf5"
 
 
 def _render_combined_gmc_plots(test_dir):
@@ -125,6 +125,7 @@ _SUBCYCLE_XFAIL = pytest.mark.xfail(
     reason="TRANSPORT_SUBCYCLE does not yet reproduce the un-subcycled result: urad_FUV "
            "drifts ~17% from baseline. Tracked; the baseline variant is the live gate",
     strict=False,
+    raises=AssertionError,  # a run that crashes or stops early is not the known miss
 )
 
 
@@ -168,3 +169,85 @@ def test_gmc_cooling_rt(num_mpi_ranks, num_omp_threads, extra_config_flags):
         assert test_stats[name] == pytest.approx(
             benchmark_stats[name], rel=0.10
         ), f"{name}: max rel diff = {np.max(np.abs(test_stats[name] - benchmark_stats[name]) / np.abs(benchmark_stats[name] + 1e-300)):.3f}"
+
+
+def test_gmc_cooling_rt_repeat_invariance():
+    """Two runs of one binary at the same thread count must agree bit for bit. Radiation exchanged across a face is
+    booked into the neighbouring cell by whichever thread evaluates the pair; summed in the order the threads deliver
+    them, those bookings changed the last bits from run to run. Snapshots are written in double precision so that a
+    last-bit difference after a few steps is not rounded away."""
+    import glob
+    import os
+    import shutil
+    from gizmo.test import build_gizmo_for_test, download_test_files, run_test
+    if os.environ.get("GIZMO_TEST_SKIP_BUILD_RUN"):
+        pytest.skip("compares two runs it makes itself")
+    name, nthreads = "gmc_cooling_rt", min(4, len(os.sched_getaffinity(0)))
+    if nthreads < 2:
+        pytest.skip("needs at least 2 cores")
+    build_gizmo_for_test(name, num_openmp_threads=nthreads, extra_config_flags=("OUTPUT_IN_DOUBLEPRECISION",))
+    outdirs = ("output_repeat_a", "output_repeat_b")
+    cwd = os.getcwd()
+    try:
+        os.chdir(f"test/{name}")
+        download_test_files(name, ())
+        get_cooling_tables()
+        for d in outdirs:
+            shutil.rmtree(d, ignore_errors=True)
+            run_test(name, 1, nthreads, param_overrides={"OutputDir": d, "TimeMax": 0.02, "TimeBetSnapshot": 0.02})
+    finally:
+        os.chdir(cwd)
+    snaps = [sorted(glob.glob(f"test/{name}/{d}/snapshot_*.hdf5"))[-1] for d in outdirs]
+    differ = []
+    with h5py.File(snaps[0], "r") as A, h5py.File(snaps[1], "r") as B:
+        ia, ib = np.argsort(A["PartType0/ParticleIDs"][:]), np.argsort(B["PartType0/ParticleIDs"][:])
+        for key in A["PartType0"]:
+            if not np.array_equal(A[f"PartType0/{key}"][:][ia], B[f"PartType0/{key}"][:][ib]):
+                differ.append(key)
+    assert not differ, f"two runs at 1 rank x {nthreads} threads differ in {differ}"
+
+
+def test_gmc_cooling_rt_decomposition_repeat_invariance():
+    """Two runs of one binary at 2 ranks and the same thread count must decompose the domain identically and agree bit
+    for bit. The decomposition balances on per-particle costs counted during the gravity walk and summed per top-tree
+    leaf under OpenMP; increments lost by threads counting at once, or partial sums added in the order the threads
+    finish, changed the decomposition, and with it every later result, from run to run. With DOMAIN_CHECKSUM rank 0
+    prints a hash of the costs and of every particle's rank after each decomposition."""
+    import glob
+    import os
+    import shutil
+    from gizmo.test import build_gizmo_for_test, download_test_files, run_test
+    if os.environ.get("GIZMO_TEST_SKIP_BUILD_RUN"):
+        pytest.skip("compares two runs it makes itself")
+    name, nranks = "gmc_cooling_rt", 2
+    nthreads = min(4, len(os.sched_getaffinity(0)) // nranks)
+    if nthreads < 2:
+        pytest.skip(f"needs at least {2 * nranks} cores")
+    build_gizmo_for_test(name, num_openmp_threads=nthreads, extra_config_flags=("OUTPUT_IN_DOUBLEPRECISION", "DOMAIN_CHECKSUM"))
+    outdirs = ("output_decomp_repeat_a", "output_decomp_repeat_b")
+    logs = []
+    cwd = os.getcwd()
+    try:
+        os.chdir(f"test/{name}")
+        download_test_files(name, ())
+        get_cooling_tables()
+        for d in outdirs:
+            shutil.rmtree(d, ignore_errors=True)
+            run_test(name, nranks, nthreads, param_overrides={"OutputDir": d, "TimeMax": 0.03, "TimeBetSnapshot": 0.03})
+            with open(f"test_{name}.out") as f:
+                logs.append([line.strip() for line in f if line.startswith("Domain checksum:")])
+    finally:
+        os.chdir(cwd)
+    assert logs[0], "no 'Domain checksum:' lines: the binary was not built with DOMAIN_CHECKSUM"
+    diff = [(a, b) for a, b in zip(*logs) if a != b]
+    assert len(logs[0]) == len(logs[1]) and not diff, (
+        f"two runs at {nranks} ranks x {nthreads} threads decomposed differently; first difference:\n"
+        f"  {diff[0][0] if diff else len(logs[0])}\n  {diff[0][1] if diff else len(logs[1])}")
+    snaps = [sorted(glob.glob(f"test/{name}/{d}/snapshot_*.hdf5"))[-1] for d in outdirs]
+    differ = []
+    with h5py.File(snaps[0], "r") as A, h5py.File(snaps[1], "r") as B:
+        ia, ib = np.argsort(A["PartType0/ParticleIDs"][:]), np.argsort(B["PartType0/ParticleIDs"][:])
+        for key in A["PartType0"]:
+            if not np.array_equal(A[f"PartType0/{key}"][:][ia], B[f"PartType0/{key}"][:][ib]):
+                differ.append(key)
+    assert not differ, f"two runs at {nranks} ranks x {nthreads} threads differ in {differ}"

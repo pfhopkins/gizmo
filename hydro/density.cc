@@ -297,6 +297,9 @@ int density_evaluate(int target, int mode, int *exportflag, int *exportnodecount
     h2 = local.KernelRadius * local.KernelRadius; kernel_hinv(local.KernelRadius, &kernel.hinv, &kernel.hinv3, &kernel.hinv4);
 #if defined(SINK_PARTICLES)
     out.Sink_TimeBinGasNeighbor = TIMEBINS;
+#if defined(BH_ACCRETE_NEARESTFIRST) || defined(SINGLE_STAR_TIMESTEPPING)
+    out.Sink_dr_to_NearestGasNeighbor = MAX_REAL_NUMBER; /* accumulated as a minimum over the neighbours */
+#endif
 #endif
     if(mode == 0) {startnode = All.MaxPart; /* root node */} else {startnode = DATAGET_NAME[target].NodeList[0]; startnode = Nodes[startnode].u.d.nextnode;    /* open it */}
     while(startnode >= 0) {

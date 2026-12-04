@@ -33,9 +33,28 @@ from gizmo.test import (
 HII_REGION_DIR = Path(__file__).parent
 HII_REGION_NAME = "HII_region"
 
-# Physical HII-region temperature window (photoionization equilibrium at ~solar Z).
+# Physical HII-region temperature window (photoionization equilibrium at ~solar Z), applied to the mass-weighted
+# temperature of the photoionized gas (HII fraction above T_HII_ION_MIN).
 T_HII_MIN = 7000.0
 T_HII_MAX = 11000.0
+T_HII_ION_MIN = 0.9
+
+# Size, ionized mass and radial momentum of the HII region at TimeMax. r_IF and ionized mass against values measured with
+# starforge_dev 46a591299 (4 ranks x 2 threads). Three identical runs of the HII_region setup repeated them to
+# 0.2% (r_IF 5.334-5.343 pc), 1.5% (ionized mass 211-214 Msun) and 0.5% (radial momentum 8085-8124 Msun km/s), while
+# the peak temperature asserted above moved by 600 K (10120-10720 K). r_IF ~ Q^(1/3), so 4% in r_IF is 12% in the
+# ionizing photon rate; 10% in ionized mass. The radial momentum depends on the M1 transport scheme (7130-8240 Msun km/s
+# over four schemes) and has no independent reference: its reference is their mean with a 10% window, against 19% lost
+# when radiation pressure is switched off. HII_region_subcycle's baseline is the HII_region build and parameter file.
+# HII_region_simple: two rank/thread layouts agree to 0.1% (r_IF), 0.8% (ionized mass) and 0.02% (radial momentum); its
+# windows are the same fractions.
+HII_REGION_REFERENCE = {
+    #                     r_IF (pc), ionized mass (Msun), radial momentum (Msun km/s)
+    "HII_region":        (5.34, 212.0, 7.85e3),
+    "HII_region_subcycle": (5.34, 212.0, 7.85e3),
+    "HII_region_simple": (4.84, 145.0, 4.83e3),
+}
+HII_REGION_WINDOW = (0.04, 0.10, 0.10)  # relative half-widths, same order
 
 # Radial bins for profile statistics
 R_BINS = np.logspace(-0.5, 0.9, 20)  # ~0.3 to ~8 pc
@@ -113,6 +132,7 @@ def compute_profiles(snap_file):
         T_gas = F["PartType0/Temperature"][:]
         rho = F["PartType0/Density"][:]
         mass = F["PartType0/Masses"][:]
+        x_hii = F["PartType0/HII"][:]
         photon_energy = F["PartType0/PhotonEnergy"][:]
 
     # Band indices (full config): 0=EUV, 1=FUV, 2=NUV, 3=ONIR, 4=FIR. The 'simple'
@@ -140,18 +160,56 @@ def compute_profiles(snap_file):
     profiles["_urad_NUV"] = urad_NUV
     profiles["_urad_ONIR"] = urad_ONIR
     profiles["_T"] = T_gas
+    profiles["_m"] = mass
+    profiles["_hii"] = x_hii
     return profiles
+
+
+def hii_ionized_temperature(profiles, x_min=T_HII_ION_MIN):
+    """Mass-weighted temperature of the cells with HII fraction above x_min."""
+    sel = profiles["_hii"] > x_min
+    if not sel.any():
+        return np.nan
+    m = profiles["_m"][sel].astype(np.float64)
+    return float(np.sum(m * profiles["_T"][sel]) / np.sum(m))
 
 
 def assert_hii_temperature(profiles, lo=T_HII_MIN, hi=T_HII_MAX):
     """Photoionized gas should sit at a physical HII-region temperature (~1e4 K). Guards
     against the too-hot regime (missing nebular cooling and/or an over-hard ionizing band
-    -> tens of kK) as well as spurious over-cooling. Uses the peak of the binned-median
-    T(r) profile, robust to single-cell spikes near the source/front."""
-    T_hii_peak = np.nanmax(profiles["T"])
-    assert lo < T_hii_peak < hi, \
-        f"HII-region peak temperature {T_hii_peak:.0f} K outside expected [{lo:.0f}, {hi:.0f}] K"
-    return T_hii_peak
+    -> tens of kK) as well as spurious over-cooling. Uses the mass-weighted temperature of
+    the photoionized gas. The peak of the binned-median T(r) profile is printed only: the
+    innermost bins hold a few cells left in the evacuated cavity, whose equilibrium
+    temperature rises as their density falls (dust photoelectric heating), so the peak
+    follows how far the cavity has emptied rather than the thermal balance."""
+    T_ion = hii_ionized_temperature(profiles)
+    print(f"HII-region temperature: mass-weighted over HII > {T_HII_ION_MIN:g} {T_ion:.0f} K "
+          f"(peak of the binned-median profile {np.nanmax(profiles['T']):.0f} K)")
+    assert lo < T_ion < hi, \
+        f"mass-weighted temperature of the photoionized gas {T_ion:.0f} K outside expected [{lo:.0f}, {hi:.0f}] K"
+    return T_ion
+
+
+def hii_region_size_mass_momentum(snap_file):
+    """(r_IF in pc, ionized hydrogen mass in Msun, radial momentum of the gas about the star in Msun km/s)."""
+    _, r_if = compute_ifront_radius(snap_file)
+    with h5py.File(snap_file, "r") as F:
+        g = F["PartType0"]
+        m, v = g["Masses"][:].astype(np.float64), g["Velocities"][:].astype(np.float64)
+        x = g["Coordinates"][:].astype(np.float64) - F["PartType5/Coordinates"][0]
+        x_hii = g["HII"][:].astype(np.float64)
+    r = np.linalg.norm(x, axis=1)
+    return r_if, float(np.sum(m * x_hii)), float(np.sum(m * np.sum(v * x, axis=1) / r))
+
+
+def assert_hii_region_size_mass_momentum(test_name, snap_file):
+    measured = hii_region_size_mass_momentum(snap_file)
+    names = ("ionization-front radius", "ionized mass", "radial momentum")
+    print(f"{test_name}: r_IF {measured[0]:.3f} pc, ionized mass {measured[1]:.1f} Msun, radial momentum {measured[2]:.4g} Msun km/s")
+    bad = [f"{n} {x:.4g} against {ref:.4g} (allowed +-{w:.0%})" for n, x, ref, w in
+           zip(names, measured, HII_REGION_REFERENCE[test_name], HII_REGION_WINDOW) if not abs(x / ref - 1) <= w]
+    assert not bad, f"{test_name}: " + "; ".join(bad)
+    return measured
 
 
 def assert_subcycle_matches_baseline(base, var, base_rif, var_rif, rel=0.1, rif_rel=0.1, min_bins=3):
@@ -354,6 +412,8 @@ def run_variant(test_name, test_dir, num_mpi_ranks, num_omp_threads, extra_confi
 
     profiles = compute_profiles(final_snap)
     assert_hii_temperature(profiles, hi=t_hii_max)
+    if not extra_config_flags and test_name in HII_REGION_REFERENCE:
+        assert_hii_region_size_mass_momentum(test_name, final_snap)
 
     label = "+".join(extra_config_flags) if extra_config_flags else "baseline"
     make_temperature_snapshot_plot(label, variant_output_dir(test_name, extra_config_flags), test_dir)

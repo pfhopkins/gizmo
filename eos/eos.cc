@@ -80,6 +80,8 @@ void set_eos_pressure(int i, struct particle_data *pp, struct gas_cell_data *cel
 #ifdef COOLING
     double ne=1, nh0=0, nHe0, nHepp, nhp, nHeII, rho_fortemp=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergyPred;
     temp = ThermalProperties(u0, rho_fortemp, i, &mu_meanwt, &ne, &nh0, &nhp, &nHe0, &nHeII, &nHepp, pp, cell); // get thermodynamic properties
+#elif defined(RT_LTE_GREY)
+    temp = rt_lte_gas_temperature(cell[i].InternalEnergyPred, cell[i].Density*All.cf_a3inv); /* with the mode's mean molecular weight (or e = alpha T^4) */
 #else
     temp = cell[i].InternalEnergyPred * (gamma_eos_index-1.) * PROTONMASS_CGS / (BOLTZMANN_CGS) * UNIT_ENERGY_IN_CGS / UNIT_MASS_IN_CGS; // convert to temperature for caching
 #endif
@@ -308,6 +310,9 @@ double gas_dust_heating_coeff(int i, double T, double Tdust, struct particle_dat
     if(i>=0) {Z_sol = pp[i].Metallicity[0]/All.SolarAbundances[0];}
 #endif
     double fdust = return_dust_to_metals_ratio_vs_solar(i,Tdust, pp, cell); // accounting for dust destruction; we avoid calling the function for this because it can create a circular dependency
+#if !defined(GALSF_ISMDUSTCHEM_MODEL)
+    if(T>3.e5) {double dx=(T-3.e5)/2.e5; fdust *= exp(-DMIN(dx*dx,40.));} /* grains are sputtered in hot gas: without an explicit dust model, cut the coupling off above ~3e5 K. Here, not in the cooling function, so the gas cooling rate and both dust-temperature solves use the same coupling */
+#endif
     return 1.116e-32 * sqrt(T)*(1.-0.8*exp(-75./T)) * Z_sol * fdust;  // Meijerink & Spaans 2005; Hollenbach & McKee 1979,1989. Assumes 10 Angstrom minimum grain size.
 }
 
@@ -342,7 +347,7 @@ double Get_Gas_Molecular_Mass_Fraction(int i, double temperature, double neutral
     if(temperature > 3.e5) {return 0;} else {T=temperature;} // approximations below not designed for high temperatures, should simply give null
     xH0 = DMIN(DMAX(neutral_fraction,0.),1.); // get neutral fraction [given by call to this program]
     x_e = DMIN(DMAX(free_electron_ratio,0.),2.); // get free electron ratio [number per H nucleon]
-    nH_cgs = cell[i].Density*All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; // get nH defined as number of nucleons per cm^3
+    nH_cgs = HYDROGEN_MASSFRAC * cell[i].Density*All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; // number density of hydrogen nuclei, which the fractions above and the estimators below are relative to
     Z_Zsol=1; urad_G0=1; // initialize metal and radiation fields. will assume solar-Z and spatially-uniform Habing field for incident FUV radiation unless reset below.
 #ifdef METALS
     Z_Zsol = pp[i].Metallicity[0]/All.SolarAbundances[0]; // metallicity in solar units [scale to total Z, since this mixes dust and C opacity], and enforce a low-Z floor to prevent totally unphysical behaviors at super-low Z [where there is still finite opacity in reality; e.g. Kramer's type and other opacities enforce floor around ~1e-3]
@@ -398,8 +403,8 @@ double Get_Gas_Molecular_Mass_Fraction(int i, double temperature, double neutral
         double fH2_min = fH2; // we have just calculated fH2 with -no- molecular self-shielding, so this number can only go up from here
         // calculate a bundle of variables we will need below, to account for the velocity-gradient Sobolev approximation and slab attenuation of G0 //
         double dx_cell = pp[i].Get_Particle_Size() * All.cf_atime; // cell size
-        double surface_density_H2_0 = 5.e14 * PROTONMASS_CGS, x_exp_fac=0.00085, w0=0.2; // characteristic cgs column for -molecular line- self-shielding
-        double surface_density_local = xH0 * cell[i].Density * All.cf_a3inv * dx_cell * UNIT_SURFDEN_IN_CGS; // this is -just- the [neutral] depth through the local cell/slab. that's closer to what we want here, since G0 is -already- attenuated in the pre-processing step!
+        double surface_density_H2_0 = 5.e14 * 2.*PROTONMASS_CGS, x_exp_fac=0.00085, w0=0.2; // mass column of the characteristic H2 column [5e14 molecules per cm^2] for -molecular line- self-shielding
+        double surface_density_local = HYDROGEN_MASSFRAC * xH0 * cell[i].Density * All.cf_a3inv * dx_cell * UNIT_SURFDEN_IN_CGS; // this is -just- the [neutral hydrogen] mass depth through the local cell/slab. that's closer to what we want here, since G0 is -already- attenuated in the pre-processing step!
         double v_thermal_rms = 0.111*sqrt(T); // sqrt(3*kB*T/2*mp), since want rms thermal speed of -molecular H2- in kms
         double gradv=cell[i].velocity_gradient_norm();
         double dv_turb=gradv*dx_cell*UNIT_VEL_IN_KMS; // delta-velocity across cell
@@ -549,6 +554,33 @@ double Get_Gas_Mean_Molecular_Weight_mu(double T_guess, double rho, double *xH0,
 void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #ifdef MHD_NON_IDEAL
+#ifdef MHD_NON_IDEAL_FIXED_COEFFICIENTS
+    /* prescribed coefficients (code units) for idealised tests, in place of the ionization model below:
+       eta_AD = ETA_AD + ETA_AD_PER_VA2 * B^2/rho, eta_Ohm = ETA_OHM + ETA_OHM_PER_AD * eta_AD, eta_Hall = ETA_HALL */
+#ifndef MHD_NON_IDEAL_FIXED_ETA_AD
+#define MHD_NON_IDEAL_FIXED_ETA_AD 0
+#endif
+#ifndef MHD_NON_IDEAL_FIXED_ETA_AD_PER_VA2
+#define MHD_NON_IDEAL_FIXED_ETA_AD_PER_VA2 0
+#endif
+#ifndef MHD_NON_IDEAL_FIXED_ETA_OHM
+#define MHD_NON_IDEAL_FIXED_ETA_OHM 0
+#endif
+#ifndef MHD_NON_IDEAL_FIXED_ETA_OHM_PER_AD
+#define MHD_NON_IDEAL_FIXED_ETA_OHM_PER_AD 0
+#endif
+#ifndef MHD_NON_IDEAL_FIXED_ETA_HALL
+#define MHD_NON_IDEAL_FIXED_ETA_HALL 0
+#endif
+    {
+        double vA2 = cell[i].Bfield().norm_sq() / cell[i].Density;
+        double eta_ad = (MHD_NON_IDEAL_FIXED_ETA_AD) + (MHD_NON_IDEAL_FIXED_ETA_AD_PER_VA2) * vA2;
+        cell[i].Eta_MHD_OhmicResistivity_Coeff = (MHD_NON_IDEAL_FIXED_ETA_OHM) + (MHD_NON_IDEAL_FIXED_ETA_OHM_PER_AD) * eta_ad;
+        cell[i].Eta_MHD_HallEffect_Coeff = (MHD_NON_IDEAL_FIXED_ETA_HALL);
+        cell[i].Eta_MHD_AmbiPolarDiffusion_Coeff = eta_ad;
+        return;
+    }
+#endif
 #ifdef COOLING // only try to get self-consistent resistivities after the first timestep, when we have calculated the self-consistent ionization state - on the first timestep default to 0 (=ideal MHD)
     if(All.Time <= All.TimeBegin) {cell[i].Eta_MHD_OhmicResistivity_Coeff = cell[i].Eta_MHD_HallEffect_Coeff = cell[i].Eta_MHD_AmbiPolarDiffusion_Coeff = 0; return;} // =0 on the first timestep, since we don't know the ionization yet
 #endif
@@ -565,7 +597,11 @@ void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data 
 #ifdef METALS
     f_dustgas = 0.5 * pp[i].Metallicity[0] * return_dust_to_metals_ratio_vs_solar(i,0, pp, cell); // appropriate dust-to-metals ratio
 #endif
+#ifdef COOLING
+    double temperature = cell[i].Temperature; // the gas temperature the EOS last computed from the current internal energy and chemistry
+#else
     double temperature = mean_molecular_weight * (cell[i].gamma_eos_value()-1.) * U_TO_TEMP_UNITS * cell[i].InternalEnergyPred; // will use appropriate EOS to estimate temperature
+#endif
     // now everything should be fully-determined (given the inputs above and the known properties of the gas) //
     double m_neutral = mean_molecular_weight; // in units of the proton mass
     double ag01 = a_grain_micron/0.1, m_grain = 7.51e9 * ag01*ag01*ag01; // grain mass [internal density =3 g/cm^3]
@@ -725,7 +761,7 @@ void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct pa
     if(P_effective_visc > P_magnetic) {cell[i].Eta_ShearViscosity = P_magnetic / fabs(double_dot_dv);}
 #endif
 #ifdef DIFFUSION_OPTIMIZERS
-    double eta_sat = rho * vf_lim / (ion_free_path * (1 + 4.2 * ion_free_path / vel_scale_length));
+    double eta_sat = rho * vf_lim * ion_free_path / (1 + 4.2 * ion_free_path / vel_scale_length); /* density x speed x length: a dynamic viscosity */
     if(eta_sat <= 0) {cell[i].Eta_ShearViscosity=0;}
     if(cell[i].Eta_ShearViscosity>0) {cell[i].Eta_ShearViscosity = 1. / (1./cell[i].Eta_ShearViscosity + 1./eta_sat);} // again, all physical units //
 #endif

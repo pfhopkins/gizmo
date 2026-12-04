@@ -110,6 +110,9 @@ void treeray_pi_init_bands(void)
 double Ewaldcount, Costtotal;
 long long N_nodesinlist;
 int Ewald_iter;			/* global in file scope, for simplicity */
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+static std::vector<int> treeforce_skip_flag; /* per ActiveParticleList entry: 1 = no new tree force this step. file scope so the primary loop reads the same decision */
+#endif
 void sum_top_level_node_costfactors(void);
 
 
@@ -262,7 +265,7 @@ void gravity_tree(void)
        by the tree walk (raw GravAccel, raw GravJerk) to incorrectly take the jerk-skip path (which
        expects G-multiplied GravAccel/GravJerk from a previous step). */
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-    std::vector<int> treeforce_skip_flag(ActiveParticleList.size(), 0);
+    treeforce_skip_flag.assign(ActiveParticleList.size(), 0);
     for(int ii = 0; ii < (int)ActiveParticleList.size(); ii++) {
         int i = ActiveParticleList[ii];
         if(!needs_new_treeforce(i)) {treeforce_skip_flag[ii] = 1;}
@@ -1084,6 +1087,9 @@ void *gravity_primary_loop(void *p)
     while(1)
     {
         int batch[GRAVITY_PRIMARY_LOOP_BATCH_SIZE], batch_count = 0;
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+        int batch_listpos[GRAVITY_PRIMARY_LOOP_BATCH_SIZE];
+#endif
 #ifdef _OPENMP
 #pragma omp critical(_nextlistgravprim_)
 #endif
@@ -1091,6 +1097,9 @@ void *gravity_primary_loop(void *p)
             while(batch_count < GRAVITY_PRIMARY_LOOP_BATCH_SIZE && BufferFullFlag == 0 && NextParticle < (int)ActiveParticleList.size())
             {
                 int idx = ActiveParticleList[NextParticle]; NextParticle++;
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+                batch_listpos[batch_count] = NextParticle - 1;
+#endif
                 if(!ProcessedFlag[idx]) {batch[batch_count++] = idx;}
             }
         }
@@ -1103,7 +1112,7 @@ void *gravity_primary_loop(void *p)
             if(HermiteOnlyFlag && !eligible_for_hermite(i)) {ProcessedFlag[i]=1; continue;}
 #endif
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
-            if(!needs_new_treeforce(i)) {ProcessedFlag[i]=1; continue;}
+            if(treeforce_skip_flag[batch_listpos[b]]) {ProcessedFlag[i]=1; continue;} /* the cached decision: by the Ewald iteration the walk has changed what needs_new_treeforce() reads */
 #endif
 
 #if defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC) && !defined(PMGRID)

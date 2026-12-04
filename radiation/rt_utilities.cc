@@ -122,8 +122,16 @@ int rt_get_source_luminosity(int i, int mode, double *lum, struct particle_data 
 #endif
     }
 #endif
-    
-    
+
+#if defined(RT_GREY_ABSORBER_TEST) /* test problem: every non-gas source emits L(t) in the grey band, whatever else it emits */
+    if(pp[i].Type != 0)
+    {
+        SET_ACTIVE_RT_CHECK();
+        lum[RT_FREQ_BIN_GENERIC_USER_FREQ] = All.GreyTest_Luminosity_Lsun * (SOLAR_LUM_CGS / UNIT_LUM_IN_CGS) * (1. + All.GreyTest_PulseAmplitude * sin(2.*M_PI*All.Time/All.GreyTest_PulsePeriod));
+    }
+#endif
+
+
 #ifdef RADTRANSFER
     if(pp[i].Type == 0) /* generic sub routines for gas as a source term, should go at the very end of this routine */
     {
@@ -144,6 +152,17 @@ int rt_get_source_luminosity(int i, int mode, double *lum, struct particle_data 
 /***********************************************************************************************************/
 double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#if defined(RT_GREY_ABSORBER_TEST)
+    if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ) {return All.GreyTest_Kappa_cgs * UNIT_SURFDEN_IN_CGS;} /* constant grey opacity */
+#endif
+#if defined(RT_LTE_GREY)
+    if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ) /* absorption + scattering at the cell's density and gas temperature */
+    {
+        if(i < 0 || pp[i].Type != 0) {return (All.LTE_Kappa_Abs_cgs + All.LTE_Kappa_Scat_cgs) * UNIT_SURFDEN_IN_CGS;}
+        double rho = cell[i].Density*All.cf_a3inv, T = rt_lte_gas_temperature(cell[i].InternalEnergyPred, rho);
+        return rt_lte_kappa(0, rho, T) + rt_lte_kappa(1, rho, T);
+    }
+#endif
 
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
 #ifdef GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION /* special test problem implementation */
@@ -274,6 +293,9 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
 /***********************************************************************************************************/
 double rt_absorb_frac_albedo(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#if defined(RT_GREY_ABSORBER_TEST)
+    if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ) {return 1.-1.e-6;} /* pure absorber */
+#endif
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && defined(RT_GENERIC_USER_FREQ)
     if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ) {return DMAX(1.e-6, DMIN(1.0 - 1.e-6, All.Grain_Absorbed_Fraction_vs_Total_Extinction));}
 #endif
@@ -308,7 +330,15 @@ double rt_absorb_frac_albedo(int i, int k_freq, struct particle_data *pp, struct
         return kappa_abs / (0.35 + kappa_abs);
     }
 #endif
-    
+#if defined(RT_LTE_GREY)
+    if(k_freq==RT_FREQ_BIN_GENERIC_USER_FREQ)
+    {
+        double k_a = All.LTE_Kappa_Abs_cgs, k_s = All.LTE_Kappa_Scat_cgs;
+        if(i >= 0 && pp[i].Type == 0) {double rho = cell[i].Density*All.cf_a3inv, T = rt_lte_gas_temperature(cell[i].InternalEnergyPred, rho); k_a = rt_lte_kappa(0, rho, T); k_s = rt_lte_kappa(1, rho, T);}
+        return (k_a > 0) ? k_a / (k_a + k_s) : 0;
+    }
+#endif
+
     return 0.5; /* default to assuming kappa_scattering = kappa_absorption (pretty reasonable for dust at most wavelengths) */
 }
 
@@ -858,7 +888,7 @@ static const char *rt_diag_sc_names[RT_DIAG_NSC] = {"gas_dE_cooling", "gas_Q_dt"
     "band_clip_min_deu", "band_clip_min_zero", "deu_work", "deu_radabs", "n_deu_touse_pos", "n_cool", "band_coolstep_dust_abs_IR",
     "band_coolstep_dust_abs_nonIR", "band_coolstep_dust_emit", "band_coolstep_dust_coupling", "band_kick_dust_reemit",
     "band_kick_dust_emit_implied", "band_kick_dust_coupling_implied", "M_cool", "MT_gas", "MT_dust_cool", "MT_rad", "M_kick",
-    "MT_dust_kick", "MT_gas_kick", "gas_kick_dE", "band_kick_dE", "gas_DtIE_discarded", "gas_IR_share_K1", "gas_IR_share_K2"};
+    "MT_dust_kick", "MT_gas_kick", "gas_kick_dE", "band_kick_dE", "gas_DtIE_discarded", "gas_IR_share_K1", "gas_IR_share_K2", "gas_IR_exchange"};
 int rt_diag_kick_mode = 0;
 thread_local struct rt_diag_cool_terms rt_diag_cr;
 static thread_local double rt_diag_dc_last[4]; /* dust_dE_cooling's last absorption (IR, other bands), emission, gas coupling */
@@ -927,10 +957,41 @@ void rt_diag_ir_double_count_report(void)
 }
 #endif
 
+#ifdef RT_OPEN_BOX_BOUNDARY
+/* energy deleted at and entering through the box faces, summed over the kicks; written to <OutputDir>/rt_open_boundary.txt */
+static double rt_open_boundary_sum[2][N_RT_FREQ_BINS];
+void rt_open_boundary_tally(int k, double de_out, double de_in)
+{
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+    rt_open_boundary_sum[0][k] += de_out;
+#ifdef _OPENMP
+#pragma omp atomic
+#endif
+    rt_open_boundary_sum[1][k] += de_in;
+}
+void rt_open_boundary_report(void)
+{
+    static FILE *fd = NULL; int i, k; double loc[3*N_RT_FREQ_BINS], glob[3*N_RT_FREQ_BINS];
+    for(k=0;k<N_RT_FREQ_BINS;k++) {loc[k] = rt_open_boundary_sum[0][k]; loc[N_RT_FREQ_BINS+k] = rt_open_boundary_sum[1][k]; loc[2*N_RT_FREQ_BINS+k] = 0;}
+    for(i=0;i<NumPart;i++) {if(P[i].Type==0 && P[i].Mass>0) {for(k=0;k<N_RT_FREQ_BINS;k++) {loc[2*N_RT_FREQ_BINS+k] += CellP[i].Rad_E_gamma[k];}}}
+    MPI_Reduce(loc, glob, 3*N_RT_FREQ_BINS, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask != 0) {return;}
+    if(!fd)
+    {
+        char buf[MAX_PATH_BUFFERSIZE_TOUSE]; snprintf(buf, MAX_PATH_BUFFERSIZE_TOUSE, "%srt_open_boundary.txt", All.OutputDir);
+        if(!(fd = fopen(buf, "a"))) {return;}
+        fprintf(fd, "# time deleted[0..%d] entered[0..%d] E_rad[0..%d]  (code units; deleted <= 0 and entered >= 0 are summed since the start of this run)\n", N_RT_FREQ_BINS-1, N_RT_FREQ_BINS-1, N_RT_FREQ_BINS-1);
+    }
+    fprintf(fd, "%.12g", All.Time); for(k=0;k<3*N_RT_FREQ_BINS;k++) {fprintf(fd, " %.12g", glob[k]);} fprintf(fd, "\n"); fflush(fd);
+}
+#endif
+
 void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #if defined(RT_EVOLVE_ENERGY) || defined(RT_EVOLVE_INTENSITIES)
-    int kf, k_tmp; double total_erad_emission_minus_absorption = 0;
+    int kf, k_tmp, vel_changed = 0; double total_erad_emission_minus_absorption = 0;
 #if defined(RT_EVOLVE_INTENSITIES)
     for(kf=0;kf<N_RT_FREQ_BINS;kf++) {cell[i].Rad_E_gamma[kf]=0; for(k_tmp=0;k_tmp<N_RT_INTENSITY_BINS;k_tmp++) {cell[i].Rad_E_gamma[kf]+=RT_INTENSITY_BINS_DOMEGA*cell[i].Rad_Intensity[kf][k_tmp];}}
     double de_emission_minus_absorption_saved[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS]; // save this for use below
@@ -965,12 +1026,52 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
         {
             kf = k_tmp; // normal loop
             double e0, dt_e_gamma_band=0, total_de_dt=0, a0_abs = -rt_absorption_rate(i,kf, pp, cell);
+#ifdef RT_LTE_GREY
+            if(kf == RT_FREQ_BIN_GENERIC_USER_FREQ) {a0_abs = 0;} /* absorption and emission are the gas exchange below */
+#endif
 #if defined(RT_EVOLVE_INTENSITIES)
             if(mode==0) {e0 = RT_INTENSITY_BINS_DOMEGA*cell[i].Rad_Intensity[kf][k_angle];} else {e0 = RT_INTENSITY_BINS_DOMEGA*cell[i].Rad_Intensity_Pred[kf][k_angle];}
             dt_e_gamma_band = RT_INTENSITY_BINS_DOMEGA*cell[i].Dt_Rad_Intensity[kf][k_angle];
 #else
             if(mode==0) {e0 = cell[i].Rad_E_gamma[kf];} else {e0 = cell[i].Rad_E_gamma_Pred[kf];}
             dt_e_gamma_band = cell[i].Dt_Rad_E_gamma[kf];
+#if defined(RT_OPEN_BOX_BOUNDARY) && !defined(RT_CONSERVATIVE_EXCHANGE)
+            if((mode==0) && (dt_entr>0)) {rt_open_boundary_tally(kf, cell[i].Dt_Rad_E_gamma_Edge[0][kf]*dt_entr, cell[i].Dt_Rad_E_gamma_Edge[1][kf]*dt_entr);}
+#endif
+#endif
+#ifdef RT_CONSERVATIVE_EXCHANGE
+#ifdef RT_INFRARED
+            double dt_T_weighted_IR_exch = 0;
+#endif
+            if((mode==0) && (dt_entr!=0)) /* a kick applies the booked exchange, not the exchange rate; what is left is for the next kick */
+            {
+                dt_e_gamma_band -= cell[i].Dt_Rad_E_gamma_Exch[kf];
+#ifdef RT_INFRARED
+                if(kf == RT_FREQ_BIN_INFRARED) {dt_T_weighted_IR_exch = -cell[i].Dt_Rad_E_gamma_T_weighted_IR_Exch;}
+#endif
+                if(dt_entr > 0) /* a reversed kick leaves the booked exchange alone */
+                {
+                    double dE_kick = cell[i].dRad_E_gamma_Exch[kf] - cell[i].dRad_E_gamma_Exch_Open[kf];
+                    cell[i].dRad_E_gamma_Exch[kf] = cell[i].dRad_E_gamma_Exch_Open[kf]; cell[i].dRad_E_gamma_Exch_Open[kf] = 0;
+                    dt_e_gamma_band += dE_kick / dt_entr;
+#ifdef RT_OPEN_BOX_BOUNDARY
+                    { /* the exchange with outside the box, booked and applied as the pair exchanges are, and tallied as it is applied */
+                        double dE_edge[2]; int m;
+                        for(m=0;m<2;m++) {dE_edge[m] = cell[i].dRad_E_gamma_Edge[m][kf] - cell[i].dRad_E_gamma_Edge_Open[m][kf]; cell[i].dRad_E_gamma_Edge[m][kf] = cell[i].dRad_E_gamma_Edge_Open[m][kf]; cell[i].dRad_E_gamma_Edge_Open[m][kf] = 0;}
+                        dt_e_gamma_band += (dE_edge[0] + dE_edge[1]) / dt_entr;
+                        rt_open_boundary_tally(kf, dE_edge[0], dE_edge[1]);
+                    }
+#endif
+#ifdef RT_INFRARED
+                    if(kf == RT_FREQ_BIN_INFRARED)
+                    {
+                        double dT_kick = cell[i].dRad_E_gamma_T_weighted_IR_Exch - cell[i].dRad_E_gamma_T_weighted_IR_Exch_Open;
+                        cell[i].dRad_E_gamma_T_weighted_IR_Exch = cell[i].dRad_E_gamma_T_weighted_IR_Exch_Open; cell[i].dRad_E_gamma_T_weighted_IR_Exch_Open = 0;
+                        dt_T_weighted_IR_exch += dT_kick / dt_entr;
+                    }
+#endif
+                }
+            }
 #endif
 #ifdef RT_COMOVING
             double ET_dotdot_GradVcom = cell[i].ET[kf].double_contract(cell[i].Gradients.Velocity);
@@ -993,10 +1094,19 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
                     // advected radiation changes temperature of radiation field, before absorption //
                     double dE_fac = dt_e_gamma_band * dt_entr; // change in energy from advection
                     double dTE_fac = cell[i].Dt_Rad_E_gamma_T_weighted_IR * dt_entr; // T-weighted change from advection
+#ifdef RT_CONSERVATIVE_EXCHANGE
+                    dTE_fac += dt_T_weighted_IR_exch * dt_entr;
+#endif
                     double dE_abs = -e0 * (1. - exp(a0_abs*dt_entr)); // change in energy from absorption
-                    double T_max = DMAX(cell[i].Radiation_Temperature , dE_fac / dTE_fac); 
-                    double rfac=1; if(dE_fac < -0.5*(e0+dE_abs)) {rfac=fabs(0.5*(e0+dE_abs))/fabs(dE_fac);} else {if(dE_fac > 0.5*e0) {rfac=0.5*e0/dE_fac;}}
-                    dE_fac*=rfac; dTE_fac*=rfac; // limit temperature change from advection to prevent spurious divergences
+                    /* mixing cannot heat the cell above the hotter of its own and the incoming radiation. The net sums cannot give that bound
+                       (inflow at the donors' temperature less outflow at this cell's: for radiation streaming through they nearly cancel) */
+                    double T_inflow = 0; if(cell[i].Dt_Rad_E_gamma_T_weighted_IR_inflow > 0) {T_inflow = cell[i].Dt_Rad_E_gamma_IR_inflow / cell[i].Dt_Rad_E_gamma_T_weighted_IR_inflow;}
+                    double T_max = DMAX(cell[i].Radiation_Temperature , T_inflow);
+                    /* limit a net loss of more than half the content, which could leave the last radiation at a spurious temperature. A net gain
+                       is not limited: T_max bounds the result, and scaling the gain down would label all the energy received with a temperature
+                       mixed from only part of it */
+                    double rfac=1; if(dE_fac < -0.5*(e0+dE_abs)) {rfac=fabs(0.5*(e0+dE_abs))/fabs(dE_fac);}
+                    dE_fac*=rfac; dTE_fac*=rfac;
                     
                     cell[i].Radiation_Temperature = (e0 + dE_fac) / (MIN_REAL_NUMBER + DMAX(0., e0 / cell[i].Radiation_Temperature + dTE_fac));
                     cell[i].Radiation_Temperature = DMIN(cell[i].Radiation_Temperature, T_max);
@@ -1063,6 +1173,9 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
             if(isnan(ef)) {PRINT_WARNING("\n ef energy prediction is NaN for cell-ID=%llu, e0=%g e_abs_0=%g abs_0=%g a0_abs=%g total_de_dt=%g dt_entr=%g slabfac=%g\n", (unsigned long long) (long long)i /* particle index */,e0, e_abs_0,abs_0, a0_abs, total_de_dt,dt_entr,slabfac);}
 #endif
             if(ef < 0) {ef=0;}
+#ifdef RT_LTE_GREY
+            if((kf == RT_FREQ_BIN_GENERIC_USER_FREQ) && (dt_entr > 0)) {ef = rt_lte_exchange(i, ef, dt_entr, mode, cell);} /* after transport: Lie splitting */
+#endif
             if(mode==0 && dt_entr > 0) { /* energy step trace: emission, IR re-emission and absorption of this kick (transport left unbooked) */
                 ESTEP_BOOK(EBK_RT_EMIT, cell[i].Rad_Je[kf] * dt_entr);
 #ifdef RT_INFRARED
@@ -1100,7 +1213,7 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
                     {
                         double radacc_eff = radacc[kx] * rmag; // re-normalize according to the criterion above
                         work_band += vel_i[kx] * radacc_eff * cell[i].Mass; // PdV work done by photons [absorbed ones are fully-destroyed, so their loss of energy and momentum is already accounted for by their deletion in this limit //
-                        if(mode==0) {double dv_rt=radacc_eff*All.cf_atime; pp[i].Vel[kx]+=dv_rt; pp[i].dp[kx]+=dv_rt*cell[i].Mass;} else {cell[i].VelPred[kx] += radacc_eff * All.cf_atime;}
+                        if(mode==0) {double dv_rt=radacc_eff*All.cf_atime; pp[i].Vel[kx]+=dv_rt; pp[i].dp[kx]+=dv_rt*cell[i].Mass; vel_changed=1;} else {cell[i].VelPred[kx] += radacc_eff * All.cf_atime;}
                     }
                     double d_egy_rad = (2.*f_kappa_abs-1.)*work_band , d_egy_int = -2.*f_kappa_abs*work_band * (C_LIGHT_CODE/C_LIGHT_CODE_REDUCED); // correct for rsol factor above which reduced vel_i by rsol; -only- add back this term for gas
                     if(mode==0) {cell[i].InternalEnergy += d_egy_int;} else {cell[i].InternalEnergyPred += d_egy_int;}
@@ -1119,16 +1232,8 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
             if(donation_target_bin == RT_FREQ_BIN_INFRARED) {donation_target_bin = -1;} /* already reaches the IR band as E_abs_tot_toIR, the source term of its update (IR is processed last): donating it too would count it twice */
             if(kf==RT_FREQ_BIN_INFRARED) {
 #ifdef COOLING
-                ef += de_abs*(1.-IRBand_opacity_fraction_from_gas_absorption); /* update: assume a fraction de_abs * IRBand_opacity_fraction_from_gas_absorption is absorbed by the gas, which will not be instantly re-emitted here, but later in the cooling subroutines */
-                if(mode==0) {
-                    double du_gas = de_abs * IRBand_opacity_fraction_from_gas_absorption / cell[i].Mass;
-#ifdef COOLING_OPERATOR_SPLIT
-                    cell[i].InternalEnergy += du_gas; cell[i].InternalEnergyPred += du_gas; /* split cooling never consumes DtInternalEnergy and the thermal kick has already used it: heat the gas directly */
-#else
-                    if(cell[i].CoolingIsOperatorSplitThisTimestep) {cell[i].InternalEnergy += du_gas; cell[i].InternalEnergyPred += du_gas;} /* a cell split this step has had its kick: heat it directly, as above */
-                    else {cell[i].InternalEnergy_FromIR_Pending += du_gas;} /* held until the cell's next cooling call, which balances it implicitly against cooling (a rate in DtInternalEnergy was reset by hydro or applied over the wrong interval) */
-#endif
-                }
+                ef += de_abs; /* all of it is re-emitted here: the band's exchange with the gas through the gas-phase opacity is integrated
+                    over the whole step in the cooling solve (rt_ir_gas_exchange_rate); taken per kick it is capped at the band's content */
 #else
                 ef = e0 + total_de_dt * dt_entr; // previous version: assumes all self-absorption is re-emitted
 #endif
@@ -1140,9 +1245,7 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
                 rt_diag_add(RT_DIAG_ABSORBED, kf, de_abs); if(donation_target_bin >= 0) {rt_diag_add(RT_DIAG_DONATED_IN, donation_target_bin, de_abs);}
                 rt_diag_add(RT_DIAG_KICK_SOURCE, kf, (cell[i].Rad_Je[kf] + dt_e_gamma_band) * dt_entr);
 #ifdef COOLING
-                if(kf==RT_FREQ_BIN_INFRARED) {rt_diag_add(RT_DIAG_IR_GAS_SHARE, kf, de_abs*IRBand_opacity_fraction_from_gas_absorption);
-                    rt_diag_sc(RT_DIAG_SC_DK_REEMIT, de_abs*(1.-IRBand_opacity_fraction_from_gas_absorption));
-                    rt_diag_sc((rt_diag_kick_mode==0) ? RT_DIAG_SC_DEPOSIT_K1 : RT_DIAG_SC_DEPOSIT_K2, de_abs*IRBand_opacity_fraction_from_gas_absorption);}
+                if(kf==RT_FREQ_BIN_INFRARED) {rt_diag_sc(RT_DIAG_SC_DK_REEMIT, de_abs);}
 #endif
             }
 #endif
@@ -1249,7 +1352,7 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
             if(de_gas_internal<=-0.9*u0) {de_gas_internal = DMIN(de_gas_internal/(1.-de_gas_internal/u0), -0.9*u0);} // just a catch to avoid negative energies (will break energy conservation if you are slamming into it, however!
             
             // assign everything back to the appropriate variables after update
-            if(mode==0) {auto dv_kick=dv_gas*All.cf_atime; pp[i].Vel+=dv_kick; pp[i].dp+=dv_kick*cell[i].Mass;} else {cell[i].VelPred += dv_gas*All.cf_atime;} // update gas velocities (radiation pressure forces here)
+            if(mode==0) {auto dv_kick=dv_gas*All.cf_atime; pp[i].Vel+=dv_kick; pp[i].dp+=dv_kick*cell[i].Mass; vel_changed=1;} else {cell[i].VelPred += dv_gas*All.cf_atime;} // update gas velocities (radiation pressure forces here)
             if(mode==0) {cell[i].InternalEnergy += de_gas_internal;} else {cell[i].InternalEnergyPred += de_gas_internal;} // update gas internal energy (work terms, after subtracting kinetic energy changes)
             for(k_om=0;k_om<N_RT_INTENSITY_BINS;k_om++) {if(mode==0) {cell[i].Rad_Intensity[kf][k_om] = i0[k_om]/RT_INTENSITY_BINS_DOMEGA;} else {cell[i].Rad_Intensity_Pred[kf][k_om] = i0[k_om]/RT_INTENSITY_BINS_DOMEGA;}} // update intensities (all of the above)
             cell[i].Rad_E_gamma[kf]=egy_f; // set this every time this subroutine is called, so it is accessible everywhere else //
@@ -1260,11 +1363,12 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
     double mom_fac = 1. - RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS * total_erad_emission_minus_absorption / (cell[i].Mass * C_LIGHT_CODE_REDUCED*C_LIGHT_CODE_REDUCED); // back-reaction on gas from emission, which is isotropic in the fluid frame but anisotropic in the lab frame. this effect is only important in actually semi-relativistic problems so we use "real" C here, not a RSOL, and match the corresponding term above in the radiation flux equation (if that is evolved explicitly). careful checking-through gives the single termm here, not both
     if(fabs(mom_fac - 1) > 0.1) {printf("WARNING: Large radiation backreaction for cell %d (mom_fac=%g), check the RT solver stability if this is not a relativistic problem.\n",i,mom_fac);}
     {int k_dir; for(k_dir=0;k_dir<3;k_dir++) {if(mode==0) {pp[i].dp[k_dir]+=pp[i].Vel[k_dir]*(mom_fac-1.)*cell[i].Mass; pp[i].Vel[k_dir]*=mom_fac;} else {cell[i].VelPred[k_dir] *= mom_fac;}}}
+    if(mom_fac != 1) {vel_changed = 1;} /* identically 1 in the comoving frame */
 #endif
 
-    /* mode 0 applies the radiation-pressure kick to pp[i].Vel above, outside the sync-point kick. Marked,
-       not raised: the callers are the threaded kick loops, and the chain walk is not thread-safe. */
-    if(mode == 0 && pp == P) {force_note_motion_change(i);}
+    /* mode 0 can change pp[i].Vel above (radiation pressure, emission back-reaction), outside the sync-point kick.
+       Marked, not raised: the callers are the threaded kick loops, and the chain walk is not thread-safe. */
+    if(vel_changed && mode == 0 && pp == P) {force_note_motion_change(i);}
     if(mode > 0) {rt_eddington_update_calculation(i, cell);} /* update the eddington tensor (if we calculate it) as well */
 
 #ifdef RT_ISRF_BACKGROUND
@@ -1283,7 +1387,11 @@ void rt_apply_boundary_conditions(int i, struct particle_data *pp, struct gas_ce
     double urad[N_RT_FREQ_BINS]; int k, k_dir;
     get_background_isrf_urad(i, urad);
     // if we are within 10% of the box length of the edge:
+#ifdef RT_OPEN_BOX_BOUNDARY
+    if(0) /* the background enters through the box faces instead (rt_diffusion_explicit.h) */
+#else
     if(DMAX(DMAX(pp[i].Pos[0],pp[i].Pos[1]),pp[i].Pos[2]) > 0.9*All.BoxSize || DMIN(DMIN(pp[i].Pos[0],pp[i].Pos[1]),pp[i].Pos[2]) < 0.1*All.BoxSize)
+#endif
     {
         for(k = 0; k < N_RT_FREQ_BINS; k++)
         {
@@ -1365,6 +1473,10 @@ void rt_set_simple_inits(int RestartFlag)
             if(flag_to_reset_values_on_startup) {CellP[i].Radiation_Temperature = background_isrf_cmb_Teff();} //CellP[i].Dust_Temperature;
 #endif
             CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
+            CellP[i].Dt_Rad_E_gamma_IR_inflow = 0; CellP[i].Dt_Rad_E_gamma_T_weighted_IR_inflow = 0;
+#ifdef RT_CONSERVATIVE_EXCHANGE
+            CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch = 0; CellP[i].dRad_E_gamma_T_weighted_IR_Exch = CellP[i].dRad_E_gamma_T_weighted_IR_Exch_Open = 0;
+#endif
 #endif
 #ifdef RT_CHEM_PHOTOION
             if(flag_to_reset_values_on_startup)
@@ -1395,6 +1507,9 @@ void rt_set_simple_inits(int RestartFlag)
 #endif
             for(k = 0; k < N_RT_FREQ_BINS; k++)
             {
+#ifdef RT_LTE_GREY
+                double e_lte_ic = CellP[i].Rad_E_gamma[k]; /* PhotonEnergy from the ICs (zero if they have none) */
+#endif
                 if(flag_to_reset_values_on_startup) {CellP[i].Rad_E_gamma[k] = MIN_REAL_NUMBER;}
                 int flag_to_reset_values_on_startup_et = flag_to_reset_values_on_startup;
 #if !defined(OUTPUT_EDDINGTON_TENSOR)
@@ -1414,9 +1529,22 @@ void rt_set_simple_inits(int RestartFlag)
 #ifdef RT_ISRF_BACKGROUND
                 if(flag_to_reset_values_on_startup) {CellP[i].Rad_E_gamma[k] = urad[k] * P[i].Mass / (CellP[i].Density*All.cf_a3inv);}
 #endif
+#ifdef RT_LTE_GREY
+                if(flag_to_reset_values_on_startup && k==RT_FREQ_BIN_GENERIC_USER_FREQ) /* new run: the ICs' PhotonEnergy, or else the gas's LTE value a T^4 V */
+                {
+                    double rho = CellP[i].Density*All.cf_a3inv, T = rt_lte_gas_temperature(CellP[i].InternalEnergy, rho);
+                    CellP[i].Rad_E_gamma[k] = (e_lte_ic > 0) ? e_lte_ic : (4.*5.670374e-5/C_LIGHT_CGS) / UNIT_PRESSURE_IN_CGS * T*T*T*T * P[i].Mass / rho;
+                }
+#endif
 #ifdef RT_EVOLVE_ENERGY
                 CellP[i].Rad_E_gamma_Pred[k] = CellP[i].Rad_E_gamma[k]; 
                 CellP[i].Dt_Rad_E_gamma[k] = 0;
+#ifdef RT_CONSERVATIVE_EXCHANGE
+                CellP[i].Dt_Rad_E_gamma_Exch[k] = 0; CellP[i].dRad_E_gamma_Exch[k] = CellP[i].dRad_E_gamma_Exch_Open[k] = 0;
+#ifdef RT_OPEN_BOX_BOUNDARY
+                CellP[i].dRad_E_gamma_Edge[0][k] = CellP[i].dRad_E_gamma_Edge[1][k] = CellP[i].dRad_E_gamma_Edge_Open[0][k] = CellP[i].dRad_E_gamma_Edge_Open[1][k] = 0;
+#endif
+#endif
 #endif
 #ifdef RT_EVOLVE_FLUX
                 int k_dir, flag_to_reset_values_on_startup_flux = flag_to_reset_values_on_startup;
@@ -1429,7 +1557,9 @@ void rt_set_simple_inits(int RestartFlag)
                     CellP[i].Rad_Flux_Pred[k] *= P[i].Mass/(CellP[i].Density*All.cf_a3inv); // need to correct the units here before using
                 }
                 CellP[i].Rad_Flux[k] = CellP[i].Rad_Flux_Pred[k];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
                 CellP[i].Dt_Rad_Flux[k] = {};
+#endif
 #endif
 #ifdef RT_EVOLVE_INTENSITIES
                 int k_dir; for(k_dir=0;k_dir<N_RT_INTENSITY_BINS;k_dir++) {CellP[i].Rad_Intensity_Pred[k][k_dir] = CellP[i].Rad_Intensity[k][k_dir] = MIN_REAL_NUMBER; CellP[i].Dt_Rad_Intensity[k][k_dir] = 0;}
@@ -1451,6 +1581,7 @@ void rt_set_simple_inits(int RestartFlag)
 #endif
                 CellP[i].Rad_Kappa[k] = rt_kappa(i,k, P, CellP); // let everything else get reset first before calling this //
             }
+            if(!flag_to_reset_values_on_startup) {rt_eddington_update_calculation(i, CellP);} /* closure from the energies and fluxes read from the snapshot, as each kick leaves it, in place of the isotropic placeholder */
         }
     }
 }
@@ -1511,6 +1642,105 @@ void rt_init_intensity_directions(void)
 }
 #endif
 
+
+#ifdef RT_LTE_GREY
+/***********************************************************************************************************/
+/* RT_LTE_GREY: the grey band in local thermodynamic equilibrium with the gas */
+/***********************************************************************************************************/
+#define RT_LTE_A_RAD_CODE ((4.*5.670374e-5/C_LIGHT_CGS) / UNIT_PRESSURE_IN_CGS) /* radiation constant a = 4 sigma/c [code energy density / K^4] */
+
+double rt_lte_gas_temperature(double u, double rho) /* specific internal energy and density, physical code units */
+{
+    u = DMAX(u, 0.);
+    if(All.LTE_HeatCapacity_Alpha_cgs > 0) {return sqrt(sqrt(rho*u*UNIT_PRESSURE_IN_CGS / All.LTE_HeatCapacity_Alpha_cgs));} /* rho u = alpha T^4 */
+    return All.LTE_MeanMolecularWeight * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS * u;
+}
+
+double rt_lte_kappa(int which, double rho, double T) /* which = 0: absorption, 1: scattering. kappa0 (rho/rho0)^a (T/T0)^b in code units */
+{
+    double k0 = which ? All.LTE_Kappa_Scat_cgs : All.LTE_Kappa_Abs_cgs, a = which ? All.LTE_Kappa_Scat_RhoExponent : All.LTE_Kappa_Abs_RhoExponent, b = which ? All.LTE_Kappa_Scat_TExponent : All.LTE_Kappa_Abs_TExponent;
+    if(k0 <= 0) {return 0;}
+    if(a != 0) {k0 *= pow(rho*UNIT_DENSITY_IN_CGS / All.LTE_Kappa_Rho0_cgs, a);}
+    if(b != 0) {k0 *= pow(DMAX(T, 1.e-10*All.LTE_Kappa_T0) / All.LTE_Kappa_T0, b);}
+    return k0 * UNIT_SURFDEN_IN_CGS;
+}
+
+/* Exchange between gas cell i and its band energy E (physical, code units, after this step's transport) over dt:
+     dE/dt = c_r kappa_a rho (a T^4 V - E),   d(M u)/dt = -(c/c_r) dE/dt,
+   i.e. the band emits and absorbs at the reduced rate and the gas at the true one, so that M u + (c/c_r) E is conserved and the
+   equilibrium a T^4 V = E does not depend on c_r. With eps = c_r/c, w = u + E/(eps M) is fixed and the gas obeys
+   d(u - u_eq)/dt = -Lambda(u) (u - u_eq), Lambda > 0, with kappa_a evaluated at T(u) along the solution. This is integrated
+   exactly up to quadrature: in s = ln|u - u_eq| the time is the integral of ds/Lambda, taken with 5-point Gauss-Legendre panels
+   over which ln Lambda changes by at most 0.25. Sets the gas specific energy (mode 0: conserved, else predicted) and returns
+   the band energy. */
+double rt_lte_exchange(int i, double E, double dt, int mode, struct gas_cell_data *cell)
+{
+    double rho = cell[i].Density*All.cf_a3inv, M = cell[i].Mass, eps = C_LIGHT_CODE_REDUCED/C_LIGHT_CODE;
+    double u0 = (mode==0) ? cell[i].InternalEnergy : cell[i].InternalEnergyPred;
+    if(!(dt > 0) || !(M > 0) || !(rho > 0) || !(E >= 0) || !(u0 >= 0) || !(All.LTE_Kappa_Abs_cgs > 0)) {return E;}
+    double w = u0 + E/(eps*M), a_rad = RT_LTE_A_RAD_CODE, alpha = All.LTE_HeatCapacity_Alpha_cgs / UNIT_PRESSURE_IN_CGS, A = 0, u_eq;
+    int ideal = (alpha <= 0);
+    if(ideal) /* u_eq solves A u^4 + eps u = eps w; both starting values are above the root, where Newton descends monotonically */
+    {
+        double th = All.LTE_MeanMolecularWeight * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS; A = a_rad*th*th*th*th/rho;
+        u_eq = DMIN(w, sqrt(sqrt(eps*w/A)));
+        int it; for(it=0; it<200; it++) {double du = (A*u_eq*u_eq*u_eq*u_eq + eps*(u_eq-w)) / (4.*A*u_eq*u_eq*u_eq + eps); u_eq -= du; if(!(fabs(du) > 1.e-15*u_eq)) {break;}}
+    } else {u_eq = eps*w / (eps + a_rad/alpha);} /* rho u = alpha T^4: linear */
+    double x0 = u0 - u_eq; if(x0 == 0) {return E;}
+    double sgn = (x0 > 0) ? 1. : -1., s = log(fabs(x0)), t_rem = dt, b_T = All.LTE_Kappa_Abs_TExponent * (ideal ? 1. : 0.25);
+    auto h_of = [&](double u) {return ideal ? eps + A*(u*u*u + u*u*u_eq + u*u_eq*u_eq + u_eq*u_eq*u_eq) : eps + a_rad/alpha;}; /* (eps w - eps u - a T^4/rho) / (u_eq - u) */
+    auto Lam = [&](double s_) {double u = u_eq + sgn*exp(s_); return C_LIGHT_CODE * rho * rt_lte_kappa(0, rho, rt_lte_gas_temperature(u, rho)) * h_of(u);};
+    auto panel = [&](double s_hi, double width) { /* integral of ds/Lambda over [s_hi - width, s_hi], 5-point Gauss-Legendre */
+        const double xg[5] = {-0.9061798459386640, -0.5384693101056831, 0., 0.5384693101056831, 0.9061798459386640};
+        const double wg[5] = {0.2369268850561891, 0.4786286704993665, 0.5688888888888889, 0.4786286704993665, 0.2369268850561891};
+        double sum = 0; int m; for(m=0;m<5;m++) {sum += wg[m] / Lam(s_hi - 0.5*width*(1. + xg[m]));}
+        return 0.5*width*sum;};
+    {double L_start = Lam(s); if(!(L_start > 0) || !isfinite(L_start)) {return E;}}
+    int n; for(n=0; n<100000; n++)
+    {
+        double xs = exp(s), u = u_eq + sgn*xs, L0 = Lam(s);
+        double dh = ideal ? A*(3.*u*u + 2.*u*u_eq + u_eq*u_eq) : 0, slope = xs * fabs(dh/h_of(u) + b_T/DMAX(u, MIN_REAL_NUMBER)); /* |d ln Lambda / ds| */
+        if(slope < 1.e-9) {s -= L0 * t_rem; break;} /* Lambda is constant from here on (slope falls as e^s): exponential decay */
+        double width = 0.25/slope, I_full = panel(s, width);
+        if(I_full < t_rem) {t_rem -= I_full; s -= width; continue;}
+        double lo = 0, hi = width, d = DMIN(L0*t_rem, width); int it; /* the remaining time ends inside this panel */
+        for(it=0; it<60; it++)
+        {
+            double F = panel(s, d) - t_rem; if(F > 0) {hi = d;} else {lo = d;}
+            if(fabs(F) <= 1.e-13*t_rem || (hi - lo) <= 1.e-15*(1. + fabs(s))) {break;}
+            double dn = d - F*Lam(s - d); d = (dn > lo && dn < hi) ? dn : 0.5*(lo + hi);
+        }
+        s -= d; break;
+    }
+    double u1 = u_eq + sgn*exp(s), E1 = E - eps*M*(u1 - u0);
+    if(E1 < 0) {E1 = 0; u1 = w;}
+    if(mode==0) {cell[i].InternalEnergy = u1;} else {cell[i].InternalEnergyPred = u1;}
+    return E1;
+}
+
+/* the closed-system ledger, written by task 0 to <OutputDir>/rt_lte_ledger.txt at each sync point where every gas cell is active:
+   time, sum M u, sum M v^2/2, sum E_band (code units) and E_thermal + E_kinetic + (c/c_r) E_band */
+void rt_lte_ledger_report(void)
+{
+    double loc[5] = {0,0,0,0,0}, glob[5]; int i;
+    for(i=0;i<NumPart;i++)
+    {
+        if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+        loc[0] += P[i].Mass * CellP[i].InternalEnergy; loc[1] += 0.5 * P[i].Mass * P[i].Vel.norm_sq() * All.cf_a2inv;
+        loc[2] += CellP[i].Rad_E_gamma[RT_FREQ_BIN_GENERIC_USER_FREQ]; loc[3] += 1; if(TimeBinActive[P[i].TimeBin]) {loc[4] += 1;}
+    }
+    MPI_Reduce(loc, glob, 5, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    if(ThisTask != 0 || glob[4] < glob[3]) {return;}
+    static FILE *fd = NULL;
+    if(!fd)
+    {
+        char buf[MAX_PATH_BUFFERSIZE_TOUSE]; snprintf(buf, MAX_PATH_BUFFERSIZE_TOUSE, "%srt_lte_ledger.txt", All.OutputDir);
+        if(!(fd = fopen(buf, "a"))) {return;}
+        fprintf(fd, "# time E_thermal E_kinetic E_band E_thermal+E_kinetic+(c/c_r)E_band   (code units)\n");
+    }
+    fprintf(fd, "%.17g %.17g %.17g %.17g %.17g\n", All.Time, glob[0], glob[1], glob[2], glob[0] + glob[1] + glob[2]*(C_LIGHT_CODE/C_LIGHT_CODE_REDUCED)); fflush(fd);
+}
+#endif
 
 /***********************************************************************************************************/
 /* optional routine to distribute cooling or other sources from gas: currently empty */
@@ -1583,7 +1813,7 @@ int check_if_absorbed_photons_can_be_reemitted_into_same_band(int kfreq)
 #if defined(RT_FREEFREE)
     if(kfreq==RT_FREQ_BIN_FREEFREE) {checker=1;} // skip
 #endif
-#if defined(RT_GENERIC_USER_FREQ)
+#if defined(RT_GENERIC_USER_FREQ) && !defined(RT_GREY_ABSORBER_TEST) /* the grey test band is a pure absorber */
     if(kfreq==RT_FREQ_BIN_GENERIC_USER_FREQ) {checker=1;} // skip
 #endif
 #if defined(RT_INFRARED)
@@ -1609,6 +1839,37 @@ double get_min_allowed_dustIRrad_temperature(void)
 #endif
     return MIN_REAL_NUMBER;
 }
+
+#ifdef COOLING
+/* Net heating of the gas by the IR band through the gas-phase part of the IR opacity over the cooling step, in CoolingRate's units
+   (erg s^-1 cm^3, positive = gas heating), for the gas at T_gas: absorption of the band at c_tilde k_gas rho against the gas's own
+   emission through the same opacity (Kirchhoff, the band filled to a T_gas blackbody, E_bb), the band as the reservoir:
+       dE/dt = S - k (E - E_bb),  k = w c_tilde k_gas rho,  over dt:  E_to_gas = (E - E_bb)(1 - e^-x) + S dt (1 - (1 - e^-x)/x),  x = k dt,
+   with S the band's source rate as the kicks take it, and no more than the band holds. The gas receives E_to_gas c/c_tilde (radiation
+   energy at c_tilde stands for c/c_tilde as much gas energy). w is the weight of the gas opacity in the exchange. */
+double rt_ir_gas_exchange_rate(int i, double T_gas, double w, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    double dt = get_particle_timestep_in_physical(i, pp);
+#ifdef TRANSPORT_SUBCYCLE_COOLING
+    dt *= All.Transport_Subcycle_dt_fraction;
+#endif
+    if(!(dt > 0) || !(cell[i].Mass > 0) || !(w > 0)) {return 0;}
+    double rho = cell[i].Density*All.cf_a3inv, vol = cell[i].Mass / rho;
+    double x = w * C_LIGHT_CODE_REDUCED * rt_kappa_adaptive_IR_band(i, cell[i].Dust_Temperature, cell[i].Radiation_Temperature, -1, -1, pp, cell) * rho * dt;
+    if(!(x > 0)) {return 0;}
+    double f_abs = -expm1(-x), f_src = (x > 1.e-5) ? 1. + expm1(-x)/x : 0.5*x*(1. - x/3.); /* 1-e^-x and 1-(1-e^-x)/x */
+    double e0 = DMAX(0, cell[i].Rad_E_gamma[RT_FREQ_BIN_INFRARED]), e_bb = (4.*5.67e-5/C_LIGHT_CGS) * pow(T_gas, 4) / UNIT_PRESSURE_IN_CGS * vol, de_src = 0;
+#ifdef RT_EVOLVE_ENERGY
+    de_src = (cell[i].Rad_Je[RT_FREQ_BIN_INFRARED] + cell[i].Dt_Rad_E_gamma[RT_FREQ_BIN_INFRARED]) * dt;
+#ifdef RT_COMOVING
+    de_src -= (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * e0 * cell[i].ET[RT_FREQ_BIN_INFRARED].double_contract(cell[i].Gradients.Velocity) * All.cf_a2inv * dt;
+#endif
+#endif
+    double de_to_gas = DMIN((e0 - e_bb) * f_abs + de_src * f_src, e0); /* band units, over dt */
+    double nHcgs = HYDROGEN_MASSFRAC * rho * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS;
+    return (C_LIGHT_CODE/C_LIGHT_CODE_REDUCED) * (de_to_gas / vol) * UNIT_PRESSURE_IN_CGS / (dt * UNIT_TIME_IN_CGS) / (nHcgs * nHcgs);
+}
+#endif
 
 /* dust_dE_cooling
 Returns the derivative of the dust energy, to be root-solved to 0 to obtain
@@ -1693,7 +1954,7 @@ double dust_dE_cooling(int i, double Tgas, double Tdust, double* Tdust_fixedpoin
 
 /* Returns the dust cooling rate LambdaDust in erg s^-1 cm^3, accounting for dust emission */
 double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_cell_data *cell){
-    double Tdust, T_lower, T_upper, dE, dE1, dE2, dE_lower, dE_upper, dE_guess, dTdust_tol=1e-6;
+    double Tdust, T_lower, T_upper, dE, dE_lower, dE_upper, dE_guess, dTdust_tol=1e-6;
     double Tdust_fixedpoint_1, Tdust_fixedpoint_2, dummy;
     COOL_ITER_COUNT(6);
     auto dE_of_dTdust = [&](double dTdust) {return dust_dE_cooling(i, T, T+dTdust, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell);}; // solved in Tdust-T: LambdaDust ~ (T-Tdust) needs the difference resolved, not just Tdust
@@ -1707,22 +1968,15 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
     if(Tdust_fixedpoint_1 <= 0) {Tdust_fixedpoint_1 = T;} // this means overshot to <0 from dust-gas coupling term, so set to equilibrium with gas temp as a guess
     if(Tdust_fixedpoint_1 > MAX_DUST_TEMP) {Tdust_fixedpoint_1 = MAX_DUST_TEMP;} // cap the guess
     if(Tdust_fixedpoint_2 > MAX_DUST_TEMP) {Tdust_fixedpoint_2 = MAX_DUST_TEMP;} // cap the guess
-    /* a fixed point capped at the ceiling is not a usable start: it sits above the unstable upper root of a two-root residual */
-    if(Tdust_fixedpoint_1 > 0 && Tdust_fixedpoint_1 < MAX_DUST_TEMP) {dE1 =  dust_dE_cooling(i, T, Tdust_fixedpoint_1, &dummy, &dummy, pp, cell);} else {dE1 = MAX_REAL_NUMBER;}
-    if(Tdust_fixedpoint_2 > 0 && Tdust_fixedpoint_2 < MAX_DUST_TEMP) {dE2 =  dust_dE_cooling(i, T, Tdust_fixedpoint_2, &dummy, &dummy, pp, cell);} else {dE2 = MAX_REAL_NUMBER;}
+    // distance to the fixed-point estimates: sets the size of the first bracketing step
+    double fixedpoint_error = DMIN(fabs(Tdust-Tdust_fixedpoint_2), fabs(Tdust-Tdust_fixedpoint_1))/Tdust;
 
-    // error estimate of the fixed-point guesses, used for bracketing below
-    double fixedpoint_error = DMIN(fabs(Tdust-Tdust_fixedpoint_2), fabs(Tdust-Tdust_fixedpoint_1))/Tdust; 
-    /* a guess is admitted only on the side of the entry temperature toward which the dust is moving (net heating: above it;
-       net cooling: below it). The equilibrium solve stands in for a dust temperature evolving with finite heat capacity, which
-       reaches the first equilibrium in its direction and cannot cross it; a radiative-equilibrium guess sitting at the unstable
-       root between the dusty and the sublimated branches would otherwise capture a cell entering from the sublimated side. */
-    const double Td_entry = Tdust, dE_entry = dE;
-    auto on_entry_branch = [&](double Tg) {return (dE_entry > 0) ? (Tg > Td_entry) : (Tg < Td_entry);};
-    if(on_entry_branch(Tdust_fixedpoint_1) && fabs(dE1) < fabs(dE)){Tdust = Tdust_fixedpoint_1; dE=dE_guess=dE1;}
-    if(on_entry_branch(Tdust_fixedpoint_2) && fabs(dE2) < fabs(dE)){Tdust = Tdust_fixedpoint_2; dE=dE_guess=dE2;}
-    
-    /* bracketing the dust temperature. Both directions are bounded: unbounded, the cooling-side
+    /* bracketing the dust temperature, stepping from the entry temperature in the direction of the net heating. The
+       equilibrium solve stands in for a dust temperature evolving with finite heat capacity, which reaches the first
+       equilibrium in its direction and cannot cross it, so the search must not jump: not to a fixed-point guess, not across
+       an opacity-zone boundary (the residual can change sign just short of one and again just past it), and by at most a
+       factor 1.25 per step either way (wider steps cross both roots of a narrow pair, e.g. near sublimation).
+       Both directions are bounded: unbounded, the cooling-side
        loop underflows Tdust to zero and spins forever when dE never crosses zero -- a hung rank.
        The floor is also physical: dust cannot radiatively cool below the ambient radiation bath. */
     int n_iter = 0;
@@ -1734,10 +1988,10 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
         dE_upper = dE_guess;
         while(dE < 0 && Tdust > Tdust_floor && n_iter < MAXITER) {
             T_upper = Tdust; dE_upper = dE; /* keep the bracket tight */
-            Tdust *= scalefac; Tdust = DMAX(Tdust,Tdust_floor);
+            Tdust = dust_opacity_zone_clip(Tdust, DMAX(Tdust*scalefac, Tdust_floor));
             dE = dE_of_dTdust(Tdust-T);
             if(dE==0){break;}
-            scalefac *= 0.9;
+            scalefac = DMAX(0.8, scalefac*0.9);
             n_iter++;
         }
         if(dE < 0) { /* could not bracket downward: equilibrium is at/below the radiation-bath floor, or the cap was hit. Warn only on the cap -- the floor is a physical outcome */
@@ -1750,7 +2004,7 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
         double scalefac = DMIN(1.1, 1+fixedpoint_error);
         while(dE > 0 && Tdust < MAX_DUST_TEMP && n_iter < MAXITER) {
             T_lower = Tdust; dE_lower = dE; /* keep the bracket tight */
-            Tdust *= scalefac; Tdust = DMIN(Tdust,MAX_DUST_TEMP);
+            Tdust = dust_opacity_zone_clip(Tdust, DMIN(Tdust*scalefac, MAX_DUST_TEMP));
             dE = dE_of_dTdust(Tdust-T);
             if(dE==0){break;}
             scalefac = DMIN(1.25, scalefac*1.1);
@@ -1768,7 +2022,11 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
     if(dE_lower * dE_upper > 0) {PRINT_WARNING("Failed to bracket Tdust solution for ID=%lld T=%g T_lower=%g T_upper=%g dE_lower=%g dE_upper=%g\n", (long long)(long long)i /* particle index */, T, T_lower,T_upper, dE_lower, dE_upper);}
 
     if(dE!=0){  // root-solve for Tdust
-        Tdust = brent_rootfind(dE_of_dTdust, T_lower-T, T_upper-T, dE_lower, dE_upper, dTdust_tol, 1.e-12*T, MAXITER).x + T; /* the absolute tolerance, on the temperature scale, ends the solve when the root is at Tdust = T, where a relative one is zero */
+        /* solved in Tdust-T, with the tolerance relative to the smaller of |T-Tdust| and Tdust: in hot gas |T-Tdust| >> Tdust, and a
+           tolerance relative to it alone leaves Tdust itself unresolved. The absolute tolerance, on the temperature scale, ends the
+           solve when the root is at Tdust = T, where a relative one is zero */
+        double rel_tol = dTdust_tol * DMIN(1., T_lower / DMAX(fabs(T_lower-T), fabs(T_upper-T)));
+        Tdust = brent_rootfind(dE_of_dTdust, T_lower-T, T_upper-T, dE_lower, dE_upper, rel_tol, 1.e-12*T, MAXITER).x + T;
     }
     double LambdaDust = gas_dust_heating_coeff(i,T,Tdust, pp, cell) * (T-Tdust);
 #if defined(RT_DIAG_IR_DOUBLE_COUNT) && defined(COOLING)
@@ -1856,7 +2114,7 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
 	T_upper = DMIN(Tmax,Tdust), dEdt_upper = dEdt_guess; 
 	while(dEdt<0 && Tdust > Tdust_floor && n_iter < MAXITER) {
 	    T_upper = Tdust; dEdt_upper = dEdt; /* keep the bracket tight */
-	    Tdust *= scalefac; Tdust = DMAX(Tdust,Tdust_floor);
+	    Tdust = dust_opacity_zone_clip(Tdust, DMAX(Tdust*scalefac, Tdust_floor)); /* never step across an opacity-zone boundary: a root can sit just short of one */
 	    dEdt = dust_dEdt(i,T,Tdust,dust_absorption_rate,fdustmet_init, pp, cell);
         if(dEdt==0){return Tdust;}
 	    scalefac *= 0.9; 
@@ -1875,7 +2133,7 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
 	scalefac = 1.1;
 	while(dEdt>0 && Tdust < Tmax && n_iter < MAXITER) {
 	    T_lower = Tdust; dEdt_lower = dEdt; /* keep the bracket tight */
-	    Tdust *= scalefac; Tdust = DMIN(Tdust,Tmax);
+	    Tdust = dust_opacity_zone_clip(Tdust, DMIN(Tdust*scalefac, Tmax));
 	    dEdt = dust_dEdt(i,T,Tdust,dust_absorption_rate,fdustmet_init, pp, cell);
         if(dEdt==0){return Tdust;}
 	    scalefac *= 1.1; 
@@ -1891,12 +2149,17 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
        temperature, where this secant iteration proved more robust. */
 
     /* secant iterations on the bracket tightened above, bisection as the fallback. Convergence is on the bracket
-       width: a step-size test cannot tell a converged secant step from one that stalled on a bracket end. */
+       width: a step-size test cannot tell a converged secant step from one that stalled on a bracket end. The width is
+       taken to 1e-12 of Tdust: with a looser stop the answer depends on the path to it, so inputs differing in the last
+       bit (as between runs on different numbers of ranks) gave dust temperatures differing by up to the tolerance. A
+       secant step shorter than half the tolerance is lengthened to that, toward the root, so the bracket closes from the
+       other side instead of creeping in by bisection. */
     T_old = T_lower; double dEdt_old = dEdt_lower; Tdust = T_upper; dEdt = dEdt_upper;
-    double Tdust_reltol = 1.e-4;
-    while((T_upper - T_lower) > DMAX(1.e-12*T_upper, DMIN(Tdust_reltol * T_upper, 1.e-3 * DMIN(fabs(T - T_lower), fabs(T - T_upper))))) /* resolve Tdust to 1e-4 AND T-Tdust (the coupling term) to 1e-3 */
+    const double Tdust_reltol = 1.e-12;
+    while((T_upper - T_lower) > Tdust_reltol * T_upper)
     {
         T_secant = Tdust - dEdt * (Tdust - T_old) / (dEdt - dEdt_old);
+        if(fabs(T_secant - Tdust) < 0.5 * Tdust_reltol * T_upper) {T_secant = Tdust + ((dEdt > 0) ? 0.5 : -0.5) * Tdust_reltol * T_upper;}
         if(T_secant > T_lower && T_secant < T_upper && fabs(T_secant - Tdust) < 0.5*(T_upper - T_lower)) {
             T_old = Tdust; dEdt_old = dEdt; Tdust = T_secant;
         } else { // secant step left the bracket or stopped moving: bisect in log space instead

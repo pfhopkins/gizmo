@@ -264,9 +264,9 @@ extern int DomainReconstructFlag; /*!< a full domain decomposition (particle own
     restartfiles. */
 extern int NtotSwallowedThisStep; /*!< global (Allreduce'd) count of particles swallowed in this step's sink pass; gates the cleanup rearrange in run.cc. Rank-uniform by construction. */
 extern int TreeWalkValidatePending; /*!< set (rank-local) when a maintained rearrange changed the walk threading; the next tree consumer runs force_validate_tree_links() and clears it. Cleared by force_treebuild (fresh tree). */
-enum TreeOpsIndex {TREEOPS_BUILD=0, TREEOPS_REFRESH, TREEOPS_DECOMP, TREEOPS_DECOMP_LIGHT, TREEOPS_DEFER, TREEOPS_ESCALATE, TREEOPS_REARRANGE, TREEOPS_CONDEMNED_WALK, TREEOPS_N};
+enum TreeOpsIndex {TREEOPS_BUILD=0, TREEOPS_REFRESH, TREEOPS_DECOMP, TREEOPS_DECOMP_LIGHT, TREEOPS_DEFER, TREEOPS_ESCALATE, TREEOPS_REARRANGE, TREEOPS_CONDEMNED_WALK, TREEOPS_REPAIR, TREEOPS_N};
 extern long long ForceAddElementToTree_CallsSinceBuild; /*!< rank-local insertions accepted by the standing tree since its build; the ladder SUM-reduces this and condemns the tree past a fixed fraction of TotNumPart (insertions attach at existing nodes, so tree quality degrades with their count) */
-extern long long TreeOpsCount[TREEOPS_N]; /*!< running counts of whole-tree builds, moment refreshes, full/light decompositions, deferred-rebuild ladder steps, rearranges, and walks started on a condemned tree (a protocol violation: should stay 0). All are collective events, so every rank agrees; reported in cpu.txt. Diagnostic only: not serialized, resets on resume. */
+extern long long TreeOpsCount[TREEOPS_N]; /*!< running counts of whole-tree builds, moment refreshes, full/light decompositions, deferred-rebuild ladder steps, rearranges, walks started on a condemned tree (a protocol violation: should stay 0), and escapes answered by ownership repair instead of a decomposition. All are collective events, so every rank agrees; reported in cpu.txt. Diagnostic only: not serialized, resets on resume. */
 extern double TreeMaintTime_SwapPointers; /*!< rank-local cumulative seconds in swap_treewalk_pointers (the per-swap O(tree) pointer surgery MAINTAIN_TREE_IN_REARRANGE pays); MAX across ranks in cpu.txt */
 extern double TreeMaintTime_Rearrange; /*!< rank-local cumulative seconds in rearrange_particle_sequence; MAX across ranks in cpu.txt */
 extern long long TreeMaintCount_SwapPointers; /*!< rank-local count of swap_treewalk_pointers calls */
@@ -670,6 +670,7 @@ extern struct global_data_all_processes
 
   int HighestActiveTimeBin;
   int HighestOccupiedTimeBin;
+  int LowestOccupiedTimeBin;	/*!< lowest occupied timebin over all tasks at the last sync point */
 
   /* parameters determining output frequency */
   int SnapshotFileCount;	/*!< number of snapshot that is written next */
@@ -834,6 +835,18 @@ extern struct global_data_all_processes
 #ifdef GHOSDT_G0_CR
     double Mgas0;     /*!< GHOSDT: total gas mass in the initial conditions */
     double FactorG0;  /*!< GHOSDT: ISRF and CR-rate scale factor, SFR(<30 Myr) / (Mgas0 / 4 Gyr) */
+#endif
+#ifdef RT_GREY_ABSORBER_TEST
+    double GreyTest_Kappa_cgs; /* opacity of the grey test band [cm^2/g] */
+    double GreyTest_Luminosity_Lsun; /* mean luminosity of each non-gas source in the grey band [Lsun] */
+    double GreyTest_PulseAmplitude, GreyTest_PulsePeriod; /* L(t) = L0 (1 + A sin(2 pi t / period)), period in code time units */
+#endif
+#ifdef RT_LTE_GREY
+    double LTE_Kappa_Abs_cgs, LTE_Kappa_Scat_cgs; /* absorption and scattering opacities [cm^2/g] at (LTE_Kappa_Rho0_cgs, LTE_Kappa_T0) */
+    double LTE_Kappa_Abs_RhoExponent, LTE_Kappa_Abs_TExponent, LTE_Kappa_Scat_RhoExponent, LTE_Kappa_Scat_TExponent; /* kappa = kappa0 (rho/rho0)^a (T/T0)^b */
+    double LTE_Kappa_Rho0_cgs, LTE_Kappa_T0; /* [g/cm^3], [K] */
+    double LTE_MeanMolecularWeight; /* T = mu m_p (gamma-1) u / k_B */
+    double LTE_HeatCapacity_Alpha_cgs; /* if > 0: gas energy density alpha T^4 [erg/cm^3/K^4] in place of the ideal gas, for T only */
 #endif
 #if defined(SINGLE_STAR_SINK_DYNAMICS) && (defined(RADTRANSFER) || defined(RT_USE_GRAVTREE))
     double StellarLuminosityFactor; /* multiplies the radiation single-star sinks emit into RT, all bands */
@@ -1167,6 +1180,9 @@ extern struct global_data_all_processes
 #endif
 #ifdef SINK_ALPHADISK_ACCRETION
   double SeedReservoirMass;         /*!< Seed alpha disk mass */
+#endif
+#if defined(GALSF) && defined(SINGLE_STAR_SINK_DYNAMICS)
+  MyIDType FreshSinkIDNext; /*!< lowest ID a sink may be given when its cell's ID is shared; above every such ID handed out so far */
 #endif
 #ifdef SINK_WIND_SPAWN
   double Sink_outflow_particlemass; /*!< target mass for feedback particles to be spawned */
@@ -1663,6 +1679,10 @@ enum iofields
   IO_DUST_TEMP,
   IO_RAD_ACCEL,
   IO_RAD_FLUX,
+#ifdef FREEZE_HYDRO_FULL
+  IO_FROZEN_RADMOM_FORCE,
+  IO_FROZEN_RADMOM_INJECTION,
+#endif
   IO_EDDINGTON_TENSOR,
   IO_VDIV,
   IO_VORT,

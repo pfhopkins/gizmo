@@ -50,6 +50,9 @@ void init(void)
     set_cosmo_factors_for_current_time();
 
     if(RestartFlag != 1) {All.MinMassForParticleMerger = 0; All.MaxMassForParticleSplit = 0;}
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT) || defined(SNE_BROADCAST_TIMESTEP)
+    if(RestartFlag != 1) {All.MeanGasParticleMass = 0;} /* 0 = not in the file header */
+#endif
 
     if(RestartFlag == 3 && RestartSnapNum < 0)
     {
@@ -302,6 +305,9 @@ void init(void)
         P[i].Ti_begstep = 0;
         P[i].Ti_current = (integertime)0;
         P[i].TimeBin = 0;
+#ifdef WAKEUP
+        P[i].dt_step = 0; /* no step yet: physics called before the first step sees dt = 0, as with TimeBin = 0 */
+#endif
         if(header.flag_ic_info != FLAG_SECOND_ORDER_ICS) {P[i].OldAcc = 0;}	/* Do not zero in 2lpt case as masses are stored here */
 
 #if defined(EVALPOTENTIAL) || defined(COMPUTE_POTENTIAL_ENERGY)
@@ -701,6 +707,7 @@ void init(void)
             {
                 P[i].SinkSubType = 0; /* IC-placed sinks are SMBHs by default */
                 P[i].Sink_Mass = All.SeedSinkMass;
+                P[i].Sink_Mdot = 0; /* not carried by initial conditions */
                 P[i].Sink_Formation_Mass = P[i].Mass;
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
                 P[i].Sink_Mdot_ROI = 0;
@@ -711,9 +718,16 @@ void init(void)
 #endif
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION // properly initialize luminosity
                 if(P[i].ProtoStellarRadius_inSolar <= 0) {P[i].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(P[i].Sink_Mass);} /* initialize protostellar radius if not set */
+#ifdef INPUT_READ_SINKPROPS
+                singlestar_subgrid_protostellar_evolution_update_track(i,0,0,0); /* stage and stage clock as read from the file: any promotion waits for the first step */
+#else
                 singlestar_subgrid_protostellar_evolution_update_track(i,0,0);
+#endif
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
-                P[i].ZAMS_Mass = P[i].Sink_Mass;
+#ifdef INPUT_READ_SINKPROPS
+                if(!(P[i].ZAMS_Mass > 0)) /* keep a value read from the initial conditions */
+#endif
+                {P[i].ZAMS_Mass = P[i].Sink_Mass;}
                 calculate_individual_stellar_luminosity(P[i].Sink_Mdot, P[i].Sink_Mass, i);
 #endif                
 #endif
@@ -721,7 +735,10 @@ void init(void)
                 P[i].Sink_Dust_Mass = 0;
 #endif
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
-                P[i].SinkRadius = KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER * SinkParticle_GravityKernelRadius;
+#ifdef INPUT_READ_SINKPROPS
+                if(!(P[i].SinkRadius > 0)) /* keep a value read from the initial conditions */
+#endif
+                {P[i].SinkRadius = KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER * SinkParticle_GravityKernelRadius;}
 #endif
 #ifdef SINK_ALPHADISK_ACCRETION
                 P[i].Sink_Mass_Reservoir = All.SeedReservoirMass;
@@ -919,6 +936,9 @@ void init(void)
             CellP[i].MolecularMassFraction_perNeutralH = DMIN(1,DMAX(0,CellP[i].MolecularMassFraction_perNeutralH));
             CellP[i].MolecularMassFraction = DMIN(1,DMAX(0, 1.-CellP[i].Ne/1.25)) * CellP[i].MolecularMassFraction_perNeutralH;
         }
+#endif
+#ifdef FREEZE_HYDRO_FULL
+        if(RestartFlag == 0) {CellP[i].FrozenRadMom_Force = {}; CellP[i].FrozenRadMom_Injection = {};} /* a snapshot restart reads them (zero if absent) */
 #endif
 #ifdef GALSF_SUBGRID_WINDS
         if(RestartFlag == 0) {CellP[i].DelayTime = 0;}
@@ -1323,6 +1343,9 @@ void init(void)
            Sink_Formation_Mass and silently disabled the sink-merger mass ceiling (10x this value):
            every comparison against NaN is false, so arbitrarily massive stars became mergeable on
            proximity alone. 0 keeps the ceiling closed, which is the intended behaviour. */
+        double mpi_meanmass_read; /* from the header of a snapshot (set on the ranks that read it): the value the run started with. The cells present now include spawned ones */
+        MPI_Allreduce(&All.MeanGasParticleMass, &mpi_meanmass_read, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+        if(mpi_meanmass_read > 0) {All.MeanGasParticleMass = mpi_meanmass_read;} else
         All.MeanGasParticleMass = (mpi_Ngas > 0) ? mpi_mass_tot/( (double)mpi_Ngas ) : 0;
 #endif
 #ifdef SINGLE_STAR_SINK_DYNAMICS

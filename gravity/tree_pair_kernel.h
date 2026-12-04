@@ -64,7 +64,7 @@ static inline void tree_pair_gravity_factors(double r, double r2, double mass, d
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
                     double fac_corr = 0; int add_ags_zeta_terms_primary=1, add_ags_zeta_terms_secondary=1; u_p=r/h_p; // define the correction factor but also a clause to see if we should apply any 'correction' term at all
                     if((r<=0) || (pmass<=0) || (mass<=0) || (ptype_sec<0)) {add_ags_zeta_terms_primary=0; add_ags_zeta_terms_secondary=0;} // define conditions to add these terms at all (don't go forward if any of these conditions are met)
-                    if((zeta == 0) || (u >= 1) || (h <= 0)) {add_ags_zeta_terms_primary=0;} // other conditions that mean -dont- use the term for the ab side
+                    if((zeta == 0) || (r >= h) || (h <= 0)) {add_ags_zeta_terms_primary=0;} // other conditions that mean -dont- use the term for the ab side
                     if((zeta_sec == 0) || (u_p >= 1) || (h_p <= 0)) {add_ags_zeta_terms_secondary=0;} // other conditions that mean -dont- use the term for the ba side
                     // correction only applies to 'shared-kernel' particles: so this needs to check if these are the same particles for which the 'shared' kernel lengths are computed
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS)
@@ -75,7 +75,8 @@ static inline void tree_pair_gravity_factors(double r, double r2, double mass, d
 #endif
                     if(add_ags_zeta_terms_primary) // ab side
                     {
-                        double dWdr, wp; kernel_main(u, h3_inv, h3_inv*h_inv, &wp, &dWdr, 1);
+                        double dWdr, wp, h_own_inv=1./h, h_own3_inv=h_own_inv*h_own_inv*h_own_inv; // zeta multiplies the gradient of the target's own kernel, not of the larger pair softening
+                        kernel_main(r*h_own_inv, h_own3_inv, h_own3_inv*h_own_inv, &wp, &dWdr, 1);
                         fac_corr += -(zeta/pmass) * dWdr / r; // go ahead and add the term
                     }
                     if(add_ags_zeta_terms_secondary) // ba side

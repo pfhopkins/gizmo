@@ -1,0 +1,7 @@
+# STARFORGE jets build (spawned cells and their merge rules) in a periodic box; cells below 0.005 Msun merge
+SINGLE_STAR_STARFORGE_DEFAULTS
+SINGLE_STAR_FB_JETS
+JET_DIRECTION_FIXED_Z
+BOX_PERIODIC
+GRAVITY_NOT_PERIODIC
+MERGESPLIT_HARDCODE_MIN_MASS=(0.005)

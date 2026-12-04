@@ -413,6 +413,8 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #ifdef SINK_PARTICLES
             for(n = 0; n < pc; n++) {P[offset + n].Sink_Mdot = *fp++;}
 #endif
+            break;
+
         case IO_R_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
             for(n = 0; n < pc; n++) {P[offset + n].ProtoStellarRadius_inSolar = *fp++;}
@@ -511,6 +513,16 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             for(n = 0; n < pc; n++) {CellP[offset + n].Dust_Temperature = *fp++;}
 #endif
             break;
+
+#ifdef FREEZE_HYDRO_FULL
+        case IO_FROZEN_RADMOM_FORCE:
+        case IO_FROZEN_RADMOM_INJECTION:
+            for(n = 0; n < pc; n++) {
+                Vec3<double> &mom = (blocknr == IO_FROZEN_RADMOM_FORCE) ? CellP[offset + n].FrozenRadMom_Force : CellP[offset + n].FrozenRadMom_Injection;
+                for(k=0;k<3;k++) {mom[k] = *fp++;}
+            }
+            break;
+#endif
 
         case IO_RAD_FLUX:
 #if defined(RADTRANSFER) && defined(OUTPUT_RT_RAD_FLUX) && defined(RT_EVOLVE_FLUX)
@@ -1213,6 +1225,9 @@ void read_file(char *fname, int readTask, int lastTask)
 #ifdef EOS_CARRIES_ABAR
                    && blocknr != IO_EOSABAR
 #endif
+#ifdef RT_LTE_GREY
+                   && blocknr != IO_RADGAMMA /* optional: without it the band starts in LTE with the gas */
+#endif
 #ifdef EOS_CARRIES_YE
                    && blocknr != IO_EOSYE
 #endif
@@ -1844,10 +1859,20 @@ void read_header_attributes_in_hdf5(char *fname)
 #endif
     
     /* things that are not part of the header 'structure' we define in-code, but used in the hdf5 headers and wanted for read here, can be read below */
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT) || defined(SNE_BROADCAST_TIMESTEP)
+    if(H5Aexists(hdf5_headergrp, "Mean_Gas_Cell_Mass_Of_Initial_Conditions") > 0) {
+        hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Mean_Gas_Cell_Mass_Of_Initial_Conditions");
+        H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MeanGasParticleMass); H5Aclose(hdf5_attribute);}
+#endif
     if(H5Aexists(hdf5_headergrp, "Minimum_Mass_For_Cell_Merge")) { /* test for existence of this field */
         hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Minimum_Mass_For_Cell_Merge"); /* open it */
         H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MinMassForParticleMerger); H5Aclose(hdf5_attribute);} /* read it and close */
     
+#if defined(GALSF) && defined(SINGLE_STAR_SINK_DYNAMICS) && defined(SINK_WIND_SPAWN)
+    if(RestartFlag == 2 && H5Aexists(hdf5_headergrp, "Fresh_Sink_ID_Next") > 0) { /* fresh sink IDs handed out before this snapshot */
+        unsigned long long holder = 0; hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Fresh_Sink_ID_Next");
+        H5Aread(hdf5_attribute, H5T_NATIVE_ULLONG, &holder); H5Aclose(hdf5_attribute); All.FreshSinkIDNext = (MyIDType) holder;}
+#endif
     if(H5Aexists(hdf5_headergrp, "Maximum_Mass_For_Cell_Split")) { /* test for existence of this field */
         hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Maximum_Mass_For_Cell_Split"); /* open it */
         H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MaxMassForParticleSplit); H5Aclose(hdf5_attribute);} /* read it and close */
@@ -1857,6 +1882,31 @@ void read_header_attributes_in_hdf5(char *fname)
         hdf5_attribute = H5Aopen_name(hdf5_headergrp, "StarFormationHasSetIn");
         H5Aread(hdf5_attribute, H5T_NATIVE_INT, &All.StarFormationHasSetIn); H5Aclose(hdf5_attribute);}
 #endif
+    /* The file's data are in the code units of the run that wrote it. A snapshot restart continues that run, so
+       different units in the parameterfile would silently rescale everything read: stop. Initial conditions may
+       be reused on purpose with other units, so there this only warns. Files without the attributes are not checked. */
+    {
+        const char *unit_name[4] = {"UnitLength_In_CGS", "UnitMass_In_CGS", "UnitVelocity_In_CGS", "UnitMagneticField_In_Gauss"};
+        double unit_now[4] = {UNIT_LENGTH_IN_CGS, UNIT_MASS_IN_CGS, UNIT_VEL_IN_CGS, 0};
+        int n_units = 3, n_mismatch = 0;
+#ifdef MAGNETIC
+        unit_now[3] = All.UnitMagneticField_in_gauss; n_units = 4; /* the unit of the MagneticField dataset */
+#endif
+        for(int k = 0; k < n_units; k++)
+        {
+            if(H5Aexists(hdf5_headergrp, unit_name[k]) <= 0) {continue;}
+            double unit_file = 0; hdf5_attribute = H5Aopen_name(hdf5_headergrp, unit_name[k]); H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &unit_file); H5Aclose(hdf5_attribute);
+            if(fabs(unit_file - unit_now[k]) > 1.e-3 * fabs(unit_now[k]))
+                {printf("%s: %s: %s = %g in the file header, but %g from the parameterfile\n", (RestartFlag == 2) ? "ERROR" : "WARNING", fname, unit_name[k], unit_file, unit_now[k]); n_mismatch++;}
+        }
+        if(n_mismatch > 0)
+        {
+            printf("The file is in different code units than the parameterfile sets: its contents %s.\n", (RestartFlag == 2) ? "would be misread. Fix the parameterfile (or the header attributes, if they are what is wrong)" : "are read as if they were in the parameterfile's units");
+            fflush(stdout);
+            if(RestartFlag == 2) {endrun(125);}
+        }
+    }
+
     H5Gclose(hdf5_headergrp);
     H5Fclose(hdf5_file);
 }

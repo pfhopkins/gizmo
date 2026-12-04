@@ -45,6 +45,7 @@ test/*/output_*/
 test/*/GIZMO
 test/*/*_ics.hdf5
 test/*/*_exact.hdf5
+test/*/*_exact_*.hdf5
 # suites that generate one IC and one params file per problem keep them in subdirectories, which the
 # patterns above miss
 test/*/ics/
@@ -62,6 +63,8 @@ test/*/*.params-usedvalues
 test/*/test_*.out
 test/*/test_*.err
 test/*/__pycache__/
+# python_src/gizmo/__pycache__ and test/__pycache__ too: pytest rewrites them on every run
+__pycache__/
 test/*/*.png
 python_src/gizmo.egg-info/
 

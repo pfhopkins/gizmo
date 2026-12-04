@@ -13,13 +13,15 @@
        Tdprev the cell's previous Dust_Temperature (the solvers' initial guess), LamIRgas/LamNUV gas-phase
        cooling already deposited in those bins [erg s^-1 cm^3]
    Output, one line per case on stdout:
-     id T TdA nrootA rootAlo rootAhi TdB nrootB rootBlo rootBhi rootBcont
+     id T TdA nrootA rootAlo rootAhi TdB nrootB rootBlo rootBhi rootBcont rootBcontZ rootAcontZ TdAp
    where nroot/rootlo/roothi are the number of sign changes of the residual on a log grid in Tdust and the
    lowest/highest bisected root (-1 if none), and rootBcont is the continuation reference for B: from Tdprev,
    follow the sign of the net dust heating (the residual) to the first equilibrium, MAX_DUST_TEMP if none above
    (sublimated), the radiation-bath floor if none below. The equilibrium solve stands in for a dust temperature
-   evolving with finite heat capacity, so a cell keeps the branch it is on. GIZMO's own stdout chatter is
-   diverted to a temp file.
+   evolving with finite heat capacity, so a cell keeps the branch it is on. rootBcontZ and rootAcontZ are the same
+   continuation for B and for A (from A's own start, Tdprev), marched on a grid 20 times finer and stopping on both sides
+   of every opacity-zone boundary, where the opacity jumps and an equilibrium can sit just short of the jump. TdAp is A
+   with T one ulp higher. GIZMO's own stdout chatter is diverted to a temp file.
 
    Built without -ffast-math so the scan's isfinite() checks work. */
 #include <mpi.h>
@@ -77,6 +79,34 @@ template <class F> static double continuation_root(F f, double Td0, double Td_fl
         x_prev = x; f_prev = fx;
     }
     return bound; /* no equilibrium in the direction the dust is moving: sublimated above, the radiation bath below */
+}
+
+/* the fine continuation for rootBcontZ/rootAcontZ: grid step (TD_HI/TD_LO)^(1/12000), plus a point 1e-9 short of and one
+   1e-9 past each boundary of the opacity table's composition zones (rt_dust_opacity.cc) */
+extern MyFloat Tdust_zones[];
+static const int N_TDUST_ZONES = 5;
+template <class F> static double continuation_root_zones(F f, double Td0, double Td_floor)
+{
+    Td0 = DMIN(DMAX(Td0, TD_LO), TD_HI);
+    double f0 = f(Td0); if(!(f0 != 0)) {return Td0;}
+    const int up = (f0 > 0); const double step = pow(TD_HI/TD_LO, 1./(20*NGRID)), bound = up ? TD_HI : DMAX(Td_floor, TD_LO);
+    double x_prev = Td0, f_prev = f0;
+    while(up ? x_prev < bound : x_prev > bound)
+    {
+        double x = up ? DMIN(x_prev * step, bound) : DMAX(x_prev / step, bound);
+        for(int z = 0; z < N_TDUST_ZONES; z++) {for(int s = -1; s <= 1; s += 2) { /* nearest zone point strictly between */
+            double p = Tdust_zones[z] * (1. + s*1.e-9);
+            if(up ? (p > x_prev && p < x) : (p < x_prev && p > x)) {x = p;}}}
+        double fx = f(x);
+        if(std::isfinite(fx) && ((f_prev < 0 && fx > 0) || (f_prev > 0 && fx < 0)))
+        {
+            double a = x_prev, b = x, fa = f_prev;
+            for(int it = 0; it < 80; it++) {double m = sqrt(a*b), fm = f(m); if((fm < 0) == (fa < 0)) {a = m; fa = fm;} else {b = m;}}
+            return sqrt(a*b);
+        }
+        x_prev = x; f_prev = fx;
+    }
+    return bound;
 }
 
 int main(int argc, char **argv)
@@ -155,7 +185,9 @@ int main(int argc, char **argv)
         double absrate = total_absorption_rate * (cell[0].Density * All.cf_a3inv / cell[0].Mass) * C_LIGHT_CODE / C_LIGHT_CODE_REDUCED;
         double fdustmet_init = return_dust_to_metals_ratio_vs_solar(0, DMIN(DMAX(Tdprev, 1.), MAX_DUST_TEMP), pp, cell);
         Roots rA = scan_roots([&](double Td) {return dust_dEdt(0, T, Td, absrate, fdustmet_init, pp, cell);});
+        double rootAcontZ = continuation_root_zones([&](double Td) {return dust_dEdt(0, T, Td, absrate, fdustmet_init, pp, cell);}, DMIN(DMAX(Tdprev, 1.), MAX_DUST_TEMP), 2.73/All.cf_atime);
         double TdA = rt_eqm_dust_temp(0, T, absrate, pp, cell);
+        double TdAp = rt_eqm_dust_temp(0, nextafter(T, 2.*T), absrate, pp, cell);
 
         /* B: the residual is scanned with the pre-solve cell state, which is what the solver starts from */
         cell[0].Dust_Temperature = Tdprev;
@@ -163,10 +195,12 @@ int main(int argc, char **argv)
         Roots rB = scan_roots(fB);
         double rootBcont = continuation_root(fB, Tdprev, get_min_allowed_dustIRrad_temperature());
         cell[0].Dust_Temperature = Tdprev;
+        double rootBcontZ = continuation_root_zones(fB, Tdprev, get_min_allowed_dustIRrad_temperature());
+        cell[0].Dust_Temperature = Tdprev;
         rt_ir_lambdadust(0, T, pp, cell);
         double TdB = cell[0].Dust_Temperature;
 
-        fprintf(out, "%ld %.17g %.17g %d %.17g %.17g %.17g %d %.17g %.17g %.17g\n", id, T, TdA, rA.n, rA.lo, rA.hi, TdB, rB.n, rB.lo, rB.hi, rootBcont);
+        fprintf(out, "%ld %.17g %.17g %d %.17g %.17g %.17g %d %.17g %.17g %.17g %.17g %.17g %.17g\n", id, T, TdA, rA.n, rA.lo, rA.hi, TdB, rB.n, rB.lo, rB.hi, rootBcont, rootBcontZ, rootAcontZ, TdAp);
         fflush(out);
     }
     MPI_Finalize();

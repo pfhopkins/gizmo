@@ -7,6 +7,8 @@ extra_config_flags. Every run must form exactly one sink, launch a collimated ou
 the fixed +/-z axis, and produce the accreted-angular-momentum plot.
 """
 
+import os
+import shutil
 import sys
 from glob import glob
 from pathlib import Path
@@ -20,6 +22,7 @@ from meshoid import Meshoid
 
 from gizmo.test import (
     build_and_run_test,
+    run_test,
     flush_colorbar,
     assert_final_time,
     get_final_snapshot,
@@ -189,7 +192,7 @@ def plot_jet_density_slice(snap_file, extra_config_flags=()):
     plt.close(fig)
 
 
-def assert_collimated_outflow(final_snap, m_gas):
+def assert_collimated_outflow(final_snap, m_gas, axis_ratio_floor=50.0):
     """The jet run must spawn cells at the requested resolution and blow them out along z."""
     with h5py.File(final_snap, "r") as f:
         sink_pos = f["PartType5/Coordinates"][:][0]
@@ -241,9 +244,12 @@ def assert_collimated_outflow(final_snap, m_gas):
     # whether AMBIENT gas merges -- came out 213 vs 155, so the intrinsic scatter is tens of percent
     # and comparable to the spread between merging regimes. This catches a collapse of collimation,
     # it does not discriminate between regimes; use the energetics comparison for that.
-    assert axis_ratio > 50.0, (
+    # The radiation variants scatter far more from run to run (37-230 in nine runs of unchanged
+    # physics), so they pass a lower floor.
+    assert axis_ratio > axis_ratio_floor, (
         f"Kinetic energy is not collimated: principal-axis ratio L1/L2 = {axis_ratio:.1f}, "
-        "expected > 50 (healthy runs give 110-270; isotropic would give ~1)"
+        f"expected > {axis_ratio_floor:g} (healthy runs give 110-270 without radiation, 37-230 with; "
+        "isotropic would give ~1)"
     )
 
     # ...and the principal axis must BE the launch axis. Unlike <cos^2(theta)> above this does not
@@ -252,6 +258,36 @@ def assert_collimated_outflow(final_snap, m_gas):
     assert axis_dot_z > 0.99, (
         f"Principal axis of the outflow is not z: |axis.z| = {axis_dot_z:.4f}, expected > 0.99 "
         "(healthy runs give > 0.997)"
+    )
+
+
+G_CODE = 4.30091e-3            # pc (km/s)^2 / Msun
+RSUN_IN_PC = 2.2546e-8
+JET_LAUNCH_VEL_SCALING = 0.3   # Sink_outflow_jetlaunchvelscaling: not in shu_jets.params, so the code default
+
+
+def assert_jet_launch_speed(final_snap, m_gas):
+    """The fastest jet cells must move at the launch speed, Sink_outflow_jetlaunchvelscaling times the Kepler
+    speed at the protostellar radius (single_star_jet_velocity).
+
+    Cells only decelerate after launch and the sink grows slowly over the time the fastest ones have been
+    out, so the maximum speed relative to the sink tracks the launch speed of the final snapshot's own
+    Sink_Mass and ProtoStellarRadius_inSolar: measured 0.95-0.97 of it. 30% either way catches a wrong
+    prefactor or a wrong radius or mass in the formula; it says nothing about whether that radius is right.
+    """
+    with h5py.File(final_snap, "r") as f:
+        jet = get_jet_cells(f, m_gas)
+        dv = f["PartType0/Velocities"][:][jet] - f["PartType5/Velocities"][:][0]
+        m_sink = float(f["PartType5/Sink_Mass"][:][0])
+        r_star = float(f["PartType5/ProtoStellarRadius_inSolar"][:][0])
+    assert jet.sum() > 0, "No jet cells were spawned"
+    v_launch = JET_LAUNCH_VEL_SCALING * np.sqrt(G_CODE * m_sink / (r_star * RSUN_IN_PC))
+    v_max = np.linalg.norm(dv, axis=1).max()
+    print(f"jet cells: max speed {v_max:.2f} km/s, launch speed {v_launch:.2f} km/s "
+          f"(M_sink {m_sink:.4f} Msun, R {r_star:.3f} Rsun), ratio {v_max / v_launch:.3f}")
+    assert 0.7 < v_max / v_launch < 1.3, (
+        f"fastest jet cell moves at {v_max:.2f} km/s, {v_max / v_launch:.2f}x the launch speed "
+        f"{v_launch:.2f} km/s for M_sink = {m_sink:.4f} Msun, R = {r_star:.3f} Rsun"
     )
 
 
@@ -338,9 +374,9 @@ def test_shu_jets(num_mpi_ranks, num_omp_threads, eos_flags, merge_flags):
 
     assert_sink_mass(extra_config_flags)
 
-    if extra_config_flags == JETS:
-        assert_collimated_outflow(final_snap, ambient_cell_mass())
-        plot_jet_density_slice(final_snap, extra_config_flags)
+    assert_collimated_outflow(final_snap, ambient_cell_mass(), axis_ratio_floor=10.0 if eos_flags == RAD else 50.0)
+    assert_jet_launch_speed(final_snap, ambient_cell_mass())
+    plot_jet_density_slice(final_snap, extra_config_flags)
 
     plot_angmom_vs_mass(extra_config_flags)
 
@@ -464,3 +500,103 @@ def test_shu_no_jets_no_accretion_outflow(num_mpi_ranks, num_omp_threads):
         m0 = f0["PartType0/Masses"][:].sum() + (f0["PartType5/Masses"][:].sum() if "PartType5" in f0 else 0.0)
         m1 = f1["PartType0/Masses"][:].sum() + f1["PartType5/Masses"][:].sum()
     assert abs(m1 - m0) / m0 < 1e-6, f"gas + sink mass not conserved: {m0:.8f} -> {m1:.8f}"
+
+
+# Sinks are identified by P.ID alone, and a sink formed from a cell takes its ID, but some cells share theirs
+# (every SN ejecta cell gets one ID; split daughters keep their parent's). Two collapsing cores whose central
+# cells carry the ejecta ID must still give two sinks with different IDs.
+SPAWNED_CELL_ID = 1913298393  # All.SpawnedWindCellID; ejecta cells get this + 1
+TWO_CORES = JETS + ISOTHERMAL + ("SHU_JETS_TWO_CORES",)
+
+
+def make_two_core_ics(ic_file, subsample=1, offset=0.6, r_shared=0.005):
+    """Two copies of the rotating core, every `subsample`-th cell at `subsample` times the mass, at +/- offset
+    pc along x. Cells within r_shared pc of either centre get the ejecta ID; all others are numbered 1..N."""
+    with h5py.File(generate_ics(), "r") as f:
+        g = f["PartType0"]
+        sel = np.arange(0, g["Masses"].shape[0], subsample)
+        fields = {k: g[k][:][sel] for k in g.keys()}
+        box = float(f["Header"].attrs["BoxSize"])
+    fields["Masses"] = fields["Masses"] * subsample
+    x = fields["Coordinates"].astype(np.float64)
+    centre = np.average(x, weights=fields["Masses"], axis=0)
+    parts, shared = [], []
+    for sign in (-1, 1):
+        shift = np.array([sign * offset, 0.0, 0.0])
+        parts.append({k: (v + shift if k == "Coordinates" else v) for k, v in fields.items()})
+        shared.append(np.linalg.norm(x - centre, axis=1) < r_shared)
+    out = {k: np.concatenate([p[k] for p in parts]) for k in fields}
+    n = len(out["Masses"])
+    ids = np.arange(1, n + 1, dtype=np.uint32)
+    ids[np.concatenate(shared)] = SPAWNED_CELL_ID + 1
+    out["ParticleIDs"] = ids
+    with h5py.File(ic_file, "w") as F:
+        h = F.create_group("Header").attrs
+        h["NumPart_ThisFile"] = [n, 0, 0, 0, 0, 0]
+        h["NumPart_Total"] = [n, 0, 0, 0, 0, 0]
+        h["NumPart_Total_HighWord"] = [0, 0, 0, 0, 0, 0]
+        h["MassTable"] = [0, 0, 0, 0, 0, 0]
+        h["BoxSize"] = box
+        h["Time"] = 0.0
+        h["Redshift"] = 0.0
+        h["NumFilesPerSnapshot"] = 1
+        g = F.create_group("PartType0")
+        for k, v in out.items():
+            g.create_dataset(k, data=v)
+    return int(np.concatenate(shared).sum())
+
+
+@pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(),))
+@pytest.mark.parametrize("num_omp_threads", (default_omp_threads(),))
+def test_shu_jets_two_cores_sink_ids(num_mpi_ranks, num_omp_threads):
+    n_shared = make_two_core_ics(TEST_DIR / "shu_jets_two_cores_ics.hdf5")
+    build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags=TWO_CORES,
+                       param_overrides={"InitCondFile": "shu_jets_two_cores_ics", "TimeMax": 1.5e-3,
+                                        "TimeBetSnapshot": 5e-4, "TimeBetStatistics": 5e-4})
+    with h5py.File(get_final_snapshot(TEST_NAME, TWO_CORES), "r") as f:
+        ids = np.array(f["PartType5/ParticleIDs"]) if "PartType5" in f else np.array([])
+        pos = np.array(f["PartType5/Coordinates"]) if "PartType5" in f else np.zeros((0, 3))
+    print(f"\n  {n_shared} cells carry the ejecta ID; sinks: IDs {ids.tolist()}, x {pos[:, 0].round(3).tolist()}")
+    assert len(ids) >= 2, f"expected a sink in each core, got {len(ids)}"
+    assert len(np.unique(ids)) == len(ids), f"sinks share IDs: {ids.tolist()}"
+
+
+def test_shu_jets_two_cores_fresh_ids_not_reused():
+    """A sink given a fresh ID and then removed must not have that ID handed out again after a snapshot restart, or two
+    different sinks share one ID in the event ledger and across snapshots. On one rank fresh IDs are handed out in order:
+    run until each core has formed a sink, drop both sinks from the last snapshot, restart from it, and let the cores
+    form new sinks: none may take an ID the first run handed out."""
+    make_two_core_ics(TEST_DIR / "shu_jets_two_cores_ics.hdf5")
+    build_and_run_test(TEST_NAME, 1, 0, extra_config_flags=TWO_CORES,
+                       param_overrides={"InitCondFile": "shu_jets_two_cores_ics", "TimeMax": 5.5e-4, "MaxSizeTimestep": 1e-4, "MaxMemSize": 12000,
+                                        "TimeBetSnapshot": 5.5e-4, "TimeBetStatistics": 5.5e-4})
+    out = Path(variant_output_dir(TEST_NAME, TWO_CORES))
+    first = [int(i) for i in np.load(out / "sink_events" / "formation.npy")["sink_id"]]
+    assert len(first) >= 2, f"expected a sink in each core before the restart, got {first}"
+    with h5py.File(get_final_snapshot(TEST_NAME, TWO_CORES), "r") as f:
+        hdr = dict(f["Header"].attrs)
+        gas = {k: f["PartType0"][k][:] for k in f["PartType0"].keys()}
+    with h5py.File(TEST_DIR / "shu_jets_two_cores_nosinks.hdf5", "w") as f:
+        h = f.create_group("Header").attrs
+        for k, v in hdr.items():
+            h[k] = v
+        n = np.array(hdr["NumPart_ThisFile"]); n[5] = 0
+        h["NumPart_ThisFile"], h["NumPart_Total"] = n, n
+        g = f.create_group("PartType0")
+        for k, v in gas.items():
+            g.create_dataset(k, data=v)
+    restart_out = TEST_DIR / "output_two_cores_restart"  # OutputDir holds at most 99 characters
+    shutil.rmtree(restart_out, ignore_errors=True)
+    restart_out.mkdir()
+    cwd = os.getcwd()
+    try:
+        os.chdir(TEST_DIR)
+        run_test(TEST_NAME, 1, 0, restart_flag=2,
+                 param_overrides={"InitCondFile": "shu_jets_two_cores_nosinks", "OutputDir": restart_out.name, "TimeMax": 8e-4,
+                                  "MaxSizeTimestep": 1e-4, "MaxMemSize": 12000, "TimeBetSnapshot": 1e-4, "TimeBetStatistics": 1e-4})
+    finally:
+        os.chdir(cwd)
+    later = [int(i) for i in np.load(restart_out / "sink_events" / "formation.npy")["sink_id"]]
+    print(f"\n  formation ledger IDs: before the restart {first}, after {later}")
+    assert later, "no sink formed after the restart"
+    assert not set(later) & set(first), f"a sink ID was handed out twice: {first} before the restart, {later} after"

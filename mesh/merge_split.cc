@@ -419,7 +419,8 @@ void merge_and_split_particles(void)
                             {
                                 if((P[j].ID != All.SpawnedWindCellID) || (P[j].Mass >= MASS_THRESHOLD_FOR_WINDPROMO(j))) {do_allow_merger *= 1;} else {do_allow_merger = 0;}
                             } else if(do_allow_merger) {
-                                Vec3<MyDouble> dvel_tmp = P[i].Vel - P[j].Vel; double v2_tmp = dvel_tmp.norm_sq(); double vr_tmp = dot(dvel_tmp, P[i].Pos - P[j].Pos);
+                                Vec3<MyDouble> dvel_tmp = P[i].Vel - P[j].Vel; double v2_tmp = dvel_tmp.norm_sq();
+                                Vec3<double> dpos_tmp = P[i].Pos - P[j].Pos; nearest_xyz(dpos_tmp,-1); double vr_tmp = dot(dvel_tmp, dpos_tmp); /* nearest image, as the neighbour was found */
                                 if(vr_tmp > 0) {do_allow_merger = 0;}
                                 if(v2_tmp > 0) {v2_tmp=sqrt(v2_tmp*All.cf_a2inv);} else {v2_tmp=0;}
                                 if(v2_tmp >  DMIN(CellP[i].effective_soundspeed(),CellP[j].effective_soundspeed())) {do_allow_merger = 0;}
@@ -867,6 +868,9 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         /* ideally, particle-splits should be accompanied by a re-partition of the density via the density() call for the particles affected, after the tree-reconstruction, with quantities like B used to re-calculate after */
 #endif
 #ifdef RADTRANSFER
+#if defined(RT_CONSERVATIVE_EXCHANGE) && defined(RT_INFRARED)
+        CellP[j].dRad_E_gamma_T_weighted_IR_Exch = CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open = 0; /* booked exchange stays with the parent */
+#endif
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
             int k_dir; k_dir=0;
@@ -874,13 +878,22 @@ int split_particle_i(int i, int n_particles_split, double r_near)
 #if defined(RT_EVOLVE_ENERGY)
             CellP[j].Rad_E_gamma_Pred[k] = mass_of_new_particle * CellP[i].Rad_E_gamma_Pred[k]; CellP[i].Rad_E_gamma_Pred[k] -= CellP[j].Rad_E_gamma_Pred[k];
             CellP[j].Dt_Rad_E_gamma[k] = mass_of_new_particle * CellP[i].Dt_Rad_E_gamma[k]; CellP[i].Dt_Rad_E_gamma[k] -= CellP[j].Dt_Rad_E_gamma[k];
+#ifdef RT_CONSERVATIVE_EXCHANGE
+            CellP[j].Dt_Rad_E_gamma_Exch[k] = mass_of_new_particle * CellP[i].Dt_Rad_E_gamma_Exch[k]; CellP[i].Dt_Rad_E_gamma_Exch[k] -= CellP[j].Dt_Rad_E_gamma_Exch[k];
+            CellP[j].dRad_E_gamma_Exch[k] = CellP[j].dRad_E_gamma_Exch_Open[k] = 0; /* booked exchange stays with the parent */
+#ifdef RT_OPEN_BOX_BOUNDARY
+            CellP[j].dRad_E_gamma_Edge[0][k] = CellP[j].dRad_E_gamma_Edge[1][k] = CellP[j].dRad_E_gamma_Edge_Open[0][k] = CellP[j].dRad_E_gamma_Edge_Open[1][k] = 0;
+#endif
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
             for(k_dir=0;k_dir<3;k_dir++)
             {
                 CellP[j].Rad_Flux[k][k_dir] = mass_of_new_particle * CellP[i].Rad_Flux[k][k_dir]; CellP[i].Rad_Flux[k][k_dir] -= CellP[j].Rad_Flux[k][k_dir];
                 CellP[j].Rad_Flux_Pred[k][k_dir] = mass_of_new_particle * CellP[i].Rad_Flux_Pred[k][k_dir]; CellP[i].Rad_Flux_Pred[k][k_dir] -= CellP[j].Rad_Flux_Pred[k][k_dir];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
                 CellP[j].Dt_Rad_Flux[k][k_dir] = mass_of_new_particle * CellP[i].Dt_Rad_Flux[k][k_dir]; CellP[i].Dt_Rad_Flux[k][k_dir] -= CellP[j].Dt_Rad_Flux[k][k_dir];
+#endif
             }
 #endif
 #ifdef RT_EVOLVE_INTENSITIES
@@ -1359,6 +1372,10 @@ int merge_particles_ij(int i, int j)
 
     // below, we need to take care of additional physics //
 #if defined(RADTRANSFER)
+#if defined(RT_CONSERVATIVE_EXCHANGE) && defined(RT_INFRARED)
+    CellP[j].Dt_Rad_E_gamma_T_weighted_IR_Exch += CellP[i].Dt_Rad_E_gamma_T_weighted_IR_Exch;
+    CellP[j].dRad_E_gamma_T_weighted_IR_Exch += CellP[i].dRad_E_gamma_T_weighted_IR_Exch; CellP[j].dRad_E_gamma_T_weighted_IR_Exch_Open += CellP[i].dRad_E_gamma_T_weighted_IR_Exch_Open;
+#endif
     int k_dir;
     for(k=0;k<N_RT_FREQ_BINS;k++)
     {
@@ -1367,13 +1384,22 @@ int merge_particles_ij(int i, int j)
 #if defined(RT_EVOLVE_ENERGY)
         CellP[j].Rad_E_gamma_Pred[k] = CellP[j].Rad_E_gamma_Pred[k] + CellP[i].Rad_E_gamma_Pred[k];
         CellP[j].Dt_Rad_E_gamma[k] = CellP[j].Dt_Rad_E_gamma[k] + CellP[i].Dt_Rad_E_gamma[k];
+#ifdef RT_CONSERVATIVE_EXCHANGE
+        CellP[j].Dt_Rad_E_gamma_Exch[k] += CellP[i].Dt_Rad_E_gamma_Exch[k];
+        CellP[j].dRad_E_gamma_Exch[k] += CellP[i].dRad_E_gamma_Exch[k]; CellP[j].dRad_E_gamma_Exch_Open[k] += CellP[i].dRad_E_gamma_Exch_Open[k];
+#ifdef RT_OPEN_BOX_BOUNDARY
+        {int m; for(m=0;m<2;m++) {CellP[j].dRad_E_gamma_Edge[m][k] += CellP[i].dRad_E_gamma_Edge[m][k]; CellP[j].dRad_E_gamma_Edge_Open[m][k] += CellP[i].dRad_E_gamma_Edge_Open[m][k];}}
+#endif
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
         for(k_dir=0;k_dir<3;k_dir++)
         {
             CellP[j].Rad_Flux[k][k_dir] = CellP[j].Rad_Flux[k][k_dir] + CellP[i].Rad_Flux[k][k_dir];
             CellP[j].Rad_Flux_Pred[k][k_dir] = CellP[j].Rad_Flux_Pred[k][k_dir] + CellP[i].Rad_Flux_Pred[k][k_dir];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             CellP[j].Dt_Rad_Flux[k][k_dir] = CellP[j].Dt_Rad_Flux[k][k_dir] + CellP[i].Dt_Rad_Flux[k][k_dir];
+#endif
         }
 #endif
 #ifdef RT_EVOLVE_INTENSITIES

@@ -52,6 +52,51 @@ static constexpr uint64_t SINK_SEED_MASS_RNG_SALT = gizmo_loop_rng_salt("sink_se
 
 #ifdef GALSF // top-level switch for compiling the routines below //
 
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+/* Sinks are identified by P.ID alone (accretion, mergers, the event ledger), but a sink keeps the ID of the cell
+   it formed from, and some cells share theirs: SN ejecta cells all get one ID, and split daughters keep their
+   parent's. A sink formed from such a cell gets a fresh ID instead: above every ID present when the run started and
+   every fresh ID handed out before (All.FreshSinkIDNext, kept in restart files and snapshot headers, so the ID of a
+   sink removed before a restart is not handed out again), interleaved over ranks so no two ranks hand out the same one. */
+static MyIDType fresh_sink_id_base = 0, fresh_sink_id_count = 0;
+
+void init_fresh_sink_ids(void)
+{
+    unsigned long long id_max_local = 0, id_max = 0;
+    for(int i = 0; i < NumPart; i++)
+    {
+#ifdef SINK_WIND_SPAWN
+        if(P[i].ID == All.SpawnedWindCellID || P[i].ID == All.SpawnedWindCellID + 1) {continue;} /* shared by design */
+#endif
+        if((unsigned long long) P[i].ID > id_max_local) {id_max_local = (unsigned long long) P[i].ID;}
+    }
+    if((unsigned long long) All.FreshSinkIDNext > id_max_local + 1) {id_max_local = (unsigned long long) All.FreshSinkIDNext - 1;} /* only the task that read the header may hold it */
+    MPI_Allreduce(&id_max_local, &id_max, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    fresh_sink_id_base = (MyIDType) id_max + 1; fresh_sink_id_count = 0; All.FreshSinkIDNext = fresh_sink_id_base;
+}
+
+static int sink_needs_fresh_id(int i)
+{
+    if(P[i].ID_child_number != 0) {return 1;} /* split daughter: shares its parent's ID */
+#ifdef SINK_WIND_SPAWN
+    if(P[i].ID == All.SpawnedWindCellID + 1) {return 1;} /* spawned cell at the nominal mass, e.g. SN ejecta */
+#endif
+    return 0;
+}
+
+static MyIDType new_fresh_sink_id(void)
+{
+    MyIDType id;
+    do {id = fresh_sink_id_base + (MyIDType) ThisTask + (MyIDType) NTask * fresh_sink_id_count++;}
+#ifdef SINK_WIND_SPAWN
+    while(id == All.SpawnedWindCellID || id == All.SpawnedWindCellID + 1);
+#else
+    while(0);
+#endif
+    return id;
+}
+#endif
+
 
 #ifdef GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL
 /* star-formation channel of gas cell i, by its mass against the band thresholds [Msun] */
@@ -266,7 +311,7 @@ double get_starformation_rate(int i, int mode)
     if(CellP[i].Ionized > 0) {flag=0;} /* ionized cells in HII regions cannot form stars */
 #endif
 #if defined(GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED) && (GALSF_SFR_VIRIAL_SCALING <= 0)
-    if(flag==0) {CellP[i].AlphaVirial_SF_TimeSmoothed=0;} /* for time-smoothed virial param, reset to nil if fall below threshold */
+    if(flag==0 && mode==0) {CellP[i].AlphaVirial_SF_TimeSmoothed=0;} /* for time-smoothed virial param, reset to nil if fall below threshold (not when only evaluating the rate for output) */
 #endif
     tsfr = sqrt(All.PhysDensThresh / (CellP[i].Density * All.cf_a3inv)) * All.MaxSfrTimescale; /* set default SFR timescale to scale appropriately with the gas dynamical time */
     rateOfSF = P[i].Mass / tsfr; /* 'normal' sfr from density law above */
@@ -336,8 +381,9 @@ double get_starformation_rate(int i, int mode)
 #if defined(GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED) /* compute and prepare to use our time-rolling average virial criterion */
     double dtime = get_particle_timestep_in_physical(i); /* the physical time-step */
     double alpha_0=1./(1.+alpha_vir), dtau=DMIN(1.,DMAX(0.,exp(-(DMIN(DMAX(8.*dtime/tsfr,0.),20.))))); /* dimensionless units for below */
-    CellP[i].AlphaVirial_SF_TimeSmoothed = DMIN(DMAX(CellP[i].AlphaVirial_SF_TimeSmoothed * dtau + alpha_0 * (1.-dtau) , 1.e-10), 1.); /* update rolling time-averaged virial parameter */
-    alpha_vir = 1./CellP[i].AlphaVirial_SF_TimeSmoothed - 1.; /* use the rolling average below */
+    double alpha_smoothed = DMIN(DMAX(CellP[i].AlphaVirial_SF_TimeSmoothed * dtau + alpha_0 * (1.-dtau) , 1.e-10), 1.); /* rolling time-averaged virial parameter */
+    if(mode == 0) {CellP[i].AlphaVirial_SF_TimeSmoothed = alpha_smoothed;} /* the stored average advances once per timestep, not when only evaluating the rate for output */
+    alpha_vir = 1./alpha_smoothed - 1.; /* use the rolling average below */
 #endif
     if(exceeds_force_softening_threshold) {alpha_vir /= 10.;} /* account for gravitational softening effects here, making this threshold less steep */
 #if (GALSF_SFR_VIRIAL_SCALING == -1)
@@ -435,7 +481,7 @@ double get_starformation_rate(int i, int mode)
     if(exceeds_force_softening_threshold==0 && rateOfSF>0) {
         if(P[i].tidal_tensorps[0][0]+P[i].tidal_tensorps[1][1]+P[i].tidal_tensorps[2][2] >= 0) {rateOfSF=0;} else { /* first check the trace: if this is positive, overall divergence, one eigenvalue must be positive, so don't need to check individual eigenvalues */
             /* ok, the trace is negative, and SFR non-zero so its possible this could get through, and gravity sufficiently reliable to check individual eigenvalues */
-            double h_i=ForceSoftening_KernelRadius(i), fac_self=-P[i].Mass*kernel_gravity(0.,1.,1.,1)/(h_i*h_i*h_i); /* add the self-contribution (tree loop currently excludes the self-self force, since not needed normally for gravity */
+            double h_i=ForceSoftening_KernelRadius(i), fac_self=-All.G*P[i].Mass*kernel_gravity(0.,1.,1.,1)/(h_i*h_i*h_i); /* add the self-contribution (tree loop currently excludes the self-self force, since not needed normally for gravity). tidal_tensorps already carries G */
             double tt[9]; for(j=0;j<3;j++) {for(k=0;k<3;k++) {tt[3*j+k] = P[i].tidal_tensorps[j][k]; if(j==k) {tt[3*j+k] += fac_self;}}} /* copy the tidal tensor to a convenient vector, adding the self-contribution since that is -definitely- potentially important for this self-gravity criterion. note the self-contribution is strictly diagonal for a spherically-symmetric softening */
             gsl_matrix_view m = gsl_matrix_view_array(tt, 3, 3); gsl_vector *eval = gsl_vector_alloc(3); /* set up our workspace */
             gsl_eigen_symm_workspace *w = gsl_eigen_symm_alloc(3); gsl_eigen_symm(&m.matrix, eval,  w); /* allocate and solve for the eigenvalues */
@@ -451,7 +497,7 @@ double get_starformation_rate(int i, int mode)
 
 #if (SINGLE_STAR_SINK_FORMATION & 8) /* restrict to cell which neither 'sees' or 'is seen by' a sink too close */
     if(P[i].Sink_Ngb_Flag) {rateOfSF=0;} /* cell cannot be 'seen' by -any- sink as a potential interacting neighbor */
-    if(P[i].Min_Distance_to_Sink < P[i].KernelRadius) {rateOfSF=0;} /* cell does not overlap with a sink */
+    if(P[i].Min_Distance_to_Sink < DMAX(P[i].KernelRadius, SinkParticle_GravityKernelRadius)) {rateOfSF=0;} /* cell does not overlap with a sink, nor lie within its softening: the Sink_Ngb_Flag test, but from the gravity walk over every sink, so it holds while that sink is inactive */
 #ifdef SINK_OPACITY_LIMIT_THERMODYNAMICS // the run follows gas to the opacity limit; same condition as the capture test in sink.cc
     if(P[i].Min_Distance_to_Sink * All.cf_atime * UNIT_LENGTH_IN_AU < 0.1) {rateOfSF=0;} /* distance to nearest sink is much greater than the size of a Larson core (at least a few AU), else the core should be accreted by the pre-existing protostar star */
 #endif
@@ -940,6 +986,7 @@ void star_formation_parent_routine(void)
                         {
                             P[i_star].Mass = CellP[i_star].Mass; /* sync mass before type conversion */
                             P[i_star].Type = 5;
+                            if(sink_needs_fresh_id(i_star)) {P[i_star].ID = new_fresh_sink_id();}
                             num_sink_formed++;
                             P[i_star].Sink_Mass = DMAX(All.SeedSinkMass, DMIN(0.5*P[i_star].Mass , 0.01/UNIT_MASS_IN_SOLAR)); // if desired to make this appreciable fraction of particle mass, please do so in params file
                             P[i_star].Sink_Formation_Mass = P[i_star].Mass; // save the mass we had at the time of sink formation, because we will use this later to understand how the sink has grown
@@ -986,6 +1033,9 @@ void star_formation_parent_routine(void)
                             P[i_star].StarLuminosity_Solar = 0; // start with zero luminosity
                             if (P[i_star].Mass*UNIT_MASS_IN_SOLAR < 0.012) {P[i_star].ProtoStellarRadius_inSolar =  5.24 * pow(P[i_star].Mass*UNIT_MASS_IN_SOLAR, 1./3);} // constant density
                             else {P[i_star].ProtoStellarRadius_inSolar = 10. * (P[i_star].Mass*UNIT_MASS_IN_SOLAR);} // M propto R above this mass
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+                            P[i_star].MaxFeedbackVel = single_star_feedback_velocity_fortimestep(i_star); // the progenitor cell still holds the start-up placeholder, which would make the new sink's first timestep needlessly short
+#endif
 #endif
 #ifdef OUTPUT_SINK_FORMATION_PROPS //save the at-formation properties of sink particles
                             double NH = evaluate_NH_from_GradRho(P[i].GradRho,P[i].KernelRadius,CellP[i].Density,P[i].NumNgb,1,i);
@@ -1144,6 +1194,14 @@ void star_formation_parent_routine(void)
         printf("Sink formation: %d gas particles converted into sinks\n",tot_sink_formed);
     } // if(tot_sink_formed > 0)
     All.TotSinks += tot_sink_formed;   /* on every rank, so every rank's copy of the total agrees */
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+    if(tot_sink_formed > 0) /* rank-uniform: keep the floor for fresh IDs above every one handed out so far */
+    {
+        unsigned long long next_local = (unsigned long long) (fresh_sink_id_base + (MyIDType) ThisTask + (MyIDType) NTask * fresh_sink_id_count), next;
+        MPI_Allreduce(&next_local, &next, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        if((MyIDType) next > All.FreshSinkIDNext) {All.FreshSinkIDNext = (MyIDType) next;}
+    }
+#endif
     if(tot_sink_formed > 0) {TreeMomentsStaleFlag = 1;} /* type change moves this cell between the type-conditioned node moments (gasmass -> sink_mass etc.); rank-uniform via the reduce above */
 #endif
     

@@ -64,6 +64,9 @@
          * conservation holds.  We close the system after the loop. */
         double cmag_slotbuf[NUM_METAL_SPECIES]; {int kb; for(kb=0;kb<NUM_METAL_SPECIES;kb++) {cmag_slotbuf[kb]=0;}}
 #endif
+#ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
+        double booked_j[NUM_METAL_SPECIES+NUM_ADDITIONAL_PASSIVESCALAR_SPECIES_FOR_YIELDS_AND_DIFFUSION] = {0}; int any_booked_j = 0;
+#endif
         for(k_species=0;k_species<td_nk;k_species++)
         {
             cmag = 0.0; double grad_dot_x_ij = 0.0; double Z_j = 0;
@@ -121,8 +124,7 @@
                 if(k_species < NUM_METAL_SPECIES) {cmag_slotbuf[k_species] = cmag; continue;} /* applied after the closure below */
 #endif
                 out.Dyield[k_species] += cmag;
-                #pragma omp atomic
-                CellP[j].Dyield_pending[k_species] -= cmag;
+                booked_j[k_species] = cmag; any_booked_j = 1; /* j's share is applied after the loop, in a fixed order */
 #else
                 /* the limiters above bound the exchange over the pair step dt_hydrostep: each side applies the share for its own step */
                 out.Dyield[k_species] += FluxCorrectionFactor_to_i * cmag * (dt_hydrostep_i / dt_hydrostep);
@@ -262,12 +264,14 @@
             cmag_slotbuf[1] -= resid;
             for(kk = 0; kk < NUM_METAL_SPECIES; kk++) {
                 if(cmag_slotbuf[kk] != 0) {
-                    out.Dyield[kk]              += cmag_slotbuf[kk];
-                    #pragma omp atomic
-                    CellP[j].Dyield_pending[kk] -= cmag_slotbuf[kk];
+                    out.Dyield[kk] += cmag_slotbuf[kk];
+                    booked_j[kk] = cmag_slotbuf[kk]; any_booked_j = 1; /* j's share through the fixed-order booking below */
                 }
             }
         }
+#endif
+#ifdef TURB_DIFF_METALS_EXACT_CONSERVATION
+        if(any_booked_j) {metal_diffusion_book(j, local.Pos, booked_j);}
 #endif
     }
 #endif

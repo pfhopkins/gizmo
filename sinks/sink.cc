@@ -158,6 +158,10 @@ int sink_check_boundedness(int j, double vrel, double vesc, double dr_code, doub
 
 
 
+#ifndef SINK_ANGLEWEIGHT_RMIN_FAC
+#define SINK_ANGLEWEIGHT_RMIN_FAC 1.0 /* floor on the source-cell distance below, in units of the cell size; 0 restores the unfloored weight */
+#endif
+
 /* weight function for local (short-range) coupling terms from the sink particle, including the single-scattering radiation pressure and the bal winds */
 double sink_fb_angleweight_localcoupling(int j, double cos_theta, double r, double H_kernel)
 {
@@ -165,6 +169,10 @@ double sink_fb_angleweight_localcoupling(int j, double cos_theta, double r, doub
     if(r <= 0 || H_kernel <= 0) return 0;
     double H_j = P[j].KernelRadius;
     if((r >= H_j && r >= H_kernel) || (H_j <= 0) || (P[j].Mass <= 0) || (CellP[j].Density <= 0)) return 0;
+    /* No cell is treated as closer to the source than the floor. Unfloored, the weight tends to half the sky as r->0 and one
+       cell takes most of the coupled luminosity. The floored distance is kept inside the larger kernel, so that no value of
+       the factor can make every weight vanish. */
+    r = DMAX(r, DMIN((SINK_ANGLEWEIGHT_RMIN_FAC) * P[j].Get_Particle_Size(), 0.5*DMAX(H_j, H_kernel)));
     /* now calculate all the kernel quantities we need */
     double hinv=1./H_kernel,hinv_j=1./H_j,hinv3_j=hinv_j*hinv_j*hinv_j,wk_j=0,u=r/H_kernel; /* note these lines and many below assume 3D sims! */
     double dwk_j=0,u_j=r*hinv_j,hinv4_j=hinv_j*hinv3_j,V_j=P[j].Mass/CellP[j].Density;
@@ -710,9 +718,6 @@ int sink_isactive(int i)
 void sink_final_operations(void)
 {
     int i, k, n, bin; double dt, mass_disk, mdot_disk, MgasBulge, MstarBulge, r0; k=0;
-#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-    int count_sink_elim=0, tot_sink_elim;
-#endif
 
 #ifdef SINK_REPOSITION_ON_POTMIN
     for (int n : ActiveParticleList)
@@ -954,16 +959,12 @@ void sink_final_operations(void)
 
 /* check promotion and clipping flags */
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-        singlestar_subgrid_protostellar_evolution_update_track(n, dm, dt);
-        if((P[n].Type!=5) || (P[n].Mass<=0) || !isfinite(P[n].Mass)) {count_sink_elim++;} // our subroutine has promoted or removed this sink: one fewer BH-type particle exists now //
+        singlestar_subgrid_protostellar_evolution_update_track(n, dm, dt); // a sink left with no mass is removed, and All.TotSinks updated, by the next rearrange_particle_sequence()
+#elif defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        P[n].MaxFeedbackVel = single_star_feedback_velocity_fortimestep(n); /* the track update above sets this when it is compiled; otherwise the start-up placeholder would stay */
 #endif
         
     } // for(i=0; i<N_active_loc_Sink; i++)
-
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-    MPI_Allreduce(&count_sink_elim, &tot_sink_elim, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    All.TotSinks -= tot_sink_elim;
-#endif
 
 }
 

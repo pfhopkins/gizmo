@@ -95,3 +95,26 @@ MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust) {
                         wt2 * log_kappadust_table[Tdust_idx][Trad_idx + 1];
     return pow(10., log_kappa);
 }
+
+/* The opacity above jumps where the dust composition changes (Tdust_zones), so an equilibrium dust temperature can sit
+   just short of a boundary with the residual changing sign again just past it. A search stepping from Tdust toward
+   Ttarget calls this for its next point: the point just short of the first boundary in between, or just past it when
+   Tdust is already there; Ttarget if there is no boundary in between. */
+double dust_opacity_zone_clip(double Tdust, double Ttarget)
+{
+    const double eps = 1.e-6; /* relative offset from a boundary */
+    if(Ttarget > Tdust) {
+        for(int k = 0; k < N_TDUST; k++) {
+            double below = Tdust_zones[k]*(1.-eps), above = Tdust_zones[k]*(1.+eps);
+            if(below > Tdust*(1.+1.e-12) && below < Ttarget) {return below;}
+            if(above > Tdust*(1.+1.e-12) && above < Ttarget) {return above;}
+        }
+    } else {
+        for(int k = N_TDUST-1; k >= 0; k--) {
+            double below = Tdust_zones[k]*(1.-eps), above = Tdust_zones[k]*(1.+eps);
+            if(above < Tdust*(1.-1.e-12) && above > Ttarget) {return above;}
+            if(below < Tdust*(1.-1.e-12) && below > Ttarget) {return below;}
+        }
+    }
+    return Ttarget;
+}
