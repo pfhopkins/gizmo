@@ -342,7 +342,10 @@ KOKKOS_INLINE_FUNCTION double CR_return_mean_rigidity_in_bin_in_GV(int target, i
 {
     double slope = CR_return_spectral_slope_target(target, k_bin, cell);
     double gamma_one = 1. + slope;
-    double R0 = All.CR_global_rigidity_at_bin_center[k_bin], xm = All.CR_global_min_rigidity_in_bin[k_bin] / R0, xp = All.CR_global_max_rigidity_in_bin[k_bin] / R0, xm_gamma_one = pow(xm, gamma_one), xp_gamma_one = pow(xp, gamma_one);
+    double R0 = All.CR_global_rigidity_at_bin_center[k_bin], inv_R0 = 1.0 / R0;
+    double xm = All.CR_global_min_rigidity_in_bin[k_bin] * inv_R0, xp = All.CR_global_max_rigidity_in_bin[k_bin] * inv_R0;
+    double xp_gamma_one = pow(xp, gamma_one);
+    double xm_gamma_one = (fabs(xm * xp - 1.0) < 1e-12 && xp_gamma_one > 0 && isfinite(xp_gamma_one)) ? (1.0 / xp_gamma_one) : pow(xm, gamma_one);
     double gamma_fac = (gamma_one/(gamma_one+1.)) * (xp_gamma_one*xp - xm_gamma_one*xm) / (xp_gamma_one - xm_gamma_one); // dimensionless term from weighted integral over the bin
     return R0 * gamma_fac; // returns value appropriately weighted over the bin
 }
