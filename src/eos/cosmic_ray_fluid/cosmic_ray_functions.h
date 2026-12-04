@@ -80,11 +80,16 @@ KOKKOS_INLINE_FUNCTION double return_CRbin_CRmass_in_mp(int target, int k_CRegy)
     if(Z_abs > 1.5) {return 2.*Z_abs;} else {return 1;}
 }
 
-KOKKOS_INLINE_FUNCTION double return_CRbin_beta_factor(int target, int k_CRegy, struct gas_cell_data *cell) {
+/* v/c of the CRs in bin k_CRegy of cell target, given their rigidity R_GV in GV */
+KOKKOS_INLINE_FUNCTION double return_CRbin_beta_factor_at_rigidity(int target, int k_CRegy, double R_GV) {
     double m_cr_mp = return_CRbin_CRmass_in_mp(target, k_CRegy);
-    double q = return_CRbin_CR_rigidity_in_GV(target, k_CRegy, cell) * 1.06579 * fabs(return_CRbin_CR_charge_in_e(target, k_CRegy)) / m_cr_mp;
+    double q = R_GV * 1.06579 * fabs(return_CRbin_CR_charge_in_e(target, k_CRegy)) / m_cr_mp;
     double gamma = sqrt(1.+q*q), beta = q/gamma;
     return beta;
+}
+
+KOKKOS_INLINE_FUNCTION double return_CRbin_beta_factor(int target, int k_CRegy, struct gas_cell_data *cell) {
+    return return_CRbin_beta_factor_at_rigidity(target, k_CRegy, return_CRbin_CR_rigidity_in_GV(target, k_CRegy, cell));
 }
 
 KOKKOS_INLINE_FUNCTION double return_CRbin_gamma_factor(int target, int k_CRegy, struct gas_cell_data *cell) {
