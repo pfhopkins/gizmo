@@ -52,6 +52,7 @@ void begrun(void)
 {
   struct global_data_all_processes all;
   memset(&All, 0, sizeof(struct global_data_all_processes));
+  gizmo_node_comm_init();
 #ifdef _OPENMP
   int tid;
 #endif
@@ -2801,6 +2802,22 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "KetjuFlybyStepEta");
       addr[nt] = &All.KetjuFlybyStepEta;
       id[nt++] = REAL;
+
+      strcpy(tag[nt], "KetjuEnableSDAR");
+      addr[nt] = &All.KetjuEnableSDAR;
+      id[nt++] = INT;
+
+      strcpy(tag[nt], "KetjuSDARKref");
+      addr[nt] = &All.KetjuSDARKref;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "KetjuSDARC");
+      addr[nt] = &All.KetjuSDARC;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "KetjuTeamRowsMaxN");
+      addr[nt] = &All.KetjuTeamRowsMaxN;
+      id[nt++] = INT;
 #endif
 
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
@@ -3369,6 +3386,10 @@ void read_parameter_file(char *fname)
                 if(strcmp("KetjuKeplerPairs",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (off)\n",tag[i]); continue;}
 #endif
                 if(strcmp("KetjuFlybyStepEta",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (off)\n",tag[i]); continue;}
+                if(strcmp("KetjuEnableSDAR",tag[i])==0) {*((int *)addr[i])=1; printf("Tag %s not set: defaulting to 1 (adaptive multi-binary SDAR)\n",tag[i]); continue;}
+                if(strcmp("KetjuSDARKref",tag[i])==0) {*((double *)addr[i])=1e-3; printf("Tag %s not set: defaulting to 1e-3\n",tag[i]); continue;}
+                if(strcmp("KetjuSDARC",tag[i])==0) {*((double *)addr[i])=0.2; printf("Tag %s not set: defaulting to 0.2\n",tag[i]); continue;}
+                if(strcmp("KetjuTeamRowsMaxN",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (engine default: 32 host, 96 device)\n",tag[i]); continue;}
 #endif
 #ifdef GALSF_RESOLVEDISM_SAMPLE_IMF
                 if(strcmp("ResolvedISM_RNGRealisation",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s not set: defaulting to 0 (default random streams)\n",tag[i]); continue;}

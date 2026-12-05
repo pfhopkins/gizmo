@@ -119,7 +119,7 @@ ifeq ($(SYSTYPE),"Orion-OpenMPI")
 CC       =  mpicc
 CXX      =  mpicxx -std=c++14
 FC       =  mpifort
-OPTIMIZE = -g -O3 -march=native -Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas
+OPTIMIZE = -g -O3 -march=native -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas
 ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
 OPTIMIZE += -fopenmp
 endif
@@ -436,7 +436,10 @@ ifeq ($(SYSTYPE),"ViperGccOpenMPI")
 CC       =  mpicc
 CXX      =  mpicxx -std=c++14
 FC       =  mpifort
-OPTIMIZE = -g -O2 -march=native -Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas
+OPTIMIZE = -g -O3 -march=znver4 -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas
+ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
+OPTIMIZE += -fopenmp
+endif
 GSL_INCL = -I$(GSL_HOME)/include
 GSL_LIBS = -L$(GSL_HOME)/lib
 FFTW_INCL= -I$(FFTW_HOME)/include

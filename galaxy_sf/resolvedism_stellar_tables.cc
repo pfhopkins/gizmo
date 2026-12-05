@@ -14,6 +14,7 @@
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
 
 struct StellarTables StellarTbl;
+static MPI_Win stbl_win = MPI_WIN_NULL;
 static void stbl_build_death_fractions(void);
 
 /* ========================================================================
@@ -247,46 +248,57 @@ void resolvedism_load_stellar_tables(void)
     if(ThisTask == 0) printf("RESOLVEDISM TABLES: loading stellar tables from %s\n", All.StellarTablesFile);
 
     size_t n3d = (size_t)STBL_NZ * STBL_NM * STBL_NAGE;
+    size_t n4d = n3d * STBL_NELEM;
 
-    /* Allocate 3D arrays (float to save memory: ~33 MB each, ~230 MB total for 7 arrays) */
-    StellarTbl.M_current       = (float *)mymalloc("stbl_Mcur",    n3d * sizeof(float));
-    StellarTbl.v_wind          = (float *)mymalloc("stbl_vwind",   n3d * sizeof(float));
-    StellarTbl.log_Q_ion       = (float *)mymalloc("stbl_logQion", n3d * sizeof(float));
-    StellarTbl.log_L_FUV       = (float *)mymalloc("stbl_logLFUV", n3d * sizeof(float));
-    StellarTbl.log_L_LW        = (float *)mymalloc("stbl_logLLW",  n3d * sizeof(float));
-    StellarTbl.log_L_FUV_total = (float *)mymalloc("stbl_logLFUVt",n3d * sizeof(float));
-    StellarTbl.log_L_bol       = (float *)mymalloc("stbl_logLbol", n3d * sizeof(float));
-    StellarTbl.logR_cm         = (float *)mymalloc("stbl_logRcm",  n3d * sizeof(float));
-
-    /* Non-ionizing band luminosities — always needed for G0_VARIABLE / tree-based fluxes */
-    StellarTbl.log_L_NUV       = (float *)mymalloc("stbl_logLNUV",    n3d * sizeof(float));
-    StellarTbl.log_L_NUV_lo    = (float *)mymalloc("stbl_logLNUVlo",  n3d * sizeof(float));
-    StellarTbl.log_L_FUV_M1    = (float *)mymalloc("stbl_logLFUVM1",  n3d * sizeof(float));
-    StellarTbl.log_L_OPT_NIR   = (float *)mymalloc("stbl_logLOPT",    n3d * sizeof(float));
-
-    /* Ionizing sub-band luminosities for M1 RT */
+    float **f3[] = {
+        &StellarTbl.M_current, &StellarTbl.v_wind, &StellarTbl.log_Q_ion, &StellarTbl.log_L_FUV,
+        &StellarTbl.log_L_LW, &StellarTbl.log_L_FUV_total, &StellarTbl.log_L_bol, &StellarTbl.logR_cm,
+        &StellarTbl.log_L_NUV, &StellarTbl.log_L_NUV_lo, &StellarTbl.log_L_FUV_M1, &StellarTbl.log_L_OPT_NIR
 #if defined(RADTRANSFER) || defined(TREE_RAY_PI) /* TREE_RAY_PI: per-step <hnu>_ion reads log_L_ion_tot */
-    StellarTbl.log_L_ion_tot   = (float *)mymalloc("stbl_logLiont", n3d * sizeof(float));
-    StellarTbl.log_L_ion_H0    = (float *)mymalloc("stbl_logLiH0",  n3d * sizeof(float));
-    StellarTbl.log_L_ion_He0   = (float *)mymalloc("stbl_logLiHe0", n3d * sizeof(float));
-    StellarTbl.log_L_ion_He1   = (float *)mymalloc("stbl_logLiHe1", n3d * sizeof(float));
-    StellarTbl.log_L_ion_He2   = (float *)mymalloc("stbl_logLiHe2", n3d * sizeof(float));
-#else
+        , &StellarTbl.log_L_ion_tot, &StellarTbl.log_L_ion_H0, &StellarTbl.log_L_ion_He0
+        , &StellarTbl.log_L_ion_He1, &StellarTbl.log_L_ion_He2
+#endif
+    };
+    const int N3 = (int)(sizeof(f3) / sizeof(f3[0]));
+#if !defined(RADTRANSFER) && !defined(TREE_RAY_PI)
     StellarTbl.log_L_ion_tot = StellarTbl.log_L_ion_H0 = StellarTbl.log_L_ion_He0 = NULL;
     StellarTbl.log_L_ion_He1 = StellarTbl.log_L_ion_He2 = NULL;
 #endif
-
-    /* Cumulative wind ejecta is always loaded (used by SN injection when WINDS is off
-     * to add the wind mass that would otherwise have been injected during the star's life).
-     * Surface abundances only if WINDS enabled (used for wind-on diagnostics). */
-    size_t n4d = n3d * STBL_NELEM;
-    StellarTbl.surface_abundances = NULL;
-    StellarTbl.elem_ej_wind_cumulative = (float *)mymalloc("stbl_wcum",  n4d * sizeof(float));
 #ifdef GALSF_RESOLVEDISM_WINDS
-    StellarTbl.surface_abundances = (float *)mymalloc("stbl_surfab", n4d * sizeof(float));
+    const size_t N4 = 2;
+#else
+    const size_t N4 = 1;
+    StellarTbl.surface_abundances = NULL;
+#endif
+    const size_t nfloat = (size_t)N3 * n3d + N4 * n4d;
+
+    /* Allocate one node-shared float segment per node on GizmoNodeComm (owned by node rank 0) */
+    gizmo_node_comm_init();
+    MPI_Info win_info = MPI_INFO_NULL;
+    MPI_Info_create(&win_info);
+    MPI_Info_set(win_info, "alloc_shared_noncontig", "false");
+#if defined(MPI_VERSION) && MPI_VERSION >= 4
+    MPI_Info_set(win_info, "mpi_assert_memory_alloc_kinds", "system");
+#endif
+    float *seg = NULL;
+    MPI_Aint segsize = (GizmoNodeRankOfTask == 0) ? (MPI_Aint)(nfloat * sizeof(float)) : 0;
+    MPI_Win_allocate_shared(segsize, (int)sizeof(float), win_info, GizmoNodeComm, &seg, &stbl_win);
+    MPI_Info_free(&win_info);
+    {
+        MPI_Aint qsz = 0; int disp_unit = 0;
+        MPI_Win_shared_query(stbl_win, 0, &qsz, &disp_unit, &seg);
+    }
+    if(GizmoNodeRankOfTask == 0) memset(seg, 0, nfloat * sizeof(float));
+    MPI_Barrier(GizmoNodeComm);
+
+    for(int k = 0; k < N3; k++) { *f3[k] = seg + (size_t)k * n3d; }
+    StellarTbl.elem_ej_wind_cumulative = seg + (size_t)N3 * n3d;
+#ifdef GALSF_RESOLVEDISM_WINDS
+    StellarTbl.surface_abundances = seg + (size_t)N3 * n3d + n4d;
 #endif
 
-    /* Rank 0 reads HDF5, then broadcasts */
+    /* Rank 0 reads HDF5 directly into its shared segment, then broadcasts */
+    int n_fixed = 0;
     if(ThisTask == 0)
     {
         hid_t file = H5Fopen(All.StellarTablesFile, H5F_ACC_RDONLY, H5P_DEFAULT);
@@ -390,9 +402,28 @@ void resolvedism_load_stellar_tables(void)
 #endif
 
         H5Fclose(file);
+
+        /* Post-load fixup on rank 0 before sharing: force M_current at ZAMS (first age bin) to equal M_init.
+         * Some tracks at the low-mass end don't exactly match the grid M_init. */
+        for(int iz = 0; iz < STBL_NZ; iz++) {
+            for(int im = 0; im < STBL_NM; im++) {
+                float mc0 = StellarTbl.M_current[IDX3(iz, im, 0)];
+                float mi  = (float)StellarTbl.M[im];
+                if(fabs(mc0 - mi) > 0.001 * mi) {
+                    StellarTbl.M_current[IDX3(iz, im, 0)] = mi;
+                    /* Also fix the next few age bins if they have the same issue (pre-MS) */
+                    for(int ia = 1; ia < DMIN(10, STBL_NAGE); ia++) {
+                        float mc_ia = StellarTbl.M_current[IDX3(iz, im, ia)];
+                        if(mc_ia > mi * 1.001) StellarTbl.M_current[IDX3(iz, im, ia)] = mi;
+                        else break;
+                    }
+                    n_fixed++;
+                }
+            }
+        }
     }
 
-    /* Broadcast everything from rank 0 */
+    /* Broadcast 1D and 2D metadata from rank 0 to all ranks */
     MPI_Bcast(StellarTbl.log_Z,   STBL_NZ,   MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.Z,       STBL_NZ,   MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.log_M,   STBL_NM,   MPI_DOUBLE, 0, MPI_COMM_WORLD);
@@ -416,50 +447,26 @@ void resolvedism_load_stellar_tables(void)
     MPI_Bcast(StellarTbl.t_postAGB_start, n2d, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.t_WR_start,      n2d, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
-    MPI_Bcast(StellarTbl.M_current,       n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.v_wind,          n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.log_Q_ion,       n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.log_L_FUV,       n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.log_L_LW,        n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.log_L_FUV_total, n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.log_L_bol,       n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.logR_cm,         n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-
-    MPI_Bcast(StellarTbl.log_L_NUV,       n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.log_L_NUV_lo,    n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.log_L_FUV_M1,    n3d, MPI_FLOAT, 0, MPI_COMM_WORLD); /* 2026-07-04: was MISSING from bcast -> non-root ranks read 0 -> M1 FUV field (G0) dead on any star not on rank 0 */
-    MPI_Bcast(StellarTbl.log_L_OPT_NIR,   n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-
-#if defined(RADTRANSFER) || defined(TREE_RAY_PI)
-    MPI_Bcast(StellarTbl.log_L_ion_tot,   n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.log_L_ion_H0,    n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-#if (RT_CHEM_PHOTOION >= 2)
-    MPI_Bcast(StellarTbl.log_L_ion_He0,   n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.log_L_ion_He1,   n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.log_L_ion_He2,   n3d, MPI_FLOAT, 0, MPI_COMM_WORLD);
-#endif
-#endif
-
-    /* 4D wind tables are large — broadcast in chunks to avoid MPI limits */
-    {
-        size_t chunk = 100000000; /* 100M floats per chunk (~400 MB) */
-        for(size_t offset = 0; offset < n4d; offset += chunk) {
-            size_t this_chunk = (offset + chunk > n4d) ? (n4d - offset) : chunk;
-            MPI_Bcast(StellarTbl.elem_ej_wind_cumulative + offset, (int)this_chunk, MPI_FLOAT, 0, MPI_COMM_WORLD);
-        }
-#ifdef GALSF_RESOLVEDISM_WINDS
-        for(size_t offset = 0; offset < n4d; offset += chunk) {
-            size_t this_chunk = (offset + chunk > n4d) ? (n4d - offset) : chunk;
-            MPI_Bcast(StellarTbl.surface_abundances + offset, (int)this_chunk, MPI_FLOAT, 0, MPI_COMM_WORLD);
-        }
-#endif
-    }
-
     MPI_Bcast(StellarTbl.elem_ej_SN_mass,   STBL_NZ * STBL_NM * STBL_NELEM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.elem_ej_AGB_mass,  STBL_NZ * STBL_NM * STBL_NELEM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.X_init,            STBL_NZ * STBL_NELEM,           MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.type_ia_yields,    STBL_NZ * STBL_NELEM,           MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.elem_ej_wind_total, STBL_NZ * STBL_NM * STBL_NELEM, MPI_DOUBLE, 0, MPI_COMM_WORLD);
+
+    /* Broadcast the shared float segment from world rank 0 across node leaders only, in chunks < INT_MAX */
+    {
+        MPI_Comm leaders = MPI_COMM_NULL;
+        MPI_Comm_split(MPI_COMM_WORLD, (GizmoNodeRankOfTask == 0) ? 0 : MPI_UNDEFINED, ThisTask, &leaders);
+        if(leaders != MPI_COMM_NULL) {
+            const size_t chunk = 4000000; /* 4M floats per chunk (~16 MB < INT_MAX) */
+            for(size_t off = 0; off < nfloat; off += chunk) {
+                size_t this_chunk = (off + chunk > nfloat) ? (nfloat - off) : chunk;
+                MPI_Bcast(seg + off, (int)this_chunk, MPI_FLOAT, 0, leaders);
+            }
+            MPI_Comm_free(&leaders);
+        }
+    }
+    MPI_Win_fence(0, stbl_win); MPI_Barrier(GizmoNodeComm); MPI_Win_fence(0, stbl_win);
 
     /* Compute grid spacing for O(1) index lookup */
     StellarTbl.log_Z_min = StellarTbl.log_Z[0];
@@ -480,38 +487,16 @@ void resolvedism_load_stellar_tables(void)
     stellar_ia_fdead_init();
 #endif
 
-    /* Post-load fixup: force M_current at ZAMS (first age bin) to equal M_init.
-     * Some tracks at the low-mass end don't exactly match the grid M_init. */
-    {
-        int n_fixed = 0;
-        for(int iz = 0; iz < STBL_NZ; iz++) {
-            for(int im = 0; im < STBL_NM; im++) {
-                float mc0 = StellarTbl.M_current[IDX3(iz, im, 0)];
-                float mi  = (float)StellarTbl.M[im];
-                if(fabs(mc0 - mi) > 0.001 * mi) {
-                    StellarTbl.M_current[IDX3(iz, im, 0)] = mi;
-                    /* Also fix the next few age bins if they have the same issue (pre-MS) */
-                    for(int ia = 1; ia < DMIN(10, STBL_NAGE); ia++) {
-                        float mc_ia = StellarTbl.M_current[IDX3(iz, im, ia)];
-                        if(mc_ia > mi * 1.001) StellarTbl.M_current[IDX3(iz, im, ia)] = mi;
-                        else break;
-                    }
-                    n_fixed++;
-                }
-            }
-        }
-        if(n_fixed > 0 && ThisTask == 0)
-            printf("RESOLVEDISM TABLES: fixed M_current(ZAMS) for %d (Z,M) entries to match M_init\n", n_fixed);
-    }
+    if(n_fixed > 0 && ThisTask == 0)
+        printf("RESOLVEDISM TABLES: fixed M_current(ZAMS) for %d (Z,M) entries to match M_init\n", n_fixed);
 
     if(ThisTask == 0) {
         printf("RESOLVEDISM TABLES: stellar tables loaded. Grid: %d Z x %d M x %d ages\n", STBL_NZ, STBL_NM, STBL_NAGE);
         printf("  logZ: [%.3f, %.3f], dlogZ=%.4f\n", StellarTbl.log_Z_min, StellarTbl.log_Z_max, StellarTbl.dlog_Z);
         printf("  logM: [%.3f, %.3f], dlogM=%.4f\n", StellarTbl.log_M_min, StellarTbl.log_M_max, StellarTbl.dlog_M);
         printf("  log_age: [%.3f, %.3f], N=%d (adaptive grid)\n", StellarTbl.log_age_min, StellarTbl.log_age_max, STBL_NAGE);
-        printf("  Memory: %.1f MB (3D arrays) + %.1f MB (surface abundances)\n",
-               12.0 * n3d * sizeof(float) / 1e6,
-               StellarTbl.surface_abundances ? (double)(n3d * STBL_NELEM * sizeof(float)) / 1e6 : 0.0);
+        printf("  Memory: %.1f MB per node shared (%d 3D arrays + %zu 4D wind/surface arrays)\n",
+               (double)nfloat * sizeof(float) / 1e6, N3, N4);
 
         /* ======== Comprehensive table validation (Monte Carlo + grid) ======== */
         printf("  Running table validation...\n");
@@ -941,25 +926,19 @@ void resolvedism_load_stellar_tables(void)
 
 void resolvedism_free_stellar_tables(void)
 {
-#ifdef GALSF_RESOLVEDISM_WINDS
-    if(StellarTbl.surface_abundances) { myfree(StellarTbl.surface_abundances); StellarTbl.surface_abundances = NULL; }
-#endif
-    if(StellarTbl.elem_ej_wind_cumulative) { myfree(StellarTbl.elem_ej_wind_cumulative); StellarTbl.elem_ej_wind_cumulative = NULL; }
-#if defined(RADTRANSFER) || defined(TREE_RAY_PI)
-    if(StellarTbl.log_L_ion_He2)   { myfree(StellarTbl.log_L_ion_He2);   StellarTbl.log_L_ion_He2 = NULL; }
-    if(StellarTbl.log_L_ion_He1)   { myfree(StellarTbl.log_L_ion_He1);   StellarTbl.log_L_ion_He1 = NULL; }
-    if(StellarTbl.log_L_ion_He0)   { myfree(StellarTbl.log_L_ion_He0);   StellarTbl.log_L_ion_He0 = NULL; }
-    if(StellarTbl.log_L_ion_H0)    { myfree(StellarTbl.log_L_ion_H0);    StellarTbl.log_L_ion_H0 = NULL; }
-    if(StellarTbl.log_L_ion_tot)   { myfree(StellarTbl.log_L_ion_tot);   StellarTbl.log_L_ion_tot = NULL; }
-#endif
-    if(StellarTbl.logR_cm)         { myfree(StellarTbl.logR_cm);         StellarTbl.logR_cm = NULL; }
-    if(StellarTbl.log_L_bol)       { myfree(StellarTbl.log_L_bol);       StellarTbl.log_L_bol = NULL; }
-    if(StellarTbl.log_L_FUV_total) { myfree(StellarTbl.log_L_FUV_total); StellarTbl.log_L_FUV_total = NULL; }
-    if(StellarTbl.log_L_LW)        { myfree(StellarTbl.log_L_LW);        StellarTbl.log_L_LW = NULL; }
-    if(StellarTbl.log_L_FUV)       { myfree(StellarTbl.log_L_FUV);       StellarTbl.log_L_FUV = NULL; }
-    if(StellarTbl.log_Q_ion)       { myfree(StellarTbl.log_Q_ion);       StellarTbl.log_Q_ion = NULL; }
-    if(StellarTbl.v_wind)          { myfree(StellarTbl.v_wind);          StellarTbl.v_wind = NULL; }
-    if(StellarTbl.M_current)       { myfree(StellarTbl.M_current);       StellarTbl.M_current = NULL; }
+    if(stbl_win != MPI_WIN_NULL) {
+        int mpi_fin = 0;
+        MPI_Finalized(&mpi_fin);
+        if(!mpi_fin) MPI_Win_free(&stbl_win);
+        stbl_win = MPI_WIN_NULL;
+    }
+    StellarTbl.surface_abundances = NULL;
+    StellarTbl.elem_ej_wind_cumulative = NULL;
+    StellarTbl.log_L_ion_He2 = StellarTbl.log_L_ion_He1 = StellarTbl.log_L_ion_He0 = NULL;
+    StellarTbl.log_L_ion_H0 = StellarTbl.log_L_ion_tot = NULL;
+    StellarTbl.log_L_OPT_NIR = StellarTbl.log_L_FUV_M1 = StellarTbl.log_L_NUV_lo = StellarTbl.log_L_NUV = NULL;
+    StellarTbl.logR_cm = StellarTbl.log_L_bol = StellarTbl.log_L_FUV_total = StellarTbl.log_L_LW = NULL;
+    StellarTbl.log_L_FUV = StellarTbl.log_Q_ion = StellarTbl.v_wind = StellarTbl.M_current = NULL;
     StellarTbl.loaded = 0;
 }
 

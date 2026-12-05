@@ -22,8 +22,35 @@
 #ifndef KETJU_MSTAR_MPI_MIN_N
 #define KETJU_MSTAR_MPI_MIN_N 128 /* KETJU_MSTAR_MPI: regions from this size are integrated by all their compute tasks together */
 #endif
+#ifndef KETJU_TEAM_ROWS_MAX_N_HOST
+#define KETJU_TEAM_ROWS_MAX_N_HOST 32 /* host CPU engine: staged beats team_rows from N >= 24..32 */
+#endif
+#ifndef KETJU_TEAM_ROWS_MAX_N_DEVICE
+#define KETJU_TEAM_ROWS_MAX_N_DEVICE 96 /* GPU device engine: team_rows crossover */
+#endif
 
 namespace {
+
+int kj_sdar_enabled()
+{
+    const char *env = std::getenv("KETJU_SDAR");
+    if(env && *env != '\0') return std::atoi(env) != 0 ? 1 : 0;
+    return All.KetjuEnableSDAR != 0 ? 1 : 0;
+}
+
+#ifdef KETJU_MSTAR_MPI
+/* whether MSTAR shares a region on this engine: the device engine too when the install says so
+   (MSTAR_MPI_DEVICE_SHARING); an older install shares host engines only (on the device every task would integrate the
+   whole region) */
+bool kj_mstar_shares_on(bool host_engine)
+{
+#ifdef MSTAR_MPI_DEVICE_SHARING
+    (void)host_engine; return true;
+#else
+    return host_engine;
+#endif
+}
+#endif
 
 struct KjMstarSide {           /* kept in ketju_system::internal_state */
     MPI_Comm comm;
@@ -51,9 +78,14 @@ void kj_kokkos_initialize()
 {
     if(mstar::is_initialized()) return;
     int wrank = 0; MPI_Comm_rank(MPI_COMM_WORLD, &wrank);
-    static char a0[] = "gizmo", a1[] = "--kokkos-map-device-id-by=mpi_rank", a2[] = "--kokkos-disable-warnings";
-    char *argv[4]; int argc = 0; argv[argc++] = a0;
-    if(strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) != 0) argv[argc++] = a1;
+    static char a0[] = "gizmo", a1[] = "--kokkos-map-device-id-by=mpi_rank", a2[] = "--kokkos-disable-warnings", a3[] = "--kokkos-num-threads=1";
+    char *argv[5]; int argc = 0; argv[argc++] = a0;
+    const bool on_device = (strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) != 0);
+    if(on_device) argv[argc++] = a1;
+#ifndef OPENMP
+    {const char *omp_env = std::getenv("OMP_NUM_THREADS");
+     if(!omp_env || *omp_env == '\0') argv[argc++] = a3;}
+#endif
     if(wrank != 0) argv[argc++] = a2;
     argv[argc] = nullptr;
     mstar::initialize(argc, argv);
@@ -88,12 +120,15 @@ void kj_bcast_state(struct ketju_system *R, int n0, MPI_Comm comm)
 
 #ifdef KETJU_MSTAR_MPI
 /* the input of a call from rank 0 of comm to the others: every task integrates the same system */
-void kj_bcast_input(struct ketju_system *R, int n0, MPI_Comm comm, std::vector<double> &crad)
+void kj_bcast_input(struct ketju_system *R, int n0, MPI_Comm comm, std::vector<double> &crad, int &sdar_on, double sdar_cfg[2], int &team_max_n)
 {
     int rank, has_crad = R->collision_radius ? 1 : 0;
     MPI_Comm_rank(comm, &rank);
+    int hdr[3] = {has_crad, sdar_on, team_max_n};
+    MPI_Bcast(hdr, 3, MPI_INT, 0, comm);
+    has_crad = hdr[0]; sdar_on = hdr[1]; team_max_n = hdr[2];
+    MPI_Bcast(sdar_cfg, 2, MPI_DOUBLE, 0, comm);
     struct ketju_system_physical_state *ps = R->physical_state;
-    MPI_Bcast(&has_crad, 1, MPI_INT, 0, comm);
     MPI_Bcast(&ps->time, 1, MPI_DOUBLE, 0, comm);
     MPI_Bcast(ps->mass, n0, MPI_DOUBLE, 0, comm);
     MPI_Bcast(ps->pos, 3 * n0, MPI_DOUBLE, 0, comm);
@@ -123,7 +158,9 @@ void kj_mstar_startup(void)
                           KETJU_MSTAR_COMMIT, mstar::execution_space_name(), mstar::host_execution_space_name(), KETJU_KOKKOS_DEVICE_MIN_N);
 #ifdef KETJU_MSTAR_MPI
     if(!mstar::mpi_enabled()) kj_abort("the MSTAR install at KETJU_PATH has no MPI sharing: rerun scripts/get_stella_deps.sh --update, or build with KETJU_MSTAR_SINGLE_TASK", 7813);
-    if(wrank == 0) printf("KETJU: regions of %d or more bodies are integrated by all their compute tasks (MSTAR MPI sharing)\n", KETJU_MSTAR_MPI_MIN_N);
+    const bool on_host = (strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) == 0);
+    if(wrank == 0 && kj_mstar_shares_on(on_host)) printf("KETJU: regions of %d or more bodies are integrated by all their compute tasks (MSTAR MPI sharing)\n", KETJU_MSTAR_MPI_MIN_N);
+    if(wrank == 0 && !kj_mstar_shares_on(on_host)) printf("KETJU: the MSTAR install shares host engines only (rerun scripts/get_stella_deps.sh --update): each region stays on one task\n");
 #endif
     if(wrank == 0) fflush(stdout);
 }
@@ -168,12 +205,15 @@ void kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
     if(side->comm != MPI_COMM_NULL) {MPI_Comm_rank(side->comm, &rank); MPI_Comm_size(side->comm, &size);}
     const int n0 = R->num_particles, npn0 = R->num_pn_particles;
     bool shared = false; /* all tasks of comm integrate together (MSTAR MPI sharing); else rank 0 alone */
+    int sdar_on = kj_sdar_enabled();
+    double sdar_cfg[2] = {All.KetjuSDARKref > 0 ? All.KetjuSDARKref : 1e-3, All.KetjuSDARC > 0 ? All.KetjuSDARC : 0.2};
+    int team_max_n = All.KetjuTeamRowsMaxN;
     std::vector<double> crad_in;
     if(rank == 0 && R->collision_radius) crad_in.assign(R->collision_radius, R->collision_radius + n0);
 #ifdef KETJU_MSTAR_MPI
-    /* host builds only: MSTAR shares on host memory; on a device every task would integrate the whole region */
-    if(size > 1 && n0 >= KETJU_MSTAR_MPI_MIN_N && strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) == 0)
-        {shared = true; kj_bcast_input(R, n0, side->comm, crad_in);}
+    if(size > 1 && n0 >= KETJU_MSTAR_MPI_MIN_N && mstar::mpi_enabled()
+       && kj_mstar_shares_on(n0 < KETJU_KOKKOS_DEVICE_MIN_N || strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) == 0))
+        {shared = true; kj_bcast_input(R, n0, side->comm, crad_in, sdar_on, sdar_cfg, team_max_n);}
 #endif
 #ifdef TEST_KETJU_MSTAR_TIMING
     const double tw0 = MPI_Wtime();
@@ -205,6 +245,12 @@ void kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
         q.enable_external_tide = o->enable_external_tide;
         for(int k = 0; k < 6; k++) q.external_tidal_tensor[k] = o->external_tidal_tensor[k];
         q.host_engine = (n0 < KETJU_KOKKOS_DEVICE_MIN_N);
+        q.tree_sweep = true; /* vertex coordinates by a parents-first sweep: 0-ulp bitwise identical to path sums, O(N) on one thread */
+        q.team_rows_max_n = (team_max_n > 0) ? team_max_n : KETJU_TEAM_ROWS_MAX_N_HOST;
+        q.team_rows_max_n_device = (team_max_n > 0) ? team_max_n : KETJU_TEAM_ROWS_MAX_N_DEVICE;
+        q.enable_sdar = (sdar_on != 0);
+        q.sdar_kref = sdar_cfg[0];
+        q.sdar_c = sdar_cfg[1];
         struct ketju_system_physical_state *ps = R->physical_state;
         t_start = ps->time;
         S.time = t_start;
@@ -216,7 +262,6 @@ void kj_mstar_run_integrator(struct ketju_system *R, double time_interval)
         if(!crad_in.empty()) S.collision_radius = crad_in;
 #ifdef KETJU_MSTAR_MPI
         if(shared) {S.set_mpi_fcomm((int)MPI_Comm_c2f(side->comm)); q.mpi_min_n = KETJU_MSTAR_MPI_MIN_N;} else {S.clear_mpi_comm();}
-        q.tree_sweep = shared; /* vertex coordinates by a parents-first sweep: bitwise the path sums, O(N) on one thread */
 #ifdef TEST_KETJU_MSTAR_ERROR_NORM
         q.gbs_error_norm = TEST_KETJU_MSTAR_ERROR_NORM; /* test: GBS error of a variable against the norm of its 3-vector (1) */
 #endif
