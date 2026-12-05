@@ -911,7 +911,7 @@ gravity_walk_attempt:
        fewest targets -- exactly the ones that take a different schedule from rank 0.  Without this
        an arm cannot tell whether the cooperative path ran at all, and a null result would be
        unreadable rather than negative. */
-    constexpr int mode_slots     = 4;   /* flat, packet, cooperative, flat walk that could not run as teams */
+    constexpr int mode_slots     = 5;   /* flat, packet, cooperative, flat walk that could not run as teams, flat->coop stragglers */
     constexpr int report_slots   = GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + mode_slots;
     /* the integer report: packet counts, then the export and node-list counts (summed) and the tree's node count (maximum) */
     constexpr int slot_exported = report_slots, slot_nodesinlist = report_slots + 1, slot_numnodes = report_slots + 2;
@@ -930,6 +930,7 @@ gravity_walk_attempt:
         else if(ps_local.mode == GRAV_PACKET_MODE_PACKET)      {packet_fail[mode_base + 1] = 1;}
         else if(ps_local.mode == GRAV_PACKET_MODE_COOPERATIVE) {packet_fail[mode_base + 2] = 1;}
         if(ps_local.mode == GRAV_PACKET_MODE_FLAT && ps_local.team == 0 && ps_local.team_max >= 0) {packet_fail[mode_base + 3] = 1;}
+        packet_fail[mode_base + 4] = (long long) ps_local.stragglers;
     }
     packet_fail[slot_exported] = 0;   /* no export round-trip remains to count */
     packet_fail[slot_nodesinlist] = N_nodesinlist;
@@ -964,11 +965,12 @@ gravity_walk_attempt:
             const char *ps_mode = (ps.mode == GRAV_PACKET_MODE_COOPERATIVE) ? "cooperative"
                                 : (ps.mode == GRAV_PACKET_MODE_PACKET)      ? "packet"
                                 : (ps.mode == GRAV_PACKET_MODE_FLAT)        ? "flat" : "none";
-            fprintf(FdTimings, "packet-modes: ranks flat=%lld packet=%lld cooperative=%lld flat-not-teams=%lld\n",
+            fprintf(FdTimings, "packet-modes: ranks flat=%lld packet=%lld cooperative=%lld flat-not-teams=%lld stragglers=%lld\n",
                     packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 0],
                     packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 1],
                     packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 2],
-                    packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 3]);
+                    packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 3],
+                    packet_fail_sum[GRAV_PACKET_FAIL_REASON_SLOTS + recorder_slots + 4]);
             fprintf(FdTimings, "packet: mode=%s Q=%d T=%d Tmax=%d Qdev=%d walkers=%d F=%d C=%d k=%d row=%d/%d scratch=%lld\n",
                     ps_mode, TREE_QUERY_PACKET_SIZE, ps.team, ps.team_max, ps.q_dev, ps.n_walkers, ps.frontier, ps.chunk,
                     ps.steps_per_round, ps.row_requested, ps.row_effective, ps.scratch_bytes);

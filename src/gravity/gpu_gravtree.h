@@ -71,6 +71,7 @@ struct gpu_grav_packet_shape_t {
     int row_effective;
     long long scratch_bytes;
     int team_max;          /* flat walk: the largest team this backend allows with its slots, -1 when the team form was not tried */
+    int stragglers;        /* flat walk: targets exceeding the per-target step cap handed off to cooperative teams */
 };
 void gpu_gravtree_packet_shape(struct gpu_grav_packet_shape_t *out);
 
