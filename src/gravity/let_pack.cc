@@ -586,6 +586,7 @@ struct LETPackContext {
     struct LETCoverNode *cover;          /* AABB-tree nodes, root at index 0 */
     int                  cover_cap;
     int                  cover_n;        /* nodes used by the current build */
+    int                  cover_max_depth;/* maximum root-to-leaf depth of the current cover tree */
     int                  last_open_leaf; /* hint: most recent cover leaf that opened a node (-1 if none) */
     struct LETCoverLeaf *cover_leaves;   /* this destination's cover leaves (clusters + orphans),
                                           * each an arbitrary AABB plus its opening scalars by value;
@@ -663,6 +664,7 @@ static int let_pack_contexts_prepare(int want)
     for(int t = 0; t < g_pack_ctx_n; t++)
     {
         g_pack_ctx[t].cover_n = 0;
+        g_pack_ctx[t].cover_max_depth = 0;
         g_pack_ctx[t].last_open_leaf = -1;
         g_pack_ctx[t].malformed_singleton = 0; g_pack_ctx[t].malformed_singleton_first = -1;
         g_pack_ctx[t].realloc_fail_msgs = 0;   g_pack_ctx[t].pack_oom = 0;
@@ -692,8 +694,9 @@ static void cover_union_box(struct LETPackContext *pk, int lo, int hi, double bm
  * the context's cover leaves in place by leaf-center along that axis), so aggregate boxes are tight and the walk prunes
  * early. Falls back to the index median for a degenerate partition (coincident centers). The node array is pre-sized
  * to 2*nleaf so no realloc moves an entry during the recursion. */
-static int cover_build(struct LETPackContext *pk, int lo, int hi)
+static int cover_build(struct LETPackContext *pk, int lo, int hi, int depth)
 {
+    if(depth > pk->cover_max_depth) {pk->cover_max_depth = depth;}
     int idx = pk->cover_n++;
     double *bmin = pk->cover[idx].bmin, *bmax = pk->cover[idx].bmax;
     cover_union_box(pk, lo, hi, bmin, bmax);
@@ -723,8 +726,8 @@ static int cover_build(struct LETPackContext *pk, int lo, int hi)
     int mid = i;
     if(mid <= lo || mid >= hi) mid = (lo + hi) / 2;   /* degenerate split -> index median */
 
-    int l = cover_build(pk, lo, mid);
-    int r = cover_build(pk, mid, hi);
+    int l = cover_build(pk, lo, mid, depth + 1);
+    int r = cover_build(pk, mid, hi, depth + 1);
     pk->cover[idx].c0 = l; pk->cover[idx].c1 = r;
     /* internal node: combine children conservatively (easiest-to-open per field) */
     pk->cover[idx].max_soft = (pk->cover[l].max_soft > pk->cover[r].max_soft) ? pk->cover[l].max_soft : pk->cover[r].max_soft;
@@ -740,6 +743,7 @@ static int cover_build(struct LETPackContext *pk, int lo, int hi)
 static void let_build_cover_tree(struct LETPackContext *pk, int R)
 {
     pk->cover_n = 0;
+    pk->cover_max_depth = 0;
     pk->last_open_leaf = -1;
     /* Cover leaves = R's rule-1 clusters (bbox + scalars, straight from the exchange) + R's drift-orphan
      * records (extra leaves at foreign-topleaf boxes). An empty owned topleaf produced no clusters, so it
@@ -792,7 +796,7 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R)
         }
         pk->cover = nc; pk->cover_cap = need;
     }
-    cover_build(pk, 0, nleaf);                 /* root = node 0 */
+    cover_build(pk, 0, nleaf, 0);              /* root = node 0 */
 }
 
 /* Does ANY of R's per-topleaf covers OPEN this source node? Walk the cover tree
@@ -812,9 +816,10 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
     if(pk->cover_n <= 0) return 0;
     /* Branch-priority hint: cover_build assigns preorder DFS indices so left subtree = [c0, c1)
      * and right subtree = [c1, ...).  Pushing the branch containing last_open_leaf second on the
-     * LIFO stack pops it first, preserving every ancestor test (exact bit-for-bit identical LET
-     * topology) while reaching the opening leaf in O(log N) instead of exploring the opposite half. */
-    const int hint = pk->last_open_leaf;
+     * LIFO stack pops it first, preserving every ancestor test while reaching the opening leaf in
+     * O(log N).  Restricted to covers whose max depth cannot reach the 64-slot stack guard so
+     * branch ordering can never alter whether the depth guard fires. */
+    const int hint = (pk->cover_max_depth < 62) ? pk->last_open_leaf : -1;
     int stack[64]; int sp = 0; stack[sp++] = 0;   /* root */
     while(sp > 0) {
         int ci = stack[--sp];
@@ -2300,18 +2305,24 @@ static long long let_stream_encoder_finish(struct LETPackContext *pk, const stru
         pk->pack_oom = 1;
         return -1;
     }
-    unsigned char *buf = (unsigned char *) malloc(units * LET_WIRE_UNIT_BYTES);
+    const size_t stream_bytes = units * LET_WIRE_UNIT_BYTES;
+    /* Resize and transfer ownership of pk->wire_payload directly to *out so the streaming payload
+     * buffer and the final destination send buffer never coexist at peak memory. */
+    unsigned char *buf = (unsigned char *) realloc(pk->wire_payload, stream_bytes);
     if(!buf)
     {
-        if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream malloc failed (%g MB)\n", (double)(units * LET_WIRE_UNIT_BYTES) / (1024.0 * 1024.0));}
-        pk->wire_failed_bytes += (long long)(units * LET_WIRE_UNIT_BYTES);
+        if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream realloc failed (%g MB)\n", (double) stream_bytes / (1024.0 * 1024.0));}
+        if(stream_bytes > pk->wire_payload_cap) {pk->wire_failed_bytes += (long long)(stream_bytes - pk->wire_payload_cap);}
         pk->pack_oom = 1;
         return -1;
     }
+    if(stream_bytes > pk->wire_payload_cap) {pk->wire_grow_bytes += (long long)(stream_bytes - pk->wire_payload_cap);}
+    else if(stream_bytes < pk->wire_payload_cap) {pk->wire_released_bytes += (long long)(pk->wire_payload_cap - stream_bytes);}
+    pk->wire_payload = NULL;
+    pk->wire_payload_cap = 0;
+    memmove(buf + n, buf, enc->payload_bytes);
     memcpy(buf, pk->wire_kinds, n);
-    memcpy(buf + n, pk->wire_payload, enc->payload_bytes);
-    memset(buf + bytes, 0, units * LET_WIRE_UNIT_BYTES - bytes);
-    pk->wire_grow_bytes += (long long)(units * LET_WIRE_UNIT_BYTES);
+    memset(buf + bytes, 0, stream_bytes - bytes);
     *out = buf;
     return (long long) units;
 }
@@ -2564,14 +2575,16 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
         /* the worker reads the destination's cover for this run; its own cover buffers are put back afterwards */
         struct LETCoverNode *own_cover = pk->cover; struct LETCoverLeaf *own_leaves = pk->cover_leaves;
         const int own_cover_n = pk->cover_n, own_cover_cap = pk->cover_cap, own_leaf_cap = pk->cover_leaf_cap;
-        const int own_hint = pk->last_open_leaf;
+        const int own_max_depth = pk->cover_max_depth, own_hint = pk->last_open_leaf;
         pk->cover = dc->cover; pk->cover_n = dc->cover_n; pk->cover_leaves = dc->cover_leaves;
         pk->cover_cap = dc->cover_cap; pk->cover_leaf_cap = dc->cover_leaf_cap;
+        pk->cover_max_depth = dc->cover_max_depth;
         pk->last_open_leaf = -1;
         x.n = let_pack_topleaves(pk, own_topleaves, x.k0, x.k1, &x.buf, &x.cap, &x.hdr, &x.hcap, &x.hcnt);
         x.failed = pk->pack_oom ? 1 : 0;
         pk->cover = own_cover; pk->cover_n = own_cover_n; pk->cover_leaves = own_leaves;
         pk->cover_cap = own_cover_cap; pk->cover_leaf_cap = own_leaf_cap;
+        pk->cover_max_depth = own_max_depth;
         pk->last_open_leaf = own_hint;
     }
 

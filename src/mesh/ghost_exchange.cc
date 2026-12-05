@@ -1257,20 +1257,28 @@ static void gx_walk_export_discover(
                                          g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built) == 0);
     int receiver_done_on_device = 0;
     if(receiver_ok && tot_r > 0 && search_mode == NGB_SEARCH_ONEWAY) {
-        std::vector<int> envelope_peer((size_t)tot_r, -1);
-        for(int t = 0; t < NTask; t++) {
-            for(int r = 0; r < rc[t]; r++) {envelope_peer[(size_t)rd[t] + r] = t;}
+        std::vector<int> envelope_peer;
+        int ep_ok = 1;
+        try {
+            envelope_peer.assign((size_t)tot_r, -1);
+        } catch(const std::bad_alloc &) {
+            ep_ok = 0;   /* decline device walk cleanly before emission; host walk answers */
         }
-        const int device_outcome =
-            gx_device_receiver_walk(recv, tot_r, envelope_peer.data(),
-                                    supply_mask, search_mode,
-                                    spec->radius_policy, spec->j_radius_scale, spec->safety_factor,
-                                    g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built,
-                                    num_pool, send_set);
-        if(device_outcome == GX_RECEIVER_COMPLETED) {
-            receiver_done_on_device = 1;
-        } else if(device_outcome != GX_RECEIVER_DECLINED || send_set->used != 0 || send_set->peer >= 0) {
-            receiver_ok = 0;
+        if(ep_ok) {
+            for(int t = 0; t < NTask; t++) {
+                for(int r = 0; r < rc[t]; r++) {envelope_peer[(size_t)rd[t] + r] = t;}
+            }
+            const int device_outcome =
+                gx_device_receiver_walk(recv, tot_r, envelope_peer.data(),
+                                        supply_mask, search_mode,
+                                        spec->radius_policy, spec->j_radius_scale, spec->safety_factor,
+                                        g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built,
+                                        num_pool, send_set);
+            if(device_outcome == GX_RECEIVER_COMPLETED) {
+                receiver_done_on_device = 1;
+            } else if(device_outcome != GX_RECEIVER_DECLINED || send_set->used != 0 || send_set->peer >= 0) {
+                receiver_ok = 0;
+            }
         }
     }
     /* Host backend.  THREADED: the WALK (dominant cost) runs per received envelope, appending
