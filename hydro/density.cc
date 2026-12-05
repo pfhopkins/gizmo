@@ -75,11 +75,8 @@ int density_isactive(int n)
 #endif
 #endif
 #if defined(GALSF_RESOLVEDISM_FB)
-        if(All.ComovingIntegrationOn) /* Stella stars in comoving runs: same refresh as isolated, plus any event star */
-        {
-            if(STELLA_FB_EVENT(P[n]) > 0) return 1;
-            if(evaluate_stellar_age_Gyr(n) < 0.035) return 1;
-        }
+        if(STELLA_FB_EVENT(P[n]) > 0) return 1; /* event step: the deposit needs a fresh kernel, comoving or not */
+        if(All.ComovingIntegrationOn && evaluate_stellar_age_Gyr(n) < 0.035) return 1; /* young stars, as the non-comoving branch below */
 #endif
 
 #if defined(GALSF)
