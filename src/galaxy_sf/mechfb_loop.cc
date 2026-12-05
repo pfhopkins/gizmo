@@ -62,10 +62,18 @@ int mechfb_compute_num_modes(void) {
 void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
                                  int num_active,
                                  struct MechFBGasDelta *LocalGasMechFBInfoTemp,
-                                 int num_local_gas) {
-    aux.num_modes = mechfb_compute_num_modes();
+                                 int num_local_gas,
+                                 const int *active_modes,
+                                 int num_active_modes) {
     const int modes_canonical[6] = {-2, -1, 0, 1, 2, 3};
-    for (int k = 0; k < 6; ++k) aux.modes[k] = modes_canonical[k];
+    if (active_modes && num_active_modes > 0 && num_active_modes <= 6) {
+        aux.num_modes = num_active_modes;
+        for (int k = 0; k < num_active_modes; ++k) aux.modes[k] = active_modes[k];
+        for (int k = num_active_modes; k < 6; ++k) aux.modes[k] = 0;
+    } else {
+        aux.num_modes = mechfb_compute_num_modes();
+        for (int k = 0; k < 6; ++k) aux.modes[k] = modes_canonical[k];
+    }
     aux.mode_idx = 0;
     aux.host_locals_scratch.assign(num_active > 0 ? num_active : 0, MechFBLocalIn{});
     aux.LocalGasMechFBInfoTemp = LocalGasMechFBInfoTemp;
@@ -342,18 +350,22 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
                     s_mechfb_per_active_uvm = nullptr;
                     s_mechfb_per_active_uvm_cap = 0;
                 }
+                const size_t uvm_bytes = (size_t) N * sizeof(MechFBLocalIn);
                 s_mechfb_per_active_uvm = (MechFBLocalIn *) gizmo_gpu_alloc_shared(
-                    (size_t) N * sizeof(MechFBLocalIn), NULL);
+                    uvm_bytes, NULL);
                 if (!s_mechfb_per_active_uvm) {
                     ctx.populate_failed = 1;
                     char msg[256];
                     snprintf(msg, sizeof(msg),
                              "mechanical feedback: could not stage %d active sources (%.1f MB); "
                              "no feedback is deposited",
-                             N, (double)((size_t) N * sizeof(MechFBLocalIn)) / (1024.0 * 1024.0));
+                             N, (double)(uvm_bytes) / (1024.0 * 1024.0));
                     gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
                     return;
                 }
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+                gizmo_gpu_place_shared_host(s_mechfb_per_active_uvm, uvm_bytes, "mechfb_per_active");
+#endif
                 s_mechfb_per_active_uvm_cap = N;
             }
             ctx.per_active_local = s_mechfb_per_active_uvm;
@@ -726,15 +738,14 @@ void MechFBSpec::ghost_writeback_begin(const neighbor_loop_args& args,
     ghost_writeback_begin_bundle(&mechfb_writeback_detail::bundle);
 }
 
-/* MechFBSpec::ghost_writeback_end — fence device atomic writes to d_gas_iter
- * before the host-side bundle scan (delta_for_ghost_fn / pack_fn read from
- * the host). The runner does NOT unconditionally fence between the kernel
- * launch and dispatch_ghost_writeback_end — this fence is load-bearing. */
+/* MechFBSpec::ghost_writeback_end — nlr_iter_dispatch_subgroup_mode_a
+ * unconditionally fences after the pair kernel before invoking
+ * nlr_dispatch_ghost_writeback_end, so device atomic writes to d_gas_iter
+ * are already host-visible here without an extra fence. */
 void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& args,
                                       const NeighborLoopPlan& /*plan*/) {
     auto *aux = static_cast<Aux*>(args.aux);
     if (aux && aux->num_modes > 0 && aux->modes[aux->mode_idx] < 0) { return; }
-    Kokkos::fence();
     if (NTask > 1) {
         int loc_need_wb = 0;
         if (aux && aux->d_gas_iter) {
@@ -765,15 +776,20 @@ void MechFBSpec::reset_per_iter_device_context(
     ctx.mode_idx        = idx_clamped;
     ctx.loop_iteration  = aux->modes[idx_clamped];
 
-    /* Fill ctx.per_active_local directly (no intermediate host_locals_scratch copy). */
+    /* Fill ctx.per_active_local directly (no intermediate host_locals_scratch copy).
+     * Parallelized with OpenMP except under GALSF_FB_MECHANICAL_SNE_SPAWN where
+     * particle2in_addFB_SNe updates the shared Max_Unspawned_MassUnits_fromSink. */
     const int N = args_iter.num_active;
     if (N > 0 && ctx.per_active_local != nullptr && args_iter.active_list != nullptr) {
         MechFBLocalIn *dst = const_cast<MechFBLocalIn*>(ctx.per_active_local);
+#if defined(_OPENMP) && !defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+        const int fill_thr = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N);
+        const int fill_chunk = gizmo_omp_particle_chunk((long long) N);
+#pragma omp parallel for schedule(dynamic, fill_chunk) if(fill_thr)
+#endif
         for (int k = 0; k < N; ++k) {
             mech_fb_local_fill(args_iter.active_list[k], ctx.loop_iteration, &dst[k]);
         }
-        /* Backend hygiene: order host writes to SharedSpace before device launch. */
-        if (!ctx.host_only) { Kokkos::fence(); }
     }
 
     /* Persistent grow-only d_gas_iter + ghost_touched pool: allocated and zeroed
@@ -787,10 +803,13 @@ void MechFBSpec::reset_per_iter_device_context(
                 s_mechfb_d_gas_iter = nullptr;
                 s_mechfb_d_gas_iter_cap = 0;
             }
-            s_mechfb_d_gas_iter = (MechFBGasDelta *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(
-                (size_t) num_ghosts_now * sizeof(MechFBGasDelta));
+            const size_t d_gas_bytes = (size_t) num_ghosts_now * sizeof(MechFBGasDelta);
+            s_mechfb_d_gas_iter = (MechFBGasDelta *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(d_gas_bytes);
             s_mechfb_d_gas_iter_cap = s_mechfb_d_gas_iter ? num_ghosts_now : 0;
             grew_ghost_buf = (s_mechfb_d_gas_iter != nullptr);
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+            if (s_mechfb_d_gas_iter) {gizmo_gpu_place_shared_host(s_mechfb_d_gas_iter, d_gas_bytes, "mechfb_d_gas_iter");}
+#endif
 
             const int want_cap = (num_ghosts_now < 262144) ? num_ghosts_now : 262144;
             if (want_cap > s_mechfb_ghost_touched.cap) {
@@ -800,8 +819,15 @@ void MechFBSpec::reset_per_iter_device_context(
                 }
                 if (!s_mechfb_ghost_touched.count) {
                     s_mechfb_ghost_touched.count = (int *) gizmo_gpu_alloc_shared(2 * sizeof(int), "mechfb_ghost_touched_hdr");
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+                    if (s_mechfb_ghost_touched.count) {gizmo_gpu_place_shared_host(s_mechfb_ghost_touched.count, 2 * sizeof(int), "mechfb_ghost_touched_hdr");}
+#endif
                 }
-                s_mechfb_ghost_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) want_cap * sizeof(int), "mechfb_ghost_touched");
+                const size_t gt_bytes = (size_t) want_cap * sizeof(int);
+                s_mechfb_ghost_touched.indices = (int *) gizmo_gpu_alloc_shared(gt_bytes, "mechfb_ghost_touched");
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+                if (s_mechfb_ghost_touched.indices) {gizmo_gpu_place_shared_host(s_mechfb_ghost_touched.indices, gt_bytes, "mechfb_ghost_touched");}
+#endif
                 s_mechfb_ghost_touched.cap = (s_mechfb_ghost_touched.indices && s_mechfb_ghost_touched.count) ? want_cap : 0;
             }
             if (s_mechfb_ghost_touched.count) {
@@ -872,6 +898,9 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
             gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
             return nullptr;
         }
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+        gizmo_gpu_place_shared_host(s_mechfb_home_buf, want_bytes, "mechfb_gas_delta");
+#endif
         Kokkos::fence();
         for (int j = 0; j < n; ++j) mechfb_writeback_detail::mechfb_gas_delta_zero(&s_mechfb_home_buf[j]);
         Kokkos::fence();
@@ -885,8 +914,15 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
         }
         if (!s_mechfb_home_touched.count) {
             s_mechfb_home_touched.count = (int *) gizmo_gpu_alloc_shared(2 * sizeof(int), "mechfb_home_touched_hdr");
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+            if (s_mechfb_home_touched.count) {gizmo_gpu_place_shared_host(s_mechfb_home_touched.count, 2 * sizeof(int), "mechfb_home_touched_hdr");}
+#endif
         }
-        s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) want_tcap * sizeof(int), "mechfb_home_touched");
+        const size_t ht_bytes = (size_t) want_tcap * sizeof(int);
+        s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared(ht_bytes, "mechfb_home_touched");
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+        if (s_mechfb_home_touched.indices) {gizmo_gpu_place_shared_host(s_mechfb_home_touched.indices, ht_bytes, "mechfb_home_touched");}
+#endif
         s_mechfb_home_touched.cap = (s_mechfb_home_touched.indices && s_mechfb_home_touched.count) ? want_tcap : 0;
     }
     if (s_mechfb_home_touched.count) {
@@ -968,7 +1004,8 @@ void mechfb_reset_one_gas_delta(struct MechFBGasDelta *p, int j) {
  */
 void mechfb_run_iterative(int *active_list, int num_active,
                           struct MechFBGasDelta *LocalGasMechFBInfoTemp,
-                          int n_gas) {
+                          int n_gas,
+                          const int *active_modes, int num_active_modes) {
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     /* Caller (mechanical_fb_calc_toplevel) has already short-circuited the
@@ -979,7 +1016,8 @@ void mechfb_run_iterative(int *active_list, int num_active,
 
     /* Build Aux. Host-only per-iter mode state + scratch for per-source repack. */
     MechFBSpec::Aux aux;
-    mechfb_populate_aux_initial(aux, num_active, LocalGasMechFBInfoTemp, n_gas);
+    mechfb_populate_aux_initial(aux, num_active, LocalGasMechFBInfoTemp, n_gas,
+                                active_modes, num_active_modes);
 
     /* Single gas-only subgroup (density_build_subgroups pattern). May have
      * num_active_local == 0 — runner is fine with that (collective entry only). */
@@ -1001,12 +1039,6 @@ void mechfb_run_iterative(int *active_list, int num_active,
     args.ghost_safety_factor = gizmo_ghost_safety_factor();
 
     run_neighbor_loop_iterative<MechFBSpec>(args);
-
-    /* Guardrail: explicit fence before host-side scatter
-     * (verify_and_assign_local_mechfb_integrals) reads LocalGasMechFBInfoTemp.
-     * The runner's post-iter fence covers per-iter writes; the toplevel
-     * adds this final fence after the call returns. */
-    Kokkos::fence();
 
     /* Validation readout — proves the multi-rank Mode A
      * ghost-writeback path was actually exercised. MA-N pass criterion:

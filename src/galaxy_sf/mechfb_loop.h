@@ -287,9 +287,9 @@ struct MechFBSpec {
      * mechfb_writeback_detail (mechfb_loop.cc) ships nonzero ghost-side
      * MechFBGasDelta entries to home ranks. ghost_writeback_begin populates
      * the bundle's Ctx from Aux (d_gas_iter, LocalGasMechFBInfoTemp,
-     * num_local_gas, total_ghost_packs counter); ghost_writeback_end fences
-     * Kokkos so device atomic writes to d_gas_iter are visible to the host
-     * bundle scan, then calls _end_bundle which packs/MPI/applies via
+     * num_local_gas, total_ghost_packs counter); the Mode-A dispatcher
+     * guarantees pair-kernel completion (Kokkos::fence) before invoking
+     * ghost_writeback_end, which then calls _end_bundle to pack/MPI/apply via
      * mechfb_gas_delta_{nonzero,zero,add} helpers (TU-local in mechfb_loop.cc;
      * SSOT for field-touch policy). */
     static void ghost_writeback_begin(const neighbor_loop_args& args, const NeighborLoopPlan& plan);
@@ -504,7 +504,9 @@ int  mechfb_compute_num_modes(void);
 void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
                                  int num_active,
                                  struct MechFBGasDelta *LocalGasMechFBInfoTemp,
-                                 int num_local_gas);
+                                 int num_local_gas,
+                                 const int *active_modes = nullptr,
+                                 int num_active_modes = 0);
 void mechfb_repack_per_active_local(const neighbor_loop_args& args,
                                     MechFBSpec::Aux& aux,
                                     int loop_iteration);

@@ -15,6 +15,7 @@
  */
 
 #include <mpi.h>
+#include <new>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -120,8 +121,11 @@ ThermalFBSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
 /* ============================================================================
  * DEVICE-CONTEXT LIFECYCLE
  *
- * populate allocates a UVM array of ThermalFBLocalIn[N] and copies in from
- * args.aux->host_locals. cleanup frees it. Mirrors SinkFeedSpec exactly.
+ * populate allocates per_active_local[N] as plain host memory (new[]/delete[])
+ * on ctx.host_only calls, or via gizmo_gpu_alloc_shared_cached /
+ * gizmo_gpu_free_shared_cached (with host-preferred placement under
+ * GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) otherwise, and copies in from
+ * args.aux->host_locals. cleanup matches the same allocator pair.
  * ========================================================================== */
 
 void ThermalFBSpec::populate_device_context(const neighbor_loop_args& args,
@@ -135,8 +139,9 @@ void ThermalFBSpec::populate_device_context(const neighbor_loop_args& args,
         ctx.per_active_local = nullptr;
         return;
     }
-    ThermalFBLocalIn *uvm = (ThermalFBLocalIn *)
-        gizmo_gpu_alloc_shared((size_t) N * sizeof(ThermalFBLocalIn), NULL);
+    ThermalFBLocalIn *uvm = ctx.host_only
+        ? new (std::nothrow) ThermalFBLocalIn[N]
+        : (ThermalFBLocalIn *) gizmo_gpu_alloc_shared_cached((size_t) N * sizeof(ThermalFBLocalIn), NULL);
     if(!uvm) {
         ctx.per_active_local = nullptr;
         ctx.populate_failed = 1;
@@ -148,6 +153,11 @@ void ThermalFBSpec::populate_device_context(const neighbor_loop_args& args,
         gizmo_request_controlled_stop(7727, msg, __FILE__, __LINE__, __FUNCTION__);
         return;
     }
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+    if (!ctx.host_only) {
+        gizmo_gpu_place_shared_host(uvm, (size_t) N * sizeof(ThermalFBLocalIn), "thermal_fb_local");
+    }
+#endif
     std::memcpy(uvm, aux->host_locals, N * sizeof(ThermalFBLocalIn));
     ctx.per_active_local = uvm;
 }
@@ -156,8 +166,11 @@ void ThermalFBSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                             DeviceContext& ctx)
 {
     if (ctx.per_active_local) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
-            const_cast<ThermalFBLocalIn *>(ctx.per_active_local));
+        if (ctx.host_only) {
+            delete[] const_cast<ThermalFBLocalIn *>(ctx.per_active_local);
+        } else {
+            gizmo_gpu_free_shared_cached(const_cast<ThermalFBLocalIn *>(ctx.per_active_local));
+        }
         ctx.per_active_local = nullptr;
     }
 }
