@@ -133,8 +133,8 @@ void gpu_leaf_mirror_note_slots_moved(void) {g_leaf_slots_moved++;}
 
 void gpu_leaf_mirror_release(void)
 {
-    if(g_leaf_pos)  {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_leaf_pos);  g_leaf_pos = nullptr;}
-    if(g_leaf_type) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_leaf_type); g_leaf_type = nullptr;}
+    if(g_leaf_pos)  {gizmo_gpu_free_device(g_leaf_pos);  g_leaf_pos = nullptr;}
+    if(g_leaf_type) {gizmo_gpu_free_device(g_leaf_type); g_leaf_type = nullptr;}
     gpu_dirty_tracker_unregister(g_leaf_dirty); g_leaf_dirty = -1;
     g_leaf_capacity = 0;
     g_leaf_slots_moved_filled = 0;
@@ -164,8 +164,8 @@ GxLeafMirrorView gx_leaf_mirror_current(int n_reachable)
         const gpu_dirty_handle_t dirty = (pos && type) ?
             gpu_dirty_tracker_register(0, capacity, 0, GPU_DIRTY_FIELD_POSITION | GPU_DIRTY_FIELD_TYPE, LEAF_MIRROR_WHOLE_FILL_THRESHOLD) : -1;
         if(dirty < 0) {
-            if(pos)  {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(pos);}
-            if(type) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(type);}
+            if(pos)  {gizmo_gpu_free_device(pos);}
+            if(type) {gizmo_gpu_free_device(type);}
             g_leaf_unavailable = 1;
             return none;
         }
@@ -309,13 +309,13 @@ static void sidx_segment_free(gpu_index_segment_t *seg)
        seg->d_shear_folds || seg->looseness) {
         Kokkos::fence();
     }
-    if(seg->d_compact_xyzh) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_compact_xyzh);}
-    if(seg->d_pool) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_pool);}
-    if(seg->d_bvh) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_bvh);}
-    if(seg->d_tiles) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_tiles);}
-    if(seg->d_slot_of) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_slot_of);}
-    if(seg->d_level_nodes) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_level_nodes);}
-    if(seg->d_shear_folds) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(seg->d_shear_folds);}
+    if(seg->d_compact_xyzh) {gizmo_gpu_free_device(seg->d_compact_xyzh);}
+    if(seg->d_pool) {gizmo_gpu_free_device(seg->d_pool);}
+    if(seg->d_bvh) {gizmo_gpu_free_device(seg->d_bvh);}
+    if(seg->d_tiles) {gizmo_gpu_free_device(seg->d_tiles);}
+    if(seg->d_slot_of) {gizmo_gpu_free_device(seg->d_slot_of);}
+    if(seg->d_level_nodes) {gizmo_gpu_free_device(seg->d_level_nodes);}
+    if(seg->d_shear_folds) {gizmo_gpu_free_device(seg->d_shear_folds);}
     if(seg->h_level_offsets) {Kokkos::kokkos_free<Kokkos::HostSpace>(seg->h_level_offsets);}
     if(seg->looseness) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(seg->looseness);}
     if(seg->dirty_handle >= 0) {gpu_dirty_tracker_unregister(seg->dirty_handle);}
@@ -788,7 +788,7 @@ struct SidxScratch {
         if(!kStageOnHost && n > m) {Kokkos::fence();}   /* no kernel may still read what is given back (sidx_segment_free) */
         while(n > m) {
             void *p = held[--n];
-            if(kStageOnHost) {myfree(p);} else {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(p);}
+            if(kStageOnHost) {myfree(p);} else {gizmo_gpu_free_device(p);}
         }
     }
     ~SidxScratch() {release_to(0);}
@@ -855,9 +855,9 @@ struct SidxGhostRecords {
         base = 0; count = 0;   /* nothing to read, whether or not anything was allocated */
         if(!d_row && !d_type && !d_state) {return;}
         Kokkos::fence();   /* no kernel may still read them */
-        if(d_row) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_row); d_row = NULL;}
-        if(d_type) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_type); d_type = NULL;}
-        if(d_state) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_state); d_state = NULL;}
+        if(d_row) {gizmo_gpu_free_device(d_row); d_row = NULL;}
+        if(d_type) {gizmo_gpu_free_device(d_type); d_type = NULL;}
+        if(d_state) {gizmo_gpu_free_device(d_state); d_state = NULL;}
     }
 };
 
@@ -1654,7 +1654,7 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
             r.j = j;
         }
         if(fault) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
+            gizmo_gpu_free_device(d_rec);
             seg->rebuild_needed = 1;
             gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
                                           "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
@@ -1695,7 +1695,7 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
         Kokkos::fence();
         gizmo_gpu_check_last_error("sidx_raise_members", nk);
     }
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
+    gizmo_gpu_free_device(d_rec);
     if(!walk_paths) {sidx_widen_all_levels(seg);}
     if(refit) {
         /* a band that fell makes a tile's size floor smaller, so its looseness is taken again */
@@ -1765,8 +1765,8 @@ static void ngl_build_leave_empty(gpu_neighbor_list_t *gnl, int num_active,
                                   int *d_scratch, int *d_counts,
                                   const char *what, size_t bytes)
 {
-    if(d_counts)     {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_counts);}
-    if(d_scratch)    {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_scratch);}
+    if(d_counts)     {gizmo_gpu_free_device(d_counts);}
+    if(d_scratch)    {gizmo_gpu_free_device(d_scratch);}
     if(d_source_pos) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);}
     if(d_radii)      {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);}
     ngl_leave_csr_empty(gnl, num_active);
@@ -2436,8 +2436,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     }
 
     /* Free temporaries.  The staged query radii and positions are kept for the trim below. */
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_scratch);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_counts);
+    gizmo_gpu_free_device(d_scratch);
+    gizmo_gpu_free_device(d_counts);
 
 
     /* Two things may remain to be done to the walk's list, both on one host copy of it.
@@ -2530,7 +2530,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 
 void gpu_ngb_list_free(gpu_neighbor_list_t *gnl)
 {
-    if(gnl->neighbors) Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(gnl->neighbors);
+    if(gnl->neighbors) gizmo_gpu_free_device(gnl->neighbors);
     if(gnl->offsets)   Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(gnl->offsets);
     if(gnl->d_active)  Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(gnl->d_active);
     gnl->neighbors = NULL;
@@ -2955,7 +2955,7 @@ static void touched_mass_verdict_clear(void)
 
 static void touched_mass_verdict_free(void)
 {
-    if(g_touched_set.mass_verdict) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_touched_set.mass_verdict);}
+    if(g_touched_set.mass_verdict) {gizmo_gpu_free_device(g_touched_set.mass_verdict);}
     g_touched_set.mass_verdict = nullptr;
 }
 
@@ -3781,13 +3781,13 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         printf("gx_device_receiver_walk: task %d could not reserve device buffers for %d local leaves; answering on the host\n",
                ThisTask, num_local);
         fflush(stdout);
-        if(leaf_d)    {Kokkos::kokkos_free<DevSp>(leaf_d);}
-        if(env_d)     {Kokkos::kokkos_free<DevSp>(env_d);}
-        if(scratch_d) {Kokkos::kokkos_free<DevSp>(scratch_d);}
-        if(counts_d)  {Kokkos::kokkos_free<DevSp>(counts_d);}
-        if(offsets_d) {Kokkos::kokkos_free<DevSp>(offsets_d);}
-        if(pairs_d)   {Kokkos::kokkos_free<DevSp>(pairs_d);}
-        if(anomaly_d) {Kokkos::kokkos_free<DevSp>(anomaly_d);}
+        if(leaf_d)    {gizmo_gpu_free_device(leaf_d);}
+        if(env_d)     {gizmo_gpu_free_device(env_d);}
+        if(scratch_d) {gizmo_gpu_free_device(scratch_d);}
+        if(counts_d)  {gizmo_gpu_free_device(counts_d);}
+        if(offsets_d) {gizmo_gpu_free_device(offsets_d);}
+        if(pairs_d)   {gizmo_gpu_free_device(pairs_d);}
+        if(anomaly_d) {gizmo_gpu_free_device(anomaly_d);}
         return GX_RECEIVER_DECLINED;
     }
 
@@ -4007,13 +4007,13 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         Kokkos::deep_copy(ah, ad);
     }
 
-    Kokkos::kokkos_free<DevSp>(leaf_d);
-    Kokkos::kokkos_free<DevSp>(env_d);
-    Kokkos::kokkos_free<DevSp>(scratch_d);
-    Kokkos::kokkos_free<DevSp>(counts_d);
-    Kokkos::kokkos_free<DevSp>(offsets_d);
-    Kokkos::kokkos_free<DevSp>(pairs_d);
-    Kokkos::kokkos_free<DevSp>(anomaly_d);
+    gizmo_gpu_free_device(leaf_d);
+    gizmo_gpu_free_device(env_d);
+    gizmo_gpu_free_device(scratch_d);
+    gizmo_gpu_free_device(counts_d);
+    gizmo_gpu_free_device(offsets_d);
+    gizmo_gpu_free_device(pairs_d);
+    gizmo_gpu_free_device(anomaly_d);
 
     /* The host walk stops the run on this state, so reaching it here means the
      * same thing.  Falling back would only hide a malformed tree: the host walk
