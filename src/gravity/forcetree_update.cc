@@ -1054,7 +1054,7 @@ void force_update_hmax(void)
             no = domainList_all[i];
             if(domainHmax_all[OffsetSIZE * i + HMAX_EXCH_REACH_MAP_STALE] > 0) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT))    {no = Nodes[no].u.d.father;} /* to avoid that the hmax is updated twice */
-            
+
             while(no >= 0)
             {
                 force_drift_node(no, All.Ti_Current);

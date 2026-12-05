@@ -128,6 +128,7 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     if (use_omp) {
 #ifdef _OPENMP
         const int nthr = omp_get_max_threads();
+        int actual_nthr = 0;
         int oom = 0;
         std::vector<std::vector<int>> t_counts;
         try {
@@ -141,29 +142,36 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
 #pragma omp parallel num_threads(nthr)
             {
                 const int tid = omp_get_thread_num();
-                const int g_lo = (int)(((long long) tid * (long long) num_ghosts) / (long long) nthr);
-                const int g_hi = (int)(((long long) (tid + 1) * (long long) num_ghosts) / (long long) nthr);
-                auto &my_hits = thread_hits[(size_t) tid];
-                int *my_cnt = t_counts[(size_t) tid].data();
-                for (int g = g_lo; g < g_hi; g++) {
-                    if (__atomic_load_n(&oom, __ATOMIC_RELAXED)) {break;}
-                    const int t = home_rank[g];
-                    for (int c = 0; c < N; c++) {
-                        const ghost_writeback_callback *cb = bundle->callbacks[c];
-                        if (cb->delta_for_ghost(cb->ctx, g, num_local)) {
-                            my_cnt[c * NTask + t]++;
-                            try {
-                                my_hits.push_back(WritebackHit{g, c});
-                            } catch (const std::bad_alloc &) {
-                                __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
-                                break;
+                const int nact = omp_get_num_threads();
+                if (tid == 0) {actual_nthr = nact;}
+                if (tid < nthr) {
+                    const int g_lo = (int)(((long long) tid * (long long) num_ghosts) / (long long) nact);
+                    const int g_hi = (int)(((long long) (tid + 1) * (long long) num_ghosts) / (long long) nact);
+                    auto &my_hits = thread_hits[(size_t) tid];
+                    int *my_cnt = t_counts[(size_t) tid].data();
+                    for (int g = g_lo; g < g_hi; g++) {
+                        if (__atomic_load_n(&oom, __ATOMIC_RELAXED)) {break;}
+                        const int t = home_rank[g];
+                        for (int c = 0; c < N; c++) {
+                            const ghost_writeback_callback *cb = bundle->callbacks[c];
+                            if (cb->delta_for_ghost(cb->ctx, g, num_local)) {
+                                my_cnt[c * NTask + t]++;
+                                try {
+                                    my_hits.push_back(WritebackHit{g, c});
+                                } catch (const std::bad_alloc &) {
+                                    __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
+                                    break;
+                                }
                             }
                         }
                     }
+                } else {
+                    __atomic_store_n(&oom, 1, __ATOMIC_RELAXED);
                 }
             }
-            if (!oom) {
-                for (int th = 0; th < nthr; th++) {
+            if (!oom && actual_nthr > 0 && actual_nthr <= nthr) {
+                thread_hits.resize((size_t) actual_nthr);
+                for (int th = 0; th < actual_nthr; th++) {
                     const int *tc = t_counts[(size_t) th].data();
                     for (int k = 0; k < N * NTask; k++) {send_count[k] += tc[k];}
                 }
