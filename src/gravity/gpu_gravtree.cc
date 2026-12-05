@@ -372,50 +372,6 @@ static int grav_source_buffers_acquire_(int npart)
 }
 #endif /* RT_USE_GRAVTREE || SINK_PHOTONMOMENTUM || COSMIC_RAY_SUBGRID_LEBRON */
 
-/* Compact 64-byte device-HBM cache of local particle leaf inputs, populated once per
- * device gravity walk (for non-tiny active sets) so leaf evaluations hit 8 TB/s device HBM
- * instead of randomly fetching 512+700 B P/CellP structs over host-device interconnects and
- * repeating predict_particle_motion() per interaction. Bitwise-exact: double precision for
- * all drifted kinematics/mass/softening/zeta/gasmass, and preserves exact time_fault semantics. */
-struct alignas(64) gpu_grav_leaf_cache_t {
-    double pos[3];
-    double mass;
-    double h_p;
-    double zeta_sec;
-    double gasmass;
-    int    ptype_sec;
-    int    time_ahead;
-};
-static_assert(sizeof(gpu_grav_leaf_cache_t) == 64, "gpu_grav_leaf_cache_t should fit one 64B cache line");
-
-static gpu_grav_leaf_cache_t *g_grav_leaf_cache = NULL;
-static int g_grav_leaf_cache_cap = 0;
-
-static void grav_leaf_cache_release_(void)
-{
-    if(g_grav_leaf_cache) {
-        gizmo_gpu_free_device(g_grav_leaf_cache);
-        g_grav_leaf_cache = NULL;
-        g_grav_leaf_cache_cap = 0;
-    }
-}
-
-static gpu_grav_leaf_cache_t *grav_leaf_cache_acquire_(int npart)
-{
-    if constexpr (std::is_same<Kokkos::DefaultExecutionSpace, Kokkos::DefaultHostExecutionSpace>::value) {
-        (void) npart;
-        return NULL;
-    }
-    if(npart <= 0) {return NULL;}
-    if(npart <= g_grav_leaf_cache_cap && g_grav_leaf_cache) {return g_grav_leaf_cache;}
-    const size_t bytes = (size_t) npart * sizeof(gpu_grav_leaf_cache_t);
-    if(!gizmo_device_has_room(bytes, 0.5)) {return NULL;}
-    grav_leaf_cache_release_();
-    g_grav_leaf_cache = (gpu_grav_leaf_cache_t *) gizmo_gpu_alloc_device(bytes, "gravity_walk");
-    if(g_grav_leaf_cache) {g_grav_leaf_cache_cap = npart;}
-    return g_grav_leaf_cache;
-}
-
 extern "C" void gpu_gravtree_tables_release(void)
 {
     if(tu_drift_kick_table_dev) {
@@ -427,7 +383,6 @@ extern "C" void gpu_gravtree_tables_release(void)
         g_grav_scratch_buf = NULL;
         g_grav_scratch_cap = 0;
     }
-    grav_leaf_cache_release_();
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
     grav_source_buffers_release_();
 #endif
@@ -574,8 +529,6 @@ struct gpu_grav_walk_ctx_t {
     struct gpu_cr_walk_data_t cr_data;
 #endif
     bool use_lazy_source;   /* evaluate the source payload on-device at each local leaf (no dense eager arrays) */
-    const gpu_grav_leaf_cache_t *leaf_cache;   /* compact 64B device-HBM leaf cache [0..leaf_cache_n), or NULL */
-    int leaf_cache_n;
 #ifdef HERMITE_INTEGRATION
     struct gpu_hermite_walk_data_t hermite;   /* Hermite pass state, by value (a few words) */
 #endif
@@ -931,7 +884,7 @@ gpu_grav_particle_source_at(struct particle_data *P_dev, struct gas_cell_data *C
     gpu_grav_particle_now_t out;
     const integertime ti_source = P_dev[no].Ti_current;
     if(ti_source >= ti) {   /* read as stored, without building the predictor (which also loads the cell under MFV) */
-        if(ti_source > ti && time_fault) {gpu_grav_note_source_ahead(time_fault, 0, no, ti_source);}
+        if(ti_source > ti) {gpu_grav_note_source_ahead(time_fault, 0, no, ti_source);}
         out.pos = P_dev[no].Pos; out.vel = P_dev[no].Vel; out.mass = P_dev[no].Mass;
         return out;
     }
@@ -1170,8 +1123,7 @@ static KOKKOS_INLINE_FUNCTION int
 gpu_grav_leaf_member_accepts(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_open_inputs_t &open)
 {
 #ifdef SINGLE_STAR_DIRECT_GRAVITY
-    const int ptype_no = (ctx.leaf_cache && no < ctx.leaf_cache_n) ? ctx.leaf_cache[no].ptype_sec : ctx.P_dev[no].Type;
-    if((open.ptype == 5) && (ptype_no == 5)) {return 0;}
+    if((open.ptype == 5) && (ctx.P_dev[no].Type == 5)) {return 0;}
 #else
     (void) ctx; (void) no; (void) open;
 #endif
@@ -1297,56 +1249,22 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
     src.r_source = 0.0;
 #endif
 
-    Vec3<double> src_pos, src_vel{0.0, 0.0, 0.0};
-    double src_mass = 0.0;
-    const bool use_cache = (ctx.leaf_cache != NULL) && (no < ctx.leaf_cache_n);
-    if(use_cache) {
-        const gpu_grav_leaf_cache_t lc = ctx.leaf_cache[no];
-        if(lc.time_ahead) {gpu_grav_note_source_ahead(ctx.time_fault, 0, no, P_dev[no].Ti_current);}
-        src_pos = Vec3<double>{lc.pos[0], lc.pos[1], lc.pos[2]};
-        src_mass = lc.mass;
-        src.h_p = lc.h_p;
-        src.ptype_sec = lc.ptype_sec;
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
-        src.zeta_sec = lc.zeta_sec;
-#endif
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-        pl.gasmass = lc.gasmass;
-#endif
-    } else {
-        const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(P_dev, ctx.CellP_dev, no, ctx.ti, ctx.tables, ctx.time_fault);
-        src_pos = motion.pos;
-        src_vel = motion.vel;   /* unconditional, mirroring forcetree.cc: the sink-proximity block reads it under SINK_CALC_DISTANCES, which several flags reach without the jerk or dynamical-friction terms */
-        src_mass = motion.mass;
+    const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(P_dev, ctx.CellP_dev, no, ctx.ti, ctx.tables, ctx.time_fault);
+    Vec3<double> src_pos = motion.pos;
+    Vec3<double> src_vel = motion.vel;   /* unconditional, mirroring forcetree.cc: the sink-proximity block reads it under SINK_CALC_DISTANCES, which several flags reach without the jerk or dynamical-friction terms */
 #ifdef HERMITE_INTEGRATION
-        /* On a Hermite pass a source the Hermite integrator owns but is not advancing this
-           step is second-order wrong where it stands; evaluate it from its own start-of-step
-           state instead. Same helper and same conditions as the host walk, so the two agree
-           whichever one a step routes to. Single sources only; nothing is written back. */
-        if(hermite_source_needs_prediction(no, P_dev, ctx.hermite.state)) {
-            hermite_predict_source_state(no, P_dev, ctx.hermite.state, &ctx.tables, src_pos, src_vel);
-        }
-#endif
-        src.h_p = gpu_force_softening_kernel_radius(P_dev, no);
-        src.ptype_sec = P_dev[no].Type;
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
-        if(src.ptype_sec == 0) {src.zeta_sec = gpu_get_ags_zeta(P_dev, no);}
-#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
-        src.zeta_sec = gpu_get_ags_zeta(P_dev, no);
-#endif
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-        pl.gasmass = (src.ptype_sec == 0) ? src_mass : 0.0;
-#if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
-        /* gas at the inner edge of a sink's alpha-disk should not see a hole due to
-         * the sink (mirrors forcetree.cc leaf branch + the node-moment kernel). */
-        if(src.ptype_sec == 5) {pl.gasmass = (double) P_dev[no].Sink_Mass_Reservoir;}
-#endif
-#endif
+    /* On a Hermite pass a source the Hermite integrator owns but is not advancing this
+       step is second-order wrong where it stands; evaluate it from its own start-of-step
+       state instead. Same helper and same conditions as the host walk, so the two agree
+       whichever one a step routes to. Single sources only; nothing is written back. */
+    if(hermite_source_needs_prediction(no, P_dev, ctx.hermite.state)) {
+        hermite_predict_source_state(no, P_dev, ctx.hermite.state, &ctx.tables, src_pos, src_vel);
     }
+#endif
     src.dr = src_pos - in.open.pos;
     gravity_box_nearest_image(src.dr[0], src.dr[1], src.dr[2], -1);
     src.r2 = src.dr.norm_sq();
-    src.mass = src_mass;
+    src.mass = motion.mass;
 #if defined(GRAVTREE_SOURCE_DEVICE_TU)
     /* Lazy source payload for this local leaf: evaluate the SSOT helper on-device
      * (identical gates/formula to the eager prefill) instead of reading the dense
@@ -1357,7 +1275,7 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
     /* per-interaction DM state for this leaf particle (mirrors forcetree.cc) */
-    if(in.open.ptype != 0 && src.ptype_sec == 1) { pl.d_dm = src.dr; pl.mass_dm_local = src.mass; }
+    if(in.open.ptype != 0 && P_dev[no].Type == 1) { pl.d_dm = src.dr; pl.mass_dm_local = src.mass; }
     else { pl.d_dm = Vec3<double>{0,0,0}; pl.mass_dm_local = 0; }
 #endif
 #ifdef GRAVITY_SPHERICAL_SYMMETRY
@@ -1375,6 +1293,24 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #endif
 #ifdef SINK_DYNFRICTION_FROMTREE
     src.m_j_eff_for_df = src.mass;
+#endif
+    /* secondary (leaf) softening, loaded unconditionally so a pair whose source softening
+     * exceeds the target's gets the symmetrized max(h,h_p) force (mirrors forcetree.cc).
+     * ptype_sec/zeta_sec stay gated -- only the adaptive symmetrize-by-averaging path uses them. */
+    src.h_p = gpu_force_softening_kernel_radius(P_dev, no);
+    src.ptype_sec = P_dev[no].Type;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
+    if(src.ptype_sec == 0) {src.zeta_sec = gpu_get_ags_zeta(P_dev, no);}
+#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
+    src.zeta_sec = gpu_get_ags_zeta(P_dev, no);
+#endif
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    pl.gasmass = (P_dev[no].Type == 0) ? motion.mass : 0.0;
+#if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
+    /* gas at the inner edge of a sink's alpha-disk should not see a hole due to
+     * the sink (mirrors forcetree.cc leaf branch + the node-moment kernel). */
+    if(P_dev[no].Type == 5) {pl.gasmass = (double) P_dev[no].Sink_Mass_Reservoir;}
+#endif
 #endif
 #ifdef RT_USE_GRAVTREE
     /* Load leaf luminosity only for valid gas targets (mirrors forcetree.cc; the RT
@@ -1414,7 +1350,7 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #endif
 #ifdef SINK_PHOTONMOMENTUM
             /* per-sink-leaf angle-weighted luminosity (shared formula helper) */
-            if(src.ptype_sec == 5) {
+            if(P_dev[no].Type == 5) {
                 double bhlum_t, bha0, bha1, bha2;
 #if defined(GRAVTREE_SOURCE_DEVICE_TU)
                 if(ctx.use_lazy_source) {
@@ -1447,26 +1383,18 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #ifdef SINK_CALC_DISTANCES
     if((src.r2 > 0) && (src.mass > 0))
     {
-        if(!use_cache || src.ptype_sec == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {
-            grav_sink_prox_target_t prox_target = {}; prox_target.ptype = in.open.ptype; prox_target.pmass = in.pmass; prox_target.soft = in.open.soft;
+        grav_sink_prox_target_t prox_target = {}; prox_target.ptype = in.open.ptype; prox_target.pmass = in.pmass; prox_target.soft = in.open.soft;
 #if defined(SINGLE_STAR_TIMESTEPPING)
-            prox_target.vel = in.vel;
+        prox_target.vel = in.vel;
 #endif
-            grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = src.ptype_sec; prox_src.src_mass = src_mass;
-            if(use_cache) {
-                const gpu_grav_particle_now_t sink_m = gpu_grav_particle_source_at(P_dev, ctx.CellP_dev, no, ctx.ti, ctx.tables, NULL);
-                prox_src.motion.vel = sink_m.vel;
-            } else {
-                prox_src.motion.vel = src_vel;   /* the state this interaction was evaluated at, mirroring forcetree.cc, so (dr, vel) stays a consistent pair on a Hermite pass */
-            }
+        grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = P_dev[no].Type; prox_src.src_mass = motion.mass; prox_src.motion.vel = src_vel;   /* the state this interaction was evaluated at, mirroring forcetree.cc, so (dr, vel) stays a consistent pair on a Hermite pass */
 #if defined(SPECIAL_POINT_MOTION) || defined(SPECIAL_POINT_WEIGHTED_MOTION)
-            prox_src.motion.acc = P_dev[no].Acc_Total_PrevStep;
+        prox_src.motion.acc = P_dev[no].Acc_Total_PrevStep;
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-            prox_src.motion.max_feedback_vel = P_dev[no].MaxFeedbackVel;
+        prox_src.motion.max_feedback_vel = P_dev[no].MaxFeedbackVel;
 #endif
-            grav_sink_prox_leaf_accumulate(src.r2, src.dr, prox_target, prox_src, optional_sums.sink_prox);
-        }
+        grav_sink_prox_leaf_accumulate(src.r2, src.dr, prox_target, prox_src, optional_sums.sink_prox);
     }
 #endif /* SINK_CALC_DISTANCES */
 
@@ -2530,10 +2458,18 @@ static int gpu_grav_dense_walks_flat(int n_cand)
  * to win, and adds the member sharing on top. Relaxing it toward what the shape actually costs
  * (a full team per PACKET) is a MEASUREMENT, not an adjustment, and the last time a criterion here
  * was chosen by argument it cost 42 s of imbalance. */
+/* Full cooperative team per PACKET: a cooperative team (team=64, n_walkers=64) already serves
+ * q_eff = min(TREE_QUERY_PACKET_SIZE, GRAV_PACKET_Q_DEV_MAX) (=8) Peano-adjacent targets, so
+ * n_packets = ceil(n_cand / q_eff) full teams fit whenever lane_count / n_packets >= 64
+ * (up to ~37.9k targets/rank on GB200: covers fire2ics 3^12 and firebig 3^8..3^11 hot ranks
+ * with 64 parallel walkers per 8-target packet instead of underfed flat walks or 1-walker packets).
+ * Above that, gpu_grav_dense_walks_flat() takes the Peano-ordered flat walk. */
 static int gpu_grav_coop_first_row(int n_cand)
 {
     if(n_cand <= 0) {return -1;}
-    if(gizmo_gpu_lane_count() / n_cand < GRAV_COOP_MAX_LANES_PER_TARGET) {return -1;}
+    const int q_eff = (TREE_QUERY_PACKET_SIZE < GRAV_PACKET_Q_DEV_MAX) ? TREE_QUERY_PACKET_SIZE : GRAV_PACKET_Q_DEV_MAX;
+    const int n_packets = (q_eff > 1) ? ((n_cand + q_eff - 1) / q_eff) : n_cand;
+    if(gizmo_gpu_lane_count() / n_packets < GRAV_COOP_MAX_LANES_PER_TARGET) {return -1;}
     return 0;
 }
 
@@ -3209,57 +3145,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     ctx.cr_data = cr_data_dev;
 #endif
     ctx.use_lazy_source = use_lazy_source;
-    ctx.leaf_cache = NULL;
-    ctx.leaf_cache_n = 0;
-#if !defined(HERMITE_INTEGRATION) && !defined(SINK_DYNFRICTION_FROMTREE) && !defined(COMPUTE_JERK_IN_GRAVTREE) && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SPECIAL_POINT_WEIGHTED_MOTION)
-    /* Pack compact 64B device-HBM leaf cache only when active count saturates the flat GPU
-     * walk (gpu_grav_dense_walks_flat: >= ~4.7k on GB200) so tiny/small steps stay strictly
-     * O(N_active) while leaf-heavy dense walks (e.g. widened trees on 3^12+ steps) read drifted
-     * leaf inputs from device HBM instead of random 512+700B P/CellP fetches over host-device links. */
-    if(!use_lazy_source && gpu_grav_dense_walks_flat(num_active) && NumPart > 0) {
-        gpu_grav_leaf_cache_t *d_lc = grav_leaf_cache_acquire_(NumPart);
-        if(d_lc) {
-            const int npart_lc = NumPart;
-            const integertime ti_lc = ctx.ti;
-            const struct DriftKickTableView tables_lc = ctx.tables;
-            Kokkos::parallel_for("grav_fill_leaf_cache", Kokkos::RangePolicy<>(0, npart_lc), KOKKOS_LAMBDA(const int p) {
-                gpu_grav_leaf_cache_t lc;
-                const integertime ti_src = P_dev[p].Ti_current;
-                lc.time_ahead = (ti_src > ti_lc) ? 1 : 0;
-                if(ti_src >= ti_lc) {
-                    const Vec3<MyDouble> pos = P_dev[p].Pos;
-                    lc.pos[0] = (double) pos[0]; lc.pos[1] = (double) pos[1]; lc.pos[2] = (double) pos[2];
-                    lc.mass = (double) P_dev[p].Mass;
-                } else {
-                    struct particle_motion_prediction motion(P_dev, CellP_dev, p);
-                    predict_particle_motion(motion, ti_lc, &tables_lc);
-                    lc.pos[0] = motion.pos_[0]; lc.pos[1] = motion.pos_[1]; lc.pos[2] = motion.pos_[2];
-                    lc.mass = motion.mass_;
-                }
-                lc.h_p = gpu_force_softening_kernel_radius(P_dev, p);
-                lc.ptype_sec = P_dev[p].Type;
-                lc.zeta_sec = 0.0;
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
-                if(lc.ptype_sec == 0) {lc.zeta_sec = gpu_get_ags_zeta(P_dev, p);}
-#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
-                lc.zeta_sec = gpu_get_ags_zeta(P_dev, p);
-#endif
-                lc.gasmass = 0.0;
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-                lc.gasmass = (lc.ptype_sec == 0) ? lc.mass : 0.0;
-#if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
-                if(lc.ptype_sec == 5) {lc.gasmass = (double) P_dev[p].Sink_Mass_Reservoir;}
-#endif
-#endif
-                d_lc[p] = lc;
-            });
-            Kokkos::fence("grav_fill_leaf_cache");
-            gizmo_gpu_check_last_error("grav_fill_leaf_cache", npart_lc);
-            ctx.leaf_cache = d_lc;
-            ctx.leaf_cache_n = npart_lc;
-        }
-    }
-#endif
 #ifdef HERMITE_INTEGRATION
     ctx.hermite = hermite_dev;
 #endif
