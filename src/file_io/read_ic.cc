@@ -845,7 +845,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             for(n = 0; n < pc; n++) {
                 double v = *fp++;
 #ifdef INPUT_READ_STELLA_STARS
-                if(RestartFlag == 0 && P[offset + n].StarIdx > 0 && v != 0 && v != SINGLE_STAR_EVENT_SN_DONE && v != SINGLE_STAR_EVENT_AGB_DONE) {stella_ic_bad_event_bits++; v = 0;}
+                if(RestartFlag == 0 && P[offset + n].StarIdx > 0 && v != 0 && v != (double) SINGLE_STAR_EVENT_SN_DONE && v != (double) SINGLE_STAR_EVENT_AGB_DONE) {stella_ic_bad_event_bits++; v = 0;}
 #endif
                 if(P[offset + n].StarIdx > 0) {SingleStars.event_bits[single_star_slot(P[offset + n].StarIdx)] = (uint8_t) v;}}
             break;
