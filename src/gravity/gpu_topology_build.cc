@@ -716,7 +716,7 @@ extern "C" int gpu_topology_grow_retained_paths(void)
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->len || !soa->father) {printf("gpu_topology_grow_retained_paths: SoA not ready\n"); return 1;}
+    if(!soa || !soa->center || !soa->len || !soa->father) {printf("gpu_topology_grow_retained_paths: SoA not ready\n"); return 1;}
     const int *dni = gpu_peano_walk_domain_node_index();
     if(!dni) {printf("gpu_topology_grow_retained_paths: peano-walk mirror null\n"); return 1;}
 
@@ -729,9 +729,9 @@ extern "C" int gpu_topology_grow_retained_paths(void)
     const int  nret = g_retained_n;
     const int  tbase = All.TreeNodeIndexBase, maxn = MaxNodes;
     const int  ntl = NTopleaves;
-    struct NODE *Nodes_uvm = Nodes;
     const int   *father    = Father;
     int         *pt        = g_particle_topleaf;
+    const Vec3<MyFloat> *soa_center = soa->center;
     MyFloat     *soa_len   = soa->len;
     const int   *soa_father = soa->father;
 
@@ -748,9 +748,10 @@ extern "C" int gpu_topology_grow_retained_paths(void)
         volatile int reached_leaf = 0;
         for(int guard = 0; guard < GIZMO_GPU_MORTON_MAX_DEPTH + 8; guard++) {
             if(no < tbase || no >= tbase + maxn) {break;}
-            Vec3<double> sep = {(double)P_dev[i].Pos[0] - (double)Nodes_uvm[no].center[0],
-                                (double)P_dev[i].Pos[1] - (double)Nodes_uvm[no].center[1],
-                                (double)P_dev[i].Pos[2] - (double)Nodes_uvm[no].center[2]};
+            const int k = no - tbase;
+            Vec3<double> sep = {(double)P_dev[i].Pos[0] - (double)soa_center[k][0],
+                                (double)P_dev[i].Pos[1] - (double)soa_center[k][1],
+                                (double)P_dev[i].Pos[2] - (double)soa_center[k][2]};
             nearest_xyz(sep, -1);
             double reach = fabs(sep[0]);
             if(fabs(sep[1]) > reach) {reach = fabs(sep[1]);}
@@ -758,12 +759,12 @@ extern "C" int gpu_topology_grow_retained_paths(void)
             /* Unconditional: several retained particles can share a node, so reading the length
              * first to decide whether to raise it would be a plain load racing with their atomic
              * writes.  The maximum is already a no-op when the node is wide enough, and this path
-             * only runs for particles that crossed a top-leaf boundary. */
+             * only runs for particles that crossed a top-leaf boundary.  AoS Nodes[].len is
+             * populated from soa->len in gpu_topology_writeback_d_to_aos. */
             const MyFloat need = (MyFloat)(2.0 * reach);
-            Kokkos::atomic_max(&Nodes_uvm[no].len,   need);
-            Kokkos::atomic_max(&soa_len[no - tbase], need);
+            Kokkos::atomic_max(&soa_len[k], need);
             if(no == leaf_node) {reached_leaf = 1; break;}
-            no = soa_father[no - tbase];
+            no = soa_father[k];
         }
         /* The retained top-leaf is an ancestor of this particle's node by construction, so failing to
          * arrive at it means the node chain is not what the build just emitted.  It matters because

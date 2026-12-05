@@ -46,6 +46,8 @@ int gpu_scatter_pseudo_to_soa(void);
 struct gpu_gravity_tree_soa_t;
 struct LETNodeWire;
 void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, const struct LETNodeWire *rec);
+void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t *m, int no_first,
+                                       const struct LETNodeWire *recs, int n);
 
 /* Mirror a single AoS field write into the corresponding SoA
  * slot.  Used by let_unpack_and_install to redirect a local topleaf's

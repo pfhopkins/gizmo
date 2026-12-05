@@ -1127,14 +1127,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s)", timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "");
     cpu_charge(CPU_DOMAIN, measure_time());
 
-    /* update persistent keys for moved particles */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
-#endif
-    for(int k = 0; k < NumPart; k++)
-    {
-        PersistentKey[k] = domain_peano_key(k);
-    }
+    /* Key == PersistentKey is already maintained in lockstep across domain_exchange()
+     * (compaction, non-gas shift, and received keys), so no post-exchange recompute is needed. */
     Key = NULL; /* no longer valid as a mymalloc pointer */
 
     force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
@@ -1975,6 +1969,155 @@ int domain_check_memory_bound(int multipledomains)
 }
 
 
+/* Parallel overlapping shift of P[] and Key[] for surviving non-gas particles in domain_exchange().
+ * Exact equivalent of memmove(P + dst_start, P + src_start, n_move * sizeof(P)) and same for Key. */
+static void domain_shift_non_gas(int dst_start, int src_start, int n_move)
+{
+  if(n_move <= 0 || dst_start == src_start) {return;}
+  const size_t psz = sizeof(struct particle_data), ksz = sizeof(peanokey);
+#ifdef _OPENMP
+  if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_move))
+    {
+      const int right = (dst_start > src_start) ? 1 : 0;
+      const int shift = right ? (dst_start - src_start) : (src_start - dst_start);
+      int nthr = omp_get_max_threads();
+      if(nthr > 1)
+        {
+          if(shift >= n_move)
+            {
+#pragma omp parallel num_threads(nthr)
+              {
+                const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+                const int lo = (int)(((long long) n_move * tid) / nt);
+                const int hi = (int)(((long long) n_move * (tid + 1)) / nt);
+                if(hi > lo)
+                  {
+                    memcpy(P + dst_start + lo, P + src_start + lo, (size_t)(hi - lo) * psz);
+                    memcpy(Key + dst_start + lo, Key + src_start + lo, (size_t)(hi - lo) * ksz);
+                  }
+              }
+              return;
+            }
+          if(shift >= 4096)
+            {
+              /* Zero-allocation parallel disjoint strips of width <= shift. */
+              if(right)
+                {
+                  for(int end = n_move; end > 0; end -= shift)
+                    {
+                      const int start = (end > shift) ? (end - shift) : 0;
+                      const int len = end - start;
+#pragma omp parallel num_threads(nthr)
+                      {
+                        const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+                        const int lo = start + (int)(((long long) len * tid) / nt);
+                        const int hi = start + (int)(((long long) len * (tid + 1)) / nt);
+                        if(hi > lo)
+                          {
+                            memcpy(P + dst_start + lo, P + src_start + lo, (size_t)(hi - lo) * psz);
+                            memcpy(Key + dst_start + lo, Key + src_start + lo, (size_t)(hi - lo) * ksz);
+                          }
+                      }
+                    }
+                }
+              else
+                {
+                  for(int start = 0; start < n_move; start += shift)
+                    {
+                      const int len = (n_move - start > shift) ? shift : (n_move - start);
+#pragma omp parallel num_threads(nthr)
+                      {
+                        const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+                        const int lo = start + (int)(((long long) len * tid) / nt);
+                        const int hi = start + (int)(((long long) len * (tid + 1)) / nt);
+                        if(hi > lo)
+                          {
+                            memcpy(P + dst_start + lo, P + src_start + lo, (size_t)(hi - lo) * psz);
+                            memcpy(Key + dst_start + lo, Key + src_start + lo, (size_t)(hi - lo) * ksz);
+                          }
+                      }
+                    }
+                }
+              return;
+            }
+          /* Small shift (< 4096): save the (nt-1) boundary overlap strips of width `shift`,
+           * then shift every thread's disjoint chunk in parallel in one pass. */
+          int max_nt = n_move / shift;
+          if(max_nt > nthr) {max_nt = nthr;}
+          if(max_nt > 1)
+            {
+              try
+                {
+                  const size_t save_n = (size_t)(max_nt - 1) * (size_t) shift;
+                  std::vector<struct particle_data> save_P(save_n);
+                  std::vector<peanokey> save_K(save_n);
+#pragma omp parallel num_threads(max_nt)
+                  {
+                    const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+                    const int c0 = (int)(((long long) n_move * tid) / nt);
+                    const int c1 = (int)(((long long) n_move * (tid + 1)) / nt);
+                    if(right)
+                      {
+                        if(tid < nt - 1)
+                          {
+                            const size_t soff = (size_t) tid * (size_t) shift;
+                            memcpy(save_P.data() + soff, P + src_start + c1 - shift, (size_t) shift * psz);
+                            memcpy(save_K.data() + soff, Key + src_start + c1 - shift, (size_t) shift * ksz);
+                          }
+#pragma omp barrier
+                        const int body = (tid < nt - 1) ? (c1 - c0 - shift) : (c1 - c0);
+                        if(body > 0)
+                          {
+                            memmove(P + dst_start + c0, P + src_start + c0, (size_t) body * psz);
+                            memmove(Key + dst_start + c0, Key + src_start + c0, (size_t) body * ksz);
+                          }
+#pragma omp barrier
+                        if(tid < nt - 1)
+                          {
+                            const size_t soff = (size_t) tid * (size_t) shift;
+                            memcpy(P + src_start + c1, save_P.data() + soff, (size_t) shift * psz);
+                            memcpy(Key + src_start + c1, save_K.data() + soff, (size_t) shift * ksz);
+                          }
+                      }
+                    else
+                      {
+                        if(tid > 0)
+                          {
+                            const size_t soff = (size_t)(tid - 1) * (size_t) shift;
+                            memcpy(save_P.data() + soff, P + src_start + c0, (size_t) shift * psz);
+                            memcpy(save_K.data() + soff, Key + src_start + c0, (size_t) shift * ksz);
+                          }
+#pragma omp barrier
+                        const int off = (tid > 0) ? shift : 0;
+                        const int body = (c1 - c0) - off;
+                        if(body > 0)
+                          {
+                            memmove(P + dst_start + c0 + off, P + src_start + c0 + off, (size_t) body * psz);
+                            memmove(Key + dst_start + c0 + off, Key + src_start + c0 + off, (size_t) body * ksz);
+                          }
+#pragma omp barrier
+                        if(tid > 0)
+                          {
+                            const size_t soff = (size_t)(tid - 1) * (size_t) shift;
+                            memcpy(P + dst_start + c0, save_P.data() + soff, (size_t) shift * psz);
+                            memcpy(Key + dst_start + c0, save_K.data() + soff, (size_t) shift * ksz);
+                          }
+                      }
+                  }
+                  return;
+                }
+              catch(const std::bad_alloc &)
+                {
+                  /* Fall through to zero-allocation serial memmove below. */
+                }
+            }
+        }
+    }
+#endif
+  memmove(P + dst_start, P + src_start, (size_t) n_move * psz);
+  memmove(Key + dst_start, Key + src_start, (size_t) n_move * ksz);
+}
+
 void domain_exchange(void)
 {
   if(ghost_require_no_live_pool_for_layout_change("domain_exchange")) {return;}
@@ -2211,8 +2354,7 @@ void domain_exchange(void)
           const int final_other_start = new_N_gas + (int) count_get_gas;
           if(final_other_start != old_N_gas && n_other_keep > 0)
             {
-              memmove(P + final_other_start, P + old_N_gas, (size_t) n_other_keep * sizeof(struct particle_data));
-              memmove(Key + final_other_start, Key + old_N_gas, (size_t) n_other_keep * sizeof(peanokey));
+              domain_shift_non_gas(final_other_start, old_N_gas, n_other_keep);
             }
           N_gas = new_N_gas;
           NumPart = new_N_gas + n_other_keep;
@@ -2263,8 +2405,7 @@ void domain_exchange(void)
     }
   else if(count_get_gas > 0 && NumPart > N_gas)
     {
-      memmove(P + N_gas + count_get_gas, P + N_gas, (size_t)(NumPart - N_gas) * sizeof(struct particle_data));
-      memmove(Key + N_gas + count_get_gas, Key + N_gas, (size_t)(NumPart - N_gas) * sizeof(peanokey));
+      domain_shift_non_gas(N_gas + (int) count_get_gas, N_gas, NumPart - N_gas);
     }
 #else
   for(n = 0; n < NumPart; n++)
@@ -2382,7 +2523,7 @@ void domain_exchange(void)
        * 32 partner transfers concurrently while preserving exact tag/peer matching. Any rare
        * single-pair message exceeding the agreed single-call byte cap falls back to chunked Sendrecv. */
       const size_t max_nb_bytes = (size_t) cap_min;
-      constexpr int shift_window = 32;
+      constexpr int shift_window = 128;
       MPI_Request reqs[shift_window * 10];
       int nreqs = 0;
       int any_oversized = 0;

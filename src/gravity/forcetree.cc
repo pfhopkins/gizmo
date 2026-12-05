@@ -975,24 +975,11 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
             fflush(stdout);
             return FORCE_TREEBUILD_HARD_FAILURE;
         }
-        int topnode_end = numnodes;
         numnodes = new_numnodes;
 
-        /* Writeback GPU-built suns / center / len to AoS for the FULL range
-         * (0..numnodes), not just the new BFS nodes (topnode_end..numnodes).
-         * The topleaf nodes (0..topnode_end) have their soa->suns_backup entries
-         * updated by BFS to hold the local-particle subtree root indices.
-         * Without flushing these back to AoS, force_update_node_recursive reads
-         * the stale (uninitialized) topleaf suns, never reaches local particles,
-         * and Father[i] is never set -- causing an infinite loop in
-         * setup_smoothinglengths which walks Nodes[Father[i]].u.d.father. */
-        if(gpu_topology_writeback_to_aos(0, numnodes) != 0)
-        {
-            printf("force_treebuild_single: rank %d could not write the built topology back to the node array.\n"
-                   "That is not a shortage of tree nodes, so the build is not retried larger.\n", ThisTask);
-            fflush(stdout);
-            return FORCE_TREEBUILD_HARD_FAILURE;
-        }
+        /* Skip writing build-time u.suns to AoS: force_update_node_recursive is retired,
+         * all finalize passes read SoA suns_backup/center/len directly, and
+         * gpu_topology_writeback_d_to_aos writes center/len/sibling/father to AoS in one pass. */
     }
 
     /* now compute the multipole moments recursively */

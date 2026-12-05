@@ -156,7 +156,8 @@ static inline void force_soa_mark_kick(int no, MyFloat vmax_aos)
     const int k = force_soa_raise_vmax(no, vmax_aos);
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(k < 0 || !soa->bitflags) {return;}
-    soa->bitflags[k] |= (1u << BITFLAG_NODEHASBEENKICKED);
+    const unsigned int bit = (1u << BITFLAG_NODEHASBEENKICKED);
+    if((soa->bitflags[k] & bit) == 0u) {soa->bitflags[k] |= bit;}
 }
 
 void force_kick_node(int i, Vec3<MyDouble>& dp)
@@ -665,37 +666,47 @@ void force_finish_kick_nodes(void)
         if(slot >= 0) {kick_accumulate(acc[slot], rec_all[i].kick);}
       }
 
+    /* Propagate child sums into ancestor accumulators in descending node-index
+     * (children-before-parent) order first, so the subsequent per-node drift,
+     * Extnodes/Nodes update, and SoA mirror update touch completely distinct
+     * nodes and can run in parallel across host threads. */
     for(int k = 0; k < nuniq; k++)
       {
-        no = uniq[k];
-        force_drift_node(no, All.Ti_Current);
-        Extnodes[no].dp[0] += acc[k].dp[0];
-        Extnodes[no].dp[1] += acc[k].dp[1];
-        Extnodes[no].dp[2] += acc[k].dp[2];
+        const int father_slot = marked_top_level_slot(node_slot, Nodes[uniq[k]].u.d.father);
+        if(father_slot >= 0) {kick_accumulate(acc[father_slot], acc[k]);}
+      }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nuniq >= 256)
+#endif
+    for(int k = 0; k < nuniq; k++)
+      {
+        const int nk = uniq[k];
+        force_drift_node(nk, All.Ti_Current);
+        Extnodes[nk].dp[0] += acc[k].dp[0];
+        Extnodes[nk].dp[1] += acc[k].dp[1];
+        Extnodes[nk].dp[2] += acc[k].dp[2];
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-        Extnodes[no].rt_source_lum_dp[0] += acc[k].rt_dp[0];
-        Extnodes[no].rt_source_lum_dp[1] += acc[k].rt_dp[1];
-        Extnodes[no].rt_source_lum_dp[2] += acc[k].rt_dp[2];
+        Extnodes[nk].rt_source_lum_dp[0] += acc[k].rt_dp[0];
+        Extnodes[nk].rt_source_lum_dp[1] += acc[k].rt_dp[1];
+        Extnodes[nk].rt_source_lum_dp[2] += acc[k].rt_dp[2];
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-        Extnodes[no].dp_dm[0] += acc[k].dp_dm[0];
-        Extnodes[no].dp_dm[1] += acc[k].dp_dm[1];
-        Extnodes[no].dp_dm[2] += acc[k].dp_dm[2];
+        Extnodes[nk].dp_dm[0] += acc[k].dp_dm[0];
+        Extnodes[nk].dp_dm[1] += acc[k].dp_dm[1];
+        Extnodes[nk].dp_dm[2] += acc[k].dp_dm[2];
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-        for(int d = 0; d < 3; d++) {Extnodes[no].sink_dp[d] += acc[k].sink_dp[d];}
+        for(int d = 0; d < 3; d++) {Extnodes[nk].sink_dp[d] += acc[k].sink_dp[d];}
 #endif
-        if(Extnodes[no].vmax < acc[k].vmax)
-          Extnodes[no].vmax = acc[k].vmax;
+        if(Extnodes[nk].vmax < acc[k].vmax)
+          Extnodes[nk].vmax = acc[k].vmax;
         /* The MERGED cross-rank value, not this rank's contribution: this site runs on
            BOTH kick routes (gpu_force_update.cc:279 calls it too), so it is where the
            top-level set gets its final answer. */
-        force_soa_mark_kick(no, Extnodes[no].vmax);
-        Nodes[no].u.d.bitflags |= (1 << BITFLAG_NODEHASBEENKICKED);
-        Extnodes[no].Ti_lastkicked = All.Ti_Current;
-
-        const int father_slot = marked_top_level_slot(node_slot, Nodes[no].u.d.father);
-        if(father_slot >= 0) {kick_accumulate(acc[father_slot], acc[k]);}
+        force_soa_mark_kick(nk, Extnodes[nk].vmax);
+        Nodes[nk].u.d.bitflags |= (1 << BITFLAG_NODEHASBEENKICKED);
+        Extnodes[nk].Ti_lastkicked = All.Ti_Current;
       }
 
     myfree(acc);

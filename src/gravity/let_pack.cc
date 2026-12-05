@@ -580,6 +580,8 @@ static void let_refresh_open_constants(void)
  * give each worker its own, since the cover is rebuilt per destination and its leaf array is
  * partitioned in place.  The buffers persist between packs so a destination reuses the previous
  * one's storage instead of reallocating. */
+struct let_kw { int key; int wire; };
+
 struct LETPackContext {
     struct LETCoverNode *cover;          /* AABB-tree nodes, root at index 0 */
     int                  cover_cap;
@@ -603,6 +605,9 @@ struct LETPackContext {
      * destination this worker takes, grown as the largest needs, and released after the packs. */
     struct LETNodeWire *scratch;
     int                 scratch_cap;
+    /* Reusable per-worker sender->wire map for let_relabel_subtree; grown on demand and released after packs. */
+    struct let_kw      *relabel_map;
+    int                 relabel_map_cap;
     /* the kind byte of each record of the destination being encoded */
     unsigned char *wire_kinds;   size_t wire_kinds_cap;
     /* storage this pack released when it finished (reported to the memory ledger after its growth) */
@@ -1103,14 +1108,91 @@ static void let_emit_particle_leaf_from_src(int p_idx, const moment_particle_src
 #endif
 }
 
-/* The single-particle leaf, composed from the two halves above. */
+/* Wait-free per-exchange lazy cache of synthesized single-particle leaf wires.
+ * Active only during the destination pack loop in let_run_exchange() when ample arena room is free;
+ * avoids re-evaluating particle_motion_speed_bound / ForceSoftening / RT source luminosity and moment
+ * synthesis for particles exported to many destination ranks. */
+struct LETLeafCache {
+    unsigned char      *state;   /* [n]: 0=empty, 1=filling, 2=ready */
+    struct LETNodeWire *wire;    /* [n]: cached leaf wire with sibling/nextnode = LET_WIRE_EXIT */
+    int                 n;
+};
+static struct LETLeafCache g_let_leaf_cache = {NULL, NULL, 0};
+
+static inline void let_leaf_cache_publish(int p_idx, const struct LETNodeWire *w)
+{
+    if(!g_let_leaf_cache.wire || p_idx < 0 || p_idx >= g_let_leaf_cache.n) {return;}
+    unsigned char expected = 0;
+    if(__atomic_compare_exchange_n(&g_let_leaf_cache.state[p_idx], &expected, (unsigned char) 1,
+                                   false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    {
+        g_let_leaf_cache.wire[p_idx] = *w;
+        g_let_leaf_cache.wire[p_idx].node.u.d.sibling  = LET_WIRE_EXIT;
+        g_let_leaf_cache.wire[p_idx].node.u.d.nextnode = LET_WIRE_EXIT;
+        __atomic_store_n(&g_let_leaf_cache.state[p_idx], (unsigned char) 2, __ATOMIC_RELEASE);
+    }
+}
+
+/* The single-particle leaf, composed from the two halves above (with wait-free lazy cache). */
 static void let_synthesize_particle_leaf(int p_idx, int sib_terminator_sentinel,
                                           struct LETNodeWire *w)
 {
+    if(g_let_leaf_cache.wire && p_idx >= 0 && p_idx < g_let_leaf_cache.n)
+    {
+        const unsigned char st = __atomic_load_n(&g_let_leaf_cache.state[p_idx], __ATOMIC_ACQUIRE);
+        if(st == 2)
+        {
+            *w = g_let_leaf_cache.wire[p_idx];
+            w->node.u.d.sibling  = sib_terminator_sentinel;
+            w->node.u.d.nextnode = sib_terminator_sentinel;
+            return;
+        }
+        if(st == 0)
+        {
+            unsigned char expected = 0;
+            if(__atomic_compare_exchange_n(&g_let_leaf_cache.state[p_idx], &expected, (unsigned char) 1,
+                                           false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            {
+                moment_particle_src<MyFloat> src;
+                let_fill_particle_src(p_idx, &src);
+                let_emit_particle_leaf_from_src(p_idx, &src, LET_WIRE_EXIT, &g_let_leaf_cache.wire[p_idx]);
+                __atomic_store_n(&g_let_leaf_cache.state[p_idx], (unsigned char) 2, __ATOMIC_RELEASE);
+                *w = g_let_leaf_cache.wire[p_idx];
+                w->node.u.d.sibling  = sib_terminator_sentinel;
+                w->node.u.d.nextnode = sib_terminator_sentinel;
+                return;
+            }
+        }
+    }
     moment_particle_src<MyFloat> src;
     let_fill_particle_src(p_idx, &src);
     let_emit_particle_leaf_from_src(p_idx, &src, sib_terminator_sentinel, w);
 }
+
+#if TREE_LEAF_BUCKET_SIZE > 1
+/* Wait-free per-exchange lazy cache of multi-particle leaf bucket aggregates (keyed by head particle).
+ * Capped at LET_BUCKET_CACHE_MAX_MEMBERS so arbitrary compile-time TREE_LEAF_BUCKET_SIZE values never
+ * bloat cache entries; larger buckets fall through cleanly to on-the-fly emission. */
+enum { LET_BUCKET_CACHE_MAX_MEMBERS = 16 };
+struct LETBucketCacheEntry {
+    int                parent_no;
+    int                sib_terminator;
+    int                n;
+    int                boundary;
+    int                members[LET_BUCKET_CACHE_MAX_MEMBERS];
+    double             cen[3];
+    double             len;
+    struct LETNodeWire cand;
+};
+struct LETBucketCache {
+    int                        *slot;      /* [n_part]: -1=empty, -2=filling, >=0=pool index */
+    struct LETBucketCacheEntry *pool;      /* [pool_cap] */
+    int                         n_part;
+    int                         pool_cap;
+    int                         pool_used;
+};
+static struct LETBucketCache g_let_bucket_cache = {NULL, NULL, 0, 0, 0};
+#endif
 
 #if TREE_LEAF_BUCKET_SIZE > 1
 /* ----------------------------------------------------------------------
@@ -1367,6 +1449,49 @@ static int let_emit_leaf_group(struct LETPackContext *pk, int no, int child, int
                                struct LETNodeWire **buf, int *count, int *capacity,
                                int *first_wire, int *last_wire, int *next_child)
 {
+    int bidx = -1;
+    if(g_let_bucket_cache.slot && child >= 0 && child < g_let_bucket_cache.n_part)
+    {
+        bidx = __atomic_load_n(&g_let_bucket_cache.slot[child], __ATOMIC_ACQUIRE);
+        if(bidx >= 0)
+        {
+            const struct LETBucketCacheEntry *e = &g_let_bucket_cache.pool[bidx];
+            if(e->parent_no == no && e->sib_terminator == sib_terminator)
+            {
+                int cand_nsink = 0;
+#if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
+                cand_nsink = e->cand.node.N_SINK;
+#endif
+                const double cand_len_decide = let_aggregate_len_over_tree_lifetime(&e->cand, e->len);
+                const int cand_essential = let_node_essential_for_rank(pk, e->cen[0], e->cen[1], e->cen[2],
+                        (double) e->cand.node.u.d.s[0], (double) e->cand.node.u.d.s[1], (double) e->cand.node.u.d.s[2],
+                        cand_len_decide, (double) e->cand.node.u.d.mass, (double) e->cand.node.maxsoft, cand_nsink);
+                if(!cand_essential)
+                {
+                    grow_wire_buf(pk, buf, *count + 1, capacity);
+                    if(pk->pack_oom) return -1;
+                    *first_wire = *last_wire = (*count)++;
+                    (*buf)[*first_wire] = e->cand;
+                }
+                else
+                {
+                    grow_wire_buf(pk, buf, *count + e->n, capacity);
+                    if(pk->pack_oom) return -1;
+                    *first_wire = *count;
+                    for(int m = 0; m < e->n; m++)
+                    {
+                        const int wi = (*count)++;
+                        let_synthesize_particle_leaf(e->members[m], LET_WIRE_EXIT, &(*buf)[wi]);
+                        if(m > 0) {(*buf)[wi - 1].node.u.d.sibling = wi;}
+                        *last_wire = wi;
+                    }
+                }
+                *next_child = e->boundary;
+                return 1;
+            }
+        }
+    }
+
     int slot = -1, boundary = -1, n = 0;
     if(let_bucket_scratch_ready(pk))
     {
@@ -1392,6 +1517,33 @@ static int let_emit_leaf_group(struct LETPackContext *pk, int no, int child, int
 
     struct LETNodeWire cand;
     let_build_bucket_aggregate(pk, n, child, cen, len, &cand);
+
+    /* Publish into the wait-free bucket cache so later destinations skip member gathering & aggregation. */
+    if(g_let_bucket_cache.slot && bidx == -1 && child >= 0 && child < g_let_bucket_cache.n_part
+       && n <= LET_BUCKET_CACHE_MAX_MEMBERS)
+    {
+        int expected = -1;
+        if(__atomic_compare_exchange_n(&g_let_bucket_cache.slot[child], &expected, -2,
+                                       false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        {
+            const int pidx = __atomic_fetch_add(&g_let_bucket_cache.pool_used, 1, __ATOMIC_RELAXED);
+            if(pidx < g_let_bucket_cache.pool_cap)
+            {
+                struct LETBucketCacheEntry *e = &g_let_bucket_cache.pool[pidx];
+                e->parent_no = no; e->sib_terminator = sib_terminator;
+                e->n = n; e->boundary = boundary;
+                for(int m = 0; m < n; m++) {e->members[m] = pk->member_idx[m];}
+                e->cen[0] = cen[0]; e->cen[1] = cen[1]; e->cen[2] = cen[2];
+                e->len = len;
+                e->cand = cand;
+                __atomic_store_n(&g_let_bucket_cache.slot[child], pidx, __ATOMIC_RELEASE);
+            }
+            else
+            {
+                __atomic_store_n(&g_let_bucket_cache.slot[child], -1, __ATOMIC_RELEASE);
+            }
+        }
+    }
 
     int cand_nsink = 0;
 #if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
@@ -1425,6 +1577,7 @@ static int let_emit_leaf_group(struct LETPackContext *pk, int no, int child, int
             const int wi = (*count)++;
             let_emit_particle_leaf_from_src(pk->member_idx[m], &pk->member_src[m],
                                             LET_WIRE_EXIT, &(*buf)[wi]);
+            let_leaf_cache_publish(pk->member_idx[m], &(*buf)[wi]);
             if(m > 0) {(*buf)[wi - 1].node.u.d.sibling = wi;}
             *last_wire = wi;
         }
@@ -1706,12 +1859,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
  * never reconstructs sender topology: install rebases wire -> slot_base+wire and
  * maps LET_WIRE_EXIT -> the local topleaf's continuation.
  * ---------------------------------------------------------------------- */
-struct let_kw { int key; int wire; };
-static int let_kw_cmp(const void *a, const void *b)
-{
-    int ka = ((const struct let_kw *)a)->key, kb = ((const struct let_kw *)b)->key;
-    return (ka > kb) - (ka < kb);
-}
+static inline bool let_kw_less(const struct let_kw &a, const struct let_kw &b) {return a.key < b.key;}
 
 /* Resolve a sender continuation index `x` to a subtree-local wire index or
  * LET_WIRE_EXIT, mirroring the pack walk's skip of unshipped pseudo/foreign
@@ -1725,10 +1873,9 @@ static int let_resolve_continuation(int x, int topleaf_term,
     while(++guard < bound)
     {
         if(x < 0 || x == topleaf_term) return LET_WIRE_EXIT;          /* the true subtree exit */
-        struct let_kw probe; probe.key = x;
-        const struct let_kw *hit = (const struct let_kw *)
-            bsearch(&probe, map, map_n, sizeof(struct let_kw), let_kw_cmp);
-        if(hit) return hit->wire;                                     /* shipped -> wire (incl synth leaf) */
+        struct let_kw probe; probe.key = x; probe.wire = 0;
+        const struct let_kw *hit = std::lower_bound(map, map + map_n, probe, let_kw_less);
+        if(hit != map + map_n && hit->key == x) return hit->wire;     /* shipped -> wire (incl synth leaf) */
         /* x is a non-shipped continuation; classify by EXPLICIT range (this is topology-repair
          * code -- an unclassifiable positive index must abort, never index Nodes[] blindly). */
         if(x >= 0 && x < All.TreeParticleSlots)
@@ -1759,20 +1906,41 @@ static int let_resolve_continuation(int x, int topleaf_term,
     return LET_WIRE_EXIT;
 }
 
-/* RELABEL a just-emitted topleaf subtree [lo_w,hi_w): build the sender->wire map
- * and resolve every encoded sibling terminator to a wire index / LET_WIRE_EXIT.
- * map_scratch is caller-owned, sized >= (hi_w-lo_w). */
-static void let_relabel_subtree(struct LETNodeWire *buf, int lo_w, int hi_w,
-                                int topleaf_term, struct let_kw *map_scratch)
+/* RELABEL a just-emitted topleaf subtree [lo_w,hi_w): scan for encoded edges first so
+ * subtrees with no encoded sibling continuations never allocate or sort the map. */
+static int let_relabel_subtree(struct LETPackContext *pk, struct LETNodeWire *buf, int lo_w, int hi_w,
+                               int topleaf_term)
 {
-    int n = hi_w - lo_w;
+    int has_encoded = 0;
+    for(int w = lo_w; w < hi_w; w++)
+    {
+        if(LET_EDGE_SENTINEL_IS_ENCODED(buf[w].node.u.d.sibling)) {has_encoded = 1; break;}
+    }
+    if(!has_encoded) {return 0;}
+    const int n = hi_w - lo_w;
+    if(pk->relabel_map_cap < n)
+    {
+        int new_cap = (pk->relabel_map_cap > 0) ? pk->relabel_map_cap : 1024;
+        while(new_cap < n) {new_cap = (new_cap <= INT_MAX / 2) ? (new_cap * 2) : n;}
+        struct let_kw *nm = (struct let_kw *) realloc(pk->relabel_map, (size_t) new_cap * sizeof(struct let_kw));
+        if(!nm)
+        {
+            pk->wire_failed_bytes += (long long)(new_cap - pk->relabel_map_cap) * (long long) sizeof(struct let_kw);
+            pk->pack_oom = 1;
+            return -1;
+        }
+        pk->wire_grow_bytes += (long long)(new_cap - pk->relabel_map_cap) * (long long) sizeof(struct let_kw);
+        pk->relabel_map = nm;
+        pk->relabel_map_cap = new_cap;
+    }
+    struct let_kw *map_scratch = pk->relabel_map;
     for(int i = 0; i < n; i++)
     {
         int rid = buf[lo_w + i].remote_id;
         map_scratch[i].key  = (rid < 0) ? (-1 - rid) : rid;   /* synth leaf -> particle index; node -> node index */
         map_scratch[i].wire = lo_w + i;
     }
-    qsort(map_scratch, n, sizeof(struct let_kw), let_kw_cmp);
+    std::sort(map_scratch, map_scratch + n, let_kw_less);
     for(int w = lo_w; w < hi_w; w++)
     {
         int sib = buf[w].node.u.d.sibling;
@@ -1781,6 +1949,7 @@ static void let_relabel_subtree(struct LETNodeWire *buf, int lo_w, int hi_w,
                 let_resolve_continuation(LET_EDGE_SENTINEL_DECODE(sib), topleaf_term, map_scratch, n, lo_w, hi_w);
         /* nextnode is never encoded: it is either a plain first-child wire index or LET_WIRE_EXIT. */
     }
+    return 0;
 }
 
 /* ----------------------------------------------------------------------
@@ -2137,13 +2306,9 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
         int subtree_count = count - wire_offset_before;
         if(subtree_count > 0)
         {
-            /* RELABEL: the subtree is fully emitted, so resolve every encoded sibling
-             * terminator to a wire index (incl. synth-leaf particles) or LET_WIRE_EXIT.
-             * After this, the wire graph is self-contained: install only rebases indices. */
-            struct let_kw *map_scratch = (struct let_kw *) malloc((size_t)subtree_count * sizeof(struct let_kw));
-            if(!map_scratch) { pk->pack_oom = 1; goto pack_oom_bail; }
-            let_relabel_subtree(*out_buf, wire_offset_before, count, sib_term, map_scratch);
-            free(map_scratch);
+            /* RELABEL: resolve encoded sibling terminators using the worker's reusable map
+             * (only allocated/sorted when encoded edges are present). */
+            if(let_relabel_subtree(pk, *out_buf, wire_offset_before, count, sib_term) != 0) {goto pack_oom_bail;}
 
             grow_hdr_buf(pk, out_hdr_buf, hdr_count + 1, out_hdr_capacity);
             if(pk->pack_oom) goto pack_oom_bail;   /* realloc failed: ship nothing for R */
@@ -2886,51 +3051,63 @@ static int let_wire_plan_stream(const unsigned char *stream, int rcount, int run
  * local topleaf continuation (left as it is in a block no header covers).  Returns 0 on a record that cannot be
  * decoded or holds a link that is neither; the failing record and its raw links go to *bad_j, *bad_sib, *bad_next
  * when asked for (the caller's report, after the parallel pass). */
+enum { LET_DECODE_SOA_BATCH = 32 };
+
 template <class Sink>
 static int let_wire_decode_block(const struct let_decode_block &b, Sink &sink,
                                  int *bad_j = NULL, int *bad_sib = NULL, int *bad_next = NULL)
 {
     let_wire_reader rd = {b.payload, b.end, 0};
-    for(int j = b.j0; j < b.j1; j++)
+    struct LETNodeWire batch[LET_DECODE_SOA_BATCH];
+    for(int j0 = b.j0; j0 < b.j1; j0 += LET_DECODE_SOA_BATCH)
     {
-        struct LETNodeWire rec;
-        if(bad_j) {*bad_j = j;}
-        if(!let_wire_decode(b.kinds[j], rd, &rec)) {return 0;}
-        int &sib = rec.node.u.d.sibling, &next = rec.node.u.d.nextnode;
-        const int sib_ok  = (sib == LET_WIRE_EXIT)  || (sib >= b.lo && sib < b.hi);
-        const int next_ok = (next == LET_WIRE_EXIT) || (next >= b.lo && next < b.hi);
-        if(!sib_ok || !next_ok)
+        const int bn = ((b.j1 - j0) < LET_DECODE_SOA_BATCH) ? (b.j1 - j0) : LET_DECODE_SOA_BATCH;
+        for(int q = 0; q < bn; q++)
         {
-            if(bad_sib) {*bad_sib = sib;}
-            if(bad_next) {*bad_next = next;}
-            return 0;
+            const int j = j0 + q;
+            struct LETNodeWire &rec = batch[q];
+            if(bad_j) {*bad_j = j;}
+            if(!let_wire_decode(b.kinds[j], rd, &rec)) {return 0;}
+            int &sib = rec.node.u.d.sibling, &next = rec.node.u.d.nextnode;
+            const int sib_ok  = (sib == LET_WIRE_EXIT)  || (sib >= b.lo && sib < b.hi);
+            const int next_ok = (next == LET_WIRE_EXIT) || (next >= b.lo && next < b.hi);
+            if(!sib_ok || !next_ok)
+            {
+                if(bad_sib) {*bad_sib = sib;}
+                if(bad_next) {*bad_next = next;}
+                return 0;
+            }
+            sib  = (sib == LET_WIRE_EXIT)  ? b.exit_to : b.slot_base + sib;
+            next = (next == LET_WIRE_EXIT) ? b.exit_to : b.slot_base + next;
         }
-        sib  = (sib == LET_WIRE_EXIT)  ? b.exit_to : b.slot_base + sib;
-        next = (next == LET_WIRE_EXIT) ? b.exit_to : b.slot_base + next;
-        sink.put(b.slot_base + j, rec);
+        sink.put_batch(b.slot_base + j0, batch, bn);
     }
     return 1;
 }
 
 /* A destination that keeps nothing: re-decoding the failed block through it names the failing record. */
 struct let_discard_sink {
-    void put(int, const struct LETNodeWire &) const {}
+    void put_batch(int, const struct LETNodeWire *, int) const {}
 };
 
-/* Decode every block, in parallel: each record lands in its own slot, so the result is the same however the
- * work is split.  Returns the lowest failing block (so what is reported does not depend on thread timing),
- * or -1.  The loop's end is a barrier: every record is in before the caller touches any of them. */
+/* Decode every per-sender block vector directly in parallel without flattening into a duplicate array.
+ * Returns the lowest failing global block index (in ascending sender order), or -1. */
 template <class Sink>
-static long long let_wire_decode_blocks(const std::vector<struct let_decode_block> &blocks, Sink &sink)
+static long long let_wire_decode_blocks_sharded(const std::vector<std::vector<struct let_decode_block>> &sender_blocks,
+                                                const std::vector<long long> &sender_block_off,
+                                                long long total_blocks, Sink &sink)
 {
     long long first_bad = LLONG_MAX;
-    const long long nb = (long long) blocks.size();
+    const int n_senders = (int) sender_blocks.size();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
-    for(long long k = 0; k < nb; k++)
+    for(long long k = 0; k < total_blocks; k++)
     {
-        if(!let_wire_decode_block(blocks[(size_t) k], sink))
+        auto it = std::upper_bound(sender_block_off.begin(), sender_block_off.begin() + n_senders + 1, k);
+        const int r = (int)(it - sender_block_off.begin()) - 1;
+        const size_t loc = (size_t)(k - sender_block_off[(size_t) r]);
+        if(!let_wire_decode_block(sender_blocks[(size_t) r][loc], sink))
         {
 #ifdef _OPENMP
 #pragma omp critical(let_wire_decode_fail)
@@ -2941,28 +3118,35 @@ static long long let_wire_decode_blocks(const std::vector<struct let_decode_bloc
     return (first_bad == LLONG_MAX) ? -1 : first_bad;
 }
 
-/* The install destination: a decoded record into its node slot, its foreign-leaf identity sidecar (at
- * foreign_slot = no - (TreeNodeIndexBase+MaxNodes), NOT the SoA index no-TreeNodeIndexBase; non-leaf records
- * carry leaf_tag 0), and the GPU mirror of both. */
+/* The install destination: a decoded batch into AoS node slots, the foreign-leaf identity sidecar,
+ * and field-by-field SoA mirror publication so host->HBM writes coalesce into cache-line bursts. */
 struct let_install_sink {
     struct gpu_gravity_tree_soa_t *mirror;
-    void put(int abs_idx, const struct LETNodeWire &rec) const
+    void put(int abs_idx, const struct LETNodeWire &rec) const {put_batch(abs_idx, &rec, 1);}
+    void put_batch(int abs_first, const struct LETNodeWire *recs, int n) const
     {
-        Nodes[abs_idx]    = rec.node;
-        Extnodes[abs_idx] = rec.extnode;
-        const int foreign_slot = abs_idx - (All.TreeNodeIndexBase + MaxNodes);
-        if(ForeignLeafTag && foreign_slot >= 0 && foreign_slot < AllocatedForeignNodes)
+        const int foreign_base = All.TreeNodeIndexBase + MaxNodes;
+        const int g_rid_n = (int) g_foreign_remote_id.size();
+        for(int q = 0; q < n; q++)
         {
-            ForeignLeafTag[foreign_slot]  = rec.leaf_tag;
-            ForeignLeafType[foreign_slot] = rec.leaf_type;
-            ForeignLeafZeta[foreign_slot] = rec.leaf_ags_zeta;
-            ForeignLeafSoft[foreign_slot] = rec.leaf_force_softening;
-            if(foreign_slot < (int) g_foreign_remote_id.size()) {g_foreign_remote_id[(size_t) foreign_slot] = rec.remote_id;}
+            const int abs_idx = abs_first + q;
+            const struct LETNodeWire &rec = recs[q];
+            Nodes[abs_idx]    = rec.node;
+            Extnodes[abs_idx] = rec.extnode;
+            const int foreign_slot = abs_idx - foreign_base;
+            if(ForeignLeafTag && foreign_slot >= 0 && foreign_slot < AllocatedForeignNodes)
+            {
+                ForeignLeafTag[foreign_slot]  = rec.leaf_tag;
+                ForeignLeafType[foreign_slot] = rec.leaf_type;
+                ForeignLeafZeta[foreign_slot] = rec.leaf_ags_zeta;
+                ForeignLeafSoft[foreign_slot] = rec.leaf_force_softening;
+                if(foreign_slot < g_rid_n) {g_foreign_remote_id[(size_t) foreign_slot] = rec.remote_id;}
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
-            if(ForeignLeafID && foreign_slot < ForeignLeafIDCap) {ForeignLeafID[foreign_slot] = rec.leaf_id;}
+                if(ForeignLeafID && foreign_slot < ForeignLeafIDCap) {ForeignLeafID[foreign_slot] = rec.leaf_id;}
 #endif
+            }
         }
-        if(mirror) {gpu_mirror_publish_imported_node(mirror, abs_idx, &rec);}
+        if(mirror) {gpu_mirror_publish_imported_batch(mirror, abs_first, recs, n);}
     }
 };
 
@@ -2975,16 +3159,35 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
                                        int recv_hdr_count_total,
                                        const int *foreign_slot_prefix)
 {
-    /* Pass 1: check every sender's stream and cut it into blocks (one byte per record, in order), then
-     * decode all blocks of all senders in parallel -- each record decoded, its links checked against its subtree
-     * and resolved, stored and mirrored in one visit.  The stream is its record count of kind bytes, then
-     * the records, then zero padding to the end of its last unit; anything else -- an unknown kind, a
-     * record running past the stream, unexplained bytes at its end -- is a malformed exchange, which every
-     * rank then stops on together through the status. */
-    std::vector<struct let_decode_block> blocks;
+    /* Pass 1: validate sender metadata, plan each sender's stream into blocks in parallel,
+     * and decode directly from per-sender vectors (no duplicate flattened block array). */
     {
+        std::vector<const unsigned char *> sender_stream;
+        std::vector<const struct LETSubtreeHeader *> sender_hdrs;
+        std::vector<int> sender_slot_base;
+        std::vector<std::vector<struct let_decode_block>> sender_blocks;
+        std::vector<int> sender_bad;
+        std::vector<long long> sender_block_off;
+        try
+        {
+            sender_stream.assign((size_t) NTask, NULL);
+            sender_hdrs.assign((size_t) NTask, NULL);
+            sender_slot_base.assign((size_t) NTask, 0);
+            sender_blocks.resize((size_t) NTask);
+            sender_bad.assign((size_t) NTask, 0);
+            sender_block_off.assign((size_t) NTask + 1, 0);
+        }
+        catch(const std::bad_alloc &)
+        {
+            printf("LET install: rank %d out of host memory planning decode blocks (%d senders); stopping.\n",
+                   ThisTask, NTask);
+            fflush(stdout);
+            return LET_UNPACK_INTERNAL;
+        }
+
         size_t unit_off = 0;  /* running offset into recv_buf, in stream units (per-sender) */
         int hdr_scan = 0;     /* running offset into recv_hdr_buf (per-sender) */
+        int n_active_senders = 0;
         for(int r = 0; r < NTask; r++)
         {
             const int rcount = recv_count_per_rank[r], runits = recv_units_per_rank[r], hcount = recv_hdr_count_per_rank[r];
@@ -2995,13 +3198,12 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
                 fflush(stdout);
                 return LET_UNPACK_INTERNAL;
             }
-            const unsigned char *stream = recv_buf + unit_off * LET_WIRE_UNIT_BYTES;
-            const struct LETSubtreeHeader *hdrs = recv_hdr_buf + hdr_scan;
+            sender_stream[(size_t) r] = recv_buf + unit_off * LET_WIRE_UNIT_BYTES;
+            sender_hdrs[(size_t) r]   = recv_hdr_buf + hdr_scan;
             unit_off += (size_t) runits;
             hdr_scan += hcount;
             if(rcount == 0)
             {
-                /* nothing from this sender -- which must then also mean no stream and no headers */
                 if(runits != 0 || hcount != 0)
                 {
                     printf("LET install: rank %d sent no records but %d units and %d headers to rank %d; stopping.\n",
@@ -3011,13 +3213,6 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
                 }
                 continue;
             }
-            /* This sender's slots come from the prefix over the receive counts, not from how many
-             * senders happen to have been installed already, so a sender occupies the same slots no
-             * matter which exchange round carried it.  The storage was checked against that same
-             * complete receive vector (and grown to it if short), so the last sender's slots end at or
-             * before the end of the storage and this can only fail if the two disagree -- an internal
-             * inconsistency, not a shortfall a larger tree would fix.  Say so and stop, rather than
-             * rebuilding three times to the same size. */
             if((long long) foreign_slot_prefix[r] + (long long) rcount > (long long) AllocatedForeignNodes)
             {
                 printf("LET install FATAL: sender %d needs foreign slots up to %lld but only %d are allocated (rank %d).\n",
@@ -3025,14 +3220,8 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
                 fflush(stdout);
                 return LET_UNPACK_INTERNAL;
             }
-            const int slot_base = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
-            if(!let_wire_plan_stream(stream, rcount, runits, slot_base, r, hdrs, hcount, blocks))
-            {
-                printf("LET install: the stream from rank %d (%d records in %d units, %d subtree headers) is malformed or "
-                       "its headers overlap, on rank %d; stopping.\n", r, rcount, runits, hcount, ThisTask);
-                fflush(stdout);
-                return LET_UNPACK_INTERNAL;
-            }
+            sender_slot_base[(size_t) r] = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
+            n_active_senders++;
         }
         if(hdr_scan != recv_hdr_count_total)
         {
@@ -3041,12 +3230,62 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
             fflush(stdout);
             return LET_UNPACK_INTERNAL;
         }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(n_active_senders > 1)
+#endif
+        for(int r = 0; r < NTask; r++)
+        {
+            const int rcount = recv_count_per_rank[r];
+            if(rcount == 0) {continue;}
+            try
+            {
+                if(!let_wire_plan_stream(sender_stream[(size_t) r], rcount, recv_units_per_rank[r],
+                                         sender_slot_base[(size_t) r], r,
+                                         sender_hdrs[(size_t) r], recv_hdr_count_per_rank[r],
+                                         sender_blocks[(size_t) r]))
+                {
+                    sender_bad[(size_t) r] = 1;
+                }
+            }
+            catch(const std::bad_alloc &)
+            {
+                sender_bad[(size_t) r] = 2;
+            }
+        }
+        for(int r = 0; r < NTask; r++)
+        {
+            if(sender_bad[(size_t) r] == 1)
+            {
+                printf("LET install: the stream from rank %d (%d records in %d units, %d subtree headers) is malformed or "
+                       "its headers overlap, on rank %d; stopping.\n", r, recv_count_per_rank[r],
+                       recv_units_per_rank[r], recv_hdr_count_per_rank[r], ThisTask);
+                fflush(stdout);
+                return LET_UNPACK_INTERNAL;
+            }
+            if(sender_bad[(size_t) r] == 2)
+            {
+                printf("LET install: rank %d out of host memory planning decode blocks from sender %d; stopping.\n",
+                       ThisTask, r);
+                fflush(stdout);
+                return LET_UNPACK_INTERNAL;
+            }
+        }
+
+        long long total_blocks = 0;
+        for(int r = 0; r < NTask; r++)
+        {
+            sender_block_off[(size_t) r] = total_blocks;
+            total_blocks += (long long) sender_blocks[(size_t) r].size();
+        }
+        sender_block_off[(size_t) NTask] = total_blocks;
+
         /* Every record is mirrored as it is decoded, so the mirror must hold every slot of the import: the build
          * acquired it and the exchange grew it to the foreign storage, so a shortfall here is internal. */
         struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
-        if(!blocks.empty() && (!mirror || !mirror->center || !mirror->foreign_leaf_tag
-                               || (long long) gpu_gravity_tree_capacity() < (long long) MaxNodes + AllocatedForeignNodes
-                               || mirror->foreign_leaf_cap < AllocatedForeignNodes))
+        if(total_blocks > 0 && (!mirror || !mirror->center || !mirror->foreign_leaf_tag
+                                || (long long) gpu_gravity_tree_capacity() < (long long) MaxNodes + AllocatedForeignNodes
+                                || mirror->foreign_leaf_cap < AllocatedForeignNodes))
         {
             printf("LET install: rank %d has no device mirror for its %d foreign slots (mirror %s, %d slots for %d local + foreign, "
                    "identity mirror %d); stopping.\n", ThisTask, AllocatedForeignNodes, (mirror && mirror->center) ? "present" : "absent",
@@ -3055,10 +3294,13 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
             return LET_UNPACK_INTERNAL;
         }
         let_install_sink sink = {mirror};
-        const long long bad = let_wire_decode_blocks(blocks, sink);
+        const long long bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
         if(bad >= 0)
         {
-            const struct let_decode_block &b = blocks[(size_t) bad];
+            auto it = std::upper_bound(sender_block_off.begin(), sender_block_off.end(), bad);
+            const int bad_r = (int)(it - sender_block_off.begin()) - 1;
+            const size_t bad_loc = (size_t)(bad - sender_block_off[(size_t) bad_r]);
+            const struct let_decode_block &b = sender_blocks[(size_t) bad_r][bad_loc];
             let_discard_sink discard;
             int j = -1, sib = LET_WIRE_EXIT, next = LET_WIRE_EXIT;
             let_wire_decode_block(b, discard, &j, &sib, &next);
@@ -3283,6 +3525,56 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * and the farthest and a fixed split would leave workers idle.  With fewer destinations than workers
      * each destination is split into runs of top leaves instead (let_pack_destinations_in_runs).  The
      * per-destination reports are combined after the loop, not from inside it. */
+    /* Set up temporary pack-lifetime wait-free caches from the already-mapped Base arena when
+     * NTask > 2 (multi-destination reuse) and the caches fit well within remaining FreeBytes.
+     * Released in strict LIFO order immediately after the pack loop before let_exchange_nodes(). */
+    int leaf_cache_alloc = 0;
+#if TREE_LEAF_BUCKET_SIZE > 1
+    int bucket_cache_alloc = 0;
+#endif
+    const int cache_npart = (NumPart < All.TreeParticleSlots) ? NumPart : All.TreeParticleSlots;
+    if(n_workers > 0 && NTask > 2 && cache_npart > 0)
+    {
+        const size_t leaf_bytes = gizmo_mymalloc_rounded_size((size_t) cache_npart * sizeof(unsigned char))
+                                + gizmo_mymalloc_rounded_size((size_t) cache_npart * sizeof(struct LETNodeWire));
+        if(leaf_bytes <= FreeBytes / 8 && gizmo_alloc_fits_this_rank(leaf_bytes, 2))
+        {
+            g_let_leaf_cache.state = (unsigned char *) mymalloc("LET_leaf_cstate", (size_t) cache_npart * sizeof(unsigned char));
+            g_let_leaf_cache.wire  = (struct LETNodeWire *) mymalloc("LET_leaf_cwire", (size_t) cache_npart * sizeof(struct LETNodeWire));
+            g_let_leaf_cache.n     = cache_npart;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart))
+#endif
+            for(int p = 0; p < cache_npart; p++) {g_let_leaf_cache.state[p] = 0;}
+            leaf_cache_alloc = 1;
+        }
+#if TREE_LEAF_BUCKET_SIZE > 1
+        const int max_buckets = (cache_npart / 2 > 0) ? (cache_npart / 2) : 1;
+        int bpool_cap = max_buckets;
+        size_t b_bytes = gizmo_mymalloc_rounded_size((size_t) cache_npart * sizeof(int))
+                       + gizmo_mymalloc_rounded_size((size_t) bpool_cap * sizeof(struct LETBucketCacheEntry));
+        if(b_bytes > FreeBytes / 8)
+        {
+            bpool_cap = (max_buckets / 2 > 0) ? (max_buckets / 2) : 1;
+            b_bytes = gizmo_mymalloc_rounded_size((size_t) cache_npart * sizeof(int))
+                    + gizmo_mymalloc_rounded_size((size_t) bpool_cap * sizeof(struct LETBucketCacheEntry));
+        }
+        if(b_bytes <= FreeBytes / 8 && gizmo_alloc_fits_this_rank(b_bytes, 2))
+        {
+            g_let_bucket_cache.slot = (int *) mymalloc("LET_bkt_cslot", (size_t) cache_npart * sizeof(int));
+            g_let_bucket_cache.pool = (struct LETBucketCacheEntry *) mymalloc("LET_bkt_cpool", (size_t) bpool_cap * sizeof(struct LETBucketCacheEntry));
+            g_let_bucket_cache.n_part    = cache_npart;
+            g_let_bucket_cache.pool_cap  = bpool_cap;
+            g_let_bucket_cache.pool_used = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart))
+#endif
+            for(int p = 0; p < cache_npart; p++) {g_let_bucket_cache.slot[p] = -1;}
+            bucket_cache_alloc = 1;
+        }
+#endif
+    }
+
     if(n_workers <= 0)
     {
         /* No scratch to pack into.  The send counts are already zero, so this rank ships nothing
@@ -3303,13 +3595,54 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     }
     else
     {
+    const int par_dest = (n_workers > 1 && NTask > 2) ? 1 : 0;
 #ifdef _OPENMP
+    static std::vector<int> g_last_send_count;
+    std::vector<int> dest_order;
+    if(par_dest)
+    {
+        try
+        {
+            dest_order.resize((size_t) NTask);
+            for(int idx = 0; idx < NTask; idx++) {dest_order[(size_t) idx] = idx;}
+            const int have_hist = ((int) g_last_send_count.size() == NTask) ? 1 : 0;
+            double my_c[3];
+            for(int d = 0; d < 3; d++) {my_c[d] = 0.5 * (all_payloads[ThisTask].bbox_min[d] + all_payloads[ThisTask].bbox_max[d]);}
+            auto dist2_to = [&](int r) -> double {
+                double s = 0.0;
+                for(int d = 0; d < 3; d++)
+                {
+                    const double c = 0.5 * (all_payloads[r].bbox_min[d] + all_payloads[r].bbox_max[d]) - my_c[d];
+                    s += c * c;
+                }
+                return s;
+            };
+            std::sort(dest_order.begin(), dest_order.end(), [&](int a, int b) {
+                if(have_hist && g_last_send_count[(size_t) a] != g_last_send_count[(size_t) b])
+                    {return g_last_send_count[(size_t) a] > g_last_send_count[(size_t) b];}
+                const double da = dist2_to(a), db = dist2_to(b);
+                if(da != db) {return da < db;}
+                return a < b;
+            });
+        }
+        catch(const std::bad_alloc &)
+        {
+            dest_order.clear();
+        }
+    }
     /* Exactly as many workers as there are contexts, so a worker's number indexes its own scratch
      * and no two can land on the same one. */
-#pragma omp parallel for schedule(dynamic) num_threads(n_workers) if(n_workers > 1 && NTask > 2)
+#pragma omp parallel for schedule(dynamic) num_threads(n_workers) if(par_dest)
+#else
+    (void) par_dest;
 #endif
-    for(int r = 0; r < NTask; r++)
+    for(int ord = 0; ord < NTask; ord++)
     {
+#ifdef _OPENMP
+        const int r = dest_order.empty() ? ord : dest_order[(size_t) ord];
+#else
+        const int r = ord;
+#endif
         if(r == ThisTask) {send_count[r] = 0; send_hdr_count[r] = 0; continue;}
         int hcap = 0, hcnt = 0, n = 0;
 #ifdef _OPENMP
@@ -3331,14 +3664,41 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         send_units[r] = (units > 0) ? (int) units : 0;
         send_hdr_count[r] = hcnt;
     }
+#ifdef _OPENMP
+    if(par_dest)
+    {
+        try {g_last_send_count.assign(send_count, send_count + NTask);}
+        catch(const std::bad_alloc &) {g_last_send_count.clear();}
+    }
+#endif
     }
     }
+
+    /* Release temporary pack-lifetime caches in strict LIFO order before let_exchange_nodes(). */
+#if TREE_LEAF_BUCKET_SIZE > 1
+    if(bucket_cache_alloc)
+    {
+        myfree(g_let_bucket_cache.pool);
+        myfree(g_let_bucket_cache.slot);
+        g_let_bucket_cache = {NULL, NULL, 0, 0, 0};
+    }
+#endif
+    if(leaf_cache_alloc)
+    {
+        myfree(g_let_leaf_cache.wire);
+        myfree(g_let_leaf_cache.state);
+        g_let_leaf_cache = {NULL, NULL, 0};
+    }
+
     /* The full records and the encoder's buffers are needed only while packing. */
     for(int t = 0; t < g_pack_ctx_n; t++)
     {
         struct LETPackContext *pk = &g_pack_ctx[t];
-        pk->wire_released_bytes += (long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire) + (long long) pk->wire_kinds_cap;
+        pk->wire_released_bytes += (long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)
+                                 + (long long) pk->relabel_map_cap * (long long) sizeof(struct let_kw)
+                                 + (long long) pk->wire_kinds_cap;
         free(pk->scratch);      pk->scratch = NULL;      pk->scratch_cap = 0;
+        free(pk->relabel_map);  pk->relabel_map = NULL;  pk->relabel_map_cap = 0;
         free(pk->wire_kinds);   pk->wire_kinds = NULL;   pk->wire_kinds_cap = 0;
     }
 

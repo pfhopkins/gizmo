@@ -713,6 +713,121 @@ extern "C" void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *
     m->foreign_leaf_soft[foreign_slot] = rec->leaf_force_softening;
 }
 
+/* Publish a contiguous L1-resident batch of `n` decoded imported records starting at absolute
+ * node index `no_first`, streaming one SoA array at a time so host->HBM writes coalesce into
+ * full cache-line write-combining bursts instead of interleaving 20+ disjoint streams per node. */
+extern "C" void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t *m, int no_first,
+                                                  const struct LETNodeWire *recs, int n)
+{
+    if(!m || !recs || n <= 0) {return;}
+    const long k0 = (long)(no_first - All.TreeNodeIndexBase);
+    const int fs0 = no_first - (All.TreeNodeIndexBase + MaxNodes);
+
+    for(int q = 0; q < n; q++) {m->center[k0 + q] = recs[q].node.center;}
+    for(int q = 0; q < n; q++) {m->len[k0 + q]    = recs[q].node.len;}
+    for(int q = 0; q < n; q++) {m->mass[k0 + q]   = (MyGravFloat) recs[q].node.u.d.mass;}
+    for(int q = 0; q < n; q++) {m->N_part[k0 + q] = recs[q].node.N_part;}
+    for(int q = 0; q < n; q++) {m->maxsoft[k0 + q] = (MyGravFloat) recs[q].node.maxsoft;}
+    for(int q = 0; q < n; q++) {m->hmax[k0 + q]    = (MyGravFloat) recs[q].extnode.hmax;}
+    for(int q = 0; q < n; q++) {m->vmax[k0 + q]    = (MyGravFloat) recs[q].extnode.vmax;}
+    for(int q = 0; q < n; q++) {m->divVmax[k0 + q] = (MyGravFloat) recs[q].extnode.divVmax;}
+    for(int q = 0; q < n; q++) {
+        const struct NODE &nd = recs[q].node;
+        m->s[k0 + q] = {(MyGravFloat) nd.u.d.s[0], (MyGravFloat) nd.u.d.s[1], (MyGravFloat) nd.u.d.s[2]};
+    }
+    for(int q = 0; q < n; q++) {
+        const struct extNODE &ex = recs[q].extnode;
+        m->node_vs[k0 + q] = {(MyGravFloat) ex.vs[0], (MyGravFloat) ex.vs[1], (MyGravFloat) ex.vs[2]};
+    }
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    for(int q = 0; q < n; q++) {m->gasmass[k0 + q] = (MyGravFloat) recs[q].node.gasmass;}
+#endif
+#ifdef RT_USE_GRAVTREE
+    for(int q = 0; q < n; q++) {
+        const long base = (k0 + q) * N_RT_FREQ_BINS;
+        for(int b = 0; b < N_RT_FREQ_BINS; b++) {m->stellar_lum[base + b] = (MyGravFloat) recs[q].node.stellar_lum[b];}
+    }
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int q = 0; q < n; q++) {
+        const long base = (k0 + q) * CHIMES_LOCAL_UV_NBINS;
+        for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
+            m->chimes_stellar_lum_G0 [base + b] = recs[q].node.chimes_stellar_lum_G0[b];
+            m->chimes_stellar_lum_ion[base + b] = recs[q].node.chimes_stellar_lum_ion[b];
+        }
+    }
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    for(int q = 0; q < n; q++) {
+        const struct NODE &nd = recs[q].node;
+        m->rt_source_lum_s[k0 + q] = {(MyGravFloat) nd.rt_source_lum_s[0], (MyGravFloat) nd.rt_source_lum_s[1], (MyGravFloat) nd.rt_source_lum_s[2]};
+    }
+    for(int q = 0; q < n; q++) {
+        const struct extNODE &ex = recs[q].extnode;
+        m->rt_source_lum_vs[k0 + q] = {(MyGravFloat) ex.rt_source_lum_vs[0], (MyGravFloat) ex.rt_source_lum_vs[1], (MyGravFloat) ex.rt_source_lum_vs[2]};
+    }
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    for(int q = 0; q < n; q++) {m->sink_lum[k0 + q] = (MyGravFloat) recs[q].node.sink_lum;}
+    for(int q = 0; q < n; q++) {
+        const struct NODE &nd = recs[q].node;
+        m->sink_lum_grad[k0 + q] = {(MyGravFloat) nd.sink_lum_grad[0], (MyGravFloat) nd.sink_lum_grad[1], (MyGravFloat) nd.sink_lum_grad[2]};
+    }
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    for(int q = 0; q < n; q++) {m->cr_injection[k0 + q] = (MyGravFloat) recs[q].node.cr_injection;}
+#endif
+#ifdef SINK_CALC_DISTANCES
+    for(int q = 0; q < n; q++) {m->sink_mass[k0 + q] = (MyGravFloat) recs[q].node.sink_mass;}
+    for(int q = 0; q < n; q++) {
+        const struct NODE &nd = recs[q].node;
+        m->sink_pos[k0 + q] = {(MyGravFloat) nd.sink_pos[0], (MyGravFloat) nd.sink_pos[1], (MyGravFloat) nd.sink_pos[2]};
+    }
+#if defined(SINK_NODE_MOTION_TRACKED)
+    for(int q = 0; q < n; q++) {m->N_SINK[k0 + q] = recs[q].node.N_SINK;}
+    for(int q = 0; q < n; q++) {
+        const struct NODE &nd = recs[q].node;
+        m->sink_vel[k0 + q] = {(MyGravFloat) nd.sink_vel[0], (MyGravFloat) nd.sink_vel[1], (MyGravFloat) nd.sink_vel[2]};
+    }
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    for(int q = 0; q < n; q++) {
+        const struct NODE &nd = recs[q].node;
+        m->sink_acc[k0 + q] = {(MyGravFloat) nd.sink_acc[0], (MyGravFloat) nd.sink_acc[1], (MyGravFloat) nd.sink_acc[2]};
+    }
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    for(int q = 0; q < n; q++) {m->MaxFeedbackVel[k0 + q] = (MyGravFloat) recs[q].node.MaxFeedbackVel;}
+#endif
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    for(int q = 0; q < n; q++) {m->mass_dm[k0 + q] = (MyGravFloat) recs[q].node.mass_dm;}
+    for(int q = 0; q < n; q++) {
+        const struct NODE &nd = recs[q].node;
+        m->s_dm[k0 + q] = {(MyGravFloat) nd.s_dm[0], (MyGravFloat) nd.s_dm[1], (MyGravFloat) nd.s_dm[2]};
+    }
+    for(int q = 0; q < n; q++) {
+        const struct extNODE &ex = recs[q].extnode;
+        m->vs_dm[k0 + q] = {(MyGravFloat) ex.vs_dm[0], (MyGravFloat) ex.vs_dm[1], (MyGravFloat) ex.vs_dm[2]};
+    }
+#endif
+    if(m->node_ti) {for(int q = 0; q < n; q++) {m->node_ti[k0 + q] = recs[q].node.Ti_current;}}
+    for(int q = 0; q < n; q++) {m->bitflags[k0 + q] = recs[q].node.u.d.bitflags;}
+    for(int q = 0; q < n; q++) {m->sibling[k0 + q]  = recs[q].node.u.d.sibling;}
+    for(int q = 0; q < n; q++) {m->nextnode[k0 + q] = recs[q].node.u.d.nextnode;}
+    for(int q = 0; q < n; q++) {m->father[k0 + q]   = recs[q].node.u.d.father;}
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    for(int q = 0; q < n; q++) {
+        const long base = (k0 + q) * 6;
+        for(int t = 0; t < 6; t++) {m->tidal_tensorps[base + t] = (MyGravFloat) recs[q].node.tidal_tensorps_prevstep.data[t];}
+    }
+#endif
+    for(int q = 0; q < n; q++) {m->foreign_leaf_tag[fs0 + q]  = recs[q].leaf_tag;}
+    for(int q = 0; q < n; q++) {m->foreign_leaf_type[fs0 + q] = recs[q].leaf_type;}
+    for(int q = 0; q < n; q++) {m->foreign_leaf_zeta[fs0 + q] = recs[q].leaf_ags_zeta;}
+    for(int q = 0; q < n; q++) {m->foreign_leaf_soft[fs0 + q] = recs[q].leaf_force_softening;}
+}
+
 extern "C" int gpu_set_soa_nextnode(int abs_idx, int new_nextnode)
 {
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
