@@ -1219,7 +1219,6 @@ static void force_exchange_pseudodata_post(int blocking)
      * already-pending one is left intact for its complete(). No poll here
      * (a nonblocking collective may be outstanding); drains at a later poll. */
     if(DomainMoment_pending != NULL) {endrun(90000075); return;}
-    pseudo_post_failed = 0;
 
     DomainMoment_pending = (struct DomainNODE *) mymalloc("DomainMoment", NTopleaves * sizeof(struct DomainNODE));
     struct DomainNODE *DomainMoment = DomainMoment_pending;
