@@ -1447,7 +1447,11 @@ static void grow_wire_buf(struct LETPackContext *pk, struct LETNodeWire **buf, i
 {
     if(needed <= *capacity) return;
     int new_cap = (*capacity == 0) ? 1024 : *capacity;
-    while(new_cap < needed) new_cap *= 2;
+    while(new_cap < needed)
+    {
+        if(new_cap > INT_MAX / 2) {new_cap = needed; break;}
+        new_cap *= 2;
+    }
     struct LETNodeWire *nb = (struct LETNodeWire *) realloc(*buf, (size_t)new_cap * sizeof(struct LETNodeWire));
     if(!nb)
     {
@@ -1631,7 +1635,11 @@ static void grow_hdr_buf(struct LETPackContext *pk, struct LETSubtreeHeader **bu
 {
     if(needed <= *capacity) return;
     int new_cap = (*capacity == 0) ? 16 : *capacity;
-    while(new_cap < needed) new_cap *= 2;
+    while(new_cap < needed)
+    {
+        if(new_cap > INT_MAX / 2) {new_cap = needed; break;}
+        new_cap *= 2;
+    }
     struct LETSubtreeHeader *nb = (struct LETSubtreeHeader *) realloc(*buf, (size_t)new_cap * sizeof(struct LETSubtreeHeader));
     if(!nb)
     {
@@ -2517,12 +2525,12 @@ struct LETPackRun {
 };
 
 /* Pack a chosen subset of destinations as runs of own top leaves across all workers (used both when fewer
- * destinations than workers exist and when one or more nearest-neighbor destinations would otherwise dominate
- * a single worker thread in the per-destination loop). Covers are built per destination in parallel, runs are
- * packed in parallel against them, then each destination's runs are joined in top-leaf order -- each run's links
- * and header offsets shifted by the records before it -- and encoded. Returns 1 if the subset was packed (even if
- * a destination later hit pack_oom and shipped nothing); returns 0 only if optional_split is nonzero and setup
- * allocations failed before packing began so the caller can fall back cleanly to whole-destination packing. */
+ * destinations than workers exist and when one or more outlier destinations would otherwise dominate a single
+ * worker thread in the per-destination loop). Covers are built per destination in parallel, runs are packed in
+ * parallel against them, then each destination's runs are joined in top-leaf order -- each run's links and
+ * header offsets shifted by the records before it -- and encoded. Returns 1 if run-split setup succeeded and
+ * the pack ran (with done_flags[r] set to 1 for each destination that finished cleanly, and 0 for any optional
+ * split destination left for the streaming fallback); returns 0 if setup allocations failed before packing began. */
 static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_dest_in,
                                    const int *own_topleaves, int n_own,
                                    unsigned char **send_per_rank, int *send_count, int *send_units,
@@ -2696,32 +2704,25 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
     }
     if(optional_split)
     {
-        /* Release temporary join scratch and split-only destination covers before any
-         * unfinished destinations retry through the lower-memory streaming path. */
-        int any_retry = 0;
-        if(done_flags)
+        /* Always release split-only join scratch and destination covers before the
+         * whole-destination streaming loop runs (both for any failed retries and so
+         * unsplit destinations do not compete with full-destination scratch). */
+        for(int t = 0; t < g_pack_ctx_n; t++)
         {
-            for(int d = 0; d < n_dest_in; d++) {if(!done_flags[dests_in[d]]) {any_retry = 1; break;}}
+            struct LETPackContext *pk = &g_pack_ctx[t];
+            if(pk->scratch)
+            {
+                let_wire_note_delta(pk, -((long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)));
+                free(pk->scratch); pk->scratch = NULL; pk->scratch_cap = 0;
+            }
+            pk->pack_oom = prev_worker_oom[(size_t) t];
         }
-        if(any_retry)
+        for(int d = 0; d < g_pack_dest_n; d++)
         {
-            for(int t = 0; t < g_pack_ctx_n; t++)
-            {
-                struct LETPackContext *pk = &g_pack_ctx[t];
-                if(pk->scratch)
-                {
-                    let_wire_note_delta(pk, -((long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)));
-                    free(pk->scratch); pk->scratch = NULL; pk->scratch_cap = 0;
-                }
-            }
-            for(int d = 0; d < g_pack_dest_n; d++)
-            {
-                free(g_pack_dest[d].cover);        g_pack_dest[d].cover        = NULL; g_pack_dest[d].cover_cap = 0; g_pack_dest[d].cover_n = 0;
-                free(g_pack_dest[d].cover_leaves); g_pack_dest[d].cover_leaves = NULL; g_pack_dest[d].cover_leaf_cap = 0;
-                g_pack_dest[d].cover_max_depth = 0; g_pack_dest[d].pack_oom = 0;
-            }
+            free(g_pack_dest[d].cover);        g_pack_dest[d].cover        = NULL; g_pack_dest[d].cover_cap = 0; g_pack_dest[d].cover_n = 0;
+            free(g_pack_dest[d].cover_leaves); g_pack_dest[d].cover_leaves = NULL; g_pack_dest[d].cover_leaf_cap = 0;
+            g_pack_dest[d].cover_max_depth = 0; g_pack_dest[d].pack_oom = 0;
         }
-        for(int t = 0; t < g_pack_ctx_n; t++) {g_pack_ctx[t].pack_oom = prev_worker_oom[(size_t) t];}
     }
     return 1;
 }
