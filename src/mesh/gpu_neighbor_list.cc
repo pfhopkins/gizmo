@@ -1718,6 +1718,14 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     sidx_raise_members(idx, idx_host, n, SIDX_RAISE_MOTION);
 }
 
+void gpu_step_sidx_raise_motion_all_owned(void)
+{
+    gpu_spatial_index_t *idx = &g_step_sidx;
+    if(!idx->owned.valid || idx->owned.source_count <= 0) {return;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    sidx_raise_members(idx, NULL, idx->owned.source_count, SIDX_RAISE_MOTION);
+}
+
 /* Hand back a list with no pairs, after a stop has already been requested.  It
  * requests nothing itself, so the first error stays the one reported.  d_active
  * may be left null: the runner reads that as "a stop is pending, return". */

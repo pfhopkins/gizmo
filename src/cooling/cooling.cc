@@ -515,51 +515,75 @@ void cooling_parent_routine(void)
 
     const Kokkos::DefaultExecutionSpace exec;
     const struct EosTableView eos_tables = eos_tables_view();
+    /* Returns 1 when both kernels submitted cleanly, 0 on launch exception or runtime
+     * launch error (checked without hard-exiting so cooling routes recoverable launch
+     * refusals through the existing collective controlled-stop path). */
     auto launch_cooling_pair_async = [](const Kokkos::DefaultExecutionSpace &ex, int count,
                                         struct particle_data *kp, struct gas_cell_data *kc,
-                                        const int *kmap, double *kdt, struct EosTableView eos_tab) {
-        gizmo_gpu_kernel_launch_async(ex, "cooling_loop", count, KOKKOS_LAMBDA(int j) {
-            do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
-        }, __FILE__, __LINE__);
+                                        const int *kmap, double *kdt, struct EosTableView eos_tab) -> int {
+        try {
+            Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+                do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
+            });
+        } catch(const std::exception &) { return 0; }
+#if defined(__CUDACC__)
+        if(cudaPeekAtLastError() != cudaSuccess) { return 0; }
+#elif defined(__HIPCC__)
+        if(hipPeekAtLastError() != hipSuccess) { return 0; }
+#endif
         /* Post-cooling tail device kernel (same in-order execution space -> no mid-batch fence).
          * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
-        gizmo_gpu_kernel_launch_async(ex, "post_cooling_tail", count, KOKKOS_LAMBDA(int jslot) {
-            const int j = kmap ? kmap[jslot] : jslot;
-            set_eos_pressure_impl(j, kp, kc, &eos_tab);
+        try {
+            Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
+                const int j = kmap ? kmap[jslot] : jslot;
+                set_eos_pressure_impl(j, kp, kc, &eos_tab);
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
-            elastic_project_after_eos_P(j, kc, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
+                elastic_project_after_eos_P(j, kc, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-            if((kdt[jslot] > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
-                update_dust_processes(j, kdt[jslot] * UNIT_TIME_IN_MYR * 0.001, kp, kc);
+                if((kdt[jslot] > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
+                    update_dust_processes(j, kdt[jslot] * UNIT_TIME_IN_MYR * 0.001, kp, kc);
 #ifdef COOL_MOLECFRAC_NONEQM
-                update_explicit_molecular_fraction(j, 0.5 * kdt[jslot] * UNIT_TIME_IN_CGS, kp, kc);
+                    update_explicit_molecular_fraction(j, 0.5 * kdt[jslot] * UNIT_TIME_IN_CGS, kp, kc);
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
-                if(kc[j].DelayTimeHII > 0) {
-                    kc[j].DelayTimeHII -= kdt[jslot];
-                #if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
-                    if(kc[j].DelayTimeHII <= 0) {kc[j].DelayTimeHII = -DMAX(fabs(kc[j].DelayTimeHII), fabs(kdt[jslot]));}
-                #endif
-                }
-              #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
-                if(kc[j].DelayTimeHII < 0) {kc[j].DelayTimeHII = 0;}
-              #endif
+                    if(kc[j].DelayTimeHII > 0) {
+                        kc[j].DelayTimeHII -= kdt[jslot];
+                    #if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
+                        if(kc[j].DelayTimeHII <= 0) {kc[j].DelayTimeHII = -DMAX(fabs(kc[j].DelayTimeHII), fabs(kdt[jslot]));}
+                    #endif
+                    }
+                  #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+                    if(kc[j].DelayTimeHII < 0) {kc[j].DelayTimeHII = 0;}
+                  #endif
 #endif /* GALSF_FB_FIRE_RT_HIIHEATING */
-            }
+                }
 #endif /* GALSF_ISMDUSTCHEM_MODEL */
-        }, __FILE__, __LINE__);
+            });
+        } catch(const std::exception &) { return 0; }
+#if defined(__CUDACC__)
+        if(cudaPeekAtLastError() != cudaSuccess) { return 0; }
+#elif defined(__HIPCC__)
+        if(hipPeekAtLastError() != hipSuccess) { return 0; }
+#endif
+        return 1;
     };
 
-    auto finish_batch_and_check = [&](const char *tag, int count, int batch_start, int copy_ok) -> int {
+    int completion_unknown = 0;
+    auto finish_batch_and_check = [&](const char *tag, int count, int batch_start, int submit_ok) -> int {
         int fence_failed = 0;
-        const char *exc_msg = "cooling: asynchronous transfer or fence failed";
+        char exc_buf[256];
+        snprintf(exc_buf, sizeof(exc_buf), "cooling: asynchronous transfer, launch, or fence failed");
         try { exec.fence(tag); }
-        catch(const std::exception &e) { fence_failed = 1; exc_msg = e.what(); }
+        catch(const std::exception &e) {
+            fence_failed = 1;
+            completion_unknown = 1;
+            snprintf(exc_buf, sizeof(exc_buf), "cooling: fence failed: %s", e.what());
+        }
         const int gpu_err = gizmo_gpu_check_last_error(tag, count, batch_start);
-        if(!copy_ok || fence_failed || gpu_err) {
+        if(!submit_ok || fence_failed || gpu_err) {
             if(!gpu_err) {
-                gizmo_request_controlled_stop(90009001, exc_msg, __FILE__, __LINE__, __FUNCTION__);
+                gizmo_request_controlled_stop(90009001, exc_buf, __FILE__, __LINE__, __FUNCTION__);
             }
             return 0;
         }
@@ -580,10 +604,12 @@ void cooling_parent_routine(void)
             const int cur = b & 1, nxt = cur ^ 1;
             const int batch_start = b * cool_batch;
             double *cur_dt = compact_dtime + (size_t) cur * (size_t) batch_cap;
-            int copy_ok = particle_staging_h2d_async(&batch[cur]);
-            if(copy_ok) {
-                launch_cooling_pair_async(exec, batch[cur].count, batch[cur].dev_P, batch[cur].dev_Cell, NULL, cur_dt, eos_tables);
-                copy_ok = particle_staging_d2h_async(&batch[cur]);
+            int submit_ok = particle_staging_h2d_async(&batch[cur]);
+            if(submit_ok) {
+                submit_ok = launch_cooling_pair_async(exec, batch[cur].count, batch[cur].dev_P, batch[cur].dev_Cell, NULL, cur_dt, eos_tables);
+            }
+            if(submit_ok) {
+                submit_ok = particle_staging_d2h_async(&batch[cur]);
             }
 
             /* Overlap host scatter of already-completed batch b-1 + host gather of batch b+1 behind batch b on GPU. */
@@ -592,7 +618,7 @@ void cooling_parent_routine(void)
                 last_done_slot = -1;
             }
             next_packed = 0;
-            if(copy_ok && b + 1 < n_batches) {
+            if(submit_ok && b + 1 < n_batches) {
                 const int nb_start = (b + 1) * cool_batch;
                 int nb_n = N_active - nb_start;
                 if(nb_n > cool_batch) {nb_n = cool_batch;}
@@ -601,7 +627,7 @@ void cooling_parent_routine(void)
                     fill_dtime_slot(compact_dtime + (size_t) nxt * (size_t) batch_cap, batch[nxt].index, batch[nxt].count);
                 }
             }
-            if(!finish_batch_and_check("cooling_batch_pipe", batch[cur].count, batch_start, copy_ok)) {break;}
+            if(!finish_batch_and_check("cooling_batch_pipe", batch[cur].count, batch_start, submit_ok)) {break;}
             last_done_slot = cur;
         }
         if(last_done_slot >= 0) {
@@ -618,27 +644,34 @@ void cooling_parent_routine(void)
             struct particle_data *kp = P;
             struct gas_cell_data *kc = CellP;
             const int *kmap = in_place ? cool_map + batch_start : NULL;
-            int copy_ok = 1;
+            int submit_ok = 1;
             if(!in_place) {
                 if(!particle_staging_pack_host(&batch[0], cool_indices.data() + batch_start, batch_n, P, CellP)) {break;}
                 count = batch[0].count; kp = batch[0].dev_P; kc = batch[0].dev_Cell;
                 fill_dtime_slot(compact_dtime, batch[0].index, count);
-                copy_ok = particle_staging_h2d_async(&batch[0]);
+                submit_ok = particle_staging_h2d_async(&batch[0]);
             } else {
                 fill_dtime_slot(compact_dtime, cool_indices.data() + batch_start, count);
             }
-            if(copy_ok) {
-                launch_cooling_pair_async(exec, count, kp, kc, kmap, compact_dtime, eos_tables);
-                if(!in_place) {copy_ok = particle_staging_d2h_async(&batch[0]);}
+            if(submit_ok) {
+                submit_ok = launch_cooling_pair_async(exec, count, kp, kc, kmap, compact_dtime, eos_tables);
             }
-            if(!finish_batch_and_check("cooling_batch", count, batch_start, copy_ok)) {break;}
+            if(submit_ok && !in_place) {
+                submit_ok = particle_staging_d2h_async(&batch[0]);
+            }
+            if(!finish_batch_and_check("cooling_batch", count, batch_start, submit_ok)) {break;}
             if(!in_place) {particle_staging_unpack_host(&batch[0], P, CellP);}
         }
     }
     gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 
-    if(pipe_host) {particle_staging_release_host_partner(&batch[1]);}
-    if(!in_place) {particle_staging_release(&batch[0]);}
+    if(completion_unknown) {
+        if(pipe_host) {particle_staging_mark_completion_unknown(&batch[1]);}
+        if(!in_place) {particle_staging_mark_completion_unknown(&batch[0]);}
+    } else {
+        if(pipe_host) {particle_staging_release_host_partner(&batch[1]);}
+        if(!in_place) {particle_staging_release(&batch[0]);}
+    }
 
   } else
 #endif

@@ -235,8 +235,13 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
 
         /* Synchronous by construction: the results are home before this returns, so
            the lazy-drift sites that early-return on Ti_current can never observe a
-           particle whose Ti_current has advanced while its fields have not. */
-        particle_staging_scatter(&batch, P, CellP);
+           particle whose Ti_current has advanced while its fields have not. On a
+           scatter failure, fall back to host drift for this and remaining batches
+           and do not reuse the slot for further staged batches. */
+        if(!particle_staging_scatter(&batch, P, CellP)) {
+            drift_particles_host_(needs_drift.data() + batch_start, n_need - batch_start, time1);
+            break;
+        }
 
         /* Assert the work product, not a return code: the launch wrapper reports a
            device failure by requesting a controlled stop, which drains at the next

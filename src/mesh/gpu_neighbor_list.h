@@ -496,6 +496,9 @@ void gx_top_leaf_map_release(void);        /* the tree is freed, or shutdown */
  * phase.  Called by whoever changed a particle's velocity outside the kick,
  * with the list of particles it wrote; the cost is the list, never the rank. */
 void gizmo_motion_bound_raise(const int *idx, int n);
+/* Single-sweep sibling for raising motion bounds across all owned members of the kept
+ * gas spatial index (used when a fallback pass kicks many cells without holding an index list). */
+void gpu_step_sidx_raise_motion_all_owned(void);
 
 /* The motion-target set (GxMotionTargetSet).  The runner opens a generation
  * per call for a loop that writes neighbour velocities, the kernels mark into

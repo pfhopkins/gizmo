@@ -808,8 +808,10 @@ static void mechfb_record_touched_local_gas_host(int j) {
     if (slot < s_touched_local_gas_cap) { s_touched_local_gas[slot] = j; }
 }
 
+/* Precondition: called immediately after mechfb_run_iterative(), which fences all
+ * device writes to LocalGasMechFBInfoTemp and the touched-local-gas tracker before
+ * returning; no additional global fence is needed here. */
 int mechfb_take_touched_local_gas(int **out_buf, int *out_count) {
-    Kokkos::fence();
     if (!s_touched_local_gas || !s_n_touched_local_gas) {
         if (out_buf) *out_buf = nullptr;
         if (out_count) *out_count = 0;

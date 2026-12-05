@@ -84,11 +84,13 @@ extern "C" void gpu_particles_arena_refresh_from_host(int min_capacity,
 static struct ParticleStagingBatch g_stage_pool = {NULL, NULL, NULL, NULL, NULL, 0, 0, 0};
 static int g_stage_pool_in_use = 0;
 static int g_stage_pool_pinned = 0;
+static int g_stage_pool_poisoned = 0;
 /* Second pinned host-only staging slot for double-buffered async host/GPU pipelining
  * (shares the primary batch's single device allocation -> zero extra GPU HBM). */
 static struct ParticleStagingBatch g_stage_host2 = {NULL, NULL, NULL, NULL, NULL, 0, 0, 0};
 static int g_stage_host2_in_use = 0;
 static int g_stage_host2_pinned = 0;
+static int g_stage_host2_poisoned = 0;
 
 static void *particle_staging_alloc_pinned_host(size_t nbytes, const char *label)
 {
@@ -132,14 +134,16 @@ static void particle_staging_free_host2(void)
 static int particle_staging_pool_trim_if_idle(void)
 {
     int trimmed = 0;
-    if(!g_stage_pool_in_use && (g_stage_pool.host_P || g_stage_pool.host_Cell
-                                || g_stage_pool.index || g_stage_pool.dev_P || g_stage_pool.dev_Cell))
+    if(!g_stage_pool_in_use && !g_stage_pool_poisoned
+       && (g_stage_pool.host_P || g_stage_pool.host_Cell
+           || g_stage_pool.index || g_stage_pool.dev_P || g_stage_pool.dev_Cell))
     {
         particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
         g_stage_pool_pinned = 0;
         trimmed = 1;
     }
-    if(!g_stage_host2_in_use && (g_stage_host2.host_P || g_stage_host2.host_Cell || g_stage_host2.index))
+    if(!g_stage_host2_in_use && !g_stage_host2_poisoned
+       && (g_stage_host2.host_P || g_stage_host2.host_Cell || g_stage_host2.index))
     {
         particle_staging_free_host2();
         trimmed = 1;
@@ -149,11 +153,36 @@ static int particle_staging_pool_trim_if_idle(void)
 
 extern "C" void particle_staging_pool_release(void)
 {
-    particle_staging_free_host2();
-    g_stage_host2_in_use = 0;
-    particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
-    g_stage_pool_in_use = 0;
-    g_stage_pool_pinned = 0;
+    if(!g_stage_host2_poisoned) {
+        particle_staging_free_host2();
+        g_stage_host2_in_use = 0;
+    }
+    if(!g_stage_pool_poisoned) {
+        particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+        g_stage_pool_in_use = 0;
+        g_stage_pool_pinned = 0;
+    }
+}
+
+extern "C" void particle_staging_mark_completion_unknown(struct ParticleStagingBatch *batch)
+{
+    if(!batch) {return;}
+    if(batch->dev_P && batch->dev_P == g_stage_pool.dev_P)
+    {
+        g_stage_pool_poisoned = 1;
+        g_stage_pool_in_use = 1;
+    }
+    if(batch->host_P && batch->host_P == g_stage_host2.host_P)
+    {
+        g_stage_host2_poisoned = 1;
+        g_stage_host2_in_use = 1;
+    }
+    /* Clear the caller's handle without freeing: queued device work may still own
+     * either pooled or fallback buffers until the process exits. */
+    batch->host_P = NULL; batch->host_Cell = NULL;
+    batch->dev_P  = NULL; batch->dev_Cell  = NULL;
+    batch->index  = NULL;
+    batch->capacity = batch->count = batch->gas_count = 0;
 }
 
 extern "C" int particle_staging_acquire(struct ParticleStagingBatch *batch, int capacity)
@@ -165,7 +194,7 @@ extern "C" int particle_staging_acquire(struct ParticleStagingBatch *batch, int 
     if(capacity <= 0) {capacity = 1;}
 
     /* Primary path: borrow from the persistent pinned pool (O(1) reuse when capacity fits). */
-    if(!g_stage_pool_in_use)
+    if(!g_stage_pool_in_use && !g_stage_pool_poisoned)
     {
         if(g_stage_pool.capacity >= capacity && g_stage_pool.host_P && g_stage_pool.host_Cell
            && g_stage_pool.index && g_stage_pool.dev_P && g_stage_pool.dev_Cell)
@@ -273,7 +302,7 @@ extern "C" int particle_staging_acquire_host_partner(const struct ParticleStagin
     if(!primary || !partner || capacity <= 0 || capacity > primary->capacity
        || !primary->dev_P || !primary->dev_Cell) {return 0;}
     if(!particle_staging_host_is_pinned(primary)) {return 0;}
-    if(g_stage_host2_in_use) {return 0;}
+    if(g_stage_host2_in_use || g_stage_host2_poisoned) {return 0;}
     if(g_stage_host2.capacity < capacity || !g_stage_host2.host_P || !g_stage_host2.host_Cell || !g_stage_host2.index)
     {
         particle_staging_free_host2();
@@ -420,37 +449,49 @@ extern "C" int particle_staging_gather(struct ParticleStagingBatch *batch, const
                                        struct particle_data *pp, struct gas_cell_data *cell)
 {
     if(!particle_staging_pack_host(batch, idx, n, pp, cell)) {return 0;}
-    if(!particle_staging_h2d_async(batch)) {
-        gizmo_request_controlled_stop(90009001, "particle staging: host-to-device copy failed",
-                                      __FILE__, __LINE__, __FUNCTION__);
-        batch->count = batch->gas_count = 0;
-        return 0;
-    }
+    const int copy_ok = particle_staging_h2d_async(batch);
+    /* Always drain the submitting execution space even if the second copy threw,
+     * so any already-enqueued particle copy cannot remain in flight when returning. */
     try { Kokkos::DefaultExecutionSpace().fence("particle_staging_gather"); }
     catch(const std::exception &e) {
-        gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging gather fence failed: %s", e.what());
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        particle_staging_mark_completion_unknown(batch);
+        return 0;
+    }
+    if(!copy_ok) {
+        gizmo_request_controlled_stop(90009001, "particle staging: host-to-device copy failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
         batch->count = batch->gas_count = 0;
         return 0;
     }
     return 1;
 }
 
-extern "C" void particle_staging_scatter(struct ParticleStagingBatch *batch,
+extern "C" int particle_staging_scatter(struct ParticleStagingBatch *batch,
                                         struct particle_data *pp, struct gas_cell_data *cell)
 {
-    if(!batch || !pp || batch->count <= 0) {return;}
-    if(batch->gas_count > 0 && !cell) {return;}
-    if(!particle_staging_d2h_async(batch)) {
-        gizmo_request_controlled_stop(90009001, "particle staging: device-to-host copy failed",
-                                      __FILE__, __LINE__, __FUNCTION__);
-        return;
-    }
+    if(!batch || !pp || batch->count <= 0) {return 1;}
+    if(batch->gas_count > 0 && !cell) {return 0;}
+    const int copy_ok = particle_staging_d2h_async(batch);
+    /* Drain even on partial copy failure so an in-flight particle D2H cannot race
+     * with caller reuse or release of the staging slot. */
     try { Kokkos::DefaultExecutionSpace().fence("particle_staging_scatter"); }
     catch(const std::exception &e) {
-        gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
-        return;
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging scatter fence failed: %s", e.what());
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        particle_staging_mark_completion_unknown(batch);
+        return 0;
+    }
+    if(!copy_ok) {
+        gizmo_request_controlled_stop(90009001, "particle staging: device-to-host copy failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 0;
     }
     particle_staging_unpack_host(batch, pp, cell);
+    return 1;
 }
 
 /* See the header for why the storage is per-caller and why the refresh is
