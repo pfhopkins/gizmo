@@ -175,7 +175,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     if(Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace,
                                   GIZMO_KOKKOS_SHARED_SPACE>::accessible)
     {
-        int *idx_dev = (int *) gizmo_gpu_alloc_shared((size_t)n_need * sizeof(int), "drift_inplace_idx");
+        int *idx_dev = (int *) gizmo_gpu_alloc_shared_cached((size_t)n_need * sizeof(int), "drift_inplace_idx");
         if(!idx_dev) {   /* no shared memory for the index list: the particles still
                             have to be drifted, so the host loop takes them. */
             drift_particles_host_(needs_drift.data(), n_need, time1);
@@ -196,7 +196,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
             if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
         });
         if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx_dev);
+        gizmo_gpu_free_shared_cached(idx_dev);
         gpu_particles_arena_invalidate();   /* P/CellP mutated in place; arena stale */
         return drift_batch_status_();
     }

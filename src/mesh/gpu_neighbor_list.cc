@@ -188,13 +188,13 @@ GxLeafMirrorView gx_leaf_mirror_current(int n_reachable)
         gpu_dirty_tracker_consume(g_leaf_dirty, leaf_mirror_collect_cb, &collect);
         const int n_marked = (int) marked.size();
         if(n_marked > 0) {
-            int *idx = (int *) gizmo_gpu_alloc_shared((size_t)n_marked * sizeof(int), "leaf_mirror_marked");
+            int *idx = (int *) gizmo_gpu_alloc_shared_cached((size_t)n_marked * sizeof(int), "leaf_mirror_marked");
             if(!idx) {g_leaf_slots_moved_filled = 0; return none;}   /* the marks are consumed: the next use fills whole */
-            for(int k = 0; k < n_marked; k++) {idx[k] = marked[k];}
+            memcpy(idx, marked.data(), (size_t)n_marked * sizeof(int));
             Kokkos::parallel_for("leaf_mirror_refresh", n_marked, KOKKOS_LAMBDA(int k) {
                 const int j = idx[k]; lp[j] = Pd[j].Pos; lt[j] = (unsigned char)Pd[j].Type;});
             Kokkos::fence();
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx);
+            gizmo_gpu_free_shared_cached(idx);
         }
     }
     GxLeafMirrorView view;
