@@ -2185,6 +2185,13 @@ void pmtidaltensor_periodic_fourier(int component)
 
   fac = All.G / (M_PI * All.BoxSize);	/* to get potential */
 
+  int comp_begin = component, comp_end = component;
+  if(component < 0)
+    {
+      comp_begin = 0;
+      comp_end = 5;
+    }
+
   pm_init_periodic_allocate();
 
 
@@ -2385,188 +2392,195 @@ void pmtidaltensor_periodic_fourier(int component)
 	}
     }
 
-  /* Do the FFT of the density field */
+  /* Do the FFT of the density field ONCE and preserve spectrum in tidal_workspace across components */
   fftw_execute(fft_forward_plan);
-    
-  /* multiply with Green's function for the potential */
-  for(y = slabstart_y; y < slabstart_y + nslab_y; y++)
-    for(x = 0; x < PMGRID; x++)
-      for(z = 0; z < PMGRID / 2 + 1; z++)
-	{
-	  if(x > PMGRID / 2)
-	    kx = x - PMGRID;
-	  else
-	    kx = x;
-	  if(y > PMGRID / 2)
-	    ky = y - PMGRID;
-	  else
-	    ky = y;
-	  if(z > PMGRID / 2)
-	    kz = z - PMGRID;
-	  else
-	    kz = z;
+  if(comp_begin < comp_end)
+    memcpy(tidal_workspace, fft_of_rhogrid, maxfftsize * sizeof(d_fftw_real));
 
-	  k2 = kx * kx + ky * ky + kz * kz;
+  for(int cur_comp = comp_begin; cur_comp <= comp_end; cur_comp++)
+    {
+      if(cur_comp > comp_begin)
+	memcpy(fft_of_rhogrid, tidal_workspace, maxfftsize * sizeof(d_fftw_real));
 
-	  if(k2 > 0)
+      /* multiply with Green's function for the potential */
+      for(y = slabstart_y; y < slabstart_y + nslab_y; y++)
+	for(x = 0; x < PMGRID; x++)
+	  for(z = 0; z < PMGRID / 2 + 1; z++)
 	    {
-	      smth = -exp(-k2 * asmth2) / k2;
+	      if(x > PMGRID / 2)
+		kx = x - PMGRID;
+	      else
+		kx = x;
+	      if(y > PMGRID / 2)
+		ky = y - PMGRID;
+	      else
+		ky = y;
+	      if(z > PMGRID / 2)
+		kz = z - PMGRID;
+	      else
+		kz = z;
 
-	      /* do deconvolution */
+	      k2 = kx * kx + ky * ky + kz * kz;
 
-	      fx = fy = fz = 1;
-	      if(kx != 0)
+	      if(k2 > 0)
 		{
-		  fx = (M_PI * kx) / PMGRID;
-		  fx = sin(fx) / fx;
-		}
-	      if(ky != 0)
-		{
-		  fy = (M_PI * ky) / PMGRID;
-		  fy = sin(fy) / fy;
-		}
-	      if(kz != 0)
-		{
-		  fz = (M_PI * kz) / PMGRID;
-		  fz = sin(fz) / fz;
-		}
-	      ff = 1 / (fx * fy * fz);
-	      smth *= ff * ff * ff * ff;
+		  smth = -exp(-k2 * asmth2) / k2;
+
+		  /* do deconvolution */
+
+		  fx = fy = fz = 1;
+		  if(kx != 0)
+		    {
+		      fx = (M_PI * kx) / PMGRID;
+		      fx = sin(fx) / fx;
+		    }
+		  if(ky != 0)
+		    {
+		      fy = (M_PI * ky) / PMGRID;
+		      fy = sin(fy) / fy;
+		    }
+		  if(kz != 0)
+		    {
+		      fz = (M_PI * kz) / PMGRID;
+		      fz = sin(fz) / fz;
+		    }
+		  ff = 1 / (fx * fy * fz);
+		  smth *= ff * ff * ff * ff;
 
 
-	      /* end deconvolution */
+		  /* end deconvolution */
 
-	      ip = PMGRID * (PMGRID / 2 + 1) * (y - slabstart_y) + (PMGRID / 2 + 1) * x + z;
+		  ip = PMGRID * (PMGRID / 2 + 1) * (y - slabstart_y) + (PMGRID / 2 + 1) * x + z;
 
-	      /* modify greens function to get second derivatives of potential ("pulling" down k's) */
-	      if(component == 0)
-		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * kx;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * kx;
+		  /* modify greens function to get second derivatives of potential ("pulling" down k's) */
+		  if(cur_comp == 0)
+		    {
+		      cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * kx;
+		      cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * kx;
+		    }
+		  if(cur_comp == 1)
+		    {
+		      cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * ky;
+		      cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * ky;
+		    }
+		  if(cur_comp == 2)
+		    {
+		      cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * kz;
+		      cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * kz;
+		    }
+		  if(cur_comp == 3)
+		    {
+		      cmplx_re(fft_of_rhogrid[ip]) *= smth * ky * ky;
+		      cmplx_im(fft_of_rhogrid[ip]) *= smth * ky * ky;
+		    }
+		  if(cur_comp == 4)
+		    {
+		      cmplx_re(fft_of_rhogrid[ip]) *= smth * ky * kz;
+		      cmplx_im(fft_of_rhogrid[ip]) *= smth * ky * kz;
+		    }
+		  if(cur_comp == 5)
+		    {
+		      cmplx_re(fft_of_rhogrid[ip]) *= smth * kz * kz;
+		      cmplx_im(fft_of_rhogrid[ip]) *= smth * kz * kz;
+		    }
+
+		  /* prefactor = (2*M_PI) / All.BoxSize */
+		  /* note: tidal tensor = - d^2 Phi/ dx_i dx_j  -- make sure the sign is correct here -- */
+		  cmplx_re(fft_of_rhogrid[ip]) *= (2 * M_PI) * (2 * M_PI) / (All.BoxSize * All.BoxSize);
+		  cmplx_im(fft_of_rhogrid[ip]) *= (2 * M_PI) * (2 * M_PI) / (All.BoxSize * All.BoxSize);
+
 		}
-	      if(component == 1)
+	    }
+
+      if(slabstart_y == 0)
+	cmplx_re(fft_of_rhogrid[0]) = cmplx_im(fft_of_rhogrid[0]) = 0.0;
+
+      /* Do the inverse FFT to get the tidal tensor component */
+      fftw_execute(fft_inverse_plan);
+      /* Now rhogrid holds the tidal tensor componet */
+
+      /* now read out the tidal tensor component */
+
+      /* send the tidal tensor component to the right processors */
+
+      for(level = 0; level < (1 << PTask); level++)	/* note: for level=0, target is the same task */
+	{
+	  sendTask = ThisTask;
+	  recvTask = ThisTask ^ level;
+
+	  if(recvTask < NTask)
+	    {
+	      if(level > 0)
 		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * ky;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * ky;
+		  import_data =
+		    (fftw_real *) mymalloc("import_data",
+					   localfield_recv[recvTask] * sizeof(fftw_real));
+		  import_globalindex =
+		    (large_array_offset *) mymalloc("import_globalindex",
+						    localfield_recv[recvTask] * sizeof(large_array_offset));
+
+		  if(localfield_count[recvTask] > 0
+		     || localfield_recv[recvTask] > 0)
+		    {
+		      MPI_Sendrecv(localfield_globalindex + localfield_offset[recvTask],
+				   localfield_count[recvTask] * sizeof(large_array_offset),
+				   MPI_BYTE, recvTask, TAG_PERIODIC_C, import_globalindex,
+				   localfield_recv[recvTask] * sizeof(large_array_offset),
+				   MPI_BYTE, recvTask, TAG_PERIODIC_C, MPI_COMM_WORLD, &status);
+		    }
 		}
-	      if(component == 2)
+	      else
 		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * kz;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * kz;
-		}
-	      if(component == 3)
-		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * ky * ky;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * ky * ky;
-		}
-	      if(component == 4)
-		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * ky * kz;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * ky * kz;
-		}
-	      if(component == 5)
-		{
-		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kz * kz;
-		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kz * kz;
+		  import_data = localfield_data + localfield_offset[ThisTask];
+		  import_globalindex = localfield_globalindex + localfield_offset[ThisTask];
 		}
 
-	      /* prefactor = (2*M_PI) / All.BoxSize */
-	      /* note: tidal tensor = - d^2 Phi/ dx_i dx_j  -- make sure the sign is correct here -- */
-	      cmplx_re(fft_of_rhogrid[ip]) *= (2 * M_PI) * (2 * M_PI) / (All.BoxSize * All.BoxSize);
-	      cmplx_im(fft_of_rhogrid[ip]) *= (2 * M_PI) * (2 * M_PI) / (All.BoxSize * All.BoxSize);
+	      for(i = 0; i < localfield_recv[recvTask]; i++)
+		{
+		  /* determine offset in local FFT slab */
+		  offset =
+		    import_globalindex[i] -
+		    first_slab_of_task[ThisTask] * PMGRID * ((large_array_offset) PMGRID2);
+		  import_data[i] = rhogrid[offset];
+		}
 
+	      if(level > 0)
+		{
+		  MPI_Sendrecv(import_data,
+			       localfield_recv[recvTask] * sizeof(fftw_real), MPI_BYTE,
+			       recvTask, TAG_PERIODIC_A,
+			       localfield_data + localfield_offset[recvTask],
+			       localfield_count[recvTask] * sizeof(fftw_real), MPI_BYTE,
+			       recvTask, TAG_PERIODIC_A, MPI_COMM_WORLD, &status);
+
+		  myfree(import_globalindex);
+		  myfree(import_data);
+		}
 	    }
 	}
 
-  if(slabstart_y == 0)
-    cmplx_re(fft_of_rhogrid[0]) = cmplx_im(fft_of_rhogrid[0]) = 0.0;
+      /* read out the tidal field values, which all have been assembled in localfield_data */
 
-  /* Do the inverse FFT to get the tidal tensor component */
-  fftw_execute(fft_inverse_plan);
-  /* Now rhogrid holds the tidal tensor componet */
-
-  /* now read out the tidal tensor component */
-
-  /* send the tidal tensor component to the right processors */
-
-  for(level = 0; level < (1 << PTask); level++)	/* note: for level=0, target is the same task */
-    {
-      sendTask = ThisTask;
-      recvTask = ThisTask ^ level;
-
-      if(recvTask < NTask)
+      for(i = 0, j = 0; i < NumPart; i++)
 	{
-	  if(level > 0)
+	  while(j < num_on_grid && (part[j].partindex >> 3) != i)
+	    j++;
+
+	  /* possible bugfix: Y.Feng:  (otherwise just pp[xx]=Pos[xx]) */
+	  /* make sure that particles are properly box-wrapped */
+	  for(xx = 0; xx < 3; xx++)
 	    {
-	      import_data =
-		(fftw_real *) mymalloc("import_data",
-				       localfield_recv[recvTask] * sizeof(fftw_real));
-	      import_globalindex =
-		(large_array_offset *) mymalloc("import_globalindex",
-						localfield_recv[recvTask] * sizeof(large_array_offset));
-
-	      if(localfield_count[recvTask] > 0
-		 || localfield_recv[recvTask] > 0)
-		{
-		  MPI_Sendrecv(localfield_globalindex + localfield_offset[recvTask],
-			       localfield_count[recvTask] * sizeof(large_array_offset),
-			       MPI_BYTE, recvTask, TAG_PERIODIC_C, import_globalindex,
-			       localfield_recv[recvTask] * sizeof(large_array_offset),
-			       MPI_BYTE, recvTask, TAG_PERIODIC_C, MPI_COMM_WORLD, &status);
-		}
+	      pp[xx] = P[i].Pos[xx];
+	      pp[xx] = WRAP_POSITION_UNIFORM_BOX(pp[xx]);
 	    }
-	  else
-	    {
-	      import_data = localfield_data + localfield_offset[ThisTask];
-	      import_globalindex = localfield_globalindex + localfield_offset[ThisTask];
-	    }
+	  slab_x = (int) (to_slab_fac * pp[0]);
+	  slab_y = (int) (to_slab_fac * pp[1]);
+	  slab_z = (int) (to_slab_fac * pp[2]);
+	  dx = to_slab_fac * pp[0] - slab_x;
+	  dy = to_slab_fac * pp[1] - slab_y;
+	  dz = to_slab_fac * pp[2] - slab_z;
 
-	  for(i = 0; i < localfield_recv[recvTask]; i++)
-	    {
-	      /* determine offset in local FFT slab */
-	      offset =
-		import_globalindex[i] -
-		first_slab_of_task[ThisTask] * PMGRID * ((large_array_offset) PMGRID2);
-	      import_data[i] = rhogrid[offset];
-	    }
-
-	  if(level > 0)
-	    {
-	      MPI_Sendrecv(import_data,
-			   localfield_recv[recvTask] * sizeof(fftw_real), MPI_BYTE,
-			   recvTask, TAG_PERIODIC_A,
-			   localfield_data + localfield_offset[recvTask],
-			   localfield_count[recvTask] * sizeof(fftw_real), MPI_BYTE,
-			   recvTask, TAG_PERIODIC_A, MPI_COMM_WORLD, &status);
-
-	      myfree(import_globalindex);
-	      myfree(import_data);
-	    }
-	}
-    }
-
-  /* read out the tidal field values, which all have been assembled in localfield_data */
-
-  for(i = 0, j = 0; i < NumPart; i++)
-    {
-      while(j < num_on_grid && (part[j].partindex >> 3) != i)
-	j++;
-
-        /* possible bugfix: Y.Feng:  (otherwise just pp[xx]=Pos[xx]) */
-        /* make sure that particles are properly box-wrapped */
-        for(xx = 0; xx < 3; xx++)
-        {
-            pp[xx] = P[i].Pos[xx];
-            pp[xx] = WRAP_POSITION_UNIFORM_BOX(pp[xx]);
-        }
-        slab_x = (int) (to_slab_fac * pp[0]);
-        slab_y = (int) (to_slab_fac * pp[1]);
-        slab_z = (int) (to_slab_fac * pp[2]);
-        dx = to_slab_fac * pp[0] - slab_x;
-        dy = to_slab_fac * pp[1] - slab_y;
-        dz = to_slab_fac * pp[2] - slab_z; 
-	
-	tidal = 
+	  tidal =
 	    +localfield_data[part[j + 0].localindex] * (1.0 - dx) * (1.0 - dy) * (1.0 - dz)
 	    + localfield_data[part[j + 1].localindex] * (1.0 - dx) * (1.0 - dy) * dz
 	    + localfield_data[part[j + 2].localindex] * (1.0 - dx) * dy * (1.0 - dz)
@@ -2576,32 +2590,33 @@ void pmtidaltensor_periodic_fourier(int component)
 	    + localfield_data[part[j + 6].localindex] * (dx) * dy * (1.0 - dz)
 	    + localfield_data[part[j + 7].localindex] * (dx) * dy * dz;
 
-	tidal *= fac;
+	  tidal *= fac;
 
-	if(component == 0) 
-	{ 
-	    P[i].tidal_tensorpsPM[0][0] += tidal;
-	} 
-	if(component == 1)
-	{
-	    P[i].tidal_tensorpsPM[0][1] += tidal;
+	  if(cur_comp == 0)
+	    {
+	      P[i].tidal_tensorpsPM[0][0] += tidal;
+	    }
+	  if(cur_comp == 1)
+	    {
+	      P[i].tidal_tensorpsPM[0][1] += tidal;
+	    }
+	  if(cur_comp == 2)
+	    {
+	      P[i].tidal_tensorpsPM[0][2] += tidal;
+	    }
+	  if(cur_comp == 3)
+	    {
+	      P[i].tidal_tensorpsPM[1][1] += tidal;
+	    }
+	  if(cur_comp == 4)
+	    {
+	      P[i].tidal_tensorpsPM[1][2] += tidal;
+	    }
+	  if(cur_comp == 5)
+	    {
+	      P[i].tidal_tensorpsPM[2][2] += tidal;
+	    }
 	}
-	if(component == 2)
-	{
-	    P[i].tidal_tensorpsPM[0][2] += tidal;
-	}
-	if(component == 3)
-	{
-	    P[i].tidal_tensorpsPM[1][1] += tidal;
-	}
-	if(component == 4)
-	{
-	    P[i].tidal_tensorpsPM[1][2] += tidal;
-	} 
-	if(component == 5) 
-	{ 
-	    P[i].tidal_tensorpsPM[2][2] += tidal;
-	} 
     }
 
   /* free locallist */
