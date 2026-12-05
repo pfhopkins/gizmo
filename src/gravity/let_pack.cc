@@ -2936,18 +2936,6 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
     return LET_OK;
 }
 
-/* RAII guard using the shared host-RAM local-tree DMA snapshot for device builds.
- * One ~1 ms bulk DMA (Kokkos::deep_copy) at the start of let_run_exchange() lets all
- * multi-threaded host LET-pack workers read local host RAM instead of chasing pointers
- * across C2C into device-preferred Nodes/Extnodes/Nextnode/Father. */
-struct LetTreeHostGuard {
-    struct gpu_host_tree_snapshot_t snap;
-    LetTreeHostGuard() { snap.active = 0; }
-    void acquire_and_swap() { gpu_host_tree_snapshot_acquire(&snap); }
-    void restore()          { gpu_host_tree_snapshot_restore(&snap); }
-    ~LetTreeHostGuard()     { restore(); }
-};
-
 /* ----------------------------------------------------------------------
  * Top-level orchestrator
  * ---------------------------------------------------------------------- */
@@ -2966,10 +2954,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * so the next gpu_particles_arena_acquire re-seeds from host. */
     gpu_particles_arena_invalidate();
 
-    /* Bulk-copy local read-only tree prefix to host RAM for the payload + pack phase,
-     * restored automatically before let_exchange_nodes() or on any early return. */
-    LetTreeHostGuard host_tree_guard;
-    host_tree_guard.acquire_and_swap();
+    /* NOTE: eager bulk DMA of the full local tree to host RAM before let_run_exchange()
+     * was TESTED-RULED-OUT on Horizon GB200 (Job 121650: treebuild median 1.630 -> 1.910 s/build,
+     * +0.28 s/build regression), because LET_PACK touches only upper tree levels which Grace
+     * hardware-coherent caches serve directly without copying hundreds of MB per build. */
 
     /* Reset foreign count -- fresh LET each tree-build cycle */
     Numforeignnodes = 0;
@@ -3244,9 +3232,6 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             endrun(any[1] > 0 ? 90001028 : 90000093);
         }
     }
-
-    /* Restore canonical SharedSpace Nodes/Extnodes/Nextnode/Father BEFORE exchange/install! */
-    host_tree_guard.restore();
 
     let_exchange_status_t exch_status = let_exchange_nodes(send_per_rank, send_count, send_units,
                        send_hdr_per_rank, send_hdr_count, foreign_needed_out);
