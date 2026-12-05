@@ -611,14 +611,14 @@ void init(void)
                — isotope splitting done at first feedback event or from IC file. */
             const double *solar_elem = resolvedism_solar_massfrac;
             double Zfrac = All.InitMetallicityinSolar; /* fraction of solar metallicity */
-#ifdef INPUT_READ_STELLA_STARS
-            if(IC_STELLA_STAR(i)) {double zsun = 0; for(j = ELEM_C; j < STBL_NELEM; j++) {zsun += resolvedism_solar_massfrac[j];} Zfrac = P[i].BirthMetallicity / zsun;} /* star composition = its birth Z */
-#endif
 #ifdef GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY
             if(IC_Metallicity_Columns[P[i].Type] > 0) { /* STL-468: the IC's total Z with the solar pattern */
                 double zsun = 0; for(j = ELEM_C; j < STBL_NELEM; j++) {zsun += solar_elem[j];} /* the 27 tabulated elements */
                 Zfrac = P[i].Metallicity[0] / zsun;
             }
+#endif
+#ifdef INPUT_READ_STELLA_STARS
+            if(IC_STELLA_STAR(i)) {double zsun = 0; for(j = ELEM_C; j < STBL_NELEM; j++) {zsun += solar_elem[j];} Zfrac = P[i].BirthMetallicity / zsun;} /* a Stella star's composition is its birth Z, over the IC Metallicity */
 #endif
             double Zmetal = 0;
             /* 28-slot FIRE-pattern layout:

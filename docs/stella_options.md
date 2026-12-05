@@ -350,3 +350,14 @@ lines of Config_stella_default.sh. Every Stella configuration sets RESOLVED_ISM_
 - **Mass trace.** mass_balance_steps.txt counts mass leaving through an outflow boundary in M_bary (also in non-Stella
   builds), and mass_balance_elements.txt closes every element; MbaryOutflow is not restarted (the trace re-baselines after a
   restart).
+
+## INPUT_READ_STELLA_STARS: Stella stars placed in the initial conditions (off by default)
+
+A regular start (no restart flag) reads only the basic blocks, so a Stella star in a fresh IC would lose its state and get a zero or
+random age. With this flag, Type 4 particles with IMFSampledFlag 1 keep StellarFormationTime, SampleIMFStellarMasses, IMFSampledFlag,
+BirthMetallicity, FormationDensity, MDrawnIa (and LastWindLogAge, PopIII flag, StarModel where compiled). Their element composition is
+set from BirthMetallicity; their feedback state is set as at birth. For a star older than its pre-main sequence the birth mass, when
+SampleIMFStellarMasses[4] is 0, is the current mass plus the cumulative table wind at its age (logged), and the wind pointer starts at
+that age, so no past wind is released. Other Type 4 particles keep today's treatment (random age). The run ends when the IC lacks the
+age, drawn-mass or birth-Z dataset, when a star is past its lifetime at the start, when a living star carries MDrawnIa, or when the
+Stella fields are inconsistent. Needs GALSF_RESOLVEDISM_SAMPLE_IMF; an aged star with winds needs N_STELLAR_MASS >= 5. STL-655.
