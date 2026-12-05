@@ -518,7 +518,7 @@ void fof_fof(int num)
     }
 
 
-  t0 = my_second();
+  t0 = my_second(); HBT_HOOK_FOF_KEYCHECK(num)
 
   fof_find_groups_modern();
 
@@ -1242,7 +1242,7 @@ void fof_save_groups(int num)
 
   /* prepare list of ids with assigned group numbers */
 
-  ID_list = (fof_id_list *)mymalloc("ID_list", sizeof(fof_id_list) * NumPart);
+  ID_list = (fof_id_list *)mymalloc("ID_list", sizeof(fof_id_list) * NumPart); HBT_HOOK_FOF_MEMBERS_BEGIN
 
 #ifdef SUBFIND
   for(i = 0; i < NumPart; i++)
@@ -1267,7 +1267,7 @@ void fof_save_groups(int num)
 	if(fof_key_cmp(FOF_PList[start + lenloc], FOF_GList[i]) == 0)
 	  {
 	    ID_list[Nids].GrNr = FOF_GList[i].GrNr;
-	    ID_list[Nids].ID = P[FOF_PList[start + lenloc].Pindex].ID;
+	    ID_list[Nids].ID = P[FOF_PList[start + lenloc].Pindex].ID; HBT_HOOK_FOF_MEMBER(FOF_PList[start + lenloc].Pindex, FOF_GList[i].GrNr)
 #ifdef SUBFIND
 	    P[FOF_PList[start + lenloc].Pindex].GrNr = FOF_GList[i].GrNr;
 #endif
@@ -1322,7 +1322,7 @@ void fof_save_groups(int num)
       gizmo_exit_bad_stop_if_requested("fof:save_turn");	/* all-rank drain (replaces the in-group barrier): catches per-rank save-IO faults */
     }
 
-  myfree(ID_list);
+  myfree(ID_list); HBT_HOOK_FOF_SUBFIND(num)
 
   t1 = my_second();
   PRINT_STATUS("Group catalogues saved. took = %g sec", timediff(t0, t1));

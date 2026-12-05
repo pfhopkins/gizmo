@@ -698,7 +698,7 @@ void calculate_non_standard_physics(void)
     if(All.Time >= All.TimeNextOnTheFlyFoF) {fof_fof(-1); /* this will find new sink seed halos and/or assign host halo masses for the variable wind model */
         if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlyFoF *= All.TimeBetOnTheFlyFoF;} else {All.TimeNextOnTheFlyFoF += All.TimeBetOnTheFlyFoF;}}
 #endif
-
+    HBT_HOOK_RUN_CADENCE
 #ifdef RADTRANSFER
     /* Under TRANSPORT_SUBCYCLE, standalone RT chemistry (when not subcycled with cooling)
        runs here before the subcycle topology build, while rt_source_injection() runs after
