@@ -886,7 +886,8 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
     double Tdust, T_lower, T_upper, dE, dE1, dE2, dE_lower, dE_upper, dE_guess, dTdust_tol=1e-6;
     double Tdust_fixedpoint_1, Tdust_fixedpoint_2, dummy;
     auto dust_dE_rootfn = [&](double dTdust) {
-        return dust_dE_cooling(i, T, T+dTdust, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell);
+        const double Tdust_eval = DMIN(MAX_DUST_TEMP, DMAX(T + dTdust, MIN_REAL_NUMBER));
+        return dust_dE_cooling(i, T, Tdust_eval, &Tdust_fixedpoint_1, &Tdust_fixedpoint_2, pp, cell);
     };
     if((All.Time==0 )|| (!isfinite(cell[i].Dust_Temperature))) {Tdust=T;} else {Tdust = DMIN(MAX_DUST_TEMP, cell[i].Dust_Temperature);}
 
@@ -937,7 +938,8 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
     if(dE!=0){ // root-solve for Tdust
         double rel_tol = dTdust_tol * DMIN(1., T_lower / DMAX(fabs(T_lower-T), fabs(T_upper-T))); /* solved in Tdust-T: in hot gas |T-Tdust| >> Tdust, and a tolerance relative to it alone leaves Tdust itself unresolved */
         BrentRootfindResult rfr = brent_rootfind(dust_dE_rootfn, T_lower-T, T_upper-T, dE_lower, dE_upper, rel_tol, 1.e-12*T, MAXITER); /* the absolute tolerance, on the temperature scale, ends the solve when the root is at Tdust = T, where a relative one is zero */
-        Tdust = rfr.x + T;
+        if((rfr.iter > MAXITER) || gizmo_gpu_device_has_error()) {return 0;}
+        Tdust = DMIN(MAX_DUST_TEMP, DMAX(rfr.x + T, MIN_REAL_NUMBER));
     }
     double LambdaDust = 0;
 #ifdef COOLING

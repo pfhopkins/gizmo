@@ -52,9 +52,21 @@ BrentRootfindResult brent_rootfind(F&& func,
         double bracket_fac = 1.1;
         int bracket_iter = 0;
         do {
-            double tmp = x_a;
-            x_a = DMIN(x_a, x_b) / bracket_fac;
-            x_b = DMAX(tmp, x_b) * bracket_fac;
+            double lo = DMIN(x_a, x_b);
+            double hi = DMAX(x_a, x_b);
+            if((lo > 0) && (hi > 0)) {
+                x_a = lo / bracket_fac;
+                x_b = hi * bracket_fac;
+            } else {
+                /* Multiplicative scaling (lo/fac, hi*fac) shrinks non-positive bounds
+                   toward 0 instead of expanding them; step outward from the bracket
+                   width so shifted coordinates (e.g., Tdust - T) stay local. */
+                double span = hi - lo;
+                if(span <= 0) { span = DMAX(DMAX(fabs(lo), fabs(hi)), 1.0); }
+                double expand = (bracket_fac - 1.0) * span;
+                x_a = lo - expand;
+                x_b = hi + expand;
+            }
             f_a = func(x_a);
             f_b = func(x_b);
             bracket_iter++;
@@ -63,6 +75,8 @@ BrentRootfindResult brent_rootfind(F&& func,
             PRINT_WARNING("ERROR: Could not bracket root. x_a=%g x_b=%g f_a=%g f_b=%g\n",
                           x_a, x_b, f_a, f_b);
             endrun(234528);
+            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+            return r_fail;
         }
     }
 

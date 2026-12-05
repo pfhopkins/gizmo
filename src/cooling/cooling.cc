@@ -537,6 +537,7 @@ void cooling_parent_routine(void)
                                         char *err_buf, size_t err_cap, const char **failed_tag_out) -> int {
         try {
             Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+                if(gizmo_gpu_device_has_error()) { return; }
                 do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
             });
         } catch(const std::exception &e) {
@@ -563,6 +564,7 @@ void cooling_parent_routine(void)
          * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
         try {
             Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
+                if(gizmo_gpu_device_has_error()) { return; }
                 const int j = kmap ? kmap[jslot] : jslot;
                 set_eos_pressure_impl(j, kp, kc, &eos_tab);
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
@@ -849,6 +851,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
         unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell);
+        if(gizmo_gpu_device_has_error()) {return;}
 #if !defined(CHIMES)
         cell[i].Ne = ne_out; /* update the free electron variable */
 #endif
@@ -1135,17 +1138,52 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     };
     double du_net = cooling_residual_u_du(u, u - u_old), du_net_upper = du_net, du_net_lower = du_net;
 
+    /* Net cooling is solved in x = ln(u/u_old), passing u_trial = u_old*exp(x) explicitly
+       (so huge cooling factors never underflow u_old + du to 0) and du = u_old*expm1(x)
+       for accuracy near x = 0. Net heating is solved in x = u - u_old. Bracketing and Brent
+       share the exact same x_residual(x) and energy reconstruction so endpoint signs cannot
+       diverge across a coordinate roundtrip. */
+    const int solve_in_log = (du_net > 0);
+    const double x_min = solve_in_log ? ((u_old > u_min) ? log(u_min / u_old) : 0.0) : (u_min - u_old);
+    auto u_from_x = [&](double x) {
+        return DMAX(u_min, solve_in_log ? (u_old * exp(x)) : (u_old + x));
+    };
+    auto x_residual = [&](double x) {
+        const double u_trial = u_from_x(x);
+        const double du_trial = solve_in_log
+            ? ((u_trial == u_min && x <= x_min) ? (u_min - u_old) : (u_old * expm1(x)))
+            : (u_trial - u_old);
+        return cooling_residual_u_du(u_trial, du_trial);
+    };
+    double x_upper = 0.0, x_lower = 0.0;
+
     /* bracketing */
     double u_step_fac = 1.1;
     int bracket_iter = 0, skip_rootfind = 0;
     while(du_net_upper * du_net_lower > 0 && bracket_iter<MAXITER){
         if((u_lower <= u_min) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
-        u_upper *= u_step_fac; 
-        du_net_upper = cooling_residual_u_du(u_upper, u_upper - u_old);
-	if(du_net*du_net_upper < 0){u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
-	u_lower = DMAX(u_lower/u_step_fac,u_min); // bound u_lower because we don't trust cooling function below this
-        du_net_lower = cooling_residual_u_du(u_lower, u_lower - u_old);
-	if(du_net*du_net_lower < 0){u_upper = u; du_net_upper = du_net; break;} // let u_lower an u_old be the brackets
+        if(solve_in_log) {
+            const double log_step = log(u_step_fac);
+            x_upper += log_step;
+            u_upper = u_from_x(x_upper);
+            du_net_upper = x_residual(x_upper);
+            if(du_net*du_net_upper < 0){x_lower = 0.0; u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
+            x_lower = DMAX(x_lower - log_step, x_min);
+            u_lower = u_from_x(x_lower);
+            du_net_lower = x_residual(x_lower);
+            if(du_net*du_net_lower < 0){x_upper = 0.0; u_upper = u; du_net_upper = du_net; break;} // let u_lower and u_old be the brackets
+        } else {
+            u_upper *= u_step_fac;
+            x_upper = u_upper - u_old;
+            u_upper = u_from_x(x_upper);
+            du_net_upper = x_residual(x_upper);
+            if(du_net*du_net_upper < 0){x_lower = 0.0; u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
+            u_lower = DMAX(u_lower/u_step_fac, u_min); // bound u_lower because we don't trust cooling function below this
+            x_lower = u_lower - u_old;
+            u_lower = u_from_x(x_lower);
+            du_net_lower = x_residual(x_lower);
+            if(du_net*du_net_lower < 0){x_upper = 0.0; u_upper = u; du_net_upper = du_net; break;} // let u_lower and u_old be the brackets
+        }
         u_step_fac *= 1.1;
         bracket_iter++;
     }
@@ -1153,30 +1191,30 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     else if(fabs(du_net_lower) < MIN_REAL_NUMBER || !isfinite(du_net_lower)) {u=u_lower;}
     else {
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
-            if((du_net_upper * du_net_lower >= 0) || isnan(du_net_lower) || isnan(du_net_upper)) {PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper); endrun(10);}
+            if((du_net_upper * du_net_lower >= 0) || isnan(du_net_lower) || isnan(du_net_upper)) {
+                PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
+                endrun(10);
+                return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
+            }
             
-            /* core iteration to convergence. Net cooling is solved in x = ln(u/u_old), passing u_trial = u_old*exp(x)
-               explicitly (so huge cooling factors never underflow u_old + du to 0) and du = u_old*expm1(x) for accuracy
-               near x = 0. Scaling rel_tol by 1/max(1, |x_b|) keeps the accepted log-width <= 1e-2 even for large cooling
-               factors while remaining relative to |du| near x = 0. Net heating is solved for the change in u. */
-            const int solve_in_log = (du_net > 0);
-            auto x_residual = [&](double x) {
-                return solve_in_log ? cooling_residual_u_du(u_old * exp(x), u_old * expm1(x))
-                                    : cooling_residual_u_du(u_old + x, x);
-            };
-            const double x_a = solve_in_log ? log(u_upper / u_old) : (u_upper - u_old);
-            const double x_b = solve_in_log ? log(u_lower / u_old) : (u_lower - u_old);
-            const double f_a = solve_in_log ? x_residual(x_a) : du_net_upper;
-            const double f_b = solve_in_log ? x_residual(x_b) : du_net_lower;
+            /* Scaling rel_tol by 1/max(1, |x_b|) keeps the accepted log-width <= 1e-2 even for large cooling
+               factors while remaining relative to |du| near x = 0. */
+            const double x_a = x_upper;
+            const double x_b = x_lower;
+            const double f_a = du_net_upper;
+            const double f_b = du_net_lower;
             const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, fabs(x_b))) : 1e-2;
             BrentRootfindResult rfr = brent_rootfind(x_residual, x_a, x_b,
                                                     f_a, f_b,
                                                     rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER);
-            u = solve_in_log ? (u_old * exp(rfr.x)) : (u_old + rfr.x);
+            u = u_from_x(rfr.x);
 
             /* crash condition */
-            if((rfr.iter >= MAXITER) || isnan(u)) {
-                printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
+            if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
+                if(!gizmo_gpu_device_has_error()) {
+                    printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
+                }
+                return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
             }
             u = DMAX(u_min,u);
         } else {u = u_min;}
