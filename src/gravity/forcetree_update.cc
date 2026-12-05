@@ -63,24 +63,26 @@ integertime force_host_lazy_drift_ti(void)
  *  is the one whose kicks have just been closed out — the correct set for this point in
  *  the KDK sequence, and the quantity that sizes the work here.
  *
- *  The route therefore keys on the COMING step's count (All.TreeUpdateHostBelowActive), not
- *  on how many kicks are being propagated. It is independent of the gravity walk's own
- *  routing: a host update drifts nodes lazily and claims them, and a device gravity walk that
- *  follows answers those claims before it reads the mirror, so the two routes need not agree.
- *  When this says host, the device sweep would only cost drifting every node in the tree to
- *  serve however few elements are active. */
+ *  The route therefore keys on the larger of the kicks being propagated (the step just
+ *  closed, ActiveParticleList.size()) and the coming step's count (NumForceUpdateAtSyncPoint),
+ *  matching gpu_force_update.cc: when a large step closes into a small coming step, the
+ *  device path still propagates those kicks in parallel using its chain-only drift rather
+ *  than serializing tens or hundreds of thousands of kicks on the host over device-placed
+ *  node arrays. */
 void force_update_tree(void)
 {
-    /* Two tests.  The count: the device path must drift every node in the tree before its
-     * parallel kick walk is race-free, and that sweep is sized by the tree, not by how much work
-     * this call has to do.  And once any node has been drifted lazily at this time the update
+    /* Two tests.  The count: small updates stay on the host to avoid device launch overhead,
+     * while large kick lists (or large coming steps) run on the device using chain-only drift
+     * or a full sweep.  And once any node has been drifted lazily at this time the update
      * stays on the host whatever the count says: the device path's full-tree sweep skips nodes
      * already at its target time, so it cannot bring their mirror up to date and refuses to run
      * (gpu_force_drift_nodes). A tree built after that drift is exempt: the build rewrote every
      * node and every mirror. */
     const int host_drifted_nodes_now = !gpu_gravity_tree_nodes_current_at(All.Ti_Current)
                                        && (force_host_lazy_drift_ti() == All.Ti_Current);
-    const int few_updates = All.TreeUpdateHostBelowActive > 0 && NumForceUpdateAtSyncPoint < All.TreeUpdateHostBelowActive;
+    const long long n_kicks = (long long) ActiveParticleList.size();
+    const long long n_update = (n_kicks > (long long) NumForceUpdateAtSyncPoint) ? n_kicks : (long long) NumForceUpdateAtSyncPoint;
+    const int few_updates = All.TreeUpdateHostBelowActive > 0 && n_update < All.TreeUpdateHostBelowActive;
     const int to_host = host_drifted_nodes_now || few_updates;
 
     if(!to_host) {gpu_force_update_tree();}
