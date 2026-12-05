@@ -7,7 +7,8 @@
  * (N = flag value) and of every full-sync step closes the window:
  *   STAGE line: an exact stage whose measured dE minus its booked terms exceeds the round-off bar.
  *   SYNC  line: at full syncs, E_tot incl. potential, cumulative stage changes, bookings and the
- *               integration residual dE_tot - sum(stage dE) - integration bookings. */
+ *               integration residual dE_tot - sum(stage dE) - integration bookings.
+ * On-demand drifts inside a stage bracket are moved from the stage to integration (estep_drift_add). */
 #include <mpi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,7 +50,8 @@ static const int estep_book_stage[] = {ESTEP_FB_WIND_AGB, ESTEP_FB_WIND_AGB, EST
     ESTEP_IMF_ACCRETE, ESTEP_MERGE_SPLIT, ESTEP_MERGE_SPLIT, ESTEP_MERGE_SPLIT, ESTEP_MERGE_SPLIT, -1, -1, -2, -2,
     ESTEP_COOLING, -1, -2,
     -1, -1, -1, ESTEP_COOLING, -1, -1, -1,
-    ESTEP_MERGE_SPLIT, -1, -1}; /* the merge's kick of an inactive parent: booked in the merge stage and, negated, with the integration (net zero) */
+    ESTEP_MERGE_SPLIT, -1, /* the merge's kick of an inactive parent: booked in the merge stage and, negated, with the integration (net zero) */
+    -1};
 /* magnetic bookings: kept out of the stage closure, since E_B = 1/2 |BV|^2 / V with V = m/rho moves whenever a tree walk
  * drifts a cell (predict.cc rescales Density); magnetic energy closes only at full syncs */
 static const int estep_book_is_mag[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -136,7 +138,7 @@ void estep_drift_add(int stage, int i, const double before[EC_N])
     }
 }
 
-/* potential energy a particle carries in E_pot as counted below (both halves of its pair terms, the external field at full weight), / a */
+/* potential energy a particle carries in E_pot as estep_local_sums counts it (both halves of its pair terms, the external field at full weight), / a */
 double estep_cell_pot_energy(int i)
 {
     double e = 0;
@@ -325,7 +327,7 @@ void energy_step_trace_report(void)
             fprintf(fd, "# Comoving: LI = int (2 E_kin + E_pot + sum 3(gamma-1) m u + E_mag + 3(gamma_CR-1) E_cr + E_rad) dln a (Layzer-Irvine), trapezoid over syncs; 0 if not comoving.\n");
             fprintf(fd, "# STAGE: exact stage whose window residual = dE(kin+th+cr+rad) - booked exceeds bar = %.1e x (E_abs + |booked|).\n", ESTEP_BAR_EXACT);
             fprintf(fd, "#        d_mag and b_*mag* are shown but not closed per stage: tree walks drift Density, and E_B = 1/2|BV|^2 m/rho moves with it.\n");
-            fprintf(fd, "# SYNC: full sync. int_res = (E_tot - E_tot0) + LI - sum(stage dE) - integration bookings (kick_floor, outflow, cr_clip, rt_emit, rt_abs, rt_toir, ketju_chain_pot, ketju_collision, ketju_expand, merge_parent_kick_to_int).\n");
+            fprintf(fd, "# SYNC: full sync. int_res = (E_tot - E_tot0) + LI - sum(stage dE) - integration bookings (kick_floor, outflow, outflow_pot, cr_clip, rt_emit, rt_abs, rt_toir, ketju_chain_pot, ketju_collision, ketju_expand, merge_parent_kick_to_int).\n");
             fprintf(fd, "#       b_info_*: information only, in no closure (info_hydro_net = the kicks' CumulMHDNumEnergy: sum of d(E_th+E_kin+E_B)/dt x dt of the hydro step, its net energy creation, a rate estimate at VelPred).\n");
             fprintf(fd, "#       tot_res = (E_tot - E_tot0) - all bookings - measured sources (fb_radp, rt_inject%s).\n",
 #ifdef SGCHEM
