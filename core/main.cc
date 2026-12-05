@@ -47,6 +47,7 @@ int main(int argc, char **argv)
   MPI_Init(&argc, &argv);
   MPI_Comm_rank(MPI_COMM_WORLD, &ThisTask);
   MPI_Comm_size(MPI_COMM_WORLD, &NTask);
+  gizmo_node_comm_init();
 
 #ifdef IMPOSE_PINNING
   pin_to_core_set();
@@ -157,6 +158,7 @@ int main(int argc, char **argv)
 #ifdef STARS_INTEGRATED_BY_RUMI
   rumi_finalize();		/* Kokkos before MPI */
 #endif
+  gizmo_node_comm_finalize();
   MPI_Finalize();		/* clean up & finalize MPI */
 
   return 0;

@@ -52,19 +52,52 @@ int intpointer_compare(const void *a, const void *b)
 }
 
 
+/* Persistent node-local (shared-memory) communicator and the counts derived from
+   it. MPI_COMM_WORLD is split once by shared-memory node and the result is kept for
+   the run, so anything that needs node-scoped grouping (node count, node-shared
+   memory windows) uses the same single communicator rather than re-splitting. */
+MPI_Comm GizmoNodeComm       = MPI_COMM_NULL;
+int      GizmoNodeRankOfTask = 0;   /* this task's rank within its node */
+int      GizmoRanksThisNode  = 1;   /* MPI tasks sharing this node */
+int      GizmoNodeCount      = 1;   /* number of distinct shared-memory nodes */
+
+/** Build the persistent node-local communicator and its derived counts. The first
+    (initializing) call is COLLECTIVE over MPI_COMM_WORLD -- it does an Allreduce to
+    count nodes -- so it must run on all ranks; it is invoked once at startup. Later
+    calls are local no-ops. Not for arbitrary subset-of-ranks use. */
+void gizmo_node_comm_init(void)
+{
+    if(GizmoNodeComm != MPI_COMM_NULL) {return;}
+    int mpi_init = 0;
+    MPI_Initialized(&mpi_init);
+    if(!mpi_init) {return;}
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &GizmoNodeComm);
+    MPI_Comm_rank(GizmoNodeComm, &GizmoNodeRankOfTask);
+    MPI_Comm_size(GizmoNodeComm, &GizmoRanksThisNode);
+    int is_node_lead = (GizmoNodeRankOfTask == 0) ? 1 : 0;
+    MPI_Allreduce(&is_node_lead, &GizmoNodeCount, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+}
+
+/** Free the persistent node-local communicator if active and MPI has not finalized. */
+void gizmo_node_comm_finalize(void)
+{
+    if(GizmoNodeComm == MPI_COMM_NULL) {return;}
+    int mpi_fin = 0;
+    MPI_Finalized(&mpi_fin);
+    if(!mpi_fin) {MPI_Comm_free(&GizmoNodeComm);}
+    GizmoNodeComm = MPI_COMM_NULL;
+    GizmoNodeRankOfTask = 0;
+    GizmoRanksThisNode = 1;
+    GizmoNodeCount = 1;
+}
+
 /** Function to calculate the number of unique -nodes- (shared memory machine structures), not MPI tasks, on which we are running.
     often this is specified by global variables by the runtime commands or job scheduler but that is machine-dependent, so we want a
     way to check internally for some memory allocation purposes. */
 int getNodeCount(void)
 {
-    int rank, is_rank0, nodes;
-    MPI_Comm shmcomm;
-    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &shmcomm);
-    MPI_Comm_rank(shmcomm, &rank);
-    is_rank0 = (rank == 0) ? 1 : 0;
-    MPI_Allreduce(&is_rank0, &nodes, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Comm_free(&shmcomm);
-    return nodes;
+    gizmo_node_comm_init();
+    return GizmoNodeCount;
 }
 
 
