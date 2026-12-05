@@ -38,7 +38,7 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
 static long long stella_ic_no_drawn_mass, stella_ic_bad_event_bits; /* Type 4 particles read without a drawn mass; event bits not 0, 1 or 2 */
 static void stella_ic_stars_check(void)
 {
-    long long n[8] = {stella_ic_no_drawn_mass, stella_ic_bad_event_bits, 0, 0, 0, 0, 0, 0}; /* + no age, age < 0, no birth Z, birth Z <= 0, stars, Metallicity != birth Z */
+    long long n[8] = {stella_ic_no_drawn_mass, stella_ic_bad_event_bits, 0, 0, 0, 0, 0, 0}; /* + no age, age < 0, no birth Z, birth Z <= 0, stars, living past death */
     for(int i = 0; i < NumPart; i++) {
         if(P[i].Type != 4 || P[i].StarIdx <= 0) {continue;}
         int s = single_star_slot(P[i].StarIdx); double Zb = SingleStars.Z_birth[s];
@@ -49,22 +49,20 @@ static void stella_ic_stars_check(void)
         n[6]++;
         if(isnan(P[i].StellarAge)) {n[2]++;} else if(P[i].StellarAge > All.TimeBegin) {n[3]++;}
         if(isnan(Zb)) {n[4]++;} else if(Zb < 0 || (Zb == 0 && !popIII)) {n[5]++;}
-#ifdef METALS
-        /* a star is of its birth metallicity (Z_birth = Metallicity[0] at formation, sfr_collect_gas.cc); init.cc sets it from
-           Z_birth unless the IC's Metallicity is kept, which must then agree (to 1e-3: float32 or compressed snapshots) */
-        if((Metallicity_LoadedFromIC_PType[4] == 1 || Metallicity_LoadedFromIC_PType[4] == 3) && !(fabs(P[i].Metallicity[0] - Zb) <= 1.e-3 * Zb)) {n[7]++;}
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        if(!isnan(P[i].StellarAge) && !isnan(Zb) && single_star_ic_past_death(i)) {n[7]++;}
 #endif
     }
     MPI_Allreduce(MPI_IN_PLACE, n, 8, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(ThisTask == 0) {
         printf("INPUT_READ_STELLA_STARS: %lld single stars in the initial conditions keep their formation time and record\n", n[6]);
-        if(n[0]) {printf("INPUT_READ_STELLA_STARS: %lld Type 4 particles have no SingleStarDrawnMass dataset: the initial conditions must say which Type 4 particles are single stars (drawn mass > 0) and which are not (0)\n", n[0]);}
+        if(n[0]) {printf("INPUT_READ_STELLA_STARS: %lld Type 4 particles have no SingleStarDrawnMass dataset: the initial conditions must say which Type 4 particles are single stars (a positive drawn mass) and which are not (0)\n", n[0]);}
         if(n[1]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have SingleStarEventBits other than 0 (alive), 1 (supernova done) or 2 (white dwarf)\n", n[1]);}
-        if(n[2]) {printf("INPUT_READ_STELLA_STARS: %lld single stars (drawn mass > 0) have no StellarFormationTime dataset: their ages are needed\n", n[2]);}
+        if(n[2]) {printf("INPUT_READ_STELLA_STARS: %lld single stars (positive drawn mass) have no StellarFormationTime dataset: their ages are needed\n", n[2]);}
         if(n[3]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a StellarFormationTime after TimeBegin (negative age)\n", n[3]);}
         if(n[4]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have no SingleStarBirthMetallicity dataset\n", n[4]);}
         if(n[5]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a SingleStarBirthMetallicity below zero, or zero for a star that is not Pop III\n", n[5]);}
-        if(n[7]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a Metallicity whose total differs from their SingleStarBirthMetallicity by more than 1e-3 of it\n", n[7]);}
+        if(n[7]) {printf("INPUT_READ_STELLA_STARS: %lld single stars are alive (SingleStarEventBits 0) but older than their table lifetime: they would die at once\n", n[7]);}
         fflush(stdout);
     }
     if(n[0]) {endrun(91601);}

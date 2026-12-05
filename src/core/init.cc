@@ -491,9 +491,17 @@ void init(void)
 #ifdef METALS
 #ifdef GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY
         if(RestartFlag == 0) { /* an IC Metallicity of any width read gives only the total Z (column 0); the elements take the solar pattern */
-            if(Metallicity_LoadedFromIC_PType[P[i].Type] != 1 && Metallicity_LoadedFromIC_PType[P[i].Type] != 3) {
+            if((Metallicity_LoadedFromIC_PType[P[i].Type] != 1 && Metallicity_LoadedFromIC_PType[P[i].Type] != 3)
+#ifdef INPUT_READ_STELLA_STARS
+               || (P[i].Type == 4 && P[i].StarIdx > 0) /* a single star of the ICs: its birth metallicity, below */
+#endif
+               ) {
 #else
-        if(RestartFlag == 0 && Metallicity_LoadedFromIC_PType[P[i].Type] != 1) { /* types whose ICs held this build's full Metallicity keep it */
+        if(RestartFlag == 0 && (Metallicity_LoadedFromIC_PType[P[i].Type] != 1 /* types whose ICs held this build's full Metallicity keep it */
+#ifdef INPUT_READ_STELLA_STARS
+                                || (P[i].Type == 4 && P[i].StarIdx > 0) /* but a single star of the ICs takes its birth metallicity, below */
+#endif
+                                )) {
             {
 #endif
 #if defined(INIT_STELLAR_METALS_AGES_DEFINED)
@@ -502,7 +510,7 @@ void init(void)
             P[i].Metallicity[0] = 0;
 #endif
 #ifdef INPUT_READ_STELLA_STARS
-            if(P[i].Type == 4 && P[i].StarIdx > 0) {P[i].Metallicity[0] = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];} /* a single star is of its birth metallicity, as at its formation (sfr_collect_gas.cc) */
+            if(P[i].Type == 4 && P[i].StarIdx > 0) {P[i].Metallicity[0] = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];} /* a single star is of its birth metallicity with the solar pattern, whatever Metallicity the ICs give it, as at its formation (Z_birth = Metallicity[0], sfr_collect_gas.cc) */
 #endif
             }
             /* initialize abundance ratios. for now, assume solar. only set the base cooling/tracer species,

@@ -325,6 +325,14 @@ double single_star_eventrates(int i, double dt)
 }
 
 #ifdef INPUT_READ_STELLA_STARS
+/* 1 if single star i of the initial conditions is alive (no event bits) but older than its table death age (t_PMS + lifetime) */
+int single_star_ic_past_death(int i)
+{
+    int s = single_star_slot(P[i].StarIdx);
+    double logM, logZ; single_star_logMZ(s, &logM, &logZ);
+    return (SingleStars.event_bits[s] == 0 && single_star_age_yr(i) > single_star_death_age_yr(logM, logZ));
+}
+
 /* wind state of single star i read from initial conditions that do not hold it (NaN: dataset absent, read_ic.cc): no wind is owed at the
    start. A living star with winds has returned the table's cumulative wind up to its present table age, the same reset as a merger
    product (single_star_mergers.cc), so its first delivery is the table's wind from that age on; otherwise none returned (0 = M_drawn) */

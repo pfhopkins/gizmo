@@ -16,7 +16,7 @@
 #GALSF_RESOLVEDISM_RT_TABLE_BANDS
 #RT_TREECOL_STELLAR_PIXELS_PREATTENUATED  # SGChem switch that comes with GALSF_RESOLVEDISM_RT_TABLE_BANDS (list it); drop GALSF_RESOLVEDISM_G0_VARIABLE with the band fluxes
 ## options
-#INPUT_READ_STELLA_STARS                # start flag 0 from ICs with Stella stars: a Type 4 with SingleStarDrawnMass > 0 keeps its StellarFormationTime and record (ICs need SingleStarDrawnMass, StellarFormationTime, SingleStarBirthMetallicity; else the run stops); other Type 4 particles get the zero or random age as without it
+#INPUT_READ_STELLA_STARS                # start flag 0 from ICs with Stella stars: a Type 4 with SingleStarDrawnMass > 0 keeps its StellarFormationTime and record, its Metallicity is its birth Z (ICs need SingleStarDrawnMass, StellarFormationTime, SingleStarBirthMetallicity, living stars within their lifetime; else the run stops); other Type 4 particles get the zero or random age as without it
 #GALSF_FB_MECHANICAL_HEALPIX_WEIGHTS
 #GALSF_ISMDUSTCHEM_HU_MODEL
 #CR_SCALE_WITH_G0
