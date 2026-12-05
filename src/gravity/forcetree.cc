@@ -289,6 +289,9 @@ double force_hmax_per_type_particle_radius(int i)
 static void force_refresh_hmax_per_type_host(int Numnodestree)
 {
     /* Step 1: zero per-type bands in all internal nodes. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, Numnodestree))
+#endif
     for(int no = All.TreeNodeIndexBase; no < All.TreeNodeIndexBase + Numnodestree; no++) {
         for(int t = 0; t < 6; t++) Extnodes[no].hmax_per_type[t] = 0;
     }

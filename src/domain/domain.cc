@@ -2057,18 +2057,21 @@ void domain_exchange(void)
       std::vector<long> thr_gas((size_t) nthreads * (size_t) NTask, 0);
       std::vector<long> thr_oth((size_t) nthreads * (size_t) NTask, 0);
 
-      /* Pass 1: classify outgoing particles and count per-thread, per-destination totals. */
+      /* Single parallel region for Pass 1 (classify/count), prefix offsets, and Pass 2 (pack)
+       * so both passes use the exact same actual OpenMP team size even under OMP_DYNAMIC. */
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
 #endif
       {
 #ifdef _OPENMP
-        const int tid = (nthreads > 1) ? omp_get_thread_num() : 0;
+        const int nt  = (nthreads > 1) ? omp_get_num_threads() : 1;
+        const int tid = (nthreads > 1) ? omp_get_thread_num()  : 0;
 #else
+        const int nt  = 1;
         const int tid = 0;
 #endif
-        const int lo = (int)(((long long) old_NumPart * tid) / nthreads);
-        const int hi = (int)(((long long) old_NumPart * (tid + 1)) / nthreads);
+        const int lo = (int)(((long long) old_NumPart * tid) / nt);
+        const int hi = (int)(((long long) old_NumPart * (tid + 1)) / nt);
         long *cg = thr_gas.data() + (size_t) tid * (size_t) NTask;
         long *co = thr_oth.data() + (size_t) tid * (size_t) NTask;
         for(int k = lo; k < hi; k++)
@@ -2081,34 +2084,28 @@ void domain_exchange(void)
                 if(P[k].Type == 0) {cg[t_dst]++;} else {co[t_dst]++;}
               }
           }
-      }
 
-      /* Compute per-thread disjoint write offsets into partBuf/gasBuf/keyBuf. */
-      for(int r = 0; r < NTask; r++)
+#ifdef _OPENMP
+#pragma omp barrier
+#pragma omp single
+#endif
         {
-          long cg = 0, co = 0;
-          for(int tid = 0; tid < nthreads; tid++)
+          /* Compute per-thread disjoint write offsets into partBuf/gasBuf/keyBuf. */
+          for(int r = 0; r < NTask; r++)
             {
-              const size_t idx = (size_t) tid * (size_t) NTask + (size_t) r;
-              const long dg = thr_gas[idx]; thr_gas[idx] = offset_gas[r] + cg; cg += dg;
-              const long do_ = thr_oth[idx]; thr_oth[idx] = offset[r] + co; co += do_;
+              long sg = 0, so = 0;
+              for(int t = 0; t < nt; t++)
+                {
+                  const size_t idx = (size_t) t * (size_t) NTask + (size_t) r;
+                  const long dg = thr_gas[idx]; thr_gas[idx] = offset_gas[r] + sg; sg += dg;
+                  const long do_ = thr_oth[idx]; thr_oth[idx] = offset[r] + so; so += do_;
+                }
+              count_gas[r] = sg;
+              count[r] = so;
             }
-          count_gas[r] = cg;
-          count[r] = co;
         }
 
-      /* Pass 2: pack outgoing payloads in parallel across threads. */
-#ifdef _OPENMP
-#pragma omp parallel num_threads(nthreads) if(nthreads > 1)
-#endif
-      {
-#ifdef _OPENMP
-        const int tid = (nthreads > 1) ? omp_get_thread_num() : 0;
-#else
-        const int tid = 0;
-#endif
-        const int lo = (int)(((long long) old_NumPart * tid) / nthreads);
-        const int hi = (int)(((long long) old_NumPart * (tid + 1)) / nthreads);
+        /* Pass 2: pack outgoing payloads in parallel across the same team. */
         long *og = thr_gas.data() + (size_t) tid * (size_t) NTask;
         long *oo = thr_oth.data() + (size_t) tid * (size_t) NTask;
         for(int k = lo; k < hi; k++)
@@ -2302,13 +2299,21 @@ void domain_exchange(void)
 
 
 #if !defined(CHIMES)
-  if(!gizmo_particle_storage_needs_staged_mpi_receive())
+  /* Agree collectively on whether every rank can receive directly into P/CellP and on a
+   * common per-message byte cap so every rank enters the exact same MPI exchange schedule. */
+  int local_staged = gizmo_particle_storage_needs_staged_mpi_receive() ? 1 : 0;
+  int any_staged = local_staged;
+  size_t local_cap = comm_chunk_bytes();
+  if(local_cap > (size_t) INT_MAX) {local_cap = (size_t) INT_MAX;}
+  unsigned long long cap_local = (unsigned long long) local_cap, cap_min = cap_local;
+  MPI_Allreduce(&local_staged, &any_staged, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(&cap_local, &cap_min, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+  if(!any_staged)
     {
       /* Bounded-window non-blocking peer exchange: symmetric shift windows overlap up to
        * 32 partner transfers concurrently while preserving exact tag/peer matching. Any rare
-       * single-pair message exceeding the single-call byte cap falls back to chunked Sendrecv. */
-      size_t max_nb_bytes = comm_chunk_bytes();
-      if(max_nb_bytes > (size_t) INT_MAX) {max_nb_bytes = (size_t) INT_MAX;}
+       * single-pair message exceeding the agreed single-call byte cap falls back to chunked Sendrecv. */
+      const size_t max_nb_bytes = (size_t) cap_min;
       const int shift_window = 32;
       std::vector<MPI_Request> reqs;
       reqs.reserve((size_t) shift_window * 10);

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <type_traits>
 
 #include <Kokkos_Core.hpp>
 
@@ -711,6 +712,267 @@ extern "C" void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *
     m->foreign_leaf_type[foreign_slot] = rec->leaf_type;
     m->foreign_leaf_zeta[foreign_slot] = rec->leaf_ags_zeta;
     m->foreign_leaf_soft[foreign_slot] = rec->leaf_force_softening;
+}
+
+/* ===================================================================== */
+/* Batched pinned-host staging + bulk DMA for LET foreign SoA publish.   */
+/* Avoids millions of scalar host-to-HBM Infinity-Fabric/PCIe stores per */
+/* treebuild when GPU_TREE_STORAGE_PLACEMENT=2.                          */
+/* ===================================================================== */
+static constexpr int LET_IMPORT_STAGE_TILE = 32768;
+static char *g_let_stage_buf = NULL;
+static int   g_let_stage_failed = 0;
+static struct gpu_gravity_tree_soa_t g_let_stage_soa{};
+
+static size_t let_stage_carve(char *base, struct gpu_gravity_tree_soa_t *dst, int cap)
+{
+    size_t off = 0;
+    auto take = [&](auto **ptr_out, size_t count) {
+        using ElemT = typename std::remove_pointer<typename std::remove_reference<decltype(*ptr_out)>::type>::type;
+        off = (off + 63u) & ~(size_t) 63u;
+        if(base && ptr_out) {*ptr_out = reinterpret_cast<ElemT *>(base + off);}
+        off += count * sizeof(ElemT);
+    };
+    const size_t n = (size_t) cap;
+    take(dst ? &dst->center   : (Vec3<MyFloat> **) NULL, n);
+    take(dst ? &dst->len      : (MyFloat **) NULL, n);
+    take(dst ? &dst->s        : (Vec3<MyGravFloat> **) NULL, n);
+    take(dst ? &dst->mass     : (MyGravFloat **) NULL, n);
+    take(dst ? &dst->sibling  : (int **) NULL, n);
+    take(dst ? &dst->nextnode : (int **) NULL, n);
+    take(dst ? &dst->father   : (int **) NULL, n);
+    take(dst ? &dst->bitflags : (unsigned int **) NULL, n);
+    take(dst ? &dst->maxsoft  : (MyGravFloat **) NULL, n);
+    take(dst ? &dst->N_part   : (long **) NULL, n);
+    take(dst ? &dst->node_vs  : (Vec3<MyGravFloat> **) NULL, n);
+    take(dst ? &dst->hmax     : (MyGravFloat **) NULL, n);
+    take(dst ? &dst->vmax     : (MyGravFloat **) NULL, n);
+    take(dst ? &dst->divVmax  : (MyGravFloat **) NULL, n);
+    take(dst ? &dst->node_ti  : (integertime **) NULL, n);
+    take(dst ? &dst->foreign_leaf_tag  : (int **) NULL, n);
+    take(dst ? &dst->foreign_leaf_type : (int **) NULL, n);
+    take(dst ? &dst->foreign_leaf_zeta : (MyFloat **) NULL, n);
+    take(dst ? &dst->foreign_leaf_soft : (MyFloat **) NULL, n);
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    take(dst ? &dst->gasmass : (MyGravFloat **) NULL, n);
+#endif
+#ifdef RT_USE_GRAVTREE
+    take(dst ? &dst->stellar_lum : (MyGravFloat **) NULL, n * (size_t) N_RT_FREQ_BINS);
+#ifdef CHIMES_STELLAR_FLUXES
+    take(dst ? &dst->chimes_stellar_lum_G0  : (double **) NULL, n * (size_t) CHIMES_LOCAL_UV_NBINS);
+    take(dst ? &dst->chimes_stellar_lum_ion : (double **) NULL, n * (size_t) CHIMES_LOCAL_UV_NBINS);
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    take(dst ? &dst->rt_source_lum_s  : (Vec3<MyGravFloat> **) NULL, n);
+    take(dst ? &dst->rt_source_lum_vs : (Vec3<MyGravFloat> **) NULL, n);
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    take(dst ? &dst->sink_lum      : (MyGravFloat **) NULL, n);
+    take(dst ? &dst->sink_lum_grad : (Vec3<MyGravFloat> **) NULL, n);
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    take(dst ? &dst->cr_injection : (MyGravFloat **) NULL, n);
+#endif
+#ifdef SINK_CALC_DISTANCES
+    take(dst ? &dst->sink_mass : (MyGravFloat **) NULL, n);
+    take(dst ? &dst->sink_pos  : (Vec3<MyGravFloat> **) NULL, n);
+#if defined(SINK_NODE_MOTION_TRACKED)
+    take(dst ? &dst->sink_vel : (Vec3<MyGravFloat> **) NULL, n);
+    take(dst ? &dst->N_SINK   : (int **) NULL, n);
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+    take(dst ? &dst->sink_acc : (Vec3<MyGravFloat> **) NULL, n);
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+    take(dst ? &dst->MaxFeedbackVel : (MyGravFloat **) NULL, n);
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    take(dst ? &dst->tidal_tensorps : (MyGravFloat **) NULL, n * 6u);
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    take(dst ? &dst->mass_dm : (MyGravFloat **) NULL, n);
+    take(dst ? &dst->s_dm    : (Vec3<MyGravFloat> **) NULL, n);
+    take(dst ? &dst->vs_dm   : (Vec3<MyGravFloat> **) NULL, n);
+#endif
+    return off;
+}
+
+static int let_stage_ensure(void)
+{
+    if(g_let_stage_buf) {return 1;}
+    if(g_let_stage_failed) {return 0;}
+    const size_t bytes = let_stage_carve(NULL, NULL, LET_IMPORT_STAGE_TILE);
+    try {
+        g_let_stage_buf = (char *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>("let_import_stage", bytes);
+    } catch(const std::exception &) {
+        g_let_stage_buf = NULL;
+    }
+    if(!g_let_stage_buf) {g_let_stage_failed = 1; return 0;}
+    memset(&g_let_stage_soa, 0, sizeof(g_let_stage_soa));
+    let_stage_carve(g_let_stage_buf, &g_let_stage_soa, LET_IMPORT_STAGE_TILE);
+    return 1;
+}
+
+extern "C" void gpu_mirror_import_stage_release(void)
+{
+    if(g_let_stage_buf) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(g_let_stage_buf);
+        g_let_stage_buf = NULL;
+    }
+    memset(&g_let_stage_soa, 0, sizeof(g_let_stage_soa));
+    g_let_stage_failed = 0;
+}
+
+static inline void publish_imported_slot_direct(struct gpu_gravity_tree_soa_t *m, long k, int no, int fs, int has_fl)
+{
+    const struct NODE    &n = Nodes[no];
+    const struct extNODE &e = Extnodes[no];
+    m->center[k] = n.center;
+    m->len[k]    = n.len;
+    tree_mirror_put_moments(m, k, n, e);
+    if(m->node_ti) {m->node_ti[k] = n.Ti_current;}
+    m->bitflags[k] = n.u.d.bitflags;
+    m->sibling[k]  = n.u.d.sibling;
+    m->nextnode[k] = n.u.d.nextnode;
+    m->father[k]   = n.u.d.father;
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    for(int t = 0; t < 6; t++) {m->tidal_tensorps[k * 6 + t] = (MyGravFloat) n.tidal_tensorps_prevstep.data[t];}
+#endif
+    if(has_fl) {
+        m->foreign_leaf_tag[fs]  = ForeignLeafTag[fs];
+        m->foreign_leaf_type[fs] = ForeignLeafType[fs];
+        m->foreign_leaf_zeta[fs] = ForeignLeafZeta[fs];
+        m->foreign_leaf_soft[fs] = ForeignLeafSoft[fs];
+    }
+}
+
+extern "C" void gpu_mirror_publish_imported_range(struct gpu_gravity_tree_soa_t *m, int foreign_slot_start, int count)
+{
+    if(!m || !m->center || count <= 0) {return;}
+    const int has_fl = (ForeignLeafTag && m->foreign_leaf_tag) ? 1 : 0;
+    const int base_no = All.TreeNodeIndexBase + MaxNodes;
+#if defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_CUDA)
+    if(count >= 1024 && let_stage_ensure())
+    {
+        Kokkos::DefaultExecutionSpace exec{};
+        auto dma_copy = [&](void *dst_dev, const void *src_pin, size_t nbytes) {
+            if(!dst_dev || !src_pin || nbytes == 0) {return;}
+            Kokkos::deep_copy(exec,
+                Kokkos::View<char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_dev, nbytes),
+                Kokkos::View<const char *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_pin, nbytes));
+        };
+        for(int off = 0; off < count; off += LET_IMPORT_STAGE_TILE)
+        {
+            const int len = (count - off < LET_IMPORT_STAGE_TILE) ? (count - off) : LET_IMPORT_STAGE_TILE;
+            const int fs0 = foreign_slot_start + off;
+            const long k0 = (long) MaxNodes + (long) fs0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, len))
+#endif
+            for(int j = 0; j < len; j++)
+            {
+                const int fs = fs0 + j;
+                const int no = base_no + fs;
+                const struct NODE    &n = Nodes[no];
+                const struct extNODE &e = Extnodes[no];
+                g_let_stage_soa.center[j] = n.center;
+                g_let_stage_soa.len[j]    = n.len;
+                tree_mirror_put_moments(&g_let_stage_soa, j, n, e);
+                if(m->node_ti) {g_let_stage_soa.node_ti[j] = n.Ti_current;}
+                g_let_stage_soa.bitflags[j] = n.u.d.bitflags;
+                g_let_stage_soa.sibling[j]  = n.u.d.sibling;
+                g_let_stage_soa.nextnode[j] = n.u.d.nextnode;
+                g_let_stage_soa.father[j]   = n.u.d.father;
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+                for(int t = 0; t < 6; t++) {g_let_stage_soa.tidal_tensorps[(long) j * 6 + t] = (MyGravFloat) n.tidal_tensorps_prevstep.data[t];}
+#endif
+                if(has_fl) {
+                    g_let_stage_soa.foreign_leaf_tag[j]  = ForeignLeafTag[fs];
+                    g_let_stage_soa.foreign_leaf_type[j] = ForeignLeafType[fs];
+                    g_let_stage_soa.foreign_leaf_zeta[j] = ForeignLeafZeta[fs];
+                    g_let_stage_soa.foreign_leaf_soft[j] = ForeignLeafSoft[fs];
+                }
+            }
+            const size_t ln = (size_t) len;
+            dma_copy(m->center   + k0, g_let_stage_soa.center,   ln * sizeof(Vec3<MyFloat>));
+            dma_copy(m->len      + k0, g_let_stage_soa.len,      ln * sizeof(MyFloat));
+            dma_copy(m->s        + k0, g_let_stage_soa.s,        ln * sizeof(Vec3<MyGravFloat>));
+            dma_copy(m->mass     + k0, g_let_stage_soa.mass,     ln * sizeof(MyGravFloat));
+            dma_copy(m->sibling  + k0, g_let_stage_soa.sibling,  ln * sizeof(int));
+            dma_copy(m->nextnode + k0, g_let_stage_soa.nextnode, ln * sizeof(int));
+            dma_copy(m->father   + k0, g_let_stage_soa.father,   ln * sizeof(int));
+            dma_copy(m->bitflags + k0, g_let_stage_soa.bitflags, ln * sizeof(unsigned int));
+            dma_copy(m->maxsoft  + k0, g_let_stage_soa.maxsoft,  ln * sizeof(MyGravFloat));
+            dma_copy(m->N_part   + k0, g_let_stage_soa.N_part,   ln * sizeof(long));
+            dma_copy(m->node_vs  + k0, g_let_stage_soa.node_vs,  ln * sizeof(Vec3<MyGravFloat>));
+            dma_copy(m->hmax     + k0, g_let_stage_soa.hmax,     ln * sizeof(MyGravFloat));
+            dma_copy(m->vmax     + k0, g_let_stage_soa.vmax,     ln * sizeof(MyGravFloat));
+            dma_copy(m->divVmax  + k0, g_let_stage_soa.divVmax,  ln * sizeof(MyGravFloat));
+            if(m->node_ti) {dma_copy(m->node_ti + k0, g_let_stage_soa.node_ti, ln * sizeof(integertime));}
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+            dma_copy(m->gasmass + k0, g_let_stage_soa.gasmass, ln * sizeof(MyGravFloat));
+#endif
+#ifdef RT_USE_GRAVTREE
+            dma_copy(m->stellar_lum + k0 * (long) N_RT_FREQ_BINS, g_let_stage_soa.stellar_lum, ln * (size_t) N_RT_FREQ_BINS * sizeof(MyGravFloat));
+#ifdef CHIMES_STELLAR_FLUXES
+            dma_copy(m->chimes_stellar_lum_G0  + k0 * (long) CHIMES_LOCAL_UV_NBINS, g_let_stage_soa.chimes_stellar_lum_G0,  ln * (size_t) CHIMES_LOCAL_UV_NBINS * sizeof(double));
+            dma_copy(m->chimes_stellar_lum_ion + k0 * (long) CHIMES_LOCAL_UV_NBINS, g_let_stage_soa.chimes_stellar_lum_ion, ln * (size_t) CHIMES_LOCAL_UV_NBINS * sizeof(double));
+#endif
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+            dma_copy(m->rt_source_lum_s  + k0, g_let_stage_soa.rt_source_lum_s,  ln * sizeof(Vec3<MyGravFloat>));
+            dma_copy(m->rt_source_lum_vs + k0, g_let_stage_soa.rt_source_lum_vs, ln * sizeof(Vec3<MyGravFloat>));
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+            dma_copy(m->sink_lum      + k0, g_let_stage_soa.sink_lum,      ln * sizeof(MyGravFloat));
+            dma_copy(m->sink_lum_grad + k0, g_let_stage_soa.sink_lum_grad, ln * sizeof(Vec3<MyGravFloat>));
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+            dma_copy(m->cr_injection + k0, g_let_stage_soa.cr_injection, ln * sizeof(MyGravFloat));
+#endif
+#ifdef SINK_CALC_DISTANCES
+            dma_copy(m->sink_mass + k0, g_let_stage_soa.sink_mass, ln * sizeof(MyGravFloat));
+            dma_copy(m->sink_pos  + k0, g_let_stage_soa.sink_pos,  ln * sizeof(Vec3<MyGravFloat>));
+#if defined(SINK_NODE_MOTION_TRACKED)
+            dma_copy(m->sink_vel + k0, g_let_stage_soa.sink_vel, ln * sizeof(Vec3<MyGravFloat>));
+            dma_copy(m->N_SINK   + k0, g_let_stage_soa.N_SINK,   ln * sizeof(int));
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+            dma_copy(m->sink_acc + k0, g_let_stage_soa.sink_acc, ln * sizeof(Vec3<MyGravFloat>));
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+            dma_copy(m->MaxFeedbackVel + k0, g_let_stage_soa.MaxFeedbackVel, ln * sizeof(MyGravFloat));
+#endif
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+            dma_copy(m->tidal_tensorps + k0 * 6L, g_let_stage_soa.tidal_tensorps, ln * 6u * sizeof(MyGravFloat));
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+            dma_copy(m->mass_dm + k0, g_let_stage_soa.mass_dm, ln * sizeof(MyGravFloat));
+            dma_copy(m->s_dm    + k0, g_let_stage_soa.s_dm,    ln * sizeof(Vec3<MyGravFloat>));
+            dma_copy(m->vs_dm   + k0, g_let_stage_soa.vs_dm,   ln * sizeof(Vec3<MyGravFloat>));
+#endif
+            if(has_fl) {
+                dma_copy(m->foreign_leaf_tag  + fs0, g_let_stage_soa.foreign_leaf_tag,  ln * sizeof(int));
+                dma_copy(m->foreign_leaf_type + fs0, g_let_stage_soa.foreign_leaf_type, ln * sizeof(int));
+                dma_copy(m->foreign_leaf_zeta + fs0, g_let_stage_soa.foreign_leaf_zeta, ln * sizeof(MyFloat));
+                dma_copy(m->foreign_leaf_soft + fs0, g_let_stage_soa.foreign_leaf_soft, ln * sizeof(MyFloat));
+            }
+            exec.fence();
+        }
+        return;
+    }
+#endif
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, count))
+#endif
+    for(int j = 0; j < count; j++)
+    {
+        const int fs = foreign_slot_start + j;
+        publish_imported_slot_direct(m, (long) MaxNodes + (long) fs, base_no + fs, fs, has_fl);
+    }
 }
 
 extern "C" int gpu_set_soa_nextnode(int abs_idx, int new_nextnode)

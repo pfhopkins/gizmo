@@ -47,6 +47,14 @@ struct gpu_gravity_tree_soa_t;
 struct LETNodeWire;
 void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, const struct LETNodeWire *rec);
 
+/* Publish a contiguous range of already-decoded foreign nodes
+ * [foreign_slot_start, foreign_slot_start + count) from host Nodes[]/Extnodes[]/ForeignLeaf*[]
+ * into the device SoA mirror `m` using batched pinned-host staging + bulk DMA. */
+void gpu_mirror_publish_imported_range(struct gpu_gravity_tree_soa_t *m, int foreign_slot_start, int count);
+
+/* Release the persistent pinned-host staging tile used by gpu_mirror_publish_imported_range. */
+void gpu_mirror_import_stage_release(void);
+
 /* Mirror a single AoS field write into the corresponding SoA
  * slot.  Used by let_unpack_and_install to redirect a local topleaf's
  * nextnode at the foreign subtree root inside SoA, since the topleaf's SoA

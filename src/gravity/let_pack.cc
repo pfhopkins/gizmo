@@ -1910,7 +1910,9 @@ static int let_wire_decode(int kind, let_wire_reader &rd, struct LETNodeWire *w)
     /* Not sent, because no reader of an imported node uses them: father (an imported node has no
      * father here); the momentum gathered since a kick and the kick time (read only behind the
      * kicked bit, which no shipped record carries); the kernel-length and divergence bounds (drifted,
-     * read by nothing); Flag; the sender's own node index.  Installed as fixed values. */
+     * read by nothing); Flag.  FULL records carry the sender's remote_id so targeted shortfall
+     * patching can request missing children in place; compact LEAF records leave remote_id = -1
+     * and restore derived leaf fields here. */
     w->node.u.d.father = -1;
     if(kind == LET_WIRE_KIND_LEAF) {w->remote_id = -1; let_leaf_assign set; let_leaf_derived_fields(set, *w);}
     return 1;
@@ -2667,6 +2669,9 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
             (size_t) hr_off * hdr_sz + 1);
 
         /* Concatenate this window's per-rank send buffers */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(s_off > 65536)
+#endif
         for(int r = 0; r < NTask; r++)
         {
             if(round_send_units[r] > 0 && send_buf_per_rank[r])
@@ -2941,7 +2946,7 @@ struct let_install_sink {
             if(ForeignLeafID && foreign_slot < ForeignLeafIDCap) {ForeignLeafID[foreign_slot] = rec.leaf_id;}
 #endif
         }
-        gpu_mirror_publish_imported_node(mirror, abs_idx, &rec);
+        if(mirror) {gpu_mirror_publish_imported_node(mirror, abs_idx, &rec);}
     }
 };
 
@@ -3033,7 +3038,10 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
             fflush(stdout);
             return LET_UNPACK_INTERNAL;
         }
-        let_install_sink sink = {mirror};
+        /* Decode into host Nodes[]/Extnodes[]/ForeignLeaf*[] first, then publish contiguous
+         * foreign ranges into the device SoA mirror via batched pinned-host DMA so
+         * GPU_TREE_STORAGE_PLACEMENT=2 avoids millions of scalar host-to-HBM writes. */
+        let_install_sink sink = {NULL};
         const long long bad = let_wire_decode_blocks(blocks, sink);
         if(bad >= 0)
         {
@@ -3049,6 +3057,26 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
                        LET_WIRE_EXIT, ThisTask);
             fflush(stdout);
             return LET_UNPACK_INTERNAL;
+        }
+        if(!blocks.empty())
+        {
+            int run_start = -1, run_end = -1;
+            for(int r = 0; r < NTask; r++)
+            {
+                const int rcount = recv_count_per_rank[r];
+                if(rcount <= 0) {continue;}
+                const int fs0 = foreign_slot_prefix[r];
+                if(run_start < 0) {run_start = fs0; run_end = fs0 + rcount;}
+                else if(fs0 == run_end) {run_end = fs0 + rcount;}
+                else {
+                    gpu_mirror_publish_imported_range(mirror, run_start, run_end - run_start);
+                    run_start = fs0; run_end = fs0 + rcount;
+                }
+            }
+            if(run_start >= 0 && run_end > run_start)
+            {
+                gpu_mirror_publish_imported_range(mirror, run_start, run_end - run_start);
+            }
         }
     }
 
@@ -3532,25 +3560,34 @@ struct LETPatchHeader {
     int is_topleaf;
 };
 
-static void let_patch_emit_particle_wire(int p_idx, std::vector<struct LETNodeWire> &out)
+static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableView &tables, std::vector<struct LETNodeWire> &out)
 {
+    if(P[p_idx].Ti_current > All.Ti_Current) {return 0;}
     moment_particle_src<MyFloat> src;
     let_fill_particle_src(p_idx, &src);
+    if(P[p_idx].Ti_current < All.Ti_Current)
+    {
+        /* Predict particle position, velocity, and (for MFV/boundaries) mass at the walk
+         * time using the exact read-only particle motion predictor without mutating P[]/CellP[]. */
+        struct particle_motion_prediction motion(P, CellP, p_idx);
+        predict_particle_motion(motion, All.Ti_Current, &tables);
+        for(int k = 0; k < 3; k++) {src.pos[k] = motion.pos_[k]; src.vel[k] = motion.vel_[k];}
+        src.mass = motion.mass_;
+    }
     struct LETNodeWire w;
     let_emit_particle_leaf_from_src(p_idx, &src, LET_WIRE_EXIT, &w);
-    /* Preserve the particle's actual drift clock so the receiver's walk drifts it from
-     * P[p_idx].Ti_current to All.Ti_Current without mutating local particle state. */
-    w.node.Ti_current = P[p_idx].Ti_current;
+    w.node.Ti_current = All.Ti_Current;
     out.push_back(w);
+    return 1;
 }
 
-static int let_patch_emit_internal_child(int c, std::vector<struct LETNodeWire> &out)
+static int let_patch_emit_internal_child(int c, const struct DriftKickTableView &tables, std::vector<struct LETNodeWire> &out)
 {
     if(c < All.TreeNodeIndexBase || c >= All.TreeNodeIndexBase + MaxNodes) {return 0;}
     if(!(Nodes[c].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
     {
         const int p = Nodes[c].u.d.nextnode;
-        if(p >= 0 && p < All.TreeParticleSlots) {let_patch_emit_particle_wire(p, out); return 1;}
+        if(p >= 0 && p < All.TreeParticleSlots) {return let_patch_emit_particle_wire(p, tables, out);}
         return 0;
     }
     struct LETNodeWire w;
@@ -3562,7 +3599,10 @@ static int let_patch_emit_internal_child(int c, std::vector<struct LETNodeWire> 
     w.extnode = Extnodes[c];
     if(w.node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
     {
-        if(w.extnode.Ti_lastkicked != w.node.Ti_current) {return 0;}
+        /* Fold a pending kick only when the node is strictly behind the walk time;
+         * at node_ti == All.Ti_Current, walks keep the pre-kick velocity for jerk
+         * and sink dynamical friction, so fall back to full rebuild. */
+        if(w.extnode.Ti_lastkicked != w.node.Ti_current || w.node.Ti_current == All.Ti_Current) {return 0;}
         const node_motion_in_arrays mnode = {&w.node, &w.extnode, 0};
         node_motion_fold_kick(mnode);
         w.node.u.d.bitflags &= ~(1u << BITFLAG_NODEHASBEENKICKED);
@@ -3579,10 +3619,10 @@ static int let_patch_emit_internal_child(int c, std::vector<struct LETNodeWire> 
 extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
 {
     if(nodes_added_global_out) {*nodes_added_global_out = 0;}
-    if(NTask <= 1 || MaxForeignNodes <= 0 || !ForeignLeafTag) {return 0;}
+    if(NTask <= 1) {return 0;}
 
     struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
-    int local_ok = (mirror && mirror->center && mirror->foreign_leaf_tag) ? 1 : 0;
+    int local_ok = (MaxForeignNodes > 0 && ForeignLeafTag && mirror && mirror->center && mirror->foreign_leaf_tag) ? 1 : 0;
 
     int local_nodes[512];
     int overflow = 0;
@@ -3655,6 +3695,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
                               sizeof(struct LETPatchRequest), MPI_COMM_WORLD);
 
     /* Fulfill each incoming request on the owning rank */
+    const struct DriftKickTableView patch_tables = drift_kick_table_view_host();
     const int max_wires_per_sender = 8192;
     std::vector<std::vector<struct LETNodeWire>> reply_wires((size_t) NTask);
     std::vector<std::vector<struct LETPatchHeader>> reply_hdrs((size_t) NTask);
@@ -3680,7 +3721,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
                 int member_idx[TREE_LEAF_BUCKET_SIZE];
                 const int nm = let_bucket_members(parent, head, Nodes[parent].u.d.sibling, &slot, &boundary, member_idx);
                 if(nm < 1) {sender_ok = 0; break;}
-                for(int m = 0; m < nm; m++) {let_patch_emit_particle_wire(member_idx[m], sub);}
+                for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; break;}}
 #else
                 sender_ok = 0; break;
 #endif
@@ -3705,17 +3746,18 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
                         if(nm < 0) {sender_ok = 0; break;}
                         if(nm >= 2)
                         {
-                            for(int m = 0; m < nm; m++) {let_patch_emit_particle_wire(member_idx[m], sub);}
+                            for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; break;}}
+                            if(!sender_ok) {break;}
                             child = boundary;
                             continue;
                         }
 #endif
-                        let_patch_emit_particle_wire(child, sub);
+                        if(!let_patch_emit_particle_wire(child, patch_tables, sub)) {sender_ok = 0; break;}
                         child = Nextnode[child];
                     }
                     else if(child >= All.TreeNodeIndexBase && child < All.TreeNodeIndexBase + MaxNodes)
                     {
-                        if(!let_patch_emit_internal_child(child, sub)) {sender_ok = 0; break;}
+                        if(!let_patch_emit_internal_child(child, patch_tables, sub)) {sender_ok = 0; break;}
                         child = Nodes[child].u.d.sibling;
                     }
                     else

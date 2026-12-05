@@ -18,6 +18,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/gpu_error_check.h"
 #include "gpu_gravity_tree.h"
+#include "gpu_pseudo_update.h"
 #include "gpu_topology_finalize.h"   /* gizmo_gpu_prepare_shared_for_free */
 #include "forcetree.h"   /* force_treebuild_generation() — SoA-drift stamp invalidation key */
 
@@ -515,6 +516,7 @@ extern "C" void gpu_gravity_tree_release(void)
     gpu_force_drift_release();
     gpu_moment_refresh_release();
     gpu_gravtree_tables_release();
+    gpu_mirror_import_stage_release();
 }
 
 extern "C" void gpu_gravity_tree_retire(void)

@@ -135,8 +135,42 @@ static int g_shortfall_count = 0;
 
 static KOKKOS_INLINE_FUNCTION void gpu_grav_record_shortfall_node(int no)
 {
-    const int idx = Kokkos::atomic_fetch_add(&g_shortfall_count, 1);
-    if(idx >= 0 && idx < GPU_GRAV_SHORTFALL_CAP) {g_shortfall_nodes[idx] = no;}
+    if(no < 0) {return;}
+    unsigned int slot = ((unsigned int) no * 2654435761u) & (GPU_GRAV_SHORTFALL_CAP - 1);
+    for(int probe = 0; probe < GPU_GRAV_SHORTFALL_CAP; probe++) {
+        const int cur = Kokkos::atomic_load(&g_shortfall_nodes[slot]);
+        if(cur == no) {return;}
+        if(cur == -1) {
+            const int prev = Kokkos::atomic_compare_exchange(&g_shortfall_nodes[slot], -1, no);
+            if(prev == -1) {Kokkos::atomic_inc(&g_shortfall_count); return;}
+            if(prev == no) {return;}
+        }
+        slot = (slot + 1u) & (GPU_GRAV_SHORTFALL_CAP - 1);
+    }
+    Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
+}
+
+static void gpu_grav_reset_shortfall_nodes(void)
+{
+    g_inv_fterm_aggregate = 0;
+    g_unship_aggregate = 0;
+    g_shortfall_count = 0;
+    for(int s = 0; s < GPU_GRAV_SHORTFALL_CAP; s++) {g_shortfall_nodes[s] = -1;}
+}
+
+static void gpu_grav_flush_shortfall_nodes(void)
+{
+    gravity_note_incomplete_import_count(g_inv_fterm_aggregate);
+    gravity_note_unshippable_import(g_unship_aggregate);
+    if(g_shortfall_count > 0) {
+        int compacted[GPU_GRAV_SHORTFALL_CAP];
+        int n_rec = 0;
+        for(int s = 0; s < GPU_GRAV_SHORTFALL_CAP; s++) {
+            const int v = g_shortfall_nodes[s];
+            if(v >= 0) {compacted[n_rec++] = v;}
+        }
+        gravity_note_incomplete_import_nodes(compacted, n_rec, (g_shortfall_count > GPU_GRAV_SHORTFALL_CAP) ? 1 : 0);
+    }
 }
 
 /* The device replicas of weight_function_for_weighted_motion_smoothing and
@@ -2998,8 +3032,8 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
 #endif
 #endif
 
-    /* Invariant guard: reset the per-walk counter. */
-    g_inv_fterm_aggregate = 0; g_unship_aggregate = 0; g_shortfall_count = 0;
+    /* Invariant guard: reset the per-walk counter and deduplicated shortfall set. */
+    gpu_grav_reset_shortfall_nodes();
 
     /* The rest of the context: the source payload arrays and the Hermite and Ewald state.  The
      * pointers it holds are SharedSpace / captured-snapshot addresses valid for the launch. */
@@ -3091,12 +3125,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * this walk's predicate now wants to descend, means the import no longer covers what the walk
      * asks of it.  Counted in the kernel and folded into the shared ledger here; gravity_tree()
      * reduces it across ranks and decides collectively whether to rebuild and redo, or stop. */
-    gravity_note_incomplete_import_count(g_inv_fterm_aggregate);
-    gravity_note_unshippable_import(g_unship_aggregate);
-    if(g_shortfall_count > 0) {
-        const int n_rec = (g_shortfall_count < GPU_GRAV_SHORTFALL_CAP) ? g_shortfall_count : GPU_GRAV_SHORTFALL_CAP;
-        gravity_note_incomplete_import_nodes(g_shortfall_nodes, n_rec, (g_shortfall_count > GPU_GRAV_SHORTFALL_CAP) ? 1 : 0);
-    }
+    gpu_grav_flush_shortfall_nodes();
 
     /* Scatter successes back to host; copy RT CellP fields from device mirror */
     int nsucceeded = 0;
@@ -3529,7 +3558,7 @@ extern "C" int gpu_ewald_walk_primary(void)
 #endif
 
     /* Import-completeness guard: reset the per-walk counter (see the primary walk). */
-    g_inv_fterm_aggregate = 0; g_unship_aggregate = 0; g_shortfall_count = 0;
+    gpu_grav_reset_shortfall_nodes();
 
     Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>> ewald_policy(0, num_active, Kokkos::ChunkSize(1));   /* as the tree walk: uneven per-target cost */
     Kokkos::parallel_for("gpu_ewald_walk_primary", ewald_policy, KOKKOS_LAMBDA(int a) {
@@ -3553,12 +3582,7 @@ extern "C" int gpu_ewald_walk_primary(void)
     /* Import-completeness record, same contract and same ledger as the primary walk: a foreign node
      * the sender shipped as a childless multipole, which this walk has to resolve below, means the
      * import no longer covers what the walk asks of it. */
-    gravity_note_incomplete_import_count(g_inv_fterm_aggregate);
-    gravity_note_unshippable_import(g_unship_aggregate);
-    if(g_shortfall_count > 0) {
-        const int n_rec = (g_shortfall_count < GPU_GRAV_SHORTFALL_CAP) ? g_shortfall_count : GPU_GRAV_SHORTFALL_CAP;
-        gravity_note_incomplete_import_nodes(g_shortfall_nodes, n_rec, (g_shortfall_count > GPU_GRAV_SHORTFALL_CAP) ? 1 : 0);
-    }
+    gpu_grav_flush_shortfall_nodes();
 
     int nsucceeded = 0;
     for(int a = 0; a < num_active; a++) {
