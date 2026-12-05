@@ -85,3 +85,21 @@ def test_restart_resets_integration_baseline(tmp_path):
     lines = [sync_line(1, 0.0, 0.0, 0.0), sync_line(5, 1e-3, 1e-3, 1e-3), "RESTART t=1e-3\n", sync_line(6, 1e-3, 0.0, 0.0), sync_line(9, 2e-3, 2e-3, 2e-3)]
     rep = check_conservation_traces(write(tmp_path, CLEAN_MASS, lines))
     assert rep.ok, rep.summary()
+
+
+def element_line(n, tag, slot, rel):
+    return f"{n:8d}  {tag:<22s}  1.0e-03  {slot}  {rel:+.6e}\n"
+
+
+def test_element_ledger_jump_fails(tmp_path):
+    rows = [element_line(0, "baseline", "Fe", 0.0), element_line(1, "post_fb_thermal", "O", 1e-16)]
+    (write(tmp_path, CLEAN_MASS, CLEAN_ENERGY) / "mass_balance_elements.txt").write_text("# elements\n" + "".join(rows))
+    assert check_conservation_traces(tmp_path).ok
+    (tmp_path / "mass_balance_elements.txt").write_text("# elements\n" + "".join(rows + [element_line(2, "post_fb_thermal", "Fe", 1e-6)]))
+    rep = check_conservation_traces(tmp_path)
+    assert not rep.ok and rep.findings[0]["kind"] == "element_ledger" and rep.findings[0]["stage"] == "post_fb_thermal:Fe"
+
+
+def test_integration_note_reports_the_worst_sync(tmp_path):
+    rep = check_conservation_traces(write(tmp_path, CLEAN_MASS, [sync_line(1, 0.0, 0.0, 0.0), sync_line(5, 1e-3, 3e-4, 3e-4), sync_line(10, 2e-3, 1e-4, 1e-4)]))
+    assert rep.ok and any("worst |int_res|/E_scale = 3.000e-04 at t=1.000000e-03" in n for n in rep.notes)
