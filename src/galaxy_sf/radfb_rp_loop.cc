@@ -130,6 +130,20 @@ RadFBRPSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
  * args.aux->host_locals. cleanup frees it.
  * ========================================================================== */
 
+/* Persistent grow-only SharedSpace staging buffer for active sources (avoids per-step
+ * hipMallocManaged/hipFree churn on tiny-N steps). Released at shutdown. */
+static RadFBRPLocalIn *s_radfb_local_in = nullptr;
+static int             s_radfb_local_in_cap = 0;
+
+void radfb_rp_release_persistent_buffers(void)
+{
+    if (s_radfb_local_in) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
+        s_radfb_local_in = nullptr;
+    }
+    s_radfb_local_in_cap = 0;
+}
+
 void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
                                            DeviceContext& ctx)
 {
@@ -141,33 +155,46 @@ void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
         ctx.per_active_local = nullptr;
         return;
     }
-    RadFBRPLocalIn *uvm = (RadFBRPLocalIn *)
-        gizmo_gpu_alloc_shared((size_t) N * sizeof(RadFBRPLocalIn), NULL);
-    if(!uvm) {
-        ctx.per_active_local = nullptr;
-        ctx.populate_failed = 1;
-        char msg[256];
-        snprintf(msg, sizeof(msg),
-                 "radiation-pressure feedback: could not stage %d active sources (%.1f MB); "
-                 "no momentum is deposited",
-                 N, (double)((size_t) N * sizeof(RadFBRPLocalIn)) / (1024.0 * 1024.0));
-        gizmo_request_controlled_stop(7728, msg, __FILE__, __LINE__, __FUNCTION__);
-        return;
+    if (N > s_radfb_local_in_cap || !s_radfb_local_in) {
+        if (s_radfb_local_in) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
+            s_radfb_local_in = nullptr;
+            s_radfb_local_in_cap = 0;
+        }
+        int new_cap = (N < 256) ? 256 : N;
+        RadFBRPLocalIn *uvm = (RadFBRPLocalIn *)
+            gizmo_gpu_alloc_shared((size_t) new_cap * sizeof(RadFBRPLocalIn), NULL);
+        if(!uvm && new_cap > N) {
+            new_cap = N;
+            uvm = (RadFBRPLocalIn *)
+                gizmo_gpu_alloc_shared((size_t) new_cap * sizeof(RadFBRPLocalIn), NULL);
+        }
+        if(!uvm) {
+            ctx.per_active_local = nullptr;
+            ctx.populate_failed = 1;
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "radiation-pressure feedback: could not stage %d active sources (%.1f MB); "
+                     "no momentum is deposited",
+                     N, (double)((size_t) N * sizeof(RadFBRPLocalIn)) / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(7728, msg, __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        s_radfb_local_in = uvm;
+        s_radfb_local_in_cap = new_cap;
     }
-    std::memcpy(uvm, aux->host_locals, N * sizeof(RadFBRPLocalIn));
+    std::memcpy(s_radfb_local_in, aux->host_locals, (size_t) N * sizeof(RadFBRPLocalIn));
     /* wt_sum field starts at 0 (carried through from radfb_rp_local_fill).
      * iter-0 kernels accumulate into accum.wt_sum; iter-0 after_iter stages
      * it into the source's own entry here before iter 1 dispatches. */
-    ctx.per_active_local = uvm;
+    ctx.per_active_local = s_radfb_local_in;
 }
 
 void RadFBRPSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                           DeviceContext& ctx)
 {
-    if (ctx.per_active_local) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);
-        ctx.per_active_local = nullptr;
-    }
+    /* s_radfb_local_in is persistent and released before Kokkos::finalize(). */
+    ctx.per_active_local = nullptr;
 }
 
 /* ============================================================================

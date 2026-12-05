@@ -49,6 +49,7 @@ void mechfb_run_iterative(int *active_list, int num_active,
  * radiation_pressure_winds_consolidated lives in galaxy_sf/radfb_rp_loop.cc;
  * core/proto.h carries its forward decl. Legacy radiation_pressure_winds_gpu
  * thin-wrapper retired in the radfb_local cleanup commit. ---- */
+void radfb_rp_release_persistent_buffers(void);
 
 
 /* ---- dm_dispersion (GALSF_SUBGRID_WINDS, scaling==2) ----

@@ -23,6 +23,8 @@
  * decl; the linker resolves it from radfb_rp_loop.o. */
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
+#include <algorithm>
+#include <utility>
 #include <vector>
 #include "../mesh/gpu_neighbor_list.h"
 #include "../mesh/ghost_writeback.h"
@@ -180,6 +182,9 @@ static void hii_greedy_ionize_source(const HIISourcePrep& src,
      * sources within one provider call to avoid per-source allocation churn on
      * the GPU path with many HII sources). */
     if((int)ngb_list_touse.capacity() < num_cand) ngb_list_touse.reserve(num_cand > 0 ? num_cand : 1);
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+    std::vector<std::pair<double, int>> dens_idx;
+#endif
 
     int more_iters = 1;
     do {
@@ -206,7 +211,18 @@ static void hii_greedy_ionize_source(const HIISourcePrep& src,
 
         if(numngb > 0) {
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-            qsort(ngb_list_touse.data(), numngb, sizeof(int), compare_densities_for_sort);
+            /* Pre-extract CellP[j].Density once per candidate before sorting (avoids O(N log N)
+             * scattered SharedSpace lookups inside qsort's indirect comparator). */
+            dens_idx.resize((size_t) numngb);
+            for(int n = 0; n < numngb; n++) {
+                const int j = ngb_list_touse[n];
+                dens_idx[(size_t) n] = std::make_pair((double) CellP[j].Density, j);
+            }
+            std::sort(dens_idx.begin(), dens_idx.end(),
+                      [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+                          return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
+                      });
+            for(int n = 0; n < numngb; n++) {ngb_list_touse[n] = dens_idx[(size_t) n].second;}
 #endif
             for(int n = 0; n < numngb; n++) {
                 if(mionized >= mionizable) break;
@@ -395,8 +411,37 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
                            double uion,
                            HIIStats& s)
 {
-    std::vector<int> candidates;
     std::vector<int> ngb_scratch;
+#ifdef _OPENMP
+    if(src.size() >= 16) {
+        /* Read-only tree walks are independent across sources; collect candidate lists
+         * in parallel, then run in-place drift/filter and greedy ionization sequentially
+         * in exact source order. */
+        std::vector<std::vector<int>> all_cands(src.size());
+#pragma omp parallel for schedule(dynamic, 4)
+        for(size_t a = 0; a < src.size(); a++) {
+            const int i = src[a].i;
+            const double R = src[a].R_for_NL;
+            double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };
+            mode_b_local_neighbor_walk(pos_arr, R,
+                                       1u << 0,                 /* gas-only type mask */
+                                       MODE_B_SEARCH_ONEWAY,
+                                       MODE_B_RADIUS_DEFAULT,
+                                       all_cands[a]);
+        }
+        for(size_t a = 0; a < src.size(); a++) {
+            const int i = src[a].i;
+            const double R = src[a].R_for_NL;
+            double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };
+            mode_b_drift_and_filter_candidates(pos_arr, R, 1u << 0, MODE_B_SEARCH_ONEWAY,
+                                               MODE_B_RADIUS_DEFAULT, 1.0, all_cands[a]);
+            hii_greedy_ionize_source(src[a], all_cands[a].data(), (int)all_cands[a].size(),
+                                     uion, ngb_scratch, s);
+        }
+        return;
+    }
+#endif
+    std::vector<int> candidates;
     for(size_t a = 0; a < src.size(); a++) {
         int    i = src[a].i;
         double R = src[a].R_for_NL;

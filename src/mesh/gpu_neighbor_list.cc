@@ -1584,6 +1584,58 @@ struct SidxRaiseRecord {
     double u_min[3], u_max[3], rho;
 };
 
+/* Persistent grow-only staging buffers for sidx_raise_members (capped at SIDX_RAISE_CHUNK).
+ * Eliminates ~10,000+ per-call hipMalloc/hipFree pairs and pageable bounce copies across
+ * tiny-N kicks, mechanical feedback, radiation-pressure winds, and density radius updates.
+ * Released before Kokkos::finalize() via gx_motion_target_release(). */
+struct SidxRaiseWorkspace {
+    SidxRaiseRecord *d_rec = nullptr;
+    SidxRaiseRecord *h_rec = nullptr;
+    int              h_pinned = 0;
+    int              cap = 0;
+};
+static SidxRaiseWorkspace g_sidx_raise_ws;
+
+static void sidx_raise_ws_free(void)
+{
+    if(g_sidx_raise_ws.d_rec) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_sidx_raise_ws.d_rec); g_sidx_raise_ws.d_rec = nullptr;}
+    if(g_sidx_raise_ws.h_rec) {
+        if(g_sidx_raise_ws.h_pinned) {gizmo_gpu_free_pinned_host(g_sidx_raise_ws.h_rec);}
+        else                         {delete[] g_sidx_raise_ws.h_rec;}
+        g_sidx_raise_ws.h_rec = nullptr;
+    }
+    g_sidx_raise_ws.h_pinned = 0;
+    g_sidx_raise_ws.cap = 0;
+}
+
+static int sidx_raise_ws_ensure(int want)
+{
+    if(want <= 0) {return 1;}
+    if(want > SIDX_RAISE_CHUNK) {want = SIDX_RAISE_CHUNK;}
+    if(g_sidx_raise_ws.cap >= want && g_sidx_raise_ws.d_rec && g_sidx_raise_ws.h_rec) {return 1;}
+    int new_cap = (g_sidx_raise_ws.cap > 0) ? g_sidx_raise_ws.cap : 4096;
+    while(new_cap < want && new_cap < SIDX_RAISE_CHUNK) {new_cap *= 2;}
+    if(new_cap > SIDX_RAISE_CHUNK) {new_cap = SIDX_RAISE_CHUNK;}
+    sidx_raise_ws_free();
+    SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) new_cap * sizeof(SidxRaiseRecord), "sidx_raise_records");
+    if(!d_rec) {return 0;}
+    int pinned = 1;
+    SidxRaiseRecord *h_rec = (SidxRaiseRecord *) gizmo_gpu_alloc_pinned_host((size_t) new_cap * sizeof(SidxRaiseRecord), "sidx_raise_records_h");
+    if(!h_rec) {
+        pinned = 0;
+        try {h_rec = new SidxRaiseRecord[(size_t) new_cap];}
+        catch(const std::bad_alloc &) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
+            return 0;
+        }
+    }
+    g_sidx_raise_ws.d_rec    = d_rec;
+    g_sidx_raise_ws.h_rec    = h_rec;
+    g_sidx_raise_ws.h_pinned = pinned;
+    g_sidx_raise_ws.cap      = new_cap;
+    return 1;
+}
+
 /* Raise the kept owned segment of idx over particles list[0..n) (host indices; the first n particles of its
  * source range when list is null).  Only an owned segment is raised: an imported particle's motion and
  * radius do not change while it is imported.
@@ -1607,13 +1659,13 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
     const int refit = (what & SIDX_REFIT_REACH) != 0;
     const double touched_tiles = (n < seg->ntiles) ? (double) n : (double) seg->ntiles;
     const int walk_paths = !refit && !defer_bvh_sweep && (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
-    /* The records are staged in chunks through one host and one device buffer, so a raise or refit over
-     * every member costs a bounded amount of memory beside the segment, whatever the member count. */
+    /* The records are staged in chunks through one persistent host and one device buffer, so a raise or refit
+     * over every member costs a bounded amount of memory beside the segment without per-call hipMalloc/hipFree. */
     const int chunk = (n < SIDX_RAISE_CHUNK) ? n : SIDX_RAISE_CHUNK;
-    std::vector<SidxRaiseRecord> rec;
-    try {rec.resize((size_t)chunk);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; return 2;}
-    SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) chunk * sizeof(SidxRaiseRecord), "sidx_raise_records");
-    if(!d_rec) {seg->rebuild_needed = 1; return 2;}
+    if(!sidx_raise_ws_ensure(chunk)) {seg->rebuild_needed = 1; return 2;}
+    SidxRaiseRecord *rec = g_sidx_raise_ws.h_rec;
+    SidxRaiseRecord *d_rec = g_sidx_raise_ws.d_rec;
+    const int rec_pinned = g_sidx_raise_ws.h_pinned;
     sfc_tile_t *tiles = seg->d_tiles;
     tile_bvh_node_t *bvh = seg->d_bvh;
     const int *slot_of = seg->d_slot_of;
@@ -1658,16 +1710,20 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
             r.j = j;
         }
         if(fault) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
             seg->rebuild_needed = 1;
             gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
                                           "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
             return 1;
         }
         {
-            Kokkos::View<const SidxRaiseRecord*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(rec.data(), (size_t) nk);
             Kokkos::View<SidxRaiseRecord*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_rec, (size_t) nk);
-            Kokkos::deep_copy(dv, hv);
+            if(rec_pinned) {
+                Kokkos::View<const SidxRaiseRecord*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(rec, (size_t) nk);
+                Kokkos::deep_copy(dv, hv);
+            } else {
+                Kokkos::View<const SidxRaiseRecord*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(rec, (size_t) nk);
+                Kokkos::deep_copy(dv, hv);
+            }
         }
         Kokkos::parallel_for("sidx_raise_members", nk, KOKKOS_LAMBDA(int k) {
             const SidxRaiseRecord &r = d_rec[k];
@@ -1698,12 +1754,10 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
         });
         Kokkos::fence();
         if(gizmo_gpu_check_last_error("sidx_raise_members", nk)) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
             seg->rebuild_needed = 1;
             return 1;
         }
     }
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
     if(!walk_paths && !defer_bvh_sweep) {if(sidx_widen_all_levels(seg)) {return 1;}}
     if(refit) {
         /* a band that fell makes a tile's size floor smaller, so its looseness is taken again */
@@ -2167,7 +2221,8 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
         const int handle = own->dirty_handle;
         if(2 * (long)gpu_dirty_tracker_popcount(handle) >= (long)own->source_count && own->source_count > 0) {
             /* most members changed: one refit, whose bands may also fall, rather than a raise per member */
-            if(sidx_raise_members(idx, NULL, own->source_count, SIDX_RAISE_REACH | SIDX_REFIT_REACH) == 0) {
+            const int rc = sidx_raise_members(idx, NULL, own->source_count, SIDX_RAISE_REACH | SIDX_REFIT_REACH);
+            if(rc == 0) {
                 gpu_dirty_tracker_clear(handle);
                 /* a fallen band shrinks a tile's size floor, so the box growth is judged again */
                 if(own->ti_ref < t_now && !(*own->looseness * get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables) <= SIDX_MAX_BOX_GROWTH)) {
@@ -2175,6 +2230,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                 }
             } else {
                 sidx_segment_free(own);
+                if(rc == 1) {ngl_leave_csr_empty(gnl, num_active); return;}
             }
         } else if(gpu_dirty_tracker_popcount(handle) > 0) {
             /* Drain bitset -> host list -> raise. */
@@ -2183,8 +2239,10 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
             gpu_dirty_tracker_consume(handle,
                 [](int j, void *ud){ ((std::vector<int> *)ud)->push_back(j); },
                 &dirty_host);
-            if(sidx_raise_members(idx, dirty_host.data(), (int)dirty_host.size(), SIDX_RAISE_REACH)) {
+            const int rc = sidx_raise_members(idx, dirty_host.data(), (int)dirty_host.size(), SIDX_RAISE_REACH);
+            if(rc) {
                 sidx_segment_free(own);
+                if(rc == 1) {ngl_leave_csr_empty(gnl, num_active); return;}
             }
         }
     }
@@ -3400,7 +3458,8 @@ void gx_motion_target_consume(void)
 
 void gx_motion_target_release(void)
 {
-    if(g_motion_targets.seen || g_motion_targets.list || g_motion_targets.counter) {Kokkos::fence();}
+    if(g_motion_targets.seen || g_motion_targets.list || g_motion_targets.counter || g_sidx_raise_ws.d_rec) {Kokkos::fence();}
+    sidx_raise_ws_free();
     if(g_motion_targets.seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.seen);}
     if(g_motion_targets.list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.list);}
     if(g_motion_targets.counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.counter);}

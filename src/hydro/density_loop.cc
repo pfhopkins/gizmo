@@ -160,7 +160,7 @@ std::vector<int> density_build_active_list(void)
     const long n_act = (long) ActiveParticleList.size();
     std::vector<int> active_list_concat;
     if(!gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act)) {
-        active_list_concat.reserve(NumPart);
+        active_list_concat.reserve((size_t) n_act);
         for (int i : ActiveParticleList) {
             if (density_isactive(i)) active_list_concat.push_back(i);
         }
