@@ -2440,6 +2440,12 @@ static int gpu_grav_dense_walks_flat(int n_cand)
 static int gpu_grav_coop_first_row(int n_cand)
 {
     if(n_cand <= 0) {return -1;}
+    if(!gizmo_gpu_default_space_is_host()) {
+        /* On GPU backends, eliminate the narrow T=Q (8-lane) masked-packet dead zone between
+         * 1-team-per-packet and dense flat saturation: T=64 cooperative teams use full wavefronts
+         * (1 full wave64 on HIP / 2 full warps on CUDA) across the entire sub-flat range. */
+        return gpu_grav_dense_walks_flat(n_cand) ? -1 : 0;
+    }
     const int q = (TREE_QUERY_PACKET_SIZE < GRAV_PACKET_Q_DEV_MAX) ? TREE_QUERY_PACKET_SIZE : GRAV_PACKET_Q_DEV_MAX;
     const int q_eff = (q > 1) ? q : 1;
     const int n_packets = (n_cand + q_eff - 1) / q_eff;

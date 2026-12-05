@@ -1273,11 +1273,11 @@ static void gx_walk_export_discover(
             receiver_ok = 0;
         }
     }
-    /* Host backend.  THREADED: the WALK (dominant cost) runs per received envelope into a pre-sized
-     * per-envelope cand slot — each thread writes ONLY its own index (no shared write), walker
-     * race-safe.  The walk records what may be a neighbour once drifted; the shared accept
-     * then drifts and accepts those candidates (threaded) and emits SERIALLY, peer by
-     * peer in ascending order, which is the order the send set requires. */
+    /* Host backend.  THREADED: the WALK (dominant cost) runs per received envelope, appending
+     * into each thread's flat candidate buffer and recording a (tid, off, len) span per envelope.
+     * Row pointers into those thread buffers are formed serially after the OpenMP barrier, once
+     * buffer growth has finished, in ascending peer order; the shared accept then drifts and
+     * accepts candidates (threaded) and emits serially. */
     /* cold-call probe: with no map yet and one buildable now, a walk that has run longer than the map would cost stops; the
        discovery is then redone with the map (below), so nothing from the stopped walk is used */
     const double probe_budget = (search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;
@@ -1290,9 +1290,16 @@ static void gx_walk_export_discover(
     int probe_stopped = 0;
     if(receiver_ok && !receiver_done_on_device) {
         struct gx_cand_span { int tid; size_t off; int len; };
-        std::vector<std::vector<int>> tcands((size_t)nthr);
-        std::vector<struct gx_cand_span> cand_spans((size_t)(tot_r > 0 ? tot_r : 0));
+        std::vector<std::vector<int>> tcands;
+        std::vector<struct gx_cand_span> cand_spans;
+        try {
+            tcands.resize((size_t)nthr);
+            cand_spans.resize((size_t)(tot_r > 0 ? tot_r : 0));
+        } catch(const std::bad_alloc &) {
+            receiver_ok = 0;
+        }
         int walk_oom = 0;
+        if(receiver_ok) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
@@ -1324,6 +1331,7 @@ static void gx_walk_export_discover(
                 continue;
             }
             cand_spans[(size_t)k] = {tid, off, (int)nfound};
+        }
         }
         /* One row per envelope that found candidates, pointing into its thread's flat candidate
          * buffer, in ascending peer order.  The shared accept drifts the distinct candidates

@@ -750,8 +750,12 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R)
     if(cap_need == 0) return;
     if(pk->cover_leaf_cap < cap_need) {
         struct LETCoverLeaf *nl = (struct LETCoverLeaf *) realloc(pk->cover_leaves, (size_t) cap_need * sizeof(struct LETCoverLeaf));
-        if(!nl) { printf("let_build_cover_tree: cover-leaf realloc failed (cap_need=%d, rank=%d). Stopping.\n",
-                         cap_need, ThisTask); fflush(stdout); endrun(90000091); }
+        if(!nl) {
+            printf("let_build_cover_tree: cover-leaf realloc failed (cap_need=%d, rank=%d). Stopping.\n",
+                   cap_need, ThisTask); fflush(stdout);
+            pk->pack_oom = 1;
+            return;
+        }
         pk->cover_leaves = nl; pk->cover_leaf_cap = cap_need;
     }
     int nleaf = 0;
@@ -780,8 +784,12 @@ static void let_build_cover_tree(struct LETPackContext *pk, int R)
     int need = 2 * nleaf;                  /* balanced tree over nleaf leaves has <= 2*nleaf-1 nodes */
     if(pk->cover_cap < need) {
         struct LETCoverNode *nc = (struct LETCoverNode *) realloc(pk->cover, (size_t) need * sizeof(struct LETCoverNode));
-        if(!nc) { printf("let_build_cover_tree: cover-node realloc failed (need=%d, rank=%d). Stopping.\n",
-                         need, ThisTask); fflush(stdout); endrun(90000092); }
+        if(!nc) {
+            printf("let_build_cover_tree: cover-node realloc failed (need=%d, rank=%d). Stopping.\n",
+                   need, ThisTask); fflush(stdout);
+            pk->pack_oom = 1;
+            return;
+        }
         pk->cover = nc; pk->cover_cap = need;
     }
     cover_build(pk, 0, nleaf);                 /* root = node 0 */
@@ -802,17 +810,11 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
                            double rcut, double rcut2, int is_first_step)
 {
     if(pk->cover_n <= 0) return 0;
-    /* Spatial locality hint: consecutive children/siblings in pack_recurse are frequently opened
-     * by the same cover leaf as their parent.  Checking that leaf first can only short-circuit
-     * to 1 when a real cover leaf opens (exact same boolean result as walking from the root). */
+    /* Branch-priority hint: cover_build assigns preorder DFS indices so left subtree = [c0, c1)
+     * and right subtree = [c1, ...).  Pushing the branch containing last_open_leaf second on the
+     * LIFO stack pops it first, preserving every ancestor test (exact bit-for-bit identical LET
+     * topology) while reaching the opening leaf in O(log N) instead of exploring the opposite half. */
     const int hint = pk->last_open_leaf;
-    if(hint >= 0 && hint < pk->cover_n && pk->cover[hint].c0 < 0) {
-        const struct LETCoverNode *cn = &pk->cover[hint];
-        if(gravtree_open_decision_cell(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
-            node_nsink, cn->bmin, cn->bmax,
-            cn->max_soft, cn->min_soft, cn->aold_min, cn->has_sink, rcut, rcut2, is_first_step) == GRAV_OPEN_NODE)
-            return 1;
-    }
     int stack[64]; int sp = 0; stack[sp++] = 0;   /* root */
     while(sp > 0) {
         int ci = stack[--sp];
@@ -824,7 +826,10 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
             cn->max_soft, cn->min_soft, cn->aold_min, cn->has_sink, rcut, rcut2, is_first_step);
         if(d != GRAV_OPEN_NODE) continue;         /* aggregate doesn't open -> prune this subtree */
         if(cn->c0 < 0) { pk->last_open_leaf = ci; return 1; } /* a real topleaf opens -> essential */
-        if(sp + 2 <= 64) { stack[sp++] = cn->c0; stack[sp++] = cn->c1; }
+        if(sp + 2 <= 64) {
+            if(hint >= cn->c0 && hint < cn->c1) { stack[sp++] = cn->c1; stack[sp++] = cn->c0; }
+            else                                { stack[sp++] = cn->c0; stack[sp++] = cn->c1; }
+        }
         else return 1;                            /* depth guard (unreachable for balanced tree): conservative */
     }
     return 0;
@@ -2233,12 +2238,30 @@ static int let_stream_encode_subtree(struct LETPackContext *pk, struct let_strea
         pk->wire_grow_bytes += (long long)(new_cap - pk->wire_kinds_cap);
         pk->wire_kinds = nk; pk->wire_kinds_cap = new_cap;
     }
-    const size_t max_add = (size_t) sub_n * enc->full_bytes;
-    if(enc->payload_bytes > SIZE_MAX - max_add) {pk->pack_oom = 1; return -1;}
-    const size_t need_pay = enc->payload_bytes + max_add;
+    /* Pass 1 (L2-hot): rebase wire links, classify kinds, and compute exact payload byte count
+     * so pk->wire_payload grows only for the actual encoded kinds (never over-allocating full_bytes
+     * for compact LEAF records). */
+    size_t sub_pay_bytes = 0;
+    for(int j = 0; j < sub_n; j++)
+    {
+        struct LETNodeWire *w = &sub[j];
+        if(w->node.u.d.sibling  >= 0) {w->node.u.d.sibling  += base;}
+        if(w->node.u.d.nextnode >= 0) {w->node.u.d.nextnode += base;}
+        if(w->node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
+        {
+            pk->kicked_records++;
+            if(pk->kicked_records_first < 0 || w->remote_id < pk->kicked_records_first) {pk->kicked_records_first = w->remote_id;}
+        }
+        const int leaf = let_wire_leaf_eligible(w);
+        if(w->leaf_tag == LET_LEAF_TAG_REAL_LEAF) {if(leaf) {pk->leaves_compact++;} else {pk->leaves_full++;}}
+        pk->wire_kinds[(size_t) base + (size_t) j] = (unsigned char)(leaf ? LET_WIRE_KIND_LEAF : LET_WIRE_KIND_FULL);
+        sub_pay_bytes += leaf ? enc->leaf_bytes : enc->full_bytes;
+    }
+    if(enc->payload_bytes > SIZE_MAX - sub_pay_bytes) {pk->pack_oom = 1; return -1;}
+    const size_t need_pay = enc->payload_bytes + sub_pay_bytes;
     if(pk->wire_payload_cap < need_pay)
     {
-        size_t new_cap = pk->wire_payload_cap ? pk->wire_payload_cap : 262144;
+        size_t new_cap = pk->wire_payload_cap ? pk->wire_payload_cap : 65536;
         while(new_cap < need_pay) {new_cap = (new_cap <= SIZE_MAX / 2) ? (new_cap * 2) : need_pay;}
         unsigned char *np = (unsigned char *) realloc(pk->wire_payload, new_cap);
         if(!np)
@@ -2254,19 +2277,7 @@ static int let_stream_encode_subtree(struct LETPackContext *pk, struct let_strea
     let_wire_writer wr = {pk->wire_payload + enc->payload_bytes};
     for(int j = 0; j < sub_n; j++)
     {
-        struct LETNodeWire *w = &sub[j];
-        if(w->node.u.d.sibling  >= 0) {w->node.u.d.sibling  += base;}
-        if(w->node.u.d.nextnode >= 0) {w->node.u.d.nextnode += base;}
-        if(w->node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
-        {
-            pk->kicked_records++;
-            if(pk->kicked_records_first < 0 || w->remote_id < pk->kicked_records_first) {pk->kicked_records_first = w->remote_id;}
-        }
-        const int leaf = let_wire_leaf_eligible(w);
-        if(w->leaf_tag == LET_LEAF_TAG_REAL_LEAF) {if(leaf) {pk->leaves_compact++;} else {pk->leaves_full++;}}
-        const int kind = leaf ? LET_WIRE_KIND_LEAF : LET_WIRE_KIND_FULL;
-        pk->wire_kinds[(size_t) base + (size_t) j] = (unsigned char) kind;
-        let_wire_fields(wr, *w, kind);
+        let_wire_fields(wr, sub[j], (int) pk->wire_kinds[(size_t) base + (size_t) j]);
     }
     enc->total_records = base + sub_n;
     enc->payload_bytes = (size_t)(wr.p - pk->wire_payload);
@@ -2534,7 +2545,8 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
-    for(int d = 0; d < (int) dests.size(); d++) {let_build_cover_tree(&g_pack_dest[d], dests[d]);}
+    for(int d = 0; d < (int) dests.size(); d++) {g_pack_dest[d].pack_oom = 0; let_build_cover_tree(&g_pack_dest[d], dests[d]);}
+    for(int d = 0; d < (int) dests.size(); d++) {if(g_pack_dest[d].pack_oom) {g_let_pack_oom = 1;}}
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
@@ -2548,6 +2560,7 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
 #endif
         struct LETPackRun &x = runs[u];
         const struct LETPackContext *dc = &g_pack_dest[dest_slot[x.r]];
+        if(dc->pack_oom) {x.n = 0; x.hcnt = 0; x.failed = 1; continue;}
         /* the worker reads the destination's cover for this run; its own cover buffers are put back afterwards */
         struct LETCoverNode *own_cover = pk->cover; struct LETCoverLeaf *own_leaves = pk->cover_leaves;
         const int own_cover_n = pk->cover_n, own_cover_cap = pk->cover_cap, own_leaf_cap = pk->cover_leaf_cap;
@@ -2574,7 +2587,7 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
         struct LETPackContext *pk = &g_pack_ctx[0];
 #endif
         const int r = dests[d];
-        int total = 0, htotal = 0, failed = 0;
+        int total = 0, htotal = 0, failed = g_pack_dest[d].pack_oom ? 1 : 0;
         for(const struct LETPackRun &x : runs) {if(x.r == r) {total += x.n; htotal += x.hcnt; failed |= x.failed;}}
         int hcap = 0;
         if(!failed && total > 0) {grow_wire_buf(pk, &pk->scratch, total, &pk->scratch_cap); grow_hdr_buf(pk, &send_hdr_per_rank[r], htotal, &hcap);}
@@ -2633,6 +2646,7 @@ extern "C" int let_pack_for_rank(struct LETPackContext *pk, int R,
      * let_node_essential_for_rank during this receiver's pack). R's clusters span all of
      * R's particles. */
     let_build_cover_tree(pk, R);
+    if(pk->pack_oom) {*out_hdr_count = 0; return 0;}
     return let_pack_topleaves(pk, own_topleaves, 0, n_own_topleaves, out_buf, out_capacity, out_hdr_buf, out_hdr_capacity, out_hdr_count);
 }
 
@@ -3817,14 +3831,32 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             send_count[r] = 0; send_units[r] = 0; send_hdr_count[r] = 0;
             continue;
         }
-        let_build_cover_tree(pk, r);
-        struct let_stream_encoder enc = {0, 0, let_wire_record_bytes(LET_WIRE_KIND_FULL),
-                                               let_wire_record_bytes(LET_WIRE_KIND_LEAF)};
-        n = let_pack_topleaves(pk, own_topleaves.data(), 0, (int) own_topleaves.size(),
-                               &pk->scratch, &pk->scratch_cap,
-                               &send_hdr_per_rank[r], &hcap, &hcnt, &enc);
-        /* Finalize this destination's encoded stream; on any failure it ships nothing, like a failed pack. */
-        const long long units = pk->pack_oom ? -1 : let_stream_encoder_finish(pk, &enc, &send_per_rank[r]);
+        long long units = 0;
+        if(own_topleaves.size() <= 1)
+        {
+            n = let_pack_for_rank(pk, r, all_payloads, own_topleaves.data(), (int) own_topleaves.size(),
+                                  &pk->scratch, &pk->scratch_cap,
+                                  &send_hdr_per_rank[r], &hcap, &hcnt);
+            units = pk->pack_oom ? -1 : let_wire_encode_destination(pk, pk->scratch, n, &send_per_rank[r]);
+        }
+        else
+        {
+            let_build_cover_tree(pk, r);
+            if(pk->pack_oom)
+            {
+                n = 0; hcnt = 0; units = -1;
+            }
+            else
+            {
+                struct let_stream_encoder enc = {0, 0, let_wire_record_bytes(LET_WIRE_KIND_FULL),
+                                                       let_wire_record_bytes(LET_WIRE_KIND_LEAF)};
+                n = let_pack_topleaves(pk, own_topleaves.data(), 0, (int) own_topleaves.size(),
+                                       &pk->scratch, &pk->scratch_cap,
+                                       &send_hdr_per_rank[r], &hcap, &hcnt, &enc);
+                /* Finalize this destination's encoded stream; on any failure it ships nothing, like a failed pack. */
+                units = pk->pack_oom ? -1 : let_stream_encoder_finish(pk, &enc, &send_per_rank[r]);
+            }
+        }
         if(units < 0)
         {
             if(send_per_rank[r]) {free(send_per_rank[r]); send_per_rank[r] = NULL;}
