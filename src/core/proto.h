@@ -1579,6 +1579,7 @@ GIZMO_GPU_FUNCTION int rt_get_lum_band_agn(int i, int mode, double *lum, struct 
 GIZMO_GPU_FUNCTION int rt_get_lum_band_singlestar(int i, int mode, double *lum, struct particle_data *pp, struct gas_cell_data *cell);
 void rt_define_effective_frequencies_in_bands(void);
 GIZMO_GPU_FUNCTION double rt_kappa(int j, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void rt_update_kappas_for_cell(int i, int update_gas_and_ir_bands, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION int check_if_absorbed_photons_can_be_reemitted_into_same_band(int kfreq);
 GIZMO_GPU_FUNCTION double rt_absorb_frac_albedo(int j, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double rt_absorption_rate(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);

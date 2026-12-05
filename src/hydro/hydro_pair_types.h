@@ -68,6 +68,37 @@ static_assert(std::is_trivially_copyable<struct transport_substep_pair_geom>::va
 static_assert(std::is_standard_layout<struct transport_substep_pair_geom>::value,
               "transport_substep_pair_geom must be standard layout");
 
+/* The radiation gradients a slope limiter acts on (FLD/OTVET energy, second-order M1);
+ * the cosmic-ray pressure gradient and first-order M1 energy gradient are not limited.
+ * Canonical definition here so gradient_functions.h, gradients_loop.{h,cc}, density_gpu.cc,
+ * and transport_subcycle.cc all agree. */
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_M1_SECONDORDER))
+#define GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+#endif
+
+/* Direct fused Kokkos kernel + cached 24-byte pair weight vector for the
+ * transported-fields-only gradient refresh when neither slope-limiter extrema
+ * nor in-loop Eddington-tensor differencing is active (covers MFM/MFV CR and
+ * first-order M1 RT builds). */
+#if defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
+    !defined(GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED) && \
+    !defined(RT_COMPGRAD_ET_IN_NGB_LOOP)
+#define TRANSPORT_GRADIENTS_DIRECT_FASTPATH
+#endif
+
+/* Frozen 24-byte pair gradient weight vector (-wk_for_grad * dp) cached on
+ * sub-step 0 for the prefix of CSR pairs active on later sub-steps (s > 0).
+ * Zero vector {0,0,0} is the sentinel for skipped / out-of-kernel (r >= h_i) pairs. */
+struct transport_grad_pair_weight {
+    double w[3];
+};
+static_assert(sizeof(struct transport_grad_pair_weight) == 24,
+              "transport_grad_pair_weight must be 24 bytes");
+static_assert(std::is_trivially_copyable<struct transport_grad_pair_weight>::value,
+              "transport_grad_pair_weight must be trivially copyable");
+static_assert(std::is_standard_layout<struct transport_grad_pair_weight>::value,
+              "transport_grad_pair_weight must be standard layout");
+
 /* Per-active row invariants precomputed once per active particle rather than
  * recomputed for every neighbor j in hydro_accumulate_neighbor. */
 struct hydro_row_precomp {

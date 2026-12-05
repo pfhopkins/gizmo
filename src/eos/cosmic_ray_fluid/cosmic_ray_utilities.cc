@@ -390,6 +390,10 @@ double Get_AlfvenMachNumber_Local(int i, double vA_idealMHD_codeunits, int use_s
     (and uncertain) physical calculation in the relevant sub-routines above, so you don't need to modify all of this in most cases */
 void CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#ifdef CRFLUID_DIFFUSION_SIMPLE_DEVICE
+    CR_assign_diffusion_coeff_simple(i, pp, cell);
+    return;
+#endif
     /* first define some very general variables, and calculate some useful quantities that will be used for any model */
     int k_CRegy; double DiffusionCoeff, CR_kappa_streaming, CRPressureGradScaleLength, v_streaming;
 #if (CRFLUID_DIFFUSION_MODEL > 0) && (CRFLUID_DIFFUSION_MODEL != 5) && (CRFLUID_DIFFUSION_MODEL != 8)
