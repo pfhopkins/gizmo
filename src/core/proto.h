@@ -758,6 +758,7 @@ void drift_particle(int i, integertime time1);
    entries leftward and preserves their order. */
 int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                           int *out_drifted = NULL, int *out_n_drifted = NULL);
+void gpu_drift_workspace_release(void);
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);

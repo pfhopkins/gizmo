@@ -422,34 +422,56 @@ void cooling_parent_routine(void)
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
   if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
     GIZMO_GPU_ENSURE_ALL_FRESH(); /* device cooling reads All mirrors; tiny-N CPU path reads host All directly */
-    static const int GPU_COOL_BATCH_SIZE_PREFERRED = 131072;
-    static const int GPU_COOL_BATCH_SIZE_FALLBACK  = 32768;
+    static const int GPU_COOL_STAGED_BATCH_LADDER[] = {131072, 65536, 32768};
     const int in_place = gizmo_particle_storage_device_reads_in_place();
-    int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_BATCH_SIZE_PREFERRED;
+    int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_STAGED_BATCH_LADDER[0];
     int batch_cap = (N_active < cool_batch) ? N_active : cool_batch;
     /* Where the device reads the particle storage in place (coherent host-device memory, or storage placed on the device),
        the kernels work on P and CellP directly through the list of active cells: no gather, no copies, no scatter -- the
        whole structs (3080 bytes a cell) never move, only what the cooling solve touches is read. Otherwise whole-struct
        staging, shared with the other batched device loops: pooled pinned host buffers filled in parallel, direct DMA each
        way, and device memory the kernel actually reads. Keeping 131072 cells per staged launch amortizes stiff-cell solver
-       tails across fewer GPU launches while the optional pinned host partner overlaps host gather/scatter with device work
-       (and falls back to single-buffered or 32768-cell staging if memory is tight). */
+       tails across fewer GPU launches while the optional pinned host partner overlaps host gather/scatter with device work;
+       if staging or its timestep buffer does not fit, step down cleanly through 65536 -> 32768 cells. */
     struct ParticleStagingBatch batch[2] = {{}, {}};
-    int buffers_ready = 1;
+    int buffers_ready = 0;
     int pipe_host = 0;
-    if(!in_place) {
-        buffers_ready = particle_staging_acquire(&batch[0], batch_cap);
-        if(!buffers_ready && batch_cap > GPU_COOL_BATCH_SIZE_FALLBACK) {
-            cool_batch = GPU_COOL_BATCH_SIZE_FALLBACK;
-            batch_cap  = (N_active < cool_batch) ? N_active : cool_batch;
-            buffers_ready = particle_staging_acquire(&batch[0], batch_cap);
-        }
-        if(buffers_ready && N_active > cool_batch) {
-            pipe_host = particle_staging_acquire_host_partner(&batch[0], batch_cap, &batch[1]);
-        }
-    }
     int *cool_map = NULL;   /* in place: the active cells, readable by the device */
-    if(in_place) {
+    auto ensure_cool_dtime = [&](int want) -> int {
+        if(want <= g_cool_dtime_cap && g_cool_dtime_buf) {return 1;}
+        double *nb = (double *) gizmo_gpu_alloc_shared((size_t) want * sizeof(double), NULL);
+        if(nb) {
+            if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
+            g_cool_dtime_buf = nb; g_cool_dtime_cap = want;
+            return 1;
+        }
+        return (g_cool_dtime_cap >= want && g_cool_dtime_buf) ? 1 : 0;
+    };
+    if(!in_place) {
+        int prev_cap = -1;
+        for(int tier = 0; tier < (int)(sizeof(GPU_COOL_STAGED_BATCH_LADDER) / sizeof(GPU_COOL_STAGED_BATCH_LADDER[0])); tier++) {
+            const int try_batch = GPU_COOL_STAGED_BATCH_LADDER[tier];
+            const int try_cap   = (N_active < try_batch) ? N_active : try_batch;
+            if(try_cap == prev_cap) {continue;}
+            prev_cap = try_cap;
+            cool_batch = try_batch;
+            batch_cap  = try_cap;
+            if(!particle_staging_acquire(&batch[0], batch_cap)) {continue;}
+            if(!ensure_cool_dtime(batch_cap)) {
+                particle_staging_release(&batch[0]);
+                continue;
+            }
+            buffers_ready = 1;
+            if(N_active > cool_batch) {
+                if(particle_staging_acquire_host_partner(&batch[0], batch_cap, &batch[1])) {
+                    if(ensure_cool_dtime(2 * batch_cap)) {pipe_host = 1;}
+                    else {particle_staging_release_host_partner(&batch[1]);}
+                }
+            }
+            break;
+        }
+    } else {
+        buffers_ready = 1;
         if(N_active > g_cool_map_cap) {
             int *nb = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
             if(nb) {
@@ -459,32 +481,9 @@ void cooling_parent_routine(void)
         }
         cool_map = (g_cool_map_cap >= N_active) ? g_cool_map_buf : NULL;
         if(cool_map) {memcpy(cool_map, cool_indices.data(), (size_t) N_active * sizeof(int));} else {buffers_ready = 0;}
+        if(buffers_ready && !ensure_cool_dtime(batch_cap)) {buffers_ready = 0;}
     }
-    /* dtime is captured on the host at gather time because
-       get_particle_timestep_in_physical is host-only. Reused across cooling calls
-       to avoid per-call managed-memory allocation and free synchronization.
-       When double-buffered pipelining is active, allocate 2*batch_cap slots so
-       host fill of the next batch never races with the running GPU tail kernel. */
-    const int dtime_need = pipe_host ? (2 * batch_cap) : batch_cap;
-    if(dtime_need > g_cool_dtime_cap) {
-        double *nb = (double *) gizmo_gpu_alloc_shared((size_t) dtime_need * sizeof(double), NULL);
-        if(nb) {
-            if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
-            g_cool_dtime_buf = nb; g_cool_dtime_cap = dtime_need;
-        }
-    }
-    if(pipe_host && g_cool_dtime_cap < 2 * batch_cap) {
-        particle_staging_release_host_partner(&batch[1]);
-        pipe_host = 0;
-        if(batch_cap > g_cool_dtime_cap) {
-            double *nb = (double *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(double), NULL);
-            if(nb) {
-                if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
-                g_cool_dtime_buf = nb; g_cool_dtime_cap = batch_cap;
-            }
-        }
-    }
-    double *compact_dtime = (g_cool_dtime_cap >= batch_cap) ? g_cool_dtime_buf : NULL;
+    double *compact_dtime = (buffers_ready && g_cool_dtime_cap >= batch_cap) ? g_cool_dtime_buf : NULL;
     if(!buffers_ready || !compact_dtime) {
         /* No batch buffers means this rank cools nothing this step. The count is
          * zeroed rather than returning, so the loop below runs zero batches and
@@ -3159,6 +3158,7 @@ void gizmo_kokkos_finalize(void)
     gpu_gravtree_tables_release();
     force_tree_release_retained();
     particle_staging_pool_release();
+    gpu_drift_workspace_release();
 #if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     cooling_gpu_buffers_release();
 #endif

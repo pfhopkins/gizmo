@@ -261,11 +261,12 @@ static inline int particle_staging_host_is_pinned(const struct ParticleStagingBa
         || (g_stage_host2_pinned && batch->host_P == g_stage_host2.host_P);
 }
 
-/* Explicit per-rank pinned-host retention budget for the optional double-buffering partner.
- * Under this cap the partner is reused across calls (and still reclaimed by trim_if_idle /
- * pool_release); above this cap it is freed immediately on release so large-struct configs do
- * not park excess page-locked host RAM between phases. */
-static const size_t PARTICLE_STAGING_HOST2_RETAIN_BUDGET_BYTES = 512ULL * 1024ULL * 1024ULL;
+/* Explicit per-rank combined pinned-host retention budget covering BOTH the primary staging
+ * pool and the optional double-buffering partner. Under this combined cap the partner stays
+ * resident across cooling calls (and still yields to trim_if_idle / pool_release); above it
+ * the partner is freed immediately on release so heavy multi-physics configs do not park
+ * excess page-locked host RAM between phases. */
+static const size_t PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES = 800ULL * 1024ULL * 1024ULL;
 
 extern "C" int particle_staging_acquire_host_partner(const struct ParticleStagingBatch *primary,
                                                      int capacity,
@@ -308,9 +309,10 @@ extern "C" void particle_staging_release_host_partner(struct ParticleStagingBatc
     if(g_stage_host2_in_use && partner->host_P && partner->host_P == g_stage_host2.host_P)
     {
         g_stage_host2_in_use = 0;
-        const size_t pinned_bytes = (size_t)g_stage_host2.capacity
-                                  * (sizeof(struct particle_data) + sizeof(struct gas_cell_data));
-        if(pinned_bytes > PARTICLE_STAGING_HOST2_RETAIN_BUDGET_BYTES)
+        const size_t elem_bytes = sizeof(struct particle_data) + sizeof(struct gas_cell_data);
+        const size_t primary_pinned_bytes = g_stage_pool_pinned ? ((size_t)g_stage_pool.capacity * elem_bytes) : 0;
+        const size_t partner_pinned_bytes = (size_t)g_stage_host2.capacity * elem_bytes;
+        if(primary_pinned_bytes + partner_pinned_bytes > PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES)
         {
             particle_staging_free_host2();
         }

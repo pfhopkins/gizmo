@@ -52,6 +52,19 @@
    Per-TU because a device symbol cannot be shared across TUs without relocatable
    device code; the allocate-and-fill policy is shared, in the arena. */
 static double *drift_kick_table_dev_ = NULL;
+static int    *g_drift_inplace_idx   = NULL;
+static size_t  g_drift_inplace_cap   = 0;
+static const size_t DRIFT_INPLACE_IDX_RETAIN_CAP = 1024ULL * 1024ULL; /* 4 MiB retention cap */
+
+void gpu_drift_workspace_release(void)
+{
+    if(g_drift_inplace_idx) {
+        Kokkos::fence();
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_drift_inplace_idx);
+        g_drift_inplace_idx = NULL;
+        g_drift_inplace_cap = 0;
+    }
+}
 
 /* Batch size, the same cap the cooling loop uses. What it buys is a bounded staging
    footprint: the helper holds this many compact structs on the host and again on the
@@ -175,13 +188,36 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     if(Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace,
                                   GIZMO_KOKKOS_SHARED_SPACE>::accessible)
     {
-        int *idx_dev = (int *) gizmo_gpu_alloc_shared((size_t)n_need * sizeof(int), "drift_inplace_idx");
+        int *idx_dev = NULL;
+        int idx_owned = 0;
+        const size_t want_idx = (size_t)n_need;
+        if(want_idx <= DRIFT_INPLACE_IDX_RETAIN_CAP) {
+            if(g_drift_inplace_cap < want_idx || !g_drift_inplace_idx) {
+                size_t new_cap = (g_drift_inplace_cap > 0) ? g_drift_inplace_cap : 4096ULL;
+                while(new_cap < want_idx && new_cap < DRIFT_INPLACE_IDX_RETAIN_CAP) {new_cap *= 2ULL;}
+                if(new_cap > DRIFT_INPLACE_IDX_RETAIN_CAP) {new_cap = DRIFT_INPLACE_IDX_RETAIN_CAP;}
+                int *nb = (int *) gizmo_gpu_alloc_shared(new_cap * sizeof(int), "drift_inplace_idx");
+                if(!nb && new_cap > want_idx) {
+                    new_cap = want_idx;
+                    nb = (int *) gizmo_gpu_alloc_shared(new_cap * sizeof(int), "drift_inplace_idx");
+                }
+                if(nb) {
+                    if(g_drift_inplace_idx) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_drift_inplace_idx);}
+                    g_drift_inplace_idx = nb;
+                    g_drift_inplace_cap = new_cap;
+                }
+            }
+            if(g_drift_inplace_cap >= want_idx && g_drift_inplace_idx) {idx_dev = g_drift_inplace_idx;}
+        } else {
+            idx_dev = (int *) gizmo_gpu_alloc_shared(want_idx * sizeof(int), "drift_inplace_idx");
+            if(idx_dev) {idx_owned = 1;}
+        }
         if(!idx_dev) {   /* no shared memory for the index list: the particles still
                             have to be drifted, so the host loop takes them. */
             drift_particles_host_(needs_drift.data(), n_need, time1);
             return drift_batch_status_();
         }
-        memcpy(idx_dev, needs_drift.data(), (size_t)n_need * sizeof(int));
+        memcpy(idx_dev, needs_drift.data(), want_idx * sizeof(int));
         /* Captured by value: a lambda reaching for the P/CellP globals would read
            host memory silently on device. */
         struct particle_data *kp = P;
@@ -196,7 +232,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
             if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
         });
         if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx_dev);
+        if(idx_owned) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx_dev);}
         gpu_particles_arena_invalidate();   /* P/CellP mutated in place; arena stale */
         return drift_batch_status_();
     }

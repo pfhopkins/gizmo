@@ -2516,57 +2516,79 @@ struct LETPackRun {
     struct LETSubtreeHeader *hdr;
 };
 
-/* Pack every destination as runs of own top leaves on all workers (the caller's alternative to one destination per worker).
- * Covers are built per destination (in parallel), the runs packed in parallel against them, then each destination's runs are
- * joined in top-leaf order -- each run's links and header offsets moved up by the records before it -- and encoded.  A run that
- * could not grow its buffers makes its destination ship nothing, as a failed whole-destination pack does. */
-static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRankPayload *all_payloads, const int *own_topleaves, int n_own,
-                                          unsigned char **send_per_rank, int *send_count, int *send_units,
-                                          struct LETSubtreeHeader **send_hdr_per_rank, int *send_hdr_count)
+/* Pack a chosen subset of destinations as runs of own top leaves across all workers (used both when fewer
+ * destinations than workers exist and when one or more nearest-neighbor destinations would otherwise dominate
+ * a single worker thread in the per-destination loop). Covers are built per destination in parallel, runs are
+ * packed in parallel against them, then each destination's runs are joined in top-leaf order -- each run's links
+ * and header offsets shifted by the records before it -- and encoded. Returns 1 if the subset was packed (even if
+ * a destination later hit pack_oom and shipped nothing); returns 0 only if optional_split is nonzero and setup
+ * allocations failed before packing began so the caller can fall back cleanly to whole-destination packing. */
+static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_dest_in,
+                                   const int *own_topleaves, int n_own,
+                                   unsigned char **send_per_rank, int *send_count, int *send_units,
+                                   struct LETSubtreeHeader **send_hdr_per_rank, int *send_hdr_count,
+                                   int optional_split)
 {
-    const int n_dest = NTask - 1;
-    if(g_pack_dest_n < n_dest)
+    if(n_dest_in <= 0 || n_own < 2) {return 1;}
+    if(g_pack_dest_n < n_dest_in)
     {
-        struct LETPackContext *nd = (struct LETPackContext *) realloc(g_pack_dest, (size_t) n_dest * sizeof(struct LETPackContext));
-        if(!nd) {printf("LET pack: destination cover table realloc failed (%d destinations)\n", n_dest); g_let_pack_oom = 1; return;}
-        memset(nd + g_pack_dest_n, 0, (size_t)(n_dest - g_pack_dest_n) * sizeof(struct LETPackContext));
-        g_pack_dest = nd; g_pack_dest_n = n_dest;
+        struct LETPackContext *nd = (struct LETPackContext *) realloc(g_pack_dest, (size_t) n_dest_in * sizeof(struct LETPackContext));
+        if(!nd)
+        {
+            if(optional_split) {return 0;}
+            printf("LET pack: destination cover table realloc failed (%d destinations)\n", n_dest_in);
+            g_let_pack_oom = 1;
+            return 0;
+        }
+        memset(nd + g_pack_dest_n, 0, (size_t)(n_dest_in - g_pack_dest_n) * sizeof(struct LETPackContext));
+        g_pack_dest = nd; g_pack_dest_n = n_dest_in;
     }
-    /* runs per destination: about four per worker over all destinations, never more than the top leaves; split by particle
+    /* runs per destination: about four per worker over the subset, never more than the top leaves; split by particle
      * count so the runs carry similar work */
-    int per_dest = (4 * n_workers + n_dest - 1) / n_dest;
+    int per_dest = (4 * n_workers + n_dest_in - 1) / n_dest_in;
     if(per_dest > n_own) {per_dest = n_own;}
     if(per_dest < 1) {per_dest = 1;}
-    std::vector<long long> weight_prefix((size_t) n_own + 1, 0);
-    for(int k = 0; k < n_own; k++)
-    {
-        const long np = Nodes[DomainNodeIndex[own_topleaves[k]]].N_part;
-        weight_prefix[k + 1] = weight_prefix[k] + ((np > 0) ? np : 1);
-    }
-    std::vector<int> bounds((size_t) per_dest + 1, 0);
-    bounds[per_dest] = n_own;
-    for(int c = 1, k = 0; c < per_dest; c++)
-    {
-        const long long target = weight_prefix[n_own] * c / per_dest;
-        while(k < n_own && weight_prefix[k + 1] <= target) {k++;}
-        bounds[c] = (k > bounds[c - 1]) ? k : bounds[c - 1] + 1;
-        if(bounds[c] > n_own - (per_dest - c)) {bounds[c] = n_own - (per_dest - c);}
-    }
-    std::vector<int> dests;
-    for(int r = 0; r < NTask; r++) {if(r != ThisTask && all_payloads[r].has_cover) {dests.push_back(r);}}
+    std::vector<long long> weight_prefix;
+    std::vector<int> bounds;
     std::vector<struct LETPackRun> runs;
-    for(size_t d = 0; d < dests.size(); d++)
-        for(int c = 0; c < per_dest; c++)
-            {if(bounds[c + 1] > bounds[c]) {struct LETPackRun x = {}; x.r = dests[d]; x.k0 = bounds[c]; x.k1 = bounds[c + 1]; runs.push_back(x);}}
-    /* destination r -> its cover context */
-    std::vector<int> dest_slot(NTask, -1);
-    for(size_t d = 0; d < dests.size(); d++) {dest_slot[dests[d]] = (int) d;}
+    std::vector<int> dest_slot;
+    try
+    {
+        weight_prefix.assign((size_t) n_own + 1, 0);
+        for(int k = 0; k < n_own; k++)
+        {
+            const long np = Nodes[DomainNodeIndex[own_topleaves[k]]].N_part;
+            weight_prefix[(size_t) k + 1] = weight_prefix[(size_t) k] + ((np > 0) ? np : 1);
+        }
+        bounds.assign((size_t) per_dest + 1, 0);
+        bounds[(size_t) per_dest] = n_own;
+        for(int c = 1, k = 0; c < per_dest; c++)
+        {
+            const long long target = weight_prefix[(size_t) n_own] * c / per_dest;
+            while(k < n_own && weight_prefix[(size_t) k + 1] <= target) {k++;}
+            bounds[(size_t) c] = (k > bounds[(size_t) c - 1]) ? k : bounds[(size_t) c - 1] + 1;
+            if(bounds[(size_t) c] > n_own - (per_dest - c)) {bounds[(size_t) c] = n_own - (per_dest - c);}
+        }
+        runs.reserve((size_t) n_dest_in * (size_t) per_dest);
+        for(int d = 0; d < n_dest_in; d++)
+            for(int c = 0; c < per_dest; c++)
+                {if(bounds[(size_t) c + 1] > bounds[(size_t) c]) {struct LETPackRun x = {}; x.r = dests_in[d]; x.k0 = bounds[(size_t) c]; x.k1 = bounds[(size_t) c + 1]; runs.push_back(x);}}
+        dest_slot.assign((size_t) NTask, -1);
+        for(int d = 0; d < n_dest_in; d++) {dest_slot[(size_t) dests_in[d]] = d;}
+    }
+    catch(const std::bad_alloc &)
+    {
+        if(optional_split) {return 0;}
+        printf("LET pack: run-split setup allocation failed (%d destinations)\n", n_dest_in);
+        g_let_pack_oom = 1;
+        return 0;
+    }
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
-    for(int d = 0; d < (int) dests.size(); d++) {g_pack_dest[d].pack_oom = 0; let_build_cover_tree(&g_pack_dest[d], dests[d]);}
-    for(int d = 0; d < (int) dests.size(); d++) {if(g_pack_dest[d].pack_oom) {g_let_pack_oom = 1;}}
+    for(int d = 0; d < n_dest_in; d++) {g_pack_dest[d].pack_oom = 0; let_build_cover_tree(&g_pack_dest[d], dests_in[d]);}
+    for(int d = 0; d < n_dest_in; d++) {if(g_pack_dest[d].pack_oom) {g_let_pack_oom = 1;}}
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
@@ -2579,7 +2601,7 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
         struct LETPackContext *pk = &g_pack_ctx[0];
 #endif
         struct LETPackRun &x = runs[u];
-        const struct LETPackContext *dc = &g_pack_dest[dest_slot[x.r]];
+        const struct LETPackContext *dc = &g_pack_dest[dest_slot[(size_t) x.r]];
         if(dc->pack_oom) {x.n = 0; x.hcnt = 0; x.failed = 1; continue;}
         /* the worker reads the destination's cover for this run; its own cover buffers are put back afterwards */
         struct LETCoverNode *own_cover = pk->cover; struct LETCoverLeaf *own_leaves = pk->cover_leaves;
@@ -2601,14 +2623,14 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
-    for(int d = 0; d < (int) dests.size(); d++)
+    for(int d = 0; d < n_dest_in; d++)
     {
 #ifdef _OPENMP
         struct LETPackContext *pk = &g_pack_ctx[omp_get_thread_num()];
 #else
         struct LETPackContext *pk = &g_pack_ctx[0];
 #endif
-        const int r = dests[d];
+        const int r = dests_in[d];
         int total = 0, htotal = 0, failed = g_pack_dest[d].pack_oom ? 1 : 0;
         for(const struct LETPackRun &x : runs) {if(x.r == r) {total += x.n; htotal += x.hcnt; failed |= x.failed;}}
         int hcap = 0;
@@ -2644,6 +2666,27 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
             free(x.buf); free(x.hdr); x.buf = NULL; x.hdr = NULL;
         }
     }
+    return 1;
+}
+
+static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRankPayload *all_payloads, const int *own_topleaves, int n_own,
+                                          unsigned char **send_per_rank, int *send_count, int *send_units,
+                                          struct LETSubtreeHeader **send_hdr_per_rank, int *send_hdr_count)
+{
+    std::vector<int> dests;
+    try
+    {
+        for(int r = 0; r < NTask; r++) {if(r != ThisTask && all_payloads[r].has_cover) {dests.push_back(r);}}
+    }
+    catch(const std::bad_alloc &)
+    {
+        printf("LET pack: destination list allocation failed\n");
+        g_let_pack_oom = 1;
+        return;
+    }
+    (void) let_pack_subset_in_runs(n_workers, dests.data(), (int) dests.size(), own_topleaves, n_own,
+                                   send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count,
+                                   /*optional_split=*/0);
 }
 
 extern "C" int let_pack_for_rank(struct LETPackContext *pk, int R,
@@ -3809,13 +3852,14 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #ifdef _OPENMP
     static std::vector<int> g_last_send_count;
     std::vector<int> dest_order;
+    std::vector<unsigned char> heavy_done;
     if(par_dest)
     {
+        const int have_hist = ((int) g_last_send_count.size() == NTask) ? 1 : 0;
         try
         {
             dest_order.resize((size_t) NTask);
             for(int idx = 0; idx < NTask; idx++) {dest_order[(size_t) idx] = idx;}
-            const int have_hist = ((int) g_last_send_count.size() == NTask) ? 1 : 0;
             double my_c[3];
             for(int d = 0; d < 3; d++) {my_c[d] = 0.5 * (all_payloads[ThisTask].bbox_min[d] + all_payloads[ThisTask].bbox_max[d]);}
             auto dist2_to = [&](int r) -> double {
@@ -3834,10 +3878,50 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 if(da != db) {return da < db;}
                 return a < b;
             });
+            /* If one or more nearest-neighbor destinations would exceed half a worker's fair share of
+             * this rank's LET volume, split those few heavy destinations across all workers in top-leaf
+             * runs first so no single thread stalls the rank (and downstream Alltoallv) on a giant pack. */
+            if(have_hist && n_own >= 2)
+            {
+                long long total_prev = 0;
+                for(int r = 0; r < NTask; r++)
+                {
+                    if(r != ThisTask && all_payloads[r].has_cover && g_last_send_count[(size_t) r] > 0)
+                        {total_prev += g_last_send_count[(size_t) r];}
+                }
+                if(total_prev > 0)
+                {
+                    std::vector<int> heavy_dests;
+                    for(int ord = 0; ord < NTask; ord++)
+                    {
+                        const int r = dest_order[(size_t) ord];
+                        if(r == ThisTask || !all_payloads[r].has_cover) {continue;}
+                        const long long cnt = g_last_send_count[(size_t) r];
+                        if(cnt >= 8192 && cnt * (long long)(2 * n_workers) > total_prev)
+                            {heavy_dests.push_back(r);}
+                    }
+                    if(!heavy_dests.empty())
+                    {
+                        heavy_done.assign((size_t) NTask, 0);
+                        if(let_pack_subset_in_runs(n_workers, heavy_dests.data(), (int) heavy_dests.size(),
+                                                   own_topleaves.data(), n_own,
+                                                   send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count,
+                                                   /*optional_split=*/1))
+                        {
+                            for(int r : heavy_dests) {heavy_done[(size_t) r] = 1;}
+                        }
+                        else
+                        {
+                            heavy_done.clear();
+                        }
+                    }
+                }
+            }
         }
         catch(const std::bad_alloc &)
         {
             dest_order.clear();
+            heavy_done.clear();
         }
     }
     /* Exactly as many workers as there are contexts, so a worker's number indexes its own scratch
@@ -3850,6 +3934,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     {
 #ifdef _OPENMP
         const int r = dest_order.empty() ? ord : dest_order[(size_t) ord];
+        if(!heavy_done.empty() && heavy_done[(size_t) r]) {continue;}
 #else
         const int r = ord;
 #endif
