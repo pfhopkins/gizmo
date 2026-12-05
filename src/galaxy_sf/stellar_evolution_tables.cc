@@ -181,7 +181,12 @@ void stellar_evolution_tables_load(void)
     gizmo_node_comm_init();
     float *seg = NULL;
     MPI_Aint segsize = (GizmoNodeRankOfTask == 0) ? (MPI_Aint)(nfloat * sizeof(float)) : 0;
-    MPI_Win_allocate_shared(segsize, sizeof(float), MPI_INFO_NULL, GizmoNodeComm, &seg, &stbl_win);
+    MPI_Info stbl_info = MPI_INFO_NULL;
+    MPI_Info_create(&stbl_info);
+    MPI_Info_set(stbl_info, "alloc_shared_noncontig", "false");
+    MPI_Info_set(stbl_info, "mpi_assert_memory_alloc_kinds", "system");
+    MPI_Win_allocate_shared(segsize, sizeof(float), stbl_info, GizmoNodeComm, &seg, &stbl_win);
+    MPI_Info_free(&stbl_info);
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long) segsize + (long long) sizeof(StellarTbl)); /* the segment on its node's lead rank; the plain tables on every rank */
     { MPI_Aint sz; int du; MPI_Win_shared_query(stbl_win, 0, &sz, &du, &seg); }
     for(int k = 0; k < N3; k++) {*f3[k] = seg + k * n3d;}

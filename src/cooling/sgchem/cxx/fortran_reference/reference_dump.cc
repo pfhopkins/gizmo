@@ -12,8 +12,16 @@
 #include "cooling/sgchem/cxx/chem_gizmo_backend.cc"   // GIZMO start-up and, through it, sgchem_functions.h
 
 // the start-up's memory and hand-over, for this host program: plain host memory, nothing to hand over
+int ThisTask = 0;
+MPI_Comm GizmoNodeComm = MPI_COMM_NULL;
+int GizmoNodeRankOfTask = 0, GizmoRanksThisNode = 1, GizmoNodeCount = 1;
+void gizmo_node_comm_init(void) {}
+extern "C" int gizmo_gpu_memory_is_host_coherent(void) { return 1; }
 extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *) { return std::malloc(nbytes); }
 extern "C" void gizmo_gpu_free_shared(void *p) { std::free(p); }
+extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *) { return std::malloc(nbytes); }
+extern "C" void gizmo_gpu_free_device(void *p) { std::free(p); }
+extern "C" void gizmo_gpu_copy_to_device(void *dst, const void *src, size_t nbytes) { if (nbytes) std::memcpy(dst, src, nbytes); }
 void sgchem_set_device_data(const struct SGChemDeviceData *) {}
 
 

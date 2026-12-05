@@ -16,3 +16,7 @@
   int    KetjuSmoothTide;                /*!< 1: members feel the external tide inside MSTAR, the host kicks only the CoM */
   int    KetjuKeplerPairs;               /*!< 1: two-body regions without PN advance by an exact Kepler drift */
   double KetjuFlybyStepEta;              /*!< Type-4 stars outside regions: fly-by pair step factor (0 = off) */
+  int    KetjuEnableSDAR;                /*!< 1: adaptive multi-binary tidal-perturbation SDAR inside MSTAR (env KETJU_SDAR=0|1 overrides) */
+  double KetjuSDARKref;                  /*!< SDAR target slowed tidal perturbation ratio gamma_sd <= KetjuSDARKref */
+  double KetjuSDARC;                     /*!< SDAR c.o.m. orbital-timescale cap factor */
+  int    KetjuTeamRowsMaxN;              /*!< largest N running all GBS rows inside one team (<= 0: 32 on host CPU, 96 on device) */

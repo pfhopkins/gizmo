@@ -33,7 +33,10 @@ struct SGChemDeviceData {
     double hm_band_mean[3];   /* SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS: H- band means (sgchem_hminus_band_means) */
 };
 const struct SGChemDeviceData *sgchem_device_data(void);   /* host: the start-up copy (chem_gizmo_backend.cc) */
+const double *sgchem_shared_window_base(void);
+const double *sgchem_device_table_base(void);
 void chem_cxx_tables_init(const struct ChemInitParams *p);
+void sgchem_tables_free(void);
 
 /* What one cell's cooling books on the host after the kernel (CoolingSlotReport, cooling.h): energy-trace channels,
    ledger rows, solver counts and the failure code; folded in slot order by the cooling loop. */

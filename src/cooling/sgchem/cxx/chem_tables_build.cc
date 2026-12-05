@@ -22,7 +22,9 @@
 // WSS_CIE_COOL) they are not zeroed and keep their analytic main-loop values;
 // they are written out by hand below from coolinmo.F:1028-1071.
 
+#ifndef GIZMO_config_H
 #include "../../../GIZMO_config.h"
+#endif
 #include "chem_types.h"
 #include "chem_tables_data.h"
 #include "rates_gen.h"
@@ -711,4 +713,37 @@ void chem_tables_free(ChemTables& T)
 {
     if (T.owner) { delete static_cast<ChemTableStore*>(T.owner); }
     std::memset(&T, 0, sizeof(T));
+}
+
+size_t chem_tables_total_aligned_doubles(size_t align_doubles)
+{
+    auto up = [align_doubles](size_t n) -> size_t {
+        return (align_doubles <= 1) ? n : ((n + align_doubles - 1) / align_doubles) * align_doubles;
+    };
+    size_t tot = 0;
+    tot += up(CHEM_NMD);                                          // temptab
+    tot += 2 * up((size_t)CHEM_NMD * CHEM_NCLTAB);                // cltab, dtcltab
+    tot += 2 * up((size_t)CHEM_NMD * CHEM_NCHTAB);                // chtab, dtchtab
+    tot += up(CHEM_NCRTAB) + up(CHEM_NCRPHOT) + up(CHEM_NPHTAB) + up(CHEM_NCONST);
+    tot += 3 * up(CHEM_NTCO) + up(CHEM_NCDCO);                    // co_temptab, co_L0, dTco_L0, co_colntab
+    tot += 6 * up((size_t)CHEM_NTCO * CHEM_NCDCO);                // co_lte/n05/alp + dTco_*
+    tot += up(CHEM_NTCO_VIB) + up(CHEM_NCDCO_VIB) + 2 * up((size_t)CHEM_NTCO_VIB * CHEM_NCDCO_VIB);
+    tot += 5 * up(CHEM_NTH2O) + up(CHEM_NCDH2O);                  // h2o_temptab, L0_o/p, dTh2o_L0_o/p, colntab
+    tot += 12 * up((size_t)CHEM_NTH2O * CHEM_NCDH2O);             // h2o_LTE/n05/alp_o/p + dTh2o_*
+    tot += up(CHEM_NTH2O_VIB) + up(CHEM_NCDH2O_VIB) + 2 * up((size_t)CHEM_NTH2O_VIB * CHEM_NCDH2O_VIB);
+    tot += 2 * up(CHEM_NH2OP) + up((size_t)CHEM_NH2OP * CHEM_NH2OP);
+    tot += 9 * up(CHEM_NWSS);
+    tot += 2 * up(CHEM_NHE_TBL);
+    tot += up(CHEM_IMAX_COSS) + up(CHEM_IMAX_COH2);
+    tot += 2 * up(CHEM_NCHI);
+    tot += 2 * up(CHEM_ISIZE) + up(CHEM_ISIZE2);
+    tot += up(CHEM_NHNG);
+    tot += up(sizeof(dat_h2_rv_heat) / sizeof(double));
+    tot += up(sizeof(dat_vis_co_columns) / sizeof(double));
+    tot += up(sizeof(dat_vis_h2_columns) / sizeof(double));
+    tot += up(sizeof(dat_vis_co_factors) / sizeof(double));
+#if CHEMISTRYNETWORK == 20
+    tot += 5 * up(CHEM_N20_NCIE);
+#endif
+    return tot + 64 * ((align_doubles <= 1) ? 1 : align_doubles); // safety slack for any STL vector capacity rounding
 }
