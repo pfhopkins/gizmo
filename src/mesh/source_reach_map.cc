@@ -15,6 +15,7 @@
 #include "../core/proto.h"
 #include "../core/timestep_functions.h"   /* aggregate_radius_bound */
 #include "../gravity/forcetree.h"         /* force_hmax_per_type_particle_radius, tree_lifetime_drift */
+#include "../gravity/force_node_drift_sync.h"  /* tree_node_ti_current_acquire */
 #include "ghost_exchange_functions.h"     /* gx_extended_overlap_wrap_and_test, gx_extended_wrapped_separation */
 #include "ghost_symlist_lifecycle.h"      /* gizmo_ghost_safety_factor */
 #include "mode_b_local_walker.h"          /* ModeBTopleafMap */
@@ -498,7 +499,14 @@ int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const doub
     if(!g_valid || g_now_ti != All.Ti_Current || query_leaf < 0 || leaf < 0 || leaf >= NTopleaves) {return -1;}
     if(!(j_reach_scale <= g_scale_max) || g_stale[leaf]) {return -1;}
     const struct NODE *nop = &Nodes[leaf_node];
-    const double hn = 0.5 * (double) nop->len;
+    /* Read-only box length at All.Ti_Current (mode_b_walk_impl predicts without drifting Nodes[]). */
+    double leaf_len = (double) nop->len;
+    const integertime leaf_ti = tree_node_ti_current_acquire(leaf_node);
+    if(leaf_ti != All.Ti_Current) {
+        const double dt_w = get_drift_factor_undilated(leaf_ti, All.Ti_Current);
+        leaf_len = (double)(MyFloat)(leaf_len + TREE_NODE_WIDENING_DELTA((double) Extnodes[leaf_node].vmax, dt_w));
+    }
+    const double hn = 0.5 * leaf_len;
     /* r < h_q: the query's own radius against the leaf's box */
     if(gx_extended_overlap_wrap_and_test((double) nop->center[0] - pos[0], (double) nop->center[1] - pos[1], (double) nop->center[2] - pos[2], hn, hn, hn, h_q)) {return 1;}
     /* r < s h_j: only while the leaf has moved and grown no more than its lists allowed for */
