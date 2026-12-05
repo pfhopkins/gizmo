@@ -350,18 +350,22 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
                     s_mechfb_per_active_uvm = nullptr;
                     s_mechfb_per_active_uvm_cap = 0;
                 }
+                const size_t uvm_bytes = (size_t) N * sizeof(MechFBLocalIn);
                 s_mechfb_per_active_uvm = (MechFBLocalIn *) gizmo_gpu_alloc_shared(
-                    (size_t) N * sizeof(MechFBLocalIn), NULL);
+                    uvm_bytes, NULL);
                 if (!s_mechfb_per_active_uvm) {
                     ctx.populate_failed = 1;
                     char msg[256];
                     snprintf(msg, sizeof(msg),
                              "mechanical feedback: could not stage %d active sources (%.1f MB); "
                              "no feedback is deposited",
-                             N, (double)((size_t) N * sizeof(MechFBLocalIn)) / (1024.0 * 1024.0));
+                             N, (double)(uvm_bytes) / (1024.0 * 1024.0));
                     gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
                     return;
                 }
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+                gizmo_gpu_place_shared_host(s_mechfb_per_active_uvm, uvm_bytes, "mechfb_per_active");
+#endif
                 s_mechfb_per_active_uvm_cap = N;
             }
             ctx.per_active_local = s_mechfb_per_active_uvm;
@@ -772,10 +776,17 @@ void MechFBSpec::reset_per_iter_device_context(
     ctx.mode_idx        = idx_clamped;
     ctx.loop_iteration  = aux->modes[idx_clamped];
 
-    /* Fill ctx.per_active_local directly (no intermediate host_locals_scratch copy). */
+    /* Fill ctx.per_active_local directly (no intermediate host_locals_scratch copy).
+     * Parallelized with OpenMP except under GALSF_FB_MECHANICAL_SNE_SPAWN where
+     * particle2in_addFB_SNe updates the shared Max_Unspawned_MassUnits_fromSink. */
     const int N = args_iter.num_active;
     if (N > 0 && ctx.per_active_local != nullptr && args_iter.active_list != nullptr) {
         MechFBLocalIn *dst = const_cast<MechFBLocalIn*>(ctx.per_active_local);
+#if defined(_OPENMP) && !defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+        const int fill_thr = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N);
+        const int fill_chunk = gizmo_omp_particle_chunk((long long) N);
+#pragma omp parallel for schedule(dynamic, fill_chunk) if(fill_thr)
+#endif
         for (int k = 0; k < N; ++k) {
             mech_fb_local_fill(args_iter.active_list[k], ctx.loop_iteration, &dst[k]);
         }
@@ -792,10 +803,13 @@ void MechFBSpec::reset_per_iter_device_context(
                 s_mechfb_d_gas_iter = nullptr;
                 s_mechfb_d_gas_iter_cap = 0;
             }
-            s_mechfb_d_gas_iter = (MechFBGasDelta *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(
-                (size_t) num_ghosts_now * sizeof(MechFBGasDelta));
+            const size_t d_gas_bytes = (size_t) num_ghosts_now * sizeof(MechFBGasDelta);
+            s_mechfb_d_gas_iter = (MechFBGasDelta *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(d_gas_bytes);
             s_mechfb_d_gas_iter_cap = s_mechfb_d_gas_iter ? num_ghosts_now : 0;
             grew_ghost_buf = (s_mechfb_d_gas_iter != nullptr);
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+            if (s_mechfb_d_gas_iter) {gizmo_gpu_place_shared_host(s_mechfb_d_gas_iter, d_gas_bytes, "mechfb_d_gas_iter");}
+#endif
 
             const int want_cap = (num_ghosts_now < 262144) ? num_ghosts_now : 262144;
             if (want_cap > s_mechfb_ghost_touched.cap) {
@@ -805,8 +819,15 @@ void MechFBSpec::reset_per_iter_device_context(
                 }
                 if (!s_mechfb_ghost_touched.count) {
                     s_mechfb_ghost_touched.count = (int *) gizmo_gpu_alloc_shared(2 * sizeof(int), "mechfb_ghost_touched_hdr");
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+                    if (s_mechfb_ghost_touched.count) {gizmo_gpu_place_shared_host(s_mechfb_ghost_touched.count, 2 * sizeof(int), "mechfb_ghost_touched_hdr");}
+#endif
                 }
-                s_mechfb_ghost_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) want_cap * sizeof(int), "mechfb_ghost_touched");
+                const size_t gt_bytes = (size_t) want_cap * sizeof(int);
+                s_mechfb_ghost_touched.indices = (int *) gizmo_gpu_alloc_shared(gt_bytes, "mechfb_ghost_touched");
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+                if (s_mechfb_ghost_touched.indices) {gizmo_gpu_place_shared_host(s_mechfb_ghost_touched.indices, gt_bytes, "mechfb_ghost_touched");}
+#endif
                 s_mechfb_ghost_touched.cap = (s_mechfb_ghost_touched.indices && s_mechfb_ghost_touched.count) ? want_cap : 0;
             }
             if (s_mechfb_ghost_touched.count) {
@@ -877,6 +898,9 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
             gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
             return nullptr;
         }
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+        gizmo_gpu_place_shared_host(s_mechfb_home_buf, want_bytes, "mechfb_gas_delta");
+#endif
         Kokkos::fence();
         for (int j = 0; j < n; ++j) mechfb_writeback_detail::mechfb_gas_delta_zero(&s_mechfb_home_buf[j]);
         Kokkos::fence();
@@ -890,8 +914,15 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
         }
         if (!s_mechfb_home_touched.count) {
             s_mechfb_home_touched.count = (int *) gizmo_gpu_alloc_shared(2 * sizeof(int), "mechfb_home_touched_hdr");
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+            if (s_mechfb_home_touched.count) {gizmo_gpu_place_shared_host(s_mechfb_home_touched.count, 2 * sizeof(int), "mechfb_home_touched_hdr");}
+#endif
         }
-        s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) want_tcap * sizeof(int), "mechfb_home_touched");
+        const size_t ht_bytes = (size_t) want_tcap * sizeof(int);
+        s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared(ht_bytes, "mechfb_home_touched");
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+        if (s_mechfb_home_touched.indices) {gizmo_gpu_place_shared_host(s_mechfb_home_touched.indices, ht_bytes, "mechfb_home_touched");}
+#endif
         s_mechfb_home_touched.cap = (s_mechfb_home_touched.indices && s_mechfb_home_touched.count) ? want_tcap : 0;
     }
     if (s_mechfb_home_touched.count) {

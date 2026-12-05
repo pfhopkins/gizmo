@@ -694,6 +694,7 @@ extern "C" void *gizmo_gpu_alloc_shared_cached(size_t nbytes, const char *label)
 extern "C" void  gizmo_gpu_free_shared_cached(void *ptr);                         /* releases gizmo_gpu_alloc_shared_cached memory (or plain SharedSpace pointer) */
 extern "C" void  gizmo_gpu_shared_cache_drain(void);                              /* returns cached SharedSpace blocks */
 extern "C" void  gizmo_gpu_shared_cache_release(void);                            /* drains at teardown, later releases pass through */
+extern "C" void  gizmo_gpu_place_shared_host(void *p, size_t nbytes, const char *what); /* host-preferred + device-mapped hint for managed buffers */
 extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label);   /* device-only memory */
 extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label);     /* host memory obtained through Kokkos */
 extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label);   /* page-locked host memory: device copies and MPI run at full speed from it */

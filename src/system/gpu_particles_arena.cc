@@ -668,6 +668,11 @@ extern "C" void gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, co
     }
 }
 
+extern "C" void gizmo_gpu_place_shared_host(void *p, size_t nbytes, const char *what)
+{
+    gizmo_gpu_place_shared(p, nbytes, PARTICLE_STORAGE_PLACEMENT_HOST, what);
+}
+
 /* Device blocks of a call's lifetime are reused instead of returned.  Each allocation and release costs host time on a GPU --
  * the runtime call, and for Kokkos a copy of the block's header to the device and a wait for it -- tens of times per step on
  * the steps whose device work is small (measured on Grace-Blackwell: ~9.5 ms of a 300 ms step).  A released block of up to
