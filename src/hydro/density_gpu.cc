@@ -159,45 +159,71 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #endif
 
     /* Copy CSR neighbor list to SharedSpace (offsets 64-bit; neighbor values int),
-     * plus TimeBinActive, the wakeup flag and the output array. All are taken
-     * before any of them is written, so that a node with no memory left is
-     * reported once, with nothing half-staged. */
-    const size_t d_offsets_bytes   = (size_t)(num_active + 1) * sizeof(int64_t);
-    const size_t d_neighbors_bytes = (size_t)((csr_total_pairs > 0) ? csr_total_pairs : 1) * sizeof(int);
-    const size_t d_active_bytes    = (size_t)((num_active > 0) ? num_active : 1) * sizeof(int);
-    const size_t d_timebin_bytes   = (size_t) TIMEBINS * sizeof(int);
-    const size_t d_out_bytes       = (size_t)((num_active > 0) ? num_active : 1) * sizeof(struct hydro_data_out);
-    int64_t *d_offsets = (int64_t *) gizmo_gpu_alloc_shared(d_offsets_bytes, NULL);
-    int *d_neighbors = (int *) gizmo_gpu_alloc_shared(d_neighbors_bytes, NULL);
-    int *d_active = (int *) gizmo_gpu_alloc_shared(d_active_bytes, NULL);
-    int *d_TimeBinActive = (int *) gizmo_gpu_alloc_shared(d_timebin_bytes, NULL);
-    int *d_NeedToWakeup = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
-    struct hydro_data_out *d_out = (struct hydro_data_out *) gizmo_gpu_alloc_shared(d_out_bytes, NULL);
-    if(!d_offsets || !d_neighbors || !d_active || !d_TimeBinActive || !d_NeedToWakeup || !d_out) {
-        if(d_out)           {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);}
-        if(d_NeedToWakeup)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_NeedToWakeup);}
-        if(d_TimeBinActive) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_TimeBinActive);}
-        if(d_active)        {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
-        if(d_neighbors)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);}
-        if(d_offsets)       {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);}
+     * plus TimeBinActive, the wakeup flag and the output array. On host-default
+     * execution spaces (OpenMP / Serial), Kokkos::parallel_for executes directly
+     * on host pointers so we zero-copy alias the caller arrays and avoid 6
+     * SharedSpace allocations + memcpys per sub-step. */
+    const bool host_zero_copy = (gizmo_gpu_default_space_is_host() != 0);
+    const bool need_wakeup_stage = (substep_mode != HYDRO_PAIR_SUBSTEP_LATER);
+    int64_t *d_offsets = nullptr;
+    int *d_neighbors = nullptr;
+    int *d_active = nullptr;
+    int *d_TimeBinActive = nullptr;
+    int *d_NeedToWakeup = nullptr;
+    struct hydro_data_out *d_out = nullptr;
+    int need_wakeup_host = 0;
+
+    if(host_zero_copy) {
+        d_offsets = csr_offsets_host;
+        d_neighbors = csr_neighbors_host;
+        d_active = active_indices_host;
+        d_TimeBinActive = need_wakeup_stage ? TimeBinActive : nullptr;
+        d_NeedToWakeup = need_wakeup_stage ? &need_wakeup_host : nullptr;
+        d_out = out_host;
+    } else {
+        const size_t d_offsets_bytes   = (size_t)(num_active + 1) * sizeof(int64_t);
+        const size_t d_neighbors_bytes = (size_t)((csr_total_pairs > 0) ? csr_total_pairs : 1) * sizeof(int);
+        const size_t d_active_bytes    = (size_t)((num_active > 0) ? num_active : 1) * sizeof(int);
+        const size_t d_timebin_bytes   = (size_t) TIMEBINS * sizeof(int);
+        const size_t d_out_bytes       = (size_t)((num_active > 0) ? num_active : 1) * sizeof(struct hydro_data_out);
+        d_offsets = (int64_t *) gizmo_gpu_alloc_shared(d_offsets_bytes, NULL);
+        d_neighbors = (int *) gizmo_gpu_alloc_shared(d_neighbors_bytes, NULL);
+        d_active = (int *) gizmo_gpu_alloc_shared(d_active_bytes, NULL);
+        if(need_wakeup_stage) {
+            d_TimeBinActive = (int *) gizmo_gpu_alloc_shared(d_timebin_bytes, NULL);
+            d_NeedToWakeup = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
+        }
+        d_out = (struct hydro_data_out *) gizmo_gpu_alloc_shared(d_out_bytes, NULL);
+        if(!d_offsets || !d_neighbors || !d_active || !d_out
+           || (need_wakeup_stage && (!d_TimeBinActive || !d_NeedToWakeup))) {
+            if(d_out)           {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);}
+            if(d_NeedToWakeup)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_NeedToWakeup);}
+            if(d_TimeBinActive) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_TimeBinActive);}
+            if(d_active)        {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
+            if(d_neighbors)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);}
+            if(d_offsets)       {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);}
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-        if(d_ismdc)         {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_ismdc);}
+            if(d_ismdc)         {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_ismdc);}
 #endif
-        char msg[256];
-        snprintf(msg, sizeof(msg),
-                 "hydro_evaluate_gpu: could not stage the neighbour list and outputs "
-                 "(%.1f MB) for %d active particles; the hydro forces are not computed",
-                 (double)(d_offsets_bytes + d_neighbors_bytes + d_active_bytes
-                          + d_timebin_bytes + sizeof(int) + d_out_bytes) / (1024.0 * 1024.0),
-                 num_active);
-        gizmo_request_controlled_stop(7714, msg, __FILE__, __LINE__, __FUNCTION__);
-        return;
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "hydro_evaluate_gpu: could not stage the neighbour list and outputs "
+                     "(%.1f MB) for %d active particles; the hydro forces are not computed",
+                     (double)(d_offsets_bytes + d_neighbors_bytes + d_active_bytes
+                              + (need_wakeup_stage ? (d_timebin_bytes + sizeof(int)) : 0)
+                              + d_out_bytes) / (1024.0 * 1024.0),
+                     num_active);
+            gizmo_request_controlled_stop(7714, msg, __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        memcpy(d_offsets, csr_offsets_host, (size_t)(num_active + 1) * sizeof(int64_t));
+        if(csr_total_pairs > 0) {memcpy(d_neighbors, csr_neighbors_host, (size_t)csr_total_pairs * sizeof(int));}
+        if(num_active > 0) {memcpy(d_active, active_indices_host, (size_t)num_active * sizeof(int));}
+        if(need_wakeup_stage) {
+            memcpy(d_TimeBinActive, TimeBinActive, TIMEBINS * sizeof(int));
+            *d_NeedToWakeup = 0;
+        }
     }
-    memcpy(d_offsets, csr_offsets_host, (size_t)(num_active + 1) * sizeof(int64_t));
-    if(csr_total_pairs > 0) {memcpy(d_neighbors, csr_neighbors_host, (size_t)csr_total_pairs * sizeof(int));}
-    memcpy(d_active, active_indices_host, num_active * sizeof(int));
-    memcpy(d_TimeBinActive, TimeBinActive, TIMEBINS * sizeof(int));
-    *d_NeedToWakeup = 0;
 
     PRINT_STATUS("  GPU hydro: %d active, %lld pairs", num_active, (long long)csr_total_pairs);
 
@@ -409,6 +435,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             }
 #endif
 
+            /* Precompute row-invariant geometry once per active particle */
+            const struct hydro_row_precomp row_precomp = hydro_row_precomp_init(local);
+
             /* Accumulate over symmetric neighbors */
             for(int64_t idx = offsets[aa]; idx < offsets[aa + 1]; idx++)
             {
@@ -416,23 +445,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #ifdef HYDRO_MULTIFLUID
                 if(!same_lagrangian_fluid_id(kp[ii].FluidType, kp[j].FluidType)) {continue;} /* different fluids exchange no fluxes, as in the hydro pass */
 #endif
-                if(kmode == HYDRO_PAIR_SUBSTEP_LATER) {
-#ifdef COSMIC_RAY_FLUID
-                    for(int k=0; k<N_CR_PARTICLE_BINS; k++) {
-                        Fluxes.CosmicRayPressure[k] = 0;
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-                        Fluxes.CosmicRayAlfvenEnergy[k][0] = 0;
-                        Fluxes.CosmicRayAlfvenEnergy[k][1] = 0;
-#endif
-                    }
-#endif
-                } else {
-                    memset(&Fluxes, 0, sizeof(Fluxes));
-                }
                 hydro_accumulate_neighbor(local, out, kernel, Fluxes, j,
                                           local.dt_hydrostep_i, kp, kc,
                                           kTimeBinActive, kNeedWakeup, kWakeupDirty,
-                                          kmode, kvsig ? &kvsig[idx] : nullptr);
+                                          kmode, kvsig ? &kvsig[idx] : nullptr,
+                                          row_precomp);
             }
 
             /* Store output for this particle */
@@ -443,37 +460,36 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         gizmo_gpu_check_last_error("hydro kernel", num_active);
     }
 
-    /* Copy output back to host */
-    memcpy(out_host, d_out, num_active * sizeof(struct hydro_data_out));
+    /* Copy output back to host (already written in place on host zero-copy path) */
+    if(!host_zero_copy && num_active > 0) {
+        memcpy(out_host, d_out, (size_t)num_active * sizeof(struct hydro_data_out));
+    }
 
-    /* Copy wakeup flag back */
-    if(*d_NeedToWakeup) NeedToWakeupParticles_local = 1;
+    /* Copy wakeup flag back (Kokkos::fence() above guarantees visibility before read/return) */
+    if(d_NeedToWakeup && *d_NeedToWakeup) NeedToWakeupParticles_local = 1;
 
     /* SPARSE scatter (replaces former full-num_total loop). The kernel writes
      * only P_gpu[j].wakeup (atomic_max) — and only for j's that appear in the CSR neighbors[].
-     * Walk the host-side CSR directly; idempotent assignment makes duplicate
-     * j's across active-i ranges correct without a dedupe pass.
-     * The caller returns marks on ghost copies to their owners (transport_subcycle.cc). */
-    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {   /* later sub-steps raise no wake-ups */
+     * Skip when P_gpu aliases P_host directly (already updated in place). */
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && P_gpu != P_host) {   /* later sub-steps raise no wake-ups */
         for(int64_t idx = 0; idx < csr_total_pairs; idx++) {
             int j = csr_neighbors_host[idx];
             P_host[j].wakeup = P_gpu[j].wakeup;
         }
     }
 
-    /* Cleanup SharedSpace (P/CellP owned by arena — do NOT free here).
-     * The scatter above syncs wakeup; any other arena-side writes by
-     * the kernel may be unscattered, so invalidate to force the next kernel
-     * to re-acquire from host. */
+    /* Cleanup SharedSpace (P/CellP owned by arena — do NOT free here). */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
     if(d_ismdc) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_ismdc); }
 #endif
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_NeedToWakeup);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_TimeBinActive);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);
+    if(!host_zero_copy) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);
+        if(d_NeedToWakeup)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_NeedToWakeup);}
+        if(d_TimeBinActive) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_TimeBinActive);}
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);
+    }
     gpu_particles_arena_invalidate();
 
 }
