@@ -39,31 +39,33 @@ static const int estep_stage_exact[] = {1, 1, 1, 1, 0, 1, 1,
 
 static const char *estep_book_name[] = {"fb_wind", "fb_agb", "fb_sn", "fb_ia", "fb_failed", "cool_rad", "cool_pi", "cool_floor",
     "sf_th_locked", "sf_mag_locked", "imf_th_locked", "imf_mag_locked", "imf_kin",
-    "merge_heat_not_returned", "sn_cell_th", "sn_cell_mag", "merge_mag_lost", "kick_floor", "outflow", "info_mhd_num", "info_sn_relkin_heat",
+    "merge_heat_not_returned", "sn_cell_th", "sn_cell_mag", "merge_mag_lost", "kick_floor", "outflow", "info_hydro_net", "info_sn_relkin_heat",
     "cool_cr_loss", "cr_clip", "info_cr_shock",
     "rt_emit", "rt_abs", "rt_toir", "cool_rad_exchange", "ketju_chain_pot", "ketju_collision", "ketju_expand",
-    "merge_parent_kick", "merge_parent_kick_to_int"};
+    "merge_parent_kick", "merge_parent_kick_to_int", "outflow_pot"};
 /* stage each booking belongs to; -1 = time integration (kicks/drift), -2 = information only (in no closure) */
 static const int estep_book_stage[] = {ESTEP_FB_WIND_AGB, ESTEP_FB_WIND_AGB, ESTEP_FB_SN_IA, ESTEP_FB_SN_IA, ESTEP_FB_SN_IA,
     ESTEP_COOLING, ESTEP_COOLING, ESTEP_COOLING, ESTEP_SF_SPAWN, ESTEP_SF_SPAWN, ESTEP_IMF_ACCRETE, ESTEP_IMF_ACCRETE,
     ESTEP_IMF_ACCRETE, ESTEP_MERGE_SPLIT, ESTEP_MERGE_SPLIT, ESTEP_MERGE_SPLIT, ESTEP_MERGE_SPLIT, -1, -1, -2, -2,
     ESTEP_COOLING, -1, -2,
     -1, -1, -1, ESTEP_COOLING, -1, -1, -1,
-    ESTEP_MERGE_SPLIT, -1}; /* the merge's kick of an inactive parent: booked in the merge stage and, negated, with the integration (net zero) */
+    ESTEP_MERGE_SPLIT, -1, -1}; /* the merge's kick of an inactive parent: booked in the merge stage and, negated, with the integration (net zero) */
 /* magnetic bookings: kept out of the stage closure, since E_B = 1/2 |BV|^2 / V with V = m/rho moves whenever a tree walk
  * drifts a cell (predict.cc rescales Density); magnetic energy closes only at full syncs */
-static const int estep_book_is_mag[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static const int estep_book_is_mag[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 
 static_assert(sizeof(estep_stage_name) / sizeof(estep_stage_name[0]) == ESTEP_NSTAGE, "stage names");
 static_assert(sizeof(estep_stage_exact) / sizeof(estep_stage_exact[0]) == ESTEP_NSTAGE, "stage kinds");
 static_assert(sizeof(estep_book_name) / sizeof(estep_book_name[0]) == EBK_N, "booking names");
 static_assert(sizeof(estep_book_stage) / sizeof(estep_book_stage[0]) == EBK_N, "booking stages");
 static_assert(sizeof(estep_book_is_mag) / sizeof(estep_book_is_mag[0]) == EBK_N, "booking components");
+static_assert(EC_N == ESTEP_NCOMP, "drift components");
 
 double EstepBooked[EBK_N];                    /* rank-local bookings in this window [code energy] */
 static double estep_pre[ESTEP_NSTAGE][EC_N];  /* rank-local E at the open bracket */
 static double estep_dE[ESTEP_NSTAGE][EC_N];   /* rank-local measured stage change in this window */
 static int estep_open[ESTEP_NSTAGE];
+static double estep_drift_corr[ESTEP_NSTAGE][EC_N]; /* rank-local energy change of on-demand drifts inside an open stage */
 static double estep_wall; /* seconds this rank spent in the trace */
 static void estep_init_once(void);
 
@@ -93,6 +95,67 @@ double estep_cell_energy(int i)
         for(int k = 0; k < N_RT_FREQ_BINS; k++) {e += CellP[i].Rad_E_gamma[k];}
 #endif
     }
+    return e;
+}
+
+/* energy of one particle by component, as estep_local_sums counts it (no potential) */
+void estep_drift_components(int i, double e[EC_N])
+{
+    for(int k = 0; k < EC_N; k++) {e[k] = 0;}
+    if(P[i].Mass <= 0) {return;}
+    e[EC_KIN] = 0.5 * P[i].Mass * P[i].Vel.norm_sq() * All.cf_a2inv;
+    if(P[i].Type != 0) {return;}
+    e[EC_TH] = P[i].Mass * CellP[i].InternalEnergy;
+    e[EC_MAG] = estep_cell_mag_energy(i);
+#ifdef COSMIC_RAY_FLUID
+    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {e[EC_CR] += CellP[i].CosmicRayEnergy[k];}
+#endif
+#ifdef RADTRANSFER
+    for(int k = 0; k < N_RT_FREQ_BINS; k++) {e[EC_RAD] += CellP[i].Rad_E_gamma[k];}
+#endif
+}
+
+/* the non-integration stage open now (on-demand drifts inside it are integration), -1 if none */
+int estep_drift_target(void)
+{
+    int s_open = -1, n_open = 0;
+    for(int s = 0; s < ESTEP_NSTAGE; s++) {if(estep_open[s] && estep_stage_exact[s] != 2) {s_open = s; n_open++;}}
+    if(n_open > 1) {terminate("energy step trace: more than one non-integration stage open during a drift");}
+    return s_open;
+}
+
+/* add the energy change of a drift of particle i inside stage to that stage's correction */
+void estep_drift_add(int stage, int i, const double before[EC_N])
+{
+    double after[EC_N];
+    estep_drift_components(i, after);
+    for(int k = 0; k < EC_N; k++) {
+        double d = after[k] - before[k];
+#pragma omp atomic
+        estep_drift_corr[stage][k] += d;
+    }
+}
+
+/* potential energy a particle carries in E_pot as counted below (both halves of its pair terms, the external field at full weight), / a */
+double estep_cell_pot_energy(int i)
+{
+    double e = 0;
+#if defined(EVALPOTENTIAL) && !defined(ADAPTIVE_TREEFORCE_UPDATE)
+    if(P[i].Mass <= 0) {return 0;}
+    e = P[i].Mass * P[i].Potential; /* one-body terms (comoving, Ewald self) are counted at 1/2 below: negligible non-cosmological */
+#ifdef PMGRID
+    e -= P[i].Mass * pm_self_potential(i);
+#endif
+#ifdef TREE_SHORTRANGE_POT_FROM_FORCE_DIAG
+    e += P[i].Mass * P[i].TreePotForceCorr;
+#endif
+#ifdef GALSF_RESOLVEDISM_TALLBOX
+    e += P[i].Mass * analytic_external_potential(i);
+#endif
+    e /= All.cf_atime;
+#else
+    (void)i;
+#endif
     return e;
 }
 
@@ -136,6 +199,7 @@ void estep_begin(int stage)
     double t0 = MPI_Wtime();
     estep_init_once();
     estep_local_sums(estep_pre[stage], NULL);
+    for(int k = 0; k < EC_N; k++) {estep_drift_corr[stage][k] = 0;}
     estep_open[stage] = 1;
     estep_wall += MPI_Wtime() - t0;
 }
@@ -145,7 +209,7 @@ void estep_end(int stage)
     if(!estep_open[stage]) {return;}
     double t0 = MPI_Wtime(), e[EC_N];
     estep_local_sums(e, NULL);
-    for(int k = 0; k < EC_N; k++) {estep_dE[stage][k] += e[k] - estep_pre[stage][k];}
+    for(int k = 0; k < EC_N; k++) {estep_dE[stage][k] += e[k] - estep_pre[stage][k] - estep_drift_corr[stage][k]; estep_drift_corr[stage][k] = 0;} /* a drift's change is integration */
     estep_open[stage] = 0;
     estep_wall += MPI_Wtime() - t0;
 }
@@ -194,7 +258,7 @@ static void estep_book_from_ledgers(void)
     EstepBooked[EBK_KICK_FLOOR] += CumulKickFloorEnergy - estep_last_kfloor;
     estep_last_cool = CumulCoolingEnergyLoss; estep_last_pi = CumulPIHeatErg; estep_last_kfloor = CumulKickFloorEnergy;
 #ifdef MAGNETIC
-    EstepBooked[EBK_INFO_MHD_NUM] += CumulMHDNumEnergy - estep_last_mhdnum; /* the kicks' own hydro/MHD energy-change ledger */
+    EstepBooked[EBK_INFO_HYDRO_NET] += CumulMHDNumEnergy - estep_last_mhdnum; /* the kicks' ledger: net energy the hydro step creates */
     estep_last_mhdnum = CumulMHDNumEnergy;
 #endif
 #ifdef COSMIC_RAY_FLUID
@@ -262,7 +326,7 @@ void energy_step_trace_report(void)
             fprintf(fd, "# STAGE: exact stage whose window residual = dE(kin+th+cr+rad) - booked exceeds bar = %.1e x (E_abs + |booked|).\n", ESTEP_BAR_EXACT);
             fprintf(fd, "#        d_mag and b_*mag* are shown but not closed per stage: tree walks drift Density, and E_B = 1/2|BV|^2 m/rho moves with it.\n");
             fprintf(fd, "# SYNC: full sync. int_res = (E_tot - E_tot0) + LI - sum(stage dE) - integration bookings (kick_floor, outflow, cr_clip, rt_emit, rt_abs, rt_toir, ketju_chain_pot, ketju_collision, ketju_expand, merge_parent_kick_to_int).\n");
-            fprintf(fd, "#       b_info_*: information only, in no closure (info_mhd_num = the kicks' CumulMHDNumEnergy, the hydro/MHD step's own energy change).\n");
+            fprintf(fd, "#       b_info_*: information only, in no closure (info_hydro_net = the kicks' CumulMHDNumEnergy: sum of d(E_th+E_kin+E_B)/dt x dt of the hydro step, its net energy creation, a rate estimate at VelPred).\n");
             fprintf(fd, "#       tot_res = (E_tot - E_tot0) - all bookings - measured sources (fb_radp, rt_inject%s).\n",
 #ifdef SGCHEM
                     "");

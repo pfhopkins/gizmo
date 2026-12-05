@@ -145,6 +145,10 @@ void drift_particle(int i, integertime time1)
         terminate("no prediction into past allowed");
     }
     if(time1 == time0) {return;}
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+    double estep_e0[ESTEP_NCOMP]; const int estep_s = estep_drift_target(); /* a drift inside a stage bracket is integration */
+    if(estep_s >= 0) {estep_drift_components(i, estep_e0);}
+#endif
     
     dt_drift = get_drift_factor(time0, time1, i, 0);
         
@@ -274,6 +278,9 @@ void drift_particle(int i, integertime time1)
     
     /* check for reflecting or outflow or otherwise special boundaries: if so, do the reflection/boundary! */
     apply_special_boundary_conditions(i,P[i].Mass,0,time1);
+#ifdef OUTPUT_ENERGY_STEP_TRACE
+    if(estep_s >= 0) {estep_drift_add(estep_s, i, estep_e0);}
+#endif
 
     P[i].Ti_current = time1;
 }
