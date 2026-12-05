@@ -24,6 +24,9 @@
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "../mesh/gpu_neighbor_list.h"
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
@@ -433,35 +436,96 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
      * ALL ionizing candidates (preserves total_N_ionizing_part semantics as a
      * source-population census, not a stochastic sample count), keep the
      * sources that pass the prandom<5*mionizable/Mass gate, and stage their
-     * quantities (hii_prepare_source) for the provider + helper. */
-    for(int ip : ActiveParticleList) {
-#ifdef SINK_HII_HEATING
-        if(!((P[ip].Type == 5) || is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn))) continue;
+     * quantities (hii_prepare_source) for the provider + helper. Threaded over
+     * ActiveParticleList while preserving exact deterministic ActiveParticleList order. */
+    const int n_act = (int)ActiveParticleList.size();
+    const int use_omp = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act);
+    if(use_omp) {
+#ifdef _OPENMP
+        const int nthr = omp_get_max_threads();
 #else
-        if(!is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn)) continue;
+        const int nthr = 1;
 #endif
-        if(P[ip].Mass <= 0 || !isfinite(P[ip].Mass)) continue;
-        double dt_i = get_particle_feedback_timestep_in_physical(ip, P);
+        std::vector<std::vector<HIISourcePrep>> t_src((size_t)nthr);
+        double loc_N = 0.0, loc_Ndot = 0.0;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nthr) reduction(+:loc_N, loc_Ndot)
+#endif
+        {
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
+            auto &my_src = t_src[(size_t)tid];
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for(int a = 0; a < n_act; a++) {
+                const int ip = ActiveParticleList[a];
+#ifdef SINK_HII_HEATING
+                if(!((P[ip].Type == 5) || is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn))) continue;
+#else
+                if(!is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn)) continue;
+#endif
+                if(P[ip].Mass <= 0 || !isfinite(P[ip].Mass)) continue;
+                double dt_i = get_particle_feedback_timestep_in_physical(ip, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-        if(P[ip].Type == 5) dt_i = P[ip].dt_since_last_gas_search;
+                if(P[ip].Type == 5) dt_i = P[ip].dt_since_last_gas_search;
 #endif
-        if(dt_i <= 0) continue;
-        double stellum_i = All.HIIRegion_fLum_Coupled * particle_ionizing_luminosity_in_cgs(ip);
+                if(dt_i <= 0) continue;
+                double stellum_i = All.HIIRegion_fLum_Coupled * particle_ionizing_luminosity_in_cgs(ip);
 #ifdef CHIMES_HII_REGIONS
-        stellum_i = chimes_ion_luminosity(evaluate_stellar_age_Gyr(ip)*1000., P[ip].Mass*UNIT_MASS_IN_SOLAR) * 4.68e-11;
+                stellum_i = chimes_ion_luminosity(evaluate_stellar_age_Gyr(ip)*1000., P[ip].Mass*UNIT_MASS_IN_SOLAR) * 4.68e-11;
 #endif
-        if(stellum_i <= 0) continue;
-        if(P[ip].KernelRadius <= 0 || P[ip].DensityAroundParticle <= 0) continue;
+                if(stellum_i <= 0) continue;
+                if(P[ip].KernelRadius <= 0 || P[ip].DensityAroundParticle <= 0) continue;
+                loc_N    += 1.0;
+                loc_Ndot += stellum_i * (3.05e10/HYDROGEN_MASSFRAC);
+                HIISourcePrep pp;
+                if(!hii_prepare_source(ip, dt_i, stellum_i, pp)) continue;
+                my_src.push_back(pp);
+            }
+        }
+        stats.total_N_ionizing_part += loc_N;
+        stats.total_Ndot_ionizing   += loc_Ndot;
+        size_t tot_s = 0;
+        for(int t = 0; t < nthr; t++) {tot_s += t_src[(size_t)t].size();}
+        src.reserve(tot_s);
+        for(int t = 0; t < nthr; t++) {
+            src.insert(src.end(), t_src[(size_t)t].begin(), t_src[(size_t)t].end());
+        }
+    } else {
+        for(int a = 0; a < n_act; a++) {
+            const int ip = ActiveParticleList[a];
+#ifdef SINK_HII_HEATING
+            if(!((P[ip].Type == 5) || is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn))) continue;
+#else
+            if(!is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn)) continue;
+#endif
+            if(P[ip].Mass <= 0 || !isfinite(P[ip].Mass)) continue;
+            double dt_i = get_particle_feedback_timestep_in_physical(ip, P);
+#ifdef SINK_INTERACT_ON_GAS_TIMESTEP
+            if(P[ip].Type == 5) dt_i = P[ip].dt_since_last_gas_search;
+#endif
+            if(dt_i <= 0) continue;
+            double stellum_i = All.HIIRegion_fLum_Coupled * particle_ionizing_luminosity_in_cgs(ip);
+#ifdef CHIMES_HII_REGIONS
+            stellum_i = chimes_ion_luminosity(evaluate_stellar_age_Gyr(ip)*1000., P[ip].Mass*UNIT_MASS_IN_SOLAR) * 4.68e-11;
+#endif
+            if(stellum_i <= 0) continue;
+            if(P[ip].KernelRadius <= 0 || P[ip].DensityAroundParticle <= 0) continue;
 
-        /* Census diagnostics for ALL ionizing candidates (before stochastic gate). */
-        stats.total_N_ionizing_part += 1;
-        stats.total_Ndot_ionizing   += stellum_i * (3.05e10/HYDROGEN_MASSFRAC);
+            /* Census diagnostics for ALL ionizing candidates (before stochastic gate). */
+            stats.total_N_ionizing_part += 1;
+            stats.total_Ndot_ionizing   += stellum_i * (3.05e10/HYDROGEN_MASSFRAC);
 
-        /* Sources that cannot ionize anything of interest contribute no work; their quantities and their one
-         * random number are carried to the ionization step, which uses them unchanged. */
-        HIISourcePrep pp;
-        if(!hii_prepare_source(ip, dt_i, stellum_i, pp)) continue;
-        src.push_back(pp);
+            /* Sources that cannot ionize anything of interest contribute no work; their quantities and their one
+             * random number are carried to the ionization step, which uses them unchanged. */
+            HIISourcePrep pp;
+            if(!hii_prepare_source(ip, dt_i, stellum_i, pp)) continue;
+            src.push_back(pp);
+        }
     }
 
     /* Collective dispatch: all ranks must agree on which path runs, since the
@@ -479,12 +543,12 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
         }
     }
 
-    double totMPI_N_ionizing_part=0,totMPI_Ndot_ionizing=0,totMPI_m_ionized=0,totMPI_avg_RHII=0,totMPI_N_ionized=0;
-    MPI_Reduce(&stats.total_N_ionizing_part, &totMPI_N_ionizing_part, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&stats.total_Ndot_ionizing,   &totMPI_Ndot_ionizing,   1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&stats.total_m_ionized,       &totMPI_m_ionized,       1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&stats.total_N_ionized,       &totMPI_N_ionized,       1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&stats.avg_RHII,              &totMPI_avg_RHII,        1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double loc_hii[5] = {stats.total_N_ionizing_part, stats.total_Ndot_ionizing,
+                         stats.total_m_ionized, stats.total_N_ionized, stats.avg_RHII};
+    double glob_hii[5] = {0, 0, 0, 0, 0};
+    MPI_Reduce(loc_hii, glob_hii, 5, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    double totMPI_N_ionizing_part = glob_hii[0], totMPI_Ndot_ionizing = glob_hii[1],
+           totMPI_m_ionized = glob_hii[2], totMPI_N_ionized = glob_hii[3], totMPI_avg_RHII = glob_hii[4];
     if(ThisTask == 0)
     {
         if(totMPI_N_ionizing_part>0)
