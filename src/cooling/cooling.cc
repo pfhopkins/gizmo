@@ -516,16 +516,20 @@ void cooling_parent_routine(void)
     const Kokkos::DefaultExecutionSpace exec;
     const struct EosTableView eos_tables = eos_tables_view();
     /* Returns 1 when both kernels submitted cleanly, 0 on launch exception or runtime
-     * launch error (checked without hard-exiting so cooling routes recoverable launch
-     * refusals through the existing collective controlled-stop path). */
+     * launch error (preserving any exception detail in err_buf while alive so cooling
+     * routes recoverable launch refusals through the collective controlled-stop path). */
     auto launch_cooling_pair_async = [](const Kokkos::DefaultExecutionSpace &ex, int count,
                                         struct particle_data *kp, struct gas_cell_data *kc,
-                                        const int *kmap, double *kdt, struct EosTableView eos_tab) -> int {
+                                        const int *kmap, double *kdt, struct EosTableView eos_tab,
+                                        char *err_buf, size_t err_cap) -> int {
         try {
             Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
                 do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
             });
-        } catch(const std::exception &) { return 0; }
+        } catch(const std::exception &e) {
+            snprintf(err_buf, err_cap, "cooling: kernel 'cooling_loop' launch failed: %s", e.what());
+            return 0;
+        }
 #if defined(__CUDACC__)
         if(cudaPeekAtLastError() != cudaSuccess) { return 0; }
 #elif defined(__HIPCC__)
@@ -560,7 +564,10 @@ void cooling_parent_routine(void)
                 }
 #endif /* GALSF_ISMDUSTCHEM_MODEL */
             });
-        } catch(const std::exception &) { return 0; }
+        } catch(const std::exception &e) {
+            snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_tail' launch failed: %s", e.what());
+            return 0;
+        }
 #if defined(__CUDACC__)
         if(cudaPeekAtLastError() != cudaSuccess) { return 0; }
 #elif defined(__HIPCC__)
@@ -569,21 +576,22 @@ void cooling_parent_routine(void)
         return 1;
     };
 
-    int completion_unknown = 0;
-    auto finish_batch_and_check = [&](const char *tag, int count, int batch_start, int submit_ok) -> int {
-        int fence_failed = 0;
-        char exc_buf[256];
-        snprintf(exc_buf, sizeof(exc_buf), "cooling: asynchronous transfer, launch, or fence failed");
+    auto finish_batch_and_check = [&](const char *tag, int count, int batch_start, int submit_ok, const char *err_buf) -> int {
+        /* Drain the execution space before reading back, reusing, or releasing any buffers.
+         * If the fence itself fails, device completion is unknown and queued kernels/copies
+         * may still reference P/CellP, staging slots, or cooling buffers -> fail-fast per
+         * core/gizmo_fatal.h instead of continuing to host restores or Kokkos::finalize(). */
         try { exec.fence(tag); }
         catch(const std::exception &e) {
-            fence_failed = 1;
-            completion_unknown = 1;
-            snprintf(exc_buf, sizeof(exc_buf), "cooling: fence failed: %s", e.what());
+            char fence_msg[256];
+            snprintf(fence_msg, sizeof(fence_msg), "cooling: fence '%s' failed: %s", tag, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fence_msg, __FILE__, __LINE__, __FUNCTION__);
         }
         const int gpu_err = gizmo_gpu_check_last_error(tag, count, batch_start);
-        if(!submit_ok || fence_failed || gpu_err) {
+        if(!submit_ok || gpu_err) {
             if(!gpu_err) {
-                gizmo_request_controlled_stop(90009001, exc_buf, __FILE__, __LINE__, __FUNCTION__);
+                gizmo_request_controlled_stop(90009001, (err_buf && err_buf[0]) ? err_buf : "cooling: asynchronous transfer or launch failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
             }
             return 0;
         }
@@ -604,12 +612,15 @@ void cooling_parent_routine(void)
             const int cur = b & 1, nxt = cur ^ 1;
             const int batch_start = b * cool_batch;
             double *cur_dt = compact_dtime + (size_t) cur * (size_t) batch_cap;
+            char err_buf[256] = "";
             int submit_ok = particle_staging_h2d_async(&batch[cur]);
+            if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: host-to-device copy failed");}
             if(submit_ok) {
-                submit_ok = launch_cooling_pair_async(exec, batch[cur].count, batch[cur].dev_P, batch[cur].dev_Cell, NULL, cur_dt, eos_tables);
+                submit_ok = launch_cooling_pair_async(exec, batch[cur].count, batch[cur].dev_P, batch[cur].dev_Cell, NULL, cur_dt, eos_tables, err_buf, sizeof(err_buf));
             }
             if(submit_ok) {
                 submit_ok = particle_staging_d2h_async(&batch[cur]);
+                if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: device-to-host copy failed");}
             }
 
             /* Overlap host scatter of already-completed batch b-1 + host gather of batch b+1 behind batch b on GPU. */
@@ -627,7 +638,7 @@ void cooling_parent_routine(void)
                     fill_dtime_slot(compact_dtime + (size_t) nxt * (size_t) batch_cap, batch[nxt].index, batch[nxt].count);
                 }
             }
-            if(!finish_batch_and_check("cooling_batch_pipe", batch[cur].count, batch_start, submit_ok)) {break;}
+            if(!finish_batch_and_check("cooling_batch_pipe", batch[cur].count, batch_start, submit_ok, err_buf)) {break;}
             last_done_slot = cur;
         }
         if(last_done_slot >= 0) {
@@ -644,34 +655,32 @@ void cooling_parent_routine(void)
             struct particle_data *kp = P;
             struct gas_cell_data *kc = CellP;
             const int *kmap = in_place ? cool_map + batch_start : NULL;
+            char err_buf[256] = "";
             int submit_ok = 1;
             if(!in_place) {
                 if(!particle_staging_pack_host(&batch[0], cool_indices.data() + batch_start, batch_n, P, CellP)) {break;}
                 count = batch[0].count; kp = batch[0].dev_P; kc = batch[0].dev_Cell;
                 fill_dtime_slot(compact_dtime, batch[0].index, count);
                 submit_ok = particle_staging_h2d_async(&batch[0]);
+                if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: host-to-device copy failed");}
             } else {
                 fill_dtime_slot(compact_dtime, cool_indices.data() + batch_start, count);
             }
             if(submit_ok) {
-                submit_ok = launch_cooling_pair_async(exec, count, kp, kc, kmap, compact_dtime, eos_tables);
+                submit_ok = launch_cooling_pair_async(exec, count, kp, kc, kmap, compact_dtime, eos_tables, err_buf, sizeof(err_buf));
             }
             if(submit_ok && !in_place) {
                 submit_ok = particle_staging_d2h_async(&batch[0]);
+                if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: device-to-host copy failed");}
             }
-            if(!finish_batch_and_check("cooling_batch", count, batch_start, submit_ok)) {break;}
+            if(!finish_batch_and_check("cooling_batch", count, batch_start, submit_ok, err_buf)) {break;}
             if(!in_place) {particle_staging_unpack_host(&batch[0], P, CellP);}
         }
     }
     gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 
-    if(completion_unknown) {
-        if(pipe_host) {particle_staging_mark_completion_unknown(&batch[1]);}
-        if(!in_place) {particle_staging_mark_completion_unknown(&batch[0]);}
-    } else {
-        if(pipe_host) {particle_staging_release_host_partner(&batch[1]);}
-        if(!in_place) {particle_staging_release(&batch[0]);}
-    }
+    if(pipe_host) {particle_staging_release_host_partner(&batch[1]);}
+    if(!in_place) {particle_staging_release(&batch[0]);}
 
   } else
 #endif

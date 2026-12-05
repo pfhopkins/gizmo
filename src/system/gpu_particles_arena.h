@@ -172,13 +172,10 @@ int particle_staging_gather(struct ParticleStagingBatch *batch, const int *idx, 
 
 /* Copy the compact buffers back from the device and scatter them into the same arrays
  * the gather read. Threaded for the same reason. Returns 1 on confirmed completion
- * and unpack, 0 on transfer or fence failure (after requesting a controlled stop). */
+ * and unpack, 0 on transfer refusal after confirming device quiescence (requests a
+ * controlled stop). A fence failure where completion is unknown exits fail-fast. */
 int  particle_staging_scatter(struct ParticleStagingBatch *batch,
                               struct particle_data *pp, struct gas_cell_data *cell);
-
-/* Mark a batch whose asynchronous copy/fence could not confirm completion as
- * unavailable for reuse, trim, or free (including at shutdown), then clear the handle. */
-void particle_staging_mark_completion_unknown(struct ParticleStagingBatch *batch);
 
 /* Split host/async-DMA staging helpers for double-buffered host-GPU pipelining (reuses the
  * primary batch's single device allocation with a second pinned host buffer, zero extra HBM).

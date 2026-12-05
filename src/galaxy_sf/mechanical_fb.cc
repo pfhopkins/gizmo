@@ -302,24 +302,36 @@ void verify_and_assign_local_mechfb_integrals(void)
     else
     {
         /* Fallback (tracker overflow > MECHFB_TOUCHED_CAP or tracker alloc refusal):
-         * feed tree-node motion bounds in bounded stack chunks (O(n) per chunk), then
-         * update the kept gas spatial index once at the end so any whole-index sweep
-         * runs at most once instead of repeating per chunk. */
+         * when <= 4096 cells are kicked (e.g. tracker alloc refusal on a normal step),
+         * raise only those kicked indices via one gizmo_motion_bound_raise() call with
+         * no full owned-index scan; when > 4096 cells are kicked, feed tree-node bounds
+         * per chunk and perform a single whole-owned-index spatial update at the end. */
         int kicked_buf[4096];
         int n_kicked = 0;
-        int any_kicked = 0;
+        int spilled_chunks = 0;
         for(int j = 0; j < N_gas; j++)
         {
             if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;}
             if(drain_one_cell(j))
             {
-                any_kicked = 1;
+                if(n_kicked == 4096)
+                {
+                    gravity_note_motion_bound(kicked_buf, n_kicked);
+                    n_kicked = 0;
+                    spilled_chunks = 1;
+                }
                 kicked_buf[n_kicked++] = j;
-                if(n_kicked == 4096) {gravity_note_motion_bound(kicked_buf, n_kicked); n_kicked = 0;}
             }
         }
-        if(n_kicked > 0) {gravity_note_motion_bound(kicked_buf, n_kicked);}
-        if(any_kicked)   {gpu_step_sidx_raise_motion_all_owned();}
+        if(!spilled_chunks)
+        {
+            if(n_kicked > 0) {gizmo_motion_bound_raise(kicked_buf, n_kicked);}
+        }
+        else
+        {
+            if(n_kicked > 0) {gravity_note_motion_bound(kicked_buf, n_kicked);}
+            gpu_step_sidx_raise_motion_all_owned();
+        }
     }
     return;
 }
