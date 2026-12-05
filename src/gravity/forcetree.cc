@@ -4193,33 +4193,34 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
 
     const long long local_slots = (long long) MaxNodes + 1LL;   /* the +1 sentinel travels with the local tree */
     const long long req_slots   = local_slots + (long long) n_foreign_req;
-    const long long pref_slots  = local_slots + (long long) n_foreign_pref;
     const int old_foreign = AllocatedForeignNodes;
     const long long keep_slots = local_slots + (long long) Numforeignnodes;
 
-    /* Fast path: retained physical buffers already hold enough slots for the preferred capacity. */
-    if(g_live_node_slots >= pref_slots && g_live_foreign_sidecar_slots >= n_foreign_pref
-       && ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft)
-    {
+    auto try_enable_retained = [&](int min_foreign, int allow_fallback_to_old) -> int {
+        const long long min_slots = local_slots + (long long) min_foreign;
+        if(!(g_live_node_slots >= min_slots && g_live_foreign_sidecar_slots >= min_foreign
+             && ForeignLeafTag && ForeignLeafType && ForeignLeafZeta && ForeignLeafSoft))
+        {
+            return 0;
+        }
         long long usable_foreign = g_live_node_slots - local_slots;
         if(usable_foreign > g_live_foreign_sidecar_slots) {usable_foreign = g_live_foreign_sidecar_slots;}
         if(usable_foreign > (long long) MaxForeignNodes) {usable_foreign = (long long) MaxForeignNodes;}
-        const int n_foreign_use = (usable_foreign >= (long long) n_foreign_pref) ? (int) usable_foreign : n_foreign_pref;
+        const int n_foreign_use = (usable_foreign >= (long long) min_foreign) ? (int) usable_foreign : min_foreign;
         AllocatedForeignNodes = n_foreign_use;
-        const int quiet_pref = (n_foreign_use > n_foreign_req || old_foreign >= n_foreign_req) ? 1 : 0;
+        const int quiet_pref = (n_foreign_use > n_foreign_req || (allow_fallback_to_old && old_foreign >= n_foreign_req)) ? 1 : 0;
         int mirror_ok = gpu_gravity_tree_grow_foreign((int)(local_slots + (long long) n_foreign_use), (int) keep_slots, quiet_pref);
         if(!mirror_ok && n_foreign_use > n_foreign_req)
         {
-            if(old_foreign >= n_foreign_req)
+            if(allow_fallback_to_old && old_foreign >= n_foreign_req)
             {
-                /* Existing storage already covers the required import; skip optional headroom. */
                 AllocatedForeignNodes = old_foreign;
-                return 0;
+                return 1;
             }
             AllocatedForeignNodes = n_foreign_req;
             mirror_ok = gpu_gravity_tree_grow_foreign((int) req_slots, (int) keep_slots, 0);
         }
-        if(!mirror_ok) {AllocatedForeignNodes = old_foreign; return 1;}
+        if(!mirror_ok) {AllocatedForeignNodes = old_foreign; return -1;}
         gpu_node_dirty_grow_to((int)(local_slots + (long long) AllocatedForeignNodes));
         if(AllocatedForeignNodes > old_foreign)
         {
@@ -4230,13 +4231,20 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
             memset(ForeignLeafSoft + old_foreign, 0, extra * sizeof(MyFloat));
         }
         node_arrays_foreign_slots = AllocatedForeignNodes;
-        return 0;
+        return 1;
+    };
+
+    /* Fast path: retained physical buffers already hold enough slots for the preferred capacity. */
+    {
+        const int rc_fast = try_enable_retained(n_foreign_pref, 1);
+        if(rc_fast > 0) {return 0;}
+        if(rc_fast < 0) {return 1;}
     }
 
     /* Slow path: physically grow foreign storage with 1.25x geometric headroom (and at least
      * n_foreign_pref slots for targeted on-demand LET patches, clamped to MaxForeignNodes) so
      * monotonically creeping LET sizes do not trigger per-build reallocations; falls back
-     * cleanly to exact foreign_needed (or keeps existing >= foreign_needed storage) on OOM. */
+     * cleanly to retained buffers (if they already fit foreign_needed) or exact foreign_needed. */
     long long alloc_foreign_ll = (long long) n_foreign_req + (long long) n_foreign_req / 4;
     if((long long) n_foreign_pref > alloc_foreign_ll) {alloc_foreign_ll = (long long) n_foreign_pref;}
     const long long geo_from_live = (long long) g_live_foreign_sidecar_slots + (long long) g_live_foreign_sidecar_slots / 4;
@@ -4259,6 +4267,11 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
         if(attempt == 1)
         {
             if(old_foreign >= n_foreign_req) {return 0;}   /* required import already fits; optional headroom skipped */
+            /* Before allocating replacement arrays at the exact size, enable the required slots
+             * inside the retained host buffers if they already have room (growing only the mirror). */
+            const int rc_ret = try_enable_retained(n_foreign_req, 0);
+            if(rc_ret > 0) {return 0;}
+            if(rc_ret < 0) {break;}
             if(n_foreign == n_foreign_req) {break;}
             n_foreign = n_foreign_req;
             new_slots = local_slots + (long long) n_foreign;
