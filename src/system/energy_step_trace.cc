@@ -286,7 +286,7 @@ void energy_step_trace_report(void)
     pot_ok = 1;
 #endif
     static FILE *fd = NULL;
-    static double cum_stage[ESTEP_NSTAGE], cum_book[EBK_N], E0 = 0, E0_abs = 0;
+    static double cum_stage[ESTEP_NSTAGE], cum_book[EBK_N], cum_book_abs, E0 = 0, E0_abs = 0;
     static int have_E0 = 0;
     if(!fd) {
         char path[DEFAULT_PATH_BUFFERSIZE_TOUSE];
@@ -301,7 +301,8 @@ void energy_step_trace_report(void)
             fprintf(fd, "#        d_mag and b_*mag* are shown but not closed per stage: tree walks drift Density, and E_B = 1/2|BV|^2 m/rho moves with it.\n");
             fprintf(fd, "# SYNC: full sync. int_res = (E_tot - E_tot0) + LI - sum(stage dE) - integration bookings (ketju_chain_pot, ketju_collision, ketju_expand, kick_floor, cr_clip, outflow, rt_emit, rt_abs, rt_toir).\n");
             fprintf(fd, "#       b_info_*: information only, in no closure. tot_res = (E_tot - E_tot0) - all bookings - measured stages.\n");
-            fprintf(fd, "#       E_scale: |E| + |E_pot| at the first sync, fixed for the run (the checker adds the booked SN energy from the SN on).\n");
+            fprintf(fd, "#       E_scale = max(E0_scale, sum |bookings| since the first sync (b_info_* excluded), LI of |E_pot| (comoving)): grows with the bookings.\n");
+            fprintf(fd, "#       E0_scale: |E| + |E_pot| at the first sync, fixed for the run (the checker's scale, plus the booked SN energy from the SN on).\n");
             fprintf(fd, "# cooling stage: the solve (ledger), PI raise, input and output floors, CR losses booked from their formulas at the site;\n");
             fprintf(fd, "#        unbooked, so a STAGE finding: the NaN revert, the hydro du around the solve without COOLING_OPERATOR_SPLIT.\n");
             fprintf(fd, "#        the solve, PI raise and CR loss rates are booked by construction. info_cool_id_*: at every RHS evaluation of the\n");
@@ -335,14 +336,15 @@ void energy_step_trace_report(void)
     double Etot = 0; for(int k = 0; k < EC_N; k++) {Etot += glob[NS + EBK_N + k];}
     double Epot = pot_ok ? glob[NV - 1] / All.cf_atime : 0; /* physical: 1/2 sum m Phi / a */
     Etot += Epot;
-    if(!first) {for(int b = 0; b < EBK_N; b++) {cum_book[b] += glob[NS + b];}}
+    if(!first) {for(int b = 0; b < EBK_N; b++) {cum_book[b] += glob[NS + b]; if(estep_book_stage[b] != -2) {cum_book_abs += fabs(glob[NS + b]);}}}
     if(is_sync) {
-        static double li = 0, li_lna = 0, li_T = 0;
+        static double li = 0, li_abs = 0, li_lna = 0, li_T = 0, li_Tabs = 0;
         double lna = All.ComovingIntegrationOn ? log(All.Time) : 0.;
         double T = 2. * glob[NS + EBK_N + EC_KIN] + Epot + glob[NV + 1] + glob[NS + EBK_N + EC_MAG] + glob[NS + EBK_N + EC_RAD];
-        if(!have_E0) {E0 = Etot; E0_abs = Eabs + fabs(Epot); have_E0 = 1; for(int s = 0; s < ESTEP_NSTAGE; s++) {cum_stage[s] = 0;} for(int b = 0; b < EBK_N; b++) {cum_book[b] = 0;} li = 0;}
-        else if(All.ComovingIntegrationOn) {li += 0.5 * (T + li_T) * (lna - li_lna);}
-        li_lna = lna; li_T = T;
+        double Tabs = T - Epot + fabs(Epot);
+        if(!have_E0) {E0 = Etot; E0_abs = Eabs + fabs(Epot); have_E0 = 1; for(int s = 0; s < ESTEP_NSTAGE; s++) {cum_stage[s] = 0;} for(int b = 0; b < EBK_N; b++) {cum_book[b] = 0;} cum_book_abs = 0; li = li_abs = 0;}
+        else if(All.ComovingIntegrationOn) {li += 0.5 * (T + li_T) * (lna - li_lna); li_abs += 0.5 * (Tabs + li_Tabs) * (lna - li_lna);}
+        li_lna = lna; li_T = T; li_Tabs = Tabs;
         double sum_stage = 0, int_book = 0, sum_book = 0, sources = 0;
         for(int s = 0; s < ESTEP_NSTAGE; s++) {if(estep_stage_exact[s] == 2) {continue;} sum_stage += cum_stage[s]; if(estep_stage_exact[s] == 0) {sources += cum_stage[s];}}
         for(int b = 0; b < EBK_N; b++) {if(estep_book_stage[b] == -2) {continue;} sum_book += cum_book[b]; if(estep_book_stage[b] == -1) {int_book += cum_book[b];}}
@@ -351,7 +353,7 @@ void energy_step_trace_report(void)
         for(int k = 0; k < EC_N; k++) {fprintf(fd, " E_%s=%.16e", estep_comp_name[k], glob[NS + EBK_N + k]);}
         if(pot_ok) {fprintf(fd, " E_pot=%.16e E_tot=%.16e LI=%+.16e dE_tot=%+.16e int_res=%+.16e tot_res=%+.16e", Epot, Etot, li, dEtot, dEtot - sum_stage - int_book, dEtot - sum_book - sources);}
         else {fprintf(fd, " E_pot=nan E_tot=nan dE_tot=nan int_res=nan tot_res=nan");}
-        fprintf(fd, " E_scale=%.16e trace_cpu_s=%.4e", E0_abs, glob[NV]); /* fixed: |E| + |E_pot| at the first sync */
+        fprintf(fd, " E_scale=%.16e E0_scale=%.16e trace_cpu_s=%.4e", DMAX(DMAX(E0_abs, cum_book_abs), li_abs), E0_abs, glob[NV]); /* E_scale as stella_dev; E0_scale fixed at the first sync */
         for(int s = 0; s < ESTEP_NSTAGE; s++) {fprintf(fd, " s_%s=%+.16e", estep_stage_name[s], cum_stage[s]);}
         for(int b = 0; b < EBK_N; b++) {fprintf(fd, " b_%s=%+.16e", estep_book_name[b], cum_book[b]);}
         fprintf(fd, "\n");

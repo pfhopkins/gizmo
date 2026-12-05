@@ -11,8 +11,9 @@ Bars (fixed; do not loosen per test):
                        so every STAGE line is a finding
   time integration   : must have been checked (a SYNC line with a valid potential and a finite residual; require_integration=False
                        opts out) and |int_res| / scale <= 1e-2 at every full sync (kick-drift-kick + tree gravity
-                       accuracy; int_res excludes all stage changes). scale at a sync = max(E_scale of the
-                       first SYNC (|E| + |E_pot| at the start, fixed), SN + Ia energy booked up to this sync):
+                       accuracy; int_res excludes all stage changes). scale at a sync = max(E0_scale of the
+                       first SYNC (|E| + |E_pot| at the start, fixed; E_scale there in traces without E0_scale, the
+                       same value at the first sync), SN + Ia energy booked up to this sync):
                        nothing that grows with cooling or other bookings, and no SN scale before the SN
   cooling rate       : SGCHEM (C++ backend, header cooling_identity=1): at every RHS evaluation of every solve (stiff
                        path, explicit hot path, final state) the energy RHS equals minus the reported net cooling
@@ -88,7 +89,7 @@ def _check_energy(path, groups, rep, bar, require_integration=True):
     pot_valid = True
     n_sync = 0
     worst = None
-    scale0, last, identity = None, None, False  # first SYNC's E_scale, again after a RESTART
+    scale0, last, identity = None, None, False  # first SYNC's E0_scale (= its E_scale), again after a RESTART
     for line in open(path):
         if line.startswith("#"):
             if "pot_valid=0" in line:
@@ -106,7 +107,7 @@ def _check_energy(path, groups, rep, bar, require_integration=True):
             n_sync += 1
             last = d
             if scale0 is None:
-                scale0 = d.get("E_scale", 0.0)
+                scale0 = d.get("E0_scale", d.get("E_scale", 0.0))  # E_scale grows with the bookings from the second sync on
             sn_ia = d.get("b_fb_sn", 0.0) + d.get("b_fb_ia", 0.0)
             r, s = d.get("int_res", float("nan")), max(scale0, sn_ia if isinstance(sn_ia, float) else 0.0)
             if not pot_valid or not isinstance(r, float) or math.isnan(r) or s <= 0:

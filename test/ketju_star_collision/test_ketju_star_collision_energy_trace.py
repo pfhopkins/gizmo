@@ -25,6 +25,6 @@ def test_ketju_collision_trace_closes():
     rep = check_conservation_traces(out, require_mass=False)
     last = rows[-1]
     print(rep.summary())
-    print(f"ketju_collision {float(last['b_ketju_collision']):+.6e} ketju_chain_pot {float(last['b_ketju_chain_pot']):+.6e} int_res {float(last['int_res']):+.6e} E_scale {float(last['E_scale']):.6e}")
+    print(f"ketju_collision {float(last['b_ketju_collision']):+.6e} ketju_chain_pot {float(last['b_ketju_chain_pot']):+.6e} int_res {float(last['int_res']):+.6e} E_scale {float(last['E_scale']):.6e} E0_scale {float(last.get('E0_scale', 'nan')):.6e}")
     assert float(last["b_ketju_collision"]) != 0 and float(last["b_ketju_chain_pot"]) != 0
     assert rep.ok, rep.summary()

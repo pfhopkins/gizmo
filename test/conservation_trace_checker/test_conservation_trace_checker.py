@@ -18,9 +18,11 @@ def mass_line(n, tag, M, dM, L, dL):
 ENERGY_HDR = "# Energy step trace\n# pot_valid=1 every=1\n"
 
 
-def sync_line(step, t, int_res, tot_res, scale=1.0, sn=0.0, ia=0.0):
+def sync_line(step, t, int_res, tot_res, scale=1.0, sn=0.0, ia=0.0, scale0=None):
+    """scale: E_scale (grows with the bookings); scale0: E0_scale (the first sync's, fixed); None leaves the key out (older traces)"""
+    e0 = "" if scale0 is None else f" E0_scale={scale0:.6e}"
     return (f"SYNC step={step} t={t:.6e} E_kin=0.5 E_th=0.5 E_mag=0 E_cr=0 E_rad=0 E_pot=-1 E_tot=0 dE_tot=0 "
-            f"int_res={int_res:+.6e} tot_res={tot_res:+.6e} E_scale={scale:.6e} s_fb_sn_ia=+0 b_fb_sn={sn:+.6e} b_fb_ia={ia:+.6e}\n")
+            f"int_res={int_res:+.6e} tot_res={tot_res:+.6e} E_scale={scale:.6e}{e0} s_fb_sn_ia=+0 b_fb_sn={sn:+.6e} b_fb_ia={ia:+.6e}\n")
 
 
 def stage_line(step, stage, res, bar=1e-13, eabs=1.0):
@@ -92,11 +94,21 @@ def test_restart_resets_integration_baseline(tmp_path):
     assert rep.ok, rep.summary()
 
 
-def test_integration_scale_fixed_at_first_sync(tmp_path):
-    """A scale that grows with the bookings must not loosen the bar: the first sync's E_scale is used throughout."""
-    rep = check_conservation_traces(write(tmp_path, CLEAN_MASS, [sync_line(1, 0.0, 0.0, 0.0, scale=1.0), sync_line(9, 1e-3, 0.05, 0.05, scale=100.0)]))
+@pytest.mark.parametrize("with_e0", [False, True])
+def test_integration_scale_fixed_at_first_sync(tmp_path, with_e0):
+    """A scale that grows with the bookings must not loosen the bar: the first sync's scale is used throughout. The code's E_scale
+    grows (max of the first sync's scale, the summed |bookings| and the LI of |E_pot|); E0_scale is the fixed first-sync scale."""
+    e0 = 1.0 if with_e0 else None
+    lines = [sync_line(1, 0.0, 0.0, 0.0, scale=1.0, scale0=e0), sync_line(9, 1e-3, 0.05, 0.05, scale=100.0, scale0=e0)]
+    rep = check_conservation_traces(write(tmp_path, CLEAN_MASS, lines))
     assert not rep.ok and rep.findings[0]["kind"] == "energy_integration"
     assert rep.findings[0]["max_rel"] == pytest.approx(0.05)
+
+
+def test_integration_scale_is_e0_scale(tmp_path):
+    """With both keys the checker reads E0_scale, not E_scale: an E_scale above E0_scale already at the first sync does not loosen the bar."""
+    rep = check_conservation_traces(write(tmp_path, CLEAN_MASS, [sync_line(1, 0.0, 0.0, 0.0, scale=100.0, scale0=1.0), sync_line(9, 1e-3, 0.05, 0.05, scale=100.0, scale0=1.0)]))
+    assert not rep.ok and rep.findings[0]["max_rel"] == pytest.approx(0.05)
 
 
 def test_scale_grows_with_booked_sn_energy_only_from_the_sn_on(tmp_path):
