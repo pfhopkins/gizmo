@@ -15,6 +15,7 @@
 #include "../mesh/neighbor_list.h"
 #include "group_search.h"
 #include "../mesh/gpu_neighbor_list.h"
+#include "group_search_batches.h"
 
 /*! \file fof.c
  *  \brief parallel FoF group finder
@@ -199,7 +200,7 @@ static int fof_neighbor_batches(std::vector<particle_data> &pool, gpu_spatial_in
       if(fit < na && !gizmo_controlled_stop_local_reason())
         {
           free_neighbor_list(&nl); na = fit;   /* the counts say this prefix fits */
-          group_search_build_cross_type_nl(pool, src + a0, na, rad + a0, type_mask, &nl, idx);
+          group_search_build_cross_type_nl(pool, src + a0, na, rad + a0, type_mask, &nl, idx, -1, NULL);
         }
       if(gizmo_controlled_stop_local_reason()) {free_neighbor_list(&nl); return 1;}
       const long long pairs = (long long)nl.total_pairs;

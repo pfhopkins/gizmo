@@ -6,8 +6,6 @@
 #include "../declarations/allvars.h"
 #include "../mesh/neighbor_list.h"
 
-struct gpu_spatial_index_t;
-
 struct group_search_import_pool_t
 {
   std::vector<particle_data> particles;
@@ -32,12 +30,8 @@ void group_search_import_particles_around_points(int import_type_mask, const std
                                                  group_search_import_pool_t &pool,
                                                  bool import_cells = false);
 
-/* cached_idx: a spatial index of `particles` kept by the caller across calls (built on first use, freed by the caller);
-   max_pairs >= 0 with fit_sources: above that many pairs nl comes back empty and *fit_sources is the longest prefix of
-   the sources that fits (at least one), to be searched again */
 void group_search_build_cross_type_nl(std::vector<particle_data> &particles, int *sources, int nsources,
-                                      double *radii, int j_type_mask, neighbor_list_t *nl,
-                                      gpu_spatial_index_t *cached_idx = NULL, int64_t max_pairs = -1, int *fit_sources = NULL);
+                                      double *radii, int j_type_mask, neighbor_list_t *nl);
 
 double group_search_distance2_particles(const particle_data &a, const particle_data &b);
 

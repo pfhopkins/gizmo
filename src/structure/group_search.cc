@@ -9,6 +9,7 @@
 #include "../core/proto.h"
 #include "../mesh/sfc_tiles.h"
 #include "group_search.h"
+#include "group_search_batches.h"
 #include "../mesh/gpu_neighbor_list.h"
 #include "../system/mpi_alltoallv_typed.h"
 
@@ -417,6 +418,12 @@ void group_search_import_particles_around_points(int import_type_mask, const std
   for(int task = 0; task < NTask; task++)
     for(int g = 0; g < recv_count[task]; g++)
       pool.ghost_home_task[recv_disp[task] + g] = task;
+}
+
+void group_search_build_cross_type_nl(std::vector<particle_data> &particles, int *sources, int nsources,
+                                      double *radii, int j_type_mask, neighbor_list_t *nl)
+{
+  group_search_build_cross_type_nl(particles, sources, nsources, radii, j_type_mask, nl, NULL, -1, NULL);
 }
 
 void group_search_build_cross_type_nl(std::vector<particle_data> &particles, int *sources, int nsources,

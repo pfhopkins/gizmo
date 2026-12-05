@@ -294,14 +294,7 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
                                         int *i_active_indices, int num_active,
                                         const double *i_search_radii_host,
                                         int j_type_bitmask, int search_mode,
-                                        neighbor_list_t *out,
-                                        /* a spatial index of P_host kept by the caller across calls (built on first use) */
-                                        gpu_spatial_index_t *cached_idx = NULL,
-                                        /* max_pairs >= 0 with fit_sources: above that many pairs `out` comes back empty and
-                                         * *fit_sources is the longest prefix of the active particles that fits (at least one);
-                                         * no stop is requested */
-                                        int64_t max_pairs = -1,
-                                        int *fit_sources = NULL);
+                                        neighbor_list_t *out);
 
 /* Which local supply-pool slots this rank sends to which peer (owned by
    ghost_exchange.cc).  A receiver walk hands it the pool slots it accepts:

@@ -51,6 +51,7 @@ static void gx_walk_drift_tables_refresh(void)
 #include "sfc_tiles.h"
 #include "sfc_tiles_functions.h"
 #include "gpu_neighbor_list.h"
+#include "../structure/group_search_batches.h"
 #include "gpu_dirty_tracker.h"
 #include "neighbor_list.h"
 #include "ghost_writeback.h"  /* ghost_write_detector_resnapshot_after_lazy_drift, ghost_get_num_local */
@@ -2691,6 +2692,16 @@ void gpu_build_symmetric_neighbor_list(struct particle_data *P_host, int num_tot
    e.g. KernelRadiusDM or AGS_Hsml can be used instead of P[i].KernelRadius).
    Returns a neighbor_list_t in the mymalloc format, same as the symmetric
    variant — consumers look identical. */
+void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_total,
+                                        int *i_active_indices, int num_active,
+                                        const double *i_search_radii_host,
+                                        int j_type_bitmask, int search_mode,
+                                        neighbor_list_t *out)
+{
+  gpu_build_cross_type_neighbor_list(P_host, num_total, i_active_indices, num_active, i_search_radii_host, j_type_bitmask,
+                                     search_mode, out, NULL, -1, NULL);
+}
+
 void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_total,
                                         int *i_active_indices, int num_active,
                                         const double *i_search_radii_host,
