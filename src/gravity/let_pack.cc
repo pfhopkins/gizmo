@@ -3692,18 +3692,26 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
         int total_clusters = 0;
         if(!clus_fail_local) {
+            long long off_ll = 0;
             g_cluster_off[0] = 0;
             for(int r = 0; r < NTask; r++) {
                 int c = all_payloads[r].n_clusters; if(c < 0) c = 0;
-                g_cluster_off[r + 1] = g_cluster_off[r] + c;
+                off_ll += (long long) c;
+                if(off_ll > (long long) INT_MAX) {
+                    printf("let cluster exchange: total clusters (%lld) exceeds INT_MAX (rank=%d). Stopping.\n",
+                           off_ll, ThisTask); fflush(stdout); clus_fail_local = 1; break;
+                }
+                g_cluster_off[r + 1] = (int) off_ll;
             }
-            total_clusters = g_cluster_off[NTask];
-            if(total_clusters > 0 && g_cluster_all_cap < total_clusters) {
-                struct LETCoverLeaf *na = (struct LETCoverLeaf *) realloc(g_cluster_all,
-                    (size_t) total_clusters * sizeof(struct LETCoverLeaf));
-                if(!na) { printf("let cluster exchange: g_cluster_all realloc failed (total=%d, rank=%d). Stopping.\n",
-                                 total_clusters, ThisTask); fflush(stdout); clus_fail_local = 1; }
-                else { g_cluster_all = na; g_cluster_all_cap = total_clusters; }
+            if(!clus_fail_local) {
+                total_clusters = g_cluster_off[NTask];
+                if(total_clusters > 0 && g_cluster_all_cap < total_clusters) {
+                    struct LETCoverLeaf *na = (struct LETCoverLeaf *) realloc(g_cluster_all,
+                        (size_t) total_clusters * sizeof(struct LETCoverLeaf));
+                    if(!na) { printf("let cluster exchange: g_cluster_all realloc failed (total=%d, rank=%d). Stopping.\n",
+                                     total_clusters, ThisTask); fflush(stdout); clus_fail_local = 1; }
+                    else { g_cluster_all = na; g_cluster_all_cap = total_clusters; }
+                }
             }
         }
         MPI_Allreduce(&clus_fail_local, &clus_fail_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -3738,18 +3746,26 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
         int total_orphans = 0;
         if(!orph_fail_local) {
+            long long off_ll = 0;
             g_orphan_off[0] = 0;
             for(int r = 0; r < NTask; r++) {
                 int c = all_payloads[r].n_orphans; if(c < 0) c = 0;
-                g_orphan_off[r + 1] = g_orphan_off[r] + c;
+                off_ll += (long long) c;
+                if(off_ll > (long long) INT_MAX) {
+                    printf("let orphan exchange: total orphans (%lld) exceeds INT_MAX (rank=%d). Stopping.\n",
+                           off_ll, ThisTask); fflush(stdout); orph_fail_local = 1; break;
+                }
+                g_orphan_off[r + 1] = (int) off_ll;
             }
-            total_orphans = g_orphan_off[NTask];
-            if(total_orphans > 0 && g_orphan_all_cap < total_orphans) {
-                struct LETOrphanRecord *na = (struct LETOrphanRecord *) realloc(g_orphan_all,
-                    (size_t) total_orphans * sizeof(struct LETOrphanRecord));
-                if(!na) { printf("let orphan exchange: g_orphan_all realloc failed (total=%d, rank=%d). Stopping.\n",
-                                 total_orphans, ThisTask); fflush(stdout); orph_fail_local = 1; }
-                else { g_orphan_all = na; g_orphan_all_cap = total_orphans; }
+            if(!orph_fail_local) {
+                total_orphans = g_orphan_off[NTask];
+                if(total_orphans > 0 && g_orphan_all_cap < total_orphans) {
+                    struct LETOrphanRecord *na = (struct LETOrphanRecord *) realloc(g_orphan_all,
+                        (size_t) total_orphans * sizeof(struct LETOrphanRecord));
+                    if(!na) { printf("let orphan exchange: g_orphan_all realloc failed (total=%d, rank=%d). Stopping.\n",
+                                     total_orphans, ThisTask); fflush(stdout); orph_fail_local = 1; }
+                    else { g_orphan_all = na; g_orphan_all_cap = total_orphans; }
+                }
             }
         }
         MPI_Allreduce(&orph_fail_local, &orph_fail_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);

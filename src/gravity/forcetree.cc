@@ -1202,7 +1202,6 @@ static MPI_Request *pseudo_requests_pending = NULL;
 static int *pseudo_recvcounts_pending = NULL;
 static int *pseudo_recvoffset_pending = NULL;
 static int  pseudo_n_requests_pending = 0;
-static int  pseudo_post_failed = 0;   /* the post stopped before every segment was exchanged */
 static MPI_Datatype pseudo_elem_type_pending = MPI_DATATYPE_NULL;
 
 static void force_exchange_pseudodata_post(int blocking);
@@ -1369,8 +1368,6 @@ int force_exchange_pseudodata_complete(void)
     pseudo_recvcounts_pending = NULL;
     pseudo_recvoffset_pending = NULL;
     pseudo_n_requests_pending = 0;
-    /* A post that stopped part-way left segments unexchanged: unpack nothing, report failure like an unmatched complete */
-    if(pseudo_post_failed) {myfree(DomainMoment); DomainMoment_pending = NULL; pseudo_post_failed = 0; return 1;}
 
     int i, no, m, ta;
     /* The segment count this exchange was posted with, not whatever it is now: the domain lists

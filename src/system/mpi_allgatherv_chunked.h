@@ -74,6 +74,7 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
 
     static const char dummy_byte = 0;
     int do_chunked = (total_bytes > GIZMO_ALLGATHERV_CHUNK_MAX_BYTES && ntask > 1);
+    int use_bcast_fallback = 0;
     int stack_buf[2048];
     int *heap_buf = NULL;
     int *chunk_counts = NULL;
@@ -97,7 +98,7 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
             {
                 free(heap_buf);
                 heap_buf = NULL;
-                do_chunked = 0;
+                use_bcast_fallback = 1;
             }
             else
             {
@@ -123,6 +124,19 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
                                     recvbuf, (int *) recvcounts, (int *) recvdispls,
                                     elem_type, comm)) != MPI_SUCCESS)
                 gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Allgatherv failed");
+        }
+    }
+    else if(use_bcast_fallback)
+    {
+        /* Zero-scratch fallback for >1024 ranks on OOM: avoids re-entering a >8 MiB MPI_Allgatherv. */
+        for(int r = 0; r < ntask; r++)
+        {
+            if(recvcounts[r] <= 0) {continue;}
+            char *dst = (char *) recvbuf + (size_t) recvdispls[r] * elem_size;
+            if(!in_place && my_rank == r)
+                memmove(dst, sendbuf, (size_t) recvcounts[r] * elem_size);
+            if((rc = MPI_Bcast(dst, recvcounts[r], elem_type, r, comm)) != MPI_SUCCESS)
+                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: fallback MPI_Bcast failed");
         }
     }
     else
