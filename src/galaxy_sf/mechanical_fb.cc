@@ -7,6 +7,7 @@
 #include "../core/proto.h"
 #include "../core/wakeup_sidecar.h"
 #include "../mesh/gpu_neighbor_list.h"   /* gizmo_motion_bound_raise */
+#include <algorithm>
 #include <vector>
 #include "../mesh/kernel.h"
 #include "mechanical_fb_types.h"  /* provides struct MechFBGasDelta */
@@ -144,16 +145,12 @@ static struct MechFBGasDelta *LocalGasMechFBInfoTemp;
 
 
 
-/* subroutine to check for total kinetic energy change and thermal energy change after integrating the effects of all SNe over all cells, and coupling this to particles,  */
-void verify_and_assign_local_mechfb_integrals(void)
+/* Apply pending mechanical feedback deposits for one local gas cell j and drain-zero its slot. */
+static void apply_one_mechfb_gas_cell(int j, std::vector<int> &kicked)
 {
-    /* The cells this pass kicks: their motion bounds are raised once at the
-     * end, so the neighbour indexes stay valid for the velocities they now have. */
-    std::vector<int> kicked;
-    int j,k; for(j=0;j<N_gas;j++)
-    {
-        if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
-        if(P[j].Type==0 && P[j].Mass>0)
+    int k;
+    if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {return;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
+    if(P[j].Type==0 && P[j].Mass>0)
         {
             kicked.push_back(j);
             const Vec3<MyDouble> vel_before_deposit = P[j].Vel;
@@ -272,11 +269,35 @@ void verify_and_assign_local_mechfb_integrals(void)
                consulted -- that count was rank-attributed to sources, not
                receivers, and truncated cross-rank deposits. */
         }
-        /* drain-zero: re-zero this touched cell (SSOT) so the persistent buffer
-         * stays all-zero between steps. Runs for every N_injected>0 cell (incl.
-         * Type!=0/Mass<=0, drained-but-not-applied) so no dirty cell survives. */
-        mechfb_reset_one_gas_delta(LocalGasMechFBInfoTemp, j);
+    /* drain-zero: re-zero this touched cell (SSOT) so the persistent buffer
+     * stays all-zero between steps. Runs for every N_injected>0 cell (incl.
+     * Type!=0/Mass<=0, drained-but-not-applied) so no dirty cell survives. */
+    mechfb_reset_one_gas_delta(LocalGasMechFBInfoTemp, j);
+}
+
+/* subroutine to check for total kinetic energy change and thermal energy change after integrating the effects of all SNe over all cells, and coupling this to particles,  */
+void verify_and_assign_local_mechfb_integrals(void)
+{
+    /* The cells this pass kicks: their motion bounds are raised once at the
+     * end, so the neighbour indexes stay valid for the velocities they now have. */
+    std::vector<int> kicked;
+    struct MechFBTouchedList tl = mechfb_get_persistent_home_touched();
+    if(tl.indices && tl.count && tl.count[1] == 0)
+    {
+        int n_touched = tl.count[0];
+        if(n_touched > tl.cap) {n_touched = tl.cap;}
+        std::sort(tl.indices, tl.indices + n_touched);
+        for(int ti = 0; ti < n_touched; ti++)
+        {
+            const int j = tl.indices[ti];
+            if(j >= 0 && j < N_gas) {apply_one_mechfb_gas_cell(j, kicked);}
+        }
     }
+    else
+    {
+        for(int j = 0; j < N_gas; j++) {apply_one_mechfb_gas_cell(j, kicked);}
+    }
+    mechfb_reset_home_touched();
     if(!kicked.empty()) {gizmo_motion_bound_raise(kicked.data(), (int)kicked.size());}
     return;
 }

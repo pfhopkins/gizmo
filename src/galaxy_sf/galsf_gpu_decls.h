@@ -34,8 +34,13 @@ struct MechFBCallScalars;
  * Defined in galaxy_sf/mechfb_loop.cc. */
 void mechfb_fill_call_scalars(struct MechFBCallScalars *scalars);
 /* Persistent grow-only gas-delta buffer replacing per-step alloc + O(N_gas) zero
- * + free; mechfb_reset_one_gas_delta re-zeros one drained cell (SSOT). */
+ * + free; mechfb_reset_one_gas_delta re-zeros one drained cell (SSOT).
+ * mechfb_get_persistent_home_touched / mechfb_reset_home_touched expose the
+ * bounded touched-cell list so verify_and_assign_local_mechfb_integrals avoids
+ * scanning all N_gas entries of the SharedSpace buffer. */
 struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas);
+struct MechFBTouchedList mechfb_get_persistent_home_touched(void);
+void mechfb_reset_home_touched(void);
 void mechfb_reset_one_gas_delta(struct MechFBGasDelta *p, int j);
 void mechfb_run_iterative(int *active_list, int num_active,
                           struct MechFBGasDelta *LocalGasMechFBInfoTemp,

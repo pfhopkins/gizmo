@@ -27,6 +27,7 @@
 #include "../mesh/ghost_writeback.h"
 #include "../mesh/ghost_symlist_lifecycle.h"   /* gizmo_ghost_safety_factor() */
 
+#include "galsf_gpu_decls.h"
 #include "mechfb_loop.h"
 
 #ifdef GALSF_FB_MECHANICAL
@@ -81,6 +82,8 @@ void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
      * cleanup_device_context (single free path). Initial state: null/zero. */
     aux.d_gas_iter             = nullptr;
     aux.n_ghost_alloc          = 0;
+    aux.home_touched           = mechfb_get_persistent_home_touched();
+    aux.ghost_touched          = {nullptr, nullptr, 0};
     aux.total_ghost_packs      = 0;
 }
 
@@ -291,6 +294,8 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
     ctx.n_ghost_alloc        = aux ? aux->n_ghost_alloc        : 0;
     ctx.LocalGasMechFBInfoTemp = aux ? aux->LocalGasMechFBInfoTemp : nullptr;
     ctx.d_gas_iter      = aux ? aux->d_gas_iter : nullptr;  /* Aux owns; ctx mirrors */
+    ctx.home_touched    = aux ? aux->home_touched : MechFBTouchedList{nullptr, nullptr, 0};
+    ctx.ghost_touched   = aux ? aux->ghost_touched : MechFBTouchedList{nullptr, nullptr, 0};
 
     /* SharedSpace per_active_local — sized to num_active. Contents are filled
      * by reset_per_iter_device_context's mechfb_repack_per_active_local call
@@ -343,8 +348,19 @@ void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
         aux->d_gas_iter   = nullptr;
         aux->n_ghost_alloc = 0;
     }
+    if (aux && aux->ghost_touched.indices) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(aux->ghost_touched.indices);
+        aux->ghost_touched.indices = nullptr;
+    }
+    if (aux && aux->ghost_touched.count) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(aux->ghost_touched.count);
+        aux->ghost_touched.count = nullptr;
+    }
+    if (aux) { aux->ghost_touched.cap = 0; }
     ctx.d_gas_iter      = nullptr;
     ctx.n_ghost_alloc   = 0;
+    ctx.home_touched    = {nullptr, nullptr, 0};
+    ctx.ghost_touched   = {nullptr, nullptr, 0};
     ctx.LocalGasMechFBInfoTemp = nullptr;
 }
 
@@ -536,13 +552,15 @@ struct Wire {
 /* Callback context. Mirrored from Aux by MechFBSpec::ghost_writeback_begin
  * once per bundle (per iter). All pointers are non-owning. */
 struct Ctx {
-    struct MechFBGasDelta *d_gas_iter;          /* mirror of aux->d_gas_iter            */
-    struct MechFBGasDelta *home_buf;            /* = aux->LocalGasMechFBInfoTemp        */
-    int                    num_local_gas;       /* = aux->num_local_gas (apply bound)   */
-    int                    num_ghosts;          /* set by snapshot_fn                   */
-    long long             *total_ghost_packs;   /* points into aux->total_ghost_packs   */
+    struct MechFBGasDelta    *d_gas_iter;          /* mirror of aux->d_gas_iter            */
+    struct MechFBGasDelta    *home_buf;            /* = aux->LocalGasMechFBInfoTemp        */
+    struct MechFBTouchedList  home_touched;        /* mirror of aux->home_touched          */
+    struct MechFBTouchedList  ghost_touched;       /* mirror of aux->ghost_touched         */
+    int                       num_local_gas;       /* = aux->num_local_gas (apply bound)   */
+    int                       num_ghosts;          /* set by snapshot_fn                   */
+    long long                *total_ghost_packs;   /* points into aux->total_ghost_packs   */
 };
-static Ctx s_ctx{nullptr, nullptr, 0, 0, nullptr};
+static Ctx s_ctx{nullptr, nullptr, {nullptr, nullptr, 0}, {nullptr, nullptr, 0}, 0, 0, nullptr};
 
 static void snapshot_fn(void * /*vctx — using static s_ctx*/, int num_ghosts, int /*num_local*/) {
     /* Pre-kernel hook. d_gas_iter is zeroed in reset_per_iter_device_context
@@ -581,23 +599,44 @@ static void apply_fn(void * /*vctx*/, const void *in) {
         endrun(91032);
         return; /* soft-stop + return: home_index is OOB, the delta-add below would write out of bounds */
     }
+    const int was_zero = (s_ctx.home_buf[w->home_index].N_injected == 0);
     mechfb_gas_delta_add(&s_ctx.home_buf[w->home_index], &w->delta);
+    if (was_zero && s_ctx.home_buf[w->home_index].N_injected > 0 &&
+        s_ctx.home_touched.indices && s_ctx.home_touched.count) {
+        const int slot = s_ctx.home_touched.count[0]++;
+        if (slot < s_ctx.home_touched.cap) {s_ctx.home_touched.indices[slot] = w->home_index;}
+        else                               {s_ctx.home_touched.count[1] = 1;}
+    }
 }
 
 static void cleanup_fn(void * /*vctx*/) {
-    /* Zero d_gas_iter for the next iter (or next pass — defensive against any
-     * future flow that wraps multiple kernel passes inside one ghost_writeback
-     * pair; today there is exactly one pass per iter). Storage stays
-     * allocated; cleanup_device_context is the sole free path. */
+    /* Zero touched ghost slots for the next iter. When ghost_touched did not
+     * overflow, reset only the slots that received deposits on the host (avoiding
+     * a full-ghost device kernel launch and fence per mode); otherwise fall back
+     * to a full parallel_for zero. */
     if (s_ctx.d_gas_iter && s_ctx.num_ghosts > 0) {
-        MechFBGasDelta *d = s_ctx.d_gas_iter;
-        const int n = s_ctx.num_ghosts;
-        Kokkos::parallel_for("mechfb_d_gas_iter_zero_cleanup", n,
-                              KOKKOS_LAMBDA(int g) {
-            mechfb_gas_delta_zero(&d[g]);
-        });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("mechfb_d_gas_iter_zero_cleanup", n);
+        if (s_ctx.ghost_touched.indices && s_ctx.ghost_touched.count && s_ctx.ghost_touched.count[1] == 0) {
+            int ngt = s_ctx.ghost_touched.count[0];
+            if (ngt > s_ctx.ghost_touched.cap) {ngt = s_ctx.ghost_touched.cap;}
+            for (int k = 0; k < ngt; ++k) {
+                const int g = s_ctx.ghost_touched.indices[k];
+                if (g >= 0 && g < s_ctx.num_ghosts) {mechfb_gas_delta_zero(&s_ctx.d_gas_iter[g]);}
+            }
+            s_ctx.ghost_touched.count[0] = 0;
+        } else {
+            MechFBGasDelta *d = s_ctx.d_gas_iter;
+            const int n = s_ctx.num_ghosts;
+            Kokkos::parallel_for("mechfb_d_gas_iter_zero_cleanup", n,
+                                  KOKKOS_LAMBDA(int g) {
+                mechfb_gas_delta_zero(&d[g]);
+            });
+            Kokkos::fence();
+            gizmo_gpu_check_last_error("mechfb_d_gas_iter_zero_cleanup", n);
+            if (s_ctx.ghost_touched.count) {
+                s_ctx.ghost_touched.count[0] = 0;
+                s_ctx.ghost_touched.count[1] = 0;
+            }
+        }
     }
     s_ctx.num_ghosts = 0;
 }
@@ -627,8 +666,14 @@ static const struct ghost_writeback_bundle bundle = { raw_cbs, 1, nullptr };
 void MechFBSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                                         const NeighborLoopPlan& /*plan*/) {
     auto *aux = static_cast<Aux*>(args.aux);
+    /* Modes -2 and -1 are area-weighting passes only; pair_kernel returns
+     * before writing LocalGasMechFBInfoTemp or d_gas_iter. Collective-safe:
+     * aux->modes[aux->mode_idx] is identical on every rank. */
+    if (aux && aux->num_modes > 0 && aux->modes[aux->mode_idx] < 0) { return; }
     mechfb_writeback_detail::s_ctx.d_gas_iter        = aux ? aux->d_gas_iter            : nullptr;
     mechfb_writeback_detail::s_ctx.home_buf          = aux ? aux->LocalGasMechFBInfoTemp : nullptr;
+    mechfb_writeback_detail::s_ctx.home_touched      = aux ? aux->home_touched          : MechFBTouchedList{nullptr, nullptr, 0};
+    mechfb_writeback_detail::s_ctx.ghost_touched     = aux ? aux->ghost_touched         : MechFBTouchedList{nullptr, nullptr, 0};
     mechfb_writeback_detail::s_ctx.num_local_gas     = aux ? aux->num_local_gas         : 0;
     mechfb_writeback_detail::s_ctx.total_ghost_packs = aux ? &aux->total_ghost_packs    : nullptr;
     /* num_ghosts is set by snapshot_fn inside begin_bundle (it's passed as the
@@ -640,8 +685,10 @@ void MechFBSpec::ghost_writeback_begin(const neighbor_loop_args& args,
  * before the host-side bundle scan (delta_for_ghost_fn / pack_fn read from
  * the host). The runner does NOT unconditionally fence between the kernel
  * launch and dispatch_ghost_writeback_end — this fence is load-bearing. */
-void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
+void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& args,
                                       const NeighborLoopPlan& /*plan*/) {
+    auto *aux = static_cast<Aux*>(args.aux);
+    if (aux && aux->num_modes > 0 && aux->modes[aux->mode_idx] < 0) { return; }
     Kokkos::fence();
     ghost_writeback_end_bundle(&mechfb_writeback_detail::bundle);
 }
@@ -691,6 +738,7 @@ void MechFBSpec::reset_per_iter_device_context(
      *
      * Aux is the sole owner; cleanup_device_context performs the only free. */
     const int num_ghosts_now = ghost_get_num_ghosts();
+    bool grew_ghost_buf = false;
     if (num_ghosts_now > aux->n_ghost_alloc) {
         if (aux->d_gas_iter) {
             Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(aux->d_gas_iter);
@@ -699,12 +747,28 @@ void MechFBSpec::reset_per_iter_device_context(
         aux->d_gas_iter = (MechFBGasDelta *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(
             num_ghosts_now * sizeof(MechFBGasDelta));
         aux->n_ghost_alloc = num_ghosts_now;
+        grew_ghost_buf = true;
+        /* Size bounded ghost_touched list alongside d_gas_iter (capped at 262144 slots = 1 MB). */
+        const int want_cap = (num_ghosts_now < 262144) ? num_ghosts_now : 262144;
+        if (want_cap > aux->ghost_touched.cap) {
+            if (aux->ghost_touched.indices) {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(aux->ghost_touched.indices);
+                aux->ghost_touched.indices = nullptr;
+            }
+            if (!aux->ghost_touched.count) {
+                aux->ghost_touched.count = (int *) gizmo_gpu_alloc_shared(2 * sizeof(int), "mechfb_ghost_touched_hdr");
+            }
+            aux->ghost_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) want_cap * sizeof(int), "mechfb_ghost_touched");
+            aux->ghost_touched.cap = (aux->ghost_touched.indices && aux->ghost_touched.count) ? want_cap : 0;
+        }
+        if (aux->ghost_touched.count) {
+            aux->ghost_touched.count[0] = 0;
+            aux->ghost_touched.count[1] = 0;
+        }
     }
-    if (num_ghosts_now > 0 && aux->d_gas_iter != nullptr) {
-        /* Zero used range (parallel_for + fence; mirrors the SharedSpace
-         * style used elsewhere in this TU rather than std::memset, so the
-         * backend reorders writes correctly relative to the upcoming device
-         * launch that reads/writes via Kokkos::atomic_add). */
+    /* Zero on initial allocation/growth only: cleanup_fn resets every touched slot
+     * at the end of each iter so d_gas_iter enters subsequent iters all-zero. */
+    if (grew_ghost_buf && num_ghosts_now > 0 && aux->d_gas_iter != nullptr) {
         MechFBGasDelta *d = aux->d_gas_iter;
         Kokkos::parallel_for("mechfb_d_gas_iter_zero", num_ghosts_now,
                               KOKKOS_LAMBDA(int g) {
@@ -715,6 +779,7 @@ void MechFBSpec::reset_per_iter_device_context(
     }
     ctx.d_gas_iter    = aux->d_gas_iter;       /* mirror: ctx is non-owning */
     ctx.n_ghost_alloc = aux->n_ghost_alloc;
+    ctx.ghost_touched = aux->ghost_touched;
 
 }
 
@@ -734,6 +799,8 @@ void MechFBSpec::reset_per_iter_device_context(
  * re-zeros every drained (N_injected>0) cell via mechfb_reset_one_gas_delta, and
  * only N_injected>0 cells are ever written (mechfb_gas_delta_nonzero SSOT). Being
  * all-zero between steps makes particle reorder (domain decomposition) harmless. */
+static struct MechFBTouchedList s_mechfb_home_touched{nullptr, nullptr, 0};
+
 struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
     static struct MechFBGasDelta *s_buf = nullptr;
     static int s_cap = 0;
@@ -762,7 +829,34 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
         Kokkos::fence();
         s_cap = n;
     }
+    const int want_tcap = (n < 262144) ? n : 262144;
+    if (want_tcap > s_mechfb_home_touched.cap) {
+        if (s_mechfb_home_touched.indices) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.indices);
+            s_mechfb_home_touched.indices = nullptr;
+        }
+        if (!s_mechfb_home_touched.count) {
+            s_mechfb_home_touched.count = (int *) gizmo_gpu_alloc_shared(2 * sizeof(int), "mechfb_home_touched_hdr");
+        }
+        s_mechfb_home_touched.indices = (int *) gizmo_gpu_alloc_shared((size_t) want_tcap * sizeof(int), "mechfb_home_touched");
+        s_mechfb_home_touched.cap = (s_mechfb_home_touched.indices && s_mechfb_home_touched.count) ? want_tcap : 0;
+    }
+    if (s_mechfb_home_touched.count) {
+        s_mechfb_home_touched.count[0] = 0;
+        s_mechfb_home_touched.count[1] = 0;
+    }
     return s_buf;
+}
+
+struct MechFBTouchedList mechfb_get_persistent_home_touched(void) {
+    return s_mechfb_home_touched;
+}
+
+void mechfb_reset_home_touched(void) {
+    if (s_mechfb_home_touched.count) {
+        s_mechfb_home_touched.count[0] = 0;
+        s_mechfb_home_touched.count[1] = 0;
+    }
 }
 
 /* Host-callable single-cell reset (SSOT mechfb_gas_delta_zero); called on each
