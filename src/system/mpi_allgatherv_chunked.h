@@ -48,6 +48,20 @@ static inline void gizmo_mpi_allgatherv_ensure_elem_type(MPI_Datatype *elem_type
         gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Type_commit failed");
 }
 
+static inline void gizmo_mpi_bcast_bytes(char *buf, uint64_t len, int root, MPI_Comm comm)
+{
+    uint64_t done = 0;
+    int rc = MPI_SUCCESS;
+    while(done < len)
+    {
+        const uint64_t rem = len - done;
+        const int bc = (rem > GIZMO_ALLGATHERV_P2P_CHUNK_BYTES) ? (int) GIZMO_ALLGATHERV_P2P_CHUNK_BYTES : (int) rem;
+        if((rc = MPI_Bcast(buf + (size_t) done, bc, MPI_BYTE, root, comm)) != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Bcast failed");
+        done += (uint64_t) bc;
+    }
+}
+
 static inline void gizmo_mpi_sendrecv_bytes(const char *sbuf,
                                             uint64_t    slen,
                                             int         dst,
@@ -114,6 +128,8 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
     uint64_t total_elems = 0;
     uint64_t max_byte_end = 0;
     int any_zero = 0;
+    int nonzero_ranks = 0;
+    int only_rank = -1;
     for(int r = 0; r < ntask; r++)
     {
         if(recvcounts[r] < 0 || (recvcounts[r] > 0 && recvdispls[r] < 0))
@@ -124,6 +140,8 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
         }
         else
         {
+            nonzero_ranks++;
+            only_rank = r;
             total_elems += (uint64_t) recvcounts[r];
             const uint64_t end_elem = (uint64_t) recvdispls[r] + (uint64_t) recvcounts[r];
             const uint64_t end_byte = (end_elem > UINT64_MAX / elem_u64) ? UINT64_MAX : (end_elem * elem_u64);
@@ -238,12 +256,21 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
         return;
     }
 
-    /* Point-to-point path: seed own slice into recvbuf so both in-place and out-of-place share logic. */
+    /* Point-to-point / broadcast path: seed own slice into recvbuf so in-place and out-of-place share logic. */
     if(!in_place && recvcounts[my_rank] > 0)
     {
         const uint64_t my_bytes = (uint64_t) recvcounts[my_rank] * elem_u64;
         char *my_dst = (char *) recvbuf + (size_t) ((uint64_t) recvdispls[my_rank] * elem_u64);
         memmove(my_dst, sendbuf, (size_t) my_bytes);
+    }
+
+    /* Single-contributor fast path: one byte-chunked MPI_Bcast avoids all ring/doubling hops. */
+    if(nonzero_ranks == 1)
+    {
+        const uint64_t r_bytes = (uint64_t) recvcounts[only_rank] * elem_u64;
+        char *dst = (char *) recvbuf + (size_t) ((uint64_t) recvdispls[only_rank] * elem_u64);
+        gizmo_mpi_bcast_bytes(dst, r_bytes, only_rank, comm);
+        return;
     }
 
     /* Power-of-2 communicators with contiguous prefix-sum layouts run in log2(P) in-place steps. */
@@ -311,6 +338,19 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
             return;
         }
         free(heap_prefix);
+    }
+
+    /* Few-contributor sparse fallback: bounded broadcasts beat P-1 ring hops on large non-pow2 comms. */
+    if(nonzero_ranks <= 4)
+    {
+        for(int r = 0; r < ntask; r++)
+        {
+            if(recvcounts[r] <= 0) {continue;}
+            const uint64_t r_bytes = (uint64_t) recvcounts[r] * elem_u64;
+            char *dst = (char *) recvbuf + (size_t) ((uint64_t) recvdispls[r] * elem_u64);
+            gizmo_mpi_bcast_bytes(dst, r_bytes, r, comm);
+        }
+        return;
     }
 
     /* General zero-scratch ring for arbitrary communicators or non-contiguous receive layouts. */
