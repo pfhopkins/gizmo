@@ -3170,69 +3170,61 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
                                        int recv_hdr_count_total,
                                        const int *foreign_slot_prefix)
 {
-    /* Pass 1: validate sender metadata, plan each sender's stream into blocks in parallel,
-     * and decode directly from per-sender vectors (no duplicate flattened block array). */
+    /* Pass 1: validate sender metadata, build a compact list of nonempty senders, plan each
+     * nonempty sender's stream into blocks in parallel, and decode directly without flattening. */
     {
-        std::vector<const unsigned char *> sender_stream;
-        std::vector<const struct LETSubtreeHeader *> sender_hdrs;
-        std::vector<int> sender_slot_base;
-        std::vector<std::vector<struct let_decode_block>> sender_blocks;
-        std::vector<int> sender_bad;
-        std::vector<long long> sender_block_off;
-        try
-        {
-            sender_stream.assign((size_t) NTask, NULL);
-            sender_hdrs.assign((size_t) NTask, NULL);
-            sender_slot_base.assign((size_t) NTask, 0);
-            sender_blocks.resize((size_t) NTask);
-            sender_bad.assign((size_t) NTask, 0);
-            sender_block_off.assign((size_t) NTask + 1, 0);
-        }
-        catch(const std::bad_alloc &)
-        {
-            printf("LET install: rank %d out of host memory planning decode blocks (%d senders); stopping.\n",
-                   ThisTask, NTask);
-            fflush(stdout);
-            return LET_UNPACK_INTERNAL;
-        }
-
+        struct let_active_sender {
+            int r, rcount, runits, hcount, slot_base, bad;
+            const unsigned char *stream;
+            const struct LETSubtreeHeader *hdrs;
+        };
+        std::vector<struct let_active_sender> active_senders;
         size_t unit_off = 0;  /* running offset into recv_buf, in stream units (per-sender) */
         int hdr_scan = 0;     /* running offset into recv_hdr_buf (per-sender) */
-        int n_active_senders = 0;
-        for(int r = 0; r < NTask; r++)
+        try
         {
-            const int rcount = recv_count_per_rank[r], runits = recv_units_per_rank[r], hcount = recv_hdr_count_per_rank[r];
-            if(hcount < 0 || hcount > recv_hdr_count_total - hdr_scan)
+            for(int r = 0; r < NTask; r++)
             {
-                printf("LET install: rank %d sent %d subtree headers but only %d of the %d received remain, on rank %d; stopping.\n",
-                       r, hcount, recv_hdr_count_total - hdr_scan, recv_hdr_count_total, ThisTask);
-                fflush(stdout);
-                return LET_UNPACK_INTERNAL;
-            }
-            sender_stream[(size_t) r] = recv_buf + unit_off * LET_WIRE_UNIT_BYTES;
-            sender_hdrs[(size_t) r]   = recv_hdr_buf + hdr_scan;
-            unit_off += (size_t) runits;
-            hdr_scan += hcount;
-            if(rcount == 0)
-            {
-                if(runits != 0 || hcount != 0)
+                const int rcount = recv_count_per_rank[r], runits = recv_units_per_rank[r], hcount = recv_hdr_count_per_rank[r];
+                if(hcount < 0 || hcount > recv_hdr_count_total - hdr_scan)
                 {
-                    printf("LET install: rank %d sent no records but %d units and %d headers to rank %d; stopping.\n",
-                           r, runits, hcount, ThisTask);
+                    printf("LET install: rank %d sent %d subtree headers but only %d of the %d received remain, on rank %d; stopping.\n",
+                           r, hcount, recv_hdr_count_total - hdr_scan, recv_hdr_count_total, ThisTask);
                     fflush(stdout);
                     return LET_UNPACK_INTERNAL;
                 }
-                continue;
+                const unsigned char *stream = recv_buf + unit_off * LET_WIRE_UNIT_BYTES;
+                const struct LETSubtreeHeader *hdrs = recv_hdr_buf + hdr_scan;
+                unit_off += (size_t) runits;
+                hdr_scan += hcount;
+                if(rcount == 0)
+                {
+                    if(runits != 0 || hcount != 0)
+                    {
+                        printf("LET install: rank %d sent no records but %d units and %d headers to rank %d; stopping.\n",
+                               r, runits, hcount, ThisTask);
+                        fflush(stdout);
+                        return LET_UNPACK_INTERNAL;
+                    }
+                    continue;
+                }
+                if((long long) foreign_slot_prefix[r] + (long long) rcount > (long long) AllocatedForeignNodes)
+                {
+                    printf("LET install FATAL: sender %d needs foreign slots up to %lld but only %d are allocated (rank %d).\n",
+                           r, (long long) foreign_slot_prefix[r] + (long long) rcount, AllocatedForeignNodes, ThisTask);
+                    fflush(stdout);
+                    return LET_UNPACK_INTERNAL;
+                }
+                active_senders.push_back({r, rcount, runits, hcount,
+                                          All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r],
+                                          0, stream, hdrs});
             }
-            if((long long) foreign_slot_prefix[r] + (long long) rcount > (long long) AllocatedForeignNodes)
-            {
-                printf("LET install FATAL: sender %d needs foreign slots up to %lld but only %d are allocated (rank %d).\n",
-                       r, (long long) foreign_slot_prefix[r] + (long long) rcount, AllocatedForeignNodes, ThisTask);
-                fflush(stdout);
-                return LET_UNPACK_INTERNAL;
-            }
-            sender_slot_base[(size_t) r] = All.TreeNodeIndexBase + MaxNodes + foreign_slot_prefix[r];
-            n_active_senders++;
+        }
+        catch(const std::bad_alloc &)
+        {
+            printf("LET install: rank %d out of host memory listing nonempty senders; stopping.\n", ThisTask);
+            fflush(stdout);
+            return LET_UNPACK_INTERNAL;
         }
         if(hdr_scan != recv_hdr_count_total)
         {
@@ -3242,87 +3234,107 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
             return LET_UNPACK_INTERNAL;
         }
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if(n_active_senders > 1)
-#endif
-        for(int r = 0; r < NTask; r++)
+        const int n_active = (int) active_senders.size();
+        if(n_active > 0)
         {
-            const int rcount = recv_count_per_rank[r];
-            if(rcount == 0) {continue;}
+            std::vector<std::vector<struct let_decode_block>> sender_blocks;
+            std::vector<long long> sender_block_off;
             try
             {
-                if(!let_wire_plan_stream(sender_stream[(size_t) r], rcount, recv_units_per_rank[r],
-                                         sender_slot_base[(size_t) r], r,
-                                         sender_hdrs[(size_t) r], recv_hdr_count_per_rank[r],
-                                         sender_blocks[(size_t) r]))
-                {
-                    sender_bad[(size_t) r] = 1;
-                }
+                sender_blocks.resize((size_t) n_active);
+                sender_block_off.assign((size_t) n_active + 1, 0);
             }
             catch(const std::bad_alloc &)
             {
-                sender_bad[(size_t) r] = 2;
-            }
-        }
-        for(int r = 0; r < NTask; r++)
-        {
-            if(sender_bad[(size_t) r] == 1)
-            {
-                printf("LET install: the stream from rank %d (%d records in %d units, %d subtree headers) is malformed or "
-                       "its headers overlap, on rank %d; stopping.\n", r, recv_count_per_rank[r],
-                       recv_units_per_rank[r], recv_hdr_count_per_rank[r], ThisTask);
+                printf("LET install: rank %d out of host memory planning decode blocks (%d active senders); stopping.\n",
+                       ThisTask, n_active);
                 fflush(stdout);
                 return LET_UNPACK_INTERNAL;
             }
-            if(sender_bad[(size_t) r] == 2)
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(n_active > 1)
+#endif
+            for(int a = 0; a < n_active; a++)
             {
-                printf("LET install: rank %d out of host memory planning decode blocks from sender %d; stopping.\n",
-                       ThisTask, r);
-                fflush(stdout);
-                return LET_UNPACK_INTERNAL;
+                struct let_active_sender &s = active_senders[(size_t) a];
+                try
+                {
+                    if(!let_wire_plan_stream(s.stream, s.rcount, s.runits, s.slot_base, s.r,
+                                             s.hdrs, s.hcount, sender_blocks[(size_t) a]))
+                    {
+                        s.bad = 1;
+                    }
+                }
+                catch(const std::bad_alloc &)
+                {
+                    s.bad = 2;
+                }
             }
-        }
+            for(int a = 0; a < n_active; a++)
+            {
+                const struct let_active_sender &s = active_senders[(size_t) a];
+                if(s.bad == 1)
+                {
+                    printf("LET install: the stream from rank %d (%d records in %d units, %d subtree headers) is malformed or "
+                           "its headers overlap, on rank %d; stopping.\n", s.r, s.rcount,
+                           s.runits, s.hcount, ThisTask);
+                    fflush(stdout);
+                    return LET_UNPACK_INTERNAL;
+                }
+                if(s.bad == 2)
+                {
+                    printf("LET install: rank %d out of host memory planning decode blocks from sender %d; stopping.\n",
+                           ThisTask, s.r);
+                    fflush(stdout);
+                    return LET_UNPACK_INTERNAL;
+                }
+            }
 
-        long long total_blocks = 0;
-        for(int r = 0; r < NTask; r++)
-        {
-            sender_block_off[(size_t) r] = total_blocks;
-            total_blocks += (long long) sender_blocks[(size_t) r].size();
-        }
-        sender_block_off[(size_t) NTask] = total_blocks;
+            long long total_blocks = 0;
+            for(int a = 0; a < n_active; a++)
+            {
+                sender_block_off[(size_t) a] = total_blocks;
+                total_blocks += (long long) sender_blocks[(size_t) a].size();
+            }
+            sender_block_off[(size_t) n_active] = total_blocks;
 
-        /* Every record is mirrored as it is decoded, so the mirror must hold every slot of the import: the build
-         * acquired it and the exchange grew it to the foreign storage, so a shortfall here is internal. */
-        struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
-        if(total_blocks > 0 && (!mirror || !mirror->center || !mirror->foreign_leaf_tag
-                                || (long long) gpu_gravity_tree_capacity() < (long long) MaxNodes + AllocatedForeignNodes
-                                || mirror->foreign_leaf_cap < AllocatedForeignNodes))
-        {
-            printf("LET install: rank %d has no device mirror for its %d foreign slots (mirror %s, %d slots for %d local + foreign, "
-                   "identity mirror %d); stopping.\n", ThisTask, AllocatedForeignNodes, (mirror && mirror->center) ? "present" : "absent",
-                   gpu_gravity_tree_capacity(), MaxNodes + AllocatedForeignNodes, (mirror && mirror->foreign_leaf_tag) ? mirror->foreign_leaf_cap : 0);
-            fflush(stdout);
-            return LET_UNPACK_INTERNAL;
-        }
-        let_install_sink sink = {mirror};
-        const long long bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
-        if(bad >= 0)
-        {
-            auto it = std::upper_bound(sender_block_off.begin(), sender_block_off.end(), bad);
-            const int bad_r = (int)(it - sender_block_off.begin()) - 1;
-            const size_t bad_loc = (size_t)(bad - sender_block_off[(size_t) bad_r]);
-            const struct let_decode_block &b = sender_blocks[(size_t) bad_r][bad_loc];
-            let_discard_sink discard;
-            int j = -1, sib = LET_WIRE_EXIT, next = LET_WIRE_EXIT;
-            let_wire_decode_block(b, discard, &j, &sib, &next);
-            if(sib == LET_WIRE_EXIT && next == LET_WIRE_EXIT)
-                printf("LET install: record %d from rank %d could not be decoded on rank %d; stopping.\n", j, b.sender, ThisTask);
-            else
-                printf("LET install: record %d from rank %d links outside its subtree's records %d..%d of %d (sibling %d, "
-                       "nextnode %d; %d marks an exit) on rank %d; stopping.\n", j, b.sender, b.lo, b.hi - 1, b.rcount, sib, next,
-                       LET_WIRE_EXIT, ThisTask);
-            fflush(stdout);
-            return LET_UNPACK_INTERNAL;
+            if(total_blocks > 0)
+            {
+                /* Every record is mirrored as it is decoded, so the mirror must hold every slot of the import: the build
+                 * acquired it and the exchange grew it to the foreign storage, so a shortfall here is internal. */
+                struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
+                if(!mirror || !mirror->center || !mirror->foreign_leaf_tag
+                   || (long long) gpu_gravity_tree_capacity() < (long long) MaxNodes + AllocatedForeignNodes
+                   || mirror->foreign_leaf_cap < AllocatedForeignNodes)
+                {
+                    printf("LET install: rank %d has no device mirror for its %d foreign slots (mirror %s, %d slots for %d local + foreign, "
+                           "identity mirror %d); stopping.\n", ThisTask, AllocatedForeignNodes, (mirror && mirror->center) ? "present" : "absent",
+                           gpu_gravity_tree_capacity(), MaxNodes + AllocatedForeignNodes, (mirror && mirror->foreign_leaf_tag) ? mirror->foreign_leaf_cap : 0);
+                    fflush(stdout);
+                    return LET_UNPACK_INTERNAL;
+                }
+                let_install_sink sink = {mirror};
+                const long long bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
+                if(bad >= 0)
+                {
+                    auto it = std::upper_bound(sender_block_off.begin(), sender_block_off.end(), bad);
+                    const int bad_a = (int)(it - sender_block_off.begin()) - 1;
+                    const size_t bad_loc = (size_t)(bad - sender_block_off[(size_t) bad_a]);
+                    const struct let_decode_block &b = sender_blocks[(size_t) bad_a][bad_loc];
+                    let_discard_sink discard;
+                    int j = -1, sib = LET_WIRE_EXIT, next = LET_WIRE_EXIT;
+                    let_wire_decode_block(b, discard, &j, &sib, &next);
+                    if(sib == LET_WIRE_EXIT && next == LET_WIRE_EXIT)
+                        printf("LET install: record %d from rank %d could not be decoded on rank %d; stopping.\n", j, b.sender, ThisTask);
+                    else
+                        printf("LET install: record %d from rank %d links outside its subtree's records %d..%d of %d (sibling %d, "
+                               "nextnode %d; %d marks an exit) on rank %d; stopping.\n", j, b.sender, b.lo, b.hi - 1, b.rcount, sib, next,
+                               LET_WIRE_EXIT, ThisTask);
+                    fflush(stdout);
+                    return LET_UNPACK_INTERNAL;
+                }
+            }
         }
     }
 
@@ -3537,14 +3549,17 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * each destination is split into runs of top leaves instead (let_pack_destinations_in_runs).  The
      * per-destination reports are combined after the loop, not from inside it. */
     /* Set up temporary pack-lifetime wait-free caches from the already-mapped Base arena when
-     * NTask > 2 (multi-destination reuse) and the caches fit well within remaining FreeBytes.
+     * at least two remote ranks have active covers (so leaves/buckets can be reused across
+     * destinations) and the caches fit well within remaining FreeBytes.
      * Released in strict LIFO order immediately after the pack loop before let_exchange_nodes(). */
+    int n_cover_dest = 0;
+    for(int r = 0; r < NTask; r++) {if(r != ThisTask && all_payloads[r].has_cover) {n_cover_dest++;}}
     int leaf_cache_alloc = 0;
 #if TREE_LEAF_BUCKET_SIZE > 1
     int bucket_cache_alloc = 0;
 #endif
     const int cache_npart = (NumPart < All.TreeParticleSlots) ? NumPart : All.TreeParticleSlots;
-    if(n_workers > 0 && NTask > 2 && !own_topleaves.empty() && cache_npart > 0)
+    if(n_workers > 0 && n_cover_dest >= 2 && !own_topleaves.empty() && cache_npart > 0)
     {
         const size_t leaf_bytes = gizmo_mymalloc_rounded_size((size_t) cache_npart * sizeof(unsigned char))
                                 + gizmo_mymalloc_rounded_size((size_t) cache_npart * sizeof(struct LETNodeWire));

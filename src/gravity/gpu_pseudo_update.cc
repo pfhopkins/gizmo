@@ -755,43 +755,14 @@ extern "C" int gpu_topnode_moment_resum(void)
 }
 
 /* ===================================================================== */
-/* gpu_mirror_publish_imported_node                                      */
+/* gpu_mirror_publish_imported_batch                                     */
 /*                                                                       */
-/* Mirror one imported node's decoded record into its SoA slot, and its  */
-/* leaf identity into the foreign-indexed identity mirror.  The LET      */
-/* install calls it for each record as it is decoded, so the copy runs   */
-/* inside the install's parallel decode on the host.  The install has    */
-/* checked that the mirror holds every slot of the import.  The          */
-/* record's links are final: rebased, and its exits resolved to the      */
-/* local topleaf.                                                        */
+/* Publish a contiguous L1-resident batch of `n` decoded imported        */
+/* records starting at absolute node index `no_first`, streaming one SoA */
+/* array at a time so host->HBM writes coalesce into full cache-line     */
+/* write-combining bursts instead of interleaving 20+ disjoint streams   */
+/* per node.                                                             */
 /* ===================================================================== */
-extern "C" void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, const struct LETNodeWire *rec)
-{
-    const long k = no - All.TreeNodeIndexBase;   /* SoA index = MaxNodes + foreign slot */
-    const struct NODE    &n = rec->node;
-    const struct extNODE &e = rec->extnode;
-    m->center[k] = n.center;
-    m->len[k]    = n.len;
-    tree_mirror_put_moments(m, k, n, e);
-    if(m->node_ti) {m->node_ti[k] = n.Ti_current;}
-    m->bitflags[k] = n.u.d.bitflags;
-    m->sibling[k]  = n.u.d.sibling;
-    m->nextnode[k] = n.u.d.nextnode;
-    m->father[k]   = n.u.d.father;
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    for(int t = 0; t < 6; t++) {m->tidal_tensorps[k * 6 + t] = (MyGravFloat) n.tidal_tensorps_prevstep.data[t];}
-#endif
-    /* the identity mirror is indexed by the foreign slot, not by the SoA index */
-    const int foreign_slot = no - (All.TreeNodeIndexBase + MaxNodes);
-    m->foreign_leaf_tag[foreign_slot]  = rec->leaf_tag;
-    m->foreign_leaf_type[foreign_slot] = rec->leaf_type;
-    m->foreign_leaf_zeta[foreign_slot] = rec->leaf_ags_zeta;
-    m->foreign_leaf_soft[foreign_slot] = rec->leaf_force_softening;
-}
-
-/* Publish a contiguous L1-resident batch of `n` decoded imported records starting at absolute
- * node index `no_first`, streaming one SoA array at a time so host->HBM writes coalesce into
- * full cache-line write-combining bursts instead of interleaving 20+ disjoint streams per node. */
 extern "C" void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t *m, int no_first,
                                                   const struct LETNodeWire *recs, int n)
 {

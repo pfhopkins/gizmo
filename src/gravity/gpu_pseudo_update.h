@@ -40,12 +40,10 @@ int gpu_force_flag_localnodes(void);
  * CPU loop.  Returns 0 on success. */
 int gpu_scatter_pseudo_to_soa(void);
 
-/* Mirror one imported node's decoded record `rec` (absolute index `no`) into the SoA `m`, so the GPU walk
- * can read it.  Called by the LET install for each record it decodes, after checking that `m` holds every
- * slot of the import. */
+/* Mirror a contiguous batch of `n` imported decoded records starting at absolute node index
+ * `no_first` into the SoA `m`, streaming one field array at a time. */
 struct gpu_gravity_tree_soa_t;
 struct LETNodeWire;
-void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, const struct LETNodeWire *rec);
 void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t *m, int no_first,
                                        const struct LETNodeWire *recs, int n);
 
