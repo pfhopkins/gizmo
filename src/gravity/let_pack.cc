@@ -3617,7 +3617,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     if(NTask <= 1) {return 0;}
 
     struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
-    int local_ok = (MaxForeignNodes > 0 && ForeignLeafTag && mirror && mirror->center && mirror->foreign_leaf_tag) ? 1 : 0;
+    int local_ok = (MaxForeignNodes > 0 && mirror && mirror->center) ? 1 : 0;
 
     int local_nodes[512];
     int overflow = 0;
@@ -3641,7 +3641,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                 if(no >= All.TreeNodeIndexBase + MaxNodes && no < All.TreeNodeIndexBase + MaxNodes + Numforeignnodes)
                 {
                     const int foff = no - (All.TreeNodeIndexBase + MaxNodes);
-                    if(ForeignLeafTag[foff] != LET_LEAF_TAG_TRUNCATED_AGGREGATE) {local_ok = 0; break;}
+                    if(!ForeignLeafTag || ForeignLeafTag[foff] != LET_LEAF_TAG_TRUNCATED_AGGREGATE) {local_ok = 0; break;}
                     const int sender = let_foreign_sender_rank(no);
                     const int rid = (foff < (int) g_foreign_remote_id.size()) ? g_foreign_remote_id[(size_t) foff] : INT_MIN;
                     if(sender < 0 || sender >= NTask || sender == ThisTask || rid == INT_MIN) {local_ok = 0; break;}
@@ -3857,12 +3857,17 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
         if(w_rcnt[(size_t) r] > 0 && h_rcnt[(size_t) r] > 0) {recv_nonempty_senders++;}
     }
 
-    int room_ok = ((long long) Numforeignnodes + (long long) w_rtot <= (long long) AllocatedForeignNodes
+    int room_ok = 1;
+    if(w_rtot > 0)
+    {
+        room_ok = (ForeignLeafTag && mirror->foreign_leaf_tag
+                   && (long long) Numforeignnodes + (long long) w_rtot <= (long long) AllocatedForeignNodes
                    && (long long) MaxNodes + (long long) Numforeignnodes + (long long) w_rtot <= (long long) gpu_gravity_tree_capacity()
                    && (long long) Numforeignnodes + (long long) w_rtot <= (long long) mirror->foreign_leaf_cap) ? 1 : 0;
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
-    if(Numforeignnodes + w_rtot > ForeignLeafIDCap) {room_ok = 0;}
+        if(Numforeignnodes + w_rtot > ForeignLeafIDCap) {room_ok = 0;}
 #endif
+    }
     std::vector<struct LETNodeWire> w_sbuf, w_rbuf;
     std::vector<struct LETPatchHeader> h_sbuf, h_rbuf;
     if(room_ok)

@@ -368,14 +368,6 @@ static hipError_t shared_prefetch(void *ptr, size_t bytes, int destination)
 }
 #endif
 
-/*! Record how long a shared-space block is, so that releasing it can migrate exactly
- *  that block and no more.  The tree allocators below do this for themselves; the
- *  gravity-tree mirror keeps its own allocator and calls this directly. */
-extern "C" void gizmo_gpu_shared_track(void *ptr, size_t bytes)
-{
-    shared_tracked_record(ptr, bytes);
-}
-
 /*! Put a shared-space block into the state its release is cheapest from.  Call
  *  immediately before releasing it; safe on any pointer, and does nothing for a block
  *  whose length was never recorded.  Whether there is anything to do is a property of
