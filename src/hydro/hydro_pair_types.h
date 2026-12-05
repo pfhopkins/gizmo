@@ -16,6 +16,15 @@
 #ifndef HYDRO_PAIR_TYPES_H
 #define HYDRO_PAIR_TYPES_H
 
+#include <type_traits>
+
+/* Canonical default for RT_ENHANCED_NUMERICAL_DIFFUSION (previously defaulted
+ * in rt_diffusion_explicit_functions.h) so transport sub-step predicates
+ * cannot disagree across translation units. */
+#ifndef RT_ENHANCED_NUMERICAL_DIFFUSION
+#define RT_ENHANCED_NUMERICAL_DIFFUSION
+#endif
+
 /* What one call of the hydro pair function (hydro_accumulate_neighbor) computes:
    the full hydro pass, or the first / a later transport sub-step (TRANSPORT_SUBCYCLE). */
 #define HYDRO_PAIR_HYDRO_PASS     0
@@ -30,6 +39,19 @@
 #if defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(GENERAL_RELATIVITY) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
 #define HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
 #endif
+
+/* Per-active row invariants precomputed once per active particle rather than
+ * recomputed for every neighbor j in hydro_accumulate_neighbor. */
+struct hydro_row_precomp {
+    double V_i;
+    double Particle_Size_i;
+    double hinv_i;
+    double hinv3_i;
+    double hinv4_i;
+#if defined(RT_SOLVER_EXPLICIT) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_EVOLVE_INTENSITIES) || !defined(RT_ENHANCED_NUMERICAL_DIFFUSION))
+    double tau_c_i[N_RT_FREQ_BINS];
+#endif
+};
 
 /* With per-cell transport sub-step levels the rows of the sub-steps' shared list are sorted by how often each cell
    updates: the rows from row_end[c-1] (0 for c = 0) up to row_end[c] update once every 2^c sub-steps, each update
