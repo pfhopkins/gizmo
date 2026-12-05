@@ -2560,7 +2560,6 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
     std::vector<int> bounds;
     std::vector<struct LETPackRun> runs;
     std::vector<int> dest_slot;
-    std::vector<int> prev_worker_oom;
     try
     {
         weight_prefix.assign((size_t) n_own + 1, 0);
@@ -2584,11 +2583,6 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
                 {if(bounds[(size_t) c + 1] > bounds[(size_t) c]) {struct LETPackRun x = {}; x.r = dests_in[d]; x.k0 = bounds[(size_t) c]; x.k1 = bounds[(size_t) c + 1]; runs.push_back(x);}}
         dest_slot.assign((size_t) NTask, -1);
         for(int d = 0; d < n_dest_in; d++) {dest_slot[(size_t) dests_in[d]] = d;}
-        if(optional_split)
-        {
-            prev_worker_oom.resize((size_t) g_pack_ctx_n);
-            for(int t = 0; t < g_pack_ctx_n; t++) {prev_worker_oom[(size_t) t] = g_pack_ctx[t].pack_oom;}
-        }
     }
     catch(const std::bad_alloc &)
     {
@@ -2715,7 +2709,6 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
                 let_wire_note_delta(pk, -((long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)));
                 free(pk->scratch); pk->scratch = NULL; pk->scratch_cap = 0;
             }
-            pk->pack_oom = prev_worker_oom[(size_t) t];
         }
         for(int d = 0; d < g_pack_dest_n; d++)
         {
