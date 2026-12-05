@@ -586,6 +586,7 @@ struct LETPackContext {
     struct LETCoverNode *cover;          /* AABB-tree nodes, root at index 0 */
     int                  cover_cap;
     int                  cover_n;        /* nodes used by the current build */
+    int                  last_open_leaf; /* hint: most recent cover leaf that opened a node (-1 if none) */
     struct LETCoverLeaf *cover_leaves;   /* this destination's cover leaves (clusters + orphans),
                                           * each an arbitrary AABB plus its opening scalars by value;
                                           * partitioned in place by cover_build */
@@ -608,8 +609,9 @@ struct LETPackContext {
     /* Reusable per-worker sender->wire map for let_relabel_subtree; grown on demand and released after packs. */
     struct let_kw      *relabel_map;
     int                 relabel_map_cap;
-    /* the kind byte of each record of the destination being encoded */
+    /* the kind byte and encoded payload stream of the destination being encoded */
     unsigned char *wire_kinds;   size_t wire_kinds_cap;
+    unsigned char *wire_payload; size_t wire_payload_cap;
     /* storage this pack released when it finished (reported to the memory ledger after its growth) */
     long long wire_released_bytes;
     /* single-particle leaves this pack sent compact, and in full because a left-out field did not hold
@@ -661,6 +663,7 @@ static int let_pack_contexts_prepare(int want)
     for(int t = 0; t < g_pack_ctx_n; t++)
     {
         g_pack_ctx[t].cover_n = 0;
+        g_pack_ctx[t].last_open_leaf = -1;
         g_pack_ctx[t].malformed_singleton = 0; g_pack_ctx[t].malformed_singleton_first = -1;
         g_pack_ctx[t].realloc_fail_msgs = 0;   g_pack_ctx[t].pack_oom = 0;
         g_pack_ctx[t].wire_grow_bytes = 0;     g_pack_ctx[t].wire_failed_bytes = 0;
@@ -737,6 +740,7 @@ static int cover_build(struct LETPackContext *pk, int lo, int hi)
 static void let_build_cover_tree(struct LETPackContext *pk, int R)
 {
     pk->cover_n = 0;
+    pk->last_open_leaf = -1;
     /* Cover leaves = R's rule-1 clusters (bbox + scalars, straight from the exchange) + R's drift-orphan
      * records (extra leaves at foreign-topleaf boxes). An empty owned topleaf produced no clusters, so it
      * contributes nothing -- the old populated=0 exclusion is now structural. */
@@ -798,6 +802,17 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
                            double rcut, double rcut2, int is_first_step)
 {
     if(pk->cover_n <= 0) return 0;
+    /* Spatial locality hint: consecutive children/siblings in pack_recurse are frequently opened
+     * by the same cover leaf as their parent.  Checking that leaf first can only short-circuit
+     * to 1 when a real cover leaf opens (exact same boolean result as walking from the root). */
+    const int hint = pk->last_open_leaf;
+    if(hint >= 0 && hint < pk->cover_n && pk->cover[hint].c0 < 0) {
+        const struct LETCoverNode *cn = &pk->cover[hint];
+        if(gravtree_open_decision_cell(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
+            node_nsink, cn->bmin, cn->bmax,
+            cn->max_soft, cn->min_soft, cn->aold_min, cn->has_sink, rcut, rcut2, is_first_step) == GRAV_OPEN_NODE)
+            return 1;
+    }
     int stack[64]; int sp = 0; stack[sp++] = 0;   /* root */
     while(sp > 0) {
         int ci = stack[--sp];
@@ -808,7 +823,7 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
             node_nsink, cn->bmin, cn->bmax,
             cn->max_soft, cn->min_soft, cn->aold_min, cn->has_sink, rcut, rcut2, is_first_step);
         if(d != GRAV_OPEN_NODE) continue;         /* aggregate doesn't open -> prune this subtree */
-        if(cn->c0 < 0) return 1;                  /* a real topleaf opens -> essential */
+        if(cn->c0 < 0) { pk->last_open_leaf = ci; return 1; } /* a real topleaf opens -> essential */
         if(sp + 2 <= 64) { stack[sp++] = cn->c0; stack[sp++] = cn->c1; }
         else return 1;                            /* depth guard (unreachable for balanced tree): conservative */
     }
@@ -2181,6 +2196,115 @@ static long long let_wire_encode_destination(struct LETPackContext *pk, const st
     return (long long) units;
 }
 
+/* Streaming per-topleaf wire encoder: encodes each relabeled topleaf subtree immediately while its
+ * full records are hot in L2/L3 cache into per-worker kind and payload buffers, keeping pk->scratch
+ * sized to a single topleaf instead of an entire destination.  Produces the exact same wire format
+ * as let_wire_encode_destination(). */
+struct let_stream_encoder {
+    int    total_records;
+    size_t payload_bytes;
+    size_t full_bytes;
+    size_t leaf_bytes;
+};
+
+static int let_stream_encode_subtree(struct LETPackContext *pk, struct let_stream_encoder *enc,
+                                     struct LETNodeWire *sub, int sub_n)
+{
+    if(sub_n <= 0) {return 0;}
+    if((long long) enc->total_records + (long long) sub_n > (long long) INT_MAX)
+    {
+        pk->pack_oom = 1;
+        return -1;
+    }
+    const int base = enc->total_records;
+    const size_t need_kinds = (size_t) base + (size_t) sub_n;
+    if(pk->wire_kinds_cap < need_kinds)
+    {
+        size_t new_cap = pk->wire_kinds_cap ? pk->wire_kinds_cap : 4096;
+        while(new_cap < need_kinds) {new_cap = (new_cap <= SIZE_MAX / 2) ? (new_cap * 2) : need_kinds;}
+        unsigned char *nk = (unsigned char *) realloc(pk->wire_kinds, new_cap);
+        if(!nk)
+        {
+            if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire kind buffer realloc failed (%zu records)\n", need_kinds);}
+            pk->wire_failed_bytes += (long long)(new_cap - pk->wire_kinds_cap);
+            pk->pack_oom = 1;
+            return -1;
+        }
+        pk->wire_grow_bytes += (long long)(new_cap - pk->wire_kinds_cap);
+        pk->wire_kinds = nk; pk->wire_kinds_cap = new_cap;
+    }
+    const size_t max_add = (size_t) sub_n * enc->full_bytes;
+    if(enc->payload_bytes > SIZE_MAX - max_add) {pk->pack_oom = 1; return -1;}
+    const size_t need_pay = enc->payload_bytes + max_add;
+    if(pk->wire_payload_cap < need_pay)
+    {
+        size_t new_cap = pk->wire_payload_cap ? pk->wire_payload_cap : 262144;
+        while(new_cap < need_pay) {new_cap = (new_cap <= SIZE_MAX / 2) ? (new_cap * 2) : need_pay;}
+        unsigned char *np = (unsigned char *) realloc(pk->wire_payload, new_cap);
+        if(!np)
+        {
+            if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire payload buffer realloc failed (%g MB)\n", (double) new_cap / (1024.0 * 1024.0));}
+            pk->wire_failed_bytes += (long long)(new_cap - pk->wire_payload_cap);
+            pk->pack_oom = 1;
+            return -1;
+        }
+        pk->wire_grow_bytes += (long long)(new_cap - pk->wire_payload_cap);
+        pk->wire_payload = np; pk->wire_payload_cap = new_cap;
+    }
+    let_wire_writer wr = {pk->wire_payload + enc->payload_bytes};
+    for(int j = 0; j < sub_n; j++)
+    {
+        struct LETNodeWire *w = &sub[j];
+        if(w->node.u.d.sibling  >= 0) {w->node.u.d.sibling  += base;}
+        if(w->node.u.d.nextnode >= 0) {w->node.u.d.nextnode += base;}
+        if(w->node.u.d.bitflags & (1u << BITFLAG_NODEHASBEENKICKED))
+        {
+            pk->kicked_records++;
+            if(pk->kicked_records_first < 0 || w->remote_id < pk->kicked_records_first) {pk->kicked_records_first = w->remote_id;}
+        }
+        const int leaf = let_wire_leaf_eligible(w);
+        if(w->leaf_tag == LET_LEAF_TAG_REAL_LEAF) {if(leaf) {pk->leaves_compact++;} else {pk->leaves_full++;}}
+        const int kind = leaf ? LET_WIRE_KIND_LEAF : LET_WIRE_KIND_FULL;
+        pk->wire_kinds[(size_t) base + (size_t) j] = (unsigned char) kind;
+        let_wire_fields(wr, *w, kind);
+    }
+    enc->total_records = base + sub_n;
+    enc->payload_bytes = (size_t)(wr.p - pk->wire_payload);
+    return 0;
+}
+
+static long long let_stream_encoder_finish(struct LETPackContext *pk, const struct let_stream_encoder *enc,
+                                           unsigned char **out)
+{
+    *out = NULL;
+    if(enc->total_records <= 0) {return 0;}
+    const size_t n = (size_t) enc->total_records;
+    if(n > SIZE_MAX - enc->payload_bytes) {pk->pack_oom = 1; return -1;}
+    const size_t bytes = n + enc->payload_bytes;
+    const size_t units = (bytes + LET_WIRE_UNIT_BYTES - 1) / LET_WIRE_UNIT_BYTES;
+    if(units > (size_t) INT_MAX)
+    {
+        printf("LET pack: rank %d's import for one destination encodes to %g GB, beyond what one exchange can carry.\n",
+               ThisTask, (double) bytes / 1e9);
+        pk->pack_oom = 1;
+        return -1;
+    }
+    unsigned char *buf = (unsigned char *) malloc(units * LET_WIRE_UNIT_BYTES);
+    if(!buf)
+    {
+        if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream malloc failed (%g MB)\n", (double)(units * LET_WIRE_UNIT_BYTES) / (1024.0 * 1024.0));}
+        pk->wire_failed_bytes += (long long)(units * LET_WIRE_UNIT_BYTES);
+        pk->pack_oom = 1;
+        return -1;
+    }
+    memcpy(buf, pk->wire_kinds, n);
+    memcpy(buf + n, pk->wire_payload, enc->payload_bytes);
+    memset(buf + bytes, 0, units * LET_WIRE_UNIT_BYTES - bytes);
+    pk->wire_grow_bytes += (long long)(units * LET_WIRE_UNIT_BYTES);
+    *out = buf;
+    return (long long) units;
+}
+
 #ifndef SUBFIND   /* see the top-leaf branch in let_pack_topleaves */
 /* The essentiality pack_recurse decides for a node, decided for a top leaf before any of it ships. */
 static int let_topleaf_essential(struct LETPackContext *pk, int no)
@@ -2203,7 +2327,8 @@ static int let_topleaf_essential(struct LETPackContext *pk, int no)
  * tree is malformed (pk->pack_oom is raised either way). */
 static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleaves, int k0, int k1,
                               struct LETNodeWire **out_buf, int *out_capacity,
-                              struct LETSubtreeHeader **out_hdr_buf, int *out_hdr_capacity, int *out_hdr_count)
+                              struct LETSubtreeHeader **out_hdr_buf, int *out_hdr_capacity, int *out_hdr_count,
+                              struct let_stream_encoder *enc = NULL)
 {
     int count = 0;
     int hdr_count = 0;
@@ -2214,6 +2339,7 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
      * Nodes[topleaf_in_R].u.d.nextnode = subtree_root. */
     for(int k = k0; k < k1; k++)
     {
+        if(enc) {count = 0;}   /* streaming mode reuses out_buf[0..) per topleaf while L2/L3 hot */
         const int i = own_topleaves[k];
         int topleaf_no = DomainNodeIndex[i];
         int subtree_root = Nodes[topleaf_no].u.d.nextnode;
@@ -2321,17 +2447,24 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
              * (only allocated/sorted when encoded edges are present). */
             if(let_relabel_subtree(pk, *out_buf, wire_offset_before, count, sib_term) != 0) {goto pack_oom_bail;}
 
+            int header_wire_offset = wire_offset_before;
+            if(enc)
+            {
+                header_wire_offset = enc->total_records;
+                if(let_stream_encode_subtree(pk, enc, *out_buf, subtree_count) != 0) {goto pack_oom_bail;}
+            }
+
             grow_hdr_buf(pk, out_hdr_buf, hdr_count + 1, out_hdr_capacity);
             if(pk->pack_oom) goto pack_oom_bail;   /* realloc failed: ship nothing for R */
             (*out_hdr_buf)[hdr_count].topleaf_idx = i;
-            (*out_hdr_buf)[hdr_count].wire_offset = wire_offset_before;
+            (*out_hdr_buf)[hdr_count].wire_offset = header_wire_offset;
             (*out_hdr_buf)[hdr_count].count       = subtree_count;
             (*out_hdr_buf)[hdr_count]._pad0       = 0;
             hdr_count++;
         }
     }
     *out_hdr_count = hdr_count;
-    return count;
+    return enc ? enc->total_records : count;
 
 pack_oom_bail:
     /* realloc failed mid-pack: ship a zero payload for this rank (not a partial
@@ -2418,12 +2551,15 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
         /* the worker reads the destination's cover for this run; its own cover buffers are put back afterwards */
         struct LETCoverNode *own_cover = pk->cover; struct LETCoverLeaf *own_leaves = pk->cover_leaves;
         const int own_cover_n = pk->cover_n, own_cover_cap = pk->cover_cap, own_leaf_cap = pk->cover_leaf_cap;
+        const int own_hint = pk->last_open_leaf;
         pk->cover = dc->cover; pk->cover_n = dc->cover_n; pk->cover_leaves = dc->cover_leaves;
         pk->cover_cap = dc->cover_cap; pk->cover_leaf_cap = dc->cover_leaf_cap;
+        pk->last_open_leaf = -1;
         x.n = let_pack_topleaves(pk, own_topleaves, x.k0, x.k1, &x.buf, &x.cap, &x.hdr, &x.hcap, &x.hcnt);
         x.failed = pk->pack_oom ? 1 : 0;
         pk->cover = own_cover; pk->cover_n = own_cover_n; pk->cover_leaves = own_leaves;
         pk->cover_cap = own_cover_cap; pk->cover_leaf_cap = own_leaf_cap;
+        pk->last_open_leaf = own_hint;
     }
 
     /* join each destination's runs in top-leaf order (runs are listed destination by destination, in order), then encode */
@@ -3676,11 +3812,19 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #else
         struct LETPackContext *pk = &g_pack_ctx[0];
 #endif
-        n = let_pack_for_rank(pk, r, all_payloads, own_topleaves.data(), (int) own_topleaves.size(),
-                              &pk->scratch, &pk->scratch_cap,
-                              &send_hdr_per_rank[r], &hcap, &hcnt);
-        /* Encode this destination's records; on any failure it ships nothing, like a failed pack. */
-        const long long units = pk->pack_oom ? -1 : let_wire_encode_destination(pk, pk->scratch, n, &send_per_rank[r]);
+        if(!all_payloads[r].has_cover)
+        {
+            send_count[r] = 0; send_units[r] = 0; send_hdr_count[r] = 0;
+            continue;
+        }
+        let_build_cover_tree(pk, r);
+        struct let_stream_encoder enc = {0, 0, let_wire_record_bytes(LET_WIRE_KIND_FULL),
+                                               let_wire_record_bytes(LET_WIRE_KIND_LEAF)};
+        n = let_pack_topleaves(pk, own_topleaves.data(), 0, (int) own_topleaves.size(),
+                               &pk->scratch, &pk->scratch_cap,
+                               &send_hdr_per_rank[r], &hcap, &hcnt, &enc);
+        /* Finalize this destination's encoded stream; on any failure it ships nothing, like a failed pack. */
+        const long long units = pk->pack_oom ? -1 : let_stream_encoder_finish(pk, &enc, &send_per_rank[r]);
         if(units < 0)
         {
             if(send_per_rank[r]) {free(send_per_rank[r]); send_per_rank[r] = NULL;}
@@ -3722,10 +3866,12 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         struct LETPackContext *pk = &g_pack_ctx[t];
         pk->wire_released_bytes += (long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)
                                  + (long long) pk->relabel_map_cap * (long long) sizeof(struct let_kw)
-                                 + (long long) pk->wire_kinds_cap;
+                                 + (long long) pk->wire_kinds_cap
+                                 + (long long) pk->wire_payload_cap;
         free(pk->scratch);      pk->scratch = NULL;      pk->scratch_cap = 0;
         free(pk->relabel_map);  pk->relabel_map = NULL;  pk->relabel_map_cap = 0;
         free(pk->wire_kinds);   pk->wire_kinds = NULL;   pk->wire_kinds_cap = 0;
+        free(pk->wire_payload); pk->wire_payload = NULL; pk->wire_payload_cap = 0;
     }
 
     /* Combine what the packs reported.  The count is a total; the reported malformed node is the

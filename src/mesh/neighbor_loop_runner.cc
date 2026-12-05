@@ -1389,29 +1389,33 @@ static void mode_b_remote_evaluate_into_buffer(
         }
     }
 
-    /* Self drift (split from the former self+peer union drift; peer candidates
-     * drift per-round below). drift_particle is idempotent to All.Ti_Current
-     * (constant across the helper), so a j that is both a self- and peer-
-     * candidate drifts once — identical to the old combined union drift. */
-    {
-        /* The same query the walk above used: the frozen actives[] on the multi-rank fused walk, the
-         * particle and its radius on the single-rank walk. */
-        if (N > 0) drift_and_filter_candidates<Spec>(cand_self_tree, neighbor_type_mask, [&](int aa, double *pos, double &h_q) {
-            if(nt > 1) {
-                pos[0] = (double)actives[aa].pos[0]; pos[1] = (double)actives[aa].pos[1]; pos[2] = (double)actives[aa].pos[2];
-                h_q = (double)actives[aa].h_search;
-            } else {
-                const int i = args.active_list[aa];
-                pos[0] = (double)args.P[i].Pos[0]; pos[1] = (double)args.P[i].Pos[1]; pos[2] = (double)args.P[i].Pos[2];
-                h_q = radii[aa];
-            }
-        });
-    }
+    /* Self drift + Stage 8 self pair evaluation.
+     * For BitwiseReadonly specs on multi-rank runs, self eval does not mutate P/CellP and
+     * reads only the already-frozen actives[] and cand_self_tree[]; launching round 0's
+     * non-blocking query exchange (xch.begin) BEFORE self drift + self eval overlaps query
+     * network transit and idle-peer evaluation with this rank's self work while keeping
+     * reply merge order bit-for-bit identical. */
+    auto run_self_drift_and_eval = [&]() {
+        if (N > 0) {
+            drift_and_filter_candidates<Spec>(cand_self_tree, neighbor_type_mask, [&](int aa, double *pos, double &h_q) {
+                if(nt > 1) {
+                    pos[0] = (double)actives[aa].pos[0]; pos[1] = (double)actives[aa].pos[1]; pos[2] = (double)actives[aa].pos[2];
+                    h_q = (double)actives[aa].h_search;
+                } else {
+                    const int i = args.active_list[aa];
+                    pos[0] = (double)args.P[i].Pos[0]; pos[1] = (double)args.P[i].Pos[1]; pos[2] = (double)args.P[i].Pos[2];
+                    h_q = radii[aa];
+                }
+            });
+            evaluate_pairs_post_drift<Spec>(ctx, actives, N,
+                                              cand_self_tree, accums_out, cs, EvalOMPPolicy::AllowProduction);
+        }
+    };
 
-    /* Stage 8: answer THIS rank's own queries -> accums_out, from the list collected above. */
-    if(N > 0) {
-        evaluate_pairs_post_drift<Spec>(ctx, actives, N,
-                                          cand_self_tree, accums_out, cs, EvalOMPPolicy::AllowProduction);
+    const bool overlap_self_with_round0 =
+        (nt > 1) && (nlr_spec_modeb_eval_omp<Spec>() == ModeBEvalOMP::BitwiseReadonly);
+    if(!overlap_self_with_round0) {
+        run_self_drift_and_eval();
     }
 
     /* ---- PEER round loop (streaming). Build a CommChunkSize-bounded batch of
@@ -1442,6 +1446,7 @@ static void mode_b_remote_evaluate_into_buffer(
     long long diag_export_qr = 0, diag_node_appends = 0;   /* scalar export volume (NLR diag) */
     int cursor = 0;
     int ndone  = 0;
+    bool self_eval_pending = overlap_self_with_round0;
 
     do {
         long long round_env_count = 0;
@@ -1526,6 +1531,10 @@ static void mode_b_remote_evaluate_into_buffer(
         ModeBBoundedExchange<Envelope, XReply> xch;
         {
             xch.begin(queries_per_peer);
+        }
+        if(self_eval_pending) {
+            self_eval_pending = false;
+            run_self_drift_and_eval();
         }
         const size_t group_budget_bytes = comm_chunk_bytes();
 
