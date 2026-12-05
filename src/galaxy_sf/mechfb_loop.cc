@@ -61,14 +61,12 @@ int mechfb_compute_num_modes(void) {
  * Called from mechanical_fb_calc_toplevel before run_neighbor_loop_iterative.
  * ========================================================================== */
 void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
-                                 int num_active,
                                  struct MechFBGasDelta *LocalGasMechFBInfoTemp,
                                  int num_local_gas) {
     aux.num_modes = mechfb_compute_num_modes();
     const int modes_canonical[6] = {-2, -1, 0, 1, 2, 3};
     for (int k = 0; k < 6; ++k) aux.modes[k] = modes_canonical[k];
     aux.mode_idx = 0;
-    aux.host_locals_scratch.clear();
     aux.LocalGasMechFBInfoTemp = LocalGasMechFBInfoTemp;
     aux.num_local_gas          = num_local_gas;
     /* num_local_particles = NumPart on this rank (pre-import). Queried at
@@ -170,28 +168,6 @@ void mech_fb_apply_source_mass_out(struct particle_data *P_arr,
 }
 
 /* ============================================================================
- * mechfb_repack_per_active_local — host-side per-mode repack of MechFBLocalIn
- * into the SharedSpace per_active_local buffer. Called from
- * reset_per_iter_device_context at the start of every iter.
- *
- * Mirrors the per-mode `for(aa) mech_fb_local_fill` inside the retired legacy
- * evaluator's mode loop. Reads HOST P[i] — which carries any
- * Area_weighted_sum / Mass updates the previous mode's after_iter_global
- * applied.
- * ========================================================================== */
-void mechfb_repack_per_active_local(const neighbor_loop_args& args,
-                                    MechFBSpec::Aux& aux,
-                                    int loop_iteration) {
-    const int N = args.num_active;
-    if (N <= 0 || args.active_list == nullptr) return;
-    if ((int)aux.host_locals_scratch.size() < N) aux.host_locals_scratch.resize(N);
-    for (int k = 0; k < N; ++k) {
-        const int i = args.active_list[k];
-        mech_fb_local_fill(i, loop_iteration, &aux.host_locals_scratch[k]);
-    }
-}
-
-/* ============================================================================
  * Spec method bodies
  * ========================================================================== */
 
@@ -281,8 +257,11 @@ MechFBSpec::CallScalars MechFBSpec::populate_call_scalars(
  * mechfb_loop.h). Initial loop_iteration/mode_idx values are set here AND
  * overwritten by reset_per_iter_device_context BEFORE iter 0 — the
  * duplication is intentional belt-and-suspenders. */
-/* Persistent grow-only per-active staging buffer: avoids per-step hipMallocManaged/hipFree
- * churn on tiny-N feedback steps. Released before Kokkos::finalize() via mechfb_release_touched_tracker(). */
+/* Persistent grow-only per-active staging buffer up to an explicit retention cap (4 MiB):
+ * avoids per-step hipMallocManaged/hipFree churn on tiny/medium feedback steps without
+ * parking a peak large-step allocation permanently. Calls above the cap use per-call
+ * alloc/free. Released before Kokkos::finalize() via mechfb_release_touched_tracker(). */
+static const size_t          MECHFB_LOCAL_RETAIN_MAX_BYTES = 4ULL * 1024ULL * 1024ULL;
 static struct MechFBLocalIn *s_mechfb_local_in = nullptr;
 static int                   s_mechfb_local_in_cap = 0;
 
@@ -300,48 +279,59 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
     ctx.d_gas_iter      = aux ? aux->d_gas_iter : nullptr;  /* Aux owns; ctx mirrors */
     mechfb_bind_touched_tracker(&ctx.d_touched_local_gas, &ctx.d_n_touched_local_gas, &ctx.touched_local_gas_cap);
 
-    /* SharedSpace per_active_local — persistent grow-only buffer sized to >= num_active.
-     * Contents are filled directly by reset_per_iter_device_context before every iter;
-     * zero-init here is defensive (covers the unlikely case where iter 0 reads before reset). */
     const int N = args.num_active;
     ctx.per_active_local = nullptr;
     if (N > 0) {
-        if (N > s_mechfb_local_in_cap || !s_mechfb_local_in) {
-            if (s_mechfb_local_in) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_local_in);
-                s_mechfb_local_in = nullptr;
-                s_mechfb_local_in_cap = 0;
+        const size_t need_bytes = (size_t) N * sizeof(MechFBLocalIn);
+        MechFBLocalIn *uvm = nullptr;
+        if (need_bytes <= MECHFB_LOCAL_RETAIN_MAX_BYTES) {
+            if (N > s_mechfb_local_in_cap || !s_mechfb_local_in) {
+                if (s_mechfb_local_in) {
+                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_local_in);
+                    s_mechfb_local_in = nullptr;
+                    s_mechfb_local_in_cap = 0;
+                }
+                const int max_retain = (int)(MECHFB_LOCAL_RETAIN_MAX_BYTES / sizeof(MechFBLocalIn));
+                int new_cap = (N < 256) ? 256 : N;
+                if (new_cap > max_retain) {new_cap = N;}
+                uvm = (MechFBLocalIn *) gizmo_gpu_alloc_shared((size_t) new_cap * sizeof(MechFBLocalIn), NULL);
+                if (!uvm && new_cap > N) {
+                    new_cap = N;
+                    uvm = (MechFBLocalIn *) gizmo_gpu_alloc_shared(need_bytes, NULL);
+                }
+                if (uvm) {
+                    s_mechfb_local_in = uvm;
+                    s_mechfb_local_in_cap = new_cap;
+                }
+            } else {
+                uvm = s_mechfb_local_in;
             }
-            int new_cap = (N < 256) ? 256 : N;
-            MechFBLocalIn *uvm = (MechFBLocalIn *)
-                gizmo_gpu_alloc_shared((size_t) new_cap * sizeof(MechFBLocalIn), NULL);
-            if (!uvm && new_cap > N) {
-                new_cap = N;
-                uvm = (MechFBLocalIn *)
-                    gizmo_gpu_alloc_shared((size_t) new_cap * sizeof(MechFBLocalIn), NULL);
-            }
-            if (!uvm) {
-                ctx.populate_failed = 1;
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         "mechanical feedback: could not stage %d active sources (%.1f MB); "
-                         "no feedback is deposited",
-                         N, (double)((size_t) N * sizeof(MechFBLocalIn)) / (1024.0 * 1024.0));
-                gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
-                return;
-            }
-            s_mechfb_local_in = uvm;
-            s_mechfb_local_in_cap = new_cap;
+        } else {
+            uvm = (MechFBLocalIn *) gizmo_gpu_alloc_shared(need_bytes, NULL);
         }
-        std::memset(s_mechfb_local_in, 0, (size_t) N * sizeof(MechFBLocalIn));
-        ctx.per_active_local = s_mechfb_local_in;
+        if (!uvm) {
+            ctx.populate_failed = 1;
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "mechanical feedback: could not stage %d active sources (%.1f MB); "
+                     "no feedback is deposited",
+                     N, (double) need_bytes / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        std::memset(uvm, 0, need_bytes);
+        ctx.per_active_local = uvm;
     }
 }
 
-/* cleanup_device_context — releases per-call ghost scratch and clears non-owning pointers.
- * s_mechfb_local_in is persistent and released at shutdown by mechfb_release_touched_tracker(). */
+/* cleanup_device_context — frees any oversized per-call staging buffer and ghost scratch.
+ * Retained s_mechfb_local_in (<= 4 MiB) is released at shutdown by mechfb_release_touched_tracker(). */
 void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
                                          DeviceContext& ctx) {
+    if (ctx.per_active_local && ctx.per_active_local != s_mechfb_local_in) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+            const_cast<MechFBLocalIn *>(ctx.per_active_local));
+    }
     ctx.per_active_local = nullptr;
     auto *aux = static_cast<Aux*>(args.aux);
     if (aux && aux->d_gas_iter) {
@@ -876,7 +866,7 @@ void mechfb_run_iterative(int *active_list, int num_active,
 
     /* Build Aux. Host-only per-iter mode state + scratch for per-source repack. */
     MechFBSpec::Aux aux;
-    mechfb_populate_aux_initial(aux, num_active, LocalGasMechFBInfoTemp, n_gas);
+    mechfb_populate_aux_initial(aux, LocalGasMechFBInfoTemp, n_gas);
 
     /* Single gas-only subgroup (density_build_subgroups pattern). May have
      * num_active_local == 0 — runner is fine with that (collective entry only). */

@@ -3153,6 +3153,7 @@ void gizmo_kokkos_finalize(void)
     nlr_mode_d_packet_workspace_release();
     gx_top_leaf_map_release();
     gx_motion_target_release();
+    sidx_raise_workspace_release();
     gpu_node_dirty_release();
     gpu_gravtree_tables_release();
     force_tree_release_retained();

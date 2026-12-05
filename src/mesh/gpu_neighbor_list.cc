@@ -1587,7 +1587,7 @@ struct SidxRaiseRecord {
 /* Persistent grow-only staging buffers for sidx_raise_members (capped at SIDX_RAISE_CHUNK).
  * Eliminates ~10,000+ per-call hipMalloc/hipFree pairs and pageable bounce copies across
  * tiny-N kicks, mechanical feedback, radiation-pressure winds, and density radius updates.
- * Released before Kokkos::finalize() via gx_motion_target_release(). */
+ * Released before Kokkos::finalize() via sidx_raise_workspace_release(). */
 struct SidxRaiseWorkspace {
     SidxRaiseRecord *d_rec = nullptr;
     SidxRaiseRecord *h_rec = nullptr;
@@ -1608,6 +1608,12 @@ static void sidx_raise_ws_free(void)
     g_sidx_raise_ws.cap = 0;
 }
 
+void sidx_raise_workspace_release(void)
+{
+    if(g_sidx_raise_ws.d_rec) {Kokkos::fence();}
+    sidx_raise_ws_free();
+}
+
 static int sidx_raise_ws_ensure(int want)
 {
     if(want <= 0) {return 1;}
@@ -1618,6 +1624,10 @@ static int sidx_raise_ws_ensure(int want)
     if(new_cap > SIDX_RAISE_CHUNK) {new_cap = SIDX_RAISE_CHUNK;}
     sidx_raise_ws_free();
     SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) new_cap * sizeof(SidxRaiseRecord), "sidx_raise_records");
+    if(!d_rec && new_cap > want) {
+        new_cap = want;
+        d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) new_cap * sizeof(SidxRaiseRecord), "sidx_raise_records");
+    }
     if(!d_rec) {return 0;}
     int pinned = 1;
     SidxRaiseRecord *h_rec = (SidxRaiseRecord *) gizmo_gpu_alloc_pinned_host((size_t) new_cap * sizeof(SidxRaiseRecord), "sidx_raise_records_h");
@@ -3458,8 +3468,7 @@ void gx_motion_target_consume(void)
 
 void gx_motion_target_release(void)
 {
-    if(g_motion_targets.seen || g_motion_targets.list || g_motion_targets.counter || g_sidx_raise_ws.d_rec) {Kokkos::fence();}
-    sidx_raise_ws_free();
+    if(g_motion_targets.seen || g_motion_targets.list || g_motion_targets.counter) {Kokkos::fence();}
     if(g_motion_targets.seen)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.seen);}
     if(g_motion_targets.list)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.list);}
     if(g_motion_targets.counter) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_motion_targets.counter);}

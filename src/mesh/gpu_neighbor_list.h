@@ -520,6 +520,7 @@ void gx_motion_target_consume(void);
 void gx_motion_target_set_armed(int armed);
 int  gx_motion_target_armed(void);
 void gx_motion_target_release(void);
+void sidx_raise_workspace_release(void);
 
 #if defined(KOKKOS_VERSION)   /* device atomics: only a unit that carries Kokkos can compile this */
 /* Mark owned particle j as a motion target for this call.  Exactly one marker

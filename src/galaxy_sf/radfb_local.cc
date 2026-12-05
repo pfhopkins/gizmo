@@ -212,16 +212,26 @@ static void hii_greedy_ionize_source(const HIISourcePrep& src,
         if(numngb > 0) {
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
             /* Pre-extract CellP[j].Density once per candidate before sorting (avoids O(N log N)
-             * scattered SharedSpace lookups inside qsort's indirect comparator). */
+             * scattered SharedSpace lookups inside qsort's indirect comparator). Check finiteness
+             * first so strict weak ordering holds for every entry, and use std::stable_sort with
+             * density-only comparison (matching glibc qsort without introducing a slot tie-break). */
+            int bad_density = 0;
             dens_idx.resize((size_t) numngb);
             for(int n = 0; n < numngb; n++) {
                 const int j = ngb_list_touse[n];
-                dens_idx[(size_t) n] = std::make_pair((double) CellP[j].Density, j);
+                const double dj = (double) CellP[j].Density;
+                if(!isfinite(dj)) {bad_density = 1;}
+                dens_idx[(size_t) n] = std::make_pair(dj, j);
             }
-            std::sort(dens_idx.begin(), dens_idx.end(),
-                      [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
-                          return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
-                      });
+            if(bad_density) {
+                gizmo_request_controlled_stop(7741, "HII feedback: non-finite gas density in candidate list",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return;
+            }
+            std::stable_sort(dens_idx.begin(), dens_idx.end(),
+                             [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+                                 return a.first < b.first;
+                             });
             for(int n = 0; n < numngb; n++) {ngb_list_touse[n] = dens_idx[(size_t) n].second;}
 #endif
             for(int n = 0; n < numngb; n++) {
@@ -411,53 +421,91 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
                            double uion,
                            HIIStats& s)
 {
+    std::vector<int> candidates;
     std::vector<int> ngb_scratch;
+    auto run_serial_range = [&](size_t a0, size_t a1) -> int {
+        for(size_t a = a0; a < a1; a++) {
+            const int i = src[a].i;
+            const double R = src[a].R_for_NL;
+            double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };
+            try {
+                candidates.clear();
+                mode_b_local_neighbor_walk(pos_arr, R,
+                                           1u << 0,                 /* gas-only type mask */
+                                           MODE_B_SEARCH_ONEWAY,
+                                           MODE_B_RADIUS_DEFAULT,
+                                           candidates);
+                mode_b_drift_and_filter_candidates(pos_arr, R, 1u << 0, MODE_B_SEARCH_ONEWAY,
+                                                   MODE_B_RADIUS_DEFAULT, 1.0, candidates);
+                hii_greedy_ionize_source(src[a], candidates.data(), (int)candidates.size(),
+                                         uion, ngb_scratch, s);
+            } catch(const std::bad_alloc &) {
+                gizmo_request_controlled_stop(7742, "HII feedback: out of memory staging local candidates",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                return 0;
+            }
+        }
+        return 1;
+    };
 #ifdef _OPENMP
     if(src.size() >= 16) {
-        /* Read-only tree walks are independent across sources; collect candidate lists
-         * in parallel, then run in-place drift/filter and greedy ionization sequentially
-         * in exact source order. */
-        std::vector<std::vector<int>> all_cands(src.size());
-#pragma omp parallel for schedule(dynamic, 4)
-        for(size_t a = 0; a < src.size(); a++) {
-            const int i = src[a].i;
-            const double R = src[a].R_for_NL;
-            double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };
-            mode_b_local_neighbor_walk(pos_arr, R,
-                                       1u << 0,                 /* gas-only type mask */
-                                       MODE_B_SEARCH_ONEWAY,
-                                       MODE_B_RADIUS_DEFAULT,
-                                       all_cands[a]);
+        /* Read-only tree walks are independent across sources; process in bounded batches
+         * so peak candidate storage stays bounded, falling back to serial walk on OOM
+         * before applying in-place drift/filter and greedy ionization in exact source order. */
+        static const size_t HII_WALK_BATCH = 64;
+        std::vector<std::vector<int>> batch_cands;
+        try { batch_cands.resize(HII_WALK_BATCH); }
+        catch(const std::bad_alloc &) {
+            (void) run_serial_range(0, src.size());
+            return;
         }
-        for(size_t a = 0; a < src.size(); a++) {
-            const int i = src[a].i;
-            const double R = src[a].R_for_NL;
-            double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };
-            mode_b_drift_and_filter_candidates(pos_arr, R, 1u << 0, MODE_B_SEARCH_ONEWAY,
-                                               MODE_B_RADIUS_DEFAULT, 1.0, all_cands[a]);
-            hii_greedy_ionize_source(src[a], all_cands[a].data(), (int)all_cands[a].size(),
-                                     uion, ngb_scratch, s);
+        for(size_t a0 = 0; a0 < src.size(); a0 += HII_WALK_BATCH) {
+            const size_t n_batch = ((src.size() - a0) < HII_WALK_BATCH) ? (src.size() - a0) : HII_WALK_BATCH;
+            int batch_oom = 0;
+#pragma omp parallel for schedule(dynamic, 4) reduction(|:batch_oom)
+            for(size_t k = 0; k < n_batch; k++) {
+                const size_t a = a0 + k;
+                const int i = src[a].i;
+                const double R = src[a].R_for_NL;
+                double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };
+                batch_cands[k].clear();
+                try {
+                    mode_b_local_neighbor_walk(pos_arr, R,
+                                               1u << 0,                 /* gas-only type mask */
+                                               MODE_B_SEARCH_ONEWAY,
+                                               MODE_B_RADIUS_DEFAULT,
+                                               batch_cands[k]);
+                } catch(const std::bad_alloc &) {
+                    batch_cands[k].clear();
+                    batch_oom |= 1;
+                }
+            }
+            if(batch_oom) {
+                for(size_t k = 0; k < n_batch; k++) { std::vector<int>().swap(batch_cands[k]); }
+                if(!run_serial_range(a0, a0 + n_batch)) {return;}
+                continue;
+            }
+            for(size_t k = 0; k < n_batch; k++) {
+                const size_t a = a0 + k;
+                const int i = src[a].i;
+                const double R = src[a].R_for_NL;
+                double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };
+                try {
+                    mode_b_drift_and_filter_candidates(pos_arr, R, 1u << 0, MODE_B_SEARCH_ONEWAY,
+                                                       MODE_B_RADIUS_DEFAULT, 1.0, batch_cands[k]);
+                    hii_greedy_ionize_source(src[a], batch_cands[k].data(), (int)batch_cands[k].size(),
+                                             uion, ngb_scratch, s);
+                } catch(const std::bad_alloc &) {
+                    gizmo_request_controlled_stop(7742, "HII feedback: out of memory during greedy ionization",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    return;
+                }
+            }
         }
         return;
     }
 #endif
-    std::vector<int> candidates;
-    for(size_t a = 0; a < src.size(); a++) {
-        int    i = src[a].i;
-        double R = src[a].R_for_NL;
-        double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };
-
-        candidates.clear();
-        mode_b_local_neighbor_walk(pos_arr, R,
-                                   1u << 0,                 /* gas-only type mask */
-                                   MODE_B_SEARCH_ONEWAY,
-                                   MODE_B_RADIUS_DEFAULT,
-                                   candidates);
-        mode_b_drift_and_filter_candidates(pos_arr, R, 1u << 0, MODE_B_SEARCH_ONEWAY,
-                                           MODE_B_RADIUS_DEFAULT, 1.0, candidates);
-        hii_greedy_ionize_source(src[a], candidates.data(), (int)candidates.size(),
-                                 uion, ngb_scratch, s);
-    }
+    (void) run_serial_range(0, src.size());
 }
 
 void HII_heating_singledomain(void)    /* this version of the HII routine only communicates with particles on the same processor */

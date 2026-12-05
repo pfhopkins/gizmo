@@ -195,13 +195,11 @@ struct MechFBSpec {
 
     /* Aux — host-only per-call state. Owned by mechanical_fb_calc_toplevel
      * (lives on the toplevel stack for the duration of the runner call).
-     * Mutable per-iter from reset_per_iter_device_context (advances mode_idx
-     * + refills host_locals_scratch). */
+     * Mutable per-iter from reset_per_iter_device_context (advances mode_idx). */
     struct Aux {
         int                          num_modes;                 /* 3..6 per FIRE flags */
         int                          modes[6];                  /* {-2, -1, 0, 1, 2, 3} */
         int                          mode_idx;                  /* 0..num_modes-1 */
-        std::vector<MechFBLocalIn>   host_locals_scratch;       /* [num_active]; repacked each iter */
         struct MechFBGasDelta       *LocalGasMechFBInfoTemp;    /* SharedSpace ptr; owned by toplevel */
         int                          num_local_gas;             /* = N_gas */
         int                          num_local_particles;       /* = NumPart (= ghost_get_num_local()) */
@@ -274,8 +272,8 @@ struct MechFBSpec {
      * Runner calls this once per outer iter BEFORE per-subgroup dispatch with
      * mutable ctx. Responsibilities:
      *   - set ctx.mode_idx = iter_index, ctx.loop_iteration = aux->modes[iter_index]
-     *   - call mechfb_repack_per_active_local for the new mode (reads host P[i]
-     *     post-after_iter_global writes, writes MechFBLocalIn into ctx.per_active_local UVM)
+     *   - fill ctx.per_active_local directly via mech_fb_local_fill for the new mode
+     *     (reads host P[i] post-after_iter_global writes)
      * Critical: without this hook the runner stays on the iter-0 mode forever. */
     static void reset_per_iter_device_context(const neighbor_loop_args_iterative& args,
                                                DeviceContext& ctx,
@@ -498,19 +496,11 @@ struct MechFBSpec {
  * mechfb_compute_num_modes — picks 3/4/5/6 per FIRE config.
  * mechfb_populate_aux_initial — fills Aux from caller-provided lists at the
  *   start of mechanical_fb_calc_toplevel (before the runner call).
- * mechfb_repack_per_active_local — host-side per-mode repack of MechFBLocalIn
- *   into the SharedSpace per_active_local buffer. Called from
- *   after_iter_global between iters; also called once initially in
- *   populate_device_context before the first iter.
  * ========================================================================== */
 int  mechfb_compute_num_modes(void);
 void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
-                                 int num_active,
                                  struct MechFBGasDelta *LocalGasMechFBInfoTemp,
                                  int num_local_gas);
-void mechfb_repack_per_active_local(const neighbor_loop_args& args,
-                                    MechFBSpec::Aux& aux,
-                                    int loop_iteration);
 
 #endif /* GALSF_FB_MECHANICAL */
 
