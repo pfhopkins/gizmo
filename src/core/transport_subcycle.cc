@@ -406,12 +406,6 @@ static void transport_level_clear_strides(void)
     g_level_grad_ghost_dirty_mask = 0;
 }
 
-static void transport_level_fallback_all_rows(void)
-{
-    transport_level_clear_strides();
-    g_level_rows.n_classes = 0;
-}
-
 static int transport_level_floor_log2(int k) {int l = 0; while(k > 1) {k >>= 1; l++;} return l;}
 
 struct transport_level_mask_filter_ctx {
@@ -791,10 +785,12 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(refreshed != GHOST_REFRESH_OK) {
         cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        transport_level_fallback_all_rows();
+        /* Drop filtered-refresh state (lazy_ok -> 0) while preserving g_level_rows:
+           transport_substep_rebuild_topology() keeps gizmo_sym_active_indices order, and
+           preserving g_level_rows guarantees every cell keeps its exact span schedule
+           (sum(span) == N) without double-kicking coarse classes. */
+        transport_level_clear_strides();
         lazy_ok = 0;
-        n_rows_now = gizmo_sym_num_active;
-        levels_now = transport_level_rows_for(transport_sub);
 #endif
         transport_substep_rebuild_topology();
         later_ok = 0;
@@ -824,7 +820,6 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #else
     hydro_transport_gradients_refresh(n_rows_grad);
 #endif
-    if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
     cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());   /* part of the sub-step's flux evaluation */
     if(NTask > 1 && gizmo_sym_any_active_global) {   /* the same on every rank: the refresh is collective */
         static struct ghost_compact_record gradient_record = {transport_gradient_ghost_record_bytes(), transport_gradient_ghost_pack, transport_gradient_ghost_unpack};
@@ -849,17 +844,30 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             if(grad_refreshed != GHOST_REFRESH_OK) {
                 cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-                transport_level_fallback_all_rows();
+                const int need_full_grad_recovery = (lazy_ok && transport_sub > 0) ? 1 : 0;
+                transport_level_clear_strides();
                 lazy_ok = 0;
-                n_rows_now = gizmo_sym_num_active;
-                levels_now = transport_level_rows_for(transport_sub);
 #endif
-                transport_substep_rebuild_topology();   /* re-imports whole cells, refreshed gradients with them */
+                transport_substep_rebuild_topology();   /* re-imports whole cells (all ghost values current) */
                 later_ok = 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+                if(need_full_grad_recovery) {
+                    /* Lazy partial gradient refresh omitted coarser classes whose local gradients may still
+                       be dirty from prior kicks; recompute all active rows against the freshly imported ghost
+                       values, then push refreshed gradients to ghosts before evaluating fluxes. */
+                    hydro_transport_gradients_refresh(gizmo_sym_num_active);
+                    cpu_charge(CPU_TRANSPORT_FLUXN, measure_time());
+                    if(ghost_refresh_values_compact(&gradient_record) != GHOST_REFRESH_OK) {
+                        cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+                        transport_substep_rebuild_topology();
+                    }
+                }
+#endif
             }
         }
     }
     cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
+    if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
 #endif
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && defined(GALSF)
     if(!g_substep_vsig) {later_ok = 0;}
