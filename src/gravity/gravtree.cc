@@ -440,7 +440,7 @@ gravity_walk_attempt:
     for(Ewald_iter = 0; Ewald_iter <= ewald_max; Ewald_iter++)
     {
         NextParticle = 0;	/* begin with this index */
-        memset(ProcessedFlag, 0, All.MaxPart * sizeof(unsigned char));
+        for(size_t ii = 0; ii < ActiveParticleList.size(); ii++) {ProcessedFlag[ActiveParticleList[ii]] = 0;}
         BufferCollisionFlag = 0; /* set to zero before operations begin */
 
         /* Speculative GPU pre-pass: walks the local tree on GPU for each

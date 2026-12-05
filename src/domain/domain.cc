@@ -4,6 +4,7 @@
 #include <string.h>
 #include <math.h>
 #include <algorithm>
+#include <new>
 #include <vector>
 #include <set>
 
@@ -2048,150 +2049,217 @@ void domain_exchange(void)
     {
       const int old_N_gas = N_gas;
       const int old_NumPart = NumPart;
-      std::vector<int> dst_rank((size_t) old_NumPart, -1);
+      const int new_N_gas = old_N_gas - (int) count_togo_gas;
+      const int n_other_keep = (old_NumPart - old_N_gas) - (int)(count_togo - count_togo_gas);
       int nthreads = 1;
 #ifdef _OPENMP
       if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, old_NumPart)) {nthreads = omp_get_max_threads();}
 #endif
       if(nthreads < 1) {nthreads = 1;}
-      std::vector<long> thr_gas((size_t) nthreads * (size_t) NTask, 0);
-      std::vector<long> thr_oth((size_t) nthreads * (size_t) NTask, 0);
 
-      /* Single parallel region for Pass 1 (classify/count), prefix offsets, and Pass 2 (pack)
-       * so both passes use the exact same actual OpenMP team size even under OMP_DYNAMIC. */
+      /* Pre-allocate all parallel pack/compaction scratch before mutating any P[k].Type,
+       * so an allocation failure never strands MPI and falls back cleanly to the zero-alloc
+       * serial compaction loop below. */
+      std::vector<int> dst_rank;
+      std::vector<long> thr_gas, thr_oth;
+      std::vector<int> swap_dst, swap_src;
+      int parallel_pack_ok = 1;
+      try
+        {
+          dst_rank.assign((size_t) old_NumPart, -1);
+          thr_gas.assign((size_t) nthreads * (size_t) NTask, 0);
+          thr_oth.assign((size_t) nthreads * (size_t) NTask, 0);
+          const long max_gas_swaps = (count_togo_gas > 0 && new_N_gas > 0)
+              ? std::min<long>(count_togo_gas, new_N_gas) : 0;
+          const long max_oth_swaps = ((count_togo - count_togo_gas) > 0 && n_other_keep > 0)
+              ? std::min<long>(count_togo - count_togo_gas, n_other_keep) : 0;
+          const size_t max_swaps = (size_t) std::max<long>(max_gas_swaps, max_oth_swaps);
+          swap_dst.reserve(max_swaps);
+          swap_src.reserve(max_swaps);
+        }
+      catch(const std::bad_alloc &)
+        {
+          dst_rank.clear(); thr_gas.clear(); thr_oth.clear();
+          swap_dst.clear(); swap_src.clear();
+          parallel_pack_ok = 0;
+        }
+
+      if(parallel_pack_ok)
+        {
+          /* Single parallel region for Pass 1 (classify/count), prefix offsets, and Pass 2 (pack)
+           * so both passes use the exact same actual OpenMP team size even under OMP_DYNAMIC. */
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
 #endif
-      {
-#ifdef _OPENMP
-        const int nt  = (nthreads > 1) ? omp_get_num_threads() : 1;
-        const int tid = (nthreads > 1) ? omp_get_thread_num()  : 0;
-#else
-        const int nt  = 1;
-        const int tid = 0;
-#endif
-        const int lo = (int)(((long long) old_NumPart * tid) / nt);
-        const int hi = (int)(((long long) old_NumPart * (tid + 1)) / nt);
-        long *cg = thr_gas.data() + (size_t) tid * (size_t) NTask;
-        long *co = thr_oth.data() + (size_t) tid * (size_t) NTask;
-        for(int k = lo; k < hi; k++)
           {
-            if((P[k].Type & (32 + 16)) == (32 + 16))
+#ifdef _OPENMP
+            const int nt  = (nthreads > 1) ? omp_get_num_threads() : 1;
+            const int tid = (nthreads > 1) ? omp_get_thread_num()  : 0;
+#else
+            const int nt  = 1;
+            const int tid = 0;
+#endif
+            const int lo = (int)(((long long) old_NumPart * tid) / nt);
+            const int hi = (int)(((long long) old_NumPart * (tid + 1)) / nt);
+            long *cg = thr_gas.data() + (size_t) tid * (size_t) NTask;
+            long *co = thr_oth.data() + (size_t) tid * (size_t) NTask;
+            for(int k = lo; k < hi; k++)
               {
-                P[k].Type &= 15;
-                const int t_dst = DomainTask[domain_toptree_leaf(Key[k], topNodes)];
-                dst_rank[k] = t_dst;
-                if(P[k].Type == 0) {cg[t_dst]++;} else {co[t_dst]++;}
+                if((P[k].Type & (32 + 16)) == (32 + 16))
+                  {
+                    P[k].Type &= 15;
+                    const int t_dst = DomainTask[domain_toptree_leaf(Key[k], topNodes)];
+                    dst_rank[k] = t_dst;
+                    if(P[k].Type == 0) {cg[t_dst]++;} else {co[t_dst]++;}
+                  }
               }
-          }
 
 #ifdef _OPENMP
 #pragma omp barrier
 #pragma omp single
 #endif
-        {
-          /* Compute per-thread disjoint write offsets into partBuf/gasBuf/keyBuf. */
-          for(int r = 0; r < NTask; r++)
             {
-              long sg = 0, so = 0;
-              for(int t = 0; t < nt; t++)
+              /* Compute per-thread disjoint write offsets into partBuf/gasBuf/keyBuf. */
+              for(int r = 0; r < NTask; r++)
                 {
-                  const size_t idx = (size_t) t * (size_t) NTask + (size_t) r;
-                  const long dg = thr_gas[idx]; thr_gas[idx] = offset_gas[r] + sg; sg += dg;
-                  const long do_ = thr_oth[idx]; thr_oth[idx] = offset[r] + so; so += do_;
+                  long sg = 0, so = 0;
+                  for(int t = 0; t < nt; t++)
+                    {
+                      const size_t idx = (size_t) t * (size_t) NTask + (size_t) r;
+                      const long dg = thr_gas[idx]; thr_gas[idx] = offset_gas[r] + sg; sg += dg;
+                      const long do_ = thr_oth[idx]; thr_oth[idx] = offset[r] + so; so += do_;
+                    }
+                  count_gas[r] = sg;
+                  count[r] = so;
                 }
-              count_gas[r] = sg;
-              count[r] = so;
             }
-        }
 
-        /* Pass 2: pack outgoing payloads in parallel across the same team. */
-        long *og = thr_gas.data() + (size_t) tid * (size_t) NTask;
-        long *oo = thr_oth.data() + (size_t) tid * (size_t) NTask;
-        for(int k = lo; k < hi; k++)
-          {
-            const int t_dst = dst_rank[k];
-            if(t_dst < 0) {continue;}
-            if(P[k].Type == 0)
+            /* Pass 2: pack outgoing payloads in parallel across the same team. */
+            long *og = thr_gas.data() + (size_t) tid * (size_t) NTask;
+            long *oo = thr_oth.data() + (size_t) tid * (size_t) NTask;
+            for(int k = lo; k < hi; k++)
               {
-                const long dst = og[t_dst]++;
-                partBuf[dst] = P[k];
-                gasBuf[dst]  = CellP[k];
-                keyBuf[dst]  = Key[k];
-              }
-            else
-              {
-                const long dst = oo[t_dst]++;
-                partBuf[dst] = P[k];
-                keyBuf[dst]  = Key[k];
+                const int t_dst = dst_rank[k];
+                if(t_dst < 0) {continue;}
+                if(P[k].Type == 0)
+                  {
+                    const long dst = og[t_dst]++;
+                    partBuf[dst] = P[k];
+                    gasBuf[dst]  = CellP[k];
+                    keyBuf[dst]  = Key[k];
+                  }
+                else
+                  {
+                    const long dst = oo[t_dst]++;
+                    partBuf[dst] = P[k];
+                    keyBuf[dst]  = Key[k];
+                  }
               }
           }
-      }
 
-      /* Pass 3: minimal-copy parallel compaction of gas [0, old_N_gas) and non-gas [old_N_gas, old_NumPart). */
-      const int new_N_gas = old_N_gas - (int) count_togo_gas;
-      const int n_other_keep = (old_NumPart - old_N_gas) - (int)(count_togo - count_togo_gas);
-      std::vector<int> swap_dst, swap_src;
-      if(count_togo_gas > 0 && new_N_gas > 0)
-        {
-          swap_dst.reserve((size_t) std::min<long>(count_togo_gas, new_N_gas));
-          swap_src.reserve(swap_dst.capacity());
-          int lo = 0, hi = old_N_gas - 1;
-          while(lo < new_N_gas)
+          /* Pass 3: minimal-copy parallel compaction of gas [0, old_N_gas) and non-gas [old_N_gas, old_NumPart). */
+          if(count_togo_gas > 0 && new_N_gas > 0)
             {
-              if(dst_rank[lo] < 0) {lo++; continue;}
-              while(hi >= new_N_gas && dst_rank[hi] >= 0) {hi--;}
-              if(hi < new_N_gas) {break;}
-              swap_dst.push_back(lo);
-              swap_src.push_back(hi);
-              lo++; hi--;
-            }
-          const int n_swaps = (int) swap_dst.size();
+              int lo = 0, hi = old_N_gas - 1;
+              while(lo < new_N_gas)
+                {
+                  if(dst_rank[lo] < 0) {lo++; continue;}
+                  while(hi >= new_N_gas && dst_rank[hi] >= 0) {hi--;}
+                  if(hi < new_N_gas) {break;}
+                  swap_dst.push_back(lo);
+                  swap_src.push_back(hi);
+                  lo++; hi--;
+                }
+              const int n_swaps = (int) swap_dst.size();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_swaps))
 #endif
-          for(int s = 0; s < n_swaps; s++)
-            {
-              const int d = swap_dst[s], src = swap_src[s];
-              P[d]     = P[src];
-              CellP[d] = CellP[src];
-              Key[d]   = Key[src];
+              for(int s = 0; s < n_swaps; s++)
+                {
+                  const int d = swap_dst[s], src = swap_src[s];
+                  P[d]     = P[src];
+                  CellP[d] = CellP[src];
+                  Key[d]   = Key[src];
+                }
             }
-        }
-      if((count_togo - count_togo_gas) > 0 && n_other_keep > 0)
-        {
-          swap_dst.clear(); swap_src.clear();
-          const int other_end = old_N_gas + n_other_keep;
-          int lo = old_N_gas, hi = old_NumPart - 1;
-          while(lo < other_end)
+          if((count_togo - count_togo_gas) > 0 && n_other_keep > 0)
             {
-              if(dst_rank[lo] < 0) {lo++; continue;}
-              while(hi >= other_end && dst_rank[hi] >= 0) {hi--;}
-              if(hi < other_end) {break;}
-              swap_dst.push_back(lo);
-              swap_src.push_back(hi);
-              lo++; hi--;
-            }
-          const int n_swaps = (int) swap_dst.size();
+              swap_dst.clear(); swap_src.clear();
+              const int other_end = old_N_gas + n_other_keep;
+              int lo = old_N_gas, hi = old_NumPart - 1;
+              while(lo < other_end)
+                {
+                  if(dst_rank[lo] < 0) {lo++; continue;}
+                  while(hi >= other_end && dst_rank[hi] >= 0) {hi--;}
+                  if(hi < other_end) {break;}
+                  swap_dst.push_back(lo);
+                  swap_src.push_back(hi);
+                  lo++; hi--;
+                }
+              const int n_swaps = (int) swap_dst.size();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_swaps))
 #endif
-          for(int s = 0; s < n_swaps; s++)
+              for(int s = 0; s < n_swaps; s++)
+                {
+                  const int d = swap_dst[s], src = swap_src[s];
+                  P[d]   = P[src];
+                  Key[d] = Key[src];
+                }
+            }
+          /* Place surviving non-gas directly at its final post-receive offset (single shift). */
+          const int final_other_start = new_N_gas + (int) count_get_gas;
+          if(final_other_start != old_N_gas && n_other_keep > 0)
             {
-              const int d = swap_dst[s], src = swap_src[s];
-              P[d]   = P[src];
-              Key[d] = Key[src];
+              memmove(P + final_other_start, P + old_N_gas, (size_t) n_other_keep * sizeof(struct particle_data));
+              memmove(Key + final_other_start, Key + old_N_gas, (size_t) n_other_keep * sizeof(peanokey));
+            }
+          N_gas = new_N_gas;
+          NumPart = new_N_gas + n_other_keep;
+        }
+      else
+        {
+          /* Zero-allocation serial fallback if scratch allocation failed under memory pressure. */
+          for(n = 0; n < NumPart; n++)
+            {
+              if((P[n].Type & (32 + 16)) == (32 + 16))
+                {
+                  P[n].Type &= 15;
+                  no = domain_toptree_leaf(Key[n], topNodes);
+                  target = DomainTask[no];
+                  if(P[n].Type == 0)
+                    {
+                      partBuf[offset_gas[target] + count_gas[target]] = P[n];
+                      keyBuf[offset_gas[target] + count_gas[target]]  = Key[n];
+                      gasBuf[offset_gas[target] + count_gas[target]]  = CellP[n];
+                      count_gas[target]++;
+                      P[n] = P[N_gas - 1];
+                      CellP[n] = CellP[N_gas - 1];
+                      Key[n] = Key[N_gas - 1];
+                      P[N_gas - 1] = P[NumPart - 1];
+                      Key[N_gas - 1] = Key[NumPart - 1];
+                      NumPart--;
+                      N_gas--;
+                      n--;
+                    }
+                  else
+                    {
+                      partBuf[offset[target] + count[target]] = P[n];
+                      keyBuf[offset[target] + count[target]]  = Key[n];
+                      count[target]++;
+                      P[n] = P[NumPart - 1];
+                      Key[n] = Key[NumPart - 1];
+                      NumPart--;
+                      n--;
+                    }
+                }
+            }
+          if(count_get_gas > 0 && NumPart > N_gas)
+            {
+              memmove(P + N_gas + count_get_gas, P + N_gas, (size_t)(NumPart - N_gas) * sizeof(struct particle_data));
+              memmove(Key + N_gas + count_get_gas, Key + N_gas, (size_t)(NumPart - N_gas) * sizeof(peanokey));
             }
         }
-      /* Place surviving non-gas directly at its final post-receive offset (single shift). */
-      const int final_other_start = new_N_gas + (int) count_get_gas;
-      if(final_other_start != old_N_gas && n_other_keep > 0)
-        {
-          memmove(P + final_other_start, P + old_N_gas, (size_t) n_other_keep * sizeof(struct particle_data));
-          memmove(Key + final_other_start, Key + old_N_gas, (size_t) n_other_keep * sizeof(peanokey));
-        }
-      N_gas = new_N_gas;
-      NumPart = new_N_gas + n_other_keep;
     }
   else if(count_get_gas > 0 && NumPart > N_gas)
     {

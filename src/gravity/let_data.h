@@ -475,6 +475,11 @@ let_exchange_status_t let_run_exchange(long long *foreign_needed_out);
  *  unpatchable target). */
 int let_patch_shortfalls(long long *nodes_added_global_out);
 
+/*! Notify the LET patch provenance tracker that local particle slots in the standing
+ *  tree were swapped or removed (MAINTAIN_TREE_IN_REARRANGE), invalidating cached
+ *  particle-head bucket identifiers exported before the rearrangement. */
+void let_note_particle_slots_rearranged(void);
+
 /*! LET completeness finalizer.  Call from force_treebuild() after
  *  gpu_scatter_pseudo_to_soa(): redirects provably-empty unredirected foreign
  *  topleaves to skip-to-sibling, aborts on any non-empty unredirected one. */

@@ -2430,27 +2430,13 @@ static int gpu_grav_dense_walks_flat(int n_cand)
 
 /* The cooperative row this call takes, or -1 for the ordinary schedule.
  *
- * The test is FULL-TEAM ELIGIBILITY, not a fitted crossover: cooperate only where every target can
- * be given a whole team. It is stated that way because it is the honest reading of what is known.
- * A rank with ~20 lanes per target was measured to lose badly, and above the cap the team size is
- * the cap whatever the ratio is -- so raising the bar past the cap would change no team allocation
- * anywhere, only exclude a middle band that no per-rank measurement has yet adjudicated. When one
- * does, this becomes a table with narrower rows in it.
+ * Each cooperative team serves one packet of up to TREE_QUERY_PACKET_SIZE targets across its
+ * GRAV_COOP_MAX_LANES_PER_TARGET lanes, so engage cooperation whenever this rank's device can
+ * assign a full team per packet.
  *
  * ⛔ The ratio is this RANK's, from its own target count, because the schedule is this rank's. A
  * global active count divided by the rank count is not this quantity and must not be substituted
  * for it: the ranks are precisely what is inhomogeneous here. */
-/* ⚠ The test below asks for a whole team per TARGET, while a cooperative team now serves a whole
- * PACKET of them -- so it demands more lanes than the shape strictly needs, by the packet size.
- * That is deliberate for now: it engages cooperation only where cooperation was already measured
- * to win, and adds the member sharing on top. Relaxing it toward what the shape actually costs
- * (a full team per PACKET) is a MEASUREMENT, not an adjustment, and the last time a criterion here
- * was chosen by argument it cost 42 s of imbalance. */
-/* Cooperative eligibility: engage the full cooperative team whenever the device
- * can assign a whole team per packet of targets. Each cooperative team already
- * evaluates TREE_QUERY_PACKET_SIZE targets in parallel across its 64 lanes, so
- * sizing against packets rather than individual targets extends 64-lane
- * wavefront utilization across the mid-N band without starving the device. */
 static int gpu_grav_coop_first_row(int n_cand)
 {
     if(n_cand <= 0) {return -1;}

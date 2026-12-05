@@ -41,6 +41,7 @@
 #include <math.h>
 #include <float.h>
 #include <limits.h>
+#include <new>
 #include <vector>
 #include <algorithm>
 #ifdef _OPENMP
@@ -2342,6 +2343,13 @@ static std::vector<int> g_foreign_remote_id;
 static std::vector<int> g_foreign_slot_prefix;
 struct LETPatchSlotRange { int begin, end, sender; };
 static std::vector<struct LETPatchSlotRange> g_patch_slot_ranges;
+static unsigned long long g_let_slot_rearrange_epoch = 0;
+static unsigned long long g_let_export_slot_epoch = 0;
+
+extern "C" void let_note_particle_slots_rearranged(void)
+{
+    g_let_slot_rearrange_epoch++;
+}
 
 extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per_rank,
                                    const int *send_count_per_rank,
@@ -2442,11 +2450,11 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     if(!grow_failed_local && let_foreign_leaf_id_reserve(AllocatedForeignNodes) != 0)
     {
-        if((long long) AllocatedForeignNodes == total_recv_records
-           || let_foreign_leaf_id_reserve((int) total_recv_records) != 0)
+        if((long long) AllocatedForeignNodes == foreign_needed
+           || let_foreign_leaf_id_reserve((int) foreign_needed) != 0)
         {
             printf("LET install: rank %d could not allocate the foreign-leaf ID sidecar for %lld slots. Stopping.\n",
-                   ThisTask, total_recv_records);
+                   ThisTask, foreign_needed);
             fflush(stdout);
             grow_failed_local = 1;
         }
@@ -2471,11 +2479,21 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
     {
         int acc = Numforeignnodes;
         for(int r = 0; r < NTask; r++) { slot_prefix[r] = acc; acc += recv_counts_int[r]; }
-        g_foreign_slot_prefix.resize((size_t) NTask + 1);
-        for(int r = 0; r < NTask; r++) { g_foreign_slot_prefix[(size_t) r] = slot_prefix[r]; }
-        g_foreign_slot_prefix[(size_t) NTask] = acc;
         g_patch_slot_ranges.clear();
-        g_foreign_remote_id.assign((size_t)(AllocatedForeignNodes > 0 ? AllocatedForeignNodes : 0), INT_MIN);
+        try
+        {
+            g_foreign_slot_prefix.resize((size_t) NTask + 1);
+            for(int r = 0; r < NTask; r++) { g_foreign_slot_prefix[(size_t) r] = slot_prefix[r]; }
+            g_foreign_slot_prefix[(size_t) NTask] = acc;
+            g_foreign_remote_id.assign((size_t)(AllocatedForeignNodes > 0 ? AllocatedForeignNodes : 0), INT_MIN);
+        }
+        catch(const std::bad_alloc &)
+        {
+            /* Patch provenance is purely an optimization; clear it cleanly so MPI continues
+             * and any later shortfall falls back to a full tree rebuild. */
+            g_foreign_slot_prefix.clear();
+            g_foreign_remote_id.clear();
+        }
     }
 
     /* The flattened buffers live in the Base arena, a fixed reservation this exchange cannot grow,
@@ -3099,6 +3117,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     if(MaxForeignNodes <= 0) return LET_OK;
 
     g_let_pack_oom = 0;   /* fresh status for this exchange */
+    g_let_export_slot_epoch = g_let_slot_rearrange_epoch;
 
     /* let_synthesize_particle_leaf and let_compute_local_payload read
      * P/CellP and may transitively invoke RT/sink/CR helpers that mutate
@@ -3707,6 +3726,9 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
             if(!req.is_topleaf && req.remote_id < 0)
             {
 #if TREE_LEAF_BUCKET_SIZE > 1
+                /* Reject cached particle-head bucket ids if particle slots were rearranged
+                 * in place (MAINTAIN_TREE_IN_REARRANGE) after this LET was exported. */
+                if(g_let_slot_rearrange_epoch != g_let_export_slot_epoch) {sender_ok = 0; break;}
                 const int head = -1 - req.remote_id;
                 if(head < 0 || head >= All.TreeParticleSlots) {sender_ok = 0; break;}
                 const int parent = Father[head];
