@@ -1098,16 +1098,6 @@ double GetNetCoolingRate(double u_old, double rho, double ne_guess, double *ne_e
 }
 
 
-#ifndef CHIMES
-struct CoolingCRHeatCache {
-    int valid;
-    double had_sum;
-    double coul_sum;
-};
-static KOKKOS_FUNCTION double CoolingRate_cached(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
-static KOKKOS_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
-#endif
-
 /* returns new internal energy per unit mass.
  * Arguments are passed in code units, density is proper density.
  */
