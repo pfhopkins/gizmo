@@ -1466,7 +1466,7 @@ static double domain_gas_work_weight(int i)
     {
         double dt_i = get_particle_timestep_in_physical(i, P);
         int n_need = transport_subcycle_need(dt_i, CellP[i].Transport_Dt_Subcycle, TRANSPORT_SUBCYCLE);
-        if(n_need > 1) {weight *= (1.0 + 0.5 * (double)(n_need - 1));}
+        if(n_need > 1) {weight *= (double)n_need;}
     }
 #endif
     return weight;
