@@ -5,7 +5,8 @@ PartType4 (make_stella_ic_star_read_ics.py), 2 ranks, TimeMax 2.375e-6 (largest 
 The reference is the stellar tables.
 
 Bars:
-- a 12 Msun star (Z 0.014) aged to die 1.5e-6 after the start explodes within one MaxSizeTimestep after its table death time
+- a 12 Msun star (Z 0.014) aged to die 1.5e-6 after the start (the build of this run has no winds, so the mass at the trigger is
+  its birth mass, 12 = ejecta + remnant) explodes within one MaxSizeTimestep after its table death time
   (formation time + t_PMS + lifetime), at 1.78125e-6 (the first star step after it, as the Sedov SN test); its event record has
   the table's remnant type and remnant mass and ejects the rest of its 12 Msun with 1e51 erg; the energy step trace books it
   at that SYNC;
@@ -22,10 +23,20 @@ Bars:
   start: snapshot_000 holds the derived state (last wind age = its table age, birth mass = mass + the table's cumulative wind),
   its first wind delivery is the table's wind between its age at the start and at the delivery (rel 1e-6, tables read as GIZMO
   does) and under 1 % of its past wind, the energy trace books wind energy, and it does not die;
-- initial conditions that lack a needed dataset, or carry an invalid star, stop the run before "Reading done" with a message.
+- a white dwarf after its Type Ia (event bits 3 = supernova done + white dwarf) reads back unchanged and fires nothing, also under
+  the raised Type Ia rate;
+- the same star with 0 in both SingleStarLastWindLogAge and SingleStarBirthMass is put back on its track from the tables (one line),
+  with the same first delivery;
+- a living wind star whose ICs hold a SingleStarBirthMass off by 0.5 Msun from mass + table wind returned gets one warning line
+  (count 1, the difference), and runs on with it; no warning where the wind state is derived;
+- ICs without SingleStarDrawnMass (an old FIRE-style IC: plain Type 4 particles) run: one line says no Type 4 particle is a single
+  star, and the Type 4 particles get init.cc's draw as without the flag;
+- initial conditions that lack a needed dataset of a single star, or carry an invalid star (event bits 4, a formation time after
+  TimeBegin, a formation scale factor 0 under ComovingIntegrationOn, ...), stop the run before "Reading done" with a message.
 
 Inputs: tables from GIZMO_STELLA_TABLES_DIR (else scripts/get_stella_tables.sh)."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -64,13 +75,17 @@ def build(tag, flags=(), config_file="Config.sh"):
     return HERE / f"GIZMO_{tag}"
 
 
-def run(binary, tag, tables_file, write_ics):
-    """write the ICs (write_ics(path) -> star IDs) and run them; returns (return code, output dir, log text, star IDs)"""
+def run(binary, tag, tables_file, write_ics, params=None):
+    """write the ICs (write_ics(path) -> star IDs) and run them, with the parameters in params ({name: value}) replaced; returns
+    (return code, output dir, log text, star IDs)"""
     d = HERE / f"run_{tag}"
     shutil.rmtree(d, ignore_errors=True)
     (d / "output").mkdir(parents=True)
     ids = write_ics(str(d / "ics.hdf5"))
     p = (HERE / f"{NAME}.params").read_text().replace("BoxSize                      SET_BY_TEST", f"BoxSize                      {mk.BOX!r}")
+    for k, v in (params or {}).items():
+        p, n = re.subn(rf"^{k}\s.*$", f"{k} {v}", p, flags=re.M)
+        assert n == 1, k
     (d / f"{NAME}.params").write_text(p.replace("StellarTablesFile            SET_BY_TEST", f"StellarTablesFile            {tables_file}"))
     with open(d / "run.out", "w") as o:
         rc = subprocess.run(mpi_launch_command(RANKS) + [str(binary), f"{NAME}.params"], cwd=d, stdout=o, stderr=subprocess.STDOUT,
@@ -157,12 +172,16 @@ def base(tables):
     r["r0"] = run(b, "flag0", tables, lambda p: mk.make_ics(p, full, star_metallicity=zcol))
     r["ic"] = HERE / "run_flag0" / "ics.hdf5"
     dead = dict(st["sn_star"], tform=st["sn_star"]["tform"] - 2.0 * mk.T_DEATH_CODE)
-    bad = {"no_age": dict(drop=("StellarFormationTime",)), "no_drawn_mass": dict(drop=("SingleStarDrawnMass",)),
+    plain = ("SingleStarDrawnMass", "SingleStarBirthMetallicity", "SingleStarEventBits", "SingleStarBirthMass", "SingleStarLastWindLogAge")
+    r["fire"] = run(b, "fire_style", tables, lambda p: mk.make_ics(p, [st["sn_star"], st["other"]], drop=plain))
+    bad = {"no_age": dict(drop=("StellarFormationTime",)),
            "no_birth_z": dict(drop=("SingleStarBirthMetallicity",)),
            "negative_age": dict(alter={"StellarFormationTime": [1e-6, -1e-4, st["wd"]["tform"]]}),
-           "bad_event_bits": dict(alter={"SingleStarEventBits": [0.0, 0.0, 3.0]})}
+           "bad_event_bits": dict(alter={"SingleStarEventBits": [0.0, 0.0, 4.0]})}
     r["bad"] = {k: run(b, f"bad_{k}", tables, lambda p, kw=kw: mk.make_ics(p, full, **kw)) for k, kw in bad.items()}
     r["bad"]["dead_on_arrival"] = run(b, "bad_dead_on_arrival", tables, lambda p: mk.make_ics(p, [dead, st["other"], st["wd"]]))
+    comoving = {"ComovingIntegrationOn": 1, "TimeBegin": 0.5, "TimeMax": 0.51, "TimeBetSnapshot": 1.1, "TimeOfFirstSnapshot": 0.5}
+    r["bad"]["comoving_zero"] = run(b, "bad_comoving_zero", tables, lambda p: mk.make_ics(p, [dict(st["sn_star"], tform=0.0)]), comoving)
     return r
 
 
@@ -172,8 +191,15 @@ def winds(tables):
     (IC Metallicity 0.02, one column); the white dwarf alone"""
     b = build("winds_ia", WIND_IA_FLAGS)
     st = mk.stars(tables)
-    return {"stars": st, "wind": run(b, "wind", tables, lambda p: mk.make_ics(p, [st["wind_star"]], star_metallicity=[0.02])),
-            "ia": run(b, "ia", tables, lambda p: mk.make_ics(p, [st["wd"]]))}
+    ws = st["wind_star"]
+    t_pms, _, _, _ = mk.table_star(tables, 40.0)
+    la0 = np.log10(max(-ws["tform"] * UNIT_TIME_IN_GYR * 1e9 - t_pms, 100.0))
+    mb = 40.0 + Tables(tables).wind_cumulative(40.0, mk.Z0, la0) + 0.5  # 0.5 Msun more than mass + the wind returned
+    return {"stars": st, "wind": run(b, "wind", tables, lambda p: mk.make_ics(p, [ws], star_metallicity=[0.02])),
+            "wind_mb": run(b, "wind_mb", tables, lambda p: mk.make_ics(p, [ws], alter={"SingleStarBirthMass": [mb], "SingleStarLastWindLogAge": [la0]})),
+            "wind_zero": run(b, "wind_zero", tables, lambda p: mk.make_ics(p, [ws], alter={"SingleStarBirthMass": [0.0], "SingleStarLastWindLogAge": [0.0]})),
+            "ia": run(b, "ia", tables, lambda p: mk.make_ics(p, [st["wd"]])),
+            "ia_done": run(b, "ia_done", tables, lambda p: mk.make_ics(p, [dict(st["wd"], bits=3)]))}
 
 
 def test_runs_complete(base):
@@ -223,6 +249,19 @@ def test_other_type4_gets_the_draw(base):
     assert snap.get("SingleStarDrawnMass", {}).get(oid, 0) == 0  # no record
 
 
+def test_ics_without_drawn_mass_have_no_single_stars(base):
+    """an IC without SingleStarDrawnMass (plain Type 4 particles): no stop, one line, and init.cc's draw as without the flag"""
+    rc, out, log, ids = base["fire"]
+    assert rc == 0 and "Final time=" in log, log[-3000:]
+    assert "INPUT_READ_STELLA_STARS: the ICs have no SingleStarDrawnMass: no Type 4 particle is treated as a single star (2 Type 4" in log
+    snap = by_id(out / "snapshot_000.hdf5")
+    for i, k in zip(ids, ("sn_star", "other")):
+        got, expect = snap["StellarFormationTime"][i], stochastic_age(i, base["stars"][k]["x"])
+        print(f"plain Type 4 {i}: formation time {got!r}, draw {expect!r}")
+        assert got == expect and snap.get("SingleStarDrawnMass", {}).get(i, 0) == 0
+    assert event_rows(out, ids[0]) == []
+
+
 def test_white_dwarf_fires_no_type_ia_at_start(base):
     _, _, wid = base["r0"][3]
     assert event_rows(base["r0"][1], wid) == []
@@ -232,19 +271,23 @@ def test_white_dwarf_fires_no_type_ia_at_start(base):
 
 @pytest.mark.parametrize("case,message", [
     ("no_age", "have no StellarFormationTime dataset"),
-    ("no_drawn_mass", "Type 4 particles have no SingleStarDrawnMass dataset"),
     ("no_birth_z", "have no SingleStarBirthMetallicity dataset"),
     ("negative_age", "have a StellarFormationTime after TimeBegin"),
     ("bad_event_bits", "have SingleStarEventBits other than 0"),
     ("dead_on_arrival", "are alive (SingleStarEventBits 0) but older than their table lifetime"),
+    ("comoving_zero", "have a formation scale factor of zero or below (ComovingIntegrationOn)"),
 ])
 def test_invalid_ics_stop(base, case, message):
     rc, _, log, _ = base["bad"][case]
     assert rc != 0 and message in log and "Reading done" not in log, f"{case}: rc {rc}\n{log[-2000:]}"
 
 
-def test_aged_wind_star_owes_no_past_wind(winds, tables):
-    rc, out, log, ids = winds["wind"]
+@pytest.mark.parametrize("case", ["wind", "wind_zero"])
+def test_aged_wind_star_owes_no_past_wind(winds, tables, case):
+    """wind: ICs without the wind-state datasets; wind_zero: ICs with 0 in both (put back on the track, with one line)"""
+    rc, out, log, ids = winds[case]
+    put_back = "INPUT_READ_STELLA_STARS: 1 living stars with an age had a SingleStarBirthMass or SingleStarLastWindLogAge of 0 or below"
+    assert (put_back in log) == (case == "wind_zero")
     assert rc == 0 and "Final time=" in log, log[-3000:]
     wid, s = ids[0], winds["stars"]["wind_star"]
     tab = Tables(tables)
@@ -288,6 +331,27 @@ def test_type_ia_clock_from_read_age(winds):
     e = event_rows(out, ids[0], 4)
     print("Type Ia rows:", e)
     assert len(e) >= 1 and float(e[0][8]) == 1e51
+
+
+def test_white_dwarf_after_its_type_ia(winds):
+    """event bits 3 (supernova done + white dwarf) are accepted, read back unchanged, and fire nothing under the raised Ia rate"""
+    rc, out, log, ids = winds["ia_done"]
+    assert rc == 0 and "Final time=" in log, log[-3000:]
+    snaps = sorted(out.glob("snapshot_*.hdf5"))
+    bits = [by_id(f)["SingleStarEventBits"][ids[0]] for f in (snaps[0], snaps[-1])]
+    print(f"white dwarf after its Ia: event bits {bits}, rows {event_rows(out, ids[0])}")
+    assert bits == [3, 3] and event_rows(out, ids[0]) == []
+
+
+def test_read_birth_mass_warning(winds):
+    """a read SingleStarBirthMass 0.5 Msun above mass + table wind: one warning line with the difference, the run goes on with it;
+    none where the wind state is derived"""
+    rc, out, log, ids = winds["wind_mb"]
+    assert rc == 0 and "Final time=" in log, log[-3000:]
+    m = re.search(r"INPUT_READ_STELLA_STARS: warning: (\d+) living stars have a SingleStarBirthMass .* by up to (\S+) Msun", log)
+    print("warning:", m and m.group(0))
+    assert m and int(m.group(1)) == 1 and abs(float(m.group(2)) - 0.5) < 1e-4
+    assert "INPUT_READ_STELLA_STARS: warning" not in winds["wind"][2]
 
 
 def test_zero_age_path(tables):
