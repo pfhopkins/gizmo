@@ -9,6 +9,9 @@
 #include "../mesh/gpu_neighbor_list.h"   /* gizmo_motion_bound_raise */
 #include <algorithm>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "../mesh/kernel.h"
 #include "mechanical_fb_types.h"  /* provides struct MechFBGasDelta */
 #include "galsf_gpu_decls.h"      /* mechfb_{alloc,free,run_iterative,fill_call_scalars} prototypes */
@@ -313,16 +316,39 @@ void mechanical_fb_calc_toplevel(void)
        neighbor list across modes. See galaxy_sf/mechfb_loop.{h,cc} (runner-template
        port); the legacy galaxy_sf/mechanical_fb_gpu.cc evaluator has been deleted. */
     {
-        /* Build SUPERSET active list: any star active in ANY mode is included.
-           addFB_evaluate_active_check(ii, -2) with a negative iteration acts as
-           "check all modes" — the fb_loop_iteration<0 branch fires for every
-           event type. Canonical single-predicate form; avoids hard-coding the
-           {-2..3} range in multiple call sites (MechFBSpec::is_active is the
-           runner-side mirror of this same predicate). */
-        int num_active = 0;
-        for(int ii : ActiveParticleList) {
-            if(addFB_evaluate_active_check(ii, -2)) num_active++;
+        /* Build SUPERSET active list in a single OpenMP pass while preserving
+         * exact ActiveParticleList order. */
+        std::vector<int> nl_active_vec;
+        const int n_act = (int) ActiveParticleList.size();
+#ifdef _OPENMP
+        if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act)) {
+            const int nthr = omp_get_max_threads();
+            std::vector<std::vector<int>> t_act((size_t) nthr);
+#pragma omp parallel num_threads(nthr)
+            {
+                const int tid = omp_get_thread_num();
+                auto &my_act = t_act[(size_t) tid];
+#pragma omp for schedule(static)
+                for(int a = 0; a < n_act; a++) {
+                    const int ii = ActiveParticleList[a];
+                    if(addFB_evaluate_active_check(ii, -2)) {my_act.push_back(ii);}
+                }
+            }
+            size_t tot = 0;
+            for(int t = 0; t < nthr; t++) {tot += t_act[(size_t) t].size();}
+            nl_active_vec.reserve(tot);
+            for(int t = 0; t < nthr; t++) {
+                nl_active_vec.insert(nl_active_vec.end(), t_act[(size_t) t].begin(), t_act[(size_t) t].end());
+            }
+        } else
+#endif
+        {
+            for(int a = 0; a < n_act; a++) {
+                const int ii = ActiveParticleList[a];
+                if(addFB_evaluate_active_check(ii, -2)) {nl_active_vec.push_back(ii);}
+            }
         }
+        const int num_active = (int) nl_active_vec.size();
         /* Multi-rank correctness: ghost_prep is collective so all ranks must agree
          * on whether to call it. MPI_Allreduce first; if no rank has any source,
          * every rank skips the mech_fb path entirely (no allocation, no kernel). */
@@ -341,14 +367,9 @@ void mechanical_fb_calc_toplevel(void)
         int deposit_buffer_missing = (LocalGasMechFBInfoTemp == NULL) ? 1 : 0, any_missing = 0;
         MPI_Allreduce(&deposit_buffer_missing, &any_missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(any_missing) { return; }
-        int *nl_active = (int *) mymalloc("mechfb_nl_active",
-            (num_active > 0 ? num_active : 1) * sizeof(int));
-        {int aa = 0; for(int ii : ActiveParticleList) {
-            if(addFB_evaluate_active_check(ii, -2)) nl_active[aa++] = ii;
-        }}
-        mechfb_run_iterative(nl_active, num_active,
-                              LocalGasMechFBInfoTemp, N_gas);
-        myfree(nl_active);
+        int dummy_active = 0;
+        mechfb_run_iterative(num_active > 0 ? nl_active_vec.data() : &dummy_active,
+                              num_active, LocalGasMechFBInfoTemp, N_gas);
     }
 
 
