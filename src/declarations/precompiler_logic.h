@@ -2807,3 +2807,6 @@
 #if defined(HYDRO_KICK_TOTAL_ENERGY_EXACT) && (!defined(HYDRO_MESHLESS_FINITE_MASS) || (defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)) || defined(ENERGY_ENTROPY_SWITCH_IS_ACTIVE) || defined(GENERAL_RELATIVITY))
 #error "HYDRO_KICK_TOTAL_ENERGY_EXACT: MFM kick only; not with the entropy switch, non-split cooling or GR"
 #endif
+#if defined(INPUT_READ_STELLA_STARS) && !defined(GALSF_RESOLVEDISM)
+#error "INPUT_READ_STELLA_STARS reads the single stars of the initial conditions: it needs GALSF_RESOLVEDISM"
+#endif

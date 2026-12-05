@@ -324,6 +324,28 @@ double single_star_eventrates(int i, double dt)
     return 1;
 }
 
+#ifdef INPUT_READ_STELLA_STARS
+/* wind state of single star i read from initial conditions that do not hold it (NaN: dataset absent, read_ic.cc): no wind is owed at the
+   start. A living star with winds has returned the table's cumulative wind up to its present table age, the same reset as a merger
+   product (single_star_mergers.cc), so its first delivery is the table's wind from that age on; otherwise none returned (0 = M_drawn) */
+void single_star_ic_wind_state(int i)
+{
+    int s = single_star_slot(P[i].StarIdx);
+    double la = 0, M_birth = 0;
+#ifdef GALSF_RESOLVEDISM_WINDS
+    if(SingleStars.event_bits[s] == 0) {
+        double logM, logZ; single_star_logMZ(s, &logM, &logZ);
+        double t = single_star_table_age(DMIN(single_star_age_yr(i), single_star_death_age_yr(logM, logZ)), logM, logZ);
+        la = (t > 0) ? single_star_log_table_age(t) : 0;
+        double la_now = isnan(SingleStars.last_wind_log_age[s]) ? la : SingleStars.last_wind_log_age[s];
+        M_birth = P[i].Mass * UNIT_MASS_IN_SOLAR + ((la_now > 0) ? single_star_wind_cumulative(logM, logZ, la_now) : 0);
+    }
+#endif
+    if(isnan(SingleStars.last_wind_log_age[s])) {SingleStars.last_wind_log_age[s] = la;}
+    if(isnan(SingleStars.M_birth[s])) {SingleStars.M_birth[s] = M_birth;}
+}
+#endif
+
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (NUM_LIVE_ELEMENT_SPECIES >= 10)
 /* dust condensed in the event's ejecta (Choban+22 efficiencies), in the species of
    GALSF_ISMDUSTCHEM_MODEL: SN carbon 0.15 of C, silicate 3.5e-4 and iron 1e-3 of the key element; Type Ia iron 5e-3;

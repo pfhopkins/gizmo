@@ -13,6 +13,9 @@
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES)
 #include "../galaxy_sf/stellar_solar_abundances.h"
 #endif
+#ifdef INPUT_READ_STELLA_STARS
+#include "../galaxy_sf/single_star_record.h"
+#endif
 
 
 /*! \file init.c
@@ -311,6 +314,9 @@ void init(void)
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type != 5) /* sink particles have their age read from the IC */
 #endif
+#ifdef INPUT_READ_STELLA_STARS
+            if(!(P[i].Type == 4 && P[i].StarIdx > 0)) /* single stars (a record, from a drawn mass > 0 in the IC: read_ic.cc) keep their IC formation time */
+#endif
             {P[i].StellarAge = 0;}
         }
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
@@ -393,6 +399,9 @@ void init(void)
         if(RestartFlag == 0) {
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type != 5) /* sink particles have their age read from the IC */
+#endif
+#ifdef INPUT_READ_STELLA_STARS
+            if(!(P[i].Type == 4 && P[i].StarIdx > 0)) /* as above: single stars keep their IC formation time */
 #endif
             {static constexpr uint64_t INITIAL_STELLAR_AGE_RNG_SALT = gizmo_loop_rng_salt("initial_stellar_age");
              P[i].StellarAge = -2.0 * All.InitStellarAgeinGyr / (UNIT_TIME_IN_GYR) * particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0);}
@@ -491,6 +500,9 @@ void init(void)
             P[i].Metallicity[0] = All.InitMetallicityinSolar*All.SolarAbundances[0];
 #else
             P[i].Metallicity[0] = 0;
+#endif
+#ifdef INPUT_READ_STELLA_STARS
+            if(P[i].Type == 4 && P[i].StarIdx > 0) {P[i].Metallicity[0] = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];} /* a single star is of its birth metallicity, as at its formation (sfr_collect_gas.cc) */
 #endif
             }
             /* initialize abundance ratios. for now, assume solar. only set the base cooling/tracer species,
