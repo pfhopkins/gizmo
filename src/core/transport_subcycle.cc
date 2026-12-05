@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <cstdint>
+#include <limits>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
@@ -19,7 +21,8 @@
 #include "../hydro/compute_finitevol_faces_functions.h"
 #include "../hydro/hydro_pair_types.h"
 extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
-                               int, int *, int, int64_t *, int *, int64_t, void *, int, double *, struct transport_level_rows);
+                               int, int *, int, int64_t *, int *, int64_t, void *, int, double *,
+                               struct transport_substep_pair_geom *, int64_t, struct transport_level_rows);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -314,20 +317,29 @@ static void transport_gradient_ghost_unpack(int index, const char *src)
 }
 #endif
 
-/* One pair signal speed per entry of the shared CSR, written by the first sub-step and
-   read by the later ones (hydro_accumulate_neighbor). Device memory, held only while the
-   sub-steps of one step run. If any rank cannot hold it, every sub-step solves the
-   Riemann problems again: the same result, at the cost of the solves. */
+/* Per-pair cache held in device memory while the sub-steps of one step run:
+   - Under HYDRO_PAIR_SUBSTEP_CACHED_GEOM: g_substep_geom stores the 64-byte frozen
+     face geometry + signal speed for ONLY the prefix of CSR pairs that execute on
+     later sub-steps (s > 0).
+   - Fallback (or when HYDRO_PAIR_SUBSTEP_CACHED_GEOM is off): g_substep_vsig stores
+     one pair signal speed per CSR entry under GALSF.
+   hydro_evaluate_gpu() always calls Kokkos::fence() before returning, so no device
+   kernel references these buffers when release() runs. */
 static double *g_substep_vsig = NULL;
+static struct transport_substep_pair_geom *g_substep_geom = NULL;
+static int64_t g_substep_geom_pairs = 0;
+static int g_substep_geom_active = 0;
 
-static void transport_substep_vsig_release(void)
+static void transport_substep_cache_release(void)
 {
+    if(g_substep_geom) {gizmo_gpu_free_device(g_substep_geom); g_substep_geom = NULL;}
+    g_substep_geom_pairs = 0;
+    g_substep_geom_active = 0;
     if(g_substep_vsig) {gizmo_gpu_free_device(g_substep_vsig); g_substep_vsig = NULL;}
 }
 
-/* Collective (every rank runs the same sub-steps). Taken only if it and what each sub-step
-   stages for its pair kernel (neighbour list, offsets, active list, outputs) fit in half of
-   this rank's free device memory, so it cannot crowd out the kernel it serves. */
+static int transport_substep_later_row_limit(void);
+
 static void transport_substep_vsig_acquire(void)
 {
     const size_t pairs = (size_t)(gizmo_sym_neighbor_list.total_pairs > 0 ? gizmo_sym_neighbor_list.total_pairs : 1);
@@ -338,7 +350,7 @@ static void transport_substep_vsig_acquire(void)
     int got = g_substep_vsig ? 1 : 0, all_got = 0;
     MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!all_got) {
-        transport_substep_vsig_release();
+        transport_substep_cache_release();
         static int reported = 0;
         if(!reported && !got) {
             reported = 1;
@@ -348,14 +360,64 @@ static void transport_substep_vsig_acquire(void)
     }
 }
 
+/* Collective (every rank runs the same sub-steps). Tries prefix-only pair geometry
+ * cache first when eligible, freeing partials and falling back collectively to
+ * g_substep_vsig (under GALSF) if any rank lacks room or allocation fails. */
+static void transport_substep_cache_acquire(void)
+{
+    transport_substep_cache_release();
+#ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+    {
+        const int n_rows_later = transport_substep_later_row_limit();
+        const int64_t n_pairs_later = (n_rows_later > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_later] : 0;
+        const size_t max_pairs_geom = std::numeric_limits<size_t>::max() / sizeof(struct transport_substep_pair_geom);
+        int overflow = (n_pairs_later < 0 || (size_t)n_pairs_later > max_pairs_geom) ? 1 : 0;
+        const size_t nbytes = overflow ? 0 : ((size_t)n_pairs_later * sizeof(struct transport_substep_pair_geom));
+        const size_t pairs = (size_t)(gizmo_sym_neighbor_list.total_pairs > 0 ? gizmo_sym_neighbor_list.total_pairs : 1);
+        const size_t n_act = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1);
+        const size_t substep_staging = pairs * sizeof(int) + (n_act + 1) * sizeof(int64_t) + n_act * (sizeof(int) + sizeof(struct hydro_data_out));
+        if(nbytes > std::numeric_limits<size_t>::max() - substep_staging) {overflow = 1;}
+
+        int got = 0;
+        if(!overflow) {
+            if(n_pairs_later == 0) {
+                got = 1; /* zero-byte prefix is valid and needs no allocation */
+            } else if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {
+                g_substep_geom = (struct transport_substep_pair_geom *)
+                    gizmo_gpu_alloc_device(nbytes, "transport_substep_geom");
+                got = (g_substep_geom != NULL) ? 1 : 0;
+            }
+        }
+        int all_got = 0;
+        MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(all_got) {
+            g_substep_geom_pairs = n_pairs_later;
+            g_substep_geom_active = 1;
+            return;
+        }
+        transport_substep_cache_release();
+        static int geom_reported = 0;
+        if(!geom_reported && !got) {
+            geom_reported = 1;
+            printf("Transport sub-steps (task %d): no device room for cached pair geometry (%.1f MB for %lld prefix pairs); "
+                   "falling back to standard sub-step path (reported once)\n",
+                   ThisTask, (double) nbytes / (1024. * 1024.), (long long) n_pairs_later);
+        }
+    }
+#endif
+#ifdef GALSF
+    transport_substep_vsig_acquire();
+#endif
+}
+
 /* Collective. The ghost pool could not be refreshed in place: re-import it and rebuild the shared
-   list (charged to the topology), which also drops the stored pair signal speeds. The rows keep their
+   list (charged to the topology), which also drops the stored pair caches. The rows keep their
    order (the list is rebuilt from gizmo_sym_active_indices), so per-cell levels stay valid. */
 static void transport_substep_rebuild_topology(void)
 {
     const double gsl_safety = gizmo_ghost_safety_factor();
     gizmo_gradients_refresh_symlist(gsl_safety, gsl_safety, false, 0, NULL);
-    transport_substep_vsig_release();   /* the rebuilt list indexes different pairs */
+    transport_substep_cache_release();   /* the rebuilt list indexes different pairs */
     cpu_charge(CPU_TRANSPORT_TOPO, measure_time());   /* a rebuilt topology, not a refresh */
 }
 
@@ -609,6 +671,27 @@ int transport_subcycle_round_step(void) {return 1;}
 static int transport_subcycle_last_round(int transport_sub) {return transport_sub == All.Transport_Subcycle_N - 1;}
 #endif
 
+/* Exact upper bound on rows that will execute in any later sub-step (s > 0) of
+ * the current step, clamped to [0, gizmo_sym_num_active]. */
+static int transport_substep_later_row_limit(void)
+{
+    const int n_act = gizmo_sym_num_active;
+    if(n_act <= 0 || All.Transport_Subcycle_N <= 1) {return 0;}
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    const int step = (g_level_round_step > 0) ? g_level_round_step : 1;
+    int max_rows = 0;
+    for(int s = step; s < All.Transport_Subcycle_N; s += step) {
+        int r = transport_level_rows_at(s);
+        if(r < 0) {r = 0;}
+        if(r > n_act) {r = n_act;}
+        if(r > max_rows) {max_rows = r;}
+    }
+    return max_rows;
+#else
+    return n_act;
+#endif
+}
+
 /* ===== PUBLIC ENTRY POINT ===== */
 void transport_subcycle_exchange_fluxes(int transport_sub)
 {
@@ -631,9 +714,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
     later_ok = 1;
-#ifdef GALSF
-    if(transport_sub == 0 && All.Transport_Subcycle_N > 1) {transport_substep_vsig_acquire();}
-#endif
+    if(transport_sub == 0 && All.Transport_Subcycle_N > 1) {transport_substep_cache_acquire();}
 #endif
     if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
     int refreshed = GHOST_REFRESH_OK;
@@ -700,8 +781,14 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
     cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #endif
-#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && defined(GALSF)
-    if(!g_substep_vsig) {later_ok = 0;}
+    const int64_t csr_pairs_now = (n_rows_now == gizmo_sym_num_active)
+        ? gizmo_sym_neighbor_list.total_pairs
+        : gizmo_sym_neighbor_list.offsets[n_rows_now];
+#ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
+    if(g_substep_geom_active && transport_sub > 0 && csr_pairs_now > g_substep_geom_pairs) {later_ok = 0;}
+#ifdef GALSF
+    if(!g_substep_geom_active && !g_substep_vsig) {later_ok = 0;}
+#endif
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
     transport_flux_initial_operations(n_rows_now);
@@ -725,8 +812,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                gizmo_sym_active_indices, n_rows_now,
                                gizmo_sym_neighbor_list.offsets,
                                gizmo_sym_neighbor_list.neighbors,
-                               (n_rows_now == gizmo_sym_num_active) ? gizmo_sym_neighbor_list.total_pairs : gizmo_sym_neighbor_list.offsets[n_rows_now],
-                               (void *)hydro_out, substep_mode, g_substep_vsig, levels_now);
+                               csr_pairs_now,
+                               (void *)hydro_out, substep_mode, g_substep_vsig,
+                               g_substep_geom_active ? g_substep_geom : NULL,
+                               g_substep_geom_active ? g_substep_geom_pairs : 0,
+                               levels_now);
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {ghost_writeback_end_bundle(transport_substep_ghost_writeback_bundle_ptr());}
 
@@ -783,7 +873,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
 
     if(transport_subcycle_last_round(transport_sub)) {
-        transport_substep_vsig_release();
+        transport_substep_cache_release();
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
         transport_level_clear_strides();
 #endif

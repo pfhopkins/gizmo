@@ -24,34 +24,30 @@
 
 #include "../hydro/hydro_pair_types.h"
 
-/* increase numerical diffusion for smoother solutions (akin to
-   slope-limiters ~ 0 model). Original was defined inside the fragment; moving
-   to the function header preserves behaviour for all call sites. */
-#ifndef RT_ENHANCED_NUMERICAL_DIFFUSION
-#define RT_ENHANCED_NUMERICAL_DIFFUSION
-#endif
+/* RT_ENHANCED_NUMERICAL_DIFFUSION default is established in hydro_pair_types.h. */
 
 template <typename LocalT, typename OutT>
 KOKKOS_INLINE_FUNCTION
-void rt_diffusion_explicit_compute_pair(
+void rt_diffusion_explicit_compute_pair_impl(
     const LocalT &local,
     int j,
     struct particle_data *P,
     struct gas_cell_data *CellP,
     const Vec3<MyDouble> &VelPred_j,
     const Vec3<MyDouble> &ParticleVel_j,
-    const struct kernel_hydra &kernel,
+    const struct kernel_hydra *kernel_ptr,
     double rinv,
     const Vec3<double> &Face_Area_Vec,
     double Face_Area_Norm,
     double V_i, double V_j,
     double Particle_Size_i, double Particle_Size_j,
-    double face_vel_i, double face_vel_j,
+    double half_dfvel,
     const double *tau_c_i,
     double dt_hydrostep,
     OutT &out)
 {
 #if defined(RT_SOLVER_EXPLICIT) && !defined(RT_EVOLVE_INTENSITIES)
+    (void)ParticleVel_j; (void)kernel_ptr; (void)rinv; (void)tau_c_i;
     int k;
     double c_light_eff = C_LIGHT_CODE_REDUCED;
     double rsol_corr   = RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS;
@@ -81,8 +77,8 @@ void rt_diffusion_explicit_compute_pair(
         double cmag=0., grad_norm=0, grad_dot_x_ij=0.0;
         for(k=0; k<3; k++) {
             double grad = 0.5 * (local.Gradients.Rad_E_gamma_ET[k_freq][k] + CellP[j].Gradients.Rad_E_gamma_ET[k_freq][k]);
-            double grad_direct = d_scalar * kernel.dp[k] * rinv * rinv;
-            grad_dot_x_ij += grad * kernel.dp[k];
+            double grad_direct = d_scalar * kernel_ptr->dp[k] * rinv * rinv;
+            grad_dot_x_ij += grad * kernel_ptr->dp[k];
             grad = MINMOD_G(grad, grad_direct);
 #if defined(GALSF) || defined(COOLING) || defined(SINK_PARTICLES)
             double grad_direct_vs_abs_fac = 2.0;
@@ -97,8 +93,8 @@ void rt_diffusion_explicit_compute_pair(
         cmag *= -conduction_wt;
 
         double v_eff_touse = DMIN(c_light_eff, kappa_ij / DMIN(Particle_Size_i, Particle_Size_j));
-        double c_hll = DMIN(0.5*fabs(face_vel_i - face_vel_j) + v_eff_touse, c_light_eff);
-        double q = 0.5 * c_hll * kernel.r * All.cf_atime / fabs(1.e-37 + kappa_ij);
+        double c_hll = DMIN(half_dfvel + v_eff_touse, c_light_eff);
+        double q = 0.5 * c_hll * kernel_ptr->r * All.cf_atime / fabs(1.e-37 + kappa_ij);
         q = (0.2 + q) / (0.2 + q + q*q);
         double d_scalar_tmp = d_scalar - grad_dot_x_ij;
         double d_scalar_hll = MINMOD(d_scalar, d_scalar_tmp) * All.cf_a3inv;
@@ -177,13 +173,12 @@ void rt_diffusion_explicit_compute_pair(
     const double inv_dt = 1.0 / dt_hydrostep;
     const double L_min = DMIN(Particle_Size_i, Particle_Size_j);
     const double inv_L_min = 1.0 / L_min;
-    const double half_dfvel = 0.5 * fabs(face_vel_i - face_vel_j);
     const double f_direct_max_prefac = 0.25 * DMIN(V_i_phys, V_j_phys) * inv_dt;
     const Vec3<double> rsol_v_frame = rsol_corr * v_frame;
     const double rho_j_phys = CellP[j].Density * All.cf_a3inv;
 #ifdef RT_M1_SECONDORDER
     double dist_rt_i[3], dist_rt_j[3];
-    for(k=0; k<3; k++) { dist_rt_i[k] = -0.5 * kernel.dp[k]; dist_rt_j[k] = 0.5 * kernel.dp[k]; }
+    for(k=0; k<3; k++) { dist_rt_i[k] = -0.5 * kernel_ptr->dp[k]; dist_rt_j[k] = 0.5 * kernel_ptr->dp[k]; }
 #endif
     for(int k_freq=0; k_freq<N_RT_FREQ_BINS; k_freq++)
     {
@@ -286,22 +281,22 @@ void rt_diffusion_explicit_compute_pair(
 #else
         double tau_c_j = Particle_Size_j * CellP[j].Rad_Kappa[k_freq] * rho_j_phys;
         double hll_corr = 1. / (1. + 1.5 * DMAX(tau_c_i[k_freq], tau_c_j));
-        double q = 0.5 * c_hll * (kernel.r * All.cf_atime) / fabs(MIN_REAL_NUMBER + kappa_ij);
+        double q = 0.5 * c_hll * (kernel_ptr->r * All.cf_atime) / fabs(MIN_REAL_NUMBER + kappa_ij);
         q = (0.2 + q) / (0.2 + q + q*q);
         double renormerFAC = DMIN(1., fabs(cos_theta_face_flux * cos_theta_face_flux * q * hll_corr));
         double RTopticaldepth = L_min * c_light_eff / kappa_ij;
         double reductionfactor = sqrt((1.0 - exp(-RTopticaldepth * RTopticaldepth))) / RTopticaldepth;
         double reducedcM1 = reductionfactor * c_light_eff / sqrt(3.0);
-        v_eff_touse = DMAX(reducedcM1, 2. * kernel.vsig);
+        v_eff_touse = DMAX(reducedcM1, 2. * kernel_ptr->vsig);
         c_hll = DMIN(half_dfvel + v_eff_touse, c_light_eff);
         hll_corr = 1. / (1. + 1.5 * v_eff_touse * DMAX(Particle_Size_j / kappa_j, Particle_Size_i / kappa_i));
-        q = 0.5 * c_hll * (kernel.r * All.cf_atime) / fabs(MIN_REAL_NUMBER + kappa_ij);
+        q = 0.5 * c_hll * (kernel_ptr->r * All.cf_atime) / fabs(MIN_REAL_NUMBER + kappa_ij);
         q = (0.2 + q) / (0.2 + q + q*q);
         renormerFAC = DMIN(1., fabs(cos_theta_face_flux * cos_theta_face_flux * q * hll_corr));
 #ifndef RT_M1_SECONDORDER
         double scalar_jr = scalar_j, scalar_ir = scalar_i, d_scalar_hll = d_scalar, d_scalar_ij = 0;
-        scalar_jr += 0.5 * dot(kernel.dp, local.Gradients.Rad_E_gamma_ET[k_freq]) * All.cf_a3inv;
-        scalar_ir -= 0.5 * dot(kernel.dp, CellP[j].Gradients.Rad_E_gamma_ET[k_freq]) * All.cf_a3inv;
+        scalar_jr += 0.5 * dot(kernel_ptr->dp, local.Gradients.Rad_E_gamma_ET[k_freq]) * All.cf_a3inv;
+        scalar_ir -= 0.5 * dot(kernel_ptr->dp, CellP[j].Gradients.Rad_E_gamma_ET[k_freq]) * All.cf_a3inv;
         d_scalar_ij = scalar_ir - scalar_jr;
         if((d_scalar_ij * d_scalar > 0) && (fabs(d_scalar_ij) < fabs(d_scalar))) { d_scalar_hll = d_scalar_ij; }
         d_scalar = d_scalar_hll;
@@ -393,10 +388,37 @@ void rt_diffusion_explicit_compute_pair(
 #endif
 #else
     (void)local; (void)j; (void)P; (void)CellP; (void)VelPred_j; (void)ParticleVel_j;
-    (void)kernel; (void)rinv; (void)Face_Area_Vec; (void)Face_Area_Norm;
+    (void)kernel_ptr; (void)rinv; (void)Face_Area_Vec; (void)Face_Area_Norm;
     (void)V_i; (void)V_j; (void)Particle_Size_i; (void)Particle_Size_j;
-    (void)face_vel_i; (void)face_vel_j; (void)tau_c_i; (void)dt_hydrostep; (void)out;
+    (void)half_dfvel; (void)tau_c_i; (void)dt_hydrostep; (void)out;
 #endif /* RT_SOLVER_EXPLICIT && !RT_EVOLVE_INTENSITIES */
+}
+
+template <typename LocalT, typename OutT>
+KOKKOS_INLINE_FUNCTION
+void rt_diffusion_explicit_compute_pair(
+    const LocalT &local,
+    int j,
+    struct particle_data *P,
+    struct gas_cell_data *CellP,
+    const Vec3<MyDouble> &VelPred_j,
+    const Vec3<MyDouble> &ParticleVel_j,
+    const struct kernel_hydra &kernel,
+    double rinv,
+    const Vec3<double> &Face_Area_Vec,
+    double Face_Area_Norm,
+    double V_i, double V_j,
+    double Particle_Size_i, double Particle_Size_j,
+    double face_vel_i, double face_vel_j,
+    const double *tau_c_i,
+    double dt_hydrostep,
+    OutT &out)
+{
+    rt_diffusion_explicit_compute_pair_impl(
+        local, j, P, CellP, VelPred_j, ParticleVel_j,
+        &kernel, rinv, Face_Area_Vec, Face_Area_Norm,
+        V_i, V_j, Particle_Size_i, Particle_Size_j,
+        0.5 * fabs(face_vel_i - face_vel_j), tau_c_i, dt_hydrostep, out);
 }
 
 #endif /* RT_DIFFUSION_EXPLICIT_FUNCTIONS_H */

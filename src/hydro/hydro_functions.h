@@ -103,7 +103,8 @@ void hydro_accumulate_neighbor(
     struct particle_data *P, struct gas_cell_data *CellP,
     int *TimeBinActive_arr, int *NeedToWakeup_flag,
     unsigned char *WakeupDirty_arr, int substep_mode, double *substep_vsig,
-    const struct hydro_row_precomp &precomp)
+    const struct hydro_row_precomp &precomp,
+    struct transport_substep_pair_geom *substep_geom = nullptr)
 {
     int k;
     if(P[j].Mass <= 0) return;
@@ -393,6 +394,18 @@ void hydro_accumulate_neighbor(
                                          mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out, substep_mode);
     }
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_vsig) {*substep_vsig = kernel.vsig;}
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_geom) {
+        if(Face_Area_Norm > 0) {
+            substep_geom->Face_Area_Vec[0] = Face_Area_Vec[0];
+            substep_geom->Face_Area_Vec[1] = Face_Area_Vec[1];
+            substep_geom->Face_Area_Vec[2] = Face_Area_Vec[2];
+            substep_geom->half_dfvel       = 0.5 * fabs(face_vel_i - face_vel_j);
+            substep_geom->vsig             = kernel.vsig;
+            substep_geom->r                = kernel.r;
+            substep_geom->Particle_Size_j  = Particle_Size_j;
+            substep_geom->Face_Area_Norm   = Face_Area_Norm;
+        }
+    }
     if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER && substep_vsig) {kernel.vsig = *substep_vsig;} /* S_M is not solved on later sub-steps: the
        cosmic-ray pair term's Face_DivVel_ForAdOps, its only use, is not kept from a sub-step */
 #endif
@@ -653,5 +666,124 @@ void hydro_accumulate_neighbor(
 
 }
 
+
+#ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+/* Narrow per-active input/output PODs for later transport sub-steps (s > 0)
+ * replaying cached pair geometry. Every field read by cosmic_ray_diffusion and
+ * rt_diffusion_explicit under HYDRO_PAIR_SUBSTEP_CACHED_GEOM is enumerated here
+ * so omitted fields cannot compile. */
+struct transport_substep_local {
+#if defined(RT_SOLVER_EXPLICIT) && defined(SHEARING_BOX)
+    Vec3<MyDouble> Pos;
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    Vec3<MyFloat> Vel;
+#endif
+    MyFloat Mass;
+    MyFloat dt_hydrostep_i;
+#if defined(RT_SOLVER_EXPLICIT) && defined(SINK_WIND_SPAWN)
+    MyFloat ConditionNumber;
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    MyDouble Rad_E_gamma[N_RT_FREQ_BINS];
+    MyDouble RT_DiffusionCoeff[N_RT_FREQ_BINS];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    SymmetricTensor2<MyDouble> ET[N_RT_FREQ_BINS];
+#endif
+    Vec3<MyDouble> Rad_Flux[N_RT_FREQ_BINS];
+#ifdef RT_INFRARED
+    MyDouble Radiation_Temperature;
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    MyDouble CosmicRayPressure[N_CR_PARTICLE_BINS];
+    MyDouble CosmicRayDiffusionCoeff[N_CR_PARTICLE_BINS];
+    Vec3<MyDouble> CosmicRayFlux[N_CR_PARTICLE_BINS];
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    MyDouble CR_number_to_energy_ratio[N_CR_PARTICLE_BINS];
+#endif
+#endif
+};
+
+struct transport_substep_out {
+#if defined(RT_SOLVER_EXPLICIT)
+#if defined(RT_EVOLVE_ENERGY)
+    MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_INFRARED)
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR;
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    MyDouble DtCosmicRayEnergy[N_CR_PARTICLE_BINS];
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    MyDouble DtCosmicRay_Number_in_Bin[N_CR_PARTICLE_BINS];
+#endif
+#endif
+#if !defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID)
+    int _unused_pad;
+#endif
+};
+
+/* Cached-geometry later transport sub-step pair evaluation: replays the frozen
+ * face geometry and Riemann signal speed from sub-step 0 without recomputing
+ * separation vectors, kernels, finite-volume faces, or Riemann/HLL setup. */
+KOKKOS_INLINE_FUNCTION
+void hydro_accumulate_neighbor_substep_cached(
+    const struct transport_substep_local &local,
+    struct transport_substep_out &out,
+    int j, double V_i, double Particle_Size_i,
+    const struct transport_substep_pair_geom &geom,
+    struct particle_data *P, struct gas_cell_data *CellP)
+{
+    if(!(geom.Face_Area_Norm > 0.0)) {return;}
+    if(P[j].Mass <= 0 || CellP[j].Density <= 0) {return;}
+
+    double dt_hydrostep = DMAX((double)local.dt_hydrostep_i, get_particle_timestep_in_physical(j, P));
+#ifdef TRANSPORT_SUBCYCLE
+    dt_hydrostep *= All.Transport_Subcycle_dt_fraction;
+#endif
+    const double V_j = (double)P[j].Mass / (double)CellP[j].Density;
+    const Vec3<double> Face_Area_Vec(geom.Face_Area_Vec[0], geom.Face_Area_Vec[1], geom.Face_Area_Vec[2]);
+
+#ifdef COSMIC_RAY_FLUID
+    {
+        double CosmicRayPressure_j[N_CR_PARTICLE_BINS];
+        const double cr_inv_vol_j = (CellP[j].Mass > 0 && CellP[j].Density > 0) ? (CellP[j].Density / CellP[j].Mass) : 0.0;
+        for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+            double ecr_j = CellP[j].CosmicRayEnergyPred[k];
+            CosmicRayPressure_j[k] = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_j * cr_inv_vol_j) : 0.0;
+        }
+        const Vec3<MyDouble> zero_vel = {};
+        const Vec3<double> zero_bhat = {};
+        cosmic_ray_diffusion_compute_pair_impl<true>(
+            local, j, P, CellP, zero_vel,
+            geom.r, geom.vsig, 0.0, 0.0, 0.0,
+            Face_Area_Vec, geom.Face_Area_Norm, V_i, V_j,
+            Particle_Size_i, geom.Particle_Size_j,
+            geom.half_dfvel, 0.0, 0.0, 0.0,
+            CosmicRayPressure_j, zero_bhat, dt_hydrostep, nullptr, out);
+    }
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    {
+        Vec3<MyDouble> VelPred_j = CellP[j].VelPred;
+#ifdef SHEARING_BOX
+        NGB_SHEARBOX_BOUNDARY_VELCORR_(local.Pos, P[j].Pos, VelPred_j, -1);
+#endif
+        const Vec3<MyDouble> zero_pvel = {};
+        rt_diffusion_explicit_compute_pair_impl(
+            local, j, P, CellP, VelPred_j, zero_pvel,
+            nullptr, 0.0, Face_Area_Vec, geom.Face_Area_Norm,
+            V_i, V_j, Particle_Size_i, geom.Particle_Size_j,
+            geom.half_dfvel, nullptr, dt_hydrostep, out);
+    }
+#endif
+    (void)local; (void)out; (void)V_i; (void)Particle_Size_i; (void)dt_hydrostep; (void)V_j; (void)Face_Area_Vec;
+}
+#endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */
 
 #endif /* HYDRO_FUNCTIONS_H */
