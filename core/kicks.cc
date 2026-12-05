@@ -827,6 +827,7 @@ void apply_special_boundary_conditions(int i, double mass_for_dp, int mode, inte
         if((lower_hit && outflow_lower) || (upper_hit && outflow_upper))
         {
             ESTEP_BOOK(EBK_OUTFLOW, -estep_cell_energy(i)); /* energy leaving through the outflow boundary */
+            ESTEP_BOOK(EBK_OUTFLOW_POT, -estep_cell_pot_energy(i)); /* and its potential energy (stale Phi: first order) */
             mbary_book_outflow(i);
             P[i].Mass=0; if(P[i].Type==0) {CellP[i].Mass=0;} if(mode==1) {P[i].dp[0]=P[i].dp[1]=P[i].dp[2]=0;}
 #pragma omp atomic write
