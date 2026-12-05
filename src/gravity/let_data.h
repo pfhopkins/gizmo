@@ -473,7 +473,7 @@ let_exchange_status_t let_run_exchange(long long *foreign_needed_out);
  *  in place (caller may re-run the walk immediately), or 0 if a full tree rebuild
  *  is required (e.g. shortfall list overflow, insufficient foreign headroom, or
  *  unpatchable target). */
-int let_patch_shortfalls(long long *nodes_added_global_out);
+int let_patch_shortfalls(long long *nodes_added_global_out, long long *roots_patched_global_out);
 
 /*! Notify the LET patch provenance tracker that local particle slots in the standing
  *  tree were swapped or removed (MAINTAIN_TREE_IN_REARRANGE), invalidating cached

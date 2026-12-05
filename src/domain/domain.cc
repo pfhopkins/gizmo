@@ -2382,28 +2382,28 @@ void domain_exchange(void)
        * 32 partner transfers concurrently while preserving exact tag/peer matching. Any rare
        * single-pair message exceeding the agreed single-call byte cap falls back to chunked Sendrecv. */
       const size_t max_nb_bytes = (size_t) cap_min;
-      const int shift_window = 32;
-      std::vector<MPI_Request> reqs;
-      reqs.reserve((size_t) shift_window * 10);
+      constexpr int shift_window = 32;
+      MPI_Request reqs[shift_window * 10];
+      int nreqs = 0;
       int any_oversized = 0;
 
       auto post_irecv = [&](void *buf, size_t bytes, int src, int tag) {
           if(bytes == 0) {return;}
           if(bytes > max_nb_bytes) {any_oversized = 1; return;}
-          reqs.push_back(MPI_REQUEST_NULL);
-          MPI_Irecv(buf, (int) bytes, MPI_BYTE, src, tag, MPI_COMM_WORLD, &reqs.back());
+          reqs[nreqs] = MPI_REQUEST_NULL;
+          MPI_Irecv(buf, (int) bytes, MPI_BYTE, src, tag, MPI_COMM_WORLD, &reqs[nreqs++]);
       };
       auto post_isend = [&](void *buf, size_t bytes, int dst, int tag) {
           if(bytes == 0) {return;}
           if(bytes > max_nb_bytes) {any_oversized = 1; return;}
-          reqs.push_back(MPI_REQUEST_NULL);
-          MPI_Isend(buf, (int) bytes, MPI_BYTE, dst, tag, MPI_COMM_WORLD, &reqs.back());
+          reqs[nreqs] = MPI_REQUEST_NULL;
+          MPI_Isend(buf, (int) bytes, MPI_BYTE, dst, tag, MPI_COMM_WORLD, &reqs[nreqs++]);
       };
 
       for(int s0 = 1; s0 < NTask; s0 += shift_window)
         {
           const int s1 = (s0 + shift_window < NTask) ? (s0 + shift_window) : NTask;
-          reqs.clear();
+          nreqs = 0;
           for(int sh = s0; sh < s1; sh++)
             {
               const int src = (ThisTask - sh + NTask) % NTask;
@@ -2422,7 +2422,7 @@ void domain_exchange(void)
               post_isend(partBuf + offset[dst],     (size_t) count[dst]     * sizeof(struct particle_data), dst, TAG_PDATA);
               post_isend(keyBuf + offset[dst],      (size_t) count[dst]     * sizeof(peanokey),             dst, TAG_KEY);
             }
-          if(!reqs.empty()) {MPI_Waitall((int) reqs.size(), reqs.data(), MPI_STATUSES_IGNORE);}
+          if(nreqs > 0) {MPI_Waitall(nreqs, reqs, MPI_STATUSES_IGNORE);}
         }
 
       if(any_oversized)

@@ -557,19 +557,20 @@ gravity_walk_attempt:
              * first pass instead of at the second. */
             int all_unrepairable = (total[2] >= total[0]);
             /* Fast path: patch only the missing foreign subtrees in place from their owning ranks
-             * before falling back to a global full-drift + full-tree rebuild. */
-            if(!all_unrepairable && gravity_let_repair_attempts == 0 && gravity_let_patch_attempts < gravity_let_patch_max)
+             * before falling back to a global full-drift + full-tree rebuild. Skip patching whenever
+             * any rank encountered an unshippable subtree (total[2] > 0), which patching cannot fix. */
+            if(total[2] == 0 && gravity_let_repair_attempts == 0 && gravity_let_patch_attempts < gravity_let_patch_max)
             {
                 const double t_patch_start = my_second();
                 const double child0_patch = CPU_ChildCharged;
-                long long patched_nodes = 0;
-                if(let_patch_shortfalls(&patched_nodes))
+                long long patched_nodes = 0, patched_roots = 0;
+                if(let_patch_shortfalls(&patched_nodes, &patched_roots))
                 {
                     gravity_let_patch_attempts++;
                     if(ThisTask == 0)
                     {
-                        printf("LET targeted patch (%d/%d): patched %lld missing node(s) across %lld of %d ranks in place (+%lld imported nodes).\n",
-                               gravity_let_patch_attempts, gravity_let_patch_max, total[0], total[1], NTask, patched_nodes);
+                        printf("LET targeted patch (%d/%d): patched %lld truncated node(s) (%lld encounter(s)) across %lld of %d ranks in place (+%lld imported nodes).\n",
+                               gravity_let_patch_attempts, gravity_let_patch_max, patched_roots, total[0], total[1], NTask, patched_nodes);
                         fflush(stdout);
                     }
                     gravity_clear_incomplete_import();

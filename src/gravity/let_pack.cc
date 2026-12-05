@@ -3617,9 +3617,10 @@ static int let_patch_emit_internal_child(int c, const struct DriftKickTableView 
     return 1;
 }
 
-extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
+extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long *roots_patched_global_out)
 {
     if(nodes_added_global_out) {*nodes_added_global_out = 0;}
+    if(roots_patched_global_out) {*roots_patched_global_out = 0;}
     if(NTask <= 1) {return 0;}
 
     struct gpu_gravity_tree_soa_t *mirror = gpu_gravity_tree_soa();
@@ -3630,71 +3631,105 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
     const int n_local = gravity_get_incomplete_import_nodes(local_nodes, 512, &overflow);
     if(overflow || (gravity_incomplete_import_count() > 0 && n_local == 0)) {local_ok = 0;}
 
-    std::vector<std::vector<struct LETPatchRequest>> req_by_sender((size_t) NTask);
-    if(local_ok)
+    std::vector<std::vector<struct LETPatchRequest>> req_by_sender;
+    std::vector<int> req_scnt, req_rcnt, req_sdis, req_rdis;
+    try
     {
-        for(int k = 0; k < n_local; k++)
+        req_by_sender.resize((size_t) NTask);
+        req_scnt.assign((size_t) NTask, 0);
+        req_rcnt.assign((size_t) NTask, 0);
+        req_sdis.assign((size_t) NTask, 0);
+        req_rdis.assign((size_t) NTask, 0);
+        if(local_ok)
         {
-            const int no = local_nodes[k];
-            if(no >= All.TreeNodeIndexBase + MaxNodes && no < All.TreeNodeIndexBase + MaxNodes + Numforeignnodes)
+            for(int k = 0; k < n_local; k++)
             {
-                const int foff = no - (All.TreeNodeIndexBase + MaxNodes);
-                if(ForeignLeafTag[foff] != LET_LEAF_TAG_TRUNCATED_AGGREGATE) {local_ok = 0; break;}
-                const int sender = let_foreign_sender_rank(no);
-                const int rid = (foff < (int) g_foreign_remote_id.size()) ? g_foreign_remote_id[(size_t) foff] : INT_MIN;
-                if(sender < 0 || sender >= NTask || sender == ThisTask || rid == INT_MIN) {local_ok = 0; break;}
-                if(rid >= 0 && (rid < All.TreeNodeIndexBase || rid >= All.TreeNodeIndexBase + MaxNodes)) {local_ok = 0; break;}
-                struct LETPatchRequest req = {no, rid, 0, 0};
-                req_by_sender[(size_t) sender].push_back(req);
-            }
-            else if(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes
-                    && (Nodes[no].u.d.bitflags & (1u << BITFLAG_SUBTREE_NOT_IMPORTED)))
-            {
-                /* O(1) node-to-topleaf lookup cached per treebuild generation (built lazily on first
-                 * top-leaf shortfall so normal steps pay zero overhead). */
-                static long g_tl_lookup_gen = -1;
-                static std::vector<int> g_node_to_topleaf;
-                const long cur_gen = force_treebuild_generation();
-                if(g_tl_lookup_gen != cur_gen || (int) g_node_to_topleaf.size() < NTopnodes)
+                const int no = local_nodes[k];
+                if(no >= All.TreeNodeIndexBase + MaxNodes && no < All.TreeNodeIndexBase + MaxNodes + Numforeignnodes)
                 {
-                    g_node_to_topleaf.assign((size_t)(NTopnodes > 0 ? NTopnodes : 1), -1);
-                    for(int t = 0; t < NTopleaves; t++)
-                    {
-                        const int off = DomainNodeIndex[t] - All.TreeNodeIndexBase;
-                        if(off >= 0 && off < NTopnodes) {g_node_to_topleaf[(size_t) off] = t;}
-                    }
-                    g_tl_lookup_gen = cur_gen;
+                    const int foff = no - (All.TreeNodeIndexBase + MaxNodes);
+                    if(ForeignLeafTag[foff] != LET_LEAF_TAG_TRUNCATED_AGGREGATE) {local_ok = 0; break;}
+                    const int sender = let_foreign_sender_rank(no);
+                    const int rid = (foff < (int) g_foreign_remote_id.size()) ? g_foreign_remote_id[(size_t) foff] : INT_MIN;
+                    if(sender < 0 || sender >= NTask || sender == ThisTask || rid == INT_MIN) {local_ok = 0; break;}
+                    if(rid >= 0 && (rid < All.TreeNodeIndexBase || rid >= All.TreeNodeIndexBase + MaxNodes)) {local_ok = 0; break;}
+                    struct LETPatchRequest req = {no, rid, 0, 0};
+                    req_by_sender[(size_t) sender].push_back(req);
                 }
-                const int off = no - All.TreeNodeIndexBase;
-                const int found_tl = (off >= 0 && off < (int) g_node_to_topleaf.size()) ? g_node_to_topleaf[(size_t) off] : -1;
-                if(found_tl < 0 || DomainTask[found_tl] < 0 || DomainTask[found_tl] >= NTask || DomainTask[found_tl] == ThisTask)
+                else if(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes
+                        && (Nodes[no].u.d.bitflags & (1u << BITFLAG_SUBTREE_NOT_IMPORTED)))
+                {
+                    /* O(1) node-to-topleaf lookup cached per treebuild generation (built lazily on first
+                     * top-leaf shortfall so normal steps pay zero overhead). */
+                    static long g_tl_lookup_gen = -1;
+                    static std::vector<int> g_node_to_topleaf;
+                    const long cur_gen = force_treebuild_generation();
+                    if(g_tl_lookup_gen != cur_gen || (int) g_node_to_topleaf.size() < NTopnodes)
+                    {
+                        g_node_to_topleaf.assign((size_t)(NTopnodes > 0 ? NTopnodes : 1), -1);
+                        for(int t = 0; t < NTopleaves; t++)
+                        {
+                            const int off = DomainNodeIndex[t] - All.TreeNodeIndexBase;
+                            if(off >= 0 && off < NTopnodes) {g_node_to_topleaf[(size_t) off] = t;}
+                        }
+                        g_tl_lookup_gen = cur_gen;
+                    }
+                    const int off = no - All.TreeNodeIndexBase;
+                    const int found_tl = (off >= 0 && off < (int) g_node_to_topleaf.size()) ? g_node_to_topleaf[(size_t) off] : -1;
+                    if(found_tl < 0 || DomainTask[found_tl] < 0 || DomainTask[found_tl] >= NTask || DomainTask[found_tl] == ThisTask)
+                    {
+                        local_ok = 0; break;
+                    }
+                    struct LETPatchRequest req = {no, found_tl, 1, 0};
+                    req_by_sender[(size_t) DomainTask[found_tl]].push_back(req);
+                }
+                else
                 {
                     local_ok = 0; break;
                 }
-                struct LETPatchRequest req = {no, found_tl, 1, 0};
-                req_by_sender[(size_t) DomainTask[found_tl]].push_back(req);
-            }
-            else
-            {
-                local_ok = 0; break;
             }
         }
+    }
+    catch(const std::bad_alloc &)
+    {
+        local_ok = 0;
     }
 
     int global_ok = 0;
     MPI_Allreduce(&local_ok, &global_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!global_ok) {return 0;}
 
-    /* Exchange patch requests */
-    std::vector<int> req_scnt((size_t) NTask, 0), req_rcnt((size_t) NTask, 0);
-    std::vector<int> req_sdis((size_t) NTask, 0), req_rdis((size_t) NTask, 0);
+    /* Exchange patch request counts */
     int req_stot = 0, req_rtot = 0;
     for(int r = 0; r < NTask; r++) {req_scnt[(size_t) r] = (int) req_by_sender[(size_t) r].size(); req_sdis[(size_t) r] = req_stot; req_stot += req_scnt[(size_t) r];}
     MPI_Alltoall(req_scnt.data(), 1, MPI_INT, req_rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
     for(int r = 0; r < NTask; r++) {req_rdis[(size_t) r] = req_rtot; req_rtot += req_rcnt[(size_t) r];}
 
-    std::vector<struct LETPatchRequest> req_sbuf((size_t)(req_stot > 0 ? req_stot : 1));
-    std::vector<struct LETPatchRequest> req_rbuf((size_t)(req_rtot > 0 ? req_rtot : 1));
+    /* Pre-allocate request exchange buffers and reply containers before collective Alltoallv. */
+    std::vector<struct LETPatchRequest> req_sbuf, req_rbuf;
+    std::vector<std::vector<struct LETNodeWire>> reply_wires;
+    std::vector<std::vector<struct LETPatchHeader>> reply_hdrs;
+    std::vector<int> w_scnt, w_rcnt, w_sdis, w_rdis;
+    std::vector<int> h_scnt, h_rcnt, h_sdis, h_rdis;
+    int req_buf_ok = 1;
+    try
+    {
+        req_sbuf.resize((size_t)(req_stot > 0 ? req_stot : 1));
+        req_rbuf.resize((size_t)(req_rtot > 0 ? req_rtot : 1));
+        reply_wires.resize((size_t) NTask);
+        reply_hdrs.resize((size_t) NTask);
+        w_scnt.assign((size_t) NTask, 0); w_rcnt.assign((size_t) NTask, 0);
+        w_sdis.assign((size_t) NTask, 0); w_rdis.assign((size_t) NTask, 0);
+        h_scnt.assign((size_t) NTask, 0); h_rcnt.assign((size_t) NTask, 0);
+        h_sdis.assign((size_t) NTask, 0); h_rdis.assign((size_t) NTask, 0);
+    }
+    catch(const std::bad_alloc &)
+    {
+        req_buf_ok = 0;
+    }
+    MPI_Allreduce(&req_buf_ok, &global_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!global_ok) {return 0;}
+
     for(int r = 0; r < NTask; r++)
     {
         if(req_scnt[(size_t) r] > 0)
@@ -3710,107 +3745,109 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
     /* Fulfill each incoming request on the owning rank */
     const struct DriftKickTableView patch_tables = drift_kick_table_view_host();
     const int max_wires_per_sender = 8192;
-    std::vector<std::vector<struct LETNodeWire>> reply_wires((size_t) NTask);
-    std::vector<std::vector<struct LETPatchHeader>> reply_hdrs((size_t) NTask);
     int sender_ok = 1;
     int sender_total_wires = 0;
-    for(int r = 0; r < NTask && sender_ok; r++)
+    try
     {
-        for(int q = 0; q < req_rcnt[(size_t) r] && sender_ok; q++)
+        for(int r = 0; r < NTask && sender_ok; r++)
         {
-            const struct LETPatchRequest &req = req_rbuf[(size_t)(req_rdis[(size_t) r] + q)];
-            auto &wvec = reply_wires[(size_t) r];
-            const int base_off = (int) wvec.size();
-            std::vector<struct LETNodeWire> sub;
+            for(int q = 0; q < req_rcnt[(size_t) r] && sender_ok; q++)
+            {
+                const struct LETPatchRequest &req = req_rbuf[(size_t)(req_rdis[(size_t) r] + q)];
+                auto &wvec = reply_wires[(size_t) r];
+                const int base_off = (int) wvec.size();
+                std::vector<struct LETNodeWire> sub;
 
-            if(!req.is_topleaf && req.remote_id < 0)
-            {
-#if TREE_LEAF_BUCKET_SIZE > 1
-                /* Reject cached particle-head bucket ids if particle slots were rearranged
-                 * in place (MAINTAIN_TREE_IN_REARRANGE) after this LET was exported. */
-                if(g_let_slot_rearrange_epoch != g_let_export_slot_epoch) {sender_ok = 0; break;}
-                const int head = -1 - req.remote_id;
-                if(head < 0 || head >= All.TreeParticleSlots) {sender_ok = 0; break;}
-                const int parent = Father[head];
-                if(parent < All.TreeNodeIndexBase || parent >= All.TreeNodeIndexBase + MaxNodes) {sender_ok = 0; break;}
-                int slot = -1, boundary = -1;
-                int member_idx[TREE_LEAF_BUCKET_SIZE];
-                const int nm = let_bucket_members(parent, head, Nodes[parent].u.d.sibling, &slot, &boundary, member_idx);
-                if(nm < 1 || sender_total_wires + nm > max_wires_per_sender) {sender_ok = 0; break;}
-                for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; break;}}
-#else
-                sender_ok = 0; break;
-#endif
-            }
-            else
-            {
-                const int no = req.is_topleaf
-                    ? ((req.remote_id >= 0 && req.remote_id < NTopleaves) ? DomainNodeIndex[req.remote_id] : -1)
-                    : req.remote_id;
-                if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) {sender_ok = 0; break;}
-                const int sib_term = Nodes[no].u.d.sibling;
-                int child = Nodes[no].u.d.nextnode;
-                if(child < 0 || child == sib_term) {sender_ok = 0; break;}
-                while(child != sib_term && child >= 0)
+                if(!req.is_topleaf && req.remote_id < 0)
                 {
-                    if(child < All.TreeParticleSlots)
-                    {
 #if TREE_LEAF_BUCKET_SIZE > 1
-                        int slot = -1, boundary = -1;
-                        int member_idx[TREE_LEAF_BUCKET_SIZE];
-                        const int nm = let_bucket_members(no, child, sib_term, &slot, &boundary, member_idx);
-                        if(nm < 0) {sender_ok = 0; break;}
-                        if(nm >= 2)
-                        {
-                            if(sender_total_wires + (int) sub.size() + nm > max_wires_per_sender) {sender_ok = 0; break;}
-                            for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; break;}}
-                            if(!sender_ok) {break;}
-                            child = boundary;
-                            continue;
-                        }
+                    /* Reject cached particle-head bucket ids if particle slots were rearranged
+                     * in place (MAINTAIN_TREE_IN_REARRANGE) after this LET was exported. */
+                    if(g_let_slot_rearrange_epoch != g_let_export_slot_epoch) {sender_ok = 0; break;}
+                    const int head = -1 - req.remote_id;
+                    if(head < 0 || head >= All.TreeParticleSlots) {sender_ok = 0; break;}
+                    const int parent = Father[head];
+                    if(parent < All.TreeNodeIndexBase || parent >= All.TreeNodeIndexBase + MaxNodes) {sender_ok = 0; break;}
+                    int slot = -1, boundary = -1;
+                    int member_idx[TREE_LEAF_BUCKET_SIZE];
+                    const int nm = let_bucket_members(parent, head, Nodes[parent].u.d.sibling, &slot, &boundary, member_idx);
+                    if(nm < 1 || sender_total_wires + nm > max_wires_per_sender) {sender_ok = 0; break;}
+                    for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; break;}}
+#else
+                    sender_ok = 0; break;
 #endif
-                        if(!let_patch_emit_particle_wire(child, patch_tables, sub)) {sender_ok = 0; break;}
-                        child = Nextnode[child];
-                    }
-                    else if(child >= All.TreeNodeIndexBase && child < All.TreeNodeIndexBase + MaxNodes)
-                    {
-                        if(!let_patch_emit_internal_child(child, patch_tables, sub)) {sender_ok = 0; break;}
-                        child = Nodes[child].u.d.sibling;
-                    }
-                    else
-                    {
-                        /* Pseudo or foreign child: cannot patch cleanly; fall back to full rebuild */
-                        sender_ok = 0; break;
-                    }
-                    if(sender_total_wires + (int) sub.size() > max_wires_per_sender) {sender_ok = 0; break;}
                 }
-            }
+                else
+                {
+                    const int no = req.is_topleaf
+                        ? ((req.remote_id >= 0 && req.remote_id < NTopleaves) ? DomainNodeIndex[req.remote_id] : -1)
+                        : req.remote_id;
+                    if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) {sender_ok = 0; break;}
+                    const int sib_term = Nodes[no].u.d.sibling;
+                    int child = Nodes[no].u.d.nextnode;
+                    if(child < 0 || child == sib_term) {sender_ok = 0; break;}
+                    while(child != sib_term && child >= 0)
+                    {
+                        if(child < All.TreeParticleSlots)
+                        {
+#if TREE_LEAF_BUCKET_SIZE > 1
+                            int slot = -1, boundary = -1;
+                            int member_idx[TREE_LEAF_BUCKET_SIZE];
+                            const int nm = let_bucket_members(no, child, sib_term, &slot, &boundary, member_idx);
+                            if(nm < 0) {sender_ok = 0; break;}
+                            if(nm >= 2)
+                            {
+                                if(sender_total_wires + (int) sub.size() + nm > max_wires_per_sender) {sender_ok = 0; break;}
+                                for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; break;}}
+                                if(!sender_ok) {break;}
+                                child = boundary;
+                                continue;
+                            }
+#endif
+                            if(!let_patch_emit_particle_wire(child, patch_tables, sub)) {sender_ok = 0; break;}
+                            child = Nextnode[child];
+                        }
+                        else if(child >= All.TreeNodeIndexBase && child < All.TreeNodeIndexBase + MaxNodes)
+                        {
+                            if(!let_patch_emit_internal_child(child, patch_tables, sub)) {sender_ok = 0; break;}
+                            child = Nodes[child].u.d.sibling;
+                        }
+                        else
+                        {
+                            /* Pseudo or foreign child: cannot patch cleanly; fall back to full rebuild */
+                            sender_ok = 0; break;
+                        }
+                        if(sender_total_wires + (int) sub.size() > max_wires_per_sender) {sender_ok = 0; break;}
+                    }
+                }
 
-            if(!sender_ok || sub.empty()) {sender_ok = 0; break;}
-            /* Chain direct children in relative wire indices [0 .. count-1], last exits with LET_WIRE_EXIT */
-            const int nsub = (int) sub.size();
-            for(int k = 0; k < nsub; k++)
-            {
-                const int next_sib = (k + 1 < nsub) ? (k + 1) : LET_WIRE_EXIT;
-                sub[(size_t) k].node.u.d.sibling = next_sib;
-                sub[(size_t) k].node.u.d.nextnode = next_sib;
-                wvec.push_back(sub[(size_t) k]);
+                if(!sender_ok || sub.empty()) {sender_ok = 0; break;}
+                /* Chain direct children in relative wire indices [0 .. count-1], last exits with LET_WIRE_EXIT */
+                const int nsub = (int) sub.size();
+                for(int k = 0; k < nsub; k++)
+                {
+                    const int next_sib = (k + 1 < nsub) ? (k + 1) : LET_WIRE_EXIT;
+                    sub[(size_t) k].node.u.d.sibling = next_sib;
+                    sub[(size_t) k].node.u.d.nextnode = next_sib;
+                    wvec.push_back(sub[(size_t) k]);
+                }
+                sender_total_wires += nsub;
+                struct LETPatchHeader hdr = {req.foreign_no, base_off, nsub, req.is_topleaf};
+                reply_hdrs[(size_t) r].push_back(hdr);
             }
-            sender_total_wires += nsub;
-            struct LETPatchHeader hdr = {req.foreign_no, base_off, nsub, req.is_topleaf};
-            reply_hdrs[(size_t) r].push_back(hdr);
         }
+    }
+    catch(const std::bad_alloc &)
+    {
+        sender_ok = 0;
     }
 
     MPI_Allreduce(&sender_ok, &global_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!global_ok) {return 0;}
     if(sender_total_wires > 0) {gpu_particles_arena_invalidate();}
 
-    /* Exchange reply counts (wires + headers), verify foreign headroom collectively */
-    std::vector<int> w_scnt((size_t) NTask, 0), w_rcnt((size_t) NTask, 0);
-    std::vector<int> w_sdis((size_t) NTask, 0), w_rdis((size_t) NTask, 0);
-    std::vector<int> h_scnt((size_t) NTask, 0), h_rcnt((size_t) NTask, 0);
-    std::vector<int> h_sdis((size_t) NTask, 0), h_rdis((size_t) NTask, 0);
+    /* Exchange reply counts (wires + headers), verify foreign headroom and pre-allocate all
+     * transport + install-time storage collectively before mutating any tree link. */
     int w_stot = 0, w_rtot = 0, h_stot = 0, h_rtot = 0;
     for(int r = 0; r < NTask; r++)
     {
@@ -3819,10 +3856,12 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
     }
     MPI_Alltoall(w_scnt.data(), 1, MPI_INT, w_rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
     MPI_Alltoall(h_scnt.data(), 1, MPI_INT, h_rcnt.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    int recv_nonempty_senders = 0;
     for(int r = 0; r < NTask; r++)
     {
         w_rdis[(size_t) r] = w_rtot; w_rtot += w_rcnt[(size_t) r];
         h_rdis[(size_t) r] = h_rtot; h_rtot += h_rcnt[(size_t) r];
+        if(w_rcnt[(size_t) r] > 0 && h_rcnt[(size_t) r] > 0) {recv_nonempty_senders++;}
     }
 
     int room_ok = ((long long) Numforeignnodes + (long long) w_rtot <= (long long) AllocatedForeignNodes
@@ -3831,14 +3870,27 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     if(Numforeignnodes + w_rtot > ForeignLeafIDCap) {room_ok = 0;}
 #endif
+    std::vector<struct LETNodeWire> w_sbuf, w_rbuf;
+    std::vector<struct LETPatchHeader> h_sbuf, h_rbuf;
+    if(room_ok)
+    {
+        try
+        {
+            w_sbuf.resize((size_t)(w_stot > 0 ? w_stot : 1));
+            w_rbuf.resize((size_t)(w_rtot > 0 ? w_rtot : 1));
+            h_sbuf.resize((size_t)(h_stot > 0 ? h_stot : 1));
+            h_rbuf.resize((size_t)(h_rtot > 0 ? h_rtot : 1));
+            g_patch_slot_ranges.reserve(g_patch_slot_ranges.size() + (size_t) recv_nonempty_senders);
+        }
+        catch(const std::bad_alloc &)
+        {
+            room_ok = 0;
+        }
+    }
     MPI_Allreduce(&room_ok, &global_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!global_ok) {return 0;}
 
-    /* Exchange reply headers and wire payloads */
-    std::vector<struct LETNodeWire> w_sbuf((size_t)(w_stot > 0 ? w_stot : 1));
-    std::vector<struct LETNodeWire> w_rbuf((size_t)(w_rtot > 0 ? w_rtot : 1));
-    std::vector<struct LETPatchHeader> h_sbuf((size_t)(h_stot > 0 ? h_stot : 1));
-    std::vector<struct LETPatchHeader> h_rbuf((size_t)(h_rtot > 0 ? h_rtot : 1));
+    /* Exchange reply headers and wire payloads (no allocations below this line). */
     for(int r = 0; r < NTask; r++)
     {
         if(w_scnt[(size_t) r] > 0)
@@ -3900,9 +3952,11 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
         if((long long) Numforeignnodes > Numforeignnodes_highwater) {Numforeignnodes_highwater = Numforeignnodes;}
     }
 
-    long long added_local = (long long) w_rtot, added_global = 0;
-    MPI_Allreduce(&added_local, &added_global, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    if(nodes_added_global_out) {*nodes_added_global_out = added_global;}
+    long long patch_local[2] = {(long long) w_rtot, (long long) h_rtot};
+    long long patch_global[2] = {0, 0};
+    MPI_Allreduce(patch_local, patch_global, 2, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(nodes_added_global_out) {*nodes_added_global_out = patch_global[0];}
+    if(roots_patched_global_out) {*roots_patched_global_out = patch_global[1];}
     return 1;
 }
 

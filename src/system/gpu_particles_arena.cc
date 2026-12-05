@@ -107,6 +107,20 @@ static void particle_staging_free_raw(struct ParticleStagingBatch *batch, int is
     batch->capacity = batch->count = batch->gas_count = 0;
 }
 
+/* Reclaim the idle persistent staging pool under memory pressure. Returns 1 if
+ * resident storage was actually released, so callers can retry the failed alloc once. */
+static int particle_staging_pool_trim_if_idle(void)
+{
+    if(g_stage_pool_in_use || (!g_stage_pool.host_P && !g_stage_pool.host_Cell
+                               && !g_stage_pool.index && !g_stage_pool.dev_P && !g_stage_pool.dev_Cell))
+    {
+        return 0;
+    }
+    particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+    g_stage_pool_pinned = 0;
+    return 1;
+}
+
 extern "C" void particle_staging_pool_release(void)
 {
     particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
@@ -714,7 +728,15 @@ extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
-    catch(const std::exception &) { return NULL; }
+    catch(const std::exception &) {
+        if(particle_staging_pool_trim_if_idle())
+        {
+            try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
+                               : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
 }
 
 /*! Place a shared-space buffer that one side reads far more than the other.
@@ -764,7 +786,15 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
-    catch(const std::exception &) { return NULL; }
+    catch(const std::exception &) {
+        if(particle_staging_pool_trim_if_idle())
+        {
+            try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
+                               : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
 }
 
 extern "C" void gizmo_gpu_free_device(void *ptr)
@@ -791,7 +821,15 @@ extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<Kokkos::HostSpace>(label, nbytes)
                        : Kokkos::kokkos_malloc<Kokkos::HostSpace>(nbytes); }
-    catch(const std::exception &) { return NULL; }
+    catch(const std::exception &) {
+        if(particle_staging_pool_trim_if_idle())
+        {
+            try { return label ? Kokkos::kokkos_malloc<Kokkos::HostSpace>(label, nbytes)
+                               : Kokkos::kokkos_malloc<Kokkos::HostSpace>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
 }
 
 /* Page-locked host memory is a node resource: it cannot be paged out, so what one rank pins is
@@ -801,7 +839,15 @@ extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(nbytes); }
-    catch(const std::exception &) { return NULL; }
+    catch(const std::exception &) {
+        if(particle_staging_pool_trim_if_idle())
+        {
+            try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, nbytes)
+                               : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
 }
 
 extern "C" void gizmo_gpu_free_pinned_host(void *ptr)

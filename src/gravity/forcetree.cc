@@ -2033,7 +2033,6 @@ void gravity_note_incomplete_import(int node, unsigned long long id, int ptype, 
             IncompleteImportLen = len;   IncompleteImportMass = mass;
             IncompleteImportHaveExample = 1;
         }
-        gravity_record_shortfall_node_locked(node);
         IncompleteImportCount++;
     }
 }
@@ -3498,7 +3497,8 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                         {
                             gravity_note_incomplete_import(no, (unsigned long long) P[target].ID, P[target].Type,
                                                            (double) nop->len, (double) nop->u.d.mass);
-                            if(node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {gravity_note_unshippable_import(1);}
+                            if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED) {gravity_note_incomplete_import_nodes(&no, 1, 0);}
+                            else {gravity_note_unshippable_import(1);}
                         }
                     }
                 }
