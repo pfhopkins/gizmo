@@ -87,6 +87,9 @@ void long_range_force(void)
     double fac;
 #endif
 
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart))
+#endif
     for(i = 0; i < NumPart; i++)
     {
         P[i].GravPM = {};
@@ -104,54 +107,54 @@ void long_range_force(void)
 
 
 #ifdef BOX_PERIODIC
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE   /* fused periodic force + 6 Fourier tidal components: shares cell list, sort, CIC, MPI, forward FFT */
+  pmforce_periodic_with_tidal(0, NULL, 1);
+#else
   pmforce_periodic(0, NULL);
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE   /* choose what kind of tidal field calculation you want (for this step use Fourier method; the direct-difference method is buggy still) */
-    pmtidaltensor_periodic_fourier(0); pmtidaltensor_periodic_fourier(1); pmtidaltensor_periodic_fourier(2); pmtidaltensor_periodic_fourier(3); pmtidaltensor_periodic_fourier(4); pmtidaltensor_periodic_fourier(5); /* fourier */
-    //pmtidaltensor_periodic_diff(); /* finite-difference */
 #endif
 #ifdef PM_PLACEHIGHRESREGION
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE   /* fused nonperiodic force + finite-difference tidal tensor: shares cell list, sort, CIC, MPI, fwd+inv FFT */
+  i = pmforce_nonperiodic_with_tidal(1, 1);
+#else
   i = pmforce_nonperiodic(1);
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE   /* choose what kind of tidal field calculation you want (fourier method is disfavored in current code) */
-    //pmtidaltensor_nonperiodic_fourier(1, 0); pmtidaltensor_nonperiodic_fourier(1, 1); pmtidaltensor_nonperiodic_fourier(1, 2); pmtidaltensor_nonperiodic_fourier(1, 3); pmtidaltensor_nonperiodic_fourier(1, 4); pmtidaltensor_nonperiodic_fourier(1, 5); /* fourier */
-    pmtidaltensor_nonperiodic_diff(1); /* finite-difference */
 #endif
   if(i == 1)			/* this is returned if a particle lied outside allowed range */
     {
       pm_init_regionsize();
       pm_setup_nonperiodic_kernel();
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+      i = pmforce_nonperiodic_with_tidal(1, 1);	/* try again */
+#else
       i = pmforce_nonperiodic(1);	/* try again */
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE   /* choose what kind of tidal field calculation you want (fourier method is disfavored in current code) */
-        //pmtidaltensor_nonperiodic_fourier(1, 0); pmtidaltensor_nonperiodic_fourier(1, 1); pmtidaltensor_nonperiodic_fourier(1, 2); pmtidaltensor_nonperiodic_fourier(1, 3); pmtidaltensor_nonperiodic_fourier(1, 4); pmtidaltensor_nonperiodic_fourier(1, 5); /* fourier */
-        pmtidaltensor_nonperiodic_diff(1); /* finite-difference */
 #endif
     }
   if(i == 1)
     endrun(68686);
 #endif
 #else
-  i = pmforce_nonperiodic(0);
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-  //pmtidaltensor_nonperiodic_fourier(0, 0); pmtidaltensor_nonperiodic_fourier(0, 1); pmtidaltensor_nonperiodic_fourier(0, 2); pmtidaltensor_nonperiodic_fourier(0, 3); pmtidaltensor_nonperiodic_fourier(0, 4); pmtidaltensor_nonperiodic_fourier(0, 5);
-  pmtidaltensor_nonperiodic_diff(0);
+  i = pmforce_nonperiodic_with_tidal(0, 1);
+#else
+  i = pmforce_nonperiodic(0);
 #endif
 
   if(i == 1)			/* this is returned if a particle lied outside allowed range */
     {
         pm_init_regionsize();
         pm_setup_nonperiodic_kernel();
-        i = pmforce_nonperiodic(0);    /* try again */
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-        //pmtidaltensor_nonperiodic_fourier(0, 0); pmtidaltensor_nonperiodic_fourier(0, 1); pmtidaltensor_nonperiodic_fourier(0, 2); pmtidaltensor_nonperiodic_fourier(0, 3); pmtidaltensor_nonperiodic_fourier(0, 4); pmtidaltensor_nonperiodic_fourier(0, 5);
-        pmtidaltensor_nonperiodic_diff(0);
+        i = pmforce_nonperiodic_with_tidal(0, 1);    /* try again */
+#else
+        i = pmforce_nonperiodic(0);    /* try again */
 #endif
     }
   if(i == 1)
     endrun(68687);
 #ifdef PM_PLACEHIGHRESREGION
-  i = pmforce_nonperiodic(1);
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-  //pmtidaltensor_nonperiodic_fourier(1, 0); pmtidaltensor_nonperiodic_fourier(1, 1); pmtidaltensor_nonperiodic_fourier(1, 2); pmtidaltensor_nonperiodic_fourier(1, 3); pmtidaltensor_nonperiodic_fourier(1, 4); pmtidaltensor_nonperiodic_fourier(1, 5);
-  pmtidaltensor_nonperiodic_diff(1);
+  i = pmforce_nonperiodic_with_tidal(1, 1);
+#else
+  i = pmforce_nonperiodic(1);
 #endif
   if(i == 1)			/* this is returned if a particle lied outside allowed range */
     {
@@ -160,15 +163,19 @@ void long_range_force(void)
 
         /* try again */
 
-        for(i = 0; i < NumPart; i++) {P[i].GravPM = {};}
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-        {int k1,k2; for(k1=0;k1<3;k1++) {for(k2=0;k2<3;k2++) {P[i].tidal_tensorpsPM[k1][k2]=0;}}}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart))
 #endif
-        i = pmforce_nonperiodic(0) + pmforce_nonperiodic(1);
+        for(i = 0; i < NumPart; i++) {
+            P[i].GravPM = {};
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-        //pmtidaltensor_nonperiodic_fourier(0, 0); pmtidaltensor_nonperiodic_fourier(0, 1); pmtidaltensor_nonperiodic_fourier(0, 2); pmtidaltensor_nonperiodic_fourier(0, 3); pmtidaltensor_nonperiodic_fourier(0, 4); pmtidaltensor_nonperiodic_fourier(0, 5);
-        //pmtidaltensor_nonperiodic_fourier(1, 0); pmtidaltensor_nonperiodic_fourier(1, 1); pmtidaltensor_nonperiodic_fourier(1, 2); pmtidaltensor_nonperiodic_fourier(1, 3); pmtidaltensor_nonperiodic_fourier(1, 4); pmtidaltensor_nonperiodic_fourier(1, 5);
-        pmtidaltensor_nonperiodic_diff(0); pmtidaltensor_nonperiodic_diff(1); /* two-iterations here */
+            {int k1,k2; for(k1=0;k1<3;k1++) {for(k2=0;k2<3;k2++) {P[i].tidal_tensorpsPM[k1][k2]=0;}}}
+#endif
+        }
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+        i = pmforce_nonperiodic_with_tidal(0, 1) + pmforce_nonperiodic_with_tidal(1, 1);
+#else
+        i = pmforce_nonperiodic(0) + pmforce_nonperiodic(1);
 #endif
     }
   if(i != 0)

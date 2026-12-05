@@ -1551,9 +1551,11 @@ void long_range_init(void);
 void long_range_force(void);
 void pm_init_periodic(void);
 void pmforce_periodic(int mode, int *typelist);
+void pmforce_periodic_with_tidal(int mode, int *typelist, int with_tidal);
 void pm_init_regionsize(void);
 void pm_init_nonperiodic(void);
 int pmforce_nonperiodic(int grnr);
+int pmforce_nonperiodic_with_tidal(int grnr, int with_tidal);
 
 int pmpotential_nonperiodic(int grnr);
 void pmpotential_periodic(void);
