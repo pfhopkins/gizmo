@@ -304,8 +304,10 @@ void verify_and_assign_local_mechfb_integrals(void)
         /* Fallback (tracker overflow > MECHFB_TOUCHED_CAP or tracker alloc refusal):
          * when <= 4096 cells are kicked, raise only those kicked indices via one
          * gizmo_motion_bound_raise() call; when > 4096 cells are kicked, stream each
-         * bounded chunk of kicked indices into the tree and spatial-index tiles and
-         * run one BVH propagation sweep after the last chunk (no full owned scan). */
+         * bounded chunk into the tree and spatial index (ancestor walks while sparse,
+         * switching to deferred single-sweep propagation once dense) and always call
+         * gpu_step_sidx_finish_motion_raise() to complete any deferred sweep and reset
+         * chunk state. */
         int kicked_buf[4096];
         int n_kicked = 0;
         int spilled_chunks = 0;

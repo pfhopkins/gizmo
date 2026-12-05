@@ -402,8 +402,9 @@ void sidx_widen_plain(Box *b, const Src &m)
 }
 
 /* Re-establish, level by level from the leaves, that every node covers its children.  Each node of a
- * level has one writer, and its children were finished at the level before, so the union is plain. */
-static void sidx_widen_all_levels(gpu_index_segment_t *seg)
+ * level has one writer, and its children were finished at the level before, so the union is plain.
+ * Returns 0 on success, 1 if any level reported a GPU error (segment is marked rebuild_needed). */
+static int sidx_widen_all_levels(gpu_index_segment_t *seg)
 {
     const sfc_tile_t *tiles = seg->d_tiles;
     tile_bvh_node_t *bvh = seg->d_bvh;
@@ -418,8 +419,12 @@ static void sidx_widen_all_levels(gpu_index_segment_t *seg)
             else {sidx_widen_plain(node, bvh[node->left]); sidx_widen_plain(node, bvh[node->right]);}
         });
         Kokkos::fence();
+        if(gizmo_gpu_check_last_error("sidx_widen_level", seg->h_level_offsets[L + 1] - seg->h_level_offsets[L], L)) {
+            seg->rebuild_needed = 1;
+            return 1;
+        }
     }
-    gizmo_gpu_check_last_error("sidx_widen_level", seg->nlevels);
+    return 0;
 }
 
 /* ======================================================================================================
@@ -1699,7 +1704,7 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
         }
     }
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
-    if(!walk_paths && !defer_bvh_sweep) {sidx_widen_all_levels(seg);}
+    if(!walk_paths && !defer_bvh_sweep) {if(sidx_widen_all_levels(seg)) {return 1;}}
     if(refit) {
         /* a band that fell makes a tile's size floor smaller, so its looseness is taken again */
         double w = 0;
@@ -1750,7 +1755,7 @@ void gpu_step_sidx_finish_motion_raise(void)
     s_motion_chunk_total = 0;
     s_motion_chunk_needs_sweep = 0;
     if(!do_sweep || !idx->owned.valid || idx->owned.rebuild_needed) {return;}
-    sidx_widen_all_levels(&idx->owned);
+    (void) sidx_widen_all_levels(&idx->owned);
 }
 
 /* Hand back a list with no pairs, after a stop has already been requested.  It

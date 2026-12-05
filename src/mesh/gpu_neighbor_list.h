@@ -497,8 +497,11 @@ void gx_top_leaf_map_release(void);        /* the tree is freed, or shutdown */
  * with the list of particles it wrote; the cost is the list, never the rank. */
 void gizmo_motion_bound_raise(const int *idx, int n);
 /* Chunked motion-bound update for callers streaming bounded kicked-index chunks
- * without holding a full index list: each chunk updates only its kicked cells' tiles,
- * and finish performs one BVH propagation pass across the index after the last chunk. */
+ * without holding a full index list: while cumulative kicked cells stay within the
+ * path-walk cost model each chunk updates ancestors directly; once past that threshold
+ * chunks update tiles only and finish runs a single deferred BVH propagation sweep.
+ * Every chunk sequence MUST call finish() at the end to run any deferred sweep and
+ * reset per-sequence state. */
 void gpu_step_sidx_raise_motion_chunk(const int *idx_host, int n);
 void gpu_step_sidx_finish_motion_raise(void);
 
