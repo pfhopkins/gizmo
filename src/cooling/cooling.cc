@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <unistd.h>
 #include <string>
 #include <Kokkos_Core.hpp>
 
@@ -2937,6 +2938,19 @@ void chimes_gizmo_exit(void)
    must exist for any GPU build (e.g. NUCLEAR_NETWORK without COOLING). */
 void gizmo_kokkos_initialize(int argc, char *argv[]) {
     Kokkos::initialize(argc, argv);
+    if(ThisTask == 0 && GizmoRanksThisNode > 1) {
+        const int omp_threads = Kokkos::DefaultHostExecutionSpace::concurrency();
+        const long logical_cores = sysconf(_SC_NPROCESSORS_ONLN);
+        if(logical_cores > 0 && (long)omp_threads * (long)GizmoRanksThisNode > logical_cores) {
+            const long rec_threads = (logical_cores >= (long)GizmoRanksThisNode) ? (logical_cores / (long)GizmoRanksThisNode) : 1L;
+            printf("[PERFORMANCE WARNING] MPI x OpenMP oversubscription on node: "
+                   "GizmoRanksThisNode=%d, omp_threads=%d (%ld total host threads > logical_cores=%ld). "
+                   "Set OMP_NUM_THREADS=1 (pure MPI) or OMP_NUM_THREADS=%ld (logical_cores / ranks_per_node).\n",
+                   GizmoRanksThisNode, omp_threads, (long)omp_threads * (long)GizmoRanksThisNode,
+                   logical_cores, rec_threads);
+            fflush(stdout);
+        }
+    }
 #if defined(__CUDACC__)
     {/* Per-thread stack. The device reserves this for every thread it can hold at once (~20 GB per
         context at 64 KB on a GB200), so it is kept near what the kernels need: 16 KB covers the
