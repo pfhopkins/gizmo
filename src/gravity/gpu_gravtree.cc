@@ -1693,12 +1693,13 @@ gpu_grav_member_finish(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inp
  * lane's slot of team scratch in the team launch.
  *
  * Returns 1 on success (outputs written), 0 on failure (pseudo-particle hit; host runs the CPU walk
- * for this target).  Every source is read at the walk time without being drifted (the leaf and node
- * loads above).  Mirrors force_treeevaluate().
+ * for this target), or -1 when max_steps > 0 and the walk exceeded its per-target step cap (nothing
+ * written to P_dev/CellP_dev; caller hands the target off to a cooperative team). Every source is
+ * read at the walk time without being drifted (the leaf and node loads above). Mirrors force_treeevaluate().
  * ---------------------------------------------------------------------- */
 static KOKKOS_INLINE_FUNCTION int
 gpu_gravtree_walk_one(const gpu_grav_walk_ctx_t &ctx, int target, grav_pair_optional_acc_t &pair,
-                      Vec3<double> &acc_out, int &ninter_out, double &pot_out)
+                      Vec3<double> &acc_out, int &ninter_out, double &pot_out, int max_steps = 0)
 {
     gpu_grav_member_inputs_t in;
     grav_pair_core_acc_t core;
@@ -1712,8 +1713,10 @@ gpu_gravtree_walk_one(const gpu_grav_walk_ctx_t &ctx, int target, grav_pair_opti
     const int pseudo_start = treeBase + ctx.maxNodes + ctx.maxForeignNodes;   /* foreign-node range below the pseudos */
 
     int no = treeBase;   /* root */
+    int steps = 0;
     while(no >= 0)
     {
+        if(max_steps > 0 && ++steps > max_steps) {return -1;}
         if(no >= treeParticleSlots && no < treeBase) {return 0;} /* gap: malformed tree -- defer; the CPU walk's guard stops loudly */
         if(no < treeParticleSlots) /* particle leaf */
         {
@@ -1755,18 +1758,22 @@ static_assert(!std::is_empty<grav_pair_optional_acc_t>::value, "GRAV_PAIR_HAS_OP
 #define GRAV_FLAT_TEAM_SIZE 64
 struct GravFlatTeamWalk {
     gpu_grav_walk_ctx_t ctx;
-    const int *d_idx; int num_active; int only_failed;
-    Vec3<double> *d_acc; int *d_ninter; double *d_pot; int *d_failed;
+    const int *d_idx; int num_active; int filter_status; int max_steps;
+    Vec3<double> *d_acc; int *d_ninter; double *d_pot; int *d_failed; int *d_strag_count;
     KOKKOS_INLINE_FUNCTION void operator()(const Kokkos::TeamPolicy<>::member_type &team) const
     {
         grav_pair_optional_acc_t *slots = (grav_pair_optional_acc_t *)
             team.team_scratch(0).get_shmem((size_t) team.team_size() * sizeof(grav_pair_optional_acc_t));
         const int a = team.league_rank() * team.team_size() + team.team_rank();
         if(a >= num_active) {return;}
-        if(only_failed && !d_failed[a]) {return;}
+        if(filter_status && d_failed[a] != filter_status) {return;}
         Vec3<double> acc; int ninter; double pot;
-        if(gpu_gravtree_walk_one(ctx, d_idx[a], slots[team.team_rank()], acc, ninter, pot) == 1) {
+        const int ok = gpu_gravtree_walk_one(ctx, d_idx[a], slots[team.team_rank()], acc, ninter, pot, max_steps);
+        if(ok == 1) {
             d_acc[a] = acc; d_ninter[a] = ninter; d_pot[a] = pot; d_failed[a] = 0;
+        } else if(ok < 0) {
+            d_failed[a] = 2;   /* straggler: exceeded step cap; hand off to cooperative teams */
+            if(d_strag_count) {Kokkos::atomic_inc(d_strag_count);}
         } else {
             d_failed[a] = 1;   /* met a pseudo-particle */
         }
@@ -1776,12 +1783,13 @@ struct GravFlatTeamWalk {
 /* Launch the team form. Returns the team size it ran with, or 0 when this backend cannot hold the
  * team's slots, in which case nothing ran and the caller takes the range launch instead; team_max_out
  * is the largest team the backend allows with those slots either way. */
-static int gpu_gravtree_walk_flat_teams(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int num_active, int only_failed,
-                                        Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed, int &team_max_out)
+static int gpu_gravtree_walk_flat_teams(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int num_active, int filter_status,
+                                        int max_steps, Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed,
+                                        int *d_strag_count, int &team_max_out)
 {
     GravFlatTeamWalk f;
-    f.ctx = ctx; f.d_idx = d_idx; f.num_active = num_active; f.only_failed = only_failed;
-    f.d_acc = d_acc; f.d_ninter = d_ninter; f.d_pot = d_pot; f.d_failed = d_failed;
+    f.ctx = ctx; f.d_idx = d_idx; f.num_active = num_active; f.filter_status = filter_status; f.max_steps = max_steps;
+    f.d_acc = d_acc; f.d_ninter = d_ninter; f.d_pot = d_pot; f.d_failed = d_failed; f.d_strag_count = d_strag_count;
     const int team = GRAV_FLAT_TEAM_SIZE;
     const size_t slot_bytes = (size_t) team * sizeof(grav_pair_optional_acc_t);
     Kokkos::TeamPolicy<> probe(1, 1, 1);
@@ -2009,6 +2017,13 @@ struct GravPacketMaskedPolicy {
  * at large N under the FIRE physics). */
 struct GravPacketMaskedTeamPolicy : GravPacketMaskedPolicy {
     static constexpr bool team_evaluates = true;
+};
+
+/* Single-target cooperative team policy (packet_size = 1): used when flat stragglers are sparse
+ * enough that every straggler gets its own full cooperative team without union-bloat across
+ * spatially distant compacted stragglers. */
+struct GravPacketSingleTeamPolicy : GravPacketMaskedTeamPolicy {
+    static constexpr int packet_size = 1;
 };
 
 template <class Policy>
@@ -2295,7 +2310,7 @@ struct GpuGravPacketWalk {
 
 /* The shape the last primary walk on this rank used, in full, so a pricing arm records what it
  * measured rather than what it asked for. */
-static struct gpu_grav_packet_shape_t g_packet_shape = {GRAV_PACKET_MODE_NONE, 0, 0, 0, 0, 0, 0, -1, -1, 0};
+static struct gpu_grav_packet_shape_t g_packet_shape = {GRAV_PACKET_MODE_NONE, 0, 0, 0, 0, 0, 0, -1, -1, 0, -1, 0};
 
 /* gravity_tree() writes it into the per-call timings record, so a run's readout says what was
  * measured -- including the table row, which is how a backend that could not launch the requested
@@ -2646,6 +2661,7 @@ struct grav_walk_scratch_plan
     size_t bytes;
     size_t acc, pot, idx, failed, ninter;
     size_t fail_by_reason;   /* [GRAV_PACKET_FAIL_REASONS], written by the engine's team leaders */
+    size_t strag_count;      /* [1] int: flat-walk targets that hit the per-target step cap */
     size_t time_fault;       /* [1] gpu_grav_time_fault_t: sources found ahead of the walk time */
 };
 
@@ -2683,10 +2699,69 @@ grav_walk_scratch_plan_for(int num_targets, int with_potential_and_interactions)
      * allocation of its own and is host-readable the moment the kernel has been waited on. */
     offset = grav_walk_scratch_align(offset, alignof(int));
     plan.fail_by_reason = offset;  offset += (size_t) GRAV_PACKET_FAIL_REASONS * sizeof(int);
+    offset = grav_walk_scratch_align(offset, alignof(int));
+    plan.strag_count = offset;     offset += sizeof(int);
     offset = grav_walk_scratch_align(offset, alignof(struct gpu_grav_time_fault_t));
     plan.time_fault = offset;  offset += sizeof(struct gpu_grav_time_fault_t);
     plan.bytes = offset;
     return plan;
+}
+
+/* Flat-walk straggler step cap: targets exceeding this many tree-loop steps (~10x normal Step-0
+ * interaction work) abort cleanly before gpu_grav_member_finish() and are handed off to 64-thread
+ * cooperative teams so a handful of collapsed-core targets cannot stall an entire rank in flat mode. */
+static constexpr int GRAV_FLAT_STRAGGLER_STEP_CAP = 16384;
+
+/* Run one flat single-target walk pass (team-scratch form when GRAV_PAIR_HAS_OPTIONAL_ACC is set on
+ * a GPU backend, otherwise RangePolicy). filter_status == 0 runs all candidates; > 0 runs only
+ * candidates with d_failed[a] == filter_status. max_steps > 0 enables straggler handoff. */
+static void gpu_gravtree_run_flat_pass(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int num_active,
+                                       int filter_status, int max_steps,
+                                       Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed,
+                                       int *d_strag_count,
+                                       int *flat_team_out, int *flat_team_max_out, long long *flat_team_scratch_out)
+{
+    int flat_team = 0, flat_team_max = -1; long long flat_team_scratch = 0;
+#ifdef GRAV_PAIR_HAS_OPTIONAL_ACC
+    if(!gizmo_gpu_default_space_is_host()) {
+        flat_team = gpu_gravtree_walk_flat_teams(ctx, d_idx, num_active, filter_status, max_steps,
+                                                 d_acc, d_ninter, d_pot, d_failed, d_strag_count, flat_team_max);
+        flat_team_scratch = (long long) GRAV_FLAT_TEAM_SIZE * (long long) sizeof(grav_pair_optional_acc_t);
+    }
+#endif
+    if(flat_team_out)         {*flat_team_out = flat_team;}
+    if(flat_team_max_out)     {*flat_team_max_out = flat_team_max;}
+    if(flat_team_scratch_out) {*flat_team_scratch_out = flat_team_scratch;}
+    if(flat_team == 0) {
+        /* Dynamic schedule, one target per iteration: per-target walk cost varies by orders of magnitude between dense and
+           sparse regions (more so for the targets left after the packet walk), so on the OpenMP backend a static split of
+           Peano-ordered targets leaves most threads waiting on the ones holding dense blocks. Chunk 1 also keeps every thread
+           busy at small num_active, and is what nvc++ builds get whatever chunk is set (Kokkos omits the chunk from the
+           pragma there). The CUDA and HIP backends ignore both the schedule and the chunk. */
+        Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>> walk_policy(0, num_active, Kokkos::ChunkSize(1));
+        Kokkos::parallel_for("gravtree_walk_primary", walk_policy, KOKKOS_LAMBDA(int a) {
+            if(filter_status && d_failed[a] != filter_status) {return;}
+            const int target = d_idx[a];
+            Vec3<double> acc;
+            int ninter;
+            double pot;
+            grav_pair_optional_acc_t pair;
+            const int ok = gpu_gravtree_walk_one(ctx, target, pair, acc, ninter, pot, max_steps);
+            if(ok == 1) {
+                d_acc[a] = acc;
+                d_ninter[a] = ninter;
+                d_pot[a] = pot;
+                d_failed[a] = 0;
+            } else if(ok < 0) {
+                d_failed[a] = 2;   /* straggler: exceeded step cap; hand off to cooperative teams */
+                if(d_strag_count) {Kokkos::atomic_inc(d_strag_count);}
+            } else {
+                d_failed[a] = 1;   /* met a pseudo-particle */
+            }
+        });
+        Kokkos::fence();
+        gizmo_gpu_check_last_error("gravtree_walk_primary", num_active);
+    }
 }
 
 /* Every device walk predicts nodes from their MIRROR, so the mirror must describe each node's state
@@ -2719,7 +2794,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * The give-up tally is cleared with it and for the same reason -- it was cleared only where
      * the engine runs, so a host-routed step re-reported, and re-reduced, the previous device
      * call's counts against gpu_gravtree.h's promise that they read zero on such a call. */
-    {struct gpu_grav_packet_shape_t cleared = {GRAV_PACKET_MODE_NONE, 0, 0, 0, 0, 0, 0, -1, -1, 0, -1}; g_packet_shape = cleared;}
+    {struct gpu_grav_packet_shape_t cleared = {GRAV_PACKET_MODE_NONE, 0, 0, 0, 0, 0, 0, -1, -1, 0, -1, 0}; g_packet_shape = cleared;}
     for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = 0;}
     /* How many candidates this walk leaves to the host loop: every active until this walk has
      * selected and taken some. The host loop sizes its per-thread packet workspace from it. */
@@ -2878,6 +2953,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     int          *d_ninter = (int *)          (scratch_block + scratch.ninter);
     double       *d_pot    = (double *)       (scratch_block + scratch.pot);
     int          *d_fail_by_reason = (int *) (scratch_block + scratch.fail_by_reason);
+    int          *d_strag_count    = (int *) (scratch_block + scratch.strag_count);
     {
         Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_idx_v(idx_host, (size_t) num_active);
         Kokkos::View<int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_idx_v(d_idx, (size_t) num_active);
@@ -2888,6 +2964,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     });
     Kokkos::fence("grav_zero_failed");
     memset(d_fail_by_reason, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
+    d_strag_count[0] = 0;
     for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = 0;}
 
     /* The tables a prediction reads, refreshed once for the call: every source is read at the walk
@@ -3171,51 +3248,112 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * members of packets that failed. A packet fails as a whole when any member meets a
      * pseudo-particle, so its other members are walked here exactly as the flat route would
      * have walked them, and only a target that meets the pseudo-particle itself is left to the
-     * host loop -- the same targets the flat route leaves it. */
+     * host loop -- the same targets the flat route leaves it.
+     *
+     * When running the flat route directly on a GPU backend, cap per-target tree steps at
+     * GRAV_FLAT_STRAGGLER_STEP_CAP so dense collapsed-core stragglers exit cleanly before
+     * gpu_grav_member_finish() and are completed by 64-thread cooperative teams (q_dev=1 when
+     * sparse enough that every straggler gets its own full team; q_dev=8 when densely clustered).
+     * Any straggler whose cooperative packet gives up (or if scratch/team launch declines) is
+     * replayed once by an unlimited flat pass, preserving exact completion and host-fallback semantics. */
     {
-        const int only_failed = walked_as_packets;
-        /* On a device, when the build has pair-optional sums, the walk runs as teams so each lane's
-           pair-optional sums sit in team scratch; on a host backend, or with nothing in that group, the
-           range launch is the walk. The team size and its scratch go into the shape record, so an arm
-           can tell which form ran (T=0: the range form). */
+        const int filter_status = walked_as_packets ? 1 : 0;
+        const int cap_steps = (!walked_as_packets && !gizmo_gpu_default_space_is_host())
+                                  ? GRAV_FLAT_STRAGGLER_STEP_CAP : 0;
         int flat_team = 0, flat_team_max = -1; long long flat_team_scratch = 0;
-#ifdef GRAV_PAIR_HAS_OPTIONAL_ACC
-        if(!gizmo_gpu_default_space_is_host()) {
-            flat_team = gpu_gravtree_walk_flat_teams(ctx, d_idx, num_active, only_failed, d_acc, d_ninter, d_pot, d_failed, flat_team_max);
-            flat_team_scratch = (long long) GRAV_FLAT_TEAM_SIZE * (long long) sizeof(grav_pair_optional_acc_t);
-        }
-#endif
+        gpu_gravtree_run_flat_pass(ctx, d_idx, num_active, filter_status, cap_steps,
+                                   d_acc, d_ninter, d_pot, d_failed,
+                                   cap_steps > 0 ? d_strag_count : NULL,
+                                   &flat_team, &flat_team_max, &flat_team_scratch);
         if(!walked_as_packets) {
             g_packet_shape.team = flat_team;
             g_packet_shape.team_max = flat_team_max;
             g_packet_shape.scratch_bytes = flat_team_scratch;
         }
-        if(flat_team == 0) {
-        /* Dynamic schedule, one target per iteration: per-target walk cost varies by orders of magnitude between dense and
-           sparse regions (more so for the targets left after the packet walk), so on the OpenMP backend a static split of
-           Peano-ordered targets leaves most threads waiting on the ones holding dense blocks. Chunk 1 also keeps every thread
-           busy at small num_active, and is what nvc++ builds get whatever chunk is set (Kokkos omits the chunk from the
-           pragma there). The CUDA and HIP backends ignore both the schedule and the chunk. */
-        Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>> walk_policy(0, num_active, Kokkos::ChunkSize(1));
-        Kokkos::parallel_for("gravtree_walk_primary", walk_policy, KOKKOS_LAMBDA(int a) {
-            if(only_failed && !d_failed[a]) {return;}
-            int target = d_idx[a];
-            Vec3<double> acc;
-            int ninter;
-            double pot;
-            grav_pair_optional_acc_t pair;
-            int ok = gpu_gravtree_walk_one(ctx, target, pair, acc, ninter, pot);
-            if(ok == 1) {
-                d_acc[a] = acc;
-                d_ninter[a] = ninter;
-                d_pot[a] = pot;
-                d_failed[a] = 0;
+        const int n_strag = (cap_steps > 0) ? d_strag_count[0] : 0;
+        if(n_strag > 0) {
+            g_packet_shape.stragglers = n_strag;
+            /* Carve one contiguous cached SharedSpace slab for straggler compaction + cooperative walk. */
+            const struct grav_walk_scratch_plan sp = grav_walk_scratch_plan_for(n_strag, 1);
+            const size_t pos_off = grav_walk_scratch_align(sp.bytes, alignof(int));
+            const size_t slab_bytes = pos_off + (size_t) n_strag * sizeof(int);
+            char *strag_slab = (char *) gizmo_gpu_alloc_shared_cached(slab_bytes, "grav_straggler_slab");
+            int n_coop_failed = 0;
+            if(strag_slab) {
+                Vec3<double> *s_acc    = (Vec3<double> *) (strag_slab + sp.acc);
+                double       *s_pot    = (double *)       (strag_slab + sp.pot);
+                int          *s_idx    = (int *)          (strag_slab + sp.idx);
+                int          *s_failed = (int *)          (strag_slab + sp.failed);
+                int          *s_ninter = (int *)          (strag_slab + sp.ninter);
+                int          *s_fbr    = (int *)          (strag_slab + sp.fail_by_reason);
+                int          *s_pos    = (int *)          (strag_slab + pos_off);
+                int k = 0;
+                for(int a = 0; a < num_active && k < n_strag; a++) {
+                    if(d_failed[a] == 2) {
+                        s_pos[k] = a;
+                        s_idx[k] = d_idx[a];
+                        s_failed[k] = 0;
+                        k++;
+                    }
+                }
+                const int n_compact = k;
+                memset(s_fbr, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
+                int coop_rc = 1;
+                if(n_compact > 0) {
+                    const bool single_per_team =
+                        ((long long) n_compact * (long long) GRAV_COOP_MAX_LANES_PER_TARGET <= (long long) gizmo_gpu_lane_count());
+                    if(single_per_team) {
+                        GpuGravPacketWalk<GravPacketSingleTeamPolicy> f;
+                        f.ctx = ctx; f.d_idx = s_idx; f.n_cand = n_compact;
+                        f.d_acc = s_acc; f.d_ninter = s_ninter; f.d_pot = s_pot;
+                        f.d_failed = s_failed; f.d_fail_by_reason = s_fbr;
+                        coop_rc = gpu_grav_packet_launch_row(f, g_grav_coop_rows[0], 0, 0,
+                                                             "gravtree_straggler_coop_single", nullptr);
+                    } else {
+                        GpuGravPacketWalk<GravPacketMaskedTeamPolicy> f;
+                        f.ctx = ctx; f.d_idx = s_idx; f.n_cand = n_compact;
+                        f.d_acc = s_acc; f.d_ninter = s_ninter; f.d_pot = s_pot;
+                        f.d_failed = s_failed; f.d_fail_by_reason = s_fbr;
+                        coop_rc = gpu_grav_packet_launch_row(f, g_grav_coop_rows[0], 0, 0,
+                                                             "gravtree_straggler_coop_packet", nullptr);
+                    }
+                }
+                if(coop_rc == 0) {
+                    for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] += (long long) s_fbr[r];}
+                    Kokkos::parallel_reduce("grav_straggler_scatter", Kokkos::RangePolicy<>(0, n_compact),
+                        KOKKOS_LAMBDA(const int idx_s, int &nfail) {
+                            const int a = s_pos[idx_s];
+                            if(s_failed[idx_s] == 0) {
+                                d_acc[a] = s_acc[idx_s];
+                                d_ninter[a] = s_ninter[idx_s];
+                                d_pot[a] = s_pot[idx_s];
+                                d_failed[a] = 0;
+                            } else {
+                                d_failed[a] = 3;   /* cooperative give-up: replay once via unlimited flat */
+                                nfail++;
+                            }
+                        }, n_coop_failed);
+                    gizmo_gpu_check_last_error("grav_straggler_scatter", n_compact);
+                } else {
+                    Kokkos::parallel_for("grav_straggler_mark_replay", Kokkos::RangePolicy<>(0, n_compact),
+                        KOKKOS_LAMBDA(const int idx_s) {
+                            d_failed[s_pos[idx_s]] = 3;
+                        });
+                    Kokkos::fence("grav_straggler_mark_replay");
+                    n_coop_failed = n_compact;
+                }
+                gizmo_gpu_free_shared_cached(strag_slab);
             } else {
-                d_failed[a] = 1;   /* met a pseudo-particle */
+                Kokkos::parallel_reduce("grav_straggler_oom_replay", Kokkos::RangePolicy<>(0, num_active),
+                    KOKKOS_LAMBDA(const int a, int &nfail) {
+                        if(d_failed[a] == 2) {d_failed[a] = 3; nfail++;}
+                    }, n_coop_failed);
+                gizmo_gpu_check_last_error("grav_straggler_oom_replay", num_active);
             }
-        });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("gravtree_walk_primary", num_active);
+            if(n_coop_failed > 0) {
+                gpu_gravtree_run_flat_pass(ctx, d_idx, num_active, /*filter_status=*/3, /*max_steps=*/0,
+                                           d_acc, d_ninter, d_pot, d_failed, NULL, NULL, NULL, NULL);
+            }
         }
     }
     gpu_grav_report_time_fault("gpu_gravtree_walk_primary", time_fault, ti_curr_host, 913213);
