@@ -217,6 +217,7 @@ int ModeDSegmentStream::reserve(int ntask)
     try {
         next_query_from_.reserve(n); next_reply_from_.reserve(n);
         next_query_to_.reserve(n); next_reply_to_.reserve(n);
+        receiving_query_from_.reserve(n); receiving_reply_from_.reserve(n);
     } catch(const std::bad_alloc &) {return 1;}
     return 0;
 }
@@ -226,6 +227,7 @@ void ModeDSegmentStream::release_storage()
     core.release_storage();
     std::vector<int>().swap(next_query_from_); std::vector<int>().swap(next_reply_from_);
     std::vector<int>().swap(next_query_to_); std::vector<int>().swap(next_reply_to_);
+    std::vector<int>().swap(receiving_query_from_); std::vector<int>().swap(receiving_reply_from_);
 }
 
 void ModeDSegmentStream::attach(char *const base[ROLES], size_t slot_bytes)
@@ -256,13 +258,15 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
         for(int k = 0; k < SLOTS; k++) {if(slots_[r][k].state != 0) {mode_d_stream_broken("a round opened with a slot still in use", ThisTask, r, k);}}
         expected_[r] = posted_[r] = taken_[r] = 0;
     }
-    round_ = round; segment_records_ = segment_records;
+    round_ = round; segment_records_ = segment_records; errors_ = 0;
     record_bytes_[QUERIES_OUT] = record_bytes_[QUERIES_IN] = query_bytes;
     record_bytes_[REPLIES_OUT] = record_bytes_[REPLIES_IN] = reply_bytes;
     core.exchange_counts(counts_to_peer);
     const int nt = NTask;
     next_query_from_.assign(nt, 0); next_reply_from_.assign(nt, 0);
     next_query_to_.assign(nt, 0); next_reply_to_.assign(nt, 0);
+    receiving_query_from_.assign(nt, 0); receiving_reply_from_.assign(nt, 0);
+    probe_start_[0] = probe_start_[1] = (ThisTask + 1) % nt;
     int anomaly = 0;
     for(int p = 0; p < nt; p++) {
         if(p == ThisTask) {continue;}
@@ -279,14 +283,34 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
     return 0;
 }
 
+/* Receive into each free slot a segment that has already arrived: the peers that still owe this rank a segment are probed by
+ * explicit source and exactly the message found is received.  Never a wildcard (any-source) receive or probe, which an MPI
+ * library may have to keep open on its shared-memory and network paths at once.  At most SLOTS owing peers are probed per
+ * call, from where the last call stopped, so every owing peer is probed in turn; finding them may step over up to NTask peers.
+ * A slot is only ever given to a segment that is there, so the exchange cannot wait on a slot reserved for a sender that is
+ * not sending; one sender's segments arrive in its order (MPI's order between one source and one destination). */
 void ModeDSegmentStream::post_receives(int role, int expected_total)
 {
     const int tag = (role == QUERIES_IN) ? TAG_MODE_D_QUERY_SEGMENT : TAG_MODE_D_REPLY_SEGMENT;
-    for(int k = 0; k < SLOTS && posted_[role] < expected_total; k++) {
+    std::vector<int> &received_from = (role == QUERIES_IN) ? receiving_query_from_ : receiving_reply_from_;
+    int &next = (role == QUERIES_IN) ? probe_start_[0] : probe_start_[1];
+    const int nt = NTask;
+    int k = 0, visits = 0;
+    for(int step = 0; step < nt && visits < SLOTS && posted_[role] < expected_total; step++) {
+        while(k < SLOTS && slots_[role][k].state != 0) {k++;}
+        if(k == SLOTS) {break;}   /* no free slot */
+        const int p = next; next = (next + 1) % nt;
+        if(p == ThisTask) {continue;}
+        const int owed = (role == QUERIES_IN) ? segments_from(p) : segments_to(p);
+        if(received_from[p] >= owed) {continue;}
+        visits++;
+        int arrived = 0; MPI_Message msg = MPI_MESSAGE_NULL; MPI_Status st;
+        MPI_Improbe(p, tag, MPI_COMM_WORLD, &arrived, &msg, &st);
+        if(!arrived) {continue;}
         Slot &s = slots_[role][k];
-        if(s.state != 0) {continue;}
-        MPI_Irecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE, MPI_ANY_SOURCE, tag, MPI_COMM_WORLD, &s.req);
-        s.state = 1; posted_[role]++;
+        MPI_Imrecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE, &msg, &s.req);
+        s.state = 1; posted_[role]++; received_from[p]++;
+        next = p;   /* the same sender may have more waiting */
     }
 }
 

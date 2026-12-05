@@ -9,6 +9,9 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+#include "../core/transport_subcycle.h"
+#endif
 #include "domain_key_functions.h"
 #include "../declarations/gpu_rng.h"
 #include "../core/wakeup_sidecar.h"
@@ -1458,6 +1461,13 @@ static double domain_gas_work_weight(int i)
 #endif
 #ifdef CRFLUID_EVOLVE_SPECTRUM // again, cost totally dominated by dense gas here, this helps significantly
     {double nH_cgs = CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; if(nH_cgs > 1) {weight *= 100.;} else {weight *= 10.;}}
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    {
+        double dt_i = get_particle_timestep_in_physical(i, P);
+        int n_need = transport_subcycle_need(dt_i, CellP[i].Transport_Dt_Subcycle, TRANSPORT_SUBCYCLE);
+        if(n_need > 1) {weight *= (1.0 + 0.5 * (double)(n_need - 1));}
+    }
 #endif
     return weight;
 }

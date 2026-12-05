@@ -9,6 +9,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/transport_subcycle.h"   /* the sub-step count and the sub-step loop's stride */
 #include "../gravity/gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
 #include "../mesh/neighbor_list.h"
 #include "../mesh/gpu_neighbor_list.h"
@@ -146,9 +147,7 @@ static void compute_transport_subcycle_count(void)
     double min_transport_dt_global, max_hydro_dt_global;
     MPI_Allreduce(&min_transport_dt_local, &min_transport_dt_global, 1, MPI_DOUBLE, MPI_MIN, MPI_COMM_WORLD);
     MPI_Allreduce(&max_hydro_dt_local, &max_hydro_dt_global, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    All.Transport_Subcycle_N = 1;
-    if(min_transport_dt_global > 0 && min_transport_dt_global < MAX_REAL_NUMBER && max_hydro_dt_global > min_transport_dt_global)
-        All.Transport_Subcycle_N = IMIN((int)ceil(max_hydro_dt_global / min_transport_dt_global), TRANSPORT_SUBCYCLE);
+    All.Transport_Subcycle_N = transport_subcycle_need(max_hydro_dt_global, min_transport_dt_global, TRANSPORT_SUBCYCLE);
     All.Transport_Subcycle_dt_fraction = 1.0 / (double)All.Transport_Subcycle_N;
     if(ThisTask == 0 && All.Transport_Subcycle_N > 1)
         printf("Transport subcycling: %d sub-steps (hydro_dt/transport_dt = %.1f)\n",
@@ -735,12 +734,12 @@ void calculate_non_standard_physics(void)
        and the RT block above, so nothing mutates the particle array or the
        ghost lifecycle between this build and the end of the loop. */
     transport_subcycle_prepare_topology();
-    for(int transport_sub = 0; transport_sub < All.Transport_Subcycle_N; transport_sub++) {
+    for(int transport_sub = 0; transport_sub < All.Transport_Subcycle_N; transport_sub += transport_subcycle_round_step()) {
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_substep");
     cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's previous sub-step */
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
-    transport_subcycle_kick();
+    transport_subcycle_kick(transport_sub);
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)

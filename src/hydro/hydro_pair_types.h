@@ -31,6 +31,19 @@
 #define HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
 #endif
 
+/* With per-cell transport sub-step levels the rows of the sub-steps' shared list are sorted by how often each cell
+   updates: the rows from row_end[c-1] (0 for c = 0) up to row_end[c] update once every 2^c sub-steps, each update
+   covering min(2^c, sub_steps_left) sub-steps of the cell's own step. n_classes = 0: every row updates on every sub-step. */
+#define TRANSPORT_LEVEL_MAX_CLASSES 31
+struct transport_level_rows {int n_classes; int sub_steps_left; int row_end[TRANSPORT_LEVEL_MAX_CLASSES];};
+KOKKOS_INLINE_FUNCTION int transport_level_span_of_row(const struct transport_level_rows &rows, int aa)
+{
+    if(rows.n_classes <= 0) {return 1;}
+    int c = 0; while(c < rows.n_classes - 1 && aa >= rows.row_end[c]) {c++;}
+    const int stride = 1 << c;
+    return (stride < rows.sub_steps_left) ? stride : rows.sub_steps_left;
+}
+
 #ifndef HLL_DIFFUSION_COMPROMISE_FACTOR
 #ifdef MAGNETIC
 #define HLL_DIFFUSION_COMPROMISE_FACTOR 1.1

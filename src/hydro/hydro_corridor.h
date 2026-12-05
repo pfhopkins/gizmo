@@ -194,7 +194,7 @@ const nlr_external_csr * gizmo_hydro_corridor_external_csr(void);
  * publishes one, the transport sub-steps build their own. query_radii is resized and filled here. */
 struct gpu_neighbor_list_t;
 void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &query_radii, const char *owner_name,
-                                 const struct gpu_neighbor_list_t *device);
+                                 const struct gpu_neighbor_list_t *device, int n_rows);
 
 /* The same published view as plain arrays, for consumers that do not include the
  * runner header (the MG solve), with the device copy built with it (*device has no

@@ -227,7 +227,7 @@ void gizmo_hydro_corridor_begin(void)
     /* The search gizmo_gradients_prep_symlist built (gpu_build_symmetric_neighbor_list:
      * symmetric, gas only, the default radius policy, both radii scaled by the
      * ghost safety factor); each consumer is checked against it. */
-    gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro", &gizmo_sym_neighbor_list_device);
+    gizmo_sym_external_csr_view(&g_corridor_csr, g_corridor_query_radii, "corridor:hydro", &gizmo_sym_neighbor_list_device, gizmo_sym_num_active);
     g_corridor_csr_valid                 = true;
     g_corridor_pool_epoch                = g_corridor_csr.pool_epoch;
 
@@ -238,23 +238,23 @@ void gizmo_hydro_corridor_begin(void)
  * gas only, the default radius policy, both radii scaled by the ghost safety factor), each
  * row's search radius in query_radii (resized here), stamped with the live ghost import. The
  * view borrows gizmo_sym_*; device may be nullptr (no device copy: the runner stages the host
- * arrays per call). */
+ * arrays per call). n_rows: the view covers the first n_rows rows (all: gizmo_sym_num_active). */
 void gizmo_sym_external_csr_view(nlr_external_csr *csr, std::vector<double> &query_radii, const char *owner_name,
-                                 const struct gpu_neighbor_list_t *device)
+                                 const struct gpu_neighbor_list_t *device, int n_rows)
 {
     const double gsl_safety = gizmo_ghost_safety_factor();
-    query_radii.resize((size_t)gizmo_sym_num_active);
+    query_radii.resize((size_t)n_rows);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, gizmo_sym_num_active))
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
-    for(int aa = 0; aa < gizmo_sym_num_active; aa++) {
+    for(int aa = 0; aa < n_rows; aa++) {
         query_radii[aa] = gsl_safety * (double)P[gizmo_sym_active_indices[aa]].KernelRadius;
     }
     csr->active_indices        = gizmo_sym_active_indices;
-    csr->num_active            = gizmo_sym_num_active;
+    csr->num_active            = n_rows;
     csr->offsets               = gizmo_sym_neighbor_list.offsets;
     csr->neighbors             = gizmo_sym_neighbor_list.neighbors;
-    csr->total_pairs           = gizmo_sym_neighbor_list.total_pairs;
+    csr->total_pairs           = (n_rows == gizmo_sym_num_active) ? gizmo_sym_neighbor_list.total_pairs : gizmo_sym_neighbor_list.offsets[n_rows];
     csr->owner_name            = owner_name;
     csr->type_mask             = 1u;
     csr->search_mode           = MODE_B_SEARCH_SYMMETRIC;
