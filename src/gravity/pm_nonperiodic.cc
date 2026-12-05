@@ -971,7 +971,7 @@ int pmforce_nonperiodic_with_tidal(int grnr, int with_tidal)
   (void) with_tidal;
   double fac, to_slab_fac;
   double re, im;
-  long i, level, sendTask, recvTask, flag, flagsum;
+  long i, j, level, sendTask, recvTask, flag, flagsum;
   long x, y, z, ip, dim;
   long num_on_grid, num_field_points;
   int *localfield_count, *localfield_first, *localfield_offset, *localfield_recv;
