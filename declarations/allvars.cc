@@ -48,6 +48,9 @@ int MaxTopNodes;		/*!< Maximum number of nodes in the top-level tree used for do
 
 int RestartFlag;		/*!< taken from command line used to start code. 0 is normal start-up from initial conditions, 1 is resuming a run from a set of restart files, while 2 marks a restart from a snapshot file. */
 int IC_Metallicity_Columns[6];
+#ifdef INPUT_READ_STELLA_STARS
+int IC_StellaStarBlocksAbsent;
+#endif
 
 int RestartSnapNum;
 int SelRnd;

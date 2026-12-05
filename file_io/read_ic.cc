@@ -121,6 +121,9 @@ void read_ic(char *fname)
         for(i = 0; i < NumPart; i++) {if(All.MassTable[P[i].Type] != 0) {P[i].Mass = All.MassTable[P[i].Type];}}
     }
 
+#ifdef INPUT_READ_STELLA_STARS
+    {int a = 0; MPI_Allreduce(&IC_StellaStarBlocksAbsent, &a, 1, MPI_INT, MPI_BOR, MPI_COMM_WORLD); IC_StellaStarBlocksAbsent = a;} /* set on the reading tasks only */
+#endif
 #ifdef METALS
     {int cols[6]; MPI_Allreduce(IC_Metallicity_Columns, cols, 6, MPI_INT, MPI_MAX, MPI_COMM_WORLD); for(i=0;i<6;i++) {IC_Metallicity_Columns[i]=cols[i];}} /* set on the reading tasks only */
 #endif
@@ -1445,6 +1448,9 @@ void read_file(char *fname, int readTask, int lastTask)
                                     {printf("PartType%d/%s not in %s: the element slots would read as zeros (pure H, Z = 0) (STL-468)\n", type, buf, fname); endrun(8477);}
 #endif
                                 n_blocks_zerofilled++;
+#ifdef INPUT_READ_STELLA_STARS
+                                if(type == 4 && RestartFlag == 0) {IC_StellaStarBlocksAbsent |= (blocknr == IO_AGE) ? 1 : (blocknr == IO_SAMPLE_IMF_MSTAR) ? 2 : (blocknr == IO_BIRTH_METALLICITY) ? 4 : 0;}
+#endif
                                 if(RestartFlag >= 2)
                                     {printf("WARNING: PartType%d/%s not in %s: %lld values zero-filled\n", type, buf, fname, n_in_file); fflush(stdout);}
                             }

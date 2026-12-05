@@ -66,11 +66,16 @@ void resolvedism_init_ic_star(int i)
 {
     char msg[300];
     if(P[i].sampled != 0 && P[i].sampled != 1) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: star ID %llu has IMFSampledFlag %d", (unsigned long long)P[i].ID, P[i].sampled); terminate(msg);}
+#ifdef GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL
+    if(P[i].sampled == 0 && STELLA_OWNS_STAR(P[i])) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: star ID %llu has a Stella StarModel but IMFSampledFlag 0", (unsigned long long)P[i].ID); terminate(msg);}
+    if(P[i].sampled == 1 && P[i].StarModel == STAR_MODEL_FIRE_SSP) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: star ID %llu has IMFSampledFlag 1 but StarModel FIRE_SSP", (unsigned long long)P[i].ID); terminate(msg);}
+#endif
     if(P[i].sampled == 0) {
         if(P[i].MstarSampleIMF[0] > 0) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: star ID %llu has a drawn mass but IMFSampledFlag 0", (unsigned long long)P[i].ID); terminate(msg);}
         return; /* not a Stella star: today's treatment */
     }
-    if(All.ComovingIntegrationOn ? !(P[i].FormationTime > 0) : !(P[i].FormationTime != 0)) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: Stella star ID %llu has no StellarFormationTime in the IC", (unsigned long long)P[i].ID); terminate(msg);}
+    if(IC_StellaStarBlocksAbsent) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: Stella star ID %llu but the IC lacks PartType4 block(s) %d (1 StellarFormationTime, 2 SampleIMFStellarMasses, 4 BirthMetallicity)", (unsigned long long)P[i].ID, IC_StellaStarBlocksAbsent); terminate(msg);}
+    if(All.ComovingIntegrationOn && !(P[i].FormationTime > 0)) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: Stella star ID %llu has scale factor of formation %g", (unsigned long long)P[i].ID, (double)P[i].FormationTime); terminate(msg);}
     if(P[i].FormationTime > All.TimeBegin) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: Stella star ID %llu forms after TimeBegin", (unsigned long long)P[i].ID); terminate(msg);}
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
 #ifndef GALSF_RESOLVEDISM_POPIII_STARS
@@ -78,13 +83,19 @@ void resolvedism_init_ic_star(int i)
 #endif
 #endif
     const double M = P[i].MstarSampleIMF[0]; /* drawn mass [Msun]; <= 0: remnant */
+#ifdef GALSF_RESOLVEDISM_TYPE_IA
+    if(M > 0 && P[i].M_drawn_Ia > 0) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: living star ID %llu carries MDrawnIa %g: only a WD remnant may", (unsigned long long)P[i].ID, (double)P[i].M_drawn_Ia); terminate(msg);}
+#endif
 #ifdef KETJU_PN_REMNANT_TAG
     if(M <= 0) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: remnant ID %llu in the IC: RemnantType is not read", (unsigned long long)P[i].ID); terminate(msg);}
 #endif
-    P[i].MstarSampleIMF[1] = P[i].MstarSampleIMF[2] = P[i].MstarSampleIMF[3] = 0;
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+    if(M > 0 && !(resolvedism_star_age_yr(i) < get_star_lifetime(M, log10(M), log10(DMAX(P[i].BirthMetallicity, 1e-10))))) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: star ID %llu (%g Msun) is past its lifetime at the start: dead on arrival", (unsigned long long)P[i].ID, M); terminate(msg);}
+#endif
+    P[i].MstarSampleIMF[1] = P[i].MstarSampleIMF[2] = P[i].MstarSampleIMF[3] = 0; /* parent index, f_acc, formation temperature: star-formation scratch, 0 after finalize_sampled_star */
 #ifdef GALSF_RESOLVEDISM_WINDS
     P[i].WindMassAccum = 0; P[i].WindMomentumAccum = 0;
-    P[i].M_current_old = (M > 0) ? M : P[i].Mass * UNIT_MASS_IN_SOLAR;
+    P[i].M_current_old = (M > 0) ? M : P[i].Mass * UNIT_MASS_IN_SOLAR; /* set as finalize_sampled_star does; not read by the wind step */
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
     if(M > 0) {
         const double logM = log10(M), logZ = log10(DMAX(P[i].BirthMetallicity, 1e-10));
@@ -93,11 +104,15 @@ void resolvedism_init_ic_star(int i)
         if(!(P[i].MstarSampleIMF[4] > 0)) { /* birth mass = current + the wind already lost: pending wind = cum(age) - (birth - M) = 0 now */
             double cum = 0; for(int kk = 0; kk < STBL_NELEM; kk++) {cum += stellar_elem_ej_wind_cumulative(logM, logZ, lage, kk);}
             P[i].MstarSampleIMF[4] = P[i].Mass + cum / UNIT_MASS_IN_SOLAR;
+            printf("INPUT_READ_STELLA_STARS: star ID %llu birth mass not in the IC: %.9g Msun = current + cumulative wind %.9g Msun at table age 10^%.6f yr\n", (unsigned long long)P[i].ID, P[i].MstarSampleIMF[4] * UNIT_MASS_IN_SOLAR, cum, lage);
         }
+#else
+        if(lage > 2.0) {snprintf(msg, sizeof(msg), "INPUT_READ_STELLA_STARS: aged star ID %llu with winds needs its birth mass (N_STELLAR_MASS >= 5)", (unsigned long long)P[i].ID); terminate(msg);}
 #endif
-#ifndef GALSF_RESOLVEDISM_SNAPSHOT_KEEPS_LAST_WIND_AGE
-        P[i].last_wind_log_age = lage;
+#ifdef GALSF_RESOLVEDISM_SNAPSHOT_KEEPS_LAST_WIND_AGE
+        if(!(P[i].last_wind_log_age > 0)) /* not in the IC */
 #endif
+        {P[i].last_wind_log_age = lage;}
     }
 #endif
 #endif
