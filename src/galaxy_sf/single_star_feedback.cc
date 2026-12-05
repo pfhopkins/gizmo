@@ -732,7 +732,7 @@ void single_star_feedback_finalize(const int *list, int n)
          {double e = (ev.E > 0) ? dm * (ev.E / UNIT_ENERGY_IN_CGS) / (ev.Mej / UNIT_MASS_IN_SOLAR) : 0.5 * dm * pow(ev.v_kms / UNIT_VEL_IN_KMS, 2);
           if(ev.E > 0 || ev.v_kms > 1000.) {ledger_add(LEDGER_E_CR_OFFERED, All.CosmicRay_SNeFraction * e);}}
 #endif
-         ESTEP_BOOK((ev.E > 0) ? EBK_FB_SN : EBK_FB_WIND, (ev.E > 0) ? dm * (ev.E / UNIT_ENERGY_IN_CGS) / (ev.Mej / UNIT_MASS_IN_SOLAR) : 0.5 * dm * pow(ev.v_kms / UNIT_VEL_IN_KMS, 2)); /* energy trace: what the event gives, at the star */
+         ESTEP_BOOK((kind == SSE_IA) ? EBK_FB_IA : (kind == SSE_AGB) ? EBK_FB_AGB : (kind == SSE_WIND) ? EBK_FB_WIND : (ev.E > 0) ? EBK_FB_SN : EBK_FB_FAILED, (ev.E > 0) ? dm * (ev.E / UNIT_ENERGY_IN_CGS) / (ev.Mej / UNIT_MASS_IN_SOLAR) : 0.5 * dm * pow(ev.v_kms / UNIT_VEL_IN_KMS, 2)); /* energy trace: what the event gives, at the star, booked by kind as stella_dev (fb_sn, fb_ia, fb_failed, fb_wind, fb_agb; all in the fb_mech stage) */
          if(kind != SSE_WIND) {double dr = P[i].Mass - SINGLE_STAR_MASS_AFTER_DEATH(i, ev); ledger_add(LEDGER_M_REMNANT_RESET, dr); ledger_add(LEDGER_MZ_STARS_LOST, dr * P[i].Metallicity[0]);
 #ifdef LEDGER_SLOTS
              for(int k = 0; k < NUM_METAL_SPECIES; k++) {ledger_add_slot(LEDGER_SLOT_FROM_STARS, k, dr * P[i].Metallicity[k]);}
