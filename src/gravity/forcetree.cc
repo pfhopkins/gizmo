@@ -4005,7 +4005,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
      * mymalloc accounting; the matching gpu_father_free lives in force_treefree. */
     if(retained.father
        && retained.father_slots >= tree_particle_slots
-       && retained.father_slots <= 2 * tree_particle_slots)
+       && (long long) retained.father_slots <= 2LL * (long long) tree_particle_slots)
     {
         Father = retained.father; retained.father = NULL;
         g_live_father_slots = retained.father_slots;
@@ -4038,7 +4038,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
     {
         if(retained.foreign_tag && retained.foreign_type && retained.foreign_zeta && retained.foreign_soft
            && retained.foreign_slots >= foreign_slots
-           && retained.foreign_slots <= 2 * foreign_slots)
+           && (long long) retained.foreign_slots <= 2LL * (long long) foreign_slots)
         {
             ForeignLeafTag  = retained.foreign_tag;  retained.foreign_tag  = NULL;
             ForeignLeafType = retained.foreign_type; retained.foreign_type = NULL;
@@ -4217,11 +4217,14 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
         return 0;
     }
 
-    /* Slow path: physically grow foreign storage with 1.25x geometric headroom (clamped to
-     * MaxForeignNodes) so monotonically creeping LET sizes do not trigger per-build reallocations;
-     * falls back cleanly to exact foreign_needed if the headroom allocation does not fit. */
+    /* Slow path: physically grow foreign storage with 1.25x geometric headroom (and at least
+     * 16,384 slots for targeted on-demand LET patches, clamped to MaxForeignNodes) so
+     * monotonically creeping LET sizes do not trigger per-build reallocations; falls back
+     * cleanly to exact foreign_needed if the headroom allocation does not fit. */
     long long alloc_foreign_ll = (long long) n_foreign_req + (long long) n_foreign_req / 4;
-    const long long geo_from_live = g_live_foreign_sidecar_slots + g_live_foreign_sidecar_slots / 4;
+    const long long patch_headroom_ll = (long long) n_foreign_req + 16384LL;
+    if(patch_headroom_ll > alloc_foreign_ll) {alloc_foreign_ll = patch_headroom_ll;}
+    const long long geo_from_live = (long long) g_live_foreign_sidecar_slots + (long long) g_live_foreign_sidecar_slots / 4;
     if(geo_from_live > alloc_foreign_ll) {alloc_foreign_ll = geo_from_live;}
     if(alloc_foreign_ll > (long long) MaxForeignNodes) {alloc_foreign_ll = (long long) MaxForeignNodes;}
     if(alloc_foreign_ll < (long long) n_foreign_req) {alloc_foreign_ll = (long long) n_foreign_req;}

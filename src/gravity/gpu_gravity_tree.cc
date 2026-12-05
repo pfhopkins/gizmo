@@ -186,13 +186,14 @@ static void *tree_soa_alloc(size_t bytes)
 {
     /* The mirror is about half the shared-space bytes a tree build releases, so it takes
      * the same treatment as the node arrays: its length is recorded here and used to
-     * migrate it home before it is released. */
-    try { void *ptr = Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>("gravity_tree_soa", bytes);
-          gizmo_gpu_shared_track(ptr, bytes);
-          /* before anything touches it, so the first write already lands where the policy wants */
-          gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_STORAGE_PLACEMENT, "Gravity tree mirror");
-          return ptr; }
-    catch(const std::exception &) { return NULL; }
+     * migrate it home before it is released, and allocation routes through
+     * gizmo_gpu_alloc_shared (via gpu_tree_alloc_bytes) so idle staging-pool memory is
+     * reclaimed on OOM. */
+    void *ptr = gpu_tree_alloc_bytes(bytes, "gravity_tree_soa");
+    if(!ptr) {return NULL;}
+    /* before anything touches it, so the first write already lands where the policy wants */
+    gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_STORAGE_PLACEMENT, "Gravity tree mirror");
+    return ptr;
 }
 
 static int alloc_arrays_(int n)

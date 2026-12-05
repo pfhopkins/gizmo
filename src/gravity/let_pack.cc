@@ -2418,16 +2418,9 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
      * tree cannot hold the import must not begin installing into it.  Unlike the ceiling this is
      * not retryable: the ceiling can be raised, node memory cannot, so it joins the hard-failure
      * statuses the caller already drains. */
-    /* Reserve a small headroom above the initial exchange so targeted on-demand patches can
-     * append missing subtrees in place without reallocating or rebuilding the tree. */
-    const long long patch_headroom = 16384;
-    long long alloc_target = foreign_needed + patch_headroom;
-    if(alloc_target > (long long) MaxForeignNodes) {alloc_target = (long long) MaxForeignNodes;}
-    int grow_failed_local = (force_tree_grow_foreign_storage(alloc_target) != 0) ? 1 : 0;
-    if(grow_failed_local && alloc_target > foreign_needed)
-    {
-        grow_failed_local = (force_tree_grow_foreign_storage(foreign_needed) != 0) ? 1 : 0;
-    }
+    /* force_tree_grow_foreign_storage reserves geometric + patch headroom when it fits and
+     * falls back silently to exact foreign_needed under memory pressure. */
+    int grow_failed_local = (force_tree_grow_foreign_storage(foreign_needed) != 0) ? 1 : 0;
     if(!grow_failed_local && AllocatedForeignNodes > 0)
     {
         /* Every foreign slot with storage must have its leaf identity on both sides before anything is installed: the
