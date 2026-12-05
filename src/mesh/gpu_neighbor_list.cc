@@ -2286,15 +2286,101 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     gnl->offsets = (int64_t *) ngl_alloc_shared(offsets_bytes, "ngl_pairs_offsets");
     if(!gnl->offsets) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the CSR row offsets", offsets_bytes); return;}
 
-    /* Per-particle scratchpad for fused single-pass build. Each active particle
-     * gets a fixed stride (NGL_SCRATCH_STRIDE) of int slots in d_scratch; the BVH
-     * walk emits j-indices directly there, with the count tracked in d_counts.
-     * After scan + compact we transcribe into the dense CSR neighbors[] array.
-     * Memory: stride * num_active * 4 bytes (e.g. 256 * 2M * 4 = 2GB). */
+    /* Per-particle scratchpad for fused single-pass build.
+     * On CPU (HostSpace), avoid allocating/freeing num_active * 512 * 4 bytes (0.5-2 GB)
+     * per call and 2 KB strided writes: use persistent per-thread dense std::vector<int>
+     * buffers with an L1-hot stack staging buffer, then scatter into exact-size gnl->neighbors.
+     * Produces the exact same CSR offsets and neighbor order as the GPU path. */
     constexpr int NGL_SCRATCH_STRIDE = 512;
+    size_t na_safe = (size_t)((num_active > 0) ? num_active : 1);
+    if(gizmo_gpu_default_space_is_host()) {
+        int n_threads = 1;
+#ifdef _OPENMP
+        n_threads = omp_get_max_threads();
+        if(n_threads < 1) {n_threads = 1;}
+#endif
+        static std::vector<std::vector<int>> tls_ngb;
+        static std::vector<int> host_counts, host_src_tid;
+        static std::vector<int64_t> host_src_off;
+        if((int)tls_ngb.size() < n_threads) {tls_ngb.resize((size_t)n_threads);}
+        if(host_counts.size() < na_safe) {
+            host_counts.resize(na_safe);
+            host_src_tid.resize(na_safe);
+            host_src_off.resize(na_safe);
+        }
+        const int smode = search_mode;
+        const double sr_fac = search_radius_factor;
+        const double j_rad_scale = j_kernel_radius_scale;
+        const double *radii = d_radii;
+        const double *src_pos = d_source_pos;
+        const struct SidxSegmentView own_walk = own_view, ghost_walk = ghost_view;
+#ifdef _OPENMP
+        #pragma omp parallel
+#endif
+        {
+            int tid = 0;
+#ifdef _OPENMP
+            tid = omp_get_thread_num();
+#endif
+            std::vector<int> &buf = tls_ngb[(size_t)tid];
+            buf.clear();
+            int local_buf[NGL_SCRATCH_STRIDE];
+#ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 64)
+#endif
+            for(int aa = 0; aa < num_active; aa++) {
+                const double h_i = radii[aa] * sr_fac;
+                const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
+                const int cnt = sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
+                                                     local_buf, NGL_SCRATCH_STRIDE);
+                host_counts[(size_t)aa] = cnt;
+                host_src_tid[(size_t)aa] = tid;
+                const size_t base = buf.size();
+                host_src_off[(size_t)aa] = (int64_t)base;
+                if(cnt > 0) {
+                    if(cnt <= NGL_SCRATCH_STRIDE) {
+                        buf.insert(buf.end(), local_buf, local_buf + cnt);
+                    } else {
+                        buf.resize(base + (size_t)cnt);
+                        sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
+                                             buf.data() + base, cnt);
+                    }
+                }
+            }
+        }
+        int64_t total = 0;
+        for(int aa = 0; aa < num_active; aa++) {
+            gnl->offsets[aa] = total;
+            total += (int64_t)host_counts[(size_t)aa];
+        }
+        if(total < 0 || (uint64_t)total > (uint64_t)(SIZE_MAX / sizeof(int))) {
+            fprintf(stderr,
+                "[NGL FATAL rank=%d] CSR total_pairs implausible: caller=%s num_active=%d "
+                "total_pairs=%lld  search_radius_factor=%g j_kernel_radius_scale=%g\n",
+                ThisTask, caller_label ? caller_label : "?", num_active, (long long)total,
+                search_radius_factor, j_kernel_radius_scale);
+            fflush(stderr);
+            endrun(915100);
+        }
+        gnl->offsets[num_active] = total;
+        gnl->total_pairs = total;
+        size_t neighbors_bytes = (size_t)((total > 0) ? total : 1) * sizeof(int);
+        gnl->neighbors = (int *) ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors");
+        if(!gnl->neighbors) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the CSR neighbour list", neighbors_bytes); return;}
+        int *neighbors = gnl->neighbors;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(num_active > 1024)
+#endif
+        for(int aa = 0; aa < num_active; aa++) {
+            const int cnt = host_counts[(size_t)aa];
+            if(cnt > 0) {
+                const int *src = tls_ngb[(size_t)host_src_tid[(size_t)aa]].data() + host_src_off[(size_t)aa];
+                memcpy(neighbors + gnl->offsets[aa], src, (size_t)cnt * sizeof(int));
+            }
+        }
+    } else {
     /* size_t cast required: int * int overflows for num_active > ~4.19M (e.g. fire_m11i
      * gas-per-rank), wrapping to negative int → ~UINT64_MAX after promotion to size_t. */
-    size_t na_safe = (size_t)((num_active > 0) ? num_active : 1);
     size_t scratch_bytes = na_safe * (size_t)NGL_SCRATCH_STRIDE * sizeof(int);
     int *d_scratch = (int *) ngl_alloc_device(scratch_bytes, "ngl_pairs_scratch");
     if(!d_scratch) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the neighbour-walk scratchpad", scratch_bytes); return;}
@@ -2354,17 +2440,6 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
         gizmo_gpu_check_last_error("ngb_fused", num_active);
         }
 
-    }
-
-    /* Count overflow particles (count > stride: they need a re-walk in compact phase) */
-    int overflow_count = 0;
-    {
-        int *counts = d_counts;
-        Kokkos::parallel_reduce("ngb_overflow_check", num_active,
-            KOKKOS_LAMBDA(int aa, int &local) {
-                if(counts[aa] > NGL_SCRATCH_STRIDE) local++;
-            }, overflow_count);
-        Kokkos::fence();
     }
 
     /* GPU exclusive prefix scan: counts → offsets, returning total.
@@ -2437,6 +2512,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     /* Free temporaries.  The staged query radii and positions are kept for the trim below. */
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_scratch);
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_counts);
+    }
 
 
     /* Two things may remain to be done to the walk's list, both on one host copy of it.
@@ -2456,8 +2532,15 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     const int need_drift = !pool_current;
     const int need_trim = !own_frame.exact;
     if(gnl->total_pairs > 0 && gnl->neighbors && (need_drift || need_trim)) {
-        std::vector<int> ngb_host((size_t)gnl->total_pairs);
-        gpu_ngb_copy_neighbors_to_host(gnl, ngb_host.data());
+        std::vector<int> ngb_host;
+        const int *ngb_read = NULL;
+        if(gizmo_gpu_default_space_is_host() && !need_trim) {
+            ngb_read = gnl->neighbors;
+        } else {
+            ngb_host.resize((size_t)gnl->total_pairs);
+            gpu_ngb_copy_neighbors_to_host(gnl, ngb_host.data());
+            ngb_read = ngb_host.data();
+        }
         if(need_drift) {
             /* Ghosts imported for this step were advanced to the current time by
              * their owners before being packed, so the whole imported segment is
@@ -2486,7 +2569,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
             if(++pool_seen_gen == 0u) {std::fill(pool_seen.begin(), pool_seen.end(), 0u); pool_seen_gen = 1u;}
             pool_behind.clear();
             for(int64_t idx_n = 0; idx_n < gnl->total_pairs; idx_n++) {
-                int j = ngb_host[idx_n];
+                int j = ngb_read[idx_n];
                 if(j < 0 || j >= num_total) continue;
                 if(ghosts_current && j >= ghost_base) continue;
                 if(pool_seen[(size_t)j] == pool_seen_gen) continue;
