@@ -40,5 +40,5 @@ IMFSampleMinMass             0.08
 SFCooldownFreeFallFraction   0.1
 StellarTablesFile            SET_BY_TEST
 MaxStellarTimestep           10000.0
-InitMetallicity              1.0
+InitMetallicity              0.5
 InitStellarAge               10.0

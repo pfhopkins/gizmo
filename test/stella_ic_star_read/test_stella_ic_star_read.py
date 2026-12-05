@@ -10,7 +10,8 @@ Bars:
   the table's remnant type and remnant mass and ejects the rest of its 12 Msun with 1e51 erg; the energy step trace books it
   at that SYNC;
 - snapshot_000 holds the IC values of the single stars bit for bit (formation time included) and their records (drawn mass > 0);
-  their Metallicity is their birth metallicity (0.014, to 1e-12) although the ICs give them 0.02;
+  their Metallicity is their birth metallicity (0.014, to 1e-12) although the ICs give them 0.02 and InitMetallicity is 0.5 solar
+  (0.007), with and without GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY;
 - a Type 4 particle that is not a single star gets the formation time it gets without the flag, bit for bit: the deterministic
   draw -2 InitStellarAge x U[0,1) of init.cc (particle_random_number, replicated here), or 0 in a build without
   INIT_STELLAR_METALS_AGES_DEFINED;
@@ -47,7 +48,9 @@ RANKS = 2
 RUN_TIMEOUT = 600  # s
 MAX_STEP = 1.0e-6  # MaxSizeTimestep
 T_SN = 1.78125e-6  # first star step after the death at 1.5e-6 (largest step TimeMax / 4 = 5.9375e-7), as the Sedov SN test
-WIND_IA_FLAGS = ("GALSF_RESOLVEDISM_WINDS", "GALSF_RESOLVEDISM_WINDS_CONTINUOUS", "TEST_SINGLE_STARS_TYPE_IA_RATE_MULTIPLIER=(1.e8)")
+# + GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY, as in the Stella production Configs: the other branch of init.cc's IC metallicity
+WIND_IA_FLAGS = ("GALSF_RESOLVEDISM_WINDS", "GALSF_RESOLVEDISM_WINDS_CONTINUOUS", "TEST_SINGLE_STARS_TYPE_IA_RATE_MULTIPLIER=(1.e8)",
+                 "GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY")
 UNIT_TIME_IN_GYR = (3.085678e21 / 1.0) / 1.0e5 / (1.e9 * 3.155e7)  # constants.h, HubbleParam 1
 INIT_STELLAR_AGE_GYR = 10.0  # InitStellarAge of the parameter file
 STAR_FIELDS = ("Coordinates", "Velocities", "Masses", "StellarFormationTime", "SingleStarDrawnMass", "SingleStarBirthMetallicity",
@@ -165,10 +168,11 @@ def base(tables):
 
 @pytest.fixture(scope="module")
 def winds(tables):
-    """+ winds and a scaled-up Type Ia hazard: the 40 Msun star without its wind state; the white dwarf alone"""
+    """+ winds, a scaled-up Type Ia hazard and IC elements from the IC metallicity: the 40 Msun star without its wind state
+    (IC Metallicity 0.02, one column); the white dwarf alone"""
     b = build("winds_ia", WIND_IA_FLAGS)
     st = mk.stars(tables)
-    return {"stars": st, "wind": run(b, "wind", tables, lambda p: mk.make_ics(p, [st["wind_star"]])),
+    return {"stars": st, "wind": run(b, "wind", tables, lambda p: mk.make_ics(p, [st["wind_star"]], star_metallicity=[0.02])),
             "ia": run(b, "ia", tables, lambda p: mk.make_ics(p, [st["wd"]]))}
 
 
@@ -267,6 +271,15 @@ def test_aged_wind_star_owes_no_past_wind(winds, tables):
     assert event_rows(out, wid) == []
     last = sorted(out.glob("snapshot_*.hdf5"))[-1]
     assert by_id(last)["SingleStarEventBits"][wid] == 0
+
+
+def test_birth_z_wins_with_ic_elements(winds):
+    """GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY (the Stella Configs' branch): the wind star's IC Metallicity 0.02 gives way
+    to its birth Z 0.014"""
+    rc, out, log, ids = winds["wind"]
+    z = np.atleast_1d(by_id(out / "snapshot_000.hdf5")["Metallicity"][ids[0]])[0]
+    print(f"wind star: Metallicity {z!r}, birth Z {mk.Z0!r}")
+    assert abs(z / mk.Z0 - 1) < 1e-12
 
 
 def test_type_ia_clock_from_read_age(winds):
