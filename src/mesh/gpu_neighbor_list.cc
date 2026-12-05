@@ -13,6 +13,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <new>
 #include <vector>
 #include <algorithm>
 #include <iterator>
@@ -209,9 +210,18 @@ GxLeafMirrorView gx_leaf_mirror_current(int n_reachable)
  * and which import produced it (ghost_pool_is_live, ghost_provenance_epoch). */
 static uint64_t g_sidx_owned_epoch = 0;
 
+/* Deferred motion-bound raise records for g_step_sidx: computed on the host when velocities
+ * change (preserving the peak motion range and immediate non-finite check), then uploaded and
+ * applied in one batch only if g_step_sidx is actually queried by a GPU neighbour-list build. */
+struct SidxRaiseRecord;
+static std::vector<SidxRaiseRecord> *g_step_sidx_pending_motion = nullptr;
+static constexpr size_t SIDX_PENDING_MOTION_CAP = 262144;
+static void sidx_clear_pending_motion(void);
+
 void gpu_sidx_notify_owned_changed(void)
 {
     g_sidx_owned_epoch++;
+    sidx_clear_pending_motion();
 }
 
 /* Particles that stopped being gas in place, counted; see gpu_sidx_notify_member_lost. */
@@ -318,6 +328,7 @@ static void sidx_segment_free(gpu_index_segment_t *seg)
     if(seg->d_shear_folds) {gizmo_gpu_free_device(seg->d_shear_folds);}
     if(seg->h_level_offsets) {Kokkos::kokkos_free<Kokkos::HostSpace>(seg->h_level_offsets);}
     if(seg->looseness) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(seg->looseness);}
+    if(seg == &g_step_sidx.owned) {sidx_clear_pending_motion();}
     if(seg->dirty_handle >= 0) {gpu_dirty_tracker_unregister(seg->dirty_handle);}
     *seg = gpu_index_segment_t{};
 }
@@ -1708,15 +1719,130 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
     return 0;
 }
 
+static void sidx_clear_pending_motion(void)
+{
+    if(g_step_sidx_pending_motion) {g_step_sidx_pending_motion->clear();}
+}
+
+/* Upload and apply already-computed SidxRaiseRecord[0..n) onto seg in bounded chunks, then
+ * widen ancestor BVH nodes once.  Returns 0 on success, 2 if device staging was refused. */
+static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *records, int n)
+{
+    if(n <= 0 || !seg->valid) {return 0;}
+    const int source_base = seg->source_base;
+    const double touched_tiles = (n < seg->ntiles) ? (double) n : (double) seg->ntiles;
+    const int walk_paths = (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
+    const int chunk = (n < SIDX_RAISE_CHUNK) ? n : SIDX_RAISE_CHUNK;
+    SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) chunk * sizeof(SidxRaiseRecord), "sidx_raise_records");
+    if(!d_rec) {seg->rebuild_needed = 1; return 2;}
+    sfc_tile_t *tiles = seg->d_tiles;
+    tile_bvh_node_t *bvh = seg->d_bvh;
+    const int *slot_of = seg->d_slot_of;
+    double *rows = seg->d_compact_xyzh;
+    double *looseness = seg->looseness;
+    const int *shear_folds = seg->d_shear_folds;
+    int *pool = seg->d_pool;
+    for(int k0 = 0; k0 < n; k0 += chunk) {
+        const int nk = (n - k0 < chunk) ? n - k0 : chunk;
+        {
+            Kokkos::View<const SidxRaiseRecord*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(records + k0, (size_t) nk);
+            Kokkos::View<SidxRaiseRecord*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_rec, (size_t) nk);
+            Kokkos::deep_copy(dv, hv);
+        }
+        Kokkos::parallel_for("sidx_raise_members", nk, KOKKOS_LAMBDA(int k) {
+            const SidxRaiseRecord &r = d_rec[k];
+            if(r.j < 0) {return;}
+            const int slot = slot_of[r.j - source_base];
+            if(slot < 0) {return;}
+            if(r.type == SIDX_RAISE_LEFT_POOL) {pool[slot] = -1; return;}
+            struct SidxRaise m;
+            for(int d = 0; d < 3; d++) {m.u_min[d] = r.u_min[d]; m.u_max[d] = r.u_max[d];}
+            if(shear_folds && m.u_min[0] <= m.u_max[0]) {sidx_image_velocity_union(m.u_min, m.u_max, shear_folds[2 * (size_t)slot], shear_folds[2 * (size_t)slot + 1]);}
+            m.rho = r.rho; m.hmax = 0;
+            for(int t = 0; t < TILE_NUM_PTYPES; t++) {m.hmax_by_type[t] = 0;}
+            if(r.type >= 0) {
+                rows[(size_t)slot * SIDX_ROW_WIDTH + 3] = r.r;
+                rows[(size_t)slot * SIDX_ROW_WIDTH + 4] = r.r_drifted;
+                m.hmax = r.r_drifted; m.hmax_by_type[r.type] = r.r_drifted;
+            }
+            sfc_tile_t *tile = &tiles[slot / TILE_TARGET_SIZE];
+            if(!sidx_widen(tile, m)) {return;}
+            Kokkos::atomic_max(looseness, sidx_tile_looseness(*tile));
+            if(!walk_paths) {return;}
+            for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
+        });
+        Kokkos::fence();
+        gizmo_gpu_check_last_error("sidx_raise_members", nk);
+    }
+    gizmo_gpu_free_device(d_rec);
+    if(!walk_paths) {sidx_widen_all_levels(seg);}
+    return 0;
+}
+
+static int sidx_flush_pending_motion(gpu_spatial_index_t *idx)
+{
+    if(idx != &g_step_sidx || !g_step_sidx_pending_motion || g_step_sidx_pending_motion->empty()) {return 0;}
+    gpu_index_segment_t *seg = &idx->owned;
+    if(!seg->valid || seg->rebuild_needed) {g_step_sidx_pending_motion->clear(); return 0;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    const int rc = sidx_apply_records(seg, g_step_sidx_pending_motion->data(), (int) g_step_sidx_pending_motion->size());
+    g_step_sidx_pending_motion->clear();
+    return rc;
+}
+
 /* The kept gas index follows the velocities of its members: particles idx_host[0..n) (host indices)
  * just had their velocity changed.  Called after the kick of the active set, and by every other writer
- * of a particle's velocity through gizmo_motion_bound_raise.  Costs the list and the paths above it. */
+ * of a particle's velocity through gizmo_motion_bound_raise.  Motion bounds are captured immediately on
+ * the host (preserving peak velocities and non-finite checks) and uploaded in one batch only if the gas
+ * index is later queried by a GPU neighbour-list build. */
 void gpu_step_sidx_raise_motion(const int *idx_host, int n)
 {
     gpu_spatial_index_t *idx = &g_step_sidx;
-    if(!idx->owned.valid || n <= 0 || !idx_host) {return;}
-    GIZMO_GPU_ENSURE_ALL_FRESH();
-    sidx_raise_members(idx, idx_host, n, SIDX_RAISE_MOTION);
+    gpu_index_segment_t *seg = &idx->owned;
+    if(!seg->valid || seg->rebuild_needed || seg->owned_epoch_when_built != g_sidx_owned_epoch || n <= 0 || !idx_host) {return;}
+    const int source_base = seg->source_base, source_end = seg->source_base + seg->source_count;
+    const int type_bitmask = idx->cache_tbm;
+    if(!g_step_sidx_pending_motion) {
+        g_step_sidx_pending_motion = new (std::nothrow) std::vector<SidxRaiseRecord>();
+        if(!g_step_sidx_pending_motion) {seg->rebuild_needed = 1; return;}
+    }
+    std::vector<SidxRaiseRecord> tmp;
+    try {tmp.resize((size_t) n);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
+    int fault = 0;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
+#endif
+    for(int k = 0; k < n; k++) {
+        SidxRaiseRecord &r = tmp[(size_t) k];
+        const int j = idx_host[k];
+        r.j = -1; r.type = -1; r.r = 0; r.r_drifted = 0; r.rho = 0;
+        for(int d = 0; d < 3; d++) {r.u_min[d] = MAX_REAL_NUMBER; r.u_max[d] = -MAX_REAL_NUMBER;}
+        if(j < source_base || j >= source_end) {continue;}
+        const int type = (int) P[j].Type;
+        if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {r.j = j; r.type = SIDX_RAISE_LEFT_POOL; continue;}
+        if(!sfc_pool_member(&P[j], type_bitmask)) {continue;}
+        if(sfc_member_motion_range(j, P, CellP, r.u_min, r.u_max, &r.rho)) {fault |= 1; continue;}
+        r.j = j;
+    }
+    if(fault) {
+        seg->rebuild_needed = 1;
+        sidx_clear_pending_motion();
+        gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
+                                      "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    try {
+        for(int k = 0; k < n; k++) {
+            if(tmp[(size_t) k].j >= 0) {g_step_sidx_pending_motion->push_back(tmp[(size_t) k]);}
+        }
+    } catch(const std::bad_alloc &) {
+        seg->rebuild_needed = 1;
+        sidx_clear_pending_motion();
+        return;
+    }
+    if(g_step_sidx_pending_motion->size() >= SIDX_PENDING_MOTION_CAP) {
+        sidx_flush_pending_motion(idx);
+    }
 }
 
 /* Hand back a list with no pairs, after a stop has already been requested.  It
@@ -2111,9 +2237,17 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
      * fresh segment, which it reads exactly.  A small search reads the kept one in its
      * drifted frame and the trim makes its list exact, for far less than a build. */
     if(own->valid && own->ti_ref < t_now) {
-        const double D_kept = get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables);
         const int fresh_repays = owned_current && (double)num_active >= SIDX_FRESH_SEARCH_FRACTION * (double)owned_end;
-        if(fresh_repays || !(*own->looseness * D_kept <= SIDX_MAX_BOX_GROWTH)) {
+        if(fresh_repays) {
+            sidx_segment_free(own);
+        }
+    }
+    if(own->valid && sidx_flush_pending_motion(idx) != 0) {
+        sidx_segment_free(own);
+    }
+    if(own->valid && own->ti_ref < t_now) {
+        const double D_kept = get_drift_factor_impl(own->ti_ref, t_now, 1.0, &host_tables);
+        if(!(*own->looseness * D_kept <= SIDX_MAX_BOX_GROWTH)) {
             sidx_segment_free(own);
         }
     }
