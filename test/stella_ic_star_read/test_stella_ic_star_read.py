@@ -76,7 +76,7 @@ def build(tag, flags=(), config_file="Config.sh"):
 
 
 def run(binary, tag, tables_file, write_ics, params=None):
-    """write the ICs (write_ics(path) -> star IDs) and run them, with the parameters in params ({name: value}) replaced; returns
+    """write the ICs (write_ics(path) -> star IDs) and run them, with the parameters in params ({name: value}) replaced or added; returns
     (return code, output dir, log text, star IDs)"""
     d = HERE / f"run_{tag}"
     shutil.rmtree(d, ignore_errors=True)
@@ -85,7 +85,7 @@ def run(binary, tag, tables_file, write_ics, params=None):
     p = (HERE / f"{NAME}.params").read_text().replace("BoxSize                      SET_BY_TEST", f"BoxSize                      {mk.BOX!r}")
     for k, v in (params or {}).items():
         p, n = re.subn(rf"^{k}\s.*$", f"{k} {v}", p, flags=re.M)
-        assert n == 1, k
+        p = p if n else p + f"{k} {v}\n"
     (d / f"{NAME}.params").write_text(p.replace("StellarTablesFile            SET_BY_TEST", f"StellarTablesFile            {tables_file}"))
     with open(d / "run.out", "w") as o:
         rc = subprocess.run(mpi_launch_command(RANKS) + [str(binary), f"{NAME}.params"], cwd=d, stdout=o, stderr=subprocess.STDOUT,
@@ -180,7 +180,9 @@ def base(tables):
            "bad_event_bits": dict(alter={"SingleStarEventBits": [0.0, 0.0, 4.0]})}
     r["bad"] = {k: run(b, f"bad_{k}", tables, lambda p, kw=kw: mk.make_ics(p, full, **kw)) for k, kw in bad.items()}
     r["bad"]["dead_on_arrival"] = run(b, "bad_dead_on_arrival", tables, lambda p: mk.make_ics(p, [dead, st["other"], st["wd"]]))
-    comoving = {"ComovingIntegrationOn": 1, "TimeBegin": 0.5, "TimeMax": 0.51, "TimeBetSnapshot": 1.1, "TimeOfFirstSnapshot": 0.5}
+    comoving = {"ComovingIntegrationOn": 1, "TimeBegin": 0.5, "TimeMax": 0.51, "TimeBetSnapshot": 1.1, "TimeOfFirstSnapshot": 0.5,
+                "SofteningGasMaxPhys": 1.0e-7, "SofteningHaloMaxPhys": 0.05, "SofteningDiskMaxPhys": 0.02, "SofteningBulgeMaxPhys": 0.02,
+                "SofteningStarsMaxPhys": 1.0e-4, "SofteningBndryMaxPhys": 0.005}
     r["bad"]["comoving_zero"] = run(b, "bad_comoving_zero", tables, lambda p: mk.make_ics(p, [dict(st["sn_star"], tform=0.0)]), comoving)
     return r
 
