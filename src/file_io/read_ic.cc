@@ -51,10 +51,11 @@ static void stella_ic_stars_check(void)
 #endif
         n[6]++;
         if(isnan(P[i].StellarAge)) {n[2]++;} else if(P[i].StellarAge > All.TimeBegin) {n[3]++;}
-        if(All.ComovingIntegrationOn && !isnan(P[i].StellarAge) && P[i].StellarAge <= 0) {n[8]++;} /* a formation scale factor; physical time 0 is legal */
+        int bad_a = (All.ComovingIntegrationOn && !isnan(P[i].StellarAge) && P[i].StellarAge <= 0); /* a formation scale factor; physical time 0 is legal */
+        if(bad_a) {n[8]++;}
         if(isnan(Zb)) {n[4]++;} else if(Zb < 0 || (Zb == 0 && !popIII)) {n[5]++;}
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
-        if(!isnan(P[i].StellarAge) && !isnan(Zb) && !n[8] && single_star_ic_past_death(i)) {n[7]++;}
+        if(!isnan(P[i].StellarAge) && !isnan(Zb) && !bad_a && single_star_ic_past_death(i)) {n[7]++;}
 #endif
     }
     MPI_Allreduce(MPI_IN_PLACE, n, 9, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
