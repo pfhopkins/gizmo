@@ -61,6 +61,7 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 /* Outside the conditional above: the shutdown release is needed in every build,
    not only the ones that pull kernel.h. */
 #include "../mesh/gpu_neighbor_list.h"   /* gx_touched_set_release at shutdown */
+#include "../gravity/forcetree.h"        /* force_tree_release_retained at shutdown */
 #include "../gravity/gpu_gravity_tree.h" /* gpu_node_dirty_release at shutdown */
 #include "../gravity/gpu_topology_build.h" /* gpu_topology_build_release at shutdown */
 #include "../eos/eos_functions.h"
@@ -2982,6 +2983,7 @@ void gizmo_kokkos_finalize(void)
     nlr_mode_d_packet_workspace_release();
     gx_top_leaf_map_release();
     gx_motion_target_release();
+    force_tree_release_retained();
     gpu_gravtree_tables_release();
     gpu_force_update_hmax_scratch_release();
     gpu_leaf_mirror_release();

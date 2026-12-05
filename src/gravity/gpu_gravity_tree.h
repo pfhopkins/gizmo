@@ -193,6 +193,19 @@ void gpu_gravity_tree_alias_nextnode(int *Nextnode_host, int n);
  * rather than the NULL a stale-pointer check would catch. */
 void gpu_gravity_tree_release(void);
 
+/* Invalidate the mirror and its currency stamps while KEEPING the SharedSpace
+ * allocations and associated drift/moment-refresh/table pools alive for reuse
+ * across domain decompositions (called from force_treefree_keep_storage).
+ * While invalidated, gpu_gravity_tree_soa() returns NULL,
+ * gpu_gravity_tree_capacity() returns 0, and gpu_gravity_tree_mirror_slot()
+ * returns -1. The next build re-enables validity once it has ensured capacity. */
+void gpu_gravity_tree_invalidate_keep_storage(void);
+
+/* Zero the foreign-leaf identity sidecars (tag, type, zeta, soft) over [0, n)
+ * using the active Kokkos execution space so device-preferred SharedSpace pages
+ * are cleared in device HBM rather than via single-threaded host memset over C2C. */
+void gpu_zero_foreign_sidecars(int *tag, int *type, MyFloat *zeta, MyFloat *soft, int n);
+
 /* Accessors. Returns NULL pointers / 0 capacity when not held or stale. */
 struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void);
 int gpu_gravity_tree_capacity(void);

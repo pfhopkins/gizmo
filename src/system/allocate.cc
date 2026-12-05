@@ -323,8 +323,10 @@ int resize_particle_storage(int new_maxpart)
 
   /* Drop the derived views of the storage BEFORE anything moves: the arena aliases P/CellP, and
    * the wakeup index is a position-dependent superset of P[]. The next arena acquire re-binds and
-   * the next wakeup pass rebuilds from the authoritative P[].wakeup. */
+   * the next wakeup pass rebuilds from the authoritative P[].wakeup. Release any tree buffers
+   * retained across domain decomposition so they never compete with particle growth for HBM. */
   gpu_particles_arena_release();
+  force_tree_release_retained();
   WakeupDirtyValid = 0;
 
   /* Advertise the smaller of the two for the duration of the migration, so the capacity the rest

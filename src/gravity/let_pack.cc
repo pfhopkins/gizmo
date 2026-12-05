@@ -3121,13 +3121,25 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     }
     else
     {
+        /* Dispatch destinations in descending order of previous-build shipped node count
+         * (LPT scheduling) so the heaviest spatially adjacent neighbor ranks start first
+         * under schedule(dynamic) instead of straggling in the final wave. Bitwise-identical
+         * because each destination writes only its own slot r. */
+        static std::vector<int> g_last_send_count;
+        if((int) g_last_send_count.size() != NTask) {g_last_send_count.assign((size_t) NTask, 0);}
+        std::vector<int> dest_order((size_t) NTask);
+        for(int r = 0; r < NTask; r++) {dest_order[(size_t) r] = r;}
+        std::stable_sort(dest_order.begin(), dest_order.end(), [&](int a, int b) {
+            return g_last_send_count[(size_t) a] > g_last_send_count[(size_t) b];
+        });
 #ifdef _OPENMP
     /* Exactly as many workers as there are contexts, so a worker's number indexes its own scratch
      * and no two can land on the same one. */
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers) if(n_workers > 1 && NTask > 2)
 #endif
-    for(int r = 0; r < NTask; r++)
+    for(int idx = 0; idx < NTask; idx++)
     {
+        const int r = dest_order[(size_t) idx];
         if(r == ThisTask) {send_count[r] = 0; send_hdr_count[r] = 0; continue;}
         int hcap = 0, hcnt = 0, n = 0;
 #ifdef _OPENMP
@@ -3149,6 +3161,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         send_units[r] = (units > 0) ? (int) units : 0;
         send_hdr_count[r] = hcnt;
     }
+        for(int r = 0; r < NTask; r++) {g_last_send_count[(size_t) r] = send_count[r];}
     }
     }
     /* The full records and the encoder's buffers are needed only while packing. */
