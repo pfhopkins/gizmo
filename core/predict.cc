@@ -146,7 +146,7 @@ void drift_particle(int i, integertime time1)
     }
     if(time1 == time0) {return;}
 #ifdef OUTPUT_ENERGY_STEP_TRACE
-    double estep_e0[ESTEP_NCOMP]; const int estep_s = estep_drift_target(); /* a drift inside a stage bracket is integration */
+    double estep_e0[ESTEP_NCOMP] = {0}; const int estep_s = estep_drift_target(); /* a drift inside a stage bracket is integration */
     if(estep_s >= 0) {estep_drift_components(i, estep_e0);}
 #endif
     
