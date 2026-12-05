@@ -12,6 +12,7 @@
  */
 
 #include <mpi.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -34,6 +35,8 @@
  * loop in mechanical_fb.cc:248-251). Declared in mechanical_fb.cc at file
  * scope; forward-declared here. */
 int addFB_evaluate_active_check(int i, int fb_loop_iteration);
+static void mechfb_bind_touched_tracker(int **list_out, int **count_out, int *cap_out);
+static void mechfb_record_touched_local_gas_host(int j);
 
 /* ============================================================================
  * mechfb_compute_num_modes — picks 3/4/5/6 modes per FIRE config.
@@ -290,6 +293,7 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
     ctx.n_ghost_alloc        = aux ? aux->n_ghost_alloc        : 0;
     ctx.LocalGasMechFBInfoTemp = aux ? aux->LocalGasMechFBInfoTemp : nullptr;
     ctx.d_gas_iter      = aux ? aux->d_gas_iter : nullptr;  /* Aux owns; ctx mirrors */
+    mechfb_bind_touched_tracker(&ctx.d_touched_local_gas, &ctx.d_n_touched_local_gas, &ctx.touched_local_gas_cap);
 
     /* SharedSpace per_active_local — sized to num_active. Contents are filled
      * by reset_per_iter_device_context's mechfb_repack_per_active_local call
@@ -575,7 +579,11 @@ static void apply_fn(void * /*vctx*/, const void *in) {
         endrun(91032);
         return; /* soft-stop + return: home_index is OOB, the delta-add below would write out of bounds */
     }
+    const int was_zero = (s_ctx.home_buf[w->home_index].N_injected == 0);
     mechfb_gas_delta_add(&s_ctx.home_buf[w->home_index], &w->delta);
+    if (was_zero && s_ctx.home_buf[w->home_index].N_injected > 0) {
+        mechfb_record_touched_local_gas_host(w->home_index);
+    }
 }
 
 static void cleanup_fn(void * /*vctx*/) {
@@ -760,6 +768,64 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
         s_cap = n;
     }
     return s_buf;
+}
+
+/* Persistent compact touched-local-gas list: tracks local gas cells transitioning N_injected
+ * 0 -> 1 so verify_and_assign_local_mechfb_integrals() runs in O(N_touched) instead of scanning
+ * all N_gas slots (~130 MB of SharedSpace) on every tiny-N feedback step.  If more than
+ * MECHFB_TOUCHED_CAP cells receive deposits on one step, or if allocation fails, *s_n_touched
+ * exceeds cap (or tracker is null) and the caller falls back cleanly to a full O(N_gas) scan. */
+static const int MECHFB_TOUCHED_CAP = 65536;
+static int *s_touched_local_gas = nullptr;
+static int *s_n_touched_local_gas = nullptr;
+static int  s_touched_local_gas_cap = 0;
+
+static void mechfb_ensure_touched_tracker(void) {
+    if (s_touched_local_gas && s_n_touched_local_gas) return;
+    int *nptr = (int *) gizmo_gpu_alloc_shared(sizeof(int), "mechfb_n_touched");
+    int *lptr = (int *) gizmo_gpu_alloc_shared((size_t) MECHFB_TOUCHED_CAP * sizeof(int), "mechfb_touched");
+    if (!nptr || !lptr) {
+        if (nptr) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(nptr);
+        if (lptr) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(lptr);
+        return;   /* graceful: caller falls back to full scan */
+    }
+    *nptr = 0;
+    s_n_touched_local_gas = nptr;
+    s_touched_local_gas = lptr;
+    s_touched_local_gas_cap = MECHFB_TOUCHED_CAP;
+}
+
+static void mechfb_bind_touched_tracker(int **list_out, int **count_out, int *cap_out) {
+    mechfb_ensure_touched_tracker();
+    *list_out  = s_touched_local_gas;
+    *count_out = s_n_touched_local_gas;
+    *cap_out   = s_touched_local_gas_cap;
+}
+
+static void mechfb_record_touched_local_gas_host(int j) {
+    if (!s_touched_local_gas || !s_n_touched_local_gas) return;
+    const int slot = __atomic_fetch_add(s_n_touched_local_gas, 1, __ATOMIC_RELAXED);
+    if (slot < s_touched_local_gas_cap) { s_touched_local_gas[slot] = j; }
+}
+
+int mechfb_take_touched_local_gas(int **out_buf, int *out_count) {
+    Kokkos::fence();
+    if (!s_touched_local_gas || !s_n_touched_local_gas) {
+        if (out_buf) *out_buf = nullptr;
+        if (out_count) *out_count = 0;
+        return 0;
+    }
+    const int n = *s_n_touched_local_gas;
+    *s_n_touched_local_gas = 0;
+    if (n < 0 || n > s_touched_local_gas_cap) {
+        if (out_buf) *out_buf = nullptr;
+        if (out_count) *out_count = 0;
+        return 0;
+    }
+    if (n > 1) { std::sort(s_touched_local_gas, s_touched_local_gas + n); }
+    if (out_buf) *out_buf = s_touched_local_gas;
+    if (out_count) *out_count = n;
+    return 1;
 }
 
 /* Host-callable single-cell reset (SSOT mechfb_gas_delta_zero); called on each

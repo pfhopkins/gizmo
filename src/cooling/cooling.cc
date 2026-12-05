@@ -429,14 +429,18 @@ void cooling_parent_routine(void)
        whole structs (3080 bytes a cell) never move, only what the cooling solve touches is read. Otherwise whole-struct
        staging, shared with the other batched device loops: pooled pinned host buffers filled in parallel, direct DMA each
        way, and device memory the kernel actually reads. */
-    struct ParticleStagingBatch batch = {};
+    struct ParticleStagingBatch batch[2] = {{}, {}};
     int buffers_ready = 1;
+    int pipe_host = 0;
     if(!in_place) {
-        buffers_ready = particle_staging_acquire(&batch, batch_cap);
+        buffers_ready = particle_staging_acquire(&batch[0], batch_cap);
         if(!buffers_ready && batch_cap > GPU_COOL_BATCH_SIZE_FALLBACK) {
             cool_batch = GPU_COOL_BATCH_SIZE_FALLBACK;
             batch_cap  = (N_active < cool_batch) ? N_active : cool_batch;
-            buffers_ready = particle_staging_acquire(&batch, batch_cap);
+            buffers_ready = particle_staging_acquire(&batch[0], batch_cap);
+        }
+        if(buffers_ready && N_active > cool_batch) {
+            pipe_host = particle_staging_acquire_host_partner(&batch[0], &batch[1]);
         }
     }
     int *cool_map = NULL;   /* in place: the active cells, readable by the device */
@@ -453,12 +457,26 @@ void cooling_parent_routine(void)
     }
     /* dtime is captured on the host at gather time because
        get_particle_timestep_in_physical is host-only. Reused across cooling calls
-       to avoid per-call managed-memory allocation and free synchronization. */
-    if(batch_cap > g_cool_dtime_cap) {
-        double *nb = (double *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(double), NULL);
+       to avoid per-call managed-memory allocation and free synchronization.
+       When double-buffered pipelining is active, allocate 2*batch_cap slots so
+       host fill of the next batch never races with the running GPU tail kernel. */
+    const int dtime_need = pipe_host ? (2 * batch_cap) : batch_cap;
+    if(dtime_need > g_cool_dtime_cap) {
+        double *nb = (double *) gizmo_gpu_alloc_shared((size_t) dtime_need * sizeof(double), NULL);
         if(nb) {
             if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
-            g_cool_dtime_buf = nb; g_cool_dtime_cap = batch_cap;
+            g_cool_dtime_buf = nb; g_cool_dtime_cap = dtime_need;
+        }
+    }
+    if(pipe_host && g_cool_dtime_cap < 2 * batch_cap) {
+        particle_staging_release_host_partner(&batch[1]);
+        pipe_host = 0;
+        if(batch_cap > g_cool_dtime_cap) {
+            double *nb = (double *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(double), NULL);
+            if(nb) {
+                if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
+                g_cool_dtime_buf = nb; g_cool_dtime_cap = batch_cap;
+            }
         }
     }
     double *compact_dtime = (g_cool_dtime_cap >= batch_cap) ? g_cool_dtime_buf : NULL;
@@ -477,108 +495,128 @@ void cooling_parent_routine(void)
         N_active = 0;
     }
 
-    for(int batch_start = 0; batch_start < N_active; batch_start += cool_batch)
-    {
-        int batch_n = N_active - batch_start;
-        if(batch_n > cool_batch) {batch_n = cool_batch;}
-
-        /* Gather batch (staged), or point the kernels at the storage itself (in place) */
-        int count = batch_n;
-        struct particle_data *kp = P;
-        struct gas_cell_data *kc = CellP;
-        const int *kmap = in_place ? cool_map + batch_start : NULL;   /* kernel slot j -> cell kmap[j]; staged: slot j is cell j */
-        if(!in_place) {
-            if(!particle_staging_gather(&batch, cool_indices.data() + batch_start, batch_n, P, CellP)) {break;}
-            /* Every index here is gas by construction (the eligibility loop above skips
-               Type != 0), so the staging leaves the order alone and every slot has a cell. */
-            count = batch.count; kp = batch.dev_P; kc = batch.dev_Cell;
-        }
+    auto fill_dtime_slot = [&](double *dst_dt, const int *idx_arr, int cnt) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for(int j = 0; j < count; j++)
+        for(int j = 0; j < cnt; j++)
         {
-            double dt = get_particle_timestep_in_physical(cool_indices[batch_start + j], P);
+            double dt = get_particle_timestep_in_physical(idx_arr[j], P);
 #ifdef TRANSPORT_SUBCYCLE_COOLING
             dt *= All.Transport_Subcycle_dt_fraction; /* cooling fires N times in the subcycle loop, each with dt/N */
 #endif
-            compact_dtime[j] = dt;
+            dst_dt[j] = dt;
         }
+    };
 
-        /* Dispatch batch to GPU */
-        gizmo_gpu_kernel_launch("cooling_loop", count, KOKKOS_LAMBDA(int j) {
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct EosTableView eos_tables = eos_tables_view();
+    auto launch_cooling_pair_async = [](const Kokkos::DefaultExecutionSpace &ex, int count,
+                                        struct particle_data *kp, struct gas_cell_data *kc,
+                                        const int *kmap, double *kdt, struct EosTableView eos_tab) {
+        Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
             do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
-        }, batch_start);
-
-
-        /* Post-cooling tail device kernel. Three blocks, each independently
-         * #ifdef-gated:
-         *   - set_eos_pressure_impl, unconditionally: the equation of state is
-         *     device-callable for every configuration, tabulated ones included.
-         *   - GALSF_ISMDUSTCHEM_MODEL -> update_dust_processes + (gated)
-         *     update_explicit_molecular_fraction + (gated) DelayTimeHII
-         *     countdown. The outer GALSF_ISMDUSTCHEM_MODEL gate is coupling
-         *     parity with the existing branch in do_the_cooling_for_particle
-         *     (lines ~860+, #if !defined(GALSF_ISMDUSTCHEM_MODEL)), where
-         *     non-ISMDUSTCHEM builds already run the second-half molecfrac
-         *     update and DelayTimeHII countdown inline with cooling. It is
-         *     NOT a physics descope: every Config still runs molecfrac+HII
-         *     exactly once per cooling call, either inline (no-dust) or here
-         *     (dust). The kernel body mirrors finish_cooling_host_deferred_dust_updates
-         *     byte-for-byte so the GPU path and the CPU OMP fallback (below)
-         *     compute the same physics for every supported Config (multi-path
-         *     principle).
-         * The scatter loop below therefore calls neither the host dust-update
-         * finaliser nor set_eos_pressure: the kernel above has done both.
-         * Separate kernel from the cooling loop above to keep per-launch
-         * device stack depth bounded -- set_eos_pressure_impl and
-         * update_dust_processes each call ThermalProperties (->
-         * convert_u_to_temp -> hydrogen_molecule chain), which the cooling
-         * loop already exercises; nesting would double the stack at the
-         * H200 OOM limit. */
-        {
-            double               *kdt = compact_dtime;
-            /* Host-built, captured by value -- see eos_tables_view. */
-            struct EosTableView eos_tables = eos_tables_view();
-            gizmo_gpu_kernel_launch("post_cooling_tail", count, KOKKOS_LAMBDA(int jslot) {
-                const int j = kmap ? kmap[jslot] : jslot;   /* the cell; kdt is per slot */
-                set_eos_pressure_impl(j, kp, kc, &eos_tables);
+        });
+        /* Post-cooling tail device kernel (same in-order execution space -> no mid-batch fence).
+         * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
+        Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
+            const int j = kmap ? kmap[jslot] : jslot;
+            set_eos_pressure_impl(j, kp, kc, &eos_tab);
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
-                elastic_project_after_eos_P(j, kc, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED); /* the accepted state: as refresh_eos_and_project on the host */
+            elastic_project_after_eos_P(j, kc, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-                if((kdt[jslot] > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
-                    update_dust_processes(j, kdt[jslot] * UNIT_TIME_IN_MYR * 0.001, kp, kc);
+            if((kdt[jslot] > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
+                update_dust_processes(j, kdt[jslot] * UNIT_TIME_IN_MYR * 0.001, kp, kc);
 #ifdef COOL_MOLECFRAC_NONEQM
-                    update_explicit_molecular_fraction(j, 0.5 * kdt[jslot] * UNIT_TIME_IN_CGS, kp, kc);
+                update_explicit_molecular_fraction(j, 0.5 * kdt[jslot] * UNIT_TIME_IN_CGS, kp, kc);
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
-                    if(kc[j].DelayTimeHII > 0) {
-                        kc[j].DelayTimeHII -= kdt[jslot];
-                    #if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
-                        if(kc[j].DelayTimeHII <= 0) {kc[j].DelayTimeHII = -DMAX(fabs(kc[j].DelayTimeHII), fabs(kdt[jslot]));}
-                    #endif
-                    }
-                  #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
-                    if(kc[j].DelayTimeHII < 0) {kc[j].DelayTimeHII = 0;}
-                  #endif
-#endif /* GALSF_FB_FIRE_RT_HIIHEATING */
+                if(kc[j].DelayTimeHII > 0) {
+                    kc[j].DelayTimeHII -= kdt[jslot];
+                #if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
+                    if(kc[j].DelayTimeHII <= 0) {kc[j].DelayTimeHII = -DMAX(fabs(kc[j].DelayTimeHII), fabs(kdt[jslot]));}
+                #endif
                 }
+              #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
+                if(kc[j].DelayTimeHII < 0) {kc[j].DelayTimeHII = 0;}
+              #endif
+#endif /* GALSF_FB_FIRE_RT_HIIHEATING */
+            }
 #endif /* GALSF_ISMDUSTCHEM_MODEL */
-            }, batch_start);
-        }
+        });
+    };
 
-        /* Scatter batch back. The equation of state has already run, in the
-         * device tail kernel above, for every configuration -- there is no
-         * longer a build in which it has to be finished here on the host. The
-         * dust, molecular-fraction and DelayTimeHII updates that the cooling
-         * solve hands to that tail run there too. The CPU OMP fallback further
-         * below still does its own dust tail host-side. */
-        if(!in_place) {particle_staging_scatter(&batch, P, CellP);}
+    if(pipe_host && N_active > 0) {
+        /* Double-buffered async pipeline: while the GPU runs H2D + cooling_loop + post_cooling_tail
+         * + D2H on batch b (using the single dev_P/dev_Cell buffer), the host OpenMP threads unpack
+         * completed batch b-1 and pack batch b+1 + compact_dtime into the alternate pinned host slot. */
+        const int n_batches = (N_active + cool_batch - 1) / cool_batch;
+        const int b0_n = (N_active < cool_batch) ? N_active : cool_batch;
+        int next_packed = particle_staging_pack_host(&batch[0], cool_indices.data(), b0_n, P, CellP);
+        if(next_packed) {fill_dtime_slot(compact_dtime, batch[0].index, batch[0].count);}
+        int last_done_slot = -1;
+        for(int b = 0; b < n_batches && next_packed; b++)
+        {
+            const int cur = b & 1, nxt = cur ^ 1;
+            const int batch_start = b * cool_batch;
+            double *cur_dt = compact_dtime + (size_t) cur * (size_t) batch_cap;
+            particle_staging_h2d_async(&batch[cur]);
+            launch_cooling_pair_async(exec, batch[cur].count, batch[cur].dev_P, batch[cur].dev_Cell, NULL, cur_dt, eos_tables);
+            particle_staging_d2h_async(&batch[cur]);
+
+            /* Overlap host scatter of batch b-1 + host gather of batch b+1 behind batch b on GPU. */
+            if(last_done_slot >= 0) {
+                particle_staging_unpack_host(&batch[last_done_slot], P, CellP);
+                last_done_slot = -1;
+            }
+            next_packed = 0;
+            if(b + 1 < n_batches) {
+                const int nb_start = (b + 1) * cool_batch;
+                int nb_n = N_active - nb_start;
+                if(nb_n > cool_batch) {nb_n = cool_batch;}
+                next_packed = particle_staging_pack_host(&batch[nxt], cool_indices.data() + nb_start, nb_n, P, CellP);
+                if(next_packed) {
+                    fill_dtime_slot(compact_dtime + (size_t) nxt * (size_t) batch_cap, batch[nxt].index, batch[nxt].count);
+                }
+            }
+            exec.fence("cooling_batch_pipe");
+            gizmo_gpu_check_last_error("cooling_batch_pipe", batch[cur].count, batch_start);
+            last_done_slot = cur;
+        }
+        if(last_done_slot >= 0) {
+            particle_staging_unpack_host(&batch[last_done_slot], P, CellP);
+        }
+    } else {
+        for(int batch_start = 0; batch_start < N_active; batch_start += cool_batch)
+        {
+            int batch_n = N_active - batch_start;
+            if(batch_n > cool_batch) {batch_n = cool_batch;}
+
+            /* Gather batch (staged), or point the kernels at the storage itself (in place) */
+            int count = batch_n;
+            struct particle_data *kp = P;
+            struct gas_cell_data *kc = CellP;
+            const int *kmap = in_place ? cool_map + batch_start : NULL;
+            if(!in_place) {
+                if(!particle_staging_pack_host(&batch[0], cool_indices.data() + batch_start, batch_n, P, CellP)) {break;}
+                count = batch[0].count; kp = batch[0].dev_P; kc = batch[0].dev_Cell;
+                fill_dtime_slot(compact_dtime, batch[0].index, count);
+                particle_staging_h2d_async(&batch[0]);
+            } else {
+                fill_dtime_slot(compact_dtime, cool_indices.data() + batch_start, count);
+            }
+            launch_cooling_pair_async(exec, count, kp, kc, kmap, compact_dtime, eos_tables);
+            if(!in_place) {particle_staging_d2h_async(&batch[0]);}
+            exec.fence("cooling_batch");
+            gizmo_gpu_check_last_error("cooling_batch", count, batch_start);
+            if(!in_place) {particle_staging_unpack_host(&batch[0], P, CellP);}
+        }
     }
     gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 
-    if(!in_place) {particle_staging_release(&batch);}
+    if(pipe_host) {particle_staging_release_host_partner(&batch[1]);}
+    if(!in_place) {particle_staging_release(&batch[0]);}
 
   } else
 #endif

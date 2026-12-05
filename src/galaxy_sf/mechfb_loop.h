@@ -83,6 +83,9 @@ struct MechFBActiveState {
     int                    num_local_particles;      /* = NumPart    ; non-gas/imported-ghost boundary */
     struct particle_data  *P_base;                   /* dctx.P; pair_kernel needs full P array for the refactored legacy kernel */
     struct gas_cell_data  *CellP_base;               /* dctx.CellP; nullable when CellP unavailable */
+    int                   *d_touched_local_gas;      /* compact list of local gas cells transitioning N_injected 0->1 */
+    int                   *d_n_touched_local_gas;    /* atomic count (>cap signals fallback full scan) */
+    int                    touched_local_gas_cap;
 };
 
 /* AccumData = legacy MechFBOut (M_coupled + Area_weighted_sum[]). */
@@ -120,6 +123,9 @@ struct MechFBDeviceContext : NeighborLoopDeviceContextBase {
     struct MechFBGasDelta      *LocalGasMechFBInfoTemp;  /* SharedSpace, length num_local_gas */
     struct MechFBGasDelta      *d_gas_iter;              /* SharedSpace, length n_ghost_alloc, nullptr in Mode B */
     const struct MechFBLocalIn *per_active_local;        /* SharedSpace, length num_active; repacked per iter */
+    int                        *d_touched_local_gas;     /* SharedSpace compact touched local gas indices */
+    int                        *d_n_touched_local_gas;   /* SharedSpace atomic touched count */
+    int                         touched_local_gas_cap;
 };
 
 /* ============================================================================
@@ -360,6 +366,9 @@ struct MechFBSpec {
         a.num_local_particles    = dctx.num_local_particles;
         a.P_base                 = dctx.P;
         a.CellP_base             = dctx.CellP;
+        a.d_touched_local_gas    = dctx.d_touched_local_gas;
+        a.d_n_touched_local_gas  = dctx.d_n_touched_local_gas;
+        a.touched_local_gas_cap  = dctx.touched_local_gas_cap;
 
         return a;
     }
@@ -391,6 +400,9 @@ struct MechFBSpec {
         active.num_local_particles    = eval_ctx.num_local_particles;
         active.P_base                 = eval_ctx.P;
         active.CellP_base             = eval_ctx.CellP;
+        active.d_touched_local_gas    = eval_ctx.d_touched_local_gas;
+        active.d_n_touched_local_gas  = eval_ctx.d_n_touched_local_gas;
+        active.touched_local_gas_cap  = eval_ctx.touched_local_gas_cap;
     }
 
     KOKKOS_INLINE_FUNCTION
@@ -473,7 +485,10 @@ struct MechFBSpec {
             /*ghost_gas_delta     */ i_active.d_gas_iter,
             /*num_local_gas       */ i_active.num_local_gas,
             /*num_local_particles */ i_active.num_local_particles,
-            dp, r2, accum);
+            dp, r2, accum,
+            i_active.d_touched_local_gas,
+            i_active.d_n_touched_local_gas,
+            i_active.touched_local_gas_cap);
     }
 };
 

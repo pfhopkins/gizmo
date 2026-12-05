@@ -147,11 +147,35 @@ static struct MechFBGasDelta *LocalGasMechFBInfoTemp;
 /* subroutine to check for total kinetic energy change and thermal energy change after integrating the effects of all SNe over all cells, and coupling this to particles,  */
 void verify_and_assign_local_mechfb_integrals(void)
 {
+    int *touched_ptr = NULL;
+    int n_touched = 0;
+    const int have_compact = mechfb_take_touched_local_gas(&touched_ptr, &n_touched);
+    if(have_compact && n_touched == 0) {return;}
+
+    /* On overflow (large step touching > MECHFB_TOUCHED_CAP cells) or if the tracker could not
+     * allocate, scan 0..N_gas in parallel to gather touched cells in ascending order. */
+    std::vector<int> fallback_touched;
+    if(!have_compact)
+    {
+        GizmoOrderedSelection sel;
+        auto is_touched = [&](long j) { return LocalGasMechFBInfoTemp[j].N_injected > 0; };
+        const long cnt = sel.count((long) N_gas, HOST_THREAD_PARTICLE_LOOP, is_touched);
+        if(cnt <= 0) {return;}
+        fallback_touched.resize((size_t) cnt);
+        sel.fill(is_touched, [&](long j, long slot) { fallback_touched[(size_t) slot] = (int) j; return 0; });
+        touched_ptr = fallback_touched.data();
+        n_touched   = (int) cnt;
+    }
+
     /* The cells this pass kicks: their motion bounds are raised once at the
      * end, so the neighbour indexes stay valid for the velocities they now have. */
     std::vector<int> kicked;
-    int j,k; for(j=0;j<N_gas;j++)
+    kicked.reserve((size_t) n_touched);
+    int k;
+    for(int tidx = 0; tidx < n_touched; tidx++)
     {
+        const int j = touched_ptr[tidx];
+        if(j < 0 || j >= N_gas) {continue;}
         if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
         if(P[j].Type==0 && P[j].Mass>0)
         {

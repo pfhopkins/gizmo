@@ -175,6 +175,18 @@ int particle_staging_gather(struct ParticleStagingBatch *batch, const int *idx, 
 void particle_staging_scatter(struct ParticleStagingBatch *batch,
                               struct particle_data *pp, struct gas_cell_data *cell);
 
+/* Split host/async-DMA staging helpers for double-buffered host-GPU pipelining (reuses the
+ * primary batch's single device allocation with a second pinned host buffer, zero extra HBM). */
+int  particle_staging_acquire_host_partner(const struct ParticleStagingBatch *primary,
+                                           struct ParticleStagingBatch *partner);
+void particle_staging_release_host_partner(struct ParticleStagingBatch *partner);
+int  particle_staging_pack_host(struct ParticleStagingBatch *batch, const int *idx, int n,
+                                struct particle_data *pp, struct gas_cell_data *cell);
+void particle_staging_h2d_async(struct ParticleStagingBatch *batch);
+void particle_staging_d2h_async(struct ParticleStagingBatch *batch);
+void particle_staging_unpack_host(struct ParticleStagingBatch *batch,
+                                  struct particle_data *pp, struct gas_cell_data *cell);
+
 /* Device-visible mirror of the drift and gravitational-kick tables.
  *
  * The interpolator in core/timestep_functions.h reads the tables through a view of
