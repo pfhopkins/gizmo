@@ -13,6 +13,7 @@
 
 #include <Kokkos_Core.hpp>
 #include <exception>
+#include <string>
 #if defined(KOKKOS_ENABLE_HIP)
 #include <hip/hip_runtime.h>   /* hipMemAdvise, for the particle-storage placement policy below */
 #elif defined(KOKKOS_ENABLE_CUDA)
@@ -420,12 +421,23 @@ extern "C" int particle_staging_gather(struct ParticleStagingBatch *batch, const
                                        struct particle_data *pp, struct gas_cell_data *cell)
 {
     if(!particle_staging_pack_host(batch, idx, n, pp, cell)) {return 0;}
+    /* Construct fence label before queueing GPU work so label allocation cannot fail
+     * after a copy is already in flight. */
+    std::string fence_label;
+    try { fence_label = "stg_gather"; }
+    catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging gather label alloc failed: %s", e.what());
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        batch->count = batch->gas_count = 0;
+        return 0;
+    }
     const int copy_ok = particle_staging_h2d_async(batch);
     /* Always drain the submitting execution space even if the second copy threw,
      * so any already-enqueued particle copy completes before returning. If the
      * fence itself fails, device completion is unknown -> fail-fast per gizmo_fatal.h
      * rather than letting callers reuse/free buffers or run Kokkos::finalize(). */
-    try { Kokkos::DefaultExecutionSpace().fence(); }
+    try { Kokkos::DefaultExecutionSpace().fence(fence_label); }
     catch(const std::exception &e) {
         char msg[256];
         snprintf(msg, sizeof(msg), "particle staging gather fence failed: %s", e.what());
@@ -445,10 +457,18 @@ extern "C" int particle_staging_scatter(struct ParticleStagingBatch *batch,
 {
     if(!batch || !pp || batch->count <= 0) {return 1;}
     if(batch->gas_count > 0 && !cell) {return 0;}
+    std::string fence_label;
+    try { fence_label = "stg_scatter"; }
+    catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging scatter label alloc failed: %s", e.what());
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
     const int copy_ok = particle_staging_d2h_async(batch);
     /* Drain even on partial copy failure so completion is guaranteed before returning.
      * Fence failure leaves completion unknown -> fail-fast per gizmo_fatal.h. */
-    try { Kokkos::DefaultExecutionSpace().fence(); }
+    try { Kokkos::DefaultExecutionSpace().fence(fence_label); }
     catch(const std::exception &e) {
         char msg[256];
         snprintf(msg, sizeof(msg), "particle staging scatter fence failed: %s", e.what());

@@ -515,6 +515,18 @@ void cooling_parent_routine(void)
 
     const Kokkos::DefaultExecutionSpace exec;
     const struct EosTableView eos_tables = eos_tables_view();
+    /* Construct fence label before queueing GPU work so label allocation cannot throw
+     * after kernels/copies are already in flight on the execution space. */
+    std::string cool_fence_label;
+    if(N_active > 0) {
+        try { cool_fence_label = pipe_host ? "cool_pipe" : "cool_batch"; }
+        catch(const std::exception &e) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "cooling: fence label alloc failed: %s", e.what());
+            gizmo_request_controlled_stop(7717, msg, __FILE__, __LINE__, __FUNCTION__);
+            N_active = 0;
+        }
+    }
     /* Returns 1 when both kernels submitted cleanly, 0 on launch exception or runtime
      * launch error (preserving any exception detail in err_buf while alive so cooling
      * routes recoverable launch refusals through the collective controlled-stop path). */
@@ -599,12 +611,11 @@ void cooling_parent_routine(void)
     };
 
     auto finish_batch_and_check = [&](const char *tag, int count, int batch_start, int submit_ok, const char *err_buf) -> int {
-        /* Drain the execution space (zero-arg fence: no std::string host allocation before
-         * synchronization) before reading back, reusing, or releasing any buffers. If the
-         * fence itself fails, device completion is unknown and queued kernels/copies may
-         * still reference P/CellP, staging slots, or cooling buffers -> fail-fast per
-         * core/gizmo_fatal.h instead of continuing to host restores or Kokkos::finalize(). */
-        try { exec.fence(); }
+        /* Drain the execution space using the pre-constructed label before reading back,
+         * reusing, or releasing any buffers. If the fence itself fails, device completion
+         * is unknown and queued kernels/copies may still reference P/CellP, staging slots,
+         * or cooling buffers -> fail-fast per core/gizmo_fatal.h instead of continuing. */
+        try { exec.fence(cool_fence_label); }
         catch(const std::exception &e) {
             char fence_msg[256];
             snprintf(fence_msg, sizeof(fence_msg), "cooling: fence '%s' failed: %s", tag, e.what());

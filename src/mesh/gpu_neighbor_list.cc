@@ -1692,7 +1692,11 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
             for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
         });
         Kokkos::fence();
-        gizmo_gpu_check_last_error("sidx_raise_members", nk);
+        if(gizmo_gpu_check_last_error("sidx_raise_members", nk)) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
+            seg->rebuild_needed = 1;
+            return 1;
+        }
     }
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
     if(!walk_paths && !defer_bvh_sweep) {sidx_widen_all_levels(seg);}
@@ -1718,18 +1722,34 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     sidx_raise_members(idx, idx_host, n, SIDX_RAISE_MOTION);
 }
 
+/* Per-call state for streamed chunked motion updates (e.g. mechfb fallback): stays on
+ * direct ancestor walks while cumulative kicked count fits the path-walk cost model, and
+ * switches to deferred single-sweep BVH propagation once the cumulative count exceeds it. */
+static long long s_motion_chunk_total = 0;
+static int       s_motion_chunk_needs_sweep = 0;
+
 void gpu_step_sidx_raise_motion_chunk(const int *idx_host, int n)
 {
     gpu_spatial_index_t *idx = &g_step_sidx;
     if(!idx->owned.valid || idx->owned.rebuild_needed || n <= 0 || !idx_host) {return;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    sidx_raise_members(idx, idx_host, n, SIDX_RAISE_MOTION, /*defer_bvh_sweep=*/1);
+    const gpu_index_segment_t *seg = &idx->owned;
+    s_motion_chunk_total += (long long) n;
+    const double touched_tiles = (s_motion_chunk_total < (long long) seg->ntiles)
+                                     ? (double) s_motion_chunk_total : (double) seg->ntiles;
+    const int use_walk = !s_motion_chunk_needs_sweep
+                      && (touched_tiles * (double) seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
+    if(!use_walk) {s_motion_chunk_needs_sweep = 1;}
+    sidx_raise_members(idx, idx_host, n, SIDX_RAISE_MOTION, /*defer_bvh_sweep=*/use_walk ? 0 : 1);
 }
 
 void gpu_step_sidx_finish_motion_raise(void)
 {
     gpu_spatial_index_t *idx = &g_step_sidx;
-    if(!idx->owned.valid || idx->owned.rebuild_needed) {return;}
+    const int do_sweep = s_motion_chunk_needs_sweep;
+    s_motion_chunk_total = 0;
+    s_motion_chunk_needs_sweep = 0;
+    if(!do_sweep || !idx->owned.valid || idx->owned.rebuild_needed) {return;}
     sidx_widen_all_levels(&idx->owned);
 }
 
