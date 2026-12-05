@@ -42,6 +42,7 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas);
 struct MechFBTouchedList mechfb_get_persistent_home_touched(void);
 void mechfb_reset_home_touched(void);
 void mechfb_reset_one_gas_delta(struct MechFBGasDelta *p, int j);
+void mechfb_persistent_buffers_release(void);
 void mechfb_run_iterative(int *active_list, int num_active,
                           struct MechFBGasDelta *LocalGasMechFBInfoTemp,
                           int n_gas);

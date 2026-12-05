@@ -191,7 +191,6 @@ int force_tree_is_allocated(void) {return tree_allocated_flag;}
    decompositions pass UseAllTimeBins = 1) and the restart read neither update nor use it. */
 static long long remembered_foreign_slots = 0;
 static int building_gravity_tree = 0;   /* set only for the duration of force_treebuild_gravity */
-static int node_arrays_foreign_slots = 0;   /* foreign slots the node arrays were allocated with (the sidecars can lack them) */
 
 /* Exact allocated slot capacities of the live tree buffers and of buffers
  * retained across domain decompositions (force_treefree_keep_storage).
@@ -3899,7 +3898,6 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
      * let_run_exchange().  The threshold is an index ceiling, not a count, so it is right in
      * both regimes whatever Numforeignnodes happens to be. */
     long long total_node_slots = (long long) MaxNodes + 1LL + (long long) foreign_slots;   /* the local tree, then the foreign storage asked for */
-    node_arrays_foreign_slots = foreign_slots;
     /* Nodes_base / Extnodes_base live in SharedSpace (UVM) so GPU
      * kernels can read/write them directly.  Same pattern as Father[] and
      * Nextnode[] below.  Skip mymalloc accounting; kokkos_malloc has its
@@ -3912,7 +3910,6 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
         g_retained_tree.nodes_base = NULL;
         g_retained_tree.extnodes_base = NULL;
         g_retained_tree.nodes_cap = 0;
-        node_arrays_foreign_slots = (int)(g_live_nodes_cap - ((long long) MaxNodes + 1LL));
     }
     else
     {
@@ -4274,7 +4271,6 @@ int force_tree_grow_foreign_storage(long long foreign_needed)
     }
     gpu_zero_foreign_sidecars(ForeignLeafTag, ForeignLeafType, ForeignLeafZeta, ForeignLeafSoft, n_foreign);
 
-    node_arrays_foreign_slots = (int)(g_live_nodes_cap - local_slots);
     tree_sync_mem_account_();
     return 0;
 }
@@ -4398,7 +4394,6 @@ void force_treefree_keep_storage(void)
         myfree(TopNodeNodeIndex);   /* LIFO: allocated right after DomainNodeIndex, so freed right before it */
         myfree(DomainNodeIndex);
         AllocatedForeignNodes = 0;
-        node_arrays_foreign_slots = 0;
         tree_allocated_flag = 0;
         g_force_global_topology_valid = 0;
         tree_sync_mem_account_();
@@ -4445,7 +4440,6 @@ void force_treefree(void)
         myfree(TopNodeNodeIndex);   /* LIFO: allocated right after DomainNodeIndex, so freed right before it */
         myfree(DomainNodeIndex);
         AllocatedForeignNodes = 0;   /* the foreign storage went with the arrays above */
-        node_arrays_foreign_slots = 0;
         tree_allocated_flag = 0;
         /* Father[] went with the tree, so there is no attachment record left to consult. */
         g_force_global_topology_valid = 0;

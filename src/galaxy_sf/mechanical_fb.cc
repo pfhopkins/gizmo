@@ -285,7 +285,7 @@ void verify_and_assign_local_mechfb_integrals(void)
      * end, so the neighbour indexes stay valid for the velocities they now have. */
     std::vector<int> kicked;
     struct MechFBTouchedList tl = mechfb_get_persistent_home_touched();
-    if(tl.indices && tl.count && tl.count[1] == 0)
+    if(tl.indices && tl.cap > 0 && tl.count && tl.count[1] == 0)
     {
         int n_touched = tl.count[0];
         if(n_touched > tl.cap) {n_touched = tl.cap;}

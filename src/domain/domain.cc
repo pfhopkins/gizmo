@@ -2219,6 +2219,13 @@ void domain_exchange(void)
           N_gas--;
         }
       g_domain_export_valid = 0;
+      long long sum_compacted = 0, sum_expected = 0;
+      for(int t = 0; t < NTask; t++)
+        {
+          sum_compacted += (long long) count[t] + (long long) count_gas[t];
+          sum_expected  += (long long) toGo[t];
+        }
+      if(sum_compacted != sum_expected) {endrun(90000018);}
     }
   else
   for(n = 0; n < NumPart; n++)
@@ -3007,7 +3014,7 @@ void domain_findSplit_load_balanced(int ncpu, int ndomain)
  */
 int domain_countToGo(size_t nlimit)
 {
-    int n, no, ret, retsum; size_t package;
+    int n, ret, retsum; size_t package;
 
     for(n = 0; n < NTask; n++)
     {
@@ -3078,7 +3085,6 @@ int domain_countToGo(size_t nlimit)
         }
         P[n].Type |= 16;    /* flag this particle for export */
     }
-    (void) no;
 
     MPI_Alltoall(toGo, 1, MPI_INT, toGet, 1, MPI_INT, MPI_COMM_WORLD);
     MPI_Alltoall(toGoGas, 1, MPI_INT, toGetGas, 1, MPI_INT, MPI_COMM_WORLD);
@@ -3777,7 +3783,7 @@ int domain_determineTopTree(void)
 
 void domain_sumCost(void)
 {
-  int i, n;
+  int i;
   float *local_domainWork;
   float *local_domainWorkGas;
   int *local_domainCount;

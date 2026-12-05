@@ -755,7 +755,10 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         /* a class-size block under one label, so kept bytes are never booked to whichever caller first used the size */
         void *p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
         if(!p) {gizmo_gpu_device_cache_drain(); p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");}
-        if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued[p] = c;}
+        if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued[p] = c; return p;}
+        /* Rounded class-size allocation failed even after draining the cache: retry at exact nbytes as non-cacheable. */
+        p = device_alloc_plain(nbytes, label);
+        if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued.erase(p);}
         return p;
     }
     void *p = device_alloc_plain(nbytes, label);
@@ -772,20 +775,33 @@ extern "C" void gizmo_gpu_free_device(void *ptr)
 {
     if(!ptr) {return;}
 #ifdef DEVICE_CACHE_ENABLED
-    int c = -1;
+    int maybe_cache = 0;
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         auto it = g_device_cache_issued.find(ptr);
-        if(it != g_device_cache_issued.end() && !g_device_cache_closed
-           && g_device_cache_kept_bytes + device_cache_class_bytes(it->second) <= DEVICE_CACHE_CAP) {c = it->second;}
-        else if(it != g_device_cache_issued.end()) {g_device_cache_issued.erase(it);}
+        if(it != g_device_cache_issued.end()) {
+            if(!g_device_cache_closed &&
+               g_device_cache_kept_bytes + device_cache_class_bytes(it->second) <= DEVICE_CACHE_CAP) {
+                maybe_cache = 1;
+            } else {
+                g_device_cache_issued.erase(it);
+            }
+        }
     }
-    if(c >= 0) {
+    if(maybe_cache) {
         Kokkos::fence("gizmo_gpu_free_device: keep the block for reuse");   /* no queue may still use it */
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
-        g_device_cache_kept[c].push_back(ptr);
-        g_device_cache_kept_bytes += device_cache_class_bytes(c);
-        return;
+        auto it = g_device_cache_issued.find(ptr);
+        if(it != g_device_cache_issued.end()) {
+            const int c = it->second;
+            const size_t blk_bytes = device_cache_class_bytes(c);
+            if(!g_device_cache_closed && g_device_cache_kept_bytes + blk_bytes <= DEVICE_CACHE_CAP) {
+                g_device_cache_kept[c].push_back(ptr);
+                g_device_cache_kept_bytes += blk_bytes;
+                return;
+            }
+            g_device_cache_issued.erase(it);
+        }
     }
 #endif
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);

@@ -64,6 +64,9 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 #include "../gravity/forcetree.h"        /* force_tree_release_retained at shutdown */
 #include "../gravity/gpu_gravity_tree.h" /* gpu_node_dirty_release at shutdown */
 #include "../gravity/gpu_topology_build.h" /* gpu_topology_build_release at shutdown */
+#ifdef GALSF_FB_MECHANICAL
+#include "../galaxy_sf/galsf_gpu_decls.h" /* mechfb_persistent_buffers_release at shutdown */
+#endif
 #include "../eos/eos_functions.h"
 #include "../eos/hydrogen_molecule_functions.h"
 #include "../core/timestep_functions.h"
@@ -2991,6 +2994,9 @@ void gizmo_kokkos_finalize(void)
     gpu_topology_build_release();
     gizmo_gpu_copy_staging_release();
     gizmo_gpu_device_cache_release();
+#ifdef GALSF_FB_MECHANICAL
+    mechfb_persistent_buffers_release();
+#endif
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     hermite_ghost_table_release();
     let_foreign_leaf_id_release();

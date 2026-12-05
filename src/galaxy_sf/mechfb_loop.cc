@@ -285,13 +285,19 @@ MechFBSpec::CallScalars MechFBSpec::populate_call_scalars(
 /* Persistent grow-only staging buffers for MechFBSpec so repeated steps do not
  * thrash SharedSpace kokkos_malloc/kokkos_free and full-ghost zero kernels.
  * Invariant: s_mechfb_d_gas_iter is all-zero between iters and between calls
- * (zeroed on alloc/grow, and every touched slot is re-zeroed by cleanup_fn). */
-static MechFBLocalIn          *s_mechfb_per_active_uvm     = nullptr;
-static int                     s_mechfb_per_active_uvm_cap = 0;
-static std::vector<MechFBLocalIn> s_mechfb_per_active_host;
-static MechFBGasDelta         *s_mechfb_d_gas_iter         = nullptr;
-static int                     s_mechfb_d_gas_iter_cap     = 0;
+ * (zeroed on alloc/grow, and every touched slot is re-zeroed by cleanup_fn).
+ * All pools are released by mechfb_persistent_buffers_release() before Kokkos::finalize. */
+static MechFBLocalIn           *s_mechfb_per_active_uvm      = nullptr;
+static int                      s_mechfb_per_active_uvm_cap  = 0;
+static MechFBLocalIn           *s_mechfb_per_active_host     = nullptr;
+static int                      s_mechfb_per_active_host_cap = 0;
+static MechFBGasDelta          *s_mechfb_d_gas_iter          = nullptr;
+static int                      s_mechfb_d_gas_iter_cap      = 0;
 static struct MechFBTouchedList s_mechfb_ghost_touched{nullptr, nullptr, 0};
+
+static inline int mechfb_touched_usable(const struct MechFBTouchedList &tl) {
+    return (tl.indices != nullptr && tl.cap > 0 && tl.count != nullptr && tl.count[1] == 0);
+}
 
 void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
                                           DeviceContext& ctx) {
@@ -312,10 +318,23 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
     ctx.per_active_local = nullptr;
     if (N > 0) {
         if (ctx.host_only) {
-            if ((int) s_mechfb_per_active_host.size() < N) {
-                s_mechfb_per_active_host.resize((size_t) N);
+            if (N > s_mechfb_per_active_host_cap || !s_mechfb_per_active_host) {
+                delete[] s_mechfb_per_active_host;
+                s_mechfb_per_active_host = new (std::nothrow) MechFBLocalIn[N];
+                if (!s_mechfb_per_active_host) {
+                    s_mechfb_per_active_host_cap = 0;
+                    ctx.populate_failed = 1;
+                    char msg[256];
+                    snprintf(msg, sizeof(msg),
+                             "mechanical feedback: could not stage %d active sources (%.1f MB); "
+                             "no feedback is deposited",
+                             N, (double)((size_t) N * sizeof(MechFBLocalIn)) / (1024.0 * 1024.0));
+                    gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
+                    return;
+                }
+                s_mechfb_per_active_host_cap = N;
             }
-            ctx.per_active_local = s_mechfb_per_active_host.data();
+            ctx.per_active_local = s_mechfb_per_active_host;
         } else {
             if (N > s_mechfb_per_active_uvm_cap || !s_mechfb_per_active_uvm) {
                 if (s_mechfb_per_active_uvm) {
@@ -344,28 +363,32 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
 
 /* cleanup_device_context — detaches non-owning mirrors from ctx/Aux; persistent
  * grow-only pools remain allocated across calls. If an abnormal early exit left
- * ghost_touched nonzero, drain-zeros s_mechfb_d_gas_iter so the all-zero
- * invariant holds for the next call. */
+ * ghost_touched nonzero or unusable, drain-zeros s_mechfb_d_gas_iter so the
+ * all-zero invariant holds for the next call. */
 void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
                                          DeviceContext& ctx) {
     ctx.per_active_local = nullptr;
     auto *aux = static_cast<Aux*>(args.aux);
-    if (s_mechfb_d_gas_iter && s_mechfb_ghost_touched.count &&
-        (s_mechfb_ghost_touched.count[0] > 0 || s_mechfb_ghost_touched.count[1] != 0)) {
-        if (s_mechfb_ghost_touched.count[1] == 0 && s_mechfb_ghost_touched.indices) {
+    if (s_mechfb_d_gas_iter && s_mechfb_d_gas_iter_cap > 0) {
+        if (mechfb_touched_usable(s_mechfb_ghost_touched)) {
             int ngt = s_mechfb_ghost_touched.count[0];
-            if (ngt > s_mechfb_ghost_touched.cap) {ngt = s_mechfb_ghost_touched.cap;}
-            for (int k = 0; k < ngt; ++k) {
-                const int g = s_mechfb_ghost_touched.indices[k];
-                if (g >= 0 && g < s_mechfb_d_gas_iter_cap) {
-                    std::memset(&s_mechfb_d_gas_iter[g], 0, sizeof(MechFBGasDelta));
+            if (ngt > 0) {
+                if (ngt > s_mechfb_ghost_touched.cap) {ngt = s_mechfb_ghost_touched.cap;}
+                for (int k = 0; k < ngt; ++k) {
+                    const int g = s_mechfb_ghost_touched.indices[k];
+                    if (g >= 0 && g < s_mechfb_d_gas_iter_cap) {
+                        std::memset(&s_mechfb_d_gas_iter[g], 0, sizeof(MechFBGasDelta));
+                    }
                 }
+                s_mechfb_ghost_touched.count[0] = 0;
             }
         } else {
             std::memset(s_mechfb_d_gas_iter, 0, (size_t) s_mechfb_d_gas_iter_cap * sizeof(MechFBGasDelta));
+            if (s_mechfb_ghost_touched.count) {
+                s_mechfb_ghost_touched.count[0] = 0;
+                s_mechfb_ghost_touched.count[1] = 0;
+            }
         }
-        s_mechfb_ghost_touched.count[0] = 0;
-        s_mechfb_ghost_touched.count[1] = 0;
     }
     if (aux) {
         aux->d_gas_iter    = nullptr;
@@ -591,7 +614,7 @@ static void snapshot_fn(void * /*vctx — using static s_ctx*/, int num_ghosts, 
 
 static int delta_for_ghost_fn(void * /*vctx*/, int g, int /*num_local*/) {
     if (s_ctx.d_gas_iter == nullptr) return 0;
-    if (s_ctx.ghost_touched.count && s_ctx.ghost_touched.count[1] == 0 && s_ctx.ghost_touched.count[0] == 0) return 0;
+    if (mechfb_touched_usable(s_ctx.ghost_touched) && s_ctx.ghost_touched.count[0] == 0) return 0;
     return mechfb_gas_delta_nonzero(&s_ctx.d_gas_iter[g]);
 }
 
@@ -620,21 +643,24 @@ static void apply_fn(void * /*vctx*/, const void *in) {
     }
     const int was_zero = (s_ctx.home_buf[w->home_index].N_injected == 0);
     mechfb_gas_delta_add(&s_ctx.home_buf[w->home_index], &w->delta);
-    if (was_zero && s_ctx.home_buf[w->home_index].N_injected > 0 &&
-        s_ctx.home_touched.indices && s_ctx.home_touched.count) {
-        const int slot = s_ctx.home_touched.count[0]++;
-        if (slot < s_ctx.home_touched.cap) {s_ctx.home_touched.indices[slot] = w->home_index;}
-        else                               {s_ctx.home_touched.count[1] = 1;}
+    /* Serial apply callback inside ghost_writeback_end_bundle. */
+    if (was_zero && s_ctx.home_buf[w->home_index].N_injected > 0 && s_ctx.home_touched.count) {
+        if (s_ctx.home_touched.indices && s_ctx.home_touched.cap > 0) {
+            const int slot = s_ctx.home_touched.count[0]++;
+            if (slot < s_ctx.home_touched.cap) {s_ctx.home_touched.indices[slot] = w->home_index;}
+            else                               {s_ctx.home_touched.count[1] = 1;}
+        } else {
+            s_ctx.home_touched.count[1] = 1;
+        }
     }
 }
 
 static void cleanup_fn(void * /*vctx*/) {
-    /* Zero touched ghost slots for the next iter. When ghost_touched did not
-     * overflow, reset only the slots that received deposits on the host (avoiding
-     * a full-ghost device kernel launch and fence per mode); otherwise fall back
-     * to a full parallel_for zero. */
+    /* Zero touched ghost slots for the next iter. When ghost_touched is usable
+     * and did not overflow, reset only the slots that received deposits on the
+     * host; otherwise fall back to a full parallel_for zero. */
     if (s_ctx.d_gas_iter && s_ctx.num_ghosts > 0) {
-        if (s_ctx.ghost_touched.indices && s_ctx.ghost_touched.count && s_ctx.ghost_touched.count[1] == 0) {
+        if (mechfb_touched_usable(s_ctx.ghost_touched)) {
             int ngt = s_ctx.ghost_touched.count[0];
             if (ngt > s_ctx.ghost_touched.cap) {ngt = s_ctx.ghost_touched.cap;}
             for (int k = 0; k < ngt; ++k) {
@@ -712,7 +738,7 @@ void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& args,
     if (NTask > 1) {
         int loc_need_wb = 0;
         if (aux && aux->d_gas_iter) {
-            if (!aux->ghost_touched.count || aux->ghost_touched.count[1] != 0 || aux->ghost_touched.count[0] > 0) {
+            if (!mechfb_touched_usable(aux->ghost_touched) || aux->ghost_touched.count[0] > 0) {
                 loc_need_wb = 1;
             }
         }
@@ -746,6 +772,8 @@ void MechFBSpec::reset_per_iter_device_context(
         for (int k = 0; k < N; ++k) {
             mech_fb_local_fill(args_iter.active_list[k], ctx.loop_iteration, &dst[k]);
         }
+        /* Backend hygiene: order host writes to SharedSpace before device launch. */
+        if (!ctx.host_only) { Kokkos::fence(); }
     }
 
     /* Persistent grow-only d_gas_iter + ghost_touched pool: allocated and zeroed
@@ -819,23 +847,23 @@ void MechFBSpec::reset_per_iter_device_context(
  * re-zeros every drained (N_injected>0) cell via mechfb_reset_one_gas_delta, and
  * only N_injected>0 cells are ever written (mechfb_gas_delta_nonzero SSOT). Being
  * all-zero between steps makes particle reorder (domain decomposition) harmless. */
+static struct MechFBGasDelta *s_mechfb_home_buf = nullptr;
+static int s_mechfb_home_cap = 0;
 static struct MechFBTouchedList s_mechfb_home_touched{nullptr, nullptr, 0};
 
 struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
-    static struct MechFBGasDelta *s_buf = nullptr;
-    static int s_cap = 0;
     const int n = (n_gas > 0) ? n_gas : 1;
-    if (n > s_cap) {
-        if (s_buf) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_buf);
+    if (n > s_mechfb_home_cap) {
+        if (s_mechfb_home_buf) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_buf);
         const size_t want_bytes = (size_t) n * sizeof(struct MechFBGasDelta);
-        s_buf = (struct MechFBGasDelta *) gizmo_gpu_alloc_shared(want_bytes, "mechfb_gas_delta");
+        s_mechfb_home_buf = (struct MechFBGasDelta *) gizmo_gpu_alloc_shared(want_bytes, "mechfb_gas_delta");
         /* The old buffer is gone either way, so a refusal leaves none at all.
          * The caller cannot proceed alone -- peers deposit into this buffer
          * through the feedback exchange -- so it agrees collectively with the
          * other ranks to skip the loop, and the stop drains at the next phase
          * boundary. */
-        if (!s_buf) {
-            s_cap = 0;
+        if (!s_mechfb_home_buf) {
+            s_mechfb_home_cap = 0;
             char msg[256];
             snprintf(msg, sizeof(msg),
                      "mechanical feedback: could not grow the per-cell deposit buffer to "
@@ -845,9 +873,9 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
             return nullptr;
         }
         Kokkos::fence();
-        for (int j = 0; j < n; ++j) mechfb_writeback_detail::mechfb_gas_delta_zero(&s_buf[j]);
+        for (int j = 0; j < n; ++j) mechfb_writeback_detail::mechfb_gas_delta_zero(&s_mechfb_home_buf[j]);
         Kokkos::fence();
-        s_cap = n;
+        s_mechfb_home_cap = n;
     }
     const int want_tcap = (n < 262144) ? n : 262144;
     if (want_tcap > s_mechfb_home_touched.cap) {
@@ -865,7 +893,48 @@ struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
         s_mechfb_home_touched.count[0] = 0;
         s_mechfb_home_touched.count[1] = 0;
     }
-    return s_buf;
+    return s_mechfb_home_buf;
+}
+
+void mechfb_persistent_buffers_release(void) {
+    if (s_mechfb_per_active_uvm) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_per_active_uvm);
+        s_mechfb_per_active_uvm = nullptr;
+        s_mechfb_per_active_uvm_cap = 0;
+    }
+    if (s_mechfb_per_active_host) {
+        delete[] s_mechfb_per_active_host;
+        s_mechfb_per_active_host = nullptr;
+        s_mechfb_per_active_host_cap = 0;
+    }
+    if (s_mechfb_d_gas_iter) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_d_gas_iter);
+        s_mechfb_d_gas_iter = nullptr;
+        s_mechfb_d_gas_iter_cap = 0;
+    }
+    if (s_mechfb_ghost_touched.indices) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_ghost_touched.indices);
+        s_mechfb_ghost_touched.indices = nullptr;
+    }
+    if (s_mechfb_ghost_touched.count) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_ghost_touched.count);
+        s_mechfb_ghost_touched.count = nullptr;
+    }
+    s_mechfb_ghost_touched.cap = 0;
+    if (s_mechfb_home_buf) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_buf);
+        s_mechfb_home_buf = nullptr;
+        s_mechfb_home_cap = 0;
+    }
+    if (s_mechfb_home_touched.indices) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.indices);
+        s_mechfb_home_touched.indices = nullptr;
+    }
+    if (s_mechfb_home_touched.count) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_home_touched.count);
+        s_mechfb_home_touched.count = nullptr;
+    }
+    s_mechfb_home_touched.cap = 0;
 }
 
 struct MechFBTouchedList mechfb_get_persistent_home_touched(void) {

@@ -432,7 +432,7 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
 
     std::vector<std::vector<int>> raw_cands((size_t)num_src);
 #ifdef _OPENMP
-    const int use_omp = (num_src >= 2);
+    const int use_omp = (num_src >= 2) && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)num_src * 64LL);
     #pragma omp parallel for schedule(dynamic, 1) if(use_omp)
 #endif
     for(int a = 0; a < num_src; a++) {

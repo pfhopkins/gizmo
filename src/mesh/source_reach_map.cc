@@ -15,7 +15,6 @@
 #include "../core/proto.h"
 #include "../core/timestep_functions.h"   /* aggregate_radius_bound */
 #include "../gravity/forcetree.h"         /* force_hmax_per_type_particle_radius, tree_lifetime_drift */
-#include "../gravity/gpu_gravity_tree.h"  /* gpu_host_tree_snapshot_acquire/restore */
 #include "ghost_exchange_functions.h"     /* gx_extended_overlap_wrap_and_test, gx_extended_wrapped_separation */
 #include "ghost_symlist_lifecycle.h"      /* gizmo_ghost_safety_factor */
 #include "mode_b_local_walker.h"          /* ModeBTopleafMap */
@@ -318,15 +317,7 @@ void source_reach_map_build(int usable)
     g_scale_max = gizmo_ghost_safety_factor() * gizmo_ghost_safety_factor();
     std::vector<int> send_counts(NTask, 0), recv_counts(NTask, 0), send_offsets(NTask, 0), recv_offsets(NTask, 0);
     std::vector<SourceReachEntry> outgoing;
-    struct SourceReachHostTreeGuard {
-        struct gpu_host_tree_snapshot_t snap;
-        SourceReachHostTreeGuard() { snap.active = 0; }
-        void acquire() { gpu_host_tree_snapshot_acquire(&snap); }
-        void restore() { gpu_host_tree_snapshot_restore(&snap); }
-        ~SourceReachHostTreeGuard() { restore(); }
-    } host_tree_guard;
     try {
-        host_tree_guard.acquire();
         g_widen_allowed.assign(NTopleaves, 0.0f);
         g_growth_allowed.assign(NTopleaves, 0.0f);
         g_stale.assign(NTopleaves, 0);
@@ -362,7 +353,6 @@ void source_reach_map_build(int usable)
         std::vector<std::vector<SourceReachEntry>> per_thread(1);
 #endif
         const int lists = build_own_lists(per_thread);
-        host_tree_guard.restore();
         if(lists == 1) {ok = 0;} else if(lists == 2 && ok > 1) {ok = 1;}
         size_t total = 0;
         for(auto &v : per_thread) {total += v.size();}

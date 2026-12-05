@@ -117,7 +117,8 @@ static struct MechFBGasDelta *mechfb_target_gas_delta(
 KOKKOS_INLINE_FUNCTION
 static void mechfb_touched_record(const struct MechFBTouchedList &tl, int idx)
 {
-    if (tl.indices == nullptr || tl.count == nullptr) {return;}
+    if (tl.count == nullptr) {return;}
+    if (tl.indices == nullptr || tl.cap <= 0) {Kokkos::atomic_store(&tl.count[1], 1); return;}
     const int slot = Kokkos::atomic_fetch_add(&tl.count[0], 1);
     if (slot < tl.cap) {tl.indices[slot] = idx;}
     else               {Kokkos::atomic_store(&tl.count[1], 1);}

@@ -100,6 +100,7 @@ static long pm_nonperiodic_build_cell_list(int grnr, int phase, double to_slab_f
   if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart)) {nthreads = omp_get_max_threads();}
 #endif
   std::vector<long> counts((size_t) nthreads + 1, 0);
+  int nthreads_used = 1;
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nthreads) if(nthreads > 1)
 #endif
@@ -127,6 +128,7 @@ static long pm_nonperiodic_build_cell_list(int grnr, int phase, double to_slab_f
 #pragma omp single
 #endif
     {
+      nthreads_used = nt;
       for(int t = 1; t <= nt; t++) {counts[(size_t) t] += counts[(size_t) t - 1];}
     }
     long out = 8 * counts[(size_t) tid];
@@ -153,7 +155,7 @@ static long pm_nonperiodic_build_cell_list(int grnr, int phase, double to_slab_f
               }
       }
   }
-  return 8 * counts[(size_t) nthreads];
+  return 8 * counts[(size_t) nthreads_used];
 }
 
 static void pm_nonperiodic_cic_bin(d_fftw_real *field, long num_field_points, long num_on_grid, int grnr, double to_slab_fac)
