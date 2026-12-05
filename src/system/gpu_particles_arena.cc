@@ -842,16 +842,20 @@ static size_t shared_cache_class_bytes(int c) {return SHARED_CACHE_MIN_CLASS << 
 extern "C" void gizmo_gpu_shared_cache_drain(void)
 {
 #ifdef DEVICE_CACHE_ENABLED
-    std::vector<void *> blocks;
+    /* Swap kept vectors out under the lock with zero host allocations (noexcept
+     * even under host OOM recovery). */
+    std::vector<void *> local_kept[SHARED_CACHE_CLASSES];
     {
         std::lock_guard<std::mutex> guard(g_shared_cache_mutex);
         for(int c = 0; c < SHARED_CACHE_CLASSES; c++) {
-            for(void *p : g_shared_cache_kept[c]) {blocks.push_back(p); g_shared_cache_issued.erase(p);}
-            g_shared_cache_kept[c].clear();
+            for(void *p : g_shared_cache_kept[c]) {g_shared_cache_issued.erase(p);}
+            local_kept[c].swap(g_shared_cache_kept[c]);
         }
         g_shared_cache_kept_bytes = 0;
     }
-    for(void *p : blocks) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}
+    for(int c = 0; c < SHARED_CACHE_CLASSES; c++) {
+        for(void *p : local_kept[c]) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}
+    }
 #endif
 }
 
@@ -880,7 +884,13 @@ extern "C" void *gizmo_gpu_alloc_shared_cached(size_t nbytes, const char *label)
         }
         void *p = shared_alloc_plain(shared_cache_class_bytes(c), "gpu_shared_cache");
         if(!p) {gizmo_gpu_shared_cache_drain(); p = shared_alloc_plain(shared_cache_class_bytes(c), "gpu_shared_cache");}
-        if(p) {std::lock_guard<std::mutex> guard(g_shared_cache_mutex); g_shared_cache_issued[p] = c; return p;}
+        if(p) {
+            std::lock_guard<std::mutex> guard(g_shared_cache_mutex);
+            /* Bookkeeping must stay non-throwing: if host RAM is exhausted, return p
+             * untracked so free_shared_cached releases it directly. */
+            try { g_shared_cache_issued[p] = c; } catch(const std::bad_alloc &) { g_shared_cache_issued.erase(p); }
+            return p;
+        }
         p = shared_alloc_plain(nbytes, label);
         if(p) {std::lock_guard<std::mutex> guard(g_shared_cache_mutex); g_shared_cache_issued.erase(p);}
         return p;
@@ -919,9 +929,13 @@ extern "C" void gizmo_gpu_free_shared_cached(void *ptr)
             const int c = it->second;
             const size_t blk_bytes = shared_cache_class_bytes(c);
             if(!g_shared_cache_closed && g_shared_cache_kept_bytes + blk_bytes <= SHARED_CACHE_CAP) {
-                g_shared_cache_kept[c].push_back(ptr);
-                g_shared_cache_kept_bytes += blk_bytes;
-                return;
+                try {
+                    g_shared_cache_kept[c].push_back(ptr);
+                    g_shared_cache_kept_bytes += blk_bytes;
+                    return;
+                } catch(const std::bad_alloc &) {
+                    /* Host OOM growing kept vector: drop tracking and free directly below. */
+                }
             }
             g_shared_cache_issued.erase(it);
         }
