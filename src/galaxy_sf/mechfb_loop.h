@@ -504,7 +504,9 @@ int  mechfb_compute_num_modes(void);
 void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
                                  int num_active,
                                  struct MechFBGasDelta *LocalGasMechFBInfoTemp,
-                                 int num_local_gas);
+                                 int num_local_gas,
+                                 const int *active_modes = nullptr,
+                                 int num_active_modes = 0);
 void mechfb_repack_per_active_local(const neighbor_loop_args& args,
                                     MechFBSpec::Aux& aux,
                                     int loop_iteration);

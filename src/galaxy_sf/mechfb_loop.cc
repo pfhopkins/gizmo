@@ -62,10 +62,18 @@ int mechfb_compute_num_modes(void) {
 void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
                                  int num_active,
                                  struct MechFBGasDelta *LocalGasMechFBInfoTemp,
-                                 int num_local_gas) {
-    aux.num_modes = mechfb_compute_num_modes();
+                                 int num_local_gas,
+                                 const int *active_modes,
+                                 int num_active_modes) {
     const int modes_canonical[6] = {-2, -1, 0, 1, 2, 3};
-    for (int k = 0; k < 6; ++k) aux.modes[k] = modes_canonical[k];
+    if (active_modes && num_active_modes > 0 && num_active_modes <= 6) {
+        aux.num_modes = num_active_modes;
+        for (int k = 0; k < num_active_modes; ++k) aux.modes[k] = active_modes[k];
+        for (int k = num_active_modes; k < 6; ++k) aux.modes[k] = 0;
+    } else {
+        aux.num_modes = mechfb_compute_num_modes();
+        for (int k = 0; k < 6; ++k) aux.modes[k] = modes_canonical[k];
+    }
     aux.mode_idx = 0;
     aux.host_locals_scratch.assign(num_active > 0 ? num_active : 0, MechFBLocalIn{});
     aux.LocalGasMechFBInfoTemp = LocalGasMechFBInfoTemp;
@@ -726,15 +734,14 @@ void MechFBSpec::ghost_writeback_begin(const neighbor_loop_args& args,
     ghost_writeback_begin_bundle(&mechfb_writeback_detail::bundle);
 }
 
-/* MechFBSpec::ghost_writeback_end — fence device atomic writes to d_gas_iter
- * before the host-side bundle scan (delta_for_ghost_fn / pack_fn read from
- * the host). The runner does NOT unconditionally fence between the kernel
- * launch and dispatch_ghost_writeback_end — this fence is load-bearing. */
+/* MechFBSpec::ghost_writeback_end — nlr_iter_dispatch_subgroup_mode_a
+ * unconditionally fences after the pair kernel before invoking
+ * nlr_dispatch_ghost_writeback_end, so device atomic writes to d_gas_iter
+ * are already host-visible here without an extra fence. */
 void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& args,
                                       const NeighborLoopPlan& /*plan*/) {
     auto *aux = static_cast<Aux*>(args.aux);
     if (aux && aux->num_modes > 0 && aux->modes[aux->mode_idx] < 0) { return; }
-    Kokkos::fence();
     if (NTask > 1) {
         int loc_need_wb = 0;
         if (aux && aux->d_gas_iter) {
@@ -772,8 +779,6 @@ void MechFBSpec::reset_per_iter_device_context(
         for (int k = 0; k < N; ++k) {
             mech_fb_local_fill(args_iter.active_list[k], ctx.loop_iteration, &dst[k]);
         }
-        /* Backend hygiene: order host writes to SharedSpace before device launch. */
-        if (!ctx.host_only) { Kokkos::fence(); }
     }
 
     /* Persistent grow-only d_gas_iter + ghost_touched pool: allocated and zeroed
@@ -968,7 +973,8 @@ void mechfb_reset_one_gas_delta(struct MechFBGasDelta *p, int j) {
  */
 void mechfb_run_iterative(int *active_list, int num_active,
                           struct MechFBGasDelta *LocalGasMechFBInfoTemp,
-                          int n_gas) {
+                          int n_gas,
+                          const int *active_modes, int num_active_modes) {
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
     /* Caller (mechanical_fb_calc_toplevel) has already short-circuited the
@@ -979,7 +985,8 @@ void mechfb_run_iterative(int *active_list, int num_active,
 
     /* Build Aux. Host-only per-iter mode state + scratch for per-source repack. */
     MechFBSpec::Aux aux;
-    mechfb_populate_aux_initial(aux, num_active, LocalGasMechFBInfoTemp, n_gas);
+    mechfb_populate_aux_initial(aux, num_active, LocalGasMechFBInfoTemp, n_gas,
+                                active_modes, num_active_modes);
 
     /* Single gas-only subgroup (density_build_subgroups pattern). May have
      * num_active_local == 0 — runner is fine with that (collective entry only). */
@@ -1001,12 +1008,6 @@ void mechfb_run_iterative(int *active_list, int num_active,
     args.ghost_safety_factor = gizmo_ghost_safety_factor();
 
     run_neighbor_loop_iterative<MechFBSpec>(args);
-
-    /* Guardrail: explicit fence before host-side scatter
-     * (verify_and_assign_local_mechfb_integrals) reads LocalGasMechFBInfoTemp.
-     * The runner's post-iter fence covers per-iter writes; the toplevel
-     * adds this final fence after the call returns. */
-    Kokkos::fence();
 
     /* Validation readout — proves the multi-rank Mode A
      * ghost-writeback path was actually exercised. MA-N pass criterion:

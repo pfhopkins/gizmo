@@ -316,26 +316,45 @@ void mechanical_fb_calc_toplevel(void)
        neighbor list across modes. See galaxy_sf/mechfb_loop.{h,cc} (runner-template
        port); the legacy galaxy_sf/mechanical_fb_gpu.cc evaluator has been deleted. */
     {
-        /* Build SUPERSET active list in a single OpenMP pass while preserving
-         * exact ActiveParticleList order. */
+        /* Build SUPERSET active list AND per-mode activity mask in a single
+         * OpenMP pass while preserving exact ActiveParticleList order.
+         * Uses thread-private mode flags to avoid data races; delegates per-mode
+         * eligibility to addFB_evaluate_active_check (SSOT across all compile configs). */
+        const int modes_canonical[6] = {-2, -1, 0, 1, 2, 3};
+        const int max_modes = mechfb_compute_num_modes();
+        int mode_loc[6] = {0, 0, 0, 0, 0, 0};
         std::vector<int> nl_active_vec;
         const int n_act = (int) ActiveParticleList.size();
 #ifdef _OPENMP
         if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act)) {
             const int nthr = omp_get_max_threads();
             std::vector<std::vector<int>> t_act((size_t) nthr);
+            std::vector<int> t_mode((size_t) nthr * 6u, 0);
 #pragma omp parallel num_threads(nthr)
             {
                 const int tid = omp_get_thread_num();
                 auto &my_act = t_act[(size_t) tid];
+                int *my_mode = &t_mode[(size_t) tid * 6u];
 #pragma omp for schedule(static)
                 for(int a = 0; a < n_act; a++) {
                     const int ii = ActiveParticleList[a];
-                    if(addFB_evaluate_active_check(ii, -2)) {my_act.push_back(ii);}
+                    if(addFB_evaluate_active_check(ii, -2)) {
+                        my_act.push_back(ii);
+                        my_mode[0] = 1;
+                        my_mode[1] = 1;
+                        for(int m = 2; m < max_modes; m++) {
+                            if(!my_mode[m] && addFB_evaluate_active_check(ii, modes_canonical[m])) {my_mode[m] = 1;}
+                        }
+                    }
                 }
             }
             size_t tot = 0;
-            for(int t = 0; t < nthr; t++) {tot += t_act[(size_t) t].size();}
+            for(int t = 0; t < nthr; t++) {
+                tot += t_act[(size_t) t].size();
+                for(int m = 0; m < max_modes; m++) {
+                    if(t_mode[(size_t) t * 6u + (size_t) m]) {mode_loc[m] = 1;}
+                }
+            }
             nl_active_vec.reserve(tot);
             for(int t = 0; t < nthr; t++) {
                 nl_active_vec.insert(nl_active_vec.end(), t_act[(size_t) t].begin(), t_act[(size_t) t].end());
@@ -345,16 +364,28 @@ void mechanical_fb_calc_toplevel(void)
         {
             for(int a = 0; a < n_act; a++) {
                 const int ii = ActiveParticleList[a];
-                if(addFB_evaluate_active_check(ii, -2)) {nl_active_vec.push_back(ii);}
+                if(addFB_evaluate_active_check(ii, -2)) {
+                    nl_active_vec.push_back(ii);
+                    mode_loc[0] = 1;
+                    mode_loc[1] = 1;
+                    for(int m = 2; m < max_modes; m++) {
+                        if(!mode_loc[m] && addFB_evaluate_active_check(ii, modes_canonical[m])) {mode_loc[m] = 1;}
+                    }
+                }
             }
         }
         const int num_active = (int) nl_active_vec.size();
         /* Multi-rank correctness: ghost_prep is collective so all ranks must agree
-         * on whether to call it. MPI_Allreduce first; if no rank has any source,
-         * every rank skips the mech_fb path entirely (no allocation, no kernel). */
-        int any_local = (num_active > 0) ? 1 : 0, any_active = 0;
-        MPI_Allreduce(&any_local, &any_active, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(!any_active) { return; }
+         * on whether to call it and on the exact pruned mode schedule. Single
+         * 6-int MPI_Allreduce replaces the prior 1-int reduce with zero extra collectives. */
+        int mode_glob[6] = {0, 0, 0, 0, 0, 0};
+        MPI_Allreduce(mode_loc, mode_glob, 6, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(!mode_glob[0]) { return; }
+        int active_modes[6] = {0, 0, 0, 0, 0, 0};
+        int num_active_modes = 0;
+        for(int m = 0; m < max_modes; m++) {
+            if(mode_glob[m]) {active_modes[num_active_modes++] = modes_canonical[m];}
+        }
 
         /* persistent grow-only buffer: no per-step alloc or O(N_gas) zero. The
          * buffer is all-zero at entry by the drain-zero invariant below.
@@ -369,7 +400,8 @@ void mechanical_fb_calc_toplevel(void)
         if(any_missing) { return; }
         int dummy_active = 0;
         mechfb_run_iterative(num_active > 0 ? nl_active_vec.data() : &dummy_active,
-                              num_active, LocalGasMechFBInfoTemp, N_gas);
+                              num_active, LocalGasMechFBInfoTemp, N_gas,
+                              active_modes, num_active_modes);
     }
 
 
