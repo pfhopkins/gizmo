@@ -275,9 +275,45 @@ static void gpu_grav_report_time_fault(const char *walk, const struct gpu_grav_t
  * would have to be kept in step with this one.  Stays NULL on a non-cosmological run: the refresh returns an
  * elapsed-time view that reads no table at all. */
 static double *tu_drift_kick_table_dev = NULL;
+static char   *tu_grav_walk_scratch_buf = NULL;
+static size_t  tu_grav_walk_scratch_cap = 0;
+
+static char *gpu_grav_walk_scratch_acquire(size_t bytes)
+{
+    if(bytes == 0) {bytes = 64;}
+    if(tu_grav_walk_scratch_buf && tu_grav_walk_scratch_cap >= bytes) {
+        return tu_grav_walk_scratch_buf;
+    }
+    char *old_buf = tu_grav_walk_scratch_buf;
+    if(old_buf) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(old_buf);
+        tu_grav_walk_scratch_buf = NULL;
+        tu_grav_walk_scratch_cap = 0;
+    }
+    size_t want = bytes;
+    if(bytes < (size_t) (64ULL * 1024ULL * 1024ULL)) {
+        size_t padded = bytes + (bytes >> 2);
+        if(padded > want) {want = padded;}
+    }
+    char *fresh = (char *) gizmo_gpu_alloc_shared(want, "gravity_walk");
+    if(!fresh && want != bytes) {
+        want = bytes;
+        fresh = (char *) gizmo_gpu_alloc_shared(want, "gravity_walk");
+    }
+    if(fresh) {
+        tu_grav_walk_scratch_buf = fresh;
+        tu_grav_walk_scratch_cap = want;
+    }
+    return fresh;
+}
 
 extern "C" void gpu_gravtree_tables_release(void)
 {
+    if(tu_grav_walk_scratch_buf) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_walk_scratch_buf);
+        tu_grav_walk_scratch_buf = NULL;
+        tu_grav_walk_scratch_cap = 0;
+    }
     if(tu_drift_kick_table_dev) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_drift_kick_table_dev);
         tu_drift_kick_table_dev = NULL;
@@ -2728,9 +2764,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
 #endif
 #endif
 
-    /* Scratch arrays for per-target results, carved from one allocation */
+    /* Scratch arrays for per-target results, carved from a persistent grow-only SharedSpace block */
     const struct grav_walk_scratch_plan scratch = grav_walk_scratch_plan_for(num_active, 1);
-    char *scratch_block = (char *) gizmo_gpu_alloc_shared(scratch.bytes, "gravity_walk");
+    char *scratch_block = gpu_grav_walk_scratch_acquire(scratch.bytes);
     if(!scratch_block) {
         printf("gpu_gravtree_walk_primary: kokkos_malloc failed\n");
         endrun(913201);
@@ -2752,7 +2788,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * time from wherever it stands, and the Hermite source prediction shares them. */
     struct DriftKickTableView tables_snap;
     if(drift_kick_table_mirror_refresh(&tu_drift_kick_table_dev, &tables_snap) != 0) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch_block);
         myfree(idx_host);   /* soft bad-stop already requested: no launch without the tables a prediction reads */
         return 1;
     }
@@ -2770,7 +2805,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     ctx.pm = pm_snap;
 
     if(gpu_grav_answer_node_claims(ti_curr_host, "gpu_gravtree_walk_primary") != 0) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch_block);
         myfree(idx_host);   /* LIFO mymalloc cleanup before drain */
         return 1;   /* soft bad-stop: never walk a mirror that could not be brought up to date; drains at next poll */
     }
@@ -2947,7 +2981,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     if(gpu_ewald_acquire_pot_data(&ewald_pot_snap) != 0) {
         printf("gpu_gravtree_walk_primary: Ewald potential-correction table unavailable; EVALPOTENTIAL periodic build requires it\n");
         endrun(913212);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch_block);
         release_payload_buffers();
         myfree(idx_host);   /* LIFO mymalloc cleanup; do not launch the walk with the term disabled */
         return 1;
@@ -3196,7 +3229,6 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     /* No SoA invalidate: the walk wrote nothing to the tree, and the next force_treebuild fully
      * repopulates the SoA via the build pipeline. */
 
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch_block);
     release_payload_buffers();
     myfree(idx_host);
 
@@ -3466,7 +3498,7 @@ extern "C" int gpu_ewald_walk_primary(void)
     if(drift_kick_table_mirror_refresh(&tu_drift_kick_table_dev, &tables_snap) != 0) {myfree(idx_host); return 1;}   /* soft bad-stop already requested */
 
     const struct grav_walk_scratch_plan scratch = grav_walk_scratch_plan_for(num_active, 0);
-    char *scratch_block = (char *) gizmo_gpu_alloc_shared(scratch.bytes, "gravity_walk");
+    char *scratch_block = gpu_grav_walk_scratch_acquire(scratch.bytes);
     if(!scratch_block) {printf("gpu_ewald_walk_primary: kokkos_malloc failed\n"); endrun(914102); myfree(idx_host); return 1;}
     struct gpu_grav_time_fault_t *time_fault = (struct gpu_grav_time_fault_t *) (scratch_block + scratch.time_fault);
     memset(time_fault, 0, sizeof(struct gpu_grav_time_fault_t));
@@ -3540,7 +3572,6 @@ extern "C" int gpu_ewald_walk_primary(void)
         }
     }
 
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch_block);
     myfree(idx_host);
     return nsucceeded;
 #endif /* !PMGRID */

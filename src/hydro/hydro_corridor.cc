@@ -280,13 +280,15 @@ bool gizmo_hydro_corridor_csr_arrays(const int **rows, int *n_rows, const int64_
     return true;
 }
 
-static void corridor_refresh(const char *stage, bool values_current);
+static void corridor_refresh(const char *stage, bool values_current, const struct ghost_compact_record *rec);
 
-void gizmo_hydro_corridor_refresh_ghost_values(const char *stage) {corridor_refresh(stage, false);}
+void gizmo_hydro_corridor_refresh_ghost_values(const char *stage) {corridor_refresh(stage, false, NULL);}
 
-void gizmo_hydro_corridor_revalidate_ghost_pool(const char *stage) {corridor_refresh(stage, true);}
+void gizmo_hydro_corridor_refresh_ghost_values_compact(const char *stage, const struct ghost_compact_record *rec) {corridor_refresh(stage, false, rec);}
 
-static void corridor_refresh(const char *stage, bool values_current)
+void gizmo_hydro_corridor_revalidate_ghost_pool(const char *stage) {corridor_refresh(stage, true, NULL);}
+
+static void corridor_refresh(const char *stage, bool values_current, const struct ghost_compact_record *rec)
 {
     /* No-op unless the corridor owns a published Mode-A view this step —
      * Mode B / fallback paths keep their own refresh semantics. At NTask==1
@@ -296,8 +298,9 @@ static void corridor_refresh(const char *stage, bool values_current)
     if(NTask <= 1) return;
 
     /* FAST PATH: value-only in-place refresh of the existing ghost pool along
-     * the provenance recorded at import (owners re-pack current P/CellP;
-     * receivers overwrite the existing slots). Slot identity is preserved by
+     * the provenance recorded at import (owners re-pack current P/CellP, or
+     * only the modified fields when a compact record is provided; receivers
+     * overwrite the existing slots). Slot identity is preserved by
      * construction, so the pool, the provenance maps, and the published CSR
      * all stay valid — no discovery, no rebuild, no republish. Permitted ONLY
      * when the current live pool is the very import the CSR was built from
@@ -308,7 +311,7 @@ static void corridor_refresh(const char *stage, bool values_current)
     MPI_Allreduce(MPI_IN_PLACE, &same_pool, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);   /* both paths are collective */
     if(same_pool && values_current) {return;}
     if(same_pool) {
-        int refresh_rc = ghost_refresh_values();
+        int refresh_rc = rec ? ghost_refresh_values_compact(rec) : ghost_refresh_values();
         if(refresh_rc == GHOST_REFRESH_OK) {
             return;
         }

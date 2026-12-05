@@ -582,7 +582,10 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     const double child0_dom_rest = CPU_ChildCharged;
 
     t_tmp = my_second();
-    force_treefree();
+    /* Logically retire the tree while retaining its SharedSpace buffers for the
+     * immediate rebuild after decomposition; resize_particle_storage() below
+     * physically releases any retained pool before migrating capacities. */
+    force_tree_retire_for_repartition();
     domain_free();
     t_treefree = timediff(t_tmp, my_second());
 

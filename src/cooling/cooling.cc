@@ -3016,6 +3016,7 @@ void gizmo_kokkos_finalize(void)
     gx_top_leaf_map_release();
     gx_motion_target_release();
     gpu_node_dirty_release();
+    gpu_gravtree_tables_release();
     force_tree_release_retained();
     particle_staging_pool_release();
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
