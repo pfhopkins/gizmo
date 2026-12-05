@@ -76,3 +76,23 @@ def make_ics(path, star_list, drop=(), alter=None, star_metallicity=None):
             for k, v in s4.items():
                 q[k] = v
     return [int(i) for i in ids]
+
+
+def make_two_file_ics(path, stars0, stars1, drop1=()):
+    """the same as two IC files <path without .hdf5>.0.hdf5 (the gas + stars0) and .1.hdf5 (stars1, without the datasets in drop1)
+    (NumFilesPerSnapshot 2). Returns the star IDs."""
+    base = path[:-len(".hdf5")]
+    ids0 = make_ics(base + ".0.hdf5", stars0)
+    ids1 = make_ics(base + ".1.hdf5", stars1, drop=drop1)
+    n_gas = NG ** 3
+    ids1 = [i + len(stars0) for i in ids1]
+    total = np.array([n_gas, 0, 0, 0, len(stars0) + len(stars1), 0])
+    with h5py.File(base + ".1.hdf5", "a") as F:
+        del F["PartType0"]
+        F["PartType4/ParticleIDs"][...] = np.array(ids1, dtype=np.uint32)
+        F["Header"].attrs["NumPart_ThisFile"] = np.array([0, 0, 0, 0, len(stars1), 0])
+    for k in (0, 1):
+        with h5py.File(f"{base}.{k}.hdf5", "a") as F:
+            F["Header"].attrs["NumPart_Total"] = total
+            F["Header"].attrs["NumFilesPerSnapshot"] = 2
+    return ids0 + ids1

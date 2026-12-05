@@ -26,9 +26,10 @@ Bars:
 - a white dwarf after its Type Ia (event bits 3 = supernova done + white dwarf) reads back unchanged and fires nothing, also under
   the raised Type Ia rate;
 - the same star with 0 in both SingleStarLastWindLogAge and SingleStarBirthMass is put back on its track from the tables (one line),
-  with the same first delivery;
-- a living wind star whose ICs hold a SingleStarBirthMass off by 0.5 Msun from mass + table wind returned gets one warning line
-  (count 1, the difference), and runs on with it; no warning where the wind state is derived;
+  with the same first delivery, while a newborn star with 0 is left as it is; and the same star from a two-file IC whose other file
+  holds a plain Type 4 particle without any SingleStar* dataset (that particle: init.cc's draw);
+- of two living wind stars whose ICs hold a SingleStarBirthMass, the one off by 0.5 Msun from mass + table wind returned gets one
+  warning line (count 1, the difference), and the run goes on with it; no warning where the wind state is derived;
 - ICs without SingleStarDrawnMass (an old FIRE-style IC: plain Type 4 particles) run: one line says no Type 4 particle is a single
   star, and the Type 4 particles get init.cc's draw as without the flag;
 - initial conditions that lack a needed dataset of a single star, or carry an invalid star (event bits 4, a formation time after
@@ -56,6 +57,7 @@ import make_stella_ic_star_read_ics as mk  # noqa: E402
 from stella_table_bands import Tables  # noqa: E402
 
 RANKS = 2
+PLAIN = ("SingleStarDrawnMass", "SingleStarBirthMetallicity", "SingleStarEventBits", "SingleStarBirthMass", "SingleStarLastWindLogAge")
 RUN_TIMEOUT = 600  # s
 MAX_STEP = 1.0e-6  # MaxSizeTimestep
 T_SN = 1.78125e-6  # first star step after the death at 1.5e-6 (largest step TimeMax / 4 = 5.9375e-7), as the Sedov SN test
@@ -172,8 +174,7 @@ def base(tables):
     r["r0"] = run(b, "flag0", tables, lambda p: mk.make_ics(p, full, star_metallicity=zcol))
     r["ic"] = HERE / "run_flag0" / "ics.hdf5"
     dead = dict(st["sn_star"], tform=st["sn_star"]["tform"] - 2.0 * mk.T_DEATH_CODE)
-    plain = ("SingleStarDrawnMass", "SingleStarBirthMetallicity", "SingleStarEventBits", "SingleStarBirthMass", "SingleStarLastWindLogAge")
-    r["fire"] = run(b, "fire_style", tables, lambda p: mk.make_ics(p, [st["sn_star"], st["other"]], drop=plain))
+    r["fire"] = run(b, "fire_style", tables, lambda p: mk.make_ics(p, [st["sn_star"], st["other"]], drop=PLAIN))
     bad = {"no_age": dict(drop=("StellarFormationTime",)),
            "no_birth_z": dict(drop=("SingleStarBirthMetallicity",)),
            "negative_age": dict(alter={"StellarFormationTime": [1e-6, -1e-4, st["wd"]["tform"]]}),
@@ -194,12 +195,19 @@ def winds(tables):
     b = build("winds_ia", WIND_IA_FLAGS)
     st = mk.stars(tables)
     ws = st["wind_star"]
+    away = (0.25 * mk.BOX + 0.37 * mk.DX,) * 3
     t_pms, _, _, _ = mk.table_star(tables, 40.0)
     la0 = np.log10(max(-ws["tform"] * UNIT_TIME_IN_GYR * 1e9 - t_pms, 100.0))
     mb = 40.0 + Tables(tables).wind_cumulative(40.0, mk.Z0, la0) + 0.5  # 0.5 Msun more than mass + the wind returned
     return {"stars": st, "wind": run(b, "wind", tables, lambda p: mk.make_ics(p, [ws], star_metallicity=[0.02])),
-            "wind_mb": run(b, "wind_mb", tables, lambda p: mk.make_ics(p, [ws], alter={"SingleStarBirthMass": [mb], "SingleStarLastWindLogAge": [la0]})),
-            "wind_zero": run(b, "wind_zero", tables, lambda p: mk.make_ics(p, [ws], alter={"SingleStarBirthMass": [0.0], "SingleStarLastWindLogAge": [0.0]})),
+            # + a second wind star whose read birth mass is consistent (no warning for it)
+            "wind_mb": run(b, "wind_mb", tables, lambda p: mk.make_ics(p, [ws, dict(ws, x=away)], alter={"SingleStarBirthMass": [mb, mb - 0.5],
+                                                                                                         "SingleStarLastWindLogAge": [la0, la0]})),
+            # + a newborn wind star (age 0) with 0 in both: on its track already, left as it is
+            "wind_zero": run(b, "wind_zero", tables, lambda p: mk.make_ics(p, [ws, dict(ws, x=away, tform=0.0)],
+                                                                          alter={"SingleStarBirthMass": [0.0, 0.0], "SingleStarLastWindLogAge": [0.0, 0.0]})),
+            # two IC files: the wind star without its wind state in file 0, a plain Type 4 particle (no SingleStar* datasets) in file 1
+            "two_files": run(b, "two_files", tables, lambda p: mk.make_two_file_ics(p, [ws], [dict(st["other"], x=away)], drop1=PLAIN)),
             "ia": run(b, "ia", tables, lambda p: mk.make_ics(p, [st["wd"]])),
             "ia_done": run(b, "ia_done", tables, lambda p: mk.make_ics(p, [dict(st["wd"], bits=3)]))}
 
@@ -284,9 +292,10 @@ def test_invalid_ics_stop(base, case, message):
     assert rc != 0 and message in log and "Reading done" not in log, f"{case}: rc {rc}\n{log[-2000:]}"
 
 
-@pytest.mark.parametrize("case", ["wind", "wind_zero"])
+@pytest.mark.parametrize("case", ["wind", "wind_zero", "two_files"])
 def test_aged_wind_star_owes_no_past_wind(winds, tables, case):
-    """wind: ICs without the wind-state datasets; wind_zero: ICs with 0 in both (put back on the track, with one line)"""
+    """wind: ICs without the wind-state datasets; wind_zero: ICs with 0 in both (put back on the track, with one line; a newborn
+    star with 0 is left as it is); two_files: the star's file without the wind state, the other file without any SingleStar*"""
     rc, out, log, ids = winds[case]
     put_back = "INPUT_READ_STELLA_STARS: 1 living stars with an age had a SingleStarBirthMass or SingleStarLastWindLogAge of 0 or below"
     assert (put_back in log) == (case == "wind_zero")
@@ -316,6 +325,17 @@ def test_aged_wind_star_owes_no_past_wind(winds, tables, case):
     assert event_rows(out, wid) == []
     last = sorted(out.glob("snapshot_*.hdf5"))[-1]
     assert by_id(last)["SingleStarEventBits"][wid] == 0
+    if case == "wind_zero":  # the newborn star keeps its 0s
+        nb = ids[1]
+        print(f"newborn star: last wind log age {snap['SingleStarLastWindLogAge'][nb]!r}, birth mass {snap['SingleStarBirthMass'][nb]!r}")
+        assert snap["SingleStarLastWindLogAge"][nb] == 0 and snap["SingleStarBirthMass"][nb] == 0
+    if case == "two_files":  # the plain Type 4 particle of file 1: not a single star, init.cc's draw
+        pid = ids[1]
+        assert "INPUT_READ_STELLA_STARS: the ICs have no SingleStarDrawnMass: no Type 4 particle is treated as a single star (1 Type 4" in log
+        assert "INPUT_READ_STELLA_STARS: 1 single stars in the initial conditions keep their formation time and record" in log
+        got, expect = snap["StellarFormationTime"][pid], stochastic_age(pid, (0.25 * mk.BOX + 0.37 * mk.DX,) * 3)
+        print(f"plain Type 4 of file 1: formation time {got!r}, draw {expect!r}")
+        assert got == expect and snap.get("SingleStarDrawnMass", {}).get(pid, 0) == 0
 
 
 def test_birth_z_wins_with_ic_elements(winds):
