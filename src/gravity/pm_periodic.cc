@@ -1,4 +1,5 @@
 #include <mpi.h>
+#include <cstdint>
 #include <vector>
 #include <stdio.h>
 #include <stdlib.h>
@@ -235,6 +236,17 @@ static void pm_periodic_scatter_into_slab(d_fftw_real *grid, const d_fftw_real *
 #pragma omp parallel for schedule(static) if(threaded)
 #endif
   for(int k = 0; k < n; k++) {grid[globalindex[k] - base] += data[k];}
+}
+
+/*! Gather field values from the local slab into a peer's reply buffer. */
+static void pm_periodic_gather_from_slab(fftw_real *out, const fftw_real *grid, const large_array_offset *globalindex, int n)
+{
+  const large_array_offset base = first_slab_of_task[ThisTask] * PMGRID * ((large_array_offset) PMGRID2);
+  const int threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(threaded)
+#endif
+  for(int k = 0; k < n; k++) {out[k] = grid[globalindex[k] - base];}
 }
 
 /*! CIC interpolation of a mesh field (assembled per cell-list entry in `field`) back to particle i, whose eight cells are
@@ -492,6 +504,12 @@ void pm_init_periodic_free(void)
  */
 void pmforce_periodic(int mode, int *typelist)
 {
+  pmforce_periodic_with_tidal(mode, typelist, 0);
+}
+
+void pmforce_periodic_with_tidal(int mode, int *typelist, int with_tidal)
+{
+  (void) with_tidal;
   double k2, kx, ky, kz, smth;
   double dx, dy, dz;
   double fx, fy, fz, ff;
@@ -744,6 +762,23 @@ void pmforce_periodic(int mode, int *typelist)
       report_memory_usage(&HighMark_pmperiodic, "PM_PERIODIC");
       fftw_execute(fft_forward_plan);
 
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+      /* Preserve k-space density rho(k) in tidal_workspace (already allocated) so all 6
+       * Fourier tidal components reuse this forward FFT, cell list, sort, CIC, and MPI. */
+      if(mode == 0 && with_tidal
+#ifdef DM_SCALARFIELD_SCREENING
+         && phase == 0
+#endif
+        )
+        {
+          const int cp_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) fftsize);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(cp_thr)
+#endif
+          for(ptrdiff_t k = 0; k < fftsize; k++) {tidal_workspace[k] = rhogrid[k];}
+        }
+#endif
+
       if(mode != 0)
 	{
 	  powerspec(1, typelist);
@@ -856,13 +891,7 @@ void pmforce_periodic(int mode, int *typelist)
 		      import_globalindex = localfield_globalindex + localfield_offset[ThisTask];
 		    }
 
-		  for(i = 0; i < localfield_recv[recvTask]; i++)
-		    {
-		      offset =
-			import_globalindex[i] -
-			first_slab_of_task[ThisTask] * PMGRID * ((large_array_offset) PMGRID2);
-		      import_data[i] = rhogrid[offset];
-		    }
+		  pm_periodic_gather_from_slab(import_data, rhogrid, import_globalindex, localfield_recv[recvTask]);
 
 		  if(level > 0)
 		    {
@@ -881,6 +910,17 @@ void pmforce_periodic(int mode, int *typelist)
 
 	  /* read out the potential values, which all have been assembled in localfield_data */
 
+#ifndef DM_SCALARFIELD_SCREENING
+	  if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart))
+	    {
+	      const double pot_fac = fac * (2 * All.BoxSize / PMGRID);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+	      for(int ip_p = 0; ip_p < NumPart; ip_p++) {P[ip_p].PM_Potential += pm_periodic_cic_readout(ip_p, localfield_data) * pot_fac;}
+	    } else
+#endif
+	  {
 	  double pot;
 
 	  for(i = 0, j = 0; i < NumPart; i++)
@@ -915,6 +955,7 @@ void pmforce_periodic(int mode, int *typelist)
 	      P[i].PM_Potential += pot * fac * (2 * All.BoxSize / PMGRID);
 	      /* compensate the finite differencing factor */ ;
 	    }
+	  }
 
 #endif
 
@@ -1031,14 +1072,7 @@ void pmforce_periodic(int mode, int *typelist)
 			  import_globalindex = localfield_globalindex + localfield_offset[ThisTask];
 			}
 
-		      for(i = 0; i < localfield_recv[recvTask]; i++)
-			{
-			  /* determine offset in local FFT slab */
-			  offset =
-			    import_globalindex[i] -
-			    first_slab_of_task[ThisTask] * PMGRID * ((large_array_offset) PMGRID2);
-			  import_data[i] = forcegrid[offset];
-			}
+		      pm_periodic_gather_from_slab(import_data, forcegrid, import_globalindex, localfield_recv[recvTask]);
 
 		      if(level > 0)
 			{
@@ -1106,9 +1140,127 @@ void pmforce_periodic(int mode, int *typelist)
 		}
 	      } /* serial force readout */
 
-	    }			/* end of if(mode==0) block */
+	    }			/* end of dim loop */
 
-	}
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+	  if(with_tidal
+#ifdef DM_SCALARFIELD_SCREENING
+	     && phase == 0
+#endif
+	    )
+	    {
+	      /* Fused 6-component periodic Fourier tidal tensor: reuses rho(k) saved in
+	       * tidal_workspace, part[], and localfield_* from the force pass above. */
+	      const fftw_complex *src_rho = (const fftw_complex *) tidal_workspace;
+	      const double fac_tidal = All.G / (M_PI * All.BoxSize);
+	      const double k2_prefac = (2 * M_PI) * (2 * M_PI) / (All.BoxSize * All.BoxSize);
+	      const int tidal_threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) NumPart);
+	      for(int component = 0; component < 6; component++)
+		{
+		  PRINT_STATUS("Starting periodic PM-Tidaltensor (component=%d) calculation.  (presently allocated=%g MB)", component, AllocatedBytes / (1024.0 * 1024.0));
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static)
+#endif
+		  for(int ty = (int) slabstart_y; ty < (int) (slabstart_y + nslab_y); ty++)
+		    for(int tx = 0; tx < PMGRID; tx++)
+		      for(int tz = 0; tz < PMGRID / 2 + 1; tz++)
+			{
+			  const double tkx = (tx > PMGRID / 2) ? (double) (tx - PMGRID) : (double) tx;
+			  const double tky = (ty > PMGRID / 2) ? (double) (ty - PMGRID) : (double) ty;
+			  const double tkz = (tz > PMGRID / 2) ? (double) (tz - PMGRID) : (double) tz;
+			  const double tk2 = tkx * tkx + tky * tky + tkz * tkz;
+			  const int tip = PMGRID * (PMGRID / 2 + 1) * (ty - (int) slabstart_y) + (PMGRID / 2 + 1) * tx + tz;
+			  if(tk2 > 0)
+			    {
+			      double tsmth = -exp(-tk2 * asmth2) / tk2;
+			      double tfx = 1, tfy = 1, tfz = 1;
+			      if(tkx != 0) {tfx = (M_PI * tkx) / PMGRID; tfx = sin(tfx) / tfx;}
+			      if(tky != 0) {tfy = (M_PI * tky) / PMGRID; tfy = sin(tfy) / tfy;}
+			      if(tkz != 0) {tfz = (M_PI * tkz) / PMGRID; tfz = sin(tfz) / tfz;}
+			      const double tff = 1.0 / (tfx * tfy * tfz);
+			      tsmth *= tff * tff * tff * tff;
+			      double kmul = 0.0;
+			      if(component == 0)      {kmul = tkx * tkx;}
+			      else if(component == 1) {kmul = tkx * tky;}
+			      else if(component == 2) {kmul = tkx * tkz;}
+			      else if(component == 3) {kmul = tky * tky;}
+			      else if(component == 4) {kmul = tky * tkz;}
+			      else                    {kmul = tkz * tkz;}
+			      const double scale = tsmth * kmul * k2_prefac;
+			      cmplx_re(fft_of_rhogrid[tip]) = cmplx_re(src_rho[tip]) * scale;
+			      cmplx_im(fft_of_rhogrid[tip]) = cmplx_im(src_rho[tip]) * scale;
+			    }
+			  else
+			    {
+			      cmplx_re(fft_of_rhogrid[tip]) = cmplx_re(src_rho[tip]);
+			      cmplx_im(fft_of_rhogrid[tip]) = cmplx_im(src_rho[tip]);
+			    }
+			}
+		  if(slabstart_y == 0)
+		    cmplx_re(fft_of_rhogrid[0]) = cmplx_im(fft_of_rhogrid[0]) = 0.0;
+
+		  fftw_execute(fft_inverse_plan);
+
+		  for(level = 0; level < (1 << PTask); level++)
+		    {
+		      sendTask = ThisTask;
+		      recvTask = ThisTask ^ level;
+		      if(recvTask < NTask)
+			{
+			  if(level > 0)
+			    {
+			      import_data = (fftw_real *) mymalloc("import_data", localfield_recv[recvTask] * sizeof(fftw_real));
+			      import_globalindex = (large_array_offset *) mymalloc("import_globalindex", localfield_recv[recvTask] * sizeof(large_array_offset));
+			      if(localfield_count[recvTask] > 0 || localfield_recv[recvTask] > 0)
+				{
+				  MPI_Sendrecv(localfield_globalindex + localfield_offset[recvTask],
+					       localfield_count[recvTask] * sizeof(large_array_offset),
+					       MPI_BYTE, recvTask, TAG_PERIODIC_C, import_globalindex,
+					       localfield_recv[recvTask] * sizeof(large_array_offset),
+					       MPI_BYTE, recvTask, TAG_PERIODIC_C, MPI_COMM_WORLD, &status);
+				}
+			    }
+			  else
+			    {
+			      import_data = localfield_data + localfield_offset[ThisTask];
+			      import_globalindex = localfield_globalindex + localfield_offset[ThisTask];
+			    }
+
+			  pm_periodic_gather_from_slab(import_data, rhogrid, import_globalindex, localfield_recv[recvTask]);
+
+			  if(level > 0)
+			    {
+			      MPI_Sendrecv(import_data,
+					   localfield_recv[recvTask] * sizeof(fftw_real), MPI_BYTE,
+					   recvTask, TAG_PERIODIC_A,
+					   localfield_data + localfield_offset[recvTask],
+					   localfield_count[recvTask] * sizeof(fftw_real), MPI_BYTE,
+					   recvTask, TAG_PERIODIC_A, MPI_COMM_WORLD, &status);
+			      myfree(import_globalindex);
+			      myfree(import_data);
+			    }
+			}
+		    }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(tidal_threaded)
+#endif
+		  for(int ti = 0; ti < NumPart; ti++)
+		    {
+		      const double tidal = fac_tidal * pm_periodic_cic_readout(ti, localfield_data);
+		      if(component == 0)      {P[ti].tidal_tensorpsPM[0][0] += tidal;}
+		      else if(component == 1) {P[ti].tidal_tensorpsPM[0][1] += tidal;}
+		      else if(component == 2) {P[ti].tidal_tensorpsPM[0][2] += tidal;}
+		      else if(component == 3) {P[ti].tidal_tensorpsPM[1][1] += tidal;}
+		      else if(component == 4) {P[ti].tidal_tensorpsPM[1][2] += tidal;}
+		      else                    {P[ti].tidal_tensorpsPM[2][2] += tidal;}
+		    }
+		  PRINT_STATUS(" ..done PM-Tidaltensor (component=%d).", component);
+		}
+	    }
+#endif
+
+	}			/* end of if(mode==0) block */
 
       /* free locallist */
       myfree(localfield_recv);
@@ -1564,9 +1716,86 @@ static void msort_pmperiodic_with_tmp(int *b, size_t n, int *t, int depth)
 
 void mysort_pmperiodic(void *b, size_t n, size_t s, int (*cmp) (const void *, const void *))
 {
+  if(n <= 1) {return;}
   const size_t size = n * s;
 
   int *tmp = (int *) mymalloc("int *tmp", size);
+
+  /* Parallel 11-bit LSD radix sort directly on part[idx].globalindex for large arrays:
+   * avoids random indirect mergesort cache misses and eliminates single-threaded top merges. */
+  if(n >= 4096 && s == sizeof(int))
+    {
+      constexpr int RADIX_BITS = 11;
+      constexpr int RADIX = 1 << RADIX_BITS;
+      constexpr uint64_t MASK = (uint64_t) (RADIX - 1);
+      const uint64_t max_key = (uint64_t) PMGRID * (uint64_t) PMGRID * (uint64_t) PMGRID2;
+      int passes = 1;
+      while((passes * RADIX_BITS < 64) && ((max_key >> (passes * RADIX_BITS)) != 0)) {passes++;}
+
+      int nthreads = 1;
+#ifdef _OPENMP
+      if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n)) {nthreads = omp_get_max_threads();}
+#endif
+      std::vector<size_t> hist((size_t) nthreads * RADIX, 0);
+      int *src = (int *) b;
+      int *dst = tmp;
+
+      for(int pass = 0; pass < passes; pass++)
+        {
+          const int shift = pass * RADIX_BITS;
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nthreads) if(nthreads > 1)
+#endif
+          {
+            int tid = 0, nt = 1;
+#ifdef _OPENMP
+            tid = omp_get_thread_num(); nt = omp_get_num_threads();
+#endif
+            const size_t lo = (n * (size_t) tid) / (size_t) nt;
+            const size_t hi = (n * (size_t) (tid + 1)) / (size_t) nt;
+            size_t *my_h = &hist[(size_t) tid * RADIX];
+            memset(my_h, 0, RADIX * sizeof(size_t));
+            for(size_t i = lo; i < hi; i++)
+              {
+                const uint64_t k = ((uint64_t) part[src[i]].globalindex >> shift) & MASK;
+                my_h[k]++;
+              }
+#ifdef _OPENMP
+#pragma omp barrier
+#pragma omp single
+#endif
+            {
+              size_t sum = 0;
+              for(int bin = 0; bin < RADIX; bin++)
+                {
+                  for(int t = 0; t < nt; t++)
+                    {
+                      size_t c = hist[(size_t) t * RADIX + bin];
+                      hist[(size_t) t * RADIX + bin] = sum;
+                      sum += c;
+                    }
+                }
+            }
+            for(size_t i = lo; i < hi; i++)
+              {
+                const int idx = src[i];
+                const uint64_t k = ((uint64_t) part[idx].globalindex >> shift) & MASK;
+                dst[my_h[k]++] = idx;
+              }
+          }
+          int *sw = src; src = dst; dst = sw;
+        }
+      if(src != (int *) b)
+        {
+          int *out = (int *) b;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nthreads > 1)
+#endif
+          for(size_t i = 0; i < n; i++) {out[i] = src[i];}
+        }
+      myfree(tmp);
+      return;
+    }
 
   int depth = 0;
 #ifdef _OPENMP
@@ -1588,15 +1817,17 @@ void mysort_pmperiodic(void *b, size_t n, size_t s, int (*cmp) (const void *, co
 
 void pm_periodic_transposeA(fftw_real * field, fftw_real * scratch)
 {
-  int x, y, z, task;
-
-  for(task = 0; task < NTask; task++)
-    for(x = 0; x < nslab_x; x++)
-      for(y = first_slab_of_task[task]; y < first_slab_of_task[task] + slabs_per_task[task]; y++)
-	for(z = 0; z < PMGRID; z++)
+  int task;
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static)
+#endif
+  for(int t = 0; t < NTask; t++)
+    for(int x = 0; x < (int) nslab_x; x++)
+      for(int y = (int) first_slab_of_task[t]; y < (int) (first_slab_of_task[t] + slabs_per_task[t]); y++)
+	for(int z = 0; z < PMGRID; z++)
 	  {
-	    scratch[PMGRID * (first_slab_of_task[task] * nslab_x +
-			      x * slabs_per_task[task] + (y - first_slab_of_task[task])) + z] =
+	    scratch[PMGRID * (first_slab_of_task[t] * nslab_x +
+			      x * slabs_per_task[t] + (y - first_slab_of_task[t])) + z] =
 	      field[PMGRID2 * (PMGRID * x + y) + z];
 	  }
 
@@ -1628,7 +1859,7 @@ void pm_periodic_transposeA(fftw_real * field, fftw_real * scratch)
 
 void pm_periodic_transposeB(fftw_real * field, fftw_real * scratch)
 {
-  int x, y, z, task;
+  int task;
   int ngrp;
   for(ngrp = 0; ngrp < (1 << PTask); ngrp++)
     {
@@ -1652,14 +1883,17 @@ void pm_periodic_transposeB(fftw_real * field, fftw_real * scratch)
 	}
     }
 
-  for(task = 0; task < NTask; task++)
-    for(x = 0; x < nslab_x; x++)
-      for(y = first_slab_of_task[task]; y < first_slab_of_task[task] + slabs_per_task[task]; y++)
-	for(z = 0; z < PMGRID; z++)
+#ifdef _OPENMP
+#pragma omp parallel for collapse(2) schedule(static)
+#endif
+  for(int t = 0; t < NTask; t++)
+    for(int x = 0; x < (int) nslab_x; x++)
+      for(int y = (int) first_slab_of_task[t]; y < (int) (first_slab_of_task[t] + slabs_per_task[t]); y++)
+	for(int z = 0; z < PMGRID; z++)
 	  {
 	    field[PMGRID2 * (PMGRID * x + y) + z] =
-	      scratch[PMGRID * (first_slab_of_task[task] * nslab_x +
-				x * slabs_per_task[task] + (y - first_slab_of_task[task])) + z];
+	      scratch[PMGRID * (first_slab_of_task[t] * nslab_x +
+				x * slabs_per_task[t] + (y - first_slab_of_task[t])) + z];
 	  }
 
 }
