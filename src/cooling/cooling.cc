@@ -2994,6 +2994,7 @@ void gizmo_kokkos_finalize(void)
     gpu_topology_build_release();
     gizmo_gpu_copy_staging_release();
     gizmo_gpu_device_cache_release();
+    gizmo_gpu_shared_cache_release();
 #ifdef GALSF_FB_MECHANICAL
     mechfb_persistent_buffers_release();
 #endif
