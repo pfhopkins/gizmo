@@ -366,6 +366,19 @@ static inline void finish_cooling_host_deferred_dust_updates(int i, double dtime
    place, the kernels work on P and CellP directly through a list of the active cells (kernel slot -> cell; the per-slot timestep
    array is indexed by slot); otherwise each batch is gathered into compact copies indexed 0..batch-1 and scattered back. Below that
    count the host cools the cells in place. */
+#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+static double *g_cool_dtime_buf = NULL;
+static int     g_cool_dtime_cap = 0;
+static int    *g_cool_map_buf   = NULL;
+static int     g_cool_map_cap   = 0;
+
+static void cooling_gpu_buffers_release(void)
+{
+    if(g_cool_map_buf)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);   g_cool_map_buf   = NULL; g_cool_map_cap   = 0;}
+    if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf); g_cool_dtime_buf = NULL; g_cool_dtime_cap = 0;}
+}
+#endif
+
 void cooling_parent_routine(void)
 {
     PRINT_STATUS("Cooling and Chemistry update");
@@ -406,28 +419,49 @@ void cooling_parent_routine(void)
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
   if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
     GIZMO_GPU_ENSURE_ALL_FRESH(); /* device cooling reads All mirrors; tiny-N CPU path reads host All directly */
-    static const int GPU_COOL_BATCH_SIZE = 32768;
+    static const int GPU_COOL_BATCH_SIZE_PREFERRED = 131072;
+    static const int GPU_COOL_BATCH_SIZE_FALLBACK  = 32768;
     const int in_place = gizmo_particle_storage_device_reads_in_place();
-    const int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_BATCH_SIZE;
+    int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_BATCH_SIZE_PREFERRED;
     int batch_cap = (N_active < cool_batch) ? N_active : cool_batch;
     /* Where the device reads the particle storage in place (coherent host-device memory, or storage placed on the device),
        the kernels work on P and CellP directly through the list of active cells: no gather, no copies, no scatter -- the
        whole structs (3080 bytes a cell) never move, only what the cooling solve touches is read. Otherwise whole-struct
-       staging, shared with the other batched device loops: plain host buffers filled in parallel, one explicit copy each
+       staging, shared with the other batched device loops: pooled pinned host buffers filled in parallel, direct DMA each
        way, and device memory the kernel actually reads. */
     struct ParticleStagingBatch batch = {};
-    int buffers_ready = in_place ? 1 : particle_staging_acquire(&batch, batch_cap);
+    int buffers_ready = 1;
+    if(!in_place) {
+        buffers_ready = particle_staging_acquire(&batch, batch_cap);
+        if(!buffers_ready && batch_cap > GPU_COOL_BATCH_SIZE_FALLBACK) {
+            cool_batch = GPU_COOL_BATCH_SIZE_FALLBACK;
+            batch_cap  = (N_active < cool_batch) ? N_active : cool_batch;
+            buffers_ready = particle_staging_acquire(&batch, batch_cap);
+        }
+    }
     int *cool_map = NULL;   /* in place: the active cells, readable by the device */
     if(in_place) {
-        cool_map = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
+        if(N_active > g_cool_map_cap) {
+            int *nb = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
+            if(nb) {
+                if(g_cool_map_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);}
+                g_cool_map_buf = nb; g_cool_map_cap = N_active;
+            }
+        }
+        cool_map = (g_cool_map_cap >= N_active) ? g_cool_map_buf : NULL;
         if(cool_map) {memcpy(cool_map, cool_indices.data(), (size_t) N_active * sizeof(int));} else {buffers_ready = 0;}
     }
     /* dtime is captured on the host at gather time because
-       get_particle_timestep_in_physical is host-only. It is the one deliberate
-       exception to staging through host-then-device memory: at 8 bytes an element
-       against 3080 for the structs, a third buffer plus a third copy would cost more
-       than the shared-memory read it saves. */
-    double *compact_dtime = (double *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(double), NULL);
+       get_particle_timestep_in_physical is host-only. Reused across cooling calls
+       to avoid per-call managed-memory allocation and free synchronization. */
+    if(batch_cap > g_cool_dtime_cap) {
+        double *nb = (double *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(double), NULL);
+        if(nb) {
+            if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
+            g_cool_dtime_buf = nb; g_cool_dtime_cap = batch_cap;
+        }
+    }
+    double *compact_dtime = (g_cool_dtime_cap >= batch_cap) ? g_cool_dtime_buf : NULL;
     if(!buffers_ready || !compact_dtime) {
         /* No batch buffers means this rank cools nothing this step. The count is
          * zeroed rather than returning, so the loop below runs zero batches and
@@ -545,8 +579,6 @@ void cooling_parent_routine(void)
     gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 
     if(!in_place) {particle_staging_release(&batch);}
-    if(cool_map) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(cool_map);}
-    if(compact_dtime) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_dtime);}
 
   } else
 #endif
@@ -2985,6 +3017,10 @@ void gizmo_kokkos_finalize(void)
     gx_motion_target_release();
     gpu_node_dirty_release();
     force_tree_release_retained();
+    particle_staging_pool_release();
+#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+    cooling_gpu_buffers_release();
+#endif
     gpu_topology_build_release();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     hermite_ghost_table_release();

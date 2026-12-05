@@ -149,6 +149,9 @@ int particle_staging_acquire(struct ParticleStagingBatch *batch, int capacity);
 /* Release them. A zero-initialised or already-released batch is left alone. */
 void particle_staging_release(struct ParticleStagingBatch *batch);
 
+/* Release the persistent pinned particle-staging pool before Kokkos::finalize(). */
+void particle_staging_pool_release(void);
+
 /* Gather pp[idx[0..n)] (and the cells of the gas among them) into the compact buffers
  * and copy them to the device. The particle arrays are passed in rather than taken
  * from the globals: this helper exists to move work into a different index space, and
