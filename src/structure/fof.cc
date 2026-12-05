@@ -252,7 +252,6 @@ static void fof_find_groups_modern(void)
   gpu_spatial_index_t pool_idx = {};   /* one spatial index of the import pool for all batches */
   fof_neighbor_batches(import_pool.particles, &pool_idx, primary_indices.data(), radii.data(), primary_indices.size(), MyFOF_PRIMARY_LINK_TYPES,
     [&](size_t first, size_t count, const neighbor_list_t &nl) {
-      const size_t e0 = ghost_comp.size();
       for(size_t r = 0; r < count; r++)
         {
           const size_t a = first + r;
@@ -273,7 +272,7 @@ static void fof_find_groups_modern(void)
                 }
             }
         }
-      dedupe_edges(e0);
+      dedupe_edges(0);
     }, &nbatch, &maxpairs);
   gpu_spatial_index_free(&pool_idx);
   gizmo_exit_bad_stop_if_requested("fof:primary_neighbour_search");

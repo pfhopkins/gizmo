@@ -2721,6 +2721,7 @@ int pmtidaltensor_nonperiodic_fourier(int grnr, int component)
       return 1;			/* error - need to return because particles were outside allowed range */
     }
 
+  if(component < -1 || component > 5) { endrun(68689); return 0; }
   int comp_begin = component, comp_end = component;
   if(component < 0)
     {

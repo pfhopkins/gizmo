@@ -2359,9 +2359,9 @@ void pmtidaltensor_periodic_diff(void)
  */
 void pmtidaltensor_periodic_fourier(int component)
 {
+  if(component < -1 || component > 5) { endrun(68689); return; }
   const int comp_begin = (component < 0) ? 0 : component;
   const int comp_end   = (component < 0) ? 5 : component;
-  if(comp_begin < 0 || comp_end > 5) { endrun(68689); return; }
   double k2, kx, ky, kz, smth;
   double fx, fy, fz, ff;
   double asmth2, fac;
