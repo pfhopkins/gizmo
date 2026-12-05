@@ -1307,21 +1307,13 @@ static void force_exchange_pseudodata_post(int blocking)
                                   All.DomainSegmentsPerRank * NTask * sizeof(int));
     if(!blocking)
     {
-        int type_fail = 0, type_fail_any = 0;
-        if(sizeof(struct DomainNODE) > (size_t) INT_MAX ||
-           MPI_Type_contiguous((int) sizeof(struct DomainNODE), MPI_BYTE, &pseudo_elem_type_pending) != MPI_SUCCESS)
-            {pseudo_elem_type_pending = MPI_DATATYPE_NULL; type_fail = 1;}
-        else if(MPI_Type_commit(&pseudo_elem_type_pending) != MPI_SUCCESS)
-            {MPI_Type_free(&pseudo_elem_type_pending); pseudo_elem_type_pending = MPI_DATATYPE_NULL; type_fail = 1;}
-        MPI_Allreduce(&type_fail, &type_fail_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-        if(type_fail_any)
-        {
-            if(pseudo_elem_type_pending != MPI_DATATYPE_NULL)
-                {MPI_Type_free(&pseudo_elem_type_pending); pseudo_elem_type_pending = MPI_DATATYPE_NULL;}
-            pseudo_post_failed = 1;
-            endrun(90000025);
-            return;
-        }
+        int rc_t = MPI_SUCCESS;
+        if(sizeof(struct DomainNODE) > (size_t) INT_MAX)
+            gizmo_fatal_fast_exit(90009105, "force_exchange_pseudodata_post: DomainNODE exceeds INT_MAX");
+        if((rc_t = MPI_Type_contiguous((int) sizeof(struct DomainNODE), MPI_BYTE, &pseudo_elem_type_pending)) != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc_t, "force_exchange_pseudodata_post: MPI_Type_contiguous failed");
+        if((rc_t = MPI_Type_commit(&pseudo_elem_type_pending)) != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc_t, "force_exchange_pseudodata_post: MPI_Type_commit failed");
     }
     for(m = 0; m < All.DomainSegmentsPerRank; m++)
     {
@@ -1335,12 +1327,8 @@ static void force_exchange_pseudodata_post(int blocking)
         }
         if(blocking)
         {
-            if(gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0], rc, ro,
-                                          sizeof(struct DomainNODE), MPI_COMM_WORLD) != 0)
-            {
-                pseudo_post_failed = 1;
-                return;
-            }
+            gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0], rc, ro,
+                                       sizeof(struct DomainNODE), MPI_COMM_WORLD);
         }
         else
         {

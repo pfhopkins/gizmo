@@ -3717,11 +3717,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             if(g_my_clusters_n > 0)
                 memcpy(g_cluster_all + g_cluster_off[ThisTask], g_my_clusters,
                        (size_t) g_my_clusters_n * sizeof(struct LETCoverLeaf));
-            const int clus_rc = gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
-                                                           g_cluster_all, rc, g_cluster_off,
-                                                           sizeof(struct LETCoverLeaf), MPI_COMM_WORLD);
+            gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
+                                       g_cluster_all, rc, g_cluster_off,
+                                       sizeof(struct LETCoverLeaf), MPI_COMM_WORLD);
             myfree(rc);
-            if(clus_rc != 0) { myfree(all_payloads); return LET_PACK_OOM; }
         }
     }
 
@@ -3764,11 +3763,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             if(g_my_orphans_n > 0)
                 memcpy(g_orphan_all + g_orphan_off[ThisTask], g_my_orphans,
                        (size_t) g_my_orphans_n * sizeof(struct LETOrphanRecord));
-            const int orph_rc = gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
-                                                           g_orphan_all, rc, g_orphan_off,
-                                                           sizeof(struct LETOrphanRecord), MPI_COMM_WORLD);
+            gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
+                                       g_orphan_all, rc, g_orphan_off,
+                                       sizeof(struct LETOrphanRecord), MPI_COMM_WORLD);
             myfree(rc);
-            if(orph_rc != 0) { myfree(all_payloads); return LET_PACK_OOM; }
         }
     }
 
