@@ -37,6 +37,19 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#ifndef SGCHEM_NO_MPI
+#if defined(__has_include)
+#if !__has_include(<mpi.h>)
+#define SGCHEM_NO_MPI 1
+#endif
+#endif
+#endif
+#ifndef SGCHEM_NO_MPI
+#include <mpi.h>
+extern MPI_Comm GizmoNodeComm;
+extern int GizmoNodeRankOfTask;
+void gizmo_node_comm_init(void);
+#endif
 
 // from chem_spline.cc (spline.F port)
 void chem_spline_eval(int nval, const double* positions, const double* values,
@@ -66,30 +79,164 @@ static const int chem_rate_registry16_n =
 // owned storage
 // ---------------------------------------------------------------------------
 struct ChemTableStore {
-    std::vector<double> temptab, cltab, dtcltab, chtab, dtchtab;
-    std::vector<double> crtab, crphot, phtab, cst;
-    std::vector<double> co_temptab, co_colntab, co_L0, dTco_L0;
-    std::vector<double> co_lte, co_n05, co_alp, dTco_lte, dTco_n05, dTco_alp;
-    std::vector<double> co_vib_temptab, co_vib_colntab, co_vib_LTE, dTco_vib_LTE;
-    std::vector<double> h2o_temptab, h2o_colntab;
-    std::vector<double> h2o_L0_o, dTh2o_L0_o, h2o_L0_p, dTh2o_L0_p;
-    std::vector<double> h2o_LTE_o, h2o_n05_o, h2o_alp_o;
-    std::vector<double> h2o_LTE_p, h2o_n05_p, h2o_alp_p;
-    std::vector<double> dTh2o_LTE_o, dTh2o_n05_o, dTh2o_alp_o;
-    std::vector<double> dTh2o_LTE_p, dTh2o_n05_p, dTh2o_alp_p;
-    std::vector<double> h2o_vib_temptab, h2o_vib_colntab;
-    std::vector<double> h2o_vib_LTE, dTh2o_vib_LTE;
-    std::vector<double> h2_opac_temp, h2_opac_column, h2_opac;
-    std::vector<double> wss[9];
-    std::vector<double> HeI, HeII;
-    std::vector<double> CO_ss, CO_H2;
-    std::vector<double> chi_mathis, chi_black;
-    std::vector<double> temp_table, gamma_table, eh2_table;
-    std::vector<double> hng;
+    double* temptab = nullptr;
+    double* cltab = nullptr;
+    double* dtcltab = nullptr;
+    double* chtab = nullptr;
+    double* dtchtab = nullptr;
+    double* crtab = nullptr;
+    double* crphot = nullptr;
+    double* phtab = nullptr;
+    double* cst = nullptr;
+    double* co_temptab = nullptr;
+    double* co_colntab = nullptr;
+    double* co_L0 = nullptr;
+    double* dTco_L0 = nullptr;
+    double* co_lte = nullptr;
+    double* co_n05 = nullptr;
+    double* co_alp = nullptr;
+    double* dTco_lte = nullptr;
+    double* dTco_n05 = nullptr;
+    double* dTco_alp = nullptr;
+    double* co_vib_temptab = nullptr;
+    double* co_vib_colntab = nullptr;
+    double* co_vib_LTE = nullptr;
+    double* dTco_vib_LTE = nullptr;
+    double* h2o_temptab = nullptr;
+    double* h2o_colntab = nullptr;
+    double* h2o_L0_o = nullptr;
+    double* dTh2o_L0_o = nullptr;
+    double* h2o_L0_p = nullptr;
+    double* dTh2o_L0_p = nullptr;
+    double* h2o_LTE_o = nullptr;
+    double* h2o_n05_o = nullptr;
+    double* h2o_alp_o = nullptr;
+    double* h2o_LTE_p = nullptr;
+    double* h2o_n05_p = nullptr;
+    double* h2o_alp_p = nullptr;
+    double* dTh2o_LTE_o = nullptr;
+    double* dTh2o_n05_o = nullptr;
+    double* dTh2o_alp_o = nullptr;
+    double* dTh2o_LTE_p = nullptr;
+    double* dTh2o_n05_p = nullptr;
+    double* dTh2o_alp_p = nullptr;
+    double* h2o_vib_temptab = nullptr;
+    double* h2o_vib_colntab = nullptr;
+    double* h2o_vib_LTE = nullptr;
+    double* dTh2o_vib_LTE = nullptr;
+    double* h2_opac_temp = nullptr;
+    double* h2_opac_column = nullptr;
+    double* h2_opac = nullptr;
+    double* wss[9] = {};
+    double* HeI = nullptr;
+    double* HeII = nullptr;
+    double* CO_ss = nullptr;
+    double* CO_H2 = nullptr;
+    double* chi_mathis = nullptr;
+    double* chi_black = nullptr;
+    double* temp_table = nullptr;
+    double* gamma_table = nullptr;
+    double* eh2_table = nullptr;
+    double* hng = nullptr;
+
+    double* slab = nullptr;
+    size_t slab_ndouble = 0;
+    bool use_mpi_win = false;
+#ifndef SGCHEM_NO_MPI
+    MPI_Win win = MPI_WIN_NULL;
+#endif
 };
 
+static size_t chem_table_store_bind(ChemTableStore& S, double* base)
+{
+    size_t off = 0;
+    auto take = [&](double*& ptr, size_t n) {
+        ptr = base ? (base + off) : nullptr;
+        off += n;
+    };
+    const size_t nmd = CHEM_NMD;
+    take(S.temptab, nmd);
+    take(S.cltab, nmd * CHEM_NCLTAB);
+    take(S.dtcltab, nmd * CHEM_NCLTAB);
+    take(S.chtab, nmd * CHEM_NCHTAB);
+    take(S.dtchtab, nmd * CHEM_NCHTAB);
+    take(S.crtab, CHEM_NCRTAB);
+    take(S.crphot, CHEM_NCRPHOT);
+    take(S.phtab, CHEM_NPHTAB);
+    take(S.cst, CHEM_NCONST);
+    take(S.co_temptab, CHEM_NTCO);
+    take(S.co_colntab, CHEM_NCDCO);
+    take(S.co_L0, CHEM_NTCO);
+    take(S.dTco_L0, CHEM_NTCO);
+    take(S.co_lte, (size_t)CHEM_NTCO * CHEM_NCDCO);
+    take(S.co_n05, (size_t)CHEM_NTCO * CHEM_NCDCO);
+    take(S.co_alp, (size_t)CHEM_NTCO * CHEM_NCDCO);
+    take(S.dTco_lte, (size_t)CHEM_NTCO * CHEM_NCDCO);
+    take(S.dTco_n05, (size_t)CHEM_NTCO * CHEM_NCDCO);
+    take(S.dTco_alp, (size_t)CHEM_NTCO * CHEM_NCDCO);
+    take(S.co_vib_temptab, CHEM_NTCO_VIB);
+    take(S.co_vib_colntab, CHEM_NCDCO_VIB);
+    take(S.co_vib_LTE, (size_t)CHEM_NTCO_VIB * CHEM_NCDCO_VIB);
+    take(S.dTco_vib_LTE, (size_t)CHEM_NTCO_VIB * CHEM_NCDCO_VIB);
+    take(S.h2o_temptab, CHEM_NTH2O);
+    take(S.h2o_colntab, CHEM_NCDH2O);
+    take(S.h2o_L0_o, CHEM_NTH2O);
+    take(S.dTh2o_L0_o, CHEM_NTH2O);
+    take(S.h2o_L0_p, CHEM_NTH2O);
+    take(S.dTh2o_L0_p, CHEM_NTH2O);
+    take(S.h2o_LTE_o, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.h2o_n05_o, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.h2o_alp_o, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.h2o_LTE_p, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.h2o_n05_p, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.h2o_alp_p, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.dTh2o_LTE_o, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.dTh2o_n05_o, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.dTh2o_alp_o, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.dTh2o_LTE_p, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.dTh2o_n05_p, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.dTh2o_alp_p, (size_t)CHEM_NTH2O * CHEM_NCDH2O);
+    take(S.h2o_vib_temptab, CHEM_NTH2O_VIB);
+    take(S.h2o_vib_colntab, CHEM_NCDH2O_VIB);
+    take(S.h2o_vib_LTE, (size_t)CHEM_NTH2O_VIB * CHEM_NCDH2O_VIB);
+    take(S.dTh2o_vib_LTE, (size_t)CHEM_NTH2O_VIB * CHEM_NCDH2O_VIB);
+    take(S.h2_opac_temp, CHEM_NH2OP);
+    take(S.h2_opac_column, CHEM_NH2OP);
+    take(S.h2_opac, (size_t)CHEM_NH2OP * CHEM_NH2OP);
+    for (int k = 0; k < 9; k++) take(S.wss[k], CHEM_NWSS);
+    take(S.HeI, CHEM_NHE_TBL);
+    take(S.HeII, CHEM_NHE_TBL);
+    take(S.CO_ss, CHEM_IMAX_COSS);
+    take(S.CO_H2, CHEM_IMAX_COH2);
+    take(S.chi_mathis, CHEM_NCHI);
+    take(S.chi_black, CHEM_NCHI);
+    take(S.temp_table, CHEM_ISIZE);
+    take(S.gamma_table, CHEM_ISIZE);
+    take(S.eh2_table, CHEM_ISIZE2);
+    take(S.hng, CHEM_NHNG);
+    return off;
+}
+
+static void chem_table_store_free(ChemTableStore* S)
+{
+    if (!S) return;
+    if (S->use_mpi_win) {
+#ifndef SGCHEM_NO_MPI
+        if (S->win != MPI_WIN_NULL) {
+            int mpi_fin = 0;
+            MPI_Finalized(&mpi_fin);
+            if (!mpi_fin) MPI_Win_free(&S->win);
+            S->win = MPI_WIN_NULL;
+        }
+#endif
+    } else {
+        std::free(S->slab);
+    }
+    delete S;
+}
+
 // Fortran a(i,j) with i fast, leading dimension ld -> writable reference
-static inline double& F2(std::vector<double>& v, int ld, int i1, int j1)
+static inline double& F2(double* v, int ld, int i1, int j1)
 { return v[(size_t)(j1 - 1) * ld + (i1 - 1)]; }
 
 // ---------------------------------------------------------------------------
@@ -101,7 +248,7 @@ static void build_2d_table(int nT_raw, const double* T_raw,
                            const double* data_raw,   // [nN_raw*nT_raw], T fast
                            int nT, const double* Ttab,
                            int nN, const double* Ntab,
-                           std::vector<double>& out)   // [nT*nN], N fast
+                           double* out)   // [nT*nN], N fast
 {
     std::vector<double> smalltab((size_t)nN_raw * nT);   // (i_Nraw, j_T)
     std::vector<double> raw(nT_raw), fit(nT);
@@ -110,7 +257,7 @@ static void build_2d_table(int nT_raw, const double* T_raw,
         chem_spline_eval(nT_raw, T_raw, raw.data(), nT, Ttab, fit.data());
         for (int j = 1; j <= nT; j++) smalltab[(size_t)(j-1)*nN_raw + (i-1)] = fit[j-1];
     }
-    out.assign((size_t)nT * nN, 0.0);
+    std::memset(out, 0, (size_t)nT * nN * sizeof(double));
     std::vector<double> fxT(nN_raw), fit2(nN);
     for (int j = 1; j <= nT; j++) {
         for (int i = 1; i <= nN_raw; i++) fxT[i-1] = smalltab[(size_t)(j-1)*nN_raw + (i-1)];
@@ -120,10 +267,9 @@ static void build_2d_table(int nT_raw, const double* T_raw,
 }
 
 // forward difference in T, last row copied (coolinmo.F:1235-1249 pattern)
-static void tderiv_2d(const std::vector<double>& v, int nT, int nN,
-                      std::vector<double>& d)
+static void tderiv_2d(const double* v, int nT, int nN, double* d)
 {
-    d.assign((size_t)nT * nN, 0.0);
+    std::memset(d, 0, (size_t)nT * nN * sizeof(double));
     for (int j = 1; j <= nT - 1; j++)
         for (int i = 1; i <= nN; i++)
             d[(size_t)(j-1)*nN + (i-1)] = v[(size_t)j*nN + (i-1)]
@@ -132,9 +278,9 @@ static void tderiv_2d(const std::vector<double>& v, int nT, int nN,
         d[(size_t)(nT-1)*nN + (i-1)] = d[(size_t)(nT-2)*nN + (i-1)];
 }
 
-static void tderiv_1d(const std::vector<double>& v, int nT, std::vector<double>& d)
+static void tderiv_1d(const double* v, int nT, double* d)
 {
-    d.assign(nT, 0.0);
+    std::memset(d, 0, (size_t)nT * sizeof(double));
     for (int j = 0; j < nT - 1; j++) d[j] = v[j+1] - v[j];
     d[nT-1] = d[nT-2];
 }
@@ -147,7 +293,7 @@ static int read_wss(const std::string& dir, ChemTableStore& S)
     std::string path = dir + "/wss_z_collis.txt";
     FILE* f = std::fopen(path.c_str(), "r");
     if (!f) { std::printf("SGCHEM: cannot open %s\n", path.c_str()); return 1; }
-    for (int k = 0; k < 9; k++) S.wss[k].assign(CHEM_NWSS, 0.0);
+    for (int k = 0; k < 9; k++) std::memset(S.wss[k], 0, CHEM_NWSS * sizeof(double));
     for (int I = 0; I < CHEM_NWSS; I++) {
         double v[25];
         for (int k = 0; k < 25; k++)
@@ -180,9 +326,9 @@ static int read_h2_opac(const std::string& dir, ChemTableStore& S)
     FILE* f = std::fopen(path.c_str(), "r");
     if (!f) { std::printf("SGCHEM: cannot open %s\n", path.c_str()); return 1; }
     const int n = CHEM_NH2OP;
-    S.h2_opac_temp.assign(n, 0.0);
-    S.h2_opac_column.assign(n, 0.0);
-    S.h2_opac.assign((size_t)n * n, 0.0);
+    std::memset(S.h2_opac_temp, 0, n * sizeof(double));
+    std::memset(S.h2_opac_column, 0, n * sizeof(double));
+    std::memset(S.h2_opac, 0, (size_t)n * n * sizeof(double));
     for (int I = 1; I <= n; I++)
         for (int J = 1; J <= n; J++) {
             double a, b, cval;
@@ -200,9 +346,9 @@ static int read_h2_opac(const std::string& dir, ChemTableStore& S)
 
 static int read_temp_gamma(const std::string& dir, ChemTableStore& S)
 {
-    S.temp_table.assign(CHEM_ISIZE, 0.0);
-    S.gamma_table.assign(CHEM_ISIZE, 0.0);
-    S.eh2_table.assign(CHEM_ISIZE2, 0.0);
+    std::memset(S.temp_table, 0, CHEM_ISIZE * sizeof(double));
+    std::memset(S.gamma_table, 0, CHEM_ISIZE * sizeof(double));
+    std::memset(S.eh2_table, 0, CHEM_ISIZE2 * sizeof(double));
 
     std::string p1 = dir + "/energy-table-x.txt";
     FILE* f = std::fopen(p1.c_str(), "r");
@@ -234,9 +380,9 @@ static int read_temp_gamma(const std::string& dir, ChemTableStore& S)
 // ---------------------------------------------------------------------------
 // photoinit_ism.F (phtab, f_rsc)
 // ---------------------------------------------------------------------------
-static void build_phtab(std::vector<double>& p)
+static void build_phtab(double* p)
 {
-    p.assign(CHEM_NPHTAB, 0.0);
+    std::memset(p, 0, CHEM_NPHTAB * sizeof(double));
     p[0]  = 3.3e-11;    // H2 photodissociation (DB96 table 2, 3:1 o:p)
     p[1]  = 1.765e-10;  // CI ionization
     p[2]  = 2.647e-9;   // SiI ionization
@@ -290,8 +436,8 @@ static void build_phtab(std::vector<double>& p)
 static void build_co_shielding(ChemTableStore& S)
 {
     const double NCO_shield_min = 1e12, NH2_shield_min = 1e13;
-    S.CO_ss.assign(CHEM_IMAX_COSS, 0.0);
-    S.CO_H2.assign(CHEM_IMAX_COH2, 0.0);
+    std::memset(S.CO_ss, 0, CHEM_IMAX_COSS * sizeof(double));
+    std::memset(S.CO_H2, 0, CHEM_IMAX_COH2 * sizeof(double));
 
     for (int I = 1; I <= CHEM_IMAX_COSS; I++) {
         double NCO = std::log10(NCO_shield_min) + 0.05 * (I - 1);
@@ -371,12 +517,8 @@ static void store_rate(ChemTableStore& S, const RateEntry& e, const ChemGlobals&
 // ===========================================================================
 // chem_tables_build
 // ===========================================================================
-int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
-                      const char* datadir)
+static int chem_tables_populate_slab(ChemTableStore* S, const ChemBuildConfig& cfg, const std::string& dir)
 {
-    ChemTableStore* S = new ChemTableStore();
-    std::string dir(datadir);
-
     ChemGlobals g;
     g.iflag_mn = cfg.iflag_mn; g.iflag_ad = cfg.iflag_ad;
     g.iflag_atom = cfg.iflag_atom;
@@ -391,15 +533,14 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
     double tmin = 1.0, tmax = 1e8;
     double dtlog = std::log10(tmax) / (nmd - 1);
     g.dtlog = dtlog; g.tmin = tmin; g.tmax = tmax;
-    S->temptab.assign(nmd, 0.0);
     for (int i = 0; i < nmd; i++) S->temptab[i] = std::pow(10.0, i * dtlog);
 
     // ---- cltab / chtab / crtab / crphot / cst from the generated rates ----
-    S->cltab.assign((size_t)nmd * CHEM_NCLTAB, 0.0);
-    S->chtab.assign((size_t)nmd * CHEM_NCHTAB, 0.0);
-    S->crtab.assign(CHEM_NCRTAB, 0.0);
-    S->crphot.assign(CHEM_NCRPHOT, 0.0);
-    S->cst.assign(CHEM_NCONST, 0.0);
+    std::memset(S->cltab, 0, (size_t)nmd * CHEM_NCLTAB * sizeof(double));
+    std::memset(S->chtab, 0, (size_t)nmd * CHEM_NCHTAB * sizeof(double));
+    std::memset(S->crtab, 0, CHEM_NCRTAB * sizeof(double));
+    std::memset(S->crphot, 0, CHEM_NCRPHOT * sizeof(double));
+    std::memset(S->cst, 0, CHEM_NCONST * sizeof(double));
 
     for (int r = 0; r < chem_rate_registry_n; r++)
         store_rate(*S, chem_rate_registry[r], g, nmd);
@@ -422,7 +563,7 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
     // ---- cl1, cl2, cl3, cl6 (spline entries; chem_spline.cc) ----
     {
         std::vector<double> c1(nmd), c2(nmd), c3(nmd), c6(nmd);
-        chem_build_cl_tables(S->temptab.data(), nmd, c1.data(), c2.data(),
+        chem_build_cl_tables(S->temptab, nmd, c1.data(), c2.data(),
                              c3.data(), c6.data(), cfg.iflag_atom);
         for (int i = 0; i < nmd; i++) {
             S->cltab[(size_t)i * CHEM_NCLTAB + 0] = c1[i];
@@ -454,11 +595,11 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
     }
 
     // ---- HeI / HeII ionization-fraction tables (coolinmo.F:1595-1619) ----
-    S->HeI.assign(dat_HeI_tbl, dat_HeI_tbl + CHEM_NHE_TBL);
-    S->HeII.assign(dat_HeII_tbl, dat_HeII_tbl + CHEM_NHE_TBL);
+    std::memcpy(S->HeI, dat_HeI_tbl, CHEM_NHE_TBL * sizeof(double));
+    std::memcpy(S->HeII, dat_HeII_tbl, CHEM_NHE_TBL * sizeof(double));
 
     // ---- approximate temperature derivatives (coolinmo.F:1625-1639) ----
-    S->dtcltab.assign((size_t)nmd * CHEM_NCLTAB, 0.0);
+    std::memset(S->dtcltab, 0, (size_t)nmd * CHEM_NCLTAB * sizeof(double));
     for (int i = 0; i < nmd - 1; i++) {
         double dt = 1.0 / (S->temptab[i+1] - S->temptab[i]);
         for (int j = 0; j < CHEM_NCLTAB; j++)
@@ -470,7 +611,7 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
         S->dtcltab[(size_t)(nmd-1)*CHEM_NCLTAB + j] =
             S->dtcltab[(size_t)(nmd-2)*CHEM_NCLTAB + j];
 
-    S->dtchtab.assign((size_t)nmd * CHEM_NCHTAB, 0.0);
+    std::memset(S->dtchtab, 0, (size_t)nmd * CHEM_NCHTAB * sizeof(double));
     for (int i = 0; i < nmd - 1; i++) {
         double dt = 1.0 / (S->temptab[i+1] - S->temptab[i]);
         for (int k = 0; k < CHEM_NCHTAB; k++)
@@ -485,44 +626,38 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
     // ======================================================================
     // CO rotational cooling (coolinmo.F:1172-1249)
     // ======================================================================
-    S->co_temptab.assign(CHEM_NTCO, 0.0);
     for (int I = 1; I <= CHEM_NTCO; I++) S->co_temptab[I-1] = 4.0 + 1.0 * I;
-    S->co_colntab.assign(CHEM_NCDCO, 0.0);
     for (int I = 1; I <= CHEM_NCDCO; I++) S->co_colntab[I-1] = 14.4 + 0.1 * I;
 
-    S->co_L0.assign(CHEM_NTCO, 0.0);
+    std::memset(S->co_L0, 0, CHEM_NTCO * sizeof(double));
     chem_spline_eval(12, dat_co_temp, dat_co_data_L0, CHEM_NTCO,
-                     S->co_temptab.data(), S->co_L0.data());
+                     S->co_temptab, S->co_L0);
     build_2d_table(12, dat_co_temp, 10, dat_co_column, dat_co_data_LTE,
-                   CHEM_NTCO, S->co_temptab.data(), CHEM_NCDCO,
-                   S->co_colntab.data(), S->co_lte);
+                   CHEM_NTCO, S->co_temptab, CHEM_NCDCO,
+                   S->co_colntab, S->co_lte);
     build_2d_table(12, dat_co_temp, 10, dat_co_column, dat_co_data_n05,
-                   CHEM_NTCO, S->co_temptab.data(), CHEM_NCDCO,
-                   S->co_colntab.data(), S->co_n05);
+                   CHEM_NTCO, S->co_temptab, CHEM_NCDCO,
+                   S->co_colntab, S->co_n05);
     build_2d_table(12, dat_co_temp, 10, dat_co_column, dat_co_data_alp,
-                   CHEM_NTCO, S->co_temptab.data(), CHEM_NCDCO,
-                   S->co_colntab.data(), S->co_alp);
+                   CHEM_NTCO, S->co_temptab, CHEM_NCDCO,
+                   S->co_colntab, S->co_alp);
     tderiv_1d(S->co_L0, CHEM_NTCO, S->dTco_L0);
     tderiv_2d(S->co_lte, CHEM_NTCO, CHEM_NCDCO, S->dTco_lte);
     tderiv_2d(S->co_n05, CHEM_NTCO, CHEM_NCDCO, S->dTco_n05);
     tderiv_2d(S->co_alp, CHEM_NTCO, CHEM_NCDCO, S->dTco_alp);
 
     // ---- CO vibrational cooling (coolinmo.F:1257-1302) ----
-    S->co_vib_temptab.assign(CHEM_NTCO_VIB, 0.0);
     for (int I = 1; I <= CHEM_NTCO_VIB; I++) S->co_vib_temptab[I-1] = 99.0 + 1.0 * I;
-    S->co_vib_colntab.assign(CHEM_NCDCO_VIB, 0.0);
     for (int I = 1; I <= CHEM_NCDCO_VIB; I++) S->co_vib_colntab[I-1] = 12.9 + 0.1 * I;
     build_2d_table(6, dat_co_vib_temp, 8, dat_co_vib_column, dat_co_vib_LTE,
-                   CHEM_NTCO_VIB, S->co_vib_temptab.data(), CHEM_NCDCO_VIB,
-                   S->co_vib_colntab.data(), S->co_vib_LTE);
+                   CHEM_NTCO_VIB, S->co_vib_temptab, CHEM_NCDCO_VIB,
+                   S->co_vib_colntab, S->co_vib_LTE);
     tderiv_2d(S->co_vib_LTE, CHEM_NTCO_VIB, CHEM_NCDCO_VIB, S->dTco_vib_LTE);
 
     // ======================================================================
     // H2O rotational cooling (coolinmo.F:1304-1464)
     // ======================================================================
-    S->h2o_temptab.assign(CHEM_NTH2O, 0.0);
     for (int I = 1; I <= CHEM_NTH2O; I++) S->h2o_temptab[I-1] = 9.0 + 1.0 * I;
-    S->h2o_colntab.assign(CHEM_NCDH2O, 0.0);
     for (int I = 1; I <= CHEM_NCDH2O; I++) S->h2o_colntab[I-1] = 9.9 + 0.1 * I;
 
     const int nlow = 6, nhigh = 5, nh2o_temp = 11, nh2o_col = 10;
@@ -563,31 +698,31 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
             }
         }
 
-    S->h2o_L0_o.assign(CHEM_NTH2O, 0.0);
-    S->h2o_L0_p.assign(CHEM_NTH2O, 0.0);
+    std::memset(S->h2o_L0_o, 0, CHEM_NTH2O * sizeof(double));
+    std::memset(S->h2o_L0_p, 0, CHEM_NTH2O * sizeof(double));
     chem_spline_eval(nh2o_temp, h2o_temp, L0_o, CHEM_NTH2O,
-                     S->h2o_temptab.data(), S->h2o_L0_o.data());
+                     S->h2o_temptab, S->h2o_L0_o);
     chem_spline_eval(nh2o_temp, h2o_temp, L0_p, CHEM_NTH2O,
-                     S->h2o_temptab.data(), S->h2o_L0_p.data());
+                     S->h2o_temptab, S->h2o_L0_p);
 
     build_2d_table(nh2o_temp, h2o_temp, nh2o_col, dat_h2o_column, LTE_o.data(),
-                   CHEM_NTH2O, S->h2o_temptab.data(), CHEM_NCDH2O,
-                   S->h2o_colntab.data(), S->h2o_LTE_o);
+                   CHEM_NTH2O, S->h2o_temptab, CHEM_NCDH2O,
+                   S->h2o_colntab, S->h2o_LTE_o);
     build_2d_table(nh2o_temp, h2o_temp, nh2o_col, dat_h2o_column, N05_o.data(),
-                   CHEM_NTH2O, S->h2o_temptab.data(), CHEM_NCDH2O,
-                   S->h2o_colntab.data(), S->h2o_n05_o);
+                   CHEM_NTH2O, S->h2o_temptab, CHEM_NCDH2O,
+                   S->h2o_colntab, S->h2o_n05_o);
     build_2d_table(nh2o_temp, h2o_temp, nh2o_col, dat_h2o_column, ALP_o.data(),
-                   CHEM_NTH2O, S->h2o_temptab.data(), CHEM_NCDH2O,
-                   S->h2o_colntab.data(), S->h2o_alp_o);
+                   CHEM_NTH2O, S->h2o_temptab, CHEM_NCDH2O,
+                   S->h2o_colntab, S->h2o_alp_o);
     build_2d_table(nh2o_temp, h2o_temp, nh2o_col, dat_h2o_column, LTE_p.data(),
-                   CHEM_NTH2O, S->h2o_temptab.data(), CHEM_NCDH2O,
-                   S->h2o_colntab.data(), S->h2o_LTE_p);
+                   CHEM_NTH2O, S->h2o_temptab, CHEM_NCDH2O,
+                   S->h2o_colntab, S->h2o_LTE_p);
     build_2d_table(nh2o_temp, h2o_temp, nh2o_col, dat_h2o_column, N05_p.data(),
-                   CHEM_NTH2O, S->h2o_temptab.data(), CHEM_NCDH2O,
-                   S->h2o_colntab.data(), S->h2o_n05_p);
+                   CHEM_NTH2O, S->h2o_temptab, CHEM_NCDH2O,
+                   S->h2o_colntab, S->h2o_n05_p);
     build_2d_table(nh2o_temp, h2o_temp, nh2o_col, dat_h2o_column, ALP_p.data(),
-                   CHEM_NTH2O, S->h2o_temptab.data(), CHEM_NCDH2O,
-                   S->h2o_colntab.data(), S->h2o_alp_p);
+                   CHEM_NTH2O, S->h2o_temptab, CHEM_NCDH2O,
+                   S->h2o_colntab, S->h2o_alp_p);
 
     tderiv_1d(S->h2o_L0_o, CHEM_NTH2O, S->dTh2o_L0_o);
     tderiv_1d(S->h2o_L0_p, CHEM_NTH2O, S->dTh2o_L0_p);
@@ -599,87 +734,166 @@ int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
     tderiv_2d(S->h2o_alp_p, CHEM_NTH2O, CHEM_NCDH2O, S->dTh2o_alp_p);
 
     // ---- H2O vibrational cooling (coolinmo.F:1466-1517) ----
-    S->h2o_vib_temptab.assign(CHEM_NTH2O_VIB, 0.0);
     for (int I = 1; I <= CHEM_NTH2O_VIB; I++) S->h2o_vib_temptab[I-1] = 99.0 + 1.0 * I;
-    S->h2o_vib_colntab.assign(CHEM_NCDH2O_VIB, 0.0);
     for (int I = 1; I <= CHEM_NCDH2O_VIB; I++) S->h2o_vib_colntab[I-1] = 12.9 + 0.1 * I;
     build_2d_table(6, dat_h2o_vib_temp, 8, dat_h2o_vib_column, dat_h2o_vib_LTE,
-                   CHEM_NTH2O_VIB, S->h2o_vib_temptab.data(), CHEM_NCDH2O_VIB,
-                   S->h2o_vib_colntab.data(), S->h2o_vib_LTE);
+                   CHEM_NTH2O_VIB, S->h2o_vib_temptab, CHEM_NCDH2O_VIB,
+                   S->h2o_vib_colntab, S->h2o_vib_LTE);
     tderiv_2d(S->h2o_vib_LTE, CHEM_NTH2O_VIB, CHEM_NCDH2O_VIB, S->dTh2o_vib_LTE);
 
     // ---- photoinit + CO shielding + ISRF + hng ----
     build_phtab(S->phtab);
     build_co_shielding(*S);
-    S->chi_mathis.assign(dat_chi_tab_mathis, dat_chi_tab_mathis + CHEM_NCHI);
-    S->chi_black .assign(dat_chi_tab_black,  dat_chi_tab_black  + CHEM_NCHI);
-    S->hng.assign(dat_hng, dat_hng + CHEM_NHNG);
+    std::memcpy(S->chi_mathis, dat_chi_tab_mathis, CHEM_NCHI * sizeof(double));
+    std::memcpy(S->chi_black,  dat_chi_tab_black,  CHEM_NCHI * sizeof(double));
+    std::memcpy(S->hng,        dat_hng,            CHEM_NHNG * sizeof(double));
 
     // ---- data files ----
-    if (cfg.wss_cie && read_wss(dir, *S))    { delete S; return 1; }
-    if (read_h2_opac(dir, *S))               { delete S; return 1; }
-    if (read_temp_gamma(dir, *S))            { delete S; return 1; }
-    if (!cfg.wss_cie) for (int k = 0; k < 9; k++) S->wss[k].assign(CHEM_NWSS, 0.0);
+    if (cfg.wss_cie && read_wss(dir, *S))    return 1;
+    if (read_h2_opac(dir, *S))               return 1;
+    if (read_temp_gamma(dir, *S))            return 1;
+    if (!cfg.wss_cie) for (int k = 0; k < 9; k++) std::memset(S->wss[k], 0, CHEM_NWSS * sizeof(double));
+    return 0;
+}
+
+int chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
+                      const char* datadir)
+{
+    ChemTableStore* S = new ChemTableStore();
+    std::string dir(datadir);
+    const size_t ndouble = chem_table_store_bind(*S, nullptr);
+    S->slab_ndouble = ndouble;
+
+    int mpi_active = 0;
+#ifndef SGCHEM_NO_MPI
+    MPI_Initialized(&mpi_active);
+    if (mpi_active) {
+        int mpi_fin = 0;
+        MPI_Finalized(&mpi_fin);
+        if (mpi_fin) mpi_active = 0;
+    }
+#endif
+
+    if (mpi_active) {
+#ifndef SGCHEM_NO_MPI
+        S->use_mpi_win = true;
+        gizmo_node_comm_init();
+        int world_rank = 0;
+        MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
+
+        MPI_Info win_info = MPI_INFO_NULL;
+        MPI_Info_create(&win_info);
+        MPI_Info_set(win_info, "alloc_shared_noncontig", "false");
+#if defined(MPI_VERSION) && MPI_VERSION >= 4
+        MPI_Info_set(win_info, "mpi_assert_memory_alloc_kinds", "system");
+#endif
+        double* seg = nullptr;
+        MPI_Aint segsize = (GizmoNodeRankOfTask == 0) ? (MPI_Aint)(ndouble * sizeof(double)) : 0;
+        MPI_Win_allocate_shared(segsize, (int)sizeof(double), win_info, GizmoNodeComm, &seg, &S->win);
+        MPI_Info_free(&win_info);
+        {
+            MPI_Aint qsz = 0; int disp_unit = 0;
+            MPI_Win_shared_query(S->win, 0, &qsz, &disp_unit, &seg);
+        }
+        S->slab = seg;
+        chem_table_store_bind(*S, S->slab);
+        if (GizmoNodeRankOfTask == 0) std::memset(S->slab, 0, ndouble * sizeof(double));
+        MPI_Barrier(GizmoNodeComm);
+
+        int err = 0;
+        if (world_rank == 0) {
+            err = chem_tables_populate_slab(S, cfg, dir);
+        }
+        MPI_Bcast(&err, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        if (err) {
+            chem_table_store_free(S);
+            return 1;
+        }
+
+        MPI_Comm leaders = MPI_COMM_NULL;
+        MPI_Comm_split(MPI_COMM_WORLD, (GizmoNodeRankOfTask == 0) ? 0 : MPI_UNDEFINED, world_rank, &leaders);
+        if (leaders != MPI_COMM_NULL) {
+            const size_t chunk = 4000000; /* 4M doubles (~32 MB < INT_MAX) */
+            for (size_t off = 0; off < ndouble; off += chunk) {
+                size_t this_chunk = (off + chunk > ndouble) ? (ndouble - off) : chunk;
+                MPI_Bcast(S->slab + off, (int)this_chunk, MPI_DOUBLE, 0, leaders);
+            }
+            MPI_Comm_free(&leaders);
+        }
+        MPI_Win_fence(0, S->win); MPI_Barrier(GizmoNodeComm); MPI_Win_fence(0, S->win);
+#endif
+    } else {
+        S->slab = static_cast<double*>(std::calloc(ndouble, sizeof(double)));
+        if (!S->slab) { delete S; return 1; }
+        chem_table_store_bind(*S, S->slab);
+        if (chem_tables_populate_slab(S, cfg, dir)) {
+            chem_table_store_free(S);
+            return 1;
+        }
+    }
+
+    const double tmin = 1.0, tmax = 1e8;
+    const double dtlog = std::log10(tmax) / (CHEM_NMD - 1);
 
     // ---- publish ----
     std::memset(&T, 0, sizeof(T));
     T.owner = S;
-    T.temptab = S->temptab.data();
-    T.cltab   = reinterpret_cast<const double (*)[CHEM_NCLTAB]>(S->cltab.data());
-    T.dtcltab = reinterpret_cast<const double (*)[CHEM_NCLTAB]>(S->dtcltab.data());
-    T.chtab   = reinterpret_cast<const double (*)[CHEM_NCHTAB]>(S->chtab.data());
-    T.dtchtab = reinterpret_cast<const double (*)[CHEM_NCHTAB]>(S->dtchtab.data());
-    T.crtab = S->crtab.data(); T.crphot = S->crphot.data();
-    T.phtab = S->phtab.data(); T.cst = S->cst.data();
+    T.temptab = S->temptab;
+    T.cltab   = reinterpret_cast<const double (*)[CHEM_NCLTAB]>(S->cltab);
+    T.dtcltab = reinterpret_cast<const double (*)[CHEM_NCLTAB]>(S->dtcltab);
+    T.chtab   = reinterpret_cast<const double (*)[CHEM_NCHTAB]>(S->chtab);
+    T.dtchtab = reinterpret_cast<const double (*)[CHEM_NCHTAB]>(S->dtchtab);
+    T.crtab = S->crtab; T.crphot = S->crphot;
+    T.phtab = S->phtab; T.cst = S->cst;
     T.dtlog = dtlog; T.tmin = tmin; T.tmax = tmax;
 
-    T.co_temptab = S->co_temptab.data(); T.co_colntab = S->co_colntab.data();
-    T.co_L0 = S->co_L0.data();           T.dTco_L0 = S->dTco_L0.data();
-    T.co_lte = S->co_lte.data();         T.dTco_lte = S->dTco_lte.data();
-    T.co_n05 = S->co_n05.data();         T.dTco_n05 = S->dTco_n05.data();
-    T.co_alp = S->co_alp.data();         T.dTco_alp = S->dTco_alp.data();
-    T.co_vib_temptab = S->co_vib_temptab.data();
-    T.co_vib_colntab = S->co_vib_colntab.data();
-    T.co_vib_LTE_final = S->co_vib_LTE.data();
-    T.dTco_vib_LTE = S->dTco_vib_LTE.data();
+    T.co_temptab = S->co_temptab; T.co_colntab = S->co_colntab;
+    T.co_L0 = S->co_L0;           T.dTco_L0 = S->dTco_L0;
+    T.co_lte = S->co_lte;         T.dTco_lte = S->dTco_lte;
+    T.co_n05 = S->co_n05;         T.dTco_n05 = S->dTco_n05;
+    T.co_alp = S->co_alp;         T.dTco_alp = S->dTco_alp;
+    T.co_vib_temptab = S->co_vib_temptab;
+    T.co_vib_colntab = S->co_vib_colntab;
+    T.co_vib_LTE_final = S->co_vib_LTE;
+    T.dTco_vib_LTE = S->dTco_vib_LTE;
 
-    T.h2o_temptab = S->h2o_temptab.data(); T.h2o_colntab = S->h2o_colntab.data();
-    T.h2o_L0_ortho = S->h2o_L0_o.data();   T.dTh2o_L0_ortho = S->dTh2o_L0_o.data();
-    T.h2o_L0_para  = S->h2o_L0_p.data();   T.dTh2o_L0_para  = S->dTh2o_L0_p.data();
-    T.h2o_LTE_ortho = S->h2o_LTE_o.data(); T.dTh2o_LTE_ortho = S->dTh2o_LTE_o.data();
-    T.h2o_n05_ortho = S->h2o_n05_o.data(); T.dTh2o_n05_ortho = S->dTh2o_n05_o.data();
-    T.h2o_alp_ortho = S->h2o_alp_o.data(); T.dTh2o_alp_ortho = S->dTh2o_alp_o.data();
-    T.h2o_LTE_para  = S->h2o_LTE_p.data(); T.dTh2o_LTE_para  = S->dTh2o_LTE_p.data();
-    T.h2o_n05_para  = S->h2o_n05_p.data(); T.dTh2o_n05_para  = S->dTh2o_n05_p.data();
-    T.h2o_alp_para  = S->h2o_alp_p.data(); T.dTh2o_alp_para  = S->dTh2o_alp_p.data();
-    T.h2o_vib_temptab = S->h2o_vib_temptab.data();
-    T.h2o_vib_colntab = S->h2o_vib_colntab.data();
-    T.h2o_vib_LTE_final = S->h2o_vib_LTE.data();
-    T.dTh2o_vib_LTE = S->dTh2o_vib_LTE.data();
+    T.h2o_temptab = S->h2o_temptab; T.h2o_colntab = S->h2o_colntab;
+    T.h2o_L0_ortho = S->h2o_L0_o;   T.dTh2o_L0_ortho = S->dTh2o_L0_o;
+    T.h2o_L0_para  = S->h2o_L0_p;   T.dTh2o_L0_para  = S->dTh2o_L0_p;
+    T.h2o_LTE_ortho = S->h2o_LTE_o; T.dTh2o_LTE_ortho = S->dTh2o_LTE_o;
+    T.h2o_n05_ortho = S->h2o_n05_o; T.dTh2o_n05_ortho = S->dTh2o_n05_o;
+    T.h2o_alp_ortho = S->h2o_alp_o; T.dTh2o_alp_ortho = S->dTh2o_alp_o;
+    T.h2o_LTE_para  = S->h2o_LTE_p; T.dTh2o_LTE_para  = S->dTh2o_LTE_p;
+    T.h2o_n05_para  = S->h2o_n05_p; T.dTh2o_n05_para  = S->dTh2o_n05_p;
+    T.h2o_alp_para  = S->h2o_alp_p; T.dTh2o_alp_para  = S->dTh2o_alp_p;
+    T.h2o_vib_temptab = S->h2o_vib_temptab;
+    T.h2o_vib_colntab = S->h2o_vib_colntab;
+    T.h2o_vib_LTE_final = S->h2o_vib_LTE;
+    T.dTh2o_vib_LTE = S->dTh2o_vib_LTE;
 
-    T.h2_opac_temp = S->h2_opac_temp.data();
-    T.h2_opac_column = S->h2_opac_column.data();
-    T.h2_opac = S->h2_opac.data();
+    T.h2_opac_temp = S->h2_opac_temp;
+    T.h2_opac_column = S->h2_opac_column;
+    T.h2_opac = S->h2_opac;
 
-    T.wss_C = S->wss[0].data(); T.wss_N = S->wss[1].data();
-    T.wss_O = S->wss[2].data(); T.wss_Ne = S->wss[3].data();
-    T.wss_Mg = S->wss[4].data(); T.wss_Si = S->wss[5].data();
-    T.wss_S = S->wss[6].data(); T.wss_Ca = S->wss[7].data();
-    T.wss_Fe = S->wss[8].data();
-    T.HeI_tbl = S->HeI.data(); T.HeII_tbl = S->HeII.data();
-    T.CO_self_shielding = S->CO_ss.data();
-    T.CO_H2_shielding = S->CO_H2.data();
-    T.chi_tab_mathis = S->chi_mathis.data();
-    T.chi_tab_black = S->chi_black.data();
-    T.temp_table = S->temp_table.data();
-    T.gamma_table = S->gamma_table.data();
-    T.eh2_table = S->eh2_table.data();
-    T.hng = S->hng.data();
+    T.wss_C = S->wss[0]; T.wss_N = S->wss[1];
+    T.wss_O = S->wss[2]; T.wss_Ne = S->wss[3];
+    T.wss_Mg = S->wss[4]; T.wss_Si = S->wss[5];
+    T.wss_S = S->wss[6]; T.wss_Ca = S->wss[7];
+    T.wss_Fe = S->wss[8];
+    T.HeI_tbl = S->HeI; T.HeII_tbl = S->HeII;
+    T.CO_self_shielding = S->CO_ss;
+    T.CO_H2_shielding = S->CO_H2;
+    T.chi_tab_mathis = S->chi_mathis;
+    T.chi_tab_black = S->chi_black;
+    T.temp_table = S->temp_table;
+    T.gamma_table = S->gamma_table;
+    T.eh2_table = S->eh2_table;
+    T.hng = S->hng;
     return 0;
 }
 
 void chem_tables_free(ChemTables& T)
 {
-    if (T.owner) { delete static_cast<ChemTableStore*>(T.owner); }
+    if (T.owner) { chem_table_store_free(static_cast<ChemTableStore*>(T.owner)); }
     std::memset(&T, 0, sizeof(T));
 }

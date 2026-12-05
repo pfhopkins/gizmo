@@ -318,6 +318,8 @@ int mpi_calculate_offsets(int *send_count, int *send_offset, int *recv_count, in
 void sort_based_on_field(void *data, int field_offset, int n_items, int item_size, void **data2ptr);
 void mpi_distribute_items_to_tasks(void *data, int task_offset, int *n_items, int *max_n, int item_size);
 int getNodeCount(void);
+void gizmo_node_comm_init(void);
+void gizmo_node_comm_finalize(void);
 
 void parallel_sort_special_P_GrNr_ID(void);
 void calculate_power_spectra(int num, long long *ntot_type_all);

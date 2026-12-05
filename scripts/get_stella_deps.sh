@@ -58,8 +58,8 @@ if [ "$RUMI" = 1 ]; then # RUMI++ library: latest commit of RUMI_BRANCH, MSTAR m
     fi
     echo "get_stella_deps: building RUMI++ ${COMMIT:0:7} ($RUMI_BRANCH), MSTAR ${MCOMMIT:0:7} ($KETJU_BRANCH) against Kokkos $KETJU_KOKKOS"
     NEW="$RUMI_LIB_DIR.new"; rm -rf "$NEW"
-    { cmake -S "$SRC/src" -B "$SRC/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$KETJU_CXX" -DKokkos_ROOT="$KETJU_KOKKOS" -DENABLE_COLLISIONAL=ON -DUSE_MPI=ON \
-          -DUSE_HDF5=ON -DRSQRT_NEWTON=ON -DBUILD_RUMI_LIBRARY=ON $MS -DCMAKE_INSTALL_PREFIX="$RUMI_LIB_DIR" \
+    { cmake -S "$SRC/src" -B "$SRC/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$KETJU_CXX" -DKokkos_ROOT="$KETJU_KOKKOS" \
+          -DBUILD_RUMI_LIBRARY=ON $MS -DCMAKE_INSTALL_PREFIX="$RUMI_LIB_DIR" \
       && cmake --build "$SRC/build" -j 8 --target rumi && cmake --install "$SRC/build" --prefix "$NEW"; } > "$SRC/build.log" 2>&1 \
         || die "RUMI++ build failed, see $SRC/build.log"
     { echo "commit: $COMMIT"; echo "branch: $RUMI_BRANCH"; echo "repository: $RUMI_REPO"; echo "mstar: $MCOMMIT"; echo "mstar_branch: $KETJU_BRANCH"
