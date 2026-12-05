@@ -335,6 +335,28 @@ static int cuda_managed_memory_is_host_coherent(void)
 }
 #endif
 
+#if defined(KOKKOS_ENABLE_HIP)
+/*! Whether the host and HIP device share unified physical HBM as an integrated APU (MI300A, where
+ *  hipDeviceAttributeIntegrated == 1 and Kokkos_ARCH_AMD_GFX942_APU makes HIPSpace host-accessible)
+ *  rather than crossing a discrete host-device fabric (MI250X on Frontier, where hipDeviceAttributeIntegrated == 0
+ *  even when XNACK pageable access is enabled over 36 GB/s Infinity Fabric). */
+static int hip_memory_is_host_coherent_apu(void)
+{
+    static int coherent = -1;
+    if(coherent < 0) {
+        int integrated = 0, dev = 0;
+        if(Kokkos::SpaceAccessibility<Kokkos::HostSpace, Kokkos::HIPSpace>::accessible &&
+           hipGetDevice(&dev) == hipSuccess &&
+           hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess) {
+            coherent = integrated ? 1 : 0;
+        } else {
+            coherent = 0;
+        }
+    }
+    return coherent;
+}
+#endif
+
 static int particle_storage_placement(size_t particle_arena_bytes)
 {
 #if defined(GPU_PARTICLE_STORAGE_PLACEMENT)
@@ -350,6 +372,10 @@ static int particle_storage_placement(size_t particle_arena_bytes)
 #if defined(KOKKOS_ENABLE_CUDA)
     (void) particle_arena_bytes;
     return cuda_managed_memory_is_host_coherent() ? PARTICLE_STORAGE_PLACEMENT_NONE : PARTICLE_STORAGE_PLACEMENT_DEVICE;
+#elif defined(KOKKOS_ENABLE_HIP)
+    if(hip_memory_is_host_coherent_apu()) {return PARTICLE_STORAGE_PLACEMENT_NONE;}
+    return (particle_arena_bytes >= PARTICLE_STORAGE_HOST_PREFERRED_MIN_BYTES)
+             ? PARTICLE_STORAGE_PLACEMENT_HOST : PARTICLE_STORAGE_PLACEMENT_NONE;
 #else
     return (particle_arena_bytes >= PARTICLE_STORAGE_HOST_PREFERRED_MIN_BYTES)
              ? PARTICLE_STORAGE_PLACEMENT_HOST : PARTICLE_STORAGE_PLACEMENT_NONE;
@@ -586,13 +612,20 @@ extern "C" int gizmo_particle_storage_needs_staged_mpi_receive(void)
  * (a PCIe-attached NVIDIA GPU, an MI250X) is reached across the fabric page by page instead, so a loop that needs
  * only a few fields of each record is cheaper staged through compact buffers.  Read from the placement the driver
  * accepted for the current P and CellP buffers, so a Config override, the size-based default and a refused hint are all seen. */
-extern "C" int gizmo_particle_storage_device_reads_in_place(void)
+extern "C" int gizmo_gpu_memory_is_host_coherent(void)
 {
 #if defined(KOKKOS_ENABLE_CUDA)
-    if(cuda_managed_memory_is_host_coherent()) {return 1;}
-#elif !defined(KOKKOS_ENABLE_HIP)
+    return cuda_managed_memory_is_host_coherent();
+#elif defined(KOKKOS_ENABLE_HIP)
+    return hip_memory_is_host_coherent_apu();
+#else
     return 1;
 #endif
+}
+
+extern "C" int gizmo_particle_storage_device_reads_in_place(void)
+{
+    if(gizmo_gpu_memory_is_host_coherent()) {return 1;}
     /* Both current arrays must be confirmed device-preferred (a run without gas has no CellP); anything partial or
        unknown counts as not, and the caller stages compactly. */
     const int p_on_device = (particle_storage_placement_of(P) == PARTICLE_STORAGE_PLACEMENT_DEVICE);

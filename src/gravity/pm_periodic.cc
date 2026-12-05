@@ -2359,6 +2359,9 @@ void pmtidaltensor_periodic_diff(void)
  */
 void pmtidaltensor_periodic_fourier(int component)
 {
+  const int comp_begin = (component < 0) ? 0 : component;
+  const int comp_end   = (component < 0) ? 5 : component;
+  if(comp_begin < 0 || comp_end > 5) return;
   double k2, kx, ky, kz, smth;
   double fx, fy, fz, ff;
   double asmth2, fac;
@@ -2473,9 +2476,16 @@ void pmtidaltensor_periodic_fourier(int component)
 	}
     }
 
-  /* Do the FFT of the density field */
+  /* Do the FFT of the density field ONCE and preserve spectrum in tidal_workspace across components */
   fftw_execute(fft_forward_plan);
-    
+  if(comp_begin < comp_end)
+    memcpy(tidal_workspace, fft_of_rhogrid, maxfftsize * sizeof(d_fftw_real));
+
+  for(int cur_comp = comp_begin; cur_comp <= comp_end; cur_comp++)
+    {
+      if(cur_comp > comp_begin)
+	memcpy(fft_of_rhogrid, tidal_workspace, maxfftsize * sizeof(d_fftw_real));
+
   /* multiply with Green's function for the potential */
   for(y = slabstart_y; y < slabstart_y + nslab_y; y++)
     for(x = 0; x < PMGRID; x++)
@@ -2527,32 +2537,32 @@ void pmtidaltensor_periodic_fourier(int component)
 	      ip = PMGRID * (PMGRID / 2 + 1) * (y - slabstart_y) + (PMGRID / 2 + 1) * x + z;
 
 	      /* modify greens function to get second derivatives of potential ("pulling" down k's) */
-	      if(component == 0)
+	      if(cur_comp == 0)
 		{
 		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * kx;
 		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * kx;
 		}
-	      if(component == 1)
+	      if(cur_comp == 1)
 		{
 		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * ky;
 		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * ky;
 		}
-	      if(component == 2)
+	      if(cur_comp == 2)
 		{
 		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kx * kz;
 		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kx * kz;
 		}
-	      if(component == 3)
+	      if(cur_comp == 3)
 		{
 		  cmplx_re(fft_of_rhogrid[ip]) *= smth * ky * ky;
 		  cmplx_im(fft_of_rhogrid[ip]) *= smth * ky * ky;
 		}
-	      if(component == 4)
+	      if(cur_comp == 4)
 		{
 		  cmplx_re(fft_of_rhogrid[ip]) *= smth * ky * kz;
 		  cmplx_im(fft_of_rhogrid[ip]) *= smth * ky * kz;
 		}
-	      if(component == 5)
+	      if(cur_comp == 5)
 		{
 		  cmplx_re(fft_of_rhogrid[ip]) *= smth * kz * kz;
 		  cmplx_im(fft_of_rhogrid[ip]) *= smth * kz * kz;
@@ -2644,30 +2654,31 @@ void pmtidaltensor_periodic_fourier(int component)
     {
 	const double tidal = fac * pm_periodic_cic_readout(i, localfield_data);
 
-	if(component == 0) 
+	if(cur_comp == 0) 
 	{ 
 	    P[i].tidal_tensorpsPM[0][0] += tidal;
 	} 
-	if(component == 1)
+	if(cur_comp == 1)
 	{
 	    P[i].tidal_tensorpsPM[0][1] += tidal;
 	}
-	if(component == 2)
+	if(cur_comp == 2)
 	{
 	    P[i].tidal_tensorpsPM[0][2] += tidal;
 	}
-	if(component == 3)
+	if(cur_comp == 3)
 	{
 	    P[i].tidal_tensorpsPM[1][1] += tidal;
 	}
-	if(component == 4)
+	if(cur_comp == 4)
 	{
 	    P[i].tidal_tensorpsPM[1][2] += tidal;
 	} 
-	if(component == 5) 
+	if(cur_comp == 5) 
 	{ 
 	    P[i].tidal_tensorpsPM[2][2] += tidal;
 	} 
+    }
     }
 
   /* free locallist */

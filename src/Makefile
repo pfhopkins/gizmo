@@ -440,7 +440,7 @@ export OMPI_CXX = $(ROCM_PATH)/llvm/bin/amdclang++
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O2 -g -Wall
+OPTIMIZE = -O2 -march=znver4 -ffp-contract=off -g -Wall
 ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
 OPTIMIZE += -fopenmp
 endif
@@ -480,7 +480,8 @@ endif
 #----------------------------------------------------------------------------------------------
 ifeq ($(SYSTYPE),"Viper_CPU")
 ## Viper (MPCDF) CPU nodes (AMD Genoa, Zen4) with the Kokkos OpenMP backend: the OpenMP reference
-## for "Viper_GPU" (same source, kernels on CPU threads). Flags as RUSTY_GENOA (plain -O2, no -march).
+## for "Viper_GPU" (same source, kernels on CPU threads). -ffp-contract=off preserves the bit-exact
+## position->key contract in domain/domain_key_functions.h across SIMD/FMA optimization levels.
 ## Load: gcc/14 openmpi/5.0 hdf5-serial/1.14.1 fftw-mpi/3.3.10 gsl/2.7
 ## No Kokkos module on Viper; build Kokkos 5.0.0 once with g++ (-DCMAKE_CXX_STANDARD=20
 ##   -DBUILD_SHARED_LIBS=ON -DKokkos_ENABLE_OPENMP=ON -DKokkos_ENABLE_SERIAL=ON -DKokkos_ARCH_ZEN4=ON).
@@ -488,7 +489,7 @@ ifeq ($(SYSTYPE),"Viper_CPU")
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O2 -g -Wall
+OPTIMIZE = -O3 -march=znver4 -ffp-contract=off -g -Wall
 OPTIMIZE += -fopenmp   # the Kokkos OpenMP backend needs it whether or not OPENMP is set
 ifeq ($(strip $(KOKKOS_PATH)),)
 KOKKOS_PATH := $(shell echo $$KOKKOS_PATH)
@@ -524,15 +525,15 @@ endif
 
 #----------------------------------------------------------------------------------------------
 ifeq ($(SYSTYPE),"Orion_Kokkos")
-## MPCDF Orion CPU nodes with the Kokkos OpenMP backend. Flags as RUSTY_GENOA: plain -O2, no -march and no -ffast-math
-## (the position->key contract in declarations/typedefs.h). Kokkos 5.0.0 with the OpenMP backend, built by each user
+## MPCDF Orion CPU nodes with the Kokkos OpenMP backend. -ffp-contract=off preserves the bit-exact
+## position->key contract in domain/domain_key_functions.h across SIMD/FMA optimization levels. Kokkos 5.0.0 with the OpenMP backend, built by each user
 ## (no module): KOKKOS_HOME_ORION is its prefix (environment, Makefile.systype or make line).
 ## Load the MPCDF gcc, Open MPI, hdf5-serial, fftw-mpi and gsl modules (they set HDF5_HOME, FFTW_HOME, GSL_HOME); the run
 ## paths below mean LD_LIBRARY_PATH need not be set at run time.
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O2 -funroll-loops -g -Wall
+OPTIMIZE = -O3 -march=native -ffp-contract=off -funroll-loops -g -Wall
 OPTIMIZE += -fopenmp   # the Kokkos OpenMP backend needs it whether or not OPENMP is set
 KOKKOS_CPPFLAGS = -I$(KOKKOS_HOME_ORION)/include
 KOKKOS_LIBS_PATH = -L$(KOKKOS_HOME_ORION)/lib64
