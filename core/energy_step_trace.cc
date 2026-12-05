@@ -310,7 +310,7 @@ void energy_step_trace_report(void)
         for(int k = 0; k < EC_N; k++) {fprintf(fd, " E_%s=%.16e", estep_comp_name[k], glob[NS + EBK_N + k]);}
         if(pot_ok) {fprintf(fd, " E_pot=%.16e E_tot=%.16e LI=%+.16e dE_tot=%+.16e int_res=%+.16e tot_res=%+.16e", Epot, Etot, li, dEtot, dEtot - sum_stage - int_book, dEtot - sum_book - sources);}
         else {fprintf(fd, " E_pot=nan E_tot=nan dE_tot=nan int_res=nan tot_res=nan");}
-        fprintf(fd, " E_scale=%.16e trace_cpu_s=%.4e", DMAX(DMAX(E0_abs, cum_book_abs), li_abs), glob[NV]);
+        fprintf(fd, " E_scale=%.16e E0_scale=%.16e trace_cpu_s=%.4e", DMAX(DMAX(E0_abs, cum_book_abs), li_abs), E0_abs, glob[NV]);   /* E0_scale: fixed first-sync scale */
         for(int s = 0; s < ESTEP_NSTAGE; s++) {fprintf(fd, " s_%s=%+.16e", estep_stage_name[s], cum_stage[s]);}
         for(int b = 0; b < EBK_N; b++) {fprintf(fd, " b_%s=%+.16e", estep_book_name[b], cum_book[b]);}
         fprintf(fd, "\n");
