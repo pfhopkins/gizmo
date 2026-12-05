@@ -832,25 +832,32 @@ void tree_node_bring_current_locked(int no, integertime time1)
  * changed top-level nodes and the top leaves of members the source-reach map no longer covers. */
 static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out)
 {
-  int no;
   DomainList = (int *) mymalloc("DomainList", NTopleaves * sizeof(int));
 
-  /* Phase 1: drift all ancestor nodes (serial — force_drift_node is not thread-safe).
+  /* Phase 1: drift all ancestor nodes in parallel using the striped per-node lock
+   * helper (tree_node_ti_current_acquire + tree_node_bring_current_locked).
    * Mode B per-type bands now cover every type's leaf-policy-selectable radius
    * (gas via KernelRadius+ForceSoftening; non-gas adds AGS_KernelRadius when defined),
    * so non-gas particles must reach this update path in every build, not only
    * ADAPTIVE_GRAVSOFT_FORALL ones. Scalar Extnodes[no].hmax retains its legacy
    * semantics; it is only grown for the AGS-tracked path below. */
-  for (int i : ActiveParticleList)
+  const int n_act_hmax = (int) ActiveParticleList.size();
+#ifdef _OPENMP
+  const int hmax_chunk = gizmo_omp_particle_chunk((long long) n_act_hmax);
+  const int hmax_thr = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act_hmax);
+#pragma omp parallel for schedule(dynamic, hmax_chunk) if(hmax_thr)
+#endif
+  for (int idx = 0; idx < n_act_hmax; idx++)
   {
+    const int i = ActiveParticleList[idx];
     if(P[i].Mass > 0)
       {
-        no = Father[i];
-        while(no >= 0)
+        int pno = Father[i];
+        while(pno >= 0)
         {
-            if(Nodes[no].Ti_current == All.Ti_Current) {break;}
-            force_drift_node(no, All.Ti_Current);
-            no = Nodes[no].u.d.father;
+            if(tree_node_ti_current_acquire(pno) == All.Ti_Current) {break;}
+            tree_node_bring_current_locked(pno, All.Ti_Current);
+            pno = Nodes[pno].u.d.father;
         }
       }
   }
@@ -858,10 +865,9 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
   const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();   /* also brings the source-reach map to now */
   *topleaf_map_out = &topleaf_map;
 #ifdef _OPENMP
-  const int hmax_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
-#pragma omp parallel for schedule(dynamic, hmax_chunk)
+#pragma omp parallel for schedule(dynamic, hmax_chunk) if(hmax_thr)
 #endif
-  for (int idx = 0; idx < (int)ActiveParticleList.size(); idx++)
+  for (int idx = 0; idx < n_act_hmax; idx++)
   {
     int i = ActiveParticleList[idx];
     if(P[i].Mass > 0)
@@ -1040,7 +1046,6 @@ void force_update_hmax(void)
     }
 
   PRINT_STATUS(" ..Hmax exchange: %d topleaves out of %d", totDomainNumChanged, NTopleaves);
-
   if(totDomainNumChanged > 0)
     {
       struct DomainHmaxPacked *rec_loc = (struct DomainHmaxPacked *)
@@ -1096,7 +1101,6 @@ void force_update_hmax(void)
       myfree(rec_all);
       myfree(rec_loc);
     }
-
   myfree(offset_list);
   myfree(counts);
   if(on_device) {gpu_force_update_hmax_release();} else {myfree(DomainList);}
