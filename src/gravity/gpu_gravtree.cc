@@ -2427,9 +2427,14 @@ static const int g_grav_coop_n_rows = (int) (sizeof(g_grav_coop_rows) / sizeof(g
  * level with packets just below the threshold, where a call's time is set by its slowest target's
  * walk rather than by the number of targets.  The single-target walk is also the schedule when a
  * packet row cannot be launched, and the replay for a packet that gives up. */
+/* Once a rank has more targets than can be given a full cooperative team
+ * (n_cand > lane_count / GRAV_COOP_MAX_LANES_PER_TARGET, ~4.7k on GB200), take the
+ * single-target flat walk on the Peano-ordered target list rather than the single-walker
+ * packet schedule (n_walkers=1 leaves 31/32 lanes idle during descent, causing a 4x+
+ * slowdown on 10k-150k/rank steps on high-SM-count GPUs). */
 static int gpu_grav_dense_walks_flat(int n_cand)
 {
-    return device_packet_lanes_saturated(n_cand, 2, gizmo_gpu_lane_count());
+    return device_packet_lanes_saturated(n_cand, GRAV_COOP_MAX_LANES_PER_TARGET, gizmo_gpu_lane_count());
 }
 
 /* The cooperative row this call takes, or -1 for the ordinary schedule.
