@@ -320,7 +320,7 @@ static void transport_gradient_ghost_unpack(int index, const char *src)
    Riemann problems again: the same result, at the cost of the solves. */
 static double *g_substep_vsig = NULL;
 
-static void transport_substep_vsig_release(void)
+void transport_substep_vsig_release(void)
 {
     if(g_substep_vsig) {gizmo_gpu_free_device(g_substep_vsig); g_substep_vsig = NULL;}
 }

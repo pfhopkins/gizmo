@@ -17,6 +17,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub);  /* recompute the RT
 void transport_subcycle_kick(int transport_sub);
 void transport_subcycle_prepare_topology(void); /* build active list + ghost pool + shared CSR just before the subcycle loop (run.cc) */
 int transport_subcycle_round_step(void);        /* the sub-step loop advances by this (> 1 only with per-cell levels, where the skipped sub-steps update no cell on any rank) */
+void transport_substep_vsig_release(void);      /* release persistent device signal-speed cache (last sub-step or shutdown) */
 
 /* the number of sub-steps of length <= tdt that a step dt_hydro needs, at most n_cap (1 if tdt is unset or >= dt_hydro) */
 static inline int transport_subcycle_need(double dt_hydro, double tdt, int n_cap)

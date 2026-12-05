@@ -100,6 +100,19 @@ int gizmo_poll_controlled_stop(void) { gizmo_collect_controlled_stop(); return g
  * a collective. If ANY rank requested a bad stop earlier in the phase, every
  * rank prints a receipt and unwinds via the clean shutdown (kokkos finalize +
  * MPI_Finalize + nonzero exit) -- never MPI_Abort. No-op return otherwise. */
+/* Collective clean exit: release any kept GPU/AMG resources and finalize Kokkos
+ * BEFORE MPI_Finalize(), matching main()'s shutdown order. */
+[[noreturn]] void gizmo_clean_exit(int status)
+{
+    mg_free_kept_amg_hierarchy(0);
+    gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
+    int mpi_init = 0, mpi_fin = 0;
+    MPI_Initialized(&mpi_init);
+    MPI_Finalized(&mpi_fin);
+    if(mpi_init && !mpi_fin) { MPI_Finalize(); }
+    exit(status);
+}
+
 void gizmo_exit_bad_stop_if_requested(const char *poll_site)
 {
     gizmo_collect_controlled_stop();
@@ -113,9 +126,7 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
                r ? r : "(reason set on other rank only)");
         fflush(stdout);
     }
-    gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
-    MPI_Finalize();
-    exit(1);                  /* small fixed nonzero; full code/reason printed above */
+    gizmo_clean_exit(1);      /* small fixed nonzero; full code/reason printed above */
 }
 
 /* The reviewed last-resort termination (formerly gizmo_emergency_hold_reviewed,

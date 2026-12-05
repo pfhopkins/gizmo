@@ -63,6 +63,11 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 #include "../mesh/gpu_neighbor_list.h"   /* gx_touched_set_release at shutdown */
 #include "../gravity/gpu_gravity_tree.h" /* gpu_node_dirty_release at shutdown */
 #include "../gravity/gpu_topology_build.h" /* gpu_topology_build_release at shutdown */
+#include "../gravity/gpu_morton.h"       /* gpu_morton_release at shutdown */
+#include "../gravity/gpu_peano_walk.h"   /* gpu_peano_walk_release at shutdown */
+#ifdef TRANSPORT_SUBCYCLE
+#include "../core/transport_subcycle.h"  /* transport_substep_vsig_release at shutdown */
+#endif
 #include "../eos/eos_functions.h"
 #include "../eos/hydrogen_molecule_functions.h"
 #include "../core/timestep_functions.h"
@@ -2971,6 +2976,13 @@ int gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes)
 }
 void gizmo_kokkos_finalize(void)
 {
+    /* Idempotent: safe even if an early exit reaches here before init or twice. */
+    if(!Kokkos::is_initialized() || Kokkos::is_finalized()) { return; }
+
+    /* Drain all in-flight asynchronous device work before releasing any events,
+       execution-space instances, or raw Kokkos/CUDA allocations. */
+    Kokkos::fence("gizmo_kokkos_finalize");
+
     /* Persistent device-side state is handed back before Kokkos is torn down;
        finalizing with allocations still tracked is what this ordering avoids.
        This is the single chokepoint every shutdown path already routes through. */
@@ -2982,9 +2994,17 @@ void gizmo_kokkos_finalize(void)
     nlr_mode_d_packet_workspace_release();
     gx_top_leaf_map_release();
     gx_motion_target_release();
+    gpu_force_update_hmax_discard();
+    gpu_gravity_tree_release();
+    gpu_leaf_mirror_release();
+    gpu_morton_release();
+    gpu_peano_walk_release();
     gpu_node_dirty_release();
     gpu_topology_build_release();
     gizmo_gpu_copy_staging_release();
+#ifdef TRANSPORT_SUBCYCLE
+    transport_substep_vsig_release();
+#endif
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     hermite_ghost_table_release();
     let_foreign_leaf_id_release();

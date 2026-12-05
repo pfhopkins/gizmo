@@ -498,6 +498,17 @@ extern "C" void gpu_force_update_hmax_release(void)
     if(g_hmax_update_scratch) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hmax_update_scratch); g_hmax_update_scratch = NULL;}
 }
 
+/* Shutdown-only discard of the hmax scratch buffer without publishing mirrors or raising endrun. */
+extern "C" void gpu_force_update_hmax_discard(void)
+{
+    g_hmax_claim_list = NULL; g_hmax_claim_n = 0;
+    if(g_hmax_update_scratch) {
+        DomainList = NULL;
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hmax_update_scratch);
+        g_hmax_update_scratch = NULL;
+    }
+}
+
 extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_records)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();

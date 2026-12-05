@@ -582,14 +582,27 @@ struct DensitySpec {
             const double ConditionNumber_threshold = 10.0 * CONDITION_NUMBER_DANGER;
             const double trace_initial = NV_T_local[0][0] + NV_T_local[1][1] + NV_T_local[2][2];
             double conditioning_term_to_add = 1.05 * (trace_initial / NUMDIMS) / ConditionNumber_threshold;
-            double Tinv[3][3];
-            while (true) {
+            double Tinv[3][3] = {};
+            int conditioned = 0;
+            for (int cond_iter = 0; cond_iter < 200; ++cond_iter) {
                 ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
-                if (ConditionNumber < ConditionNumber_threshold) break;
+                if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; break; }
+                if (!(conditioning_term_to_add > 0) || !isfinite(conditioning_term_to_add)) break;
                 for (int k1 = 0; k1 < NUMDIMS; ++k1) {
                     NV_T_local[k1][k1] += conditioning_term_to_add;
                 }
                 conditioning_term_to_add *= 1.2;
+            }
+            if (!conditioned) {
+                ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
+                if (isfinite(ConditionNumber) && ConditionNumber < ConditionNumber_threshold) { conditioned = 1; }
+            }
+            if (!conditioned) {
+                for (int k1 = 0; k1 < 3; ++k1) { for (int k2 = 0; k2 < 3; ++k2) { Tinv[k1][k2] = 0.0; } }
+                printf("DensitySpec::after_iter: NV_T conditioning failed (trace=%g CN=%g task=%d i=%d)\n",
+                       trace_initial, ConditionNumber, this_task, i); KOKKOS_IF_ON_HOST((fflush(stdout);))
+                stop_code = 90001056;
+                return IterResult{IterStatus::Converged, h};
             }
 
 #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)

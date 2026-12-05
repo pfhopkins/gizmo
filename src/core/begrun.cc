@@ -3541,8 +3541,7 @@ void read_parameter_file(char *fname)
 
     if(errorFlag)
     {
-        MPI_Finalize();
-        exit(0);
+        gizmo_clean_exit(0);
     }
 
 
