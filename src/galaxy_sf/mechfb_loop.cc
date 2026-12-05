@@ -14,6 +14,7 @@
 #include <mpi.h>
 #include <cmath>
 #include <cstring>
+#include <new>
 #include <vector>
 #include <Kokkos_Core.hpp>
 
@@ -298,8 +299,9 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
     const int N = args.num_active;
     ctx.per_active_local = nullptr;
     if (N > 0) {
-        MechFBLocalIn *uvm = (MechFBLocalIn *)
-            gizmo_gpu_alloc_shared((size_t) N * sizeof(MechFBLocalIn), NULL);
+        MechFBLocalIn *uvm = ctx.host_only
+            ? new (std::nothrow) MechFBLocalIn[N]
+            : (MechFBLocalIn *) gizmo_gpu_alloc_shared((size_t) N * sizeof(MechFBLocalIn), NULL);
         if (!uvm) {
             ctx.populate_failed = 1;
             char msg[256];
@@ -327,8 +329,12 @@ void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
 void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
                                          DeviceContext& ctx) {
     if (ctx.per_active_local) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
-            const_cast<MechFBLocalIn *>(ctx.per_active_local));
+        if (ctx.host_only) {
+            delete[] const_cast<MechFBLocalIn *>(ctx.per_active_local);
+        } else {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
+                const_cast<MechFBLocalIn *>(ctx.per_active_local));
+        }
         ctx.per_active_local = nullptr;
     }
     auto *aux = static_cast<Aux*>(args.aux);
@@ -669,11 +675,8 @@ void MechFBSpec::reset_per_iter_device_context(
         std::memcpy(const_cast<MechFBLocalIn*>(ctx.per_active_local),
                     aux->host_locals_scratch.data(),
                     N * sizeof(MechFBLocalIn));
-        /* Backend hygiene: fence after host→SharedSpace copy so the freshly
-         * repacked per_active_local is visible to the next device launch
-         * (non-blocking with current backends but avoids backend-specific
-         * reordering ghosts later). */
-        Kokkos::fence();
+        /* Backend hygiene: fence after host→SharedSpace copy on device paths. */
+        if (!ctx.host_only) { Kokkos::fence(); }
     }
 
     /* Lazy d_gas_iter alloc/grow for this iter's ghost imports.

@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <cmath>
 #include <Kokkos_Core.hpp>
 
@@ -101,8 +102,13 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
     ctx.ismdc_uvm = nullptr;
 #endif
     ctx.wakeup_dirty_base = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
-    ctx.TimeBinActive_uvm = (int *) gizmo_gpu_alloc_shared(TIMEBINS * sizeof(int), NULL);
-    ctx.need_wakeup_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
+    if(ctx.host_only) {
+        ctx.TimeBinActive_uvm = new (std::nothrow) int[TIMEBINS];
+        ctx.need_wakeup_uvm = new (std::nothrow) int[1];
+    } else {
+        ctx.TimeBinActive_uvm = (int *) gizmo_gpu_alloc_shared(TIMEBINS * sizeof(int), NULL);
+        ctx.need_wakeup_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
+    }
     if(!ctx.TimeBinActive_uvm || !ctx.need_wakeup_uvm) {
         ctx.populate_failed = 1;
         gizmo_request_controlled_stop(7722,
@@ -131,9 +137,13 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
             }
         }
         const size_t ismdc_bytes = (size_t)args.num_active * n_ismdc * sizeof(double);
-        ctx.ismdc_uvm = (double *) gizmo_gpu_alloc_shared(ismdc_bytes, NULL);
-        if(ctx.ismdc_uvm) { memcpy(ctx.ismdc_uvm, ismdc_host, ismdc_bytes); }
-        delete[] ismdc_host;
+        if(ctx.host_only) {
+            ctx.ismdc_uvm = ismdc_host;
+        } else {
+            ctx.ismdc_uvm = (double *) gizmo_gpu_alloc_shared(ismdc_bytes, NULL);
+            if(ctx.ismdc_uvm) { memcpy(ctx.ismdc_uvm, ismdc_host, ismdc_bytes); }
+            delete[] ismdc_host;
+        }
         if(!ctx.ismdc_uvm) {
             ctx.populate_failed = 1;
             char msg[256];
@@ -154,17 +164,20 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     /* Allocated by populate_device_context on this same ctx; freed here. */
     if(ctx.ismdc_uvm) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.ismdc_uvm);
+        if(ctx.host_only) { delete[] ctx.ismdc_uvm; }
+        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.ismdc_uvm); }
         ctx.ismdc_uvm = nullptr;
     }
 #endif
     if(ctx.need_wakeup_uvm) {
         if(*ctx.need_wakeup_uvm) { NeedToWakeupParticles_local = 1; }
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm);
+        if(ctx.host_only) { delete[] ctx.need_wakeup_uvm; }
+        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.need_wakeup_uvm); }
         ctx.need_wakeup_uvm = nullptr;
     }
     if(ctx.TimeBinActive_uvm) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm);
+        if(ctx.host_only) { delete[] ctx.TimeBinActive_uvm; }
+        else              { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm); }
         ctx.TimeBinActive_uvm = nullptr;
     }
 }
