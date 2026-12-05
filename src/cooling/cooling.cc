@@ -1171,13 +1171,23 @@ Argument cv will return the specific heat capacity at constant volume du/dT
 #endif // CHIMES / EOS_SUBSTELLAR_ISM
 
 #ifndef CHIMES
+static KOKKOS_FUNCTION double CoolingRate_with_state(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingConvergedState *precomputed);
+
 /*  this function first computes the self-consistent temperature and abundance ratios, and then it calculates (heating rate-cooling rate)/n_h^2 in cgs units */
 KOKKOS_FUNCTION
 double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
 {
     double nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu; nH0_guess = DMAX(0,DMIN(1,1.-ne_guess/1.2));
+#if !defined(EOS_SUBSTELLAR_ISM)
+    struct PhysicsTablesView tables_view = cooling_owner_tables_view();
+    struct CoolingConvergedState conv_state;
+    conv_state.valid = 0;
+    double temp = convert_u_to_temp_with_state_impl(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell, &tables_view, &conv_state);
+    double Lambda = CoolingRate_with_state(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, conv_state.valid ? &conv_state : NULL);
+#else
     double temp = convert_u_to_temp(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell);
-    double Lambda = CoolingRate(log10(temp), rho, ne_guess, ne_eval, target, pp, cell);
+    double Lambda = CoolingRate_with_state(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, NULL);
+#endif
     return Lambda;
 }
 
@@ -1196,14 +1206,21 @@ extern FILE *fd;
 KOKKOS_FUNCTION
 double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
 {
+    return CoolingRate_with_state(logT, rho, n_elec_guess, n_elec_eval, target, pp, cell, NULL);
+}
+
+static KOKKOS_FUNCTION
+double CoolingRate_with_state(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const struct CoolingConvergedState *precomputed)
+{
     double n_elec=n_elec_guess, nH0, nHe0, nHp, nHep, nHepp, mu; /* ionization states [computed below] */
     double Lambda, Heat, LambdaFF, LambdaCompton, LambdaExc, LambdaExcH0, LambdaExcHep, LambdaIon, LambdaIonH0, LambdaIonHe0, LambdaIonHep;
     double LambdaRec, LambdaRecHp, LambdaRecHep, LambdaRecHepp, LambdaRecHepd, T, T_cmb_radeff, shieldfac, LambdaMol, LambdaMetal, LambdaNeb, LambdaPElec, LambdaDust, Heat_Ion_from_UVB, Heat_Ion_from_RHD;
     double nHcgs = HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS;	/* hydrogen number dens in cgs units */
     Lambda=0; Heat=0; LambdaMol=0; LambdaFF=0; LambdaRec=0; LambdaExc=0; LambdaIon=0; LambdaMetal=0; LambdaNeb=0; LambdaCompton=0; LambdaPElec=0; LambdaDust=0; Heat_Ion_from_UVB=0; Heat_Ion_from_RHD=0; /* make sure these are all initialized to zero */
+    volatile int use_pre = (precomputed && precomputed->valid && isfinite(rho) && logT > CoolTables.Tmin && logT < CoolTables.Tmax && logT == precomputed->logT) ? 1 : 0;
     if(logT <= CoolTables.Tmin) {logT = CoolTables.Tmin + 0.5 * CoolTables.deltaT;}	/* floor at CoolTables.Tmin */
     if(!isfinite(rho)) {return 0;}
-    T = pow(10.0, logT);
+    T = use_pre ? precomputed->T_lin : pow(10.0, logT);
     T_cmb_radeff = get_background_radiation_temperature_for_emission_corrections(target, cell); /* CMB temperature, used below */
 
     /* some blocks below to define useful variables before calculation of cooling rates: */
@@ -1222,8 +1239,8 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
         int k; for(k=0;k<NUM_METAL_SPECIES;k++) {Z[k]=All.SolarAbundances[k];}
     }
 #endif
-    double local_gammamultiplier = return_local_gammamultiplier(target, cell);
-    shieldfac = return_uvb_shieldfac(target, local_gammamultiplier*CoolTables.gJH0/1.0e-12, nHcgs, logT, cell);
+    double local_gammamultiplier = use_pre ? precomputed->local_gammamultiplier : return_local_gammamultiplier(target, cell);
+    shieldfac = use_pre ? precomputed->shieldfac : return_uvb_shieldfac(target, local_gammamultiplier*CoolTables.gJH0/1.0e-12, nHcgs, logT, cell);
     
 #if defined(COOL_LOW_TEMPERATURES)
     double Tdust = 30.; /* set variables needed for dust heating/cooling. if dust cooling not calculated, default to 0 */
@@ -1242,7 +1259,13 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
     if(logT < CoolTables.Tmax)
     {
         /* get ionization states for H and He with associated ionization, collision, recombination, and free-free heating/cooling */
-        Lambda += find_abundances_and_rates(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell); /* adds all of these to our running total for cooling */
+        if(use_pre) {
+            n_elec = precomputed->n_elec; nH0 = precomputed->nH0; nHp = precomputed->nHp;
+            nHe0 = precomputed->nHe0; nHep = precomputed->nHep; nHepp = precomputed->nHepp; mu = precomputed->mu;
+            Lambda += cooling_rates_from_converged_state(precomputed, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF);
+        } else {
+            Lambda += find_abundances_and_rates(logT, rho, target, shieldfac, 1, &n_elec, &nH0, &nHp, &nHe0, &nHep, &nHepp, &mu, &LambdaExc, &LambdaIon, &LambdaRec, &LambdaFF, pp, cell); /* adds all of these to our running total for cooling */
+        }
         *n_elec_eval = n_elec; /* save this value for the output cycle */
         LambdaCompton = evaluate_Compton_heating_cooling_rate(target,T,nHcgs,n_elec,shieldfac, cell); /* note this can have either sign: heating or cooling */
         if(LambdaCompton > 0) {Lambda += LambdaCompton;}

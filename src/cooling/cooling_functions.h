@@ -97,12 +97,50 @@ double return_uvb_shieldfac(int target, double gamma_12, double nHcgs, double lo
 /* ================================================================
    find_abundances_and_rates — ionization equilibrium solver
    ================================================================ */
+struct CoolingConvergedState {
+    double logT, T_lin, shieldfac, local_gammamultiplier;
+    double aHp, aHep, aHepp, ad, geH0, geHe0, geHep, bH0, bHep, bff;
+    double n_elec, nH0, nHp, nHe0, nHep, nHepp, mu;
+    int valid;
+};
+
 KOKKOS_INLINE_FUNCTION
-double find_abundances_and_rates_impl(double logT, double rho, int target, double shieldfac, int return_cooling_mode,
+double cooling_rates_from_converged_state(const struct CoolingConvergedState *st,
+                                          double *LambdaExc_return, double *LambdaIon_return,
+                                          double *LambdaRec_return, double *LambdaFF_return)
+{
+    const double n_elec = st->n_elec, nH0 = st->nH0, nHp = st->nHp;
+    const double nHe0 = st->nHe0, nHep = st->nHep, nHepp = st->nHepp;
+    double LambdaExcH0 = st->bH0 * n_elec * nH0;
+    double LambdaExcHep = st->bHep * n_elec * nHep;
+    double LambdaExc = LambdaExcH0 + LambdaExcHep;
+
+    double LambdaIonH0 = 2.18e-11 * st->geH0 * n_elec * nH0;
+    double LambdaIonHe0 = 3.94e-11 * st->geHe0 * n_elec * nHe0;
+    double LambdaIonHep = 8.72e-11 * st->geHep * n_elec * nHep;
+    double LambdaIon = LambdaIonH0 + LambdaIonHe0 + LambdaIonHep;
+
+    double LambdaRecHp = 1.036e-16 * st->T_lin * n_elec * (st->aHp * nHp);
+    double LambdaRecHep = 1.036e-16 * st->T_lin * n_elec * (st->aHep * nHep);
+    double LambdaRecHepp = 1.036e-16 * st->T_lin * n_elec * (st->aHepp * nHepp);
+    double LambdaRecHepd = 6.526e-11 * st->ad * n_elec * nHep;
+    double LambdaRec = LambdaRecHp + LambdaRecHep + LambdaRecHepp + LambdaRecHepd;
+
+    double LambdaFF = st->bff * (nHp + nHep + 4 * nHepp) * n_elec;
+    double Lambda = LambdaExc + LambdaIon + LambdaRec + LambdaFF;
+
+    *LambdaExc_return = LambdaExc; *LambdaIon_return = LambdaIon; *LambdaRec_return = LambdaRec; *LambdaFF_return = LambdaFF;
+    return Lambda;
+}
+
+KOKKOS_INLINE_FUNCTION
+double find_abundances_and_rates_core_impl(double logT, double rho, int target, double shieldfac, int return_cooling_mode,
                                  double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess,
                                  double *mu_guess, double *LambdaExc_return, double *LambdaIon_return, double *LambdaRec_return, double *LambdaFF_return,
-                                 struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables)
+                                 struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables,
+                                 struct CoolingConvergedState *state_out)
 {
+    if(state_out) {state_out->valid = 0;}
     int j, jp, niter;
     double Tlow, Thi, flow, fhi, t, gJH0ne, gJHe0ne, gJHepne, logT_input, rho_input, ne_input, neold, nenew;
     double bH0, bHep, bff, aHp, aHep, aHepp, ad, geH0, geHe0, geHep, EPSILON_SMALL=1.e-40;
@@ -341,30 +379,40 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
 #endif
     }
 
+    if(state_out) {
+        state_out->logT = logT; state_out->T_lin = T_lin;
+        state_out->shieldfac = shieldfac; state_out->local_gammamultiplier = local_gammamultiplier;
+        state_out->aHp = aHp; state_out->aHep = aHep; state_out->aHepp = aHepp; state_out->ad = ad;
+        state_out->geH0 = geH0; state_out->geHe0 = geHe0; state_out->geHep = geHep;
+        state_out->bH0 = bH0; state_out->bHep = bHep; state_out->bff = bff;
+        state_out->n_elec = n_elec; state_out->nH0 = nH0; state_out->nHp = nHp;
+        state_out->nHe0 = nHe0; state_out->nHep = nHep; state_out->nHepp = nHepp; state_out->mu = *mu_guess;
+        state_out->valid = 1;
+    }
+
     if(return_cooling_mode==1)
     {
-        double LambdaExcH0 = bH0 * n_elec * nH0;
-        double LambdaExcHep = bHep * n_elec * nHep;
-        double LambdaExc = LambdaExcH0 + LambdaExcHep;
-
-        double LambdaIonH0 = 2.18e-11 * geH0 * n_elec * nH0;
-        double LambdaIonHe0 = 3.94e-11 * geHe0 * n_elec * nHe0;
-        double LambdaIonHep = 8.72e-11 * geHep * n_elec * nHep;
-        double LambdaIon = LambdaIonH0 + LambdaIonHe0 + LambdaIonHep;
-
-        double LambdaRecHp = 1.036e-16 * T_lin * n_elec * (aHp * nHp);
-        double LambdaRecHep = 1.036e-16 * T_lin * n_elec * (aHep * nHep);
-        double LambdaRecHepp = 1.036e-16 * T_lin * n_elec * (aHepp * nHepp);
-        double LambdaRecHepd = 6.526e-11 * ad * n_elec * nHep;
-        double LambdaRec = LambdaRecHp + LambdaRecHep + LambdaRecHepp + LambdaRecHepd;
-
-        double LambdaFF = bff * (nHp + nHep + 4 * nHepp) * n_elec;
-        double Lambda = LambdaExc + LambdaIon + LambdaRec + LambdaFF;
-
-        *LambdaExc_return = LambdaExc; *LambdaIon_return = LambdaIon; *LambdaRec_return = LambdaRec; *LambdaFF_return = LambdaFF;
-        return Lambda;
+        struct CoolingConvergedState st_local;
+        st_local.T_lin = T_lin;
+        st_local.aHp = aHp; st_local.aHep = aHep; st_local.aHepp = aHepp; st_local.ad = ad;
+        st_local.geH0 = geH0; st_local.geHe0 = geHe0; st_local.geHep = geHep;
+        st_local.bH0 = bH0; st_local.bHep = bHep; st_local.bff = bff;
+        st_local.n_elec = n_elec; st_local.nH0 = nH0; st_local.nHp = nHp;
+        st_local.nHe0 = nHe0; st_local.nHep = nHep; st_local.nHepp = nHepp;
+        return cooling_rates_from_converged_state(&st_local, LambdaExc_return, LambdaIon_return, LambdaRec_return, LambdaFF_return);
     }
     return 0;
+}
+
+KOKKOS_INLINE_FUNCTION
+double find_abundances_and_rates_impl(double logT, double rho, int target, double shieldfac, int return_cooling_mode,
+                                 double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess,
+                                 double *mu_guess, double *LambdaExc_return, double *LambdaIon_return, double *LambdaRec_return, double *LambdaFF_return,
+                                 struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables)
+{
+    return find_abundances_and_rates_core_impl(logT, rho, target, shieldfac, return_cooling_mode,
+        ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess,
+        LambdaExc_return, LambdaIon_return, LambdaRec_return, LambdaFF_return, pp, cell, tables, NULL);
 }
 
 
@@ -473,11 +521,15 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne, doub
 #else /* !EOS_SUBSTELLAR_ISM: default convert_u_to_temp */
 
 KOKKOS_INLINE_FUNCTION
-double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, double *mu_guess, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables)
+double convert_u_to_temp_with_state_impl(double u, double rho, int target, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, double *mu_guess, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables, struct CoolingConvergedState *state_out)
 {
+    if(state_out) {state_out->valid = 0;}
     int iter = 0;
     double temp, temp_old, temp_old_old = 0, temp_new, prefac_fun_old, prefac_fun, fac, err_old, err_new, T_bracket_errneg = 0, T_bracket_errpos = 0, T_bracket_min = 0, T_bracket_max = 1.e20, bracket_sign = 0, Lambda_filler = 0;
     double u_input = u, rho_input = rho, temp_guess;
+    double last_eval_temp = -1.0;
+    struct CoolingConvergedState last_st;
+    last_st.valid = 0;
     double T_0 = u * PROTONMASS_CGS / BOLTZMANN_CGS;
     double gamma_minus1 = (target >= 0 ? cell[target].gamma_eos_value() : GAMMA_DEFAULT) - 1.;
     temp_guess = gamma_minus1 * T_0;
@@ -491,7 +543,8 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
     {
         prefac_fun_old = prefac_fun;
         err_old = err_new;
-        find_abundances_and_rates_impl(log10(temp), rho, target, -1, 0, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, &Lambda_filler, &Lambda_filler, &Lambda_filler, &Lambda_filler, pp, cell, tables);
+        last_eval_temp = temp;
+        find_abundances_and_rates_core_impl(log10(temp), rho, target, -1, 0, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, &Lambda_filler, &Lambda_filler, &Lambda_filler, &Lambda_filler, pp, cell, tables, state_out ? &last_st : NULL);
         gamma_minus1 = (target >= 0 ? cell[target].gamma_eos_value() : GAMMA_DEFAULT) - 1.;
         prefac_fun = gamma_minus1 * (*mu_guess);
         temp_old = temp;
@@ -543,7 +596,20 @@ double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess
 
     if(temp<=0) temp=pow(10.0,tables->cooling->Tmin);
     if(log10(temp)<tables->cooling->Tmin) temp=pow(10.0,tables->cooling->Tmin);
+    if(state_out) {
+        if(last_st.valid && temp == last_eval_temp && last_st.logT > tables->cooling->Tmin && last_st.logT < tables->cooling->Tmax) {
+            *state_out = last_st;
+        } else {
+            state_out->valid = 0;
+        }
+    }
     return temp;
+}
+
+KOKKOS_INLINE_FUNCTION
+double convert_u_to_temp_impl(double u, double rho, int target, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, double *mu_guess, struct particle_data *pp, struct gas_cell_data *cell, const struct PhysicsTablesView *tables)
+{
+    return convert_u_to_temp_with_state_impl(u, rho, target, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, pp, cell, tables, NULL);
 }
 #endif /* EOS_SUBSTELLAR_ISM vs default */
 
