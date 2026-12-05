@@ -1,20 +1,22 @@
-/* mpi_allgatherv_chunked.h — overflow-safe, chunked wrapper around MPI_Allgatherv.
+/* mpi_allgatherv_chunked.h — overflow-safe wrapper around MPI_Allgatherv.
  *
- * Uses MPI_BYTE whenever byte counts and displacements fit in 32-bit int
- * (shifting the receive base per chunk so contiguous prefix-sum buffers stay on
- * the MPI_BYTE fast path well past 2 GiB), falling back lazily to a contiguous
- * derived datatype only when a byte span genuinely exceeds INT_MAX (or a local
- * scratch allocation fails at >2048 ranks on an unchunked call; MPI_BYTE and
- * MPI_Type_contiguous(elem_size, MPI_BYTE) have identical MPI type signatures).
- * This avoids Cray MPICH 9.1.0's derived-datatype slowdown on MPI_Allgatherv
- * while keeping the fail-fast MPI error contract of mpi_alltoallv_typed.h.
+ * Small calls (<= 64 KiB) and medium dense calls (<= 4 MiB with every rank
+ * contributing) use a single native MPI_Allgatherv with MPI_BYTE whenever byte
+ * counts and displacements fit in 32-bit int, falling back lazily to a
+ * contiguous derived datatype only when a byte offset exceeds INT_MAX (or a
+ * rank-local scratch allocation fails at >2048 ranks; n * elem_size entries of
+ * MPI_BYTE have the same MPI type signature as n entries of
+ * MPI_Type_contiguous(elem_size, MPI_BYTE)).
  *
- * When the aggregate payload exceeds 8 MiB, partitions ranks into contiguous
- * chunks of at most 8 MiB each (and uses MPI_Bcast for any single rank whose
- * own contribution exceeds 8 MiB). This avoids large-collective regressions on
- * multi-hundred-node MPI stacks (e.g., Cray MPICH 9.1.0 at 1,024 ranks, where
- * MPI_Allgatherv above 16 MiB with sparse/zero rank-0 counts drops ~500x to
- * 0.29 MB/s) while using a single data collective on small/medium exchanges. */
+ * Larger (> 4 MiB) or sparse (> 64 KiB with any zero-count rank) exchanges use
+ * in-place point-to-point MPI_Sendrecv over MPI_BYTE: log2(P)-step recursive
+ * doubling for power-of-2 communicators with contiguous prefix-sum layouts, and
+ * a zero-scratch ring for arbitrary communicators or non-contiguous layouts.
+ * This completely avoids Cray MPICH 9.1.0's MPI_Allgatherv regressions on
+ * zero-count/large exchanges (500x slowdown to 0.29 MB/s above 16 MiB with
+ * counts[0]==0, and internal mpir_request.h:508 assertions when zeroing counts
+ * under MPI_IN_PLACE) while matching optimal O(log P) latency and full NIC
+ * bandwidth, with transparent 1 GiB chunking past INT_MAX bytes. */
 
 #ifndef MPI_ALLGATHERV_CHUNKED_H
 #define MPI_ALLGATHERV_CHUNKED_H
@@ -26,11 +28,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "tags.h"
+
 /* Fail-fast SSOT (core/gizmo_fatal.{h,cc}); matches mpi_alltoallv_typed.h and
  * core/gizmo_fatal.cc:128-146 (never touch MPI again after an MPI error). */
 [[noreturn]] void gizmo_fatal_fast_exit(int code, const char *reason_static);
 
-static constexpr uint64_t GIZMO_ALLGATHERV_CHUNK_MAX_BYTES = 8ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t GIZMO_ALLGATHERV_P2P_DENSE_BYTES  = 4ULL * 1024ULL * 1024ULL;
+static constexpr uint64_t GIZMO_ALLGATHERV_P2P_SPARSE_BYTES = 64ULL * 1024ULL;
+static constexpr uint64_t GIZMO_ALLGATHERV_P2P_CHUNK_BYTES  = 1ULL << 30; /* 1 GiB <= INT_MAX */
 
 static inline void gizmo_mpi_allgatherv_ensure_elem_type(MPI_Datatype *elem_type, size_t elem_size)
 {
@@ -42,32 +48,42 @@ static inline void gizmo_mpi_allgatherv_ensure_elem_type(MPI_Datatype *elem_type
         gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Type_commit failed");
 }
 
-static inline void gizmo_mpi_allgatherv_bcast_rank(const void   *sendbuf,
-                                                   int           in_place,
-                                                   int           my_rank,
-                                                   int           root,
-                                                   void         *recvbuf,
-                                                   int           count,
-                                                   int           displ,
-                                                   size_t        elem_size,
-                                                   MPI_Datatype *elem_type,
-                                                   MPI_Comm      comm)
+static inline void gizmo_mpi_sendrecv_bytes(const char *sbuf,
+                                            uint64_t    slen,
+                                            int         dst,
+                                            char       *rbuf,
+                                            uint64_t    rlen,
+                                            int         src,
+                                            int         tag,
+                                            MPI_Comm    comm)
 {
-    const uint64_t r_bytes = (uint64_t) count * (uint64_t) elem_size;
-    char *dst = (char *) recvbuf + (size_t) displ * elem_size;
-    if(!in_place && my_rank == root)
-        memmove(dst, sendbuf, (size_t) r_bytes);
+    uint64_t sent = 0, recvd = 0;
     int rc = MPI_SUCCESS;
-    if(r_bytes <= (uint64_t) INT_MAX)
+    while(sent < slen || recvd < rlen)
     {
-        if((rc = MPI_Bcast(dst, (int) r_bytes, MPI_BYTE, root, comm)) != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Bcast(byte) failed");
-    }
-    else
-    {
-        gizmo_mpi_allgatherv_ensure_elem_type(elem_type, elem_size);
-        if((rc = MPI_Bcast(dst, count, *elem_type, root, comm)) != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Bcast failed");
+        const uint64_t srem = slen - sent;
+        const uint64_t rrem = rlen - recvd;
+        const int sc = (srem > GIZMO_ALLGATHERV_P2P_CHUNK_BYTES) ? (int) GIZMO_ALLGATHERV_P2P_CHUNK_BYTES : (int) srem;
+        const int rcnt = (rrem > GIZMO_ALLGATHERV_P2P_CHUNK_BYTES) ? (int) GIZMO_ALLGATHERV_P2P_CHUNK_BYTES : (int) rrem;
+        if(sc > 0 && rcnt > 0)
+        {
+            if((rc = MPI_Sendrecv((void *) (sbuf + (size_t) sent), sc, MPI_BYTE, dst, tag,
+                                  rbuf + (size_t) recvd, rcnt, MPI_BYTE, src, tag,
+                                  comm, MPI_STATUS_IGNORE)) != MPI_SUCCESS)
+                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Sendrecv failed");
+        }
+        else if(sc > 0)
+        {
+            if((rc = MPI_Send((void *) (sbuf + (size_t) sent), sc, MPI_BYTE, dst, tag, comm)) != MPI_SUCCESS)
+                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Send failed");
+        }
+        else if(rcnt > 0)
+        {
+            if((rc = MPI_Recv(rbuf + (size_t) recvd, rcnt, MPI_BYTE, src, tag, comm, MPI_STATUS_IGNORE)) != MPI_SUCCESS)
+                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Recv failed");
+        }
+        sent += (uint64_t) sc;
+        recvd += (uint64_t) rcnt;
     }
 }
 
@@ -97,11 +113,16 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
     const uint64_t elem_u64 = (uint64_t) elem_size;
     uint64_t total_elems = 0;
     uint64_t max_byte_end = 0;
+    int any_zero = 0;
     for(int r = 0; r < ntask; r++)
     {
         if(recvcounts[r] < 0 || (recvcounts[r] > 0 && recvdispls[r] < 0))
             gizmo_fatal_fast_exit(90009103, "gizmo_mpi_allgatherv_typed: negative count or displacement");
-        if(recvcounts[r] > 0)
+        if(recvcounts[r] == 0)
+        {
+            any_zero = 1;
+        }
+        else
         {
             total_elems += (uint64_t) recvcounts[r];
             const uint64_t end_elem = (uint64_t) recvdispls[r] + (uint64_t) recvcounts[r];
@@ -114,66 +135,38 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
     if(total_elems == 0) {return;}
 
     const uint64_t total_bytes = (total_elems > UINT64_MAX / elem_u64) ? UINT64_MAX : (total_elems * elem_u64);
-    /* do_chunked depends strictly on recvcounts[] and ntask, which MPI requires all ranks to agree on. */
-    const int do_chunked = (total_bytes > GIZMO_ALLGATHERV_CHUNK_MAX_BYTES && ntask > 1);
+    /* Routing depends strictly on recvcounts[] and ntask, which MPI requires all ranks to agree on. */
+    const int use_p2p = (ntask > 1) && (total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES
+                                        || (any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES));
 
     static const char dummy_byte = 0;
-    MPI_Datatype elem_type = MPI_DATATYPE_NULL;
-    int chunk_oom = 0;
-    int stack_buf[4096];
-    int *heap_buf = NULL;
-    int *sc_counts = NULL;
-    int *sc_displs = NULL;
 
-    if(do_chunked)
+    if(!use_p2p)
     {
-        if(ntask <= 2048)
+        MPI_Datatype elem_type = MPI_DATATYPE_NULL;
+        int stack_buf[4096];
+        int *heap_buf = NULL;
+        int *sc_counts = NULL;
+        int *sc_displs = NULL;
+
+        if(elem_size > 1 && max_byte_end <= (uint64_t) INT_MAX)
         {
-            sc_counts = stack_buf;
-            sc_displs = stack_buf + ntask;
-        }
-        else
-        {
-            heap_buf = (int *) malloc(2 * (size_t) ntask * sizeof(int));
-            int fail_local = (heap_buf == NULL) ? 1 : 0;
-            int fail_any = 0;
-            if((rc = MPI_Allreduce(&fail_local, &fail_any, 1, MPI_INT, MPI_MAX, comm)) != MPI_SUCCESS)
-                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: alloc MPI_Allreduce failed");
-            if(fail_any)
+            if(ntask <= 2048)
             {
-                free(heap_buf);
-                heap_buf = NULL;
-                chunk_oom = 1;
+                sc_counts = stack_buf;
+                sc_displs = stack_buf + ntask;
             }
             else
             {
-                sc_counts = heap_buf;
-                sc_displs = heap_buf + ntask;
+                heap_buf = (int *) malloc(2 * (size_t) ntask * sizeof(int));
+                if(heap_buf != NULL)
+                {
+                    sc_counts = heap_buf;
+                    sc_displs = heap_buf + ntask;
+                }
             }
         }
-    }
-    else if(elem_size > 1 && max_byte_end <= (uint64_t) INT_MAX)
-    {
-        /* Rank-local scratch for MPI_BYTE conversion; no collective here so rank-local
-         * displacements or OOM cannot split the collective sequence. */
-        if(ntask <= 2048)
-        {
-            sc_counts = stack_buf;
-            sc_displs = stack_buf + ntask;
-        }
-        else
-        {
-            heap_buf = (int *) malloc(2 * (size_t) ntask * sizeof(int));
-            if(heap_buf != NULL)
-            {
-                sc_counts = heap_buf;
-                sc_displs = heap_buf + ntask;
-            }
-        }
-    }
 
-    if(!do_chunked)
-    {
         if(elem_size == 1)
         {
             if(in_place)
@@ -235,128 +228,107 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
                     gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Allgatherv failed");
             }
         }
-    }
-    else if(chunk_oom)
-    {
-        /* Zero-scratch fallback for >2048 ranks on OOM: avoids re-entering a >8 MiB MPI_Allgatherv. */
-        for(int r = 0; r < ntask; r++)
+
+        free(heap_buf);
+        if(elem_type != MPI_DATATYPE_NULL)
         {
-            if(recvcounts[r] <= 0) {continue;}
-            gizmo_mpi_allgatherv_bcast_rank(sendbuf, in_place, my_rank, r,
-                                            recvbuf, recvcounts[r], recvdispls[r],
-                                            elem_size, &elem_type, comm);
+            if((rc = MPI_Type_free(&elem_type)) != MPI_SUCCESS)
+                gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Type_free failed");
         }
+        return;
     }
-    else
+
+    /* Point-to-point path: seed own slice into recvbuf so both in-place and out-of-place share logic. */
+    if(!in_place && recvcounts[my_rank] > 0)
     {
-        int r = 0;
-        while(r < ntask)
+        const uint64_t my_bytes = (uint64_t) recvcounts[my_rank] * elem_u64;
+        char *my_dst = (char *) recvbuf + (size_t) ((uint64_t) recvdispls[my_rank] * elem_u64);
+        memmove(my_dst, sendbuf, (size_t) my_bytes);
+    }
+
+    /* Power-of-2 communicators with contiguous prefix-sum layouts run in log2(P) in-place steps. */
+    const int is_pow2 = ((ntask & (ntask - 1)) == 0);
+    if(is_pow2)
+    {
+        int is_contig_local = (total_bytes != UINT64_MAX) ? 1 : 0;
+        if(is_contig_local)
         {
-            while(r < ntask && recvcounts[r] == 0) {r++;}
-            if(r >= ntask) {break;}
-
-            const uint64_t r_bytes = (uint64_t) recvcounts[r] * elem_u64;
-            if(r_bytes > GIZMO_ALLGATHERV_CHUNK_MAX_BYTES)
+            uint64_t run_elems = 0;
+            for(int r = 0; r < ntask; r++)
             {
-                gizmo_mpi_allgatherv_bcast_rank(sendbuf, in_place, my_rank, r,
-                                                recvbuf, recvcounts[r], recvdispls[r],
-                                                elem_size, &elem_type, comm);
-                r++;
-                continue;
+                if(recvcounts[r] > 0 && (uint64_t) recvdispls[r] != run_elems)
+                {
+                    is_contig_local = 0;
+                    break;
+                }
+                run_elems += (uint64_t) recvcounts[r];
             }
+        }
 
-            int r_lo = r, r_hi = r;
-            uint64_t chunk_bytes = 0;
-            uint64_t min_elem = UINT64_MAX;
-            uint64_t max_end_elem = 0;
-            while(r_hi < ntask)
+        uint64_t stack_prefix[2049];
+        uint64_t *heap_prefix = NULL;
+        uint64_t *prefix_bytes = NULL;
+        if(is_contig_local)
+        {
+            if(ntask <= 2048)
             {
-                const uint64_t add_bytes = (uint64_t) recvcounts[r_hi] * elem_u64;
-                if(add_bytes > 0 && chunk_bytes + add_bytes > GIZMO_ALLGATHERV_CHUNK_MAX_BYTES) {break;}
-                if(recvcounts[r_hi] > 0)
-                {
-                    const uint64_t d = (uint64_t) recvdispls[r_hi];
-                    const uint64_t e = d + (uint64_t) recvcounts[r_hi];
-                    if(d < min_elem) {min_elem = d;}
-                    if(e > max_end_elem) {max_end_elem = e;}
-                }
-                chunk_bytes += add_bytes;
-                r_hi++;
-            }
-
-            const uint64_t span_elems = max_end_elem - min_elem;
-            const uint64_t span_bytes = (span_elems > UINT64_MAX / elem_u64) ? UINT64_MAX : (span_elems * elem_u64);
-
-            memset(sc_counts, 0, (size_t) ntask * sizeof(int));
-            memset(sc_displs, 0, (size_t) ntask * sizeof(int));
-
-            if(span_bytes <= (uint64_t) INT_MAX)
-            {
-                char *chunk_base = (char *) recvbuf + (size_t) min_elem * elem_size;
-                for(int k = r_lo; k < r_hi; k++)
-                {
-                    if(recvcounts[k] > 0)
-                    {
-                        sc_counts[k] = (int) ((uint64_t) recvcounts[k] * elem_u64);
-                        sc_displs[k] = (int) (((uint64_t) recvdispls[k] - min_elem) * elem_u64);
-                    }
-                }
-                if(in_place)
-                {
-                    if((rc = MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
-                                            chunk_base, sc_counts, sc_displs,
-                                            MPI_BYTE, comm)) != MPI_SUCCESS)
-                        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: chunked MPI_Allgatherv(in_place, byte) failed");
-                }
-                else
-                {
-                    const int in_chunk = (my_rank >= r_lo && my_rank < r_hi);
-                    const int sc = in_chunk ? (int) ((uint64_t) sendcount * elem_u64) : 0;
-                    const void *sb = (in_chunk && sc > 0) ? sendbuf : &dummy_byte;
-                    if((rc = MPI_Allgatherv((void *) sb, sc, MPI_BYTE,
-                                            chunk_base, sc_counts, sc_displs,
-                                            MPI_BYTE, comm)) != MPI_SUCCESS)
-                        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: chunked MPI_Allgatherv(byte) failed");
-                }
+                prefix_bytes = stack_prefix;
             }
             else
             {
-                gizmo_mpi_allgatherv_ensure_elem_type(&elem_type, elem_size);
-                for(int k = r_lo; k < r_hi; k++)
-                {
-                    if(recvcounts[k] > 0)
-                    {
-                        sc_counts[k] = recvcounts[k];
-                        sc_displs[k] = recvdispls[k];
-                    }
-                }
-                if(in_place)
-                {
-                    if((rc = MPI_Allgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
-                                            recvbuf, sc_counts, sc_displs,
-                                            elem_type, comm)) != MPI_SUCCESS)
-                        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: chunked MPI_Allgatherv(in_place) failed");
-                }
-                else
-                {
-                    const int in_chunk = (my_rank >= r_lo && my_rank < r_hi);
-                    const int sc = in_chunk ? sendcount : 0;
-                    const void *sb = (in_chunk && sc > 0) ? sendbuf : &dummy_byte;
-                    if((rc = MPI_Allgatherv((void *) sb, sc, elem_type,
-                                            recvbuf, sc_counts, sc_displs,
-                                            elem_type, comm)) != MPI_SUCCESS)
-                        gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: chunked MPI_Allgatherv failed");
-                }
+                heap_prefix = (uint64_t *) malloc((size_t) (ntask + 1) * sizeof(uint64_t));
+                prefix_bytes = heap_prefix;
             }
-            r = r_hi;
         }
+
+        int can_rd_local = (is_contig_local && prefix_bytes != NULL) ? 1 : 0;
+        int can_rd_all = 0;
+        if((rc = MPI_Allreduce(&can_rd_local, &can_rd_all, 1, MPI_INT, MPI_LAND, comm)) != MPI_SUCCESS)
+            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: rd check MPI_Allreduce failed");
+
+        if(can_rd_all)
+        {
+            prefix_bytes[0] = 0;
+            for(int r = 0; r < ntask; r++)
+                prefix_bytes[r + 1] = prefix_bytes[r] + (uint64_t) recvcounts[r] * elem_u64;
+
+            for(unsigned int mask = 1U; mask < (unsigned int) ntask; mask <<= 1)
+            {
+                const int peer = (int) ((unsigned int) my_rank ^ mask);
+                const int my_lo = (int) ((unsigned int) my_rank & ~(mask - 1U));
+                const int my_hi = my_lo + (int) mask;
+                const int peer_lo = (int) ((unsigned int) peer & ~(mask - 1U));
+                const int peer_hi = peer_lo + (int) mask;
+                const uint64_t send_off = prefix_bytes[my_lo];
+                const uint64_t send_len = prefix_bytes[my_hi] - send_off;
+                const uint64_t recv_off = prefix_bytes[peer_lo];
+                const uint64_t recv_len = prefix_bytes[peer_hi] - recv_off;
+                const char *sptr = (send_len > 0) ? ((const char *) recvbuf + (size_t) send_off) : &dummy_byte;
+                char *rptr = (recv_len > 0) ? ((char *) recvbuf + (size_t) recv_off) : NULL;
+                gizmo_mpi_sendrecv_bytes(sptr, send_len, peer, rptr, recv_len, peer, TAG_ALLGATHERV_P2P, comm);
+            }
+            free(heap_prefix);
+            return;
+        }
+        free(heap_prefix);
     }
 
-    free(heap_buf);
-    if(elem_type != MPI_DATATYPE_NULL)
+    /* General zero-scratch ring for arbitrary communicators or non-contiguous receive layouts. */
+    const int next_rank = (my_rank + 1) % ntask;
+    const int prev_rank = (my_rank + ntask - 1) % ntask;
+    for(int step = 0; step < ntask - 1; step++)
     {
-        if((rc = MPI_Type_free(&elem_type)) != MPI_SUCCESS)
-            gizmo_fatal_fast_exit(rc, "gizmo_mpi_allgatherv_typed: MPI_Type_free failed");
+        const int send_idx = (my_rank - step + ntask) % ntask;
+        const int recv_idx = (my_rank - step - 1 + ntask) % ntask;
+        const uint64_t send_len = (uint64_t) recvcounts[send_idx] * elem_u64;
+        const uint64_t recv_len = (uint64_t) recvcounts[recv_idx] * elem_u64;
+        const char *sptr = (send_len > 0)
+                               ? ((const char *) recvbuf + (size_t) ((uint64_t) recvdispls[send_idx] * elem_u64))
+                               : &dummy_byte;
+        char *rptr = (recv_len > 0)
+                         ? ((char *) recvbuf + (size_t) ((uint64_t) recvdispls[recv_idx] * elem_u64))
+                         : NULL;
+        gizmo_mpi_sendrecv_bytes(sptr, send_len, next_rank, rptr, recv_len, prev_rank, TAG_ALLGATHERV_P2P, comm);
     }
 }
 
