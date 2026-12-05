@@ -302,10 +302,10 @@ void verify_and_assign_local_mechfb_integrals(void)
     else
     {
         /* Fallback (tracker overflow > MECHFB_TOUCHED_CAP or tracker alloc refusal):
-         * when <= 4096 cells are kicked (e.g. tracker alloc refusal on a normal step),
-         * raise only those kicked indices via one gizmo_motion_bound_raise() call with
-         * no full owned-index scan; when > 4096 cells are kicked, feed tree-node bounds
-         * per chunk and perform a single whole-owned-index spatial update at the end. */
+         * when <= 4096 cells are kicked, raise only those kicked indices via one
+         * gizmo_motion_bound_raise() call; when > 4096 cells are kicked, stream each
+         * bounded chunk of kicked indices into the tree and spatial-index tiles and
+         * run one BVH propagation sweep after the last chunk (no full owned scan). */
         int kicked_buf[4096];
         int n_kicked = 0;
         int spilled_chunks = 0;
@@ -317,6 +317,7 @@ void verify_and_assign_local_mechfb_integrals(void)
                 if(n_kicked == 4096)
                 {
                     gravity_note_motion_bound(kicked_buf, n_kicked);
+                    gpu_step_sidx_raise_motion_chunk(kicked_buf, n_kicked);
                     n_kicked = 0;
                     spilled_chunks = 1;
                 }
@@ -329,8 +330,12 @@ void verify_and_assign_local_mechfb_integrals(void)
         }
         else
         {
-            if(n_kicked > 0) {gravity_note_motion_bound(kicked_buf, n_kicked);}
-            gpu_step_sidx_raise_motion_all_owned();
+            if(n_kicked > 0)
+            {
+                gravity_note_motion_bound(kicked_buf, n_kicked);
+                gpu_step_sidx_raise_motion_chunk(kicked_buf, n_kicked);
+            }
+            gpu_step_sidx_finish_motion_raise();
         }
     }
     return;

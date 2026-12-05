@@ -425,7 +425,7 @@ extern "C" int particle_staging_gather(struct ParticleStagingBatch *batch, const
      * so any already-enqueued particle copy completes before returning. If the
      * fence itself fails, device completion is unknown -> fail-fast per gizmo_fatal.h
      * rather than letting callers reuse/free buffers or run Kokkos::finalize(). */
-    try { Kokkos::DefaultExecutionSpace().fence("particle_staging_gather"); }
+    try { Kokkos::DefaultExecutionSpace().fence(); }
     catch(const std::exception &e) {
         char msg[256];
         snprintf(msg, sizeof(msg), "particle staging gather fence failed: %s", e.what());
@@ -448,7 +448,7 @@ extern "C" int particle_staging_scatter(struct ParticleStagingBatch *batch,
     const int copy_ok = particle_staging_d2h_async(batch);
     /* Drain even on partial copy failure so completion is guaranteed before returning.
      * Fence failure leaves completion unknown -> fail-fast per gizmo_fatal.h. */
-    try { Kokkos::DefaultExecutionSpace().fence("particle_staging_scatter"); }
+    try { Kokkos::DefaultExecutionSpace().fence(); }
     catch(const std::exception &e) {
         char msg[256];
         snprintf(msg, sizeof(msg), "particle staging scatter fence failed: %s", e.what());

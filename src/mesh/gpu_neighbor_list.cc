@@ -1591,7 +1591,7 @@ struct SidxRaiseRecord {
  * Returns 0; 1 when a member's motion is not finite, so nothing can bound it (the run is stopped); 2 when
  * the raise could not be staged.  Either way the segment no longer bounds its members and is marked to be
  * rebuilt by the next list build, which releases it. */
-static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, int what)
+static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, int what, int defer_bvh_sweep = 0)
 {
     gpu_index_segment_t *seg = &idx->owned;
     if(n <= 0 || !seg->valid) {return 0;}
@@ -1601,7 +1601,7 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
     const mode_b_radius_policy_t policy = idx->cache_radius_policy;
     const int refit = (what & SIDX_REFIT_REACH) != 0;
     const double touched_tiles = (n < seg->ntiles) ? (double) n : (double) seg->ntiles;
-    const int walk_paths = !refit && (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
+    const int walk_paths = !refit && !defer_bvh_sweep && (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
     /* The records are staged in chunks through one host and one device buffer, so a raise or refit over
      * every member costs a bounded amount of memory beside the segment, whatever the member count. */
     const int chunk = (n < SIDX_RAISE_CHUNK) ? n : SIDX_RAISE_CHUNK;
@@ -1695,7 +1695,7 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
         gizmo_gpu_check_last_error("sidx_raise_members", nk);
     }
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
-    if(!walk_paths) {sidx_widen_all_levels(seg);}
+    if(!walk_paths && !defer_bvh_sweep) {sidx_widen_all_levels(seg);}
     if(refit) {
         /* a band that fell makes a tile's size floor smaller, so its looseness is taken again */
         double w = 0;
@@ -1718,12 +1718,19 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     sidx_raise_members(idx, idx_host, n, SIDX_RAISE_MOTION);
 }
 
-void gpu_step_sidx_raise_motion_all_owned(void)
+void gpu_step_sidx_raise_motion_chunk(const int *idx_host, int n)
 {
     gpu_spatial_index_t *idx = &g_step_sidx;
-    if(!idx->owned.valid || idx->owned.source_count <= 0) {return;}
+    if(!idx->owned.valid || idx->owned.rebuild_needed || n <= 0 || !idx_host) {return;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    sidx_raise_members(idx, NULL, idx->owned.source_count, SIDX_RAISE_MOTION);
+    sidx_raise_members(idx, idx_host, n, SIDX_RAISE_MOTION, /*defer_bvh_sweep=*/1);
+}
+
+void gpu_step_sidx_finish_motion_raise(void)
+{
+    gpu_spatial_index_t *idx = &g_step_sidx;
+    if(!idx->owned.valid || idx->owned.rebuild_needed) {return;}
+    sidx_widen_all_levels(&idx->owned);
 }
 
 /* Hand back a list with no pairs, after a stop has already been requested.  It
