@@ -346,7 +346,7 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
     /* Extend SoA capacity to cover the foreign-node storage that currently exists,
      * [MaxNodes, MaxNodes+AllocatedForeignNodes).  The foreign node in slot `slot`
      * has absolute index TreeNodeIndexBase + MaxNodes + slot, so its SoA index is
-     * MaxNodes + slot (written by gpu_mirror_publish_imported_node).  That is the storage force_treeallocate reserved, until the
+     * MaxNodes + slot (written by gpu_mirror_publish_imported_batch).  That is the storage force_treeallocate reserved, until the
      * exchange counts an import larger than it and gpu_gravity_tree_grow_foreign extends
      * the mirror -- deliberately NOT the index ceiling MaxForeignNodes, which every rank
      * shares and which would reserve the whole run the worst rank's import. */
@@ -386,7 +386,7 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
  *
  * The field list below mirrors alloc_arrays_ entry for entry, including the #ifdef guards; the
  * two are kept adjacent so they can be read side by side.  Only the prefix already in use is
- * copied -- the foreign range is written by the install that follows (gpu_mirror_publish_imported_node).
+ * copied -- the foreign range is written by the install that follows (gpu_mirror_publish_imported_batch).
  * Returns 1 on success, 0 on failure. */
 extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int quiet)
 {
