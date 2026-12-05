@@ -590,6 +590,18 @@ void CR_initialize_multibin_quantities(void)
     }
     for(k=0;k<N_CR_PARTICLE_BINS;k++) {All.CR_global_min_rigidity_in_bin[k] = R0_bin_m[k]; All.CR_global_max_rigidity_in_bin[k] = R0_bin_p[k];} // set the variables we just defined
     for(k=0;k<N_CR_PARTICLE_BINS;k++) {All.CR_diffusion_coeff_bin_factor[k] = return_CRbin_beta_factor_at_rigidity(-1,k,All.CR_global_rigidity_at_bin_center[k]) * pow( All.CR_global_min_rigidity_in_bin[k]*All.CR_global_max_rigidity_in_bin[k] , 0.5 * 0.6 );} // quasi-empirical scaling of the diffusivity with rigidity, evaluated at the bin center (the geometric mean of the bin edges, hence the 0.5): used by diffusion_coefficient_constant
+    for(k=0;k<N_CR_PARTICLE_BINS;k++) {
+        All.CR_ion_rate_weight[k] = return_CRbin_ion_rate_weight_at_bin_center(k);
+        const double xm_k = All.CR_global_min_rigidity_in_bin[k] / All.CR_global_rigidity_at_bin_center[k];
+        const double xp_k = All.CR_global_max_rigidity_in_bin[k] / All.CR_global_rigidity_at_bin_center[k];
+        const double xm_ek = CR_check_if_bin_is_nonrelativistic(k) ? (xm_k * xm_k) : xm_k;
+        const double xp_ek = CR_check_if_bin_is_nonrelativistic(k) ? (xp_k * xp_k) : xp_k;
+        All.CR_xm_e[k] = xm_ek;
+        All.CR_xp_e[k] = xp_ek;
+        All.CR_inv_log_width_e[k] = 1.0 / log(xp_ek / xm_ek);
+        All.CR_ln_xm[k] = log(xm_k);
+        All.CR_ln_xp[k] = log(xp_k);
+    }
 
     /* ok, now we need to build the lookup tables */
     double gamma_limit = 120.;
