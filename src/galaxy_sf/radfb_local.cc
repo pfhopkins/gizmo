@@ -200,6 +200,7 @@ static void hii_greedy_ionize_prepared(const HIISourcePrep& src,
     const int    i            = src.i;
     const double dt           = src.dt;
     const double rho          = P[i].DensityAroundParticle;
+    const double h_i          = P[i].KernelRadius;
     const double mionizable   = src.mionizable;
     const double RHIIMAX      = src.RHIIMAX;
     const double RHII_initial = src.RHII_initial;
@@ -212,6 +213,9 @@ static void hii_greedy_ionize_prepared(const HIISourcePrep& src,
     int more_iters = 1;
     do {
         const double RHII_2 = RHII * RHII;
+        double R_search = RHII;
+        if(h_i > 0.5 * R_search) {R_search = 0.5 * h_i;}
+        const double r_eff_2 = (R_search < RHII) ? (R_search * R_search) : RHII_2;
         int    jnearest = -1;
         double rnearest = MAX_REAL_NUMBER;
         double rnearest_r2 = 0.0;
@@ -219,7 +223,7 @@ static void hii_greedy_ionize_prepared(const HIISourcePrep& src,
         for(int n = 0; n < num_cand; n++) {
             if(mionized >= mionizable) {break;}
             const double r2 = cands[n].r2;
-            if(r2 > RHII_2) {continue;}
+            if(r2 > r_eff_2) {continue;}
             const int j = cands[n].j;
             if(CellP[j].DelayTimeHII > 0) {continue;}
 #if !defined(CHIMES_HII_REGIONS)
