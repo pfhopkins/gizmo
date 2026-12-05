@@ -4602,12 +4602,19 @@ enum {
     MODE_D_PACKET_FAIL_REASONS
 };
 
+/* Maximum lanes per query where Mode D packets beat independent full-warp flat walks:
+ * on wide GPUs (e.g. GB200 with ~303k lanes), q=8 packets with n_walkers=1 leave 31/32
+ * warp lanes idle and force an extra clear kernel + host read, so batches with >= ~4.7k
+ * queries run much faster in async full-warp flat mode (matching gpu_grav_dense_walks_flat). */
+static constexpr int MODE_D_PACKET_MAX_LANES_PER_QUERY = 64;
+
 /* Whether a batch of M queries on this rank walks as packets, for a pass that needs fewer than `ratio`
  * lanes of the device per query to gain from sharing a traversal. */
 static inline bool nlr_mode_d_packets_for(int M, int ratio, bool device_only = false)
 {
+    const int eff_ratio = (ratio < MODE_D_PACKET_MAX_LANES_PER_QUERY) ? MODE_D_PACKET_MAX_LANES_PER_QUERY : ratio;
     return TREE_QUERY_PACKET_SIZE > 1 && (device_only || nlr_walk_runs_on_device(M)) &&
-           !device_packet_lanes_saturated(M, ratio, gizmo_gpu_lane_count());
+           !device_packet_lanes_saturated(M, eff_ratio, gizmo_gpu_lane_count());
 }
 
 /* A loop whose evaluation may run in packets: its pair kernel writes nothing but the query's own
@@ -6686,15 +6693,29 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
         mode_d_copy_to_device(L.iter_slot_index + base, drv.args.subgroups[sg].active_indices, (size_t) m * sizeof(int));
         mode_d_copy_to_device(L.iter_slot_radius + base, drv.radii_uvm[sg], (size_t) m * sizeof(double));
     }
-    /* the scratch starts zeroed and every slot listed in its own position, as the driver's own copies do: set where
-       they live */
-    char *scratch = (char *) L.iter_slot_scratch; int *live = L.iter_live[0];
+    /* Zero per-slot scratch on device and seed L.iter_live[0] in ascending particle-index
+     * (= Peano-Hilbert spatial) order per subgroup so adjacent GPU lanes share tree paths
+     * and L1/L2 cache lines across all Mode D iterations (which compact in order). Each
+     * slot still writes to its original call-slot index in L.iter_slot_accum/radius/scratch. */
+    char *scratch = (char *) L.iter_slot_scratch;
     const size_t scratch_bytes = (size_t) n * sizeof(typename Spec::IterScratch);
-    Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, (scratch_bytes > (size_t) n) ? (long long) scratch_bytes : (long long) n),
-                         KOKKOS_LAMBDA(long long b) {
-        if((size_t) b < scratch_bytes) {scratch[b] = 0;}
-        if(b < n) {live[b] = (int) b;}
-    });
+    Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, (long long) scratch_bytes),
+                         KOKKOS_LAMBDA(long long b) {scratch[b] = 0;});
+    std::vector<int> live_host((size_t) n);
+    for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
+        const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
+        const int *act_idx = drv.args.subgroups[sg].active_indices;
+        for(int k = 0; k < m; k++) {live_host[(size_t) (base + k)] = base + k;}
+        if(m > 1 && act_idx) {
+            bool sorted = true;
+            for(int k = 1; k < m; k++) {if(act_idx[k] < act_idx[k - 1]) {sorted = false; break;}}
+            if(!sorted) {
+                std::sort(live_host.begin() + base, live_host.begin() + base + m,
+                          [act_idx, base](int a, int b) {return act_idx[a - base] < act_idx[b - base];});
+            }
+        }
+    }
+    mode_d_copy_to_device(L.iter_live[0], live_host.data(), (size_t) n * sizeof(int));
 }
 
 /* The end of a call's device iteration: at its last iteration, or where its remainder goes on to Mode B.  Every slot's
@@ -6727,6 +6748,7 @@ static void nlr_mode_d_iteration_end(NlrIterDriver<Spec>& drv, std::vector<unsig
         int *list = drv.active_set_uvm[sg];
         mode_d_copy_to_host(list, L.iter_live[L.iter_which] + base, (size_t) m * sizeof(int));
         for(int k = 0; k < m; k++) {slot_state[(size_t) list[k]] = 1; list[k] -= base;}   /* call slot -> the subgroup's slot */
+        if(m > 1) {std::sort(list, list + m);}   /* restore original active-slot order for any Mode-B continuation */
     }
     /* a segment: its slots' results, then radii, then scratch, each part on a 64-byte boundary */
     auto up64 = [](size_t b) {return (b + 63) & ~(size_t) 63;};
