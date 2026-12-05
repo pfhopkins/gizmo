@@ -1031,6 +1031,13 @@ struct ghost_compact_record {
     void (*unpack)(int index, const char *src);
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
+typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
+/* Filtered compact refresh: exchanges only slots where pred(slot, ctx) != 0.
+   Caller MUST guarantee pred evaluates identically on sender's home slot and
+   receiver's ghost slot (e.g., from previously synchronized per-slot metadata)
+   so both sides compute matching per-peer counts with zero extra collectives. */
+int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec,
+                                          ghost_slot_predicate_fn pred, const void *ctx);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.
  * Restore is local and returns 0 when the layout it needs is not there; callers decide
