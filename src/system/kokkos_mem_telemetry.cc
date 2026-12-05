@@ -89,6 +89,7 @@ static int classify_bucket(const char *label)
     if(!strncmp(label, "ngl_",                4)) {return GIZMO_KOKBUCKET_NGL;}
     if(!strncmp(label, "mg_graph_",           9)) {return GIZMO_KOKBUCKET_MG_GRAPH;}
     if(!strncmp(label, "mg_insert_",         10)) {return GIZMO_KOKBUCKET_MG_INSERT;}
+    if(!strcmp(label, "gpu_device_cache"))         {return GIZMO_KOKBUCKET_DEVICE_CACHE;}
     return GIZMO_KOKBUCKET_UNCLASSIFIED;
 }
 

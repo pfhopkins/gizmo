@@ -2985,6 +2985,7 @@ void gizmo_kokkos_finalize(void)
     gpu_node_dirty_release();
     gpu_topology_build_release();
     gizmo_gpu_copy_staging_release();
+    gizmo_gpu_device_cache_release();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     hermite_ghost_table_release();
     let_foreign_leaf_id_release();
