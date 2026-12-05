@@ -152,34 +152,17 @@ void verify_and_assign_local_mechfb_integrals(void)
     const int have_compact = mechfb_take_touched_local_gas(&touched_ptr, &n_touched);
     if(have_compact && n_touched == 0) {return;}
 
-    /* On overflow (large step touching > MECHFB_TOUCHED_CAP cells) or if the tracker could not
-     * allocate, scan 0..N_gas in parallel to gather touched cells in ascending order. */
-    std::vector<int> fallback_touched;
-    if(!have_compact)
-    {
-        GizmoOrderedSelection sel;
-        auto is_touched = [&](long j) { return LocalGasMechFBInfoTemp[j].N_injected > 0; };
-        const long cnt = sel.count((long) N_gas, HOST_THREAD_PARTICLE_LOOP, is_touched);
-        if(cnt <= 0) {return;}
-        fallback_touched.resize((size_t) cnt);
-        sel.fill(is_touched, [&](long j, long slot) { fallback_touched[(size_t) slot] = (int) j; return 0; });
-        touched_ptr = fallback_touched.data();
-        n_touched   = (int) cnt;
-    }
-
-    /* The cells this pass kicks: their motion bounds are raised once at the
-     * end, so the neighbour indexes stay valid for the velocities they now have. */
-    std::vector<int> kicked;
-    kicked.reserve((size_t) n_touched);
-    int k;
-    for(int tidx = 0; tidx < n_touched; tidx++)
-    {
-        const int j = touched_ptr[tidx];
-        if(j < 0 || j >= N_gas) {continue;}
-        if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
+    /* Shared per-cell drain body (used by both the O(N_touched) compact path and the
+     * zero-allocation ascending fallback scan when the tracker overflows or could not
+     * allocate). Returns 1 if cell j was kicked and needs its motion bound raised. */
+    auto drain_one_cell = [&](int j) -> int {
+        if(j < 0 || j >= N_gas) {return 0;}
+        if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {return 0;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
+        int kicked_cell = 0;
         if(P[j].Type==0 && P[j].Mass>0)
         {
-            kicked.push_back(j);
+            kicked_cell = 1;
+            int k;
             const Vec3<MyDouble> vel_before_deposit = P[j].Vel;
             double m0=P[j].Mass, dm=LocalGasMechFBInfoTemp[j].m_injected; P[j].Mass += dm; /* update mass */ if(P[j].Type==0) {CellP[j].Mass = P[j].Mass;}
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -300,8 +283,37 @@ void verify_and_assign_local_mechfb_integrals(void)
          * stays all-zero between steps. Runs for every N_injected>0 cell (incl.
          * Type!=0/Mass<=0, drained-but-not-applied) so no dirty cell survives. */
         mechfb_reset_one_gas_delta(LocalGasMechFBInfoTemp, j);
+        return kicked_cell;
+    };
+
+    /* The cells this pass kicks: their motion bounds are raised so the neighbour
+     * indexes stay valid for the velocities they now have. Both paths avoid heap
+     * allocations so a memory-pressure fallback cannot throw std::bad_alloc. */
+    if(have_compact)
+    {
+        int n_kicked = 0;
+        for(int tidx = 0; tidx < n_touched; tidx++)
+        {
+            const int j = touched_ptr[tidx];
+            if(drain_one_cell(j)) {touched_ptr[n_kicked++] = j;}
+        }
+        if(n_kicked > 0) {gizmo_motion_bound_raise(touched_ptr, n_kicked);}
     }
-    if(!kicked.empty()) {gizmo_motion_bound_raise(kicked.data(), (int)kicked.size());}
+    else
+    {
+        int kicked_buf[4096];
+        int n_kicked = 0;
+        for(int j = 0; j < N_gas; j++)
+        {
+            if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;}
+            if(drain_one_cell(j))
+            {
+                kicked_buf[n_kicked++] = j;
+                if(n_kicked == 4096) {gizmo_motion_bound_raise(kicked_buf, n_kicked); n_kicked = 0;}
+            }
+        }
+        if(n_kicked > 0) {gizmo_motion_bound_raise(kicked_buf, n_kicked);}
+    }
     return;
 }
 

@@ -64,6 +64,9 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 #include "../gravity/gpu_gravity_tree.h" /* gpu_node_dirty_release at shutdown */
 #include "../gravity/forcetree.h"        /* force_tree_release_retained at shutdown */
 #include "../gravity/gpu_topology_build.h" /* gpu_topology_build_release at shutdown */
+#ifdef GALSF_FB_MECHANICAL
+#include "../galaxy_sf/galsf_gpu_decls.h"  /* mechfb_release_touched_tracker at shutdown */
+#endif
 #include "../eos/eos_functions.h"
 #include "../eos/hydrogen_molecule_functions.h"
 #include "../core/timestep_functions.h"
@@ -419,7 +422,7 @@ void cooling_parent_routine(void)
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
   if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
     GIZMO_GPU_ENSURE_ALL_FRESH(); /* device cooling reads All mirrors; tiny-N CPU path reads host All directly */
-    static const int GPU_COOL_BATCH_SIZE_PREFERRED = 131072;
+    static const int GPU_COOL_BATCH_SIZE_PREFERRED = 65536;
     static const int GPU_COOL_BATCH_SIZE_FALLBACK  = 32768;
     const int in_place = gizmo_particle_storage_device_reads_in_place();
     int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_BATCH_SIZE_PREFERRED;
@@ -428,7 +431,8 @@ void cooling_parent_routine(void)
        the kernels work on P and CellP directly through the list of active cells: no gather, no copies, no scatter -- the
        whole structs (3080 bytes a cell) never move, only what the cooling solve touches is read. Otherwise whole-struct
        staging, shared with the other batched device loops: pooled pinned host buffers filled in parallel, direct DMA each
-       way, and device memory the kernel actually reads. */
+       way, and device memory the kernel actually reads. At 65536 cells per staged batch, two host slots match the pinned
+       footprint of one 131072-cell slot while halving device HBM and pipeline ramp-up/drain overhead. */
     struct ParticleStagingBatch batch[2] = {{}, {}};
     int buffers_ready = 1;
     int pipe_host = 0;
@@ -440,7 +444,7 @@ void cooling_parent_routine(void)
             buffers_ready = particle_staging_acquire(&batch[0], batch_cap);
         }
         if(buffers_ready && N_active > cool_batch) {
-            pipe_host = particle_staging_acquire_host_partner(&batch[0], &batch[1]);
+            pipe_host = particle_staging_acquire_host_partner(&batch[0], batch_cap, &batch[1]);
         }
     }
     int *cool_map = NULL;   /* in place: the active cells, readable by the device */
@@ -514,12 +518,12 @@ void cooling_parent_routine(void)
     auto launch_cooling_pair_async = [](const Kokkos::DefaultExecutionSpace &ex, int count,
                                         struct particle_data *kp, struct gas_cell_data *kc,
                                         const int *kmap, double *kdt, struct EosTableView eos_tab) {
-        Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+        gizmo_gpu_kernel_launch_async(ex, "cooling_loop", count, KOKKOS_LAMBDA(int j) {
             do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
-        });
+        }, __FILE__, __LINE__);
         /* Post-cooling tail device kernel (same in-order execution space -> no mid-batch fence).
          * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
-        Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
+        gizmo_gpu_kernel_launch_async(ex, "post_cooling_tail", count, KOKKOS_LAMBDA(int jslot) {
             const int j = kmap ? kmap[jslot] : jslot;
             set_eos_pressure_impl(j, kp, kc, &eos_tab);
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
@@ -544,7 +548,22 @@ void cooling_parent_routine(void)
 #endif /* GALSF_FB_FIRE_RT_HIIHEATING */
             }
 #endif /* GALSF_ISMDUSTCHEM_MODEL */
-        });
+        }, __FILE__, __LINE__);
+    };
+
+    auto finish_batch_and_check = [&](const char *tag, int count, int batch_start, int copy_ok) -> int {
+        int fence_failed = 0;
+        const char *exc_msg = "cooling: asynchronous transfer or fence failed";
+        try { exec.fence(tag); }
+        catch(const std::exception &e) { fence_failed = 1; exc_msg = e.what(); }
+        const int gpu_err = gizmo_gpu_check_last_error(tag, count, batch_start);
+        if(!copy_ok || fence_failed || gpu_err) {
+            if(!gpu_err) {
+                gizmo_request_controlled_stop(90009001, exc_msg, __FILE__, __LINE__, __FUNCTION__);
+            }
+            return 0;
+        }
+        return 1;
     };
 
     if(pipe_host && N_active > 0) {
@@ -561,17 +580,19 @@ void cooling_parent_routine(void)
             const int cur = b & 1, nxt = cur ^ 1;
             const int batch_start = b * cool_batch;
             double *cur_dt = compact_dtime + (size_t) cur * (size_t) batch_cap;
-            particle_staging_h2d_async(&batch[cur]);
-            launch_cooling_pair_async(exec, batch[cur].count, batch[cur].dev_P, batch[cur].dev_Cell, NULL, cur_dt, eos_tables);
-            particle_staging_d2h_async(&batch[cur]);
+            int copy_ok = particle_staging_h2d_async(&batch[cur]);
+            if(copy_ok) {
+                launch_cooling_pair_async(exec, batch[cur].count, batch[cur].dev_P, batch[cur].dev_Cell, NULL, cur_dt, eos_tables);
+                copy_ok = particle_staging_d2h_async(&batch[cur]);
+            }
 
-            /* Overlap host scatter of batch b-1 + host gather of batch b+1 behind batch b on GPU. */
+            /* Overlap host scatter of already-completed batch b-1 + host gather of batch b+1 behind batch b on GPU. */
             if(last_done_slot >= 0) {
                 particle_staging_unpack_host(&batch[last_done_slot], P, CellP);
                 last_done_slot = -1;
             }
             next_packed = 0;
-            if(b + 1 < n_batches) {
+            if(copy_ok && b + 1 < n_batches) {
                 const int nb_start = (b + 1) * cool_batch;
                 int nb_n = N_active - nb_start;
                 if(nb_n > cool_batch) {nb_n = cool_batch;}
@@ -580,8 +601,7 @@ void cooling_parent_routine(void)
                     fill_dtime_slot(compact_dtime + (size_t) nxt * (size_t) batch_cap, batch[nxt].index, batch[nxt].count);
                 }
             }
-            exec.fence("cooling_batch_pipe");
-            gizmo_gpu_check_last_error("cooling_batch_pipe", batch[cur].count, batch_start);
+            if(!finish_batch_and_check("cooling_batch_pipe", batch[cur].count, batch_start, copy_ok)) {break;}
             last_done_slot = cur;
         }
         if(last_done_slot >= 0) {
@@ -598,18 +618,20 @@ void cooling_parent_routine(void)
             struct particle_data *kp = P;
             struct gas_cell_data *kc = CellP;
             const int *kmap = in_place ? cool_map + batch_start : NULL;
+            int copy_ok = 1;
             if(!in_place) {
                 if(!particle_staging_pack_host(&batch[0], cool_indices.data() + batch_start, batch_n, P, CellP)) {break;}
                 count = batch[0].count; kp = batch[0].dev_P; kc = batch[0].dev_Cell;
                 fill_dtime_slot(compact_dtime, batch[0].index, count);
-                particle_staging_h2d_async(&batch[0]);
+                copy_ok = particle_staging_h2d_async(&batch[0]);
             } else {
                 fill_dtime_slot(compact_dtime, cool_indices.data() + batch_start, count);
             }
-            launch_cooling_pair_async(exec, count, kp, kc, kmap, compact_dtime, eos_tables);
-            if(!in_place) {particle_staging_d2h_async(&batch[0]);}
-            exec.fence("cooling_batch");
-            gizmo_gpu_check_last_error("cooling_batch", count, batch_start);
+            if(copy_ok) {
+                launch_cooling_pair_async(exec, count, kp, kc, kmap, compact_dtime, eos_tables);
+                if(!in_place) {copy_ok = particle_staging_d2h_async(&batch[0]);}
+            }
+            if(!finish_batch_and_check("cooling_batch", count, batch_start, copy_ok)) {break;}
             if(!in_place) {particle_staging_unpack_host(&batch[0], P, CellP);}
         }
     }
@@ -3059,6 +3081,9 @@ void gizmo_kokkos_finalize(void)
     particle_staging_pool_release();
 #if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     cooling_gpu_buffers_release();
+#endif
+#ifdef GALSF_FB_MECHANICAL
+    mechfb_release_touched_tracker();
 #endif
     gpu_topology_build_release();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE

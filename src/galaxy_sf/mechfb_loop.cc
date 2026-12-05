@@ -828,6 +828,12 @@ int mechfb_take_touched_local_gas(int **out_buf, int *out_count) {
     return 1;
 }
 
+void mechfb_release_touched_tracker(void) {
+    if (s_touched_local_gas)   { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_touched_local_gas);   s_touched_local_gas = nullptr; }
+    if (s_n_touched_local_gas) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_n_touched_local_gas); s_n_touched_local_gas = nullptr; }
+    s_touched_local_gas_cap = 0;
+}
+
 /* Host-callable single-cell reset (SSOT mechfb_gas_delta_zero); called on each
  * drained cell to keep the persistent buffer all-zero between steps. */
 void mechfb_reset_one_gas_delta(struct MechFBGasDelta *p, int j) {

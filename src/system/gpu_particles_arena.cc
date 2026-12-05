@@ -260,12 +260,20 @@ static inline int particle_staging_host_is_pinned(const struct ParticleStagingBa
         || (g_stage_host2_pinned && batch->host_P == g_stage_host2.host_P);
 }
 
+/* Explicit per-rank pinned-host retention budget for the optional double-buffering partner.
+ * Under this cap the partner is reused across calls (and still reclaimed by trim_if_idle /
+ * pool_release); above this cap it is freed immediately on release so large-struct configs do
+ * not park excess page-locked host RAM between phases. */
+static const size_t PARTICLE_STAGING_HOST2_RETAIN_BUDGET_BYTES = 256ULL * 1024ULL * 1024ULL;
+
 extern "C" int particle_staging_acquire_host_partner(const struct ParticleStagingBatch *primary,
+                                                     int capacity,
                                                      struct ParticleStagingBatch *partner)
 {
-    if(!primary || !partner || primary->capacity <= 0 || !primary->dev_P || !primary->dev_Cell) {return 0;}
+    if(!primary || !partner || capacity <= 0 || capacity > primary->capacity
+       || !primary->dev_P || !primary->dev_Cell) {return 0;}
+    if(!particle_staging_host_is_pinned(primary)) {return 0;}
     if(g_stage_host2_in_use) {return 0;}
-    const int capacity = primary->capacity;
     if(g_stage_host2.capacity < capacity || !g_stage_host2.host_P || !g_stage_host2.host_Cell || !g_stage_host2.index)
     {
         particle_staging_free_host2();
@@ -299,6 +307,12 @@ extern "C" void particle_staging_release_host_partner(struct ParticleStagingBatc
     if(g_stage_host2_in_use && partner->host_P && partner->host_P == g_stage_host2.host_P)
     {
         g_stage_host2_in_use = 0;
+        const size_t pinned_bytes = (size_t)g_stage_host2.capacity
+                                  * (sizeof(struct particle_data) + sizeof(struct gas_cell_data));
+        if(pinned_bytes > PARTICLE_STAGING_HOST2_RETAIN_BUDGET_BYTES)
+        {
+            particle_staging_free_host2();
+        }
     }
     partner->host_P = NULL; partner->host_Cell = NULL;
     partner->dev_P  = NULL; partner->dev_Cell  = NULL;
@@ -348,32 +362,40 @@ extern "C" int particle_staging_pack_host(struct ParticleStagingBatch *batch, co
     return 1;
 }
 
-extern "C" void particle_staging_h2d_async(struct ParticleStagingBatch *batch)
+extern "C" int particle_staging_h2d_async(struct ParticleStagingBatch *batch)
 {
-    if(!batch || batch->count <= 0) {return;}
+    if(!batch || batch->count <= 0) {return 1;}
     const int n = batch->count, n_gas = batch->gas_count;
     const Kokkos::DefaultExecutionSpace exec;
-    if(particle_staging_host_is_pinned(batch)) {
-        Kokkos::deep_copy(exec, UmDevP(batch->dev_P, (size_t)n), UmPinnedP(batch->host_P, (size_t)n));
-        if(n_gas > 0) {Kokkos::deep_copy(exec, UmDevC(batch->dev_Cell, (size_t)n_gas), UmPinnedC(batch->host_Cell, (size_t)n_gas));}
-    } else {
-        Kokkos::deep_copy(exec, UmDevP(batch->dev_P, (size_t)n), UmHostP(batch->host_P, (size_t)n));
-        if(n_gas > 0) {Kokkos::deep_copy(exec, UmDevC(batch->dev_Cell, (size_t)n_gas), UmHostC(batch->host_Cell, (size_t)n_gas));}
+    try {
+        if(particle_staging_host_is_pinned(batch)) {
+            Kokkos::deep_copy(exec, UmDevP(batch->dev_P, (size_t)n), UmPinnedP(batch->host_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmDevC(batch->dev_Cell, (size_t)n_gas), UmPinnedC(batch->host_Cell, (size_t)n_gas));}
+        } else {
+            Kokkos::deep_copy(exec, UmDevP(batch->dev_P, (size_t)n), UmHostP(batch->host_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmDevC(batch->dev_Cell, (size_t)n_gas), UmHostC(batch->host_Cell, (size_t)n_gas));}
+        }
+        return 1;
     }
+    catch(const std::exception &) { return 0; }
 }
 
-extern "C" void particle_staging_d2h_async(struct ParticleStagingBatch *batch)
+extern "C" int particle_staging_d2h_async(struct ParticleStagingBatch *batch)
 {
-    if(!batch || batch->count <= 0) {return;}
+    if(!batch || batch->count <= 0) {return 1;}
     const int n = batch->count, n_gas = batch->gas_count;
     const Kokkos::DefaultExecutionSpace exec;
-    if(particle_staging_host_is_pinned(batch)) {
-        Kokkos::deep_copy(exec, UmPinnedP(batch->host_P, (size_t)n), UmDevP(batch->dev_P, (size_t)n));
-        if(n_gas > 0) {Kokkos::deep_copy(exec, UmPinnedC(batch->host_Cell, (size_t)n_gas), UmDevC(batch->dev_Cell, (size_t)n_gas));}
-    } else {
-        Kokkos::deep_copy(exec, UmHostP(batch->host_P, (size_t)n), UmDevP(batch->dev_P, (size_t)n));
-        if(n_gas > 0) {Kokkos::deep_copy(exec, UmHostC(batch->host_Cell, (size_t)n_gas), UmDevC(batch->dev_Cell, (size_t)n_gas));}
+    try {
+        if(particle_staging_host_is_pinned(batch)) {
+            Kokkos::deep_copy(exec, UmPinnedP(batch->host_P, (size_t)n), UmDevP(batch->dev_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmPinnedC(batch->host_Cell, (size_t)n_gas), UmDevC(batch->dev_Cell, (size_t)n_gas));}
+        } else {
+            Kokkos::deep_copy(exec, UmHostP(batch->host_P, (size_t)n), UmDevP(batch->dev_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmHostC(batch->host_Cell, (size_t)n_gas), UmDevC(batch->dev_Cell, (size_t)n_gas));}
+        }
+        return 1;
     }
+    catch(const std::exception &) { return 0; }
 }
 
 extern "C" void particle_staging_unpack_host(struct ParticleStagingBatch *batch,
@@ -398,8 +420,18 @@ extern "C" int particle_staging_gather(struct ParticleStagingBatch *batch, const
                                        struct particle_data *pp, struct gas_cell_data *cell)
 {
     if(!particle_staging_pack_host(batch, idx, n, pp, cell)) {return 0;}
-    particle_staging_h2d_async(batch);
-    Kokkos::DefaultExecutionSpace().fence("particle_staging_gather");
+    if(!particle_staging_h2d_async(batch)) {
+        gizmo_request_controlled_stop(90009001, "particle staging: host-to-device copy failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        batch->count = batch->gas_count = 0;
+        return 0;
+    }
+    try { Kokkos::DefaultExecutionSpace().fence("particle_staging_gather"); }
+    catch(const std::exception &e) {
+        gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
+        batch->count = batch->gas_count = 0;
+        return 0;
+    }
     return 1;
 }
 
@@ -408,8 +440,16 @@ extern "C" void particle_staging_scatter(struct ParticleStagingBatch *batch,
 {
     if(!batch || !pp || batch->count <= 0) {return;}
     if(batch->gas_count > 0 && !cell) {return;}
-    particle_staging_d2h_async(batch);
-    Kokkos::DefaultExecutionSpace().fence("particle_staging_scatter");
+    if(!particle_staging_d2h_async(batch)) {
+        gizmo_request_controlled_stop(90009001, "particle staging: device-to-host copy failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    try { Kokkos::DefaultExecutionSpace().fence("particle_staging_scatter"); }
+    catch(const std::exception &e) {
+        gizmo_request_controlled_stop(90009001, e.what(), __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
     particle_staging_unpack_host(batch, pp, cell);
 }
 
