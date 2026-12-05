@@ -1623,27 +1623,29 @@ static int sidx_raise_ws_ensure(int want)
     while(new_cap < want && new_cap < SIDX_RAISE_CHUNK) {new_cap *= 2;}
     if(new_cap > SIDX_RAISE_CHUNK) {new_cap = SIDX_RAISE_CHUNK;}
     sidx_raise_ws_free();
-    SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) new_cap * sizeof(SidxRaiseRecord), "sidx_raise_records");
-    if(!d_rec && new_cap > want) {
-        new_cap = want;
-        d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) new_cap * sizeof(SidxRaiseRecord), "sidx_raise_records");
-    }
-    if(!d_rec) {return 0;}
-    int pinned = 1;
-    SidxRaiseRecord *h_rec = (SidxRaiseRecord *) gizmo_gpu_alloc_pinned_host((size_t) new_cap * sizeof(SidxRaiseRecord), "sidx_raise_records_h");
-    if(!h_rec) {
-        pinned = 0;
-        try {h_rec = new SidxRaiseRecord[(size_t) new_cap];}
-        catch(const std::bad_alloc &) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
-            return 0;
+    for(int attempt = 0; attempt < 2; attempt++) {
+        const int try_cap = (attempt == 0) ? new_cap : want;
+        if(attempt == 1 && try_cap >= new_cap) {break;}
+        SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) try_cap * sizeof(SidxRaiseRecord), "sidx_raise_records");
+        if(!d_rec) {continue;}
+        int pinned = 1;
+        SidxRaiseRecord *h_rec = (SidxRaiseRecord *) gizmo_gpu_alloc_pinned_host((size_t) try_cap * sizeof(SidxRaiseRecord), "sidx_raise_records_h");
+        if(!h_rec) {
+            pinned = 0;
+            try {h_rec = new SidxRaiseRecord[(size_t) try_cap];}
+            catch(const std::bad_alloc &) {h_rec = nullptr;}
         }
+        if(!h_rec) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
+            continue;
+        }
+        g_sidx_raise_ws.d_rec    = d_rec;
+        g_sidx_raise_ws.h_rec    = h_rec;
+        g_sidx_raise_ws.h_pinned = pinned;
+        g_sidx_raise_ws.cap      = try_cap;
+        return 1;
     }
-    g_sidx_raise_ws.d_rec    = d_rec;
-    g_sidx_raise_ws.h_rec    = h_rec;
-    g_sidx_raise_ws.h_pinned = pinned;
-    g_sidx_raise_ws.cap      = new_cap;
-    return 1;
+    return 0;
 }
 
 /* Raise the kept owned segment of idx over particles list[0..n) (host indices; the first n particles of its
