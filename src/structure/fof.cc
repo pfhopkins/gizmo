@@ -243,10 +243,12 @@ static void fof_find_groups_modern(void)
   /* boundary edges as (ghost, local component): one per pair is enough, since a component sends its one label to the ghost's
      home (deduplicated after every batch, with the components as they stand then, and once more at the end) */
   std::vector<std::pair<int, int> > ghost_comp;
-  auto dedupe_edges = [&](size_t keep_from) {
-      for(size_t e = keep_from; e < ghost_comp.size(); e++) {ghost_comp[e].second = fof_dsu_find(parent, ghost_comp[e].second);}
-      std::sort(ghost_comp.begin() + keep_from, ghost_comp.end());
-      ghost_comp.erase(std::unique(ghost_comp.begin() + keep_from, ghost_comp.end()), ghost_comp.end());
+  size_t dedupe_thresh = 4096;
+  auto dedupe_edges = [&]() {
+      for(size_t e = 0; e < ghost_comp.size(); e++) {ghost_comp[e].second = fof_dsu_find(parent, ghost_comp[e].second);}
+      std::sort(ghost_comp.begin(), ghost_comp.end());
+      ghost_comp.erase(std::unique(ghost_comp.begin(), ghost_comp.end()), ghost_comp.end());
+      dedupe_thresh = (ghost_comp.size() * 2 > 4096) ? ghost_comp.size() * 2 : 4096;
   };
   long long nbatch = 0, maxpairs = 0;
   gpu_spatial_index_t pool_idx = {};   /* one spatial index of the import pool for all batches */
@@ -272,11 +274,11 @@ static void fof_find_groups_modern(void)
                 }
             }
         }
-      dedupe_edges(0);
+      if(ghost_comp.size() >= dedupe_thresh) {dedupe_edges();}
     }, &nbatch, &maxpairs);
   gpu_spatial_index_free(&pool_idx);
   gizmo_exit_bad_stop_if_requested("fof:primary_neighbour_search");
-  dedupe_edges(0);
+  dedupe_edges();
   std::vector<fof_remote_edge_t> remote_edges(ghost_comp.size());
   for(size_t e = 0; e < ghost_comp.size(); e++)
     {

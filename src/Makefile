@@ -440,7 +440,7 @@ export OMPI_CXX = $(ROCM_PATH)/llvm/bin/amdclang++
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O2 -march=znver4 -ffp-contract=off -g -Wall
+OPTIMIZE = -O2 -march=znver4 -g -Wall
 ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
 OPTIMIZE += -fopenmp
 endif
@@ -480,8 +480,8 @@ endif
 #----------------------------------------------------------------------------------------------
 ifeq ($(SYSTYPE),"Viper_CPU")
 ## Viper (MPCDF) CPU nodes (AMD Genoa, Zen4) with the Kokkos OpenMP backend: the OpenMP reference
-## for "Viper_GPU" (same source, kernels on CPU threads). -ffp-contract=off preserves the bit-exact
-## position->key contract in declarations/typedefs.h across SIMD/FMA optimization levels.
+## for "Viper_GPU" (same source, kernels on CPU threads). No -ffast-math (position->key contract
+## in declarations/typedefs.h).
 ## Load: gcc/14 openmpi/5.0 hdf5-serial/1.14.1 fftw-mpi/3.3.10 gsl/2.7
 ## No Kokkos module on Viper; build Kokkos 5.0.0 once with g++ (-DCMAKE_CXX_STANDARD=20
 ##   -DBUILD_SHARED_LIBS=ON -DKokkos_ENABLE_OPENMP=ON -DKokkos_ENABLE_SERIAL=ON -DKokkos_ARCH_ZEN4=ON).
@@ -489,7 +489,7 @@ ifeq ($(SYSTYPE),"Viper_CPU")
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O3 -march=znver4 -ffp-contract=off -g -Wall
+OPTIMIZE = -O3 -march=znver4 -g -Wall
 OPTIMIZE += -fopenmp   # the Kokkos OpenMP backend needs it whether or not OPENMP is set
 ifeq ($(strip $(KOKKOS_PATH)),)
 KOKKOS_PATH := $(shell echo $$KOKKOS_PATH)

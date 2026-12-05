@@ -2438,6 +2438,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
         ngl_leave_csr_empty(gnl, num_active);
+        cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
         return;
     }
 
