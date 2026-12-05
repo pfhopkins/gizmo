@@ -279,9 +279,12 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
-        case IO_AGE:		/* Age of stars */
+        case IO_AGE:		/* "StellarFormationTime": formation time, except for protostellar-evolution sinks (see io.cc) */
 #ifdef GALSF
-            for(n = 0; n < pc; n++) {P[offset + n].StellarAge = *fp++;}
+#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
+            if(type == 5) {for(n = 0; n < pc; n++) {P[offset + n].ProtoStellarStageStartTime = *fp++;} break;}
+#endif
+            for(n = 0; n < pc; n++) {P[offset + n].FormationTime = *fp++;}
 #endif
             break;
 
@@ -439,9 +442,9 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
             
-        case IO_AGE_PROTOSTAR:
+        case IO_AGE_PROTOSTAR: /* "ProtoStellarAge": the sink's formation time */
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-            for(n = 0; n < pc; n++) {P[offset + n].ProtoStellarAge = *fp++;}
+            for(n = 0; n < pc; n++) {P[offset + n].FormationTime = *fp++;}
 #endif
             break;
 
@@ -1261,7 +1264,7 @@ void read_file(char *fname, int readTask, int lastTask)
                    && blocknr != IO_LUM_SINGLESTAR
 #endif
 #if (defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)) && defined(INPUT_READ_SINKPROPS)
-                   /* age is not only a protostellar-evolution property: eligible_for_hermite()'s
+                   /* the formation time is not only a protostellar-evolution property: eligible_for_hermite()'s
                       settling window keys on it, so a pure-gravity sink build must be able to
                       read a mature age from the IC too. Same gate init.cc uses to preserve the
                       read value for type 5. Absent datasets zero-fill (= formed at t=0). */

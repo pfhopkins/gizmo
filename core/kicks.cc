@@ -112,7 +112,7 @@ int eligible_for_hermite(int i)
     if((1 << P[i].Type) & (GRAIN_PTYPES)) {return 0;} // not compatible with these flags for these types
 #endif
 #if defined(SINK_PARTICLES) || defined(GALSF)
-    if(P[i].StellarAge >= DMAX(All.Time - 2*(get_particle_timestep_in_physical(i)*All.cf_hubble_a), 0)) {return 0;} // if we were literally born yesterday then let things settle down a bit with the less-accurate, but more-robust regular integration
+    if(particle_time_since_formation_in_physical(i) <= 2*get_particle_timestep_in_physical(i)) {return 0;} // if we were literally born yesterday then let things settle down a bit with the less-accurate, but more-robust regular integration
     /* Accreting sinks stay Hermite-integrated. Falling back to KDK per particle lets the two
        members of a pair use different schemes in the same step, so their mutual forces stop
        being reciprocal and momentum is not conserved. Instead, accretion shifts the Hermite carry

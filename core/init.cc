@@ -33,6 +33,17 @@
  *  intial domain decomposition is performed. If gas cells are present,
  *  the initial gas kernel lengths are determined.
  */
+#if defined(INIT_STELLAR_METALS_AGES_DEFINED) && defined(GALSF)
+/* scale factor at which a star that is age_Gyr old at the start formed; capped at the oldest age the cosmology allows */
+static double comoving_stamp_for_age_at_start(double age_Gyr)
+{
+    double lo = 1.e-6 * All.Time, hi = All.Time; /* the elapsed time falls as the stamp rises */
+    if(evaluate_time_since_t_initial_in_Gyr(lo) <= age_Gyr) {return lo;}
+    for(int it = 0; it < 64; it++) {double mid = 0.5*(lo+hi); if(evaluate_time_since_t_initial_in_Gyr(mid) > age_Gyr) {lo = mid;} else {hi = mid;}}
+    return 0.5*(lo+hi);
+}
+#endif
+
 void init(void)
 {
     int i, j; double a3, atime, a2_fac;
@@ -316,9 +327,9 @@ void init(void)
 #ifdef GALSF
         if(RestartFlag == 0) {
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
-            if(P[i].Type != 5) /* sink particles have their age read from the IC */
+            if(P[i].Type != 5) /* sink particles have their formation time read from the IC */
 #endif
-            {P[i].StellarAge = 0;}
+            {set_particle_formation_time(i, 0);}
         }
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
         /* a star's softening is its effective size (ForceSoftening_KernelRadius): one that brings none from the
@@ -389,7 +400,7 @@ void init(void)
             P[i].Mass_final = P[i].Mass; // best guess, only matters if we restart in the middle of spawning an SN
 #endif
 #if defined(SINGLE_STAR_FB_WINDS)
-            P[i].wind_mode = 0; P[i].wind_mode_time = All.Time; // wind_mode=0 triggers reset on first call; time initialised for hysteresis
+            P[i].wind_mode = 0; P[i].wind_mode_change_time = All.Time; // wind_mode=0 triggers reset on first call; time initialised for hysteresis
             static constexpr uint64_t INITIAL_WIND_BASIS_RNG_SALT = gizmo_loop_rng_salt("initial_wind_basis");
             Vec3<double> nx,ny,nz; int kw; get_random_orthonormal_basis(i, INITIAL_WIND_BASIS_RNG_SALT, 0, nx,ny,nz); for(kw=0;kw<3;kw++) {P[i].Wind_direction[kw] = nx[kw]; P[i].Wind_direction[kw+3] = ny[kw];}
 #endif
@@ -481,10 +492,12 @@ void init(void)
 #if defined(INIT_STELLAR_METALS_AGES_DEFINED) && defined(GALSF)
         if(RestartFlag == 0) {
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
-            if(P[i].Type != 5) /* sink particles have their age read from the IC */
+            if(P[i].Type != 5) /* sink particles have their formation time read from the IC */
 #endif
             {static constexpr uint64_t INITIAL_STELLAR_AGE_RNG_SALT = gizmo_loop_rng_salt("initial_stellar_age");
-             P[i].StellarAge = -2.0 * All.InitStellarAgeinGyr / (UNIT_TIME_IN_GYR) * particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0);}
+             double u_age = particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0);
+             if(All.ComovingIntegrationOn) {set_particle_formation_time(i, comoving_stamp_for_age_at_start(2.0 * All.InitStellarAgeinGyr * u_age));} /* a scale factor */
+             else {set_particle_formation_time(i, -2.0 * All.InitStellarAgeinGyr / (UNIT_TIME_IN_GYR) * u_age);}}
         }
 #endif
         
@@ -717,6 +730,7 @@ void init(void)
                 P[i].Sink_Mass = P[i].Mass;
 #endif
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION // properly initialize luminosity
+                P[i].FormationTime = DMIN(P[i].FormationTime, P[i].ProtoStellarStageStartTime); /* an IC may give only StellarFormationTime (the stage start) and zero-fill ProtoStellarAge: a sink cannot form after its stage began */
                 if(P[i].ProtoStellarRadius_inSolar <= 0) {P[i].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(P[i].Sink_Mass);} /* initialize protostellar radius if not set */
 #ifdef INPUT_READ_SINKPROPS
                 singlestar_subgrid_protostellar_evolution_update_track(i,0,0,0); /* stage and stage clock as read from the file: any promotion waits for the first step */

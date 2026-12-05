@@ -139,3 +139,29 @@ def test_wakeup_falling_box(num_mpi_ranks, num_omp_threads):
     # 4e-6 with the woken-particle kicks, 2.5e-3 with the step truncated but not kicked, 1.3e-2 with the
     # legacy kick reversal
     assert abs(rel_err) < 1e-4, f"v_cm,y deviates from g*t by {rel_err:.3e} (relative) over {n_woken} wakeups"
+
+
+# "Wakeup placement (synced) t=... hydro n=... above_next_kick=... below_waker_margin=..." (ENERGY_BUDGET_DIAGNOSTIC builds)
+_PLACEMENT = re.compile(r"^Wakeup placement \(synced\) t=(\S+) hydro n=(\d+) above_next_kick=(\d+) below_waker_margin=(\d+)")
+
+
+@pytest.mark.parametrize(
+    "num_mpi_ranks,num_omp_threads",
+    [(default_mpi_ranks(), default_omp_threads())],
+)
+def test_wakeup_falling_box_wake_placement(num_mpi_ranks, num_omp_threads):
+    """A hydro wake-up puts the cell WAKEUP's margin (2 bins) below its waker, and the woken cell closes its old step and
+    opens the new one at once, so the target bin only has to be active now. The blast drives wake-ups from cells several
+    bins above the deepest occupied bin; on sync points where the next kick is that deepest bin alone, a clamp to the bins
+    active at the next kick would drop such a cell further, to the deepest bin."""
+    generate_ics()
+    flags = ("ENERGY_BUDGET_DIAGNOSTIC",)
+    build_and_run_test(TEST_NAME, num_mpi_ranks, num_omp_threads, extra_config_flags=flags)
+    with open(TEST_DIR / f"test_{TEST_NAME}.out", errors="replace") as f:
+        rows = [m.groups() for m in map(_PLACEMENT.match, f) if m]
+    assert rows, "no 'Wakeup placement' report in stdout: the diagnostic did not run"
+    t, n, above, below = float(rows[-1][0]), int(rows[-1][1]), int(rows[-1][2]), int(rows[-1][3])
+    assert above > 0, (f"none of {n} hydro wake-up requests targets a bin that is inactive at the next kick: the check "
+                       "below is vacuous")
+    assert below == 0, (f"{below} hydro wake-ups (of {n} requests, {above} of them targeting a bin inactive at the next "
+                        f"kick) put the cell more than 2 bins below its waker, by t = {t}")

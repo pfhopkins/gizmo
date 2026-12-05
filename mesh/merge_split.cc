@@ -1153,7 +1153,7 @@ int merge_particles_ij(int i, int j)
 #endif
             P[j].IMF_NumMassiveStars += P[i].IMF_NumMassiveStars; // O-star number conserving //
 #endif
-            P[j].StellarAge = wt_j*P[j].StellarAge + wt_i*P[i].StellarAge; // average formation time //
+            P[j].FormationTime = wt_j*P[j].FormationTime + wt_i*P[i].FormationTime; // average formation time //
         }
 #endif
         /* finally zero out the particle mass so it will be deleted */

@@ -46,12 +46,14 @@ T_HII_ION_MIN = 0.9
 # ionizing photon rate; 10% in ionized mass. The radial momentum depends on the M1 transport scheme (7130-8240 Msun km/s
 # over four schemes) and has no independent reference: its reference is their mean with a 10% window, against 19% lost
 # when radiation pressure is switched off. HII_region_subcycle's baseline is the HII_region build and parameter file.
+# HII_region's ionized mass was re-measured with starforge_dev 9674978aa (243-245 Msun over 4, 6 and 8 ranks x 2 threads):
+# the non-equilibrium H2 fixes (collision partners, self-shielding column) raised it by 15%, r_IF by 1.5%.
 # HII_region_simple: two rank/thread layouts agree to 0.1% (r_IF), 0.8% (ionized mass) and 0.02% (radial momentum); its
 # windows are the same fractions.
 HII_REGION_REFERENCE = {
     #                     r_IF (pc), ionized mass (Msun), radial momentum (Msun km/s)
-    "HII_region":        (5.34, 212.0, 7.85e3),
-    "HII_region_subcycle": (5.34, 212.0, 7.85e3),
+    "HII_region":        (5.34, 244.0, 7.85e3),
+    "HII_region_subcycle": (5.34, 244.0, 7.85e3),
     "HII_region_simple": (4.84, 145.0, 4.83e3),
 }
 HII_REGION_WINDOW = (0.04, 0.10, 0.10)  # relative half-widths, same order

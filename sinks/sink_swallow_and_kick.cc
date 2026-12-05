@@ -126,7 +126,7 @@ struct OUTPUT_STRUCT_NAME
     int Sink_CountProgs;
 #endif
 #ifdef GALSF
-    MyFloat Accreted_Age;
+    MyFloat Accreted_FormationTime; /* earliest formation time of the swallowed sinks */
 #endif
 }
 *DATARESULT_NAME, *DATAOUT_NAME; /* dont mess with these names, they get filled-in by your definitions automatically */
@@ -163,8 +163,8 @@ static inline void OUTPUTFUNCTION_NAME(struct OUTPUT_STRUCT_NAME *out, int i, in
 #ifdef SINK_COUNTPROGS
     P[i].Sink_CountProgs += out->Sink_CountProgs;
 #endif
-#if defined(GALSF) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* with protostellar evolution StellarAge is the survivor's own stage clock (ZAMS time on the main sequence), not a formation time to inherit */
-    if(P[i].StellarAge > out->Accreted_Age) {P[i].StellarAge = out->Accreted_Age;}
+#if defined(GALSF) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* with protostellar evolution the survivor keeps its own formation time and stage clock */
+    if(P[i].FormationTime > out->Accreted_FormationTime) {P[i].FormationTime = out->Accreted_FormationTime;}
 #endif
 }
 
@@ -193,7 +193,7 @@ int sink_swallow_and_kick_evaluate(int target, int mode, int *exportflag, int *e
 #endif
 #endif
 #ifdef GALSF
-    out.Accreted_Age = MAX_REAL_NUMBER;
+    out.Accreted_FormationTime = MAX_REAL_NUMBER;
 #endif
 
     /* Now start the actual neighbor computation for this particle */
@@ -380,7 +380,7 @@ int sink_swallow_and_kick_evaluate(int target, int mode, int *exportflag, int *e
 #endif
 #endif
 #ifdef GALSF
-                        out.Accreted_Age = P[j].StellarAge;
+                        out.Accreted_FormationTime = P[j].FormationTime;
 #endif
                         #pragma omp atomic
                         N_sink_swallowed++;
@@ -1179,7 +1179,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         }
 #endif
 #if defined(GALSF)
-        P[j].StellarAge = All.Time; // use this attibute to save the gas cell's formation time for possible subsequent checks for special behavior on its first timestep
+        P[j].FormationTime = All.Time; // the spawn time, for special behaviour on the new cell's first timestep
 #endif
 
         /* now set the real hydro variables. */

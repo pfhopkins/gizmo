@@ -17,7 +17,7 @@
 #ifdef STAR_MERGERS_SHARED
 
 #ifdef STELLA_MERGER_PRODUCT
-/* formation time (StellarAge convention) of a star that is age_yr old now */
+/* formation time (FormationTime convention) of a star that is age_yr old now */
 static double star_formation_time_for_age(double age_yr)
 {
     double age_gyr = age_yr * 1e-9;
@@ -149,7 +149,7 @@ void star_mergers_apply(std::vector<star_merger_action> &actions, const char *ta
             double tab = t0 + 0.1 * (fsum / Mtot) * DMAX(t1 - t0, 0.0);
             P[s_idx].BirthMetallicity = Zb;
             P[s_idx].MstarSampleIMF[0] = Mnew;
-            P[s_idx].StellarAge = star_formation_time_for_age(stellar_t_PMS(logM, logZ) + tab);
+            P[s_idx].FormationTime = star_formation_time_for_age(stellar_t_PMS(logM, logZ) + tab);
 #ifdef GALSF_RESOLVEDISM_WINDS
             {
                 double lage = log10(DMAX(tab, 100.0)), cum = 0;

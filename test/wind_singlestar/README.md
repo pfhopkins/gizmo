@@ -48,6 +48,6 @@ low however `undisturbed` is defined, because initial density perturbations rela
 
 ## Known issues
 
-Injection mode 2 delivers ~30% *more* energy than L_w t, unexplained and held at a loose tolerance so
-the spawning path can be tested at 10%. Unrelated to the merge treatment: with local injection there
-are no spawned cells to merge.
+Injection mode 2 (local) with cooling puts the shell at 0.64 of Weaver's radius (expected failure),
+although without cooling it delivers L_w t to within 4% (tolerance 8%): the deficit is radiated, not
+undelivered.

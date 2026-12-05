@@ -542,7 +542,7 @@ double Get_Gas_Mean_Molecular_Weight_mu(double T_guess, double rho, double *xH0,
     }
 #endif
     fmol = Get_Gas_Molecular_Mass_Fraction(target, T_guess, *xH0, *ne_guess, urad_from_uvb_in_G0, pp, cell); /* use our simple subroutine to estimate this, ignoring UVB and with clumping factor=1 */
-    return 1. / ( X*(1-0.5*fmol) + Y/4. + *ne_guess*HYDROGEN_MASSFRAC + Z/(16.+12.*fmol) ); // since our ne is defined in some routines with He, should multiply by universal
+    return 1. / ( X*(1-0.5*fmol) + Y/4. + *ne_guess*X + Z/(16.+12.*fmol) ); // ne is electrons per H nucleus: count them with the nuclei's X, as convert_temp_to_u does
 #else
     return 4./(3.+5.*HYDROGEN_MASSFRAC); // fully-ionized H-He plasma
 #endif

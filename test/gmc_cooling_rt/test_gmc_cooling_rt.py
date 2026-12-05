@@ -60,10 +60,11 @@ def _load_gmc_data(f):
         }
 
 
-# Reference from the cold neutral start (InitGasTemp 100), regenerated 2026-12: the conservative M1 exchange across
-# timebins and the radiation and cooling fixes merged with it moved the statistics by up to 20%. Three rank/thread
-# layouts agree with it to 2.5%. Versioned so older checkouts keep their reference.
-BENCHMARK = "gmc_cooling_rt_exact_2026-12.hdf5"
+# Reference from the cold neutral start (InitGasTemp 100), regenerated 2026-12 with the line-cooling bath at the IR
+# field's energy-density temperature: the temperature statistic is up to 31% below the previous reference, the other
+# statistics within 5% of it. Three rank/thread layouts agree with it to 2.2%. Versioned so older checkouts keep
+# their reference.
+BENCHMARK = "gmc_cooling_rt_exact_2026-12b.hdf5"
 
 
 def _render_combined_gmc_plots(test_dir):
@@ -123,7 +124,8 @@ _baseline_stats_cache = {}
 
 _SUBCYCLE_XFAIL = pytest.mark.xfail(
     reason="TRANSPORT_SUBCYCLE does not yet reproduce the un-subcycled result: urad_FUV "
-           "drifts ~17% from baseline. Tracked; the baseline variant is the live gate",
+           "differs from baseline by 9-11% against the 10% bound, so it passes or fails with the machine. "
+           "Tracked; the baseline variant is the live gate",
     strict=False,
     raises=AssertionError,  # a run that crashes or stops early is not the known miss
 )
