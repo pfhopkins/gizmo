@@ -333,6 +333,7 @@ int  gpu_force_update_hmax_available(void);   /* 1 when the local part runs on t
 /* The per-type bands of a fresh tree on the device (force_refresh_hmax_per_type_host's result): 0 = done, 1 = not taken. */
 int  gpu_refresh_hmax_per_type(int numnodestree);
 void gpu_force_update_hmax_release(void);
+void gpu_force_update_hmax_scratch_release(void); /* free persistent hmax scratch (full tree free / shutdown) */
 void gpu_node_dirty_grow_to(int cap);   /* keep the set as large as the mirror when foreign storage grows */
 void gpu_node_dirty_release(void);
 long long gpu_node_dirty_unsafe_events(void);   /* fail-safe firings, run-total; a silent
