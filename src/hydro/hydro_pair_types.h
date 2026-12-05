@@ -40,6 +40,34 @@
 #define HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
 #endif
 
+/* Later transport sub-steps can replay cached pair geometry (written on sub-step 0)
+ * when every enabled transport consumer reads only those cached pair scalars plus
+ * current per-cell transport fields (no kernel.dp, rinv, bhat, or alfven2). */
+#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
+    !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && \
+    !defined(CRFLUID_INJECTION_AT_SHOCKS) && \
+    !defined(RT_EVOLVE_INTENSITIES) && \
+    (!defined(RT_SOLVER_EXPLICIT) || (defined(RT_EVOLVE_ENERGY) && defined(RT_EVOLVE_FLUX) && !defined(RT_M1_SECONDORDER) && defined(RT_ENHANCED_NUMERICAL_DIFFUSION)))
+#define HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+#endif
+
+/* Compact 64-byte POD caching frozen pair geometry from transport sub-step 0
+ * for the prefix of CSR pairs that execute on later sub-steps (s > 0). */
+struct transport_substep_pair_geom {
+    double Face_Area_Vec[3];
+    double Face_Area_Norm;   /* 0.0 sentinel: pair skipped or zero face */
+    double half_dfvel;       /* 0.5 * fabs(face_vel_i - face_vel_j) */
+    double vsig;             /* kernel.vsig from sub-step 0 Riemann solve */
+    double r;                /* kernel.r */
+    double Particle_Size_j;  /* cell size of neighbor j */
+};
+static_assert(sizeof(struct transport_substep_pair_geom) == 64,
+              "transport_substep_pair_geom must be 64 bytes");
+static_assert(std::is_trivially_copyable<struct transport_substep_pair_geom>::value,
+              "transport_substep_pair_geom must be trivially copyable");
+static_assert(std::is_standard_layout<struct transport_substep_pair_geom>::value,
+              "transport_substep_pair_geom must be standard layout");
+
 /* Per-active row invariants precomputed once per active particle rather than
  * recomputed for every neighbor j in hydro_accumulate_neighbor. */
 struct hydro_row_precomp {
