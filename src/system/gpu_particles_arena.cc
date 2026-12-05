@@ -14,6 +14,9 @@
 #include <Kokkos_Core.hpp>
 #include <exception>
 #include <string>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #if defined(KOKKOS_ENABLE_HIP)
 #include <hip/hip_runtime.h>   /* hipMemAdvise, for the particle-storage placement policy below */
 #elif defined(KOKKOS_ENABLE_CUDA)
@@ -1000,7 +1003,40 @@ extern "C" void gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, co
     }
 }
 
-extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
+/* Device blocks of a call's lifetime are reused instead of returned.  Each allocation and release costs host time on a GPU --
+ * the runtime call, and for Kokkos a copy of the block's header to the device and a wait for it -- tens of times per step on
+ * the steps whose device work is small (measured on Grace-Blackwell: ~9.5 ms of a 300 ms step).  A released block of up to
+ * DEVICE_CACHE_MAX_BLOCK is kept in a list for its size class (powers of two from DEVICE_CACHE_MIN_CLASS) while the kept
+ * total stays within DEVICE_CACHE_CAP, and the next request of that class takes it.  Larger blocks, and releases beyond the
+ * cap, go back to the device as before, so a step's memory rises by at most the cap.  The kept bytes are counted as free by
+ * gizmo_device_has_room (they come back on demand) and an allocation the device refuses first returns them and retries.
+ * A block is kept only after the device is idle, so its next user, on whatever queue, cannot overlap its last one.
+ * Builds with no device pass straight through (host memory is not held back). */
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+#define DEVICE_CACHE_ENABLED 1
+#endif
+#ifdef DEVICE_CACHE_ENABLED
+static const size_t DEVICE_CACHE_MIN_CLASS = (size_t) 64 << 10;
+static const size_t DEVICE_CACHE_MAX_BLOCK = (size_t) 32 << 20;
+static const size_t DEVICE_CACHE_CAP       = (size_t) 256 << 20;
+enum { DEVICE_CACHE_CLASSES = 10 };   /* 64 KB .. 32 MB */
+static std::mutex g_device_cache_mutex;
+static std::unordered_map<void *, int> g_device_cache_issued;   /* block -> size class, for blocks allocated at a class size */
+static std::vector<void *> g_device_cache_kept[DEVICE_CACHE_CLASSES];
+static size_t g_device_cache_kept_bytes = 0;
+static int    g_device_cache_closed = 0;   /* after the release at teardown: pass through */
+
+static int device_cache_class(size_t nbytes)
+{
+    if(nbytes == 0 || nbytes > DEVICE_CACHE_MAX_BLOCK) {return -1;}
+    int c = 0;
+    for(size_t s = DEVICE_CACHE_MIN_CLASS; s < nbytes; s <<= 1) {c++;}
+    return c;
+}
+static size_t device_cache_class_bytes(int c) {return DEVICE_CACHE_MIN_CLASS << c;}
+#endif
+
+static void *device_alloc_plain(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
@@ -1015,9 +1051,110 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
     }
 }
 
+/* Every kept block back to the device (an allocation it refused, and teardown). */
+extern "C" void gizmo_gpu_device_cache_drain(void)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    std::vector<void *> blocks;
+    {
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        for(int c = 0; c < DEVICE_CACHE_CLASSES; c++) {
+            for(void *p : g_device_cache_kept[c]) {blocks.push_back(p); g_device_cache_issued.erase(p);}
+            g_device_cache_kept[c].clear();
+        }
+        g_device_cache_kept_bytes = 0;
+    }
+    for(void *p : blocks) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(p);}
+#endif
+}
+
+/* Before Kokkos::finalize: nothing kept may outlive it, and later releases pass straight through. */
+extern "C" void gizmo_gpu_device_cache_release(void)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_closed = 1;}
+    gizmo_gpu_device_cache_drain();
+#endif
+}
+
+/* Bytes kept for reuse: free in every sense but the device's own count. */
+extern "C" size_t gizmo_gpu_device_cache_bytes(void)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+    return g_device_cache_kept_bytes;
+#else
+    return 0;
+#endif
+}
+
+extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    const int c = device_cache_class(nbytes);
+    if(c >= 0) {
+        {
+            std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+            if(!g_device_cache_closed && !g_device_cache_kept[c].empty()) {
+                void *p = g_device_cache_kept[c].back();
+                g_device_cache_kept[c].pop_back();
+                g_device_cache_kept_bytes -= device_cache_class_bytes(c);
+                return p;
+            }
+        }
+        /* a class-size block under one label, so kept bytes are never booked to whichever caller first used the size */
+        void *p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
+        if(!p) {gizmo_gpu_device_cache_drain(); p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");}
+        if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued[p] = c; return p;}
+        /* Rounded class-size allocation failed even after draining the cache: retry at exact nbytes as non-cacheable. */
+        p = device_alloc_plain(nbytes, label);
+        if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued.erase(p);}
+        return p;
+    }
+    void *p = device_alloc_plain(nbytes, label);
+    if(!p && nbytes > 0) {gizmo_gpu_device_cache_drain(); p = device_alloc_plain(nbytes, label);}
+    /* this address may once have held a class-size block released without this function: it is not one now */
+    if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued.erase(p);}
+    return p;
+#else
+    return device_alloc_plain(nbytes, label);
+#endif
+}
+
 extern "C" void gizmo_gpu_free_device(void *ptr)
 {
-    if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);}
+    if(!ptr) {return;}
+#ifdef DEVICE_CACHE_ENABLED
+    int maybe_cache = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        auto it = g_device_cache_issued.find(ptr);
+        if(it != g_device_cache_issued.end()) {
+            if(!g_device_cache_closed &&
+               g_device_cache_kept_bytes + device_cache_class_bytes(it->second) <= DEVICE_CACHE_CAP) {
+                maybe_cache = 1;
+            } else {
+                g_device_cache_issued.erase(it);
+            }
+        }
+    }
+    if(maybe_cache) {
+        Kokkos::fence("gizmo_gpu_free_device: keep the block for reuse");   /* no queue may still use it */
+        std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+        auto it = g_device_cache_issued.find(ptr);
+        if(it != g_device_cache_issued.end()) {
+            const int c = it->second;
+            const size_t blk_bytes = device_cache_class_bytes(c);
+            if(!g_device_cache_closed && g_device_cache_kept_bytes + blk_bytes <= DEVICE_CACHE_CAP) {
+                g_device_cache_kept[c].push_back(ptr);
+                g_device_cache_kept_bytes += blk_bytes;
+                return;
+            }
+            g_device_cache_issued.erase(it);
+        }
+    }
+#endif
+    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);
 }
 
 extern "C" void gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes)

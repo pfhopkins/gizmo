@@ -2057,7 +2057,7 @@ static void *nlr_active_stage_alloc_bytes(size_t bytes, const char *label)
 static void nlr_active_stage_free(void *p)
 {
     if(p == NULL) { return; }
-    Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(p);
+    gizmo_gpu_free_device(p);
 }
 
 /* ============================================================================
