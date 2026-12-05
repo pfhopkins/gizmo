@@ -130,7 +130,7 @@ static void particle_staging_free_host2(void)
 
 /* Reclaim the idle persistent staging pool under memory pressure. Returns 1 if
  * resident storage was actually released, so callers can retry the failed alloc once. */
-static int particle_staging_pool_trim_if_idle(void)
+extern "C" int particle_staging_pool_trim_if_idle(void)
 {
     int trimmed = 0;
     if(!g_stage_pool_in_use && (g_stage_pool.host_P || g_stage_pool.host_Cell

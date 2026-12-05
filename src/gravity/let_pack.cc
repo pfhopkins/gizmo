@@ -2668,7 +2668,11 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         if(units < 0)
         {
             if(send_per_rank[r])     {free(send_per_rank[r]);     send_per_rank[r]     = NULL;}
-            if(optional_split && send_hdr_per_rank[r]) {free(send_hdr_per_rank[r]); send_hdr_per_rank[r] = NULL;}
+            if(optional_split && send_hdr_per_rank[r])
+            {
+                let_wire_note_delta(pk, -((long long) hcap * (long long) sizeof(struct LETSubtreeHeader)));
+                free(send_hdr_per_rank[r]); send_hdr_per_rank[r] = NULL;
+            }
             total = 0; htotal = 0;
         }
         else if(done_flags)
@@ -2688,18 +2692,35 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
                                     + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader)));
             free(x.buf); free(x.hdr); x.buf = NULL; x.hdr = NULL;
         }
-        if(optional_split)
-        {
-            if(units < 0 && pk->scratch)
-            {
-                let_wire_note_delta(pk, -((long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)));
-                free(pk->scratch); pk->scratch = NULL; pk->scratch_cap = 0;
-            }
-            pk->pack_oom = oom_before;
-        }
+        if(optional_split) {pk->pack_oom = oom_before;}
     }
     if(optional_split)
     {
+        /* Release temporary join scratch and split-only destination covers before any
+         * unfinished destinations retry through the lower-memory streaming path. */
+        int any_retry = 0;
+        if(done_flags)
+        {
+            for(int d = 0; d < n_dest_in; d++) {if(!done_flags[dests_in[d]]) {any_retry = 1; break;}}
+        }
+        if(any_retry)
+        {
+            for(int t = 0; t < g_pack_ctx_n; t++)
+            {
+                struct LETPackContext *pk = &g_pack_ctx[t];
+                if(pk->scratch)
+                {
+                    let_wire_note_delta(pk, -((long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)));
+                    free(pk->scratch); pk->scratch = NULL; pk->scratch_cap = 0;
+                }
+            }
+            for(int d = 0; d < g_pack_dest_n; d++)
+            {
+                free(g_pack_dest[d].cover);        g_pack_dest[d].cover        = NULL; g_pack_dest[d].cover_cap = 0; g_pack_dest[d].cover_n = 0;
+                free(g_pack_dest[d].cover_leaves); g_pack_dest[d].cover_leaves = NULL; g_pack_dest[d].cover_leaf_cap = 0;
+                g_pack_dest[d].cover_max_depth = 0; g_pack_dest[d].pack_oom = 0;
+            }
+        }
         for(int t = 0; t < g_pack_ctx_n; t++) {g_pack_ctx[t].pack_oom = prev_worker_oom[(size_t) t];}
     }
     return 1;
@@ -3914,9 +3935,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 if(da != db) {return da < db;}
                 return a < b;
             });
-            /* If one or more nearest-neighbor destinations would exceed half a worker's fair share of
-             * this rank's LET volume, split those few heavy destinations across all workers in top-leaf
-             * runs first so no single thread stalls the rank (and downstream Alltoallv) on a giant pack. */
+            /* If any outlier destination exceeds a full worker's share of this rank's prior LET record
+             * volume (ordered by prior volume, with center distance breaking ties), split up to n_workers
+             * such destinations across all workers in top-leaf runs first so no single thread stalls the
+             * rank (and downstream Alltoallv) on a giant pack. */
             if(have_hist && n_own >= 2)
             {
                 long long total_prev = 0;

@@ -148,6 +148,7 @@ int particle_staging_acquire(struct ParticleStagingBatch *batch, int capacity);
 
 /* Release them. A zero-initialised or already-released batch is left alone. */
 void particle_staging_release(struct ParticleStagingBatch *batch);
+int  particle_staging_pool_trim_if_idle(void);
 
 /* Release the persistent pinned particle-staging pool before Kokkos::finalize(). */
 void particle_staging_pool_release(void);
