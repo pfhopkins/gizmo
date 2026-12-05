@@ -2990,6 +2990,7 @@ void gizmo_kokkos_finalize(void)
     gpu_gravtree_tables_release();
     gpu_force_update_hmax_scratch_release();
     gpu_leaf_mirror_release();
+    gx_device_receiver_walk_release();
     gpu_node_dirty_release();
     gpu_topology_build_release();
     gizmo_gpu_copy_staging_release();

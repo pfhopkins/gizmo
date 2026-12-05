@@ -188,13 +188,13 @@ GxLeafMirrorView gx_leaf_mirror_current(int n_reachable)
         gpu_dirty_tracker_consume(g_leaf_dirty, leaf_mirror_collect_cb, &collect);
         const int n_marked = (int) marked.size();
         if(n_marked > 0) {
-            int *idx = (int *) gizmo_gpu_alloc_shared((size_t)n_marked * sizeof(int), "leaf_mirror_marked");
+            int *idx = (int *) gizmo_gpu_alloc_shared_cached((size_t)n_marked * sizeof(int), "leaf_mirror_marked");
             if(!idx) {g_leaf_slots_moved_filled = 0; return none;}   /* the marks are consumed: the next use fills whole */
-            for(int k = 0; k < n_marked; k++) {idx[k] = marked[k];}
+            memcpy(idx, marked.data(), (size_t)n_marked * sizeof(int));
             Kokkos::parallel_for("leaf_mirror_refresh", n_marked, KOKKOS_LAMBDA(int k) {
                 const int j = idx[k]; lp[j] = Pd[j].Pos; lt[j] = (unsigned char)Pd[j].Type;});
             Kokkos::fence();
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx);
+            gizmo_gpu_free_shared_cached(idx);
         }
     }
     GxLeafMirrorView view;
@@ -3787,6 +3787,136 @@ int gx_device_fused_walk_prepare(struct GxDeviceTreeView *out, const char *calle
     return 0;
 }
 
+/* Persistent grow-only host + device workspace for gx_device_receiver_walk().
+ * Reused across density/gradient/hydro/feedback calls within a tree epoch so each call
+ * avoids 7 synchronous device malloc/free round-trips and 6 host vector mmap/munmap
+ * page-fault storms (~32 B/local leaf + ~4 B/pair on host and device, plus ~11 MB of
+ * fixed batch staging).  Surrendered on force_treefree() and gizmo_kokkos_finalize(),
+ * or immediately on any allocation failure before declining to the host walk. */
+struct GxRecvWorkspace {
+    std::vector<struct gx_recv_leaf_t>       leaf_h;
+    std::vector<struct gx_export_envelope_t> env_h;
+    std::vector<int>                         counts_h;
+    std::vector<int64_t>                     offsets_h;
+    std::vector<int>                         pairs_h;
+    std::vector<struct gx_candidate_row>     rows_h;
+    struct gx_recv_leaf_t                   *leaf_d    = NULL;
+    struct gx_export_envelope_t             *env_d     = NULL;
+    int                                     *scratch_d = NULL;
+    int                                     *counts_d  = NULL;
+    int64_t                                 *offsets_d = NULL;
+    int                                     *pairs_d   = NULL;
+    int                                     *anomaly_d = NULL;
+    long                                     leaf_cap  = 0;
+    long                                     pair_cap  = 0;
+    int                                      fixed_ready = 0;
+};
+static struct GxRecvWorkspace g_gx_recv_ws;
+
+void gx_device_receiver_walk_release(void)
+{
+    if(g_gx_recv_ws.leaf_d || g_gx_recv_ws.env_d || g_gx_recv_ws.scratch_d ||
+       g_gx_recv_ws.counts_d || g_gx_recv_ws.offsets_d || g_gx_recv_ws.pairs_d || g_gx_recv_ws.anomaly_d) {
+        Kokkos::fence("gx_recv_ws_release");
+    }
+    if(g_gx_recv_ws.leaf_d)    {gizmo_gpu_free_device(g_gx_recv_ws.leaf_d);    g_gx_recv_ws.leaf_d    = NULL;}
+    if(g_gx_recv_ws.env_d)     {gizmo_gpu_free_device(g_gx_recv_ws.env_d);     g_gx_recv_ws.env_d     = NULL;}
+    if(g_gx_recv_ws.scratch_d) {gizmo_gpu_free_device(g_gx_recv_ws.scratch_d); g_gx_recv_ws.scratch_d = NULL;}
+    if(g_gx_recv_ws.counts_d)  {gizmo_gpu_free_device(g_gx_recv_ws.counts_d);  g_gx_recv_ws.counts_d  = NULL;}
+    if(g_gx_recv_ws.offsets_d) {gizmo_gpu_free_device(g_gx_recv_ws.offsets_d); g_gx_recv_ws.offsets_d = NULL;}
+    if(g_gx_recv_ws.pairs_d)   {gizmo_gpu_free_device(g_gx_recv_ws.pairs_d);   g_gx_recv_ws.pairs_d   = NULL;}
+    if(g_gx_recv_ws.anomaly_d) {gizmo_gpu_free_device(g_gx_recv_ws.anomaly_d); g_gx_recv_ws.anomaly_d = NULL;}
+    std::vector<struct gx_recv_leaf_t>().swap(g_gx_recv_ws.leaf_h);
+    std::vector<struct gx_export_envelope_t>().swap(g_gx_recv_ws.env_h);
+    std::vector<int>().swap(g_gx_recv_ws.counts_h);
+    std::vector<int64_t>().swap(g_gx_recv_ws.offsets_h);
+    std::vector<int>().swap(g_gx_recv_ws.pairs_h);
+    std::vector<struct gx_candidate_row>().swap(g_gx_recv_ws.rows_h);
+    g_gx_recv_ws.leaf_cap    = 0;
+    g_gx_recv_ws.pair_cap    = 0;
+    g_gx_recv_ws.fixed_ready = 0;
+}
+
+static int gx_recv_ws_acquire(int num_local, long pair_cap)
+{
+    /* Host staging first: catch std::bad_alloc so a throw cannot escape between the
+     * envelope exchange and the caller's collective reduction. */
+    try {
+        if(!g_gx_recv_ws.fixed_ready) {
+            g_gx_recv_ws.env_h.resize((size_t)GX_RECV_BATCH);
+            g_gx_recv_ws.counts_h.resize((size_t)GX_RECV_BATCH);
+            g_gx_recv_ws.offsets_h.resize((size_t)GX_RECV_BATCH);
+            g_gx_recv_ws.rows_h.resize((size_t)GX_RECV_BATCH);
+        }
+        if((long)num_local > g_gx_recv_ws.leaf_cap) {
+            g_gx_recv_ws.leaf_h.resize((size_t)num_local);
+        }
+        if(pair_cap > g_gx_recv_ws.pair_cap) {
+            g_gx_recv_ws.pairs_h.resize((size_t)pair_cap);
+        }
+    } catch(const std::bad_alloc &) {
+        printf("gx_device_receiver_walk: task %d could not reserve host staging for %d local leaves; answering on the host\n",
+               ThisTask, num_local);
+        fflush(stdout);
+        gx_device_receiver_walk_release();
+        return -1;
+    }
+
+    if(!g_gx_recv_ws.fixed_ready) {
+        g_gx_recv_ws.env_d     = gx_recv_alloc<struct gx_export_envelope_t>("gx_recv_env",     (size_t)GX_RECV_BATCH);
+        g_gx_recv_ws.scratch_d = gx_recv_alloc<int>("gx_recv_scratch", (size_t)GX_RECV_BATCH * GX_RECV_STRIDE);
+        g_gx_recv_ws.counts_d  = gx_recv_alloc<int>("gx_recv_counts",  (size_t)GX_RECV_BATCH);
+        g_gx_recv_ws.offsets_d = gx_recv_alloc<int64_t>("gx_recv_offsets", (size_t)GX_RECV_BATCH);
+        g_gx_recv_ws.anomaly_d = gx_recv_alloc<int>("gx_recv_anomaly", 1);
+        if(!g_gx_recv_ws.env_d || !g_gx_recv_ws.scratch_d || !g_gx_recv_ws.counts_d ||
+           !g_gx_recv_ws.offsets_d || !g_gx_recv_ws.anomaly_d) {
+            printf("gx_device_receiver_walk: task %d could not reserve device buffers for %d local leaves; answering on the host\n",
+                   ThisTask, num_local);
+            fflush(stdout);
+            gx_device_receiver_walk_release();
+            return -1;
+        }
+        g_gx_recv_ws.fixed_ready = 1;
+    }
+
+    if((long)num_local > g_gx_recv_ws.leaf_cap) {
+        if(g_gx_recv_ws.leaf_d) {
+            Kokkos::fence("gx_recv_ws_grow_leaf");
+            gizmo_gpu_free_device(g_gx_recv_ws.leaf_d);
+            g_gx_recv_ws.leaf_d = NULL;
+            g_gx_recv_ws.leaf_cap = 0;
+        }
+        g_gx_recv_ws.leaf_d = gx_recv_alloc<struct gx_recv_leaf_t>("gx_recv_leaf", (size_t)num_local);
+        if(!g_gx_recv_ws.leaf_d) {
+            printf("gx_device_receiver_walk: task %d could not reserve device buffers for %d local leaves; answering on the host\n",
+                   ThisTask, num_local);
+            fflush(stdout);
+            gx_device_receiver_walk_release();
+            return -1;
+        }
+        g_gx_recv_ws.leaf_cap = (long)num_local;
+    }
+
+    if(pair_cap > g_gx_recv_ws.pair_cap) {
+        if(g_gx_recv_ws.pairs_d) {
+            Kokkos::fence("gx_recv_ws_grow_pairs");
+            gizmo_gpu_free_device(g_gx_recv_ws.pairs_d);
+            g_gx_recv_ws.pairs_d = NULL;
+            g_gx_recv_ws.pair_cap = 0;
+        }
+        g_gx_recv_ws.pairs_d = gx_recv_alloc<int>("gx_recv_pairs", (size_t)pair_cap);
+        if(!g_gx_recv_ws.pairs_d) {
+            printf("gx_device_receiver_walk: task %d could not reserve device buffers for %d local leaves; answering on the host\n",
+                   ThisTask, num_local);
+            fflush(stdout);
+            gx_device_receiver_walk_release();
+            return -1;
+        }
+        g_gx_recv_ws.pair_cap = pair_cap;
+    }
+    return 0;
+}
+
 int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n_env,
                             const int *envelope_peer,
                             unsigned int supply_mask, int search_mode,
@@ -3875,55 +4005,22 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
      * decline paths all sit before anything is written. */
     const long pair_cap = (GX_RECV_PAIR_FLOOR > (long)num_local) ? GX_RECV_PAIR_FLOOR : (long)num_local;
 
-    /* Device buffers.  Allocated once for the whole call and reused across every
-     * batch.  A failure here is reported as a decline, not an abort: the caller
-     * runs the host walk, and this window holds no collectives so no other rank
-     * needs to agree. */
-    /* Host buffers first: std::vector throws rather than returning null, and a
-     * throw escaping this function would take the rank down between the envelope
-     * exchange and the caller's reduction.  Reserving them here turns that into
-     * the same decline every other resource failure produces. */
-    std::vector<struct gx_recv_leaf_t>     leaf_h;
-    std::vector<struct gx_export_envelope_t> env_h;
-    std::vector<int>     counts_h;
-    std::vector<int64_t> offsets_h;
-    std::vector<int>     pairs_h;
-    std::vector<struct gx_candidate_row> rows_h;
-    try {
-        leaf_h.resize((size_t)num_local);
-        env_h.resize((size_t)GX_RECV_BATCH);
-        counts_h.resize((size_t)GX_RECV_BATCH);
-        offsets_h.resize((size_t)GX_RECV_BATCH);
-        pairs_h.resize((size_t)pair_cap);
-        rows_h.resize((size_t)GX_RECV_BATCH);
-    } catch(const std::bad_alloc &) {
-        printf("gx_device_receiver_walk: task %d could not reserve host staging for %d local leaves; answering on the host\n",
-               ThisTask, num_local);
-        fflush(stdout);
-        return GX_RECEIVER_DECLINED;
-    }
-
-    struct gx_recv_leaf_t *leaf_d = gx_recv_alloc<struct gx_recv_leaf_t>("gx_recv_leaf", (size_t)num_local);
-    struct gx_export_envelope_t *env_d = gx_recv_alloc<struct gx_export_envelope_t>("gx_recv_env", (size_t)GX_RECV_BATCH);
-    int     *scratch_d = gx_recv_alloc<int>("gx_recv_scratch", (size_t)GX_RECV_BATCH * GX_RECV_STRIDE);
-    int     *counts_d  = gx_recv_alloc<int>("gx_recv_counts",  (size_t)GX_RECV_BATCH);
-    int64_t *offsets_d = gx_recv_alloc<int64_t>("gx_recv_offsets", (size_t)GX_RECV_BATCH);
-    int     *pairs_d   = gx_recv_alloc<int>("gx_recv_pairs",   (size_t)pair_cap);
-    int     *anomaly_d = gx_recv_alloc<int>("gx_recv_anomaly", 1);
-
-    if(!leaf_d || !env_d || !scratch_d || !counts_d || !offsets_d || !pairs_d || !anomaly_d) {
-        printf("gx_device_receiver_walk: task %d could not reserve device buffers for %d local leaves; answering on the host\n",
-               ThisTask, num_local);
-        fflush(stdout);
-        if(leaf_d)    {gizmo_gpu_free_device(leaf_d);}
-        if(env_d)     {gizmo_gpu_free_device(env_d);}
-        if(scratch_d) {gizmo_gpu_free_device(scratch_d);}
-        if(counts_d)  {gizmo_gpu_free_device(counts_d);}
-        if(offsets_d) {gizmo_gpu_free_device(offsets_d);}
-        if(pairs_d)   {gizmo_gpu_free_device(pairs_d);}
-        if(anomaly_d) {gizmo_gpu_free_device(anomaly_d);}
-        return GX_RECEIVER_DECLINED;
-    }
+    /* Persistent grow-only host + device workspace (reused across calls within a tree epoch;
+     * released on force_treefree() / shutdown or on any allocation failure before declining). */
+    if(gx_recv_ws_acquire(num_local, pair_cap) != 0) {return GX_RECEIVER_DECLINED;}
+    auto &leaf_h    = g_gx_recv_ws.leaf_h;
+    auto &env_h     = g_gx_recv_ws.env_h;
+    auto &counts_h  = g_gx_recv_ws.counts_h;
+    auto &offsets_h = g_gx_recv_ws.offsets_h;
+    auto &pairs_h   = g_gx_recv_ws.pairs_h;
+    auto &rows_h    = g_gx_recv_ws.rows_h;
+    struct gx_recv_leaf_t       *leaf_d    = g_gx_recv_ws.leaf_d;
+    struct gx_export_envelope_t *env_d     = g_gx_recv_ws.env_d;
+    int                         *scratch_d = g_gx_recv_ws.scratch_d;
+    int                         *counts_d  = g_gx_recv_ws.counts_d;
+    int64_t                     *offsets_d = g_gx_recv_ws.offsets_d;
+    int                         *pairs_d   = g_gx_recv_ws.pairs_d;
+    int                         *anomaly_d = g_gx_recv_ws.anomaly_d;
 
     using UmHostI   = Kokkos::View<int*,     Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
     using UmHostI64 = Kokkos::View<int64_t*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -4140,14 +4237,6 @@ int gx_device_receiver_walk(const struct gx_export_envelope_t *envelopes, long n
         Kokkos::View<const int, DevSp, Kokkos::MemoryTraits<Kokkos::Unmanaged>> ad(anomaly_d);
         Kokkos::deep_copy(ah, ad);
     }
-
-    gizmo_gpu_free_device(leaf_d);
-    gizmo_gpu_free_device(env_d);
-    gizmo_gpu_free_device(scratch_d);
-    gizmo_gpu_free_device(counts_d);
-    gizmo_gpu_free_device(offsets_d);
-    gizmo_gpu_free_device(pairs_d);
-    gizmo_gpu_free_device(anomaly_d);
 
     /* The host walk stops the run on this state, so reaching it here means the
      * same thing.  Falling back would only hide a malformed tree: the host walk

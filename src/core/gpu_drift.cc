@@ -96,39 +96,34 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     if(out_n_drifted) {*out_n_drifted = 0;}
     if(n_idx <= 0) {return drift_batch_status_();}
 
-    /* Compact to the particles that are not already at time1. The drift body returns
-       immediately for the rest, so staging them would be copying a whole struct each
-       way to do nothing. At the full-drift site this pass is O(NumPart) at a site that
-       is already O(NumPart) by definition; the other sites filter a list they hold. */
-    /* The one allocation is made before the scan and caught: a caller may be inside a window with no
-       collectives, where an allocation failure has to become a controlled stop taken by every rank
-       rather than an exception that ends this one.  Each index writes its own slot -- the particle, or
-       -1 when it is already current -- so nothing grows inside the parallel region, whatever team size
-       OpenMP provides; a stable compaction then keeps the list in index order at any thread count. */
+    /* Compact to the particles that are not already at time1 via GizmoOrderedSelection,
+       preserving ascending input order on any thread count without a full-n_idx scratch array.
+       Both the tiny block-prefix allocation and the compacted output vector sit inside the
+       try/catch so an OOM becomes controlled stop 7739 rather than an uncaught throw inside a
+       collective-free window. */
+    auto keep = [&](long k) -> bool {
+        const int i = idx ? idx[k] : (int) k;
+        return P[i].Ti_current != time1;
+    };
+    GizmoOrderedSelection sel;
     std::vector<int> needs_drift;
-    try {needs_drift.resize((size_t) n_idx);}
-    catch(const std::bad_alloc &) {
+    try {
+        const long n_kept = sel.count((long) n_idx, HOST_THREAD_BOOKKEEPING, keep);
+        needs_drift.resize((size_t) n_kept);
+        if(n_kept > 0) {
+            int *dst = needs_drift.data();
+            sel.fill(keep, [&](long k, long slot) -> int {
+                dst[slot] = idx ? idx[k] : (int) k;
+                return 0;
+            });
+        }
+    } catch(const std::bad_alloc &) {
         printf("drift_particles_batch: task %d could not reserve the work list for %d particles\n", ThisTask, n_idx);
         fflush(stdout);
         gizmo_request_controlled_stop(7739, "drift_particles_batch: could not allocate its work list",
                                       __FILE__, __LINE__, __FUNCTION__);
         return drift_batch_status_();
     }
-    int *slot = needs_drift.data();
-    /* Threaded above a handful of indices: the full-drift site hands over every particle, and reading
-       Ti_current out of the particle array is a strided pass over the whole of it, which is a large part
-       of what running the drift in bulk is meant to remove. */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_idx))
-#endif
-    for(int k = 0; k < n_idx; k++)
-    {
-        const int i = idx ? idx[k] : k;
-        slot[k] = (P[i].Ti_current != time1) ? i : -1;
-    }
-    int n_kept = 0;
-    for(int k = 0; k < n_idx; k++) {if(slot[k] >= 0) {slot[n_kept++] = slot[k];}}
-    needs_drift.resize((size_t) n_kept);
     const int n_need = (int) needs_drift.size();
     /* Hand back the compaction this routine already had to perform, so a caller
        with per-advanced-particle follow-up does not recompute it. memmove, not
@@ -175,12 +170,15 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
     if(Kokkos::SpaceAccessibility<Kokkos::DefaultExecutionSpace,
                                   GIZMO_KOKKOS_SHARED_SPACE>::accessible)
     {
-        int *idx_dev = (int *) gizmo_gpu_alloc_shared((size_t)n_need * sizeof(int), "drift_inplace_idx");
+        int *idx_dev = (int *) gizmo_gpu_alloc_shared_cached((size_t)n_need * sizeof(int), "drift_inplace_idx");
         if(!idx_dev) {   /* no shared memory for the index list: the particles still
                             have to be drifted, so the host loop takes them. */
             drift_particles_host_(needs_drift.data(), n_need, time1);
             return drift_batch_status_();
         }
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+        gizmo_gpu_place_shared_host(idx_dev, (size_t)n_need * sizeof(int), "drift_inplace_idx");
+#endif
         memcpy(idx_dev, needs_drift.data(), (size_t)n_need * sizeof(int));
         /* Captured by value: a lambda reaching for the P/CellP globals would read
            host memory silently on device. */
@@ -196,7 +194,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
             if(position_outside_domain_extent(kp[i].Pos[0], kp[i].Pos[1], kp[i].Pos[2], dc0, dc1, dc2, dlen)) {n_outside++;}
         });
         if(n_outside_extent > 0) {DomainExtentOutgrownLocal = 1;}
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(idx_dev);
+        gizmo_gpu_free_shared_cached(idx_dev);
         gpu_particles_arena_invalidate();   /* P/CellP mutated in place; arena stale */
         return drift_batch_status_();
     }
