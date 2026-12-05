@@ -931,7 +931,7 @@ gpu_grav_particle_source_at(struct particle_data *P_dev, struct gas_cell_data *C
     gpu_grav_particle_now_t out;
     const integertime ti_source = P_dev[no].Ti_current;
     if(ti_source >= ti) {   /* read as stored, without building the predictor (which also loads the cell under MFV) */
-        if(ti_source > ti) {gpu_grav_note_source_ahead(time_fault, 0, no, ti_source);}
+        if(ti_source > ti && time_fault) {gpu_grav_note_source_ahead(time_fault, 0, no, ti_source);}
         out.pos = P_dev[no].Pos; out.vel = P_dev[no].Vel; out.mass = P_dev[no].Mass;
         return out;
     }
@@ -1454,7 +1454,7 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
 #endif
             grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = src.ptype_sec; prox_src.src_mass = src_mass;
             if(use_cache) {
-                const gpu_grav_particle_now_t sink_m = gpu_grav_particle_source_at(P_dev, ctx.CellP_dev, no, ctx.ti, ctx.tables, ctx.time_fault);
+                const gpu_grav_particle_now_t sink_m = gpu_grav_particle_source_at(P_dev, ctx.CellP_dev, no, ctx.ti, ctx.tables, NULL);
                 prox_src.motion.vel = sink_m.vel;
             } else {
                 prox_src.motion.vel = src_vel;   /* the state this interaction was evaluated at, mirroring forcetree.cc, so (dr, vel) stays a consistent pair on a Hermite pass */
@@ -3212,10 +3212,11 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     ctx.leaf_cache = NULL;
     ctx.leaf_cache_n = 0;
 #if !defined(HERMITE_INTEGRATION) && !defined(SINK_DYNFRICTION_FROMTREE) && !defined(COMPUTE_JERK_IN_GRAVTREE) && !defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) && !defined(SPECIAL_POINT_WEIGHTED_MOTION)
-    /* Pack compact 64B device-HBM leaf cache for non-tiny GPU walks (num_active > 256) so
-     * leaf-heavy walks (e.g. widened trees on 3^12 steps) read drifted leaf inputs from
-     * device HBM instead of random 512+700B P/CellP fetches over host-device links. */
-    if(!use_lazy_source && num_active > 256 && NumPart > 0) {
+    /* Pack compact 64B device-HBM leaf cache only when active count saturates the flat GPU
+     * walk (gpu_grav_dense_walks_flat: >= ~4.7k on GB200) so tiny/small steps stay strictly
+     * O(N_active) while leaf-heavy dense walks (e.g. widened trees on 3^12+ steps) read drifted
+     * leaf inputs from device HBM instead of random 512+700B P/CellP fetches over host-device links. */
+    if(!use_lazy_source && gpu_grav_dense_walks_flat(num_active) && NumPart > 0) {
         gpu_grav_leaf_cache_t *d_lc = grav_leaf_cache_acquire_(NumPart);
         if(d_lc) {
             const int npart_lc = NumPart;
