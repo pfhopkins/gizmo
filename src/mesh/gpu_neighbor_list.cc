@@ -409,8 +409,9 @@ static int sidx_widen_all_levels(gpu_index_segment_t *seg)
     const sfc_tile_t *tiles = seg->d_tiles;
     tile_bvh_node_t *bvh = seg->d_bvh;
     const int *level_nodes = seg->d_level_nodes;
+    /* Each level reads the one below it.  The levels are launched in order on one execution space instance, which runs
+     * them in order, so the host waits once, after the last. */
     for(int L = 0; L < seg->nlevels; L++) {
-        /* each level reads the one below it, so it waits for it */
         Kokkos::parallel_for("sidx_widen_level",
                              Kokkos::RangePolicy<>(seg->h_level_offsets[L], seg->h_level_offsets[L + 1]),
                              KOKKOS_LAMBDA(int q) {
@@ -418,11 +419,11 @@ static int sidx_widen_all_levels(gpu_index_segment_t *seg)
             if(node->left < 0) {sidx_widen_plain(node, tiles[-(node->left + 1)]);}
             else {sidx_widen_plain(node, bvh[node->left]); sidx_widen_plain(node, bvh[node->right]);}
         });
-        Kokkos::fence();
-        if(gizmo_gpu_check_last_error("sidx_widen_level", seg->h_level_offsets[L + 1] - seg->h_level_offsets[L], L)) {
-            seg->rebuild_needed = 1;
-            return 1;
-        }
+    }
+    Kokkos::fence("sidx_widen_all_levels");
+    if(gizmo_gpu_check_last_error("sidx_widen_level", seg->nlevels)) {
+        seg->rebuild_needed = 1;
+        return 1;
     }
     return 0;
 }
