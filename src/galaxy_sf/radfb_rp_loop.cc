@@ -147,7 +147,7 @@ void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
     }
     RadFBRPLocalIn *uvm = ctx.host_only
         ? new (std::nothrow) RadFBRPLocalIn[N]
-        : (RadFBRPLocalIn *) gizmo_gpu_alloc_shared((size_t) N * sizeof(RadFBRPLocalIn), NULL);
+        : (RadFBRPLocalIn *) gizmo_gpu_alloc_shared_cached((size_t) N * sizeof(RadFBRPLocalIn), NULL);
     if(!uvm) {
         ctx.per_active_local = nullptr;
         ctx.populate_failed = 1;
@@ -171,7 +171,7 @@ void RadFBRPSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
 {
     if (ctx.per_active_local) {
         if (ctx.host_only) { delete[] ctx.per_active_local; }
-        else               { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local); }
+        else               { gizmo_gpu_free_shared_cached(ctx.per_active_local); }
         ctx.per_active_local = nullptr;
     }
 }

@@ -1795,6 +1795,9 @@ struct NlrIterDriver {
     std::vector<int    *>             mode_a_csr_offset_lookup;      /* [num_subgroups][num_active_local]; UVM */
     std::vector<double *>             mode_a_csr_buffered_h;         /* [num_subgroups][num_active_local]; UVM */
     std::vector<bool>                 mode_a_csr_valid;              /* [num_subgroups] */
+    std::vector<typename Spec::ActiveData *> mode_a_d_actives;       /* [num_subgroups]; call-lifetime device staging reused across iters */
+    std::vector<typename Spec::AccumData  *> mode_a_d_accums;        /* [num_subgroups]; call-lifetime shared staging reused across iters */
+    std::vector<int>                         mode_a_stage_cap;       /* [num_subgroups]; capacity of mode_a_d_actives/accums */
 
 
 

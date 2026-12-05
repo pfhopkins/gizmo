@@ -1874,6 +1874,21 @@ static void *nlr_shared_alloc_bytes(size_t bytes, const char *label)
     return gizmo_gpu_alloc_shared(bytes, label);
 }
 
+/* Cached call-lifetime SharedSpace staging used ONLY at explicitly paired
+ * runner-owned alloc/free sites (never for external-CSR buffers freed by
+ * gpu_ngb_list_free). */
+static void *nlr_shared_cached_alloc_bytes(size_t bytes, const char *label)
+{
+    if(bytes == 0) { return NULL; }
+    return gizmo_gpu_alloc_shared_cached(bytes, label);
+}
+
+static void nlr_shared_cached_free_bytes(void *p)
+{
+    if(p == NULL) { return; }
+    gizmo_gpu_free_shared_cached(p);
+}
+
 /* One wording for every runner staging buffer that could not be had. The stop is
  * drained at the next phase boundary; until then the loop simply leaves its actives
  * untouched. Nothing here returns early past a collective — the ghost-writeback
@@ -2282,7 +2297,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * (call-lifetime only); we copy into shared/UVM so gpu_ngb_list_build
      * and the device pair kernel can read the per-active values. */
     const size_t radii_uvm_bytes = (size_t) N * sizeof(double);
-    double *radii_uvm = (double *) nlr_shared_alloc_bytes(radii_uvm_bytes, "modea_radii");
+    double *radii_uvm = (double *) nlr_shared_cached_alloc_bytes(radii_uvm_bytes, "modea_radii");
     if(radii_uvm == NULL) {
         /* Nothing has been acquired yet, so there is nothing to release. */
         nlr_stop_no_staging_memory(Spec::loop_name, "the per-active search radii", radii_uvm_bytes);
@@ -2330,7 +2345,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             fflush(stderr);
             endrun(csr_code);
             gpu_particles_arena_release();
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+            nlr_shared_cached_free_bytes(radii_uvm);
             return;
         }
         const gpu_neighbor_list_t *dev = ec->device;
@@ -2340,7 +2355,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             gnl_borrowed = true;
         } else if(!nlr_stage_external_csr_into_gnl(ec, &gnl, Spec::loop_name)) {
             gpu_ngb_list_free(&gnl);
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+            nlr_shared_cached_free_bytes(radii_uvm);
             gpu_particles_arena_release();
             return;
         }
@@ -2359,7 +2374,7 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * without the row index the kernel reads first, and has already asked for the stop. Release
      * this call's own buffers and return; no MPI has been issued here. */
     if(gnl.d_active == nullptr) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+        nlr_shared_cached_free_bytes(radii_uvm);
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
         return;
@@ -2396,11 +2411,11 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * request drains collectively at the caller's next phase poll (same as the
      * external-CSR contract-violation path above). */
     ActiveData *d_actives = (ActiveData *) nlr_active_stage_alloc_bytes((size_t)K * sizeof(ActiveData), "modea_active_data");
-    AccumData  *d_accums  = (AccumData  *) nlr_shared_alloc_bytes((size_t)K * sizeof(AccumData),  "modea_accum_data");
+    AccumData  *d_accums  = (AccumData  *) nlr_shared_cached_alloc_bytes((size_t)K * sizeof(AccumData),  "modea_accum_data");
     if(d_actives == NULL || d_accums == NULL) {
-        if(d_accums)  { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums); }
+        nlr_shared_cached_free_bytes(d_accums);
         nlr_active_stage_free(d_actives);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+        nlr_shared_cached_free_bytes(radii_uvm);
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
         gizmo_request_controlled_stop(7710,
@@ -2432,9 +2447,9 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * obtained and return — this function issues no MPI, so the request drains
      * at the caller's next phase poll. The guard releases the hook's buffers. */
     if(ctx.populate_failed) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
+        nlr_shared_cached_free_bytes(d_accums);
         nlr_active_stage_free(d_actives);   /* device space, not shared -- see nlr_active_stage_alloc_bytes */
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+        nlr_shared_cached_free_bytes(radii_uvm);
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
         return;
@@ -2464,8 +2479,10 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
     for(int c0 = 0; c0 < N; c0 += K) {
         const int n = (N - c0 < K) ? (N - c0) : K;
 
-        /* stage ActiveData for [c0, c0+n) into chunk-local [0,n). */
-        gizmo_gpu_kernel_launch("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
+        /* stage ActiveData for [c0, c0+n) into chunk-local [0,n). No fence here:
+         * the pair kernel launches immediately next in the same default execution
+         * space and fences at completion. */
+        Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
             const int aa = c0 + kk;
             d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
                                               radii_uvm[aa], cs);
@@ -2529,9 +2546,9 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * the next loop; on the external-CSR path the free releases only what we
      * staged (gnl offsets/neighbors/d_active), the caller owning its host CSR
      * and any device list it lent. */
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
+    nlr_shared_cached_free_bytes(d_accums);
     nlr_active_stage_free(d_actives);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm);
+    nlr_shared_cached_free_bytes(radii_uvm);
     if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
     gpu_particles_arena_mark_clean_after_scatter(Spec::loop_name);
 }
@@ -3712,7 +3729,10 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
       mode_a_cached_gnl       (a.num_subgroups, gpu_neighbor_list_t{}),
       mode_a_csr_offset_lookup(a.num_subgroups, nullptr),
       mode_a_csr_buffered_h   (a.num_subgroups, nullptr),
-      mode_a_csr_valid        (a.num_subgroups, false)
+      mode_a_csr_valid        (a.num_subgroups, false),
+      mode_a_d_actives        (a.num_subgroups, nullptr),
+      mode_a_d_accums         (a.num_subgroups, nullptr),
+      mode_a_stage_cap        (a.num_subgroups, 0)
 {
     using IterScratch = typename Spec::IterScratch;
     using AccumData   = typename Spec::AccumData;
@@ -3769,8 +3789,8 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
             radii_uvm  [sg]    = new (std::nothrow) double[n];
             active_set_uvm[sg] = new (std::nothrow) int[n];
         } else {
-            radii_uvm  [sg]    = (double *) nlr_shared_alloc_bytes((size_t) n * sizeof(double), "modea_radii");
-            active_set_uvm[sg] = (int    *) nlr_shared_alloc_bytes((size_t) n * sizeof(int), "modea_active_set");
+            radii_uvm  [sg]    = (double *) nlr_shared_cached_alloc_bytes((size_t) n * sizeof(double), "modea_radii");
+            active_set_uvm[sg] = (int    *) nlr_shared_cached_alloc_bytes((size_t) n * sizeof(int), "modea_active_set");
         }
         /* Without its four arrays this subgroup cannot be walked, so it is left in
          * the same state as one with no actives at all: sized zero, pointers null,
@@ -3783,8 +3803,8 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
                 if (radii_uvm[sg])      { delete[] radii_uvm[sg];      radii_uvm[sg]      = nullptr; }
                 if (active_set_uvm[sg]) { delete[] active_set_uvm[sg]; active_set_uvm[sg] = nullptr; }
             } else {
-                if (radii_uvm[sg])      { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm[sg]);      radii_uvm[sg]      = nullptr; }
-                if (active_set_uvm[sg]) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(active_set_uvm[sg]); active_set_uvm[sg] = nullptr; }
+                nlr_shared_cached_free_bytes(radii_uvm[sg]);      radii_uvm[sg]      = nullptr;
+                nlr_shared_cached_free_bytes(active_set_uvm[sg]); active_set_uvm[sg] = nullptr;
             }
             active_set_size[sg] = 0;
             nlr_stop_no_staging_memory(Spec::loop_name, "the per-subgroup iteration state", sg_bytes);
@@ -3845,13 +3865,22 @@ NlrIterDriver<Spec>::~NlrIterDriver()
             }
             mode_a_csr_valid[sg] = false;
             if (mode_a_csr_offset_lookup[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_offset_lookup[sg]);
+                nlr_shared_cached_free_bytes(mode_a_csr_offset_lookup[sg]);
                 mode_a_csr_offset_lookup[sg] = nullptr;
             }
             if (mode_a_csr_buffered_h[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
+                nlr_shared_cached_free_bytes(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
             }
+            if (mode_a_d_accums[sg]) {
+                nlr_shared_cached_free_bytes(mode_a_d_accums[sg]);
+                mode_a_d_accums[sg] = nullptr;
+            }
+            if (mode_a_d_actives[sg]) {
+                nlr_active_stage_free(mode_a_d_actives[sg]);
+                mode_a_d_actives[sg] = nullptr;
+            }
+            mode_a_stage_cap[sg] = 0;
         }
     }
 
@@ -3879,8 +3908,8 @@ NlrIterDriver<Spec>::~NlrIterDriver()
             if (radii_uvm[sg])      { delete[] radii_uvm[sg]; }
             if (active_set_uvm[sg]) { delete[] active_set_uvm[sg]; }
         } else {
-            if (radii_uvm[sg])      Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm[sg]);
-            if (active_set_uvm[sg]) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(active_set_uvm[sg]);
+            nlr_shared_cached_free_bytes(radii_uvm[sg]);
+            nlr_shared_cached_free_bytes(active_set_uvm[sg]);
         }
     }
 }
@@ -4159,11 +4188,11 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
             }
             mode_a_csr_valid[sg] = false;
             if (mode_a_csr_offset_lookup[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_offset_lookup[sg]);
+                nlr_shared_cached_free_bytes(mode_a_csr_offset_lookup[sg]);
                 mode_a_csr_offset_lookup[sg] = nullptr;
             }
             if (mode_a_csr_buffered_h[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
+                nlr_shared_cached_free_bytes(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
             }
         }
@@ -4196,11 +4225,11 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
             }
             mode_a_csr_valid[sg] = false;
             if (mode_a_csr_offset_lookup[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_offset_lookup[sg]);
+                nlr_shared_cached_free_bytes(mode_a_csr_offset_lookup[sg]);
                 mode_a_csr_offset_lookup[sg] = nullptr;
             }
             if (mode_a_csr_buffered_h[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
+                nlr_shared_cached_free_bytes(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
             }
         }
@@ -6171,11 +6200,11 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
             drv.mode_a_cached_gnl[sg] = gpu_neighbor_list_t{};
         }
         if (drv.mode_a_csr_offset_lookup[sg]) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_csr_offset_lookup[sg]);
+            nlr_shared_cached_free_bytes(drv.mode_a_csr_offset_lookup[sg]);
             drv.mode_a_csr_offset_lookup[sg] = nullptr;
         }
         if (drv.mode_a_csr_buffered_h[sg]) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_csr_buffered_h[sg]);
+            nlr_shared_cached_free_bytes(drv.mode_a_csr_buffered_h[sg]);
             drv.mode_a_csr_buffered_h[sg] = nullptr;
         }
 
@@ -6222,7 +6251,7 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
             }
         } else {
         const size_t radii_oversized_bytes = (size_t) n_compacted * sizeof(double);
-        double *radii_oversized_uvm = (double *) nlr_shared_alloc_bytes(radii_oversized_bytes, "modea_radii");
+        double *radii_oversized_uvm = (double *) nlr_shared_cached_alloc_bytes(radii_oversized_bytes, "modea_radii");
         if (radii_oversized_uvm != NULL) {
         for (int k = 0; k < n_compacted; k++) radii_oversized_uvm[k] = radii_buffered_host_build[k];
 
@@ -6234,7 +6263,7 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                            1.0, radii_oversized_uvm, nullptr, Spec::loop_name,
                            nlr_spec_symmetric_j_radius_scale<Spec>(),
                            Spec::radius_policy);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_oversized_uvm);
+        nlr_shared_cached_free_bytes(radii_oversized_uvm);
         /* A build that ran out of memory hands back the empty list and has already
          * asked for the stop. Its row index is absent, which is exactly what the
          * kernel below reads first, so the CSR must not be marked valid. */
@@ -6256,17 +6285,13 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
         const int n_max = sgr.num_active_local;
         const size_t csr_lookup_bytes = (size_t) n_max * sizeof(int);
         const size_t csr_h_bytes      = (size_t) n_max * sizeof(double);
-        drv.mode_a_csr_offset_lookup[sg] = (int *) nlr_shared_alloc_bytes(csr_lookup_bytes, "modea_csr_lookup");
-        drv.mode_a_csr_buffered_h[sg]    = (double *) nlr_shared_alloc_bytes(csr_h_bytes, "modea_csr_h");
+        drv.mode_a_csr_offset_lookup[sg] = (int *) nlr_shared_cached_alloc_bytes(csr_lookup_bytes, "modea_csr_lookup");
+        drv.mode_a_csr_buffered_h[sg]    = (double *) nlr_shared_cached_alloc_bytes(csr_h_bytes, "modea_csr_h");
         if (!drv.mode_a_csr_offset_lookup[sg] || !drv.mode_a_csr_buffered_h[sg]) {
-            if (drv.mode_a_csr_offset_lookup[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_csr_offset_lookup[sg]);
-                drv.mode_a_csr_offset_lookup[sg] = nullptr;
-            }
-            if (drv.mode_a_csr_buffered_h[sg]) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_csr_buffered_h[sg]);
-                drv.mode_a_csr_buffered_h[sg] = nullptr;
-            }
+            nlr_shared_cached_free_bytes(drv.mode_a_csr_offset_lookup[sg]);
+            drv.mode_a_csr_offset_lookup[sg] = nullptr;
+            nlr_shared_cached_free_bytes(drv.mode_a_csr_buffered_h[sg]);
+            drv.mode_a_csr_buffered_h[sg] = nullptr;
             nlr_stop_no_staging_memory(Spec::loop_name, "the CSR row lookup",
                                        csr_lookup_bytes + csr_h_bytes);
         } else {
@@ -6312,13 +6337,29 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
          * do: the work below is skipped, the stop is requested, and control falls
          * through to the UNCONDITIONAL writeback_end, so every rank still enters
          * the collectives the same number of times. */
-        ActiveData *d_actives = (ActiveData *) nlr_active_stage_alloc_bytes(
-            (size_t)n_compacted * sizeof(ActiveData), "modea_active_data");
-        AccumData *d_accums = (AccumData *) nlr_shared_alloc_bytes(
-            (size_t)n_compacted * sizeof(AccumData), "modea_accum_data");
+        /* Call-lifetime staging reused across iterations (active set only shrinks):
+         * avoids per-iteration alloc/free and free-fence overhead in multi-mode
+         * loops like MechFBSpec and RadFBRPSpec. Released once in ~NlrIterDriver. */
+        if (drv.mode_a_stage_cap[sg] < n_compacted) {
+            if (drv.mode_a_d_accums[sg])  { nlr_shared_cached_free_bytes(drv.mode_a_d_accums[sg]);  drv.mode_a_d_accums[sg]  = nullptr; }
+            if (drv.mode_a_d_actives[sg]) { nlr_active_stage_free(drv.mode_a_d_actives[sg]);        drv.mode_a_d_actives[sg] = nullptr; }
+            drv.mode_a_stage_cap[sg] = 0;
+            ActiveData *new_act = (ActiveData *) nlr_active_stage_alloc_bytes(
+                (size_t)n_compacted * sizeof(ActiveData), "modea_active_data");
+            AccumData *new_acc = (AccumData *) nlr_shared_cached_alloc_bytes(
+                (size_t)n_compacted * sizeof(AccumData), "modea_accum_data");
+            if (new_act != NULL && new_acc != NULL) {
+                drv.mode_a_d_actives[sg] = new_act;
+                drv.mode_a_d_accums[sg]  = new_acc;
+                drv.mode_a_stage_cap[sg] = n_compacted;
+            } else {
+                nlr_shared_cached_free_bytes(new_acc);
+                nlr_active_stage_free(new_act);
+            }
+        }
+        ActiveData *d_actives = drv.mode_a_d_actives[sg];
+        AccumData  *d_accums  = drv.mode_a_d_accums[sg];
         if (d_actives == NULL || d_accums == NULL) {
-            if (d_accums) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums); }
-            nlr_active_stage_free(d_actives);
             gizmo_request_controlled_stop(7711,
                 "nlr_iter_dispatch_subgroup_mode_a: per-active staging out of memory "
                 "(modea_active_data is device-resident, modea_accum_data is host-visible) "
@@ -6336,7 +6377,9 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
             int     *neighbors     = drv.mode_a_cached_gnl[sg].neighbors;
 
             const int call_slot_base = drv.call_slot_base[sg];
-            gizmo_gpu_kernel_launch("nlr_iter_stage_active", n_compacted, KOKKOS_LAMBDA(int k) {
+            /* No fence between stage and pair kernel: both launch on the default
+             * execution space; the pair kernel fences at completion. */
+            Kokkos::parallel_for("nlr_iter_stage_active", n_compacted, KOKKOS_LAMBDA(int k) {
                 int slot = active_set_arr[k];
                 int row  = csr_lookup[slot];
                 int i    = d_active_arr[row];
@@ -6388,9 +6431,6 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                 int slot = drv.active_set_uvm[sg][k];
                 drv.accum_uvm[sg][slot] = d_accums[k];
             }
-
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
-            nlr_active_stage_free(d_actives);
         }
     }
 

@@ -611,11 +611,18 @@ extern "C" int gizmo_particle_storage_device_reads_in_place(void)
    run that never exhausts memory pays nothing. The label is forwarded exactly as given, including
    absent: the memory ledger buckets allocations by label prefix, so inventing one here would move a
    call site into a different bucket. */
-extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
+static void *shared_alloc_plain(size_t nbytes, const char *label)
 {
     try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
                        : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
     catch(const std::exception &) { return NULL; }
+}
+
+extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
+{
+    void *p = shared_alloc_plain(nbytes, label);
+    if(!p && nbytes > 0) { gizmo_gpu_shared_cache_drain(); p = shared_alloc_plain(nbytes, label); }
+    return p;
 }
 
 /*! Place a shared-space buffer that one side reads far more than the other.
@@ -805,6 +812,122 @@ extern "C" void gizmo_gpu_free_device(void *ptr)
     }
 #endif
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);
+}
+
+/* SharedSpace (UVM/managed) call-lifetime block cache mirroring the device block cache above:
+ * eliminates per-call/per-iteration cudaMallocManaged + cudaFree full-device synchronizations on
+ * transient runner and feedback staging buffers. Callers MUST pair gizmo_gpu_alloc_shared_cached()
+ * with gizmo_gpu_free_shared_cached() (untracked SharedSpace pointers still free safely). */
+#ifdef DEVICE_CACHE_ENABLED
+static const size_t SHARED_CACHE_MIN_CLASS = (size_t) 64 << 10;
+static const size_t SHARED_CACHE_MAX_BLOCK = (size_t) 32 << 20;
+static const size_t SHARED_CACHE_CAP       = (size_t) 256 << 20;
+enum { SHARED_CACHE_CLASSES = 10 };   /* 64 KB .. 32 MB */
+static std::mutex g_shared_cache_mutex;
+static std::unordered_map<void *, int> g_shared_cache_issued;
+static std::vector<void *> g_shared_cache_kept[SHARED_CACHE_CLASSES];
+static size_t g_shared_cache_kept_bytes = 0;
+static int    g_shared_cache_closed = 0;
+
+static int shared_cache_class(size_t nbytes)
+{
+    if(nbytes == 0 || nbytes > SHARED_CACHE_MAX_BLOCK) {return -1;}
+    int c = 0;
+    for(size_t s = SHARED_CACHE_MIN_CLASS; s < nbytes; s <<= 1) {c++;}
+    return c;
+}
+static size_t shared_cache_class_bytes(int c) {return SHARED_CACHE_MIN_CLASS << c;}
+#endif
+
+extern "C" void gizmo_gpu_shared_cache_drain(void)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    std::vector<void *> blocks;
+    {
+        std::lock_guard<std::mutex> guard(g_shared_cache_mutex);
+        for(int c = 0; c < SHARED_CACHE_CLASSES; c++) {
+            for(void *p : g_shared_cache_kept[c]) {blocks.push_back(p); g_shared_cache_issued.erase(p);}
+            g_shared_cache_kept[c].clear();
+        }
+        g_shared_cache_kept_bytes = 0;
+    }
+    for(void *p : blocks) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}
+#endif
+}
+
+extern "C" void gizmo_gpu_shared_cache_release(void)
+{
+#ifdef DEVICE_CACHE_ENABLED
+    {std::lock_guard<std::mutex> guard(g_shared_cache_mutex); g_shared_cache_closed = 1;}
+    gizmo_gpu_shared_cache_drain();
+#endif
+}
+
+extern "C" void *gizmo_gpu_alloc_shared_cached(size_t nbytes, const char *label)
+{
+    if(nbytes == 0) {return NULL;}
+#ifdef DEVICE_CACHE_ENABLED
+    const int c = shared_cache_class(nbytes);
+    if(c >= 0) {
+        {
+            std::lock_guard<std::mutex> guard(g_shared_cache_mutex);
+            if(!g_shared_cache_closed && !g_shared_cache_kept[c].empty()) {
+                void *p = g_shared_cache_kept[c].back();
+                g_shared_cache_kept[c].pop_back();
+                g_shared_cache_kept_bytes -= shared_cache_class_bytes(c);
+                return p;
+            }
+        }
+        void *p = shared_alloc_plain(shared_cache_class_bytes(c), "gpu_shared_cache");
+        if(!p) {gizmo_gpu_shared_cache_drain(); p = shared_alloc_plain(shared_cache_class_bytes(c), "gpu_shared_cache");}
+        if(p) {std::lock_guard<std::mutex> guard(g_shared_cache_mutex); g_shared_cache_issued[p] = c; return p;}
+        p = shared_alloc_plain(nbytes, label);
+        if(p) {std::lock_guard<std::mutex> guard(g_shared_cache_mutex); g_shared_cache_issued.erase(p);}
+        return p;
+    }
+    void *p = shared_alloc_plain(nbytes, label);
+    if(!p) {gizmo_gpu_shared_cache_drain(); p = shared_alloc_plain(nbytes, label);}
+    if(p) {std::lock_guard<std::mutex> guard(g_shared_cache_mutex); g_shared_cache_issued.erase(p);}
+    return p;
+#else
+    return shared_alloc_plain(nbytes, label);
+#endif
+}
+
+extern "C" void gizmo_gpu_free_shared_cached(void *ptr)
+{
+    if(!ptr) {return;}
+#ifdef DEVICE_CACHE_ENABLED
+    int maybe_cache = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_shared_cache_mutex);
+        auto it = g_shared_cache_issued.find(ptr);
+        if(it != g_shared_cache_issued.end()) {
+            if(!g_shared_cache_closed &&
+               g_shared_cache_kept_bytes + shared_cache_class_bytes(it->second) <= SHARED_CACHE_CAP) {
+                maybe_cache = 1;
+            } else {
+                g_shared_cache_issued.erase(it);
+            }
+        }
+    }
+    if(maybe_cache) {
+        Kokkos::fence("gizmo_gpu_free_shared_cached: keep block for reuse");
+        std::lock_guard<std::mutex> guard(g_shared_cache_mutex);
+        auto it = g_shared_cache_issued.find(ptr);
+        if(it != g_shared_cache_issued.end()) {
+            const int c = it->second;
+            const size_t blk_bytes = shared_cache_class_bytes(c);
+            if(!g_shared_cache_closed && g_shared_cache_kept_bytes + blk_bytes <= SHARED_CACHE_CAP) {
+                g_shared_cache_kept[c].push_back(ptr);
+                g_shared_cache_kept_bytes += blk_bytes;
+                return;
+            }
+            g_shared_cache_issued.erase(it);
+        }
+    }
+#endif
+    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);
 }
 
 extern "C" void gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes)
