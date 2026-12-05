@@ -747,7 +747,7 @@ void hydro_accumulate_neighbor_substep_cached(
     dt_hydrostep *= All.Transport_Subcycle_dt_fraction;
 #endif
     const double V_j = (double)P[j].Mass / (double)CellP[j].Density;
-    const Vec3<double> Face_Area_Vec(geom.Face_Area_Vec[0], geom.Face_Area_Vec[1], geom.Face_Area_Vec[2]);
+    const Vec3<double> Face_Area_Vec = {{geom.Face_Area_Vec[0], geom.Face_Area_Vec[1], geom.Face_Area_Vec[2]}};
 
 #ifdef COSMIC_RAY_FLUID
     {
