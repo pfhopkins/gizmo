@@ -5,6 +5,7 @@
 #include <math.h>
 #include <vector>
 #include <algorithm>
+#include <climits>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <inttypes.h>
@@ -14,6 +15,7 @@
 #include "../declarations/gpu_rng.h"
 #include "../mesh/neighbor_list.h"
 #include "group_search.h"
+#include "../system/mpi_alltoallv_typed.h"
 
 /*! \file fof.c
  *  \brief parallel FoF group finder
@@ -147,29 +149,23 @@ static void fof_exchange_label_updates(const std::vector<fof_label_update_t> &se
 {
   std::vector<int> recv_count(NTask, 0), send_disp(NTask, 0), recv_disp(NTask, 0);
   MPI_Alltoall((void *)send_count.data(), 1, MPI_INT, recv_count.data(), 1, MPI_INT, MPI_COMM_WORLD);
-  int total_send = 0, total_recv = 0;
+  long long total_send_ll = 0, total_recv_ll = 0;
   for(int task = 0; task < NTask; task++)
     {
-      if(task > 0)
-        {
-          send_disp[task] = send_disp[task - 1] + send_count[task - 1];
-          recv_disp[task] = recv_disp[task - 1] + recv_count[task - 1];
-        }
-      total_send += send_count[task];
-      total_recv += recv_count[task];
+      send_disp[task] = (int)total_send_ll;
+      recv_disp[task] = (int)total_recv_ll;
+      total_send_ll += send_count[task];
+      total_recv_ll += recv_count[task];
     }
+  if(total_send_ll > INT_MAX || total_recv_ll > INT_MAX)
+    gizmo_request_controlled_stop(990513, "fof label exchange: more than INT_MAX updates sent or received by one task", __FILE__, __LINE__, __FUNCTION__);
+  gizmo_exit_bad_stop_if_requested("fof:label_exchange_size");
+  const int total_send = (int)total_send_ll, total_recv = (int)total_recv_ll;
   recv_updates.resize(total_recv);
 
-  std::vector<int> send_bytes(NTask), recv_bytes(NTask), send_bdisp(NTask), recv_bdisp(NTask);
-  for(int task = 0; task < NTask; task++)
-    {
-      send_bytes[task] = send_count[task] * (int)sizeof(fof_label_update_t);
-      recv_bytes[task] = recv_count[task] * (int)sizeof(fof_label_update_t);
-      send_bdisp[task] = send_disp[task] * (int)sizeof(fof_label_update_t);
-      recv_bdisp[task] = recv_disp[task] * (int)sizeof(fof_label_update_t);
-    }
-  MPI_Alltoallv((void *)(total_send > 0 ? send_updates.data() : NULL), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                (void *)(total_recv > 0 ? recv_updates.data() : NULL), recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+  gizmo_mpi_alltoallv_typed(total_send > 0 ? send_updates.data() : NULL, send_count.data(), send_disp.data(),
+                            total_recv > 0 ? recv_updates.data() : NULL, recv_count.data(), recv_disp.data(),
+                            sizeof(fof_label_update_t), MPI_COMM_WORLD);
 }
 
 static void fof_find_groups_modern(void)
