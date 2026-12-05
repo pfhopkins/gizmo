@@ -1068,8 +1068,8 @@ void make_list_of_active_particles(void)
         if(n_words > 0 && (size_t) n_act >= n_words)
         {
             static std::vector<uint64_t> bits;
-            if(bits.size() < n_words) {bits.resize(n_words, 0ULL);}
-            else {std::fill(bits.begin(), bits.begin() + n_words, 0ULL);}
+            if(bits.size() < n_words) {bits.resize(n_words);}
+            std::fill(bits.begin(), bits.begin() + n_words, 0ULL);
             bool in_range = true;
             const int *src = ActiveParticleList.data();
             for(int k = 0; k < n_act; k++)
