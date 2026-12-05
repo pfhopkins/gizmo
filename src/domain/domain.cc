@@ -244,7 +244,14 @@ static const int DOMAIN_TINY_MIN_SPLIT_COUNT = 8;
 static long long g_domain_tiny_split_min = 0; /* set per top-tree build; 0 = rule off */
 static inline int domain_tiny_rule_allows_split(long long count) {return (g_domain_tiny_split_min == 0) || (count > g_domain_tiny_split_min);}
 #ifndef LIGHT_REPARTITION_LEAF_SHARE_LIMIT
+#ifdef TRANSPORT_SUBCYCLE
+/* With transport subcycling, an indivisible top leaf carrying >4x fair share multiplies into
+   N sequential sync barriers per step (~10-17 s/epoch in LS6 m11i vs ~1.5 s for a full rebuild);
+   calibrated for TRANSPORT_SUBCYCLE=20 and overridable at compile time. */
+#define LIGHT_REPARTITION_LEAF_SHARE_LIMIT 4.0
+#else
 #define LIGHT_REPARTITION_LEAF_SHARE_LIMIT 20.0
+#endif
 #endif
 #ifndef LIGHT_REPARTITION_LEAF_LIMITED_FRACTION
 #define LIGHT_REPARTITION_LEAF_LIMITED_FRACTION 0.85
@@ -475,6 +482,46 @@ void domain_init_timebin_costs(void)
     }
 }
 #endif /* DOMAIN_TIMEBINS == 1 */
+
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+static double SubcycleWorkTotal = 0.0;
+static double SubcycleWorkNormFactor = 0.0;
+static float *domainWorkSubcycle = NULL; /* [NTopleaves] per-leaf normalized s>0 subcycle work */
+
+/* Single eligibility predicate for s>0 transport subcycle work across total, top-tree refinement, and leaf sums. */
+static inline double domain_subcycle_work(int i)
+{
+    if(P[i].Type != 0) {return 0.0;}
+    const double dt_i = get_particle_timestep_in_physical(i, P);
+    const int n_need = transport_subcycle_need(dt_i, CellP[i].Transport_Dt_Subcycle, TRANSPORT_SUBCYCLE);
+    return (n_need > 1) ? (double)(n_need - 1) : 0.0;
+}
+
+static void domain_init_subcycle_work_total(void)
+{
+    double local_sub = 0.0;
+    for(int i = 0; i < NumPart; i++)
+    {
+#ifdef SUBFIND
+        if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+#endif
+        local_sub += domain_subcycle_work(i);
+    }
+    MPI_Allreduce(&local_sub, &SubcycleWorkTotal, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    SubcycleWorkNormFactor = (SubcycleWorkTotal > 0.0) ? (1.0 / SubcycleWorkTotal) : 0.0;
+}
+#endif
+
+static void domain_free_aux_cost_arrays(void)
+{
+#if (DOMAIN_TIMEBINS == 1)
+    if(domainBinGravCost)  {free(domainBinGravCost);  domainBinGravCost  = NULL;}
+    if(domainBinHydroCost) {free(domainBinHydroCost); domainBinHydroCost = NULL;}
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(domainWorkSubcycle) {free(domainWorkSubcycle); domainWorkSubcycle = NULL;}
+#endif
+}
 
 /* top-tree leaves asked for per domain segment; below 1 a top tree could hold fewer leaves than segments */
 static double domain_toptree_refinement_scale(void)
@@ -991,6 +1038,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 #if (DOMAIN_TIMEBINS == 1)
     domain_init_timebin_costs();
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    domain_init_subcycle_work_total();
+#endif
 
     /* allocate work/count arrays */
     domainWork = (float *) mymalloc("domainWork", NTopnodes * sizeof(float));
@@ -1056,13 +1106,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     if(status == 0 && !give_way_to_full) {kept_owners = domain_light_keep_owners(multipledomains, prev_start, prev_end, prev_owner);}
     myfree(prev_segments);
 
-#if (DOMAIN_TIMEBINS == 1)
-    /* Freed only after the memory-bound retry above, which calls
-       domain_assign_load_or_work_balanced() a second time and reads these arrays. Freeing them
-       before it leaves that call dereferencing NULL. */
-    if(domainBinGravCost) {free(domainBinGravCost); domainBinGravCost = NULL;}
-    if(domainBinHydroCost) {free(domainBinHydroCost); domainBinHydroCost = NULL;}
-#endif
+    /* Freed only after the memory-bound retry and domain_light_keep_owners above, both of which read these arrays. */
+    domain_free_aux_cost_arrays();
     if(give_way_to_full)
     {
         if(ThisTask == 0) {printf("Domain: one top leaf holds %g of a balanced quantity (fair share %g, largest task share %g, %g after the last full decomposition), which a lightweight repartition cannot split. Rebuilding the top tree with a full decomposition.\n",
@@ -1162,15 +1207,24 @@ static int domain_light_keep_owners(int multipledomains, const int *prev_start, 
 {
     const int n_segments = multipledomains * NTask;
 #if (DOMAIN_TIMEBINS == 1)
-    const int n_quantities = 4 + 2 * NumTimeBinsToBeBalanced;
+    const int base_quantities = 4 + 2 * NumTimeBinsToBeBalanced;
 #else
-    const int n_quantities = 4;
+    const int base_quantities = 4;
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    const int has_subcycle = (domainWorkSubcycle != NULL && SubcycleWorkTotal > 0.0) ? 1 : 0;
+#else
+    const int has_subcycle = 0;
+#endif
+    const int n_quantities = base_quantities + has_subcycle;
     auto leaf_quantity = [&](int leaf, int q) -> double {
         if(q == 0) {return domainWork[leaf];}
         if(q == 1) {return domainCount[leaf];}
         if(q == 2) {return domainWorkGas[leaf];}
         if(q == 3) {return domainCountGas[leaf];}
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        if(has_subcycle && q == base_quantities) {return domainWorkSubcycle[leaf];}
+#endif
 #if (DOMAIN_TIMEBINS == 1)
         const int k = (q - 4) % NumTimeBinsToBeBalanced;
         return (q - 4 < NumTimeBinsToBeBalanced) ? domainBinGravCost[k * NTopleaves + leaf] : domainBinHydroCost[k * NTopleaves + leaf];
@@ -1353,6 +1407,12 @@ static double domain_largest_refinable_leaf_share(void)
         {
             if(domainBinGravCost[k * NTopleaves + l] > largest) {largest = domainBinGravCost[k * NTopleaves + l];}
             if(domainBinHydroCost[k * NTopleaves + l] > largest) {largest = domainBinHydroCost[k * NTopleaves + l];}
+        }
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        if(domainWorkSubcycle != NULL && SubcycleWorkTotal > 0.0)
+        {
+            if(domainWorkSubcycle[l] > largest) {largest = domainWorkSubcycle[l];}
         }
 #endif
     }
@@ -1722,11 +1782,49 @@ int domain_decompose(void)
 #if (DOMAIN_TIMEBINS == 1)
     domain_init_timebin_costs(); /* compute per-timebin normalization before tree building / cost accumulation */
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    domain_init_subcycle_work_total();
+#endif
+#if (DOMAIN_TIMEBINS == 1) || defined(TRANSPORT_SUBCYCLE_CELL_LEVELS)
+    /* Align top-tree refinement cost with the composite cost balanced by domain_sumCost(), so fine timebins
+       and subcycled transport regions are refined rather than left in large indivisible top leaves. */
+    {
+        double new_gravcost = 0.0;
+        for(int n = 0; n < NumPart; n++)
+        {
+#ifdef SUBFIND
+            if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
+#endif
+            double c = 0.0;
+#if (DOMAIN_TIMEBINS == 1)
+            const double grav_work_ = domain_gravity_work(n), stellar_work_ = domain_stellar_work(n);
+            const int grav_bin_ = domain_work_bin(P[n].MinGravWorkBin, P[n].TimeBin), stellar_bin_ = domain_stellar_work_bin(n);
+            const int hydro_bin_ = (P[n].Type == 0) ? domain_work_bin(CellP[n].MinHydroWorkBin, P[n].TimeBin) : 0;
+            for(int k_ = 0; k_ < NumTimeBinsToBeBalanced; k_++)
+            {
+                const int bin_ = ListOfTimeBinsToBeBalanced[k_];
+                const double gc_ = ((bin_ >= grav_bin_) ? grav_work_ : 0.0) + ((bin_ >= stellar_bin_) ? stellar_work_ : 0.0);
+                if(gc_ > 0.0) {c += GravCostNormFactors[k_] * gc_;}
+                if(P[n].Type == 0 && bin_ >= hydro_bin_) {c += HydroCostNormFactors[k_] * domain_hydro_bin_work(n);}
+            }
+#else
+            c = (double) particle_total_cost[n];
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+            if(SubcycleWorkNormFactor > 0.0) {c += SubcycleWorkNormFactor * domain_subcycle_work(n);}
+#endif
+            particle_total_cost[n] = (float) c;
+            new_gravcost += c;
+        }
+        gravcost = new_gravcost;
+        MPI_Allreduce(&gravcost, &totgravcost, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    }
+#endif
 
     /* determine global dimensions of domain grid */
     domain_findExtent();
     {int toptree_status = domain_determineTopTree();
-     if(toptree_status) {myfree(particle_hydro_cost); myfree(particle_total_cost); return toptree_status;}}
+     if(toptree_status) {domain_free_aux_cost_arrays(); myfree(particle_hydro_cost); myfree(particle_total_cost); return toptree_status;}}
     myfree(particle_hydro_cost); myfree(particle_total_cost);
 
     /* find the split of the domain grid */
@@ -1800,13 +1898,10 @@ int domain_decompose(void)
         PRINT_STATUS(" ..largest share of a balanced quantity in one refinable top leaf: %g (fair share %g)", domain_leaf_share_after_full, 1.0 / NTask);
     }
 
-#if (DOMAIN_TIMEBINS == 1)
     /* Freed only after the memory-bound retry above, which calls
        domain_assign_load_or_work_balanced() a second time and reads these arrays. Freeing them
        before it leaves that call dereferencing NULL. */
-    if(domainBinHydroCost) {free(domainBinHydroCost); domainBinHydroCost = NULL;}
-    if(domainBinGravCost)  {free(domainBinGravCost);  domainBinGravCost  = NULL;}
-#endif
+    domain_free_aux_cost_arrays();
 
     if(ThisTask == 0)
     {
@@ -2339,6 +2434,9 @@ static struct domain_segments_data
   double bin_GravCost[TIMEBINS];   /* per-timebin gravity cost for this segment */
   double bin_HydroCost[TIMEBINS];  /* per-timebin hydro cost for this segment */
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+  double work_subcycle;            /* s>0 transport subcycle work for this segment */
+#endif
 }
  *domainAssign;
 
@@ -2373,6 +2471,9 @@ struct tasklist_data
 #if (DOMAIN_TIMEBINS == 1)
   double bin_GravCost[TIMEBINS];   /* per-timebin gravity cost accumulated on this task */
   double bin_HydroCost[TIMEBINS];  /* per-timebin hydro cost accumulated on this task */
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+  double work_subcycle;            /* s>0 transport subcycle work accumulated on this task */
 #endif
 }
  *tasklist;
@@ -2424,12 +2525,18 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
 #if (DOMAIN_TIMEBINS == 1)
       for(int k = 0; k < NumTimeBinsToBeBalanced; k++) {tasklist[ta].bin_GravCost[k] = 0; tasklist[ta].bin_HydroCost[k] = 0;}
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+      tasklist[ta].work_subcycle = 0;
+#endif
     }
 
   tot_work = 0;
   tot_load = 0;
   tot_loadactivegas = 0;
   tot_loadgas = 0;
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+  double tot_worksubcycle = 0;
+#endif
 
 #if (DOMAIN_TIMEBINS == 1)
   /* Per-timebin cost totals for normalization during imbalance evaluation */
@@ -2448,6 +2555,9 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
 #if (DOMAIN_TIMEBINS == 1)
       for(int k = 0; k < NumTimeBinsToBeBalanced; k++) {domainAssign[n].bin_GravCost[k] = 0; domainAssign[n].bin_HydroCost[k] = 0;}
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+      domainAssign[n].work_subcycle = 0;
+#endif
 
       for(i = DomainStartList[n]; i <= DomainEndList[n]; i++)
 	{
@@ -2461,6 +2571,9 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
 	      domainAssign[n].bin_HydroCost[k] += domainBinHydroCost[k * NTopleaves + i];
 	  }
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+	  if(domainWorkSubcycle != NULL) {domainAssign[n].work_subcycle += domainWorkSubcycle[i];}
+#endif
 	}
 
       tot_work += domainAssign[n].work;
@@ -2472,6 +2585,9 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
           tot_binGravCost[k] += domainAssign[n].bin_GravCost[k];
           tot_binHydroCost[k] += domainAssign[n].bin_HydroCost[k];
       }
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+      tot_worksubcycle += domainAssign[n].work_subcycle;
 #endif
     }
 
@@ -2544,6 +2660,12 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
                 if(bh > target_max_balance) {target_max_balance = bh;}
             }
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+            if(tot_worksubcycle > 0.0) {
+                double bsub = (domainAssign[n].work_subcycle + tasklist[target].work_subcycle) / (tot_worksubcycle + 1.0e-30);
+                if(bsub > target_max_balance) {target_max_balance = bsub;}
+            }
+#endif
         } else {
             target_max_balance = target_load_balance;
         }
@@ -2568,6 +2690,9 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
           tasklist[target].bin_GravCost[k] += domainAssign[n].bin_GravCost[k];
           tasklist[target].bin_HydroCost[k] += domainAssign[n].bin_HydroCost[k];
       }
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+      tasklist[target].work_subcycle += domainAssign[n].work_subcycle;
 #endif
       tasklist[target].count++;
 
@@ -2620,14 +2745,23 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
       unsigned long long seed = 42ULL + (unsigned long long) NTask;
       auto random_segment = [&]() -> int {seed = seed * 6364136223846793005ULL + 1442695040888963407ULL; return (int) ((seed >> 33) % (unsigned long long) n_segments);};
 
-      /* the balanced quantities: work, particles, active-gas work, gas cells, and per balanced timebin gravity and hydro */
+      /* the balanced quantities: work, particles, active-gas work, gas cells, per balanced timebin gravity and hydro, and s>0 subcycle work */
 #if (DOMAIN_TIMEBINS == 1)
-      const int n_quantities = 4 + 2 * NumTimeBinsToBeBalanced;
+      const int base_quantities = 4 + 2 * NumTimeBinsToBeBalanced;
 #else
-      const int n_quantities = 4;
+      const int base_quantities = 4;
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+      const int has_subcycle = (domainWorkSubcycle != NULL && tot_worksubcycle > 0.0) ? 1 : 0;
+#else
+      const int has_subcycle = 0;
+#endif
+      const int n_quantities = base_quantities + has_subcycle;
       auto segment_value = [&](int s, int q) -> double {
           switch(q) {case 0: return domainAssign[s].work; case 1: return domainAssign[s].load; case 2: return domainAssign[s].load_activegas; case 3: return domainAssign[s].load_gas;}
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+          if(has_subcycle && q == base_quantities) {return domainAssign[s].work_subcycle;}
+#endif
 #if (DOMAIN_TIMEBINS == 1)
           return ((q - 4) % 2 == 0) ? domainAssign[s].bin_GravCost[(q - 4) / 2] : domainAssign[s].bin_HydroCost[(q - 4) / 2];
 #else
@@ -2636,6 +2770,9 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
       };
       auto task_value = [&](int t, int q) -> double {
           switch(q) {case 0: return tasklist[t].work; case 1: return tasklist[t].load; case 2: return tasklist[t].load_activegas; case 3: return tasklist[t].load_gas;}
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+          if(has_subcycle && q == base_quantities) {return tasklist[t].work_subcycle;}
+#endif
 #if (DOMAIN_TIMEBINS == 1)
           return ((q - 4) % 2 == 0) ? tasklist[t].bin_GravCost[(q - 4) / 2] : tasklist[t].bin_HydroCost[(q - 4) / 2];
 #else
@@ -2646,6 +2783,9 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
       quantity_total[0] = tot_work; quantity_total[1] = tot_load; quantity_total[2] = tot_loadactivegas; quantity_total[3] = tot_loadgas;
 #if (DOMAIN_TIMEBINS == 1)
       for(int k = 0; k < NumTimeBinsToBeBalanced; k++) {quantity_total[4 + 2 * k] = tot_binGravCost[k]; quantity_total[5 + 2 * k] = tot_binHydroCost[k];}
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+      if(has_subcycle) {quantity_total[base_quantities] = tot_worksubcycle;}
 #endif
       for(int s = 0; s < n_segments; s++)
           for(int q = 0; q < n_quantities; q++) {double f = segment_value(s, q) / (quantity_total[q] + 1.0e-30); if(f > quantity_floor[q]) {quantity_floor[q] = f;}}
@@ -2715,6 +2855,10 @@ void domain_assign_load_or_work_balanced(int mode, int multipledomains)
                   tasklist[t2].bin_GravCost[k] += domainAssign[s1].bin_GravCost[k] - domainAssign[s2].bin_GravCost[k];
                   tasklist[t2].bin_HydroCost[k] += domainAssign[s1].bin_HydroCost[k] - domainAssign[s2].bin_HydroCost[k];
               }
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+              tasklist[t1].work_subcycle += domainAssign[s2].work_subcycle - domainAssign[s1].work_subcycle;
+              tasklist[t2].work_subcycle += domainAssign[s1].work_subcycle - domainAssign[s2].work_subcycle;
 #endif
               domainAssign[s1].task = t2;
               domainAssign[s2].task = t1;
@@ -3551,6 +3695,10 @@ void domain_sumCost(void)
   domainBinGravCost = (float *) calloc(ntb * NTopnodes, sizeof(float));
   domainBinHydroCost = (float *) calloc(ntb * NTopnodes, sizeof(float));
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+  if(domainWorkSubcycle) {free(domainWorkSubcycle); domainWorkSubcycle = NULL;}
+  domainWorkSubcycle = (float *) calloc(NTopnodes, sizeof(float));
+#endif
 
   NTopleaves = 0;
   domain_walktoptree(0);
@@ -3565,6 +3713,9 @@ void domain_sumCost(void)
 #if (DOMAIN_TIMEBINS == 1)
   for(i = 0; i < ntb * NTopleaves; i++) {domainBinGravCost[i] = 0; domainBinHydroCost[i] = 0;}
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+  for(i = 0; i < NTopleaves; i++) {domainWorkSubcycle[i] = 0;}
+#endif
 
     PRINT_STATUS(" ..NTopleaves= %d  NTopnodes=%d (space for %d)", NTopleaves, NTopnodes, MaxTopNodes);
 
@@ -3573,6 +3724,14 @@ void domain_sumCost(void)
      more often -- so no per-timebin weighting is applied. With DOMAIN_TIMEBINS=1 the work is also kept
      per balanced timebin (Gadget-4 scheme): a particle counts in every listed bin at or above the
      smallest bin it did that work on, so each bin's set is the particles active on its steps. */
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+  #define DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, wsub, add_to_wk) \
+    if(SubcycleWorkNormFactor > 0.0) { \
+        const float sw_ = (float)(SubcycleWorkNormFactor * domain_subcycle_work(n)); \
+        if(sw_ > 0.0f) {if(add_to_wk) {wk[no] += sw_;} wsub[no] += sw_;} }
+#else
+  #define DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, wsub, add_to_wk)
+#endif
 #if defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1)
   #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, wk, wkg, cnt, cntg) \
     { const double grav_work_ = domain_gravity_work(n), stellar_work_ = domain_stellar_work(n); \
@@ -3591,11 +3750,13 @@ void domain_sumCost(void)
               composite_cost += hcontrib; \
               my_binHydroCost[k_ * NTopleaves + no] += hcontrib; } } \
       wk[no] += composite_cost; \
+      DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 1) \
       cnt[no] += 1; \
       if(P[n].Type == 0) {wkg[no] += particle_hydro_cost[n]; cntg[no] += 1;} }
 #else
   #define DOMAIN_SUMCOST_PARTICLE_BODY(n, no, wk, wkg, cnt, cntg) \
     { wk[no] += particle_total_cost[n]; \
+      DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 0) \
       cnt[no] += 1; \
       if(P[n].Type == 0) {wkg[no] += particle_hydro_cost[n]; cntg[no] += 1;} }
 #endif
@@ -3610,6 +3771,9 @@ void domain_sumCost(void)
 #if (DOMAIN_TIMEBINS == 1)
     float *my_binGravCost = (float *) calloc(ntb * NTopleaves, sizeof(float));
     float *my_binHydroCost = (float *) calloc(ntb * NTopleaves, sizeof(float));
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    float *my_workSubcycle = (float *) calloc(NTopleaves, sizeof(float));
 #endif
 
     #pragma omp for schedule(static)
@@ -3640,6 +3804,9 @@ void domain_sumCost(void)
           domainBinHydroCost[k_] += my_binHydroCost[k_];
         }
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        for(int k_ = 0; k_ < NTopleaves; k_++) {domainWorkSubcycle[k_] += my_workSubcycle[k_];}
+#endif
       }
       #pragma omp barrier
     }
@@ -3647,6 +3814,9 @@ void domain_sumCost(void)
     free(my_domainCount); free(my_domainCountGas);
 #if (DOMAIN_TIMEBINS == 1)
     free(my_binGravCost); free(my_binHydroCost);
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    free(my_workSubcycle);
 #endif
   }
 #else
@@ -3661,10 +3831,14 @@ void domain_sumCost(void)
       float *my_binGravCost = domainBinGravCost;
       float *my_binHydroCost = domainBinHydroCost;
 #endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+      float *my_workSubcycle = domainWorkSubcycle;
+#endif
       DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
     }
 #endif
 #undef DOMAIN_SUMCOST_PARTICLE_BODY
+#undef DOMAIN_SUMCOST_SUBCYCLE_PART
 
   MPI_Allreduce(local_domainWork, domainWork, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
   MPI_Allreduce(local_domainWorkGas, domainWorkGas, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
@@ -3675,6 +3849,9 @@ void domain_sumCost(void)
   /* Allreduce per-timebin cost arrays in-place (they use malloc, not mymalloc) */
   MPI_Allreduce(MPI_IN_PLACE, domainBinGravCost, ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
   MPI_Allreduce(MPI_IN_PLACE, domainBinHydroCost, ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+  MPI_Allreduce(MPI_IN_PLACE, domainWorkSubcycle, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
 #endif
 
   myfree(local_domainCountGas);
