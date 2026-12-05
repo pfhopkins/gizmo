@@ -591,3 +591,213 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 
 }
 
+#ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
+/* Direct fused Kokkos kernel for transported-fields-only gradient refresh
+ * (TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS when neither slope-limiter extrema nor
+ * in-loop Eddington-tensor differencing is active). Replaces Mode-A ActiveData /
+ * AccumData staging and replays cached 24-byte pair weights on s > 0 for the
+ * later-active prefix, writing normalized gradients (and simple CR diffusion
+ * coefficients) directly into CellP[i] (which no neighbor read touches). */
+void transport_gradients_evaluate_gpu(
+    struct particle_data *P_host, struct gas_cell_data *CellP_host,
+    int num_total, int *active_indices_host, int num_active,
+    int64_t *csr_offsets_host, int *csr_neighbors_host, int64_t csr_total_pairs,
+    int transport_sub, struct transport_grad_pair_weight *grad_weights, int64_t grad_weight_pairs)
+{
+    if(num_active <= 0) {return;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+
+    gpu_particles_arena_set_site("density_gpu_transport_grad");
+    gpu_particles_arena_acquire(num_total, P_host, CellP_host);
+    struct particle_data *P_gpu = gpu_particles_arena_P();
+    struct gas_cell_data *CellP_gpu = gpu_particles_arena_CellP();
+
+    const bool host_zero_copy = (gizmo_gpu_default_space_is_host() != 0);
+    int64_t *d_offsets = nullptr;
+    int *d_neighbors = nullptr;
+    int *d_active = nullptr;
+
+    if(host_zero_copy) {
+        d_offsets = csr_offsets_host;
+        d_neighbors = csr_neighbors_host;
+        d_active = active_indices_host;
+    } else {
+        const size_t d_offsets_bytes   = (size_t)(num_active + 1) * sizeof(int64_t);
+        const size_t d_neighbors_bytes = (size_t)((csr_total_pairs > 0) ? csr_total_pairs : 1) * sizeof(int);
+        const size_t d_active_bytes    = (size_t)num_active * sizeof(int);
+        d_offsets   = (int64_t *) gizmo_gpu_alloc_shared(d_offsets_bytes, NULL);
+        d_neighbors = (int *)     gizmo_gpu_alloc_shared(d_neighbors_bytes, NULL);
+        d_active    = (int *)     gizmo_gpu_alloc_shared(d_active_bytes, NULL);
+        if(!d_offsets || !d_neighbors || !d_active) {
+            if(d_active)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
+            if(d_neighbors) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);}
+            if(d_offsets)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);}
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "transport_gradients_evaluate_gpu: could not stage CSR (%.1f MB) for %d active cells",
+                     (double)(d_offsets_bytes + d_neighbors_bytes + d_active_bytes) / (1024.0 * 1024.0),
+                     num_active);
+            gizmo_request_controlled_stop(7715, msg, __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        memcpy(d_offsets, csr_offsets_host, d_offsets_bytes);
+        if(csr_total_pairs > 0) {memcpy(d_neighbors, csr_neighbors_host, (size_t)csr_total_pairs * sizeof(int));}
+        memcpy(d_active, active_indices_host, d_active_bytes);
+    }
+
+    {
+        int64_t *offsets = d_offsets;
+        int *neighbors = d_neighbors;
+        int *active = d_active;
+        struct particle_data *kp = P_gpu;
+        struct gas_cell_data *kc = CellP_gpu;
+        const int ksub = transport_sub;
+        struct transport_grad_pair_weight *kweights = grad_weights;
+        const int64_t kweight_pairs = grad_weight_pairs;
+
+        Kokkos::parallel_for("transport_grad_direct_kernel", num_active, KOKKOS_LAMBDA(int aa) {
+            const int i = active[aa];
+            const bool enabled = (kp[i].Mass > 0 && kc[i].Density > 0);
+            if(!enabled) {
+#ifdef COSMIC_RAY_FLUID
+                for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {kc[i].Gradients.CosmicRayPressure[k] = {};}
+#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE)
+                for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {kc[i].CosmicRayDiffusionCoeff[k] = 0;}
+#endif
+#endif
+#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
+                for(int k = 0; k < N_RT_FREQ_BINS; k++) {kc[i].Gradients.Rad_E_gamma_ET[k] = {};}
+#endif
+                if(ksub == 0 && kweights != nullptr) {
+                    for(int64_t idx = offsets[aa]; idx < offsets[aa + 1]; idx++) {
+                        if(idx < kweight_pairs) {kweights[idx].w[0] = kweights[idx].w[1] = kweights[idx].w[2] = 0.0;}
+                    }
+                }
+                return;
+            }
+
+            const Vec3<MyDouble> pos_i = kp[i].Pos;
+            const double h_i = kp[i].KernelRadius;
+            const double h2_i = h_i * h_i;
+            const int sph_gradients_flag_i = SHOULD_I_USE_SPH_GRADIENTS(kc[i].ConditionNumber);
+            const int kernel_mode_i = sph_gradients_flag_i ? 0 : -1;
+            double hinv = 0, hinv3 = 0, hinv4 = 0;
+            const int64_t row_beg = offsets[aa], row_end = offsets[aa + 1];
+            const bool need_geom = (ksub == 0) || (kweights == nullptr) || (row_end > kweight_pairs);
+            if(need_geom && h_i > 0) {kernel_hinv(h_i, &hinv, &hinv3, &hinv4);}
+
+#ifdef COSMIC_RAY_FLUID
+            double local_pCR[N_CR_PARTICLE_BINS];
+            double g_cr[N_CR_PARTICLE_BINS][3];
+            const double cr_inv_vol_i = (kc[i].Mass > 0 && kc[i].Density > 0) ? (kc[i].Density / kc[i].Mass) : 0.0;
+            for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+                double ecr_i = kc[i].CosmicRayEnergyPred[k];
+                local_pCR[k] = (ecr_i > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_i * cr_inv_vol_i) : 0.0;
+                g_cr[k][0] = g_cr[k][1] = g_cr[k][2] = 0.0;
+            }
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+            const double V_i = (MyFloat)kp[i].Mass / (MyDouble)kc[i].Density;
+            const double V_i_inv = 1.0 / V_i;
+            double local_rad_n[N_RT_FREQ_BINS];
+            double g_rt[N_RT_FREQ_BINS][3];
+            for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                local_rad_n[k] = kc[i].Rad_E_gamma_Pred[k] * V_i_inv;
+                g_rt[k][0] = g_rt[k][1] = g_rt[k][2] = 0.0;
+            }
+#endif
+
+            for(int64_t idx = row_beg; idx < row_end; idx++) {
+                const int j = neighbors[idx];
+                double wx = 0.0, wy = 0.0, wz = 0.0;
+                if(ksub > 0 && kweights != nullptr && idx < kweight_pairs) {
+                    wx = kweights[idx].w[0];
+                    wy = kweights[idx].w[1];
+                    wz = kweights[idx].w[2];
+                    if(wx == 0.0 && wy == 0.0 && wz == 0.0) {continue;}
+                } else {
+                    const bool store_w = (ksub == 0 && kweights != nullptr && idx < kweight_pairs);
+                    if(store_w) {kweights[idx].w[0] = kweights[idx].w[1] = kweights[idx].w[2] = 0.0;}
+#ifdef HYDRO_MULTIFLUID
+                    if(!same_lagrangian_fluid_id(kp[i].FluidType, kp[j].FluidType)) {continue;}
+#endif
+                    struct kernel_GasGrad kernel;
+                    kernel.h_i = h_i;
+                    double r2 = 0, h_j = 0;
+                    if(!gradient_pair_separation(pos_i, &kernel, j, kp, kc, &r2, &h_j)) {continue;}
+                    if(r2 >= h2_i) {continue;}
+                    kernel.r = sqrt(r2);
+                    double u = kernel.r * hinv;
+                    kernel_main(u, hinv3, hinv4, &kernel.wk_i, &kernel.dwk_i, kernel_mode_i);
+                    const double wk = gradient_pair_weight(&kernel, sph_gradients_flag_i, kp[j].Mass);
+                    wx = -wk * kernel.dp[0];
+                    wy = -wk * kernel.dp[1];
+                    wz = -wk * kernel.dp[2];
+                    if(store_w) {
+                        kweights[idx].w[0] = wx;
+                        kweights[idx].w[1] = wy;
+                        kweights[idx].w[2] = wz;
+                    }
+                    if(wx == 0.0 && wy == 0.0 && wz == 0.0) {continue;}
+                }
+
+#ifdef COSMIC_RAY_FLUID
+                {
+                    const double cr_inv_vol_j = (kc[j].Mass > 0 && kc[j].Density > 0) ? (kc[j].Density / kc[j].Mass) : 0.0;
+                    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+                        const double ecr_j = kc[j].CosmicRayEnergyPred[k];
+                        const double pcr_j = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_j * cr_inv_vol_j) : 0.0;
+                        const double d = pcr_j - local_pCR[k];
+                        g_cr[k][0] += wx * d;
+                        g_cr[k][1] += wy * d;
+                        g_cr[k][2] += wz * d;
+                    }
+                }
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+                {
+                    const double V_j_inv = kc[j].Density / kp[j].Mass;
+                    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                        const double d = kc[j].Rad_E_gamma_Pred[k] * V_j_inv - local_rad_n[k];
+                        g_rt[k][0] += wx * d;
+                        g_rt[k][1] += wy * d;
+                        g_rt[k][2] += wz * d;
+                    }
+                }
+#endif
+            }
+
+            /* Fused NV_T / SPH gradient normalization + ET projection + simple CR diffusivity */
+            const double sph_fac = (sph_gradients_flag_i && kc[i].Density > 0) ? ((double)kp[i].DrkernNgbFactor / (double)kc[i].Density) : 1.0;
+#ifdef COSMIC_RAY_FLUID
+            for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+                Vec3<MyDouble> gv = {{g_cr[k][0], g_cr[k][1], g_cr[k][2]}};
+                if(sph_gradients_flag_i) {gv *= sph_fac;} else {gv = kc[i].NV_T.matvec(gv);}
+                kc[i].Gradients.CosmicRayPressure[k] = gv;
+            }
+#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE)
+            CR_assign_diffusion_coeff_simple(i, kp, kc);
+#endif
+#endif
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+            for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                Vec3<MyDouble> gv = {{(MyDouble)(MyFloat)g_rt[k][0], (MyDouble)(MyFloat)g_rt[k][1], (MyDouble)(MyFloat)g_rt[k][2]}};
+                if(sph_gradients_flag_i) {gv *= sph_fac;} else {gv = kc[i].NV_T.matvec(gv);}
+                kc[i].Gradients.Rad_E_gamma_ET[k] = kc[i].ET[k].matvec(gv);
+            }
+#endif
+            (void)sph_fac;
+        });
+        Kokkos::fence();
+        gizmo_gpu_check_last_error("transport grad direct kernel", num_active);
+    }
+
+    if(!host_zero_copy) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);
+    }
+    gpu_particles_arena_invalidate();
+}
+#endif /* TRANSPORT_GRADIENTS_DIRECT_FASTPATH */
+

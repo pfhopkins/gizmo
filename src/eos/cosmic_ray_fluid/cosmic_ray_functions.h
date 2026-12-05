@@ -1772,3 +1772,63 @@ KOKKOS_INLINE_FUNCTION double CR_calculate_adiabatic_gasCR_exchange_term(int i, 
     return d_CR; // return final value
 }
 
+#if defined(COSMIC_RAY_FLUID) && ((CRFLUID_DIFFUSION_MODEL <= 0) || (CRFLUID_DIFFUSION_MODEL == 8))
+#define CRFLUID_DIFFUSION_SIMPLE_DEVICE
+/* Device-callable cosmic-ray diffusion coefficient assignment for models 0, 8, and <0
+ * (all dependencies are device-callable, allowing fusion into the transport gradient kernel). */
+KOKKOS_INLINE_FUNCTION void CR_assign_diffusion_coeff_simple(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+#ifdef MAGNETIC
+    const Vec3<double> cr_grad_Bvec = cell[i].Bfield();
+    const double cr_grad_B2_inv = 1.0 / (1.e-46 + cr_grad_Bvec.norm_sq());
+#endif
+    const double cr_L_grad_min = pp[i].Get_Particle_Size() * All.cf_atime;
+    const double cr_L_grad_min_sq = cr_L_grad_min * cr_L_grad_min;
+    const double cr_nH_cgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS;
+    const double cr_L_grad_max = DMIN(DMAX(1000. * cr_L_grad_min, 500.0 * pp[i].KernelRadius * All.cf_atime), (3.e25 / cr_nH_cgs) / UNIT_LENGTH_IN_CGS);
+    const double cr_inv_L_grad_max = 1.0 / cr_L_grad_max;
+    const double cr_inv_vol_i = (cell[i].Mass > 0 && cell[i].Density > 0) ? (cell[i].Density / cell[i].Mass) : 0.0;
+#if (CRFLUID_DIFFUSION_MODEL == 8)
+    const double l00 = 4. / UNIT_LENGTH_IN_KPC;
+#endif
+
+    for(int k_CRegy = 0; k_CRegy < N_CR_PARTICLE_BINS; k_CRegy++)
+    {
+        double DiffusionCoeff = 0.0;
+#if (CRFLUID_DIFFUSION_MODEL == 0) || (CRFLUID_DIFFUSION_MODEL == 8)
+        double dimensionless_kappa = 1.0;
+#if (N_CR_PARTICLE_BINS > 1)
+        dimensionless_kappa = All.CR_diffusion_coeff_bin_factor[k_CRegy];
+#endif
+        DiffusionCoeff = All.CosmicRayDiffusionCoeff * dimensionless_kappa;
+#endif
+#if (CRFLUID_DIFFUSION_MODEL == 8)
+        {
+#ifdef MAGNETIC
+            double gdotB = dot(cr_grad_Bvec, cell[i].Gradients.CosmicRayPressure[k_CRegy]);
+            double CRPressureGradMag = sqrt((1.e-40 + gdotB * gdotB) * cr_grad_B2_inv);
+#else
+            double CRPressureGradMag = sqrt(1.e-46 + cell[i].Gradients.CosmicRayPressure[k_CRegy].norm_sq());
+#endif
+            double ecr_i = cell[i].CosmicRayEnergyPred[k_CRegy];
+            double pcr_i = (ecr_i > 0) ? ((GAMMA_COSMICRAY(k_CRegy) - 1.) * ecr_i * cr_inv_vol_i) : 0.0;
+            double L_tmp = pcr_i / CRPressureGradMag * All.cf_atime;
+            if(L_tmp > 0) {L_tmp = 1.0 / (1.0 / L_tmp + cr_inv_L_grad_max);} else {L_tmp = 0;}
+            double lstar = sqrt(cr_L_grad_min_sq + L_tmp * L_tmp);
+            double RGV = return_CRbin_CR_rigidity_in_GV(i, k_CRegy, cell);
+            double beta = return_CRbin_beta_factor_at_rigidity(i, k_CRegy, RGV);
+            double l0 = l00 * (0.1 + beta * sqrt(RGV));
+            DiffusionCoeff *= (1. + lstar / l0);
+        }
+#else
+        (void)cr_L_grad_min_sq; (void)cr_inv_L_grad_max; (void)cr_inv_vol_i;
+#ifdef MAGNETIC
+        (void)cr_grad_Bvec; (void)cr_grad_B2_inv;
+#endif
+#endif
+        if((DiffusionCoeff <= 0) || isnan(DiffusionCoeff)) {DiffusionCoeff = 0;}
+        cell[i].CosmicRayDiffusionCoeff[k_CRegy] = DiffusionCoeff;
+    }
+}
+#endif
+

@@ -26,7 +26,10 @@ static inline int transport_subcycle_need(double dt_hydro, double tdt, int n_cap
     return (need < (double)n_cap) ? (int)need : n_cap;
 }
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
-void hydro_transport_gradients_refresh(int n_rows);   /* the transported-field gradients of the first n_rows rows of the sub-steps' active gas, from the current values (hydro/gradients_loop.cc) */
+struct transport_grad_pair_weight;
+void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
+                                       struct transport_grad_pair_weight *grad_weights,
+                                       int64_t grad_weight_pairs);   /* the transported-field gradients of the first n_rows rows of the sub-steps' active gas, from the current values (hydro/gradients_loop.cc) */
 void hydro_transport_gradients_release(void);   /* free its row scratch after the last sub-step */
 #endif
 
