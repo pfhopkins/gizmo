@@ -31,6 +31,7 @@
 #include <queue>
 #include <functional>
 #include <array>
+#include <list>
 
 #include "../../declarations/allvars.h"
 #include "../../core/proto.h"
@@ -304,12 +305,96 @@ struct ketju_extra_data {
  *  MPI task group for parallel KETJU computation
  *  Based on public GADGET4-KETJU (Mannerkoski+ 2023)
  * ============================================================ */
-/* task-group communicators by (tag, task list): every rank asks for every region's groups, so the cache is rank-uniform */
-static std::map<std::pair<int, std::vector<int>>, std::pair<MPI_Group, MPI_Comm>> KetjuCommCache;
-static void ketju_comm_cache_flush(void)
+/* Persistent sub-communicator caches:
+ * 1) KetjuRangeCommCache: contiguous [first_task, final_task] compute slices, bounded LRU (kept across steps and domain
+ *    rebuilds so MSTAR's MPI_Win_allocate_shared window stays warm on the exact same MPI_Comm handle).
+ * 2) KetjuCommCache: arbitrary affected_tasks lists, bounded LRU.
+ * Every rank in MPI_COMM_WORLD asks for every region's groups in the same order, keeping both caches rank-uniform. */
+#ifndef KETJU_RANGE_COMM_CACHE_MAX
+#define KETJU_RANGE_COMM_CACHE_MAX 256
+#endif
+#ifndef KETJU_AFF_COMM_CACHE_MAX
+#define KETJU_AFF_COMM_CACHE_MAX 512
+#endif
+struct KetjuCachedCommEntry {
+    MPI_Group group;
+    MPI_Comm comm;
+};
+static std::list<std::pair<int, int>> KetjuRangeCommLru;
+static std::map<std::pair<int, int>, std::pair<KetjuCachedCommEntry, std::list<std::pair<int, int>>::iterator>> KetjuRangeCommCache;
+static std::list<std::pair<int, std::vector<int>>> KetjuCommLru;
+static std::map<std::pair<int, std::vector<int>>, std::pair<KetjuCachedCommEntry, std::list<std::pair<int, std::vector<int>>>::iterator>> KetjuCommCache;
+static bool KetjuCommFinalizerRegistered = false;
+
+static void ketju_free_comm_entry(KetjuCachedCommEntry &e)
 {
-    for(auto &e : KetjuCommCache) {if(e.second.second != MPI_COMM_NULL) {MPI_Comm_free(&e.second.second);} MPI_Group_free(&e.second.first);}
+    int finalized = 0; MPI_Finalized(&finalized);
+    if(!finalized) {
+        if(e.comm != MPI_COMM_NULL) {MPI_Comm_free(&e.comm);}
+        if(e.group != MPI_GROUP_NULL) {MPI_Group_free(&e.group);}
+    }
+    e.comm = MPI_COMM_NULL; e.group = MPI_GROUP_NULL;
+}
+
+static void ketju_comm_cache_flush_affected(void)
+{
+    for(auto &kv : KetjuCommCache) ketju_free_comm_entry(kv.second.first);
     KetjuCommCache.clear();
+    KetjuCommLru.clear();
+}
+
+static void ketju_comm_cache_flush_all(void)
+{
+    ketju_comm_cache_flush_affected();
+    for(auto &kv : KetjuRangeCommCache) ketju_free_comm_entry(kv.second.first);
+    KetjuRangeCommCache.clear();
+    KetjuRangeCommLru.clear();
+}
+
+static void ketju_register_comm_finalizer(void)
+{
+    if(KetjuCommFinalizerRegistered) return;
+    KetjuCommFinalizerRegistered = true;
+    std::atexit(ketju_comm_cache_flush_all);
+}
+
+/* Node-topology map for node-aligned sub-node region task assignment:
+ * Queries MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, ...) once, identifies each shared-memory node by its
+ * lowest world rank, and broadcasts node_id_of_rank[0..NTask-1] from rank 0 so every rank computes bit-identical slices. */
+static std::vector<int> KetjuNodeIdOfRank;
+static std::vector<int> KetjuNodeSizeOfRank;
+static void ketju_ensure_node_map(void)
+{
+    if((int)KetjuNodeIdOfRank.size() == NTask) return;
+    KetjuNodeIdOfRank.assign(NTask, 0);
+    KetjuNodeSizeOfRank.assign(NTask, NTask);
+    if(NTask <= 1) return;
+    MPI_Comm shm_comm = MPI_COMM_NULL;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, ThisTask, MPI_INFO_NULL, &shm_comm);
+    int shm_rank = 0;
+    MPI_Comm_rank(shm_comm, &shm_rank);
+    int my_node_leader = (shm_rank == 0) ? ThisTask : 0;
+    MPI_Bcast(&my_node_leader, 1, MPI_INT, 0, shm_comm);
+    MPI_Comm_free(&shm_comm);
+    MPI_Allgather(&my_node_leader, 1, MPI_INT, KetjuNodeIdOfRank.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    MPI_Bcast(KetjuNodeIdOfRank.data(), NTask, MPI_INT, 0, MPI_COMM_WORLD);
+    std::map<int, int> node_counts;
+    for(int r = 0; r < NTask; r++) node_counts[KetjuNodeIdOfRank[r]]++;
+    for(int r = 0; r < NTask; r++) KetjuNodeSizeOfRank[r] = node_counts[KetjuNodeIdOfRank[r]];
+}
+
+/* Align [first_task, first_task + n_tasks - 1] to avoid straddling a shared-memory node boundary when n_tasks fits on a
+ * single node and advancing to the start of the next node block still fits within NTask. */
+static int ketju_align_task_slice(int tasks_used, int n_tasks, int ntask, const std::vector<int> &node_id, const std::vector<int> &node_sz)
+{
+    if(n_tasks <= 1 || tasks_used < 0 || tasks_used + n_tasks > ntask || (int)node_id.size() != ntask) return tasks_used;
+    const int last = tasks_used + n_tasks - 1;
+    if(node_id[tasks_used] == node_id[last]) return tasks_used;
+    int next_start = tasks_used + 1;
+    while(next_start < ntask && node_id[next_start] == node_id[tasks_used]) next_start++;
+    if(next_start + n_tasks <= ntask && n_tasks <= node_sz[next_start] && node_id[next_start] == node_id[next_start + n_tasks - 1])
+        return next_start;
+    return tasks_used;
 }
 
 struct KetjuTaskGroup {
@@ -322,19 +407,65 @@ struct KetjuTaskGroup {
 
     KetjuTaskGroup() : group(MPI_GROUP_NULL), comm(MPI_COMM_NULL), rank(MPI_UNDEFINED), size(0), root(MPI_UNDEFINED), root_sim(MPI_UNDEFINED) {}
 
-    void init(const std::vector<int> &task_sim_indices, int tag = 0) {
-        auto key = std::make_pair(tag, task_sim_indices);
-        auto it = KetjuCommCache.find(key);
-        if(it == KetjuCommCache.end()) {
+    void init_range(int first_task, int final_task, int tag = 1) {
+        ketju_register_comm_finalizer();
+        auto key = std::make_pair(first_task, final_task);
+        auto it = KetjuRangeCommCache.find(key);
+        if(it != KetjuRangeCommCache.end()) {
+            KetjuRangeCommLru.erase(it->second.second);
+            KetjuRangeCommLru.push_front(key);
+            it->second.second = KetjuRangeCommLru.begin();
+        } else {
+            if(KetjuRangeCommCache.size() >= (size_t)KETJU_RANGE_COMM_CACHE_MAX) {
+                auto victim_key = KetjuRangeCommLru.back();
+                KetjuRangeCommLru.pop_back();
+                auto vit = KetjuRangeCommCache.find(victim_key);
+                if(vit != KetjuRangeCommCache.end()) {ketju_free_comm_entry(vit->second.first); KetjuRangeCommCache.erase(vit);}
+            }
+            std::vector<int> ranks;
+            ranks.reserve((size_t)(final_task - first_task + 1));
+            for(int t = first_task; t <= final_task; t++) ranks.push_back(t);
             MPI_Group world_group, g; MPI_Comm c = MPI_COMM_NULL; int me;
             MPI_Comm_group(MPI_COMM_WORLD, &world_group);
-            MPI_Group_incl(world_group, task_sim_indices.size(), task_sim_indices.data(), &g);
+            MPI_Group_incl(world_group, (int)ranks.size(), ranks.data(), &g);
             MPI_Group_rank(g, &me);
             if(me != MPI_UNDEFINED) {MPI_Comm_create_group(MPI_COMM_WORLD, g, tag, &c);}
             MPI_Group_free(&world_group);
-            it = KetjuCommCache.emplace(key, std::make_pair(g, c)).first;
+            KetjuRangeCommLru.push_front(key);
+            it = KetjuRangeCommCache.emplace(key, std::make_pair(KetjuCachedCommEntry{g, c}, KetjuRangeCommLru.begin())).first;
         }
-        group = it->second.first; comm = it->second.second;
+        group = it->second.first.group; comm = it->second.first.comm;
+        MPI_Group_size(group, &size);
+        MPI_Group_rank(group, &rank);
+        root = 0;
+        root_sim = first_task;
+    }
+
+    void init(const std::vector<int> &task_sim_indices, int tag = 0) {
+        ketju_register_comm_finalizer();
+        auto key = std::make_pair(tag, task_sim_indices);
+        auto it = KetjuCommCache.find(key);
+        if(it != KetjuCommCache.end()) {
+            KetjuCommLru.erase(it->second.second);
+            KetjuCommLru.push_front(key);
+            it->second.second = KetjuCommLru.begin();
+        } else {
+            if(KetjuCommCache.size() >= (size_t)KETJU_AFF_COMM_CACHE_MAX) {
+                auto victim_key = KetjuCommLru.back();
+                KetjuCommLru.pop_back();
+                auto vit = KetjuCommCache.find(victim_key);
+                if(vit != KetjuCommCache.end()) {ketju_free_comm_entry(vit->second.first); KetjuCommCache.erase(vit);}
+            }
+            MPI_Group world_group, g; MPI_Comm c = MPI_COMM_NULL; int me;
+            MPI_Comm_group(MPI_COMM_WORLD, &world_group);
+            MPI_Group_incl(world_group, (int)task_sim_indices.size(), task_sim_indices.data(), &g);
+            MPI_Group_rank(g, &me);
+            if(me != MPI_UNDEFINED) {MPI_Comm_create_group(MPI_COMM_WORLD, g, tag, &c);}
+            MPI_Group_free(&world_group);
+            KetjuCommLru.push_front(key);
+            it = KetjuCommCache.emplace(key, std::make_pair(KetjuCachedCommEntry{g, c}, KetjuCommLru.begin())).first;
+        }
+        group = it->second.first.group; comm = it->second.first.comm;
         MPI_Group_size(group, &size);
         MPI_Group_rank(group, &rank);
         root = 0;
@@ -578,6 +709,7 @@ static void assign_tasks_for_bucket(const std::vector<int>& bucket_regions, int 
     for(int r : bucket_regions) bucket_cost += region_cost_estimate(r);
     if(bucket_cost <= 0) bucket_cost = 1.0;
 
+    ketju_ensure_node_map();
     int min_per_task = (int)DMAX(All.KetjuMinParticlesPerTask, 2);
     int tasks_used = 0;
     for(size_t i = 0; i < bucket_regions.size(); i++) {
@@ -607,10 +739,11 @@ static void assign_tasks_for_bucket(const std::vector<int>& bucket_regions, int 
         if(tasks_used + n_tasks > NTask) n_tasks = NTask - tasks_used;
         if(n_tasks < 1) n_tasks = 1;
 
-        ActiveRegions[r].compute_info.first_task_index          = tasks_used;
-        ActiveRegions[r].compute_info.final_task_index          = tasks_used + n_tasks - 1;
+        const int first_task = ketju_align_task_slice(tasks_used, n_tasks, NTask, KetjuNodeIdOfRank, KetjuNodeSizeOfRank);
+        ActiveRegions[r].compute_info.first_task_index          = first_task;
+        ActiveRegions[r].compute_info.final_task_index          = first_task + n_tasks - 1;
         ActiveRegions[r].compute_info.compute_sequence_position = seq_pos;
-        tasks_used += n_tasks;
+        tasks_used = first_task + n_tasks;
     }
 }
 
@@ -1112,14 +1245,12 @@ static void setup_integrator(KetjuRegion &reg, const int *counts)
             reg.particle_counts_on_affected[i] = counts[affected_indices[i]];
     }
 
-    /* create compute_tasks communicator: contiguous range from cost-based allocator.
+    /* create compute_tasks communicator: contiguous range from cost-based allocator, cached persistently by
+     * (first_task_index, final_task_index) so MSTAR's MPI_Win_allocate_shared window stays warm across steps.
      * Scatter uses MPI_Scatterv on affected_tasks, so compute/affected groups can
      * safely differ — data is forwarded via Send/Recv between roots if needed. */
     {
-        std::vector<int> compute_indices;
-        for(int t = reg.compute_info.first_task_index; t <= reg.compute_info.final_task_index; t++)
-            compute_indices.push_back(t);
-        reg.compute_tasks.init(compute_indices, 1);
+        reg.compute_tasks.init_range(reg.compute_info.first_task_index, reg.compute_info.final_task_index, 1);
         reg.compute_tasks.set_common_root(reg.affected_tasks);
     }
 
@@ -2666,7 +2797,7 @@ void ketju_find_regions(void)
     }
     ActiveRegions.clear();
     KetjuNumMultiRegions = 0;
-    if(KetjuCommCache.size() > 1024) {ketju_comm_cache_flush();}
+    if(KetjuCommCache.size() > 1024) {ketju_comm_cache_flush_affected();}
 
     /* validate parameters */
     if(All.KetjuRegionRadius <= 0) return;
@@ -2786,7 +2917,7 @@ void ketju_report_stats(int final)
 #ifdef TEST_KETJU_WALK_OPENINGS
     if(final) {long long g = 0; MPI_Reduce(&ketju_walk_openings, &g, 1, MPI_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD); if(ThisTask == 0) {printf("KETJU_WALK_OPENINGS %lld\n", g);}}
 #endif
-    if(final) {ActiveRegions.clear();} /* integrators go before Kokkos does */
+    if(final) {ActiveRegions.clear(); ketju_comm_cache_flush_all();} /* integrators go before Kokkos does, communicators before MPI_Finalize */
     if(StatCalls == 0) {return;} /* rank-uniform: no region ever */
     if(!final && (StatCalls % 1024) != 0) {return;}
     static long long cum[8] = {0, 0, 0, 0, 0, 0, 0, 0}; static double cum_max[2] = {0, 0};
@@ -3275,6 +3406,7 @@ void ketju_close_output_file(void)
         H5Fclose(ketju_output_file);
         ketju_output_file = -1;
     }
+    ketju_comm_cache_flush_all();
 }
 
 static void ketju_hdf5_append_double(const char *dset_name, double value)

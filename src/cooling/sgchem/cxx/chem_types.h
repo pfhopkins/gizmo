@@ -23,7 +23,9 @@
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
 #endif
+#ifndef GIZMO_config_H
 #include "../../../GIZMO_config.h"   /* CHEMISTRYNETWORK sets the chtab/crphot/cst widths below */
+#endif
 #include "../sgchem_config.h"   /* NPIX and the chemistry-private switches */
 
 // ---- dimensions (mirror cooling/sgchem/sgchem_consts.h) ----
@@ -522,6 +524,7 @@ struct ChemBuildConfig {
 int  chem_tables_build(ChemTables& T, const ChemBuildConfig& cfg,
                        const char* datadir);
 void chem_tables_free(ChemTables& T);
+size_t chem_tables_total_aligned_doubles(size_t align_doubles);
 
 // ---- pure-C++ backend (chem_backend_cxx.cc) ------------------------------
 // Process-global immutable tables + a per-cell context helper.  No COMMON, no
@@ -529,6 +532,7 @@ void chem_tables_free(ChemTables& T);
 const ChemTables& chem_cxx_tables();
 int  chem_cxx_tables_ready();
 int  chem_cxx_tables_init(const ChemBuildConfig& cfg, const char* datadir);
+void chem_cxx_tables_bind(const ChemTables& T);
 void chem_cxx_tables_shutdown();
 void chem_cxx_cell_defaults(ChemCell& c, const ChemTables& T, int net);
 

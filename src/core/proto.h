@@ -1654,6 +1654,7 @@ void ledger_element_balance(const char *tag);
 #endif
 #ifdef SGCHEM
 void sgchem_init(void);
+void sgchem_tables_free(void);
 void sgchem_init_cell_state(int i);
 double sgchem_startup_electrons(int i);
 #ifdef SGCHEM_TEMPERATURE_FROM_CHEMISTRY_AT_SNAPSHOT_RESTART

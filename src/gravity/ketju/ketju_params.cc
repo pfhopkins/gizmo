@@ -26,6 +26,10 @@ int ketju_register_params(char (*tag)[50], void **addr, int *id, int nt, int max
     KETJU_TAG("KetjuExpandBinariesFactor", &All.KetjuExpandBinariesFactor, type_real);
     KETJU_TAG("KetjuKeplerPairs", &All.KetjuKeplerPairs, type_int);
     KETJU_TAG("KetjuFlybyStepEta", &All.KetjuFlybyStepEta, type_real);
+    KETJU_TAG("KetjuEnableSDAR", &All.KetjuEnableSDAR, type_int);
+    KETJU_TAG("KetjuSDARKref", &All.KetjuSDARKref, type_real);
+    KETJU_TAG("KetjuSDARC", &All.KetjuSDARC, type_real);
+    KETJU_TAG("KetjuTeamRowsMaxN", &All.KetjuTeamRowsMaxN, type_int);
 #undef KETJU_TAG
     return nt;
 }
@@ -51,6 +55,10 @@ int ketju_param_default(const char *tag, void *addr)
     KETJU_DEF_INT("KetjuSmoothTide", 0, " (off)");
     KETJU_DEF_REAL("KetjuExpandBinariesFactor", 0, " (off)");
     KETJU_DEF_REAL("KetjuFlybyStepEta", 0, " (off)");
+    KETJU_DEF_INT("KetjuEnableSDAR", 1, " (adaptive multi-binary SDAR)");
+    KETJU_DEF_REAL("KetjuSDARKref", 1e-3, "");
+    KETJU_DEF_REAL("KetjuSDARC", 0.2, "");
+    KETJU_DEF_INT("KetjuTeamRowsMaxN", 0, " (engine default: 32 host, 96 device)");
 #undef KETJU_DEF_REAL
 #undef KETJU_DEF_INT
     return 0;

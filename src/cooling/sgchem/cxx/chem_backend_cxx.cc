@@ -42,6 +42,13 @@ int chem_cxx_tables_init(const ChemBuildConfig& cfg, const char* datadir)
     return 0;
 }
 
+void chem_cxx_tables_bind(const ChemTables& T)
+{
+    g_tab = T;
+    g_tab.owner = nullptr;
+    g_tab_ready = 1;
+}
+
 void chem_cxx_tables_shutdown()
 {
     if (g_tab_ready) { chem_tables_free(g_tab); g_tab_ready = 0; }

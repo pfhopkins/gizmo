@@ -265,6 +265,9 @@ int main(int argc, char **argv)
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
   stellar_evolution_tables_free();
 #endif
+#ifdef SGCHEM
+  sgchem_tables_free();
+#endif
 #ifdef STARS_INTEGRATED_BY_RUMI
   rumi_finalize();          /* RUMI++ views go before Kokkos */
 #endif
