@@ -133,15 +133,17 @@ void bounded_peer_exchange_reply_count_mismatch(int peer, size_t have, int want)
  * A device-resident call cannot stage a whole round's payload: it moves it through a small fixed staging budget,
  * so every peer's queries and replies are cut into segments of at most `segment_records` records, each led by a
  * header.  The round's count exchange tells both sides every peer's count, so both derive the same segments and
- * nothing about a segment needs to be discovered: receives are posted from ANY source into free slots, each
- * completed one is checked against its header and its sender, and segments from one sender are handed to the
- * caller strictly in index order (one sender's messages are matched in the order sent, so a segment that
- * completes ahead of its predecessor is simply held until the predecessor is taken; the hold is bounded by the
- * slot count).  Segments to one destination are sent in increasing index, which is what makes that bound hold.
+ * nothing about a segment needs to be discovered.  A free slot is given to a segment that has already arrived: the
+ * peers that still owe this rank a segment are probed by explicit source (never a wildcard receive or probe), a few
+ * per progress() call, in rotation, and exactly the message found is received.  Each completed segment is checked
+ * against its header and its sender, and segments from one sender are handed to the caller strictly in index order
+ * (one sender's messages are matched in the order sent, so a segment that completes ahead of its predecessor is
+ * simply held until the predecessor is taken; the hold is bounded by the slot count).  Segments to one destination
+ * are sent in increasing index, which is what makes that bound hold.
  *
- * Liveness: receives of both kinds are posted whenever a slot is free, never conditioned on anything this rank
- * still has to send, so every message any rank sends finds a home once its receiver has done local work; the
- * caller must likewise never make taking a received query wait on an outbound send.
+ * Liveness: a free slot of either kind keeps probing every peer still owing a segment, in rotation, never conditioned
+ * on anything this rank still has to send, so every message any rank sends is received once its receiver has done
+ * local work; the caller must likewise never make taking a received query wait on an outbound send.
  *
  * A segment whose length is impossible (not a header plus whole records) is a broken protocol and stops hard; one
  * whose header disagrees with what is expected is handed over marked erroneous, so the caller can answer it and
@@ -172,7 +174,7 @@ public:
     int  segments_from(int p) const;   /* query segments this rank receives from p */
     int  records_in_segment(int count, int index) const;
 
-    void progress();   /* complete what has completed, post receives into free slots */
+    void progress();   /* complete what has completed, receive arrived segments into free slots */
     char *payload(int role, int slot) const {return base_[role] + (size_t) slot * slot_bytes_ + sizeof(ModeDSegmentHeader);}
 
     int  free_slots(int role, int *out);   /* every outbound slot whose last send has completed, in slot order; returns how many */
@@ -187,7 +189,7 @@ public:
     int  errors_seen() const {return errors_;}   /* erroneous segments taken this round */
 
 private:
-    struct Slot {MPI_Request req = MPI_REQUEST_NULL; int state = 0; int source = -1; int bytes = 0;};   /* 0 free, 1 posted/in flight, 2 completed, held */
+    struct Slot {MPI_Request req = MPI_REQUEST_NULL; int state = 0; int source = -1; int bytes = 0;};   /* 0 free, 1 receiving / sending, 2 completed, held */
     bool next_ready(int role, Segment &s);
     void post_receives(int role, int expected_total);
     BoundedPeerExchangeCore core;       /* the count exchange */
@@ -197,10 +199,12 @@ private:
     int    round_ = 0, segment_records_ = 0, errors_ = 0;
     size_t record_bytes_[ROLES] = {0, 0, 0, 0};
     int    expected_[ROLES] = {0, 0, 0, 0};   /* inbound: segments this round; outbound: segments to send */
-    int    posted_[ROLES]   = {0, 0, 0, 0};   /* inbound receives posted / outbound sends issued */
+    int    posted_[ROLES]   = {0, 0, 0, 0};   /* this round: inbound segments matched / outbound sends issued */
     int    taken_[ROLES]    = {0, 0, 0, 0};   /* inbound segments handed to the caller */
     std::vector<int> next_query_from_, next_reply_from_;   /* per sender: the index to hand over next */
     std::vector<int> next_query_to_, next_reply_to_;       /* per destination: the index to send next */
+    std::vector<int> receiving_query_from_, receiving_reply_from_;   /* per sender: segments received or being received */
+    int    probe_start_[2] = {0, 0};                       /* queries, replies: the sender the next probe visits */
 };
 
 template <typename TQuery, typename TReply>
