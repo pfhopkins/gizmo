@@ -102,7 +102,7 @@ static void cooling_compact_crosscheck_run(struct particle_data *chk_P, struct g
     myfree(shift_P);
 }
 
-static void cooling_compact_crosscheck_compare(const std::vector<int> &cool_indices, struct particle_data *chk_P, struct gas_cell_data *chk_Cell,
+static void cooling_compact_crosscheck_compare(const int *cool_indices, struct particle_data *chk_P, struct gas_cell_data *chk_Cell,
                                                struct particle_data *compact_P, struct gas_cell_data *compact_Cell, int N_active)
 {
     int n_bad = 0, j_bad = -1; size_t off_bad = 0; const char *which = "";
@@ -160,46 +160,56 @@ void cooling_parent_routine(void)
     int N_active = (int) cool_indices.size();
     if(N_active == 0) {return;}
 
-    /* Step 2: Gather — allocate compact arrays and copy active particle data into contiguous storage */
-    struct particle_data *compact_P = (struct particle_data *) mymalloc("compact_P", N_active * sizeof(struct particle_data));
-    struct gas_cell_data *compact_Cell = (struct gas_cell_data *) mymalloc("compact_Cell", N_active * sizeof(struct gas_cell_data));
-    for(int j = 0; j < N_active; j++)
+#ifndef COOLING_STAGE_BATCH_SIZE
+#define COOLING_STAGE_BATCH_SIZE 32768
+#endif
+    /* Step 2-4: Gather-dispatch-scatter in bounded chunks (<= 32,768 cells) to cap transient compact memory (~96 MB vs ~1.95 GB/rank) */
+    const int batch_cap = (N_active < COOLING_STAGE_BATCH_SIZE) ? N_active : COOLING_STAGE_BATCH_SIZE;
+    struct particle_data *compact_P = (struct particle_data *) mymalloc("compact_P", batch_cap * sizeof(struct particle_data));
+    struct gas_cell_data *compact_Cell = (struct gas_cell_data *) mymalloc("compact_Cell", batch_cap * sizeof(struct gas_cell_data));
+
+    for(int batch_start = 0; batch_start < N_active; batch_start += batch_cap)
     {
-        compact_P[j] = P[cool_indices[j]];
-        compact_Cell[j] = CellP[cool_indices[j]];
-    }
+        const int batch_n = (batch_start + batch_cap <= N_active) ? batch_cap : (N_active - batch_start);
+        for(int j = 0; j < batch_n; j++)
+        {
+            int i = cool_indices[batch_start + j];
+            compact_P[j] = P[i];
+            compact_Cell[j] = CellP[i];
+        }
 
 #ifdef COOLING_COMPACT_CROSSCHECK
-    struct particle_data *chk_P = (struct particle_data *) mymalloc("chk_P", N_active * sizeof(struct particle_data));
-    struct gas_cell_data *chk_Cell = (struct gas_cell_data *) mymalloc("chk_Cell", N_active * sizeof(struct gas_cell_data));
-    memcpy(chk_P, compact_P, N_active * sizeof(struct particle_data)); memcpy(chk_Cell, compact_Cell, N_active * sizeof(struct gas_cell_data));
-    cooling_compact_crosscheck_run(chk_P, chk_Cell, N_active);
+        struct particle_data *chk_P = (struct particle_data *) mymalloc("chk_P", batch_n * sizeof(struct particle_data));
+        struct gas_cell_data *chk_Cell = (struct gas_cell_data *) mymalloc("chk_Cell", batch_n * sizeof(struct gas_cell_data));
+        memcpy(chk_P, compact_P, batch_n * sizeof(struct particle_data)); memcpy(chk_Cell, compact_Cell, batch_n * sizeof(struct gas_cell_data));
+        cooling_compact_crosscheck_run(chk_P, chk_Cell, batch_n);
 #endif
 
-    /* Step 3: Dispatch — run cooling on compact arrays indexed 0..N_active-1 */
+        /* Dispatch — run cooling on compact chunk indexed 0..batch_n-1 */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
-    for(int j = 0; j < N_active; j++)
-    {
-        do_the_cooling_for_particle(j, compact_P, compact_Cell);
-    }
+        for(int j = 0; j < batch_n; j++)
+        {
+            do_the_cooling_for_particle(j, compact_P, compact_Cell);
+        }
 
 #ifdef COOLING_COMPACT_CROSSCHECK
-    cooling_compact_crosscheck_compare(cool_indices, chk_P, chk_Cell, compact_P, compact_Cell, N_active);
-    myfree(chk_Cell);
-    myfree(chk_P);
+        cooling_compact_crosscheck_compare(cool_indices.data() + batch_start, chk_P, chk_Cell, compact_P, compact_Cell, batch_n);
+        myfree(chk_Cell);
+        myfree(chk_P);
 #endif
 
-    /* Step 4: Scatter — copy modified data back from compact arrays to the global arrays */
-    for(int j = 0; j < N_active; j++)
-    {
-        int i = cool_indices[j];
-        CellP[i] = compact_Cell[j];
-        P[i] = compact_P[j]; /* only a few pp fields are written (Vel, dp under RADTRANSFER), but full copy is simplest and safe */
+        /* Scatter — copy modified data back from compact chunk to the global arrays */
+        for(int j = 0; j < batch_n; j++)
+        {
+            int i = cool_indices[batch_start + j];
+            CellP[i] = compact_Cell[j];
+            P[i] = compact_P[j]; /* only a few pp fields are written (Vel, dp under RADTRANSFER), but full copy is simplest and safe */
 #if defined(RADTRANSFER)
-        force_raise_motion_bound(i); /* the emission back-reaction scaled this cell's velocity, outside the sync-point kick */
+            force_raise_motion_bound(i); /* the emission back-reaction scaled this cell's velocity, outside the sync-point kick */
 #endif
+        }
     }
 
     myfree(compact_Cell);
