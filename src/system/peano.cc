@@ -310,13 +310,13 @@ int peano_hilbert_order(void)
        * ordering is covered by the fuller index-based pass below instead, so it is skipped here. */
       if(!first_ordering) {ndup_local += scan_block_for_coincident(mp, N_gas, ndup_local);}
 
-      int gas_moved = 0;
+      long long gas_moved = 0;
 #ifdef _OPENMP
       #pragma omp parallel for schedule(static) reduction(+:gas_moved) if(use_omp_gas)
 #endif
       for(i = 0; i < N_gas; i++)
 	{
-	  if(mp[i].index != i) {gas_moved = 1;}
+	  if(mp[i].index != i) {gas_moved += 1;}
 	}
 
       if(gas_moved)
@@ -392,13 +392,13 @@ int peano_hilbert_order(void)
 
       if(!first_ordering) {ndup_local += scan_block_for_coincident(mp + N_gas, n_nongas, ndup_local);}
 
-      int part_moved = 0;
+      long long part_moved = 0;
 #ifdef _OPENMP
       #pragma omp parallel for schedule(static) reduction(+:part_moved) if(use_omp_part)
 #endif
       for(i = N_gas; i < NumPart; i++)
 	{
-	  if(mp[i].index != i) {part_moved = 1;}
+	  if(mp[i].index != i) {part_moved += 1;}
 	}
 
       if(part_moved)
