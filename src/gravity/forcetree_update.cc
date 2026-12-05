@@ -805,25 +805,32 @@ void tree_node_bring_current_locked(int no, integertime time1)
  * changed top-level nodes and the top leaves of members the source-reach map no longer covers. */
 static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out)
 {
-  int no;
   DomainList = (int *) mymalloc("DomainList", NTopleaves * sizeof(int));
 
-  /* Phase 1: drift all ancestor nodes (serial — force_drift_node is not thread-safe).
+  /* Phase 1: drift all ancestor nodes in parallel using the striped per-node lock
+   * helper (tree_node_ti_current_acquire + tree_node_bring_current_locked).
    * Mode B per-type bands now cover every type's leaf-policy-selectable radius
    * (gas via KernelRadius+ForceSoftening; non-gas adds AGS_KernelRadius when defined),
    * so non-gas particles must reach this update path in every build, not only
    * ADAPTIVE_GRAVSOFT_FORALL ones. Scalar Extnodes[no].hmax retains its legacy
    * semantics; it is only grown for the AGS-tracked path below. */
-  for (int i : ActiveParticleList)
+  const int n_act_hmax = (int) ActiveParticleList.size();
+#ifdef _OPENMP
+  const int hmax_chunk = gizmo_omp_particle_chunk((long long) n_act_hmax);
+  const int hmax_thr = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act_hmax);
+#pragma omp parallel for schedule(dynamic, hmax_chunk) if(hmax_thr)
+#endif
+  for (int idx = 0; idx < n_act_hmax; idx++)
   {
+    const int i = ActiveParticleList[idx];
     if(P[i].Mass > 0)
       {
-        no = Father[i];
-        while(no >= 0)
+        int pno = Father[i];
+        while(pno >= 0)
         {
-            if(Nodes[no].Ti_current == All.Ti_Current) {break;}
-            force_drift_node(no, All.Ti_Current);
-            no = Nodes[no].u.d.father;
+            if(tree_node_ti_current_acquire(pno) == All.Ti_Current) {break;}
+            tree_node_bring_current_locked(pno, All.Ti_Current);
+            pno = Nodes[pno].u.d.father;
         }
       }
   }
@@ -831,10 +838,9 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
   const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();   /* also brings the source-reach map to now */
   *topleaf_map_out = &topleaf_map;
 #ifdef _OPENMP
-  const int hmax_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
-#pragma omp parallel for schedule(dynamic, hmax_chunk)
+#pragma omp parallel for schedule(dynamic, hmax_chunk) if(hmax_thr)
 #endif
-  for (int idx = 0; idx < (int)ActiveParticleList.size(); idx++)
+  for (int idx = 0; idx < n_act_hmax; idx++)
   {
     int i = ActiveParticleList[idx];
     if(P[i].Mass > 0)
@@ -1028,52 +1034,54 @@ void force_update_hmax(void)
     }
 
   PRINT_STATUS(" ..Hmax exchange: %d topleaves out of %d", totDomainNumChanged, NTopleaves);
-  domainHmax_all = (MyFloat *) mymalloc("domainHmax_all", totDomainNumChanged * OffsetSIZE * sizeof(MyFloat));
-  domainList_all = (int *) mymalloc("domainList_all", totDomainNumChanged * sizeof(int));
-
-  MPI_Allgatherv(DomainList, DomainNumChanged, MPI_INT,
-		 domainList_all, counts, offset_list, MPI_INT, MPI_COMM_WORLD);
-
-  for(ta = 0; ta < NTask; ta++)
-    {counts[ta] *= OffsetSIZE * sizeof(MyFloat);}
-
-  MPI_Allgatherv(domainHmax_loc, OffsetSIZE * DomainNumChanged * sizeof(MyFloat), MPI_BYTE,
-		 domainHmax_all, counts, offset_hmax, MPI_BYTE, MPI_COMM_WORLD);
-
-
-  for(i = 0; i < totDomainNumChanged; i++)
+  if(totDomainNumChanged > 0)
     {
-        no = domainList_all[i];
-        if(domainHmax_all[OffsetSIZE * i + HMAX_EXCH_REACH_MAP_STALE] > 0) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
-        if(Nodes[no].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT))    {no = Nodes[no].u.d.father;} /* to avoid that the hmax is updated twice */
-        
-        while(no >= 0)
+      domainHmax_all = (MyFloat *) mymalloc("domainHmax_all", totDomainNumChanged * OffsetSIZE * sizeof(MyFloat));
+      domainList_all = (int *) mymalloc("domainList_all", totDomainNumChanged * sizeof(int));
+
+      MPI_Allgatherv(DomainList, DomainNumChanged, MPI_INT,
+                     domainList_all, counts, offset_list, MPI_INT, MPI_COMM_WORLD);
+
+      for(ta = 0; ta < NTask; ta++)
+        {counts[ta] *= OffsetSIZE * sizeof(MyFloat);}
+
+      MPI_Allgatherv(domainHmax_loc, OffsetSIZE * DomainNumChanged * sizeof(MyFloat), MPI_BYTE,
+                     domainHmax_all, counts, offset_hmax, MPI_BYTE, MPI_COMM_WORLD);
+
+
+      for(i = 0; i < totDomainNumChanged; i++)
         {
-            force_drift_node(no, All.Ti_Current);
+            no = domainList_all[i];
+            if(domainHmax_all[OffsetSIZE * i + HMAX_EXCH_REACH_MAP_STALE] > 0) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
+            if(Nodes[no].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT))    {no = Nodes[no].u.d.father;} /* to avoid that the hmax is updated twice */
 
-            /* Grow scalar hmax/divVmax + every per-type band; keep walking ancestors
-             * while ANY of the 8 fields grew (a remote update that only grows one
-             * per-type band must still propagate up the tree, just like scalar hmax). */
-            int any_grew = 0;
-            if(domainHmax_all[OffsetSIZE * i + HMAX_EXCH_HMAX] > Extnodes[no].hmax)
-                {Extnodes[no].hmax = domainHmax_all[OffsetSIZE * i + HMAX_EXCH_HMAX]; any_grew = 1;}
-            if(domainHmax_all[OffsetSIZE * i + HMAX_EXCH_DIVVMAX] > Extnodes[no].divVmax)
-                {Extnodes[no].divVmax = domainHmax_all[OffsetSIZE * i + HMAX_EXCH_DIVVMAX]; any_grew = 1;}
-            for(int t = 0; t < 6; t++)
+            while(no >= 0)
             {
-                MyFloat v = domainHmax_all[OffsetSIZE * i + HMAX_EXCH_PTYPE0 + t];
-                if(v > Extnodes[no].hmax_per_type[t]) {Extnodes[no].hmax_per_type[t] = v; any_grew = 1;}
+                force_drift_node(no, All.Ti_Current);
+
+                /* Grow scalar hmax/divVmax + every per-type band; keep walking ancestors
+                 * while ANY of the 8 fields grew (a remote update that only grows one
+                 * per-type band must still propagate up the tree, just like scalar hmax). */
+                int any_grew = 0;
+                if(domainHmax_all[OffsetSIZE * i + HMAX_EXCH_HMAX] > Extnodes[no].hmax)
+                    {Extnodes[no].hmax = domainHmax_all[OffsetSIZE * i + HMAX_EXCH_HMAX]; any_grew = 1;}
+                if(domainHmax_all[OffsetSIZE * i + HMAX_EXCH_DIVVMAX] > Extnodes[no].divVmax)
+                    {Extnodes[no].divVmax = domainHmax_all[OffsetSIZE * i + HMAX_EXCH_DIVVMAX]; any_grew = 1;}
+                for(int t = 0; t < 6; t++)
+                {
+                    MyFloat v = domainHmax_all[OffsetSIZE * i + HMAX_EXCH_PTYPE0 + t];
+                    if(v > Extnodes[no].hmax_per_type[t]) {Extnodes[no].hmax_per_type[t] = v; any_grew = 1;}
+                }
+                if(!any_grew) {break;}
+                gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
+
+                no = Nodes[no].u.d.father;
             }
-            if(!any_grew) {break;}
-            gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
-
-            no = Nodes[no].u.d.father;
         }
+
+      myfree(domainList_all);
+      myfree(domainHmax_all);
     }
-
-
-  myfree(domainList_all);
-  myfree(domainHmax_all);
   myfree(domainHmax_loc);
   myfree(offset_hmax);
   myfree(offset_list);
