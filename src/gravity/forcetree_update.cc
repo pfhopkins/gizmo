@@ -504,31 +504,33 @@ void gravity_flush_pending_motion_bounds(void)
         }
         offsets[0] = 0;
         for(int ta = 1; ta < NTask; ta++) {offsets[ta] = offsets[ta - 1] + counts[ta - 1];}
-        gizmo_mpi_allgatherv_typed(loc, n_local, all, counts, offsets, sizeof(struct NodeBound), MPI_COMM_WORLD);
-        const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();
-        for(int r = 0; r < total; r++)
+        if(gizmo_mpi_allgatherv_typed(loc, n_local, all, counts, offsets, sizeof(struct NodeBound), MPI_COMM_WORLD) == 0)
         {
-            int no = all[r].node;
-            /* The record names a top-level node, which every rank holds at the
-             * same index; validated rather than trusted, as the kick exchange does. */
-            if(!(no >= All.TreeNodeIndexBase && no - All.TreeNodeIndexBase < NTopnodes)) {continue;}
-            /* a particle was placed in this top leaf (gravity_note_set_positions) */
-            if(all[r].placed) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
-            /* the same centre on every rank, so the length that holds the placed particle holds it in this copy too */
-            if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; force_soa_raise_len(no, Nodes[no].len);}
-            const MyFloat vmax = all[r].vmax;
-            while(no >= 0)
+            const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();
+            for(int r = 0; r < total; r++)
             {
+                int no = all[r].node;
+                /* The record names a top-level node, which every rank holds at the
+                 * same index; validated rather than trusted, as the kick exchange does. */
+                if(!(no >= All.TreeNodeIndexBase && no - All.TreeNodeIndexBase < NTopnodes)) {continue;}
+                /* a particle was placed in this top leaf (gravity_note_set_positions) */
+                if(all[r].placed) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
+                /* the same centre on every rank, so the length that holds the placed particle holds it in this copy too */
+                if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; force_soa_raise_len(no, Nodes[no].len);}
+                const MyFloat vmax = all[r].vmax;
+                while(no >= 0)
+                {
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-                const int vmax_bounded = (Extnodes[no].vmax >= vmax), divv_bounded = (Extnodes[no].divVmax >= all[r].divVmax);
-                if(vmax_bounded && divv_bounded) {break;}
-                if(!vmax_bounded) {raise_node_motion_bound(no, vmax);}
-                if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax;}
+                    const int vmax_bounded = (Extnodes[no].vmax >= vmax), divv_bounded = (Extnodes[no].divVmax >= all[r].divVmax);
+                    if(vmax_bounded && divv_bounded) {break;}
+                    if(!vmax_bounded) {raise_node_motion_bound(no, vmax);}
+                    if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax;}
 #else
-                if(Extnodes[no].vmax >= vmax) {break;}
-                raise_node_motion_bound(no, vmax);
+                    if(Extnodes[no].vmax >= vmax) {break;}
+                    raise_node_motion_bound(no, vmax);
 #endif
-                no = Nodes[no].u.d.father;
+                    no = Nodes[no].u.d.father;
+                }
             }
         }
         myfree(all); myfree(loc); myfree(offsets);
@@ -602,9 +604,16 @@ void force_finish_kick_nodes(void)
     PRINT_STATUS(" ..exchanged kick momenta for %d top-level nodes out of %d", totDomainNumChanged, NTopleaves);
     struct DomainKickPacked *rec_all = (struct DomainKickPacked *)
         mymalloc("fut_rec_all", (size_t) totDomainNumChanged * sizeof(struct DomainKickPacked));
-    gizmo_mpi_allgatherv_typed(rec_loc, DomainNumChanged,
-                               rec_all, counts, offset_dp,
-                               sizeof(struct DomainKickPacked), MPI_COMM_WORLD);
+    if(gizmo_mpi_allgatherv_typed(rec_loc, DomainNumChanged,
+                                  rec_all, counts, offset_dp,
+                                  sizeof(struct DomainKickPacked), MPI_COMM_WORLD) != 0)
+      {
+        myfree(rec_all);
+        myfree(rec_loc);
+        myfree(offset_dp);
+        myfree(counts);
+        return;
+      }
     /* Apply every rank's records to this rank's copy of the top-level tree. A
      * node's total is its own records plus everything its children received, so
      * each record is added once at its own node and the sums are carried upward
@@ -972,36 +981,37 @@ void force_update_hmax(void)
       struct DomainHmaxPacked *rec_all = (struct DomainHmaxPacked *)
           mymalloc("domainHmax_all", (size_t) totDomainNumChanged * sizeof(struct DomainHmaxPacked));
 
-      gizmo_mpi_allgatherv_typed(rec_loc, DomainNumChanged,
-                                 rec_all, counts, offset_list,
-                                 sizeof(struct DomainHmaxPacked), MPI_COMM_WORLD);
-
-      for(i = 0; i < totDomainNumChanged; i++)
+      if(gizmo_mpi_allgatherv_typed(rec_loc, DomainNumChanged,
+                                    rec_all, counts, offset_list,
+                                    sizeof(struct DomainHmaxPacked), MPI_COMM_WORLD) == 0)
         {
-          no = rec_all[i].node;
-          if(rec_all[i].reach_map_stale) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
-          if(Nodes[no].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {no = Nodes[no].u.d.father;} /* to avoid that the hmax is updated twice */
-
-          while(no >= 0)
+          for(i = 0; i < totDomainNumChanged; i++)
             {
-              force_drift_node(no, All.Ti_Current);
+              no = rec_all[i].node;
+              if(rec_all[i].reach_map_stale) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
+              if(Nodes[no].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {no = Nodes[no].u.d.father;} /* to avoid that the hmax is updated twice */
 
-              /* Grow scalar hmax/divVmax + every per-type band; keep walking ancestors
-               * while ANY of the 8 fields grew (a remote update that only grows one
-               * per-type band must still propagate up the tree, just like scalar hmax). */
-              int any_grew = 0;
-              if(rec_all[i].hmax > Extnodes[no].hmax)
-                {Extnodes[no].hmax = rec_all[i].hmax; any_grew = 1;}
-              if(rec_all[i].divVmax > Extnodes[no].divVmax)
-                {Extnodes[no].divVmax = rec_all[i].divVmax; any_grew = 1;}
-              for(int t = 0; t < 6; t++)
+              while(no >= 0)
                 {
-                  MyFloat v = rec_all[i].hmax_per_type[t];
-                  if(v > Extnodes[no].hmax_per_type[t]) {Extnodes[no].hmax_per_type[t] = v; any_grew = 1;}
-                }
-              if(!any_grew) {break;}
+                  force_drift_node(no, All.Ti_Current);
 
-              no = Nodes[no].u.d.father;
+                  /* Grow scalar hmax/divVmax + every per-type band; keep walking ancestors
+                   * while ANY of the 8 fields grew (a remote update that only grows one
+                   * per-type band must still propagate up the tree, just like scalar hmax). */
+                  int any_grew = 0;
+                  if(rec_all[i].hmax > Extnodes[no].hmax)
+                    {Extnodes[no].hmax = rec_all[i].hmax; any_grew = 1;}
+                  if(rec_all[i].divVmax > Extnodes[no].divVmax)
+                    {Extnodes[no].divVmax = rec_all[i].divVmax; any_grew = 1;}
+                  for(int t = 0; t < 6; t++)
+                    {
+                      MyFloat v = rec_all[i].hmax_per_type[t];
+                      if(v > Extnodes[no].hmax_per_type[t]) {Extnodes[no].hmax_per_type[t] = v; any_grew = 1;}
+                    }
+                  if(!any_grew) {break;}
+
+                  no = Nodes[no].u.d.father;
+                }
             }
         }
 
