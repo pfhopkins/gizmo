@@ -714,6 +714,9 @@ int is_particle_single_star_eligible(long i);
 int sf_channel_for_cell(int i);
 #endif
 void set_particle_formation_time(long i, double t_code);
+#ifdef INPUT_READ_STELLA_STARS
+void resolvedism_init_ic_star(int i);
+#endif
 double particle_time_since_formation_in_physical(long i);
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
 double protostellar_time_in_current_stage_in_physical(long i);

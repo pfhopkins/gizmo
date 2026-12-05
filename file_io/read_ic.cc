@@ -1270,6 +1270,11 @@ void read_file(char *fname, int readTask, int lastTask)
                       read value for type 5. Absent datasets zero-fill (= formed at t=0). */
                    && blocknr != IO_AGE
 #endif
+#ifdef INPUT_READ_STELLA_STARS /* Stella single stars placed in the IC keep their state on a regular start */
+                   && blocknr != IO_AGE && blocknr != IO_SAMPLE_IMF_MSTAR && blocknr != IO_SAMPLED_IMF && blocknr != IO_BIRTH_METALLICITY
+                   && blocknr != IO_FORMATION_DENSITY && blocknr != IO_M_DRAWN_IA && blocknr != IO_LAST_WIND_LOG_AGE && blocknr != IO_POPIII_STAR
+                   && blocknr != IO_STAR_MODEL
+#endif
                    )
                                 continue;	/* ignore all other blocks in initial conditions */
 

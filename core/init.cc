@@ -6,6 +6,13 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#ifdef INPUT_READ_STELLA_STARS
+#define IC_STELLA_STARS_READ (RestartFlag == 0)
+#define IC_STELLA_STAR(i) (RestartFlag == 0 && P[i].Type == 4 && P[i].sampled == 1) /* a Stella star placed in the IC */
+#else
+#define IC_STELLA_STARS_READ 0
+#define IC_STELLA_STAR(i) 0
+#endif
 #include "../declarations/gpu_rng.h"
 #include "../mesh/kernel.h"
 #ifdef SGCHEM
@@ -329,7 +336,7 @@ void init(void)
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type != 5) /* sink particles have their formation time read from the IC */
 #endif
-            {set_particle_formation_time(i, 0);}
+            if(!IC_STELLA_STAR(i)) {set_particle_formation_time(i, 0);}
         }
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
         /* a star's softening is its effective size (ForceSoftening_KernelRadius): one that brings none from the
@@ -413,14 +420,14 @@ void init(void)
 #endif
 #ifdef GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL
             P[i].StellaFBEvent_ThisTimeStep = 0;
-            if(RestartFlag == 0 && P[i].Type == 4) {P[i].sampled = 0; for(int km = 0; km < N_STELLAR_MASS; km++) {P[i].MstarSampleIMF[km] = 0;}} /* fresh ICs skip these blocks */
+            if(RestartFlag == 0 && P[i].Type == 4 && !IC_STELLA_STARS_READ) {P[i].sampled = 0; for(int km = 0; km < N_STELLAR_MASS; km++) {P[i].MstarSampleIMF[km] = 0;}} /* fresh ICs skip these blocks */
             if(P[i].StarModel == STAR_MODEL_UNKNOWN) /* not in the snapshot: infer from the Stella fields */
             {
                 if(P[i].Type == 5) {P[i].StarModel = STAR_MODEL_STARFORGE_SINK;}
                 if(P[i].Type == 4)
                 {
                     P[i].StarModel = STAR_MODEL_FIRE_SSP; /* fresh ICs carry no Stella star state */
-                    if(RestartFlag != 0 && (P[i].sampled == 1 || P[i].MstarSampleIMF[0] > 0)) {P[i].StarModel = (P[i].MstarSampleIMF[0] > 0) ? STAR_MODEL_STELLA : STAR_MODEL_STELLA_REMNANT;}
+                    if((RestartFlag != 0 || IC_STELLA_STARS_READ) && (P[i].sampled == 1 || P[i].MstarSampleIMF[0] > 0)) {P[i].StarModel = (P[i].MstarSampleIMF[0] > 0) ? STAR_MODEL_STELLA : STAR_MODEL_STELLA_REMNANT;}
                 }
             }
 #ifdef GALSF_RESOLVEDISM_G0_VARIABLE
@@ -494,6 +501,7 @@ void init(void)
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type != 5) /* sink particles have their formation time read from the IC */
 #endif
+            if(!IC_STELLA_STAR(i))
             {static constexpr uint64_t INITIAL_STELLAR_AGE_RNG_SALT = gizmo_loop_rng_salt("initial_stellar_age");
              double u_age = particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0);
              if(All.ComovingIntegrationOn) {set_particle_formation_time(i, comoving_stamp_for_age_at_start(2.0 * All.InitStellarAgeinGyr * u_age));} /* a scale factor */
@@ -572,6 +580,9 @@ void init(void)
 #endif // closes grain_fluid
 
 
+#ifdef INPUT_READ_STELLA_STARS
+        if(RestartFlag == 0 && P[i].Type == 4) {resolvedism_init_ic_star(i);}
+#endif
 #ifdef METALS
         if(RestartFlag == 0) {
             int ic_cols = IC_Metallicity_Columns[P[i].Type]; /* InitMetallicity applies only where the ICs hold no Metallicity for this type */
@@ -600,6 +611,9 @@ void init(void)
                — isotope splitting done at first feedback event or from IC file. */
             const double *solar_elem = resolvedism_solar_massfrac;
             double Zfrac = All.InitMetallicityinSolar; /* fraction of solar metallicity */
+#ifdef INPUT_READ_STELLA_STARS
+            if(IC_STELLA_STAR(i)) {double zsun = 0; for(j = ELEM_C; j < STBL_NELEM; j++) {zsun += resolvedism_solar_massfrac[j];} Zfrac = P[i].BirthMetallicity / zsun;} /* star composition = its birth Z */
+#endif
 #ifdef GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY
             if(IC_Metallicity_Columns[P[i].Type] > 0) { /* STL-468: the IC's total Z with the solar pattern */
                 double zsun = 0; for(j = ELEM_C; j < STBL_NELEM; j++) {zsun += solar_elem[j];} /* the 27 tabulated elements */
