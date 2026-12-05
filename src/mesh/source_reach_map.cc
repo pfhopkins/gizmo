@@ -297,16 +297,20 @@ void source_reach_map_build(int usable)
         if(g_map_this_tree) {
             /* saved = the imbalance the same query volume had without the map, at the unmapped rate per query,
              * minus what it had with it. Normalizing by query volume (not raw discovery count) prevents a single
-             * large-step outlier from hallucinating savings across many small-query discoveries on later trees. */
-            const double saved = (g_Q_off_last > 0.0 && g_Q_tree > 0.0)
-                ? ((g_E_off_last / g_Q_off_last) * g_Q_tree - g_E_tree)
+             * large-step outlier from hallucinating savings across many small-query discoveries on later trees.
+             * Likewise, when turning the map off, set g_E_nogain to this tree's query-normalized expected_off
+             * (not the stale unnormalized g_E_off_last from an earlier giant tree) so a tiny-query tree cannot
+             * lock the map off for subsequent large-query trees where it pays off handsomely. */
+            const double expected_off = (g_Q_off_last > 0.0 && g_Q_tree > 0.0)
+                ? ((g_E_off_last / g_Q_off_last) * g_Q_tree)
                 : 0.0;
+            const double saved = expected_off - g_E_tree;
             /* the map did not save more than it cost: drop it.  A no-map rate that is only a lower bound (a stopped cold call)
                skips this decision once -- the first mapped tree, which carries the build at the first timestep assignment -- and
                is then used as it stands; a wrong drop is corrected by the next unmapped tree, which measures the true rate */
             const int skip_once = g_off_censored; g_off_censored = 0;
             if(!(saved > g_B_all) && !skip_once) {
-                g_wanted = 0; g_E_nogain = g_E_off_last;
+                g_wanted = 0; g_E_nogain = expected_off;
                 if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree)\n", saved, g_B_all); fflush(stdout);}
             }
         } else {g_E_off_last = g_E_tree; g_Q_off_last = g_Q_tree; g_off_censored = g_cur_censored;}
