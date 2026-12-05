@@ -472,8 +472,6 @@ finish_mpi:
  * ========================================================================= */
 static char  *g_hmax_update_scratch     = NULL;
 static size_t g_hmax_update_scratch_cap = 0;
-static int   *g_hmax_claim_list         = NULL;   /* in the scratch: the claimed (drifted) nodes, published at release */
-static int    g_hmax_claim_n            = 0;
 static int   *g_hmax_raised_list        = NULL;   /* in the scratch: nodes whose bands grew, published on device at release */
 static int    g_hmax_raised_n           = 0;
 static int    g_hmax_raised_overflow    = 0;
@@ -498,17 +496,13 @@ extern "C" void gpu_force_update_hmax_scratch_release(void)
     g_hmax_update_scratch_cap = 0;
 }
 
-/* After the exchange: publish both the claimed (drifted) nodes and the raised-band nodes'
-   mirrors directly on the device from their final canonical state, avoiding host-side
-   gpu_node_dirty_claim / host mirror repair over C2C. Keep the scratch buffer for reuse. */
+/* After the exchange: publish the raised-band nodes' mirrors directly on the device
+   from their final canonical state. Claimed (drifted) nodes were already published by
+   gpu_device_node_list_bring_current(), and remote-raised top-level nodes are claimed
+   in forcetree_update.cc. Keep the scratch buffer for reuse. */
 extern "C" void gpu_force_update_hmax_release(void)
 {
     const int cap = gpu_gravity_tree_capacity();
-    if(g_hmax_claim_n > 0 && gpu_device_node_list_publish(g_hmax_claim_list, g_hmax_claim_n, All.TreeNodeIndexBase, cap) != 0)
-    {
-        printf("Task=%d force_update_hmax (device): the updated nodes' mirrors could not be published\n", ThisTask); fflush(stdout);
-        endrun(929712);
-    }
     if(g_hmax_raised_overflow)
     {
         gpu_node_dirty_mark_unsafe();
@@ -517,7 +511,6 @@ extern "C" void gpu_force_update_hmax_release(void)
     {
         gpu_node_dirty_mark_unsafe();
     }
-    g_hmax_claim_list = NULL; g_hmax_claim_n = 0;
     g_hmax_raised_list = NULL; g_hmax_raised_n = 0; g_hmax_raised_overflow = 0;
     DomainList = NULL;
 }
@@ -576,49 +569,49 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     struct NODE    *No = Nodes;
     struct extNODE *Ex = Extnodes;
 
-    /* 1. claim the chains */
-    GlobFlag++;
-    const int gclaim = GlobFlag;
-    const int claim_cap_i = (int) claim_cap;
-    {
-        int *claim_cursor = flags_dev, *claim_overflow = flags_dev + 1, *claim_list = claim_list_dev;
-        const int *act = active_dev;
-        const integertime ti = ti_now;
-        Kokkos::parallel_for("gpu_hmax_claim_chains", n_active, KOKKOS_LAMBDA(const int idx) {
-            const int i = act[idx];
-            if(!(Pp[i].Mass > 0)) {return;}
-            int no = Fa[i];
-            while(no >= 0) {
-                if(No[no].Ti_current == ti) {break;}
-                if(Kokkos::atomic_exchange(&Ex[no].Flag, gclaim) == gclaim) {break;}
-                const int slot = Kokkos::atomic_fetch_add(claim_cursor, 1);
-                if(slot < claim_cap_i) {claim_list[slot] = no;}
-                else {Kokkos::atomic_store(claim_overflow, 1);}
-                no = No[no].u.d.father;
-            }
-        });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active);
-    }
-    if(flags_dev[1]) {return 1;}   /* nothing has changed yet; keep persistent scratch */
-    g_hmax_claim_list = claim_list_dev;
-    g_hmax_claim_n = flags_dev[0];
+    /* 1-2. claim and bring current any stale ancestor chains (skipped when the tree is already
+     * certified current at ti_now, where every node's Ti_current == ti_now and mirror is fresh). */
     g_hmax_raised_list = NULL;
     g_hmax_raised_n = 0;
     g_hmax_raised_overflow = 0;
     DomainList = domain_list_dev;
     DomainNumChanged = 0;
-    const int n_claimed = flags_dev[0];
-
-    /* 2. bring the claimed nodes current.  A list the drift could not take is answered by the full sweep, which brings
-          every node the list would have and more (as in the tree update).  Not by the host form: nodes may already have
-          changed.  Only if the sweep fails too does the run stop, and this rank still joins the exchange with nothing to send. */
-    if(gpu_device_node_list_bring_current(claim_list_dev, n_claimed, All.TreeNodeIndexBase, gpu_gravity_tree_capacity(), ti_now) != 0
-       && gpu_force_drift_nodes(ti_now) != 0)
+    if(!gpu_gravity_tree_nodes_current_at(ti_now) && n_active > 0)
     {
-        printf("Task=%d force_update_hmax (device): the active chains could not be brought current\n", ThisTask); fflush(stdout);
-        endrun(929711);
-        return 0;
+        GlobFlag++;
+        const int gclaim = GlobFlag;
+        const int claim_cap_i = (int) claim_cap;
+        {
+            int *claim_cursor = flags_dev, *claim_overflow = flags_dev + 1, *claim_list = claim_list_dev;
+            const int *act = active_dev;
+            const integertime ti = ti_now;
+            Kokkos::parallel_for("gpu_hmax_claim_chains", n_active, KOKKOS_LAMBDA(const int idx) {
+                const int i = act[idx];
+                if(!(Pp[i].Mass > 0)) {return;}
+                int no = Fa[i];
+                while(no >= 0) {
+                    if(No[no].Ti_current == ti) {break;}
+                    if(Kokkos::atomic_exchange(&Ex[no].Flag, gclaim) == gclaim) {break;}
+                    const int slot = Kokkos::atomic_fetch_add(claim_cursor, 1);
+                    if(slot < claim_cap_i) {claim_list[slot] = no;}
+                    else {Kokkos::atomic_store(claim_overflow, 1);}
+                    no = No[no].u.d.father;
+                }
+            });
+            Kokkos::fence();
+            gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active);
+        }
+        if(flags_dev[1]) {DomainList = NULL; return 1;}   /* nothing has changed yet; keep persistent scratch */
+        const int n_claimed = flags_dev[0];
+
+        if(n_claimed > 0
+           && gpu_device_node_list_bring_current(claim_list_dev, n_claimed, All.TreeNodeIndexBase, gpu_gravity_tree_capacity(), ti_now) != 0
+           && gpu_force_drift_nodes(ti_now) != 0)
+        {
+            printf("Task=%d force_update_hmax (device): the active chains could not be brought current\n", ThisTask); fflush(stdout);
+            endrun(929711);
+            return 0;
+        }
     }
 
     /* 3. raise the bands */
@@ -631,7 +624,7 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
         const int raised_cap_i = (int) raised_cap;
         struct gpu_hmax_reach_record *rec = reach_records ? records_dev : NULL;
         const double max_kernel_radius = (double) All.MaxKernelRadius;
-        Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>>(0, n_active, Kokkos::ChunkSize(1)),
+        Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<>(0, n_active),
                              KOKKOS_LAMBDA(const int idx) {
             const int i = act[idx];
             if(!(Pp[i].Mass > 0)) {if(rec) {rec[idx].valid = 0;} return;}
