@@ -43,6 +43,7 @@
 #include <limits.h>
 #include <new>
 #include <vector>
+#include "../system/mpi_allgatherv_chunked.h"
 #include <algorithm>
 #ifdef _OPENMP
 #include <omp.h>
@@ -3709,18 +3710,17 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         if(clus_fail_any) { myfree(all_payloads); return LET_PACK_OOM; }
         if(total_clusters > 0) {
             int *rc = (int *) mymalloc("LET_clus_rc", NTask * sizeof(int));
-            int *ro = (int *) mymalloc("LET_clus_ro", NTask * sizeof(int));
             for(int r = 0; r < NTask; r++) {
-                rc[r] = (g_cluster_off[r + 1] - g_cluster_off[r]) * (int) sizeof(struct LETCoverLeaf);
-                ro[r] =  g_cluster_off[r]                         * (int) sizeof(struct LETCoverLeaf);
+                rc[r] = g_cluster_off[r + 1] - g_cluster_off[r];
             }
-            /* Seed MY slice, then in-place Allgatherv (mirrors the orphan-record exchange). */
+            /* Seed MY slice, then in-place chunked Allgatherv (mirrors the orphan-record exchange). */
             if(g_my_clusters_n > 0)
-                memcpy((char *) g_cluster_all + ro[ThisTask], g_my_clusters,
+                memcpy(g_cluster_all + g_cluster_off[ThisTask], g_my_clusters,
                        (size_t) g_my_clusters_n * sizeof(struct LETCoverLeaf));
-            MPI_Allgatherv(MPI_IN_PLACE, rc[ThisTask], MPI_BYTE,
-                           g_cluster_all, rc, ro, MPI_BYTE, MPI_COMM_WORLD);
-            myfree(ro); myfree(rc);
+            gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
+                                       g_cluster_all, rc, g_cluster_off,
+                                       sizeof(struct LETCoverLeaf), MPI_COMM_WORLD);
+            myfree(rc);
         }
     }
 
@@ -3756,18 +3756,17 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         if(orph_fail_any) { myfree(all_payloads); return LET_PACK_OOM; }
         if(total_orphans > 0) {
             int *rc = (int *) mymalloc("LET_orph_rc", NTask * sizeof(int));
-            int *ro = (int *) mymalloc("LET_orph_ro", NTask * sizeof(int));
             for(int r = 0; r < NTask; r++) {
-                rc[r] = (g_orphan_off[r + 1] - g_orphan_off[r]) * (int) sizeof(struct LETOrphanRecord);
-                ro[r] =  g_orphan_off[r]                        * (int) sizeof(struct LETOrphanRecord);
+                rc[r] = g_orphan_off[r + 1] - g_orphan_off[r];
             }
-            /* Seed MY slice, then in-place Allgatherv (mirrors the per-topleaf scalar table exchange). */
+            /* Seed MY slice, then in-place chunked Allgatherv (mirrors the per-topleaf scalar table exchange). */
             if(g_my_orphans_n > 0)
-                memcpy((char *) g_orphan_all + ro[ThisTask], g_my_orphans,
+                memcpy(g_orphan_all + g_orphan_off[ThisTask], g_my_orphans,
                        (size_t) g_my_orphans_n * sizeof(struct LETOrphanRecord));
-            MPI_Allgatherv(MPI_IN_PLACE, rc[ThisTask], MPI_BYTE,
-                           g_orphan_all, rc, ro, MPI_BYTE, MPI_COMM_WORLD);
-            myfree(ro); myfree(rc);
+            gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0,
+                                       g_orphan_all, rc, g_orphan_off,
+                                       sizeof(struct LETOrphanRecord), MPI_COMM_WORLD);
+            myfree(rc);
         }
     }
 

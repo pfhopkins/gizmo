@@ -29,6 +29,7 @@
 #include "gpu_topology_build.h"
 #include "gpu_topology_finalize.h"
 #include "gpu_pseudo_update.h"
+#include "../system/mpi_allgatherv_chunked.h"
 
 /*! \file forcetree.c
  *  \brief gravitational tree and code for Ewald correction
@@ -1307,36 +1308,46 @@ static void force_exchange_pseudodata_post(int blocking)
     {
         int *rc = pseudo_recvcounts_pending + m * NTask;
         int *ro = pseudo_recvoffset_pending + m * NTask;
-        for(int recvTask = 0; recvTask < NTask; recvTask++)
+        if(blocking)
         {
-            rc[recvTask] =
-                (DomainEndList[recvTask * All.DomainSegmentsPerRank + m] -
-                 DomainStartList[recvTask * All.DomainSegmentsPerRank + m] + 1)
-                * sizeof(struct DomainNODE);
-            /* MPI's all-gathers take int byte counts and displacements, so the whole pseudodata
-             * block has to stay under 2 GB.  That ceiling is a property of this exchange, not of
-             * the caller, and silently wrapping it would hand MPI a negative displacement -- so
-             * check it here, where the number is formed. */
-            const long long offset_bytes =
-                (long long) DomainStartList[recvTask * All.DomainSegmentsPerRank + m]
-                * (long long) sizeof(struct DomainNODE);
-            if(offset_bytes > (long long) INT_MAX)
-              {
-                if(ThisTask == 0)
-                  {
-                    printf("Pseudo-particle exchange needs a %lld byte offset, beyond what MPI's int displacements can carry.\n", offset_bytes);
-                    printf("There are %d top-tree leaves; lower DOMAIN_SEGMENTS_SCALE or run on fewer ranks.\n", NTopleaves);
-                    fflush(stdout);
-                  }
-                pseudo_post_failed = 1;
-                endrun(90000025);
-                return;
-              }
-            ro[recvTask] = (int) offset_bytes;
+            for(int recvTask = 0; recvTask < NTask; recvTask++)
+            {
+                rc[recvTask] = DomainEndList[recvTask * All.DomainSegmentsPerRank + m]
+                             - DomainStartList[recvTask * All.DomainSegmentsPerRank + m] + 1;
+                ro[recvTask] = DomainStartList[recvTask * All.DomainSegmentsPerRank + m];
+            }
+            gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0], rc, ro,
+                                       sizeof(struct DomainNODE), MPI_COMM_WORLD);
         }
-        if(blocking) {MPI_Allgatherv(MPI_IN_PLACE, rc[ThisTask], MPI_BYTE, &DomainMoment[0], rc, ro, MPI_BYTE, MPI_COMM_WORLD);}
         else
         {
+            for(int recvTask = 0; recvTask < NTask; recvTask++)
+            {
+                rc[recvTask] =
+                    (DomainEndList[recvTask * All.DomainSegmentsPerRank + m] -
+                     DomainStartList[recvTask * All.DomainSegmentsPerRank + m] + 1)
+                    * sizeof(struct DomainNODE);
+                /* MPI's all-gathers take int byte counts and displacements, so the whole pseudodata
+                 * block has to stay under 2 GB.  That ceiling is a property of this exchange, not of
+                 * the caller, and silently wrapping it would hand MPI a negative displacement -- so
+                 * check it here, where the number is formed. */
+                const long long offset_bytes =
+                    (long long) DomainStartList[recvTask * All.DomainSegmentsPerRank + m]
+                    * (long long) sizeof(struct DomainNODE);
+                if(offset_bytes > (long long) INT_MAX)
+                  {
+                    if(ThisTask == 0)
+                      {
+                        printf("Pseudo-particle exchange needs a %lld byte offset, beyond what MPI's int displacements can carry.\n", offset_bytes);
+                        printf("There are %d top-tree leaves; lower DOMAIN_SEGMENTS_SCALE or run on fewer ranks.\n", NTopleaves);
+                        fflush(stdout);
+                      }
+                    pseudo_post_failed = 1;
+                    endrun(90000025);
+                    return;
+                  }
+                ro[recvTask] = (int) offset_bytes;
+            }
             MPI_Iallgatherv(MPI_IN_PLACE, rc[ThisTask], MPI_BYTE,
                             &DomainMoment[0], rc, ro, MPI_BYTE, MPI_COMM_WORLD,
                             &pseudo_requests_pending[m]);
