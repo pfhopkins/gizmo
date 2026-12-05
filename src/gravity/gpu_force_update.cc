@@ -470,9 +470,13 @@ finish_mpi:
  * The bands are maxima, so the result does not depend on the order the lanes run in; the changed-node list is a
  * set, and every reader of it (the pack, the exchange, the apply) is order-independent.
  * ========================================================================= */
-static char *g_hmax_update_scratch = NULL;
-static int *g_hmax_claim_list = NULL;   /* in the scratch: the claimed (drifted) nodes, published at release */
-static int g_hmax_claim_n = 0;
+static char  *g_hmax_update_scratch     = NULL;
+static size_t g_hmax_update_scratch_cap = 0;
+static int   *g_hmax_claim_list         = NULL;   /* in the scratch: the claimed (drifted) nodes, published at release */
+static int    g_hmax_claim_n            = 0;
+static int   *g_hmax_raised_list        = NULL;   /* in the scratch: nodes whose bands grew, published on device at release */
+static int    g_hmax_raised_n           = 0;
+static int    g_hmax_raised_overflow    = 0;
 
 /* One of the tree passes GPU_TREE_PASSES_ON_DEVICE moves (a machine choice, set in a SYSTYPE block); never on a host backend. */
 extern "C" int gpu_force_update_hmax_available(void)
@@ -484,18 +488,38 @@ extern "C" int gpu_force_update_hmax_available(void)
 #endif
 }
 
-/* After the exchange: publish the claimed nodes' mirrors from their canonical state, which now holds the local raise and
-   the other ranks' changes -- what the host route's later publication of the nodes it drifted gives -- then free. */
+/* Free the persistent hmax scratch buffer (called on full tree teardown and shutdown). */
+extern "C" void gpu_force_update_hmax_scratch_release(void)
+{
+    if(g_hmax_update_scratch) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hmax_update_scratch);
+        g_hmax_update_scratch = NULL;
+    }
+    g_hmax_update_scratch_cap = 0;
+}
+
+/* After the exchange: publish both the claimed (drifted) nodes and the raised-band nodes'
+   mirrors directly on the device from their final canonical state, avoiding host-side
+   gpu_node_dirty_claim / host mirror repair over C2C. Keep the scratch buffer for reuse. */
 extern "C" void gpu_force_update_hmax_release(void)
 {
-    if(g_hmax_claim_n > 0 && gpu_device_node_list_publish(g_hmax_claim_list, g_hmax_claim_n, All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0)
+    const int cap = gpu_gravity_tree_capacity();
+    if(g_hmax_claim_n > 0 && gpu_device_node_list_publish(g_hmax_claim_list, g_hmax_claim_n, All.TreeNodeIndexBase, cap) != 0)
     {
         printf("Task=%d force_update_hmax (device): the updated nodes' mirrors could not be published\n", ThisTask); fflush(stdout);
         endrun(929712);
     }
+    if(g_hmax_raised_overflow)
+    {
+        gpu_node_dirty_mark_unsafe();
+    }
+    else if(g_hmax_raised_n > 0 && gpu_device_node_list_publish(g_hmax_raised_list, g_hmax_raised_n, All.TreeNodeIndexBase, cap) != 0)
+    {
+        gpu_node_dirty_mark_unsafe();
+    }
     g_hmax_claim_list = NULL; g_hmax_claim_n = 0;
+    g_hmax_raised_list = NULL; g_hmax_raised_n = 0; g_hmax_raised_overflow = 0;
     DomainList = NULL;
-    if(g_hmax_update_scratch) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hmax_update_scratch); g_hmax_update_scratch = NULL;}
 }
 
 extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_records)
@@ -523,8 +547,15 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
     /* changed-node list, its count, the active list, claim cursor + overflow flag, the claim list, raised cursor + overflow flag,
        the raised list */
     const size_t int_bytes = ((size_t) ntop + 1 + (size_t) n_alloc + 2 + claim_cap + 2 + raised_cap) * sizeof(int);
-    char *scratch = (char *) gizmo_gpu_alloc_shared(rec_bytes + int_bytes, "hmax_update_scratch");
-    if(!scratch) {return 1;}
+    const size_t need_bytes = rec_bytes + int_bytes;
+    if(need_bytes > g_hmax_update_scratch_cap || !g_hmax_update_scratch)
+    {
+        gpu_force_update_hmax_scratch_release();
+        g_hmax_update_scratch = (char *) gizmo_gpu_alloc_shared(need_bytes, "hmax_update_scratch");
+        if(!g_hmax_update_scratch) {return 1;}
+        g_hmax_update_scratch_cap = need_bytes;
+    }
+    char *scratch = g_hmax_update_scratch;
     struct gpu_hmax_reach_record *records_dev = (struct gpu_hmax_reach_record *) scratch;
     int *domain_list_dev  = (int *) (scratch + rec_bytes);
     int *domain_count_dev = domain_list_dev + ntop;
@@ -569,10 +600,12 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
         Kokkos::fence();
         gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active);
     }
-    if(flags_dev[1]) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch); return 1;}   /* nothing has changed yet */
-    g_hmax_update_scratch = scratch;
+    if(flags_dev[1]) {return 1;}   /* nothing has changed yet; keep persistent scratch */
     g_hmax_claim_list = claim_list_dev;
     g_hmax_claim_n = flags_dev[0];
+    g_hmax_raised_list = NULL;
+    g_hmax_raised_n = 0;
+    g_hmax_raised_overflow = 0;
     DomainList = domain_list_dev;
     DomainNumChanged = 0;
     const int n_claimed = flags_dev[0];
@@ -647,13 +680,12 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
         Kokkos::fence();
         gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active);
     }
-    /* the raised nodes join the node dirty set (one claim per node), whose repair republishes their mirrors from the canonical
-       nodes; a list that overflowed leaves the set unsafe, which the repair answers with a whole-tree sweep */
-    {
-        const int n_raised = (raised_flags_dev[0] < (int) raised_cap) ? raised_flags_dev[0] : (int) raised_cap;
-        for(int k = 0; k < n_raised; k++) {gpu_node_dirty_claim(raised_list_dev[k]);}
-        if(raised_flags_dev[1]) {gpu_node_dirty_mark_unsafe();}
-    }
+    /* Stash the raised-node list for direct device mirror publication in
+       gpu_force_update_hmax_release() after the top-level MPI exchange (instead
+       of pushing every raised node into the host dirty set over C2C). */
+    g_hmax_raised_list     = raised_list_dev;
+    g_hmax_raised_n        = (raised_flags_dev[0] < (int) raised_cap) ? raised_flags_dev[0] : (int) raised_cap;
+    g_hmax_raised_overflow = raised_flags_dev[1];
     DomainNumChanged = domain_count_dev[0];
     if(DomainNumChanged > ntop)
     {
