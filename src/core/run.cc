@@ -5,6 +5,8 @@
 #include <math.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <algorithm>
+#include <cstdint>
 #include <vector>
 
 #include "../declarations/allvars.h"
@@ -1036,15 +1038,65 @@ void find_next_sync_point_and_drift(void)
 void make_list_of_active_particles(void)
 {
     ActiveParticleList.clear();
+    int prev = -1;
+    bool sorted = true;
     for(int n = 0; n < TIMEBINS; n++)
     {
         if(TimeBinActive[n])
         {
             for(int i = FirstInTimeBin[n]; i >= 0; i = NextInTimeBin[i])
             {
-                if(P[i].Mass > 0) {ActiveParticleList.push_back(i);}
+                if(P[i].Mass > 0)
+                {
+                    if(i < prev) {sorted = false;}
+                    prev = i;
+                    ActiveParticleList.push_back(i);
+                }
             }
         }
+    }
+    /* Restore ascending particle-index (= Peano-Hilbert spatial) order so masked-packet
+     * and warp-coherent GPU tree walks (gravity + Mode-D neighbor loops) group spatially
+     * adjacent targets rather than mixing unrelated particles across active timebins.
+     * Tiny/small steps stay O(N_active log N_active); large steps use a cache-resident
+     * bitset pass (O(N_active), ~2-5 ms at 4.6M particles) instead of comparison sort. */
+    const int n_act = (int) ActiveParticleList.size();
+    if(!sorted && n_act > 1)
+    {
+        const int n_part = NumPart;
+        const size_t n_words = (n_part > 0) ? (((size_t) n_part + 63u) >> 6) : 0u;
+        if(n_words > 0 && (size_t) n_act >= n_words)
+        {
+            static std::vector<uint64_t> bits;
+            if(bits.size() < n_words) {bits.resize(n_words, 0ULL);}
+            else {std::fill(bits.begin(), bits.begin() + n_words, 0ULL);}
+            bool in_range = true;
+            const int *src = ActiveParticleList.data();
+            for(int k = 0; k < n_act; k++)
+            {
+                const int idx = src[k];
+                if((unsigned) idx < (unsigned) n_part) {bits[(size_t) idx >> 6] |= (1ULL << (idx & 63));}
+                else {in_range = false; break;}
+            }
+            if(in_range)
+            {
+                int *dst = ActiveParticleList.data();
+                int out = 0;
+                for(size_t w = 0; w < n_words; w++)
+                {
+                    uint64_t m = bits[w];
+                    while(m)
+                    {
+                        const int b = __builtin_ctzll(m);
+                        dst[out++] = (int) ((w << 6) + (size_t) b);
+                        m &= m - 1ULL;
+                    }
+                }
+                ActiveParticleList.resize((size_t) out);
+                return;
+            }
+        }
+        std::sort(ActiveParticleList.begin(), ActiveParticleList.end());
     }
 }
 

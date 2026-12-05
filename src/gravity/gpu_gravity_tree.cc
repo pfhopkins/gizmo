@@ -560,6 +560,7 @@ extern "C" void gpu_gravity_tree_release(void)
     gpu_moment_refresh_release();
     gpu_gravtree_tables_release();
     gpu_force_update_hmax_scratch_release();
+    gpu_host_tree_snapshot_release();
 }
 
 extern "C" void gpu_gravity_tree_invalidate_keep_storage(void)
@@ -612,6 +613,91 @@ extern "C" void gpu_copy_local_tree_to_host(struct NODE *dst_nodes, const struct
         Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> src(src_father, (size_t) n_father);
         Kokkos::deep_copy(dst, src);
     }
+}
+
+static struct NODE    *g_host_snap_nodes    = NULL;
+static struct extNODE *g_host_snap_extnodes = NULL;
+static int             g_host_snap_nodes_cap = 0;
+static int            *g_host_snap_nextnode = NULL;
+static int             g_host_snap_nextnode_cap = 0;
+static int            *g_host_snap_father = NULL;
+static int             g_host_snap_father_cap = 0;
+static int             g_host_snap_in_use = 0;
+
+extern "C" void gpu_host_tree_snapshot_acquire(struct gpu_host_tree_snapshot_t *snap)
+{
+    if(!snap) {return;}
+    snap->saved_Nodes    = NULL;
+    snap->saved_Extnodes = NULL;
+    snap->saved_Nextnode = NULL;
+    snap->saved_Father   = NULL;
+    snap->active         = 0;
+    if(g_host_snap_in_use || !gpu_local_tree_snapshot_needed()) {return;}
+    const int n_nodes = (Numnodestree > 0 && Numnodestree <= MaxNodes) ? Numnodestree : MaxNodes;
+    const int n_next  = All.TreeParticleSlots + NTopnodes;
+    const int n_fath  = (All.TreeParticleSlots > 0) ? All.TreeParticleSlots : NumPart;
+    if(n_nodes <= 0 || !Nodes_base || !Extnodes_base || !Nextnode || !Father) {return;}
+    if(n_nodes > g_host_snap_nodes_cap)
+    {
+        struct NODE    *nn = (struct NODE *)    realloc(g_host_snap_nodes,    (size_t) n_nodes * sizeof(struct NODE));
+        struct extNODE *ne = (struct extNODE *) realloc(g_host_snap_extnodes, (size_t) n_nodes * sizeof(struct extNODE));
+        if(!nn || !ne)
+        {
+            if(nn) {g_host_snap_nodes = nn;}
+            if(ne) {g_host_snap_extnodes = ne;}
+            return; /* graceful fallback: read SharedSpace directly */
+        }
+        g_host_snap_nodes = nn; g_host_snap_extnodes = ne; g_host_snap_nodes_cap = n_nodes;
+    }
+    if(n_next > g_host_snap_nextnode_cap)
+    {
+        int *nx = (int *) realloc(g_host_snap_nextnode, (size_t) n_next * sizeof(int));
+        if(!nx) {return;}
+        g_host_snap_nextnode = nx; g_host_snap_nextnode_cap = n_next;
+    }
+    if(n_fath > g_host_snap_father_cap)
+    {
+        int *nf = (int *) realloc(g_host_snap_father, (size_t) n_fath * sizeof(int));
+        if(!nf) {return;}
+        g_host_snap_father = nf; g_host_snap_father_cap = n_fath;
+    }
+    gpu_copy_local_tree_to_host(g_host_snap_nodes, Nodes_base, n_nodes,
+                                g_host_snap_extnodes, Extnodes_base,
+                                g_host_snap_nextnode, Nextnode, n_next,
+                                g_host_snap_father, Father, n_fath);
+    snap->saved_Nodes    = Nodes;
+    snap->saved_Extnodes = Extnodes;
+    snap->saved_Nextnode = Nextnode;
+    snap->saved_Father   = Father;
+    Nodes    = g_host_snap_nodes    - All.TreeNodeIndexBase;
+    Extnodes = g_host_snap_extnodes - All.TreeNodeIndexBase;
+    Nextnode = g_host_snap_nextnode;
+    Father   = g_host_snap_father;
+    snap->active      = 1;
+    g_host_snap_in_use = 1;
+}
+
+extern "C" void gpu_host_tree_snapshot_restore(struct gpu_host_tree_snapshot_t *snap)
+{
+    if(!snap || !snap->active) {return;}
+    Nodes    = snap->saved_Nodes;
+    Extnodes = snap->saved_Extnodes;
+    Nextnode = snap->saved_Nextnode;
+    Father   = snap->saved_Father;
+    snap->active       = 0;
+    g_host_snap_in_use = 0;
+}
+
+extern "C" void gpu_host_tree_snapshot_release(void)
+{
+    if(g_host_snap_in_use) {return;}
+    if(g_host_snap_nodes)    {free(g_host_snap_nodes);    g_host_snap_nodes = NULL;}
+    if(g_host_snap_extnodes) {free(g_host_snap_extnodes); g_host_snap_extnodes = NULL;}
+    g_host_snap_nodes_cap = 0;
+    if(g_host_snap_nextnode) {free(g_host_snap_nextnode); g_host_snap_nextnode = NULL;}
+    g_host_snap_nextnode_cap = 0;
+    if(g_host_snap_father)   {free(g_host_snap_father);   g_host_snap_father = NULL;}
+    g_host_snap_father_cap = 0;
 }
 
 /* Record node geometry drifted to `ti` (snapshot current treebuild gen). Set by

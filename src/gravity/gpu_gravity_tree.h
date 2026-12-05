@@ -219,6 +219,20 @@ void gpu_copy_local_tree_to_host(struct NODE *dst_nodes, const struct NODE *src_
                                  int *dst_nextnode, const int *src_nextnode, int n_nextnode,
                                  int *dst_father, const int *src_father, int n_father);
 
+/* Shared persistent host-RAM snapshot of the read-only local tree arrays for
+ * multi-threaded host tree traversals (let_run_exchange, source_reach_map_build)
+ * on device builds. No-op on host backends; released with gpu_gravity_tree_release(). */
+struct gpu_host_tree_snapshot_t {
+    struct NODE    *saved_Nodes;
+    struct extNODE *saved_Extnodes;
+    int            *saved_Nextnode;
+    int            *saved_Father;
+    int             active;
+};
+void gpu_host_tree_snapshot_acquire(struct gpu_host_tree_snapshot_t *snap);
+void gpu_host_tree_snapshot_restore(struct gpu_host_tree_snapshot_t *snap);
+void gpu_host_tree_snapshot_release(void);
+
 /* Accessors. Returns NULL pointers / 0 capacity when not held or stale. */
 struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void);
 int gpu_gravity_tree_capacity(void);

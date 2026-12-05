@@ -2936,82 +2936,16 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
     return LET_OK;
 }
 
-/* Persistent host-RAM snapshot of the read-only local tree arrays for device builds.
+/* RAII guard using the shared host-RAM local-tree DMA snapshot for device builds.
  * One ~1 ms bulk DMA (Kokkos::deep_copy) at the start of let_run_exchange() lets all
  * multi-threaded host LET-pack workers read local host RAM instead of chasing pointers
  * across C2C into device-preferred Nodes/Extnodes/Nextnode/Father. */
-static struct NODE    *g_let_host_nodes    = NULL;
-static struct extNODE *g_let_host_extnodes = NULL;
-static int             g_let_host_nodes_cap = 0;
-static int            *g_let_host_nextnode = NULL;
-static int             g_let_host_nextnode_cap = 0;
-static int            *g_let_host_father = NULL;
-static int             g_let_host_father_cap = 0;
-
 struct LetTreeHostGuard {
-    struct NODE    *saved_Nodes;
-    struct extNODE *saved_Extnodes;
-    int            *saved_Nextnode;
-    int            *saved_Father;
-    int             active;
-    LetTreeHostGuard() : saved_Nodes(NULL), saved_Extnodes(NULL), saved_Nextnode(NULL), saved_Father(NULL), active(0) {}
-    void acquire_and_swap()
-    {
-        if(!gpu_local_tree_snapshot_needed()) {return;}
-        const int n_nodes = (Numnodestree > 0 && Numnodestree <= MaxNodes) ? Numnodestree : MaxNodes;
-        const int n_next  = All.TreeParticleSlots + NTopnodes;
-        const int n_fath  = NumPart;
-        if(n_nodes <= 0 || !Nodes_base || !Extnodes_base || !Nextnode || !Father) {return;}
-        if(n_nodes > g_let_host_nodes_cap)
-        {
-            struct NODE    *nn = (struct NODE *)    realloc(g_let_host_nodes,    (size_t) n_nodes * sizeof(struct NODE));
-            struct extNODE *ne = (struct extNODE *) realloc(g_let_host_extnodes, (size_t) n_nodes * sizeof(struct extNODE));
-            if(!nn || !ne)
-            {
-                if(nn) {g_let_host_nodes = nn;}
-                if(ne) {g_let_host_extnodes = ne;}
-                return; /* graceful fallback: read SharedSpace directly */
-            }
-            g_let_host_nodes = nn; g_let_host_extnodes = ne; g_let_host_nodes_cap = n_nodes;
-        }
-        if(n_next > g_let_host_nextnode_cap)
-        {
-            int *nx = (int *) realloc(g_let_host_nextnode, (size_t) n_next * sizeof(int));
-            if(!nx) {return;}
-            g_let_host_nextnode = nx; g_let_host_nextnode_cap = n_next;
-        }
-        if(n_fath > g_let_host_father_cap)
-        {
-            int *nf = (int *) realloc(g_let_host_father, (size_t) n_fath * sizeof(int));
-            if(!nf) {return;}
-            g_let_host_father = nf; g_let_host_father_cap = n_fath;
-        }
-        gpu_copy_local_tree_to_host(g_let_host_nodes, Nodes_base, n_nodes,
-                                    g_let_host_extnodes, Extnodes_base,
-                                    g_let_host_nextnode, Nextnode, n_next,
-                                    g_let_host_father, Father, n_fath);
-        saved_Nodes    = Nodes;
-        saved_Extnodes = Extnodes;
-        saved_Nextnode = Nextnode;
-        saved_Father   = Father;
-        Nodes    = g_let_host_nodes    - All.TreeNodeIndexBase;
-        Extnodes = g_let_host_extnodes - All.TreeNodeIndexBase;
-        Nextnode = g_let_host_nextnode;
-        Father   = g_let_host_father;
-        active   = 1;
-    }
-    void restore()
-    {
-        if(active)
-        {
-            Nodes    = saved_Nodes;
-            Extnodes = saved_Extnodes;
-            Nextnode = saved_Nextnode;
-            Father   = saved_Father;
-            active   = 0;
-        }
-    }
-    ~LetTreeHostGuard() { restore(); }
+    struct gpu_host_tree_snapshot_t snap;
+    LetTreeHostGuard() { snap.active = 0; }
+    void acquire_and_swap() { gpu_host_tree_snapshot_acquire(&snap); }
+    void restore()          { gpu_host_tree_snapshot_restore(&snap); }
+    ~LetTreeHostGuard()     { restore(); }
 };
 
 /* ----------------------------------------------------------------------
