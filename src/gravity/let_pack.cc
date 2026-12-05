@@ -597,11 +597,11 @@ struct LETPackContext {
     int       malformed_singleton_first;   /* lowest malformed node index this pack saw */
     long      realloc_fail_msgs;         /* rate-limits the realloc-failure message */
     int       pack_oom;
-    /* Wire-buffer growth this pack asked for.  The memory ledger keeps plain counters on the
-     * stated assumption that packing is serial, so the growth is tallied here and handed over
-     * once the packs are done rather than from inside them.  The running total only grows
-     * within an exchange, so one handover reaches the same peak as many small ones. */
-    long long wire_grow_bytes;
+    /* Wire-buffer accounting for this worker: live tracks currently allocated bytes owned by this
+     * worker (scratch + finalized streams it produced), peak tracks the high-water mark so repeated
+     * per-destination realloc/shrink cycles never sum past the real peak. */
+    long long wire_live_bytes;
+    long long wire_peak_bytes;
     long long wire_failed_bytes;
     /* One destination's full records, packed and relabelled here and then encoded; reused by every
      * destination this worker takes, grown as the largest needs, and released after the packs. */
@@ -613,8 +613,6 @@ struct LETPackContext {
     /* the kind byte and encoded payload stream of the destination being encoded */
     unsigned char *wire_kinds;   size_t wire_kinds_cap;
     unsigned char *wire_payload; size_t wire_payload_cap;
-    /* storage this pack released when it finished (reported to the memory ledger after its growth) */
-    long long wire_released_bytes;
     /* single-particle leaves this pack sent compact, and in full because a left-out field did not hold
      * the value its receiver would restore */
     long long leaves_compact, leaves_full;
@@ -647,6 +645,12 @@ static int let_pack_workers(void)
 #endif
 }
 
+static inline void let_wire_note_delta(struct LETPackContext *pk, long long delta)
+{
+    pk->wire_live_bytes += delta;
+    if(pk->wire_live_bytes > pk->wire_peak_bytes) {pk->wire_peak_bytes = pk->wire_live_bytes;}
+}
+
 /* Grow the pool to the requested worker count and clear what each pack reports; the buffers are
  * left alone so they carry over between exchanges. */
 static int let_pack_contexts_prepare(int want)
@@ -668,9 +672,9 @@ static int let_pack_contexts_prepare(int want)
         g_pack_ctx[t].last_open_leaf = -1;
         g_pack_ctx[t].malformed_singleton = 0; g_pack_ctx[t].malformed_singleton_first = -1;
         g_pack_ctx[t].realloc_fail_msgs = 0;   g_pack_ctx[t].pack_oom = 0;
-        g_pack_ctx[t].wire_grow_bytes = 0;     g_pack_ctx[t].wire_failed_bytes = 0;
+        g_pack_ctx[t].wire_live_bytes = 0;     g_pack_ctx[t].wire_peak_bytes = 0;
+        g_pack_ctx[t].wire_failed_bytes = 0;
         g_pack_ctx[t].kicked_records = 0;      g_pack_ctx[t].kicked_records_first = -1;
-        g_pack_ctx[t].wire_released_bytes = 0;
         g_pack_ctx[t].leaves_compact = 0;      g_pack_ctx[t].leaves_full = 0;
     }
     return g_pack_ctx_n;
@@ -1456,7 +1460,7 @@ static void grow_wire_buf(struct LETPackContext *pk, struct LETNodeWire **buf, i
         return;
     }
     *buf = nb;
-    pk->wire_grow_bytes += (long long)(new_cap - *capacity) * (long long) sizeof(struct LETNodeWire);
+    let_wire_note_delta(pk, (long long)(new_cap - *capacity) * (long long) sizeof(struct LETNodeWire));
     *capacity = new_cap;
 }
 
@@ -1638,7 +1642,7 @@ static void grow_hdr_buf(struct LETPackContext *pk, struct LETSubtreeHeader **bu
         return;
     }
     *buf = nb;
-    pk->wire_grow_bytes += (long long)(new_cap - *capacity) * (long long) sizeof(struct LETSubtreeHeader);
+    let_wire_note_delta(pk, (long long)(new_cap - *capacity) * (long long) sizeof(struct LETSubtreeHeader));
     *capacity = new_cap;
 }
 
@@ -1965,7 +1969,7 @@ static int let_relabel_subtree(struct LETPackContext *pk, struct LETNodeWire *bu
             pk->pack_oom = 1;
             return -1;
         }
-        pk->wire_grow_bytes += (long long)(new_cap - pk->relabel_map_cap) * (long long) sizeof(struct let_kw);
+        let_wire_note_delta(pk, (long long)(new_cap - pk->relabel_map_cap) * (long long) sizeof(struct let_kw));
         pk->relabel_map = nm;
         pk->relabel_map_cap = new_cap;
     }
@@ -2160,7 +2164,7 @@ static long long let_wire_encode_destination(struct LETPackContext *pk, const st
             pk->pack_oom = 1;
             return -1;
         }
-        pk->wire_grow_bytes += (long long)(n - (long long) pk->wire_kinds_cap);
+        let_wire_note_delta(pk, (long long)(n - (long long) pk->wire_kinds_cap));
         pk->wire_kinds = nk; pk->wire_kinds_cap = (size_t) n;
     }
     const size_t full_bytes = let_wire_record_bytes(LET_WIRE_KIND_FULL), leaf_bytes = let_wire_record_bytes(LET_WIRE_KIND_LEAF);
@@ -2201,7 +2205,7 @@ static long long let_wire_encode_destination(struct LETPackContext *pk, const st
     let_wire_writer wr = {buf + n};
     for(int j = 0; j < n; j++) {let_wire_fields(wr, full[j], (int) pk->wire_kinds[j]);}
     memset(wr.p, 0, (size_t)(buf + units * LET_WIRE_UNIT_BYTES - wr.p));
-    pk->wire_grow_bytes += (long long)(units * LET_WIRE_UNIT_BYTES);
+    let_wire_note_delta(pk, (long long)(units * LET_WIRE_UNIT_BYTES));
     *out = buf;
     return (long long) units;
 }
@@ -2240,12 +2244,12 @@ static int let_stream_encode_subtree(struct LETPackContext *pk, struct let_strea
             pk->pack_oom = 1;
             return -1;
         }
-        pk->wire_grow_bytes += (long long)(new_cap - pk->wire_kinds_cap);
+        let_wire_note_delta(pk, (long long)(new_cap - pk->wire_kinds_cap));
         pk->wire_kinds = nk; pk->wire_kinds_cap = new_cap;
     }
-    /* Pass 1 (L2-hot): rebase wire links, classify kinds, and compute exact payload byte count
-     * so pk->wire_payload grows only for the actual encoded kinds (never over-allocating full_bytes
-     * for compact LEAF records). */
+    /* Pass 1 (L2-hot): rebase wire links, classify kinds, and compute exact payload byte count.
+     * Reserve room for the leading kind bytes and unit padding as well as the encoded payload so
+     * let_stream_encoder_finish() can hand off pk->wire_payload without a growing realloc. */
     size_t sub_pay_bytes = 0;
     for(int j = 0; j < sub_n; j++)
     {
@@ -2263,11 +2267,14 @@ static int let_stream_encode_subtree(struct LETPackContext *pk, struct let_strea
         sub_pay_bytes += leaf ? enc->leaf_bytes : enc->full_bytes;
     }
     if(enc->payload_bytes > SIZE_MAX - sub_pay_bytes) {pk->pack_oom = 1; return -1;}
-    const size_t need_pay = enc->payload_bytes + sub_pay_bytes;
-    if(pk->wire_payload_cap < need_pay)
+    const size_t new_pay_bytes = enc->payload_bytes + sub_pay_bytes;
+    if(need_kinds > SIZE_MAX - new_pay_bytes || need_kinds + new_pay_bytes > SIZE_MAX - LET_WIRE_UNIT_BYTES)
+        {pk->pack_oom = 1; return -1;}
+    const size_t need_stream = ((need_kinds + new_pay_bytes + LET_WIRE_UNIT_BYTES - 1) / LET_WIRE_UNIT_BYTES) * LET_WIRE_UNIT_BYTES;
+    if(pk->wire_payload_cap < need_stream)
     {
         size_t new_cap = pk->wire_payload_cap ? pk->wire_payload_cap : 65536;
-        while(new_cap < need_pay) {new_cap = (new_cap <= SIZE_MAX / 2) ? (new_cap * 2) : need_pay;}
+        while(new_cap < need_stream) {new_cap = (new_cap <= SIZE_MAX / 2) ? (new_cap * 2) : need_stream;}
         unsigned char *np = (unsigned char *) realloc(pk->wire_payload, new_cap);
         if(!np)
         {
@@ -2276,7 +2283,7 @@ static int let_stream_encode_subtree(struct LETPackContext *pk, struct let_strea
             pk->pack_oom = 1;
             return -1;
         }
-        pk->wire_grow_bytes += (long long)(new_cap - pk->wire_payload_cap);
+        let_wire_note_delta(pk, (long long)(new_cap - pk->wire_payload_cap));
         pk->wire_payload = np; pk->wire_payload_cap = new_cap;
     }
     let_wire_writer wr = {pk->wire_payload + enc->payload_bytes};
@@ -2306,23 +2313,25 @@ static long long let_stream_encoder_finish(struct LETPackContext *pk, const stru
         return -1;
     }
     const size_t stream_bytes = units * LET_WIRE_UNIT_BYTES;
-    /* Resize and transfer ownership of pk->wire_payload directly to *out so the streaming payload
-     * buffer and the final destination send buffer never coexist at peak memory. */
-    unsigned char *buf = (unsigned char *) realloc(pk->wire_payload, stream_bytes);
-    if(!buf)
-    {
-        if(let_realloc_fail_should_print(pk)) {printf("LET pack: wire stream realloc failed (%g MB)\n", (double) stream_bytes / (1024.0 * 1024.0));}
-        if(stream_bytes > pk->wire_payload_cap) {pk->wire_failed_bytes += (long long)(stream_bytes - pk->wire_payload_cap);}
-        pk->pack_oom = 1;
-        return -1;
-    }
-    if(stream_bytes > pk->wire_payload_cap) {pk->wire_grow_bytes += (long long)(stream_bytes - pk->wire_payload_cap);}
-    else if(stream_bytes < pk->wire_payload_cap) {pk->wire_released_bytes += (long long)(pk->wire_payload_cap - stream_bytes);}
-    pk->wire_payload = NULL;
-    pk->wire_payload_cap = 0;
+    /* pk->wire_payload already holds >= stream_bytes from let_stream_encode_subtree().
+     * Move payload right in place, prepend kinds, and transfer ownership to *out without a second
+     * destination-sized allocation.  Shrinking excess geometric slack is best-effort only so a
+     * usable buffer is never discarded. */
+    unsigned char *buf = pk->wire_payload;
     memmove(buf + n, buf, enc->payload_bytes);
     memcpy(buf, pk->wire_kinds, n);
     memset(buf + bytes, 0, stream_bytes - bytes);
+    if(pk->wire_payload_cap > stream_bytes + 4096)
+    {
+        unsigned char *shrunk = (unsigned char *) realloc(buf, stream_bytes);
+        if(shrunk)
+        {
+            buf = shrunk;
+            let_wire_note_delta(pk, -((long long)(pk->wire_payload_cap - stream_bytes)));
+        }
+    }
+    pk->wire_payload = NULL;
+    pk->wire_payload_cap = 0;
     *out = buf;
     return (long long) units;
 }
@@ -2630,8 +2639,8 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
         for(struct LETPackRun &x : runs)
         {
             if(x.r != r) {continue;}
-            pk->wire_released_bytes += (long long) x.cap * (long long) sizeof(struct LETNodeWire)
-                                     + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader);
+            let_wire_note_delta(pk, -((long long) x.cap * (long long) sizeof(struct LETNodeWire)
+                                    + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader)));
             free(x.buf); free(x.hdr); x.buf = NULL; x.hdr = NULL;
         }
     }
@@ -3579,26 +3588,32 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * Allgatherv COLLECTIVELY. g_cluster_off[R..R+1) then selects R's clusters when building R's cover.
      * Mirrors the drift-orphan exchange (variable count per rank). */
     {
+        int clus_fail_local = 0, clus_fail_any = 0;
         if(g_cluster_off_cap < NTask + 1) {
             int *nof = (int *) realloc(g_cluster_off, (size_t)(NTask + 1) * sizeof(int));
             if(!nof) { printf("let cluster exchange: g_cluster_off realloc failed (NTask=%d, rank=%d). Stopping.\n",
-                             NTask, ThisTask); fflush(stdout); endrun(90000098); }
-            g_cluster_off = nof; g_cluster_off_cap = NTask + 1;
+                             NTask, ThisTask); fflush(stdout); clus_fail_local = 1; }
+            else { g_cluster_off = nof; g_cluster_off_cap = NTask + 1; }
         }
-        g_cluster_off[0] = 0;
-        for(int r = 0; r < NTask; r++) {
-            int c = all_payloads[r].n_clusters; if(c < 0) c = 0;
-            g_cluster_off[r + 1] = g_cluster_off[r] + c;
-        }
-        int total_clusters = g_cluster_off[NTask];
-        if(total_clusters > 0) {
-            if(g_cluster_all_cap < total_clusters) {
+        int total_clusters = 0;
+        if(!clus_fail_local) {
+            g_cluster_off[0] = 0;
+            for(int r = 0; r < NTask; r++) {
+                int c = all_payloads[r].n_clusters; if(c < 0) c = 0;
+                g_cluster_off[r + 1] = g_cluster_off[r] + c;
+            }
+            total_clusters = g_cluster_off[NTask];
+            if(total_clusters > 0 && g_cluster_all_cap < total_clusters) {
                 struct LETCoverLeaf *na = (struct LETCoverLeaf *) realloc(g_cluster_all,
                     (size_t) total_clusters * sizeof(struct LETCoverLeaf));
                 if(!na) { printf("let cluster exchange: g_cluster_all realloc failed (total=%d, rank=%d). Stopping.\n",
-                                 total_clusters, ThisTask); fflush(stdout); endrun(90000099); }
-                g_cluster_all = na; g_cluster_all_cap = total_clusters;
+                                 total_clusters, ThisTask); fflush(stdout); clus_fail_local = 1; }
+                else { g_cluster_all = na; g_cluster_all_cap = total_clusters; }
             }
+        }
+        MPI_Allreduce(&clus_fail_local, &clus_fail_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(clus_fail_any) { myfree(all_payloads); return LET_PACK_OOM; }
+        if(total_clusters > 0) {
             int *rc = (int *) mymalloc("LET_clus_rc", NTask * sizeof(int));
             int *ro = (int *) mymalloc("LET_clus_ro", NTask * sizeof(int));
             for(int r = 0; r < NTask; r++) {
@@ -3620,26 +3635,32 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * orphan Allgatherv COLLECTIVELY (no rank-local branch around a collective). g_orphan_off[R..R+1)
      * then selects R's records when building R's cover. */
     {
+        int orph_fail_local = 0, orph_fail_any = 0;
         if(g_orphan_off_cap < NTask + 1) {
             int *nof = (int *) realloc(g_orphan_off, (size_t)(NTask + 1) * sizeof(int));
             if(!nof) { printf("let orphan exchange: g_orphan_off realloc failed (NTask=%d, rank=%d). Stopping.\n",
-                             NTask, ThisTask); fflush(stdout); endrun(90000096); }
-            g_orphan_off = nof; g_orphan_off_cap = NTask + 1;
+                             NTask, ThisTask); fflush(stdout); orph_fail_local = 1; }
+            else { g_orphan_off = nof; g_orphan_off_cap = NTask + 1; }
         }
-        g_orphan_off[0] = 0;
-        for(int r = 0; r < NTask; r++) {
-            int c = all_payloads[r].n_orphans; if(c < 0) c = 0;
-            g_orphan_off[r + 1] = g_orphan_off[r] + c;
-        }
-        int total_orphans = g_orphan_off[NTask];
-        if(total_orphans > 0) {
-            if(g_orphan_all_cap < total_orphans) {
+        int total_orphans = 0;
+        if(!orph_fail_local) {
+            g_orphan_off[0] = 0;
+            for(int r = 0; r < NTask; r++) {
+                int c = all_payloads[r].n_orphans; if(c < 0) c = 0;
+                g_orphan_off[r + 1] = g_orphan_off[r] + c;
+            }
+            total_orphans = g_orphan_off[NTask];
+            if(total_orphans > 0 && g_orphan_all_cap < total_orphans) {
                 struct LETOrphanRecord *na = (struct LETOrphanRecord *) realloc(g_orphan_all,
                     (size_t) total_orphans * sizeof(struct LETOrphanRecord));
                 if(!na) { printf("let orphan exchange: g_orphan_all realloc failed (total=%d, rank=%d). Stopping.\n",
-                                 total_orphans, ThisTask); fflush(stdout); endrun(90000097); }
-                g_orphan_all = na; g_orphan_all_cap = total_orphans;
+                                 total_orphans, ThisTask); fflush(stdout); orph_fail_local = 1; }
+                else { g_orphan_all = na; g_orphan_all_cap = total_orphans; }
             }
+        }
+        MPI_Allreduce(&orph_fail_local, &orph_fail_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(orph_fail_any) { myfree(all_payloads); return LET_PACK_OOM; }
+        if(total_orphans > 0) {
             int *rc = (int *) mymalloc("LET_orph_rc", NTask * sizeof(int));
             int *ro = (int *) mymalloc("LET_orph_ro", NTask * sizeof(int));
             for(int r = 0; r < NTask; r++) {
@@ -3909,10 +3930,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     for(int t = 0; t < g_pack_ctx_n; t++)
     {
         struct LETPackContext *pk = &g_pack_ctx[t];
-        pk->wire_released_bytes += (long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)
-                                 + (long long) pk->relabel_map_cap * (long long) sizeof(struct let_kw)
-                                 + (long long) pk->wire_kinds_cap
-                                 + (long long) pk->wire_payload_cap;
+        let_wire_note_delta(pk, -((long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)
+                                + (long long) pk->relabel_map_cap * (long long) sizeof(struct let_kw)
+                                + (long long) pk->wire_kinds_cap
+                                + (long long) pk->wire_payload_cap));
         free(pk->scratch);      pk->scratch = NULL;      pk->scratch_cap = 0;
         free(pk->relabel_map);  pk->relabel_map = NULL;  pk->relabel_map_cap = 0;
         free(pk->wire_kinds);   pk->wire_kinds = NULL;   pk->wire_kinds_cap = 0;
@@ -3921,8 +3942,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
     /* Combine what the packs reported.  The count is a total; the reported malformed node is the
      * LOWEST INDEX any pack saw rather than the first one reached, so the message does not depend
-     * on which worker took which destination; the failure flag is a disjunction; the wire growth
-     * goes to the ledger once, now that no pack is running. */
+     * on which worker took which destination; the failure flag is a disjunction; the wire upper-bound
+     * peak and remaining live bytes go to the ledger once, now that no pack is running. */
+    long long total_wire_peak = 0, total_wire_live = 0;
     for(int t = 0; t < g_pack_ctx_n; t++)
     {
         g_let_malformed_singleton += g_pack_ctx[t].malformed_singleton;
@@ -3935,13 +3957,14 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         if(g_pack_ctx[t].kicked_records_first >= 0 &&
            (g_let_kicked_records_first < 0 || g_pack_ctx[t].kicked_records_first < g_let_kicked_records_first))
             {g_let_kicked_records_first = g_pack_ctx[t].kicked_records_first;}
-        if(g_pack_ctx[t].wire_grow_bytes   > 0) {gizmo_let_wire_grow(g_pack_ctx[t].wire_grow_bytes);}
+        total_wire_peak += g_pack_ctx[t].wire_peak_bytes;
+        total_wire_live += g_pack_ctx[t].wire_live_bytes;
         g_let_leaves_compact += g_pack_ctx[t].leaves_compact;
         g_let_leaves_full    += g_pack_ctx[t].leaves_full;
         if(g_pack_ctx[t].wire_failed_bytes > 0) {gizmo_let_wire_note_failed(g_pack_ctx[t].wire_failed_bytes);}
     }
-    /* Released only after every pack's growth is in, so the peak the ledger keeps includes the scratch. */
-    for(int t = 0; t < g_pack_ctx_n; t++) {if(g_pack_ctx[t].wire_released_bytes > 0) {gizmo_let_wire_grow(-g_pack_ctx[t].wire_released_bytes);}}
+    if(total_wire_peak > 0) {gizmo_let_wire_grow(total_wire_peak);}
+    if(total_wire_live < total_wire_peak) {gizmo_let_wire_grow(total_wire_live - total_wire_peak);}
 
     /* Exchange + install (let_exchange_nodes inlines let_unpack_and_install
      * to keep mymalloc LIFO discipline correct). Runs on ALL ranks even after a
