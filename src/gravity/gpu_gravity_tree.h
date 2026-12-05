@@ -193,6 +193,46 @@ void gpu_gravity_tree_alias_nextnode(int *Nextnode_host, int n);
  * rather than the NULL a stale-pointer check would catch. */
 void gpu_gravity_tree_release(void);
 
+/* Invalidate the mirror and its currency stamps while KEEPING the SharedSpace
+ * allocations and associated drift/moment-refresh/table pools alive for reuse
+ * across domain decompositions (called from force_treefree_keep_storage).
+ * While invalidated, gpu_gravity_tree_soa() returns NULL,
+ * gpu_gravity_tree_capacity() returns 0, and gpu_gravity_tree_mirror_slot()
+ * returns -1. The next build re-enables validity once it has ensured capacity. */
+void gpu_gravity_tree_invalidate_keep_storage(void);
+
+/* Zero the foreign-leaf identity sidecars (tag, type, zeta, soft) over [0, n)
+ * using the active Kokkos execution space so device-preferred SharedSpace pages
+ * are cleared in device HBM rather than via single-threaded host memset over C2C. */
+void gpu_zero_foreign_sidecars(int *tag, int *type, MyFloat *zeta, MyFloat *soft, int n);
+
+/* Returns 1 on device builds where local tree arrays may live in device HBM
+ * and host LET packing benefits from a single bulk DMA snapshot to host RAM;
+ * returns 0 on host-only builds (OpenMP/Serial) where no snapshot is needed. */
+int gpu_local_tree_snapshot_needed(void);
+
+/* Bulk-copy the read-only local tree prefix (Nodes_base[0..n_nodes),
+ * Extnodes_base[0..n_nodes), Nextnode[0..n_nextnode), Father[0..n_father))
+ * from SharedSpace into host RAM via Kokkos::deep_copy (DMA engine). */
+void gpu_copy_local_tree_to_host(struct NODE *dst_nodes, const struct NODE *src_nodes, int n_nodes,
+                                 struct extNODE *dst_extnodes, const struct extNODE *src_extnodes,
+                                 int *dst_nextnode, const int *src_nextnode, int n_nextnode,
+                                 int *dst_father, const int *src_father, int n_father);
+
+/* Shared persistent host-RAM snapshot of the read-only local tree arrays for
+ * multi-threaded host tree traversals (source_reach_map_build)
+ * on device builds. No-op on host backends; released with gpu_gravity_tree_release(). */
+struct gpu_host_tree_snapshot_t {
+    struct NODE    *saved_Nodes;
+    struct extNODE *saved_Extnodes;
+    int            *saved_Nextnode;
+    int            *saved_Father;
+    int             active;
+};
+void gpu_host_tree_snapshot_acquire(struct gpu_host_tree_snapshot_t *snap);
+void gpu_host_tree_snapshot_restore(struct gpu_host_tree_snapshot_t *snap);
+void gpu_host_tree_snapshot_release(void);
+
 /* Accessors. Returns NULL pointers / 0 capacity when not held or stale. */
 struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void);
 int gpu_gravity_tree_capacity(void);
