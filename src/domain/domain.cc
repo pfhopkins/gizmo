@@ -2000,16 +2000,16 @@ static void domain_shift_non_gas(int dst_start, int src_start, int n_move)
             }
           if(shift >= 4096)
             {
-              /* Zero-allocation parallel disjoint strips of width <= shift. */
-              if(right)
-                {
-                  for(int end = n_move; end > 0; end -= shift)
-                    {
-                      const int start = (end > shift) ? (end - shift) : 0;
-                      const int len = end - start;
+              /* Zero-allocation parallel disjoint strips of width <= shift inside a single OpenMP region. */
 #pragma omp parallel num_threads(nthr)
+              {
+                const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+                if(right)
+                  {
+                    for(int end = n_move; end > 0; end -= shift)
                       {
-                        const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+                        const int start = (end > shift) ? (end - shift) : 0;
+                        const int len = end - start;
                         const int lo = start + (int)(((long long) len * tid) / nt);
                         const int hi = start + (int)(((long long) len * (tid + 1)) / nt);
                         if(hi > lo)
@@ -2017,17 +2017,14 @@ static void domain_shift_non_gas(int dst_start, int src_start, int n_move)
                             memcpy(P + dst_start + lo, P + src_start + lo, (size_t)(hi - lo) * psz);
                             memcpy(Key + dst_start + lo, Key + src_start + lo, (size_t)(hi - lo) * ksz);
                           }
+#pragma omp barrier
                       }
-                    }
-                }
-              else
-                {
-                  for(int start = 0; start < n_move; start += shift)
-                    {
-                      const int len = (n_move - start > shift) ? shift : (n_move - start);
-#pragma omp parallel num_threads(nthr)
+                  }
+                else
+                  {
+                    for(int start = 0; start < n_move; start += shift)
                       {
-                        const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+                        const int len = (n_move - start > shift) ? shift : (n_move - start);
                         const int lo = start + (int)(((long long) len * tid) / nt);
                         const int hi = start + (int)(((long long) len * (tid + 1)) / nt);
                         if(hi > lo)
@@ -2035,9 +2032,10 @@ static void domain_shift_non_gas(int dst_start, int src_start, int n_move)
                             memcpy(P + dst_start + lo, P + src_start + lo, (size_t)(hi - lo) * psz);
                             memcpy(Key + dst_start + lo, Key + src_start + lo, (size_t)(hi - lo) * ksz);
                           }
+#pragma omp barrier
                       }
-                    }
-                }
+                  }
+              }
               return;
             }
           /* Small shift (< 4096): save the (nt-1) boundary overlap strips of width `shift`,

@@ -1520,14 +1520,25 @@ static int let_emit_leaf_group(struct LETPackContext *pk, int no, int child, int
 
     /* Publish into the wait-free bucket cache so later destinations skip member gathering & aggregation. */
     if(g_let_bucket_cache.slot && bidx == -1 && child >= 0 && child < g_let_bucket_cache.n_part
-       && n <= LET_BUCKET_CACHE_MAX_MEMBERS)
+       && n <= LET_BUCKET_CACHE_MAX_MEMBERS
+       && __atomic_load_n(&g_let_bucket_cache.pool_used, __ATOMIC_RELAXED) < g_let_bucket_cache.pool_cap)
     {
         int expected = -1;
         if(__atomic_compare_exchange_n(&g_let_bucket_cache.slot[child], &expected, -2,
                                        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         {
-            const int pidx = __atomic_fetch_add(&g_let_bucket_cache.pool_used, 1, __ATOMIC_RELAXED);
-            if(pidx < g_let_bucket_cache.pool_cap)
+            int pidx = __atomic_load_n(&g_let_bucket_cache.pool_used, __ATOMIC_RELAXED);
+            int reserved = 0;
+            while(pidx >= 0 && pidx < g_let_bucket_cache.pool_cap)
+            {
+                if(__atomic_compare_exchange_n(&g_let_bucket_cache.pool_used, &pidx, pidx + 1,
+                                               true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                {
+                    reserved = 1;
+                    break;
+                }
+            }
+            if(reserved)
             {
                 struct LETBucketCacheEntry *e = &g_let_bucket_cache.pool[pidx];
                 e->parent_no = no; e->sib_terminator = sib_terminator;
@@ -3533,7 +3544,7 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     int bucket_cache_alloc = 0;
 #endif
     const int cache_npart = (NumPart < All.TreeParticleSlots) ? NumPart : All.TreeParticleSlots;
-    if(n_workers > 0 && NTask > 2 && cache_npart > 0)
+    if(n_workers > 0 && NTask > 2 && !own_topleaves.empty() && cache_npart > 0)
     {
         const size_t leaf_bytes = gizmo_mymalloc_rounded_size((size_t) cache_npart * sizeof(unsigned char))
                                 + gizmo_mymalloc_rounded_size((size_t) cache_npart * sizeof(struct LETNodeWire));

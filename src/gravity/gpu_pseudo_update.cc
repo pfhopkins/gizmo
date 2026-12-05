@@ -152,59 +152,135 @@ extern "C" int gpu_force_flag_localnodes(void)
  * kernel-length and velocity bounds, the centre of mass and its velocity, and every optional payload.
  * The same for an exchanged pseudo node and an imported node; geometry, time, flags and links differ
  * between those two writers and stay with each. */
+/* Single source of truth for copying moment fields into the SoA mirror.
+ * Scalar callers pass a single-index wrapper; batched callers pass a field-major loop
+ * `for(int q = 0; q < n; q++)` so host->HBM writes coalesce per array without duplicating
+ * any configuration-dependent field list. */
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_WITH(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR) \
+    do { \
+        LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->mass[_k]    = (MyGravFloat) _n.u.d.mass; } \
+        LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->N_part[_k]  = _n.N_part; } \
+        LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->maxsoft[_k] = (MyGravFloat) _n.maxsoft; } \
+        LOOP_HDR { const long _k = (K_EXPR); const struct extNODE &_e = (E_EXPR); m->hmax[_k]    = (MyGravFloat) _e.hmax; } \
+        LOOP_HDR { const long _k = (K_EXPR); const struct extNODE &_e = (E_EXPR); m->vmax[_k]    = (MyGravFloat) _e.vmax; } \
+        LOOP_HDR { const long _k = (K_EXPR); const struct extNODE &_e = (E_EXPR); m->divVmax[_k] = (MyGravFloat) _e.divVmax; } \
+        LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->s[_k]       = {(MyGravFloat) _n.u.d.s[0], (MyGravFloat) _n.u.d.s[1], (MyGravFloat) _n.u.d.s[2]}; } \
+        LOOP_HDR { const long _k = (K_EXPR); const struct extNODE &_e = (E_EXPR); m->node_vs[_k] = {(MyGravFloat) _e.vs[0], (MyGravFloat) _e.vs[1], (MyGravFloat) _e.vs[2]}; } \
+        GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_GAS(LOOP_HDR, K_EXPR, N_EXPR) \
+        GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR) \
+        GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK(LOOP_HDR, K_EXPR, N_EXPR) \
+        GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_CR(LOOP_HDR, K_EXPR, N_EXPR) \
+        GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_DM(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR) \
+    } while(0)
+
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_GAS(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->gasmass[_k] = (MyGravFloat) _n.gasmass; }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_GAS(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+
+#if defined(RT_USE_GRAVTREE) && defined(CHIMES_STELLAR_FLUXES)
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT_CHIMES(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { \
+        const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); \
+        for(int _b = 0; _b < CHIMES_LOCAL_UV_NBINS; _b++) { \
+            m->chimes_stellar_lum_G0 [_k * CHIMES_LOCAL_UV_NBINS + _b] = _n.chimes_stellar_lum_G0[_b]; \
+            m->chimes_stellar_lum_ion[_k * CHIMES_LOCAL_UV_NBINS + _b] = _n.chimes_stellar_lum_ion[_b]; \
+        } \
+    }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT_CHIMES(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+
+#ifdef RT_USE_GRAVTREE
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT_LUM(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { \
+        const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); \
+        for(int _b = 0; _b < N_RT_FREQ_BINS; _b++) {m->stellar_lum[_k * N_RT_FREQ_BINS + _b] = (MyGravFloat) _n.stellar_lum[_b];} \
+    } \
+    GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT_CHIMES(LOOP_HDR, K_EXPR, N_EXPR)
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT_LUM(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT_POS(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR) \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->rt_source_lum_s[_k]  = {(MyGravFloat) _n.rt_source_lum_s[0], (MyGravFloat) _n.rt_source_lum_s[1], (MyGravFloat) _n.rt_source_lum_s[2]}; } \
+    LOOP_HDR { const long _k = (K_EXPR); const struct extNODE &_e = (E_EXPR); m->rt_source_lum_vs[_k] = {(MyGravFloat) _e.rt_source_lum_vs[0], (MyGravFloat) _e.rt_source_lum_vs[1], (MyGravFloat) _e.rt_source_lum_vs[2]}; }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT_POS(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR)
+#endif
+
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR) \
+    GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT_LUM(LOOP_HDR, K_EXPR, N_EXPR) \
+    GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_RT_POS(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR)
+
+#ifdef SINK_PHOTONMOMENTUM
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_PM(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->sink_lum[_k]      = (MyGravFloat) _n.sink_lum; } \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->sink_lum_grad[_k] = {(MyGravFloat) _n.sink_lum_grad[0], (MyGravFloat) _n.sink_lum_grad[1], (MyGravFloat) _n.sink_lum_grad[2]}; }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_PM(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+
+#if defined(SINK_CALC_DISTANCES) && defined(SINK_NODE_MOTION_TRACKED)
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_MOT(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->N_SINK[_k]   = _n.N_SINK; } \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->sink_vel[_k] = {(MyGravFloat) _n.sink_vel[0], (MyGravFloat) _n.sink_vel[1], (MyGravFloat) _n.sink_vel[2]}; }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_MOT(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+
+#if defined(SINK_CALC_DISTANCES) && defined(SPECIAL_POINT_MOTION)
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_ACC(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->sink_acc[_k] = {(MyGravFloat) _n.sink_acc[0], (MyGravFloat) _n.sink_acc[1], (MyGravFloat) _n.sink_acc[2]}; }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_ACC(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+
+#if defined(SINK_CALC_DISTANCES) && defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_FB(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->MaxFeedbackVel[_k] = (MyGravFloat) _n.MaxFeedbackVel; }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_FB(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+
+#ifdef SINK_CALC_DISTANCES
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_DIST(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->sink_mass[_k] = (MyGravFloat) _n.sink_mass; } \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->sink_pos[_k]  = {(MyGravFloat) _n.sink_pos[0], (MyGravFloat) _n.sink_pos[1], (MyGravFloat) _n.sink_pos[2]}; } \
+    GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_MOT(LOOP_HDR, K_EXPR, N_EXPR) \
+    GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_ACC(LOOP_HDR, K_EXPR, N_EXPR) \
+    GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_FB(LOOP_HDR, K_EXPR, N_EXPR)
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_DIST(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK(LOOP_HDR, K_EXPR, N_EXPR) \
+    GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_PM(LOOP_HDR, K_EXPR, N_EXPR) \
+    GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK_DIST(LOOP_HDR, K_EXPR, N_EXPR)
+
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_CR(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->cr_injection[_k] = (MyGravFloat) _n.cr_injection; }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_CR(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+
+#ifdef DM_SCALARFIELD_SCREENING
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_DM(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR) \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->mass_dm[_k] = (MyGravFloat) _n.mass_dm; } \
+    LOOP_HDR { const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); m->s_dm[_k]    = {(MyGravFloat) _n.s_dm[0], (MyGravFloat) _n.s_dm[1], (MyGravFloat) _n.s_dm[2]}; } \
+    LOOP_HDR { const long _k = (K_EXPR); const struct extNODE &_e = (E_EXPR); m->vs_dm[_k]   = {(MyGravFloat) _e.vs_dm[0], (MyGravFloat) _e.vs_dm[1], (MyGravFloat) _e.vs_dm[2]}; }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_DM(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR)
+#endif
+
 static inline void tree_mirror_put_moments(struct gpu_gravity_tree_soa_t *m, long k,
                                            const struct NODE &n, const struct extNODE &e)
 {
-    m->mass[k]    = (MyGravFloat) n.u.d.mass;
-    m->N_part[k]  = n.N_part;
-    m->maxsoft[k] = (MyGravFloat) n.maxsoft;
-    m->hmax[k]    = (MyGravFloat) e.hmax;
-    m->vmax[k]    = (MyGravFloat) e.vmax;
-    m->divVmax[k] = (MyGravFloat) e.divVmax;
-    m->s[k]       = {(MyGravFloat) n.u.d.s[0], (MyGravFloat) n.u.d.s[1], (MyGravFloat) n.u.d.s[2]};
-    m->node_vs[k] = {(MyGravFloat) e.vs[0], (MyGravFloat) e.vs[1], (MyGravFloat) e.vs[2]};
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    m->gasmass[k] = (MyGravFloat) n.gasmass;
-#endif
-#ifdef RT_USE_GRAVTREE
-    for(int b = 0; b < N_RT_FREQ_BINS; b++) {m->stellar_lum[k * N_RT_FREQ_BINS + b] = (MyGravFloat) n.stellar_lum[b];}
-#ifdef CHIMES_STELLAR_FLUXES
-    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
-        m->chimes_stellar_lum_G0 [k * CHIMES_LOCAL_UV_NBINS + b] = n.chimes_stellar_lum_G0[b];
-        m->chimes_stellar_lum_ion[k * CHIMES_LOCAL_UV_NBINS + b] = n.chimes_stellar_lum_ion[b];
-    }
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-    m->rt_source_lum_s[k]  = {(MyGravFloat) n.rt_source_lum_s[0], (MyGravFloat) n.rt_source_lum_s[1], (MyGravFloat) n.rt_source_lum_s[2]};
-    m->rt_source_lum_vs[k] = {(MyGravFloat) e.rt_source_lum_vs[0], (MyGravFloat) e.rt_source_lum_vs[1], (MyGravFloat) e.rt_source_lum_vs[2]};
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-    m->sink_lum[k]      = (MyGravFloat) n.sink_lum;
-    m->sink_lum_grad[k] = {(MyGravFloat) n.sink_lum_grad[0], (MyGravFloat) n.sink_lum_grad[1], (MyGravFloat) n.sink_lum_grad[2]};
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    m->cr_injection[k] = (MyGravFloat) n.cr_injection;
-#endif
-#ifdef SINK_CALC_DISTANCES
-    m->sink_mass[k] = (MyGravFloat) n.sink_mass;
-    m->sink_pos[k]  = {(MyGravFloat) n.sink_pos[0], (MyGravFloat) n.sink_pos[1], (MyGravFloat) n.sink_pos[2]};
-#if defined(SINK_NODE_MOTION_TRACKED)
-    m->N_SINK[k]   = n.N_SINK;
-    m->sink_vel[k] = {(MyGravFloat) n.sink_vel[0], (MyGravFloat) n.sink_vel[1], (MyGravFloat) n.sink_vel[2]};
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-    m->sink_acc[k] = {(MyGravFloat) n.sink_acc[0], (MyGravFloat) n.sink_acc[1], (MyGravFloat) n.sink_acc[2]};
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    m->MaxFeedbackVel[k] = (MyGravFloat) n.MaxFeedbackVel;
-#endif
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-    m->mass_dm[k] = (MyGravFloat) n.mass_dm;
-    m->s_dm[k]    = {(MyGravFloat) n.s_dm[0], (MyGravFloat) n.s_dm[1], (MyGravFloat) n.s_dm[2]};
-    m->vs_dm[k]   = {(MyGravFloat) e.vs_dm[0], (MyGravFloat) e.vs_dm[1], (MyGravFloat) e.vs_dm[2]};
-#endif
+    GIZMO_TREE_MIRROR_PUT_MOMENTS_WITH(/* single */, k, n, e);
 }
 
 /* ===================================================================== */
@@ -725,92 +801,7 @@ extern "C" void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t 
 
     for(int q = 0; q < n; q++) {m->center[k0 + q] = recs[q].node.center;}
     for(int q = 0; q < n; q++) {m->len[k0 + q]    = recs[q].node.len;}
-    for(int q = 0; q < n; q++) {m->mass[k0 + q]   = (MyGravFloat) recs[q].node.u.d.mass;}
-    for(int q = 0; q < n; q++) {m->N_part[k0 + q] = recs[q].node.N_part;}
-    for(int q = 0; q < n; q++) {m->maxsoft[k0 + q] = (MyGravFloat) recs[q].node.maxsoft;}
-    for(int q = 0; q < n; q++) {m->hmax[k0 + q]    = (MyGravFloat) recs[q].extnode.hmax;}
-    for(int q = 0; q < n; q++) {m->vmax[k0 + q]    = (MyGravFloat) recs[q].extnode.vmax;}
-    for(int q = 0; q < n; q++) {m->divVmax[k0 + q] = (MyGravFloat) recs[q].extnode.divVmax;}
-    for(int q = 0; q < n; q++) {
-        const struct NODE &nd = recs[q].node;
-        m->s[k0 + q] = {(MyGravFloat) nd.u.d.s[0], (MyGravFloat) nd.u.d.s[1], (MyGravFloat) nd.u.d.s[2]};
-    }
-    for(int q = 0; q < n; q++) {
-        const struct extNODE &ex = recs[q].extnode;
-        m->node_vs[k0 + q] = {(MyGravFloat) ex.vs[0], (MyGravFloat) ex.vs[1], (MyGravFloat) ex.vs[2]};
-    }
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    for(int q = 0; q < n; q++) {m->gasmass[k0 + q] = (MyGravFloat) recs[q].node.gasmass;}
-#endif
-#ifdef RT_USE_GRAVTREE
-    for(int q = 0; q < n; q++) {
-        const long base = (k0 + q) * N_RT_FREQ_BINS;
-        for(int b = 0; b < N_RT_FREQ_BINS; b++) {m->stellar_lum[base + b] = (MyGravFloat) recs[q].node.stellar_lum[b];}
-    }
-#ifdef CHIMES_STELLAR_FLUXES
-    for(int q = 0; q < n; q++) {
-        const long base = (k0 + q) * CHIMES_LOCAL_UV_NBINS;
-        for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
-            m->chimes_stellar_lum_G0 [base + b] = recs[q].node.chimes_stellar_lum_G0[b];
-            m->chimes_stellar_lum_ion[base + b] = recs[q].node.chimes_stellar_lum_ion[b];
-        }
-    }
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-    for(int q = 0; q < n; q++) {
-        const struct NODE &nd = recs[q].node;
-        m->rt_source_lum_s[k0 + q] = {(MyGravFloat) nd.rt_source_lum_s[0], (MyGravFloat) nd.rt_source_lum_s[1], (MyGravFloat) nd.rt_source_lum_s[2]};
-    }
-    for(int q = 0; q < n; q++) {
-        const struct extNODE &ex = recs[q].extnode;
-        m->rt_source_lum_vs[k0 + q] = {(MyGravFloat) ex.rt_source_lum_vs[0], (MyGravFloat) ex.rt_source_lum_vs[1], (MyGravFloat) ex.rt_source_lum_vs[2]};
-    }
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-    for(int q = 0; q < n; q++) {m->sink_lum[k0 + q] = (MyGravFloat) recs[q].node.sink_lum;}
-    for(int q = 0; q < n; q++) {
-        const struct NODE &nd = recs[q].node;
-        m->sink_lum_grad[k0 + q] = {(MyGravFloat) nd.sink_lum_grad[0], (MyGravFloat) nd.sink_lum_grad[1], (MyGravFloat) nd.sink_lum_grad[2]};
-    }
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    for(int q = 0; q < n; q++) {m->cr_injection[k0 + q] = (MyGravFloat) recs[q].node.cr_injection;}
-#endif
-#ifdef SINK_CALC_DISTANCES
-    for(int q = 0; q < n; q++) {m->sink_mass[k0 + q] = (MyGravFloat) recs[q].node.sink_mass;}
-    for(int q = 0; q < n; q++) {
-        const struct NODE &nd = recs[q].node;
-        m->sink_pos[k0 + q] = {(MyGravFloat) nd.sink_pos[0], (MyGravFloat) nd.sink_pos[1], (MyGravFloat) nd.sink_pos[2]};
-    }
-#if defined(SINK_NODE_MOTION_TRACKED)
-    for(int q = 0; q < n; q++) {m->N_SINK[k0 + q] = recs[q].node.N_SINK;}
-    for(int q = 0; q < n; q++) {
-        const struct NODE &nd = recs[q].node;
-        m->sink_vel[k0 + q] = {(MyGravFloat) nd.sink_vel[0], (MyGravFloat) nd.sink_vel[1], (MyGravFloat) nd.sink_vel[2]};
-    }
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-    for(int q = 0; q < n; q++) {
-        const struct NODE &nd = recs[q].node;
-        m->sink_acc[k0 + q] = {(MyGravFloat) nd.sink_acc[0], (MyGravFloat) nd.sink_acc[1], (MyGravFloat) nd.sink_acc[2]};
-    }
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    for(int q = 0; q < n; q++) {m->MaxFeedbackVel[k0 + q] = (MyGravFloat) recs[q].node.MaxFeedbackVel;}
-#endif
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-    for(int q = 0; q < n; q++) {m->mass_dm[k0 + q] = (MyGravFloat) recs[q].node.mass_dm;}
-    for(int q = 0; q < n; q++) {
-        const struct NODE &nd = recs[q].node;
-        m->s_dm[k0 + q] = {(MyGravFloat) nd.s_dm[0], (MyGravFloat) nd.s_dm[1], (MyGravFloat) nd.s_dm[2]};
-    }
-    for(int q = 0; q < n; q++) {
-        const struct extNODE &ex = recs[q].extnode;
-        m->vs_dm[k0 + q] = {(MyGravFloat) ex.vs_dm[0], (MyGravFloat) ex.vs_dm[1], (MyGravFloat) ex.vs_dm[2]};
-    }
-#endif
+    GIZMO_TREE_MIRROR_PUT_MOMENTS_WITH(for(int q = 0; q < n; q++), k0 + q, recs[q].node, recs[q].extnode);
     if(m->node_ti) {for(int q = 0; q < n; q++) {m->node_ti[k0 + q] = recs[q].node.Ti_current;}}
     for(int q = 0; q < n; q++) {m->bitflags[k0 + q] = recs[q].node.u.d.bitflags;}
     for(int q = 0; q < n; q++) {m->sibling[k0 + q]  = recs[q].node.u.d.sibling;}

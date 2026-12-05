@@ -212,22 +212,20 @@ extern "C" int gpu_topology_writeback_d_to_aos(int n)
     if(!soa)             {printf("gpu_topology_writeback_d_to_aos: SoA null\n");     return 1;}
     if(!soa->sibling)    {printf("gpu_topology_writeback_d_to_aos: sibling null\n"); return 1;}
     if(!soa->father)     {printf("gpu_topology_writeback_d_to_aos: father null\n");  return 1;}
-    if(!soa->center)     {printf("gpu_topology_writeback_d_to_aos: center null\n");  return 1;}
-    if(!soa->len)        {printf("gpu_topology_writeback_d_to_aos: len null\n");     return 1;}
 
-    int           *sibling_soa = soa->sibling;
-    int           *father_soa  = soa->father;
-    Vec3<MyFloat> *center_soa  = soa->center;
-    MyFloat       *len_soa     = soa->len;
-    struct NODE   *Nodes_uvm   = Nodes_base;   /* UVM on the Kokkos path */
+    int          *sibling_soa = soa->sibling;
+    int          *father_soa  = soa->father;
+    struct NODE  *Nodes_uvm   = Nodes_base;   /* UVM on the Kokkos path */
 
-    /* Write sibling, father, center, and len from SoA into AoS Nodes_base in one
-     * pass, avoiding an earlier pre-finalize u.suns/center/len writeback pass. */
+    /* GPU kernel writeback (was host OMP loop).  With Nodes_base
+     * UVM-resident, the same parallel writes happen device-side without an
+     * extra page-touch on host.  Independent stores per node slot — no
+     * synchronization needed.  The legacy CPU tree-walks (gravtree.cc) read
+     * Nodes[].u.d.sibling/.father; they pull pages back to host on first
+     * post-build touch. */
     Kokkos::parallel_for("topo_writeback_d_to_aos", n, KOKKOS_LAMBDA(int k) {
         Nodes_uvm[k].u.d.sibling = sibling_soa[k];
         Nodes_uvm[k].u.d.father  = father_soa[k];
-        Nodes_uvm[k].len         = len_soa[k];
-        Nodes_uvm[k].center      = center_soa[k];
     });
     Kokkos::fence();
     gizmo_gpu_check_last_error("topo_writeback_d_to_aos", n);
