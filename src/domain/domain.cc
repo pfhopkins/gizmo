@@ -3237,7 +3237,7 @@ int domain_countToGo(size_t nlimit)
                     {
                         P[n].Type &= (15 + 32);    /* clear 16 */
                         
-                        no = domain_toptree_leaf(Key[n], topNodes);
+                        const int no = domain_toptree_leaf(Key[n], topNodes);
                         target = DomainTask[no];
                         
                         if((P[n].Type & 15) == 0)
