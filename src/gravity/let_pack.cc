@@ -1053,7 +1053,7 @@ static void let_emit_particle_leaf_from_src(int p_idx, const moment_particle_src
 {
     const moment_particle_src<MyFloat> &src = *src_in;
     struct particle_data *pa = &P[p_idx];
-    Vec3<MyFloat> pos = {(MyFloat) pa->Pos[0], (MyFloat) pa->Pos[1], (MyFloat) pa->Pos[2]};
+    Vec3<MyFloat> pos = {(MyFloat) src.pos[0], (MyFloat) src.pos[1], (MyFloat) src.pos[2]};
 
     memset(w, 0, sizeof(struct LETNodeWire));
 
@@ -2442,9 +2442,14 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     if(!grow_failed_local && let_foreign_leaf_id_reserve(AllocatedForeignNodes) != 0)
     {
-        printf("LET install: rank %d could not allocate the foreign-leaf ID sidecar for %d slots. Stopping.\n", ThisTask, AllocatedForeignNodes);
-        fflush(stdout);
-        grow_failed_local = 1;
+        if((long long) AllocatedForeignNodes == total_recv_records
+           || let_foreign_leaf_id_reserve((int) total_recv_records) != 0)
+        {
+            printf("LET install: rank %d could not allocate the foreign-leaf ID sidecar for %lld slots. Stopping.\n",
+                   ThisTask, total_recv_records);
+            fflush(stdout);
+            grow_failed_local = 1;
+        }
     }
 #endif
     int grow_failed_any   = 0;
@@ -3038,10 +3043,7 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
             fflush(stdout);
             return LET_UNPACK_INTERNAL;
         }
-        /* Decode into host Nodes[]/Extnodes[]/ForeignLeaf*[] first, then publish contiguous
-         * foreign ranges into the device SoA mirror via batched pinned-host DMA so
-         * GPU_TREE_STORAGE_PLACEMENT=2 avoids millions of scalar host-to-HBM writes. */
-        let_install_sink sink = {NULL};
+        let_install_sink sink = {mirror};
         const long long bad = let_wire_decode_blocks(blocks, sink);
         if(bad >= 0)
         {
@@ -3057,26 +3059,6 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
                        LET_WIRE_EXIT, ThisTask);
             fflush(stdout);
             return LET_UNPACK_INTERNAL;
-        }
-        if(!blocks.empty())
-        {
-            int run_start = -1, run_end = -1;
-            for(int r = 0; r < NTask; r++)
-            {
-                const int rcount = recv_count_per_rank[r];
-                if(rcount <= 0) {continue;}
-                const int fs0 = foreign_slot_prefix[r];
-                if(run_start < 0) {run_start = fs0; run_end = fs0 + rcount;}
-                else if(fs0 == run_end) {run_end = fs0 + rcount;}
-                else {
-                    gpu_mirror_publish_imported_range(mirror, run_start, run_end - run_start);
-                    run_start = fs0; run_end = fs0 + rcount;
-                }
-            }
-            if(run_start >= 0 && run_end > run_start)
-            {
-                gpu_mirror_publish_imported_range(mirror, run_start, run_end - run_start);
-            }
         }
     }
 
@@ -3649,11 +3631,23 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
             else if(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes
                     && (Nodes[no].u.d.bitflags & (1u << BITFLAG_SUBTREE_NOT_IMPORTED)))
             {
-                int found_tl = -1;
-                for(int t = 0; t < NTopleaves; t++)
+                /* O(1) node-to-topleaf lookup cached per treebuild generation (built lazily on first
+                 * top-leaf shortfall so normal steps pay zero overhead). */
+                static long g_tl_lookup_gen = -1;
+                static std::vector<int> g_node_to_topleaf;
+                const long cur_gen = force_treebuild_generation();
+                if(g_tl_lookup_gen != cur_gen || (int) g_node_to_topleaf.size() < NTopnodes)
                 {
-                    if(DomainNodeIndex[t] == no) {found_tl = t; break;}
+                    g_node_to_topleaf.assign((size_t)(NTopnodes > 0 ? NTopnodes : 1), -1);
+                    for(int t = 0; t < NTopleaves; t++)
+                    {
+                        const int off = DomainNodeIndex[t] - All.TreeNodeIndexBase;
+                        if(off >= 0 && off < NTopnodes) {g_node_to_topleaf[(size_t) off] = t;}
+                    }
+                    g_tl_lookup_gen = cur_gen;
                 }
+                const int off = no - All.TreeNodeIndexBase;
+                const int found_tl = (off >= 0 && off < (int) g_node_to_topleaf.size()) ? g_node_to_topleaf[(size_t) off] : -1;
                 if(found_tl < 0 || DomainTask[found_tl] < 0 || DomainTask[found_tl] >= NTask || DomainTask[found_tl] == ThisTask)
                 {
                     local_ok = 0; break;
@@ -3720,7 +3714,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
                 int slot = -1, boundary = -1;
                 int member_idx[TREE_LEAF_BUCKET_SIZE];
                 const int nm = let_bucket_members(parent, head, Nodes[parent].u.d.sibling, &slot, &boundary, member_idx);
-                if(nm < 1) {sender_ok = 0; break;}
+                if(nm < 1 || sender_total_wires + nm > max_wires_per_sender) {sender_ok = 0; break;}
                 for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; break;}}
 #else
                 sender_ok = 0; break;
@@ -3746,6 +3740,7 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out)
                         if(nm < 0) {sender_ok = 0; break;}
                         if(nm >= 2)
                         {
+                            if(sender_total_wires + (int) sub.size() + nm > max_wires_per_sender) {sender_ok = 0; break;}
                             for(int m = 0; m < nm; m++) {if(!let_patch_emit_particle_wire(member_idx[m], patch_tables, sub)) {sender_ok = 0; break;}}
                             if(!sender_ok) {break;}
                             child = boundary;

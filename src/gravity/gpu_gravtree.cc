@@ -1940,11 +1940,11 @@ struct GravPacketMaskedPolicy {
     visit_node(const Engine &e, int no, const gpu_grav_node_prelude_t &nd, const gpu_grav_open_inputs_t *open,
                const device_packet_mask_word_t *mask, device_packet_mask_word_t *accept_mask,
                device_packet_mask_word_t *open_mask, int *ctr, grav_walk_record_t *records,
-               device_packet_mask_word_t *rmasks, int &n_note, int &n_unship) const
+               device_packet_mask_word_t *rmasks, int &n_note, int &n_unship, int &has_trunc) const
     {
         const int W = e.trav.mask_words;
         device_packet_mask_clear(accept_mask, W); device_packet_mask_clear(open_mask, W);
-        n_note = 0; n_unship = 0;
+        n_note = 0; n_unship = 0; has_trunc = 0;
         for(int m = 0; m < e.q_dev; m++) {
             if(!device_packet_mask_test(mask, m)) {continue;}
             Vec3<MyFloat> s_node; MyFloat mass_node; Vec3<double> dr; double r2;
@@ -1953,7 +1953,7 @@ struct GravPacketMaskedPolicy {
             const gravtree_open_t pred = gpu_grav_node_member_decide(e.ctx, nd, open[m], mass_node, r2, note);
             if(note != GPU_GRAV_NOTE_NONE) {
                 n_note++;
-                if(note == GPU_GRAV_NOTE_TRUNCATED) {gpu_grav_record_shortfall_node(no);}
+                if(note == GPU_GRAV_NOTE_TRUNCATED) {has_trunc = 1;}
                 if(note == GPU_GRAV_NOTE_UNSHIPPABLE) {n_unship++;}
             }
             if(pred == GRAV_SKIP_NODE) {continue;}
@@ -2045,13 +2045,16 @@ struct GpuGravPacketWalk {
      *
      * Running out of work is not the end of the traversal -- another walker may be about to
      * publish -- so the walker simply comes back idle and the round boundary decides. */
+    static constexpr int PEND_SF_CAP = 8;
+
     KOKKOS_INLINE_FUNCTION void walk(int &no, int &exit, device_packet_mask_word_t *mask, int &item_live,
                                      device_packet_mask_word_t *accept_mask, device_packet_mask_word_t *open_mask,
                                      int &local_head, int &local_count,
                                      device_packet_item_t *local, device_packet_mask_word_t *lmasks,
                                      const gpu_grav_open_inputs_t *open,
                                      device_packet_item_t *frontier, device_packet_mask_word_t *fmasks,
-                                     grav_walk_record_t *records, device_packet_mask_word_t *rmasks, int *ctr) const
+                                     grav_walk_record_t *records, device_packet_mask_word_t *rmasks, int *ctr,
+                                     int *pend_sf, int &n_pend_sf, int &pend_sf_ovf) const
     {
         const int W = trav.mask_words;
         const int treeBase = ctx.treeBase, treeParticleSlots = ctx.treeParticleSlots;
@@ -2085,11 +2088,19 @@ struct GpuGravPacketWalk {
 
             /* the flavour judges the node and records what it accepts; the engine owns only
                what the resulting open mask means for the traversal */
-            int n_note = 0, n_unship = 0;
+            int n_note = 0, n_unship = 0, has_trunc = 0;
             if(policy.visit_node(*this, no, nd, open, mask, accept_mask, open_mask, ctr, records, rmasks,
-                                 n_note, n_unship) == GRAV_PACKET_STEP_YIELD) {break;}
+                                 n_note, n_unship, has_trunc) == GRAV_PACKET_STEP_YIELD) {break;}
             if(n_note)   {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE], n_note);}
             if(n_unship) {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE], n_unship);}
+            if(has_trunc && !pend_sf_ovf) {
+                int seen = 0;
+                for(int s = 0; s < n_pend_sf; s++) {if(pend_sf[s] == no) {seen = 1; break;}}
+                if(!seen) {
+                    if(n_pend_sf < PEND_SF_CAP) {pend_sf[n_pend_sf++] = no;}
+                    else {pend_sf_ovf = 1;}
+                }
+            }
             if(!device_packet_mask_any(open_mask, W)) {no = nd.sibling; continue;}
             /* the packet descends for the openers; the others re-join at the node's sibling */
             if(!trav.descend(nd.nextnode, nd.sibling, no, exit, mask, open_mask, local_head, local_count, local, lmasks,
@@ -2169,11 +2180,13 @@ struct GpuGravPacketWalk {
         for(int m = 0; m < q_dev; m++) {if(open[m].alive) {device_packet_mask_set(mask, m);}}
         int item_live = (t == 0) ? device_packet_mask_any(mask, W) : 0;   /* a packet of massless targets walks nothing */
         int local_head = 0, local_count = 0;
+        int pend_sf[PEND_SF_CAP];
+        int n_pend_sf = 0, pend_sf_ovf = 0;
 
         while(1)
         {
             if(is_walker && !ctr[DEVICE_PACKET_CTR_FAILED]) {
-                walk(no, exit, mask, item_live, accept_mask, open_mask, local_head, local_count, local, lmasks, open, frontier, fmasks, records, rmasks, ctr);
+                walk(no, exit, mask, item_live, accept_mask, open_mask, local_head, local_count, local, lmasks, open, frontier, fmasks, records, rmasks, ctr, pend_sf, n_pend_sf, pend_sf_ovf);
                 if(item_live || local_count > 0) {trav.ctr_add(&ctr[DEVICE_PACKET_CTR_WORKING], 1);}
             }
             /* the round boundary: the team meets, the frontier is compacted, the done verdict taken */
@@ -2257,6 +2270,8 @@ struct GpuGravPacketWalk {
             }
         }
         if(t == 0) {gpu_grav_note_commit(ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE], ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE]);}
+        if(pend_sf_ovf) {Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);}
+        else {for(int s = 0; s < n_pend_sf; s++) {gpu_grav_record_shortfall_node(pend_sf[s]);}}
         if(serves && sub_lane == 0) {
             Vec3<double> acc = Vec3<double>{0,0,0}; int ninter = 0; double pot = 0.0;
             if constexpr (Policy::sums_in_scratch) {

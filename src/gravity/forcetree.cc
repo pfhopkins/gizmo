@@ -4333,14 +4333,32 @@ void gizmo_tree_mem_breakdown(double *local_mb, double *foreign_cap_mb, double *
 {
     *local_mb = *foreign_cap_mb = *aux_mb = 0.0;
     *foreign_alloc_nodes = *foreign_used_hw_nodes = *foreign_floor_nodes = *foreign_ceiling_nodes = 0;
-    if(!tree_allocated_flag) {return;}
     const double MB = 1024.0 * 1024.0;
-    long long node_pair = (long long) sizeof(struct NODE) + (long long) sizeof(struct extNODE);
-    *local_mb = (double)(((long long) MaxNodes + 1LL) * node_pair) / MB;  /* +1 sentinel slot */
-    long long sidecar = 2LL * (long long) sizeof(int) + 2LL * (long long) sizeof(MyFloat);  /* Tag+Type+Zeta+Soft */
-    *foreign_cap_mb = (double)((long long) AllocatedForeignNodes * (node_pair + sidecar)) / MB;
-    long long nextnode_slots = (long long) All.TreeParticleSlots + (long long) NTopnodes + (long long) MaxForeignNodes;
-    *aux_mb = (double)(((long long) All.TreeParticleSlots + nextnode_slots) * (long long) sizeof(int)) / MB;  /* Father + Nextnode */
+    const long long node_pair = (long long) sizeof(struct NODE) + (long long) sizeof(struct extNODE);
+    const long long sidecar   = 2LL * (long long) sizeof(int) + 2LL * (long long) sizeof(MyFloat);  /* Tag+Type+Zeta+Soft */
+    if(!tree_allocated_flag) {
+        if(!g_retained_tree_pool.has_retained) {return;}
+        const long long total_node_slots = (long long) g_retained_tree_pool.node_slots;
+        const long long foreign_slots    = (long long) g_retained_tree_pool.foreign_slots;
+        const long long local_slots      = (total_node_slots > foreign_slots) ? (total_node_slots - foreign_slots) : total_node_slots;
+        *local_mb       = (double)(local_slots * node_pair) / MB;
+        *foreign_cap_mb = (double)(foreign_slots * (node_pair + sidecar)) / MB;
+        *aux_mb         = (double)(((long long) g_retained_tree_pool.father_slots + (long long) g_retained_tree_pool.nextnode_slots) * (long long) sizeof(int)) / MB;
+        *foreign_alloc_nodes   = foreign_slots;
+        *foreign_used_hw_nodes = Numforeignnodes_highwater;
+        *foreign_floor_nodes   = RuntimeMinLETForeignNodes;
+        *foreign_ceiling_nodes = MaxForeignNodes;
+        return;
+    }
+    const long long phys_node_slots = (g_live_node_slots > 0) ? (long long) g_live_node_slots : ((long long) MaxNodes + 1LL + (long long) AllocatedForeignNodes);
+    const long long phys_foreign_sidecar = (g_live_foreign_sidecar_slots > 0) ? (long long) g_live_foreign_sidecar_slots : (long long) AllocatedForeignNodes;
+    const long long local_slots = ((long long) MaxNodes + 1LL <= phys_node_slots) ? ((long long) MaxNodes + 1LL) : phys_node_slots;
+    const long long foreign_node_slots = (phys_node_slots > local_slots) ? (phys_node_slots - local_slots) : 0LL;
+    *local_mb = (double)(local_slots * node_pair) / MB;
+    *foreign_cap_mb = (double)(foreign_node_slots * node_pair + phys_foreign_sidecar * sidecar) / MB;
+    const long long phys_father = (g_live_father_slots > 0) ? (long long) g_live_father_slots : (long long) All.TreeParticleSlots;
+    const long long phys_nextnode = (g_live_nextnode_slots > 0) ? (long long) g_live_nextnode_slots : ((long long) All.TreeParticleSlots + (long long) NTopnodes + (long long) MaxForeignNodes);
+    *aux_mb = (double)((phys_father + phys_nextnode) * (long long) sizeof(int)) / MB;
     *foreign_alloc_nodes   = AllocatedForeignNodes;
     *foreign_used_hw_nodes = Numforeignnodes_highwater;
     *foreign_floor_nodes   = RuntimeMinLETForeignNodes;
