@@ -546,6 +546,9 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
         gpu_force_update_hmax_scratch_release();
         g_hmax_update_scratch = (char *) gizmo_gpu_alloc_shared(need_bytes, "hmax_update_scratch");
         if(!g_hmax_update_scratch) {return 1;}
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+        gizmo_gpu_place_shared_host(g_hmax_update_scratch, need_bytes, "hmax_update_scratch");
+#endif
         g_hmax_update_scratch_cap = need_bytes;
     }
     char *scratch = g_hmax_update_scratch;
