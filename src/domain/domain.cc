@@ -582,7 +582,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     const double child0_dom_rest = CPU_ChildCharged;
 
     t_tmp = my_second();
-    force_treefree();
+    force_treefree_keep_storage();
     domain_free();
     t_treefree = timediff(t_tmp, my_second());
 
@@ -942,8 +942,8 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     PRINT_STATUS("Domain decomposition (lightweight)...");
     t0 = my_second();
 
-    /* free force tree but keep domain structures (TopNodes, DomainTask) */
-    force_treefree();
+    /* drop live force tree (keep SharedSpace buffers for immediate reuse) and keep domain structures (TopNodes, DomainTask) */
+    force_treefree_keep_storage();
 
     TreeReconstructFlag = 1;
 

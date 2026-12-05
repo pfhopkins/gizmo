@@ -336,6 +336,40 @@ extern "C" size_t gpu_gravity_tree_bytes_per_node(void)
  * UVM AoS and SoA mirrors in one pass.  No host-side AoS->SoA reseed path
  * remains.  acquire() is now a pure capacity-grow / pointer-grab. */
 
+static int realloc_foreign_leaf_arrays_(int cap)
+{
+    if(cap <= 0) {
+        if(soa_.foreign_leaf_tag)  {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_tag);  soa_.foreign_leaf_tag  = NULL;}
+        if(soa_.foreign_leaf_type) {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_type); soa_.foreign_leaf_type = NULL;}
+        if(soa_.foreign_leaf_zeta) {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_zeta); soa_.foreign_leaf_zeta = NULL;}
+        if(soa_.foreign_leaf_soft) {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_soft); soa_.foreign_leaf_soft = NULL;}
+        soa_.foreign_leaf_cap = 0;
+        return 1;
+    }
+    int     *nt = (int     *) tree_soa_alloc((size_t)cap * sizeof(int));
+    int     *ny = (int     *) tree_soa_alloc((size_t)cap * sizeof(int));
+    MyFloat *nz = (MyFloat *) tree_soa_alloc((size_t)cap * sizeof(MyFloat));
+    MyFloat *ns = (MyFloat *) tree_soa_alloc((size_t)cap * sizeof(MyFloat));
+    if(!nt || !ny || !nz || !ns) {
+        if(nt) {gizmo_gpu_tree_soa_release(nt);}
+        if(ny) {gizmo_gpu_tree_soa_release(ny);}
+        if(nz) {gizmo_gpu_tree_soa_release(nz);}
+        if(ns) {gizmo_gpu_tree_soa_release(ns);}
+        printf("gpu_gravity_tree: foreign_leaf sidecar realloc failed (%d)\n", cap);
+        return 0;
+    }
+    if(soa_.foreign_leaf_tag)  {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_tag);}
+    if(soa_.foreign_leaf_type) {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_type);}
+    if(soa_.foreign_leaf_zeta) {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_zeta);}
+    if(soa_.foreign_leaf_soft) {gizmo_gpu_tree_soa_release(soa_.foreign_leaf_soft);}
+    soa_.foreign_leaf_tag  = nt;
+    soa_.foreign_leaf_type = ny;
+    soa_.foreign_leaf_zeta = nz;
+    soa_.foreign_leaf_soft = ns;
+    soa_.foreign_leaf_cap  = cap;
+    return 1;
+}
+
 extern "C" void gpu_gravity_tree_acquire(int min_nodes,
                                           struct NODE    * /*Nodes_host*/,
                                           struct extNODE * /*Extnodes_host*/)
@@ -354,7 +388,13 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
     }
 
     if(soa_capacity_ >= min_nodes && soa_.center) {
-        return;   /* fast path: capacity already sufficient */
+        if(AllocatedForeignNodes > soa_.foreign_leaf_cap) {
+            if(!realloc_foreign_leaf_arrays_(AllocatedForeignNodes)) {
+                endrun(913101); free_arrays_(); soa_capacity_ = 0; soa_valid_ = 0; return;
+            }
+        }
+        soa_valid_ = 1;
+        return;   /* fast path: capacity already sufficient (including retained storage) */
     }
 
     /* Capacity grew (or first call): allocate.  No seeding -- the build
@@ -391,8 +431,14 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes)
     /* Enough node slots is not enough on its own: the sidecar mirror is sized separately, from
      * AllocatedForeignNodes, so it has to be checked on its own terms or a grow that only widened
      * the foreign range would leave the install's mirror copy silently dropping leaf identities. */
-    if(min_nodes <= soa_capacity_ && soa_.center
-       && soa_.foreign_leaf_cap >= AllocatedForeignNodes) {return 1;}   /* already large enough */
+    if(min_nodes <= soa_capacity_ && soa_.center) {
+        if(soa_.foreign_leaf_cap >= AllocatedForeignNodes) {soa_valid_ = 1; return 1;}   /* already large enough */
+        /* Node arrays already cover min_nodes; only the 4 foreign_leaf sidecar mirrors need growing.
+         * No copy needed -- the import scatter writes every installed slot. */
+        if(!realloc_foreign_leaf_arrays_(AllocatedForeignNodes)) {return 0;}
+        soa_valid_ = 1;
+        return 1;
+    }
     if(!soa_.center)
     {
         /* Nothing has been allocated yet, so there is nothing to preserve and this is simply the
@@ -515,6 +561,25 @@ extern "C" void gpu_gravity_tree_release(void)
     gpu_gravtree_tables_release();
 }
 
+extern "C" void gpu_gravity_tree_invalidate_keep_storage(void)
+{
+    gpu_gravity_tree_invalidate_currency();
+    soa_valid_ = 0;
+}
+
+extern "C" void gpu_zero_foreign_sidecars(int *tag, int *type, MyFloat *zeta, MyFloat *soft, int n)
+{
+    if(n <= 0 || !tag || !type || !zeta || !soft) {return;}
+    Kokkos::parallel_for("zero_foreign_sidecars", Kokkos::RangePolicy<>(0, n), KOKKOS_LAMBDA(int k) {
+        tag[k]  = 0;
+        type[k] = 0;
+        zeta[k] = (MyFloat) 0;
+        soft[k] = (MyFloat) 0;
+    });
+    Kokkos::fence("zero_foreign_sidecars");
+    gizmo_gpu_check_last_error("zero_foreign_sidecars", n);
+}
+
 /* Record node geometry drifted to `ti` (snapshot current treebuild gen). Set by
  * the drift sweep's success path; read by the read-only certification query
  * below, which is its only consumer. */
@@ -570,10 +635,11 @@ extern "C" void gpu_gravity_tree_alias_nextnode(int *Nextnode_host, int n)
 }
 
 extern "C" struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void) {return soa_valid_ ? &soa_ : NULL;}
-extern "C" int gpu_gravity_tree_capacity(void)                       {return soa_capacity_;}
+extern "C" int gpu_gravity_tree_capacity(void)                       {return soa_valid_ ? soa_capacity_ : 0;}
 extern "C" int gpu_gravity_tree_valid(void)                          {return soa_valid_;}
 extern "C" int gpu_gravity_tree_mirror_slot(int no)
 {
+    if(!soa_valid_) {return -1;}
     const int k = no - All.TreeNodeIndexBase;
     return (k >= 0 && k < soa_capacity_) ? k : -1;
 }
@@ -602,9 +668,13 @@ extern "C" void gpu_nextnode_backup_suns(int n)
         free_arrays_();
         if(!alloc_arrays_(cap)) {endrun(913401); soa_capacity_ = 0; soa_valid_ = 0; return;}  /* soft bad-stop: leave SoA invalid before the suns_backup seed reads NULL; drains at next poll */
         soa_capacity_ = cap;
-        soa_valid_ = 1;   /* SoA is populated end-to-end by the build kernels;
-                           * no AoS-seed needed.  Keep valid so acquire() fast-paths. */
+    } else if(AllocatedForeignNodes > soa_.foreign_leaf_cap) {
+        if(!realloc_foreign_leaf_arrays_(AllocatedForeignNodes)) {
+            endrun(913401); free_arrays_(); soa_capacity_ = 0; soa_valid_ = 0; return;
+        }
     }
+    soa_valid_ = 1;   /* SoA is populated end-to-end by the build kernels;
+                       * no AoS-seed needed.  Keep valid so acquire() fast-paths. */
     /* Seed the topnode range (centers / lengths / suns_backup)
      * directly from UVM AoS into the SoA.  Nodes_base / Extnodes_base are
      * SharedSpace; read/write happens inside the lambda.  emit_bfs
@@ -640,12 +710,13 @@ extern "C" void gpu_nextnode_backup_suns(int n)
  * phases.  No kernel reads any of it, so its pages stay on the host.  The claim is
  * a relaxed atomic rather than a plain store because several threads claim at once.
  * ========================================================================== */
-static unsigned int *nd_seen_   = NULL;   /* [cap] generation stamps, never cleared */
-static int          *nd_list_   = NULL;   /* [cap] compacted node indices */
-static int           nd_cap_    = 0;
-static int           nd_count_  = 0;      /* append cursor into nd_list_ */
-static unsigned int  nd_gen_    = 0;      /* stamps equal to this are claimed in the current epoch */
-static int           nd_unsafe_ = 0;      /* sticky for the epoch: out of range, overflow, or no storage */
+static unsigned int *nd_seen_      = NULL;   /* [nd_alloc_cap_] generation stamps, never cleared */
+static int          *nd_list_      = NULL;   /* [nd_alloc_cap_] compacted node indices */
+static int           nd_cap_       = 0;      /* logical mirror-bounded range for this epoch */
+static int           nd_alloc_cap_ = 0;      /* allocated length of nd_seen_ / nd_list_ */
+static int           nd_count_     = 0;      /* append cursor into nd_list_ */
+static unsigned int  nd_gen_       = 0;      /* stamps equal to this are claimed in the current epoch */
+static int           nd_unsafe_    = 0;      /* sticky for the epoch: out of range, overflow, or no storage */
 static long long     nd_unsafe_events_ = 0;   /* how often the fail-safe fired, run-total */
 
 static inline void nd_mark_unsafe_(void)
@@ -657,14 +728,15 @@ static inline int nd_is_unsafe_(void) {return __atomic_load_n(&nd_unsafe_, __ATO
 
 static inline void nd_release_storage_(void)
 {
-    if(nd_seen_) {gizmo_gpu_tree_soa_release(nd_seen_); nd_seen_ = NULL;}
-    if(nd_list_) {gizmo_gpu_tree_soa_release(nd_list_); nd_list_ = NULL;}
+    if(nd_seen_) {free(nd_seen_); nd_seen_ = NULL;}
+    if(nd_list_) {free(nd_list_); nd_list_ = NULL;}
     nd_cap_ = 0;
+    nd_alloc_cap_ = 0;
 }
 
-/* Size to the LIVE installed range, and rebuild if it moved. Growing loses the
-   epoch on purpose: the slot->index mapping itself changed, so held claims would
-   describe different nodes. */
+/* Size to the LIVE installed range, growing host storage only on high-water.
+ * Host-only malloc keeps the dirty set in host RAM (never device HBM via
+ * GPU_TREE_STORAGE_PLACEMENT), so host atomics in force_drift_node never cross C2C. */
 static int nd_ensure_(void)
 {
     /* The answer writes the SoA, so the set can only be as large as the mirror it
@@ -674,14 +746,14 @@ static int nd_ensure_(void)
     const int soa_cap = gpu_gravity_tree_capacity();
     if(soa_cap > 0 && soa_cap < cap) {cap = soa_cap;}
     if(cap <= 0) {return 1;}
-    if(cap != nd_cap_) {
+    if(cap > nd_alloc_cap_ || !nd_seen_ || !nd_list_) {
         nd_release_storage_();
-        nd_seen_ = (unsigned int *) tree_soa_alloc((size_t) cap * sizeof(unsigned int));
-        nd_list_ = (int *)          tree_soa_alloc((size_t) cap * sizeof(int));
+        nd_seen_ = (unsigned int *) calloc((size_t) cap, sizeof(unsigned int));
+        nd_list_ = (int *)          malloc((size_t) cap * sizeof(int));
         if(!nd_seen_ || !nd_list_) {nd_release_storage_(); return 1;}
-        for(int k = 0; k < cap; k++) {nd_seen_[k] = 0u;}
-        nd_cap_ = cap; nd_gen_ = 0; nd_count_ = 0;
+        nd_alloc_cap_ = cap; nd_gen_ = 0; nd_count_ = 0;
     }
+    nd_cap_ = cap;
     return 0;
 }
 
@@ -695,7 +767,7 @@ void gpu_node_dirty_begin_epoch(void)
        still holding the old maximum would read as claimed and its node would go
        unrepaired. */
     if(++nd_gen_ == 0u) {
-        for(int k = 0; k < nd_cap_; k++) {nd_seen_[k] = 0u;}
+        memset(nd_seen_, 0, (size_t) nd_alloc_cap_ * sizeof(unsigned int));
         nd_gen_ = 1u;
     }
     nd_count_ = 0;
@@ -743,20 +815,25 @@ struct gpu_node_dirty_view_t gpu_node_dirty_view(void)
 void gpu_node_dirty_grow_to(int cap)
 {
     if(!nd_seen_ || !nd_list_ || cap <= nd_cap_) {return;}
-    unsigned int *seen = (unsigned int *) tree_soa_alloc((size_t) cap * sizeof(unsigned int));
-    int          *list = (int *)          tree_soa_alloc((size_t) cap * sizeof(int));
+    if(cap <= nd_alloc_cap_) {
+        /* Slots in [nd_cap_, cap) were never claimed in this epoch (stamps < nd_gen_). */
+        nd_cap_ = cap;
+        return;
+    }
+    unsigned int *seen = (unsigned int *) malloc((size_t) cap * sizeof(unsigned int));
+    int          *list = (int *)          malloc((size_t) cap * sizeof(int));
     if(!seen || !list) {
-        if(seen) {gizmo_gpu_tree_soa_release(seen);}
-        if(list) {gizmo_gpu_tree_soa_release(list);}
+        if(seen) {free(seen);}
+        if(list) {free(list);}
         nd_mark_unsafe_();   /* the next prepare sweeps, as before; nothing is lost silently */
         return;
     }
-    for(int k = 0; k < nd_cap_; k++) {seen[k] = nd_seen_[k];}
-    for(int k = nd_cap_; k < cap; k++) {seen[k] = 0u;}
+    memcpy(seen, nd_seen_, (size_t) nd_cap_ * sizeof(unsigned int));
+    memset(seen + nd_cap_, 0, (size_t) (cap - nd_cap_) * sizeof(unsigned int));
     const int n = (nd_count_ < nd_cap_) ? nd_count_ : nd_cap_;
-    for(int k = 0; k < n; k++) {list[k] = nd_list_[k];}
-    gizmo_gpu_tree_soa_release(nd_seen_); gizmo_gpu_tree_soa_release(nd_list_);
-    nd_seen_ = seen; nd_list_ = list; nd_cap_ = cap;
+    if(n > 0) {memcpy(list, nd_list_, (size_t) n * sizeof(int));}
+    free(nd_seen_); free(nd_list_);
+    nd_seen_ = seen; nd_list_ = list; nd_cap_ = cap; nd_alloc_cap_ = cap;
 }
 
 void gpu_node_dirty_release(void) {nd_release_storage_();}
