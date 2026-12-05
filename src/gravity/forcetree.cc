@@ -1303,7 +1303,9 @@ static void force_exchange_pseudodata_post(int blocking)
                                   All.DomainSegmentsPerRank * NTask * sizeof(int));
     pseudo_recvoffset_pending = (int *) mymalloc("pseudo_recvoffset",
                                   All.DomainSegmentsPerRank * NTask * sizeof(int));
-    if(!blocking)
+    const int use_byte_nonblocking = (!blocking && NTopleaves >= 0
+                                      && (uint64_t) NTopleaves <= (uint64_t) INT_MAX / (uint64_t) sizeof(struct DomainNODE));
+    if(!blocking && !use_byte_nonblocking)
     {
         int rc_t = MPI_SUCCESS;
         if(sizeof(struct DomainNODE) > (size_t) INT_MAX)
@@ -1327,6 +1329,17 @@ static void force_exchange_pseudodata_post(int blocking)
         {
             gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0], rc, ro,
                                        sizeof(struct DomainNODE), MPI_COMM_WORLD);
+        }
+        else if(use_byte_nonblocking)
+        {
+            for(int recvTask = 0; recvTask < NTask; recvTask++)
+            {
+                rc[recvTask] *= (int) sizeof(struct DomainNODE);
+                ro[recvTask] *= (int) sizeof(struct DomainNODE);
+            }
+            MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
+                            &DomainMoment[0], rc, ro, MPI_BYTE, MPI_COMM_WORLD,
+                            &pseudo_requests_pending[m]);
         }
         else
         {
