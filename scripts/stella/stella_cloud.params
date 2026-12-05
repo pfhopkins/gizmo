@@ -36,6 +36,7 @@ OmegaBaryon 0.0
 HubbleParam 1.0
 CritPhysDensity 100.
 SfEffPerFreeFall 0.5
+nHcutoffSF 1.0e5
 FacSfThreshMJ 1.0
 IMFSampleMinMass 0.08
 SFCooldownFreeFallFraction 0.1

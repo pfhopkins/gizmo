@@ -22,6 +22,7 @@ GALSF_RESOLVEDISM_STELLAR_TABLES        # [SD] stellar evolution from the stella
 GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP  # table age lookups read each grid star at the same fraction of its own lifetime (STL-391, 392, 411; Stella default, as stella_dev 2d2ba1828)
 GALSF_RESOLVEDISM_SAMPLE_IMF            # [SD] a new star collects its drawn mass from the gas around it
 GALSF_SFR_CRITERION=(64)                # Stella star-formation criterion, Jeans mass (defines GALSF_RESOLVEDISM_SF_CRITERION)
+GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF     # hard SF density cut on top of the Jeans criterion: a cell above nHcutoffSF (params, 1e5 cm^-3) forms its star at once (Uli 2026-12-05, all Stella setups)
 ## feedback
 GALSF_FB_MECHANICAL                     # [SD] mechanical feedback (SNe, winds, AGB, Type Ia)
 GALSF_FB_MECHANICAL_MASS_KERNEL_WEIGHTS # [SD] feedback shared over the source kernel, weights mass x kernel

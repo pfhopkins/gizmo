@@ -68,7 +68,7 @@ SfEffPerFreeFall                0.5               % eps_ff = 0.5 (Hu 2023)
 FacSfThreshMJ                   1.0               % M_J < N_ngb * m_gas (kernel mass)
 
 %---- Resolved ISM SF cutoff (GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF) — disabled
-%nHcutoffSF                     1.0e5             % not used with pure Jeans criterion
+nHcutoffSF                      1.0e5             % hard SF density cut [cm^-3] on top of the Jeans criterion (GALSF_RESOLVEDISM_SF_INSTANT_CUTOFF)
 
 %---- Instant SN (GALSF_RESOLVEDISM_INSTANT_SN)
 
