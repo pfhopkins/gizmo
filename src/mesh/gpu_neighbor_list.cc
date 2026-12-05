@@ -1947,6 +1947,12 @@ static int ngl_walk_lanes_per_query(int num_active)
     return w;
 }
 
+/* Internal list-builder implementation; max_pairs/fit_sources bound is used by batched group search. */
+static void ngl_build_impl(struct particle_data *P_shared, int num_total, int *active_indices_host, int num_active,
+                           int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl, gpu_spatial_index_t *cached_idx,
+                           double search_radius_factor, const double *search_radii_host, const double *source_positions_host,
+                           const char *caller_label, double j_kernel_radius_scale, mode_b_radius_policy_t radius_policy,
+                           int64_t max_pairs, int *fit_sources);
 void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                         int *active_indices_host, int num_active,
                         int search_mode, int type_bitmask,
@@ -1959,7 +1965,27 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                         double j_kernel_radius_scale,
                         mode_b_radius_policy_t radius_policy)
 {
+    ngl_build_impl(P_shared, num_total, active_indices_host, num_active, search_mode, type_bitmask, gnl, cached_idx,
+                   search_radius_factor, search_radii_host, source_positions_host, caller_label, j_kernel_radius_scale,
+                   radius_policy, -1, NULL);
+}
+
+static void ngl_build_impl(struct particle_data *P_shared, int num_total,
+                           int *active_indices_host, int num_active,
+                           int search_mode, int type_bitmask,
+                           gpu_neighbor_list_t *gnl,
+                           gpu_spatial_index_t *cached_idx,
+                           double search_radius_factor,
+                           const double *search_radii_host,
+                           const double *source_positions_host,
+                           const char *caller_label,
+                           double j_kernel_radius_scale,
+                           mode_b_radius_policy_t radius_policy,
+                           int64_t max_pairs,
+                           int *fit_sources)
+{
     GIZMO_GPU_ENSURE_ALL_FRESH();
+    if(fit_sources) {*fit_sources = num_active;}
 
     gnl->num_active = num_active;
     /* Everything this function hands back starts null, so a failure part-way through
@@ -2400,6 +2426,21 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     gnl->offsets[num_active] = total;
     gnl->total_pairs = total;
 
+    /* A caller that bounds its list (max_pairs >= 0, fit_sources set): above the bound nothing more is allocated; the list is
+     * handed back empty and valid, with the longest prefix of the active particles whose pairs fit (at least one) in
+     * *fit_sources, for the caller to search again.  No stop is requested: the caller decides. */
+    if(max_pairs >= 0 && fit_sources && total > max_pairs && num_active > 1) {
+        int k = 1;
+        while(k < num_active && gnl->offsets[k + 1] <= max_pairs) {k++;}
+        *fit_sources = k;
+        Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_counts);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_scratch);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+        ngl_leave_csr_empty(gnl, num_active);
+        return;
+    }
+
     /* Allocate CSR neighbors array (length is 64-bit; element type stays int) */
     size_t neighbors_bytes = (size_t)((total > 0) ? total : 1) * sizeof(int);
     gnl->neighbors = (int *) ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors");
@@ -2656,12 +2697,26 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
                                         int j_type_bitmask, int search_mode,
                                         neighbor_list_t *out)
 {
+    gpu_build_cross_type_neighbor_list(P_host, num_total, i_active_indices, num_active, i_search_radii_host,
+                                       j_type_bitmask, search_mode, out, NULL, -1, NULL);
+}
+
+void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_total,
+                                        int *i_active_indices, int num_active,
+                                        const double *i_search_radii_host,
+                                        int j_type_bitmask, int search_mode,
+                                        neighbor_list_t *out,
+                                        gpu_spatial_index_t *cached_idx,
+                                        int64_t max_pairs,
+                                        int *fit_sources)
+{
     /* The caller's own array (group finding), searched where its particles stand; the particle arena describes
      * the particle storage and is left pointing there. */
     gpu_neighbor_list_t gpu_nl;
-    gpu_ngb_list_build(P_host, num_total, i_active_indices, num_active,
-                       search_mode, j_type_bitmask, &gpu_nl, NULL,
-                       1.0 /* search_radius_factor */, i_search_radii_host, NULL, "xtype");
+    ngl_build_impl(P_host, num_total, i_active_indices, num_active,
+                   search_mode, j_type_bitmask, &gpu_nl, cached_idx,
+                   1.0 /* search_radius_factor */, i_search_radii_host, NULL, "xtype",
+                   1.0, MODE_B_RADIUS_DEFAULT, max_pairs, fit_sources);
 
     /* Copy CSR into mymalloc neighbor_list_t */
     out->num_active = num_active;
