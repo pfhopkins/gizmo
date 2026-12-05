@@ -167,14 +167,18 @@ void transport_subcycle_prepare_topology(void)
    otherwise every active gas cell) */
 void transport_flux_initial_operations(int n_rows)
 {
-    int k;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    /* gizmo_sym_active_indices holds unique local active gas particle indices, so rows never collide. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
     for(int aa = 0; aa < n_rows; aa++) {
         int i = gizmo_sym_active_indices[aa];
 #else
     (void)n_rows;
     for(int i : ActiveParticleList) {
 #endif
+        int k;
         if(P[i].Type != 0 || P[i].Mass <= 0) continue;
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
         for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_E_gamma[k] = 0;
@@ -371,10 +375,23 @@ static void transport_substep_rebuild_topology(void)
    updates (those that are not multiples of the smallest k_i anywhere) are skipped. */
 static std::vector<int> g_level_slot_stride;   /* k_i by particle slot (local and ghost) across the sub-step loop; zero otherwise */
 static int g_level_strides_dirty = 0;          /* 1 iff g_level_slot_stride may contain non-zero entries */
-static int g_level_ghost_strides_valid = 0;    /* 1 iff g_level_slot_stride matches on owner & ghost for g_level_ghost_epoch */
+static int g_level_ghost_strides_valid = 0;    /* 1 iff g_level_slot_stride matches on owner & ghost for g_level_ghost_epoch (collectively latched) */
 static unsigned long long g_level_ghost_epoch = 0;
+static int g_level_c_sent_bnd = 0;             /* class index of boundary sentinel cells (or coarsest active class); interior sentinel sits at c_sent_bnd+1 when split */
+static int g_level_has_sent_int = 0;           /* 1 iff interior sentinel cells were split into class c_sent_bnd+1 with communicated stride 2*sentinel */
+/* Rank-identical dirty class bitmasks (bit c = class with stride 1<<c; computed solely from global N, k_min, n_classes, s, and collective refresh status). */
+static uint64_t g_level_val_dirty_mask = 0;
+static uint64_t g_level_grad_dirty_mask = 0;
+static uint64_t g_level_grad_ghost_dirty_mask = 0;
 static struct transport_level_rows g_level_rows = {0, 1, {0}};   /* the rows by stride class; n_classes = 0: every row on every sub-step */
 static int g_level_round_step = 1;              /* the smallest k_i on any rank */
+
+static inline uint64_t transport_level_mask_upto(int c_max)
+{
+    if(c_max < 0) {return 0;}
+    if(c_max >= 63) {return ~((uint64_t)0);}
+    return (((uint64_t)1) << (c_max + 1)) - 1;
+}
 
 static void transport_level_clear_strides(void)
 {
@@ -383,27 +400,35 @@ static void transport_level_clear_strides(void)
         g_level_strides_dirty = 0;
     }
     g_level_ghost_strides_valid = 0;
+    g_level_has_sent_int = 0;
+    g_level_val_dirty_mask = 0;
+    g_level_grad_dirty_mask = 0;
+    g_level_grad_ghost_dirty_mask = 0;
 }
 
-struct transport_level_ghost_filter_ctx {
-    int s_a;   /* >= 0: include cells with stride > 0 && (s_a & (stride - 1)) == 0 */
-    int s_b;   /* >= 0: OR (s_b & (stride - 1)) == 0; < 0: unused */
+static void transport_level_fallback_all_rows(void)
+{
+    transport_level_clear_strides();
+    g_level_rows.n_classes = 0;
+}
+
+static int transport_level_floor_log2(int k) {int l = 0; while(k > 1) {k >>= 1; l++;} return l;}
+
+struct transport_level_mask_filter_ctx {
+    uint64_t class_mask;   /* include slot iff stride > 0 and bit floor_log2(stride) is set in class_mask */
 };
 
-static int transport_level_ghost_filter(int slot, const void *vctx)
+static int transport_level_mask_filter(int slot, const void *vctx)
 {
-    const struct transport_level_ghost_filter_ctx *ctx = (const struct transport_level_ghost_filter_ctx *)vctx;
+    const struct transport_level_mask_filter_ctx *ctx = (const struct transport_level_mask_filter_ctx *)vctx;
     const int stride = (slot >= 0 && slot < (int)g_level_slot_stride.size()) ? g_level_slot_stride[slot] : 0;
     if(stride <= 0) {return 0;}
-    if((ctx->s_a & (stride - 1)) == 0) {return 1;}
-    if(ctx->s_b >= 0 && (ctx->s_b & (stride - 1)) == 0) {return 1;}
-    return 0;
+    const int c = transport_level_floor_log2(stride);
+    return (c < 64 && ((ctx->class_mask >> c) & (uint64_t)1)) ? 1 : 0;
 }
 
 int transport_subcycle_round_step(void) {return g_level_round_step;}
 static int transport_subcycle_last_round(int transport_sub) {return transport_sub + g_level_round_step >= All.Transport_Subcycle_N;}
-
-static int transport_level_floor_log2(int k) {int l = 0; while(k > 1) {k >>= 1; l++;} return l;}
 
 /* the number of rows updating at sub-step s: every row at s = 0, else the rows with k_i <= the largest power of two dividing s */
 static int transport_level_rows_at(int transport_sub)
@@ -447,8 +472,16 @@ static void transport_level_sort_rows(int n_classes)
         const int aa = old_row_at[r];
         const int64_t len = old_offsets[aa + 1] - old_offsets[aa];
         gizmo_sym_active_indices[r] = old_active[aa];
-        if(len > 0) {memcpy(neighbors + offsets[r], old_neighbors.data() + old_offsets[aa], (size_t)len * sizeof(int));}
         offsets[r + 1] = offsets[r] + len;
+    }
+    /* Copy from separate old_neighbors buffer into disjoint destination slices [offsets[r], offsets[r+1]). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+    for(int r = 0; r < n_rows; r++) {
+        const int aa = old_row_at[r];
+        const int64_t len = old_offsets[aa + 1] - old_offsets[aa];
+        if(len > 0) {memcpy(neighbors + offsets[r], old_neighbors.data() + old_offsets[aa], (size_t)len * sizeof(int));}
     }
 }
 
@@ -518,13 +551,16 @@ static double transport_level_own_step(int i, double dt_i)
 static void transport_level_assign(void)
 {
     transport_level_clear_strides();
-    g_level_rows.n_classes = 0; g_level_round_step = 1;
+    g_level_rows.n_classes = 0; g_level_round_step = 1; g_level_c_sent_bnd = 0; g_level_has_sent_int = 0;
     if(!gizmo_sym_any_active_global) {return;}   /* no active gas anywhere (the same on every rank) */
     const int n_rows = gizmo_sym_num_active;
     int ghost_begin = ghost_get_num_local(), ghost_end = ghost_begin + ghost_get_num_ghosts();   /* the ghost slots written below */
     transport_level_fit_slots(&ghost_begin, &ghost_end);
 
     std::vector<double> own_step(n_rows > 0 ? n_rows : 1), hydro_dt(n_rows > 0 ? n_rows : 1);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
     for(int aa = 0; aa < n_rows; aa++) {
         const int i = gizmo_sym_active_indices[aa];
         hydro_dt[aa] = get_particle_timestep_in_physical(i, P);
@@ -539,6 +575,9 @@ static void transport_level_assign(void)
        the timestep pass can raise a cell's), never falls (the hydro pass already used it) */
     std::vector<int> need(n_rows > 0 ? n_rows : 1, 1);
     int need_max_local = 1, need_max = 1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) reduction(max:need_max_local) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
     for(int aa = 0; aa < n_rows; aa++) {
         double tdt = own_step[aa];
         for(int64_t q = gizmo_sym_neighbor_list.offsets[aa]; q < gizmo_sym_neighbor_list.offsets[aa + 1]; q++) {
@@ -546,7 +585,7 @@ static void transport_level_assign(void)
             if(P[j].Type == 0 && CellP[j].Transport_Dt_Subcycle > 0) {tdt = DMIN(tdt, CellP[j].Transport_Dt_Subcycle);}
         }
         need[aa] = transport_subcycle_need(hydro_dt[aa], tdt, TRANSPORT_SUBCYCLE);
-        need_max_local = IMAX(need_max_local, need[aa]);
+        if(need[aa] > need_max_local) {need_max_local = need[aa];}
     }
     MPI_Allreduce(&need_max_local, &need_max, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(need_max > All.Transport_Subcycle_N) {
@@ -557,41 +596,106 @@ static void transport_level_assign(void)
     if(n_sub <= 1) {return;}   /* one sub-step: every row updates on it (the same on every rank) */
     int sentinel = 1, n_classes = 1; while(sentinel < n_sub && n_classes < TRANSPORT_LEVEL_MAX_CLASSES) {sentinel <<= 1; n_classes++;}   /* a cell needing one update takes it at s = 0 only */
     g_level_strides_dirty = 1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
     for(int aa = 0; aa < n_rows; aa++) {
         int stride = sentinel;
         if(need[aa] > 1) {stride = 1; while(2 * stride * need[aa] <= n_sub) {stride <<= 1;}}   /* the largest power of two <= N / need */
         g_level_slot_stride[gizmo_sym_active_indices[aa]] = stride;
     }
 
-    /* 2:1 smoothing: a row's stride at most twice the smallest stride among its active neighbours, to convergence */
+    /* 2:1 smoothing: a row's stride at most twice the smallest stride among its active neighbours, to convergence.
+       Double-buffered via next_stride so each generation reads an immutable g_level_slot_stride (deterministic & race-free). */
     static struct ghost_compact_record stride_record = {sizeof(int), transport_level_stride_pack, transport_level_stride_unpack};
     int strides_ok = transport_level_ghost_send(&stride_record), converged = 0;
+    std::vector<int> next_stride(n_rows > 0 ? n_rows : 1, 0);
     for(int pass = 0; pass < 32 && strides_ok; pass++) {
+        const int slot_cap = (int)g_level_slot_stride.size();
+        const int *cur_stride = g_level_slot_stride.data();
         int changed = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) reduction(|:changed) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
         for(int aa = 0; aa < n_rows; aa++) {
             const int i = gizmo_sym_active_indices[aa];
-            int stride = g_level_slot_stride[i];
+            int stride = cur_stride[i];
             for(int64_t q = gizmo_sym_neighbor_list.offsets[aa]; q < gizmo_sym_neighbor_list.offsets[aa + 1]; q++) {
                 const int j = gizmo_sym_neighbor_list.neighbors[q];
-                const int k_j = (j >= 0 && j < (int)g_level_slot_stride.size()) ? g_level_slot_stride[j] : 0;
+                const int k_j = (j >= 0 && j < slot_cap) ? cur_stride[j] : 0;
                 if(k_j > 0 && stride > 2 * k_j) {stride = 2 * k_j;}
             }
-            if(stride != g_level_slot_stride[i]) {g_level_slot_stride[i] = stride; changed = 1;}
+            next_stride[aa] = stride;
+            if(stride != cur_stride[i]) {changed = 1;}
         }
         int any_changed = 0;
         MPI_Allreduce(&changed, &any_changed, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         if(!any_changed) {converged = 1; break;}
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+        for(int aa = 0; aa < n_rows; aa++) {g_level_slot_stride[gizmo_sym_active_indices[aa]] = next_stride[aa];}
         strides_ok = transport_level_ghost_send(&stride_record);
         transport_level_fit_slots(&ghost_begin, &ghost_end);
     }
+
+    /* Split interior sentinel cells (stride == sentinel and every active neighbour also has stride == sentinel)
+       into their own communicated trailing class (stride = 2*sentinel): they update at s = 0 only and are never
+       read by any finer cell's flux or kick at s > 0. */
+    g_level_c_sent_bnd = n_classes - 1;
+    g_level_has_sent_int = 0;
+    if(strides_ok && converged && sentinel >= n_sub && n_classes < TRANSPORT_LEVEL_MAX_CLASSES) {
+        const int slot_cap = (int)g_level_slot_stride.size();
+        const int *cur_stride = g_level_slot_stride.data();
+        const int int_stride = 2 * sentinel;
+        int any_int_local = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) reduction(|:any_int_local) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+        for(int aa = 0; aa < n_rows; aa++) {
+            const int i = gizmo_sym_active_indices[aa];
+            int st = cur_stride[i];
+            if(st == sentinel) {
+                int has_finer = 0;
+                for(int64_t q = gizmo_sym_neighbor_list.offsets[aa]; q < gizmo_sym_neighbor_list.offsets[aa + 1]; q++) {
+                    const int j = gizmo_sym_neighbor_list.neighbors[q];
+                    const int k_j = (j >= 0 && j < slot_cap) ? cur_stride[j] : 0;
+                    if(k_j > 0 && k_j < sentinel) {has_finer = 1; break;}
+                }
+                if(!has_finer) {st = int_stride; any_int_local = 1;}
+            }
+            next_stride[aa] = st;
+        }
+        int any_int_global = 0;
+        MPI_Allreduce(&any_int_local, &any_int_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(any_int_global) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+            for(int aa = 0; aa < n_rows; aa++) {g_level_slot_stride[gizmo_sym_active_indices[aa]] = next_stride[aa];}
+            strides_ok = transport_level_ghost_send(&stride_record);
+            transport_level_fit_slots(&ghost_begin, &ghost_end);
+            if(strides_ok) {
+                g_level_has_sent_int = 1;
+                n_classes++;
+            }
+        }
+    }
+
     if(!strides_ok || !converged) {   /* pool re-imported mid-assignment, or no convergence (same answer on every rank): every cell updates on every sub-step */
         for(int aa = 0; aa < gizmo_sym_num_active; aa++) {g_level_slot_stride[gizmo_sym_active_indices[aa]] = 1;}
-        n_classes = 1;
+        n_classes = 1; g_level_c_sent_bnd = 0; g_level_has_sent_int = 0;
         if(ThisTask == 0) {printf("Transport sub-step levels: %s; every cell takes every sub-step this step\n", strides_ok ? "smoothing did not converge" : "ghost pool re-imported");}
     }
 
-    int k_min_local = sentinel, k_min = sentinel;
-    for(int aa = 0; aa < gizmo_sym_num_active; aa++) {k_min_local = IMIN(k_min_local, g_level_slot_stride[gizmo_sym_active_indices[aa]]);}
+    int k_min_local = (g_level_has_sent_int ? 2 * sentinel : sentinel), k_min = k_min_local;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(min:k_min_local) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, gizmo_sym_num_active))
+#endif
+    for(int aa = 0; aa < gizmo_sym_num_active; aa++) {
+        const int st = g_level_slot_stride[gizmo_sym_active_indices[aa]];
+        if(st < k_min_local) {k_min_local = st;}
+    }
     MPI_Allreduce(&k_min_local, &k_min, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     g_level_round_step = k_min;
     transport_level_sort_rows(n_classes);
@@ -599,6 +703,9 @@ static void transport_level_assign(void)
     if(strides_ok && converged) {
         g_level_ghost_strides_valid = 1;
         g_level_ghost_epoch = ghost_provenance_epoch();
+        g_level_val_dirty_mask = 0;
+        g_level_grad_dirty_mask = transport_level_mask_upto(n_classes - 1);
+        g_level_grad_ghost_dirty_mask = 0;
     } else {
         transport_level_clear_strides();
     }
@@ -621,13 +728,31 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        MFM+GALSF that needs the stored pair signal speeds of the current list. */
     int substep_mode = HYDRO_PAIR_SUBSTEP_FIRST, later_ok = 0;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    /* the cells updating at this sub-step; the gradient refresh also covers the cells that updated at the previous one */
-    const int n_rows_now = transport_level_rows_at(transport_sub);
-    const int n_rows_grad = (transport_sub == 0) ? n_rows_now : IMAX(n_rows_now, transport_level_rows_at(transport_sub - g_level_round_step));
-    const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
+    /* Lazy 2:1-smoothed refresh state: rank-identical because g_level_ghost_strides_valid is latched
+       collectively in transport_level_assign(), g_ghost_provenance_epoch only advances on collective
+       import/restore, and any refresh failure triggers collective fallback_all_rows(). */
+    int lazy_ok = (g_level_ghost_strides_valid && g_level_rows.n_classes > 0
+                && ghost_provenance_epoch() == g_level_ghost_epoch) ? 1 : 0;
+    int n_rows_now = transport_level_rows_at(transport_sub);
+    int n_rows_grad = gizmo_sym_num_active;
+    struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
+    int c_u = 0, c_flux = 0, c_grad_max = -1, c_val_need = 0;
+    if(lazy_ok && transport_sub > 0) {
+        c_u = transport_level_floor_log2(transport_sub & (-transport_sub));
+        c_flux = IMIN(g_level_c_sent_bnd, c_u + 1);
+        for(int c = c_flux; c >= 0; c--) {
+            if((g_level_grad_dirty_mask >> c) & (uint64_t)1) {c_grad_max = c; break;}
+        }
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+        /* A class c_grad_max gradient pass reads neighbor values up to class c_grad_max + 1 (2:1 smoothing). */
+        c_val_need = (c_grad_max >= 0) ? IMIN(g_level_rows.n_classes - 1, c_grad_max + 1) : c_flux;
 #else
-    const int n_rows_now = gizmo_sym_num_active, n_rows_grad = gizmo_sym_num_active;
-    const struct transport_level_rows levels_now = {0, 1, {0}};
+        c_val_need = c_flux;
+#endif
+    }
+#else
+    int n_rows_now = gizmo_sym_num_active, n_rows_grad = gizmo_sym_num_active;
+    struct transport_level_rows levels_now = {0, 1, {0}};
 #endif
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
     later_ok = 1;
@@ -642,9 +767,13 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         static struct ghost_compact_record transport_record = {transport_substep_ghost_record_bytes(), transport_substep_ghost_pack, transport_substep_ghost_unpack};
         if(transport_record.bytes > 0) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-            if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
-                const struct transport_level_ghost_filter_ctx fctx = {transport_sub - g_level_round_step, -1};
-                refreshed = ghost_refresh_values_compact_filtered(&transport_record, transport_level_ghost_filter, &fctx);
+            if(lazy_ok) {
+                const uint64_t val_send_mask = g_level_val_dirty_mask & transport_level_mask_upto(c_val_need);
+                if(val_send_mask != 0) {
+                    const struct transport_level_mask_filter_ctx fctx = {val_send_mask};
+                    refreshed = ghost_refresh_values_compact_filtered(&transport_record, transport_level_mask_filter, &fctx);
+                    if(refreshed == GHOST_REFRESH_OK) {g_level_val_dirty_mask &= ~val_send_mask;}
+                }
             } else {
                 refreshed = ghost_refresh_values_compact(&transport_record);
             }
@@ -654,12 +783,18 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }   /* nothing to carry: nothing to refresh */
 #else
         refreshed = ghost_refresh_values();
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        if(lazy_ok && refreshed == GHOST_REFRESH_OK) {g_level_val_dirty_mask = 0;}
+#endif
 #endif
     }
     if(refreshed != GHOST_REFRESH_OK) {
         cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        transport_level_clear_strides();
+        transport_level_fallback_all_rows();
+        lazy_ok = 0;
+        n_rows_now = gizmo_sym_num_active;
+        levels_now = transport_level_rows_for(transport_sub);
 #endif
         transport_substep_rebuild_topology();
         later_ok = 0;
@@ -668,7 +803,27 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
     /* Gradients from the values this sub-step starts from (sub-step 0: the main pass's are stale by
        the source injection and chemistry since), then what the neighbours read of them to the ghosts. */
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(lazy_ok) {
+        if(transport_sub == 0) {
+            n_rows_grad = gizmo_sym_num_active;
+            hydro_transport_gradients_refresh(n_rows_grad);
+            g_level_grad_dirty_mask = 0;
+            g_level_grad_ghost_dirty_mask = transport_level_mask_upto(g_level_rows.n_classes - 1);
+        } else if(c_grad_max >= 0) {
+            n_rows_grad = g_level_rows.row_end[c_grad_max];
+            hydro_transport_gradients_refresh(n_rows_grad);
+            const uint64_t done_mask = transport_level_mask_upto(c_grad_max);
+            g_level_grad_dirty_mask &= ~done_mask;
+            g_level_grad_ghost_dirty_mask |= done_mask;
+        }
+    } else {
+        n_rows_grad = gizmo_sym_num_active;
+        hydro_transport_gradients_refresh(n_rows_grad);
+    }
+#else
     hydro_transport_gradients_refresh(n_rows_grad);
+#endif
     if(transport_subcycle_last_round(transport_sub)) {hydro_transport_gradients_release();}
     cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());   /* part of the sub-step's flux evaluation */
     if(NTask > 1 && gizmo_sym_any_active_global) {   /* the same on every rank: the refresh is collective */
@@ -676,12 +831,15 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         if(gradient_record.bytes > 0) {
             int grad_refreshed = GHOST_REFRESH_OK;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-            if(g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) {
-                const struct transport_level_ghost_filter_ctx fctx = {
-                    transport_sub,
-                    (transport_sub > 0) ? (transport_sub - g_level_round_step) : -1
-                };
-                grad_refreshed = ghost_refresh_values_compact_filtered(&gradient_record, transport_level_ghost_filter, &fctx);
+            if(lazy_ok) {
+                const uint64_t grad_send_mask = (transport_sub == 0)
+                    ? g_level_grad_ghost_dirty_mask
+                    : (g_level_grad_ghost_dirty_mask & transport_level_mask_upto(c_flux));
+                if(grad_send_mask != 0) {
+                    const struct transport_level_mask_filter_ctx fctx = {grad_send_mask};
+                    grad_refreshed = ghost_refresh_values_compact_filtered(&gradient_record, transport_level_mask_filter, &fctx);
+                    if(grad_refreshed == GHOST_REFRESH_OK) {g_level_grad_ghost_dirty_mask &= ~grad_send_mask;}
+                }
             } else {
                 grad_refreshed = ghost_refresh_values_compact(&gradient_record);
             }
@@ -691,7 +849,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             if(grad_refreshed != GHOST_REFRESH_OK) {
                 cpu_charge(CPU_TRANSPORT_GHOST, measure_time());
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-                transport_level_clear_strides();
+                transport_level_fallback_all_rows();
+                lazy_ok = 0;
+                n_rows_now = gizmo_sym_num_active;
+                levels_now = transport_level_rows_for(transport_sub);
 #endif
                 transport_substep_rebuild_topology();   /* re-imports whole cells, refreshed gradients with them */
                 later_ok = 0;
@@ -730,7 +891,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {ghost_writeback_end_bundle(transport_substep_ghost_writeback_bundle_ptr());}
 
-        /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
+        /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces.
+           gizmo_sym_active_indices holds unique local active gas particle indices (one writer per ii). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
+#endif
         for(int aa = 0; aa < n_rows_now; aa++) {
             int ii = gizmo_sym_active_indices[aa];
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
@@ -771,6 +936,9 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        the work terms must be re-added so each sub-step's kick includes them. */
 #if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
+#endif
     for(int aa = 0; aa < n_rows_now; aa++) {
         int i = gizmo_sym_active_indices[aa];
 #else
@@ -779,6 +947,19 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
         if(P[i].Type != 0 || P[i].Mass <= 0) continue;
         for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
             CellP[i].Dt_Rad_E_gamma[kf] += CellP[i].Dt_Rad_E_gamma_Work[kf];
+    }
+#endif
+
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(lazy_ok && !transport_subcycle_last_round(transport_sub)) {
+        /* transport_subcycle_kick(transport_sub) runs immediately after and mutates every row in classes 0..c_u (all at s=0). */
+        if(transport_sub == 0) {
+            g_level_val_dirty_mask |= transport_level_mask_upto(g_level_rows.n_classes - 1);
+            g_level_grad_dirty_mask |= transport_level_mask_upto(g_level_c_sent_bnd);
+        } else {
+            g_level_val_dirty_mask |= transport_level_mask_upto(IMIN(g_level_c_sent_bnd, c_u));
+            g_level_grad_dirty_mask |= transport_level_mask_upto(c_flux);
+        }
     }
 #endif
 
