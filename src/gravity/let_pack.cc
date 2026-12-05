@@ -579,6 +579,8 @@ static void let_refresh_open_constants(void)
  * give each worker its own, since the cover is rebuilt per destination and its leaf array is
  * partitioned in place.  The buffers persist between packs so a destination reuses the previous
  * one's storage instead of reallocating. */
+struct let_kw { int key; int wire; };
+
 struct LETPackContext {
     struct LETCoverNode *cover;          /* AABB-tree nodes, root at index 0 */
     int                  cover_cap;
@@ -612,6 +614,9 @@ struct LETPackContext {
     /* shipped records found carrying the kicked bit (must stay 0), and the lowest such node */
     long long kicked_records;
     int       kicked_records_first;
+    /* Per-worker reusable scratch for let_relabel_subtree (avoids malloc/free per topleaf). */
+    struct let_kw *relabel_scratch;
+    int            relabel_scratch_cap;
 #if TREE_LEAF_BUCKET_SIZE > 1
     /* One multi-particle leaf's members, gathered once and then used EITHER to accumulate that
      * leaf's aggregate OR to emit the members' own wires -- never gathered twice.  Grown once to
@@ -1658,11 +1663,9 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
  * never reconstructs sender topology: install rebases wire -> slot_base+wire and
  * maps LET_WIRE_EXIT -> the local topleaf's continuation.
  * ---------------------------------------------------------------------- */
-struct let_kw { int key; int wire; };
-static int let_kw_cmp(const void *a, const void *b)
+static inline bool let_kw_less(const struct let_kw &a, const struct let_kw &b)
 {
-    int ka = ((const struct let_kw *)a)->key, kb = ((const struct let_kw *)b)->key;
-    return (ka > kb) - (ka < kb);
+    return a.key < b.key;
 }
 
 /* Resolve a sender continuation index `x` to a subtree-local wire index or
@@ -1677,10 +1680,9 @@ static int let_resolve_continuation(int x, int topleaf_term,
     while(++guard < bound)
     {
         if(x < 0 || x == topleaf_term) return LET_WIRE_EXIT;          /* the true subtree exit */
-        struct let_kw probe; probe.key = x;
-        const struct let_kw *hit = (const struct let_kw *)
-            bsearch(&probe, map, map_n, sizeof(struct let_kw), let_kw_cmp);
-        if(hit) return hit->wire;                                     /* shipped -> wire (incl synth leaf) */
+        struct let_kw probe; probe.key = x; probe.wire = 0;
+        const struct let_kw *it = std::lower_bound(map, map + map_n, probe, let_kw_less);
+        if(it != map + map_n && it->key == x) return it->wire;        /* shipped -> wire (incl synth leaf) */
         /* x is a non-shipped continuation; classify by EXPLICIT range (this is topology-repair
          * code -- an unclassifiable positive index must abort, never index Nodes[] blindly). */
         if(x >= 0 && x < All.TreeParticleSlots)
@@ -1696,7 +1698,7 @@ static int let_resolve_continuation(int x, int topleaf_term,
             return LET_WIRE_EXIT;
         }
         else if(x >= All.TreeNodeIndexBase + MaxNodes && x < All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes)
-            x = Nodes[x].u.d.sibling;                                 /* foreign: skip as the walk does */
+            x = Nodes_base[x - All.TreeNodeIndexBase].u.d.sibling;    /* foreign: skip as the walk does */
         else if(x >= All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes)
             x = Nextnode[All.TreeParticleSlots + (x - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];             /* pseudo: skip as the walk does */
         else
@@ -1724,7 +1726,7 @@ static void let_relabel_subtree(struct LETNodeWire *buf, int lo_w, int hi_w,
         map_scratch[i].key  = (rid < 0) ? (-1 - rid) : rid;   /* synth leaf -> particle index; node -> node index */
         map_scratch[i].wire = lo_w + i;
     }
-    qsort(map_scratch, n, sizeof(struct let_kw), let_kw_cmp);
+    std::sort(map_scratch, map_scratch + n, let_kw_less);
     for(int w = lo_w; w < hi_w; w++)
     {
         int sib = buf[w].node.u.d.sibling;
@@ -1977,10 +1979,16 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
             /* RELABEL: the subtree is fully emitted, so resolve every encoded sibling
              * terminator to a wire index (incl. synth-leaf particles) or LET_WIRE_EXIT.
              * After this, the wire graph is self-contained: install only rebases indices. */
-            struct let_kw *map_scratch = (struct let_kw *) malloc((size_t)subtree_count * sizeof(struct let_kw));
-            if(!map_scratch) { pk->pack_oom = 1; goto pack_oom_bail; }
-            let_relabel_subtree(*out_buf, wire_offset_before, count, sib_term, map_scratch);
-            free(map_scratch);
+            if(subtree_count > pk->relabel_scratch_cap)
+            {
+                int new_cap = (pk->relabel_scratch_cap > 0) ? pk->relabel_scratch_cap : 1024;
+                while(new_cap < subtree_count) {new_cap *= 2;}
+                struct let_kw *nr = (struct let_kw *) realloc(pk->relabel_scratch, (size_t) new_cap * sizeof(struct let_kw));
+                if(!nr) { pk->pack_oom = 1; goto pack_oom_bail; }
+                pk->relabel_scratch = nr;
+                pk->relabel_scratch_cap = new_cap;
+            }
+            let_relabel_subtree(*out_buf, wire_offset_before, count, sib_term, pk->relabel_scratch);
 
             grow_hdr_buf(pk, out_hdr_buf, hdr_count + 1, out_hdr_capacity);
             if(pk->pack_oom) goto pack_oom_bail;   /* realloc failed: ship nothing for R */
@@ -2029,9 +2037,11 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
         memset(nd + g_pack_dest_n, 0, (size_t)(n_dest - g_pack_dest_n) * sizeof(struct LETPackContext));
         g_pack_dest = nd; g_pack_dest_n = n_dest;
     }
-    /* runs per destination: about four per worker over all destinations, never more than the top leaves; split by particle
-     * count so the runs carry similar work */
+    /* runs per destination: split each destination across multiple top-leaf runs so
+     * heavy neighbor ranks never leave other workers idle in the tail. When many
+     * destinations exist, process them in waves so peak unpacked run memory stays bounded. */
     int per_dest = (4 * n_workers + n_dest - 1) / n_dest;
+    if(per_dest < 4 && n_workers > 1) {per_dest = 4;}
     if(per_dest > n_own) {per_dest = n_own;}
     if(per_dest < 1) {per_dest = 1;}
     std::vector<long long> weight_prefix((size_t) n_own + 1, 0);
@@ -2051,10 +2061,6 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
     }
     std::vector<int> dests;
     for(int r = 0; r < NTask; r++) {if(r != ThisTask && all_payloads[r].has_cover) {dests.push_back(r);}}
-    std::vector<struct LETPackRun> runs;
-    for(size_t d = 0; d < dests.size(); d++)
-        for(int c = 0; c < per_dest; c++)
-            {if(bounds[c + 1] > bounds[c]) {struct LETPackRun x = {}; x.r = dests[d]; x.k0 = bounds[c]; x.k1 = bounds[c + 1]; runs.push_back(x);}}
     /* destination r -> its cover context */
     std::vector<int> dest_slot(NTask, -1);
     for(size_t d = 0; d < dests.size(); d++) {dest_slot[dests[d]] = (int) d;}
@@ -2064,74 +2070,86 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
 #endif
     for(int d = 0; d < (int) dests.size(); d++) {let_build_cover_tree(&g_pack_dest[d], dests[d]);}
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) num_threads(n_workers)
-#endif
-    for(int u = 0; u < (int) runs.size(); u++)
+    /* Wave size: enough destinations per wave to expose ~4x n_workers runs to OpenMP
+     * while capping peak unpacked LETNodeWire buffers to one wave. */
+    int wave_dests = (4 * n_workers + per_dest - 1) / per_dest;
+    if(wave_dests < 4) {wave_dests = 4;}
+    const int total_dests = (int) dests.size();
+    for(int w0 = 0; w0 < total_dests; w0 += wave_dests)
     {
-#ifdef _OPENMP
-        struct LETPackContext *pk = &g_pack_ctx[omp_get_thread_num()];
-#else
-        struct LETPackContext *pk = &g_pack_ctx[0];
-#endif
-        struct LETPackRun &x = runs[u];
-        const struct LETPackContext *dc = &g_pack_dest[dest_slot[x.r]];
-        /* the worker reads the destination's cover for this run; its own cover buffers are put back afterwards */
-        struct LETCoverNode *own_cover = pk->cover; struct LETCoverLeaf *own_leaves = pk->cover_leaves;
-        const int own_cover_n = pk->cover_n, own_cover_cap = pk->cover_cap, own_leaf_cap = pk->cover_leaf_cap;
-        pk->cover = dc->cover; pk->cover_n = dc->cover_n; pk->cover_leaves = dc->cover_leaves;
-        pk->cover_cap = dc->cover_cap; pk->cover_leaf_cap = dc->cover_leaf_cap;
-        x.n = let_pack_topleaves(pk, own_topleaves, x.k0, x.k1, &x.buf, &x.cap, &x.hdr, &x.hcap, &x.hcnt);
-        x.failed = pk->pack_oom ? 1 : 0;
-        pk->cover = own_cover; pk->cover_n = own_cover_n; pk->cover_leaves = own_leaves;
-        pk->cover_cap = own_cover_cap; pk->cover_leaf_cap = own_leaf_cap;
-    }
+        const int w1 = (w0 + wave_dests < total_dests) ? (w0 + wave_dests) : total_dests;
+        std::vector<struct LETPackRun> runs;
+        runs.reserve((size_t)(w1 - w0) * (size_t) per_dest);
+        for(int d = w0; d < w1; d++)
+            for(int c = 0; c < per_dest; c++)
+                {if(bounds[c + 1] > bounds[c]) {struct LETPackRun x = {}; x.r = dests[d]; x.k0 = bounds[c]; x.k1 = bounds[c + 1]; runs.push_back(x);}}
 
-    /* join each destination's runs in top-leaf order (runs are listed destination by destination, in order), then encode */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
-    for(int d = 0; d < (int) dests.size(); d++)
-    {
+        for(int u = 0; u < (int) runs.size(); u++)
+        {
 #ifdef _OPENMP
-        struct LETPackContext *pk = &g_pack_ctx[omp_get_thread_num()];
+            struct LETPackContext *pk = &g_pack_ctx[omp_get_thread_num()];
 #else
-        struct LETPackContext *pk = &g_pack_ctx[0];
+            struct LETPackContext *pk = &g_pack_ctx[0];
 #endif
-        const int r = dests[d];
-        int total = 0, htotal = 0, failed = 0;
-        for(const struct LETPackRun &x : runs) {if(x.r == r) {total += x.n; htotal += x.hcnt; failed |= x.failed;}}
-        int hcap = 0;
-        if(!failed && total > 0) {grow_wire_buf(pk, &pk->scratch, total, &pk->scratch_cap); grow_hdr_buf(pk, &send_hdr_per_rank[r], htotal, &hcap);}
-        failed |= pk->pack_oom;
-        int base = 0, hbase = 0;
-        for(const struct LETPackRun &x : runs)
-        {
-            if(x.r != r || failed) {continue;}
-            for(int w = 0; w < x.n; w++)
-            {
-                struct LETNodeWire rec = x.buf[w];
-                if(rec.node.u.d.nextnode >= 0) {rec.node.u.d.nextnode += base;}
-                if(rec.node.u.d.sibling  >= 0) {rec.node.u.d.sibling  += base;}
-                pk->scratch[base + w] = rec;
-            }
-            for(int h = 0; h < x.hcnt; h++) {struct LETSubtreeHeader hd = x.hdr[h]; hd.wire_offset += base; send_hdr_per_rank[r][hbase + h] = hd;}
-            base += x.n; hbase += x.hcnt;
+            struct LETPackRun &x = runs[u];
+            const struct LETPackContext *dc = &g_pack_dest[dest_slot[x.r]];
+            /* the worker reads the destination's cover for this run; its own cover buffers are put back afterwards */
+            struct LETCoverNode *own_cover = pk->cover; struct LETCoverLeaf *own_leaves = pk->cover_leaves;
+            const int own_cover_n = pk->cover_n, own_cover_cap = pk->cover_cap, own_leaf_cap = pk->cover_leaf_cap;
+            pk->cover = dc->cover; pk->cover_n = dc->cover_n; pk->cover_leaves = dc->cover_leaves;
+            pk->cover_cap = dc->cover_cap; pk->cover_leaf_cap = dc->cover_leaf_cap;
+            x.n = let_pack_topleaves(pk, own_topleaves, x.k0, x.k1, &x.buf, &x.cap, &x.hdr, &x.hcap, &x.hcnt);
+            x.failed = pk->pack_oom ? 1 : 0;
+            pk->cover = own_cover; pk->cover_n = own_cover_n; pk->cover_leaves = own_leaves;
+            pk->cover_cap = own_cover_cap; pk->cover_leaf_cap = own_leaf_cap;
         }
-        const long long units = (failed || total == 0) ? (failed ? -1 : 0) : let_wire_encode_destination(pk, pk->scratch, total, &send_per_rank[r]);
-        if(units < 0) {if(send_per_rank[r]) {free(send_per_rank[r]); send_per_rank[r] = NULL;} total = 0; htotal = 0;}
-        send_count[r] = total;
-        send_units[r] = (units > 0) ? (int) units : 0;
-        send_hdr_count[r] = htotal;
-        /* this destination's runs are no longer needed: free them now, so the joined copy and the runs of every destination
-         * are not all held at once.  Their growth went on the ledgers of the workers that packed them; the release goes on
-         * this worker's, and the ledgers are summed after the pack. */
-        for(struct LETPackRun &x : runs)
+
+        /* join each destination's runs in top-leaf order, encode, and free this wave's run buffers */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) num_threads(n_workers)
+#endif
+        for(int d = w0; d < w1; d++)
         {
-            if(x.r != r) {continue;}
-            pk->wire_released_bytes += (long long) x.cap * (long long) sizeof(struct LETNodeWire)
-                                     + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader);
-            free(x.buf); free(x.hdr); x.buf = NULL; x.hdr = NULL;
+#ifdef _OPENMP
+            struct LETPackContext *pk = &g_pack_ctx[omp_get_thread_num()];
+#else
+            struct LETPackContext *pk = &g_pack_ctx[0];
+#endif
+            const int r = dests[d];
+            int total = 0, htotal = 0, failed = 0;
+            for(const struct LETPackRun &x : runs) {if(x.r == r) {total += x.n; htotal += x.hcnt; failed |= x.failed;}}
+            int hcap = 0;
+            if(!failed && total > 0) {grow_wire_buf(pk, &pk->scratch, total, &pk->scratch_cap); grow_hdr_buf(pk, &send_hdr_per_rank[r], htotal, &hcap);}
+            failed |= pk->pack_oom;
+            int base = 0, hbase = 0;
+            for(const struct LETPackRun &x : runs)
+            {
+                if(x.r != r || failed) {continue;}
+                for(int w = 0; w < x.n; w++)
+                {
+                    struct LETNodeWire rec = x.buf[w];
+                    if(rec.node.u.d.nextnode >= 0) {rec.node.u.d.nextnode += base;}
+                    if(rec.node.u.d.sibling  >= 0) {rec.node.u.d.sibling  += base;}
+                    pk->scratch[base + w] = rec;
+                }
+                for(int h = 0; h < x.hcnt; h++) {struct LETSubtreeHeader hd = x.hdr[h]; hd.wire_offset += base; send_hdr_per_rank[r][hbase + h] = hd;}
+                base += x.n; hbase += x.hcnt;
+            }
+            const long long units = (failed || total == 0) ? (failed ? -1 : 0) : let_wire_encode_destination(pk, pk->scratch, total, &send_per_rank[r]);
+            if(units < 0) {if(send_per_rank[r]) {free(send_per_rank[r]); send_per_rank[r] = NULL;} total = 0; htotal = 0;}
+            send_count[r] = total;
+            send_units[r] = (units > 0) ? (int) units : 0;
+            send_hdr_count[r] = htotal;
+            for(struct LETPackRun &x : runs)
+            {
+                if(x.r != r) {continue;}
+                pk->wire_released_bytes += (long long) x.cap * (long long) sizeof(struct LETNodeWire)
+                                         + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader);
+                free(x.buf); free(x.hdr); x.buf = NULL; x.hdr = NULL;
+            }
         }
     }
 }
@@ -2918,6 +2936,84 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
     return LET_OK;
 }
 
+/* Persistent host-RAM snapshot of the read-only local tree arrays for device builds.
+ * One ~1 ms bulk DMA (Kokkos::deep_copy) at the start of let_run_exchange() lets all
+ * multi-threaded host LET-pack workers read local host RAM instead of chasing pointers
+ * across C2C into device-preferred Nodes/Extnodes/Nextnode/Father. */
+static struct NODE    *g_let_host_nodes    = NULL;
+static struct extNODE *g_let_host_extnodes = NULL;
+static int             g_let_host_nodes_cap = 0;
+static int            *g_let_host_nextnode = NULL;
+static int             g_let_host_nextnode_cap = 0;
+static int            *g_let_host_father = NULL;
+static int             g_let_host_father_cap = 0;
+
+struct LetTreeHostGuard {
+    struct NODE    *saved_Nodes;
+    struct extNODE *saved_Extnodes;
+    int            *saved_Nextnode;
+    int            *saved_Father;
+    int             active;
+    LetTreeHostGuard() : saved_Nodes(NULL), saved_Extnodes(NULL), saved_Nextnode(NULL), saved_Father(NULL), active(0) {}
+    void acquire_and_swap()
+    {
+        if(!gpu_local_tree_snapshot_needed()) {return;}
+        const int n_nodes = (Numnodestree > 0 && Numnodestree <= MaxNodes) ? Numnodestree : MaxNodes;
+        const int n_next  = All.TreeParticleSlots + NTopnodes;
+        const int n_fath  = NumPart;
+        if(n_nodes <= 0 || !Nodes_base || !Extnodes_base || !Nextnode || !Father) {return;}
+        if(n_nodes > g_let_host_nodes_cap)
+        {
+            struct NODE    *nn = (struct NODE *)    realloc(g_let_host_nodes,    (size_t) n_nodes * sizeof(struct NODE));
+            struct extNODE *ne = (struct extNODE *) realloc(g_let_host_extnodes, (size_t) n_nodes * sizeof(struct extNODE));
+            if(!nn || !ne)
+            {
+                if(nn) {g_let_host_nodes = nn;}
+                if(ne) {g_let_host_extnodes = ne;}
+                return; /* graceful fallback: read SharedSpace directly */
+            }
+            g_let_host_nodes = nn; g_let_host_extnodes = ne; g_let_host_nodes_cap = n_nodes;
+        }
+        if(n_next > g_let_host_nextnode_cap)
+        {
+            int *nx = (int *) realloc(g_let_host_nextnode, (size_t) n_next * sizeof(int));
+            if(!nx) {return;}
+            g_let_host_nextnode = nx; g_let_host_nextnode_cap = n_next;
+        }
+        if(n_fath > g_let_host_father_cap)
+        {
+            int *nf = (int *) realloc(g_let_host_father, (size_t) n_fath * sizeof(int));
+            if(!nf) {return;}
+            g_let_host_father = nf; g_let_host_father_cap = n_fath;
+        }
+        gpu_copy_local_tree_to_host(g_let_host_nodes, Nodes_base, n_nodes,
+                                    g_let_host_extnodes, Extnodes_base,
+                                    g_let_host_nextnode, Nextnode, n_next,
+                                    g_let_host_father, Father, n_fath);
+        saved_Nodes    = Nodes;
+        saved_Extnodes = Extnodes;
+        saved_Nextnode = Nextnode;
+        saved_Father   = Father;
+        Nodes    = g_let_host_nodes    - All.TreeNodeIndexBase;
+        Extnodes = g_let_host_extnodes - All.TreeNodeIndexBase;
+        Nextnode = g_let_host_nextnode;
+        Father   = g_let_host_father;
+        active   = 1;
+    }
+    void restore()
+    {
+        if(active)
+        {
+            Nodes    = saved_Nodes;
+            Extnodes = saved_Extnodes;
+            Nextnode = saved_Nextnode;
+            Father   = saved_Father;
+            active   = 0;
+        }
+    }
+    ~LetTreeHostGuard() { restore(); }
+};
+
 /* ----------------------------------------------------------------------
  * Top-level orchestrator
  * ---------------------------------------------------------------------- */
@@ -2935,6 +3031,11 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * cached fields in CellP.  Invalidate the GPU particles arena up front
      * so the next gpu_particles_arena_acquire re-seeds from host. */
     gpu_particles_arena_invalidate();
+
+    /* Bulk-copy local read-only tree prefix to host RAM for the payload + pack phase,
+     * restored automatically before let_exchange_nodes() or on any early return. */
+    LetTreeHostGuard host_tree_guard;
+    host_tree_guard.acquire_and_swap();
 
     /* Reset foreign count -- fresh LET each tree-build cycle */
     Numforeignnodes = 0;
@@ -3109,12 +3210,11 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     }
     else
     {
-    /* Fewer destinations than workers (fat ranks: a few ranks per node, each with many threads): one destination per worker
-     * would leave most of them idle while the slowest destination is packed alone.  Each destination is then packed as runs of
-     * own top leaves on all workers, against that destination's cover built once, and the runs are joined in top-leaf order --
-     * the same records, links and headers as one pack of all the top leaves. */
+    /* Split destinations into top-leaf runs across workers whenever there are fewer than
+     * ~4x n_workers destinations (including fat ranks and moderate NTask like 32), so the
+     * 2-3 heaviest neighboring destinations never leave other threads idle in the tail. */
     const int n_dest = NTask - 1, n_own = (int) own_topleaves.size();
-    if(n_workers > 1 && n_dest >= 1 && n_dest < n_workers && n_own >= 2)
+    if(n_workers > 1 && n_dest >= 1 && n_dest < 4 * n_workers && n_own >= 2)
     {
         let_pack_destinations_in_runs(n_workers, all_payloads, own_topleaves.data(), n_own,
                                       send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count);
@@ -3210,6 +3310,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             endrun(any[1] > 0 ? 90001028 : 90000093);
         }
     }
+
+    /* Restore canonical SharedSpace Nodes/Extnodes/Nextnode/Father BEFORE exchange/install! */
+    host_tree_guard.restore();
 
     let_exchange_status_t exch_status = let_exchange_nodes(send_per_rank, send_count, send_units,
                        send_hdr_per_rank, send_hdr_count, foreign_needed_out);

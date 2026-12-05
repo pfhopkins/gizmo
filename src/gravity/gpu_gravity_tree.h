@@ -206,6 +206,19 @@ void gpu_gravity_tree_invalidate_keep_storage(void);
  * are cleared in device HBM rather than via single-threaded host memset over C2C. */
 void gpu_zero_foreign_sidecars(int *tag, int *type, MyFloat *zeta, MyFloat *soft, int n);
 
+/* Returns 1 on device builds where local tree arrays may live in device HBM
+ * and host LET packing benefits from a single bulk DMA snapshot to host RAM;
+ * returns 0 on host-only builds (OpenMP/Serial) where no snapshot is needed. */
+int gpu_local_tree_snapshot_needed(void);
+
+/* Bulk-copy the read-only local tree prefix (Nodes_base[0..n_nodes),
+ * Extnodes_base[0..n_nodes), Nextnode[0..n_nextnode), Father[0..n_father))
+ * from SharedSpace into host RAM via Kokkos::deep_copy (DMA engine). */
+void gpu_copy_local_tree_to_host(struct NODE *dst_nodes, const struct NODE *src_nodes, int n_nodes,
+                                 struct extNODE *dst_extnodes, const struct extNODE *src_extnodes,
+                                 int *dst_nextnode, const int *src_nextnode, int n_nextnode,
+                                 int *dst_father, const int *src_father, int n_father);
+
 /* Accessors. Returns NULL pointers / 0 capacity when not held or stale. */
 struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void);
 int gpu_gravity_tree_capacity(void);

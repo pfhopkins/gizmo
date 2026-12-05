@@ -581,6 +581,39 @@ extern "C" void gpu_zero_foreign_sidecars(int *tag, int *type, MyFloat *zeta, My
     gizmo_gpu_check_last_error("zero_foreign_sidecars", n);
 }
 
+extern "C" int gpu_local_tree_snapshot_needed(void)
+{
+    return std::is_same<Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>::value ? 0 : 1;
+}
+
+extern "C" void gpu_copy_local_tree_to_host(struct NODE *dst_nodes, const struct NODE *src_nodes, int n_nodes,
+                                            struct extNODE *dst_extnodes, const struct extNODE *src_extnodes,
+                                            int *dst_nextnode, const int *src_nextnode, int n_nextnode,
+                                            int *dst_father, const int *src_father, int n_father)
+{
+    Kokkos::fence("let_host_snapshot_pre");
+    if(n_nodes > 0 && dst_nodes && src_nodes) {
+        Kokkos::View<struct NODE *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dst(dst_nodes, (size_t) n_nodes);
+        Kokkos::View<const struct NODE *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> src(src_nodes, (size_t) n_nodes);
+        Kokkos::deep_copy(dst, src);
+    }
+    if(n_nodes > 0 && dst_extnodes && src_extnodes) {
+        Kokkos::View<struct extNODE *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dst(dst_extnodes, (size_t) n_nodes);
+        Kokkos::View<const struct extNODE *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> src(src_extnodes, (size_t) n_nodes);
+        Kokkos::deep_copy(dst, src);
+    }
+    if(n_nextnode > 0 && dst_nextnode && src_nextnode) {
+        Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dst(dst_nextnode, (size_t) n_nextnode);
+        Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> src(src_nextnode, (size_t) n_nextnode);
+        Kokkos::deep_copy(dst, src);
+    }
+    if(n_father > 0 && dst_father && src_father) {
+        Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dst(dst_father, (size_t) n_father);
+        Kokkos::View<const int *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> src(src_father, (size_t) n_father);
+        Kokkos::deep_copy(dst, src);
+    }
+}
+
 /* Record node geometry drifted to `ti` (snapshot current treebuild gen). Set by
  * the drift sweep's success path; read by the read-only certification query
  * below, which is its only consumer. */
