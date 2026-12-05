@@ -7,16 +7,26 @@ cooling_onezone_driver.cc against its objects, and calls the production routines
                 dust is destroyed in hot gas, and what is left is the same H/He/metal cooling in both builds.
   floor         a cell that is still cooling at the temperature floor ends the step at the floor, whatever the
                 timestep (non-RT build with MinGasTemp = 10 K, where dense gas is still cooling at the floor).
+  stiff step    a cell that cools by a large factor in one step lands on the root of the implicit equation, not
+                merely within a small fraction of its starting energy.
   H2 formation  in cold atomic gas with no dissociating radiation the molecular mass fraction f = 2 n_H2 / n_H0 grows by
                 grain-surface formation alone, df/dt = 2 R n_H (1 - f), with R the grain coefficient of the network
                 (Glover & Jappsen 2007) and n_H the density of hydrogen nuclei, X rho / m_p.
   H2 shielding  in a dissociating field the equilibrium fraction balances that formation against photodissociation at
                 3.3e-11 G0 /s times the self-shielding function of Draine & Bertoldi (1996) as modified by Gnedin &
-                Draine (2014), evaluated at the column of H2 molecules, N_H2 = f N_H / 2.
+                Draine (2014), evaluated at the column of H2 molecules, N_H2 = f N_H / 2. Without radiative transfer
+                the field is the interstellar background as photoelectric heating takes it, dust-attenuated.
   H2 estimator  the equilibrium estimator of the molecular fraction (COOL_MOLECFRAC=5, in a cooling build without the
                 non-equilibrium network) solves the same balance in closed form, with its own dust abundance, cosmic-ray
                 rate and shielding weight, for the cell's own column.
-No simulation is run; the three builds are the only slow part.
+  ionized EOS   pressure and internal energy count the same particles: P/(rho u) = 2/3 for monatomic gas, ionized
+                or not.
+  line bath     the low-temperature line cooling is multiplied by (T - Tb)/(T + Tb) for a radiation bath Tb. With an
+                evolved IR band, Tb is the temperature of a blackbody of the band's energy density, (u/a)^(1/4): a
+                diluted greybody (u = W a Trad^4, W << 1) is a bath of W^(1/4) Trad, not of its colour temperature
+                Trad. For a blackbody field (W = 1) the two agree. Tb is floored at the CMB temperature. The band holds
+                the CMB only with the interstellar background field; without it the CMB's energy density is added.
+No simulation is run; the four builds are the only slow part.
 """
 
 import os
@@ -33,6 +43,7 @@ TEST_DIR = dirname(abspath(__file__))
 REPO = abspath(join(TEST_DIR, "..", ".."))
 PARAMS = join("..", "dust_temp_solvers", "dust_temp_solvers.params")  # any STARFORGE parameter file; relative, GIZMO truncates long paths
 RT_FLAGS = ("SINGLE_STAR_FB_RAD",)
+NO_ISRF_FLAGS = RT_FLAGS + ("RT_ISRF_BACKGROUND=0",)  # radiative transfer without the interstellar background field
 EQM_TEST = "isodisk_dmdispersion"  # a cooling configuration without the non-equilibrium H2 network or the molecular star formation criterion
 EQM_PARAMS = join("..", EQM_TEST, EQM_TEST + ".params")
 
@@ -82,6 +93,23 @@ def test_cooling_stops_at_floor():
     assert np.all(r[:, 3] >= 1 - 1e-10), "DoCooling returned an energy below the floor: u/u_floor = %.3g" % r[:, 3].min()
 
 
+def test_stiff_cooling_step_lands_on_root():
+    cases = [(nH, 1e6, dt) for nH, dt in ((1e4, 1e-4), (1e4, 1e-3), (1e6, 1e-6), (1e6, 1e-5), (1e6, 1e-4), (1e6, 1e-3))]
+    r = _run((), "docool", cases)
+    assert np.all(r[:, 4] > 0), "reference root not found"
+    ratio = r[:, 3] / r[:, 4]
+    print("\nnH, dt, u_root/u_floor, u_new/u_root: " + "  ".join("(%g, %g) %.3g: %.4g" % (x[0], x[2], x[4], q) for x, q in zip(r, ratio)))
+    assert np.all(np.abs(ratio - 1) < 0.05), "DoCooling missed the root of its implicit equation by up to a factor %.3g" % ratio[np.argmax(np.abs(ratio - 1))]
+
+
+def test_pressure_counts_the_particles_of_the_energy():
+    # the 3e-4 left in ionized gas is the electron mass, which u's denominator includes
+    cases = [(1.0, 1e6, 1e-5), (100.0, 1e5, 1e-5), (100.0, 3e4, 1e-5), (100.0, 5000.0, 1e-5)]
+    r = _run((), "eos", cases)
+    print("\nT, n_e/n_H, P/(rho u): " + "  ".join("(%g, %.3g): %.5f" % (x[1], x[2], x[3]) for x in r))
+    assert np.all(np.abs(r[:, 3] - 2.0 / 3.0) < 2e-3), "P/(rho u) = %.4f for monatomic gas (should be 2/3)" % r[np.argmax(np.abs(r[:, 3] - 2.0 / 3.0)), 3]
+
+
 
 def grain_h2_coefficient(T, Tdust, fdg):
     """Grain-surface H2 formation coefficient R [cm^3/s] of the non-equilibrium network: dn_H2/dt = R n_H n_HI"""
@@ -116,6 +144,20 @@ def test_h2_photodissociation_equilibrium_shielded_by_h2_column():
     assert np.all(np.abs(f / expected - 1) < 0.05), "equilibrium H2 fraction / expected = %s" % np.round(f / expected, 3)
 
 
+def test_h2_photodissociation_by_interstellar_background():
+    from scipy.optimize import brentq
+
+    # without radiative transfer the field is the interstellar background, attenuated by dust along the cell's column:
+    # 1.5-1.6 Habing at the two thinner columns, 0.57 at the thickest
+    r = _run((), "h2eq", [(30.0, 50.0, 1e20), (10.0, 50.0, 1e21), (1e2, 50.0, 3e19)])
+    nH, T, NH, f, Tdust, fdg, G0, zeta = r.T
+    expected = np.array([brentq(lambda x: 2 * grain_h2_coefficient(T[k], Tdust[k], fdg[k]) * nH[k] * (1 - x)
+                                - (3.3e-11 * G0[k] * h2_self_shielding(x * NH[k] / 2, T[k]) + zeta[k]) * x, 1e-12, 1.0) for k in range(len(f))])
+    print("\nnH, N_H, G0, f, f / expected: " + "  ".join("(%g, %.3g) %.3g, %.4f: %.3f" % x for x in zip(nH, NH, G0, f, f / expected)))
+    assert np.all((expected > 3e-3) & (expected < 0.6)), "the cases left the partly molecular range: %s" % expected
+    assert np.all(np.abs(f / expected - 1) < 0.05), "equilibrium H2 fraction / expected = %s" % np.round(f / expected, 3)
+
+
 def test_h2_equilibrium_estimator():
     from scipy.optimize import brentq
 
@@ -134,3 +176,32 @@ def test_h2_equilibrium_estimator():
     assert thin.sum() == 2 and np.all((shielding[~thin] > 0.7) & (shielding[~thin] < 0.85)), "the cases are not two unshielded and three partly shielded ones: %s" % shielding
     assert np.all(np.abs(f[thin] / expected[thin] - 1) < 0.02), "unshielded equilibrium H2 fraction / expected = %s" % np.round(f[thin] / expected[thin], 3)
     assert np.all(np.abs(f[~thin] / expected[~thin] - 1) < 0.05), "partly shielded equilibrium H2 fraction / expected = %s" % np.round(f[~thin] / expected[~thin], 3)
+
+
+def _line_bath(cases, flags=RT_FLAGS):
+    """bath temperature, and the expected one: the energy-density temperature within [T_cmb, Trad], of the band alone
+    where it holds the CMB (RT_FLAGS) and of the band plus the CMB where it does not"""
+    nH, Trad, W, u, Tb, Tcmb = _run(flags, "bath", cases).T
+    expected = np.maximum(Tcmb, np.minimum(Trad, (W * Trad**4 + (0 if flags == RT_FLAGS else Tcmb**4)) ** 0.25))
+    print("\nTrad, W, u [eV/cm^3]: bath, expected: " + "  ".join("(%g, %g, %.3g): %.4f, %.4f" % x for x in zip(Trad, W, u, Tb, expected)))
+    return Tb, expected
+
+
+def test_line_bath_of_diluted_greybody_is_energy_density_temperature():
+    # IR fields like those inside a cold cloud (W ~ 1e-2), and one below the CMB energy density
+    cases = [(1e3, Trad, W) for Trad, W in ((12.0, 1e-2), (20.0, 1e-2), (30.0, 3e-3), (12.0, 1e-3))]
+    Tb, expected = _line_bath(cases)
+    assert np.all(np.abs(Tb / expected - 1) < 1e-3), "line-cooling bath / energy-density temperature = %s" % np.round(Tb / expected, 4)
+
+
+def test_line_bath_of_blackbody_is_its_temperature():
+    cases = [(1e3, Trad, 1.0) for Trad in (10.0, 20.0, 100.0)]
+    Tb, expected = _line_bath(cases)
+    assert np.all(np.abs(Tb / expected - 1) < 1e-3), "line-cooling bath / blackbody temperature = %s" % np.round(Tb / expected, 4)
+
+
+def test_line_bath_adds_cmb_where_band_lacks_it():
+    # band energy density 0.37, 1 and 29 times the CMB's, and a blackbody
+    cases = [(1e3, Trad, W) for Trad, W in ((12.0, 1e-3), (12.0, 2.68e-3), (20.0, 1e-2), (20.0, 1.0))]
+    Tb, expected = _line_bath(cases, NO_ISRF_FLAGS)
+    assert np.all(np.abs(Tb / expected - 1) < 1e-3), "line-cooling bath / energy-density temperature of band + CMB = %s" % np.round(Tb / expected, 4)

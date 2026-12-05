@@ -128,7 +128,15 @@ def test_shu1977_sink_veto_inactive_sink(num_mpi_ranks, num_omp_threads):
     core cell's kernel and the sink's capture radius (= SofteningBndry), inside its softening kernel (2.8 SofteningBndry).
     The core then cannot form a sink and keeps collapsing, so the run is capped by TimeLimitCPU; the check is on the
     formation log."""
+    from gizmo.test import download_test_files
+
     soft, d = 5e-5, 1e-4
+    cwd = os.getcwd()
+    os.chdir("test/shu1977")
+    try:
+        download_test_files("shu1977")  # the seeded ICs are made from this test's own
+    finally:
+        os.chdir(cwd)
     _make_sinkveto_ics("test/shu1977/shu1977_ics.hdf5", "test/shu1977/shu1977_sinkveto_ics.hdf5", [d, 0.0, 0.0], 7.8125e-07)
     try:
         build_and_run_test("shu1977", num_mpi_ranks, num_omp_threads,

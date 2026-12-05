@@ -47,7 +47,7 @@ static void fb_death_row_push(int i, int agb, int remtype, int status, double E,
 #else
         r.nH_birth = 0;
 #endif
-        double af = (All.ComovingIntegrationOn && P[i].StellarAge > 0) ? P[i].StellarAge / All.Time : 1.;
+        double af = (All.ComovingIntegrationOn && P[i].FormationTime > 0) ? P[i].FormationTime / All.Time : 1.;
         r.nH_stale = r.nH_birth * af * af * af;
     }
     r.id = (long long)P[i].ID; r.remtype = remtype; r.tb = P[i].TimeBin; r.status = status; r.agb = agb;

@@ -96,7 +96,8 @@ extern ALIGN(32) struct particle_data
 #endif
     
 #ifdef GALSF
-    MyFloat StellarAge;        /*!< formation time of star particle */
+    MyFloat FormationTime;     /*!< All.Time at which this star or sink formed, or this gas cell was spawned (a scale factor in
+                                    comoving runs: take elapsed times from the accessors next to evaluate_stellar_age_Gyr) */
 #endif
 #ifdef METALS
     MyFloat Metallicity[NUM_METAL_SPECIES]; /*!< metallicity (species-by-species) of gas or star particle */
@@ -109,7 +110,7 @@ extern ALIGN(32) struct particle_data
     MyFloat IMF_NumMassiveStars; /*!< number of massive stars to associate with this star particle (for feedback) */
 #ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
     MyFloat TimeDistribOfStarFormation; /*!< free-fall time at the moment of star formation, which defines for this particle the delay distribution for forming the relevant O-stars */
-    MyFloat IMF_WeightedMeanStellarFormationTime; /*!< weighted mean stellar formation time, to use instead of the normal stellarage parameter on-the-fly */
+    MyFloat IMF_WeightedMeanStellarFormationTime; /*!< O-star-number-weighted mean formation time; stellar evolution measures the age from it instead of FormationTime */
 #endif
 #endif
     
@@ -384,7 +385,7 @@ extern ALIGN(32) struct particle_data
     
     
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-    MyFloat ProtoStellarAge; /*!< record the proto-stellar age instead of age */
+    MyFloat ProtoStellarStageStartTime; /*!< All.Time at which the sink entered its current ProtoStellarStage (its ZAMS time from stage 5 on) */
     MyFloat ProtoStellarRadius_inSolar; /*!< protostellar radius (also tracks evolution from protostar to ZAMS star) */
     int ProtoStellarStage; /* Track the stage of protostellar evolution, 0: pre collapse, 1: no burning, 2: fixed Tc burning, 3: variable Tc burning, 4: shell burning, 5: main sequence, 6: supernova, see Offner 2009 Appendix B*/ //IO flag IO_STAGE_PROTOSTAR
     MyFloat Mass_D; /* Mass of gas in the protostar that still contains D to burn */ // IO flag IO_MASS_D_PROTOSTAR
@@ -393,7 +394,7 @@ extern ALIGN(32) struct particle_data
 #ifdef SINGLE_STAR_FB_WINDS
     MyFloat Wind_direction[6]; // direction of wind launches, to reduce anisotropy launches go along a random axis then a random perpendicular one, then one perpendicular to both.
     int wind_mode; // tells what kind of wind model to use, 1 for particle spawning and 2 for using the FIRE wind module
-    double wind_mode_time; /* All.Time of the last wind mode change, read by the spawning hysteresis. Double because it stores
+    double wind_mode_change_time; /* All.Time of the last wind mode change, read by the spawning hysteresis. Double because it stores
                               All.Time: at large code times a float's quantum exceeds the interval between evaluations, the stored
                               value stops moving, and the hysteresis clock reads zero elapsed forever -- pinning the mode. */
 #endif

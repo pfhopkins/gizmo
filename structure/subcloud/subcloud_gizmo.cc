@@ -78,7 +78,7 @@ void subcloud_fill_member(int p, hbt_member_t &m)
 #endif
     }
 #ifdef GALSF
-    if(P[p].Type == 4) {m.CloudBirth = P[p].StellarAge;}
+    if(P[p].Type == 4) {m.CloudBirth = P[p].FormationTime;}
 #endif
 }
 

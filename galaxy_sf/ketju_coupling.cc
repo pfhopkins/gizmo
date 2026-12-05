@@ -124,7 +124,7 @@ struct ketju_mpi_particle {
 #endif
 #ifdef KJ_STAR_COLLISIONS
     double CollRadius; /* contact radius, physical code length (0: never collides) */
-    double BirthTime, FormDens; /* StellarAge and physical formation density, for the collision log */
+    double BirthTime, FormDens; /* FormationTime and physical formation density, for the collision log */
 #endif
     double GravAcc[3]; /* comoving GravAccel of the gravity call whose kick started this step */
     double TidalNorm;  /* physical |T| of the field external to its chain at its last step end (0: not known) */
@@ -1059,7 +1059,7 @@ static void setup_integrator(KetjuRegion &reg, const int *counts)
 #ifdef KJ_STAR_COLLISIONS
         mp.CollRadius = ketju_star_contact_radius(idx);
 #ifdef GALSF
-        mp.BirthTime = (P[idx].Type == 4) ? P[idx].StellarAge : 0;
+        mp.BirthTime = (P[idx].Type == 4) ? P[idx].FormationTime : 0;
 #else
         mp.BirthTime = 0;
 #endif

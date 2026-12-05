@@ -26,7 +26,7 @@ int main(int argc, char **argv)
     begrun();
     int s = 0, v = 1; /* survivor (remnant), victim (live star) */
     double Ms = 8.0 / UNIT_MASS_IN_SOLAR, Mv = 3.0 / UNIT_MASS_IN_SOLAR, Zs = 0.02, Zv = 0.01;
-    for(int i : {s, v}) {P[i].Type = 4; P[i].sampled = 1; P[i].StellarAge = All.Time; P[i].BirthMetallicity = (i == s) ? Zs : Zv;
+    for(int i : {s, v}) {P[i].Type = 4; P[i].sampled = 1; P[i].FormationTime = All.Time; P[i].BirthMetallicity = (i == s) ? Zs : Zv;
         for(int k = 0; k < NUM_METAL_SPECIES; k++) {P[i].Metallicity[k] = (k == 0) ? ((i == s) ? Zs : Zv) : P[i].Metallicity[k];}}
     P[s].MstarSampleIMF[0] = 0;   P[s].Mass = Ms + Mv; /* remnant, mass already summed as after MSTAR's merger */
     P[v].MstarSampleIMF[0] = 3.0; P[v].Mass = Mv;
