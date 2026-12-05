@@ -2366,7 +2366,14 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
         gnl->total_pairs = total;
         size_t neighbors_bytes = (size_t)((total > 0) ? total : 1) * sizeof(int);
         gnl->neighbors = (int *) ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors");
-        if(!gnl->neighbors) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the CSR neighbour list", neighbors_bytes); return;}
+        if(!gnl->neighbors) {
+            for(auto &b : tls_ngb) {std::vector<int>().swap(b);}
+            std::vector<int>().swap(host_counts);
+            std::vector<int>().swap(host_src_tid);
+            std::vector<int64_t>().swap(host_src_off);
+            ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the CSR neighbour list", neighbors_bytes);
+            return;
+        }
         int *neighbors = gnl->neighbors;
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static) if(num_active > 1024)
@@ -2377,6 +2384,11 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                 const int *src = tls_ngb[(size_t)host_src_tid[(size_t)aa]].data() + host_src_off[(size_t)aa];
                 memcpy(neighbors + gnl->offsets[aa], src, (size_t)cnt * sizeof(int));
             }
+        }
+        /* Bound persistent per-thread scratch capacity so a one-off spike never stays resident. */
+        constexpr size_t NGL_TLS_MAX_RETAINED_INTS = (size_t)4 * 1024 * 1024;
+        for(auto &b : tls_ngb) {
+            if(b.capacity() > NGL_TLS_MAX_RETAINED_INTS) {std::vector<int>().swap(b);}
         }
     } else {
     /* size_t cast required: int * int overflows for num_active > ~4.19M (e.g. fire_m11i

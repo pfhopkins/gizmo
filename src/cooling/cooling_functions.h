@@ -285,6 +285,8 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         neold = n_elec;
         n_elec = nHp + nHep + 2 * nHepp;
 #ifdef COOL_LOW_TEMPERATURES
+        /* return_electron_fraction_from_heavy_ions() depends on n_elec solely through the
+           n_elec > 0.01 branch (cooling.cc), so caching per regime is exact within this loop. */
         if(n_elec > 0.01) {
             if(!have_heavy_hi) {heavy_hi_val = return_electron_fraction_from_heavy_ions(target, T_lin, rho, n_elec, pp, cell); have_heavy_hi = 1;}
             n_elec += heavy_hi_val;

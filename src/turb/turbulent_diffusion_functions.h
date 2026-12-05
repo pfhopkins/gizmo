@@ -71,7 +71,7 @@ void turb_diff_metals_compute_pair(
                        + Face_Area_Vec[2] * kernel.dp[2]) * rinv2 * inv_a;
     if((f_direct_geom * geom < 0) && (fabs(f_direct_geom) > HLL_DIFFUSION_OVERSHOOT_FACTOR * fabs(geom))) { return; }
     const double flux_prefac = geom * neg_diff_dt;
-    if(flux_prefac == 0) { return; }
+    if(!isfinite(flux_prefac) || flux_prefac == 0) { return; }
 
     for(int k_species=0; k_species<NUM_METAL_SPECIES; k_species++)
     {
@@ -81,18 +81,21 @@ void turb_diff_metals_compute_pair(
         if(d_scalar == 0) { continue; }
         double cmag = d_scalar * flux_prefac;
         const double abs_cmag = fabs(cmag);
-        const double zlim = 0.25 * DMIN( min_mass * fabs(d_scalar),
-                                         DMAX(local.Mass * Z_i, Pj.Mass * Z_j) );
-        if(abs_cmag > zlim) { cmag = (cmag >= 0) ? zlim : -zlim; }
+        if(abs_cmag > 0)
+        {
+            const double zlim = 0.25 * DMIN( min_mass * fabs(d_scalar),
+                                             DMAX(local.Mass * Z_i, Pj.Mass * Z_j) );
+            if(abs_cmag > zlim) { cmag = (cmag >= 0) ? zlim : -zlim; }
 #ifndef HYDRO_SPH
-        const double dmet = (-d_scalar) * abs_mdot_dt;
-        cmag = MINMOD(dmet, cmag);
+            const double dmet = (-d_scalar) * abs_mdot_dt;
+            cmag = MINMOD(dmet, cmag);
 #endif
-        /* only cell i is updated, with its own step's share of the pair exchange; j takes its share when it is active.
-           So across timebins metal mass is conserved to integration accuracy, as momentum and energy are; only total mass
-           has machinery that makes it exact (the MFV mass flux, where the endpoint with the shorter step owns the pair and
-           updates both sides). An opt-in exact form for metals along those lines is described in GitHub issue #35. */
-        out.Dyield[k_species] += cmag * dt_fraction_i;
+            /* only cell i is updated, with its own step's share of the pair exchange; j takes its share when it is active.
+               So across timebins metal mass is conserved to integration accuracy, as momentum and energy are; only total mass
+               has machinery that makes it exact (the MFV mass flux, where the endpoint with the shorter step owns the pair and
+               updates both sides). An opt-in exact form for metals along those lines is described in GitHub issue #35. */
+            out.Dyield[k_species] += cmag * dt_fraction_i;
+        }
     }
 #else
     const double rho_ij = 0.5 * (local.Density + CPj.Density) * All.cf_a3inv;
