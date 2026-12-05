@@ -2562,6 +2562,15 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
      * Then, unless the walk read the index exactly, its list is a superset -- every
      * member the pair test can accept once drifted -- and each row is trimmed to the
      * members that test accepts at their current positions and reaches. */
+    struct NglQueryStagingGuard {
+        double *radii;
+        double *src_pos;
+        void release() {
+            if(src_pos) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(src_pos); src_pos = NULL;}
+            if(radii)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii);   radii   = NULL;}
+        }
+        ~NglQueryStagingGuard() {release();}
+    } query_staging_guard{d_radii, d_source_pos};
     const integertime time1 = t_now;
     const int need_drift = !pool_current;
     const int need_trim = !own_frame.exact;
@@ -2624,8 +2633,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                                    walk_ghosts ? ghost_base : num_total);
         }
     }
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
+    query_staging_guard.release();
 
     /* Release this call's own index now, so its fence and frees are charged to this
      * build (the release at scope exit then finds nothing to do). */

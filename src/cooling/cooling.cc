@@ -422,7 +422,7 @@ void cooling_parent_routine(void)
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
   if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
     GIZMO_GPU_ENSURE_ALL_FRESH(); /* device cooling reads All mirrors; tiny-N CPU path reads host All directly */
-    static const int GPU_COOL_BATCH_SIZE_PREFERRED = 65536;
+    static const int GPU_COOL_BATCH_SIZE_PREFERRED = 131072;
     static const int GPU_COOL_BATCH_SIZE_FALLBACK  = 32768;
     const int in_place = gizmo_particle_storage_device_reads_in_place();
     int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_BATCH_SIZE_PREFERRED;
@@ -431,8 +431,9 @@ void cooling_parent_routine(void)
        the kernels work on P and CellP directly through the list of active cells: no gather, no copies, no scatter -- the
        whole structs (3080 bytes a cell) never move, only what the cooling solve touches is read. Otherwise whole-struct
        staging, shared with the other batched device loops: pooled pinned host buffers filled in parallel, direct DMA each
-       way, and device memory the kernel actually reads. At 65536 cells per staged batch, two host slots match the pinned
-       footprint of one 131072-cell slot while halving device HBM and pipeline ramp-up/drain overhead. */
+       way, and device memory the kernel actually reads. Keeping 131072 cells per staged launch amortizes stiff-cell solver
+       tails across fewer GPU launches while the optional pinned host partner overlaps host gather/scatter with device work
+       (and falls back to single-buffered or 32768-cell staging if memory is tight). */
     struct ParticleStagingBatch batch[2] = {{}, {}};
     int buffers_ready = 1;
     int pipe_host = 0;

@@ -384,7 +384,6 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
      * reductions in HII_heating_singledomain(). */
     gpu_neighbor_list_t gnl = {};
     int arena_acquired = 0;
-    int gnl_built = 0;
     try {
         std::vector<int>    src_idx_flat;     src_idx_flat.reserve(num_src);
         std::vector<double> src_radii_flat;   src_radii_flat.reserve(num_src);
@@ -408,7 +407,6 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
                                src_idx_flat.data(), num_src,
                                NGB_SEARCH_ONEWAY, 1 /* gas only */,
                                &gnl, gpu_step_sidx_ptr(), 1.0, src_radii_flat.data(), src_pos_flat.data(), "hii_fb");
-            gnl_built = 1;
             /* gnl.neighbors lives in DEVICE_SPACE (CudaSpace). The per-source loop
              * below indexes it from host code; deep_copy once to a host buffer.
              * (Host memcpy from CudaSpace segfaults on GH200.) */
@@ -420,32 +418,35 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
         const int *gnl_neighbors = gnl_neighbors_host.empty() ? NULL : gnl_neighbors_host.data();
 
         /* Sequential per-source loop — preserves greedy ionization ordering.
-         * Caller-owned scratch buffers grow geometrically on first push past
-         * capacity and are reused across all sources in this call. */
-        std::vector<int> cand_buf;
-        HIIGreedyScratch scratch;
-        for(int aa = 0; aa < num_src; aa++) {
-            /* offsets are int64_t (CSR row pointers); per-source candidate count
-             * is bounded by num_total < 2^31 so the local int nl_n is safe. */
-            int64_t nl_start = gnl.offsets[aa], nl_end = gnl.offsets[aa+1];
-            int nl_n = (int)(nl_end - nl_start);
-            /* Filter ghosts (singledomain). The helper rechecks Type/Mass/radius. */
-            cand_buf.clear();
-            if((int)cand_buf.capacity() < nl_n) cand_buf.reserve(nl_n > 0 ? nl_n : 1);
-            for(int64_t nn = nl_start; nn < nl_end; nn++) {
-                int j_cand = gnl_neighbors[nn];
-                if(j_cand >= local_count) continue; /* skip ghosts */
-                cand_buf.push_back(j_cand);
+         * Skip when the CSR has no pairs or failed to allocate offsets (e.g.
+         * controlled stop during list build): a source with zero candidates
+         * ionizes nothing and leaves stats unchanged. */
+        if(gnl.total_pairs > 0 && gnl.offsets && gnl_neighbors) {
+            std::vector<int> cand_buf;
+            HIIGreedyScratch scratch;
+            for(int aa = 0; aa < num_src; aa++) {
+                /* offsets are int64_t (CSR row pointers); per-source candidate count
+                 * is bounded by num_total < 2^31 so the local int nl_n is safe. */
+                int64_t nl_start = gnl.offsets[aa], nl_end = gnl.offsets[aa+1];
+                int nl_n = (int)(nl_end - nl_start);
+                /* Filter ghosts (singledomain). The helper rechecks Type/Mass/radius. */
+                cand_buf.clear();
+                if((int)cand_buf.capacity() < nl_n) cand_buf.reserve(nl_n > 0 ? nl_n : 1);
+                for(int64_t nn = nl_start; nn < nl_end; nn++) {
+                    int j_cand = gnl_neighbors[nn];
+                    if(j_cand >= local_count) continue; /* skip ghosts */
+                    cand_buf.push_back(j_cand);
+                }
+                if(!hii_greedy_ionize_source(src[aa], cand_buf.data(), (int)cand_buf.size(),
+                                             uion, scratch, s)) {break;}
             }
-            if(!hii_greedy_ionize_source(src[aa], cand_buf.data(), (int)cand_buf.size(),
-                                         uion, scratch, s)) {break;}
         }
     } catch(const std::bad_alloc &) {
         gizmo_request_controlled_stop(7746, "HII feedback: out of memory staging candidates",
                                       __FILE__, __LINE__, __FUNCTION__);
     }
 
-    if(gnl_built) {gpu_ngb_list_free(&gnl);}
+    gpu_ngb_list_free(&gnl);
     if(arena_acquired) {gpu_particles_arena_invalidate();}
     /* No ghost import (singledomain) -> nothing to clean up here. */
 }

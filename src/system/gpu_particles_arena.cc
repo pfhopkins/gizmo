@@ -265,7 +265,7 @@ static inline int particle_staging_host_is_pinned(const struct ParticleStagingBa
  * Under this cap the partner is reused across calls (and still reclaimed by trim_if_idle /
  * pool_release); above this cap it is freed immediately on release so large-struct configs do
  * not park excess page-locked host RAM between phases. */
-static const size_t PARTICLE_STAGING_HOST2_RETAIN_BUDGET_BYTES = 256ULL * 1024ULL * 1024ULL;
+static const size_t PARTICLE_STAGING_HOST2_RETAIN_BUDGET_BYTES = 512ULL * 1024ULL * 1024ULL;
 
 extern "C" int particle_staging_acquire_host_partner(const struct ParticleStagingBatch *primary,
                                                      int capacity,
