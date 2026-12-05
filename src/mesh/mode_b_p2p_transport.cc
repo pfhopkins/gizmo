@@ -217,6 +217,8 @@ int ModeDSegmentStream::reserve(int ntask)
     try {
         next_query_from_.reserve(n); next_reply_from_.reserve(n);
         next_query_to_.reserve(n); next_reply_to_.reserve(n);
+        receiving_query_from_.reserve(n); receiving_reply_from_.reserve(n);
+        owing_peers_[0].reserve(n); owing_peers_[1].reserve(n);
     } catch(const std::bad_alloc &) {return 1;}
     return 0;
 }
@@ -226,6 +228,8 @@ void ModeDSegmentStream::release_storage()
     core.release_storage();
     std::vector<int>().swap(next_query_from_); std::vector<int>().swap(next_reply_from_);
     std::vector<int>().swap(next_query_to_); std::vector<int>().swap(next_reply_to_);
+    std::vector<int>().swap(receiving_query_from_); std::vector<int>().swap(receiving_reply_from_);
+    std::vector<int>().swap(owing_peers_[0]); std::vector<int>().swap(owing_peers_[1]);
 }
 
 void ModeDSegmentStream::attach(char *const base[ROLES], size_t slot_bytes)
@@ -263,16 +267,22 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
     const int nt = NTask;
     next_query_from_.assign(nt, 0); next_reply_from_.assign(nt, 0);
     next_query_to_.assign(nt, 0); next_reply_to_.assign(nt, 0);
+    receiving_query_from_.assign(nt, 0); receiving_reply_from_.assign(nt, 0);
+    owing_peers_[0].clear(); owing_peers_[1].clear();
+    probe_cursor_[0] = probe_cursor_[1] = 0;
     int anomaly = 0;
     for(int p = 0; p < nt; p++) {
         if(p == ThisTask) {continue;}
         if(core.sent_counts[p] < 0 || core.recv_counts[p] < 0) {anomaly = 1;}
     }
     if(anomaly) {return 1;}
-    for(int p = 0; p < nt; p++) {
-        if(p == ThisTask) {continue;}
-        expected_[QUERIES_OUT] += segments_to(p);   expected_[REPLIES_IN]  += segments_to(p);
-        expected_[QUERIES_IN]  += segments_from(p); expected_[REPLIES_OUT] += segments_from(p);
+    for(int step = 1; step < nt; step++) {
+        const int p = (ThisTask + step) % nt;
+        const int n_to = segments_to(p), n_from = segments_from(p);
+        expected_[QUERIES_OUT] += n_to;   expected_[REPLIES_IN]  += n_to;
+        expected_[QUERIES_IN]  += n_from; expected_[REPLIES_OUT] += n_from;
+        if(n_from > 0) {owing_peers_[0].push_back(p);}
+        if(n_to   > 0) {owing_peers_[1].push_back(p);}
     }
     post_receives(QUERIES_IN, expected_[QUERIES_IN]);
     post_receives(REPLIES_IN, expected_[REPLIES_IN]);
@@ -282,11 +292,36 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
 void ModeDSegmentStream::post_receives(int role, int expected_total)
 {
     const int tag = (role == QUERIES_IN) ? TAG_MODE_D_QUERY_SEGMENT : TAG_MODE_D_REPLY_SEGMENT;
-    for(int k = 0; k < SLOTS && posted_[role] < expected_total; k++) {
+    const int r_idx = (role == QUERIES_IN) ? 0 : 1;
+    std::vector<int> &received_from = (role == QUERIES_IN) ? receiving_query_from_ : receiving_reply_from_;
+    std::vector<int> &owing = owing_peers_[r_idx];
+    int &cursor = probe_cursor_[r_idx];
+    int k = 0, visits = 0, misses = 0;
+    while(!owing.empty() && visits < SLOTS && posted_[role] < expected_total) {
+        while(k < SLOTS && slots_[role][k].state != 0) {k++;}
+        if(k == SLOTS) {break;}
+        if(cursor >= (int) owing.size()) {cursor = 0;}
+        const int p = owing[(size_t) cursor];
+        visits++;
+        int arrived = 0; MPI_Status st;
+        MPI_Iprobe(p, tag, MPI_COMM_WORLD, &arrived, &st);
+        if(!arrived) {
+            cursor++;
+            if(cursor >= (int) owing.size()) {cursor = 0;}
+            if(++misses >= (int) owing.size()) {break;}
+            continue;
+        }
+        misses = 0;
         Slot &s = slots_[role][k];
-        if(s.state != 0) {continue;}
-        MPI_Irecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE, MPI_ANY_SOURCE, tag, MPI_COMM_WORLD, &s.req);
-        s.state = 1; posted_[role]++;
+        MPI_Irecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE, p, tag, MPI_COMM_WORLD, &s.req);
+        s.state = 1; s.source = p; posted_[role]++; received_from[p]++;
+        const int owed = (role == QUERIES_IN) ? segments_from(p) : segments_to(p);
+        if(received_from[p] >= owed) {
+            owing[(size_t) cursor] = owing.back();
+            owing.pop_back();
+            if(cursor >= (int) owing.size()) {cursor = 0;}
+        }
+        /* else keep cursor on p: this sender may have another segment already waiting */
     }
 }
 
@@ -300,6 +335,9 @@ void ModeDSegmentStream::progress()
             MPI_Test(&s.req, &flag, &st);
             if(!flag) {continue;}
             if(r == QUERIES_IN || r == REPLIES_IN) {
+                if(s.source >= 0 && st.MPI_SOURCE != s.source) {
+                    mode_d_stream_broken("completed explicit-source receive reported a different source", s.source, st.MPI_SOURCE, r);
+                }
                 s.state = 2; s.source = st.MPI_SOURCE;
                 MPI_Get_count(&st, MPI_BYTE, &s.bytes);
             } else {

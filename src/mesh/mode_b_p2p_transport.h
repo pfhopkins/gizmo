@@ -133,15 +133,19 @@ void bounded_peer_exchange_reply_count_mismatch(int peer, size_t have, int want)
  * A device-resident call cannot stage a whole round's payload: it moves it through a small fixed staging budget,
  * so every peer's queries and replies are cut into segments of at most `segment_records` records, each led by a
  * header.  The round's count exchange tells both sides every peer's count, so both derive the same segments and
- * nothing about a segment needs to be discovered: receives are posted from ANY source into free slots, each
- * completed one is checked against its header and its sender, and segments from one sender are handed to the
- * caller strictly in index order (one sender's messages are matched in the order sent, so a segment that
- * completes ahead of its predecessor is simply held until the predecessor is taken; the hold is bounded by the
- * slot count).  Segments to one destination are sent in increasing index, which is what makes that bound hold.
+ * nothing about a segment needs to be discovered: peers that still owe segments are tracked in a compact active
+ * list, probed by explicit source (MPI_Iprobe, never MPI_ANY_SOURCE) in rotation (at most SLOTS probes per
+ * progress() call), and received with an explicit-source MPI_Irecv into a free slot once arrived.  Each completed
+ * segment is checked against its header and its sender, and segments from one sender are handed to the caller
+ * strictly in index order (one sender's messages are matched in the order sent, so a segment that completes ahead
+ * of its predecessor is simply held until the predecessor is taken; the hold is bounded by the slot count).
+ * Segments to one destination are sent in increasing index, which is what makes that bound hold.
  *
- * Liveness: receives of both kinds are posted whenever a slot is free, never conditioned on anything this rank
- * still has to send, so every message any rank sends finds a home once its receiver has done local work; the
- * caller must likewise never make taking a received query wait on an outbound send.
+ * Liveness: a free slot of either kind keeps probing every peer still owing a segment, in rotation, never
+ * conditioned on anything this rank still has to send, so every message any rank sends finds a home once its
+ * receiver has done local work; the caller must likewise never make taking a received query wait on an outbound
+ * send.  Explicit-source probing + receiving avoids MPI_ANY_SOURCE dual-path (shm:ofi) cancellation races while
+ * keeping slots unbound until a peer actually has a message ready.
  *
  * A segment whose length is impossible (not a header plus whole records) is a broken protocol and stops hard; one
  * whose header disagrees with what is expected is handed over marked erroneous, so the caller can answer it and
@@ -197,10 +201,13 @@ private:
     int    round_ = 0, segment_records_ = 0, errors_ = 0;
     size_t record_bytes_[ROLES] = {0, 0, 0, 0};
     int    expected_[ROLES] = {0, 0, 0, 0};   /* inbound: segments this round; outbound: segments to send */
-    int    posted_[ROLES]   = {0, 0, 0, 0};   /* inbound receives posted / outbound sends issued */
+    int    posted_[ROLES]   = {0, 0, 0, 0};   /* inbound receives posted (after explicit-source Iprobe) / outbound sends issued */
     int    taken_[ROLES]    = {0, 0, 0, 0};   /* inbound segments handed to the caller */
     std::vector<int> next_query_from_, next_reply_from_;   /* per sender: the index to hand over next */
     std::vector<int> next_query_to_, next_reply_to_;       /* per destination: the index to send next */
+    std::vector<int> receiving_query_from_, receiving_reply_from_;   /* per sender: inbound segments already matched/receiving */
+    std::vector<int> owing_peers_[2];                      /* compact active list of peers with segments still unposted: [0]=queries, [1]=replies */
+    int    probe_cursor_[2] = {0, 0};                      /* rotating index into owing_peers_[0..1] */
 };
 
 template <typename TQuery, typename TReply>
