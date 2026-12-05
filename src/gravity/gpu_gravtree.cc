@@ -19,7 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <type_traits>
+#include <vector>
 
 #include <Kokkos_Core.hpp>
 
@@ -2756,6 +2759,44 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * Returning with ProcessedFlag untouched leaves every candidate to the host loop in gravtree.cc. */
     if(gravity_walk_route_to_host(num_active)) {myfree(idx_host); return 0;}
 
+    /* Restore ascending particle-index (= Peano-Hilbert spatial) order ONLY for device walks,
+     * so adjacent GPU lanes share tree paths and L1/L2 cache lines without disturbing host
+     * OpenMP Mode-B load balance on ActiveParticleList. */
+    if(num_active > 1) {
+        bool sorted = true;
+        for(int k = 1; k < num_active; k++) {if(idx_host[k] < idx_host[k - 1]) {sorted = false; break;}}
+        if(!sorted) {
+            const int n_part = NumPart;
+            const size_t n_words = (n_part > 0) ? (((size_t) n_part + 63u) >> 6) : 0u;
+            bool done = false;
+            if(n_words > 0 && (size_t) num_active >= n_words) {
+                static std::vector<uint64_t> bits;
+                if(bits.size() < n_words) {bits.resize(n_words);}
+                std::fill(bits.begin(), bits.begin() + n_words, 0ULL);
+                bool in_range = true;
+                for(int k = 0; k < num_active; k++) {
+                    const int idx = idx_host[k];
+                    if((unsigned) idx < (unsigned) n_part) {bits[(size_t) idx >> 6] |= (1ULL << (idx & 63));}
+                    else {in_range = false; break;}
+                }
+                if(in_range) {
+                    int out = 0;
+                    for(size_t w = 0; w < n_words; w++) {
+                        uint64_t m = bits[w];
+                        while(m) {
+                            const int b = __builtin_ctzll(m);
+                            idx_host[out++] = (int) ((w << 6) + (size_t) b);
+                            m &= m - 1ULL;
+                        }
+                    }
+                    num_active = out;
+                    done = true;
+                }
+            }
+            if(!done) {std::sort(idx_host, idx_host + num_active);}
+        }
+    }
+
     /* Acquire the arena (P_dev + CellP_dev in SharedSpace) */
     gpu_particles_arena_set_site("gpu_gravtree_walk_primary");
     gpu_particles_arena_acquire(NumPart, P, CellP);
@@ -2878,13 +2919,13 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * Selected by the active-count threshold below; the result is identical either way. */
     bool use_lazy_source = false;
 #if defined(GRAVTREE_SOURCE_LAZY_SUPPORTED) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
-    /* Use lazy when the step touches few particles -- either an absolute count or a small
-     * fraction of the local pool. Hard-coded (no env var, no parameter). */
+    /* Use lazy only on tiny active sets (<= 256) so tiny-N steps stay O(N_active).
+     * Above 256, Wave 2C's persistent device-space grav_fill_sources takes ~1.5 ms on GPU
+     * and avoids re-evaluating RT/sink stellar luminosities millions of times inside the walk
+     * (the old 0.01 * NumPart = ~46k threshold caused a 4.4x slowdown on 3^12 steps). */
     {
-        const long   GRAVTREE_SOURCE_LAZY_CAP  = 256;
-        const double GRAVTREE_SOURCE_LAZY_FRAC = 0.01;
-        use_lazy_source = ((long)num_active <= GRAVTREE_SOURCE_LAZY_CAP) ||
-                          ((double)num_active < GRAVTREE_SOURCE_LAZY_FRAC * (double)NumPart);
+        const long GRAVTREE_SOURCE_LAZY_CAP = 256;
+        use_lazy_source = ((long)num_active <= GRAVTREE_SOURCE_LAZY_CAP);
     }
 #endif
 
@@ -3579,6 +3620,7 @@ extern "C" int gpu_ewald_walk_primary(void)
         idx_host[num_active++] = i;
     }
     if(num_active == 0) { myfree(idx_host); return 0; }
+    if(num_active > 1) { std::sort(idx_host, idx_host + num_active); }
 
     if(gpu_grav_answer_node_claims(ti_curr_host, "gpu_ewald_walk_primary") != 0) {myfree(idx_host); return 1;}
     struct DriftKickTableView tables_snap;
