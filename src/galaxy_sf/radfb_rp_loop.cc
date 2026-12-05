@@ -28,6 +28,7 @@
  */
 
 #include <mpi.h>
+#include <new>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -159,7 +160,9 @@ void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
     }
     const size_t need_bytes = (size_t) N * sizeof(RadFBRPLocalIn);
     RadFBRPLocalIn *uvm = nullptr;
-    if (need_bytes <= RADFB_RP_LOCAL_RETAIN_MAX_BYTES) {
+    if (ctx.host_only) {
+        uvm = new (std::nothrow) RadFBRPLocalIn[N];
+    } else if (need_bytes <= RADFB_RP_LOCAL_RETAIN_MAX_BYTES) {
         if (N > s_radfb_local_in_cap || !s_radfb_local_in) {
             if (s_radfb_local_in) {
                 Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
@@ -205,8 +208,12 @@ void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
 void RadFBRPSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                           DeviceContext& ctx)
 {
-    if (ctx.per_active_local && ctx.per_active_local != s_radfb_local_in) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);
+    if (ctx.per_active_local) {
+        if (ctx.host_only) { delete[] ctx.per_active_local; }
+        else if (ctx.per_active_local != s_radfb_local_in) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);
+        }
+    }
     }
     ctx.per_active_local = nullptr;
 }
