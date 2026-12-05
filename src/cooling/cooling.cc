@@ -459,6 +459,7 @@ void cooling_parent_routine(void)
             if(!particle_staging_acquire(&batch[0], batch_cap)) {continue;}
             if(!ensure_cool_dtime(batch_cap)) {
                 particle_staging_release(&batch[0]);
+                particle_staging_pool_trim_if_idle();
                 continue;
             }
             buffers_ready = 1;

@@ -2527,7 +2527,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
                                    const int *own_topleaves, int n_own,
                                    unsigned char **send_per_rank, int *send_count, int *send_units,
                                    struct LETSubtreeHeader **send_hdr_per_rank, int *send_hdr_count,
-                                   int optional_split)
+                                   int optional_split, unsigned char *done_flags)
 {
     if(n_dest_in <= 0 || n_own < 2) {return 1;}
     if(g_pack_dest_n < n_dest_in)
@@ -2552,6 +2552,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
     std::vector<int> bounds;
     std::vector<struct LETPackRun> runs;
     std::vector<int> dest_slot;
+    std::vector<int> prev_worker_oom;
     try
     {
         weight_prefix.assign((size_t) n_own + 1, 0);
@@ -2575,6 +2576,11 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
                 {if(bounds[(size_t) c + 1] > bounds[(size_t) c]) {struct LETPackRun x = {}; x.r = dests_in[d]; x.k0 = bounds[(size_t) c]; x.k1 = bounds[(size_t) c + 1]; runs.push_back(x);}}
         dest_slot.assign((size_t) NTask, -1);
         for(int d = 0; d < n_dest_in; d++) {dest_slot[(size_t) dests_in[d]] = d;}
+        if(optional_split)
+        {
+            prev_worker_oom.resize((size_t) g_pack_ctx_n);
+            for(int t = 0; t < g_pack_ctx_n; t++) {prev_worker_oom[(size_t) t] = g_pack_ctx[t].pack_oom;}
+        }
     }
     catch(const std::bad_alloc &)
     {
@@ -2588,7 +2594,10 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
 #endif
     for(int d = 0; d < n_dest_in; d++) {g_pack_dest[d].pack_oom = 0; let_build_cover_tree(&g_pack_dest[d], dests_in[d]);}
-    for(int d = 0; d < n_dest_in; d++) {if(g_pack_dest[d].pack_oom) {g_let_pack_oom = 1;}}
+    if(!optional_split)
+    {
+        for(int d = 0; d < n_dest_in; d++) {if(g_pack_dest[d].pack_oom) {g_let_pack_oom = 1;}}
+    }
 
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(n_workers)
@@ -2603,6 +2612,8 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         struct LETPackRun &x = runs[u];
         const struct LETPackContext *dc = &g_pack_dest[dest_slot[(size_t) x.r]];
         if(dc->pack_oom) {x.n = 0; x.hcnt = 0; x.failed = 1; continue;}
+        const int oom_before = pk->pack_oom;
+        if(optional_split) {pk->pack_oom = 0;}
         /* the worker reads the destination's cover for this run; its own cover buffers are put back afterwards */
         struct LETCoverNode *own_cover = pk->cover; struct LETCoverLeaf *own_leaves = pk->cover_leaves;
         const int own_cover_n = pk->cover_n, own_cover_cap = pk->cover_cap, own_leaf_cap = pk->cover_leaf_cap;
@@ -2613,6 +2624,7 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         pk->last_open_leaf = -1;
         x.n = let_pack_topleaves(pk, own_topleaves, x.k0, x.k1, &x.buf, &x.cap, &x.hdr, &x.hcap, &x.hcnt);
         x.failed = pk->pack_oom ? 1 : 0;
+        if(optional_split) {pk->pack_oom = oom_before;}
         pk->cover = own_cover; pk->cover_n = own_cover_n; pk->cover_leaves = own_leaves;
         pk->cover_cap = own_cover_cap; pk->cover_leaf_cap = own_leaf_cap;
         pk->cover_max_depth = own_max_depth;
@@ -2631,6 +2643,8 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
         struct LETPackContext *pk = &g_pack_ctx[0];
 #endif
         const int r = dests_in[d];
+        const int oom_before = pk->pack_oom;
+        if(optional_split) {pk->pack_oom = 0;}
         int total = 0, htotal = 0, failed = g_pack_dest[d].pack_oom ? 1 : 0;
         for(const struct LETPackRun &x : runs) {if(x.r == r) {total += x.n; htotal += x.hcnt; failed |= x.failed;}}
         int hcap = 0;
@@ -2651,7 +2665,16 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
             base += x.n; hbase += x.hcnt;
         }
         const long long units = (failed || total == 0) ? (failed ? -1 : 0) : let_wire_encode_destination(pk, pk->scratch, total, &send_per_rank[r]);
-        if(units < 0) {if(send_per_rank[r]) {free(send_per_rank[r]); send_per_rank[r] = NULL;} total = 0; htotal = 0;}
+        if(units < 0)
+        {
+            if(send_per_rank[r])     {free(send_per_rank[r]);     send_per_rank[r]     = NULL;}
+            if(optional_split && send_hdr_per_rank[r]) {free(send_hdr_per_rank[r]); send_hdr_per_rank[r] = NULL;}
+            total = 0; htotal = 0;
+        }
+        else if(done_flags)
+        {
+            done_flags[r] = 1;
+        }
         send_count[r] = total;
         send_units[r] = (units > 0) ? (int) units : 0;
         send_hdr_count[r] = htotal;
@@ -2665,6 +2688,19 @@ static int let_pack_subset_in_runs(int n_workers, const int *dests_in, int n_des
                                     + (long long) x.hcap * (long long) sizeof(struct LETSubtreeHeader)));
             free(x.buf); free(x.hdr); x.buf = NULL; x.hdr = NULL;
         }
+        if(optional_split)
+        {
+            if(units < 0 && pk->scratch)
+            {
+                let_wire_note_delta(pk, -((long long) pk->scratch_cap * (long long) sizeof(struct LETNodeWire)));
+                free(pk->scratch); pk->scratch = NULL; pk->scratch_cap = 0;
+            }
+            pk->pack_oom = oom_before;
+        }
+    }
+    if(optional_split)
+    {
+        for(int t = 0; t < g_pack_ctx_n; t++) {g_pack_ctx[t].pack_oom = prev_worker_oom[(size_t) t];}
     }
     return 1;
 }
@@ -2686,7 +2722,7 @@ static void let_pack_destinations_in_runs(int n_workers, const struct LETPerRank
     }
     (void) let_pack_subset_in_runs(n_workers, dests.data(), (int) dests.size(), own_topleaves, n_own,
                                    send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count,
-                                   /*optional_split=*/0);
+                                   /*optional_split=*/0, /*done_flags=*/NULL);
 }
 
 extern "C" int let_pack_for_rank(struct LETPackContext *pk, int R,
@@ -3892,25 +3928,21 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                 if(total_prev > 0)
                 {
                     std::vector<int> heavy_dests;
-                    for(int ord = 0; ord < NTask; ord++)
+                    for(int ord = 0; ord < NTask && (int) heavy_dests.size() < n_workers; ord++)
                     {
                         const int r = dest_order[(size_t) ord];
                         if(r == ThisTask || !all_payloads[r].has_cover) {continue;}
                         const long long cnt = g_last_send_count[(size_t) r];
-                        if(cnt >= 8192 && cnt * (long long)(2 * n_workers) > total_prev)
+                        if(cnt >= 8192 && cnt * (long long) n_workers > total_prev)
                             {heavy_dests.push_back(r);}
                     }
                     if(!heavy_dests.empty())
                     {
                         heavy_done.assign((size_t) NTask, 0);
-                        if(let_pack_subset_in_runs(n_workers, heavy_dests.data(), (int) heavy_dests.size(),
-                                                   own_topleaves.data(), n_own,
-                                                   send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count,
-                                                   /*optional_split=*/1))
-                        {
-                            for(int r : heavy_dests) {heavy_done[(size_t) r] = 1;}
-                        }
-                        else
+                        if(!let_pack_subset_in_runs(n_workers, heavy_dests.data(), (int) heavy_dests.size(),
+                                                    own_topleaves.data(), n_own,
+                                                    send_per_rank, send_count, send_units, send_hdr_per_rank, send_hdr_count,
+                                                    /*optional_split=*/1, heavy_done.data()))
                         {
                             heavy_done.clear();
                         }

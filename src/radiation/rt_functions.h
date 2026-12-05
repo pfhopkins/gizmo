@@ -564,6 +564,25 @@ double get_min_allowed_dustIRrad_temperature(void)
  * (moved from radiation/rt_utilities.cc)
  * ======================================================================== */
 
+#ifdef RT_INFRARED
+/* Clamp cell[i] IR dust/radiation temperatures to T_min and guard NaNs; shared by
+ * rt_kappa() and rt_ir_eval_clamped_absorption_rate() so both paths see identical inputs. */
+static KOKKOS_INLINE_FUNCTION
+void rt_ir_clamp_cell_temps(int i, struct gas_cell_data *cell, double *tdust_out, double *trad_out)
+{
+    const double T_min = get_min_allowed_dustIRrad_temperature();
+    if(isnan(cell[i].Dust_Temperature)) {PRINT_WARNING("\n NaN dust temperature for cell-ID=%llu  \n", (unsigned long long) (long long)i /* particle index */); cell[i].Dust_Temperature = 1.e4;}
+    if(isnan(cell[i].Radiation_Temperature)) {PRINT_WARNING("\n NaN gas temperature for cell-ID=%llu  \n", (unsigned long long) (long long)i /* particle index */);}
+    if(cell[i].Dust_Temperature <= T_min) {cell[i].Dust_Temperature = T_min;}
+    if(cell[i].Radiation_Temperature <= T_min) {cell[i].Radiation_Temperature = T_min;}
+    const double T_dust_em = cell[i].Dust_Temperature;
+    const double Trad = cell[i].Radiation_Temperature;
+    if((Trad <= 0) || (T_dust_em <= 0)) {PRINT_WARNING("\n Cell-ID=%llu  has T_rad=%g and T_dust=%g\n", (unsigned long long) (long long)i /* particle index */, Trad, T_dust_em);}
+    *tdust_out = T_dust_em;
+    *trad_out  = Trad;
+}
+#endif
+
 #if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
 KOKKOS_INLINE_FUNCTION
 double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell)
@@ -657,16 +676,10 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
 #endif
 #ifdef RT_INFRARED
     /* IR with dust opacity */
-    double T_min = get_min_allowed_dustIRrad_temperature();
     if(k_freq==RT_FREQ_BIN_INFRARED)
     {
-        if(isnan(cell[i].Dust_Temperature)) {PRINT_WARNING("\n NaN dust temperature for cell-ID=%llu  \n", (unsigned long long) (long long)i /* particle index */); cell[i].Dust_Temperature = 1.e4;}
-        if(isnan(cell[i].Radiation_Temperature)) {PRINT_WARNING("\n NaN gas temperature for cell-ID=%llu  \n", (unsigned long long) (long long)i /* particle index */);}
-        if(cell[i].Dust_Temperature<=T_min) {cell[i].Dust_Temperature=T_min;}
-        if(cell[i].Radiation_Temperature<=T_min) {cell[i].Radiation_Temperature=T_min;}
-        double T_dust_em = cell[i].Dust_Temperature;
-        double Trad = cell[i].Radiation_Temperature;
-        if((Trad <= 0) || (T_dust_em<=0)) {PRINT_WARNING("\n Cell-ID=%llu  has T_rad=%g and T_dust=%g\n", (unsigned long long) (long long)i /* particle index */, Trad, T_dust_em);}
+        double T_dust_em = 0, Trad = 0;
+        rt_ir_clamp_cell_temps(i, cell, &T_dust_em, &Trad);
         return rt_kappa_adaptive_IR_band(i,T_dust_em,Trad,0,0, pp, cell);
     }
 #endif
@@ -745,14 +758,8 @@ double rt_ir_eval_clamped_absorption_rate(int i, struct particle_data *pp, struc
                                           double *kappa_tot_out, double *kappa_abs_gas_out,
                                           double *tdust_used_out, double *trad_used_out)
 {
-    const double T_min = get_min_allowed_dustIRrad_temperature();
-    if(isnan(cell[i].Dust_Temperature)) {PRINT_WARNING("\n NaN dust temperature for cell-ID=%llu  \n", (unsigned long long) (long long)i /* particle index */); cell[i].Dust_Temperature = 1.e4;}
-    if(isnan(cell[i].Radiation_Temperature)) {PRINT_WARNING("\n NaN gas temperature for cell-ID=%llu  \n", (unsigned long long) (long long)i /* particle index */);}
-    if(cell[i].Dust_Temperature <= T_min) {cell[i].Dust_Temperature = T_min;}
-    if(cell[i].Radiation_Temperature <= T_min) {cell[i].Radiation_Temperature = T_min;}
-    const double T_dust_em = cell[i].Dust_Temperature;
-    const double Trad = cell[i].Radiation_Temperature;
-    if((Trad <= 0) || (T_dust_em <= 0)) {PRINT_WARNING("\n Cell-ID=%llu  has T_rad=%g and T_dust=%g\n", (unsigned long long) (long long)i /* particle index */, Trad, T_dust_em);}
+    double T_dust_em = 0, Trad = 0;
+    rt_ir_clamp_cell_temps(i, cell, &T_dust_em, &Trad);
     double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
     rt_kappa_adaptive_IR_components(i, T_dust_em, Trad, 1, 1, pp, cell, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
     const double k_tot = kd_tot + kg_tot;

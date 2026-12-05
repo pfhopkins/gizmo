@@ -157,6 +157,33 @@ extern "C" void particle_staging_pool_release(void)
     g_stage_pool_pinned = 0;
 }
 
+/* Explicit per-rank combined pinned-host retention budget covering BOTH the primary staging
+ * pool and the optional double-buffering partner. Enforced whenever the primary grows or either
+ * slot returns to the pool: evicts an idle partner first, and releases an idle primary if it
+ * alone exceeds the cap so heavy multi-physics configs do not park excess page-locked RAM. */
+static const size_t PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES = 800ULL * 1024ULL * 1024ULL;
+
+static void particle_staging_enforce_pinned_retain_budget(void)
+{
+    const size_t elem_bytes = sizeof(struct particle_data) + sizeof(struct gas_cell_data);
+    const size_t primary_bytes = (g_stage_pool_pinned && g_stage_pool.host_P)
+                               ? ((size_t)g_stage_pool.capacity * elem_bytes) : 0;
+    const size_t partner_bytes = (g_stage_host2_pinned && g_stage_host2.host_P)
+                               ? ((size_t)g_stage_host2.capacity * elem_bytes) : 0;
+    if(primary_bytes + partner_bytes > PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES)
+    {
+        if(!g_stage_host2_in_use && g_stage_host2.host_P)
+        {
+            particle_staging_free_host2();
+        }
+        if(!g_stage_pool_in_use && primary_bytes > PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES)
+        {
+            particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+            g_stage_pool_pinned = 0;
+        }
+    }
+}
+
 extern "C" int particle_staging_acquire(struct ParticleStagingBatch *batch, int capacity)
 {
     if(!batch) {return 0;}
@@ -211,6 +238,7 @@ extern "C" int particle_staging_acquire(struct ParticleStagingBatch *batch, int 
         g_stage_pool = fresh;
         g_stage_pool_pinned = pinned;
         g_stage_pool_in_use = 1;
+        particle_staging_enforce_pinned_retain_budget();
         *batch = g_stage_pool;
         batch->count = batch->gas_count = 0;
         return 1;
@@ -239,6 +267,7 @@ extern "C" void particle_staging_release(struct ParticleStagingBatch *batch)
     if(g_stage_pool_in_use && batch->dev_P && batch->dev_P == g_stage_pool.dev_P)
     {
         g_stage_pool_in_use = 0;
+        particle_staging_enforce_pinned_retain_budget();
         batch->host_P = NULL; batch->host_Cell = NULL;
         batch->dev_P  = NULL; batch->dev_Cell  = NULL;
         batch->index  = NULL;
@@ -260,13 +289,6 @@ static inline int particle_staging_host_is_pinned(const struct ParticleStagingBa
     return (g_stage_pool_pinned && batch->host_P == g_stage_pool.host_P)
         || (g_stage_host2_pinned && batch->host_P == g_stage_host2.host_P);
 }
-
-/* Explicit per-rank combined pinned-host retention budget covering BOTH the primary staging
- * pool and the optional double-buffering partner. Under this combined cap the partner stays
- * resident across cooling calls (and still yields to trim_if_idle / pool_release); above it
- * the partner is freed immediately on release so heavy multi-physics configs do not park
- * excess page-locked host RAM between phases. */
-static const size_t PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES = 800ULL * 1024ULL * 1024ULL;
 
 extern "C" int particle_staging_acquire_host_partner(const struct ParticleStagingBatch *primary,
                                                      int capacity,
@@ -309,13 +331,7 @@ extern "C" void particle_staging_release_host_partner(struct ParticleStagingBatc
     if(g_stage_host2_in_use && partner->host_P && partner->host_P == g_stage_host2.host_P)
     {
         g_stage_host2_in_use = 0;
-        const size_t elem_bytes = sizeof(struct particle_data) + sizeof(struct gas_cell_data);
-        const size_t primary_pinned_bytes = g_stage_pool_pinned ? ((size_t)g_stage_pool.capacity * elem_bytes) : 0;
-        const size_t partner_pinned_bytes = (size_t)g_stage_host2.capacity * elem_bytes;
-        if(primary_pinned_bytes + partner_pinned_bytes > PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES)
-        {
-            particle_staging_free_host2();
-        }
+        particle_staging_enforce_pinned_retain_budget();
     }
     partner->host_P = NULL; partner->host_Cell = NULL;
     partner->dev_P  = NULL; partner->dev_Cell  = NULL;
