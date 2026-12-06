@@ -193,8 +193,8 @@ BrentRootfindResult brent_rootfind(F&& func,
         delta_tol = DMAX(fabs(abs_tol), rel_tol * fabs(x_b)); /* relative to the best estimate, which a bisection below cannot leave stale */
 
         do_bisection = 0;
-        double x_midpoint_a = 0.25 * (3 * x_a + x_b);
-        if((x_new < DMIN(x_midpoint_a, x_b)) || (x_new > DMAX(x_midpoint_a, x_b))) {
+        double x_midpoint_a = 0.75 * x_a + 0.25 * x_b;
+        if(!isfinite(x_new) || (x_new < DMIN(x_midpoint_a, x_b)) || (x_new > DMAX(x_midpoint_a, x_b))) {
             do_bisection = 1;
         } else {
             /* a proposed step shorter than the tolerance is a minimal step, never convergence: the point has not been evaluated and the bracket may still be wide */
@@ -214,18 +214,25 @@ BrentRootfindResult brent_rootfind(F&& func,
         if(do_bisection) {
             /* log-space bisection if both endpoints are positive (helps typical use cases) */
             if((x_b > 0) && (x_a > 0)) {
-                x_new = sqrt(x_b * x_a);
+                x_new = sqrt(x_b) * sqrt(x_a);
             } else {
-                x_new = 0.5 * (x_b + x_a);
+                x_new = 0.5 * x_b + 0.5 * x_a;
             }
             used_bisection = 1;
         } else {
             used_bisection = 0;
         }
 
+        if(!isfinite(x_new)) {
+            PRINT_WARNING("ERROR: Non-finite trial coordinate in brent_rootfind. x_new=%g x_a=%g x_b=%g\n",
+                          x_new, x_a, x_b);
+            endrun(234528);
+            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+            return r_fail;
+        }
         f_new = func(x_new);
-        if(!isfinite(x_new) || !isfinite(f_new)) {
-            PRINT_WARNING("ERROR: Non-finite trial in brent_rootfind. x_new=%g f_new=%g x_a=%g x_b=%g\n",
+        if(!isfinite(f_new)) {
+            PRINT_WARNING("ERROR: Non-finite trial residual in brent_rootfind. x_new=%g f_new=%g x_a=%g x_b=%g\n",
                           x_new, f_new, x_a, x_b);
             endrun(234528);
             BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};

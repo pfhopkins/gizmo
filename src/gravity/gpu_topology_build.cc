@@ -84,19 +84,20 @@ static int topo_counters_zero(Kokkos::DefaultExecutionSpace &ex, int first, int 
         return 1;
     }
 }
-static void topo_drain_or_abort(Kokkos::DefaultExecutionSpace &ex, const char *label)
+static void topo_drain_or_abort(Kokkos::DefaultExecutionSpace &ex, const std::string &fence_label, const char *op)
 {
     try {
-        ex.fence();
+        ex.fence(fence_label);
     } catch(const std::exception &e) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "%s fence failed: %s", label ? label : "topo", e.what());
+        snprintf(msg, sizeof(msg), "%s fence failed: %s", op ? op : "topo", e.what());
         gizmo_fatal_hard_exit_reviewed(90009004, msg, __FILE__, __LINE__, __FUNCTION__);
     } catch(...) {
-        gizmo_fatal_hard_exit_reviewed(90009004, label ? label : "topo fence failed", __FILE__, __LINE__, __FUNCTION__);
+        gizmo_fatal_hard_exit_reviewed(90009004, op ? op : "topo fence failed", __FILE__, __LINE__, __FUNCTION__);
     }
 }
-static int topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *vals, int n)
+static int topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *vals, int n,
+                             const std::string &fence_label)
 {
     int *dst = g_counters_host_pin ? g_counters_host_pin : g_counters_host_fb;
     int copy_ok = 1;
@@ -110,12 +111,16 @@ static int topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *
                               Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(dst, n),
                               Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_dev + first, n));
         }
+    } catch(const std::exception &e) {
+        printf("topo_counters_get: copy failed: %s\n", e.what());
+        copy_ok = 0;
     } catch(...) {
+        printf("topo_counters_get: copy failed (unknown exception)\n");
         copy_ok = 0;
     }
     /* Always drain the execution space before callers inspect the error sentinel or free worklists;
      * a failed fence leaves completion unknown and exits fail-fast per gizmo_fatal.h. */
-    topo_drain_or_abort(ex, "topo_counters_get");
+    topo_drain_or_abort(ex, fence_label, "topo_counters_get");
     if(!copy_ok) {return 1;}
     memcpy(vals, dst, (size_t) n * sizeof(int));
     return 0;
@@ -680,9 +685,12 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
 
     using ExSpace = Kokkos::DefaultExecutionSpace;
     ExSpace ex;
+    std::string prep_fence_label;
+    try { prep_fence_label = "topo_keys_and_assign"; }
+    catch(...) { printf("gpu_topology_build: fence label alloc failed\n"); return 1; }
     int *ctr = g_counters_dev + TOPO_CTR_PREP_CROSSED;   /* device memory: see g_counters_dev */
     if(topo_counters_zero(ex, TOPO_CTR_PREP_CROSSED, 3) != 0) {
-        topo_drain_or_abort(ex, "topo_keys_and_assign_zero");
+        topo_drain_or_abort(ex, prep_fence_label, "topo_keys_and_assign_zero");
         (void) gizmo_gpu_check_last_error("topo_keys_and_assign_zero", 3);
         return 1;
     }
@@ -718,7 +726,7 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
         pt[i] = retained;
     });
     int prep[3];
-    if(topo_counters_get(ex, TOPO_CTR_PREP_CROSSED, prep, 3) != 0) {
+    if(topo_counters_get(ex, TOPO_CTR_PREP_CROSSED, prep, 3, prep_fence_label) != 0) {
         (void) gizmo_gpu_check_last_error("topo_keys_and_assign", npart);
         return 1;
     }
@@ -945,6 +953,14 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     }
 
     ExSpace ex;
+    std::string bfs_fence_label;
+    try { bfs_fence_label = "topo_bfs"; }
+    catch(...) {
+        gizmo_gpu_free_device(wl_a);
+        gizmo_gpu_free_device(wl_b);
+        printf("gpu_topology_emit_bfs: fence label alloc failed\n");
+        return 3;
+    }
     int h[TOPO_CTR_LEAF_CHAIN + 1] = {0, 0, start_node_index, 0, 0};
     int *ctr_dev = g_counters_dev;
     int init_ok = 1;
@@ -956,11 +972,15 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
             ctr_dev[TOPO_CTR_BFS_FAIL]   = 0;
             ctr_dev[TOPO_CTR_LEAF_CHAIN] = 0;
         });
+    } catch(const std::exception &e) {
+        printf("gpu_topology_emit_bfs: topo_bfs_ctr_init launch failed: %s\n", e.what());
+        init_ok = 0;
     } catch(...) {
+        printf("gpu_topology_emit_bfs: topo_bfs_ctr_init launch failed\n");
         init_ok = 0;
     }
     if(!init_ok) {
-        topo_drain_or_abort(ex, "topo_bfs_ctr_init");
+        topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_ctr_init");
         (void) gizmo_gpu_check_last_error("topo_bfs_ctr_init", 1);
         gizmo_gpu_free_device(wl_a);
         gizmo_gpu_free_device(wl_b);
@@ -1000,17 +1020,21 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
             if(slot < max_nodes) {wl_a[slot] = w;}
             else {Kokkos::atomic_fetch_max(fail, 1);}
         });
+    } catch(const std::exception &e) {
+        printf("gpu_topology_emit_bfs: topo_bfs_init launch failed: %s\n", e.what());
+        init_ok = 0;
     } catch(...) {
+        printf("gpu_topology_emit_bfs: topo_bfs_init launch failed\n");
         init_ok = 0;
     }
     if(!init_ok) {
-        topo_drain_or_abort(ex, "topo_bfs_init");
+        topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_init");
         (void) gizmo_gpu_check_last_error("topo_bfs_init", ntl);
         gizmo_gpu_free_device(wl_a);
         gizmo_gpu_free_device(wl_b);
         return 3;
     }
-    if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1) != 0) {
+    if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1, bfs_fence_label) != 0) {
         (void) gizmo_gpu_check_last_error("topo_bfs_init", ntl);
         gizmo_gpu_free_device(wl_a);
         gizmo_gpu_free_device(wl_b);
@@ -1037,7 +1061,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     while(h[cur] > 0 && h[TOPO_CTR_BFS_FAIL] == 0 && level_guard < GIZMO_GPU_MORTON_MAX_DEPTH + 4) {
         int curr_size = h[cur];
         if(topo_counters_zero(ex, TOPO_CTR_BFS_A + TOPO_CTR_BFS_B - cur, 1) != 0) {
-            topo_drain_or_abort(ex, "topo_bfs_level_zero");
+            topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_level_zero");
             (void) gizmo_gpu_check_last_error("topo_bfs_level_zero", 1);
             gizmo_gpu_free_device(wl_a);
             gizmo_gpu_free_device(wl_b);
@@ -1187,11 +1211,15 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
                 soa_suns[pb + k] = slot_value;
             }
         });
+        } catch(const std::exception &e) {
+            printf("gpu_topology_emit_bfs: topo_bfs_level launch failed: %s\n", e.what());
+            level_ok = 0;
         } catch(...) {
+            printf("gpu_topology_emit_bfs: topo_bfs_level launch failed\n");
             level_ok = 0;
         }
         if(!level_ok) {
-            topo_drain_or_abort(ex, "topo_bfs_level");
+            topo_drain_or_abort(ex, bfs_fence_label, "topo_bfs_level");
             (void) gizmo_gpu_check_last_error("topo_bfs_level", curr_size);
             gizmo_gpu_free_device(wl_a);
             gizmo_gpu_free_device(wl_b);
@@ -1202,7 +1230,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         int *tmpp = sz_curr; sz_curr = sz_next; sz_next = tmpp;
         cur = TOPO_CTR_BFS_A + TOPO_CTR_BFS_B - cur;
         level_guard++;
-        if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1) != 0) {
+        if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1, bfs_fence_label) != 0) {
             (void) gizmo_gpu_check_last_error("topo_bfs_level", curr_size);
             gizmo_gpu_free_device(wl_a);
             gizmo_gpu_free_device(wl_b);
@@ -1242,24 +1270,36 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
             return 3;
         }
         badrec[0] = -1; badrec[1] = 0;
-        Kokkos::parallel_for("leaf_chain_check", nrec_chk, KOKKOS_LAMBDA(int r) {
-            const struct LeafChainRecord d = chk[r];
-            int why = 0;
-            if(d.count < 2)                                   {why = 1;}
-            else if(d.range_first < 0 || d.range_first + d.count > np_chk) {why = 2;}
-            else if(d.parent_abs < node_lo || d.parent_abs >= node_hi)     {why = 3;}
-            else {
-                for(int m = 0; m < d.count && !why; m++) {
-                    const int s = sidx_chk[d.range_first + m];
-                    if(s < 0 || s >= np_chk) {why = 4; break;}
-                    const int pp = stp_chk ? stp_chk[s] : s;
-                    if(pp < 0 || pp >= slots_chk) {why = 5; break;}
+        int chk_ok = 1;
+        try {
+            Kokkos::parallel_for("leaf_chain_check", Kokkos::RangePolicy<ExSpace>(ex, 0, nrec_chk), KOKKOS_LAMBDA(int r) {
+                const struct LeafChainRecord d = chk[r];
+                int why = 0;
+                if(d.count < 2)                                   {why = 1;}
+                else if(d.range_first < 0 || d.range_first + d.count > np_chk) {why = 2;}
+                else if(d.parent_abs < node_lo || d.parent_abs >= node_hi)     {why = 3;}
+                else {
+                    for(int m = 0; m < d.count && !why; m++) {
+                        const int s = sidx_chk[d.range_first + m];
+                        if(s < 0 || s >= np_chk) {why = 4; break;}
+                        const int pp = stp_chk ? stp_chk[s] : s;
+                        if(pp < 0 || pp >= slots_chk) {why = 5; break;}
+                    }
                 }
-            }
-            if(why) {if(Kokkos::atomic_fetch_add(&badrec[1], 1) == 0) {badrec[0] = r * 8 + why;}}
-        });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("leaf_chain_check", nrec_chk);
+                if(why) {if(Kokkos::atomic_fetch_add(&badrec[1], 1) == 0) {badrec[0] = r * 8 + why;}}
+            });
+        } catch(const std::exception &e) {
+            printf("gpu_topology_emit_bfs: leaf_chain_check launch failed: %s\n", e.what());
+            chk_ok = 0;
+        } catch(...) {
+            printf("gpu_topology_emit_bfs: leaf_chain_check launch failed\n");
+            chk_ok = 0;
+        }
+        topo_drain_or_abort(ex, bfs_fence_label, "leaf_chain_check");
+        if(!chk_ok || gizmo_gpu_check_last_error("leaf_chain_check", nrec_chk) != 0) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(badrec);
+            return 3;
+        }
         const int nbad = badrec[1];
         /* Whichever thread won the counter writes this, so a nonzero count should always carry a
          * record; clamp anyway, because the alternative is indexing the reason table at -1. */

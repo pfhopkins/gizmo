@@ -79,6 +79,12 @@ extern "C" int gpu_force_flag_localnodes(void)
      * marks BITFLAG_TOPLEVEL on every topleaf, TOPLEVEL|INTERNAL_TOPLEVEL on every strict
      * ancestor, and BITFLAG_DEPENDS_ON_LOCAL_ELEMENT on local topleaves and their ancestors,
      * with zero temporary staging allocations or host-to-device index copies. */
+    std::string fence_label;
+    try { fence_label = "gpu_force_flag_localnodes"; }
+    catch(...) {
+        printf("gpu_force_flag_localnodes: fence label alloc failed\n");
+        return 1;
+    }
     int launch_ok = 1;
     try {
         Kokkos::parallel_for("flag_localnodes",
@@ -99,13 +105,17 @@ extern "C" int gpu_force_flag_localnodes(void)
                 p_abs = father_soa[k];
             }
         });
+    } catch(const std::exception &e) {
+        printf("gpu_force_flag_localnodes: launch failed: %s\n", e.what());
+        launch_ok = 0;
     } catch(...) {
+        printf("gpu_force_flag_localnodes: launch failed\n");
         launch_ok = 0;
     }
     /* Always drain before inspecting the error sentinel or reading bitflags_soa on the host;
      * a failed fence leaves completion unknown and exits fail-fast per gizmo_fatal.h. */
     try {
-        ex.fence();
+        ex.fence(fence_label);
     } catch(const std::exception &e) {
         char msg[256];
         snprintf(msg, sizeof(msg), "gpu_force_flag_localnodes fence failed: %s", e.what());
