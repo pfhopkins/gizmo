@@ -964,7 +964,9 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
 
     if(dE!=0){ // root-solve for Tdust
         double rel_tol = dTdust_tol * DMIN(1., T_lower / DMAX(fabs(T_lower-T), fabs(T_upper-T))); /* solved in Tdust-T: in hot gas |T-Tdust| >> Tdust, and a tolerance relative to it alone leaves Tdust itself unresolved */
-        BrentRootfindResult rfr = brent_rootfind(dust_dE_rootfn, T_lower-T, T_upper-T, dE_lower, dE_upper, rel_tol, 1.e-12*T, MAXITER); /* the absolute tolerance, on the temperature scale, ends the solve when the root is at Tdust = T, where a relative one is zero */
+        const double dT_min = DMIN(DMIN(T_lower - T, T_upper - T), -T + DMIN(1e-6 * T, 0.5 * T_lower));
+        const double dT_max = DMAX(DMAX(T_lower - T, T_upper - T), MAX_DUST_TEMP - T);
+        BrentRootfindResult rfr = brent_rootfind(dust_dE_rootfn, T_lower-T, T_upper-T, dE_lower, dE_upper, rel_tol, 1.e-12*T, MAXITER, dT_min, dT_max); /* the absolute tolerance, on the temperature scale, ends the solve when the root is at Tdust = T, where a relative one is zero */
         Tdust = rfr.x + T;
     }
     double LambdaDust = 0;

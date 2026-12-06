@@ -1014,9 +1014,14 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             const double f_a = du_net_upper;
             const double f_b = du_net_lower;
             const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, fabs(x_b))) : 1e-2;
+            const double x_min_log = (u_min > 0.0 && u_old > 0.0 && isfinite(u_min) && isfinite(u_old))
+                                     ? (log(u_min) - log(u_old)) : DMIN(x_a, x_b);
+            const double x_min_use = DMIN(DMIN(x_a, x_b), solve_in_log ? x_min_log : (u_min - u_old));
+            const double x_max_use = solve_in_log ? DMAX(0.0, DMAX(x_a, x_b)) : DMAX(1e300, DMAX(x_a, x_b)); /* net cooling solves in x = ln(u/u_old) <= 0 */
             BrentRootfindResult rfr = brent_rootfind(x_residual, x_a, x_b,
                                                     f_a, f_b,
-                                                    rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER);
+                                                    rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER,
+                                                    x_min_use, x_max_use);
             u = solve_in_log ? (u_old * exp(rfr.x)) : (u_old + rfr.x);
 
             /* crash condition */
