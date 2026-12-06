@@ -502,6 +502,7 @@ enum {
   GIZMO_MEM_PARTICLE_SOA = 0,   /* P / CellP / WakeupDirty persistent particle storage (UVM) */
   GIZMO_MEM_TREE_NODES,         /* local + foreign tree-node arrays (UVM) */
   GIZMO_MEM_STL_TIMEBIN,        /* ActiveParticleList / Next- / PrevInTimeBin (host STL) */
+  GIZMO_MEM_PINNED_HOST,        /* persistent page-locked host buffers (the staged host-to-device copy, Mode D's transfer staging) */
   GIZMO_MEM_NFAMILY
 };
 void gizmo_mem_account_add(int family, long long delta_bytes);
@@ -694,6 +695,8 @@ extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label); 
 extern "C" void  gizmo_gpu_free_pinned_host(void *ptr);                            /* releases gizmo_gpu_alloc_pinned_host memory */
 extern "C" void  gizmo_gpu_free_device(void *ptr);                                              /* releases gizmo_gpu_alloc_device memory */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
+extern "C" void  gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* the same, for a large pageable source: through a small persistent page-locked buffer */
+extern "C" void  gizmo_gpu_copy_staging_release(void);   /* releases that buffer (teardown) */
 extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, size_t nbytes);   /* host and device-only memory (waits for all device work first) */
 /* 1 when the particle storage is CUDA managed memory, which MPI must not receive into directly: such receives go
    through host staging (MPI_Sendrecv_into_particle_storage, the ghost transport).  0 on HIP and host builds. */
@@ -1034,6 +1037,13 @@ struct ghost_compact_record {
     void (*unpack)(int index, const char *src);
 };
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec);
+typedef int (*ghost_slot_predicate_fn)(int slot, const void *ctx);
+/* Filtered compact refresh: exchanges only slots where pred(slot, ctx) != 0.
+   Caller MUST guarantee pred evaluates identically on sender's home slot and
+   receiver's ghost slot (e.g., from previously synchronized per-slot metadata)
+   so both sides compute matching per-peer counts with zero extra collectives. */
+int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec,
+                                          ghost_slot_predicate_fn pred, const void *ctx);
 /* Set the live ghost pool aside (NumPart back to local, provenance held privately), restore it
  * (same slot layout, new provenance epoch, values to be refreshed by the caller), or drop it.
  * Restore is local and returns 0 when the layout it needs is not there; callers decide
@@ -1574,6 +1584,7 @@ GIZMO_GPU_FUNCTION int rt_get_lum_band_agn(int i, int mode, double *lum, struct 
 GIZMO_GPU_FUNCTION int rt_get_lum_band_singlestar(int i, int mode, double *lum, struct particle_data *pp, struct gas_cell_data *cell);
 void rt_define_effective_frequencies_in_bands(void);
 GIZMO_GPU_FUNCTION double rt_kappa(int j, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION void rt_update_kappas_for_cell(int i, int update_gas_and_ir_bands, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION int check_if_absorbed_photons_can_be_reemitted_into_same_band(int kfreq);
 GIZMO_GPU_FUNCTION double rt_absorb_frac_albedo(int j, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
 GIZMO_GPU_FUNCTION double rt_absorption_rate(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);

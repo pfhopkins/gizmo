@@ -1017,6 +1017,16 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 }
 
 
+#ifndef CHIMES
+struct CoolingCRHeatCache {
+    int valid;
+    double had_sum;
+    double coul_sum;
+};
+static KOKKOS_FUNCTION double CoolingRate_cached(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
+static KOKKOS_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
+#endif
+
 /* returns new internal energy per unit mass.
  * Arguments are passed in code units, density is proper density.
  */
@@ -1120,6 +1130,13 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 #ifdef RT_INFRARED
     const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
 #endif
+    CoolingCRHeatCache cr_heat_cache = {0, 0.0, 0.0};
+#if (defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && (N_CR_PARTICLE_BINS > 2) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+    if(target >= 0) {
+        CR_gas_heating_precompute(target, nHcgs, pp, cell, &cr_heat_cache.had_sum, &cr_heat_cache.coul_sum);
+        cr_heat_cache.valid = 1;
+    }
+#endif
     auto cooling_residual_u_du = [&](double u_trial, double du) { /* control the *relative* error on the *change* in u */
 #ifdef RT_INFRARED
         cell[target].Dust_Temperature = Tdust_entry;
@@ -1131,9 +1148,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         if(!(u_e_trial > 0)) {u_e_trial = (u_e_old_cgs_2T > 0) ? 1e-30 * u_e_old_cgs_2T : 1e-30;}
         double T_e_trial = (2./3.) * rho * u_e_trial / (n_e_phys_2T * BOLTZMANN_CGS);
         if(!(T_e_trial > 0)) {T_e_trial = 1.0;}
-        return du - ratefact * CoolingRate(log10(T_e_trial), rho, ne_guess, ne_eval, target, pp, cell) * dt;
+        return du - ratefact * CoolingRate_cached(log10(T_e_trial), rho, ne_guess, ne_eval, target, pp, cell, &cr_heat_cache) * dt;
 #else
-        return du - ratefact * CoolingRateFromU(u_trial, rho, ne_guess, ne_eval, target, pp, cell) * dt;
+        return du - ratefact * CoolingRateFromU_cached(u_trial, rho, ne_guess, ne_eval, target, pp, cell, &cr_heat_cache) * dt;
 #endif
     };
     double du_net = cooling_residual_u_du(u, u - u_old), du_net_upper = du_net, du_net_lower = du_net;
@@ -1204,9 +1221,14 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
             const double f_a = du_net_upper;
             const double f_b = du_net_lower;
             const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, fabs(x_b))) : 1e-2;
+            const double x_min_log = (u_min > 0.0 && u_old > 0.0 && isfinite(u_min) && isfinite(u_old))
+                                     ? (log(u_min) - log(u_old)) : DMIN(x_a, x_b);
+            const double x_min_use = DMIN(DMIN(x_a, x_b), solve_in_log ? x_min_log : (u_min - u_old));
+            const double x_max_use = solve_in_log ? DMAX(0.0, DMAX(x_a, x_b)) : DMAX(1e300, DMAX(x_a, x_b)); /* net cooling solves in x = ln(u/u_old) <= 0 */
             BrentRootfindResult rfr = brent_rootfind(x_residual, x_a, x_b,
                                                     f_a, f_b,
-                                                    rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER);
+                                                    rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER,
+                                                    x_min_use, x_max_use);
             u = u_from_x(rfr.x);
 
             /* crash condition */
@@ -1381,14 +1403,20 @@ Argument cv will return the specific heat capacity at constant volume du/dT
 #endif // CHIMES / EOS_SUBSTELLAR_ISM
 
 #ifndef CHIMES
+static KOKKOS_FUNCTION
+double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache)
+{
+    double nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu; nH0_guess = DMAX(0,DMIN(1,1.-ne_guess/1.2));
+    double temp = convert_u_to_temp(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell);
+    double Lambda = CoolingRate_cached(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, cr_cache);
+    return Lambda;
+}
+
 /*  this function first computes the self-consistent temperature and abundance ratios, and then it calculates (heating rate-cooling rate)/n_h^2 in cgs units */
 KOKKOS_FUNCTION
 double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
 {
-    double nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu; nH0_guess = DMAX(0,DMIN(1,1.-ne_guess/1.2));
-    double temp = convert_u_to_temp(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell);
-    double Lambda = CoolingRate(log10(temp), rho, ne_guess, ne_eval, target, pp, cell);
-    return Lambda;
+    return CoolingRateFromU_cached(u, rho, ne_guess, ne_eval, target, pp, cell, nullptr);
 }
 
 
@@ -1406,6 +1434,16 @@ extern FILE *fd;
 KOKKOS_FUNCTION
 double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
 {
+    return CoolingRate_cached(logT, rho, n_elec_guess, n_elec_eval, target, pp, cell, nullptr);
+}
+
+static KOKKOS_FUNCTION
+double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache)
+{
+    (void)cr_cache;
+    double photoelec_cached = 0.0;
+    int photoelec_cached_valid = 0;
+    (void)photoelec_cached; (void)photoelec_cached_valid;
     double n_elec=n_elec_guess, nH0, nHe0, nHp, nHep, nHepp, mu; /* ionization states [computed below] */
     double Lambda, Heat, LambdaFF, LambdaCompton, LambdaExc, LambdaExcH0, LambdaExcHep, LambdaIon, LambdaIonH0, LambdaIonHe0, LambdaIonHep;
     double LambdaRec, LambdaRecHp, LambdaRecHep, LambdaRecHepp, LambdaRecHepd, T, T_cmb_radeff, shieldfac, LambdaMol, LambdaMetal, LambdaNeb, LambdaPElec, LambdaDust, Heat_Ion_from_UVB, Heat_Ion_from_RHD;
@@ -1534,16 +1572,8 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 #ifdef COOL_LOW_TEMPERATURES
         if(logT <= 5.3)
         {
-            /* approx to cooling function for solar metallicity and nH=1 cm^(-3) -- want to do something
-             much better, definitely, but for now use this just to get some idea of system with cooling to very low-temp */
-            LambdaMol = 2.8958629e-26/(pow(T/125.21547,-4.9201887)+pow(T/1349.8649,-1.7287826)+pow(T/6450.0636,-0.30749082));
-            LambdaMol *= (1-shieldfac) / (1. + nHcgs/700.); // above the critical density, cooling rate suppressed by ~1/n; use critical density of CO[J(1-0)] as a proxy for this
-            double Z_sol=1, truncation_factor=1; /* if don't have actual metallicities, we'll assume solar */
+            double truncation_factor = 1;
             if(logT>4.5) {double dx=(logT-4.5)/0.20; truncation_factor *= exp(-DMIN(dx*dx,40.));} /* continuous cutoff here just to avoid introducing artificial features in temperature-density */
-#ifdef COOL_METAL_LINES_BY_SPECIES
-            Z_sol = Z[0] / All.SolarAbundances[0]; /* use actual metallicity for this */
-#endif
-            LambdaMol *= (1+Z_sol)*(0.001 + 0.1*nHcgs/(1.+nHcgs) + 0.09*nHcgs/(1.+0.1*nHcgs) + Z_sol*Z_sol/(1.0+nHcgs)); // gives very crude estimate of metal-dependent terms //
 #if defined(COOL_METAL_LINES_BY_SPECIES) && ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
             double column = evaluate_NH_from_GradRho(cell[target].Gradients.Density,pp[target].KernelRadius,cell[target].Density,pp[target].NumNgb,1,target,pp) * UNIT_SURFDEN_IN_CGS; // converts to cgs
             double Z_C = DMAX(1.e-6, Z[2]/All.SolarAbundances[2]), sqrt_T=sqrt(T), ncrit_CO=1.9e4*sqrt_T, Sigma_crit_CO=3.0e-5*T/Z_C, T3=T/1.e3, EXPmax=90.; // carbon abundance (relative to solar and 1/2 factor for original assumed 0.5 depletion), critical density and column
@@ -1554,37 +1584,59 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 // #ifdef SIMPLE_STEADYSTATE_CHEMISTRY            
 // #endif
             double f_Cplus_CCO=1./(1.+nHcgs/3.e3); // very crude estimate used to transition between C+ cooling curve and C/CO [nearly-identical] cooling curves above C+ critical density, where C+ rate rapidly declines        
-            double photoelec=get_FUV_G0(target, shieldfac, 0, pp, cell); f_Cplus_CCO = (nHcgs/(340.*DMAX(0.1,photoelec))); f_Cplus_CCO=1./(1.+f_Cplus_CCO*f_Cplus_CCO/sqrt_T); // fco/(1-fco) ~ 0.0022 * ((n/50 cm^-3)/G0)^2 * (100K/T)^(1/2) from Tielens
+            double photoelec=get_FUV_G0(target, shieldfac, 0, pp, cell);
+            photoelec_cached = photoelec; photoelec_cached_valid = 1;
+            f_Cplus_CCO = (nHcgs/(340.*DMAX(0.1,photoelec))); f_Cplus_CCO=1./(1.+f_Cplus_CCO*f_Cplus_CCO/sqrt_T); // fco/(1-fco) ~ 0.0022 * ((n/50 cm^-3)/G0)^2 * (100K/T)^(1/2) from Tielens
             double Lambda_Cplus = Z_C * (4.7e-28 * (pow(T,0.15) + 1.04e4*n_elec/sqrt_T) * exp(-DMIN(91.211/T,EXPmax)) + 2.08e-29*exp(-DMIN(23.6/T,EXPmax))); // fit from Barinovs et al., ApJ, 620, 537, 2005, and Wilson & Bell MNRAS 337 1027 2002; assuming factor of 0.5 depletion factor in ISM; rate per C+ relative to solar; + plus [CI]-609 µm line cooling from Hocuk⋆ et al. 2016MNRAS.456.2586H
             double Lambda_CCO = Z_C * T*sqrt_T * 2.73e-31 / (1. + (nHcgs/ncrit_CO)*(1.+1.*DMAX(column,0.017)/Sigma_crit_CO)); // fit from Hollenbach & McKee 1979 for CO (+CH/OH/HCN/OH/HCl/H20/etc., but those don't matter), with slight re-calibration of normalization (factor ~1.4 or so) to better fit the results from the full Glover+Clark network. As Glover+Clark show, if you shift gas out of CO into C+ and O, you have almost no effect on the integrated cooling rate, so this is a surprisingly good approximation without knowing anything about the detailed chemical/molecular state of the gas. uncertainties in e.g. ambient radiation are -much- larger. also note this rate is really carbon-dominated as the limiting abundance, so should probably use that.
             
             /* Large-velocity-gradient limiter for the CO cooling rate from Whitworth & Jaffa arXiv:1811.06814; compute Lambda_HI and use this as an upper bound */
             double gradv_norm_kms_pc = cell[target].velocity_gradient_norm() * UNIT_VEL_IN_KMS / UNIT_LENGTH_IN_PC; // velocity gradient in km/s/pc
-            double Lambda_CO_HI = 4.42e-28 * gradv_norm_kms_pc * pow(T,4) / (nHcgs * nHcgs);
+            const double T2 = T * T;
+            double Lambda_CO_HI = 4.42e-28 * gradv_norm_kms_pc * (T2 * T2) / (nHcgs * nHcgs);
             double Lambda_CO = DMIN(Lambda_CO_HI, (1.-f_Cplus_CCO) * Lambda_CCO); // Let the LVG value be the limiter
 
             double Lambda_Metals = f_Cplus_CCO * Lambda_Cplus + Lambda_CO; // interpolate between both regimes //
-            /* in the above Lambda_Metals expression, the column density expression attempts to account for the optically-thick correction in a slab. this is largely redundant (not exactly, b/c this is specific for CO-type molecules) with our optically-thick cooling module already included below, so we will not double-count it here [coefficient set to zero]. But it's included so you can easily turn it back on, if desired, instead of using the module below. */
-            double Lambda_H2_thick = (6.7e-19*exp(-DMIN(5.86/T3,EXPmax)) + 1.6e-18*exp(-DMIN(11.7/T3,EXPmax)) + 3.e-24*exp(-DMIN(0.51/T3,EXPmax)) + 9.5e-22*pow(T3,3.76)*exp(-DMIN(0.0022/(T3*T3*T3),EXPmax))/(1.+0.12*pow(T3,2.1))) / nHcgs; // super-critical H2-H cooling rate [per H2 molecule]
-            double Lambda_HD_thin = ((1.555e-25 + 1.272e-26*pow(T,0.77))*exp(-DMIN(128./T,EXPmax)) + (2.406e-25 + 1.232e-26*pow(T,0.92))*exp(-DMIN(255./T,EXPmax))) * exp(-DMIN(T3*T3/25.,EXPmax)); // optically-thin HD cooling rate [assuming all D locked into HD at temperatures where this is relevant], per molecule
+            /* Evaluate f_molec first: when f_molec <= 0 (most warm/ionized gas at T <= 2e5 K),
+               both Lambda_H2 and Lambda_HD are identically zero, skipping 9 pow() + 5 exp(). */
             double f_molec = 0.5 * Get_Gas_Molecular_Mass_Fraction(target, T, nH0, n_elec, sqrt(shieldfac)*(CoolTables.gJH0/2.29e-10), pp, cell); // [0.5*f_molec for H2/HD cooling b/c cooling rates above are per molecule, not per nucleon]
+            double Lambda_H2 = 0.0, Lambda_HD = 0.0;
+            if(f_molec > 0)
+            {
+                const double inv_T3 = 1.0 / T3;
+                double Lambda_H2_thick = (6.7e-19*exp(-DMIN(5.86*inv_T3,EXPmax)) + 1.6e-18*exp(-DMIN(11.7*inv_T3,EXPmax)) + 3.e-24*exp(-DMIN(0.51*inv_T3,EXPmax)) + 9.5e-22*pow(T3,3.76)*exp(-DMIN(0.0022*inv_T3*inv_T3*inv_T3,EXPmax))/(1.+0.12*pow(T3,2.1))) / nHcgs; // super-critical H2-H cooling rate [per H2 molecule]
+                double Lambda_HD_thin = ((1.555e-25 + 1.272e-26*pow(T,0.77))*exp(-DMIN(128./T,EXPmax)) + (2.406e-25 + 1.232e-26*pow(T,0.92))*exp(-DMIN(255./T,EXPmax))) * exp(-DMIN(T3*T3/25.,EXPmax)); // optically-thin HD cooling rate [assuming all D locked into HD at temperatures where this is relevant], per molecule
 
-            double q = logT - 3., Y_Hefrac=DMAX(0.,DMIN(1.,Z[1])), X_Hfrac=DMAX(0.,DMIN(1.,1.-Y_Hefrac-Z[0])); // variable used below
-            double Lambda_H2_thin = DMAX(nH0-2.*f_molec,0) * X_Hfrac * pow(10., DMAX(-103. + 97.59*logT - 48.05*logT*logT + 10.8*logT*logT*logT - 0.9032*logT*logT*logT*logT , -50.)); // sub-critical H2 cooling rate from H2-H collisions [per H2 molecule]; this from Galli & Palla 1998
-            Lambda_H2_thin += Y_Hefrac * pow(10., DMAX(-23.6892 + 2.18924*q -0.815204*q*q + 0.290363*q*q*q -0.165962*q*q*q*q + 0.191914*q*q*q*q*q, -50.)); // H2-He; often more efficient than H2-H at very low temperatures (<100 K); this and other H2-x terms below from Glover & Abel 2008
-            Lambda_H2_thin += f_molec * X_Hfrac * pow(10., DMAX(-23.9621 + 2.09434*q -0.771514*q*q + 0.436934*q*q*q -0.149132*q*q*q*q -0.0336383*q*q*q*q*q, -50.)); // H2-H2; can be more efficient than H2-H when H2 fraction is order-unity
-            Lambda_H2_thin += nHp * X_Hfrac * pow(10., DMAX(-21.7167 + 1.38658*q -0.379153*q*q + 0.114537*q*q*q -0.232142*q*q*q*q + 0.0585389*q*q*q*q*q, -50.)); // H2-H+; very efficient if somehow appreciable H+ fraction remains
-            double logLambdaH2_e = -34.2862 -48.5372*q -77.1212*q*q -51.3525*q*q*q -15.1692*q*q*q*q -0.981203*q*q*q*q*q; // H2-e [generally sub-dominant to H2-H+; can dominate if free e- largely from other sources (e.g. Mg, etc.), but in those conditions essentially impossible for H2 cooling to dominate
-            if(logT>2.30103) {logLambdaH2_e = -22.1903 + 1.5729*q -0.213351*q*q + 0.961498*q*q*q -0.910232*q*q*q*q + 0.137497*q*q*q*q*q;}
-            Lambda_H2_thin += n_elec * X_Hfrac * pow(10., DMAX(logLambdaH2_e, -50.));
+                double q = logT - 3., Y_Hefrac=DMAX(0.,DMIN(1.,Z[1])), X_Hfrac=DMAX(0.,DMIN(1.,1.-Y_Hefrac-Z[0])); // variable used below
+                double Lambda_H2_thin = DMAX(nH0-2.*f_molec,0) * X_Hfrac * exp(M_LN10 * DMAX(((((-0.9032*logT + 10.8)*logT - 48.05)*logT + 97.59)*logT - 103.), -50.)); // sub-critical H2 cooling rate from H2-H collisions [per H2 molecule]; this from Galli & Palla 1998
+                Lambda_H2_thin += Y_Hefrac * exp(M_LN10 * DMAX((((((0.191914*q - 0.165962)*q + 0.290363)*q - 0.815204)*q + 2.18924)*q - 23.6892), -50.)); // H2-He; Glover & Abel 2008
+                Lambda_H2_thin += f_molec * X_Hfrac * exp(M_LN10 * DMAX((((((-0.0336383*q - 0.149132)*q + 0.436934)*q - 0.771514)*q + 2.09434)*q - 23.9621), -50.)); // H2-H2
+                Lambda_H2_thin += nHp * X_Hfrac * exp(M_LN10 * DMAX((((((0.0585389*q - 0.232142)*q + 0.114537)*q - 0.379153)*q + 1.38658)*q - 21.7167), -50.)); // H2-H+
+                double logLambdaH2_e = (logT>2.30103)
+                    ? (((((0.137497*q - 0.910232)*q + 0.961498)*q - 0.213351)*q + 1.5729)*q - 22.1903)
+                    : (((((-0.981203*q - 15.1692)*q - 51.3525)*q - 77.1212)*q - 48.5372)*q - 34.2862);
+                Lambda_H2_thin += n_elec * X_Hfrac * exp(M_LN10 * DMAX(logLambdaH2_e, -50.));
 
-            double f_HD = DMIN(0.00126*f_molec , 4.0e-5*nH0); // ratio of HD molecules to H2 molecules: in low limit, HD easier to form so saturates at about 0.13% of H2 molecules, following Galli & Palla 1998, but obviously cannot exceed the cosmic ratio of D/H=4e-5
-            double nH_over_ncrit = Lambda_H2_thin / Lambda_H2_thick , Lambda_HD = f_HD * Lambda_HD_thin / (1. + (f_HD/(f_molec+MIN_REAL_NUMBER))*nH_over_ncrit), Lambda_H2 = f_molec * Lambda_H2_thin / (1. + nH_over_ncrit); // correct cooling rates for densities above critical
+                double f_HD = DMIN(0.00126*f_molec , 4.0e-5*nH0); // ratio of HD molecules to H2 molecules: in low limit, HD easier to form so saturates at about 0.13% of H2 molecules, following Galli & Palla 1998, but obviously cannot exceed the cosmic ratio of D/H=4e-5
+                double nH_over_ncrit = Lambda_H2_thin / Lambda_H2_thick;
+                Lambda_HD = f_HD * Lambda_HD_thin / (1. + (f_HD/(f_molec+MIN_REAL_NUMBER))*nH_over_ncrit);
+                Lambda_H2 = f_molec * Lambda_H2_thin / (1. + nH_over_ncrit); // correct cooling rates for densities above critical
+                if(!isfinite(Lambda_H2) || Lambda_H2 < 0) {Lambda_H2=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
+                if(!isfinite(Lambda_HD) || Lambda_HD < 0) {Lambda_HD=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
+            }
             double Lambda_Metals_Neutral = nH0 * Lambda_Metals; // finally note our metal terms here are all for atomic or molecular, not ionized (handled in tables above)
             if(!isfinite(Lambda_Metals_Neutral) || Lambda_Metals_Neutral < 0) {Lambda_Metals_Neutral=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
-            if(!isfinite(Lambda_H2) || Lambda_H2 < 0) {Lambda_H2=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
-            if(!isfinite(Lambda_HD) || Lambda_HD < 0) {Lambda_HD=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
             LambdaMol = Lambda_Metals_Neutral + Lambda_H2 + Lambda_HD; // combine to get total cooling rate
+#else
+            /* approx to cooling function for solar metallicity and nH=1 cm^(-3) -- want to do something
+             much better, definitely, but for now use this just to get some idea of system with cooling to very low-temp */
+            LambdaMol = 2.8958629e-26/(pow(T/125.21547,-4.9201887)+pow(T/1349.8649,-1.7287826)+pow(T/6450.0636,-0.30749082));
+            LambdaMol *= (1-shieldfac) / (1. + nHcgs/700.); // above the critical density, cooling rate suppressed by ~1/n; use critical density of CO[J(1-0)] as a proxy for this
+            double Z_sol=1; /* if don't have actual metallicities, we'll assume solar */
+#ifdef COOL_METAL_LINES_BY_SPECIES
+            Z_sol = Z[0] / All.SolarAbundances[0]; /* use actual metallicity for this */
+#endif
+            LambdaMol *= (1+Z_sol)*(0.001 + 0.1*nHcgs/(1.+nHcgs) + 0.09*nHcgs/(1.+0.1*nHcgs) + Z_sol*Z_sol/(1.0+nHcgs)); // gives very crude estimate of metal-dependent terms //
 #endif
             LambdaMol *= truncation_factor; // cutoff factor from above for where the tabulated rates take over at high temperatures
             LambdaDust = gas_dust_heating_coeff(target,T,Tdust, pp, cell) * (T-Tdust);// Note our sign convention is such that positive lambda = gas cooling. The coefficient carries the high-temperature (sputtering) cut-off
@@ -1650,7 +1702,15 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
         }
 #endif
 
+#if (defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && (N_CR_PARTICLE_BINS > 2) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+        if(cr_cache && cr_cache->valid) {
+            Heat += CR_gas_heating_from_precompute(n_elec, nH0, cr_cache->had_sum, cr_cache->coul_sum);
+        } else {
+            Heat += CR_gas_heating(target, n_elec, nH0, nHcgs, pp, cell); // CR hadronic+Coulomb+ionization heating //
+        }
+#else
         Heat += CR_gas_heating(target, n_elec, nH0, nHcgs, pp, cell); // CR hadronic+Coulomb+ionization heating //
+#endif
 #if defined(COOL_LOW_TEMPERATURES)
         if(LambdaMol<0) {Heat -= LambdaMol;} // Molecular line heating (Trad_mol_cooling_batch > Tgas) //
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION)
@@ -1663,7 +1723,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
         /* Photoelectric heating following Bakes & Thielens 1994 (also Wolfire 1995); now with 'update' from Wolfire 2005 for PAH [fudge factor 0.5 below] */
         if((target >= 0) && (T < 1.0e6))
         {
-            double photoelec = get_FUV_G0(target, shieldfac, 0, pp, cell);
+            double photoelec = photoelec_cached_valid ? photoelec_cached : get_FUV_G0(target, shieldfac, 0, pp, cell);
             if(photoelec > 0)
             {
                 LambdaPElec = -1.3e-24 * photoelec / nHcgs * (pp[target].Metallicity[0]/All.SolarAbundances[0]) * return_dust_to_metals_ratio_vs_solar(target,0, pp, cell); // negative sign for lambda b/c heating
@@ -2327,14 +2387,29 @@ double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z, int target)
     dy=dy-iy0;
     long index_x0y0=iy0+ix0*i_T, index_x0y1=iy1+ix0*i_T, index_x1y0=iy0+ix1*i_T, index_x1y1=iy1+ix1*i_T;
 
-    ne_over_nh_tbl = GetLambdaSpecies(0,index_x0y0,index_x0y1,index_x1y0,index_x1y1,dx,dy,dz,mdz);
+    const double mdx = 1.0 - dx, mdy = 1.0 - dy;
+    const double w00 = mdx * mdy, w01 = mdx * dy, w10 = dx * mdy, w11 = dx * dy;
+    auto interp_species = [&](long k_index) -> double {
+        const long x0y0 = index_x0y0 + k_index, x0y1 = index_x0y1 + k_index;
+        const long x1y0 = index_x1y0 + k_index, x1y1 = index_x1y1 + k_index;
+        const double v0 = w00 * CoolTables.SpCoolTable0[x0y0] + w01 * CoolTables.SpCoolTable0[x0y1]
+                        + w10 * CoolTables.SpCoolTable0[x1y0] + w11 * CoolTables.SpCoolTable0[x1y1];
+        if(dz > 0) {
+            const double v1 = w00 * CoolTables.SpCoolTable1[x0y0] + w01 * CoolTables.SpCoolTable1[x0y1]
+                            + w10 * CoolTables.SpCoolTable1[x1y0] + w11 * CoolTables.SpCoolTable1[x1y1];
+            return mdz * v0 + dz * v1;
+        }
+        return v0;
+    };
+
+    ne_over_nh_tbl = interp_species(0);
     if(ne_over_nh_tbl > 0)
     {
-        double zfac = 0.0127 / All.SolarAbundances[0];
+        const double inv_zfac = All.SolarAbundances[0] / 0.0127;
         for (k=1; k<N_species_active; k++)
         {
             long k_index = k * inHT;
-            Lambda += GetLambdaSpecies(k_index,index_x0y0,index_x0y1,index_x1y0,index_x1y1,dx,dy,dz,mdz) * Z[k+1]/(All.SolarAbundances[k+1]*zfac);
+            Lambda += interp_species(k_index) * (Z[k+1] * inv_zfac / All.SolarAbundances[k+1]);
         }
         Lambda /= ne_over_nh_tbl;
     }
@@ -2415,6 +2490,15 @@ void selfshield_local_incident_uv_flux(void)
 
 
 
+/* Safe log-linear interpolation a^f0 * b^f1 without 0 * -inf NaN at endpoints or nonpositive operands. */
+static KOKKOS_INLINE_FUNCTION double cooling_log_interp_pos(double f0, double a, double f1, double b)
+{
+    if(f1 <= 0.0) {return a;}
+    if(f0 <= 0.0) {return b;}
+    if(a <= 0.0 || b <= 0.0) {return 0.0;}
+    return exp(f0 * log(a) + f1 * log(b));
+}
+
 /* subroutine to update the molecular fraction using our implicit solver for a simple --single-species-- network (just H2) */
 KOKKOS_FUNCTION
 void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell)
@@ -2491,17 +2575,17 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
     double x_p = DMIN(DMAX(nhp , x_e/10.), 2.); // get free H+ fraction [cap because irrelevant to below in very low regime //
     /* use interpolation function from Glover & Abel 2008 [GA08], section 2.1.3, for interpolating between ground state (v=0) and LTE assumptions for states for collisional dissociation rates */
     double xH2_guess=DMAX(DMIN(cell[i].MolecularMassFraction,1.),0.), xH_guess=DMAX(1.-xH2_guess,0), xHe_guess=nHe0+nHep+nHepp; // abundances per hydrogen nucleus, as in GA08
-    double logT4=log_T-4., ncr_H=pow(10.,3.0-0.416*logT4-0.327*logT4*logT4), ncr_H2=pow(10.,4.845-1.3*logT4+1.62*logT4*logT4), ncr_He=pow(10.,5.0792*(1.-1.23e-5*(T-2000.)));
+    double logT4=log_T-4., ncr_H=exp(M_LN10*(3.0-0.416*logT4-0.327*logT4*logT4)), ncr_H2=exp(M_LN10*(4.845-1.3*logT4+1.62*logT4*logT4)), ncr_He=exp(M_LN10*(5.0792*(1.-1.23e-5*(T-2000.))));
     double ncrit = 1./(xH_guess/ncr_H + xH2_guess/ncr_H2 + xHe_guess/ncr_He), n_ncrit=nH_cgs/ncrit, f_v0_LTE=1./(1.+n_ncrit), f_LTE_v0 = 1.-f_v0_LTE;
 
     double b_H2Hp = DMAX(0., -3.3232183e-7 + 3.3735382e-7*ln_T -1.4491368e-7*ln_T*ln_T + 3.4172805e-8*ln_T*ln_T*ln_T -4.7813720e-9*ln_T*ln_T*ln_T*ln_T +3.9731542e-10*ln_T*ln_T*ln_T*ln_T*ln_T -1.8171411e-11*ln_T*ln_T*ln_T*ln_T*ln_T*ln_T +3.5311932e-13*ln_T*ln_T*ln_T*ln_T*ln_T*ln_T*ln_T) * exp(-DMIN(21237.15/T,EXPmax)) * (nhp*nH_cgs) * clumping_factor; // H2-H+ dissociation, GA08-TableA1-7; note their expression (GA08) has an error where they write log[T] but this gives unphysical values. it should be ln[T], as it is correctly written in the original Savin et al. 2004 paper from which this fitting function is taken
-    double b_H2e_v0 = 4.49e-9 * pow(T,0.11) * exp(-DMIN(101858./T,EXPmax)), b_H2e_LTE = 1.91e-9 * pow(T,0.136) * exp(-DMIN(53407.1/T,EXPmax)), b_H2e = pow(10., f_v0_LTE*log10(b_H2e_v0) + f_LTE_v0*log10(b_H2e_LTE)) * (x_e*nH_cgs) * clumping_factor; // collisional H2-e- dissociation; GA08-A1-8
-    double b_H2HI_v0 = 6.67e-12 * sqrt_T * exp(-DMIN(1.+63593./T,EXPmax)), b_H2HI_LTE = 3.52e-9 * exp(-DMIN(43900./T,EXPmax)), b_H2HI = pow(10., f_v0_LTE*log10(b_H2HI_v0) + f_LTE_v0*log10(b_H2HI_LTE)) * (xH0*nH_cgs) * clumping_factor; // collisional H2-H dissociation; GA08-A1-10
-    double b_H2H2_v0 = 5.996e-30 * pow(T,4.1881) * exp(-DMIN(54657.4/T,EXPmax)) / pow(1. + 6.761e-6*T , 5.6881), b_H2H2_LTE = 1.3e-9 * exp(-DMIN(53300./T,EXPmax)), b_H2H2 = pow(10., f_v0_LTE*log10(b_H2H2_v0) + f_LTE_v0*log10(b_H2H2_LTE)) * (xH0*nH_cgs/2.) * clumping_factor; // collisional H2-H2 dissociation; GA08-A1-10
-    double b_H2He_v0_log = -27.029 + 3.801*log_T - 29487./T, b_H2He_LTE_log = -2.729 - 1.75*log_T - 23474./T, b_H2He = pow(10., f_v0_LTE*b_H2He_v0_log + f_LTE_v0*b_H2He_LTE_log) * (nHe0*nH_cgs) * clumping_factor; // collisional H2-He dissociation, GA08-A1-11
+    double b_H2e_v0 = 4.49e-9 * pow(T,0.11) * exp(-DMIN(101858./T,EXPmax)), b_H2e_LTE = 1.91e-9 * pow(T,0.136) * exp(-DMIN(53407.1/T,EXPmax)), b_H2e = cooling_log_interp_pos(f_v0_LTE, b_H2e_v0, f_LTE_v0, b_H2e_LTE) * (x_e*nH_cgs) * clumping_factor; // collisional H2-e- dissociation; GA08-A1-8
+    double b_H2HI_v0 = 6.67e-12 * sqrt_T * exp(-DMIN(1.+63593./T,EXPmax)), b_H2HI_LTE = 3.52e-9 * exp(-DMIN(43900./T,EXPmax)), b_H2HI = cooling_log_interp_pos(f_v0_LTE, b_H2HI_v0, f_LTE_v0, b_H2HI_LTE) * (xH0*nH_cgs) * clumping_factor; // collisional H2-H dissociation; GA08-A1-10
+    double b_H2H2_v0 = 5.996e-30 * pow(T,4.1881) * exp(-DMIN(54657.4/T,EXPmax)) / pow(1. + 6.761e-6*T , 5.6881), b_H2H2_LTE = 1.3e-9 * exp(-DMIN(53300./T,EXPmax)), b_H2H2 = cooling_log_interp_pos(f_v0_LTE, b_H2H2_v0, f_LTE_v0, b_H2H2_LTE) * (xH0*nH_cgs/2.) * clumping_factor; // collisional H2-H2 dissociation; GA08-A1-10
+    double b_H2He_v0_log = -27.029 + 3.801*log_T - 29487./T, b_H2He_LTE_log = -2.729 - 1.75*log_T - 23474./T, b_H2He = exp(M_LN10 * (f_v0_LTE*b_H2He_v0_log + f_LTE_v0*b_H2He_LTE_log)) * (nHe0*nH_cgs) * clumping_factor; // collisional H2-He dissociation, GA08-A1-11
     double b_H2Hep = (3.7e-14*exp(DMIN(35./T,EXPmax)) + 7.2e-15) * ((nHep+nHepp)*nH_cgs) * clumping_factor; // collisional H2-He+ dissociation, GA08-A1-24+25
     // D questionable - this will really just convert to HD, should exclude here
-    double b_H2D; if(T<=2000.) {b_H2D=pow(10.,-56.4737 +5.88886*log_T +7.19692*log_T*log_T +2.25069*log_T*log_T*log_T -2.16903*log_T*log_T*log_T*log_T +0.317887*log_T*log_T*log_T*log_T*log_T);} else {b_H2D=3.17e-10 * exp(-DMIN(5207./T,EXPmax));}
+    double b_H2D; if(T<=2000.) {b_H2D=exp(M_LN10 * (-56.4737 +5.88886*log_T +7.19692*log_T*log_T +2.25069*log_T*log_T*log_T -2.16903*log_T*log_T*log_T*log_T +0.317887*log_T*log_T*log_T*log_T*log_T));} else {b_H2D=3.17e-10 * exp(-DMIN(5207./T,EXPmax));}
     b_H2D *= (xH0*2.527e-5*nH_cgs) * clumping_factor; // collisional H2-D dissociation, GA08-A1-37, using D abundance from Cooke, Pettini,& Steidel 2018
     double b_H2Dp = 1.e-9 * (DMAX(0.417 + 0.846*log_T - 0.137*log_T*log_T,  0.)) * (nhp*2.527e-5*nH_cgs) * clumping_factor; // collisional H2-D+ dissociation, GA08-A1-39, using D abundance from Cooke, Pettini,& Steidel 2018
     b_H2D*=1.e-10; b_H2Dp*=1.e-10; // see note above on D: include some non-zero here as a 'safety factor', but the overwhelming fraction is going to HD which we account for implicitly in cooling functions so dont explicitly solve here
@@ -2663,7 +2747,9 @@ KOKKOS_FUNCTION MyFloat get_FUV_G0(int target, MyFloat shieldfac, int mode, stru
     G0 += cell[target].Rad_Flux_UV;
     if(CoolTables.gJH0 > 0 && shieldfac > 0) {G0 += sqrt(shieldfac) * (CoolTables.gJH0 / 2.29e-10);} // uvb contribution //
 #endif
+#if (defined(RT_ISRF_BACKGROUND) && (!defined(RADTRANSFER) || defined(RT_USE_GRAVTREE))) || defined(SIMPLE_STEADYSTATE_CHEMISTRY)
     double column = evaluate_NH_from_GradRho(pp[target].GradRho, pp[target].KernelRadius, cell[target].Density, pp[target].NumNgb, 1, target, pp) * UNIT_SURFDEN_IN_CGS; // converts to cgs
+#endif
 #ifdef RT_PHOTOELECTRIC
     G0 += cell[target].Rad_E_gamma[RT_FREQ_BIN_PHOTOELECTRIC] * (cell[target].Density * All.cf_a3inv / cell[target].Mass) * UNIT_EGY_DENSITY_IN_HABING; // convert to Habing field //
 #endif
@@ -2730,7 +2816,19 @@ KOKKOS_FUNCTION double evaluate_Compton_heating_cooling_rate(int target, double 
     double e_CMB_eV=0.262*All.cf_a3inv/All.cf_atime, T_cmb = 2.73/All.cf_atime; // CMB [energy in eV/cm^3, T in K]
     Lambda += compton_prefac_eV * n_elec * e_CMB_eV * (T-T_cmb);
 
-    double e_UVB_eV = shielding_factor_for_exgalbg * 7.8e-3 * pow(All.cf_atime,3.9)/(1.+pow(DMAX(-1.+1./All.cf_atime,0.001)/1.7,4.4)); // this comes from the cosmic optical+UV backgrounds. small correction, so treat simply, and ignore when self-shielded.
+    double uvb_atime_fac;
+    KOKKOS_IF_ON_HOST((
+        thread_local double last_uvb_a = -1.0, last_uvb_fac = 0.0;
+        if(All.cf_atime != last_uvb_a) {
+            last_uvb_a = All.cf_atime;
+            last_uvb_fac = 7.8e-3 * pow(last_uvb_a, 3.9) / (1. + pow(DMAX(-1. + 1./last_uvb_a, 0.001) / 1.7, 4.4));
+        }
+        uvb_atime_fac = last_uvb_fac;
+    ))
+    KOKKOS_IF_ON_DEVICE((
+        uvb_atime_fac = 7.8e-3 * pow(All.cf_atime,3.9)/(1.+pow(DMAX(-1.+1./All.cf_atime,0.001)/1.7,4.4));
+    ))
+    double e_UVB_eV = shielding_factor_for_exgalbg * uvb_atime_fac; // this comes from the cosmic optical+UV backgrounds. small correction, so treat simply, and ignore when self-shielded.
     Lambda += compton_prefac_eV * n_elec * e_UVB_eV * (T-2.e4); // assume very crude approx Compton temp ~2e4 for UVB
     
 #if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY) // use actual explicitly-evolved radiation field, if possible
@@ -2825,13 +2923,17 @@ KOKKOS_FUNCTION double get_background_radiation_temperature_for_emission_correct
 #if defined(RT_INFRARED)
     if(target >= 0)
     {
-        double e_tmp_CMB = 0.262*All.cf_a3inv/All.cf_atime;
-#ifdef RT_ISRF_BACKGROUND
-        if(!All.ComovingIntegrationOn) {e_tmp_CMB *= pow(1.+All.RadiationBackgroundRedshift,4);}
-#endif
         double e_tot_to_evol_eVcgs = (cell[target].Density*All.cf_a3inv/cell[target].Mass) * UNIT_PRESSURE_IN_EV;
         double e_tmp_IR = cell[target].Rad_E_gamma_Pred[RT_FREQ_BIN_INFRARED] * e_tot_to_evol_eVcgs, T_tmp_IR = cell[target].Radiation_Temperature;
-        return (e_tmp_IR * T_tmp_IR + e_tmp_CMB * T_cmb) / (e_tmp_IR + e_tmp_CMB); // if evolving IR band, use sum of it plus cmb for background
+        /* bath for the line-emission correction: the temperature of a blackbody with the energy density of the band plus the CMB
+           (a_rad = 4.7222e-3 eV/cm^3/K^4). A diluted field (colour temperature well above this) is a cold bath, and a thermalized one
+           gives back its colour temperature, which caps it */
+        double a_rad = 4.7222e-3, e_bath = e_tmp_IR;
+#ifndef RT_ISRF_BACKGROUND
+        e_bath += a_rad * T_cmb*T_cmb*T_cmb*T_cmb; // with the background field the band already holds the CMB
+#endif
+        double T_u = pow(e_bath / a_rad, 0.25);
+        return DMAX(T_cmb, DMIN(T_tmp_IR, T_u));
     }
 #endif
     return T_cmb; // default to assume total radiation temperature is cmb-dominated
@@ -3210,6 +3312,7 @@ void gizmo_kokkos_finalize(void)
     radfb_rp_release_persistent_buffers();
 #endif
     gpu_topology_build_release();
+    gizmo_gpu_copy_staging_release();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     hermite_ghost_table_release();
     let_foreign_leaf_id_release();

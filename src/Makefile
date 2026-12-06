@@ -440,7 +440,7 @@ export OMPI_CXX = $(ROCM_PATH)/llvm/bin/amdclang++
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O2 -g -Wall
+OPTIMIZE = -O2 -march=znver4 -g -Wall
 ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
 OPTIMIZE += -fopenmp
 endif
@@ -480,7 +480,8 @@ endif
 #----------------------------------------------------------------------------------------------
 ifeq ($(SYSTYPE),"Viper_CPU")
 ## Viper (MPCDF) CPU nodes (AMD Genoa, Zen4) with the Kokkos OpenMP backend: the OpenMP reference
-## for "Viper_GPU" (same source, kernels on CPU threads). Flags as RUSTY_GENOA (plain -O2, no -march).
+## for "Viper_GPU" (same source, kernels on CPU threads). No -ffast-math (position->key contract
+## in declarations/typedefs.h).
 ## Load: gcc/14 openmpi/5.0 hdf5-serial/1.14.1 fftw-mpi/3.3.10 gsl/2.7
 ## No Kokkos module on Viper; build Kokkos 5.0.0 once with g++ (-DCMAKE_CXX_STANDARD=20
 ##   -DBUILD_SHARED_LIBS=ON -DKokkos_ENABLE_OPENMP=ON -DKokkos_ENABLE_SERIAL=ON -DKokkos_ARCH_ZEN4=ON).
@@ -488,7 +489,7 @@ ifeq ($(SYSTYPE),"Viper_CPU")
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O2 -g -Wall
+OPTIMIZE = -O3 -march=znver4 -g -Wall
 OPTIMIZE += -fopenmp   # the Kokkos OpenMP backend needs it whether or not OPENMP is set
 ifeq ($(strip $(KOKKOS_PATH)),)
 KOKKOS_PATH := $(shell echo $$KOKKOS_PATH)
@@ -768,11 +769,14 @@ endif
 ifeq (,$(findstring GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY,$(CONFIGVARS)))
 OPT     += -DGPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY=1
 endif
-## the tree arrays the host builds and installs the import into, host-preferred: GPU runs 1.9-6.4% faster here (FIF, fire2ics,
-## FIRE-big; measured). TEMPORARY host placement until the tree build and import install run on the device (priced together with
-## device placement of these arrays); never on Frontier (lost there)
-ifeq (,$(findstring GPU_TREE_HOST_ARRAYS_HOST_PREFERRED,$(CONFIGVARS)))
-OPT     += -DGPU_TREE_HOST_ARRAYS_HOST_PREFERRED=1
+## the tree build's bookkeeping passes and the import install on the device, the tree's node arrays device-preferred: fire2ics 8x18
+## on 4 nodes 1.3-6.6% faster than the same tree code with host passes and host-preferred node arrays (measured, three jobs); a
+## Config that sets either token keeps its own value
+ifeq (,$(findstring GPU_TREE_PASSES_ON_DEVICE,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_PASSES_ON_DEVICE=1
+endif
+ifeq (,$(findstring GPU_TREE_NODE_ARRAYS_PLACEMENT,$(CONFIGVARS)))
+OPT     += -DGPU_TREE_NODE_ARRAYS_PLACEMENT=2
 endif
 endif
 

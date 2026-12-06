@@ -54,6 +54,7 @@
 #include "../system/gpu_particles_arena.h"  /* gpu_particles_arena_invalidate */
 #include "../system/mpi_alltoallv_typed.h"   /* int-overflow-safe MPI_Alltoallv wrapper */
 #include "let_data.h"
+#include "let_wire_codec.h"   /* the record encoding, shared with the device install */
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 
 #include "gravtree_opening.h"   /* shared opening predicate (cell/AABB variant) */
@@ -99,7 +100,6 @@ static double let_node_len_over_tree_lifetime(int no, double len)
  * nextnode equal to LET_WIRE_EXIT means "leave this foreign subtree", which the
  * receiver maps to the local topleaf's continuation (topleaf_sibling).  Distinct
  * from any valid wire index (>= 0) and from the encoded terminators (< BASE). */
-#define LET_WIRE_EXIT  (-2)
 
 
 /* ----------------------------------------------------------------------
@@ -1035,53 +1035,6 @@ static void let_fill_particle_src(int p_idx, moment_particle_src<MyFloat> *src_o
 
 }
 
-/* What a single-particle leaf's own values determine.  The constants are written here by the pack for
- * every synthesized leaf; the full list is what a compact LEAF record leaves out and its receiver restores,
- * and what the sender checks before sending a leaf compact.  apply(field, value) assigns (the pack, the
- * decoder) or compares (the sender's check); the one list serves all three, so they cannot drift apart. */
-template <class V, class R>
-static void let_leaf_constant_fields(V &v, R &w)
-{
-    v.apply(w.leaf_tag, (int) LET_LEAF_TAG_REAL_LEAF);
-    v.apply(w.node.len, (MyFloat) 0);   /* zero size -- never opens, always treated as multipole */
-    v.apply(w.node.u.d.bitflags, (unsigned int)(1u << BITFLAG_MULTIPLEPARTICLES));
-    v.apply(w.node.N_part, (long) 1);
-    v.apply(w.node.Ti_current, (integertime) All.Ti_Current);
-}
-template <class V, class R>
-static void let_leaf_derived_fields(V &v, R &w)
-{
-    let_leaf_constant_fields(v, w);
-    /* the centre of mass, as the moment computes it for one particle at the leaf's position */
-    const MyFloat m = w.node.u.d.mass;
-    const Vec3<MyFloat> c = w.node.center;
-    v.apply(w.node.u.d.s, (m > 0) ? (Vec3<MyFloat>)((m * c) / m) : c);
-    /* the sink fields of a particle that carries no sink, as the moment leaves them */
-#ifdef SINK_PHOTONMOMENTUM
-    v.apply(w.node.sink_lum, (MyFloat) 0);
-    v.apply(w.node.sink_lum_grad, Vec3<MyFloat>{0, 0, 1});
-#endif
-#ifdef SINK_CALC_DISTANCES
-    v.apply(w.node.sink_mass, (MyFloat) 0);
-    v.apply(w.node.sink_pos, Vec3<MyFloat>{0, 0, 0});
-#if defined(SINK_NODE_MOTION_TRACKED)
-    v.apply(w.node.sink_vel, Vec3<MyFloat>{0, 0, 0});
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-    v.apply(w.node.sink_acc, Vec3<MyFloat>{0, 0, 0});
-#endif
-#if defined(SINK_NODE_MOTION_TRACKED)
-    v.apply(w.node.N_SINK, (int) 0);
-#endif
-#endif
-}
-struct let_leaf_assign {
-    template <class T> void apply(T &field, const T &value) {field = value;}
-};
-struct let_leaf_matches {
-    int ok;
-    template <class T> void apply(const T &field, const T &value) {if(memcmp(&field, &value, sizeof(T)) != 0) {ok = 0;}}
-};
 
 /* Emit ONE particle's leaf wire from an already-gathered source POD. */
 static void let_emit_particle_leaf_from_src(int p_idx, const moment_particle_src<MyFloat> *src_in,
@@ -1115,7 +1068,7 @@ static void let_emit_particle_leaf_from_src(int p_idx, const moment_particle_src
     w->node.u.d.nextnode = sib_terminator_sentinel;
     w->node.u.d.father   = -1;  /* foreign nodes have no father in OUR tree */
     let_leaf_assign set;
-    let_leaf_constant_fields(set, *w);   /* tag, size, flags, count, build time */
+    let_leaf_constant_fields(set, *w, (integertime) All.Ti_Current);   /* tag, size, flags, count, build time */
     w->extnode.Ti_lastkicked = All.Ti_Current;
     w->extnode.Flag = 0;
 
@@ -2021,121 +1974,8 @@ static int let_relabel_subtree(struct LETPackContext *pk, struct LETNodeWire *bu
  * new NODE or extNODE field that a walk, the drift or the GPU prediction reads on an imported node
  * must be added here, or it arrives as zero.
  * ---------------------------------------------------------------------- */
-enum {LET_WIRE_KIND_FULL = 1, LET_WIRE_KIND_LEAF = 2};
-
-struct let_wire_writer {
-    unsigned char *p;
-    template <class T> void field(const T &x) {memcpy(p, &x, sizeof(T)); p += sizeof(T);}
-};
-struct let_wire_sizer {
-    size_t n;
-    template <class T> void field(const T &) {n += sizeof(T);}
-};
-struct let_wire_reader {
-    const unsigned char *p, *end;
-    int bad;
-    template <class T> void field(T &x)
-    {
-        if(bad || (size_t)(end - p) < sizeof(T)) {bad = 1; return;}
-        memcpy(&x, p, sizeof(T)); p += sizeof(T);
-    }
-};
-
-/* The fields a record of this kind carries, in wire order. */
-template <class C, class R>
-static void let_wire_fields(C &c, R &w, int kind)
-{
-    const int full = (kind == LET_WIRE_KIND_FULL);
-    c.field(w.node.center);
-    if(full) {c.field(w.node.len); c.field(w.node.u.d.s);}
-    c.field(w.node.u.d.mass);
-    if(full) {c.field(w.node.u.d.bitflags);}
-    c.field(w.node.u.d.sibling);
-    c.field(w.node.u.d.nextnode);
-    if(full) {c.field(w.node.Ti_current); c.field(w.node.N_part);}
-    c.field(w.node.maxsoft);
-#if defined(GRAVTREE_CALCULATE_GAS_MASS_IN_NODE)
-    c.field(w.node.gasmass);
-#endif
-#ifdef RT_USE_GRAVTREE
-    c.field(w.node.stellar_lum);
-#ifdef CHIMES_STELLAR_FLUXES
-    c.field(w.node.chimes_stellar_lum_G0);
-    c.field(w.node.chimes_stellar_lum_ion);
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-    c.field(w.node.rt_source_lum_s);
-    c.field(w.extnode.rt_source_lum_vs);
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-    if(full) {c.field(w.node.sink_lum); c.field(w.node.sink_lum_grad);}
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    c.field(w.node.cr_injection);
-#endif
-#ifdef SINK_CALC_DISTANCES
-    if(full) {c.field(w.node.sink_mass); c.field(w.node.sink_pos);}
-#if defined(SINK_NODE_MOTION_TRACKED)
-    if(full) {c.field(w.node.sink_vel);}
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-    if(full) {c.field(w.node.sink_acc);}
-#endif
-#if defined(SINK_NODE_MOTION_TRACKED)
-    if(full) {c.field(w.node.N_SINK);}
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    c.field(w.node.MaxFeedbackVel);
-#endif
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    c.field(w.node.tidal_tensorps_prevstep);
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-    c.field(w.node.s_dm);
-    c.field(w.node.mass_dm);
-    c.field(w.extnode.vs_dm);
-#endif
-    c.field(w.extnode.vs);
-    c.field(w.extnode.vmax);
-    if(full) {c.field(w.leaf_tag); c.field(w.remote_id);}
-    c.field(w.leaf_type);
-    c.field(w.leaf_ags_zeta);
-    c.field(w.leaf_force_softening);
-#ifdef HERMITE_FOREIGN_SOURCE_TABLE
-    c.field(w.leaf_id);
-#endif
-}
-
-static size_t let_wire_record_bytes(int kind)
-{
-    struct LETNodeWire dummy;
-    memset(&dummy, 0, sizeof(dummy));
-    let_wire_sizer s = {0};
-    let_wire_fields(s, dummy, kind);
-    return s.n;
-}
-
-/* Decode one record into the form it is installed in: the whole record zeroed, padding included,
- * then the sent fields read back, then the values that are not sent.  Returns 0 on an unknown kind
- * or a record that runs past the end of its stream. */
-static int let_wire_decode(int kind, let_wire_reader &rd, struct LETNodeWire *w)
-{
-    memset(w, 0, sizeof(*w));
-    if(kind != LET_WIRE_KIND_FULL && kind != LET_WIRE_KIND_LEAF) {return 0;}
-    let_wire_fields(rd, *w, kind);
-    if(rd.bad) {return 0;}
-    /* Not sent, because no reader of an imported node uses them: father (an imported node has no
-     * father here); the momentum gathered since a kick and the kick time (read only behind the
-     * kicked bit, which no shipped record carries); the kernel-length and divergence bounds (drifted,
-     * read by nothing); Flag.  FULL records carry the sender's remote_id so targeted shortfall
-     * patching can request missing children in place; compact LEAF records leave remote_id = -1
-     * and restore derived leaf fields here. */
-    w->node.u.d.father = -1;
-    if(kind == LET_WIRE_KIND_LEAF) {w->remote_id = -1; let_leaf_assign set; let_leaf_derived_fields(set, *w);}
-    return 1;
-}
+/* Wire field list, record sizer, decoder, and link resolver live in let_wire_codec.h so the host
+ * and device LET installers share one single source of truth. */
 
 
 
@@ -2149,7 +1989,7 @@ static int let_wire_leaf_eligible(const struct LETNodeWire *w)
 {
     if(w->leaf_tag != LET_LEAF_TAG_REAL_LEAF) {return 0;}
     let_leaf_matches same = {1};
-    let_leaf_derived_fields(same, *w);
+    let_leaf_derived_fields(same, *w, (integertime) All.Ti_Current);
     return same.ok;
 }
 
@@ -3335,6 +3175,7 @@ template <class Sink>
 static int let_wire_decode_block(const struct let_decode_block &b, Sink &sink,
                                  int *bad_j = NULL, int *bad_sib = NULL, int *bad_next = NULL)
 {
+    const integertime ti_build = (integertime) All.Ti_Current;   /* an imported leaf's build time: now */
     let_wire_reader rd = {b.payload, b.end, 0};
     struct LETNodeWire batch[LET_DECODE_SOA_BATCH];
     for(int j0 = b.j0; j0 < b.j1; j0 += LET_DECODE_SOA_BATCH)
@@ -3345,18 +3186,13 @@ static int let_wire_decode_block(const struct let_decode_block &b, Sink &sink,
             const int j = j0 + q;
             struct LETNodeWire &rec = batch[q];
             if(bad_j) {*bad_j = j;}
-            if(!let_wire_decode(b.kinds[j], rd, &rec)) {return 0;}
-            int &sib = rec.node.u.d.sibling, &next = rec.node.u.d.nextnode;
-            const int sib_ok  = (sib == LET_WIRE_EXIT)  || (sib >= b.lo && sib < b.hi);
-            const int next_ok = (next == LET_WIRE_EXIT) || (next >= b.lo && next < b.hi);
-            if(!sib_ok || !next_ok)
+            if(!let_wire_decode(b.kinds[j], rd, &rec, ti_build)) {return 0;}
+            if(!let_wire_link_record(rec, b.lo, b.hi, b.exit_to, b.slot_base))
             {
-                if(bad_sib) {*bad_sib = sib;}
-                if(bad_next) {*bad_next = next;}
+                if(bad_sib) {*bad_sib = rec.node.u.d.sibling;}
+                if(bad_next) {*bad_next = rec.node.u.d.nextnode;}
                 return 0;
             }
-            sib  = (sib == LET_WIRE_EXIT)  ? b.exit_to : b.slot_base + sib;
-            next = (next == LET_WIRE_EXIT) ? b.exit_to : b.slot_base + next;
         }
         sink.put_batch(b.slot_base + j0, batch, bn);
     }
@@ -3438,7 +3274,9 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
                                        const int *foreign_slot_prefix)
 {
     /* Pass 1: validate sender metadata, build a compact list of nonempty senders, plan each
-     * nonempty sender's stream into blocks in parallel, and decode directly without flattening. */
+     * nonempty sender's stream into blocks in parallel, and install on the device
+     * (GPU_TREE_PASSES_ON_DEVICE) or directly on the host without flattening. */
+    size_t recv_units_total = 0;   /* the receive buffer's extent, in stream units */
     {
         struct let_active_sender {
             int r, rcount, runits, hcount, slot_base, bad;
@@ -3493,6 +3331,7 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
             fflush(stdout);
             return LET_UNPACK_INTERNAL;
         }
+        recv_units_total = unit_off;
         if(hdr_scan != recv_hdr_count_total)
         {
             printf("LET install: %d subtree headers received but the senders' counts add to %d, on rank %d; stopping.\n",
@@ -3581,8 +3420,43 @@ extern "C" let_exchange_status_t let_unpack_and_install(const unsigned char *rec
                     fflush(stdout);
                     return LET_UNPACK_INTERNAL;
                 }
-                let_install_sink sink = {mirror};
-                const long long bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
+                long long bad = -2;
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+                /* On the device where the tree passes run there: flatten planned blocks as offsets into the
+                 * receive buffer, which the device copies once for the pass and frees after it. */
+                try
+                {
+                    std::vector<struct let_install_block> dev_blocks;
+                    dev_blocks.reserve((size_t) total_blocks);
+                    for(int a = 0; a < n_active; a++)
+                    {
+                        for(const struct let_decode_block &b : sender_blocks[(size_t) a])
+                        {
+                            dev_blocks.push_back({(long long)(b.kinds - recv_buf), (long long)(b.payload - recv_buf), (long long)(b.end - recv_buf),
+                                                  b.sender, b.rcount, b.j0, b.j1, b.slot_base, b.lo, b.hi, b.exit_to});
+                        }
+                    }
+                    bad = gpu_let_install_blocks(recv_buf, recv_units_total * LET_WIRE_UNIT_BYTES, dev_blocks.data(), (int) dev_blocks.size(),
+                                                 (integertime) All.Ti_Current, (int) let_wire_record_bytes(LET_WIRE_KIND_FULL),
+                                                 (int) let_wire_record_bytes(LET_WIRE_KIND_LEAF),
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+                                                 ForeignLeafIDCap,
+#else
+                                                 0,
+#endif
+                                                 g_foreign_remote_id.empty() ? NULL : g_foreign_remote_id.data(),
+                                                 (int) g_foreign_remote_id.size());
+                }
+                catch(const std::bad_alloc &)
+                {
+                    bad = -2;   /* fall back to host install */
+                }
+#endif
+                if(bad == -2)   /* the host install: no device pass asked for, or none could be had */
+                {
+                    let_install_sink sink = {mirror};
+                    bad = let_wire_decode_blocks_sharded(sender_blocks, sender_block_off, total_blocks, sink);
+                }
                 if(bad >= 0)
                 {
                     auto it = std::upper_bound(sender_block_off.begin(), sender_block_off.end(), bad);

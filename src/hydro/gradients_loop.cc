@@ -241,7 +241,7 @@ static void gradient_transport_writeback(int i, Passer &pass, const Out &out)
  * radiation slope limiters, and the cosmic-ray diffusion coefficients. Reads the cell's other,
  * already finished gradients (velocity, magnetic field) but writes none of them. */
 template <class Passer>
-static void gradient_transport_finalize(int i, Passer &pass, const struct gradient_slope_limiter_settings &limiter)
+static void gradient_transport_finalize(int i, Passer &pass, const struct gradient_slope_limiter_settings &limiter, int update_gas_and_ir_kappas = 1)
 {
 #ifdef COSMIC_RAY_FLUID
     for(int k = 0; k < N_CR_PARTICLE_BINS; k++) { construct_gradient(CellP[i].Gradients.CosmicRayPressure[k], i); }
@@ -256,8 +256,8 @@ static void gradient_transport_finalize(int i, Passer &pass, const struct gradie
 #endif
 
 #ifdef RADTRANSFER
+    rt_update_kappas_for_cell(i, update_gas_and_ir_kappas, P, CellP);
     for(int k_freq = 0; k_freq < N_RT_FREQ_BINS; k_freq++) {
-        CellP[i].Rad_Kappa[k_freq] = rt_kappa(i, k_freq, P, CellP);
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         double lambda = 1;
         if(CellP[i].Rad_E_gamma_Pred[k_freq] > 0) {
@@ -610,13 +610,61 @@ void TransportGradientsSpec::apply_active_writeback(const neighbor_loop_args& ar
 #endif
 }
 
+#ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
+extern void transport_gradients_evaluate_gpu(
+    struct particle_data *, struct gas_cell_data *,
+    int, int *, int, int64_t *, int *, int64_t,
+    int, struct transport_grad_pair_weight *, int64_t);
+#endif
+
 /* Recompute, for the active gas of the shared symmetric list (gizmo_sym_*, the
  * sub-steps' topology, with ghost values current), the transported-field
  * gradients and what derives from them (gradient_transport_finalize), from the
  * current transported values. Collective: every rank calls it on every sub-step. */
-void hydro_transport_gradients_refresh(int n_rows)
+void hydro_transport_gradients_refresh(int n_rows, int transport_sub,
+                                       struct transport_grad_pair_weight *grad_weights,
+                                       int64_t grad_weight_pairs)
 {
     if(!gizmo_sym_any_active_global) {return;}   /* the same answer on every rank */
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+    const int update_gas_and_ir_kappas = 1;
+#else
+    const int update_gas_and_ir_kappas = (transport_sub == 0) ? 1 : 0;
+#endif
+#ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
+    if(n_rows > 0) {
+        const int64_t csr_pairs_now = (n_rows == gizmo_sym_num_active)
+            ? gizmo_sym_neighbor_list.total_pairs
+            : gizmo_sym_neighbor_list.offsets[n_rows];
+        transport_gradients_evaluate_gpu(P, CellP, NumPart,
+                                         gizmo_sym_active_indices, n_rows,
+                                         gizmo_sym_neighbor_list.offsets,
+                                         gizmo_sym_neighbor_list.neighbors,
+                                         csr_pairs_now, transport_sub,
+                                         grad_weights, grad_weight_pairs);
+#if defined(RADTRANSFER) || (defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE))
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
+        for(int aa = 0; aa < n_rows; aa++) {
+            const int i = gizmo_sym_active_indices[aa];
+#ifdef RADTRANSFER
+            rt_update_kappas_for_cell(i, update_gas_and_ir_kappas, P, CellP);
+#endif
+#if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_DIFFUSION_SIMPLE_DEVICE)
+            for(int k = 0; k < N_CR_PARTICLE_BINS; k++) { CellP[i].CosmicRayDiffusionCoeff[k] = 0; }
+            if(CellP[i].Density > 0 && P[i].Mass > 0) {
+                CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(i, P, CellP);
+            }
+#endif
+        }
+#else
+        (void)update_gas_and_ir_kappas;
+#endif
+    }
+    return;
+#else
+    (void)grad_weights; (void)grad_weight_pairs;
     g_transport_grad_passer.resize((size_t)(n_rows > 0 ? n_rows : 1));
     struct transport_gradient_passer *passer = g_transport_grad_passer.data();
 #ifdef _OPENMP
@@ -649,8 +697,9 @@ void hydro_transport_gradients_refresh(int n_rows)
 #else
         const struct gradient_slope_limiter_settings limiter = {0, 0, 0, 0, 0};   /* no limiter acts on these fields */
 #endif
-        gradient_transport_finalize(i, passer[aa], limiter);
+        gradient_transport_finalize(i, passer[aa], limiter, update_gas_and_ir_kappas);
     }
+#endif /* TRANSPORT_GRADIENTS_DIRECT_FASTPATH */
 }
 
 void hydro_transport_gradients_release(void)

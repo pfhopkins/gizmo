@@ -51,8 +51,17 @@
  *
  * The fences are required, not decorative: the device work ahead of these passes has to land before
  * the host touches the same managed pages, and the host's writes have to be visible to the device
- * passes that follow. */
-using GxTreeHostRange = Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>;
+ * passes that follow.
+ *
+ * GPU_TREE_PASSES_ON_DEVICE=1 (a machine choice, set in a SYSTYPE block) runs both on the default
+ * execution space instead: where the node pages live on the device (GPU_TREE_NODE_ARRAYS_PLACEMENT=2), a
+ * host pass between two device passes moves every page of the arrays across and back,
+ * which costs more than the pass. */
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+using GxTreeResetRange = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
+#else
+using GxTreeResetRange = Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>;
+#endif
 #include "gpu_topology_finalize.h"
 #include "forcetree.h"
 
@@ -102,10 +111,10 @@ extern "C" int gpu_topology_finalize_father(int n)
         bitflags_soa[k] = 0u;
     });
     Kokkos::fence();
-    Kokkos::parallel_for("topo_father_init_parts", GxTreeHostRange(0, tree_slots), KOKKOS_LAMBDA(int i) {
+    Kokkos::parallel_for("topo_father_init_parts", GxTreeResetRange(0, tree_slots), KOKKOS_LAMBDA(int i) {
         Father_uvm[i] = -1;
     });
-    Kokkos::fence();   /* the device passes below must see the host writes */
+    Kokkos::fence();   /* the device passes below must see these writes */
     gizmo_gpu_check_last_error("topo_father_init", n);
 
     /* Main pass: one thread per internal node.  For each occupied child slot,
@@ -249,7 +258,7 @@ extern "C" int gpu_node_reset_ephemeral(int n)
     struct extNODE *Extnodes_uvm = Extnodes_base;
 
     Kokkos::fence();
-    Kokkos::parallel_for("node_reset_ephemeral", GxTreeHostRange(0, n), KOKKOS_LAMBDA(int k) {
+    Kokkos::parallel_for("node_reset_ephemeral", GxTreeResetRange(0, n), KOKKOS_LAMBDA(int k) {
         /* k is the SoA index; absolute Nodes[] index is All.TreeNodeIndexBase + k.
          * Nodes_base/Extnodes_base are the unshifted arrays (Nodes ==
          * Nodes_base - All.TreeNodeIndexBase), so we index directly with k. */
@@ -459,16 +468,17 @@ extern "C" void *gpu_tree_alloc_bytes(size_t bytes, const char *label)
     return ptr;
 }
 
-/* The tree arrays built and installed mostly on the host (Nodes, Extnodes and the imported-leaf sidecars; device drift and moment
-   kernels also update them):
-   with GPU_TREE_HOST_ARRAYS_HOST_PREFERRED their pages prefer host memory, the device mapped in, so the host's writes stop pulling
-   pages back from the GPU. The arrays the device walk reads (Nextnode and the tree's device mirror) are allocated elsewhere. */
+/* The tree's node arrays (Nodes, Extnodes and the imported-leaf sidecars), which the tree build, the import install, the drift and
+   moment passes and the host walks all write or read: GPU_TREE_NODE_ARRAYS_PLACEMENT says where their pages prefer to live on a GPU
+   with managed memory -- 0 no hint, 1 host (device mapped in), 2 device (host mapped in); a machine choice, set in a SYSTYPE block.
+   The arrays the device walk reads (Nextnode and the tree's device mirror) are allocated elsewhere (GPU_TREE_STORAGE_PLACEMENT). */
+#ifndef GPU_TREE_NODE_ARRAYS_PLACEMENT
+#define GPU_TREE_NODE_ARRAYS_PLACEMENT 0
+#endif
 extern "C" void *gpu_tree_alloc_host_built_bytes(size_t bytes, const char *label)
 {
     void *ptr = gpu_tree_alloc_bytes(bytes, label);
-#if defined(GPU_TREE_HOST_ARRAYS_HOST_PREFERRED) && GPU_TREE_HOST_ARRAYS_HOST_PREFERRED
-    if(ptr) {gizmo_gpu_place_shared(ptr, bytes, 1, label ? label : "tree arrays the host builds");}
-#endif
+    if(ptr) {gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_NODE_ARRAYS_PLACEMENT, label ? label : "tree node arrays");}
     return ptr;
 }
 

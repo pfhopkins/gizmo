@@ -727,7 +727,8 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                                   struct particle_data *dst_P,
                                                   struct gas_cell_data *dst_CellP,
                                                   const int *recv_count, const int *recv_disp,
-                                                  const struct ghost_compact_record *rec)
+                                                  const struct ghost_compact_record *rec,
+                                                  const int *recv_target_slots = NULL)
 {
     /* rec, when given, carries only a compact record per slot (a value refresh of a few
        fields of gas cells): packed by rec->pack, always received into staging and
@@ -808,6 +809,7 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
         long long mine[3] = {longest_run, carried * (long long) slot_bytes, short_local};
         long long most[3] = {0, 0, 0};
         MPI_Allreduce(mine, most, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        if(most[0] == 0 && !short_any) {return;}   /* nothing to send or receive on any rank */
         rounds = (int) ((most[0] + slots_per_peer - 1) / slots_per_peer);
         if(rounds < 1) {rounds = 1;}
         heaviest_rank_bytes = most[1];
@@ -928,7 +930,9 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
 #pragma omp for schedule(static) nowait
 #endif
                 for(int k = 0; k < round_recv_count[t]; k++)
-                    {rec->unpack(slot_base + round_recv_disp[t] + k, recv_rec + (size_t) (staged_disp[t] + k) * rb);}
+                    {const int dst_slot = recv_target_slots ? recv_target_slots[round_recv_disp[t] + k]
+                                                            : (slot_base + round_recv_disp[t] + k);
+                     rec->unpack(dst_slot, recv_rec + (size_t) (staged_disp[t] + k) * rb);}
             }
             myfree(recv_rec);
             myfree(send_rec);
@@ -1963,7 +1967,8 @@ static inline void ghost_refresh_make_device_visible(int ghost_base, int ghost_c
     (void)ghost_base; (void)ghost_count;
 }
 
-static int ghost_refresh_values_with(const struct ghost_compact_record *rec)
+static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
+                                     ghost_slot_predicate_fn pred = NULL, const void *pred_ctx = NULL)
 {
     /* Fail-closed guards (production callers fall back to full cleanup+reimport).
        A non-NULL ghost_send_home_idx already implies an import happened with no
@@ -1987,10 +1992,45 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec)
         if(rec && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
     }
     /* The transport below is collective, and so is the caller's fallback (a
-       cleanup + re-import): every rank refreshes or none does. */
-    int any_failed = (rc != GHOST_REFRESH_OK) ? 1 : 0, any_failed_global = any_failed;
-    MPI_Allreduce(&any_failed, &any_failed_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(any_failed_global) {return (rc != GHOST_REFRESH_OK) ? rc : GHOST_REFRESH_FAIL_ON_PEER;}
+       cleanup + re-import): every rank refreshes or none does. Also agree
+       collectively on filtered vs unfiltered in the same allreduce (zero extra
+       collectives). */
+    int flags_local[2] = {(rc != GHOST_REFRESH_OK) ? 1 : 0, (rec && pred) ? 0 : 1};
+    int flags_global[2] = {flags_local[0], flags_local[1]};
+    MPI_Allreduce(flags_local, flags_global, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(flags_global[0]) {return (rc != GHOST_REFRESH_OK) ? rc : GHOST_REFRESH_FAIL_ON_PEER;}
+
+    if(flags_global[1] == 0) {
+        static std::vector<int> sub_send_count, sub_send_disp, sub_recv_count, sub_recv_disp;
+        static std::vector<int> sub_send_home_idx, sub_recv_target_slots;
+        sub_send_count.assign((size_t)NTask, 0); sub_send_disp.assign((size_t)NTask, 0);
+        sub_recv_count.assign((size_t)NTask, 0); sub_recv_disp.assign((size_t)NTask, 0);
+        sub_send_home_idx.clear(); sub_recv_target_slots.clear();
+        int send_sub_tot = 0, recv_sub_tot = 0;
+        for(int t = 0; t < NTask; t++) {
+            sub_send_disp[(size_t)t] = send_sub_tot;
+            const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
+            for(int k = 0; k < sc; k++) {
+                const int j = ghost_send_home_idx[sd + k];
+                if(j >= 0 && pred(j, pred_ctx)) {sub_send_home_idx.push_back(j); sub_send_count[(size_t)t]++; send_sub_tot++;}
+            }
+            sub_recv_disp[(size_t)t] = recv_sub_tot;
+            const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
+            for(int k = 0; k < rc_t; k++) {
+                const int g_slot = NumPart_before_ghost + rd + k;
+                if(pred(g_slot, pred_ctx)) {sub_recv_target_slots.push_back(g_slot); sub_recv_count[(size_t)t]++; recv_sub_tot++;}
+            }
+        }
+        const int send_list_current = (send_sub_tot > 0) ? gx_certify_send_list_current(sub_send_home_idx.data(), send_sub_tot, All.Ti_Current) : 0;
+        gx_pack_and_forward_particle_exchange(sub_send_home_idx.empty() ? NULL : sub_send_home_idx.data(),
+                                              sub_send_count.data(), sub_send_disp.data(),
+                                              &P[NumPart_before_ghost], &CellP[NumPart_before_ghost],
+                                              sub_recv_count.data(), sub_recv_disp.data(),
+                                              rec, sub_recv_target_slots.empty() ? NULL : sub_recv_target_slots.data());
+        if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
+        ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+        return GHOST_REFRESH_OK;
+    }
 
     int ns = ghost_send_home_count;
     /* Re-pack current owner values via the SAME transport import uses, in the SAME
@@ -2012,6 +2052,11 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec)
 }
 int ghost_refresh_values(void) {return ghost_refresh_values_with(NULL);}
 int ghost_refresh_values_compact(const struct ghost_compact_record *rec) {return ghost_refresh_values_with(rec);}
+int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec,
+                                          ghost_slot_predicate_fn pred, const void *ctx)
+{
+    return ghost_refresh_values_with(rec, pred, ctx);
+}
 
 /* Import-epoch accessor (see g_ghost_provenance_epoch): read by the hydro
    corridor, which fast-paths a value-refresh only when the live pool's epoch

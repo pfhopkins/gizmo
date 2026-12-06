@@ -46,7 +46,10 @@
 #include "gpu_gravity_tree.h"
 #include "../mesh/ghost_writeback.h"   /* ghost_get_num_local: the rank's own element count */
 #include "forcetree.h"
-#include "../core/timestep_functions.h"   /* dilation, for the motion bound */
+#include "../core/timestep_functions.h"   /* dilation, for the motion bound; particle_radius_growth_rate */
+#include "ags_functions.h"                /* particle_radius_drifts_with_divergence_P */
+#include "../mesh/nlr_radius_policy.h"    /* force_hmax_per_type_radius */
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 
 
 /* Atomic max for MyFloat via 64-bit CAS (MyFloat = double in GIZMO typedefs). */
@@ -105,6 +108,22 @@ void gpu_force_update_release(void)
         g_force_update_scratch = NULL;
         g_force_update_scratch_cap = 0;
     }
+}
+
+/* Raise *addr to val if val is larger; 1 if it did.  The host's atomic_max_double, on the device. */
+KOKKOS_INLINE_FUNCTION static int
+gpu_atomic_raise_myfloat(MyFloat* addr, MyFloat val)
+{
+    uint64_t val_bits, old_bits;
+    memcpy(&val_bits, &val, sizeof(MyFloat));
+    MyFloat old = *addr;
+    while(val > old) {
+        memcpy(&old_bits, &old, sizeof(MyFloat));
+        const uint64_t prev = Kokkos::atomic_compare_exchange(reinterpret_cast<uint64_t*>(addr), old_bits, val_bits);
+        if(prev == old_bits) {return 1;}
+        memcpy(&old, &prev, sizeof(MyFloat));
+    }
+    return 0;
 }
 
 /* =========================================================================
@@ -485,3 +504,270 @@ finish_mpi:
 }
 
 
+
+
+/* =========================================================================
+ * gpu_force_update_hmax_local -- the local part of force_update_hmax on the device.
+ *
+ * The host form drifts each active element's chain of parent nodes up to the first node already current, then
+ * raises the chain's kernel-length bands (scalar hmax, divVmax, the six per-type bands) while they grow, listing
+ * each top-level node reached.  Here the same three steps run on the device, so the host writes none of those
+ * node pages between device updates:
+ *   1. claim: each chain, up to its first node current at this time, is listed once (a node stamped by another
+ *      lane is that lane's from there up) -- the set the host's serial drift visits;
+ *   2. the listed nodes brought current by the device drift (gpu_device_node_list_bring_current), the same
+ *      per-node arithmetic as the host's force_drift_node;
+ *   3. the band raise with atomics, and the changed top-level nodes listed once (an atomic stamp).
+ * After the exchange, gpu_force_update_hmax_release publishes the claimed nodes' mirrors again, so they carry the
+ * raised bands (local and remote) as the host route's later publication of the nodes it drifted would.
+ * The bands are maxima, so the result does not depend on the order the lanes run in; the changed-node list is a
+ * set, and every reader of it (the pack, the exchange, the apply) is order-independent.
+ * ========================================================================= */
+static char *g_hmax_update_scratch = NULL;
+static int *g_hmax_claim_list = NULL;   /* in the scratch: the claimed (drifted) nodes, published at release */
+static int g_hmax_claim_n = 0;
+
+/* One of the tree passes GPU_TREE_PASSES_ON_DEVICE moves (a machine choice, set in a SYSTYPE block); never on a host backend. */
+extern "C" int gpu_force_update_hmax_available(void)
+{
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    return gizmo_gpu_default_space_is_host() ? 0 : 1;
+#else
+    return 0;
+#endif
+}
+
+/* After the exchange: publish the claimed nodes' mirrors from their canonical state, which now holds the local raise and
+   the other ranks' changes -- what the host route's later publication of the nodes it drifted gives -- then free. */
+extern "C" void gpu_force_update_hmax_release(void)
+{
+    if(g_hmax_claim_n > 0 && gpu_device_node_list_publish(g_hmax_claim_list, g_hmax_claim_n, All.TreeNodeIndexBase, gpu_gravity_tree_capacity()) != 0)
+    {
+        printf("Task=%d force_update_hmax (device): the updated nodes' mirrors could not be published\n", ThisTask); fflush(stdout);
+        endrun(929712);
+    }
+    g_hmax_claim_list = NULL; g_hmax_claim_n = 0;
+    DomainList = NULL;
+    if(g_hmax_update_scratch) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_hmax_update_scratch); g_hmax_update_scratch = NULL;}
+}
+
+extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_records)
+{
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+
+    /* the device drift and the mirror it publishes need the walk's mirror of the tree */
+    const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    if(!soa || !soa->len || !soa->node_ti || !soa->s || !soa->node_vs || !soa->bitflags || !soa->hmax || !soa->vmax) {return 1;}
+    const int n_active = (int) ActiveParticleList.size();
+    const int ntop = (NTopleaves > 0) ? NTopleaves : 1;
+    const int n_alloc = (n_active > 0) ? n_active : 1;
+    const integertime ti_now = gizmo_host_ti_current();
+    /* The claim list never needs more than the local node count; below it, the active count times a depth ordinary
+       trees stay under.  A longer chain overflows it, and the update then takes the host form, before any node has
+       changed. */
+    const size_t claim_depth = 48;
+    size_t claim_cap = (size_t) n_alloc * claim_depth;
+    if(claim_cap > (size_t) Numnodestree) {claim_cap = (size_t) Numnodestree;}
+    if(claim_cap < 1) {claim_cap = 1;}
+    const size_t rec_bytes = reach_records ? (size_t) n_alloc * sizeof(struct gpu_hmax_reach_record) : 0;
+    /* Every node the raise grows goes on a second list (repeats allowed), so its mirror is repaired like a node the host drifted
+       (the node dirty set).  Same bound as the claim list; a longer one marks the set unsafe and the next repair sweeps. */
+    const size_t raised_cap = claim_cap;
+    /* changed-node list, its count, the active list, claim cursor + overflow flag, the claim list, raised cursor + overflow flag,
+       the raised list */
+    const size_t int_bytes = ((size_t) ntop + 1 + (size_t) n_alloc + 2 + claim_cap + 2 + raised_cap) * sizeof(int);
+    char *scratch = (char *) gizmo_gpu_alloc_shared(rec_bytes + int_bytes, "hmax_update_scratch");
+    if(!scratch) {return 1;}
+    struct gpu_hmax_reach_record *records_dev = (struct gpu_hmax_reach_record *) scratch;
+    int *domain_list_dev  = (int *) (scratch + rec_bytes);
+    int *domain_count_dev = domain_list_dev + ntop;
+    int *active_dev       = domain_count_dev + 1;
+    int *flags_dev        = active_dev + n_alloc;
+    int *claim_list_dev   = flags_dev + 2;
+    int *raised_flags_dev = claim_list_dev + claim_cap;
+    int *raised_list_dev  = raised_flags_dev + 2;
+    domain_count_dev[0] = 0;
+    flags_dev[0] = flags_dev[1] = 0;
+    raised_flags_dev[0] = raised_flags_dev[1] = 0;
+    if(n_active > 0) {memcpy(active_dev, ActiveParticleList.data(), (size_t) n_active * sizeof(int));}
+
+    gpu_particles_arena_set_site("gpu_force_update_hmax");
+    gpu_particles_arena_acquire(NumPart, P, CellP);
+    struct particle_data *Pp = gpu_particles_arena_P();
+    int            *Fa = Father;
+    struct NODE    *No = Nodes;
+    struct extNODE *Ex = Extnodes;
+
+    /* 1. claim the chains */
+    GlobFlag++;
+    const int gclaim = GlobFlag;
+    const int claim_cap_i = (int) claim_cap;
+    {
+        int *claim_cursor = flags_dev, *claim_overflow = flags_dev + 1, *claim_list = claim_list_dev;
+        const int *act = active_dev;
+        const integertime ti = ti_now;
+        Kokkos::parallel_for("gpu_hmax_claim_chains", n_active, KOKKOS_LAMBDA(const int idx) {
+            const int i = act[idx];
+            if(!(Pp[i].Mass > 0)) {return;}
+            int no = Fa[i];
+            while(no >= 0) {
+                if(No[no].Ti_current == ti) {break;}
+                if(Kokkos::atomic_exchange(&Ex[no].Flag, gclaim) == gclaim) {break;}
+                const int slot = Kokkos::atomic_fetch_add(claim_cursor, 1);
+                if(slot < claim_cap_i) {claim_list[slot] = no;}
+                else {Kokkos::atomic_store(claim_overflow, 1);}
+                no = No[no].u.d.father;
+            }
+        });
+        Kokkos::fence();
+        gizmo_gpu_check_last_error("gpu_hmax_claim_chains", n_active);
+    }
+    if(flags_dev[1]) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch); return 1;}   /* nothing has changed yet */
+    g_hmax_update_scratch = scratch;
+    g_hmax_claim_list = claim_list_dev;
+    g_hmax_claim_n = flags_dev[0];
+    DomainList = domain_list_dev;
+    DomainNumChanged = 0;
+    const int n_claimed = flags_dev[0];
+
+    /* 2. bring the claimed nodes current.  A list the drift could not take is answered by the full sweep, which brings
+          every node the list would have and more (as in the tree update).  Not by the host form: nodes may already have
+          changed.  Only if the sweep fails too does the run stop, and this rank still joins the exchange with nothing to send. */
+    if(gpu_device_node_list_bring_current(claim_list_dev, n_claimed, All.TreeNodeIndexBase, gpu_gravity_tree_capacity(), ti_now) != 0
+       && gpu_force_drift_nodes(ti_now) != 0)
+    {
+        printf("Task=%d force_update_hmax (device): the active chains could not be brought current\n", ThisTask); fflush(stdout);
+        endrun(929711);
+        return 0;
+    }
+
+    /* 3. raise the bands */
+    GlobFlag++;
+    const int gband = GlobFlag;
+    {
+        const int *act = active_dev;
+        int *dlist = domain_list_dev, *dcount = domain_count_dev;
+        int *raised_cursor = raised_flags_dev, *raised_overflow = raised_flags_dev + 1, *raised = raised_list_dev;
+        const int raised_cap_i = (int) raised_cap;
+        struct gpu_hmax_reach_record *rec = reach_records ? records_dev : NULL;
+        const double max_kernel_radius = (double) All.MaxKernelRadius;
+        Kokkos::parallel_for("gpu_hmax_raise_bands", Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>>(0, n_active, Kokkos::ChunkSize(1)),
+                             KOKKOS_LAMBDA(const int idx) {
+            const int i = act[idx];
+            if(!(Pp[i].Mass > 0)) {if(rec) {rec[idx].valid = 0;} return;}
+            const double divVel = particle_radius_growth_rate(i, Pp);
+            const int per_type_band = (int) Pp[i].Type;
+            const double per_type_htmp = force_hmax_per_type_radius(Pp[i], max_kernel_radius);
+#if defined(ADAPTIVE_GRAVSOFT_FORALL)
+            volatile int scalar_eligible = 1;
+            const double kernrad_temp = (Pp[i].Type == 0) ? (double) Pp[i].KernelRadius : (double) Pp[i].AGS_KernelRadius;
+            const double htmp = DMIN(kernrad_temp, max_kernel_radius);
+#else
+            volatile int scalar_eligible = (Pp[i].Type == 0);
+            const double htmp = (Pp[i].Type == 0) ? DMIN((double) Pp[i].KernelRadius, max_kernel_radius) : 0.0;
+#endif
+            volatile int divv_eligible = particle_radius_drifts_with_divergence_P(i, Pp);
+            int no = Fa[i];
+            while(no >= 0) {
+                /* as the host form: climb only while something grows */
+                const int per_type_grew = gpu_atomic_raise_myfloat(&Ex[no].hmax_per_type[per_type_band], (MyFloat) per_type_htmp);
+                int scalar_grew = scalar_eligible ? gpu_atomic_raise_myfloat(&Ex[no].hmax, (MyFloat) htmp) : 0;
+                if(divv_eligible && gpu_atomic_raise_myfloat(&Ex[no].divVmax, (MyFloat) divVel)) {scalar_grew = 1;}
+                if(!(scalar_grew || per_type_grew)) {break;}
+                {
+                    const int slot = Kokkos::atomic_fetch_add(raised_cursor, 1);
+                    if(slot < raised_cap_i) {raised[slot] = no;}
+                    else {Kokkos::atomic_store(raised_overflow, 1);}
+                }
+                if(No[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {
+                    if(Kokkos::atomic_exchange(&Ex[no].Flag, gband) != gband) {
+                        const int slot = Kokkos::atomic_fetch_add(dcount, 1);
+                        if(slot < ntop) {dlist[slot] = no;}
+                    }
+                    break;
+                }
+                no = No[no].u.d.father;
+            }
+            if(rec) {
+                int leaf = Fa[i];
+                while(leaf >= 0 && !(No[leaf].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) {leaf = No[leaf].u.d.father;}
+                rec[idx].reach = per_type_htmp;
+                rec[idx].growth = divv_eligible ? divVel : 0.0;
+                rec[idx].leaf_node = leaf;
+                rec[idx].valid = 1;
+            }
+        });
+        Kokkos::fence();
+        gizmo_gpu_check_last_error("gpu_hmax_raise_bands", n_active);
+    }
+    /* the raised nodes join the node dirty set (one claim per node), whose repair republishes their mirrors from the canonical
+       nodes; a list that overflowed leaves the set unsafe, which the repair answers with a whole-tree sweep */
+    {
+        const int n_raised = (raised_flags_dev[0] < (int) raised_cap) ? raised_flags_dev[0] : (int) raised_cap;
+        for(int k = 0; k < n_raised; k++) {gpu_node_dirty_claim(raised_list_dev[k]);}
+        if(raised_flags_dev[1]) {gpu_node_dirty_mark_unsafe();}
+    }
+    DomainNumChanged = domain_count_dev[0];
+    if(DomainNumChanged > ntop)
+    {
+        printf("Task=%d force_update_hmax (device): %d changed top-level nodes exceeds the %d-entry list\n", ThisTask, DomainNumChanged, ntop);
+        fflush(stdout);
+        DomainNumChanged = ntop;
+        endrun(929713);
+    }
+    /* the records, one contiguous copy to the host */
+    if(reach_records && n_active > 0)
+    {
+        Kokkos::View<struct gpu_hmax_reach_record *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> to(reach_records, (size_t) n_active);
+        Kokkos::View<const struct gpu_hmax_reach_record *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> from(records_dev, (size_t) n_active);
+        Kokkos::deep_copy(to, from);
+    }
+    return 0;
+}
+
+
+/* =========================================================================
+ * gpu_refresh_hmax_per_type -- the per-type bands of a fresh tree (or a moment refresh) on the device.
+ *
+ * The host form (force_refresh_hmax_per_type_host) zeroes every local node's six bands, seeds each local element's
+ * radius into its parent and takes the maximum bottom-up.  Here: zero, then each element raises its band up its chain
+ * of local nodes while it grows -- an element that stops at a node finds a value at least its own there, and the lane
+ * that put it there carries it on up -- which gives every node the same maximum over the elements below it (a
+ * maximum is exact, whatever the order).  The radius is the shared one, force_hmax_per_type_radius.
+ * 0 = done; 1 = not taken (the caller runs the host form; nothing has changed).
+ * ========================================================================= */
+extern "C" int gpu_refresh_hmax_per_type(int numnodestree)
+{
+    if(gizmo_gpu_default_space_is_host() || numnodestree <= 0) {return 1;}
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+    gpu_particles_arena_set_site("gpu_refresh_hmax_per_type");
+    gpu_particles_arena_acquire(NumPart, P, CellP);
+    struct particle_data *Pp = gpu_particles_arena_P();
+    if(!Pp || !Father || !Nodes_base || !Extnodes_base) {return 1;}
+    struct NODE    *No = Nodes;
+    struct extNODE *Ex = Extnodes;
+    struct extNODE *Ex_base = Extnodes_base;
+    const int *Fa = Father;
+    const int base = All.TreeNodeIndexBase, n_nodes = numnodestree;
+    const int nseed = (NumPart < All.TreeParticleSlots) ? NumPart : All.TreeParticleSlots;
+    const double max_kernel_radius = (double) All.MaxKernelRadius;
+    Kokkos::parallel_for("gpu_hmax_per_type_zero", n_nodes, KOKKOS_LAMBDA(const int k) {
+        for(int t = 0; t < 6; t++) {Ex_base[k].hmax_per_type[t] = 0;}
+    });
+    Kokkos::fence();
+    Kokkos::parallel_for("gpu_hmax_per_type_raise", Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>>(0, nseed, Kokkos::ChunkSize(1)),
+                         KOKKOS_LAMBDA(const int i) {
+        int no = Fa[i];
+        if(no < 0 || !(Pp[i].Mass > 0)) {return;}   /* a slot the tree does not hold, or a massless one */
+        volatile int t = (int) Pp[i].Type;          /* a gate read from a particle field (nvc++ constant propagation) */
+        if(t < 0 || t >= 6) {return;}
+        const MyFloat h = (MyFloat) force_hmax_per_type_radius(Pp[i], max_kernel_radius);
+        while(no >= base && no < base + n_nodes) {
+            if(!gpu_atomic_raise_myfloat(&Ex[no].hmax_per_type[t], h)) {break;}
+            no = No[no].u.d.father;
+        }
+    });
+    Kokkos::fence();
+    gizmo_gpu_check_last_error("gpu_hmax_per_type_raise", nseed);
+    return 0;
+}
