@@ -5,6 +5,7 @@
 #include <math.h>
 #include <vector>
 #include <algorithm>
+#include <climits>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <inttypes.h>
@@ -14,6 +15,8 @@
 #include "../declarations/gpu_rng.h"
 #include "../mesh/neighbor_list.h"
 #include "group_search.h"
+#include "../mesh/gpu_neighbor_list.h"
+#include "../system/mpi_alltoallv_typed.h"
 
 /*! \file fof.c
  *  \brief parallel FoF group finder
@@ -172,29 +175,63 @@ static void fof_exchange_label_updates(const std::vector<fof_label_update_t> &se
 {
   std::vector<int> recv_count(NTask, 0), send_disp(NTask, 0), recv_disp(NTask, 0);
   MPI_Alltoall((void *)send_count.data(), 1, MPI_INT, recv_count.data(), 1, MPI_INT, MPI_COMM_WORLD);
-  int total_send = 0, total_recv = 0;
+  long long total_send_ll = 0, total_recv_ll = 0;
   for(int task = 0; task < NTask; task++)
     {
-      if(task > 0)
-        {
-          send_disp[task] = send_disp[task - 1] + send_count[task - 1];
-          recv_disp[task] = recv_disp[task - 1] + recv_count[task - 1];
-        }
-      total_send += send_count[task];
-      total_recv += recv_count[task];
+      send_disp[task] = (int)total_send_ll;
+      recv_disp[task] = (int)total_recv_ll;
+      total_send_ll += send_count[task];
+      total_recv_ll += recv_count[task];
     }
+  if(total_send_ll > INT_MAX || total_recv_ll > INT_MAX)
+    gizmo_request_controlled_stop(990513, "fof label exchange: more than INT_MAX updates sent or received by one task", __FILE__, __LINE__, __FUNCTION__);
+  gizmo_exit_bad_stop_if_requested("fof:label_exchange_size");
+  const int total_send = (int)total_send_ll, total_recv = (int)total_recv_ll;
   recv_updates.resize(total_recv);
 
-  std::vector<int> send_bytes(NTask), recv_bytes(NTask), send_bdisp(NTask), recv_bdisp(NTask);
-  for(int task = 0; task < NTask; task++)
+  gizmo_mpi_alltoallv_typed(total_send > 0 ? send_updates.data() : NULL, send_count.data(), send_disp.data(),
+                            total_recv > 0 ? recv_updates.data() : NULL, recv_count.data(), recv_disp.data(),
+                            sizeof(fof_label_update_t), MPI_COMM_WORLD);
+}
+
+/* Neighbour lists of the sources [0, n) in batches: one list of all of a task's sources grows with the density (in a halo
+   centre a particle has of order 1e5 neighbours within the linking length) and can exceed the task's memory.  A batch is at
+   most FOF_NGB_MAX_SOURCES sources, and its pair count is bounded before any pair is allocated: the builder counts each
+   source's neighbours first and, above the bound, reports the longest prefix of the batch that fits, which is searched instead
+   (a single source above the bound is searched alone).  The bound is FOF_NGB_PAIR_BUDGET pairs, or a quarter of the working
+   pool's free bytes at 16 bytes per pair if that is smaller.  The next batch is sized from the pair density of the last one.
+   visit(first, count, nl) sees each batch's list, rows 0..count-1 = sources first..first+count-1.  Rank-local (no
+   communication): if a build has requested a stop (an allocation it could not have), the batches end at once and 1 is
+   returned; the caller drains the stop where every task meets. */
+#define FOF_NGB_PAIR_BUDGET (1LL << 25)   /* 128 MB of neighbour indices */
+#define FOF_NGB_MAX_SOURCES (1 << 16)     /* the builder's walk scratch is 2 KB per source: 128 MB */
+template <typename Visit>
+static int fof_neighbor_batches(std::vector<particle_data> &pool, gpu_spatial_index_t *idx, int *src, double *rad, size_t n,
+                                int type_mask, Visit visit, long long *nbatch, long long *maxpairs)
+{
+  size_t chunk = 1024;
+  for(size_t a0 = 0; a0 < n;)
     {
-      send_bytes[task] = send_count[task] * (int)sizeof(fof_label_update_t);
-      recv_bytes[task] = recv_count[task] * (int)sizeof(fof_label_update_t);
-      send_bdisp[task] = send_disp[task] * (int)sizeof(fof_label_update_t);
-      recv_bdisp[task] = recv_disp[task] * (int)sizeof(fof_label_update_t);
+      long long bound = (long long)(FreeBytes / 64);
+      if(bound > FOF_NGB_PAIR_BUDGET) {bound = FOF_NGB_PAIR_BUDGET;}
+      int na = (int)((chunk < n - a0) ? chunk : n - a0), fit = na;
+      neighbor_list_t nl = {NULL, NULL, 0, 0};
+      group_search_build_cross_type_nl(pool, src + a0, na, rad + a0, type_mask, &nl, idx, bound, &fit);
+      if(fit < na && !gizmo_controlled_stop_local_reason())
+        {
+          free_neighbor_list(&nl); na = fit;   /* the counts say this prefix fits */
+          group_search_build_cross_type_nl(pool, src + a0, na, rad + a0, type_mask, &nl, idx, -1, NULL);
+        }
+      if(gizmo_controlled_stop_local_reason()) {free_neighbor_list(&nl); return 1;}
+      const long long pairs = (long long)nl.total_pairs;
+      visit(a0, (size_t)na, nl);
+      free_neighbor_list(&nl);
+      a0 += na; (*nbatch)++; if(pairs > *maxpairs) {*maxpairs = pairs;}
+      double next = (pairs > 0) ? (double)na * (double)bound / (double)pairs : 4.0 * (double)na;
+      if(next > 4.0 * (double)na) {next = 4.0 * (double)na;}
+      chunk = (next < 64) ? 64 : ((next > (double)FOF_NGB_MAX_SOURCES) ? (size_t)FOF_NGB_MAX_SOURCES : (size_t)next);
     }
-  MPI_Alltoallv((void *)(total_send > 0 ? send_updates.data() : NULL), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                (void *)(total_recv > 0 ? recv_updates.data() : NULL), recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+  return 0;
 }
 
 static void fof_find_groups_modern(void)
@@ -204,8 +241,6 @@ static void fof_find_groups_modern(void)
   for(int i = 0; i < NumPart; i++)
     if(P[i].Mass > 0 && ((1 << P[i].Type) & MyFOF_PRIMARY_LINK_TYPES))
       primary_indices.push_back(i);
-
-  if(primary_indices.empty()) return;
 
   std::vector<int> local_to_primary(NumPart, -1);
   std::vector<int> parent(primary_indices.size()), rank(primary_indices.size(), 0);
@@ -221,38 +256,70 @@ static void fof_find_groups_modern(void)
 
   group_search_import_pool_t import_pool;
   group_search_import_particles(MyFOF_PRIMARY_LINK_TYPES, MyFOF_PRIMARY_LINK_TYPES, LinkL, NULL, NULL, import_pool);
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+  {
+    long long ng = (long long)import_pool.ghost_home_task.size(), ng_max = 0;
+    MPI_Allreduce(&ng, &ng_max, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    PRINT_STATUS("FOF: imported particles for the primary search: at most %lld on one task (%zu bytes each)", ng_max, sizeof(particle_data));
+  }
+#endif
 
   std::vector<double> radii(primary_indices.size(), LinkL);
-  neighbor_list_t nl = {NULL, NULL, 0, 0};
-  group_search_build_cross_type_nl(import_pool.particles, primary_indices.data(), primary_indices.size(),
-                                   radii.data(), MyFOF_PRIMARY_LINK_TYPES, &nl);
-
-  std::vector<fof_remote_edge_t> remote_edges;
-  for(size_t a = 0; a < primary_indices.size(); a++)
-    {
-      int i = primary_indices[a];
-      for(int n = nl.offsets[a]; n < nl.offsets[a + 1]; n++)
+  /* boundary edges as (ghost, local component): one per pair is enough, since a component sends its one label to the ghost's
+     home (deduplicated after every batch, with the components as they stand then, and once more at the end) */
+  std::vector<std::pair<int, int> > ghost_comp;
+  size_t dedupe_thresh = 4096;
+  auto dedupe_edges = [&]() {
+      for(size_t e = 0; e < ghost_comp.size(); e++) {ghost_comp[e].second = fof_dsu_find(parent, ghost_comp[e].second);}
+      std::sort(ghost_comp.begin(), ghost_comp.end());
+      ghost_comp.erase(std::unique(ghost_comp.begin(), ghost_comp.end()), ghost_comp.end());
+      dedupe_thresh = (ghost_comp.size() * 2 > 4096) ? ghost_comp.size() * 2 : 4096;
+  };
+  long long nbatch = 0, maxpairs = 0;
+  gpu_spatial_index_t pool_idx = {};   /* one spatial index of the import pool for all batches */
+  fof_neighbor_batches(import_pool.particles, &pool_idx, primary_indices.data(), radii.data(), primary_indices.size(), MyFOF_PRIMARY_LINK_TYPES,
+    [&](size_t first, size_t count, const neighbor_list_t &nl) {
+      for(size_t r = 0; r < count; r++)
         {
-          int j = nl.neighbors[n];
-          if(j == i) continue;
-          if(group_search_distance2_particles(import_pool.particles[i], import_pool.particles[j]) >= LinkL * LinkL) continue;
-          if(j < NumPart)
+          const size_t a = first + r;
+          int i = primary_indices[a];
+          for(int64_t n = nl.offsets[r]; n < nl.offsets[r + 1]; n++)
             {
-              int b = (j >= 0 && j < NumPart) ? local_to_primary[j] : -1;
-              if(b >= 0) fof_dsu_union(parent, rank, root_label, a, b);
-            }
-          else
-            {
-              int g = j - NumPart;
-              fof_remote_edge_t edge;
-              edge.local_index = i;
-              edge.remote_task = import_pool.ghost_home_task[g];
-              edge.remote_index = import_pool.ghost_home_index[g];
-              remote_edges.push_back(edge);
+              int j = nl.neighbors[n];
+              if(j == i) continue;
+              if(group_search_distance2_particles(import_pool.particles[i], import_pool.particles[j]) >= LinkL * LinkL) continue;
+              if(j < NumPart)
+                {
+                  int b = (j >= 0 && j < NumPart) ? local_to_primary[j] : -1;
+                  if(b >= 0) fof_dsu_union(parent, rank, root_label, a, b);
+                }
+              else
+                {
+                  ghost_comp.push_back(std::make_pair(j - NumPart, (int)a));
+                }
             }
         }
+      if(ghost_comp.size() >= dedupe_thresh) {dedupe_edges();}
+    }, &nbatch, &maxpairs);
+  gpu_spatial_index_free(&pool_idx);
+  gizmo_exit_bad_stop_if_requested("fof:primary_neighbour_search");
+  dedupe_edges();
+  std::vector<fof_remote_edge_t> remote_edges(ghost_comp.size());
+  for(size_t e = 0; e < ghost_comp.size(); e++)
+    {
+      const int g = ghost_comp[e].first;
+      remote_edges[e].local_index = primary_indices[ghost_comp[e].second];
+      remote_edges[e].remote_task = import_pool.ghost_home_task[g];
+      remote_edges[e].remote_index = import_pool.ghost_home_index[g];
     }
-  free_neighbor_list(&nl);
+  std::vector<std::pair<int, int> >().swap(ghost_comp);
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+  {
+    long long nb_max = 0, mp_max = 0;
+    MPI_Allreduce(&nbatch, &nb_max, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD); MPI_Allreduce(&maxpairs, &mp_max, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    PRINT_STATUS("FOF: primary neighbour search in at most %lld batches per task, largest batch %lld pairs (at most %lld)", nb_max, mp_max, (long long)FOF_NGB_PAIR_BUDGET);
+  }
+#endif
 
   long long n_remote_edges_local = remote_edges.size(), n_remote_edges_global = 0;
   MPI_Allreduce(&n_remote_edges_local, &n_remote_edges_global, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
@@ -344,6 +411,7 @@ static void fof_find_nearest_dmparticle_modern(void)
   group_search_import_pool_t import_pool;
   group_search_import_particles(MyFOF_SECONDARY_LINK_TYPES, FOF_NEAREST_SEARCH_TYPES, 4.0 * LinkL,
                                 MinID, MinIDOwner, import_pool);
+  gpu_spatial_index_t pool_idx = {};   /* one spatial index of the import pool for all passes and batches */
 
   std::vector<double> nearest_dist2(secondary_indices.size(), MAX_REAL_NUMBER);
   std::vector<unsigned char> done(secondary_indices.size(), 0);
@@ -369,52 +437,53 @@ static void fof_find_nearest_dmparticle_modern(void)
       /* a rank with nothing left still takes part in the collective test at the end of the pass */
       if(!active_sources.empty())
         {
-          neighbor_list_t nl = {NULL, NULL, 0, 0};
-          group_search_build_cross_type_nl(import_pool.particles, active_sources.data(), active_sources.size(),
-                                           active_radii.data(), FOF_NEAREST_SEARCH_TYPES, &nl);
-
-          for(size_t aa = 0; aa < active_sources.size(); aa++)
-            {
-              int i = active_sources[aa];
-              int sec_pos = secondary_pos_by_index[i];
-              if(sec_pos < 0) continue;
-              double best_r2 = nearest_dist2[sec_pos];
-              int best_j = -1;
-              for(int n = nl.offsets[aa]; n < nl.offsets[aa + 1]; n++)
-                {
-                  int j = nl.neighbors[n];
-                  double r2 = group_search_distance2_particles(import_pool.particles[i], import_pool.particles[j]);
-                  if(r2 < best_r2 && r2 < active_radii[aa] * active_radii[aa])
-                    {
-                      best_r2 = r2;
-                      best_j = j;
-                    }
-                }
-              if(best_j >= 0)
-                {
-                  nearest_dist2[sec_pos] = best_r2;
-                  done[sec_pos] = 1;
+          long long nbatch = 0, maxpairs = 0;
+          fof_neighbor_batches(import_pool.particles, &pool_idx, active_sources.data(), active_radii.data(), active_sources.size(), FOF_NEAREST_SEARCH_TYPES,
+            [&](size_t first, size_t count, const neighbor_list_t &nl) {
+            for(size_t r = 0; r < count; r++)
+              {
+                const size_t aa = first + r;
+                int i = active_sources[aa];
+                int sec_pos = secondary_pos_by_index[i];
+                if(sec_pos < 0) continue;
+                double best_r2 = nearest_dist2[sec_pos];
+                int best_j = -1;
+                for(int64_t n = nl.offsets[r]; n < nl.offsets[r + 1]; n++)
+                  {
+                    int j = nl.neighbors[n];
+                    double r2 = group_search_distance2_particles(import_pool.particles[i], import_pool.particles[j]);
+                    if(r2 < best_r2 && r2 < active_radii[aa] * active_radii[aa])
+                      {
+                        best_r2 = r2;
+                        best_j = j;
+                      }
+                  }
+                if(best_j >= 0)
+                  {
+                    nearest_dist2[sec_pos] = best_r2;
+                    done[sec_pos] = 1;
 #ifdef FOF_SECONDARY_LINK_TARGET_TYPES
-                  if(!((1 << import_pool.particles[best_j].Type) & MyFOF_PRIMARY_LINK_TYPES)) {continue;}   /* nearest target is not a primary type: the secondary stays ungrouped */
+                    if(!((1 << import_pool.particles[best_j].Type) & MyFOF_PRIMARY_LINK_TYPES)) {continue;}   /* nearest target is not a primary type: the secondary stays ungrouped */
 #endif
-                  if(best_j < NumPart)
-                    {
-                      MinID[i] = MinID[best_j];
-                      MinIDOwner[i] = MinIDOwner[best_j];
-                      MinIDTask[i] = MinIDTask[best_j];
-                    }
-                  else
-                    {
-                      int g = best_j - NumPart;
-                      MinID[i] = import_pool.ghost_label_id[g];
-                      MinIDOwner[i] = import_pool.ghost_label_owner[g];
-                      MinIDTask[i] = group_search_owner_task(MinIDOwner[i]);
-                    }
-                  Head[i] = i;
-                }
-            }
-          free_neighbor_list(&nl);
+                    if(best_j < NumPart)
+                      {
+                        MinID[i] = MinID[best_j];
+                        MinIDOwner[i] = MinIDOwner[best_j];
+                        MinIDTask[i] = MinIDTask[best_j];
+                      }
+                    else
+                      {
+                        int g = best_j - NumPart;
+                        MinID[i] = import_pool.ghost_label_id[g];
+                        MinIDOwner[i] = import_pool.ghost_label_owner[g];
+                        MinIDTask[i] = group_search_owner_task(MinIDOwner[i]);
+                      }
+                    Head[i] = i;
+                  }
+              }
+            }, &nbatch, &maxpairs);
         }
+      gizmo_exit_bad_stop_if_requested("fof:secondary_neighbour_search");   /* every task, every pass */
 
       int nleft_local = 0;
       for(size_t a = 0; a < secondary_indices.size(); a++)
@@ -442,6 +511,7 @@ static void fof_find_nearest_dmparticle_modern(void)
         }
     }
   while(nleft_global > 0);
+  gpu_spatial_index_free(&pool_idx);
 }
 
 

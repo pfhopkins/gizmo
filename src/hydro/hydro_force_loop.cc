@@ -394,7 +394,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #if defined(RT_EVOLVE_ENERGY)
     for(k = 0; k < N_RT_FREQ_BINS; k++) { CellP[i].Dt_Rad_E_gamma[k] += out->Dt_Rad_E_gamma[k]; }
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(k = 0; k < N_RT_FREQ_BINS; k++) { CellP[i].Dt_Rad_Flux[k] += out->Dt_Rad_Flux[k]; }
 #endif
 #if defined(RT_INFRARED)

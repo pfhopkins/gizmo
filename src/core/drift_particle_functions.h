@@ -211,8 +211,16 @@ void drift_particle_impl(int i, integertime time1, struct particle_data *pp,
             if(erad_tot > 0)
             {
                 int_e_min=DMAX(0.025*cell[i].InternalEnergyPred, u_floor); tot_e_min=0.025*(erad_tot/rsol_fac+cell[i].InternalEnergyPred*pp[i].Mass);
-                enew=DMAX(erad_tot/rsol_fac+etmp*pp[i].Mass,tot_e_min); etmp=(enew-erad_tot/rsol_fac)/pp[i].Mass; if(etmp<int_e_min) {dErad=rsol_fac*(etmp-int_e_min); etmp=int_e_min; EOS_LIMIT_COUNT(eos_tables, cell[i].CompositionType, EOS_LIMIT_RADIATION_FLOOR);}
+                enew=DMAX(erad_tot/rsol_fac+etmp*pp[i].Mass,tot_e_min); if(enew > erad_tot/rsol_fac+etmp*pp[i].Mass) {etmp=(enew-erad_tot/rsol_fac)/pp[i].Mass;} /* only where the floor binds, as in the kick */ if(etmp<int_e_min) {dErad=rsol_fac*(etmp-int_e_min)*pp[i].Mass; etmp=int_e_min; /* dErad is a total energy, like erad_tot */ EOS_LIMIT_COUNT(eos_tables, cell[i].CompositionType, EOS_LIMIT_RADIATION_FLOOR);}
                 if(dErad<-0.975*erad_tot) {dErad=-0.975*erad_tot;} cell[i].InternalEnergyPred = etmp; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {cell[i].Rad_E_gamma_Pred[kfreq] *= 1 + dErad/erad_tot;}
+                for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) { /* the predicted flux and intensities carry the same radiation: scale them with it */
+#if defined(RT_EVOLVE_FLUX)
+                    cell[i].Rad_Flux_Pred[kfreq] *= 1 + dErad/erad_tot;
+#endif
+#if defined(RT_EVOLVE_INTENSITIES)
+                    {int k_om; for(k_om=0;k_om<N_RT_INTENSITY_BINS;k_om++) {cell[i].Rad_Intensity_Pred[kfreq][k_om] *= 1 + dErad/erad_tot;}}
+#endif
+                }
             } else {
                 EOS_LIMIT_COUNT_CATCH(eos_tables, cell[i].CompositionType, cell[i].InternalEnergyPred, etmp, u_floor, EOS_LIMIT_DRIFT_HALVED, EOS_LIMIT_DRIFT_FLOOR);
                 cell[i].InternalEnergyPred = internal_energy_positivity_catch(cell[i].InternalEnergyPred, etmp, u_floor);

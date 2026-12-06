@@ -842,7 +842,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
             if(allow_stage_change)
             {
                 // move from "no burn" to "burning at fixed Tc" phase when central temperature gets high enough for D ignition
-                if ( (stage==1) && (Tc >= 1.5e6) && ((All.Time-P[n].StellarAge) > DMAX(3.*dt, 1e-4/(UNIT_TIME_IN_MYR)) ) ){ // further check that the sink has been promoted at least a couple of timesteps and 100 yr ago, so that we don't start D burning immediately after forming the sink (relevant in low res cases)
+                if ( (stage==1) && (Tc >= 1.5e6) && ((evaluate_time_since_t_initial_in_Gyr(P[n].StellarAge) / UNIT_TIME_IN_GYR) > DMAX(3.*dt, 1e-4/(UNIT_TIME_IN_MYR)) ) ){ // further check that the sink has been promoted at least a couple of timesteps and 100 yr ago, so that we don't start D burning immediately after forming the sink (relevant in low res cases)
                     stage_increase = 1; // particle qualifies to the "fixed Tc burn" phase
                 }
                 // move from "burning at fixed Tc" to "variable Tc burn" phase when D runs out

@@ -255,7 +255,8 @@ static void report_memory_ledger_impl(const char *when, int always)
                          ? node_kok_hw / (1024.0 * 1024.0)
                          : (double)(node_family_bytes[GIZMO_MEM_PARTICLE_SOA]
                                     + node_family_bytes[GIZMO_MEM_TREE_NODES]
-                                    + node_family_bytes[GIZMO_MEM_STL_TIMEBIN]) / (1024.0 * 1024.0));
+                                    + node_family_bytes[GIZMO_MEM_STL_TIMEBIN]
+                                    + node_family_bytes[GIZMO_MEM_PINNED_HOST]) / (1024.0 * 1024.0));
         double let_m  = node_let[0] / (1024.0 * 1024.0);
         grew_local = (last_base < 0.0) || (base_m > 1.1 * last_base)
                      || (mid_m > 1.1 * last_mid) || (let_m > 1.1 * last_let);
@@ -306,13 +307,14 @@ static void report_memory_ledger_impl(const char *when, int always)
         int n = 0;
         n += snprintf(buf + n, (n < (int) sizeof(buf)) ? sizeof(buf) - n : 0,
                       "MEMORY LEDGER [%s] busiest of %d nodes (task=%d, %d ranks/node, physical %s)\n"
-                      "  pools: base %.0f res / %.0f hw | SoA %.0f | tree %.0f | timebin %.0f |"
+                      "  pools: base %.0f res / %.0f hw | SoA %.0f | tree %.0f | timebin %.0f | pinned %.0f |"
                       " LET-wire hw %.0f (cur %.0f, fail %.0f) | sub-step list kept hw %.0f (cur %.0f, last refused %.0f)\n",
                       when, GizmoNodeCount, ThisTask, GizmoRanksThisNode, node_phys,
                       node_base_reserved_mb, node_base_highwater_mb,
                       node_family_bytes[GIZMO_MEM_PARTICLE_SOA] / (1024.0 * 1024.0),
                       node_family_bytes[GIZMO_MEM_TREE_NODES] / (1024.0 * 1024.0),
                       node_family_bytes[GIZMO_MEM_STL_TIMEBIN] / (1024.0 * 1024.0),
+                      node_family_bytes[GIZMO_MEM_PINNED_HOST] / (1024.0 * 1024.0),
                       node_let[0] / (1024.0 * 1024.0), node_let[1] / (1024.0 * 1024.0), node_let[2] / (1024.0 * 1024.0),
                       node_let[3] / (1024.0 * 1024.0), node_let[4] / (1024.0 * 1024.0), node_let[5] / (1024.0 * 1024.0));
 #if defined(GALSF_RESOLVEDISM_RECORDS) || defined(GALSF_RESOLVEDISM_STELLAR_TABLES)

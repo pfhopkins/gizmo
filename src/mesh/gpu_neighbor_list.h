@@ -299,6 +299,16 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
                                         const double *i_search_radii_host,
                                         int j_type_bitmask, int search_mode,
                                         neighbor_list_t *out);
+/* Bounded form for batched group search: cached_idx reuses a caller-owned spatial index across batches;
+   if max_pairs >= 0 and fit_sources is set, returns an empty list with *fit_sources = longest prefix that fits (>= 1). */
+void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_total,
+                                        int *i_active_indices, int num_active,
+                                        const double *i_search_radii_host,
+                                        int j_type_bitmask, int search_mode,
+                                        neighbor_list_t *out,
+                                        gpu_spatial_index_t *cached_idx,
+                                        int64_t max_pairs,
+                                        int *fit_sources);
 
 /* Which local supply-pool slots this rank sends to which peer (owned by
    ghost_exchange.cc).  A receiver walk hands it the pool slots it accepts:

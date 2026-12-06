@@ -501,6 +501,12 @@ struct global_data_all_processes
     double CR_frag_coeff[N_CR_PARTICLE_BINS];
     double CR_diffusion_coeff_bin_factor[N_CR_PARTICLE_BINS]; /* each bin's diffusivity relative to GV protons, for the constant-coefficient models (diffusion_coefficient_constant) */
     double CR_gamma_eos_in_bin[N_CR_PARTICLE_BINS]; /* each bin's CR adiabatic index (gamma_eos_of_crs_in_bin) */
+    double CR_ion_rate_weight[N_CR_PARTICLE_BINS];  /* each bin's static Bethe-Bloch ionization weight at bin center */
+    double CR_xm_e[N_CR_PARTICLE_BINS];             /* dimensionless energy lower bound (xm or xm^2) for slope LUT */
+    double CR_xp_e[N_CR_PARTICLE_BINS];             /* dimensionless energy upper bound (xp or xp^2) for slope LUT */
+    double CR_inv_log_width_e[N_CR_PARTICLE_BINS];  /* 1 / log(CR_xp_e / CR_xm_e) for slope LUT */
+    double CR_ln_xm[N_CR_PARTICLE_BINS];            /* log(min_rigidity / center_rigidity) */
+    double CR_ln_xp[N_CR_PARTICLE_BINS];            /* log(max_rigidity / center_rigidity) */
     double CR_rad_decay_coeff[N_CR_PARTICLE_BINS];
     int CR_species_ID_active_list[N_CR_PARTICLE_SPECIES];
 #endif

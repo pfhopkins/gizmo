@@ -168,6 +168,7 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
                 for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {
                     P_host[ii].CBE_basis_moments[m][k]      = compact_P[a].CBE_basis_moments[m][k];
                     P_host[ii].CBE_basis_moments_pred[m][k] = compact_P[a].CBE_basis_moments_pred[m][k];
+                    P_host[ii].CBE_basis_moments_dt[m][k]   = compact_P[a].CBE_basis_moments_dt[m][k];
                 }
             for(int k = 0; k < 3; k++) {
                 P_host[ii].Vel[k]         = compact_P[a].Vel[k];

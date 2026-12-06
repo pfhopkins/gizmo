@@ -30,7 +30,7 @@ print COUTF "printf(\n";
 $literal_options = "";
 while($line=<FILE>)
 {
-    chop $line;
+    chomp $line;
 
     @fields = split ' ' , $line;
 

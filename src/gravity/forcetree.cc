@@ -288,9 +288,18 @@ void gizmo_get_ewald_tables(const MyFloat **fcorrx_out, const MyFloat **fcorry_o
  * even when FS > All.MaxKernelRadius. */
 double force_hmax_per_type_particle_radius(int i)
 {
-    return nlr_particle_symmetric_radius_capped(P[i],
-                                                MODE_B_RADIUS_ALL_SOURCES,
-                                                (double)All.MaxKernelRadius);
+    return force_hmax_per_type_radius(P[i], (double)All.MaxKernelRadius);
+}
+
+static void force_refresh_hmax_per_type_host(int Numnodestree);
+/* The per-type bands of a fresh tree: on the device where the tree passes run there (GPU_TREE_PASSES_ON_DEVICE, a machine
+   choice: the node pages then stay on the device between the build's device passes), else on the host. */
+static void force_refresh_hmax_per_type(int Numnodestree)
+{
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+    if(gpu_refresh_hmax_per_type(Numnodestree) == 0) {return;}
+#endif
+    force_refresh_hmax_per_type_host(Numnodestree);
 }
 
 static void force_refresh_hmax_per_type_host(int Numnodestree)
@@ -675,7 +684,7 @@ let_build_attempt:
      * because force_refresh_hmax_per_type_host's Step 3 propagation walks via
      * Nodes[no].u.d.father, which is only valid post-writeback (the SoA→AoS
      * writeback overwrites the union slot from the build-time u.suns layout). */
-    force_refresh_hmax_per_type_host(Numnodestree);
+    force_refresh_hmax_per_type(Numnodestree);
     /* set TOPLEVEL/INTERNAL_TOPLEVEL/DEPENDS bitflags in SoA
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
      * which still run on CPU). */
@@ -4559,7 +4568,7 @@ void force_refresh_node_moments(void)
          * hmax to AoS but not per-type. Without this, hmax_per_type[] are
          * left at zero by the GPU bypass and Mode B's SYMMETRIC walker
          * over-prunes (observed as lost neighbours). */
-        force_refresh_hmax_per_type_host(Numnodestree);
+        force_refresh_hmax_per_type(Numnodestree);
         if(gpu_force_flag_localnodes() != 0)     {endrun(90000087);}
         int pseudo_status = force_exchange_pseudodata();
         /* skip dependent pseudo-update on an unmatched complete or a post stopped part-way (soft bad-stop set);

@@ -951,6 +951,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         CellP[j].InternalEnergyPred = CellP[j].InternalEnergy;
         CellP[j].MeanMolecularWeight = MEAN_MOLECULAR_WEIGHT_DEFAULT; CellP[j].Gamma = GAMMA_DEFAULT; /* the ionized ideal gas assumed when the energy above was set from a desired temperature */
         CellP[j].Temperature = CellP[j].gas_temperature_from_u(CellP[j].InternalEnergy);
+        set_eos_pressure(j, P, CellP); /* the clone carries the template's cached pressure: recompute it for this cell's own energy and density */
 #ifdef CHIMES
         /* the new cell's own CHIMES state, as a split makes one: the clone's solver settings, arrays of its own (never the clone's), and
            abundances for new material in the state every cell of the run starts in (InitIonState), with this cell's elements; its next

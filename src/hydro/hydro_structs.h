@@ -287,7 +287,7 @@ struct hydro_data_out
 #if defined(RT_EVOLVE_ENERGY)
     MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS];
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS];
 #endif
 #if defined(RT_INFRARED)

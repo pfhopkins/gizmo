@@ -252,7 +252,7 @@ void nuclear_parent_routine(void)
         gizmo_gpu_kernel_launch("nuclear_burn", batch_n, KOKKOS_LAMBDA(int jslot) {
             const int j = kmap ? kmap[jslot] : jslot;
             if (kmap) { nuclear_fixup_mass_fractions(j, kp, kc); }
-            if (kp[j].Type != 0 || kp[j].Mass <= 0) return;
+            if (kp[j].Type != 0 || kc[j].Mass <= 0) return;
             struct nuclear_input  in  = pack_nuclear_input(j, kp, kc);
             if (in.dt <= 0) return;
             struct nuclear_output out;

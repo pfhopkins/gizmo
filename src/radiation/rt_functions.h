@@ -125,10 +125,10 @@ MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust) {
     }
 
     if (logT >= logTmax) {
-        return pow(10., log_kappadust_table[Tdust_idx][N_TRAD_loc - 1]);
+        return exp(log_kappadust_table[Tdust_idx][N_TRAD_loc - 1] * M_LN10);
     }
     if (logT <= logTmin) {
-        return pow(10., log_kappadust_table[Tdust_idx][0]);
+        return exp(log_kappadust_table[Tdust_idx][0] * M_LN10);
     }
 
     MyFloat dlogT = logTrad_table[1] - logTrad_table[0];
@@ -136,7 +136,7 @@ MyFloat dust_planck_mean_opacity(MyFloat Trad, MyFloat Tdust) {
     MyFloat wt1 = 1 - (logT - logTrad_table[Trad_idx]) / dlogT, wt2 = 1 - wt1;
     MyFloat log_kappa = wt1 * log_kappadust_table[Tdust_idx][Trad_idx] +
                         wt2 * log_kappadust_table[Tdust_idx][Trad_idx + 1];
-    return pow(10., log_kappa);
+    return exp(log_kappa * M_LN10);
 }
 
 
@@ -181,9 +181,7 @@ double rt_kappa_adaptive_IR_band(int i, double T_dust, double Trad, int do_emiss
 {
     if(do_emission_absorption_scattering_opacity==1) {Trad = T_dust;} // if we want the emissivity then we assume radiation emitted at T_dust
     Trad = DMAX(Trad, MIN_REAL_NUMBER); // guard against non-positive Trad reaching log10() below: negative values cause log10=NaN, which propagates into an unguarded table-index cast further down (dust_planck_mean_opacity) and segfaults
-    double fac=UNIT_SURFDEN_IN_CGS, x = 4.*log10(Trad) - 8., kappa=0, T_dust_opacitytable = T_dust; // needed for fitting functions to opacities (may come up with cheaper function later)
-    double dx_excess=0; if(x > 7.) {dx_excess=x-7.; x=7.;} // cap for maximum temperatures at which fit-functions should be used //
-    //if(x < -4.) {x=-4.;} // cap for minimum temperatures at which fit functions below should be used //
+    double fac=UNIT_SURFDEN_IN_CGS, kappa=0, T_dust_opacitytable = T_dust;
     double Zfac = 1.0, dust_to_metals_vs_standard = return_dust_to_metals_ratio_vs_solar(i, T_dust, pp, cell); // avoid call to return_dust_to_metals_ratio_vs_solar to avert circular dependency
 #ifdef METALS
     if(i>=0) {Zfac = pp[i].Metallicity[0]/All.SolarAbundances[0];}
@@ -225,15 +223,25 @@ double rt_kappa_adaptive_IR_band(int i, double T_dust, double Trad, int do_emiss
         double f_neutral_approx = DMAX(0., 1.-x_elec); /* approximate neutral fraction (good enough for us for what we need below) */
         double f_free_metals_approx = zmetals * DMAX(0, 1.-0.5*dust_to_metals_vs_standard); /* metal mass fraction times the free (not locked in dust abundance), assuming the default solar scaling is 1/2 */
         double Tgas=1. + cell[i].gas_temperature_at_u(cell[i].InternalEnergyPred), rho_cgs = cell[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_CGS; /* crude estimate of gas temperature to use with scalings below, and gas density in cgs */
-        double k_electron = 0.4 * HYDROGEN_MASSFRAC * x_elec / ((1. + 2.7e11*rho_cgs/(Tgas*Tgas)) * (1. + pow(Trad/4.5e8, 0.86))); /* Thompson scattering (non-relativistic), scaling with free electron fraction [remembering that in our units, x_elec is n_e/n_H_nuclei, not scaled to total nuclear number]; includes corrections for partial degeneracy at low gas temperatures from Buchler et al. 1976, and Klein-Nishina terms at high radiation temperatures >1e9 */
+        const bool include_electron_scattering = (do_emission_absorption_scattering_opacity != 1) && (do_emission_absorption_scattering_opacity != -1);
+        double k_electron = 0.0;
+        if(include_electron_scattering) {
+            k_electron = 0.4 * HYDROGEN_MASSFRAC * x_elec / ((1. + 2.7e11*rho_cgs/(Tgas*Tgas)) * (1. + pow(Trad/4.5e8, 0.86))); /* Thompson scattering (non-relativistic), scaling with free electron fraction [remembering that in our units, x_elec is n_e/n_H_nuclei, not scaled to total nuclear number]; includes corrections for partial degeneracy at low gas temperatures from Buchler et al. 1976, and Klein-Nishina terms at high radiation temperatures >1e9 */
+        }
         double k_molecular = 0.1 * (f_free_metals_approx + 3.e-9) * f_neutral_approx; /* molecular line opacities, which should only dominate at low-temperatures in the fits below, but are not really assumed to extrapolate to the very low densities we apply this to here; this works ok comparing e.g. Lenzuni, Chernoff & Salpeter 1991 ApJS 76 759L [opacities for metal free gases], using the 3e-9 to represent the H2 molecular opacity (really low, only here for completeness) */
 #if defined(COOL_MOLECFRAC_NONEQM)
         k_molecular *= cell[i].MolecularMassFraction;
 #endif
-        double k_Kramers = 4.0e25 * (1.+HYDROGEN_MASSFRAC) * (f_free_metals_approx * exp(-DMIN(1.5e5/Trad,40.)) + 0.001*x_elec) * rho_cgs / (Trad*Trad*Trad*sqrt(Tgas)); /* free-free, bound-free, bound-bound transitions. bound-bound is small except at discrete wavelengths, so in a mean for a broad-band like we have here, is negligible. the 0.001 term is free-free, independent of metallicity, but note the power of the free electron fraction. the bound-free depends on metal ions here by assumption, specifically those not locked in dust, being ionized -- hence the exponential suppression at low radiation temperatures where the bound states cannot be ionized. the overall Tgas dependence here comes from the sound speed, the Trad from the wavelength (1/nu^3) dependence of the opacity */
-        double k_effective_Fe = 1.5e20 * f_free_metals_approx * rho_cgs / (Trad*Trad) * exp(-DMIN(pow(0.8e4/Trad,4),40.)) * exp(-DMIN(pow(Trad/0.7e6,2),40.)); /* crude approximation to the iron line-blanketing opacity calculations from Jiang et al. 2015+2016 */
+        const double inv_Trad = 1.0 / Trad;
+        const double Trad2 = Trad * Trad;
+        double k_Kramers = 4.0e25 * (1.+HYDROGEN_MASSFRAC) * (f_free_metals_approx * exp(-DMIN(1.5e5*inv_Trad,40.)) + 0.001*x_elec) * rho_cgs / (Trad2*Trad*sqrt(Tgas)); /* free-free, bound-free, bound-bound transitions. bound-bound is small except at discrete wavelengths, so in a mean for a broad-band like we have here, is negligible. the 0.001 term is free-free, independent of metallicity, but note the power of the free electron fraction. the bound-free depends on metal ions here by assumption, specifically those not locked in dust, being ionized -- hence the exponential suppression at low radiation temperatures where the bound states cannot be ionized. the overall Tgas dependence here comes from the sound speed, the Trad from the wavelength (1/nu^3) dependence of the opacity */
+        double r_fe1 = 0.8e4 * inv_Trad; r_fe1 *= r_fe1; r_fe1 *= r_fe1;
+        double r_fe2 = Trad * (1.0 / 0.7e6); r_fe2 *= r_fe2;
+        double k_effective_Fe = 1.5e20 * f_free_metals_approx * rho_cgs * (inv_Trad * inv_Trad) * exp(-DMIN(r_fe1, 40.) - DMIN(r_fe2, 40.)); /* crude approximation to the iron line-blanketing opacity calculations from Jiang et al. 2015+2016 */
         k_Kramers += k_effective_Fe;
-        double k_Rayleigh = f_neutral_approx * DMIN(5.e-19 * pow(Trad,4) , 0.2*(1.+ HYDROGEN_MASSFRAC)); /* rayleigh scattering from atomic gas [caps at thompson, much lower at low-T here] */
+        double k_Rayleigh = f_neutral_approx * DMIN(5.e-19 * (Trad2 * Trad2) , 0.2*(1.+ HYDROGEN_MASSFRAC)); /* rayleigh scattering from atomic gas [caps at thompson, much lower at low-T here] */
+        const double x_hm = 8760. * inv_Trad;
+        const double exp_hm = exp(-DMIN(x_hm, 40.));
 #ifdef COOLING
 #ifdef RT_CHEM_PHOTOION
         double x_Hp = cell[i].HII, x_H0 = cell[i].HI;
@@ -242,15 +250,16 @@ double rt_kappa_adaptive_IR_band(int i, double T_dust, double Trad, int do_emiss
         double temp = ThermalProperties(u_in, rho_in, i, &mu, &ne, &nHI, &nHII, pp, cell);
         double x_Hp = nHII, x_H0 = nHI;
 #endif
-        double x_Hminus = 4.e-10 * Tgas * x_elec * x_H0 / ((1. + x_Hp*300. + x_elec*1000.*(Tgas/1.3e4)*(Tgas/1.3e4)/(1.+(Tgas/1.3e4)*(Tgas/1.3e4)) + 4.e-17*1.) * (1. + Tgas/3.e4)); /* H- abundance: see series of equations in our non-equilbrium molecular solver (from e.g. Glover and Jappsen 2007 and other sources), with simple but accurate enough for our purposes replacements to make it quick to compute these to the needed accuracy for our purposes. note we need the free-electron fraction, neutral fraction, and free proton fraction. these denominator terms quantify differences from the idealized scaling assumed here, which assumes an idealized scaling of xH0~1~constant and near-vanishing xHp and x_e, for lower temperatures. last term assumes a constant photon-to-baryon ratio for scaling to different environments */
-        double k_Hminus_bf = 4.2e7 * pow(8760./Trad, 1.5) * exp(-DMIN(8760./Trad,40.)); /* bound-free H- opacity, from using the fitting functions in John 1988 [A&A, 193, 189], integrating over the Planck function for a flux-mean opacity (Rosseland mean ill-defined here because need all components since this vanishes outside certain ranges) */
-        double phi_hm = DMIN(Tgas/5040.,2.), k_Hminus_ff = 1.9e6 * pow(8760./Trad, 2) * exp(-DMIN(8760./Trad,40.)) * (0.6-2.5*sqrt(phi_hm)+2.5*phi_hm+2.7*phi_hm*sqrt(phi_hm)); /* free-free H- opacity, mixing the fits from John and references in Lenzuni, Chernoff, & Salpeter, but re-calculated for arbitrary radiation vs gas temperature. note this will appear to give differences from their opacities, the main difference comes not from this expression (which is simplified) but from the different x_H- and x_e, which owes to a very different chain of expressions, which give a quite different result in the end. */
+        const double tgas_13k = Tgas * (1.0 / 1.3e4), tgas_13k2 = tgas_13k * tgas_13k;
+        double x_Hminus = 4.e-10 * Tgas * x_elec * x_H0 / ((1. + x_Hp*300. + x_elec*1000.*tgas_13k2/(1.+tgas_13k2) + 4.e-17*1.) * (1. + Tgas*(1.0/3.e4))); /* H- abundance: see series of equations in our non-equilbrium molecular solver (from e.g. Glover and Jappsen 2007 and other sources), with simple but accurate enough for our purposes replacements to make it quick to compute these to the needed accuracy for our purposes. note we need the free-electron fraction, neutral fraction, and free proton fraction. these denominator terms quantify differences from the idealized scaling assumed here, which assumes an idealized scaling of xH0~1~constant and near-vanishing xHp and x_e, for lower temperatures. last term assumes a constant photon-to-baryon ratio for scaling to different environments */
+        double k_Hminus_bf = 4.2e7 * (x_hm * sqrt(x_hm)) * exp_hm; /* bound-free H- opacity, from using the fitting functions in John 1988 [A&A, 193, 189], integrating over the Planck function for a flux-mean opacity (Rosseland mean ill-defined here because need all components since this vanishes outside certain ranges) */
+        double phi_hm = DMIN(Tgas*(1.0/5040.),2.), sqrt_phi_hm = sqrt(phi_hm);
+        double k_Hminus_ff = 1.9e6 * (x_hm * x_hm) * exp_hm * (0.6 - 2.5*sqrt_phi_hm + 2.5*phi_hm + 2.7*phi_hm*sqrt_phi_hm); /* free-free H- opacity, mixing the fits from John and references in Lenzuni, Chernoff, & Salpeter, but re-calculated for arbitrary radiation vs gas temperature. note this will appear to give differences from their opacities, the main difference comes not from this expression (which is simplified) but from the different x_H- and x_e, which owes to a very different chain of expressions, which give a quite different result in the end. */
         double k_Hminus = x_Hminus * (k_Hminus_bf + k_Hminus_ff); /* add both together */
 #else
-        double k_Hminus = 1.1e-25 * sqrt((zmetals + 1.e-5) * rho_cgs) * pow(Tgas,7.7) * exp(-DMIN(8760./Trad,40.)); /* negative H- ion opacity (this is a fit for stellar atmospheres, which has a very strong temp dependence because of implicit free-electron and H- scaling with T, but that's not as useful for us since we're tracking the chemistry we need here) */
+        double k_Hminus = 1.1e-25 * sqrt((zmetals + 1.e-5) * rho_cgs) * pow(Tgas,7.7) * exp_hm; /* negative H- ion opacity (this is a fit for stellar atmospheres, which has a very strong temp dependence because of implicit free-electron and H- scaling with T, but that's not as useful for us since we're tracking the chemistry we need here) */
 #endif
         double k_radiative = k_molecular + k_Kramers + k_Hminus + k_electron + k_Rayleigh; /* we don't want a rosseland mean here given our band divisions (already kramers and H- and molecular are rosseleand-mean-ized in fact within themselves), but here different sources should add linearly for a flux-mean */
-        if((do_emission_absorption_scattering_opacity==1) || (do_emission_absorption_scattering_opacity==-1)) {k_radiative -= k_electron;} /* here we just want absorption/emission, not scattering opacity, so we do not include the free electron term */
         kappa += k_radiative; /* add this to the dust opacity we have already calculated above */
     }
 
@@ -273,7 +282,8 @@ double dust_dEdt(int i, double T, double Tdust, double dust_absorption_rate, dou
     if(T>0) {LambdaDust_fac = gas_dust_heating_coeff(i,T,Tdust, pp, cell) * nHcgs * nHcgs /(UNIT_PRESSURE_IN_CGS/UNIT_TIME_IN_CGS);}
 #endif
     double kappa_emission = rt_kappa_adaptive_IR_band(i, Tdust, Tdust, 1, 1, pp, cell);
-    double dust_emission = fac_emission * kappa_emission * pow(Tdust,4);
+    double Tdust2 = Tdust * Tdust;
+    double dust_emission = fac_emission * kappa_emission * (Tdust2 * Tdust2);
 #if defined(COOLING) && !defined(RT_INFRARED) // if we aren't doing RT self-consistently, approximate outward radiative transport rate in optically-thick regime
     double column = evaluate_NH_from_GradRho(cell[i].Gradients.Density,pp[i].KernelRadius,cell[i].Density,pp[i].NumNgb,1,i, pp);
     double tau = column * kappa_emission;
@@ -312,7 +322,8 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
 #ifdef COOLING // account for gas-dust coupling
     double nHcgs = HYDROGEN_MASSFRAC * UNIT_DENSITY_IN_CGS * cell[i].Density * All.cf_a3inv / PROTONMASS_CGS;    /* hydrogen number dens in cgs units */
     double LambdaDust_fac = gas_dust_heating_coeff(i,T,Tdust_guess, pp, cell) * nHcgs * nHcgs /(UNIT_PRESSURE_IN_CGS/UNIT_TIME_IN_CGS);
-    double Tdust_coupled = T - rho_c_arad_fac * rt_kappa_adaptive_IR_band(i,T,T,1,0, pp, cell) * pow(T,4) / (LambdaDust_fac+MIN_REAL_NUMBER); // bound for the gas-dust coupled regime assuming T ~ Td
+    double T2 = T * T;
+    double Tdust_coupled = T - rho_c_arad_fac * rt_kappa_adaptive_IR_band(i,T,T,1,0, pp, cell) * (T2 * T2) / (LambdaDust_fac+MIN_REAL_NUMBER); // bound for the gas-dust coupled regime assuming T ~ Td
     Tdust_guess = DMAX(Tdust_coupled, Tdust_guess);
 #endif
 #endif // end non-RT case for guess
@@ -666,6 +677,91 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
     return 0;
 }
 
+/* Update all Rad_Kappa[0..N_RT_FREQ_BINS-1] for gas cell i in a single pass.
+ * Shares Zfac, kappa_HHe, and return_dust_to_metals_ratio_vs_solar() across all
+ * dust bands (1 call instead of up to 7), and when update_gas_and_ir_bands == 0
+ * (transport sub-steps s > 0 without in-sub-step cooling, where gas ionization/Z
+ * are invariant and transport_subcycle_kick already updated RT_FREQ_BIN_INFRARED)
+ * refreshes only the dust-temperature-dependent bands. */
+KOKKOS_INLINE_FUNCTION
+void rt_update_kappas_for_cell(int i, int update_gas_and_ir_bands, struct particle_data *pp, struct gas_cell_data *cell)
+{
+#ifdef RADTRANSFER
+#if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(NUCLEAR_NETWORK_NEUTRINOS) || defined(RT_FREEFREE) || defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    (void)update_gas_and_ir_bands;
+    for(int k_freq = 0; k_freq < N_RT_FREQ_BINS; k_freq++) {
+        cell[i].Rad_Kappa[k_freq] = rt_kappa(i, k_freq, pp, cell);
+    }
+#else
+    if(update_gas_and_ir_bands) {
+#ifdef RT_CHEM_PHOTOION
+        const double nH_over_Density = HYDROGEN_MASSFRAC / PROTONMASS_CGS * UNIT_MASS_IN_CGS;
+        const double hi_term = cell[i].HI + MIN_REAL_NUMBER;
+#if defined(RT_CHEM_PHOTOION_HE) && defined(RT_PHOTOION_MULTIFREQUENCY)
+        const double hei_term = cell[i].HeI + MIN_REAL_NUMBER;
+        const double heii_term = cell[i].HeII + MIN_REAL_NUMBER;
+        cell[i].Rad_Kappa[RT_FREQ_BIN_H0]  = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0]  + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_H0]  + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_H0]);
+        cell[i].Rad_Kappa[RT_FREQ_BIN_He0] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He0] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He0] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He0]);
+        cell[i].Rad_Kappa[RT_FREQ_BIN_He1] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He1] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He1] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He1]);
+        cell[i].Rad_Kappa[RT_FREQ_BIN_He2] = nH_over_Density * (hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_He2] + hei_term * All.rt_ion_sigma_HeI[RT_FREQ_BIN_He2] + heii_term * All.rt_ion_sigma_HeII[RT_FREQ_BIN_He2]);
+#else
+        cell[i].Rad_Kappa[RT_FREQ_BIN_H0]  = nH_over_Density * hi_term * All.rt_ion_sigma_HI[RT_FREQ_BIN_H0];
+#endif
+#endif
+    }
+#if defined(RT_HARD_XRAY) || defined(RT_SOFT_XRAY) || defined(RT_PHOTOELECTRIC) || defined(RT_NUV) || defined(RT_OPTICAL_NIR) || defined(RT_LYMAN_WERNER) || defined(RT_INFRARED)
+    const double fac = UNIT_SURFDEN_IN_CGS;
+    double Zfac = 1.0, kappa_HHe = 0.35;
+    const int is_gas_cell = (i >= 0) && (pp[i].Type == 0);
+    (void)is_gas_cell;
+#ifdef METALS
+    if(i >= 0) {Zfac = pp[i].Metallicity[0] / All.SolarAbundances[0];}
+#endif
+#if defined(COOLING) && !defined(CHIMES)
+    if(is_gas_cell) {kappa_HHe = 0.02 + 0.35 * cell[i].Ne;}
+#endif
+    if(update_gas_and_ir_bands) {
+#ifdef RT_HARD_XRAY
+        cell[i].Rad_Kappa[RT_FREQ_BIN_HARD_XRAY] = (0.53 + 0.27 * Zfac) * fac;
+#endif
+#ifdef RT_SOFT_XRAY
+        cell[i].Rad_Kappa[RT_FREQ_BIN_SOFT_XRAY] = (127. + 50.0 * Zfac) * fac;
+#endif
+#ifdef RT_INFRARED
+        cell[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = rt_kappa(i, RT_FREQ_BIN_INFRARED, pp, cell);
+#endif
+    }
+#if defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER) || defined(RT_NUV) || defined(RT_OPTICAL_NIR)
+    {
+        const double z_dust = Zfac * return_dust_to_metals_ratio_vs_solar(i, 0, pp, cell);
+#ifdef RT_PHOTOELECTRIC
+        cell[i].Rad_Kappa[RT_FREQ_BIN_PHOTOELECTRIC] = DMAX(kappa_HHe, 720. * DMAX(1.e-4, z_dust)) * fac;
+#endif
+#ifdef RT_LYMAN_WERNER
+        cell[i].Rad_Kappa[RT_FREQ_BIN_LYMAN_WERNER] = DMAX(kappa_HHe, 900. * z_dust) * fac;
+#endif
+#ifdef RT_NUV
+        cell[i].Rad_Kappa[RT_FREQ_BIN_NUV] = DMAX(kappa_HHe, 480. * z_dust) * fac;
+#endif
+#ifdef RT_OPTICAL_NIR
+        cell[i].Rad_Kappa[RT_FREQ_BIN_OPTICAL_NIR] = DMAX(kappa_HHe, 180. * z_dust) * fac;
+#endif
+    }
+#else
+    (void)kappa_HHe; (void)fac; (void)Zfac;
+#endif
+#endif
+#if defined(RT_GENERIC_USER_FREQ)
+    if(update_gas_and_ir_bands) {
+        cell[i].Rad_Kappa[RT_FREQ_BIN_GENERIC_USER_FREQ] = rt_kappa(i, RT_FREQ_BIN_GENERIC_USER_FREQ, pp, cell);
+    }
+#endif
+#endif
+#else
+    (void)i; (void)update_gas_and_ir_bands; (void)pp; (void)cell;
+#endif /* RADTRANSFER */
+}
+
 
 /* ========================================================================
  * rt_absorb_frac_albedo — absorbed fraction = 1 - albedo
@@ -883,7 +979,8 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
     if(dE_lower * dE_upper > 0) {PRINT_WARNING("Failed to bracket Tdust solution for ID=%lld T=%g T_lower=%g T_upper=%g dE_lower=%g dE_upper=%g\n", (long long)(long long)i /* particle index */, T, T_lower,T_upper, dE_lower, dE_upper);}
 
     if(dE!=0){ // root-solve for Tdust
-        BrentRootfindResult rfr = brent_rootfind(dust_dE_rootfn, T_lower-T, T_upper-T, dE_lower, dE_upper, dTdust_tol, 1.e-12*T, MAXITER); /* the absolute tolerance, on the temperature scale, ends the solve when the root is at Tdust = T, where a relative one is zero */
+        double rel_tol = dTdust_tol * DMIN(1., T_lower / DMAX(fabs(T_lower-T), fabs(T_upper-T))); /* solved in Tdust-T: in hot gas |T-Tdust| >> Tdust, and a tolerance relative to it alone leaves Tdust itself unresolved */
+        BrentRootfindResult rfr = brent_rootfind(dust_dE_rootfn, T_lower-T, T_upper-T, dE_lower, dE_upper, rel_tol, 1.e-12*T, MAXITER); /* the absolute tolerance, on the temperature scale, ends the solve when the root is at Tdust = T, where a relative one is zero */
         Tdust = rfr.x + T;
     }
     double LambdaDust = 0;
@@ -1247,7 +1344,7 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
                 {
                     radacc[kx] = -dt_entr * slabfac_rp * cell[i].flux_limiter(kf) * (cell[i].Gradients.Rad_E_gamma_ET[kf][kx] / cell[i].Density) / All.cf_atime; // naive radiation-pressure calc for FLD methods [physical units]
                     rmag += radacc[kx]*radacc[kx]; // compute magnitude
-                    if(mode==0) {vel_i[kx]=(C_LIGHT_CODE_REDUCED/C_LIGHT_CODE)*pp[i].Vel[kx]/All.cf_atime;} else {vel_i[kx]=(C_LIGHT_CODE_REDUCED/C_LIGHT_CODE)*cell[i].VelPred[kx]/All.cf_atime;} // [for comoving] note this is the 'effective' u appearing in the RHD equations for an RSOL, care needed with these factors!
+                    if(mode==0) {vel_i[kx]=RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS*pp[i].Vel[kx]/All.cf_atime;} else {vel_i[kx]=RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS*cell[i].VelPred[kx]/All.cf_atime;} // the 'effective' u appearing in the RHD equations for an RSOL (c_r/c in the mixed frame); zero in the comoving frame, which has no v.F work term
                 }
                 if(rmag > 0)
                 {

@@ -2046,6 +2046,12 @@ static int ngl_walk_lanes_per_query(int num_active)
     return w;
 }
 
+/* Internal list-builder implementation; max_pairs/fit_sources bound is used by batched group search. */
+static void ngl_build_impl(struct particle_data *P_shared, int num_total, int *active_indices_host, int num_active,
+                           int search_mode, int type_bitmask, gpu_neighbor_list_t *gnl, gpu_spatial_index_t *cached_idx,
+                           double search_radius_factor, const double *search_radii_host, const double *source_positions_host,
+                           const char *caller_label, double j_kernel_radius_scale, mode_b_radius_policy_t radius_policy,
+                           int64_t max_pairs, int *fit_sources);
 void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                         int *active_indices_host, int num_active,
                         int search_mode, int type_bitmask,
@@ -2058,7 +2064,27 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                         double j_kernel_radius_scale,
                         mode_b_radius_policy_t radius_policy)
 {
+    ngl_build_impl(P_shared, num_total, active_indices_host, num_active, search_mode, type_bitmask, gnl, cached_idx,
+                   search_radius_factor, search_radii_host, source_positions_host, caller_label, j_kernel_radius_scale,
+                   radius_policy, -1, NULL);
+}
+
+static void ngl_build_impl(struct particle_data *P_shared, int num_total,
+                           int *active_indices_host, int num_active,
+                           int search_mode, int type_bitmask,
+                           gpu_neighbor_list_t *gnl,
+                           gpu_spatial_index_t *cached_idx,
+                           double search_radius_factor,
+                           const double *search_radii_host,
+                           const double *source_positions_host,
+                           const char *caller_label,
+                           double j_kernel_radius_scale,
+                           mode_b_radius_policy_t radius_policy,
+                           int64_t max_pairs,
+                           int *fit_sources)
+{
     GIZMO_GPU_ENSURE_ALL_FRESH();
+    if(fit_sources) {*fit_sources = num_active;}
 
     gnl->num_active = num_active;
     /* Everything this function hands back starts null, so a failure part-way through
@@ -2385,15 +2411,130 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     gnl->offsets = (int64_t *) ngl_pool_get(offsets_bytes, "ngl_pairs_offsets");
     if(!gnl->offsets) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the CSR row offsets", offsets_bytes); return;}
 
-    /* Per-particle scratchpad for fused single-pass build. Each active particle
-     * gets a fixed stride (NGL_SCRATCH_STRIDE) of int slots in d_scratch; the BVH
-     * walk emits j-indices directly there, with the count tracked in d_counts.
-     * After scan + compact we transcribe into the dense CSR neighbors[] array.
-     * Memory: stride * num_active * 4 bytes (e.g. 256 * 2M * 4 = 2GB). */
+    /* Per-particle scratchpad for fused single-pass build.
+     * On CPU (HostSpace), avoid allocating/freeing num_active * 512 * 4 bytes (0.5-2 GB)
+     * per call and 2 KB strided writes: use persistent per-thread dense std::vector<int>
+     * buffers with an L1-hot stack staging buffer, then scatter into exact-size gnl->neighbors.
+     * Produces the exact same CSR offsets and neighbor order as the GPU path. */
     constexpr int NGL_SCRATCH_STRIDE = 512;
+    size_t na_safe = (size_t)((num_active > 0) ? num_active : 1);
+    if(gizmo_gpu_default_space_is_host()) {
+        int n_threads = 1;
+#ifdef _OPENMP
+        n_threads = omp_get_max_threads();
+        if(n_threads < 1) {n_threads = 1;}
+#endif
+        static std::vector<std::vector<int>> tls_ngb;
+        static std::vector<int> host_counts, host_src_tid;
+        static std::vector<int64_t> host_src_off;
+        if((int)tls_ngb.size() < n_threads) {tls_ngb.resize((size_t)n_threads);}
+        if(host_counts.size() < na_safe) {
+            host_counts.resize(na_safe);
+            host_src_tid.resize(na_safe);
+            host_src_off.resize(na_safe);
+        }
+        const int smode = search_mode;
+        const double sr_fac = search_radius_factor;
+        const double j_rad_scale = j_kernel_radius_scale;
+        const double *radii = d_radii;
+        const double *src_pos = d_source_pos;
+        const struct SidxSegmentView own_walk = own_view, ghost_walk = ghost_view;
+#ifdef _OPENMP
+        #pragma omp parallel
+#endif
+        {
+            int tid = 0;
+#ifdef _OPENMP
+            tid = omp_get_thread_num();
+#endif
+            std::vector<int> &buf = tls_ngb[(size_t)tid];
+            buf.clear();
+            int local_buf[NGL_SCRATCH_STRIDE];
+#ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 64)
+#endif
+            for(int aa = 0; aa < num_active; aa++) {
+                const double h_i = radii[aa] * sr_fac;
+                const double pos_i[3] = {src_pos[aa*3+0], src_pos[aa*3+1], src_pos[aa*3+2]};
+                const int cnt = sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
+                                                     local_buf, NGL_SCRATCH_STRIDE);
+                host_counts[(size_t)aa] = cnt;
+                host_src_tid[(size_t)aa] = tid;
+                const size_t base = buf.size();
+                host_src_off[(size_t)aa] = (int64_t)base;
+                if(cnt > 0) {
+                    if(cnt <= NGL_SCRATCH_STRIDE) {
+                        buf.insert(buf.end(), local_buf, local_buf + cnt);
+                    } else {
+                        buf.resize(base + (size_t)cnt);
+                        sidx_search_segments(own_walk, ghost_walk, pos_i, h_i, j_rad_scale, smode,
+                                             buf.data() + base, cnt);
+                    }
+                }
+            }
+        }
+        int64_t total = 0;
+        for(int aa = 0; aa < num_active; aa++) {
+            gnl->offsets[aa] = total;
+            total += (int64_t)host_counts[(size_t)aa];
+        }
+        if(total < 0 || (uint64_t)total > (uint64_t)(SIZE_MAX / sizeof(int))) {
+            fprintf(stderr,
+                "[NGL FATAL rank=%d] CSR total_pairs implausible: caller=%s num_active=%d "
+                "total_pairs=%lld  search_radius_factor=%g j_kernel_radius_scale=%g\n",
+                ThisTask, caller_label ? caller_label : "?", num_active, (long long)total,
+                search_radius_factor, j_kernel_radius_scale);
+            fflush(stderr);
+            endrun(915100);
+        }
+        gnl->offsets[num_active] = total;
+        gnl->total_pairs = total;
+
+        /* Mirror the device path's bounded-list contract (max_pairs >= 0, fit_sources set) for batched group search. */
+        if(max_pairs >= 0 && fit_sources && total > max_pairs && num_active > 1) {
+            int k = 1;
+            while(k < num_active && gnl->offsets[k + 1] <= max_pairs) {k++;}
+            *fit_sources = k;
+            constexpr size_t NGL_TLS_MAX_RETAINED_INTS = (size_t)4 * 1024 * 1024;
+            for(auto &b : tls_ngb) {
+                if(b.capacity() > NGL_TLS_MAX_RETAINED_INTS) {std::vector<int>().swap(b);}
+            }
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+            ngl_leave_csr_empty(gnl, num_active);
+            cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+            return;
+        }
+
+        size_t neighbors_bytes = (size_t)((total > 0) ? total : 1) * sizeof(int);
+        gnl->neighbors = (int *) ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors");
+        if(!gnl->neighbors) {
+            for(auto &b : tls_ngb) {std::vector<int>().swap(b);}
+            std::vector<int>().swap(host_counts);
+            std::vector<int>().swap(host_src_tid);
+            std::vector<int64_t>().swap(host_src_off);
+            ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the CSR neighbour list", neighbors_bytes);
+            return;
+        }
+        int *neighbors = gnl->neighbors;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if(num_active > 1024)
+#endif
+        for(int aa = 0; aa < num_active; aa++) {
+            const int cnt = host_counts[(size_t)aa];
+            if(cnt > 0) {
+                const int *src = tls_ngb[(size_t)host_src_tid[(size_t)aa]].data() + host_src_off[(size_t)aa];
+                memcpy(neighbors + gnl->offsets[aa], src, (size_t)cnt * sizeof(int));
+            }
+        }
+        /* Bound persistent per-thread scratch capacity so a one-off spike never stays resident. */
+        constexpr size_t NGL_TLS_MAX_RETAINED_INTS = (size_t)4 * 1024 * 1024;
+        for(auto &b : tls_ngb) {
+            if(b.capacity() > NGL_TLS_MAX_RETAINED_INTS) {std::vector<int>().swap(b);}
+        }
+    } else {
     /* size_t cast required: int * int overflows for num_active > ~4.19M (e.g. fire_m11i
      * gas-per-rank), wrapping to negative int → ~UINT64_MAX after promotion to size_t. */
-    size_t na_safe = (size_t)((num_active > 0) ? num_active : 1);
     size_t scratch_bytes = na_safe * (size_t)NGL_SCRATCH_STRIDE * sizeof(int);
     int *d_scratch = (int *) ngl_alloc_device(scratch_bytes, "ngl_pairs_scratch");
     if(!d_scratch) {ngl_build_leave_empty(gnl, num_active, d_radii, d_source_pos, NULL, NULL, "the neighbour-walk scratchpad", scratch_bytes); return;}
@@ -2455,17 +2596,6 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 
     }
 
-    /* Count overflow particles (count > stride: they need a re-walk in compact phase) */
-    int overflow_count = 0;
-    {
-        int *counts = d_counts;
-        Kokkos::parallel_reduce("ngb_overflow_check", num_active,
-            KOKKOS_LAMBDA(int aa, int &local) {
-                if(counts[aa] > NGL_SCRATCH_STRIDE) local++;
-            }, overflow_count);
-        Kokkos::fence();
-    }
-
     /* GPU exclusive prefix scan: counts → offsets, returning total.
        Counts are correct even for overflow particles (search_neighbors_sfc_gpu
        returns the true count regardless of bounded write). */
@@ -2498,6 +2628,22 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     int64_t total = total_ll;
     gnl->offsets[num_active] = total;
     gnl->total_pairs = total;
+
+    /* A caller that bounds its list (max_pairs >= 0, fit_sources set): above the bound nothing more is allocated; the list is
+     * handed back empty and valid, with the longest prefix of the active particles whose pairs fit (at least one) in
+     * *fit_sources, for the caller to search again.  No stop is requested: the caller decides. */
+    if(max_pairs >= 0 && fit_sources && total > max_pairs && num_active > 1) {
+        int k = 1;
+        while(k < num_active && gnl->offsets[k + 1] <= max_pairs) {k++;}
+        *fit_sources = k;
+        Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_counts);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_scratch);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+        ngl_leave_csr_empty(gnl, num_active);
+        cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+        return;
+    }
 
     /* Allocate CSR neighbors array (length is 64-bit; element type stays int) */
     size_t neighbors_bytes = (size_t)((total > 0) ? total : 1) * sizeof(int);
@@ -2536,6 +2682,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     /* Free temporaries.  The staged query radii and positions are kept for the trim below. */
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_scratch);
     Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_counts);
+    }
 
 
     /* Two things may remain to be done to the walk's list, both on one host copy of it.
@@ -2555,8 +2702,15 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
     const int need_drift = !pool_current;
     const int need_trim = !own_frame.exact;
     if(gnl->total_pairs > 0 && gnl->neighbors && (need_drift || need_trim)) {
-        std::vector<int> ngb_host((size_t)gnl->total_pairs);
-        gpu_ngb_copy_neighbors_to_host(gnl, ngb_host.data());
+        std::vector<int> ngb_host;
+        const int *ngb_read = NULL;
+        if(gizmo_gpu_default_space_is_host() && !need_trim) {
+            ngb_read = gnl->neighbors;
+        } else {
+            ngb_host.resize((size_t)gnl->total_pairs);
+            gpu_ngb_copy_neighbors_to_host(gnl, ngb_host.data());
+            ngb_read = ngb_host.data();
+        }
         if(need_drift) {
             /* Ghosts imported for this step were advanced to the current time by
              * their owners before being packed, so the whole imported segment is
@@ -2585,7 +2739,7 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
             if(++pool_seen_gen == 0u) {std::fill(pool_seen.begin(), pool_seen.end(), 0u); pool_seen_gen = 1u;}
             pool_behind.clear();
             for(int64_t idx_n = 0; idx_n < gnl->total_pairs; idx_n++) {
-                int j = ngb_host[idx_n];
+                int j = ngb_read[idx_n];
                 if(j < 0 || j >= num_total) continue;
                 if(ghosts_current && j >= ghost_base) continue;
                 if(pool_seen[(size_t)j] == pool_seen_gen) continue;
@@ -2755,12 +2909,26 @@ void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_to
                                         int j_type_bitmask, int search_mode,
                                         neighbor_list_t *out)
 {
+    gpu_build_cross_type_neighbor_list(P_host, num_total, i_active_indices, num_active, i_search_radii_host,
+                                       j_type_bitmask, search_mode, out, NULL, -1, NULL);
+}
+
+void gpu_build_cross_type_neighbor_list(struct particle_data *P_host, int num_total,
+                                        int *i_active_indices, int num_active,
+                                        const double *i_search_radii_host,
+                                        int j_type_bitmask, int search_mode,
+                                        neighbor_list_t *out,
+                                        gpu_spatial_index_t *cached_idx,
+                                        int64_t max_pairs,
+                                        int *fit_sources)
+{
     /* The caller's own array (group finding), searched where its particles stand; the particle arena describes
      * the particle storage and is left pointing there. */
     gpu_neighbor_list_t gpu_nl;
-    gpu_ngb_list_build(P_host, num_total, i_active_indices, num_active,
-                       search_mode, j_type_bitmask, &gpu_nl, NULL,
-                       1.0 /* search_radius_factor */, i_search_radii_host, NULL, "xtype");
+    ngl_build_impl(P_host, num_total, i_active_indices, num_active,
+                   search_mode, j_type_bitmask, &gpu_nl, cached_idx,
+                   1.0 /* search_radius_factor */, i_search_radii_host, NULL, "xtype",
+                   1.0, MODE_B_RADIUS_DEFAULT, max_pairs, fit_sources);
 
     /* Copy CSR into mymalloc neighbor_list_t */
     out->num_active = num_active;
@@ -3250,6 +3418,7 @@ int gx_mode_d_staging_acquire(void)
     if(gx_mode_d_staging_refused) {return 1;}
     gx_mode_d_staging_base = (char *) gizmo_gpu_alloc_pinned_host(GX_MODE_D_STAGING_BYTES, "ngl_moded_staging");
     if(!gx_mode_d_staging_base) {return 1;}
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) GX_MODE_D_STAGING_BYTES);
     try {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
         const auto instances = Kokkos::Experimental::partition_space(Kokkos::DefaultExecutionSpace(), 1, 1);
@@ -3272,7 +3441,8 @@ int gx_mode_d_staging_acquire(void)
         for(int k = 0; k < events_made; k++) {gx_mode_d_eval_events[k].destroy();}
         delete gx_mode_d_copy_instance; gx_mode_d_copy_instance = NULL;
         delete gx_mode_d_eval_instance; gx_mode_d_eval_instance = NULL;
-        gizmo_gpu_free_pinned_host(gx_mode_d_staging_base); gx_mode_d_staging_base = NULL; return 1;
+        gizmo_gpu_free_pinned_host(gx_mode_d_staging_base); gx_mode_d_staging_base = NULL;
+        gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_BYTES); return 1;
     }
     return 0;
 }
@@ -3304,6 +3474,7 @@ void gx_mode_d_staging_release(void)
     delete gx_mode_d_eval_instance; gx_mode_d_eval_instance = NULL;
     gizmo_gpu_free_pinned_host(gx_mode_d_staging_base);
     gx_mode_d_staging_base = NULL;
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) GX_MODE_D_STAGING_BYTES);
 }
 
 /* The top-leaf map (see gpu_neighbor_list.h): one device array per tree, built on first use after a build. */

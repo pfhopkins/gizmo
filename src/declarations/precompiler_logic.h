@@ -1691,6 +1691,10 @@
 #if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) && (defined(COSMIC_RAY_FLUID) || defined(RT_COMPGRAD_EDDINGTON_TENSOR))
 #define TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
 #endif
+/* each cell takes only the transport sub-steps it needs; with cooling inside the sub-steps every active cell takes all of them */
+#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_PER_CELL_LEVELS) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+#define TRANSPORT_SUBCYCLE_CELL_LEVELS
+#endif
 
 /* enable appropriate chemistry flags if we are using the photoionization modules */
 #if defined(RT_CHEM_PHOTOION)

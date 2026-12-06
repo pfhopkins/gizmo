@@ -78,6 +78,7 @@ struct HydroForceActiveData
     double       h_search;
     /* Per-active input — the per-particle hydra block */
     struct hydro_data_in local;
+    struct hydro_row_precomp precomp; /* row invariants (V_i, Particle_Size_i, hinv_i, optional tau_c_i) */
     bool enabled;   /* row gate: false for a gas cell driven to Mass<=0 after the
                      * shared row list was frozen (feedback/swallow can kill a cell
                      * mid-corridor). Legacy rebuilt row lists post-feedback with a
@@ -460,6 +461,9 @@ struct HydroForceSpec
 #ifdef HYDRO_EXACT_PAIR_FLUX_EXCHANGE
         active.pf_index = i;
 #endif
+        if(active.enabled) {
+            active.precomp = hydro_row_precomp_init(local);
+        }
         return active;
     }
 
@@ -522,7 +526,6 @@ struct HydroForceSpec
         if(accum.MaxSignalVel < kernel.sound_i) { accum.MaxSignalVel = kernel.sound_i; }
 
         struct Conserved_var_Riemann Fluxes;
-        for(size_t b = 0; b < sizeof(Fluxes); b++) ((char*)&Fluxes)[b] = 0;
 
         hydro_accumulate_neighbor(
             const_cast<struct hydro_data_in&>(active.local),
@@ -531,7 +534,8 @@ struct HydroForceSpec
             neighbor.P, neighbor.CellP,
             neighbor.TimeBinActive_ptr,
             neighbor.need_wakeup_ptr,
-            neighbor.wakeup_dirty_ptr, HYDRO_PAIR_HYDRO_PASS, nullptr);
+            neighbor.wakeup_dirty_ptr, HYDRO_PAIR_HYDRO_PASS, nullptr,
+            active.precomp);
 #ifdef HYDRO_EXACT_PAIR_FLUX_EXCHANGE
         if(neighbor.pf_rec && (Fluxes.v[0] != 0 || Fluxes.v[1] != 0 || Fluxes.v[2] != 0 || Fluxes.p != 0)) { /* exactly what this pair added to the active cell's rates */
             long long k = Kokkos::atomic_fetch_add(neighbor.pf_count, 1LL);
@@ -601,7 +605,7 @@ struct HydroForceSpec
 #if defined(RT_EVOLVE_ENERGY)
         for(int k = 0; k < N_RT_FREQ_BINS; k++) { dst.Dt_Rad_E_gamma[k] += src.Dt_Rad_E_gamma[k]; }
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         for(int k = 0; k < N_RT_FREQ_BINS; k++) { for(int kv = 0; kv < 3; kv++) { dst.Dt_Rad_Flux[k][kv] += src.Dt_Rad_Flux[k][kv]; } }
 #endif
 #if defined(RT_INFRARED)

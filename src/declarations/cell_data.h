@@ -453,7 +453,9 @@ extern struct gas_cell_data
 #ifdef RT_EVOLVE_FLUX
     Vec3<MyFloat> Rad_Flux[N_RT_FREQ_BINS];    /*!< photon energy flux density (energy/time/area), for methods which track this explicitly (e.g. M1) */
     Vec3<MyFloat> Rad_Flux_Pred[N_RT_FREQ_BINS];/*!< predicted photon energy flux density for drift operations (needed for adaptive timestepping) */
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR) /* otherwise the flux update takes the pressure-tensor divergence from the gradients and never reads this */
     Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS]; /*!< time derivative of photon energy flux density */
+#endif
 #else
 #define Rad_Flux_Pred Rad_Flux
 #endif

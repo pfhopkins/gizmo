@@ -24,6 +24,7 @@
 #ifdef COSMIC_RAY_FLUID
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
 #endif
+#include "hydro_pair_types.h"
 #include "compute_finitevol_faces_functions.h"
 
 #ifndef MINMAX_CHECK
@@ -204,11 +205,7 @@ struct GasGraddata_out_iter_
 #endif
 
 
-/* The radiation gradients a slope limiter acts on (FLD/OTVET energy, second-order M1); the
-   cosmic-ray pressure gradient and the M1 energy gradient are not limited. */
-#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_M1_SECONDORDER))
-#define GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
-#endif
+/* GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED is defined canonically in hydro_pair_types.h. */
 
 #ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
 /* Output of the transported-fields-only gradient pass the transport sub-steps run: the same
@@ -271,8 +268,11 @@ void gradient_transport_pair_differences(const struct Quantities_for_Transport_G
                                          struct gradient_transport_differences &d)
 {
 #ifdef COSMIC_RAY_FLUID
+    const double cr_inv_vol_j = (CellP[j].Mass > 0 && CellP[j].Density > 0) ? (CellP[j].Density / CellP[j].Mass) : 0.0;
     for(int k=0;k<N_CR_PARTICLE_BINS;k++) {
-        d.dpCR[k] = Get_Gas_CosmicRayPressure(j, k, CellP) - local.CosmicRayPressure[k];
+        const double ecr_j = CellP[j].CosmicRayEnergyPred[k];
+        const double pcr_j = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_j * cr_inv_vol_j) : 0.0;
+        d.dpCR[k] = pcr_j - local.CosmicRayPressure[k];
         if constexpr (track_extrema) {MINMAX_CHECK(d.dpCR[k], minima.CosmicRayPressure[k], maxima.CosmicRayPressure[k]);}
     }
 #endif
@@ -854,6 +854,11 @@ void gradient_accumulate_neighbor_transport(const struct Quantities_for_Transpor
 {
     double r2, h_j;
     if(!gradient_pair_separation(pos_i, kernel, j, P, CellP, &r2, &h_j)) return;
+#ifndef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
+    /* Without slope-limiter extrema, only i's own kernel (r < h_i) contributes:
+     * short-circuit before sqrt(r2) and kernel_main. */
+    if(r2 >= kernel->h_i * kernel->h_i) return;
+#endif
     if(!gradient_pair_kernels<false>(kernel, r2, h_j, hinv, hinv3, hinv4, kernel_mode_i)) return;
     struct gradient_transport_differences d;
 #ifdef GRADIENT_TRANSPORT_FIELDS_SLOPE_LIMITED
@@ -862,7 +867,6 @@ void gradient_accumulate_neighbor_transport(const struct Quantities_for_Transpor
     gradient_transport_pair_differences<true>(local, V_i, j, P, CellP, out->Minima, out->Maxima, d);
     if(kernel->r >= kernel->h_i) return;
 #else
-    if(kernel->r >= kernel->h_i) return;   /* only i's own kernel contributes to i's gradient */
     struct Quantities_for_Transport_Gradients no_extrema;
     gradient_transport_pair_differences<false>(local, V_i, j, P, CellP, no_extrema, no_extrema, d);
 #endif
