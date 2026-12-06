@@ -203,8 +203,12 @@ extern "C" void particle_staging_scatter(struct ParticleStagingBatch *batch,
     }
 }
 
-/* See the header for why the storage is per-caller and why the refresh is
-   unconditional. */
+#ifndef GPU_TREE_STORAGE_PLACEMENT
+#define GPU_TREE_STORAGE_PLACEMENT 0
+#endif
+
+/* See the header for why the storage is per-caller and generation-gated on
+   DriftTableGeneration (bumped by init_drift_table()). */
 extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKickTableView *view)
 {
     if(!storage || !view) {return 1;}
@@ -213,6 +217,11 @@ extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKic
                                   All.ComovingIntegrationOn ? 1 : 0);
     if(!view->comoving) {return 0;}   /* tables never built; the elapsed-time branch needs none of them */
 
+    struct DriftMirrorGen { double **slot; double *ptr; unsigned long long gen; int valid; };
+    static DriftMirrorGen mirror_gens[16] = {};
+    const unsigned long long cur_gen = DriftTableGeneration;
+    int need_fill = 0;
+
     if(!*storage) {
         *storage = (double *) gizmo_gpu_alloc_shared(2 * DRIFT_TABLE_LENGTH * sizeof(double), NULL);
         if(!*storage) {
@@ -220,10 +229,37 @@ extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKic
                                           __FILE__, __LINE__, __FUNCTION__);
             return 1;
         }
+        gizmo_gpu_place_shared(*storage, 2 * DRIFT_TABLE_LENGTH * sizeof(double),
+                               GPU_TREE_STORAGE_PLACEMENT, "drift_kick_table");
+        need_fill = 1;
     }
-    for(int i = 0; i < DRIFT_TABLE_LENGTH; i++) {
-        (*storage)[i]                      = DriftTable[i];
-        (*storage)[DRIFT_TABLE_LENGTH + i] = GravKickTable[i];
+
+    int slot_idx = -1;
+    for(int s = 0; s < 16; s++) {
+        if(mirror_gens[s].valid && mirror_gens[s].slot == storage) {slot_idx = s; break;}
+    }
+    if(slot_idx < 0) {
+        for(int s = 0; s < 16; s++) {
+            if(!mirror_gens[s].valid) {slot_idx = s; break;}
+        }
+        need_fill = 1;
+    } else if(mirror_gens[slot_idx].ptr != *storage || mirror_gens[slot_idx].gen != cur_gen) {
+        need_fill = 1;
+    }
+
+    if(need_fill) {
+        /* Fence before overwriting a device-readable table buffer that a prior kernel may still read. */
+        Kokkos::fence();
+        for(int i = 0; i < DRIFT_TABLE_LENGTH; i++) {
+            (*storage)[i]                      = DriftTable[i];
+            (*storage)[DRIFT_TABLE_LENGTH + i] = GravKickTable[i];
+        }
+        if(slot_idx >= 0) {
+            mirror_gens[slot_idx].slot  = storage;
+            mirror_gens[slot_idx].ptr   = *storage;
+            mirror_gens[slot_idx].gen   = cur_gen;
+            mirror_gens[slot_idx].valid = 1;
+        }
     }
     *view = drift_kick_table_view(*storage, *storage + DRIFT_TABLE_LENGTH,
                                   DriftTable_logTimeBegin, DriftTable_logTimeMax,

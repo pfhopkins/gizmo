@@ -181,10 +181,12 @@ void particle_staging_scatter(struct ParticleStagingBatch *batch,
  * passes it here, and this owns the allocate-and-fill policy so the two device drift
  * paths cannot drift apart in how they build the view.
  *
- * The refresh is unconditional by design: init() runs before init_drift_table() in
- * begrun, so a device drift issued during startup would otherwise cache the
- * still-zeroed tables and never recover. Two tables of DRIFT_TABLE_LENGTH doubles is
- * 16 KB, which is in the noise next to the work it serves.
+ * The mirror is populated on first allocation and whenever `DriftTableGeneration`
+ * advances (bumped by `init_drift_table()` in core/driftfac.cc). Tracking the
+ * generation avoids rewriting the 16 KB managed buffer from the host on every walk
+ * call (which otherwise migrates managed pages back to host RAM on coherent GPUs),
+ * while still ensuring that a device drift issued before `init_drift_table()` never
+ * retains zeroed tables once `init_drift_table()` runs.
  *
  * On a non-cosmological run the tables are never built and never read: nothing is
  * allocated, and the view selects the elapsed-time branch of the interpolator.

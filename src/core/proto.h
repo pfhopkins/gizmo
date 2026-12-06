@@ -694,6 +694,7 @@ extern "C" void *gizmo_gpu_alloc_shared_cached(size_t nbytes, const char *label)
 extern "C" void  gizmo_gpu_free_shared_cached(void *ptr);                         /* releases gizmo_gpu_alloc_shared_cached memory (or plain SharedSpace pointer) */
 extern "C" void  gizmo_gpu_shared_cache_drain(void);                              /* returns cached SharedSpace blocks */
 extern "C" void  gizmo_gpu_shared_cache_release(void);                            /* drains at teardown, later releases pass through */
+extern "C" void  gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, const char *what); /* preferred-location + other-side-accessed hint for managed buffers (0=none, 1=host, 2=device) */
 extern "C" void  gizmo_gpu_place_shared_host(void *p, size_t nbytes, const char *what); /* host-preferred + device-mapped hint for managed buffers */
 extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label);   /* device-only memory */
 extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label);     /* host memory obtained through Kokkos */
@@ -1525,6 +1526,7 @@ double drift_integ(double a, void *param);
 double gravkick_integ(double a, void *param);
 double growthfactor_integ(double a, void *param);
 void init_drift_table(void);
+extern unsigned long long DriftTableGeneration; /* bumped each time init_drift_table() populates DriftTable/GravKickTable */
 double get_drift_factor(integertime time0, integertime time1, int i, int mode);
 double get_drift_factor_undilated(integertime time0, integertime time1);
 double measure_time(void);

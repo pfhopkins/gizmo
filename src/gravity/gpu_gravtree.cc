@@ -1340,9 +1340,19 @@ gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_me
     /* Lazy source payload for this local leaf: evaluate the SSOT helper on-device
      * (identical gates/formula to the eager prefill) instead of reading the dense
      * arrays. Only local particle leaves reach this branch -- foreign leaves and
-     * nodes stay moment-backed. */
+     * nodes stay moment-backed. Skip the helper completely for targets that never
+     * consume its outputs (non-gas targets when COSMIC_RAY_SUBGRID_LEBRON is off). */
     struct gravtree_source_inputs_t lazy_src;
-    if(ctx.use_lazy_source) { gravtree_fill_particle_source_inputs(no, P_dev, ctx.CellP_dev, &lazy_src); }
+    if(ctx.use_lazy_source) {
+#if defined(COSMIC_RAY_SUBGRID_LEBRON)
+        const int need_lazy = 1;
+#elif defined(RT_USE_GRAVTREE)
+        volatile int need_lazy = in.valid_gas_particle_for_rt;
+#else
+        const int need_lazy = 0;
+#endif
+        if(need_lazy) { gravtree_fill_particle_source_inputs(no, P_dev, ctx.CellP_dev, &lazy_src); }
+    }
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
     /* per-interaction DM state for this leaf particle (mirrors forcetree.cc) */
@@ -2029,6 +2039,11 @@ struct GravPacketMaskedPolicy {
     /* Members share one traversal and then evaluate its records in parallel, so the packet is
        what makes that sharing worth having: the configured size. */
     static constexpr int  packet_size      = TREE_QUERY_PACKET_SIZE;
+    /* Evaluate accepted multipole nodes inline during walk() (single-member cooperative teams
+       only, where every walker owns a lane partial sum for the sole target); leaves still buffer
+       into records[] so all lanes evaluate them in a pure-leaf flush with zero node/leaf warp
+       divergence. False for multi-member packets and depth-first single-walker packets. */
+    static constexpr bool eval_nodes_inline = false;
 
     /* Which members take this particle leaf, and the record that the flush evaluates. */
     template <class Engine>
@@ -2098,15 +2113,21 @@ struct GravPacketMaskedTeamPolicy : GravPacketMaskedPolicy {
     static constexpr bool team_evaluates = true;
 };
 
-/* Single-target cooperative team policy (packet_size = 1): used when flat stragglers are sparse
- * enough that every straggler gets its own full cooperative team without union-bloat across
- * spatially distant compacted stragglers. */
+/* Single-target cooperative team policy (packet_size = 1): used when the active target set
+ * fits within one full hardware wave of cooperative teams (or for sparse flat stragglers), so
+ * every target gets its own full 64-thread team without cross-target union-bloat. Accepted
+ * multipole nodes are evaluated inline during walk() with the already-loaded prelude/geometry,
+ * eliminating duplicate node preludes and ~80% of chunk flushes, while particle leaves flush
+ * together in a pure-leaf pass across all 64 lanes. */
 struct GravPacketSingleTeamPolicy : GravPacketMaskedTeamPolicy {
-    static constexpr int packet_size = 1;
+    static constexpr int  packet_size       = 1;
+    static constexpr bool eval_nodes_inline = true;
 };
 
 template <class Policy>
 struct GpuGravPacketWalk {
+    static_assert(!Policy::eval_nodes_inline || (Policy::packet_size == 1 && Policy::team_evaluates),
+                  "eval_nodes_inline requires a single-member cooperative team policy");
     using TeamMember = Kokkos::TeamPolicy<>::member_type;
     /* Member inputs published to team scratch: needed by a team whose lanes share a member's
        evaluation, and by a policy that keeps its sums out of registers (which also allocates one
@@ -2148,6 +2169,7 @@ struct GpuGravPacketWalk {
                                                grav_pair_optional_acc_t &pair, gpu_grav_member_optional_sums_t &optional_sums) const
     {
         if(no < ctx.treeParticleSlots) {gpu_grav_evaluate_leaf(ctx, no, in, core, pair, optional_sums); return 1;}
+        if constexpr (Policy::eval_nodes_inline) {return 0;}   /* inline-node policies only record particle leaves */
         gpu_grav_node_prelude_t nd;
         const gpu_grav_node_step_t step = gpu_grav_node_prelude(ctx, no, nd);
         if(step != GPU_GRAV_NODE_DECIDE) {return 0;}   /* an accepted node is one the prelude handed to the decision */
@@ -2155,6 +2177,52 @@ struct GpuGravPacketWalk {
         if(!gpu_grav_node_member_geometry(ctx, nd, in.open, s_node, mass_node, dr, r2)) {return 0;}   /* a member with the bit set is never a star seeing a pure-star node */
         gpu_grav_evaluate_node(ctx, nd, in, core, pair, optional_sums, s_node, mass_node, dr, r2);
         return 1;
+    }
+
+    /* Evaluate one lane's share of the current record chunk.  Multi-member cooperative teams
+     * (team_evaluates && !eval_nodes_inline) run two passes over the same chunk -- nodes first,
+     * leaves second -- so HBM-resident node evaluations do not stall behind system-memory leaf
+     * evaluations inside the same warp.  Checking lane_ok between passes is lane-local (no extra
+     * team barrier); if another lane fails in pass 1, the whole packet is still discarded safely
+     * after the post-flush barrier.  Single-walker packets keep single-pass append order, and
+     * eval_nodes_inline teams already have pure-leaf chunks. */
+    KOKKOS_INLINE_FUNCTION void flush_lane_records(const grav_walk_record_t *records, const device_packet_mask_word_t *rmasks,
+                                                   int n_rec, int sub_lane, int lanes, int member, int W,
+                                                   const gpu_grav_member_inputs_t &in, grav_pair_core_acc_t &core,
+                                                   grav_pair_optional_acc_t &pair, gpu_grav_member_optional_sums_t &optional_sums,
+                                                   int *ctr) const
+    {
+        if constexpr (Policy::team_evaluates && !Policy::eval_nodes_inline) {
+            const int treeParticleSlots = ctx.treeParticleSlots;
+            int lane_ok = 1;
+            for(int r = sub_lane; r < n_rec; r += lanes) {
+                if(records[r].no < treeParticleSlots) {continue;}
+                if(!device_packet_mask_test(rmasks + (size_t) r * W, member)) {continue;}
+                if(!evaluate_record(records[r].no, in, core, pair, optional_sums)) {
+                    trav.fail(ctr, GRAV_PACKET_FAIL_RECORD_UNUSABLE);
+                    lane_ok = 0;
+                    break;
+                }
+            }
+            if(lane_ok) {
+                for(int r = sub_lane; r < n_rec; r += lanes) {
+                    if(records[r].no >= treeParticleSlots) {continue;}
+                    if(!device_packet_mask_test(rmasks + (size_t) r * W, member)) {continue;}
+                    if(!evaluate_record(records[r].no, in, core, pair, optional_sums)) {
+                        trav.fail(ctr, GRAV_PACKET_FAIL_RECORD_UNUSABLE);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for(int r = sub_lane; r < n_rec; r += lanes) {
+                if(!device_packet_mask_test(rmasks + (size_t) r * W, member)) {continue;}
+                if(!evaluate_record(records[r].no, in, core, pair, optional_sums)) {
+                    trav.fail(ctr, GRAV_PACKET_FAIL_RECORD_UNUSABLE);
+                    break;
+                }
+            }
+        }
     }
 
     /* The walker: advance its item until its step budget runs out, the chunk is full, it runs out
@@ -2169,12 +2237,18 @@ struct GpuGravPacketWalk {
                                      device_packet_item_t *local, device_packet_mask_word_t *lmasks,
                                      const gpu_grav_open_inputs_t *open,
                                      device_packet_item_t *frontier, device_packet_mask_word_t *fmasks,
-                                     grav_walk_record_t *records, device_packet_mask_word_t *rmasks, int *ctr) const
+                                     grav_walk_record_t *records, device_packet_mask_word_t *rmasks, int *ctr,
+                                     const gpu_grav_member_inputs_t *inline_in,
+                                     gpu_grav_member_sums_t *inline_sums) const
     {
         const int W = trav.mask_words;
         const int treeBase = ctx.treeBase, treeParticleSlots = ctx.treeParticleSlots;
         const int pseudo_start = treeBase + ctx.maxNodes + ctx.maxForeignNodes;
         int budget = trav.steps_per_round, stepped = 0;
+        [[maybe_unused]] grav_pair_core_acc_t inline_core;
+        if constexpr (Policy::eval_nodes_inline && Policy::sums_in_scratch) {
+            if(inline_sums) {inline_core = inline_sums->core;}
+        }
 
         while(1)
         {
@@ -2201,17 +2275,47 @@ struct GpuGravPacketWalk {
             if(step == GPU_GRAV_NODE_SKIP_TO_SIBLING) {no = nd.sibling; continue;}
             if(step == GPU_GRAV_NODE_DESCEND) {no = nd.nextnode; continue;}
 
-            /* the flavour judges the node and records what it accepts; the engine owns only
-               what the resulting open mask means for the traversal */
-            int n_note = 0, n_unship = 0;
-            if(policy.visit_node(*this, no, nd, open, mask, accept_mask, open_mask, ctr, records, rmasks,
-                                 n_note, n_unship) == GRAV_PACKET_STEP_YIELD) {break;}
-            if(n_note)   {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE], n_note);}
-            if(n_unship) {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE], n_unship);}
+            if constexpr (Policy::eval_nodes_inline) {
+                /* Single-target cooperative team: evaluate accepted multipole nodes immediately
+                 * into this lane's private partial sums using the already-loaded prelude and
+                 * geometry, avoiding a record reservation, chunk flush, and second prelude pass. */
+                device_packet_mask_clear(open_mask, W);
+                if(device_packet_mask_test(mask, 0) && inline_in && inline_sums && inline_in->open.alive) {
+                    Vec3<MyFloat> s_node; MyFloat mass_node; Vec3<double> dr; double r2;
+                    if(gpu_grav_node_member_geometry(ctx, nd, inline_in->open, s_node, mass_node, dr, r2)) {
+                        int note = GPU_GRAV_NOTE_NONE;
+                        const gravtree_open_t pred = gpu_grav_node_member_decide(ctx, nd, inline_in->open, mass_node, r2, note);
+                        if(note != GPU_GRAV_NOTE_NONE) {
+                            trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE], 1);
+                            if(note == GPU_GRAV_NOTE_UNSHIPPABLE) {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE], 1);}
+                        }
+                        if(pred == GRAV_OPEN_NODE) {
+                            device_packet_mask_set(open_mask, 0);
+                        } else if(pred == GRAV_ACCEPT_MULTIPOLE) {
+                            if constexpr (Policy::sums_in_scratch) {
+                                gpu_grav_evaluate_node(ctx, nd, *inline_in, inline_core, inline_sums->pair, inline_sums->optional, s_node, mass_node, dr, r2);
+                            } else {
+                                gpu_grav_evaluate_node(ctx, nd, *inline_in, inline_sums->core, inline_sums->pair, inline_sums->optional, s_node, mass_node, dr, r2);
+                            }
+                        }
+                    }
+                }
+            } else {
+                /* the flavour judges the node and records what it accepts; the engine owns only
+                   what the resulting open mask means for the traversal */
+                int n_note = 0, n_unship = 0;
+                if(policy.visit_node(*this, no, nd, open, mask, accept_mask, open_mask, ctr, records, rmasks,
+                                     n_note, n_unship) == GRAV_PACKET_STEP_YIELD) {break;}
+                if(n_note)   {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE], n_note);}
+                if(n_unship) {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE], n_unship);}
+            }
             if(!device_packet_mask_any(open_mask, W)) {no = nd.sibling; continue;}
             /* the packet descends for the openers; the others re-join at the node's sibling */
             if(!trav.descend(nd.nextnode, nd.sibling, no, exit, mask, open_mask, local_head, local_count, local, lmasks,
                              ctr, frontier, fmasks, GRAV_PACKET_FAIL_NO_CONTINUATION)) {break;}
+        }
+        if constexpr (Policy::eval_nodes_inline && Policy::sums_in_scratch) {
+            if(inline_sums) {inline_sums->core = inline_core;}
         }
         if(stepped) {trav.ctr_add(&ctr[DEVICE_PACKET_CTR_STEPPED], stepped);}
     }
@@ -2288,10 +2392,24 @@ struct GpuGravPacketWalk {
         int item_live = (t == 0) ? device_packet_mask_any(mask, W) : 0;   /* a packet of massless targets walks nothing */
         int local_head = 0, local_count = 0;
 
+        const gpu_grav_member_inputs_t *inline_in   = nullptr;
+        gpu_grav_member_sums_t         *inline_sums = nullptr;
+        if constexpr (Policy::eval_nodes_inline) {
+            if(serves) {
+                if constexpr (Policy::sums_in_scratch) {
+                    inline_in   = &((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member];
+                    inline_sums = &((gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
+                } else {
+                    inline_in   = &in;
+                    inline_sums = &sums;
+                }
+            }
+        }
+
         while(1)
         {
             if(is_walker && !ctr[DEVICE_PACKET_CTR_FAILED]) {
-                walk(no, exit, mask, item_live, accept_mask, open_mask, local_head, local_count, local, lmasks, open, frontier, fmasks, records, rmasks, ctr);
+                walk(no, exit, mask, item_live, accept_mask, open_mask, local_head, local_count, local, lmasks, open, frontier, fmasks, records, rmasks, ctr, inline_in, inline_sums);
                 if(item_live || local_count > 0) {trav.ctr_add(&ctr[DEVICE_PACKET_CTR_WORKING], 1);}
             }
             /* the round boundary: the team meets, the frontier is compacted, the done verdict taken */
@@ -2313,19 +2431,13 @@ struct GpuGravPacketWalk {
                         gpu_grav_member_sums_t &slot = ((gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
                         grav_pair_core_acc_t core = slot.core;
                         const int n_rec = ctr[DEVICE_PACKET_CTR_RECORDS];
-                        for(int r = sub_lane; r < n_rec; r += lanes) {
-                            if(!device_packet_mask_test(rmasks + (size_t) r * W, member)) {continue;}
-                            if(!evaluate_record(records[r].no, in_shared, core, slot.pair, slot.optional)) {trav.fail(ctr, GRAV_PACKET_FAIL_RECORD_UNUSABLE); break;}
-                        }
+                        flush_lane_records(records, rmasks, n_rec, sub_lane, lanes, member, W, in_shared, core, slot.pair, slot.optional, ctr);
                         slot.core = core;
                     }
                 } else {
                     if(serves && in.open.alive) {
                         const int n_rec = ctr[DEVICE_PACKET_CTR_RECORDS];
-                        for(int r = sub_lane; r < n_rec; r += lanes) {
-                            if(!device_packet_mask_test(rmasks + (size_t) r * W, member)) {continue;}
-                            if(!evaluate_record(records[r].no, in, sums.core, sums.pair, sums.optional)) {trav.fail(ctr, GRAV_PACKET_FAIL_RECORD_UNUSABLE); break;}
-                        }
+                        flush_lane_records(records, rmasks, n_rec, sub_lane, lanes, member, W, in, sums.core, sums.pair, sums.optional, ctr);
                     }
                 }
                 team.team_barrier();
@@ -2685,14 +2797,13 @@ static int gpu_gravtree_walk_packets(const gpu_grav_walk_ctx_t &ctx, const int *
                                      int *d_fail_by_reason)
 {
     if(gpu_grav_coop_first_row(n_cand) >= 0) {
-        /* When n_cand is sparse enough that giving every target its own full cooperative team
-         * still uses at most 1 / q_dev of the device's hardware lanes (so a q_dev-wide packet
-         * would utilize < 1 / q_dev^2 of the device), launch GravPacketSingleTeamPolicy (q_dev=1):
-         * q_dev-times more lanes per target (64 vs 8) and zero cross-target union-bloat across
-         * spatially scattered sparse targets. */
+        /* When n_cand fits within one full hardware wave of 64-thread cooperative teams
+         * (n_cand * 64 <= lane_count, <= 4,736 targets/rank on GB200), launch
+         * GravPacketSingleTeamPolicy (q_dev=1): 8x more lanes per target (64 vs 8), zero
+         * cross-target union-bloat, and inline multipole-node evaluation during walk(). */
         const int q_dev = gpu_grav_coop_packet_width(g_grav_coop_rows[0].team);
         if(q_dev > 1 &&
-           (long long) n_cand * (long long) q_dev * (long long) GRAV_COOP_MAX_LANES_PER_TARGET <= (long long) gizmo_gpu_lane_count())
+           (long long) n_cand * (long long) GRAV_COOP_MAX_LANES_PER_TARGET <= (long long) gizmo_gpu_lane_count())
         {
             return gpu_gravtree_walk_packets_as<GravPacketSingleTeamPolicy>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
                                                                             d_fail_by_reason, "gravtree_walk_packets_single_team");
@@ -2717,6 +2828,10 @@ static float *g_d_shortrange_tidal_tab = NULL;
 #endif
 static int    g_shortrange_tables_ready = 0;
 
+#ifndef GPU_TREE_STORAGE_PLACEMENT
+#define GPU_TREE_STORAGE_PLACEMENT 0
+#endif
+
 static int gpu_shortrange_tables_acquire(void)
 {
     if(g_shortrange_tables_ready) return 0;
@@ -2728,6 +2843,8 @@ static int gpu_shortrange_tables_acquire(void)
         endrun(913205);
         return 1;   /* soft bad-stop: caller drains without walking */
     }
+    gizmo_gpu_place_shared(g_d_shortrange_tab,     sz, GPU_TREE_STORAGE_PLACEMENT, "shortrange_tab");
+    gizmo_gpu_place_shared(g_d_shortrange_pot_tab, sz, GPU_TREE_STORAGE_PLACEMENT, "shortrange_pot_tab");
     memcpy(g_d_shortrange_tab,     shortrange_table,           sz);
     memcpy(g_d_shortrange_pot_tab, shortrange_table_potential, sz);
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
@@ -2737,6 +2854,7 @@ static int gpu_shortrange_tables_acquire(void)
         endrun(913206);
         return 1;
     }
+    gizmo_gpu_place_shared(g_d_shortrange_tidal_tab, sz, GPU_TREE_STORAGE_PLACEMENT, "shortrange_tidal_tab");
     memcpy(g_d_shortrange_tidal_tab, shortrange_table_tidal, sz);
 #endif
     g_shortrange_tables_ready = 1;
@@ -3738,6 +3856,13 @@ static int gpu_ewald_tables_acquire(void)
         endrun(914101);
         return 1;   /* soft bad-stop: caller skips the Ewald walk on not-ready tables */
     }
+#ifndef GPU_TREE_STORAGE_PLACEMENT
+#define GPU_TREE_STORAGE_PLACEMENT 0
+#endif
+    gizmo_gpu_place_shared(g_d_fcorrx,  sz, GPU_TREE_STORAGE_PLACEMENT, "ewald_fcorrx");
+    gizmo_gpu_place_shared(g_d_fcorry,  sz, GPU_TREE_STORAGE_PLACEMENT, "ewald_fcorry");
+    gizmo_gpu_place_shared(g_d_fcorrz,  sz, GPU_TREE_STORAGE_PLACEMENT, "ewald_fcorrz");
+    gizmo_gpu_place_shared(g_d_potcorr, sz, GPU_TREE_STORAGE_PLACEMENT, "ewald_potcorr");
     memcpy(g_d_fcorrx,  fx, sz);
     memcpy(g_d_fcorry,  fy, sz);
     memcpy(g_d_fcorrz,  fz, sz);

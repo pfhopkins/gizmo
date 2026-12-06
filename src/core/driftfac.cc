@@ -56,6 +56,8 @@ double growthfactor_integ(double a, void *param)
 }
 
 
+unsigned long long DriftTableGeneration = 0;
+
 void init_drift_table(void)
 {
   int i;
@@ -69,6 +71,7 @@ void init_drift_table(void)
       DriftTable[i]   = gizmo_gl20_integrate(&drift_integ,   a0, a1, NULL);
       GravKickTable[i] = gizmo_gl20_integrate(&gravkick_integ, a0, a1, NULL);
     }
+  DriftTableGeneration++;
 }
 
 

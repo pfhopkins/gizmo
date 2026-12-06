@@ -467,13 +467,23 @@ extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, co
 #endif
 }
 
+#ifndef GPU_TREE_STORAGE_PLACEMENT
+#define GPU_TREE_STORAGE_PLACEMENT 0
+#endif
+
 extern "C" void *gpu_tree_alloc_bytes(size_t bytes, const char *label)
 {
     if(bytes == 0) {return NULL;}
     /* NULL on exhaustion, so the caller's controlled-stop path fires instead of a
-       hard terminate. The label names the buffer in the allocation stream. */
+       hard terminate. The label names the buffer in the allocation stream.
+       Nextnode is read by every device gravity walk alongside the SoA mirror, so it
+       takes GPU_TREE_STORAGE_PLACEMENT (0 = no hint by default, 2 = device-preferred on
+       Horizon_GPU), matching the contract documented at gpu_tree_alloc_host_built_bytes(). */
     void *ptr = gizmo_gpu_alloc_shared(bytes, label ? label : "tree_alloc");
     shared_tracked_record(ptr, bytes);
+    if(ptr && label && strcmp(label, "tree_nextnode") == 0) {
+        gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_STORAGE_PLACEMENT, "tree_nextnode");
+    }
     return ptr;
 }
 

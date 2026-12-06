@@ -10,14 +10,17 @@
  *
  * Drift factor: the same interpolator the host uses (core/timestep_functions.h).
  * Non-cosmological is a trivial closed form; cosmological reads a SharedSpace mirror
- * of DriftTable and GravKickTable, refreshed from the host on each top-level call.
- * The mirror is 2 x DRIFT_TABLE_LENGTH doubles so the refresh cost is in the noise.
+ * of DriftTable and GravKickTable, populated on first allocation and refreshed whenever
+ * `DriftTableGeneration` advances (bumped by `init_drift_table()`), avoiding per-call host
+ * writes to managed memory.
  *
- * Timestep dilation: under USE_TIMESTEP_DILATION_FOR_ZOOMS the dispatcher below
- * fills a per-node dilation_dev cache on the host before the launch; all other
- * configs are provably dilation==1 and skip the cache entirely. Note the node
- * factor itself has a standing gap under SPECIAL_POINT_WEIGHTED_MOTION, where
- * nodes drift undilated -- see return_node_timestep_dilation_factor_P.
+ * Timestep dilation: under USE_TIMESTEP_DILATION_FOR_ZOOMS the full-tree sweep fills a
+ * per-node `dilation_dev` cache on the host before launch, while the subset kernel
+ * `gpu_device_node_list_bring_current` evaluates `return_node_timestep_dilation_factor_P`
+ * directly on the device (so pure DeviceSpace node lists work with no host readback); all
+ * other configs are provably dilation==1. Note the node factor itself has a standing gap
+ * under SPECIAL_POINT_WEIGHTED_MOTION, where nodes drift undilated -- see
+ * return_node_timestep_dilation_factor_P.
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
@@ -219,9 +222,9 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
         return 1;
     }
 
-    /* Refresh the table mirror unconditionally (cheap; 16 KB) and take the log-time
-     * bounds from current All.*, so a restart that moved TimeMax cannot leave the
-     * mirror describing the old span. */
+    /* Ensure the table mirror matches the current DriftTableGeneration and take the
+     * log-time bounds from current All.*, so a restart that moved TimeMax cannot leave
+     * the mirror describing the old span. */
     struct DriftKickTableView table_view;
     if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &table_view) != 0) {return 1;}   /* soft bad-stop propagated: no kernel launch without the tables */
 
@@ -352,11 +355,13 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
  * rewritten.  `base` and `cap` describe the mirror the indices address.  Returns 0 when every
  * listed node stands at `time1` with its mirror published, 1 when nothing may be relied on (an
  * index outside the mirror, a missing mirror or table) and the caller must sweep instead.
- * Its callers are the device tree update and the device kernel-length update, each bringing current exactly the
- * nodes it is about to change: `list` must be the claim list the caller wrote on the device, in its own scratch block.
- * It must never be handed the host's node dirty set, which is answered on the host
- * (gpu_node_dirty_bring_gravity_current) so that no kernel ever touches it.  It publishes no
- * whole-tree certificate: what it brings current is the listed set. */
+ * Its callers are the device tree update, the device kernel-length update, and (when tree
+ * node arrays live on the device via `gpu_tree_node_arrays_on_device()`) the dirty-claim
+ * repair `gpu_node_dirty_bring_gravity_current`, which stages the host claim list into a
+ * cached device buffer before invoking this kernel. `list` must be device-accessible
+ * (DeviceSpace or SharedSpace); the kernel computes per-node timestep dilation directly on
+ * the device via `return_node_timestep_dilation_factor_P` without host dereferencing `list`.
+ * It publishes no whole-tree certificate: what it brings current is the listed set. */
 extern "C" int gpu_device_node_list_bring_current(const int *list, int n, int base, int cap, integertime time1)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -367,7 +372,8 @@ extern "C" int gpu_device_node_list_bring_current(const int *list, int n, int ba
     if(n < 0 || (n > 0 && !list)) {return 1;}
     if(n == 0) {return 0;}
     /* Whether every index lies inside the mirror is checked by the lanes themselves: the list was
-       written on the device, and reading it back on the host first would move it there and back. */
+       written on the device (or copied into DeviceSpace), so reading it back on the host first
+       would move it there and back. */
     if(!list_index_outside_mirror_dev_) {
         list_index_outside_mirror_dev_ = (int *) gizmo_gpu_alloc_shared(sizeof(int), "node_list_index_flag");
         if(!list_index_outside_mirror_dev_) {return 1;}
@@ -380,18 +386,6 @@ extern "C" int gpu_device_node_list_bring_current(const int *list, int n, int ba
     /* The same interpolator and the same table view the sweep uses. */
     struct DriftKickTableView table_view;
     if(drift_kick_table_mirror_refresh(&drift_kick_table_dev_, &table_view) != 0) {return 1;}
-
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-    /* Per-node dilation, host-computed as the sweep does it -- but for the LISTED nodes
-     * only, which is the whole point of this path. */
-    double *dilation_dev = (double *) gizmo_gpu_alloc_shared((size_t) n * sizeof(double), NULL);
-    if(!dilation_dev) {return 1;}
-#pragma omp parallel for schedule(static)
-    for(int i = 0; i < n; i++) {   /* an index outside the mirror is reported by the kernel below, never read here */
-        const int k = list[i] - base;
-        dilation_dev[i] = (k >= 0 && k < cap) ? return_node_timestep_dilation_factor(list[i]) : 1.0;
-    }
-#endif
 
     struct NODE    *Nodes_uvm    = Nodes;
     struct extNODE *Extnodes_uvm = Extnodes;
@@ -407,7 +401,7 @@ extern "C" int gpu_device_node_list_bring_current(const int *list, int n, int ba
         if(k < 0 || k >= cap) {Kokkos::atomic_store(index_outside, 1); return;}
         if(Nodes_uvm[no].Ti_current != ti_target) {
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-            const double dilation = dilation_dev[i];
+            const double dilation = return_node_timestep_dilation_factor_P(no, Nodes_uvm);
 #else
             const double dilation = 1.0;
 #endif
@@ -421,9 +415,6 @@ extern "C" int gpu_device_node_list_bring_current(const int *list, int n, int ba
     Kokkos::fence();
     gizmo_gpu_check_last_error("gpu_node_subset_bring_current", n);
     node_bound_invalid_report(bound_invalid, "gpu_node_subset_bring_current");
-#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dilation_dev);
-#endif
     return (*index_outside) ? 1 : 0;   /* an index outside the mirror: nothing listed may be relied on */
 }
 
@@ -476,11 +467,17 @@ extern "C" int gpu_device_node_list_publish(const int *list, int n, int base, in
  * Both branches go through the two shared units above, so the field set cannot drift apart from
  * the sweep's: a field added to the publisher is published here in the same edit.
  *
- * It runs on the HOST.  The host claimed these nodes because it had just drifted them, so their
- * node records are in host memory; a device kernel over the list would fault those pages across
- * one at a time, every step the host walk runs, and the host's next drift would fault them back.
- * The list is short and each node is O(1), and the units below are the same ones the device
- * sweep runs, so the values written are the same.
+ * Execution side depends on where the node arrays live:
+ *   - When `gpu_tree_node_arrays_on_device()` is true (GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 on
+ *     a GPU backend, e.g. Horizon GB200), `Nodes`, `Extnodes`, and the SoA mirror all reside
+ *     in device HBM. After validating every index on the host (preserving the no-partial-success
+ *     contract), the host index list `v.list[0..n-1]` is copied into a cached DeviceSpace buffer
+ *     and answered on the GPU via `gpu_device_node_list_bring_current()`, avoiding 15-70 ms/call
+ *     of scattered host C2C accesses and preventing host writes from migrating SoA mirror pages
+ *     out of device HBM. If device buffer allocation fails, execution falls back seamlessly to
+ *     the host OpenMP path below.
+ *   - Otherwise (host-placed or unhinted node arrays, or CPU builds), it runs on the HOST via
+ *     OpenMP so a device kernel does not fault host-resident pages across the fabric.
  *
  * Returns 0 when every listed node stands at `ti` with its mirror published, and 1 when the
  * caller must fall back to the full sweep -- the recorder's fail-safe fired, it overflowed, or
@@ -503,6 +500,22 @@ extern "C" int gpu_node_dirty_bring_gravity_current(integertime time1)
     for(int i = 0; i < n; i++) {
         const int k = v.list[i] - v.base;
         if(k < 0 || k >= v.cap) {return 1;}
+    }
+
+    if(n > 0 && gpu_tree_node_arrays_on_device()) {
+        int *d_list = (int *) gizmo_gpu_alloc_device((size_t) n * sizeof(int), "dirty_node_list");
+        if(d_list) {
+            Kokkos::View<const int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(v.list, (size_t) n);
+            Kokkos::View<int *, Kokkos::DefaultExecutionSpace::memory_space, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(d_list, (size_t) n);
+            Kokkos::deep_copy(d_v, h_v);
+            const int rc = gpu_device_node_list_bring_current(d_list, n, v.base, v.cap, time1);
+            gizmo_gpu_free_device(d_list);
+            if(rc == 0) {
+                gpu_node_dirty_begin_epoch();
+                return 0;
+            }
+            return 1;
+        }
     }
 
     if(n > 0) {
