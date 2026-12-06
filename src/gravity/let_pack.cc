@@ -4267,7 +4267,9 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                     const int sender = let_foreign_sender_rank(no);
                     const int rid = (foff < (int) g_foreign_remote_id.size()) ? g_foreign_remote_id[(size_t) foff] : INT_MIN;
                     if(sender < 0 || sender >= NTask || sender == ThisTask || rid == INT_MIN) {local_ok = 0; break;}
-                    if(rid >= 0 && (rid < All.TreeNodeIndexBase || rid >= All.TreeNodeIndexBase + MaxNodes)) {local_ok = 0; break;}
+                    /* rid belongs to the sender's tree arena; the owning rank validates its upper bound
+                     * against its own MaxNodes when fulfilling the request below. */
+                    if(rid >= 0 && rid < All.TreeNodeIndexBase) {local_ok = 0; break;}
                     struct LETPatchRequest req = {no, rid, 0, 0};
                     req_by_sender[(size_t) sender].push_back(req);
                 }

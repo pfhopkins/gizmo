@@ -567,12 +567,14 @@ void cooling_parent_routine(void)
                 if(gizmo_gpu_device_has_error()) { return; }
                 const int j = kmap ? kmap[jslot] : jslot;
                 set_eos_pressure_impl(j, kp, kc, &eos_tab);
+                if(gizmo_gpu_device_has_error()) { return; }
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
                 elastic_project_after_eos_P(j, kc, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
                 if((kdt[jslot] > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
                     update_dust_processes(j, kdt[jslot] * UNIT_TIME_IN_MYR * 0.001, kp, kc);
+                    if(gizmo_gpu_device_has_error()) { return; }
 #ifdef COOL_MOLECFRAC_NONEQM
                     update_explicit_molecular_fraction(j, 0.5 * kdt[jslot] * UNIT_TIME_IN_CGS, kp, kc);
 #endif
@@ -1163,13 +1165,13 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     const int solve_in_log = (du_net > 0);
     const double x_min = solve_in_log ? ((u_old > u_min) ? log(u_min / u_old) : 0.0) : (u_min - u_old);
     auto u_from_x = [&](double x) {
+        if(x <= x_min) { return u_min; }
         return DMAX(u_min, solve_in_log ? (u_old * exp(x)) : (u_old + x));
     };
     auto x_residual = [&](double x) {
         const double u_trial = u_from_x(x);
-        const double du_trial = solve_in_log
-            ? ((u_trial == u_min && x <= x_min) ? (u_min - u_old) : (u_old * expm1(x)))
-            : (u_trial - u_old);
+        const double du_trial = (x <= x_min) ? (u_min - u_old)
+            : (solve_in_log ? (u_old * expm1(x)) : (u_trial - u_old));
         return cooling_residual_u_du(u_trial, du_trial);
     };
     double x_upper = 0.0, x_lower = 0.0;
@@ -1204,11 +1206,11 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         u_step_fac *= 1.1;
         bracket_iter++;
     }
-    if(fabs(du_net_upper) < MIN_REAL_NUMBER || !isfinite(du_net_upper)) {u=u_upper;}
-    else if(fabs(du_net_lower) < MIN_REAL_NUMBER || !isfinite(du_net_lower)) {u=u_lower;}
+    if(isfinite(du_net_upper) && fabs(du_net_upper) < MIN_REAL_NUMBER && isfinite(u_upper)) {u=u_upper;}
+    else if(isfinite(du_net_lower) && fabs(du_net_lower) < MIN_REAL_NUMBER && isfinite(u_lower)) {u=u_lower;}
     else {
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
-            if((du_net_upper * du_net_lower >= 0) || isnan(du_net_lower) || isnan(du_net_upper)) {
+            if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
                 PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
                 endrun(10);
                 return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;

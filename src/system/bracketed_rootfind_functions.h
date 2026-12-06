@@ -73,12 +73,16 @@ BrentRootfindResult brent_rootfind(F&& func,
                       "x_a=%g x_b=%g f_a=%g f_b=%g\n",
                       x_a, x_b, f_a, f_b);
         endrun(234528);
+        BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+        return r_fail;
     }
     if(!isfinite(expand_min) || !isfinite(expand_max) || (expand_min > expand_max)) {
         PRINT_WARNING("ERROR: Invalid expansion limits supplied to brent_rootfind. "
                       "x_a=%g x_b=%g expand_min=%g expand_max=%g\n",
                       x_a, x_b, expand_min, expand_max);
         endrun(234528);
+        BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+        return r_fail;
     }
     if(detail::rootfind_same_sign(f_a, f_b)) {
         if((x_a < expand_min) || (x_a > expand_max) || (x_b < expand_min) || (x_b > expand_max)) {
@@ -86,6 +90,8 @@ BrentRootfindResult brent_rootfind(F&& func,
                           "x_a=%g x_b=%g expand_min=%g expand_max=%g\n",
                           x_a, x_b, expand_min, expand_max);
             endrun(234528);
+            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+            return r_fail;
         }
         PRINT_WARNING("ERROR: Bounds supplied to brent_rootfind do not bracket the root. "
                       "x_a=%g x_b=%g f_a=%g f_b=%g Expanding region...",

@@ -2854,7 +2854,7 @@ void domain_exchange(void)
   if(!any_staged)
     {
       /* Bounded-window non-blocking peer exchange: symmetric shift windows overlap up to
-       * 32 partner transfers concurrently while preserving exact tag/peer matching. Any rare
+       * shift_window partner transfers concurrently while preserving exact tag/peer matching. Any rare
        * single-pair message exceeding the agreed single-call byte cap falls back to chunked Sendrecv. */
       const size_t max_nb_bytes = (size_t) cap_min;
       constexpr int shift_window = 128;

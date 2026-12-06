@@ -465,6 +465,10 @@ struct pre_hydro_force_ghost_payload {
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
 #endif
+#ifdef RT_INFRARED
+    MyFloat Radiation_Temperature;
+    MyFloat Dust_Temperature;
+#endif
 #endif
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
     MyFloat Rad_Flux_UV;
@@ -522,6 +526,10 @@ static void pre_hydro_force_ghost_pack(int index, char *dst)
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Kappa[kf] = CellP[index].Rad_Kappa[kf]; }
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Flux_Limiter[kf] = CellP[index].Rad_Flux_Limiter[kf]; }
+#endif
+#ifdef RT_INFRARED
+        p.Radiation_Temperature = CellP[index].Radiation_Temperature;
+        p.Dust_Temperature      = CellP[index].Dust_Temperature;
 #endif
 #endif
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
@@ -581,6 +589,10 @@ static void pre_hydro_force_ghost_unpack(int index, const char *src)
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Kappa[kf] = p.Rad_Kappa[kf]; }
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Flux_Limiter[kf] = p.Rad_Flux_Limiter[kf]; }
+#endif
+#ifdef RT_INFRARED
+    CellP[index].Radiation_Temperature = p.Radiation_Temperature;
+    CellP[index].Dust_Temperature      = p.Dust_Temperature;
 #endif
 #endif
 #if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)

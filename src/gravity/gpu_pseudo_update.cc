@@ -23,6 +23,7 @@
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
+#include "../system/gizmo_fatal.h"
 #include "gpu_gravity_tree.h"
 #include "gpu_peano_walk.h"
 #include "let_data.h"   /* ForeignLeaf{Tag,Type,Zeta}[] host sidecar (copied into the SoA below) */
@@ -78,8 +79,8 @@ extern "C" int gpu_force_flag_localnodes(void)
      * marks BITFLAG_TOPLEVEL on every topleaf, TOPLEVEL|INTERNAL_TOPLEVEL on every strict
      * ancestor, and BITFLAG_DEPENDS_ON_LOCAL_ELEMENT on local topleaves and their ancestors,
      * with zero temporary staging allocations or host-to-device index copies. */
+    int launch_ok = 1;
     try {
-        const std::string fence_label("gpu_force_flag_localnodes");
         Kokkos::parallel_for("flag_localnodes",
                              Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
                              KOKKOS_LAMBDA(int i) {
@@ -98,8 +99,22 @@ extern "C" int gpu_force_flag_localnodes(void)
                 p_abs = father_soa[k];
             }
         });
-        ex.fence(fence_label);
     } catch(...) {
+        launch_ok = 0;
+    }
+    /* Always drain before inspecting the error sentinel or reading bitflags_soa on the host;
+     * a failed fence leaves completion unknown and exits fail-fast per gizmo_fatal.h. */
+    try {
+        const std::string fence_label("gpu_force_flag_localnodes");
+        ex.fence(fence_label);
+    } catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "gpu_force_flag_localnodes fence failed: %s", e.what());
+        gizmo_fatal_hard_exit_reviewed(90009005, msg, __FILE__, __LINE__, __FUNCTION__);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90009005, "gpu_force_flag_localnodes fence failed", __FILE__, __LINE__, __FUNCTION__);
+    }
+    if(!launch_ok) {
         (void) gizmo_gpu_check_last_error("gpu_force_flag_localnodes", n_leaves);
         return 1;
     }

@@ -28,6 +28,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
+#include "../system/gizmo_fatal.h"
 #include "../domain/domain_key_functions.h"
 #include "gpu_morton.h"
 #include "gpu_morton_functions.h"
@@ -83,11 +84,24 @@ static int topo_counters_zero(Kokkos::DefaultExecutionSpace &ex, int first, int 
         return 1;
     }
 }
+static void topo_drain_or_abort(Kokkos::DefaultExecutionSpace &ex, const char *label)
+{
+    try {
+        const std::string fence_label(label ? label : "topo_fence");
+        ex.fence(fence_label);
+    } catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "%s fence failed: %s", label ? label : "topo", e.what());
+        gizmo_fatal_hard_exit_reviewed(90009004, msg, __FILE__, __LINE__, __FUNCTION__);
+    } catch(...) {
+        gizmo_fatal_hard_exit_reviewed(90009004, label ? label : "topo fence failed", __FILE__, __LINE__, __FUNCTION__);
+    }
+}
 static int topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *vals, int n)
 {
     int *dst = g_counters_host_pin ? g_counters_host_pin : g_counters_host_fb;
+    int copy_ok = 1;
     try {
-        const std::string fence_label("topo_counters_get");
         if(g_counters_host_pin) {
             Kokkos::deep_copy(ex,
                               Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(dst, n),
@@ -97,10 +111,13 @@ static int topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *
                               Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(dst, n),
                               Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_dev + first, n));
         }
-        ex.fence(fence_label);
     } catch(...) {
-        return 1;
+        copy_ok = 0;
     }
+    /* Always drain the execution space before callers inspect the error sentinel or free worklists;
+     * a failed fence leaves completion unknown and exits fail-fast per gizmo_fatal.h. */
+    topo_drain_or_abort(ex, "topo_counters_get");
+    if(!copy_ok) {return 1;}
     memcpy(vals, dst, (size_t) n * sizeof(int));
     return 0;
 }
@@ -666,6 +683,7 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
     ExSpace ex;
     int *ctr = g_counters_dev + TOPO_CTR_PREP_CROSSED;   /* device memory: see g_counters_dev */
     if(topo_counters_zero(ex, TOPO_CTR_PREP_CROSSED, 3) != 0) {
+        topo_drain_or_abort(ex, "topo_keys_and_assign_zero");
         (void) gizmo_gpu_check_last_error("topo_keys_and_assign_zero", 3);
         return 1;
     }
@@ -972,6 +990,8 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     });
     if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1) != 0) {
         (void) gizmo_gpu_check_last_error("topo_bfs_init", ntl);
+        gizmo_gpu_free_device(wl_a);
+        gizmo_gpu_free_device(wl_b);
         return 3;
     }
     if(gizmo_gpu_check_last_error("topo_bfs_init", ntl) != 0) {
@@ -995,7 +1015,10 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     while(h[cur] > 0 && h[TOPO_CTR_BFS_FAIL] == 0 && level_guard < GIZMO_GPU_MORTON_MAX_DEPTH + 4) {
         int curr_size = h[cur];
         if(topo_counters_zero(ex, TOPO_CTR_BFS_A + TOPO_CTR_BFS_B - cur, 1) != 0) {
+            topo_drain_or_abort(ex, "topo_bfs_level_zero");
             (void) gizmo_gpu_check_last_error("topo_bfs_level_zero", 1);
+            gizmo_gpu_free_device(wl_a);
+            gizmo_gpu_free_device(wl_b);
             return 3;
         }
 
@@ -1147,6 +1170,8 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         level_guard++;
         if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1) != 0) {
             (void) gizmo_gpu_check_last_error("topo_bfs_level", curr_size);
+            gizmo_gpu_free_device(wl_a);
+            gizmo_gpu_free_device(wl_b);
             return 3;
         }
         if(gizmo_gpu_check_last_error("topo_bfs_level", curr_size) != 0) {
