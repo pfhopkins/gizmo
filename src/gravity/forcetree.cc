@@ -1333,7 +1333,7 @@ static void force_exchange_pseudodata_post(int blocking)
     if(total_leaves == 0) {return;}
 
     const uint64_t total_bytes = (uint64_t) total_leaves * (uint64_t) sizeof(struct DomainNODE);
-    if(blocking || (any_zero && total_bytes > 4ULL * 1024ULL * 1024ULL))
+    if(blocking || (any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES))
     {
         gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0],
                                    pseudo_recvcounts_pending, pseudo_elem_offset_pending,
