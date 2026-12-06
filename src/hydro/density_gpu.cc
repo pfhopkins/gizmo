@@ -26,6 +26,7 @@
 #include <string.h>
 #include <math.h>
 #include <vector>
+#include <type_traits>
 #include <Kokkos_Core.hpp>
 
 /* GPU All mirror: per-TU managed pointer to shared UVM allocation. */
@@ -107,15 +108,52 @@
    per arena cycle and not mutated by the hydro kernel.
    ================================================================ */
 
+/* Dispatch host OpenMP loops with dynamic scheduling above the tiny-N threshold
+ * so level-sorted CSR rows balance across threads; keep the default policy for
+ * CUDA/HIP/Serial and tiny active counts. */
+template <typename Functor>
+static void dispatch_host_dynamic_or_default(const char *label, int n, Functor &&fn)
+{
+#ifdef KOKKOS_ENABLE_OPENMP
+    if constexpr (std::is_same_v<Kokkos::DefaultExecutionSpace, Kokkos::OpenMP>) {
+        if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)n)) {
+            Kokkos::parallel_for(label,
+                Kokkos::RangePolicy<Kokkos::OpenMP, Kokkos::Schedule<Kokkos::Dynamic>>(0, n),
+                fn);
+            return;
+        }
+    }
+#endif
+    Kokkos::parallel_for(label, n, fn);
+}
+
 void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                         int num_total, int *active_indices_host, int num_active,
                         int64_t *csr_offsets_host, int *csr_neighbors_host, int64_t csr_total_pairs,
                         void *out_host_void, int substep_mode, double *substep_vsig,
                         struct transport_substep_pair_geom *substep_geom, int64_t substep_geom_pairs,
-                        struct transport_level_rows levels)
+                        struct transport_level_rows levels, int direct_cellp_out)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct hydro_data_out *out_host = (struct hydro_data_out *)out_host_void;
+#ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+    const bool use_cached_kernel = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && substep_geom != nullptr && csr_total_pairs <= substep_geom_pairs);
+#else
+    const bool use_cached_kernel = false;
+#endif
+    const bool use_direct_cellp = (direct_cellp_out != 0);
+    if(use_direct_cellp && !use_cached_kernel) {
+        gizmo_request_controlled_stop(7716,
+            "hydro_evaluate_gpu: direct_cellp_out requested without active cached-geometry substep kernel",
+            __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    if(!use_direct_cellp && out_host == nullptr && num_active > 0) {
+        gizmo_request_controlled_stop(7716,
+            "hydro_evaluate_gpu: null out_host on non-direct hydro evaluation path",
+            __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
 
     /* Persistent decomp-scoped arena. Replaces per-call
      * SharedSpace alloc+memcpy. Fast path skips memcpy when arena is valid. */
@@ -181,13 +219,13 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         d_active = active_indices_host;
         d_TimeBinActive = need_wakeup_stage ? TimeBinActive : nullptr;
         d_NeedToWakeup = need_wakeup_stage ? &need_wakeup_host : nullptr;
-        d_out = out_host;
+        d_out = use_direct_cellp ? nullptr : out_host;
     } else {
         const size_t d_offsets_bytes   = (size_t)(num_active + 1) * sizeof(int64_t);
         const size_t d_neighbors_bytes = (size_t)((csr_total_pairs > 0) ? csr_total_pairs : 1) * sizeof(int);
         const size_t d_active_bytes    = (size_t)((num_active > 0) ? num_active : 1) * sizeof(int);
         const size_t d_timebin_bytes   = (size_t) TIMEBINS * sizeof(int);
-        const size_t d_out_bytes       = (size_t)((num_active > 0) ? num_active : 1) * sizeof(struct hydro_data_out);
+        const size_t d_out_bytes       = use_direct_cellp ? 0 : (size_t)((num_active > 0) ? num_active : 1) * sizeof(struct hydro_data_out);
         d_offsets = (int64_t *) gizmo_gpu_alloc_shared(d_offsets_bytes, NULL);
         d_neighbors = (int *) gizmo_gpu_alloc_shared(d_neighbors_bytes, NULL);
         d_active = (int *) gizmo_gpu_alloc_shared(d_active_bytes, NULL);
@@ -195,8 +233,10 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             d_TimeBinActive = (int *) gizmo_gpu_alloc_shared(d_timebin_bytes, NULL);
             d_NeedToWakeup = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
         }
-        d_out = (struct hydro_data_out *) gizmo_gpu_alloc_shared(d_out_bytes, NULL);
-        if(!d_offsets || !d_neighbors || !d_active || !d_out
+        if(!use_direct_cellp) {
+            d_out = (struct hydro_data_out *) gizmo_gpu_alloc_shared(d_out_bytes, NULL);
+        }
+        if(!d_offsets || !d_neighbors || !d_active || (!use_direct_cellp && !d_out)
            || (need_wakeup_stage && (!d_TimeBinActive || !d_NeedToWakeup))) {
             if(d_out)           {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);}
             if(d_NeedToWakeup)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_NeedToWakeup);}
@@ -251,8 +291,9 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #endif
 
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
-        if(kmode == HYDRO_PAIR_SUBSTEP_LATER && kgeom != nullptr && csr_total_pairs <= kgeom_pairs) {
-            Kokkos::parallel_for("hydro_substep_cached_kernel", num_active, KOKKOS_LAMBDA(int aa) {
+        if(use_cached_kernel) {
+            const bool kdirect_out = use_direct_cellp;
+            dispatch_host_dynamic_or_default("hydro_substep_cached_kernel", num_active, KOKKOS_LAMBDA(int aa) {
                 int ii = active[aa];
                 struct transport_substep_local local;
                 local.Mass = kp[ii].Mass;
@@ -316,25 +357,58 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
 
                 /* Store only the transport rate outputs consumed by transport_subcycle.cc */
-                struct hydro_data_out &dst = kout[aa];
+                if(kdirect_out) {
+                    if(kp[ii].Type == 0 && kp[ii].Mass > 0) {
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
-                for(int k = 0; k < N_RT_FREQ_BINS; k++) {dst.Dt_Rad_E_gamma[k] = tout.Dt_Rad_E_gamma[k];}
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+#ifdef RT_RAD_PRESSURE_FORCES
+                            kc[ii].Dt_Rad_E_gamma[k] = tout.Dt_Rad_E_gamma[k] + kc[ii].Dt_Rad_E_gamma_Work[k];
+#else
+                            kc[ii].Dt_Rad_E_gamma[k] = tout.Dt_Rad_E_gamma[k];
+#endif
+                        }
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-                for(int k = 0; k < N_RT_FREQ_BINS; k++) {dst.Dt_Rad_Flux[k] = tout.Dt_Rad_Flux[k];}
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {kc[ii].Dt_Rad_Flux[k] = tout.Dt_Rad_Flux[k];}
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_INFRARED)
-                dst.Dt_Rad_E_gamma_T_weighted_IR = tout.Dt_Rad_E_gamma_T_weighted_IR;
+                        kc[ii].Dt_Rad_E_gamma_T_weighted_IR = tout.Dt_Rad_E_gamma_T_weighted_IR;
 #endif
 #ifdef COSMIC_RAY_FLUID
-                for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-                    dst.DtCosmicRayEnergy[k] = tout.DtCosmicRayEnergy[k];
+                        for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
+                            kc[ii].DtCosmicRayEnergy[k] = tout.DtCosmicRayEnergy[k] + kc[ii].DtCosmicRayEnergy_StreamingLoss[k];
+#else
+                            kc[ii].DtCosmicRayEnergy[k] = tout.DtCosmicRayEnergy[k];
+#endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
-                    dst.DtCosmicRay_Number_in_Bin[k] = tout.DtCosmicRay_Number_in_Bin[k];
+                            kc[ii].DtCosmicRay_Number_in_Bin[k] = tout.DtCosmicRay_Number_in_Bin[k];
 #endif
+                        }
+#endif
+                    }
+                } else {
+                    struct hydro_data_out &dst = kout[aa];
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
+                    for(int k = 0; k < N_RT_FREQ_BINS; k++) {dst.Dt_Rad_E_gamma[k] = tout.Dt_Rad_E_gamma[k];}
+#endif
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    for(int k = 0; k < N_RT_FREQ_BINS; k++) {dst.Dt_Rad_Flux[k] = tout.Dt_Rad_Flux[k];}
+#endif
+#if defined(RT_SOLVER_EXPLICIT) && defined(RT_INFRARED)
+                    dst.Dt_Rad_E_gamma_T_weighted_IR = tout.Dt_Rad_E_gamma_T_weighted_IR;
+#endif
+#ifdef COSMIC_RAY_FLUID
+                    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+                        dst.DtCosmicRayEnergy[k] = tout.DtCosmicRayEnergy[k];
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+                        dst.DtCosmicRay_Number_in_Bin[k] = tout.DtCosmicRay_Number_in_Bin[k];
+#endif
+                    }
+#endif
+                    (void)dst;
                 }
-#endif
-                (void)dst; (void)tout;
+                (void)tout;
             });
             Kokkos::fence();
             gizmo_gpu_check_last_error("hydro substep cached kernel", num_active);
@@ -560,8 +634,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         }
     }
 
-    /* Copy output back to host (already written in place on host zero-copy path) */
-    if(!host_zero_copy && num_active > 0) {
+    /* Copy output back to host (already written in place on host zero-copy or direct CellP path) */
+    if(!host_zero_copy && !use_direct_cellp && num_active > 0) {
         memcpy(out_host, d_out, (size_t)num_active * sizeof(struct hydro_data_out));
     }
 
@@ -583,7 +657,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
     if(d_ismdc) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_ismdc); }
 #endif
     if(!host_zero_copy) {
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);
+        if(d_out)           {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);}
         if(d_NeedToWakeup)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_NeedToWakeup);}
         if(d_TimeBinActive) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_TimeBinActive);}
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);
@@ -658,7 +732,7 @@ void transport_gradients_evaluate_gpu(
         struct transport_grad_pair_weight *kweights = grad_weights;
         const int64_t kweight_pairs = grad_weight_pairs;
 
-        Kokkos::parallel_for("transport_grad_direct_kernel", num_active, KOKKOS_LAMBDA(int aa) {
+        dispatch_host_dynamic_or_default("transport_grad_direct_kernel", num_active, KOKKOS_LAMBDA(int aa) {
             const int i = active[aa];
             const bool enabled = (kp[i].Mass > 0 && kc[i].Density > 0);
             if(!enabled) {
@@ -744,6 +818,30 @@ void transport_gradients_evaluate_gpu(
                     if(wx == 0.0 && wy == 0.0 && wz == 0.0) {continue;}
                 }
 
+#if defined(COSMIC_RAY_FLUID) && defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+                const double V_j_inv = kc[j].Density / kp[j].Mass;
+                const double cr_inv_vol_j = (kc[j].Mass > 0 && kc[j].Density > 0)
+                                            ? ((kc[j].Mass == kp[j].Mass) ? V_j_inv : (kc[j].Density / kc[j].Mass))
+                                            : 0.0;
+                {
+                    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+                        const double ecr_j = kc[j].CosmicRayEnergyPred[k];
+                        const double pcr_j = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_j * cr_inv_vol_j) : 0.0;
+                        const double d = pcr_j - local_pCR[k];
+                        g_cr[k][0] += wx * d;
+                        g_cr[k][1] += wy * d;
+                        g_cr[k][2] += wz * d;
+                    }
+                }
+                {
+                    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                        const double d = kc[j].Rad_E_gamma_Pred[k] * V_j_inv - local_rad_n[k];
+                        g_rt[k][0] += wx * d;
+                        g_rt[k][1] += wy * d;
+                        g_rt[k][2] += wz * d;
+                    }
+                }
+#else
 #ifdef COSMIC_RAY_FLUID
                 {
                     const double cr_inv_vol_j = (kc[j].Mass > 0 && kc[j].Density > 0) ? (kc[j].Density / kc[j].Mass) : 0.0;
@@ -767,6 +865,7 @@ void transport_gradients_evaluate_gpu(
                         g_rt[k][2] += wz * d;
                     }
                 }
+#endif
 #endif
             }
 

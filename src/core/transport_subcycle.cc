@@ -22,7 +22,8 @@
 #include "../hydro/hydro_pair_types.h"
 extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                int, int *, int, int64_t *, int *, int64_t, void *, int, double *,
-                               struct transport_substep_pair_geom *, int64_t, struct transport_level_rows);
+                               struct transport_substep_pair_geom *, int64_t, struct transport_level_rows,
+                               int);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -170,14 +171,22 @@ void transport_subcycle_prepare_topology(void)
    otherwise every active gas cell) */
 void transport_flux_initial_operations(int n_rows)
 {
-    int k;
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
+#endif
     for(int aa = 0; aa < n_rows; aa++) {
         int i = gizmo_sym_active_indices[aa];
 #else
     (void)n_rows;
-    for(int i : ActiveParticleList) {
+    const int n_act = (int)ActiveParticleList.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
+    for(int aa = 0; aa < n_act; aa++) {
+        int i = ActiveParticleList[aa];
+#endif
+        int k;
         if(P[i].Type != 0 || P[i].Mass <= 0) continue;
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
         for(k=0; k<N_RT_FREQ_BINS; k++) CellP[i].Dt_Rad_E_gamma[k] = 0;
@@ -866,16 +875,26 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
-    transport_flux_initial_operations(n_rows_now);
+#ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+    const int direct_later_out = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && g_substep_geom_active && csr_pairs_now <= g_substep_geom_pairs) ? 1 : 0;
+#else
+    const int direct_later_out = 0;
+#endif
+    if(!direct_later_out) {
+        transport_flux_initial_operations(n_rows_now);
+    }
     (void)n_rows_grad;
 
     /* GPU/neighbor-list path: reuse the hydro GPU kernel with the symmetric CSR list.
        The hydro kernel computes face geometry + RT fluxes (via rt_diffusion_explicit.h);
        we scatter only the RT output fields and discard the hydro force outputs.
-       This eliminates the tree-walk + MPI exchange per subcycle step. */
+       On cached later sub-steps (direct_later_out=1), the kernel writes transport Dt_*
+       directly into CellP[ii] (skipping hydro_out alloc/copy and serial scatter loops). */
     {
-        struct hydro_data_out *hydro_out = (struct hydro_data_out *) mymalloc("transport_hydro_out",
-            (n_rows_now > 0 ? n_rows_now : 1) * sizeof(struct hydro_data_out));
+        struct hydro_data_out *hydro_out = direct_later_out
+            ? NULL
+            : (struct hydro_data_out *) mymalloc("transport_hydro_out",
+                (n_rows_now > 0 ? n_rows_now : 1) * sizeof(struct hydro_data_out));
 
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {
             const int num_local = ghost_get_num_local();
@@ -891,59 +910,75 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                (void *)hydro_out, substep_mode, g_substep_vsig,
                                g_substep_geom_active ? g_substep_geom : NULL,
                                g_substep_geom_active ? g_substep_geom_pairs : 0,
-                               levels_now);
+                               levels_now, direct_later_out);
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {ghost_writeback_end_bundle(transport_substep_ghost_writeback_bundle_ptr());}
 
-        /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
-        for(int aa = 0; aa < n_rows_now; aa++) {
-            int ii = gizmo_sym_active_indices[aa];
+        if(!direct_later_out) {
+            /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
+#endif
+            for(int aa = 0; aa < n_rows_now; aa++) {
+                int ii = gizmo_sym_active_indices[aa];
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_ENERGY)
-            for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
-                CellP[ii].Dt_Rad_E_gamma[kf] += hydro_out[aa].Dt_Rad_E_gamma[kf];
+                for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
+                    CellP[ii].Dt_Rad_E_gamma[kf] += hydro_out[aa].Dt_Rad_E_gamma[kf];
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-            for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
-                CellP[ii].Dt_Rad_Flux[kf] += hydro_out[aa].Dt_Rad_Flux[kf];
+                for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
+                    CellP[ii].Dt_Rad_Flux[kf] += hydro_out[aa].Dt_Rad_Flux[kf];
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_INFRARED)
-            CellP[ii].Dt_Rad_E_gamma_T_weighted_IR += hydro_out[aa].Dt_Rad_E_gamma_T_weighted_IR;
+                CellP[ii].Dt_Rad_E_gamma_T_weighted_IR += hydro_out[aa].Dt_Rad_E_gamma_T_weighted_IR;
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_INTENSITIES)
-            for(int kf=0; kf<N_RT_FREQ_BINS; kf++) {for(int k_dir=0; k_dir<N_RT_INTENSITY_BINS; k_dir++) {CellP[ii].Dt_Rad_Intensity[kf][k_dir] += hydro_out[aa].Dt_Rad_Intensity[kf][k_dir];}}
+                for(int kf=0; kf<N_RT_FREQ_BINS; kf++) {for(int k_dir=0; k_dir<N_RT_INTENSITY_BINS; k_dir++) {CellP[ii].Dt_Rad_Intensity[kf][k_dir] += hydro_out[aa].Dt_Rad_Intensity[kf][k_dir];}}
 #endif
 #ifdef COSMIC_RAY_FLUID
-            for(int kb=0; kb<N_CR_PARTICLE_BINS; kb++) {
-                CellP[ii].DtCosmicRayEnergy[kb] += hydro_out[aa].DtCosmicRayEnergy[kb];
+                for(int kb=0; kb<N_CR_PARTICLE_BINS; kb++) {
+                    CellP[ii].DtCosmicRayEnergy[kb] += hydro_out[aa].DtCosmicRayEnergy[kb];
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
-                CellP[ii].DtCosmicRay_Number_in_Bin[kb] += hydro_out[aa].DtCosmicRay_Number_in_Bin[kb];
+                    CellP[ii].DtCosmicRay_Number_in_Bin[kb] += hydro_out[aa].DtCosmicRay_Number_in_Bin[kb];
 #endif
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-                for(int kAlf=0; kAlf<2; kAlf++) {CellP[ii].DtCosmicRayAlfvenEnergy[kb][kAlf] += hydro_out[aa].DtCosmicRayAlfvenEnergy[kb][kAlf];}
+                    for(int kAlf=0; kAlf<2; kAlf++) {CellP[ii].DtCosmicRayAlfvenEnergy[kb][kAlf] += hydro_out[aa].DtCosmicRayAlfvenEnergy[kb][kAlf];}
 #endif
 #if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
-                CellP[ii].DtCosmicRayEnergy[kb] += CellP[ii].DtCosmicRayEnergy_StreamingLoss[kb]; /* hydro-pass streaming loss, held over the step like its gas-heating counterpart */
+                    CellP[ii].DtCosmicRayEnergy[kb] += CellP[ii].DtCosmicRayEnergy_StreamingLoss[kb]; /* hydro-pass streaming loss, held over the step like its gas-heating counterpart */
+#endif
+                }
 #endif
             }
-#endif
-        }
 
-        myfree(hydro_out);
+            myfree(hydro_out);
+        }
     }
 
     /* add back the radiation pressure work terms saved during the hydro pass.
        The flux exchange zeroed Dt_Rad_E_gamma and recomputed only transport fluxes;
-       the work terms must be re-added so each sub-step's kick includes them. */
+       the work terms must be re-added so each sub-step's kick includes them.
+       (Already fused into the direct writeback when direct_later_out=1.) */
 #if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)
+    if(!direct_later_out) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    for(int aa = 0; aa < n_rows_now; aa++) {
-        int i = gizmo_sym_active_indices[aa];
-#else
-    for(int i : ActiveParticleList) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
 #endif
-        if(P[i].Type != 0 || P[i].Mass <= 0) continue;
-        for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
-            CellP[i].Dt_Rad_E_gamma[kf] += CellP[i].Dt_Rad_E_gamma_Work[kf];
+        for(int aa = 0; aa < n_rows_now; aa++) {
+            int i = gizmo_sym_active_indices[aa];
+#else
+        const int n_act = (int)ActiveParticleList.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#endif
+        for(int aa = 0; aa < n_act; aa++) {
+            int i = ActiveParticleList[aa];
+#endif
+            if(P[i].Type != 0 || P[i].Mass <= 0) continue;
+            for(int kf=0; kf<N_RT_FREQ_BINS; kf++)
+                CellP[i].Dt_Rad_E_gamma[kf] += CellP[i].Dt_Rad_E_gamma_Work[kf];
+        }
     }
 #endif
 
