@@ -18,6 +18,7 @@
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_range */
 #include "../mesh/source_reach_map.h"   /* off from here to the next tree build */
+#include "../mesh/mode_b_local_walker.h" /* host-DRAM Mode-B tree view invalidation */
 
 
 /*! Announce that the local particle array was re-indexed: particles were
@@ -582,6 +583,7 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
 {
     if(ghost_require_no_live_pool_for_layout_change("domain_Decomposition")) {return;}
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
+    mode_b_host_tree_invalidate();
     /* The kept neighbour indexes will not be read again before the layout changes, so
      * their memory is returned now, before this decomposition's own allocations and
      * the tree allocation at its end. */
@@ -892,6 +894,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 {
     if(ghost_require_no_live_pool_for_layout_change("domain_Decomposition_light")) {return;}
     source_reach_map_invalidate();   /* the top-leaf layout is about to change */
+    mode_b_host_tree_invalidate();
     gpu_step_sidx_invalidate_full();   /* as in domain_Decomposition: released before any allocation here */
     int i; size_t bytes; double t0, t1;
 

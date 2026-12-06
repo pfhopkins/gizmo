@@ -14,6 +14,7 @@
 #include "../core/proto.h"
 #include "../domain/domain.h"
 #include "../gravity/let_data.h"
+#include "../mesh/mode_b_local_walker.h"
 
 static FILE *fd;
 
@@ -678,6 +679,8 @@ void restart(int modus)
 		  int ivm;
 		  for(ivm = 0; ivm < Numnodestree; ivm++) {Extnodes_base[ivm].Flag = 0;}
 		  GlobFlag = 0;
+		  mode_b_host_tree_invalidate();
+		  mode_b_host_tree_build();
 		}
 	    }
 

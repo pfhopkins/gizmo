@@ -315,20 +315,25 @@ int  gpu_device_node_list_bring_current(const int *list, int n, int base, int ca
  * canonical fields of a list it brought current above.  0 = done, 1 = no mirror or an index outside it. */
 int  gpu_device_node_list_publish(const int *list, int n, int base, int cap);
 /* The kernel-length update (force_update_hmax) on the device, local part: bring the active chains current, raise their
- * bands, and list the changed top-level nodes in DomainList / DomainNumChanged (a device-written buffer, released by
- * gpu_force_update_hmax_release); when reach_records is non-NULL, copy one record per active element into it (in
- * ActiveParticleList order) for the host's source-reach-map test.  It takes two fresh GlobFlag values, the second the
- * stamp of the changed-node list, so a caller adding to the list afterwards dedupes against GlobFlag as it stands.
+ * bands, and list the changed top-level nodes in DomainList / DomainNumChanged (a device-written buffer, owned by the
+ * persistent scratch until gpu_force_update_hmax_release). When want_reach_records is nonzero, the device writes one
+ * record per active element (in ActiveParticleList order) into the persistent SharedSpace scratch and returns a borrowed
+ * read-only pointer via *reach_records_out (zero-copy; valid until gpu_force_update_hmax_release). It takes two fresh
+ * GlobFlag values, the second the stamp of the changed-node list, so a caller adding to the list afterwards dedupes
+ * against GlobFlag as it stands.
  * 0 = taken (done, or stopped through endrun with nothing to send: the caller still joins the exchange); 1 = not taken
- * (no node has changed; the caller runs the host form).  The release, after the exchange, publishes the drifted nodes'
- * mirrors and frees the list. */
+ * (no node has changed; the caller runs the host form). The release, after the exchange, publishes the raised nodes'
+ * mirrors, syncs the host-DRAM Mode-B view, and retains the persistent scratch (freed by
+ * gpu_force_update_hmax_scratch_release). gpu_force_update_hmax_bring_remote_current brings only the ancestor chains
+ * of the received changed top-level nodes current on the device (O(tot_changed * depth)); 0 = done, 1 = declined. */
 struct gpu_hmax_reach_record {
     double reach;      /* the element's per-type band radius (force_hmax_per_type_radius) */
     double growth;     /* its radius growth rate if its radius drifts with the divergence, else 0 */
     int    leaf_node;  /* the top-level node above it, -1 if none */
     int    valid;      /* 1 for an element the update covers (Mass > 0); the others carry nothing */
 };
-int  gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_records);
+int  gpu_force_update_hmax_local(int want_reach_records, const struct gpu_hmax_reach_record **reach_records_out);
+int  gpu_force_update_hmax_bring_remote_current(const int *domain_list_all, int tot_changed);
 int  gpu_force_update_hmax_available(void);   /* 1 when the local part runs on the device (GPU_TREE_PASSES_ON_DEVICE, not a host backend) */
 /* The per-type bands of a fresh tree on the device (force_refresh_hmax_per_type_host's result): 0 = done, 1 = not taken. */
 int  gpu_refresh_hmax_per_type(int numnodestree);

@@ -23,6 +23,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* gizmo_gpu_default_space_is_host */
 #include "gpu_gravity_tree.h"
 
 /* Two of the passes that finish a tree build write only the canonical node arrays and do no
@@ -493,6 +494,24 @@ extern "C" void *gpu_tree_alloc_host_built_bytes(size_t bytes, const char *label
 extern "C" void gpu_tree_free_bytes(void *p)
 {
     if(p) {gizmo_gpu_prepare_shared_for_free(p); Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}
+}
+
+extern "C" int gpu_tree_node_arrays_on_device(void)
+{
+#if defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) && (GPU_TREE_NODE_ARRAYS_PLACEMENT == 2)
+    return gizmo_gpu_default_space_is_host() ? 0 : 1;
+#else
+    return 0;
+#endif
+}
+
+extern "C" void gpu_tree_fill_int(int *ptr, size_t count, int value)
+{
+    if(!ptr || count == 0) {return;}
+    Kokkos::parallel_for("gpu_tree_fill_int", Kokkos::RangePolicy<Kokkos::IndexType<size_t>>(0, count),
+                         KOKKOS_LAMBDA(const size_t i) { ptr[i] = value; });
+    Kokkos::fence();
+    gizmo_gpu_check_last_error("gpu_tree_fill_int", (int) count);
 }
 
 

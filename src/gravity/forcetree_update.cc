@@ -195,6 +195,7 @@ void force_kick_node(int i, Vec3<MyDouble>& dp)
         Extnodes[no].sink_dp += sink_dp;
 #endif
         if(Extnodes[no].vmax < vmax) {Extnodes[no].vmax = vmax;}
+        mode_b_host_tree_raise_vmax(no, (double) Extnodes[no].vmax);
         force_soa_mark_kick(no, Extnodes[no].vmax);   /* keep the walk's mirror conservative */
         Nodes[no].u.d.bitflags |= (1 << BITFLAG_NODEHASBEENKICKED);
         Extnodes[no].Ti_lastkicked = All.Ti_Current;
@@ -329,6 +330,7 @@ void gravity_clear_pending_motion_bounds(void)
 static inline void raise_node_motion_bound(int no, MyFloat vmax)
 {
     if(Extnodes[no].vmax < vmax) {Extnodes[no].vmax = vmax;}
+    mode_b_host_tree_raise_vmax(no, (double) Extnodes[no].vmax);
     (void) force_soa_raise_vmax(no, Extnodes[no].vmax);
 }
 
@@ -437,6 +439,7 @@ void gravity_note_set_positions(const int *idx, int n)
             const double need = node_length_to_hold(no, i);
             if(Nodes[no].len >= need) {continue;}
             Nodes[no].len = (MyFloat) (need * (1. + 1.e-6)); /* slack for roundoff */
+            mode_b_host_tree_raise_len(no, (double) Nodes[no].len);
             force_soa_raise_len(no, Nodes[no].len);
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
             {
@@ -468,6 +471,7 @@ void gravity_note_radius_growth_rates(const int *idx, int n)
             /* A node already bounding the rate has ancestors that do too. */
             if(Extnodes[no].divVmax >= rate) {break;}
             Extnodes[no].divVmax = rate;
+            mode_b_host_tree_raise_divvmax(no, (double) rate);
             if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {list_pending_topnode(no);}
         }
     }
@@ -520,7 +524,7 @@ void gravity_flush_pending_motion_bounds(void)
             /* a particle was placed in this top leaf (gravity_note_set_positions) */
             if(all[r].placed) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
             /* the same centre on every rank, so the length that holds the placed particle holds it in this copy too */
-            if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; force_soa_raise_len(no, Nodes[no].len);}
+            if(Nodes[no].len < all[r].cover) {Nodes[no].len = all[r].cover; mode_b_host_tree_raise_len(no, (double) Nodes[no].len); force_soa_raise_len(no, Nodes[no].len);}
             const MyFloat vmax = all[r].vmax;
             while(no >= 0)
             {
@@ -528,7 +532,7 @@ void gravity_flush_pending_motion_bounds(void)
                 const int vmax_bounded = (Extnodes[no].vmax >= vmax), divv_bounded = (Extnodes[no].divVmax >= all[r].divVmax);
                 if(vmax_bounded && divv_bounded) {break;}
                 if(!vmax_bounded) {raise_node_motion_bound(no, vmax);}
-                if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax;}
+                if(!divv_bounded) {Extnodes[no].divVmax = all[r].divVmax; mode_b_host_tree_raise_divvmax(no, (double) all[r].divVmax);}
 #else
                 if(Extnodes[no].vmax >= vmax) {break;}
                 raise_node_motion_bound(no, vmax);
@@ -690,6 +694,7 @@ void force_finish_kick_nodes(void)
 #endif
         if(Extnodes[no].vmax < acc[k].vmax)
           Extnodes[no].vmax = acc[k].vmax;
+        mode_b_host_tree_raise_vmax(no, (double) Extnodes[no].vmax);
         /* The MERGED cross-rank value, not this rank's contribution: this site runs on
            BOTH kick routes (gpu_force_update.cc:279 calls it too), so it is where the
            top-level set gets its final answer. */
@@ -815,28 +820,43 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
    * ADAPTIVE_GRAVSOFT_FORALL ones. Scalar Extnodes[no].hmax retains its legacy
    * semantics; it is only grown for the AGS-tracked path below. */
   const int n_act_hmax = (int) ActiveParticleList.size();
+  const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
 #ifdef _OPENMP
   const int hmax_chunk = gizmo_omp_particle_chunk((long long) n_act_hmax);
   const int hmax_thr = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act_hmax);
+#endif
+  if(!gpu_gravity_tree_nodes_current_at(All.Ti_Current))
+  {
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, hmax_chunk) if(hmax_thr)
 #endif
-  for (int idx = 0; idx < n_act_hmax; idx++)
-  {
-    const int i = ActiveParticleList[idx];
-    if(P[i].Mass > 0)
-      {
-        int pno = Father[i];
-        while(pno >= 0)
+    for (int idx = 0; idx < n_act_hmax; idx++)
+    {
+      const int i = ActiveParticleList[idx];
+      if(P[i].Mass > 0)
         {
-            if(tree_node_ti_current_acquire(pno) == All.Ti_Current) {break;}
-            tree_node_bring_current_locked(pno, All.Ti_Current);
-            pno = Nodes[pno].u.d.father;
+          int pno = (hv && i >= 0 && i < hv->tree_slots) ? hv->father[i] : Father[i];
+          while(pno >= 0)
+          {
+              if(tree_node_ti_current_acquire(pno) == All.Ti_Current) {break;}
+              tree_node_bring_current_locked(pno, All.Ti_Current);
+              pno = (hv && pno >= hv->tree_base && pno - hv->tree_base < hv->num_nodes)
+                        ? hv->nodes[pno - hv->tree_base].father
+                        : Nodes[pno].u.d.father;
+          }
         }
-      }
+    }
   }
   /* Phase 2: update hmax/divVmax/per-type bands with atomics (parallel). */
   const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();   /* also brings the source-reach map to now */
   *topleaf_map_out = &topleaf_map;
+#ifdef _OPENMP
+  const int hv_max_thr = (hmax_thr && omp_get_max_threads() > 0) ? omp_get_max_threads() : 1;
+#else
+  const int hv_max_thr = 1;
+#endif
+  const int hv_nthr = hv ? hv_max_thr : 0;
+  std::vector<std::vector<int>> hv_raised((size_t) hv_nthr);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, hmax_chunk) if(hmax_thr)
 #endif
@@ -845,7 +865,7 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
     int i = ActiveParticleList[idx];
     if(P[i].Mass > 0)
       {
-        int no = Father[i];
+        int no = (hv && i >= 0 && i < hv->tree_slots) ? hv->father[i] : Father[i];
         double divVel = particle_radius_growth_rate(i, P);
 
         /* Mode B per-type band: conservative across every leaf-policy-selectable
@@ -866,6 +886,11 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
         const int scalar_eligible = (P[i].Type == 0);
 #endif
         const int divv_eligible = particle_radius_drifts_with_divergence_P(i, P);
+#ifdef _OPENMP
+        const int tid = (hv && hmax_thr) ? omp_get_thread_num() : 0;
+#else
+        const int tid = 0;
+#endif
 
         while(no >= 0)
         {
@@ -877,6 +902,24 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
 #else
             double htmp = (P[i].Type == 0) ? DMIN(P[i].KernelRadius, All.MaxKernelRadius) : 0.0;
 #endif
+            /* Fast conservative host-DRAM early-out: hmax/divVmax/hmax_per_type are
+             * monotonically non-decreasing between treebuilds and ModeBHostNode never
+             * exceeds canonical Extnodes[], so if the host view already bounds all three
+             * values nothing on this node or its ancestors can grow. */
+            if(hv)
+            {
+                const int off = no - hv->tree_base;
+                if(off >= 0 && off < hv->num_nodes)
+                {
+                    const ModeBHostNode &hn = hv->nodes[off];
+                    if(hn.hmax_per_type[per_type_band] >= per_type_htmp &&
+                       (!scalar_eligible || hn.hmax >= htmp) &&
+                       (!divv_eligible || hn.divVmax >= divVel))
+                    {
+                        break;
+                    }
+                }
+            }
             /* A walk climbs only while it raises something; one that stops here found a value at least its own,
                and the thread that put it there carries it up the same chain. */
             const int per_type_grew = atomic_max_double(&Extnodes[no].hmax_per_type[per_type_band], per_type_htmp);
@@ -887,6 +930,7 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
             }
             if(scalar_grew || per_type_grew)
             {
+                if(hv) {hv_raised[(size_t) tid].push_back(no);}
                 gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
                 if(Nodes[no].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))
                 {
@@ -904,14 +948,29 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
             else
                 break;
 
-            no = Nodes[no].u.d.father;
+            no = (hv && no >= hv->tree_base && no - hv->tree_base < hv->num_nodes)
+                     ? hv->nodes[no - hv->tree_base].father
+                     : Nodes[no].u.d.father;
         }
         /* The source-reach map compares the new radius with the one it was built with (O(1)); a leaf whose member outgrew it is
            shipped stale like a band that grew. */
         if(!source_reach_map_member_covered(i, per_type_htmp, divv_eligible ? divVel : 0.0))
         {
-        int leaf_node = Father[i];
-        while(leaf_node >= 0 && !(Nodes[leaf_node].u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) {leaf_node = Nodes[leaf_node].u.d.father;}
+        int leaf_node = (hv && i >= 0 && i < hv->tree_slots) ? hv->father[i] : Father[i];
+        while(leaf_node >= 0)
+        {
+            if(hv && leaf_node >= hv->tree_base && leaf_node - hv->tree_base < hv->num_nodes)
+            {
+                const ModeBHostNode &hn = hv->nodes[leaf_node - hv->tree_base];
+                if(hn.bitflags & (1u << BITFLAG_TOPLEVEL)) {break;}
+                leaf_node = hn.father;
+            }
+            else
+            {
+                if(Nodes[leaf_node].u.d.bitflags & (1 << BITFLAG_TOPLEVEL)) {break;}
+                leaf_node = Nodes[leaf_node].u.d.father;
+            }
+        }
         if(leaf_node >= 0 && source_reach_map_mark_stale(topleaf_map.topleaf_of(leaf_node, All.TreeNodeIndexBase)))
         {
             #pragma omp critical(DomainListAppendHmax)
@@ -926,22 +985,33 @@ static void force_update_hmax_local_host(const ModeBTopleafMap **topleaf_map_out
         }
       }
   }
+  if(hv)
+  {
+    for(int th = 0; th < hv_nthr; th++)
+    {
+      if(!hv_raised[(size_t) th].empty())
+      {
+        mode_b_host_tree_sync_nodes(hv_raised[(size_t) th].data(), (int) hv_raised[(size_t) th].size());
+      }
+    }
+  }
 }
 
 /* The local part of force_update_hmax on the device (gpu_force_update_hmax_local), with the source-reach-map test on
- * the host over the records the device wrote: the test reads only the map and the record (never P[] or a node), and it
- * runs for every member, since a member can outgrow the map's radius for it without raising any node's band (another
- * member already holds a larger one).  0 = done; 1 = not taken, nothing changed. */
+ * the host over the records the device wrote directly in SharedSpace (zero-copy until release()): the test reads only
+ * the map and the record (never P[] or a node), and it runs for every member, since a member can outgrow the map's
+ * radius for it without raising any node's band (another member already holds a larger one).  0 = done; 1 = not taken,
+ * nothing changed. */
 static int force_update_hmax_local_device(const ModeBTopleafMap **topleaf_map_out)
 {
   const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();   /* also brings the source-reach map to now */
   *topleaf_map_out = &topleaf_map;
   const int test_members = source_reach_map_tests_members();
-  std::vector<struct gpu_hmax_reach_record> records(test_members ? ActiveParticleList.size() : 0);
-  if(gpu_force_update_hmax_local(test_members ? records.data() : NULL) != 0) {return 1;}
-  const long long n_records = (long long) records.size();
+  const struct gpu_hmax_reach_record *records = NULL;
+  if(gpu_force_update_hmax_local(test_members, &records) != 0) {return 1;}
+  const long long n_records = (test_members && records) ? (long long) ActiveParticleList.size() : 0;
   const int record_chunk = gizmo_omp_particle_chunk(n_records);
-  #pragma omp parallel for schedule(dynamic, record_chunk)
+  #pragma omp parallel for schedule(dynamic, record_chunk) if(n_records > 0)
   for(long long idx = 0; idx < n_records; idx++)
   {
     const struct gpu_hmax_reach_record &r = records[idx];
@@ -1048,6 +1118,10 @@ void force_update_hmax(void)
       MPI_Allgatherv(domainHmax_loc, OffsetSIZE * DomainNumChanged * sizeof(MyFloat), MPI_BYTE,
                      domainHmax_all, counts, offset_hmax, MPI_BYTE, MPI_COMM_WORLD);
 
+      if(on_device && !gpu_gravity_tree_nodes_current_at(All.Ti_Current))
+        {
+          (void) gpu_force_update_hmax_bring_remote_current(domainList_all, totDomainNumChanged);
+        }
 
       for(i = 0; i < totDomainNumChanged; i++)
         {
@@ -1074,6 +1148,7 @@ void force_update_hmax(void)
                 }
                 if(!any_grew) {break;}
                 gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
+                mode_b_host_tree_sync_node(no);
 
                 no = Nodes[no].u.d.father;
             }

@@ -108,6 +108,64 @@ struct ModeBTopleafMap {
  * Call outside parallel regions; the reference is valid until the next tree build. */
 const ModeBTopleafMap &mode_b_topleaf_map_current(void);
 
+/* Compact read-only host-DRAM mirror of local tree nodes, Nextnode[], and Father[] for
+ * Mode-B host tree walks and host hmaxupdate when GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 places
+ * canonical Nodes[]/Extnodes[] in device HBM. Zero mirror allocation on CPU-only or
+ * host-placed GPU builds (coherency hooks execute as O(1) no-ops).
+ *
+ * Retained-memory bound (pure host DRAM, 0 B device HBM):
+ *   sizeof(ModeBHostNode) * Numnodestree + sizeof(int) * (2 * TreeParticleSlots + NTopleaves)
+ * Vector capacity is retained across tree rebuilds (mode_b_host_tree_invalidate) to avoid
+ * page-fault churn and released on full tree teardown (mode_b_host_tree_free).
+ *
+ * Layout: 128 B (two 64 B cache lines) per local node so ONEWAY walks touch only line 0
+ * (center, len, vmax, ti_current, nextnode, sibling, bitflags, father) and SYMMETRIC walks
+ * add line 1 (divVmax, hmax_per_type[6], hmax). Kept coherent via full rebuild on
+ * force_treebuild / force_refresh_node_moments / restart load, invalidation on teardown /
+ * domain decomposition / rearrange, and incremental sync on hmax, kick, motion-bound,
+ * position-set, and particle-insertion updates. */
+struct alignas(64) ModeBHostNode {
+    double center[3];
+    double len;
+    double vmax;
+    long long ti_current;
+    int nextnode;
+    int sibling;
+    unsigned int bitflags;
+    int father;
+    double divVmax;
+    double hmax_per_type[6];
+    double hmax;
+};
+static_assert(sizeof(ModeBHostNode) == 128, "ModeBHostNode must span exactly two 64-byte cache lines");
+
+struct ModeBHostTreeView {
+    const ModeBHostNode *nodes;
+    const int *nextnode;
+    const int *father;
+    int tree_base;
+    int num_nodes;
+    int tree_slots;
+    int ntopleaves;
+};
+
+/* Build/refresh the host-DRAM view during an already-global tree-build, moment-refresh,
+ * or restart-load phase (never from per-step Mode-B walks, so tiny-N steps never pay
+ * O(Numnodestree + NumPart) work). Safe no-op on CPU/host builds or on host OOM. */
+void mode_b_host_tree_build(void);
+/* Returns non-NULL iff the host-DRAM view is active and valid for the standing tree. */
+const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void);
+/* Lifecycle & incremental coherency hooks (all O(1) no-ops when the view is not active). */
+void mode_b_host_tree_invalidate(void);
+void mode_b_host_tree_free(void);
+void mode_b_host_tree_sync_node(int no);
+void mode_b_host_tree_sync_nodes(const int *nodes, int n);
+void mode_b_host_tree_raise_vmax(int no, double vmax);
+void mode_b_host_tree_raise_len(int no, double len);
+void mode_b_host_tree_raise_divvmax(int no, double divvmax);
+void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
+                                int father, int ptype, double htmp, double new_hmax);
+
 /* Per-query export sink — the WRITE half. add() records, for the CURRENT
  * query, the DomainNodeIndex start-nodes to export to each owning peer task
  * (legacy pseudo-node export: after_condition_unthreaded.h:19-67). Reused

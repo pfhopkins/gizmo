@@ -31,6 +31,7 @@
 #include <set>
 #include <array>
 #include "../mesh/gpu_neighbor_list.h"
+#include "../mesh/mode_b_local_walker.h"
 #include "../core/predict_functions.h" /* box_wrap_position_to_primary_image */
 
 static Vec3<double> merged_position(int i, int j);
@@ -1598,8 +1599,8 @@ int merge_particles_ij(int i, int j, double target_share)
  * The GPU gravity walk reads node nextnode/sibling from the SoA mirror, so each
  * node-pointer write must update both AoS and SoA.  (Particle Nextnode[] is
  * aliased into the SoA, so particle/pseudo writes need no explicit mirror.) */
-static inline void rearrange_set_node_nextnode(int no, int v){ Nodes[no].u.d.nextnode = v; gpu_set_soa_nextnode(no, v); }
-static inline void rearrange_set_node_sibling (int no, int v){ Nodes[no].u.d.sibling  = v; gpu_set_soa_sibling (no, v); }
+static inline void rearrange_set_node_nextnode(int no, int v){ Nodes[no].u.d.nextnode = v; gpu_set_soa_nextnode(no, v); mode_b_host_tree_invalidate(); }
+static inline void rearrange_set_node_sibling (int no, int v){ Nodes[no].u.d.sibling  = v; gpu_set_soa_sibling (no, v); mode_b_host_tree_invalidate(); }
 
 namespace {
 
@@ -1671,6 +1672,7 @@ struct TreeRearrangeBatch {
         if(a == b) {return;}
         if(slots.size() >= AUTO_FLUSH_SLOTS) {flush();}
         source_reach_map_swap_slots(a, b);
+        mode_b_host_tree_invalidate();
         const int ia = ensure_slot(a);
         const int ib = ensure_slot(b);
         const int tmp_next = slots[ia].next_cur;
@@ -1694,6 +1696,7 @@ struct TreeRearrangeBatch {
     {
         if(slots.size() >= AUTO_FLUSH_SLOTS) {flush();}
         source_reach_map_clear_slot(r);
+        mode_b_host_tree_invalidate();
         const int ir = ensure_slot(r);
         const int repl = slots[ir].next_cur;
         const int n = (int) slots.size();
@@ -1838,6 +1841,7 @@ struct TreeRearrangeBatch {
             const int s = slots[k].slot;
             if(s >= 0 && s < All.TreeParticleSlots) {Nextnode[s] = slots[k].next_cur;}
         }
+        mode_b_host_tree_invalidate();
         slots.clear();
     }
 };

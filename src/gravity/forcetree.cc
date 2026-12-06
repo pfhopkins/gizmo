@@ -20,6 +20,7 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
 #include "../mesh/source_reach_map.h"  /* symmetric export routing, built when its measured-cost gate wants it */
+#include "../mesh/mode_b_local_walker.h" /* host-DRAM Mode-B tree view lifecycle */
 #include "../core/timestep_functions.h" /* Hermite source eligibility + prediction, inline (a cross-TU call here costs ~16% of the walk) */
 #ifdef SUBFIND
 #include "../structure/subfind/subfind.h"
@@ -576,6 +577,7 @@ int force_treebuild(int npart, struct unbind_data *mp)
 {
     int flag;
     source_reach_map_invalidate();   /* until rebuilt below, symmetric exports use the node bound */
+    mode_b_host_tree_invalidate();
     /* Adaptive LET foreign-arena retry: force_treebuild owns the rebuild loop (same
      * idiom as the TreeAllocFactor-overflow retry below). On a retryable LET overflow
      * we grow the adaptive floor and rebuild the whole tree from scratch -- the foreign
@@ -894,6 +896,7 @@ let_build_attempt:
 #endif
         if(gpu_topnode_moment_resum() != 0)     {endrun(90000074);}
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
+        if(!not_whole_tree_any) {mode_b_host_tree_build();}
         source_reach_map_build(!not_whole_tree_any);   /* needs every rank's top-leaf bounds, just exchanged */
         if(building_gravity_tree && !not_whole_tree_any && foreign_needed > remembered_foreign_slots)
         {
@@ -2015,6 +2018,7 @@ void force_add_element_to_tree(int iparent, int ichild)
     if(TreeReconstructFlag)
     {
         Father[ichild] = g_force_global_topology_valid ? Father[iparent] : -1;
+        mode_b_host_tree_invalidate();
         return;
     }
 #endif
@@ -2039,6 +2043,7 @@ void force_add_element_to_tree(int iparent, int ichild)
         if(htmp > Extnodes[father].hmax_per_type[ptype]) {
             Extnodes[father].hmax_per_type[ptype] = (MyFloat)htmp;
         }
+        mode_b_host_tree_on_insert(iparent, ichild, no, father, ptype, htmp, (double) new_hmax);
     }
     /* Keep SoA walk-mirror coherent with the AoS Extnodes
      * change above.  hmax is read by the walk's opening criteria (vmax was
@@ -3986,6 +3991,7 @@ void force_treeallocate(int maxnodes, int tree_particle_slots, int foreign_node_
             gizmo_request_controlled_stop(90000084, "force_treeallocate: tree Nextnode UVM/SharedSpace OOM (add ranks/nodes or reduce tree/LET-foreign demand)", __FILE__, __LINE__, __FUNCTION__);
             return;
         }
+        gpu_tree_fill_int(Nextnode, (size_t) nextnode_slots, -1);
         g_live_nextnode_cap = nextnode_slots;
     }
     gpu_gravity_tree_alias_nextnode(Nextnode, (int) nextnode_slots);
@@ -4318,6 +4324,7 @@ void gizmo_tree_mem_breakdown(double *local_mb, double *foreign_cap_mb, double *
 void force_treefree_keep_storage(void)
 {
     source_reach_map_invalidate();   /* the map describes the tree being torn down */
+    mode_b_host_tree_invalidate();
     if(tree_allocated_flag)
     {
         gpu_gravity_tree_alias_nextnode(NULL, 0);
@@ -4403,6 +4410,7 @@ void force_treefree_keep_storage(void)
 void force_treefree(void)
 {
     source_reach_map_invalidate();   /* the map describes the tree being freed */
+    mode_b_host_tree_free();
     if(tree_allocated_flag)
     {
         /* SharedSpace (UVM) frees for GPU-addressable tree
@@ -4694,6 +4702,7 @@ void ewald_force(int iii, int jjj, int kkk, double x[3], double force[3])
 void force_refresh_node_moments(void)
 {
     int i, k, no;
+    mode_b_host_tree_invalidate();
     PRINT_STATUS("Refreshing tree node moments (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
 
     /* GPU moment-refresh kernel computes local-tree node
@@ -4744,6 +4753,7 @@ void force_refresh_node_moments(void)
         if(!pseudo_status) {
             if(gpu_scatter_pseudo_to_soa() != 0)     {endrun(90000088);}
             if(gpu_topnode_moment_resum() != 0)      {endrun(90000089);}
+            mode_b_host_tree_build();
         }
         source_reach_map_build(!pseudo_status);   /* collective: members' radii and types may have changed (the lifetime margin
                                                      is the last build's, counted from now: its validity test keeps it exact) */

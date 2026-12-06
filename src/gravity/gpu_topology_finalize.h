@@ -72,6 +72,8 @@ void  gpu_father_free(int *p);
 void *gpu_tree_alloc_bytes(size_t bytes, const char *label);  /* generic SharedSpace alloc; label names the buffer */
 void *gpu_tree_alloc_host_built_bytes(size_t bytes, const char *label);  /* as above, for Nodes / Extnodes / imported-leaf sidecars (placed per GPU_TREE_NODE_ARRAYS_PLACEMENT) */
 void  gpu_tree_free_bytes(void *p);        /* matching free */
+int   gpu_tree_node_arrays_on_device(void); /* 1 iff GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 on a non-host default Kokkos space */
+void  gpu_tree_fill_int(int *ptr, size_t count, int value); /* initialize a SharedSpace int array on the default space */
 
 /*! Put a shared-space block into the state its release is cheapest from; call it
  *  immediately before releasing one.  gpu_tree_free_bytes and the gravity-tree mirror

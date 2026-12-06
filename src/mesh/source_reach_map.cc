@@ -524,10 +524,19 @@ int source_reach_map_query_leaf(const double pos[3])
     if(slot < 0) {return -1;}
     /* the lists were tested against the cube at the build; the key clamps a position outside the extent to a boundary
        leaf, so the position is checked against that cube */
-    const struct NODE *nop = &Nodes[DomainNodeIndex[leaf]];
+    const int leaf_node = DomainNodeIndex[leaf];
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    double cx, cy, cz;
+    if(hv && leaf_node >= hv->tree_base && leaf_node - hv->tree_base < hv->num_nodes) {
+        const ModeBHostNode &hn = hv->nodes[leaf_node - hv->tree_base];
+        cx = hn.center[0]; cy = hn.center[1]; cz = hn.center[2];
+    } else {
+        const struct NODE *nop = &Nodes[leaf_node];
+        cx = (double) nop->center[0]; cy = (double) nop->center[1]; cz = (double) nop->center[2];
+    }
     const double hw = (double) g_own[slot].half_len;
     double s[3];
-    gx_extended_wrapped_separation((double) nop->center[0] - pos[0], (double) nop->center[1] - pos[1], (double) nop->center[2] - pos[2], hw, &s[0], &s[1], &s[2]);
+    gx_extended_wrapped_separation(cx - pos[0], cy - pos[1], cz - pos[2], hw, &s[0], &s[1], &s[2]);
     if(!(s[0] <= hw && s[1] <= hw && s[2] <= hw)) {return -1;}
     return slot;
 }
@@ -537,20 +546,36 @@ int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const doub
 {
     if(!g_valid || g_now_ti != All.Ti_Current || query_leaf < 0 || leaf < 0 || leaf >= NTopleaves) {return -1;}
     if(!(j_reach_scale <= g_scale_max) || g_stale[leaf]) {return -1;}
-    const struct NODE *nop = &Nodes[leaf_node];
-    /* Read-only box length at All.Ti_Current (mode_b_walk_impl predicts without drifting Nodes[]). */
-    double leaf_len = (double) nop->len;
-    const integertime leaf_ti = tree_node_ti_current_acquire(leaf_node);
+    /* Read-only box length at All.Ti_Current (mode_b_walk_impl predicts without drifting Nodes[]).
+     * Prefer the compact host-DRAM tree view when ready to avoid NVLink-C2C fetches. */
+    const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+    double center[3], leaf_len, leaf_vmax, leaf_divvmax;
+    integertime leaf_ti;
+    if(hv && leaf_node >= hv->tree_base && leaf_node - hv->tree_base < hv->num_nodes) {
+        const ModeBHostNode &hn = hv->nodes[leaf_node - hv->tree_base];
+        center[0] = hn.center[0]; center[1] = hn.center[1]; center[2] = hn.center[2];
+        leaf_len = hn.len;
+        leaf_vmax = hn.vmax;
+        leaf_divvmax = hn.divVmax;
+        leaf_ti = (integertime) hn.ti_current;
+    } else {
+        const struct NODE *nop = &Nodes[leaf_node];
+        center[0] = (double) nop->center[0]; center[1] = (double) nop->center[1]; center[2] = (double) nop->center[2];
+        leaf_len = (double) nop->len;
+        leaf_vmax = (double) Extnodes[leaf_node].vmax;
+        leaf_divvmax = (double) Extnodes[leaf_node].divVmax;
+        leaf_ti = tree_node_ti_current_acquire(leaf_node);
+    }
     if(leaf_ti != All.Ti_Current) {
         const double dt_w = get_drift_factor_undilated(leaf_ti, All.Ti_Current);
-        leaf_len = (double)(MyFloat)(leaf_len + TREE_NODE_WIDENING_DELTA((double) Extnodes[leaf_node].vmax, dt_w));
+        leaf_len = (double)(MyFloat)(leaf_len + TREE_NODE_WIDENING_DELTA(leaf_vmax, dt_w));
     }
-    const double hn = 0.5 * leaf_len;
+    const double hn_half = 0.5 * leaf_len;
     /* r < h_q: the query's own radius against the leaf's box */
-    if(gx_extended_overlap_wrap_and_test((double) nop->center[0] - pos[0], (double) nop->center[1] - pos[1], (double) nop->center[2] - pos[2], hn, hn, hn, h_q)) {return 1;}
+    if(gx_extended_overlap_wrap_and_test(center[0] - pos[0], center[1] - pos[1], center[2] - pos[2], hn_half, hn_half, hn_half, h_q)) {return 1;}
     /* r < s h_j: only while the leaf has moved and grown no more than its lists allowed for */
-    const double widen = TREE_NODE_WIDENING_DELTA((double) Extnodes[leaf_node].vmax, g_now_drift);
-    const double growth = (double) Extnodes[leaf_node].divVmax * g_now_drift;
+    const double widen = TREE_NODE_WIDENING_DELTA(leaf_vmax, g_now_drift);
+    const double growth = leaf_divvmax * g_now_drift;
     if(!(widen <= (double) g_widen_allowed[leaf]) || !(growth <= (double) g_growth_allowed[leaf])) {return -1;}
     const OwnLeaf &own = g_own[query_leaf];
     const SourceReachEntry *e = find_entry(g_recv, own.recv_first, own.recv_end, own.leaf, leaf, 1);
@@ -562,9 +587,9 @@ int source_reach_map_verdict(int query_leaf, int leaf, int leaf_node, const doub
     if(!(grown >= 0)) {return -1;}
     double cc[3], hw[3];
     for(int k = 0; k < 3; k++) {
-        cc[k] = (double) nop->center[k] + 0.5 * ((double) e->lo[k] + (double) e->hi[k]) - pos[k];
+        cc[k] = center[k] + 0.5 * ((double) e->lo[k] + (double) e->hi[k]) - pos[k];
         hw[k] = 0.5 * ((double) e->hi[k] - (double) e->lo[k]) + widen;
-        hw[k] += 1.0e-12 * (fabs((double) nop->center[k]) + hw[k]);   /* the box is re-formed in double from float offsets: round outward */
+        hw[k] += 1.0e-12 * (fabs(center[k]) + hw[k]);   /* the box is re-formed in double from float offsets: round outward */
     }
     return gx_extended_overlap_wrap_and_test(cc[0], cc[1], cc[2], hw[0], hw[1], hw[2], j_reach_scale * grown) ? 1 : 0;
 }
