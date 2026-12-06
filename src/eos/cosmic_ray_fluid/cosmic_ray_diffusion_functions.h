@@ -199,7 +199,7 @@ void cosmic_ray_diffusion_compute_pair_impl(
                             const double hll_corr = hll_num / hll_den;
                             renormerFAC = DMIN(1.0, cos2_face_flux * q * hll_corr);
                         }
-                    } else if(num_sq > 0.0) {
+                    } else if(cmag != 0.0) {
                         double cos_t = cmag / (Face_Area_Norm * (sqrt(flux_norm_sq) + MIN_REAL_NUMBER));
                         if(cos_t < -1) { cos_t = -1; } else if(cos_t > 1) { cos_t = 1; }
                         const double q = q_num / q_den;
