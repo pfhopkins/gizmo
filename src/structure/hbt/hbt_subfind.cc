@@ -417,7 +417,7 @@ static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vec
     }
     long long nunconv = 0;
     for(size_t i = 0; i < st.size(); i++) {hbt_so_result(&st[i], rho[i % nd], mfloor[i / nd], &som[i], &sor[i]); nunconv += (st[i].phase == 3 && guess[i / nd] > 0);}
-    if(ThisTask == 0 && nunconv > 0) {printf("SUBFIND_HBT: WARNING: %lld spherical-overdensity searches did not converge in 10000 steps and are written as 0 (GADGET-4 stops the run)\n", nunconv);}
+    if(nunconv > 0) {if(ThisTask == 0) {printf("SUBFIND_HBT: %lld spherical-overdensity searches did not converge in 10000 steps: the run stops, no catalogue is written (as GADGET-4)\n", nunconv);} HBT_SF_FAIL(1205);}   /* nunconv is the same on every task */
 }
 
 void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem)
@@ -754,7 +754,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         hbt_sf_attr(hd, "MembersPreviouslyUnbound", H5T_NATIVE_LLONG, &n_unbound); hbt_sf_attr(hd, "MembersLineageStoppedAtUnboundAncestor", H5T_NATIVE_LLONG, &n_stopped);
         hbt_sf_attr(hd, "MembersNotInPreviousGroups", H5T_NATIVE_LLONG, &n_new);
         hbt_sf_attr(hd, "Candidates", H5T_NATIVE_LLONG, &ncand); hbt_sf_attr(hd, "CandidatesTooShort", H5T_NATIVE_LLONG, &nshort); hbt_sf_attr(hd, "CandidatesDissolved", H5T_NATIVE_LLONG, &nlost);
-        hbt_sf_attr(hd, "FailedUnbindings", H5T_NATIVE_LLONG, &nfail);   /* sets that hit the iteration limit or had invalid input: they count as unbound */
+        hbt_sf_attr(hd, "FailedUnbindings", H5T_NATIVE_LLONG, &nfail);   /* always 0: a failed unbinding stops the run before the write */
         const char *gv = "GroupVel: mass-weighted mean of the internal velocity (as GADGET-4's GroupVel); SubhaloVel, SubhaloVelDisp: physical; positions comoving; SubhaloHalfmassRad(Type): physical (as GADGET-4)";
         {const hid_t st = H5Tcopy(H5T_C_S1); H5Tset_size(st, strlen(gv) + 1); hbt_sf_attr(hd, "VelocityConvention", st, gv); H5Tclose(st);}
         hbt_sf_gclose(hd);
@@ -887,9 +887,10 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
     printf("SUBFIND_HBT: %s: %lld groups, %lld subhaloes (%lld bound of %lld members), previous catalogue %d with %lld subhaloes\n", fname, ngtot, (long long)ns, nbound, nm, prevnum, nprev);
     printf("SUBFIND_HBT: members with previous subhalo %lld (by lineage %lld), previously unbound %lld, lineage stopped at an unbound ancestor %lld, not in the previous groups %lld\n", n_exact + n_lineage, n_lineage, n_unbound, n_stopped, n_new);
     printf("SUBFIND_HBT: candidates %lld, too short %lld, dissolved %lld; %g s on task 0\n", ncand, nshort, nlost, timediff(t0, my_second()));
-    if(nfail > 0) {printf("SUBFIND_HBT: WARNING: %lld unbinding calls failed (iteration limit or invalid input); their particles are left unbound\n", nfail);}
     };
-    if(ThisTask == 0) {finish(); fflush(stdout);}
+    if(ThisTask == 0 && hbt_sf_err == 0 && nfail > 0) {printf("SUBFIND_HBT: %lld unbinding calls failed (iteration limit or invalid input): the run stops, no catalogue is written\n", nfail); HBT_SF_FAIL(1206);}
+    if(ThisTask == 0 && hbt_sf_err == 0) {finish();}   /* a failed search or unbinding writes nothing: all tasks stop below */
+    if(ThisTask == 0) {fflush(stdout);}
     gizmo_exit_bad_stop_if_requested("hbt_subfind:write");   /* all tasks: a failure of the output on task 0 ends the run here */
 }
 
