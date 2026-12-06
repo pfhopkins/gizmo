@@ -1,22 +1,22 @@
 /* mpi_allgatherv_chunked.h — overflow-safe wrapper around MPI_Allgatherv.
  *
- * Small calls (<= 64 KiB) and medium dense calls (<= 4 MiB with every rank
- * contributing) use a single native MPI_Allgatherv with MPI_BYTE whenever byte
- * counts and displacements fit in 32-bit int, falling back lazily to a
- * contiguous derived datatype only when a byte offset exceeds INT_MAX (or a
- * rank-local scratch allocation fails at >2048 ranks; n * elem_size entries of
- * MPI_BYTE have the same MPI type signature as n entries of
- * MPI_Type_contiguous(elem_size, MPI_BYTE)).
+ * Small calls (<= 64 KiB), dense calls on non-power-of-2 communicators (within
+ * INT_MAX bytes), and medium dense calls (<= 4 MiB) use a single native
+ * MPI_Allgatherv with MPI_BYTE whenever byte counts and displacements fit in
+ * 32-bit int, falling back lazily to a contiguous derived datatype only when a
+ * byte offset exceeds INT_MAX (or a rank-local scratch allocation fails at
+ * >2048 ranks; n * elem_size entries of MPI_BYTE have the same MPI type
+ * signature as n entries of MPI_Type_contiguous(elem_size, MPI_BYTE)).
  *
- * Larger (> 4 MiB) or sparse (> 64 KiB with any zero-count rank) exchanges use
- * in-place point-to-point MPI_Sendrecv over MPI_BYTE: log2(P)-step recursive
- * doubling for power-of-2 communicators with contiguous prefix-sum layouts, and
- * a zero-scratch ring for arbitrary communicators or non-contiguous layouts.
- * This completely avoids Cray MPICH 9.1.0's MPI_Allgatherv regressions on
- * zero-count/large exchanges (500x slowdown to 0.29 MB/s above 16 MiB with
- * counts[0]==0, and internal mpir_request.h:508 assertions when zeroing counts
- * under MPI_IN_PLACE) while matching optimal O(log P) latency and full NIC
- * bandwidth, with transparent 1 GiB chunking past INT_MAX bytes. */
+ * Larger dense power-of-2 calls (> 4 MiB), sparse calls (> 64 KiB with any
+ * zero-count rank), and > INT_MAX-byte calls use byte-chunked point-to-point /
+ * broadcast paths over MPI_BYTE: single-contributor and <= 4-contributor
+ * MPI_Bcast, log2(P)-step in-place MPI_Sendrecv recursive doubling for
+ * power-of-2 communicators with contiguous prefix-sum layouts, and a
+ * zero-scratch ring fallback for arbitrary communicators or non-contiguous
+ * layouts. This avoids Cray MPICH 9.1.0's MPI_Allgatherv regressions on
+ * zero-count/large exchanges while matching optimal O(log P) latency and full
+ * NIC bandwidth, with transparent 1 GiB chunking past INT_MAX bytes. */
 
 #ifndef MPI_ALLGATHERV_CHUNKED_H
 #define MPI_ALLGATHERV_CHUNKED_H
@@ -153,9 +153,12 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
     if(total_elems == 0) {return;}
 
     const uint64_t total_bytes = (total_elems > UINT64_MAX / elem_u64) ? UINT64_MAX : (total_elems * elem_u64);
-    /* Routing depends strictly on recvcounts[] and ntask, which MPI requires all ranks to agree on. */
-    const int use_p2p = (ntask > 1) && (total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES
-                                        || (any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES));
+    const int is_pow2 = ((ntask & (ntask - 1)) == 0);
+    /* Routing depends strictly on recvcounts[] and ntask, which MPI requires all ranks to agree on.
+     * Dense non-power-of-2 calls within INT_MAX stay on native MPI_Allgatherv to avoid O(P) ring fallback. */
+    const int use_p2p = (ntask > 1) && ((any_zero && total_bytes > GIZMO_ALLGATHERV_P2P_SPARSE_BYTES)
+                                        || (is_pow2 && total_bytes > GIZMO_ALLGATHERV_P2P_DENSE_BYTES)
+                                        || (total_bytes > (uint64_t) INT_MAX));
 
     static const char dummy_byte = 0;
 
@@ -274,7 +277,6 @@ static inline void gizmo_mpi_allgatherv_typed(const void *sendbuf,
     }
 
     /* Power-of-2 communicators with contiguous prefix-sum layouts run in log2(P) in-place steps. */
-    const int is_pow2 = ((ntask & (ntask - 1)) == 0);
     if(is_pow2)
     {
         int is_contig_local = (total_bytes != UINT64_MAX) ? 1 : 0;
