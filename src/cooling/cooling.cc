@@ -2988,6 +2988,7 @@ void gizmo_kokkos_finalize(void)
     gx_motion_target_release();
     force_tree_release_retained();
     gpu_gravtree_tables_release();
+    gravity_last_ninter_free();
     gpu_force_update_hmax_scratch_release();
     gpu_leaf_mirror_release();
     gx_device_receiver_walk_release();

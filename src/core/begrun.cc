@@ -370,9 +370,13 @@ void begrun(void)
       All.GPUDriftOffloadMinCount = all.GPUDriftOffloadMinCount;
       All.GPUTreeWalkOffloadMinCount = all.GPUTreeWalkOffloadMinCount;
       All.GravityHostWalkBelowActive = all.GravityHostWalkBelowActive;
+      All.GravityHostWalkMaxWork = all.GravityHostWalkMaxWork;
       All.HostThreadMinCount = all.HostThreadMinCount;
       All.TreeUpdateHostBelowActive = all.TreeUpdateHostBelowActive;
       All.TreeUpdateFullSweep_ActiveFraction = all.TreeUpdateFullSweep_ActiveFraction;
+      /* Size or release the last-walk interaction predictor against the restored routing parameters
+       * (restart() ran before those overrides were applied). */
+      gravity_last_ninter_prepare(All.TreeParticleSlots);
       /* The rest of this block is the same kind of thing: how accurately or how often something is
        * computed, rather than what is being computed.  A physical coefficient is deliberately not
        * here -- changing one mid-run either changes the problem or, worse, changes what the data
@@ -1461,6 +1465,23 @@ void gizmo_gpu_offload_report(void)
     }
     printf("   %-46s %10d   (TreeUpdateHostBelowActive, independent of the anchors; below it the dynamic tree update runs on the host)\n",
            "gravity tree update", All.TreeUpdateHostBelowActive);
+    {
+        const int grav_min = gpu_offload_resolve(GPU_OFFLOAD_GRAVITY_WALK, nullptr);
+        if(All.GravityHostWalkMaxWork == 0) {
+            printf("   %-46s %10s   (GravityHostWalkMaxWork=0; strict count-only gravity routing)\n",
+                   "gravity walk heavy-straggler override", "off");
+        } else if(grav_min <= 0) {
+            printf("   %-46s %10s   (resolved gravity host-walk threshold=0; all gravity walks already route to device)\n",
+                   "gravity walk heavy-straggler override", "off");
+        } else {
+            const int single_cap = (All.GravityHostWalkMaxWork > 0) ? All.GravityHostWalkMaxWork : 16384;
+            const long long sum_cap = (long long) grav_min * 2048LL;
+            printf("   %-46s %10d   (%s; rank work cap %lld interactions on GPU backends)\n",
+                   "gravity walk heavy-straggler override", single_cap,
+                   (All.GravityHostWalkMaxWork > 0) ? "set by GravityHostWalkMaxWork" : "default GravityHostWalkMaxWork",
+                   sum_cap);
+        }
+    }
     const int nthreads = gizmo_host_thread_count();
     printf("Host loops run on all %d OpenMP threads at or above these counts per MPI task%s:\n", nthreads, (nthreads > 1) ? "" : " (one thread: never)");
     for(int site = 0; site < HOST_THREAD_NUM_SITES; site++)
@@ -2152,6 +2173,10 @@ void read_parameter_file(char *fname)
 
         strcpy(tag[nt], "GravityHostWalkBelowActive");
         addr[nt] = &All.GravityHostWalkBelowActive;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "GravityHostWalkMaxWork");
+        addr[nt] = &All.GravityHostWalkMaxWork;
         id[nt++] = INT;
 
         strcpy(tag[nt], "HostThreadMinCount");
@@ -3292,7 +3317,7 @@ void read_parameter_file(char *fname)
                 if(strcmp("NeighborLoopModeDThresholdMax",tag[i])==0) {*((int *)addr[i])=-1; continue;}
                 if(strcmp("GPUElementOffloadMinCount",tag[i])==0 || strcmp("GPUTreeOffloadMinCount",tag[i])==0 || strcmp("GPUParticleLoopOffloadMinCount",tag[i])==0 ||
                    strcmp("GPUDriftOffloadMinCount",tag[i])==0 || strcmp("GPUTreeWalkOffloadMinCount",tag[i])==0 || strcmp("GravityHostWalkBelowActive",tag[i])==0 ||
-                   strcmp("HostThreadMinCount",tag[i])==0)
+                   strcmp("GravityHostWalkMaxWork",tag[i])==0 || strcmp("HostThreadMinCount",tag[i])==0)
                     {*((int *)addr[i])=-1; continue;} /* unset -> the count the anchor gives it; the startup report lists every resolved count */
                 if(strcmp("TreeUpdateFullSweep_ActiveFraction",tag[i])==0) {*((double *)addr[i])=2; printf("Tag %s (%s) not set in parameter file: defaulting to %g -- the device tree update drifts every node of the tree unless the rank-local fraction of elements it updates is below this, in which case it brings current only the nodes the update touches. \n",tag[i],alternate_tag[i],All.TreeUpdateFullSweep_ActiveFraction); continue;}
                 if(strcmp("TreeUpdateHostBelowActive",tag[i])==0) {*((int *)addr[i])=1000; printf("Tag %s (%s) not set in parameter file: defaulting to run the dynamic tree update on the host below %d RANK-LOCAL elements due a force update per step (0 would disable this and use the device path whenever it is allowed). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive); continue;}
@@ -3742,6 +3767,10 @@ void read_parameter_file(char *fname)
        All.GPUDriftOffloadMinCount < -1 || All.GPUTreeWalkOffloadMinCount < -1 || All.GravityHostWalkBelowActive < -1)
     {
         if(ThisTask==0) {printf("GPUElementOffloadMinCount, GPUTreeOffloadMinCount, GPUParticleLoopOffloadMinCount, GPUDriftOffloadMinCount, GPUTreeWalkOffloadMinCount and GravityHostWalkBelowActive must be >= -1 (-1 = unset, 0 = the device whenever there is any work, positive = the rank-local count from which the work moves to the device)\n");} endrun(1);
+    }
+    if(All.GravityHostWalkMaxWork < -1)
+    {
+        if(ThisTask==0) {printf("GravityHostWalkMaxWork must be >= -1 (-1 = unset/default 16384 interactions, 0 = disabled/strict count-only routing, positive = per-target interaction threshold for GPU offload)\n");} endrun(1);
     }
     if(All.HostThreadMinCount < -1)
     {
