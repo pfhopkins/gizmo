@@ -367,6 +367,10 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                             kc[ii].Dt_Rad_E_gamma[k] = tout.Dt_Rad_E_gamma[k];
 #endif
                         }
+#elif defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)
+                        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                            kc[ii].Dt_Rad_E_gamma[k] = kc[ii].Dt_Rad_E_gamma_Work[k];
+                        }
 #endif
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
                         for(int k = 0; k < N_RT_FREQ_BINS; k++) {kc[ii].Dt_Rad_Flux[k] = tout.Dt_Rad_Flux[k];}
@@ -818,33 +822,18 @@ void transport_gradients_evaluate_gpu(
                     if(wx == 0.0 && wy == 0.0 && wz == 0.0) {continue;}
                 }
 
-#if defined(COSMIC_RAY_FLUID) && defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
                 const double V_j_inv = kc[j].Density / kp[j].Mass;
-                const double cr_inv_vol_j = (kc[j].Mass > 0 && kc[j].Density > 0)
-                                            ? ((kc[j].Mass == kp[j].Mass) ? V_j_inv : (kc[j].Density / kc[j].Mass))
-                                            : 0.0;
-                {
-                    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-                        const double ecr_j = kc[j].CosmicRayEnergyPred[k];
-                        const double pcr_j = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_j * cr_inv_vol_j) : 0.0;
-                        const double d = pcr_j - local_pCR[k];
-                        g_cr[k][0] += wx * d;
-                        g_cr[k][1] += wy * d;
-                        g_cr[k][2] += wz * d;
-                    }
-                }
-                {
-                    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
-                        const double d = kc[j].Rad_E_gamma_Pred[k] * V_j_inv - local_rad_n[k];
-                        g_rt[k][0] += wx * d;
-                        g_rt[k][1] += wy * d;
-                        g_rt[k][2] += wz * d;
-                    }
-                }
-#else
+#endif
 #ifdef COSMIC_RAY_FLUID
                 {
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
+                    const double cr_inv_vol_j = (kc[j].Mass > 0 && kc[j].Density > 0)
+                                                ? ((kc[j].Mass == kp[j].Mass) ? V_j_inv : (kc[j].Density / kc[j].Mass))
+                                                : 0.0;
+#else
                     const double cr_inv_vol_j = (kc[j].Mass > 0 && kc[j].Density > 0) ? (kc[j].Density / kc[j].Mass) : 0.0;
+#endif
                     for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
                         const double ecr_j = kc[j].CosmicRayEnergyPred[k];
                         const double pcr_j = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_j * cr_inv_vol_j) : 0.0;
@@ -857,7 +846,6 @@ void transport_gradients_evaluate_gpu(
 #endif
 #if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (N_RT_FREQ_BINS > 0)
                 {
-                    const double V_j_inv = kc[j].Density / kp[j].Mass;
                     for(int k = 0; k < N_RT_FREQ_BINS; k++) {
                         const double d = kc[j].Rad_E_gamma_Pred[k] * V_j_inv - local_rad_n[k];
                         g_rt[k][0] += wx * d;
@@ -865,7 +853,6 @@ void transport_gradients_evaluate_gpu(
                         g_rt[k][2] += wz * d;
                     }
                 }
-#endif
 #endif
             }
 
