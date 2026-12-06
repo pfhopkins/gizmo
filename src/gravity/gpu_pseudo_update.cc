@@ -22,6 +22,7 @@
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
 #include "gpu_gravity_tree.h"
+#include "gpu_peano_walk.h"
 #include "let_data.h"   /* ForeignLeaf{Tag,Type,Zeta}[] host sidecar (copied into the SoA below) */
 #include "gpu_pseudo_update.h"
 #include "forcetree.h"
@@ -43,92 +44,55 @@ extern "C" int gpu_force_flag_localnodes(void)
         return 1;
     }
 
-    int tree_base = All.TreeNodeIndexBase;
+    const int *dni   = gpu_peano_walk_domain_node_index();
+    const int *dtask = gpu_peano_walk_domain_task();
+    if(!dni || !dtask) {
+        if(gpu_peano_walk_acquire() != 0) {return 1;}
+        dni   = gpu_peano_walk_domain_node_index();
+        dtask = gpu_peano_walk_domain_task();
+        if(!dni || !dtask) {
+            printf("gpu_force_flag_localnodes: domain mirrors not ready\n");
+            return 1;
+        }
+    }
+
+    const int tree_base        = All.TreeNodeIndexBase;
+    const int me               = ThisTask;
+    const int n_leaves         = NTopleaves;
     unsigned int *bitflags_soa = soa->bitflags;
-    int          *father_soa   = soa->father;
+    const int    *father_soa   = soa->father;
     struct NODE  *nodes        = Nodes_base;
 
-    /* Copy DomainNodeIndex[0..NTopleaves) and this rank's local topleaf list
-     * asynchronously to device storage on a single execution space stream so
-     * all copies, flag walks, and the AoS bitflags writeback coalesce into
-     * ONE fence with zero host->HBM reads. */
-    int n_leaves = NTopleaves;
     using ExSp = Kokkos::DefaultExecutionSpace;
-    using MemSp = ExSp::memory_space;
     ExSp ex;
-    Kokkos::View<int*, Kokkos::HostSpace> dom_h(
-        Kokkos::ViewAllocateWithoutInitializing("ps_dom_h"), n_leaves);
-    for(int i = 0; i < n_leaves; i++) {dom_h[i] = DomainNodeIndex[i];}
-    Kokkos::View<int*, MemSp> dom_d(
-        Kokkos::ViewAllocateWithoutInitializing("ps_dom_d"), n_leaves);
-    Kokkos::deep_copy(ex, dom_d, dom_h);
-
-    /* Collect DomainNodeIndex values for topleaves owned by ThisTask.
-     * These are exactly the leaves over which the DEPENDS_ON_LOCAL_ELEMENT
-     * walk should start.  Keep local_h in function scope until ex.fence(). */
-    int n_local = 0;
-    for(int m = 0; m < All.DomainSegmentsPerRank; m++) {
-        int s = DomainStartList[ThisTask * All.DomainSegmentsPerRank + m];
-        int e = DomainEndList[ThisTask * All.DomainSegmentsPerRank + m];
-        if(e >= s) {n_local += e - s + 1;}
-    }
-    Kokkos::View<int*, Kokkos::HostSpace> local_h;
-    Kokkos::View<int*, MemSp> local_d;
-    if(n_local > 0) {
-        local_h = Kokkos::View<int*, Kokkos::HostSpace>(
-            Kokkos::ViewAllocateWithoutInitializing("ps_local_h"), n_local);
-        int idx = 0;
-        for(int m = 0; m < All.DomainSegmentsPerRank; m++) {
-            for(int i = DomainStartList[ThisTask * All.DomainSegmentsPerRank + m];
-                    i <= DomainEndList[ThisTask * All.DomainSegmentsPerRank + m]; i++) {
-                local_h[idx++] = DomainNodeIndex[i];
-            }
-        }
-        local_d = Kokkos::View<int*, MemSp>(
-            Kokkos::ViewAllocateWithoutInitializing("ps_local_d"), n_local);
-        Kokkos::deep_copy(ex, local_d, local_h);
-    }
 
     constexpr unsigned int TOPLEVEL_BIT  = (1u << BITFLAG_TOPLEVEL);
     constexpr unsigned int INTERNAL_BIT  = (1u << BITFLAG_INTERNAL_TOPLEVEL);
     constexpr unsigned int ANCESTOR_BITS = TOPLEVEL_BIT | INTERNAL_BIT;
     constexpr unsigned int DEPENDS_BIT   = (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT);
 
-    /* Fused Pass 1+2: set BITFLAG_TOPLEVEL on each DomainNodeIndex[i], then walk
-     * once up the parent chain setting both BITFLAG_TOPLEVEL and
-     * BITFLAG_INTERNAL_TOPLEVEL on every strict ancestor.  father_soa[k] stores
-     * the absolute parent index (>= tree_base) or -1 for the root. */
-    Kokkos::parallel_for("flag_toplevel_and_internal",
+    /* Single fused pass over existing SharedSpace mirrors (DomainNodeIndex / DomainTask):
+     * marks BITFLAG_TOPLEVEL on every topleaf, TOPLEVEL|INTERNAL_TOPLEVEL on every strict
+     * ancestor, and BITFLAG_DEPENDS_ON_LOCAL_ELEMENT on local topleaves and their ancestors,
+     * with zero temporary staging allocations or host-to-device index copies. */
+    Kokkos::parallel_for("flag_localnodes",
                          Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
                          KOKKOS_LAMBDA(int i) {
-        int k_abs = dom_d(i);
+        const int k_abs = dni[i];
         if(k_abs < tree_base) {return;}
-        int k0 = k_abs - tree_base;
-        Kokkos::atomic_fetch_or(&bitflags_soa[k0], TOPLEVEL_BIT);
+        const int is_local = (dtask[i] == me);
+        const unsigned int leaf_bits = TOPLEVEL_BIT  | (is_local ? DEPENDS_BIT : 0u);
+        const unsigned int anc_bits  = ANCESTOR_BITS | (is_local ? DEPENDS_BIT : 0u);
+        const int k0 = k_abs - tree_base;
+        Kokkos::atomic_fetch_or(&bitflags_soa[k0], leaf_bits);
         int p_abs = father_soa[k0];
         while(p_abs >= tree_base) {
-            int k = p_abs - tree_base;
-            unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], ANCESTOR_BITS);
-            if((old & ANCESTOR_BITS) == ANCESTOR_BITS) {break;}
+            const int k = p_abs - tree_base;
+            const unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], anc_bits);
+            if((old & anc_bits) == anc_bits) {break;}
             p_abs = father_soa[k];
         }
     });
-
-    /* Pass 3: BITFLAG_DEPENDS_ON_LOCAL_ELEMENT — walk from each topleaf
-     * owned by ThisTask to root. */
-    if(n_local > 0) {
-        Kokkos::parallel_for("flag_depends_local",
-                             Kokkos::RangePolicy<ExSp>(ex, 0, n_local),
-                             KOKKOS_LAMBDA(int j) {
-            int k_abs = local_d(j);
-            while(k_abs >= tree_base) {
-                int k = k_abs - tree_base;
-                unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], DEPENDS_BIT);
-                if(old & DEPENDS_BIT) {break;}
-                k_abs = father_soa[k];
-            }
-        });
-    }
 
     /* AoS writeback on device: mirror bitflags_soa[0..NTopnodes) -> Nodes_base[k].u.d.bitflags
      * so force_exchange_pseudodata and gpu_topnode_moment_resum read current bitflags from AoS
@@ -170,6 +134,7 @@ extern "C" int gpu_force_flag_localnodes(void)
         GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_SINK(LOOP_HDR, K_EXPR, N_EXPR) \
         GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_CR(LOOP_HDR, K_EXPR, N_EXPR) \
         GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_DM(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR) \
+        GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_TIDAL(LOOP_HDR, K_EXPR, N_EXPR) \
     } while(0)
 
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
@@ -276,6 +241,16 @@ extern "C" int gpu_force_flag_localnodes(void)
 #define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_DM(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR)
 #endif
 
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_TIDAL(LOOP_HDR, K_EXPR, N_EXPR) \
+    LOOP_HDR { \
+        const long _k = (K_EXPR); const struct NODE &_n = (N_EXPR); \
+        for(int _t = 0; _t < 6; _t++) {m->tidal_tensorps[_k * 6 + _t] = (MyGravFloat) _n.tidal_tensorps_prevstep.data[_t];} \
+    }
+#else
+#define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_TIDAL(LOOP_HDR, K_EXPR, N_EXPR)
+#endif
+
 KOKKOS_INLINE_FUNCTION static void tree_mirror_put_moments_dev_(const struct gpu_gravity_tree_soa_t *m, long k,
                                                                 const struct NODE &n, const struct extNODE &e)
 {
@@ -289,55 +264,40 @@ KOKKOS_INLINE_FUNCTION static void tree_mirror_put_moments_dev_(const struct gpu
 extern "C" int gpu_scatter_pseudo_to_soa(void)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    if(NTopleaves <= 0) {return 0;}
+    if(NTopleaves <= 0 || NTask <= 1) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !Nodes_base || !Extnodes_base) {printf("gpu_scatter_pseudo_to_soa: SoA null\n"); return 1;}
 
-    int tree_base = All.TreeNodeIndexBase;
-
-    /* Collect foreign-rank topleaf SoA indices and scatter AoS -> device-preferred
-     * SoA in ONE GPU kernel instead of single-threaded host writes across 25+
-     * disjoint HBM arrays (critical at high rank counts where NTopleaves ~ 5e5). */
-    int n_foreign = 0;
-    for(int ta = 0; ta < NTask; ta++) {
-        if(ta == ThisTask) {continue;}
-        for(int m = 0; m < All.DomainSegmentsPerRank; m++) {
-            int s = DomainStartList[ta * All.DomainSegmentsPerRank + m];
-            int e = DomainEndList[ta * All.DomainSegmentsPerRank + m];
-            if(e >= s) {n_foreign += e - s + 1;}
+    const int *dni   = gpu_peano_walk_domain_node_index();
+    const int *dtask = gpu_peano_walk_domain_task();
+    if(!dni || !dtask) {
+        if(gpu_peano_walk_acquire() != 0) {return 1;}
+        dni   = gpu_peano_walk_domain_node_index();
+        dtask = gpu_peano_walk_domain_task();
+        if(!dni || !dtask) {
+            printf("gpu_scatter_pseudo_to_soa: domain mirrors not ready\n");
+            return 1;
         }
     }
-    if(n_foreign <= 0) {return 0;}
 
-    using ExSp  = Kokkos::DefaultExecutionSpace;
-    using MemSp = ExSp::memory_space;
+    const int tree_base = All.TreeNodeIndexBase;
+    const int me        = ThisTask;
+    const int n_leaves  = NTopleaves;
+
+    using ExSp = Kokkos::DefaultExecutionSpace;
     ExSp ex;
-    Kokkos::View<int*, Kokkos::HostSpace> foreign_h(
-        Kokkos::ViewAllocateWithoutInitializing("ps_foreign_h"), n_foreign);
-    int idx = 0;
-    for(int ta = 0; ta < NTask; ta++) {
-        if(ta == ThisTask) {continue;}
-        for(int m = 0; m < All.DomainSegmentsPerRank; m++) {
-            for(int i = DomainStartList[ta * All.DomainSegmentsPerRank + m];
-                    i <= DomainEndList[ta * All.DomainSegmentsPerRank + m]; i++) {
-                foreign_h[idx++] = DomainNodeIndex[i] - tree_base;
-            }
-        }
-    }
-
-    Kokkos::View<int*, MemSp> foreign_d(
-        Kokkos::ViewAllocateWithoutInitializing("ps_foreign_d"), n_foreign);
-    Kokkos::deep_copy(ex, foreign_d, foreign_h);
-
     const struct gpu_gravity_tree_soa_t soa_v = *soa;
     const struct NODE    *nodes    = Nodes_base;
     const struct extNODE *extnodes = Extnodes_base;
 
+    /* Scatter AoS -> device-preferred SoA directly over the existing SharedSpace
+     * DomainNodeIndex / DomainTask mirrors with zero staging allocations or host copies. */
     Kokkos::parallel_for("scatter_pseudo_to_soa",
-                         Kokkos::RangePolicy<ExSp>(ex, 0, n_foreign),
-                         KOKKOS_LAMBDA(int q) {
-        const int k = foreign_d(q);
+                         Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
+                         KOKKOS_LAMBDA(int i) {
+        if(dtask[i] == me) {return;}
+        const int k = dni[i] - tree_base;
         const struct NODE    &n = nodes[k];
         const struct extNODE &e = extnodes[k];
         /* Geometry: the owner may have grown this leaf to cover a particle it kept there, and
@@ -349,14 +309,9 @@ extern "C" int gpu_scatter_pseudo_to_soa(void)
         soa_v.bitflags[k] = (soa_v.bitflags[k] & ~(1u << BITFLAG_MULTIPLEPARTICLES))
                           | (n.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES));
         tree_mirror_put_moments_dev_(&soa_v, k, n, e);
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-        for(int t = 0; t < 6; t++) {
-            soa_v.tidal_tensorps[(long)k * 6 + t] = (MyGravFloat) n.tidal_tensorps_prevstep.data[t];
-        }
-#endif
     });
     ex.fence();
-    gizmo_gpu_check_last_error("scatter_pseudo_to_soa", n_foreign);
+    gizmo_gpu_check_last_error("scatter_pseudo_to_soa", n_leaves);
     return 0;
 }
 
@@ -799,11 +754,6 @@ extern "C" int gpu_topnode_moment_resum(void)
         soa_v.bitflags[k] = (soa_v.bitflags[k] & ~PUBLISH_FLAGS)
                           | (n.u.d.bitflags & PUBLISH_FLAGS);
         tree_mirror_put_moments_dev_(&soa_v, k, n, e);
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-        for(int t = 0; t < 6; t++) {
-            soa_v.tidal_tensorps[(long)k * 6 + t] = (MyGravFloat) n.tidal_tensorps_prevstep.data[t];
-        }
-#endif
     });
     ex.fence();
     gizmo_gpu_check_last_error("publish_topnode_resum", NTopnodes);
@@ -835,12 +785,6 @@ extern "C" void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t 
     for(int q = 0; q < n; q++) {m->sibling[k0 + q]  = recs[q].node.u.d.sibling;}
     for(int q = 0; q < n; q++) {m->nextnode[k0 + q] = recs[q].node.u.d.nextnode;}
     for(int q = 0; q < n; q++) {m->father[k0 + q]   = recs[q].node.u.d.father;}
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    for(int q = 0; q < n; q++) {
-        const long base = (k0 + q) * 6;
-        for(int t = 0; t < 6; t++) {m->tidal_tensorps[base + t] = (MyGravFloat) recs[q].node.tidal_tensorps_prevstep.data[t];}
-    }
-#endif
     for(int q = 0; q < n; q++) {m->foreign_leaf_tag[fs0 + q]  = recs[q].leaf_tag;}
     for(int q = 0; q < n; q++) {m->foreign_leaf_type[fs0 + q] = recs[q].leaf_type;}
     for(int q = 0; q < n; q++) {m->foreign_leaf_zeta[fs0 + q] = recs[q].leaf_ags_zeta;}

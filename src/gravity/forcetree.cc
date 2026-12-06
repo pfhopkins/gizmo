@@ -782,13 +782,16 @@ let_build_attempt:
     {
         /* Success: foreign moments complete. Scatter AoS→SoA, finalize LET
          * completeness, then re-sum ancestor topnode moments. */
-        if(gpu_scatter_pseudo_to_soa() != 0)    {endrun(90000073);}
+        int pseudo_ok = 1;
+        if(gpu_scatter_pseudo_to_soa() != 0)    {endrun(90000073); pseudo_ok = 0;}
+        if(pseudo_ok) {
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
-        let_finalize_unredirected_foreign_topleaves();
+            let_finalize_unredirected_foreign_topleaves();
 #endif
-        if(gpu_topnode_moment_resum() != 0)     {endrun(90000074);}
+            if(gpu_topnode_moment_resum() != 0) {endrun(90000074); pseudo_ok = 0;}
+        }
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
-        source_reach_map_build(!not_whole_tree_any);   /* needs every rank's top-leaf bounds, just exchanged */
+        source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* needs every rank's top-leaf bounds, just exchanged */
         if(building_gravity_tree && !not_whole_tree_any && foreign_needed > remembered_foreign_slots)
         {
             /* An import that outgrew the reservation raises it by a quarter at least, so a demand creeping upward is grown
@@ -4813,11 +4816,12 @@ void force_refresh_node_moments(void)
         int pseudo_status = force_exchange_pseudodata();
         /* skip dependent pseudo-update on an unmatched complete or a post stopped part-way (soft bad-stop set);
          * drains at gravtree:after_refresh_moments. */
-        if(!pseudo_status) {
-            if(gpu_scatter_pseudo_to_soa() != 0)     {endrun(90000088);}
-            if(gpu_topnode_moment_resum() != 0)      {endrun(90000089);}
+        int pseudo_ok = !pseudo_status;
+        if(pseudo_ok) {
+            if(gpu_scatter_pseudo_to_soa() != 0)     {endrun(90000088); pseudo_ok = 0;}
+            if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000089); pseudo_ok = 0;}
         }
-        source_reach_map_build(!pseudo_status);   /* collective: members' radii and types may have changed (the lifetime margin
+        source_reach_map_build(pseudo_ok);   /* collective: members' radii and types may have changed (the lifetime margin
                                                      is the last build's, counted from now: its validity test keeps it exact) */
         PRINT_STATUS(" ..tree node moments refreshed (GPU).");
         return;
