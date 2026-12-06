@@ -4479,9 +4479,9 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                    (size_t) req_scnt[(size_t) r] * sizeof(struct LETPatchRequest));
         }
     }
-    gizmo_mpi_alltoallv_typed(req_sbuf.data(), req_scnt.data(), req_sdis.data(),
-                              req_rbuf.data(), req_rcnt.data(), req_rdis.data(),
-                              sizeof(struct LETPatchRequest), MPI_COMM_WORLD);
+    gizmo_mpi_alltoallv_p2p(req_sbuf.data(), req_scnt.data(), req_sdis.data(),
+                            req_rbuf.data(), req_rcnt.data(), req_rdis.data(),
+                            sizeof(struct LETPatchRequest), MPI_COMM_WORLD);
 
     /* Fulfill each incoming request on the owning rank */
     const struct DriftKickTableView patch_tables = drift_kick_table_view_host();
@@ -4650,12 +4650,12 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                    (size_t) h_scnt[(size_t) r] * sizeof(struct LETPatchHeader));
         }
     }
-    gizmo_mpi_alltoallv_typed(w_sbuf.data(), w_scnt.data(), w_sdis.data(),
-                              w_rbuf.data(), w_rcnt.data(), w_rdis.data(),
-                              sizeof(struct LETNodeWire), MPI_COMM_WORLD);
-    gizmo_mpi_alltoallv_typed(h_sbuf.data(), h_scnt.data(), h_sdis.data(),
-                              h_rbuf.data(), h_rcnt.data(), h_rdis.data(),
-                              sizeof(struct LETPatchHeader), MPI_COMM_WORLD);
+    gizmo_mpi_alltoallv_p2p(w_sbuf.data(), w_scnt.data(), w_sdis.data(),
+                            w_rbuf.data(), w_rcnt.data(), w_rdis.data(),
+                            sizeof(struct LETNodeWire), MPI_COMM_WORLD);
+    gizmo_mpi_alltoallv_p2p(h_sbuf.data(), h_scnt.data(), h_sdis.data(),
+                            h_rbuf.data(), h_rcnt.data(), h_rdis.data(),
+                            sizeof(struct LETPatchHeader), MPI_COMM_WORLD);
 
     /* Install patched children in place into existing foreign headroom */
     let_install_sink sink = {mirror};

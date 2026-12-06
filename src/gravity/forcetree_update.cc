@@ -573,27 +573,30 @@ void force_finish_kick_nodes(void)
   {
     struct DomainKickPacked *rec_loc = (struct DomainKickPacked *)
         mymalloc("fut_rec_loc", DomainNumChanged * sizeof(struct DomainKickPacked));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(DomainNumChanged >= 1024)
+#endif
     for(i = 0; i < DomainNumChanged; i++)
       {
-        no = DomainList[i];
-        rec_loc[i].node = no;
-        rec_loc[i].kick.dp[0] = Extnodes[no].dp[0];
-        rec_loc[i].kick.dp[1] = Extnodes[no].dp[1];
-        rec_loc[i].kick.dp[2] = Extnodes[no].dp[2];
+        const int no_i = DomainList[i];
+        rec_loc[i].node = no_i;
+        rec_loc[i].kick.dp[0] = Extnodes[no_i].dp[0];
+        rec_loc[i].kick.dp[1] = Extnodes[no_i].dp[1];
+        rec_loc[i].kick.dp[2] = Extnodes[no_i].dp[2];
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-        rec_loc[i].kick.rt_dp[0] = Extnodes[no].rt_source_lum_dp[0];
-        rec_loc[i].kick.rt_dp[1] = Extnodes[no].rt_source_lum_dp[1];
-        rec_loc[i].kick.rt_dp[2] = Extnodes[no].rt_source_lum_dp[2];
+        rec_loc[i].kick.rt_dp[0] = Extnodes[no_i].rt_source_lum_dp[0];
+        rec_loc[i].kick.rt_dp[1] = Extnodes[no_i].rt_source_lum_dp[1];
+        rec_loc[i].kick.rt_dp[2] = Extnodes[no_i].rt_source_lum_dp[2];
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-        rec_loc[i].kick.dp_dm[0] = Extnodes[no].dp_dm[0];
-        rec_loc[i].kick.dp_dm[1] = Extnodes[no].dp_dm[1];
-        rec_loc[i].kick.dp_dm[2] = Extnodes[no].dp_dm[2];
+        rec_loc[i].kick.dp_dm[0] = Extnodes[no_i].dp_dm[0];
+        rec_loc[i].kick.dp_dm[1] = Extnodes[no_i].dp_dm[1];
+        rec_loc[i].kick.dp_dm[2] = Extnodes[no_i].dp_dm[2];
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-        for(int k = 0; k < 3; k++) {rec_loc[i].kick.sink_dp[k] = Extnodes[no].sink_dp[k];}
+        for(int k = 0; k < 3; k++) {rec_loc[i].kick.sink_dp[k] = Extnodes[no_i].sink_dp[k];}
 #endif
-        rec_loc[i].kick.vmax = Extnodes[no].vmax;
+        rec_loc[i].kick.vmax = Extnodes[no_i].vmax;
       }
     /* element offsets for the fixed-size records */
     offset_dp[0] = 0;
@@ -647,10 +650,31 @@ void force_finish_kick_nodes(void)
           }
       }
 
-    std::sort(uniq, uniq + nuniq, [](int a, int b) {return a > b;});
+    /* Top-level node indices lie densely in [TreeNodeIndexBase, TreeNodeIndexBase + NTopnodes).
+     * When a substantial fraction of the top tree was touched, a linear reverse scan over Flag
+     * produces uniq[] in exact descending order in O(NTopnodes) instead of O(nuniq log nuniq)
+     * comparison sorting; tiny-N steps keep std::sort so work stays O(N_active). */
+    if(NTopnodes > 0 && (long long) nuniq * 8 >= (long long) NTopnodes)
+      {
+        const int base = All.TreeNodeIndexBase;
+        int out = 0;
+        for(int idx = NTopnodes - 1; idx >= 0; idx--)
+          {
+            const int nk = base + idx;
+            if(Extnodes[nk].Flag == GlobFlag) {uniq[out++] = nk;}
+          }
+        nuniq = out;
+      }
+    else
+      {
+        std::sort(uniq, uniq + nuniq, [](int a, int b) {return a > b;});
+      }
 
     struct TopNodeKick *acc = (struct TopNodeKick *)
         mymalloc("fut_acc", (nuniq > 0 ? nuniq : 1) * sizeof(struct TopNodeKick));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nuniq >= 2048)
+#endif
     for(int k = 0; k < nuniq; k++) {node_slot[uniq[k] - All.TreeNodeIndexBase] = k; acc[k] = {};}
 
     for(i = 0; i < totDomainNumChanged; i++)

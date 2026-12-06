@@ -3198,6 +3198,7 @@ void gizmo_kokkos_finalize(void)
     force_tree_release_retained();
     particle_staging_pool_release();
     gpu_drift_workspace_release();
+    gpu_force_update_release();
 #if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     cooling_gpu_buffers_release();
 #endif

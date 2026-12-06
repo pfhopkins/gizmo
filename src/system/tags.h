@@ -125,4 +125,5 @@
 #define TAG_MODE_D_QUERY_SEGMENT     (TAG_MODE_B_BASE + 5)
 #define TAG_MODE_D_REPLY_SEGMENT     (TAG_MODE_B_BASE + 6)
 #define TAG_ALLGATHERV_P2P           300      /*!< mpi_allgatherv_chunked.h: point-to-point recursive-doubling/ring Allgatherv (above SUBFIND 201..233) */
+#define TAG_ALLTOALLV_P2P            301      /*!< mpi_alltoallv_typed.h: sparse non-blocking point-to-point Alltoallv over nonzero peers */
 

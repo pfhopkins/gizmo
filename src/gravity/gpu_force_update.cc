@@ -90,6 +90,23 @@ gpu_atomic_max_myfloat(MyFloat* addr, MyFloat val)
     }
 }
 
+/* Persistent grow-only SharedSpace scratch for gpu_force_update_tree(), avoiding
+ * per-call hipMallocManaged/hipFree stream syncs across hundreds of kick steps.
+ * Released before Kokkos::finalize() via gpu_force_update_release(). */
+static char  *g_force_update_scratch     = NULL;
+static size_t g_force_update_scratch_cap = 0;
+static constexpr size_t GIZMO_FORCE_UPDATE_RETAIN_CAP = 32ULL * 1024ULL * 1024ULL;
+
+void gpu_force_update_release(void)
+{
+    if(g_force_update_scratch) {
+        Kokkos::fence();
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_force_update_scratch);
+        g_force_update_scratch = NULL;
+        g_force_update_scratch_cap = 0;
+    }
+}
+
 /* =========================================================================
  * gpu_force_update_tree — drop-in GPU replacement for force_update_tree().
  * ========================================================================= */
@@ -154,7 +171,33 @@ extern "C" void gpu_force_update_tree(void)
     /* flags: claim cursor, claim overflow, a kicked node found not current; then the claim list and
      * the top-level node indices it starts from */
     const size_t int_bytes = ((size_t) ntop + 1 + (size_t) n_active_alloc + 3 + claim_cap + (size_t) n_top) * sizeof(int);
-    char *scratch_dev = (char *) gizmo_gpu_alloc_shared(rt_bytes + int_bytes, "force_update_scratch");
+    const size_t want_bytes = rt_bytes + int_bytes;
+    char *scratch_dev = NULL;
+    bool scratch_transient = false;
+    if(want_bytes <= g_force_update_scratch_cap && g_force_update_scratch != NULL) {
+        scratch_dev = g_force_update_scratch;
+    } else if(want_bytes <= GIZMO_FORCE_UPDATE_RETAIN_CAP) {
+        size_t grow = (g_force_update_scratch_cap > 0) ? g_force_update_scratch_cap : 0;
+        while(grow < want_bytes) { grow = (grow > 0) ? (grow * 2) : want_bytes; }
+        if(grow > GIZMO_FORCE_UPDATE_RETAIN_CAP) { grow = GIZMO_FORCE_UPDATE_RETAIN_CAP; }
+        char *nb = (char *) gizmo_gpu_alloc_shared(grow, "force_update_scratch");
+        if(!nb && grow > want_bytes) {
+            grow = want_bytes;
+            nb = (char *) gizmo_gpu_alloc_shared(grow, "force_update_scratch");
+        }
+        if(nb) {
+            if(g_force_update_scratch) {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_force_update_scratch);
+            }
+            g_force_update_scratch = nb;
+            g_force_update_scratch_cap = grow;
+            scratch_dev = nb;
+        }
+    } else {
+        /* Large one-off step above the retain cap: allocate transiently so HBM is not pinned. */
+        scratch_dev = (char *) gizmo_gpu_alloc_shared(want_bytes, "force_update_scratch");
+        scratch_transient = (scratch_dev != NULL);
+    }
     /* Refused scratch is handled the way a failed node drift already is below:
      * this rank reports zero changed nodes and still enters the all-rank
      * exchange, which is legal -- force_finish_kick_nodes only reads
@@ -290,7 +333,10 @@ extern "C" void gpu_force_update_tree(void)
         integertime           ti_cur = ti_now;   /* captured by value into the device lambda */
 
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-        /* Pre-compute rt_source_lum_dp per active particle on CPU (not GPU-callable). */
+        /* Pre-compute rt_source_lum_dp per active particle on CPU (thread-safe read-only). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(num_active >= 1024)
+#endif
         for(int idx = 0; idx < num_active; idx++) {
             int i = ActiveParticleList[idx];
             double lum[N_RT_FREQ_BINS];
@@ -423,9 +469,9 @@ finish_mpi:
      * writes to Extnodes/Nodes (UVM) — all coherent after Kokkos::fence() above. */
     force_finish_kick_nodes();
 
-    /* Restore global DomainList to NULL and release the one scratch allocation. */
+    /* Restore global DomainList to NULL; keep retained scratch, free oversized transient ones. */
     DomainList = NULL;
-    if(scratch_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch_dev);}
+    if(scratch_transient && scratch_dev) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(scratch_dev);}
 
     PRINT_STATUS(" ..Tree has been updated dynamically (GPU)");
 

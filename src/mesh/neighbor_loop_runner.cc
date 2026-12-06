@@ -2155,7 +2155,8 @@ struct NlrModeATeamPairKernel {
 
     KOKKOS_INLINE_FUNCTION void operator()(const TeamMember& team) const {
         const int i   = team.league_rank();
-        const int row = (active_set != nullptr) ? csr_lookup[active_set[i]]
+        const int out_idx = (active_set != nullptr) ? active_set[i] : i;
+        const int row = (active_set != nullptr) ? csr_lookup[out_idx]
                                                 : chunk_base + i;
         const ActiveData& a = d_actives[i];
         const int64_t start = offsets[row], end = offsets[row + 1];
@@ -2168,7 +2169,7 @@ struct NlrModeATeamPairKernel {
          * equivalent on degenerate rows as well as ordinary ones. */
         const int row_len = (end > start) ? (int)(end - start) : 0;
         if(row_len == 0) {
-            Kokkos::single(Kokkos::PerTeam(team), [&]() { Spec::zero_accum(d_accums[i]); });
+            Kokkos::single(Kokkos::PerTeam(team), [&]() { Spec::zero_accum(d_accums[out_idx]); });
             return;
         }
 
@@ -2186,7 +2187,7 @@ struct NlrModeATeamPairKernel {
 
         /* Every lane leaves the reduction holding the combined value; one
          * publishes it. */
-        Kokkos::single(Kokkos::PerTeam(team), [&]() { d_accums[i] = row_accum; });
+        Kokkos::single(Kokkos::PerTeam(team), [&]() { d_accums[out_idx] = row_accum; });
     }
 };
 
@@ -3714,7 +3715,9 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
       mode_a_cached_gnl       (a.num_subgroups, gpu_neighbor_list_t{}),
       mode_a_csr_offset_lookup(a.num_subgroups, nullptr),
       mode_a_csr_buffered_h   (a.num_subgroups, nullptr),
-      mode_a_csr_valid        (a.num_subgroups, false)
+      mode_a_csr_valid        (a.num_subgroups, false),
+      mode_a_d_actives        (a.num_subgroups, nullptr),
+      mode_a_d_actives_cap    (a.num_subgroups, 0)
 {
     using IterScratch = typename Spec::IterScratch;
     using AccumData   = typename Spec::AccumData;
@@ -3837,6 +3840,11 @@ NlrIterDriver<Spec>::~NlrIterDriver()
             if (mode_a_csr_buffered_h[sg]) {
                 Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
+            }
+            if (mode_a_d_actives[sg]) {
+                nlr_active_stage_free(mode_a_d_actives[sg]);
+                mode_a_d_actives[sg] = nullptr;
+                mode_a_d_actives_cap[sg] = 0;
             }
         }
     }
@@ -4145,6 +4153,11 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
                 Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
             }
+            if (mode_a_d_actives[sg]) {
+                nlr_active_stage_free(mode_a_d_actives[sg]);
+                mode_a_d_actives[sg] = nullptr;
+                mode_a_d_actives_cap[sg] = 0;
+            }
         }
         return;
     }
@@ -4181,6 +4194,11 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
             if (mode_a_csr_buffered_h[sg]) {
                 Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
+            }
+            if (mode_a_d_actives[sg]) {
+                nlr_active_stage_free(mode_a_d_actives[sg]);
+                mode_a_d_actives[sg] = nullptr;
+                mode_a_d_actives_cap[sg] = 0;
             }
         }
     }
@@ -6306,13 +6324,25 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
          * do: the work below is skipped, the stop is requested, and control falls
          * through to the UNCONDITIONAL writeback_end, so every rank still enters
          * the collectives the same number of times. */
-        ActiveData *d_actives = (ActiveData *) nlr_active_stage_alloc_bytes(
-            (size_t)n_compacted * sizeof(ActiveData), "modea_active_data");
-        AccumData *d_accums = (AccumData *) nlr_shared_alloc_bytes(
-            (size_t)n_compacted * sizeof(AccumData), "modea_accum_data");
+        /* Reuse per-subgroup device staging across Mode A iterations (n_compacted shrinks
+         * monotonically, so this allocates once per call) and write pair accumulators
+         * directly into drv.accum_uvm[sg][slot] to eliminate per-iter d_accums alloc/free
+         * fences and the serial host scatter loop. */
+        if (drv.mode_a_d_actives_cap[sg] < n_compacted || drv.mode_a_d_actives[sg] == nullptr) {
+            if (drv.mode_a_d_actives[sg] != nullptr) {
+                nlr_active_stage_free(drv.mode_a_d_actives[sg]);
+                drv.mode_a_d_actives[sg] = nullptr;
+                drv.mode_a_d_actives_cap[sg] = 0;
+            }
+            drv.mode_a_d_actives[sg] = (ActiveData *) nlr_active_stage_alloc_bytes(
+                (size_t)n_compacted * sizeof(ActiveData), "modea_active_data");
+            if (drv.mode_a_d_actives[sg] != nullptr) {
+                drv.mode_a_d_actives_cap[sg] = n_compacted;
+            }
+        }
+        ActiveData *d_actives = drv.mode_a_d_actives[sg];
+        AccumData  *d_accums  = drv.accum_uvm[sg];
         if (d_actives == NULL || d_accums == NULL) {
-            if (d_accums) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums); }
-            nlr_active_stage_free(d_actives);
             gizmo_request_controlled_stop(7711,
                 "nlr_iter_dispatch_subgroup_mode_a: per-active staging out of memory "
                 "(modea_active_data is device-resident, modea_accum_data is host-visible) "
@@ -6330,7 +6360,9 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
             int     *neighbors     = drv.mode_a_cached_gnl[sg].neighbors;
 
             const int call_slot_base = drv.call_slot_base[sg];
-            gizmo_gpu_kernel_launch("nlr_iter_stage_active", n_compacted, KOKKOS_LAMBDA(int k) {
+            /* Enqueue staging and pair kernel back-to-back on the default in-order stream;
+             * the pair launch fences and checks device errors for both kernels together. */
+            Kokkos::parallel_for("nlr_iter_stage_active", Kokkos::RangePolicy<>(0, n_compacted), KOKKOS_LAMBDA(int k) {
                 int slot = active_set_arr[k];
                 int row  = csr_lookup[slot];
                 int i    = d_active_arr[row];
@@ -6343,13 +6375,13 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
 
             /* Same two assignments as the single-pass site; see the commentary
              * there. The only difference is the extra indirection from the
-             * compacted active set to the build-time CSR row. */
+             * compacted active set to the build-time CSR row and direct slot accum write. */
             auto flat_kernel = KOKKOS_LAMBDA(int k) {
                 /* Captured outside the `if constexpr` below; see the single-pass site. */
                 const struct GxMotionTargetSet &targets = motion_targets;
                 int slot = active_set_arr[k];
                 int row  = csr_lookup[slot];
-                Spec::zero_accum(d_accums[k]);
+                Spec::zero_accum(d_accums[slot]);
                 const ActiveData& a = d_actives[k];
                 ScatterData s{};
                 int64_t start = offsets[row], end = offsets[row + 1];
@@ -6358,7 +6390,7 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                     if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(targets, j);}
                     IdentitySidecar id{};
                     NeighborData nb = Spec::load_neighbor(dctx_local, j, id, a);
-                    Spec::pair_kernel(a, nb, d_accums[k], s, cs_ref);
+                    Spec::pair_kernel(a, nb, d_accums[slot], s, cs_ref);
                 }
             };
 
@@ -6376,15 +6408,6 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
                 gizmo_gpu_kernel_launch(Spec::loop_name, n_compacted, flat_kernel);
             }
             cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
-
-            /* ===== (6) Scatter compacted accums into driver accum_uvm ===== */
-            for (int k = 0; k < n_compacted; k++) {
-                int slot = drv.active_set_uvm[sg][k];
-                drv.accum_uvm[sg][slot] = d_accums[k];
-            }
-
-            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_accums);
-            nlr_active_stage_free(d_actives);
         }
     }
 

@@ -1256,60 +1256,63 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
         /* 5. the BVH: its shape set out on the host, its bounds level by level from the leaves.  The shape's
          * block is taken last and given back at the end of this block, so the arena stays a stack. */
         SidxBvhShape shape;
+        Exec ex;
         {
             Kokkos::View<int*, Mem, UV> leaf_of_tile((int *)scratch.take(plan.leaf_of_tile, "ngl_sidx_build_leaf_of_tile"), (size_t)ntiles);
             SidxScratch<true> host_side;
             sidx_bvh_shape(shape, plan, host_side.take(plan.bvh_shape, "ngl_sidx_build_bvh_shape"));
-            Kokkos::deep_copy(bvh, Kokkos::View<const tile_bvh_node_t*, Kokkos::HostSpace, UV>(shape.nodes, (size_t)shape.nnodes));
-            Kokkos::deep_copy(level_nodes, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.level_nodes, (size_t)shape.nnodes));
-            Kokkos::deep_copy(leaf_of_tile, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.leaf_of_tile, (size_t)ntiles));
-            Kokkos::parallel_for("sidx_build_tile_leaf", Kokkos::RangePolicy<Exec>(0, ntiles), KOKKOS_LAMBDA(int t) {
+            Kokkos::deep_copy(ex, bvh, Kokkos::View<const tile_bvh_node_t*, Kokkos::HostSpace, UV>(shape.nodes, (size_t)shape.nnodes));
+            Kokkos::deep_copy(ex, level_nodes, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.level_nodes, (size_t)shape.nnodes));
+            Kokkos::deep_copy(ex, leaf_of_tile, Kokkos::View<const int*, Kokkos::HostSpace, UV>(shape.leaf_of_tile, (size_t)ntiles));
+            Kokkos::parallel_for("sidx_build_tile_leaf", Kokkos::RangePolicy<Exec>(ex, 0, ntiles), KOKKOS_LAMBDA(int t) {
                 tiles(t).bvh_leaf = leaf_of_tile(t);
             });
-            Exec().fence();
+            /* Fence before host_side (backing shape.nodes/level_nodes/leaf_of_tile) goes out of scope. */
+            ex.fence();
         }
-        /* One writer per node, and its children were finished at the level before: plain unions. */
+        /* One writer per node, and its children were finished at the level before: plain unions.
+         * Levels execute in-order on the same execution space, so one fence after the loop suffices. */
         for(int L = 0; L < shape.nlevels; L++) {
             Kokkos::parallel_for("sidx_build_bvh_level",
-                                 Kokkos::RangePolicy<Exec>(shape.level_offsets[L], shape.level_offsets[L + 1]),
+                                 Kokkos::RangePolicy<Exec>(ex, shape.level_offsets[L], shape.level_offsets[L + 1]),
                                  KOKKOS_LAMBDA(int q) {
                 tile_bvh_node_t *node = &bvh(level_nodes(q));
                 if(node->left < 0) {sidx_union_plain(node, tiles(-(node->left + 1)));}
                 else {sidx_union_plain(node, bvh(node->left)); sidx_union_plain(node, bvh(node->right));}
             });
-            Exec().fence();
         }
+        ex.fence();
         gizmo_gpu_check_last_error("sidx_build_bvh_level", shape.nlevels);
         double looseness = 0;
         if(maintained) {
-            Kokkos::parallel_reduce("sidx_build_looseness", Kokkos::RangePolicy<Exec>(0, ntiles),
+            Kokkos::parallel_reduce("sidx_build_looseness", Kokkos::RangePolicy<Exec>(ex, 0, ntiles),
                                     KOKKOS_LAMBDA(int t, double &w) {const double x = sidx_tile_looseness(tiles(t)); if(x > w) {w = x;}},
                                     Kokkos::Max<double>(looseness));
-            Exec().fence();
         }
         /* The build's transients go now; on the host route, before the index is allocated on the device and
          * the stage copied to it once (the stage goes when this returns). */
         scratch.release_to(transients);
         if(kStageOnHost) {
             if(sidx_alloc_kept(seg, maintained, plan, report)) {return SIDX_ALLOCATION_REFUSED;}
-            Kokkos::deep_copy(Kokkos::View<sfc_tile_t*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_tiles, (size_t)ntiles), tiles);
-            Kokkos::deep_copy(Kokkos::View<tile_bvh_node_t*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_bvh, (size_t)shape.nnodes), bvh);
-            Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_pool, (size_t)nslots), pool);
-            Kokkos::deep_copy(Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_compact_xyzh, (size_t)nslots * SIDX_ROW_WIDTH), rows);
+            const Kokkos::DefaultExecutionSpace dev_ex;
+            Kokkos::deep_copy(dev_ex, Kokkos::View<sfc_tile_t*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_tiles, (size_t)ntiles), tiles);
+            Kokkos::deep_copy(dev_ex, Kokkos::View<tile_bvh_node_t*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_bvh, (size_t)shape.nnodes), bvh);
+            Kokkos::deep_copy(dev_ex, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_pool, (size_t)nslots), pool);
+            Kokkos::deep_copy(dev_ex, Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_compact_xyzh, (size_t)nslots * SIDX_ROW_WIDTH), rows);
             if(maintained) {
-                Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_slot_of, n_slot_of), slot_of);
-                Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_level_nodes, (size_t)shape.nnodes), level_nodes);
+                Kokkos::deep_copy(dev_ex, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_slot_of, n_slot_of), slot_of);
+                Kokkos::deep_copy(dev_ex, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_level_nodes, (size_t)shape.nnodes), level_nodes);
             }
             if(seg->d_shear_folds) {
-                Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_shear_folds, n_folds), shear_folds);
+                Kokkos::deep_copy(dev_ex, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_shear_folds, n_folds), shear_folds);
             }
+            dev_ex.fence();
         }
         if(maintained) {
             memcpy(seg->h_level_offsets, shape.level_offsets, (size_t)(shape.nlevels + 1) * sizeof(int));
             *seg->looseness = looseness;
             seg->nlevels = shape.nlevels;
         }
-        Kokkos::fence();
         seg->ntiles = ntiles;
         seg->bvh_nnodes = shape.nnodes;
         seg->bvh_root = shape.nnodes - 1;
@@ -1727,17 +1730,18 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
                                           "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
             return 1;
         }
+        const Kokkos::DefaultExecutionSpace raise_ex;
         {
             Kokkos::View<SidxRaiseRecord*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dv(d_rec, (size_t) nk);
             if(rec_pinned) {
                 Kokkos::View<const SidxRaiseRecord*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(rec, (size_t) nk);
-                Kokkos::deep_copy(dv, hv);
+                Kokkos::deep_copy(raise_ex, dv, hv);
             } else {
                 Kokkos::View<const SidxRaiseRecord*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hv(rec, (size_t) nk);
-                Kokkos::deep_copy(dv, hv);
+                Kokkos::deep_copy(raise_ex, dv, hv);
             }
         }
-        Kokkos::parallel_for("sidx_raise_members", nk, KOKKOS_LAMBDA(int k) {
+        Kokkos::parallel_for("sidx_raise_members", Kokkos::RangePolicy<>(raise_ex, 0, nk), KOKKOS_LAMBDA(int k) {
             const SidxRaiseRecord &r = d_rec[k];
             if(r.j < 0) {return;}
             const int slot = slot_of[r.j - source_base];
@@ -1764,7 +1768,7 @@ static int sidx_raise_members(gpu_spatial_index_t *idx, const int *list, int n, 
             if(!walk_paths) {return;}
             for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
         });
-        Kokkos::fence();
+        raise_ex.fence();
         if(gizmo_gpu_check_last_error("sidx_raise_members", nk)) {
             seg->rebuild_needed = 1;
             return 1;
@@ -2466,20 +2470,10 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
 
     }
 
-    /* Count overflow particles (count > stride: they need a re-walk in compact phase) */
-    int overflow_count = 0;
-    {
-        int *counts = d_counts;
-        Kokkos::parallel_reduce("ngb_overflow_check", num_active,
-            KOKKOS_LAMBDA(int aa, int &local) {
-                if(counts[aa] > NGL_SCRATCH_STRIDE) local++;
-            }, overflow_count);
-        Kokkos::fence();
-    }
-
     /* GPU exclusive prefix scan: counts → offsets, returning total.
        Counts are correct even for overflow particles (search_neighbors_sfc_gpu
-       returns the true count regardless of bounded write). */
+       returns the true count regardless of bounded write). parallel_scan into
+       host scalar total_ll already synchronizes the execution space. */
     int64_t total_ll = 0;
     {
         int *counts = d_counts;
@@ -2490,7 +2484,6 @@ void gpu_ngb_list_build(struct particle_data *P_shared, int num_total,
                 if(final) offsets[aa] = update;
                 update += v;
             }, total_ll);
-        Kokkos::fence();
     }
     /* Sanity guard: the CSR index (gnl->total_pairs / gnl->offsets) is 64-bit,
      * so INT_MAX is no longer a ceiling. Still abort cleanly on a nonsensical
