@@ -338,6 +338,7 @@ using MrUnmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
 static inline bool mr_direct_bind_to_soa_(void)
 {
 #if defined(KOKKOS_ENABLE_HIP)   /* MI300A: coherent HBM shared by host and device */
+    /* assumes XNACK on: gfx942:xnack+ code objects do not load with it off, so a run that gets here has it */
     if constexpr (Kokkos::SpaceAccessibility<MrExSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return gizmo_gpu_memory_is_host_coherent() != 0;}
 #endif
     return false;   /* CUDA (incl. Grace-Hopper) and CPU builds keep the staged scratch until timed and checked there */
