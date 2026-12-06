@@ -94,19 +94,20 @@ extern "C" int gpu_force_flag_localnodes(void)
         }
     });
 
-    /* AoS writeback on device: mirror bitflags_soa[0..NTopnodes) -> Nodes_base[k].u.d.bitflags
-     * so force_exchange_pseudodata and gpu_topnode_moment_resum read current bitflags from AoS
-     * without single-threaded host reads of device-preferred HBM bitflags_soa. */
-    if(NTopnodes > 0) {
-        Kokkos::parallel_for("flag_writeback_aos",
-                             Kokkos::RangePolicy<ExSp>(ex, 0, NTopnodes),
-                             KOKKOS_LAMBDA(int k) {
-            nodes[k].u.d.bitflags = bitflags_soa[k];
-        });
-    }
-
     ex.fence();
-    if(gizmo_gpu_check_last_error("gpu_force_flag_localnodes", NTopnodes) != 0) {return 1;}
+    if(gizmo_gpu_check_last_error("gpu_force_flag_localnodes", n_leaves) != 0) {return 1;}
+
+    /* AoS writeback on host OpenMP: keep Nodes_base host-resident under XNACK
+     * (GPU writes to unplaced Nodes_base migrate top-tree pages into HBM and
+     * force host LET/treebuild consumers to page-fault them back; EXP-043). */
+    if(NTopnodes > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
+#endif
+        for(int k = 0; k < NTopnodes; k++) {
+            nodes[k].u.d.bitflags = bitflags_soa[k];
+        }
+    }
 
     return 0;
 }
@@ -251,8 +252,8 @@ extern "C" int gpu_force_flag_localnodes(void)
 #define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_TIDAL(LOOP_HDR, K_EXPR, N_EXPR)
 #endif
 
-KOKKOS_INLINE_FUNCTION static void tree_mirror_put_moments_dev_(const struct gpu_gravity_tree_soa_t *m, long k,
-                                                                const struct NODE &n, const struct extNODE &e)
+static inline void tree_mirror_put_moments(struct gpu_gravity_tree_soa_t *m, long k,
+                                           const struct NODE &n, const struct extNODE &e)
 {
     GIZMO_TREE_MIRROR_PUT_MOMENTS_WITH(/* single */, k, n, e);
 }
@@ -269,49 +270,41 @@ extern "C" int gpu_scatter_pseudo_to_soa(void)
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(!soa || !Nodes_base || !Extnodes_base) {printf("gpu_scatter_pseudo_to_soa: SoA null\n"); return 1;}
 
-    const int *dni   = gpu_peano_walk_domain_node_index();
-    const int *dtask = gpu_peano_walk_domain_task();
-    if(!dni || !dtask) {
-        if(gpu_peano_walk_acquire() != 0) {return 1;}
-        dni   = gpu_peano_walk_domain_node_index();
-        dtask = gpu_peano_walk_domain_task();
-        if(!dni || !dtask) {
-            printf("gpu_scatter_pseudo_to_soa: domain mirrors not ready\n");
-            return 1;
-        }
-    }
-
     const int tree_base = All.TreeNodeIndexBase;
     const int me        = ThisTask;
     const int n_leaves  = NTopleaves;
+    struct gpu_gravity_tree_soa_t *m = soa;
 
-    using ExSp = Kokkos::DefaultExecutionSpace;
-    ExSp ex;
-    const struct gpu_gravity_tree_soa_t soa_v = *soa;
-    const struct NODE    *nodes    = Nodes_base;
-    const struct extNODE *extnodes = Extnodes_base;
-
-    /* Scatter AoS -> device-preferred SoA directly over the existing SharedSpace
-     * DomainNodeIndex / DomainTask mirrors with zero staging allocations or host copies. */
-    Kokkos::parallel_for("scatter_pseudo_to_soa",
-                         Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
-                         KOKKOS_LAMBDA(int i) {
-        if(dtask[i] == me) {return;}
-        const int k = dni[i] - tree_base;
-        const struct NODE    &n = nodes[k];
-        const struct extNODE &e = extnodes[k];
-        /* Geometry: the owner may have grown this leaf to cover a particle it kept there, and
-         * force_exchange_pseudodata_complete has just applied that length to the AoS node. */
-        soa_v.len[k] = n.len;
-        if(soa_v.node_ti) {soa_v.node_ti[k] = n.Ti_current;}   /* the time that length describes */
-        /* Merge the MULTIPLEPARTICLES bit from the exchanged data;
-         * preserve all topology bits already set by gpu_force_flag_localnodes. */
-        soa_v.bitflags[k] = (soa_v.bitflags[k] & ~(1u << BITFLAG_MULTIPLEPARTICLES))
-                          | (n.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES));
-        tree_mirror_put_moments_dev_(&soa_v, k, n, e);
-    });
-    ex.fence();
-    if(gizmo_gpu_check_last_error("scatter_pseudo_to_soa", n_leaves) != 0) {return 1;}
+    /* Parallel field-batched host->HBM streaming scatter over foreign topleaves:
+     * keeps Nodes_base/Extnodes_base host-resident under XNACK (avoiding HBM page
+     * migration ping-pong with let_pack/source_reach_map_build) while issuing pure
+     * write-only field-major bursts with zero HBM reads (Nodes[].u.d.bitflags already
+     * holds the exact merged topology + MULTIPLEPARTICLES flags). */
+    constexpr int SCATTER_BATCH = 32;
+#ifdef _OPENMP
+#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_leaves))
+#endif
+    {
+        int bk[SCATTER_BATCH];
+        int nb = 0;
+        auto flush_batch = [&]() {
+            if(nb <= 0) {return;}
+            for(int q = 0; q < nb; q++) {m->len[bk[q]] = Nodes_base[bk[q]].len;}
+            if(m->node_ti) {for(int q = 0; q < nb; q++) {m->node_ti[bk[q]] = Nodes_base[bk[q]].Ti_current;}}
+            for(int q = 0; q < nb; q++) {m->bitflags[bk[q]] = Nodes_base[bk[q]].u.d.bitflags;}
+            GIZMO_TREE_MIRROR_PUT_MOMENTS_WITH(for(int q = 0; q < nb; q++), bk[q], Nodes_base[bk[q]], Extnodes_base[bk[q]]);
+            nb = 0;
+        };
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for(int i = 0; i < n_leaves; i++) {
+            if(DomainTask[i] == me) {continue;}
+            bk[nb++] = DomainNodeIndex[i] - tree_base;
+            if(nb == SCATTER_BATCH) {flush_batch();}
+        }
+        flush_batch();
+    }
     return 0;
 }
 
@@ -440,13 +433,16 @@ static void collect_resum_frontier_(int no_abs, int tree_base, int MaxNodes_,
 }
 
 /* Recursive AoS-resident topnode moment resum (parallelized across disjoint depth-2/3
- * subtrees with OpenMP; SoA mirror is published in one GPU kernel afterwards).
+ * subtrees with OpenMP).  Reads ONLY host-resident AoS Nodes[]/Extnodes[] (zero HBM reads)
+ * and streams pure write-only updates to both AoS and SoA so Nodes_base/Extnodes_base stay
+ * host-resident under XNACK.
  *
  * Called only for INTERNAL_TOPLEVEL nodes.  When frontier_depth > 0 and depth == frontier_depth,
  * the subtree was already resummed in the parallel phase and we return its precomputed excess.
  * Never calls endrun() directly so it is safe inside OpenMP regions; bad child indices set
  * *bad_child = 1 and the caller invokes endrun(6767) on the main thread. */
 static double topnode_resum_node_aos_(int no_abs,
+                                      struct gpu_gravity_tree_soa_t *soa,
                                       int tree_base, int MaxNodes_, double nominal_len,
                                       int *bad_child, int depth, int frontier_depth,
                                       const double *frontier_excess, int *frontier_cursor)
@@ -569,7 +565,7 @@ static double topnode_resum_node_aos_(int no_abs,
         /* Recurse if this child is also an internal topnode. */
         double child_excess;
         if(Nodes[p].u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) {
-            child_excess = topnode_resum_node_aos_(p, tree_base, MaxNodes_, child_nominal_len,
+            child_excess = topnode_resum_node_aos_(p, soa, tree_base, MaxNodes_, child_nominal_len,
                                                    bad_child, depth + 1, frontier_depth,
                                                    frontier_excess, frontier_cursor);
             if(*bad_child) {return excess;}
@@ -672,6 +668,12 @@ static double topnode_resum_node_aos_(int no_abs,
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
     Nodes[no_abs].tidal_tensorps_prevstep = tidal_tensorps_prevstep;
 #endif
+    /* Write-only SoA publish from the just-written L1-hot AoS node (zero HBM reads,
+     * zero GPU touches of Nodes_base/Extnodes_base). */
+    const int no_k = no_abs - tree_base;
+    soa->len[no_k]      = Nodes[no_abs].len;
+    soa->bitflags[no_k] = Nodes[no_abs].u.d.bitflags;
+    tree_mirror_put_moments(soa, no_k, Nodes[no_abs], Extnodes[no_abs]);
     return excess;
 }
 
@@ -698,8 +700,8 @@ extern "C" int gpu_topnode_moment_resum(void)
     }
 
     /* Parallelize disjoint depth-2 (up to 64) or depth-3 (up to 512) subtrees
-     * across OpenMP threads over CPU-resident AoS Nodes[]/Extnodes[], then finish
-     * the tiny upper tree on the main thread with exact deterministic child order. */
+     * across OpenMP threads over host-resident AoS Nodes[]/Extnodes[], streaming
+     * write-only SoA updates in parallel with exact deterministic child order. */
     constexpr int MAX_RESUM_JOBS = 512;
     const int frontier_depth = (NTopnodes >= 4096) ? 3 : 2;
     struct ResumSubtreeJob jobs[MAX_RESUM_JOBS];
@@ -715,7 +717,7 @@ extern "C" int gpu_topnode_moment_resum(void)
 #pragma omp parallel for schedule(dynamic, 1) if(n_jobs > 1 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
 #endif
         for(int j = 0; j < n_jobs; j++) {
-            jobs[j].excess = topnode_resum_node_aos_(jobs[j].no_abs, tree_base, MaxNodes_,
+            jobs[j].excess = topnode_resum_node_aos_(jobs[j].no_abs, soa, tree_base, MaxNodes_,
                                                      jobs[j].nominal_len, &jobs[j].bad_child,
                                                      frontier_depth, 0, NULL, NULL);
         }
@@ -725,38 +727,14 @@ extern "C" int gpu_topnode_moment_resum(void)
         double frontier_excess[MAX_RESUM_JOBS];
         for(int j = 0; j < n_jobs; j++) {frontier_excess[j] = jobs[j].excess;}
         int cursor = 0;
-        topnode_resum_node_aos_(root_abs, tree_base, MaxNodes_, DomainLen,
+        topnode_resum_node_aos_(root_abs, soa, tree_base, MaxNodes_, DomainLen,
                                 &bad_child, 0, frontier_depth, frontier_excess, &cursor);
         if(bad_child) {endrun(6767); return 1;}
     } else {
-        topnode_resum_node_aos_(root_abs, tree_base, MaxNodes_, DomainLen,
+        topnode_resum_node_aos_(root_abs, soa, tree_base, MaxNodes_, DomainLen,
                                 &bad_child, 0, 0, NULL, NULL);
         if(bad_child) {endrun(6767); return 1;}
     }
-
-    /* Publish all updated INTERNAL_TOPLEVEL topnodes from AoS -> device-preferred SoA
-     * in ONE GPU kernel at HBM bandwidth instead of single-threaded host->HBM writes. */
-    using ExSp = Kokkos::DefaultExecutionSpace;
-    ExSp ex;
-    const struct gpu_gravity_tree_soa_t soa_v = *soa;
-    const struct NODE    *nodes    = Nodes_base;
-    const struct extNODE *extnodes = Extnodes_base;
-    constexpr unsigned int INTERNAL_BIT  = (1u << BITFLAG_INTERNAL_TOPLEVEL);
-    constexpr unsigned int PUBLISH_FLAGS = (1u << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK;
-
-    Kokkos::parallel_for("publish_topnode_resum",
-                         Kokkos::RangePolicy<ExSp>(ex, 0, NTopnodes),
-                         KOKKOS_LAMBDA(int k) {
-        const struct NODE &n = nodes[k];
-        if(!(n.u.d.bitflags & INTERNAL_BIT)) {return;}
-        const struct extNODE &e = extnodes[k];
-        if(n.len > soa_v.len[k]) {soa_v.len[k] = n.len;}
-        soa_v.bitflags[k] = (soa_v.bitflags[k] & ~PUBLISH_FLAGS)
-                          | (n.u.d.bitflags & PUBLISH_FLAGS);
-        tree_mirror_put_moments_dev_(&soa_v, k, n, e);
-    });
-    ex.fence();
-    if(gizmo_gpu_check_last_error("publish_topnode_resum", NTopnodes) != 0) {return 1;}
 
     return 0;
 }
