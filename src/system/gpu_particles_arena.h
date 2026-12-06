@@ -222,6 +222,7 @@ struct particle_data *gpu_particles_arena_P(void);
 struct gas_cell_data *gpu_particles_arena_CellP(void);
 int gpu_particles_arena_capacity(void);
 int gpu_particles_arena_valid(void);
+int gizmo_gpu_memory_is_host_coherent(void);
 
 #ifdef __cplusplus
 }

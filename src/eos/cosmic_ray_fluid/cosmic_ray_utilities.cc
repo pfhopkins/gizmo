@@ -390,6 +390,10 @@ double Get_AlfvenMachNumber_Local(int i, double vA_idealMHD_codeunits, int use_s
     (and uncertain) physical calculation in the relevant sub-routines above, so you don't need to modify all of this in most cases */
 void CalculateAndAssign_CosmicRay_DiffusionAndStreamingCoefficients(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#ifdef CRFLUID_DIFFUSION_SIMPLE_DEVICE
+    CR_assign_diffusion_coeff_simple(i, pp, cell);
+    return;
+#endif
     /* first define some very general variables, and calculate some useful quantities that will be used for any model */
     int k_CRegy; double DiffusionCoeff, CR_kappa_streaming, CRPressureGradScaleLength, v_streaming;
 #if (CRFLUID_DIFFUSION_MODEL > 0) && (CRFLUID_DIFFUSION_MODEL != 5) && (CRFLUID_DIFFUSION_MODEL != 8)
@@ -590,6 +594,18 @@ void CR_initialize_multibin_quantities(void)
     }
     for(k=0;k<N_CR_PARTICLE_BINS;k++) {All.CR_global_min_rigidity_in_bin[k] = R0_bin_m[k]; All.CR_global_max_rigidity_in_bin[k] = R0_bin_p[k];} // set the variables we just defined
     for(k=0;k<N_CR_PARTICLE_BINS;k++) {All.CR_diffusion_coeff_bin_factor[k] = return_CRbin_beta_factor_at_rigidity(-1,k,All.CR_global_rigidity_at_bin_center[k]) * pow( All.CR_global_min_rigidity_in_bin[k]*All.CR_global_max_rigidity_in_bin[k] , 0.5 * 0.6 );} // quasi-empirical scaling of the diffusivity with rigidity, evaluated at the bin center (the geometric mean of the bin edges, hence the 0.5): used by diffusion_coefficient_constant
+    for(k=0;k<N_CR_PARTICLE_BINS;k++) {
+        All.CR_ion_rate_weight[k] = return_CRbin_ion_rate_weight_at_bin_center(k);
+        const double xm_k = All.CR_global_min_rigidity_in_bin[k] / All.CR_global_rigidity_at_bin_center[k];
+        const double xp_k = All.CR_global_max_rigidity_in_bin[k] / All.CR_global_rigidity_at_bin_center[k];
+        const double xm_ek = CR_check_if_bin_is_nonrelativistic(k) ? (xm_k * xm_k) : xm_k;
+        const double xp_ek = CR_check_if_bin_is_nonrelativistic(k) ? (xp_k * xp_k) : xp_k;
+        All.CR_xm_e[k] = xm_ek;
+        All.CR_xp_e[k] = xp_ek;
+        All.CR_inv_log_width_e[k] = 1.0 / log(xp_ek / xm_ek);
+        All.CR_ln_xm[k] = log(xm_k);
+        All.CR_ln_xp[k] = log(xp_k);
+    }
 
     /* ok, now we need to build the lookup tables */
     double gamma_limit = 120.;

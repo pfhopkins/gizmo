@@ -26,28 +26,40 @@
 
 #include "../../hydro/hydro_pair_types.h"
 
+/* Core per-pair CR diffusion/streaming flux loop, templated on LocalT/OutT so
+ * both hydro_data_in/out (CachedMode=false) and the narrow cached transport
+ * sub-step structs (CachedMode=true) share one implementation with compile-time
+ * field checking. */
+template <bool CachedMode, typename LocalT, typename OutT>
 KOKKOS_INLINE_FUNCTION
-void cosmic_ray_diffusion_compute_pair(
-    const struct hydro_data_in &local,
+void cosmic_ray_diffusion_compute_pair_impl(
+    const LocalT &local,
     int j,
     struct particle_data *P,
     struct gas_cell_data *CellP,
     const Vec3<MyDouble> &VelPred_j,
-    const struct kernel_hydra &kernel,
+    double kernel_r,
+    double kernel_vsig,
+    double kernel_vdotr2,
+    double kernel_alfven2_i,
+    double kernel_alfven2_j,
     const Vec3<double> &Face_Area_Vec,
     double Face_Area_Norm,
     double V_i, double V_j,
     double Particle_Size_i, double Particle_Size_j,
-    double face_vel_i, double face_vel_j,
+    double half_dfvel,
+    double face_vel_diff,
     double face_area_dot_vel,
     double Riemann_S_M,
     const double *CosmicRayPressure_j,
     const Vec3<double> &bhat,
     double dt_hydrostep,
-    struct Conserved_var_Riemann &Fluxes,
-    struct hydro_data_out &out)
+    struct Conserved_var_Riemann *Fluxes_ptr,
+    OutT &out)
 {
 #ifdef COSMIC_RAY_FLUID
+    (void)VelPred_j; (void)kernel_vdotr2; (void)kernel_alfven2_i; (void)kernel_alfven2_j;
+    (void)face_vel_diff; (void)face_area_dot_vel; (void)Riemann_S_M; (void)bhat;
     const double sqrtthreeinv = 1. / sqrt(3.0);
     const double cosmo_unit = All.cf_a3inv;
     const double V_i_phys = V_i / cosmo_unit;
@@ -60,28 +72,33 @@ void cosmic_ray_diffusion_compute_pair(
     const double Face_Area_Norm_sq = Face_Area_Norm * Face_Area_Norm;
     const double L_min = DMIN(Particle_Size_i, Particle_Size_j);
     const double inv_L_min = (L_min > 0) ? (1.0 / L_min) : 0.0;
-    const double half_dfvel = 0.5 * fabs(face_vel_i - face_vel_j);
-    const double two_vsig = 2. * kernel.vsig;
-    const double r_phys = kernel.r * All.cf_atime;
+    const double two_vsig = 2. * kernel_vsig;
+    const double r_phys = kernel_r * All.cf_atime;
     const double f_direct_max_prefac = 0.25 * DMIN(V_i_phys, V_j_phys) * inv_dt;
     const double inv_c_light = 1.0 / C_LIGHT_CODE;
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
     double A_dot_bhat_mag = 0;
     int k_j_to_i = 0, k_i_to_j = 1;
     double wave_flux_j_to_i = 0, wave_flux_i_to_j = 0;
-    if(pair_valid) {
-        double A_dot_bhat = Face_Area_Vec[0] * bhat[0] + Face_Area_Vec[1] * bhat[1] + Face_Area_Vec[2] * bhat[2];
-        if(A_dot_bhat < 0) { k_j_to_i = 1; k_i_to_j = 0; }
-        A_dot_bhat_mag = fabs(A_dot_bhat);
-        wave_flux_j_to_i = +A_dot_bhat_mag * sqrt(kernel.alfven2_j) * inv_V_j_phys;
-        wave_flux_i_to_j = -A_dot_bhat_mag * sqrt(kernel.alfven2_i) * inv_V_i_phys;
-        if(wave_flux_j_to_i * dt_hydrostep > +0.5) { wave_flux_j_to_i = +0.5 * inv_dt; }
-        if(wave_flux_i_to_j * dt_hydrostep < -0.5) { wave_flux_i_to_j = -0.5 * inv_dt; }
+    if constexpr (!CachedMode) {
+        if(pair_valid) {
+            double A_dot_bhat = Face_Area_Vec[0] * bhat[0] + Face_Area_Vec[1] * bhat[1] + Face_Area_Vec[2] * bhat[2];
+            if(A_dot_bhat < 0) { k_j_to_i = 1; k_i_to_j = 0; }
+            A_dot_bhat_mag = fabs(A_dot_bhat);
+            wave_flux_j_to_i = +A_dot_bhat_mag * sqrt(kernel_alfven2_j) * inv_V_j_phys;
+            wave_flux_i_to_j = -A_dot_bhat_mag * sqrt(kernel_alfven2_i) * inv_V_i_phys;
+            if(wave_flux_j_to_i * dt_hydrostep > +0.5) { wave_flux_j_to_i = +0.5 * inv_dt; }
+            if(wave_flux_i_to_j * dt_hydrostep < -0.5) { wave_flux_i_to_j = -0.5 * inv_dt; }
+        }
     }
 #endif
 
     for(int k_CRegy=0; k_CRegy<N_CR_PARTICLE_BINS; k_CRegy++)
     {
+        double cr_flux_k = 0.0;
+        if constexpr (!CachedMode) {
+            cr_flux_k = Fluxes_ptr->CosmicRayPressure[k_CRegy];
+        }
         if(pair_valid)
         {
             double kappa_i = fabs(local.CosmicRayDiffusionCoeff[k_CRegy]);
@@ -168,20 +185,26 @@ void cosmic_ray_diffusion_compute_pair(
                     if(sign_c0 < 0) { thold_hll *= 0.001; }
                     if(fabs(cmag) > thold_hll) { cmag = (cmag > 0) ? thold_hll : -thold_hll; }
                     cmag *= inv_dt;
-                    Fluxes.CosmicRayPressure[k_CRegy] += cmag; /* on top of any advective flux from the Riemann solution (MFV) */
+                    cr_flux_k += cmag;
+                    if constexpr (!CachedMode) {
+                        Fluxes_ptr->CosmicRayPressure[k_CRegy] = cr_flux_k; /* on top of any advective flux from the Riemann solution (MFV) */
+                    }
                 }
 
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-                Fluxes.CosmicRayAlfvenEnergy[k_CRegy][k_j_to_i] += wave_flux_j_to_i * CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy][k_j_to_i];
-                Fluxes.CosmicRayAlfvenEnergy[k_CRegy][k_i_to_j] += wave_flux_i_to_j * local.CosmicRayAlfvenEnergy[k_CRegy][k_i_to_j];
+                if constexpr (!CachedMode) {
+                    Fluxes_ptr->CosmicRayAlfvenEnergy[k_CRegy][k_j_to_i] += wave_flux_j_to_i * CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy][k_j_to_i];
+                    Fluxes_ptr->CosmicRayAlfvenEnergy[k_CRegy][k_i_to_j] += wave_flux_i_to_j * local.CosmicRayAlfvenEnergy[k_CRegy][k_i_to_j];
+                }
 #endif
             }
         }
 
-        double cr_flux_k = Fluxes.CosmicRayPressure[k_CRegy];
         out.DtCosmicRayEnergy[k_CRegy] += cr_flux_k;
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-        for(int k=0; k<2; k++) { out.DtCosmicRayAlfvenEnergy[k_CRegy][k] += Fluxes.CosmicRayAlfvenEnergy[k_CRegy][k]; }
+        if constexpr (!CachedMode) {
+            for(int k=0; k<2; k++) { out.DtCosmicRayAlfvenEnergy[k_CRegy][k] += Fluxes_ptr->CosmicRayAlfvenEnergy[k_CRegy][k]; }
+        }
 #endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
         if(cr_flux_k != 0) {
@@ -198,65 +221,105 @@ void cosmic_ray_diffusion_compute_pair(
 #endif
     }
 
-    out.Face_DivVel_ForAdOps += -(All.cf_a3inv / V_i) * Face_Area_Norm * (Riemann_S_M + face_area_dot_vel) / All.cf_a2inv;
+    if constexpr (!CachedMode) {
+        out.Face_DivVel_ForAdOps += -(All.cf_a3inv / V_i) * Face_Area_Norm * (Riemann_S_M + face_area_dot_vel) / All.cf_a2inv;
 
 #if defined(CRFLUID_INJECTION_AT_SHOCKS)
-    {
-        double min_shockvel_for_accel = 100., min_machnum_for_accel = 5.;
-        double min_machnum_for_pressurecrit = 1.3;
-        double saturation_fraction_for_craccel = (double)(CRFLUID_INJECTION_AT_SHOCKS);
-        double vdotf2_phys = face_vel_i - face_vel_j;
-        double vdotr2_phys = kernel.vdotr2 / (kernel.r * All.cf_atime);
-        if(All.ComovingIntegrationOn) { vdotr2_phys -= All.cf_hubble_a2 * kernel.r / All.cf_atime; }
-        if(vdotr2_phys < 0 && vdotf2_phys < 0
-           && (DMAX(fabs(vdotf2_phys), fabs(vdotr2_phys)) * UNIT_VEL_IN_KMS > min_shockvel_for_accel)) {
-            if((local.InternalEnergyPred - CellP[j].InternalEnergyPred) * (local.Density - CellP[j].Density) > 0) {
-                if((local.Pressure - CellP[j].Pressure) * (local.InternalEnergyPred - CellP[j].InternalEnergyPred) > 0) {
-                    double gamma_touse = 5./3.;
-                    double m2 = min_machnum_for_accel * min_machnum_for_accel;
-                    double gplus = gamma_touse + 1., gminus = gamma_touse - 1.;
-                    double pjump_crit = (2. * gamma_touse * min_machnum_for_pressurecrit * min_machnum_for_pressurecrit - gminus) / gplus;
-                    double tjump_crit = (2. * gamma_touse * m2 - gminus) * (gminus * m2 + 2.) / (gplus * gplus * m2);
-                    double tjump = local.InternalEnergyPred / CellP[j].InternalEnergyPred;
-                    double pjump = local.Pressure / CellP[j].Pressure;
-                    if(tjump < 1.) { tjump = 1. / tjump; pjump = 1. / pjump; }
-                    if((tjump > tjump_crit) && (pjump > pjump_crit)) {
-                        double m2_guess = (16./5.) * tjump;
-                        double dissipation_fac = (0.5625 - 2.9607 / m2_guess);
-                        double upwind_density = DMIN(local.Density, CellP[j].Density);
-                        double zeta_obliquity_fac = 1.;
-                        double velforflux = fabs(vdotf2_phys);
+        {
+            double min_shockvel_for_accel = 100., min_machnum_for_accel = 5.;
+            double min_machnum_for_pressurecrit = 1.3;
+            double saturation_fraction_for_craccel = (double)(CRFLUID_INJECTION_AT_SHOCKS);
+            double vdotf2_phys = face_vel_diff;
+            double vdotr2_phys = kernel_vdotr2 / (kernel_r * All.cf_atime);
+            if(All.ComovingIntegrationOn) { vdotr2_phys -= All.cf_hubble_a2 * kernel_r / All.cf_atime; }
+            if(vdotr2_phys < 0 && vdotf2_phys < 0
+               && (DMAX(fabs(vdotf2_phys), fabs(vdotr2_phys)) * UNIT_VEL_IN_KMS > min_shockvel_for_accel)) {
+                if((local.InternalEnergyPred - CellP[j].InternalEnergyPred) * (local.Density - CellP[j].Density) > 0) {
+                    if((local.Pressure - CellP[j].Pressure) * (local.InternalEnergyPred - CellP[j].InternalEnergyPred) > 0) {
+                        double gamma_touse = 5./3.;
+                        double m2 = min_machnum_for_accel * min_machnum_for_accel;
+                        double gplus = gamma_touse + 1., gminus = gamma_touse - 1.;
+                        double pjump_crit = (2. * gamma_touse * min_machnum_for_pressurecrit * min_machnum_for_pressurecrit - gminus) / gplus;
+                        double tjump_crit = (2. * gamma_touse * m2 - gminus) * (gminus * m2 + 2.) / (gplus * gplus * m2);
+                        double tjump = local.InternalEnergyPred / CellP[j].InternalEnergyPred;
+                        double pjump = local.Pressure / CellP[j].Pressure;
+                        if(tjump < 1.) { tjump = 1. / tjump; pjump = 1. / pjump; }
+                        if((tjump > tjump_crit) && (pjump > pjump_crit)) {
+                            double m2_guess = (16./5.) * tjump;
+                            double dissipation_fac = (0.5625 - 2.9607 / m2_guess);
+                            double upwind_density = DMIN(local.Density, CellP[j].Density);
+                            double zeta_obliquity_fac = 1.;
+                            double velforflux = fabs(vdotf2_phys);
 #ifdef MAGNETIC
-                        double cos_t = 0, dvmag = 0, bmag = 0;
-                        for(int k=0; k<3; k++) {
-                            double dv = local.Vel[k] - VelPred_j[k];
-                            cos_t += bhat[k] * dv;
-                            dvmag += dv * dv;
-                            bmag  += bhat[k] * bhat[k];
-                        }
-                        if(dvmag > 0 && bmag > 0) { cos_t /= sqrt(dvmag * bmag); } else { cos_t = 0; }
-                        double q = (1. - fabs(cos_t)) / 0.34;
-                        zeta_obliquity_fac = exp(-q * q * q);
+                            double cos_t = 0, dvmag = 0, bmag = 0;
+                            for(int k=0; k<3; k++) {
+                                double dv = local.Vel[k] - VelPred_j[k];
+                                cos_t += bhat[k] * dv;
+                                dvmag += dv * dv;
+                                bmag  += bhat[k] * bhat[k];
+                            }
+                            if(dvmag > 0 && bmag > 0) { cos_t /= sqrt(dvmag * bmag); } else { cos_t = 0; }
+                            double q = (1. - fabs(cos_t)) / 0.34;
+                            zeta_obliquity_fac = exp(-q * q * q);
 #endif
-                        double DtCREgyNewInjection = saturation_fraction_for_craccel * zeta_obliquity_fac
-                                                   * dissipation_fac * 0.5 * upwind_density
-                                                   * velforflux * velforflux * velforflux * Face_Area_Norm;
-                        if(local.InternalEnergyPred > CellP[j].InternalEnergyPred) {
-                            out.DtCREgyNewInjectionFromShocks += DtCREgyNewInjection;
+                            double DtCREgyNewInjection = saturation_fraction_for_craccel * zeta_obliquity_fac
+                                                       * dissipation_fac * 0.5 * upwind_density
+                                                       * velforflux * velforflux * velforflux * Face_Area_Norm;
+                            if(local.InternalEnergyPred > CellP[j].InternalEnergyPred) {
+                                out.DtCREgyNewInjectionFromShocks += DtCREgyNewInjection;
+                            }
                         }
                     }
                 }
             }
         }
-    }
 #endif
+    }
 #else
-    (void)local; (void)j; (void)P; (void)CellP; (void)VelPred_j; (void)kernel;
+    (void)local; (void)j; (void)P; (void)CellP; (void)VelPred_j;
+    (void)kernel_r; (void)kernel_vsig; (void)kernel_vdotr2;
+    (void)kernel_alfven2_i; (void)kernel_alfven2_j;
     (void)Face_Area_Vec; (void)Face_Area_Norm; (void)V_i; (void)V_j;
-    (void)Particle_Size_i; (void)Particle_Size_j; (void)face_vel_i; (void)face_vel_j;
+    (void)Particle_Size_i; (void)Particle_Size_j; (void)half_dfvel; (void)face_vel_diff;
     (void)face_area_dot_vel; (void)Riemann_S_M; (void)CosmicRayPressure_j;
-    (void)bhat; (void)dt_hydrostep; (void)Fluxes; (void)out;
+    (void)bhat; (void)dt_hydrostep; (void)Fluxes_ptr; (void)out;
 #endif /* COSMIC_RAY_FLUID */
+}
+
+KOKKOS_INLINE_FUNCTION
+void cosmic_ray_diffusion_compute_pair(
+    const struct hydro_data_in &local,
+    int j,
+    struct particle_data *P,
+    struct gas_cell_data *CellP,
+    const Vec3<MyDouble> &VelPred_j,
+    const struct kernel_hydra &kernel,
+    const Vec3<double> &Face_Area_Vec,
+    double Face_Area_Norm,
+    double V_i, double V_j,
+    double Particle_Size_i, double Particle_Size_j,
+    double face_vel_i, double face_vel_j,
+    double face_area_dot_vel,
+    double Riemann_S_M,
+    const double *CosmicRayPressure_j,
+    const Vec3<double> &bhat,
+    double dt_hydrostep,
+    struct Conserved_var_Riemann &Fluxes,
+    struct hydro_data_out &out)
+{
+    double alfven2_i = 0.0, alfven2_j = 0.0;
+#ifdef MAGNETIC
+    alfven2_i = kernel.alfven2_i;
+    alfven2_j = kernel.alfven2_j;
+#endif
+    cosmic_ray_diffusion_compute_pair_impl<false>(
+        local, j, P, CellP, VelPred_j,
+        kernel.r, kernel.vsig, kernel.vdotr2, alfven2_i, alfven2_j,
+        Face_Area_Vec, Face_Area_Norm, V_i, V_j,
+        Particle_Size_i, Particle_Size_j,
+        0.5 * fabs(face_vel_i - face_vel_j), face_vel_i - face_vel_j,
+        face_area_dot_vel, Riemann_S_M,
+        CosmicRayPressure_j, bhat, dt_hydrostep, &Fluxes, out);
 }
 
 #endif /* COSMIC_RAY_DIFFUSION_FUNCTIONS_H */
