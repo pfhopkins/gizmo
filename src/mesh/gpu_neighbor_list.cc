@@ -796,7 +796,80 @@ struct SidxScratch {
 /* The records of SidxRecordSource, on the device: pack() reads P[] on the host, staging the records in the
  * memory arena, and copies them once; the device memory is given back by release() or when the object goes.
  * pack returns 0; 1 when a request could not be had (the report says which). */
+/* Host code writes the Sidx device buffers directly (no host stage and copy) only on HIP builds whose device memory the
+ * host can address (MI300A); CPU and CUDA builds (incl. Grace-Hopper) keep the staged copy until timed and checked there. */
+#if defined(KOKKOS_ENABLE_HIP)
+static constexpr bool kSidxHostWritesDevice = Kokkos::SpaceAccessibility<Kokkos::HostSpace, GIZMO_KOKKOS_DEVICE_SPACE>::accessible;
+#else
+static constexpr bool kSidxHostWritesDevice = false;
+#endif
+
 struct SidxGhostRecords {
+    template <bool HostDirect = kSidxHostWritesDevice>
+    int pack_impl(const struct SidxParticleSource &src, mode_b_radius_policy_t policy, integertime ti_ref,
+                  const struct DriftKickTableView &tables, struct SidxBuildReport *report)
+    {
+        release();
+        base = src.base; count = src.count;
+        const size_t n = (size_t)(count > 0 ? count : 1);   /* one record per particle, at least one */
+        size_t row_bytes, type_bytes, state_bytes;
+        sidx_record_bytes(count, &row_bytes, &type_bytes, &state_bytes);
+        try {
+            const double growth = kernel_radius_drift_max_growth_factor(), kernel_floor = All.MinKernelRadius;
+            if constexpr (HostDirect) {
+                if(!(d_row = (double *) gizmo_gpu_alloc_device(row_bytes, "ngl_sidx_ghost_record_rows"))) {throw SidxAllocationRefused(row_bytes, SIDX_MEM_DEVICE);}
+                if(!(d_type = (signed char *) gizmo_gpu_alloc_device(type_bytes, "ngl_sidx_ghost_record_types"))) {throw SidxAllocationRefused(type_bytes, SIDX_MEM_DEVICE);}
+                if(!(d_state = (signed char *) gizmo_gpu_alloc_device(state_bytes, "ngl_sidx_ghost_record_states"))) {throw SidxAllocationRefused(state_bytes, SIDX_MEM_DEVICE);}
+#pragma omp parallel for
+                for(size_t o = 0; o < n; o++) {
+                    double *x = &d_row[o * SIDX_ROW_WIDTH];
+                    for(int k = 0; k < SIDX_ROW_WIDTH; k++) {x[k] = 0.0;}
+                    d_type[o] = (signed char)-1; d_state[o] = (signed char)SIDX_RECORD_REFUSED;
+                    const int j = src.base + (int)o;
+                    if((int)o >= count || !sfc_pool_member(&src.P[j], src.type_bitmask)) {continue;}
+                    d_type[o] = (signed char)src.P[j].Type;
+                    struct SidxMember m;
+                    if(sidx_describe_member(j, src.P, src.cells, policy, ti_ref, tables, growth, kernel_floor, 1, m)) {continue;}
+                    x[0] = m.center[0]; x[1] = m.center[1]; x[2] = m.center[2]; x[3] = m.r; x[4] = m.r_drifted;
+                    d_state[o] = (signed char)(m.current ? SIDX_RECORD_CURRENT : SIDX_RECORD_NOT_CURRENT);
+                }
+                Kokkos::fence("sidx_host_written");   /* host writes to device memory: nothing in flight on the device, the next launch is ordered after them */
+            } else {
+                SidxScratch<true> stage;   /* given back to the arena, in reverse, on every way out */
+                double *h_row = (double *) stage.take(row_bytes, "ngl_sidx_ghost_stage_rows");
+                signed char *h_type = (signed char *) stage.take(type_bytes, "ngl_sidx_ghost_stage_types");
+                signed char *h_state = (signed char *) stage.take(state_bytes, "ngl_sidx_ghost_stage_states");
+#pragma omp parallel for
+                for(size_t o = 0; o < n; o++) {
+                    double *x = &h_row[o * SIDX_ROW_WIDTH];
+                    for(int k = 0; k < SIDX_ROW_WIDTH; k++) {x[k] = 0.0;}
+                    h_type[o] = (signed char)-1; h_state[o] = (signed char)SIDX_RECORD_REFUSED;
+                    const int j = src.base + (int)o;
+                    if((int)o >= count || !sfc_pool_member(&src.P[j], src.type_bitmask)) {continue;}
+                    h_type[o] = (signed char)src.P[j].Type;
+                    struct SidxMember m;
+                    if(sidx_describe_member(j, src.P, src.cells, policy, ti_ref, tables, growth, kernel_floor, 1, m)) {continue;}
+                    x[0] = m.center[0]; x[1] = m.center[1]; x[2] = m.center[2]; x[3] = m.r; x[4] = m.r_drifted;
+                    h_state[o] = (signed char)(m.current ? SIDX_RECORD_CURRENT : SIDX_RECORD_NOT_CURRENT);
+                }
+                using UV = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+                if(!(d_row = (double *) gizmo_gpu_alloc_device(row_bytes, "ngl_sidx_ghost_record_rows"))) {throw SidxAllocationRefused(row_bytes, SIDX_MEM_DEVICE);}
+                if(!(d_type = (signed char *) gizmo_gpu_alloc_device(type_bytes, "ngl_sidx_ghost_record_types"))) {throw SidxAllocationRefused(type_bytes, SIDX_MEM_DEVICE);}
+                if(!(d_state = (signed char *) gizmo_gpu_alloc_device(state_bytes, "ngl_sidx_ghost_record_states"))) {throw SidxAllocationRefused(state_bytes, SIDX_MEM_DEVICE);}
+                Kokkos::deep_copy(Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_row, n * SIDX_ROW_WIDTH),
+                                  Kokkos::View<const double*, Kokkos::HostSpace, UV>(h_row, n * SIDX_ROW_WIDTH));
+                Kokkos::deep_copy(Kokkos::View<signed char*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_type, n),
+                                  Kokkos::View<const signed char*, Kokkos::HostSpace, UV>(h_type, n));
+                Kokkos::deep_copy(Kokkos::View<signed char*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_state, n),
+                                  Kokkos::View<const signed char*, Kokkos::HostSpace, UV>(h_state, n));
+            }
+        } catch(const SidxAllocationRefused &e) {
+            report->bytes_failed = e.bytes; report->failed_memory = e.memory; report->failed_estimated = e.estimated;
+            release();
+            return 1;
+        }
+        return 0;
+    }
     double *d_row = NULL;
     signed char *d_type = NULL, *d_state = NULL;
     int base = 0, count = 0;
@@ -807,46 +880,7 @@ struct SidxGhostRecords {
     int pack(const struct SidxParticleSource &src, mode_b_radius_policy_t policy, integertime ti_ref,
              const struct DriftKickTableView &tables, struct SidxBuildReport *report)
     {
-        release();
-        base = src.base; count = src.count;
-        const size_t n = (size_t)(count > 0 ? count : 1);   /* one record per particle, at least one */
-        size_t row_bytes, type_bytes, state_bytes;
-        sidx_record_bytes(count, &row_bytes, &type_bytes, &state_bytes);
-        try {
-            SidxScratch<true> stage;   /* given back to the arena, in reverse, on every way out */
-            double *h_row = (double *) stage.take(row_bytes, "ngl_sidx_ghost_stage_rows");
-            signed char *h_type = (signed char *) stage.take(type_bytes, "ngl_sidx_ghost_stage_types");
-            signed char *h_state = (signed char *) stage.take(state_bytes, "ngl_sidx_ghost_stage_states");
-            const double growth = kernel_radius_drift_max_growth_factor(), kernel_floor = All.MinKernelRadius;
-#pragma omp parallel for
-            for(size_t o = 0; o < n; o++) {
-                double *x = &h_row[o * SIDX_ROW_WIDTH];
-                for(int k = 0; k < SIDX_ROW_WIDTH; k++) {x[k] = 0.0;}
-                h_type[o] = (signed char)-1; h_state[o] = (signed char)SIDX_RECORD_REFUSED;
-                const int j = src.base + (int)o;
-                if((int)o >= count || !sfc_pool_member(&src.P[j], src.type_bitmask)) {continue;}
-                h_type[o] = (signed char)src.P[j].Type;
-                struct SidxMember m;
-                if(sidx_describe_member(j, src.P, src.cells, policy, ti_ref, tables, growth, kernel_floor, 1, m)) {continue;}
-                x[0] = m.center[0]; x[1] = m.center[1]; x[2] = m.center[2]; x[3] = m.r; x[4] = m.r_drifted;
-                h_state[o] = (signed char)(m.current ? SIDX_RECORD_CURRENT : SIDX_RECORD_NOT_CURRENT);
-            }
-            using UV = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-            if(!(d_row = (double *) gizmo_gpu_alloc_device(row_bytes, "ngl_sidx_ghost_record_rows"))) {throw SidxAllocationRefused(row_bytes, SIDX_MEM_DEVICE);}
-            if(!(d_type = (signed char *) gizmo_gpu_alloc_device(type_bytes, "ngl_sidx_ghost_record_types"))) {throw SidxAllocationRefused(type_bytes, SIDX_MEM_DEVICE);}
-            if(!(d_state = (signed char *) gizmo_gpu_alloc_device(state_bytes, "ngl_sidx_ghost_record_states"))) {throw SidxAllocationRefused(state_bytes, SIDX_MEM_DEVICE);}
-            Kokkos::deep_copy(Kokkos::View<double*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_row, n * SIDX_ROW_WIDTH),
-                              Kokkos::View<const double*, Kokkos::HostSpace, UV>(h_row, n * SIDX_ROW_WIDTH));
-            Kokkos::deep_copy(Kokkos::View<signed char*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_type, n),
-                              Kokkos::View<const signed char*, Kokkos::HostSpace, UV>(h_type, n));
-            Kokkos::deep_copy(Kokkos::View<signed char*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(d_state, n),
-                              Kokkos::View<const signed char*, Kokkos::HostSpace, UV>(h_state, n));
-        } catch(const SidxAllocationRefused &e) {
-            report->bytes_failed = e.bytes; report->failed_memory = e.memory; report->failed_estimated = e.estimated;
-            release();
-            return 1;
-        }
-        return 0;
+        return pack_impl<>(src, policy, ti_ref, tables, report);
     }
     struct SidxRecordSource source() const {return {d_row, d_type, d_state, base, count};}
     void release()
@@ -1086,11 +1120,13 @@ static struct SidxMemberBound sidx_member_bound(const struct SidxRecordSource &s
  * (sidx_particles_still_ordered), so the members are tiled in source order with no keys and no sort; the
  * fold still refuses a member no search can bound.  Returns a SidxBuildStatus (report->failure says how a
  * build failed); on anything but SIDX_BUILT the segment is left invalid and nothing the build took is held. */
-template <class Exec, bool kStageOnHost, class Source>
+template <class Exec, bool kStageOnHost, class Source, bool kAllowDirectHostKept = kSidxHostWritesDevice>
 static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, integertime ti_ref,
                               const struct DriftKickTableView &tables, const struct SidxKeyFrame &frame,
                               int maintained, int presorted, gpu_index_segment_t *seg, struct SidxBuildReport *report)
 {
+    static constexpr bool kDirectKeptOnHost = kStageOnHost && kAllowDirectHostKept;
+    static constexpr bool kStageKeptOnHost = kStageOnHost && !kDirectKeptOnHost;
     using Mem = typename std::conditional<kStageOnHost, Kokkos::HostSpace, GIZMO_KOKKOS_DEVICE_SPACE>::type;
     using UV = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
     const double growth = kernel_radius_drift_max_growth_factor(), kernel_floor = All.MinKernelRadius;
@@ -1098,11 +1134,11 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
     report->refused = 0; report->all_current = 1; report->n_outside = 0; report->n_outside_owned = 0;
     SidxScratch<kStageOnHost> scratch;
     try {
-        /* Sized from the most members the source can have, so that on the host the index can be staged at its
-         * largest possible size BEFORE the build's transients: the arena is a stack, and the transients (above
-         * the stage) are then released before the index is allocated on the device.  That bound is read without
-         * touching a particle where it is close (sidx_member_bound), and counted exactly otherwise.  The tiles
-         * are bounded the same way until the members are sorted into them, exact after. */
+        /* Sized from the most members the source can have, so that when staging kept arrays in the host arena
+         * the index can be staged at its largest possible size BEFORE the build's transients: the arena is a
+         * stack, and the transients (above the stage) are then released before the index is allocated on the
+         * device.  When GIZMO_KOKKOS_DEVICE_SPACE is directly host-accessible (Kokkos CPU builds, MI300A APU),
+         * kept arrays are allocated at their exact ntiles size after sorting and filled directly in place. */
         const struct SidxMemberBound source_bound = sidx_member_bound(src);
         int members_bound = source_bound.count;
         if(!source_bound.can_size_without_count) {
@@ -1115,7 +1151,7 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
         if(!bound.fits) {throw std::runtime_error("index build: more members than one segment can index");}
         const size_t n_slot_of = bound.slot_of / sizeof(int);
         void *p_tiles = NULL, *p_bvh = NULL, *p_pool = NULL, *p_rows = NULL, *p_slot = NULL, *p_level = NULL, *p_folds = NULL;
-        if(kStageOnHost) {
+        if(kStageKeptOnHost) {
             p_tiles = scratch.take(bound.tiles, "ngl_sidx_stage_tiles");
             p_bvh = scratch.take(bound.bvh, "ngl_sidx_stage_bvh");
             p_pool = scratch.take(bound.pool, "ngl_sidx_stage_pool");
@@ -1184,9 +1220,9 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
         if(!plan.fits) {throw std::runtime_error("index build: more members than one segment can index");}
         const int nslots = plan.nslots;
         const size_t n_folds = plan.shear_folds / sizeof(int);
-        /* What the index keeps: on the device route allocated now and built in place; on the host route
-         * already staged above, and copied once below. */
-        if(!kStageOnHost) {
+        /* What the index keeps: on the device route or coherent host-device memory allocated now and built in place;
+         * on discrete host staging already staged above, and copied once below. */
+        if(!kStageKeptOnHost) {
             if(sidx_alloc_kept(seg, maintained, plan, report)) {return SIDX_ALLOCATION_REFUSED;}
             p_tiles = seg->d_tiles; p_bvh = seg->d_bvh; p_pool = seg->d_pool; p_rows = seg->d_compact_xyzh;
             p_slot = seg->d_slot_of; p_folds = seg->d_shear_folds;
@@ -1285,7 +1321,7 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
         /* The build's transients go now; on the host route, before the index is allocated on the device and
          * the stage copied to it once (the stage goes when this returns). */
         scratch.release_to(transients);
-        if(kStageOnHost) {
+        if(kStageKeptOnHost) {
             if(sidx_alloc_kept(seg, maintained, plan, report)) {return SIDX_ALLOCATION_REFUSED;}
             Kokkos::deep_copy(Kokkos::View<sfc_tile_t*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_tiles, (size_t)ntiles), tiles);
             Kokkos::deep_copy(Kokkos::View<tile_bvh_node_t*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_bvh, (size_t)shape.nnodes), bvh);
@@ -1298,6 +1334,8 @@ static int sidx_build_segment(const Source &src, mode_b_radius_policy_t policy, 
             if(seg->d_shear_folds) {
                 Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, UV>(seg->d_shear_folds, n_folds), shear_folds);
             }
+        } else if(kDirectKeptOnHost) {
+            Kokkos::fence("sidx_host_written");   /* host writes to device memory: nothing in flight on the device, the next launch is ordered after them */
         }
         if(maintained) {
             memcpy(seg->h_level_offsets, shape.level_offsets, (size_t)(shape.nlevels + 1) * sizeof(int));
@@ -1414,11 +1452,17 @@ static int sidx_host_route_fits(const struct SidxParticleSource &src, int mainta
     if(!m.fits) {return 0;}
     if(!std::is_same<Kokkos::DefaultExecutionSpace, Kokkos::DefaultHostExecutionSpace>::value &&
        !gizmo_device_has_room(sidx_kept_device_bytes(m, maintained), 1.0)) {return 0;}
-    const size_t always[] = {m.tiles, m.bvh, m.pool, m.rows, m.level_nodes, m.members, m.leaf_of_tile, m.bvh_shape};
-    const size_t when_sized[] = {m.slot_of, m.shear_folds, m.keys};
     size_t bytes = 0; int blocks = 0;
-    for(size_t b : always) {bytes += gizmo_mymalloc_rounded_size(b); blocks++;}
-    for(size_t b : when_sized) {if(b > 0) {bytes += gizmo_mymalloc_rounded_size(b); blocks++;}}
+    auto add_arena = [&](size_t b) { bytes += gizmo_mymalloc_rounded_size(b); blocks++; };
+    add_arena(m.members); add_arena(m.leaf_of_tile); add_arena(m.bvh_shape);
+    if(m.keys > 0) {add_arena(m.keys);}
+    if(!kSidxHostWritesDevice) {
+        add_arena(m.tiles); add_arena(m.bvh); add_arena(m.pool); add_arena(m.rows); add_arena(m.level_nodes);
+        if(m.slot_of > 0) {add_arena(m.slot_of);}
+        if(m.shear_folds > 0) {add_arena(m.shear_folds);}
+    } else if(!maintained) {
+        add_arena(m.level_nodes);
+    }
     return gizmo_alloc_fits_this_rank(bytes, blocks);
 }
 
