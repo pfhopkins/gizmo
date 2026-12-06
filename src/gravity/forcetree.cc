@@ -1196,116 +1196,161 @@ struct DomainNODE
 
 /*! State shared between force_exchange_pseudodata_post() and ..._complete().
  *  In the tree build, let_run_exchange runs between the two, concurrently with
- *  the nonblocking pseudodata all-gathers. */
+ *  the nonblocking pseudodata all-gather. */
 static struct DomainNODE *DomainMoment_pending = NULL;
-static MPI_Request *pseudo_requests_pending = NULL;
+static MPI_Request pseudo_request_pending = MPI_REQUEST_NULL;
+static int *pseudo_elem_offset_pending = NULL;
 static int *pseudo_recvcounts_pending = NULL;
 static int *pseudo_recvoffset_pending = NULL;
-static int  pseudo_n_requests_pending = 0;
+static int  pseudo_segments_pending = 0;
 static MPI_Datatype pseudo_elem_type_pending = MPI_DATATYPE_NULL;
 
 static void force_exchange_pseudodata_post(int blocking);
 void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
 
-/* blocking=1 for the synchronous wrapper, whose caller (the moment refresh) has no work to overlap with the
- * exchange: a blocking Allgatherv can use MPI's tuned algorithms, and it was the faster form in a measured
- * many-rank case. The segments are then exchanged one after another rather than together. The same bytes land
- * in the same places either way. */
+/* Packs all segments owned by each rank into one contiguous run per rank so the entire
+ * topleaf moment exchange runs as ONE collective instead of All.DomainSegmentsPerRank
+ * separate collectives (32x fewer collective starts/progress contexts at 128 nodes).
+ * blocking=1 (moment refresh) or sparse >4 MiB uses gizmo_mpi_allgatherv_typed();
+ * nonblocking dense calls overlap a single MPI_Iallgatherv(MPI_BYTE) with LET exchange. */
 static void force_exchange_pseudodata_post(int blocking)
 {
-    int i, no, m;
     /* Re-entrant issue() (a prior issue had no matching complete()): soft
      * bad-stop + return BEFORE allocating/posting a second exchange, so the
      * already-pending one is left intact for its complete(). No poll here
      * (a nonblocking collective may be outstanding); drains at a later poll. */
     if(DomainMoment_pending != NULL) {endrun(90000075); return;}
 
-    DomainMoment_pending = (struct DomainNODE *) mymalloc("DomainMoment", NTopleaves * sizeof(struct DomainNODE));
-    struct DomainNODE *DomainMoment = DomainMoment_pending;
+    const int segments = All.DomainSegmentsPerRank;
+    pseudo_segments_pending = segments;
+    pseudo_request_pending = MPI_REQUEST_NULL;
+    pseudo_elem_type_pending = MPI_DATATYPE_NULL;
 
-    for(m = 0; m < All.DomainSegmentsPerRank; m++)
-        for(i = DomainStartList[ThisTask * All.DomainSegmentsPerRank + m];
-            i <= DomainEndList[ThisTask * All.DomainSegmentsPerRank + m]; i++)
+    int total_leaves = 0;
+    for(int ta = 0; ta < NTask; ta++)
+    {
+        for(int m = 0; m < segments; m++)
         {
-            no = DomainNodeIndex[i];
-            
+            const int s = DomainStartList[ta * segments + m];
+            const int e = DomainEndList[ta * segments + m];
+            if(e >= s) {total_leaves += (e - s + 1);}
+        }
+    }
+
+    DomainMoment_pending = (struct DomainNODE *) mymalloc("DomainMoment",
+        (size_t)(total_leaves > 0 ? total_leaves : 1) * sizeof(struct DomainNODE));
+    struct DomainNODE *DomainMoment = DomainMoment_pending;
+    pseudo_elem_offset_pending = (int *) mymalloc("pseudo_elem_offset", NTask * sizeof(int));
+    pseudo_recvcounts_pending  = (int *) mymalloc("pseudo_recvcounts",  NTask * sizeof(int));
+    pseudo_recvoffset_pending  = (int *) mymalloc("pseudo_recvoffset",  NTask * sizeof(int));
+
+    int any_zero = 0;
+    int off = 0;
+    for(int ta = 0; ta < NTask; ta++)
+    {
+        int cnt = 0;
+        for(int m = 0; m < segments; m++)
+        {
+            const int s = DomainStartList[ta * segments + m];
+            const int e = DomainEndList[ta * segments + m];
+            if(e >= s) {cnt += (e - s + 1);}
+        }
+        pseudo_elem_offset_pending[ta] = off;
+        pseudo_recvcounts_pending[ta]  = cnt;
+        pseudo_recvoffset_pending[ta]  = off;
+        if(cnt == 0) {any_zero = 1;}
+        off += cnt;
+    }
+
+    int pos = pseudo_elem_offset_pending[ThisTask];
+    for(int m = 0; m < segments; m++)
+        for(int i = DomainStartList[ThisTask * segments + m];
+            i <= DomainEndList[ThisTask * segments + m]; i++)
+        {
+            const int no = DomainNodeIndex[i];
+            struct DomainNODE &dm = DomainMoment[pos++];
+
             /* read out the multipole moments from the local base cells */
-            DomainMoment[i].s = Nodes[no].u.d.s;
-            DomainMoment[i].vs = Extnodes[no].vs;
-            DomainMoment[i].mass = Nodes[no].u.d.mass;
+            dm.s = Nodes[no].u.d.s;
+            dm.vs = Extnodes[no].vs;
+            dm.mass = Nodes[no].u.d.mass;
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-            DomainMoment[i].gasmass = Nodes[no].gasmass;
+            dm.gasmass = Nodes[no].gasmass;
 #endif
-            DomainMoment[i].hmax = Extnodes[no].hmax;
-            for(int t = 0; t < 6; t++) DomainMoment[i].hmax_per_type[t] = Extnodes[no].hmax_per_type[t];
-            DomainMoment[i].len = Nodes[no].len;
-            DomainMoment[i].vmax = Extnodes[no].vmax;
-            DomainMoment[i].divVmax = Extnodes[no].divVmax;
-            DomainMoment[i].bitflags = Nodes[no].u.d.bitflags;
-            DomainMoment[i].N_part = Nodes[no].N_part;
-            DomainMoment[i].maxsoft = Nodes[no].maxsoft;
+            dm.hmax = Extnodes[no].hmax;
+            for(int t = 0; t < 6; t++) dm.hmax_per_type[t] = Extnodes[no].hmax_per_type[t];
+            dm.len = Nodes[no].len;
+            dm.vmax = Extnodes[no].vmax;
+            dm.divVmax = Extnodes[no].divVmax;
+            dm.bitflags = Nodes[no].u.d.bitflags;
+            dm.N_part = Nodes[no].N_part;
+            dm.maxsoft = Nodes[no].maxsoft;
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-            DomainMoment[i].cr_injection = Nodes[no].cr_injection;
+            dm.cr_injection = Nodes[no].cr_injection;
 #endif
 #ifdef RT_USE_GRAVTREE
-            int k; for(k=0;k<N_RT_FREQ_BINS;k++) {DomainMoment[i].stellar_lum[k] = Nodes[no].stellar_lum[k];}
+            int k; for(k=0;k<N_RT_FREQ_BINS;k++) {dm.stellar_lum[k] = Nodes[no].stellar_lum[k];}
 #ifdef CHIMES_STELLAR_FLUXES
             for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++)
             {
-                DomainMoment[i].chimes_stellar_lum_G0[k] = Nodes[no].chimes_stellar_lum_G0[k];
-                DomainMoment[i].chimes_stellar_lum_ion[k] = Nodes[no].chimes_stellar_lum_ion[k];
+                dm.chimes_stellar_lum_G0[k] = Nodes[no].chimes_stellar_lum_G0[k];
+                dm.chimes_stellar_lum_ion[k] = Nodes[no].chimes_stellar_lum_ion[k];
             }
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-            DomainMoment[i].rt_source_lum_s = Nodes[no].rt_source_lum_s;
-            DomainMoment[i].rt_source_lum_vs = Extnodes[no].rt_source_lum_vs;
+            dm.rt_source_lum_s = Nodes[no].rt_source_lum_s;
+            dm.rt_source_lum_vs = Extnodes[no].rt_source_lum_vs;
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-            DomainMoment[i].sink_lum = Nodes[no].sink_lum;
-            DomainMoment[i].sink_lum_grad = Nodes[no].sink_lum_grad;
+            dm.sink_lum = Nodes[no].sink_lum;
+            dm.sink_lum_grad = Nodes[no].sink_lum_grad;
 #endif
 #ifdef SINK_CALC_DISTANCES
-            DomainMoment[i].sink_mass = Nodes[no].sink_mass;
-            DomainMoment[i].sink_pos = Nodes[no].sink_pos;
+            dm.sink_mass = Nodes[no].sink_mass;
+            dm.sink_pos = Nodes[no].sink_pos;
 #if defined(SINK_NODE_MOTION_TRACKED)
-            DomainMoment[i].sink_vel = Nodes[no].sink_vel;
-            DomainMoment[i].N_SINK = Nodes[no].N_SINK;
+            dm.sink_vel = Nodes[no].sink_vel;
+            dm.N_SINK = Nodes[no].N_SINK;
 #ifdef SPECIAL_POINT_MOTION
-            DomainMoment[i].sink_acc = Nodes[no].sink_acc;
+            dm.sink_acc = Nodes[no].sink_acc;
 #endif
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-            DomainMoment[i].MaxFeedbackVel = Nodes[no].MaxFeedbackVel;
+            dm.MaxFeedbackVel = Nodes[no].MaxFeedbackVel;
 #endif
 #endif
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-            DomainMoment[i].tidal_tensorps_prevstep = Nodes[no].tidal_tensorps_prevstep;
+            dm.tidal_tensorps_prevstep = Nodes[no].tidal_tensorps_prevstep;
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-            DomainMoment[i].s_dm = Nodes[no].s_dm;
-            DomainMoment[i].mass_dm = Nodes[no].mass_dm;
-            DomainMoment[i].vs_dm = Extnodes[no].vs_dm;
+            dm.s_dm = Nodes[no].s_dm;
+            dm.mass_dm = Nodes[no].mass_dm;
+            dm.vs_dm = Extnodes[no].vs_dm;
 #endif
         }
 
-    /* Post one all-gather per All.DomainSegmentsPerRank slice; the requests (null for a
-     * blocking one) are stored in static pseudo_requests_pending and waited on in _complete().
-     * Per-slice recvcounts/recvoffset arrays must remain valid until Wait, so
-     * we allocate one set per slice and free them all in _complete(). */
-    pseudo_n_requests_pending = All.DomainSegmentsPerRank;
-    pseudo_requests_pending = (MPI_Request *) mymalloc("pseudo_requests",
-                                  All.DomainSegmentsPerRank * sizeof(MPI_Request));
-    /* null until posted: a blocking post leaves its entry null, and a stop requested part-way through the loop
-     * below leaves _complete() waiting only on what was actually posted */
-    for(m = 0; m < All.DomainSegmentsPerRank; m++) {pseudo_requests_pending[m] = MPI_REQUEST_NULL;}
-    pseudo_recvcounts_pending = (int *) mymalloc("pseudo_recvcounts",
-                                  All.DomainSegmentsPerRank * NTask * sizeof(int));
-    pseudo_recvoffset_pending = (int *) mymalloc("pseudo_recvoffset",
-                                  All.DomainSegmentsPerRank * NTask * sizeof(int));
-    const int use_byte_nonblocking = (!blocking && NTopleaves >= 0
-                                      && (uint64_t) NTopleaves <= (uint64_t) INT_MAX / (uint64_t) sizeof(struct DomainNODE));
-    if(!blocking && !use_byte_nonblocking)
+    if(total_leaves == 0) {return;}
+
+    const uint64_t total_bytes = (uint64_t) total_leaves * (uint64_t) sizeof(struct DomainNODE);
+    if(blocking || (any_zero && total_bytes > 4ULL * 1024ULL * 1024ULL))
+    {
+        gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0],
+                                   pseudo_recvcounts_pending, pseudo_elem_offset_pending,
+                                   sizeof(struct DomainNODE), MPI_COMM_WORLD);
+    }
+    else if(total_bytes <= (uint64_t) INT_MAX)
+    {
+        for(int ta = 0; ta < NTask; ta++)
+        {
+            pseudo_recvcounts_pending[ta] = (int)((uint64_t) pseudo_recvcounts_pending[ta] * (uint64_t) sizeof(struct DomainNODE));
+            pseudo_recvoffset_pending[ta] = (int)((uint64_t) pseudo_elem_offset_pending[ta] * (uint64_t) sizeof(struct DomainNODE));
+        }
+        MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
+                        &DomainMoment[0], pseudo_recvcounts_pending, pseudo_recvoffset_pending,
+                        MPI_BYTE, MPI_COMM_WORLD, &pseudo_request_pending);
+    }
+    else
     {
         int rc_t = MPI_SUCCESS;
         if(sizeof(struct DomainNODE) > (size_t) INT_MAX)
@@ -1314,44 +1359,14 @@ static void force_exchange_pseudodata_post(int blocking)
             gizmo_fatal_fast_exit(rc_t, "force_exchange_pseudodata_post: MPI_Type_contiguous failed");
         if((rc_t = MPI_Type_commit(&pseudo_elem_type_pending)) != MPI_SUCCESS)
             gizmo_fatal_fast_exit(rc_t, "force_exchange_pseudodata_post: MPI_Type_commit failed");
-    }
-    for(m = 0; m < All.DomainSegmentsPerRank; m++)
-    {
-        int *rc = pseudo_recvcounts_pending + m * NTask;
-        int *ro = pseudo_recvoffset_pending + m * NTask;
-        for(int recvTask = 0; recvTask < NTask; recvTask++)
-        {
-            rc[recvTask] = DomainEndList[recvTask * All.DomainSegmentsPerRank + m]
-                         - DomainStartList[recvTask * All.DomainSegmentsPerRank + m] + 1;
-            ro[recvTask] = DomainStartList[recvTask * All.DomainSegmentsPerRank + m];
-        }
-        if(blocking)
-        {
-            gizmo_mpi_allgatherv_typed(MPI_IN_PLACE, 0, &DomainMoment[0], rc, ro,
-                                       sizeof(struct DomainNODE), MPI_COMM_WORLD);
-        }
-        else if(use_byte_nonblocking)
-        {
-            for(int recvTask = 0; recvTask < NTask; recvTask++)
-            {
-                rc[recvTask] *= (int) sizeof(struct DomainNODE);
-                ro[recvTask] *= (int) sizeof(struct DomainNODE);
-            }
-            MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
-                            &DomainMoment[0], rc, ro, MPI_BYTE, MPI_COMM_WORLD,
-                            &pseudo_requests_pending[m]);
-        }
-        else
-        {
-            MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
-                            &DomainMoment[0], rc, ro, pseudo_elem_type_pending, MPI_COMM_WORLD,
-                            &pseudo_requests_pending[m]);
-        }
+        MPI_Iallgatherv(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
+                        &DomainMoment[0], pseudo_recvcounts_pending, pseudo_elem_offset_pending,
+                        pseudo_elem_type_pending, MPI_COMM_WORLD, &pseudo_request_pending);
     }
 }
 
-/*! Waits on the all-gathers posted by force_exchange_pseudodata_post() (done already when posted blocking) and
- *  unpacks the received topleaf moments into the AoS Nodes_base / Extnodes_base.
+/*! Waits on the all-gather posted by force_exchange_pseudodata_post() (done already when posted blocking) and
+ *  unpacks the received topleaf moments into the AoS Nodes_base / Extnodes_base in parallel across foreign ranks.
  *  The tree build calls let_run_exchange() in between to overlap MPI; the moment
  *  refresh calls the sync wrapper force_exchange_pseudodata() below. */
 int force_exchange_pseudodata_complete(void)
@@ -1364,102 +1379,111 @@ int force_exchange_pseudodata_complete(void)
     if(DomainMoment_pending == NULL) {endrun(90000076); return 1;}
     struct DomainNODE *DomainMoment = DomainMoment_pending;
 
-    const int n_requests_issued = pseudo_n_requests_pending;
-    MPI_Waitall(pseudo_n_requests_pending, pseudo_requests_pending, MPI_STATUSES_IGNORE);
+    if(pseudo_request_pending != MPI_REQUEST_NULL)
+    {
+        MPI_Wait(&pseudo_request_pending, MPI_STATUS_IGNORE);
+        pseudo_request_pending = MPI_REQUEST_NULL;
+    }
     if(pseudo_elem_type_pending != MPI_DATATYPE_NULL)
     {
         MPI_Type_free(&pseudo_elem_type_pending);
         pseudo_elem_type_pending = MPI_DATATYPE_NULL;
     }
 
-    /* Free request/count buffers (LIFO order: ro, rc, requests). */
-    myfree(pseudo_recvoffset_pending);
-    myfree(pseudo_recvcounts_pending);
-    myfree(pseudo_requests_pending);
-    pseudo_requests_pending = NULL;
-    pseudo_recvcounts_pending = NULL;
-    pseudo_recvoffset_pending = NULL;
-    pseudo_n_requests_pending = 0;
-
-    int i, no, m, ta;
     /* The segment count this exchange was posted with, not whatever it is now: the domain lists
      * being walked here are the ones that were current at issue time. */
-    const int segments = n_requests_issued;
-    for(ta = 0; ta < NTask; ta++)
-        if(ta != ThisTask)
-            for(m = 0; m < segments; m++)
-                for(i = DomainStartList[ta * segments + m]; i <= DomainEndList[ta * segments + m]; i++)
-                {
-                    no = DomainNodeIndex[i];
-
-                    Nodes[no].u.d.s = DomainMoment[i].s;
-                    Extnodes[no].vs = DomainMoment[i].vs;
-                    Nodes[no].u.d.mass = DomainMoment[i].mass;
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-                    Nodes[no].gasmass = DomainMoment[i].gasmass;
+    const int segments = pseudo_segments_pending;
+    const int *elem_ro = pseudo_elem_offset_pending;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopleaves))
 #endif
-                    Extnodes[no].hmax = DomainMoment[i].hmax;
-                    for(int t = 0; t < 6; t++) Extnodes[no].hmax_per_type[t] = DomainMoment[i].hmax_per_type[t];
-                    /* The receiver's own copy is the nominal cube, so the maximum is the owner's value;
-                       taken as a maximum rather than an assignment so the node can only ever bound more
-                       of its contents, never less. */
-                    if(DomainMoment[i].len > Nodes[no].len) {Nodes[no].len = DomainMoment[i].len;}
-                    Extnodes[no].vmax = DomainMoment[i].vmax;
-                    Extnodes[no].divVmax = DomainMoment[i].divVmax;
-                    Nodes[no].N_part = DomainMoment[i].N_part;
-                    /* The type-presence bits mean "present AND owned here"; this top-leaf is
-                     * another rank's, so ours are cleared rather than imported.  The remote
-                     * multiple-particles bit is the only thing taken from the wire. */
-                    Nodes[no].u.d.bitflags = (Nodes[no].u.d.bitflags
-                                                & (~((1 << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK)))
-                                             | (DomainMoment[i].bitflags & ((1 << BITFLAG_MULTIPLEPARTICLES)));
-                    Nodes[no].maxsoft = DomainMoment[i].maxsoft;
+    for(int ta = 0; ta < NTask; ta++)
+    {
+        if(ta == ThisTask) {continue;}
+        int pos = elem_ro[ta];
+        for(int m = 0; m < segments; m++)
+            for(int i = DomainStartList[ta * segments + m]; i <= DomainEndList[ta * segments + m]; i++)
+            {
+                const struct DomainNODE &dm = DomainMoment[pos++];
+                const int no = DomainNodeIndex[i];
+
+                Nodes[no].u.d.s = dm.s;
+                Extnodes[no].vs = dm.vs;
+                Nodes[no].u.d.mass = dm.mass;
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+                Nodes[no].gasmass = dm.gasmass;
+#endif
+                Extnodes[no].hmax = dm.hmax;
+                for(int t = 0; t < 6; t++) Extnodes[no].hmax_per_type[t] = dm.hmax_per_type[t];
+                /* The receiver's own copy is the nominal cube, so the maximum is the owner's value;
+                   taken as a maximum rather than an assignment so the node can only ever bound more
+                   of its contents, never less. */
+                if(dm.len > Nodes[no].len) {Nodes[no].len = dm.len;}
+                Extnodes[no].vmax = dm.vmax;
+                Extnodes[no].divVmax = dm.divVmax;
+                Nodes[no].N_part = dm.N_part;
+                /* The type-presence bits mean "present AND owned here"; this top-leaf is
+                 * another rank's, so ours are cleared rather than imported.  The remote
+                 * multiple-particles bit is the only thing taken from the wire. */
+                Nodes[no].u.d.bitflags = (Nodes[no].u.d.bitflags
+                                            & (~((1 << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK)))
+                                         | (dm.bitflags & ((1 << BITFLAG_MULTIPLEPARTICLES)));
+                Nodes[no].maxsoft = dm.maxsoft;
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-                    Nodes[no].cr_injection = DomainMoment[i].cr_injection;
+                Nodes[no].cr_injection = dm.cr_injection;
 #endif
 #ifdef RT_USE_GRAVTREE
-                    int k; for(k=0;k<N_RT_FREQ_BINS;k++) {Nodes[no].stellar_lum[k] = DomainMoment[i].stellar_lum[k];}
+                int k; for(k=0;k<N_RT_FREQ_BINS;k++) {Nodes[no].stellar_lum[k] = dm.stellar_lum[k];}
 #ifdef CHIMES_STELLAR_FLUXES
-                    for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++)
-                    {
-                        Nodes[no].chimes_stellar_lum_G0[k] = DomainMoment[i].chimes_stellar_lum_G0[k];
-                        Nodes[no].chimes_stellar_lum_ion[k] = DomainMoment[i].chimes_stellar_lum_ion[k];
-                    }
+                for (k = 0; k < CHIMES_LOCAL_UV_NBINS; k++)
+                {
+                    Nodes[no].chimes_stellar_lum_G0[k] = dm.chimes_stellar_lum_G0[k];
+                    Nodes[no].chimes_stellar_lum_ion[k] = dm.chimes_stellar_lum_ion[k];
+                }
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-                    Nodes[no].rt_source_lum_s = DomainMoment[i].rt_source_lum_s;
-                    Extnodes[no].rt_source_lum_vs = DomainMoment[i].rt_source_lum_vs;
+                Nodes[no].rt_source_lum_s = dm.rt_source_lum_s;
+                Extnodes[no].rt_source_lum_vs = dm.rt_source_lum_vs;
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-                    Nodes[no].sink_lum = DomainMoment[i].sink_lum;
-                    Nodes[no].sink_lum_grad = DomainMoment[i].sink_lum_grad;
+                Nodes[no].sink_lum = dm.sink_lum;
+                Nodes[no].sink_lum_grad = dm.sink_lum_grad;
 #endif
 #ifdef SINK_CALC_DISTANCES
-                    Nodes[no].sink_mass = DomainMoment[i].sink_mass;
-                    Nodes[no].sink_pos = DomainMoment[i].sink_pos;
+                Nodes[no].sink_mass = dm.sink_mass;
+                Nodes[no].sink_pos = dm.sink_pos;
 #if defined(SINK_NODE_MOTION_TRACKED)
-                    Nodes[no].sink_vel = DomainMoment[i].sink_vel;
-                    Nodes[no].N_SINK = DomainMoment[i].N_SINK;
+                Nodes[no].sink_vel = dm.sink_vel;
+                Nodes[no].N_SINK = dm.N_SINK;
 #ifdef SPECIAL_POINT_MOTION
-                    Nodes[no].sink_acc = DomainMoment[i].sink_acc;
+                Nodes[no].sink_acc = dm.sink_acc;
 #endif
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-                    Nodes[no].MaxFeedbackVel = DomainMoment[i].MaxFeedbackVel;
+                Nodes[no].MaxFeedbackVel = dm.MaxFeedbackVel;
 #endif
 #endif
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-                    Nodes[no].tidal_tensorps_prevstep = DomainMoment[i].tidal_tensorps_prevstep;
+                Nodes[no].tidal_tensorps_prevstep = dm.tidal_tensorps_prevstep;
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-                    Nodes[no].s_dm = DomainMoment[i].s_dm;
-                    Nodes[no].mass_dm = DomainMoment[i].mass_dm;
-                    Extnodes[no].vs_dm = DomainMoment[i].vs_dm;
+                Nodes[no].s_dm = dm.s_dm;
+                Nodes[no].mass_dm = dm.mass_dm;
+                Extnodes[no].vs_dm = dm.vs_dm;
 #endif
-                }
+            }
+    }
 
+    /* Free count/offset/payload buffers in strict LIFO order. */
+    myfree(pseudo_recvoffset_pending);
+    myfree(pseudo_recvcounts_pending);
+    myfree(pseudo_elem_offset_pending);
     myfree(DomainMoment);
+    pseudo_recvoffset_pending = NULL;
+    pseudo_recvcounts_pending = NULL;
+    pseudo_elem_offset_pending = NULL;
+    pseudo_segments_pending = 0;
     DomainMoment_pending = NULL;
     return 0;
 }

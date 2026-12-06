@@ -424,12 +424,52 @@ void domain_init_timebin_costs(void)
 
     /* Compute global per-timebin cost totals and normalization factors.
        A particle on timebin b contributes to all listed timebins with bin >= b. */
-    for(int n = 0; n < NumTimeBinsToBeBalanced; n++)
+    const int ntb = NumTimeBinsToBeBalanced;
+    for(int n = 0; n < ntb; n++)
     {
         GravCostPerListedTimeBin[n] = 0;
         HydroCostPerListedTimeBin[n] = 0;
     }
 
+#ifdef _OPENMP
+    #pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+    {
+        double my_grav[TIMEBINS];
+        double my_hydro[TIMEBINS];
+        for(int n = 0; n < ntb; n++) {my_grav[n] = 0; my_hydro[n] = 0;}
+
+        #pragma omp for schedule(static)
+        for(int i = 0; i < NumPart; i++)
+        {
+#ifdef SUBFIND
+            if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}   /* the same particles domain_compute_particle_costs costed */
+#endif
+            const double grav_work = domain_gravity_work(i), stellar_work = domain_stellar_work(i);
+            const int grav_bin = domain_work_bin(P[i].MinGravWorkBin, P[i].TimeBin), stellar_bin = domain_stellar_work_bin(i);
+            const int hydro_bin = (P[i].Type == 0) ? domain_work_bin(CellP[i].MinHydroWorkBin, P[i].TimeBin) : 0;
+            const double hydro_work = (P[i].Type == 0) ? domain_hydro_bin_work(i) : 0;
+            for(int n = 0; n < ntb; n++)
+            {
+                const int bin = ListOfTimeBinsToBeBalanced[n];
+                if(bin >= grav_bin)
+                    my_grav[n] += grav_work;
+                if(bin >= stellar_bin)
+                    my_grav[n] += stellar_work;
+                if(P[i].Type == 0 && bin >= hydro_bin)
+                    my_hydro[n] += hydro_work;
+            }
+        }
+
+        #pragma omp critical(domain_init_timebin_costs_reduce)
+        {
+            for(int n = 0; n < ntb; n++)
+            {
+                GravCostPerListedTimeBin[n] += my_grav[n];
+                HydroCostPerListedTimeBin[n] += my_hydro[n];
+            }
+        }
+    }
+#else
     for(int i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
@@ -438,20 +478,32 @@ void domain_init_timebin_costs(void)
         const double grav_work = domain_gravity_work(i), stellar_work = domain_stellar_work(i);
         const int grav_bin = domain_work_bin(P[i].MinGravWorkBin, P[i].TimeBin), stellar_bin = domain_stellar_work_bin(i);
         const int hydro_bin = (P[i].Type == 0) ? domain_work_bin(CellP[i].MinHydroWorkBin, P[i].TimeBin) : 0;
-        for(int n = 0; n < NumTimeBinsToBeBalanced; n++)
+        const double hydro_work = (P[i].Type == 0) ? domain_hydro_bin_work(i) : 0;
+        for(int n = 0; n < ntb; n++)
         {
-            int bin = ListOfTimeBinsToBeBalanced[n];
+            const int bin = ListOfTimeBinsToBeBalanced[n];
             if(bin >= grav_bin)
                 GravCostPerListedTimeBin[n] += grav_work;
             if(bin >= stellar_bin)
                 GravCostPerListedTimeBin[n] += stellar_work;
             if(P[i].Type == 0 && bin >= hydro_bin)
-                HydroCostPerListedTimeBin[n] += domain_hydro_bin_work(i);
+                HydroCostPerListedTimeBin[n] += hydro_work;
         }
     }
+#endif
 
-    MPI_Allreduce(MPI_IN_PLACE, GravCostPerListedTimeBin, NumTimeBinsToBeBalanced, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, HydroCostPerListedTimeBin, NumTimeBinsToBeBalanced, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    double tb_pack[2 * TIMEBINS];
+    for(int n = 0; n < ntb; n++)
+    {
+        tb_pack[n] = GravCostPerListedTimeBin[n];
+        tb_pack[ntb + n] = HydroCostPerListedTimeBin[n];
+    }
+    MPI_Allreduce(MPI_IN_PLACE, tb_pack, 2 * ntb, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    for(int n = 0; n < ntb; n++)
+    {
+        GravCostPerListedTimeBin[n] = tb_pack[n];
+        HydroCostPerListedTimeBin[n] = tb_pack[ntb + n];
+    }
 
     /* Normalization: each timebin's total cost normalizes to ~1, so all timebins
        contribute equally to the composite cost used for tree splitting */
@@ -975,12 +1027,15 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     /* temporarily reconstruct the local topNodes from the persistent TopNodes for domain_sumCost.
        We need the local_topnode_data format with Daughter/Leaf/StartKey/Size fields. */
     topNodes = (struct local_topnode_data *) mymalloc("topNodes_light", NTopnodes * sizeof(struct local_topnode_data));
-    for(i = 0; i < NTopnodes; i++)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
+#endif
+    for(int k = 0; k < NTopnodes; k++)
     {
-        topNodes[i].StartKey = TopNodes[i].StartKey;
-        topNodes[i].Size = TopNodes[i].Size;
-        topNodes[i].Daughter = TopNodes[i].Daughter;
-        topNodes[i].Leaf = TopNodes[i].Leaf;
+        topNodes[k].StartKey = TopNodes[k].StartKey;
+        topNodes[k].Size = TopNodes[k].Size;
+        topNodes[k].Daughter = TopNodes[k].Daughter;
+        topNodes[k].Leaf = TopNodes[k].Leaf;
     }
 
     /* recompute per-particle costs */
@@ -1574,26 +1629,30 @@ static void domain_compute_particle_costs(void)
 {
     /* global sums: [0] sum(w * GravWork) over stars, [1] sum(ExtraWorkEstimate), [2] sum(0.1 + GravWork), [3] sum(hydro),
        [4] all recorded work */
-    double sums[5] = {0, 0, 0, 0, 0};
+    double s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
     domain_no_work_recorded = 0;
     const int prepay = domain_prepay_armed && !UseAllParticles;   /* step-loop decompositions only */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+: s0, s1, s2, s3, s4) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+#endif
     for(int i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
         if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
 #endif
-        sums[2] += domain_gravity_work(i);
-        sums[4] += (double) P[i].GravWork;
+        s2 += domain_gravity_work(i);
+        s4 += (double) P[i].GravWork;
 #if defined(GALSF) && !defined(CHIMES)
-        sums[4] += (double) P[i].ExtraWorkEstimate;
+        s4 += (double) P[i].ExtraWorkEstimate;
 #endif
-        if(P[i].Type == 0) {sums[4] += (double) CellP[i].HydroWorkEstimate;}
-        if(P[i].Type == 0) {sums[3] += (double) CellP[i].HydroWorkEstimate;}
-        if(prepay && P[i].Type == 0 && TimeBinActive[P[i].TimeBin]) {sums[3] += domain_gas_work_weight(i);}
+        if(P[i].Type == 0) {s4 += (double) CellP[i].HydroWorkEstimate;}
+        if(P[i].Type == 0) {s3 += (double) CellP[i].HydroWorkEstimate;}
+        if(prepay && P[i].Type == 0 && TimeBinActive[P[i].TimeBin]) {s3 += domain_gas_work_weight(i);}
 #if defined(GALSF) && !defined(CHIMES)
-        if(P[i].ExtraWorkEstimate > 0) {sums[0] += domain_star_age_work_weight(i) * (double) P[i].GravWork; sums[1] += (double) P[i].ExtraWorkEstimate;}
+        if(P[i].ExtraWorkEstimate > 0) {s0 += domain_star_age_work_weight(i) * (double) P[i].GravWork; s1 += (double) P[i].ExtraWorkEstimate;}
 #endif
     }
+    double sums[5] = {s0, s1, s2, s3, s4};
     MPI_Allreduce(MPI_IN_PLACE, sums, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     if(sums[4] <= 0)
     {
@@ -1602,41 +1661,63 @@ static void domain_compute_particle_costs(void)
         domain_no_work_recorded = 1;
         domain_stellar_prior_scale = 0;
         if(ThisTask == 0) {PRINT_STATUS(" ..no work recorded yet: costs from the a-priori estimate");}
-        gravcost = gascost = 0;
+        double gc = 0, hc = 0;
+        int nt0 = 0, nt1 = 0, nt2 = 0, nt3 = 0, nt4 = 0, nt5 = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+: gc, hc, nt0, nt1, nt2, nt3, nt4, nt5) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+#endif
         for(int i = 0; i < NumPart; i++)
         {
 #ifdef SUBFIND
             if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
 #endif
-            NtypeLocal[P[i].Type]++;
+            switch(P[i].Type) {
+                case 0: nt0++; break; case 1: nt1++; break; case 2: nt2++; break;
+                case 3: nt3++; break; case 4: nt4++; break; case 5: nt5++; break;
+            }
             const double total = (1 + domain_a_priori_cost_multiplier(i)) * 0.1;
             const double hydro = (P[i].Type == 0 && (TimeBinActive[P[i].TimeBin] || UseAllParticles)) ? 0.1 : 0;
             particle_total_cost[i] = (float) total;
             particle_hydro_cost[i] = (float) hydro;
-            gravcost += total;
-            gascost += hydro;
+            gc += total;
+            hc += hydro;
         }
+        NtypeLocal[0] += nt0; NtypeLocal[1] += nt1; NtypeLocal[2] += nt2;
+        NtypeLocal[3] += nt3; NtypeLocal[4] += nt4; NtypeLocal[5] += nt5;
+        gravcost = gc;
+        gascost = hc;
         return;
     }
     domain_stellar_prior_scale = (sums[1] > 0) ? sums[0] / sums[1] : 0;
     const double grav_total = sums[2] + domain_stellar_prior_scale * sums[1];
     const double inv_grav_total = (grav_total > 0) ? 1.0 / grav_total : 0, inv_hydro_total = (sums[3] > 0) ? 1.0 / sums[3] : 0;
-    gravcost = gascost = 0;
+    double gc = 0, hc = 0;
+    int nt0 = 0, nt1 = 0, nt2 = 0, nt3 = 0, nt4 = 0, nt5 = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+: gc, hc, nt0, nt1, nt2, nt3, nt4, nt5) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+#endif
     for(int i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
         if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
 #endif
-        NtypeLocal[P[i].Type]++;
+        switch(P[i].Type) {
+            case 0: nt0++; break; case 1: nt1++; break; case 2: nt2++; break;
+            case 3: nt3++; break; case 4: nt4++; break; case 5: nt5++; break;
+        }
         const double grav = domain_gravity_work(i) + domain_stellar_work(i);
         double hydro = (P[i].Type == 0) ? (double) CellP[i].HydroWorkEstimate : 0;
         if(prepay && P[i].Type == 0 && TimeBinActive[P[i].TimeBin]) {hydro += domain_gas_work_weight(i);}
         const double total = grav * inv_grav_total + hydro * inv_hydro_total;
         particle_total_cost[i] = (float) total;
         particle_hydro_cost[i] = (float) hydro;
-        gravcost += total;
-        gascost += hydro;
+        gc += total;
+        hc += hydro;
     }
+    NtypeLocal[0] += nt0; NtypeLocal[1] += nt1; NtypeLocal[2] += nt2;
+    NtypeLocal[3] += nt3; NtypeLocal[4] += nt4; NtypeLocal[5] += nt5;
+    gravcost = gc;
+    gascost = hc;
 }
 
 
@@ -3266,6 +3347,75 @@ int domain_countToGo(size_t nlimit)
      * drains it. The caller's arena guard normally catches this first. */
     if(package >= nlimit) {endrun(90000017);}
 
+    int parallel_done = 0;
+#ifdef _OPENMP
+    if(package < nlimit && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+    {
+        const uint64_t p_bytes = (uint64_t)(sizeof(struct particle_data) + sizeof(peanokey));
+        const uint64_t g_bytes = (uint64_t) sizeof(struct gas_cell_data);
+        uint64_t upper_flagged_bytes = 0;
+        #pragma omp parallel for schedule(static) reduction(+: upper_flagged_bytes)
+        for(int k = 0; k < NumPart; k++)
+        {
+#ifdef SUBFIND
+            if(GrNr >= 0 && P[k].GrNr != GrNr) {continue;}
+#endif
+            if(P[k].Type & 32)
+            {
+                upper_flagged_bytes += p_bytes + (((P[k].Type & 15) == 0) ? g_bytes : 0ULL);
+            }
+        }
+        if(upper_flagged_bytes < (uint64_t)(nlimit - package))
+        {
+            const int nth = omp_get_max_threads();
+            int *thr_counts = (int *) calloc(2 * (size_t) nth * (size_t) NTask, sizeof(int));
+            int n_actual = 0;
+            if(thr_counts != NULL)
+            {
+                #pragma omp parallel num_threads(nth)
+                {
+                    #pragma omp single
+                    {n_actual = omp_get_num_threads();}
+                    const int tid = omp_get_thread_num();
+                    int *my_go = thr_counts + (size_t) tid * 2 * (size_t) NTask;
+                    int *my_go_gas = my_go + NTask;
+                    #pragma omp for schedule(static)
+                    for(int k = 0; k < NumPart; k++)
+                    {
+#ifdef SUBFIND
+                        if(GrNr >= 0 && P[k].GrNr != GrNr) {continue;}
+#endif
+                        if(P[k].Type & 32)
+                        {
+                            const int leaf = domain_toptree_leaf(Key[k], topNodes);
+                            const int dst = DomainTask[leaf];
+                            if(dst != ThisTask)
+                            {
+                                my_go[dst] += 1;
+                                if((P[k].Type & 15) == 0) {my_go_gas[dst] += 1;}
+                                P[k].Type |= 16;    /* flag this particle for export */
+                            }
+                        }
+                    }
+                }
+                for(int tid = 0; tid < n_actual; tid++)
+                {
+                    const int *my_go = thr_counts + (size_t) tid * 2 * (size_t) NTask;
+                    const int *my_go_gas = my_go + NTask;
+                    for(int t = 0; t < NTask; t++)
+                    {
+                        toGo[t] += my_go[t];
+                        toGoGas[t] += my_go_gas[t];
+                    }
+                }
+                free(thr_counts);
+                parallel_done = 1;
+            }
+        }
+    }
+#endif
+    if(!parallel_done)
+    {
     for(n = 0; n < NumPart && package < nlimit; n++)
     {
 #ifdef SUBFIND
@@ -3288,6 +3438,7 @@ int domain_countToGo(size_t nlimit)
                 P[n].Type |= 16;    /* flag this particle for export */
             }
         }
+    }
     }
 
     MPI_Alltoall(toGo, 1, MPI_INT, toGet, 1, MPI_INT, MPI_COMM_WORLD);
@@ -3985,44 +4136,46 @@ int domain_determineTopTree(void)
 
 
 
+/* Persistent grow-only host scratch for domain_sumCost() per-thread histograms,
+ * avoiding hundreds of MB of per-call calloc/free page-fault storms and TLB shootdowns
+ * at large NTopleaves. Released cleanly before exit via domain_sumcost_release(). */
+static float *g_sumcost_flt = NULL;
+static size_t g_sumcost_flt_cap = 0;
+static int   *g_sumcost_int = NULL;
+static size_t g_sumcost_int_cap = 0;
+static constexpr size_t GIZMO_SUMCOST_RETAIN_CAP_BYTES = 384ULL * 1024ULL * 1024ULL;
+
+void domain_sumcost_release(void)
+{
+    free(g_sumcost_flt); g_sumcost_flt = NULL; g_sumcost_flt_cap = 0;
+    free(g_sumcost_int); g_sumcost_int = NULL; g_sumcost_int_cap = 0;
+}
+
 void domain_sumCost(void)
 {
   int i, n;
-  float *local_domainWork;
-  float *local_domainWorkGas;
-  int *local_domainCount;
-  int *local_domainCountGas;
+  NTopleaves = 0;
+  domain_walktoptree(0);
 
-  local_domainWork = (float *) mymalloc("local_domainWork", NTopnodes * sizeof(float));
-  local_domainWorkGas = (float *) mymalloc("local_domainWorkGas", NTopnodes * sizeof(float));
-  local_domainCount = (int *) mymalloc("local_domainCount", NTopnodes * sizeof(int));
-  local_domainCountGas = (int *) mymalloc("local_domainCountGas", NTopnodes * sizeof(int));
+  const size_t ntl = (size_t)(NTopleaves > 0 ? NTopleaves : 1);
+  float *local_work_pair  = (float *) mymalloc("local_work_pair",  2 * ntl * sizeof(float));
+  int   *local_count_pair = (int *)   mymalloc("local_count_pair", 2 * ntl * sizeof(int));
+  float *local_domainWork    = local_work_pair;
+  float *local_domainWorkGas = local_work_pair + ntl;
+  int   *local_domainCount    = local_count_pair;
+  int   *local_domainCountGas = local_count_pair + ntl;
 
 #if (DOMAIN_TIMEBINS == 1)
   /* Per-timebin cost arrays: use malloc (not mymalloc) because they must persist across
      mymalloc stack frames until after domain_assign_load_or_work_balanced finishes */
-  int ntb = NumTimeBinsToBeBalanced;
+  const int ntb = NumTimeBinsToBeBalanced;
   if(domainBinGravCost) {free(domainBinGravCost); domainBinGravCost = NULL;}
   if(domainBinHydroCost) {free(domainBinHydroCost); domainBinHydroCost = NULL;}
-  domainBinGravCost = (float *) calloc(ntb * NTopnodes, sizeof(float));
-  domainBinHydroCost = (float *) calloc(ntb * NTopnodes, sizeof(float));
+  domainBinGravCost = (float *) calloc((size_t) ntb * (size_t) NTopnodes, sizeof(float));
+  domainBinHydroCost = (float *) calloc((size_t) ntb * (size_t) NTopnodes, sizeof(float));
 #endif
 
-  NTopleaves = 0;
-  domain_walktoptree(0);
-
-  for(i = 0; i < NTopleaves; i++)
-    {
-      local_domainWork[i] = 0;
-      local_domainWorkGas[i] = 0;
-      local_domainCount[i] = 0;
-      local_domainCountGas[i] = 0;
-    }
-#if (DOMAIN_TIMEBINS == 1)
-  for(i = 0; i < ntb * NTopleaves; i++) {domainBinGravCost[i] = 0; domainBinHydroCost[i] = 0;}
-#endif
-
-    PRINT_STATUS(" ..NTopleaves= %d  NTopnodes=%d (space for %d)", NTopleaves, NTopnodes, MaxTopNodes);
+  PRINT_STATUS(" ..NTopleaves= %d  NTopnodes=%d (space for %d)", NTopleaves, NTopnodes, MaxTopNodes);
 
   /* Cost accumulation: each particle adds the work recorded since the last production decomposition
      (domain_compute_particle_costs). Frequency is already in it -- a particle on a short timestep walked
@@ -4041,11 +4194,11 @@ void domain_sumCost(void)
           if(gc_ > 0) { \
               float contrib = (float)(GravCostNormFactors[k_] * gc_); \
               composite_cost += contrib; \
-              my_binGravCost[k_ * NTopleaves + no] += contrib; } \
+              my_binGravCost[(size_t) k_ * (size_t) NTopleaves + (size_t) no] += contrib; } \
           if(P[n].Type == 0 && bin_ >= hydro_bin_) { \
               float hcontrib = (float)(HydroCostNormFactors[k_] * domain_hydro_bin_work(n)); \
               composite_cost += hcontrib; \
-              my_binHydroCost[k_ * NTopleaves + no] += hcontrib; } } \
+              my_binHydroCost[(size_t) k_ * (size_t) NTopleaves + (size_t) no] += hcontrib; } } \
       wk[no] += composite_cost; \
       cnt[no] += 1; \
       if(P[n].Type == 0) {wkg[no] += particle_hydro_cost[n]; cntg[no] += 1;} }
@@ -4056,87 +4209,187 @@ void domain_sumCost(void)
       if(P[n].Type == 0) {wkg[no] += particle_hydro_cost[n]; cntg[no] += 1;} }
 #endif
 
+  int parallel_ran = 0;
 #ifdef _OPENMP
-  #pragma omp parallel
+  const int nth = omp_get_max_threads();
+  if(nth > 1 && NTopleaves > 0 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
   {
-    float *my_domainWork = (float *) calloc(NTopleaves, sizeof(float));
-    float *my_domainWorkGas = (float *) calloc(NTopleaves, sizeof(float));
-    int *my_domainCount = (int *) calloc(NTopleaves, sizeof(int));
-    int *my_domainCountGas = (int *) calloc(NTopleaves, sizeof(int));
 #if (DOMAIN_TIMEBINS == 1)
-    float *my_binGravCost = (float *) calloc(ntb * NTopleaves, sizeof(float));
-    float *my_binHydroCost = (float *) calloc(ntb * NTopleaves, sizeof(float));
-#endif
-
-    #pragma omp for schedule(static)
-    for(n = 0; n < NumPart; n++)
-      {
-#ifdef SUBFIND
-        if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
-#endif
-        int leaf = domain_toptree_leaf(Key[n], topNodes); /* loop-local, so each thread has its own */
-        DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
-      }
-
-    /* add the per-thread sums in thread order, not arrival order: float sums of three or more terms depend on the order,
-       and for a given thread count the decomposition built from them should not depend on thread timing */
-    for(int t_ = 0; t_ < omp_get_num_threads(); t_++)
-    {
-      if(t_ == omp_get_thread_num())
-      {
-        for(int k_ = 0; k_ < NTopleaves; k_++) {
-          local_domainWork[k_] += my_domainWork[k_];
-          local_domainWorkGas[k_] += my_domainWorkGas[k_];
-          local_domainCount[k_] += my_domainCount[k_];
-          local_domainCountGas[k_] += my_domainCountGas[k_];
-        }
-#if (DOMAIN_TIMEBINS == 1)
-        for(int k_ = 0; k_ < ntb * NTopleaves; k_++) {
-          domainBinGravCost[k_] += my_binGravCost[k_];
-          domainBinHydroCost[k_] += my_binHydroCost[k_];
-        }
-#endif
-      }
-      #pragma omp barrier
-    }
-    free(my_domainWork); free(my_domainWorkGas);
-    free(my_domainCount); free(my_domainCountGas);
-#if (DOMAIN_TIMEBINS == 1)
-    free(my_binGravCost); free(my_binHydroCost);
-#endif
-  }
+    const size_t bin_elems = (size_t) ntb * (size_t) NTopleaves;
+    const size_t flt_per_thr = 2 * (size_t) NTopleaves + 2 * bin_elems;
 #else
-  for(n = 0; n < NumPart; n++)
+    const size_t flt_per_thr = 2 * (size_t) NTopleaves;
+#endif
+    const size_t int_per_thr = 2 * (size_t) NTopleaves;
+    const size_t want_flt = (size_t) nth * flt_per_thr;
+    const size_t want_int = (size_t) nth * int_per_thr;
+    const size_t want_bytes = want_flt * sizeof(float) + want_int * sizeof(int);
+
+    float *flt_buf = NULL;
+    int   *int_buf = NULL;
+    int    transient = 0;
+    if(want_flt <= g_sumcost_flt_cap && want_int <= g_sumcost_int_cap && g_sumcost_flt && g_sumcost_int)
+    {
+      flt_buf = g_sumcost_flt;
+      int_buf = g_sumcost_int;
+    }
+    else
+    {
+      /* Release any undersized cached buffers before allocating replacements or transients. */
+      domain_sumcost_release();
+      if(want_bytes <= GIZMO_SUMCOST_RETAIN_CAP_BYTES)
+      {
+        flt_buf = (float *) malloc(want_flt * sizeof(float));
+        int_buf = (int *)   malloc(want_int * sizeof(int));
+        if(flt_buf && int_buf)
+        {
+          g_sumcost_flt = flt_buf; g_sumcost_flt_cap = want_flt;
+          g_sumcost_int = int_buf; g_sumcost_int_cap = want_int;
+        }
+        else
+        {
+          free(flt_buf); free(int_buf);
+          flt_buf = NULL; int_buf = NULL;
+        }
+      }
+      else
+      {
+        flt_buf = (float *) malloc(want_flt * sizeof(float));
+        int_buf = (int *)   malloc(want_int * sizeof(int));
+        if(flt_buf && int_buf) {transient = 1;}
+        else {free(flt_buf); free(int_buf); flt_buf = NULL; int_buf = NULL;}
+      }
+    }
+
+    if(flt_buf && int_buf)
+    {
+      #pragma omp parallel num_threads(nth)
+      {
+        const int n_actual = omp_get_num_threads();
+        const int tid = omp_get_thread_num();
+        float *my_flt = flt_buf + (size_t) tid * flt_per_thr;
+        int   *my_int = int_buf + (size_t) tid * int_per_thr;
+        memset(my_flt, 0, flt_per_thr * sizeof(float));
+        memset(my_int, 0, int_per_thr * sizeof(int));
+
+        float *my_domainWork    = my_flt;
+        float *my_domainWorkGas = my_flt + NTopleaves;
+        int   *my_domainCount    = my_int;
+        int   *my_domainCountGas = my_int + NTopleaves;
+#if (DOMAIN_TIMEBINS == 1)
+        float *my_binGravCost  = my_flt + 2 * (size_t) NTopleaves;
+        float *my_binHydroCost = my_binGravCost + bin_elems;
+#endif
+
+        #pragma omp for schedule(static)
+        for(int p = 0; p < NumPart; p++)
+        {
+#ifdef SUBFIND
+          if(GrNr >= 0 && P[p].GrNr != GrNr) {continue;}
+#endif
+          int leaf = domain_toptree_leaf(Key[p], topNodes);
+          DOMAIN_SUMCOST_PARTICLE_BODY(p, leaf, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
+        }
+
+        /* Parallel striped reduction in exact ascending thread order (0..n_actual-1) so float
+           sums remain bit-for-bit deterministic for a given thread count without serializing
+           threads behind per-thread barriers. */
+        #pragma omp for schedule(static)
+        for(int k_ = 0; k_ < NTopleaves; k_++)
+        {
+          float sw = 0, swg = 0;
+          int   sc = 0, scg = 0;
+          for(int t_ = 0; t_ < n_actual; t_++)
+          {
+            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+            const int   *ti = int_buf + (size_t) t_ * int_per_thr;
+            sw  += tf[k_];
+            swg += tf[NTopleaves + k_];
+            sc  += ti[k_];
+            scg += ti[NTopleaves + k_];
+          }
+          local_domainWork[k_]    = sw;
+          local_domainWorkGas[k_] = swg;
+          local_domainCount[k_]    = sc;
+          local_domainCountGas[k_] = scg;
+        }
+#if (DOMAIN_TIMEBINS == 1)
+        const size_t b_off_g = 2 * (size_t) NTopleaves;
+        const size_t b_off_h = b_off_g + bin_elems;
+        #pragma omp for schedule(static)
+        for(size_t k_ = 0; k_ < bin_elems; k_++)
+        {
+          float sg = 0, sh = 0;
+          for(int t_ = 0; t_ < n_actual; t_++)
+          {
+            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+            sg += tf[b_off_g + k_];
+            sh += tf[b_off_h + k_];
+          }
+          domainBinGravCost[k_]  = sg;
+          domainBinHydroCost[k_] = sh;
+        }
+#endif
+      }
+      if(transient) {free(flt_buf); free(int_buf);}
+      parallel_ran = 1;
+    }
+  }
+#endif
+  if(!parallel_ran)
+  {
+    for(i = 0; i < NTopleaves; i++)
+    {
+      local_domainWork[i] = 0;
+      local_domainWorkGas[i] = 0;
+      local_domainCount[i] = 0;
+      local_domainCountGas[i] = 0;
+    }
+#if (DOMAIN_TIMEBINS == 1)
+    for(size_t k_ = 0; k_ < (size_t) ntb * (size_t) NTopleaves; k_++) {domainBinGravCost[k_] = 0; domainBinHydroCost[k_] = 0;}
+#endif
+    for(n = 0; n < NumPart; n++)
     {
 #ifdef SUBFIND
       if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
 #endif
       int leaf = domain_toptree_leaf(Key[n], topNodes);
 #if (DOMAIN_TIMEBINS == 1)
-      /* In the serial path, my_binGravCost/my_binHydroCost are just the global arrays */
       float *my_binGravCost = domainBinGravCost;
       float *my_binHydroCost = domainBinHydroCost;
 #endif
       DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
     }
-#endif
+  }
 #undef DOMAIN_SUMCOST_PARTICLE_BODY
 
-  MPI_Allreduce(local_domainWork, domainWork, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-  MPI_Allreduce(local_domainWorkGas, domainWorkGas, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-  MPI_Allreduce(local_domainCount, domainCount, NTopleaves, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-  MPI_Allreduce(local_domainCountGas, domainCountGas, NTopleaves, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-
+  if(NTopleaves > 0)
+  {
+    if(NTopleaves <= INT_MAX / 2)
+    {
+      MPI_Allreduce(MPI_IN_PLACE, local_work_pair,  2 * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, local_count_pair, 2 * NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
+      memcpy(domainWork,     local_domainWork,     (size_t) NTopleaves * sizeof(float));
+      memcpy(domainWorkGas,  local_domainWorkGas,  (size_t) NTopleaves * sizeof(float));
+      memcpy(domainCount,    local_domainCount,    (size_t) NTopleaves * sizeof(int));
+      memcpy(domainCountGas, local_domainCountGas, (size_t) NTopleaves * sizeof(int));
+    }
+    else
+    {
+      MPI_Allreduce(local_domainWork,     domainWork,     NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(local_domainWorkGas,  domainWorkGas,  NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(local_domainCount,    domainCount,    NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(local_domainCountGas, domainCountGas, NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
+    }
 #if (DOMAIN_TIMEBINS == 1)
-  /* Allreduce per-timebin cost arrays in-place (they use malloc, not mymalloc) */
-  MPI_Allreduce(MPI_IN_PLACE, domainBinGravCost, ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-  MPI_Allreduce(MPI_IN_PLACE, domainBinHydroCost, ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    /* Allreduce per-timebin cost arrays in-place (they use malloc, not mymalloc) */
+    MPI_Allreduce(MPI_IN_PLACE, domainBinGravCost,  ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, domainBinHydroCost, ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
 #endif
+  }
 
-  myfree(local_domainCountGas);
-  myfree(local_domainCount);
-  myfree(local_domainWorkGas);
-  myfree(local_domainWork);
+  myfree(local_count_pair);
+  myfree(local_work_pair);
 }
 
 
