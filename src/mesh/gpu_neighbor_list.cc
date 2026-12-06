@@ -2390,6 +2390,23 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         }
         gnl->offsets[num_active] = total;
         gnl->total_pairs = total;
+
+        /* Mirror the device path's bounded-list contract (max_pairs >= 0, fit_sources set) for batched group search. */
+        if(max_pairs >= 0 && fit_sources && total > max_pairs && num_active > 1) {
+            int k = 1;
+            while(k < num_active && gnl->offsets[k + 1] <= max_pairs) {k++;}
+            *fit_sources = k;
+            constexpr size_t NGL_TLS_MAX_RETAINED_INTS = (size_t)4 * 1024 * 1024;
+            for(auto &b : tls_ngb) {
+                if(b.capacity() > NGL_TLS_MAX_RETAINED_INTS) {std::vector<int>().swap(b);}
+            }
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
+            ngl_leave_csr_empty(gnl, num_active);
+            cpu_charge_child(CPU_NGB_BUILD, cpu_minus_children(timediff(t_entry, my_second()), cpu_rows_child0));
+            return;
+        }
+
         size_t neighbors_bytes = (size_t)((total > 0) ? total : 1) * sizeof(int);
         gnl->neighbors = (int *) ngl_alloc_device(neighbors_bytes, "ngl_pairs_neighbors");
         if(!gnl->neighbors) {

@@ -379,16 +379,34 @@ static void transport_substep_cache_acquire(void)
     const int64_t n_pairs_later = (n_rows_later > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_later] : 0;
     const size_t pairs = (size_t)(gizmo_sym_neighbor_list.total_pairs > 0 ? gizmo_sym_neighbor_list.total_pairs : 1);
     const size_t n_act = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1);
-    const size_t substep_staging = pairs * sizeof(int) + (n_act + 1) * sizeof(int64_t) + n_act * (sizeof(int) + sizeof(struct hydro_data_out));
-    (void)n_pairs_later; (void)substep_staging;
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t per_act_bytes = sizeof(int) + sizeof(struct hydro_data_out);
+    int staging_overflow = 0;
+    size_t substep_staging = 0;
+    if(pairs > max_sz / sizeof(int) ||
+       n_act > (max_sz / sizeof(int64_t)) - 1 ||
+       n_act > max_sz / per_act_bytes) {
+        staging_overflow = 1;
+    } else {
+        const size_t b_pairs = pairs * sizeof(int);
+        const size_t b_off = (n_act + 1) * sizeof(int64_t);
+        const size_t b_act = n_act * per_act_bytes;
+        if(b_pairs > max_sz - b_off || b_pairs + b_off > max_sz - b_act) {
+            staging_overflow = 1;
+        } else {
+            substep_staging = b_pairs + b_off + b_act;
+        }
+    }
+    size_t prior_cache_bytes = 0;
+    (void)n_pairs_later; (void)staging_overflow; (void)substep_staging; (void)prior_cache_bytes;
 
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
     {
-        const size_t max_pairs_geom = std::numeric_limits<size_t>::max() / sizeof(struct transport_substep_pair_geom);
-        int overflow = (n_pairs_later < 0 || (size_t)n_pairs_later > max_pairs_geom) ? 1 : 0;
+        const size_t max_pairs_geom = max_sz / sizeof(struct transport_substep_pair_geom);
+        int overflow = (staging_overflow || n_pairs_later < 0 || (size_t)n_pairs_later > max_pairs_geom) ? 1 : 0;
         const size_t nbytes = overflow ? 0 : ((size_t)n_pairs_later * sizeof(struct transport_substep_pair_geom));
-        if(nbytes > std::numeric_limits<size_t>::max() - substep_staging) {overflow = 1;}
+        if(!overflow && nbytes > max_sz - substep_staging) {overflow = 1;}
 
         int got = 0;
         if(!overflow) {
@@ -405,6 +423,7 @@ static void transport_substep_cache_acquire(void)
         if(all_got) {
             g_substep_geom_pairs = n_pairs_later;
             g_substep_geom_active = 1;
+            prior_cache_bytes = nbytes;
         } else {
             if(g_substep_geom) {gizmo_gpu_free_device(g_substep_geom); g_substep_geom = NULL;}
             static int geom_reported = 0;
@@ -420,22 +439,32 @@ static void transport_substep_cache_acquire(void)
 #ifdef GALSF
     if(!g_substep_geom_active) {
         transport_substep_vsig_acquire();
+        if(g_substep_vsig && pairs <= max_sz / sizeof(double)) {
+            prior_cache_bytes = pairs * sizeof(double);
+        }
     }
 #endif
 #endif
 
 #ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
     {
-        const size_t max_pairs_w = std::numeric_limits<size_t>::max() / sizeof(struct transport_grad_pair_weight);
-        int overflow = (n_pairs_later < 0 || (size_t)n_pairs_later > max_pairs_w) ? 1 : 0;
+        const size_t max_pairs_w = max_sz / sizeof(struct transport_grad_pair_weight);
+        int overflow = (staging_overflow || n_pairs_later < 0 || (size_t)n_pairs_later > max_pairs_w) ? 1 : 0;
         const size_t nbytes = overflow ? 0 : ((size_t)n_pairs_later * sizeof(struct transport_grad_pair_weight));
-        if(nbytes > std::numeric_limits<size_t>::max() - substep_staging) {overflow = 1;}
+        size_t req_bytes = 0;
+        if(!overflow) {
+            if(nbytes > max_sz - substep_staging || nbytes + substep_staging > max_sz - prior_cache_bytes) {
+                overflow = 1;
+            } else {
+                req_bytes = nbytes + substep_staging + prior_cache_bytes;
+            }
+        }
 
         int got = 0;
         if(!overflow) {
             if(n_pairs_later == 0) {
                 got = 1;
-            } else if(gizmo_device_has_room(nbytes + substep_staging, 0.5)) {
+            } else if(gizmo_device_has_room(req_bytes, 0.5)) {
                 g_substep_grad_weights = (struct transport_grad_pair_weight *)
                     gizmo_gpu_alloc_device(nbytes, "transport_grad_weights");
                 got = (g_substep_grad_weights != NULL) ? 1 : 0;

@@ -680,7 +680,7 @@ struct transport_substep_local {
     Vec3<MyFloat> Vel;
 #endif
     MyFloat Mass;
-    MyFloat dt_hydrostep_i;
+    double dt_hydrostep_i;
 #if defined(RT_SOLVER_EXPLICIT) && defined(SINK_WIND_SPAWN)
     MyFloat ConditionNumber;
 #endif
