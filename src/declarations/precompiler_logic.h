@@ -1295,9 +1295,6 @@
 #if defined(SUBFIND)
 #error "SUBFIND_HBT and SUBFIND are alternative subhalo finders and read the parameter DesLinkNgb with different meanings (SUBFIND: neighbour number of its density estimate; SUBFIND_HBT: smallest subhalo): set only one of them"
 #endif
-#if defined(SINK_WIND_SPAWN)
-#error "SUBFIND_HBT follows particles by (ID, child number), which SINK_WIND_SPAWN gives to several spawned particles at once: the unique-key check would stop the run at every catalogue"
-#endif
 #if (defined(BOX_SPATIAL_DIMENSION) && (BOX_SPATIAL_DIMENSION < 3)) || defined(ONEDIM) || defined(TWODIMS)
 #error "SUBFIND_HBT works in three dimensions: its unbinding potential and spherical-overdensity masses are three-dimensional"
 #endif
@@ -1307,15 +1304,6 @@
 #if defined(BOX_LONG_X) || defined(BOX_LONG_Y) || defined(BOX_LONG_Z) || defined(BOX_SHEARING) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
 #error "SUBFIND_HBT wraps separations in a cubic periodic box or not at all: it does not handle long, shearing, reflecting or outflow boxes"
 #endif
-#endif
-/* SUBFIND_HBT's fields, appended to existing member lines of particle_data.h and global_data_all_struct.h (no line moves without the
-   flag); function-like, so prepare-config.perl does not list them among the effective options of compile_time_info.cc */
-#ifdef SUBFIND_HBT
-#define HBT_PARTICLE_FIELDS() MyDouble HBTSnapSoftening; /* snapshot run (RestartFlag 3): the run's gravitational kernel radius, for SUBFIND_HBT */
-#define HBT_GLOBAL_FIELDS() double TimeBetOnTheFlySubfind, TimeNextOnTheFlySubfind; /* catalogue-only outputs of SUBFIND_HBT (0: none; a factor in comoving runs) */
-#else
-#define HBT_PARTICLE_FIELDS()
-#define HBT_GLOBAL_FIELDS()
 #endif
 
 /* a particle whose tree walk is skipped advances the tree and direct-sum part of its gravity with the jerk. Forces added to GravAccel after the gravity call (drag and

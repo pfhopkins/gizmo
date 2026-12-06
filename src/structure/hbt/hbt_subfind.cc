@@ -894,7 +894,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
     gizmo_exit_bad_stop_if_requested("hbt_subfind:write");   /* all tasks: a failure of the output on task 0 ends the run here */
 }
 
-/* ---------- entry points of the hooks (hbt_hooks.h) ---------- */
+/* ---------- entry points called from begrun, init, run, read_ic and fof (declared in proto.h) ---------- */
 
 /* read_parameter_file: DesLinkNgb and the catalogue-only cadence */
 void hbt_check_parameters(void)

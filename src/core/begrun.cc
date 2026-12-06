@@ -459,7 +459,10 @@ void begrun(void)
         All.TwoTemp_ShockElectronFraction = all.TwoTemp_ShockElectronFraction;
 #endif
 
-        All.OutputListOn = all.OutputListOn; HBT_HOOK_RESTART_PARAMS
+        All.OutputListOn = all.OutputListOn;
+#ifdef SUBFIND_HBT
+        hbt_restart_parameters(all.TimeBetOnTheFlySubfind);
+#endif
         All.CourantFac = all.CourantFac;
         
         All.OutputListLength = all.OutputListLength;
@@ -642,7 +645,10 @@ void begrun(void)
 
   char contfname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
   snprintf(contfname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%scont", All.OutputDir);
-  unlink(contfname); HBT_HOOK_START_INDEX
+  unlink(contfname);
+#ifdef SUBFIND_HBT
+  hbt_index_start();
+#endif
   open_outputfiles();
 
 #ifdef PMGRID
@@ -2164,7 +2170,10 @@ void read_parameter_file(char *fname)
 
         strcpy(tag[nt], "TreeUpdateFullSweep_ActiveFraction");
         addr[nt] = &All.TreeUpdateFullSweep_ActiveFraction;
-        id[nt++] = REAL; HBT_HOOK_PARAM_TAGS
+        id[nt++] = REAL;
+#ifdef SUBFIND_HBT
+        strcpy(tag[nt], "TimeBetOnTheFlySubfind"); addr[nt] = &All.TimeBetOnTheFlySubfind; id[nt++] = REAL;
+#endif
 
 
 #if defined(SUBFIND) || defined(SUBFIND_HBT)
@@ -3253,7 +3262,10 @@ void read_parameter_file(char *fname)
                 if(strcmp("NumFilesPerSnapshot",tag[i])==0) {*((int *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to single-file snapshots (=%d) \n",tag[i],alternate_tag[i],All.NumFilesPerSnapshot); continue;}
                 if(strcmp("SnapFormat",tag[i])==0) {*((int *)addr[i])=3; printf("Tag %s (%s) not set in parameter file: defaulting to standard hdf5 snapshot format (=%d) \n",tag[i],alternate_tag[i],All.SnapFormat); continue;}
                 if(strcmp("RestartFile",tag[i])==0) {strcpy((char *)addr[i],"restart"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'restart' \n",tag[i],alternate_tag[i]); continue;}
-                if(strcmp("SnapshotFileBase",tag[i])==0) {strcpy((char *)addr[i],"snapshot"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'snapshot' \n",tag[i],alternate_tag[i]); continue;} HBT_HOOK_PARAM_DEFAULTS
+                if(strcmp("SnapshotFileBase",tag[i])==0) {strcpy((char *)addr[i],"snapshot"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'snapshot' \n",tag[i],alternate_tag[i]); continue;}
+#ifdef SUBFIND_HBT
+                if(strcmp("TimeBetOnTheFlySubfind",tag[i])==0) {*((double *)addr[i]) = 0; printf("Tag %s (%s) not set in parameter file: defaulting to 0 (subhalo catalogues at snapshots only) \n", tag[i], alternate_tag[i]); continue;}
+#endif
                 if(All.ComovingIntegrationOn==0)
                 {
                     if(strcmp("TimeBegin",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: since this is a non-cosmological simulation, defaulting to assume time starts at t = %g \n",tag[i],alternate_tag[i],All.TimeBegin); continue;}
@@ -3716,7 +3728,10 @@ void read_parameter_file(char *fname)
     if((All.ErrTolIntAccuracy<=0)||(All.ErrTolIntAccuracy>0.05))
     {
         if(ThisTask==0) {printf("ErrTolIntAccuracy must be >0 and <0.05 to ensure stability \n");} endrun(1);
-    } HBT_HOOK_PARAM_CHECKS
+    }
+#ifdef SUBFIND_HBT
+    hbt_check_parameters();
+#endif
     if((All.ErrTolTheta<=0.1)||(All.ErrTolTheta>=0.9))
     {
         if(ThisTask==0) {printf("ErrTolTheta must be >0.1 and <0.9 to ensure stability \n");} endrun(1);

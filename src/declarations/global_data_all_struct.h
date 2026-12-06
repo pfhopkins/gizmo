@@ -198,7 +198,10 @@ struct global_data_all_processes
   int HighestOccupiedTimeBin;
 
   /* parameters determining output frequency */
-  int SnapshotFileCount;	/*!< number of snapshot that is written next */ HBT_GLOBAL_FIELDS()
+  int SnapshotFileCount;	/*!< number of snapshot that is written next */
+#ifdef SUBFIND_HBT
+  double TimeBetOnTheFlySubfind, TimeNextOnTheFlySubfind; /*!< catalogue-only outputs of SUBFIND_HBT (0: none; a factor in comoving runs) */
+#endif
   double TimeBetSnapshot,	/*!< simulation time interval between snapshot files */
     TimeOfFirstSnapshot,	/*!< simulation time of first snapshot files */
     CpuTimeBetRestartFile,	/*!< cpu-time between regularly generated restart files */

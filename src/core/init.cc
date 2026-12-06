@@ -185,7 +185,10 @@ void init(void)
 #ifdef BOX_PERIODIC
     if(All.ComovingIntegrationOn) {check_omega();}
 #endif
-    All.TimeLastStatistics = All.TimeBegin - All.TimeBetStatistics; HBT_HOOK_INIT_CADENCE
+    All.TimeLastStatistics = All.TimeBegin - All.TimeBetStatistics;
+#ifdef SUBFIND_HBT
+    All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.TimeBegin * All.TimeBetOnTheFlySubfind : All.TimeBegin + All.TimeBetOnTheFlySubfind;
+#endif
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
     All.TimeNextOnTheFlyFoF = All.TimeBegin;
 #endif
@@ -627,7 +630,9 @@ void init(void)
 #ifdef PMGRID
     All.PM_Ti_endstep = All.PM_Ti_begstep = 0;
 #endif
-    HBT_HOOK_INIT_SNAPSOFT_SAVE
+#ifdef SUBFIND_HBT
+    hbt_snapshot_softening(0);
+#endif
     for(i = 0; i < N_gas; i++)	/* initialize gas/fluid cell properties */
     {
         CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
@@ -1082,7 +1087,10 @@ void init(void)
 #endif
 
 
-    /* HELLO! This here is where you should insert custom code for hard-wiring the ICs of various test problems */ HBT_HOOK_INIT_SNAPSOFT
+    /* HELLO! This here is where you should insert custom code for hard-wiring the ICs of various test problems */
+#ifdef SUBFIND_HBT
+    hbt_snapshot_softening(1);
+#endif
 
 
 
