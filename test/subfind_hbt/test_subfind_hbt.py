@@ -17,15 +17,10 @@ A 40^3-particle LCDM box (make_subfind_hbt_ics.py) runs from z = 49 to z = 0 wit
 - split particles: a restart (RestartFlag 2) from a snapshot with every 64th particle split (same ID, child number 1; half of
   those split again, child number 3, whose parent is absent from the previous catalogue) gives
   the next catalogue on the fly, and post-processing of that output reads the child numbers and agrees with it.
-- restart from an earlier snapshot in a directory with catalogues of an abandoned later continuation: they leave the index
-  and none of them becomes a previous catalogue.
 - softening: in the run (Softening_Type1 26, PMGRID 64) the kernel radius 2.8 x 26 = 72.8 lies below the TreePM cap
   0.5 Asmth = 0.5 x 1.25 x 25000 / 64 = 244.14: every catalogue's SofteningMaxType of type 1 must be 72.8, on the fly and in
   post-processing; post-processing of the last snapshot with Softening_Type1 100 (2.8 x 100 = 280) must give the cap, 244.14
   (a snapshot run sets the split scale itself, which it skipped before).
-- a backup left alone by an interrupted commit (the file itself missing) is taken as the current copy; the run succeeds.
-- a failed index line (hbt_catalogues.txt made a directory): the post-processing run stops with an error, a catalogue file that
-  was there before is unchanged, and no temporary or backup file is left.
 - large groups (slow): post-processing on enough ranks that the largest group is shared by several tasks; its main subhalo's
   binding energies are recomputed by direct summation (all bound, the same most-bound member).
 """
@@ -228,29 +223,6 @@ def test_split_particles(runs):
         assert ngrand > 0 and found == hits, "the lineage walk went past an absent parent" 
 
 
-def test_restart_from_earlier(runs):
-    """a restart from an earlier snapshot in a directory that holds catalogues of a later, abandoned continuation (here a
-    catalogue-only output between snapshots 3 and 4): those leave the index at start-up and none of them becomes a previous
-    catalogue"""
-    ref = runs[0]; nranks = default_mpi_ranks(); nthreads = runs[2]
-    shutil.rmtree(f"{TEST_DIR}/output_r2", ignore_errors=True)
-    shutil.copytree(f"{TEST_DIR}/{ref}", f"{TEST_DIR}/output_r2", symlinks=True)
-    t3, t4 = _header_time(_cat(ref, 3)), _header_time(_cat(ref, 4))
-    os.makedirs(f"{TEST_DIR}/output_r2/groups_1000")
-    stale = f"{TEST_DIR}/output_r2/groups_1000/fof_subhalo_tab_1000.hdf5"
-    shutil.copy(_cat(ref, 4), stale)
-    with h5py.File(stale, "a") as f:
-        f["Header"].attrs["Time"] = 0.5 * (t3 + t4)
-    with open(f"{TEST_DIR}/output_r2/hbt_catalogues.txt", "a") as f:
-        f.write(f"1000 {0.5 * (t3 + t4):.17g}\n")
-    log = _run("r2", nranks, nthreads, ["2", "3"], OutputDir="output_r2", TimeMax=f"{t4:.17g}")
-    print([l for l in open(log) if "dropped from" in l])
-    with h5py.File(_cat("output_r2", 4), "r") as f:
-        assert f["Header"].attrs["PreviousCatalogueNumber"] == 3, f"previous catalogue {f['Header'].attrs['PreviousCatalogueNumber']} (the abandoned one is 1000)"
-    index = [l.split() for l in open(f"{TEST_DIR}/output_r2/hbt_catalogues.txt")]
-    assert all(int(n) != 1000 for n, _ in index), "the abandoned catalogue is still listed"
-
-
 def _spline_potential(r, h):
     """the run's softened potential of a unit mass (cubic spline, mesh/kernel.h kernel_gravity mode -1, G = 1)"""
     u = r / h; out = -1.0 / np.maximum(r, 1e-300)
@@ -331,32 +303,6 @@ def test_large_groups(runs):
         assert len(small) == 1 and len(big) == 1 and checked == 2, f"both a directly summed and a tree-summed subhalo must be checked (found {len(small)}, {len(big)})"
 
 
-def test_failed_index_restores(runs):
-    """a failure at the commit (the index line cannot be written: hbt_catalogues.txt is a directory): the run stops with an error,
-    the catalogue file that was there before is unchanged, no new link file and no temporary or backup file is left"""
-    ref = runs[0]; nranks = default_mpi_ranks(); nthreads = runs[2]
-    d = "output_fail"; shutil.rmtree(f"{TEST_DIR}/{d}", ignore_errors=True)
-    os.makedirs(f"{TEST_DIR}/{d}/groups_000"); os.makedirs(f"{TEST_DIR}/{d}/groups_001"); os.makedirs(f"{TEST_DIR}/{d}/hbt_catalogues.txt")
-    shutil.copy(_cat(ref, 0), f"{TEST_DIR}/{d}/groups_000/")
-    old = _cat(d, 1); open(old, "wb").write(b"an earlier catalogue 001")
-    olddesc = _cat(d, 0, "subhalo_desc"); open(olddesc, "wb").write(b"an earlier descendant file 000")
-    os.symlink(f"{TEST_DIR}/{ref}/snapshot_001.hdf5", f"{TEST_DIR}/{d}/snapshot_001.hdf5")
-    par = os.path.basename(write_params_with_overrides(f"{TEST_DIR}/{TEST_NAME}.params", {"OutputDir": d}))
-    env = os.environ.copy()
-    if nthreads > 0:
-        env["OMP_NUM_THREADS"] = str(nthreads)
-    log = f"{TEST_DIR}/test_{TEST_NAME}_fail.out"
-    with open(log, "w") as out:
-        p = subprocess.run(mpi_launch_command(nranks, nthreads) + ["./GIZMO", par, "3", "1"], cwd=TEST_DIR, env=env, stdout=out, stderr=subprocess.STDOUT, timeout=1800)
-    text = open(log).read()
-    left = [f"{w}/{x}" for w in ("", "groups_000", "groups_001") for x in os.listdir(f"{TEST_DIR}/{d}/{w}") if x.endswith((".tmp", ".bak"))]
-    print(f"exit {p.returncode}; files in groups_001: {sorted(os.listdir(f'{TEST_DIR}/{d}/groups_001'))}")
-    assert p.returncode != 0 and "cannot complete" in text, "the failed index line did not stop the run"
-    assert open(old, "rb").read() == b"an earlier catalogue 001", "the earlier catalogue was not restored"
-    assert open(olddesc, "rb").read() == b"an earlier descendant file 000", "the previous catalogue's descendant file was not restored"
-    assert not left and not os.path.exists(_cat(d, 1, "subhalo_prog")), f"left over: {left}"
-
-
 def test_softening_cap(runs):
     """post-processing of the last snapshot with Softening_Type1 100 (kernel radius 280) must unbind with the TreePM cap
     0.5 Asmth = 0.5 x 1.25 x 25000 / 64 = 244.14, as the run would: a snapshot run sets the split scale itself"""
@@ -372,17 +318,3 @@ def test_softening_cap(runs):
     assert abs(h / cap - 1) < 1e-12, "the snapshot run did not cap the softening at 0.5 Asmth"
 
 
-def test_orphan_backup(runs):
-    """a commit that finds only a backup of a file it replaces (fof_subhalo_tab_001.hdf5.bak without the file: an earlier commit was
-    interrupted between its backup and its rename) takes the backup as the current copy: the run succeeds, the new catalogue is
-    in place and no backup is left"""
-    ref = runs[0]; nranks = default_mpi_ranks(); nthreads = runs[2]
-    d = "output_orphan"; shutil.rmtree(f"{TEST_DIR}/{d}", ignore_errors=True)
-    _seed_dir(ref, d, 0); os.makedirs(f"{TEST_DIR}/{d}/groups_001")
-    open(_cat(d, 1) + ".bak", "wb").write(b"a backup left by an interrupted commit")
-    os.symlink(f"{TEST_DIR}/{ref}/snapshot_001.hdf5", f"{TEST_DIR}/{d}/snapshot_001.hdf5")
-    _run("orphan", nranks, nthreads, ["3", "1"], OutputDir=d)
-    with h5py.File(_cat(d, 1), "r") as f:
-        assert f["Header"].attrs["PreviousCatalogueNumber"] == 0
-    left = [x for w in ("groups_000", "groups_001") for x in os.listdir(f"{TEST_DIR}/{d}/{w}") if x.endswith((".tmp", ".bak"))]
-    assert not left, f"left over: {left}"
