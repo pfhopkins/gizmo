@@ -1052,6 +1052,17 @@ extern "C" int gpu_moment_refresh(int active_root_node)
 #endif
 
         Kokkos::fence();
+    } else {
+        /* First direct call: one copy at the staged path's copy point, so the HIP runtime opens its copy queue before the
+           staging streams exist, as it does on the staged path; otherwise it opens one more (~133 MB host memory per rank). */
+        static bool queue_warmed = false;
+        if(!queue_warmed) {
+            Kokkos::View<int*, MrMemSpace> src("mr_queue_warmup_src", 1);
+            Kokkos::View<int*, GIZMO_KOKKOS_SHARED_SPACE> dst("mr_queue_warmup_dst", 1);
+            Kokkos::deep_copy(dst, src);
+            Kokkos::fence();
+            queue_warmed = true;
+        }
     }
 
     /* ---------------- AoS write-back ---------------------------------- */
