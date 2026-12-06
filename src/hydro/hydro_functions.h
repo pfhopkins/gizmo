@@ -76,6 +76,11 @@ struct hydro_row_precomp hydro_row_precomp_init(const struct INPUT_STRUCT_NAME &
         p.tau_c_i[k] = rho_a3inv * local.Rad_Kappa[k];
     }
 #endif
+#ifdef COSMIC_RAY_FLUID
+    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+        p.cr_inv_gamma_m1[k] = 1.0 / (GAMMA_COSMICRAY(k) - 1.);
+    }
+#endif
     return p;
 }
 
@@ -506,15 +511,18 @@ void hydro_accumulate_neighbor(
         face_area_dot_vel_val = face_area_dot_vel;
 #endif
         const double *cr_pressure_j_ptr = nullptr;
+        const double *cr_inv_gamma_m1_ptr = nullptr;
 #ifdef COSMIC_RAY_FLUID
         cr_pressure_j_ptr = CosmicRayPressure_j;
+        cr_inv_gamma_m1_ptr = precomp.cr_inv_gamma_m1;
 #endif
         cosmic_ray_diffusion_compute_pair(local, j, P, CellP, VelPred_j, kernel,
                                           Face_Area_Vec, Face_Area_Norm, V_i, V_j,
                                           Particle_Size_i, Particle_Size_j,
                                           face_vel_i, face_vel_j,
                                           face_area_dot_vel_val, riemann_S_M_val,
-                                          cr_pressure_j_ptr, bhat, dt_hydrostep, Fluxes, out);
+                                          cr_pressure_j_ptr, bhat, dt_hydrostep, Fluxes, out,
+                                          cr_inv_gamma_m1_ptr);
     }
     {
         const double *tau_c_i_ptr = nullptr;
@@ -697,8 +705,11 @@ struct transport_substep_local {
 #endif
 #ifdef COSMIC_RAY_FLUID
     MyDouble CosmicRayPressure[N_CR_PARTICLE_BINS];
+    double CosmicRayScalar[N_CR_PARTICLE_BINS];
+    double CR_inv_gamma_m1[N_CR_PARTICLE_BINS];
     MyDouble CosmicRayDiffusionCoeff[N_CR_PARTICLE_BINS];
     Vec3<MyDouble> CosmicRayFlux[N_CR_PARTICLE_BINS];
+    Vec3<double> CosmicRayFluxPhys[N_CR_PARTICLE_BINS];
 #ifdef CRFLUID_EVOLVE_SPECTRUM
     MyDouble CR_number_to_energy_ratio[N_CR_PARTICLE_BINS];
 #endif
@@ -765,7 +776,8 @@ void hydro_accumulate_neighbor_substep_cached(
             Face_Area_Vec, geom.Face_Area_Norm, V_i, V_j,
             Particle_Size_i, geom.Particle_Size_j,
             geom.half_dfvel, 0.0, 0.0, 0.0,
-            CosmicRayPressure_j, zero_bhat, dt_hydrostep, nullptr, out);
+            CosmicRayPressure_j, zero_bhat, dt_hydrostep, nullptr, out,
+            local.CR_inv_gamma_m1);
     }
 #endif
 #ifdef RT_SOLVER_EXPLICIT

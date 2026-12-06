@@ -110,6 +110,9 @@ struct hydro_row_precomp {
 #if defined(RT_SOLVER_EXPLICIT) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_EVOLVE_INTENSITIES) || !defined(RT_ENHANCED_NUMERICAL_DIFFUSION))
     double tau_c_i[N_RT_FREQ_BINS];
 #endif
+#ifdef COSMIC_RAY_FLUID
+    double cr_inv_gamma_m1[N_CR_PARTICLE_BINS];
+#endif
 };
 
 /* With per-cell transport sub-step levels the rows of the sub-steps' shared list are sorted by how often each cell

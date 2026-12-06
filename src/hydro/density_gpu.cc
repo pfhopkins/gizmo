@@ -282,10 +282,15 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #endif
 #endif
 #ifdef COSMIC_RAY_FLUID
+                const double cr_inv_V_i_phys = (local.Mass > 0 && kc[ii].Density > 0)
+                                               ? (All.cf_a3inv * (double)kc[ii].Density / (double)local.Mass) : 0.0;
                 for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
                     local.CosmicRayPressure[k] = Get_Gas_CosmicRayPressure(ii, k, kc);
+                    local.CosmicRayScalar[k] = local.CosmicRayPressure[k] * All.cf_a3inv;
+                    local.CR_inv_gamma_m1[k] = 1.0 / (GAMMA_COSMICRAY(k) - 1.);
                     local.CosmicRayDiffusionCoeff[k] = kc[ii].CosmicRayDiffusionCoeff[k];
                     local.CosmicRayFlux[k] = kc[ii].CosmicRayFluxPred[k];
+                    local.CosmicRayFluxPhys[k] = local.CosmicRayFlux[k] * cr_inv_V_i_phys;
 #ifdef CRFLUID_EVOLVE_SPECTRUM
                     local.CR_number_to_energy_ratio[k] = kc[ii].CosmicRay_Number_in_Bin[k] / (kc[ii].CosmicRayEnergy[k] + MIN_REAL_NUMBER);
                     local.CR_number_to_energy_ratio[k] *= kc[ii].Flux_Number_to_Energy_Correction_Factor[k];
