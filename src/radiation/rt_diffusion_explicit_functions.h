@@ -178,6 +178,8 @@ void rt_diffusion_explicit_compute_pair_impl(
     const double rho_j_phys = CellP[j].Density * All.cf_a3inv;
 #if !defined(RT_M1_SECONDORDER) && defined(RT_ENHANCED_NUMERICAL_DIFFUSION) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     const double v_dot_A = dot(Face_Area_Vec, rsol_v_frame);
+#endif
+#ifdef RT_ENHANCED_NUMERICAL_DIFFUSION
     const double two_c_L = 2.0 * c_light_eff * L_min;
 #endif
 #ifdef RT_M1_SECONDORDER
@@ -211,34 +213,12 @@ void rt_diffusion_explicit_compute_pair_impl(
         double cmag = 0., thold_hll_z;
         double kappa_i = local.RT_DiffusionCoeff[k_freq];
 #if !defined(RT_M1_SECONDORDER) && defined(RT_ENHANCED_NUMERICAL_DIFFUSION) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-        /* Fast exact-algebra path for first-order M1 with RT_ENHANCED_NUMERICAL_DIFFUSION
-         * and gradient-based Eddington tensor: hoists v_dot_A out of the band loop and
-         * bypasses the kappa_j division whenever 0.5*(kappa_i + kappa_j)/L_min >= c_light_eff
-         * (optically thin ISM/CGM). */
         cmag = 0.5 * (dot(Face_Area_Vec, local.Rad_Flux[k_freq]) * inv_V_i_phys
                     + dot(Face_Area_Vec, CellP[j].Rad_Flux_Pred[k_freq]) * inv_V_j_phys
                     - v_dot_A * (scalar_i + scalar_j));
-        double hlle_wtfac_u = 0.5;
-        const double denom_j = 1.e-45 + CellP[j].Rad_Kappa[k_freq] * rho_j_phys;
-        const double fl_c = CellP[j].flux_limiter(k_freq) * c_light_eff;
-        double v_eff_touse;
-        if(kappa_i >= two_c_L && denom_j > 0.0 && fl_c >= 0.0 && isfinite(denom_j) && isfinite(fl_c)) {
-            v_eff_touse = c_light_eff;
-        } else if(kappa_i >= 0.0 && denom_j > 0.0 && fl_c >= 0.0 && isfinite(kappa_i) && isfinite(denom_j) && isfinite(fl_c)
-                  && fl_c >= (two_c_L - kappa_i) * denom_j) {
-            v_eff_touse = c_light_eff;
-        } else {
-            double kappa_j = fl_c / denom_j;
-            v_eff_touse = DMIN(c_light_eff, 0.5 * (kappa_i + kappa_j) * inv_L_min);
-        }
-        double c_hll = DMIN(half_dfvel + v_eff_touse, c_light_eff);
-        const double renormerFAC = 1.0;
-        (void)tau_c_i;
 #else
         Vec3<double> flux_i = local.Rad_Flux[k_freq] * inv_V_i_phys - rsol_v_frame * scalar_i;
         Vec3<double> flux_j = CellP[j].Rad_Flux_Pred[k_freq] * inv_V_j_phys - rsol_v_frame * scalar_j;
-        double kappa_j = CellP[j].flux_limiter(k_freq) * c_light_eff / (1.e-45 + CellP[j].Rad_Kappa[k_freq] * rho_j_phys);
-        double kappa_ij = 0.5 * (kappa_i + kappa_j);
 
 #ifdef RT_M1_SECONDORDER
         double grad_norm = 0, face_dot_flux = 0;
@@ -278,6 +258,7 @@ void rt_diffusion_explicit_compute_pair_impl(
         cmag = dot(Face_Area_Vec, 0.5 * flux_i + 0.5 * flux_j);
 #endif
 #endif
+#endif /* hoisted v_dot_A cmag when flux_i/flux_j are not needed */
         double hlle_wtfac_u = 0.5;
 #if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         double hlle_wtfac_f = 0.5;
@@ -302,12 +283,29 @@ void rt_diffusion_explicit_compute_pair_impl(
 #endif
 #endif
 
-        double v_eff_touse = DMIN(c_light_eff, kappa_ij * inv_L_min);
-        double c_hll = DMIN(half_dfvel + v_eff_touse, c_light_eff);
 #ifdef RT_ENHANCED_NUMERICAL_DIFFUSION
+        /* Bypass the kappa_j division when 0.5*(kappa_i + kappa_j)/L_min >= c_light_eff
+         * (optically thin ISM/CGM). */
+        const double denom_j = 1.e-45 + CellP[j].Rad_Kappa[k_freq] * rho_j_phys;
+        const double fl_c = CellP[j].flux_limiter(k_freq) * c_light_eff;
+        double v_eff_touse;
+        if(kappa_i >= two_c_L && denom_j > 0.0 && fl_c >= 0.0 && isfinite(denom_j) && isfinite(fl_c)) {
+            v_eff_touse = c_light_eff;
+        } else if(kappa_i >= 0.0 && denom_j > 0.0 && fl_c >= 0.0 && isfinite(kappa_i) && isfinite(denom_j) && isfinite(fl_c)
+                  && fl_c >= (two_c_L - kappa_i) * denom_j) {
+            v_eff_touse = c_light_eff;
+        } else {
+            double kappa_j = fl_c / denom_j;
+            v_eff_touse = DMIN(c_light_eff, 0.5 * (kappa_i + kappa_j) * inv_L_min);
+        }
+        double c_hll = DMIN(half_dfvel + v_eff_touse, c_light_eff);
         const double renormerFAC = 1.0;
         (void)tau_c_i;
 #else
+        double kappa_j = CellP[j].flux_limiter(k_freq) * c_light_eff / (1.e-45 + CellP[j].Rad_Kappa[k_freq] * rho_j_phys);
+        double kappa_ij = 0.5 * (kappa_i + kappa_j);
+        double v_eff_touse = DMIN(c_light_eff, kappa_ij * inv_L_min);
+        double c_hll = DMIN(half_dfvel + v_eff_touse, c_light_eff);
         double tau_c_j = Particle_Size_j * CellP[j].Rad_Kappa[k_freq] * rho_j_phys;
         double hll_corr = 1. / (1. + 1.5 * DMAX(tau_c_i[k_freq], tau_c_j));
         double q = 0.5 * c_hll * (kernel_ptr->r * All.cf_atime) / fabs(MIN_REAL_NUMBER + kappa_ij);
@@ -331,7 +329,6 @@ void rt_diffusion_explicit_compute_pair_impl(
         d_scalar = d_scalar_hll;
 #endif
 #endif
-#endif /* fast first-order M1 + RT_ENHANCED_NUMERICAL_DIFFUSION + RT_COMPGRAD_EDDINGTON_TENSOR */
 
         double f_direct = -Face_Area_Norm * c_hll * d_scalar * renormerFAC;
         double f_direct_max = fabs(d_scalar) * f_direct_max_prefac;

@@ -246,8 +246,8 @@ static inline int domain_tiny_rule_allows_split(long long count) {return (g_doma
 #ifndef LIGHT_REPARTITION_LEAF_SHARE_LIMIT
 #if defined(TRANSPORT_SUBCYCLE) || (defined(DOMAIN_TIMEBINS) && (DOMAIN_TIMEBINS == 1))
 /* With transport subcycling or active-timebin weighting (DOMAIN_TIMEBINS=1), an indivisible
-   top leaf carrying >4x fair share drives large treeimbal/tsub_sync (~125 s on LS6 m11i a1,
-   ~10-17 s/epoch on a3r vs ~1.5 s for a full rebuild); overridable at compile time. */
+   over-weighted top leaf serializes transport sub-step and active-bin sync barriers; a lower
+   share limit lets a full rebuild run sooner. Overridable at compile time. */
 #define LIGHT_REPARTITION_LEAF_SHARE_LIMIT 4.0
 #else
 #define LIGHT_REPARTITION_LEAF_SHARE_LIMIT 20.0

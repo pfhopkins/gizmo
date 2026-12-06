@@ -76,7 +76,7 @@ struct hydro_row_precomp hydro_row_precomp_init(const struct INPUT_STRUCT_NAME &
         p.tau_c_i[k] = rho_a3inv * local.Rad_Kappa[k];
     }
 #endif
-#ifdef COSMIC_RAY_FLUID
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM)
     for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
         p.cr_inv_gamma_m1[k] = 1.0 / (GAMMA_COSMICRAY(k) - 1.);
     }
@@ -514,7 +514,9 @@ void hydro_accumulate_neighbor(
         const double *cr_inv_gamma_m1_ptr = nullptr;
 #ifdef COSMIC_RAY_FLUID
         cr_pressure_j_ptr = CosmicRayPressure_j;
+#ifdef CRFLUID_EVOLVE_SPECTRUM
         cr_inv_gamma_m1_ptr = precomp.cr_inv_gamma_m1;
+#endif
 #endif
         cosmic_ray_diffusion_compute_pair(local, j, P, CellP, VelPred_j, kernel,
                                           Face_Area_Vec, Face_Area_Norm, V_i, V_j,
@@ -704,13 +706,11 @@ struct transport_substep_local {
 #endif
 #endif
 #ifdef COSMIC_RAY_FLUID
-    MyDouble CosmicRayPressure[N_CR_PARTICLE_BINS];
     double CosmicRayScalar[N_CR_PARTICLE_BINS];
-    double CR_inv_gamma_m1[N_CR_PARTICLE_BINS];
     MyDouble CosmicRayDiffusionCoeff[N_CR_PARTICLE_BINS];
-    Vec3<MyDouble> CosmicRayFlux[N_CR_PARTICLE_BINS];
     Vec3<double> CosmicRayFluxPhys[N_CR_PARTICLE_BINS];
 #ifdef CRFLUID_EVOLVE_SPECTRUM
+    double CR_inv_gamma_m1[N_CR_PARTICLE_BINS];
     MyDouble CR_number_to_energy_ratio[N_CR_PARTICLE_BINS];
 #endif
 #endif
@@ -777,7 +777,11 @@ void hydro_accumulate_neighbor_substep_cached(
             Particle_Size_i, geom.Particle_Size_j,
             geom.half_dfvel, 0.0, 0.0, 0.0,
             CosmicRayPressure_j, zero_bhat, dt_hydrostep, nullptr, out,
+#ifdef CRFLUID_EVOLVE_SPECTRUM
             local.CR_inv_gamma_m1);
+#else
+            nullptr);
+#endif
     }
 #endif
 #ifdef RT_SOLVER_EXPLICIT

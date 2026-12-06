@@ -119,20 +119,17 @@ void cosmic_ray_diffusion_compute_pair_impl(
                                          : (1.0 / (GAMMA_COSMICRAY(k_CRegy) - 1.));
 
                 double cmag = 0., flux_norm_sq = 0.;
-                if constexpr (CachedMode) {
-                    for(int k=0; k<3; k++) {
-                        double flux_ij = 0.5 * (local.CosmicRayFluxPhys[k_CRegy][k]
-                                              + CellP[j].CosmicRayFluxPred[k_CRegy][k] * inv_V_j_phys);
-                        flux_norm_sq += flux_ij * flux_ij;
-                        cmag += Face_Area_Vec[k] * flux_ij;
+                for(int k=0; k<3; k++) {
+                    double flux_i_k;
+                    if constexpr (CachedMode) {
+                        flux_i_k = local.CosmicRayFluxPhys[k_CRegy][k];
+                    } else {
+                        flux_i_k = local.CosmicRayFlux[k_CRegy][k] * inv_V_i_phys;
                     }
-                } else {
-                    for(int k=0; k<3; k++) {
-                        double flux_ij = 0.5 * (local.CosmicRayFlux[k_CRegy][k] * inv_V_i_phys
-                                              + CellP[j].CosmicRayFluxPred[k_CRegy][k] * inv_V_j_phys); /* predicted, like local.CosmicRayFlux: both sides of the face must see the same pair */
-                        flux_norm_sq += flux_ij * flux_ij;
-                        cmag += Face_Area_Vec[k] * flux_ij;
-                    }
+                    double flux_ij = 0.5 * (flux_i_k
+                                          + CellP[j].CosmicRayFluxPred[k_CRegy][k] * inv_V_j_phys); /* predicted, like local.CosmicRayFlux: both sides of the face must see the same pair */
+                    flux_norm_sq += flux_ij * flux_ij;
+                    cmag += Face_Area_Vec[k] * flux_ij;
                 }
 
                 double cr_m1_speed_touse = CRFLUID_REDUCED_C_CODE(k_CRegy);
@@ -174,7 +171,7 @@ void cosmic_ray_diffusion_compute_pair_impl(
                 double renormerFAC = 0.0;
                 if(flux_norm_sq > 0.0 && kappa_i > 0.0 && kappa_j > 0.0) {
                     /* For kappa_ij > 1e-18, MIN_REAL_NUMBER (1e-37) + kappa_ij == kappa_ij
-                     * bit-for-bit in IEEE-754 double, so reusing inv_kappa_ij is exact. */
+                     * in IEEE-754 double, so reusing inv_kappa_ij matches to roundoff. */
                     const double q_raw = (kappa_ij > 1.e-18)
                                          ? (0.5 * c_hll * r_phys * inv_kappa_ij)
                                          : (0.5 * c_hll * r_phys / (MIN_REAL_NUMBER + kappa_ij));
