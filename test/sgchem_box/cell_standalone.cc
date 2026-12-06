@@ -34,6 +34,10 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *) { return st
 extern "C" void gizmo_gpu_free_device(void *p) { std::free(p); }
 extern "C" void gizmo_gpu_copy_to_device(void *dst, const void *src, size_t nbytes) { if (nbytes) std::memcpy(dst, src, nbytes); }
 void sgchem_set_device_data(const struct SGChemDeviceData *) {}
+// GPU builds compile chem_gizmo_backend.cc with the GPU compiler (src/Makefile, GPU_OBJS since PR #227); through
+// declarations/gpu_all_mirror.h it then registers its per-TU All mirror with gizmo_register_all_device_mirror, which is
+// defined in cooling/cooling.cc, not linked here. This program reads no device mirror: the registration is a no-op.
+extern "C" void gizmo_register_all_device_mirror(struct global_data_all_processes *) {}
 
 int main(int argc, char **argv)
 {
