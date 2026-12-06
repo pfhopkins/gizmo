@@ -1180,7 +1180,7 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     double u_step_fac = 1.1;
     int bracket_iter = 0, skip_rootfind = 0;
     while(du_net_upper * du_net_lower > 0 && bracket_iter<MAXITER){
-        if((u_lower <= u_min) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
+        if((u_lower <= u_min) && isfinite(u_lower) && isfinite(u_upper) && isfinite(du_net_lower) && isfinite(du_net_upper) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
         if(solve_in_log) {
             const double log_step = log(u_step_fac);
             x_upper += log_step;
@@ -2686,9 +2686,16 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
             }
         }
 
+        if(!isfinite(root_x_a) || !isfinite(root_x_b) || !isfinite(root_f_a) || !isfinite(root_f_b)) {
+            PRINT_WARNING("ERROR: Non-finite endpoints in H_2 molecular fraction solver for particle %lld (x_a=%g x_b=%g f_a=%g f_b=%g)\n",
+                          (long long)(long long)i, root_x_a, root_x_b, root_f_a, root_f_b);
+            endrun(234528);
+            return;
+        }
         if(root_f_a * root_f_b < 0){
             // specify desired relative error in fH2 and call the rootfinder
             BrentRootfindResult rfr = brent_rootfind(molecfrac_root_fn, root_x_a, root_x_b, root_f_a, root_f_b, 1e-3, 0., MAXITER);
+            if(gizmo_gpu_device_has_error()) { return; }
             fH2 = rfr.x;
             if(rfr.iter > MAXITER) { PRINT_WARNING("WARNING: Particle %lld did not converge to desired H_2 abundance tolerance\n",(long long)(long long)i); }
         } else { // must be at 0 or 1 within machine precision of solution but not bracketing - choose the closer bracketing value of 0 or 1

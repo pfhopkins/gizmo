@@ -1053,7 +1053,7 @@ void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data
                        (unsigned long long) pp[i].ID, cell[i].CompositionType, aneos_mat, aneos_rho_cgs, aneos_u_cgs, aneos_report.n_roots,
                        aneos_report.logT_lo, aneos_report.logT_hi);
                 endrun((aneos_report.n_roots == 0) ? 920910 : 920911);
-                break;
+                return;
             }
             /* The cell's CompositionType names a material whose table was never
                loaded: a setup error, and the same for every cell of that type, so

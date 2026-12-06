@@ -224,6 +224,13 @@ BrentRootfindResult brent_rootfind(F&& func,
         }
 
         f_new = func(x_new);
+        if(!isfinite(x_new) || !isfinite(f_new)) {
+            PRINT_WARNING("ERROR: Non-finite trial in brent_rootfind. x_new=%g f_new=%g x_a=%g x_b=%g\n",
+                          x_new, f_new, x_a, x_b);
+            endrun(234528);
+            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+            return r_fail;
+        }
         if(f_new == 0) { break; }
 
         x_c_old = x_c;
