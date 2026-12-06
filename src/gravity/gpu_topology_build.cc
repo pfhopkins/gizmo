@@ -64,6 +64,9 @@ enum {TOPO_CTR_BFS_A = 0, TOPO_CTR_BFS_B, TOPO_CTR_BFS_NODES, TOPO_CTR_BFS_FAIL,
       TOPO_CTR_PREP_CROSSED, TOPO_CTR_PREP_UNRECOVERED, TOPO_CTR_PREP_OUTSIDE, TOPO_NCOUNTERS};
 static int *g_counters_dev        = NULL;  /* [TOPO_NCOUNTERS] */
 static int  g_counters_host[TOPO_NCOUNTERS]; /* persistent host staging so an exception cannot dangle a stack target */
+static void *g_bfs_wl_a_dev       = NULL;  /* [g_bfs_wl_cap] device BFS worklist A (persistent; freed in release) */
+static void *g_bfs_wl_b_dev       = NULL;  /* [g_bfs_wl_cap] device BFS worklist B (persistent; freed in release) */
+static int   g_bfs_wl_cap         = 0;
 
 static int *topo_counters_dev(void)
 {
@@ -901,20 +904,28 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
      * live in device memory (see g_counters_dev); the host reads them with an explicit copy, h[] below,
      * once per level.  Slots BFS_A and BFS_B alternate as the current and the next worklist size. */
     if(!topo_counters_dev()) {printf("gpu_topology_emit_bfs: counter alloc failed\n"); return 3;}
-    using ExSpace  = Kokkos::DefaultExecutionSpace;
-    using MemSpace = ExSpace::memory_space;
+    using ExSpace = Kokkos::DefaultExecutionSpace;
 
-    /* Worklist Views in device-local memory, allocated BEFORE launching any kernels so an OOM
-     * on one rank returns the hard-failure status (3) cleanly into the collective tree-build poll. */
-    Kokkos::View<BfsItem*, MemSpace> wl_a;
-    Kokkos::View<BfsItem*, MemSpace> wl_b;
-    try {
-        wl_a = Kokkos::View<BfsItem*, MemSpace>(Kokkos::ViewAllocateWithoutInitializing("bfs_wl_a"), max_nodes);
-        wl_b = Kokkos::View<BfsItem*, MemSpace>(Kokkos::ViewAllocateWithoutInitializing("bfs_wl_b"), max_nodes);
-    } catch(...) {
-        printf("gpu_topology_emit_bfs: worklist alloc failed (max_nodes=%d)\n", max_nodes);
-        return 3;
+    /* Persistent device-local BFS worklists (release-before-grow via non-throwing allocator,
+     * freed in gpu_topology_build_release).  Eliminates per-build hipMalloc/hipFree syncs and
+     * keeps worklist deallocation off scope-exit cleanup if a device fault triggers early return. */
+    if(g_bfs_wl_cap < max_nodes) {
+        gizmo_gpu_free_device(g_bfs_wl_a_dev); g_bfs_wl_a_dev = NULL;
+        gizmo_gpu_free_device(g_bfs_wl_b_dev); g_bfs_wl_b_dev = NULL;
+        g_bfs_wl_cap = 0;
+        const size_t wl_bytes = (size_t) max_nodes * sizeof(BfsItem);
+        g_bfs_wl_a_dev = gizmo_gpu_alloc_device(wl_bytes, "treescratch_build_bfs_wl_a");
+        g_bfs_wl_b_dev = g_bfs_wl_a_dev ? gizmo_gpu_alloc_device(wl_bytes, "treescratch_build_bfs_wl_b") : NULL;
+        if(!g_bfs_wl_a_dev || !g_bfs_wl_b_dev) {
+            gizmo_gpu_free_device(g_bfs_wl_a_dev); g_bfs_wl_a_dev = NULL;
+            gizmo_gpu_free_device(g_bfs_wl_b_dev); g_bfs_wl_b_dev = NULL;
+            printf("gpu_topology_emit_bfs: worklist alloc failed (max_nodes=%d)\n", max_nodes);
+            return 3;
+        }
+        g_bfs_wl_cap = max_nodes;
     }
+    BfsItem *wl_a = (BfsItem *) g_bfs_wl_a_dev;
+    BfsItem *wl_b = (BfsItem *) g_bfs_wl_b_dev;
 
     ExSpace ex;
     int h[TOPO_CTR_LEAF_CHAIN + 1] = {0, 0, start_node_index, 0, 0};
@@ -956,7 +967,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         w.range_last   = tsta[t] + count;
         w.parent_depth = depth;
         int slot = Kokkos::atomic_fetch_add(sz_curr, 1);
-        if(slot < max_nodes) {wl_a(slot) = w;}
+        if(slot < max_nodes) {wl_a[slot] = w;}
         else {Kokkos::atomic_fetch_max(fail, 1);}
     });
     if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1) != 0) {
@@ -972,8 +983,8 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
 
 
     /* BFS loop: each iteration processes wl_curr, populates wl_next. */
-    Kokkos::View<BfsItem*, MemSpace> wl_curr = wl_a;
-    Kokkos::View<BfsItem*, MemSpace> wl_next = wl_b;
+    BfsItem *wl_curr = wl_a;
+    BfsItem *wl_next = wl_b;
     int level_guard = 0;
     while(h[cur] > 0 && h[TOPO_CTR_BFS_FAIL] == 0 && level_guard < GIZMO_GPU_MORTON_MAX_DEPTH + 4) {
         int curr_size = h[cur];
@@ -983,7 +994,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         }
 
         Kokkos::parallel_for("topo_bfs_level", Kokkos::RangePolicy<ExSpace>(ex, 0, curr_size), KOKKOS_LAMBDA(int i) {
-            BfsItem w = wl_curr(i);
+            BfsItem w = wl_curr[i];
 
             /* Read parent geometry from SoA. */
             Vec3<MyFloat> pc = soa_center[w.parent_soa];
@@ -1115,7 +1126,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
                     nw.range_last   = rl;
                     nw.parent_depth = w.parent_depth + 1;
                     int slot = Kokkos::atomic_fetch_add(sz_next, 1);
-                    if(slot < max_nodes) {wl_next(slot) = nw;}
+                    if(slot < max_nodes) {wl_next[slot] = nw;}
                     else {Kokkos::atomic_fetch_max(fail, 1);}
                 }
                 /* Write parent.suns[k]. */
@@ -1124,7 +1135,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
             }
         });
         /* Swap worklists. */
-        Kokkos::View<BfsItem*, MemSpace> tmp = wl_curr; wl_curr = wl_next; wl_next = tmp;
+        BfsItem *tmp = wl_curr; wl_curr = wl_next; wl_next = tmp;
         int *tmpp = sz_curr; sz_curr = sz_next; sz_next = tmpp;
         cur = TOPO_CTR_BFS_A + TOPO_CTR_BFS_B - cur;
         level_guard++;
@@ -1442,6 +1453,9 @@ extern "C" void gpu_topology_build_release(void)
     gizmo_gpu_free_device(g_topleaf_cursor_dev); g_topleaf_cursor_dev = NULL;
     g_topleaf_dev_cap = 0;
     gizmo_gpu_free_device(g_counters_dev);       g_counters_dev       = NULL;
+    gizmo_gpu_free_device(g_bfs_wl_a_dev);       g_bfs_wl_a_dev       = NULL;
+    gizmo_gpu_free_device(g_bfs_wl_b_dev);       g_bfs_wl_b_dev       = NULL;
+    g_bfs_wl_cap = 0;
     if(g_slot_to_particle) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_slot_to_particle); g_slot_to_particle = NULL;}
     if(g_retained_slots)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_retained_slots);   g_retained_slots   = NULL;}
 #if TREE_LEAF_BUCKET_SIZE > 1

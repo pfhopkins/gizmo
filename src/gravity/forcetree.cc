@@ -788,7 +788,7 @@ let_build_attempt:
         if(pseudo_ok) {
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
             let_finalize_unredirected_foreign_topleaves();
-            if(gizmo_controlled_stop_code() != 0) {pseudo_ok = 0;}
+            if(gizmo_controlled_stop_local_reason() != NULL) {pseudo_ok = 0;}
 #endif
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000074); pseudo_ok = 0;}
         }
