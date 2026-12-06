@@ -819,15 +819,43 @@ static int let_cover_opens(struct LETPackContext *pk, double cx, double cy, doub
                            double rcut, double rcut2, int is_first_step)
 {
     if(pk->cover_n <= 0) return 0;
+    /* Evaluate the root first so distant source nodes prune in 1 predicate call with zero overhead.
+     * When the root opens and is internal, test last_open_leaf directly in O(1) before descending:
+     * gravtree_open_decision_cell is upward-monotonic over bounding covers, so an opening leaf
+     * guarantees the exact same return value (1) in 2 calls instead of O(log N).  On a miss,
+     * descend from the root's children and skip re-evaluating the already-tested hint leaf. */
+    const struct LETCoverNode *root = &pk->cover[0];
+    if(gravtree_open_decision_cell(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
+           node_nsink, root->bmin, root->bmax,
+           root->max_soft, root->min_soft, root->aold_min, root->has_sink, rcut, rcut2, is_first_step)
+       != GRAV_OPEN_NODE) {
+        return 0;
+    }
+    if(root->c0 < 0) { pk->last_open_leaf = 0; return 1; }
+
     /* Branch-priority hint: cover_build assigns preorder DFS indices so left subtree = [c0, c1)
      * and right subtree = [c1, ...).  Pushing the branch containing last_open_leaf second on the
-     * LIFO stack pops it first, preserving every ancestor test while reaching the opening leaf in
-     * O(log N).  Restricted to covers whose max depth cannot reach the 64-slot stack guard so
-     * branch ordering can never alter whether the depth guard fires. */
+     * LIFO stack pops it first.  Restricted to covers whose max depth cannot reach the 64-slot
+     * stack guard so hint ordering or early leaf hit can never alter whether the depth guard fires. */
     const int hint = (pk->cover_max_depth < 62) ? pk->last_open_leaf : -1;
-    int stack[64]; int sp = 0; stack[sp++] = 0;   /* root */
+    int tested_hint = -1;
+    if(hint > 0 && hint < pk->cover_n && pk->cover[hint].c0 < 0) {
+        const struct LETCoverNode *hn = &pk->cover[hint];
+        if(gravtree_open_decision_cell(cx, cy, cz, sx, sy, sz, len, mass, maxsoft,
+               node_nsink, hn->bmin, hn->bmax,
+               hn->max_soft, hn->min_soft, hn->aold_min, hn->has_sink, rcut, rcut2, is_first_step)
+           == GRAV_OPEN_NODE) {
+            return 1;
+        }
+        tested_hint = hint;
+    }
+
+    int stack[64]; int sp = 0;
+    if(hint >= root->c0 && hint < root->c1) { stack[sp++] = root->c1; stack[sp++] = root->c0; }
+    else                                    { stack[sp++] = root->c0; stack[sp++] = root->c1; }
     while(sp > 0) {
         int ci = stack[--sp];
+        if(ci == tested_hint) continue;           /* already evaluated above and did not open */
         const struct LETCoverNode *cn = &pk->cover[ci];
         /* per-cover (target-local) scalar bounds -> the untouched predicate; the source node's own
          * maxsoft/n_sink stay the caller's node fields (msoft/n_sink), the cover carries the TARGET side. */

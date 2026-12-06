@@ -1211,7 +1211,7 @@ void force_exchange_pseudodata_issue(void) {force_exchange_pseudodata_post(0);}
 /* Packs all segments owned by each rank into one contiguous run per rank so the entire
  * topleaf moment exchange runs as ONE collective instead of All.DomainSegmentsPerRank
  * separate collectives (32x fewer collective starts/progress contexts at 128 nodes).
- * blocking=1 (moment refresh) or sparse >4 MiB uses gizmo_mpi_allgatherv_typed();
+ * blocking=1 (moment refresh) or sparse >GIZMO_ALLGATHERV_P2P_SPARSE_BYTES uses gizmo_mpi_allgatherv_typed();
  * nonblocking dense calls overlap a single MPI_Iallgatherv(MPI_BYTE) with LET exchange. */
 static void force_exchange_pseudodata_post(int blocking)
 {

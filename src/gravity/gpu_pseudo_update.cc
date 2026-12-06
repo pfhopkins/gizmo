@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include <Kokkos_Core.hpp>
 
@@ -35,7 +38,7 @@ extern "C" int gpu_force_flag_localnodes(void)
     if(NTopleaves <= 0) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->bitflags || !soa->father) {
+    if(!soa || !soa->bitflags || !soa->father || !Nodes_base) {
         printf("gpu_force_flag_localnodes: SoA not ready\n");
         return 1;
     }
@@ -43,32 +46,36 @@ extern "C" int gpu_force_flag_localnodes(void)
     int tree_base = All.TreeNodeIndexBase;
     unsigned int *bitflags_soa = soa->bitflags;
     int          *father_soa   = soa->father;
+    struct NODE  *nodes        = Nodes_base;
 
-    /* Copy DomainNodeIndex[0..NTopleaves) to device-side storage.
-     * NTopleaves is small (≤ MaxTopNodes, typically a few hundred to a few
-     * thousand) so the copy cost is negligible. */
+    /* Copy DomainNodeIndex[0..NTopleaves) and this rank's local topleaf list
+     * asynchronously to device storage on a single execution space stream so
+     * all copies, flag walks, and the AoS bitflags writeback coalesce into
+     * ONE fence with zero host->HBM reads. */
     int n_leaves = NTopleaves;
     using ExSp = Kokkos::DefaultExecutionSpace;
     using MemSp = ExSp::memory_space;
+    ExSp ex;
     Kokkos::View<int*, Kokkos::HostSpace> dom_h(
         Kokkos::ViewAllocateWithoutInitializing("ps_dom_h"), n_leaves);
     for(int i = 0; i < n_leaves; i++) {dom_h[i] = DomainNodeIndex[i];}
     Kokkos::View<int*, MemSp> dom_d(
         Kokkos::ViewAllocateWithoutInitializing("ps_dom_d"), n_leaves);
-    Kokkos::deep_copy(dom_d, dom_h);
+    Kokkos::deep_copy(ex, dom_d, dom_h);
 
     /* Collect DomainNodeIndex values for topleaves owned by ThisTask.
      * These are exactly the leaves over which the DEPENDS_ON_LOCAL_ELEMENT
-     * walk should start. */
+     * walk should start.  Keep local_h in function scope until ex.fence(). */
     int n_local = 0;
     for(int m = 0; m < All.DomainSegmentsPerRank; m++) {
         int s = DomainStartList[ThisTask * All.DomainSegmentsPerRank + m];
         int e = DomainEndList[ThisTask * All.DomainSegmentsPerRank + m];
         if(e >= s) {n_local += e - s + 1;}
     }
+    Kokkos::View<int*, Kokkos::HostSpace> local_h;
     Kokkos::View<int*, MemSp> local_d;
     if(n_local > 0) {
-        Kokkos::View<int*, Kokkos::HostSpace> local_h(
+        local_h = Kokkos::View<int*, Kokkos::HostSpace>(
             Kokkos::ViewAllocateWithoutInitializing("ps_local_h"), n_local);
         int idx = 0;
         for(int m = 0; m < All.DomainSegmentsPerRank; m++) {
@@ -79,51 +86,40 @@ extern "C" int gpu_force_flag_localnodes(void)
         }
         local_d = Kokkos::View<int*, MemSp>(
             Kokkos::ViewAllocateWithoutInitializing("ps_local_d"), n_local);
-        Kokkos::deep_copy(local_d, local_h);
+        Kokkos::deep_copy(ex, local_d, local_h);
     }
 
-    constexpr unsigned int TOPLEVEL_BIT = (1u << BITFLAG_TOPLEVEL);
-    constexpr unsigned int INTERNAL_BIT = (1u << BITFLAG_INTERNAL_TOPLEVEL);
-    constexpr unsigned int DEPENDS_BIT  = (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT);
+    constexpr unsigned int TOPLEVEL_BIT  = (1u << BITFLAG_TOPLEVEL);
+    constexpr unsigned int INTERNAL_BIT  = (1u << BITFLAG_INTERNAL_TOPLEVEL);
+    constexpr unsigned int ANCESTOR_BITS = TOPLEVEL_BIT | INTERNAL_BIT;
+    constexpr unsigned int DEPENDS_BIT   = (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT);
 
-    /* Pass 1: BITFLAG_TOPLEVEL — walk up from each DomainNodeIndex[i].
-     * Mirrors CPU: while(no >= 0) { if(already_set) break; set; no = father; }
-     * father_soa[k] stores the ABSOLUTE parent index (>= tree_base) or -1 for
-     * the root, so `k_abs < tree_base` is the termination condition. */
-    Kokkos::parallel_for("flag_toplevel", n_leaves, KOKKOS_LAMBDA(int i) {
-        int k_abs = dom_d(i);
-        while(k_abs >= tree_base) {
-            int k = k_abs - tree_base;
-            unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], TOPLEVEL_BIT);
-            if(old & TOPLEVEL_BIT) {break;}   /* all ancestors already set */
-            k_abs = father_soa[k];
-        }
-    });
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("flag_toplevel", n_leaves);
-
-    /* Pass 2: BITFLAG_INTERNAL_TOPLEVEL — walk from *parent* of each
-     * DomainNodeIndex[i] to root.  Marks all strict ancestors of topleaves
-     * as internal-toplevel.  Topleaves themselves get only TOPLEVEL (pass 1),
-     * not INTERNAL_TOPLEVEL. */
-    Kokkos::parallel_for("flag_internal_toplevel", n_leaves, KOKKOS_LAMBDA(int i) {
+    /* Fused Pass 1+2: set BITFLAG_TOPLEVEL on each DomainNodeIndex[i], then walk
+     * once up the parent chain setting both BITFLAG_TOPLEVEL and
+     * BITFLAG_INTERNAL_TOPLEVEL on every strict ancestor.  father_soa[k] stores
+     * the absolute parent index (>= tree_base) or -1 for the root. */
+    Kokkos::parallel_for("flag_toplevel_and_internal",
+                         Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
+                         KOKKOS_LAMBDA(int i) {
         int k_abs = dom_d(i);
         if(k_abs < tree_base) {return;}
-        k_abs = father_soa[k_abs - tree_base];   /* start one level above topleaf */
-        while(k_abs >= tree_base) {
-            int k = k_abs - tree_base;
-            unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], INTERNAL_BIT);
-            if(old & INTERNAL_BIT) {break;}
-            k_abs = father_soa[k];
+        int k0 = k_abs - tree_base;
+        Kokkos::atomic_fetch_or(&bitflags_soa[k0], TOPLEVEL_BIT);
+        int p_abs = father_soa[k0];
+        while(p_abs >= tree_base) {
+            int k = p_abs - tree_base;
+            unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], ANCESTOR_BITS);
+            if((old & ANCESTOR_BITS) == ANCESTOR_BITS) {break;}
+            p_abs = father_soa[k];
         }
     });
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("flag_internal_toplevel", n_leaves);
 
     /* Pass 3: BITFLAG_DEPENDS_ON_LOCAL_ELEMENT — walk from each topleaf
      * owned by ThisTask to root. */
     if(n_local > 0) {
-        Kokkos::parallel_for("flag_depends_local", n_local, KOKKOS_LAMBDA(int j) {
+        Kokkos::parallel_for("flag_depends_local",
+                             Kokkos::RangePolicy<ExSp>(ex, 0, n_local),
+                             KOKKOS_LAMBDA(int j) {
             int k_abs = local_d(j);
             while(k_abs >= tree_base) {
                 int k = k_abs - tree_base;
@@ -132,18 +128,21 @@ extern "C" int gpu_force_flag_localnodes(void)
                 k_abs = father_soa[k];
             }
         });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("flag_depends_local", n_local);
     }
 
-    /* AoS writeback: mirror bitflags_soa[0..NTopnodes) → Nodes[].u.d.bitflags.
-     * Required so that force_exchange_pseudodata (still CPU) reads
-     * the correct bitflags from AoS.  Inside-topleaf bitflags were already
-     * written by gpu_moment_writeback_to_aos at the end of gpu_moment_refresh;
-     * only the topnode range [0, NTopnodes) needs patching here. */
-    for(int k = 0; k < NTopnodes; k++) {
-        Nodes[All.TreeNodeIndexBase + k].u.d.bitflags = bitflags_soa[k];
+    /* AoS writeback on device: mirror bitflags_soa[0..NTopnodes) -> Nodes_base[k].u.d.bitflags
+     * so force_exchange_pseudodata and gpu_topnode_moment_resum read current bitflags from AoS
+     * without single-threaded host reads of device-preferred HBM bitflags_soa. */
+    if(NTopnodes > 0) {
+        Kokkos::parallel_for("flag_writeback_aos",
+                             Kokkos::RangePolicy<ExSp>(ex, 0, NTopnodes),
+                             KOKKOS_LAMBDA(int k) {
+            nodes[k].u.d.bitflags = bitflags_soa[k];
+        });
     }
+
+    ex.fence();
+    gizmo_gpu_check_last_error("gpu_force_flag_localnodes", NTopnodes);
 
     return 0;
 }
@@ -277,8 +276,8 @@ extern "C" int gpu_force_flag_localnodes(void)
 #define GIZMO_TREE_MIRROR_PUT_MOMENTS_OPT_DM(LOOP_HDR, K_EXPR, N_EXPR, E_EXPR)
 #endif
 
-static inline void tree_mirror_put_moments(struct gpu_gravity_tree_soa_t *m, long k,
-                                           const struct NODE &n, const struct extNODE &e)
+KOKKOS_INLINE_FUNCTION static void tree_mirror_put_moments_dev_(const struct gpu_gravity_tree_soa_t *m, long k,
+                                                                const struct NODE &n, const struct extNODE &e)
 {
     GIZMO_TREE_MIRROR_PUT_MOMENTS_WITH(/* single */, k, n, e);
 }
@@ -293,34 +292,71 @@ extern "C" int gpu_scatter_pseudo_to_soa(void)
     if(NTopleaves <= 0) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa) {printf("gpu_scatter_pseudo_to_soa: SoA null\n"); return 1;}
+    if(!soa || !Nodes_base || !Extnodes_base) {printf("gpu_scatter_pseudo_to_soa: SoA null\n"); return 1;}
 
     int tree_base = All.TreeNodeIndexBase;
 
-    /* Copy the just-exchanged AoS foreign pseudo moments → SoA for all
-     * foreign-rank topleaves.  This is O(NTopleaves) and runs on the host;
-     * the SoA lives in UVM so host writes are visible after a Kokkos::fence.
-     * Local (ThisTask) topleaves were already correct in SoA from
-     * gpu_moment_refresh; we skip them here. */
+    /* Collect foreign-rank topleaf SoA indices and scatter AoS -> device-preferred
+     * SoA in ONE GPU kernel instead of single-threaded host writes across 25+
+     * disjoint HBM arrays (critical at high rank counts where NTopleaves ~ 5e5). */
+    int n_foreign = 0;
+    for(int ta = 0; ta < NTask; ta++) {
+        if(ta == ThisTask) {continue;}
+        for(int m = 0; m < All.DomainSegmentsPerRank; m++) {
+            int s = DomainStartList[ta * All.DomainSegmentsPerRank + m];
+            int e = DomainEndList[ta * All.DomainSegmentsPerRank + m];
+            if(e >= s) {n_foreign += e - s + 1;}
+        }
+    }
+    if(n_foreign <= 0) {return 0;}
+
+    using ExSp  = Kokkos::DefaultExecutionSpace;
+    using MemSp = ExSp::memory_space;
+    ExSp ex;
+    Kokkos::View<int*, Kokkos::HostSpace> foreign_h(
+        Kokkos::ViewAllocateWithoutInitializing("ps_foreign_h"), n_foreign);
+    int idx = 0;
     for(int ta = 0; ta < NTask; ta++) {
         if(ta == ThisTask) {continue;}
         for(int m = 0; m < All.DomainSegmentsPerRank; m++) {
             for(int i = DomainStartList[ta * All.DomainSegmentsPerRank + m];
                     i <= DomainEndList[ta * All.DomainSegmentsPerRank + m]; i++) {
-                int no = DomainNodeIndex[i];
-                int k  = no - tree_base;
-                /* Geometry: the owner may have grown this leaf to cover a particle it kept there, and
-                 * force_exchange_pseudodata_complete has just applied that length to the AoS node. */
-                soa->len[k]     = Nodes[no].len;
-                if(soa->node_ti) {soa->node_ti[k] = Nodes[no].Ti_current;}   /* the time that length describes */
-                /* Merge the MULTIPLEPARTICLES bit from the exchanged data;
-                 * preserve all topology bits already set by gpu_force_flag_localnodes. */
-                soa->bitflags[k] = (soa->bitflags[k] & ~(1u << BITFLAG_MULTIPLEPARTICLES))
-                                 | (Nodes[no].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES));
-                tree_mirror_put_moments(soa, k, Nodes[no], Extnodes[no]);
+                foreign_h[idx++] = DomainNodeIndex[i] - tree_base;
             }
         }
     }
+
+    Kokkos::View<int*, MemSp> foreign_d(
+        Kokkos::ViewAllocateWithoutInitializing("ps_foreign_d"), n_foreign);
+    Kokkos::deep_copy(ex, foreign_d, foreign_h);
+
+    const struct gpu_gravity_tree_soa_t soa_v = *soa;
+    const struct NODE    *nodes    = Nodes_base;
+    const struct extNODE *extnodes = Extnodes_base;
+
+    Kokkos::parallel_for("scatter_pseudo_to_soa",
+                         Kokkos::RangePolicy<ExSp>(ex, 0, n_foreign),
+                         KOKKOS_LAMBDA(int q) {
+        const int k = foreign_d(q);
+        const struct NODE    &n = nodes[k];
+        const struct extNODE &e = extnodes[k];
+        /* Geometry: the owner may have grown this leaf to cover a particle it kept there, and
+         * force_exchange_pseudodata_complete has just applied that length to the AoS node. */
+        soa_v.len[k] = n.len;
+        if(soa_v.node_ti) {soa_v.node_ti[k] = n.Ti_current;}   /* the time that length describes */
+        /* Merge the MULTIPLEPARTICLES bit from the exchanged data;
+         * preserve all topology bits already set by gpu_force_flag_localnodes. */
+        soa_v.bitflags[k] = (soa_v.bitflags[k] & ~(1u << BITFLAG_MULTIPLEPARTICLES))
+                          | (n.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES));
+        tree_mirror_put_moments_dev_(&soa_v, k, n, e);
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+        for(int t = 0; t < 6; t++) {
+            soa_v.tidal_tensorps[(long)k * 6 + t] = (MyGravFloat) n.tidal_tensorps_prevstep.data[t];
+        }
+#endif
+    });
+    ex.fence();
+    gizmo_gpu_check_last_error("scatter_pseudo_to_soa", n_foreign);
     return 0;
 }
 
@@ -328,93 +364,141 @@ extern "C" int gpu_scatter_pseudo_to_soa(void)
 /* gpu_topnode_moment_resum                                              */
 /* ===================================================================== */
 
-/* Read one (already finalized, i.e. normalized) child topnode's moments out of the SoA into the
- * shared moment kernel's by-value accumulator, casting to the plain MyFloat venue type.  Mirrors the
- * per-child SoA reads the accumulate loop used to do inline; moment_source_from_child_normalized then
- * re-weights the COM-vector payloads by the child's own mass / luminosity / sink-mass. */
-static moment_node_accum<MyFloat> topnode_child_accum_(const struct gpu_gravity_tree_soa_t *soa, int pk)
+/* Read one (already finalized, i.e. normalized) child topnode's moments from CPU-resident AoS
+ * Nodes[]/Extnodes[] into the shared moment kernel's by-value accumulator.  Casting through
+ * MyGravFloat matches the SoA precision bit-for-bit even under mixed precision while avoiding
+ * single-threaded host reads of 25+ device-preferred HBM SoA arrays. */
+static moment_node_accum<MyFloat> topnode_child_accum_aos_(int p)
 {
+    const struct NODE    &n = Nodes[p];
+    const struct extNODE &e = Extnodes[p];
     moment_node_accum<MyFloat> c = {};
-    c.mass    = (MyFloat) soa->mass[pk];
-    c.s       = Vec3<MyFloat>{(MyFloat)soa->s[pk][0], (MyFloat)soa->s[pk][1], (MyFloat)soa->s[pk][2]};
-    c.vs      = Vec3<MyFloat>{(MyFloat)soa->node_vs[pk][0], (MyFloat)soa->node_vs[pk][1], (MyFloat)soa->node_vs[pk][2]};
-    c.Npart   = soa->N_part[pk];
-    c.hmax    = (MyFloat) soa->hmax[pk];
-    c.vmax    = (MyFloat) soa->vmax[pk];
-    c.divVmax = (MyFloat) soa->divVmax[pk];
-    c.maxsoft = (MyFloat) soa->maxsoft[pk];
+    c.mass    = (MyFloat)(MyGravFloat) n.u.d.mass;
+    c.s       = Vec3<MyFloat>{(MyFloat)(MyGravFloat) n.u.d.s[0],
+                              (MyFloat)(MyGravFloat) n.u.d.s[1],
+                              (MyFloat)(MyGravFloat) n.u.d.s[2]};
+    c.vs      = Vec3<MyFloat>{(MyFloat)(MyGravFloat) e.vs[0],
+                              (MyFloat)(MyGravFloat) e.vs[1],
+                              (MyFloat)(MyGravFloat) e.vs[2]};
+    c.Npart   = n.N_part;
+    c.hmax    = (MyFloat)(MyGravFloat) e.hmax;
+    c.vmax    = (MyFloat)(MyGravFloat) e.vmax;
+    c.divVmax = (MyFloat)(MyGravFloat) e.divVmax;
+    c.maxsoft = (MyFloat)(MyGravFloat) n.maxsoft;
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    c.gasmass = (MyFloat) soa->gasmass[pk];
+    c.gasmass = (MyFloat)(MyGravFloat) n.gasmass;
 #endif
 #ifdef RT_USE_GRAVTREE
-    for(int b = 0; b < N_RT_FREQ_BINS; b++) {c.stellar_lum[b] = (MyFloat) soa->stellar_lum[(long)pk * N_RT_FREQ_BINS + b];}
+    for(int b = 0; b < N_RT_FREQ_BINS; b++) {c.stellar_lum[b] = (MyFloat)(MyGravFloat) n.stellar_lum[b];}
 #ifdef CHIMES_STELLAR_FLUXES
     for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
-        c.chimes_G0 [b] = soa->chimes_stellar_lum_G0 [(long)pk * CHIMES_LOCAL_UV_NBINS + b];
-        c.chimes_ion[b] = soa->chimes_stellar_lum_ion[(long)pk * CHIMES_LOCAL_UV_NBINS + b];
+        c.chimes_G0 [b] = n.chimes_stellar_lum_G0 [b];
+        c.chimes_ion[b] = n.chimes_stellar_lum_ion[b];
     }
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-    c.rt_s  = Vec3<MyFloat>{(MyFloat)soa->rt_source_lum_s[pk][0],  (MyFloat)soa->rt_source_lum_s[pk][1],  (MyFloat)soa->rt_source_lum_s[pk][2]};
-    c.rt_vs = Vec3<MyFloat>{(MyFloat)soa->rt_source_lum_vs[pk][0], (MyFloat)soa->rt_source_lum_vs[pk][1], (MyFloat)soa->rt_source_lum_vs[pk][2]};
+    c.rt_s  = Vec3<MyFloat>{(MyFloat)(MyGravFloat) n.rt_source_lum_s[0],
+                            (MyFloat)(MyGravFloat) n.rt_source_lum_s[1],
+                            (MyFloat)(MyGravFloat) n.rt_source_lum_s[2]};
+    c.rt_vs = Vec3<MyFloat>{(MyFloat)(MyGravFloat) e.rt_source_lum_vs[0],
+                            (MyFloat)(MyGravFloat) e.rt_source_lum_vs[1],
+                            (MyFloat)(MyGravFloat) e.rt_source_lum_vs[2]};
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    c.sink_lum      = (MyFloat) soa->sink_lum[pk];
-    c.sink_lum_grad = Vec3<MyFloat>{(MyFloat)soa->sink_lum_grad[pk][0], (MyFloat)soa->sink_lum_grad[pk][1], (MyFloat)soa->sink_lum_grad[pk][2]};
+    c.sink_lum      = (MyFloat)(MyGravFloat) n.sink_lum;
+    c.sink_lum_grad = Vec3<MyFloat>{(MyFloat)(MyGravFloat) n.sink_lum_grad[0],
+                                    (MyFloat)(MyGravFloat) n.sink_lum_grad[1],
+                                    (MyFloat)(MyGravFloat) n.sink_lum_grad[2]};
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    c.cr_inject = (double) soa->cr_injection[pk];
+    c.cr_inject = (double)(MyGravFloat) n.cr_injection;
 #endif
 #ifdef SINK_CALC_DISTANCES
-    c.sink_mass = (MyFloat) soa->sink_mass[pk];
-    c.sink_pos  = Vec3<MyFloat>{(MyFloat)soa->sink_pos[pk][0], (MyFloat)soa->sink_pos[pk][1], (MyFloat)soa->sink_pos[pk][2]};
+    c.sink_mass = (MyFloat)(MyGravFloat) n.sink_mass;
+    c.sink_pos  = Vec3<MyFloat>{(MyFloat)(MyGravFloat) n.sink_pos[0],
+                                (MyFloat)(MyGravFloat) n.sink_pos[1],
+                                (MyFloat)(MyGravFloat) n.sink_pos[2]};
 #if defined(SINK_NODE_MOTION_TRACKED)
-    c.N_SINK   = soa->N_SINK[pk];
-    c.sink_vel = Vec3<MyFloat>{(MyFloat)soa->sink_vel[pk][0], (MyFloat)soa->sink_vel[pk][1], (MyFloat)soa->sink_vel[pk][2]};
+    c.N_SINK   = n.N_SINK;
+    c.sink_vel = Vec3<MyFloat>{(MyFloat)(MyGravFloat) n.sink_vel[0],
+                               (MyFloat)(MyGravFloat) n.sink_vel[1],
+                               (MyFloat)(MyGravFloat) n.sink_vel[2]};
 #endif
 #if defined(SPECIAL_POINT_MOTION)
-    c.sink_acc = Vec3<MyFloat>{(MyFloat)soa->sink_acc[pk][0], (MyFloat)soa->sink_acc[pk][1], (MyFloat)soa->sink_acc[pk][2]};
+    c.sink_acc = Vec3<MyFloat>{(MyFloat)(MyGravFloat) n.sink_acc[0],
+                               (MyFloat)(MyGravFloat) n.sink_acc[1],
+                               (MyFloat)(MyGravFloat) n.sink_acc[2]};
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    c.max_fbvel = (MyFloat) soa->MaxFeedbackVel[pk];
+    c.max_fbvel = (MyFloat)(MyGravFloat) n.MaxFeedbackVel;
 #endif
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    for(int t = 0; t < 6; t++) {c.tidal[t] = (MyFloat) soa->tidal_tensorps[(long)pk * 6 + t];}
+    for(int t = 0; t < 6; t++) {c.tidal[t] = (MyFloat)(MyGravFloat) n.tidal_tensorps_prevstep.data[t];}
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-    c.mass_dm = (MyFloat) soa->mass_dm[pk];
-    c.s_dm    = Vec3<MyFloat>{(MyFloat)soa->s_dm[pk][0], (MyFloat)soa->s_dm[pk][1], (MyFloat)soa->s_dm[pk][2]};
-    c.vs_dm   = Vec3<MyFloat>{(MyFloat)soa->vs_dm[pk][0], (MyFloat)soa->vs_dm[pk][1], (MyFloat)soa->vs_dm[pk][2]};
+    c.mass_dm = (MyFloat)(MyGravFloat) n.mass_dm;
+    c.s_dm    = Vec3<MyFloat>{(MyFloat)(MyGravFloat) n.s_dm[0],
+                              (MyFloat)(MyGravFloat) n.s_dm[1],
+                              (MyFloat)(MyGravFloat) n.s_dm[2]};
+    c.vs_dm   = Vec3<MyFloat>{(MyFloat)(MyGravFloat) e.vs_dm[0],
+                              (MyFloat)(MyGravFloat) e.vs_dm[1],
+                              (MyFloat)(MyGravFloat) e.vs_dm[2]};
 #endif
     return c;
 }
 
-/* Recursive SoA-native replacement for force_treeupdate_pseudos.
- * Reads moments from soa->* for the 8 children (topnode tree children)
- * of `no_abs`, re-sums them, and writes the result back to soa->[no_k].
- * Also writes back to AoS Nodes[no_abs] / Extnodes[no_abs] for
- * any CPU code that may read them.
- *
- * Called only for INTERNAL_TOPLEVEL nodes (the caller checks the bit
- * before descending).  Topleaf topnodes are never passed here; their
- * moments are read directly by the caller and accumulated. */
-/* nominal_len is this node's sidelength in the top tree as force_create_empty_nodes built it: the
- * root spans DomainLen and every child is exactly half its parent.  It is carried down rather than
- * read back because the node's own length may already have been grown.
- *
- * Returns how much this node's subtree needs beyond its nominal cube.  A top-leaf that was grown to
- * cover a particle kept there needs its ancestors grown by the same amount: a child of half-width
- * h_nominal + g sits at offset len/4 inside a parent of nominal half-width len/2, so the parent needs
- * half-width len/2 + g -- the excess passes upward unchanged, and a node takes the largest of its
- * children's.  Every rank runs this over the same exchanged lengths, so the replicated top tree comes
- * out the same on all of them. */
-static double topnode_resum_node_(int no_abs,
-                                  struct gpu_gravity_tree_soa_t *soa,
-                                  int tree_base, int MaxNodes_, double nominal_len)
+struct ResumSubtreeJob {
+    int    no_abs;
+    double nominal_len;
+    double excess;
+    int    bad_child;
+};
+
+static void collect_resum_frontier_(int no_abs, int tree_base, int MaxNodes_,
+                                    double nominal_len, int depth, int frontier_depth,
+                                    struct ResumSubtreeJob *jobs, int *n_jobs, int max_jobs,
+                                    int *bad_child)
 {
-    int no_k = no_abs - tree_base;   /* 0-based SoA index of `no_abs` */
+    if(depth == frontier_depth) {
+        if(*n_jobs < max_jobs) {
+            jobs[*n_jobs].no_abs      = no_abs;
+            jobs[*n_jobs].nominal_len = nominal_len;
+            jobs[*n_jobs].excess      = 0.0;
+            jobs[*n_jobs].bad_child   = 0;
+            (*n_jobs)++;
+        }
+        return;
+    }
+    const double child_nominal_len = 0.5 * nominal_len;
+    int p = Nodes[no_abs].u.d.nextnode;
+    for(int j = 0; j < 8; j++) {
+        if(p < tree_base || p >= tree_base + MaxNodes_) {*bad_child = 1; return;}
+        if(Nodes[p].u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) {
+            collect_resum_frontier_(p, tree_base, MaxNodes_, child_nominal_len,
+                                    depth + 1, frontier_depth, jobs, n_jobs, max_jobs, bad_child);
+            if(*bad_child) {return;}
+        }
+        p = Nodes[p].u.d.sibling;
+    }
+}
+
+/* Recursive AoS-resident topnode moment resum (parallelized across disjoint depth-2/3
+ * subtrees with OpenMP; SoA mirror is published in one GPU kernel afterwards).
+ *
+ * Called only for INTERNAL_TOPLEVEL nodes.  When frontier_depth > 0 and depth == frontier_depth,
+ * the subtree was already resummed in the parallel phase and we return its precomputed excess.
+ * Never calls endrun() directly so it is safe inside OpenMP regions; bad child indices set
+ * *bad_child = 1 and the caller invokes endrun(6767) on the main thread. */
+static double topnode_resum_node_aos_(int no_abs,
+                                      int tree_base, int MaxNodes_, double nominal_len,
+                                      int *bad_child, int depth, int frontier_depth,
+                                      const double *frontier_excess, int *frontier_cursor)
+{
+    if(frontier_depth > 0 && depth == frontier_depth) {
+        return frontier_excess[(*frontier_cursor)++];
+    }
 
     /* --- accumulate from 8 topnode children ------------------------- */
     MyFloat mass = 0;
@@ -466,12 +550,6 @@ static double topnode_resum_node_(int no_abs,
     SymmetricTensor2<MyFloat> tidal_tensorps_prevstep = {};
 #endif
 
-    /* Walk 8 children via nextnode + sibling.  For INTERNAL_TOPLEVEL topnodes,
-     * nextnode points to the first of 8 topnode children; sibling links them.
-     * Mirrors the force_treeupdate_pseudos loop (forcetree.cc:1292-1360). */
-    /* Point the shared moment kernel's ref at this node's local accumulators. The accumulate loop
-     * below adds each (normalized) child's re-weighted contribution through moment_accum_add_child_
-     * normalized; the normalize + store blocks that follow are untouched (finalize unifies in c2). */
     moment_node_ref<MyFloat> acc_ref = {};
     acc_ref.mass     = &mass;
     acc_ref.s        = &s;
@@ -529,140 +607,54 @@ static double topnode_resum_node_(int no_abs,
     const double child_nominal_len = 0.5 * nominal_len;
     double excess = 0;
 
-    int p = soa->nextnode[no_k];   /* first child (absolute index) */
+    int p = Nodes[no_abs].u.d.nextnode;   /* first child (absolute index) */
     for(int j = 0; j < 8; j++) {
-        if(p < tree_base || p >= tree_base + MaxNodes_) {endrun(6767); return excess;}  /* soft bad-stop: skip OOB SoA read; partial resum drains at next poll */
-        int pk = p - tree_base;
+        if(p < tree_base || p >= tree_base + MaxNodes_) {*bad_child = 1; return excess;}
 
         /* Recurse if this child is also an internal topnode. */
         double child_excess;
-        if(soa->bitflags[pk] & (1u << BITFLAG_INTERNAL_TOPLEVEL)) {
-            child_excess = topnode_resum_node_(p, soa, tree_base, MaxNodes_, child_nominal_len);
+        if(Nodes[p].u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL)) {
+            child_excess = topnode_resum_node_aos_(p, tree_base, MaxNodes_, child_nominal_len,
+                                                   bad_child, depth + 1, frontier_depth,
+                                                   frontier_excess, frontier_cursor);
+            if(*bad_child) {return excess;}
         } else {
-            child_excess = (double) soa->len[pk] - child_nominal_len;
+            child_excess = (double) Nodes[p].len - child_nominal_len;
         }
         if(child_excess > excess) {excess = child_excess;}
 
         /* Accumulate this (now-finalized) child's re-weighted moments. */
-        moment_node_accum<MyFloat> child = topnode_child_accum_(soa, pk);
+        moment_node_accum<MyFloat> child = topnode_child_accum_aos_(p);
         moment_accum_add_child_normalized<moment_plain_ops, MyFloat>(acc_ref, child);
 
-        /* Types present below this child.  Gathered here rather than through the moment kernel
-         * because acc_ref.bitflags is null at this venue, and re-derived from the children every
-         * time rather than accumulated onto what the node already held: this routine also runs on
-         * a reused tree, where the previous value can name a type that has since gone. */
-        child_types |= NODE_TYPE_PRESENCE(soa->bitflags[pk]);
+        /* Types present below this child, rebuilt each pass. */
+        child_types |= NODE_TYPE_PRESENCE(Nodes[p].u.d.bitflags);
 
-        /* Per-type h band is host-AoS-only (not in the SoA moment kernel): max over
-         * the 8 children's Extnodes bands.  The child is finalized here -- a topleaf
-         * carries its cross-rank-applied band (force_exchange_pseudodata_complete), an
-         * internal topnode its just-resummed band (recursion above).  Mirrors the CPU
-         * force_treeupdate_pseudos up-propagation (forcetree.cc:1197,1320). */
         for(int t = 0; t < 6; t++) {
             if(Extnodes[p].hmax_per_type[t] > hmax_per_type[t]) {hmax_per_type[t] = Extnodes[p].hmax_per_type[t];}
         }
 
-        p = soa->sibling[pk];   /* advance to next sibling */
+        p = Nodes[p].u.d.sibling;   /* advance to next sibling */
     }
 
-    /* Normalize the mass-weighted sums in place (COM-style fields divide, tidal keeps its
-     * reciprocal-multiply); the sink-distance COM accumulators (sink_pos / sink_vel / sink_acc) are
-     * normalized in place here, so the stores below write them directly. acc_ref.bitflags is null;
-     * the multiple-particles bit is set just below and applied to both the SoA and AoS bitflags. */
     moment_finalize<MyFloat>(acc_ref, Vec3<MyFloat>{(MyFloat)Nodes[no_abs].center[0],
                                                     (MyFloat)Nodes[no_abs].center[1],
                                                     (MyFloat)Nodes[no_abs].center[2]});
 
     {   /* Carry this node's own length into what it reports upward: on a reused tree it may already
            exceed nominal, and a parent that did not hear about it would bound less than its contents. */
-        const double own_excess = (double) soa->len[no_k] - nominal_len;
+        const double own_excess = (double) Nodes[no_abs].len - nominal_len;
         if(own_excess > excess) {excess = own_excess;}
     }
 
     if(count_particles > 1) {multiple_flag = (1 << BITFLAG_MULTIPLEPARTICLES);}
 
-    /* A top-leaf another rank owns contributes nothing here: this rank holds no particles below it,
-     * so its own bits are clear, and the LET never writes any.  That is what keeps the field
-     * meaning "present AND owned here", which is what the device walks ask. */
     const unsigned int child_types_field =
         (child_types << BITFLAG_TYPEPRESENT_SHIFT) & BITFLAG_TYPEPRESENT_MASK;
 
-    /* --- write SoA -------------------------------------------------- */
-    /* Only ever upward.  This routine also runs on a tree that is being reused, whose lengths already
-       carry the growth force_drift_node applied for how far the contents can have moved since the
-       build; assigning here would throw that away. */
-    {
-        const MyFloat wanted = (MyFloat)(nominal_len + excess);
-        if(wanted > soa->len[no_k]) {soa->len[no_k] = wanted;}
-    }
-    soa->mass[no_k]    = (MyGravFloat) mass;
-    soa->s[no_k]       = {(MyGravFloat)s[0], (MyGravFloat)s[1], (MyGravFloat)s[2]};
-    soa->node_vs[no_k] = {(MyGravFloat)vs[0], (MyGravFloat)vs[1], (MyGravFloat)vs[2]};
-    soa->N_part[no_k]  = count_particles;
-    soa->hmax[no_k]    = (MyGravFloat) hmax;
-    soa->vmax[no_k]    = (MyGravFloat) vmax;
-    soa->divVmax[no_k] = (MyGravFloat) divVmax;
-    soa->maxsoft[no_k] = (MyGravFloat) maxsoft;
-    soa->bitflags[no_k] = (soa->bitflags[no_k] & ~((1u << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK))
-                        | (unsigned int) multiple_flag | child_types_field;
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    soa->gasmass[no_k] = (MyGravFloat) gasmass;
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    soa->cr_injection[no_k] = (MyGravFloat) cr_injection;
-#endif
-#ifdef RT_USE_GRAVTREE
-    for(int b = 0; b < N_RT_FREQ_BINS; b++) {
-        soa->stellar_lum[(long)no_k * N_RT_FREQ_BINS + b] = (MyGravFloat) stellar_lum[b];
-    }
-#ifdef CHIMES_STELLAR_FLUXES
-    for(int b = 0; b < CHIMES_LOCAL_UV_NBINS; b++) {
-        soa->chimes_stellar_lum_G0 [(long)no_k * CHIMES_LOCAL_UV_NBINS + b] = chimes_G0[b];
-        soa->chimes_stellar_lum_ion[(long)no_k * CHIMES_LOCAL_UV_NBINS + b] = chimes_ion[b];
-    }
-#endif
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-    soa->rt_source_lum_s[no_k]  = {(MyGravFloat)rt_s[0],
-                                    (MyGravFloat)rt_s[1],
-                                    (MyGravFloat)rt_s[2]};
-    soa->rt_source_lum_vs[no_k] = {(MyGravFloat)rt_vs[0],
-                                    (MyGravFloat)rt_vs[1],
-                                    (MyGravFloat)rt_vs[2]};
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-    soa->sink_lum[no_k]      = (MyGravFloat) sink_lum;
-    soa->sink_lum_grad[no_k] = {(MyGravFloat)sink_lum_grad[0],
-                                  (MyGravFloat)sink_lum_grad[1],
-                                  (MyGravFloat)sink_lum_grad[2]};
-#endif
-#ifdef SINK_CALC_DISTANCES
-    soa->sink_mass[no_k] = (MyGravFloat) sink_mass;
-    if(sink_mass > 0) {
-        soa->sink_pos[no_k] = {(MyGravFloat)sink_pos[0], (MyGravFloat)sink_pos[1], (MyGravFloat)sink_pos[2]};
-#if defined(SINK_NODE_MOTION_TRACKED)
-        soa->N_SINK[no_k] = N_SINK;
-        soa->sink_vel[no_k] = {(MyGravFloat)sink_vel[0], (MyGravFloat)sink_vel[1], (MyGravFloat)sink_vel[2]};
-#ifdef SPECIAL_POINT_MOTION
-        soa->sink_acc[no_k] = {(MyGravFloat)sink_acc[0], (MyGravFloat)sink_acc[1], (MyGravFloat)sink_acc[2]};
-#endif
-#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-        soa->MaxFeedbackVel[no_k] = (MyGravFloat) max_fbvel;
-#endif
-#endif
-    }
-#endif
-#ifdef DM_SCALARFIELD_SCREENING
-    soa->mass_dm[no_k] = (MyGravFloat) mass_dm;
-    soa->s_dm[no_k]    = {(MyGravFloat)s_dm[0], (MyGravFloat)s_dm[1], (MyGravFloat)s_dm[2]};
-    soa->vs_dm[no_k]   = {(MyGravFloat)vs_dm[0], (MyGravFloat)vs_dm[1], (MyGravFloat)vs_dm[2]};
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    for(int t = 0; t < 6; t++) {soa->tidal_tensorps[(long)no_k * 6 + t] = (MyGravFloat) tidal_tensorps_prevstep.data[t];}
-#endif
-
-    /* --- AoS writeback (mirrors gpu_moment_writeback_to_aos for topnodes) */
-    if((MyFloat)(nominal_len + excess) > Nodes[no_abs].len) {Nodes[no_abs].len = (MyFloat)(nominal_len + excess);}
+    /* --- AoS write (SoA mirror is published in one GPU kernel after all topnodes finish) */
+    const MyFloat wanted = (MyFloat)(nominal_len + excess);
+    if(wanted > Nodes[no_abs].len) {Nodes[no_abs].len = wanted;}
     Nodes[no_abs].u.d.mass     = mass;
     Nodes[no_abs].u.d.s        = s;
     Nodes[no_abs].N_part       = count_particles;
@@ -734,22 +726,87 @@ extern "C" int gpu_topnode_moment_resum(void)
     if(NTopnodes <= 0) {return 0;}
 
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->bitflags || !soa->nextnode || !soa->sibling) {
+    if(!soa || !soa->bitflags || !soa->nextnode || !soa->sibling || !Nodes_base || !Extnodes_base) {
         printf("gpu_topnode_moment_resum: SoA not ready\n");
         return 1;
     }
 
-    int tree_base  = All.TreeNodeIndexBase;
+    int tree_base = All.TreeNodeIndexBase;
     int MaxNodes_ = MaxNodes;
+    int root_abs  = All.TreeNodeIndexBase;
 
     /* Start the recursive resum from the tree root (absolute index tree_base,
      * SoA index 0).  The root is always INTERNAL_TOPLEVEL when NTask > 1.
      * With NTask == 1 the root is the single topleaf — no resum needed. */
-    int root_abs = All.TreeNodeIndexBase;
-    int root_k   = 0;
-    if(soa->bitflags[root_k] & (1u << BITFLAG_INTERNAL_TOPLEVEL)) {
-        topnode_resum_node_(root_abs, soa, tree_base, MaxNodes_, DomainLen);
+    if(!(Nodes_base[0].u.d.bitflags & (1u << BITFLAG_INTERNAL_TOPLEVEL))) {
+        return 0;
     }
+
+    /* Parallelize disjoint depth-2 (up to 64) or depth-3 (up to 512) subtrees
+     * across OpenMP threads over CPU-resident AoS Nodes[]/Extnodes[], then finish
+     * the tiny upper tree on the main thread with exact deterministic child order. */
+    constexpr int MAX_RESUM_JOBS = 512;
+    const int frontier_depth = (NTopnodes >= 4096) ? 3 : 2;
+    struct ResumSubtreeJob jobs[MAX_RESUM_JOBS];
+    int n_jobs = 0;
+    int bad_child = 0;
+
+    collect_resum_frontier_(root_abs, tree_base, MaxNodes_, DomainLen,
+                            0, frontier_depth, jobs, &n_jobs, MAX_RESUM_JOBS, &bad_child);
+    if(bad_child) {endrun(6767); return 0;}
+
+    if(n_jobs > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) if(n_jobs > 1 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
+#endif
+        for(int j = 0; j < n_jobs; j++) {
+            jobs[j].excess = topnode_resum_node_aos_(jobs[j].no_abs, tree_base, MaxNodes_,
+                                                     jobs[j].nominal_len, &jobs[j].bad_child,
+                                                     frontier_depth, 0, NULL, NULL);
+        }
+        for(int j = 0; j < n_jobs; j++) {
+            if(jobs[j].bad_child) {endrun(6767); return 0;}
+        }
+        double frontier_excess[MAX_RESUM_JOBS];
+        for(int j = 0; j < n_jobs; j++) {frontier_excess[j] = jobs[j].excess;}
+        int cursor = 0;
+        topnode_resum_node_aos_(root_abs, tree_base, MaxNodes_, DomainLen,
+                                &bad_child, 0, frontier_depth, frontier_excess, &cursor);
+        if(bad_child) {endrun(6767); return 0;}
+    } else {
+        topnode_resum_node_aos_(root_abs, tree_base, MaxNodes_, DomainLen,
+                                &bad_child, 0, 0, NULL, NULL);
+        if(bad_child) {endrun(6767); return 0;}
+    }
+
+    /* Publish all updated INTERNAL_TOPLEVEL topnodes from AoS -> device-preferred SoA
+     * in ONE GPU kernel at HBM bandwidth instead of single-threaded host->HBM writes. */
+    using ExSp = Kokkos::DefaultExecutionSpace;
+    ExSp ex;
+    const struct gpu_gravity_tree_soa_t soa_v = *soa;
+    const struct NODE    *nodes    = Nodes_base;
+    const struct extNODE *extnodes = Extnodes_base;
+    constexpr unsigned int INTERNAL_BIT  = (1u << BITFLAG_INTERNAL_TOPLEVEL);
+    constexpr unsigned int PUBLISH_FLAGS = (1u << BITFLAG_MULTIPLEPARTICLES) | BITFLAG_TYPEPRESENT_MASK;
+
+    Kokkos::parallel_for("publish_topnode_resum",
+                         Kokkos::RangePolicy<ExSp>(ex, 0, NTopnodes),
+                         KOKKOS_LAMBDA(int k) {
+        const struct NODE &n = nodes[k];
+        if(!(n.u.d.bitflags & INTERNAL_BIT)) {return;}
+        const struct extNODE &e = extnodes[k];
+        if(n.len > soa_v.len[k]) {soa_v.len[k] = n.len;}
+        soa_v.bitflags[k] = (soa_v.bitflags[k] & ~PUBLISH_FLAGS)
+                          | (n.u.d.bitflags & PUBLISH_FLAGS);
+        tree_mirror_put_moments_dev_(&soa_v, k, n, e);
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+        for(int t = 0; t < 6; t++) {
+            soa_v.tidal_tensorps[(long)k * 6 + t] = (MyGravFloat) n.tidal_tensorps_prevstep.data[t];
+        }
+#endif
+    });
+    ex.fence();
+    gizmo_gpu_check_last_error("publish_topnode_resum", NTopnodes);
 
     return 0;
 }
