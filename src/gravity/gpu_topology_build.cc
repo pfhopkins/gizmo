@@ -673,7 +673,7 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
         pt[i] = retained;
     });
     int prep[3]; topo_counters_get(ex, TOPO_CTR_PREP_CROSSED, prep, 3);
-    gizmo_gpu_check_last_error("topo_keys_and_assign", npart);
+    if(gizmo_gpu_check_last_error("topo_keys_and_assign", npart) != 0) {return 1;}
     int n_crossed = prep[0], n_unrecovered = prep[1], n_outside_extent = prep[2];
     if(n_crossed_out)     {*n_crossed_out = (long) n_crossed;}
     if(n_unrecovered_out) {*n_unrecovered_out = (long) n_unrecovered;}
@@ -882,6 +882,19 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     if(!topo_counters_dev()) {printf("gpu_topology_emit_bfs: counter alloc failed\n"); return 3;}
     using ExSpace  = Kokkos::DefaultExecutionSpace;
     using MemSpace = ExSpace::memory_space;
+
+    /* Worklist Views in device-local memory, allocated BEFORE launching any kernels so an OOM
+     * on one rank returns the hard-failure status (3) cleanly into the collective tree-build poll. */
+    Kokkos::View<BfsItem*, MemSpace> wl_a;
+    Kokkos::View<BfsItem*, MemSpace> wl_b;
+    try {
+        wl_a = Kokkos::View<BfsItem*, MemSpace>(Kokkos::ViewAllocateWithoutInitializing("bfs_wl_a"), max_nodes);
+        wl_b = Kokkos::View<BfsItem*, MemSpace>(Kokkos::ViewAllocateWithoutInitializing("bfs_wl_b"), max_nodes);
+    } catch(...) {
+        printf("gpu_topology_emit_bfs: worklist alloc failed (max_nodes=%d)\n", max_nodes);
+        return 3;
+    }
+
     ExSpace ex;
     int h[TOPO_CTR_LEAF_CHAIN + 1] = {0, 0, start_node_index, 0, 0};
     int *ctr_dev = g_counters_dev;
@@ -897,12 +910,6 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     int *sz_next = g_counters_dev + TOPO_CTR_BFS_B;
     int *ncount  = g_counters_dev + TOPO_CTR_BFS_NODES;
     int *fail    = g_counters_dev + TOPO_CTR_BFS_FAIL;
-
-    /* Worklist Views in device-local memory.  Sized at max_nodes upper
-     * bound; in practice the worklist size at any one level is <= live
-     * leaf count, much smaller. */
-    Kokkos::View<BfsItem*, MemSpace> wl_a(Kokkos::ViewAllocateWithoutInitializing("bfs_wl_a"), max_nodes);
-    Kokkos::View<BfsItem*, MemSpace> wl_b(Kokkos::ViewAllocateWithoutInitializing("bfs_wl_b"), max_nodes);
 
     /* Initial population: for each topleaf with >= 1 particle, push a
      * BfsItem.  Compute parent_depth from the topleaf's len. */
@@ -932,7 +939,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         else {Kokkos::atomic_fetch_max(fail, 1);}
     });
     topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1);
-    gizmo_gpu_check_last_error("topo_bfs_init", ntl);
+    if(gizmo_gpu_check_last_error("topo_bfs_init", ntl) != 0) {return 3;}
 
     if(h[TOPO_CTR_BFS_FAIL]) {
         printf("gpu_topology_emit_bfs: worklist overflow at init\n");
@@ -1095,7 +1102,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         cur = TOPO_CTR_BFS_A + TOPO_CTR_BFS_B - cur;
         level_guard++;
         topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1);
-        gizmo_gpu_check_last_error("topo_bfs_level", curr_size);
+        if(gizmo_gpu_check_last_error("topo_bfs_level", curr_size) != 0) {return 3;}
     }
 #if TREE_LEAF_BUCKET_SIZE > 1
     g_leaf_chain_count = h[TOPO_CTR_LEAF_CHAIN];

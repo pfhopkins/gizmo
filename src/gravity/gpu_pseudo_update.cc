@@ -106,7 +106,7 @@ extern "C" int gpu_force_flag_localnodes(void)
     }
 
     ex.fence();
-    gizmo_gpu_check_last_error("gpu_force_flag_localnodes", NTopnodes);
+    if(gizmo_gpu_check_last_error("gpu_force_flag_localnodes", NTopnodes) != 0) {return 1;}
 
     return 0;
 }
@@ -311,7 +311,7 @@ extern "C" int gpu_scatter_pseudo_to_soa(void)
         tree_mirror_put_moments_dev_(&soa_v, k, n, e);
     });
     ex.fence();
-    gizmo_gpu_check_last_error("scatter_pseudo_to_soa", n_leaves);
+    if(gizmo_gpu_check_last_error("scatter_pseudo_to_soa", n_leaves) != 0) {return 1;}
     return 0;
 }
 
@@ -708,7 +708,7 @@ extern "C" int gpu_topnode_moment_resum(void)
 
     collect_resum_frontier_(root_abs, tree_base, MaxNodes_, DomainLen,
                             0, frontier_depth, jobs, &n_jobs, MAX_RESUM_JOBS, &bad_child);
-    if(bad_child) {endrun(6767); return 0;}
+    if(bad_child) {endrun(6767); return 1;}
 
     if(n_jobs > 0) {
 #ifdef _OPENMP
@@ -720,18 +720,18 @@ extern "C" int gpu_topnode_moment_resum(void)
                                                      frontier_depth, 0, NULL, NULL);
         }
         for(int j = 0; j < n_jobs; j++) {
-            if(jobs[j].bad_child) {endrun(6767); return 0;}
+            if(jobs[j].bad_child) {endrun(6767); return 1;}
         }
         double frontier_excess[MAX_RESUM_JOBS];
         for(int j = 0; j < n_jobs; j++) {frontier_excess[j] = jobs[j].excess;}
         int cursor = 0;
         topnode_resum_node_aos_(root_abs, tree_base, MaxNodes_, DomainLen,
                                 &bad_child, 0, frontier_depth, frontier_excess, &cursor);
-        if(bad_child) {endrun(6767); return 0;}
+        if(bad_child) {endrun(6767); return 1;}
     } else {
         topnode_resum_node_aos_(root_abs, tree_base, MaxNodes_, DomainLen,
                                 &bad_child, 0, 0, NULL, NULL);
-        if(bad_child) {endrun(6767); return 0;}
+        if(bad_child) {endrun(6767); return 1;}
     }
 
     /* Publish all updated INTERNAL_TOPLEVEL topnodes from AoS -> device-preferred SoA
@@ -756,7 +756,7 @@ extern "C" int gpu_topnode_moment_resum(void)
         tree_mirror_put_moments_dev_(&soa_v, k, n, e);
     });
     ex.fence();
-    gizmo_gpu_check_last_error("publish_topnode_resum", NTopnodes);
+    if(gizmo_gpu_check_last_error("publish_topnode_resum", NTopnodes) != 0) {return 1;}
 
     return 0;
 }
