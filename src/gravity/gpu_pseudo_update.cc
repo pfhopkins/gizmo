@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -75,26 +76,31 @@ extern "C" int gpu_force_flag_localnodes(void)
      * marks BITFLAG_TOPLEVEL on every topleaf, TOPLEVEL|INTERNAL_TOPLEVEL on every strict
      * ancestor, and BITFLAG_DEPENDS_ON_LOCAL_ELEMENT on local topleaves and their ancestors,
      * with zero temporary staging allocations or host-to-device index copies. */
-    Kokkos::parallel_for("flag_localnodes",
-                         Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
-                         KOKKOS_LAMBDA(int i) {
-        const int k_abs = dni[i];
-        if(k_abs < tree_base) {return;}
-        const int is_local = (dtask[i] == me);
-        const unsigned int leaf_bits = TOPLEVEL_BIT  | (is_local ? DEPENDS_BIT : 0u);
-        const unsigned int anc_bits  = ANCESTOR_BITS | (is_local ? DEPENDS_BIT : 0u);
-        const int k0 = k_abs - tree_base;
-        Kokkos::atomic_fetch_or(&bitflags_soa[k0], leaf_bits);
-        int p_abs = father_soa[k0];
-        while(p_abs >= tree_base) {
-            const int k = p_abs - tree_base;
-            const unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], anc_bits);
-            if((old & anc_bits) == anc_bits) {break;}
-            p_abs = father_soa[k];
-        }
-    });
-
-    ex.fence();
+    try {
+        const std::string fence_label("gpu_force_flag_localnodes");
+        Kokkos::parallel_for("flag_localnodes",
+                             Kokkos::RangePolicy<ExSp>(ex, 0, n_leaves),
+                             KOKKOS_LAMBDA(int i) {
+            const int k_abs = dni[i];
+            if(k_abs < tree_base) {return;}
+            const int is_local = (dtask[i] == me);
+            const unsigned int leaf_bits = TOPLEVEL_BIT  | (is_local ? DEPENDS_BIT : 0u);
+            const unsigned int anc_bits  = ANCESTOR_BITS | (is_local ? DEPENDS_BIT : 0u);
+            const int k0 = k_abs - tree_base;
+            Kokkos::atomic_fetch_or(&bitflags_soa[k0], leaf_bits);
+            int p_abs = father_soa[k0];
+            while(p_abs >= tree_base) {
+                const int k = p_abs - tree_base;
+                const unsigned int old = Kokkos::atomic_fetch_or(&bitflags_soa[k], anc_bits);
+                if((old & anc_bits) == anc_bits) {break;}
+                p_abs = father_soa[k];
+            }
+        });
+        ex.fence(fence_label);
+    } catch(...) {
+        (void) gizmo_gpu_check_last_error("gpu_force_flag_localnodes", n_leaves);
+        return 1;
+    }
     if(gizmo_gpu_check_last_error("gpu_force_flag_localnodes", n_leaves) != 0) {return 1;}
 
     /* AoS writeback on host OpenMP: keep Nodes_base host-resident under XNACK
@@ -603,7 +609,7 @@ static double topnode_resum_node_aos_(int no_abs,
     const unsigned int child_types_field =
         (child_types << BITFLAG_TYPEPRESENT_SHIFT) & BITFLAG_TYPEPRESENT_MASK;
 
-    /* --- AoS write (SoA mirror is published in one GPU kernel after all topnodes finish) */
+    /* --- AoS write (write-only SoA publish follows immediately below) */
     const MyFloat wanted = (MyFloat)(nominal_len + excess);
     if(wanted > Nodes[no_abs].len) {Nodes[no_abs].len = wanted;}
     Nodes[no_abs].u.d.mass     = mass;

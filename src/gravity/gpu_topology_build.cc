@@ -63,11 +63,15 @@ static int  g_topleaf_dev_cap     = 0;
 enum {TOPO_CTR_BFS_A = 0, TOPO_CTR_BFS_B, TOPO_CTR_BFS_NODES, TOPO_CTR_BFS_FAIL, TOPO_CTR_LEAF_CHAIN,
       TOPO_CTR_PREP_CROSSED, TOPO_CTR_PREP_UNRECOVERED, TOPO_CTR_PREP_OUTSIDE, TOPO_NCOUNTERS};
 static int *g_counters_dev        = NULL;  /* [TOPO_NCOUNTERS] */
-static int  g_counters_host[TOPO_NCOUNTERS]; /* persistent host staging so an exception cannot dangle a stack target */
+static int *g_counters_host_pin   = NULL;  /* [TOPO_NCOUNTERS] pinned host staging for truly async D2H counter readback */
+static int  g_counters_host_fb[TOPO_NCOUNTERS]; /* fallback if pinned alloc fails */
 
 static int *topo_counters_dev(void)
 {
     if(!g_counters_dev) {g_counters_dev = (int *) gizmo_gpu_alloc_device(TOPO_NCOUNTERS * sizeof(int), "treescratch_build_counters");}
+    if(g_counters_dev && !g_counters_host_pin) {
+        g_counters_host_pin = (int *) gizmo_gpu_alloc_pinned_host(TOPO_NCOUNTERS * sizeof(int), "treescratch_build_counters_host");
+    }
     return g_counters_dev;
 }
 static int topo_counters_zero(Kokkos::DefaultExecutionSpace &ex, int first, int n)
@@ -81,16 +85,23 @@ static int topo_counters_zero(Kokkos::DefaultExecutionSpace &ex, int first, int 
 }
 static int topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *vals, int n)
 {
+    int *dst = g_counters_host_pin ? g_counters_host_pin : g_counters_host_fb;
     try {
         const std::string fence_label("topo_counters_get");
-        Kokkos::deep_copy(ex,
-                          Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_host, n),
-                          Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_dev + first, n));
+        if(g_counters_host_pin) {
+            Kokkos::deep_copy(ex,
+                              Kokkos::View<int*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(dst, n),
+                              Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_dev + first, n));
+        } else {
+            Kokkos::deep_copy(ex,
+                              Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(dst, n),
+                              Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_dev + first, n));
+        }
         ex.fence(fence_label);
     } catch(...) {
         return 1;
     }
-    memcpy(vals, g_counters_host, (size_t) n * sizeof(int));
+    memcpy(vals, dst, (size_t) n * sizeof(int));
     return 0;
 }
 
@@ -963,7 +974,11 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         (void) gizmo_gpu_check_last_error("topo_bfs_init", ntl);
         return 3;
     }
-    if(gizmo_gpu_check_last_error("topo_bfs_init", ntl) != 0) {return 3;}
+    if(gizmo_gpu_check_last_error("topo_bfs_init", ntl) != 0) {
+        gizmo_gpu_free_device(wl_a);
+        gizmo_gpu_free_device(wl_b);
+        return 3;
+    }
 
     if(h[TOPO_CTR_BFS_FAIL]) {
         gizmo_gpu_free_device(wl_a);
@@ -1134,7 +1149,11 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
             (void) gizmo_gpu_check_last_error("topo_bfs_level", curr_size);
             return 3;
         }
-        if(gizmo_gpu_check_last_error("topo_bfs_level", curr_size) != 0) {return 3;}
+        if(gizmo_gpu_check_last_error("topo_bfs_level", curr_size) != 0) {
+            gizmo_gpu_free_device(wl_a);
+            gizmo_gpu_free_device(wl_b);
+            return 3;
+        }
     }
     gizmo_gpu_free_device(wl_a);
     gizmo_gpu_free_device(wl_b);
@@ -1446,6 +1465,7 @@ extern "C" void gpu_topology_build_release(void)
     gizmo_gpu_free_device(g_topleaf_cursor_dev); g_topleaf_cursor_dev = NULL;
     g_topleaf_dev_cap = 0;
     gizmo_gpu_free_device(g_counters_dev);       g_counters_dev       = NULL;
+    gizmo_gpu_free_pinned_host(g_counters_host_pin); g_counters_host_pin = NULL;
     if(g_slot_to_particle) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_slot_to_particle); g_slot_to_particle = NULL;}
     if(g_retained_slots)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_retained_slots);   g_retained_slots   = NULL;}
 #if TREE_LEAF_BUCKET_SIZE > 1

@@ -497,6 +497,7 @@ int force_treebuild(int npart, struct unbind_data *mp)
        reduction below carries it too, and a build that is not the whole tree everywhere keeps nothing
        from this stage. */
     const int whole_tree_local = (mp == NULL && npart == NumPart) ? 1 : 0;
+    long prep_failed_local = 0;
     if(whole_tree_local)
     {
         if(gpu_topology_prepare_retained_attachment(npart, force_tree_global_topology_valid(),
@@ -504,22 +505,30 @@ int force_treebuild(int npart, struct unbind_data *mp)
         {
             printf("force_treebuild: task %d could not prepare retained top-leaf attachments\n", ThisTask);
             endrun(91564);
+            prep_failed_local = 1;
         }
     }
     else {gpu_topology_forget_prepared();}
 
-    /* Three globally-reduced answers, in one collective every rank reaches.  "Restore ownership" is a
+    /* Globally-reduced answers, in one collective every rank reaches.  "Restore ownership" is a
        request the caller can honour with a repartition, and is raised only when there is something to
        restore: a build with no crossers needs nothing from the standing tree, which is why an ordinary
        build after a decomposition is unaffected.  "Unrecovered" is a valid standing tree that
        nevertheless cannot place a particle -- the tree and the particles disagree, and there is nothing
-       to fall back to. */
-    long counts_local[4], counts_any[4];
+       to fall back to.  "prep_failed" drains a retained-attachment error cleanly before rebuilding. */
+    long counts_local[5], counts_any[5];
     counts_local[0] = (crossed_local > 0 && !force_tree_global_topology_valid()) ? 1 : 0;
     counts_local[1] = unrecovered_local;
     counts_local[2] = whole_tree_local ? 0 : 1;
     counts_local[3] = outside_extent_local;
-    MPI_Allreduce(counts_local, counts_any, 4, MPI_LONG, MPI_MAX, MPI_COMM_WORLD);
+    counts_local[4] = prep_failed_local;
+    MPI_Allreduce(counts_local, counts_any, 5, MPI_LONG, MPI_MAX, MPI_COMM_WORLD);
+    if(counts_any[4] > 0)
+    {
+        gpu_topology_forget_prepared();
+        gizmo_exit_bad_stop_if_requested("forcetree:prepare_retained_attachment");
+        return 0;
+    }
     if(counts_any[2] > 0)
     {
         gpu_topology_forget_prepared();   /* not the whole tree somewhere: this build keeps nothing */
