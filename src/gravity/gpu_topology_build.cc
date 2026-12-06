@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <string>
 #include <type_traits>
 
 #include <Kokkos_Core.hpp>
@@ -62,22 +63,35 @@ static int  g_topleaf_dev_cap     = 0;
 enum {TOPO_CTR_BFS_A = 0, TOPO_CTR_BFS_B, TOPO_CTR_BFS_NODES, TOPO_CTR_BFS_FAIL, TOPO_CTR_LEAF_CHAIN,
       TOPO_CTR_PREP_CROSSED, TOPO_CTR_PREP_UNRECOVERED, TOPO_CTR_PREP_OUTSIDE, TOPO_NCOUNTERS};
 static int *g_counters_dev        = NULL;  /* [TOPO_NCOUNTERS] */
+static int  g_counters_host[TOPO_NCOUNTERS]; /* persistent host staging so an exception cannot dangle a stack target */
 
 static int *topo_counters_dev(void)
 {
     if(!g_counters_dev) {g_counters_dev = (int *) gizmo_gpu_alloc_device(TOPO_NCOUNTERS * sizeof(int), "treescratch_build_counters");}
     return g_counters_dev;
 }
-static void topo_counters_zero(Kokkos::DefaultExecutionSpace &ex, int first, int n)
+static int topo_counters_zero(Kokkos::DefaultExecutionSpace &ex, int first, int n)
 {
-    Kokkos::deep_copy(ex, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_dev + first, n), 0);
+    try {
+        Kokkos::deep_copy(ex, Kokkos::View<int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_dev + first, n), 0);
+        return 0;
+    } catch(...) {
+        return 1;
+    }
 }
-static void topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *vals, int n)
+static int topo_counters_get(Kokkos::DefaultExecutionSpace &ex, int first, int *vals, int n)
 {
-    Kokkos::deep_copy(ex,
-                      Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(vals, n),
-                      Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_dev + first, n));
-    ex.fence();
+    try {
+        const std::string fence_label("topo_counters_get");
+        Kokkos::deep_copy(ex,
+                          Kokkos::View<int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_host, n),
+                          Kokkos::View<const int*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged> >(g_counters_dev + first, n));
+        ex.fence(fence_label);
+    } catch(...) {
+        return 1;
+    }
+    memcpy(vals, g_counters_host, (size_t) n * sizeof(int));
+    return 0;
 }
 
 /* Subset-build slot->particle map. force_treebuild(npart, mp) may request a
@@ -640,7 +654,10 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
     using ExSpace = Kokkos::DefaultExecutionSpace;
     ExSpace ex;
     int *ctr = g_counters_dev + TOPO_CTR_PREP_CROSSED;   /* device memory: see g_counters_dev */
-    topo_counters_zero(ex, TOPO_CTR_PREP_CROSSED, 3);
+    if(topo_counters_zero(ex, TOPO_CTR_PREP_CROSSED, 3) != 0) {
+        (void) gizmo_gpu_check_last_error("topo_keys_and_assign_zero", 3);
+        return 1;
+    }
 
     Kokkos::parallel_for("topo_keys_and_assign", Kokkos::RangePolicy<ExSpace>(ex, 0, npart), KOKKOS_LAMBDA(int i) {
         /* Tested before the key is formed: outside the extent the key would name another cell. */
@@ -672,7 +689,11 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
         if(retained_node < tbase || retained_node >= tbase + maxn) {Kokkos::atomic_fetch_add(&ctr[1], 1); return;}
         pt[i] = retained;
     });
-    int prep[3]; topo_counters_get(ex, TOPO_CTR_PREP_CROSSED, prep, 3);
+    int prep[3];
+    if(topo_counters_get(ex, TOPO_CTR_PREP_CROSSED, prep, 3) != 0) {
+        (void) gizmo_gpu_check_last_error("topo_keys_and_assign", npart);
+        return 1;
+    }
     if(gizmo_gpu_check_last_error("topo_keys_and_assign", npart) != 0) {return 1;}
     int n_crossed = prep[0], n_unrecovered = prep[1], n_outside_extent = prep[2];
     if(n_crossed_out)     {*n_crossed_out = (long) n_crossed;}
@@ -938,7 +959,10 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         if(slot < max_nodes) {wl_a(slot) = w;}
         else {Kokkos::atomic_fetch_max(fail, 1);}
     });
-    topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1);
+    if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1) != 0) {
+        (void) gizmo_gpu_check_last_error("topo_bfs_init", ntl);
+        return 3;
+    }
     if(gizmo_gpu_check_last_error("topo_bfs_init", ntl) != 0) {return 3;}
 
     if(h[TOPO_CTR_BFS_FAIL]) {
@@ -953,7 +977,10 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     int level_guard = 0;
     while(h[cur] > 0 && h[TOPO_CTR_BFS_FAIL] == 0 && level_guard < GIZMO_GPU_MORTON_MAX_DEPTH + 4) {
         int curr_size = h[cur];
-        topo_counters_zero(ex, TOPO_CTR_BFS_A + TOPO_CTR_BFS_B - cur, 1);
+        if(topo_counters_zero(ex, TOPO_CTR_BFS_A + TOPO_CTR_BFS_B - cur, 1) != 0) {
+            (void) gizmo_gpu_check_last_error("topo_bfs_level_zero", 1);
+            return 3;
+        }
 
         Kokkos::parallel_for("topo_bfs_level", Kokkos::RangePolicy<ExSpace>(ex, 0, curr_size), KOKKOS_LAMBDA(int i) {
             BfsItem w = wl_curr(i);
@@ -1101,7 +1128,10 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         int *tmpp = sz_curr; sz_curr = sz_next; sz_next = tmpp;
         cur = TOPO_CTR_BFS_A + TOPO_CTR_BFS_B - cur;
         level_guard++;
-        topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1);
+        if(topo_counters_get(ex, TOPO_CTR_BFS_A, h, TOPO_CTR_LEAF_CHAIN + 1) != 0) {
+            (void) gizmo_gpu_check_last_error("topo_bfs_level", curr_size);
+            return 3;
+        }
         if(gizmo_gpu_check_last_error("topo_bfs_level", curr_size) != 0) {return 3;}
     }
 #if TREE_LEAF_BUCKET_SIZE > 1

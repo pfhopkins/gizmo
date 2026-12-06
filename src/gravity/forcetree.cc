@@ -675,7 +675,8 @@ let_build_attempt:
     /* set TOPLEVEL/INTERNAL_TOPLEVEL/DEPENDS bitflags in SoA
      * (and mirror to AoS for force_exchange_pseudodata / force_treeupdate_pseudos
      * which still run on CPU). */
-    if(gpu_force_flag_localnodes() != 0) {endrun(90000071);}
+    int flag_failed = 0;
+    if(gpu_force_flag_localnodes() != 0) {endrun(90000071); flag_failed = 1;}
     /* Non-blocking overlap: post the pseudo-data Iallgathervs first, then run the
      * LET MPI round concurrently, then wait/unpack pseudo-data and resum.
      * LET pack reads only LOCAL Nodes/Extnodes (which are already valid from
@@ -706,7 +707,7 @@ let_build_attempt:
      * collective). */
     int flags_local[3], flags_any[3] = {0, 0, 0};
     flags_local[0] = (let_status == LET_OVERFLOW_RETRYABLE);
-    flags_local[1] = (let_status == LET_PACK_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0);
+    flags_local[1] = (let_status == LET_PACK_OOM) || (let_status == LET_ARENA_SHORT) || (let_status == LET_FOREIGN_STORAGE_SHORT) || (let_status == LET_UNPACK_INTERNAL) || (pseudo_status != 0) || flag_failed;
     /* Whether this is a build over the whole particle set, for the integrity check at the end.
        It rides here rather than in its own reduction, and must be reduced UNCONDITIONALLY: the
        predicate is rank-local, and SUBFIND calls force_treebuild(NumPartGroup, NULL) after an
@@ -787,8 +788,9 @@ let_build_attempt:
         if(pseudo_ok) {
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
             let_finalize_unredirected_foreign_topleaves();
+            if(gizmo_controlled_stop_code() != 0) {pseudo_ok = 0;}
 #endif
-            if(gpu_topnode_moment_resum() != 0) {endrun(90000074); pseudo_ok = 0;}
+            if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000074); pseudo_ok = 0;}
         }
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* needs every rank's top-leaf bounds, just exchanged */
@@ -4812,11 +4814,12 @@ void force_refresh_node_moments(void)
          * left at zero by the GPU bypass and Mode B's SYMMETRIC walker
          * over-prunes (observed as lost neighbours). */
         force_refresh_hmax_per_type_host(Numnodestree);
-        if(gpu_force_flag_localnodes() != 0)     {endrun(90000087);}
+        int flag_failed = 0;
+        if(gpu_force_flag_localnodes() != 0)     {endrun(90000087); flag_failed = 1;}
         int pseudo_status = force_exchange_pseudodata();
         /* skip dependent pseudo-update on an unmatched complete or a post stopped part-way (soft bad-stop set);
          * drains at gravtree:after_refresh_moments. */
-        int pseudo_ok = !pseudo_status;
+        int pseudo_ok = (!pseudo_status && !flag_failed);
         if(pseudo_ok) {
             if(gpu_scatter_pseudo_to_soa() != 0)     {endrun(90000088); pseudo_ok = 0;}
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000089); pseudo_ok = 0;}
