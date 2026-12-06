@@ -312,6 +312,77 @@ static double *tu_drift_kick_table_dev = NULL;
 static char   *tu_grav_walk_scratch_buf = NULL;
 static size_t  tu_grav_walk_scratch_cap = 0;
 
+/* Per-particle last-walk gravity interaction predictor (pure host DRAM, 0 B device HBM).
+ * Each 64-bit slot packs a 32-bit layout epoch (upper 32 bits, nonzero when valid) and the full
+ * 32-bit non-negative interaction count (lower 32 bits, no saturation across all positive int
+ * values). Invalidation increments the epoch in O(1) without touching O(NumPart) memory on tiny
+ * steps. Sizing/allocation runs ONLY during already-global whole-tree phases (force_treebuild,
+ * restart load) against All.TreeParticleSlots, so per-step gravity walks never allocate or resize
+ * on tiny-N steps. Retained host-DRAM bound: O(peak_TreeParticleSlots) (8 bytes per slot, 0 B
+ * when disabled via host backend, GravityHostWalkMaxWork == 0, or resolved gravity host-walk
+ * threshold == 0). Released at shutdown via gravity_last_ninter_free(). */
+static std::vector<uint64_t> g_last_grav_ninter;
+static uint32_t g_last_grav_ninter_epoch = 1u;
+
+static inline bool gravity_last_ninter_is_enabled(void)
+{
+    return (!gizmo_gpu_default_space_is_host() &&
+            All.GravityHostWalkMaxWork != 0 &&
+            gizmo_gpu_offload_min_count(GPU_OFFLOAD_GRAVITY_WALK) > 0);
+}
+
+void gravity_last_ninter_invalidate(void)
+{
+    if(g_last_grav_ninter_epoch == UINT32_MAX) {
+        g_last_grav_ninter_epoch = 1u;
+        if(!g_last_grav_ninter.empty()) {
+            memset(g_last_grav_ninter.data(), 0, g_last_grav_ninter.size() * sizeof(uint64_t));
+        }
+    } else {
+        g_last_grav_ninter_epoch++;
+    }
+}
+
+void gravity_last_ninter_free(void)
+{
+    std::vector<uint64_t>().swap(g_last_grav_ninter);
+    g_last_grav_ninter_epoch = 1u;
+}
+
+void gravity_last_ninter_prepare(int nslots)
+{
+    if(!gravity_last_ninter_is_enabled() || nslots <= 0) {
+        if(g_last_grav_ninter.capacity() > 0) {gravity_last_ninter_free();}
+        return;
+    }
+    const size_t need = (size_t) nslots;
+    if(need > g_last_grav_ninter.size()) {
+        try {
+            if(need > g_last_grav_ninter.capacity()) {
+                g_last_grav_ninter.reserve(need + need / 8u + 1024u);
+            }
+            g_last_grav_ninter.resize(need, 0ULL);
+        } catch(const std::bad_alloc &) {
+            gravity_last_ninter_free();
+        }
+    }
+}
+
+void gravity_last_ninter_record(int target, int n_interactions)
+{
+    if((unsigned) target < g_last_grav_ninter.size()) {
+        const uint32_t val = (n_interactions > 0) ? (uint32_t) n_interactions : 0u;
+        g_last_grav_ninter[(size_t) target] = ((uint64_t) g_last_grav_ninter_epoch << 32) | (uint64_t) val;
+    }
+}
+
+unsigned int gravity_last_ninter_get(int target)
+{
+    if((unsigned) target >= g_last_grav_ninter.size()) {return 0u;}
+    const uint64_t packed = g_last_grav_ninter[(size_t) target];
+    return ((uint32_t) (packed >> 32) == g_last_grav_ninter_epoch) ? (unsigned int) (packed & 0xffffffffULL) : 0u;
+}
+
 static char *gpu_grav_walk_scratch_acquire(size_t bytes)
 {
     if(bytes == 0) {bytes = 64;}
@@ -2610,6 +2681,20 @@ static int gpu_gravtree_walk_packets(const gpu_grav_walk_ctx_t &ctx, const int *
                                      int *d_fail_by_reason)
 {
     if(gpu_grav_coop_first_row(n_cand) >= 0) {
+        /* When n_cand is sparse enough that giving every target its own full cooperative team
+         * still uses at most 1 / q_dev of the device's hardware lanes (so a q_dev-wide packet
+         * would utilize < 1 / q_dev^2 of the device), launch GravPacketSingleTeamPolicy (q_dev=1):
+         * q_dev-times more lanes per target (64 vs 8) and zero cross-target union-bloat across
+         * spatially scattered sparse targets. */
+        const int q_dev = gpu_grav_coop_packet_width(g_grav_coop_rows[0].team);
+        if(q_dev > 1 &&
+           (long long) n_cand * (long long) q_dev * (long long) GRAV_COOP_MAX_LANES_PER_TARGET <= (long long) gizmo_gpu_lane_count())
+        {
+            if(gpu_gravtree_walk_packets_as<GravPacketSingleTeamPolicy>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
+                                                                        d_fail_by_reason, "gravtree_walk_packets_single_team") == 0) {
+                return 0;
+            }
+        }
         if(gpu_gravtree_walk_packets_as<GravPacketMaskedTeamPolicy>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
                                                                     d_fail_by_reason, "gravtree_walk_packets_team") == 0) {
             return 0;
@@ -2844,6 +2929,9 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
      * ti_curr_host. */
     int *idx_host = (int *) mymalloc("gpu_grav_idx", num_active_total * sizeof(int));
     int num_active = 0;
+    unsigned int max_est_ia = 0;
+    long long sum_est_ia = 0;
+    const bool check_work_override = (gravity_last_ninter_is_enabled() && !g_last_grav_ninter.empty());
     for(int a = 0; a < num_active_total; a++) {
         int i = ActiveParticleList[a];
         if(ProcessedFlag[i]) {continue;}
@@ -2854,13 +2942,36 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
          * the CPU primary walk: a cached/extrapolated particle is finalized later). */
         if(!gravity_treewalk_candidate_prewalk(i, a)) {continue;}
         idx_host[num_active++] = i;
+        if(check_work_override) {
+            const unsigned int est_ia = gravity_last_ninter_get(i);
+            if(est_ia > max_est_ia) {max_est_ia = est_ia;}
+            sum_est_ia += (long long) est_ia;
+        }
     }
     if(host_candidates_left) {*host_candidates_left = num_active;}
     if(num_active <= 0) {myfree(idx_host); return 0;}
 
-    /* Few enough candidates that the host walk is the cheaper route (gravity_walk_route_to_host).
-     * Returning with ProcessedFlag untouched leaves every candidate to the host loop in gravtree.cc. */
-    if(gravity_walk_route_to_host(num_active)) {myfree(idx_host); return 0;}
+    /* Few enough candidates that the host walk is normally the cheaper route (gravity_walk_route_to_host).
+     * When GravityHostWalkMaxWork != 0 on a GPU backend, still route to the device if any single target's
+     * prior walk cost reached the heavy-straggler threshold (default 16384 interactions, where one CPU thread
+     * stalls for tens of ms while a 64-thread GPU cooperative team finishes in ~1-2 ms) or if total estimated
+     * interactions exceed the configured count threshold's nominal work budget (min_count * 2048). */
+    if(gravity_walk_route_to_host(num_active)) {
+        bool heavy_override = false;
+        if(check_work_override) {
+            static constexpr unsigned int GRAV_HEAVY_STRAGGLER_SINGLE_IA_DEFAULT = 16384u;
+            static constexpr long long    GRAV_NOMINAL_IA_PER_PART               = 2048LL;
+            const unsigned int single_cap = (All.GravityHostWalkMaxWork > 0)
+                                                ? (unsigned int) All.GravityHostWalkMaxWork
+                                                : GRAV_HEAVY_STRAGGLER_SINGLE_IA_DEFAULT;
+            const int min_count = gizmo_gpu_offload_min_count(GPU_OFFLOAD_GRAVITY_WALK);
+            const long long work_budget = (min_count > 0) ? ((long long) min_count * GRAV_NOMINAL_IA_PER_PART) : 0LL;
+            if(max_est_ia >= single_cap || (work_budget > 0 && sum_est_ia >= work_budget)) {
+                heavy_override = true;
+            }
+        }
+        if(!heavy_override) {myfree(idx_host); return 0;}
+    }
 
     /* Acquire the arena (P_dev + CellP_dev in SharedSpace) */
     gpu_particles_arena_set_site("gpu_gravtree_walk_primary");
@@ -2936,8 +3047,8 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
     double       *d_pot    = (double *)       (scratch_block + scratch.pot);
     int          *d_fail_by_reason = (int *) (scratch_block + scratch.fail_by_reason);
     int          *d_strag_count    = (int *) (scratch_block + scratch.strag_count);
-    memcpy(d_idx, idx_host, num_active * sizeof(int));
-    memset(d_failed, 0, num_active * sizeof(int));
+    memcpy(d_idx, idx_host, (size_t) num_active * sizeof(int));
+    memset(d_failed, 0, (size_t) num_active * sizeof(int));
     memset(d_fail_by_reason, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
     d_strag_count[0] = 0;
     for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = 0;}
@@ -3424,6 +3535,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
             ProcessedFlag[i] = 1;
             costtotal_added += d_ninter[a];
             gravity_record_walk_work(i, d_ninter[a]);
+            gravity_last_ninter_record(i, d_ninter[a]);
 
             /* No arena mirror-update here: under UVM-canonical
              * P_dev = arena_P aliases host P[], so the

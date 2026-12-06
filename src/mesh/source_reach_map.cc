@@ -150,9 +150,16 @@ void for_remote_leaves_near(const double c[3], const double hw[3], double R, F &
 
 /* Build this rank's lists for its own leaves T.  Returns 0 on success; 1 if a member's reach cannot be bounded or an
  * allocation failed; 2 if a member is not at the current time (a moment refresh mid-step: the next tree build can succeed). */
-int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
+int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread, const ModeBHostTreeView *hv)
 {
     const int tree_slots = All.TreeParticleSlots, local_end = All.TreeNodeIndexBase + MaxNodes;
+    const int use_hv = (hv && hv->nodes && hv->nextnode && hv->father &&
+                        hv->tree_base == All.TreeNodeIndexBase && hv->tree_slots >= tree_slots) ? 1 : 0;
+    const int hv_base = use_hv ? hv->tree_base : 0;
+    const int hv_nnodes = use_hv ? hv->num_nodes : 0;
+    const ModeBHostNode *hv_nodes = use_hv ? hv->nodes : nullptr;
+    const int *hv_nextnode = use_hv ? hv->nextnode : nullptr;
+    const int *hv_father = use_hv ? hv->father : nullptr;
     int failed = 0, behind = 0;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) reduction(|:failed, behind)
@@ -174,11 +181,14 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
         std::vector<int> mtype;
         double t_reach_max = 0;
         int nonfinite = 0;   /* a member whose radius cannot be bounded: the build fails, and the leaf is not scanned */
-        const int stop = Nodes[t_node].u.d.sibling;
-        int p = Nodes[t_node].u.d.nextnode;
+        const int t_off = t_node - hv_base;
+        const int t_in_hv = (use_hv && t_off >= 0 && t_off < hv_nnodes);
+        const int stop = t_in_hv ? hv_nodes[t_off].sibling : Nodes[t_node].u.d.sibling;
+        int p = t_in_hv ? hv_nodes[t_off].nextnode : Nodes[t_node].u.d.nextnode;
         while(p >= 0 && p != stop) {
             if(p < tree_slots) {
-                if(Father[p] >= 0 && P[p].Mass > 0) {
+                const int father_p = use_hv ? hv_father[p] : Father[p];
+                if(father_p >= 0 && P[p].Mass > 0) {
                     if(P[p].Ti_current != All.Ti_Current) {behind = 1;}
                     const double h = SOURCE_REACH_RADIUS_MARGIN * force_hmax_per_type_particle_radius(p);
                     g_covered[p] = float_at_or_below(h);
@@ -189,16 +199,21 @@ int build_own_lists(std::vector<std::vector<SourceReachEntry>> &per_thread)
                     mreach.push_back(h); mtest.push_back(test); mtype.push_back((int) P[p].Type);
                     if(test > t_reach_max) {t_reach_max = test;}
                 }
-                p = Nextnode[p];
+                p = use_hv ? hv_nextnode[p] : Nextnode[p];
             } else if(p >= All.TreeNodeIndexBase && p < local_end) {
-                p = Nodes[p].u.d.nextnode;
+                const int p_off = p - hv_base;
+                p = (use_hv && p_off >= 0 && p_off < hv_nnodes) ? hv_nodes[p_off].nextnode : Nodes[p].u.d.nextnode;
             } else {
                 break;   /* an own leaf holds only local nodes and particles */
             }
         }
         const int nm = (int) mreach.size();
-        const double tc[3] = {(double) Nodes[t_node].center[0], (double) Nodes[t_node].center[1], (double) Nodes[t_node].center[2]};
-        const double th = 0.5 * (double) Nodes[t_node].len, thw[3] = {th, th, th};
+        const double tc[3] = {
+            t_in_hv ? hv_nodes[t_off].center[0] : (double) Nodes[t_node].center[0],
+            t_in_hv ? hv_nodes[t_off].center[1] : (double) Nodes[t_node].center[1],
+            t_in_hv ? hv_nodes[t_off].center[2] : (double) Nodes[t_node].center[2]
+        };
+        const double th = 0.5 * (t_in_hv ? hv_nodes[t_off].len : (double) Nodes[t_node].len), thw[3] = {th, th, th};
         if(nm == 0 || nonfinite) {continue;}
         /* member offsets from the leaf's centre, under the box wrap, and their box */
         std::vector<double> moff(3 * (size_t) nm);
@@ -343,41 +358,69 @@ void source_reach_map_build(int usable)
         g_stale.assign(NTopleaves, 0);
         g_covered.assign(All.TreeParticleSlots > 0 ? All.TreeParticleSlots : 0, -1.0f);
         g_own.clear();
+        const int base = All.TreeNodeIndexBase;
+        const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+        const int use_hv_nodes = (hv && hv->nodes && hv->tree_base == base) ? 1 : 0;
+        const int hv_nnodes = use_hv_nodes ? hv->num_nodes : 0;
+        const ModeBHostNode *hv_nodes = use_hv_nodes ? hv->nodes : nullptr;
         for(int t = 0; t < NTopleaves; t++) {
             const int no = DomainNodeIndex[t];
+            const int off = no - base;
+            const int in_hv = (use_hv_nodes && off >= 0 && off < hv_nnodes);
             /* every rank holds the owner's speed and growth bounds here, bit-identical, just exchanged with the top-leaf moments,
                so every rank rounds them to the same allowance the owner's lists were tested with (or less) */
-            g_widen_allowed[t] = float_at_or_below(TREE_NODE_WIDENING_DELTA((double) Extnodes[no].vmax, g_lifetime_drift));
-            g_growth_allowed[t] = float_at_or_below((double) Extnodes[no].divVmax * g_lifetime_drift);
+            const double vmax = in_hv ? hv_nodes[off].vmax : (double) Extnodes[no].vmax;
+            const double divVmax = in_hv ? hv_nodes[off].divVmax : (double) Extnodes[no].divVmax;
+            const double nlen = in_hv ? hv_nodes[off].len : (double) Nodes[no].len;
+            g_widen_allowed[t] = float_at_or_below(TREE_NODE_WIDENING_DELTA(vmax, g_lifetime_drift));
+            g_growth_allowed[t] = float_at_or_below(divVmax * g_lifetime_drift);
             if(DomainTask[t] == ThisTask) {
-                OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * (double) Nodes[no].len);
+                OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * nlen);
                 own.recv_first = own.recv_end = 0;
                 g_own.push_back(own);
             }
         }
         /* pruning sizes of the replicated top-level tree, from the leaves up (children sit above their father in Nodes) */
-        const int base = All.TreeNodeIndexBase;
+        const int use_hv_top = (use_hv_nodes && NTopnodes <= hv_nnodes);
         g_top_enclose.assign(NTopnodes, 0.0f);
-        for(int k = 0; k < NTopnodes; k++) {g_top_enclose[k] = float_at_or_above(0.5 * (double) Nodes[base + k].len);}
+        for(int k = 0; k < NTopnodes; k++) {
+            const double nlen = use_hv_top ? hv_nodes[k].len : (double) Nodes[base + k].len;
+            g_top_enclose[k] = float_at_or_above(0.5 * nlen);
+        }
         for(int k = NTopnodes - 1; k >= 1; k--) {
-            const int f = Nodes[base + k].u.d.father - base;
+            const int f = (use_hv_top ? hv_nodes[k].father : Nodes[base + k].u.d.father) - base;
             if(f < 0 || f >= NTopnodes) {continue;}
             double d = 0;
-            for(int c = 0; c < 3; c++) {d = DMAX(d, fabs((double) Nodes[base + k].center[c] - (double) Nodes[base + f].center[c]));}
+            for(int c = 0; c < 3; c++) {
+                const double ck = use_hv_top ? hv_nodes[k].center[c] : (double) Nodes[base + k].center[c];
+                const double cf = use_hv_top ? hv_nodes[f].center[c] : (double) Nodes[base + f].center[c];
+                d = DMAX(d, fabs(ck - cf));
+            }
             const double need = d + (double) g_top_enclose[k];
             if(need > (double) g_top_enclose[f]) {g_top_enclose[f] = float_at_or_above(need);}
         }
         g_top_walk.resize((size_t) NTopnodes);
         for(int k = 0; k < NTopnodes; k++) {
-            const struct NODE &nd = Nodes[base + k];
             TopTreeWalkNode &tw = g_top_walk[(size_t) k];
-            tw.center[0] = (double) nd.center[0];
-            tw.center[1] = (double) nd.center[1];
-            tw.center[2] = (double) nd.center[2];
+            int nxt, sib;
+            if(use_hv_top) {
+                const ModeBHostNode &hn = hv_nodes[k];
+                tw.center[0] = hn.center[0];
+                tw.center[1] = hn.center[1];
+                tw.center[2] = hn.center[2];
+                tw.half_len = 0.5 * hn.len;
+                nxt = hn.nextnode;
+                sib = hn.sibling;
+            } else {
+                const struct NODE &nd = Nodes[base + k];
+                tw.center[0] = (double) nd.center[0];
+                tw.center[1] = (double) nd.center[1];
+                tw.center[2] = (double) nd.center[2];
+                tw.half_len = 0.5 * (double) nd.len;
+                nxt = nd.u.d.nextnode;
+                sib = nd.u.d.sibling;
+            }
             tw.half_enclose = g_top_enclose[(size_t) k];
-            tw.half_len = 0.5 * (double) nd.len;
-            const int nxt = nd.u.d.nextnode;
-            const int sib = nd.u.d.sibling;
             tw.next_rel = (nxt >= base && nxt < base + NTopnodes) ? (nxt - base) : -1;
             tw.sib_rel  = (sib >= base && sib < base + NTopnodes) ? (sib - base) : -1;
             tw.leaf = g_map->topleaf_of(base + k, base);
@@ -387,7 +430,7 @@ void source_reach_map_build(int usable)
 #else
         std::vector<std::vector<SourceReachEntry>> per_thread(1);
 #endif
-        const int lists = build_own_lists(per_thread);
+        const int lists = build_own_lists(per_thread, hv);
         std::vector<TopTreeWalkNode>().swap(g_top_walk);
         if(lists == 1) {ok = 0;} else if(lists == 2 && ok > 1) {ok = 1;}
         size_t total = 0;
@@ -456,10 +499,17 @@ void source_reach_map_build_if_due(void)
     g_tree_ti = -1;   /* tried once for this tree: a failed build is not repeated before the next one */
 }
 
+/* Before the map has ever been built, estimate its build cost as a fraction of the full
+ * treebuild + LET exchange time (g_tb_local / tb). Using 1.0 * tb dramatically overestimates
+ * map build cost (e.g. ~1.16 s vs actual ~0.07 s on FIF), stalling activation for dozens of
+ * steps; once built once, g_b_local / g_B_all hold the exact measured cost and g_E_nogain
+ * turns the map off whenever saved <= g_B_all. */
+static constexpr double SOURCE_REACH_COLD_COST_TB_FRAC = 0.25;
+
 double source_reach_map_cold_budget(void)
 {
     if(g_valid || g_tree_ti != All.Ti_Current || g_E_nogain >= 0) {return -1.0;}
-    return (g_b_local >= 0) ? g_b_local : g_tb_local;   /* what the map would cost: its last build, or the tree build it is part of */
+    return (g_b_local >= 0) ? g_b_local : (SOURCE_REACH_COLD_COST_TB_FRAC * g_tb_local);
 }
 
 void source_reach_map_gate_fill(long long *v, double t_discovery, int stopped, long long n_queries)
@@ -500,8 +550,8 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
         if(ThisTask == 0) {printf("source-reach map: on (cold receiver walk stopped after the map's cost)\n"); fflush(stdout);}
     }
     if(g_wanted || g_map_this_tree) {return;}
-    /* the map's measured cost per tree, or before it was ever built the tree build it is part of */
-    const double cost = (g_B_all >= 0) ? g_B_all : tb;
+    /* the map's measured cost per tree, or before it was ever built a fraction of the tree build it is part of */
+    const double cost = (g_B_all >= 0) ? g_B_all : (SOURCE_REACH_COLD_COST_TB_FRAC * tb);
     if(g_E_tree > cost && g_E_tree > g_E_nogain) {
         g_wanted = 1;
         if(ThisTask == 0) {printf("source-reach map: on (corridor imbalance %g s this tree > cost %g s)\n", g_E_tree, cost); fflush(stdout);}

@@ -678,6 +678,9 @@ void restart(int modus)
 		  int ivm;
 		  for(ivm = 0; ivm < Numnodestree; ivm++) {Extnodes_base[ivm].Flag = 0;}
 		  GlobFlag = 0;
+		  mode_b_host_tree_invalidate();
+		  gravity_last_ninter_invalidate();
+		  mode_b_host_tree_build();
 		}
 	    }
 
