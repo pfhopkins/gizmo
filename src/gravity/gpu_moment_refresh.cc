@@ -284,7 +284,6 @@ static void precompute_free_(precomputed_t& pre)
 }
 } /* anonymous namespace */
 
-
 /* ------------------------------------------------------------------ */
 /* Father[i] mirror in SharedSpace.  Persistent grow-and-keep pool      */
 /* (same idiom as the source-input pool above): grown only when NumPart */
@@ -859,9 +858,9 @@ extern "C" int gpu_moment_refresh(int active_root_node)
     /* ---------------- 2. device-local or direct-SoA scratch ------------ */
     /* Bundled into mr_scratch_t so the per-payload helpers (zero /
      * propagate / normalize / pending_init) above can be reused unchanged
-     * by gpu_moment_refresh_topnodes().  When MrMemSpace and SharedSpace
-     * share hardware-coherent memory (CPU, MI300A APU, Grace-Hopper), bind
-     * scr.* directly to soa->* and skip the duplicate pool + deep_copy pass. */
+     * by gpu_moment_refresh_topnodes().  Where mr_direct_bind_to_soa_() allows
+     * it (HIP builds on host-coherent memory: MI300A), bind scr.* directly to
+     * soa->* and skip the duplicate pool + deep_copy pass. */
     const bool direct_soa = mr_direct_bind_to_soa_();
     mr_scratch_t scr;
     if(mr_scratch_bind_(scr, soa, n, direct_soa) != 0) {return 1;}   /* soft bad-stop: pool freed by ensure on failure; caller drains at next poll */
