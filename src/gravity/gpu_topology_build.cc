@@ -64,9 +64,6 @@ enum {TOPO_CTR_BFS_A = 0, TOPO_CTR_BFS_B, TOPO_CTR_BFS_NODES, TOPO_CTR_BFS_FAIL,
       TOPO_CTR_PREP_CROSSED, TOPO_CTR_PREP_UNRECOVERED, TOPO_CTR_PREP_OUTSIDE, TOPO_NCOUNTERS};
 static int *g_counters_dev        = NULL;  /* [TOPO_NCOUNTERS] */
 static int  g_counters_host[TOPO_NCOUNTERS]; /* persistent host staging so an exception cannot dangle a stack target */
-static void *g_bfs_wl_a_dev       = NULL;  /* [g_bfs_wl_cap] device BFS worklist A (persistent; freed in release) */
-static void *g_bfs_wl_b_dev       = NULL;  /* [g_bfs_wl_cap] device BFS worklist B (persistent; freed in release) */
-static int   g_bfs_wl_cap         = 0;
 
 static int *topo_counters_dev(void)
 {
@@ -906,26 +903,18 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     if(!topo_counters_dev()) {printf("gpu_topology_emit_bfs: counter alloc failed\n"); return 3;}
     using ExSpace = Kokkos::DefaultExecutionSpace;
 
-    /* Persistent device-local BFS worklists (release-before-grow via non-throwing allocator,
-     * freed in gpu_topology_build_release).  Eliminates per-build hipMalloc/hipFree syncs and
-     * keeps worklist deallocation off scope-exit cleanup if a device fault triggers early return. */
-    if(g_bfs_wl_cap < max_nodes) {
-        gizmo_gpu_free_device(g_bfs_wl_a_dev); g_bfs_wl_a_dev = NULL;
-        gizmo_gpu_free_device(g_bfs_wl_b_dev); g_bfs_wl_b_dev = NULL;
-        g_bfs_wl_cap = 0;
-        const size_t wl_bytes = (size_t) max_nodes * sizeof(BfsItem);
-        g_bfs_wl_a_dev = gizmo_gpu_alloc_device(wl_bytes, "treescratch_build_bfs_wl_a");
-        g_bfs_wl_b_dev = g_bfs_wl_a_dev ? gizmo_gpu_alloc_device(wl_bytes, "treescratch_build_bfs_wl_b") : NULL;
-        if(!g_bfs_wl_a_dev || !g_bfs_wl_b_dev) {
-            gizmo_gpu_free_device(g_bfs_wl_a_dev); g_bfs_wl_a_dev = NULL;
-            gizmo_gpu_free_device(g_bfs_wl_b_dev); g_bfs_wl_b_dev = NULL;
-            printf("gpu_topology_emit_bfs: worklist alloc failed (max_nodes=%d)\n", max_nodes);
-            return 3;
-        }
-        g_bfs_wl_cap = max_nodes;
+    /* Device-local BFS worklists allocated via non-throwing allocator and explicitly freed
+     * right after the final confirmed BFS fence (zero HBM retained past BFS, and no throwing
+     * scope-exit destructor if a device fault triggers an early return). */
+    const size_t wl_bytes = (size_t) max_nodes * sizeof(BfsItem);
+    BfsItem *wl_a = (BfsItem *) gizmo_gpu_alloc_device(wl_bytes, "treescratch_build_bfs_wl_a");
+    BfsItem *wl_b = wl_a ? (BfsItem *) gizmo_gpu_alloc_device(wl_bytes, "treescratch_build_bfs_wl_b") : NULL;
+    if(!wl_a || !wl_b) {
+        gizmo_gpu_free_device(wl_a);
+        gizmo_gpu_free_device(wl_b);
+        printf("gpu_topology_emit_bfs: worklist alloc failed (max_nodes=%d)\n", max_nodes);
+        return 3;
     }
-    BfsItem *wl_a = (BfsItem *) g_bfs_wl_a_dev;
-    BfsItem *wl_b = (BfsItem *) g_bfs_wl_b_dev;
 
     ExSpace ex;
     int h[TOPO_CTR_LEAF_CHAIN + 1] = {0, 0, start_node_index, 0, 0};
@@ -977,6 +966,8 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     if(gizmo_gpu_check_last_error("topo_bfs_init", ntl) != 0) {return 3;}
 
     if(h[TOPO_CTR_BFS_FAIL]) {
+        gizmo_gpu_free_device(wl_a);
+        gizmo_gpu_free_device(wl_b);
         printf("gpu_topology_emit_bfs: worklist overflow at init\n");
         return h[TOPO_CTR_BFS_FAIL];
     }
@@ -1145,6 +1136,8 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
         }
         if(gizmo_gpu_check_last_error("topo_bfs_level", curr_size) != 0) {return 3;}
     }
+    gizmo_gpu_free_device(wl_a);
+    gizmo_gpu_free_device(wl_b);
 #if TREE_LEAF_BUCKET_SIZE > 1
     g_leaf_chain_count = h[TOPO_CTR_LEAF_CHAIN];
 #endif
@@ -1453,9 +1446,6 @@ extern "C" void gpu_topology_build_release(void)
     gizmo_gpu_free_device(g_topleaf_cursor_dev); g_topleaf_cursor_dev = NULL;
     g_topleaf_dev_cap = 0;
     gizmo_gpu_free_device(g_counters_dev);       g_counters_dev       = NULL;
-    gizmo_gpu_free_device(g_bfs_wl_a_dev);       g_bfs_wl_a_dev       = NULL;
-    gizmo_gpu_free_device(g_bfs_wl_b_dev);       g_bfs_wl_b_dev       = NULL;
-    g_bfs_wl_cap = 0;
     if(g_slot_to_particle) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_slot_to_particle); g_slot_to_particle = NULL;}
     if(g_retained_slots)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_retained_slots);   g_retained_slots   = NULL;}
 #if TREE_LEAF_BUCKET_SIZE > 1
