@@ -291,10 +291,16 @@ struct RtSrcInjectionSpec {
     static constexpr const char *loop_name = "rtsrcinjection";
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: radiation scatter atomic_add to Cj.Rad fields, Pj.Vel, Pj.dp; source-snapshot deltas never read back -> ulp */
 
-    /* Search policy. SYMMETRIC matches legacy rt_source_injection_gpu.cc:178
-     * (NGB_SEARCH_SYMMETRIC unconditional). Correctness-required under
-     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION; benign otherwise. */
+    /* Search policy. Only sinks under RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION can
+     * accept pairs with r2 >= h_i^2 (extended j-side reach r < h_j). Otherwise
+     * pair_kernel unconditionally rejects r2 >= h_i^2, so MODE_B_SEARCH_ONEWAY
+     * is exact and enables both Mode B (small-N) and Mode D (large-N) without
+     * symmetric ghost import. */
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
+#else
+    static constexpr int                     search_mode        = MODE_B_SEARCH_ONEWAY;
+#endif
     static constexpr unsigned int            neighbor_type_mask = (1u << 0);   /* gas only */
     static constexpr mode_b_radius_policy_t  radius_policy      = MODE_B_RADIUS_DEFAULT;
 
@@ -481,6 +487,14 @@ struct RtSrcInjectionSpec {
         rt_source_injection_pair_body(active.local, Pj, Cj, r2, dp);
     }
 };
+
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+/* Identical Spec using MODE_B_SEARCH_ONEWAY for steps with zero active sinks,
+ * where pair_kernel rejects every pair with r2 >= h_i^2. */
+struct RtSrcInjectionOnewaySpec : public RtSrcInjectionSpec {
+    static constexpr int search_mode = MODE_B_SEARCH_ONEWAY;
+};
+#endif
 
 #endif /* RT_SOURCE_INJECTION */
 

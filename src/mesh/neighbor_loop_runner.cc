@@ -7715,6 +7715,9 @@ template void run_neighbor_loop<CBEGradSpec>(const neighbor_loop_args&);
  * radiation/rt_source_injection_loop.{h,cc}. */
 #ifdef RT_SOURCE_INJECTION
 template void run_neighbor_loop<RtSrcInjectionSpec>(const neighbor_loop_args&);
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+template void run_neighbor_loop<RtSrcInjectionOnewaySpec>(const neighbor_loop_args&);
+#endif
 #endif
 
 /* difffilter: DiffFilterSpec + DynDiffSpec — TURB_DIFF_DYNAMIC

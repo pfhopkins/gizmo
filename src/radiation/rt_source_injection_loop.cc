@@ -288,7 +288,8 @@ void RtSrcInjectionSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
  * ========================================================================== */
 void rt_source_injection_run_loop(const int *active_src,
                                    const struct RtSrcLocalIn *host_locals,
-                                   int num_active)
+                                   int num_active,
+                                   int any_active_sink)
 {
     RtSrcInjectionSpec::Aux aux{};
     aux.host_locals     = host_locals;
@@ -304,6 +305,14 @@ void rt_source_injection_run_loop(const int *active_src,
     args.num_active  = num_active;
     args.aux         = &aux;
 
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    if (!any_active_sink) {
+        run_neighbor_loop<RtSrcInjectionOnewaySpec>(args);
+        return;
+    }
+#else
+    (void)any_active_sink;
+#endif
     run_neighbor_loop<RtSrcInjectionSpec>(args);
 }
 
