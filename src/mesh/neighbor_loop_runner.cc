@@ -6120,11 +6120,11 @@ static bool mode_d_exchange(ModeDCallLease &L, const neighbor_loop_args& args, c
  *   2. ghost_write_detector_begin + ghost_writeback_begin (gated on Spec
  *      traits + path → fires for Mode A iter + uses_ghost_writeback=true,
  *      e.g. ags_density wakeup; no-op for non-j-write Specs / harness).
- *   3. Stage d_actives via Spec::load_active (compacted indices).
- *   4. Pair-kernel launch over compacted active set, writing into a
- *      compacted UVM accums buffer.
+ *   3. Stage d_actives via Spec::load_active (compacted indices, reused
+ *      across serial subgroups/iters and released before any CSR rebuild).
+ *   4. Pair-kernel launch over compacted active set, writing directly into
+ *      driver-owned accum_uvm[sg][slot].
  *   5. ghost_writeback_end + ghost_write_detector_end.
- *   6. Scatter compacted accums into driver-owned accum_uvm[sg][slot].
  * NO apply_active_writeback — final-only at driver level (post-iter-loop).
  *
  * CSR row-key invariant: rows in
@@ -6189,6 +6189,13 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
         if (drv.mode_a_csr_buffered_h[sg]) {
             Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(drv.mode_a_csr_buffered_h[sg]);
             drv.mode_a_csr_buffered_h[sg] = nullptr;
+        }
+        /* Release shared staging before CSR construction so peak device HBM
+         * never holds both staging and a fresh gpu_ngb_list_build. */
+        if (drv.mode_a_d_actives) {
+            nlr_active_stage_free(drv.mode_a_d_actives);
+            drv.mode_a_d_actives = nullptr;
+            drv.mode_a_d_actives_cap = 0;
         }
 
         /* Build oversized CSR with CURRENT active set (compacted) and
