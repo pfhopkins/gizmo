@@ -4452,21 +4452,29 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     std::vector<std::vector<struct LETPatchHeader>> reply_hdrs;
     std::vector<int> w_scnt, w_rcnt, w_sdis, w_rdis;
     std::vector<int> h_scnt, h_rcnt, h_sdis, h_rdis;
+    std::vector<MPI_Request> req_p2p_reqs;
     int req_buf_ok = 1;
-    try
+    const uint64_t req_nreqs = gizmo_mpi_alltoallv_p2p_req_count(
+        req_scnt.data(), req_rcnt.data(), sizeof(struct LETPatchRequest), MPI_COMM_WORLD);
+    if(req_nreqs > (uint64_t) INT_MAX) {req_buf_ok = 0;}
+    if(req_buf_ok)
     {
-        req_sbuf.resize((size_t)(req_stot > 0 ? req_stot : 1));
-        req_rbuf.resize((size_t)(req_rtot > 0 ? req_rtot : 1));
-        reply_wires.resize((size_t) NTask);
-        reply_hdrs.resize((size_t) NTask);
-        w_scnt.assign((size_t) NTask, 0); w_rcnt.assign((size_t) NTask, 0);
-        w_sdis.assign((size_t) NTask, 0); w_rdis.assign((size_t) NTask, 0);
-        h_scnt.assign((size_t) NTask, 0); h_rcnt.assign((size_t) NTask, 0);
-        h_sdis.assign((size_t) NTask, 0); h_rdis.assign((size_t) NTask, 0);
-    }
-    catch(const std::bad_alloc &)
-    {
-        req_buf_ok = 0;
+        try
+        {
+            req_sbuf.resize((size_t)(req_stot > 0 ? req_stot : 1));
+            req_rbuf.resize((size_t)(req_rtot > 0 ? req_rtot : 1));
+            req_p2p_reqs.resize((size_t) req_nreqs);
+            reply_wires.resize((size_t) NTask);
+            reply_hdrs.resize((size_t) NTask);
+            w_scnt.assign((size_t) NTask, 0); w_rcnt.assign((size_t) NTask, 0);
+            w_sdis.assign((size_t) NTask, 0); w_rdis.assign((size_t) NTask, 0);
+            h_scnt.assign((size_t) NTask, 0); h_rcnt.assign((size_t) NTask, 0);
+            h_sdis.assign((size_t) NTask, 0); h_rdis.assign((size_t) NTask, 0);
+        }
+        catch(const std::bad_alloc &)
+        {
+            req_buf_ok = 0;
+        }
     }
     MPI_Allreduce(&req_buf_ok, &global_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!global_ok) {return 0;}
@@ -4479,9 +4487,10 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                    (size_t) req_scnt[(size_t) r] * sizeof(struct LETPatchRequest));
         }
     }
-    gizmo_mpi_alltoallv_p2p(req_sbuf.data(), req_scnt.data(), req_sdis.data(),
-                            req_rbuf.data(), req_rcnt.data(), req_rdis.data(),
-                            sizeof(struct LETPatchRequest), MPI_COMM_WORLD);
+    gizmo_mpi_alltoallv_p2p_with_reqs(req_sbuf.data(), req_scnt.data(), req_sdis.data(),
+                                      req_rbuf.data(), req_rcnt.data(), req_rdis.data(),
+                                      sizeof(struct LETPatchRequest), MPI_COMM_WORLD,
+                                      req_p2p_reqs.data(), req_p2p_reqs.size());
 
     /* Fulfill each incoming request on the owning rank */
     const struct DriftKickTableView patch_tables = drift_kick_table_view_host();
@@ -4618,19 +4627,33 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
     }
     std::vector<struct LETNodeWire> w_sbuf, w_rbuf;
     std::vector<struct LETPatchHeader> h_sbuf, h_rbuf;
+    std::vector<MPI_Request> reply_p2p_reqs;
     if(room_ok)
     {
-        try
-        {
-            w_sbuf.resize((size_t)(w_stot > 0 ? w_stot : 1));
-            w_rbuf.resize((size_t)(w_rtot > 0 ? w_rtot : 1));
-            h_sbuf.resize((size_t)(h_stot > 0 ? h_stot : 1));
-            h_rbuf.resize((size_t)(h_rtot > 0 ? h_rtot : 1));
-            g_patch_slot_ranges.reserve(g_patch_slot_ranges.size() + (size_t) recv_nonempty_senders);
-        }
-        catch(const std::bad_alloc &)
+        const uint64_t w_nreqs = gizmo_mpi_alltoallv_p2p_req_count(
+            w_scnt.data(), w_rcnt.data(), sizeof(struct LETNodeWire), MPI_COMM_WORLD);
+        const uint64_t h_nreqs = gizmo_mpi_alltoallv_p2p_req_count(
+            h_scnt.data(), h_rcnt.data(), sizeof(struct LETPatchHeader), MPI_COMM_WORLD);
+        const uint64_t max_nreqs = (w_nreqs > h_nreqs) ? w_nreqs : h_nreqs;
+        if(max_nreqs > (uint64_t) INT_MAX)
         {
             room_ok = 0;
+        }
+        else
+        {
+            try
+            {
+                w_sbuf.resize((size_t)(w_stot > 0 ? w_stot : 1));
+                w_rbuf.resize((size_t)(w_rtot > 0 ? w_rtot : 1));
+                h_sbuf.resize((size_t)(h_stot > 0 ? h_stot : 1));
+                h_rbuf.resize((size_t)(h_rtot > 0 ? h_rtot : 1));
+                reply_p2p_reqs.resize((size_t) max_nreqs);
+                g_patch_slot_ranges.reserve(g_patch_slot_ranges.size() + (size_t) recv_nonempty_senders);
+            }
+            catch(const std::bad_alloc &)
+            {
+                room_ok = 0;
+            }
         }
     }
     MPI_Allreduce(&room_ok, &global_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
@@ -4650,12 +4673,14 @@ extern "C" int let_patch_shortfalls(long long *nodes_added_global_out, long long
                    (size_t) h_scnt[(size_t) r] * sizeof(struct LETPatchHeader));
         }
     }
-    gizmo_mpi_alltoallv_p2p(w_sbuf.data(), w_scnt.data(), w_sdis.data(),
-                            w_rbuf.data(), w_rcnt.data(), w_rdis.data(),
-                            sizeof(struct LETNodeWire), MPI_COMM_WORLD);
-    gizmo_mpi_alltoallv_p2p(h_sbuf.data(), h_scnt.data(), h_sdis.data(),
-                            h_rbuf.data(), h_rcnt.data(), h_rdis.data(),
-                            sizeof(struct LETPatchHeader), MPI_COMM_WORLD);
+    gizmo_mpi_alltoallv_p2p_with_reqs(w_sbuf.data(), w_scnt.data(), w_sdis.data(),
+                                      w_rbuf.data(), w_rcnt.data(), w_rdis.data(),
+                                      sizeof(struct LETNodeWire), MPI_COMM_WORLD,
+                                      reply_p2p_reqs.data(), reply_p2p_reqs.size());
+    gizmo_mpi_alltoallv_p2p_with_reqs(h_sbuf.data(), h_scnt.data(), h_sdis.data(),
+                                      h_rbuf.data(), h_rcnt.data(), h_rdis.data(),
+                                      sizeof(struct LETPatchHeader), MPI_COMM_WORLD,
+                                      reply_p2p_reqs.data(), reply_p2p_reqs.size());
 
     /* Install patched children in place into existing foreign headroom */
     let_install_sink sink = {mirror};

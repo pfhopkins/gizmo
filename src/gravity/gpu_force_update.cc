@@ -176,27 +176,34 @@ extern "C" void gpu_force_update_tree(void)
     bool scratch_transient = false;
     if(want_bytes <= g_force_update_scratch_cap && g_force_update_scratch != NULL) {
         scratch_dev = g_force_update_scratch;
-    } else if(want_bytes <= GIZMO_FORCE_UPDATE_RETAIN_CAP) {
-        size_t grow = (g_force_update_scratch_cap > 0) ? g_force_update_scratch_cap : 0;
-        while(grow < want_bytes) { grow = (grow > 0) ? (grow * 2) : want_bytes; }
-        if(grow > GIZMO_FORCE_UPDATE_RETAIN_CAP) { grow = GIZMO_FORCE_UPDATE_RETAIN_CAP; }
-        char *nb = (char *) gizmo_gpu_alloc_shared(grow, "force_update_scratch");
-        if(!nb && grow > want_bytes) {
-            grow = want_bytes;
-            nb = (char *) gizmo_gpu_alloc_shared(grow, "force_update_scratch");
-        }
-        if(nb) {
-            if(g_force_update_scratch) {
-                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_force_update_scratch);
-            }
-            g_force_update_scratch = nb;
-            g_force_update_scratch_cap = grow;
-            scratch_dev = nb;
-        }
     } else {
-        /* Large one-off step above the retain cap: allocate transiently so HBM is not pinned. */
-        scratch_dev = (char *) gizmo_gpu_alloc_shared(want_bytes, "force_update_scratch");
-        scratch_transient = (scratch_dev != NULL);
+        /* Release any undersized cached buffer before allocating its replacement or an
+         * oversized transient buffer so peak HBM never holds both simultaneously. */
+        const size_t prev_cap = g_force_update_scratch_cap;
+        if(g_force_update_scratch != NULL) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_force_update_scratch);
+            g_force_update_scratch = NULL;
+            g_force_update_scratch_cap = 0;
+        }
+        if(want_bytes <= GIZMO_FORCE_UPDATE_RETAIN_CAP) {
+            size_t grow = prev_cap;
+            while(grow < want_bytes) { grow = (grow > 0) ? (grow * 2) : want_bytes; }
+            if(grow > GIZMO_FORCE_UPDATE_RETAIN_CAP) { grow = GIZMO_FORCE_UPDATE_RETAIN_CAP; }
+            char *nb = (char *) gizmo_gpu_alloc_shared(grow, "force_update_scratch");
+            if(!nb && grow > want_bytes) {
+                grow = want_bytes;
+                nb = (char *) gizmo_gpu_alloc_shared(grow, "force_update_scratch");
+            }
+            if(nb) {
+                g_force_update_scratch = nb;
+                g_force_update_scratch_cap = grow;
+                scratch_dev = nb;
+            }
+        } else {
+            /* Large one-off step above the retain cap: allocate transiently so HBM is not pinned. */
+            scratch_dev = (char *) gizmo_gpu_alloc_shared(want_bytes, "force_update_scratch");
+            scratch_transient = (scratch_dev != NULL);
+        }
     }
     /* Refused scratch is handled the way a failed node drift already is below:
      * this rank reports zero changed nodes and still enters the all-rank

@@ -3716,8 +3716,8 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
       mode_a_csr_offset_lookup(a.num_subgroups, nullptr),
       mode_a_csr_buffered_h   (a.num_subgroups, nullptr),
       mode_a_csr_valid        (a.num_subgroups, false),
-      mode_a_d_actives        (a.num_subgroups, nullptr),
-      mode_a_d_actives_cap    (a.num_subgroups, 0)
+      mode_a_d_actives        (nullptr),
+      mode_a_d_actives_cap    (0)
 {
     using IterScratch = typename Spec::IterScratch;
     using AccumData   = typename Spec::AccumData;
@@ -3841,11 +3841,11 @@ NlrIterDriver<Spec>::~NlrIterDriver()
                 Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
             }
-            if (mode_a_d_actives[sg]) {
-                nlr_active_stage_free(mode_a_d_actives[sg]);
-                mode_a_d_actives[sg] = nullptr;
-                mode_a_d_actives_cap[sg] = 0;
-            }
+        }
+        if (mode_a_d_actives) {
+            nlr_active_stage_free(mode_a_d_actives);
+            mode_a_d_actives = nullptr;
+            mode_a_d_actives_cap = 0;
         }
     }
 
@@ -4153,11 +4153,11 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
                 Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
             }
-            if (mode_a_d_actives[sg]) {
-                nlr_active_stage_free(mode_a_d_actives[sg]);
-                mode_a_d_actives[sg] = nullptr;
-                mode_a_d_actives_cap[sg] = 0;
-            }
+        }
+        if (mode_a_d_actives) {
+            nlr_active_stage_free(mode_a_d_actives);
+            mode_a_d_actives = nullptr;
+            mode_a_d_actives_cap = 0;
         }
         return;
     }
@@ -4195,11 +4195,11 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
                 Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(mode_a_csr_buffered_h[sg]);
                 mode_a_csr_buffered_h[sg] = nullptr;
             }
-            if (mode_a_d_actives[sg]) {
-                nlr_active_stage_free(mode_a_d_actives[sg]);
-                mode_a_d_actives[sg] = nullptr;
-                mode_a_d_actives_cap[sg] = 0;
-            }
+        }
+        if (mode_a_d_actives) {
+            nlr_active_stage_free(mode_a_d_actives);
+            mode_a_d_actives = nullptr;
+            mode_a_d_actives_cap = 0;
         }
     }
 
@@ -6324,23 +6324,23 @@ static void nlr_iter_dispatch_subgroup_mode_a(NlrIterDriver<Spec>& drv, int sg)
          * do: the work below is skipped, the stop is requested, and control falls
          * through to the UNCONDITIONAL writeback_end, so every rank still enters
          * the collectives the same number of times. */
-        /* Reuse per-subgroup device staging across Mode A iterations (n_compacted shrinks
-         * monotonically, so this allocates once per call) and write pair accumulators
-         * directly into drv.accum_uvm[sg][slot] to eliminate per-iter d_accums alloc/free
-         * fences and the serial host scatter loop. */
-        if (drv.mode_a_d_actives_cap[sg] < n_compacted || drv.mode_a_d_actives[sg] == nullptr) {
-            if (drv.mode_a_d_actives[sg] != nullptr) {
-                nlr_active_stage_free(drv.mode_a_d_actives[sg]);
-                drv.mode_a_d_actives[sg] = nullptr;
-                drv.mode_a_d_actives_cap[sg] = 0;
+        /* Reuse one driver-owned device staging buffer across serially-dispatched Mode A
+         * subgroups and iterations (peak footprint is max_sg rather than sum_sg), and write
+         * pair accumulators directly into drv.accum_uvm[sg][slot] to eliminate per-iter
+         * d_accums alloc/free fences and the serial host scatter loop. */
+        if (drv.mode_a_d_actives_cap < n_compacted || drv.mode_a_d_actives == nullptr) {
+            if (drv.mode_a_d_actives != nullptr) {
+                nlr_active_stage_free(drv.mode_a_d_actives);
+                drv.mode_a_d_actives = nullptr;
+                drv.mode_a_d_actives_cap = 0;
             }
-            drv.mode_a_d_actives[sg] = (ActiveData *) nlr_active_stage_alloc_bytes(
+            drv.mode_a_d_actives = (ActiveData *) nlr_active_stage_alloc_bytes(
                 (size_t)n_compacted * sizeof(ActiveData), "modea_active_data");
-            if (drv.mode_a_d_actives[sg] != nullptr) {
-                drv.mode_a_d_actives_cap[sg] = n_compacted;
+            if (drv.mode_a_d_actives != nullptr) {
+                drv.mode_a_d_actives_cap = n_compacted;
             }
         }
-        ActiveData *d_actives = drv.mode_a_d_actives[sg];
+        ActiveData *d_actives = drv.mode_a_d_actives;
         AccumData  *d_accums  = drv.accum_uvm[sg];
         if (d_actives == NULL || d_accums == NULL) {
             gizmo_request_controlled_stop(7711,

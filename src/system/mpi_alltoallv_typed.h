@@ -12,10 +12,12 @@
  *    derived-datatype slow paths on Cray MPICH 9.1.0 while preserving exact MPI
  *    type-signature interoperability across ranks.
  *  - gizmo_mpi_alltoallv_p2p(): for spatially sparse exchanges (e.g. ghost
- *    exchange, ghost writeback, targeted LET patches), posts non-blocking
- *    MPI_Irecv / MPI_Isend over only the nonzero peers in cyclic peer order
- *    using MPI_BYTE with 1 GiB chunking past INT_MAX, avoiding O(P) zero-peer
- *    scans and idle-rank barriers with zero MPI_Type_contiguous overhead. */
+ *    exchange, ghost writeback, targeted LET patches), performs local O(NTask)
+ *    count scans and posts non-blocking MPI_Irecv / MPI_Isend only for nonzero
+ *    peers in cyclic peer order using MPI_BYTE with 1 GiB chunking past INT_MAX,
+ *    avoiding zero-peer MPI traffic, idle-rank barriers, and MPI_Type_contiguous
+ *    overhead. Admission-checked callers can pre-reserve request storage via
+ *    gizmo_mpi_alltoallv_p2p_req_count() + gizmo_mpi_alltoallv_p2p_with_reqs(). */
 
 #ifndef MPI_ALLTOALLV_TYPED_H
 #define MPI_ALLTOALLV_TYPED_H
@@ -147,19 +149,58 @@ static inline void gizmo_mpi_alltoallv_typed(const void *sendbuf,
         gizmo_fatal_fast_exit(rc, "gizmo_mpi_alltoallv_typed: MPI_Type_free failed");
 }
 
-/* Non-blocking point-to-point Alltoallv over nonzero peers only.
+/* Compute the exact MPI_Request count required by gizmo_mpi_alltoallv_p2p_with_reqs()
+ * on this rank so admission-checked callers can pre-reserve request storage before
+ * their collective all-rank check. Returns UINT64_MAX on invalid inputs or overflow. */
+static inline uint64_t gizmo_mpi_alltoallv_p2p_req_count(const int *sendcount,
+                                                         const int *recvcount,
+                                                         size_t     elem_size,
+                                                         MPI_Comm   comm)
+{
+    if(elem_size == 0) {return 0;}
+    int ntask = 0, my_rank = 0;
+    if(MPI_Comm_size(comm, &ntask) != MPI_SUCCESS || MPI_Comm_rank(comm, &my_rank) != MPI_SUCCESS)
+        return UINT64_MAX;
+    if(ntask <= 0) {return 0;}
+    const uint64_t elem_u64 = (uint64_t) elem_size;
+    const uint64_t max_elems = UINT64_MAX / elem_u64;
+    uint64_t n_reqs = 0;
+    for(int r = 0; r < ntask; r++)
+    {
+        if(sendcount[r] < 0 || recvcount[r] < 0) {return UINT64_MAX;}
+        if(r == my_rank) {continue;}
+        if(recvcount[r] > 0)
+        {
+            if((uint64_t) recvcount[r] > max_elems) {return UINT64_MAX;}
+            const uint64_t rb = (uint64_t) recvcount[r] * elem_u64;
+            n_reqs += (rb - 1ULL) / GIZMO_ALLTOALLV_P2P_CHUNK_BYTES + 1ULL;
+        }
+        if(sendcount[r] > 0)
+        {
+            if((uint64_t) sendcount[r] > max_elems) {return UINT64_MAX;}
+            const uint64_t sb = (uint64_t) sendcount[r] * elem_u64;
+            n_reqs += (sb - 1ULL) / GIZMO_ALLTOALLV_P2P_CHUNK_BYTES + 1ULL;
+        }
+    }
+    return n_reqs;
+}
+
+/* Non-blocking point-to-point Alltoallv posting requests only for nonzero peers.
  * Uses MPI_BYTE with transparent 1 GiB chunking (relying on MPI strict FIFO
  * ordering per (src, dst, tag, comm) for multi-chunk peers) and cyclic peer
  * ordering to avoid NIC hot-spotting. Idle ranks with zero messages return
- * immediately without any collective sync. */
-static inline void gizmo_mpi_alltoallv_p2p(const void *sendbuf,
-                                           const int  *sendcount,
-                                           const int  *senddisp,
-                                           void       *recvbuf,
-                                           const int  *recvcount,
-                                           const int  *recvdisp,
-                                           size_t      elem_size,
-                                           MPI_Comm    comm)
+ * immediately without any collective sync. When ext_reqs_cap >= required
+ * request count (or when required count <= 2048), zero heap allocations occur. */
+static inline void gizmo_mpi_alltoallv_p2p_with_reqs(const void  *sendbuf,
+                                                     const int   *sendcount,
+                                                     const int   *senddisp,
+                                                     void        *recvbuf,
+                                                     const int   *recvcount,
+                                                     const int   *recvdisp,
+                                                     size_t       elem_size,
+                                                     MPI_Comm     comm,
+                                                     MPI_Request *ext_reqs,
+                                                     size_t       ext_reqs_cap)
 {
     if(elem_size == 0) {return;}
     int ntask = 0, my_rank = 0, rc = MPI_SUCCESS;
@@ -223,10 +264,18 @@ static inline void gizmo_mpi_alltoallv_p2p(const void *sendbuf,
     if(n_reqs > (uint64_t) INT_MAX)
         gizmo_fatal_fast_exit(90009205, "gizmo_mpi_alltoallv_p2p: request count exceeds INT_MAX");
 
-    MPI_Request stack_reqs[512];
+    MPI_Request stack_reqs[2048];
     MPI_Request *heap_reqs = NULL;
-    MPI_Request *reqs = stack_reqs;
-    if(n_reqs > 512)
+    MPI_Request *reqs = NULL;
+    if(ext_reqs != NULL && (uint64_t) ext_reqs_cap >= n_reqs)
+    {
+        reqs = ext_reqs;
+    }
+    else if(n_reqs <= 2048)
+    {
+        reqs = stack_reqs;
+    }
+    else
     {
         heap_reqs = (MPI_Request *) malloc((size_t) n_reqs * sizeof(MPI_Request));
         if(heap_reqs == NULL)
@@ -272,6 +321,20 @@ static inline void gizmo_mpi_alltoallv_p2p(const void *sendbuf,
     if((rc = MPI_Waitall(posted, reqs, MPI_STATUSES_IGNORE)) != MPI_SUCCESS)
         gizmo_fatal_fast_exit(rc, "gizmo_mpi_alltoallv_p2p: MPI_Waitall failed");
     free(heap_reqs);
+}
+
+static inline void gizmo_mpi_alltoallv_p2p(const void *sendbuf,
+                                           const int  *sendcount,
+                                           const int  *senddisp,
+                                           void       *recvbuf,
+                                           const int  *recvcount,
+                                           const int  *recvdisp,
+                                           size_t      elem_size,
+                                           MPI_Comm    comm)
+{
+    gizmo_mpi_alltoallv_p2p_with_reqs(sendbuf, sendcount, senddisp,
+                                      recvbuf, recvcount, recvdisp,
+                                      elem_size, comm, NULL, 0);
 }
 
 #endif /* MPI_ALLTOALLV_TYPED_H */
