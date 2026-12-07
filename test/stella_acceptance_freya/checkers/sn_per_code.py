@@ -1,0 +1,775 @@
+#!/usr/bin/env python3
+"""Per-code supernova check for one Stella run (Uli's ruling, 2026-12-04).
+
+NOT a cross-code gate. Each run is judged against its OWN tables and its OWN book:
+  A  rule     every SNinfo row's E_SN against the code's energy rule for the table remnant type
+               (1e51 erg for ECSN/CCSN/PPISN/PISN/Ia, 0 for failed SN and direct collapse;
+               gku single_star_feedback.cc:31, stella_dev resolvedism_sn_energy.h -- identical,
+               and RESOLVED_ISM_VARIABLE_SN_ENERGY is absent on both tips)
+  B  table    remnant type and lifetime per star against stellar_tables_unified.hdf5
+  C  ledger   sum of the deposited E_SN against b_fb_sn in the energy_step_trace
+  D  balance  criterion 7, |int_res - b_info_mhd_num|/E_scale, final and worst sync
+
+The SNinfo.txt row layout is byte-identical on the two branches (gku
+single_star_event_logs.cc:30, stella_dev resolvedism_fb.cc:74), so one parser serves both.
+
+Exit: 0 all checks pass, 1 a check failed, 2 the window held no supernova (NO DATA -- a run
+without SNe must never read as a pass; that is what made the 2026-12-04 cloud pair uninformative).
+"""
+import argparse, bisect, math, os, re, sys
+
+# SNinfo.txt, 0-based (header line names them 1-based)
+C_T, C_ID, C_MSTAR, C_REMNANT, C_MEJ = 0, 6, 7, 8, 9
+C_AGE, C_LIFE, C_E, C_STATUS = 15, 16, 18, 19
+
+E_SN_STANDARD = 1.0e51
+EXPLODES = {1: 'ECSN', 2: 'CCSN', 4: 'PPISN', 5: 'PISN', 7: 'TypeIa'}
+NO_ENERGY = {3: 'FSN', 6: 'DBH'}
+ST_DEPOSITED, ST_FAILED, ST_NOGAS = 0, 1, 2
+NUM = re.compile(r'(\S+?)=(-?[\dEe.+-]+)')
+ERG_PER_CODE_UNIT = 1.989e53
+
+
+def expected_energy_erg(remnant_type):
+    """The code's rule. None when the table type is one the code never books."""
+    if remnant_type in EXPLODES:
+        return E_SN_STANDARD
+    if remnant_type in NO_ENERGY:
+        return 0.0
+    return None
+
+
+def read_sn_rows(path):
+    rows = []
+    with open(path) as fh:
+        for line in fh:
+            if line.startswith('#') or not line.strip():
+                continue
+            f = line.split()
+            if len(f) <= C_STATUS:
+                continue
+            rows.append([float(x) for x in f])
+    return rows
+
+
+def trace_has_restart(path):
+    """Does this trace span a restart?
+
+    Both writers reopen the file in append mode, write a RESTART line and reset cum_book[] and
+    E0_abs at the next sync (gku system/energy_step_trace.cc:294,318,343; sd core/:276,302).
+    So the first record's scale belongs to the PREVIOUS segment, and b_fb_sn in the last record
+    counts only post-restart bookings while SNinfo.txt is appended across the restart -- C would
+    fail a correct run and D would normalise by a stale number. The house checker handles this
+    (conservation_trace.py:99-101); this gate refuses the trace instead of guessing.
+    """
+    try:
+        with open(path) as fh:
+            return any(line.startswith('RESTART') or ' RESTART ' in line for line in fh)
+    except OSError:
+        return False
+
+
+def read_trace_records(path):
+    """Every record carrying E_scale, in file order."""
+    out = []
+    with open(path) as fh:
+        for line in fh:
+            if line.startswith('#') or '=' not in line:
+                continue
+            rec = {}
+            for key, val in NUM.findall(line):
+                try:
+                    rec[key] = float(val)
+                except ValueError:
+                    pass
+            if 'E_scale' in rec:
+                out.append(rec)
+    return out
+
+
+def erg_factor(path):
+    with open(path) as fh:
+        for line in fh:
+            if 'erg = x' in line:
+                try:
+                    return float(line.split('erg = x')[1].split(']')[0].strip())
+                except (ValueError, IndexError):
+                    break
+            if not line.startswith('#'):
+                break
+    return ERG_PER_CODE_UNIT
+
+
+def check_rule(rows, tol=1.0e-4):
+    """A: logged E_SN against the rule, and the status/energy agreement."""
+    bad, n_nogas = [], 0
+    for r in rows:
+        rt, status, e = int(r[C_REMNANT]), int(r[C_STATUS]), r[C_E]
+        if status == ST_NOGAS:
+            # status 2 = "no gas reached the star, the deposit was retried". Both codes log
+            # E = 0 then, even for an exploding type (gku single_star_feedback.cc:560,697; sd
+            # resolvedism_fb.cc:1137), and stella_dev logs lifetime 0 as well. Judging such a row
+            # on the energy rule turns a legitimate retry into a rule violation, and judging its
+            # lifetime turns it into a bogus production-INSTANT_SN report. Count, don't judge.
+            n_nogas += 1
+            continue
+        want = expected_energy_erg(rt)
+        if want is None:
+            bad.append('id %d: remnant type %d is not a type the code books'
+                       % (int(r[C_ID]), rt))
+            continue
+        if want == 0.0:
+            if e != 0.0:
+                bad.append('id %d: %s booked %.4e erg, the rule gives 0'
+                           % (int(r[C_ID]), NO_ENERGY[rt], e))
+            if status == ST_DEPOSITED:
+                bad.append('id %d: %s logged as exploded+deposited (status 0)'
+                           % (int(r[C_ID]), NO_ENERGY[rt]))
+        elif status == ST_FAILED:
+            if e != 0.0:
+                bad.append('id %d: status 1 (failed SN) carries %.4e erg' % (int(r[C_ID]), e))
+        elif abs(e - want) > tol * want:
+            bad.append('id %d: %s booked %.4e erg, the rule gives %.4e (%.2e relative)'
+                       % (int(r[C_ID]), EXPLODES[rt], e, want, abs(e - want) / want))
+    if n_nogas:
+        bad.append('NOTE %d row(s) with status 2 (no gas reached, retried) were not judged on '
+                   'the energy rule' % n_nogas)
+    return bad
+
+
+# The table states its own explosion energies in the file attributes (tables-9a6847e):
+#   E_ECSN 1e50, E_CCSN 1e51, E_PPISN 1e51, E_PISN 1e52, E_FSN 0, E_DBH 0, E_typeIa 1e51
+# and notes "FSN and DBH have zero explosion energy. User may override in C code."
+# Stella takes that override: 1e51 hardcoded for every explosion, so an ECSN books 10x the
+# table's 1e50 and a PISN a tenth of its 1e52. INTENDED -- Uli, 2026-12-04: "we hardcoded 1e51
+# so far this is fine". These lines are a record of the override, not a defect report; only
+# --strict-table-energy turns them into failures.
+TABLE_ENERGY_ATTR = {1: 'E_ECSN_erg', 2: 'E_CCSN_erg', 3: 'E_FSN_erg', 4: 'E_PPISN_erg',
+                     5: 'E_PISN_erg', 6: 'E_DBH_erg', 7: 'E_typeIa_erg'}
+
+
+def table_energy_notes(rows, table_energy, tol=1.0e-4):
+    """Rows whose booked energy differs from the energy the TABLE states for that type.
+
+    Not a failure: Stella's hardcoded 1e51 per explosion is a deliberate override (Uli,
+    2026-12-04) that the table itself permits. Reported so the override stays visible and a
+    future change to it is noticed -- which is what 'b_fb_sn against the table per star' asks.
+    """
+    notes = []
+    for r in rows:
+        rt, e = int(r[C_REMNANT]), r[C_E]
+        want = table_energy.get(rt)
+        if want is None:
+            continue
+        if want == 0.0:
+            if e != 0.0:
+                notes.append('id %d: type %d booked %.4e erg, table states 0'
+                             % (int(r[C_ID]), rt, e))
+        elif abs(e - want) > tol * want:
+            notes.append('id %d: %s booked %.4e erg, table states %.4e (x%.3g)'
+                         % (int(r[C_ID]), EXPLODES.get(rt, NO_ENERGY.get(rt, '?')),
+                            e, want, e / want))
+    return notes
+
+
+def _bracket(x, xs):
+    """Indices of the grid points on either side of x (clamped at the ends)."""
+    j = bisect.bisect_right(xs, x)
+    return max(j - 1, 0), min(j, len(xs) - 1)
+
+
+def _frac(val, grid):
+    """The code's bracket and fraction: stbl_idx_bsearch, stellar_evolution_tables.h:95-101."""
+    lo, hi = _bracket(val, grid)
+    if lo == hi or grid[hi] == grid[lo]:
+        return lo, hi, 0.0
+    f = (val - grid[lo]) / (grid[hi] - grid[lo])
+    return lo, hi, min(max(f, 0.0), 1.0)
+
+
+def interp2d(m, z, m_init, z_axis, grid):
+    """Bilinear on the RAW values in (log M, log Z) -- what the code does.
+
+    `stbl_interp2d`, stellar_evolution_tables.h:109-117:
+        (1-fz)(1-fm) v00 + (1-fz) fm v01 + fz(1-fm) v10 + fz fm v11
+    with fz, fm computed on log_Z and log_M. This gate interpolated in the LOG of the value
+    until 2026-12-05, which is a different scheme: measured up to 7.6e-3 apart for off-grid
+    masses, and exactly equal at grid points -- which is why the 12.000 Msun check in rule 15
+    agreed to six digits and hid the difference.
+
+    The remnant-type-conditional quantities (M_preSN, remnant mass, per-element ejecta) use
+    `stbl_interp2d_rt_aware` (:124-139) instead, which falls back to the NEAREST corner when the
+    four corners of the cell do not share a remnant_type. This gate reads remnant_type from the
+    log row rather than interpolating it, so the plain form is the right one here; anything added
+    later that interpolates an rt-conditional quantity needs the aware form.
+    """
+    ilz, ihz, fz = _frac(math.log(z) if z > 0 else math.log(z_axis[0]),
+                         [math.log(v) for v in z_axis])
+    ilm, ihm, fm = _frac(math.log(m), [math.log(v) for v in m_init])
+    return ((1 - fz) * (1 - fm) * grid[ilz][ilm] + (1 - fz) * fm * grid[ilz][ihm]
+            + fz * (1 - fm) * grid[ihz][ilm] + fz * fm * grid[ihz][ihm])
+
+
+def table_death_age(m, z, m_init, z_axis, life, pms):
+    """The age at which the tables say a star of (m, z) dies: t_PMS + lifetime.
+
+    What SNinfo logs in its lifetime column is the time from birth to death, which includes the
+    pre-main-sequence phase -- gku's own test IC builds a dying star the same way,
+    test_energy_step_trace_sn.py:61 `tab._i2(tab.t_pms, ...) + tab._i2(tab.life, ...)`.
+    Measured 2026-12-05: stella_dev logged 1.802147e+07 yr for 12 Msun at 0.1 Zsun; t_PMS +
+    lifetime on the code's own scheme reproduces it exactly. The lifetime alone is 0.36% short.
+    """
+    return interp2d(m, z, m_init, z_axis, pms) + interp2d(m, z, m_init, z_axis, life)
+
+
+def is_forced_row(row):
+    """Did this row's star have its lifetime bypassed?
+
+    GALSF_RESOLVEDISM_INSTANT_SN sets lifetime_yr = 0 for M >= 8 while the code time is below
+    TimeInstantSN (sd resolvedism_fb.cc:267,308), so the logged lifetime column is 0 and neither
+    the value nor the death age says anything about the table. Note this does NOT catch
+    stella_dev's TestSNTime0 forcing, which still logs the real table lifetime -- that is what
+    --forced-sn is for.
+    """
+    return row[C_LIFE] <= 0.0
+
+
+def table_ejecta_mass(m, z, m_init, z_axis, pre, rem, winds_on=True):
+    """What the tables say a star of (m, z) ejects when it dies on its own clock.
+
+    WINDS MATTER, and getting this wrong is a false failure rather than a missed one. With
+    GALSF_RESOLVEDISM_WINDS on, the star sheds mass as it lives and arrives at death with
+    M_preSN, so the explosion ejects M_preSN - remnant_mass. With winds OFF the star keeps its
+    birth mass and the whole lifetime wind budget is released at death, so the ejecta is
+    m_star - remnant_mass instead. Measured 2026-12-05 on a 12 Msun star at Z = 0.014: 10.048067
+    with winds on, 10.536639 with them off, a 4.9% difference -- larger than any tolerance this
+    gate uses, so the flag has to be read rather than assumed. Viper measured 10.5366391 on both
+    codes in a winds-off lattice and the tables give 12.000 - 1.4633609 to seven digits.
+
+    M_ej = M_preSN - remnant_mass. Both are remnant-type-conditional in the code, so a caller
+    interpolating them off-grid near a type boundary needs the rt-aware form; on-grid, and for
+    the whole-cell-shares-a-type case, the plain scheme here is what the code computes.
+
+    Measured against the tables (tables-9a6847e) for 12 Msun: M_preSN falls from 11.99765 at
+    Z=1e-4 to 11.51143 at solar and 10.97456 above Z=0.03, while remnant_mass is 1.46336 flat, so
+    M_ej runs 10.534 down to 9.511. The metallicity dependence is entirely in the wind loss.
+    """
+    pre_mass = interp2d(m, z, m_init, z_axis, pre) if winds_on else m
+    return pre_mass - interp2d(m, z, m_init, z_axis, rem)
+
+
+def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
+                      forced_expected=False, winds_on=True):
+    """B'', the ejecta mass against the tables. Returns (findings, n_checked, n_skipped).
+
+    This is the mass the explosion injects, and so it sets the metal yields and the swept mass a
+    Sedov comparison normalises by. Nothing on either branch checked it until 2026-12-05.
+
+    FORCING DOES NOT CHANGE THE EXPECTATION, and the measurement says so. The ejecta the code
+    books comes from the TABLE, not from the star's instantaneous mass: the sd run forced a
+    12 Msun star to explode at age 993 yr, with essentially no wind shed, and it still logged
+    M_ej = 10.478 against the table's M_preSN - remnant_mass of 10.477689 at that run's own
+    metallicity (InitMetallicity 0.1, so Z = 0.0014) -- agreement to 0.003%, the printed
+    precision. Had the code used the star's mass at death it would have booked about 10.537.
+
+    So this check applies to forced and natural deaths alike, and the only thing that changes the
+    expectation is the winds flag. An earlier version of this function exempted forced rows on
+    the reasoning that a 993-year-old star cannot have shed a lifetime of wind; that reasoning is
+    sound about the STAR and wrong about the CODE, and it only looked right because it was
+    compared against the solar row (10.048) while the run was at a tenth of solar.
+    """
+    findings, checked, skipped = [], 0, 0
+    for r in rows:
+        if r[C_STATUS] == ST_NOGAS:
+            continue
+        m, logged = r[C_MSTAR], r[C_MEJ]
+        want = table_ejecta_mass(m, z_run, m_init, z_axis, pre, rem, winds_on)
+        checked += 1
+        if want <= 0.0:
+            # A failed SN collapses whole: remnant_mass equals M_preSN in the tables, so the
+            # table ejecta is exactly 0. Measured at solar Z for 28 and 30 Msun (tables-9a6847e).
+            # Consistent only if the code ejected nothing either; mass out of a failed SN is a
+            # real defect, which is why this is a comparison and not a skip.
+            if logged > 0.0:
+                findings.append(('fail', 'id=%d m=%.3f: the tables give this star M_ej = 0 '
+                                         '(failed SN, remnant_mass == M_preSN) but the run '
+                                         'ejected %.6f Msun' % (r[C_ID], m, logged)))
+            continue
+        rel = abs(logged - want) / want
+        if rel > tol:
+            findings.append(('fail', 'id=%d m=%.3f M_ej=%.6f table=%.6f rel=%.3e > %.1e'
+                             % (r[C_ID], m, logged, want, rel, tol)))
+    return findings, checked, skipped
+
+
+def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
+                     tol_life=1.0e-5, step_yr=1.0e4, forced_expected=False):
+    """B, on plain sequences: remnant[zi][j] and life[zi][j] as the tables hold them.
+
+    A forced row (lifetime bypassed) is still judged on its remnant type -- the type comes from
+    the table whatever the timing -- but never on a lifetime it was never given. Bypassing is
+    intended ONLY when the flag is set deliberately: Uli, 2026-12-04, "this flag is not to be set
+    in production". So without forced_expected a bypassed row is a FAILURE: it means
+    GALSF_RESOLVEDISM_INSTANT_SN reached a production run.
+    """
+    zi = min(range(len(z_axis)), key=lambda i: abs(z_axis[i] - z_run))
+    bad, n_forced = [], 0
+    if pms is None:
+        pms = [[0.0] * len(m_init) for _ in z_axis]
+    for r in rows:
+        m, rt, life_log, age = r[C_MSTAR], int(r[C_REMNANT]), r[C_LIFE], r[C_AGE]
+        if rt == 7:        # Type Ia: a remnant detonating, not a star reaching its lifetime
+            continue
+        if m < m_init[0] or m > m_init[-1]:
+            bad.append('id %d: m_star %.3f outside the table axis %.3f-%.3f'
+                       % (int(r[C_ID]), m, m_init[0], m_init[-1]))
+            continue
+        lo, hi = _bracket(m, m_init)
+        if rt not in (int(remnant[zi][lo]), int(remnant[zi][hi])):
+            bad.append('id %d (m=%.3f): remnant type %d, table brackets give %d and %d'
+                       % (int(r[C_ID]), m, rt, int(remnant[zi][lo]), int(remnant[zi][hi])))
+        if int(r[C_STATUS]) == ST_NOGAS:
+            continue                      # see check_rule: a retry's lifetime column is 0 on sd
+        if is_forced_row(r):
+            # GALSF_RESOLVEDISM_INSTANT_SN zeroes the lifetime: neither the value nor the age
+            # says anything about the table.
+            n_forced += 1
+            if not forced_expected:
+                bad.append('id %d (m=%.3f): lifetime bypassed (logged lifetime 0) -- '
+                           'GALSF_RESOLVEDISM_INSTANT_SN must not be set in production'
+                           % (int(r[C_ID]), m))
+            continue
+        want = table_death_age(m, z_run, m_init, z_axis, life, pms)
+        if abs(life_log - want) > tol_life * want:
+            bad.append('id %d (m=%.3f): lifetime %.4e yr, table gives %.4e (%.1f%% off)'
+                       % (int(r[C_ID]), m, life_log, want, 100 * abs(life_log - want) / want))
+        if forced_expected:
+            # TestSNTime0 forces the explosion but still logs the table lifetime, so the row is
+            # not caught by is_forced_row: stella_dev's 12 Msun died at 9.93e+02 yr with
+            # life=1.802e+07 logged. The lifetime VALUE stays checked; the death age cannot be.
+            continue
+        if age < life_log - step_yr or age > life_log + step_yr:
+            bad.append('id %d: died at %.4e yr with table lifetime %.4e yr'
+                       % (int(r[C_ID]), age, life_log))
+    return bad, zi, n_forced
+
+
+def find_params(run):
+    """The run's parameter file: run.params, else the only *.params in the directory."""
+    cand = os.path.join(run, 'run.params')
+    if os.path.exists(cand):
+        return cand
+    try:
+        named = sorted(f for f in os.listdir(run) if f.endswith('.params'))
+    except OSError:
+        return None
+    return os.path.join(run, named[0]) if len(named) == 1 else None
+
+
+def read_tables_tag(params_path):
+    """StellarTablesFile as written in the parameter file, or None."""
+    try:
+        with open(params_path) as fh:
+            for line in fh:
+                f = line.split('%')[0].split('#')[0].split()
+                if len(f) >= 2 and f[0] == 'StellarTablesFile':
+                    return f[1]
+    except OSError:
+        pass
+    return None
+
+
+def resolve_tables(run, explicit=None):
+    """Where this run's tables actually are, and how that was decided.
+
+    The test cases do not keep their tables in the run directory: the parameter file names an
+    in-tree path (stella_dev stella_sn_merge_energy.params:44 -> gizmo/galaxy_sf/stellar_tables/
+    ...) and the test symlinks gizmo -> the repo inside its own temporary run directory, which is
+    gone by the time the gate looks. So a relative tag is tried against the run directory first
+    and then, with a leading gizmo/ stripped, against each parent and each parent's src/.
+    """
+    if explicit:
+        return (explicit, 'given on the command line') if os.path.exists(explicit) \
+            else (None, 'given on the command line but not there: %s' % explicit)
+    params = find_params(run)
+    tag = read_tables_tag(params) if params else None
+    tried = []
+    if tag:
+        if os.path.isabs(tag):
+            tried.append(tag)
+        else:
+            tried.append(os.path.join(run, tag))
+            rest = tag.split('/', 1)[1] if tag.split('/', 1)[0] == 'gizmo' else tag
+            here = os.path.abspath(run)
+            for _ in range(6):
+                here = os.path.dirname(here)
+                if here in ('/', ''):
+                    break
+                tried.append(os.path.join(here, rest))
+                tried.append(os.path.join(here, 'src', rest))
+    tried.append(os.path.join(run, 'tables', 'stellar_tables_unified.hdf5'))
+    for cand in tried:
+        if os.path.exists(cand):
+            how = 'StellarTablesFile %s' % tag if tag else 'the default run-dir tables/ link'
+            return cand, how
+    return None, 'not found (%d paths tried, from StellarTablesFile %s)' % (len(tried), tag)
+
+
+def read_param(params_path, tag):
+    """A numeric tag from a parameter file, or None when it is absent or unreadable."""
+    try:
+        with open(params_path) as fh:
+            for line in fh:
+                f = line.split('%')[0].split('#')[0].split()
+                if len(f) >= 2 and f[0] == tag:
+                    return float(f[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def read_time_instant_sn(params_path):
+    """TimeInstantSN from a run's parameter file; 0.0 (inert) when the tag is absent."""
+    if not os.path.exists(params_path or ''):
+        return None
+    v = read_param(params_path, 'TimeInstantSN')
+    return 0.0 if v is None else v
+
+
+def winds_are_on(run):
+    """Is GALSF_RESOLVEDISM_WINDS compiled into the binary this run used?
+
+    Read from the run's Config.sh, walking up the way resolve_tables does. Returns
+    (True/False, how). None means no Config.sh was found, and the caller must not guess: the
+    winds-on and winds-off ejecta expectations differ by 4.9% for a 12 Msun star, so assuming
+    either one silently would turn a correct run into a failure or hide a real one.
+    """
+    here = os.path.abspath(run)
+    for _ in range(6):
+        cfg = os.path.join(here, 'Config.sh')
+        if os.path.exists(cfg):
+            with open(cfg) as fh:
+                for line in fh:
+                    line = line.split('%')[0].strip()
+                    if not line or line.startswith('#'):
+                        continue
+                    if line.split('=')[0].strip() == 'GALSF_RESOLVEDISM_WINDS':
+                        return True, cfg
+            return False, cfg
+        nxt = os.path.dirname(here)
+        if nxt == here:
+            break
+        here = nxt
+    return None, None
+
+
+def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0e4,
+                        forced_expected=False, winds_on=True):
+    """B: load the run's own tables, then compare. Only the load needs h5py."""
+    try:
+        import h5py
+    except ImportError:
+        return None, 'h5py not importable -- run with the anaconda python'
+    if not tables_path or not os.path.exists(tables_path):
+        return None, 'tables not readable: %s' % (tables_path or 'no path resolved')
+    try:
+        fh = h5py.File(tables_path, 'r')
+    except (OSError, KeyError) as exc:
+        return None, 'tables not readable: %s (%s)' % (tables_path, exc.__class__.__name__)
+    with fh as f:
+        table_energy = {rt: float(f.attrs[a]) for rt, a in TABLE_ENERGY_ATTR.items()
+                        if a in f.attrs}
+        z_axis = [float(v) for v in f['Z'][:]]
+        m_init = [float(v) for v in f['M_init'][:]]
+        remnant = [[int(v) for v in rowz] for rowz in f['remnant_type'][:]]
+        life = [[float(v) for v in rowz] for rowz in f['lifetime_yr'][:]]
+        pms = [[float(v) for v in rowz] for rowz in f['t_PMS'][:]] if 't_PMS' in f else None
+        pre = ([[float(v) for v in rowz] for rowz in f['M_preSN'][:]]
+               if 'M_preSN' in f else None)
+        rem = ([[float(v) for v in rowz] for rowz in f['remnant_mass'][:]]
+               if 'remnant_mass' in f else None)
+        z_sun = float(f.attrs['Z_sun']) if 'Z_sun' in f.attrs else 0.014
+    z_run = z_solar * z_sun          # InitMetallicity is in solar units; the table states Z_sun
+    bad, zi, n_forced = compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms,
+                                         tol_life, step_yr, forced_expected)
+    notes = table_energy_notes(rows, table_energy)
+    if pre is not None and rem is not None:
+        ej_find, ej_n, ej_skip = check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run,
+                                                   forced_expected=forced_expected,
+                                                   winds_on=bool(winds_on))
+        ej_fail = [m for kind, m in ej_find if kind == 'fail']
+        ejecta = ('%d of %d rows checked against %s'
+                  % (ej_n, len(rows),
+                     'M_preSN - remnant_mass (winds on)' if winds_on
+                     else 'm_star - remnant_mass (winds OFF: the whole lifetime wind budget is '
+                          'released at death)'),
+                  [m for _, m in ej_find], ej_fail)
+        bad = bad + ej_fail
+    else:
+        ejecta = ('SKIPPED: this table has no M_preSN/remnant_mass', [], [])
+    note = 'Z = %g Zsun = %g, bilinear in log M and log Z as the code does ' \
+           '(nearest row %d, Z=%g) of %s' \
+           % (z_solar, z_run, zi, z_axis[zi], os.path.basename(tables_path))
+    if pms is None:
+        note += '; no t_PMS in this table'
+    if n_forced:
+        note += '; %d of %d rows had the lifetime bypassed (type checked, lifetime not)' \
+                % (n_forced, len(rows))
+        if not forced_expected:
+            note += ' -- NOT DECLARED'
+    return bad, (note, notes, ejecta)
+
+
+def check_ledger(rows, records, erg, tol=1.0e-4):
+    """C: the deposited supernova energy against b_fb_sn."""
+    booked = sum(r[C_E] for r in rows if int(r[C_STATUS]) == ST_DEPOSITED)
+    ledger = records[-1].get('b_fb_sn') if records else None
+    if ledger is None:
+        return ['energy_step_trace has no b_fb_sn key'], booked, None
+    ledger_erg = ledger * erg
+    if booked == 0.0 and ledger_erg == 0.0:
+        return [], booked, ledger_erg
+    denom = max(abs(booked), abs(ledger_erg))
+    if abs(booked - ledger_erg) > tol * denom:
+        return (['SNinfo sums %.6e erg, the ledger books %.6e erg (%.3e relative)'
+                 % (booked, ledger_erg, abs(booked - ledger_erg) / denom)], booked, ledger_erg)
+    return [], booked, ledger_erg
+
+
+def first_sync_scale(records):
+    """The first-sync energy scale to normalise criterion 7 with, and where it came from.
+
+    Orion's ruling, 2026-12-05: read the new E0_scale key for criterion 7 between codes; E_scale
+    stays the GROWING scale that the 1% conservation bar uses. E0_scale is not on either branch
+    yet (absent from gku 89a3d6b3f and stella_dev 797d65f70 and from every trace written so far),
+    so until it lands the interim equivalent is the first record's E_scale -- the two agree by
+    construction, because the growing scale starts at the first-sync value.
+    """
+    for rec in records:
+        if rec.get('E0_scale'):
+            return rec['E0_scale'], 'E0_scale'
+    for rec in records:
+        if rec.get('E_scale'):
+            return rec['E_scale'], "first record's E_scale (E0_scale not in this trace)"
+    return None, 'none'
+
+
+def house_scale(records, upto=None):
+    """The scale the house bar is defined against, at the sync `upto` (default: the last).
+
+    gku's own checker states it, and it is the authority this gate lacked:
+    test/harness/gizmo/conservation_trace.py:13-17 -- "scale at a sync = max(E_scale of the first
+    SYNC (|E| + |E_pot| at the start, fixed), SN + Ia energy booked up to this sync): nothing that
+    grows with cooling or other bookings, and no SN scale before the SN", with the bar fixed at
+    INTEGRATION_BAR = 1.0e-2 (:35, "fixed; do not loosen per test").
+
+    Three things follow. The first-sync term is E0_scale where the trace has it, else the first
+    record's E_scale. The supernova term is b_fb_sn + b_fb_ia AS BOOKED SO FAR, so it is zero
+    before the first explosion -- a run with no supernova is normalised by the first-sync value
+    alone, which is why the 9.8 Myr clouds (b_fb_sn = 0) are judged on 1.3449e-04 and fail at
+    2.73 and 1.59, while the forced supernova is judged on 5.0277e-03 and reads 3.14e-03, inside
+    the bar. Normalising the forced run by the first-sync value instead inflates it 26x to
+    8.23e-02; no invented bar is needed once the scale is right.
+    """
+    scale0, how = first_sync_scale(records)
+    sn = 0.0
+    for i, rec in enumerate(records):
+        if upto is not None and i > upto:
+            break
+        sn = max(sn, abs(rec.get('b_fb_sn') or 0.0) + abs(rec.get('b_fb_ia') or 0.0))
+    if scale0 is None:
+        return (sn if sn > 0 else None), how
+    return max(scale0, sn), how
+
+
+def criterion7(records, scale='house'):
+    """D: |int_res - b_info_mhd_num| / scale, final and worst, against the house bar of 1e-2.
+
+    scale='house'    max(first-sync scale, SN+Ia booked up to that sync) -- conservation_trace.py.
+    scale='first'    the first-sync scale alone, for every sync. What this gate did until
+                     2026-12-05, which is the house scale only for a run with no supernova.
+    scale='written'  each record's own E_scale, the as-written number. On stella_dev that grows
+                     with EVERY booking (energy_step_trace.cc:313, DMAX(E0_abs, cum_book_abs,
+                     li_abs)) and on gku it never grows at all (:354, E0_abs), so it is not one
+                     quantity across the branches -- see rule 14a.
+
+    Returns (final, worst, n) -- n is how many syncs were judged, so a vacuous pass is visible.
+    """
+    scale0, _ = first_sync_scale(records)
+    vals = []
+    for i, rec in enumerate(records):
+        if 'int_res' not in rec or 'b_info_mhd_num' not in rec:
+            continue
+        if scale == 'house':
+            denom, _ = house_scale(records, upto=i)
+        elif scale == 'first':
+            denom = scale0
+        else:
+            denom = rec.get('E_scale')
+        if denom:
+            vals.append(abs(rec['int_res'] - rec['b_info_mhd_num']) / denom)
+    if not vals:
+        return None, None, 0
+    return vals[-1], max(vals), len(vals)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--run', required=True, help='run directory (holds output/)')
+    ap.add_argument('--tables', help='stellar_tables_unified.hdf5 (default: <run>/tables/...)')
+    ap.add_argument('--z-solar', type=float, default=None,
+                    help='stellar metallicity in SOLAR units, as InitMetallicity is written '
+                         '(default: read InitMetallicity from the run, else 1.0)')
+    ap.add_argument('--crit7-max', type=float, default=1.0e-2,
+                    help='the house integration bar: INTEGRATION_BAR in '
+                         'test/harness/gizmo/conservation_trace.py:35, "fixed; do not loosen '
+                         'per test". Not a number this gate invents.')
+    ap.add_argument('--tol-lifetime', type=float, default=1.0e-5,
+                    help='the lifetime column prints 7 digits (~5e-7) and the code scheme '
+                         'reproduces it to 2.5e-8, so 1e-5 is 20x the floor. It was 2e-2 until '
+                         '2026-12-05, which swallowed a 1 per cent error.')
+    ap.add_argument('--forced-sn', action='store_true',
+                    help='declare a forced-SN test run (GALSF_RESOLVEDISM_INSTANT_SN / '
+                         'TestSNTime0): lifetimes are bypassed on purpose, so they are not judged')
+    ap.add_argument('--allow-table-skip', action='store_true',
+                    help='let a missing h5py or unreadable table print SKIP and still pass. '
+                         'Off by default: a check that did not run is not a check that passed.')
+    ap.add_argument('--strict-table-energy', action='store_true',
+                    help="fail when a booked energy differs from the table's own E_*_erg")
+    args = ap.parse_args()
+
+    out = os.path.join(args.run, 'output')
+    sn_path = os.path.join(out, 'SNinfo.txt')
+    trace_path = os.path.join(out, 'energy_step_trace.txt')
+    tables, tables_how = resolve_tables(args.run, args.tables)
+    print('run     %s' % args.run)
+    params = find_params(args.run)
+    print('        params %s; tables %s (%s)'
+          % (os.path.basename(params) if params else 'none found',
+             tables or 'unresolved', tables_how))
+    z_solar = args.z_solar
+    if z_solar is None:
+        z_solar = read_param(params, 'InitMetallicity') if params else None
+        z_solar = 1.0 if z_solar is None else z_solar
+        print('        InitMetallicity %g (solar units)' % z_solar)
+    t_inst = read_time_instant_sn(params) if params else None
+    if t_inst:
+        print('        TimeInstantSN = %g: stars of 8 Msun and up explode at once below that '
+              'time%s' % (t_inst, '' if args.forced_sn else ' -- NOT DECLARED as a forced run'))
+
+    extra_fail = 0
+    rows = read_sn_rows(sn_path) if os.path.exists(sn_path) else []
+    records = read_trace_records(trace_path) if os.path.exists(trace_path) else []
+    erg = erg_factor(trace_path) if os.path.exists(trace_path) else ERG_PER_CODE_UNIT
+
+    if records and trace_has_restart(trace_path):
+        print('        NOTE the trace spans a RESTART: the writer resets its accumulators '
+              'there, so C and D below are not comparable across it')
+        extra_fail += 1
+    final, worst, n_judged = criterion7(records)
+    as_written = criterion7(records, scale='written')
+    if final is None:
+        # A run whose trace carries no judgeable sync has NOT passed criterion 7: saying so and
+        # setting bal_fail = False is how a gate passes vacuously (int_res written as `nan` when
+        # the potential is invalid is the real way in -- gku energy_step_trace.cc:353).
+        print('D  balance  FAIL      criterion 7 NOT MEASURED: no sync carries a finite '
+              'int_res, b_info_mhd_num and scale (%d records read)' % len(records))
+        bal_fail = True
+    else:
+        verdict = 'FAIL' if max(final, worst) > args.crit7_max else 'ok  '
+        bal_fail = verdict.strip() == 'FAIL'
+        print('D  balance  %s      criterion 7 final %.5f, worst %.5f (bar %.3f, %d of %d syncs '
+              'judged)' % (verdict, final, worst, args.crit7_max, n_judged, len(records)))
+        sc, how = house_scale(records)
+        s0, _ = first_sync_scale(records)
+        sn_term = sc - s0 if (sc is not None and s0 is not None and sc > s0) else 0.0
+        print('        house scale max(%s, SN+Ia booked) = %.6e%s'
+              % (how, sc, '' if sn_term <= 0 else
+                 ' -- the SN term dominates (first sync %.6e)' % s0))
+        if n_judged < len(records):
+            print('        %d of %d records carried no judgeable residual'
+                  % (len(records) - n_judged, len(records)))
+        if as_written[0] is not None and abs(as_written[0] - final) > 1.0e-6 * max(final, 1.0e-30):
+            print('        against each record\'s own E_scale instead: final %.5f, worst %.5f '
+                  '-- not one quantity across the branches (rule 14a), reported not judged'
+                  % as_written[:2])
+
+    if not rows:
+        print('A  rule     NO DATA   SNinfo.txt holds no supernova row')
+        print('B  table    NO DATA')
+        print('C  ledger   NO DATA   b_fb_sn = %s'
+              % (records[-1].get('b_fb_sn') if records else 'n/a'))
+        print('\nNO SUPERNOVA IN THE WINDOW -- the supernova rule is untested by this run.')
+        sys.exit(1 if (bal_fail or extra_fail) else 2)
+
+    failures = 0
+    bad = check_rule(rows)
+    print('A  rule     %s      %d rows, %d deposited'
+          % ('FAIL' if bad else 'ok  ', len(rows),
+             sum(1 for r in rows if int(r[C_STATUS]) == ST_DEPOSITED)))
+    for line in bad:
+        print('     %s' % line)
+    failures += len(bad)
+
+    if params is None and args.z_solar is None:
+        # judging at a guessed solar Z is how rule 15's 2.2% trap gets reproduced on a WLM
+        # (0.1 Zsun) or zoom (1e-5) run. Refuse rather than guess.
+        print('B  table    FAIL      no parameter file in the run directory, so the stellar '
+              'metallicity is unknown -- pass --z-solar to judge anyway')
+        extra_fail += 1
+    winds, winds_src = winds_are_on(args.run)
+    if winds is None:
+        print("B'' ejecta  FAIL      no Config.sh found above %s, so GALSF_RESOLVEDISM_WINDS is "
+              'unknown; the winds-on and winds-off ejecta expectations differ by 4.9%% for a '
+              '12 Msun star, so this gate will not guess' % args.run)
+        extra_fail += 1
+    else:
+        print('        winds %s (GALSF_RESOLVEDISM_WINDS in %s)'
+              % ('on' if winds else 'OFF', winds_src))
+    tbl = check_against_table(rows, tables, z_solar, args.tol_lifetime,
+                              forced_expected=args.forced_sn,
+                              winds_on=True if winds is None else winds)
+    if tbl[0] is None:
+        print('B  table    %s      %s'
+              % ('SKIP' if args.allow_table_skip else 'FAIL', tbl[1]))
+        if not args.allow_table_skip:
+            # until 2026-12-05 a SKIP contributed nothing to the verdict, so running the gate
+            # with an interpreter that has no h5py silently dropped the table check and still
+            # exited 0 -- the check rule 15 calls the strongest evidence the table path is right.
+            extra_fail += 1
+    else:
+        note, overrides, ejecta = tbl[1]
+        print('B  table    %s      %s' % ('FAIL' if tbl[0] else 'ok  ', note))
+        for line in tbl[0]:
+            print('     %s' % line)
+        failures += len(tbl[0])
+        tag = 'FAIL' if (overrides and args.strict_table_energy) else 'note'
+        if overrides:
+            print("B' energy   %s      %d of %d rows differ from the table's own E_*_erg"
+                  ' (the hardcoded 1e51 override, intended)' % (tag, len(overrides), len(rows)))
+            for line in overrides[:10]:
+                print('     %s' % line)
+            if args.strict_table_energy:
+                failures += len(overrides)
+        else:
+            print("B' energy   ok        every row matches the table's own E_*_erg")
+        ej_note, ej_lines, ej_fail = ejecta
+        print("B'' ejecta  %s      %s"
+              % ('FAIL' if ej_fail else ('SKIP' if ej_note.startswith('SKIPPED') else 'ok  '),
+                 ej_note))
+        for line in ej_lines[:10]:
+            print('     %s' % line)
+
+    bad, booked, ledger_erg = check_ledger(rows, records, erg)
+    print('C  ledger   %s      SNinfo %.6e erg, b_fb_sn %s'
+          % ('FAIL' if bad else 'ok  ', booked,
+             '%.6e erg' % ledger_erg if ledger_erg is not None else 'absent'))
+    for line in bad:
+        print('     %s' % line)
+    failures += len(bad)
+
+    sys.exit(1 if (failures or bal_fail or extra_fail) else 0)
+
+
+if __name__ == '__main__':
+    main()
