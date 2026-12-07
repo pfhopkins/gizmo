@@ -2653,6 +2653,12 @@ void domain_exchange(void)
               }
           }
 
+#ifdef GALSF_RESOLVEDISM_RECORDS
+          /* records travel with their stars, in the packed (= receive) order of each destination */
+          for(int r = 0; r < NTask; r++)
+            for(long b = offset[r]; b < offset[r] + count[r]; b++)
+              if(partBuf[b].StarIdx > 0) {struct single_star_record sr; single_star_record_get(partBuf[b].StarIdx, &sr); single_star_record_free(partBuf[b].StarIdx); ssr_send[r].push_back(sr);}
+#endif
           /* Pass 3: minimal-copy parallel compaction of gas [0, old_N_gas) and non-gas [old_N_gas, old_NumPart). */
           if(count_togo_gas > 0 && new_N_gas > 0)
             {
@@ -2741,6 +2747,9 @@ void domain_exchange(void)
                     {
                       partBuf[offset[target] + count[target]] = P[n];
                       keyBuf[offset[target] + count[target]]  = Key[n];
+#ifdef GALSF_RESOLVEDISM_RECORDS
+                      if(P[n].StarIdx > 0) {struct single_star_record sr; single_star_record_get(P[n].StarIdx, &sr); single_star_record_free(P[n].StarIdx); ssr_send[target].push_back(sr);}
+#endif
                       count[target]++;
                       P[n] = P[NumPart - 1];
                       Key[n] = Key[NumPart - 1];

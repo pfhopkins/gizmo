@@ -367,7 +367,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #ifdef COSMIC_RAY_FLUID
                         for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
 #if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
+#if defined(TRANSPORT_SUBCYCLE) || defined(OUTPUT_MASS_METAL_ENERGY_LEDGER)
                             kc[ii].DtCosmicRayEnergy[k] = tout.DtCosmicRayEnergy[k] + kc[ii].DtCosmicRayEnergy_StreamingLoss[k];
+#else
+                            kc[ii].DtCosmicRayEnergy[k] = tout.DtCosmicRayEnergy[k];
+#endif
 #else
                             kc[ii].DtCosmicRayEnergy[k] = tout.DtCosmicRayEnergy[k];
 #endif
