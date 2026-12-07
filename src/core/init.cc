@@ -1178,6 +1178,9 @@ void init(void)
 
 
 
+#ifdef SUBCLOUD
+    if(RestartFlag == 3) {for(i = 0; i < N_gas; i++) {CellP[i].SubcloudSnapDensity = CellP[i].Density; CellP[i].SubcloudSnapKernelRadius = P[i].KernelRadius;}} /* the snapshot's own values: the cloud selection must not depend on the density loop below */
+#endif
     /* density() handles its own ghost prep/redo internally via ghost_symlist_lifecycle.
        Here we only need the post-density cleanup since no gradients/hydro follow. */
     density();

@@ -1368,6 +1368,11 @@ OBJS     += structure/subcluster/subcluster_gizmo.o
 INCL     += structure/subcluster/subcluster_core.h structure/subcluster/subcluster_search.h structure/subcluster/subcluster_props.h \
             structure/subcluster/subcluster_track.h structure/subcluster/subcluster_io.h structure/subcluster/subcluster_gizmo.h
 endif
+ifeq (SUBCLOUD,$(findstring SUBCLOUD,$(CONFIGVARS)))
+OBJS     += structure/subcloud/subcloud_gizmo.o
+INCL     += structure/subcloud/subcloud_core.h structure/subcloud/subcloud_track.h structure/subcloud/subcloud_io.h \
+            structure/subcloud/subcloud_run.h structure/subcloud/subcloud_gizmo.h
+endif
 endif
 
 # nuclear reaction network — nuclear.o is GPU-compiled; physics functions are header-only

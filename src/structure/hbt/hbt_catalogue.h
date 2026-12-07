@@ -16,6 +16,10 @@ struct hbt_member_t
     double Age, Metal; /* stellar age in Gyr (stars, else 0); total metal mass fraction */
     unsigned long long Chain; /* KETJU chain of a star (0: none); SUBCLUSTER treats chain members as unsoftened */
 #endif
+#ifdef SUBCLOUD
+    double CloudNH, CloudFH2, CloudTemp, CloudHsml, CloudMetal, CloudU, CloudBirth; /* gas: n_H [cm^-3], H2 mass fraction of H, T [K], hydro kernel radius, metal mass fraction, specific internal energy; stars: formation time */
+    long long CloudGen; /* ID generation number */
+#endif
 };
 
 #ifdef SUBCLUSTER

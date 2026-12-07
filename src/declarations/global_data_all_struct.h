@@ -116,6 +116,10 @@ struct global_data_all_processes
 #if defined(SUBFIND) || defined(SUBFIND_HBT)
   int DesLinkNgb;       /*! < Number of neighbors used for linking and density estimation in SUBFIND; smallest subhalo (members) of SUBFIND_HBT */
 #endif
+#ifdef SUBCLOUD /* cloud finder (structure/subcloud/); defaults in begrun.cc */
+  double SubcloudMinDensityNH, SubcloudMinH2Fraction, SubcloudMaxTemperature, SubcloudLinkFactor, SubcloudLinkMaxPc, SubcloudLinkLengthPc, SubcloudMinMassMsun, SubcloudMinSharedFraction, SubcloudClusterMinFraction;
+  int SubcloudLinkMode, SubcloudMinCells, SubcloudSearchWholeGroup, SubcloudLineage;
+#endif
 
   double MaxNumNgbDeviation;	/*!< Maximum allowed deviation neighbour number */
   double ArtBulkViscConst;	/*!< Sets the parameter \f$\alpha\f$ of the artificial viscosity */

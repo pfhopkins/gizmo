@@ -33,6 +33,9 @@ extern struct gas_cell_data
     
     MyDouble Pressure;              /*!< current pressure */
     MyDouble InternalEnergy;        /*!< specific internal energy [internal thermal energy per unit mass] of cell */
+#ifdef SUBCLOUD
+    MyFloat SubcloudSnapDensity, SubcloudSnapKernelRadius; /*!< snapshot run (RestartFlag 3): density and kernel radius as read from the snapshot */
+#endif
     MyDouble InternalEnergyPred;    /*!< predicted value of the specific internal energy at the current time */
     MyDouble DtInternalEnergy;      /*!< rate of change of specific internal energy */
 #if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)

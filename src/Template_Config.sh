@@ -269,6 +269,11 @@
 #SUBCLUSTER_CFE_WINDOW_MYR=10.0     # stars younger than this [Myr] count as recently formed in the cluster formation efficiency of the /Hosts table
 #SUBCLUSTER_JACOBI_FACTOR=3.0       # Jacobi radius R (M_cl / (factor M_host(<R)))^(1/3), reported only
 #SUBCLUSTER_NO_TRACKING             # do not look for surviving clusters of the previous catalogue among the unclustered stars
+#SUBCLOUD                           # molecular clouds among the gas of every FOF group (structure/subcloud/; needs SUBFIND_HBT): linked sets of dense molecular cells, boundness recorded only; own catalogue groups_NNN/subcloud_tab_NNN.hdf5 with host
+                                    # subhalo, stars and star clusters inside, and descendant/progenitor links between outputs (subcloud_desc / subcloud_prog) by shared gas mass through the (ID, child) lineage. All choices are optional
+                                    # parameter-file entries (defaults): SubcloudMinDensityNH (100 cm^-3), SubcloudMinH2Fraction (0.5), SubcloudMaxTemperature (0 = off), SubcloudLinkMode (1: kernel-radius linking; 0: fixed length),
+                                    # SubcloudLinkFactor (1.0), SubcloudLinkMaxPc (10), SubcloudLinkLengthPc (1), SubcloudMinCells (32), SubcloudMinMassMsun (100), SubcloudSearchWholeGroup (0: per subhalo and per group's unbound gas; 1: whole group),
+                                    # SubcloudMinSharedFraction (0.1), SubcloudLineage (1), SubcloudClusterMinFraction (0.5)
 #SUBFIND_ADDIO_NUMOVERDEN=1         # for M200,R200-type properties, compute values within in this number of different overdensities (default=1=)
 #SUBFIND_ADDIO_VELDISP              # add the mass-weighted 1D velocity dispersions to properties computed in parent group[s], within the chosen overdensities
 #SUBFIND_ADDIO_BARYONS              # add gas mass, mass-weighted temperature, and x-ray luminosity (assuming ionized primoridal gas), and stellar masses, to properties computed in parent group[s], within the chosen overdensities

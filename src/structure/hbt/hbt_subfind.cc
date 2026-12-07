@@ -53,6 +53,9 @@
 #ifdef SUBCLUSTER
 #include "../subcluster/subcluster_gizmo.h"
 #endif
+#ifdef SUBCLOUD
+#include "../subcloud/subcloud_gizmo.h"
+#endif
 
 #define HBT_RANK_TYPES 62             /* types whose members carry a rank for the merger trees: all but gas (gas cells change identity) */
 #define HBT_TREE_THETA 0.5            /* opening angle of the tree of the unbinding potential */
@@ -934,6 +937,22 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
                          gfirstsub.data(), gnsub.data(), gpos.data(), (const hbt_star_t *)gstars.data(), (long long)(gstars.size() / sizeof(hbt_star_t)));
     }
 #endif
+#ifdef SUBCLOUD
+    {   /* molecular clouds among the gas of every group (after SUBCLUSTER: clusters inside clouds come from its catalogue) */
+        std::vector<long long> msub((size_t)nm + 1, -1); std::vector<unsigned long long> cmb(ns + 1), cmc(ns + 1);
+        for(size_t g = 0; g < ng; g++)
+        {
+            long long j = gfirst[g];
+            for(long long k = 0; k < gnsub[g]; k++)
+            {
+                const long long sn = gfirstsub[g] + k;
+                for(long long c = 0; c < subs[sn].p.len; c++, j++) {msub[outorder[j]] = sn;}
+                cmb[sn] = subs[sn].mbid; cmc[sn] = subs[sn].mbchild;
+            }
+        }
+        subcloud_gizmo(num, up, M, nm, msub.data(), (long long)ns, cmb.data(), cmc.data(), ngtot, gfirstsub.data());
+    }
+#endif
     printf("SUBFIND_HBT: %s: %lld groups, %lld subhaloes (%lld bound of %lld members), previous catalogue %d with %lld subhaloes\n", fname, ngtot, (long long)ns, nbound, nm, prevnum, nprev);
     printf("SUBFIND_HBT: members with previous subhalo %lld (by lineage %lld), previously unbound %lld, lineage stopped at an unbound ancestor %lld, not in the previous groups %lld\n", n_exact + n_lineage, n_lineage, n_unbound, n_stopped, n_new);
     printf("SUBFIND_HBT: candidates %lld, too short %lld, dissolved %lld; %g s on task 0\n", ncand, nshort, nlost, timediff(t0, my_second()));
@@ -1111,12 +1130,18 @@ void hbt_fof_member(int p, long long grnr)
 #endif
     if(P[p].Type == 4) {hbt_fof_stars.push_back(hbt_make_star_record(p));}
 #endif
+#ifdef SUBCLOUD
+    subcloud_fill_member(p, m);
+#endif
     hbt_fof_members.push_back(m);
 }
 void hbt_fof_subfind(int num, void *groups, int ngroups)
 {
     if(DumpFlag != 2 || num >= HBT_CATALOGUE_ONLY_FIRST)   /* as SUBFIND: no subhaloes at a snapshot written with DumpFlag 2 (a catalogue-only output is not one) */
     {
+#ifdef SUBCLOUD
+        subcloud_count_selected();   /* collective: selected cells of the whole volume, for the cloud catalogue header */
+#endif
 #ifdef SUBCLUSTER
         hbt_subfind(num, (group_properties *)groups, ngroups, hbt_fof_members.data(), (long)hbt_fof_members.size(), hbt_fof_stars.data(), (long)hbt_fof_stars.size());
 #else
