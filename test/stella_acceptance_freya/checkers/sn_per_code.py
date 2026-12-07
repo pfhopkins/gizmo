@@ -20,6 +20,12 @@ import argparse, bisect, math, os, re, sys
 
 # SNinfo.txt, 0-based (header line names them 1-based)
 C_T, C_ID, C_MSTAR, C_REMNANT, C_MEJ = 0, 6, 7, 8, 9
+# SNinfo columns 27, 28, 29 (0-indexed 26, 27, 28), added on Uli's approval 2026-12-07 after
+# this checker could only BRACKET the mass at death: (27) M_at_SN_trigger, the M_death the death
+# ejecta are actually computed from; (28) the particle birth mass, slot 4, the wind closure
+# reference; (29) BirthMetallicity. Written %.9e. Columns 1-26 unchanged, so older logs simply
+# have fewer fields and fall back to the snapshot join.
+C_MTRIG, C_MBIRTH, C_ZB = 26, 27, 28
 C_AGE, C_LIFE, C_E, C_STATUS = 15, 16, 18, 19
 
 E_SN_STANDARD = 1.0e51
@@ -37,6 +43,33 @@ def expected_energy_erg(remnant_type):
     if remnant_type in NO_ENERGY:
         return 0.0
     return None
+
+
+def logged_death_values(r):
+    """(M_at_SN_trigger, particle birth mass, Z_birth) from SNinfo 27-29, or Nones if absent.
+
+    WHY THIS MATTERS MORE THAN ITS SIZE: with M_at_SN_trigger logged, the ejecta check stops
+    being an inference. It had to reconstruct M_death as (particle birth mass - interpolated
+    wind), which needed a snapshot join for slot 4, a physical bracket to absorb the unlogged
+    wind-flush residual, and an UNVERIFIED verdict for any row whose star formed and died
+    between two snapshots -- 3 of 27 on WLM and rising as SNe outrun the snapshot cadence.
+    Read from column 27 it is exact per row, and a miss is then a REAL FAILURE rather than
+    something the bracket has to forgive.
+
+    -1 IS A SENTINEL, NOT A VALUE: columns 27 and 28 are -1 for Type Ia rows, whose trigger
+    mass is the progenitor's, and 29 is -1 without stellar tables.
+
+    Z = 0.0 IS A VALID MEASUREMENT AND IT IS FALSY, so this tests `>= 0` and never truthiness.
+    That exact trap already dropped every zero-metallicity star out of the snapshot join once
+    (Orion's finding (a)), and a Z = 0 birth is the case the spawn fix exists for, so it is the
+    row least able to afford being silently skipped.
+    """
+    if len(r) <= C_ZB:
+        return None, None, None
+    m_trig, m_birth, z_b = float(r[C_MTRIG]), float(r[C_MBIRTH]), float(r[C_ZB])
+    return (m_trig if m_trig > 0 else None,        # a mass of 0 or -1 is absence, not a value
+            m_birth if m_birth > 0 else None,
+            z_b if z_b >= 0 else None)             # 0.0 kept, -1 rejected
 
 
 def read_sn_rows(path):
@@ -448,10 +481,13 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
         # the death path (:1285) has NO InitMetallicity fallback and floors at 1e-10, not at the
         # IC floor. Using z_run was right only because BirthMetallicity is uniform in WLM --
         # the same "correct by coincidence" shape as the first-match join bug (Orion, finding 3).
+        m_trig_log, m_birth_log, z_log = logged_death_values(r)
         z_ej, z_ej_how = z_run, 'run'
         _zb = (zbirth or {}).get(row_key(r))
-        if _zb is not None:
-            z_ej, z_ej_how = (_zb if _zb > 0 else 1.0e-10), 'row'
+        if z_log is not None:
+            z_ej, z_ej_how = (z_log if z_log > 0 else 1.0e-10), 'col 29'
+        elif _zb is not None:
+            z_ej, z_ej_how = (_zb if _zb > 0 else 1.0e-10), 'snapshot join'
         fsum = interp2d_rt_aware(m, z_ej, m_init, z_axis, fnodes, remnant)
         rt_near = code_remnant_type(m, z_ej, m_init, z_axis, remnant)
         norm = ((1.0 / fsum) if fsum > 0 else 0.0) if (rt_near == REM_PISN or fsum > 1) else 1.0
@@ -493,7 +529,37 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
         # closure is slot 4 when a snapshot supplies it. Using the drawn mass here is what made
         # this check report a 0.26% defect on a correct run.
         key = row_key(r)
-        m_birth = (birth_masses or {}).get(key)
+        # COLUMN 27 IS THE MASS AT DEATH ITSELF. When it is present nothing is inferred: no
+        # birth mass, no wind interpolation, no snapshot join, no physical bracket and no
+        # dependence on snapshot cadence. A miss is then a REAL FAILURE, not something the
+        # bracket has to forgive, which is the whole point of having asked for the column.
+        if m_trig_log is not None:
+            want_exact = norm * fsum * m_trig_log
+            if want_exact <= 0:
+                findings.append(("skip", "id=%d m=%.3f: sum f = 0 at Z = %.4g, nothing to check"
+                                 % (r[C_ID], m, z_ej)))
+                continue
+            rel_exact = abs(logged - want_exact) / want_exact
+            kind = "note" if rel_exact <= tol else "fail"
+            extra = ""
+            if m_birth_log is not None:
+                # Column 28 is a free cross-check: the trigger mass cannot exceed the particle
+                # birth mass. A violation is the writer or the closure being wrong, not this.
+                if m_trig_log > m_birth_log * (1.0 + 1.0e-9):
+                    kind = "fail"
+                    extra = (" AND M_at_SN_trigger %.9e EXCEEDS the particle birth mass %.9e, "
+                             "which no star can do" % (m_trig_log, m_birth_log))
+                else:
+                    extra = (" [birth %.6f, shed %.6f = %.3f%% of it]"
+                             % (m_birth_log, m_birth_log - m_trig_log,
+                                100.0 * (m_birth_log - m_trig_log) / m_birth_log))
+            findings.append((kind, "id=%d m=%.3f: M_ej=%.6f vs %.6f = sum f %.6f x M_death "
+                                   "%.6f FROM COLUMN 27 (exact, not bracketed; Z from %s), "
+                                   "rel %.2e%s"
+                             % (r[C_ID], m, logged, want_exact, fsum, m_trig_log, z_ej_how,
+                                rel_exact, extra)))
+            continue
+        m_birth = m_birth_log if m_birth_log is not None else (birth_masses or {}).get(key)
         if m_birth is not None and m_birth > 0:
             m_base = m_birth
         elif slot4_exists:
