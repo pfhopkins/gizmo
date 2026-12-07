@@ -2699,10 +2699,11 @@ double get_background_radiation_temperature_for_emission_corrections(int target,
     {
         double e_tot_to_evol_eVcgs = (cell[target].Density*All.cf_a3inv/cell[target].Mass) * UNIT_PRESSURE_IN_EV;
         double e_tmp_IR = cell[target].Rad_E_gamma_Pred[RT_FREQ_BIN_INFRARED] * e_tot_to_evol_eVcgs, T_tmp_IR = cell[target].Radiation_Temperature;
-        /* bath for the line-emission correction: the temperature of a blackbody with the energy density of the band plus the CMB
-           (a_rad = 4.7222e-3 eV/cm^3/K^4). A diluted field (colour temperature well above this) is a cold bath, and a thermalized one
-           gives back its colour temperature, which caps it */
-        double a_rad = 4.7222e-3, e_bath = e_tmp_IR;
+        /* bath for the line-emission correction: the temperature of a blackbody with the energy density of the band plus the CMB.
+           A diluted field (colour temperature well above this) is a cold bath, and a thermalized one gives back its colour
+           temperature, which caps it. a_rad is the radiation constant of the band's own emission and dust balance [eV/cm^3/K^4],
+           so a band the code holds at T is a bath at T */
+        double a_rad = 4.*5.67e-5/C_LIGHT_CGS / ELECTRONVOLT_IN_ERGS, e_bath = e_tmp_IR;
 #ifndef RT_ISRF_BACKGROUND
         e_bath += a_rad * T_cmb*T_cmb*T_cmb*T_cmb; // with the background field the band already holds the CMB
 #endif
