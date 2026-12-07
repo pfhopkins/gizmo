@@ -695,7 +695,7 @@ void calculate_non_standard_physics(void)
 
 
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
-    if(All.Time >= All.TimeNextOnTheFlyFoF) {fof_fof(-1); /* this will find new sink seed halos and/or assign host halo masses for the variable wind model */
+    if(All.Time >= All.TimeNextOnTheFlyFoF) {gizmo_full_drift_to(All.Ti_Current); fof_fof(-1); /* this will find new sink seed halos and/or assign host halo masses for the variable wind model */
         if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlyFoF *= All.TimeBetOnTheFlyFoF;} else {All.TimeNextOnTheFlyFoF += All.TimeBetOnTheFlyFoF;}}
 #endif
 #ifdef SUBFIND_HBT
