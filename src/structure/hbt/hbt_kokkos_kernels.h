@@ -86,7 +86,7 @@ struct hbt_kokkos_backend
         const bool alloc_ok = com.ok && cen.ok && mass.ok && hmax.ok && len.ok && rmax.ok &&
                               skip.ok && first.ok && count.ok && id.ok &&
                               x.ok && m.ok && h.ok && txt.ok && tht.ok && tself.ok && out.ok;
-        if(!alloc_ok) {for(long i = 0; i < ntgt; i++) {res[i] = NAN;} return;}
+        if(!alloc_ok) {printf("SUBFIND_HBT: Kokkos device allocation failed in tree_sum\n"); for(long i = 0; i < ntgt; i++) {res[i] = NAN;} return;}
         hbt_tree_view d; d.nnodes = nn; d.com = com.p; d.cen = cen.p; d.mass = mass.p; d.hmax = hmax.p; d.len = len.p; d.rmax = rmax.p;
         d.skip = skip.p; d.first = first.p; d.count = count.p; d.npart = 0; d.x = x.p; d.m = m.p; d.h = h.p; d.id = id.p;   /* npart: not read by the walk */
         for(int k = 0; k < 3; k++) {d.ref[k] = t.ref[k];}
@@ -109,7 +109,7 @@ struct hbt_kokkos_backend
         hbt_kk_in<double, Exec> txt(xt, 3 * ntgt, "hbt_xt"), tht(ht, ntgt, "hbt_ht"); hbt_kk_in<long, Exec> tself(self, ntgt, "hbt_self");
         hbt_kk_out<double, Exec> out(res, ntgt, "hbt_res");
         const bool alloc_ok = x.ok && m.ok && h.ok && id.ok && txt.ok && tht.ok && tself.ok && out.ok;
-        if(!alloc_ok) {for(long i = 0; i < ntgt; i++) {res[i] = NAN;} return;}
+        if(!alloc_ok) {printf("SUBFIND_HBT: Kokkos device allocation failed in direct_sum\n"); for(long i = 0; i < ntgt; i++) {res[i] = NAN;} return;}
         const Kernel k = phi; const double *xs = x.p, *ms = m.p, *hs_p = h.p, *xp = txt.p, *hp = tht.p; const long *is = id.p, *sp = tself.p; double *rp = out.p;
         /* Host execution spaces keep sequential source-order summation to preserve bitwise CPU rank-count invariance;
            device execution spaces use two-level TeamPolicy (one team per target, TeamThreadRange over sources). */
@@ -150,7 +150,7 @@ struct hbt_kokkos_backend
         if(n <= 0) {return 0;}
         hbt_kk_in<double, Exec> x(pos, 3 * n, "hbt_epos"), v(vel, 3 * n, "hbt_evel"), u(utherm, n, "hbt_eu"), w(pot, n, "hbt_epot");
         hbt_kk_out<double, Exec> out(energy, n, "hbt_energy");
-        if(!(x.ok && v.ok && u.ok && w.ok && out.ok)) {return n;}
+        if(!(x.ok && v.ok && u.ok && w.ok && out.ok)) {printf("SUBFIND_HBT: Kokkos device allocation failed in energies\n"); return n;}
         hbt_particles qq; qq.pos = x.p; qq.vel = v.p; qq.mass = 0; qq.h = 0; qq.utherm = u.p;
         hbt_kk_frame fr; for(int j = 0; j < 3; j++) {fr.cm[j] = cm[j]; fr.vcm[j] = vcm[j];}
         const hbt_unbind_params pp = par; const double *wp = w.p; double *ep = out.p;

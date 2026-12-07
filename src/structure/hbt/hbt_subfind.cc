@@ -392,14 +392,21 @@ static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vec
     MPI_Bcast(mfloor.data(), (int)ng, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     hbt_tree_storage T;
     {
-        const size_t n = (size_t)NumPart; std::vector<double> x(3 * n + 3), m(n + 1), zero(n + 1, 0.); std::vector<long> idx(n + 1);
-        for(size_t i = 0; i < n; i++)   /* masses summed in double, in the tree's fixed order on each task, then over tasks */
-        {
-            for(int k = 0; k < 3; k++) {double y = P[i].Pos[k]; if(box > 0) {y -= box * floor(y / box); if(y >= box) {y = 0;}} x[3 * i + k] = y;}
-            m[i] = P[i].Mass; idx[i] = (long)i;
+        int so_err = 0, so_err_all = 0;
+        try {
+            const size_t n = (size_t)NumPart; std::vector<double> x(3 * n + 3), m(n + 1), zero(n + 1, 0.); std::vector<long> idx(n + 1);
+            for(size_t i = 0; i < n; i++)   /* masses summed in double, in the tree's fixed order on each task, then over tasks */
+            {
+                for(int k = 0; k < 3; k++) {double y = P[i].Pos[k]; if(box > 0) {y -= box * floor(y / box); if(y >= box) {y = 0;}} x[3 * i + k] = y;}
+                m[i] = P[i].Mass; idx[i] = (long)i;
+            }
+            hbt_particles q; q.pos = x.data(); q.vel = x.data(); q.mass = m.data(); q.h = zero.data(); q.utherm = zero.data();
+            T.build(q, 0., idx.data(), (long)n, 8);
+        } catch(const std::bad_alloc &) {
+            so_err = 1;
         }
-        hbt_particles q; q.pos = x.data(); q.vel = x.data(); q.mass = m.data(); q.h = zero.data(); q.utherm = zero.data();
-        T.build(q, 0., idx.data(), (long)n, 8);
+        MPI_Allreduce(&so_err, &so_err_all, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(so_err_all) {if(ThisTask == 0) {printf("SUBFIND_HBT: out of memory building spherical-overdensity tree\n");} HBT_SF_FAIL(1208); return;}
     }
     const hbt_tree_view tv = T.view();
     const double rmax = (box > 0) ? 0.49 * box : 1e30, h0 = All.Hubble_H0_CodeUnits;
@@ -951,7 +958,7 @@ void hbt_run_cadence(void)
 {
     if(!(All.TimeBetOnTheFlySubfind > (All.ComovingIntegrationOn ? 1. : 0.) && All.Time >= All.TimeNextOnTheFlySubfind)) {return;}
     const int nr = hbt_next_catalogue_only_number(All.TimeNextOnTheFlySubfind);   /* -1: a snapshot's catalogue was written since the scheduled time */
-    if(nr >= 0) {fof_fof(nr);}
+    if(nr >= 0) {gizmo_full_drift_to(All.Ti_Current); fof_fof(nr);}
     while(All.Time >= All.TimeNextOnTheFlySubfind) {if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlySubfind *= All.TimeBetOnTheFlySubfind;} else {All.TimeNextOnTheFlySubfind += All.TimeBetOnTheFlySubfind;}}
     gizmo_exit_bad_stop_if_requested("run:after_hbt_catalogue");
 }
