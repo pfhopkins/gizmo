@@ -33,9 +33,9 @@ KPC, MSUN, M_P, K_B = 3.085678e21, 1.989e33, 1.6726e-24, 1.3807e-16
 BOX_PC, N_H, T_GAS, Z_SUN, M_CELL = 20.0, 10.0, 1.0e4, 0.1, 1.0
 
 
-def make_ics(fname):
+def make_ics(fname, z_sun=Z_SUN):
     """Uniform lattice, gas only; the cell nearest the centre has ID 1 and becomes the star."""
-    x_z = Z_SUN * 0.014
+    x_z = z_sun * 0.014
     x_h = 1.0 - 0.275 - x_z
     m_gas = N_H * (BOX_PC * 3.085678e18) ** 3 * M_P / x_h / MSUN
     ng = int(round((m_gas / M_CELL) ** (1.0 / 3.0)))
@@ -48,7 +48,7 @@ def make_ics(fname):
     ea = np.zeros((n, 27), dtype=np.float32)
     ea[:, 1] = 0.275
     for k, x in {2: 2.53e-3, 3: 7.41e-4, 4: 6.13e-3, 5: 1.34e-3, 6: 7.57e-4, 7: 7.12e-4, 8: 3.31e-4, 9: 6.87e-5, 10: 1.38e-3}.items():
-        ea[:, k] = x * Z_SUN
+        ea[:, k] = x * z_sun
     ea[:, 0] = 1.0 - ea.sum(axis=1)
     u = 1.5 * K_B * T_GAS / (0.6 * M_P) / 1e10
     with h5py.File(fname, "w") as f:
@@ -87,7 +87,7 @@ def masses(snap):
     return mg.sum(), (mg * zg).sum(), ms
 
 
-def run_variant(flags, tag):
+def run_variant(flags, tag, z_sun=Z_SUN):
     cwd = os.getcwd()
     os.chdir(REPO)
     try:
@@ -97,7 +97,7 @@ def run_variant(flags, tag):
     run = tempfile.mkdtemp(prefix=f"{TEST_NAME}_{tag}_")
     os.makedirs(join(run, "output"))
     os.symlink(REPO, join(run, "gizmo"))
-    make_ics(join(run, f"{TEST_NAME}_ics.hdf5"))
+    make_ics(join(run, f"{TEST_NAME}_ics.hdf5"), z_sun)
     shutil.copy(join(TEST_DIR, f"{TEST_NAME}.params"), run)
     with open(join(run, "run.log"), "w") as log:
         r = subprocess.run(mpi_launch_command(NRANKS) + [join(TEST_DIR, "GIZMO"), f"{TEST_NAME}.params"],
@@ -160,4 +160,22 @@ def test_sn_without_gas_kernel_growth_fallback():
     assert np.any((sninfo[:, 6] == 1) & (sninfo[:, 19] == 2)), "no retried (no gas reached) row before the SN was delivered"
     assert ms1 is not None and abs(ms1 - (row[0, 7] - mej)) < 1e-3 * mej, f"star mass {ms1} Msun after the SN, expected {row[0, 7] - mej}"
     assert mz1 - mz0 > 0.1, f"gas metal mass grew by only {mz1 - mz0:.3g} Msun: the ejecta metals did not reach the gas"
+    assert_conservation_traces(out)
+
+
+@pytest.mark.skipif(bool(os.environ.get("GIZMO_TEST_SKIP_BUILD_RUN")), reason="builds GIZMO")
+def test_ejecta_cell_matches_ledger_at_zero_birth_metallicity():
+    """The ejecta cell carries the ejecta the SN ledger books (both from get_star_info), also for a star born from Z = 0 gas
+    while InitMetallicity is 0.1 (GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY keeps the IC's Z = 0). At 12 Msun the table's
+    death fraction at the Z floor and at 0.1 Zsun differ by 5.5e-4 (tables e3a707a), above both print precisions (SNinfo
+    3 decimals, SPAWNSN_EXEC 4 digits): the bar is 2e-4."""
+    text, _, _, sninfo, out = run_variant(("GALSF_RESOLVEDISM_SN_SPAWN=1", "GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY"),
+                                          "ejecta_cell_zero_z", z_sun=0.0)
+    exe = re.findall(r"SPAWNSN_EXEC: star=1 -> cell m=([0-9.eE+-]+) Msun", text)
+    assert len(exe) == 1, f"expected one new ejecta cell, got {len(exe)} ({out}/run.log)"
+    row = sninfo[(sninfo[:, 6] == 1) & (sninfo[:, 19] == 0)] if len(sninfo) else sninfo
+    assert len(row) == 1, f"expected one delivered SN row for star 1 in SNinfo, got {len(row)} ({out}/SNinfo.txt)"
+    mej_ledger, m_cell = float(row[0, 9]), float(exe[0])
+    print(f"ejecta cell {m_cell} Msun, ledger Mej {mej_ledger} Msun, rel {abs(m_cell / mej_ledger - 1):.3e}")
+    assert abs(m_cell / mej_ledger - 1) < 2e-4, f"ejecta cell {m_cell} Msun, the ledger books {mej_ledger} Msun"
     assert_conservation_traces(out)
