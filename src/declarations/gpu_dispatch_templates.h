@@ -36,6 +36,33 @@ inline void gizmo_gpu_kernel_launch(const char *tag, int N, F&& f, int batch_sta
     gizmo_gpu_check_last_error(tag, N, batch_start);
 }
 
+/* Host-dynamic sibling of gizmo_gpu_kernel_launch for variable-work per-item
+ * loops (neighbor walks, hydro/transport pair loops): on Kokkos::OpenMP uses
+ * dynamic scheduling when use_dynamic is true and runs serially without
+ * OpenMP team overhead when false (tiny-N); on CUDA/HIP/Serial delegates
+ * unchanged to gizmo_gpu_kernel_launch. */
+template<typename F>
+inline void gizmo_gpu_kernel_launch_host_dynamic(const char *tag, int N, bool use_dynamic, F&& f, int batch_start = -1)
+{
+#ifdef KOKKOS_ENABLE_OPENMP
+    if constexpr (std::is_same_v<Kokkos::DefaultExecutionSpace, Kokkos::OpenMP>) {
+        if(N <= 0) {return;}
+        if(use_dynamic) {
+            Kokkos::parallel_for(tag,
+                Kokkos::RangePolicy<Kokkos::OpenMP, Kokkos::Schedule<Kokkos::Dynamic>>(0, N),
+                std::forward<F>(f));
+            Kokkos::fence();
+            gizmo_gpu_check_last_error(tag, N, batch_start);
+        } else {
+            for(int i = 0; i < N; i++) {f(i);}
+        }
+        return;
+    }
+#endif
+    (void)use_dynamic;
+    gizmo_gpu_kernel_launch(tag, N, std::forward<F>(f), batch_start);
+}
+
 
 /* Sibling of gizmo_gpu_kernel_launch for a kernel that also counts something: the functor takes
  * (i, int &count) and increments count; the total over all items is returned. */

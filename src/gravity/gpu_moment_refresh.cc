@@ -912,8 +912,10 @@ extern "C" int gpu_moment_refresh(int active_root_node)
      * arrive (prev==1) proceeds upward.  The +1 prevents the race where
      * a late resident thread and the bottom-up walk both see pending==0
      * and double-count the node. */
-    Kokkos::deep_copy(scr.pending, 1);
+    /* Fuse pending=1 initialization into mr_zero_payloads to avoid a separate
+     * blocking 2-arg deep_copy launch and its implicit fences. */
     Kokkos::parallel_for("mr_zero_payloads", n, KOKKOS_LAMBDA(int k) {
+        scr.pending(k) = 1;
         mr_zero_payloads_(scr, k, bitflags_soa[k]);
     });
 

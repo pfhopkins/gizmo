@@ -144,7 +144,7 @@ KOKKOS_INLINE_FUNCTION void let_wire_fields(C &c, R &w, int kind)
 #endif
     c.field(w.extnode.vs);
     c.field(w.extnode.vmax);
-    if(full) {c.field(w.leaf_tag);}
+    if(full) {c.field(w.leaf_tag); c.field(w.remote_id);}
     c.field(w.leaf_type);
     c.field(w.leaf_ags_zeta);
     c.field(w.leaf_force_softening);
@@ -174,10 +174,11 @@ KOKKOS_INLINE_FUNCTION int let_wire_decode(int kind, let_wire_reader &rd, struct
     /* Not sent, because no reader of an imported node uses them: father (an imported node has no
      * father here); the momentum gathered since a kick and the kick time (read only behind the
      * kicked bit, which no shipped record carries); the kernel-length and divergence bounds (drifted,
-     * read by nothing); Flag; the sender's own node index.  Installed as fixed values. */
+     * read by nothing); Flag.  FULL records carry the sender's remote_id so targeted shortfall
+     * patching can request missing children in place; compact LEAF records leave remote_id = -1
+     * and restore derived leaf fields here. */
     w->node.u.d.father = -1;
-    w->remote_id = -1;
-    if(kind == LET_WIRE_KIND_LEAF) {let_leaf_assign set; let_leaf_derived_fields(set, *w, ti_build);}
+    if(kind == LET_WIRE_KIND_LEAF) {w->remote_id = -1; let_leaf_assign set; let_leaf_derived_fields(set, *w, ti_build);}
     return 1;
 }
 

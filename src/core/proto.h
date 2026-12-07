@@ -809,6 +809,9 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
 /* Drift the distinct particles idx[0..n_idx) to time1 with drift_particle, on the host, threaded above a
    handful (the host route of drift_particles_batch; the same bits as drift_particle called one by one). */
 void drift_particles_host(const int *idx, int n_idx, integertime time1);
+void gpu_drift_workspace_release(void);
+void gpu_force_update_release(void);
+void domain_sumcost_release(void);
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
@@ -1018,7 +1021,6 @@ void hermite_local_sources_rebuild(void);
 void hermite_ghost_table_release(void);
 void let_foreign_leaf_id_release(void);
 #endif
-void force_tree_release_kept_storage(void);
 int domain_topleaf_of_key(peanokey key);                /* top leaf of TopNodes holding key */
 int domain_topleaf_of_position(const double pos[3]);   /* top leaf whose key range holds pos */
 peanokey domain_peano_key(int i);                     /* Peano key of particle i: the ONLY host route from a position to a key */
@@ -1735,6 +1737,8 @@ void gravity_tree(void);
 void refresh_old_acceleration_for_tree_opening(void);
 void gravity_note_incomplete_import(int node, unsigned long long id, int ptype, double len, double mass);
 void gravity_note_incomplete_import_count(long long n);
+void gravity_note_incomplete_import_nodes(const int *nodes, int n, int overflow);
+int gravity_get_incomplete_import_nodes(int *out, int cap, int *overflow_out);
 long long gravity_incomplete_import_count(void);
 void gravity_note_unshippable_import(long long n);
 long long gravity_unshippable_import_count(void);

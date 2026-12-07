@@ -443,7 +443,10 @@ static void mechanical_fb_pair_kernel(
     int  num_local_particles,
     const Vec3<double>& dp,  /* = local.Pos - P[j].Pos, nearest_xyz-corrected */
     double r2,
-    struct MechFBOut& myout)
+    struct MechFBOut& myout,
+    int *d_touched_local_gas = nullptr,
+    int *d_n_touched_local_gas = nullptr,
+    int  touched_local_gas_cap = 0)
 {
     const bool is_ghost = (j >= num_local_particles);
     if(P[j].Type != 0) return;
@@ -728,7 +731,11 @@ static void mechanical_fb_pair_kernel(
     struct MechFBGasDelta *gd =
         mechfb_target_gas_delta(j, num_local_gas, num_local_particles,
                                 home_gas_delta, ghost_gas_delta);
-    Kokkos::atomic_add(&gd->N_injected, 1);
+    const int prev_n = Kokkos::atomic_fetch_add(&gd->N_injected, 1);
+    if(prev_n == 0 && j < num_local_gas && d_touched_local_gas != nullptr && d_n_touched_local_gas != nullptr) {
+        const int slot = Kokkos::atomic_fetch_add(d_n_touched_local_gas, 1);
+        if(slot < touched_local_gas_cap) { d_touched_local_gas[slot] = j; }
+    }
 #ifdef RESOLVED_ISM_FB_AFTER_CLOSING_KICK
     if(loop_iteration == 0) {Kokkos::atomic_add(&gd->N_injected_sn, 1);}
 #endif

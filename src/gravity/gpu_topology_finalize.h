@@ -79,7 +79,6 @@ void  gpu_tree_free_bytes(void *p);        /* matching free */
  *  covered the node arrays and the mirror and did not cover Father[].  Blocks whose
  *  length was never recorded are left alone. */
 void  gizmo_gpu_prepare_shared_for_free(void *ptr);
-void  gizmo_gpu_shared_track(void *ptr, size_t bytes);
 /*! Move `n` ranges of recorded shared blocks to the device and wait, before a kernel that touches
  *  all of them; a no-op except on HIP.  See the definition for the measurement behind it. */
 void  gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, const size_t *bytes, const char *what);

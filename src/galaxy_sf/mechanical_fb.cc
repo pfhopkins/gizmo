@@ -151,15 +151,22 @@ static struct MechFBGasDelta *LocalGasMechFBInfoTemp;
 /* subroutine to check for total kinetic energy change and thermal energy change after integrating the effects of all SNe over all cells, and coupling this to particles,  */
 void verify_and_assign_local_mechfb_integrals(void)
 {
-    /* The cells this pass kicks: their motion bounds are raised once at the
-     * end, so the neighbour indexes stay valid for the velocities they now have. */
-    std::vector<int> kicked;
-    int j,k; for(j=0;j<N_gas;j++)
-    {
-        if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
+    int *touched_ptr = NULL;
+    int n_touched = 0;
+    const int have_compact = mechfb_take_touched_local_gas(&touched_ptr, &n_touched);
+    if(have_compact && n_touched == 0) {return;}
+
+    /* Shared per-cell drain body (used by both the O(N_touched) compact path and the
+     * zero-allocation ascending fallback scan when the tracker overflows or could not
+     * allocate). Returns 1 if cell j was kicked and needs its motion bound raised. */
+    auto drain_one_cell = [&](int j) -> int {
+        if(j < 0 || j >= N_gas) {return 0;}
+        if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {return 0;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
+        int kicked_cell = 0;
         if(P[j].Type==0 && P[j].Mass>0)
         {
-            kicked.push_back(j);
+            kicked_cell = 1;
+            int k;
 #if defined(RESOLVED_ISM_FB_AFTER_CLOSING_KICK) && defined(RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB)
             FBHydroRedoReceivers++; /* any deposit (SN, Ia, wind, AGB) repeats the hydro pass */
 #elif defined(RESOLVED_ISM_FB_AFTER_CLOSING_KICK)
@@ -383,8 +390,63 @@ void verify_and_assign_local_mechfb_integrals(void)
          * stays all-zero between steps. Runs for every N_injected>0 cell (incl.
          * Type!=0/Mass<=0, drained-but-not-applied) so no dirty cell survives. */
         mechfb_reset_one_gas_delta(LocalGasMechFBInfoTemp, j);
+        return kicked_cell;
+    };
+
+    /* The cells this pass kicks: their motion bounds are raised so the neighbour
+     * indexes stay valid for the velocities they now have. Both paths avoid heap
+     * allocations so a memory-pressure fallback cannot throw std::bad_alloc. */
+    if(have_compact)
+    {
+        int n_kicked = 0;
+        for(int tidx = 0; tidx < n_touched; tidx++)
+        {
+            const int j = touched_ptr[tidx];
+            if(drain_one_cell(j)) {touched_ptr[n_kicked++] = j;}
+        }
+        if(n_kicked > 0) {gizmo_motion_bound_raise(touched_ptr, n_kicked);}
     }
-    if(!kicked.empty()) {gizmo_motion_bound_raise(kicked.data(), (int)kicked.size());}
+    else
+    {
+        /* Fallback (tracker overflow > MECHFB_TOUCHED_CAP or tracker alloc refusal):
+         * when <= 4096 cells are kicked, raise only those kicked indices via one
+         * gizmo_motion_bound_raise() call; when > 4096 cells are kicked, stream each
+         * bounded chunk into the tree and spatial index (ancestor walks while sparse,
+         * switching to deferred single-sweep propagation once dense) and always call
+         * gpu_step_sidx_finish_motion_raise() to complete any deferred sweep and reset
+         * chunk state. */
+        int kicked_buf[4096];
+        int n_kicked = 0;
+        int spilled_chunks = 0;
+        for(int j = 0; j < N_gas; j++)
+        {
+            if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;}
+            if(drain_one_cell(j))
+            {
+                if(n_kicked == 4096)
+                {
+                    gravity_note_motion_bound(kicked_buf, n_kicked);
+                    gpu_step_sidx_raise_motion_chunk(kicked_buf, n_kicked);
+                    n_kicked = 0;
+                    spilled_chunks = 1;
+                }
+                kicked_buf[n_kicked++] = j;
+            }
+        }
+        if(!spilled_chunks)
+        {
+            if(n_kicked > 0) {gizmo_motion_bound_raise(kicked_buf, n_kicked);}
+        }
+        else
+        {
+            if(n_kicked > 0)
+            {
+                gravity_note_motion_bound(kicked_buf, n_kicked);
+                gpu_step_sidx_raise_motion_chunk(kicked_buf, n_kicked);
+            }
+            gpu_step_sidx_finish_motion_raise();
+        }
+    }
     return;
 }
 

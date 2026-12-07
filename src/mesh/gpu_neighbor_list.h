@@ -510,6 +510,14 @@ void gx_top_leaf_map_release(void);        /* the tree is freed, or shutdown */
  * phase.  Called by whoever changed a particle's velocity outside the kick,
  * with the list of particles it wrote; the cost is the list, never the rank. */
 void gizmo_motion_bound_raise(const int *idx, int n);
+/* Chunked motion-bound update for callers streaming bounded kicked-index chunks
+ * without holding a full index list: while cumulative kicked cells stay within the
+ * path-walk cost model each chunk updates ancestors directly; once past that threshold
+ * chunks update tiles only and finish runs a single deferred BVH propagation sweep.
+ * Every chunk sequence MUST call finish() at the end to run any deferred sweep and
+ * reset per-sequence state. */
+void gpu_step_sidx_raise_motion_chunk(const int *idx_host, int n);
+void gpu_step_sidx_finish_motion_raise(void);
 
 /* The motion-target set (GxMotionTargetSet).  The runner opens a generation
  * per call for a loop that writes neighbour velocities, the kernels mark into
@@ -526,6 +534,7 @@ void gx_motion_target_consume(void);
 void gx_motion_target_set_armed(int armed);
 int  gx_motion_target_armed(void);
 void gx_motion_target_release(void);
+void sidx_raise_workspace_release(void);
 
 #if defined(KOKKOS_VERSION)   /* device atomics: only a unit that carries Kokkos can compile this */
 /* Mark owned particle j as a motion target for this call.  Exactly one marker

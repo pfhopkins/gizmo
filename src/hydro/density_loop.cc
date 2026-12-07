@@ -166,7 +166,7 @@ std::vector<int> density_build_active_list(void)
     const long n_act = (long) ActiveParticleList.size();
     std::vector<int> active_list_concat;
     if(!gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act)) {
-        active_list_concat.reserve(NumPart);
+        active_list_concat.reserve((size_t) n_act);
         for (int i : ActiveParticleList) {
             if (density_isactive(i)) active_list_concat.push_back(i);
         }
@@ -306,6 +306,45 @@ IterResult DensitySpec::after_iter(const AfterIterContext<DensitySpec>& ctx,
  * Degenerate empty-active-gas cases are guarded locally where normalization
  * would otherwise divide by zero.
  * ==================================================================== */
+static inline double density_pow_ndims(double x)
+{
+#if (NUMDIMS == 3)
+    return x * x * x;
+#elif (NUMDIMS == 2)
+    return x * x;
+#elif (NUMDIMS == 1)
+    return x;
+#else
+    return pow(x, (double) NUMDIMS);
+#endif
+}
+
+static inline double density_pow_2_minus_ndims(double x)
+{
+#if (NUMDIMS == 3)
+    return 1.0 / x;
+#elif (NUMDIMS == 2)
+    return 1.0;
+#elif (NUMDIMS == 1)
+    return x;
+#else
+    return pow(x, (double) (2 - NUMDIMS));
+#endif
+}
+
+static inline double density_pow_ndims_minus_1(double x)
+{
+#if (NUMDIMS == 3)
+    return x * x;
+#elif (NUMDIMS == 2)
+    return x;
+#elif (NUMDIMS == 1)
+    return 1.0;
+#else
+    return pow(x, (double) (NUMDIMS - 1));
+#endif
+}
+
 void density_finalize_post_runner(const std::vector<int>& active_list_concat,
                                   DensitySpec::Aux& aux,
                                   const struct global_data_all_processes* host_all)
@@ -322,6 +361,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
 
         const DensitySpec::AccumData& accum = aux.per_active_final_accum[slot];
         const double h = aux.per_active_final_h[slot];
+        const double h_ndims = density_pow_ndims(h);
 
         /* ---- (1) Per-active normalization (legacy density.cc:253-268;
          * lifted out of the iter loop to honor the no-P/CellP-write
@@ -333,7 +373,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
         if (NumNgb_eff > 0) {
             DrkernNgbFactor_eff *= h / (NUMDIMS * NumNgb_eff);
             Particle_DivVel_eff /= NumNgb_eff;
-            NumNgb_eff *= VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS);
+            NumNgb_eff *= VOLUME_NORM_COEFF_FOR_NDIMS * h_ndims;
         } else {
             NumNgb_eff = DrkernNgbFactor_eff = Particle_DivVel_eff = 0;
         }
@@ -459,8 +499,8 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
          * ConditionNumber from the converged accum. Recompute from final
          * Aux rather than relying on after_iter's scratch values. ---- */
         if (P[i].Type == 0) {
-            const double V_i = VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS) / (NumNgb_eff > 0 ? NumNgb_eff : 1.0);
-            const double dimensional_NV_T_normalizer = pow(h, (double)(2 - NUMDIMS));
+            const double V_i = VOLUME_NORM_COEFF_FOR_NDIMS * h_ndims / (NumNgb_eff > 0 ? NumNgb_eff : 1.0);
+            const double dimensional_NV_T_normalizer = density_pow_2_minus_ndims(h);
             double NV_T_local[3][3];
             for (int k1 = 0; k1 < 3; ++k1) {
                 for (int k2 = 0; k2 < 3; ++k2) {
@@ -512,7 +552,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
 #ifdef HYDRO_KERNEL_SURFACE_VOLCORR
             double closure_asymm = 0;
             for (int k1 = 0; k1 < 3; ++k1) closure_asymm += face_in[k1] * face_in[k1];
-            const double particle_inverse_volume = NumNgb_eff / (VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS));
+            const double particle_inverse_volume = NumNgb_eff / (VOLUME_NORM_COEFF_FOR_NDIMS * h_ndims);
             closure_asymm = sqrt(closure_asymm) / (h * particle_inverse_volume);
             double surface_volume_factor = DMIN(DMAX(KERNEL_SURFACE_VOLCORR_OFFSET + KERNEL_SURFACE_VOLCORR_SLOPE * closure_asymm, KERNEL_SURFACE_VOLCORR_FLOOR), 1.0);
 #ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
@@ -524,7 +564,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
 #endif
             CellP[i].FaceClosureError = (MyFloat)surface_volume_factor;
 #else
-            CellP[i].FaceClosureError = (MyFloat)(dimless_face_leak / (2.0 * (double)NUMDIMS * pow(dx_i, (double)(NUMDIMS - 1))));
+            CellP[i].FaceClosureError = (MyFloat)(dimless_face_leak / (2.0 * (double)NUMDIMS * density_pow_ndims_minus_1(dx_i)));
 #endif
         }
 
@@ -561,7 +601,7 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
                 }
   #endif
                 if ((P[i].KernelRadius > 0) && (P[i].NumNgb > 0)) {
-                    const double numden_ngb = (double)P[i].NumNgb / (VOLUME_NORM_COEFF_FOR_NDIMS * pow((double)P[i].KernelRadius, (double)NUMDIMS));
+                    const double numden_ngb = (double)P[i].NumNgb / (VOLUME_NORM_COEFF_FOR_NDIMS * density_pow_ndims((double)P[i].KernelRadius));
                     double DrkernHydroSumFactor_eff = (double)CellP[i].DrkernHydroSumFactor;
                     DrkernHydroSumFactor_eff *= (double)P[i].KernelRadius / (NUMDIMS * numden_ngb);
                     DrkernHydroSumFactor_eff *= -(double)P[i].DrkernNgbFactor;
@@ -623,12 +663,12 @@ void density_finalize_post_runner(const std::vector<int>& active_list_concat,
             /* legacy line 711-723: non-SPH density finalize */
             if ((P[i].KernelRadius > 0) && (P[i].NumNgb > 0)) {
                 CellP[i].Density = (MyFloat)((double)P[i].Mass * (double)P[i].NumNgb
-                    / (VOLUME_NORM_COEFF_FOR_NDIMS * pow((double)P[i].KernelRadius, (double)NUMDIMS)));
+                    / (VOLUME_NORM_COEFF_FOR_NDIMS * density_pow_ndims((double)P[i].KernelRadius)));
             } else {
                 if (P[i].KernelRadius <= 0) {
                     CellP[i].Density = 0;
                 } else {
-                    CellP[i].Density = (MyFloat)((double)P[i].Mass / (VOLUME_NORM_COEFF_FOR_NDIMS * pow((double)P[i].KernelRadius, (double)NUMDIMS)));
+                    CellP[i].Density = (MyFloat)((double)P[i].Mass / (VOLUME_NORM_COEFF_FOR_NDIMS * density_pow_ndims((double)P[i].KernelRadius)));
                 }
             }
 #endif
@@ -820,12 +860,13 @@ void density(void)
      *       so the legacy `Left[i] = Right[i] = 0` is already covered. */
     gpu_particles_arena_invalidate();
     {
-        const long n_prepass = (long) active_list_concat.size();
-#if defined(GPU_SPEEDUP_HOST_THREADED_DENSITY_PREPASS) && defined(_OPENMP)
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_prepass))   /* each writes its own particle only */
+        const long n_act_pre = (long) active_list_concat.size();
+        const int pre_threaded = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_act_pre);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(pre_threaded)
 #endif
-        for (long k = 0; k < n_prepass; k++) {
-            const int i = active_list_concat[(size_t) k];
+        for (long idx_a = 0; idx_a < n_act_pre; idx_a++) {
+            const int i = active_list_concat[(size_t) idx_a];
 #ifdef SINK_PARTICLES
             P[i].SwallowID = 0;
 #ifdef SINGLE_STAR_SINK_DYNAMICS

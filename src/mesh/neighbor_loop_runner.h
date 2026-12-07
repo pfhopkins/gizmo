@@ -1789,6 +1789,8 @@ struct NlrIterDriver {
     std::vector<int    *>             mode_a_csr_offset_lookup;      /* [num_subgroups][num_active_local]; UVM */
     std::vector<double *>             mode_a_csr_buffered_h;         /* [num_subgroups][num_active_local]; UVM */
     std::vector<bool>                 mode_a_csr_valid;              /* [num_subgroups] */
+    typename Spec::ActiveData        *mode_a_d_actives;              /* single staging buffer reused across serial Mode A subgroups/iters */
+    int                               mode_a_d_actives_cap;
 
 
 

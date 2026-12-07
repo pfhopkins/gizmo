@@ -217,7 +217,9 @@ int ModeDSegmentStream::reserve(int ntask)
     try {
         next_query_from_.reserve(n); next_reply_from_.reserve(n);
         next_query_to_.reserve(n); next_reply_to_.reserve(n);
+#if !defined(CRAY_MPICH_VERSION)
         receiving_query_from_.reserve(n); receiving_reply_from_.reserve(n);
+#endif
     } catch(const std::bad_alloc &) {return 1;}
     return 0;
 }
@@ -227,7 +229,9 @@ void ModeDSegmentStream::release_storage()
     core.release_storage();
     std::vector<int>().swap(next_query_from_); std::vector<int>().swap(next_reply_from_);
     std::vector<int>().swap(next_query_to_); std::vector<int>().swap(next_reply_to_);
+#if !defined(CRAY_MPICH_VERSION)
     std::vector<int>().swap(receiving_query_from_); std::vector<int>().swap(receiving_reply_from_);
+#endif
 }
 
 void ModeDSegmentStream::attach(char *const base[ROLES], size_t slot_bytes)
@@ -265,8 +269,10 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
     const int nt = NTask;
     next_query_from_.assign(nt, 0); next_reply_from_.assign(nt, 0);
     next_query_to_.assign(nt, 0); next_reply_to_.assign(nt, 0);
+#if !defined(CRAY_MPICH_VERSION)
     receiving_query_from_.assign(nt, 0); receiving_reply_from_.assign(nt, 0);
     probe_start_[0] = probe_start_[1] = (ThisTask + 1) % nt;
+#endif
     int anomaly = 0;
     for(int p = 0; p < nt; p++) {
         if(p == ThisTask) {continue;}
@@ -283,15 +289,26 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
     return 0;
 }
 
-/* Receive into each free slot a segment that has already arrived: the peers that still owe this rank a segment are probed by
- * explicit source and exactly the message found is received.  Never a wildcard (any-source) receive or probe, which an MPI
- * library may have to keep open on its shared-memory and network paths at once.  At most SLOTS owing peers are probed per
- * call, from where the last call stopped, so every owing peer is probed in turn; finding them may step over up to NTask peers.
- * A slot is only ever given to a segment that is there, so the exchange cannot wait on a slot reserved for a sender that is
- * not sending; one sender's segments arrive in its order (MPI's order between one source and one destination). */
+/* Post receives into free inbound slots.
+ * On Cray MPICH (Slingshot-11 ofi/cxi), pre-post MPI_Irecv(MPI_ANY_SOURCE, tag)
+ * because probing unposted inter-node rendezvous segments with MPI_Improbe +
+ * MPI_Imrecv can spin indefinitely with arrived=0 after the sender completes
+ * MPI_Isend.  Tags TAG_MODE_D_QUERY_SEGMENT / TAG_MODE_D_REPLY_SEGMENT (>= 300)
+ * are private to ModeDSegmentStream.
+ * On other MPI stacks, retain explicit-source MPI_Improbe + MPI_Imrecv in
+ * rotation across peers that still owe a segment. */
 void ModeDSegmentStream::post_receives(int role, int expected_total)
 {
     const int tag = (role == QUERIES_IN) ? TAG_MODE_D_QUERY_SEGMENT : TAG_MODE_D_REPLY_SEGMENT;
+#if defined(CRAY_MPICH_VERSION)
+    for(int k = 0; k < SLOTS && posted_[role] < expected_total; k++) {
+        Slot &s = slots_[role][k];
+        if(s.state != 0) {continue;}
+        MPI_Irecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE,
+                  MPI_ANY_SOURCE, tag, MPI_COMM_WORLD, &s.req);
+        s.state = 1; posted_[role]++;
+    }
+#else
     std::vector<int> &received_from = (role == QUERIES_IN) ? receiving_query_from_ : receiving_reply_from_;
     int &next = (role == QUERIES_IN) ? probe_start_[0] : probe_start_[1];
     const int nt = NTask;
@@ -312,6 +329,7 @@ void ModeDSegmentStream::post_receives(int role, int expected_total)
         s.state = 1; posted_[role]++; received_from[p]++;
         next = p;   /* the same sender may have more waiting */
     }
+#endif
 }
 
 void ModeDSegmentStream::progress()
