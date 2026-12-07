@@ -746,7 +746,7 @@ class DeathAge(unittest.TestCase):
                                        [[1.764205e+07, 1.460e+07]], 0.014, [[0.0, 0.0]],
                                        forced_expected=True)
         self.assertEqual(len(bad), 1)
-        self.assertIn('2.2% off', bad[0])
+        self.assertIn('rel 2.151e-02', bad[0])  # the % form printed '0.0% off' for a real 1.3e-5
 
 
 class ReadParam(unittest.TestCase):
@@ -1206,9 +1206,26 @@ class BirthMetallicityAndRemnantCorner(unittest.TestCase):
         self.assertEqual((len(bad), len(unv), nz), (0, 0, 0))
 
     def test_the_join_refuses_honestly_when_no_snapshot_has_it(self):
-        zb, how = S.row_birth_metallicities('/freya/ptmp/mpa/uli/stella/does/not/exist')
-        self.assertEqual(zb, {})
+        got, how = S.join_rows_to_particles('/freya/ptmp/mpa/uli/stella/does/not/exist',
+                                            [row(mstar=20.0)])
+        self.assertEqual(got, {})
         self.assertTrue('h5py not importable' in how or 'no snapshot' in how, how)
+
+    def test_the_join_disambiguates_children_by_the_drawn_mass(self):
+        """PartType4 IDs are NOT unique: 133 of 242 distinct ids appear more than once in WLM
+        snapshot_004, and id 5562720 appears twice -- slot 0 = 13.979975 (the star SNinfo
+        logged) and 0.098699 (another child). Keying on ID alone and keeping the last entry gave
+        an M_death of 0.0117 Msun for a 13.98 Msun star, which is the bug this pins.
+
+        Only the arithmetic is asserted here; the join itself needs HDF5 and is exercised on the
+        live runs. What is pinned is that the DRAWN MASS is the disambiguator, to the 1e-3
+        relative window the join uses, and that a child differing by more than that is rejected.
+        """
+        m_star = 13.979975
+        for drawn, ok in ((13.979975, True), (13.980000, True),   # print precision
+                          (13.9, False), (0.098699, False)):      # a different child
+            close = abs(drawn - m_star) <= 1.0e-3 * max(m_star, 1.0e-30)
+            self.assertEqual(close, ok, '%r should %sbe accepted' % (drawn, '' if ok else 'not '))
 
     # ------------------------------------------------- the one-sided death window (2026-12-07)
 
