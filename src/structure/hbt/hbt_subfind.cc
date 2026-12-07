@@ -384,7 +384,8 @@ int hbt_next_catalogue_only_number(double scheduled)
 static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vector<double> &guess, std::vector<double> &mfloor, const double *rho, int nd, double box, std::vector<double> &som, std::vector<double> &sor, long long *nrounds)
 {
     *nrounds = 0; som.assign((size_t)(nd * ng) + 1, 0.); sor.assign((size_t)(nd * ng) + 1, 0.);
-    if(ng <= 0 || 3 * ng > INT_MAX / 2) {return;}
+    if(ng <= 0) {return;}
+    if(3 * ng > INT_MAX / 2) {if(ThisTask == 0) {printf("SUBFIND_HBT: %lld groups exceed MPI int-count limit for spherical-overdensity search\n", ng);} HBT_SF_FAIL(1207); return;}
     gpos.resize(3 * (size_t)ng + 3); guess.resize((size_t)ng + 1); mfloor.resize((size_t)ng + 1);
     MPI_Bcast(gpos.data(), (int)(3 * ng), MPI_DOUBLE, 0, MPI_COMM_WORLD); MPI_Bcast(guess.data(), (int)ng, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(mfloor.data(), (int)ng, MPI_DOUBLE, 0, MPI_COMM_WORLD);
@@ -977,7 +978,7 @@ void hbt_fof_check_keys(void)
     MPI_Allreduce(&ndup, &ndup_all, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     myfree(ends); myfree(keys);
     if(ThisTask == 0) {printf("FOF: particle keys (ID, child number): %lld duplicates among %lld particles\n", ndup_all, (long long)All.TotNumPart);}
-    if(ndup_all != 0) {if(ThisTask == 0) {printf("FOF: particle keys are not unique; SUBFIND_HBT needs unique keys\n");} endrun(1186);}
+    if(ndup_all != 0) {if(ThisTask == 0) {printf("FOF: particle keys are not unique; SUBFIND_HBT needs unique keys\n");} endrun(1186); gizmo_exit_bad_stop_if_requested("fof:hbt_keys");}
 }
 
 /* fof_save_groups: this task's group members (copies; P[] is not changed), then the finder on all tasks */

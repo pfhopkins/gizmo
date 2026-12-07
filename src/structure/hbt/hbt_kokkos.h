@@ -54,7 +54,9 @@ struct hbt_offload_potential
         int direct = (nsrc <= 0) || ((double)nsrc * (double)ntgt <= (double)par.direct_below * (double)par.direct_below);
         if(direct)
         {
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64)
+#endif
             for(long i = 0; i < ntgt; i++) {out[tgt[i]] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
             return;
         }
