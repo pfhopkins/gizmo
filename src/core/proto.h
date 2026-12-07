@@ -1784,3 +1784,16 @@ void gizmo_kokkos_finalize(void);
 void gizmo_kokkos_fence(void);   /* best-effort device drain for normal (non-fatal) sync points */
 int  gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes);   /* advisory free/total device memory; 0 = unknown */
 void gizmo_gpu_sync_all(void);
+#ifdef SUBFIND_HBT /* structure/hbt/hbt_subfind.cc: where SUBFIND_HBT enters begrun, init, run, read_ic and fof */
+void hbt_check_parameters(void);
+void hbt_restart_parameters(double time_between_catalogues);
+void hbt_index_drop_later_than(double now);
+void hbt_index_start(void);
+void hbt_snapshot_softening(int stage);
+void hbt_run_cadence(void);
+void hbt_fof_check_keys(void);
+void hbt_fof_members_begin(void);
+void hbt_fof_member(int p, long long grnr);
+void hbt_fof_subfind(int num, void *groups, int ngroups);
+int hbt_next_catalogue_only_number(double scheduled);
+#endif
