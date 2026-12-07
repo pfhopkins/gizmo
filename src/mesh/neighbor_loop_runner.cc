@@ -2500,15 +2500,16 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
                 }
             };
 
+            const bool host_dynamic = (gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, n) != 0);
             if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
                 if(team_width > 1) {
                     TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
                     nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
                 } else {
-                    gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
+                    gizmo_gpu_kernel_launch_host_dynamic(Spec::loop_name, n, host_dynamic, flat_kernel);
                 }
             } else {
-                gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
+                gizmo_gpu_kernel_launch_host_dynamic(Spec::loop_name, n, host_dynamic, flat_kernel);
             }
             cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
         }

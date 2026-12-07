@@ -108,25 +108,6 @@
    per arena cycle and not mutated by the hydro kernel.
    ================================================================ */
 
-/* Dispatch host OpenMP loops with dynamic scheduling above the tiny-N threshold
- * so level-sorted CSR rows balance across threads; keep the default policy for
- * CUDA/HIP/Serial and tiny active counts. */
-template <typename Functor>
-static void dispatch_host_dynamic_or_default(const char *label, int n, Functor &&fn)
-{
-#ifdef KOKKOS_ENABLE_OPENMP
-    if constexpr (std::is_same_v<Kokkos::DefaultExecutionSpace, Kokkos::OpenMP>) {
-        if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)n)) {
-            Kokkos::parallel_for(label,
-                Kokkos::RangePolicy<Kokkos::OpenMP, Kokkos::Schedule<Kokkos::Dynamic>>(0, n),
-                fn);
-            return;
-        }
-    }
-#endif
-    Kokkos::parallel_for(label, n, fn);
-}
-
 void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                         int num_total, int *active_indices_host, int num_active,
                         int64_t *csr_offsets_host, int *csr_neighbors_host, int64_t csr_total_pairs,
@@ -293,7 +274,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
         if(use_cached_kernel) {
             const bool kdirect_out = use_direct_cellp;
-            dispatch_host_dynamic_or_default("hydro_substep_cached_kernel", num_active, KOKKOS_LAMBDA(int aa) {
+            const bool host_dynamic = (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)num_active) != 0);
+            gizmo_gpu_kernel_launch_host_dynamic("hydro_substep_cached_kernel", num_active, host_dynamic, KOKKOS_LAMBDA(int aa) {
                 int ii = active[aa];
                 struct transport_substep_local local;
                 local.Mass = kp[ii].Mass;
@@ -414,12 +396,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
                 (void)tout;
             });
-            Kokkos::fence();
-            gizmo_gpu_check_last_error("hydro substep cached kernel", num_active);
         } else
 #endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */
         {
-        Kokkos::parallel_for("hydro_kernel", num_active, KOKKOS_LAMBDA(int aa) {
+        const bool host_dynamic = (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)num_active) != 0);
+        gizmo_gpu_kernel_launch_host_dynamic("hydro_kernel", num_active, host_dynamic, KOKKOS_LAMBDA(int aa) {
             int ii = active[aa];
 
             /* particle2in equivalent: load searching particle data */
@@ -632,9 +613,6 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             /* Store output for this particle */
             kout[aa] = out;
         }); /* end KOKKOS_LAMBDA */
-        Kokkos::fence();
-
-        gizmo_gpu_check_last_error("hydro kernel", num_active);
         }
     }
 
@@ -736,7 +714,8 @@ void transport_gradients_evaluate_gpu(
         struct transport_grad_pair_weight *kweights = grad_weights;
         const int64_t kweight_pairs = grad_weight_pairs;
 
-        dispatch_host_dynamic_or_default("transport_grad_direct_kernel", num_active, KOKKOS_LAMBDA(int aa) {
+        const bool host_dynamic = (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)num_active) != 0);
+        gizmo_gpu_kernel_launch_host_dynamic("transport_grad_direct_kernel", num_active, host_dynamic, KOKKOS_LAMBDA(int aa) {
             const int i = active[aa];
             const bool enabled = (kp[i].Mass > 0 && kc[i].Density > 0);
             if(!enabled) {
@@ -877,8 +856,6 @@ void transport_gradients_evaluate_gpu(
 #endif
             (void)sph_fac;
         });
-        Kokkos::fence();
-        gizmo_gpu_check_last_error("transport grad direct kernel", num_active);
     }
 
     if(!host_zero_copy) {

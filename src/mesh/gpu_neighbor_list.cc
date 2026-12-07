@@ -2340,8 +2340,13 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         const double *radii = d_radii;
         const double *src_pos = d_source_pos;
         const struct SidxSegmentView own_walk = own_view, ghost_walk = ghost_view;
+        const int ngb_threaded = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, num_active);
+        const int base_chunk = gizmo_omp_particle_chunk(num_active);
+        const int ngb_chunk = (base_chunk < 1) ? 1 : ((base_chunk > 64) ? 64 : base_chunk);
+        (void)ngb_threaded;
+        (void)ngb_chunk;
 #ifdef _OPENMP
-        #pragma omp parallel
+        #pragma omp parallel if(ngb_threaded)
 #endif
         {
             int tid = 0;
@@ -2352,7 +2357,7 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
             buf.clear();
             int local_buf[NGL_SCRATCH_STRIDE];
 #ifdef _OPENMP
-            #pragma omp for schedule(dynamic, 64)
+            #pragma omp for schedule(dynamic, ngb_chunk)
 #endif
             for(int aa = 0; aa < num_active; aa++) {
                 const double h_i = radii[aa] * sr_fac;
