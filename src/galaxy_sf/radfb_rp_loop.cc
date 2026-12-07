@@ -214,7 +214,6 @@ void RadFBRPSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
             Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);
         }
     }
-    }
     ctx.per_active_local = nullptr;
 }
 
