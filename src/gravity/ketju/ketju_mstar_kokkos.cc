@@ -32,8 +32,6 @@ namespace {
 
 int kj_sdar_enabled()
 {
-    const char *env = std::getenv("KETJU_SDAR");
-    if(env && *env != '\0') return std::atoi(env) != 0 ? 1 : 0;
     return All.KetjuEnableSDAR != 0 ? 1 : 0;
 }
 
@@ -87,8 +85,7 @@ void kj_kokkos_initialize()
         const bool on_device = (strcmp(mstar::execution_space_name(), mstar::host_execution_space_name()) != 0);
         if(on_device) argv[argc++] = a1;
 #ifndef OPENMP
-        {const char *omp_env = std::getenv("OMP_NUM_THREADS");
-         if(!omp_env || *omp_env == '\0') argv[argc++] = a3;}
+        argv[argc++] = a3;
 #endif
         if(wrank != 0) argv[argc++] = a2;
         argv[argc] = nullptr;

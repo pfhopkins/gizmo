@@ -1016,6 +1016,51 @@ OPT     += -DCHIMES_USE_DOUBLE_PRECISION -DGIZMO_GPU_ARENA_DEBUG
 endif
 
 #----------------------------
+## MacBook with Conda/Miniforge Kokkos (OpenMP backend) — leaves MacBookCellar_Kokkos untouched.
+## Activate the gizmo conda env (sets CONDA_PREFIX) and export SYSTYPE="MacBookConda_Kokkos".
+ifeq ($(SYSTYPE),"MacBookConda_Kokkos")
+ifeq ($(strip $(CONDA_PREFIX)),)
+$(error SYSTYPE="MacBookConda_Kokkos" requires CONDA_PREFIX to be set (activate your gizmo conda environment))
+endif
+CC       =  mpicc
+CXX      =  mpicxx -std=c++20
+OPTIMIZE = -O3 -funroll-loops -march=native   # no -ffast-math: see the position->key contract in declarations/typedefs.h
+OPTIMIZE += -Wno-unused-command-line-argument
+OPTIMIZE += -Xpreprocessor -fopenmp -I$(CONDA_PREFIX)/include -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib -lomp
+KOKKOS_INCL = -I$(CONDA_PREFIX)/include
+KOKKOS_CPPFLAGS = -I$(CONDA_PREFIX)/include
+KOKKOS_LIBS_PATH = -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib
+KOKKOS_LIBS = -lkokkoscore -lkokkoscontainers
+GPU_CXX    = mpicxx -std=c++20
+GPU_CFLAGS = $(KOKKOS_INCL)
+GPU_LDFLAGS = $(KOKKOS_LIBS_PATH)
+ifeq (yes,$(MG_USES_HYPRE))
+HYPRE_INCL = -I$(CONDA_PREFIX)/include
+HYPRE_LIBS = -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib -lHYPRE
+endif
+SKYNET_PATH ?= $(HOME)/.local
+SKYNET_EXTRA_INCL ?= -I$(CONDA_PREFIX)/include
+SKYNET_EXTRA_LIBS ?= -L$(CONDA_PREFIX)/lib -lhdf5_cpp -lhdf5 -lboost_filesystem -lboost_serialization -lgsl -lgslcblas -framework Accelerate -lgfortran
+ifeq (CHIMES,$(findstring CHIMES,$(CONFIGVARS)))
+ifeq ($(strip $(wildcard $(CONDA_PREFIX)/include/sundials)),)
+$(error CHIMES requires SUNDIALS headers in $(CONDA_PREFIX)/include/sundials for SYSTYPE="MacBookConda_Kokkos")
+endif
+CHIMESINCL = -I$(CONDA_PREFIX)/include
+CHIMESLIBS = -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib -lsundials_cvode -lsundials_nvecserial -lsundials_core
+endif
+MKL_INCL = #
+MKL_LIBS = #
+GSL_INCL = -I$(CONDA_PREFIX)/include
+GSL_LIBS = -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib
+FFTW_INCL = -I$(CONDA_PREFIX)/include
+FFTW_LIBS = -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib
+HDF5INCL = -I$(CONDA_PREFIX)/include -DH5_USE_16_API
+HDF5LIB  = -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib -lhdf5 -lz
+MPICHLIB = #
+OPT     += -DCHIMES_USE_DOUBLE_PRECISION -DGIZMO_GPU_ARENA_DEBUG $(OPT_EXTRA)
+endif
+
+#----------------------------
 ifeq ($(SYSTYPE),"github-ubuntu")
 CC       =  mpicc
 CXX      =  mpicxx

@@ -10,6 +10,7 @@
 #SYSTYPE="Frontera"
 #SYSTYPE="MacBookCellar"
 SYSTYPE="MacBookCellar_Kokkos"
+#SYSTYPE="MacBookConda_Kokkos" # macOS with Kokkos/MPI/HDF5/GSL/FFTW in $(CONDA_PREFIX)
 #SYSTYPE="Vista"
 #SYSTYPE="Orion_Kokkos" # MPCDF Orion CPU nodes, Kokkos OpenMP backend (KOKKOS_HOME_ORION)
 #SYSTYPE="Expanse"
