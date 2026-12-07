@@ -695,6 +695,8 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
         return 1;
     }
 
+    int prep_launch_ok = 1;
+    try {
     Kokkos::parallel_for("topo_keys_and_assign", Kokkos::RangePolicy<ExSpace>(ex, 0, npart), KOKKOS_LAMBDA(int i) {
         /* Tested before the key is formed: outside the extent the key would name another cell. */
         if(position_outside_domain_extent(P_dev[i].Pos[0], P_dev[i].Pos[1], P_dev[i].Pos[2], dc0, dc1, dc2, dlen))
@@ -725,6 +727,18 @@ extern "C" int gpu_topology_prepare_retained_attachment(int npart, int topology_
         if(retained_node < tbase || retained_node >= tbase + maxn) {Kokkos::atomic_fetch_add(&ctr[1], 1); return;}
         pt[i] = retained;
     });
+    } catch(const std::exception &e) {
+        printf("gpu_topology_build: topo_keys_and_assign launch failed: %s\n", e.what());
+        prep_launch_ok = 0;
+    } catch(...) {
+        printf("gpu_topology_build: topo_keys_and_assign launch failed (unknown exception)\n");
+        prep_launch_ok = 0;
+    }
+    if(!prep_launch_ok) {
+        topo_drain_or_abort(ex, prep_fence_label, "topo_keys_and_assign");
+        (void) gizmo_gpu_check_last_error("topo_keys_and_assign", npart);
+        return 1;
+    }
     int prep[3];
     if(topo_counters_get(ex, TOPO_CTR_PREP_CROSSED, prep, 3, prep_fence_label) != 0) {
         (void) gizmo_gpu_check_last_error("topo_keys_and_assign", npart);

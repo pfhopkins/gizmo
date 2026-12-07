@@ -448,6 +448,8 @@ static void collect_resum_frontier_(int no_abs, int tree_base, int MaxNodes_,
             jobs[*n_jobs].excess      = 0.0;
             jobs[*n_jobs].bad_child   = 0;
             (*n_jobs)++;
+        } else {
+            *bad_child = 1;
         }
         return;
     }

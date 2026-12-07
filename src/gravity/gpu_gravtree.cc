@@ -2411,17 +2411,22 @@ static const int g_grav_coop_n_rows = (int) (sizeof(g_grav_coop_rows) / sizeof(g
  * and the pricing campaign's to set. */
 #define GRAV_COOP_MAX_LANES_PER_TARGET 64
 
-/* A DENSE call -- one where the device cannot give every target a whole team -- walks as MASKED
- * PACKETS while the rank's targets are fewer than about half the device's lanes: TREE_QUERY_PACKET_SIZE
- * neighbouring targets share one traversal, each still judging every node for itself.  On a 128-rank
- * zoom, with and without the FIRE physics, that is 27-45% faster than one independent traversal per
- * lane at 1e2-1e4 targets a rank.
+/* A DENSE call -- one where the device cannot give every target a whole team -- stays on a
+ * packet schedule while the rank's targets are fewer than about half the device's lanes:
+ * TREE_QUERY_PACKET_SIZE neighbouring targets share one traversal, each still judging every node
+ * for itself. On host backends (or as the fallback if a team launch is refused on GPU), that
+ * uses T=Q masked packets, which was 27-45% faster than independent per-lane walks at 1e2-1e4
+ * targets a rank on a 128-rank zoom. On GPU backends, using T=64 full-wavefront cooperative teams
+ * serving Q=8 packets across the entire sub-flat range eliminates the narrow 8-lane masked-packet
+ * dead zone and beat T=8 masked packets on 128-rank FIRE zoom (MI250X: treewalk -4.28 s, -28.3%
+ * in [0.1,0.3), -22.8% in [0.03,0.1), treeimbal -2.45 s) while preserving Q=8 packet sharing
+ * (unlike the older q_dev=1 partially wide T=16 loss noted above).
  *
- * At or above half the lanes the call takes the single-target walk instead.  Independent per-lane
+ * At or above half the lanes the call takes the single-target walk instead. Independent per-lane
  * walks then already keep the device busy, so sharing a traversal stops paying for its bookkeeping:
  * on a 128-rank FIRE zoom (MI250X) the single-target walk was 25-30% faster on fully active calls and
  * level with packets just below the threshold, where a call's time is set by its slowest target's
- * walk rather than by the number of targets.  The single-target walk is also the schedule when a
+ * walk rather than by the number of targets. The single-target walk is also the schedule when a
  * packet row cannot be launched, and the replay for a packet that gives up. */
 static int gpu_grav_dense_walks_flat(int n_cand)
 {
@@ -2430,20 +2435,18 @@ static int gpu_grav_dense_walks_flat(int n_cand)
 
 /* The cooperative row this call takes, or -1 for the ordinary schedule.
  *
- * Each cooperative team serves one packet of up to TREE_QUERY_PACKET_SIZE targets across its
- * GRAV_COOP_MAX_LANES_PER_TARGET lanes, so engage cooperation whenever this rank's device can
- * assign a full team per packet.
+ * On GPU backends, select row 0 (T=64 full-wavefront cooperative teams serving Q=8 packets)
+ * across the entire sub-flat range (!gpu_grav_dense_walks_flat) to avoid the under-filled
+ * 8-lane masked-packet dead zone. On host backends, engage cooperation only when the host
+ * thread pool can assign a full team per packet.
  *
- * ⛔ The ratio is this RANK's, from its own target count, because the schedule is this rank's. A
- * global active count divided by the rank count is not this quantity and must not be substituted
- * for it: the ranks are precisely what is inhomogeneous here. */
+ * ⛔ The threshold is evaluated per RANK from its own target count, because the schedule is
+ * this rank's. A global active count divided by the rank count is not this quantity and must
+ * not be substituted for it: the ranks are precisely what is inhomogeneous here. */
 static int gpu_grav_coop_first_row(int n_cand)
 {
     if(n_cand <= 0) {return -1;}
     if(!gizmo_gpu_default_space_is_host()) {
-        /* On GPU backends, eliminate the narrow T=Q (8-lane) masked-packet dead zone between
-         * 1-team-per-packet and dense flat saturation: T=64 cooperative teams use full wavefronts
-         * (1 full wave64 on HIP / 2 full warps on CUDA) across the entire sub-flat range. */
         return gpu_grav_dense_walks_flat(n_cand) ? -1 : 0;
     }
     const int q = (TREE_QUERY_PACKET_SIZE < GRAV_PACKET_Q_DEV_MAX) ? TREE_QUERY_PACKET_SIZE : GRAV_PACKET_Q_DEV_MAX;

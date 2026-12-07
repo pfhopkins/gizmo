@@ -291,9 +291,10 @@ GPU_CXX     = hipcc --std=c++17
 GPU_CFLAGS  = $(KOKKOS_CPPFLAGS) $(KOKKOS_CXXFLAGS)
 ## AMD Clang 20 (ROCm 7.0.2, gfx90a) RegAllocGreedy/SplitKit can spill a VGPR
 ## pointer to an AGPR inside a divergent branch and reload it after reconvergence
-## in cooling.cc (HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION 0x29). RABasic
-## disables cross-block live-range splitting for this TU without affecting others.
-COOLING_GPU_CFLAGS = -mllvm -vgpr-regalloc=basic
+## in cooling.cc (HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION 0x29). Disabling
+## cross-block copy coalescing for this TU prevents the live-range merge that
+## triggers the bad split while keeping RegAllocGreedy and full 2-wave occupancy.
+COOLING_GPU_CFLAGS = -mllvm -join-globalcopies=false
 GPU_LDFLAGS = $(KOKKOS_LDFLAGS) -Wl,-rpath,$(CRAY_LD_LIBRARY_PATH)   # run path: see the note above
 MKL_INCL =
 MKL_LIBS =

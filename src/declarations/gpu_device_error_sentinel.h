@@ -8,8 +8,10 @@
  * recording so the kernel stops immediately. On AMD ROCm/HIP, a hardware trap
  * (s_trap 2) aborts the process asynchronously inside ROCr before fence()
  * returns or device printf flushes, so HIP flushes the sentinel to system scope
- * instead, skips dependent device work via gizmo_gpu_device_has_error(), and
- * lets the host post-fence check consume it cleanly. Device code stays MPI-free;
+ * and ends the faulting wavefront with __builtin_amdgcn_endpgm() (s_endpgm),
+ * preventing fall-through while still flushing printf and letting the host
+ * post-fence check consume the sentinel cleanly. Other wavefronts skip
+ * dependent work via gizmo_gpu_device_has_error(). Device code stays MPI-free;
  * the sentinel is the only device write.
  *
  * Storage is per-TU `static __managed__`, the same idiom and rationale as

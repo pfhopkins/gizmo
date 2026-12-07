@@ -1033,8 +1033,12 @@ double rt_ir_lambdadust(int i, double T, struct particle_data *pp, struct gas_ce
         const double dT_min = DMIN(DMIN(T_lower - T, T_upper - T), -T + DMIN(1e-6 * T, 0.5 * T_lower));
         const double dT_max = DMAX(DMAX(T_lower - T, T_upper - T), MAX_DUST_TEMP - T);
         BrentRootfindResult rfr = brent_rootfind(dust_dE_rootfn, T_lower-T, T_upper-T, dE_lower, dE_upper, rel_tol, 1.e-12*T, MAXITER, dT_min, dT_max); /* the absolute tolerance, on the temperature scale, ends the solve when the root is at Tdust = T, where a relative one is zero */
-        if((rfr.iter > MAXITER) || gizmo_gpu_device_has_error()) {return 0;}
-        Tdust = DMIN(MAX_DUST_TEMP, DMAX(rfr.x + T, MIN_REAL_NUMBER));
+        if(gizmo_gpu_device_has_error()) {return 0;}
+        if(rfr.iter > MAXITER) {
+            PRINT_WARNING("rt_ir_lambdadust: Tdust rootfind hit MAXITER=%d for i=%d T=%g T_lower=%g T_upper=%g best_dT=%g\n",
+                          MAXITER, i, T, T_lower, T_upper, rfr.x);
+        }
+        if(isfinite(rfr.x)) { Tdust = DMIN(MAX_DUST_TEMP, DMAX(rfr.x + T, MIN_REAL_NUMBER)); }
     }
     double LambdaDust = 0;
 #ifdef COOLING
