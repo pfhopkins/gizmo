@@ -55,19 +55,24 @@ int main(int argc, char **argv)
     for(size_t i = 0; i < p.size(); i++) {all[i] = p[i].key;}
     std::vector<hbt_key_t> srt(all); sort_keys(srt);
     check(hbt_count_adjacent_duplicates(srt.data(), (long)srt.size()) == 0, "(a) keys unique", hbt_count_adjacent_duplicates(srt.data(), (long)srt.size()), 0);
-    long nparent_ok = 0, nchild = 0, npack_ok = 0, nroot_ok = 0;
+    long nparent_ok = 0, nchild = 0, npack_ok = 0, nroot_ok = 0, nstep1_ok = 0;
     std::vector<hbt_key_t> roots(all.begin(), all.begin() + n0); sort_keys(roots);
     for(size_t i = 0; i < p.size(); i++)
     {
         hbt_key_t par; int has = hbt_key_parent(p[i].key, &par);
         if(p[i].parent >= 0) {nchild++; if(has && hbt_key_equal(par, p[p[i].parent].key)) {nparent_ok++;}}
         long r = (long)i; while(p[r].parent >= 0) {r = p[r].parent;}
-        long j = hbt_key_find_lineage(roots.data(), (long)roots.size(), p[i].key);
+        long j = hbt_key_find_ancestor(roots.data(), (long)roots.size(), p[i].key);
         if(j >= 0 && hbt_key_equal(roots[j], p[r].key)) {nroot_ok++;}
+        /* one-step hbt_key_find_lineage: reaches roots iff particle is a root itself or a direct child of a root */
+        long j1 = hbt_key_find_lineage(roots.data(), (long)roots.size(), p[i].key);
+        const bool direct_or_root = (p[i].parent < 0) || (p[p[i].parent].parent < 0);
+        if(direct_or_root ? (j1 >= 0 && hbt_key_equal(roots[j1], p[r].key)) : (j1 < 0)) {nstep1_ok++;}
         uint64_t pk; if(hbt_key_pack64(p[i].key, &pk) && hbt_key_equal(hbt_key_unpack64(pk), p[i].key)) {npack_ok++;}
     }
     check(nparent_ok == nchild, "(a) top-bit rule recovers every parent", nparent_ok, nchild);
-    check(nroot_ok == (long)p.size(), "(a) lineage lookup reaches the original ancestor", nroot_ok, (long)p.size());
+    check(nroot_ok == (long)p.size(), "(a) ancestor lookup reaches the original ancestor", nroot_ok, (long)p.size());
+    check(nstep1_ok == (long)p.size(), "(a) one-step lineage stops at absent intermediate parents", nstep1_ok, (long)p.size());
     check(npack_ok == (long)p.size(), "(a) pack64/unpack64 round trip", npack_ok, (long)p.size());
     uint64_t pk;
     hbt_key_t edge = hbt_key_make((((uint64_t)1) << 31) - 1, (((uint64_t)1) << 32) - 1);

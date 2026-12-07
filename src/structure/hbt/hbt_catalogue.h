@@ -11,6 +11,7 @@ struct hbt_member_t
 {
     int GrNr; int Type; MyIDType ID; MyIDType Child; double Mass, Pos[3], Vel[3];
     double H, U; /* gravitational kernel radius; thermal energy per unit mass (gas, else 0) */
+    double StarAgeMyr, StarBirthMsun; /* stars (GALSF): age [Myr] and birth mass [Msun], for GroupSFRStars and SubhaloSFRStars; else 0 */
 };
 
 /* subhaloes of all groups and the whole catalogue (groups, subhaloes, member keys in subhalo order); collective.

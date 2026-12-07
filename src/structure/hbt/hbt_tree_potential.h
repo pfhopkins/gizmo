@@ -84,6 +84,31 @@ KOKKOS_INLINE_FUNCTION double hbt_tree_walk(const hbt_tree_view &t, const double
     return sum;
 }
 
+/* check of the walk's guarantee (tests): smallest (distance - pair kernel radius) over all particles of all nodes the
+   walk takes as point masses for this target; must be positive. naccept: number of such nodes */
+static inline double hbt_tree_min_margin(const hbt_tree_view &t, const double *xt, double ht, double theta2, long *naccept)
+{
+    double worst = 1e300; long i = 0, na = 0;
+    while(i < t.nnodes)
+    {
+        double r2;
+        if(hbt_tree_accept(t, i, xt, ht, theta2, &r2))
+        {
+            for(long j = t.first[i]; j < t.first[i] + t.npart[i]; j++)
+            {
+                const double ex = xt[0] - t.x[3 * j], ey = xt[1] - t.x[3 * j + 1], ez = xt[2] - t.x[3 * j + 2];
+                const double mg = sqrt(ex * ex + ey * ey + ez * ez) - ((ht > t.h[j]) ? ht : t.h[j]);
+                if(mg < worst) {worst = mg;}
+            }
+            na++; i = t.skip[i];
+        }
+        else if(t.count[i] >= 0) {i = t.skip[i];}
+        else {i++;}
+    }
+    *naccept = na;
+    return worst;
+}
+
 #define HBT_TREE_BITS 21
 
 KOKKOS_INLINE_FUNCTION uint64_t hbt_tree_spread(uint64_t v)

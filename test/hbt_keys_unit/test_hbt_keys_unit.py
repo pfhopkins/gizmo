@@ -24,10 +24,10 @@ def test_star_spawn_generation_rule():
 
 
 @pytest.mark.parametrize("nranks", [1, 4])
-def test_hbt_keys_unit(nranks):
+def test_hbt_keys_unit(nranks, tmp_path):
     test_dir = dirname(abspath(__file__))
     repo = abspath(join(test_dir, "..", "..", "src"))
-    exe = join(test_dir, "test_hbt_keys_unit")
+    exe = str(tmp_path / "test_hbt_keys_unit")
     cmd = ["mpicxx", "-std=c++17", "-O2", "-Wall", "-I", repo, join(test_dir, "test_hbt_keys_unit.cc"),
            join(repo, "structure", "hbt", "hbt_key_mpi.cc"), "-o", exe]
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)

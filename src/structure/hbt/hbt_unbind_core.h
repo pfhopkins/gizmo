@@ -122,6 +122,17 @@ static inline long hbt_unbind_limit_rank(const hbt_unbind_params &par, long num)
     return j;
 }
 
+/* exact potential by direct summation; out is indexed by particle */
+template <typename Kernel>
+struct hbt_direct_potential
+{
+    hbt_particles q; double box; Kernel phi;
+    void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const
+    {
+        for(long i = 0; i < ntgt; i++) {out[tgt[i]] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
+    }
+};
+
 /* binding energies of the members d[0..num) in the frame (cm, vcm): energy[d[i]] and work[i]; returns the number of values that are not finite */
 static inline long hbt_energy_pass_host(const hbt_unbind_params &par, const hbt_particles &q, const long *d, long num, const double *pot, const double *cm, const double *vcm, double *energy, double *work)
 {
@@ -212,6 +223,12 @@ static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles 
     }
     while(totremoved > 0 && num >= par.min_len);
     return num;
+}
+
+/* rank order: most bound first, ties by index */
+static inline void hbt_sort_by_binding_energy(long *d, long num, const double *energy)
+{
+    std::sort(d, d + num, [energy](long a, long b) {return (energy[a] != energy[b]) ? (energy[a] < energy[b]) : (a < b);});
 }
 
 #endif

@@ -24,12 +24,41 @@
    Device-safe: hbt_track_weight, hbt_history_lookup.
    hbt_history_build and hbt_descendant_links_ext sort on the host. No MPI, no GIZMO globals. */
 #include <math.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <algorithm>
+#include <utility>
 #include <vector>
 #include "hbt_key.h"
 
 #define HBT_NONE (-1LL)
+#ifndef HBT_CATALOGUE_ONLY_FIRST
+#define HBT_CATALOGUE_ONLY_FIRST 1000   /* catalogue-only calls between snapshots (OutputDir/hbt_catalogues.txt) */
+#endif
+
+/* candidate previous catalogue numbers for output num at time_now, latest first: listed ones in outdir/hbt_catalogues.txt with
+   time < time_now (the last line of a repeated number wins), then unlisted snapshot numbers below num (e.g. standalone runs or seeds) */
+static inline std::vector<int> hbt_previous_catalogues_at(const char *outdir, int num, double time_now)
+{
+    std::vector<std::pair<int, double> > list; char name[2048]; snprintf(name, sizeof(name), "%s/hbt_catalogues.txt", outdir);
+    FILE *fd = fopen(name, "r");
+    if(fd)
+    {
+        int k; double t;
+        while(fscanf(fd, "%d %lg", &k, &t) == 2)
+        {
+            size_t i = 0; while(i < list.size() && list[i].first != k) {i++;}
+            if(i < list.size()) {list[i].second = t;} else {list.push_back(std::make_pair(k, t));}
+        }
+        fclose(fd);
+    }
+    std::vector<std::pair<double, int> > earlier; std::vector<char> listed(HBT_CATALOGUE_ONLY_FIRST, 0);
+    for(const auto &e : list) {if(e.first >= 0 && e.first < HBT_CATALOGUE_ONLY_FIRST) {listed[e.first] = 1;} if(e.first != num && e.second < time_now) {earlier.push_back(std::make_pair(e.second, e.first));}}
+    std::sort(earlier.begin(), earlier.end()); std::vector<int> out;
+    for(size_t i = earlier.size(); i > 0; i--) {out.push_back(earlier[i - 1].second);}
+    for(int k = (num < HBT_CATALOGUE_ONLY_FIRST ? num : HBT_CATALOGUE_ONLY_FIRST) - 1; k >= 0; k--) {if(!listed[k]) {out.push_back(k);}}
+    return out;
+}
 
 typedef struct
 {
@@ -71,6 +100,23 @@ KOKKOS_INLINE_FUNCTION long hbt_history_lookup(const hbt_key_t *keys, long n, hb
     *exact = (idx >= 0);
     if(idx < 0 && lineage) {idx = hbt_key_find_lineage(keys, n, k);}
     return idx;
+}
+
+/* out_sub[i], out_rank[i] = previous object and rank of query[i], out_idx[i] its table entry; HBT_NONE (-1 for the
+   entry) if it has no previous object, also when the entry found is one without an object.
+   nexact, nlineage: queries given an object through their own key / through an ancestor */
+static inline void hbt_history_match(const hbt_history_params &par, const hbt_key_t *keys, const long long *sub, const long long *rank, long n,
+                                     const hbt_key_t *query, long nquery, long long *out_sub, long long *out_rank, long *out_idx, long *nexact, long *nlineage)
+{
+    long ne = 0, nl = 0;
+    for(long i = 0; i < nquery; i++)
+    {
+        int exact; long idx = hbt_history_lookup(keys, n, query[i], par.lineage, &exact);
+        if(idx >= 0 && sub[idx] == HBT_NONE) {idx = -1;}
+        out_sub[i] = (idx >= 0) ? sub[idx] : HBT_NONE; out_rank[i] = (idx >= 0) ? rank[idx] : HBT_NONE; out_idx[i] = idx;
+        if(idx >= 0) {if(exact) {ne++;} else {nl++;}}
+    }
+    *nexact = ne; *nlineage = nl;
 }
 
 /* carriers[i] = number of the n rows that share row i's table entry idx[i] (all idx >= 0); count: work array of ntable entries */
@@ -168,6 +214,15 @@ static inline int hbt_descendant_links_ext(const hbt_history_params &par, const 
     for(long long p = nprev - 1; p >= 0; p--) {if(desc[p] != HBT_NONE) {next_prog[p] = first_prog[desc[p]]; first_prog[desc[p]] = p;}}
     for(long long c = ncurr - 1; c >= 0; c--) {if(prog[c] != HBT_NONE) {next_desc[c] = first_desc[prog[c]]; first_desc[prog[c]] = c;}}
     return 0;
+}
+
+/* the same with GADGET-4's rules only: equal scores to the lower number, no fallback */
+static inline int hbt_descendant_links(const hbt_history_params &par, const long long *prev_sub, const long long *prev_rank, const long long *curr_sub,
+                                       const long long *curr_rank, const long long *carriers, long n, long long nprev, long long ncurr, long long *desc,
+                                       long long *first_desc, long long *next_prog, long long *prog, long long *first_prog, long long *next_desc, long *work)
+{
+    return hbt_descendant_links_ext(par, prev_sub, prev_rank, curr_sub, curr_rank, carriers, (const double *)0, (const long long *)0, (const long long *)0, n, nprev, ncurr,
+                                    desc, first_desc, next_prog, prog, first_prog, next_desc, (char *)0, (char *)0, work);
 }
 
 

@@ -408,8 +408,12 @@ static void fof_find_nearest_dmparticle_modern(void)
     if(!any_global) return;
   }
 
+  /* search radius 0.1 LinkL, doubled while below 4 LinkL: the last search is at 6.4 LinkL, as the classic FOF (which capped
+     nothing; a cap at 4 LinkL left gas between 4 and 6.4 LinkL from its nearest primary ungrouped, GKS-206) */
+  double radius_last = 0.1 * LinkL;
+  while(radius_last < 4.0 * LinkL) {radius_last *= 2.0;}
   group_search_import_pool_t import_pool;
-  group_search_import_particles(MyFOF_SECONDARY_LINK_TYPES, FOF_NEAREST_SEARCH_TYPES, 4.0 * LinkL,
+  group_search_import_particles(MyFOF_SECONDARY_LINK_TYPES, FOF_NEAREST_SEARCH_TYPES, radius_last,
                                 MinID, MinIDOwner, import_pool);
   gpu_spatial_index_t pool_idx = {};   /* one spatial index of the import pool for all passes and batches */
 
@@ -491,8 +495,7 @@ static void fof_find_nearest_dmparticle_modern(void)
           if(done[a]) continue;
           if(radius[a] < 4.0 * LinkL)
             {
-              radius[a] *= 2.0;
-              if(radius[a] > 4.0 * LinkL) radius[a] = 4.0 * LinkL;
+              radius[a] *= 2.0;   /* not capped: ends at radius_last */
               nleft_local++;
             }
           else

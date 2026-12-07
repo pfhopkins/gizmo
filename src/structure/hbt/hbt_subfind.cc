@@ -43,6 +43,10 @@
 #include "hbt_group_core.h"
 #include "hbt_collective_mpi.h"
 #include "hbt_so_core.h"
+#include "hbt_sfr_core.h"
+#if defined(GALSF) && defined(GALSF_RESOLVEDISM_RECORDS)
+#include "../../galaxy_sf/single_star_record.h"
+#endif
 
 #define HBT_RANK_TYPES 62             /* types whose members carry a rank for the merger trees: all but gas (gas cells change identity) */
 #define HBT_TREE_THETA 0.5            /* opening angle of the tree of the unbinding potential */
@@ -346,13 +350,7 @@ void hbt_index_start(void)
 
 std::vector<int> hbt_previous_catalogues(int num)
 {
-    std::vector<std::pair<int, double> > list; hbt_sf_read_index(list);
-    std::vector<std::pair<double, int> > earlier; std::vector<char> listed(HBT_CATALOGUE_ONLY_FIRST, 0);
-    for(const auto &e : list) {if(e.first >= 0 && e.first < HBT_CATALOGUE_ONLY_FIRST) {listed[e.first] = 1;} if(e.first != num && e.second < All.Time) {earlier.push_back(std::make_pair(e.second, e.first));}}
-    std::sort(earlier.begin(), earlier.end()); std::vector<int> out;
-    for(size_t i = earlier.size(); i > 0; i--) {out.push_back(earlier[i - 1].second);}
-    for(int k = (num < HBT_CATALOGUE_ONLY_FIRST ? num : HBT_CATALOGUE_ONLY_FIRST) - 1; k >= 0; k--) {if(!listed[k]) {out.push_back(k);}}
-    return out;
+    return hbt_previous_catalogues_at(All.OutputDir, num, All.Time);
 }
 
 /* the catalogue-only outputs earlier than now keep their numbers; the next one follows them (also after a restart from an earlier time) */
@@ -391,10 +389,16 @@ static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vec
     hbt_tree_storage T;
     {
         const size_t n = (size_t)NumPart; std::vector<double> x(3 * n + 3), m(n + 1), zero(n + 1, 0.); std::vector<long> idx(n + 1);
-        for(size_t i = 0; i < n; i++)   /* masses summed in double, in the tree's fixed order on each task, then over tasks */
+        /* masses as multiples of a power-of-two unit with the whole box below 2^51 units: every partial sum is exact, so the
+           masses and radii do not depend on the order of the sums, i.e. on the number of tasks (largest error per particle 2^-52 of the box mass) */
+        double mmax = 0, mmax_all = 0; long long nloc = (long long)n, nall = 0;
+        for(size_t i = 0; i < n; i++) {if(P[i].Mass > mmax) {mmax = P[i].Mass;}}
+        MPI_Allreduce(&mmax, &mmax_all, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD); MPI_Allreduce(&nloc, &nall, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        const double unit = (mmax_all > 0 && nall > 0) ? ldexp(1., (int)ceil(log2(mmax_all * (double)nall)) - 51) : 1.;
+        for(size_t i = 0; i < n; i++)
         {
             for(int k = 0; k < 3; k++) {double y = P[i].Pos[k]; if(box > 0) {y -= box * floor(y / box); if(y >= box) {y = 0;}} x[3 * i + k] = y;}
-            m[i] = P[i].Mass; idx[i] = (long)i;
+            m[i] = unit * nearbyint(P[i].Mass / unit); idx[i] = (long)i;
         }
         hbt_particles q; q.pos = x.data(); q.vel = x.data(); q.mass = m.data(); q.h = zero.data(); q.utherm = zero.data();
         T.build(q, 0., idx.data(), (long)n, 8);
@@ -706,6 +710,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
     const size_t ns = subs.size();
     std::vector<std::vector<unsigned long long> > lid(6), lch(6); std::vector<std::vector<long long> > lrank(6), lrankall(6);   /* rank over the type mask; rank over all members of the subhalo */
     std::vector<long long> goff(6 * ng + 6, 0), glen(6 * ng + 6, 0), run(6, 0);
+    std::vector<double> gsfrw(HBT_SFR_NWIN * ng + HBT_SFR_NWIN, 0.), ssfrw(HBT_SFR_NWIN * ns + HBT_SFR_NWIN, 0.);
     {
         size_t s = 0;
         for(size_t g = 0; g < ng; g++)
@@ -715,9 +720,24 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             for(long long k = 0; k < gnsub[g]; k++, s++)
             {
                 for(int t = 0; t < 6; t++) {subs[s].off[t] = run[t];}
-                for(long long c = 0; c < subs[s].p.len; c++, j++) {const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(outrank[j]); lrankall[m.Type].push_back(c); run[m.Type]++;}
+                for(long long c = 0; c < subs[s].p.len; c++, j++)
+                {
+                    const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(outrank[j]); lrankall[m.Type].push_back(c); run[m.Type]++;
+#ifdef GALSF
+                    hbt_sfr_add(m.StarAgeMyr, m.StarBirthMsun, &gsfrw[HBT_SFR_NWIN * g]);
+                    hbt_sfr_add(m.StarAgeMyr, m.StarBirthMsun, &ssfrw[HBT_SFR_NWIN * s]);
+#endif
+                }
+                hbt_sfr_finish(&ssfrw[HBT_SFR_NWIN * s]);
             }
-            for(; j < gfirst[g + 1]; j++) {const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(HBT_NONE); lrankall[m.Type].push_back(HBT_NONE); run[m.Type]++;}
+            for(; j < gfirst[g + 1]; j++)
+            {
+                const hbt_member_t &m = M[outorder[j]]; lid[m.Type].push_back(m.ID); lch[m.Type].push_back(m.Child); lrank[m.Type].push_back(HBT_NONE); lrankall[m.Type].push_back(HBT_NONE); run[m.Type]++;
+#ifdef GALSF
+                hbt_sfr_add(m.StarAgeMyr, m.StarBirthMsun, &gsfrw[HBT_SFR_NWIN * g]);
+#endif
+            }
+            hbt_sfr_finish(&gsfrw[HBT_SFR_NWIN * g]);
             for(int t = 0; t < 6; t++) {glen[6 * g + t] = run[t] - goff[6 * g + t];}
         }
     }
@@ -765,6 +785,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         hbt_sf_wr(gg, "GroupMass", H5T_NATIVE_DOUBLE, gm.data(), ng, 1); hbt_sf_wr(gg, "GroupMassType", H5T_NATIVE_DOUBLE, gmt.data(), ng, 6);
         hbt_sf_wr(gg, "GroupCM", H5T_NATIVE_DOUBLE, cm.data(), ng, 3); hbt_sf_wr(gg, "GroupPos", H5T_NATIVE_DOUBLE, gpos.data(), ng, 3); hbt_sf_wr(gg, "GroupVel", H5T_NATIVE_DOUBLE, gv.data(), ng, 3);
         hbt_sf_wr(gg, "GroupSFR", H5T_NATIVE_FLOAT, gs.data(), ng, 1);
+        hbt_sf_wr(gg, "GroupSFRStars", H5T_NATIVE_DOUBLE, gsfrw.data(), ng, HBT_SFR_NWIN);   /* Msun/yr over the last 1, 5, 10, 20, 40 Myr from member stars' birth masses (0 without GALSF) */
         {
             const char *nm_[HBT_NSO] = {"Crit200", "Mean200", "TopHat200", "Crit500"}; std::vector<double> col(ng + 1);
             for(int d = 0; d < HBT_NSO; d++)
@@ -796,6 +817,7 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         hbt_sf_wr(sg, "SubhaloIDMostbound", H5T_NATIVE_ULLONG, mb.data(), ns, 1); hbt_sf_wr(sg, "SubhaloChildIDMostbound", H5T_NATIVE_ULLONG, mc.data(), ns, 1);
         hbt_sf_wr(sg, "SubhaloGroupNr", H5T_NATIVE_LLONG, gr.data(), ns, 1); hbt_sf_wr(sg, "SubhaloRankInGr", H5T_NATIVE_LLONG, rk.data(), ns, 1); hbt_sf_wr(sg, "SubhaloParentRank", H5T_NATIVE_LLONG, par.data(), ns, 1);
         hbt_sf_wr(sg, "SubhaloNrPrev", H5T_NATIVE_LLONG, pr.data(), ns, 1); hbt_sf_wr(sg, "SubhaloFromBackground", H5T_NATIVE_LLONG, fp.data(), ns, 1);
+        hbt_sf_wr(sg, "SubhaloSFRStars", H5T_NATIVE_DOUBLE, ssfrw.data(), ns, HBT_SFR_NWIN);   /* as GroupSFRStars, over the subhalo's members */
         hbt_sf_gclose(sg);
     }
     {
@@ -980,6 +1002,22 @@ void hbt_fof_check_keys(void)
     if(ndup_all != 0) {if(ThisTask == 0) {printf("FOF: particle keys are not unique; SUBFIND_HBT needs unique keys\n");} endrun(1186);}
 }
 
+static double hbt_star_birth_mass_msun(int p)
+{
+#if defined(GALSF) && defined(GALSF_RESOLVEDISM_RECORDS)
+    if(P[p].StarIdx > 0)
+    {
+        const int s = single_star_slot(P[p].StarIdx);
+#if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
+        return single_star_birth_mass(s);
+#else
+        return SingleStars.M_drawn[s];
+#endif
+    }
+#endif
+    return P[p].Mass * UNIT_MASS_IN_SOLAR;
+}
+
 /* fof_save_groups: this task's group members (copies; P[] is not changed), then the finder on all tasks */
 static std::vector<hbt_member_t> hbt_fof_members;
 void hbt_fof_members_begin(void) {hbt_fof_members.clear();}
@@ -991,6 +1029,10 @@ void hbt_fof_member(int p, long long grnr)
        computed the same way from the snapshot) gets the same value */
     m.H = (RestartFlag == 3) ? P[p].HBTSnapSoftening : compute_force_softening_kernel_radius(p);
     m.U = (P[p].Type == 0) ? CellP[p].InternalEnergyPred : 0;
+    m.StarAgeMyr = m.StarBirthMsun = 0;
+#ifdef GALSF
+    if(P[p].Type == 4) {m.StarAgeMyr = 1000. * evaluate_stellar_age_Gyr(p); m.StarBirthMsun = hbt_star_birth_mass_msun(p);}
+#endif
     hbt_fof_members.push_back(m);
 }
 void hbt_fof_subfind(int num, void *groups, int ngroups)
