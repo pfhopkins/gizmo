@@ -117,7 +117,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
     struct hydro_data_out *out_host = (struct hydro_data_out *)out_host_void;
-#ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
     const bool use_cached_kernel = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && substep_geom != nullptr && csr_total_pairs <= substep_geom_pairs);
 #else
     const bool use_cached_kernel = false;
@@ -271,7 +271,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         const int ismdc_n = n_ismdc;
 #endif
 
-#ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE)
         if(use_cached_kernel) {
             const bool kdirect_out = use_direct_cellp;
             const double k_inv_a3inv = 1.0 / All.cf_a3inv;
