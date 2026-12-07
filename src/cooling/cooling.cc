@@ -2727,15 +2727,13 @@ KOKKOS_FUNCTION double molecfrac_rootfind_function(double fH2, double x00, doubl
 /* Calculates the coefficient for gas-dust collisional heat transfer, such that LambdaDust = gas_dust_heating_coeff * (T-Tdust) in erg cm^3 s^-1. */
 KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, struct particle_data *pp, struct gas_cell_data *cell)
 {
-    double Z_sol=1;
-#ifdef METALS
-    if(i>=0) {Z_sol = pp[i].Metallicity[0]/All.SolarAbundances[0];}
-#endif
-    double fdust = return_dust_to_metals_ratio_vs_solar(i,Tdust, pp, cell); // accounting for dust destruction; we avoid calling the function for this because it can create a circular dependency
+    double sputter = 1.0;
+    const double base_T_Z = gas_dust_heating_coeff_T_Z(i, T, pp, &sputter);
+    double fdust = return_dust_to_metals_ratio_vs_solar(i, Tdust, pp, cell); // accounting for dust destruction; we avoid calling the function for this because it can create a circular dependency
 #if !defined(GALSF_ISMDUSTCHEM_MODEL)
-    if(T>3.e5) {double dx=(T-3.e5)/2.e5; fdust *= exp(-DMIN(dx*dx,40.));} /* grains are sputtered in hot gas: without an explicit dust model, cut the coupling off above ~3e5 K. Here, not only in the gas cooling term, so the dust-temperature solves see the same coupling */
+    if(T > 3.e5) {fdust *= sputter;} /* grains are sputtered in hot gas: without an explicit dust model, cut the coupling off above ~3e5 K. Here, not only in the gas cooling term, so the dust-temperature solves see the same coupling */
 #endif
-    return 1.116e-32 * sqrt(T)*(1.-0.8*exp(-75./T)) * Z_sol * fdust;  // Meijerink & Spaans 2005; Hollenbach & McKee 1979,1989. Assumes 10 Angstrom minimum grain size.
+    return base_T_Z * fdust;  // Meijerink & Spaans 2005; Hollenbach & McKee 1979,1989. Assumes 10 Angstrom minimum grain size.
 }
 
 /* Computes the normalized FUV flux in Habing units G0 

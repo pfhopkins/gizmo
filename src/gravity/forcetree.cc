@@ -329,13 +329,62 @@ static void force_refresh_hmax_per_type_host(int Numnodestree)
     }
     /* Step 3: bottom-up max-over-children via father chain. Children always
      * allocated at higher indices than parents, so reverse iteration gives
-     * children-before-parent order without an explicit DAG sort. */
-    for(int no = All.TreeNodeIndexBase + Numnodestree - 1; no >= All.TreeNodeIndexBase; no--) {
-        int father = Nodes[no].u.d.father;
-        if(father < All.TreeNodeIndexBase || father >= All.TreeNodeIndexBase + Numnodestree) continue;
-        for(int t = 0; t < 6; t++) {
-            if(Extnodes[no].hmax_per_type[t] > Extnodes[father].hmax_per_type[t]) {
-                Extnodes[father].hmax_per_type[t] = Extnodes[no].hmax_per_type[t];
+     * children-before-parent order without an explicit DAG sort. When the tree
+     * was emitted level-by-level by gpu_topology_emit_bfs(), every node in BFS
+     * level L has its father strictly below lvl_bounds[L], so each level can
+     * reduce into its fathers concurrently in reverse level order. */
+    const int base = All.TreeNodeIndexBase;
+    const int *lvl_bounds = NULL;
+    const int n_levels = gpu_topology_bfs_level_bounds(&lvl_bounds);
+    if(n_levels > 0 && lvl_bounds != NULL && lvl_bounds[0] >= 0 && lvl_bounds[n_levels] <= Numnodestree
+       && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, Numnodestree)) {
+        /* Any nodes added post-BFS (e.g. force_add_element_to_tree) reduce serially first. */
+        for(int no = base + Numnodestree - 1; no >= base + lvl_bounds[n_levels]; no--) {
+            int father = Nodes[no].u.d.father;
+            if(father < base || father >= base + Numnodestree) continue;
+            for(int t = 0; t < 6; t++) {
+                MyFloat v = Extnodes[no].hmax_per_type[t];
+                if(v > Extnodes[father].hmax_per_type[t]) {Extnodes[father].hmax_per_type[t] = v;}
+            }
+        }
+        /* BFS-emitted levels in reverse order: independent per-level sources. */
+        for(int L = n_levels - 1; L >= 0; L--) {
+            const int lvl_start = lvl_bounds[L];
+            const int lvl_end   = lvl_bounds[L + 1];
+            const int lvl_n     = lvl_end - lvl_start;
+            if(lvl_n <= 0) continue;
+            const int lvl_thr = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, lvl_n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(lvl_thr)
+#endif
+            for(int soa_no = lvl_start; soa_no < lvl_end; soa_no++) {
+                const int no = base + soa_no;
+                const int father = Nodes[no].u.d.father;
+                if(father < base || father >= base + Numnodestree) continue;
+                for(int t = 0; t < 6; t++) {
+                    const MyFloat v = Extnodes[no].hmax_per_type[t];
+                    if(v <= 0) continue;
+                    if(lvl_thr) {atomic_max_double(&Extnodes[father].hmax_per_type[t], (double)v);}
+                    else if(v > Extnodes[father].hmax_per_type[t]) {Extnodes[father].hmax_per_type[t] = v;}
+                }
+            }
+        }
+        /* Topnode skeleton [0, lvl_bounds[0]) reduces serially in reverse order. */
+        for(int no = base + lvl_bounds[0] - 1; no >= base; no--) {
+            int father = Nodes[no].u.d.father;
+            if(father < base || father >= base + Numnodestree) continue;
+            for(int t = 0; t < 6; t++) {
+                MyFloat v = Extnodes[no].hmax_per_type[t];
+                if(v > Extnodes[father].hmax_per_type[t]) {Extnodes[father].hmax_per_type[t] = v;}
+            }
+        }
+    } else {
+        for(int no = base + Numnodestree - 1; no >= base; no--) {
+            int father = Nodes[no].u.d.father;
+            if(father < base || father >= base + Numnodestree) continue;
+            for(int t = 0; t < 6; t++) {
+                MyFloat v = Extnodes[no].hmax_per_type[t];
+                if(v > Extnodes[father].hmax_per_type[t]) {Extnodes[father].hmax_per_type[t] = v;}
             }
         }
     }
@@ -898,6 +947,7 @@ int force_treebuild_single(int npart, struct unbind_data *mp)
     
     nlr_mode_d_packet_tree_rebuilt();   /* every build, in place or not: the packet walk's top-level order is recomputed */
     gx_top_leaf_map_tree_rebuilt();     /* and Mode D's top-leaf map is rebuilt on its next use */
+    gpu_topology_invalidate_bfs_levels();
     /* create an empty root node  */
     nfree = All.TreeNodeIndexBase;        /* index of first free node */
     nfreep = &Nodes[nfree];    /* select first node */
