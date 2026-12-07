@@ -554,6 +554,17 @@ OPTIMIZE = -O2 -g -Wall
 ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
 OPTIMIZE += -fopenmp
 endif
+## THREE GPU PARTITIONS, THREE ARCHITECTURES. The sm_70 default below is for p.gpu; it is NOT
+## the right target for the Ampere partition, which is where the Stella GPU acceptance runs go:
+##   p.gpu          V100  sm_70   Kokkos_ARCH_VOLTA70    kokkos-5.0.0-cuda-sm70  (the default)
+##   p.gpu          P100  sm_60   Kokkos_ARCH_PASCAL60   kokkos-5.0.0-cuda-sm60
+##   p.gpu.ampere   A100  sm_80   Kokkos_ARCH_AMPERE80   kokkos-5.0.0-cuda-sm80
+## `sinfo -p p.gpu.ampere -o %G` reports gpu:a100:4 on 11 nodes. An sbatch for that partition
+## MUST pass both GPU_ARCH=sm_80 and the matching KOKKOS_PATH: Kokkos checks the device compute
+## capability against the one its library was built for and aborts on a mismatch, so a Volta
+## build does not silently JIT its way onto an A100 -- it stops. jobs/run_gpu_case.sbatch does
+## pass both, and the binaries it produced carry `arch = sm_80` (cuobjdump) and link
+## kokkos-5.0.0-cuda-sm80 (ldd), which is how the pairing is verified rather than assumed.
 GPU_ARCH ?= sm_70
 ifeq ($(strip $(KOKKOS_PATH)),)
 KOKKOS_PATH := $(shell echo $$KOKKOS_PATH)
