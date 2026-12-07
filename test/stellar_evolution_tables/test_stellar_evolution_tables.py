@@ -133,10 +133,14 @@ def test_lookups(built):
     assert np.fromfile(f"{out}.1").tobytes() == v.tobytes()
     ref = np.loadtxt(unit / "lookup_reference.txt")
     idx, val = ref[:, 0].astype(int), ref[:, 1]
-    assert len(v) == 226843
+    with h5py.File(built["StellarTablesFile"], "r") as F:
+        NE = len(F["elements"])
+    # lookup_grid's main file: 8 metallicities x 64 masses x (lifetime, remnant mass and type, t_PMS; 7 ages x (wind speed,
+    # NE surface abundances, NE cumulative wind ejecta); NE SN and NE AGB ejecta), then NE Type Ia yields per metallicity
+    assert len(v) == 8 * 64 * (4 + 7 * (1 + 2 * NE) + 2 * NE) + 8 * NE
     assert np.all(np.abs(v[idx] - val) <= 1e-12 * np.abs(val) + 1e-300)
     with h5py.File(built["StellarTablesFile"], "r") as F:
-        NZ, NM, NE = len(F["log_Z"]), len(F["M_init"]), 27
+        NZ, NM = len(F["log_Z"]), len(F["M_init"])
         nodes = np.fromfile(f"{out}.nodes.0").reshape(NZ, NM, 3 + 2 * NE)
         for j, name in enumerate(["lifetime_yr", "remnant_mass", "t_PMS"]):
             assert np.array_equal(nodes[:, :, j], F[name][()].reshape(NZ, NM)), name
