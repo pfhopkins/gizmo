@@ -16,11 +16,11 @@
  *       nlr_build_active_list is NOT used (it would re-include sources for
  *       which the pre-fill has already mutated host state).
  *
- *   (2) Search mode = MODE_B_SEARCH_SYMMETRIC matches the legacy GPU
- *       evaluator's NGB_SEARCH_SYMMETRIC (rt_source_injection_gpu.cc:178).
- *       This is correctness-required under RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
- *       (the kernel needs h_j-sided neighbors when All.TimeStep>0); benign
- *       overhead in the other config (the body rejects r2 >= h_i^2 either way).
+ *   (2) Search mode = MODE_B_SEARCH_ONEWAY whenever extended sink reach is
+ *       inactive (!RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION, or steps with zero
+ *       active sinks via RtSrcInjectionOnewaySpec); MODE_B_SEARCH_SYMMETRIC
+ *       only when RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION is enabled and an
+ *       active sink is present (needing j-side r < h_j reach when All.TimeStep>0).
  *
  * SSOT for rt_source_injection physics types and per-pair kernel — supersedes
  * the pre-port `rt_source_injection_functions.h` and the legacy
@@ -291,10 +291,16 @@ struct RtSrcInjectionSpec {
     static constexpr const char *loop_name = "rtsrcinjection";
     static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: radiation scatter atomic_add to Cj.Rad fields, Pj.Vel, Pj.dp; source-snapshot deltas never read back -> ulp */
 
-    /* Search policy. SYMMETRIC matches legacy rt_source_injection_gpu.cc:178
-     * (NGB_SEARCH_SYMMETRIC unconditional). Correctness-required under
-     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION; benign otherwise. */
+    /* Search policy. Only sinks under RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION can
+     * accept pairs with r2 >= h_i^2 (extended j-side reach r < h_j). Otherwise
+     * pair_kernel unconditionally rejects r2 >= h_i^2, so MODE_B_SEARCH_ONEWAY
+     * is exact and enables both Mode B (small-N) and Mode D (large-N) without
+     * symmetric ghost import. */
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
+#else
+    static constexpr int                     search_mode        = MODE_B_SEARCH_ONEWAY;
+#endif
     static constexpr unsigned int            neighbor_type_mask = (1u << 0);   /* gas only */
     static constexpr mode_b_radius_policy_t  radius_policy      = MODE_B_RADIUS_DEFAULT;
 
@@ -348,9 +354,9 @@ struct RtSrcInjectionSpec {
     static bool        is_active(int particle_index);
 
     /* Per-active search radius = the source's un-scaled KernelRadius (reads from
-     * aux->host_locals[active_slot]). The SYMMETRIC search discovers the j-side
-     * (r < h_j) reach independently, so the source radius is NOT inflated to
-     * find large-h_j gas. */
+     * aux->host_locals[active_slot]). When SYMMETRIC is active (sink with
+     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION), the runner discovers the j-side
+     * (r < h_j) reach independently, so the source radius is not inflated. */
     static double      search_radius(const neighbor_loop_args& args,
                                       int active_slot, int i);
 
@@ -402,8 +408,8 @@ struct RtSrcInjectionSpec {
             a.pos[0] = (double)a.local.Pos[0];
             a.pos[1] = (double)a.local.Pos[1];
             a.pos[2] = (double)a.local.Pos[2];
-            /* h_search comes from the runner (the un-scaled source radius; the
-             * SYMMETRIC search adds the j-side reach). */
+            /* h_search comes from the runner (the un-scaled source radius; when
+             * SYMMETRIC search is used, the runner adds the j-side reach). */
             a.h_search = h_search;
         } else {
             a.pos[0] = (double)dctx.P[i].Pos[0];
@@ -460,8 +466,8 @@ struct RtSrcInjectionSpec {
 
         /* Rejection mirrors legacy lambda at rt_source_injection_gpu.cc:205-208.
          * KernelRadius (loc.KernelRadius) is the source's un-scaled radius, the
-         * same radius the search uses; the extended-reach branch below accepts
-         * the j-side (r < h_j) pairs the SYMMETRIC search discovers.
+         * same radius the search uses; under RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION,
+         * the extended-reach branch below accepts j-side (r < h_j) pairs for sinks.
          * The r2>=h2 exclusion must be unconditional: All.TimeStep reads 0 at
          * the first step after any sync-point, and gating the exclusion on it
          * let far-outside-kernel pairs through with a negative kernel weight. */
@@ -481,6 +487,14 @@ struct RtSrcInjectionSpec {
         rt_source_injection_pair_body(active.local, Pj, Cj, r2, dp);
     }
 };
+
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+/* Identical Spec using MODE_B_SEARCH_ONEWAY for steps with zero active sinks,
+ * where pair_kernel rejects every pair with r2 >= h_i^2. */
+struct RtSrcInjectionOnewaySpec : public RtSrcInjectionSpec {
+    static constexpr int search_mode = MODE_B_SEARCH_ONEWAY;
+};
+#endif
 
 #endif /* RT_SOURCE_INJECTION */
 

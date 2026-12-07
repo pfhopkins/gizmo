@@ -159,7 +159,7 @@ def test_pairflux_exact_exchange():
 def merge_centre():
     """the centre-merge run: totals, log and the merge's parent-kick lines (half 1: the parent's midpoint was ahead of the merge, 2: behind)"""
     subprocess.run([sys.executable, f"make_{TEST_NAME}_ics.py"], cwd=TEST_DIR, check=True)
-    _build(("MERGE_SPLIT_CONSERVE_ENERGY", "WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP", "MERGE_INACTIVE_PARENT_COMPLETES_STEP_WITH_OWN_RATES", "TEST_PAIRFLUX_MERGE_DUMP"), "merge_centre")
+    _build(("WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP", "MERGE_INACTIVE_PARENT_COMPLETES_STEP_WITH_OWN_RATES", "TEST_PAIRFLUX_MERGE_DUMP"), "merge_centre")
     cwd = os.getcwd(); os.chdir(TEST_DIR)
     try:
         t, log = _arm("merge_centre", MERGE_CENTRE)  # asserts the run returns 0

@@ -36,7 +36,8 @@ void rt_source_injection_fill_local(int i,
  * run_neighbor_loop<RtSrcInjectionSpec>. */
 void rt_source_injection_run_loop(const int *active_src,
                                    const struct RtSrcLocalIn *host_locals,
-                                   int num_active);
+                                   int num_active,
+                                   int any_active_sink);
 
 #endif /* RT_SOURCE_INJECTION */
 
