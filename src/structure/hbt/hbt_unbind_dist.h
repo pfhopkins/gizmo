@@ -66,6 +66,7 @@ static inline long hbt_unbind_dist(const hbt_unbind_params &par, const hbt_parti
                                    const hbt_tree_potential<Kernel> &prov, const hbt_dist_comm &c, std::vector<long> &d, double *pot, double *energy, hbt_unbind_info *info)
 {
     info->status = 0; info->iterations = 0; info->last_removed = 0;
+    if(rq.chain) {info->status = 3; return 0;}
     d.resize(n > 0 ? n : 0);
     for(long i = 0; i < n; i++) {d[i] = i;}
     if(n <= 0) {return 0;}

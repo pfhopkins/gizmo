@@ -47,6 +47,12 @@
 #if defined(GALSF) && defined(GALSF_RESOLVEDISM_RECORDS)
 #include "../../galaxy_sf/single_star_record.h"
 #endif
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
+#include "../../galaxy_sf/stellar_solar_abundances.h"
+#endif
+#ifdef SUBCLUSTER
+#include "../subcluster/subcluster_gizmo.h"
+#endif
 
 #define HBT_RANK_TYPES 62             /* types whose members carry a rank for the merger trees: all but gas (gas cells change identity) */
 #define HBT_TREE_THETA 0.5            /* opening angle of the tree of the unbinding potential */
@@ -424,7 +430,7 @@ static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vec
     if(nunconv > 0) {if(ThisTask == 0) {printf("SUBFIND_HBT: %lld spherical-overdensity searches did not converge in 10000 steps: the run stops, no catalogue is written (as GADGET-4)\n", nunconv);} HBT_SF_FAIL(1205);}   /* nunconv is the same on every task */
 }
 
-void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem)
+void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem, long nmem, const void *stars, long nstars)
 {
     const double t0 = my_second();
     hbt_sf_err = 0;
@@ -434,12 +440,17 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
     const double box = 0;
 #endif
     parallel_sort(mem, nmem, sizeof(hbt_member_t), hbt_sf_member_cmp);   /* global (group, type, key) order: task order = group order */
-    std::vector<char> gmem, gsfr; std::vector<float> sfr(ngroups > 0 ? ngroups : 1, 0.f);
+    std::vector<char> gmem, gsfr, gstars; std::vector<float> sfr(ngroups > 0 ? ngroups : 1, 0.f);
 #ifdef GALSF
     for(int g = 0; g < ngroups; g++) {sfr[g] = (float)Grp[g].Sfr;}
 #endif
     hbt_sf_gather(mem, nmem, sizeof(hbt_member_t), gmem);
     hbt_sf_gather(sfr.data(), ngroups, sizeof(float), gsfr);
+#ifdef SUBCLUSTER
+    hbt_sf_gather(stars, nstars, sizeof(hbt_star_t), gstars);
+#else
+    (void)stars; (void)nstars;
+#endif
     long long ngtot = 0, nloc = ngroups;
     MPI_Allreduce(&nloc, &ngtot, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(hbt_sf_err) {gizmo_exit_bad_stop_if_requested("hbt_subfind:gather"); return;}   /* set on every task (hbt_sf_gather) */
@@ -906,6 +917,23 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
         if(!lfin[0].empty()) {sw.push_back({lfin[0], ltmp[0], 0});}
         if(hbt_sf_commit(sw, num)) {printf("SUBFIND_HBT: cannot complete %s; the earlier files are restored\n", fname); HBT_SF_FAIL(1202); return;}
     }
+#ifdef SUBCLUSTER
+    {   /* star clusters of every FOF group, with their host subhaloes */
+        std::vector<long long> sgroup(ns + 1), sfirst(ns + 1), slen(ns + 1); std::vector<double> spos(3 * ns + 3); std::vector<unsigned long long> smb(ns + 1), smc(ns + 1);
+        for(size_t g = 0; g < ng; g++)
+        {
+            long long j = gfirst[g];
+            for(long long k = 0; k < gnsub[g]; k++)
+            {
+                const long long sn = gfirstsub[g] + k;
+                sgroup[sn] = (long long)g; sfirst[sn] = j; slen[sn] = subs[sn].p.len; j += subs[sn].p.len; smb[sn] = subs[sn].mbid; smc[sn] = subs[sn].mbchild;
+                for(int k3 = 0; k3 < 3; k3++) {spos[3 * sn + k3] = subs[sn].p.pos[k3];}
+            }
+        }
+        subcluster_gizmo(num, up, M, nm, ngtot, gfirst.data(), outorder.data(), (long long)ns, sgroup.data(), sfirst.data(), slen.data(), spos.data(), smb.data(), smc.data(),
+                         gfirstsub.data(), gnsub.data(), gpos.data(), (const hbt_star_t *)gstars.data(), (long long)(gstars.size() / sizeof(hbt_star_t)));
+    }
+#endif
     printf("SUBFIND_HBT: %s: %lld groups, %lld subhaloes (%lld bound of %lld members), previous catalogue %d with %lld subhaloes\n", fname, ngtot, (long long)ns, nbound, nm, prevnum, nprev);
     printf("SUBFIND_HBT: members with previous subhalo %lld (by lineage %lld), previously unbound %lld, lineage stopped at an unbound ancestor %lld, not in the previous groups %lld\n", n_exact + n_lineage, n_lineage, n_unbound, n_stopped, n_new);
     printf("SUBFIND_HBT: candidates %lld, too short %lld, dissolved %lld; %g s on task 0\n", ncand, nshort, nlost, timediff(t0, my_second()));
@@ -1018,9 +1046,46 @@ static double hbt_star_birth_mass_msun(int p)
     return P[p].Mass * UNIT_MASS_IN_SOLAR;
 }
 
+#ifdef SUBCLUSTER
+static hbt_star_t hbt_make_star_record(int p)
+{
+    static const double thr[HBT_STAR_NTHRESH] = {1., 8., 20., 100.};
+    hbt_star_t s; memset(&s, 0, sizeof(s)); s.ID = P[p].ID; s.Child = P[p].ID_child_number; s.Remnant = -1;
+    s.BirthMass = P[p].Mass * UNIT_MASS_IN_SOLAR; s.MaxStar = -1;   /* population particle: no single stars (MassAbove 0, BirthMass = current mass) */
+#if defined(GALSF) && defined(GALSF_RESOLVEDISM_RECORDS)
+    if(P[p].StarIdx > 0)
+    {
+        const double mb = hbt_star_birth_mass_msun(p);
+        s.BirthMass = s.MaxStar = mb; for(int t = 0; t < HBT_STAR_NTHRESH; t++) {if(mb >= thr[t]) {s.MassAbove[t] = mb;}}
+    }
+#endif
+    for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = -1;}
+#ifdef GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK
+    {   /* 27-element Stella layout: He=1, C=2, N=3, O=4, Na=7, Mg=8, Fe=22 */
+        static const int idx[HBT_STAR_NELEM] = {1, 2, 3, 4, 7, 8, 22};
+        double x[STELLAR_SOLAR_NELEM]; stellar_element_abundance_from_slots(P[p].Metallicity, x);
+        for(int e = 0; e < HBT_STAR_NELEM; e++) {s.Abund[e] = x[idx[e]];}
+    }
+#elif defined(METALS) && (NUM_LIVE_SPECIES_FOR_COOLTABLES >= 10)
+    {static const int slot[HBT_STAR_NELEM] = {1, 2, 3, 4, -1, 6, 10}; for(int e = 0; e < HBT_STAR_NELEM; e++) {if(slot[e] >= 0) {s.Abund[e] = P[p].Metallicity[slot[e]];}}}   /* He, C, N, O, (Na not carried), Mg, Fe */
+#endif
+#if defined(KETJU_PN_REMNANT_TAG) && defined(GALSF_RESOLVEDISM_RECORDS)
+    s.HasRemnantTag = 1; if(P[p].StarIdx > 0) {s.Remnant = SingleStars.remnant_tag[single_star_slot(P[p].StarIdx)] - 1;}
+#endif
+    return s;
+}
+static std::vector<hbt_star_t> hbt_fof_stars;
+#endif
+
 /* fof_save_groups: this task's group members (copies; P[] is not changed), then the finder on all tasks */
 static std::vector<hbt_member_t> hbt_fof_members;
-void hbt_fof_members_begin(void) {hbt_fof_members.clear();}
+void hbt_fof_members_begin(void)
+{
+    hbt_fof_members.clear();
+#ifdef SUBCLUSTER
+    hbt_fof_stars.clear();
+#endif
+}
 void hbt_fof_member(int p, long long grnr)
 {
     hbt_member_t m; m.GrNr = (int)grnr; m.Type = (int)P[p].Type; m.ID = P[p].ID; m.Child = P[p].ID_child_number; m.Mass = P[p].Mass;
@@ -1033,13 +1098,35 @@ void hbt_fof_member(int p, long long grnr)
 #ifdef GALSF
     if(P[p].Type == 4) {m.StarAgeMyr = 1000. * evaluate_stellar_age_Gyr(p); m.StarBirthMsun = hbt_star_birth_mass_msun(p);}
 #endif
+#ifdef SUBCLUSTER
+    m.Age = 0; m.Metal = 0; m.Chain = 0;
+#ifdef GALSF
+    if(P[p].Type == 4) {m.Age = evaluate_stellar_age_Gyr(p);}
+#endif
+#ifdef METALS
+    m.Metal = P[p].Metallicity[0];
+#endif
+#ifdef KETJU_REGULARIZATION
+    if(P[p].Type == 4) {m.Chain = (unsigned long long)P[p].KetjuChainID;}
+#endif
+    if(P[p].Type == 4) {hbt_fof_stars.push_back(hbt_make_star_record(p));}
+#endif
     hbt_fof_members.push_back(m);
 }
 void hbt_fof_subfind(int num, void *groups, int ngroups)
 {
     if(DumpFlag != 2 || num >= HBT_CATALOGUE_ONLY_FIRST)   /* as SUBFIND: no subhaloes at a snapshot written with DumpFlag 2 (a catalogue-only output is not one) */
-        {hbt_subfind(num, (group_properties *)groups, ngroups, hbt_fof_members.data(), (long)hbt_fof_members.size());}
+    {
+#ifdef SUBCLUSTER
+        hbt_subfind(num, (group_properties *)groups, ngroups, hbt_fof_members.data(), (long)hbt_fof_members.size(), hbt_fof_stars.data(), (long)hbt_fof_stars.size());
+#else
+        hbt_subfind(num, (group_properties *)groups, ngroups, hbt_fof_members.data(), (long)hbt_fof_members.size());
+#endif
+    }
     std::vector<hbt_member_t>().swap(hbt_fof_members);
+#ifdef SUBCLUSTER
+    std::vector<hbt_star_t>().swap(hbt_fof_stars);
+#endif
 }
 
 #endif

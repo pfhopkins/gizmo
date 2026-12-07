@@ -254,6 +254,21 @@
 ## ----------------------------------------------------------------------------------------------------
 #SUBFIND                            # top-level switch to enable substructure-finding with the SubFind algorithm
 #SUBFIND_HBT                        # history-based subhalo finder (GADGET-4's SUBFIND-HBT), an alternative to SUBFIND (not both); needs FOF; DesLinkNgb = smallest subhalo
+#SUBCLUSTER                         # star clusters of every FOF group, each with its host subhalo (structure/subcluster/): stars-only FOF, bound multiples first, unbinding with the gas as external potential; own catalogue groups_NNN/subcluster_tab_NNN.hdf5 with host references; clusters of the previous catalogue are tracked through their member keys. Needs SUBFIND_HBT. Runs on task 0
+#SUBCLUSTER_LINK_LENGTH_PC=1.0      # physical linking length [pc]
+#SUBCLUSTER_MIN_STARS=10            # smallest cluster (linked and bound stars)
+#SUBCLUSTER_MIN_HOST_STARS=10       # FOF groups (with SUBCLUSTER_SEARCH_PER_HOST: hosts) with fewer stars are not searched (default: SUBCLUSTER_MIN_STARS)
+#SUBCLUSTER_MIN_HOST_STELLAR_MASS=0 # FOF groups (with SUBCLUSTER_SEARCH_PER_HOST: hosts) with less stellar mass [code units] are not searched (default 0: off)
+#SUBCLUSTER_GAS_ATTACH_PC=1.0       # gas within this distance [pc] of a candidate's stars adds to its potential (default: the linking length)
+#SUBCLUSTER_NO_GAS_IN_BINDING_ENERGY # stars only in the potential
+#SUBCLUSTER_NO_MULTIPLES            # do not look for bound multiples before the unbinding
+#SUBCLUSTER_MULTIPLE_ISOLATION=3.0  # a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis)
+#SUBCLUSTER_SEARCH_PER_HOST         # search every subhalo and every group's unbound stars by themselves (default: all stars of a FOF group at once; host = subhalo with most of the cluster's member mass)
+#SUBCLUSTER_SOFTEN_KETJU_CHAIN_STARS # with KETJU_REGULARIZATION: all star pairs softened in the cluster's binding energy (default: the run's force law, two stars of one chain unsoftened)
+#SUBCLUSTER_CORE_MAX_STARS=20000    # core radius and central density (Casertano-Hut) by a direct sum over pairs: only for clusters up to this many stars
+#SUBCLUSTER_CFE_WINDOW_MYR=10.0     # stars younger than this [Myr] count as recently formed in the cluster formation efficiency of the /Hosts table
+#SUBCLUSTER_JACOBI_FACTOR=3.0       # Jacobi radius R (M_cl / (factor M_host(<R)))^(1/3), reported only
+#SUBCLUSTER_NO_TRACKING             # do not look for surviving clusters of the previous catalogue among the unclustered stars
 #SUBFIND_ADDIO_NUMOVERDEN=1         # for M200,R200-type properties, compute values within in this number of different overdensities (default=1=)
 #SUBFIND_ADDIO_VELDISP              # add the mass-weighted 1D velocity dispersions to properties computed in parent group[s], within the chosen overdensities
 #SUBFIND_ADDIO_BARYONS              # add gas mass, mass-weighted temperature, and x-ray luminosity (assuming ionized primoridal gas), and stellar masses, to properties computed in parent group[s], within the chosen overdensities

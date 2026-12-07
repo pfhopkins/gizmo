@@ -57,11 +57,12 @@ static inline hbt_unbind_params hbt_unbind_params_default(void)
 }
 
 /* particle data as flat arrays; pos and vel hold 3 values per particle; h = kernel radius of compact support (0: Newtonian);
-   utherm = thermal energy per unit mass (0 for non-gas); a pair interacts with the larger of its two kernel radii */
-struct hbt_particles {const double *pos, *vel, *mass, *h, *utherm;};
+   utherm = thermal energy per unit mass (0 for non-gas); chain (optional, NULL: none): two particles with the same nonzero
+   chain number interact unsoftened (stars that KETJU integrates together), every other pair with max(h_i, h_j) */
+struct hbt_particles {const double *pos, *vel, *mass, *h, *utherm; const long long *chain = nullptr;};
 
 /* kernel radius of the pair (a, b) */
-KOKKOS_INLINE_FUNCTION double hbt_pair_radius(double ha, double hb) {return (ha > hb) ? ha : hb;}
+KOKKOS_INLINE_FUNCTION double hbt_pair_radius(double ha, double hb, long long ca = 0, long long cb = 0) {return (ca != 0 && ca == cb) ? 0. : ((ha > hb) ? ha : hb);}
 
 KOKKOS_INLINE_FUNCTION double hbt_nearest(double dx, double box)
 {
@@ -69,18 +70,18 @@ KOKKOS_INLINE_FUNCTION double hbt_nearest(double dx, double box)
     return dx;
 }
 
-/* sum over sources s != p of mass_s * phi(r_ps, max(h_p, h_s)); phi(r, h) = potential of a unit mass for G = 1 (negative) */
+/* sum over sources s != p of mass_s * phi(r_ps, pair radius: max(h_p, h_s), 0 within a chain); phi(r, h) = potential of a unit mass for G = 1 (negative) */
 template <typename Kernel>
 KOKKOS_INLINE_FUNCTION double hbt_potential_row(long p, const long *src, long nsrc, const hbt_particles &q, double box, const Kernel &phi)
 {
     double sum = 0;
-    const double x = q.pos[3 * p], y = q.pos[3 * p + 1], z = q.pos[3 * p + 2], hp = q.h[p];
+    const double x = q.pos[3 * p], y = q.pos[3 * p + 1], z = q.pos[3 * p + 2], hp = q.h[p]; const long long cp = q.chain ? q.chain[p] : 0;
     for(long j = 0; j < nsrc; j++)
     {
         const long s = src[j];
         if(s == p) {continue;}
         const double dx = hbt_nearest(x - q.pos[3 * s], box), dy = hbt_nearest(y - q.pos[3 * s + 1], box), dz = hbt_nearest(z - q.pos[3 * s + 2], box);
-        sum += q.mass[s] * phi(sqrt(dx * dx + dy * dy + dz * dz), hbt_pair_radius(hp, q.h[s]));
+        sum += q.mass[s] * phi(sqrt(dx * dx + dy * dy + dz * dz), hbt_pair_radius(hp, q.h[s], cp, cp ? q.chain[s] : 0));
     }
     return sum;
 }
@@ -152,10 +153,12 @@ static inline long hbt_energy_pass(const Provider &, const hbt_unbind_params &pa
    pot, energy, work: indexed by particle (as the arrays in q); removed: room for num entries.
    On return pot and energy hold, for the bound members, the potential and binding energy of the last frame.
    With status 2 the set is returned as it stood and must be discarded.
-   Provider: sum(tgt, ntgt, src, nsrc, out) sets out[tgt[i]] = sum over src (self excluded) of mass * phi. */
+   Provider: sum(tgt, ntgt, src, nsrc, out) sets out[tgt[i]] = sum over src (self excluded) of mass * phi.
+   pot_ext (may be NULL): per particle, a constant external term added to the provider's sum (same units: sum of
+   mass * phi), e.g. the potential of matter that is not part of the set (SUBCLUSTER: gas). */
 template <typename Provider>
-static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles &q, const Provider &prov, long *d, long num,
-                              double *pot, double *energy, long *removed, double *work, hbt_unbind_info *info)
+static inline long hbt_unbind_ext(const hbt_unbind_params &par, const hbt_particles &q, const Provider &prov, const double *pot_ext, long *d, long num,
+                                  double *pot, double *energy, long *removed, double *work, hbt_unbind_info *info)
 {
     info->status = 0; info->iterations = 0; info->last_removed = 0;
     if(num <= 0) {return 0;}
@@ -170,7 +173,7 @@ static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles 
         if(recompute_all)
         {
             prov.sum(d, num, d, num, work);
-            for(long i = 0; i < num; i++) {pot[d[i]] = potfac * work[d[i]];}
+            for(long i = 0; i < num; i++) {pot[d[i]] = potfac * (work[d[i]] + (pot_ext ? pot_ext[d[i]] : 0.));}
         }
         else
         {
@@ -223,6 +226,14 @@ static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles 
     }
     while(totremoved > 0 && num >= par.min_len);
     return num;
+}
+
+/* the same without an external term */
+template <typename Provider>
+static inline long hbt_unbind(const hbt_unbind_params &par, const hbt_particles &q, const Provider &prov, long *d, long num,
+                              double *pot, double *energy, long *removed, double *work, hbt_unbind_info *info)
+{
+    return hbt_unbind_ext(par, q, prov, (const double *)0, d, num, pot, energy, removed, work, info);
 }
 
 /* rank order: most bound first, ties by index */

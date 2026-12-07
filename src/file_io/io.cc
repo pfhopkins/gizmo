@@ -416,6 +416,17 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+        case IO_KETJU_CHAINID:	/* chain of a star (0: none): the star-cluster finder needs it in a snapshot run */
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    *ip++ = (MyIDType) P[pindex].KetjuChainID;
+                    n++;
+                }
+            break;
+#endif
+
         case IO_REFINE_FLAG:	/* IC tag defining the nuclear-zoom refinement anchor */
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
             for(n = 0; n < pc; pindex++)
@@ -2404,6 +2415,9 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_CHILD_ID:
         case IO_GENERATION_ID:
         case IO_ID_LINEAGE:
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+        case IO_KETJU_CHAINID:
+#endif
             bytes_per_blockelement = sizeof(MyIDType);
             break;
 
@@ -2827,6 +2841,9 @@ int get_datatype_in_block(enum iofields blocknr)
         case IO_CHILD_ID:
         case IO_GENERATION_ID:
         case IO_ID_LINEAGE:
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+        case IO_KETJU_CHAINID:
+#endif
             typekey = 2;		/* native long long */
             break;
 
@@ -2904,6 +2921,9 @@ int get_values_per_blockelement(enum iofields blocknr)
         case IO_GENERATION_ID:
         case IO_ID_WRAPS:
         case IO_ID_LINEAGE:
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+        case IO_KETJU_CHAINID:
+#endif
         case IO_REFINE_FLAG:
         case IO_MASS:
         case IO_SINK_DIST:
@@ -3452,6 +3472,9 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_SINGLE_STAR_LOG_LYMAN_Q:
 #endif
         case IO_HSMS:
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+        case IO_KETJU_CHAINID:
+#endif
             for(i = 0; i < 6; i++) {if(i != 4) {typelist[i] = 0;}}
             return nstars;
             break;
@@ -3575,6 +3598,12 @@ int blockpresent(enum iofields blocknr)
             return 1;
 #endif
             break;
+
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+        case IO_KETJU_CHAINID:
+            return 1;
+            break;
+#endif
 
         case IO_REFINE_FLAG:
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
@@ -4377,6 +4406,11 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_ID_LINEAGE:
             strncpy(label, "IDln", 4);
             break;
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+        case IO_KETJU_CHAINID:
+            strncpy(label, "KCID", 4);
+            break;
+#endif
         case IO_REFINE_FLAG:
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
             strncpy(label, "RefF", 4);
@@ -4957,6 +4991,11 @@ void get_dataset_name(enum iofields blocknr, char *buf)
         case IO_ID_LINEAGE:
             strcpy(buf, "ParticleIDLineage");
             break;
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+        case IO_KETJU_CHAINID:
+            strcpy(buf, "KetjuChainID");
+            break;
+#endif
         case IO_REFINE_FLAG:
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
             strcpy(buf, "RefinementFlag");

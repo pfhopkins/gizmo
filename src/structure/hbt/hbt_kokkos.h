@@ -51,6 +51,12 @@ struct hbt_offload_potential
 
     void sum(const long *tgt, long ntgt, const long *src, long nsrc, double *out) const
     {
+        if(q.chain)
+        {
+            hbt_tree_potential<Kernel> hp; hp.q = q; hp.box = box; hp.phi = phi; hp.par = par;
+            hp.sum(tgt, ntgt, src, nsrc, out);
+            return;
+        }
         int direct = (nsrc <= 0) || ((double)nsrc * (double)ntgt <= (double)par.direct_below * (double)par.direct_below);
         if(direct)
         {

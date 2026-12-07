@@ -1363,6 +1363,11 @@ INCL     += structure/hbt/hbt_unbind_core.h structure/hbt/hbt_kernel_gizmo.h str
 OBJS     += structure/hbt/hbt_subfind.o
 INCL     += structure/hbt/hbt_catalogue.h structure/hbt/hbt_history_core.h structure/hbt/hbt_group_core.h structure/hbt/hbt_unbind_dist.h \
             structure/hbt/hbt_collective_mpi.h structure/hbt/hbt_so_core.h structure/hbt/hbt_sfr_core.h
+ifeq (SUBCLUSTER,$(findstring SUBCLUSTER,$(CONFIGVARS)))
+OBJS     += structure/subcluster/subcluster_gizmo.o
+INCL     += structure/subcluster/subcluster_core.h structure/subcluster/subcluster_search.h structure/subcluster/subcluster_props.h \
+            structure/subcluster/subcluster_track.h structure/subcluster/subcluster_io.h structure/subcluster/subcluster_gizmo.h
+endif
 endif
 
 # nuclear reaction network — nuclear.o is GPU-compiled; physics functions are header-only

@@ -28,3 +28,7 @@
 #ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR
 #OUTPUT_SHIELD_FAC
 #OUTPUT_CHEM_PHOTORATES
+## on-the-fly & snapshot structure finders (needs FOF and DesLinkNgb in params)
+#FOF
+#SUBFIND_HBT
+#SUBCLUSTER

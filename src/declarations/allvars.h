@@ -835,6 +835,9 @@ enum iofields
 #endif
   IO_ID_WRAPS,
   IO_ID_LINEAGE,
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+  IO_KETJU_CHAINID,               /* chain of a star (0: none): the star-cluster finder needs it in a snapshot run */
+#endif
   IO_LASTENTRY			/* This should be kept - it signals the end of the list */
 };
 

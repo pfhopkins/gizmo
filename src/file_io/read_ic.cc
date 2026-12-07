@@ -479,6 +479,12 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             if(RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
             break;
 
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+        case IO_KETJU_CHAINID:		// chain of a star: read for a snapshot run of the finders only (a run sets its chains itself) //
+            if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].KetjuChainID = *ip++;}}
+            break;
+#endif
+
         case IO_ID_WRAPS:		/* identity, as the child and generation numbers: snapshot restarts only (absent: zero-filled) */
 #ifdef GALSF_RESOLVEDISM
             if(RestartFlag == 2 || RestartFlag == 4) {for(n = 0; n < pc; n++) {P[offset + n].ID_wraps = *ip_int++;}}
@@ -1645,6 +1651,9 @@ int read_file(char *fname, int readTask, int lastTask)
 
 
             if(RestartFlag == 0 && (blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID || blocknr == IO_ID_WRAPS || blocknr == IO_ID_LINEAGE)) {continue;}
+#if defined(KETJU_REGULARIZATION) && defined(SUBCLUSTER)
+            if(RestartFlag != 3 && blocknr == IO_KETJU_CHAINID) {continue;}
+#endif
 #if defined(NO_CHILD_IDS_IN_ICS) || defined(ASSIGN_NEW_IDS)
             if(blocknr == IO_GENERATION_ID || blocknr == IO_CHILD_ID || blocknr == IO_ID_WRAPS || blocknr == IO_ID_LINEAGE) {continue;}
 #endif

@@ -1788,6 +1788,38 @@
 #error "SUBFIND_HBT wraps separations in a cubic periodic box or not at all: it does not handle long, shearing, reflecting or outflow boxes"
 #endif
 #endif
+#ifdef SUBCLUSTER /* star clusters inside the galaxies SUBFIND_HBT finds (structure/subcluster/) */
+#if !defined(SUBFIND_HBT)
+#error "SUBCLUSTER needs SUBFIND_HBT"
+#endif
+#ifndef SUBCLUSTER_LINK_LENGTH_PC
+#define SUBCLUSTER_LINK_LENGTH_PC 1.0 /* physical linking length in parsec */
+#endif
+#ifndef SUBCLUSTER_MIN_STARS
+#define SUBCLUSTER_MIN_STARS 10 /* smallest cluster (bound stars) */
+#endif
+#ifndef SUBCLUSTER_MIN_HOST_STARS
+#define SUBCLUSTER_MIN_HOST_STARS SUBCLUSTER_MIN_STARS /* hosts with fewer stars are not searched */
+#endif
+#ifndef SUBCLUSTER_MIN_HOST_STELLAR_MASS
+#define SUBCLUSTER_MIN_HOST_STELLAR_MASS 0 /* hosts with less stellar mass (code units) are not searched; 0: off */
+#endif
+#ifndef SUBCLUSTER_GAS_ATTACH_PC
+#define SUBCLUSTER_GAS_ATTACH_PC SUBCLUSTER_LINK_LENGTH_PC /* gas within this physical distance of a candidate's stars adds to the potential */
+#endif
+#ifndef SUBCLUSTER_MULTIPLE_ISOLATION
+#define SUBCLUSTER_MULTIPLE_ISOLATION 3.0 /* a bound mutually nearest pair is a multiple if the next star is farther than this times max(separation, semi-major axis) */
+#endif
+#ifndef SUBCLUSTER_CORE_MAX_STARS
+#define SUBCLUSTER_CORE_MAX_STARS 20000 /* core radius and density by a direct sum over pairs: only for clusters up to this size */
+#endif
+#ifndef SUBCLUSTER_CFE_WINDOW_MYR
+#define SUBCLUSTER_CFE_WINDOW_MYR 10.0 /* stars younger than this count as recently formed (cluster formation efficiency) */
+#endif
+#ifndef SUBCLUSTER_JACOBI_FACTOR
+#define SUBCLUSTER_JACOBI_FACTOR 3.0 /* r_J = R (M_cl / (factor M_host(<R)))^(1/3) */
+#endif
+#endif
 
 /* a particle whose tree walk is skipped advances the tree and direct-sum part of its gravity with the jerk. Forces added to GravAccel after the gravity call (drag and
    grain radiation under the drag flag, quantum pressure, the shearing-box Coriolis force) must then not ride along on that value, so in these builds that
