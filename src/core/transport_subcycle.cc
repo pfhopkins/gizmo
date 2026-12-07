@@ -24,7 +24,7 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                int, int *, int, int64_t *, int *, int64_t, void *, int, double *,
                                struct transport_substep_pair_geom *, int64_t, struct transport_level_rows,
                                int);
-extern void hydro_substep_dev_cache_acquire(int, int, const int *, const int64_t *, const int *, int64_t, size_t);
+extern void hydro_substep_dev_cache_acquire(int, int, int, int, const int *, const int64_t *, const int *, int64_t, size_t);
 extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct gas_cell_data *,
                                                int, int, int, const int *, int, int);
 extern void hydro_substep_dev_cache_release(void);
@@ -498,7 +498,8 @@ static void transport_substep_cache_acquire(void)
 #endif
     {
         const int n_slots = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
-        hydro_substep_dev_cache_acquire(n_slots, n_rows_later,
+        hydro_substep_dev_cache_acquire(n_slots, ghost_get_num_ghosts(), All.Transport_Subcycle_N,
+                                        n_rows_later,
                                         gizmo_sym_active_indices,
                                         gizmo_sym_neighbor_list.offsets,
                                         gizmo_sym_neighbor_list.neighbors,
