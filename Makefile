@@ -115,6 +115,27 @@ FINCL =
 
 
 #----------------------------------------------------------------------------------------------
+ifeq ($(SYSTYPE),"Freya")
+## Freya (MPA), CPU nodes. Modelled on "Raven-OpenMPI" (same MPCDF module layout), but with plain
+## -O2 and no -march so objects built on the login node run on every Freya node type.
+## modules: module load gcc/14 openmpi/5.0 gsl/2.7 fftw-mpi/3.3.10 hdf5-serial/1.14.1
+CC       =  mpicc
+CXX      =  mpicxx -std=c++14
+FC       =  mpifort
+OPTIMIZE = -g -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas
+ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
+OPTIMIZE += -fopenmp
+endif
+GSL_INCL = -I$(GSL_HOME)/include
+GSL_LIBS = -L$(GSL_HOME)/lib -Wl,-rpath,$(GSL_HOME)/lib
+FFTW_INCL= -I$(FFTW_HOME)/include
+FFTW_LIBS= -L$(FFTW_HOME)/lib -Wl,-rpath,$(FFTW_HOME)/lib
+HDF5INCL = -I$(HDF5_HOME)/include -DH5_USE_16_API
+HDF5LIB  = -L$(HDF5_HOME)/lib -Wl,-rpath,$(HDF5_HOME)/lib -lhdf5 -lz
+MPICHLIB =
+OPT     += -DHDF5_DISABLE_VERSION_CHECK
+endif
+
 ifeq ($(SYSTYPE),"Orion-OpenMPI")
 CC       =  mpicc
 CXX      =  mpicxx -std=c++14
