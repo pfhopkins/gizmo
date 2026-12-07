@@ -499,7 +499,8 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
 
 
 def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
-                     tol_life=1.0e-5, step_yr=1.0e4, forced_expected=False, z_floor=None):
+                     tol_life=1.0e-5, step_yr=1.0e4, forced_expected=False, z_floor=None,
+                     zbirth=None):
     """B, on plain sequences: remnant[zi][j] and life[zi][j] as the tables hold them.
 
     A forced row (lifetime bypassed) is still judged on its remnant type -- the type comes from
@@ -541,19 +542,35 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
     bad, unverifiable, n_forced = [], [], 0
     if pms is None:
         pms = [[0.0] * len(m_init) for _ in z_axis]
+    n_measured = 0
     for r in rows:
         m, rt, life_log, age = r[C_MSTAR], int(r[C_REMNANT]), r[C_LIFE], r[C_AGE]
+        # EACH ROW AT ITS OWN BIRTH METALLICITY when a snapshot supplies it. This is what the
+        # code reads (single_star_logMZ, single_star_feedback.cc:118-122) and it removes the
+        # assumption rather than working around it; a row whose particle is in no snapshot falls
+        # back to the run metallicity and is still subject to the enrichment argument below.
+        z_row, z_is_measured = z_run, False
+        if zbirth:
+            z_known = zbirth.get(int(r[C_ID]))
+            if z_known is not None and z_known > 0:
+                z_row, z_is_measured, n_measured = z_known, True, n_measured + 1
         if rt == 7:        # Type Ia: a remnant detonating, not a star reaching its lifetime
             continue
         if m < m_init[0] or m > m_init[-1]:
             bad.append('id %d: m_star %.3f outside the table axis %.3f-%.3f'
                        % (int(r[C_ID]), m, m_init[0], m_init[-1]))
             continue
-        want_rt = code_remnant_type(m, z_run, m_init, z_axis, remnant)
+        want_rt = code_remnant_type(m, z_row, m_init, z_axis, remnant)
         if rt != want_rt:
-            alt = [zz for k, zz in enumerate(z_axis)
-                   if k >= i_corner
-                   and code_remnant_type(m, zz, m_init, z_axis, remnant) == rt]
+            # The unverifiable escape exists ONLY because Z_birth is unknown. When the
+            # snapshot gave this row its own birth metallicity there is nothing left to appeal
+            # to, and a mismatch is a failure. Caught by
+            # test_a_measured_birth_metallicity_can_also_turn_a_pass_into_a_failure, which
+            # otherwise passed by filing a known-Z mismatch as unverifiable.
+            alt = [] if z_is_measured else [
+                zz for k, zz in enumerate(z_axis)
+                if k >= i_corner
+                and code_remnant_type(m, zz, m_init, z_axis, remnant) == rt]
             if alt:
                 unverifiable.append('id %d (m=%.3f): remnant type %d, the code gives %d at the '
                                     'run metallicity %.4g -- but %d at Z = %s, so this is '
@@ -563,9 +580,12 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
                                        ', '.join('%.4g' % zz for zz in alt)))
             else:
                 bad.append('id %d (m=%.3f): remnant type %d, the code gives %d at Z = %.4g, '
-                           'and no table metallicity an enriched star could reach '
-                           '(Z >= the IC floor %.4g) gives %d'
-                           % (int(r[C_ID]), m, rt, want_rt, z_run, z_floor, rt))
+                           '%s'
+                           % (int(r[C_ID]), m, rt, want_rt, z_row,
+                              'and its birth metallicity was MEASURED, so there is no other '
+                              'metallicity to appeal to' if z_is_measured else
+                              ('and no table metallicity an enriched star could reach '
+                               '(Z >= the IC floor %.4g) gives %d' % (z_floor, rt))))
         if int(r[C_STATUS]) == ST_NOGAS:
             continue                      # see check_rule: a retry's lifetime column is 0 on sd
         if is_forced_row(r):
@@ -577,12 +597,13 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
                            'GALSF_RESOLVEDISM_INSTANT_SN must not be set in production'
                            % (int(r[C_ID]), m))
             continue
-        want = table_death_age(m, z_run, m_init, z_axis, life, pms)
+        want = table_death_age(m, z_row, m_init, z_axis, life, pms)
         if abs(life_log - want) > tol_life * want:
-            alt = [zz for k, zz in enumerate(z_axis)
-                   if k >= i_lower
-                   and abs(life_log - table_death_age(m, zz, m_init, z_axis, life, pms))
-                   <= tol_life * table_death_age(m, zz, m_init, z_axis, life, pms)]
+            alt = [] if z_is_measured else [
+                zz for k, zz in enumerate(z_axis)
+                if k >= i_lower
+                and abs(life_log - table_death_age(m, zz, m_init, z_axis, life, pms))
+                <= tol_life * table_death_age(m, zz, m_init, z_axis, life, pms)]
             if alt:
                 unverifiable.append('id %d (m=%.3f): lifetime %.4e yr disagrees with the table at '
                                     'the run metallicity %.4g (%.4e, %.1f%% off) but agrees at '
@@ -606,7 +627,7 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
         if age < life_log - step_yr or age > life_log + step_yr:
             bad.append('id %d: died at %.4e yr with table lifetime %.4e yr'
                        % (int(r[C_ID]), age, life_log))
-    return bad, zi, n_forced, unverifiable
+    return bad, zi, n_forced, unverifiable, n_measured
 
 
 def find_params(run):
@@ -718,6 +739,54 @@ def winds_are_on(run):
     return None, None
 
 
+def row_birth_metallicities(run):
+    """Each SN row's ACTUAL birth metallicity, joined from a snapshot. Returns (dict, how).
+
+    THE ASSUMPTION THIS REMOVES WAS THE GATE'S LARGEST. SNinfo does not log Z_birth, so every
+    row was judged at the run's InitMetallicity while the code uses each star's own
+    SingleStars.Z_birth[s]. But the snapshots already carry it: io.cc:5235 writes
+    PartType4/BirthMetallicity under GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL, and SNinfo
+    column 7 is the particle ID, so the two join directly. Measured on the live WLM run
+    2026-12-07: all 4 SN ids matched in snapshot_005 and every one reads 1.400000e-03 exactly,
+    so for that run the old assumption was true -- now measured instead of assumed.
+
+    The value is per star PARTICLE, and a particle holds up to N_STELLAR_MASS sampled stars that
+    share its birth metallicity, so it is the right quantity for every row the particle fires.
+
+    The LATEST snapshot with star particles is used, because particles accumulate: snapshot_004
+    matched 3 of 4 rows and snapshot_005 matched 4 of 4. A row whose particle is in no snapshot
+    keeps the run metallicity, and the note says how many rows were matched.
+    """
+    try:
+        import h5py
+    except ImportError:
+        return {}, 'h5py not importable'
+    import glob
+    snaps = sorted(glob.glob(os.path.join(run, 'output', 'snapshot_*.hdf5')))
+    for path in reversed(snaps):
+        try:
+            fh = h5py.File(path, 'r')
+        except Exception:                              # noqa: BLE001 - try the next one
+            continue
+        try:
+            if 'PartType4' not in fh:
+                continue
+            grp = fh['PartType4']
+            if 'BirthMetallicity' not in grp or 'ParticleIDs' not in grp:
+                continue
+            ids = grp['ParticleIDs'][:]
+            zb = grp['BirthMetallicity']
+            col = zb[:, 0] if getattr(zb, 'ndim', 1) > 1 else zb[:]
+            out = {}
+            for k in range(len(ids)):
+                out[int(ids[k])] = float(col[k])
+            return out, 'joined on ParticleIDs from %s (%d star particles)' % (
+                os.path.basename(path), len(ids))
+        finally:
+            fh.close()
+    return {}, 'no snapshot carries PartType4/BirthMetallicity'
+
+
 def ic_metallicity_floor(run):
     """The lowest gas metallicity the run STARTED from, read from snapshot 0.
 
@@ -777,7 +846,8 @@ def table_verdict(bad, n_unverified, allow_unverified=False):
 
 
 def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0e4,
-                        forced_expected=False, winds_on=True, z_floor=None, floor_how=None):
+                        forced_expected=False, winds_on=True, z_floor=None, floor_how=None,
+                        zbirth=None, zbirth_how=None):
     """B: load the run's own tables, then compare. Only the load needs h5py."""
     try:
         import h5py
@@ -809,16 +879,22 @@ def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0
                   if 'elem_ej_AGB_mass' in f else None)
         z_sun = float(f.attrs['Z_sun']) if 'Z_sun' in f.attrs else 0.014
     z_run = z_solar * z_sun          # InitMetallicity is in solar units; the table states Z_sun
-    bad, zi, n_forced, unverifiable = compare_to_table(rows, z_axis, m_init, remnant, life,
-                                                       z_run, pms, tol_life, step_yr,
-                                                       forced_expected, z_floor=z_floor)
+    bad, zi, n_forced, unverifiable, n_zmeas = compare_to_table(
+        rows, z_axis, m_init, remnant, life, z_run, pms, tol_life, step_yr,
+        forced_expected, z_floor=z_floor, zbirth=zbirth)
     notes = table_energy_notes(rows, table_energy)
     # The Z_birth assumption is stated on EVERY run, pass or fail: it is the one input this
     # checker cannot read from the log (Orion, 2026-12-07).
+    if n_zmeas:
+        zcap = ('Z_birth MEASURED for %d of %d rows (%s); the rest are judged at '
+                'InitMetallicity = %.4g.' % (n_zmeas, len(rows), zbirth_how or 'snapshot', z_run))
+    else:
+        zcap = ('ASSUMES Z_birth = InitMetallicity = %.4g for every star: no snapshot supplied '
+                'PartType4/BirthMetallicity (%s). The code uses each star\'s own '
+                'SingleStars.Z_birth[s], so rows from enriched gas are judged at the wrong '
+                'metallicity.' % (z_run, zbirth_how or 'not attempted'))
     notes = list(notes) + [
-        'ASSUMES Z_birth = InitMetallicity = %.4g for every star. The code uses each star\'s own '
-        'SingleStars.Z_birth[s] and SNinfo.txt does not log it, so rows from enriched gas are '
-        'judged here at the wrong metallicity.' % z_run,
+        zcap,
         'Metallicity floor for the enrichment argument: %.4g (%s). Enrichment only RAISES Z, so '
         'a row that agrees only BELOW this floor is a failure, not an unverifiable row.'
         % (z_run if z_floor is None else z_floor,
@@ -1111,6 +1187,8 @@ def main():
     else:
         print('        winds %s (GALSF_RESOLVEDISM_WINDS in %s)'
               % ('on' if winds else 'OFF', winds_src))
+    zbirth, zbirth_how = row_birth_metallicities(args.run)
+    print('        Z_birth  %s' % zbirth_how)
     z_floor, floor_how = ic_metallicity_floor(args.run)
     print('        Z floor  %s'
           % ('%.6g  (%s)' % (z_floor, floor_how) if z_floor is not None
@@ -1118,7 +1196,8 @@ def main():
     tbl = check_against_table(rows, tables, z_solar, args.tol_lifetime,
                               forced_expected=args.forced_sn,
                               winds_on=True if winds is None else winds,
-                              z_floor=z_floor, floor_how=floor_how)
+                              z_floor=z_floor, floor_how=floor_how,
+                              zbirth=zbirth, zbirth_how=zbirth_how)
     if tbl[0] is None:
         print('B  table    %s      %s'
               % ('SKIP' if args.allow_table_skip else 'FAIL', tbl[1]))
