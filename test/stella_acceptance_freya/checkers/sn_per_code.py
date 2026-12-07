@@ -851,7 +851,7 @@ def join_rows_to_particles(run, rows):
     want = {}
     for r in rows:
         want.setdefault(int(r[C_ID]), []).append((float(r[C_MSTAR]), float(r[C_T])))
-    out, used = {}, []
+    out, used, seen, collide = {}, [], {}, set()
     for path in sorted(glob.glob(os.path.join(run, 'output', 'snapshot_*.hdf5'))):
         try:
             fh = h5py.File(path, 'r')
@@ -885,8 +885,16 @@ def join_rows_to_particles(run, rows):
                     if drawn <= 0 or abs(drawn - m_star) > 1.0e-3 * max(m_star, 1.0e-30):
                         continue                       # a different child of the same ID
                     birth = float(arr[k][4]) * 1.0e10  # code mass unit -> Msun
-                    out[pid] = (birth if birth > 0 else None,
-                                float(zcol[k]) if zcol is not None else None)
+                    cand = (birth if birth > 0 else None,
+                            float(zcol[k]) if zcol is not None else None)
+                    prev = seen.get((pid, t))
+                    if prev is not None and prev != cand:
+                        # TWO entries in ONE snapshot match this ID and drawn mass and disagree.
+                        # The bug this join replaced was a SILENT overwrite, so refuse loudly
+                        # rather than pick one: nothing in the row says which child fired.
+                        collide.add(pid)
+                    seen[(pid, t)] = cand
+                    out[pid] = cand
                     hit = True
             if hit and os.path.basename(path) not in used:
                 used.append(os.path.basename(path))
@@ -895,6 +903,14 @@ def join_rows_to_particles(run, rows):
     if not out:
         return {}, ('no snapshot at or before the death times carries a matching '
                     'PartType4 entry (ID + drawn mass)')
+    if collide:
+        for pid in collide:
+            out.pop(pid, None)                         # no value is better than the wrong one
+        return out, ('AMBIGUOUS for %d row(s) %s: two PartType4 entries in one snapshot share '
+                     'the ID AND the drawn mass and disagree, so which child fired is not '
+                     'determinable from the row -- those rows are dropped, not guessed; '
+                     'matched on ID + drawn mass from %s, at or before each death time'
+                     % (len(collide), sorted(collide), ', '.join(used[-3:])))
     return out, ('matched on ID + drawn mass from %s, at or before each death time'
                  % ', '.join(used[-3:]))
 
