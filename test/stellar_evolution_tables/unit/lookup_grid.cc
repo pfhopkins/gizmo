@@ -2,7 +2,8 @@
    Built against galaxy_sf/stellar_evolution_tables.cc (or, for the reference, resolvedism_stellar_tables.cc)
    with allvars_stub.h; usage: lookup_grid TABLE OUT (the wind table is read from TABLE's directory; every rank writes OUT.<rank>).
    GIZMO's build also writes OUT.nodes.<rank>: per (Z, M) grid node lifetime, remnant mass, t_PMS and the SN and
-   AGB element ejecta, evaluated exactly at the node. */
+   AGB element ejecta, evaluated exactly at the node; and OUT.nodeages.<rank>: wind speed, surface abundances and cumulative
+   wind of every grid star at 13 of the table ages, then the Type Ia yields at every metallicity node. */
 #include "allvars_stub.h"
 #include TABLES_HEADER
 struct stub_all All; int ThisTask, NTask; MPI_Comm GizmoNodeComm = MPI_COMM_NULL; int GizmoNodeRankOfTask;
@@ -52,6 +53,22 @@ int main(int argc, char **argv)
             for(int k = 0; k < STBL_NELEM; k++) {W(stellar_elem_ej_AGB(logM, logZ, k));}
         }
     }
+    fclose(fd);
+    /* per grid star at 13 of its table ages (every 64th and the last): wind speed, then per element the surface abundance and the
+       cumulative wind ejecta; then per metallicity node the Type Ia yields */
+    snprintf(fn, sizeof(fn), "%s.nodeages.%d", argv[2], ThisTask);
+    fd = fopen(fn, "wb");
+    for(int iz = 0; iz < STBL_NZ; iz++) {
+        for(int im = 0; im < STBL_NM; im++) {
+            double logM = StellarTbl.log_M[im], logZ = StellarTbl.log_Z[iz];
+            for(int ja = 0; ja < STBL_NAGE; ja += (ja + 64 < STBL_NAGE) ? 64 : ((ja == STBL_NAGE - 1) ? 1 : STBL_NAGE - 1 - ja)) {
+                double la = StellarTbl.log_age[ja];
+                W(stellar_v_wind(logM, logZ, la));
+                for(int k = 0; k < STBL_NELEM; k++) {W(stellar_surface_abundance(logM, logZ, la, k)); W(stellar_elem_ej_wind_cumulative(logM, logZ, la, k));}
+            }
+        }
+    }
+    for(int iz = 0; iz < STBL_NZ; iz++) {for(int k = 0; k < STBL_NELEM; k++) {W(stellar_type_ia_yield(StellarTbl.log_Z[iz], k));}}
     fclose(fd);
 #endif
     /* band luminosities of the gravity-tree sources, on the same (M, Z, age) grid */

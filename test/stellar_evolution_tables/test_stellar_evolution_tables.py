@@ -9,10 +9,11 @@ the wind table is read from the same directory; GIZMO checks both against the co
      its paths from the parameter file only, as stella_dev); with no tables behind the link GIZMO stops at start-up, naming
      the install script;
   4. the lookups (node-shared tables, standalone build in unit/): exact at the grid nodes, closure of the ejecta,
-     lifetime monotone, agreement with the reference implementation to 1e-12, same on both ranks.
+     lifetime monotone, agreement to 1e-12 with an independent evaluation on the installed tables file, same on both ranks.
 """
 import subprocess
 import os
+import sys
 import re
 from pathlib import Path
 import pytest
@@ -112,36 +113,48 @@ def test_env_is_not_read(built, tmp_path, monkeypatch):
 
 def test_lookups(built):
     """the lookups, evaluated on a fixed grid of 64 masses x 8 metallicities x 7 ages (on, between and off the grid
-    nodes, past the end of life) by a standalone build (unit/), on 2 ranks:
-      - at the grid nodes the 2D tables are returned exactly (lifetime, remnant mass, PMS time, SN and AGB
-        element ejecta, compared with the HDF5 datasets);
+    nodes, past the end of life) by a standalone build (unit/), on 2 ranks, checked against the installed tables file itself
+    (any tables version, nothing stored in the repository):
+      - at the grid nodes the tables are returned exactly: lifetime, remnant mass, PMS time, SN and AGB element ejecta; wind
+        speed, surface abundances and cumulative wind ejecta at 13 table ages of every grid star while it lives; the Type Ia
+        yields at every metallicity node;
+      - every value, on and between the nodes, agrees to 1e-12 relative with table_lookups.py, an independent evaluation of the
+        same interpolation rules on the HDF5 files (main lookups, band, bolometric and ionising luminosities);
       - closure at the nodes: pre-SN mass (HDF5) = remnant + sum of the SN element ejecta (exploding stars) or of the AGB
         element ejecta (white dwarfs), to 1e-12 relative;
       - lifetime decreases with mass above 2 Msun at every metallicity;
-      - every value agrees with the reference implementation to 1e-12 relative (a stored sample of 3719 values; the
-        two codes interpolate alike, so on one machine they agree bitwise; across compilers only rounding differs);
       - both ranks get the same values."""
     import h5py
     import numpy as np
+    sys.path.insert(0, str(TEST_DIR))
+    from table_lookups import Tables
     unit = TEST_DIR / "unit"
     exe, out = unit / "lookup_grid", unit / "lookups"
     src = TEST_DIR.parent.parent / "src" / "galaxy_sf"
     subprocess.run(["bash", str(unit / "build_lookup_grid.sh"), str(src / "stellar_evolution_tables.cc"), str(src / "stellar_evolution_tables.h"),
                     str(exe), "-DGALSF_RESOLVEDISM_STELLAR_TABLES", "-DUNIT_DEVICE_VIEW", "-DLOAD_TABLES=stellar_evolution_tables_load"], check=True)
     subprocess.run(mpi_launch_command(2) + [str(exe), built["StellarTablesFile"], str(out)], check=True, capture_output=True)
-    v = np.fromfile(f"{out}.0")
-    assert np.fromfile(f"{out}.1").tobytes() == v.tobytes()
-    ref = np.loadtxt(unit / "lookup_reference.txt")
-    idx, val = ref[:, 0].astype(int), ref[:, 1]
-    with h5py.File(built["StellarTablesFile"], "r") as F:
-        NE = len(F["elements"])
-    # lookup_grid's main file: 8 metallicities x 64 masses x (lifetime, remnant mass and type, t_PMS; 7 ages x (wind speed,
-    # NE surface abundances, NE cumulative wind ejecta); NE SN and NE AGB ejecta), then NE Type Ia yields per metallicity
-    assert len(v) == 8 * 64 * (4 + 7 * (1 + 2 * NE) + 2 * NE) + 8 * NE
-    assert np.all(np.abs(v[idx] - val) <= 1e-12 * np.abs(val) + 1e-300)
+    files = {x: np.fromfile(f"{out}{x}.0") for x in ("", ".nodes", ".nodeages", ".bands", ".bol", ".ion")}
+    for x, v in files.items():
+        assert np.fromfile(f"{out}{x}.1").tobytes() == v.tobytes(), "ranks differ" + x
+
+    def close(code, ref, what):
+        assert code.shape == ref.shape, what
+        bad = ~(np.abs(code - ref) <= 1e-12 * np.abs(ref) + 1e-300)
+        assert not bad.any(), "%s: %d of %d differ, first at %d: %r vs %r" % (what, bad.sum(), bad.size, np.argmax(bad), code[bad][0], ref[bad][0])
+
+    T = Tables(built["StellarTablesFile"])
+    per_star = 4 + 7 * (1 + 2 * T.NE) + 2 * T.NE
+    assert len(files[""]) == 8 * 64 * per_star + 8 * T.NE
+    main, bands, bol, ion = T.lookup_grid(lifetimes=files[""][0:8 * 64 * per_star:per_star])
+    close(files[""], main, "lookups")
+    close(files[".bands"], bands, "band luminosities")
+    close(files[".bol"], bol, "bolometric luminosity")
+    close(files[".ion"], ion, "ionising rate and luminosity")
+    NE = T.NE
     with h5py.File(built["StellarTablesFile"], "r") as F:
         NZ, NM = len(F["log_Z"]), len(F["M_init"])
-        nodes = np.fromfile(f"{out}.nodes.0").reshape(NZ, NM, 3 + 2 * NE)
+        nodes = files[".nodes"].reshape(NZ, NM, 3 + 2 * NE)
         for j, name in enumerate(["lifetime_yr", "remnant_mass", "t_PMS"]):
             assert np.array_equal(nodes[:, :, j], F[name][()].reshape(NZ, NM)), name
         assert np.array_equal(nodes[:, :, 3:3 + NE], F["elem_ej_SN_mass"][()].reshape(NZ, NM, NE))
@@ -150,15 +163,22 @@ def test_lookups(built):
     ej = np.where(wd, nodes[:, :, 3 + NE:].sum(-1), nodes[:, :, 3:3 + NE].sum(-1))
     assert np.all(np.abs(pre - nodes[:, :, 1] - ej) <= 1e-12 * pre)
     assert np.all(np.diff(nodes[:, M >= 2, 0], axis=1) < 0)
-    bands, ref_bands = np.fromfile(f"{out}.bands.0"), np.loadtxt(unit / "lookup_reference_bands.txt")
-    assert np.fromfile(f"{out}.bands.1").tobytes() == bands.tobytes() and len(bands) == 8 * 64 * 7 * 5
-    i_bands = ref_bands[:, 0].astype(int)
-    assert np.all(np.abs(bands[i_bands] - ref_bands[:, 1]) <= 1e-12 * np.abs(ref_bands[:, 1]) + 1e-300)
-    bol, ref_bol = np.fromfile(f"{out}.bol.0"), np.loadtxt(unit / "lookup_reference_bol.txt")
-    assert np.fromfile(f"{out}.bol.1").tobytes() == bol.tobytes() and len(bol) == 8 * 64 * 7 * 1
-    i_bol = ref_bol[:, 0].astype(int)
-    assert np.all(np.abs(bol[i_bol] - ref_bol[:, 1]) <= 1e-12 * np.abs(ref_bol[:, 1]) + 1e-300)
-    ion, ref_ion = np.fromfile(f"{out}.ion.0"), np.loadtxt(unit / "lookup_reference_ion.txt")
-    assert np.fromfile(f"{out}.ion.1").tobytes() == ion.tobytes() and len(ion) == 8 * 64 * 7 * 2
-    i_ion = ref_ion[:, 0].astype(int)
-    assert np.all(np.abs(ion[i_ion] - ref_ion[:, 1]) <= 1e-12 * np.abs(ref_ion[:, 1]) + 1e-300)
+    ages = list(range(0, len(T.logA) - 1, 64)) + [len(T.logA) - 1]
+    na = files[".nodeages"]
+    n3 = NZ * NM * len(ages) * (1 + 2 * NE)
+    assert len(na) == n3 + NZ * NE
+    assert np.array_equal(na[n3:], T.ia.reshape(-1)), "Type Ia yields at the nodes"
+    na = na[:n3].reshape(NZ, NM, len(ages), 1 + 2 * NE)
+    ref, alive = np.empty_like(na), np.zeros(na.shape[:3], bool)
+    for iz in range(NZ):
+        for im in range(NM):
+            for j, ja in enumerate(ages):
+                la = T.logA[ja]
+                ref[iz, im, j, 0] = T.v_wind(T.logM[im], T.logZ[iz], la)
+                for e in range(NE):
+                    ref[iz, im, j, 1 + 2 * e] = T.surface(T.logM[im], T.logZ[iz], la, e)
+                    ref[iz, im, j, 2 + 2 * e] = T.wind_cum(T.logM[im], T.logZ[iz], la, e)
+                alive[iz, im, j] = T.lt[iz, im] > 0 and la < np.log10(T.lt[iz, im]) - 1e-9
+    close(na.reshape(-1), ref.reshape(-1), "node ages")
+    raw = np.concatenate([T.f3["v_wind"][..., None], np.stack([T.surf, T.cum], -1).reshape(NZ, NM, len(T.logA), 2 * NE)], -1)[:, :, ages]
+    assert alive.sum() > 0 and np.array_equal(na[alive], raw[alive]), "table values at the node ages of living grid stars"

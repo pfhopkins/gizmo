@@ -23,14 +23,13 @@ by path, native byte order, attributes excluded), recomputed by `src/galaxy_sf/s
 
 The loader (one copy of the age-resolved tables per node in MPI shared memory) and its lookups are checked by a
 standalone build of `src/galaxy_sf/stellar_evolution_tables.cc` (`unit/`, like the helmholtz unit test), which evaluates
-every lookup on a fixed grid of 64 masses x 8 metallicities x 7 ages (226,843 values) on 2 ranks:
-4. at the grid nodes the 2D tables come back exactly (compared with the HDF5 datasets); the pre-SN mass (dataset) equals the
-   remnant plus the SN element ejecta (exploding stars) or the AGB element ejecta (white dwarfs) to 1e-12; the lifetime
-   falls with mass above 2 Msun; every value of a stored sample (`unit/lookup_reference.txt`, every 61st value)
-   agrees with the reference implementation (built the same way) to 1e-12
-   relative; both ranks give the same values.
-The band luminosities of the gravity-tree sources are checked the same way (`.bands` output, `unit/lookup_reference_bands.txt`).
-So is the bolometric luminosity of the radiation pressure (`.bol`, `unit/lookup_reference_bol.txt`).
-The ionising photon rate and luminosity of the HII-region sources are checked the same way (`.ion` output, `unit/lookup_reference_ion.txt`).
+every lookup on a fixed grid of 64 masses x 8 metallicities x 7 ages on 2 ranks, and checks it against the installed tables
+file itself, so the test holds for any tables version and stores no values:
+4. at the grid nodes the tables come back exactly (lifetime, remnant mass, PMS time, SN and AGB element ejecta; wind speed,
+   surface abundances and cumulative wind at 13 table ages of every living grid star; Type Ia yields at every metallicity);
+   every value on and between the nodes, including the band, bolometric and ionising luminosities, agrees to 1e-12 relative
+   with `table_lookups.py`, an independent evaluation of the same interpolation rules on the HDF5 files; the pre-SN mass
+   (dataset) equals the remnant plus the SN element ejecta (exploding stars) or the AGB element ejecta (white dwarfs) to
+   1e-12; the lifetime falls with mass above 2 Msun; both ranks give the same values.
 The tables themselves are not monotone in lifetime below 2 Msun (around 0.09, 0.35 and 1.8-1.9 Msun); that is a
 property of the stella-tables build, not of the lookups.
