@@ -79,22 +79,8 @@ void force_drift_node(int no, integertime time1);
 /*! Host-vs-device routing of the gravity walk: yes when this rank has fewer active
  *  candidates than the gravity-walk offload count (GPU_OFFLOAD_GRAVITY_WALK, set by
  *  GravityHostWalkBelowActive or derived from GPUTreeOffloadMinCount). A count policy only;
- *  work-aware heavy-straggler GPU offload (GravityHostWalkMaxWork) is layered in
- *  gpu_gravtree_walk_primary(). The dynamic tree update routes on its own count and guard
- *  in force_update_tree. */
+ *  the dynamic tree update routes on its own count and guard in force_update_tree. */
 int gravity_walk_route_to_host(long long n_local_active);
-
-/* Per-particle last-walk gravity interaction predictor (pure host DRAM sidecar, 0 B device HBM,
- * 0 B retained on host backends or when GravityHostWalkMaxWork == 0 or resolved gravity host-walk
- * threshold == 0). Sized during already-global whole-tree phases (force_treebuild, restart load),
- * invalidated in O(1) via 32-bit epoch bump on particle layout/index changes
- * (domain_particle_layout_changed, rearrange_particle_sequence, restart load), and released at
- * shutdown (gizmo_kokkos_finalize). */
-void gravity_last_ninter_invalidate(void);
-void gravity_last_ninter_free(void);
-void gravity_last_ninter_prepare(int nslots);
-void gravity_last_ninter_record(int target, int n_interactions);
-unsigned int gravity_last_ninter_get(int target);
 
 /*! Time at which a host lazy node drift was last actually performed on this rank
  *  (-1 = never). The device node-drift sweep skips nodes already at its target time, so

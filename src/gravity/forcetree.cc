@@ -20,7 +20,6 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
 #include "../mesh/source_reach_map.h"  /* symmetric export routing, built when its measured-cost gate wants it */
-#include "../mesh/mode_b_local_walker.h" /* ModeBHostTreeView hooks */
 #include "../core/timestep_functions.h" /* Hermite source eligibility + prediction, inline (a cross-TU call here costs ~16% of the walk) */
 #ifdef SUBFIND
 #include "../structure/subfind/subfind.h"
@@ -812,7 +811,6 @@ let_build_attempt:
             if(pseudo_ok && gpu_topnode_moment_resum() != 0) {endrun(90000074); pseudo_ok = 0;}
         }
         g_force_treebuild_generation++;   /* topology + Father[] + node structure changed: before the map build, which reads the top-leaf map cached per generation */
-        if(!not_whole_tree_any && pseudo_ok) {mode_b_host_tree_build(); gravity_last_ninter_prepare(All.TreeParticleSlots);}
         source_reach_map_build(!not_whole_tree_any && pseudo_ok);   /* needs every rank's top-leaf bounds, just exchanged */
         if(building_gravity_tree && !not_whole_tree_any && foreign_needed > remembered_foreign_slots)
         {
@@ -2950,9 +2948,6 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
     const int pred_is_first_step = 0;
 #endif
 
-    const ModeBHostTreeView *hv_next = mode_b_host_tree_view_if_ready();
-    const int *nextnode_host = (hv_next && hv_next->nextnode) ? hv_next->nextnode : Nextnode;
-
     while(1)
     {
         /* one place evaluates the run: when it is full, and once more when the traversal ends */
@@ -3050,7 +3045,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                 DataNodeList[exportindex[task]].NodeList[exportnodecount[task]++] =
                 DomainNodeIndex[no - (treeBase + maxNodes + maxForeignNodes)];
                 if(exportnodecount[task] < NODELISTLENGTH) {DataNodeList[exportindex[task]].NodeList[exportnodecount[task]] = -1;}
-                no = nextnode_host[treeSlots + (no - treeBase - maxNodes - maxForeignNodes)];
+                no = Nextnode[treeSlots + (no - treeBase - maxNodes - maxForeignNodes)];
                 continue;
             }
             /* ok we have an internal node on the local processor, need to decide if we open it and go further or keep it */
@@ -3222,7 +3217,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 
         /* advance for used nodes: note this used to be above, now handled down here so we can use the 'no/nop' structures above */
         if(no < treeSlots) {
-            no = nextnode_host[no];
+            no = Nextnode[no];
         } else {
             no = nop->u.d.sibling;
         }
@@ -3368,9 +3363,6 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
     pos = P[target].Pos;
     aold = All.ErrTolForceAcc * P[target].OldAcc;
 
-    const ModeBHostTreeView *hv_next = mode_b_host_tree_view_if_ready();
-    const int *nextnode_host = (hv_next && hv_next->nextnode) ? hv_next->nextnode : Nextnode;
-
     no = All.TreeNodeIndexBase;        /* root node */
 
     while(no >= 0)   /* outer loop runs once: the mode-1 imported-NodeList iteration is retired */
@@ -3452,7 +3444,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                     DataNodeList[exportindex[task]].NodeList[exportnodecount[task]++] = DomainNodeIndex[no - (All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes)];
 
                     if(exportnodecount[task] < NODELISTLENGTH) {DataNodeList[exportindex[task]].NodeList[exportnodecount[task]] = -1;}
-                    no = nextnode_host[All.TreeParticleSlots + (no - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];
+                    no = Nextnode[All.TreeParticleSlots + (no - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];
                     continue;
                 }
 
@@ -3494,7 +3486,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
             GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
 
             if(no < All.TreeParticleSlots)
-            {no = nextnode_host[no];}
+            {no = Nextnode[no];}
             else            /* we have an internal node. Need to check opening criterion */
             {
                 openflag = 0;

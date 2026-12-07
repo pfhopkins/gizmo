@@ -129,21 +129,19 @@ static inline int particle_may_pass(int j,
                                             w, w, w, reach, reach * reach);
 }
 
-/* Sphere-vs-AABB pruning test using a caller-supplied (possibly read-only predicted)
- * node box side length `node_len`. Returns 1 if the sphere of radius R centered at
- * pos overlaps the AABB defined by node center + 0.5*node_len.
+/* Sphere-vs-AABB pruning test. Returns 1 if the sphere of radius R
+ * centered at pos overlaps the AABB defined by node center + half-len.
  * Uses NEAREST_XYZ for periodic minimum image. */
-static inline int sphere_aabb_overlap_len(const double pos[3],
-                                          const struct NODE *nop,
-                                          double node_len,
-                                          double R)
+static inline int sphere_aabb_overlap(const double pos[3],
+                                      const struct NODE *nop,
+                                      double R)
 {
     /* Node open test.  Both the box wrap (including the shearing-box straddle
      * case) and the legacy acceptance geometry live in the shared predicate, so
      * this walk and the BVH/tile walks cannot drift apart.  A cube's
      * circumradius is 0.866*len, so the shared per-axis-half-width form
      * reproduces the legacy node bound exactly. */
-    const double hw = 0.5 * node_len;
+    const double hw = 0.5 * (double)nop->len;
     return gx_extended_overlap_wrap_and_test((double)nop->center[0] - pos[0],
                                              (double)nop->center[1] - pos[1],
                                              (double)nop->center[2] - pos[2],
@@ -171,63 +169,17 @@ static inline int sphere_aabb_overlap_len(const double pos[3],
  * candidates filter at the leaf); under-search is a correctness bug. */
 static constexpr double MODE_B_NODE_H_SLACK = 0.0;  /* no node-open drift slack; legacy has none (relies on force_update_hmax cadence + 0.866*len node term) */
 
-/* Read-only node box-length and SYMMETRIC per-type radius prediction at ti_now.
- *
- * Phase invariant: no concurrent node writer overlaps mode_b_walk_impl() (tree
- * builds, force_update_tree, force_update_hmax, and serial drifts run in disjoint
- * phases). Reading Ti_current via tree_node_ti_current_acquire() preserves the
- * release-store publication contract of any prior force_drift_node().
- *
- * Matches force_drift_node() / node_motion_advance() / node_hmax_drift() without
- * taking drift locks, writing device-resident Nodes[]/Extnodes[] over NVLink-C2C,
- * raising host_lazy_drift_ti, or dirtying the device SoA mirror: node_motion_fold_kick()
- * never alters center, len, vmax, divVmax, or hmax_per_type[]. */
-static inline void mode_b_predict_node_bounds(int no,
-                                              integertime ti_now,
-                                              int oneway,
-                                              unsigned int type_mask,
-                                              double j_reach_scale,
-                                              integertime *last_ti,
-                                              double *last_dt_widen,
-                                              double *len_out,
-                                              double *node_h_out)
+static inline double mode_b_node_symmetric_radius(int no,
+                                                  unsigned int type_mask,
+                                                  double j_reach_scale)
 {
-    const integertime node_ti = tree_node_ti_current_acquire(no);
-    double len_now = (double) Nodes[no].len;
-    double dt_widen = 0.0;
-    if(node_ti != ti_now) {
-        if(node_ti != *last_ti) {
-            *last_ti = node_ti;
-            *last_dt_widen = get_drift_factor_undilated(node_ti, ti_now);
-        }
-        dt_widen = *last_dt_widen;
-        len_now = (double)(MyFloat)(len_now + TREE_NODE_WIDENING_DELTA((double)Extnodes[no].vmax, dt_widen));
-    }
-    *len_out = len_now;
-    if(oneway) {
-        *node_h_out = 0.0;
-        return;
-    }
-    const double max_kr = (double) All.MaxKernelRadius;
-    const double divvmax = (node_ti != ti_now) ? (double) Extnodes[no].divVmax : 0.0;
     double rmax = 0.0;
-    int invalid = 0;
     for(int t = 0; t < 6; t++) {
         if(!(type_mask & (1u << t))) continue;
-        double v = (double) Extnodes[no].hmax_per_type[t];
-        if(node_ti != ti_now) {
-            if(!(v >= 0.0)) { invalid = 1; v = max_kr; }
-            else if(v > 0.0) { v = (double)(MyFloat) aggregate_radius_bound(v, divvmax, dt_widen, max_kr, &invalid); }
-        }
+        double v = (double)Extnodes[no].hmax_per_type[t];
         if(v > rmax) rmax = v;
     }
-    if(invalid) {
-        printf("Task=%d node %d: its kernel-length bounds could not be grown (divVmax=%g over dt=%g); set to the ceiling\n",
-               ThisTask, no, divvmax, dt_widen);
-        fflush(stdout);
-        endrun(90000103);
-    }
-    *node_h_out = rmax * (1.0 + MODE_B_NODE_H_SLACK) * j_reach_scale;
+    return rmax * (1.0 + MODE_B_NODE_H_SLACK) * j_reach_scale;
 }
 
 /* SYMMETRIC node-open reach: a SINGLE per-type band for BOTH candidate traversal
@@ -335,8 +287,6 @@ static void mode_b_walk_impl(const double pos[3],
     const struct DriftKickTableView drift_tables = drift_kick_table_view_host();
     /* A symmetric export decision consults the source-reach map, keyed by the query's own top leaf. */
     const int reach_map_leaf = (export_out && !oneway) ? source_reach_map_query_leaf(pos) : -1;
-    integertime last_node_ti = ti_now;
-    double last_dt_widen = 0.0;
 
     int no = start_no;
 
@@ -360,15 +310,19 @@ static void mode_b_walk_impl(const double pos[3],
             /* Receiver (legacy mode==1): re-entering the top-level tree means
              * the exported branch is done. */
             if(stop_at_toplevel && (nop->u.d.bitflags & (1 << BITFLAG_TOPLEVEL))) return;
-            /* Read-only prediction of box length and (for SYMMETRIC) per-type bands at ti_now. */
-            double node_len = 0.0, node_h = 0.0;
-            mode_b_predict_node_bounds(no, ti_now, oneway, type_mask, j_reach_scale,
-                                       &last_node_ti, &last_dt_widen, &node_len, &node_h);
+            /* Drift if stale, then prune (force_node_drift_sync.h: acquire fast path, per-node lock). */
+            tree_node_bring_current(no, All.Ti_Current);
             /* Single open predicate for traversal AND export: the per-type band
              * for SYMMETRIC (dominant + cross-rank-fresh -> bounds every loop's
              * remote reach), h_q for ONEWAY.  No scalar/per-type dual path. */
-            const double R_open = (!oneway && node_h > h_q) ? node_h : h_q;
-            int do_open = sphere_aabb_overlap_len(pos, nop, node_len, R_open);
+            double R_open;
+            if(oneway) {
+                R_open = h_q;
+            } else {
+                const double node_h = mode_b_node_symmetric_radius(no, type_mask, j_reach_scale);
+                R_open = (node_h > h_q) ? node_h : h_q;
+            }
+            int do_open = sphere_aabb_overlap(pos, nop, R_open);
             /* SENDER export event (legacy pseudo-hit equivalence): the walk OPENED
              * a remote-owned TOPLEAF. Legacy would descend to its pseudo child
              * (export + skip); post-LET that child may be the imported foreign
@@ -432,11 +386,9 @@ static void mode_b_walk_impl(const double pos[3],
                     if(!oneway) {   /* re-test at the topleaf's OWN box + per-type reach */
                         const int tl_node = DomainNodeIndex[leaf];
                         if(tl_node >= tree_base && tl_node < pseudo_start) {
-                            double tl_len = 0.0, node_h = 0.0;
-                            mode_b_predict_node_bounds(tl_node, ti_now, /*oneway=*/0, type_mask, j_reach_scale,
-                                                       &last_node_ti, &last_dt_widen, &tl_len, &node_h);
+                            const double node_h = mode_b_node_symmetric_radius(tl_node, type_mask, j_reach_scale);
                             const double R_exp_tl = (node_h > h_q) ? node_h : h_q;
-                            do_export = sphere_aabb_overlap_len(pos, &Nodes[tl_node], tl_len, R_exp_tl);
+                            do_export = sphere_aabb_overlap(pos, &Nodes[tl_node], R_exp_tl);
                             if(do_export && source_reach_map_verdict(reach_map_leaf, leaf, tl_node, pos, h_q, type_mask, j_reach_scale) == 0) {do_export = 0;}
                         }
                     }
