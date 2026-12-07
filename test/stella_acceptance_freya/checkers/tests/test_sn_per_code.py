@@ -1212,6 +1212,53 @@ class BirthMetallicityAndRemnantCorner(unittest.TestCase):
         self.assertFalse(slot4, 'no snapshot means slot 4 is not known to exist')
         self.assertTrue('h5py not importable' in how or 'no snapshot' in how, how)
 
+    def test_column_29_keeps_a_zero_metallicity_and_rejects_the_sentinel(self):
+        """Columns 27-29 (Uli, 2026-12-07). The -1 sentinel must read as ABSENT, and Z = 0.0
+        must read as PRESENT -- it is falsy, and that trap already dropped every Z = 0 star out
+        of the snapshot join once. A Z = 0 birth is the case the spawn fix exists for.
+        """
+        r = row(mstar=20.0) + [0.0] * 3
+        r[S.C_MTRIG], r[S.C_MBIRTH], r[S.C_ZB] = 19.5, 19.8, 0.0
+        self.assertEqual(S.logged_death_values(r), (19.5, 19.8, 0.0))
+        r[S.C_ZB] = -1.0                                  # no stellar tables
+        self.assertEqual(S.logged_death_values(r)[2], None)
+        r[S.C_MTRIG] = r[S.C_MBIRTH] = -1.0               # a Type Ia row
+        self.assertEqual(S.logged_death_values(r)[:2], (None, None))
+        short = row(mstar=20.0)                           # an older 26-column log
+        self.assertEqual(S.logged_death_values(short), (None, None, None))
+
+    def test_column_27_makes_the_row_exact_so_a_miss_is_a_failure(self):
+        """With M_death logged there is no bracket to forgive a miss: the row either closes at
+        tol or FAILS. Before the column, a miss inside [M_preSN, m_star] could only be reported
+        UNVERIFIED, because the unlogged wind-flush residual could explain it.
+        """
+        good = row(sid=1, mstar=20.0) + [0.0] * 3
+        good[S.C_MTRIG], good[S.C_MBIRTH], good[S.C_ZB] = 20.0, 20.0, 0.014
+        fsum = S.interp2d_rt_aware(20.0, 0.014, M_INIT, Z_AXIS, FNODES, REMNANT)
+        good[S.C_MEJ] = fsum * 20.0
+        find, _, _ = S.check_ejecta_mass([good], Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+                                         fnodes=FNODES, remnant=REMNANT, slot4_exists=True)
+        self.assertEqual([k for k, _ in find], ['note'], find)
+        self.assertIn('FROM COLUMN 27', find[0][1])
+        bad = list(good)
+        bad[S.C_MEJ] = fsum * 20.0 * 1.05                 # 5% out
+        find, _, _ = S.check_ejecta_mass([bad], Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+                                         fnodes=FNODES, remnant=REMNANT, slot4_exists=True)
+        self.assertEqual([k for k, _ in find], ['fail'], find)
+
+    def test_a_trigger_mass_above_the_birth_mass_is_a_failure(self):
+        """Column 28 is a free cross-check: no star can hold more at death than it was born
+        with, so column 27 > column 28 means the writer or the closure is wrong.
+        """
+        r = row(sid=2, mstar=20.0) + [0.0] * 3
+        r[S.C_MTRIG], r[S.C_MBIRTH], r[S.C_ZB] = 20.5, 20.0, 0.014
+        fsum = S.interp2d_rt_aware(20.0, 0.014, M_INIT, Z_AXIS, FNODES, REMNANT)
+        r[S.C_MEJ] = fsum * 20.5                          # self-consistent with the bad trigger
+        find, _, _ = S.check_ejecta_mass([r], Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+                                         fnodes=FNODES, remnant=REMNANT, slot4_exists=True)
+        self.assertEqual([k for k, _ in find], ['fail'], find)
+        self.assertIn('EXCEEDS the particle birth mass', find[0][1])
+
     def test_a_zero_birth_metallicity_is_kept_not_dropped(self):
         """Orion, finding (a): Z = 0.0 is a legitimate measured value AND it is falsy, so a
         `if v[1]` filter silently dropped every zero-metallicity star, which then fell back to
