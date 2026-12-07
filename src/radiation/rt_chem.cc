@@ -354,7 +354,7 @@ void rt_update_chemistry(void)
          * The device path above still stages, because there the compaction is what
          * puts the elements somewhere the kernel can read. */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic)
+#pragma omp parallel for schedule(dynamic, 64)
 #endif
         for(int j = 0; j < N_active; j++)
         {

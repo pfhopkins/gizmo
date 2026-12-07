@@ -1005,7 +1005,7 @@ void transport_subcycle_kick(int transport_sub)
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
     for(int _a = 0; _a < n_act; _a++) {
         int i = gizmo_sym_active_indices[_a];
@@ -1024,7 +1024,7 @@ void transport_subcycle_kick(int transport_sub)
      * count, so tiny active sets do not pay to start the threads. */
     const int n_act = (int)ActiveParticleList.size();
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
     for(int _a = 0; _a < n_act; _a++) {
         int idx = ActiveParticleList[_a];

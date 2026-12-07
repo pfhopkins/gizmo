@@ -1948,51 +1948,151 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
            already current to this time, so nothing it leaves out can have moved. */
         if(rec && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
     }
-    /* The transport below is collective, and so is the caller's fallback (a
-       cleanup + re-import): every rank refreshes or none does. Also agree
-       collectively on filtered vs unfiltered in the same allreduce (zero extra
-       collectives). */
-    int flags_local[2] = {(rc != GHOST_REFRESH_OK) ? 1 : 0, (rec && pred) ? 0 : 1};
-    int flags_global[2] = {flags_local[0], flags_local[1]};
-    MPI_Allreduce(flags_local, flags_global, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-    if(flags_global[0]) {return (rc != GHOST_REFRESH_OK) ? rc : GHOST_REFRESH_FAIL_ON_PEER;}
-
-    if(flags_global[1] == 0) {
-        static std::vector<int> sub_send_count, sub_send_disp, sub_recv_count, sub_recv_disp;
-        static std::vector<int> sub_send_home_idx, sub_recv_target_slots;
-        sub_send_count.assign((size_t)NTask, 0); sub_send_disp.assign((size_t)NTask, 0);
-        sub_recv_count.assign((size_t)NTask, 0); sub_recv_disp.assign((size_t)NTask, 0);
-        sub_send_home_idx.clear(); sub_recv_target_slots.clear();
-        int send_sub_tot = 0, recv_sub_tot = 0;
-        for(int t = 0; t < NTask; t++) {
-            sub_send_disp[(size_t)t] = send_sub_tot;
-            const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
-            for(int k = 0; k < sc; k++) {
-                const int j = ghost_send_home_idx[sd + k];
-                if(j >= 0 && pred(j, pred_ctx)) {sub_send_home_idx.push_back(j); sub_send_count[(size_t)t]++; send_sub_tot++;}
+    /* Prepare filtered lists locally BEFORE the single unconditional status/capacity
+       MPI_Allreduce when rec != NULL and local guards passed, so single-round compact
+       refreshes (the 99.99% sub-step hot path) pay ONE collective instead of THREE
+       and skip redundant drift certification (g_ghost_pool_current_ti == All.Ti_Current
+       is already verified above for rec != NULL). */
+    static std::vector<int> sub_send_count, sub_send_disp, sub_recv_count, sub_recv_disp;
+    static std::vector<int> sub_send_home_idx, sub_recv_target_slots;
+    int send_tot_eff = 0, recv_tot_eff = 0;
+    int fits_one_round = 0, has_data = 0;
+    if(rc == GHOST_REFRESH_OK && rec != NULL) {
+        if(pred != NULL) {
+            sub_send_count.assign((size_t)NTask, 0); sub_send_disp.assign((size_t)NTask, 0);
+            sub_recv_count.assign((size_t)NTask, 0); sub_recv_disp.assign((size_t)NTask, 0);
+            sub_send_home_idx.clear(); sub_recv_target_slots.clear();
+            int send_sub_tot = 0, recv_sub_tot = 0;
+            for(int t = 0; t < NTask; t++) {
+                sub_send_disp[(size_t)t] = send_sub_tot;
+                const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
+                for(int k = 0; k < sc; k++) {
+                    const int j = ghost_send_home_idx[sd + k];
+                    if(j >= 0 && pred(j, pred_ctx)) {sub_send_home_idx.push_back(j); sub_send_count[(size_t)t]++; send_sub_tot++;}
+                }
+                sub_recv_disp[(size_t)t] = recv_sub_tot;
+                const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
+                for(int k = 0; k < rc_t; k++) {
+                    const int g_slot = NumPart_before_ghost + rd + k;
+                    if(pred(g_slot, pred_ctx)) {sub_recv_target_slots.push_back(g_slot); sub_recv_count[(size_t)t]++; recv_sub_tot++;}
+                }
             }
-            sub_recv_disp[(size_t)t] = recv_sub_tot;
-            const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
-            for(int k = 0; k < rc_t; k++) {
-                const int g_slot = NumPart_before_ghost + rd + k;
-                if(pred(g_slot, pred_ctx)) {sub_recv_target_slots.push_back(g_slot); sub_recv_count[(size_t)t]++; recv_sub_tot++;}
+            send_tot_eff = send_sub_tot;
+            recv_tot_eff = recv_sub_tot;
+        } else {
+            send_tot_eff = ghost_send_home_count;
+            recv_tot_eff = NumGhostParticles;
+        }
+        has_data = (send_tot_eff > 0 || recv_tot_eff > 0) ? 1 : 0;
+        const size_t rb = rec->bytes;
+        const size_t send_slots = (size_t)(send_tot_eff > 0 ? send_tot_eff : 1);
+        const size_t recv_slots = (size_t)(recv_tot_eff > 0 ? recv_tot_eff : 1);
+        const size_t max_sz = (size_t)-1;
+        if(rb > 0 && send_slots <= max_sz / rb && recv_slots <= max_sz / rb) {
+            const size_t b_send = gizmo_mymalloc_rounded_size(send_slots * rb);
+            const size_t b_recv = gizmo_mymalloc_rounded_size(recv_slots * rb);
+            if(b_send <= max_sz - b_recv) {
+                const size_t need_bytes = b_send + b_recv;
+                if(need_bytes <= (size_t)FreeBytes / 2 && gizmo_alloc_fits_this_rank(need_bytes, 2)) {
+                    fits_one_round = 1;
+                }
             }
         }
-        const int send_list_current = (send_sub_tot > 0) ? gx_certify_send_list_current(sub_send_home_idx.data(), send_sub_tot, All.Ti_Current) : 0;
+    }
+
+    /* Every rank enters this single unconditional collective. Its global result
+       exclusively selects: error return, empty return, 1-round compact fast path,
+       or the general multi-round gx_pack_and_forward_particle_exchange fallback. */
+    int flags_local[5] = {
+        (rc != GHOST_REFRESH_OK) ? 1 : 0,   /* [0]: any rank failed guard */
+        (rec && pred) ? 0 : 1,              /* [1]: any rank unfiltered or non-compact */
+        (rec && fits_one_round) ? 0 : 1,    /* [2]: any rank cannot take 1-round compact fast path */
+        has_data,                           /* [3]: any rank has slots to send/recv */
+        (rec && pred) ? 1 : 0               /* [4]: any rank passed pred (detects mixed pred/!pred) */
+    };
+    int flags_global[5] = {0, 0, 0, 0, 0};
+    MPI_Allreduce(flags_local, flags_global, 5, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(flags_global[0]) {return (rc != GHOST_REFRESH_OK) ? rc : GHOST_REFRESH_FAIL_ON_PEER;}
+
+    /* 1-round compact fast path: globally uniform rec != NULL, globally uniform pred vs !pred,
+       and every rank fits both staging buffers inside half of FreeBytes. */
+    const int uniform_filter = (flags_global[1] == 0) || (flags_global[4] == 0);
+    if(flags_global[2] == 0 && uniform_filter) {
+        if(flags_global[3] == 0) {
+            ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+            return GHOST_REFRESH_OK;
+        }
+        const int use_filtered = (flags_global[1] == 0) ? 1 : 0;
+        const int *sc_arr = use_filtered ? sub_send_count.data() : ghost_wb_send_count;
+        const int *sd_arr = use_filtered ? sub_send_disp.data()  : ghost_wb_send_disp;
+        const int *rc_arr = use_filtered ? sub_recv_count.data() : ghost_wb_recv_count;
+        const int *rd_arr = use_filtered ? sub_recv_disp.data()  : ghost_wb_recv_disp;
+        const int *s_home = use_filtered ? (sub_send_home_idx.empty() ? NULL : sub_send_home_idx.data()) : ghost_send_home_idx;
+        const int *r_slots = use_filtered ? (sub_recv_target_slots.empty() ? NULL : sub_recv_target_slots.data()) : NULL;
+
+        const size_t rb = rec->bytes;
+        char *send_rec = (char *) mymalloc("gx_fwd_sR", (size_t)(send_tot_eff > 0 ? send_tot_eff : 1) * rb);
+#ifdef _OPENMP
+#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, send_tot_eff))
+#endif
+        for(int t = 0; t < NTask; t++) {
+            const int sc_t = sc_arr[t];
+            if(sc_t <= 0) {continue;}
+            const int sd_t = sd_arr[t];
+            const int *home = s_home + sd_t;
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for(int k = 0; k < sc_t; k++) {
+                const int j = home[k];
+                char *dst = send_rec + (size_t)(sd_t + k) * rb;
+                if(j < 0) {memset(dst, 0, rb); continue;}
+                rec->pack(j, dst);
+            }
+        }
+        char *recv_rec = (char *) mymalloc("gx_fwd_rR", (size_t)(recv_tot_eff > 0 ? recv_tot_eff : 1) * rb);
+        gizmo_mpi_alltoallv_typed(send_rec, sc_arr, sd_arr,
+                                  recv_rec, rc_arr, rd_arr, rb, MPI_COMM_WORLD);
+        const int slot_base = NumPart_before_ghost;
+#ifdef _OPENMP
+#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, recv_tot_eff))
+#endif
+        for(int t = 0; t < NTask; t++) {
+            const int rc_t = rc_arr[t];
+            if(rc_t <= 0) {continue;}
+            const int rd_t = rd_arr[t];
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for(int k = 0; k < rc_t; k++) {
+                const int dst_slot = r_slots ? r_slots[rd_t + k] : (slot_base + rd_t + k);
+                rec->unpack(dst_slot, recv_rec + (size_t)(rd_t + k) * rb);
+            }
+        }
+        myfree(recv_rec);
+        myfree(send_rec);
+        ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+        return GHOST_REFRESH_OK;
+    }
+
+    if(flags_global[1] == 0) {
+        /* Multi-round filtered compact fallback: sub_* already built above; rec != NULL so
+           g_ghost_pool_current_ti == All.Ti_Current already holds on every rank. */
         gx_pack_and_forward_particle_exchange(sub_send_home_idx.empty() ? NULL : sub_send_home_idx.data(),
                                               sub_send_count.data(), sub_send_disp.data(),
                                               &P[NumPart_before_ghost], &CellP[NumPart_before_ghost],
                                               sub_recv_count.data(), sub_recv_disp.data(),
                                               rec, sub_recv_target_slots.empty() ? NULL : sub_recv_target_slots.data());
-        if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
         ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
         return GHOST_REFRESH_OK;
     }
 
     int ns = ghost_send_home_count;
     /* Re-pack current owner values via the SAME transport import uses, in the SAME
-       send order (ghost_send_home_idx) that produced this pool. */
-    const int send_list_current = gx_certify_send_list_current(ghost_send_home_idx, ns, All.Ti_Current);
+       send order (ghost_send_home_idx) that produced this pool.
+       Skip drift certification on compact refreshes (rec != NULL), where line 1949 already
+       verified g_ghost_pool_current_ti == All.Ti_Current. */
+    const int send_list_current = rec ? 0 : gx_certify_send_list_current(ghost_send_home_idx, ns, All.Ti_Current);
     /* Replay ONLY the forward transport, overwriting the EXISTING ghost slots at
        [NumPart_before_ghost, NumPart). Slots land at identical offsets by
        construction, so ghost_home_rank/index maps + any built CSR stay valid. */
