@@ -247,9 +247,10 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
    bad-stop request (NO MPI call) -> first-set-wins flag drained by the next
    all-rank controlled-stop poll, which unwinds to a clean finalize. Evaluate x
    exactly once.  */
+extern void gizmo_kokkos_finalize(void);
 #define endrun(x) do { \
     int gizmo_endrun_code = (x); \
-    if(gizmo_endrun_code == 0) { MPI_Finalize(); exit(0); } \
+    if(gizmo_endrun_code == 0) { gizmo_kokkos_finalize(); MPI_Finalize(); exit(0); } \
     else { \
         char termbuf[MAX_PATH_BUFFERSIZE_TOUSE]; \
         snprintf(termbuf, MAX_PATH_BUFFERSIZE_TOUSE, "ENDRUN issued on task=%d, function '%s()', file '%s', line %d: error level %d", ThisTask, __FUNCTION__, __FILE__, __LINE__, gizmo_endrun_code); \
