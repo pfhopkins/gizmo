@@ -3337,7 +3337,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
             const struct grav_walk_scratch_plan sp = grav_walk_scratch_plan_for(n_strag, 1);
             const size_t pos_off = grav_walk_scratch_align(sp.bytes, alignof(int));
             const size_t slab_bytes = pos_off + (size_t) n_strag * sizeof(int);
-            char *strag_slab = (char *) gizmo_gpu_alloc_shared_cached(slab_bytes, "grav_straggler_slab");
+            char *strag_slab = (char *) gizmo_gpu_alloc_shared(slab_bytes, "grav_straggler_slab");
             int n_coop_failed = 0;
             if(strag_slab) {
                 Vec3<double> *s_acc    = (Vec3<double> *) (strag_slab + sp.acc);
@@ -3402,7 +3402,7 @@ extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
                     Kokkos::fence("grav_straggler_mark_replay");
                     n_coop_failed = n_compact;
                 }
-                gizmo_gpu_free_shared_cached(strag_slab);
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(strag_slab);
             } else {
                 Kokkos::parallel_reduce("grav_straggler_oom_replay", Kokkos::RangePolicy<>(0, num_active),
                     KOKKOS_LAMBDA(const int a, int &nfail) {
