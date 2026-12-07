@@ -289,6 +289,11 @@ KOKKOS_LDFLAGS  = -L$(OLCF_KOKKOS_ROOT)/lib64 -Wl,-rpath,$(OLCF_KOKKOS_ROOT)/lib
 KOKKOS_LIBS     = -lkokkoscore -lkokkoscontainers
 GPU_CXX     = hipcc --std=c++17
 GPU_CFLAGS  = $(KOKKOS_CPPFLAGS) $(KOKKOS_CXXFLAGS)
+## AMD Clang 20 (ROCm 7.0.2, gfx90a) RegAllocGreedy/SplitKit can spill a VGPR
+## pointer to an AGPR inside a divergent branch and reload it after reconvergence
+## in cooling.cc (HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION 0x29). RABasic
+## disables cross-block live-range splitting for this TU without affecting others.
+COOLING_GPU_CFLAGS = -mllvm -vgpr-regalloc=basic
 GPU_LDFLAGS = $(KOKKOS_LDFLAGS) -Wl,-rpath,$(CRAY_LD_LIBRARY_PATH)   # run path: see the note above
 MKL_INCL =
 MKL_LIBS =
@@ -1399,7 +1404,7 @@ $(EXEC): $(OBJS) $(GPU_OBJS)
 ## GPU_CFLAGS carries the Kokkos include/feature flags populated by Makefile.kokkos.
 GPU_CC = $(if $(GPU_CXX),$(GPU_CXX),$(CXX))
 cooling/cooling.o: cooling/cooling.cc $(INCL) $(CONFIG) compile_time_info.cc
-	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) $(COOLING_GPU_CFLAGS) -c $< -o $@
 eos/eos.o: eos/eos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 nuclear/nuclear.o: nuclear/nuclear.cc nuclear/nuclear_physics_functions.h $(INCL) $(CONFIG) compile_time_info.cc

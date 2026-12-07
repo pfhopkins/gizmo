@@ -1251,9 +1251,10 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s)", timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "");
     cpu_charge(CPU_DOMAIN, measure_time());
 
-    /* Key == PersistentKey is already maintained in lockstep across domain_exchange()
-     * (compaction, non-gas shift, and received keys), so no post-exchange recompute is needed. */
-    Key = NULL; /* no longer valid as a mymalloc pointer */
+    /* Key aliases PersistentKey (bound at entry) and is maintained in lockstep across
+     * domain_exchange(); PersistentKey is private to domain.cc and recomputed from
+     * domain_peano_key() at the start of every domain_Decomposition_light(). */
+    Key = NULL; /* detach alias after exchange */
 
     force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
     gizmo_exit_bad_stop_if_requested("domain:treeallocate_light"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */

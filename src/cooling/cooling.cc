@@ -516,8 +516,8 @@ void cooling_parent_routine(void)
 
     const Kokkos::DefaultExecutionSpace exec;
     const struct EosTableView eos_tables = eos_tables_view();
-    /* Construct fence label before queueing GPU work so label allocation cannot throw
-     * after kernels/copies are already in flight on the execution space. */
+    /* Pre-construct the std::string label required by Kokkos::ExecutionSpace::fence(const std::string&)
+     * before queueing GPU work so allocation cannot throw while kernels/copies are in flight. */
     std::string cool_fence_label;
     if(N_active > 0) {
         try { cool_fence_label = pipe_host ? "cool_pipe" : "cool_batch"; }
@@ -528,10 +528,33 @@ void cooling_parent_routine(void)
             N_active = 0;
         }
     }
+    auto peek_gpu_launch_error = [](const char *tag, char *err_buf, size_t err_cap,
+                                    const char **failed_tag_out) -> int {
+#if defined(__CUDACC__)
+        const cudaError_t err = cudaPeekAtLastError();
+        if(err != cudaSuccess) {
+            if(failed_tag_out) {*failed_tag_out = tag;}
+            snprintf(err_buf, err_cap, "cooling: kernel '%s' launch refused: %s",
+                     tag, cudaGetErrorString(err));
+            return 0;
+        }
+#elif defined(__HIPCC__)
+        const hipError_t err = hipPeekAtLastError();
+        if(err != hipSuccess) {
+            if(failed_tag_out) {*failed_tag_out = tag;}
+            snprintf(err_buf, err_cap, "cooling: kernel '%s' launch refused: %s",
+                     tag, hipGetErrorString(err));
+            return 0;
+        }
+#else
+        (void)tag; (void)err_buf; (void)err_cap; (void)failed_tag_out;
+#endif
+        return 1;
+    };
     /* Returns 1 when both kernels submitted cleanly, 0 on launch exception or runtime
      * launch error (preserving any exception detail in err_buf while alive so cooling
      * routes recoverable launch refusals through the collective controlled-stop path). */
-    auto launch_cooling_pair_async = [](const Kokkos::DefaultExecutionSpace &ex, int count,
+    auto launch_cooling_pair_async = [&peek_gpu_launch_error](const Kokkos::DefaultExecutionSpace &ex, int count,
                                         struct particle_data *kp, struct gas_cell_data *kc,
                                         const int *kmap, double *kdt, struct EosTableView eos_tab,
                                         char *err_buf, size_t err_cap, const char **failed_tag_out) -> int {
@@ -545,21 +568,7 @@ void cooling_parent_routine(void)
             snprintf(err_buf, err_cap, "cooling: kernel 'cooling_loop' launch failed: %s", e.what());
             return 0;
         }
-#if defined(__CUDACC__)
-        if(cudaPeekAtLastError() != cudaSuccess) {
-            if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
-            snprintf(err_buf, err_cap, "cooling: kernel 'cooling_loop' launch refused: %s",
-                     cudaGetErrorString(cudaPeekAtLastError()));
-            return 0;
-        }
-#elif defined(__HIPCC__)
-        if(hipPeekAtLastError() != hipSuccess) {
-            if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
-            snprintf(err_buf, err_cap, "cooling: kernel 'cooling_loop' launch refused: %s",
-                     hipGetErrorString(hipPeekAtLastError()));
-            return 0;
-        }
-#endif
+        if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
         /* Post-cooling tail device kernel (same in-order execution space -> no mid-batch fence).
          * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
         try {
@@ -597,21 +606,7 @@ void cooling_parent_routine(void)
             snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_tail' launch failed: %s", e.what());
             return 0;
         }
-#if defined(__CUDACC__)
-        if(cudaPeekAtLastError() != cudaSuccess) {
-            if(failed_tag_out) {*failed_tag_out = "post_cooling_tail";}
-            snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_tail' launch refused: %s",
-                     cudaGetErrorString(cudaPeekAtLastError()));
-            return 0;
-        }
-#elif defined(__HIPCC__)
-        if(hipPeekAtLastError() != hipSuccess) {
-            if(failed_tag_out) {*failed_tag_out = "post_cooling_tail";}
-            snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_tail' launch refused: %s",
-                     hipGetErrorString(hipPeekAtLastError()));
-            return 0;
-        }
-#endif
+        if(!peek_gpu_launch_error("post_cooling_tail", err_buf, err_cap, failed_tag_out)) { return 0; }
         return 1;
     };
 

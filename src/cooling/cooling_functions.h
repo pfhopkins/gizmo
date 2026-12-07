@@ -204,8 +204,6 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
     }
 #endif
 #ifdef COOL_LOW_TEMPERATURES
-    int have_heavy_low = 0, have_heavy_hi = 0;
-    double heavy_low_val = 0.0, heavy_hi_val = 0.0;
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
     const double alkali_elec = (target >= 0) ? return_electron_fraction_from_alkali(target, T_lin, pp, cell) : 0.0;
     const double mol_ion_elec = (target >= 0) ? return_electron_fraction_from_molecular_ions(target, T_lin, pp, cell) : 0.0;
@@ -285,24 +283,12 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         neold = n_elec;
         n_elec = nHp + nHep + 2 * nHepp;
 #ifdef COOL_LOW_TEMPERATURES
-        /* return_electron_fraction_from_heavy_ions() depends on n_elec solely through the
-           n_elec > 0.01 branch (cooling.cc), so caching per regime is exact within this loop. */
-        if(n_elec > 0.01) {
-            if(!have_heavy_hi) {heavy_hi_val = return_electron_fraction_from_heavy_ions(target, T_lin, rho, n_elec, pp, cell); have_heavy_hi = 1;}
-            n_elec += heavy_hi_val;
-        } else {
-            if(!have_heavy_low) {heavy_low_val = return_electron_fraction_from_heavy_ions(target, T_lin, rho, n_elec, pp, cell); have_heavy_low = 1;}
-            n_elec += heavy_low_val;
-        }
+        n_elec += return_electron_fraction_from_heavy_ions(target, T_lin, rho, n_elec, pp, cell);
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
         if(target >= 0) {
-            /* Evaluate Oplus before Cplus: Oplus reads pp[target].Metallicity[4] while Cplus
-             * inlines a deep divergent CR/FUV branch; keeping &pp[target].Metallicity[0] live
-             * across that branch triggers an AMD Clang 20 (ROCm 7.0.2, gfx90a) VGPR->AGPR
-             * spill-placement bug (HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION 0x29). */
             n_elec += alkali_elec + mol_ion_elec;
-            n_elec += return_electron_fraction_from_Oplus(target, nHp, pp, cell);
             n_elec += return_electron_fraction_from_Cplus(target, T_lin, neold, shieldfac, pp, cell);
+            n_elec += return_electron_fraction_from_Oplus(target, nHp, pp, cell);
         }
 #endif
 #endif
