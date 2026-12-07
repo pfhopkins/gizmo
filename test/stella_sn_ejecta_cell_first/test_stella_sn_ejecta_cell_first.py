@@ -33,8 +33,9 @@ KPC, MSUN, M_P, K_B = 3.085678e21, 1.989e33, 1.6726e-24, 1.3807e-16
 BOX_PC, N_H, T_GAS, Z_SUN, M_CELL = 20.0, 10.0, 1.0e4, 0.1, 1.0
 
 
-def make_ics(fname, z_sun=Z_SUN):
-    """Uniform lattice, gas only; the cell nearest the centre has ID 1 and becomes the star."""
+def make_ics(fname, z_sun=Z_SUN, ic_total_z=None):
+    """Uniform lattice, gas only; the cell nearest the centre has ID 1 and becomes the star. ic_total_z: also write a
+    28-column Metallicity block with this total Z (H and He primordial), so InitMetallicity does not apply to the gas."""
     x_z = z_sun * 0.014
     x_h = 1.0 - 0.275 - x_z
     m_gas = N_H * (BOX_PC * 3.085678e18) ** 3 * M_P / x_h / MSUN
@@ -73,6 +74,11 @@ def make_ics(fname, z_sun=Z_SUN):
         p["InternalEnergy"] = np.full(n, u, dtype=np.float32)
         p["ElementAbundance"] = ea
         p["MagneticField"] = np.zeros((n, 3), dtype=np.float32)
+        if ic_total_z is not None:
+            zb = np.zeros((n, 28), dtype=np.float32)
+            zb[:, 0], zb[:, 1], zb[:, 2] = ic_total_z, 0.725 - ic_total_z, 0.275
+            p["Metallicity"] = zb
+            h.attrs["Flag_Metals"] = 28
 
 
 def masses(snap):
@@ -87,7 +93,10 @@ def masses(snap):
     return mg.sum(), (mg * zg).sum(), ms
 
 
-def run_variant(flags, tag, z_sun=Z_SUN):
+BIRTH_Z = {}
+
+
+def run_variant(flags, tag, z_sun=Z_SUN, ic_total_z=None, star_mass=None):
     cwd = os.getcwd()
     os.chdir(REPO)
     try:
@@ -97,8 +106,12 @@ def run_variant(flags, tag, z_sun=Z_SUN):
     run = tempfile.mkdtemp(prefix=f"{TEST_NAME}_{tag}_")
     os.makedirs(join(run, "output"))
     os.symlink(REPO, join(run, "gizmo"))
-    make_ics(join(run, f"{TEST_NAME}_ics.hdf5"), z_sun)
+    make_ics(join(run, f"{TEST_NAME}_ics.hdf5"), z_sun, ic_total_z)
     shutil.copy(join(TEST_DIR, f"{TEST_NAME}.params"), run)
+    if star_mass is not None:
+        pf = join(run, f"{TEST_NAME}.params")
+        txt = re.sub(r"(?m)^TestStarMass\s+\S+", f"TestStarMass                    {star_mass}", open(pf).read())
+        open(pf, "w").write(txt)
     with open(join(run, "run.log"), "w") as log:
         r = subprocess.run(mpi_launch_command(NRANKS) + [join(TEST_DIR, "GIZMO"), f"{TEST_NAME}.params"],
                            stdout=log, stderr=subprocess.STDOUT, cwd=run)
@@ -113,6 +126,13 @@ def run_variant(flags, tag, z_sun=Z_SUN):
     snaps = sorted(join(run, "output", s) for s in os.listdir(join(run, "output")) if s.startswith("snapshot_"))
     with h5py.File(snaps[-1], "r") as f:
         assert abs(f["Header"].attrs["Time"] / 5.0e-6 - 1) < 1e-6, "run stopped before TimeMax"
+    for sn in snaps:
+        with h5py.File(sn, "r") as f:
+            if "PartType4" in f and "BirthMetallicity" in f["PartType4"]:
+                ids4 = f["PartType4/ParticleIDs"][:]
+                if (ids4 == 1).any():
+                    BIRTH_Z[tag] = float(f["PartType4/BirthMetallicity"][:][ids4 == 1][0])
+                    break
     m0 = masses(snaps[0])
     m1 = masses(snaps[-1])
     sninfo = np.loadtxt(join(run, "output", "SNinfo.txt"), ndmin=2) if os.path.exists(join(run, "output", "SNinfo.txt")) else np.zeros((0, 20))
@@ -165,16 +185,21 @@ def test_sn_without_gas_kernel_growth_fallback():
 
 @pytest.mark.skipif(bool(os.environ.get("GIZMO_TEST_SKIP_BUILD_RUN")), reason="builds GIZMO")
 def test_ejecta_cell_matches_ledger_at_zero_birth_metallicity():
-    """The ejecta cell carries the ejecta the SN ledger books (both from get_star_info), also for a star born from Z = 0 gas
-    while InitMetallicity is 0.1 (GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY keeps the IC's Z = 0). At 12 Msun the table's
-    death fraction at the Z floor and at 0.1 Zsun differ by 5.5e-4 (tables e3a707a), above both print precisions (SNinfo
-    3 decimals, SPAWNSN_EXEC 4 digits): the bar is 2e-4."""
+    """The ejecta cell carries the ejecta the SN ledger books (both through get_star_info), also for a star born from Z = 0
+    gas while InitMetallicity is 0.1. The IC's explicit Z = 0 Metallicity block keeps the gas at Z = 0
+    (GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY). At 14 Msun the table's death-ejecta fraction at the lowest Z and at 0.1 Zsun
+    differ by 5.9e-3 (tables 2df35a8, all corners core-collapse); the prints resolve ~1e-4 (SNinfo 3 decimals, SPAWNSN_EXEC %.4e),
+    so the bar is 2e-4."""
+    tag = "ejecta_cell_zero_z"
     text, _, _, sninfo, out = run_variant(("GALSF_RESOLVEDISM_SN_SPAWN=1", "GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY"),
-                                          "ejecta_cell_zero_z", z_sun=0.0)
+                                          tag, z_sun=0.0, ic_total_z=0.0, star_mass=14.0)
+    assert "IC Metallicity of type 0" not in text, f"the IC Metallicity block was not read ({out}/run.log)"
+    assert BIRTH_Z.get(tag) == 0.0, f"star 1 BirthMetallicity {BIRTH_Z.get(tag)}, expected exactly 0 (no snapshot shows it?)"
     exe = re.findall(r"SPAWNSN_EXEC: star=1 -> cell m=([0-9.eE+-]+) Msun", text)
     assert len(exe) == 1, f"expected one new ejecta cell, got {len(exe)} ({out}/run.log)"
     row = sninfo[(sninfo[:, 6] == 1) & (sninfo[:, 19] == 0)] if len(sninfo) else sninfo
     assert len(row) == 1, f"expected one delivered SN row for star 1 in SNinfo, got {len(row)} ({out}/SNinfo.txt)"
+    assert abs(row[0, 7] - 14.0) < 1e-3, f"star 1 drawn mass {row[0, 7]}, expected 14"
     mej_ledger, m_cell = float(row[0, 9]), float(exe[0])
     print(f"ejecta cell {m_cell} Msun, ledger Mej {mej_ledger} Msun, rel {abs(m_cell / mej_ledger - 1):.3e}")
     assert abs(m_cell / mej_ledger - 1) < 2e-4, f"ejecta cell {m_cell} Msun, the ledger books {mej_ledger} Msun"
