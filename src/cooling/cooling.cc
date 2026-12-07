@@ -70,9 +70,6 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 #include "../core/timestep_functions.h"
 KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, struct particle_data *pp, struct gas_cell_data *cell);
 #include "../radiation/rt_functions.h"
-#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
-#include "../galaxy_sf/stellar_evolution_tables.h" /* stellar_evolution_tables_free at shutdown */
-#endif
 #include "../core/proto.h"
 #include "../sidm/dm_fluid_functions.h"      /* set_dark_eos_pressure (called from set_eos_pressure_impl above; also pulled via eos_functions.h transitively but explicit is clearer) */
 #include "../sidm/dm_cooling_functions.h"    /* HYDRO_MULTIFLUID_DM_COOLING cooling chain + do_dark_cooling_for_particle (DMCoolTables defined above) */
@@ -3241,7 +3238,7 @@ void chimes_gizmo_exit(void)
 void gizmo_kokkos_initialize(int argc, char *argv[]) {
     Kokkos::initialize(argc, argv);
     if(ThisTask == 0 && GizmoRanksThisNode > 1) {
-        const int omp_threads = (int) Kokkos::DefaultHostExecutionSpace().concurrency();
+        const int omp_threads = Kokkos::DefaultHostExecutionSpace::concurrency();
         const long logical_cores = sysconf(_SC_NPROCESSORS_ONLN);
         if(logical_cores > 0 && (long)omp_threads * (long)GizmoRanksThisNode > logical_cores) {
             const long rec_threads = (logical_cores >= (long)GizmoRanksThisNode) ? (logical_cores / (long)GizmoRanksThisNode) : 1L;
@@ -3287,19 +3284,9 @@ int gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes)
 }
 void gizmo_kokkos_finalize(void)
 {
-    if(!Kokkos::is_initialized() || Kokkos::is_finalized()) {return;}
-    /* Persistent device-side state and MPI shared-memory table windows are handed back before
-       Kokkos and MPI are torn down; endrun(0) also routes here before MPI_Finalize(). */
-#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
-    stellar_evolution_tables_free();
-#endif
-#ifdef SGCHEM
-    sgchem_tables_free();
-#endif
-#ifdef STARS_INTEGRATED_BY_RUMI
-    rumi_finalize();
-#endif
-    mg_free_kept_amg_hierarchy(0);
+    /* Persistent device-side state is handed back before Kokkos is torn down;
+       finalizing with allocations still tracked is what this ordering avoids.
+       This is the single chokepoint every shutdown path already routes through. */
 #ifdef OUTPUT_TIMING_BREAKDOWN
     timing_breakdown_release();   /* its callbacks off and its timing events destroyed first */
 #endif

@@ -189,6 +189,9 @@ void init(void)
     if(All.ComovingIntegrationOn) {check_omega();}
 #endif
     All.TimeLastStatistics = All.TimeBegin - All.TimeBetStatistics;
+#ifdef SUBFIND_HBT
+    All.TimeNextOnTheFlySubfind = All.ComovingIntegrationOn ? All.TimeBegin * All.TimeBetOnTheFlySubfind : All.TimeBegin + All.TimeBetOnTheFlySubfind;
+#endif
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
     All.TimeNextOnTheFlyFoF = All.TimeBegin;
 #endif
@@ -674,7 +677,9 @@ void init(void)
 #ifdef PMGRID
     All.PM_Ti_endstep = All.PM_Ti_begstep = 0;
 #endif
-
+#ifdef SUBFIND_HBT
+    hbt_snapshot_softening(0);
+#endif
     for(i = 0; i < N_gas; i++)	/* initialize gas/fluid cell properties */
     {
         CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
@@ -1166,6 +1171,9 @@ void init(void)
 #ifdef ISRF_AND_CR_RATE_SCALE_WITH_RECENT_SFR
     {double m_gas = 0; for(i = 0; i < N_gas; i++) {m_gas += P[i].Mass;} /* initial gas mass, the reference of the SFR scaling */
      MPI_Allreduce(&m_gas, &All.Mgas0, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD); All.FactorG0 = 0;}
+#endif
+#ifdef SUBFIND_HBT
+    hbt_snapshot_softening(1);
 #endif
 
 

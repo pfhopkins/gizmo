@@ -5,7 +5,7 @@
    child number and g its generation before the increment (galaxy_sf/single_star_identity.h: mesh/merge_split.cc, galaxy_sf/sfr_eff.cc), so clearing
    the newborn's highest child bit gives the parent's key. Not covered: SINK_WIND_SPAWN cells (sinks/sink_swallow_and_kick.cc
    gives them a shared ID and child = c + generation), generation rollover after 31 splits;
-   FOF_UNIQUE_KEY_CHECK detects the resulting duplicates.
+   the check of unique keys at every FOF call (fof.cc; also FOF_UNIQUE_KEY_CHECK) detects the resulting duplicates.
    Device-safe: plain functions over flat arrays, no STL, no recursion, no MPI; loops have independent iterations
    (Kokkos::parallel_for / parallel_reduce). */
 #include <stdint.h>
@@ -61,8 +61,20 @@ KOKKOS_INLINE_FUNCTION long hbt_key_find(const hbt_key_t *table, long n, hbt_key
     return -1;
 }
 
-/* index of k or of its nearest ancestor in a sorted table, -1 if none (at most 64 parent steps) */
+/* table index of k, else of its parent's key (one step: a particle split off or spawned since the table's catalogue is matched
+   through its parent); -1 if neither is in the table. The walk does not go further: an absent parent was outside the table's groups
+   or was itself born since, and its own parent's subhalo is not evidence for this particle */
 KOKKOS_INLINE_FUNCTION long hbt_key_find_lineage(const hbt_key_t *table, long n, hbt_key_t k)
+{
+    const long j = hbt_key_find(table, n, k);
+    if(j >= 0) {return j;}
+    hbt_key_t p;
+    if(!hbt_key_parent(k, &p)) {return -1;}
+    return hbt_key_find(table, n, p);
+}
+
+/* index of k or of its nearest ancestor in a sorted table, -1 if none (at most 64 parent steps; multi-generation genealogy) */
+KOKKOS_INLINE_FUNCTION long hbt_key_find_ancestor(const hbt_key_t *table, long n, hbt_key_t k)
 {
     for(int step = 0; step <= 64; step++)
     {
@@ -86,7 +98,7 @@ static inline long hbt_count_adjacent_duplicates(const hbt_key_t *sorted, long n
 /* match[i] = table index of query[i] or of its nearest ancestor, -1 if none (parallel_for over i) */
 static inline void hbt_resolve_lineage(const hbt_key_t *table, long ntable, const hbt_key_t *query, long nquery, long *match)
 {
-    for(long i = 0; i < nquery; i++) {match[i] = hbt_key_find_lineage(table, ntable, query[i]);}
+    for(long i = 0; i < nquery; i++) {match[i] = hbt_key_find_ancestor(table, ntable, query[i]);}
 }
 
 #endif

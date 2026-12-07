@@ -253,6 +253,7 @@
 # -------------------------------------  Subhalo on-the-fly finder options (uses "subfind" source code).
 ## ----------------------------------------------------------------------------------------------------
 #SUBFIND                            # top-level switch to enable substructure-finding with the SubFind algorithm
+#SUBFIND_HBT                        # history-based subhalo finder (GADGET-4's SUBFIND-HBT), an alternative to SUBFIND (not both); needs FOF; DesLinkNgb = smallest subhalo
 #SUBFIND_ADDIO_NUMOVERDEN=1         # for M200,R200-type properties, compute values within in this number of different overdensities (default=1=)
 #SUBFIND_ADDIO_VELDISP              # add the mass-weighted 1D velocity dispersions to properties computed in parent group[s], within the chosen overdensities
 #SUBFIND_ADDIO_BARYONS              # add gas mass, mass-weighted temperature, and x-ray luminosity (assuming ionized primoridal gas), and stellar masses, to properties computed in parent group[s], within the chosen overdensities

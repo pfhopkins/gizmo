@@ -11,12 +11,13 @@ from shutil import move, rmtree, copyfile
 from glob import glob
 import pytest
 import numpy as np
+from matplotlib import pyplot as plt
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 import h5py
 
 
 def flush_colorbar(mappable, ax=None, label=None, **kwargs):
     """Add a colorbar that is flush with the axes and lines up with its edges."""
-    from mpl_toolkits.axes_grid1 import make_axes_locatable
     if ax is None:
         ax = mappable.axes
     fig = ax.get_figure()
@@ -695,7 +696,6 @@ def plot_1D_snapshot_comparison(
         for f in fields_to_read:
             datafields[s][f] = datafields[s][f][id_order]
 
-    from matplotlib import pyplot as plt
     for f in fields_to_plot:
         plt.plot(datafields[snapshot1]["Coordinates"][:, 0], datafields[snapshot1][f], ".", label="Initial")
         plt.plot(datafields[snapshot2]["Coordinates"][:, 0], datafields[snapshot2][f], ".", label="Final")

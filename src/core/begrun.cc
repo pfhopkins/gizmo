@@ -497,6 +497,9 @@ void begrun(void)
 #endif
 
         All.OutputListOn = all.OutputListOn;
+#ifdef SUBFIND_HBT
+        hbt_restart_parameters(all.TimeBetOnTheFlySubfind);
+#endif
         All.CourantFac = all.CourantFac;
         
         All.OutputListLength = all.OutputListLength;
@@ -683,6 +686,9 @@ void begrun(void)
   char contfname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
   snprintf(contfname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%scont", All.OutputDir);
   unlink(contfname);
+#ifdef SUBFIND_HBT
+  hbt_index_start();
+#endif
   open_outputfiles();
 #ifdef KETJU_REGULARIZATION
   ketju_open_output_file(); /* after open_outputfiles: needs OutputDir to exist */
@@ -2324,9 +2330,12 @@ void read_parameter_file(char *fname)
         strcpy(tag[nt], "TreeUpdateFullSweep_ActiveFraction");
         addr[nt] = &All.TreeUpdateFullSweep_ActiveFraction;
         id[nt++] = REAL;
+#ifdef SUBFIND_HBT
+        strcpy(tag[nt], "TimeBetOnTheFlySubfind"); addr[nt] = &All.TimeBetOnTheFlySubfind; id[nt++] = REAL;
+#endif
 
 
-#ifdef SUBFIND
+#if defined(SUBFIND) || defined(SUBFIND_HBT)
       strcpy(tag[nt], "DesLinkNgb");
       strcpy(alternate_tag[nt], "Subfind_FOFLink_NeighborNumber");
       addr[nt] = &All.DesLinkNgb;
@@ -3512,6 +3521,9 @@ void read_parameter_file(char *fname)
                 if(strcmp("SnapFormat",tag[i])==0) {*((int *)addr[i])=3; printf("Tag %s (%s) not set in parameter file: defaulting to standard hdf5 snapshot format (=%d) \n",tag[i],alternate_tag[i],All.SnapFormat); continue;}
                 if(strcmp("RestartFile",tag[i])==0) {strcpy((char *)addr[i],"restart"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'restart' \n",tag[i],alternate_tag[i]); continue;}
                 if(strcmp("SnapshotFileBase",tag[i])==0) {strcpy((char *)addr[i],"snapshot"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'snapshot' \n",tag[i],alternate_tag[i]); continue;}
+#ifdef SUBFIND_HBT
+                if(strcmp("TimeBetOnTheFlySubfind",tag[i])==0) {*((double *)addr[i]) = 0; printf("Tag %s (%s) not set in parameter file: defaulting to 0 (subhalo catalogues at snapshots only) \n", tag[i], alternate_tag[i]); continue;}
+#endif
                 if(All.ComovingIntegrationOn==0)
                 {
                     if(strcmp("TimeBegin",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: since this is a non-cosmological simulation, defaulting to assume time starts at t = %g \n",tag[i],alternate_tag[i],All.TimeBegin); continue;}
@@ -4046,6 +4058,9 @@ void read_parameter_file(char *fname)
     {
         if(ThisTask==0) {printf("DesLinkNgb = %d must not exceed FOF_GROUP_MIN_SIZE = %d: SUBFIND searches DesLinkNgb neighbours inside every group, so a smaller group cannot be processed. Lower DesLinkNgb in the parameterfile or raise FOF_GROUP_MIN_SIZE in Config.sh \n", All.DesLinkNgb, (int)(FOF_GROUP_MIN_SIZE));} endrun(1);
     }
+#endif
+#ifdef SUBFIND_HBT
+    hbt_check_parameters();
 #endif
     if((All.ErrTolTheta<=0.1)||(All.ErrTolTheta>=0.9))
     {

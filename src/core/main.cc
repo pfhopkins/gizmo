@@ -262,7 +262,17 @@ int main(int argc, char **argv)
    * exit statuses). Node still releases cleanly: MPI_Finalize, not MPI_Abort. */
   int badstop_exit = (gizmo_controlled_stop_code() != 0) ? 1 : 0;
 
-  gizmo_kokkos_finalize();  /* releases device tables/views and finalizes Kokkos before MPI_Finalize */
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+  stellar_evolution_tables_free();
+#endif
+#ifdef SGCHEM
+  sgchem_tables_free();
+#endif
+#ifdef STARS_INTEGRATED_BY_RUMI
+  rumi_finalize();          /* RUMI++ views go before Kokkos */
+#endif
+  mg_free_kept_amg_hierarchy(0);  /* the MG solver's kept AMG hierarchy, if any */
+  gizmo_kokkos_finalize();  /* must come before MPI_Finalize */
   MPI_Finalize();		/* clean up & finalize MPI */
 
   return badstop_exit;

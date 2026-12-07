@@ -621,6 +621,9 @@ void fof_fof(int num)
 #endif
 
   t0 = my_second();
+#ifdef SUBFIND_HBT
+  if(num >= 0) {hbt_fof_check_keys();}
+#endif
 
   fof_find_groups_modern();
 
@@ -1345,6 +1348,9 @@ void fof_save_groups(int num)
   /* prepare list of ids with assigned group numbers */
 
   ID_list = (fof_id_list *)mymalloc("ID_list", sizeof(fof_id_list) * NumPart);
+#ifdef SUBFIND_HBT
+  hbt_fof_members_begin();
+#endif
 
 #ifdef SUBFIND
   for(i = 0; i < NumPart; i++)
@@ -1370,6 +1376,9 @@ void fof_save_groups(int num)
 	  {
 	    ID_list[Nids].GrNr = FOF_GList[i].GrNr;
 	    ID_list[Nids].ID = P[FOF_PList[start + lenloc].Pindex].ID;
+#ifdef SUBFIND_HBT
+	    hbt_fof_member(FOF_PList[start + lenloc].Pindex, (long long) FOF_GList[i].GrNr);
+#endif
 #ifdef SUBFIND
 	    P[FOF_PList[start + lenloc].Pindex].GrNr = FOF_GList[i].GrNr;
 #endif
@@ -1425,6 +1434,9 @@ void fof_save_groups(int num)
     }
 
   myfree(ID_list);
+#ifdef SUBFIND_HBT
+  hbt_fof_subfind(num, (void *) Group, Ngroups);
+#endif
 
   t1 = my_second();
   PRINT_STATUS("Group catalogues saved. took = %g sec", timediff(t0, t1));

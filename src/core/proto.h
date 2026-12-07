@@ -2162,3 +2162,16 @@ void tree_node_momentum_audit_report(void);
 void tree_node_box_audit(void);
 void tree_node_box_audit_report(void);
 #endif
+#ifdef SUBFIND_HBT /* structure/hbt/hbt_subfind.cc: where SUBFIND_HBT enters begrun, init, run, read_ic and fof */
+void hbt_check_parameters(void);
+void hbt_restart_parameters(double time_between_catalogues);
+void hbt_index_drop_later_than(double now);
+void hbt_index_start(void);
+void hbt_snapshot_softening(int stage);
+void hbt_run_cadence(void);
+void hbt_fof_check_keys(void);
+void hbt_fof_members_begin(void);
+void hbt_fof_member(int p, long long grnr);
+void hbt_fof_subfind(int num, void *groups, int ngroups);
+int hbt_next_catalogue_only_number(double scheduled);
+#endif
