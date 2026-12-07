@@ -26,8 +26,14 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                int);
 extern void hydro_substep_dev_cache_acquire(int, int, int, int, const int *, const int64_t *, const int *, int64_t, size_t);
 extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct gas_cell_data *,
-                                               int, int, int, const int *, int, int);
+                                               int, int, int, const int *, int, int,
+                                               int, const int *, int, int, int);
+extern void hydro_substep_dev_cache_mark_cpu_kicked(int);
+extern void hydro_substep_dev_cache_get_kick_views(const int **, int *, const void **, int *, void **, int *);
 extern void hydro_substep_dev_cache_release(void);
+extern int transport_subcycle_kick_gpu(struct particle_data *, struct gas_cell_data *,
+                                       int, const int *, int, double, struct transport_level_rows, int,
+                                       const int *, int, const void *, int, void *, int, int);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -918,9 +924,31 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             ghost_writeback_begin_bundle(transport_substep_ghost_writeback_bundle_ptr());
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {
+            const int n_grad_dirty =
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+                n_rows_grad;
+#else
+                0;
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+            const int gh_filt_ok = (g_level_ghost_strides_valid && ghost_provenance_epoch() == g_level_ghost_epoch) ? 1 : 0;
+            const int *gh_strides = gh_filt_ok ? g_level_slot_stride.data() : NULL;
+            const int gh_stride_len = gh_filt_ok ? (int)g_level_slot_stride.size() : 0;
+            const int gh_s_a = transport_sub - g_level_round_step;
+            const int gh_s_b =
+#ifdef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+                transport_sub;
+#else
+                -1;
+#endif
+#else
+            const int gh_filt_ok = 0, gh_stride_len = 0, gh_s_a = -1, gh_s_b = -1;
+            const int *gh_strides = NULL;
+#endif
             hydro_substep_dev_cache_sync_cells(P, CellP, N_gas,
                                                ghost_get_num_local(), ghost_get_num_ghosts(),
-                                               gizmo_sym_active_indices, n_rows_grad, n_rows_now);
+                                               gizmo_sym_active_indices, n_grad_dirty, n_rows_now,
+                                               gh_filt_ok, gh_strides, gh_stride_len, gh_s_a, gh_s_b);
         }
         if(transport_sub == 0 || n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
             hydro_evaluate_gpu(P, CellP, NumPart,
@@ -1003,12 +1031,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
 #endif
 
-    if(transport_subcycle_last_round(transport_sub)) {
-        transport_substep_cache_release();
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        transport_level_clear_strides();
-#endif
-    }
+    /* Step-scoped device caches (and per-cell strides) stay live through
+     * transport_subcycle_kick(transport_sub) so the GPU kick can consume
+     * deferred HBM outputs and update dev_cells directly; released at the
+     * end of transport_subcycle_kick on the last round. */
     cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());
 }
 
@@ -1021,12 +1047,36 @@ void transport_subcycle_kick(int transport_sub)
 {
     cpu_charge(CPU_MISC, measure_time());
     double sub_frac = All.Transport_Subcycle_dt_fraction;
+    const int is_last = transport_subcycle_last_round(transport_sub);
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     /* the cells updating at this sub-step (the first rows of the list), each over the sub-steps its update covers */
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
+    const int *act_list = gizmo_sym_active_indices;
+    const int use_levels = 1;
+#else
+    const int n_act = (int)ActiveParticleList.size();
+    const struct transport_level_rows levels_now = {0, 1, {0}};
+    const int *act_list = ActiveParticleList.empty() ? NULL : ActiveParticleList.data();
+    const int use_levels = 0;
+#endif
+    const int *dev_active = NULL;
+    const void *dev_out = NULL;
+    void *dev_cells = NULL;
+    int dev_active_rows = 0, dev_out_pending_rows = 0, dev_cells_slots = 0;
+    hydro_substep_dev_cache_get_kick_views(&dev_active, &dev_active_rows,
+                                           &dev_out, &dev_out_pending_rows,
+                                           &dev_cells, &dev_cells_slots);
+    const int ran_gpu = transport_subcycle_kick_gpu(P, CellP, NumPart, act_list, n_act,
+                                                    sub_frac, levels_now, use_levels,
+                                                    dev_active, dev_active_rows,
+                                                    dev_out, dev_out_pending_rows,
+                                                    dev_cells, dev_cells_slots,
+                                                    is_last ? 0 : 1);
+    if(!ran_gpu) {
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
     for(int _a = 0; _a < n_act; _a++) {
         int i = gizmo_sym_active_indices[_a];
@@ -1035,7 +1085,6 @@ void transport_subcycle_kick(int transport_sub)
         double sub_dt = get_particle_timestep_in_physical(i, P) * sub_frac;
         if(sub_dt <= 0) continue;
 #else
-    (void)transport_sub;
     /* Per-i pure-local kernel: body writes only to P[i]/CellP[i]; the
      * mutating drift-kick helpers (rt_update_driftkick,
      * CosmicRay_Update_DriftKick) already have OMP exposure via
@@ -1043,9 +1092,8 @@ void transport_subcycle_kick(int transport_sub)
      * per-cell calls here (rt_eddington_update_calculation, rt_kappa)
      * read/write only per-i state. Threaded only from the shared host-thread
      * count, so tiny active sets do not pay to start the threads. */
-    const int n_act = (int)ActiveParticleList.size();
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
+#pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
     for(int _a = 0; _a < n_act; _a++) {
         int idx = ActiveParticleList[_a];
@@ -1091,6 +1139,14 @@ void transport_subcycle_kick(int transport_sub)
 #endif
             }
         }
+#endif
+    }
+    if(!is_last) {hydro_substep_dev_cache_mark_cpu_kicked(n_act);}
+    }
+    if(is_last) {
+        transport_substep_cache_release();
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        transport_level_clear_strides();
 #endif
     }
     cpu_charge(CPU_TRANSPORT_KICK, measure_time());

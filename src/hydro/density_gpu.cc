@@ -150,9 +150,12 @@ static int g_substep_dev_dyn_cap      = 0;
 static int g_substep_dev_cells_packed = 0;
 static int g_substep_dev_cells_active = 0;
 static int g_substep_dirty_prefix_max = 0;
+static int g_substep_ghost_sync_all   = 0;
+static std::vector<int> g_substep_ghost_idx_buf;
 static struct transport_substep_out *g_substep_dev_out  = nullptr;
 static struct transport_substep_out *g_substep_host_out = nullptr;
 static int g_substep_dev_out_rows = 0;
+static int g_substep_dev_out_pending_rows = 0;
 static int g_substep_host_out_pinned = 0;
 static int g_substep_host_dyn_pinned = 0;
 
@@ -215,6 +218,7 @@ static void hydro_substep_cells_release(void)
     }
     g_substep_host_out_pinned = 0;
     g_substep_dev_out_rows = 0;
+    g_substep_dev_out_pending_rows = 0;
     if(g_substep_dev_dyn)   {gizmo_gpu_free_device(g_substep_dev_dyn);   g_substep_dev_dyn = nullptr;}
     if(g_substep_host_dyn)  {
         if(g_substep_host_dyn_pinned) {gizmo_gpu_free_pinned_host(g_substep_host_dyn);}
@@ -228,8 +232,45 @@ static void hydro_substep_cells_release(void)
     g_substep_dev_cells_packed = 0;
     g_substep_dev_cells_active = 0;
     g_substep_dirty_prefix_max = 0;
+    g_substep_ghost_sync_all = 0;
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
+
+int hydro_substep_dev_kick_can_defer(int num_active)
+{
+    return (gizmo_gpu_default_space_is_host() == 0 && num_active >= 2048) ? 1 : 0;
+}
+
+void hydro_substep_dev_cache_mark_cpu_kicked(int n_rows_kicked)
+{
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    if(g_substep_dev_cells_active && g_substep_dev_cells_packed && n_rows_kicked > g_substep_dirty_prefix_max) {
+        g_substep_dirty_prefix_max = n_rows_kicked;
+    }
+#else
+    (void)n_rows_kicked;
+#endif
+}
+
+void hydro_substep_dev_cache_get_kick_views(const int **dev_active, int *dev_active_rows,
+                                            const void **dev_out, int *dev_out_pending_rows,
+                                            void **dev_cells, int *dev_cells_slots)
+{
+    *dev_active           = g_substep_dev_csr_active ? g_substep_dev_active : nullptr;
+    *dev_active_rows      = g_substep_dev_csr_active ? g_substep_dev_csr_rows : 0;
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    *dev_out              = (g_substep_dev_cells_active && g_substep_dev_out_pending_rows > 0) ? (const void *)g_substep_dev_out : nullptr;
+    *dev_out_pending_rows = (g_substep_dev_cells_active && g_substep_dev_out_pending_rows > 0) ? g_substep_dev_out_pending_rows : 0;
+    g_substep_dev_out_pending_rows = 0;
+    *dev_cells            = (g_substep_dev_cells_active && g_substep_dev_cells_packed) ? (void *)g_substep_dev_cells : nullptr;
+    *dev_cells_slots      = (g_substep_dev_cells_active && g_substep_dev_cells_packed) ? g_substep_dev_cells_slots : 0;
+#else
+    *dev_out              = nullptr;
+    *dev_out_pending_rows = 0;
+    *dev_cells            = nullptr;
+    *dev_cells_slots      = 0;
+#endif
+}
 
 void hydro_substep_dev_cache_release(void)
 {
@@ -309,8 +350,10 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, int n_sub,
     g_substep_dev_cells_slots  = n_slots;
     g_substep_dev_dyn_cap      = dyn_cap;
     g_substep_dev_out_rows     = n_rows_later;
+    g_substep_dev_out_pending_rows = 0;
     g_substep_dev_cells_packed = 0;
     g_substep_dirty_prefix_max = 0;
+    g_substep_ghost_sync_all   = 0;
     g_substep_dev_cells_active = 1;
 #else
     (void)n_slots; (void)num_ghosts; (void)n_sub;
@@ -321,7 +364,10 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
                                         struct gas_cell_data *CellP_host,
                                         int n_gas, int num_local, int num_ghosts,
                                         const int *active_indices,
-                                        int n_rows_dirty, int n_rows_now)
+                                        int n_rows_grad_dirty, int n_rows_now,
+                                        int filter_active,
+                                        const int *slot_stride, int slot_stride_len,
+                                        int filter_s_a, int filter_s_b)
 {
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     if(!g_substep_dev_cells_active || g_substep_dev_cells_slots <= 0) {return;}
@@ -354,17 +400,41 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
         free(h_full);
         g_substep_dev_cells_packed = 1;
         g_substep_dirty_prefix_max = 0;
+        g_substep_ghost_sync_all = 0;
         return;
     }
-    /* Track max dirty prefix across skipped n_rows_now == 0 substeps so no kicked row is missed. */
-    if(n_rows_dirty > g_substep_dirty_prefix_max) {g_substep_dirty_prefix_max = n_rows_dirty;}
-    if(n_rows_now <= 0) {return;}
+    /* Local rows updated on CPU (e.g. gradient refresh or CPU-fallback kick) must be uploaded;
+     * rows updated by transport_subcycle_kick_gpu were already written directly into g_substep_dev_cells. */
+    if(n_rows_grad_dirty > g_substep_dirty_prefix_max) {g_substep_dirty_prefix_max = n_rows_grad_dirty;}
+    if(n_rows_now <= 0) {
+        if(num_ghosts > 0) {g_substep_ghost_sync_all = 1;}
+        return;
+    }
 
     const int n_act_up = (g_substep_dirty_prefix_max <= g_substep_dev_csr_rows)
         ? g_substep_dirty_prefix_max : g_substep_dev_csr_rows;
-    const int n_gh_up  = (num_ghosts > 0) ? num_ghosts : 0;
-    const int n_delta  = n_act_up + n_gh_up;
     g_substep_dirty_prefix_max = 0;
+
+    int n_gh_up = 0;
+    const bool use_ghost_filter = (num_ghosts > 0 && filter_active && !g_substep_ghost_sync_all
+                                   && slot_stride != nullptr && filter_s_a >= 0);
+    if(use_ghost_filter) {
+        g_substep_ghost_idx_buf.clear();
+        for(int g = 0; g < num_ghosts; g++) {
+            const int idx = num_local + g;
+            const int st = (idx >= 0 && idx < slot_stride_len) ? slot_stride[idx] : 0;
+            if(st <= 0) {continue;}
+            if(((filter_s_a & (st - 1)) == 0) || (filter_s_b >= 0 && (filter_s_b & (st - 1)) == 0)) {
+                g_substep_ghost_idx_buf.push_back(idx);
+            }
+        }
+        n_gh_up = (int)g_substep_ghost_idx_buf.size();
+    } else {
+        n_gh_up = (num_ghosts > 0) ? num_ghosts : 0;
+        g_substep_ghost_sync_all = 0;
+    }
+
+    const int n_delta = n_act_up + n_gh_up;
     if(n_delta <= 0) {return;}
     if(n_delta > g_substep_dev_dyn_cap) {
         hydro_substep_cells_release();
@@ -385,17 +455,34 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
         }
     }
     if(n_gh_up > 0) {
+        if(use_ghost_filter) {
+            const int *gh_idx = g_substep_ghost_idx_buf.data();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_gh_up))
 #endif
-        for(int g = 0; g < n_gh_up; g++) {
-            const int idx = num_local + g;
-            const int dst = n_act_up + g;
-            if(P_host[idx].Type == 0 && P_host[idx].Mass > 0) {
-                g_substep_host_dyn[dst].slot = idx;
-                pack_substep_cell_dyn(g_substep_host_dyn[dst], CellP_host[idx]);
-            } else {
-                g_substep_host_dyn[dst].slot = -1;
+            for(int q = 0; q < n_gh_up; q++) {
+                const int idx = gh_idx[q];
+                const int dst = n_act_up + q;
+                if(P_host[idx].Type == 0 && P_host[idx].Mass > 0) {
+                    g_substep_host_dyn[dst].slot = idx;
+                    pack_substep_cell_dyn(g_substep_host_dyn[dst], CellP_host[idx]);
+                } else {
+                    g_substep_host_dyn[dst].slot = -1;
+                }
+            }
+        } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_gh_up))
+#endif
+            for(int g = 0; g < n_gh_up; g++) {
+                const int idx = num_local + g;
+                const int dst = n_act_up + g;
+                if(P_host[idx].Type == 0 && P_host[idx].Mass > 0) {
+                    g_substep_host_dyn[dst].slot = idx;
+                    pack_substep_cell_dyn(g_substep_host_dyn[dst], CellP_host[idx]);
+                } else {
+                    g_substep_host_dyn[dst].slot = -1;
+                }
             }
         }
     }
@@ -436,7 +523,8 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     }
 #else
     (void)P_host; (void)CellP_host; (void)n_gas; (void)num_local; (void)num_ghosts;
-    (void)active_indices; (void)n_rows_dirty; (void)n_rows_now;
+    (void)active_indices; (void)n_rows_grad_dirty; (void)n_rows_now;
+    (void)filter_active; (void)slot_stride; (void)slot_stride_len; (void)filter_s_a; (void)filter_s_b;
 #endif
 }
 #endif /* TRANSPORT_SUBCYCLE */
@@ -538,6 +626,13 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
                 kout_c[aa] = tout;
             });
+            if(use_direct_cellp && hydro_substep_dev_kick_can_defer(num_active)) {
+                /* Keep g_substep_dev_out resident in HBM for transport_subcycle_kick_gpu to consume
+                 * directly on the same in-order stream (skips D2H copy + CPU CellP scatter). */
+                g_substep_dev_out_pending_rows = num_active;
+                return;
+            }
+            g_substep_dev_out_pending_rows = 0;
             if(g_substep_host_out_pinned) {
                 Kokkos::View<struct transport_substep_out *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_out, (size_t)num_active);
                 Kokkos::View<const struct transport_substep_out *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_out, (size_t)num_active);

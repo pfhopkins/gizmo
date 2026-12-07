@@ -716,69 +716,7 @@ struct transport_substep_local {
 #endif
 };
 
-struct transport_substep_out {
-#if defined(RT_SOLVER_EXPLICIT)
-#if defined(RT_EVOLVE_ENERGY)
-    MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS];
-#endif
-#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS];
-#endif
-#if defined(RT_INFRARED)
-    MyFloat Dt_Rad_E_gamma_T_weighted_IR;
-#endif
-#endif
-#ifdef COSMIC_RAY_FLUID
-    MyDouble DtCosmicRayEnergy[N_CR_PARTICLE_BINS];
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-    MyDouble DtCosmicRay_Number_in_Bin[N_CR_PARTICLE_BINS];
-#endif
-#endif
-#if !defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID)
-    int _unused_pad;
-#endif
-};
-
-#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE) && defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID)
-#define TRANSPORT_SUBSTEP_COMPACT_HBM
-/* Compact device-resident cell snapshot (~312 B/cell vs ~3,336 B/cell for P+CellP)
- * holding every per-cell field read by hydro_substep_cached_kernel on later sub-steps.
- * Reuses rt_diffusion_explicit_compute_pair_impl verbatim via template parameters,
- * eliminating per-substep XNACK host<->GPU paging of full CellP on discrete GPUs. */
-struct transport_substep_cell_compact {
-    MyFloat Mass;
-    MyFloat Density;
-    double dt_phys;
-    Vec3<MyFloat> VelPred;
-#ifdef SHEARING_BOX
-    Vec3<MyDouble> Pos;
-#endif
-#ifdef SINK_WIND_SPAWN
-    MyIDType ID;
-    MyFloat ConditionNumber; /* already sign-flipped when FlagForConstrainedGradients == 0 */
-#endif
-    MyDouble Rad_E_gamma_Pred[N_RT_FREQ_BINS];
-    Vec3<MyDouble> Rad_Flux_Pred[N_RT_FREQ_BINS];
-    MyDouble Rad_Kappa[N_RT_FREQ_BINS];
-#ifdef RT_FLUXLIMITER
-    MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
-#endif
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    SymmetricTensor2<MyDouble> ET[N_RT_FREQ_BINS];
-#endif
-#ifdef RT_INFRARED
-    MyDouble Radiation_Temperature;
-#endif
-    KOKKOS_INLINE_FUNCTION double flux_limiter(int k_freq) const {
-#ifdef RT_FLUXLIMITER
-        return Rad_Flux_Limiter[k_freq];
-#else
-        (void)k_freq;
-        return 1.0;
-#endif
-    }
-};
-#endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
+/* transport_substep_out and transport_substep_cell_compact are defined in hydro_pair_types.h */
 
 KOKKOS_INLINE_FUNCTION
 double transport_substep_cell_dt_phys(int j, struct particle_data *P)
