@@ -13,6 +13,7 @@
 #include "stellar_evolution_tables.h"
 #include "single_star_luminosity_functions.h"
 #include "stellar_solar_abundances.h"
+#include "single_star_ejecta_composition.h"
 #include "single_star_checks.h"
 #ifdef GALSF_ISMDUSTCHEM_MODEL
 #include "../solids/ism_dust_chemistry_functions.h"
@@ -113,7 +114,21 @@ struct single_star_event {
     double M_trigger, M_rem, Mej, E, v_kms; /* [Msun], [Msun], [Msun], [erg], [km/s] */
     double log_age_to;                      /* winds: table age (log10 yr) the delivery reaches */
     double y[STBL_NELEM];                   /* element ejecta [Msun], sum = Mej */
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+    double birth_clip;                      /* ejecta mass clipped from slots below zero by the birth-composition swap [Msun] */
+#endif
 };
+
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+static double SingleStarCumulBirthClip = 0; /* cumulative ejecta mass clipped by the birth-composition swap on this rank [Msun] */
+static void single_star_book_birth_clip(int i, int kind, double clip)
+{
+    if(!(clip > 0)) {return;}
+    SingleStarCumulBirthClip += clip;
+    printf("SINGLE_STAR EJECTA BIRTH CLIP: Task=%d ID=%llu kind=%d clipped=%.10e Msun cumul=%.10e Msun\n",
+           ThisTask, (unsigned long long)P[i].ID, kind, clip, SingleStarCumulBirthClip);
+}
+#endif
 
 static inline void single_star_logMZ(int s, double *logM, double *logZ)
 {
@@ -144,8 +159,9 @@ static void single_star_scale(double *y, double Mej)
 /* the table's cumulative wind mass [Msun] from birth to table age log_age */
 double single_star_wind_cumulative(double logM, double logZ, double log_age)
 {
-    double c = 0;
-    for(int k = 0; k < STBL_NELEM; k++) {c += stellar_elem_ej_wind_cumulative(logM, logZ, log_age, k);}
+    double y[STBL_NELEM], c = 0;
+    stellar_elem_ej_wind_cumulative_all(logM, logZ, log_age, y);
+    for(int k = 0; k < STBL_NELEM; k++) {c += y[k];}
     return c;
 }
 
@@ -184,11 +200,17 @@ static void single_star_wind_event(int i, int s, double logM, double logZ, struc
     const double la = single_star_log_table_age(single_star_table_age(single_star_age_yr(i), logM, logZ)), la_from = SingleStars.last_wind_log_age[s];
     double sum = 0;
 #ifndef TEST_SINGLE_STARS_WIND_PINNED_RATE_AND_SPEED
-    for(int k = 0; k < STBL_NELEM; k++) {ev->y[k] = stellar_elem_ej_wind_cumulative(logM, logZ, la, k) - stellar_elem_ej_wind_cumulative(logM, logZ, la_from, k); sum += ev->y[k];}
+    double y_to[STBL_NELEM], y_from[STBL_NELEM];
+    stellar_elem_ej_wind_cumulative_all(logM, logZ, la, y_to);
+    stellar_elem_ej_wind_cumulative_all(logM, logZ, la_from, y_from);
+    for(int k = 0; k < STBL_NELEM; k++) {ev->y[k] = y_to[k] - y_from[k]; sum += ev->y[k];}
 #endif
-    if(sum <= 0) {for(int k = 0; k < STBL_NELEM; k++) {ev->y[k] = stellar_surface_abundance(logM, logZ, la, k);}}
+    if(sum <= 0) {stellar_surface_abundance_all(logM, logZ, la, ev->y);}
     ev->Mej = SingleStars.wind_mass[s]; ev->v_kms = SingleStars.wind_speed[s]; ev->log_age_to = la;
     single_star_scale(ev->y, ev->Mej);
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+    ev->birth_clip = single_star_ejecta_birth_composition(stellar_tables_host_view(), P[i].Metallicity, logZ, ev->y);
+#endif
 }
 
 /* star i delivers dM [Msun] of wind this step, at the speed the table gives at la */
@@ -225,6 +247,9 @@ static void single_star_event_of(int i, int kind, struct single_star_event *ev)
     }
     ev->M_rem = stellar_death_ejecta(logM, logZ, ev->M_trigger, ev->y);
     for(int k = 0; k < STBL_NELEM; k++) {ev->Mej += ev->y[k];}
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+    ev->birth_clip = single_star_ejecta_birth_composition(stellar_tables_host_view(), P[i].Metallicity, logZ, ev->y);
+#endif
 }
 
 static inline int single_star_kind_this_step(int i)
@@ -247,7 +272,11 @@ static double single_star_stochastic_mass_now(int s, double logM, double logZ, i
 {
     if(wd) {return DMAX(stellar_remnant_mass(logM, logZ), 0) / UNIT_MASS_IN_SOLAR;}
     double la = SingleStars.last_wind_log_age[s], w = 0;
-    if(la > 0) {for(int k = 0; k < STBL_NELEM; k++) {w += DMAX(stellar_elem_ej_wind_cumulative(logM, logZ, la, k), 0);}}
+    if(la > 0) {
+        double y[STBL_NELEM];
+        stellar_elem_ej_wind_cumulative_all(logM, logZ, la, y);
+        for(int k = 0; k < STBL_NELEM; k++) {w += DMAX(y[k], 0);}
+    }
     return DMAX(SingleStars.M_drawn[s] - w, 0) / UNIT_MASS_IN_SOLAR;
 }
 #define SINGLE_STAR_TRIGGER_MASS(i, s, logM, logZ, wd) single_star_stochastic_mass_now(s, logM, logZ, wd)
@@ -700,6 +729,9 @@ void single_star_feedback_finalize(const int *list, int n)
             continue;
         }
         double z = 0; for(int k = ELEM_C; k < STBL_NELEM; k++) {z += ev.y[k];}
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+        single_star_book_birth_clip(i, kind, ev.birth_clip);
+#endif
 #ifdef TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS
         if(ev.Mej > 0) { /* a booked event left the star; trace of its table ejecta and the slot yields it sent */
             SINGLE_STAR_CHECK("fb_booked_deposited", removed >= (1 - 1.0e-6) * ev.Mej, "kind=%d ID=%llu M_ejecta=%g removed=%g", kind, (unsigned long long)P[i].ID, ev.Mej, removed);

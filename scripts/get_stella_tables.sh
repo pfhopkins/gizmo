@@ -45,7 +45,12 @@ stamp() { [ -f "$1/stella_tables.stamp" ] || return 0; sed -n "s/^$2: //p" "$1/s
 complete() { local f; for f in "${FILES[@]}"; do [ -e "$1/$f" ] || return 1; done; }
 
 mkdir -p "$(dirname "$PREFIX")"; PREFIX="$(cd "$(dirname "$PREFIX")" && pwd)/$(basename "$PREFIX")"
-exec 9> "$PREFIX.lock"; flock 9   # one installer at a time per PREFIX
+if command -v flock >/dev/null 2>&1; then
+    exec 9> "$PREFIX.lock"; flock 9   # one installer at a time per PREFIX
+else
+    while ! mkdir "$PREFIX.lockdir" 2>/dev/null; do sleep 0.2; done
+    trap 'rmdir "$PREFIX.lockdir" 2>/dev/null || true' EXIT
+fi
 HAVE=""; complete "$PREFIX" 2> /dev/null && HAVE="$(stamp "$PREFIX" stella-tables)"
 if [ -n "${STELLA_TABLES_FROM:-}" ]; then HEAD_NOW=""; else
     HEAD_NOW="$(GIT_TERMINAL_PROMPT=0 timeout 30 git ls-remote "$REPO" "refs/heads/$BRANCH" 2> /dev/null | awk -v r="refs/heads/$BRANCH" '$2 == r {print $1}' || true)"   # empty if it cannot be asked

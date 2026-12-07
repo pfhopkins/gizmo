@@ -21,6 +21,7 @@
 
 #include "mechanical_fb_types.h"  /* provides struct MechFBGasDelta */
 #include "mechanical_fb_cell_energy.h"  /* the thermal energy of one deposit into one cell (pair kernel and host) */
+#include "mechanical_fb_cr_share.h"  /* reduced-speed-of-light factor handling at Stella CR injection */
 #if defined(COSMIC_RAY_FLUID)
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"  /* KOKKOS_INLINE CR helpers */
 #endif
@@ -208,7 +209,8 @@ static void inject_cosmic_rays_into_delta(
     double sum_dEcr = 0.0;
     for(int k = 0; k < N_CR_PARTICLE_BINS; k++)
     {
-        double dEcr = evaluate_cr_transport_reductionfactor(target, k, 0, cell) * CR_energy_to_inject * f_injected[k];
+        double r_cr = mechfb_cr_inject_effective_factor(evaluate_cr_transport_reductionfactor(target, k, 0, cell));
+        double dEcr = r_cr * CR_energy_to_inject * f_injected[k];
         if(dEcr <= 0) continue;
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
         double E_GeV = return_CRbin_kinetic_energy_in_GeV_binvalsNRR(k);

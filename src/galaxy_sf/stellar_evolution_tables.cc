@@ -57,7 +57,7 @@ struct StellarTablesView stellar_tables_host_view(void)
     const struct StellarEvolutionTables &T = StellarTbl;
     v.log_Z = T.log_Z; v.log_M = T.log_M; v.log_age = T.log_age; v.lifetime_yr = T.lifetime_yr; v.remnant_mass = T.remnant_mass; v.t_PMS = T.t_PMS;
     v.elem_ej_SN_mass = T.elem_ej_SN_mass; v.elem_ej_AGB_mass = T.elem_ej_AGB_mass; v.elem_ej_wind_total = T.elem_ej_wind_total;
-    v.type_ia_yields = T.type_ia_yields; v.remnant_type = T.remnant_type;
+    v.type_ia_yields = T.type_ia_yields; v.X_init = T.X_init; v.remnant_type = T.remnant_type;
 #ifdef GALSF_RESOLVEDISM_TYPE_IA
     v.ia_fdead = IaFdead;
 #endif
@@ -98,6 +98,7 @@ static_assert(offsetof(struct StellarEvolutionTables, logR_cm) > offsetof(struct
 static_assert(offsetof(struct StellarEvolutionTables, elem_ej_AGB_mass) == offsetof(struct StellarEvolutionTables, elem_ej_SN_mass) + sizeof(StellarTbl.elem_ej_SN_mass), "table struct layout");
 static_assert(offsetof(struct StellarEvolutionTables, elem_ej_wind_total) == offsetof(struct StellarEvolutionTables, elem_ej_AGB_mass) + sizeof(StellarTbl.elem_ej_AGB_mass), "table struct layout");
 static_assert(offsetof(struct StellarEvolutionTables, type_ia_yields) == offsetof(struct StellarEvolutionTables, elem_ej_wind_total) + sizeof(StellarTbl.elem_ej_wind_total), "table struct layout");
+static_assert(offsetof(struct StellarEvolutionTables, X_init) == offsetof(struct StellarEvolutionTables, type_ia_yields) + sizeof(StellarTbl.type_ia_yields), "table struct layout");
 
 /* The device view (All.StellarTablesDev): where the default execution space reads host memory (host backends; APUs whose
    Kokkos build says so) it is the host view itself, the node-shared segment included; otherwise each table is copied once into
@@ -127,6 +128,7 @@ static void stellar_tables_device_build(void)
     d.elem_ej_SN_mass = stbl_to_device(h.elem_ej_SN_mass, n2d * STBL_NELEM, "stbl_ej_SN"); d.elem_ej_AGB_mass = stbl_to_device(h.elem_ej_AGB_mass, n2d * STBL_NELEM, "stbl_ej_AGB");
     d.elem_ej_wind_total = stbl_to_device(h.elem_ej_wind_total, n2d * STBL_NELEM, "stbl_wind_total");
     d.type_ia_yields = stbl_to_device(h.type_ia_yields, (size_t)STBL_NZ * STBL_NELEM, "stbl_ia_yields");
+    d.X_init = stbl_to_device(h.X_init, (size_t)STBL_NZ * STBL_NELEM, "stbl_X_init");
     d.ia_fdead = stbl_to_device(h.ia_fdead, (size_t) STBL_NZ * IA_FDEAD_NT, "stbl_ia_fdead");
     const float *const *src3[] = {&h.v_wind, &h.log_L_LW, &h.log_L_FUV_total, &h.log_L_FUV_M1, &h.log_L_NUV, &h.log_L_OPT_NIR, &h.log_L_bol, &h.log_Q_ion, &h.log_L_ion_tot, &h.log_L_ion_H0, &h.log_L_ion_He0, &h.log_L_ion_He1, &h.log_L_ion_He2, &h.log_Q_ion_H0};
     const float **dst3[] = {&d.v_wind, &d.log_L_LW, &d.log_L_FUV_total, &d.log_L_FUV_M1, &d.log_L_NUV, &d.log_L_OPT_NIR, &d.log_L_bol, &d.log_Q_ion, &d.log_L_ion_tot, &d.log_L_ion_H0, &d.log_L_ion_He0, &d.log_L_ion_He1, &d.log_L_ion_He2, &d.log_Q_ion_H0};
@@ -219,6 +221,7 @@ void stellar_evolution_tables_load(void)
         err |= stbl_read(f, "elem_ej_SN_mass", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_SN_mass, n2d * STBL_NELEM);
         err |= stbl_read(f, "elem_ej_AGB_mass", H5T_NATIVE_DOUBLE, StellarTbl.elem_ej_AGB_mass, n2d * STBL_NELEM);
         err |= stbl_read(f, "type_ia_yields", H5T_NATIVE_DOUBLE, StellarTbl.type_ia_yields, (size_t)STBL_NZ * STBL_NELEM);
+        err |= stbl_read(f, "X_init", H5T_NATIVE_DOUBLE, StellarTbl.X_init, (size_t)STBL_NZ * STBL_NELEM);
         H5Fclose(f);
         }
         hid_t w = H5Fopen(wind.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
@@ -233,7 +236,7 @@ void stellar_evolution_tables_load(void)
     if(err) {gizmo_request_controlled_stop(7802, "stellar evolution tables: a dataset is missing or has the wrong size", __FILE__, __LINE__, __FUNCTION__); return;}
     /* everything before the pointers is plain data: one broadcast to all ranks */
     MPI_Bcast(&StellarTbl, (int)offsetof(struct StellarEvolutionTables, v_wind), MPI_BYTE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(StellarTbl.elem_ej_SN_mass, (int)(3 * n2d * STBL_NELEM + (size_t)STBL_NZ * STBL_NELEM), MPI_DOUBLE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(StellarTbl.elem_ej_SN_mass, (int)(3 * n2d * STBL_NELEM + 2 * (size_t)STBL_NZ * STBL_NELEM), MPI_DOUBLE, 0, MPI_COMM_WORLD);
     /* the shared segment: from world rank 0 to the other node leaders, in chunks below INT_MAX */
     MPI_Comm leaders;
     MPI_Comm_split(MPI_COMM_WORLD, (GizmoNodeRankOfTask == 0) ? 0 : MPI_UNDEFINED, ThisTask, &leaders);
@@ -359,9 +362,19 @@ double stellar_surface_abundance(double logM, double logZ, double log_age, int e
     return stbl_surface_abundance(stbl_host, logM, logZ, log_age, elem);
 }
 
+void stellar_surface_abundance_all(double logM, double logZ, double log_age, double *out)
+{
+    stbl_surface_abundance_all(stbl_host, logM, logZ, log_age, out);
+}
+
 double stellar_type_ia_yield(double logZ, int elem)
 {
     return stbl_type_ia_yield(stbl_host, logZ, elem);
+}
+
+double stellar_X_init(double logZ, int elem)
+{
+    return stbl_X_init(stbl_host, logZ, elem);
 }
 
 /* Absolute element ejecta tables [Msun] — X_init baked in by table builder.
@@ -385,6 +398,11 @@ double stellar_death_ejecta(double logM, double logZ, double M_death, double *m_
 double stellar_elem_ej_wind_cumulative(double logM, double logZ, double log_age, int elem)
 {
     return stbl_wind_cumulative(stbl_host, logM, logZ, log_age, elem);
+}
+
+void stellar_elem_ej_wind_cumulative_all(double logM, double logZ, double log_age, double *out)
+{
+    stbl_wind_cumulative_all(stbl_host, logM, logZ, log_age, out);
 }
 
 #ifdef GALSF_RESOLVEDISM_TYPE_IA

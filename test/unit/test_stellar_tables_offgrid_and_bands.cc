@@ -8,8 +8,9 @@
 //   4. stbl_death_ejecta closure: WINDS on and off, FSN/DBH Mej == 0, PISN M_rem == 0, M_rem + sum_k m_k == M_death.
 //   5. single_star_band_luminosities_core and single_star_rt_band_luminosities_core: L_68 >= 0 under float32 rounding
 //      (when log_L_FUV_M1 > log_L_FUV_total by a few ulps), and TreeCol vs M1 6-13.6 eV (G0) conservation.
-// Both arms of GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP: tests 1, 2 and 4 (winds off) above run with the flag on; with it
-// off (the default, as stella_dev) wind speed, surface abundances and cumulative wind must equal stella_dev's lookups without
+// Both arms of GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP: tests 1, 2 and 4 (winds off) above run with the flag on (the Stella
+// default in all Config_stella_*.sh); with it off (the bare non-Stella default) wind speed, surface abundances and cumulative wind
+// must equal stella_dev's lookups without
 // the flag bit for bit (resolvedism_wind_lookup.h, resolvedism_stellar_tables.cc at c550ee584, copied below as the reference),
 // the late-wind release to elem_ej_wind_total is there without the flag too, and the death closure holds with WINDS on and off.
 #include "test_harness.h"
@@ -634,6 +635,33 @@ TEST_CASE("flag off: stbl_death_ejecta closure, WINDS on and off; without WINDS 
     for(int k = 0; k < STBL_NELEM; k++) {ref[k] = DMAX(ej[inode * STBL_NELEM + k], 0) + sd_wind_cumulative(S, S.log_M[im], S.log_Z[iz], log_end, k); sum += ref[k];}
     double D = sum + ((S.remnant_type[inode] == REM_PISN) ? 0 : DMAX(S.remnant_mass[inode], 0));
     for(int k = 0; k < STBL_NELEM; k++) {CHECK(e[k] == ((D > 0) ? ref[k] / D : 0));}
+}
+
+TEST_CASE("stbl_wind_cumulative_all and stbl_surface_abundance_all match per-element lookups bit for bit (flag on and off)") {
+    SyntheticTables S;
+    StellarTablesView T_on = S.view_as<StellarTablesView>();
+    pm_off_ns::StellarTablesView T_off = S.view_as<pm_off_ns::StellarTablesView>();
+    for(double M : {8.0, 14.7, 37.4, 85.0, 290.0}) {
+        for(double Z : {0.0001, 0.002, 0.014, 0.03}) {
+            double logM = std::log10(M), logZ = std::log10(Z);
+            double lt = stbl_interp2d(T_on, T_on.lifetime_yr, logM, logZ);
+            for(double frac : {0.01, 0.35, 0.92, 0.999, 1.0, 1.25}) {
+                double la = std::log10(DMAX(frac * lt, 100.0));
+                double w_all_on[STBL_NELEM], s_all_on[STBL_NELEM];
+                double w_all_off[STBL_NELEM], s_all_off[STBL_NELEM];
+                stbl_wind_cumulative_all(T_on, logM, logZ, la, w_all_on);
+                stbl_surface_abundance_all(T_on, logM, logZ, la, s_all_on);
+                pm_off_ns::stbl_wind_cumulative_all(T_off, logM, logZ, la, w_all_off);
+                pm_off_ns::stbl_surface_abundance_all(T_off, logM, logZ, la, s_all_off);
+                for(int k = 0; k < STBL_NELEM; k++) {
+                    CHECK(w_all_on[k]  == stbl_wind_cumulative(T_on, logM, logZ, la, k));
+                    CHECK(s_all_on[k]  == stbl_surface_abundance(T_on, logM, logZ, la, k));
+                    CHECK(w_all_off[k] == pm_off_ns::stbl_wind_cumulative(T_off, logM, logZ, la, k));
+                    CHECK(s_all_off[k] == pm_off_ns::stbl_surface_abundance(T_off, logM, logZ, la, k));
+                }
+            }
+        }
+    }
 }
 
 TEST_MAIN()

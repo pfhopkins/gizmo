@@ -21,6 +21,10 @@
 #include "../system/gpu_particles_arena.h"
 #include "single_star_record.h"
 #include "photoion_per_direction.h"
+#ifdef GALSF_RESOLVEDISM_PHOTOION_BILL_HE_ELECTRONS
+#include "../cooling/sgchem/sgchem_consts.h"
+#endif
+#include "photoion_recomb_bill.h"
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/loop_routes.h"   /* OUTPUT_LOOP_ROUTES */
 
@@ -212,7 +216,7 @@ PiCallScalars PiSpecBase::populate_call_scalars(const neighbor_loop_args& args)
 {
     PiCallScalars s;
     s.common = nlr_common_scalars_from_all();
-    s.bill_fac = PI_ALPHA_B * HYDROGEN_MASSFRAC * HYDROGEN_MASSFRAC / (PROTONMASS_CGS * PROTONMASS_CGS) * All.cf_a3inv * UNIT_DENSITY_IN_CGS * UNIT_MASS_IN_CGS;
+    s.bill_fac = photoion_recomb_bill_cgs(PI_ALPHA_B, HYDROGEN_MASSFRAC, PROTONMASS_CGS, All.cf_a3inv * UNIT_DENSITY_IN_CGS, UNIT_MASS_IN_CGS);
 #ifdef GALSF_FB_PHOTOIONIZATION_RECOMBINATION_AT_CELL_TEMPERATURE
     for(int k = 0; k < PI_ALPHA_NT; k++) {s.alpha_ratio[k] = chem_case_b_rate(pow(10., 4. + 0.1 * k)) / chem_case_b_rate(1.e4);}
 #endif
@@ -524,7 +528,7 @@ static void photoionization_every_step(double max_r, double t_start)
         pi_src s; std::memset(&s, 0, sizeof(s)); s.i = i; s.Q = Q; s.prev = -1;
         for(int k = 0; k < PI_NPIX; k++) {s.held[k] = -1; s.mark[k] = -1;}
         double nH = (P[i].DensityAroundParticle > 0) ? HYDROGEN_MASSFRAC * P[i].DensityAroundParticle * All.cf_a3inv * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS : 1.0;
-        double R = pow(3.0 * Q / (4.0 * M_PI * PI_ALPHA_B * nH * nH), 1.0/3.0) / (UNIT_LENGTH_IN_CGS * All.cf_atime); /* the mean-density guess */
+        double R = pow(3.0 * Q / (4.0 * M_PI * PI_ALPHA_B * photoion_recomb_bill_he_factor() * nH * nH), 1.0/3.0) / (UNIT_LENGTH_IN_CGS * All.cf_atime); /* the mean-density guess */
         R = DMAX(R, P[i].KernelRadius); if(R <= 0) {R = All.ForceSoftening[P[i].Type];}
         if(max_r > 0 && R > max_r) {R = max_r;}
         s.R = R; S.push_back(s);
@@ -649,7 +653,7 @@ void photoionization_per_direction(void)
         if(s.prev >= 0 && pi_row_end(pi_tab[s.prev], dti) < All.Ti_Current) {s.prev = -1;} /* its cells expired */
         for(int k = 0; k < PI_NPIX; k++) {s.held[k] = -1;}
         double nH = (P[i].DensityAroundParticle > 0) ? HYDROGEN_MASSFRAC * P[i].DensityAroundParticle * All.cf_a3inv * UNIT_DENSITY_IN_CGS / PROTONMASS_CGS : 1.0;
-        double R = pow(3.0 * Q / (4.0 * M_PI * PI_ALPHA_B * nH * nH), 1.0/3.0) / (UNIT_LENGTH_IN_CGS * All.cf_atime); /* the mean-density guess */
+        double R = pow(3.0 * Q / (4.0 * M_PI * PI_ALPHA_B * photoion_recomb_bill_he_factor() * nH * nH), 1.0/3.0) / (UNIT_LENGTH_IN_CGS * All.cf_atime); /* the mean-density guess */
         R = DMAX(R, P[i].KernelRadius); if(R <= 0) {R = All.ForceSoftening[P[i].Type];}
         if(max_r > 0 && R > max_r) {R = max_r;}
         s.R = R; S.push_back(s);

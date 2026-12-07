@@ -354,3 +354,30 @@ def test_wind_guard(tmp_path, change, message):
 def test_no_stella_config_sets_the_chunk_escape():
     for c in sorted(CFG.glob("Config_stella_*.sh")):
         assert not any(l.split() and l.split()[0] == "TEST_RESOLVEDISM_WINDS_IN_CHUNKS" for l in c.read_text().splitlines()), c.name
+
+
+@pytest.mark.parametrize("cfg_file,extra,message", [
+    ("Config_stella_cloud.sh", "GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION\n#undef GALSF_RESOLVEDISM_METALS_INDIVIDUAL",
+     "GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION needs"),
+    ("Config_stella_cloud.sh", "GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE",
+     "GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE needs COSMIC_RAY_FLUID"),
+    ("Config_stella_cloud.sh", "GALSF_RESOLVEDISM_PHOTOION_BILL_HE_ELECTRONS",
+     "GALSF_RESOLVEDISM_PHOTOION_BILL_HE_ELECTRONS is for GALSF_FB_PHOTOIONIZATION_PER_DIRECTION with SGCHEM and CHEMISTRYNETWORK=17"),
+], ids=["birth_comp_without_metals_individual", "cr_full_share_without_cr_fluid", "he_bill_on_net5"])
+def test_feedback_extension_guards(tmp_path, cfg_file, extra, message):
+    """STL-403, STL-356 and STL-409 extension switches stop the build with a clear #error when prerequisites are missing."""
+    lines = (CFG / cfg_file).read_text().splitlines()
+    hdr = ["#ifndef GIZMO_config_H", "#define GIZMO_config_H"]
+    for l in lines:
+        f = l.split()
+        if f and f[0][0] != "#":
+            k, _, val = f[0].partition("=")
+            hdr.append(f"#define {k} {val}")
+    for l in extra.splitlines():
+        hdr.append(l if l.startswith("#") else f"#define {l}")
+    (tmp_path / "GIZMO_config.h").write_text("\n".join(hdr + ["#endif"]) + "\n")
+    (tmp_path / "probe.cc").write_text('#include "GIZMO_config.h"\n#include "declarations/precompiler_logic.h"\n')
+    r = subprocess.run(["c++", "-std=c++20", "-E", f"-I{tmp_path}", f"-I{REPO / 'src'}", str(tmp_path / "probe.cc")],
+                       capture_output=True, text=True)
+    assert r.returncode != 0 and message in r.stderr, r.stderr[-2000:]
+
