@@ -286,7 +286,7 @@ class Table(unittest.TestCase):
     def cmp(self, rows, z=0.014, pms=None, **kw):
         # every real run logs t_PMS + lifetime in the lifetime column, so the default fixture
         # carries t_PMS; pass pms=ZERO_PMS for the no-t_PMS case
-        bad, zi, _ = S.compare_to_table(rows, Z_AXIS, M_INIT, REMNANT, LIFE, z,
+        bad, zi, _, _unv = S.compare_to_table(rows, Z_AXIS, M_INIT, REMNANT, LIFE, z,
                                         PMS if pms is None else pms, **kw)
         return bad, zi
 
@@ -440,25 +440,25 @@ class ForcedSN(unittest.TestCase):
         return S.compare_to_table(rows, Z_AXIS, M_INIT, REMNANT, LIFE, 0.014, **kw)
 
     def test_undeclared_forced_row_fails(self):
-        bad, _, n = self.call([self.forced()])
+        bad, _, n, _unv = self.call([self.forced()])
         self.assertEqual(n, 1)
         self.assertEqual(len(bad), 1)
         self.assertIn('must not be set in production', bad[0])
 
     def test_declared_forced_row_passes(self):
-        bad, _, n = self.call([self.forced()], forced_expected=True)
+        bad, _, n, _unv = self.call([self.forced()], forced_expected=True)
         self.assertEqual((bad, n), ([], 1))
 
     def test_a_forced_row_is_still_judged_on_its_remnant_type(self):
         r = self.forced()
         r[S.C_REMNANT] = 5          # PISN at 12 Msun contradicts the table whatever the timing
-        bad, _, _ = self.call([r], forced_expected=True)
+        bad, _, _, _unv = self.call([r], forced_expected=True)
         self.assertEqual(len(bad), 1)
         self.assertIn('remnant type', bad[0])
 
     def test_a_forced_row_is_not_judged_on_its_death_age(self):
         # died at 1 kyr with a table lifetime of 17.6 Myr: right, because the lifetime was bypassed
-        bad, _, _ = self.call([self.forced()], forced_expected=True)
+        bad, _, _, _unv = self.call([self.forced()], forced_expected=True)
         self.assertEqual(bad, [])
 
     def test_a_declared_forced_run_cannot_judge_any_death_age(self):
@@ -466,19 +466,19 @@ class ForcedSN(unittest.TestCase):
         # NOT caught by is_forced_row: stella_dev's 12 Msun died at 9.93e+02 yr with
         # life=1.802e+07 logged. Under --forced-sn no death age is judged, zeroed or not.
         early = row(mstar=20.0, life=8.9994e6, age=6.0e6, remnant=2, sid=9)
-        bad, _, n = self.call([self.forced(), early], forced_expected=True)
+        bad, _, n, _unv = self.call([self.forced(), early], forced_expected=True)
         self.assertEqual((bad, n), ([], 1))
 
     def test_the_same_early_death_is_judged_when_not_declared(self):
         early = row(mstar=20.0, life=8.9994e6, age=6.0e6, remnant=2, sid=9)
-        bad, _, _ = self.call([early])
+        bad, _, _, _unv = self.call([early])
         self.assertEqual(len(bad), 1)
         self.assertIn('died at', bad[0])
 
     def test_a_declared_forced_run_still_judges_the_lifetime_value(self):
         # the lifetime column is the table lookup even when the timing is forced
         wrong = row(mstar=20.0, life=1.5e7, age=1.0e3, remnant=2, sid=11)
-        bad, _, _ = self.call([wrong], forced_expected=True)
+        bad, _, _, _unv = self.call([wrong], forced_expected=True)
         self.assertEqual(len(bad), 1)
         self.assertIn('lifetime', bad[0])
 
@@ -486,7 +486,7 @@ class ForcedSN(unittest.TestCase):
         # id=1 m=12.000 rem=2 age=9.933096e+02 life=1.802147e+07 E=1e51 st=0 (job 1147842);
         # 12 Msun sits between the 12 and 14 Msun grid points, lifetime 17.642 Myr there
         r = row(mstar=12.0, life=17.642e6, age=9.933096e2, remnant=2, sid=1)
-        bad, _, _ = self.call([r], forced_expected=True)
+        bad, _, _, _unv = self.call([r], forced_expected=True)
         self.assertEqual(bad, [])
 
     def test_is_forced_row_boundary(self):
@@ -735,14 +735,14 @@ class DeathAge(unittest.TestCase):
 
     def test_the_row_passes_the_real_check_at_the_right_metallicity(self):
         r = row(mstar=12.0, life=1.802147e+07, age=9.933096e+02, remnant=2, sid=1)
-        bad, _, _ = S.compare_to_table([r], Z_LOW, M_LOW, [[2, 2], [2, 2]], LIFE_LOW,
+        bad, _, _, _unv = S.compare_to_table([r], Z_LOW, M_LOW, [[2, 2], [2, 2]], LIFE_LOW,
                                        0.1 * 0.014, PMS_LOW, forced_expected=True)
         self.assertEqual(bad, [])
 
     def test_the_same_row_fails_if_judged_at_solar_metallicity(self):
         # what my gate did before: 2.2% off, a false finding against a correct code
         r = row(mstar=12.0, life=1.802147e+07, age=9.933096e+02, remnant=2, sid=1)
-        bad, _, _ = S.compare_to_table([r], [0.014], M_LOW, [[2, 2]],
+        bad, _, _, _unv = S.compare_to_table([r], [0.014], M_LOW, [[2, 2]],
                                        [[1.764205e+07, 1.460e+07]], 0.014, [[0.0, 0.0]],
                                        forced_expected=True)
         self.assertEqual(len(bad), 1)
@@ -979,3 +979,66 @@ class WindsFlagDetection(unittest.TestCase):
 
     def test_no_config_anywhere_is_unknown_not_a_guess(self):
         self.assertEqual(S.winds_are_on(self.d)[0], None)
+
+
+class BirthMetallicityAndRemnantCorner(unittest.TestCase):
+    """Orion's two findings, 2026-12-07, regression-tested.
+
+    (a) The code reads each star's OWN birth metallicity (SingleStars.Z_birth[s],
+        single_star_feedback.cc:118-122) and SNinfo.txt does not log it, so a row from enriched
+        gas cannot be judged against the run's InitMetallicity. Such a row must be reported
+        UNVERIFIABLE, never failed.
+    (b) stbl_remnant_type takes the NEAREST CORNER on the index fractions of log Z and log M
+        (stellar_evolution_tables.h:165-173), not the nearest node in linear Z, and not "either
+        mass bracket".
+    """
+
+    # the exact case Orion named: nodes 0.006 and 0.008 with the run at 0.007
+    Z_SPLIT = [0.006, 0.008]
+    M_SPLIT = [60.0, 70.0]
+    # remnant_type differs between the two metallicity rows, as release2_805dc67 does at M = 65/70
+    REM_SPLIT = [[4, 4], [3, 3]]
+
+    def test_nearest_corner_is_taken_in_log_Z_not_linear_Z(self):
+        # linear: (0.007-0.006)/0.002 = 0.500, NOT > 0.5 -> would pick Z = 0.006 -> type 4
+        # log:    ln(7/6)/ln(8/6)    = 0.536,     > 0.5 -> the code picks Z = 0.008 -> type 3
+        got = S.code_remnant_type(65.0, 0.007, self.M_SPLIT, self.Z_SPLIT, self.REM_SPLIT)
+        self.assertEqual(got, 3, 'the code picks the log-Z-nearest corner, so type 3')
+        lin = min(range(len(self.Z_SPLIT)), key=lambda i: abs(self.Z_SPLIT[i] - 0.007))
+        self.assertEqual(int(self.REM_SPLIT[lin][0]), 4,
+                         'and the retired linear rule would have given 4 -- the false failure')
+
+    def test_below_the_halfway_point_the_lower_corner_is_taken(self):
+        self.assertEqual(S.code_remnant_type(65.0, 0.0062, self.M_SPLIT, self.Z_SPLIT,
+                                             self.REM_SPLIT), 4)
+
+    def test_mass_corner_also_switches_at_the_log_halfway_point(self):
+        rem = [[4, 3], [4, 3]]                      # differs along M, not Z
+        self.assertEqual(S.code_remnant_type(63.0, 0.007, self.M_SPLIT, self.Z_SPLIT, rem), 4)
+        self.assertEqual(S.code_remnant_type(68.0, 0.007, self.M_SPLIT, self.Z_SPLIT, rem), 3)
+
+    def test_a_type_that_no_metallicity_gives_is_still_a_failure(self):
+        r = row(mstar=20.0, remnant=6, life=8.999416e+06, age=8.999416e+06)
+        bad, _, _, unv = S.compare_to_table([r], Z_AXIS, M_INIT, REMNANT, LIFE, 0.014)
+        self.assertEqual(len(unv), 0, 'type 6 is nowhere in the table: not unverifiable')
+        self.assertTrue(any('no table metallicity gives 6' in b for b in bad), bad)
+
+    def test_a_lifetime_from_another_metallicity_is_unverifiable_not_failed(self):
+        # a 20 Msun star logged with the Z = 0.017 lifetime while the run says Z = 0.014
+        r = row(mstar=20.0, remnant=2, life=8.874312e+06, age=8.874312e+06)
+        bad, _, _, unv = S.compare_to_table([r], Z_AXIS, M_INIT, REMNANT, LIFE, 0.014)
+        self.assertEqual(len(bad), 0, 'an enriched birth Z must not be reported as a failure')
+        self.assertEqual(len(unv), 1, unv)
+        self.assertIn('0.017', unv[0])
+        self.assertIn('enriched birth Z', unv[0])
+
+    def test_a_lifetime_matching_no_metallicity_is_still_a_failure(self):
+        r = row(mstar=20.0, remnant=2, life=5.0e+06, age=5.0e+06)
+        bad, _, _, unv = S.compare_to_table([r], Z_AXIS, M_INIT, REMNANT, LIFE, 0.014)
+        self.assertEqual(len(unv), 0)
+        self.assertTrue(any('no table metallicity reproduces it' in b for b in bad), bad)
+
+    def test_the_run_metallicity_row_still_passes_cleanly(self):
+        r = row(mstar=20.0, remnant=2, life=8.999416e+06, age=8.999416e+06)
+        bad, _, _, unv = S.compare_to_table([r], Z_AXIS, M_INIT, REMNANT, LIFE, 0.014)
+        self.assertEqual((bad, unv), ([], []))

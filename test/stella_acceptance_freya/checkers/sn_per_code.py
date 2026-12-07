@@ -187,6 +187,29 @@ def _frac(val, grid):
     return lo, hi, min(max(f, 0.0), 1.0)
 
 
+def code_remnant_type(m, z, m_init, z_axis, remnant):
+    """The remnant type the CODE would read: stbl_remnant_type, stellar_evolution_tables.h:165-173.
+
+        int iz, im; double fz, fm; stbl_idx_ZM(T, logM, logZ, &iz, &fz, &im, &fm);
+        int iz_near = (fz > 0.5) ? iz + 1 : iz;
+        int im_near = (fm > 0.5) ? im + 1 : im;
+
+    NEAREST CORNER on the index fractions of log Z and log M, clamped at the top index -- not the
+    nearest node in linear Z, and not "either mass bracket". Orion, 2026-12-07: this gate used
+    argmin |Z_node - z_run| in LINEAR Z and accepted either mass bracket, which diverges from the
+    code and produces false failures. At InitMetallicity 0.5 Zsun (Z = 0.007) the nodes are 0.006
+    and 0.008: linear picks 0.006, the code picks 0.008 (fz = 0.535), and with tables
+    release2_805dc67 remnant_type differs between those rows at M = 65, 70, 130 and 250. Accepting
+    either bracket also let a wrong type through whenever the two brackets disagreed.
+    """
+    lz = math.log(z) if z > 0 else math.log(1.0e-10)
+    ilz, ihz, fz = _frac(lz, [math.log(v) for v in z_axis])
+    ilm, ihm, fm = _frac(math.log(m), [math.log(v) for v in m_init])
+    iz = ihz if fz > 0.5 else ilz
+    im = ihm if fm > 0.5 else ilm
+    return int(remnant[min(iz, len(z_axis) - 1)][min(im, len(m_init) - 1)])
+
+
 def interp2d(m, z, m_init, z_axis, grid):
     """Bilinear on the RAW values in (log M, log Z) -- what the code does.
 
@@ -312,8 +335,18 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
     in production". So without forced_expected a bypassed row is a FAILURE: it means
     GALSF_RESOLVEDISM_INSTANT_SN reached a production run.
     """
-    zi = min(range(len(z_axis)), key=lambda i: abs(z_axis[i] - z_run))
-    bad, n_forced = [], 0
+    # Z_BIRTH IS NOT THE RUN'S InitMetallicity. The code evaluates lifetime, t_PMS and remnant
+    # type at each star's OWN birth metallicity (single_star_logMZ, single_star_feedback.cc:118-122,
+    # reading SingleStars.Z_birth[s]), and SNinfo.txt does NOT log it -- the row carries
+    # mstar = M_drawn and no Z (single_star_log, :545-570; r.zej is EJECTA metals, not birth Z).
+    # So any star born from gas that winds, AGB or earlier SNe have enriched is judged here at the
+    # wrong Z. Orion, 2026-12-07; a run whose SNe all come from IC-metallicity stars hides it,
+    # which is why the forced-SN row agreed to 2e-7.
+    # Rather than emit false failures, a row that disagrees at z_run but AGREES at some other
+    # metallicity node is reported as UNVERIFIABLE with that node named. A row that matches no
+    # metallicity at all is still a failure.
+    zi = min(range(len(z_axis)), key=lambda i: abs(z_axis[i] - z_run))  # reporting only
+    bad, unverifiable, n_forced = [], [], 0
     if pms is None:
         pms = [[0.0] * len(m_init) for _ in z_axis]
     for r in rows:
@@ -324,10 +357,21 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
             bad.append('id %d: m_star %.3f outside the table axis %.3f-%.3f'
                        % (int(r[C_ID]), m, m_init[0], m_init[-1]))
             continue
-        lo, hi = _bracket(m, m_init)
-        if rt not in (int(remnant[zi][lo]), int(remnant[zi][hi])):
-            bad.append('id %d (m=%.3f): remnant type %d, table brackets give %d and %d'
-                       % (int(r[C_ID]), m, rt, int(remnant[zi][lo]), int(remnant[zi][hi])))
+        want_rt = code_remnant_type(m, z_run, m_init, z_axis, remnant)
+        if rt != want_rt:
+            alt = [zz for zz in z_axis
+                   if code_remnant_type(m, zz, m_init, z_axis, remnant) == rt]
+            if alt:
+                unverifiable.append('id %d (m=%.3f): remnant type %d, the code gives %d at the '
+                                    'run metallicity %.4g -- but %d at Z = %s, so this is '
+                                    'consistent with an enriched birth Z that SNinfo.txt does '
+                                    'not log'
+                                    % (int(r[C_ID]), m, rt, want_rt, z_run, rt,
+                                       ', '.join('%.4g' % zz for zz in alt)))
+            else:
+                bad.append('id %d (m=%.3f): remnant type %d, the code gives %d at Z = %.4g and '
+                           'no table metallicity gives %d'
+                           % (int(r[C_ID]), m, rt, want_rt, z_run, rt))
         if int(r[C_STATUS]) == ST_NOGAS:
             continue                      # see check_rule: a retry's lifetime column is 0 on sd
         if is_forced_row(r):
@@ -341,8 +385,22 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
             continue
         want = table_death_age(m, z_run, m_init, z_axis, life, pms)
         if abs(life_log - want) > tol_life * want:
-            bad.append('id %d (m=%.3f): lifetime %.4e yr, table gives %.4e (%.1f%% off)'
-                       % (int(r[C_ID]), m, life_log, want, 100 * abs(life_log - want) / want))
+            alt = [zz for zz in z_axis
+                   if abs(life_log - table_death_age(m, zz, m_init, z_axis, life, pms))
+                   <= tol_life * table_death_age(m, zz, m_init, z_axis, life, pms)]
+            if alt:
+                unverifiable.append('id %d (m=%.3f): lifetime %.4e yr disagrees with the table at '
+                                    'the run metallicity %.4g (%.4e, %.1f%% off) but agrees at '
+                                    'Z = %s -- consistent with an enriched birth Z that '
+                                    'SNinfo.txt does not log'
+                                    % (int(r[C_ID]), m, life_log, z_run, want,
+                                       100 * abs(life_log - want) / want,
+                                       ', '.join('%.4g' % zz for zz in alt)))
+            else:
+                bad.append('id %d (m=%.3f): lifetime %.4e yr, table gives %.4e (%.1f%% off) at '
+                           'Z = %.4g, and no table metallicity reproduces it'
+                           % (int(r[C_ID]), m, life_log, want,
+                              100 * abs(life_log - want) / want, z_run))
         if forced_expected:
             # TestSNTime0 forces the explosion but still logs the table lifetime, so the row is
             # not caught by is_forced_row: stella_dev's 12 Msun died at 9.93e+02 yr with
@@ -351,7 +409,7 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
         if age < life_log - step_yr or age > life_log + step_yr:
             bad.append('id %d: died at %.4e yr with table lifetime %.4e yr'
                        % (int(r[C_ID]), age, life_log))
-    return bad, zi, n_forced
+    return bad, zi, n_forced, unverifiable
 
 
 def find_params(run):
@@ -490,9 +548,22 @@ def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0
                if 'remnant_mass' in f else None)
         z_sun = float(f.attrs['Z_sun']) if 'Z_sun' in f.attrs else 0.014
     z_run = z_solar * z_sun          # InitMetallicity is in solar units; the table states Z_sun
-    bad, zi, n_forced = compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms,
-                                         tol_life, step_yr, forced_expected)
+    bad, zi, n_forced, unverifiable = compare_to_table(rows, z_axis, m_init, remnant, life,
+                                                       z_run, pms, tol_life, step_yr,
+                                                       forced_expected)
     notes = table_energy_notes(rows, table_energy)
+    # The Z_birth assumption is stated on EVERY run, pass or fail: it is the one input this
+    # checker cannot read from the log (Orion, 2026-12-07).
+    notes = list(notes) + [
+        'ASSUMES Z_birth = InitMetallicity = %.4g for every star. The code uses each star\'s own '
+        'SingleStars.Z_birth[s] and SNinfo.txt does not log it, so rows from enriched gas are '
+        'judged here at the wrong metallicity.' % z_run]
+    if unverifiable:
+        notes.append('%d row(s) UNVERIFIABLE: they disagree at the run metallicity but agree at '
+                     'another table metallicity, which is what an enriched birth Z looks like. '
+                     'They are NOT counted as failures and NOT counted as passes.'
+                     % len(unverifiable))
+        notes.extend('  ' + u for u in unverifiable)
     if pre is not None and rem is not None:
         ej_find, ej_n, ej_skip = check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run,
                                                    forced_expected=forced_expected,
