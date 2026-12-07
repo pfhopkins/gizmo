@@ -1643,6 +1643,8 @@ void pmtidaltensor_periodic_diff(void);
 int pmtidaltensor_nonperiodic_diff(int grnr);
 void pmtidaltensor_periodic_fourier(int component);
 int pmtidaltensor_nonperiodic_fourier(int component, int grnr);
+void pmforce_periodic_with_tidal(void);
+int pmforce_nonperiodic_with_tidal(int grnr);
 #endif
 #endif
 
