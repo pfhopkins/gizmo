@@ -187,6 +187,23 @@ def _frac(val, grid):
     return lo, hi, min(max(f, 0.0), 1.0)
 
 
+def near_corner_tie(z, z_axis, eps=6.0e-8):
+    """True when z puts the Z index fraction within float rounding of the fz = 0.5 corner tie.
+
+    BirthMetallicity is written as MyOutputFloat -- single precision unless the run was built
+    with OUTPUT_IN_DOUBLEPRECISION (io.cc:1098) -- so a value within ~1e-7 relative of a tie
+    could have fallen the other side in the run, and the nearest-corner rule would then have
+    read a different node. Uniform ICs sit far from a tie, so this is a caveat on the report
+    rather than a tolerance: a measured-Z mismatch at a tie says so instead of failing silently.
+    """
+    lo, hi, fz = _frac(math.log(z) if z > 0 else math.log(1.0e-10),
+                       [math.log(v) for v in z_axis])
+    if lo == hi:
+        return False
+    span = abs(math.log(z_axis[hi]) - math.log(z_axis[lo]))
+    return abs(fz - 0.5) <= eps / max(span, 1.0e-30)
+
+
 def _corner_z_index(z, z_axis):
     """The z_axis INDEX stbl_remnant_type snaps to at metallicity z (the nearest corner)."""
     lz = math.log(z) if z > 0 else math.log(1.0e-10)
@@ -549,11 +566,18 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
         # code reads (single_star_logMZ, single_star_feedback.cc:118-122) and it removes the
         # assumption rather than working around it; a row whose particle is in no snapshot falls
         # back to the run metallicity and is still subject to the enrichment argument below.
+        # THE DEATH PATH FLOORS AT 1e-10 AND HAS NO InitMetallicity FALLBACK. resolvedism_fb.cc
+        # :1285 is logZ = log10(DMAX(P[i].BirthMetallicity, 1e-10)), and that is the lookup the
+        # remnant type, the lifetime and stellar_death_ejecta all use. A DIFFERENT path, :868,
+        # does fall back to InitMetallicity and floors at 1e-8, but it is the sampled-star retry
+        # path, not this one (Orion, 2026-12-07). So a matched row whose BirthMetallicity is zero
+        # is judged at 1e-10, exactly as the code would, NOT at the run metallicity.
         z_row, z_is_measured = z_run, False
         if zbirth:
             z_known = zbirth.get(int(r[C_ID]))
-            if z_known is not None and z_known > 0:
-                z_row, z_is_measured, n_measured = z_known, True, n_measured + 1
+            if z_known is not None:
+                z_row = z_known if z_known > 0 else 1.0e-10
+                z_is_measured, n_measured = True, n_measured + 1
         if rt == 7:        # Type Ia: a remnant detonating, not a star reaching its lifetime
             continue
         if m < m_init[0] or m > m_init[-1]:
@@ -582,8 +606,12 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
                 bad.append('id %d (m=%.3f): remnant type %d, the code gives %d at Z = %.4g, '
                            '%s'
                            % (int(r[C_ID]), m, rt, want_rt, z_row,
-                              'and its birth metallicity was MEASURED, so there is no other '
-                              'metallicity to appeal to' if z_is_measured else
+                              ('and its birth metallicity was MEASURED, so there is no other '
+                               'metallicity to appeal to'
+                               + (' -- BUT that Z sits on an fz = 0.5 corner tie and the field '
+                                  'is single precision, so the run may have read the other node'
+                                  if near_corner_tie(z_row, z_axis) else ''))
+                              if z_is_measured else
                               ('and no table metallicity an enriched star could reach '
                                '(Z >= the IC floor %.4g) gives %d' % (z_floor, rt))))
         if int(r[C_STATUS]) == ST_NOGAS:
@@ -624,10 +652,57 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
             # not caught by is_forced_row: stella_dev's 12 Msun died at 9.93e+02 yr with
             # life=1.802e+07 logged. The lifetime VALUE stays checked; the death age cannot be.
             continue
-        if age < life_log - step_yr or age > life_log + step_yr:
-            bad.append('id %d: died at %.4e yr with table lifetime %.4e yr'
-                       % (int(r[C_ID]), age, life_log))
+        # One-sided: 0 <= t_fire - t_table <= dt_max. Early is always wrong -- EXCEPT by the
+        # print precision of the column itself. SNinfo writes the lifetime as %.6e, so the
+        # logged value is the true lifetime rounded to 7 digits and the age can sit a round-off
+        # below it in a perfectly correct run. The lower edge therefore carries the log's own
+        # precision, which is a property of the file format and not a tolerance anyone chose;
+        # caught by test_the_column_is_judged_at_print_precision.
+        early_slack = 1.0e-6 * abs(life_log)
+        if age < life_log - early_slack or age > life_log + step_yr:
+            bad.append('id %d: died at %.4e yr with table lifetime %.4e yr -- %s by %.3e yr, '
+                       'and the window is one-sided [0, %.4g yr]'
+                       % (int(r[C_ID]), age, life_log,
+                          'EARLY (beyond the column\'s 7-digit print precision)'
+                          if age < life_log else 'late', abs(age - life_log), step_yr))
     return bad, zi, n_forced, unverifiable, n_measured
+
+
+def max_step_yr(params_path):
+    """MaxSizeTimestep in YEARS, from the run's own params. Returns (dt_yr, how).
+
+    THE DEATH WINDOW IS ONE-SIDED AND ITS WIDTH BELONGS TO THE RUN, NOT TO THIS FILE. The code
+    fires at the first step where the star is older than its tabulated lifetime -- sd's
+    `if(star_age_yr <= lifetime_yr) continue` (resolvedism_fb.cc:320) -- so the death can only be
+    LATE, by at most one step of that star's timebin, which is at most MaxSizeTimestep. An EARLY
+    death is a failure by any amount. The retired default was a flat 1.0e4 yr, which is a number
+    nobody measured: on the WLM run the real bound is 9.78e5 yr and the observed lags were
+    1.07e4 to 1.20e4 yr, so that default failed four correct rows.
+
+    Code time unit = UnitLength_in_cm / UnitVelocity_in_cm_per_s. For a COMOVING run the code
+    time is the scale factor and the conversion needs a and H0, so this returns None there
+    rather than guessing, and the caller keeps the explicit --step-yr.
+    """
+    if not params_path or not os.path.exists(params_path):
+        return None, 'no params file'
+    vals = {}
+    with open(params_path) as fh:
+        for line in fh:
+            parts = line.split('%')[0].split()
+            if len(parts) >= 2:
+                vals[parts[0]] = parts[1]
+    try:
+        if int(float(vals.get('ComovingIntegrationOn', '0'))) != 0:
+            return None, ('ComovingIntegrationOn: code time is the scale factor, so '
+                          'MaxSizeTimestep is not a time -- pass --step-yr explicitly')
+        dt = float(vals['MaxSizeTimestep'])
+        ul = float(vals['UnitLength_in_cm'])
+        uv = float(vals['UnitVelocity_in_cm_per_s'])
+    except (KeyError, ValueError):
+        return None, 'MaxSizeTimestep / UnitLength_in_cm / UnitVelocity_in_cm_per_s not readable'
+    yr = 3.155760e7                      # Julian year in seconds
+    dt_yr = dt * (ul / uv) / yr
+    return dt_yr, ('MaxSizeTimestep %g x (%g/%g) s = %.4g yr' % (dt, ul, uv, dt_yr))
 
 
 def find_params(run):
@@ -1089,6 +1164,10 @@ def main():
     ap.add_argument('--allow-table-skip', action='store_true',
                     help='let a missing h5py or unreadable table print SKIP and still pass. '
                          'Off by default: a check that did not run is not a check that passed.')
+    ap.add_argument('--step-yr', type=float, default=None,
+                    help='the one-sided death window in years. Read from the run'
+                         "'s MaxSizeTimestep by default; pass it for a comoving run, where "
+                         'code time is the scale factor and MaxSizeTimestep is not a time.')
     ap.add_argument('--allow-unverified', action='store_true',
                     help='let rows that can only be explained by an unlogged enriched birth Z '
                          'pass the table check instead of reading UNVERIFIED. Off by default: '
@@ -1187,13 +1266,19 @@ def main():
     else:
         print('        winds %s (GALSF_RESOLVEDISM_WINDS in %s)'
               % ('on' if winds else 'OFF', winds_src))
+    step_yr, step_how = max_step_yr(params)
+    if args.step_yr is not None:
+        step_yr, step_how = args.step_yr, '--step-yr %g (explicit)' % args.step_yr
+    elif step_yr is None:
+        step_yr, step_how = 1.0e4, 'FALLBACK 1e4 yr -- NOT measured (%s)' % step_how
+    print('        dt bound %.4g yr  (%s)' % (step_yr, step_how))
     zbirth, zbirth_how = row_birth_metallicities(args.run)
     print('        Z_birth  %s' % zbirth_how)
     z_floor, floor_how = ic_metallicity_floor(args.run)
     print('        Z floor  %s'
           % ('%.6g  (%s)' % (z_floor, floor_how) if z_floor is not None
              else 'not measured (%s) -- assuming the run metallicity' % floor_how))
-    tbl = check_against_table(rows, tables, z_solar, args.tol_lifetime,
+    tbl = check_against_table(rows, tables, z_solar, args.tol_lifetime, step_yr=step_yr,
                               forced_expected=args.forced_sn,
                               winds_on=True if winds is None else winds,
                               z_floor=z_floor, floor_how=floor_how,
