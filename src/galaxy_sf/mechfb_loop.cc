@@ -339,7 +339,6 @@ void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
                 const_cast<MechFBLocalIn *>(ctx.per_active_local));
         }
     }
-    }
     ctx.per_active_local = nullptr;
     auto *aux = static_cast<Aux*>(args.aux);
     if (aux && aux->d_gas_iter) {
