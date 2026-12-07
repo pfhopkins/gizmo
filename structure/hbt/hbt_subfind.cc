@@ -238,13 +238,7 @@ void hbt_register_catalogue(int num)
 
 std::vector<int> hbt_previous_catalogues(int num)
 {
-    std::vector<std::pair<int, double> > list; hbt_sf_read_index(list);
-    std::vector<std::pair<double, int> > earlier; std::vector<char> listed(HBT_CATALOGUE_ONLY_FIRST, 0);
-    for(const auto &e : list) {if(e.first >= 0 && e.first < HBT_CATALOGUE_ONLY_FIRST) {listed[e.first] = 1;} if(e.first != num && e.second < All.Time) {earlier.push_back(std::make_pair(e.second, e.first));}}
-    std::sort(earlier.begin(), earlier.end()); std::vector<int> out;
-    for(size_t i = earlier.size(); i > 0; i--) {out.push_back(earlier[i - 1].second);}
-    for(int k = (num < HBT_CATALOGUE_ONLY_FIRST ? num : HBT_CATALOGUE_ONLY_FIRST) - 1; k >= 0; k--) {if(!listed[k]) {out.push_back(k);}}
-    return out;
+    return hbt_previous_catalogues_at(All.OutputDir, num, All.Time);
 }
 
 /* the catalogue-only outputs earlier than now keep their numbers; the next one follows them (also after a restart from an earlier time) */

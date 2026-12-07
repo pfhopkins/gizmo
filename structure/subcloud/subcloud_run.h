@@ -190,8 +190,9 @@ static inline int subcloud_run(const subcloud_params &sp, const hbt_unbind_param
     snprintf(fname, 1000, "%s/groups_%03d/subcloud_desc_%03d.hdf5", outdir, num, num); remove(fname);   /* link files of an earlier catalogue with this number no longer fit */
     snprintf(fname, 1000, "%s/groups_%03d/subcloud_prog_%03d.hdf5", outdir, num, num); remove(fname);
     subcloud_file prev; int prevnum = -1;
-    for(int k = num - 1; k >= 0 && prevnum < 0; k--)
+    for(int k : hbt_previous_catalogues_at(outdir, num, in.time))
     {
+        if(prevnum >= 0) {break;}
         snprintf(fname, 1000, "%s/groups_%03d/subcloud_tab_%03d.hdf5", outdir, k, k);
         FILE *fd = fopen(fname, "r"); if(!fd) {continue;}
         fclose(fd);
