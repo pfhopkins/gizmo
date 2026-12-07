@@ -29,11 +29,7 @@ extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct ga
                                                int, int, int, const int *, int, int,
                                                int, const int *, int, int, int);
 extern void hydro_substep_dev_cache_mark_cpu_kicked(int);
-extern void hydro_substep_dev_cache_get_kick_views(const int **, int *, const void **, int *, void **, int *);
 extern void hydro_substep_dev_cache_release(void);
-extern int transport_subcycle_kick_gpu(struct particle_data *, struct gas_cell_data *,
-                                       int, const int *, int, double, struct transport_level_rows, int,
-                                       const int *, int, const void *, int, void *, int, int);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -1031,10 +1027,12 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     }
 #endif
 
-    /* Step-scoped device caches (and per-cell strides) stay live through
-     * transport_subcycle_kick(transport_sub) so the GPU kick can consume
-     * deferred HBM outputs and update dev_cells directly; released at the
-     * end of transport_subcycle_kick on the last round. */
+    if(transport_subcycle_last_round(transport_sub)) {
+        transport_substep_cache_release();
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        transport_level_clear_strides();
+#endif
+    }
     cpu_charge((transport_sub == 0) ? CPU_TRANSPORT_FLUX1 : CPU_TRANSPORT_FLUXN, measure_time());
 }
 
@@ -1047,34 +1045,10 @@ void transport_subcycle_kick(int transport_sub)
 {
     cpu_charge(CPU_MISC, measure_time());
     double sub_frac = All.Transport_Subcycle_dt_fraction;
-    const int is_last = transport_subcycle_last_round(transport_sub);
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     /* the cells updating at this sub-step (the first rows of the list), each over the sub-steps its update covers */
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
-    const int *act_list = gizmo_sym_active_indices;
-    const int use_levels = 1;
-#else
-    const int n_act = (int)ActiveParticleList.size();
-    const struct transport_level_rows levels_now = {0, 1, {0}};
-    const int *act_list = ActiveParticleList.empty() ? NULL : ActiveParticleList.data();
-    const int use_levels = 0;
-#endif
-    const int *dev_active = NULL;
-    const void *dev_out = NULL;
-    void *dev_cells = NULL;
-    int dev_active_rows = 0, dev_out_pending_rows = 0, dev_cells_slots = 0;
-    hydro_substep_dev_cache_get_kick_views(&dev_active, &dev_active_rows,
-                                           &dev_out, &dev_out_pending_rows,
-                                           &dev_cells, &dev_cells_slots);
-    const int ran_gpu = transport_subcycle_kick_gpu(P, CellP, NumPart, act_list, n_act,
-                                                    sub_frac, levels_now, use_levels,
-                                                    dev_active, dev_active_rows,
-                                                    dev_out, dev_out_pending_rows,
-                                                    dev_cells, dev_cells_slots,
-                                                    is_last ? 0 : 1);
-    if(!ran_gpu) {
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
@@ -1085,6 +1059,7 @@ void transport_subcycle_kick(int transport_sub)
         double sub_dt = get_particle_timestep_in_physical(i, P) * sub_frac;
         if(sub_dt <= 0) continue;
 #else
+    (void)transport_sub;
     /* Per-i pure-local kernel: body writes only to P[i]/CellP[i]; the
      * mutating drift-kick helpers (rt_update_driftkick,
      * CosmicRay_Update_DriftKick) already have OMP exposure via
@@ -1092,6 +1067,7 @@ void transport_subcycle_kick(int transport_sub)
      * per-cell calls here (rt_eddington_update_calculation, rt_kappa)
      * read/write only per-i state. Threaded only from the shared host-thread
      * count, so tiny active sets do not pay to start the threads. */
+    const int n_act = (int)ActiveParticleList.size();
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
@@ -1141,14 +1117,7 @@ void transport_subcycle_kick(int transport_sub)
         }
 #endif
     }
-    if(!is_last) {hydro_substep_dev_cache_mark_cpu_kicked(n_act);}
-    }
-    if(is_last) {
-        transport_substep_cache_release();
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        transport_level_clear_strides();
-#endif
-    }
+    hydro_substep_dev_cache_mark_cpu_kicked(n_act);
     cpu_charge(CPU_TRANSPORT_KICK, measure_time());
 }
 
