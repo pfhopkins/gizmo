@@ -1,7 +1,9 @@
 #!/bin/bash
 ####################################################################################################
 # Template_Config_stella.sh — every switch of the Stella single-star ISM model (GALSF_RESOLVEDISM).
-# Uncommented = production configuration (2026-10-14). Commented = optional, alternative or test-only.
+# Uncommented = canonical Default Stella (matches Config_stella_default.sh: C++/CVODE SGChem net 5,
+#   Remy-Ruyer+14 DGR, phase-matched table lookups, post-closing-kick FB + receiver vsig/wakeup).
+# Commented = system-specific setups (zoom net 17, tallbox, cloud CR/KETJU/dust) or experimental/test options.
 # Rules enforced in declarations/precompiler_logic.h are noted as  [req ...] [excl ...] [auto ...].
 # Params-side production values: CosmicRayIonRate 3e-19 (constant), MinGasTemp 10, G0 1.7.
 ####################################################################################################
@@ -27,8 +29,8 @@ GALSF_RESOLVEDISM_INSTANT_SN             % SNe before TimeInstantSN (param) expl
 GALSF_RESOLVEDISM_TYPE_IA                % Type Ia SNe from WD DTD (W7 yields)
 #RESOLVED_ISM_VARIABLE_SN_ENERGY        % Stella SN energies by type: PISN 1e52 erg, ECSN 5e50 erg; default: every SN 1e51 erg
 #RESOLVED_ISM_RECOMPUTE_HYDRO_POST_FB    % with RESOLVED_ISM_FB_AFTER_CLOSING_KICK: wind, AGB and radiation-pressure deposits also redo the hydro pass (not only SN/Ia); off by default and in no production config: +15 % per step on the L10 zoom, energy gain not measurable (docs/stella_options.md)
-#RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED % ON in the Stella configs (model, 2026-12-01): a feedback deposit raises the receiver's signal speed to the post-injection value; needs WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP (docs/stella_options.md; off by default)
-#WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP    % ON in the Stella configs (model, 2026-12-01): a cell woken by a merge, a split or a feedback deposit starts on its own timestep (capped at the highest active bin)
+RESOLVED_ISM_FB_RAISES_RECEIVER_SIGNAL_SPEED % Stella default (2026-12-01, STL-183, STL-559): a feedback deposit raises the receiver's signal speed to the post-injection value; needs WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP
+WAKEUP_MERGE_SPLIT_FROM_OWN_TIMESTEP     % Stella default (2026-12-01): a cell woken by a merge, a split or a feedback deposit starts on its own timestep (capped at the highest active bin)
 #MERGE_INACTIVE_PARENT_COMPLETES_STEP_WITH_OWN_RATES % a merge kicks an inactive parent to the current time with its own rates first (MFM/SPH; docs/stella_options.md; off by default)
 RESOLVED_ISM_FB_AFTER_CLOSING_KICK                % Stella default (Uli 2026-12-02, STL-618): feedback deposited after the closing kick, then the hydro pass is redone on SN/Ia steps (gizmo2017 order; wind heating does not trigger the redo, STL-296); opt-in, in no default config  [excl MFV]
 #GALSF_RESOLVEDISM_SN_SPAWN              % spawn ejecta cells when the FB kernel holds too little gas (prototype)
@@ -75,9 +77,9 @@ NEED_HEALPIX                             % HEALPix support
 ########## Chemistry / cooling ##########
 COOLING                                  % cooling master switch  [auto by SGCHEM]
 COOLING_OPERATOR_SPLIT                   % operator-split cooling
-SGCHEM                                 % non-equilibrium chemistry (Fortran DVODE)  [excl CHIMES]
-SGCHEM_FORTRAN                % legacy Fortran backend (SGCHEM alone = C++/CVODE)
-CHEMISTRYNETWORK=17                      % 17 = full network with CO; 5 = reduced (both ABHE 0.1)
+SGCHEM                                 % non-equilibrium chemistry (C++/CVODE backend by default)  [excl CHIMES]
+#SGCHEM_FORTRAN                          % legacy Fortran DVODE backend (SGCHEM alone = C++/CVODE)
+CHEMISTRYNETWORK=5                       % 5 = default reduced network (cloud/tallbox/wlm); 17 = full network with He+/CO (zoom)
 #SGCHEM_HMINUS_PHOTODETACHMENT_FROM_STELLAR_BANDS % H- photodetachment from the stellar band fields in the upstream bins RT_FREQ_BIN_OPTICAL_NIR (0.4133-3.444 eV), RT_FREQ_BIN_NUV less FUV_6_8EV (3.444-6 eV), FUV_6_8EV + PHOTOELECTRIC (6-13.6 eV) (Shapiro & Kang 1987 cross-section, 3e4 K in-band shape) instead of 4.2e-7 G0; ISRF floor/UVB part keeps 4.2e-7 G0; CMB terms unchanged  [req C++ backend, G0_VARIABLE with RT_NUV + RT_OPTICAL_NIR (or RADPRESSURE)] [excl TREE_RAY, RADTRANSFER] [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #SGCHEM_PRIMORDIAL_HELIUM                % He/H = 0.079 by number (Y = 0.24) in the chemistry and X_H = 0.76 for the gas (as net 1); cosmological zooms. Default nets 5/17: He/H 0.1, X_H 0.7065  [excl ABHE in Config] [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 CO_SHIELDING                             % CO self-shielding
@@ -93,8 +95,8 @@ METALS                                   % metal tracking
 GALSF_RESOLVEDISM_METALS_INDIVIDUAL      % 27 elements H-Zn in Metallicity[]
 #GALSF_RESOLVEDISM_METALS_ISOTOPES       % NOT IMPLEMENTED (#error): 40 isotopes instead of 27 elements
 TURB_DIFF_METALS                         % turbulent metal diffusion
-GALSF_RESOLVEDISM_DUST                   % 5-species dust model  [req FB, METALS_INDIVIDUAL]
-SGCHEM_DGR_REMY_RUYER14                  % no live dust: DGR follows Remy-Ruyer+14 (Table 1, X_CO,Z) below 0.26 Zsun, linear in Z above; chemistry (dust cooling, H2 on grains, photoelectric, A_V), TreeCol dust column, radiation pressure  [excl DUST, DGR_INDEPENDENT_OF_METALLICITY] [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
+#GALSF_RESOLVEDISM_DUST                  % optional 5-species live dust model  [req FB, METALS_INDIVIDUAL] [excl SGCHEM_DGR_REMY_RUYER14]
+SGCHEM_DGR_REMY_RUYER14                  % no live dust: DGR follows Remy-Ruyer+14 (Table 1, X_CO,Z) below 0.26 Zsun, linear in Z above; chemistry (dust cooling, H2 on grains, photoelectric, A_V), TreeCol dust column, radiation pressure  [excl DUST, DGR_INDEPENDENT_OF_METALLICITY]
 #SGCHEM_DGR_INDEPENDENT_OF_METALLICITY % no live dust: DGR = DGRnormalized (x MW) at every Z; with DGRnormalized 0.01 = gizmo2017. Default scales with local Z
 #GALSF_RESOLVEDISM_DUST_SHOCK_DESTRUCTION % shock-tracked SN dust destruction
 #GALSF_RESOLVEDISM_DUST_NO_MCKEE         % disable McKee SN dust destruction
@@ -116,8 +118,8 @@ SGCHEM_DGR_REMY_RUYER14                  % no live dust: DGR follows Remy-Ruyer+
 ADAPTIVE_GRAVSOFT_FORGAS              % adaptive softening for gas only; stars use fixed SofteningStars
 TIDAL_TIMESTEP_CRITERION                 % tidal-tensor timestep criterion
 #ADAPTIVE_TREEFORCE_UPDATE=0.0625        % stale tree forces — incompatible with the tree columns and fluxes
-KETJU_REGULARIZATION                     % MSTAR chain regularisation for stellar encounters  [excl FORCE_EQUAL_TIMESTEPS]
-KETJU_MERGE_STARS                        % stellar collisions (Type 4+4)  [req KETJU_REGULARIZATION]
+#KETJU_REGULARIZATION                    % optional MSTAR chain regularisation for close stellar encounters  [excl FORCE_EQUAL_TIMESTEPS]
+#KETJU_MERGE_STARS                       % optional stellar collisions (Type 4+4)  [req KETJU_REGULARIZATION]
 #KETJU_MERGE_BH                          % BH mergers  [req KETJU_REGULARIZATION]
 #KETJU_MSTAR_SINGLE_TASK                 % opt-out: every region is integrated by one of its compute tasks. Default: regions of KETJU_MSTAR_MPI_MIN_N or more bodies are integrated by all their compute tasks together (MSTAR MPI sharing; results bitwise the same)  [req KETJU_REGULARIZATION]
 #KETJU_MSTAR_MPI_MIN_N=128               % smallest region shared over its compute tasks  [req KETJU_REGULARIZATION, excl KETJU_MSTAR_SINGLE_TASK]
@@ -134,9 +136,9 @@ GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP % table age lookups read each grid
 #GALSF_RESOLVEDISM_PHOTOION_BILL_HE_ELECTRONS % network 17 only: the photoionisation recombination bill counts the He+ electrons (STL-409); off by default [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #GALSF_RESOLVEDISM_SNAPSHOT_KEEPS_LAST_WIND_AGE % last_wind_log_age written to and read from snapshots (LastWindLogAge, STL-36); off by default [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
 #GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE   % with COSMIC_RAY_FLUID: the CR share of Stella SNe and fast winds reaches the CR fluid in full (STL-356); off by default [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
-#GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN   % a gas merge keeps the SF cooldown mass-weighted and the spawn block if either cell has it (STL-429); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
+GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN   % Stella default (STL-429): a gas merge keeps the SF cooldown mass-weighted and the spawn block if either cell has it
 #OUTPUT_MERGE_SF_COOLDOWN_COUNTS   % diagnostic: counts gas merges with an SF cooldown or spawn block on either cell, printed per merge pass (STL-429)
-#GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY   % fresh start: an IC Metallicity sets the total Z of the solar element pattern instead of InitMetallicity (STL-468); off by default, on in the Stella configs [in development (developer: Ulrich Steinwandel, GitHub Ulli1991); please contact the developer before using it]
+GALSF_RESOLVEDISM_IC_ELEMENTS_FROM_METALLICITY   % Stella default (STL-468): fresh start: an IC Metallicity sets the total Z of the solar element pattern instead of InitMetallicity
 GALSF_RESOLVEDISM_METAL_ORIGIN_TRACERS % metal mass by source (SN, AGB, winds, Type Ia); gku: extra passive metal slots, here CellP.MetalMassFrom and the MetalOrigin block; required with GALSF_RESOLVEDISM_FB in Stella builds (no off path) (gku_stella_dev name)
 GALSF_RESOLVEDISM_EVENT_LOGS % per-event logs SNinfo, AGBinfo, WINDinfo, IMFinfo, sfr_rism; required in Stella builds (no off path) (gku_stella_dev name)
 GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP % every live ionising star solves at every step, overlaps in star ID order (the GALSF_RESOLVEDISM_PHOTOION scheme); required with it in Stella builds (no off path) (gku_stella_dev name)
