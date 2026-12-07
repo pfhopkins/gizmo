@@ -1210,6 +1210,50 @@ class BirthMetallicityAndRemnantCorner(unittest.TestCase):
         self.assertEqual(zb, {})
         self.assertTrue('h5py not importable' in how or 'no snapshot' in how, how)
 
+    # ------------------------------------------------- the one-sided death window (2026-12-07)
+
+    def test_the_death_window_is_one_sided_and_read_from_the_run(self):
+        import tempfile
+        body = ('ComovingIntegrationOn 0\nMaxSizeTimestep 0.001\n'
+                'UnitLength_in_cm 3.085678e21\nUnitVelocity_in_cm_per_s 1.0e5\n')
+        with tempfile.NamedTemporaryFile('w', suffix='.params', delete=False) as fh:
+            fh.write(body); path = fh.name
+        try:
+            dt, how = S.max_step_yr(path)
+            # 0.001 x (3.085678e21/1e5) s = 3.0857e13 s = 9.78e5 yr -- the real WLM bound,
+            # two orders above the retired flat 1e4 yr default that failed four correct rows
+            self.assertAlmostEqual(dt, 9.7778e5, delta=2.0e2)
+            self.assertIn('MaxSizeTimestep', how)
+        finally:
+            os.unlink(path)
+
+    def test_a_comoving_run_refuses_to_convert_rather_than_guess(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile('w', suffix='.params', delete=False) as fh:
+            fh.write('ComovingIntegrationOn 1\nMaxSizeTimestep 0.001\n'); path = fh.name
+        try:
+            dt, how = S.max_step_yr(path)
+            self.assertIsNone(dt)
+            self.assertIn('scale factor', how)
+        finally:
+            os.unlink(path)
+
+    def test_a_LATE_death_inside_the_window_passes_and_an_early_one_never_does(self):
+        want = S.table_death_age(20.0, 0.014, M_INIT, Z_AXIS, LIFE, PMS)
+        late = S.compare_to_table([row(mstar=20.0, life=want, age=want + 1.2e4, remnant=2)],
+                                  Z_AXIS, M_INIT, REMNANT, LIFE, 0.014, PMS,
+                                  step_yr=9.78e5)[0]
+        self.assertEqual(late, [], 'the measured WLM lag must pass the run-derived window')
+        flat = S.compare_to_table([row(mstar=20.0, life=want, age=want + 1.2e4, remnant=2)],
+                                  Z_AXIS, M_INIT, REMNANT, LIFE, 0.014, PMS,
+                                  step_yr=1.0e4)[0]
+        self.assertEqual(len(flat), 1, 'the retired 1e4 default is what failed those rows')
+        early = S.compare_to_table([row(mstar=20.0, life=want, age=want - 1.2e4, remnant=2)],
+                                   Z_AXIS, M_INIT, REMNANT, LIFE, 0.014, PMS,
+                                   step_yr=9.78e5)[0]
+        self.assertEqual(len(early), 1, 'an early death is a failure however wide the window')
+        self.assertIn('EARLY', early[0])
+
     def test_an_unverified_check_is_not_a_pass(self):
         self.assertEqual(S.table_verdict([], 0), ('ok  ', False))
         self.assertEqual(S.table_verdict(['a failure'], 0), ('FAIL', True))
