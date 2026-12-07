@@ -34,6 +34,7 @@ struct BrentRootfindResult {
     double x;      /* converged root */
     double error;  /* final |x_b - x_a| */
     int iter;      /* iterations used (> max_iter if hit the cap) */
+    int fatal;     /* nonzero if brent_rootfind aborted via endrun() */
 };
 
 namespace detail {
@@ -73,7 +74,7 @@ BrentRootfindResult brent_rootfind(F&& func,
                       "x_a=%g x_b=%g f_a=%g f_b=%g\n",
                       x_a, x_b, f_a, f_b);
         endrun(234528);
-        BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+        BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
         return r_fail;
     }
     if(!isfinite(expand_min) || !isfinite(expand_max) || (expand_min > expand_max)) {
@@ -81,7 +82,7 @@ BrentRootfindResult brent_rootfind(F&& func,
                       "x_a=%g x_b=%g expand_min=%g expand_max=%g\n",
                       x_a, x_b, expand_min, expand_max);
         endrun(234528);
-        BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+        BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
         return r_fail;
     }
     if(detail::rootfind_same_sign(f_a, f_b)) {
@@ -90,7 +91,7 @@ BrentRootfindResult brent_rootfind(F&& func,
                           "x_a=%g x_b=%g expand_min=%g expand_max=%g\n",
                           x_a, x_b, expand_min, expand_max);
             endrun(234528);
-            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
             return r_fail;
         }
         PRINT_WARNING("ERROR: Bounds supplied to brent_rootfind do not bracket the root. "
@@ -156,7 +157,7 @@ BrentRootfindResult brent_rootfind(F&& func,
             PRINT_WARNING("ERROR: Could not bracket root. x_a=%g x_b=%g f_a=%g f_b=%g\n",
                           x_a, x_b, f_a, f_b);
             endrun(234528);
-            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
             return r_fail;
         }
     }
@@ -175,7 +176,7 @@ BrentRootfindResult brent_rootfind(F&& func,
     double x_error = 1e100, delta_tol = 0.;
 
     if(f_b == 0) { /* exact zero at an end point (the convention above puts it at b) */
-        BrentRootfindResult r0 = {x_b, 0., 0};
+        BrentRootfindResult r0 = {x_b, 0., 0, 0};
         return r0;
     }
 
@@ -227,7 +228,7 @@ BrentRootfindResult brent_rootfind(F&& func,
             PRINT_WARNING("ERROR: Non-finite trial coordinate in brent_rootfind. x_new=%g x_a=%g x_b=%g\n",
                           x_new, x_a, x_b);
             endrun(234528);
-            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
             return r_fail;
         }
         f_new = func(x_new);
@@ -235,7 +236,7 @@ BrentRootfindResult brent_rootfind(F&& func,
             PRINT_WARNING("ERROR: Non-finite trial residual in brent_rootfind. x_new=%g f_new=%g x_a=%g x_b=%g\n",
                           x_new, f_new, x_a, x_b);
             endrun(234528);
-            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1};
+            BrentRootfindResult r_fail = {x_b, fabs(x_b - x_a), max_iter + 1, 1};
             return r_fail;
         }
         if(f_new == 0) { break; }
@@ -259,7 +260,7 @@ BrentRootfindResult brent_rootfind(F&& func,
     } while(x_error > delta_tol);
     if((f_new != 0) && (fabs(f_b) < fabs(f_new))) { x_new = x_b; } /* the best evaluated point, not the last one */
 
-    BrentRootfindResult r = {x_new, x_error, iter};
+    BrentRootfindResult r = {x_new, x_error, iter, 0};
     return r;
 }
 
