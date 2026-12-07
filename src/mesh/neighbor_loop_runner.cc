@@ -3769,20 +3769,20 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
 
         const size_t sg_bytes = (size_t) n * (sizeof(IterScratch) + sizeof(AccumData)
                                               + sizeof(double) + sizeof(int));
-        /* scratch_uvm and accum_uvm are only ever touched on the host across all
-         * dispatch paths; radii_uvm and active_set_uvm are touched on the device
-         * only by Mode A's cached-CSR kernels (Mode B stays on the host and Mode D
-         * copies radii explicitly into its own device workspace). Keeping host-only
-         * arrays in plain host memory avoids per-call SharedSpace allocation/free
-         * fences and UVM page faults. */
+        /* scratch_uvm is only ever touched on the host across all dispatch paths;
+         * accum_uvm, radii_uvm, and active_set_uvm are touched on the device only
+         * by Mode A's cached-CSR kernels (Mode B stays on the host and Mode D uses
+         * its own device workspace). Keeping host-only arrays in plain host memory
+         * avoids per-call SharedSpace allocation/free fences and UVM page faults. */
         scratch_uvm[sg]    = new (std::nothrow) IterScratch[n];
-        accum_uvm  [sg]    = new (std::nothrow) AccumData[n];
         if (radii_active_on_host) {
+            accum_uvm  [sg]    = new (std::nothrow) AccumData[n];
             radii_uvm  [sg]    = new (std::nothrow) double[n];
             active_set_uvm[sg] = new (std::nothrow) int[n];
         } else {
-            radii_uvm  [sg]    = (double *) nlr_shared_alloc_bytes((size_t) n * sizeof(double), "modea_radii");
-            active_set_uvm[sg] = (int    *) nlr_shared_alloc_bytes((size_t) n * sizeof(int), "modea_active_set");
+            accum_uvm  [sg]    = (AccumData *) nlr_shared_alloc_bytes((size_t) n * sizeof(AccumData), "modea_accum_data");
+            radii_uvm  [sg]    = (double    *) nlr_shared_alloc_bytes((size_t) n * sizeof(double), "modea_radii");
+            active_set_uvm[sg] = (int       *) nlr_shared_alloc_bytes((size_t) n * sizeof(int), "modea_active_set");
         }
         /* Without its four arrays this subgroup cannot be walked, so it is left in
          * the same state as one with no actives at all: sized zero, pointers null,
@@ -3790,11 +3790,12 @@ NlrIterDriver<Spec>::NlrIterDriver(neighbor_loop_args_iterative& a,
          * subgroups keep their state and the run stops at the next phase boundary. */
         if (!scratch_uvm[sg] || !accum_uvm[sg] || !radii_uvm[sg] || !active_set_uvm[sg]) {
             if (scratch_uvm[sg])    { delete[] scratch_uvm[sg]; scratch_uvm[sg] = nullptr; }
-            if (accum_uvm[sg])      { delete[] accum_uvm[sg];   accum_uvm[sg]   = nullptr; }
             if (radii_active_on_host) {
+                if (accum_uvm[sg])      { delete[] accum_uvm[sg];      accum_uvm[sg]      = nullptr; }
                 if (radii_uvm[sg])      { delete[] radii_uvm[sg];      radii_uvm[sg]      = nullptr; }
                 if (active_set_uvm[sg]) { delete[] active_set_uvm[sg]; active_set_uvm[sg] = nullptr; }
             } else {
+                if (accum_uvm[sg])      { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(accum_uvm[sg]);      accum_uvm[sg]      = nullptr; }
                 if (radii_uvm[sg])      { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm[sg]);      radii_uvm[sg]      = nullptr; }
                 if (active_set_uvm[sg]) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(active_set_uvm[sg]); active_set_uvm[sg] = nullptr; }
             }
@@ -3891,11 +3892,12 @@ NlrIterDriver<Spec>::~NlrIterDriver()
 
     for (int sg = 0; sg < args.num_subgroups; sg++) {
         if (scratch_uvm[sg])    { delete[] scratch_uvm[sg]; }
-        if (accum_uvm[sg])      { delete[] accum_uvm[sg]; }
         if (radii_active_on_host) {
+            if (accum_uvm[sg])      { delete[] accum_uvm[sg]; }
             if (radii_uvm[sg])      { delete[] radii_uvm[sg]; }
             if (active_set_uvm[sg]) { delete[] active_set_uvm[sg]; }
         } else {
+            if (accum_uvm[sg])      Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(accum_uvm[sg]);
             if (radii_uvm[sg])      Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(radii_uvm[sg]);
             if (active_set_uvm[sg]) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(active_set_uvm[sg]);
         }
