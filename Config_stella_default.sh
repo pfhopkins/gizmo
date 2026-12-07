@@ -78,7 +78,7 @@ MHD_B_SET_IN_PARAMS
 #INPUT_READ_COSMICRAYENERGY      % keep CosmicRayEnergy from the IC on fresh starts (transport tests)
 #SGCHEM_KEEP_IC_ABUNDANCES     % keep SGChemTracAbund from the IC on fresh starts (molecular cloud ICs; default zeroes it)
 
-## -- Turbulent metal diffusion --
+## -- Turbulent metal diffusion (enabled above under Cooling & chemistry) --
 #TURB_DIFF_METALS
 
 ## -- SMBH (gravitational capture) --
