@@ -115,6 +115,23 @@ struct hydro_row_precomp {
 #endif
 };
 
+/* Stack-only pair reciprocals precomputed once per neighbor pair on the cached
+ * transport sub-step path so CR and RT pair kernels share them without
+ * repeating FP64 divisions. */
+struct transport_pair_reciprocals {
+    double V_i_phys;
+    double V_j_phys;
+    double inv_V_i_phys;
+    double inv_V_j_phys;
+    double inv_dt;
+    double L_min;
+    double inv_L_min;
+    double inv_atime;
+#ifdef COSMIC_RAY_FLUID
+    double cr_inv_vol_j_phys;
+#endif
+};
+
 /* With per-cell transport sub-step levels the rows of the sub-steps' shared list are sorted by how often each cell
    updates: the rows from row_end[c-1] (0 for c = 0) up to row_end[c] update once every 2^c sub-steps, each update
    covering min(2^c, sub_steps_left) sub-steps of the cell's own step. n_classes = 0: every row updates on every sub-step. */

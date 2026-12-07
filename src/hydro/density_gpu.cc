@@ -274,11 +274,17 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
         if(use_cached_kernel) {
             const bool kdirect_out = use_direct_cellp;
+            const double k_inv_a3inv = 1.0 / All.cf_a3inv;
+            const double k_inv_atime = 1.0 / All.cf_atime;
             const bool host_dynamic = (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)num_active) != 0);
             gizmo_gpu_kernel_launch_host_dynamic("hydro_substep_cached_kernel", num_active, host_dynamic, KOKKOS_LAMBDA(int aa) {
                 int ii = active[aa];
                 struct transport_substep_local local;
                 local.Mass = kp[ii].Mass;
+                const bool valid_i = (local.Mass > 0 && kc[ii].Density > 0);
+                const double V_i = valid_i ? ((double)local.Mass / (double)kc[ii].Density) : 0.0;
+                const double V_i_phys = V_i * k_inv_a3inv;
+                const double inv_V_i_phys = valid_i ? (All.cf_a3inv * (double)kc[ii].Density / (double)local.Mass) : 0.0;
                 local.dt_hydrostep_i = get_particle_timestep_in_physical(ii, kp);
                 local.dt_hydrostep_i *= (double)transport_level_span_of_row(klevels, aa);
 #if defined(RT_SOLVER_EXPLICIT) && defined(SHEARING_BOX)
@@ -305,12 +311,10 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #endif
 #endif
 #ifdef COSMIC_RAY_FLUID
-                const double cr_inv_V_i_phys = (local.Mass > 0 && kc[ii].Density > 0)
-                                               ? (All.cf_a3inv * (double)kc[ii].Density / (double)local.Mass) : 0.0;
                 for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
                     local.CosmicRayScalar[k] = Get_Gas_CosmicRayPressure(ii, k, kc) * All.cf_a3inv;
                     local.CosmicRayDiffusionCoeff[k] = kc[ii].CosmicRayDiffusionCoeff[k];
-                    local.CosmicRayFluxPhys[k] = kc[ii].CosmicRayFluxPred[k] * cr_inv_V_i_phys;
+                    local.CosmicRayFluxPhys[k] = kc[ii].CosmicRayFluxPred[k] * inv_V_i_phys;
 #ifdef CRFLUID_EVOLVE_SPECTRUM
                     local.CR_inv_gamma_m1[k] = 1.0 / (GAMMA_COSMICRAY(k) - 1.);
                     local.CR_number_to_energy_ratio[k] = kc[ii].CosmicRay_Number_in_Bin[k] / (kc[ii].CosmicRayEnergy[k] + MIN_REAL_NUMBER);
@@ -320,8 +324,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #endif
 
                 struct transport_substep_out tout = {};
-                if(local.Mass > 0 && kc[ii].Density > 0) {
-                    const double V_i = (double)local.Mass / (double)kc[ii].Density;
+                if(valid_i) {
 #if (NUMDIMS == 3)
                     const double Particle_Size_i = cbrt(V_i) * All.cf_atime;
 #elif (NUMDIMS == 2)
@@ -334,7 +337,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                         const struct transport_substep_pair_geom &g = kgeom[idx];
                         if(!(g.Face_Area_Norm > 0.0)) {continue;}
                         hydro_accumulate_neighbor_substep_cached(
-                            local, tout, neighbors[idx], V_i, Particle_Size_i, g, kp, kc);
+                            local, tout, neighbors[idx], V_i, V_i_phys, inv_V_i_phys,
+                            k_inv_a3inv, k_inv_atime, Particle_Size_i, g, kp, kc);
                     }
                 }
 
