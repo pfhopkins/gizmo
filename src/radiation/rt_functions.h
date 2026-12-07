@@ -175,32 +175,144 @@ double blackbody_lum_frac(double E_lower, double E_upper, double T_eff)
  * ======================================================================== */
 
 /* Shared single-pass IR opacity decomposition (dust total/abs and gas total/abs,
- * already scaled by UNIT_SURFDEN_IN_CGS). Used by rt_kappa_adaptive_IR_band,
- * rt_absorption_rate, and rt_update_driftkick so callers needing both total and
- * absorption/gas components evaluate the Semenov table and gas-phase fits once. */
+ * already scaled by UNIT_SURFDEN_IN_CGS). Split into:
+ *   1. rt_ir_gas_cell_state: cell-invariant gas state (Tgas, sqrt(Tgas), x_Hminus,
+ *      rho_cgs, Zfac, etc.), invariant across multiple (T_dust, Trad) evaluations
+ *      for the same cell inside rt_update_driftkick().
+ *   2. rt_ir_trad_gas_cache: Trad-dependent transcendentals (pow, 3x exp, sqrt),
+ *      reused verbatim whenever T_dust changes at fixed Trad.
+ *   3. rt_kappa_adaptive_IR_from_cache(): evaluates dust + gas total/abs opacities
+ *      with identical floating-point operation order to the uncached form. */
+struct rt_ir_gas_cell_state {
+    double Zfac;
+    double zmetals;
+    double x_elec;
+    double f_neutral_approx;
+    double Tgas;
+    double sqrt_Tgas;
+    double rho_cgs;
+    double k_electron_T_denom;
+    double k_mol_scale;
+#ifdef COOLING
+    double x_Hminus;
+    double hminus_ff_poly;
+#else
+    double hminus_prefac;
+#endif
+};
+
+struct rt_ir_trad_gas_cache {
+    double Trad_eval;
+    double inv_Trad;
+    double Trad2;
+    double exp_fe;
+    double exp_kr;
+    double k_Rayleigh;
+    double k_Hminus;
+    double k_electron;
+    int    have_k_electron;
+};
+
 static KOKKOS_INLINE_FUNCTION
-void rt_kappa_adaptive_IR_components(int i, double T_dust, double Trad, int want_dust, int want_gas,
-                                     struct particle_data *pp, struct gas_cell_data *cell,
+void rt_ir_gas_cell_state_init(int i, struct particle_data *pp, struct gas_cell_data *cell,
+                               struct rt_ir_gas_cell_state *st)
+{
+    double Zfac = 1.0, x_elec = 1.0, zmetals = 0.014;
+#ifdef METALS
+    if(i >= 0) {Zfac = pp[i].Metallicity[0] / All.SolarAbundances[0];}
+    zmetals = pp[i].Metallicity[0];
+#endif
+#if defined(COOLING) && !defined(CHIMES)
+    x_elec = cell[i].Ne;
+#endif
+    const double f_neutral_approx = DMAX(0., 1. - x_elec);
+    const double Tgas = 1. + cell[i].gas_temperature_at_u(cell[i].InternalEnergyPred);
+    const double rho_cgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
+    st->Zfac = Zfac;
+    st->zmetals = zmetals;
+    st->x_elec = x_elec;
+    st->f_neutral_approx = f_neutral_approx;
+    st->Tgas = Tgas;
+    st->sqrt_Tgas = sqrt(Tgas);
+    st->rho_cgs = rho_cgs;
+    st->k_electron_T_denom = 1. + 2.7e11 * rho_cgs / (Tgas * Tgas);
+    double k_mol_scale = 0.1;
+#if defined(COOL_MOLECFRAC_NONEQM)
+    k_mol_scale = cell[i].MolecularMassFraction;
+#endif
+    st->k_mol_scale = k_mol_scale;
+#ifdef COOLING
+#ifdef RT_CHEM_PHOTOION
+    const double x_Hp = cell[i].HII, x_H0 = cell[i].HI;
+#else
+    double u_in = cell[i].InternalEnergy, rho_in = cell[i].Density * All.cf_a3inv, mu = 1, ne = 1, nHI = 0, nHII = 0;
+    (void) ThermalProperties(u_in, rho_in, i, &mu, &ne, &nHI, &nHII, pp, cell);
+    const double x_Hp = nHII, x_H0 = nHI;
+#endif
+    const double tgas_13k = Tgas * (1.0 / 1.3e4), tgas_13k2 = tgas_13k * tgas_13k;
+    st->x_Hminus = 4.e-10 * Tgas * x_elec * x_H0 / ((1. + x_Hp * 300. + x_elec * 1000. * tgas_13k2 / (1. + tgas_13k2) + 4.e-17) * (1. + Tgas * (1.0 / 3.e4)));
+    const double phi_hm = DMIN(Tgas * (1.0 / 5040.), 2.), sqrt_phi_hm = sqrt(phi_hm);
+    st->hminus_ff_poly = 0.6 - 2.5 * sqrt_phi_hm + 2.5 * phi_hm + 2.7 * phi_hm * sqrt_phi_hm;
+#else
+    st->hminus_prefac = 1.1e-25 * sqrt((zmetals + 1.e-5) * rho_cgs) * pow(Tgas, 7.7);
+#endif
+}
+
+static KOKKOS_INLINE_FUNCTION
+void rt_ir_trad_gas_eval(const struct rt_ir_gas_cell_state &st, double Trad, int want_tot,
+                         struct rt_ir_trad_gas_cache *tc)
+{
+    if(tc->Trad_eval != Trad)
+    {
+        const double inv_Trad = 1.0 / Trad;
+        const double Trad2 = Trad * Trad;
+        double r_fe1 = 0.8e4 * inv_Trad; r_fe1 *= r_fe1; r_fe1 *= r_fe1;
+        double r_fe2 = Trad * (1.0 / 0.7e6); r_fe2 *= r_fe2;
+        const double x_hm = 8760. * inv_Trad;
+        const double exp_hm = exp(-DMIN(x_hm, 40.));
+        tc->Trad_eval = Trad;
+        tc->inv_Trad = inv_Trad;
+        tc->Trad2 = Trad2;
+        tc->exp_fe = exp(-DMIN(r_fe1, 40.) - DMIN(r_fe2, 40.));
+        tc->exp_kr = exp(-DMIN(1.5e5 * inv_Trad, 40.));
+        tc->k_Rayleigh = st.f_neutral_approx * DMIN(5.e-19 * (Trad2 * Trad2), 0.2 * (1. + HYDROGEN_MASSFRAC));
+#ifdef COOLING
+        const double k_Hminus_bf = 4.2e7 * (x_hm * sqrt(x_hm)) * exp_hm;
+        const double k_Hminus_ff = 1.9e6 * (x_hm * x_hm) * exp_hm * st.hminus_ff_poly;
+        tc->k_Hminus = st.x_Hminus * (k_Hminus_bf + k_Hminus_ff);
+#else
+        tc->k_Hminus = st.hminus_prefac * exp_hm;
+#endif
+        tc->k_electron = 0.0;
+        tc->have_k_electron = 0;
+    }
+    if(want_tot && !tc->have_k_electron)
+    {
+        tc->k_electron = (st.x_elec != 0.0)
+            ? (0.4 * HYDROGEN_MASSFRAC * st.x_elec / (st.k_electron_T_denom * (1. + pow(Trad / 4.5e8, 0.86))))
+            : 0.0;
+        tc->have_k_electron = 1;
+    }
+}
+
+static KOKKOS_INLINE_FUNCTION
+void rt_kappa_adaptive_IR_from_cache(double T_dust, double Trad, double dust_to_metals_vs_standard,
+                                     int want_dust, int want_gas,
+                                     const struct rt_ir_gas_cell_state &st,
+                                     struct rt_ir_trad_gas_cache *tc,
                                      double *kappa_dust_tot_out, double *kappa_dust_abs_out,
                                      double *kappa_gas_tot_out, double *kappa_gas_abs_out)
 {
-    Trad = DMAX(Trad, MIN_REAL_NUMBER); // guard against non-positive Trad reaching log10() below: negative values cause log10=NaN, which propagates into an unguarded table-index cast further down (dust_planck_mean_opacity) and segfaults
+    Trad = DMAX(Trad, MIN_REAL_NUMBER);
     const double fac = UNIT_SURFDEN_IN_CGS;
-    const double dust_to_metals_vs_standard = return_dust_to_metals_ratio_vs_solar(i, T_dust, pp, cell);
-    double Zfac = 1.0;
-#ifdef METALS
-    if(i >= 0) {Zfac = pp[i].Metallicity[0]/All.SolarAbundances[0];}
-#endif
     const double Trad2 = Trad * Trad;
 
     double kd_tot = 0, kd_abs = 0;
     if(want_dust)
     {
-        /* opacities from Semenov et al. 2003 porous 5-layered sphere model */
-        double kd = dust_planck_mean_opacity(Trad, T_dust) * Zfac * dust_to_metals_vs_standard;
+        double kd = dust_planck_mean_opacity(Trad, T_dust) * st.Zfac * dust_to_metals_vs_standard;
         kd_tot = kd * fac;
 #ifdef RADTRANSFER
-        /* multiply by (1-albedo) because absorption and emission depend only on kappa_absorption */
         kd_abs = kd * (1. - 0.5 / (1. + ((725.*725.) / (1. + Trad2)))) * fac;
 #else
         kd_abs = kd_tot;
@@ -210,64 +322,52 @@ void rt_kappa_adaptive_IR_components(int i, double T_dust, double Trad, int want
     double kg_tot = 0, kg_abs = 0;
     if(want_gas)
     {
-        /* non-dust (gas-phase) IR opacities valid from <10 K to 1e9 K (PFH Sept 2022) */
-        double x_elec = 1., zmetals = 0.014;
-#if defined(COOLING) && !defined(CHIMES)
-        x_elec = cell[i].Ne;
-#endif
-#ifdef METALS
-        zmetals = pp[i].Metallicity[0];
-#endif
-        const double f_neutral_approx = DMAX(0., 1. - x_elec);
-        const double f_free_metals_approx = zmetals * DMAX(0., 1. - 0.5 * dust_to_metals_vs_standard);
-        const double Tgas = 1. + cell[i].gas_temperature_at_u(cell[i].InternalEnergyPred);
-        const double rho_cgs = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
-        double k_electron = 0.0;
-        if(kappa_gas_tot_out != NULL) {
-            k_electron = 0.4 * HYDROGEN_MASSFRAC * x_elec / ((1. + 2.7e11 * rho_cgs / (Tgas * Tgas)) * (1. + pow(Trad / 4.5e8, 0.86)));
-        }
-        double k_molecular = 0.1 * (f_free_metals_approx + 3.e-9) * f_neutral_approx;
+        rt_ir_trad_gas_eval(st, Trad, (kappa_gas_tot_out != NULL) ? 1 : 0, tc);
+        const double f_free_metals_approx = st.zmetals * DMAX(0., 1. - 0.5 * dust_to_metals_vs_standard);
+        double k_molecular = 0.1 * (f_free_metals_approx + 3.e-9) * st.f_neutral_approx;
 #if defined(COOL_MOLECFRAC_NONEQM)
-        k_molecular *= cell[i].MolecularMassFraction;
+        k_molecular *= st.k_mol_scale;
 #endif
-        const double inv_Trad = 1.0 / Trad;
-        double r_fe1 = 0.8e4 * inv_Trad; r_fe1 *= r_fe1; r_fe1 *= r_fe1;
-        double r_fe2 = Trad * (1.0 / 0.7e6); r_fe2 *= r_fe2;
-        const double k_effective_Fe = 1.5e20 * f_free_metals_approx * rho_cgs * (inv_Trad * inv_Trad)
-                                    * exp(-DMIN(r_fe1, 40.) - DMIN(r_fe2, 40.));
+        const double k_effective_Fe = 1.5e20 * f_free_metals_approx * st.rho_cgs * (tc->inv_Trad * tc->inv_Trad) * tc->exp_fe;
         const double k_Kramers = 4.0e25 * (1. + HYDROGEN_MASSFRAC)
-                               * (f_free_metals_approx * exp(-DMIN(1.5e5 * inv_Trad, 40.)) + 0.001 * x_elec)
-                               * rho_cgs / (Trad2 * Trad * sqrt(Tgas))
+                               * (f_free_metals_approx * tc->exp_kr + 0.001 * st.x_elec)
+                               * st.rho_cgs / (tc->Trad2 * Trad * st.sqrt_Tgas)
                                + k_effective_Fe;
-        const double k_Rayleigh = f_neutral_approx * DMIN(5.e-19 * (Trad2 * Trad2), 0.2 * (1. + HYDROGEN_MASSFRAC));
-        const double x_hm = 8760. * inv_Trad;
-        const double exp_hm = exp(-DMIN(x_hm, 40.));
-#ifdef COOLING
-#ifdef RT_CHEM_PHOTOION
-        const double x_Hp = cell[i].HII, x_H0 = cell[i].HI;
-#else
-        double u_in = cell[i].InternalEnergy, rho_in = cell[i].Density * All.cf_a3inv, mu = 1, ne = 1, nHI = 0, nHII = 0;
-        (void) ThermalProperties(u_in, rho_in, i, &mu, &ne, &nHI, &nHII, pp, cell);
-        const double x_Hp = nHII, x_H0 = nHI;
-#endif
-        const double tgas_13k = Tgas * (1.0 / 1.3e4), tgas_13k2 = tgas_13k * tgas_13k;
-        const double x_Hminus = 4.e-10 * Tgas * x_elec * x_H0 / ((1. + x_Hp * 300. + x_elec * 1000. * tgas_13k2 / (1. + tgas_13k2) + 4.e-17) * (1. + Tgas * (1.0 / 3.e4)));
-        const double k_Hminus_bf = 4.2e7 * (x_hm * sqrt(x_hm)) * exp_hm;
-        const double phi_hm = DMIN(Tgas * (1.0 / 5040.), 2.), sqrt_phi_hm = sqrt(phi_hm);
-        const double k_Hminus_ff = 1.9e6 * (x_hm * x_hm) * exp_hm * (0.6 - 2.5 * sqrt_phi_hm + 2.5 * phi_hm + 2.7 * phi_hm * sqrt_phi_hm);
-        const double k_Hminus = x_Hminus * (k_Hminus_bf + k_Hminus_ff);
-#else
-        const double k_Hminus = 1.1e-25 * sqrt((zmetals + 1.e-5) * rho_cgs) * pow(Tgas, 7.7) * exp_hm;
-#endif
-        const double k_rad_abs = k_molecular + k_Kramers + k_Hminus + k_Rayleigh;
+        const double k_rad_abs = k_molecular + k_Kramers + tc->k_Hminus + tc->k_Rayleigh;
         kg_abs = k_rad_abs * fac;
-        kg_tot = (k_rad_abs + k_electron) * fac;
+        kg_tot = (k_rad_abs + tc->k_electron) * fac;
     }
 
     if(kappa_dust_tot_out) {*kappa_dust_tot_out = kd_tot;}
     if(kappa_dust_abs_out) {*kappa_dust_abs_out = kd_abs;}
     if(kappa_gas_tot_out)  {*kappa_gas_tot_out  = kg_tot;}
     if(kappa_gas_abs_out)  {*kappa_gas_abs_out  = kg_abs;}
+}
+
+static KOKKOS_INLINE_FUNCTION
+void rt_kappa_adaptive_IR_components(int i, double T_dust, double Trad, int want_dust, int want_gas,
+                                     struct particle_data *pp, struct gas_cell_data *cell,
+                                     double *kappa_dust_tot_out, double *kappa_dust_abs_out,
+                                     double *kappa_gas_tot_out, double *kappa_gas_abs_out)
+{
+    Trad = DMAX(Trad, MIN_REAL_NUMBER); // guard against non-positive Trad reaching log10() below: negative values cause log10=NaN, which propagates into an unguarded table-index cast further down (dust_planck_mean_opacity) and segfaults
+    const double dust_to_metals_vs_standard = return_dust_to_metals_ratio_vs_solar(i, T_dust, pp, cell);
+    struct rt_ir_gas_cell_state st;
+    if(want_gas) {
+        rt_ir_gas_cell_state_init(i, pp, cell, &st);
+    } else {
+        st.Zfac = 1.0;
+#ifdef METALS
+        if(i >= 0) {st.Zfac = pp[i].Metallicity[0] / All.SolarAbundances[0];}
+#endif
+    }
+    struct rt_ir_trad_gas_cache tc;
+    tc.Trad_eval = -1.0;
+    tc.have_k_electron = 0;
+    tc.k_electron = 0.0;
+    rt_kappa_adaptive_IR_from_cache(T_dust, Trad, dust_to_metals_vs_standard, want_dust, want_gas,
+                                    st, &tc, kappa_dust_tot_out, kappa_dust_abs_out,
+                                    kappa_gas_tot_out, kappa_gas_abs_out);
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -703,9 +803,18 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
 #endif
 
 #if defined(RT_HARD_XRAY) || defined(RT_SOFT_XRAY) || defined(RT_PHOTOELECTRIC) || defined (GALSF_FB_FIRE_RT_LONGRANGE) || defined(RT_NUV) || defined(RT_OPTICAL_NIR) || defined(RT_LYMAN_WERNER) || defined(RT_INFRARED) || defined(RT_FREEFREE)
-    double fac = UNIT_SURFDEN_IN_CGS, Zfac, dust_to_metals_vs_standard, kappa_HHe; /* units */
+    double fac = UNIT_SURFDEN_IN_CGS, Zfac, kappa_HHe; /* units */
+#ifdef RT_INFRARED
+    /* IR with dust opacity — dispatch before evaluating dust_to_metals_vs_standard, which
+     * rt_kappa_adaptive_IR_band evaluates at the clamped T_dust_em itself. */
+    if(k_freq==RT_FREQ_BIN_INFRARED)
+    {
+        double T_dust_em = 0, Trad = 0;
+        rt_ir_clamp_cell_temps(i, cell, &T_dust_em, &Trad);
+        return rt_kappa_adaptive_IR_band(i,T_dust_em,Trad,0,0, pp, cell);
+    }
+#endif
     Zfac = 1.0; kappa_HHe=0.35; // assume solar metallicity, simple Thompson cross-section limit for various processes below
-    dust_to_metals_vs_standard = return_dust_to_metals_ratio_vs_solar(i,0, pp, cell); // many of the dust opacities below will need this as the dimensionless dust-to-metals ratio normalized to the canonical Solar value of ~1/2
     volatile int is_gas_cell = (i >= 0) && (pp[i].Type == 0); // gas-cell fields exist only for gas; a star (or no particle, i<0) takes the defaults set above
     (void) is_gas_cell;
 #ifdef METALS
@@ -730,6 +839,10 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
 #ifdef RT_SOFT_XRAY
     /* opacity comes from H+He (Thompson) + metal ions. expressions here for metal ions come from integrating over the standard Morrison & McCammmon 1983 metal cross-sections for a standard slope gamma in the band */
     if(k_freq==RT_FREQ_BIN_SOFT_XRAY) {return (127. + 50.0*Zfac) * fac;}
+#endif
+#if defined(GALSF_FB_FIRE_RT_LONGRANGE) || defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER) || defined(RT_NUV) || defined(RT_OPTICAL_NIR)
+    double dust_to_metals_vs_standard = return_dust_to_metals_ratio_vs_solar(i,0, pp, cell); // many of the dust opacities below will need this as the dimensionless dust-to-metals ratio normalized to the canonical Solar value of ~1/2
+    (void)dust_to_metals_vs_standard;
 #endif
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
     /* three-band (UV, OPTICAL, IR) approximate spectra for stars as used in the FIRE (Hopkins et al.) models. mean opacities here come from integrating over the Hopkins 2004 (Pei 1992) opacities versus wavelength for the large bands here, using a luminosity-weighted mean stellar spectrum from the same starburst99 models used to compute the stellar feedback */
@@ -767,15 +880,6 @@ double rt_kappa(int i, int k_freq, struct particle_data *pp, struct gas_cell_dat
 #endif
 #ifdef RT_OPTICAL_NIR
     if(k_freq==RT_FREQ_BIN_OPTICAL_NIR) {return DMAX(kappa_HHe, 180.*Zfac*dust_to_metals_vs_standard) * fac;}
-#endif
-#ifdef RT_INFRARED
-    /* IR with dust opacity */
-    if(k_freq==RT_FREQ_BIN_INFRARED)
-    {
-        double T_dust_em = 0, Trad = 0;
-        rt_ir_clamp_cell_temps(i, cell, &T_dust_em, &Trad);
-        return rt_kappa_adaptive_IR_band(i,T_dust_em,Trad,0,0, pp, cell);
-    }
 #endif
 #endif
 
@@ -1367,11 +1471,16 @@ void rt_apply_boundary_conditions(int i, struct particle_data *pp, struct gas_ce
 
 #ifdef RADTRANSFER
 /***********************************************************************************************************/
-KOKKOS_INLINE_FUNCTION
-void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
+static KOKKOS_INLINE_FUNCTION
+void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell, double *ir_kappa_out)
 {
 #ifdef HYDRO_MULTIFLUID_DM
-    if(pp[i].FluidType == FLUID_DM) {return;} /* the dark fluid neither absorbs nor emits baryonic radiation */
+    if(pp[i].FluidType == FLUID_DM) {
+#ifdef RT_INFRARED
+        if(ir_kappa_out) {*ir_kappa_out = rt_kappa(i, RT_FREQ_BIN_INFRARED, pp, cell);}
+#endif
+        return; /* the dark fluid neither absorbs nor emits baryonic radiation */
+    }
 #endif
 #if defined(RT_EVOLVE_ENERGY) || defined(RT_EVOLVE_INTENSITIES)
     int kf, k_tmp; double total_erad_emission_minus_absorption = 0;
@@ -1399,6 +1508,36 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
 #ifdef COOLING
     T_gas = cell[i].temperature();
 #endif
+#if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+    /* Cell-invariant IR gas opacity state + Trad/fdust caches shared across non-IR dust bands,
+     * IR pre/post-advection absorption, post-Tdust opacity fraction, and optional final Rad_Kappa[IR]. */
+    struct rt_ir_gas_cell_state ir_gas_st;
+    int ir_gas_st_ready = 0;
+    struct rt_ir_trad_gas_cache ir_trad_tc;
+    ir_trad_tc.Trad_eval = -1.0;
+    ir_trad_tc.have_k_electron = 0;
+    ir_trad_tc.k_electron = 0.0;
+    double ir_fdust_T = -1.0, ir_fdust_val = 0.0;
+    auto eval_fdust_cached = [&](double td) -> double {
+        if(td != ir_fdust_T) {ir_fdust_val = return_dust_to_metals_ratio_vs_solar(i, td, pp, cell); ir_fdust_T = td;}
+        return ir_fdust_val;
+    };
+    double ir_last_ktot = 0.0, ir_last_tdust = -1.0, ir_last_trad = -1.0;
+    const double nonir_Zfac =
+#ifdef METALS
+        (i >= 0) ? (pp[i].Metallicity[0] / All.SolarAbundances[0]) : 1.0;
+#else
+        1.0;
+#endif
+    const double nonir_kappa_HHe =
+#if defined(COOLING) && !defined(CHIMES)
+        ((i >= 0) && (pp[i].Type == 0)) ? (0.02 + 0.35 * cell[i].Ne) : 0.35;
+#else
+        0.35;
+#endif
+    const double nonir_rho_c = (C_LIGHT_CODE_REDUCED) * 0.5 * UNIT_SURFDEN_IN_CGS * (cell[i].Density * All.cf_a3inv);
+    (void)nonir_Zfac; (void)nonir_kappa_HHe; (void)nonir_rho_c;
+#endif
 #endif
 
     for(k_tmp=0; k_tmp<N_RT_FREQ_BINS; k_tmp++)
@@ -1425,9 +1564,51 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
 #if defined(RT_INFRARED) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
             double ir_ktot = 0, ir_kgas_abs = 0, ir_tdust_eval = 0, ir_trad_eval = 0;
             if(kf == RT_FREQ_BIN_INFRARED) {
-                a0_abs = -rt_ir_eval_clamped_absorption_rate(i, pp, cell, &ir_ktot, &ir_kgas_abs, &ir_tdust_eval, &ir_trad_eval);
+                if(!ir_gas_st_ready) {rt_ir_gas_cell_state_init(i, pp, cell, &ir_gas_st); ir_gas_st_ready = 1;}
+                rt_ir_clamp_cell_temps(i, cell, &ir_tdust_eval, &ir_trad_eval);
+                const double fd0 = eval_fdust_cached(ir_tdust_eval);
+                double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
+                rt_kappa_adaptive_IR_from_cache(ir_tdust_eval, ir_trad_eval, fd0, 1, 1,
+                                                ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
+                ir_ktot = kd_tot + kg_tot;
+                ir_kgas_abs = kg_abs;
+                const double k_abs = kd_abs + kg_abs;
+                a0_abs = -((C_LIGHT_CODE_REDUCED) * (k_abs / (MIN_REAL_NUMBER + ir_ktot)) * (ir_ktot * cell[i].Density * All.cf_a3inv));
             } else {
+#if !defined(GALSF_ISMDUSTCHEM_MODEL) && !defined(GALSF_FB_FIRE_RT_LONGRANGE)
+                bool handled_dust_band = false;
+#ifdef RT_PHOTOELECTRIC
+                if(kf == RT_FREQ_BIN_PHOTOELECTRIC) {
+                    const double z_d = nonir_Zfac * eval_fdust_cached(cell[i].Dust_Temperature);
+                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(nonir_kappa_HHe, 720. * DMAX(1.e-4, z_d)) * UNIT_SURFDEN_IN_CGS) * cell[i].Density * All.cf_a3inv));
+                    handled_dust_band = true;
+                }
+#endif
+#ifdef RT_LYMAN_WERNER
+                if(!handled_dust_band && kf == RT_FREQ_BIN_LYMAN_WERNER) {
+                    const double z_d = nonir_Zfac * eval_fdust_cached(cell[i].Dust_Temperature);
+                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(nonir_kappa_HHe, 900. * z_d) * UNIT_SURFDEN_IN_CGS) * cell[i].Density * All.cf_a3inv));
+                    handled_dust_band = true;
+                }
+#endif
+#ifdef RT_NUV
+                if(!handled_dust_band && kf == RT_FREQ_BIN_NUV) {
+                    const double z_d = nonir_Zfac * eval_fdust_cached(cell[i].Dust_Temperature);
+                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(nonir_kappa_HHe, 480. * z_d) * UNIT_SURFDEN_IN_CGS) * cell[i].Density * All.cf_a3inv));
+                    handled_dust_band = true;
+                }
+#endif
+#ifdef RT_OPTICAL_NIR
+                if(!handled_dust_band && kf == RT_FREQ_BIN_OPTICAL_NIR) {
+                    const double z_d = nonir_Zfac * eval_fdust_cached(cell[i].Dust_Temperature);
+                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(nonir_kappa_HHe, 180. * z_d) * UNIT_SURFDEN_IN_CGS) * cell[i].Density * All.cf_a3inv));
+                    handled_dust_band = true;
+                }
+#endif
+                if(!handled_dust_band) {a0_abs = -rt_absorption_rate(i, kf, pp, cell);}
+#else
                 a0_abs = -rt_absorption_rate(i, kf, pp, cell);
+#endif
             }
 #else
             a0_abs = -rt_absorption_rate(i, kf, pp, cell);
@@ -1467,7 +1648,15 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
                     cell[i].Radiation_Temperature = DMAX(cell[i].Radiation_Temperature, DMAX(T_min, MIN_REAL_NUMBER)); // numerator above can go negative in extreme dynamic-range regimes; floor before use below to avoid log10(negative)=NaN propagating into the opacity table lookup
 #if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
                     if(cell[i].Radiation_Temperature != ir_trad_eval || cell[i].Dust_Temperature != ir_tdust_eval) {
-                        a0_abs = -rt_ir_eval_clamped_absorption_rate(i, pp, cell, &ir_ktot, &ir_kgas_abs, &ir_tdust_eval, &ir_trad_eval);
+                        rt_ir_clamp_cell_temps(i, cell, &ir_tdust_eval, &ir_trad_eval);
+                        const double fd1 = eval_fdust_cached(ir_tdust_eval);
+                        double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
+                        rt_kappa_adaptive_IR_from_cache(ir_tdust_eval, ir_trad_eval, fd1, 1, 1,
+                                                        ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
+                        ir_ktot = kd_tot + kg_tot;
+                        ir_kgas_abs = kg_abs;
+                        const double k_abs = kd_abs + kg_abs;
+                        a0_abs = -((C_LIGHT_CODE_REDUCED) * (k_abs / (MIN_REAL_NUMBER + ir_ktot)) * (ir_ktot * cell[i].Density * All.cf_a3inv));
                     }
 #else
                     a0_abs = -rt_absorption_rate(i,kf, pp, cell); // update absorption rate using the new radiation temperature //
@@ -1494,11 +1683,16 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
 #if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
                 double kappa_gas = ir_kgas_abs, kappa_total = ir_ktot;
                 if(Tdust_eff != ir_tdust_eval || Trad_eff != ir_trad_eval) {
+                    const double fd2 = eval_fdust_cached(Tdust_eff);
                     double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
-                    rt_kappa_adaptive_IR_components(i, Tdust_eff, Trad_eff, 1, 1, pp, cell, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
+                    rt_kappa_adaptive_IR_from_cache(Tdust_eff, Trad_eff, fd2, 1, 1,
+                                                    ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
                     kappa_gas = kg_abs;
                     kappa_total = kd_tot + kg_tot;
                 }
+                ir_last_ktot = kappa_total;
+                ir_last_tdust = Tdust_eff;
+                ir_last_trad = Trad_eff;
 #else
                 double kappa_gas = rt_kappa_adaptive_IR_band(i,Tdust_eff,Trad_eff,-1,-1, pp, cell), kappa_total = rt_kappa_adaptive_IR_band(i,Tdust_eff,Trad_eff,0,0, pp, cell);
 #endif
@@ -1746,8 +1940,52 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
         nuclear_neutrino_ye_feedback(i, dt_entr, pp, cell);
     }
 #endif
+#ifdef RT_INFRARED
+    if(ir_kappa_out) {
+#if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+        double T_dust_f = 0, Trad_f = 0;
+        rt_ir_clamp_cell_temps(i, cell, &T_dust_f, &Trad_f);
+        if(ir_gas_st_ready && T_dust_f == ir_last_tdust && Trad_f == ir_last_trad) {
+            *ir_kappa_out = ir_last_ktot;
+        } else {
+            if(!ir_gas_st_ready) {rt_ir_gas_cell_state_init(i, pp, cell, &ir_gas_st); ir_gas_st_ready = 1;}
+            const double fd_f = eval_fdust_cached(T_dust_f);
+            double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
+            rt_kappa_adaptive_IR_from_cache(T_dust_f, Trad_f, fd_f, 1, 1,
+                                            ir_gas_st, &ir_trad_tc, &kd_tot, &kd_abs, &kg_tot, &kg_abs);
+            *ir_kappa_out = kd_tot + kg_tot;
+        }
+#else
+        *ir_kappa_out = rt_kappa(i, RT_FREQ_BIN_INFRARED, pp, cell);
+#endif
+    }
+#else
+    (void)ir_kappa_out;
+#endif
+#else
+#ifdef RT_INFRARED
+    if(ir_kappa_out) {*ir_kappa_out = rt_kappa(i, RT_FREQ_BIN_INFRARED, pp, cell);}
+#else
+    (void)ir_kappa_out;
+#endif
 #endif
 }
+
+KOKKOS_INLINE_FUNCTION
+void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    rt_update_driftkick_impl(i, dt_entr, mode, pp, cell, NULL);
+}
+
+#ifdef RT_INFRARED
+KOKKOS_INLINE_FUNCTION
+double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    double ir_kappa = 0.0;
+    rt_update_driftkick_impl(i, dt_entr, mode, pp, cell, &ir_kappa);
+    return ir_kappa;
+}
+#endif
 #endif /* RADTRANSFER */
 
 

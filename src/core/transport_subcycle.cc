@@ -28,7 +28,9 @@ extern void hydro_substep_dev_cache_acquire(int, int, int, int, const int *, con
 extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct gas_cell_data *,
                                                int, int, int, const int *, int, int,
                                                int, const int *, int, int, int);
-extern void hydro_substep_dev_cache_mark_cpu_kicked(int);
+extern int  hydro_substep_dev_cache_can_prepack_kick(int);
+extern void hydro_substep_dev_cache_prepack_row(int, int, const struct particle_data *, const struct gas_cell_data *);
+extern void hydro_substep_dev_cache_mark_cpu_kicked(int, int);
 extern void hydro_substep_dev_cache_release(void);
 
 #ifdef TRANSPORT_SUBCYCLE
@@ -1114,39 +1116,60 @@ void transport_subcycle_kick(int transport_sub)
     /* the cells updating at this sub-step (the first rows of the list), each over the sub-steps its update covers */
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
+#if !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
+    const int prepack_kick = (!transport_subcycle_last_round(transport_sub) && hydro_substep_dev_cache_can_prepack_kick(n_act)) ? 1 : 0;
+#else
+    const int prepack_kick = 0;
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
     for(int _a = 0; _a < n_act; _a++) {
         int i = gizmo_sym_active_indices[_a];
-        if(P[i].Type != 0 || P[i].Mass <= 0) continue;
+        if(P[i].Type != 0 || P[i].Mass <= 0) {
+            if(prepack_kick) {hydro_substep_dev_cache_prepack_row(_a, -1, NULL, NULL);}
+            continue;
+        }
         const int span = transport_level_span_of_row(levels_now, _a);
         double sub_dt = get_particle_timestep_in_physical(i, P) * sub_frac;
-        if(sub_dt <= 0) continue;
+        if(sub_dt <= 0) {
+            if(prepack_kick) {hydro_substep_dev_cache_prepack_row(_a, i, &P[i], &CellP[i]);}
+            continue;
+        }
 #else
     (void)transport_sub;
-    /* Per-i pure-local kernel: body writes only to P[i]/CellP[i]; the
-     * mutating drift-kick helpers (rt_update_driftkick,
-     * CosmicRay_Update_DriftKick) already have OMP exposure via
-     * do_kick_for_extra_physics (core/kicks.cc), and the auxiliary
-     * per-cell calls here (rt_eddington_update_calculation, rt_kappa)
-     * read/write only per-i state. Threaded only from the shared host-thread
-     * count, so tiny active sets do not pay to start the threads. */
     const int n_act = (int)ActiveParticleList.size();
+#if !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
+    const int prepack_kick = (!transport_subcycle_last_round(transport_sub) && hydro_substep_dev_cache_can_prepack_kick(n_act)) ? 1 : 0;
+#else
+    const int prepack_kick = 0;
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act))
 #endif
     for(int _a = 0; _a < n_act; _a++) {
         int idx = ActiveParticleList[_a];
-        if(P[idx].Type != 0 || P[idx].Mass <= 0) continue;
+        if(P[idx].Type != 0 || P[idx].Mass <= 0) {
+            if(prepack_kick) {hydro_substep_dev_cache_prepack_row(_a, -1, NULL, NULL);}
+            continue;
+        }
         int i = idx;
         double sub_dt = get_particle_timestep_in_physical(i, P) * sub_frac;
-        if(sub_dt <= 0) continue;
+        if(sub_dt <= 0) {
+            if(prepack_kick) {hydro_substep_dev_cache_prepack_row(_a, i, &P[i], &CellP[i]);}
+            continue;
+        }
         const int span = 1; (void)span;
 #endif
 
 #ifdef RADTRANSFER
         /* the IR energy the gas absorbs in each sub-step is held per unsplit cell until its next cooling call */
+#if defined(RT_INFRARED) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+        /* Fuse final Rad_Kappa[RT_FREQ_BIN_INFRARED] refresh into rt_update_driftkick so the
+         * cell-invariant IR gas state and Trad cache are evaluated once per cell per sub-step. */
+        CellP[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = rt_update_driftkick_and_ir_kappa(i, sub_dt * span, 0, P, CellP);
+        rt_eddington_update_calculation(i, P, CellP);
+#else
         rt_update_driftkick(i, sub_dt * span, 0, P, CellP); /* kick: advance conserved variables over the sub-steps this update covers (exact absorption over the interval) */
         rt_eddington_update_calculation(i, P, CellP);
         /* update opacities — without in-sub-step cooling, gas state (Ne, HI, HeI, Z, dust-to-metals,
@@ -1155,6 +1178,7 @@ void transport_subcycle_kick(int transport_sub)
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {CellP[i].Rad_Kappa[kf] = rt_kappa(i, kf, P, CellP);}
 #elif defined(RT_INFRARED)
         CellP[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = rt_kappa(i, RT_FREQ_BIN_INFRARED, P, CellP);
+#endif
 #endif
         /* sync Pred = conserved for the next sub-step's flux exchange */
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
@@ -1181,8 +1205,9 @@ void transport_subcycle_kick(int transport_sub)
             }
         }
 #endif
+        if(prepack_kick) {hydro_substep_dev_cache_prepack_row(_a, i, &P[i], &CellP[i]);}
     }
-    hydro_substep_dev_cache_mark_cpu_kicked(n_act);
+    hydro_substep_dev_cache_mark_cpu_kicked(n_act, prepack_kick ? n_act : 0);
     cpu_charge(CPU_TRANSPORT_KICK, measure_time());
 }
 
