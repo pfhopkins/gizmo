@@ -19,6 +19,8 @@
    increasing number.
    Stars: a star born after the previous output whose entry belongs to p counts with its whole current mass for the
    stellar mass formed from p (a sampled star gathers mass from several cells, so it is not part of S_e). */
+#include <stdio.h>
+#include <string>
 #include "subcloud_core.h"
 #include "../hbt/hbt_key.h"
 #include "../hbt/hbt_history_core.h"

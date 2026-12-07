@@ -366,6 +366,26 @@ def test_cloud_trees(tmp_path):
         outn = run(tmp_path, "trees_nolineage", recs, num, time=1.0 + num, par=dict(Lineage=0), **kw)
     dn = cat(outn, 0, "subcloud_desc"); g0 = cloud_of(cat(outn, 0), ID0["G"]); h0 = cloud_of(cat(outn, 0), ID0["H"])
     assert near(dn["Cloud/DescSharedMass"][g0], 132.5) and near(dn["Cloud/StellarMassFormed"][h0], 60.), "control without lineage: G shared %g, H stars %g" % (dn["Cloud/DescSharedMass"][g0], dn["Cloud/StellarMassFormed"][h0])
+    # T-C5b: catalogue-only output (number >= 1000 in hbt_catalogues.txt, TimeBetOnTheFlySubfind) between snapshots 0 and 1:
+    # 0 -> 1000 -> 1 must chain through 1000 without overwriting subcloud_desc_000 or double-counting stars formed before 1000
+    outc = join(str(tmp_path), "trees_cadence"); os.makedirs(outc, exist_ok=True)
+    for num, t, recs in ((0, 1.0, outs[0]), (1000, 2.0, outs[1]), (1, 3.0, outs[2]), (1001, 4.0, outs[2])):
+        with open(join(outc, "hbt_catalogues.txt"), "a") as idx_f:
+            idx_f.write("%d %.17g\n" % (num, t))
+        run(tmp_path, "trees_cadence", recs, num, time=t, **kw)
+    # also append a stale later-time entry (e.g. from an earlier run before a restart) and re-run 1 at t = 3.0: must ignore >= t
+    with open(join(outc, "hbt_catalogues.txt"), "a") as idx_f:
+        idx_f.write("2 5.0\n1000 2.0\n")   # duplicate number 1000 (last entry wins) + future number 2 (ignored at t = 3.0)
+    run(tmp_path, "trees_cadence", outs[2], 1, time=3.0, **kw)
+    fc0, fc1000, fc1 = cat(outc, 0), cat(outc, 1000), cat(outc, 1)
+    pc1000 = fc1000["Header"].attrs["PreviousCatalogue"]; pc1 = fc1["Header"].attrs["PreviousCatalogue"]
+    pc1000 = pc1000.decode() if isinstance(pc1000, bytes) else str(pc1000)
+    pc1 = pc1.decode() if isinstance(pc1, bytes) else str(pc1)
+    assert pc1000 == "subcloud_tab_000.hdf5" and pc1 == "subcloud_tab_1000.hdf5", "cadence previous: %s, %s" % (pc1000, pc1)
+    d0 = cat(outc, 0, "subcloud_desc"); d1000 = cat(outc, 1000, "subcloud_desc"); p1 = cat(outc, 1, "subcloud_prog")
+    assert int(d0["Header"].attrs["DescendantCatalogueNumber"]) == 1000, "subcloud_desc_000 overwritten: %d" % d0["Header"].attrs["DescendantCatalogueNumber"]
+    assert int(d1000["Header"].attrs["DescendantCatalogueNumber"]) == 1 and int(p1["Header"].attrs["ProgenitorCatalogueNumber"]) == 1000
+    assert near(d0["Cloud/StellarMassFormed"][cloud_of(fc0, ID0["H"])], 89.) and np.all(d1000["Cloud/StellarMassFormed"][:] == 0.)
 
 
 if __name__ == "__main__":

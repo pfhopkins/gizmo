@@ -24,12 +24,41 @@
    Device-safe: hbt_track_weight, hbt_history_lookup; hbt_history_match is a parallel_for with two count reductions.
    hbt_history_build and hbt_descendant_links sort on the host for now (Kokkos::sort later). No MPI, no GIZMO globals. */
 #include <math.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <algorithm>
+#include <utility>
 #include <vector>
 #include "hbt_key.h"
 
 #define HBT_NONE (-1LL)
+#ifndef HBT_CATALOGUE_ONLY_FIRST
+#define HBT_CATALOGUE_ONLY_FIRST 1000   /* catalogue-only calls between snapshots (OutputDir/hbt_catalogues.txt) */
+#endif
+
+/* candidate previous catalogue numbers for output num at time_now, latest first: listed ones in outdir/hbt_catalogues.txt with
+   time < time_now (the last line of a repeated number wins), then unlisted snapshot numbers below num (e.g. standalone runs or seeds) */
+static inline std::vector<int> hbt_previous_catalogues_at(const char *outdir, int num, double time_now)
+{
+    std::vector<std::pair<int, double> > list; char name[2048]; snprintf(name, sizeof(name), "%s/hbt_catalogues.txt", outdir);
+    FILE *fd = fopen(name, "r");
+    if(fd)
+    {
+        int k; double t;
+        while(fscanf(fd, "%d %lg", &k, &t) == 2)
+        {
+            size_t i = 0; while(i < list.size() && list[i].first != k) {i++;}
+            if(i < list.size()) {list[i].second = t;} else {list.push_back(std::make_pair(k, t));}
+        }
+        fclose(fd);
+    }
+    std::vector<std::pair<double, int> > earlier; std::vector<char> listed(HBT_CATALOGUE_ONLY_FIRST, 0);
+    for(const auto &e : list) {if(e.first >= 0 && e.first < HBT_CATALOGUE_ONLY_FIRST) {listed[e.first] = 1;} if(e.first != num && e.second < time_now) {earlier.push_back(std::make_pair(e.second, e.first));}}
+    std::sort(earlier.begin(), earlier.end()); std::vector<int> out;
+    for(size_t i = earlier.size(); i > 0; i--) {out.push_back(earlier[i - 1].second);}
+    for(int k = (num < HBT_CATALOGUE_ONLY_FIRST ? num : HBT_CATALOGUE_ONLY_FIRST) - 1; k >= 0; k--) {if(!listed[k]) {out.push_back(k);}}
+    return out;
+}
 
 typedef struct
 {
