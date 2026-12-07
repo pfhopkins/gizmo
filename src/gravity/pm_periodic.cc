@@ -686,7 +686,9 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
   large_array_offset offset, *localfield_globalindex, *import_globalindex;
   d_fftw_real *localfield_d_data, *import_d_data;
   fftw_real *localfield_data, *import_data;
+#if !defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) || defined(DM_SCALARFIELD_SCREENING)
   (void)with_tidal;
+#endif
 
 #ifdef DM_SCALARFIELD_SCREENING
   int phase;
@@ -701,7 +703,6 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
 
   const double fac_pot = All.G / (M_PI * All.BoxSize);	/* to get potential */
   fac = fac_pot * (1 / (2 * All.BoxSize / PMGRID));	/* for finite differencing */
-  (void)fac_pot;
 
   pm_init_periodic_allocate();
 

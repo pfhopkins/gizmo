@@ -728,12 +728,16 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                                                   struct gas_cell_data *dst_CellP,
                                                   const int *recv_count, const int *recv_disp,
                                                   const struct ghost_compact_record *rec,
-                                                  const int *recv_target_slots = NULL)
+                                                  const int *recv_target_slots = NULL,
+                                                  int agreed_one_round = 0)
 {
     /* rec, when given, carries only a compact record per slot (a value refresh of a few
        fields of gas cells): packed by rec->pack, always received into staging and
        unpacked into the ghost slots by rec->unpack. Otherwise each slot is the whole
-       particle and cell. */
+       particle and cell. When agreed_one_round is set on a compact refresh, the caller
+       has already collectively verified that every rank fits a single round and has work
+       to exchange, so the capacity collectives below are bypassed while reusing this
+       single pack/Alltoallv/unpack implementation. */
     const size_t slot_bytes = rec ? rec->bytes : sizeof(struct particle_data) + sizeof(struct gas_cell_data);
     /* Where the particle storage is CUDA managed memory, MPI does not write it directly: each round is received
        into host staging and copied in (gizmo_particle_storage_needs_staged_mpi_receive).  Elsewhere the round is
@@ -742,6 +746,13 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
     const int recv_cellp = !rec && recv_staged && (All.TotN_gas > 0);
     const int staging_blocks = (rec ? 1 : 2) + (recv_staged ? 1 : 0) + (recv_cellp ? 1 : 0) + 4 + (recv_staged ? 1 : 0);
 
+    int slots_per_peer = INT_MAX;
+    long long tightest_free = 0;
+    int rounds = 1;
+    long long heaviest_rank_bytes = 0;
+    size_t staging_bytes = 0;
+    int short_local = 0, short_any = 0;
+    if(!(agreed_one_round && rec != NULL)) {
     /* How many slots per peer a round may carry. Sized from the room this rank has
        now, shared out over the peers a round touches, and reduced to what the
        tightest rank can manage so every rank cuts its runs at the same place. At
@@ -753,8 +764,7 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        the callers still hold their own working arrays, and a round sized to the
        last free byte would be refused by the check below and turn a run that fits
        into a stop. */
-    int slots_per_peer = 1;
-    long long tightest_free = 0;
+    slots_per_peer = 1;
     {
         const size_t per_peer = slot_bytes * (size_t) ((NTask > 0) ? NTask : 1);
         long long affordable = (per_peer > 0) ? (long long) (((size_t) FreeBytes / (recv_staged ? 4 : 2)) / per_peer) : 1;
@@ -776,10 +786,6 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
        later round's slice can only be shorter -- and each round gives its buffers
        back before the next takes any, so asking once whether the first round fits
        answers the question for all of them. */
-    int rounds = 1;
-    long long heaviest_rank_bytes = 0;
-    size_t staging_bytes = 0;
-    int short_local = 0, short_any = 0;
     {
         long long longest_run = 0, carried = 0, first_round = 0, first_recv_round = 0;
         for(int t = 0; t < NTask; t++) {
@@ -842,6 +848,7 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             __FILE__, __LINE__, __FUNCTION__);
         gizmo_exit_bad_stop_if_requested("ghost_exchange:forward_round");
         return;
+    }
     }
 
     /* Say how the exchange was split, on a change of round count or once the load
@@ -1948,11 +1955,11 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
            already current to this time, so nothing it leaves out can have moved. */
         if(rec && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
     }
-    /* Prepare filtered lists locally BEFORE the single unconditional status/capacity
-       MPI_Allreduce when rec != NULL and local guards passed, so single-round compact
-       refreshes (the 99.99% sub-step hot path) pay ONE collective instead of THREE
-       and skip redundant drift certification (g_ghost_pool_current_ti == All.Ti_Current
-       is already verified above for rec != NULL). */
+    /* Prepare compact-refresh send/recv metadata locally before the single unconditional
+       status/capacity collective so that a single-round compact refresh agrees on validity,
+       filtering, capacity, and non-emptiness in one collective. A compact record requires
+       g_ghost_pool_current_ti == All.Ti_Current (checked above), so every sent particle is
+       already drifted to the current time. */
     static std::vector<int> sub_send_count, sub_send_disp, sub_recv_count, sub_recv_disp;
     static std::vector<int> sub_send_home_idx, sub_recv_target_slots;
     int send_tot_eff = 0, recv_tot_eff = 0;
@@ -1988,12 +1995,15 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
         const size_t send_slots = (size_t)(send_tot_eff > 0 ? send_tot_eff : 1);
         const size_t recv_slots = (size_t)(recv_tot_eff > 0 ? recv_tot_eff : 1);
         const size_t max_sz = (size_t)-1;
+        /* Match gx_pack_and_forward_particle_exchange's exact staging blocks for rec != NULL:
+           5 per-peer int[NTask] arrays + send_rec + recv_rec (7 blocks). */
+        const size_t peer_bytes = 5 * gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
         if(rb > 0 && send_slots <= max_sz / rb && recv_slots <= max_sz / rb) {
             const size_t b_send = gizmo_mymalloc_rounded_size(send_slots * rb);
             const size_t b_recv = gizmo_mymalloc_rounded_size(recv_slots * rb);
-            if(b_send <= max_sz - b_recv) {
-                const size_t need_bytes = b_send + b_recv;
-                if(need_bytes <= (size_t)FreeBytes / 2 && gizmo_alloc_fits_this_rank(need_bytes, 2)) {
+            if(b_send <= max_sz - b_recv && b_send + b_recv <= max_sz - peer_bytes) {
+                const size_t need_bytes = b_send + b_recv + peer_bytes;
+                if(need_bytes <= FreeBytes / 2 && gizmo_alloc_fits_this_rank(need_bytes, 7)) {
                     fits_one_round = 1;
                 }
             }
@@ -2001,12 +2011,12 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
     }
 
     /* Every rank enters this single unconditional collective. Its global result
-       exclusively selects: error return, empty return, 1-round compact fast path,
-       or the general multi-round gx_pack_and_forward_particle_exchange fallback. */
+       exclusively selects: error return, empty return, agreed single-round compact
+       transport, or the general multi-round transport path. */
     int flags_local[5] = {
         (rc != GHOST_REFRESH_OK) ? 1 : 0,   /* [0]: any rank failed guard */
         (rec && pred) ? 0 : 1,              /* [1]: any rank unfiltered or non-compact */
-        (rec && fits_one_round) ? 0 : 1,    /* [2]: any rank cannot take 1-round compact fast path */
+        (rec && fits_one_round) ? 0 : 1,    /* [2]: any rank cannot take 1-round compact path */
         has_data,                           /* [3]: any rank has slots to send/recv */
         (rec && pred) ? 1 : 0               /* [4]: any rank passed pred (detects mixed pred/!pred) */
     };
@@ -2014,8 +2024,8 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
     MPI_Allreduce(flags_local, flags_global, 5, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     if(flags_global[0]) {return (rc != GHOST_REFRESH_OK) ? rc : GHOST_REFRESH_FAIL_ON_PEER;}
 
-    /* 1-round compact fast path: globally uniform rec != NULL, globally uniform pred vs !pred,
-       and every rank fits both staging buffers inside half of FreeBytes. */
+    /* Agreed single-round compact refresh: globally uniform rec != NULL, globally uniform
+       pred vs !pred, and every rank fits all staging buffers inside half of FreeBytes. */
     const int uniform_filter = (flags_global[1] == 0) || (flags_global[4] == 0);
     if(flags_global[2] == 0 && uniform_filter) {
         if(flags_global[3] == 0) {
@@ -2023,60 +2033,22 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
             return GHOST_REFRESH_OK;
         }
         const int use_filtered = (flags_global[1] == 0) ? 1 : 0;
-        const int *sc_arr = use_filtered ? sub_send_count.data() : ghost_wb_send_count;
-        const int *sd_arr = use_filtered ? sub_send_disp.data()  : ghost_wb_send_disp;
-        const int *rc_arr = use_filtered ? sub_recv_count.data() : ghost_wb_recv_count;
-        const int *rd_arr = use_filtered ? sub_recv_disp.data()  : ghost_wb_recv_disp;
-        const int *s_home = use_filtered ? (sub_send_home_idx.empty() ? NULL : sub_send_home_idx.data()) : ghost_send_home_idx;
-        const int *r_slots = use_filtered ? (sub_recv_target_slots.empty() ? NULL : sub_recv_target_slots.data()) : NULL;
-
-        const size_t rb = rec->bytes;
-        char *send_rec = (char *) mymalloc("gx_fwd_sR", (size_t)(send_tot_eff > 0 ? send_tot_eff : 1) * rb);
-#ifdef _OPENMP
-#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, send_tot_eff))
-#endif
-        for(int t = 0; t < NTask; t++) {
-            const int sc_t = sc_arr[t];
-            if(sc_t <= 0) {continue;}
-            const int sd_t = sd_arr[t];
-            const int *home = s_home + sd_t;
-#ifdef _OPENMP
-#pragma omp for schedule(static) nowait
-#endif
-            for(int k = 0; k < sc_t; k++) {
-                const int j = home[k];
-                char *dst = send_rec + (size_t)(sd_t + k) * rb;
-                if(j < 0) {memset(dst, 0, rb); continue;}
-                rec->pack(j, dst);
-            }
-        }
-        char *recv_rec = (char *) mymalloc("gx_fwd_rR", (size_t)(recv_tot_eff > 0 ? recv_tot_eff : 1) * rb);
-        gizmo_mpi_alltoallv_typed(send_rec, sc_arr, sd_arr,
-                                  recv_rec, rc_arr, rd_arr, rb, MPI_COMM_WORLD);
-        const int slot_base = NumPart_before_ghost;
-#ifdef _OPENMP
-#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, recv_tot_eff))
-#endif
-        for(int t = 0; t < NTask; t++) {
-            const int rc_t = rc_arr[t];
-            if(rc_t <= 0) {continue;}
-            const int rd_t = rd_arr[t];
-#ifdef _OPENMP
-#pragma omp for schedule(static) nowait
-#endif
-            for(int k = 0; k < rc_t; k++) {
-                const int dst_slot = r_slots ? r_slots[rd_t + k] : (slot_base + rd_t + k);
-                rec->unpack(dst_slot, recv_rec + (size_t)(rd_t + k) * rb);
-            }
-        }
-        myfree(recv_rec);
-        myfree(send_rec);
+        gx_pack_and_forward_particle_exchange(
+            use_filtered ? (sub_send_home_idx.empty() ? NULL : sub_send_home_idx.data()) : ghost_send_home_idx,
+            use_filtered ? sub_send_count.data() : ghost_wb_send_count,
+            use_filtered ? sub_send_disp.data()  : ghost_wb_send_disp,
+            &P[NumPart_before_ghost], &CellP[NumPart_before_ghost],
+            use_filtered ? sub_recv_count.data() : ghost_wb_recv_count,
+            use_filtered ? sub_recv_disp.data()  : ghost_wb_recv_disp,
+            rec,
+            use_filtered ? (sub_recv_target_slots.empty() ? NULL : sub_recv_target_slots.data()) : NULL,
+            /*agreed_one_round=*/1);
         ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
         return GHOST_REFRESH_OK;
     }
 
     if(flags_global[1] == 0) {
-        /* Multi-round filtered compact fallback: sub_* already built above; rec != NULL so
+        /* Multi-round filtered compact fallback: sub_* is already populated and
            g_ghost_pool_current_ti == All.Ti_Current already holds on every rank. */
         gx_pack_and_forward_particle_exchange(sub_send_home_idx.empty() ? NULL : sub_send_home_idx.data(),
                                               sub_send_count.data(), sub_send_disp.data(),
@@ -2090,8 +2062,8 @@ static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
     int ns = ghost_send_home_count;
     /* Re-pack current owner values via the SAME transport import uses, in the SAME
        send order (ghost_send_home_idx) that produced this pool.
-       Skip drift certification on compact refreshes (rec != NULL), where line 1949 already
-       verified g_ghost_pool_current_ti == All.Ti_Current. */
+       A compact record requires g_ghost_pool_current_ti == All.Ti_Current (checked above),
+       so every sent particle is already drifted to the current time. */
     const int send_list_current = rec ? 0 : gx_certify_send_list_current(ghost_send_home_idx, ns, All.Ti_Current);
     /* Replay ONLY the forward transport, overwriting the EXISTING ghost slots at
        [NumPart_before_ghost, NumPart). Slots land at identical offsets by

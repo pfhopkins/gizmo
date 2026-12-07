@@ -277,8 +277,8 @@ static inline double pm_nonperiodic_cic_readout_entry(long k, int i, int grnr, d
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
 /*! Compute all 6 finite-difference tidal tensor components from the non-periodic potential
  *  currently in `rhogrid`, reusing `part[]` and `localfield_*`.
- *  Dimension order {5, 4, 3, 2, 0, 1} evaluates dim=2 and dim=0 back-to-back while `rhogrid`
- *  is in transposeA layout, eliminating 2 full GRID*GRID*(GRID/2) MPI transposes (8 -> 6). */
+ *  Dimension order {5, 4, 3, 2, 0, 1} evaluates dim=2 and dim=0 consecutively while `rhogrid`
+ *  is in transposeA layout, keeping transpose transitions minimal across the 6 components. */
 static void pm_nonperiodic_eval_tidal_diff_from_potential(int grnr, int phase, double fac, double to_slab_fac,
                                                           long num_on_grid,
                                                           large_array_offset *localfield_globalindex,
@@ -287,7 +287,9 @@ static void pm_nonperiodic_eval_tidal_diff_from_potential(int grnr, int phase, d
                                                           int *localfield_recv,
                                                           fftw_real *localfield_data)
 {
+#ifndef DM_SCALARFIELD_SCREENING
   (void)phase;
+#endif
   MPI_Status status;
   const int dim_order[6] = {5, 4, 3, 2, 0, 1};
   const long xx_lo = (slabstart_x > 2) ? (long) slabstart_x : 2;
@@ -1132,7 +1134,9 @@ static int pmforce_nonperiodic_impl(int grnr, int with_tidal)
   d_fftw_real *localfield_d_data, *import_d_data;
   fftw_real *localfield_data, *import_data;
   MPI_Status status;
+#if !defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) || defined(DM_SCALARFIELD_SCREENING)
   (void)with_tidal;
+#endif
 
 #ifdef DM_SCALARFIELD_SCREENING
   int phase; double kscreening2;
@@ -2608,13 +2612,11 @@ int pmtidaltensor_nonperiodic_diff(int grnr)
 	}
 
       /* Now rhogrid holds the potential: compute all 6 tidal components via shared OpenMP helper */
-      pm_nonperiodic_eval_tidal_diff_from_potential(grnr,
+      int tidal_phase = 0;
 #ifdef DM_SCALARFIELD_SCREENING
-                                                    phase,
-#else
-                                                    0,
+      tidal_phase = phase;
 #endif
-                                                    fac, to_slab_fac, num_on_grid,
+      pm_nonperiodic_eval_tidal_diff_from_potential(grnr, tidal_phase, fac, to_slab_fac, num_on_grid,
                                                     localfield_globalindex, localfield_count,
                                                     localfield_offset, localfield_recv, localfield_data);
 
