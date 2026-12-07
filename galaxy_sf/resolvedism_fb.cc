@@ -864,13 +864,15 @@ static void resolvedism_fb_serialized_pass(void (*calc_fn)(int), int flagA, int 
              * created at the next merge/split phase and the split machinery + hydro do the
              * rest. Thermal SN pass only (flagA==1, explosive remnants). Collective skip. */
             if(try_num == 0 && flagA == 1 && i_owner >= 0 && STELLA_FB_EVENT(P[i_owner]) == 1) {
-                double Mstar_sp = P[i_owner].MstarSampleIMF[0];
-                double Zbirth_sp = (P[i_owner].BirthMetallicity > 0) ? P[i_owner].BirthMetallicity : All.InitMetallicityinSolar*All.SolarAbundances[0];
-                double logM_sp = log10(DMAX(Mstar_sp, 0.1)), logZ_sp = log10(DMAX(Zbirth_sp, 1e-8));
+                double Mstar_sp, logM_sp, logZ_sp;   /* mass and birth Z as fb_thermal reads them */
+                if(get_star_info(i_owner, &Mstar_sp, &logM_sp, &logZ_sp)) {
                 int rt_sp = stellar_remnant_type(logM_sp, logZ_sp);
                 double Mpre_sp = (P[i_owner].M_at_SN_trigger > 0) ? (double)P[i_owner].M_at_SN_trigger : P[i_owner].Mass*UNIT_MASS_IN_SOLAR;
                 double m_k_sp[STBL_NELEM];
                 double rem_sp = stellar_death_ejecta(logM_sp, logZ_sp, Mpre_sp, m_k_sp);
+#ifdef GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION
+                resolvedism_ejecta_birth_composition(i_owner, logZ_sp, m_k_sp);   /* as fb_thermal */
+#endif
                 if(rt_sp != REM_FSN && rt_sp != REM_DBH) {   /* explosive only (Esne>0) */
                     double Mej_sp = 0; for(int ksp = 0; ksp < STBL_NELEM; ksp++) {Mej_sp += m_k_sp[ksp];}
                     double f_thresh = (double)(GALSF_RESOLVEDISM_SN_SPAWN);
@@ -896,6 +898,7 @@ static void resolvedism_fb_serialized_pass(void (*calc_fn)(int), int flagA, int 
                             f_thresh, Mej_sp, rem_sp); fflush(stdout);
                         spawn_this = 1;
                     }
+                }
                 }
             }
             if(try_num == 0) {MPI_Allreduce(&spawn_this, &sp_glob, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD); if(sp_glob) break;} /* ejecta cell first; kernel growth only if none */
