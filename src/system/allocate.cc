@@ -321,6 +321,10 @@ int resize_particle_storage(int new_maxpart)
         }
     }
 
+  /* Release any logically retired tree buffers before resizing particle storage so shrink
+   * and growth migrations never compete with parked SharedSpace allocations. */
+  force_tree_release_retained();
+
   /* Drop the derived views of the storage BEFORE anything moves: the arena aliases P/CellP, and
    * the wakeup index is a position-dependent superset of P[]. The next arena acquire re-binds and
    * the next wakeup pass rebuilds from the authoritative P[].wakeup. */

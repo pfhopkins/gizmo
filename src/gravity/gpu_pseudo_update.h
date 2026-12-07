@@ -40,17 +40,19 @@ int gpu_force_flag_localnodes(void);
  * CPU loop.  Returns 0 on success. */
 int gpu_scatter_pseudo_to_soa(void);
 
-/* Mirror one imported node's decoded record `rec` (absolute index `no`) into the SoA `m`, so the GPU walk
- * can read it.  Called by the LET install for each record it decodes, after checking that `m` holds every
- * slot of the import. */
+/* Mirror a contiguous batch of `n` imported decoded records starting at absolute node index
+ * `no_first` into the SoA `m`, streaming one field array at a time. */
 struct gpu_gravity_tree_soa_t;
 struct LETNodeWire;
+void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t *m, int no_first,
+                                       const struct LETNodeWire *recs, int n);
 void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, const struct LETNodeWire *rec);
 /* The LET install's decode-and-store pass on the device (GPU_TREE_PASSES_ON_DEVICE): -1 = every block installed, >= 0 = the lowest
    failing block, -2 = not taken (no device copy; nothing written). */
 struct let_install_block;
 long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes, const struct let_install_block *blocks, int nblocks,
-                                 integertime ti_build, int full_bytes, int leaf_bytes, int foreign_id_cap);
+                                 integertime ti_build, int full_bytes, int leaf_bytes, int foreign_id_cap,
+                                 int *foreign_remote_id_host, int foreign_remote_id_cap);
 
 /* Mirror a single AoS field write into the corresponding SoA
  * slot.  Used by let_unpack_and_install to redirect a local topleaf's
@@ -66,6 +68,10 @@ int gpu_set_soa_sibling(int abs_idx, int new_sibling);
 
 /* Bitflags twin of gpu_set_soa_nextnode: mirror one node's AoS bitflags word into its SoA slot. */
 int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags);
+
+/* Mirror one foreign node's leaf_tag update into the SoA foreign-leaf sidecar (used when
+ * an on-demand LET patch attaches children to a previously truncated foreign node). */
+int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag);
 
 /* Re-sum ancestor topnode moments directly in SoA after the
  * foreign pseudo data is in place (i.e. after gpu_scatter_pseudo_to_soa).

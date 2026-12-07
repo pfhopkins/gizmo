@@ -291,7 +291,7 @@ static_assert(sizeof(struct LETNodeWire) % 8 == 0,
  * storage (in force_treeallocate for the storage it reserves, in force_tree_grow_foreign_storage for a
  * larger import) and freed in force_treefree; the install writes every slot of the import, and a slot
  * past it is reachable from no node.  The GPU mirror lives in the tree SoA
- * (foreign_leaf_*), copied from these by gpu_mirror_publish_imported_node.
+ * (foreign_leaf_*), copied from these by gpu_mirror_publish_imported_batch.
  * ---------------------------------------------------------------------- */
 extern int     *ForeignLeafTag;   /* one of LET_LEAF_TAG_* above: NODE (descendable), REAL_LEAF, or
                                    * TRUNCATED_AGGREGATE.  Read it through grav_classify_node -- the
@@ -464,6 +464,21 @@ let_exchange_status_t let_unpack_and_install(const unsigned char *recv_buf,
  *  (on overflow) the total foreign-node capacity the receiver needed, so the
  *  force_treebuild retry loop can ratchet RuntimeMinLETForeignNodes. */
 let_exchange_status_t let_run_exchange(long long *foreign_needed_out);
+
+/*! Targeted on-demand LET patch for incomplete imports.  Fetches only the missing
+ *  children of truncated foreign nodes recorded by the walk from their owning ranks
+ *  and installs them in place into existing foreign headroom, avoiding a global
+ *  tree rebuild when a small handful of nodes are opened after drift/feedback.
+ *  Collective across MPI_COMM_WORLD.  Returns 1 if all shortfalls were patched
+ *  in place (caller may re-run the walk immediately), or 0 if a full tree rebuild
+ *  is required (e.g. shortfall list overflow, insufficient foreign headroom, or
+ *  unpatchable target). */
+int let_patch_shortfalls(long long *nodes_added_global_out, long long *roots_patched_global_out);
+
+/*! Notify the LET patch provenance tracker that local particle slots in the standing
+ *  tree were swapped or removed (MAINTAIN_TREE_IN_REARRANGE), invalidating cached
+ *  particle-head bucket identifiers exported before the rearrangement. */
+void let_note_particle_slots_rearranged(void);
 
 /*! LET completeness finalizer.  Call from force_treebuild() after
  *  gpu_scatter_pseudo_to_soa(): redirects provably-empty unredirected foreign

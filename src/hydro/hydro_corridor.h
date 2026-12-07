@@ -173,7 +173,13 @@ void gizmo_hydro_corridor_begin(void);
  * per MHD-CG iteration), never cache the view across a refresh.
  * `stage` is a short diagnostic label ("pre_gradients", "mhd_cg_iter",
  * "pre_hydro_force"). */
+struct ghost_compact_record;
 void gizmo_hydro_corridor_refresh_ghost_values(const char *stage);
+/* Compact variant of gizmo_hydro_corridor_refresh_ghost_values: on the in-place
+ * fast path (live pool matches corridor epoch), ships only the fields packed by
+ * `rec` via ghost_refresh_values_compact(rec). Any guard failure or epoch
+ * mismatch still fails closed to the full rebuild + republish path. */
+void gizmo_hydro_corridor_refresh_ghost_values_compact(const char *stage, const struct ghost_compact_record *rec);
 
 /* For a call site where no owner field a later neighbour-side reader consumes
  * can have been written since the pool was packed: re-import (the FULL path

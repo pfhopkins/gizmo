@@ -761,6 +761,9 @@ void drift_particle(int i, integertime time1);
    entries leftward and preserves their order. */
 int drift_particles_batch(const int *idx, int n_idx, integertime time1,
                           int *out_drifted = NULL, int *out_n_drifted = NULL);
+void gpu_drift_workspace_release(void);
+void gpu_force_update_release(void);
+void domain_sumcost_release(void);
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
@@ -1384,6 +1387,8 @@ void gravity_tree(void);
 void refresh_old_acceleration_for_tree_opening(void);
 void gravity_note_incomplete_import(int node, unsigned long long id, int ptype, double len, double mass);
 void gravity_note_incomplete_import_count(long long n);
+void gravity_note_incomplete_import_nodes(const int *nodes, int n, int overflow);
+int gravity_get_incomplete_import_nodes(int *out, int cap, int *overflow_out);
 long long gravity_incomplete_import_count(void);
 void gravity_note_unshippable_import(long long n);
 long long gravity_unshippable_import_count(void);

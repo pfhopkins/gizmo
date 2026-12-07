@@ -66,7 +66,7 @@ struct gpu_gravity_tree_soa_t {
      * AllocatedForeignNodes and indexed by foreign_slot = no - (TreeNodeIndexBase+MaxNodes) == (node SoA idx) -
      * MaxNodes -- a DIFFERENT index than every other array above (which use no - TreeNodeIndexBase).  The GPU
      * walk computes foreign_slot explicitly and bounds-checks it so the two conventions can never be
-     * confused.  Populated for each installed foreign node by gpu_mirror_publish_imported_node. */
+     * confused.  Populated for each installed foreign node by gpu_mirror_publish_imported_batch. */
     int            *foreign_leaf_tag;   /* LET_LEAF_TAG_* : 0 = descendable node, 1 = real
                                          * single-particle leaf, 2 = truncated aggregate */
     int            *foreign_leaf_type;  /* source particle Type   -> ptype_sec */
@@ -177,7 +177,7 @@ void gpu_gravity_tree_acquire(int min_nodes,
  * add room for them without disturbing the local tree already in the mirror.  Transactional:
  * on failure the previous arrays are still installed and valid.  Returns 1 on success, 0 on
  * failure.  Callers: force_tree_grow_foreign_storage only. */
-int gpu_gravity_tree_grow_foreign(int min_nodes);
+int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int quiet);
 
 /* Nextnode[] is allocated in SharedSpace by force_treeallocate
  * (forcetree.cc).  This setter aliases soa->nextnode_aux to that pointer; no
@@ -192,6 +192,9 @@ void gpu_gravity_tree_alias_nextnode(int *Nextnode_host, int n);
  * the arrays valid without seeding them, so a read there sees uninitialized topology
  * rather than the NULL a stale-pointer check would catch. */
 void gpu_gravity_tree_release(void);
+/* Logically retire the mirror and its currency/dirty state while retaining its
+ * underlying SharedSpace allocations for reuse across lightweight repartitions. */
+void gpu_gravity_tree_retire(void);
 
 /* Accessors. Returns NULL pointers / 0 capacity when not held or stale. */
 struct gpu_gravity_tree_soa_t *gpu_gravity_tree_soa(void);

@@ -186,17 +186,19 @@ static void *tree_soa_alloc(size_t bytes)
 {
     /* The mirror is about half the shared-space bytes a tree build releases, so it takes
      * the same treatment as the node arrays: its length is recorded here and used to
-     * migrate it home before it is released. */
-    try { void *ptr = Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>("gravity_tree_soa", bytes);
-          gizmo_gpu_shared_track(ptr, bytes);
-          /* before anything touches it, so the first write already lands where the policy wants */
-          gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_STORAGE_PLACEMENT, "Gravity tree mirror");
-          return ptr; }
-    catch(const std::exception &) { return NULL; }
+     * migrate it home before it is released, and allocation routes through
+     * gizmo_gpu_alloc_shared (via gpu_tree_alloc_bytes) so idle staging-pool memory is
+     * reclaimed on OOM. */
+    void *ptr = gpu_tree_alloc_bytes(bytes, "gravity_tree_soa");
+    if(!ptr) {return NULL;}
+    /* before anything touches it, so the first write already lands where the policy wants */
+    gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_STORAGE_PLACEMENT, "Gravity tree mirror");
+    return ptr;
 }
 
-static int alloc_arrays_(int n)
+static int alloc_arrays_(int n, int quiet = 0)
 {
+#define SOA_ALLOC_FAIL(fmt, arg) do { if(!quiet) {printf(fmt, arg);} return 0; } while(0)
     /* moment/force fields retyped as MyGravFloat (flag-gated:
      * float when GRAVITY_MIXED_PRECISION set, double otherwise).
      * Geometric (center, len) stays MyFloat — opening-criterion precision. */
@@ -214,8 +216,7 @@ static int alloc_arrays_(int n)
     if(!soa_.center || !soa_.len || !soa_.s || !soa_.mass || !soa_.sibling ||
        !soa_.nextnode || !soa_.father || !soa_.bitflags || !soa_.maxsoft || !soa_.N_part ||
        !soa_.suns_backup) {
-        printf("gpu_gravity_tree: kokkos_malloc failed for %d nodes\n", n);
-        return 0;
+        SOA_ALLOC_FAIL("gpu_gravity_tree: kokkos_malloc failed for %d nodes\n", n);
     }
     /* Foreign-leaf identity sidecar mirror -- sized by the foreign storage that exists, NOT n, and
      * indexed by foreign_slot = no-(TreeNodeIndexBase+MaxNodes) by both the scatter and the walk.  The
@@ -227,58 +228,58 @@ static int alloc_arrays_(int n)
         soa_.foreign_leaf_zeta = (MyFloat *) tree_soa_alloc((size_t)soa_.foreign_leaf_cap * sizeof(MyFloat));
         soa_.foreign_leaf_soft = (MyFloat *) tree_soa_alloc((size_t)soa_.foreign_leaf_cap * sizeof(MyFloat));
         if(!soa_.foreign_leaf_tag || !soa_.foreign_leaf_type || !soa_.foreign_leaf_zeta || !soa_.foreign_leaf_soft) {
-            printf("gpu_gravity_tree: foreign_leaf sidecar alloc failed (%d)\n", soa_.foreign_leaf_cap); return 0;
+            SOA_ALLOC_FAIL("gpu_gravity_tree: foreign_leaf sidecar alloc failed (%d)\n", soa_.foreign_leaf_cap);
         }
     } else {
         soa_.foreign_leaf_tag = NULL; soa_.foreign_leaf_type = NULL; soa_.foreign_leaf_zeta = NULL; soa_.foreign_leaf_soft = NULL;
     }
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     soa_.gasmass = (MyGravFloat *) tree_soa_alloc(n * sizeof(MyGravFloat));
-    if(!soa_.gasmass) {printf("gpu_gravity_tree: gasmass alloc failed (%d)\n", n); return 0;}
+    if(!soa_.gasmass) {SOA_ALLOC_FAIL("gpu_gravity_tree: gasmass alloc failed (%d)\n", n);}
 #endif
 #ifdef RT_USE_GRAVTREE
     soa_.stellar_lum = (MyGravFloat *) tree_soa_alloc(n * N_RT_FREQ_BINS * sizeof(MyGravFloat));
-    if(!soa_.stellar_lum) {printf("gpu_gravity_tree: stellar_lum alloc failed (%d)\n", n); return 0;}
+    if(!soa_.stellar_lum) {SOA_ALLOC_FAIL("gpu_gravity_tree: stellar_lum alloc failed (%d)\n", n);}
 #ifdef CHIMES_STELLAR_FLUXES
     /* CHIMES stays double — chemistry tolerances. */
     soa_.chimes_stellar_lum_G0  = (double *) tree_soa_alloc(n * CHIMES_LOCAL_UV_NBINS * sizeof(double));
     soa_.chimes_stellar_lum_ion = (double *) tree_soa_alloc(n * CHIMES_LOCAL_UV_NBINS * sizeof(double));
-    if(!soa_.chimes_stellar_lum_G0 || !soa_.chimes_stellar_lum_ion) {printf("gpu_gravity_tree: chimes lum alloc failed (%d)\n", n); return 0;}
+    if(!soa_.chimes_stellar_lum_G0 || !soa_.chimes_stellar_lum_ion) {SOA_ALLOC_FAIL("gpu_gravity_tree: chimes lum alloc failed (%d)\n", n);}
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
     soa_.rt_source_lum_s  = (Vec3<MyGravFloat> *) tree_soa_alloc(n * sizeof(Vec3<MyGravFloat>));
     soa_.rt_source_lum_vs = (Vec3<MyGravFloat> *) tree_soa_alloc(n * sizeof(Vec3<MyGravFloat>));
-    if(!soa_.rt_source_lum_s || !soa_.rt_source_lum_vs) {printf("gpu_gravity_tree: rt_source_lum alloc failed (%d)\n", n); return 0;}
+    if(!soa_.rt_source_lum_s || !soa_.rt_source_lum_vs) {SOA_ALLOC_FAIL("gpu_gravity_tree: rt_source_lum alloc failed (%d)\n", n);}
 #endif
 #ifdef SINK_PHOTONMOMENTUM
     soa_.sink_lum      = (MyGravFloat       *) tree_soa_alloc(n * sizeof(MyGravFloat));
     soa_.sink_lum_grad = (Vec3<MyGravFloat> *) tree_soa_alloc(n * sizeof(Vec3<MyGravFloat>));
-    if(!soa_.sink_lum || !soa_.sink_lum_grad) {printf("gpu_gravity_tree: sink_lum alloc failed (%d)\n", n); return 0;}
+    if(!soa_.sink_lum || !soa_.sink_lum_grad) {SOA_ALLOC_FAIL("gpu_gravity_tree: sink_lum alloc failed (%d)\n", n);}
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     soa_.cr_injection = (MyGravFloat *) tree_soa_alloc(n * sizeof(MyGravFloat));
-    if(!soa_.cr_injection) {printf("gpu_gravity_tree: cr_injection alloc failed (%d)\n", n); return 0;}
+    if(!soa_.cr_injection) {SOA_ALLOC_FAIL("gpu_gravity_tree: cr_injection alloc failed (%d)\n", n);}
 #endif
 #ifdef SINK_CALC_DISTANCES
     soa_.sink_mass = (MyGravFloat       *) tree_soa_alloc(n * sizeof(MyGravFloat));
     soa_.sink_pos  = (Vec3<MyGravFloat> *) tree_soa_alloc(n * sizeof(Vec3<MyGravFloat>));
-    if(!soa_.sink_mass || !soa_.sink_pos) {printf("gpu_gravity_tree: sink_mass/pos alloc failed (%d)\n", n); return 0;}
+    if(!soa_.sink_mass || !soa_.sink_pos) {SOA_ALLOC_FAIL("gpu_gravity_tree: sink_mass/pos alloc failed (%d)\n", n);}
 #if defined(SINK_NODE_MOTION_TRACKED)
     soa_.sink_vel = (Vec3<MyGravFloat> *) tree_soa_alloc(n * sizeof(Vec3<MyGravFloat>));
-    if(!soa_.sink_vel) {printf("gpu_gravity_tree: sink_vel alloc failed (%d)\n", n); return 0;}
+    if(!soa_.sink_vel) {SOA_ALLOC_FAIL("gpu_gravity_tree: sink_vel alloc failed (%d)\n", n);}
 #endif
 #if defined(SPECIAL_POINT_MOTION)
     soa_.sink_acc = (Vec3<MyGravFloat> *) tree_soa_alloc(n * sizeof(Vec3<MyGravFloat>));
-    if(!soa_.sink_acc) {printf("gpu_gravity_tree: sink_acc alloc failed (%d)\n", n); return 0;}
+    if(!soa_.sink_acc) {SOA_ALLOC_FAIL("gpu_gravity_tree: sink_acc alloc failed (%d)\n", n);}
 #endif
 #if defined(SINK_NODE_MOTION_TRACKED)
     soa_.N_SINK = (int *) tree_soa_alloc(n * sizeof(int));
-    if(!soa_.N_SINK) {printf("gpu_gravity_tree: N_SINK alloc failed (%d)\n", n); return 0;}
+    if(!soa_.N_SINK) {SOA_ALLOC_FAIL("gpu_gravity_tree: N_SINK alloc failed (%d)\n", n);}
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
     soa_.MaxFeedbackVel = (MyGravFloat *) tree_soa_alloc(n * sizeof(MyGravFloat));
-    if(!soa_.MaxFeedbackVel) {printf("gpu_gravity_tree: MaxFeedbackVel alloc failed (%d)\n", n); return 0;}
+    if(!soa_.MaxFeedbackVel) {SOA_ALLOC_FAIL("gpu_gravity_tree: MaxFeedbackVel alloc failed (%d)\n", n);}
 #endif
 #endif
     /* Unconditional Extnodes mirrors (retyped for mixed-precision gravity). */
@@ -288,21 +289,21 @@ static int alloc_arrays_(int n)
     soa_.divVmax = (MyGravFloat       *) tree_soa_alloc(n * sizeof(MyGravFloat));
     soa_.node_ti = (integertime       *) tree_soa_alloc(n * sizeof(integertime));
     if(!soa_.node_vs || !soa_.hmax || !soa_.vmax || !soa_.divVmax || !soa_.node_ti) {
-        printf("gpu_gravity_tree: unconditional extnode mirrors alloc failed (n=%d)\n", n);
-        return 0;
+        SOA_ALLOC_FAIL("gpu_gravity_tree: unconditional extnode mirrors alloc failed (n=%d)\n", n);
     }
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
     soa_.tidal_tensorps = (MyGravFloat *) tree_soa_alloc(n * 6 * sizeof(MyGravFloat));
-    if(!soa_.tidal_tensorps) {printf("gpu_gravity_tree: tidal_tensorps alloc failed (%d)\n", n); return 0;}
+    if(!soa_.tidal_tensorps) {SOA_ALLOC_FAIL("gpu_gravity_tree: tidal_tensorps alloc failed (%d)\n", n);}
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
     soa_.mass_dm = (MyGravFloat       *) tree_soa_alloc(n * sizeof(MyGravFloat));
     soa_.s_dm    = (Vec3<MyGravFloat> *) tree_soa_alloc(n * sizeof(Vec3<MyGravFloat>));
     soa_.vs_dm   = (Vec3<MyGravFloat> *) tree_soa_alloc(n * sizeof(Vec3<MyGravFloat>));
     if(!soa_.mass_dm || !soa_.s_dm || !soa_.vs_dm) {
-        printf("gpu_gravity_tree: DM_SCALARFIELD mirrors alloc failed (n=%d)\n", n); return 0;
+        SOA_ALLOC_FAIL("gpu_gravity_tree: DM_SCALARFIELD mirrors alloc failed (n=%d)\n", n);
     }
 #endif
+#undef SOA_ALLOC_FAIL
     return 1;
 }
 
@@ -345,7 +346,7 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
     /* Extend SoA capacity to cover the foreign-node storage that currently exists,
      * [MaxNodes, MaxNodes+AllocatedForeignNodes).  The foreign node in slot `slot`
      * has absolute index TreeNodeIndexBase + MaxNodes + slot, so its SoA index is
-     * MaxNodes + slot (written by gpu_mirror_publish_imported_node).  That is the storage force_treeallocate reserved, until the
+     * MaxNodes + slot (written by gpu_mirror_publish_imported_batch).  That is the storage force_treeallocate reserved, until the
      * exchange counts an import larger than it and gpu_gravity_tree_grow_foreign extends
      * the mirror -- deliberately NOT the index ceiling MaxForeignNodes, which every rank
      * shares and which would reserve the whole run the worst rank's import. */
@@ -353,7 +354,8 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
         min_nodes += AllocatedForeignNodes;
     }
 
-    if(soa_capacity_ >= min_nodes && soa_.center) {
+    if(soa_capacity_ >= min_nodes && soa_.center && soa_.foreign_leaf_cap >= AllocatedForeignNodes) {
+        soa_valid_ = 1;
         return;   /* fast path: capacity already sufficient */
     }
 
@@ -384,27 +386,28 @@ extern "C" void gpu_gravity_tree_acquire(int min_nodes,
  *
  * The field list below mirrors alloc_arrays_ entry for entry, including the #ifdef guards; the
  * two are kept adjacent so they can be read side by side.  Only the prefix already in use is
- * copied -- the foreign range is written by the install that follows (gpu_mirror_publish_imported_node).
+ * copied -- the foreign range is written by the install that follows (gpu_mirror_publish_imported_batch).
  * Returns 1 on success, 0 on failure. */
-extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes)
+extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes, int keep_nodes, int quiet)
 {
     /* Enough node slots is not enough on its own: the sidecar mirror is sized separately, from
      * AllocatedForeignNodes, so it has to be checked on its own terms or a grow that only widened
      * the foreign range would leave the install's mirror copy silently dropping leaf identities. */
     if(min_nodes <= soa_capacity_ && soa_.center
-       && soa_.foreign_leaf_cap >= AllocatedForeignNodes) {return 1;}   /* already large enough */
+       && soa_.foreign_leaf_cap >= AllocatedForeignNodes) {soa_valid_ = 1; return 1;}   /* already large enough */
     if(!soa_.center)
     {
         /* Nothing has been allocated yet, so there is nothing to preserve and this is simply the
          * first allocation.  Reached when the build pipeline had no nodes to seed. */
-        if(!alloc_arrays_(min_nodes)) {return 0;}
+        if(!alloc_arrays_(min_nodes, quiet)) {return 0;}
         soa_capacity_ = min_nodes;
         soa_valid_    = 1;
         return 1;
     }
 
     const struct gpu_gravity_tree_soa_t old_soa = soa_;
-    const int n_old = (soa_capacity_ < min_nodes) ? soa_capacity_ : min_nodes;
+    int n_old = (soa_capacity_ < min_nodes) ? soa_capacity_ : min_nodes;
+    if(keep_nodes >= 0 && keep_nodes < n_old) {n_old = keep_nodes;}
 
     /* Hand alloc_arrays_ a BLANK set to fill.  It returns at the first field it cannot allocate,
      * leaving every later field as it found it -- so if it were given the live set, the rollback
@@ -417,7 +420,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes)
         blank.nextnode_aux_size = soa_.nextnode_aux_size;
         soa_ = blank;
     }
-    if(!alloc_arrays_(min_nodes))
+    if(!alloc_arrays_(min_nodes, quiet))
     {
         free_arrays_();        /* drop the partially-allocated new set, and only that */
         soa_ = old_soa;        /* the tree's mirror is untouched and still current */
@@ -437,7 +440,7 @@ extern "C" int gpu_gravity_tree_grow_foreign(int min_nodes)
     GIZMO_SOA_COPY(bitflags, n_old);
     GIZMO_SOA_COPY(maxsoft,  n_old);
     GIZMO_SOA_COPY(N_part,   n_old);
-    GIZMO_SOA_COPY(suns_backup, (long) n_old * 8);
+    GIZMO_SOA_COPY(suns_backup, (long)((MaxNodes < n_old) ? MaxNodes : n_old) * 8);
     /* foreign_leaf_* are deliberately NOT copied: they describe the previous import, which the
      * scatter overwrites for every slot it installs. */
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
@@ -513,6 +516,14 @@ extern "C" void gpu_gravity_tree_release(void)
     gpu_force_drift_release();
     gpu_moment_refresh_release();
     gpu_gravtree_tables_release();
+}
+
+extern "C" void gpu_gravity_tree_retire(void)
+{
+    gpu_gravity_soa_invalidate_drift_stamp_();
+    gpu_gravity_soa_invalidate_born_stamp_();
+    soa_valid_  = 0;
+    soa_.nnodes = 0;
 }
 
 /* Record node geometry drifted to `ti` (snapshot current treebuild gen). Set by
@@ -598,13 +609,13 @@ extern "C" void gpu_nextnode_backup_suns(int n)
     /* Include whatever foreign-node storage exists: what force_treeallocate reserved.  An import
      * larger than that is counted, and the mirror extended to fit it, only once the tree is built. */
     if(AllocatedForeignNodes > 0) {cap += AllocatedForeignNodes;}
-    if(soa_capacity_ < cap || !soa_.suns_backup) {
+    if(soa_capacity_ < cap || !soa_.suns_backup || soa_.foreign_leaf_cap < AllocatedForeignNodes) {
         free_arrays_();
         if(!alloc_arrays_(cap)) {endrun(913401); soa_capacity_ = 0; soa_valid_ = 0; return;}  /* soft bad-stop: leave SoA invalid before the suns_backup seed reads NULL; drains at next poll */
         soa_capacity_ = cap;
-        soa_valid_ = 1;   /* SoA is populated end-to-end by the build kernels;
-                           * no AoS-seed needed.  Keep valid so acquire() fast-paths. */
     }
+    soa_valid_ = 1;   /* SoA is populated end-to-end by the build kernels;
+                       * no AoS-seed needed.  Keep valid so acquire() fast-paths. */
     /* Seed the topnode range (centers / lengths / suns_backup)
      * directly from UVM AoS into the SoA.  Nodes_base / Extnodes_base are
      * SharedSpace; read/write happens inside the lambda.  emit_bfs

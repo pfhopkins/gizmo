@@ -841,8 +841,10 @@ extern "C" int gpu_moment_refresh(int active_root_node)
      * arrive (prev==1) proceeds upward.  The +1 prevents the race where
      * a late resident thread and the bottom-up walk both see pending==0
      * and double-count the node. */
-    Kokkos::deep_copy(scr.pending, 1);
+    /* Fuse pending=1 initialization into mr_zero_payloads to avoid a separate
+     * blocking 2-arg deep_copy launch and its implicit fences. */
     Kokkos::parallel_for("mr_zero_payloads", n, KOKKOS_LAMBDA(int k) {
+        scr.pending(k) = 1;
         mr_zero_payloads_(scr, k, bitflags_soa[k]);
     });
 
@@ -959,60 +961,62 @@ extern "C" int gpu_moment_refresh(int active_root_node)
     using ShDbl   = Kokkos::View<double*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>;
     using ShInt   = Kokkos::View<int*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>;
 
-    Kokkos::deep_copy(ShSpace(soa->mass,    n), scr.mass);
-    Kokkos::deep_copy(ShVec3 (soa->s,       n), scr.s);
-    Kokkos::deep_copy(ShVec3 (soa->node_vs, n), scr.vs);
-    Kokkos::deep_copy(ShLong (soa->N_part,  n), scr.Npart);
-    Kokkos::deep_copy(ShSpace(soa->hmax,    n), scr.hmax);
-    Kokkos::deep_copy(ShSpace(soa->vmax,    n), scr.vmax);
-    Kokkos::deep_copy(ShSpace(soa->divVmax, n), scr.divVmax);
-    Kokkos::deep_copy(ShSpace(soa->maxsoft, n), scr.maxsoft);
-    Kokkos::deep_copy(ShU32  (soa->bitflags,n), scr.bitflags);
+    /* Enqueue all scratch -> SharedSpace SoA copies asynchronously on the default
+     * execution space; gpu_moment_writeback_to_aos(n) immediately below runs in-order
+     * on the same default execution space and fences upon completion. */
+    const Kokkos::DefaultExecutionSpace mr_ex;
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->mass,    n), scr.mass);
+    Kokkos::deep_copy(mr_ex, ShVec3 (soa->s,       n), scr.s);
+    Kokkos::deep_copy(mr_ex, ShVec3 (soa->node_vs, n), scr.vs);
+    Kokkos::deep_copy(mr_ex, ShLong (soa->N_part,  n), scr.Npart);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->hmax,    n), scr.hmax);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->vmax,    n), scr.vmax);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->divVmax, n), scr.divVmax);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->maxsoft, n), scr.maxsoft);
+    Kokkos::deep_copy(mr_ex, ShU32  (soa->bitflags,n), scr.bitflags);
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-    Kokkos::deep_copy(ShSpace(soa->gasmass, n), scr.gasmass);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->gasmass, n), scr.gasmass);
 #endif
 #ifdef RT_USE_GRAVTREE
-    Kokkos::deep_copy(ShSpace(soa->stellar_lum, (long)n * N_RT_FREQ_BINS), scr.stellar_lum);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->stellar_lum, (long)n * N_RT_FREQ_BINS), scr.stellar_lum);
 #ifdef CHIMES_STELLAR_FLUXES
-    Kokkos::deep_copy(ShDbl(soa->chimes_stellar_lum_G0,  (long)n * CHIMES_LOCAL_UV_NBINS), scr.chimes_G0);
-    Kokkos::deep_copy(ShDbl(soa->chimes_stellar_lum_ion, (long)n * CHIMES_LOCAL_UV_NBINS), scr.chimes_ion);
+    Kokkos::deep_copy(mr_ex, ShDbl(soa->chimes_stellar_lum_G0,  (long)n * CHIMES_LOCAL_UV_NBINS), scr.chimes_G0);
+    Kokkos::deep_copy(mr_ex, ShDbl(soa->chimes_stellar_lum_ion, (long)n * CHIMES_LOCAL_UV_NBINS), scr.chimes_ion);
 #endif
 #endif
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-    Kokkos::deep_copy(ShVec3(soa->rt_source_lum_s,  n), scr.rt_s);
-    Kokkos::deep_copy(ShVec3(soa->rt_source_lum_vs, n), scr.rt_vs);
+    Kokkos::deep_copy(mr_ex, ShVec3(soa->rt_source_lum_s,  n), scr.rt_s);
+    Kokkos::deep_copy(mr_ex, ShVec3(soa->rt_source_lum_vs, n), scr.rt_vs);
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    Kokkos::deep_copy(ShSpace(soa->sink_lum,      n), scr.sink_lum);
-    Kokkos::deep_copy(ShVec3 (soa->sink_lum_grad, n), scr.sink_lum_grad);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->sink_lum,      n), scr.sink_lum);
+    Kokkos::deep_copy(mr_ex, ShVec3 (soa->sink_lum_grad, n), scr.sink_lum_grad);
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    Kokkos::deep_copy(ShSpace(soa->cr_injection, n), scr.cr_inject);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->cr_injection, n), scr.cr_inject);
 #endif
 #ifdef SINK_CALC_DISTANCES
-    Kokkos::deep_copy(ShSpace(soa->sink_mass, n), scr.sink_mass);
-    Kokkos::deep_copy(ShVec3 (soa->sink_pos,  n), scr.sink_pos);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->sink_mass, n), scr.sink_mass);
+    Kokkos::deep_copy(mr_ex, ShVec3 (soa->sink_pos,  n), scr.sink_pos);
 #if defined(SINK_NODE_MOTION_TRACKED)
-    Kokkos::deep_copy(ShInt  (soa->N_SINK,    n), scr.N_SINK);
-    Kokkos::deep_copy(ShVec3 (soa->sink_vel,  n), scr.sink_vel);
+    Kokkos::deep_copy(mr_ex, ShInt  (soa->N_SINK,    n), scr.N_SINK);
+    Kokkos::deep_copy(mr_ex, ShVec3 (soa->sink_vel,  n), scr.sink_vel);
 #endif
 #if defined(SPECIAL_POINT_MOTION)
-    Kokkos::deep_copy(ShVec3 (soa->sink_acc,  n), scr.sink_acc);
+    Kokkos::deep_copy(mr_ex, ShVec3 (soa->sink_acc,  n), scr.sink_acc);
 #endif
 #if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-    Kokkos::deep_copy(ShSpace(soa->MaxFeedbackVel, n), scr.max_fbvel);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->MaxFeedbackVel, n), scr.max_fbvel);
 #endif
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    Kokkos::deep_copy(ShSpace(soa->tidal_tensorps, (long)n * 6), scr.tidal);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->tidal_tensorps, (long)n * 6), scr.tidal);
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-    Kokkos::deep_copy(ShSpace(soa->mass_dm, n), scr.mass_dm);
-    Kokkos::deep_copy(ShVec3 (soa->s_dm,    n), scr.s_dm);
-    Kokkos::deep_copy(ShVec3 (soa->vs_dm,   n), scr.vs_dm);
+    Kokkos::deep_copy(mr_ex, ShSpace(soa->mass_dm, n), scr.mass_dm);
+    Kokkos::deep_copy(mr_ex, ShVec3 (soa->s_dm,    n), scr.s_dm);
+    Kokkos::deep_copy(mr_ex, ShVec3 (soa->vs_dm,   n), scr.vs_dm);
 #endif
-
-    Kokkos::fence();
 
     /* ---------------- AoS write-back ---------------------------------- */
     gpu_moment_writeback_to_aos(n);

@@ -23,6 +23,8 @@
  * decl; the linker resolves it from radfb_rp_loop.o. */
 
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
+#include <algorithm>
+#include <utility>
 #include <vector>
 #include "../mesh/gpu_neighbor_list.h"
 #include "../mesh/ghost_writeback.h"
@@ -153,15 +155,22 @@ struct HIIStats {
     double avg_RHII;
 };
 
+struct HIIGreedyScratch {
+    std::vector<int> ngb;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+    std::vector<std::pair<double, int>> dens;
+#endif
+};
+
 /* SSOT for per-source greedy ionization. Walks the passed-in candidate slice,
  * runs the RHII-expansion do/while, filters by radius each iteration, applies
  * do_the_local_ionization to accepted j. Identical physics under both providers
  * — only `candidates[]` differs. */
-static void hii_greedy_ionize_source(const HIISourcePrep& src,
-                                     const int *candidates, int num_cand,
-                                     double uion,
-                                     std::vector<int>& ngb_list_touse,
-                                     HIIStats& s)
+static int hii_greedy_ionize_source(const HIISourcePrep& src,
+                                    const int *candidates, int num_cand,
+                                    double uion,
+                                    HIIGreedyScratch& scratch,
+                                    HIIStats& s)
 {
     const int MAX_N_ITERATIONS_HIIFB = 5;
     int    i        = src.i;
@@ -179,6 +188,7 @@ static void hii_greedy_ionize_source(const HIISourcePrep& src,
     /* Per-iter filtered candidate buffer (caller-owned scratch, reused across
      * sources within one provider call to avoid per-source allocation churn on
      * the GPU path with many HII sources). */
+    std::vector<int>& ngb_list_touse = scratch.ngb;
     if((int)ngb_list_touse.capacity() < num_cand) ngb_list_touse.reserve(num_cand > 0 ? num_cand : 1);
 
     int more_iters = 1;
@@ -206,7 +216,52 @@ static void hii_greedy_ionize_source(const HIISourcePrep& src,
 
         if(numngb > 0) {
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-            qsort(ngb_list_touse.data(), numngb, sizeof(int), compare_densities_for_sort);
+            /* Pre-extract CellP[j].Density once per candidate before sorting (avoids O(N log N)
+             * scattered SharedSpace lookups inside qsort's indirect comparator). Check finiteness
+             * first so strict weak ordering holds for every entry; if any equal densities occur or
+             * scratch allocation fails, fall back to qsort on the untouched candidate list so
+             * equal-density tie ordering matches the platform qsort exactly. */
+            int bad_density = 0;
+            int sorted_fast = 0;
+            try {
+                scratch.dens.resize((size_t) numngb);
+                for(int n = 0; n < numngb; n++) {
+                    const int j = ngb_list_touse[n];
+                    const double dj = (double) CellP[j].Density;
+                    if(!isfinite(dj)) {bad_density = 1;}
+                    scratch.dens[(size_t) n] = std::make_pair(dj, j);
+                }
+                if(bad_density) {
+                    gizmo_request_controlled_stop(7745, "HII feedback: non-finite gas density in candidate list",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    return 0;
+                }
+                std::sort(scratch.dens.begin(), scratch.dens.end(),
+                          [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+                              return a.first < b.first;
+                          });
+                int has_tie = 0;
+                for(int n = 1; n < numngb; n++) {
+                    if(scratch.dens[(size_t) n].first == scratch.dens[(size_t) (n - 1)].first) {has_tie = 1; break;}
+                }
+                if(!has_tie) {
+                    for(int n = 0; n < numngb; n++) {ngb_list_touse[n] = scratch.dens[(size_t) n].second;}
+                    sorted_fast = 1;
+                }
+            } catch(const std::bad_alloc &) {
+                for(int n = 0; n < numngb; n++) {
+                    if(!isfinite((double) CellP[ngb_list_touse[n]].Density)) {bad_density = 1; break;}
+                }
+                if(bad_density) {
+                    gizmo_request_controlled_stop(7745, "HII feedback: non-finite gas density in candidate list",
+                                                  __FILE__, __LINE__, __FUNCTION__);
+                    return 0;
+                }
+                sorted_fast = 0;
+            }
+            if(!sorted_fast) {
+                qsort(ngb_list_touse.data(), numngb, sizeof(int), compare_densities_for_sort);
+            }
 #endif
             for(int n = 0; n < numngb; n++) {
                 if(mionized >= mionizable) break;
@@ -296,6 +351,7 @@ static void hii_greedy_ionize_source(const HIISourcePrep& src,
     } while(more_iters && mionized < mionizable);
 
     if(mion_actual > 0) s.total_m_ionized += mion_actual;
+    return 1;
 }
 
 /* Large-N path: existing GPU NL machinery (ghost-import + arena acquire +
@@ -322,67 +378,76 @@ static void hii_gpu_path(const std::vector<HIISourcePrep>& src,
                                   * never fall back to a ghost-inclusive count (would
                                   * re-admit ghosts, violating the local-only invariant). */
 
-    /* Build flat index + radius arrays for the GPU NL builder. */
-    std::vector<int>    src_idx_flat;     src_idx_flat.reserve(num_src);
-    std::vector<double> src_radii_flat;   src_radii_flat.reserve(num_src);
-    /* hii_fb sources are non-gas (Type 4/5/...) searching the gas-only cached SIDX
-     * (gpu_step_sidx_ptr): pass their current positions explicitly, as the radii are. */
-    std::vector<double> src_pos_flat;     src_pos_flat.reserve((size_t)num_src * 3);
-    for(int aa = 0; aa < num_src; aa++) {
-        src_idx_flat.push_back(src[aa].i);
-        src_radii_flat.push_back(src[aa].R_for_NL);
-        src_pos_flat.push_back((double)P[src[aa].i].Pos[0]);
-        src_pos_flat.push_back((double)P[src[aa].i].Pos[1]);
-        src_pos_flat.push_back((double)P[src[aa].i].Pos[2]);
-    }
-
+    /* Build flat index + radius arrays for the GPU NL builder, build the CSR,
+     * and run the sequential greedy ionization loop inside one allocation handler
+     * so any OOM cleans up acquired CSR/arena state and still reaches the MPI
+     * reductions in HII_heating_singledomain(). */
     gpu_neighbor_list_t gnl = {};
-    std::vector<int> gnl_neighbors_host;
-    if(num_src > 0) {
-        gpu_particles_arena_acquire(num_all, P, CellP);
-        struct particle_data *P_gpu = gpu_particles_arena_P();
-        gpu_ngb_list_build(P_gpu, num_all,
-                           src_idx_flat.data(), num_src,
-                           NGB_SEARCH_ONEWAY, 1 /* gas only */,
-                           &gnl, gpu_step_sidx_ptr(), 1.0, src_radii_flat.data(), src_pos_flat.data(), "hii_fb");
-        /* gnl.neighbors lives in DEVICE_SPACE (CudaSpace). The per-source loop
-         * below indexes it from host code; deep_copy once to a host buffer.
-         * (Host memcpy from CudaSpace segfaults on GH200.) */
-        if(gnl.total_pairs > 0) {
-            gnl_neighbors_host.resize((size_t)gnl.total_pairs);
-            gpu_ngb_copy_neighbors_to_host(&gnl, gnl_neighbors_host.data());
+    int arena_acquired = 0;
+    try {
+        std::vector<int>    src_idx_flat;     src_idx_flat.reserve(num_src);
+        std::vector<double> src_radii_flat;   src_radii_flat.reserve(num_src);
+        /* hii_fb sources are non-gas (Type 4/5/...) searching the gas-only cached SIDX
+         * (gpu_step_sidx_ptr): pass their current positions explicitly, as the radii are. */
+        std::vector<double> src_pos_flat;     src_pos_flat.reserve((size_t)num_src * 3);
+        for(int aa = 0; aa < num_src; aa++) {
+            src_idx_flat.push_back(src[aa].i);
+            src_radii_flat.push_back(src[aa].R_for_NL);
+            src_pos_flat.push_back((double)P[src[aa].i].Pos[0]);
+            src_pos_flat.push_back((double)P[src[aa].i].Pos[1]);
+            src_pos_flat.push_back((double)P[src[aa].i].Pos[2]);
         }
-    }
-    const int *gnl_neighbors = gnl_neighbors_host.empty() ? NULL : gnl_neighbors_host.data();
 
-    /* Sequential per-source loop — preserves greedy ionization ordering.
-     * Two caller-owned scratch buffers (cand_buf for the post-ghost-filter
-     * candidate slice, ngb_scratch for the helper's per-iter radius-filtered
-     * list); both grow geometrically on first push past capacity and are
-     * reused across all sources in this call. */
-    std::vector<int> cand_buf;
-    std::vector<int> ngb_scratch;
-    for(int aa = 0; aa < num_src; aa++) {
-        /* offsets are int64_t (CSR row pointers); per-source candidate count
-         * is bounded by num_total < 2^31 so the local int nl_n is safe. */
-        int64_t nl_start = gnl.offsets[aa], nl_end = gnl.offsets[aa+1];
-        int nl_n = (int)(nl_end - nl_start);
-        /* Filter ghosts (singledomain). The helper rechecks Type/Mass/radius. */
-        cand_buf.clear();
-        if((int)cand_buf.capacity() < nl_n) cand_buf.reserve(nl_n > 0 ? nl_n : 1);
-        for(int64_t nn = nl_start; nn < nl_end; nn++) {
-            int j_cand = gnl_neighbors[nn];
-            if(j_cand >= local_count) continue; /* skip ghosts */
-            cand_buf.push_back(j_cand);
+        std::vector<int> gnl_neighbors_host;
+        if(num_src > 0) {
+            gpu_particles_arena_acquire(num_all, P, CellP);
+            arena_acquired = 1;
+            struct particle_data *P_gpu = gpu_particles_arena_P();
+            gpu_ngb_list_build(P_gpu, num_all,
+                               src_idx_flat.data(), num_src,
+                               NGB_SEARCH_ONEWAY, 1 /* gas only */,
+                               &gnl, gpu_step_sidx_ptr(), 1.0, src_radii_flat.data(), src_pos_flat.data(), "hii_fb");
+            /* gnl.neighbors lives in DEVICE_SPACE (CudaSpace). The per-source loop
+             * below indexes it from host code; deep_copy once to a host buffer.
+             * (Host memcpy from CudaSpace segfaults on GH200.) */
+            if(gnl.total_pairs > 0) {
+                gnl_neighbors_host.resize((size_t)gnl.total_pairs);
+                gpu_ngb_copy_neighbors_to_host(&gnl, gnl_neighbors_host.data());
+            }
         }
-        hii_greedy_ionize_source(src[aa], cand_buf.data(), (int)cand_buf.size(),
-                                 uion, ngb_scratch, s);
+        const int *gnl_neighbors = gnl_neighbors_host.empty() ? NULL : gnl_neighbors_host.data();
+
+        /* Sequential per-source loop — preserves greedy ionization ordering.
+         * Skip when the CSR has no pairs or failed to allocate offsets (e.g.
+         * controlled stop during list build): a source with zero candidates
+         * ionizes nothing and leaves stats unchanged. */
+        if(gnl.total_pairs > 0 && gnl.offsets && gnl_neighbors) {
+            std::vector<int> cand_buf;
+            HIIGreedyScratch scratch;
+            for(int aa = 0; aa < num_src; aa++) {
+                /* offsets are int64_t (CSR row pointers); per-source candidate count
+                 * is bounded by num_total < 2^31 so the local int nl_n is safe. */
+                int64_t nl_start = gnl.offsets[aa], nl_end = gnl.offsets[aa+1];
+                int nl_n = (int)(nl_end - nl_start);
+                /* Filter ghosts (singledomain). The helper rechecks Type/Mass/radius. */
+                cand_buf.clear();
+                if((int)cand_buf.capacity() < nl_n) cand_buf.reserve(nl_n > 0 ? nl_n : 1);
+                for(int64_t nn = nl_start; nn < nl_end; nn++) {
+                    int j_cand = gnl_neighbors[nn];
+                    if(j_cand >= local_count) continue; /* skip ghosts */
+                    cand_buf.push_back(j_cand);
+                }
+                if(!hii_greedy_ionize_source(src[aa], cand_buf.data(), (int)cand_buf.size(),
+                                             uion, scratch, s)) {break;}
+            }
+        }
+    } catch(const std::bad_alloc &) {
+        gizmo_request_controlled_stop(7746, "HII feedback: out of memory staging candidates",
+                                      __FILE__, __LINE__, __FUNCTION__);
     }
 
-    if(num_src > 0) {
-        gpu_ngb_list_free(&gnl);
-        gpu_particles_arena_invalidate();
-    }
+    gpu_ngb_list_free(&gnl);
+    if(arena_acquired) {gpu_particles_arena_invalidate();}
     /* No ghost import (singledomain) -> nothing to clean up here. */
 }
 
@@ -396,22 +461,27 @@ static void hii_local_path(const std::vector<HIISourcePrep>& src,
                            HIIStats& s)
 {
     std::vector<int> candidates;
-    std::vector<int> ngb_scratch;
+    HIIGreedyScratch scratch;
     for(size_t a = 0; a < src.size(); a++) {
-        int    i = src[a].i;
-        double R = src[a].R_for_NL;
+        const int i = src[a].i;
+        const double R = src[a].R_for_NL;
         double pos_arr[3] = { P[i].Pos[0], P[i].Pos[1], P[i].Pos[2] };
-
-        candidates.clear();
-        mode_b_local_neighbor_walk(pos_arr, R,
-                                   1u << 0,                 /* gas-only type mask */
-                                   MODE_B_SEARCH_ONEWAY,
-                                   MODE_B_RADIUS_DEFAULT,
-                                   candidates);
-        mode_b_drift_and_filter_candidates(pos_arr, R, 1u << 0, MODE_B_SEARCH_ONEWAY,
-                                           MODE_B_RADIUS_DEFAULT, 1.0, candidates);
-        hii_greedy_ionize_source(src[a], candidates.data(), (int)candidates.size(),
-                                 uion, ngb_scratch, s);
+        try {
+            candidates.clear();
+            mode_b_local_neighbor_walk(pos_arr, R,
+                                       1u << 0,                 /* gas-only type mask */
+                                       MODE_B_SEARCH_ONEWAY,
+                                       MODE_B_RADIUS_DEFAULT,
+                                       candidates);
+            mode_b_drift_and_filter_candidates(pos_arr, R, 1u << 0, MODE_B_SEARCH_ONEWAY,
+                                               MODE_B_RADIUS_DEFAULT, 1.0, candidates);
+            if(!hii_greedy_ionize_source(src[a], candidates.data(), (int)candidates.size(),
+                                         uion, scratch, s)) {return;}
+        } catch(const std::bad_alloc &) {
+            gizmo_request_controlled_stop(7746, "HII feedback: out of memory staging local candidates",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
     }
 }
 
@@ -427,41 +497,47 @@ void HII_heating_singledomain(void)    /* this version of the HII routine only c
 
     HIIStats stats = {};
     std::vector<HIISourcePrep> src;
-    src.reserve(64);
 
     /* Pre-pass: identify candidate sources, accumulate census diagnostics for
      * ALL ionizing candidates (preserves total_N_ionizing_part semantics as a
      * source-population census, not a stochastic sample count), keep the
      * sources that pass the prandom<5*mionizable/Mass gate, and stage their
      * quantities (hii_prepare_source) for the provider + helper. */
-    for(int ip : ActiveParticleList) {
+    try {
+        src.reserve(64);
+        for(int ip : ActiveParticleList) {
 #ifdef SINK_HII_HEATING
-        if(!((P[ip].Type == 5) || is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn))) continue;
+            if(!((P[ip].Type == 5) || is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn))) continue;
 #else
-        if(!is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn)) continue;
+            if(!is_galsf_stellar_candidate_type(P[ip].Type, All.ComovingIntegrationOn)) continue;
 #endif
-        if(P[ip].Mass <= 0 || !isfinite(P[ip].Mass)) continue;
-        double dt_i = get_particle_feedback_timestep_in_physical(ip, P);
+            if(P[ip].Mass <= 0 || !isfinite(P[ip].Mass)) continue;
+            double dt_i = get_particle_feedback_timestep_in_physical(ip, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
-        if(P[ip].Type == 5) dt_i = P[ip].dt_since_last_gas_search;
+            if(P[ip].Type == 5) dt_i = P[ip].dt_since_last_gas_search;
 #endif
-        if(dt_i <= 0) continue;
-        double stellum_i = All.HIIRegion_fLum_Coupled * particle_ionizing_luminosity_in_cgs(ip);
+            if(dt_i <= 0) continue;
+            double stellum_i = All.HIIRegion_fLum_Coupled * particle_ionizing_luminosity_in_cgs(ip);
 #ifdef CHIMES_HII_REGIONS
-        stellum_i = chimes_ion_luminosity(evaluate_stellar_age_Gyr(ip)*1000., P[ip].Mass*UNIT_MASS_IN_SOLAR) * 4.68e-11;
+            stellum_i = chimes_ion_luminosity(evaluate_stellar_age_Gyr(ip)*1000., P[ip].Mass*UNIT_MASS_IN_SOLAR) * 4.68e-11;
 #endif
-        if(stellum_i <= 0) continue;
-        if(P[ip].KernelRadius <= 0 || P[ip].DensityAroundParticle <= 0) continue;
+            if(stellum_i <= 0) continue;
+            if(P[ip].KernelRadius <= 0 || P[ip].DensityAroundParticle <= 0) continue;
 
-        /* Census diagnostics for ALL ionizing candidates (before stochastic gate). */
-        stats.total_N_ionizing_part += 1;
-        stats.total_Ndot_ionizing   += stellum_i * (3.05e10/HYDROGEN_MASSFRAC);
+            /* Census diagnostics for ALL ionizing candidates (before stochastic gate). */
+            stats.total_N_ionizing_part += 1;
+            stats.total_Ndot_ionizing   += stellum_i * (3.05e10/HYDROGEN_MASSFRAC);
 
-        /* Sources that cannot ionize anything of interest contribute no work; their quantities and their one
-         * random number are carried to the ionization step, which uses them unchanged. */
-        HIISourcePrep pp;
-        if(!hii_prepare_source(ip, dt_i, stellum_i, pp)) continue;
-        src.push_back(pp);
+            /* Sources that cannot ionize anything of interest contribute no work; their quantities and their one
+             * random number are carried to the ionization step, which uses them unchanged. */
+            HIISourcePrep pp;
+            if(!hii_prepare_source(ip, dt_i, stellum_i, pp)) continue;
+            src.push_back(pp);
+        }
+    } catch(const std::bad_alloc &) {
+        src.clear();
+        gizmo_request_controlled_stop(7746, "HII feedback: out of memory staging source list",
+                                      __FILE__, __LINE__, __FUNCTION__);
     }
 
     /* Collective dispatch: all ranks must agree on which path runs, since the

@@ -148,6 +148,10 @@ int particle_staging_acquire(struct ParticleStagingBatch *batch, int capacity);
 
 /* Release them. A zero-initialised or already-released batch is left alone. */
 void particle_staging_release(struct ParticleStagingBatch *batch);
+int  particle_staging_pool_trim_if_idle(void);
+
+/* Release the persistent pinned particle-staging pool before Kokkos::finalize(). */
+void particle_staging_pool_release(void);
 
 /* Gather pp[idx[0..n)] (and the cells of the gas among them) into the compact buffers
  * and copy them to the device. The particle arrays are passed in rather than taken
@@ -168,9 +172,26 @@ int particle_staging_gather(struct ParticleStagingBatch *batch, const int *idx, 
                             struct particle_data *pp, struct gas_cell_data *cell);
 
 /* Copy the compact buffers back from the device and scatter them into the same arrays
- * the gather read. Threaded for the same reason. */
-void particle_staging_scatter(struct ParticleStagingBatch *batch,
+ * the gather read. Threaded for the same reason. Returns 1 on confirmed completion
+ * and unpack, 0 on transfer refusal after confirming device quiescence (requests a
+ * controlled stop). A fence failure where completion is unknown exits fail-fast. */
+int  particle_staging_scatter(struct ParticleStagingBatch *batch,
                               struct particle_data *pp, struct gas_cell_data *cell);
+
+/* Split host/async-DMA staging helpers for double-buffered host-GPU pipelining (reuses the
+ * primary batch's single device allocation with a second pinned host buffer, zero extra HBM).
+ * Requires primary's host buffers to be pinned; retained across calls only up to an explicit
+ * pinned-memory budget. h2d_async/d2h_async return 1 on success, 0 if submission threw. */
+int  particle_staging_acquire_host_partner(const struct ParticleStagingBatch *primary,
+                                           int capacity,
+                                           struct ParticleStagingBatch *partner);
+void particle_staging_release_host_partner(struct ParticleStagingBatch *partner);
+int  particle_staging_pack_host(struct ParticleStagingBatch *batch, const int *idx, int n,
+                                struct particle_data *pp, struct gas_cell_data *cell);
+int  particle_staging_h2d_async(struct ParticleStagingBatch *batch);
+int  particle_staging_d2h_async(struct ParticleStagingBatch *batch);
+void particle_staging_unpack_host(struct ParticleStagingBatch *batch,
+                                  struct particle_data *pp, struct gas_cell_data *cell);
 
 /* Device-visible mirror of the drift and gravitational-kick tables.
  *

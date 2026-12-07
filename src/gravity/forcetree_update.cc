@@ -17,6 +17,7 @@
 #include "gravity_box_distance.h"     /* gravity's periodicity, for the box a relocated particle needs */
 #include "../mesh/mode_b_local_walker.h" /* top-leaf map */
 #include "../mesh/source_reach_map.h"   /* its members re-tested where the bands are raised */
+#include "../system/mpi_allgatherv_chunked.h"
 
 /* GPU replacement for force_update_tree. */
 extern "C" void gpu_force_update_tree(void);
@@ -157,7 +158,8 @@ static inline void force_soa_mark_kick(int no, MyFloat vmax_aos)
     const int k = force_soa_raise_vmax(no, vmax_aos);
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     if(k < 0 || !soa->bitflags) {return;}
-    soa->bitflags[k] |= (1u << BITFLAG_NODEHASBEENKICKED);
+    const unsigned int bit = (1u << BITFLAG_NODEHASBEENKICKED);
+    if((soa->bitflags[k] & bit) == 0u) {soa->bitflags[k] |= bit;}
 }
 
 void force_kick_node(int i, Vec3<MyDouble>& dp)
@@ -490,8 +492,7 @@ void gravity_flush_pending_motion_bounds(void)
             MyFloat divVmax;   /* gravity_note_radius_growth_rates */
 #endif
         };
-        int *counts_b = (int *) mymalloc("mb_counts_b", sizeof(int) * NTask);
-        int *offset_b = (int *) mymalloc("mb_offset_b", sizeof(int) * NTask);
+        int *offsets = (int *) mymalloc("mb_offsets", sizeof(int) * NTask);
         struct NodeBound *loc = (struct NodeBound *) mymalloc("mb_loc", (size_t)(n_local > 0 ? n_local : 1) * sizeof(struct NodeBound));
         struct NodeBound *all = (struct NodeBound *) mymalloc("mb_all", (size_t)total * sizeof(struct NodeBound));
         for(int k = 0; k < n_local; k++)
@@ -502,12 +503,9 @@ void gravity_flush_pending_motion_bounds(void)
             loc[k].divVmax = Extnodes[g_pending_topnode_list[k]].divVmax;
 #endif
         }
-        for(int ta = 0; ta < NTask; ta++)
-        {
-            counts_b[ta] = counts[ta] * (int) sizeof(struct NodeBound);
-            offset_b[ta] = (ta == 0) ? 0 : offset_b[ta - 1] + counts_b[ta - 1];
-        }
-        MPI_Allgatherv(loc, n_local * (int) sizeof(struct NodeBound), MPI_BYTE, all, counts_b, offset_b, MPI_BYTE, MPI_COMM_WORLD);
+        offsets[0] = 0;
+        for(int ta = 1; ta < NTask; ta++) {offsets[ta] = offsets[ta - 1] + counts[ta - 1];}
+        gizmo_mpi_allgatherv_typed(loc, n_local, all, counts, offsets, sizeof(struct NodeBound), MPI_COMM_WORLD);
         const ModeBTopleafMap &topleaf_map = mode_b_topleaf_map_current();
         for(int r = 0; r < total; r++)
         {
@@ -534,7 +532,7 @@ void gravity_flush_pending_motion_bounds(void)
                 no = Nodes[no].u.d.father;
             }
         }
-        myfree(all); myfree(loc); myfree(offset_b); myfree(counts_b);
+        myfree(all); myfree(loc); myfree(offsets);
     }
     myfree(counts);
     gravity_clear_pending_motion_bounds();
@@ -543,12 +541,11 @@ void gravity_flush_pending_motion_bounds(void)
 void force_finish_kick_nodes(void)
 {
   int i, no, ta, totDomainNumChanged;
-  int *counts, *counts_dp, *offset_dp;
+  int *counts, *offset_dp;
 
   /* share the momentum-data of the pseudo-particles accross CPUs */
 
   counts = (int *) mymalloc("counts", sizeof(int) * NTask);
-  counts_dp = (int *) mymalloc("counts_dp", sizeof(int) * NTask);
   offset_dp = (int *) mymalloc("offset_dp", sizeof(int) * NTask);
 
   /* Exchange per-rank changed-node counts FIRST (all ranks participate in this
@@ -566,7 +563,6 @@ void force_finish_kick_nodes(void)
   if(totDomainNumChanged == 0)
     {   /* no rank changed a top-level node: nothing to pack/exchange/apply */
       myfree(offset_dp);
-      myfree(counts_dp);
       myfree(counts);
       return;
     }
@@ -578,40 +574,41 @@ void force_finish_kick_nodes(void)
   {
     struct DomainKickPacked *rec_loc = (struct DomainKickPacked *)
         mymalloc("fut_rec_loc", DomainNumChanged * sizeof(struct DomainKickPacked));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(DomainNumChanged >= 1024)
+#endif
     for(i = 0; i < DomainNumChanged; i++)
       {
-        no = DomainList[i];
-        rec_loc[i].node = no;
-        rec_loc[i].kick.dp[0] = Extnodes[no].dp[0];
-        rec_loc[i].kick.dp[1] = Extnodes[no].dp[1];
-        rec_loc[i].kick.dp[2] = Extnodes[no].dp[2];
+        const int no_i = DomainList[i];
+        rec_loc[i].node = no_i;
+        rec_loc[i].kick.dp[0] = Extnodes[no_i].dp[0];
+        rec_loc[i].kick.dp[1] = Extnodes[no_i].dp[1];
+        rec_loc[i].kick.dp[2] = Extnodes[no_i].dp[2];
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-        rec_loc[i].kick.rt_dp[0] = Extnodes[no].rt_source_lum_dp[0];
-        rec_loc[i].kick.rt_dp[1] = Extnodes[no].rt_source_lum_dp[1];
-        rec_loc[i].kick.rt_dp[2] = Extnodes[no].rt_source_lum_dp[2];
+        rec_loc[i].kick.rt_dp[0] = Extnodes[no_i].rt_source_lum_dp[0];
+        rec_loc[i].kick.rt_dp[1] = Extnodes[no_i].rt_source_lum_dp[1];
+        rec_loc[i].kick.rt_dp[2] = Extnodes[no_i].rt_source_lum_dp[2];
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-        rec_loc[i].kick.dp_dm[0] = Extnodes[no].dp_dm[0];
-        rec_loc[i].kick.dp_dm[1] = Extnodes[no].dp_dm[1];
-        rec_loc[i].kick.dp_dm[2] = Extnodes[no].dp_dm[2];
+        rec_loc[i].kick.dp_dm[0] = Extnodes[no_i].dp_dm[0];
+        rec_loc[i].kick.dp_dm[1] = Extnodes[no_i].dp_dm[1];
+        rec_loc[i].kick.dp_dm[2] = Extnodes[no_i].dp_dm[2];
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-        for(int k = 0; k < 3; k++) {rec_loc[i].kick.sink_dp[k] = Extnodes[no].sink_dp[k];}
+        for(int k = 0; k < 3; k++) {rec_loc[i].kick.sink_dp[k] = Extnodes[no_i].sink_dp[k];}
 #endif
-        rec_loc[i].kick.vmax = Extnodes[no].vmax;
+        rec_loc[i].kick.vmax = Extnodes[no_i].vmax;
       }
-    /* byte counts/offsets for the fixed-size records (reuse counts_dp/offset_dp;
-     * counts[] is still the raw per-rank node count here) */
-    for(ta = 0; ta < NTask; ta++)
-      {
-        counts_dp[ta] = counts[ta] * (int) sizeof(struct DomainKickPacked);
-        offset_dp[ta] = (ta == 0) ? 0 : offset_dp[ta - 1] + counts[ta - 1] * (int) sizeof(struct DomainKickPacked);
-      }
+    /* element offsets for the fixed-size records */
+    offset_dp[0] = 0;
+    for(ta = 1; ta < NTask; ta++)
+      offset_dp[ta] = offset_dp[ta - 1] + counts[ta - 1];
     PRINT_STATUS(" ..exchanged kick momenta for %d top-level nodes out of %d", totDomainNumChanged, NTopleaves);
     struct DomainKickPacked *rec_all = (struct DomainKickPacked *)
-        mymalloc("fut_rec_all", totDomainNumChanged * sizeof(struct DomainKickPacked));
-    MPI_Allgatherv(rec_loc, DomainNumChanged * (int) sizeof(struct DomainKickPacked), MPI_BYTE,
-                   rec_all, counts_dp, offset_dp, MPI_BYTE, MPI_COMM_WORLD);
+        mymalloc("fut_rec_all", (size_t) totDomainNumChanged * sizeof(struct DomainKickPacked));
+    gizmo_mpi_allgatherv_typed(rec_loc, DomainNumChanged,
+                               rec_all, counts, offset_dp,
+                               sizeof(struct DomainKickPacked), MPI_COMM_WORLD);
     /* Apply every rank's records to this rank's copy of the top-level tree. A
      * node's total is its own records plus everything its children received, so
      * each record is added once at its own node and the sums are carried upward
@@ -654,10 +651,31 @@ void force_finish_kick_nodes(void)
           }
       }
 
-    std::sort(uniq, uniq + nuniq, [](int a, int b) {return a > b;});
+    /* Top-level node indices lie densely in [TreeNodeIndexBase, TreeNodeIndexBase + NTopnodes).
+     * When a substantial fraction of the top tree was touched, a linear reverse scan over Flag
+     * produces uniq[] in exact descending order in O(NTopnodes) instead of O(nuniq log nuniq)
+     * comparison sorting; tiny-N steps keep std::sort so work stays O(N_active). */
+    if(NTopnodes > 0 && (long long) nuniq * 8 >= (long long) NTopnodes)
+      {
+        const int base = All.TreeNodeIndexBase;
+        int out = 0;
+        for(int idx = NTopnodes - 1; idx >= 0; idx--)
+          {
+            const int nk = base + idx;
+            if(Extnodes[nk].Flag == GlobFlag) {uniq[out++] = nk;}
+          }
+        nuniq = out;
+      }
+    else
+      {
+        std::sort(uniq, uniq + nuniq, [](int a, int b) {return a > b;});
+      }
 
     struct TopNodeKick *acc = (struct TopNodeKick *)
         mymalloc("fut_acc", (nuniq > 0 ? nuniq : 1) * sizeof(struct TopNodeKick));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nuniq >= 2048)
+#endif
     for(int k = 0; k < nuniq; k++) {node_slot[uniq[k] - All.TreeNodeIndexBase] = k; acc[k] = {};}
 
     for(i = 0; i < totDomainNumChanged; i++)
@@ -666,37 +684,47 @@ void force_finish_kick_nodes(void)
         if(slot >= 0) {kick_accumulate(acc[slot], rec_all[i].kick);}
       }
 
+    /* Propagate child sums into ancestor accumulators in descending node-index
+     * (children-before-parent) order first, so the subsequent per-node drift,
+     * Extnodes/Nodes update, and SoA mirror update touch completely distinct
+     * nodes and can run in parallel across host threads. */
     for(int k = 0; k < nuniq; k++)
       {
-        no = uniq[k];
-        force_drift_node(no, All.Ti_Current);
-        Extnodes[no].dp[0] += acc[k].dp[0];
-        Extnodes[no].dp[1] += acc[k].dp[1];
-        Extnodes[no].dp[2] += acc[k].dp[2];
+        const int father_slot = marked_top_level_slot(node_slot, Nodes[uniq[k]].u.d.father);
+        if(father_slot >= 0) {kick_accumulate(acc[father_slot], acc[k]);}
+      }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(nuniq >= 256)
+#endif
+    for(int k = 0; k < nuniq; k++)
+      {
+        const int nk = uniq[k];
+        force_drift_node(nk, All.Ti_Current);
+        Extnodes[nk].dp[0] += acc[k].dp[0];
+        Extnodes[nk].dp[1] += acc[k].dp[1];
+        Extnodes[nk].dp[2] += acc[k].dp[2];
 #ifdef RT_SEPARATELY_TRACK_LUMPOS
-        Extnodes[no].rt_source_lum_dp[0] += acc[k].rt_dp[0];
-        Extnodes[no].rt_source_lum_dp[1] += acc[k].rt_dp[1];
-        Extnodes[no].rt_source_lum_dp[2] += acc[k].rt_dp[2];
+        Extnodes[nk].rt_source_lum_dp[0] += acc[k].rt_dp[0];
+        Extnodes[nk].rt_source_lum_dp[1] += acc[k].rt_dp[1];
+        Extnodes[nk].rt_source_lum_dp[2] += acc[k].rt_dp[2];
 #endif
 #ifdef DM_SCALARFIELD_SCREENING
-        Extnodes[no].dp_dm[0] += acc[k].dp_dm[0];
-        Extnodes[no].dp_dm[1] += acc[k].dp_dm[1];
-        Extnodes[no].dp_dm[2] += acc[k].dp_dm[2];
+        Extnodes[nk].dp_dm[0] += acc[k].dp_dm[0];
+        Extnodes[nk].dp_dm[1] += acc[k].dp_dm[1];
+        Extnodes[nk].dp_dm[2] += acc[k].dp_dm[2];
 #endif
 #ifdef SINK_NODE_MOTION_TRACKED
-        for(int d = 0; d < 3; d++) {Extnodes[no].sink_dp[d] += acc[k].sink_dp[d];}
+        for(int d = 0; d < 3; d++) {Extnodes[nk].sink_dp[d] += acc[k].sink_dp[d];}
 #endif
-        if(Extnodes[no].vmax < acc[k].vmax)
-          Extnodes[no].vmax = acc[k].vmax;
+        if(Extnodes[nk].vmax < acc[k].vmax)
+          Extnodes[nk].vmax = acc[k].vmax;
         /* The MERGED cross-rank value, not this rank's contribution: this site runs on
            BOTH kick routes (gpu_force_update.cc:279 calls it too), so it is where the
            top-level set gets its final answer. */
-        force_soa_mark_kick(no, Extnodes[no].vmax);
-        Nodes[no].u.d.bitflags |= (1 << BITFLAG_NODEHASBEENKICKED);
-        Extnodes[no].Ti_lastkicked = All.Ti_Current;
-
-        const int father_slot = marked_top_level_slot(node_slot, Nodes[no].u.d.father);
-        if(father_slot >= 0) {kick_accumulate(acc[father_slot], acc[k]);}
+        force_soa_mark_kick(nk, Extnodes[nk].vmax);
+        Nodes[nk].u.d.bitflags |= (1 << BITFLAG_NODEHASBEENKICKED);
+        Extnodes[nk].Ti_lastkicked = All.Ti_Current;
       }
 
     myfree(acc);
@@ -706,7 +734,6 @@ void force_finish_kick_nodes(void)
     myfree(rec_loc);
   }
   myfree(offset_dp);
-  myfree(counts_dp);
   myfree(counts);
 }
 
@@ -967,18 +994,19 @@ static int force_update_hmax_on_device(void)
 void force_update_hmax(void)
 {
   int i, no, ta, totDomainNumChanged;
-  int *domainList_all;
-  int *counts, *offset_list, *offset_hmax;
-  MyFloat *domainHmax_loc, *domainHmax_all;
-  /* Per-changed-topleaf exchange record: scalar hmax + divVmax + the 6 Mode-B
-   * per-type bands.  The per-type slots ride this SAME post-density exchange so
-   * remote topleaf/ancestor per-type bands are as fresh as the scalar hmax (they
-   * were locally grown above but, without this, were only cross-rank-fresh at the
-   * last full tree build/refresh).  Required for the Mode-B SYMMETRIC targeted
-   * export band, which prunes remote topleaves by these per-type bands. */
-  enum { HMAX_EXCH_HMAX = 0, HMAX_EXCH_DIVVMAX = 1, HMAX_EXCH_PTYPE0 = 2, HMAX_EXCH_REACH_MAP_STALE = 8, HMAX_EXCH_SIZE = 9 };
-  int OffsetSIZE = HMAX_EXCH_SIZE;
-  double divVel;
+  int *counts, *offset_list;
+  /* Per-changed-topleaf packed exchange record: node index + reach-map-stale
+   * flag + scalar hmax + divVmax + the 6 Mode-B per-type bands. Packing the
+   * node index alongside the fields turns two MPI_Allgatherv collectives into
+   * one and keeps natural 8-byte alignment (72 bytes/record). */
+  struct DomainHmaxPacked
+  {
+    int node;
+    int reach_map_stale;
+    MyFloat hmax;
+    MyFloat divVmax;
+    MyFloat hmax_per_type[6];
+  };
 
   GlobFlag++;
 
@@ -999,81 +1027,74 @@ void force_update_hmax(void)
 
   counts = (int *) mymalloc("counts", sizeof(int) * NTask);
   offset_list = (int *) mymalloc("offset_list", sizeof(int) * NTask);
-  offset_hmax = (int *) mymalloc("offset_hmax", sizeof(int) * NTask);
-
-  domainHmax_loc = (MyFloat *) mymalloc("domainHmax_loc", DomainNumChanged * OffsetSIZE * sizeof(MyFloat));
-
-  for(i = 0; i < DomainNumChanged; i++)
-    {
-      domainHmax_loc[OffsetSIZE * i + HMAX_EXCH_HMAX]    = Extnodes[DomainList[i]].hmax;
-      domainHmax_loc[OffsetSIZE * i + HMAX_EXCH_DIVVMAX] = Extnodes[DomainList[i]].divVmax;
-      for(int t = 0; t < 6; t++)
-          domainHmax_loc[OffsetSIZE * i + HMAX_EXCH_PTYPE0 + t] = Extnodes[DomainList[i]].hmax_per_type[t];
-      domainHmax_loc[OffsetSIZE * i + HMAX_EXCH_REACH_MAP_STALE] = (MyFloat) source_reach_map_is_stale(topleaf_map.topleaf_of(DomainList[i], All.TreeNodeIndexBase));
-    }
-
 
   MPI_Allgather(&DomainNumChanged, 1, MPI_INT, counts, 1, MPI_INT, MPI_COMM_WORLD);
 
-  for(ta = 0, totDomainNumChanged = 0, offset_list[0] = 0, offset_hmax[0] = 0; ta < NTask; ta++)
+  for(ta = 0, totDomainNumChanged = 0, offset_list[0] = 0; ta < NTask; ta++)
     {
       totDomainNumChanged += counts[ta];
       if(ta > 0)
-	{
-	  offset_list[ta] = offset_list[ta - 1] + counts[ta - 1];
-	  offset_hmax[ta] = offset_hmax[ta - 1] + counts[ta - 1] * OffsetSIZE * sizeof(MyFloat);
-	}
+        offset_list[ta] = offset_list[ta - 1] + counts[ta - 1];
     }
 
   PRINT_STATUS(" ..Hmax exchange: %d topleaves out of %d", totDomainNumChanged, NTopleaves);
-  domainHmax_all = (MyFloat *) mymalloc("domainHmax_all", totDomainNumChanged * OffsetSIZE * sizeof(MyFloat));
-  domainList_all = (int *) mymalloc("domainList_all", totDomainNumChanged * sizeof(int));
 
-  MPI_Allgatherv(DomainList, DomainNumChanged, MPI_INT,
-		 domainList_all, counts, offset_list, MPI_INT, MPI_COMM_WORLD);
-
-  for(ta = 0; ta < NTask; ta++)
-    {counts[ta] *= OffsetSIZE * sizeof(MyFloat);}
-
-  MPI_Allgatherv(domainHmax_loc, OffsetSIZE * DomainNumChanged * sizeof(MyFloat), MPI_BYTE,
-		 domainHmax_all, counts, offset_hmax, MPI_BYTE, MPI_COMM_WORLD);
-
-
-  for(i = 0; i < totDomainNumChanged; i++)
+  if(totDomainNumChanged > 0)
     {
-        no = domainList_all[i];
-        if(domainHmax_all[OffsetSIZE * i + HMAX_EXCH_REACH_MAP_STALE] > 0) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
-        if(Nodes[no].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT))    {no = Nodes[no].u.d.father;} /* to avoid that the hmax is updated twice */
-        
-        while(no >= 0)
+      struct DomainHmaxPacked *rec_loc = (struct DomainHmaxPacked *)
+          mymalloc("domainHmax_loc", (size_t)(DomainNumChanged > 0 ? DomainNumChanged : 1) * sizeof(struct DomainHmaxPacked));
+      for(i = 0; i < DomainNumChanged; i++)
         {
-            force_drift_node(no, All.Ti_Current);
-
-            /* Grow scalar hmax/divVmax + every per-type band; keep walking ancestors
-             * while ANY of the 8 fields grew (a remote update that only grows one
-             * per-type band must still propagate up the tree, just like scalar hmax). */
-            int any_grew = 0;
-            if(domainHmax_all[OffsetSIZE * i + HMAX_EXCH_HMAX] > Extnodes[no].hmax)
-                {Extnodes[no].hmax = domainHmax_all[OffsetSIZE * i + HMAX_EXCH_HMAX]; any_grew = 1;}
-            if(domainHmax_all[OffsetSIZE * i + HMAX_EXCH_DIVVMAX] > Extnodes[no].divVmax)
-                {Extnodes[no].divVmax = domainHmax_all[OffsetSIZE * i + HMAX_EXCH_DIVVMAX]; any_grew = 1;}
-            for(int t = 0; t < 6; t++)
-            {
-                MyFloat v = domainHmax_all[OffsetSIZE * i + HMAX_EXCH_PTYPE0 + t];
-                if(v > Extnodes[no].hmax_per_type[t]) {Extnodes[no].hmax_per_type[t] = v; any_grew = 1;}
-            }
-            if(!any_grew) {break;}
-            gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
-
-            no = Nodes[no].u.d.father;
+          no = DomainList[i];
+          rec_loc[i].node            = no;
+          rec_loc[i].reach_map_stale = source_reach_map_is_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase)) ? 1 : 0;
+          rec_loc[i].hmax            = Extnodes[no].hmax;
+          rec_loc[i].divVmax         = Extnodes[no].divVmax;
+          for(int t = 0; t < 6; t++)
+            rec_loc[i].hmax_per_type[t] = Extnodes[no].hmax_per_type[t];
         }
+
+      struct DomainHmaxPacked *rec_all = (struct DomainHmaxPacked *)
+          mymalloc("domainHmax_all", (size_t) totDomainNumChanged * sizeof(struct DomainHmaxPacked));
+
+      gizmo_mpi_allgatherv_typed(rec_loc, DomainNumChanged,
+                                 rec_all, counts, offset_list,
+                                 sizeof(struct DomainHmaxPacked), MPI_COMM_WORLD);
+
+      for(i = 0; i < totDomainNumChanged; i++)
+        {
+          no = rec_all[i].node;
+          if(rec_all[i].reach_map_stale) {source_reach_map_mark_stale(topleaf_map.topleaf_of(no, All.TreeNodeIndexBase));}
+          if(Nodes[no].u.d.bitflags & (1 << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT)) {no = Nodes[no].u.d.father;} /* to avoid that the hmax is updated twice */
+
+          while(no >= 0)
+            {
+              force_drift_node(no, All.Ti_Current);
+
+              /* Grow scalar hmax/divVmax + every per-type band; keep walking ancestors
+               * while ANY of the 8 fields grew (a remote update that only grows one
+               * per-type band must still propagate up the tree, just like scalar hmax). */
+              int any_grew = 0;
+              if(rec_all[i].hmax > Extnodes[no].hmax)
+                {Extnodes[no].hmax = rec_all[i].hmax; any_grew = 1;}
+              if(rec_all[i].divVmax > Extnodes[no].divVmax)
+                {Extnodes[no].divVmax = rec_all[i].divVmax; any_grew = 1;}
+              for(int t = 0; t < 6; t++)
+                {
+                  MyFloat v = rec_all[i].hmax_per_type[t];
+                  if(v > Extnodes[no].hmax_per_type[t]) {Extnodes[no].hmax_per_type[t] = v; any_grew = 1;}
+                }
+              if(!any_grew) {break;}
+              gpu_node_dirty_claim(no);   /* its mirror is repaired like a drifted node's, also when it was already current */
+
+              no = Nodes[no].u.d.father;
+            }
+        }
+
+      myfree(rec_all);
+      myfree(rec_loc);
     }
 
-
-  myfree(domainList_all);
-  myfree(domainHmax_all);
-  myfree(domainHmax_loc);
-  myfree(offset_hmax);
   myfree(offset_list);
   myfree(counts);
   if(on_device) {gpu_force_update_hmax_release();} else {myfree(DomainList);}
