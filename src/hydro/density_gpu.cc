@@ -108,6 +108,262 @@
    per arena cycle and not mutated by the hydro kernel.
    ================================================================ */
 
+#ifdef TRANSPORT_SUBCYCLE
+/* ================================================================
+ * Step-scoped device cache for later transport sub-steps (s > 0):
+ *  1) Frozen CSR prefix (offsets/neighbors/active) in device HBM
+ *     (eliminates per-substep SharedSpace alloc/memcpy/free + XNACK reads);
+ *  2) Under TRANSPORT_SUBSTEP_COMPACT_HBM (explicit M1 RT without CR),
+ *     a compact device-resident cell snapshot (~312 B/cell vs ~3,336 B/cell
+ *     for P+CellP) + device output buffer, eliminating all XNACK host<->GPU
+ *     CellP page traffic during later sub-steps.
+ * ================================================================ */
+static int64_t *g_substep_dev_offsets   = nullptr;
+static int     *g_substep_dev_neighbors = nullptr;
+static int     *g_substep_dev_active    = nullptr;
+static int      g_substep_dev_csr_rows  = 0;
+static int64_t  g_substep_dev_csr_pairs = 0;
+static int      g_substep_dev_csr_active = 0;
+
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+static struct transport_substep_cell_compact *g_substep_dev_cells  = nullptr;
+static struct transport_substep_cell_compact *g_substep_host_cells = nullptr;
+static int g_substep_dev_cells_slots  = 0;
+static int g_substep_dev_cells_packed = 0;
+static int g_substep_dev_cells_active = 0;
+static struct transport_substep_out *g_substep_dev_out  = nullptr;
+static struct transport_substep_out *g_substep_host_out = nullptr;
+static int g_substep_dev_out_rows = 0;
+
+static inline void pack_substep_cell_dyn(struct transport_substep_cell_compact &dst,
+                                         const struct gas_cell_data &c)
+{
+    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+        dst.Rad_E_gamma_Pred[k] = c.Rad_E_gamma_Pred[k];
+        dst.Rad_Flux_Pred[k]    = c.Rad_Flux_Pred[k];
+        dst.Rad_Kappa[k]        = c.Rad_Kappa[k];
+#ifdef RT_FLUXLIMITER
+        dst.Rad_Flux_Limiter[k] = c.Rad_Flux_Limiter[k];
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        dst.ET[k]               = c.ET[k];
+#endif
+    }
+#ifdef RT_INFRARED
+    dst.Radiation_Temperature = c.Radiation_Temperature;
+#endif
+}
+
+static inline void pack_substep_cell_full(struct transport_substep_cell_compact &dst,
+                                          int idx,
+                                          struct particle_data *P_host,
+                                          const struct gas_cell_data *CellP_host)
+{
+    const struct particle_data &p = P_host[idx];
+    if(p.Type != 0 || !(p.Mass > 0)) {
+        dst.Mass = 0;
+        dst.Density = 0;
+        dst.dt_phys = 0;
+        return;
+    }
+    const struct gas_cell_data &c = CellP_host[idx];
+    dst.Mass    = p.Mass;
+    dst.Density = c.Density;
+    dst.dt_phys = get_particle_timestep_in_physical(idx, P_host);
+    dst.VelPred = c.VelPred;
+#ifdef SHEARING_BOX
+    dst.Pos     = p.Pos;
+#endif
+#ifdef SINK_WIND_SPAWN
+    dst.ID              = p.ID;
+    dst.ConditionNumber = c.ConditionNumber;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    if(c.FlagForConstrainedGradients == 0) {dst.ConditionNumber *= -1;}
+#endif
+#endif
+    pack_substep_cell_dyn(dst, c);
+}
+#endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
+
+void hydro_substep_dev_cache_release(void)
+{
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    if(g_substep_dev_out)   {gizmo_gpu_free_device(g_substep_dev_out);   g_substep_dev_out = nullptr;}
+    if(g_substep_host_out)  {free(g_substep_host_out);                   g_substep_host_out = nullptr;}
+    g_substep_dev_out_rows = 0;
+    if(g_substep_dev_cells) {gizmo_gpu_free_device(g_substep_dev_cells); g_substep_dev_cells = nullptr;}
+    if(g_substep_host_cells){free(g_substep_host_cells);                 g_substep_host_cells = nullptr;}
+    g_substep_dev_cells_slots = 0;
+    g_substep_dev_cells_packed = 0;
+    g_substep_dev_cells_active = 0;
+#endif
+    if(g_substep_dev_active)    {gizmo_gpu_free_device(g_substep_dev_active);    g_substep_dev_active = nullptr;}
+    if(g_substep_dev_neighbors) {gizmo_gpu_free_device(g_substep_dev_neighbors); g_substep_dev_neighbors = nullptr;}
+    if(g_substep_dev_offsets)   {gizmo_gpu_free_device(g_substep_dev_offsets);   g_substep_dev_offsets = nullptr;}
+    g_substep_dev_csr_rows = 0;
+    g_substep_dev_csr_pairs = 0;
+    g_substep_dev_csr_active = 0;
+}
+
+void hydro_substep_dev_cache_acquire(int n_slots, int n_rows_later,
+                                     const int *active_host,
+                                     const int64_t *offsets_host,
+                                     const int *neighbors_host,
+                                     int64_t n_pairs_later,
+                                     size_t prior_cache_bytes)
+{
+    hydro_substep_dev_cache_release();
+    if(gizmo_gpu_default_space_is_host() != 0) {return;}
+
+    /* Stage 1: Frozen CSR prefix in device HBM. */
+    const size_t off_bytes = (size_t)(n_rows_later + 1) * sizeof(int64_t);
+    const size_t ngb_bytes = (size_t)((n_pairs_later > 0) ? n_pairs_later : 1) * sizeof(int);
+    const size_t act_bytes = (size_t)((n_rows_later > 0) ? n_rows_later : 1) * sizeof(int);
+    const size_t csr_bytes = (n_rows_later > 0) ? (off_bytes + ngb_bytes + act_bytes) : 0;
+
+    int got_csr = 0;
+    if(n_rows_later <= 0) {
+        got_csr = 1;
+    } else if(gizmo_device_has_room(prior_cache_bytes + csr_bytes, 0.5)) {
+        g_substep_dev_offsets   = (int64_t *) gizmo_gpu_alloc_device(off_bytes, "tsub_dev_offsets");
+        g_substep_dev_neighbors = (int *)     gizmo_gpu_alloc_device(ngb_bytes, "tsub_dev_neighbors");
+        g_substep_dev_active    = (int *)     gizmo_gpu_alloc_device(act_bytes, "tsub_dev_active");
+        got_csr = (g_substep_dev_offsets && g_substep_dev_neighbors && g_substep_dev_active) ? 1 : 0;
+    }
+    int all_csr = 0;
+    MPI_Allreduce(&got_csr, &all_csr, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!all_csr) {
+        hydro_substep_dev_cache_release();
+        return;
+    }
+    if(n_rows_later > 0) {
+        gizmo_gpu_copy_to_device_staged(g_substep_dev_offsets, offsets_host, off_bytes);
+        if(n_pairs_later > 0) {
+            gizmo_gpu_copy_to_device_staged(g_substep_dev_neighbors, neighbors_host, (size_t)n_pairs_later * sizeof(int));
+        }
+        gizmo_gpu_copy_to_device_staged(g_substep_dev_active, active_host, (size_t)n_rows_later * sizeof(int));
+    }
+    g_substep_dev_csr_rows   = n_rows_later;
+    g_substep_dev_csr_pairs  = n_pairs_later;
+    g_substep_dev_csr_active = 1;
+
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    /* Stage 2: Compact HBM cell snapshot + output buffer (eliminates CellP XNACK traffic). */
+    const size_t cells_bytes = (n_rows_later > 0 && n_slots > 0)
+        ? ((size_t)n_slots * sizeof(struct transport_substep_cell_compact)) : 0;
+    const size_t out_bytes   = (n_rows_later > 0)
+        ? ((size_t)n_rows_later * sizeof(struct transport_substep_out)) : 0;
+    int got_cells = 0;
+    if(n_rows_later <= 0 || n_slots <= 0) {
+        got_cells = 1;
+    } else if(gizmo_device_has_room(prior_cache_bytes + csr_bytes + cells_bytes + out_bytes, 0.5)) {
+        g_substep_dev_cells  = (struct transport_substep_cell_compact *) gizmo_gpu_alloc_device(cells_bytes, "tsub_dev_cells");
+        g_substep_host_cells = (struct transport_substep_cell_compact *) malloc(cells_bytes);
+        g_substep_dev_out    = (struct transport_substep_out *)          gizmo_gpu_alloc_device(out_bytes, "tsub_dev_out");
+        g_substep_host_out   = (struct transport_substep_out *)          malloc(out_bytes);
+        got_cells = (g_substep_dev_cells && g_substep_host_cells && g_substep_dev_out && g_substep_host_out) ? 1 : 0;
+    }
+    int all_cells = 0;
+    MPI_Allreduce(&got_cells, &all_cells, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(all_cells) {
+        g_substep_dev_cells_slots  = (n_rows_later > 0) ? n_slots : 0;
+        g_substep_dev_out_rows     = n_rows_later;
+        g_substep_dev_cells_packed = 0;
+        g_substep_dev_cells_active = 1;
+    } else {
+        if(g_substep_dev_out)   {gizmo_gpu_free_device(g_substep_dev_out);   g_substep_dev_out = nullptr;}
+        if(g_substep_host_out)  {free(g_substep_host_out);                   g_substep_host_out = nullptr;}
+        if(g_substep_dev_cells) {gizmo_gpu_free_device(g_substep_dev_cells); g_substep_dev_cells = nullptr;}
+        if(g_substep_host_cells){free(g_substep_host_cells);                 g_substep_host_cells = nullptr;}
+    }
+#else
+    (void)n_slots;
+#endif
+}
+
+void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
+                                        struct gas_cell_data *CellP_host,
+                                        int n_gas, int num_local, int num_ghosts,
+                                        const int *active_indices,
+                                        int n_rows_dirty, int n_rows_now)
+{
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    if(!g_substep_dev_cells_active || g_substep_dev_cells_slots <= 0) {return;}
+    if(n_gas > g_substep_dev_cells_slots || (num_local + num_ghosts) > g_substep_dev_cells_slots) {
+        /* Pool grew unexpectedly; drop compact cell cache cleanly and fall back. */
+        if(g_substep_dev_out)   {gizmo_gpu_free_device(g_substep_dev_out);   g_substep_dev_out = nullptr;}
+        if(g_substep_host_out)  {free(g_substep_host_out);                   g_substep_host_out = nullptr;}
+        if(g_substep_dev_cells) {gizmo_gpu_free_device(g_substep_dev_cells); g_substep_dev_cells = nullptr;}
+        if(g_substep_host_cells){free(g_substep_host_cells);                 g_substep_host_cells = nullptr;}
+        g_substep_dev_cells_slots = 0;
+        g_substep_dev_cells_packed = 0;
+        g_substep_dev_cells_active = 0;
+        g_substep_dev_out_rows = 0;
+        return;
+    }
+    if(!g_substep_dev_cells_packed) {
+        if(n_rows_now <= 0) {return;} /* defer initial full pack until this rank actually runs a later substep */
+        memset(g_substep_host_cells, 0, (size_t)g_substep_dev_cells_slots * sizeof(struct transport_substep_cell_compact));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_gas))
+#endif
+        for(int i = 0; i < n_gas; i++) {
+            pack_substep_cell_full(g_substep_host_cells[i], i, P_host, CellP_host);
+        }
+        if(num_ghosts > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
+            for(int g = 0; g < num_ghosts; g++) {
+                const int idx = num_local + g;
+                pack_substep_cell_full(g_substep_host_cells[idx], idx, P_host, CellP_host);
+            }
+        }
+        gizmo_gpu_copy_to_device_staged(g_substep_dev_cells, g_substep_host_cells,
+                                        (size_t)g_substep_dev_cells_slots * sizeof(struct transport_substep_cell_compact));
+        g_substep_dev_cells_packed = 1;
+        return;
+    }
+    /* Always update host staging for dirty active cells (even if n_rows_now == 0 on this substep)
+     * so no kicked cell is missed if this rank wakes up on a later substep. */
+    if(n_rows_dirty > 0 && active_indices != nullptr) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_dirty))
+#endif
+        for(int aa = 0; aa < n_rows_dirty; aa++) {
+            const int i = active_indices[aa];
+            if(i >= 0 && i < g_substep_dev_cells_slots && P_host[i].Type == 0 && P_host[i].Mass > 0) {
+                pack_substep_cell_dyn(g_substep_host_cells[i], CellP_host[i]);
+            }
+        }
+    }
+    if(n_rows_now <= 0) {return;}
+    if(num_ghosts > 0) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
+#endif
+        for(int g = 0; g < num_ghosts; g++) {
+            const int idx = num_local + g;
+            if(P_host[idx].Type == 0 && P_host[idx].Mass > 0) {
+                pack_substep_cell_dyn(g_substep_host_cells[idx], CellP_host[idx]);
+            }
+        }
+    }
+    if(n_gas > 0) {
+        gizmo_gpu_copy_to_device_staged(g_substep_dev_cells, g_substep_host_cells,
+                                        (size_t)n_gas * sizeof(struct transport_substep_cell_compact));
+    }
+    if(num_ghosts > 0) {
+        gizmo_gpu_copy_to_device_staged(g_substep_dev_cells + num_local, g_substep_host_cells + num_local,
+                                        (size_t)num_ghosts * sizeof(struct transport_substep_cell_compact));
+    }
+#else
+    (void)P_host; (void)CellP_host; (void)n_gas; (void)num_local; (void)num_ghosts;
+    (void)active_indices; (void)n_rows_dirty; (void)n_rows_now;
+#endif
+}
+#endif /* TRANSPORT_SUBCYCLE */
+
 void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *CellP_host,
                         int num_total, int *active_indices_host, int num_active,
                         int64_t *csr_offsets_host, int *csr_neighbors_host, int64_t csr_total_pairs,
@@ -135,6 +391,124 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             __FILE__, __LINE__, __FUNCTION__);
         return;
     }
+
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    /* Fast path for later cached-geometry transport sub-steps: reads ONLY device HBM
+     * (frozen CSR + compact ~312 B cell snapshot + cached 64 B pair geometry) and writes
+     * ONLY compact outputs in HBM, avoiding all arena acquisition and CellP XNACK traffic. */
+    if(use_cached_kernel && gizmo_gpu_default_space_is_host() == 0
+       && g_substep_dev_csr_active && g_substep_dev_cells_active && g_substep_dev_cells_packed
+       && num_active <= g_substep_dev_csr_rows && csr_total_pairs <= g_substep_dev_csr_pairs
+       && num_active <= g_substep_dev_out_rows) {
+        if(num_active > 0) {
+            const int64_t *offsets   = g_substep_dev_offsets;
+            const int     *neighbors = g_substep_dev_neighbors;
+            const int     *active    = g_substep_dev_active;
+            struct transport_substep_cell_compact *cells = g_substep_dev_cells;
+            struct transport_substep_out *kout_c = g_substep_dev_out;
+            const struct transport_substep_pair_geom *kgeom = substep_geom;
+            const int64_t kgeom_pairs = substep_geom_pairs;
+            const struct transport_level_rows klevels = levels;
+            const double k_inv_a3inv = 1.0 / All.cf_a3inv;
+            const double k_inv_atime = 1.0 / All.cf_atime;
+            gizmo_gpu_kernel_launch("hydro_substep_cached_compact_kernel", num_active, KOKKOS_LAMBDA(int aa) {
+                const int ii = active[aa];
+                const struct transport_substep_cell_compact &ci = cells[ii];
+                struct transport_substep_local local;
+                local.Mass = ci.Mass;
+                const bool valid_i = (local.Mass > 0 && ci.Density > 0);
+                const double V_i = valid_i ? ((double)local.Mass / (double)ci.Density) : 0.0;
+                const double V_i_phys = V_i * k_inv_a3inv;
+                const double inv_V_i_phys = valid_i ? (All.cf_a3inv * (double)ci.Density / (double)local.Mass) : 0.0;
+                local.dt_hydrostep_i = ci.dt_phys * (double)transport_level_span_of_row(klevels, aa);
+#ifdef SHEARING_BOX
+                local.Pos = ci.Pos;
+#endif
+                local.Vel = ci.VelPred;
+#ifdef SINK_WIND_SPAWN
+                local.ConditionNumber = ci.ConditionNumber;
+#endif
+                const double rho_i_phys = (double)ci.Density * All.cf_a3inv;
+                for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+                    local.Rad_E_gamma[k] = ci.Rad_E_gamma_Pred[k];
+                    local.RT_DiffusionCoeff[k] = ci.flux_limiter(k) * C_LIGHT_CODE_REDUCED
+                        / (1.e-45 + ci.Rad_Kappa[k] * rho_i_phys);
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    local.ET[k] = ci.ET[k];
+#endif
+                    local.Rad_Flux[k] = ci.Rad_Flux_Pred[k];
+                }
+#ifdef RT_INFRARED
+                local.Radiation_Temperature = ci.Radiation_Temperature;
+#endif
+                struct transport_substep_out tout = {};
+                if(valid_i) {
+#if (NUMDIMS == 3)
+                    const double Particle_Size_i = cbrt(V_i) * All.cf_atime;
+#elif (NUMDIMS == 2)
+                    const double Particle_Size_i = sqrt(V_i) * All.cf_atime;
+#else
+                    const double Particle_Size_i = V_i * All.cf_atime;
+#endif
+                    for(int64_t idx = offsets[aa]; idx < offsets[aa + 1]; idx++) {
+                        if(idx >= kgeom_pairs) {continue;}
+                        const struct transport_substep_pair_geom &g = kgeom[idx];
+                        if(!(g.Face_Area_Norm > 0.0)) {continue;}
+                        hydro_accumulate_neighbor_substep_cached(
+                            local, tout, neighbors[idx], V_i, V_i_phys, inv_V_i_phys,
+                            k_inv_a3inv, k_inv_atime, Particle_Size_i, g, cells, cells);
+                    }
+                }
+                kout_c[aa] = tout;
+            });
+            gizmo_gpu_copy_to_host(g_substep_host_out, g_substep_dev_out,
+                                   (size_t)num_active * sizeof(struct transport_substep_out));
+            if(use_direct_cellp) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_active))
+#endif
+                for(int aa = 0; aa < num_active; aa++) {
+                    const int ii = active_indices_host[aa];
+                    if(P_host[ii].Type != 0 || !(P_host[ii].Mass > 0)) {continue;}
+                    const struct transport_substep_out &tout = g_substep_host_out[aa];
+#if defined(RT_EVOLVE_ENERGY)
+                    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+#ifdef RT_RAD_PRESSURE_FORCES
+                        CellP_host[ii].Dt_Rad_E_gamma[k] = tout.Dt_Rad_E_gamma[k] + CellP_host[ii].Dt_Rad_E_gamma_Work[k];
+#else
+                        CellP_host[ii].Dt_Rad_E_gamma[k] = tout.Dt_Rad_E_gamma[k];
+#endif
+                    }
+#endif
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    for(int k = 0; k < N_RT_FREQ_BINS; k++) {CellP_host[ii].Dt_Rad_Flux[k] = tout.Dt_Rad_Flux[k];}
+#endif
+#if defined(RT_INFRARED)
+                    CellP_host[ii].Dt_Rad_E_gamma_T_weighted_IR = tout.Dt_Rad_E_gamma_T_weighted_IR;
+#endif
+                }
+            } else {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_active))
+#endif
+                for(int aa = 0; aa < num_active; aa++) {
+                    const struct transport_substep_out &tout = g_substep_host_out[aa];
+                    struct hydro_data_out &dst = out_host[aa];
+#if defined(RT_EVOLVE_ENERGY)
+                    for(int k = 0; k < N_RT_FREQ_BINS; k++) {dst.Dt_Rad_E_gamma[k] = tout.Dt_Rad_E_gamma[k];}
+#endif
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+                    for(int k = 0; k < N_RT_FREQ_BINS; k++) {dst.Dt_Rad_Flux[k] = tout.Dt_Rad_Flux[k];}
+#endif
+#if defined(RT_INFRARED)
+                    dst.Dt_Rad_E_gamma_T_weighted_IR = tout.Dt_Rad_E_gamma_T_weighted_IR;
+#endif
+                }
+            }
+        }
+        return;
+    }
+#endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
 
     /* Persistent decomp-scoped arena. Replaces per-call
      * SharedSpace alloc+memcpy. Fast path skips memcpy when arena is valid. */
@@ -186,6 +560,14 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
      * SharedSpace allocations + memcpys per sub-step. */
     const bool host_zero_copy = (gizmo_gpu_default_space_is_host() != 0);
     const bool need_wakeup_stage = (substep_mode != HYDRO_PAIR_SUBSTEP_LATER);
+#ifdef TRANSPORT_SUBCYCLE
+    const bool use_dev_csr = (!host_zero_copy && substep_mode == HYDRO_PAIR_SUBSTEP_LATER
+                              && g_substep_dev_csr_active
+                              && num_active <= g_substep_dev_csr_rows
+                              && csr_total_pairs <= g_substep_dev_csr_pairs);
+#else
+    const bool use_dev_csr = false;
+#endif
     int64_t *d_offsets = nullptr;
     int *d_neighbors = nullptr;
     int *d_active = nullptr;
@@ -207,9 +589,18 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         const size_t d_active_bytes    = (size_t)((num_active > 0) ? num_active : 1) * sizeof(int);
         const size_t d_timebin_bytes   = (size_t) TIMEBINS * sizeof(int);
         const size_t d_out_bytes       = use_direct_cellp ? 0 : (size_t)((num_active > 0) ? num_active : 1) * sizeof(struct hydro_data_out);
-        d_offsets = (int64_t *) gizmo_gpu_alloc_shared(d_offsets_bytes, NULL);
-        d_neighbors = (int *) gizmo_gpu_alloc_shared(d_neighbors_bytes, NULL);
-        d_active = (int *) gizmo_gpu_alloc_shared(d_active_bytes, NULL);
+#ifdef TRANSPORT_SUBCYCLE
+        if(use_dev_csr) {
+            d_offsets   = g_substep_dev_offsets;
+            d_neighbors = g_substep_dev_neighbors;
+            d_active    = g_substep_dev_active;
+        } else
+#endif
+        {
+            d_offsets   = (int64_t *) gizmo_gpu_alloc_shared(d_offsets_bytes, NULL);
+            d_neighbors = (int *)     gizmo_gpu_alloc_shared(d_neighbors_bytes, NULL);
+            d_active    = (int *)     gizmo_gpu_alloc_shared(d_active_bytes, NULL);
+        }
         if(need_wakeup_stage) {
             d_TimeBinActive = (int *) gizmo_gpu_alloc_shared(d_timebin_bytes, NULL);
             d_NeedToWakeup = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
@@ -217,14 +608,16 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         if(!use_direct_cellp) {
             d_out = (struct hydro_data_out *) gizmo_gpu_alloc_shared(d_out_bytes, NULL);
         }
-        if(!d_offsets || !d_neighbors || !d_active || (!use_direct_cellp && !d_out)
+        if((!use_dev_csr && (!d_offsets || !d_neighbors || !d_active)) || (!use_direct_cellp && !d_out)
            || (need_wakeup_stage && (!d_TimeBinActive || !d_NeedToWakeup))) {
             if(d_out)           {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);}
             if(d_NeedToWakeup)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_NeedToWakeup);}
             if(d_TimeBinActive) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_TimeBinActive);}
-            if(d_active)        {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
-            if(d_neighbors)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);}
-            if(d_offsets)       {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);}
+            if(!use_dev_csr) {
+                if(d_active)        {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
+                if(d_neighbors)     {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);}
+                if(d_offsets)       {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);}
+            }
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
             if(d_ismdc)         {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_ismdc);}
 #endif
@@ -232,16 +625,18 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             snprintf(msg, sizeof(msg),
                      "hydro_evaluate_gpu: could not stage the neighbour list and outputs "
                      "(%.1f MB) for %d active particles; the hydro forces are not computed",
-                     (double)(d_offsets_bytes + d_neighbors_bytes + d_active_bytes
+                     (double)((use_dev_csr ? 0 : (d_offsets_bytes + d_neighbors_bytes + d_active_bytes))
                               + (need_wakeup_stage ? (d_timebin_bytes + sizeof(int)) : 0)
                               + d_out_bytes) / (1024.0 * 1024.0),
                      num_active);
             gizmo_request_controlled_stop(7714, msg, __FILE__, __LINE__, __FUNCTION__);
             return;
         }
-        memcpy(d_offsets, csr_offsets_host, (size_t)(num_active + 1) * sizeof(int64_t));
-        if(csr_total_pairs > 0) {memcpy(d_neighbors, csr_neighbors_host, (size_t)csr_total_pairs * sizeof(int));}
-        if(num_active > 0) {memcpy(d_active, active_indices_host, (size_t)num_active * sizeof(int));}
+        if(!use_dev_csr) {
+            memcpy(d_offsets, csr_offsets_host, (size_t)(num_active + 1) * sizeof(int64_t));
+            if(csr_total_pairs > 0) {memcpy(d_neighbors, csr_neighbors_host, (size_t)csr_total_pairs * sizeof(int));}
+            if(num_active > 0) {memcpy(d_active, active_indices_host, (size_t)num_active * sizeof(int));}
+        }
         if(need_wakeup_stage) {
             memcpy(d_TimeBinActive, TimeBinActive, TIMEBINS * sizeof(int));
             *d_NeedToWakeup = 0;
@@ -654,9 +1049,11 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         if(d_out)           {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_out);}
         if(d_NeedToWakeup)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_NeedToWakeup);}
         if(d_TimeBinActive) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_TimeBinActive);}
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);
+        if(!use_dev_csr) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_neighbors);
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_offsets);
+        }
     }
     gpu_particles_arena_invalidate();
 

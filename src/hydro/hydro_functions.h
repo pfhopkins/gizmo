@@ -739,9 +739,64 @@ struct transport_substep_out {
 #endif
 };
 
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && defined(TRANSPORT_SUBCYCLE) && defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID)
+#define TRANSPORT_SUBSTEP_COMPACT_HBM
+/* Compact device-resident cell snapshot (~312 B/cell vs ~3,336 B/cell for P+CellP)
+ * holding every per-cell field read by hydro_substep_cached_kernel on later sub-steps.
+ * Reuses rt_diffusion_explicit_compute_pair_impl verbatim via template parameters,
+ * eliminating per-substep XNACK host<->GPU paging of full CellP on discrete GPUs. */
+struct transport_substep_cell_compact {
+    MyFloat Mass;
+    MyFloat Density;
+    double dt_phys;
+    Vec3<MyFloat> VelPred;
+#ifdef SHEARING_BOX
+    Vec3<MyDouble> Pos;
+#endif
+#ifdef SINK_WIND_SPAWN
+    MyIDType ID;
+    MyFloat ConditionNumber; /* already sign-flipped when FlagForConstrainedGradients == 0 */
+#endif
+    MyDouble Rad_E_gamma_Pred[N_RT_FREQ_BINS];
+    Vec3<MyDouble> Rad_Flux_Pred[N_RT_FREQ_BINS];
+    MyDouble Rad_Kappa[N_RT_FREQ_BINS];
+#ifdef RT_FLUXLIMITER
+    MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    SymmetricTensor2<MyDouble> ET[N_RT_FREQ_BINS];
+#endif
+#ifdef RT_INFRARED
+    MyDouble Radiation_Temperature;
+#endif
+    KOKKOS_INLINE_FUNCTION double flux_limiter(int k_freq) const {
+#ifdef RT_FLUXLIMITER
+        return Rad_Flux_Limiter[k_freq];
+#else
+        (void)k_freq;
+        return 1.0;
+#endif
+    }
+};
+#endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
+
+KOKKOS_INLINE_FUNCTION
+double transport_substep_cell_dt_phys(int j, struct particle_data *P)
+{
+    return get_particle_timestep_in_physical(j, P);
+}
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+KOKKOS_INLINE_FUNCTION
+double transport_substep_cell_dt_phys(int j, struct transport_substep_cell_compact *P)
+{
+    return P[j].dt_phys;
+}
+#endif
+
 /* Cached-geometry later transport sub-step pair evaluation: replays the frozen
  * face geometry and Riemann signal speed from sub-step 0 without recomputing
  * separation vectors, kernels, finite-volume faces, or Riemann/HLL setup. */
+template <typename ParticleT = struct particle_data, typename CellT = struct gas_cell_data>
 KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor_substep_cached(
     const struct transport_substep_local &local,
@@ -749,12 +804,12 @@ void hydro_accumulate_neighbor_substep_cached(
     int j, double V_i, double V_i_phys, double inv_V_i_phys,
     double inv_a3inv, double inv_atime, double Particle_Size_i,
     const struct transport_substep_pair_geom &geom,
-    struct particle_data *P, struct gas_cell_data *CellP)
+    ParticleT *P, CellT *CellP)
 {
     if(!(geom.Face_Area_Norm > 0.0)) {return;}
     if(!(P[j].Mass > 0 && CellP[j].Density > 0)) {return;}
 
-    double dt_hydrostep = DMAX((double)local.dt_hydrostep_i, get_particle_timestep_in_physical(j, P));
+    double dt_hydrostep = DMAX((double)local.dt_hydrostep_i, transport_substep_cell_dt_phys(j, P));
 #ifdef TRANSPORT_SUBCYCLE
     dt_hydrostep *= All.Transport_Subcycle_dt_fraction;
 #endif

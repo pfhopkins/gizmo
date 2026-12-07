@@ -24,6 +24,10 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                int, int *, int, int64_t *, int *, int64_t, void *, int, double *,
                                struct transport_substep_pair_geom *, int64_t, struct transport_level_rows,
                                int);
+extern void hydro_substep_dev_cache_acquire(int, int, const int *, const int64_t *, const int *, int64_t, size_t);
+extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct gas_cell_data *,
+                                               int, int, int, const int *, int, int);
+extern void hydro_substep_dev_cache_release(void);
 
 #ifdef TRANSPORT_SUBCYCLE
 
@@ -344,6 +348,7 @@ static int64_t g_substep_grad_weight_pairs = 0;
 
 static void transport_substep_cache_release(void)
 {
+    hydro_substep_dev_cache_release();
     if(g_substep_grad_weights) {gizmo_gpu_free_device(g_substep_grad_weights); g_substep_grad_weights = NULL;}
     g_substep_grad_weight_pairs = 0;
     if(g_substep_geom) {gizmo_gpu_free_device(g_substep_geom); g_substep_geom = NULL;}
@@ -484,12 +489,21 @@ static void transport_substep_cache_acquire(void)
         MPI_Allreduce(&got, &all_got, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(all_got) {
             g_substep_grad_weight_pairs = n_pairs_later;
+            prior_cache_bytes += nbytes;
         } else if(g_substep_grad_weights) {
             gizmo_gpu_free_device(g_substep_grad_weights);
             g_substep_grad_weights = NULL;
         }
     }
 #endif
+    {
+        const int n_slots = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
+        hydro_substep_dev_cache_acquire(n_slots, n_rows_later,
+                                        gizmo_sym_active_indices,
+                                        gizmo_sym_neighbor_list.offsets,
+                                        gizmo_sym_neighbor_list.neighbors,
+                                        n_pairs_later, prior_cache_bytes);
+    }
 }
 
 /* Collective. The ghost pool could not be refreshed in place: re-import it and rebuild the shared
@@ -901,6 +915,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
             const int num_local = ghost_get_num_local();
             for(int g = 0; g < ghost_get_num_ghosts(); g++) {P[num_local + g].wakeup = 0;}
             ghost_writeback_begin_bundle(transport_substep_ghost_writeback_bundle_ptr());
+        }
+        if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {
+            hydro_substep_dev_cache_sync_cells(P, CellP, N_gas,
+                                               ghost_get_num_local(), ghost_get_num_ghosts(),
+                                               gizmo_sym_active_indices, n_rows_grad, n_rows_now);
         }
         if(transport_sub == 0 || n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
             hydro_evaluate_gpu(P, CellP, NumPart,
