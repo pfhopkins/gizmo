@@ -578,6 +578,32 @@ MPICHLIB = #
 OPT     += -DDISABLE_ALIGNED_ALLOC -DCHIMES_USE_DOUBLE_PRECISION #
 endif
 
+#----------------------------------------------------------------------------------------------
+# Environment for building GIZMO on a MacBook with a Conda / Miniforge prefix (CONDA_PREFIX).
+ifeq ($(SYSTYPE),"MacBookConda")
+ifeq ($(strip $(CONDA_PREFIX)),)
+$(error MacBookConda requires CONDA_PREFIX to be set to the active Conda/Miniforge environment)
+endif
+CC       =  mpicc
+CXX      =  mpicxx -std=c++17
+FC       =  $(CC)
+OPTIMIZE = -O3 -funroll-loops -march=native
+OPTIMIZE += -Wno-unused-command-line-argument
+ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
+OPTIMIZE += -Xpreprocessor -fopenmp -I$(CONDA_PREFIX)/include -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib -lomp
+endif
+GSL_INCL = -I$(CONDA_PREFIX)/include
+GSL_LIBS = -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib
+FFTW_INCL= -I$(CONDA_PREFIX)/include
+FFTW_LIBS= -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib
+HDF5INCL = -I$(CONDA_PREFIX)/include -DH5_USE_16_API
+HDF5LIB  = -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib -lhdf5 -lz
+MKL_INCL = #
+MKL_LIBS = #
+MPICHLIB = #
+OPT     += -DDISABLE_ALIGNED_ALLOC -DCHIMES_USE_DOUBLE_PRECISION $(OPT_EXTRA)
+endif
+
 #----------------------------
 ifeq ($(SYSTYPE),"github-ubuntu")
 CC       =  mpicc
@@ -1060,7 +1086,10 @@ endif
 # built for the Gate-2 benchmark (SUNDIALS 6.7.0, gcc; original build tree:
 # /orion/ptmp/uli/orion/fb_tests/_sgchem_cxx_build/sundials/).
 ifneq (SGCHEM_FORTRAN,$(findstring SGCHEM_FORTRAN,$(CONFIGVARS)))
-SUNDIALS_DIR ?= /orion/ptmp/uli/orion/fb_tests/_sundials/install
+SUNDIALS_DIR ?= $(firstword $(wildcard $(or $(STELLA_DEPS_PREFIX),$(HOME)/.stella-deps)/sundials-* /orion/ptmp/uli/orion/fb_tests/_sundials/install))
+ifeq ($(strip $(SUNDIALS_DIR)),)
+$(error SGCHEM C++ backend requires SUNDIALS (CVODE >= 6.x): set SUNDIALS_DIR or install under ~/.stella-deps/sundials-*)
+endif
 SUNDIALS_LIBDIR := $(firstword $(wildcard $(SUNDIALS_DIR)/lib64 $(SUNDIALS_DIR)/lib))
 SUNDIALS_INCL = -I$(SUNDIALS_DIR)/include
 SUNDIALS_LIBS = -L$(SUNDIALS_LIBDIR) -lsundials_cvode -lsundials_nvecserial \
