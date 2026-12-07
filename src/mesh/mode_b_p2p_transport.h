@@ -133,11 +133,11 @@ void bounded_peer_exchange_reply_count_mismatch(int peer, size_t have, int want)
  * A device-resident call cannot stage a whole round's payload: it moves it through a small fixed staging budget,
  * so every peer's queries and replies are cut into segments of at most `segment_records` records, each led by a
  * header.  The round's count exchange tells both sides every peer's count, so both derive the same segments and
- * nothing about a segment needs to be discovered: receives are posted from ANY source into free slots, each
- * completed one is checked against its header and its sender, and segments from one sender are handed to the
- * caller strictly in index order (one sender's messages are matched in the order sent, so a segment that
- * completes ahead of its predecessor is simply held until the predecessor is taken; the hold is bounded by the
- * slot count).  Segments to one destination are sent in increasing index, which is what makes that bound hold.
+ * nothing about a segment needs to be discovered: each completed inbound segment is checked against its header
+ * and its sender, and segments from one sender are handed to the caller strictly in index order (one sender's
+ * messages are matched in the order sent, so a segment that completes ahead of its predecessor is simply held
+ * until the predecessor is taken; the hold is bounded by the slot count).  Segments to one destination are sent
+ * in increasing index, which is what makes that bound hold.
  *
  * Liveness: free inbound slots stay open for any peer's arrived segment, never conditioned on anything this rank
  * still has to send, so every message any rank sends finds a home once its receiver has done local work; the

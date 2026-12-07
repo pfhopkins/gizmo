@@ -12,12 +12,6 @@
 
 #include "../system/tags.h"
 
-#if defined(__has_include)
-#if __has_include(<cray_version.h>)
-#include <cray_version.h>
-#endif
-#endif
-
 void gizmo_fatal_hard_exit_reviewed(int code, const char *msg,
                                     const char *file, int line, const char *func);
 
