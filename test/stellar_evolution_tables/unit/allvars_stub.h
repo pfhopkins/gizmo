@@ -9,9 +9,15 @@
 #include <vector>
 #define DMIN(a,b) ((a) < (b) ? (a) : (b))
 #define DMAX(a,b) ((a) > (b) ? (a) : (b))
+#ifdef UNIT_DEVICE_VIEW /* readers with a device view (galaxy_sf/stellar_evolution_tables.cc); the reference reader has none */
 #include "Kokkos_Core.hpp"
 #include TABLES_HEADER /* struct StellarTablesView, for All.StellarTablesDev */
-struct stub_all {char StellarTablesFile[256]; double IMFSampleMinMass; struct StellarTablesView StellarTablesDev;}; /* the reference implementation reads IMFSampleMinMass */
+#endif
+struct stub_all {char StellarTablesFile[256]; double IMFSampleMinMass;
+#ifdef UNIT_DEVICE_VIEW
+    struct StellarTablesView StellarTablesDev;
+#endif
+}; /* the reference implementation reads IMFSampleMinMass */
 extern struct stub_all All;
 extern int ThisTask, NTask;
 extern MPI_Comm GizmoNodeComm;

@@ -127,7 +127,7 @@ def test_lookups(built):
     exe, out = unit / "lookup_grid", unit / "lookups"
     src = TEST_DIR.parent.parent / "src" / "galaxy_sf"
     subprocess.run(["bash", str(unit / "build_lookup_grid.sh"), str(src / "stellar_evolution_tables.cc"), str(src / "stellar_evolution_tables.h"),
-                    str(exe), "-DGALSF_RESOLVEDISM_STELLAR_TABLES", "-DLOAD_TABLES=stellar_evolution_tables_load"], check=True)
+                    str(exe), "-DGALSF_RESOLVEDISM_STELLAR_TABLES", "-DUNIT_DEVICE_VIEW", "-DLOAD_TABLES=stellar_evolution_tables_load"], check=True)
     subprocess.run(mpi_launch_command(2) + [str(exe), built["StellarTablesFile"], str(out)], check=True, capture_output=True)
     v = np.fromfile(f"{out}.0")
     assert np.fromfile(f"{out}.1").tobytes() == v.tobytes()
