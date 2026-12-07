@@ -14,6 +14,7 @@
 #include "../core/proto.h"
 #include "../domain/domain.h"
 #include "../gravity/let_data.h"
+#include "../mesh/mode_b_local_walker.h"
 
 static FILE *fd;
 

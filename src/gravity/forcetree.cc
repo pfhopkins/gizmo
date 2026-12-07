@@ -20,6 +20,7 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_indices */
 #include "../mesh/nlr_radius_policy.h" /* SSOT helper for force_hmax_per_type_particle_radius */
 #include "../mesh/source_reach_map.h"  /* symmetric export routing, built when its measured-cost gate wants it */
+#include "../mesh/mode_b_local_walker.h" /* ModeBHostTreeView hooks */
 #include "../core/timestep_functions.h" /* Hermite source eligibility + prediction, inline (a cross-TU call here costs ~16% of the walk) */
 #ifdef SUBFIND
 #include "../structure/subfind/subfind.h"

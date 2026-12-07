@@ -108,6 +108,39 @@ struct ModeBTopleafMap {
  * Call outside parallel regions; the reference is valid until the next tree build. */
 const ModeBTopleafMap &mode_b_topleaf_map_current(void);
 
+/* Compact read-only host-DRAM Mode-B tree mirror types (active only when
+ * GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 places Nodes[]/Extnodes[] in device HBM;
+ * O(1) no-ops on host-placed builds where Nodes[]/Extnodes[] already live in host DRAM). */
+struct alignas(64) ModeBHostNode {
+    double center[3];
+    double len;
+    double vmax;
+    long long ti_current;
+    int nextnode;
+    int sibling;
+    unsigned int bitflags;
+    int father;
+    double divVmax;
+    double hmax_per_type[6];
+    double hmax;
+};
+static_assert(sizeof(ModeBHostNode) == 128, "ModeBHostNode must span exactly two 64-byte cache lines");
+
+struct ModeBHostTreeView {
+    const ModeBHostNode *nodes;
+    const int *nextnode;
+    const int *father;
+    int tree_base;
+    int num_nodes;
+    int tree_slots;
+    int ntopleaves;
+};
+
+static inline void mode_b_host_tree_build(void) {}
+static inline const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void) { return nullptr; }
+static inline void mode_b_host_tree_invalidate(void) {}
+static inline void mode_b_host_tree_free(void) {}
+
 /* Per-query export sink — the WRITE half. add() records, for the CURRENT
  * query, the DomainNodeIndex start-nodes to export to each owning peer task
  * (legacy pseudo-node export: after_condition_unthreaded.h:19-67). Reused
