@@ -187,6 +187,19 @@ def _frac(val, grid):
     return lo, hi, min(max(f, 0.0), 1.0)
 
 
+def _corner_z_index(z, z_axis):
+    """The z_axis INDEX stbl_remnant_type snaps to at metallicity z (the nearest corner)."""
+    lz = math.log(z) if z > 0 else math.log(1.0e-10)
+    ilz, ihz, fz = _frac(lz, [math.log(v) for v in z_axis])
+    return min(ihz if fz > 0.5 else ilz, len(z_axis) - 1)
+
+
+def _lower_z_index(z, z_axis):
+    """The z_axis INDEX of the lower bracket at metallicity z (what stbl_interp2d reads first)."""
+    lz = math.log(z) if z > 0 else math.log(1.0e-10)
+    return _frac(lz, [math.log(v) for v in z_axis])[0]
+
+
 def code_remnant_type(m, z, m_init, z_axis, remnant):
     """The remnant type the CODE would read: stbl_remnant_type, stellar_evolution_tables.h:165-173.
 
@@ -326,7 +339,7 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
 
 
 def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
-                     tol_life=1.0e-5, step_yr=1.0e4, forced_expected=False):
+                     tol_life=1.0e-5, step_yr=1.0e4, forced_expected=False, z_floor=None):
     """B, on plain sequences: remnant[zi][j] and life[zi][j] as the tables hold them.
 
     A forced row (lifetime bypassed) is still judged on its remnant type -- the type comes from
@@ -345,6 +358,25 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
     # Rather than emit false failures, a row that disagrees at z_run but AGREES at some other
     # metallicity node is reported as UNVERIFIABLE with that node named. A row that matches no
     # metallicity at all is still a failure.
+    # ENRICHMENT ONLY RAISES Z, so the search for an alternative metallicity must not look
+    # DOWNWARD. Gas starts at the IC floor and is enriched by winds, AGB and earlier SNe from
+    # cells already at or above it, so every star's Z_birth >= that floor. A row that matches
+    # only at a LOWER node (the Pop III row, say) is therefore a real failure, not an
+    # unverifiable one -- it was being filed as unverifiable until now. Orion, 2026-12-07.
+    #
+    # z_floor is MEASURED from the IC when a snapshot is available (ic_metallicity_floor), not
+    # assumed: a spread IC, or one whose gas sits below InitMetallicity, then widens the search
+    # instead of producing false failures. With no snapshot it falls back to z_run and the note
+    # says the floor was assumed.
+    #
+    # The two searches need different index floors because the code reads the table two ways:
+    # the remnant type SNAPS to the nearest corner (so a star just above the floor can still
+    # land on the node below the floor), while the lifetime INTERPOLATES (so its lower bracket
+    # node is reachable).
+    if z_floor is None:
+        z_floor = z_run
+    i_corner = _corner_z_index(z_floor, z_axis)
+    i_lower = _lower_z_index(z_floor, z_axis)
     zi = min(range(len(z_axis)), key=lambda i: abs(z_axis[i] - z_run))  # reporting only
     bad, unverifiable, n_forced = [], [], 0
     if pms is None:
@@ -359,8 +391,9 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
             continue
         want_rt = code_remnant_type(m, z_run, m_init, z_axis, remnant)
         if rt != want_rt:
-            alt = [zz for zz in z_axis
-                   if code_remnant_type(m, zz, m_init, z_axis, remnant) == rt]
+            alt = [zz for k, zz in enumerate(z_axis)
+                   if k >= i_corner
+                   and code_remnant_type(m, zz, m_init, z_axis, remnant) == rt]
             if alt:
                 unverifiable.append('id %d (m=%.3f): remnant type %d, the code gives %d at the '
                                     'run metallicity %.4g -- but %d at Z = %s, so this is '
@@ -369,9 +402,10 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
                                     % (int(r[C_ID]), m, rt, want_rt, z_run, rt,
                                        ', '.join('%.4g' % zz for zz in alt)))
             else:
-                bad.append('id %d (m=%.3f): remnant type %d, the code gives %d at Z = %.4g and '
-                           'no table metallicity gives %d'
-                           % (int(r[C_ID]), m, rt, want_rt, z_run, rt))
+                bad.append('id %d (m=%.3f): remnant type %d, the code gives %d at Z = %.4g, '
+                           'and no table metallicity an enriched star could reach '
+                           '(Z >= the IC floor %.4g) gives %d'
+                           % (int(r[C_ID]), m, rt, want_rt, z_run, z_floor, rt))
         if int(r[C_STATUS]) == ST_NOGAS:
             continue                      # see check_rule: a retry's lifetime column is 0 on sd
         if is_forced_row(r):
@@ -385,8 +419,9 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
             continue
         want = table_death_age(m, z_run, m_init, z_axis, life, pms)
         if abs(life_log - want) > tol_life * want:
-            alt = [zz for zz in z_axis
-                   if abs(life_log - table_death_age(m, zz, m_init, z_axis, life, pms))
+            alt = [zz for k, zz in enumerate(z_axis)
+                   if k >= i_lower
+                   and abs(life_log - table_death_age(m, zz, m_init, z_axis, life, pms))
                    <= tol_life * table_death_age(m, zz, m_init, z_axis, life, pms)]
             if alt:
                 unverifiable.append('id %d (m=%.3f): lifetime %.4e yr disagrees with the table at '
@@ -398,9 +433,11 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
                                        ', '.join('%.4g' % zz for zz in alt)))
             else:
                 bad.append('id %d (m=%.3f): lifetime %.4e yr, table gives %.4e (%.1f%% off) at '
-                           'Z = %.4g, and no table metallicity reproduces it'
+                           'Z = %.4g, and no table metallicity an enriched star could reach '
+                           '(Z >= the IC floor %.4g) reproduces it. The search tests table '
+                           'NODES only, not Z between them, which errs toward FAIL'
                            % (int(r[C_ID]), m, life_log, want,
-                              100 * abs(life_log - want) / want, z_run))
+                              100 * abs(life_log - want) / want, z_run, z_floor))
         if forced_expected:
             # TestSNTime0 forces the explosion but still logs the table lifetime, so the row is
             # not caught by is_forced_row: stella_dev's 12 Msun died at 9.93e+02 yr with
@@ -521,8 +558,66 @@ def winds_are_on(run):
     return None, None
 
 
+def ic_metallicity_floor(run):
+    """The lowest gas metallicity the run STARTED from, read from snapshot 0.
+
+    A star's birth metallicity cannot be below the minimum gas metallicity of the IC: enrichment
+    adds metals, and mixing is between cells that are already at or above it. So this is the
+    floor below which an "enriched birth Z" explanation is not available, and it is the input
+    compare_to_table needs in order not to excuse a row by a metallicity the run could never
+    have produced.
+
+    Measured rather than assumed because a uniform IC is a property of these four setups, not of
+    the code: on 2026-12-07 all four acceptance ICs read exactly uniform (cloud and tallbox
+    1.400000e-02, WLM 1.400000e-03, zoom 1.400000e-07 -- InitMetallicity x Z_sun to every digit),
+    but a zoom IC with a metallicity spread, or one whose gas sits below InitMetallicity, would
+    make the assumption produce false FAILs.
+
+    Returns (floor, how). floor is None when no snapshot can be read, and the caller then falls
+    back to the run metallicity and says in the note that the floor was assumed.
+    """
+    try:
+        import h5py
+    except ImportError:
+        return None, 'h5py not importable'
+    import glob
+    snaps = sorted(glob.glob(os.path.join(run, 'output', 'snapshot_*.hdf5')))
+    if not snaps:
+        return None, 'no snapshot in %s' % os.path.join(run, 'output')
+    try:
+        fh = h5py.File(snaps[0], 'r')
+    except Exception as exc:                                  # noqa: BLE001 - report, not raise
+        return None, 'could not open %s: %s' % (snaps[0], exc)
+    try:
+        if 'PartType0' not in fh or 'Metallicity' not in fh['PartType0']:
+            return None, '%s has no PartType0/Metallicity' % os.path.basename(snaps[0])
+        z = fh['PartType0']['Metallicity']
+        col = z[:, 0] if getattr(z, 'ndim', 1) > 1 else z[:]   # column 0 is total metal mass frac
+        lo = min(float(v) for v in col)
+    finally:
+        fh.close()
+    return lo, 'measured from %s (%d gas cells)' % (os.path.basename(snaps[0]), len(col))
+
+
+def table_verdict(bad, n_unverified, allow_unverified=False):
+    """The B-line verdict and whether it blocks the gate. Returns (label, blocks).
+
+    Pure, and separated from main() for one reason: "an unverified check is not a pass" is a
+    claim that deserves a test, and until 2026-12-07 it was only a claim. The printed line read
+    ok whenever the failure list was empty, so a run whose every row was unverifiable was
+    indistinguishable from a run whose every row was checked (Orion).
+    """
+    if bad:
+        return 'FAIL', True
+    if n_unverified and not allow_unverified:
+        return 'UNVERIFIED', True
+    if n_unverified:
+        return 'ok?  ', False          # --allow-unverified: declared, so it passes, with a mark
+    return 'ok  ', False
+
+
 def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0e4,
-                        forced_expected=False, winds_on=True):
+                        forced_expected=False, winds_on=True, z_floor=None, floor_how=None):
     """B: load the run's own tables, then compare. Only the load needs h5py."""
     try:
         import h5py
@@ -550,18 +645,23 @@ def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0
     z_run = z_solar * z_sun          # InitMetallicity is in solar units; the table states Z_sun
     bad, zi, n_forced, unverifiable = compare_to_table(rows, z_axis, m_init, remnant, life,
                                                        z_run, pms, tol_life, step_yr,
-                                                       forced_expected)
+                                                       forced_expected, z_floor=z_floor)
     notes = table_energy_notes(rows, table_energy)
     # The Z_birth assumption is stated on EVERY run, pass or fail: it is the one input this
     # checker cannot read from the log (Orion, 2026-12-07).
     notes = list(notes) + [
         'ASSUMES Z_birth = InitMetallicity = %.4g for every star. The code uses each star\'s own '
         'SingleStars.Z_birth[s] and SNinfo.txt does not log it, so rows from enriched gas are '
-        'judged here at the wrong metallicity.' % z_run]
+        'judged here at the wrong metallicity.' % z_run,
+        'Metallicity floor for the enrichment argument: %.4g (%s). Enrichment only RAISES Z, so '
+        'a row that agrees only BELOW this floor is a failure, not an unverifiable row.'
+        % (z_run if z_floor is None else z_floor,
+           floor_how or 'ASSUMED equal to the run metallicity: no snapshot was read')]
     if unverifiable:
         notes.append('%d row(s) UNVERIFIABLE: they disagree at the run metallicity but agree at '
-                     'another table metallicity, which is what an enriched birth Z looks like. '
-                     'They are NOT counted as failures and NOT counted as passes.'
+                     'a REACHABLE higher table metallicity, which is what an enriched birth Z '
+                     'looks like. They are NOT failures and NOT passes: the verdict line reads '
+                     'UNVERIFIED, which does not pass the gate without --allow-unverified.'
                      % len(unverifiable))
         notes.extend('  ' + u for u in unverifiable)
     if pre is not None and rem is not None:
@@ -588,7 +688,7 @@ def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0
                 % (n_forced, len(rows))
         if not forced_expected:
             note += ' -- NOT DECLARED'
-    return bad, (note, notes, ejecta)
+    return bad, (note, notes, ejecta, len(unverifiable))
 
 
 def check_ledger(rows, records, erg, tol=1.0e-4):
@@ -705,6 +805,12 @@ def main():
     ap.add_argument('--allow-table-skip', action='store_true',
                     help='let a missing h5py or unreadable table print SKIP and still pass. '
                          'Off by default: a check that did not run is not a check that passed.')
+    ap.add_argument('--allow-unverified', action='store_true',
+                    help='let rows that can only be explained by an unlogged enriched birth Z '
+                         'pass the table check instead of reading UNVERIFIED. Off by default: '
+                         'an unverified check is not a check that passed. Set it only for a run '
+                         'DECLARED to have no enrichment before its first SN -- and note that '
+                         'for such a run the rows are really failures, which is stricter still.')
     ap.add_argument('--strict-table-energy', action='store_true',
                     help="fail when a booked energy differs from the table's own E_*_erg")
     args = ap.parse_args()
@@ -797,9 +903,14 @@ def main():
     else:
         print('        winds %s (GALSF_RESOLVEDISM_WINDS in %s)'
               % ('on' if winds else 'OFF', winds_src))
+    z_floor, floor_how = ic_metallicity_floor(args.run)
+    print('        Z floor  %s'
+          % ('%.6g  (%s)' % (z_floor, floor_how) if z_floor is not None
+             else 'not measured (%s) -- assuming the run metallicity' % floor_how))
     tbl = check_against_table(rows, tables, z_solar, args.tol_lifetime,
                               forced_expected=args.forced_sn,
-                              winds_on=True if winds is None else winds)
+                              winds_on=True if winds is None else winds,
+                              z_floor=z_floor, floor_how=floor_how)
     if tbl[0] is None:
         print('B  table    %s      %s'
               % ('SKIP' if args.allow_table_skip else 'FAIL', tbl[1]))
@@ -809,8 +920,21 @@ def main():
             # exited 0 -- the check rule 15 calls the strongest evidence the table path is right.
             extra_fail += 1
     else:
-        note, overrides, ejecta = tbl[1]
-        print('B  table    %s      %s' % ('FAIL' if tbl[0] else 'ok  ', note))
+        note, overrides, ejecta, n_unver = tbl[1]
+        # AN UNVERIFIED CHECK IS NOT A PASS. Until 2026-12-07 this line printed "ok" whenever the
+        # failure list was empty, so a run in which EVERY row was unverifiable read exactly like a
+        # run in which every row was checked -- a bar resting on the unproven premise that the
+        # mismatch came from an enriched birth Z (Orion). The state is now its own verdict and,
+        # by default, does not pass: --allow-unverified downgrades it to a note for a run that is
+        # DECLARED to have no enrichment before its first SN.
+        tbl_verdict, tbl_blocks = table_verdict(tbl[0], n_unver, args.allow_unverified)
+        if n_unver:
+            note = '%s [%d of %d rows UNVERIFIED]' % (note, n_unver, len(rows))
+        print('B  table    %s      %s' % (tbl_verdict, note))
+        if tbl_blocks and not tbl[0]:
+            # UNVERIFIED: blocks the gate without claiming the rows are wrong. The FAIL case is
+            # already counted through failures += len(tbl[0]) below.
+            extra_fail += 1
         for line in tbl[0]:
             print('     %s' % line)
         failures += len(tbl[0])

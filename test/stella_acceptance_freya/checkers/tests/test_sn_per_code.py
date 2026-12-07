@@ -998,6 +998,8 @@ class BirthMetallicityAndRemnantCorner(unittest.TestCase):
     M_SPLIT = [60.0, 70.0]
     # remnant_type differs between the two metallicity rows, as release2_805dc67 does at M = 65/70
     REM_SPLIT = [[4, 4], [3, 3]]
+    # shape-only: the rows used with it are forced (lifetime bypassed), so no lifetime is judged
+    LIFE_SPLIT = [[1.0e7, 1.0e7], [1.0e7, 1.0e7]]
 
     def test_nearest_corner_is_taken_in_log_Z_not_linear_Z(self):
         # linear: (0.007-0.006)/0.002 = 0.500, NOT > 0.5 -> would pick Z = 0.006 -> type 4
@@ -1021,7 +1023,8 @@ class BirthMetallicityAndRemnantCorner(unittest.TestCase):
         r = row(mstar=20.0, remnant=6, life=8.999416e+06, age=8.999416e+06)
         bad, _, _, unv = S.compare_to_table([r], Z_AXIS, M_INIT, REMNANT, LIFE, 0.014)
         self.assertEqual(len(unv), 0, 'type 6 is nowhere in the table: not unverifiable')
-        self.assertTrue(any('no table metallicity gives 6' in b for b in bad), bad)
+        self.assertTrue(any('no table metallicity an enriched star could reach' in b
+                            and 'gives 6' in b for b in bad), bad)
 
     def test_a_lifetime_from_another_metallicity_is_unverifiable_not_failed(self):
         # a 20 Msun star logged with the Z = 0.017 lifetime while the run says Z = 0.014
@@ -1036,7 +1039,74 @@ class BirthMetallicityAndRemnantCorner(unittest.TestCase):
         r = row(mstar=20.0, remnant=2, life=5.0e+06, age=5.0e+06)
         bad, _, _, unv = S.compare_to_table([r], Z_AXIS, M_INIT, REMNANT, LIFE, 0.014)
         self.assertEqual(len(unv), 0)
-        self.assertTrue(any('no table metallicity reproduces it' in b for b in bad), bad)
+        self.assertTrue(any('reproduces it' in b for b in bad), bad)
+
+    # ------------------------------------------------------------------ Orion, 2026-12-07 (2):
+    # the alternative-Z search must not look BELOW the floor, and an unverified check is not a
+    # pass. Z_AXIS = [0.010, 0.014, 0.017]; a run at 0.014 cannot produce a star at 0.010.
+
+    def test_a_lifetime_matching_only_a_LOWER_metallicity_is_a_failure(self):
+        # 20 Msun at Z = 0.010 lives 9.122012e+06; the run is at 0.014. Enrichment raises Z, so
+        # no star in this run can have been born at 0.010 -- the row is a real failure. Before
+        # the fix the search scanned every node and filed it as unverifiable.
+        r = row(mstar=20.0, remnant=2, life=LIFE[0][5], age=LIFE[0][5])
+        bad, _, _, unv = S.compare_to_table([r], Z_AXIS, M_INIT, REMNANT, LIFE, 0.014)
+        self.assertEqual(len(unv), 0, 'a lower metallicity is not reachable by enrichment: %s' % unv)
+        self.assertEqual(len(bad), 1, bad)
+        self.assertIn('IC floor', bad[0])
+
+    def test_a_HIGHER_metallicity_is_still_reachable_and_unverifiable(self):
+        # the other direction must be untouched: 0.017 > 0.014 is what enrichment produces
+        r = row(mstar=20.0, remnant=2, life=LIFE[2][5], age=LIFE[2][5])
+        bad, _, _, unv = S.compare_to_table([r], Z_AXIS, M_INIT, REMNANT, LIFE, 0.014)
+        self.assertEqual(len(bad), 0, bad)
+        self.assertEqual(len(unv), 1, unv)
+        self.assertIn('0.017', unv[0])
+
+    def test_a_measured_floor_BELOW_the_run_Z_widens_the_search_again(self):
+        # a spread IC, or one whose gas sits below InitMetallicity: the floor is measured, so
+        # 0.010 becomes reachable and the same row is unverifiable rather than failed. This is
+        # why the floor is read from snapshot 0 instead of assumed equal to the run metallicity.
+        r = row(mstar=20.0, remnant=2, life=LIFE[0][5], age=LIFE[0][5])
+        bad, _, _, unv = S.compare_to_table([r], Z_AXIS, M_INIT, REMNANT, LIFE, 0.014,
+                                            z_floor=0.010)
+        self.assertEqual(len(bad), 0, bad)
+        self.assertEqual(len(unv), 1, unv)
+
+    def test_the_remnant_search_also_refuses_to_look_below_the_floor(self):
+        # REM_SPLIT gives type 4 only at Z = 0.006, below a run at 0.008
+        bad, _, _, unv = S.compare_to_table(
+            [row(mstar=65.0, remnant=4, life=0.0, age=0.0)],
+            self.Z_SPLIT, self.M_SPLIT, self.REM_SPLIT, self.LIFE_SPLIT, 0.008,
+            forced_expected=True)
+        self.assertEqual(len(unv), 0, unv)
+        self.assertTrue(any('IC floor' in b and 'gives 4' in b for b in bad), bad)
+        # and with the floor measured at 0.006 it is reachable again
+        bad2, _, _, unv2 = S.compare_to_table(
+            [row(mstar=65.0, remnant=4, life=0.0, age=0.0)],
+            self.Z_SPLIT, self.M_SPLIT, self.REM_SPLIT, self.LIFE_SPLIT, 0.008,
+            forced_expected=True, z_floor=0.006)
+        self.assertEqual(len(bad2), 0, bad2)
+        self.assertEqual(len(unv2), 1, unv2)
+
+    def test_an_unverified_check_is_not_a_pass(self):
+        self.assertEqual(S.table_verdict([], 0), ('ok  ', False))
+        self.assertEqual(S.table_verdict(['a failure'], 0), ('FAIL', True))
+        # the regression: empty failure list + unverifiable rows used to print ok
+        label, blocks = S.table_verdict([], 3)
+        self.assertEqual(label, 'UNVERIFIED')
+        self.assertTrue(blocks, 'an unverified table check must not pass the gate')
+        # a FAIL is still a FAIL when rows are also unverifiable
+        self.assertEqual(S.table_verdict(['a failure'], 3), ('FAIL', True))
+        # --allow-unverified is the declared escape, and it still marks the line
+        label, blocks = S.table_verdict([], 3, allow_unverified=True)
+        self.assertFalse(blocks)
+        self.assertNotEqual(label.strip(), 'ok')
+
+    def test_the_metallicity_floor_is_read_or_honestly_refused(self):
+        floor, how = S.ic_metallicity_floor('/freya/ptmp/mpa/uli/stella/does/not/exist')
+        self.assertIsNone(floor)
+        self.assertTrue('h5py not importable' in how or 'no snapshot' in how, how)
 
     def test_the_run_metallicity_row_still_passes_cleanly(self):
         r = row(mstar=20.0, remnant=2, life=8.999416e+06, age=8.999416e+06)
