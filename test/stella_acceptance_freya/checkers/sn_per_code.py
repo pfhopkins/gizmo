@@ -371,7 +371,7 @@ def table_ejecta_mass(m, z, m_init, z_axis, pre, rem, winds_on=True):
 
 def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
                       forced_expected=False, winds_on=True, fnodes=None, remnant=None,
-                      slack=1.0e-3, wind_total=None):
+                      slack=1.0e-3, wind_total=None, birth_masses=None):
     """B'', the ejecta mass against the formula the CODE uses. Returns (findings, n, n_skipped).
 
     REWRITTEN 2026-12-07. This checked M_preSN - remnant_mass, plain-bilinear. The code computes
@@ -467,10 +467,16 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
         # id 1969466 to 0.000%, against 0.42% and 2.19% before. The tables are exactly
         # self-consistent at the nodes (M_init - elem_ej_wind_total == M_preSN to machine
         # precision across the whole grid), so the difference is purely the interpolation path.
+        # m (SNinfo column 8) is the star's DRAWN mass and stays the table identity: every
+        # lookup above uses it. The MASS BUDGET is the particle's, so the birth mass for the
+        # closure is slot 4 when a snapshot supplies it. Using the drawn mass here is what made
+        # this check report a 0.26% defect on a correct run.
+        m_birth = (birth_masses or {}).get(int(r[C_ID]))
+        m_base = m_birth if m_birth and m_birth > 0 else m
         if not winds_on:
-            m_death = m
+            m_death = m_base
         elif wind_total is not None:
-            m_death = m - interp2d(m, z_run, m_init, z_axis, wind_total)
+            m_death = m_base - interp2d(m, z_run, m_init, z_axis, wind_total)
         else:
             m_death = m_pre        # no wind table: the node-consistent proxy, less exact
         want = norm * fsum * m_death
@@ -489,7 +495,8 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
         # The bracket is one-sided in meaning: an UNFLUSHED wind residual leaves the star
         # HEAVIER than the full flush, never lighter, so implied > m_death is explainable and
         # implied < m_death is not. The upper end is the birth mass, which no star can exceed.
-        lo, hi = min(m_death, m) * (1.0 - slack), max(m_death, m) * (1.0 + slack)
+        lo, hi = (min(m_death, m_base) * (1.0 - slack),
+                  max(m_death, m_base) * (1.0 + slack))
         if winds_on and wind_total is None:
             # M_death came from the node-interpolated M_preSN rather than the star's own wind,
             # and that proxy was itself worth 0.42% and 2.19% on measured rows. A miss against
@@ -638,15 +645,15 @@ def compare_to_table(rows, z_axis, m_init, remnant, life, z_run, pms=None,
                                     'Z = %s -- consistent with an enriched birth Z that '
                                     'SNinfo.txt does not log'
                                     % (int(r[C_ID]), m, life_log, z_run, want,
-                                       100 * abs(life_log - want) / want,
+                                       abs(life_log - want) / want,
                                        ', '.join('%.4g' % zz for zz in alt)))
             else:
-                bad.append('id %d (m=%.3f): lifetime %.4e yr, table gives %.4e (%.1f%% off) at '
+                bad.append('id %d (m=%.3f): lifetime %.4e yr, table gives %.4e (rel %.3e) at '
                            'Z = %.4g, and no table metallicity an enriched star could reach '
                            '(Z >= the IC floor %.4g) reproduces it. The search tests table '
                            'NODES only, not Z between them, which errs toward FAIL'
                            % (int(r[C_ID]), m, life_log, want,
-                              100 * abs(life_log - want) / want, z_run, z_floor))
+                              abs(life_log - want) / want, z_run, z_floor))
         if forced_expected:
             # TestSNTime0 forces the explosion but still logs the table lifetime, so the row is
             # not caught by is_forced_row: stella_dev's 12 Msun died at 9.93e+02 yr with
@@ -814,52 +821,82 @@ def winds_are_on(run):
     return None, None
 
 
-def row_birth_metallicities(run):
-    """Each SN row's ACTUAL birth metallicity, joined from a snapshot. Returns (dict, how).
+def join_rows_to_particles(run, rows):
+    """Join each SNinfo row to ITS star particle entry. Returns ({id: (M_birth, Z_birth)}, how).
 
-    THE ASSUMPTION THIS REMOVES WAS THE GATE'S LARGEST. SNinfo does not log Z_birth, so every
-    row was judged at the run's InitMetallicity while the code uses each star's own
-    SingleStars.Z_birth[s]. But the snapshots already carry it: io.cc:5235 writes
-    PartType4/BirthMetallicity under GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL, and SNinfo
-    column 7 is the particle ID, so the two join directly. Measured on the live WLM run
-    2026-12-07: all 4 SN ids matched in snapshot_005 and every one reads 1.400000e-03 exactly,
-    so for that run the old assumption was true -- now measured instead of assumed.
+    PARTICLE IDs ARE NOT UNIQUE IN PartType4, and that is a trap rather than a detail. Splitting
+    gives children that share a base ID and differ only in ParticleChildIDsNumber and
+    ParticleIDGenerationNumber: in WLM snapshot_004, 133 of 242 distinct IDs appear more than
+    once, and id 5562720 appears twice -- once with SampleIMFStellarMasses[0] = 13.979975 (the
+    star SNinfo logged) and once with 0.098699 (a different child). Taking the first match, or
+    the last, picks the wrong one about as often as the right one. An earlier version of this
+    join built a dict keyed on ID alone, kept whichever entry came last, and produced an
+    M_death of 0.0117 Msun for a 13.98 Msun star.
 
-    The value is per star PARTICLE, and a particle holds up to N_STELLAR_MASS sampled stars that
-    share its birth metallicity, so it is the right quantity for every row the particle fires.
+    THE DISAMBIGUATOR IS THE DRAWN MASS. SNinfo column 8 is MstarSampleIMF[0], so the row and
+    the particle entry agree on it to print precision; nothing else in the row identifies which
+    child fired. The entry is also required to come from a snapshot at or before the row's death
+    time, because slot 0 is reused afterwards: WLM id 2703352 reads 1.011 Msun in a later
+    snapshot, long after its 22.066 Msun star exploded.
 
-    The LATEST snapshot with star particles is used, because particles accumulate: snapshot_004
-    matched 3 of 4 rows and snapshot_005 matched 4 of 4. A row whose particle is in no snapshot
-    keeps the run metallicity, and the note says how many rows were matched.
+    Returns, per row id, the particle's birth mass in Msun (slot 4, the wind closure reference,
+    resolvedism_imf_sampling.cc:158) and its birth metallicity (io.cc:5235). Both come from the
+    SAME entry, so they cannot disagree about which child they describe.
     """
     try:
         import h5py
     except ImportError:
         return {}, 'h5py not importable'
     import glob
-    snaps = sorted(glob.glob(os.path.join(run, 'output', 'snapshot_*.hdf5')))
-    for path in reversed(snaps):
+    want = {}
+    for r in rows:
+        want.setdefault(int(r[C_ID]), []).append((float(r[C_MSTAR]), float(r[C_T])))
+    out, used = {}, []
+    for path in sorted(glob.glob(os.path.join(run, 'output', 'snapshot_*.hdf5'))):
         try:
             fh = h5py.File(path, 'r')
-        except Exception:                              # noqa: BLE001 - try the next one
+        except Exception:                              # noqa: BLE001 - skip an unreadable one
             continue
         try:
             if 'PartType4' not in fh:
                 continue
             grp = fh['PartType4']
-            if 'BirthMetallicity' not in grp or 'ParticleIDs' not in grp:
+            if 'SampleIMFStellarMasses' not in grp or 'ParticleIDs' not in grp:
                 continue
+            sm = grp['SampleIMFStellarMasses']
+            if getattr(sm, 'ndim', 1) < 2 or sm.shape[1] < 5:
+                continue                               # N_STELLAR_MASS < 5: no slot 4 to read
+            t = float(fh['Header'].attrs['Time']) if 'Time' in fh['Header'].attrs else None
             ids = grp['ParticleIDs'][:]
-            zb = grp['BirthMetallicity']
-            col = zb[:, 0] if getattr(zb, 'ndim', 1) > 1 else zb[:]
-            out = {}
+            arr = sm[:, :]
+            zb = grp['BirthMetallicity'] if 'BirthMetallicity' in grp else None
+            zcol = None
+            if zb is not None:
+                zcol = zb[:, 0] if getattr(zb, 'ndim', 1) > 1 else zb[:]
+            hit = False
             for k in range(len(ids)):
-                out[int(ids[k])] = float(col[k])
-            return out, 'joined on ParticleIDs from %s (%d star particles)' % (
-                os.path.basename(path), len(ids))
+                pid = int(ids[k])
+                if pid not in want:
+                    continue
+                for m_star, t_death in want[pid]:
+                    if t is not None and t > t_death:
+                        continue                       # after this row's death: slot 0 reused
+                    drawn = float(arr[k][0])
+                    if drawn <= 0 or abs(drawn - m_star) > 1.0e-3 * max(m_star, 1.0e-30):
+                        continue                       # a different child of the same ID
+                    birth = float(arr[k][4]) * 1.0e10  # code mass unit -> Msun
+                    out[pid] = (birth if birth > 0 else None,
+                                float(zcol[k]) if zcol is not None else None)
+                    hit = True
+            if hit and os.path.basename(path) not in used:
+                used.append(os.path.basename(path))
         finally:
             fh.close()
-    return {}, 'no snapshot carries PartType4/BirthMetallicity'
+    if not out:
+        return {}, ('no snapshot at or before the death times carries a matching '
+                    'PartType4 entry (ID + drawn mass)')
+    return out, ('matched on ID + drawn mass from %s, at or before each death time'
+                 % ', '.join(used[-3:]))
 
 
 def ic_metallicity_floor(run):
@@ -922,7 +959,7 @@ def table_verdict(bad, n_unverified, allow_unverified=False):
 
 def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0e4,
                         forced_expected=False, winds_on=True, z_floor=None, floor_how=None,
-                        zbirth=None, zbirth_how=None):
+                        zbirth=None, zbirth_how=None, birth_masses=None):
     """B: load the run's own tables, then compare. Only the load needs h5py."""
     try:
         import h5py
@@ -1019,7 +1056,8 @@ def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0
                                                    forced_expected=forced_expected,
                                                    winds_on=bool(winds_on),
                                                    fnodes=fnodes, remnant=remnant,
-                                                   wind_total=wind_sum)
+                                                   wind_total=wind_sum,
+                                                   birth_masses=birth_masses)
         ej_fail = [m for kind, m in ej_find if kind == 'fail']
         ej_unver = [m for kind, m in ej_find if kind == 'unverified']
         ejecta = ('%d of %d rows against norm * sum(f) * M_death, the code\'s own form '
@@ -1272,8 +1310,13 @@ def main():
     elif step_yr is None:
         step_yr, step_how = 1.0e4, 'FALLBACK 1e4 yr -- NOT measured (%s)' % step_how
     print('        dt bound %.4g yr  (%s)' % (step_yr, step_how))
-    zbirth, zbirth_how = row_birth_metallicities(args.run)
-    print('        Z_birth  %s' % zbirth_how)
+    joined, join_how = join_rows_to_particles(args.run, rows)
+    birth_masses = {k: v[0] for k, v in joined.items() if v[0]}
+    zbirth = {k: v[1] for k, v in joined.items() if v[1]}
+    print('        particle join  %d of %d rows; %s' % (len(joined), len(rows), join_how))
+    print('        M_birth %d rows, Z_birth %d rows (same entry, so they cannot disagree)'
+          % (len(birth_masses), len(zbirth)))
+    zbirth_how = join_how
     z_floor, floor_how = ic_metallicity_floor(args.run)
     print('        Z floor  %s'
           % ('%.6g  (%s)' % (z_floor, floor_how) if z_floor is not None
@@ -1282,7 +1325,8 @@ def main():
                               forced_expected=args.forced_sn,
                               winds_on=True if winds is None else winds,
                               z_floor=z_floor, floor_how=floor_how,
-                              zbirth=zbirth, zbirth_how=zbirth_how)
+                              zbirth=zbirth, zbirth_how=zbirth_how,
+                              birth_masses=birth_masses)
     if tbl[0] is None:
         print('B  table    %s      %s'
               % ('SKIP' if args.allow_table_skip else 'FAIL', tbl[1]))
