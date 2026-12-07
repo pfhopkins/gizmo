@@ -12,6 +12,12 @@
 
 #include "../system/tags.h"
 
+#if defined(__has_include)
+#if __has_include(<cray_version.h>)
+#include <cray_version.h>
+#endif
+#endif
+
 void gizmo_fatal_hard_exit_reviewed(int code, const char *msg,
                                     const char *file, int line, const char *func);
 
@@ -217,6 +223,9 @@ int ModeDSegmentStream::reserve(int ntask)
     try {
         next_query_from_.reserve(n); next_reply_from_.reserve(n);
         next_query_to_.reserve(n); next_reply_to_.reserve(n);
+#if !defined(CRAY_MPICH_VERSION)
+        receiving_query_from_.reserve(n); receiving_reply_from_.reserve(n);
+#endif
     } catch(const std::bad_alloc &) {return 1;}
     return 0;
 }
@@ -226,6 +235,9 @@ void ModeDSegmentStream::release_storage()
     core.release_storage();
     std::vector<int>().swap(next_query_from_); std::vector<int>().swap(next_reply_from_);
     std::vector<int>().swap(next_query_to_); std::vector<int>().swap(next_reply_to_);
+#if !defined(CRAY_MPICH_VERSION)
+    std::vector<int>().swap(receiving_query_from_); std::vector<int>().swap(receiving_reply_from_);
+#endif
 }
 
 void ModeDSegmentStream::attach(char *const base[ROLES], size_t slot_bytes)
@@ -263,6 +275,10 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
     const int nt = NTask;
     next_query_from_.assign(nt, 0); next_reply_from_.assign(nt, 0);
     next_query_to_.assign(nt, 0); next_reply_to_.assign(nt, 0);
+#if !defined(CRAY_MPICH_VERSION)
+    receiving_query_from_.assign(nt, 0); receiving_reply_from_.assign(nt, 0);
+    probe_start_[0] = probe_start_[1] = (ThisTask + 1) % nt;
+#endif
     int anomaly = 0;
     for(int p = 0; p < nt; p++) {
         if(p == ThisTask) {continue;}
@@ -279,14 +295,18 @@ int ModeDSegmentStream::begin_round(int round, const int *counts_to_peer, int se
     return 0;
 }
 
-/* Pre-post MPI_Irecv(MPI_ANY_SOURCE, tag) into every free inbound slot until every segment
- * expected this round has a posted receive.  Each tag (TAG_MODE_D_QUERY_SEGMENT /
- * TAG_MODE_D_REPLY_SEGMENT, >= TAG_MODE_B_BASE = 300) is private to ModeDSegmentStream.
- * Pre-posting avoids the Cray MPICH / Slingshot-11 ofi/cxi rendezvous deadlock where
- * MPI_Improbe + MPI_Imrecv can spin with arrived=0 after a remote MPI_Isend has completed. */
+/* Post receives into free inbound slots.
+ * On Cray MPICH (Slingshot-11 ofi/cxi), pre-post MPI_Irecv(MPI_ANY_SOURCE, tag)
+ * because probing unposted inter-node rendezvous segments with MPI_Improbe +
+ * MPI_Imrecv can spin indefinitely with arrived=0 after the sender completes
+ * MPI_Isend.  Tags TAG_MODE_D_QUERY_SEGMENT / TAG_MODE_D_REPLY_SEGMENT (>= 300)
+ * are private to ModeDSegmentStream.
+ * On other MPI stacks, retain explicit-source MPI_Improbe + MPI_Imrecv in
+ * rotation across peers that still owe a segment. */
 void ModeDSegmentStream::post_receives(int role, int expected_total)
 {
     const int tag = (role == QUERIES_IN) ? TAG_MODE_D_QUERY_SEGMENT : TAG_MODE_D_REPLY_SEGMENT;
+#if defined(CRAY_MPICH_VERSION)
     for(int k = 0; k < SLOTS && posted_[role] < expected_total; k++) {
         Slot &s = slots_[role][k];
         if(s.state != 0) {continue;}
@@ -294,6 +314,28 @@ void ModeDSegmentStream::post_receives(int role, int expected_total)
                   MPI_ANY_SOURCE, tag, MPI_COMM_WORLD, &s.req);
         s.state = 1; posted_[role]++;
     }
+#else
+    std::vector<int> &received_from = (role == QUERIES_IN) ? receiving_query_from_ : receiving_reply_from_;
+    int &next = (role == QUERIES_IN) ? probe_start_[0] : probe_start_[1];
+    const int nt = NTask;
+    int k = 0, visits = 0;
+    for(int step = 0; step < nt && visits < SLOTS && posted_[role] < expected_total; step++) {
+        while(k < SLOTS && slots_[role][k].state != 0) {k++;}
+        if(k == SLOTS) {break;}   /* no free slot */
+        const int p = next; next = (next + 1) % nt;
+        if(p == ThisTask) {continue;}
+        const int owed = (role == QUERIES_IN) ? segments_from(p) : segments_to(p);
+        if(received_from[p] >= owed) {continue;}
+        visits++;
+        int arrived = 0; MPI_Message msg = MPI_MESSAGE_NULL; MPI_Status st;
+        MPI_Improbe(p, tag, MPI_COMM_WORLD, &arrived, &msg, &st);
+        if(!arrived) {continue;}
+        Slot &s = slots_[role][k];
+        MPI_Imrecv(base_[role] + (size_t) k * slot_bytes_, (int) slot_bytes_, MPI_BYTE, &msg, &s.req);
+        s.state = 1; posted_[role]++; received_from[p]++;
+        next = p;   /* the same sender may have more waiting */
+    }
+#endif
 }
 
 void ModeDSegmentStream::progress()

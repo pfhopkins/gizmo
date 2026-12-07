@@ -139,12 +139,12 @@ void bounded_peer_exchange_reply_count_mismatch(int peer, size_t have, int want)
  * completes ahead of its predecessor is simply held until the predecessor is taken; the hold is bounded by the
  * slot count).  Segments to one destination are sent in increasing index, which is what makes that bound hold.
  *
- * Liveness: receives of both kinds are pre-posted whenever a slot is free, never conditioned on anything this
- * rank still has to send, so every message any rank sends finds a home once its receiver has done local work;
- * the caller must likewise never make taking a received query wait on an outbound send.  Pre-posted MPI_Irecv
- * (rather than MPI_Improbe + MPI_Imrecv) is required on Cray MPICH / Slingshot-11 ofi/cxi, where probing for an
- * unposted inter-node rendezvous segment into host-pinned staging memory can return arrived=0 indefinitely even
- * after the sender has completed its MPI_Isend.
+ * Liveness: free inbound slots stay open for any peer's arrived segment, never conditioned on anything this rank
+ * still has to send, so every message any rank sends finds a home once its receiver has done local work; the
+ * caller must likewise never make taking a received query wait on an outbound send.  On Cray MPICH (Slingshot-11
+ * ofi/cxi), inbound slots pre-post MPI_Irecv(MPI_ANY_SOURCE) because MPI_Improbe + MPI_Imrecv can spin with
+ * arrived=0 indefinitely after a remote MPI_Isend has completed; on other MPI stacks, owing peers are probed by
+ * explicit source (MPI_Improbe + MPI_Imrecv) in rotation.
  *
  * A segment whose length is impossible (not a header plus whole records) is a broken protocol and stops hard; one
  * whose header disagrees with what is expected is handed over marked erroneous, so the caller can answer it and
@@ -204,6 +204,8 @@ private:
     int    taken_[ROLES]    = {0, 0, 0, 0};   /* inbound segments handed to the caller */
     std::vector<int> next_query_from_, next_reply_from_;   /* per sender: the index to hand over next */
     std::vector<int> next_query_to_, next_reply_to_;       /* per destination: the index to send next */
+    std::vector<int> receiving_query_from_, receiving_reply_from_;   /* per sender: segments received/receiving (non-Cray Improbe path) */
+    int    probe_start_[2] = {0, 0};                       /* queries, replies: next peer to probe (non-Cray Improbe path) */
 };
 
 template <typename TQuery, typename TReply>
