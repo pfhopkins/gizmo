@@ -5,6 +5,7 @@
 #include <mpi.h>
 #include <stdio.h>
 #include <math.h>
+#include "../../declarations/gpu_all_mirror.h"   /* MUST precede allvars.h */
 #include "../../declarations/allvars.h"
 #include "../../core/proto.h"
 
@@ -18,16 +19,19 @@ typedef hbt_kokkos_backend<hbt_gizmo_pair_potential, Kokkos::DefaultExecutionSpa
 
 void hbt_gizmo_kokkos_backend::tree_sum(const hbt_tree_view &t, long nsrc, const double *xt, const double *ht, const long *self, long ntgt, double theta2, double *res) const
 {
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     hbt_gizmo_backend_impl b; b.tree_sum(t, nsrc, xt, ht, self, ntgt, theta2, res);
 }
 
 void hbt_gizmo_kokkos_backend::direct_sum(const double *sx, const double *sm, const double *sh, const long *sid, long nsrc, const double *xt, const double *ht, const long *self, long ntgt, double box, double *res) const
 {
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     hbt_gizmo_backend_impl b; b.direct_sum(sx, sm, sh, sid, nsrc, xt, ht, self, ntgt, box, res);
 }
 
 long hbt_gizmo_kokkos_backend::energies(const double *pos, const double *vel, const double *utherm, const double *pot, long n, const double *cm, const double *vcm, const hbt_unbind_params &par, double *energy) const
 {
+    GIZMO_GPU_ENSURE_ALL_FRESH();
     hbt_gizmo_backend_impl b; return b.energies(pos, vel, utherm, pot, n, cm, vcm, par, energy);
 }
 
