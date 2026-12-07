@@ -1,0 +1,32 @@
+# id nH[cm^-3] T[K] Zsol G0[Habing] fH2 dx[pc]
+# per group (id // 100): the first case is the reference, a cell small enough to be optically thin to its own opacity
+# cosmic-ray heating only, n_H 1e9, 200 K
+100 1e9 200 1 0 1 1e-4
+101 1e9 200 1 0 1 0.125
+102 1e9 200 1 0 1 0.25
+103 1e9 200 1 0 1 0.5
+# cosmic-ray heating only, n_H 1e9, 50 K
+200 1e9 50 1 0 1 1e-4
+201 1e9 50 1 0 1 0.125
+202 1e9 50 1 0 1 0.25
+203 1e9 50 1 0 1 0.5
+# cosmic-ray and photoelectric heating, n_H 1e9, 200 K, G0 = 1e3
+300 1e9 200 1 1e3 1 1e-4
+301 1e9 200 1 1e3 1 0.125
+302 1e9 200 1 1e3 1 0.25
+303 1e9 200 1 1e3 1 0.5
+# cosmic-ray heating only, n_H 1e11, 100 K
+400 1e11 100 1 0 1 1e-6
+401 1e11 100 1 0 1 0.00125
+402 1e11 100 1 0 1 0.0025
+403 1e11 100 1 0 1 0.005
+# cosmic-ray heating only, n_H 1e9, 2000 K: dust sublimated, no gas-dust coupling
+500 1e9 2000 1 0 1 1e-4
+501 1e9 2000 1 0 1 0.125
+502 1e9 2000 1 0 1 0.25
+503 1e9 2000 1 0 1 0.5
+# cosmic-ray heating only, n_H 1e7, 100 K
+600 1e7 100 1 0 1 1e-2
+601 1e7 100 1 0 1 12.5
+602 1e7 100 1 0 1 25
+603 1e7 100 1 0 1 50

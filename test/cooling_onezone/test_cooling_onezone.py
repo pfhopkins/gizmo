@@ -197,7 +197,8 @@ def test_line_bath_of_diluted_greybody_is_energy_density_temperature():
 def test_line_bath_of_blackbody_is_its_temperature():
     cases = [(1e3, Trad, 1.0) for Trad in (10.0, 20.0, 100.0)]
     Tb, expected = _line_bath(cases)
-    assert np.all(np.abs(Tb / expected - 1) < 1e-3), "line-cooling bath / blackbody temperature = %s" % np.round(Tb / expected, 4)
+    # to roundoff: a bath 2e-5 below the band's temperature, from a mismatched radiation constant, lets the lines cool gas in equilibrium with the band
+    assert np.all(np.abs(Tb / expected - 1) < 1e-6), "line-cooling bath / blackbody temperature - 1 = %s" % (Tb / expected - 1)
 
 
 def test_line_bath_adds_cmb_where_band_lacks_it():

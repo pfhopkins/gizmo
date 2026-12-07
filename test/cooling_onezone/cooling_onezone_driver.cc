@@ -213,7 +213,7 @@ int main(int argc, char **argv)
         else if(!strcmp(mode, "bath"))
         {
 #if defined(RT_INFRARED)
-            const double Trad = T, W = dt, a_rad_eV = 7.5657e-15 / ELECTRONVOLT_IN_ERGS; /* radiation constant [eV cm^-3 K^-4] */
+            const double Trad = T, W = dt, a_rad_eV = 4.*5.67e-5/C_LIGHT_CGS / ELECTRONVOLT_IN_ERGS; /* radiation constant as the IR band's emission uses it [eV cm^-3 K^-4] */
             const double u_IR = W * a_rad_eV * pow(Trad, 4), vol = pp[0].Mass / rho_code;
             cell[0].Rad_E_gamma[RT_FREQ_BIN_INFRARED] = cell[0].Rad_E_gamma_Pred[RT_FREQ_BIN_INFRARED] = u_IR * ELECTRONVOLT_IN_ERGS / UNIT_PRESSURE_IN_CGS * vol;
             cell[0].Radiation_Temperature = Trad;

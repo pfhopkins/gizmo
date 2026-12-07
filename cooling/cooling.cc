@@ -338,7 +338,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         rt_diag_sc(RT_DIAG_SC_DTIE_CODE, rt_diag_dtie_code_dt); rt_diag_sc(RT_DIAG_SC_THICK, (cr.q_post - cr.q_pre)*gasfact);
         rt_diag_sc(RT_DIAG_SC_MOL, -cr.mol*gasfact); rt_diag_sc(RT_DIAG_SC_MOL_HEAT, -DMIN(cr.mol,0)*gasfact); rt_diag_sc(RT_DIAG_SC_DUST, -cr.dust*gasfact);
         rt_diag_sc(RT_DIAG_SC_METAL, -cr.metal*gasfact); rt_diag_sc(RT_DIAG_SC_HHE, -cr.hhe*gasfact); rt_diag_sc(RT_DIAG_SC_COMPTON, -cr.compton*gasfact);
-        rt_diag_sc(RT_DIAG_SC_CR, cr.h_cr*cr.fcorr*gasfact); rt_diag_sc(RT_DIAG_SC_PE, -cr.pelec*gasfact); rt_diag_sc(RT_DIAG_SC_ION_HEAT, cr.h_ion*cr.fcorr*gasfact);
+        rt_diag_sc(RT_DIAG_SC_CR, cr.h_cr*gasfact); rt_diag_sc(RT_DIAG_SC_PE, -cr.pelec*gasfact); rt_diag_sc(RT_DIAG_SC_ION_HEAT, cr.h_ion*gasfact);
         rt_diag_sc(RT_DIAG_SC_HEAT, cr.heat*gasfact); rt_diag_sc(RT_DIAG_SC_LAMBDA, -cr.lambda*gasfact);
         rt_diag_sc(RT_DIAG_SC_ROUTED_GAS, -routed_sum*gasfact); rt_diag_sc(RT_DIAG_SC_UNROUTED, (cr.q_post + routed_sum)*gasfact);
         rt_diag_sc(RT_DIAG_SC_OFFER_NUV, cell[i].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_NUV]*ratefact);
@@ -1543,7 +1543,18 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
     if(target >= 0) { /* attempt to account for gas-phase absorption self-opacity to cooling radiation here in limit where optically-thick regions are poorly resolved: only valid in some limits, so not really general here */
         double gas_self_absorption_opacity = rt_kappa_adaptive_IR_band(target,T,T,-1,-1, pp, cell), surface_density_fromcenter = 0.5 * (cell[target].Density*All.cf_a3inv) * (pp[target].Get_Particle_Size()*All.cf_atime);
         double tau_self = gas_self_absorption_opacity * surface_density_fromcenter, fcorr = 1./(1.+tau_self*tau_self);
-        Heat*=fcorr; Lambda*=fcorr; LambdaMetal*=fcorr; LambdaNeb*=fcorr; LambdaExc*=fcorr; LambdaRec*=fcorr; LambdaIon*=fcorr; LambdaPElec*=fcorr; LambdaFF*=fcorr; LambdaMol*=fcorr; LambdaDust*=fcorr; LambdaCompton*=fcorr;
+        /* fcorr scales only the gas's own radiation: line and continuum emission, and the line absorption that heats it under a
+           warmer background. Collisional ionization, Compton scattering and the heating by cosmic rays, photoionization and
+           photoelectric absorption are not trapped by this opacity and keep their full rates (gas-dust coupling is set below). */
+        double Lambda_full = LambdaIon + DMAX(LambdaCompton,0), Heat_rad = 0; /* parts of Lambda not rescaled; part of Heat rescaled */
+#if defined(COOL_LOW_TEMPERATURES)
+        if(LambdaMol<0) {Heat_rad -= LambdaMol;}
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+        if(LambdaMetal<0) {Heat_rad -= LambdaMetal;}
+#endif
+#endif
+        Lambda = Lambda_full + fcorr*(Lambda - Lambda_full); Heat -= (1.-fcorr)*Heat_rad;
+        LambdaMetal*=fcorr; LambdaNeb*=fcorr; LambdaExc*=fcorr; LambdaRec*=fcorr; LambdaFF*=fcorr; LambdaMol*=fcorr;
 #ifdef RT_DIAG_IR_DOUBLE_COUNT
         rt_diag_cr.fcorr = fcorr;
 #endif
@@ -2699,10 +2710,11 @@ double get_background_radiation_temperature_for_emission_corrections(int target,
     {
         double e_tot_to_evol_eVcgs = (cell[target].Density*All.cf_a3inv/cell[target].Mass) * UNIT_PRESSURE_IN_EV;
         double e_tmp_IR = cell[target].Rad_E_gamma_Pred[RT_FREQ_BIN_INFRARED] * e_tot_to_evol_eVcgs, T_tmp_IR = cell[target].Radiation_Temperature;
-        /* bath for the line-emission correction: the temperature of a blackbody with the energy density of the band plus the CMB
-           (a_rad = 4.7222e-3 eV/cm^3/K^4). A diluted field (colour temperature well above this) is a cold bath, and a thermalized one
-           gives back its colour temperature, which caps it */
-        double a_rad = 4.7222e-3, e_bath = e_tmp_IR;
+        /* bath for the line-emission correction: the temperature of a blackbody with the energy density of the band plus the CMB.
+           A diluted field (colour temperature well above this) is a cold bath, and a thermalized one gives back its colour
+           temperature, which caps it. a_rad is the radiation constant of the band's own emission and dust balance [eV/cm^3/K^4],
+           so a band the code holds at T is a bath at T */
+        double a_rad = 4.*5.67e-5/C_LIGHT_CGS / ELECTRONVOLT_IN_ERGS, e_bath = e_tmp_IR;
 #ifndef RT_ISRF_BACKGROUND
         e_bath += a_rad * T_cmb*T_cmb*T_cmb*T_cmb; // with the background field the band already holds the CMB
 #endif
