@@ -1111,12 +1111,9 @@ static int mg_solve_backend(double *x)
     {
         HYPRE_BoomerAMGCreate(&precond);
         HYPRE_BoomerAMGSetPrintLevel(precond, 0);
-#ifdef MG_HYPRE_ON_DEVICE
-        HYPRE_BoomerAMGSetCoarsenType(precond, 8);  /* PMIS coarsening (Falgout is not available in a device setup) */
-        HYPRE_BoomerAMGSetRelaxType(precond, 18);   /* l1-scaled Jacobi (GPU-parallel) */
-#else
-        HYPRE_BoomerAMGSetCoarsenType(precond, 6);  /* Falgout coarsening */
-        HYPRE_BoomerAMGSetRelaxType(precond, 6);    /* symmetric Gauss-Seidel (CPU) */
+        HYPRE_BoomerAMGSetCoarsenType(precond, 8);  /* PMIS coarsening (parallel, low operator complexity on CPU and GPU) */
+        HYPRE_BoomerAMGSetRelaxType(precond, 18);   /* l1-scaled Jacobi (strictly SPD for PCG, parallel across OpenMP/GPU) */
+#ifndef MG_HYPRE_ON_DEVICE
         HYPRE_BoomerAMGSetAggNumLevels(precond, 1); /* one level of aggressive coarsening: a sparser hierarchy, cheaper to set up and hold, at some more iterations */
 #endif
         HYPRE_BoomerAMGSetNumSweeps(precond, 1);

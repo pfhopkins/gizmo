@@ -55,7 +55,8 @@ void cosmic_ray_diffusion_compute_pair_impl(
     const Vec3<double> &bhat,
     double dt_hydrostep,
     struct Conserved_var_Riemann *Fluxes_ptr,
-    OutT &out)
+    OutT &out,
+    const double *cr_inv_gamma_m1 = nullptr)
 {
 #ifdef COSMIC_RAY_FLUID
     (void)VelPred_j; (void)kernel_vdotr2; (void)kernel_alfven2_i; (void)kernel_alfven2_j;
@@ -105,18 +106,34 @@ void cosmic_ray_diffusion_compute_pair_impl(
             double kappa_j = fabs(CellP[j].CosmicRayDiffusionCoeff[k_CRegy]);
             if((kappa_i > MIN_REAL_NUMBER) || (kappa_j > MIN_REAL_NUMBER))
             {
-                double scalar_i = local.CosmicRayPressure[k_CRegy] * cosmo_unit;
+                double scalar_i;
+                if constexpr (CachedMode) {
+                    scalar_i = local.CosmicRayScalar[k_CRegy];
+                } else {
+                    scalar_i = local.CosmicRayPressure[k_CRegy] * cosmo_unit;
+                }
                 double scalar_j = CosmicRayPressure_j[k_CRegy] * cosmo_unit;
                 double d_scalar = scalar_i - scalar_j;
-                double inv_gamma_cr_m1 = 1.0 / (GAMMA_COSMICRAY(k_CRegy) - 1.);
+                double inv_gamma_cr_m1 = (cr_inv_gamma_m1 != nullptr)
+                                         ? cr_inv_gamma_m1[k_CRegy]
+                                         : (1.0 / (GAMMA_COSMICRAY(k_CRegy) - 1.));
 
                 double cmag = 0., flux_norm_sq = 0.;
                 for(int k=0; k<3; k++) {
-                    double flux_ij = 0.5 * (local.CosmicRayFlux[k_CRegy][k] * inv_V_i_phys
+                    double flux_i_k;
+                    if constexpr (CachedMode) {
+                        flux_i_k = local.CosmicRayFluxPhys[k_CRegy][k];
+                    } else {
+                        flux_i_k = local.CosmicRayFlux[k_CRegy][k] * inv_V_i_phys;
+                    }
+                    double flux_ij = 0.5 * (flux_i_k
                                           + CellP[j].CosmicRayFluxPred[k_CRegy][k] * inv_V_j_phys); /* predicted, like local.CosmicRayFlux: both sides of the face must see the same pair */
                     flux_norm_sq += flux_ij * flux_ij;
                     cmag += Face_Area_Vec[k] * flux_ij;
                 }
+
+                double cr_m1_speed_touse = CRFLUID_REDUCED_C_CODE(k_CRegy);
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
                 double cos2_face_flux = 0.0;
                 if(flux_norm_sq > 1e-60) {
                     const double denom_sq = Face_Area_Norm_sq * flux_norm_sq;
@@ -133,9 +150,6 @@ void cosmic_ray_diffusion_compute_pair_impl(
                     if(cos_t < -1) { cos_t = -1; } else if(cos_t > 1) { cos_t = 1; }
                     cos2_face_flux = cos_t * cos_t;
                 }
-
-                double cr_m1_speed_touse = CRFLUID_REDUCED_C_CODE(k_CRegy);
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
                 double c_hll = half_dfvel + cr_m1_speed_touse;
                 double renormerFAC = cos2_face_flux;
 #else
@@ -154,17 +168,42 @@ void cosmic_ray_diffusion_compute_pair_impl(
                 double c_light_eff = DMAX(two_vsig, reducedcM1);
                 double v_eff_touse = (L_min > 0) ? DMIN(c_light_eff, kappa_ij * inv_L_min) : c_light_eff;
                 double c_hll = half_dfvel + v_eff_touse;
-                double hll_corr = 0.0;
-                if(kappa_i > 0 && kappa_j > 0) {
-                    if(Particle_Size_j * kappa_i > Particle_Size_i * kappa_j) {
-                        hll_corr = kappa_j / (kappa_j + 1.5 * c_light_eff * Particle_Size_j);
-                    } else {
-                        hll_corr = kappa_i / (kappa_i + 1.5 * c_light_eff * Particle_Size_i);
+                double renormerFAC = 0.0;
+                if(flux_norm_sq > 0.0 && kappa_i > 0.0 && kappa_j > 0.0) {
+                    /* For kappa_ij > 1e-18, MIN_REAL_NUMBER (1e-37) + kappa_ij == kappa_ij
+                     * in IEEE-754 double, so reusing inv_kappa_ij matches to roundoff. */
+                    const double q_raw = (kappa_ij > 1.e-18)
+                                         ? (0.5 * c_hll * r_phys * inv_kappa_ij)
+                                         : (0.5 * c_hll * r_phys / (MIN_REAL_NUMBER + kappa_ij));
+                    const double q_num = 0.2 + q_raw;
+                    const double q_den = q_num + q_raw * q_raw;
+                    const bool use_j = (Particle_Size_j * kappa_i > Particle_Size_i * kappa_j);
+                    const double hll_num = use_j ? kappa_j : kappa_i;
+                    const double hll_den = hll_num + 1.5 * c_light_eff * (use_j ? Particle_Size_j : Particle_Size_i);
+                    const double num_sq = cmag * cmag;
+                    const double denom_sq = Face_Area_Norm_sq * flux_norm_sq;
+                    if(flux_norm_sq > 1e-60 && num_sq > 0.0 && denom_sq > 0.0 && isfinite(denom_sq) && isfinite(num_sq)) {
+                        const double num_sq_clamped = (num_sq < denom_sq) ? num_sq : denom_sq;
+                        const double prod_num = num_sq_clamped * q_num * hll_num;
+                        const double prod_den = denom_sq * q_den * hll_den;
+                        /* Fuse the 3 multiplicative divisions into 1 only when neither product
+                         * underflowed or overflowed (avoids silent underflow to 0). */
+                        if(prod_num > 1.e-200 && prod_den > 1.e-200 && isfinite(prod_num) && isfinite(prod_den)) {
+                            renormerFAC = DMIN(1.0, prod_num / prod_den);
+                        } else {
+                            const double cos2_face_flux = num_sq_clamped / denom_sq;
+                            const double q = q_num / q_den;
+                            const double hll_corr = hll_num / hll_den;
+                            renormerFAC = DMIN(1.0, cos2_face_flux * q * hll_corr);
+                        }
+                    } else if(cmag != 0.0) {
+                        double cos_t = cmag / (Face_Area_Norm * (sqrt(flux_norm_sq) + MIN_REAL_NUMBER));
+                        if(cos_t < -1) { cos_t = -1; } else if(cos_t > 1) { cos_t = 1; }
+                        const double q = q_num / q_den;
+                        const double hll_corr = hll_num / hll_den;
+                        renormerFAC = DMIN(1.0, (cos_t * cos_t) * q * hll_corr);
                     }
                 }
-                double q = 0.5 * c_hll * r_phys / (MIN_REAL_NUMBER + kappa_ij);
-                q = (0.2 + q) / (0.2 + q + q*q);
-                double renormerFAC = DMIN(1., cos2_face_flux * q * hll_corr);
 #endif
 
                 double f_direct = -Face_Area_Norm * c_hll * (d_scalar * inv_gamma_cr_m1) * renormerFAC;
@@ -305,7 +344,8 @@ void cosmic_ray_diffusion_compute_pair(
     const Vec3<double> &bhat,
     double dt_hydrostep,
     struct Conserved_var_Riemann &Fluxes,
-    struct hydro_data_out &out)
+    struct hydro_data_out &out,
+    const double *cr_inv_gamma_m1 = nullptr)
 {
     double alfven2_i = 0.0, alfven2_j = 0.0;
 #ifdef MAGNETIC
@@ -319,7 +359,7 @@ void cosmic_ray_diffusion_compute_pair(
         Particle_Size_i, Particle_Size_j,
         0.5 * fabs(face_vel_i - face_vel_j), face_vel_i - face_vel_j,
         face_area_dot_vel, Riemann_S_M,
-        CosmicRayPressure_j, bhat, dt_hydrostep, &Fluxes, out);
+        CosmicRayPressure_j, bhat, dt_hydrostep, &Fluxes, out, cr_inv_gamma_m1);
 }
 
 #endif /* COSMIC_RAY_DIFFUSION_FUNCTIONS_H */
