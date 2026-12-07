@@ -270,6 +270,64 @@ def is_forced_row(row):
     return row[C_LIFE] <= 0.0
 
 
+# remnant_types, from the tables' own attribute: 0=WD, 1=ECSN(NS), 2=CCSN(NS), 3=FSN(BH),
+# 4=PPISN(BH), 5=PISN, 6=DBH(BH).
+REM_WD, REM_PISN = 0, 5
+
+
+def interp2d_rt_aware(m, z, m_init, z_axis, grid, remnant):
+    """interp2d_rt_aware, resolvedism_stellar_tables.cc:81-100 (gku: the same rule inline).
+
+    THE CELL'S REMNANT TYPES DECIDE THE SCHEME. If all four corners share a remnant type the
+    value is bilinear on the index fractions; if they do not, the value is taken from the single
+    nearest corner -- the same corner stbl_remnant_type picks. Plain bilinear across a type
+    boundary mixes quantities that belong to different fates, which is how this checker came to
+    expect 6.07 Msun of ejecta from a failed SN that correctly ejected nothing: the 88.875 Msun
+    cell is [FSN, FSN, PPISN, PPISN] and the code reads the FSN corner alone.
+    """
+    ilz, ihz, fz = _frac(math.log(z) if z > 0 else math.log(1.0e-10),
+                         [math.log(v) for v in z_axis])
+    ilm, ihm, fm = _frac(math.log(m), [math.log(v) for v in m_init])
+    corners = (remnant[ilz][ilm], remnant[ilz][ihm], remnant[ihz][ilm], remnant[ihz][ihm])
+    if corners[0] == corners[1] == corners[2] == corners[3]:
+        return ((1 - fz) * (1 - fm) * grid[ilz][ilm] + (1 - fz) * fm * grid[ilz][ihm]
+                + fz * (1 - fm) * grid[ihz][ilm] + fz * fm * grid[ihz][ihm])
+    return grid[ihz if fz > 0.5 else ilz][ihm if fm > 0.5 else ilm]
+
+
+def death_ejecta_fraction_nodes(ej_sn, ej_agb, rem, remnant, life=None, wind_total=None,
+                                winds_on=True):
+    """sum_k of stbl_build_death_fractions, per table node (resolvedism_stellar_tables.cc:985).
+
+        rt = remnant_type[node]
+        ej = elem_ej_AGB_mass if rt == WD else elem_ej_SN_mass      (negative entries clipped)
+        D  = sum(ej) + (0 if rt == PISN else max(remnant_mass, 0))
+        f_k = ej_k / D
+        (winds OFF: the node's whole lifetime wind is added to ej before the division)
+
+    Only the SUM is needed, and interpolating the sum is exactly interpolating the elements and
+    adding them: the interpolation is linear and every node fraction is non-negative, so the
+    code's per-element clip after interpolation is a no-op. That makes the check a scalar one.
+    """
+    nz, nm = len(remnant), len(remnant[0])
+    out = []
+    for iz in range(nz):
+        row = []
+        for im in range(nm):
+            rt = int(remnant[iz][im])
+            src = ej_agb if rt == REM_WD else ej_sn
+            e = [max(float(v), 0.0) for v in src[iz][im]]
+            if not winds_on:
+                if wind_total is None:
+                    return None           # caller reports a SKIP: the wind table is not loaded
+                e = [a + max(float(b), 0.0) for a, b in zip(e, wind_total[iz][im])]
+            tot = sum(e)
+            d = tot + (0.0 if rt == REM_PISN else max(float(rem[iz][im]), 0.0))
+            row.append((tot / d) if d > 0 else 0.0)
+        out.append(row)
+    return out
+
+
 def table_ejecta_mass(m, z, m_init, z_axis, pre, rem, winds_on=True):
     """What the tables say a star of (m, z) ejects when it dies on its own clock.
 
@@ -295,46 +353,148 @@ def table_ejecta_mass(m, z, m_init, z_axis, pre, rem, winds_on=True):
 
 
 def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
-                      forced_expected=False, winds_on=True):
-    """B'', the ejecta mass against the tables. Returns (findings, n_checked, n_skipped).
+                      forced_expected=False, winds_on=True, fnodes=None, remnant=None,
+                      slack=1.0e-3, wind_total=None):
+    """B'', the ejecta mass against the formula the CODE uses. Returns (findings, n, n_skipped).
 
-    This is the mass the explosion injects, and so it sets the metal yields and the swept mass a
-    Sedov comparison normalises by. Nothing on either branch checked it until 2026-12-05.
+    REWRITTEN 2026-12-07. This checked M_preSN - remnant_mass, plain-bilinear. The code computes
+    neither term that way, and the result was false failures on live data:
 
-    FORCING DOES NOT CHANGE THE EXPECTATION, and the measurement says so. The ejecta the code
-    books comes from the TABLE, not from the star's instantaneous mass: the sd run forced a
-    12 Msun star to explode at age 993 yr, with essentially no wind shed, and it still logged
-    M_ej = 10.478 against the table's M_preSN - remnant_mass of 10.477689 at that run's own
-    metallicity (InitMetallicity 0.1, so Z = 0.0014) -- agreement to 0.003%, the printed
-    precision. Had the code used the star's mass at death it would have booked about 10.537.
+        id 4696108, 88.875 Msun, a failed SN that correctly ejected 0.000000 -- the old check
+        expected 6.073432 and called it a 100% error, because plain bilinear averaged an
+        [FSN, FSN, PPISN, PPISN] cell instead of reading the FSN corner the code reads.
+        id 1969466, 24.668 Msun, reported 24.8% off; it is 2.19% off once the cell's mixed
+        [CCSN, FSN, CCSN, FSN] types are respected.
 
-    So this check applies to forced and natural deaths alike, and the only thing that changes the
-    expectation is the winds flag. An earlier version of this function exempted forced rows on
-    the reasoning that a 993-year-old star cannot have shed a lifetime of wind; that reasoning is
-    sound about the STAR and wrong about the CODE, and it only looked right because it was
-    compared against the solar row (10.048) while the run was at a tenth of solar.
+    WHAT THE CODE DOES, identically on both branches (stellar_death_ejecta,
+    resolvedism_stellar_tables.cc:1009; stbl_death_ejecta, stellar_evolution_tables.h:408):
+
+        f_k   = rt-aware interpolation of the per-node death fractions
+        norm  = 1/sum(f) if the nearest-corner rt is PISN or sum(f) > 1, else 1
+        M_ej  = norm * sum(f) * M_death           M_rem = M_death - M_ej (0 for PISN)
+
+    M_death IS THE PARTICLE'S MASS AT THE TRIGGER (P[i].M_at_SN_trigger = Mass * UNIT_MASS_IN_SOLAR,
+    resolvedism_fb.cc:383) AND SNinfo DOES NOT LOG IT: column 8 is the SAMPLED BIRTH mass
+    (r.mstar = P[i].MstarSampleIMF[0], :37). So the absolute ejecta cannot be predicted from the
+    log. What CAN be checked, without assuming anything:
+
+      * sum(f) == 0 must give exactly M_ej == 0. Failed SNe and direct black holes have no
+        ejecta table at all, so any mass out of one is a defect, not a tolerance question.
+      * otherwise the IMPLIED mass at death, M_ej / (norm * sum f), must lie in the physical
+        bracket [M_preSN, m_star]: a star cannot hold more than its birth mass at death, and
+        with winds on it has shed down to about the table's pre-SN mass. The bracket is the
+        measurement; its width is the unlogged wind-flush residual, not a tolerance anyone chose.
+
+    Logging M_at_SN_trigger would remove the last assumption and make this exact, the same
+    one-column fix as Z_birth. Until then this is the strongest honest form.
+
+    MEASURED on the live WLM run, 2026-12-07, after the M_death model was corrected:
+
+        id 4696108  88.875 Msun  FSN, sum f = 0   M_ej = 0 exactly            ok
+        id 2703352  22.066 Msun  CCSN                        rel 1.67e-05    ok
+        id 1969466  24.668 Msun  CCSN                        rel 3.56e-06    ok
+        id 5562720  13.980 Msun  CCSN                        rel 2.6e-03     FAIL
+
+    THE ONE REMAINING ROW STRADDLES A PRESCRIPTION SEAM, not a remnant-type boundary. The mass
+    nodes bracketing 13.980 are 12 and 14, and the tables' own remnant_source attribute says
+    "PARSEC v2 VMS ... for M >= 14; 8-14 Msun: NS of the Limongi+(2025) mass cut". So that cell
+    interpolates across two different physics sources while both corners report the same remnant
+    type -- and the rt-aware rule, which exists to stop interpolation across a TYPE boundary,
+    does not see a SOURCE boundary. The two rows that now agree to 1e-5 are both inside the
+    PARSEC band. Whether the code should guard the 14 Msun seam the way it guards type
+    boundaries is a question for whoever owns the tables; this checker reports it rather than
+    widening a tolerance over it.
     """
     findings, checked, skipped = [], 0, 0
+    if fnodes is None or remnant is None:
+        return ([('skip', 'ejecta NOT CHECKED: the death-fraction table could not be built '
+                          '(winds off needs stellar_wind_cumulative.hdf5 alongside the unified '
+                          'table)')], 0, len(rows))
     for r in rows:
         if r[C_STATUS] == ST_NOGAS:
             continue
         m, logged = r[C_MSTAR], r[C_MEJ]
-        want = table_ejecta_mass(m, z_run, m_init, z_axis, pre, rem, winds_on)
+        fsum = interp2d_rt_aware(m, z_run, m_init, z_axis, fnodes, remnant)
+        rt_near = code_remnant_type(m, z_run, m_init, z_axis, remnant)
+        norm = ((1.0 / fsum) if fsum > 0 else 0.0) if (rt_near == REM_PISN or fsum > 1) else 1.0
         checked += 1
-        if want <= 0.0:
-            # A failed SN collapses whole: remnant_mass equals M_preSN in the tables, so the
-            # table ejecta is exactly 0. Measured at solar Z for 28 and 30 Msun (tables-9a6847e).
-            # Consistent only if the code ejected nothing either; mass out of a failed SN is a
-            # real defect, which is why this is a comparison and not a skip.
+        if fsum <= 0.0:
+            # the table gives this cell no ejecta: a failed SN or a direct collapse
             if logged > 0.0:
-                findings.append(('fail', 'id=%d m=%.3f: the tables give this star M_ej = 0 '
-                                         '(failed SN, remnant_mass == M_preSN) but the run '
-                                         'ejected %.6f Msun' % (r[C_ID], m, logged)))
+                findings.append(('fail', 'id=%d m=%.3f: the death fractions are identically 0 '
+                                         'for this cell (rt=%d: no ejecta table) but the run '
+                                         'ejected %.6f Msun'
+                                 % (r[C_ID], m, rt_near, logged)))
             continue
+        if logged <= 0.0:
+            findings.append(('fail', 'id=%d m=%.3f: ejected nothing, but the death fractions '
+                                     'sum to %.6f (rt=%d), so any mass at death gives ejecta'
+                             % (r[C_ID], m, fsum, rt_near)))
+            continue
+        implied = logged / (norm * fsum)
+        m_pre = interp2d_rt_aware(m, z_run, m_init, z_axis, pre, remnant) if pre else m
+        # THE EXPECTED MASS AT DEATH IS M_preSN, not a bracket. With winds on the code
+        # force-dumps the whole table wind budget in the step before the death event
+        # (resolvedism_fb.cc:331-362, "Refresh dM_pending from the table at age=lifetime"), so
+        # the star arrives at the trigger holding M_init - cum_wind(lifetime) = M_preSN whatever
+        # its actual age. That is why a star FORCED to explode at 993 yr still logged
+        # M_ej = 10.478 against 10.477689 -- 0.003%, with no time to shed anything itself.
+        # With winds off nothing is shed and the mass at death is the birth mass.
+        # M_DEATH IS THE STAR'S OWN BIRTH MASS MINUS ITS OWN WIND, NOT THE INTERPOLATED M_preSN.
+        # The force-dump sets the particle's mass to M_init - cum_wind(its logM, logZ, lifetime)
+        # (resolvedism_fb.cc:331-362, dM_pending = cum_now_total - cum_injected), and cum_wind is
+        # interpolated at the STAR's coordinates while M_preSN is a separate 2D field
+        # interpolated between nodes. For an off-grid star the two differ by the curvature of the
+        # mass axis, which is why using M_preSN left residuals of 0.42% and 2.19% on the WLM run.
+        # Measured 2026-12-07 on that run: with M_init - wind, id 2703352 agrees to 0.002% and
+        # id 1969466 to 0.000%, against 0.42% and 2.19% before. The tables are exactly
+        # self-consistent at the nodes (M_init - elem_ej_wind_total == M_preSN to machine
+        # precision across the whole grid), so the difference is purely the interpolation path.
+        if not winds_on:
+            m_death = m
+        elif wind_total is not None:
+            m_death = m - interp2d(m, z_run, m_init, z_axis, wind_total)
+        else:
+            m_death = m_pre        # no wind table: the node-consistent proxy, less exact
+        want = norm * fsum * m_death
         rel = abs(logged - want) / want
-        if rel > tol:
-            findings.append(('fail', 'id=%d m=%.3f M_ej=%.6f table=%.6f rel=%.3e > %.1e'
-                             % (r[C_ID], m, logged, want, rel, tol)))
+        if rel <= tol:
+            findings.append(('note', 'id=%d m=%.3f: M_ej=%.6f vs %.6f = sum f %.6f x M_death '
+                                     '%.4f (rt=%d), rel %.2e'
+                             % (r[C_ID], m, logged, want, fsum, m_death, rt_near, rel)))
+            continue
+        # The force-dump has one documented escape: after two failed flushes the SN carries the
+        # residual (FB_NoDepositCount >= 2), so the mass at death can be anywhere up to the birth
+        # mass. SNinfo logs neither M_at_SN_trigger nor the flush count, so a miss INSIDE the
+        # physical bracket [M_preSN, m_star] cannot be told from that residual -- it is reported
+        # UNVERIFIED, which is not a failure and not a pass. A miss OUTSIDE the bracket implies a
+        # mass at death the run could not have had, and that is a failure whatever the cause.
+        # The bracket is one-sided in meaning: an UNFLUSHED wind residual leaves the star
+        # HEAVIER than the full flush, never lighter, so implied > m_death is explainable and
+        # implied < m_death is not. The upper end is the birth mass, which no star can exceed.
+        lo, hi = min(m_death, m) * (1.0 - slack), max(m_death, m) * (1.0 + slack)
+        if winds_on and wind_total is None:
+            # M_death came from the node-interpolated M_preSN rather than the star's own wind,
+            # and that proxy was itself worth 0.42% and 2.19% on measured rows. A miss against
+            # a proxy is not evidence of a defect: report it, do not call it one.
+            lo, hi = lo * (1.0 - 0.05), hi * (1.0 + 0.05)
+        if implied < lo or implied > hi:
+            findings.append(('fail', 'id=%d m=%.3f: M_ej=%.6f is %.2f%% off %.6f (sum f %.6f x '
+                                     'M_death %.4f, rt=%d) and implies M_death=%.4f, outside the '
+                                     'physical bracket [%.4f, %.4f]'
+                             % (r[C_ID], m, logged, 100.0 * rel, want, fsum, m_death, rt_near,
+                                implied, lo, hi)))
+        else:
+            findings.append(('unverified',
+                             ('%s' % ('NO WIND TABLE, so M_death is the M_preSN proxy: '
+                                      if (winds_on and wind_total is None) else ''))
+                             + 'id=%d m=%.3f: M_ej=%.6f is %.2f%% off %.6f (sum f %.6f x M_death '
+                             '%.4f, rt=%d). It implies M_death=%.4f, inside [%.4f, %.4f], so an '
+                             'unflushed wind residual would explain it -- and SNinfo logs '
+                             'neither M_at_SN_trigger nor FB_NoDepositCount, so this cannot be '
+                             'settled from the log'
+                             % (r[C_ID], m, logged, 100.0 * rel, want, fsum, m_death, rt_near,
+                                implied, lo, hi)))
     return findings, checked, skipped
 
 
@@ -641,6 +801,12 @@ def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0
                if 'M_preSN' in f else None)
         rem = ([[float(v) for v in rowz] for rowz in f['remnant_mass'][:]]
                if 'remnant_mass' in f else None)
+        # the death-fraction inputs: per (Z, M) node, per element
+        ej_sn = ([[[float(v) for v in cell] for cell in rowz] for rowz in f['elem_ej_SN_mass'][:]]
+                 if 'elem_ej_SN_mass' in f else None)
+        ej_agb = ([[[float(v) for v in cell] for cell in rowz]
+                   for rowz in f['elem_ej_AGB_mass'][:]]
+                  if 'elem_ej_AGB_mass' in f else None)
         z_sun = float(f.attrs['Z_sun']) if 'Z_sun' in f.attrs else 0.014
     z_run = z_solar * z_sun          # InitMetallicity is in solar units; the table states Z_sun
     bad, zi, n_forced, unverifiable = compare_to_table(rows, z_axis, m_init, remnant, life,
@@ -664,20 +830,62 @@ def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0
                      'UNVERIFIED, which does not pass the gate without --allow-unverified.'
                      % len(unverifiable))
         notes.extend('  ' + u for u in unverifiable)
-    if pre is not None and rem is not None:
+    if pre is not None and rem is not None and ej_sn is not None and ej_agb is not None:
+        # WINDS OFF needs each node's whole lifetime wind added to the ejecta before the
+        # division, and that lives in the companion stellar_wind_cumulative.hdf5 rather than in
+        # the unified table. Without it the fractions cannot be built, and the check SKIPs
+        # loudly instead of quietly using the winds-on fractions.
+        # elem_ej_wind_total lives in the companion file, and BOTH branches of the check need
+        # it: winds on to get the star's mass at death, winds off to add the lifetime wind to
+        # the death fractions.
+        wind_total, wind_sum = None, None
+        wpath = os.path.join(os.path.dirname(tables_path), 'stellar_wind_cumulative.hdf5')
+        if os.path.exists(wpath):
+            try:
+                with h5py.File(wpath, 'r') as wf:
+                    for key in ('elem_ej_wind_total', 'elem_ej_wind_cumulative_total'):
+                        if key in wf:
+                            wind_total = [[[float(v) for v in cell] for cell in rowz]
+                                          for rowz in wf[key][:]]
+                            break
+                    if wind_total is None and 'elem_ej_wind_cumulative' in wf:
+                        # Table sets before 9a6847e carry only the cumulative array
+                        # [NZ][NM][NAGE][NELEM]; its last age slice IS the lifetime total, which
+                        # is what elem_ej_wind_total was later split out as. Without this
+                        # fallback those runs silently drop to the M_preSN proxy -- measured on
+                        # tables-e3a707a, where it left 71 Msun PPISN rows 4.3-4.7% off.
+                        cum = wf['elem_ej_wind_cumulative']
+                        wind_total = [[[float(v) for v in cum[iz, im, -1, :]]
+                                       for im in range(cum.shape[1])]
+                                      for iz in range(cum.shape[0])]
+            except Exception:                          # noqa: BLE001 - a SKIP, not a crash
+                wind_total = None
+        if wind_total is not None:
+            wind_sum = [[sum(cell) for cell in rowz] for rowz in wind_total]
+        fnodes = death_ejecta_fraction_nodes(ej_sn, ej_agb, rem, remnant,
+                                             wind_total=wind_total, winds_on=bool(winds_on))
         ej_find, ej_n, ej_skip = check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run,
                                                    forced_expected=forced_expected,
-                                                   winds_on=bool(winds_on))
+                                                   winds_on=bool(winds_on),
+                                                   fnodes=fnodes, remnant=remnant,
+                                                   wind_total=wind_sum)
         ej_fail = [m for kind, m in ej_find if kind == 'fail']
-        ejecta = ('%d of %d rows checked against %s'
+        ej_unver = [m for kind, m in ej_find if kind == 'unverified']
+        ejecta = ('%d of %d rows against norm * sum(f) * M_death, the code\'s own form '
+                  '(%s); M_death is NOT logged, so each row is judged by whether the mass at '
+                  'death it implies lies in [M_preSN, m_star]'
                   % (ej_n, len(rows),
-                     'M_preSN - remnant_mass (winds on)' if winds_on
-                     else 'm_star - remnant_mass (winds OFF: the whole lifetime wind budget is '
-                          'released at death)'),
-                  [m for _, m in ej_find], ej_fail)
+                     ('winds on, M_death = m_star - its own interpolated wind'
+                      if wind_sum is not None
+                      else 'winds on, M_death = M_preSN: NO WIND TABLE, less exact') if winds_on
+                     else 'winds OFF: the lifetime wind budget is part of the death ejecta'),
+                  [m for _, m in ej_find], ej_fail, ej_unver)
         bad = bad + ej_fail
     else:
-        ejecta = ('SKIPPED: this table has no M_preSN/remnant_mass', [], [])
+        missing = [n for n, v in (('M_preSN', pre), ('remnant_mass', rem),
+                                  ('elem_ej_SN_mass', ej_sn), ('elem_ej_AGB_mass', ej_agb))
+                   if v is None]
+        ejecta = ('SKIPPED: this table has no %s' % ', '.join(missing), [], [], [])
     note = 'Z = %g Zsun = %g, bilinear in log M and log Z as the code does ' \
            '(nearest row %d, Z=%g) of %s' \
            % (z_solar, z_run, zi, z_axis[zi], os.path.basename(tables_path))
@@ -948,10 +1156,23 @@ def main():
                 failures += len(overrides)
         else:
             print("B' energy   ok        every row matches the table's own E_*_erg")
-        ej_note, ej_lines, ej_fail = ejecta
-        print("B'' ejecta  %s      %s"
-              % ('FAIL' if ej_fail else ('SKIP' if ej_note.startswith('SKIPPED') else 'ok  '),
-                 ej_note))
+        ej_note, ej_lines, ej_fail, ej_unver = ejecta
+        if ej_note.startswith('SKIPPED'):
+            ej_verdict, ej_blocks = 'SKIP', not args.allow_table_skip
+        elif ej_note.startswith('0 of ') and rows:
+            # NOT A PASS. The old line printed ok here, which is the same hole Orion found in the
+            # B line: zero rows checked is a check that did not run.
+            ej_verdict, ej_blocks = 'NOT RUN', not args.allow_table_skip
+            ej_note = ('%s -- nothing was checked: the death fractions could not be built '
+                       '(winds off needs stellar_wind_cumulative.hdf5 beside the unified table)'
+                       % ej_note)
+        else:
+            ej_verdict, ej_blocks = table_verdict(ej_fail, len(ej_unver), args.allow_unverified)
+        if ej_unver:
+            ej_note = '%s; %d UNVERIFIED' % (ej_note, len(ej_unver))
+        print("B'' ejecta  %s      %s" % (ej_verdict, ej_note))
+        if ej_blocks and not ej_fail:
+            extra_fail += 1
         for line in ej_lines[:10]:
             print('     %s' % line)
 

@@ -807,6 +807,46 @@ REMMASS_LOWZ = [
 ]
 
 
+def _elem_ej(pre, rem):
+    """Element ejecta for the fixture: one element carrying sum(ej) = M_preSN - remnant_mass.
+
+    That makes the node denominator D = sum(ej) + rem exactly M_preSN, which is the property the
+    real tables have and the reason the retired M_preSN - remnant_mass formula agreed with the
+    code to seven digits on uniform cells: with winds on the code force-dumps the whole lifetime
+    wind before death (resolvedism_fb.cc:331-362), so the mass at death IS M_preSN, and
+    M_death * sum(f) = M_preSN * (M_preSN - rem)/M_preSN = M_preSN - rem. The old formula was
+    not wrong about the value, it was wrong about the interpolation -- and about everything off
+    that identity.
+    """
+    return [[[max(pre[iz][im] - rem[iz][im], 0.0)] + [0.0] * 3 for im in range(len(pre[0]))]
+            for iz in range(len(pre))]
+
+
+FNODES = S.death_ejecta_fraction_nodes(_elem_ej(MPRESN, REMMASS), _elem_ej(MPRESN, REMMASS),
+                                       REMMASS, REMNANT)
+def _wind_total(pre):
+    return [[[max(M_INIT[im] - pre[iz][im], 0.0)] + [0.0] * 3 for im in range(len(pre[0]))]
+            for iz in range(len(pre))]
+
+
+def _wind_sum(pre):
+    """The scalar wind total per node, M_init - M_preSN -- the real tables satisfy this to
+    machine precision across the whole grid (measured 2026-12-07)."""
+    return [[max(M_INIT[im] - pre[iz][im], 0.0) for im in range(len(pre[0]))]
+            for iz in range(len(pre))]
+
+
+WINDSUM = _wind_sum(MPRESN)
+
+
+FNODES_NOWIND = S.death_ejecta_fraction_nodes(_elem_ej(MPRESN, REMMASS), _elem_ej(MPRESN, REMMASS),
+                                              REMMASS, REMNANT, wind_total=_wind_total(MPRESN),
+                                              winds_on=False)
+FNODES_LOWZ = S.death_ejecta_fraction_nodes(_elem_ej(MPRESN_LOWZ, REMMASS_LOWZ),
+                                            _elem_ej(MPRESN_LOWZ, REMMASS_LOWZ),
+                                            REMMASS_LOWZ, REMNANT)
+
+
 def _ej_row(mstar, mej, ident=1, life=1.802147e+07, status=0, remnant=2):
     """An SNinfo row carrying only what check_ejecta_mass reads."""
     r = [0.0] * 24
@@ -833,7 +873,7 @@ class EjectaMass(unittest.TestCase):
 
     def test_a_star_that_ejects_what_the_tables_say_passes(self):
         rows = [_ej_row(12.0, 10.048067)]
-        find, n, skip = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014)
+        find, n, skip = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014, fnodes=FNODES, remnant=REMNANT)
         self.assertEqual((n, skip), (1, 0))
         self.assertEqual([m for k, m in find if k == 'fail'], [])
 
@@ -848,39 +888,56 @@ class EjectaMass(unittest.TestCase):
         """
         rows = [_ej_row(12.0, 10.478)]
         find, n, skip = S.check_ejecta_mass(rows, Z_AXIS_LOWZ, M_INIT, MPRESN_LOWZ,
-                                            REMMASS_LOWZ, 0.0014, forced_expected=True)
+                                            REMMASS_LOWZ, 0.0014, fnodes=FNODES_LOWZ, remnant=REMNANT, forced_expected=True)
         self.assertEqual((n, skip), (1, 0))       # judged, not skipped
         self.assertEqual([m for k, m in find if k == 'fail'], [])
 
     def test_comparing_that_row_against_the_SOLAR_row_is_what_misled_me(self):
         """Kept as the regression: the 4.3% 'wind deficit' was a metallicity mix-up, and a gate
-        that silently used the wrong Z would report a defect in a correct run."""
+        that silently used the wrong Z would report a defect in a correct run.
+
+        It is caught as UNVERIFIED rather than FAIL since 2026-12-07, and that is the correct
+        strength: the mass at death is not logged, so a 0.003% row judged at the wrong
+        metallicity is indistinguishable from a right row whose wind did not flush. Either way
+        it does not pass -- table_verdict turns a non-empty unverified list into UNVERIFIED,
+        which blocks the gate.
+        """
         rows = [_ej_row(12.0, 10.478)]
-        find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014)
-        self.assertEqual(len([m for k, m in find if k == 'fail']), 1)
+        find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014, fnodes=FNODES, remnant=REMNANT)
+        caught = [m for k, m in find if k in ('fail', 'unverified')]
+        self.assertEqual(len(caught), 1, find)
+        self.assertEqual(S.table_verdict([], len(caught))[0], 'UNVERIFIED')
 
     def test_a_percent_level_shortfall_is_caught(self):
         rows = [_ej_row(12.0, 10.048067 * 1.002)]      # 0.2%, twice the 1e-3 bar
-        find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014)
-        self.assertEqual(len([m for k, m in find if k == 'fail']), 1)
+        find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014, fnodes=FNODES, remnant=REMNANT)
+        caught = [m for k, m in find if k in ('fail', 'unverified')]
+        self.assertEqual(len(caught), 1, find)         # not a pass
+        self.assertFalse([m for k, m in find if k == 'note'], find)
+        # 0.2% of this star is inside [M_preSN, m_star], so it cannot be told from an unflushed
+        # wind residual; a miss that implies a mass at death OUTSIDE that bracket is a hard FAIL
+        big = [_ej_row(12.0, 10.048067 * 1.20)]
+        find2, _, _ = S.check_ejecta_mass(big, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+                                          fnodes=FNODES, remnant=REMNANT)
+        self.assertEqual(len([m for k, m in find2 if k == 'fail']), 1, find2)
 
     def test_a_failed_SN_that_ejects_nothing_is_consistent(self):
         """At solar Z the tables give 28 Msun remnant_mass == M_preSN, so zero ejecta."""
         self.assertEqual(S.table_ejecta_mass(28.0, 0.014, M_INIT, Z_AXIS, MPRESN, REMMASS), 0.0)
         rows = [_ej_row(28.0, 0.0, remnant=3, status=1)]
-        find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014)
+        find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014, fnodes=FNODES, remnant=REMNANT)
         self.assertEqual([m for k, m in find if k == 'fail'], [])
 
     def test_a_failed_SN_that_ejects_mass_is_a_defect(self):
         rows = [_ej_row(28.0, 5.0, remnant=3, status=1)]
-        find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014)
+        find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014, fnodes=FNODES, remnant=REMNANT)
         fails = [m for k, m in find if k == 'fail']
         self.assertEqual(len(fails), 1)
         self.assertIn('ejected 5.000000', fails[0])
 
     def test_a_retried_row_is_skipped_like_everywhere_else(self):
         rows = [_ej_row(12.0, 999.0, status=S.ST_NOGAS)]
-        find, n, skip = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014)
+        find, n, skip = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014, fnodes=FNODES, remnant=REMNANT)
         self.assertEqual((n, skip), (0, 0))
         self.assertEqual(find, [])
 
@@ -899,17 +956,49 @@ class EjectaWithWindsOff(unittest.TestCase):
 
     def test_vipers_measured_value_passes_with_winds_off(self):
         rows = [_ej_row(12.0, 10.5366391)]
-        find, n, skip = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+        find, n, skip = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014, fnodes=FNODES_NOWIND, remnant=REMNANT,
                                            winds_on=False)
         self.assertEqual((n, skip), (1, 0))
         self.assertEqual([m for k, m in find if k == 'fail'], [])
 
     def test_the_same_value_would_have_failed_under_the_first_version(self):
-        """The regression this class exists for."""
+        """The regression this class exists for: a winds-off value judged with winds on.
+
+        The wind totals have to be supplied for this to be a FAIL rather than UNVERIFIED --
+        without them M_death is the M_preSN proxy, and a miss against a proxy is reported, not
+        called a defect.
+        """
         rows = [_ej_row(12.0, 10.5366391)]
         find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
-                                         winds_on=True)
-        self.assertEqual(len([m for k, m in find if k == 'fail']), 1)
+                                         fnodes=FNODES, remnant=REMNANT, winds_on=True,
+                                         wind_total=WINDSUM)
+        self.assertEqual(len([m for k, m in find if k == 'fail']), 1, find)
+
+    def test_without_the_wind_table_the_same_miss_is_only_UNVERIFIED(self):
+        rows = [_ej_row(12.0, 10.5366391)]
+        find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+                                         fnodes=FNODES, remnant=REMNANT, winds_on=True)
+        self.assertEqual([m for k, m in find if k == 'fail'], [], find)
+        unv = [m for k, m in find if k == 'unverified']
+        self.assertEqual(len(unv), 1, find)
+        self.assertIn('NO WIND TABLE', unv[0])
+
+    def test_the_mass_at_death_is_the_stars_own_wind_not_the_interpolated_M_preSN(self):
+        """The correction measured on the live WLM run, 2026-12-07.
+
+        A star of 13.980 Msun sits between the 12 and 14 Msun nodes. M_preSN interpolated there
+        is not M_init minus the star's own interpolated wind, and the code uses the latter: two
+        WLM rows moved from 0.42% and 2.19% off to 1.67e-05 and 3.56e-06 when this was fixed.
+        """
+        rows = [_ej_row(13.0, 1.0)]
+        find, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+                                         fnodes=FNODES, remnant=REMNANT, winds_on=True,
+                                         wind_total=WINDSUM)
+        with_wind = find[0][1]
+        find2, _, _ = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+                                          fnodes=FNODES, remnant=REMNANT, winds_on=True)
+        self.assertNotEqual(with_wind, find2[0][1],
+                            'the two M_death models must not coincide off-grid')
 
     def test_the_two_expectations_differ_by_about_five_percent(self):
         on = S.table_ejecta_mass(12.0, 0.014, M_INIT, Z_AXIS, MPRESN, REMMASS, winds_on=True)
@@ -920,7 +1009,7 @@ class EjectaWithWindsOff(unittest.TestCase):
         """Forcing only matters because the wind needs time. With winds off the whole budget is
         released at death whenever death comes, so the row is judged rather than exempted."""
         rows = [_ej_row(12.0, 10.5366391)]
-        find, n, skip = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+        find, n, skip = S.check_ejecta_mass(rows, Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014, fnodes=FNODES_NOWIND, remnant=REMNANT,
                                            forced_expected=True, winds_on=False)
         self.assertEqual((n, skip), (1, 0))
         self.assertEqual([m for k, m in find if k == 'fail'], [])
@@ -929,7 +1018,7 @@ class EjectaWithWindsOff(unittest.TestCase):
         """No row is exempt any more: the table governs the ejecta whatever the timing."""
         rows = [_ej_row(12.0, 10.477689)]
         find, n, skip = S.check_ejecta_mass(rows, Z_AXIS_LOWZ, M_INIT, MPRESN_LOWZ,
-                                           REMMASS_LOWZ, 0.0014, forced_expected=True,
+                                           REMMASS_LOWZ, 0.0014, fnodes=FNODES_LOWZ, remnant=REMNANT, forced_expected=True,
                                            winds_on=True)
         self.assertEqual((n, skip), (1, 0))
         self.assertEqual([m for k, m in find if k == 'fail'], [])
