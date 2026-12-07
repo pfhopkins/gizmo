@@ -114,33 +114,98 @@ int transport_subcycle_keep_topology(void)
 }
 
 /* Collective. 1 = the kept topology is live again with current ghost values; 0 = it was
- * dropped (or there was none) and the caller builds a fresh one. */
+ * dropped (or there was none) and the caller builds a fresh one.
+ *
+ * Eligibility-only changes (gas mass zeroed in place by apply_excision or sink_swallow_and_kick_loop,
+ * with identity_epoch / NumPart / N_gas unchanged) only shrink the eligible gas set and never move or
+ * add particles. Instead of throwing away the kept ghost pool and rebuilding the symmetric neighbor
+ * list from scratch, we verify that the surviving active gas cells form an exact subsequence of the
+ * kept active list, refresh ghost values (bringing P[j].Mass == 0 to ghosts), and compact out dead
+ * (Mass <= 0) rows and neighbor entries in place — bit-for-bit identical to a fresh rebuild. */
 static int transport_subcycle_reuse_kept_topology(void)
 {
     if(!g_kept_topology.kept) {return 0;}   /* same on every rank: keeping was collective */
     g_kept_topology.kept = 0;
     long long identity = 0, eligibility = 0;
     ghost_exchange_topology_stamp(&identity, &eligibility);
-    int ok = (identity == g_kept_topology.identity_epoch) && (eligibility == g_kept_topology.eligibility_epoch)
+    int ok = (identity == g_kept_topology.identity_epoch)
           && (NumPart == g_kept_topology.num_local) && (N_gas == g_kept_topology.num_gas_local) && !ghost_pool_is_live();
-    if(ok) {   /* the same active rows, in the same order */
-        int n = 0;
+    int local_pruned = 0;
+    if(ok) {   /* surviving active gas rows must be an exact subsequence of gizmo_sym_active_indices, with only Mass<=0 rows dropped */
+        int k = 0;
         for(int ii : ActiveParticleList) {
             if(P[ii].Type != 0 || P[ii].Mass <= 0) {continue;}
-            if(n >= gizmo_sym_num_active || gizmo_sym_active_indices[n] != ii) {ok = 0; break;}
-            n++;
+            while(k < gizmo_sym_num_active && gizmo_sym_active_indices[k] != ii) {
+                const int skipped = gizmo_sym_active_indices[k];
+                if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
+                local_pruned = 1;
+                k++;
+            }
+            if(!ok || k >= gizmo_sym_num_active) {ok = 0; break;}
+            k++;
         }
-        if(n != gizmo_sym_num_active) {ok = 0;}
+        while(ok && k < gizmo_sym_num_active) {
+            const int skipped = gizmo_sym_active_indices[k];
+            if(skipped < 0 || skipped >= NumPart || P[skipped].Type != 0 || P[skipped].Mass > 0) {ok = 0; break;}
+            local_pruned = 1;
+            k++;
+        }
     }
     int restored = 0;
     if(ok && g_kept_topology.parked) {restored = ghost_pool_restore(); ok = restored;}
-    int all_ok = 0;
-    MPI_Allreduce(&ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    int flags_in[2] = {ok ? 0 : 1, (eligibility != g_kept_topology.eligibility_epoch || local_pruned) ? 1 : 0};
+    int flags_out[2] = {0, 0};
+    MPI_Allreduce(flags_in, flags_out, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    int all_ok = (flags_out[0] == 0);
+    const int any_elig_changed = flags_out[1];
     if(all_ok && g_kept_topology.parked && ghost_refresh_values() != GHOST_REFRESH_OK) {all_ok = 0;}   /* collective outcome */
     if(!all_ok) {
         if(restored) {ghost_exchange_cleanup();} else {ghost_pool_discard_parked();}
         gizmo_sym_neighbor_list_free();
         return 0;
+    }
+    if(any_elig_changed) {
+        const int old_n_act = gizmo_sym_num_active;
+        const int64_t old_pairs = gizmo_sym_neighbor_list.total_pairs;
+        int new_n_act = 0;
+        int64_t new_pairs = 0;
+        int64_t *offsets = gizmo_sym_neighbor_list.offsets;
+        int *neighbors = gizmo_sym_neighbor_list.neighbors;
+        if(old_n_act > 0 && offsets && neighbors) {
+            for(int aa = 0; aa < old_n_act; aa++) {
+                const int i = gizmo_sym_active_indices[aa];
+                const int64_t q0 = offsets[aa], q1 = offsets[aa + 1];
+                if(i < 0 || i >= NumPart || P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+                gizmo_sym_active_indices[new_n_act] = i;
+                offsets[new_n_act] = new_pairs;
+                for(int64_t q = q0; q < q1; q++) {
+                    const int j = neighbors[q];
+                    if(j >= 0 && j < NumPart && P[j].Type == 0 && P[j].Mass > 0) {
+                        neighbors[new_pairs++] = j;
+                    }
+                }
+                new_n_act++;
+            }
+            offsets[new_n_act] = new_pairs;
+        }
+        /* Keep memory_ledger kept-list accounting exact against free_neighbor_list / gizmo_sym_neighbor_list_free */
+        if(gizmo_sym_neighbor_list.on_heap) {
+            const long long old_csr_bytes = (long long)((size_t)(old_n_act + 1) * sizeof(int64_t)
+                                            + (size_t)(old_pairs > 0 ? old_pairs : 1) * sizeof(int));
+            const long long new_csr_bytes = (long long)((size_t)(new_n_act + 1) * sizeof(int64_t)
+                                            + (size_t)(new_pairs > 0 ? new_pairs : 1) * sizeof(int));
+            if(new_csr_bytes != old_csr_bytes) {gizmo_kept_list_grow(new_csr_bytes - old_csr_bytes);}
+        }
+        if(gizmo_sym_active_indices_on_heap) {
+            const long long old_act_bytes = (long long)((size_t)(old_n_act > 0 ? old_n_act : 1) * sizeof(int));
+            const long long new_act_bytes = (long long)((size_t)(new_n_act > 0 ? new_n_act : 1) * sizeof(int));
+            if(new_act_bytes != old_act_bytes) {gizmo_kept_list_grow(new_act_bytes - old_act_bytes);}
+        }
+        gizmo_sym_num_active = new_n_act;
+        gizmo_sym_neighbor_list.num_active = new_n_act;
+        gizmo_sym_neighbor_list.total_pairs = new_pairs;
+        int has_act = (new_n_act > 0) ? 1 : 0;
+        MPI_Allreduce(&has_act, &gizmo_sym_any_active_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     }
     return 1;
 }
