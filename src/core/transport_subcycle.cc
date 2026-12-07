@@ -51,8 +51,9 @@ GHOST_WRITEBACK_BUNDLE_END(transport_substep)
  *   FoF ..................................... reorders particles: never kept on a FoF step
  *   RT source injection, RT chemistry ....... values; may import and clean up a pool of
  *                                             its own, which the parked one is immune to
- *   special (reflecting/outflow) boundaries and excision move or remove particles in the
- *   window, so those builds never keep.
+ *   special (reflecting/outflow) boundaries and GR excision move or remove particles in the
+ *   window, so those builds never keep; non-GR apply_excision only zeroes mass in place and
+ *   signals ghost_exchange_gas_eligibility_changed when a gas cell is actually excised.
  * A new routine placed in that window must be added here and signalled, or the kept topology
  * is unsafe.
  *
@@ -66,7 +67,7 @@ static struct {
 
 int transport_subcycle_keep_wanted(void)
 {
-#if defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) || defined(PARTICLE_EXCISION)
+#if defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) || (defined(PARTICLE_EXCISION) && defined(GENERAL_RELATIVITY))
     return 0;
 #endif
 #if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
