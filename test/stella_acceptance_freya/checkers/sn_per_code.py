@@ -371,7 +371,8 @@ def table_ejecta_mass(m, z, m_init, z_axis, pre, rem, winds_on=True):
 
 def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
                       forced_expected=False, winds_on=True, fnodes=None, remnant=None,
-                      slack=1.0e-3, wind_total=None, birth_masses=None):
+                      slack=1.0e-3, wind_total=None, birth_masses=None,
+                      slot4_exists=False, zbirth=None):
     """B'', the ejecta mass against the formula the CODE uses. Returns (findings, n, n_skipped).
 
     REWRITTEN 2026-12-07. This checked M_preSN - remnant_mass, plain-bilinear. The code computes
@@ -405,23 +406,34 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
     Logging M_at_SN_trigger would remove the last assumption and make this exact, the same
     one-column fix as Z_birth. Until then this is the strongest honest form.
 
-    MEASURED on the live WLM run, 2026-12-07, after the M_death model was corrected:
+    M_death IS THE PARTICLE'S BIRTH MASS MINUS ITS OWN WIND, and the birth mass is the
+    PARTICLE'S, not the star's drawn mass. resolvedism_birth_mass_solar (resolvedism_fb.cc:157)
+    returns MstarSampleIMF[4], set at birth as `P[i].MstarSampleIMF[4] = P[i].Mass` and
+    commented "birth mass after IMF accretion [code]: wind closure reference"
+    (resolvedism_imf_sampling.cc:158); cum_injected is that minus P[i].Mass (:224, :346). IMF
+    accretion stops once the deficit is within 1% of the drawn mass, so a particle can be born
+    up to 1% LIGHTER than the star it hosts: 967 of 5230 WLM stars are more than 0.1% short,
+    worst 0.989%. SNinfo column 8 is the DRAWN mass and is the TABLE IDENTITY only -- every
+    lookup here uses it, the mass budget never does.
+
+    MEASURED on the live WLM run, 2026-12-07, with M_death = slot 4 - the interpolated wind:
 
         id 4696108  88.875 Msun  FSN, sum f = 0   M_ej = 0 exactly            ok
-        id 2703352  22.066 Msun  CCSN                        rel 1.67e-05    ok
-        id 1969466  24.668 Msun  CCSN                        rel 3.56e-06    ok
-        id 5562720  13.980 Msun  CCSN                        rel 2.6e-03     FAIL
+        id 5562720  13.980 Msun  CCSN   birth 13.944023 (-0.2572%)  rel 2.20e-05   ok
+        id 2703352  22.066 Msun  CCSN   birth as drawn              rel 1.32e-05   ok
+        id 1969466  24.668 Msun  CCSN   birth 24.667743 (-0.0000%)  rel 1.42e-05   ok
+        id 4301924  24.461 Msun  CCSN   birth as drawn              rel 2.06e-06   ok
 
-    THE ONE REMAINING ROW STRADDLES A PRESCRIPTION SEAM, not a remnant-type boundary. The mass
-    nodes bracketing 13.980 are 12 and 14, and the tables' own remnant_source attribute says
-    "PARSEC v2 VMS ... for M >= 14; 8-14 Msun: NS of the Limongi+(2025) mass cut". So that cell
-    interpolates across two different physics sources while both corners report the same remnant
-    type -- and the rt-aware rule, which exists to stop interpolation across a TYPE boundary,
-    does not see a SOURCE boundary. The two rows that now agree to 1e-5 are both inside the
-    PARSEC band. Whether the code should guard the 14 Msun seam the way it guards type
-    boundaries is a question for whoever owns the tables; this checker reports it rather than
-    widening a tolerance over it.
-    """
+    THE PRESCRIPTION-SEAM PARAGRAPH THAT STOOD HERE WAS WRONG AND IS DELETED, deliberately
+    rather than left as history, so that nobody re-opens it from this comment. It claimed the
+    13.980 Msun row straddled the tables' 14 Msun remnant_source seam (Limongi+2025 mass cut
+    below, PARSEC v2 VMS at and above). Orion retired it with table arithmetic: 13.980 sits at
+    index fraction 0.9907, so the cell is 99% the 14 Msun node; closure holds to <= 8e-9 at
+    every node from 10 to 20 Msun; and sum(f) is smooth across 14 (12 -> 0.87763,
+    14 -> 0.89821, 16 -> 0.91033). The row's 0.26% was the drawn-vs-birth mass error in THIS
+    FUNCTION, nothing to do with the tables. Recorded as rules 29-29e; STL-662 is closed.
+
+        """
     findings, checked, skipped = [], 0, 0
     if fnodes is None or remnant is None:
         return ([('skip', 'ejecta NOT CHECKED: the death-fraction table could not be built '
@@ -431,8 +443,17 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
         if r[C_STATUS] == ST_NOGAS:
             continue
         m, logged = r[C_MSTAR], r[C_MEJ]
-        fsum = interp2d_rt_aware(m, z_run, m_init, z_axis, fnodes, remnant)
-        rt_near = code_remnant_type(m, z_run, m_init, z_axis, remnant)
+        # PER-ROW METALLICITY, not the run's. The code looks the ejecta up at the star's own
+        # BirthMetallicity: get_star_info takes log10(DMAX(P[i].BirthMetallicity, 1e-10)), and
+        # the death path (:1285) has NO InitMetallicity fallback and floors at 1e-10, not at the
+        # IC floor. Using z_run was right only because BirthMetallicity is uniform in WLM --
+        # the same "correct by coincidence" shape as the first-match join bug (Orion, finding 3).
+        z_ej, z_ej_how = z_run, 'run'
+        _zb = (zbirth or {}).get(row_key(r))
+        if _zb is not None:
+            z_ej, z_ej_how = (_zb if _zb > 0 else 1.0e-10), 'row'
+        fsum = interp2d_rt_aware(m, z_ej, m_init, z_axis, fnodes, remnant)
+        rt_near = code_remnant_type(m, z_ej, m_init, z_axis, remnant)
         norm = ((1.0 / fsum) if fsum > 0 else 0.0) if (rt_near == REM_PISN or fsum > 1) else 1.0
         checked += 1
         if fsum <= 0.0:
@@ -449,7 +470,7 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
                              % (r[C_ID], m, fsum, rt_near)))
             continue
         implied = logged / (norm * fsum)
-        m_pre = interp2d_rt_aware(m, z_run, m_init, z_axis, pre, remnant) if pre else m
+        m_pre = interp2d_rt_aware(m, z_ej, m_init, z_axis, pre, remnant) if pre else m
         # THE EXPECTED MASS AT DEATH IS M_preSN, not a bracket. With winds on the code
         # force-dumps the whole table wind budget in the step before the death event
         # (resolvedism_fb.cc:331-362, "Refresh dM_pending from the table at age=lifetime"), so
@@ -471,12 +492,34 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
         # lookup above uses it. The MASS BUDGET is the particle's, so the birth mass for the
         # closure is slot 4 when a snapshot supplies it. Using the drawn mass here is what made
         # this check report a 0.26% defect on a correct run.
-        m_birth = (birth_masses or {}).get(int(r[C_ID]))
-        m_base = m_birth if m_birth and m_birth > 0 else m
+        key = row_key(r)
+        m_birth = (birth_masses or {}).get(key)
+        if m_birth is not None and m_birth > 0:
+            m_base = m_birth
+        elif winds_on and slot4_exists:
+            # SLOT 4 EXISTS IN THIS BUILD AND WE COULD NOT TRUST IT FOR THIS ROW -- the join
+            # found no match, or dropped the row as ambiguous. DO NOT fall back to the drawn
+            # mass: that is precisely the reference that produced the false 0.26% overshoot,
+            # so the fallback would re-introduce the bug for exactly the rows the join refused
+            # to guess at, and silently. "Could not check" is not "is correct": report
+            # UNVERIFIED, which blocks unless --allow-unverified is given, so it cannot hide
+            # in a long gate output. (Orion's prescription, reviewing 19b48a3af; the earlier
+            # quiet fallback was my bug.)
+            findings.append(('unverified',
+                             'id=%d m=%.3f: NOT CHECKED -- no trustworthy particle birth mass '
+                             '(slot 4 exists in this run but the join found no unambiguous '
+                             'match for this row). The drawn mass is NOT substituted: it is '
+                             'the wrong reference for the mass budget and would read as a '
+                             'false %0.2f%%-scale overshoot.' % (r[C_ID], m, 0.26)))
+            continue
+        else:
+            # Slot 4 genuinely absent (N_STELLAR_MASS < 5) or winds off, where nothing uses it
+            # for closure. The drawn mass is then the only reference there is.
+            m_base = m
         if not winds_on:
             m_death = m_base
         elif wind_total is not None:
-            m_death = m_base - interp2d(m, z_run, m_init, z_axis, wind_total)
+            m_death = m_base - interp2d(m, z_ej, m_init, z_axis, wind_total)
         else:
             m_death = m_pre        # no wind table: the node-consistent proxy, less exact
         want = norm * fsum * m_death
@@ -821,6 +864,18 @@ def winds_are_on(run):
     return None, None
 
 
+def row_key(r):
+    """The identity of an SNinfo ROW, not of a particle. Keys every join result.
+
+    An ID alone is not a row identity: children of one base ID share it, and slot 0 is reused
+    after a star dies, so one ID can own several rows with different drawn masses and different
+    death times. Keying a join result by ID gives every such row the value of whichever match
+    was processed last -- the same silent overwrite the join itself was written to remove, one
+    level up. Found by Orion reviewing bb0f97f9e/19b48a3af.
+    """
+    return (int(r[C_ID]), float(r[C_MSTAR]), float(r[C_T]))
+
+
 def join_rows_to_particles(run, rows):
     """Join each SNinfo row to ITS star particle entry. Returns ({id: (M_birth, Z_birth)}, how).
 
@@ -846,12 +901,15 @@ def join_rows_to_particles(run, rows):
     try:
         import h5py
     except ImportError:
-        return {}, 'h5py not importable'
+        return {}, 'h5py not importable', False
     import glob
     want = {}
     for r in rows:
         want.setdefault(int(r[C_ID]), []).append((float(r[C_MSTAR]), float(r[C_T])))
     out, used, seen, collide = {}, [], {}, set()
+    slot4_exists = False       # did ANY snapshot carry a 5-slot array? distinguishes
+                               # "N_STELLAR_MASS < 5, no slot 4 in this build" from
+                               # "slot 4 exists and we could not match this row"
     for path in sorted(glob.glob(os.path.join(run, 'output', 'snapshot_*.hdf5'))):
         try:
             fh = h5py.File(path, 'r')
@@ -866,7 +924,14 @@ def join_rows_to_particles(run, rows):
             sm = grp['SampleIMFStellarMasses']
             if getattr(sm, 'ndim', 1) < 2 or sm.shape[1] < 5:
                 continue                               # N_STELLAR_MASS < 5: no slot 4 to read
+            slot4_exists = True
             t = float(fh['Header'].attrs['Time']) if 'Time' in fh['Header'].attrs else None
+            # Code mass unit -> Msun from the FILE, not a constant: the four Stella params all
+            # use UnitMass_in_g 1.989e43, so 1e10 is right today, but a different unit system
+            # would otherwise rescale every birth mass silently. io.cc:6065 writes this.
+            umass = 1.0e10
+            if 'UnitMass_In_CGS' in fh['Header'].attrs:
+                umass = float(fh['Header'].attrs['UnitMass_In_CGS']) / 1.989e33
             ids = grp['ParticleIDs'][:]
             arr = sm[:, :]
             zb = grp['BirthMetallicity'] if 'BirthMetallicity' in grp else None
@@ -882,19 +947,24 @@ def join_rows_to_particles(run, rows):
                     if t is not None and t > t_death:
                         continue                       # after this row's death: slot 0 reused
                     drawn = float(arr[k][0])
-                    if drawn <= 0 or abs(drawn - m_star) > 1.0e-3 * max(m_star, 1.0e-30):
+                    # ABSOLUTE window, not relative. SNinfo prints the drawn mass as %8.3f, so
+                    # the match error is at most 5e-4 Msun whatever the mass. A relative 1e-3
+                    # was 0.02 Msun at 20 Msun and 0.09 at 88, widening the collision chance
+                    # for no gain (Orion, reviewing the pushed tips).
+                    if drawn <= 0 or abs(drawn - m_star) > 1.0e-3:
                         continue                       # a different child of the same ID
-                    birth = float(arr[k][4]) * 1.0e10  # code mass unit -> Msun
+                    birth = float(arr[k][4]) * umass   # code mass unit -> Msun
                     cand = (birth if birth > 0 else None,
                             float(zcol[k]) if zcol is not None else None)
-                    prev = seen.get((pid, t))
+                    key = (pid, m_star, t_death)       # the ROW, not the particle
+                    prev = seen.get((key, t))
                     if prev is not None and prev != cand:
                         # TWO entries in ONE snapshot match this ID and drawn mass and disagree.
                         # The bug this join replaced was a SILENT overwrite, so refuse loudly
                         # rather than pick one: nothing in the row says which child fired.
-                        collide.add(pid)
-                    seen[(pid, t)] = cand
-                    out[pid] = cand
+                        collide.add(key)
+                    seen[(key, t)] = cand
+                    out[key] = cand
                     hit = True
             if hit and os.path.basename(path) not in used:
                 used.append(os.path.basename(path))
@@ -902,17 +972,19 @@ def join_rows_to_particles(run, rows):
             fh.close()
     if not out:
         return {}, ('no snapshot at or before the death times carries a matching '
-                    'PartType4 entry (ID + drawn mass)')
+                    'PartType4 entry (ID + drawn mass)'), slot4_exists
     if collide:
-        for pid in collide:
-            out.pop(pid, None)                         # no value is better than the wrong one
-        return out, ('AMBIGUOUS for %d row(s) %s: two PartType4 entries in one snapshot share '
-                     'the ID AND the drawn mass and disagree, so which child fired is not '
-                     'determinable from the row -- those rows are dropped, not guessed; '
-                     'matched on ID + drawn mass from %s, at or before each death time'
-                     % (len(collide), sorted(collide), ', '.join(used[-3:])))
+        for key in collide:
+            out.pop(key, None)                         # no value is better than the wrong one
+        return out, ('AMBIGUOUS for %d row(s) (id, m_drawn) %s: two PartType4 entries in one '
+                     'snapshot share the ID AND the drawn mass and disagree, so which child '
+                     'fired is not determinable from the row -- those rows are dropped, NOT '
+                     'guessed and NOT judged against the drawn mass; matched on ID + drawn '
+                     'mass from %s, at or before each death time'
+                     % (len(collide), sorted((k[0], k[1]) for k in collide),
+                        ', '.join(used[-3:]))), slot4_exists
     return out, ('matched on ID + drawn mass from %s, at or before each death time'
-                 % ', '.join(used[-3:]))
+                 % ', '.join(used[-3:])), slot4_exists
 
 
 def ic_metallicity_floor(run):
@@ -975,7 +1047,8 @@ def table_verdict(bad, n_unverified, allow_unverified=False):
 
 def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0e4,
                         forced_expected=False, winds_on=True, z_floor=None, floor_how=None,
-                        zbirth=None, zbirth_how=None, birth_masses=None):
+                        zbirth=None, zbirth_how=None, birth_masses=None,
+                        slot4_exists=False):
     """B: load the run's own tables, then compare. Only the load needs h5py."""
     try:
         import h5py
@@ -1069,6 +1142,7 @@ def check_against_table(rows, tables_path, z_solar, tol_life=1.0e-5, step_yr=1.0
         fnodes = death_ejecta_fraction_nodes(ej_sn, ej_agb, rem, remnant,
                                              wind_total=wind_total, winds_on=bool(winds_on))
         ej_find, ej_n, ej_skip = check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run,
+                                                   slot4_exists=slot4_exists, zbirth=zbirth,
                                                    forced_expected=forced_expected,
                                                    winds_on=bool(winds_on),
                                                    fnodes=fnodes, remnant=remnant,
@@ -1326,7 +1400,7 @@ def main():
     elif step_yr is None:
         step_yr, step_how = 1.0e4, 'FALLBACK 1e4 yr -- NOT measured (%s)' % step_how
     print('        dt bound %.4g yr  (%s)' % (step_yr, step_how))
-    joined, join_how = join_rows_to_particles(args.run, rows)
+    joined, join_how, slot4_exists = join_rows_to_particles(args.run, rows)
     birth_masses = {k: v[0] for k, v in joined.items() if v[0]}
     zbirth = {k: v[1] for k, v in joined.items() if v[1]}
     print('        particle join  %d of %d rows; %s' % (len(joined), len(rows), join_how))
@@ -1342,7 +1416,7 @@ def main():
                               winds_on=True if winds is None else winds,
                               z_floor=z_floor, floor_how=floor_how,
                               zbirth=zbirth, zbirth_how=zbirth_how,
-                              birth_masses=birth_masses)
+                              birth_masses=birth_masses, slot4_exists=slot4_exists)
     if tbl[0] is None:
         print('B  table    %s      %s'
               % ('SKIP' if args.allow_table_skip else 'FAIL', tbl[1]))
@@ -1392,8 +1466,17 @@ def main():
                        % ej_note)
         else:
             ej_verdict, ej_blocks = table_verdict(ej_fail, len(ej_unver), args.allow_unverified)
+        # BREAK THE COUNTS OUT. The note's leading "N of N rows" is the number CHECKED, so a
+        # single unverified row used to print as "UNVERIFIED  26 of 26 rows", reading as though
+        # all 26 were unverified when 14 closed at rel ~1e-5 and ONE was unchecked. Same failure
+        # of reporting as the lifetime message that rendered a real 1.348e-05 as "0.0% off":
+        # print at the precision of the thing being judged.
         if ej_unver:
-            ej_note = '%s; %d UNVERIFIED' % (ej_note, len(ej_unver))
+            n_unmatched = sum(1 for e in ej_unver if 'NOT CHECKED' in str(e))
+            ej_note = ('%s; %d UNVERIFIED of which %d NOT CHECKED (no trustworthy particle '
+                       'birth mass) and %d inside the wind-residual bracket; %d closed'
+                       % (ej_note, len(ej_unver), n_unmatched, len(ej_unver) - n_unmatched,
+                          sum(1 for l in ej_lines if ' rel ' in str(l))))
         print("B'' ejecta  %s      %s" % (ej_verdict, ej_note))
         if ej_blocks and not ej_fail:
             extra_fail += 1

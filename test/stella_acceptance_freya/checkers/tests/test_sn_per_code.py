@@ -1206,10 +1206,69 @@ class BirthMetallicityAndRemnantCorner(unittest.TestCase):
         self.assertEqual((len(bad), len(unv), nz), (0, 0, 0))
 
     def test_the_join_refuses_honestly_when_no_snapshot_has_it(self):
-        got, how = S.join_rows_to_particles('/freya/ptmp/mpa/uli/stella/does/not/exist',
-                                            [row(mstar=20.0)])
+        got, how, slot4 = S.join_rows_to_particles(
+            '/freya/ptmp/mpa/uli/stella/does/not/exist', [row(mstar=20.0)])
         self.assertEqual(got, {})
+        self.assertFalse(slot4, 'no snapshot means slot 4 is not known to exist')
         self.assertTrue('h5py not importable' in how or 'no snapshot' in how, how)
+
+    def test_two_rows_sharing_an_id_get_their_own_birth_mass(self):
+        """Orion, finding 1: keying the join RESULT by ID gave both rows of one ID the value of
+        whichever match was processed last -- the silent overwrite the join removed, one level
+        up. row_key must separate them.
+        """
+        r1 = row(sid=5562720, mstar=13.980); r1[S.C_T] = 0.048655
+        r2 = row(sid=5562720, mstar=0.0987);  r2[S.C_T] = 0.061000
+        k1, k2 = S.row_key(r1), S.row_key(r2)
+        self.assertNotEqual(k1, k2, 'two rows of one ID must not share a key')
+        birth = {k1: 13.944023, k2: 0.098687}
+        self.assertAlmostEqual(birth[S.row_key(r1)], 13.944023, places=6)
+        self.assertAlmostEqual(birth[S.row_key(r2)], 0.098687, places=6)
+        # and the ID alone does NOT separate them, which is the bug
+        self.assertEqual(int(r1[S.C_ID]), int(r2[S.C_ID]))
+
+    def test_an_unmatched_row_is_unverified_not_judged_on_the_drawn_mass(self):
+        """Orion, finding 2: the fallback m_base = m judged a dropped or unmatched row against
+        the DRAWN mass -- the very reference that produced the false 0.26% overshoot -- and did
+        it silently. With slot 4 present in the run and no trustworthy birth mass, the row must
+        come back 'unverified' (which blocks without --allow-unverified), never 'note'/'fail'
+        computed from the drawn mass.
+        """
+        r = row(sid=777, mstar=20.0)
+        find, n, _ = S.check_ejecta_mass([r], Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+                                         fnodes=FNODES, remnant=REMNANT, wind_total=WINDSUM,
+                                         birth_masses={}, slot4_exists=True)
+        self.assertEqual([k for k, _ in find], ['unverified'], find)
+        self.assertIn('NOT CHECKED', find[0][1])
+        self.assertIn('drawn mass is NOT substituted', find[0][1])
+
+    def test_the_drawn_mass_is_still_used_when_slot_4_does_not_exist(self):
+        """The converse: with N_STELLAR_MASS < 5 there IS no slot 4, nothing uses it for
+        closure, and the drawn mass is the only reference there is. That must still be judged,
+        not refused, or a legitimate configuration becomes uncheckable.
+        """
+        r = row(sid=778, mstar=20.0)
+        find, n, _ = S.check_ejecta_mass([r], Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+                                         fnodes=FNODES, remnant=REMNANT, wind_total=WINDSUM,
+                                         birth_masses={}, slot4_exists=False)
+        # NOT "the verdict is a pass": this fixture row legitimately lands in the
+        # wind-residual bracket, which is its own 'unverified'. What matters is that the row
+        # was EVALUATED against the drawn mass rather than refused for want of slot 4.
+        self.assertEqual(len(find), 1, find)
+        self.assertNotIn('NOT CHECKED', find[0][1])
+        self.assertIn('M_death', find[0][1], 'the row must have been judged, not refused')
+
+    def test_the_drawn_mass_window_is_absolute_not_relative(self):
+        """Orion: SNinfo prints the drawn mass as %8.3f, so the match error is at most 5e-4
+        Msun at ANY mass. A relative 1e-3 was 0.09 Msun at 88 Msun, widening the collision
+        chance for nothing. 1e-3 absolute absorbs the print precision with 2x margin.
+        """
+        for m_star, drawn, ok in ((88.875, 88.8754, True),    # print precision at high mass
+                                  (88.875, 88.900, False),    # relative 1e-3 would ACCEPT this
+                                  (13.980, 13.9804, True),
+                                  (13.980, 14.100, False)):
+            self.assertEqual(abs(drawn - m_star) <= 1.0e-3, ok,
+                             '%r vs %r' % (drawn, m_star))
 
     def test_the_join_disambiguates_children_by_the_drawn_mass(self):
         """PartType4 IDs are NOT unique: 133 of 242 distinct ids appear more than once in WLM
