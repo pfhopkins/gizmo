@@ -81,14 +81,6 @@ KOKKOS_INLINE_FUNCTION
 MyFloat f_Oplus(MyFloat nHp) { return nHp; }
 
 /* Fraction of C atoms in C+ */
-#if defined(__HIP_DEVICE_COMPILE__)
-/* Keep f_Cplus out-of-line in HIP device code: inlining its divergent CR/FUV
- * sub-tree into find_abundances_and_rates_impl pushes gfx90a (ROCm 7.0.2 /
- * AMD Clang 20) to the 192 VGPR + 64 AGPR ceiling, where the backend can place
- * a VGPR->AGPR spill of a live pointer inside a divergent branch before
- * s_or_b64 exec (causing HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION 0x29). */
-__attribute__((noinline))
-#endif
 KOKKOS_INLINE_FUNCTION
 MyFloat f_Cplus(int i, MyFloat temp, MyFloat x_elec, MyFloat shieldfac, struct particle_data *pp, struct gas_cell_data *cell)
 {

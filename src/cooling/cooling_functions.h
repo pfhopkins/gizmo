@@ -296,9 +296,13 @@ double find_abundances_and_rates_impl(double logT, double rho, int target, doubl
         }
 #ifdef SIMPLE_STEADYSTATE_CHEMISTRY
         if(target >= 0) {
+            /* Evaluate Oplus before Cplus: Oplus reads pp[target].Metallicity[4] while Cplus
+             * inlines a deep divergent CR/FUV branch; keeping &pp[target].Metallicity[0] live
+             * across that branch triggers an AMD Clang 20 (ROCm 7.0.2, gfx90a) VGPR->AGPR
+             * spill-placement bug (HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION 0x29). */
             n_elec += alkali_elec + mol_ion_elec;
-            n_elec += return_electron_fraction_from_Cplus(target, T_lin, neold, shieldfac, pp, cell);
             n_elec += return_electron_fraction_from_Oplus(target, nHp, pp, cell);
+            n_elec += return_electron_fraction_from_Cplus(target, T_lin, neold, shieldfac, pp, cell);
         }
 #endif
 #endif
