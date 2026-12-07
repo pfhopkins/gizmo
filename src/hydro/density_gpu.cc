@@ -403,8 +403,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         } else
 #endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */
         {
-        const bool host_dynamic = (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)num_active) != 0);
-        gizmo_gpu_kernel_launch_host_dynamic("hydro_kernel", num_active, host_dynamic, KOKKOS_LAMBDA(int aa) {
+        auto hydro_body = KOKKOS_LAMBDA(int aa) {
             int ii = active[aa];
 
             /* particle2in equivalent: load searching particle data */
@@ -616,7 +615,16 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 
             /* Store output for this particle */
             kout[aa] = out;
-        }); /* end KOKKOS_LAMBDA */
+        }; /* end KOKKOS_LAMBDA */
+        if(substep_mode != HYDRO_PAIR_HYDRO_PASS) {
+            /* Transport sub-step rows are level-sorted with uneven per-row work;
+             * dynamic host scheduling balances them while the Morton-ordered
+             * hydro pass keeps static scheduling for L1/L2 spatial locality. */
+            const bool host_dynamic = (gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)num_active) != 0);
+            gizmo_gpu_kernel_launch_host_dynamic("hydro_kernel", num_active, host_dynamic, hydro_body);
+        } else {
+            gizmo_gpu_kernel_launch("hydro_kernel", num_active, hydro_body);
+        }
         }
     }
 

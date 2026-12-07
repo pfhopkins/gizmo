@@ -64,18 +64,28 @@ void cosmic_ray_diffusion_compute_pair_impl(
     (void)face_vel_diff; (void)face_area_dot_vel; (void)Riemann_S_M; (void)bhat;
     const double sqrtthreeinv = 1. / sqrt(3.0);
     const double cosmo_unit = All.cf_a3inv;
-    const double inv_cosmo_unit = (pre != nullptr) ? 0.0 : (1.0 / cosmo_unit);
-    const double V_i_phys = (pre != nullptr) ? pre->V_i_phys : (V_i * inv_cosmo_unit);
-    const double V_j_phys = (pre != nullptr) ? pre->V_j_phys : (V_j * inv_cosmo_unit);
     const bool pair_valid = (local.Mass > 0) && (P[j].Mass > 0)
                          && (dt_hydrostep > MIN_REAL_NUMBER) && (Face_Area_Norm > MIN_REAL_NUMBER);
-    const double inv_V_i_phys = (pre != nullptr) ? pre->inv_V_i_phys : ((V_i_phys > 0) ? (1.0 / V_i_phys) : 0.0);
-    const double inv_V_j_phys = (pre != nullptr) ? pre->inv_V_j_phys : ((V_j_phys > 0) ? (1.0 / V_j_phys) : 0.0);
-    const double inv_dt = (pre != nullptr) ? ((dt_hydrostep > MIN_REAL_NUMBER) ? pre->inv_dt : 0.0)
-                                           : ((dt_hydrostep > MIN_REAL_NUMBER) ? (1.0 / dt_hydrostep) : 0.0);
+    double V_i_phys, V_j_phys, inv_V_i_phys, inv_V_j_phys, inv_dt, L_min, inv_L_min;
+    if(pre != nullptr) {
+        V_i_phys = pre->V_i_phys;
+        V_j_phys = pre->V_j_phys;
+        inv_V_i_phys = pre->inv_V_i_phys;
+        inv_V_j_phys = pre->inv_V_j_phys;
+        inv_dt = (dt_hydrostep > MIN_REAL_NUMBER) ? pre->inv_dt : 0.0;
+        L_min = pre->L_min;
+        inv_L_min = pre->inv_L_min;
+    } else {
+        const double inv_cosmo_unit = 1.0 / cosmo_unit;
+        V_i_phys = V_i * inv_cosmo_unit;
+        V_j_phys = V_j * inv_cosmo_unit;
+        inv_V_i_phys = (V_i_phys > 0) ? (1.0 / V_i_phys) : 0.0;
+        inv_V_j_phys = (V_j_phys > 0) ? (1.0 / V_j_phys) : 0.0;
+        inv_dt = (dt_hydrostep > MIN_REAL_NUMBER) ? (1.0 / dt_hydrostep) : 0.0;
+        L_min = DMIN(Particle_Size_i, Particle_Size_j);
+        inv_L_min = (L_min > 0) ? (1.0 / L_min) : 0.0;
+    }
     const double Face_Area_Norm_sq = Face_Area_Norm * Face_Area_Norm;
-    const double L_min = (pre != nullptr) ? pre->L_min : DMIN(Particle_Size_i, Particle_Size_j);
-    const double inv_L_min = (pre != nullptr) ? pre->inv_L_min : ((L_min > 0) ? (1.0 / L_min) : 0.0);
     const double two_vsig = 2. * kernel_vsig;
     const double r_phys = kernel_r * All.cf_atime;
     const double f_direct_max_prefac = 0.25 * DMIN(V_i_phys, V_j_phys) * inv_dt;
@@ -120,9 +130,13 @@ void cosmic_ray_diffusion_compute_pair_impl(
                 double scalar_j;
                 if constexpr (CachedMode) {
                     const double ecr_j = CellP[j].CosmicRayEnergyPred[k_CRegy];
-                    scalar_j = (pre != nullptr)
-                               ? ((ecr_j > 0) ? ((GAMMA_COSMICRAY(k_CRegy) - 1.) * ecr_j * pre->cr_inv_vol_j_phys) : 0.0)
-                               : (CosmicRayPressure_j[k_CRegy] * cosmo_unit);
+                    if(pre != nullptr) {
+                        scalar_j = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k_CRegy) - 1.) * ecr_j * pre->cr_inv_vol_j_phys) : 0.0;
+                    } else if(CosmicRayPressure_j != nullptr) {
+                        scalar_j = CosmicRayPressure_j[k_CRegy] * cosmo_unit;
+                    } else {
+                        scalar_j = 0.0;
+                    }
                 } else {
                     scalar_j = CosmicRayPressure_j[k_CRegy] * cosmo_unit;
                 }

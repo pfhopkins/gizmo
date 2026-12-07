@@ -752,7 +752,7 @@ void hydro_accumulate_neighbor_substep_cached(
     struct particle_data *P, struct gas_cell_data *CellP)
 {
     if(!(geom.Face_Area_Norm > 0.0)) {return;}
-    if(P[j].Mass <= 0 || CellP[j].Density <= 0) {return;}
+    if(!(P[j].Mass > 0 && CellP[j].Density > 0)) {return;}
 
     double dt_hydrostep = DMAX((double)local.dt_hydrostep_i, get_particle_timestep_in_physical(j, P));
 #ifdef TRANSPORT_SUBCYCLE

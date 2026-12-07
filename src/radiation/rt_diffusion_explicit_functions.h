@@ -170,14 +170,25 @@ void rt_diffusion_explicit_compute_pair_impl(
     Vec3<double> Fluxes_Rad_Flux[N_RT_FREQ_BINS];
 #endif
     if(!((local.Mass > 0) && (P[j].Mass > 0) && (dt_hydrostep > 0) && (Face_Area_Norm > 0))) { return; }
-    const double inv_a3inv_loc = (pre != nullptr) ? 0.0 : (1.0 / All.cf_a3inv);
-    const double V_i_phys = (pre != nullptr) ? pre->V_i_phys : (V_i * inv_a3inv_loc);
-    const double V_j_phys = (pre != nullptr) ? pre->V_j_phys : (V_j * inv_a3inv_loc);
-    const double inv_V_i_phys = (pre != nullptr) ? pre->inv_V_i_phys : (All.cf_a3inv / V_i);
-    const double inv_V_j_phys = (pre != nullptr) ? pre->inv_V_j_phys : (All.cf_a3inv / V_j);
-    const double inv_dt = (pre != nullptr) ? pre->inv_dt : (1.0 / dt_hydrostep);
-    const double L_min = (pre != nullptr) ? pre->L_min : DMIN(Particle_Size_i, Particle_Size_j);
-    const double inv_L_min = (pre != nullptr) ? pre->inv_L_min : ((L_min > 0.0) ? (1.0 / L_min) : 0.0);
+    double V_i_phys, V_j_phys, inv_V_i_phys, inv_V_j_phys, inv_dt, L_min, inv_L_min;
+    if(pre != nullptr) {
+        V_i_phys = pre->V_i_phys;
+        V_j_phys = pre->V_j_phys;
+        inv_V_i_phys = pre->inv_V_i_phys;
+        inv_V_j_phys = pre->inv_V_j_phys;
+        inv_dt = pre->inv_dt;
+        L_min = pre->L_min;
+        inv_L_min = pre->inv_L_min;
+    } else {
+        const double inv_a3inv_loc = 1.0 / All.cf_a3inv;
+        V_i_phys = V_i * inv_a3inv_loc;
+        V_j_phys = V_j * inv_a3inv_loc;
+        inv_V_i_phys = All.cf_a3inv / V_i;
+        inv_V_j_phys = All.cf_a3inv / V_j;
+        inv_dt = 1.0 / dt_hydrostep;
+        L_min = DMIN(Particle_Size_i, Particle_Size_j);
+        inv_L_min = (L_min > 0.0) ? (1.0 / L_min) : 0.0;
+    }
     const double f_direct_max_prefac = 0.25 * DMIN(V_i_phys, V_j_phys) * inv_dt;
     const Vec3<double> rsol_v_frame = rsol_corr * v_frame;
     const double rho_j_phys = CellP[j].Density * All.cf_a3inv;
