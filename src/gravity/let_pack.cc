@@ -470,7 +470,7 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
     /* Node[no] -> topleaf index, over ALL topleaves (owned AND foreign). Ownership is checked AFTER lookup
      * (DomainTask[t]==ThisTask), not baked into the map -- one SSOT lookup. */
     int *tl_lookup = (int *) mymalloc("LET_tl_lookup_scalars", (size_t) MaxNodes * sizeof(int));
-    for(int j = 0; j < MaxNodes; j++) tl_lookup[j] = -1;
+    memset(tl_lookup, -1, (size_t) MaxNodes * sizeof(int));
     for(int t = 0; t < NTopleaves; t++)
     {
         int no = DomainNodeIndex[t];
@@ -2761,7 +2761,12 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
             g_foreign_slot_prefix.resize((size_t) NTask + 1);
             for(int r = 0; r < NTask; r++) { g_foreign_slot_prefix[(size_t) r] = slot_prefix[r]; }
             g_foreign_slot_prefix[(size_t) NTask] = acc;
-            g_foreign_remote_id.assign((size_t)(AllocatedForeignNodes > 0 ? AllocatedForeignNodes : 0), INT_MIN);
+            const int n_rid = (AllocatedForeignNodes > 0) ? AllocatedForeignNodes : 0;
+            g_foreign_remote_id.resize((size_t) n_rid);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_rid))
+#endif
+            for(int q = 0; q < n_rid; q++) {g_foreign_remote_id[(size_t) q] = INT_MIN;}
         }
         catch(const std::bad_alloc &)
         {
@@ -3169,7 +3174,7 @@ static int let_wire_plan_stream(const unsigned char *stream, int rcount, int run
  * local topleaf continuation (left as it is in a block no header covers).  Returns 0 on a record that cannot be
  * decoded or holds a link that is neither; the failing record and its raw links go to *bad_j, *bad_sib, *bad_next
  * when asked for (the caller's report, after the parallel pass). */
-enum { LET_DECODE_SOA_BATCH = 32 };
+enum { LET_DECODE_SOA_BATCH = 64 };
 
 template <class Sink>
 static int let_wire_decode_block(const struct let_decode_block &b, Sink &sink,

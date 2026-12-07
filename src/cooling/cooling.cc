@@ -3304,6 +3304,9 @@ void gizmo_kokkos_finalize(void)
     gpu_drift_workspace_release();
     gpu_force_update_release();
     domain_sumcost_release();
+#ifdef TRANSPORT_SUBCYCLE
+    hydro_substep_host_cache_release();
+#endif
 #if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
     cooling_gpu_buffers_release();
 #endif

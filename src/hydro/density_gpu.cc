@@ -143,10 +143,13 @@ struct transport_substep_cell_dyn {
 };
 
 static struct transport_substep_cell_compact *g_substep_dev_cells = nullptr;
+static struct transport_substep_cell_compact *g_substep_host_full = nullptr;
+static int g_substep_host_full_cap = 0;
 static struct transport_substep_cell_dyn     *g_substep_dev_dyn   = nullptr;
 static struct transport_substep_cell_dyn     *g_substep_host_dyn  = nullptr;
 static int g_substep_dev_cells_slots  = 0;
 static int g_substep_dev_dyn_cap      = 0;
+static int g_substep_host_dyn_cap     = 0;
 static int g_substep_dev_cells_packed = 0;
 static int g_substep_dev_cells_active = 0;
 static int g_substep_dirty_prefix_max = 0;
@@ -155,6 +158,7 @@ static std::vector<int> g_substep_ghost_idx_buf;
 static struct transport_substep_out *g_substep_dev_out  = nullptr;
 static struct transport_substep_out *g_substep_host_out = nullptr;
 static int g_substep_dev_out_rows = 0;
+static int g_substep_host_out_cap = 0;
 static int g_substep_host_out_pinned = 0;
 static int g_substep_host_dyn_pinned = 0;
 
@@ -184,9 +188,7 @@ static inline void pack_substep_cell_full(struct transport_substep_cell_compact 
 {
     const struct particle_data &p = P_host[idx];
     if(p.Type != 0 || !(p.Mass > 0)) {
-        dst.Mass = 0;
-        dst.Density = 0;
-        dst.dt_phys = 0;
+        dst = {};
         return;
     }
     const struct gas_cell_data &c = CellP_host[idx];
@@ -209,21 +211,12 @@ static inline void pack_substep_cell_full(struct transport_substep_cell_compact 
 
 static void hydro_substep_cells_release(void)
 {
+    /* Release device HBM allocations immediately so domain/treebuild sees full HBM;
+     * retain host/pinned staging buffers across steps (freed at shutdown by
+     * hydro_substep_host_cache_release()) to avoid per-step hipHostMalloc/mmap churn. */
     if(g_substep_dev_out)   {gizmo_gpu_free_device(g_substep_dev_out);   g_substep_dev_out = nullptr;}
-    if(g_substep_host_out)  {
-        if(g_substep_host_out_pinned) {gizmo_gpu_free_pinned_host(g_substep_host_out);}
-        else                          {free(g_substep_host_out);}
-        g_substep_host_out = nullptr;
-    }
-    g_substep_host_out_pinned = 0;
     g_substep_dev_out_rows = 0;
     if(g_substep_dev_dyn)   {gizmo_gpu_free_device(g_substep_dev_dyn);   g_substep_dev_dyn = nullptr;}
-    if(g_substep_host_dyn)  {
-        if(g_substep_host_dyn_pinned) {gizmo_gpu_free_pinned_host(g_substep_host_dyn);}
-        else                          {free(g_substep_host_dyn);}
-        g_substep_host_dyn = nullptr;
-    }
-    g_substep_host_dyn_pinned = 0;
     g_substep_dev_dyn_cap = 0;
     if(g_substep_dev_cells) {gizmo_gpu_free_device(g_substep_dev_cells); g_substep_dev_cells = nullptr;}
     g_substep_dev_cells_slots = 0;
@@ -231,6 +224,25 @@ static void hydro_substep_cells_release(void)
     g_substep_dev_cells_active = 0;
     g_substep_dirty_prefix_max = 0;
     g_substep_ghost_sync_all = 0;
+}
+
+static void hydro_substep_host_buffers_free(void)
+{
+    if(g_substep_host_full) {free(g_substep_host_full); g_substep_host_full = nullptr; g_substep_host_full_cap = 0;}
+    if(g_substep_host_out)  {
+        if(g_substep_host_out_pinned) {gizmo_gpu_free_pinned_host(g_substep_host_out);}
+        else                          {free(g_substep_host_out);}
+        g_substep_host_out = nullptr;
+    }
+    g_substep_host_out_pinned = 0;
+    g_substep_host_out_cap = 0;
+    if(g_substep_host_dyn)  {
+        if(g_substep_host_dyn_pinned) {gizmo_gpu_free_pinned_host(g_substep_host_dyn);}
+        else                          {free(g_substep_host_dyn);}
+        g_substep_host_dyn = nullptr;
+    }
+    g_substep_host_dyn_pinned = 0;
+    g_substep_host_dyn_cap = 0;
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
 
@@ -256,6 +268,14 @@ void hydro_substep_dev_cache_release(void)
     g_substep_dev_csr_rows = 0;
     g_substep_dev_csr_pairs = 0;
     g_substep_dev_csr_active = 0;
+}
+
+void hydro_substep_host_cache_release(void)
+{
+    hydro_substep_dev_cache_release();
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+    hydro_substep_host_buffers_free();
+#endif
 }
 
 void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, int n_sub,
@@ -310,12 +330,32 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, int n_sub,
     g_substep_dev_cells = (struct transport_substep_cell_compact *) gizmo_gpu_alloc_device(cells_bytes, "tsub_dev_cells");
     g_substep_dev_dyn   = (struct transport_substep_cell_dyn *)     gizmo_gpu_alloc_device(dyn_bytes, "tsub_dev_dyn");
     g_substep_dev_out   = (struct transport_substep_out *)          gizmo_gpu_alloc_device(out_bytes, "tsub_dev_out");
-    g_substep_host_dyn  = (struct transport_substep_cell_dyn *)     gizmo_gpu_alloc_pinned_host(dyn_bytes, "tsub_host_dyn");
-    if(g_substep_host_dyn) {g_substep_host_dyn_pinned = 1;}
-    else                   {g_substep_host_dyn = (struct transport_substep_cell_dyn *) malloc(dyn_bytes);}
-    g_substep_host_out  = (struct transport_substep_out *)          gizmo_gpu_alloc_pinned_host(out_bytes, "tsub_host_out");
-    if(g_substep_host_out) {g_substep_host_out_pinned = 1;}
-    else                   {g_substep_host_out = (struct transport_substep_out *) malloc(out_bytes);}
+    if(!g_substep_host_dyn || g_substep_host_dyn_cap < dyn_cap) {
+        if(g_substep_host_dyn) {
+            if(g_substep_host_dyn_pinned) {gizmo_gpu_free_pinned_host(g_substep_host_dyn);}
+            else                          {free(g_substep_host_dyn);}
+            g_substep_host_dyn = nullptr; g_substep_host_dyn_pinned = 0; g_substep_host_dyn_cap = 0;
+        }
+        g_substep_host_dyn = (struct transport_substep_cell_dyn *) gizmo_gpu_alloc_pinned_host(dyn_bytes, "tsub_host_dyn");
+        if(g_substep_host_dyn) {g_substep_host_dyn_pinned = 1; g_substep_host_dyn_cap = dyn_cap;}
+        else {
+            g_substep_host_dyn = (struct transport_substep_cell_dyn *) malloc(dyn_bytes);
+            if(g_substep_host_dyn) {g_substep_host_dyn_cap = dyn_cap;}
+        }
+    }
+    if(!g_substep_host_out || g_substep_host_out_cap < n_rows_later) {
+        if(g_substep_host_out) {
+            if(g_substep_host_out_pinned) {gizmo_gpu_free_pinned_host(g_substep_host_out);}
+            else                          {free(g_substep_host_out);}
+            g_substep_host_out = nullptr; g_substep_host_out_pinned = 0; g_substep_host_out_cap = 0;
+        }
+        g_substep_host_out = (struct transport_substep_out *) gizmo_gpu_alloc_pinned_host(out_bytes, "tsub_host_out");
+        if(g_substep_host_out) {g_substep_host_out_pinned = 1; g_substep_host_out_cap = n_rows_later;}
+        else {
+            g_substep_host_out = (struct transport_substep_out *) malloc(out_bytes);
+            if(g_substep_host_out) {g_substep_host_out_cap = n_rows_later;}
+        }
+    }
     if(!g_substep_dev_cells || !g_substep_dev_dyn || !g_substep_dev_out || !g_substep_host_dyn || !g_substep_host_out) {
         hydro_substep_cells_release();
         return;
@@ -349,27 +389,38 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     }
     if(!g_substep_dev_cells_packed) {
         if(n_rows_now <= 0) {return;} /* defer initial full pack until this rank actually runs a later substep */
-        const size_t full_bytes = (size_t)g_substep_dev_cells_slots * sizeof(struct transport_substep_cell_compact);
-        struct transport_substep_cell_compact *h_full = (struct transport_substep_cell_compact *) malloc(full_bytes);
-        if(!h_full) {hydro_substep_cells_release(); return;}
-        memset(h_full, 0, full_bytes);
+        /* Pack and upload ONLY [0, n_gas) and [num_local, num_local + num_ghosts) via a retained host
+         * staging buffer of size max(n_gas, num_ghosts) — skipping the [n_gas, num_local) DM/star hole
+         * and eliminating per-step 400 MB malloc/memset/munmap page-fault storms. */
+        const int need_cap = (n_gas > num_ghosts) ? n_gas : num_ghosts;
+        if(need_cap > 0) {
+            if(!g_substep_host_full || g_substep_host_full_cap < need_cap) {
+                free(g_substep_host_full);
+                g_substep_host_full = (struct transport_substep_cell_compact *) malloc((size_t)need_cap * sizeof(struct transport_substep_cell_compact));
+                g_substep_host_full_cap = g_substep_host_full ? need_cap : 0;
+            }
+            if(!g_substep_host_full) {hydro_substep_cells_release(); return;}
+            if(n_gas > 0) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_gas))
 #endif
-        for(int i = 0; i < n_gas; i++) {
-            pack_substep_cell_full(h_full[i], i, P_host, CellP_host);
-        }
-        if(num_ghosts > 0) {
+                for(int i = 0; i < n_gas; i++) {
+                    pack_substep_cell_full(g_substep_host_full[i], i, P_host, CellP_host);
+                }
+                gizmo_gpu_copy_to_device_staged(g_substep_dev_cells, g_substep_host_full,
+                                                (size_t)n_gas * sizeof(struct transport_substep_cell_compact));
+            }
+            if(num_ghosts > 0) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, num_ghosts))
 #endif
-            for(int g = 0; g < num_ghosts; g++) {
-                const int idx = num_local + g;
-                pack_substep_cell_full(h_full[idx], idx, P_host, CellP_host);
+                for(int g = 0; g < num_ghosts; g++) {
+                    pack_substep_cell_full(g_substep_host_full[g], num_local + g, P_host, CellP_host);
+                }
+                gizmo_gpu_copy_to_device_staged(g_substep_dev_cells + num_local, g_substep_host_full,
+                                                (size_t)num_ghosts * sizeof(struct transport_substep_cell_compact));
             }
         }
-        gizmo_gpu_copy_to_device_staged(g_substep_dev_cells, h_full, full_bytes);
-        free(h_full);
         g_substep_dev_cells_packed = 1;
         g_substep_dirty_prefix_max = 0;
         g_substep_ghost_sync_all = 0;

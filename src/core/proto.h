@@ -768,6 +768,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
 void gpu_drift_workspace_release(void);
 void gpu_force_update_release(void);
 void domain_sumcost_release(void);
+void hydro_substep_host_cache_release(void);
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
