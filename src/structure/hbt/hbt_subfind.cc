@@ -135,10 +135,11 @@ static void hbt_sf_gather(const void *local, long nitems, size_t itemsize, std::
     {
         long long tot = 0;
         for(int t = 0; t < NTask; t++) {cnt[t] = (int)nb[t]; dsp[t] = (int)tot; tot += nb[t];}
-        if(tot > INT_MAX) {bad = 1;} else {out.resize((size_t)(tot > 0 ? tot : 1) * itemsize);}
+        if(tot > INT_MAX) {bad = 1;}
+        else {try {out.resize((size_t)(tot > 0 ? tot : 1) * itemsize);} catch(const std::bad_alloc &) {out.clear(); bad = 2;}}
     }
     MPI_Bcast(&bad, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if(bad) {if(ThisTask == 0) {printf("SUBFIND_HBT: more than 2^31 items (group members in total) for task 0\n");} HBT_SF_FAIL(1192); out.clear(); return;}
+    if(bad) {if(ThisTask == 0) {printf(bad == 2 ? "SUBFIND_HBT: out of memory gathering group members on task 0\n" : "SUBFIND_HBT: more than 2^31 items (group members in total) for task 0\n");} HBT_SF_FAIL(1192); out.clear(); return;}
     MPI_Datatype item; MPI_Type_contiguous((int)itemsize, MPI_BYTE, &item); MPI_Type_commit(&item);
     MPI_Gatherv((void *)local, (int)nitems, item, ThisTask == 0 ? out.data() : NULL, cnt.data(), dsp.data(), item, 0, MPI_COMM_WORLD);
     MPI_Type_free(&item);
@@ -524,14 +525,43 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             }
         }
     };
-    if(ThisTask == 0) {setup();}
+    if(ThisTask == 0)
+    {
+        try {setup();}
+        catch(const std::bad_alloc &) {printf("SUBFIND_HBT: out of memory on task 0 during setup\n"); HBT_SF_FAIL(1208);}
+    }
     {   /* a failure of the set-up on task 0 stops all tasks here, before any of them waits for its groups */
         int err = hbt_sf_err; MPI_Bcast(&err, 1, MPI_INT, 0, MPI_COMM_WORLD);
         if(err) {if(hbt_sf_err == 0) {hbt_sf_err = err;} gizmo_exit_bad_stop_if_requested("hbt_subfind:setup"); return;}
     }
     int mycnt = 0;
     MPI_Scatter(cnt.data(), 1, MPI_INT, &mycnt, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    std::vector<xmem> my((size_t)mycnt + 1);
+    std::vector<xmem> my;
+    std::vector<long long> myord, myrank, lps, lpz;
+    std::vector<double> lp, lv, lm, lh, lu;
+    std::vector<int> lt;
+    {
+        int alloc_err = 0, alloc_err_all = 0;
+        try {
+            my.resize((size_t)mycnt + 1);
+            myord.resize((size_t)mycnt + 1);
+            myrank.assign((size_t)mycnt + 1, HBT_NONE);
+            lp.resize(3 * (size_t)mycnt + 3); lv.resize(3 * (size_t)mycnt + 3);
+            lm.resize((size_t)mycnt + 1); lh.resize((size_t)mycnt + 1); lu.resize((size_t)mycnt + 1);
+            lt.resize((size_t)mycnt + 1); lps.resize((size_t)mycnt + 1); lpz.resize((size_t)mycnt + 1);
+        } catch(const std::bad_alloc &) {
+            alloc_err = 1;
+            my.clear(); myord.clear(); myrank.clear();
+            lp.clear(); lv.clear(); lm.clear(); lh.clear(); lu.clear(); lt.clear(); lps.clear(); lpz.clear();
+        }
+        MPI_Allreduce(&alloc_err, &alloc_err_all, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(alloc_err_all) {
+            if(ThisTask == 0) {printf("SUBFIND_HBT: out of memory allocating per-task group buffers\n");}
+            HBT_SF_FAIL(1208);
+            gizmo_exit_bad_stop_if_requested("hbt_subfind:scatter_alloc");
+            return;
+        }
+    }
     MPI_Datatype xtype; MPI_Type_contiguous((int)sizeof(xmem), MPI_BYTE, &xtype); MPI_Type_commit(&xtype);
     MPI_Scatterv(sendbuf.data(), cnt.data(), dsp.data(), xtype, my.data(), mycnt, xtype, 0, MPI_COMM_WORLD);
     MPI_Type_free(&xtype);
@@ -540,11 +570,9 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
 
     /* every task: its groups, one after the other */
     struct subrow {long long group, rank, prev; int from_pool; hbt_subhalo_props p; unsigned long long mbid, mbchild; long long off[6];};
-    std::vector<subrow> mysubs; std::vector<long long> myord((size_t)mycnt + 1), myrank((size_t)mycnt + 1, HBT_NONE);   /* per member in the group's output order: list position, rank over the type mask */
+    std::vector<subrow> mysubs;
     long long cnts[5] = {0, 0, 0, 0, 0};   /* candidates, too short, dissolved, failed unbindings, bound members */
     {
-        std::vector<double> lp(3 * (size_t)mycnt + 3), lv(3 * (size_t)mycnt + 3), lm((size_t)mycnt + 1), lh((size_t)mycnt + 1), lu((size_t)mycnt + 1); std::vector<int> lt((size_t)mycnt + 1);
-        std::vector<long long> lps((size_t)mycnt + 1), lpz((size_t)mycnt + 1);
         for(int i = 0; i < mycnt; i++)
         {
             for(int k = 0; k < 3; k++) {lp[3 * i + k] = my[i].pos[k]; lv[3 * i + k] = my[i].vel[k];}

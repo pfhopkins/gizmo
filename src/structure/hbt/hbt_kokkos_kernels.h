@@ -111,25 +111,32 @@ struct hbt_kokkos_backend
         const bool alloc_ok = x.ok && m.ok && h.ok && id.ok && txt.ok && tht.ok && tself.ok && out.ok;
         if(!alloc_ok) {for(long i = 0; i < ntgt; i++) {res[i] = NAN;} return;}
         const Kernel k = phi; const double *xs = x.p, *ms = m.p, *hs_p = h.p, *xp = txt.p, *hp = tht.p; const long *is = id.p, *sp = tself.p; double *rp = out.p;
-        /* Two-level parallelism (one team per target, team-thread reduction over sources) so few-target / many-source calls keep the device fed. */
-        using team_policy = Kokkos::TeamPolicy<Exec>;
-        using team_member = typename team_policy::member_type;
+        /* Host execution spaces keep sequential source-order summation to preserve bitwise CPU rank-count invariance;
+           device execution spaces use two-level TeamPolicy (one team per target, TeamThreadRange over sources). */
         try {
-            Kokkos::parallel_for("hbt_direct_sum", team_policy((int)ntgt, Kokkos::AUTO), KOKKOS_LAMBDA(const team_member &team)
-            {
-                const long i = (long)team.league_rank();
-                const double x0 = xp[3 * i], y0 = xp[3 * i + 1], z0 = xp[3 * i + 2], ht_i = hp[i];
-                const long self_i = sp[i];
-                double sum = 0.0;
-                Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, nsrc), [=](const long j, double &lsum)
+            if constexpr (Kokkos::SpaceAccessibility<Exec, Kokkos::HostSpace>::accessible) {
+                Kokkos::parallel_for("hbt_direct_sum", range(0, ntgt), KOKKOS_LAMBDA(const long i) {
+                    rp[i] = hbt_potential_row_compact(xp + 3 * i, hp[i], sp[i], xs, ms, hs_p, is, nsrc, box, k);
+                });
+            } else {
+                using team_policy = Kokkos::TeamPolicy<Exec>;
+                using team_member = typename team_policy::member_type;
+                Kokkos::parallel_for("hbt_direct_sum", team_policy((int)ntgt, Kokkos::AUTO), KOKKOS_LAMBDA(const team_member &team)
                 {
-                    if(is[j] == self_i) {return;}
-                    const double dx = hbt_nearest(x0 - xs[3 * j], box), dy = hbt_nearest(y0 - xs[3 * j + 1], box), dz = hbt_nearest(z0 - xs[3 * j + 2], box);
-                    const double hs = hs_p[j];
-                    lsum += ms[j] * k(sqrt(dx * dx + dy * dy + dz * dz), (ht_i > hs) ? ht_i : hs);
-                }, sum);
-                Kokkos::single(Kokkos::PerTeam(team), [=]() {rp[i] = sum;});
-            });
+                    const long i = (long)team.league_rank();
+                    const double x0 = xp[3 * i], y0 = xp[3 * i + 1], z0 = xp[3 * i + 2], ht_i = hp[i];
+                    const long self_i = sp[i];
+                    double sum = 0.0;
+                    Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, nsrc), [=](const long j, double &lsum)
+                    {
+                        if(is[j] == self_i) {return;}
+                        const double dx = hbt_nearest(x0 - xs[3 * j], box), dy = hbt_nearest(y0 - xs[3 * j + 1], box), dz = hbt_nearest(z0 - xs[3 * j + 2], box);
+                        const double hs = hs_p[j];
+                        lsum += ms[j] * k(sqrt(dx * dx + dy * dy + dz * dz), (ht_i > hs) ? ht_i : hs);
+                    }, sum);
+                    Kokkos::single(Kokkos::PerTeam(team), [=]() {rp[i] = sum;});
+                });
+            }
             Exec().fence();
         } catch(...) {
             for(long i = 0; i < ntgt; i++) {res[i] = NAN;}
