@@ -502,6 +502,9 @@ enum {
   GIZMO_MEM_PARTICLE_SOA = 0,   /* P / CellP / WakeupDirty persistent particle storage (UVM) */
   GIZMO_MEM_TREE_NODES,         /* local + foreign tree-node arrays (UVM) */
   GIZMO_MEM_STL_TIMEBIN,        /* ActiveParticleList / Next- / PrevInTimeBin (host STL) */
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+  GIZMO_MEM_SINGLE_STARS,       /* stellar-evolution tables (galaxy_sf/) */
+#endif
   GIZMO_MEM_PINNED_HOST,        /* persistent page-locked host buffers (the staged host-to-device copy, Mode D's transfer staging) */
   GIZMO_MEM_NFAMILY
 };

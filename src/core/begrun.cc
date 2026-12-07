@@ -13,6 +13,10 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
+#include "../galaxy_sf/stellar_evolution_tables.h"
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+#include "../galaxy_sf/stella_tables_check.h"
+#endif
 #include "../sidm/dm_cooling_tables.h"   /* InitCool_dm() declaration only; the full dm_fluid_functions.h chain belongs in GPU_OBJS TUs where Kokkos_Core.hpp is in-scope, not in host TUs like this one */
 
 
@@ -293,6 +297,13 @@ void begrun(void)
     if(gizmo_poll_controlled_stop()) return; /* a network that failed to load stops the run here */
 #endif
 
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+    stellar_evolution_tables_init(); /* the installed tables are checked against their recorded hashes */
+    if(gizmo_poll_controlled_stop()) return;
+    stellar_evolution_tables_load();
+    if(gizmo_poll_controlled_stop()) return;
+#endif
+
 #ifdef TURB_DRIVING
     init_turb();
 #endif
@@ -330,6 +341,9 @@ void begrun(void)
       /* the restart file holds the previous run's table address, size and file name: keep the table loaded above */
       All.GR_MetricTable = all.GR_MetricTable; All.GR_MetricTableN = all.GR_MetricTableN; All.GR_MetricTableLog = all.GR_MetricTableLog;
       strcpy(All.GR_MetricTableFile, all.GR_MetricTableFile);
+#endif
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+      All.StellarTablesDev = all.StellarTablesDev; /* the restart file holds the previous run's addresses: keep the tables loaded above */
 #endif
       /* P[].wakeup is serialized; the flag that gates process_wake_ups on it is not. Force one pass so the
          requests that came back are serviced, instead of resuming with the gate shut over them. */
@@ -2212,6 +2226,13 @@ void read_parameter_file(char *fname)
         id[nt++] = STRING;
 #endif
 
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        strcpy(tag[nt], "StellarTablesFile");
+        addr[nt] = All.StellarTablesFile;
+        strcap[nt] = sizeof(All.StellarTablesFile);
+        id[nt++] = STRING;
+#endif
+
 #ifdef NUCLEAR_NETWORK
         strcpy(tag[nt], "NuclearNetworkDataFile");
         addr[nt] = All.NuclearNetworkDataFile;
@@ -3525,10 +3546,16 @@ void read_parameter_file(char *fname)
                 if(strcmp("NuclearBurningFloor_rho",tag[i])==0) {*((double *)addr[i])=0; continue;} /* default: no density floor */
                 if(strcmp("NuclearNSE_T_threshold",tag[i])==0) {*((double *)addr[i])=6.0e9; continue;} /* default: 6 GK */
 #endif
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+                if(strcmp("StellarTablesFile",tag[i])==0) {*((char *)addr[i])=0; continue;} /* set below */
+#endif
                 printf("ERROR. I miss a required value for tag '%s' (or alternate name '%s') in parameter file '%s'.\n", tag[i], alternate_tag[i], fname);
                 errorFlag = 1;
             }
         }
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        stella_tables_default_path(All.StellarTablesFile, sizeof(All.StellarTablesFile), "StellarTablesFile", "stellar_tables_unified.hdf5");
+#endif
 
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         errorFlag += read_agetracerlist(All.AgeTracerListFilename);
