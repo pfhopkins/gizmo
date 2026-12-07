@@ -15,6 +15,7 @@
 #define CHEM_TYPES_H
 
 #include <cmath>
+#include <stddef.h>
 #include "../../../GIZMO_config.h"   /* CHEMISTRYNETWORK sets the chtab/crphot/cst widths below */
 #include "../../../declarations/treecol_config.h"   /* NPIX and the tree-column species */
 
