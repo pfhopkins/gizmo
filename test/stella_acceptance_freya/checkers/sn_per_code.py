@@ -496,7 +496,12 @@ def check_ejecta_mass(rows, z_axis, m_init, pre, rem, z_run, tol=1.0e-3,
         m_birth = (birth_masses or {}).get(key)
         if m_birth is not None and m_birth > 0:
             m_base = m_birth
-        elif winds_on and slot4_exists:
+        elif slot4_exists:
+            # NOT gated on winds. With winds OFF the code's M_death is still the particle's
+            # birth mass after IMF accretion -- no wind is subtracted, but the same up-to-1%
+            # accretion shortfall is there -- so an unmatched row would fall back to the drawn
+            # mass and show the identical false 0.26% offset. The drawn-mass fallback is now
+            # left ONLY to N_STELLAR_MASS < 5, where slot 4 does not exist. Orion, finding (b).
             # SLOT 4 EXISTS IN THIS BUILD AND WE COULD NOT TRUST IT FOR THIS ROW -- the join
             # found no match, or dropped the row as ambiguous. DO NOT fall back to the drawn
             # mass: that is precisely the reference that produced the false 0.26% overshoot,
@@ -1401,8 +1406,14 @@ def main():
         step_yr, step_how = 1.0e4, 'FALLBACK 1e4 yr -- NOT measured (%s)' % step_how
     print('        dt bound %.4g yr  (%s)' % (step_yr, step_how))
     joined, join_how, slot4_exists = join_rows_to_particles(args.run, rows)
+    # `if v[0]` is deliberate for the MASS: a birth mass of 0 is not a measurement, it means
+    # the slot was never written, so dropping it is right.
     birth_masses = {k: v[0] for k, v in joined.items() if v[0]}
-    zbirth = {k: v[1] for k, v in joined.items() if v[1]}
+    # `is not None` is REQUIRED for the METALLICITY: Z = 0.0 is a legitimate measured value and
+    # it is FALSY. `if v[1]` silently dropped every zero-metallicity star, which then fell back
+    # to the run metallicity instead of the code's 1e-10 floor -- and a Z = 0 birth is exactly
+    # the case the spawn fix and its test exist for (stella_dev beec85b30). Orion, finding (a).
+    zbirth = {k: v[1] for k, v in joined.items() if v[1] is not None}
     print('        particle join  %d of %d rows; %s' % (len(joined), len(rows), join_how))
     print('        M_birth %d rows, Z_birth %d rows (same entry, so they cannot disagree)'
           % (len(birth_masses), len(zbirth)))

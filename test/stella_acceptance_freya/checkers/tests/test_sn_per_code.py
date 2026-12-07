@@ -1212,6 +1212,35 @@ class BirthMetallicityAndRemnantCorner(unittest.TestCase):
         self.assertFalse(slot4, 'no snapshot means slot 4 is not known to exist')
         self.assertTrue('h5py not importable' in how or 'no snapshot' in how, how)
 
+    def test_a_zero_birth_metallicity_is_kept_not_dropped(self):
+        """Orion, finding (a): Z = 0.0 is a legitimate measured value AND it is falsy, so a
+        `if v[1]` filter silently dropped every zero-metallicity star, which then fell back to
+        the run metallicity instead of the code's 1e-10 floor. A Z = 0 birth is exactly the
+        case the spawn fix exists for, so this is the row most in need of being judged at its
+        own metallicity, and it was the one guaranteed to miss.
+        """
+        joined = {('a',): (13.9, 0.0), ('b',): (14.0, 0.0014), ('c',): (15.0, None)}
+        kept = {k: v[1] for k, v in joined.items() if v[1] is not None}
+        self.assertIn(('a',), kept, 'Z = 0.0 must survive the filter')
+        self.assertEqual(kept[('a',)], 0.0)
+        self.assertNotIn(('c',), kept, 'a genuinely absent Z must not')
+        # the old, broken filter, kept to show what it did
+        dropped = {k: v[1] for k, v in joined.items() if v[1]}
+        self.assertNotIn(('a',), dropped)
+
+    def test_an_unmatched_row_is_unverified_with_winds_off_too(self):
+        """Orion, finding (b): the no-fallback rule was gated on winds. With winds OFF the
+        code's M_death is still the particle's birth mass after accretion -- no wind subtracted,
+        same up-to-1% shortfall -- so an unmatched row fell back to the drawn mass and showed
+        the identical false offset. slot4_exists alone must decide.
+        """
+        r = row(sid=779, mstar=20.0)
+        find, _, _ = S.check_ejecta_mass([r], Z_AXIS, M_INIT, MPRESN, REMMASS, 0.014,
+                                         fnodes=FNODES_NOWIND, remnant=REMNANT, winds_on=False,
+                                         birth_masses={}, slot4_exists=True)
+        self.assertEqual([k for k, _ in find], ['unverified'], find)
+        self.assertIn('NOT CHECKED', find[0][1])
+
     def test_two_rows_sharing_an_id_get_their_own_birth_mass(self):
         """Orion, finding 1: keying the join RESULT by ID gave both rows of one ID the value of
         whichever match was processed last -- the silent overwrite the join removed, one level
