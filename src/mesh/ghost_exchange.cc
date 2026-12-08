@@ -924,8 +924,8 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
             int staged_total = 0;
             for(int t = 0; t < NTask; t++) {staged_disp[t] = staged_total; staged_total += round_recv_count[t];}
             char *recv_rec = (char *) mymalloc("gx_fwd_rR", (size_t) (staged_total > 0 ? staged_total : 1) * rb);
-            gizmo_mpi_alltoallv_typed(send_rec, round_send_count, round_send_disp,
-                                      recv_rec, round_recv_count, staged_disp, rb, MPI_COMM_WORLD);
+            gizmo_mpi_alltoallv_p2p(send_rec, round_send_count, round_send_disp,
+                                    recv_rec, round_recv_count, staged_disp, rb, MPI_COMM_WORLD);
             const int slot_base = (int) (dst_P - P);   /* the delivered pool's first slot in P/CellP */
 #ifdef _OPENMP
 #pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged_total))
@@ -985,13 +985,13 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
            to dst_CellP would dereference out of bounds -- and no gas ghost can exist
            if no gas exists anywhere. */
         if(!recv_staged) {
-            gizmo_mpi_alltoallv_typed(send_P, round_send_count, round_send_disp,
-                                      dst_P, round_recv_count, round_recv_disp,
-                                      sizeof(struct particle_data), MPI_COMM_WORLD);
+            gizmo_mpi_alltoallv_p2p(send_P, round_send_count, round_send_disp,
+                                    dst_P, round_recv_count, round_recv_disp,
+                                    sizeof(struct particle_data), MPI_COMM_WORLD);
             if(All.TotN_gas > 0) {
-                gizmo_mpi_alltoallv_typed(send_CellP, round_send_count, round_send_disp,
-                                          dst_CellP, round_recv_count, round_recv_disp,
-                                          sizeof(struct gas_cell_data), MPI_COMM_WORLD);
+                gizmo_mpi_alltoallv_p2p(send_CellP, round_send_count, round_send_disp,
+                                        dst_CellP, round_recv_count, round_recv_disp,
+                                        sizeof(struct gas_cell_data), MPI_COMM_WORLD);
             }
         } else {
             /* The round lands packed in host staging, one run per peer, and each run is copied to the slots
@@ -1003,13 +1003,13 @@ static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
                 staged_slots * sizeof(struct particle_data));
             struct gas_cell_data *recv_CellP = recv_cellp ? (struct gas_cell_data *) mymalloc("gx_fwd_rC",
                 staged_slots * sizeof(struct gas_cell_data)) : NULL;
-            gizmo_mpi_alltoallv_typed(send_P, round_send_count, round_send_disp,
-                                      recv_P, round_recv_count, staged_disp,
-                                      sizeof(struct particle_data), MPI_COMM_WORLD);
+            gizmo_mpi_alltoallv_p2p(send_P, round_send_count, round_send_disp,
+                                    recv_P, round_recv_count, staged_disp,
+                                    sizeof(struct particle_data), MPI_COMM_WORLD);
             if(recv_cellp) {
-                gizmo_mpi_alltoallv_typed(send_CellP, round_send_count, round_send_disp,
-                                          recv_CellP, round_recv_count, staged_disp,
-                                          sizeof(struct gas_cell_data), MPI_COMM_WORLD);
+                gizmo_mpi_alltoallv_p2p(send_CellP, round_send_count, round_send_disp,
+                                        recv_CellP, round_recv_count, staged_disp,
+                                        sizeof(struct gas_cell_data), MPI_COMM_WORLD);
             }
             /* Each thread copies its own contiguous share of every peer's run. */
 #ifdef _OPENMP
@@ -1125,21 +1125,21 @@ static void gx_walk_export_discover(
      * THREADED, following the same shape the runner uses: the topleaf map is built once
      * and READ-ONLY during the walk (shared); each thread uses its own ModeBExportSink + its own
      * per-peer send buffers; the walker's node lazy-drift is race-safe (omp
-     * per-node locks + release/acquire).  Merge is serial.  The routed SET is
-     * unchanged (order-independent bitmap); only per-peer envelope ORDER differs (D6: FP-reorder only). */
+     * per-node locks + release/acquire).  Each thread's per-peer buffers are copied directly
+     * into sendbuf below (no intermediate merged vector).  The routed SET is unchanged
+     * (order-independent bitmap); only per-peer envelope ORDER differs (D6: FP-reorder only). */
     const ModeBTopleafMap &map = mode_b_topleaf_map_current();
-    std::vector<std::vector<struct gx_export_envelope_t>> send(NTask);
-    {
 #ifdef _OPENMP
-        int nthr = omp_get_max_threads();
+    int nthr = omp_get_max_threads();
 #else
-        int nthr = 1;
+    int nthr = 1;
 #endif
-        if(nthr < 1) nthr = 1;
+    if(nthr < 1) nthr = 1;
+    std::vector<std::vector<std::vector<struct gx_export_envelope_t>>> tsend(nthr);
+    for(int th = 0; th < nthr; th++) tsend[th].assign(NTask, std::vector<struct gx_export_envelope_t>{});
+    {
         std::vector<ModeBExportSink> tsink(nthr);
         for(int th = 0; th < nthr; th++) tsink[th].ensure_size(NTask);
-        std::vector<std::vector<std::vector<struct gx_export_envelope_t>>> tsend(nthr);
-        for(int th = 0; th < nthr; th++) tsend[th].assign(NTask, std::vector<struct gx_export_envelope_t>{});
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
@@ -1171,11 +1171,6 @@ static void gx_walk_export_discover(
                 }
             }
         }
-        /* serial merge: concatenate per-thread envelopes per peer. */
-        for(int th = 0; th < nthr; th++) {
-            for(int t = 0; t < NTask; t++)
-                send[t].insert(send[t].end(), tsend[th][t].begin(), tsend[th][t].end());
-        }
     }
 
     /* (c) EXCHANGE: counts Alltoall + typed Alltoallv of fixed-size envelopes. */
@@ -1204,7 +1199,8 @@ static void gx_walk_export_discover(
     long tot_s = 0, tot_r = 0;
     int env_range_ok = 1;
     for(int t = 0; t < NTask; t++) {
-        long n = (long)send[t].size();
+        long n = 0;
+        for(int th = 0; th < nthr; th++) n += (long)tsend[th][t].size();
         if(n > INT_MAX) { env_range_ok = 0; n = 0; }
         sc[t] = (int)n;
     }
@@ -1237,10 +1233,23 @@ static void gx_walk_export_discover(
     MPI_Allreduce(&buf_ok_local, &buf_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
     if(!buf_ok_all) { free(sendbuf); free(recv); free(sc); free(sd); free(rc); free(rd);
                       if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
-    for(int t = 0; t < NTask; t++)
-        if(sc[t] > 0) memcpy(sendbuf + sd[t], send[t].data(), (size_t)sc[t] * sizeof(struct gx_export_envelope_t));
-    gizmo_mpi_alltoallv_typed(sendbuf, sc, sd, recv, rc, rd,
-                              sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(tot_s > 4096)
+#endif
+    for(int t = 0; t < NTask; t++) {
+        if(sc[t] <= 0) continue;
+        size_t pos = (size_t)sd[t];
+        for(int th = 0; th < nthr; th++) {
+            const size_t cnt = tsend[th][t].size();
+            if(cnt > 0) {
+                memcpy(sendbuf + pos, tsend[th][t].data(), cnt * sizeof(struct gx_export_envelope_t));
+                pos += cnt;
+            }
+        }
+    }
+    tsend.clear(); tsend.shrink_to_fit();
+    gizmo_mpi_alltoallv_p2p(sendbuf, sc, sd, recv, rc, rd,
+                            sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
     free(sendbuf); free(sc); free(sd);
 
     /* (d) RECEIVER: bounded resume-walk from the exported NodeList -> SSOT accept -> send set.
@@ -1258,28 +1267,36 @@ static void gx_walk_export_discover(
     int receiver_ok = (gx_send_set_begin(send_set, g_glt_cache.mark, num_pool,
                                          g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built) == 0);
     int receiver_done_on_device = 0;
-    if(receiver_ok && tot_r > 0) {
-        std::vector<int> envelope_peer((size_t)tot_r, -1);
-        for(int t = 0; t < NTask; t++) {
-            for(int r = 0; r < rc[t]; r++) {envelope_peer[(size_t)rd[t] + r] = t;}
+    if(receiver_ok && tot_r > 0 && search_mode == NGB_SEARCH_ONEWAY) {
+        std::vector<int> envelope_peer;
+        int ep_ok = 1;
+        try {
+            envelope_peer.assign((size_t)tot_r, -1);
+        } catch(const std::bad_alloc &) {
+            ep_ok = 0;   /* decline device walk cleanly before emission; host walk answers */
         }
-        const int device_outcome =
-            gx_device_receiver_walk(recv, tot_r, envelope_peer.data(),
-                                    supply_mask, search_mode,
-                                    spec->radius_policy, spec->j_radius_scale, spec->safety_factor,
-                                    g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built,
-                                    num_pool, send_set);
-        if(device_outcome == GX_RECEIVER_COMPLETED) {
-            receiver_done_on_device = 1;
-        } else if(device_outcome != GX_RECEIVER_DECLINED || send_set->used != 0 || send_set->peer >= 0) {
-            receiver_ok = 0;
+        if(ep_ok) {
+            for(int t = 0; t < NTask; t++) {
+                for(int r = 0; r < rc[t]; r++) {envelope_peer[(size_t)rd[t] + r] = t;}
+            }
+            const int device_outcome =
+                gx_device_receiver_walk(recv, tot_r, envelope_peer.data(),
+                                        supply_mask, search_mode,
+                                        spec->radius_policy, spec->j_radius_scale, spec->safety_factor,
+                                        g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built,
+                                        num_pool, send_set);
+            if(device_outcome == GX_RECEIVER_COMPLETED) {
+                receiver_done_on_device = 1;
+            } else if(device_outcome != GX_RECEIVER_DECLINED || send_set->used != 0 || send_set->peer >= 0) {
+                receiver_ok = 0;
+            }
         }
     }
-    /* Host backend.  THREADED: the WALK (dominant cost) runs per received envelope into a pre-sized
-     * per-envelope cand slot — each thread writes ONLY its own index (no shared write), walker
-     * race-safe.  The walk records what may be a neighbour once drifted; the shared accept
-     * then drifts and accepts those candidates (threaded) and emits SERIALLY, peer by
-     * peer in ascending order, which is the order the send set requires. */
+    /* Host backend.  THREADED: the WALK (dominant cost) runs per received envelope, appending
+     * into each thread's flat candidate buffer and recording a (tid, off, len) span per envelope.
+     * Row pointers into those thread buffers are formed serially after the OpenMP barrier, once
+     * buffer growth has finished, in ascending peer order; the shared accept then drifts and
+     * accepts candidates (threaded) and emits serially. */
     /* cold-call probe: with no map yet and one buildable now, a walk that has run longer than the map would cost stops; the
        discovery is then redone with the map (below), so nothing from the stopped walk is used */
     const double probe_budget = (search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;
@@ -1291,37 +1308,63 @@ static void gx_walk_export_discover(
     const double probe_t0 = GX_PROBE_CLOCK();
     int probe_stopped = 0;
     if(receiver_ok && !receiver_done_on_device) {
-        std::vector<std::vector<int>> per_recv_cands((size_t)(tot_r > 0 ? tot_r : 0));
+        struct gx_cand_span { int tid; size_t off; int len; };
+        std::vector<std::vector<int>> tcands;
+        std::vector<struct gx_cand_span> cand_spans;
+        try {
+            tcands.resize((size_t)nthr);
+            cand_spans.resize((size_t)(tot_r > 0 ? tot_r : 0));
+        } catch(const std::bad_alloc &) {
+            receiver_ok = 0;
+        }
+        int walk_oom = 0;
+        if(receiver_ok) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
         for(long k = 0; k < tot_r; k++) {
+            if(__atomic_load_n(&walk_oom, __ATOMIC_RELAXED)) {continue;}
             if(probe_budget > 0) {
                 if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
                 if((k & 63) == 0 && GX_PROBE_CLOCK() - probe_t0 > probe_budget) {__atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED); continue;}
             }
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
             const struct gx_export_envelope_t *e = &recv[k];
-            std::vector<int> &cvk = per_recv_cands[k];
-            cvk.clear();
-            mode_b_walk_from_start_nodes(e->pos, e->h, supply_mask, search_mode,
-                                         spec->radius_policy, e->nodes, e->n_nodes,
-                                         cvk, walker_j_reach_scale);
+            std::vector<int> &buf = tcands[(size_t)tid];
+            const size_t off = buf.size();
+            try {
+                mode_b_walk_from_start_nodes(e->pos, e->h, supply_mask, search_mode,
+                                             spec->radius_policy, e->nodes, e->n_nodes,
+                                             buf, walker_j_reach_scale);
+            } catch(const std::bad_alloc &) {
+                __atomic_store_n(&walk_oom, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+            const size_t nfound = buf.size() - off;
+            if(nfound > (size_t)INT_MAX) {
+                __atomic_store_n(&walk_oom, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+            cand_spans[(size_t)k] = {tid, off, (int)nfound};
         }
-        /* One row per envelope that found candidates, pointing into its own candidate
-         * list, in ascending peer order.  The shared accept drifts the distinct candidates
-         * of every row together, then accepts at current positions.  An envelope that
-         * found nothing would add a row every pass of the accept reads and none emits from;
-         * a rank can receive many times more envelopes than it has candidates for. */
-        if(probe_stopped) {receiver_ok = 0;}   /* abandoned below; the vote tells every rank to redo the discovery */
+        }
+        /* One row per envelope that found candidates, pointing into its thread's flat candidate
+         * buffer, in ascending peer order.  The shared accept drifts the distinct candidates
+         * of every row together, then accepts at current positions. */
+        if(probe_stopped || walk_oom) {receiver_ok = 0;}   /* abandoned below; the vote tells every rank to redo/abort */
         std::vector<struct gx_candidate_row> rows;
         if(receiver_ok) try {
             for(int t = 0; t < NTask; t++) {
                 if(t == ThisTask) continue;
                 for(int r = 0; r < rc[t]; r++) {
                     const long k = (long)rd[t] + r;
-                    std::vector<int> &cvk = per_recv_cands[k];
-                    if(cvk.empty()) continue;
-                    struct gx_candidate_row row = {&recv[k], t, cvk.data(), (int)cvk.size()};
+                    const struct gx_cand_span &sp = cand_spans[(size_t)k];
+                    if(sp.len <= 0) continue;
+                    struct gx_candidate_row row = {&recv[k], t, tcands[(size_t)sp.tid].data() + sp.off, sp.len};
                     rows.push_back(row);
                 }
             }
@@ -1724,9 +1767,9 @@ static ghost_exchange_result ghost_exchange_request_driven_impl(const struct gho
 
     /* Home-index exchange + provenance maps. */
     int *recv_home_idx = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
-    gizmo_mpi_alltoallv_typed(send_home_idx, send_count, send_disp,
-                              recv_home_idx, recv_count, recv_disp,
-                              sizeof(int), MPI_COMM_WORLD);
+    gizmo_mpi_alltoallv_p2p(send_home_idx, send_count, send_disp,
+                            recv_home_idx, recv_count, recv_disp,
+                            sizeof(int), MPI_COMM_WORLD);
     ghost_home_rank_map = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
     ghost_home_index_map = recv_home_idx;
     for(int t = 0; t < NTask; t++) {

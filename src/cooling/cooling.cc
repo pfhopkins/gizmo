@@ -62,7 +62,11 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
    not only the ones that pull kernel.h. */
 #include "../mesh/gpu_neighbor_list.h"   /* gx_touched_set_release at shutdown */
 #include "../gravity/gpu_gravity_tree.h" /* gpu_node_dirty_release at shutdown */
+#include "../gravity/forcetree.h"        /* force_tree_release_retained at shutdown */
 #include "../gravity/gpu_topology_build.h" /* gpu_topology_build_release at shutdown */
+#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_FIRE_RT_LOCALRP)
+#include "../galaxy_sf/galsf_gpu_decls.h"  /* mechfb/radfb_rp shutdown releases */
+#endif
 #include "../eos/eos_functions.h"
 #include "../eos/hydrogen_molecule_functions.h"
 #include "../core/timestep_functions.h"
@@ -365,6 +369,19 @@ static inline void finish_cooling_host_deferred_dust_updates(int i, double dtime
    place, the kernels work on P and CellP directly through a list of the active cells (kernel slot -> cell; the per-slot timestep
    array is indexed by slot); otherwise each batch is gathered into compact copies indexed 0..batch-1 and scattered back. Below that
    count the host cools the cells in place. */
+#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+static double *g_cool_dtime_buf = NULL;
+static int     g_cool_dtime_cap = 0;
+static int    *g_cool_map_buf   = NULL;
+static int     g_cool_map_cap   = 0;
+
+static void cooling_gpu_buffers_release(void)
+{
+    if(g_cool_map_buf)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);   g_cool_map_buf   = NULL; g_cool_map_cap   = 0;}
+    if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf); g_cool_dtime_buf = NULL; g_cool_dtime_cap = 0;}
+}
+#endif
+
 void cooling_parent_routine(void)
 {
     PRINT_STATUS("Cooling and Chemistry update");
@@ -405,28 +422,69 @@ void cooling_parent_routine(void)
 #if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
   if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
     GIZMO_GPU_ENSURE_ALL_FRESH(); /* device cooling reads All mirrors; tiny-N CPU path reads host All directly */
-    static const int GPU_COOL_BATCH_SIZE = 32768;
+    static const int GPU_COOL_STAGED_BATCH_LADDER[] = {131072, 65536, 32768};
     const int in_place = gizmo_particle_storage_device_reads_in_place();
-    const int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_BATCH_SIZE;
+    int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_STAGED_BATCH_LADDER[0];
     int batch_cap = (N_active < cool_batch) ? N_active : cool_batch;
     /* Where the device reads the particle storage in place (coherent host-device memory, or storage placed on the device),
        the kernels work on P and CellP directly through the list of active cells: no gather, no copies, no scatter -- the
        whole structs (3080 bytes a cell) never move, only what the cooling solve touches is read. Otherwise whole-struct
-       staging, shared with the other batched device loops: plain host buffers filled in parallel, one explicit copy each
-       way, and device memory the kernel actually reads. */
-    struct ParticleStagingBatch batch = {};
-    int buffers_ready = in_place ? 1 : particle_staging_acquire(&batch, batch_cap);
+       staging, shared with the other batched device loops: pooled pinned host buffers filled in parallel, direct DMA each
+       way, and device memory the kernel actually reads. Keeping 131072 cells per staged launch amortizes stiff-cell solver
+       tails across fewer GPU launches while the optional pinned host partner overlaps host gather/scatter with device work;
+       if staging or its timestep buffer does not fit, step down cleanly through 65536 -> 32768 cells. */
+    struct ParticleStagingBatch batch[2] = {{}, {}};
+    int buffers_ready = 0;
+    int pipe_host = 0;
     int *cool_map = NULL;   /* in place: the active cells, readable by the device */
-    if(in_place) {
-        cool_map = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
+    auto ensure_cool_dtime = [&](int want) -> int {
+        if(want <= g_cool_dtime_cap && g_cool_dtime_buf) {return 1;}
+        double *nb = (double *) gizmo_gpu_alloc_shared((size_t) want * sizeof(double), NULL);
+        if(nb) {
+            if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
+            g_cool_dtime_buf = nb; g_cool_dtime_cap = want;
+            return 1;
+        }
+        return (g_cool_dtime_cap >= want && g_cool_dtime_buf) ? 1 : 0;
+    };
+    if(!in_place) {
+        int prev_cap = -1;
+        for(int tier = 0; tier < (int)(sizeof(GPU_COOL_STAGED_BATCH_LADDER) / sizeof(GPU_COOL_STAGED_BATCH_LADDER[0])); tier++) {
+            const int try_batch = GPU_COOL_STAGED_BATCH_LADDER[tier];
+            const int try_cap   = (N_active < try_batch) ? N_active : try_batch;
+            if(try_cap == prev_cap) {continue;}
+            prev_cap = try_cap;
+            cool_batch = try_batch;
+            batch_cap  = try_cap;
+            if(!particle_staging_acquire(&batch[0], batch_cap)) {continue;}
+            if(!ensure_cool_dtime(batch_cap)) {
+                particle_staging_release(&batch[0]);
+                particle_staging_pool_trim_if_idle();
+                continue;
+            }
+            buffers_ready = 1;
+            if(N_active > cool_batch) {
+                if(particle_staging_acquire_host_partner(&batch[0], batch_cap, &batch[1])) {
+                    if(ensure_cool_dtime(2 * batch_cap)) {pipe_host = 1;}
+                    else {particle_staging_release_host_partner(&batch[1]);}
+                }
+            }
+            break;
+        }
+    } else {
+        buffers_ready = 1;
+        if(N_active > g_cool_map_cap) {
+            int *nb = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
+            if(nb) {
+                if(g_cool_map_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);}
+                g_cool_map_buf = nb; g_cool_map_cap = N_active;
+            }
+        }
+        cool_map = (g_cool_map_cap >= N_active) ? g_cool_map_buf : NULL;
         if(cool_map) {memcpy(cool_map, cool_indices.data(), (size_t) N_active * sizeof(int));} else {buffers_ready = 0;}
+        if(buffers_ready && !ensure_cool_dtime(batch_cap)) {buffers_ready = 0;}
     }
-    /* dtime is captured on the host at gather time because
-       get_particle_timestep_in_physical is host-only. It is the one deliberate
-       exception to staging through host-then-device memory: at 8 bytes an element
-       against 3080 for the structs, a third buffer plus a third copy would cost more
-       than the shared-memory read it saves. */
-    double *compact_dtime = (double *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(double), NULL);
+    double *compact_dtime = (buffers_ready && g_cool_dtime_cap >= batch_cap) ? g_cool_dtime_buf : NULL;
     if(!buffers_ready || !compact_dtime) {
         /* No batch buffers means this rank cools nothing this step. The count is
          * zeroed rather than returning, so the loop below runs zero batches and
@@ -442,78 +500,90 @@ void cooling_parent_routine(void)
         N_active = 0;
     }
 
-    for(int batch_start = 0; batch_start < N_active; batch_start += cool_batch)
-    {
-        int batch_n = N_active - batch_start;
-        if(batch_n > cool_batch) {batch_n = cool_batch;}
-
-        /* Gather batch (staged), or point the kernels at the storage itself (in place) */
-        int count = batch_n;
-        struct particle_data *kp = P;
-        struct gas_cell_data *kc = CellP;
-        const int *kmap = in_place ? cool_map + batch_start : NULL;   /* kernel slot j -> cell kmap[j]; staged: slot j is cell j */
-        if(!in_place) {
-            if(!particle_staging_gather(&batch, cool_indices.data() + batch_start, batch_n, P, CellP)) {break;}
-            /* Every index here is gas by construction (the eligibility loop above skips
-               Type != 0), so the staging leaves the order alone and every slot has a cell. */
-            count = batch.count; kp = batch.dev_P; kc = batch.dev_Cell;
-        }
+    auto fill_dtime_slot = [&](double *dst_dt, const int *idx_arr, int cnt) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for(int j = 0; j < count; j++)
+        for(int j = 0; j < cnt; j++)
         {
-            double dt = get_particle_timestep_in_physical(cool_indices[batch_start + j], P);
+            double dt = get_particle_timestep_in_physical(idx_arr[j], P);
 #ifdef TRANSPORT_SUBCYCLE_COOLING
             dt *= All.Transport_Subcycle_dt_fraction; /* cooling fires N times in the subcycle loop, each with dt/N */
 #endif
-            compact_dtime[j] = dt;
+            dst_dt[j] = dt;
         }
+    };
 
-        /* Dispatch batch to GPU */
-        gizmo_gpu_kernel_launch("cooling_loop", count, KOKKOS_LAMBDA(int j) {
-            do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
-        }, batch_start);
-
-
-        /* Post-cooling tail device kernel. Three blocks, each independently
-         * #ifdef-gated:
-         *   - set_eos_pressure_impl, unconditionally: the equation of state is
-         *     device-callable for every configuration, tabulated ones included.
-         *   - GALSF_ISMDUSTCHEM_MODEL -> update_dust_processes + (gated)
-         *     update_explicit_molecular_fraction + (gated) DelayTimeHII
-         *     countdown. The outer GALSF_ISMDUSTCHEM_MODEL gate is coupling
-         *     parity with the existing branch in do_the_cooling_for_particle
-         *     (lines ~860+, #if !defined(GALSF_ISMDUSTCHEM_MODEL)), where
-         *     non-ISMDUSTCHEM builds already run the second-half molecfrac
-         *     update and DelayTimeHII countdown inline with cooling. It is
-         *     NOT a physics descope: every Config still runs molecfrac+HII
-         *     exactly once per cooling call, either inline (no-dust) or here
-         *     (dust). The kernel body mirrors finish_cooling_host_deferred_dust_updates
-         *     byte-for-byte so the GPU path and the CPU OMP fallback (below)
-         *     compute the same physics for every supported Config (multi-path
-         *     principle).
-         * The scatter loop below therefore calls neither the host dust-update
-         * finaliser nor set_eos_pressure: the kernel above has done both.
-         * Separate kernel from the cooling loop above to keep per-launch
-         * device stack depth bounded -- set_eos_pressure_impl and
-         * update_dust_processes each call ThermalProperties (->
-         * convert_u_to_temp -> hydrogen_molecule chain), which the cooling
-         * loop already exercises; nesting would double the stack at the
-         * H200 OOM limit. */
-        {
-            double               *kdt = compact_dtime;
-            /* Host-built, captured by value -- see eos_tables_view. */
-            struct EosTableView eos_tables = eos_tables_view();
-            gizmo_gpu_kernel_launch("post_cooling_tail", count, KOKKOS_LAMBDA(int jslot) {
-                const int j = kmap ? kmap[jslot] : jslot;   /* the cell; kdt is per slot */
-                set_eos_pressure_impl(j, kp, kc, &eos_tables);
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct EosTableView eos_tables = eos_tables_view();
+    /* Pre-construct the std::string label required by Kokkos::ExecutionSpace::fence(const std::string&)
+     * before queueing GPU work so allocation cannot throw while kernels/copies are in flight. */
+    std::string cool_fence_label;
+    if(N_active > 0) {
+        try { cool_fence_label = pipe_host ? "cool_pipe" : "cool_batch"; }
+        catch(const std::exception &e) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "cooling: fence label alloc failed: %s", e.what());
+            gizmo_request_controlled_stop(7717, msg, __FILE__, __LINE__, __FUNCTION__);
+            N_active = 0;
+        }
+    }
+    auto peek_gpu_launch_error = [](const char *tag, char *err_buf, size_t err_cap,
+                                    const char **failed_tag_out) -> int {
+#if defined(__CUDACC__)
+        const cudaError_t err = cudaPeekAtLastError();
+        if(err != cudaSuccess) {
+            if(failed_tag_out) {*failed_tag_out = tag;}
+            snprintf(err_buf, err_cap, "cooling: kernel '%s' launch refused: %s",
+                     tag, cudaGetErrorString(err));
+            return 0;
+        }
+#elif defined(__HIPCC__)
+        const hipError_t err = hipPeekAtLastError();
+        if(err != hipSuccess) {
+            if(failed_tag_out) {*failed_tag_out = tag;}
+            snprintf(err_buf, err_cap, "cooling: kernel '%s' launch refused: %s",
+                     tag, hipGetErrorString(err));
+            return 0;
+        }
+#else
+        (void)tag; (void)err_buf; (void)err_cap; (void)failed_tag_out;
+#endif
+        return 1;
+    };
+    /* Returns 1 when both kernels submitted cleanly, 0 on launch exception or runtime
+     * launch error (preserving any exception detail in err_buf while alive so cooling
+     * routes recoverable launch refusals through the collective controlled-stop path). */
+    auto launch_cooling_pair_async = [&peek_gpu_launch_error](const Kokkos::DefaultExecutionSpace &ex, int count,
+                                        struct particle_data *kp, struct gas_cell_data *kc,
+                                        const int *kmap, double *kdt, struct EosTableView eos_tab,
+                                        char *err_buf, size_t err_cap, const char **failed_tag_out) -> int {
+        try {
+            Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+                if(gizmo_gpu_device_has_error()) { return; }
+                do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
+            });
+        } catch(const std::exception &e) {
+            if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
+            snprintf(err_buf, err_cap, "cooling: kernel 'cooling_loop' launch failed: %s", e.what());
+            return 0;
+        }
+        if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
+        /* Post-cooling tail device kernel (same in-order execution space -> no mid-batch fence).
+         * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
+        try {
+            Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
+                if(gizmo_gpu_device_has_error()) { return; }
+                const int j = kmap ? kmap[jslot] : jslot;
+                set_eos_pressure_impl(j, kp, kc, &eos_tab);
+                if(gizmo_gpu_device_has_error()) { return; }
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
-                elastic_project_after_eos_P(j, kc, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED); /* the accepted state: as refresh_eos_and_project on the host */
+                elastic_project_after_eos_P(j, kc, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
                 if((kdt[jslot] > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
                     update_dust_processes(j, kdt[jslot] * UNIT_TIME_IN_MYR * 0.001, kp, kc);
+                    if(gizmo_gpu_device_has_error()) { return; }
 #ifdef COOL_MOLECFRAC_NONEQM
                     update_explicit_molecular_fraction(j, 0.5 * kdt[jslot] * UNIT_TIME_IN_CGS, kp, kc);
 #endif
@@ -530,22 +600,123 @@ void cooling_parent_routine(void)
 #endif /* GALSF_FB_FIRE_RT_HIIHEATING */
                 }
 #endif /* GALSF_ISMDUSTCHEM_MODEL */
-            }, batch_start);
+            });
+        } catch(const std::exception &e) {
+            if(failed_tag_out) {*failed_tag_out = "post_cooling_tail";}
+            snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_tail' launch failed: %s", e.what());
+            return 0;
         }
+        if(!peek_gpu_launch_error("post_cooling_tail", err_buf, err_cap, failed_tag_out)) { return 0; }
+        return 1;
+    };
 
-        /* Scatter batch back. The equation of state has already run, in the
-         * device tail kernel above, for every configuration -- there is no
-         * longer a build in which it has to be finished here on the host. The
-         * dust, molecular-fraction and DelayTimeHII updates that the cooling
-         * solve hands to that tail run there too. The CPU OMP fallback further
-         * below still does its own dust tail host-side. */
-        if(!in_place) {particle_staging_scatter(&batch, P, CellP);}
+    auto finish_batch_and_check = [&](const char *tag, int count, int batch_start, int submit_ok, const char *err_buf) -> int {
+        /* Drain the execution space using the pre-constructed label before reading back,
+         * reusing, or releasing any buffers. If the fence itself fails, device completion
+         * is unknown and queued kernels/copies may still reference P/CellP, staging slots,
+         * or cooling buffers -> fail-fast per core/gizmo_fatal.h instead of continuing. */
+        try { exec.fence(cool_fence_label); }
+        catch(const std::exception &e) {
+            char fence_msg[256];
+            snprintf(fence_msg, sizeof(fence_msg), "cooling: fence '%s' failed: %s", tag, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fence_msg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        const int gpu_err = gizmo_gpu_check_last_error(tag, count, batch_start);
+        if(!submit_ok || gpu_err) {
+            if(!gpu_err) {
+                gizmo_request_controlled_stop(90009001, (err_buf && err_buf[0]) ? err_buf : "cooling: asynchronous transfer or launch failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            return 0;
+        }
+        return 1;
+    };
+
+    if(pipe_host && N_active > 0) {
+        /* Double-buffered async pipeline: while the GPU runs H2D + cooling_loop + post_cooling_tail
+         * + D2H on batch b (using the single dev_P/dev_Cell buffer), the host OpenMP threads unpack
+         * completed batch b-1 and pack batch b+1 + compact_dtime into the alternate pinned host slot. */
+        const int n_batches = (N_active + cool_batch - 1) / cool_batch;
+        const int b0_n = (N_active < cool_batch) ? N_active : cool_batch;
+        int next_packed = particle_staging_pack_host(&batch[0], cool_indices.data(), b0_n, P, CellP);
+        if(next_packed) {fill_dtime_slot(compact_dtime, batch[0].index, batch[0].count);}
+        int last_done_slot = -1;
+        for(int b = 0; b < n_batches && next_packed; b++)
+        {
+            const int cur = b & 1, nxt = cur ^ 1;
+            const int batch_start = b * cool_batch;
+            double *cur_dt = compact_dtime + (size_t) cur * (size_t) batch_cap;
+            char err_buf[256] = "";
+            const char *failed_tag = NULL;
+            int submit_ok = particle_staging_h2d_async(&batch[cur]);
+            if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: host-to-device copy failed");}
+            if(submit_ok) {
+                submit_ok = launch_cooling_pair_async(exec, batch[cur].count, batch[cur].dev_P, batch[cur].dev_Cell, NULL, cur_dt, eos_tables, err_buf, sizeof(err_buf), &failed_tag);
+            }
+            if(submit_ok) {
+                submit_ok = particle_staging_d2h_async(&batch[cur]);
+                if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: device-to-host copy failed");}
+            }
+
+            /* Overlap host scatter of already-completed batch b-1 + host gather of batch b+1 behind batch b on GPU. */
+            if(last_done_slot >= 0) {
+                particle_staging_unpack_host(&batch[last_done_slot], P, CellP);
+                last_done_slot = -1;
+            }
+            next_packed = 0;
+            if(submit_ok && b + 1 < n_batches) {
+                const int nb_start = (b + 1) * cool_batch;
+                int nb_n = N_active - nb_start;
+                if(nb_n > cool_batch) {nb_n = cool_batch;}
+                next_packed = particle_staging_pack_host(&batch[nxt], cool_indices.data() + nb_start, nb_n, P, CellP);
+                if(next_packed) {
+                    fill_dtime_slot(compact_dtime + (size_t) nxt * (size_t) batch_cap, batch[nxt].index, batch[nxt].count);
+                }
+            }
+            if(!finish_batch_and_check(failed_tag ? failed_tag : "cooling_batch_pipe", batch[cur].count, batch_start, submit_ok, err_buf)) {break;}
+            last_done_slot = cur;
+        }
+        if(last_done_slot >= 0) {
+            particle_staging_unpack_host(&batch[last_done_slot], P, CellP);
+        }
+    } else {
+        for(int batch_start = 0; batch_start < N_active; batch_start += cool_batch)
+        {
+            int batch_n = N_active - batch_start;
+            if(batch_n > cool_batch) {batch_n = cool_batch;}
+
+            /* Gather batch (staged), or point the kernels at the storage itself (in place) */
+            int count = batch_n;
+            struct particle_data *kp = P;
+            struct gas_cell_data *kc = CellP;
+            const int *kmap = in_place ? cool_map + batch_start : NULL;
+            char err_buf[256] = "";
+            const char *failed_tag = NULL;
+            int submit_ok = 1;
+            if(!in_place) {
+                if(!particle_staging_pack_host(&batch[0], cool_indices.data() + batch_start, batch_n, P, CellP)) {break;}
+                count = batch[0].count; kp = batch[0].dev_P; kc = batch[0].dev_Cell;
+                fill_dtime_slot(compact_dtime, batch[0].index, count);
+                submit_ok = particle_staging_h2d_async(&batch[0]);
+                if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: host-to-device copy failed");}
+            } else {
+                fill_dtime_slot(compact_dtime, cool_indices.data() + batch_start, count);
+            }
+            if(submit_ok) {
+                submit_ok = launch_cooling_pair_async(exec, count, kp, kc, kmap, compact_dtime, eos_tables, err_buf, sizeof(err_buf), &failed_tag);
+            }
+            if(submit_ok && !in_place) {
+                submit_ok = particle_staging_d2h_async(&batch[0]);
+                if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: device-to-host copy failed");}
+            }
+            if(!finish_batch_and_check(failed_tag ? failed_tag : "cooling_batch", count, batch_start, submit_ok, err_buf)) {break;}
+            if(!in_place) {particle_staging_unpack_host(&batch[0], P, CellP);}
+        }
     }
     gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 
-    if(!in_place) {particle_staging_release(&batch);}
-    if(cool_map) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(cool_map);}
-    if(compact_dtime) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_dtime);}
+    if(pipe_host) {particle_staging_release_host_partner(&batch[1]);}
+    if(!in_place) {particle_staging_release(&batch[0]);}
 
   } else
 #endif
@@ -677,6 +848,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
         unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell);
+        if(gizmo_gpu_device_has_error()) {return;}
 #if !defined(CHIMES)
         cell[i].Ne = ne_out; /* update the free electron variable */
 #endif
@@ -980,37 +1152,69 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     };
     double du_net = cooling_residual_u_du(u, u - u_old), du_net_upper = du_net, du_net_lower = du_net;
 
+    /* Net cooling is solved in x = ln(u/u_old), passing u_trial = u_old*exp(x) explicitly
+       (so huge cooling factors never underflow u_old + du to 0) and du = u_old*expm1(x)
+       for accuracy near x = 0. Net heating is solved in x = u - u_old. Bracketing and Brent
+       share the exact same x_residual(x) and energy reconstruction so endpoint signs cannot
+       diverge across a coordinate roundtrip. */
+    const int solve_in_log = (du_net > 0);
+    const double x_min = solve_in_log ? ((u_old > u_min) ? log(u_min / u_old) : 0.0) : (u_min - u_old);
+    auto u_from_x = [&](double x) {
+        if(x <= x_min) { return u_min; }
+        return DMAX(u_min, solve_in_log ? (u_old * exp(x)) : (u_old + x));
+    };
+    auto x_residual = [&](double x) {
+        const double u_trial = u_from_x(x);
+        const double du_trial = (x <= x_min) ? (u_min - u_old)
+            : (solve_in_log ? (u_old * expm1(x)) : (u_trial - u_old));
+        return cooling_residual_u_du(u_trial, du_trial);
+    };
+    double x_upper = 0.0, x_lower = 0.0;
+
     /* bracketing */
     double u_step_fac = 1.1;
     int bracket_iter = 0, skip_rootfind = 0;
     while(du_net_upper * du_net_lower > 0 && bracket_iter<MAXITER){
-        if((u_lower <= u_min) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
-        u_upper *= u_step_fac; 
-        du_net_upper = cooling_residual_u_du(u_upper, u_upper - u_old);
-	if(du_net*du_net_upper < 0){u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
-	u_lower = DMAX(u_lower/u_step_fac,u_min); // bound u_lower because we don't trust cooling function below this
-        du_net_lower = cooling_residual_u_du(u_lower, u_lower - u_old);
-	if(du_net*du_net_lower < 0){u_upper = u; du_net_upper = du_net; break;} // let u_lower an u_old be the brackets
+        if((u_lower <= u_min) && isfinite(u_lower) && isfinite(u_upper) && isfinite(du_net_lower) && isfinite(du_net_upper) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
+        if(solve_in_log) {
+            const double log_step = log(u_step_fac);
+            x_upper += log_step;
+            u_upper = u_from_x(x_upper);
+            du_net_upper = x_residual(x_upper);
+            if(du_net*du_net_upper < 0){x_lower = 0.0; u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
+            x_lower = DMAX(x_lower - log_step, x_min);
+            u_lower = u_from_x(x_lower);
+            du_net_lower = x_residual(x_lower);
+            if(du_net*du_net_lower < 0){x_upper = 0.0; u_upper = u; du_net_upper = du_net; break;} // let u_lower and u_old be the brackets
+        } else {
+            u_upper *= u_step_fac;
+            x_upper = u_upper - u_old;
+            u_upper = u_from_x(x_upper);
+            du_net_upper = x_residual(x_upper);
+            if(du_net*du_net_upper < 0){x_lower = 0.0; u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
+            u_lower = DMAX(u_lower/u_step_fac, u_min); // bound u_lower because we don't trust cooling function below this
+            x_lower = u_lower - u_old;
+            u_lower = u_from_x(x_lower);
+            du_net_lower = x_residual(x_lower);
+            if(du_net*du_net_lower < 0){x_upper = 0.0; u_upper = u; du_net_upper = du_net; break;} // let u_lower and u_old be the brackets
+        }
         u_step_fac *= 1.1;
         bracket_iter++;
     }
-    if(fabs(du_net_upper) < MIN_REAL_NUMBER || !isfinite(du_net_upper)) {u=u_upper;}
-    else if(fabs(du_net_lower) < MIN_REAL_NUMBER || !isfinite(du_net_lower)) {u=u_lower;}
+    if(isfinite(du_net_upper) && fabs(du_net_upper) < MIN_REAL_NUMBER && isfinite(u_upper)) {u=u_upper;}
+    else if(isfinite(du_net_lower) && fabs(du_net_lower) < MIN_REAL_NUMBER && isfinite(u_lower)) {u=u_lower;}
     else {
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
-            if((du_net_upper * du_net_lower >= 0) || isnan(du_net_lower) || isnan(du_net_upper)) {PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper); endrun(10);}
+            if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
+                PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
+                endrun(10);
+                return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
+            }
             
-            /* core iteration to convergence. Net cooling is solved in x = ln(u/u_old), passing u_trial = u_old*exp(x)
-               explicitly (so huge cooling factors never underflow u_old + du to 0) and du = u_old*expm1(x) for accuracy
-               near x = 0. Scaling rel_tol by 1/max(1, |x_b|) keeps the accepted log-width <= 1e-2 even for large cooling
-               factors while remaining relative to |du| near x = 0. Net heating is solved for the change in u. */
-            const int solve_in_log = (du_net > 0);
-            auto x_residual = [&](double x) {
-                return solve_in_log ? cooling_residual_u_du(u_old * exp(x), u_old * expm1(x))
-                                    : cooling_residual_u_du(u_old + x, x);
-            };
-            const double x_a = solve_in_log ? log(u_upper / u_old) : (u_upper - u_old);
-            const double x_b = solve_in_log ? log(u_lower / u_old) : (u_lower - u_old);
+            /* Scaling rel_tol by 1/max(1, |x_b|) keeps the accepted log-width <= 1e-2 even for large cooling
+               factors while remaining relative to |du| near x = 0. */
+            const double x_a = x_upper;
+            const double x_b = x_lower;
             const double f_a = du_net_upper;
             const double f_b = du_net_lower;
             const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, fabs(x_b))) : 1e-2;
@@ -1022,11 +1226,14 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
                                                     f_a, f_b,
                                                     rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER,
                                                     x_min_use, x_max_use);
-            u = solve_in_log ? (u_old * exp(rfr.x)) : (u_old + rfr.x);
+            u = u_from_x(rfr.x);
 
             /* crash condition */
-            if((rfr.iter >= MAXITER) || isnan(u)) {
-                printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
+            if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
+                if(!gizmo_gpu_device_has_error()) {
+                    printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
+                }
+                return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
             }
             u = DMAX(u_min,u);
         } else {u = u_min;}
@@ -2474,9 +2681,16 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
             }
         }
 
+        if(!isfinite(root_x_a) || !isfinite(root_x_b) || !isfinite(root_f_a) || !isfinite(root_f_b)) {
+            PRINT_WARNING("ERROR: Non-finite endpoints in H_2 molecular fraction solver for particle %lld (x_a=%g x_b=%g f_a=%g f_b=%g)\n",
+                          (long long)(long long)i, root_x_a, root_x_b, root_f_a, root_f_b);
+            endrun(234528);
+            return;
+        }
         if(root_f_a * root_f_b < 0){
             // specify desired relative error in fH2 and call the rootfinder
             BrentRootfindResult rfr = brent_rootfind(molecfrac_root_fn, root_x_a, root_x_b, root_f_a, root_f_b, 1e-3, 0., MAXITER);
+            if(gizmo_gpu_device_has_error()) { return; }
             fH2 = rfr.x;
             if(rfr.iter > MAXITER) { PRINT_WARNING("WARNING: Particle %lld did not converge to desired H_2 abundance tolerance\n",(long long)(long long)i); }
         } else { // must be at 0 or 1 within machine precision of solution but not bracketing - choose the closer bracketing value of 0 or 1
@@ -3084,7 +3298,23 @@ void gizmo_kokkos_finalize(void)
     nlr_mode_d_packet_workspace_release();
     gx_top_leaf_map_release();
     gx_motion_target_release();
+    sidx_raise_workspace_release();
     gpu_node_dirty_release();
+    gpu_gravtree_tables_release();
+    force_tree_release_retained();
+    particle_staging_pool_release();
+    gpu_drift_workspace_release();
+    gpu_force_update_release();
+    domain_sumcost_release();
+#if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+    cooling_gpu_buffers_release();
+#endif
+#ifdef GALSF_FB_MECHANICAL
+    mechfb_release_touched_tracker();
+#endif
+#ifdef GALSF_FB_FIRE_RT_LOCALRP
+    radfb_rp_release_persistent_buffers();
+#endif
     gpu_topology_build_release();
     gizmo_gpu_copy_staging_release();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE

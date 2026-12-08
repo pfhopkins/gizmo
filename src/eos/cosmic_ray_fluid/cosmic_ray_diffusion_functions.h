@@ -56,27 +56,42 @@ void cosmic_ray_diffusion_compute_pair_impl(
     double dt_hydrostep,
     struct Conserved_var_Riemann *Fluxes_ptr,
     OutT &out,
-    const double *cr_inv_gamma_m1 = nullptr)
+    const double *cr_inv_gamma_m1 = nullptr,
+    const struct transport_pair_reciprocals *pre = nullptr)
 {
 #ifdef COSMIC_RAY_FLUID
     (void)VelPred_j; (void)kernel_vdotr2; (void)kernel_alfven2_i; (void)kernel_alfven2_j;
     (void)face_vel_diff; (void)face_area_dot_vel; (void)Riemann_S_M; (void)bhat;
     const double sqrtthreeinv = 1. / sqrt(3.0);
     const double cosmo_unit = All.cf_a3inv;
-    const double V_i_phys = V_i / cosmo_unit;
-    const double V_j_phys = V_j / cosmo_unit;
     const bool pair_valid = (local.Mass > 0) && (P[j].Mass > 0)
                          && (dt_hydrostep > MIN_REAL_NUMBER) && (Face_Area_Norm > MIN_REAL_NUMBER);
-    const double inv_V_i_phys = (V_i_phys > 0) ? (1.0 / V_i_phys) : 0.0;
-    const double inv_V_j_phys = (V_j_phys > 0) ? (1.0 / V_j_phys) : 0.0;
-    const double inv_dt = (dt_hydrostep > MIN_REAL_NUMBER) ? (1.0 / dt_hydrostep) : 0.0;
+    double V_i_phys, V_j_phys, inv_V_i_phys, inv_V_j_phys, inv_dt, L_min, inv_L_min;
+    if(pre != nullptr) {
+        V_i_phys = pre->V_i_phys;
+        V_j_phys = pre->V_j_phys;
+        inv_V_i_phys = pre->inv_V_i_phys;
+        inv_V_j_phys = pre->inv_V_j_phys;
+        inv_dt = (dt_hydrostep > MIN_REAL_NUMBER) ? pre->inv_dt : 0.0;
+        L_min = pre->L_min;
+        inv_L_min = pre->inv_L_min;
+    } else {
+        const double inv_cosmo_unit = 1.0 / cosmo_unit;
+        V_i_phys = V_i * inv_cosmo_unit;
+        V_j_phys = V_j * inv_cosmo_unit;
+        inv_V_i_phys = (V_i_phys > 0) ? (1.0 / V_i_phys) : 0.0;
+        inv_V_j_phys = (V_j_phys > 0) ? (1.0 / V_j_phys) : 0.0;
+        inv_dt = (dt_hydrostep > MIN_REAL_NUMBER) ? (1.0 / dt_hydrostep) : 0.0;
+        L_min = DMIN(Particle_Size_i, Particle_Size_j);
+        inv_L_min = (L_min > 0) ? (1.0 / L_min) : 0.0;
+    }
     const double Face_Area_Norm_sq = Face_Area_Norm * Face_Area_Norm;
-    const double L_min = DMIN(Particle_Size_i, Particle_Size_j);
-    const double inv_L_min = (L_min > 0) ? (1.0 / L_min) : 0.0;
     const double two_vsig = 2. * kernel_vsig;
     const double r_phys = kernel_r * All.cf_atime;
     const double f_direct_max_prefac = 0.25 * DMIN(V_i_phys, V_j_phys) * inv_dt;
+#if !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && defined(CRFLUID_ALT_RSOL_FORM)
     const double inv_c_light = 1.0 / C_LIGHT_CODE;
+#endif
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
     double A_dot_bhat_mag = 0;
     int k_j_to_i = 0, k_i_to_j = 1;
@@ -112,7 +127,19 @@ void cosmic_ray_diffusion_compute_pair_impl(
                 } else {
                     scalar_i = local.CosmicRayPressure[k_CRegy] * cosmo_unit;
                 }
-                double scalar_j = CosmicRayPressure_j[k_CRegy] * cosmo_unit;
+                double scalar_j;
+                if constexpr (CachedMode) {
+                    const double ecr_j = CellP[j].CosmicRayEnergyPred[k_CRegy];
+                    if(pre != nullptr) {
+                        scalar_j = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k_CRegy) - 1.) * ecr_j * pre->cr_inv_vol_j_phys) : 0.0;
+                    } else if(CosmicRayPressure_j != nullptr) {
+                        scalar_j = CosmicRayPressure_j[k_CRegy] * cosmo_unit;
+                    } else {
+                        scalar_j = 0.0;
+                    }
+                } else {
+                    scalar_j = CosmicRayPressure_j[k_CRegy] * cosmo_unit;
+                }
                 double d_scalar = scalar_i - scalar_j;
                 double inv_gamma_cr_m1 = (cr_inv_gamma_m1 != nullptr)
                                          ? cr_inv_gamma_m1[k_CRegy]
@@ -157,7 +184,6 @@ void cosmic_ray_diffusion_compute_pair_impl(
                 double rsol_fac = cr_m1_speed_touse * inv_c_light;
 #else
                 double rsol_fac = 1.0;
-                (void)inv_c_light;
 #endif
                 double kappa_ij = rsol_fac * 0.5 * (kappa_i + kappa_j);
                 double inv_kappa_ij = 1.0 / kappa_ij;
@@ -322,6 +348,7 @@ void cosmic_ray_diffusion_compute_pair_impl(
     (void)Particle_Size_i; (void)Particle_Size_j; (void)half_dfvel; (void)face_vel_diff;
     (void)face_area_dot_vel; (void)Riemann_S_M; (void)CosmicRayPressure_j;
     (void)bhat; (void)dt_hydrostep; (void)Fluxes_ptr; (void)out;
+    (void)cr_inv_gamma_m1; (void)pre;
 #endif /* COSMIC_RAY_FLUID */
 }
 

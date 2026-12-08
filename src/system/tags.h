@@ -124,4 +124,6 @@
  * need tags of their own: a wildcard receive must never match the other kind or a Mode B payload. */
 #define TAG_MODE_D_QUERY_SEGMENT     (TAG_MODE_B_BASE + 5)
 #define TAG_MODE_D_REPLY_SEGMENT     (TAG_MODE_B_BASE + 6)
+#define TAG_ALLGATHERV_P2P           320      /*!< mpi_allgatherv_chunked.h: point-to-point recursive-doubling/ring Allgatherv (distinct from SUBFIND 201..233 and Mode B/D 300..306) */
+#define TAG_ALLTOALLV_P2P            321      /*!< mpi_alltoallv_typed.h: sparse non-blocking point-to-point Alltoallv over nonzero peers */
 

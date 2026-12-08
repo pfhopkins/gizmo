@@ -746,42 +746,57 @@ KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor_substep_cached(
     const struct transport_substep_local &local,
     struct transport_substep_out &out,
-    int j, double V_i, double Particle_Size_i,
+    int j, double V_i, double V_i_phys, double inv_V_i_phys,
+    double inv_a3inv, double inv_atime, double Particle_Size_i,
     const struct transport_substep_pair_geom &geom,
     struct particle_data *P, struct gas_cell_data *CellP)
 {
     if(!(geom.Face_Area_Norm > 0.0)) {return;}
-    if(P[j].Mass <= 0 || CellP[j].Density <= 0) {return;}
+    if(!(P[j].Mass > 0 && CellP[j].Density > 0)) {return;}
 
     double dt_hydrostep = DMAX((double)local.dt_hydrostep_i, get_particle_timestep_in_physical(j, P));
 #ifdef TRANSPORT_SUBCYCLE
     dt_hydrostep *= All.Transport_Subcycle_dt_fraction;
 #endif
     const double V_j = (double)P[j].Mass / (double)CellP[j].Density;
+    const double inv_V_j = (double)CellP[j].Density / (double)P[j].Mass;
+    const double L_min = DMIN(Particle_Size_i, geom.Particle_Size_j);
     const Vec3<double> Face_Area_Vec = {{geom.Face_Area_Vec[0], geom.Face_Area_Vec[1], geom.Face_Area_Vec[2]}};
+
+    struct transport_pair_reciprocals pre;
+    pre.V_i_phys = V_i_phys;
+    pre.V_j_phys = V_j * inv_a3inv;
+    pre.inv_V_i_phys = inv_V_i_phys;
+    pre.inv_V_j_phys = All.cf_a3inv * inv_V_j;
+    pre.inv_dt = (dt_hydrostep > 0.0) ? (1.0 / dt_hydrostep) : 0.0;
+    pre.L_min = L_min;
+    pre.inv_L_min = (L_min > 0.0) ? (1.0 / L_min) : 0.0;
+    pre.inv_atime = inv_atime;
+#ifdef COSMIC_RAY_FLUID
+    pre.cr_inv_vol_j_phys = (CellP[j].Mass == P[j].Mass)
+                            ? pre.inv_V_j_phys
+                            : ((CellP[j].Mass > 0 && CellP[j].Density > 0)
+                               ? (All.cf_a3inv * (double)CellP[j].Density / (double)CellP[j].Mass)
+                               : 0.0);
+#endif
 
 #ifdef COSMIC_RAY_FLUID
     {
-        double CosmicRayPressure_j[N_CR_PARTICLE_BINS];
-        const double cr_inv_vol_j = (CellP[j].Mass > 0 && CellP[j].Density > 0) ? (CellP[j].Density / CellP[j].Mass) : 0.0;
-        for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-            double ecr_j = CellP[j].CosmicRayEnergyPred[k];
-            CosmicRayPressure_j[k] = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_j * cr_inv_vol_j) : 0.0;
-        }
         const Vec3<MyDouble> zero_vel = {};
         const Vec3<double> zero_bhat = {};
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+        const double *cr_inv_gamma_m1 = local.CR_inv_gamma_m1;
+#else
+        const double *cr_inv_gamma_m1 = nullptr;
+#endif
         cosmic_ray_diffusion_compute_pair_impl<true>(
             local, j, P, CellP, zero_vel,
             geom.r, geom.vsig, 0.0, 0.0, 0.0,
             Face_Area_Vec, geom.Face_Area_Norm, V_i, V_j,
             Particle_Size_i, geom.Particle_Size_j,
             geom.half_dfvel, 0.0, 0.0, 0.0,
-            CosmicRayPressure_j, zero_bhat, dt_hydrostep, nullptr, out,
-#ifdef CRFLUID_EVOLVE_SPECTRUM
-            local.CR_inv_gamma_m1);
-#else
-            nullptr);
-#endif
+            nullptr, zero_bhat, dt_hydrostep, nullptr, out,
+            cr_inv_gamma_m1, &pre);
     }
 #endif
 #ifdef RT_SOLVER_EXPLICIT
@@ -795,10 +810,10 @@ void hydro_accumulate_neighbor_substep_cached(
             local, j, P, CellP, VelPred_j, zero_pvel,
             nullptr, 0.0, Face_Area_Vec, geom.Face_Area_Norm,
             V_i, V_j, Particle_Size_i, geom.Particle_Size_j,
-            geom.half_dfvel, nullptr, dt_hydrostep, out);
+            geom.half_dfvel, nullptr, dt_hydrostep, out, &pre);
     }
 #endif
-    (void)local; (void)out; (void)V_i; (void)Particle_Size_i; (void)dt_hydrostep; (void)V_j; (void)Face_Area_Vec;
+    (void)local; (void)out; (void)V_i; (void)Particle_Size_i; (void)dt_hydrostep; (void)V_j; (void)Face_Area_Vec; (void)pre;
 }
 #endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */
 

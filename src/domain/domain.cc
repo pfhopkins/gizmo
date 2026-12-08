@@ -4,6 +4,7 @@
 #include <string.h>
 #include <math.h>
 #include <algorithm>
+#include <new>
 #include <vector>
 #include <set>
 
@@ -166,6 +167,8 @@ static long long domain_bound_needed = 0;   /* a candidate's per-rank load: a su
 static int domain_bound_limit = 0;
 static double totgravcost, gravcost, totgascost, gascost;
 static void domain_compute_particle_costs(void);
+static uint64_t domain_flagged_export_bytes = 0;
+static int domain_flagged_bytes_valid = 0;
 /* The timebin a particle's recorded work is balanced under: the smallest bin it did that work on, or
    its current bin if that is smaller or it has not been active since the last decomposition. */
 static inline int domain_work_bin(signed char min_work_bin, int current_bin)
@@ -429,35 +432,98 @@ void domain_init_timebin_costs(void)
     }
 
     /* Compute global per-timebin cost totals and normalization factors.
-       A particle on timebin b contributes to all listed timebins with bin >= b. */
-    for(int n = 0; n < NumTimeBinsToBeBalanced; n++)
+       A particle on timebin b contributes to all listed timebins with bin >= b.
+       Per-thread partials are merged in ascending thread ID order so the float
+       normalization is deterministic for a given thread count. */
+    const int ntb = NumTimeBinsToBeBalanced;
+    for(int n = 0; n < ntb; n++)
     {
         GravCostPerListedTimeBin[n] = 0;
         HydroCostPerListedTimeBin[n] = 0;
     }
 
-    for(int i = 0; i < NumPart; i++)
-    {
-#ifdef SUBFIND
-        if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}   /* the same particles domain_compute_particle_costs costed */
+    int tb_nth = 1;
+#ifdef _OPENMP
+    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+        {tb_nth = omp_get_max_threads();}
 #endif
-        const double grav_work = domain_gravity_work(i), stellar_work = domain_stellar_work(i);
-        const int grav_bin = domain_work_bin(P[i].MinGravWorkBin, P[i].TimeBin), stellar_bin = domain_stellar_work_bin(i);
-        const int hydro_bin = (P[i].Type == 0) ? domain_work_bin(CellP[i].MinHydroWorkBin, P[i].TimeBin) : 0;
-        for(int n = 0; n < NumTimeBinsToBeBalanced; n++)
-        {
-            int bin = ListOfTimeBinsToBeBalanced[n];
-            if(bin >= grav_bin)
-                GravCostPerListedTimeBin[n] += grav_work;
-            if(bin >= stellar_bin)
-                GravCostPerListedTimeBin[n] += stellar_work;
-            if(P[i].Type == 0 && bin >= hydro_bin)
-                HydroCostPerListedTimeBin[n] += domain_hydro_bin_work(i);
-        }
+    const size_t tb_stride = (size_t) TIMEBINS;
+    double *thr_grav = (tb_nth > 1) ? (double *) calloc((size_t) tb_nth * tb_stride, sizeof(double)) : NULL;
+    double *thr_hydro = (tb_nth > 1) ? (double *) calloc((size_t) tb_nth * tb_stride, sizeof(double)) : NULL;
+    if(thr_grav == NULL || thr_hydro == NULL)
+    {
+        free(thr_grav); free(thr_hydro);
+        thr_grav = NULL; thr_hydro = NULL;
+        tb_nth = 1;
     }
 
-    MPI_Allreduce(MPI_IN_PLACE, GravCostPerListedTimeBin, NumTimeBinsToBeBalanced, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(MPI_IN_PLACE, HydroCostPerListedTimeBin, NumTimeBinsToBeBalanced, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    int tb_n_actual = 1;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(tb_nth) if(tb_nth > 1)
+#endif
+    {
+#ifdef _OPENMP
+        const int tid = (tb_nth > 1) ? omp_get_thread_num() : 0;
+        #pragma omp single
+        {tb_n_actual = (tb_nth > 1) ? omp_get_num_threads() : 1;}
+#else
+        const int tid = 0;
+#endif
+        double *my_grav  = (tb_nth > 1) ? (thr_grav  + (size_t) tid * tb_stride) : GravCostPerListedTimeBin;
+        double *my_hydro = (tb_nth > 1) ? (thr_hydro + (size_t) tid * tb_stride) : HydroCostPerListedTimeBin;
+
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for(int i = 0; i < NumPart; i++)
+        {
+#ifdef SUBFIND
+            if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}   /* the same particles domain_compute_particle_costs costed */
+#endif
+            const double grav_work = domain_gravity_work(i), stellar_work = domain_stellar_work(i);
+            const int grav_bin = domain_work_bin(P[i].MinGravWorkBin, P[i].TimeBin), stellar_bin = domain_stellar_work_bin(i);
+            const int hydro_bin = (P[i].Type == 0) ? domain_work_bin(CellP[i].MinHydroWorkBin, P[i].TimeBin) : 0;
+            const double hydro_work = (P[i].Type == 0) ? domain_hydro_bin_work(i) : 0;
+            for(int n = 0; n < ntb; n++)
+            {
+                const int bin = ListOfTimeBinsToBeBalanced[n];
+                if(bin >= grav_bin)
+                    my_grav[n] += grav_work;
+                if(bin >= stellar_bin)
+                    my_grav[n] += stellar_work;
+                if(P[i].Type == 0 && bin >= hydro_bin)
+                    my_hydro[n] += hydro_work;
+            }
+        }
+    }
+    if(tb_nth > 1)
+    {
+        for(int tid = 0; tid < tb_n_actual; tid++)
+        {
+            const double *tg = thr_grav  + (size_t) tid * tb_stride;
+            const double *th = thr_hydro + (size_t) tid * tb_stride;
+            for(int n = 0; n < ntb; n++)
+            {
+                GravCostPerListedTimeBin[n] += tg[n];
+                HydroCostPerListedTimeBin[n] += th[n];
+            }
+        }
+        free(thr_grav);
+        free(thr_hydro);
+    }
+
+    double tb_pack[2 * TIMEBINS];
+    for(int n = 0; n < ntb; n++)
+    {
+        tb_pack[n] = GravCostPerListedTimeBin[n];
+        tb_pack[ntb + n] = HydroCostPerListedTimeBin[n];
+    }
+    MPI_Allreduce(MPI_IN_PLACE, tb_pack, 2 * ntb, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    for(int n = 0; n < ntb; n++)
+    {
+        GravCostPerListedTimeBin[n] = tb_pack[n];
+        HydroCostPerListedTimeBin[n] = tb_pack[ntb + n];
+    }
 
     /* Normalization: each timebin's total cost normalizes to ~1, so all timebins
        contribute equally to the composite cost used for tree splitting */
@@ -629,7 +695,10 @@ void domain_Decomposition(int UseAllTimeBins, int SaveKeys, int do_particle_merg
     const double child0_dom_rest = CPU_ChildCharged;
 
     t_tmp = my_second();
-    force_treefree();
+    /* Logically retire the tree while retaining its SharedSpace buffers for the
+     * immediate rebuild after decomposition; resize_particle_storage() below
+     * physically releases any retained pool before migrating capacities. */
+    force_tree_retire_for_repartition();
     domain_free();
     t_treefree = timediff(t_tmp, my_second());
 
@@ -989,8 +1058,9 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     PRINT_STATUS("Domain decomposition (lightweight)...");
     t0 = my_second();
 
-    /* free force tree but keep domain structures (TopNodes, DomainTask) */
-    force_treefree();
+    /* logically retire force tree while retaining its SharedSpace buffers for the immediate
+     * reallocation at the end of this repartition; keep domain structures (TopNodes, DomainTask) */
+    force_tree_retire_for_repartition();
 
     TreeReconstructFlag = 1;
 
@@ -1017,12 +1087,15 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     /* temporarily reconstruct the local topNodes from the persistent TopNodes for domain_sumCost.
        We need the local_topnode_data format with Daughter/Leaf/StartKey/Size fields. */
     topNodes = (struct local_topnode_data *) mymalloc("topNodes_light", NTopnodes * sizeof(struct local_topnode_data));
-    for(i = 0; i < NTopnodes; i++)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NTopnodes))
+#endif
+    for(int k = 0; k < NTopnodes; k++)
     {
-        topNodes[i].StartKey = TopNodes[i].StartKey;
-        topNodes[i].Size = TopNodes[i].Size;
-        topNodes[i].Daughter = TopNodes[i].Daughter;
-        topNodes[i].Leaf = TopNodes[i].Leaf;
+        topNodes[k].StartKey = TopNodes[k].StartKey;
+        topNodes[k].Size = TopNodes[k].Size;
+        topNodes[k].Daughter = TopNodes[k].Daughter;
+        topNodes[k].Leaf = TopNodes[k].Leaf;
     }
 
     /* recompute per-particle costs */
@@ -1119,13 +1192,24 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         return;
     }
 
-    /* flag particles that need to move */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
-#endif
-    for(int k = 0; k < NumPart; k++)
+    /* flag particles that need to move and accumulate exact export bytes for domain_countToGo() */
     {
-        if(DomainTask[domain_toptree_leaf(Key[k], topNodes)] != ThisTask) {P[k].Type |= 32;}
+        const uint64_t p_bytes = (uint64_t)(sizeof(struct particle_data) + sizeof(peanokey));
+        const uint64_t g_bytes = (uint64_t) sizeof(struct gas_cell_data);
+        uint64_t flagged_bytes = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+: flagged_bytes) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+#endif
+        for(int k = 0; k < NumPart; k++)
+        {
+            if(DomainTask[domain_toptree_leaf(Key[k], topNodes)] != ThisTask)
+            {
+                P[k].Type |= 32;
+                flagged_bytes += p_bytes + (((P[k].Type & 15) == 0) ? g_bytes : 0ULL);
+            }
+        }
+        domain_flagged_export_bytes = flagged_bytes;
+        domain_flagged_bytes_valid = 1;
     }
 
     /* exchange particles */
@@ -1167,15 +1251,10 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
     PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s)", timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "");
     cpu_charge(CPU_DOMAIN, measure_time());
 
-    /* update persistent keys for moved particles */
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
-#endif
-    for(int k = 0; k < NumPart; k++)
-    {
-        PersistentKey[k] = domain_peano_key(k);
-    }
-    Key = NULL; /* no longer valid as a mymalloc pointer */
+    /* Key aliases PersistentKey (bound at entry) and is maintained in lockstep across
+     * domain_exchange(); PersistentKey is private to domain.cc and recomputed from
+     * domain_peano_key() at the start of every domain_Decomposition_light(). */
+    Key = NULL; /* detach alias after exchange */
 
     force_treeallocate(domain_tree_maxnodes(), All.MaxPartExpandable, -1, (UseAllTimeBins == 0) ? force_tree_remembered_foreign_slots() : 0);   /* group finding gets none */
     gizmo_exit_bad_stop_if_requested("domain:treeallocate_light"); /* drain a tree-alloc UVM OOM (all-rank) before any tree use */
@@ -1634,10 +1713,57 @@ static double domain_a_priori_cost_multiplier(int i)
 static void domain_compute_particle_costs(void)
 {
     /* global sums: [0] sum(w * GravWork) over stars, [1] sum(ExtraWorkEstimate), [2] sum(0.1 + GravWork), [3] sum(hydro),
-       [4] all recorded work */
+       [4] all recorded work. Per-thread partials are merged in ascending thread ID order
+       so float sums remain deterministic for a given thread count. */
     double sums[5] = {0, 0, 0, 0, 0};
     domain_no_work_recorded = 0;
     const int prepay = domain_prepay_armed && !UseAllParticles;   /* step-loop decompositions only */
+
+    int nth = 1;
+#ifdef _OPENMP
+    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart)) {nth = omp_get_max_threads();}
+#endif
+    struct CostPartial { double sums[5]; double gc; double hc; int nt[6]; };
+    struct CostPartial *partials = (nth > 1) ? (struct CostPartial *) calloc((size_t) nth, sizeof(struct CostPartial)) : NULL;
+    if(partials == NULL) {nth = 1;}
+
+    int n_actual = 1;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nth) if(nth > 1)
+    {
+        const int tid = (nth > 1) ? omp_get_thread_num() : 0;
+        #pragma omp single
+        {n_actual = (nth > 1) ? omp_get_num_threads() : 1;}
+        double s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0;
+        #pragma omp for schedule(static)
+        for(int i = 0; i < NumPart; i++)
+        {
+#ifdef SUBFIND
+            if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+#endif
+            s2 += domain_gravity_work(i);
+            s4 += (double) P[i].GravWork;
+#if defined(GALSF) && !defined(CHIMES)
+            s4 += (double) P[i].ExtraWorkEstimate;
+#endif
+            if(P[i].Type == 0) {s4 += (double) CellP[i].HydroWorkEstimate;}
+            if(P[i].Type == 0) {s3 += (double) CellP[i].HydroWorkEstimate;}
+            if(prepay && P[i].Type == 0 && TimeBinActive[P[i].TimeBin]) {s3 += domain_gas_work_weight(i);}
+#if defined(GALSF) && !defined(CHIMES)
+            if(P[i].ExtraWorkEstimate > 0) {s0 += domain_star_age_work_weight(i) * (double) P[i].GravWork; s1 += (double) P[i].ExtraWorkEstimate;}
+#endif
+        }
+        if(nth > 1)
+        {
+            partials[tid].sums[0] = s0; partials[tid].sums[1] = s1;
+            partials[tid].sums[2] = s2; partials[tid].sums[3] = s3; partials[tid].sums[4] = s4;
+        }
+        else
+        {
+            sums[0] = s0; sums[1] = s1; sums[2] = s2; sums[3] = s3; sums[4] = s4;
+        }
+    }
+#else
     for(int i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
@@ -1655,6 +1781,14 @@ static void domain_compute_particle_costs(void)
         if(P[i].ExtraWorkEstimate > 0) {sums[0] += domain_star_age_work_weight(i) * (double) P[i].GravWork; sums[1] += (double) P[i].ExtraWorkEstimate;}
 #endif
     }
+#endif
+    if(nth > 1)
+    {
+        for(int tid = 0; tid < n_actual; tid++)
+        {
+            for(int k = 0; k < 5; k++) {sums[k] += partials[tid].sums[k];}
+        }
+    }
     MPI_Allreduce(MPI_IN_PLACE, sums, 5, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
     if(sums[4] <= 0)
     {
@@ -1664,6 +1798,42 @@ static void domain_compute_particle_costs(void)
         domain_stellar_prior_scale = 0;
         if(ThisTask == 0) {PRINT_STATUS(" ..no work recorded yet: costs from the a-priori estimate");}
         gravcost = gascost = 0;
+        if(nth > 1) {memset(partials, 0, (size_t) nth * sizeof(struct CostPartial));}
+        n_actual = 1;
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(nth) if(nth > 1)
+        {
+            const int tid = (nth > 1) ? omp_get_thread_num() : 0;
+            #pragma omp single
+            {n_actual = (nth > 1) ? omp_get_num_threads() : 1;}
+            double gc = 0, hc = 0;
+            int nt[6] = {0, 0, 0, 0, 0, 0};
+            #pragma omp for schedule(static)
+            for(int i = 0; i < NumPart; i++)
+            {
+#ifdef SUBFIND
+                if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+#endif
+                nt[P[i].Type]++;
+                const double total = (1 + domain_a_priori_cost_multiplier(i)) * 0.1;
+                const double hydro = (P[i].Type == 0 && (TimeBinActive[P[i].TimeBin] || UseAllParticles)) ? 0.1 : 0;
+                particle_total_cost[i] = (float) total;
+                particle_hydro_cost[i] = (float) hydro;
+                gc += total;
+                hc += hydro;
+            }
+            if(nth > 1)
+            {
+                partials[tid].gc = gc; partials[tid].hc = hc;
+                for(int t = 0; t < 6; t++) {partials[tid].nt[t] = nt[t];}
+            }
+            else
+            {
+                gravcost = gc; gascost = hc;
+                for(int t = 0; t < 6; t++) {NtypeLocal[t] += nt[t];}
+            }
+        }
+#else
         for(int i = 0; i < NumPart; i++)
         {
 #ifdef SUBFIND
@@ -1677,12 +1847,61 @@ static void domain_compute_particle_costs(void)
             gravcost += total;
             gascost += hydro;
         }
+#endif
+        if(nth > 1)
+        {
+            for(int tid = 0; tid < n_actual; tid++)
+            {
+                gravcost += partials[tid].gc;
+                gascost  += partials[tid].hc;
+                for(int t = 0; t < 6; t++) {NtypeLocal[t] += partials[tid].nt[t];}
+            }
+        }
+        free(partials);
         return;
     }
     domain_stellar_prior_scale = (sums[1] > 0) ? sums[0] / sums[1] : 0;
     const double grav_total = sums[2] + domain_stellar_prior_scale * sums[1];
     const double inv_grav_total = (grav_total > 0) ? 1.0 / grav_total : 0, inv_hydro_total = (sums[3] > 0) ? 1.0 / sums[3] : 0;
     gravcost = gascost = 0;
+    if(nth > 1) {memset(partials, 0, (size_t) nth * sizeof(struct CostPartial));}
+    n_actual = 1;
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nth) if(nth > 1)
+    {
+        const int tid = (nth > 1) ? omp_get_thread_num() : 0;
+        #pragma omp single
+        {n_actual = (nth > 1) ? omp_get_num_threads() : 1;}
+        double gc = 0, hc = 0;
+        int nt[6] = {0, 0, 0, 0, 0, 0};
+        #pragma omp for schedule(static)
+        for(int i = 0; i < NumPart; i++)
+        {
+#ifdef SUBFIND
+            if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+#endif
+            nt[P[i].Type]++;
+            const double grav = domain_gravity_work(i) + domain_stellar_work(i);
+            double hydro = (P[i].Type == 0) ? (double) CellP[i].HydroWorkEstimate : 0;
+            if(prepay && P[i].Type == 0 && TimeBinActive[P[i].TimeBin]) {hydro += domain_gas_work_weight(i);}
+            const double total = grav * inv_grav_total + hydro * inv_hydro_total;
+            particle_total_cost[i] = (float) total;
+            particle_hydro_cost[i] = (float) hydro;
+            gc += total;
+            hc += hydro;
+        }
+        if(nth > 1)
+        {
+            partials[tid].gc = gc; partials[tid].hc = hc;
+            for(int t = 0; t < 6; t++) {partials[tid].nt[t] = nt[t];}
+        }
+        else
+        {
+            gravcost = gc; gascost = hc;
+            for(int t = 0; t < 6; t++) {NtypeLocal[t] += nt[t];}
+        }
+    }
+#else
     for(int i = 0; i < NumPart; i++)
     {
 #ifdef SUBFIND
@@ -1698,6 +1917,17 @@ static void domain_compute_particle_costs(void)
         gravcost += total;
         gascost += hydro;
     }
+#endif
+    if(nth > 1)
+    {
+        for(int tid = 0; tid < n_actual; tid++)
+        {
+            gravcost += partials[tid].gc;
+            gascost  += partials[tid].hc;
+            for(int t = 0; t < 6; t++) {NtypeLocal[t] += partials[tid].nt[t];}
+        }
+    }
+    free(partials);
 }
 
 
@@ -1931,17 +2161,28 @@ int domain_decompose(void)
     MPI_Bcast(&All.DomainFacLoad, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(&All.DomainFacWorkGas, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
-    /* flag the particles that need to be exported */
-
-    for(i = 0; i < NumPart; i++)
+    /* flag the particles that need to be exported and accumulate exact export bytes */
     {
-#ifdef SUBFIND
-      if(GrNr >= 0 && P[i].GrNr != GrNr) {continue;}
+        const uint64_t p_bytes = (uint64_t)(sizeof(struct particle_data) + sizeof(peanokey));
+        const uint64_t g_bytes = (uint64_t) sizeof(struct gas_cell_data);
+        uint64_t flagged_bytes = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(+: flagged_bytes) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
 #endif
-
-      no = domain_toptree_leaf(Key[i], topNodes);
-      int task = DomainTask[no];
-      if(task != ThisTask) {P[i].Type |= 32;}
+        for(int k = 0; k < NumPart; k++)
+        {
+#ifdef SUBFIND
+            if(GrNr >= 0 && P[k].GrNr != GrNr) {continue;}
+#endif
+            const int leaf = domain_toptree_leaf(Key[k], topNodes);
+            if(DomainTask[leaf] != ThisTask)
+            {
+                P[k].Type |= 32;
+                flagged_bytes += p_bytes + (((P[k].Type & 15) == 0) ? g_bytes : 0ULL);
+            }
+        }
+        domain_flagged_export_bytes = flagged_bytes;
+        domain_flagged_bytes_valid = 1;
     }
 
     int iter = 0, ret;
@@ -2065,6 +2306,153 @@ int domain_check_memory_bound(int multipledomains)
 }
 
 
+/* Parallel overlapping shift of P[] and Key[] for surviving non-gas particles in domain_exchange().
+ * Exact equivalent of memmove(P + dst_start, P + src_start, n_move * sizeof(P)) and same for Key. */
+static void domain_shift_non_gas(int dst_start, int src_start, int n_move)
+{
+  if(n_move <= 0 || dst_start == src_start) {return;}
+  const size_t psz = sizeof(struct particle_data), ksz = sizeof(peanokey);
+#ifdef _OPENMP
+  if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_move))
+    {
+      const int right = (dst_start > src_start) ? 1 : 0;
+      const int shift = right ? (dst_start - src_start) : (src_start - dst_start);
+      int nthr = omp_get_max_threads();
+      if(nthr > 1)
+        {
+          if(shift >= n_move)
+            {
+#pragma omp parallel num_threads(nthr)
+              {
+                const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+                const int lo = (int)(((long long) n_move * tid) / nt);
+                const int hi = (int)(((long long) n_move * (tid + 1)) / nt);
+                if(hi > lo)
+                  {
+                    memcpy(P + dst_start + lo, P + src_start + lo, (size_t)(hi - lo) * psz);
+                    memcpy(Key + dst_start + lo, Key + src_start + lo, (size_t)(hi - lo) * ksz);
+                  }
+              }
+              return;
+            }
+          if(shift >= 4096)
+            {
+              /* Zero-allocation parallel disjoint strips of width <= shift inside a single OpenMP region. */
+#pragma omp parallel num_threads(nthr)
+              {
+                const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+                if(right)
+                  {
+                    for(int end = n_move; end > 0; end -= shift)
+                      {
+                        const int start = (end > shift) ? (end - shift) : 0;
+                        const int len = end - start;
+                        const int lo = start + (int)(((long long) len * tid) / nt);
+                        const int hi = start + (int)(((long long) len * (tid + 1)) / nt);
+                        if(hi > lo)
+                          {
+                            memcpy(P + dst_start + lo, P + src_start + lo, (size_t)(hi - lo) * psz);
+                            memcpy(Key + dst_start + lo, Key + src_start + lo, (size_t)(hi - lo) * ksz);
+                          }
+#pragma omp barrier
+                      }
+                  }
+                else
+                  {
+                    for(int start = 0; start < n_move; start += shift)
+                      {
+                        const int len = (n_move - start > shift) ? shift : (n_move - start);
+                        const int lo = start + (int)(((long long) len * tid) / nt);
+                        const int hi = start + (int)(((long long) len * (tid + 1)) / nt);
+                        if(hi > lo)
+                          {
+                            memcpy(P + dst_start + lo, P + src_start + lo, (size_t)(hi - lo) * psz);
+                            memcpy(Key + dst_start + lo, Key + src_start + lo, (size_t)(hi - lo) * ksz);
+                          }
+#pragma omp barrier
+                      }
+                  }
+              }
+              return;
+            }
+          /* Small shift (< 4096): save the (nt-1) boundary overlap strips of width `shift`,
+           * then shift every thread's disjoint chunk in parallel in one pass. */
+          int max_nt = n_move / shift;
+          if(max_nt > nthr) {max_nt = nthr;}
+          if(max_nt > 1)
+            {
+              try
+                {
+                  const size_t save_n = (size_t)(max_nt - 1) * (size_t) shift;
+                  std::vector<struct particle_data> save_P(save_n);
+                  std::vector<peanokey> save_K(save_n);
+#pragma omp parallel num_threads(max_nt)
+                  {
+                    const int nt = omp_get_num_threads(), tid = omp_get_thread_num();
+                    const int c0 = (int)(((long long) n_move * tid) / nt);
+                    const int c1 = (int)(((long long) n_move * (tid + 1)) / nt);
+                    if(right)
+                      {
+                        if(tid < nt - 1)
+                          {
+                            const size_t soff = (size_t) tid * (size_t) shift;
+                            memcpy(save_P.data() + soff, P + src_start + c1 - shift, (size_t) shift * psz);
+                            memcpy(save_K.data() + soff, Key + src_start + c1 - shift, (size_t) shift * ksz);
+                          }
+#pragma omp barrier
+                        const int body = (tid < nt - 1) ? (c1 - c0 - shift) : (c1 - c0);
+                        if(body > 0)
+                          {
+                            memmove(P + dst_start + c0, P + src_start + c0, (size_t) body * psz);
+                            memmove(Key + dst_start + c0, Key + src_start + c0, (size_t) body * ksz);
+                          }
+#pragma omp barrier
+                        if(tid < nt - 1)
+                          {
+                            const size_t soff = (size_t) tid * (size_t) shift;
+                            memcpy(P + src_start + c1, save_P.data() + soff, (size_t) shift * psz);
+                            memcpy(Key + src_start + c1, save_K.data() + soff, (size_t) shift * ksz);
+                          }
+                      }
+                    else
+                      {
+                        if(tid > 0)
+                          {
+                            const size_t soff = (size_t)(tid - 1) * (size_t) shift;
+                            memcpy(save_P.data() + soff, P + src_start + c0, (size_t) shift * psz);
+                            memcpy(save_K.data() + soff, Key + src_start + c0, (size_t) shift * ksz);
+                          }
+#pragma omp barrier
+                        const int off = (tid > 0) ? shift : 0;
+                        const int body = (c1 - c0) - off;
+                        if(body > 0)
+                          {
+                            memmove(P + dst_start + c0 + off, P + src_start + c0 + off, (size_t) body * psz);
+                            memmove(Key + dst_start + c0 + off, Key + src_start + c0 + off, (size_t) body * ksz);
+                          }
+#pragma omp barrier
+                        if(tid > 0)
+                          {
+                            const size_t soff = (size_t)(tid - 1) * (size_t) shift;
+                            memcpy(P + dst_start + c0, save_P.data() + soff, (size_t) shift * psz);
+                            memcpy(Key + dst_start + c0, save_K.data() + soff, (size_t) shift * ksz);
+                          }
+                      }
+                  }
+                  return;
+                }
+              catch(const std::bad_alloc &)
+                {
+                  /* Fall through to zero-allocation serial memmove below. */
+                }
+            }
+        }
+    }
+#endif
+  memmove(P + dst_start, P + src_start, (size_t) n_move * psz);
+  memmove(Key + dst_start, Key + src_start, (size_t) n_move * ksz);
+}
+
 void domain_exchange(void)
 {
   if(ghost_require_no_live_pool_for_layout_change("domain_exchange")) {return;}
@@ -2134,6 +2522,227 @@ void domain_exchange(void)
   for(i = 0; i < NTask; i++) {count[i] = count_gas[i] = 0;}
 
 
+#ifndef CHIMES
+  if(count_togo > 0)
+    {
+      const int old_N_gas = N_gas;
+      const int old_NumPart = NumPart;
+      const int new_N_gas = old_N_gas - (int) count_togo_gas;
+      const int n_other_keep = (old_NumPart - old_N_gas) - (int)(count_togo - count_togo_gas);
+      int nthreads = 1;
+#ifdef _OPENMP
+      if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, old_NumPart)) {nthreads = omp_get_max_threads();}
+#endif
+      if(nthreads < 1) {nthreads = 1;}
+
+      /* Pre-allocate all parallel pack/compaction scratch before mutating any P[k].Type,
+       * so an allocation failure never strands MPI and falls back cleanly to the zero-alloc
+       * serial compaction loop below. */
+      std::vector<int> dst_rank;
+      std::vector<long> thr_gas, thr_oth;
+      std::vector<int> swap_dst, swap_src;
+      int parallel_pack_ok = 1;
+      try
+        {
+          dst_rank.assign((size_t) old_NumPart, -1);
+          thr_gas.assign((size_t) nthreads * (size_t) NTask, 0);
+          thr_oth.assign((size_t) nthreads * (size_t) NTask, 0);
+          const long max_gas_swaps = (count_togo_gas > 0 && new_N_gas > 0)
+              ? std::min<long>(count_togo_gas, new_N_gas) : 0;
+          const long max_oth_swaps = ((count_togo - count_togo_gas) > 0 && n_other_keep > 0)
+              ? std::min<long>(count_togo - count_togo_gas, n_other_keep) : 0;
+          const size_t max_swaps = (size_t) std::max<long>(max_gas_swaps, max_oth_swaps);
+          swap_dst.reserve(max_swaps);
+          swap_src.reserve(max_swaps);
+        }
+      catch(const std::bad_alloc &)
+        {
+          dst_rank.clear(); thr_gas.clear(); thr_oth.clear();
+          swap_dst.clear(); swap_src.clear();
+          parallel_pack_ok = 0;
+        }
+
+      if(parallel_pack_ok)
+        {
+          /* Single parallel region for Pass 1 (classify/count), prefix offsets, and Pass 2 (pack)
+           * so both passes use the exact same actual OpenMP team size even under OMP_DYNAMIC. */
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nthreads) if(nthreads > 1)
+#endif
+          {
+#ifdef _OPENMP
+            const int nt  = (nthreads > 1) ? omp_get_num_threads() : 1;
+            const int tid = (nthreads > 1) ? omp_get_thread_num()  : 0;
+#else
+            const int nt  = 1;
+            const int tid = 0;
+#endif
+            const int lo = (int)(((long long) old_NumPart * tid) / nt);
+            const int hi = (int)(((long long) old_NumPart * (tid + 1)) / nt);
+            long *cg = thr_gas.data() + (size_t) tid * (size_t) NTask;
+            long *co = thr_oth.data() + (size_t) tid * (size_t) NTask;
+            for(int k = lo; k < hi; k++)
+              {
+                if((P[k].Type & (32 + 16)) == (32 + 16))
+                  {
+                    P[k].Type &= 15;
+                    const int t_dst = DomainTask[domain_toptree_leaf(Key[k], topNodes)];
+                    dst_rank[k] = t_dst;
+                    if(P[k].Type == 0) {cg[t_dst]++;} else {co[t_dst]++;}
+                  }
+              }
+
+#ifdef _OPENMP
+#pragma omp barrier
+#pragma omp single
+#endif
+            {
+              /* Compute per-thread disjoint write offsets into partBuf/gasBuf/keyBuf. */
+              for(int r = 0; r < NTask; r++)
+                {
+                  long sg = 0, so = 0;
+                  for(int t = 0; t < nt; t++)
+                    {
+                      const size_t idx = (size_t) t * (size_t) NTask + (size_t) r;
+                      const long dg = thr_gas[idx]; thr_gas[idx] = offset_gas[r] + sg; sg += dg;
+                      const long do_ = thr_oth[idx]; thr_oth[idx] = offset[r] + so; so += do_;
+                    }
+                  count_gas[r] = sg;
+                  count[r] = so;
+                }
+            }
+
+            /* Pass 2: pack outgoing payloads in parallel across the same team. */
+            long *og = thr_gas.data() + (size_t) tid * (size_t) NTask;
+            long *oo = thr_oth.data() + (size_t) tid * (size_t) NTask;
+            for(int k = lo; k < hi; k++)
+              {
+                const int t_dst = dst_rank[k];
+                if(t_dst < 0) {continue;}
+                if(P[k].Type == 0)
+                  {
+                    const long dst = og[t_dst]++;
+                    partBuf[dst] = P[k];
+                    gasBuf[dst]  = CellP[k];
+                    keyBuf[dst]  = Key[k];
+                  }
+                else
+                  {
+                    const long dst = oo[t_dst]++;
+                    partBuf[dst] = P[k];
+                    keyBuf[dst]  = Key[k];
+                  }
+              }
+          }
+
+          /* Pass 3: minimal-copy parallel compaction of gas [0, old_N_gas) and non-gas [old_N_gas, old_NumPart). */
+          if(count_togo_gas > 0 && new_N_gas > 0)
+            {
+              int lo = 0, hi = old_N_gas - 1;
+              while(lo < new_N_gas)
+                {
+                  if(dst_rank[lo] < 0) {lo++; continue;}
+                  while(hi >= new_N_gas && dst_rank[hi] >= 0) {hi--;}
+                  if(hi < new_N_gas) {break;}
+                  swap_dst.push_back(lo);
+                  swap_src.push_back(hi);
+                  lo++; hi--;
+                }
+              const int n_swaps = (int) swap_dst.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_swaps))
+#endif
+              for(int s = 0; s < n_swaps; s++)
+                {
+                  const int d = swap_dst[s], src = swap_src[s];
+                  P[d]     = P[src];
+                  CellP[d] = CellP[src];
+                  Key[d]   = Key[src];
+                }
+            }
+          if((count_togo - count_togo_gas) > 0 && n_other_keep > 0)
+            {
+              swap_dst.clear(); swap_src.clear();
+              const int other_end = old_N_gas + n_other_keep;
+              int lo = old_N_gas, hi = old_NumPart - 1;
+              while(lo < other_end)
+                {
+                  if(dst_rank[lo] < 0) {lo++; continue;}
+                  while(hi >= other_end && dst_rank[hi] >= 0) {hi--;}
+                  if(hi < other_end) {break;}
+                  swap_dst.push_back(lo);
+                  swap_src.push_back(hi);
+                  lo++; hi--;
+                }
+              const int n_swaps = (int) swap_dst.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_swaps))
+#endif
+              for(int s = 0; s < n_swaps; s++)
+                {
+                  const int d = swap_dst[s], src = swap_src[s];
+                  P[d]   = P[src];
+                  Key[d] = Key[src];
+                }
+            }
+          /* Place surviving non-gas directly at its final post-receive offset (single shift). */
+          const int final_other_start = new_N_gas + (int) count_get_gas;
+          if(final_other_start != old_N_gas && n_other_keep > 0)
+            {
+              domain_shift_non_gas(final_other_start, old_N_gas, n_other_keep);
+            }
+          N_gas = new_N_gas;
+          NumPart = new_N_gas + n_other_keep;
+        }
+      else
+        {
+          /* Zero-allocation serial fallback if scratch allocation failed under memory pressure. */
+          for(n = 0; n < NumPart; n++)
+            {
+              if((P[n].Type & (32 + 16)) == (32 + 16))
+                {
+                  P[n].Type &= 15;
+                  no = domain_toptree_leaf(Key[n], topNodes);
+                  target = DomainTask[no];
+                  if(P[n].Type == 0)
+                    {
+                      partBuf[offset_gas[target] + count_gas[target]] = P[n];
+                      keyBuf[offset_gas[target] + count_gas[target]]  = Key[n];
+                      gasBuf[offset_gas[target] + count_gas[target]]  = CellP[n];
+                      count_gas[target]++;
+                      P[n] = P[N_gas - 1];
+                      CellP[n] = CellP[N_gas - 1];
+                      Key[n] = Key[N_gas - 1];
+                      P[N_gas - 1] = P[NumPart - 1];
+                      Key[N_gas - 1] = Key[NumPart - 1];
+                      NumPart--;
+                      N_gas--;
+                      n--;
+                    }
+                  else
+                    {
+                      partBuf[offset[target] + count[target]] = P[n];
+                      keyBuf[offset[target] + count[target]]  = Key[n];
+                      count[target]++;
+                      P[n] = P[NumPart - 1];
+                      Key[n] = Key[NumPart - 1];
+                      NumPart--;
+                      n--;
+                    }
+                }
+            }
+          if(count_get_gas > 0 && NumPart > N_gas)
+            {
+              memmove(P + N_gas + count_get_gas, P + N_gas, (size_t)(NumPart - N_gas) * sizeof(struct particle_data));
+              memmove(Key + N_gas + count_get_gas, Key + N_gas, (size_t)(NumPart - N_gas) * sizeof(peanokey));
+            }
+        }
+    }
+  else if(count_get_gas > 0 && NumPart > N_gas)
+    {
+      domain_shift_non_gas(N_gas + (int) count_get_gas, N_gas, NumPart - N_gas);
+    }
+#else
   for(n = 0; n < NumPart; n++)
     {
       if((P[n].Type & (32 + 16)) == (32 + 16)) /* flagged with both 16 and 32 */
@@ -2148,7 +2757,6 @@ void domain_exchange(void)
 	    {
 	      partBuf[offset_gas[target] + count_gas[target]] = P[n];
 	      keyBuf[offset_gas[target] + count_gas[target]] = Key[n];
-#ifdef CHIMES
 	      for(i = 0; i < ChimesGlobalVars.totalNumberOfSpecies; i++) {gasAbundancesBuf[((offset_gas[target] + count_gas[target]) * ChimesGlobalVars.totalNumberOfSpecies) + i] = ChimesGasVars[n].abundances[i];}
 	      free_gas_abundances_memory(&(ChimesGasVars[n]), &ChimesGlobalVars);
 	      ChimesGasVars[n].abundances = NULL;
@@ -2156,7 +2764,6 @@ void domain_exchange(void)
 	      ChimesGasVars[n].G0_parameter = NULL;
 	      ChimesGasVars[n].H2_dissocJ = NULL;
 	      gasChimesBuf[offset_gas[target] + count_gas[target]] = ChimesGasVars[n];
-#endif
 	      gasBuf[offset_gas[target] + count_gas[target]] = CellP[n];
 	      count_gas[target]++;
 	    }
@@ -2167,14 +2774,12 @@ void domain_exchange(void)
 	      count[target]++;
 	    }
 
-
 	  if(P[n].Type == 0)
 	    {
 	      P[n] = P[N_gas - 1];
 	      CellP[n] = CellP[N_gas - 1];
 	      Key[n] = Key[N_gas - 1];
 
-#ifdef CHIMES
 	      if (n < N_gas - 1)
 		{
 		  for(abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++)
@@ -2189,7 +2794,6 @@ void domain_exchange(void)
 		  for (abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++)
 		    {ChimesGasVars[n].abundances[abunIndex] = tempAbundanceArray[abunIndex];}
 		}
-#endif
 
 	      P[N_gas - 1] = P[NumPart - 1];
 	      Key[N_gas - 1] = Key[NumPart - 1];
@@ -2208,19 +2812,16 @@ void domain_exchange(void)
 	}
     }
 
-#ifdef CHIMES 
-  free(tempAbundanceArray); 
-#endif 
+  free(tempAbundanceArray);
 
   long count_totget;
-
   count_totget = count_get_gas;
-
   if(count_totget)
     {
       memmove(P + N_gas + count_totget, P + N_gas, (NumPart - N_gas) * sizeof(struct particle_data));
       memmove(Key + N_gas + count_totget, Key + N_gas, (NumPart - N_gas) * sizeof(peanokey));
     }
+#endif
 
 
   for(i = 0; i < NTask; i++)
@@ -2241,6 +2842,103 @@ void domain_exchange(void)
     {offset_recv[i] = offset_recv[i - 1] + count_recv[i - 1];}
 
 
+#if !defined(CHIMES)
+  /* Agree collectively on whether every rank can receive directly into P/CellP and on a
+   * common per-message byte cap so every rank enters the exact same MPI exchange schedule. */
+  int local_staged = gizmo_particle_storage_needs_staged_mpi_receive() ? 1 : 0;
+  int any_staged = local_staged;
+  size_t local_cap = comm_chunk_bytes();
+  if(local_cap > (size_t) INT_MAX) {local_cap = (size_t) INT_MAX;}
+  unsigned long long cap_local = (unsigned long long) local_cap, cap_min = cap_local;
+  MPI_Allreduce(&local_staged, &any_staged, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(&cap_local, &cap_min, 1, MPI_UNSIGNED_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+  if(!any_staged)
+    {
+      /* Bounded-window non-blocking peer exchange: symmetric shift windows overlap up to
+       * shift_window partner transfers concurrently while preserving exact tag/peer matching. Any rare
+       * single-pair message exceeding the agreed single-call byte cap falls back to chunked Sendrecv. */
+      const size_t max_nb_bytes = (size_t) cap_min;
+      constexpr int shift_window = 128;
+      MPI_Request reqs[shift_window * 10];
+      int nreqs = 0;
+      int any_oversized = 0;
+
+      auto post_irecv = [&](void *buf, size_t bytes, int src, int tag) {
+          if(bytes == 0) {return;}
+          if(bytes > max_nb_bytes) {any_oversized = 1; return;}
+          reqs[nreqs] = MPI_REQUEST_NULL;
+          MPI_Irecv(buf, (int) bytes, MPI_BYTE, src, tag, MPI_COMM_WORLD, &reqs[nreqs++]);
+      };
+      auto post_isend = [&](void *buf, size_t bytes, int dst, int tag) {
+          if(bytes == 0) {return;}
+          if(bytes > max_nb_bytes) {any_oversized = 1; return;}
+          reqs[nreqs] = MPI_REQUEST_NULL;
+          MPI_Isend(buf, (int) bytes, MPI_BYTE, dst, tag, MPI_COMM_WORLD, &reqs[nreqs++]);
+      };
+
+      for(int s0 = 1; s0 < NTask; s0 += shift_window)
+        {
+          const int s1 = (s0 + shift_window < NTask) ? (s0 + shift_window) : NTask;
+          nreqs = 0;
+          for(int sh = s0; sh < s1; sh++)
+            {
+              const int src = (ThisTask - sh + NTask) % NTask;
+              post_irecv(P + offset_recv_gas[src],     (size_t) count_recv_gas[src] * sizeof(struct particle_data), src, TAG_PDATA_GAS);
+              post_irecv(CellP + offset_recv_gas[src], (size_t) count_recv_gas[src] * sizeof(struct gas_cell_data), src, TAG_GASDATA);
+              post_irecv(Key + offset_recv_gas[src],   (size_t) count_recv_gas[src] * sizeof(peanokey),             src, TAG_KEY_GAS);
+              post_irecv(P + offset_recv[src],         (size_t) count_recv[src]     * sizeof(struct particle_data), src, TAG_PDATA);
+              post_irecv(Key + offset_recv[src],       (size_t) count_recv[src]     * sizeof(peanokey),             src, TAG_KEY);
+            }
+          for(int sh = s0; sh < s1; sh++)
+            {
+              const int dst = (ThisTask + sh) % NTask;
+              post_isend(partBuf + offset_gas[dst], (size_t) count_gas[dst] * sizeof(struct particle_data), dst, TAG_PDATA_GAS);
+              post_isend(gasBuf + offset_gas[dst],  (size_t) count_gas[dst] * sizeof(struct gas_cell_data), dst, TAG_GASDATA);
+              post_isend(keyBuf + offset_gas[dst],  (size_t) count_gas[dst] * sizeof(peanokey),             dst, TAG_KEY_GAS);
+              post_isend(partBuf + offset[dst],     (size_t) count[dst]     * sizeof(struct particle_data), dst, TAG_PDATA);
+              post_isend(keyBuf + offset[dst],      (size_t) count[dst]     * sizeof(peanokey),             dst, TAG_KEY);
+            }
+          if(nreqs > 0) {MPI_Waitall(nreqs, reqs, MPI_STATUSES_IGNORE);}
+        }
+
+      if(any_oversized)
+        {
+          for(ngrp = 1; ngrp < (1 << PTask); ngrp++)
+            {
+              target = ThisTask ^ ngrp;
+              if(target < NTask)
+                {
+                  const size_t sg_p = (size_t) count_gas[target] * sizeof(struct particle_data);
+                  const size_t rg_p = (size_t) count_recv_gas[target] * sizeof(struct particle_data);
+                  if(sg_p > max_nb_bytes || rg_p > max_nb_bytes)
+                    {MPI_Sizelimited_Sendrecv(partBuf + offset_gas[target], sg_p > max_nb_bytes ? sg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS,
+                                              P + offset_recv_gas[target],  rg_p > max_nb_bytes ? rg_p : 0, MPI_BYTE, target, TAG_PDATA_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                  const size_t sg_c = (size_t) count_gas[target] * sizeof(struct gas_cell_data);
+                  const size_t rg_c = (size_t) count_recv_gas[target] * sizeof(struct gas_cell_data);
+                  if(sg_c > max_nb_bytes || rg_c > max_nb_bytes)
+                    {MPI_Sizelimited_Sendrecv(gasBuf + offset_gas[target],      sg_c > max_nb_bytes ? sg_c : 0, MPI_BYTE, target, TAG_GASDATA,
+                                              CellP + offset_recv_gas[target],  rg_c > max_nb_bytes ? rg_c : 0, MPI_BYTE, target, TAG_GASDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                  const size_t sg_k = (size_t) count_gas[target] * sizeof(peanokey);
+                  const size_t rg_k = (size_t) count_recv_gas[target] * sizeof(peanokey);
+                  if(sg_k > max_nb_bytes || rg_k > max_nb_bytes)
+                    {MPI_Sizelimited_Sendrecv(keyBuf + offset_gas[target], sg_k > max_nb_bytes ? sg_k : 0, MPI_BYTE, target, TAG_KEY_GAS,
+                                              Key + offset_recv_gas[target], rg_k > max_nb_bytes ? rg_k : 0, MPI_BYTE, target, TAG_KEY_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                  const size_t so_p = (size_t) count[target] * sizeof(struct particle_data);
+                  const size_t ro_p = (size_t) count_recv[target] * sizeof(struct particle_data);
+                  if(so_p > max_nb_bytes || ro_p > max_nb_bytes)
+                    {MPI_Sizelimited_Sendrecv(partBuf + offset[target], so_p > max_nb_bytes ? so_p : 0, MPI_BYTE, target, TAG_PDATA,
+                                              P + offset_recv[target],  ro_p > max_nb_bytes ? ro_p : 0, MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                  const size_t so_k = (size_t) count[target] * sizeof(peanokey);
+                  const size_t ro_k = (size_t) count_recv[target] * sizeof(peanokey);
+                  if(so_k > max_nb_bytes || ro_k > max_nb_bytes)
+                    {MPI_Sizelimited_Sendrecv(keyBuf + offset[target], so_k > max_nb_bytes ? so_k : 0, MPI_BYTE, target, TAG_KEY,
+                                              Key + offset_recv[target], ro_k > max_nb_bytes ? ro_k : 0, MPI_BYTE, target, TAG_KEY, MPI_COMM_WORLD, MPI_STATUS_IGNORE);}
+                }
+            }
+        }
+    }
+  else
+#endif
   for(ngrp = 1; ngrp < (1 << PTask); ngrp++)
     {
       target = ThisTask ^ ngrp;
@@ -2954,6 +3652,60 @@ int domain_countToGo(size_t nlimit)
      * drains it. The caller's arena guard normally catches this first. */
     if(package >= nlimit) {endrun(90000017);}
 
+    int parallel_done = 0;
+#ifdef _OPENMP
+    if(package < nlimit && domain_flagged_bytes_valid
+       && domain_flagged_export_bytes < (uint64_t)(nlimit - package)
+       && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
+    {
+        const int nth = omp_get_max_threads();
+        int *thr_counts = (int *) calloc(2 * (size_t) nth * (size_t) NTask, sizeof(int));
+        int n_actual = 0;
+        if(thr_counts != NULL)
+        {
+            #pragma omp parallel num_threads(nth)
+            {
+                #pragma omp single
+                {n_actual = omp_get_num_threads();}
+                const int tid = omp_get_thread_num();
+                int *my_go = thr_counts + (size_t) tid * 2 * (size_t) NTask;
+                int *my_go_gas = my_go + NTask;
+                #pragma omp for schedule(static)
+                for(int k = 0; k < NumPart; k++)
+                {
+#ifdef SUBFIND
+                    if(GrNr >= 0 && P[k].GrNr != GrNr) {continue;}
+#endif
+                    if(P[k].Type & 32)
+                    {
+                        const int leaf = domain_toptree_leaf(Key[k], topNodes);
+                        const int dst = DomainTask[leaf];
+                        if(dst != ThisTask)
+                        {
+                            my_go[dst] += 1;
+                            if((P[k].Type & 15) == 0) {my_go_gas[dst] += 1;}
+                            P[k].Type |= 16;    /* flag this particle for export */
+                        }
+                    }
+                }
+            }
+            for(int tid = 0; tid < n_actual; tid++)
+            {
+                const int *my_go = thr_counts + (size_t) tid * 2 * (size_t) NTask;
+                const int *my_go_gas = my_go + NTask;
+                for(int t = 0; t < NTask; t++)
+                {
+                    toGo[t] += my_go[t];
+                    toGoGas[t] += my_go_gas[t];
+                }
+            }
+            free(thr_counts);
+            parallel_done = 1;
+        }
+    }
+#endif
+    if(!parallel_done)
+    {
     for(n = 0; n < NumPart && package < nlimit; n++)
     {
 #ifdef SUBFIND
@@ -2976,6 +3728,7 @@ int domain_countToGo(size_t nlimit)
                 P[n].Type |= 16;    /* flag this particle for export */
             }
         }
+    }
     }
 
     MPI_Alltoall(toGo, 1, MPI_INT, toGet, 1, MPI_INT, MPI_COMM_WORLD);
@@ -3165,11 +3918,27 @@ int domain_countToGo(size_t nlimit)
             }
         }
         while(flagsum);
-        
+
+        if(domain_flagged_bytes_valid)
+        {
+            const uint64_t p_bytes = (uint64_t)(sizeof(struct particle_data) + sizeof(peanokey));
+            const uint64_t g_bytes = (uint64_t) sizeof(struct gas_cell_data);
+            uint64_t sent_bytes = 0;
+            for(int t = 0; t < NTask; t++)
+            {
+                sent_bytes += (uint64_t) toGo[t] * p_bytes + (uint64_t) toGoGas[t] * g_bytes;
+            }
+            domain_flagged_export_bytes = (sent_bytes < domain_flagged_export_bytes)
+                ? (domain_flagged_export_bytes - sent_bytes) : 0ULL;
+        }
         return 1;
     }
     else
-        {return 0;}
+    {
+        domain_flagged_export_bytes = 0;
+        domain_flagged_bytes_valid = 0;
+        return 0;
+    }
 }
 
 
@@ -3673,51 +4442,50 @@ int domain_determineTopTree(void)
 
 
 
+/* Persistent grow-only host scratch for domain_sumCost() per-thread histograms,
+ * avoiding hundreds of MB of per-call calloc/free page-fault storms and TLB shootdowns
+ * at large NTopleaves. Released cleanly before exit via domain_sumcost_release(). */
+static float *g_sumcost_flt = NULL;
+static size_t g_sumcost_flt_cap = 0;
+static int   *g_sumcost_int = NULL;
+static size_t g_sumcost_int_cap = 0;
+static constexpr size_t GIZMO_SUMCOST_RETAIN_CAP_BYTES = 32ULL * 1024ULL * 1024ULL;
+
+void domain_sumcost_release(void)
+{
+    free(g_sumcost_flt); g_sumcost_flt = NULL; g_sumcost_flt_cap = 0;
+    free(g_sumcost_int); g_sumcost_int = NULL; g_sumcost_int_cap = 0;
+}
+
 void domain_sumCost(void)
 {
   int i, n;
-  float *local_domainWork;
-  float *local_domainWorkGas;
-  int *local_domainCount;
-  int *local_domainCountGas;
+  NTopleaves = 0;
+  domain_walktoptree(0);
 
-  local_domainWork = (float *) mymalloc("local_domainWork", NTopnodes * sizeof(float));
-  local_domainWorkGas = (float *) mymalloc("local_domainWorkGas", NTopnodes * sizeof(float));
-  local_domainCount = (int *) mymalloc("local_domainCount", NTopnodes * sizeof(int));
-  local_domainCountGas = (int *) mymalloc("local_domainCountGas", NTopnodes * sizeof(int));
+  const size_t ntl = (size_t)(NTopleaves > 0 ? NTopleaves : 1);
+  float *local_work_pair  = (float *) mymalloc("local_work_pair",  2 * ntl * sizeof(float));
+  int   *local_count_pair = (int *)   mymalloc("local_count_pair", 2 * ntl * sizeof(int));
+  float *local_domainWork    = local_work_pair;
+  float *local_domainWorkGas = local_work_pair + ntl;
+  int   *local_domainCount    = local_count_pair;
+  int   *local_domainCountGas = local_count_pair + ntl;
 
 #if (DOMAIN_TIMEBINS == 1)
   /* Per-timebin cost arrays: use malloc (not mymalloc) because they must persist across
      mymalloc stack frames until after domain_assign_load_or_work_balanced finishes */
-  int ntb = NumTimeBinsToBeBalanced;
+  const int ntb = NumTimeBinsToBeBalanced;
   if(domainBinGravCost) {free(domainBinGravCost); domainBinGravCost = NULL;}
   if(domainBinHydroCost) {free(domainBinHydroCost); domainBinHydroCost = NULL;}
-  domainBinGravCost = (float *) calloc(ntb * NTopnodes, sizeof(float));
-  domainBinHydroCost = (float *) calloc(ntb * NTopnodes, sizeof(float));
+  domainBinGravCost = (float *) calloc((size_t) ntb * (size_t) NTopnodes, sizeof(float));
+  domainBinHydroCost = (float *) calloc((size_t) ntb * (size_t) NTopnodes, sizeof(float));
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
   if(domainWorkSubcycle) {free(domainWorkSubcycle); domainWorkSubcycle = NULL;}
   domainWorkSubcycle = (float *) calloc(NTopnodes, sizeof(float));
 #endif
 
-  NTopleaves = 0;
-  domain_walktoptree(0);
-
-  for(i = 0; i < NTopleaves; i++)
-    {
-      local_domainWork[i] = 0;
-      local_domainWorkGas[i] = 0;
-      local_domainCount[i] = 0;
-      local_domainCountGas[i] = 0;
-    }
-#if (DOMAIN_TIMEBINS == 1)
-  for(i = 0; i < ntb * NTopleaves; i++) {domainBinGravCost[i] = 0; domainBinHydroCost[i] = 0;}
-#endif
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-  for(i = 0; i < NTopleaves; i++) {domainWorkSubcycle[i] = 0;}
-#endif
-
-    PRINT_STATUS(" ..NTopleaves= %d  NTopnodes=%d (space for %d)", NTopleaves, NTopnodes, MaxTopNodes);
+  PRINT_STATUS(" ..NTopleaves= %d  NTopnodes=%d (space for %d)", NTopleaves, NTopnodes, MaxTopNodes);
 
   /* Cost accumulation: each particle adds the work recorded since the last production decomposition
      (domain_compute_particle_costs). Frequency is already in it -- a particle on a short timestep walked
@@ -3744,11 +4512,11 @@ void domain_sumCost(void)
           if(gc_ > 0) { \
               float contrib = (float)(GravCostNormFactors[k_] * gc_); \
               composite_cost += contrib; \
-              my_binGravCost[k_ * NTopleaves + no] += contrib; } \
+              my_binGravCost[(size_t) k_ * (size_t) NTopleaves + (size_t) no] += contrib; } \
           if(P[n].Type == 0 && bin_ >= hydro_bin_) { \
               float hcontrib = (float)(HydroCostNormFactors[k_] * domain_hydro_bin_work(n)); \
               composite_cost += hcontrib; \
-              my_binHydroCost[k_ * NTopleaves + no] += hcontrib; } } \
+              my_binHydroCost[(size_t) k_ * (size_t) NTopleaves + (size_t) no] += hcontrib; } } \
       wk[no] += composite_cost; \
       DOMAIN_SUMCOST_SUBCYCLE_PART(n, no, wk, my_workSubcycle, 1) \
       cnt[no] += 1; \
@@ -3761,73 +4529,175 @@ void domain_sumCost(void)
       if(P[n].Type == 0) {wkg[no] += particle_hydro_cost[n]; cntg[no] += 1;} }
 #endif
 
+  int parallel_ran = 0;
 #ifdef _OPENMP
-  #pragma omp parallel
+  const int nth = omp_get_max_threads();
+  if(nth > 1 && NTopleaves > 0 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, NumPart))
   {
-    float *my_domainWork = (float *) calloc(NTopleaves, sizeof(float));
-    float *my_domainWorkGas = (float *) calloc(NTopleaves, sizeof(float));
-    int *my_domainCount = (int *) calloc(NTopleaves, sizeof(int));
-    int *my_domainCountGas = (int *) calloc(NTopleaves, sizeof(int));
 #if (DOMAIN_TIMEBINS == 1)
-    float *my_binGravCost = (float *) calloc(ntb * NTopleaves, sizeof(float));
-    float *my_binHydroCost = (float *) calloc(ntb * NTopleaves, sizeof(float));
-#endif
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    float *my_workSubcycle = (float *) calloc(NTopleaves, sizeof(float));
-#endif
-
-    #pragma omp for schedule(static)
-    for(n = 0; n < NumPart; n++)
-      {
-#ifdef SUBFIND
-        if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
-#endif
-        int leaf = domain_toptree_leaf(Key[n], topNodes); /* loop-local, so each thread has its own */
-        DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
-      }
-
-    /* add the per-thread sums in thread order, not arrival order: float sums of three or more terms depend on the order,
-       and for a given thread count the decomposition built from them should not depend on thread timing */
-    for(int t_ = 0; t_ < omp_get_num_threads(); t_++)
-    {
-      if(t_ == omp_get_thread_num())
-      {
-        for(int k_ = 0; k_ < NTopleaves; k_++) {
-          local_domainWork[k_] += my_domainWork[k_];
-          local_domainWorkGas[k_] += my_domainWorkGas[k_];
-          local_domainCount[k_] += my_domainCount[k_];
-          local_domainCountGas[k_] += my_domainCountGas[k_];
-        }
-#if (DOMAIN_TIMEBINS == 1)
-        for(int k_ = 0; k_ < ntb * NTopleaves; k_++) {
-          domainBinGravCost[k_] += my_binGravCost[k_];
-          domainBinHydroCost[k_] += my_binHydroCost[k_];
-        }
-#endif
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-        for(int k_ = 0; k_ < NTopleaves; k_++) {domainWorkSubcycle[k_] += my_workSubcycle[k_];}
-#endif
-      }
-      #pragma omp barrier
-    }
-    free(my_domainWork); free(my_domainWorkGas);
-    free(my_domainCount); free(my_domainCountGas);
-#if (DOMAIN_TIMEBINS == 1)
-    free(my_binGravCost); free(my_binHydroCost);
-#endif
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    free(my_workSubcycle);
-#endif
-  }
+    const size_t bin_elems = (size_t) ntb * (size_t) NTopleaves;
+    size_t flt_per_thr = 2 * (size_t) NTopleaves + 2 * bin_elems;
 #else
-  for(n = 0; n < NumPart; n++)
+    size_t flt_per_thr = 2 * (size_t) NTopleaves;
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    const size_t sub_off = flt_per_thr;
+    flt_per_thr += (size_t) NTopleaves;
+#endif
+    const size_t int_per_thr = 2 * (size_t) NTopleaves;
+    const size_t want_flt = (size_t) nth * flt_per_thr;
+    const size_t want_int = (size_t) nth * int_per_thr;
+    const size_t want_bytes = want_flt * sizeof(float) + want_int * sizeof(int);
+
+    float *flt_buf = NULL;
+    int   *int_buf = NULL;
+    int    transient = 0;
+    if(want_flt <= g_sumcost_flt_cap && want_int <= g_sumcost_int_cap && g_sumcost_flt && g_sumcost_int)
+    {
+      flt_buf = g_sumcost_flt;
+      int_buf = g_sumcost_int;
+    }
+    else
+    {
+      /* Release any undersized cached buffers before allocating replacements or transients. */
+      domain_sumcost_release();
+      if(want_bytes <= GIZMO_SUMCOST_RETAIN_CAP_BYTES)
+      {
+        flt_buf = (float *) malloc(want_flt * sizeof(float));
+        int_buf = (int *)   malloc(want_int * sizeof(int));
+        if(flt_buf && int_buf)
+        {
+          g_sumcost_flt = flt_buf; g_sumcost_flt_cap = want_flt;
+          g_sumcost_int = int_buf; g_sumcost_int_cap = want_int;
+        }
+        else
+        {
+          free(flt_buf); free(int_buf);
+          flt_buf = NULL; int_buf = NULL;
+        }
+      }
+      else
+      {
+        flt_buf = (float *) malloc(want_flt * sizeof(float));
+        int_buf = (int *)   malloc(want_int * sizeof(int));
+        if(flt_buf && int_buf) {transient = 1;}
+        else {free(flt_buf); free(int_buf); flt_buf = NULL; int_buf = NULL;}
+      }
+    }
+
+    if(flt_buf && int_buf)
+    {
+      #pragma omp parallel num_threads(nth)
+      {
+        const int n_actual = omp_get_num_threads();
+        const int tid = omp_get_thread_num();
+        float *my_flt = flt_buf + (size_t) tid * flt_per_thr;
+        int   *my_int = int_buf + (size_t) tid * int_per_thr;
+        memset(my_flt, 0, flt_per_thr * sizeof(float));
+        memset(my_int, 0, int_per_thr * sizeof(int));
+
+        float *my_domainWork    = my_flt;
+        float *my_domainWorkGas = my_flt + NTopleaves;
+        int   *my_domainCount    = my_int;
+        int   *my_domainCountGas = my_int + NTopleaves;
+#if (DOMAIN_TIMEBINS == 1)
+        float *my_binGravCost  = my_flt + 2 * (size_t) NTopleaves;
+        float *my_binHydroCost = my_binGravCost + bin_elems;
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        float *my_workSubcycle = my_flt + sub_off;
+#endif
+
+        #pragma omp for schedule(static)
+        for(int p = 0; p < NumPart; p++)
+        {
+#ifdef SUBFIND
+          if(GrNr >= 0 && P[p].GrNr != GrNr) {continue;}
+#endif
+          int leaf = domain_toptree_leaf(Key[p], topNodes);
+          DOMAIN_SUMCOST_PARTICLE_BODY(p, leaf, my_domainWork, my_domainWorkGas, my_domainCount, my_domainCountGas)
+        }
+
+        /* Parallel striped reduction in exact ascending thread order (0..n_actual-1) so float
+           sums remain bit-for-bit deterministic for a given thread count without serializing
+           threads behind per-thread barriers. */
+        #pragma omp for schedule(static)
+        for(int k_ = 0; k_ < NTopleaves; k_++)
+        {
+          float sw = 0, swg = 0;
+          int   sc = 0, scg = 0;
+          for(int t_ = 0; t_ < n_actual; t_++)
+          {
+            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+            const int   *ti = int_buf + (size_t) t_ * int_per_thr;
+            sw  += tf[k_];
+            swg += tf[NTopleaves + k_];
+            sc  += ti[k_];
+            scg += ti[NTopleaves + k_];
+          }
+          local_domainWork[k_]    = sw;
+          local_domainWorkGas[k_] = swg;
+          local_domainCount[k_]    = sc;
+          local_domainCountGas[k_] = scg;
+        }
+#if (DOMAIN_TIMEBINS == 1)
+        const size_t b_off_g = 2 * (size_t) NTopleaves;
+        const size_t b_off_h = b_off_g + bin_elems;
+        #pragma omp for schedule(static)
+        for(size_t k_ = 0; k_ < bin_elems; k_++)
+        {
+          float sg = 0, sh = 0;
+          for(int t_ = 0; t_ < n_actual; t_++)
+          {
+            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+            sg += tf[b_off_g + k_];
+            sh += tf[b_off_h + k_];
+          }
+          domainBinGravCost[k_]  = sg;
+          domainBinHydroCost[k_] = sh;
+        }
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+        #pragma omp for schedule(static)
+        for(int k_ = 0; k_ < NTopleaves; k_++)
+        {
+          float ssub = 0;
+          for(int t_ = 0; t_ < n_actual; t_++)
+          {
+            const float *tf = flt_buf + (size_t) t_ * flt_per_thr;
+            ssub += tf[sub_off + (size_t) k_];
+          }
+          domainWorkSubcycle[k_] = ssub;
+        }
+#endif
+      }
+      if(transient) {free(flt_buf); free(int_buf);}
+      parallel_ran = 1;
+    }
+  }
+#endif
+  if(!parallel_ran)
+  {
+    for(i = 0; i < NTopleaves; i++)
+    {
+      local_domainWork[i] = 0;
+      local_domainWorkGas[i] = 0;
+      local_domainCount[i] = 0;
+      local_domainCountGas[i] = 0;
+    }
+#if (DOMAIN_TIMEBINS == 1)
+    for(size_t k_ = 0; k_ < (size_t) ntb * (size_t) NTopleaves; k_++) {domainBinGravCost[k_] = 0; domainBinHydroCost[k_] = 0;}
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    for(i = 0; i < NTopleaves; i++) {domainWorkSubcycle[i] = 0;}
+#endif
+    for(n = 0; n < NumPart; n++)
     {
 #ifdef SUBFIND
       if(GrNr >= 0 && P[n].GrNr != GrNr) {continue;}
 #endif
       int leaf = domain_toptree_leaf(Key[n], topNodes);
 #if (DOMAIN_TIMEBINS == 1)
-      /* In the serial path, my_binGravCost/my_binHydroCost are just the global arrays */
       float *my_binGravCost = domainBinGravCost;
       float *my_binHydroCost = domainBinHydroCost;
 #endif
@@ -3836,28 +4706,40 @@ void domain_sumCost(void)
 #endif
       DOMAIN_SUMCOST_PARTICLE_BODY(n, leaf, local_domainWork, local_domainWorkGas, local_domainCount, local_domainCountGas)
     }
-#endif
+  }
 #undef DOMAIN_SUMCOST_PARTICLE_BODY
 #undef DOMAIN_SUMCOST_SUBCYCLE_PART
 
-  MPI_Allreduce(local_domainWork, domainWork, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-  MPI_Allreduce(local_domainWorkGas, domainWorkGas, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-  MPI_Allreduce(local_domainCount, domainCount, NTopleaves, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-  MPI_Allreduce(local_domainCountGas, domainCountGas, NTopleaves, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-
+  if(NTopleaves > 0)
+  {
+    if(NTopleaves <= INT_MAX / 2)
+    {
+      MPI_Allreduce(MPI_IN_PLACE, local_work_pair,  2 * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(MPI_IN_PLACE, local_count_pair, 2 * NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
+      memcpy(domainWork,     local_domainWork,     (size_t) NTopleaves * sizeof(float));
+      memcpy(domainWorkGas,  local_domainWorkGas,  (size_t) NTopleaves * sizeof(float));
+      memcpy(domainCount,    local_domainCount,    (size_t) NTopleaves * sizeof(int));
+      memcpy(domainCountGas, local_domainCountGas, (size_t) NTopleaves * sizeof(int));
+    }
+    else
+    {
+      MPI_Allreduce(local_domainWork,     domainWork,     NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(local_domainWorkGas,  domainWorkGas,  NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(local_domainCount,    domainCount,    NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
+      MPI_Allreduce(local_domainCountGas, domainCountGas, NTopleaves, MPI_INT,   MPI_SUM, MPI_COMM_WORLD);
+    }
 #if (DOMAIN_TIMEBINS == 1)
-  /* Allreduce per-timebin cost arrays in-place (they use malloc, not mymalloc) */
-  MPI_Allreduce(MPI_IN_PLACE, domainBinGravCost, ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
-  MPI_Allreduce(MPI_IN_PLACE, domainBinHydroCost, ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    /* Allreduce per-timebin cost arrays in-place (they use malloc, not mymalloc) */
+    MPI_Allreduce(MPI_IN_PLACE, domainBinGravCost,  ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, domainBinHydroCost, ntb * NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
 #endif
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-  MPI_Allreduce(MPI_IN_PLACE, domainWorkSubcycle, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, domainWorkSubcycle, NTopleaves, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
 #endif
+  }
 
-  myfree(local_domainCountGas);
-  myfree(local_domainCount);
-  myfree(local_domainWorkGas);
-  myfree(local_domainWork);
+  myfree(local_count_pair);
+  myfree(local_work_pair);
 }
 
 

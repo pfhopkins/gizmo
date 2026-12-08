@@ -43,7 +43,7 @@
 /* Later transport sub-steps can replay cached pair geometry (written on sub-step 0)
  * when every enabled transport consumer reads only those cached pair scalars plus
  * current per-cell transport fields (no kernel.dp, rinv, bhat, or alfven2). */
-#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
+#if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
     !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && \
     !defined(CRFLUID_INJECTION_AT_SHOCKS) && \
     !defined(RT_EVOLVE_INTENSITIES) && \
@@ -112,6 +112,23 @@ struct hydro_row_precomp {
 #endif
 #if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM)
     double cr_inv_gamma_m1[N_CR_PARTICLE_BINS];
+#endif
+};
+
+/* Stack-only pair reciprocals precomputed once per neighbor pair on the cached
+ * transport sub-step path so CR and RT pair kernels share them without
+ * repeating FP64 divisions. */
+struct transport_pair_reciprocals {
+    double V_i_phys;
+    double V_j_phys;
+    double inv_V_i_phys;
+    double inv_V_j_phys;
+    double inv_dt;
+    double L_min;
+    double inv_L_min;
+    double inv_atime;
+#ifdef COSMIC_RAY_FLUID
+    double cr_inv_vol_j_phys;
 #endif
 };
 

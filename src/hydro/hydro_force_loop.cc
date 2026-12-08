@@ -420,6 +420,203 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
  * walker also called these even on empty steps.
  * ========================================================================== */
 
+/* Compact ghost record for pre_hydro_force corridor refresh: carries only the
+ * fields written between the post-corridor-begin/pre_gradients sync and the
+ * hydro_force pair kernel (gradients, diffusion/viscosity/conduction/non-ideal
+ * MHD coefficients, RT kappa/flux-limiter, UV self-shielding, MaxSignalVel,
+ * wakeup). Builds with exotic post-gradient writers fall back to the full
+ * particle+cell refresh. */
+#if !defined(MHD_MODIFIED_GRADIENT) && !defined(TURB_DIFF_DYNAMIC) \
+    && !defined(HYDRO_SPH) && !defined(COSMIC_RAY_FLUID) \
+    && !defined(SOLID_OWN_VELOCITY_GRADIENT) && !defined(EOS_ELASTIC) \
+    && !defined(KERNEL_CRK_FACES) \
+    && !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
+    && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
+    && !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
+#define HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
+struct pre_hydro_force_ghost_payload {
+    decltype(CellP[0].Gradients) Gradients;
+    MyFloat MaxSignalVel;
+    int     wakeup;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    int     FlagForConstrainedGradients;
+    Vec3<MyDouble> Face_Area;
+#endif
+#ifdef TURB_DIFFUSION
+    MyFloat TD_DiffCoeff;
+#endif
+#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
+    MyFloat Kappa_Conduction;
+#endif
+#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
+    MyFloat Eta_ShearViscosity;
+    MyFloat Zeta_BulkViscosity;
+#endif
+#ifdef MHD_NON_IDEAL
+    MyFloat Eta_MHD_OhmicResistivity_Coeff;
+    MyFloat Eta_MHD_HallEffect_Coeff;
+    MyFloat Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    Vec3<MyFloat> NonIdealMHDFluxPred;
+#endif
+#ifdef RADTRANSFER
+    MyFloat Rad_Kappa[N_RT_FREQ_BINS];
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
+#endif
+#ifdef RT_INFRARED
+    MyFloat Radiation_Temperature;
+    MyFloat Dust_Temperature;
+#endif
+#endif
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    MyFloat Rad_Flux_UV;
+    MyFloat Rad_Flux_EUV;
+#endif
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+    Vec3<MyFloat> GradRho;
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+    MyFloat AGS_zeta;
+#endif
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+    Vec3<MyFloat> Vorticity;
+#endif
+#ifdef SPH_TP12_ARTIFICIAL_RESISTIVITY
+    MyFloat Balpha;
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+    MyFloat Density_Relative_Maximum_in_Kernel;
+#endif
+};
+
+static void pre_hydro_force_ghost_pack(int index, char *dst)
+{
+    struct pre_hydro_force_ghost_payload p;
+    if(P[index].Type != 0 || index >= N_gas) {
+        memset(&p, 0, sizeof(p));
+    } else {
+        p.Gradients    = CellP[index].Gradients;
+        p.MaxSignalVel = CellP[index].MaxSignalVel;
+        p.wakeup       = P[index].wakeup;
+#ifdef MHD_CONSTRAINED_GRADIENT
+        p.FlagForConstrainedGradients = CellP[index].FlagForConstrainedGradients;
+        p.Face_Area = CellP[index].Face_Area;
+#endif
+#ifdef TURB_DIFFUSION
+        p.TD_DiffCoeff = CellP[index].TD_DiffCoeff;
+#endif
+#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
+        p.Kappa_Conduction = CellP[index].Kappa_Conduction;
+#endif
+#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
+        p.Eta_ShearViscosity = CellP[index].Eta_ShearViscosity;
+        p.Zeta_BulkViscosity = CellP[index].Zeta_BulkViscosity;
+#endif
+#ifdef MHD_NON_IDEAL
+        p.Eta_MHD_OhmicResistivity_Coeff   = CellP[index].Eta_MHD_OhmicResistivity_Coeff;
+        p.Eta_MHD_HallEffect_Coeff         = CellP[index].Eta_MHD_HallEffect_Coeff;
+        p.Eta_MHD_AmbiPolarDiffusion_Coeff = CellP[index].Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+        p.NonIdealMHDFluxPred = CellP[index].NonIdealMHDFluxPred;
+#endif
+#ifdef RADTRANSFER
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Kappa[kf] = CellP[index].Rad_Kappa[kf]; }
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Flux_Limiter[kf] = CellP[index].Rad_Flux_Limiter[kf]; }
+#endif
+#ifdef RT_INFRARED
+        p.Radiation_Temperature = CellP[index].Radiation_Temperature;
+        p.Dust_Temperature      = CellP[index].Dust_Temperature;
+#endif
+#endif
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+        p.Rad_Flux_UV  = CellP[index].Rad_Flux_UV;
+        p.Rad_Flux_EUV = CellP[index].Rad_Flux_EUV;
+#endif
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+        p.GradRho = P[index].GradRho;
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+        p.AGS_zeta = P[index].AGS_zeta;
+#endif
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+        p.Vorticity = CellP[index].Vorticity;
+#endif
+#ifdef SPH_TP12_ARTIFICIAL_RESISTIVITY
+        p.Balpha = CellP[index].Balpha;
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+        p.Density_Relative_Maximum_in_Kernel = CellP[index].Density_Relative_Maximum_in_Kernel;
+#endif
+    }
+    memcpy(dst, &p, sizeof(p));
+}
+
+static void pre_hydro_force_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) { return; }
+    struct pre_hydro_force_ghost_payload p;
+    memcpy(&p, src, sizeof(p));
+    CellP[index].Gradients    = p.Gradients;
+    CellP[index].MaxSignalVel = p.MaxSignalVel;
+    P[index].wakeup           = p.wakeup;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    CellP[index].FlagForConstrainedGradients = p.FlagForConstrainedGradients;
+    CellP[index].Face_Area = p.Face_Area;
+#endif
+#ifdef TURB_DIFFUSION
+    CellP[index].TD_DiffCoeff = p.TD_DiffCoeff;
+#endif
+#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
+    CellP[index].Kappa_Conduction = p.Kappa_Conduction;
+#endif
+#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
+    CellP[index].Eta_ShearViscosity = p.Eta_ShearViscosity;
+    CellP[index].Zeta_BulkViscosity = p.Zeta_BulkViscosity;
+#endif
+#ifdef MHD_NON_IDEAL
+    CellP[index].Eta_MHD_OhmicResistivity_Coeff   = p.Eta_MHD_OhmicResistivity_Coeff;
+    CellP[index].Eta_MHD_HallEffect_Coeff         = p.Eta_MHD_HallEffect_Coeff;
+    CellP[index].Eta_MHD_AmbiPolarDiffusion_Coeff = p.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    CellP[index].NonIdealMHDFluxPred = p.NonIdealMHDFluxPred;
+#endif
+#ifdef RADTRANSFER
+    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Kappa[kf] = p.Rad_Kappa[kf]; }
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Flux_Limiter[kf] = p.Rad_Flux_Limiter[kf]; }
+#endif
+#ifdef RT_INFRARED
+    CellP[index].Radiation_Temperature = p.Radiation_Temperature;
+    CellP[index].Dust_Temperature      = p.Dust_Temperature;
+#endif
+#endif
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    CellP[index].Rad_Flux_UV  = p.Rad_Flux_UV;
+    CellP[index].Rad_Flux_EUV = p.Rad_Flux_EUV;
+#endif
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+    P[index].GradRho = p.GradRho;
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+    P[index].AGS_zeta = p.AGS_zeta;
+#endif
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+    CellP[index].Vorticity = p.Vorticity;
+#endif
+#ifdef SPH_TP12_ARTIFICIAL_RESISTIVITY
+    CellP[index].Balpha = p.Balpha;
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+    CellP[index].Density_Relative_Maximum_in_Kernel = p.Density_Relative_Maximum_in_Kernel;
+#endif
+}
+#endif /* compact pre_hydro_force guard */
+
 void hydro_force(void)
 {
     cpu_charge(CPU_MISC, measure_time());
@@ -435,7 +632,18 @@ void hydro_force(void)
      * own runner import+cleanup may have torn the corridor pool down — the
      * refresh re-imports and republishes the CSR view, so a fetch before it
      * would be stale. No-op on Mode B / unpublished corridor. */
+#ifdef HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
+    {
+        static const struct ghost_compact_record pre_hydro_rec = {
+            sizeof(struct pre_hydro_force_ghost_payload),
+            pre_hydro_force_ghost_pack,
+            pre_hydro_force_ghost_unpack
+        };
+        gizmo_hydro_corridor_refresh_ghost_values_compact("pre_hydro_force", &pre_hydro_rec);
+    }
+#else
     gizmo_hydro_corridor_refresh_ghost_values("pre_hydro_force");
+#endif
     const nlr_external_csr        *corridor_csr  = gizmo_hydro_corridor_external_csr();
     const GizmoHydroCorridorMode   corridor_mode = gizmo_hydro_corridor_get_mode();
 

@@ -213,10 +213,10 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
 
     char *recv_buf = (char *) malloc((size_t)(total_recv_bytes > 0 ? total_recv_bytes : 1));
 
-    /* ---- ONE gizmo_mpi_alltoallv_typed on the byte stream (size = 1). */
-    gizmo_mpi_alltoallv_typed(send_buf, send_bytes, send_byte_disp,
-                              recv_buf, recv_bytes, recv_byte_disp,
-                              1, MPI_COMM_WORLD);
+    /* ---- ONE sparse P2P Alltoallv on the byte stream (size = 1). */
+    gizmo_mpi_alltoallv_p2p(send_buf, send_bytes, send_byte_disp,
+                            recv_buf, recv_bytes, recv_byte_disp,
+                            1, MPI_COMM_WORLD);
     free(send_buf); free(send_bytes); free(send_byte_disp); free(send_count);
 
     /* ---- SINGLE APPLY PASS over received bytes. For each rank-t segment
