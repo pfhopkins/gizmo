@@ -45,10 +45,13 @@ void source_reach_map_invalidate(void);
  * build). Charges any build/collective time to CPU_TREEBUILD via cpu_charge_child so every caller attributes map work
  * uniformly. Collective; rank-uniform. */
 void source_reach_map_build_if_due(void);
-/* End-of-hydro fallback variant: invokes source_reach_map_build_if_due() only when no symmetric discovery has run on
- * the current tree yet (g_n_tree == 0), so a final discovery that just enabled g_wanted does not trigger a speculative
- * map build right before tree close with zero mapped discoveries. Collective; rank-uniform. */
+/* End-of-hydro fallback variant: invokes source_reach_map_build_if_due() unless the current tree is unmapped and has
+ * already recorded discoveries (!g_map_this_tree && g_n_tree > 0), so a final discovery that just enabled g_wanted
+ * does not trigger a speculative map build right before tree close with zero mapped discoveries. Collective; rank-uniform. */
 void source_reach_map_build_if_due_no_discovery(void);
+/* Release any active map and disarm deferred builds at All.Ti_Current without touching tree-build timing/gate state
+ * (used after post-hydro Hermite position correction so walks fall back to the exact conservative node bound). */
+void source_reach_map_drop(void);
 /* The gate's measurements ride the final receiver vote of a corridor discovery (MPI_MIN over SOURCE_REACH_GATE_NVOTE long longs, times in microseconds):
  * fill before it with this discovery's own time, apply after it.  Rank-uniform decisions. */
 enum {SOURCE_REACH_GATE_NVOTE = 6, SOURCE_REACH_GATE_STOPPED = 4};

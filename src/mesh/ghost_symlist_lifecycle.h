@@ -185,10 +185,9 @@ static inline void gizmo_hydro_density_prep_ghosts(double safety)
     move_particles(gizmo_host_ti_current());
     double t_drift = timediff(t0, my_second());
     cpu_charge_child(CPU_DENSMISC, t_drift);   /* charged when its span ends (see cpu_charge) */
-    double t1 = my_second();
+    double t1 = my_second(); double child0_gi = CPU_ChildCharged;
     ghost_exchange_hydro_oneway(safety);
-    double t_ghost = timediff(t1, my_second());
-    cpu_charge_child(CPU_GHOSTIMPORT, t_ghost);
+    cpu_charge_child(CPU_GHOSTIMPORT, cpu_minus_children(timediff(t1, my_second()), child0_gi));
 }
 
 /* Fresh broad downstream-handoff import after the runner-based density()
@@ -218,9 +217,9 @@ static inline void gizmo_hydro_density_prep_ghosts(double safety)
 static inline void gizmo_hydro_density_import_ghosts_fresh_no_drift(double safety)
 {
     ghost_exchange_cleanup();
-    double t0 = my_second();
+    double t0 = my_second(); double child0_gi = CPU_ChildCharged;
     ghost_exchange_hydro_oneway(safety);
-    cpu_charge_child(CPU_GHOSTIMPORT, timediff(t0, my_second()));
+    cpu_charge_child(CPU_GHOSTIMPORT, cpu_minus_children(timediff(t0, my_second()), child0_gi));
 }
 
 /* Corridor/subcycle-INTERNAL shared-topology build (no direct consumer

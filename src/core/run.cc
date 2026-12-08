@@ -552,8 +552,8 @@ void run(void)
         HermiteOnlyFlag = 2;
         gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
         HermiteOnlyFlag = 0;
-        source_reach_map_build_if_due();	/* consume deferred build if late Hermite pass refreshed moments */
         do_hermite_correction();
+        source_reach_map_drop();	/* Hermite corrector overwrites P[i].Pos; fall back to exact node bounds until next build */
         cpu_charge(CPU_KICKS, measure_time());
 #endif
         /* Check whether we need to interrupt the run */

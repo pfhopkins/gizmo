@@ -486,12 +486,20 @@ void source_reach_map_build_if_due(void)
     cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_srm, my_second()), child0_srm));
 }
 
+void source_reach_map_drop(void)
+{
+    /* Drop any cached map and disarm deferred builds at All.Ti_Current without altering
+     * the open tree's timing/gate account (e.g. after Hermite corrector rewrites P[i].Pos). */
+    release_all();
+    g_tree_ti = -1;
+}
+
 void source_reach_map_build_if_due_no_discovery(void)
 {
-    /* End-of-hydro fallback: only build when no symmetric discovery has run on this tree yet.
-     * If a discovery already ran and just turned g_wanted on (g_n_tree > 0), wait for the next
-     * tree rather than building a map right before tree close with zero mapped discoveries. */
-    if(g_n_tree > 0) {return;}
+    /* End-of-hydro fallback: skip when an unmapped tree already ran discoveries (which may have
+     * just turned g_wanted on) so we do not build right before tree close with zero mapped
+     * discoveries; a mapped tree that just refreshed moments still rebuilds. */
+    if(!g_map_this_tree && g_n_tree > 0) {return;}
     source_reach_map_build_if_due();
 }
 
