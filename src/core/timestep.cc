@@ -358,9 +358,13 @@ double cosmic_ray_courant_dt(double L_particle, double cr_speed) {return 0.4 * (
 /* Courant step of the reduced-speed-of-light radiation (M1, ray-grid) in cell p of (comoving) size L_particle */
 double radiation_courant_dt(int p, double L_particle)
 {
-    double dt_courant = All.CourantFac * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED; /* courant-type criterion, using the reduced speed of light */
+    double v_face_mag = 0;
+#if defined(CBE_INTEGRATOR_RADIATION) && !defined(FREEZE_HYDRO)
+    v_face_mag = P[p].Vel.norm()/All.cf_atime;
+#endif
+    double dt_courant = All.CourantFac * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
 #if defined(SINGLE_STAR_STARFORGE_DEFAULTS)
-    dt_courant = 0.4 * (L_particle*All.cf_atime) / C_LIGHT_CODE_REDUCED; /* hacked here for starforge, where mike's experimentation suggests we can get away with a slightly larger courant factor. remains experimental. courant-type criterion, using the reduced speed of light - here we hardcode the most aggressive possible Courant factor as an optimization */
+    dt_courant = 0.4 * (L_particle*All.cf_atime) / (C_LIGHT_CODE_REDUCED + v_face_mag);
 #ifdef SINK_WIND_SPAWN
     if((CellP[p].MaxSignalVel > 0.5*C_LIGHT_CODE_REDUCED) || (P[p].ID == All.SpawnedWindCellID && P[p].Type == 0)) {dt_courant *= 0.5;} // be more careful if this is a jet cell or there are transluminal velocities
 #endif
@@ -608,7 +612,7 @@ integertime get_timestep(int p,		/*!< particle index */
         }
 
 #if defined(CBE_INTEGRATOR_OWN_MESH)
-        if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type))
+        if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[p].Type))
         {   /* CBE moment-flux acceleration enters the accel timestep like HydroAccel does for gas;
              * reduces to the hydro acceleration when all bases are identical isotropic Gaussians */
             double a_cbe[3]; cbe_particle_moment_accel(p, a_cbe);
@@ -635,7 +639,7 @@ integertime get_timestep(int p,		/*!< particle index */
     }
     {double h_for_accel_dt = KERNEL_CORE_SIZE * ForceSoftening_KernelRadius(p);
 #if defined(CBE_INTEGRATOR_OWN_MESH)
-    if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type)) {h_for_accel_dt = KERNEL_CORE_SIZE * Get_Particle_Size_AGS(p);} /* AGS particle size, not force-softening, like gas */
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[p].Type)) {h_for_accel_dt = KERNEL_CORE_SIZE * Get_Particle_Size_AGS(p);} /* AGS particle size, not force-softening, like gas */
 #endif
     if(h_for_accel_dt <= 0) {h_for_accel_dt = P[p].Get_Particle_Size() * All.cf_atime;} /* a particle without a force softening (e.g. grains without gravity, or an element whose type changed this step before its softening was refreshed) uses the inter-particle spacing as the characteristic length scale */
     dt = sqrt(2 * All.ErrTolIntAccuracy * All.cf_atime * h_for_accel_dt / ac);}
@@ -772,7 +776,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     if((1 << P[p].Type) & (DM_SIDM)) {need_agscfl = 1;}
 #endif
 #if defined(CBE_INTEGRATOR_OWN_MESH)
-    if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type))
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[p].Type))
     {
         need_agscfl = 1;
         need_cbe_agscfl = 1; /* CBE-moment-flux particle: gets the stricter factor below */
@@ -1102,7 +1106,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #endif
 
 
-#if defined(RADTRANSFER)
+#if defined(RADTRANSFER) && (!defined(CBE_INTEGRATOR_RADIATION) || defined(CBE_INTEGRATOR_ON_GAS_MESH))
             {
 #if defined(CBE_INTEGRATOR_RADIATION)
                 double dt_rad=radiation_courant_dt(p,L_particle);
@@ -1425,7 +1429,12 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
     if((P[p].Type==5) || (P[p].Type==0 && P[p].ID==All.SpawnedWindCellID && CellP[p].IniDen<0)) {if(dt>All.Sink_spawn_injectionradius/All.Sink_outflow_velocity && All.Sink_spawn_injectionradius>0 && All.Sink_outflow_velocity>0) {dt=All.Sink_spawn_injectionradius/All.Sink_outflow_velocity;}}
 #endif
 #endif // SINK_PARTICLES
-    
+
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[p].Type))
+        dt = All.CourantFac * KERNEL_CORE_SIZE * Get_Particle_Size_AGS(p) * All.cf_atime
+             / (2.0 * C_LIGHT_CODE_REDUCED);
+#endif
 
 
 

@@ -188,7 +188,7 @@ static void pm_periodic_cic_bin_all(d_fftw_real *field, int num_field_points)
 #endif
   for(int i = 0; i < NumPart; i++)
     {
-      if(P[i].Mass <= 0) {continue;}
+      if(P[i].GravitatingMass() <= 0) {continue;}
       MyDouble pp[3];
       for(int k = 0; k < 3; k++) {pp[k] = P[i].Pos[k]; pp[k] = WRAP_POSITION_UNIFORM_BOX(pp[k]);}
       int slab_x = (int) (to_slab_fac * pp[0]), slab_y = (int) (to_slab_fac * pp[1]), slab_z = (int) (to_slab_fac * pp[2]);
@@ -196,10 +196,10 @@ static void pm_periodic_cic_bin_all(d_fftw_real *field, int num_field_points)
       if(slab_y >= PMGRID) slab_y -= PMGRID;
       if(slab_z >= PMGRID) slab_z -= PMGRID;
       const double dx = to_slab_fac * pp[0] - slab_x, dy = to_slab_fac * pp[1] - slab_y, dz = to_slab_fac * pp[2] - slab_z;
-      const double term[8] = {P[i].Mass * (1.0 - dx) * (1.0 - dy) * (1.0 - dz), P[i].Mass * (1.0 - dx) * (1.0 - dy) * dz,
-                              P[i].Mass * (1.0 - dx) * dy * (1.0 - dz),         P[i].Mass * (1.0 - dx) * dy * dz,
-                              P[i].Mass * (dx) * (1.0 - dy) * (1.0 - dz),       P[i].Mass * (dx) * (1.0 - dy) * dz,
-                              P[i].Mass * (dx) * dy * (1.0 - dz),               P[i].Mass * (dx) * dy * dz};
+      const double term[8] = {P[i].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * (1.0 - dz), P[i].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * dz,
+                              P[i].GravitatingMass() * (1.0 - dx) * dy * (1.0 - dz),         P[i].GravitatingMass() * (1.0 - dx) * dy * dz,
+                              P[i].GravitatingMass() * (dx) * (1.0 - dy) * (1.0 - dz),       P[i].GravitatingMass() * (dx) * (1.0 - dy) * dz,
+                              P[i].GravitatingMass() * (dx) * dy * (1.0 - dz),               P[i].GravitatingMass() * (dx) * dy * dz};
       const int j = 8 * i;
       if(threaded)
         {
@@ -827,7 +827,7 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
       for(i = 0; i < num_on_grid; i += 8)
 	{
 	  pindex = (part[i].partindex >> 3);
-        if(P[pindex].Mass<=0) continue;
+        if(P[pindex].GravitatingMass()<=0) continue;
 
         /* possible bugfix: Y.Feng:  (was if(mode)) */
 	  if(mode > -1)
@@ -855,14 +855,14 @@ static void pmforce_periodic_impl(int mode, int *typelist, int with_tidal)
 	  dy = to_slab_fac * pos[1] - slab_y;
 	  dz = to_slab_fac * pos[2] - slab_z;
 
-	  localfield_d_data[part[i + 0].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
-	  localfield_d_data[part[i + 1].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * dz;
-	  localfield_d_data[part[i + 2].localindex] += P[pindex].Mass * (1.0 - dx) * dy * (1.0 - dz);
-	  localfield_d_data[part[i + 3].localindex] += P[pindex].Mass * (1.0 - dx) * dy * dz;
-	  localfield_d_data[part[i + 4].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * (1.0 - dz);
-	  localfield_d_data[part[i + 5].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * dz;
-	  localfield_d_data[part[i + 6].localindex] += P[pindex].Mass * (dx) * dy * (1.0 - dz);
-	  localfield_d_data[part[i + 7].localindex] += P[pindex].Mass * (dx) * dy * dz;
+	  localfield_d_data[part[i + 0].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
+	  localfield_d_data[part[i + 1].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * dz;
+	  localfield_d_data[part[i + 2].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * (1.0 - dz);
+	  localfield_d_data[part[i + 3].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * dz;
+	  localfield_d_data[part[i + 4].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * (1.0 - dz);
+	  localfield_d_data[part[i + 5].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * dz;
+	  localfield_d_data[part[i + 6].localindex] += P[pindex].GravitatingMass() * (dx) * dy * (1.0 - dz);
+	  localfield_d_data[part[i + 7].localindex] += P[pindex].GravitatingMass() * (dx) * dy * dz;
 	}
       } /* serial binning */
 
@@ -1421,7 +1421,7 @@ void pmpotential_periodic(void)
   for(i = 0; i < num_on_grid; i += 8)
     {
       pindex = (part[i].partindex >> 3);
-        if(P[pindex].Mass<=0) continue;
+        if(P[pindex].GravitatingMass()<=0) continue;
 
         /* possible bugfix: Y.Feng:  (otherwise just pp[xx]=Pos[xx]) */
         /* make sure that particles are properly box-wrapped */
@@ -1437,14 +1437,14 @@ void pmpotential_periodic(void)
         dy = to_slab_fac * pp[1] - slab_y;
         dz = to_slab_fac * pp[2] - slab_z;
 
-      localfield_d_data[part[i + 0].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
-      localfield_d_data[part[i + 1].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * dz;
-      localfield_d_data[part[i + 2].localindex] += P[pindex].Mass * (1.0 - dx) * dy * (1.0 - dz);
-      localfield_d_data[part[i + 3].localindex] += P[pindex].Mass * (1.0 - dx) * dy * dz;
-      localfield_d_data[part[i + 4].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * (1.0 - dz);
-      localfield_d_data[part[i + 5].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * dz;
-      localfield_d_data[part[i + 6].localindex] += P[pindex].Mass * (dx) * dy * (1.0 - dz);
-      localfield_d_data[part[i + 7].localindex] += P[pindex].Mass * (dx) * dy * dz;
+      localfield_d_data[part[i + 0].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
+      localfield_d_data[part[i + 1].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * dz;
+      localfield_d_data[part[i + 2].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * (1.0 - dz);
+      localfield_d_data[part[i + 3].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * dz;
+      localfield_d_data[part[i + 4].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * (1.0 - dz);
+      localfield_d_data[part[i + 5].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * dz;
+      localfield_d_data[part[i + 6].localindex] += P[pindex].GravitatingMass() * (dx) * dy * (1.0 - dz);
+      localfield_d_data[part[i + 7].localindex] += P[pindex].GravitatingMass() * (dx) * dy * dz;
     }
 
   /* clear local FFT-mesh density field */
@@ -2087,7 +2087,7 @@ void pmtidaltensor_periodic_diff(void)
       for(i = 0; i < num_on_grid; i += 8) 
 	{
 	  pindex = (part[i].partindex >> 3); 
-	  if(P[pindex].Mass<=0) continue; 
+	  if(P[pindex].GravitatingMass()<=0) continue;
 	  
 	  /* possible bugfix: Y.Feng:  (otherwise just pp[xx]=Pos[xx]) */ 
 	  /* make sure that particles are properly box-wrapped */ 
@@ -2103,14 +2103,14 @@ void pmtidaltensor_periodic_diff(void)
 	  dy = to_slab_fac * pp[1] - slab_y; 
 	  dz = to_slab_fac * pp[2] - slab_z;
 
-	  localfield_d_data[part[i + 0].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
-	  localfield_d_data[part[i + 1].localindex] += P[pindex].Mass * (1.0 - dx) * (1.0 - dy) * dz;
-	  localfield_d_data[part[i + 2].localindex] += P[pindex].Mass * (1.0 - dx) * dy * (1.0 - dz);
-	  localfield_d_data[part[i + 3].localindex] += P[pindex].Mass * (1.0 - dx) * dy * dz;
-	  localfield_d_data[part[i + 4].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * (1.0 - dz);
-	  localfield_d_data[part[i + 5].localindex] += P[pindex].Mass * (dx) * (1.0 - dy) * dz;
-	  localfield_d_data[part[i + 6].localindex] += P[pindex].Mass * (dx) * dy * (1.0 - dz);
-	  localfield_d_data[part[i + 7].localindex] += P[pindex].Mass * (dx) * dy * dz;
+	  localfield_d_data[part[i + 0].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * (1.0 - dz);
+	  localfield_d_data[part[i + 1].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * (1.0 - dy) * dz;
+	  localfield_d_data[part[i + 2].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * (1.0 - dz);
+	  localfield_d_data[part[i + 3].localindex] += P[pindex].GravitatingMass() * (1.0 - dx) * dy * dz;
+	  localfield_d_data[part[i + 4].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * (1.0 - dz);
+	  localfield_d_data[part[i + 5].localindex] += P[pindex].GravitatingMass() * (dx) * (1.0 - dy) * dz;
+	  localfield_d_data[part[i + 6].localindex] += P[pindex].GravitatingMass() * (dx) * dy * (1.0 - dz);
+	  localfield_d_data[part[i + 7].localindex] += P[pindex].GravitatingMass() * (dx) * dy * dz;
 	} 
       
       /* clear local FFT-mesh density field */
@@ -2763,8 +2763,8 @@ void powerspec(int flag, int *typeflag)
   tstart = my_second();
 
   for(i = 0, mass = 0; i < NumPart; i++)
-    if(typeflag[P[i].Type] && (P[i].Mass>0))
-      mass += P[i].Mass;
+    if(typeflag[P[i].Type] && (P[i].GravitatingMass()>0))
+      mass += P[i].GravitatingMass();
 
   MPI_Allreduce(&mass, &power_spec_totmass, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
 
@@ -3123,7 +3123,7 @@ void foldonitself(int *typelist)
       for(i = istart, nbuf = 0; i < NumPart; i++)
 	{
 	  if(typelist[P[i].Type] == 0) continue;
-        if(P[i].Mass <= 0) continue;
+        if(P[i].GravitatingMass() <= 0) continue;
 
 	  if(nbuf + 1 >= buf_capacity)
 	    break;
@@ -3142,7 +3142,7 @@ void foldonitself(int *typelist)
 	      P[i].Pos[j];
 
 	  pos_sendbuf[4 * (nsend_offset[slab_to_task[slab_x]] + nsend_local[slab_to_task[slab_x]]) + 3] =
-	    P[i].Mass;
+	    P[i].GravitatingMass();
 
 	  nsend_local[slab_to_task[slab_x]]++;
 	  nbuf++;
@@ -3154,7 +3154,7 @@ void foldonitself(int *typelist)
 			    j] = P[i].Pos[j];
 
 	      pos_sendbuf[4 * (nsend_offset[slab_to_task[slab_xx]] + nsend_local[slab_to_task[slab_xx]]) +
-			  3] = P[i].Mass;
+			  3] = P[i].GravitatingMass();
 
 
 	      nsend_local[slab_to_task[slab_xx]]++;

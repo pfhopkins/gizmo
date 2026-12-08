@@ -251,7 +251,7 @@ void compute_additional_forces_for_all_particles(void)
 #endif
     CBEGrad_gradient_calc();
 #endif
-#if defined(DM_FUZZY) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(DM_SIDM)
+#if defined(DM_FUZZY) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(DM_SIDM)
     AGSForce_calc();
 #endif
 #if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)

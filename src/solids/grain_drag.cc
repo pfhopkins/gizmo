@@ -96,7 +96,7 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
 #endif
 
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
-    volatile int cbe_dust_source = CBE_INTEGRATOR_DOES_TYPE(pp[idx].Type)
+    volatile int cbe_dust_source = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(pp[idx].Type)
                                 && IS_DUST_GRAIN(pp[idx].Type);
     if(cbe_dust_source)
     {
@@ -403,7 +403,7 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
 #endif
 #endif
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
-        if(CBE_INTEGRATOR_DOES_TYPE(P_host[ii].Type) && IS_DUST_GRAIN(P_host[ii].Type)) {
+        if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P_host[ii].Type) && IS_DUST_GRAIN(P_host[ii].Type)) {
             P_host[ii].Vel = compact_P[j].Vel;
             P_host[ii].dp = compact_P[j].dp;
             for(int k=0;k<3;k++) P_host[ii].CBE_VelPred[k]=compact_P[j].CBE_VelPred[k];

@@ -139,7 +139,13 @@ struct AgsForceLocalIn {
 #if defined(CBE_INTEGRATOR_OWN_MESH)
     double CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
 #endif
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    double CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    double CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
     /* By-value snapshot of P[i].Gradients_CBE_basis_moments — populated by
      * load_active so the flux body's face reconstruction (read of i's
      * gradient row) is Mode-B-safe envelope-transit per design invariant
@@ -199,8 +205,10 @@ struct AgsForceOut {
     double AGS_Dt_Psi_Re, AGS_Dt_Psi_Im, AGS_Dt_Psi_Mass;
 #endif
 #endif
-#if defined(CBE_INTEGRATOR_OWN_MESH)
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     double AGS_vsig;              /* MAX-reduced */
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     double CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
     double CBE_basis_out_rate_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];   /* outgoing-only piece (commit 1 infra; SUM-reduced) */
 #if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
@@ -235,6 +243,12 @@ struct AgsForceOut {
      * reconstruction path is compiled out — bit-identical baseline. */
     long long cbe_grad_nonfinite_count;
 #endif
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    double CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    double CBE_Rad_IR_S_dt[CBE_INTEGRATOR_NBASIS];
 #endif
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
@@ -348,6 +362,90 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     if(u_j < 1) kernel_main(u_j, kernel.hinv3_j, kernel.hinv4_j, &kernel.wk_j, &kernel.dwk_j, 0);
     else        { kernel.wk_j = 0; kernel.dwk_j = 0; }
 
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    const volatile int local_is_rad = CBE_INTEGRATOR_RAD_DOES_TYPE(local.Type);
+    if(local_is_rad) {
+        const volatile int neighbor_is_rad = CBE_INTEGRATOR_RAD_DOES_TYPE(Pj.Type);
+        if(!neighbor_is_rad) return;
+        const double V_i = local.V_i;
+        const double V_j = get_particle_volume_ags_P(j, P_base);
+        double wt_i = V_i, wt_j = V_j;
+        const double vmin = DMIN(V_i, V_j);
+        if((vmin > 0) && ((fabs(V_i - V_j) / vmin) / NUMDIMS > 1.25)) {
+            const double wt_denom = V_i * kernel.wk_i + V_j * kernel.wk_j;
+            if((wt_denom > 0) && isfinite(wt_denom))
+                wt_i = wt_j = V_i * V_j * (kernel.wk_i + kernel.wk_j) / wt_denom;
+        }
+        double Face_Area_Vec[3], Face_Area_Norm = 0;
+        for(int k=0;k<3;k++) {
+            Face_Area_Vec[k] =
+                -(kernel.wk_i * wt_i
+                    * (local.NV_T[k][0]*kernel.dp[0] + local.NV_T[k][1]*kernel.dp[1]
+                       + local.NV_T[k][2]*kernel.dp[2])
+                  + kernel.wk_j * wt_j
+                    * (Pj.NV_T[k][0]*kernel.dp[0] + Pj.NV_T[k][1]*kernel.dp[1]
+                       + Pj.NV_T[k][2]*kernel.dp[2]))
+                * scalars.common.cf_atime * scalars.common.cf_atime;
+            Face_Area_Norm += Face_Area_Vec[k] * Face_Area_Vec[k];
+        }
+        Face_Area_Norm = sqrt(Face_Area_Norm);
+        if(!(Face_Area_Norm > 0)) return;
+        const double Lphys_i = pow(V_i, 1.0/NUMDIMS) * scalars.common.cf_atime;
+        const double Lphys_j = pow(V_j, 1.0/NUMDIMS) * scalars.common.cf_atime;
+        const double Amax = DMIN(Get_Particle_Expected_Area(Lphys_i),
+                                 Get_Particle_Expected_Area(Lphys_j));
+        if((Amax > 0) && isfinite(Amax) && (Face_Area_Norm > Amax)) {
+            const double area_scale = Amax / Face_Area_Norm;
+            for(int k=0;k<3;k++) Face_Area_Vec[k] *= area_scale;
+            Face_Area_Norm = Amax;
+        }
+        double N_out[3], dp_hat[3], v_face_phys[3];
+        double vdotn = 0;
+        for(int k=0;k<3;k++) {
+            N_out[k] = Face_Area_Vec[k] / Face_Area_Norm;
+            dp_hat[k] = -kernel.dp[k] / kernel.r;
+#ifdef FREEZE_HYDRO
+            v_face_phys[k] = 0;
+#else
+            v_face_phys[k] = 0.5 * (local.Vel[k] + Pj.Vel[k]) / scalars.common.cf_atime;
+#endif
+            vdotn += v_face_phys[k] * N_out[k];
+        }
+        const double beta_geom = vdotn / C_LIGHT_CODE_REDUCED;
+        const double inv_V_i_phys = scalars.common.cf_a3inv / V_i;
+        const double inv_V_j_phys = scalars.common.cf_a3inv / V_j;
+        const double dt_j = get_particle_timestep_in_physical(j, P_base);
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double ff[9], fs=0, S_i=0, S_j=0;
+#ifdef RT_INFRARED
+            if(kf == RT_FREQ_BIN_INFRARED) {
+                S_i = local.CBE_Rad_IR_S_pred[kb];
+                S_j = Pj.CBE_Rad_IR_S_pred[kb];
+            }
+#endif
+            cbe_rad_ugks_face_flux(local.CBE_Rad_moments_pred[kf][kb],
+                Pj.CBE_Rad_moments_pred[kf][kb], inv_V_i_phys, inv_V_j_phys,
+                N_out, dp_hat, beta_geom, beta_geom, C_LIGHT_CODE_REDUCED,
+                0, 0, 0, 0, local.dtime, dt_j,
+                kernel.r*scalars.common.cf_atime, S_i, S_j, ff, fs);
+            for(int km=0;km<9;km++) accum.CBE_Rad_moments_dt[kf][kb][km] -= Face_Area_Norm * ff[km];
+#ifdef RT_INFRARED
+            if(kf == RT_FREQ_BIN_INFRARED) accum.CBE_Rad_IR_S_dt[kb] -= Face_Area_Norm * fs;
+#endif
+        }
+        if(2.0*C_LIGHT_CODE_REDUCED > accum.AGS_vsig) accum.AGS_vsig = 2.0*C_LIGHT_CODE_REDUCED;
+        if(Pj.TimeBin >= 0 && !scalars.TimeBinActive[Pj.TimeBin]
+           && (All.Time > All.TimeBegin)
+           && (WAKEUP * local.dtime < dt_j)) {
+            const int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
+            Kokkos::atomic_max(&Pj.wakeup, wakeup_val);
+            if(need_wakeup) Kokkos::atomic_store(need_wakeup, 1);
+            if(wakeup_dirty_base) wakeup_dirty_base[j] = 1;
+        }
+        return;
+    }
+#endif
+
     /* Atomic read of P[j].Vel before forming dv — SIDM may concurrently
      * mutate it via another thread's atomic_add. Matches legacy line 316. */
     for(int k = 0; k < 3; k++) {
@@ -360,7 +458,9 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     }
 
 #if defined(CBE_INTEGRATOR_OWN_MESH)
-    {
+    const volatile int local_is_massive_cbe = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(local.Type);
+    const volatile int neighbor_is_massive_cbe = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(Pj.Type);
+    if(local_is_massive_cbe && neighbor_is_massive_cbe) {
         CbeFluxResult cbe_r = cbe_integrator_flux_compute_pair(
             local, j, P_base, kernel, accum, scalars.TimeBinActive);
         if(cbe_r.set_wakeup_j) {
@@ -541,6 +641,10 @@ struct AgsForceSpec {
 #ifdef DM_SIDM
         if((1 << t) & (DM_SIDM)) { return DM_SIDM; }
 #endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(t);
+        if(is_rad_packet) { return CBE_INTEGRATOR_RADIATION_PARTICLETYPES; }
+#endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
         return (1 << t);
@@ -572,15 +676,21 @@ struct AgsForceSpec {
         L.Mass             = dctx.P[i].Mass;
         L.AGS_KernelRadius = (double)dctx.P[i].AGS_KernelRadius;
         L.Pos              = a.pos;
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+        const volatile int active_is_rad = CBE_INTEGRATOR_RAD_DOES_TYPE(dctx.P[i].Type);
+#endif
 #if defined(CBE_INTEGRATOR_OWN_MESH)
         /* In a CBE build local.Vel IS the CBE bulk velocity; load the PREDICTED
          * (drifted) value so the flux reconstructs the cell at the substep time
          * rather than its stale begin-of-step state. DM_SIDM — the only other
          * consumer of local.Vel in this loop (kernel.dv, which the CBE flux does
          * not use) — is mutually exclusive with CBE_INTEGRATOR. */
-        L.Vel[0] = (double)dctx.P[i].CBE_VelPred[0];
-        L.Vel[1] = (double)dctx.P[i].CBE_VelPred[1];
-        L.Vel[2] = (double)dctx.P[i].CBE_VelPred[2];
+        for(int k=0;k<3;k++)
+            L.Vel[k] = active_is_rad ? (double)dctx.P[i].Vel[k] : (double)dctx.P[i].CBE_VelPred[k];
+#elif defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+        L.Vel[0] = (double)dctx.P[i].Vel[0];
+        L.Vel[1] = (double)dctx.P[i].Vel[1];
+        L.Vel[2] = (double)dctx.P[i].Vel[2];
 #else
         L.Vel[0] = (double)dctx.P[i].Vel[0];
         L.Vel[1] = (double)dctx.P[i].Vel[1];
@@ -613,9 +723,18 @@ struct AgsForceSpec {
          * reconstructs i's cell from these instead of the stale conserved row. */
         for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++)
             for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++)
-                L.CBE_basis_moments[m][k] = dctx.P[i].CBE_basis_moments_pred[m][k];
+                L.CBE_basis_moments[m][k] = active_is_rad ? 0 : dctx.P[i].CBE_basis_moments_pred[m][k];
 #endif
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+                for(int km=0;km<9;km++)
+                    L.CBE_Rad_moments_pred[kf][kb][km] = active_is_rad ? dctx.P[i].CBE_Rad_moments_pred[kf][kb][km] : 0;
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) L.CBE_Rad_IR_S_pred[kb] = active_is_rad ? dctx.P[i].CBE_Rad_IR_S_pred[kb] : 0;
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
         /* By-value snapshot of the persistent gradient row for Mode-B-safe
          * envelope transit (invariant I2). The flux body reads
          * local.Gradients_CBE_basis_moments for i's contribution to
@@ -625,9 +744,9 @@ struct AgsForceSpec {
             for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++)
                 for(int d = 0; d < 3; d++) {
                     L.Gradients_CBE_basis_moments[m][k][d] =
-                        dctx.P[i].Gradients_CBE_basis_moments[m][k][d];
+                        active_is_rad ? 0 : dctx.P[i].Gradients_CBE_basis_moments[m][k][d];
                     L.Gradients_CBE_basis_moments_prev[m][k][d] =
-                        dctx.P[i].Gradients_CBE_basis_moments_prev[m][k][d];
+                        active_is_rad ? 0 : dctx.P[i].Gradients_CBE_basis_moments_prev[m][k][d];
                 }
 #endif
 #if defined(DM_SIDM)
@@ -732,8 +851,10 @@ struct AgsForceSpec {
         ACCUM_ADD(AGS_Dt_Psi_Mass)
 #endif
 #endif
-#if defined(CBE_INTEGRATOR_OWN_MESH)
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
         ACCUM_MAX(AGS_vsig)
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH)
         for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
             for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
                 local_accum.CBE_basis_moments_dt[k1][k2]  += peer_accum.CBE_basis_moments_dt[k1][k2];
@@ -750,6 +871,15 @@ struct AgsForceSpec {
 #if defined(CBE_INTEGRATOR_WITHGRADIENTS)
         ACCUM_ADD(cbe_grad_nonfinite_count)
 #endif
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+                for(int km=0;km<9;km++)
+                    local_accum.CBE_Rad_moments_dt[kf][kb][km] += peer_accum.CBE_Rad_moments_dt[kf][kb][km];
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) local_accum.CBE_Rad_IR_S_dt[kb] += peer_accum.CBE_Rad_IR_S_dt[kb];
 #endif
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)

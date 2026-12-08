@@ -260,18 +260,23 @@ void hydro_core_meshless_compute_pair(
     const volatile int cbe_rad_transport_pass=(substep_mode==HYDRO_PAIR_HYDRO_PASS);
 #endif
     if(cbe_rad_transport_pass && Face_Area_Norm>0) {
-        double N_out[3],dp_hat[3],rsol_v_frame[3],vdotn=0;
+        double N_out[3],dp_hat[3],v_face_phys[3],v_gas_face_phys[3];
+        double vgeom_dot_n=0,veq_dot_n=0;
         for(int kd=0;kd<3;kd++) {
             N_out[kd]=-Face_Area_Vec[kd]/Face_Area_Norm;
             dp_hat[kd]=kernel.dp[kd]*rinv;
 #ifdef FREEZE_HYDRO
-            rsol_v_frame[kd]=0;
+            v_face_phys[kd]=0;
+            v_gas_face_phys[kd]=0;
 #else
-            rsol_v_frame[kd]=RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS*v_frame[kd];
+            v_face_phys[kd]=v_frame[kd]/All.cf_atime;
+            v_gas_face_phys[kd]=0.5*(local.Vel[kd]+VelPred_j[kd])/All.cf_atime;
 #endif
-            vdotn+=rsol_v_frame[kd]*N_out[kd];
+            vgeom_dot_n+=v_face_phys[kd]*N_out[kd];
+            veq_dot_n+=(v_face_phys[kd]-v_gas_face_phys[kd])*N_out[kd];
         }
-        const double beta_F=vdotn/(C_LIGHT_CODE_REDUCED*All.cf_atime);
+        const double beta_geom=vgeom_dot_n/C_LIGHT_CODE_REDUCED;
+        const double beta_eq=veq_dot_n/C_LIGHT_CODE_REDUCED;
         double dt_i=local.CBE_Rad_dt_face,dt_j=get_particle_timestep_in_physical(j,P);
 #ifdef TRANSPORT_SUBCYCLE
         dt_i*=All.Transport_Subcycle_dt_fraction; dt_j*=All.Transport_Subcycle_dt_fraction;
@@ -285,7 +290,7 @@ void hydro_core_meshless_compute_pair(
 #ifdef RT_INFRARED
             if(kf==RT_FREQ_BIN_INFRARED) { Si=local.CBE_Rad_IR_S_pred[kb]; Sj=CellP[j].CBE_Rad_IR_S_pred[kb]; }
 #endif
-            cbe_rad_ugks_face_flux(ri,rj,invVi,invVj,N_out,dp_hat,beta_F,C_LIGHT_CODE_REDUCED,
+            cbe_rad_ugks_face_flux(ri,rj,invVi,invVj,N_out,dp_hat,beta_geom,beta_eq,C_LIGHT_CODE_REDUCED,
                 rhoi,rhoj,local.Rad_Kappa[kf],CellP[j].Rad_Kappa[kf],
                 dt_i,dt_j,kernel.r*All.cf_atime,Si,Sj,ff,fs);
             for(int km=0;km<9;km++) out.CBE_Rad_moments_dt[kf][kb][km]-=Face_Area_Norm*ff[km];

@@ -31,7 +31,7 @@ void cbe_collision_parent_routine(void)
         const double dt_phys = get_particle_timestep_in_physical(i, P);
         if(!(dt_phys > 0)) continue;
 #ifdef CBE_INTEGRATOR_OWN_MESH
-        bool use_own_mesh = CBE_INTEGRATOR_DOES_TYPE(P[i].Type);
+        bool use_own_mesh = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type);
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
         use_own_mesh = use_own_mesh && P[i].Type != 0;
 #endif

@@ -74,6 +74,10 @@ KOKKOS_INLINE_FUNCTION int gravtree_ags_kernel_shared_bitflag(int particle_type_
 #ifdef DM_SIDM
     if((1 << particle_type_primary) & (DM_SIDM)) {return DM_SIDM;} /* SIDM particles see other SIDM particles, regardless of type/mass */
 #endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(particle_type_primary);
+    if(is_rad_packet) {return CBE_INTEGRATOR_RADIATION_PARTICLETYPES;}
+#endif
 
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
     return (1 << particle_type_primary); /* if we haven't been caught by one of the above checks, we simply return whether or not we see 'ourselves' */

@@ -407,8 +407,12 @@ KOKKOS_INLINE_FUNCTION
 int eligible_for_hermite(int i, struct particle_data *pp)
 {
     if(!(HERMITE_INTEGRATION & (1 << pp[i].Type))) {return 0;} // hermite flag said to not include these types
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(pp[i].Type);
+    if(is_rad_packet) {return 0;}
+#endif
 #if defined(CBE_INTEGRATOR_OWN_MESH)
-    if(CBE_INTEGRATOR_DOES_TYPE(pp[i].Type)) {return 0;} // CBE moment particles: not compatible with Hermite
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(pp[i].Type)) {return 0;} // CBE moment particles: not compatible with Hermite
 #elif defined(DM_FUZZY)
     if(pp[i].Type==1) {return 0;} // fuzzy-DM: not compatible with Hermite
 #endif

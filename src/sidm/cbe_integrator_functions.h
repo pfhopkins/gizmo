@@ -3298,6 +3298,8 @@ static void do_cbe_predict_drift_kernel(struct particle_data& pi, double dt_drif
 KOKKOS_INLINE_FUNCTION
 static void do_cbe_postgravity_kernel(struct particle_data& pi)
 {
+    const volatile int is_rad = CBE_INTEGRATOR_RAD_DOES_TYPE(pi.Type);
+    if(is_rad) return;
     /* The OLD postgrav (a) injected a_cbe into
      * pi.GravAccel — routing CBE bulk velocity through the gravity kick —
      * and (b) converted dt-accumulator's per-basis dp_abs/dT_abs to relative
@@ -3476,10 +3478,10 @@ static void cbe_rad_half_flux(const double input[9], double inv_V_phys,
     double row[9]; for(int k=0;k<9;k++) row[k]=input[k]; cbe_rad_repair_row(row);
     const double e=row[0]*inv_V_phys; if(!(e>0) || !(c_r>0)) return;
     double eta,w[4],n[4][3]; int na; cbe_rad_decompose_s2(row,eta,na,w,n);
-    const double beta=DMIN(1.0,DMAX(-1.0,beta_F)),s=beta;
-    const double J0=0.5*(1-s)*(0.5*(1+s)-beta);
-    const double J1=0.5*(1-s)*((1+s+s*s)/3.0-0.5*beta*(1+s));
-    const double J2=0.5*(1-s)*((1+s+s*s+s*s*s)/4.0-beta*(1+s+s*s)/3.0);
+    const double s=DMIN(1.0,DMAX(-1.0,beta_F));
+    const double J0=0.5*(1-s)*(0.5*(1+s)-beta_F);
+    const double J1=0.5*(1-s)*((1+s+s*s)/3.0-0.5*beta_F*(1+s));
+    const double J2=0.5*(1-s)*((1+s+s*s+s*s*s)/4.0-beta_F*(1+s+s*s)/3.0);
     const double pref=c_r*e*eta,JT=0.5*(J0-J2);
     flux_out[0]+=pref*J0;
     for(int k=0;k<3;k++) flux_out[1+k]+=pref*J1*N_out[k];
@@ -3487,7 +3489,7 @@ static void cbe_rad_half_flux(const double input[9], double inv_V_phys,
     flux_out[4]+=T[0][0]; flux_out[5]+=T[1][1]; flux_out[6]+=T[0][1]; flux_out[7]+=T[0][2]; flux_out[8]+=T[1][2];
     for(int a=0;a<na;a++) {
         const double mu=n[a][0]*N_out[0]+n[a][1]*N_out[1]+n[a][2]*N_out[2];
-        const double f=c_r*e*w[a]*DMAX(0.0,mu-beta);
+        const double f=c_r*e*w[a]*DMAX(0.0,mu-beta_F);
         flux_out[0]+=f; for(int k=0;k<3;k++) flux_out[1+k]+=f*n[a][k];
         flux_out[4]+=f*n[a][0]*n[a][0]; flux_out[5]+=f*n[a][1]*n[a][1];
         flux_out[6]+=f*n[a][0]*n[a][1]; flux_out[7]+=f*n[a][0]*n[a][2]; flux_out[8]+=f*n[a][1]*n[a][2];
@@ -3497,22 +3499,23 @@ static void cbe_rad_half_flux(const double input[9], double inv_V_phys,
 
 KOKKOS_INLINE_FUNCTION
 static void cbe_rad_ugks_face_flux(const double row_i[9], const double row_j[9],
-    double inv_V_i_phys, double inv_V_j_phys, const double N_out[3], const double dp_hat[3], double beta_F,
+    double inv_V_i_phys, double inv_V_j_phys, const double N_out[3], const double dp_hat[3],
+    double beta_geom, double beta_eq,
     double c_r, double rho_i_phys, double rho_j_phys, double kappa_i,
     double kappa_j, double dt_i, double dt_j,
     double dx_phys, double S_i, double S_j, double flux_out[9], double &flux_S_out)
 {
     double fi[9],fj[9],frac_i,frac_j,N_in[3]={-N_out[0],-N_out[1],-N_out[2]};
-    cbe_rad_half_flux(row_i,inv_V_i_phys,N_out,beta_F,c_r,fi,frac_i);
-    cbe_rad_half_flux(row_j,inv_V_j_phys,N_in,-beta_F,c_r,fj,frac_j);
+    cbe_rad_half_flux(row_i,inv_V_i_phys,N_out,beta_geom,c_r,fi,frac_i);
+    cbe_rad_half_flux(row_j,inv_V_j_phys,N_in,-beta_geom,c_r,fj,frac_j);
     const double li=c_r*DMAX(0.0,rho_i_phys*kappa_i),lj=c_r*DMAX(0.0,rho_j_phys*kappa_j);
     const double lambda=(li>0 && lj>0)?2*li*lj/(li+lj):0;
     const double h=DMAX(0.0,DMIN(dt_i,dt_j)),z=lambda*h;
     const double ex=(z<50)?exp(-z):0;
     const double B=(z<1.0e-6)?1-0.5*z+z*z/6:(1-ex)/z;
     const double ei=row_i[0]*inv_V_i_phys,ej=row_j[0]*inv_V_j_phys,ef=0.5*(ei+ej);
-    double equilibrium[9]={-c_r*beta_F*ef,c_r*ef*N_out[0]/3,c_r*ef*N_out[1]/3,c_r*ef*N_out[2]/3,
-                           -c_r*beta_F*ef/3,-c_r*beta_F*ef/3,0,0,0};
+    double equilibrium[9]={-c_r*beta_eq*ef,c_r*ef*N_out[0]/3,c_r*ef*N_out[1]/3,c_r*ef*N_out[2]/3,
+                           -c_r*beta_eq*ef/3,-c_r*beta_eq*ef/3,0,0,0};
     const double normal_projection=N_out[0]*dp_hat[0]+N_out[1]*dp_hat[1]+N_out[2]*dp_hat[2];
     const double grad=(dx_phys>0)?((ej-ei)/dx_phys)*normal_projection:0;
     const double time_coeff=(lambda>0)?((1-2*B+ex)/lambda):0;

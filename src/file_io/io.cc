@@ -1714,11 +1714,25 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_CBE_RAD_MOMENTS:
-#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#if defined(CBE_INTEGRATOR_RADIATION)
             for(n=0;n<pc;pindex++) if(P[pindex].Type==type) {
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+                if(CBE_INTEGRATOR_RAD_DOES_TYPE(type)) {
+                    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) *dp++=(double)P[pindex].CBE_Rad_moments[kf][kb][km];
+#ifdef RT_INFRARED
+                    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) *dp++=(double)P[pindex].CBE_Rad_IR_S[kb];
+#endif
+                } else
+#endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH)
+                if(type==0) {
                 for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) *dp++=(double)CellP[pindex].CBE_Rad_moments[kf][kb][km];
 #ifdef RT_INFRARED
                 for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) *dp++=(double)CellP[pindex].CBE_Rad_IR_S[kb];
+#endif
+                }
+#else
+                {}
 #endif
                 n++;
             }
@@ -2570,7 +2584,7 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
 #endif
 
         case IO_CBE_RAD_MOMENTS:
-#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#if defined(CBE_INTEGRATOR_RADIATION)
             bytes_per_blockelement=CBE_INTEGRATOR_RADIATION_IO_VALUES*sizeof(double); break;
 #endif
 
@@ -2844,7 +2858,7 @@ int get_values_per_blockelement(enum iofields blocknr)
 #endif
             break;
         case IO_CBE_RAD_MOMENTS:
-#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#if defined(CBE_INTEGRATOR_RADIATION)
             values=CBE_INTEGRATOR_RADIATION_IO_VALUES;
 #endif
             break;
@@ -3020,7 +3034,19 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             typelist[0] = (ngas > 0);
             return ngas;
         case IO_CBE_RAD_MOMENTS:
-            for(i=0;i<6;i++) typelist[i]=0; typelist[0]=(ngas>0); return ngas;
+            nngb=0;
+            for(i=0;i<6;i++) {
+                int selected=0;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+                if(i==0) selected=1;
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+                if(CBE_INTEGRATOR_RAD_DOES_TYPE(i)) selected=1;
+#endif
+                typelist[i]=selected && (npart_in_file[i]>0);
+                if(typelist[i]) nngb+=npart_in_file[i];
+            }
+            return nngb;
 
         case IO_MASS:
             for(i = 0; i < 6; i++)
@@ -3873,7 +3899,7 @@ int blockpresent(enum iofields blocknr)
 #endif
             break;
         case IO_CBE_RAD_MOMENTS:
-#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#if defined(CBE_INTEGRATOR_RADIATION)
             return 1;
 #endif
             break;

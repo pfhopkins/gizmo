@@ -2582,7 +2582,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
                     dr = src_pos - pos;
                     GRAVITY_NEAREST_XYZ(dr[0],dr[1],dr[2],-1);
                     r2 = dr.norm_sq();
-                    mass = P[no].Mass;
+                    mass = P[no].GravitatingMass();
 
 #ifdef GRAVITY_SPHERICAL_SYMMETRY
                     r_source = grav_spherical_symmetry_r_from_center(src_pos[0],src_pos[1],src_pos[2],center[0],center[1],center[2]);
@@ -2613,7 +2613,7 @@ int force_treeevaluate(const int *targets, int n_targets, int cap, int *ninter_o
 #if defined(SINGLE_STAR_TIMESTEPPING)
                         prox_target.vel = vel;
 #endif
-                        grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = P[no].Type; prox_src.src_mass = P[no].Mass; prox_src.motion.vel = src_vel;   /* the state this interaction was evaluated at, so the pair (dr, vel) feeding Min_Sink_Approach_Time stays mutually consistent on a Hermite pass */
+                        grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = P[no].Type; prox_src.src_mass = mass; prox_src.motion.vel = src_vel;   /* the state this interaction was evaluated at, so the pair (dr, vel) feeding Min_Sink_Approach_Time stays mutually consistent on a Hermite pass */
 #if defined(SPECIAL_POINT_MOTION) || defined(SPECIAL_POINT_WEIGHTED_MOTION)
                         prox_src.motion.acc = P[no].Acc_Total_PrevStep;
 #endif
@@ -3396,7 +3396,7 @@ int force_treeevaluate_ewald_correction(int target, int *exportflag, int *export
                 }
 
                 dr = P[no].Pos - pos;
-                mass = P[no].Mass;
+                mass = P[no].GravitatingMass();
             }
             else            /* we have an  internal node */
             {
@@ -3647,7 +3647,7 @@ int subfind_force_treeevaluate_potential(int target)
             dx = P[no].Pos[0] - pos_x;
             dy = P[no].Pos[1] - pos_y;
             dz = P[no].Pos[2] - pos_z;
-            mass = P[no].Mass;
+            mass = P[no].GravitatingMass();
         }
         else
         {

@@ -15,7 +15,7 @@
 #ifdef CBE_INTEGRATOR
 #include "../sidm/sidm_gpu_decls.h"
 #endif
-#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
 #include "../sidm/cbe_integrator_functions.h"
 #endif
 #ifdef CBE_INTEGRATOR_RADIATION
@@ -89,7 +89,7 @@ void do_first_halfstep_kick(void)
         int k = 0;
         for(int _a = 0; _a < n; _a++) {
             int ii = ActiveParticleList[_a];
-            if(P[ii].Mass > 0 && CBE_INTEGRATOR_DOES_TYPE(P[ii].Type)) {
+            if(P[ii].Mass > 0 && CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[ii].Type)) {
                 cbe_active[k] = ii;
                 cbe_dt[k] = (double)(P[ii].integertime_step()/2) * unit_integertime_in_physical(ii, P);
                 k++;
@@ -120,7 +120,7 @@ void do_second_halfstep_kick(void)
         int k = 0;
         for(int _a = 0; _a < n; _a++) {
             int ii = ActiveParticleList[_a];
-            if(P[ii].Mass > 0 && CBE_INTEGRATOR_DOES_TYPE(P[ii].Type)) {
+            if(P[ii].Mass > 0 && CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[ii].Type)) {
                 cbe_active[k] = ii;
                 cbe_dt[k] = (double)(P[ii].integertime_step()/2) * unit_integertime_in_physical(ii, P);
                 k++;
@@ -174,7 +174,7 @@ void do_second_halfstep_kick(void)
      * at the end of the step. */
     for(int _apl = 0; _apl < (int)ActiveParticleList.size(); _apl++) {
         int i = ActiveParticleList[_apl];
-        if(P[i].Mass > 0 && CBE_INTEGRATOR_DOES_TYPE(P[i].Type)) cbe_sync_pred_to_conserved(i);
+        if(P[i].Mass > 0 && CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type)) cbe_sync_pred_to_conserved(i);
     }
 #endif
 #ifdef TURB_DRIVING
@@ -277,6 +277,9 @@ void apply_long_range_kick(integertime tstart, integertime tend)
     {
         if(P[i].Mass > 0)
         {
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+            if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) continue;
+#endif
             Vec3<double> dvel = P[i].GravPM * dt_gravkick; /* do the kick, only collisionless particles */
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
             if(P[i].Type == 0) {
@@ -294,6 +297,49 @@ void apply_long_range_kick(integertime tstart, integertime tend)
 
 void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurrent, int mode)
 {
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type);
+    if(is_rad_packet) {
+        if(TimeBinActive[P[i].TimeBin]) {
+            const double dt_phys = (tend-tstart) * unit_integertime_in_physical(i, P);
+            double redshift = 1.0;
+            if(All.ComovingIntegrationOn) {
+                const double a_old = All.TimeBegin * exp(tstart*All.Timebase_interval);
+                const double a_new = All.TimeBegin * exp(tend*All.Timebase_interval);
+                if(a_old > 0 && a_new > 0) redshift = a_old/a_new;
+            }
+            double E_tot=0, M_tot[3]={0,0,0};
+            for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+                double row[9];
+                for(int km=0;km<9;km++) row[km] = P[i].CBE_Rad_moments[kf][kb][km]
+                    + dt_phys*P[i].CBE_Rad_moments_dt[kf][kb][km];
+                cbe_rad_repair_row(row);
+                for(int km=0;km<9;km++) {
+                    row[km] *= redshift;
+                    P[i].CBE_Rad_moments[kf][kb][km] = row[km];
+                    P[i].CBE_Rad_moments_pred[kf][kb][km] = row[km];
+                }
+                E_tot += row[0];
+                for(int kd=0;kd<3;kd++) M_tot[kd] += row[1+kd];
+#ifdef RT_INFRARED
+                if(kf == RT_FREQ_BIN_INFRARED) {
+                    P[i].CBE_Rad_IR_S[kb] += dt_phys*P[i].CBE_Rad_IR_S_dt[kb];
+                    P[i].CBE_Rad_IR_S_pred[kb] = P[i].CBE_Rad_IR_S[kb];
+                }
+#endif
+            }
+            for(int kd=0;kd<3;kd++) {
+#ifdef FREEZE_HYDRO
+                P[i].Vel[kd] = 0;
+#else
+                P[i].Vel[kd] = (E_tot>0) ? C_LIGHT_CODE_REDUCED*All.cf_atime*M_tot[kd]/E_tot : 0;
+#endif
+            }
+        }
+        (void)tcurrent; (void)mode;
+        return;
+    }
+#endif
     Vec3<double> dp; double dt_entr, dt_gravkick, dt_hydrokick;
     double mass_old, mass_pred, mass_new;
     mass_old = mass_pred = mass_new = P[i].Mass;    

@@ -191,7 +191,7 @@ void do_cbe_initialization(void)
     int i, j, k;
     for(i = 0; i < NumPart; i++)
     {
-        if(!CBE_INTEGRATOR_DOES_TYPE(P[i].Type)) continue;
+        if(!CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type)) continue;
         /* dt buffer + (under WITHGRADIENTS) gradients: ALWAYS zero,
          * regardless of IC source. Gradients are derived numerics and
          * are NEVER read from IC; CBEGrad_gradient_calc() refreshes
@@ -431,7 +431,7 @@ static void cbe_sync_own_pred_to_conserved(int i)
 void cbe_sync_pred_to_conserved(int i)
 {
 #ifdef CBE_INTEGRATOR_OWN_MESH
-    if(CBE_INTEGRATOR_DOES_TYPE(P[i].Type)) cbe_sync_own_pred_to_conserved(i);
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type)) cbe_sync_own_pred_to_conserved(i);
 #endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
     if(P[i].Type == 0) cbe_sync_gas_pred_to_conserved(CellP[i]);
