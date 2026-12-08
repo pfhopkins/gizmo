@@ -530,6 +530,115 @@ endif
 endif
 
 #----------------------------------------------------------------------------------------------
+ifeq ($(SYSTYPE),"Freya_GPU")
+## Freya (MPA), NVIDIA V100 (sm_70, partition p.gpu) or P100 (sm_60, p.gpu and p.test), Kokkos CUDA
+## backend; modelled on "Vista_GPU" (CUDA) and "Viper_GPU" (structure). Device TUs (GPU_OBJS) are
+## compiled by nvcc through Kokkos' nvcc_wrapper with mpicxx as nvcc's host compiler, so the MPI
+## headers and libraries reach the device TUs; host TUs and the final link use mpicxx directly.
+## Load: gcc/14 cuda/12.8 openmpi/5.0 hdf5-serial/1.14.1 fftw-mpi/3.3.10 gsl/2.7
+## CUDA 12.8, not 13.0: CUDA 13 dropped Pascal and Volta, and its nvcc rejects both architectures
+## outright ("Unsupported gpu architecture 'sm_70'"), so 12.8 is the newest usable here.
+## gcc/14 is the newest host compiler CUDA 12.8 accepts (crt/host_config.h errors above GCC 14).
+## openmpi/5.0 on Freya is built WITHOUT CUDA support (ompi_info reports
+## mpi_built_with_cuda_support:false), so device buffers are staged through host memory. There is no
+## CUDA-aware MPI module on this machine; this costs communication bandwidth, not correctness.
+## There is no Kokkos module on Freya; build Kokkos 5.0.0 once per GPU architecture:
+##   module load gcc/14 cuda/12.8 openmpi/5.0 cmake/4.2
+##   cmake -S kokkos-5.0.0 -B build -DCMAKE_INSTALL_PREFIX=<prefix> -DCMAKE_BUILD_TYPE=Release
+##     -DCMAKE_CXX_COMPILER=<kokkos-source>/bin/nvcc_wrapper -DCMAKE_CXX_STANDARD=20
+##     -DBUILD_SHARED_LIBS=ON -DKokkos_ENABLE_CUDA=ON -DKokkos_ENABLE_CUDA_LAMBDA=ON
+##     -DKokkos_ENABLE_OPENMP=ON -DKokkos_ENABLE_SERIAL=ON -DKokkos_ARCH_VOLTA70=ON
+##   cmake --build build -j 16 && cmake --install build
+##   (Kokkos_ARCH_PASCAL60 for the P100 nodes, into its own prefix.)
+## GPU_ARCH picks the device target and must match the Kokkos install named by KOKKOS_PATH:
+## sm_70 with the VOLTA70 install (default), sm_60 with the PASCAL60 one.
+## KOKKOS_PATH: make command line > environment > the sm_70 install below.
+CC       =  mpicc
+CXX      =  mpicxx -std=c++20
+FC       =  mpifort
+OPTIMIZE = -O2 -g -Wall
+ifeq (OPENMP,$(findstring OPENMP,$(CONFIGVARS)))
+OPTIMIZE += -fopenmp
+endif
+## THREE GPU PARTITIONS, THREE ARCHITECTURES. The sm_70 default below is for p.gpu; it is NOT
+## the right target for the Ampere partition, which is where the Stella GPU acceptance runs go:
+##   p.gpu          V100  sm_70   Kokkos_ARCH_VOLTA70    kokkos-5.0.0-cuda-sm70  (the default)
+##   p.gpu          P100  sm_60   Kokkos_ARCH_PASCAL60   kokkos-5.0.0-cuda-sm60
+##   p.gpu.ampere   A100  sm_80   Kokkos_ARCH_AMPERE80   kokkos-5.0.0-cuda-sm80
+## `sinfo -p p.gpu.ampere -o %G` reports gpu:a100:4 on 11 nodes. An sbatch for that partition
+## MUST pass both GPU_ARCH=sm_80 and the matching KOKKOS_PATH: Kokkos checks the device compute
+## capability against the one its library was built for and aborts on a mismatch, so a Volta
+## build does not silently JIT its way onto an A100 -- it stops. jobs/run_gpu_case.sbatch does
+## pass both, and the binaries it produced carry `arch = sm_80` (cuobjdump) and link
+## kokkos-5.0.0-cuda-sm80 (ldd), which is how the pairing is verified rather than assumed.
+GPU_ARCH ?= sm_70
+ifeq ($(strip $(KOKKOS_PATH)),)
+KOKKOS_PATH := $(shell echo $$KOKKOS_PATH)
+endif
+ifeq ($(strip $(KOKKOS_PATH)),)
+KOKKOS_PATH := /freya/ptmp/mpa/uli/stella/kokkos/kokkos-5.0.0-cuda-sm70
+endif
+KOKKOS_CPPFLAGS = -I$(KOKKOS_PATH)/include
+## CUDA relaxed-constexpr and extended-lambda are required by Kokkos' device lambdas.
+KOKKOS_CXXFLAGS = --expt-relaxed-constexpr --expt-extended-lambda -arch=$(GPU_ARCH)
+KOKKOS_LDFLAGS  = -L$(KOKKOS_PATH)/lib64 -Wl,-rpath,$(KOKKOS_PATH)/lib64 -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64
+KOKKOS_LIBS     = -lkokkoscore -lkokkoscontainers -lcudart -lcuda
+## nvcc_wrapper reads NVCC_WRAPPER_DEFAULT_COMPILER as its host compiler: mpicxx gives
+## nvcc -ccbin mpicxx, so device TUs see the MPI headers and link against the MPI libraries.
+export NVCC_WRAPPER_DEFAULT_COMPILER = mpicxx
+GPU_CXX     = $(KOKKOS_PATH)/bin/nvcc_wrapper -std=c++20
+GPU_CFLAGS  = $(KOKKOS_CPPFLAGS) $(KOKKOS_CXXFLAGS)
+GPU_LDFLAGS = $(KOKKOS_LDFLAGS)
+MKL_INCL =
+MKL_LIBS =
+HDF5INCL = -I$(HDF5_HOME)/include -DH5_USE_16_API
+HDF5LIB  = -L$(HDF5_HOME)/lib -Wl,-rpath,$(HDF5_HOME)/lib -lhdf5 -lz
+FFTW_INCL= -I$(FFTW_HOME)/include
+FFTW_LIBS= -L$(FFTW_HOME)/lib -Wl,-rpath,$(FFTW_HOME)/lib
+GSL_INCL = -I$(GSL_HOME)/include
+GSL_LIBS = -L$(GSL_HOME)/lib -Wl,-rpath,$(GSL_HOME)/lib -lgsl -lgslcblas
+MPICHLIB = #
+OPT     += -DHDF5_DISABLE_VERSION_CHECK
+endif
+#----------------------------------------------------------------------------------------------
+ifeq ($(SYSTYPE),"Freya_CPU")
+## Freya (MPA) CPU nodes with the Kokkos OpenMP backend: the CPU reference for "Freya_GPU" (same
+## source, kernels on CPU threads), and what the one-zone / reference_dump comparisons are built
+## with. Flags as Viper_CPU: plain -O2, no -march, so the objects run on every Freya node.
+## Load: gcc/14 openmpi/5.0 hdf5-serial/1.14.1 fftw-mpi/3.3.10 gsl/2.7
+## No Kokkos module on Freya; build Kokkos 5.0.0 once with g++ (-DCMAKE_CXX_STANDARD=20
+##   -DBUILD_SHARED_LIBS=ON -DKokkos_ENABLE_OPENMP=ON -DKokkos_ENABLE_SERIAL=ON).
+## KOKKOS_PATH: make command line > environment > the OpenMP install below.
+CC       =  mpicc
+CXX      =  mpicxx -std=c++20
+FC       =  mpifort
+OPTIMIZE = -O2 -g -Wall
+OPTIMIZE += -fopenmp   # the Kokkos OpenMP backend needs it whether or not OPENMP is set
+ifeq ($(strip $(KOKKOS_PATH)),)
+KOKKOS_PATH := $(shell echo $$KOKKOS_PATH)
+endif
+ifeq ($(strip $(KOKKOS_PATH)),)
+KOKKOS_PATH := /freya/ptmp/mpa/uli/stella/kokkos/kokkos-5.0.0-openmp
+endif
+KOKKOS_CPPFLAGS = -I$(KOKKOS_PATH)/include
+KOKKOS_LIBS_PATH = -L$(KOKKOS_PATH)/lib64 -Wl,-rpath,$(KOKKOS_PATH)/lib64
+KOKKOS_LIBS = -lkokkoscore -lkokkoscontainers
+GPU_CXX    = mpicxx -std=c++20
+GPU_CFLAGS = $(KOKKOS_CPPFLAGS) -fopenmp
+GPU_LDFLAGS = $(KOKKOS_LIBS_PATH)
+MKL_INCL =
+MKL_LIBS =
+HDF5INCL = -I$(HDF5_HOME)/include -DH5_USE_16_API
+HDF5LIB  = -L$(HDF5_HOME)/lib -Wl,-rpath,$(HDF5_HOME)/lib -lhdf5 -lz
+FFTW_INCL= -I$(FFTW_HOME)/include
+FFTW_LIBS= -L$(FFTW_HOME)/lib -Wl,-rpath,$(FFTW_HOME)/lib
+GSL_INCL = -I$(GSL_HOME)/include
+GSL_LIBS = -L$(GSL_HOME)/lib -Wl,-rpath,$(GSL_HOME)/lib -lgsl -lgslcblas
+MPICHLIB = #
+OPT     += -DHDF5_DISABLE_VERSION_CHECK
+endif
+#----------------------------------------------------------------------------------------------
+
 ifeq ($(SYSTYPE),"Orion_Kokkos")
 ## MPCDF Orion CPU nodes with the Kokkos OpenMP backend. -ffp-contract=off preserves the bit-exact
 ## position->key contract in domain/domain_key_functions.h across SIMD/FMA optimization levels. Kokkos 5.0.0 with the OpenMP backend, built by each user
