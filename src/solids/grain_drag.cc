@@ -183,10 +183,15 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
                     pp[idx].CBE_basis_moments_pred[b][m]*=scale;
                 }
 #if defined(GRAIN_BACKREACTION) && (GRAIN_EVOLUTION & (32|64))
-            for(int k=0;k<NUMDIMS;k++) {
-                const double delta_p_evolution=(scale-1)*dust_momentum_after[k];
-                pp[idx].dp[k]+=delta_p_evolution;
-                pp[idx].Grain_DeltaMomentum[k]+=delta_p_evolution;
+            double dm_vol=0;
+            for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++) dm_vol+=(double)pp[idx].Grain_DeltaVolatileMass[kv];
+            if(dm_vol!=0) {
+                const double vol_frac=dm_vol/mass_before_evolution;
+                for(int k=0;k<NUMDIMS;k++) {
+                    const double delta_p_evolution=vol_frac*dust_momentum_after[k];
+                    pp[idx].dp[k]+=delta_p_evolution;
+                    pp[idx].Grain_DeltaMomentum[k]+=delta_p_evolution;
+                }
             }
 #endif
         }
