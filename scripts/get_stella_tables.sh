@@ -73,10 +73,15 @@ elif is_sha "$REF"; then TARGET="$REF"
 else
     LS=""; if ! LS="$(GIT_TERMINAL_PROMPT=0 ${TMO[@]+"${TMO[@]}"} git ls-remote "$REPO" "refs/heads/$REF" 2>/dev/null)"; then LS=""; fi
     TARGET="$(printf '%s\n' "$LS" | awk -v r="refs/heads/$REF" '$2 == r {print $1}')"
-    [ -n "$TARGET" ] || die "cannot ask $REPO for the newest commit of $REF (no network? set STELLA_TABLES_REPO to a local clone, or STELLA_TABLES_FROM)"
+    if [ -z "$TARGET" ] && [ -z "$HAVE" ]; then
+        die "cannot ask $REPO for the newest commit of $REF (no network? set STELLA_TABLES_REPO to a local clone, or STELLA_TABLES_FROM)"
+    fi
 fi
 INSTALL=1
-if [ -n "$HAVE" ] && [ -n "$TARGET" ]; then
+if [ -n "$HAVE" ] && [ -z "$TARGET" ] && [ -z "${STELLA_TABLES_FROM:-}" ]; then
+    echo "get_stella_tables: $PREFIX holds stella-tables ${HAVE:0:7} ($(stamp "$PREFIX" date)); $REPO could not be asked for the newest commit of $REF, so it is kept"
+    INSTALL=0
+elif [ -n "$HAVE" ] && [ -n "$TARGET" ]; then
     if [ "$HAVE" = "$TARGET" ]; then S="as requested"; INSTALL=0
     elif ! is_sha "$REF" && [ "$UPDATE" = 0 ]; then S="$REF is now at ${TARGET:0:7}: rerun with --update to install it"; INSTALL=0
     else S="installing ${TARGET:0:7}"; fi
