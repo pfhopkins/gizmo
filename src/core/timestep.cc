@@ -841,7 +841,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         csnd = sqrt(csnd);
         double L_particle = P[p].Get_Particle_Size();
         dt_courant = 0.5 * All.CourantFac * (L_particle*All.cf_atime) / csnd;
-#if defined(GRAIN_BACKREACTION)
+#if defined(GRAIN_BACKREACTION) || defined(CBE_INTEGRATOR_DUST)
         if(6.*P[p].Grain_AccelTimeMin < dt_courant) {dt_courant = 6.*P[p].Grain_AccelTimeMin;}
 #endif
 #if defined(GRAIN_LORENTZFORCE) && defined(GRAIN_RDI_TESTPROBLEM)
@@ -1150,7 +1150,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             }
 #endif
 
-#if defined(GRAIN_BACKREACTION)
+#if defined(GRAIN_BACKREACTION) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
             if(6.*P[p].Grain_AccelTimeMin < dt) {dt = 6.*P[p].Grain_AccelTimeMin;}
 #endif
 

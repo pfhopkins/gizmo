@@ -271,6 +271,10 @@ struct global_data_all_processes
 #ifdef CBE_INTEGRATOR_COLLISIONS
   double CBECollisionCrossSection;	/*!< sigma/mu_p (cross-section per unit physical particle mass) in code units, for the intra-cell CBE collision operator + collisional Riemann term. 0 disables (no-op). */
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+  double CBEGrainCrossSectionRenorm; /*!< multiplicative normalization of the geometric CBE grain collision cross-section */
+  double CBEGrainRestitution;	/*!< grain-grain coefficient of restitution for CBE dust collisions; 1 is elastic */
+#endif
 
   /* how much of the system has to be active before the tree is rebuilt, and before the particles
      are redistributed between tasks. A decomposition always brings a new tree with it, so setting

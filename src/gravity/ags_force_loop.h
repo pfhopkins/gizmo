@@ -159,7 +159,7 @@ struct AgsForceLocalIn {
 #endif
 /* Grain radius: the collision rate needs it for the pair cross-section and for
    how many grains a particle stands for, and grain evolution tracks it. */
-#if defined(GRAIN_COLLISIONS) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7))
+#if defined(GRAIN_COLLISIONS) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7))
     double Grain_Size;
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
@@ -634,7 +634,7 @@ struct AgsForceSpec {
         L.dtime_sidm = dctx.P[i].dtime_sidm;
         L.ID         = dctx.P[i].ID;
 #endif
-#if defined(GRAIN_COLLISIONS) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7))
+#if defined(GRAIN_COLLISIONS) || (defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7))
         L.Grain_Size = (double)dctx.P[i].Grain_Size;
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)

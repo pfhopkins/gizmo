@@ -60,7 +60,7 @@
 KOKKOS_INLINE_FUNCTION
 int cbe_collision_bgk_isotropic(double moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
                                 double rho_phys, double cross_sec_per_mass,
-                                double cf_atime, double dt_phys)
+                                double cf_atime, double dt_phys, double restitution)
 {
     if(!(rho_phys > 0) || !(cross_sec_per_mass > 0) || !(dt_phys > 0) || !(cf_atime > 0)) return 0;
 
@@ -115,6 +115,27 @@ int cbe_collision_bgk_isotropic(double moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGR
                 cbe_basis_T_w(moments[b], a, c, m_b * (S_new + u_new[a] * u_new[c]));
             }
     }
+    if(restitution < 1.0) {
+        const double energy_factor=exp(-(1.0-restitution*restitution)*nu*dt_phys/NUMDIMS);
+        const double velocity_factor=sqrt(energy_factor);
+        for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
+            const double m_b=moments[b][0];
+            if(!(m_b>0)) continue;
+            double primitive[CBE_INTEGRATOR_NMOMENTS];
+            cbe_moments_to_primitives_row(moments[b],primitive);
+            for(int k=0;k<NUMDIMS;k++) {
+                const double u=cbe_basis_p_r(primitive,k);
+                cbe_basis_p_w(primitive,k,u_a[k]+velocity_factor*(u-u_a[k]));
+            }
+            for(int a=0;a<NUMDIMS;a++) for(int c=a;c<NUMDIMS;c++)
+                cbe_basis_T_w(primitive,a,c,energy_factor*cbe_basis_T_r(primitive,a,c));
+#ifdef CBE_INTEGRATOR_HEATFLUX
+            for(int k=0;k<NUMDIMS;k++)
+                cbe_basis_q_w(primitive,k,energy_factor*velocity_factor*cbe_basis_q_r(primitive,k));
+#endif
+            cbe_primitives_to_moments_row(primitive,moments[b]);
+        }
+    }
     return 1;
 }
 
@@ -125,11 +146,12 @@ int cbe_collision_bgk_isotropic(double moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGR
 KOKKOS_INLINE_FUNCTION
 int cbe_collision_apply(double moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
                         double rho_phys, double cross_sec_per_mass,
-                        double cf_atime, double dt_phys, int model)
+                        double cf_atime, double dt_phys, int model,
+                        double restitution)
 {
     switch(model) {
         case CBE_COLLISION_MODEL_BGK_ISOTROPIC:
-            return cbe_collision_bgk_isotropic(moments, rho_phys, cross_sec_per_mass, cf_atime, dt_phys);
+            return cbe_collision_bgk_isotropic(moments, rho_phys, cross_sec_per_mass, cf_atime, dt_phys, restitution);
         default:
             return 0;
     }

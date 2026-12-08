@@ -87,6 +87,150 @@ struct CbeOutflowBudgetDiag {
  * unit test test/cbe_frame_transform). */
 #include "cbe_moment_algebra.h"
 
+#ifdef CBE_INTEGRATOR_DUST
+#include "../solids/grain_helper_functions.h"
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_dust_rodrigues(const double axis[3], double angle,
+                               double rotation[3][3])
+{
+    const double c = cos(angle), s = sin(angle), one_c = 1.0-c;
+    for(int i=0;i<3;i++) for(int j=0;j<3;j++)
+        rotation[i][j] = (i==j ? c : 0.0) + one_c*axis[i]*axis[j];
+    rotation[0][1] -= s*axis[2]; rotation[0][2] += s*axis[1];
+    rotation[1][0] += s*axis[2]; rotation[1][2] -= s*axis[0];
+    rotation[2][0] -= s*axis[1]; rotation[2][1] += s*axis[0];
+}
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_dust_matvec(const double matrix[3][3], const double input[3],
+                            double output[3])
+{
+    for(int i=0;i<3;i++) {
+        output[i]=0;
+        for(int j=0;j<3;j++) output[i] += matrix[i][j]*input[j];
+    }
+}
+
+/* moments are extensive raw moments in the absolute canonical-velocity frame
+ * w=a*v_pec. gas_velocity is in the same frame; rho and sound speed are
+ * physical. The returned impulse is canonical and heating is total physical
+ * code energy. */
+KOKKOS_INLINE_FUNCTION
+void cbe_dust_drag_lorentz_basis_update(
+    double moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
+    double gas_velocity[3], double rho_gas_phys, double sound_speed_phys,
+    double gas_temperature, double gas_ion_fraction, const double B_com[3],
+    const double da_diff_phys[3], double grain_radius_cgs, double dt_phys,
+    double gas_mass, int couple_gas,
+    double gas_impulse_can[3], double *gas_heating, double *accel_time_min)
+{
+    for(int k=0;k<3;k++) gas_impulse_can[k]=0;
+    *gas_heating=0;
+    if(!(dt_phys>0) || !(rho_gas_phys>0) || !(sound_speed_phys>0)) return;
+    double total_mass=0, dust_energy_before=0;
+    for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
+        total_mass += DMAX(moments[b][0],0.0);
+        for(int k=0;k<NUMDIMS;k++)
+            dust_energy_before += 0.5*cbe_basis_T_r(moments[b],k,k)
+                                /(All.cf_atime*All.cf_atime);
+    }
+    if(!(total_mass>0)) return;
+    const double gas_velocity_before[3] = {gas_velocity[0],gas_velocity[1],gas_velocity[2]};
+    volatile int coupled = couple_gas && gas_mass>0;
+    const int nsweep = coupled ? 2 : 1;
+    for(int sweep=0;sweep<nsweep;sweep++) {
+        for(int slot=0;slot<CBE_INTEGRATOR_NBASIS;slot++) {
+            const int b = (sweep==0) ? slot : CBE_INTEGRATOR_NBASIS-1-slot;
+            const double mass = moments[b][0];
+            if(!(mass>0)) continue;
+            double primitive[CBE_INTEGRATOR_NMOMENTS];
+            cbe_moments_to_primitives_row(moments[b],primitive);
+            double drift_can[3]={0,0,0}, drift2=0;
+            for(int k=0;k<NUMDIMS;k++) {
+                drift_can[k]=cbe_basis_p_r(primitive,k)-gas_velocity[k];
+                drift2 += drift_can[k]*drift_can[k];
+            }
+            double trace_stress_can=0;
+            for(int k=0;k<NUMDIMS;k++) trace_stress_can += cbe_basis_T_r(primitive,k,k);
+            const double v_eff=sqrt(DMAX(0.0,drift2+trace_stress_can))/(All.cf_atime);
+            const double rate=grain_stopping_rate(rho_gas_phys,sound_speed_phys,v_eff,
+                gas_temperature,gas_ion_fraction,grain_radius_cgs,
+                All.Grain_Internal_Density,1,GAMMA_DEFAULT);
+            if(!(rate>0)) continue;
+            const double inertia=coupled ? 1.0+mass/gas_mass : 1.0;
+            const double dt_piece=dt_phys/nsweep;
+            const double x0=0.469993*sqrt(GAMMA_DEFAULT)*v_eff/sound_speed_phys;
+            const double psi=grain_epstein_supersonic_decay_ratio(x0,inertia*rate,dt_piece);
+            const double psi_central=grain_epstein_supersonic_decay_ratio(x0,rate,dt_piece);
+            double B_phys[3]={B_com[0]*All.cf_a2inv,B_com[1]*All.cf_a2inv,B_com[2]*All.cf_a2inv};
+#if (BOX_SPATIAL_DIMENSION == 2)
+#ifdef GRAIN_LORENTZFORCE
+            if(fabs(B_phys[0]) > 0 || fabs(B_phys[1]) > 0) endrun(91820);
+#endif
+#endif
+            double Bmag=sqrt(B_phys[0]*B_phys[0]+B_phys[1]*B_phys[1]+B_phys[2]*B_phys[2]);
+            double axis[3]={0,0,1}, omega=0;
+#ifdef GRAIN_LORENTZFORCE
+            if(Bmag>0) {
+                for(int k=0;k<3;k++) axis[k]=B_phys[k]/Bmag;
+                omega=grain_dynamics_charge_to_mass(grain_radius_cgs,sound_speed_phys,GAMMA_DEFAULT)*Bmag;
+            }
+#endif
+            double rotation[3][3],rotation_central[3][3];
+            cbe_dust_rodrigues(axis,-inertia*omega*dt_piece,rotation);
+            cbe_dust_rodrigues(axis,-omega*dt_piece,rotation_central);
+            double terminal_can[3]={0,0,0}, displaced[3], rotated[3], new_drift[3];
+            for(int k=0;k<NUMDIMS;k++) terminal_can[k]=-All.cf_atime*da_diff_phys[k]/rate;
+            for(int k=0;k<3;k++) displaced[k]=drift_can[k]-terminal_can[k];
+            cbe_dust_matvec(rotation,displaced,rotated);
+            for(int k=0;k<3;k++) new_drift[k]=terminal_can[k]+psi*rotated[k];
+            double old_p[3], new_p[3]; cbe_basis_p_load_3(moments[b],old_p);
+            for(int k=0;k<NUMDIMS;k++) {
+                const double old_mean=old_p[k]/mass;
+                const double new_mean=coupled
+                    ? old_mean+(new_drift[k]-drift_can[k])/inertia
+                    : gas_velocity[k]+new_drift[k];
+                cbe_basis_p_w(primitive,k,new_mean);
+                new_p[k]=mass*new_mean;
+            }
+            for(int k=NUMDIMS;k<3;k++) new_p[k]=0;
+            double stress_old[3][3], tmp[3][3]={{0}}, stress_new[3][3]={{0}};
+            cbe_basis_T_load_active(primitive,stress_old);
+            for(int i=0;i<NUMDIMS;i++) for(int j=0;j<NUMDIMS;j++)
+                for(int q=0;q<NUMDIMS;q++) tmp[i][j]+=rotation_central[i][q]*stress_old[q][j];
+            for(int i=0;i<NUMDIMS;i++) for(int j=0;j<NUMDIMS;j++)
+                for(int q=0;q<NUMDIMS;q++) stress_new[i][j]+=psi_central*psi_central*tmp[i][q]*rotation_central[j][q];
+            cbe_basis_T_store_active(primitive,stress_new);
+#ifdef CBE_INTEGRATOR_HEATFLUX
+            double q_old[3],q_rot[3]; cbe_basis_q_load_3(primitive,q_old);
+            cbe_dust_matvec(rotation_central,q_old,q_rot);
+            for(int k=0;k<NUMDIMS;k++) cbe_basis_q_w(primitive,k,psi_central*psi_central*psi_central*q_rot[k]);
+#endif
+            cbe_primitives_to_moments_row(primitive,moments[b]);
+            if(coupled) {
+                for(int k=0;k<NUMDIMS;k++) gas_velocity[k]-=(new_p[k]-old_p[k])/gas_mass;
+            }
+            if(accel_time_min) {
+                const double tdrag=1.0/rate;
+                if(tdrag<*accel_time_min) *accel_time_min=tdrag;
+                if(fabs(omega)>0 && 1.0/fabs(omega)<*accel_time_min) *accel_time_min=1.0/fabs(omega);
+            }
+        }
+    }
+    double dust_energy_after=0;
+    for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) for(int k=0;k<NUMDIMS;k++)
+        dust_energy_after += 0.5*cbe_basis_T_r(moments[b],k,k)
+                           /(All.cf_atime*All.cf_atime);
+    for(int k=0;k<NUMDIMS;k++) gas_impulse_can[k]=gas_mass*(gas_velocity[k]-gas_velocity_before[k]);
+    double work=0;
+    for(int k=0;k<NUMDIMS;k++)
+        work += 0.5*(gas_velocity_before[k]+gas_velocity[k])/All.cf_atime
+              * gas_impulse_can[k]/All.cf_atime;
+    *gas_heating=-(dust_energy_after-dust_energy_before)-work;
+}
+#endif
+
 /* Active-dim symmetric PSD test via principal minors of the upper-left
  * NUMDIMS x NUMDIMS block. Reduces to scalar nonnegativity in 1D, the
  * 2x2 Sylvester chain in 2D, and the full 3x3 chain in 3D. eps_tol is

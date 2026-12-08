@@ -421,6 +421,10 @@ void begrun(void)
 #ifdef CBE_INTEGRATOR
       All.CBEMassEffFloor = all.CBEMassEffFloor;
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+      All.CBEGrainCrossSectionRenorm = all.CBEGrainCrossSectionRenorm;
+      All.CBEGrainRestitution = all.CBEGrainRestitution;
+#endif
 #ifdef CHIMES
       All.ChimesThermEvolOn = all.ChimesThermEvolOn;
 #endif
@@ -2026,7 +2030,7 @@ void read_parameter_file(char *fname)
 
 
 #ifdef DM_SIDM
-#ifdef GRAIN_COLLISIONS
+#if defined(GRAIN_COLLISIONS) && (DM_SIDM & 8)
         strcpy(tag[nt], "Grain_InteractionRenormalization");
         addr[nt] = &All.DM_InteractionCrossSection;
         id[nt++] = REAL;
@@ -2111,6 +2115,17 @@ void read_parameter_file(char *fname)
         strcpy(tag[nt], "CBECollisionCrossSection");
         strcpy(alternate_tag[nt], "CBE_Collision_CrossSection_Per_Mass");
         addr[nt] = &All.CBECollisionCrossSection;
+        id[nt++] = REAL;
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+        strcpy(tag[nt], "CBEGrainCrossSectionRenorm");
+        strcpy(alternate_tag[nt], "CBE_Grain_Cross_Section_Renormalization");
+        addr[nt] = &All.CBEGrainCrossSectionRenorm;
+        id[nt++] = REAL;
+
+        strcpy(tag[nt], "CBEGrainRestitution");
+        strcpy(alternate_tag[nt], "CBE_Grain_Restitution");
+        addr[nt] = &All.CBEGrainRestitution;
         id[nt++] = REAL;
 #endif
 
@@ -3336,6 +3351,10 @@ void read_parameter_file(char *fname)
 #ifdef CBE_INTEGRATOR_COLLISIONS
                 if(strcmp("CBECollisionCrossSection",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to 0 = collisions disabled (=%g) \n",tag[i],alternate_tag[i],All.CBECollisionCrossSection); continue;}
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+                if(strcmp("CBEGrainCrossSectionRenorm",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to geometric grain cross-section normalization (=%g) \n",tag[i],alternate_tag[i],All.CBEGrainCrossSectionRenorm); continue;}
+                if(strcmp("CBEGrainRestitution",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to elastic grain collisions (=%g) \n",tag[i],alternate_tag[i],All.CBEGrainRestitution); continue;}
+#endif
                 if(strcmp("TimeLimitCPU",tag[i])==0) {*((double *)addr[i])=8.6e4; printf("Tag %s (%s) not set in parameter file: defaulting to 24-hours before auto-shutdown (=%g) \n",tag[i],alternate_tag[i],All.TimeLimitCPU); continue;}
                 if(strcmp("PartAllocFactor",tag[i])==0) {*((double *)addr[i])=2.0; printf("Tag %s (%s) not set in parameter file: defaulting to %g (the largest local particle imbalance the decomposition may produce; room for imported ghosts is measured and added separately) \n",tag[i],alternate_tag[i],All.PartAllocFactor); continue;}
 #if !(defined(BOX_PERIODIC) || defined(BOX_SHEARING) || defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) || defined(BOX_LONG_X) || defined(BOX_LONG_Y) || defined(BOX_LONG_Z))
@@ -3721,6 +3740,19 @@ void read_parameter_file(char *fname)
 #endif
 
     /* now we're going to do a bunch of checks */
+#ifdef CBE_INTEGRATOR_DUST
+    if(!(All.Grain_Size_Min > 0) || !(All.Grain_Internal_Density > 0))
+    {
+        if(ThisTask==0) {printf("CBE dust requires Grain_Size_Min>0 and Grain_Internal_Density>0\n");} endrun(1);
+    }
+#if defined(CBE_INTEGRATOR_COLLISIONS)
+    if(!(All.CBEGrainCrossSectionRenorm >= 0) ||
+       !(All.CBEGrainRestitution >= 0 && All.CBEGrainRestitution <= 1))
+    {
+        if(ThisTask==0) {printf("CBE dust collisions require CBEGrainCrossSectionRenorm>=0 and 0<=CBEGrainRestitution<=1\n");} endrun(1);
+    }
+#endif
+#endif
     /* The working memory pool is checked against what this machine can give a task in
        gizmo_size_memory_arena(), which runs after this and sees the size whether it came from here
        or was worked out from the run itself. Checking it here as well would miss the second case

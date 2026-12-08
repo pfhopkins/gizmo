@@ -203,6 +203,24 @@
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && (defined(HYDRO_SPH) || defined(GR_HYDRO))
 #error "CBE_INTEGRATOR_ON_GAS_MESH requires Newtonian meshless finite-volume hydro."
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && !defined(CBE_INTEGRATOR)
+#error "CBE_INTEGRATOR_DUST requires CBE_INTEGRATOR."
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && !defined(GRAIN_FLUID)
+#error "CBE_INTEGRATOR_DUST requires GRAIN_FLUID."
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(PIC_MHD)
+#error "CBE_INTEGRATOR_DUST is incompatible with PIC_MHD."
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(HYDRO_MULTIFLUID)
+#error "Gas-anchored CBE dust is incompatible with HYDRO_MULTIFLUID."
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && (BOX_SPATIAL_DIMENSION == 1) && defined(GRAIN_LORENTZFORCE)
+#error "CBE dust Lorentz rotation requires at least two spatial dimensions."
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && !defined(CBE_INTEGRATOR_SECONDMOMENT)
+#define CBE_INTEGRATOR_SECONDMOMENT
+#endif
 
 #if defined(CBE_INTEGRATOR)
 #ifndef CBE_INTEGRATOR_PARTICLETYPES
@@ -218,6 +236,9 @@
 #endif
 #elif (CBE_INTEGRATOR_PARTICLETYPES != 0)
 #define CBE_INTEGRATOR_OWN_MESH
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && ((CBE_INTEGRATOR_PARTICLETYPES & 8) != 0) && defined(GRAIN_COLLISIONS) && defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
+#error "CBE_INTEGRATOR_DUST does not support coagulation, fragmentation, or shattering."
 #endif
 #endif
 
@@ -237,6 +258,11 @@
 #define CBE_INTEGRATOR_DOES_TYPE(t) (((1<<(t)) & ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)) != 0)
 #else
 #define CBE_INTEGRATOR_DOES_TYPE(t) (((1<<(t)) & (CBE_INTEGRATOR_PARTICLETYPES)) != 0)
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_COLLISIONS) && ((CBE_INTEGRATOR_PARTICLETYPES & 8) != 0)
+#ifndef CBE_INTEGRATOR_COLLISIONS
+#define CBE_INTEGRATOR_COLLISIONS
+#endif
 #endif
 #if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS) && !defined(DM_SIDM)
 #define CBE_NEIGHBOUR_CORRIDOR /* CBEGrad's two passes and AGSForce share one ghost import and one neighbour list per subgroup (sidm/cbe_integrator_gradients.cc); SIDM types never carry CBE, so a DM_SIDM build keeps the separate searches */
@@ -295,7 +321,7 @@
 #endif
 #endif
 
-#if defined(GRAIN_COLLISIONS)
+#if defined(GRAIN_COLLISIONS) && !(defined(CBE_INTEGRATOR_DUST) && ((CBE_INTEGRATOR_PARTICLETYPES & 8) != 0))
 #define DM_SIDM 8 /* use the SIDM module to handle scattering of otherwise-collisionless particles against each other -- set to Particle Type=3 here */
 #endif
 #if defined(PIC_MHD)
@@ -1056,6 +1082,7 @@
   #define DO_FLUID_ALTSPECIES_DRAG_CALCULATION
   #if defined(GRAIN_FLUID)
    #define IS_PARTICLE_DRAGVALID(Type, FluidType) ((1 << (Type)) & (GRAIN_PTYPES))
+   #define IS_DUST_GRAIN(Type) (((1 << (Type)) & (GRAIN_PTYPES)) != 0)
   #endif
   #if defined(HYDRO_MULTIFLUID_DUST_DRAG)
    #define IS_PARTICLE_DRAGVALID(Type, FluidType) ((Type==0) && (FluidType == FLUID_DUST_GRAIN))

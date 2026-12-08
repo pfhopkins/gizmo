@@ -24,6 +24,13 @@
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
 #include "../core/timestep_functions.h"
+#include "../mesh/kernel.h"
+#include "../gravity/ags_functions.h"
+#include "grain_helper_functions.h"
+#include "grain_physics_functions.h"
+#ifdef CBE_INTEGRATOR_DUST
+#include "../sidm/cbe_integrator_functions.h"
+#endif
 
 
 #include "../declarations/gpu_numeric_macros.h"
@@ -69,6 +76,9 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
 #endif
 #if defined(GRAIN_BACKREACTION)
     pp[idx].Grain_DeltaMomentum = {};
+#if defined(CBE_INTEGRATOR_DUST)
+    pp[idx].Grain_DeltaInternalEnergyDrag = 0;
+#endif
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
     for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) { pp[idx].Grain_DeltaVolatileMass[kv] = 0; }
@@ -83,6 +93,90 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
     /* MHD_PIC_SubType is only meaningful for Type=3-style grain particles;
      * Type==0 dust-fluid sources keep the default subtype = 1 (Epstein/Stokes). */
     if(drag_eligible_source) {grain_subtype = pp[idx].MHD_PIC_SubType;}
+#endif
+
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+    volatile int cbe_dust_source = CBE_INTEGRATOR_DOES_TYPE(pp[idx].Type)
+                                && IS_DUST_GRAIN(pp[idx].Type);
+    if(cbe_dust_source)
+    {
+        const double mass_before_evolution = pp[idx].Mass;
+        double absolute[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+        double dust_momentum_before[3]={0,0,0};
+        const double old_frame[3]={pp[idx].Vel[0],pp[idx].Vel[1],pp[idx].Vel[2]};
+        const double zero_frame[3]={0,0,0};
+        for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
+            double mass,p[3],T[3][3],Q[3];
+            cbe_relative_row_to_absolute(pp[idx].CBE_basis_moments[b],old_frame,&mass,p,T,Q);
+            cbe_absolute_to_relative_row(mass,p,T,Q,zero_frame,absolute[b]);
+            for(int k=0;k<NUMDIMS;k++) dust_momentum_before[k]+=p[k];
+        }
+        double gas_velocity[3]={pp[idx].Gas_Velocity[0],pp[idx].Gas_Velocity[1],pp[idx].Gas_Velocity[2]};
+        double B_com[3]={0,0,0};
+#ifdef DO_FLUID_DRAG_CALCULATION_WITHBFIELDS
+        for(int k=0;k<3;k++) B_com[k]=pp[idx].Gas_B[k];
+#endif
+        const double da_diff[3]={0,0,0};
+        const double rho_phys=pp[idx].Gas_Density*All.cf_a3inv;
+        const double mu=molecular_weight_estimator_for_gas_around_grain(pp[idx].Gas_Temperature,pp[idx].Gas_fion);
+        const double sound_speed=sqrt(GAMMA_DEFAULT*pp[idx].Gas_Temperature/(mu*U_TO_TEMP_UNITS));
+        double gas_impulse[3],drag_heat=0,accel_time=pp[idx].Grain_AccelTimeMin;
+#ifdef GRAIN_BACKREACTION
+        const double gas_mass=pp[idx].Gas_Density*get_particle_volume_ags_P(idx,pp);
+        const int couple_gas=gas_mass>0;
+#else
+        const double gas_mass=0;
+        const int couple_gas=0;
+#endif
+        cbe_dust_drag_lorentz_basis_update(absolute,gas_velocity,rho_phys,sound_speed,
+            pp[idx].Gas_Temperature,pp[idx].Gas_fion,B_com,da_diff,pp[idx].Grain_Size,
+            dt,gas_mass,couple_gas,gas_impulse,&drag_heat,&accel_time);
+        pp[idx].Grain_AccelTimeMin=accel_time;
+        double total_mass=0,dust_momentum_after[3]={0,0,0};
+        for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
+            total_mass+=DMAX(absolute[b][0],0.0);
+            for(int k=0;k<NUMDIMS;k++) dust_momentum_after[k]+=cbe_basis_p_r(absolute[b],k);
+        }
+        double new_frame[3]={old_frame[0],old_frame[1],old_frame[2]};
+        if(total_mass>0) for(int k=0;k<NUMDIMS;k++) new_frame[k]=dust_momentum_after[k]/total_mass;
+        for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
+            double mass,p[3],T[3][3],Q[3];
+            cbe_relative_row_to_absolute(absolute[b],zero_frame,&mass,p,T,Q);
+            cbe_absolute_to_relative_row(mass,p,T,Q,new_frame,pp[idx].CBE_basis_moments[b]);
+            for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++)
+                pp[idx].CBE_basis_moments_pred[b][m]=pp[idx].CBE_basis_moments[b][m];
+            double rate_m,rate_p[3],rate_T[3][3],rate_Q[3];
+            cbe_relative_row_to_absolute(pp[idx].CBE_basis_moments_dt[b],old_frame,
+                                         &rate_m,rate_p,rate_T,rate_Q);
+            cbe_absolute_to_relative_row(rate_m,rate_p,rate_T,rate_Q,new_frame,
+                                         pp[idx].CBE_basis_moments_dt[b]);
+        }
+        for(int k=0;k<3;k++) {
+            const double delta_p=dust_momentum_after[k]-dust_momentum_before[k];
+            pp[idx].dp[k]+=delta_p;
+#ifdef GRAIN_BACKREACTION
+            pp[idx].Grain_DeltaMomentum[k]=delta_p;
+#endif
+            pp[idx].Vel[k]=new_frame[k];
+            pp[idx].CBE_VelPred[k]=new_frame[k];
+        }
+#ifdef GRAIN_BACKREACTION
+        pp[idx].Grain_DeltaInternalEnergyDrag=drag_heat;
+#endif
+#ifdef GRAIN_EVOLUTION
+        if(dt>0) grain_evolution_local_step(idx,pp,dt);
+        if(mass_before_evolution>0 && pp[idx].Mass!=mass_before_evolution) {
+            const double scale=pp[idx].Mass/mass_before_evolution;
+            for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++)
+                for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++) {
+                    pp[idx].CBE_basis_moments[b][m]*=scale;
+                    pp[idx].CBE_basis_moments_pred[b][m]*=scale;
+                    pp[idx].CBE_basis_moments_dt[b][m]*=scale;
+                }
+        }
+#endif
+        return;
+    }
 #endif
 
 
@@ -103,42 +197,11 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
         grain_size_cgs = pp[idx].Grain_Size;
         grain_rho_cgs = All.Grain_Internal_Density;
 #endif
-        double R_grain_cgs = grain_size_cgs, R_grain_code = R_grain_cgs / UNIT_LENGTH_IN_CGS;
-        double rho_grain_physical = grain_rho_cgs, rho_grain_code = rho_grain_physical / UNIT_DENSITY_IN_CGS;
-        tstop_inv = 1.59577/sqrt(gamma_eff) * rho_gas * cs / (R_grain_code * rho_grain_code);
-#ifdef DO_FLUID_DRAG_CALCULATION_WITHBFIELDS
-        double cs_cgs = cs * UNIT_VEL_IN_CGS;
-        double tau_draine_sutin = R_grain_cgs * (2.3*PROTONMASS_CGS) * (cs_cgs*cs_cgs) / (gamma_eff * ELECTRONCHARGE_CGS*ELECTRONCHARGE_CGS);
-        double Z_grain = -DMAX(1./(1. + sqrt(1.0e-3/tau_draine_sutin)), 2.5*tau_draine_sutin);
-        if(isnan(Z_grain)||(Z_grain>=0)) {Z_grain=0;}
-#endif
-/* The temperature and ionized fraction of the gas the grain is coupled to are interpolated onto it
-   by the density loop, so the blocks below read them rather than guessing from a sound speed. */
-#ifdef GRAIN_EPSTEIN_STOKES
-        if(grain_subtype == 0 || grain_subtype == 1)
-        {
-            double mu = mu_gas*PROTONMASS_CGS, temperature = pp[idx].Gas_Temperature;
-            double cross_section = GRAIN_EPSTEIN_STOKES * 2.0e-15 * (1. + 70./temperature);
-            cross_section /= UNIT_LENGTH_IN_CGS*UNIT_LENGTH_IN_CGS;
-            double n_mol = rho_gas * UNIT_MASS_IN_CGS / mu, mean_free_path = 1 / (n_mol * cross_section);
-            double corr_mfp = R_grain_code / ((9./4.) * mean_free_path);
-            if(corr_mfp > 1) {tstop_inv /= corr_mfp;}
-        }
-#endif
-#if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS) && defined(GRAIN_EPSTEIN_STOKES)
-        if(grain_subtype == 1)
-        {
-            double a_Coulomb = sqrt(2.*gamma_eff*gamma_eff*gamma_eff/(9.*M_PI));
-            double tstop_Coulomb_inv = 0.797885/sqrt(gamma_eff) * rho_gas * cs / (R_grain_code * rho_grain_code);
-            tstop_Coulomb_inv /= (1. + a_Coulomb*(vgas_mag/cs)*(vgas_mag/cs)*(vgas_mag/cs)) * sqrt(1.+x0*x0);
-            tstop_Coulomb_inv *= (Z_grain/tau_draine_sutin) * (Z_grain/tau_draine_sutin) / 17.;
-            double T_Kelvin = pp[idx].Gas_Temperature, f_ion_to_use;
-            if(pp[idx].Gas_fion >= 0) {f_ion_to_use = DMAX(0., DMIN(1., pp[idx].Gas_fion));}
-            else {f_ion_to_use = (T_Kelvin > 1000.) ? exp(-15000./T_Kelvin) : 0;} /* no chemistry in this configuration */
-            tstop_Coulomb_inv *= f_ion_to_use;
-            tstop_inv += tstop_Coulomb_inv;
-        }
-#endif
+        double R_grain_cgs = grain_size_cgs;
+        double rho_grain_physical = grain_rho_cgs;
+        tstop_inv = grain_stopping_rate(rho_gas, cs, vgas_mag, pp[idx].Gas_Temperature,
+                                        pp[idx].Gas_fion, R_grain_cgs,
+                                        rho_grain_physical, grain_subtype, gamma_eff);
 #elif defined(HYDRO_MULTIFLUID_IONNEUTRAL)
         /* Draine ambipolar drag: tstop_inv = (<sigma v>_in / (m_i + m_n)) * rho_neutral.
          * Hardcoded HI/H+ values; edit two constants for other regimes (HCO+/H2 etc.). */
@@ -156,15 +219,8 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
         if(grain_subtype == 1)
         {
             double grain_charge_cinv = 0;
-            double lorentz_units = UNIT_B_IN_GAUSS;
-            lorentz_units *= (ELECTRONCHARGE_CGS/C_LIGHT_CGS) * UNIT_VEL_IN_CGS / UNIT_MASS_IN_CGS;
-            lorentz_units /= UNIT_VEL_IN_CGS / UNIT_TIME_IN_CGS;
 #if defined(GRAIN_FLUID) || defined(HYDRO_MULTIFLUID_DUST_DRAG) /* below block calculates grain-gas drag, only makes sense for dust modules specifically */
-            double grain_mass = (4.*M_PI/3.) * R_grain_code*R_grain_code*R_grain_code * rho_grain_code;
-            grain_charge_cinv = Z_grain / grain_mass * lorentz_units;
-#ifdef GRAIN_RDI_TESTPROBLEM
-            if(All.Grain_Charge_Parameter != 0) {grain_charge_cinv = -All.Grain_Charge_Parameter*sqrt(1.)/((All.Grain_Internal_Density/UNIT_DENSITY_IN_CGS)*(All.Grain_Size_Max/UNIT_LENGTH_IN_CGS)) * pow(All.Grain_Size_Max/pp[idx].Grain_Size,2);}
-#endif
+            grain_charge_cinv = grain_dynamics_charge_to_mass(R_grain_cgs, cs, gamma_eff);
 #endif
             /* this part defines the non-relativistic Boris integrator */
             Vec3<double> bhat, efield={}; double bmag=0, efield_coeff=0;
@@ -187,9 +243,8 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
 #endif
 
         /* update conservative variables */
-        double delta_egy=0, delta_mom[3]={0}, xf=0, dt_tinv=dt*tstop_inv, C1=-(1+sqrt(1+x0*x0))/x0;
-        if(dt_tinv < 100.) {double C2 = C1*exp(dt_tinv); xf=-2*C2/(C2*C2-1);}
-        double slow_fac = 1 - xf/x0;
+        double delta_egy=0, delta_mom[3]={0};
+        double slow_fac = 1 - grain_epstein_supersonic_decay_ratio(x0, tstop_inv, dt);
         for(k=0; k<3; k++)
         {
             double v_init = pp[idx].Vel[k] / All.cf_atime, v_gas_i = pp[idx].Gas_Velocity[k] / All.cf_atime;
@@ -343,6 +398,22 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
 #endif
 #if defined(GRAIN_BACKREACTION)
         P_host[ii].Grain_DeltaMomentum = compact_P[j].Grain_DeltaMomentum;
+#if defined(CBE_INTEGRATOR_DUST)
+        P_host[ii].Grain_DeltaInternalEnergyDrag = compact_P[j].Grain_DeltaInternalEnergyDrag;
+#endif
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_OWN_MESH)
+        if(CBE_INTEGRATOR_DOES_TYPE(P_host[ii].Type) && IS_DUST_GRAIN(P_host[ii].Type)) {
+            P_host[ii].Vel = compact_P[j].Vel;
+            P_host[ii].dp = compact_P[j].dp;
+            for(int k=0;k<3;k++) P_host[ii].CBE_VelPred[k]=compact_P[j].CBE_VelPred[k];
+            for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++)
+                for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++) {
+                    P_host[ii].CBE_basis_moments[b][m]=compact_P[j].CBE_basis_moments[b][m];
+                    P_host[ii].CBE_basis_moments_pred[b][m]=compact_P[j].CBE_basis_moments_pred[b][m];
+                    P_host[ii].CBE_basis_moments_dt[b][m]=compact_P[j].CBE_basis_moments_dt[b][m];
+                }
+        }
 #endif
 #ifdef GRAIN_EVOLUTION
         P_host[ii].Mass       = compact_P[j].Mass;
@@ -359,11 +430,65 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);
 }
 
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+void cbe_dust_gas_drag(void)
+{
+    for(int i : ActiveParticleList) {
+        if(P[i].Type!=0 || !(P[i].Mass>0) || !(CellP[i].Density>0)) continue;
+#ifndef GRAIN_BACKREACTION
+        P[i].Grain_AccelTimeMin=MAX_REAL_NUMBER;
+#endif
+        double cbe_mass=0;
+        for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) cbe_mass+=DMAX(CellP[i].CBE_basis_moments[b][0],0.0);
+        if(!(cbe_mass>0)) continue;
+        const double dt=get_particle_timestep_in_physical(i,P);
+        if(!(dt>0)) continue;
+        double gas_velocity[3]={P[i].Vel[0],P[i].Vel[1],P[i].Vel[2]};
+        double B_com[3]={0,0,0};
+#ifdef MAGNETIC
+        Vec3<double> B=CellP[i].Bfield();
+        for(int k=0;k<3;k++) B_com[k]=B[k];
+#endif
+        double da_diff[3]={0,0,0};
+        const double rho_phys=CellP[i].Density*All.cf_a3inv;
+        const double sound_speed=CellP[i].effective_soundspeed();
+        const double temperature=CellP[i].temperature();
+        double impulse[3],heating=0,accel_time=P[i].Grain_AccelTimeMin;
+#ifdef GRAIN_BACKREACTION
+        const int couple_gas=1;
+#else
+        const int couple_gas=0;
+#endif
+        cbe_dust_drag_lorentz_basis_update(CellP[i].CBE_basis_moments,gas_velocity,
+            rho_phys,sound_speed,temperature,-1,B_com,da_diff,All.Grain_Size_Min,dt,
+            P[i].Mass,couple_gas,impulse,&heating,&accel_time);
+        P[i].Grain_AccelTimeMin=DMIN(P[i].Grain_AccelTimeMin,accel_time);
+#ifdef GRAIN_BACKREACTION
+        for(int k=0;k<3;k++) {
+            const double dv=gas_velocity[k]-P[i].Vel[k];
+            P[i].Vel[k]=gas_velocity[k];
+            CellP[i].VelPred[k]+=dv;
+            P[i].dp[k]+=impulse[k];
+        }
+        if(heating!=0 && isfinite(heating)) {
+            const double du=heating/P[i].Mass;
+            CellP[i].InternalEnergy+=du;
+            CellP[i].InternalEnergyPred+=du;
+        }
+#endif
+        cbe_sync_gas_pred_to_conserved(CellP[i]);
+    }
+}
+#endif
+
 
 /* Per-TU init function: sets this TU's All_ptr to the shared UVM allocation */
 
 #else /* stubs */
 
 void grain_drag_evaluate(struct particle_data *, struct gas_cell_data *, int *, int) {}
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+void cbe_dust_gas_drag(void) {}
+#endif
 
 #endif /* DO_FLUID_ALTSPECIES_DRAG_CALCULATION */

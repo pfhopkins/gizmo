@@ -166,6 +166,9 @@ extern ALIGN(32) struct particle_data
     MyFloat Grain_AccelTimeMin;
 #if defined(GRAIN_BACKREACTION)
     Vec3<MyFloat> Grain_DeltaMomentum;
+#if defined(CBE_INTEGRATOR_DUST)
+    MyFloat Grain_DeltaInternalEnergyDrag;
+#endif
 #endif
 #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
     Vec3<MyFloat> Gas_B;

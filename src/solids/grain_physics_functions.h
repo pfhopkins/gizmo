@@ -65,6 +65,9 @@ struct GrainBackrxLocalIn
     Vec3<MyFloat> Grain_DeltaMomentum;
     MyFloat Gas_Density;
     MyFloat Grain_AccelTimeMin;
+#if defined(CBE_INTEGRATOR_DUST)
+    MyFloat Grain_DeltaInternalEnergyDrag;
+#endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
     /* grain->gas back-reaction accumulators for COND/SUBL.
      * Distributed to gas neighbors with the same -wk_i/gas_rho weight as
@@ -122,6 +125,14 @@ static void grain_backrx_pair_kernel(
         2.0 * All.ErrTolIntAccuracy * pgsize * All.cf_atime * All.cf_atime / sqrt(dv2 + MIN_REAL_NUMBER),
         4.0 * (double)local.Grain_AccelTimeMin);
     Kokkos::atomic_min(&P[j].Grain_AccelTimeMin, (MyFloat)taccel_cand);
+
+#if defined(CBE_INTEGRATOR_DUST)
+    if(local.Grain_DeltaInternalEnergyDrag != 0) {
+        const double du=-wt*(double)local.Grain_DeltaInternalEnergyDrag;
+        Kokkos::atomic_add(&CellP[j].InternalEnergy,(MyDouble)du);
+        Kokkos::atomic_add(&CellP[j].InternalEnergyPred,(MyDouble)du);
+    }
+#endif
 
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
     /* Scatter COND/SUBL back-reaction. Same kernel weight `wt`
