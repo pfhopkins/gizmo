@@ -21,7 +21,7 @@ struct CbeRadPacketScratch {
 
 CbeRadPacketScratch *cbe_rad_packet_scratch_host(void);
 int cbe_rad_packet_scratch_capacity(void);
-extern const struct ghost_compact_record cbe_rad_scratch_record;
+const struct ghost_compact_record *cbe_rad_scratch_record_ptr(void);
 void cbe_rad_packet_ambient_gather(void);
 void cbe_rad_packet_material_update_and_return(void);
 #ifdef RT_SOURCE_INJECTION
