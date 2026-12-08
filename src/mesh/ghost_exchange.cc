@@ -1567,8 +1567,9 @@ static void gx_walk_export_discover(
     receiver_ok_all = (int) gate_all[0];
     source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
     if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] < 0) {
-        /* some rank stopped its cold walk: every rank drops its partial send set, the map is built now, and the discovery is
-           redone once (the probe is off on the retry: a map exists, or its build was tried for this tree) */
+        /* some rank stopped its cold walk (only possible while g_wanted==0 && g_E_nogain<0):
+           every rank drops its partial send set, the map is built now, and the discovery is
+           redone once (the probe is off on the retry: g_valid is now 1, or build_failed cleared g_tree_ti) */
         if(receiver_ok) {gx_send_set_abandon(send_set);}
         source_reach_map_build_if_due();
         gx_walk_export_discover(spec, local_queries, n_local_queries, num_pool, supply_mask, search_mode, send_set, res);
