@@ -98,6 +98,31 @@ void force_update_hmax(void);
 void force_update_hmax_of_node(int no, int mode);
 void force_finish_kick_nodes(void);
 
+struct TopNodeKick
+{
+    MyDouble dp[3];
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    MyDouble rt_dp[3];
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    MyDouble dp_dm[3];
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    MyDouble sink_dp[3];
+#endif
+    MyFloat vmax;
+};
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+int gpu_force_update_backend_is_device(void);
+int gpu_force_finish_kick_apply(const int *uniq_host, const struct TopNodeKick *acc_host,
+                                int nuniq, integertime ti_now);
+#ifdef __cplusplus
+}
+#endif
+
 /* A particle's velocity was changed outside the kick (a feedback receiver, a
  * swallowed cell's neighbour, a scattered dark matter particle): raise the
  * motion bound of every node above each of idx[0..n), and remember the
