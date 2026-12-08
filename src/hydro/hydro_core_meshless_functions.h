@@ -182,6 +182,14 @@ void hydro_core_meshless_compute_pair(
         face.V_j = V_j;
         face.psi_i = face.psi_j = 0.5;
         face.motion_policy = CBE_FACE_VEL_PRESCRIBED;
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
+        face.collision_sigma_over_mass = grain_cross_section_per_unit_mass(All.Grain_Size_Min,
+                                                                           All.CBEGrainCrossSectionRenorm);
+#elif defined(CBE_INTEGRATOR_COLLISIONS)
+        face.collision_sigma_over_mass = All.CBECollisionCrossSection;
+#else
+        face.collision_sigma_over_mass = 0;
+#endif
         for(int kd = 0; kd < 3; kd++) {
             face.Face_Area_Vec[kd] = -Face_Area_Vec[kd];
             face.A_hat[kd] = face.Face_Area_Vec[kd] / Face_Area_Norm;

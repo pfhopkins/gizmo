@@ -1669,6 +1669,7 @@ Both expressions are symmetric, so the two elements of a pair compute the same p
 #CBE_INTEGRATOR_WITHGRADIENTS   # enable second-order, slope-limited (piecewise-linear) spatial reconstruction of each basis' primitive variables to the cell faces, instead of first-order (piecewise-constant) reconstruction. Strongly recommended for production accuracy.
 #CBE_INTEGRATOR_RP_GAUSSIAN     # use the exact one-sided Gaussian-basis Riemann flux solution for inter-cell/inter-basis fluxes, instead of the default compact-support ("top-hat") approximate solver. Method-comparison option (not the production default).
 #CBE_INTEGRATOR_COLLISIONS      # enable an intra-cell collision operator acting locally on the basis mixture within each cell (e.g. isotropic hard-sphere elastic scattering), allowing the method to interpolate smoothly between the collisionless and strongly-collisional (fluid) limits. Defaults to isotropic BGK-type relaxation (CBE_COLLISION_MODEL=CBE_COLLISION_MODEL_BGK_ISOTROPIC) unless CBE_COLLISION_MODEL is set explicitly. Requires setting the run-time parameter CBECollisionCrossSection>0 (default 0, i.e. collisions OFF/no-op even with this flag compiled in).
+#CBE_INTEGRATOR_DUST            # evolve a grain velocity distribution with CBE drag/Lorentz sources and optional grain back-reaction/collisions, on either the own-particle or gas-anchored CBE carrier; implies CBE_INTEGRATOR_SECONDMOMENT and, when GRAIN_COLLISIONS covers Type 3, CBE_INTEGRATOR_COLLISIONS
 #CBE_INTEGRATOR_STRICT_FACE_SPD_GUARD  # additional (more expensive) guard strictly enforcing positive-definiteness of the reconstructed face-state stress tensor at every face, beyond the default realizability-repair operator. Safety/diagnostic option.
 #CBE_INTEGRATOR_OUTPUT_MOREINFO # output additional per-basis diagnostic information in snapshots (enables OUTPUT_ADDITIONAL_RUNINFO)
 #CBE_INTEGRATOR_OUTBUDGET_VERBOSE # per-basis outflow-budget ledger debug printf path (diagnostic only; verbose, not for production runs)
@@ -1692,6 +1693,8 @@ These flags implement a Lagrangian, finite-volume method for directly integratin
 **CBE\_INTEGRATOR\_RP\_GAUSSIAN**: Selects the exact one-sided Gaussian-basis Riemann flux solution for the inter-basis fluxes at each face, in place of the default compact-support ("top-hat") approximate solver. The top-hat solver truncates the flux exactly at the signal speed and is the current production default (better-behaved for e.g. long-term dynamical/orbital tests); the Gaussian solver is provided primarily for direct method comparison.
 
 **CBE\_INTEGRATOR\_COLLISIONS**: Adds an intra-cell (purely local, no inter-particle communication) collision operator that relaxes the basis mixture within each cell toward a more isotropic/thermalized state, allowing the same method to smoothly span the collisionless-to-strongly-collisional continuum (e.g. reproducing ordinary hydrodynamics in the strongly-collisional limit). Defaults to isotropic, elastic hard-sphere (BGK-type) relaxation if `CBE_COLLISION_MODEL` is not set explicitly to a different model. This flag only enables the operator's machinery -- it is a no-op (zero cross-section) until the run-time parameter `CBECollisionCrossSection` is set `>0` (see below).
+
+**CBE\_INTEGRATOR\_DUST**: Couples the CBE velocity distribution to the grain module, adding Epstein drag, optional Lorentz rotation, gas back-reaction, and local grain-grain collisions. It works with either own-particle CBE carriers or `CBE_INTEGRATOR_ON_GAS_MESH`, implies `CBE_INTEGRATOR_SECONDMOMENT`, and also implies `CBE_INTEGRATOR_COLLISIONS` when `GRAIN_COLLISIONS` covers Type 3.
 
 **CBE\_INTEGRATOR\_STRICT\_FACE\_SPD\_GUARD**: Optional, more expensive guard that strictly enforces symmetric positive-definiteness of the reconstructed face-state stress tensor at every face (beyond the realizability-repair operator that is always applied after each conservative update). Primarily a safety/diagnostic option for stress-testing new configurations.
 
@@ -4010,6 +4013,8 @@ Reminder, for a truly 'isothermal' test with sound speed unity, set `EOS_ENFORCE
     %-------------- Parameters for the Continuum Vlasov (CBE) integrator (CBE_INTEGRATOR on)
     CBEMassEffFloor          0.1   % floor fraction (of cell mass) below which a basis is exempted from the per-basis mass-flux timestep criterion, so near-empty placeholder/free-slot bases cannot force a pathologically small step
     CBECollisionCrossSection 0     % sigma/mu_p [cross-section per unit mass, code units], for the intra-cell CBE collision operator (CBE_INTEGRATOR_COLLISIONS on); 0 = disabled (no-op)
+    CBEGrainCrossSectionRenorm 1   % non-negative multiplier for the geometric hard-sphere cross-section of CBE dust collisions
+    CBEGrainRestitution      1     % CBE dust grain-grain coefficient of restitution in [0,1]; 1 = elastic
 
 **DarkEnergyConstantW**: If `GR_TABULATED_COSMOLOGY` is on, but none of the flags to actually read tabulated data are set (`GR_TABULATED_COSMOLOGY_W`, `GR_TABULATED_COSMOLOGY_H`, `GR_TABULATED_COSMOLOGY_G`), simple setting this parameter allows you to use an arbitrary constant (time-independent) value of the Dark Energy equation-of-state parameter "w". If the table is read, this will be ignored.
 
@@ -4038,6 +4043,10 @@ Reminder, for a truly 'isothermal' test with sound speed unity, set `EOS_ENFORCE
 **CBEMassEffFloor**: If `CBE_INTEGRATOR` is on, the floor fraction (of the total cell mass $m_{a}$) below which a basis' mass $m_{a,\alpha}$ is exempted from the per-basis mass-flux timestep criterion (see the method paper, \S~"Timestep Constraints"). Without this floor, a near-empty basis (e.g. an empty free slot, or one freshly reset by the realizability-repair operator) receiving a cell-scale flux would force a pathologically small timestep; the floor regularizes the effective mass used in that criterion to $m_{a,\alpha}^{\rm eff} = \max(m_{a,\alpha},\,{\tt CBEMassEffFloor}\times m_{a})$. Default `0.1` if not set in the parameterfile.
 
 **CBECollisionCrossSection**: If `CBE_INTEGRATOR_COLLISIONS` is on, this sets the intra-cell collision cross-section per unit (physical) particle mass, $\sigma/\mu_{p}$, in code units. This is the actual physical control for the collision operator: the flag alone only compiles in the machinery, and the operator is a no-op (zero collision rate) unless this parameter is set `>0`. Setting it to zero (the default) leaves the module compiled but inert.
+
+**CBEGrainCrossSectionRenorm**: With `CBE_INTEGRATOR_DUST` and `CBE_INTEGRATOR_COLLISIONS`, multiplies the geometric hard-sphere grain collision cross-section. It must be non-negative and defaults to `1`.
+
+**CBEGrainRestitution**: With `CBE_INTEGRATOR_DUST` and `CBE_INTEGRATOR_COLLISIONS`, sets the grain-grain coefficient of restitution. The allowed range is `0`--`1`; the default `1` gives elastic collisions, while smaller values cool velocity dispersion about the dust bulk velocity.
 
 
 

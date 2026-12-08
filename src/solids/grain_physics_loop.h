@@ -146,6 +146,9 @@ struct GrainBackrxSpec {
         a.local.Grain_DeltaMomentum = Pi.Grain_DeltaMomentum;
         a.local.Gas_Density         = Pi.Gas_Density;
         a.local.Grain_AccelTimeMin  = Pi.Grain_AccelTimeMin;
+#if defined(CBE_INTEGRATOR_DUST)
+        a.local.Grain_DeltaInternalEnergyDrag = Pi.Grain_DeltaInternalEnergyDrag;
+#endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
         for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) {
             a.local.Grain_DeltaVolatileMass[kv] = Pi.Grain_DeltaVolatileMass[kv];

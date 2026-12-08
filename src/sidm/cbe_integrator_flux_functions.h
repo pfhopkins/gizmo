@@ -21,6 +21,9 @@
 
 #include "../gravity/ags_functions.h"
 #include "cbe_integrator_functions.h"
+#ifdef CBE_INTEGRATOR_DUST
+#include "../solids/grain_helper_functions.h"
+#endif
 #include "../core/predict_functions.h"   /* Get_Particle_Expected_Area — geometric face-area cap */
 
 struct CbeFluxResult {
@@ -38,6 +41,7 @@ struct CbeFaceGeometry {
     double h_i, h_j;
     double V_i, V_j;
     CbeFaceMotionPolicy motion_policy;
+    double collision_sigma_over_mass;
 };
 
 struct CbeFaceReconstruction {
@@ -441,7 +445,7 @@ void cbe_evaluate_face_core(
     double w_c = 1.0;
     double Gc[CBE_INTEGRATOR_NMOMENTS]; for(int k=0;k<CBE_INTEGRATOR_NMOMENTS;k++) Gc[k]=0.0;
     double rho_i_cell = 0.0, rho_j_cell = 0.0;
-    if(All.CBECollisionCrossSection > 0) {
+    if(face.collision_sigma_over_mass > 0) {
         double pi[3]={0,0,0}, pj[3]={0,0,0}, Ti[3][3]={{0,0,0},{0,0,0},{0,0,0}}, Tj[3][3]={{0,0,0},{0,0,0},{0,0,0}};
         for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++) {
             if(Qface_i[m][0]>0) { rho_i_cell+=Qface_i[m][0];
@@ -472,7 +476,7 @@ void cbe_evaluate_face_core(
             double dx2=0; for(int k=0;k<3;k++) dx2+=face.dp[k]*face.dp[k];
             const double dx_phys = sqrt(dx2)*All.cf_atime;
             const double rho_avg = 0.5*(rho_i_cell+rho_j_cell);
-            w_c = exp(-dx_phys * rho_avg * All.CBECollisionCrossSection);
+            w_c = exp(-dx_phys * rho_avg * face.collision_sigma_over_mass);
         }
     }
 #endif
@@ -655,6 +659,16 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
     face.V_i = V_i;
     face.V_j = V_j;
     face.motion_policy = CBE_FACE_VEL_ROOT_SOLVE_ZERO_MASS;
+    face.collision_sigma_over_mass = 0;
+#ifdef CBE_INTEGRATOR_COLLISIONS
+    face.collision_sigma_over_mass = All.CBECollisionCrossSection;
+#if defined(CBE_INTEGRATOR_DUST)
+    if(IS_DUST_GRAIN(local.Type) && IS_DUST_GRAIN(P[j].Type))
+        face.collision_sigma_over_mass = 0.5 *
+            (grain_cross_section_per_unit_mass(local.Grain_Size, All.CBEGrainCrossSectionRenorm) +
+             grain_cross_section_per_unit_mass(P[j].Grain_Size, All.CBEGrainCrossSectionRenorm));
+#endif
+#endif
 
     double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
     double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
