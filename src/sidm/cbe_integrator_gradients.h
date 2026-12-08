@@ -65,7 +65,7 @@
 
 #include "../declarations/allvars.h"
 
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#if defined(CBE_INTEGRATOR_WITHGRADIENTS) && defined(CBE_INTEGRATOR_OWN_MESH)
 
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/mode_b_local_walker.h"
@@ -333,71 +333,6 @@ static void cbe_grad_lsq_pair_kernel_body(const CBEGradActiveState& active,
  * Caller takes min across (j, m); the limiter body is COMPONENT-SEPARATED:
  * one phi per slot per basis, NOT a single row-scalar.
  * ---------------------------------------------------------------------------- */
-KOKKOS_INLINE_FUNCTION
-static double cbe_bj_phi_pair_scaled(double dQ, double predicted, double scale,
-                                     double oppsign_tol = 0.0)
-{
-    if(!isfinite(dQ) || !isfinite(predicted) || !isfinite(scale)) return 0.0;
-    const double tol = fabs(scale) * 1e-14 + MIN_REAL_NUMBER;
-    /* Quiet-slot: predicted is below scale-relative roundoff → no constraint. */
-    if(fabs(predicted) <= tol) return 1.0;
-    /* Real-signal predicted but neighbor doesn't differ at this scale → overshoot → 0. */
-    if(fabs(dQ) <= tol) return 0.0;
-    const double ratio = dQ / predicted;
-    if(!isfinite(ratio)) return 0.0;
-    if(ratio < 0.0) {
-        /* Finite opposite-sign tolerance — a sign flip whose reconstructed jump
-         * |predicted| is small vs the local scale is safe to ignore (velocity:
-         * modest overshoot is physical). oppsign_tol=0 → hard clamp; ρ/S callers
-         * pass 0 so are unchanged, the v caller passes CBE_VOPPSIGN. */
-        if(oppsign_tol > 0.0 && fabs(predicted) < oppsign_tol * fabs(scale)) return 1.0;
-        return 0.0;
-    }
-    if(ratio > 1.0) return 1.0;
-    return ratio;
-}
-
-
-/* ----------------------------------------------------------------------------
- * S-block PSD trial-φ predicate and bisection (3D stress block). The
- * primitive-gradient limiter applies a single φ_S to the entire stress
- * block to preserve PSD as a tensor (mixing per-slot φ on off-diagonals
- * would move S_face off the PSD cone). 1D NMOMENTS=3 (scalar S_xx) gets
- * a closed-form positivity bound in the pair body without these helpers.
- * ---------------------------------------------------------------------------- */
-KOKKOS_INLINE_FUNCTION
-static bool cbe_S_psd_at_phi(const double S_i[3][3],
-                              const double S_delta[3][3],
-                              double phi)
-{
-    double S_face[3][3];
-    for(int a = 0; a < 3; a++)
-        for(int b = 0; b < 3; b++)
-            S_face[a][b] = S_i[a][b] + phi * S_delta[a][b];
-    return cbe_symNxN_active_principal_minors_nonneg(S_face, /*eps_tol=*/ 0.0);
-}
-
-KOKKOS_INLINE_FUNCTION
-static double cbe_S_psd_phi_bisect(const double S_i[3][3],
-                                    const double S_delta[3][3],
-                                    double phi_upper)
-{
-    if(!(phi_upper > 0)) return 0;
-    if(!cbe_S_psd_at_phi(S_i, S_delta, 0.0)) return 0;
-    if(cbe_S_psd_at_phi(S_i, S_delta, phi_upper)) return phi_upper;
-    double lo = 0;
-    double hi = phi_upper;
-    for(int it = 0; it < 60; it++) {
-        const double scale = DMAX(fabs(lo), fabs(hi));
-        if((hi - lo) <= 1e-14 + 1e-14 * scale) break;
-        const double mid = 0.5 * (lo + hi);
-        if(cbe_S_psd_at_phi(S_i, S_delta, mid)) lo = mid;
-        else                                    hi = mid;
-    }
-    return lo;
-}
-
-
 /* Pass-1 pair body — pairwise BJ-style conservative limiter. Reads
  * active.local.Gradients_CBE_basis_moments (by-value snapshot from
  * load_active — Mode-B-safe, NOT a peer-rank dereference). */
@@ -850,5 +785,5 @@ struct CBEGradSpec {
 /* Toplevel runner instantiation. Non-iterative form — paralleling DMGrad. */
 extern template void run_neighbor_loop<CBEGradSpec>(const neighbor_loop_args&);
 
-#endif /* CBE_INTEGRATOR_WITHGRADIENTS */
+#endif /* CBE_INTEGRATOR_WITHGRADIENTS && CBE_INTEGRATOR_OWN_MESH */
 #endif /* CBE_INTEGRATOR_GRADIENTS_H */

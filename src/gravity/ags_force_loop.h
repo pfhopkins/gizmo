@@ -136,7 +136,7 @@ struct AgsForceLocalIn {
     double AGS_Psi_Im; Vec3<double> AGS_Gradients_Psi_Im; Mat3<double> AGS_Gradients2_Psi_Im;
 #endif
 #endif
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     double CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
 #endif
 #if defined(CBE_INTEGRATOR_WITHGRADIENTS)
@@ -199,7 +199,7 @@ struct AgsForceOut {
     double AGS_Dt_Psi_Re, AGS_Dt_Psi_Im, AGS_Dt_Psi_Mass;
 #endif
 #endif
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     double AGS_vsig;              /* MAX-reduced */
     double CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
     double CBE_basis_out_rate_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];   /* outgoing-only piece (commit 1 infra; SUM-reduced) */
@@ -359,7 +359,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
         }
     }
 
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     {
         CbeFluxResult cbe_r = cbe_integrator_flux_compute_pair(
             local, j, P_base, kernel, accum, scalars.TimeBinActive);
@@ -572,7 +572,7 @@ struct AgsForceSpec {
         L.Mass             = dctx.P[i].Mass;
         L.AGS_KernelRadius = (double)dctx.P[i].AGS_KernelRadius;
         L.Pos              = a.pos;
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
         /* In a CBE build local.Vel IS the CBE bulk velocity; load the PREDICTED
          * (drifted) value so the flux reconstructs the cell at the substep time
          * rather than its stale begin-of-step state. DM_SIDM — the only other
@@ -608,7 +608,7 @@ struct AgsForceSpec {
             L.AGS_Gradients2_Psi_Im[a1][b] = dctx.P[i].AGS_Gradients2_Psi_Im[a1][b];
 #endif
 #endif
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
         /* Load PREDICTED moments (drifted to the substep time); the flux
          * reconstructs i's cell from these instead of the stale conserved row. */
         for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++)
@@ -732,7 +732,7 @@ struct AgsForceSpec {
         ACCUM_ADD(AGS_Dt_Psi_Mass)
 #endif
 #endif
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
         ACCUM_MAX(AGS_vsig)
         for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
             for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {

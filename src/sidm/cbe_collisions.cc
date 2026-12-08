@@ -28,17 +28,42 @@ void cbe_collision_parent_routine(void)
     if(!(sigma_over_mu > 0)) return;                             /* no-op if unset */
 
     for(int i : ActiveParticleList) {
-        if(!CBE_INTEGRATOR_DOES_TYPE(P[i].Type)) continue;
         if(!(P[i].Mass > 0)) continue;
 
         const double dt_phys = get_particle_timestep_in_physical(i, P);
         if(!(dt_phys > 0)) continue;
+#ifdef CBE_INTEGRATOR_OWN_MESH
+        bool use_own_mesh = CBE_INTEGRATOR_DOES_TYPE(P[i].Type);
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        use_own_mesh = use_own_mesh && P[i].Type != 0;
+#endif
+        if(use_own_mesh) {
         const double V_a = get_particle_volume_ags(i);
         if(!(V_a > 0)) continue;
 
         const double rho_phys = (P[i].Mass / V_a) * All.cf_a3inv;   /* physical density */
         cbe_collision_apply(P[i].CBE_basis_moments, rho_phys, sigma_over_mu,
                             All.cf_atime, dt_phys, CBE_COLLISION_MODEL);
+        }
+#endif
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        if(P[i].Type == 0 && CellP[i].Density > 0) {
+            double m_cbe = 0;
+            for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+                m_cbe += DMAX(CellP[i].CBE_basis_moments[kb][0], 0.0);
+            if(m_cbe > 0) {
+                const double V_com = P[i].Mass / CellP[i].Density;
+                const double rho_phys = m_cbe * All.cf_a3inv / V_com;
+                cbe_collision_apply(CellP[i].CBE_basis_moments, rho_phys,
+                                    sigma_over_mu, All.cf_atime, dt_phys,
+                                    CBE_COLLISION_MODEL);
+                for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+                    for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
+                        CellP[i].CBE_basis_moments_pred[kb][km] =
+                            CellP[i].CBE_basis_moments[kb][km];
+            }
+        }
+#endif
     }
 }
 

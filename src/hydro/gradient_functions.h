@@ -129,6 +129,10 @@ struct GasGraddata_in_
     MyFloat NV_DivVel;
 #endif
     struct Quantities_for_Gradients GQuant;
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    MyDouble CBE_basis_moments_pred[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
+#endif
 #ifdef TURB_DIFF_DYNAMIC
     MyDouble Norm_hat;
 #ifdef GALSF_SUBGRID_WINDS
@@ -141,6 +145,10 @@ struct GasGraddata_in_
 /* output struct: data accumulated across neighbor pairs */
 struct GasGraddata_out_
 {
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    MyDouble CBE_M[3][3];
+    MyDouble CBE_B[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
+#endif
 #if defined(KERNEL_CRK_FACES)
     MyDouble m0;
     MyDouble m1[3];

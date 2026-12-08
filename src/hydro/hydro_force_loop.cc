@@ -301,6 +301,14 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 
     CellP[i].HydroAccel       += out->Acc;
     CellP[i].DtInternalEnergy += out->DtInternalEnergy;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+        for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
+            CellP[i].CBE_basis_moments_dt[kb][km] += out->CBE_basis_moments_dt[kb][km];
+        CellP[i].CBE_basis_out_mass_dt[kb] += out->CBE_basis_out_mass_dt[kb];
+    }
+    CellP[i].CBE_MaxSignalVel = DMAX(CellP[i].CBE_MaxSignalVel, out->CBE_MaxSignalVel);
+#endif
 #ifdef GENERAL_RELATIVITY
     CellP[i].DtVolume += out->DtVolume;
 #endif
@@ -438,6 +446,13 @@ struct pre_hydro_force_ghost_payload {
     decltype(CellP[0].Gradients) Gradients;
     MyFloat MaxSignalVel;
     int     wakeup;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    MyDouble CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    MyDouble Gradients_CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
+    MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
+#endif
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     int     FlagForConstrainedGradients;
     Vec3<MyDouble> Face_Area;
@@ -500,6 +515,15 @@ static void pre_hydro_force_ghost_pack(int index, char *dst)
         p.Gradients    = CellP[index].Gradients;
         p.MaxSignalVel = CellP[index].MaxSignalVel;
         p.wakeup       = P[index].wakeup;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        p.CBE_MaxSignalVel = CellP[index].CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        memcpy(p.Gradients_CBE_basis_moments, CellP[index].Gradients_CBE_basis_moments,
+               sizeof(p.Gradients_CBE_basis_moments));
+        memcpy(p.Gradients_CBE_prev_rho, CellP[index].Gradients_CBE_prev_rho,
+               sizeof(p.Gradients_CBE_prev_rho));
+#endif
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
         p.FlagForConstrainedGradients = CellP[index].FlagForConstrainedGradients;
         p.Face_Area = CellP[index].Face_Area;
@@ -563,6 +587,15 @@ static void pre_hydro_force_ghost_unpack(int index, const char *src)
     CellP[index].Gradients    = p.Gradients;
     CellP[index].MaxSignalVel = p.MaxSignalVel;
     P[index].wakeup           = p.wakeup;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    CellP[index].CBE_MaxSignalVel = p.CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    memcpy(CellP[index].Gradients_CBE_basis_moments, p.Gradients_CBE_basis_moments,
+           sizeof(p.Gradients_CBE_basis_moments));
+    memcpy(CellP[index].Gradients_CBE_prev_rho, p.Gradients_CBE_prev_rho,
+           sizeof(p.Gradients_CBE_prev_rho));
+#endif
+#endif
 #ifdef MHD_CONSTRAINED_GRADIENT
     CellP[index].FlagForConstrainedGradients = p.FlagForConstrainedGradients;
     CellP[index].Face_Area = p.Face_Area;

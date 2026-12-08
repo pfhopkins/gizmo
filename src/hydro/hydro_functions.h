@@ -27,6 +27,12 @@
 
 #include "hydro_pair_types.h"
 #include "compute_finitevol_faces_functions.h"
+/* Pair-core adapters may perform the same wakeup atomics as the outer pair
+ * accumulator, so the portable operations must be visible before the core
+ * header is parsed. */
+#define HYDRO_ATOMIC_ADD(ptr, val) Kokkos::atomic_add(ptr, val)
+#define HYDRO_ATOMIC_STORE(ptr, val) Kokkos::atomic_store(ptr, val)
+#define HYDRO_ATOMIC_MAX(ptr, val) Kokkos::atomic_max(ptr, val)
 #include "hydro_core_meshless_functions.h"
 #include "hydro_core_sph_functions.h"
 #include "conduction_functions.h"
@@ -46,11 +52,6 @@
 
 /* Portable atomic operations: Kokkos atomics on GPU, direct write on CPU.
    On CPU the caller ensures thread safety via OpenMP atomics at a higher level. */
-#define HYDRO_ATOMIC_ADD(ptr, val) Kokkos::atomic_add(ptr, val)
-#define HYDRO_ATOMIC_STORE(ptr, val) Kokkos::atomic_store(ptr, val)
-#define HYDRO_ATOMIC_MAX(ptr, val) Kokkos::atomic_max(ptr, val)
-
-
 /* Row-invariant precomputation for active particle i (computed once per row,
  * reused across all neighbors j in hydro_accumulate_neighbor). */
 KOKKOS_INLINE_FUNCTION
@@ -396,7 +397,8 @@ void hydro_accumulate_neighbor(
                                          cr_pressure_j_ptr,
                                          Face_Area_Vec, Face_Area_Norm,
                                          face_vel_i, face_vel_j, face_area_dot_vel,
-                                         mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out, substep_mode);
+                                         mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out, substep_mode,
+                                         TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_arr);
     }
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_vsig) {*substep_vsig = kernel.vsig;}
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_geom) {

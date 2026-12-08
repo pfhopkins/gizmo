@@ -186,7 +186,7 @@ void AgsForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
     P[i].AGS_Dt_Psi_Mass += accum.AGS_Dt_Psi_Mass;
 #endif
 #endif
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     if(accum.AGS_vsig > P[i].AGS_vsig) P[i].AGS_vsig = accum.AGS_vsig;
     for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
         for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
@@ -239,7 +239,7 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(ags_force)
     GHOST_WRITEBACK_PARTICLE_ADD_VEC3(dp)
     GHOST_WRITEBACK_PARTICLE_ADD(NInteractions)
 #endif
-#if defined(DM_SIDM) || defined(CBE_INTEGRATOR)
+#if defined(DM_SIDM) || defined(CBE_INTEGRATOR_OWN_MESH)
     GHOST_WRITEBACK_PARTICLE_MAX(wakeup)
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
@@ -271,7 +271,7 @@ void AgsForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
         return;
     }
 #endif
-#if defined(DM_SIDM) || defined(CBE_INTEGRATOR)
+#if defined(DM_SIDM) || defined(CBE_INTEGRATOR_OWN_MESH)
     /* Pre-zero ghost P[j].wakeup BEFORE the bundle snapshot. Restores the
      * event semantics of the retired ghost_writeback_zero_agsforce: any
      * nonzero wakeup written by the pair body to an imported ghost ships
@@ -458,7 +458,7 @@ void AGSForce_calc(void)
             P[ii].AGS_Dt_Psi_Re = P[ii].AGS_Dt_Psi_Im = P[ii].AGS_Dt_Psi_Mass = 0;
 #endif
 #endif
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
             P[ii].AGS_vsig = 0;
             for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
                 for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
@@ -519,7 +519,7 @@ void AGSForce_calc(void)
 
     /* CBE post-tree-walk per-active finalization (legacy gravity/ags_rkern.cc:343-345).
        Active set is exactly ActiveParticleList — no extra gating; matches legacy. */
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
     cbe_postgravity_evaluate_gpu(P, ActiveParticleList.data(), (int)ActiveParticleList.size());
 #endif
 

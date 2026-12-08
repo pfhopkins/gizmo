@@ -25,6 +25,9 @@
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_* */
 #include "../mesh/ghost_exchange_functions.h" /* gx_pair_accept_wrap_and_test: the canonical pair accept */
 #include "../system/gpu_particles_arena.h"
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#include "../sidm/cbe_integrator_functions.h"
+#endif
 
 #include <vector>
 #include <set>
@@ -856,6 +859,20 @@ int split_particle_i(int i, int n_particles_split, double r_near)
     {
         /* set the pointers equal to one another -- all quantities get copied, we only have to modify what needs changing */
         CellP[j] = CellP[i];
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            CellP[j].CBE_basis_out_mass_dt[kb] = mass_of_new_particle * CellP[i].CBE_basis_out_mass_dt[kb];
+            CellP[i].CBE_basis_out_mass_dt[kb] -= CellP[j].CBE_basis_out_mass_dt[kb];
+            for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) {
+                CellP[j].CBE_basis_moments[kb][km] = mass_of_new_particle * CellP[i].CBE_basis_moments[kb][km];
+                CellP[i].CBE_basis_moments[kb][km] -= CellP[j].CBE_basis_moments[kb][km];
+                CellP[j].CBE_basis_moments_pred[kb][km] = CellP[j].CBE_basis_moments[kb][km];
+                CellP[i].CBE_basis_moments_pred[kb][km] = CellP[i].CBE_basis_moments[kb][km];
+                CellP[j].CBE_basis_moments_dt[kb][km] = mass_of_new_particle * CellP[i].CBE_basis_moments_dt[kb][km];
+                CellP[i].CBE_basis_moments_dt[kb][km] -= CellP[j].CBE_basis_moments_dt[kb][km];
+            }
+        }
+#endif
         //memcpy(CellP[j],CellP[i],sizeof(struct gas_cell_data)); // safer copy to make sure we don't just end up with a pointer re-direct
         /* boost the condition number to be conservative, so we don't trigger madness in the kernel */
         CellP[i].ConditionNumber *= 10.0;
@@ -1570,6 +1587,34 @@ int merge_particles_ij(int i, int j, double target_share)
 #endif
     
     /* finally zero out the particle mass so it will be deleted */
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    {
+        double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+        double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+        cbe_build_flux_frame_Q_from_canonical_moments(CellP[i].CBE_basis_moments,
+                                                       volume_before_merger_i,
+                                                       All.cf_a3inv, All.cf_atime, Q_i);
+        cbe_build_flux_frame_Q_from_canonical_moments(CellP[j].CBE_basis_moments,
+                                                       volume_before_merger_j,
+                                                       All.cf_a3inv, All.cf_atime, Q_j);
+        int match_i_to_j[CBE_INTEGRATOR_NBASIS];
+        const double vface[3] = {0,0,0};
+        cbe_build_pair_matching(Q_i, Q_j, match_i_to_j, (int *)0,
+                                (int *)0, (const double *)0, (const double *)0, vface);
+        for(int b = 0; b < CBE_INTEGRATOR_NBASIS; b++) {
+            const int match = match_i_to_j[b];
+            for(int m = 0; m < CBE_INTEGRATOR_NMOMENTS; m++) {
+                CellP[j].CBE_basis_moments[match][m] += CellP[i].CBE_basis_moments[b][m];
+                CellP[j].CBE_basis_moments_dt[match][m] += CellP[i].CBE_basis_moments_dt[b][m];
+            }
+            CellP[j].CBE_basis_out_mass_dt[match] += CellP[i].CBE_basis_out_mass_dt[b];
+        }
+        cbe_repair_absolute_basis_states(CellP[j].CBE_basis_moments,
+                                         All.CBEMassEffFloor);
+        cbe_sync_gas_pred_to_conserved(CellP[j]);
+        cbe_on_gas_cell_destroy(i);
+    }
+#endif
     P[i].Mass = 0; CellP[i].Mass = P[i].Mass;
     P[j].Mass = mtot; CellP[j].Mass = P[j].Mass;
     /* momentum shift for passing to tree (so we know how to move it) */

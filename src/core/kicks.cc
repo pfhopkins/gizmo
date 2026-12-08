@@ -15,6 +15,9 @@
 #ifdef CBE_INTEGRATOR
 #include "../sidm/sidm_gpu_decls.h"
 #endif
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#include "../sidm/cbe_integrator_functions.h"
+#endif
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
 #include "../hydro/nonideal_mhd_functions.h"
 #endif
@@ -75,7 +78,7 @@ void do_first_halfstep_kick(void)
             }
         }
     } // for(i = 0; i < NumPart; i++) //
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     {
         int n = (int)ActiveParticleList.size();
         int    *cbe_active = (int *)   mymalloc("cbe_kick_idx", (n>0?n:1)*sizeof(int));
@@ -100,7 +103,7 @@ void do_second_halfstep_kick(void)
 {
     int i; integertime ti_step, tstart=0, tend=0;
 
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Palindromic operator split: kick1 is gravity->CBE; kick2 is CBE->gravity,
      * so the full step is G C | C G — symmetric in the gravity/CBE coupling
      * (2nd-order split instead of 1st). Run the CBE kick BEFORE BOTH gravity
@@ -160,7 +163,7 @@ void do_second_halfstep_kick(void)
             }
         }
     } // for(i = 0; i < NumPart; i++) //
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     /* Resync predicted CBE state to conserved AFTER the gravity half-kick. The
      * CBE kick (above, before gravity) reset pred=conserved in the pre-gravity
      * frame; gravity has since advanced pi.Vel, so without this the predicted
@@ -171,7 +174,6 @@ void do_second_halfstep_kick(void)
         if(P[i].Mass > 0 && CBE_INTEGRATOR_DOES_TYPE(P[i].Type)) cbe_sync_pred_to_conserved(i);
     }
 #endif
-
 #ifdef TURB_DRIVING
     do_turb_driving_step_second_half();
 #endif
@@ -273,6 +275,12 @@ void apply_long_range_kick(integertime tstart, integertime tend)
         if(P[i].Mass > 0)
         {
             Vec3<double> dvel = P[i].GravPM * dt_gravkick; /* do the kick, only collisionless particles */
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            if(P[i].Type == 0) {
+                const double dw_pm[3] = {dvel[0], dvel[1], dvel[2]};
+                cbe_boost_gas_cell_moments(CellP[i], dw_pm);
+            }
+#endif
             P[i].Vel += dvel;
             P[i].dp += dvel * P[i].Mass;
         }
@@ -331,6 +339,20 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         
         if(P[i].Type==0)
         {
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            if(mode == 1)
+                do_cbe_drift_kick_gas_kernel(CellP[i], dt_hydrokick,
+                                              All.CBEMassEffFloor);
+            const double dw[3] = {P[i].GravAccel[0] * dt_gravkick,
+                                  P[i].GravAccel[1] * dt_gravkick,
+                                  P[i].GravAccel[2] * dt_gravkick};
+            cbe_boost_gas_cell_moments(CellP[i], dw);
+            if(mode == 0)
+                do_cbe_drift_kick_gas_kernel(CellP[i], dt_hydrokick,
+                                              All.CBEMassEffFloor);
+            else
+                cbe_sync_gas_pred_to_conserved(CellP[i]);
+#endif
             Vec3<double> grav_acc; double dEnt_Gravity = 0;
             grav_acc = P[i].GravAccel * All.cf_a2inv;
 #ifdef PMGRID

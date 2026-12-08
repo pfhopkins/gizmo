@@ -1712,6 +1712,9 @@ void special_rt_feedback_injection(void);
 
 #ifdef CBE_INTEGRATOR
 void do_cbe_initialization(void);
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+void cbe_on_gas_cell_destroy(int i);
+#endif
 void do_cbe_predict_drift(int i, double dt_drift, double dt_gravkick, double dt_gravkick_pm);
 void cbe_particle_moment_accel(int i, double a_out[3]); /* strongest-basis dv/dt for the accel timestep */
 void cbe_collision_parent_routine(void); /* operator-split intra-cell CBE collision operators (no-op unless CBE_INTEGRATOR_COLLISIONS + cross-section>0) */

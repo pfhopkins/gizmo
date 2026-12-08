@@ -479,6 +479,14 @@ void hydro_force_initial_operations_preloop(void)
         if(P[i].Type==0)
         {
             CellP[i].MaxSignalVel = MIN_REAL_NUMBER;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            CellP[i].CBE_MaxSignalVel = 0;
+            for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+                CellP[i].CBE_basis_out_mass_dt[kb] = 0;
+                for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
+                    CellP[i].CBE_basis_moments_dt[kb][km] = 0;
+            }
+#endif
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
             {   /* the face fluxes must see the evolved non-ideal field relaxed toward the current from THIS step's gradients, as the
                    standard solver uses them: the drift predicted it with the previous step's gradients, which lags the non-ideal

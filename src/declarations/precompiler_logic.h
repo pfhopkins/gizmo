@@ -197,7 +197,31 @@
 #error "HYDRO_MULTIFLUID_DM_COOLING requires HYDRO_MULTIFLUID_DM and COOLING."
 #endif
 
-#if defined(CBE_INTEGRATOR) || defined(DM_FUZZY)
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR)
+#error "CBE_INTEGRATOR_ON_GAS_MESH requires CBE_INTEGRATOR."
+#endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && (defined(HYDRO_SPH) || defined(GR_HYDRO))
+#error "CBE_INTEGRATOR_ON_GAS_MESH requires Newtonian meshless finite-volume hydro."
+#endif
+
+#if defined(CBE_INTEGRATOR)
+#ifndef CBE_INTEGRATOR_PARTICLETYPES
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#define CBE_INTEGRATOR_PARTICLETYPES 1
+#else
+#define CBE_INTEGRATOR_PARTICLETYPES 2
+#endif
+#endif
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#if ((CBE_INTEGRATOR_PARTICLETYPES & ~1) != 0)
+#define CBE_INTEGRATOR_OWN_MESH
+#endif
+#elif (CBE_INTEGRATOR_PARTICLETYPES != 0)
+#define CBE_INTEGRATOR_OWN_MESH
+#endif
+#endif
+
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(DM_FUZZY)
 #define AGS_FACE_CALCULATION_IS_ACTIVE
 #endif
 
@@ -209,11 +233,12 @@
 #if defined(CBE_INTEGRATOR_OUTPUT_MOREINFO) && !defined(OUTPUT_ADDITIONAL_RUNINFO)
 #define OUTPUT_ADDITIONAL_RUNINFO
 #endif
-#ifndef CBE_INTEGRATOR_PARTICLETYPES
-#define CBE_INTEGRATOR_PARTICLETYPES 2 /* Particle types carrying a CBE moment distribution (bitmask over Type; default type = 1 */
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#define CBE_INTEGRATOR_DOES_TYPE(t) (((1<<(t)) & ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)) != 0)
+#else
+#define CBE_INTEGRATOR_DOES_TYPE(t) (((1<<(t)) & (CBE_INTEGRATOR_PARTICLETYPES)) != 0)
 #endif
-#define CBE_INTEGRATOR_DOES_TYPE(t) (((1<<(t)) & (CBE_INTEGRATOR_PARTICLETYPES)) != 0) /* macro for utility purposes */
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS) && !defined(DM_SIDM)
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS) && !defined(DM_SIDM)
 #define CBE_NEIGHBOUR_CORRIDOR /* CBEGrad's two passes and AGSForce share one ghost import and one neighbour list per subgroup (sidm/cbe_integrator_gradients.cc); SIDM types never carry CBE, so a DM_SIDM build keeps the separate searches */
 #endif
 /* CBE collision operators: each can be given a different numerical code to check against in the subroutines employing them */
@@ -223,8 +248,8 @@
 #define CBE_COLLISION_MODEL CBE_COLLISION_MODEL_BGK_ISOTROPIC
 #endif
 #endif
-#if !defined(ADAPTIVE_GRAVSOFT_FORALL) && !defined(SELFGRAVITY_OFF)
-#define ADAPTIVE_GRAVSOFT_FORALL CBE_INTEGRATOR_PARTICLETYPES /* for self-gravity, gravsoft should be adaptive and match the same types */
+#if defined(CBE_INTEGRATOR_OWN_MESH) && !defined(ADAPTIVE_GRAVSOFT_FORALL) && !defined(SELFGRAVITY_OFF)
+#define ADAPTIVE_GRAVSOFT_FORALL ((CBE_INTEGRATOR_PARTICLETYPES) & ~1) /* only the independent non-gas CBE mesh needs AGS */
 #endif
 /* define the moment number. for now implemented is a 10-moment scheme, will expand to 13-moment */
 #ifdef CBE_INTEGRATOR_SECONDMOMENT
@@ -269,7 +294,7 @@
 #endif
 #endif
 
-#if defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(CBE_INTEGRATOR) || defined(DM_FUZZY) || defined(AGS_FACE_CALCULATION_IS_ACTIVE) || defined(DM_SIDM)
+#if defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(DM_FUZZY) || defined(AGS_FACE_CALCULATION_IS_ACTIVE) || defined(DM_SIDM)
 #define AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
 #endif
 
@@ -283,7 +308,7 @@
    loop that CBE / fuzzy DM / SIDM already run over these elements has. Without such a loop, averaging is used. */
 #if defined(ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING)
 #define AGS_ZETA_IN_DENSITY
-#elif defined(CBE_INTEGRATOR) || defined(DM_FUZZY) || defined(DM_SIDM)
+#elif defined(CBE_INTEGRATOR_OWN_MESH) || defined(DM_FUZZY) || defined(DM_SIDM)
 #define AGS_ZETA_IN_FORCE
 #else
 #define AGS_ZETA_IN_DENSITY

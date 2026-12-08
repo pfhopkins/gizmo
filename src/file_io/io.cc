@@ -283,6 +283,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 {
     int n, k, pindex;
     MyOutputFloat *fp;
+    double *dp;
     MyOutputPosFloat *fp_pos;
     MyIDType *ip;
     int *ip_int;
@@ -298,6 +299,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
 
     fp = (MyOutputFloat *) CommBuffer;
+    dp = (double *) CommBuffer;
     fp_single = (float *) CommBuffer;
     fp_pos = (MyOutputPosFloat *) CommBuffer;
     ip = (MyIDType *) CommBuffer;
@@ -1678,7 +1680,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_CBE_MOMENTS:
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
             for(n = 0; n < pc; pindex++)
             {
                 if(P[pindex].Type == type)
@@ -1695,6 +1697,19 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
                     n++;
                 }
             }
+#endif
+            break;
+
+        case IO_CBE_GAS_MOMENTS:
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    for(k = 0; k < CBE_INTEGRATOR_NBASIS; k++)
+                        for(int kf = 0; kf < CBE_INTEGRATOR_NMOMENTS; kf++)
+                            *dp++ = (double) CellP[pindex].CBE_basis_moments[k][kf];
+                    n++;
+                }
 #endif
             break;
 
@@ -2167,6 +2182,7 @@ static size_t binary_input_float_bytes(enum iofields blocknr) /* element width o
 {
     if(blocknr == IO_POS) {return sizeof(MyInputPosFloat);}
     if(blocknr == IO_DAMAGE_POROSITY_FLAWSPERMASS) {return sizeof(double);} /* a fixed per-element value: always double, so it round-trips exactly */
+    if(blocknr == IO_CBE_GAS_MOMENTS) {return sizeof(double);}
     return sizeof(MyInputFloat);
 }
 size_t get_input_float_bytes(enum iofields blocknr)
@@ -2526,11 +2542,17 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
             break;
 
         case IO_CBE_MOMENTS:
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
             if(mode)
                 bytes_per_blockelement = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS) * sizeof(MyInputFloat);
             else
                 bytes_per_blockelement = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS) * sizeof(MyOutputFloat);
+            break;
+#endif
+
+        case IO_CBE_GAS_MOMENTS:
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            bytes_per_blockelement = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS) * sizeof(double);
             break;
 #endif
 
@@ -2613,6 +2635,9 @@ int get_datatype_in_block(enum iofields blocknr)
 
         case IO_DAMAGE_POROSITY_FLAWSPERMASS:
             typekey = 3;		/* double, whatever the output precision */
+            break;
+        case IO_CBE_GAS_MOMENTS:
+            typekey = 3;
             break;
             
         default:
@@ -2787,7 +2812,13 @@ int get_values_per_blockelement(enum iofields blocknr)
             break;
 
         case IO_CBE_MOMENTS:
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
+            values = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS);
+#endif
+            break;
+
+        case IO_CBE_GAS_MOMENTS:
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
             values = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS);
 #endif
             break;
@@ -2957,6 +2988,11 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
         case IO_FLUIDTYPE:
             return nall;
             break;
+
+        case IO_CBE_GAS_MOMENTS:
+            for(i = 0; i < 6; i++) typelist[i] = 0;
+            typelist[0] = (ngas > 0);
+            return ngas;
 
         case IO_MASS:
             for(i = 0; i < 6; i++)
@@ -3798,7 +3834,13 @@ int blockpresent(enum iofields blocknr)
 #endif
 
         case IO_CBE_MOMENTS:
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
+            return 1;
+#endif
+            break;
+
+        case IO_CBE_GAS_MOMENTS:
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
             return 1;
 #endif
             break;
@@ -4250,6 +4292,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
             break;
         case IO_CBE_MOMENTS:
             strncpy(label, "VMOM", 4);
+            break;
+        case IO_CBE_GAS_MOMENTS:
+            strncpy(label, "CBGM", 4);
             break;
         case IO_EOSCOMP:
             strncpy(label, "COMP", 4);
@@ -4737,6 +4782,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             break;
         case IO_CBE_MOMENTS:
             strcpy(buf, "VlasovMoments");
+            break;
+        case IO_CBE_GAS_MOMENTS:
+            strcpy(buf, "CBEMoments");
             break;
         case IO_EOSCOMP:
             strcpy(buf, "CompositionType");

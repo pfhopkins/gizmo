@@ -241,7 +241,7 @@ void compute_additional_forces_for_all_particles(void)
 #if defined(DM_FUZZY)
     DMGrad_gradient_calc();
 #endif
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
     /* Persistent CBE basis-moment gradients refreshed for AGSForce-active
      * particles each call; inactive particles retain prior-step gradients
      * (hydro semantics). Independent of DMGrad_gradient_calc (different
@@ -251,7 +251,7 @@ void compute_additional_forces_for_all_particles(void)
 #endif
     CBEGrad_gradient_calc();
 #endif
-#if defined(DM_FUZZY) || defined(CBE_INTEGRATOR) || defined(DM_SIDM)
+#if defined(DM_FUZZY) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(DM_SIDM)
     AGSForce_calc();
 #endif
 #if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
