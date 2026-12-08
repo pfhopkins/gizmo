@@ -391,14 +391,32 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
             if(mode == 1)
                 do_cbe_drift_kick_gas_kernel(CellP[i], dt_hydrokick,
+#ifdef CBE_INTEGRATOR_DUST
+                                              All.CBEMassEffFloor, &P[i].Grain_Size,
+                                              All.Grain_Size_Min
+#ifdef GRAIN_EVOLUTION
+                                              , P[i].Composition
+#endif
+                                              );
+#else
                                               All.CBEMassEffFloor);
+#endif
             const double dw[3] = {P[i].GravAccel[0] * dt_gravkick,
                                   P[i].GravAccel[1] * dt_gravkick,
                                   P[i].GravAccel[2] * dt_gravkick};
             cbe_boost_gas_cell_moments(CellP[i], dw);
             if(mode == 0)
                 do_cbe_drift_kick_gas_kernel(CellP[i], dt_hydrokick,
+#ifdef CBE_INTEGRATOR_DUST
+                                              All.CBEMassEffFloor, &P[i].Grain_Size,
+                                              All.Grain_Size_Min
+#ifdef GRAIN_EVOLUTION
+                                              , P[i].Composition
+#endif
+                                              );
+#else
                                               All.CBEMassEffFloor);
+#endif
             else
                 cbe_sync_gas_pred_to_conserved(CellP[i]);
 #endif

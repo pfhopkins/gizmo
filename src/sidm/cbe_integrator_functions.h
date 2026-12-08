@@ -2688,6 +2688,12 @@ KOKKOS_INLINE_FUNCTION
 void cbe_zero_gas_cell_state(struct gas_cell_data &cell)
 {
     cell.CBE_MaxSignalVel = 0;
+#ifdef CBE_INTEGRATOR_DUST
+    cell.CBE_GrainNumber = cell.CBE_GrainNumber_dt = 0;
+#ifdef GRAIN_EVOLUTION
+    for(int s=0;s<GRAIN_NUM_SPECIES;s++) cell.CBE_DustSpeciesMass[s]=cell.CBE_DustSpeciesMass_dt[s]=0;
+#endif
+#endif
     cbe_zero_gas_cell_moments(cell);
     for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
         cell.CBE_basis_out_mass_dt[kb] = 0;
@@ -2706,7 +2712,8 @@ void cbe_zero_gas_cell_state(struct gas_cell_data &cell)
 
 KOKKOS_INLINE_FUNCTION
 void do_cbe_drift_kick_gas_kernel(struct gas_cell_data &cell, double dt,
-                                  double meff_floor_frac)
+                                  double meff_floor_frac, MyFloat *grain_size=0,
+                                  double grain_size_min=0, MyFloat *grain_composition=0)
 {
     double m_cbe = 0;
     for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
@@ -2715,10 +2722,44 @@ void do_cbe_drift_kick_gas_kernel(struct gas_cell_data &cell, double dt,
         m_cbe += cell.CBE_basis_moments[kb][0];
     }
     if(!(m_cbe > 0) || !isfinite(m_cbe)) {
+#ifdef CBE_INTEGRATOR_DUST
+        if(grain_size) {
+            cell.CBE_GrainNumber=0;
+#ifdef GRAIN_EVOLUTION
+            for(int s=0;s<GRAIN_NUM_SPECIES;s++) cell.CBE_DustSpeciesMass[s]=0;
+#endif
+        }
+#endif
         cbe_zero_gas_cell_moments(cell);
         return;
     }
     cbe_repair_absolute_basis_states(cell.CBE_basis_moments, meff_floor_frac);
+#ifdef CBE_INTEGRATOR_DUST
+    if(grain_size) {
+        cell.CBE_GrainNumber += dt*cell.CBE_GrainNumber_dt;
+#ifdef GRAIN_EVOLUTION
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) cell.CBE_DustSpeciesMass[s] += dt*cell.CBE_DustSpeciesMass_dt[s];
+#endif
+        if(cell.CBE_GrainNumber > 0 && m_cbe > 0) {
+            double recovered = pow(m_cbe/cell.CBE_GrainNumber,1.0/3.0);
+            *grain_size = (MyFloat)DMAX(grain_size_min,recovered);
+        } else if(m_cbe > 0) {
+            *grain_size = (MyFloat)DMAX(grain_size_min,*grain_size);
+            cell.CBE_GrainNumber = m_cbe/((*grain_size)*(*grain_size)*(*grain_size));
+        }
+#ifdef GRAIN_EVOLUTION
+        if(m_cbe > 0) {
+            double species_sum=0;
+            for(int s=0;s<GRAIN_NUM_SPECIES;s++) {cell.CBE_DustSpeciesMass[s]=DMAX(0.0,cell.CBE_DustSpeciesMass[s]); species_sum+=cell.CBE_DustSpeciesMass[s];}
+            if(species_sum>0) for(int s=0;s<GRAIN_NUM_SPECIES;s++) cell.CBE_DustSpeciesMass[s]*=m_cbe/species_sum;
+            if(grain_composition && species_sum>0)
+                for(int s=0;s<GRAIN_NUM_SPECIES;s++) grain_composition[s]=(MyFloat)(cell.CBE_DustSpeciesMass[s]/m_cbe);
+        }
+#endif
+    }
+#else
+    (void)grain_size; (void)grain_size_min; (void)grain_composition;
+#endif
     for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
         for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
             cell.CBE_basis_moments_pred[kb][km] = cell.CBE_basis_moments[kb][km];

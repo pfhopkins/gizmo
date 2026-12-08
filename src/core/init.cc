@@ -397,8 +397,36 @@ void init(void)
         P[i].IMF_WeightedMeanStellarFormationTime = P[i].StellarAge; /* not kept in snapshots, but sets the age used for all stellar feedback: start from the formation time of the particle */
 #endif
         
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        if(P[i].Type == 0)
+        {
+            if(!(isfinite(P[i].Grain_Size) && P[i].Grain_Size > 0))
+                P[i].Grain_Size = All.Grain_Size_Min;
+#ifdef GRAIN_EVOLUTION
+            double grain_composition_sum = 0;
+            int grain_composition_valid = 1;
+            for(int s = 0; s < GRAIN_NUM_SPECIES; s++) {
+                if(!isfinite(P[i].Composition[s]) || P[i].Composition[s] < 0)
+                    grain_composition_valid = 0;
+                grain_composition_sum += P[i].Composition[s];
+            }
+            if(!grain_composition_valid || !(grain_composition_sum > 0)) {
+                for(int s = 0; s < GRAIN_NUM_SPECIES; s++) P[i].Composition[s] = 0;
+                P[i].Composition[0] = 1; /* refractory silicate default */
+            } else {
+                for(int s = 0; s < GRAIN_NUM_SPECIES; s++)
+                    P[i].Composition[s] /= grain_composition_sum;
+            }
+#endif
+        }
+#endif
+
 #ifdef GRAIN_FLUID
-        if((RestartFlag == 0) && ((1 << P[i].Type) & (GRAIN_PTYPES)))
+        if((RestartFlag == 0) && ((1 << P[i].Type) & (GRAIN_PTYPES))
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+           && P[i].Type != 0
+#endif
+          )
         {
             int grain_subtype = 1; P[i].Grain_Size = 0; /* default assumption about particulate sub-type for operations below */
 #if defined(PIC_MHD)
@@ -1075,6 +1103,22 @@ void init(void)
 #endif
 #ifdef CBE_INTEGRATOR
     do_cbe_initialization();
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int i=0;i<N_gas;i++) {
+        double cbe_dust_mass = 0;
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+            cbe_dust_mass += DMAX(CellP[i].CBE_basis_moments[kb][0],0.0);
+        const double grain_size = (P[i].Grain_Size > 0) ? P[i].Grain_Size : All.Grain_Size_Min;
+        CellP[i].CBE_GrainNumber = cbe_dust_mass/(grain_size*grain_size*grain_size);
+        CellP[i].CBE_GrainNumber_dt = 0;
+#ifdef GRAIN_EVOLUTION
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+            CellP[i].CBE_DustSpeciesMass[s] = cbe_dust_mass*P[i].Composition[s];
+            CellP[i].CBE_DustSpeciesMass_dt[s] = 0;
+        }
+#endif
+    }
+#endif
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
     for(int i=0;i<N_gas;i++) {
         for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {

@@ -54,8 +54,15 @@ void cbe_collision_parent_routine(void)
 #endif
         if(!(sigma_over_mu>0)) continue;
         const double rho_phys = (collision_mass / V_a) * All.cf_a3inv;
-        cbe_collision_apply(P[i].CBE_basis_moments, rho_phys, sigma_over_mu,
-                            All.cf_atime, dt_phys, CBE_COLLISION_MODEL,restitution);
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
+        if(dust_carrier) {
+            P[i].Grain_Size=(MyFloat)cbe_grain_evolution_collision_step(P[i].CBE_basis_moments,
+                rho_phys,P[i].Grain_Size,All.CBEGrainCrossSectionRenorm,All.cf_atime,
+                dt_phys,All.Grain_Size_Min,CBE_COLLISION_MODEL,restitution);
+        } else
+#endif
+            cbe_collision_apply(P[i].CBE_basis_moments, rho_phys, sigma_over_mu,
+                                All.cf_atime, dt_phys, CBE_COLLISION_MODEL,restitution);
         }
 #endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
@@ -68,7 +75,7 @@ void cbe_collision_parent_routine(void)
                 const double rho_phys = m_cbe * All.cf_a3inv / V_com;
                 const double sigma_over_mu=
 #ifdef CBE_INTEGRATOR_DUST
-                    grain_cross_section_per_unit_mass(All.Grain_Size_Min,
+                    grain_cross_section_per_unit_mass((P[i].Grain_Size>0)?P[i].Grain_Size:All.Grain_Size_Min,
                                                       All.CBEGrainCrossSectionRenorm);
 #else
                     All.CBECollisionCrossSection;
@@ -80,9 +87,16 @@ void cbe_collision_parent_routine(void)
 #else
                     1.0;
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
+                P[i].Grain_Size=(MyFloat)cbe_grain_evolution_collision_step(CellP[i].CBE_basis_moments,
+                    rho_phys,P[i].Grain_Size,All.CBEGrainCrossSectionRenorm,All.cf_atime,
+                    dt_phys,All.Grain_Size_Min,CBE_COLLISION_MODEL,restitution);
+                CellP[i].CBE_GrainNumber=m_cbe/(P[i].Grain_Size*P[i].Grain_Size*P[i].Grain_Size);
+#else
                 cbe_collision_apply(CellP[i].CBE_basis_moments, rho_phys,
                                     sigma_over_mu, All.cf_atime, dt_phys,
                                     CBE_COLLISION_MODEL,restitution);
+#endif
                 for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
                     for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
                         CellP[i].CBE_basis_moments_pred[kb][km] =

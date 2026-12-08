@@ -140,7 +140,11 @@ SidmScatterResult sidm_core_flux_compute_pair(
      * machinery already handles "does a collision fire" via the prob
      * gate; this resolver decides what HAPPENS to grain mass + size when
      * a collision fires, by comparing |dv| to per-species thresholds. */
-    grain_evolution_resolve_pairwise(local, j, P, dv_local, out);
+    volatile int cbe_dust_neighbor = 0;
+#ifdef CBE_INTEGRATOR_DUST
+    cbe_dust_neighbor = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[j].Type);
+#endif
+    if(!cbe_dust_neighbor) grain_evolution_resolve_pairwise(local, j, P, dv_local, out);
 #endif
 #else
     (void)local; (void)j; (void)P; (void)kernel; (void)out;

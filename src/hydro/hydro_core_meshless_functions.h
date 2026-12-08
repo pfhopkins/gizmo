@@ -183,8 +183,11 @@ void hydro_core_meshless_compute_pair(
         face.psi_i = face.psi_j = 0.5;
         face.motion_policy = CBE_FACE_VEL_PRESCRIBED;
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_COLLISIONS)
-        face.collision_sigma_over_mass = grain_cross_section_per_unit_mass(All.Grain_Size_Min,
-                                                                           All.CBEGrainCrossSectionRenorm);
+        const double grain_size_i = (local.CBE_GrainSize > 0) ? local.CBE_GrainSize : All.Grain_Size_Min;
+        const double grain_size_j = (P[j].Grain_Size > 0) ? P[j].Grain_Size : All.Grain_Size_Min;
+        face.collision_sigma_over_mass = 0.5 *
+            (grain_cross_section_per_unit_mass(grain_size_i, All.CBEGrainCrossSectionRenorm) +
+             grain_cross_section_per_unit_mass(grain_size_j, All.CBEGrainCrossSectionRenorm));
 #elif defined(CBE_INTEGRATOR_COLLISIONS)
         face.collision_sigma_over_mass = All.CBECollisionCrossSection;
 #else
@@ -214,9 +217,10 @@ void hydro_core_meshless_compute_pair(
 #endif
 
         double physical_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS] = {};
+        double face_out_mass_dt[CBE_INTEGRATOR_NBASIS] = {};
         CbeFaceFluxOut cbe_out = {};
         cbe_out.moments_dt = physical_dt;
-        cbe_out.out_mass_dt = out.CBE_basis_out_mass_dt;
+        cbe_out.out_mass_dt = face_out_mass_dt;
         cbe_out.max_vsig = &out.CBE_MaxSignalVel;
         const double neighbor_max_vsig = DMAX(CellP[j].CBE_MaxSignalVel,
                                                CellP[j].MaxSignalVel);
@@ -226,7 +230,22 @@ void hydro_core_meshless_compute_pair(
 
         const double a = All.cf_atime;
         for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            out.CBE_basis_out_mass_dt[kb] += face_out_mass_dt[kb];
             out.CBE_basis_moments_dt[kb][0] += physical_dt[kb][0];
+#ifdef CBE_INTEGRATOR_DUST
+            const double mass_out = DMAX(0.0,face_out_mass_dt[kb]);
+            const double mass_in = DMAX(0.0,physical_dt[kb][0]+mass_out);
+            const double size_in = (P[j].Grain_Size > 0) ? P[j].Grain_Size : All.Grain_Size_Min;
+            const double size_out = (local.CBE_GrainSize > 0) ? local.CBE_GrainSize : All.Grain_Size_Min;
+            out.CBE_GrainNumber_dt += mass_in/(size_in*size_in*size_in)
+                                           - mass_out/(size_out*size_out*size_out);
+#ifdef GRAIN_EVOLUTION
+            for(int gs=0;gs<GRAIN_NUM_SPECIES;gs++) {
+                out.CBE_DustSpeciesMass_dt[gs] += mass_in*P[j].Composition[gs]
+                                                   - mass_out*local.CBE_DustComposition[gs];
+            }
+#endif
+#endif
             for(int kd = 0; kd < NUMDIMS; kd++)
                 cbe_basis_p_a(out.CBE_basis_moments_dt[kb], kd,
                               a * cbe_basis_p_r(physical_dt[kb], kd));
