@@ -6,18 +6,19 @@
 # records the commit, where the files came from and the content hash of every file; GIZMO prints that commit and checks the
 # files against those hashes at startup. Run it where you build, before any run: GIZMO itself never builds or fetches tables.
 #   get_stella_tables.sh [--latest] [--update] [PREFIX]
-#   (no option)          install the pinned commit unless PREFIX already holds it
-#   --latest             the newest commit of STELLA_TABLES_BRANCH (default main) instead of the pin; an install of an older
-#                        commit is only reported, not replaced, unless --update is given too
-#   --update             with --latest: replace an older install (the old one is kept as PREFIX.prev); a run keeps the tables
+#   (no option)          install the pinned commit into an empty PREFIX; a PREFIX holding another commit is only reported
+#   --latest             the newest commit of STELLA_TABLES_BRANCH (default main) instead of the pin
+#   --update             replace an install of another commit (the old one is kept as PREFIX.prev); a run keeps the tables
 #                        it started with, so update only while no run reads PREFIX
 #   PREFIX               install directory (default: $STELLA_TABLES_PREFIX, else ~/.stella-tables/<commit or branch>)
-#   STELLA_TABLES_REF    a branch or commit to install instead of the pin
+#   STELLA_TABLES_REF    a branch or full 40-character commit to install instead of the pin
 #   STELLA_TABLES_REPO   git URL or local path (default: the public GitHub repository)
 #   source of the files: the prebuilt release tables-<commit> if there is one (STELLA_TABLES_RELEASES), else a build from
-#                        source in STELLA_TABLES_DIR (default PREFIX.src; needs the build environment stella-tables checks)
+#                        source in STELLA_TABLES_DIR (default PREFIX.src, locked while in use; build/ is rebuilt from scratch;
+#                        needs the build environment stella-tables checks)
 #   STELLA_TABLES_FROM   copy already-built tables from this directory instead (an install, or a stella-tables build/);
-#                        the commit is taken from its stella_tables.stamp or its stella-tables clone, else "unknown"
+#                        the commit is taken from its stella_tables.stamp or its stella-tables clone, else "unknown"; with a
+#                        stamp, the copies must have the hashes it records
 #   PYTHON               python with numpy and h5py, for the hashes (default: python3)
 # Parameter file: StellarTablesFile PREFIX/stellar_tables_unified.hdf5 (the wind table is read from the same directory).
 set -euo pipefail
@@ -36,6 +37,9 @@ REF="${STELLA_TABLES_REF:-}"; [ "$LATEST" = 1 ] && REF="${REF:-$BRANCH}"; REF="$
 REPO="${STELLA_TABLES_REPO:-https://github.com/Ulli1991/stella-tables.git}"
 RELEASES="${STELLA_TABLES_RELEASES:-https://github.com/Ulli1991/stella-tables/releases/download}"
 is_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+if [[ "$REF" =~ ^[0-9a-f]{7,39}$ ]]; then
+    echo "get_stella_tables: $REF looks like a short commit; give the full 40-character commit (or a branch name)" >&2; exit 2
+fi
 if is_sha "$REF"; then LABEL="${REF:0:7}"; else LABEL="$REF"; fi
 PREFIX="${1:-${STELLA_TABLES_PREFIX:-$HOME/.stella-tables/$LABEL}}"
 if [ -n "${PYTHON:-}" ]; then PY="$PYTHON"; else
@@ -53,19 +57,42 @@ complete() { local f; for f in "${FILES[@]}"; do [ -s "$1/$f" ] || return 1; don
 if command -v timeout >/dev/null 2>&1; then TMO=(timeout 60); elif command -v gtimeout >/dev/null 2>&1; then TMO=(gtimeout 60); else TMO=(); fi
 
 mkdir -p "$(dirname "$PREFIX")"; PREFIX="$(cd "$(dirname "$PREFIX")" && pwd)/$(basename "$PREFIX")"
-NEW="$PREFIX.new.$$"; LOCK="$PREFIX.lock.d"; HAVE_LOCK=0
-cleanup() { rm -rf "$NEW"; if [ "$HAVE_LOCK" = 1 ]; then rm -rf "$LOCK"; fi; }
+NEW="$PREFIX.new.$$"; HOST="$(hostname)"; ME="$HOST $$"; LOCKS=()
+# Locks are directories (mkdir is atomic on every file system, flock is not across nodes); LOCK/owner holds "host pid",
+# written atomically (rename). A lock is taken over only if its owner is on this host and no longer runs, or if it has
+# no owner file and is over 60 s old; the takeover renames the lock away (one renamer wins) and checks it moved the lock it
+# judged. A lock on another host is waited for, never taken over: pids of other hosts cannot be checked from here.
+lock_take() {   # lock_take DIR: wait up to 600 s
+    local L="$1" i O OH OP S
+    for i in $(seq 1 600); do
+        if mkdir "$L" 2>/dev/null; then
+            if echo "$ME" > "$L/owner.$$" && mv "$L/owner.$$" "$L/owner"; then LOCKS+=("$L"); return 0; fi
+            rm -rf "$L"; die "cannot write $L/owner (disk full or quota?)"
+        fi
+        O="$(cat "$L/owner" 2>/dev/null || true)"; OH="${O% *}"; OP="${O##* }"; S=""
+        if [ -n "$O" ]; then
+            if [ "$OH" = "$HOST" ] && ! kill -0 "$OP" 2>/dev/null; then S=1; fi
+        elif [ -n "$(find "$L" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then S=1; fi
+        if [ -n "$S" ] && mv "$L" "$L.stale.$$" 2>/dev/null; then
+            if [ "$(cat "$L.stale.$$/owner" 2>/dev/null || true)" = "$O" ]; then
+                echo "get_stella_tables: took over the lock $L left by ${O:-an installer that wrote no owner}"; rm -rf "$L.stale.$$"
+            elif [ ! -e "$L" ] && mv "$L.stale.$$" "$L" 2>/dev/null; then :   # it changed hands meanwhile: given back
+            else echo "get_stella_tables: WARNING: moved a lock that had changed hands to $L.stale.$$; its owner may still be installing" >&2; fi
+            continue
+        fi
+        [ "$i" = 1 ] && echo "get_stella_tables: waiting for the installer holding $L (${O:-owner not yet written})"
+        sleep 1
+    done
+    die "$L is held by ${O:-an installer that wrote no owner}; it was not taken over (another host, or still running)"
+}
+cleanup() {   # only locks still ours
+    local L; rm -rf "$NEW"
+    for L in ${LOCKS[@]+"${LOCKS[@]}"}; do [ "$(cat "$L/owner" 2>/dev/null || true)" = "$ME" ] && rm -rf "$L"; done
+    return 0
+}
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
-# one installer at a time per PREFIX: mkdir is atomic everywhere (no flock on macOS); a lock whose owner is gone is taken over
-for i in $(seq 1 600); do
-    if mkdir "$LOCK" 2>/dev/null; then HAVE_LOCK=1; echo $$ > "$LOCK/pid"; break; fi
-    OWNER="$(cat "$LOCK/pid" 2>/dev/null || true)"
-    if [ -n "$OWNER" ] && ! kill -0 "$OWNER" 2>/dev/null; then rm -rf "$LOCK"; continue; fi
-    [ "$i" = 1 ] && echo "get_stella_tables: waiting for the installer holding $LOCK"
-    sleep 1
-done
-[ "$HAVE_LOCK" = 1 ] || die "$LOCK is held by another installer (pid ${OWNER:-?}); remove it if no installer runs"
+lock_take "$PREFIX.lock.d"   # one installer at a time per PREFIX
 
 HAVE=""; complete "$PREFIX" && HAVE="$(stamp "$PREFIX" stella-tables)"
 if [ -n "${STELLA_TABLES_FROM:-}" ]; then TARGET=""
@@ -78,13 +105,16 @@ else
     fi
 fi
 INSTALL=1
-if [ -n "$HAVE" ] && [ -z "$TARGET" ] && [ -z "${STELLA_TABLES_FROM:-}" ]; then
+if [ -n "$HAVE" ] && [ -n "${STELLA_TABLES_FROM:-}" ] && [ "$UPDATE" = 0 ]; then
+    echo "get_stella_tables: $PREFIX holds stella-tables ${HAVE:0:7} ($(stamp "$PREFIX" date)): kept; rerun with --update to replace it with the copy of $STELLA_TABLES_FROM"
+    INSTALL=0
+elif [ -n "$HAVE" ] && [ -z "$TARGET" ] && [ -z "${STELLA_TABLES_FROM:-}" ]; then
     echo "get_stella_tables: $PREFIX holds stella-tables ${HAVE:0:7} ($(stamp "$PREFIX" date)); $REPO could not be asked for the newest commit of $REF, so it is kept"
     INSTALL=0
 elif [ -n "$HAVE" ] && [ -n "$TARGET" ]; then
     if [ "$HAVE" = "$TARGET" ]; then S="as requested"; INSTALL=0
-    elif ! is_sha "$REF" && [ "$UPDATE" = 0 ]; then S="$REF is now at ${TARGET:0:7}: rerun with --update to install it"; INSTALL=0
-    else S="installing ${TARGET:0:7}"; fi
+    elif [ "$UPDATE" = 0 ]; then S="NOT the requested ${TARGET:0:7} ($REF): kept; rerun with --update to replace it, or use another PREFIX"; INSTALL=0
+    else S="replacing it with ${TARGET:0:7} ($REF)"; fi
     echo "get_stella_tables: $PREFIX holds stella-tables ${HAVE:0:7} ($(stamp "$PREFIX" date)), $S"
 elif [ -z "$HAVE" ] && [ -e "$PREFIX" ] && [ -z "${STELLA_TABLES_FROM:-}" ]; then
     echo "get_stella_tables: $PREFIX exists without a complete stamped install; replacing it (the old one is kept as $(basename "$PREFIX").prev)"
@@ -105,12 +135,17 @@ if [ "$INSTALL" = 1 ]; then
             for f in "${FILES[@]:1}"; do curl -fsSL -o "$SRC/$f" "$RELEASES/$TAG/$f" || die "download of $TAG/$f failed; nothing installed"; done
         else
             DIR="${STELLA_TABLES_DIR:-$PREFIX.src}"
+            mkdir -p "$(dirname "$DIR")"; DIR="$(cd "$(dirname "$DIR")" && pwd)/$(basename "$DIR")"
+            lock_take "$DIR.lock.d"   # the clone may be shared by installers of other PREFIXes
             [ -d "$DIR/.git" ] || git clone -q "$REPO" "$DIR" || die "cannot clone $REPO into $DIR"
             git -C "$DIR" fetch -q origin "$BRANCH" || die "cannot fetch $BRANCH into $DIR"
             git -C "$DIR" checkout -q --detach "$COMMIT" 2>/dev/null || { git -C "$DIR" fetch -q origin "$COMMIT" && git -C "$DIR" checkout -q --detach "$COMMIT"; } \
                 || die "cannot check out $COMMIT in $DIR"
             echo "get_stella_tables: no release $TAG; building stella-tables ${COMMIT:0:7} from source in $DIR"
+            rm -rf "$DIR/build"   # nothing from an earlier build may be taken for this commit's
             (cd "$DIR" && ./build.sh) || die "stella-tables build or tests FAILED; nothing installed"
+            [ "$(git -C "$DIR" rev-parse HEAD)" = "$COMMIT" ] && [ -z "$(git -C "$DIR" status --porcelain -uno)" ] \
+                || die "$DIR is no longer at a clean $COMMIT after the build; nothing installed"
             SRC="$DIR/build"; ORIGIN="built from $REPO in $DIR"
         fi
     fi
@@ -118,6 +153,10 @@ if [ "$INSTALL" = 1 ]; then
     rm -rf "$NEW/.download"
     H=""; for f in "${FILES[@]}"; do
         h="$("$PY" -I "$GIZMO/scripts/stella_tables_hash.py" "$NEW/$f")" || die "hashing $f failed (python with numpy and h5py: set PYTHON); nothing installed"
+        if [ -n "${STELLA_TABLES_FROM:-}" ] && [ -f "$SRC/stella_tables.stamp" ]; then
+            want="$(sed -n "s/^hash: \([0-9a-f]*\)  $f\$/\1/p" "$SRC/stella_tables.stamp" | head -1)"
+            [ -n "$want" ] && [ "${h%% *}" = "$want" ] || die "$f copied from $SRC has hash ${h%% *}, its stamp records ${want:-none}; nothing installed"
+        fi
         H="${H}hash: $h"$'\n'
     done
     { echo "stella-tables: $COMMIT"; echo "requested: $REF"; echo "repository: $REPO"; echo "source: $ORIGIN"; echo "date: $(date +%Y-%m-%dT%H:%M:%S)"; printf '%s' "$H"; } > "$NEW/stella_tables.stamp"
