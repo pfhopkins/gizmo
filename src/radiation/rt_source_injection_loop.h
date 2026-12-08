@@ -317,6 +317,28 @@ static int rt_source_injection_pair_body(
     return touched;
 }
 
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+KOKKOS_INLINE_FUNCTION
+static int rt_source_injection_packet_pair_body(const RtSrcLocalIn& local,
+    struct particle_data& Pj,double r2,const Vec3<double>& dp)
+{
+    const double r=sqrt(r2),hinv=1.0/local.KernelRadius;
+    const double w=DMAX(0.0,(1.0-r2*hinv*hinv)/local.KernelSum_Around_RT_Source);
+    double nhat[3]={-dp[0]/r,-dp[1]/r,-dp[2]/r};volatile int axis=0;
+    if(fabs(nhat[1])>fabs(nhat[axis]))axis=1;if(fabs(nhat[2])>fabs(nhat[axis]))axis=2;
+    const int kb=(2*axis+(nhat[axis]<0))%CBE_INTEGRATOR_NBASIS;int touched=0;
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+        const double dE=w*local.Luminosity[kf];if(dE==0)continue;touched=1;
+        const double add[9]={dE,dE*nhat[0],dE*nhat[1],dE*nhat[2],dE*nhat[0]*nhat[0],dE*nhat[1]*nhat[1],dE*nhat[0]*nhat[1],dE*nhat[0]*nhat[2],dE*nhat[1]*nhat[2]};
+        for(int km=0;km<9;km++){Kokkos::atomic_add(&Pj.CBE_Rad_moments[kf][kb][km],(MyFloat)add[km]);Kokkos::atomic_add(&Pj.CBE_Rad_moments_pred[kf][kb][km],(MyFloat)add[km]);}
+#ifdef RT_INFRARED
+        if(kf==RT_FREQ_BIN_INFRARED){const double Te=DMAX(All.InitGasTemp,100.0);Kokkos::atomic_add(&Pj.CBE_Rad_IR_S[kb],(MyFloat)(dE/Te));Kokkos::atomic_add(&Pj.CBE_Rad_IR_S_pred[kb],(MyFloat)(dE/Te));}
+#endif
+    }
+    return touched;
+}
+#endif
+
 /* ============================================================================
  * RtSrcInjectionSpec — non-iterative scatter Spec (thermal_fb pattern).
  * ========================================================================== */
@@ -334,12 +356,21 @@ struct RtSrcInjectionSpec {
 #else
     static constexpr int                     search_mode        = MODE_B_SEARCH_ONEWAY;
 #endif
-    static constexpr unsigned int            neighbor_type_mask = (1u << 0);   /* gas only */
-    static constexpr mode_b_radius_policy_t  radius_policy      = MODE_B_RADIUS_DEFAULT;
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    static constexpr unsigned int neighbor_type_mask=CBE_INTEGRATOR_RADIATION_PARTICLETYPES;
+    static constexpr mode_b_radius_policy_t radius_policy=MODE_B_RADIUS_NONGAS_AGS;
+#else
+    static constexpr unsigned int neighbor_type_mask=(1u<<0);
+    static constexpr mode_b_radius_policy_t radius_policy=MODE_B_RADIUS_DEFAULT;
+#endif
 
     /* Write policy. */
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;
-    static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::GasOnly;
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    static constexpr SidxCacheKind sidx_cache_kind=SidxCacheKind::None;
+#else
+    static constexpr SidxCacheKind sidx_cache_kind=SidxCacheKind::GasOnly;
+#endif
     static constexpr bool           uses_ghost_writeback      = true;
 #if !defined(RT_DISABLE_RAD_PRESSURE) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
     static constexpr bool writes_neighbour_motion = true;   /* the injected radiation momentum kicks the neighbour */
@@ -496,8 +527,11 @@ struct RtSrcInjectionSpec {
         if (active.local.KernelSum_Around_RT_Source <= 0) return;
 
         if (neighbor.neighbor_particle == nullptr) return;
-        if (neighbor.neighbor_cell     == nullptr) return;   /* gas-only safety */
         struct particle_data &Pj = *neighbor.neighbor_particle;
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        const volatile int packet_neighbor=CBE_INTEGRATOR_RAD_DOES_TYPE(Pj.Type);if(!packet_neighbor||Pj.Mass<=0)return;
+#else
+        if (neighbor.neighbor_cell == nullptr) return;
         struct gas_cell_data &Cj = *neighbor.neighbor_cell;
 
         /* Defensive Type / Mass re-checks (mask should have ensured Type==0). */
@@ -506,6 +540,7 @@ struct RtSrcInjectionSpec {
         if (Pj.FluidType == FLUID_DM) return; /* skip dark-fluid neighbors */
 #endif
         if (Pj.Mass <= 0)  return;
+#endif
 
         Vec3<double> dp;
         dp[0] = (double)active.local.Pos[0] - (double)Pj.Pos[0];
@@ -535,7 +570,11 @@ struct RtSrcInjectionSpec {
         if (Pj.StellarAge == All.Time) return;
 #endif
 
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        const int touched=rt_source_injection_packet_pair_body(active.local,Pj,r2,dp);
+#else
         const int touched=rt_source_injection_pair_body(active.local, Pj, Cj, r2, dp);
+#endif
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
         if(touched && neighbor.neighbor_index>=0 && neighbor.neighbor_index<neighbor.num_local_gas &&
            neighbor.touched_local_gas && neighbor.n_touched_local_gas && neighbor.touched_epoch) {

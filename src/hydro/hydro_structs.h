@@ -248,10 +248,15 @@ struct hydro_data_in
 #endif
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
     MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
-    MyFloat Rad_AbsorbFraction[N_RT_FREQ_BINS];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_gradients[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#endif
     MyFloat CBE_Rad_dt_face;
 #ifdef RT_INFRARED
     MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_IR_S_gradients[CBE_INTEGRATOR_NBASIS][3];
+#endif
 #endif
 #endif
 };

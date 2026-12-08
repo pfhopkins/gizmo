@@ -302,6 +302,12 @@ static void transport_substep_ghost_unpack(int index, const char *src)
 template <typename Visit>
 static inline void transport_gradient_ghost_fields(struct gas_cell_data &c, Visit &&visit)
 {
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+    visit(c.CBE_Rad_gradients);
+#ifdef RT_INFRARED
+    visit(c.CBE_Rad_IR_S_gradients);
+#endif
+#endif
 #if defined(COSMIC_RAY_FLUID) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)
     visit(c.CosmicRayDiffusionCoeff);   /* cosmic-ray pair flux (kappa_j); evolved, and carried above, with scattering waves */
 #endif

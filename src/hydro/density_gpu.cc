@@ -440,12 +440,20 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             local.CBE_Rad_dt_face=get_particle_timestep_in_physical(ii,kp);
             for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
                 local.Rad_Kappa[kf]=kc[ii].Rad_Kappa[kf];
-                local.Rad_AbsorbFraction[kf]=rt_absorb_frac_albedo(ii,kf,kp,kc);
                 for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
                     local.CBE_Rad_moments_pred[kf][kb][km]=kc[ii].CBE_Rad_moments_pred[kf][kb][km];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+                for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) for(int kd=0;kd<3;kd++)
+                    local.CBE_Rad_gradients[kf][kb][km][kd]=kc[ii].CBE_Rad_gradients[kf][kb][km][kd];
+#endif
             }
 #ifdef RT_INFRARED
-            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) local.CBE_Rad_IR_S_pred[kb]=kc[ii].CBE_Rad_IR_S_pred[kb];
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+                local.CBE_Rad_IR_S_pred[kb]=kc[ii].CBE_Rad_IR_S_pred[kb];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+                for(int kd=0;kd<3;kd++) local.CBE_Rad_IR_S_gradients[kb][kd]=kc[ii].CBE_Rad_IR_S_gradients[kb][kd];
+#endif
+            }
 #endif
 #endif
 #ifdef MAGNETIC

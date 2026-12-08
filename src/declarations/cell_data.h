@@ -65,12 +65,22 @@ extern struct gas_cell_data
     MyFloat CBE_Rad_moments[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
     MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
     MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_gradients[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#endif
 #ifdef RT_INFRARED
     MyFloat CBE_Rad_IR_S[CBE_INTEGRATOR_NBASIS];
     MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
     MyFloat CBE_Rad_IR_S_dt[CBE_INTEGRATOR_NBASIS];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_IR_S_gradients[CBE_INTEGRATOR_NBASIS][3];
 #endif
 #endif
+#endif
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    MyDouble CBE_Rad_ReturnEnergy;
+    Vec3<MyDouble> CBE_Rad_ReturnMomentum;
 #endif
 
     float HydroWorkEstimate;        /*!< hydro work since the last domain decomposition: the per-step neighbour-count weight summed over active steps (an estimate, not a measurement); predictive like P[].GravWork */

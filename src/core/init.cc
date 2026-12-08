@@ -1153,13 +1153,17 @@ void init(void)
             }
 #endif
         }
-        for(int kd=0;kd<3;kd++) {
 #ifdef FREEZE_HYDRO
+        for(int kd=0;kd<3;kd++) {
             P[i].Vel[kd]=0;
-#else
-            P[i].Vel[kd]=(E_tot>0) ? C_LIGHT_CODE_REDUCED*All.cf_atime*M_tot[kd]/E_tot : 0;
-#endif
         }
+#else
+        const double M2=M_tot[0]*M_tot[0]+M_tot[1]*M_tot[1]+M_tot[2]*M_tot[2];
+        if(E_tot>0 && M2>=(1.0-2.0e-12)*E_tot*E_tot)
+            for(int kd=0;kd<3;kd++) P[i].Vel[kd]=C_LIGHT_CODE_REDUCED*All.cf_atime*M_tot[kd]/E_tot;
+        else
+            for(int kd=0;kd<3;kd++) P[i].Vel[kd]=0;
+#endif
     }
 #endif
 #endif

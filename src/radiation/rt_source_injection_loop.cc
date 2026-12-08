@@ -336,7 +336,37 @@ static const ghost_writeback_callback callback={sizeof(Wire),snapshot_fn,delta_f
 }
 #endif
 
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+namespace rt_source_packet_writeback_detail {
+struct State {MyFloat m[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9],mp[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    MyFloat s[CBE_INTEGRATOR_NBASIS],sp[CBE_INTEGRATOR_NBASIS];
+#endif
+};
+struct Wire {int home;State d;};struct Ctx {State *snap;};static Ctx ctx{nullptr};
+static void load(int j,State &x){memcpy(x.m,P[j].CBE_Rad_moments,sizeof(x.m));memcpy(x.mp,P[j].CBE_Rad_moments_pred,sizeof(x.mp));
+#ifdef RT_INFRARED
+memcpy(x.s,P[j].CBE_Rad_IR_S,sizeof(x.s));memcpy(x.sp,P[j].CBE_Rad_IR_S_pred,sizeof(x.sp));
+#endif
+}
+static void snapshot(void *v,int ng,int nl){Ctx*c=(Ctx*)v;if(ng<=0)return;c->snap=(State*)malloc((size_t)ng*sizeof(State));if(!c->snap){endrun(7733);return;}for(int g=0;g<ng;g++)load(nl+g,c->snap[g]);}
+static int changed(void *v,int g,int nl){State x;load(nl+g,x);return memcmp(&x,&((Ctx*)v)->snap[g],sizeof(x))!=0;}
+static void pack(void *v,int g,int nl,void*out){Wire&w=*(Wire*)out;w.home=ghost_get_home_index()[g];State x;load(nl+g,x);const State&b=((Ctx*)v)->snap[g];MyFloat *d=(MyFloat*)&w.d,*p=(MyFloat*)&x,*q=(MyFloat*)&b;for(size_t k=0;k<sizeof(State)/sizeof(MyFloat);k++)d[k]=p[k]-q[k];}
+static void apply(void*,const void*in){const Wire&w=*(const Wire*)in;for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)for(int k=0;k<9;k++){P[w.home].CBE_Rad_moments[f][m][k]+=w.d.m[f][m][k];P[w.home].CBE_Rad_moments_pred[f][m][k]+=w.d.mp[f][m][k];}
+#ifdef RT_INFRARED
+for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++){P[w.home].CBE_Rad_IR_S[m]+=w.d.s[m];P[w.home].CBE_Rad_IR_S_pred[m]+=w.d.sp[m];}
+#endif
+}
+static void cleanup(void*v){Ctx*c=(Ctx*)v;free(c->snap);c->snap=nullptr;}
+static const ghost_writeback_callback callback={sizeof(Wire),snapshot,changed,pack,apply,cleanup,&ctx};
+}
+#endif
+
 GHOST_WRITEBACK_BUNDLE_BEGIN(rtsrcinjection)
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    &rt_source_packet_writeback_detail::callback,
+#endif
+#if !(defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH))
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
     GHOST_WRITEBACK_GAS_ADD_ARRAY(Rad_Je, N_RT_FREQ_BINS)
 #else
@@ -367,6 +397,7 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(rtsrcinjection)
     GHOST_WRITEBACK_PARTICLE_ADD_VEC3(dp)
     GHOST_WRITEBACK_GAS_ADD_VEC3(VelPred)
 #endif
+#endif /* gas-target source injection */
 GHOST_WRITEBACK_BUNDLE_END(rtsrcinjection)
 
 /* ghost_write_detector_begin/end: runner default (loop_name = "rtsrcinjection"). */

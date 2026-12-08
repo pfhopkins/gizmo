@@ -47,6 +47,9 @@
                                               * neighbor_loop_runner.cc at instantiation) */
 #include "ags_functions.h"                  /* get_particle_volume_ags_P,
                                               return_grain_cross_section_per_unit_mass_P */
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+#include "../radiation/cbe_rad_packet_loop.h"
+#endif
 
 /* Per-pair flux helper templates the inline pair body calls. The Spec
  * header must own these includes (NOT push them onto caller TUs): the
@@ -141,8 +144,15 @@ struct AgsForceLocalIn {
 #endif
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     double CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_gradients[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#endif
+    double CBE_Rad_rho,CBE_Rad_v_gas[3],CBE_Rad_chi_a[N_RT_FREQ_BINS],CBE_Rad_chi_s[N_RT_FREQ_BINS];
 #ifdef RT_INFRARED
     double CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_IR_S_gradients[CBE_INTEGRATOR_NBASIS][3];
+#endif
 #endif
 #endif
 #if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
@@ -298,6 +308,10 @@ struct AgsForceActiveState {
 struct AgsForceDeviceContext : NeighborLoopDeviceContextBase {
     int               *need_wakeup_uvm;    /* UVM, single int; sticky across iters/subgroups */
     unsigned char     *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    CbeRadPacketScratch *cbe_rad_scratch;
+    int                  cbe_rad_scratch_capacity;
+#endif
 #if defined(DM_SIDM)
 #endif
 };
@@ -423,17 +437,36 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
         const double inv_V_j_phys = scalars.common.cf_a3inv / V_j;
         const double dt_j = get_particle_timestep_in_physical(j, P_base);
         for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
-            double ff[9], fs=0, S_i=0, S_j=0;
+            double ri[9],rj[9],ff[9], fs=0, S_i=0, S_j=0;
+            for(int km=0;km<9;km++){ri[km]=local.CBE_Rad_moments_pred[kf][kb][km];rj[km]=Pj.CBE_Rad_moments_pred[kf][kb][km];}
 #ifdef RT_INFRARED
             if(kf == RT_FREQ_BIN_INFRARED) {
                 S_i = local.CBE_Rad_IR_S_pred[kb];
                 S_j = Pj.CBE_Rad_IR_S_pred[kb];
             }
 #endif
-            cbe_rad_ugks_face_flux(local.CBE_Rad_moments_pred[kf][kb],
-                Pj.CBE_Rad_moments_pred[kf][kb], inv_V_i_phys, inv_V_j_phys,
-                N_out, dp_hat, beta_geom, beta_geom, C_LIGHT_CODE_REDUCED,
-                0, 0, 0, 0, local.dtime, dt_j,
+            const double ei_center=ri[0]*inv_V_i_phys,ej_center=rj[0]*inv_V_j_phys;
+            const bool have_neighbor_cbe_scratch=neighbor.cbe_rad_scratch&&j<neighbor.cbe_rad_scratch_capacity;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+            const double oi[3]={-0.5*kernel.dp[0],-0.5*kernel.dp[1],-0.5*kernel.dp[2]},oj[3]={0.5*kernel.dp[0],0.5*kernel.dp[1],0.5*kernel.dp[2]};
+            const float *gsi=(const float*)0,*gsj=(const float*)0;
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED){gsi=&local.CBE_Rad_IR_S_gradients[kb][0];if(have_neighbor_cbe_scratch)gsj=&neighbor.cbe_rad_scratch[j].grad_s[kb][0];}
+#endif
+            double rif[9],rjf[9],Sif=S_i,Sjf=S_j;cbe_rad_reconstruct_face_row(ri,V_i,&local.CBE_Rad_gradients[kf][kb][0][0],oi,v_face_phys,local.dtime,scalars.common.cf_atime,C_LIGHT_CODE_REDUCED,S_i,gsi,rif,Sif);
+            const float *gj=have_neighbor_cbe_scratch?&neighbor.cbe_rad_scratch[j].grad[kf][kb][0][0]:(const float*)0;cbe_rad_reconstruct_face_row(rj,V_j,gj,oj,v_face_phys,dt_j,scalars.common.cf_atime,C_LIGHT_CODE_REDUCED,S_j,gsj,rjf,Sjf);
+            for(int km=0;km<9;km++){ri[km]=rif[km];rj[km]=rjf[km];}S_i=Sif;S_j=Sjf;
+#endif
+            double rhoj=0,vgeq[3]={local.CBE_Rad_v_gas[0],local.CBE_Rad_v_gas[1],local.CBE_Rad_v_gas[2]},chiaj=0,chisj=0;
+            if(have_neighbor_cbe_scratch){rhoj=neighbor.cbe_rad_scratch[j].rho;chiaj=neighbor.cbe_rad_scratch[j].chi_a[kf];chisj=neighbor.cbe_rad_scratch[j].chi_s[kf];for(int kd=0;kd<3;kd++)vgeq[kd]=0.5*(vgeq[kd]+neighbor.cbe_rad_scratch[j].v_gas[kd]);}
+            double veq=0;for(int kd=0;kd<3;kd++)veq+=(v_face_phys[kd]-vgeq[kd])*N_out[kd];const double beta_eq=veq/C_LIGHT_CODE_REDUCED;
+            const double kappai=(local.CBE_Rad_rho>0)?(local.CBE_Rad_chi_a[kf]+local.CBE_Rad_chi_s[kf])/local.CBE_Rad_rho:0;
+            const double kappaj=(rhoj>0)?(chiaj+chisj)/rhoj:0;
+            cbe_rad_ugks_face_flux(ri,rj, inv_V_i_phys, inv_V_j_phys,
+                N_out, dp_hat,
+                ei_center,ej_center,
+                beta_geom, beta_eq, C_LIGHT_CODE_REDUCED,
+                local.CBE_Rad_rho, rhoj, kappai, kappaj, local.dtime, dt_j,
                 kernel.r*scalars.common.cf_atime, S_i, S_j, ff, fs);
             for(int km=0;km<9;km++) accum.CBE_Rad_moments_dt[kf][kb][km] -= Face_Area_Norm * ff[km];
 #ifdef RT_INFRARED
@@ -578,6 +611,10 @@ struct AgsForceSpec {
         struct particle_data *P_base;       /* = dctx.P */
         int                  *need_wakeup;
         unsigned char        *wakeup_dirty_base;  /* WakeupDirty sidecar base */
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        CbeRadPacketScratch  *cbe_rad_scratch;
+        int                   cbe_rad_scratch_capacity;
+#endif
 #if defined(DM_SIDM)
 #endif
     };
@@ -587,7 +624,11 @@ struct AgsForceSpec {
      * naturally by standard P[] import, so there is no scratch pointer to
      * thread through here. Kept as the conventional empty struct so the
      * Spec contract typedef remains satisfied. */
-    struct Aux { };
+    struct Aux {
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        CbeRadPacketScratch *cbe_rad_scratch;
+#endif
+    };
 
     static constexpr bool uses_ghost_write_detector = true;
     static constexpr bool uses_ghost_writeback      = true;
@@ -733,12 +774,25 @@ struct AgsForceSpec {
                 L.CBE_basis_moments[m][k] = active_is_rad ? 0 : dctx.P[i].CBE_basis_moments_pred[m][k];
 #endif
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+        const bool have_active_cbe_scratch=active_is_rad&&dctx.cbe_rad_scratch&&i<dctx.cbe_rad_scratch_capacity;
+        L.CBE_Rad_rho=0;for(int kd=0;kd<3;kd++)L.CBE_Rad_v_gas[kd]=0;for(int kf=0;kf<N_RT_FREQ_BINS;kf++){L.CBE_Rad_chi_a[kf]=0;L.CBE_Rad_chi_s[kf]=0;}
         for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
             for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
                 for(int km=0;km<9;km++)
                     L.CBE_Rad_moments_pred[kf][kb][km] = active_is_rad ? dctx.P[i].CBE_Rad_moments_pred[kf][kb][km] : 0;
+        if(have_active_cbe_scratch) {
+            L.CBE_Rad_rho=dctx.cbe_rad_scratch[i].rho;
+            for(int kd=0;kd<3;kd++) L.CBE_Rad_v_gas[kd]=dctx.cbe_rad_scratch[i].v_gas[kd];
+            for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {L.CBE_Rad_chi_a[kf]=dctx.cbe_rad_scratch[i].chi_a[kf];L.CBE_Rad_chi_s[kf]=dctx.cbe_rad_scratch[i].chi_s[kf];}
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+            for(int kf=0;kf<N_RT_FREQ_BINS;kf++)for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)for(int km=0;km<9;km++)for(int kd=0;kd<3;kd++)L.CBE_Rad_gradients[kf][kb][km][kd]=dctx.cbe_rad_scratch[i].grad[kf][kb][km][kd];
+#endif
+        }
 #ifdef RT_INFRARED
         for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) L.CBE_Rad_IR_S_pred[kb] = active_is_rad ? dctx.P[i].CBE_Rad_IR_S_pred[kb] : 0;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        if(have_active_cbe_scratch) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)for(int kd=0;kd<3;kd++)L.CBE_Rad_IR_S_gradients[kb][kd]=dctx.cbe_rad_scratch[i].grad_s[kb][kd];
+#endif
 #endif
 #endif
 #if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
@@ -804,6 +858,10 @@ struct AgsForceSpec {
         n.P_base            = dctx.P;
         n.need_wakeup       = dctx.need_wakeup_uvm;
         n.wakeup_dirty_base = dctx.wakeup_dirty_base;
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        n.cbe_rad_scratch   = dctx.cbe_rad_scratch;
+        n.cbe_rad_scratch_capacity = dctx.cbe_rad_scratch_capacity;
+#endif
 #if defined(DM_SIDM)
 #endif
         return n;

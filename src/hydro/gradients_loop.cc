@@ -80,6 +80,15 @@ void CbeGasGradLimitSpec::apply_active_writeback(const neighbor_loop_args&, int,
             for(int kd = 0; kd < 3; kd++)
                 CellP[i].Gradients_CBE_basis_moments[kb][km][kd] *= phi;
         }
+#ifdef CBE_INTEGRATOR_RADIATION
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+        const double phi=isfinite(a.rad_phi[kf][kb])?DMAX(0.0,DMIN(1.0,a.rad_phi[kf][kb])):0.0;
+        for(int km=0;km<9;km++) for(int kd=0;kd<3;kd++) CellP[i].CBE_Rad_gradients[kf][kb][km][kd]*=(float)phi;
+#ifdef RT_INFRARED
+        if(kf==RT_FREQ_BIN_INFRARED) for(int kd=0;kd<3;kd++) CellP[i].CBE_Rad_IR_S_gradients[kb][kd]*=(float)phi;
+#endif
+    }
+#endif
 }
 #endif
 
@@ -452,6 +461,22 @@ void GradientsSpec::apply_active_writeback(const neighbor_loop_args& args,
                         for(int ke = 0; ke < 3; ke++) g += Minv[kd][ke] * out->CBE_B[kb][km][ke];
                     CellP[i].Gradients_CBE_basis_moments[kb][km][kd] = isfinite(g) ? g : 0;
                 }
+#ifdef CBE_INTEGRATOR_RADIATION
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+                for(int km=0;km<9;km++) for(int kd=0;kd<3;kd++) {
+                    double g=0;
+                    if(valid) for(int ke=0;ke<3;ke++) g+=Minv[kd][ke]*out->CBE_Rad_B[kf][kb][km][ke];
+                    CellP[i].CBE_Rad_gradients[kf][kb][km][kd]=(float)(isfinite(g)?g:0);
+                }
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int kd=0;kd<3;kd++) {
+            double g=0;
+            if(valid) for(int ke=0;ke<3;ke++) g+=Minv[kd][ke]*out->CBE_Rad_IR_S_B[kb][ke];
+            CellP[i].CBE_Rad_IR_S_gradients[kb][kd]=(float)(isfinite(g)?g:0);
+        }
+#endif
+#endif
     }
 #endif
 

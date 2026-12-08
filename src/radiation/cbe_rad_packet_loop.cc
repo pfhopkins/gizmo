@@ -1,0 +1,115 @@
+#include <mpi.h>
+#include <cstring>
+#include <vector>
+#include <Kokkos_Core.hpp>
+#include "../declarations/gpu_all_mirror.h"
+#include "../declarations/allvars.h"
+#include "../core/proto.h"
+#include "../mesh/kernel.h"
+#include "cbe_rad_packet_loop.h"
+#include "../sidm/cbe_integrator_functions.h"
+#include "../mesh/ghost_writeback.h"
+#include "../mesh/ghost_writeback_ops.h"
+
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+static CbeRadPacketScratch *s_packet_scratch=nullptr;
+static int s_packet_capacity=0;
+
+static void cbe_rad_packet_scratch_ensure(int n)
+{
+    if(n<=s_packet_capacity) return;
+    if(s_packet_scratch) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_packet_scratch);
+    s_packet_capacity=n;
+    s_packet_scratch=(CbeRadPacketScratch*)gizmo_gpu_alloc_shared((size_t)n*sizeof(*s_packet_scratch),"cbe_rad_packet_scratch");
+    memset(s_packet_scratch,0,(size_t)n*sizeof(*s_packet_scratch));
+}
+CbeRadPacketScratch *cbe_rad_packet_scratch_host(void) {return s_packet_scratch;}
+int cbe_rad_packet_scratch_capacity(void) {return s_packet_capacity;}
+static void cbe_rad_scratch_pack(int i,char *dst){CbeRadPacketScratch z{};const CbeRadPacketScratch *s=cbe_rad_packet_scratch_host();memcpy(dst,(s&&i<cbe_rad_packet_scratch_capacity())?&s[i]:&z,sizeof(z));}
+static void cbe_rad_scratch_unpack(int i,const char *src){CbeRadPacketScratch *s=cbe_rad_packet_scratch_host();if(s&&i<cbe_rad_packet_scratch_capacity())memcpy(&s[i],src,sizeof(*s));}
+extern const ghost_compact_record cbe_rad_scratch_record={sizeof(CbeRadPacketScratch),cbe_rad_scratch_pack,cbe_rad_scratch_unpack};
+
+#ifdef RT_SOURCE_INJECTION
+bool CbeRadSourceNormSpec::is_active(int i){return P[i].Type!=0&&((1<<P[i].Type)&RT_SOURCES)&&P[i].Mass>0&&P[i].KernelRadius>0&&P[i].TimeBin>=0;}
+double CbeRadSourceNormSpec::search_radius(const neighbor_loop_args&,int,int i){return P[i].KernelRadius;}
+void CbeRadSourceNormSpec::apply_active_writeback(const neighbor_loop_args&a,int,int i,const AccumData&o){a.P[i].KernelSum_Around_RT_Source=o.sum;}
+void cbe_rad_source_packet_normalize(void){int *l=nullptr,n=0;if(!nlr_build_active_list(CbeRadSourceNormSpec::is_active,&l,&n,"cbe_rad_source_norm_active"))return;neighbor_loop_args a=nlr_default_args();a.active_list=l;a.num_active=n;run_neighbor_loop<CbeRadSourceNormSpec>(a);nlr_free_active_list(l);}
+#endif
+
+bool CbeRadAmbientGatherSpec::is_active(int i) {return CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)&&P[i].TimeBin>=0&&P[i].Mass>0&&P[i].AGS_KernelRadius>0;}
+double CbeRadAmbientGatherSpec::search_radius(const neighbor_loop_args&,int,int i) {return P[i].AGS_KernelRadius;}
+void CbeRadAmbientGatherSpec::populate_device_context(const neighbor_loop_args&a,DeviceContext&c) {c.scratch=static_cast<const Aux*>(a.aux)->scratch;}
+void CbeRadAmbientGatherSpec::apply_active_writeback(const neighbor_loop_args&a,int,int i,const AccumData&o)
+{
+    CbeRadPacketScratch &s=static_cast<const Aux*>(a.aux)->scratch[i]; s.Z=o.Z;
+    s.rho=(o.Z>0)?o.rho_num/o.Z:0; const double im=(o.rho_num>0)?1/o.rho_num:0;
+    for(int k=0;k<3;k++) s.v_gas[k]=o.v_num[k]*im;
+    s.T_gas=o.Tgas_num*im; s.T_dust=o.Tdust_num*im;
+    for(int k=0;k<N_RT_FREQ_BINS;k++) {s.chi_a[k]=(o.Z>0)?o.chi_a_num[k]/o.Z:0;s.chi_s[k]=(o.Z>0)?o.chi_s_num[k]/o.Z:0;}
+}
+
+bool CbeRadGasReturnSpec::is_active(int i) {return CbeRadAmbientGatherSpec::is_active(i)&&s_packet_scratch&&i<s_packet_capacity&&(s_packet_scratch[i].return_energy!=0||s_packet_scratch[i].return_momentum[0]!=0||s_packet_scratch[i].return_momentum[1]!=0||s_packet_scratch[i].return_momentum[2]!=0);}
+double CbeRadGasReturnSpec::search_radius(const neighbor_loop_args&,int,int i) {return P[i].AGS_KernelRadius;}
+
+GHOST_WRITEBACK_BUNDLE_BEGIN(cbe_rad_gas_return)
+    GHOST_WRITEBACK_GAS_ADD(CBE_Rad_ReturnEnergy)
+    GHOST_WRITEBACK_GAS_ADD_VEC3(CBE_Rad_ReturnMomentum)
+GHOST_WRITEBACK_BUNDLE_END(cbe_rad_gas_return)
+void CbeRadGasReturnSpec::ghost_writeback_begin(const neighbor_loop_args&,const NeighborLoopPlan&) {ghost_writeback_begin_bundle(cbe_rad_gas_return_ghost_writeback_bundle_ptr());}
+void CbeRadGasReturnSpec::ghost_writeback_end(const neighbor_loop_args&,const NeighborLoopPlan&) {ghost_writeback_end_bundle(cbe_rad_gas_return_ghost_writeback_bundle_ptr());}
+
+void cbe_rad_packet_ambient_gather(void)
+{
+    const int scratch_needed=DMAX(All.MaxPart,NumPart+ghost_get_num_ghosts());
+    cbe_rad_packet_scratch_ensure(scratch_needed>0?scratch_needed:1);
+    for(int i:ActiveParticleList) if(i>=0&&i<NumPart&&P[i].TimeBin>=0&&TimeBinActive[P[i].TimeBin]&&CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) {
+        memset(&s_packet_scratch[i],0,sizeof(s_packet_scratch[i]));
+    }
+    int *list=nullptr,n=0;
+    if(nlr_build_active_list(CbeRadAmbientGatherSpec::is_active,&list,&n,"cbe_rad_ambient_active")) {
+        CbeRadAmbientGatherSpec::Aux aux{s_packet_scratch}; neighbor_loop_args args=nlr_default_args();args.active_list=list;args.num_active=n;args.aux=&aux;
+        run_neighbor_loop<CbeRadAmbientGatherSpec>(args);nlr_free_active_list(list);
+    }
+    ghost_refresh_values_compact(&cbe_rad_scratch_record);
+}
+
+void cbe_rad_packet_material_update_and_return(void)
+{
+    if(!s_packet_scratch) return;
+    for(int i:ActiveParticleList) if(i>=0&&i<NumPart&&CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)&&P[i].Mass>0) {
+        CbeRadPacketScratch &s=s_packet_scratch[i]; const double dt=get_particle_timestep_in_physical(i,P); if(!(dt>0))continue;
+        double donation[N_RT_FREQ_BINS]={0},dErad=0,dM[3]={0};
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+                double old[9],row[9];for(int km=0;km<9;km++) old[km]=row[km]=P[i].CBE_Rad_moments_pred[kf][kb][km];
+                double absorbed=0,dm[3]={0};cbe_rad_material_row_operator(row,dt,s.chi_a[kf],s.chi_s[kf],s.v_gas,absorbed,dm);
+                const int kt=rt_get_donation_target_bin(kf);if(kt>=0)donation[kt]+=absorbed;
+                for(int km=0;km<9;km++) P[i].CBE_Rad_moments_dt[kf][kb][km]+=(row[km]-old[km])/dt;
+                dErad+=row[0]-old[0];for(int kd=0;kd<3;kd++)dM[kd]+=dm[kd];
+            }
+        }
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) if(donation[kf]>0) {
+            const double e=donation[kf];P[i].CBE_Rad_moments_dt[kf][0][0]+=e/dt;P[i].CBE_Rad_moments_dt[kf][0][4]+=e/(3*dt);P[i].CBE_Rad_moments_dt[kf][0][5]+=e/(3*dt);dErad+=e;
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) P[i].CBE_Rad_IR_S_dt[0]+=e/(DMAX(s.T_dust,MIN_REAL_NUMBER)*dt);
+#endif
+        }
+        s.return_energy=-dErad;
+#if !defined(FREEZE_HYDRO) && !defined(RT_DISABLE_RAD_PRESSURE)
+        for(int kd=0;kd<3;kd++)s.return_momentum[kd]=-All.cf_atime*dM[kd]/C_LIGHT_CODE_REDUCED;
+#endif
+    }
+    for(int i=0;i<N_gas;i++){CellP[i].CBE_Rad_ReturnEnergy=0;CellP[i].CBE_Rad_ReturnMomentum={};}
+    int *list=nullptr,n=0;if(nlr_build_active_list(CbeRadGasReturnSpec::is_active,&list,&n,"cbe_rad_return_active")) {
+        CbeRadGasReturnSpec::Aux aux{s_packet_scratch};neighbor_loop_args args=nlr_default_args();args.active_list=list;args.num_active=n;args.aux=&aux;run_neighbor_loop<CbeRadGasReturnSpec>(args);nlr_free_active_list(list);
+    }
+    for(int i=0;i<N_gas;i++) if(P[i].Type==0&&P[i].Mass>0) {
+        const double dE=CellP[i].CBE_Rad_ReturnEnergy;const Vec3<double> dp=CellP[i].CBE_Rad_ReturnMomentum;
+#if !defined(FREEZE_HYDRO) && !defined(RT_DISABLE_RAD_PRESSURE)
+        const Vec3<double> v0=P[i].Vel;P[i].Vel+=dp/P[i].Mass;P[i].dp+=dp;CellP[i].VelPred+=dp/P[i].Mass;
+        const double dK=0.5*P[i].Mass*(P[i].Vel.norm_sq()-v0.norm_sq())/(All.cf_atime*All.cf_atime);CellP[i].InternalEnergy=DMAX(All.MinEgySpec,CellP[i].InternalEnergy-dK/P[i].Mass);CellP[i].InternalEnergyPred=DMAX(All.MinEgySpec,CellP[i].InternalEnergyPred-dK/P[i].Mass);
+#endif
+        if(dE!=0){CellP[i].InternalEnergy+=dE/P[i].Mass;CellP[i].InternalEnergyPred+=dE/P[i].Mass;}
+    }
+}
+#endif

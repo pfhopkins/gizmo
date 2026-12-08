@@ -317,6 +317,16 @@ struct GradientsSpec
             for(int kd = 0; kd < 3; kd++)
                 local.Gradients_CBE_prev_rho[kb][kd] = kc[i].Gradients_CBE_prev_rho[kb][kd];
         }
+#ifdef CBE_INTEGRATOR_RADIATION
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+                for(int km=0;km<9;km++)
+                    local.CBE_Rad_moments_pred[kf][kb][km]=kc[i].CBE_Rad_moments_pred[kf][kb][km];
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+            local.CBE_Rad_IR_S_pred[kb]=kc[i].CBE_Rad_IR_S_pred[kb];
+#endif
+#endif
 #endif
 #ifdef GENERAL_RELATIVITY
         {
@@ -462,6 +472,24 @@ struct GradientsSpec
                     for(int kd = 0; kd < 3; kd++)
                         accum.CBE_B[kb][km][kd] += w * (prim_j[km] - prim_i[km]) * (-kernel.dp[kd]);
             }
+#ifdef CBE_INTEGRATOR_RADIATION
+            for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+                for(int km=0;km<9;km++) {
+                    const double qi=active.local.CBE_Rad_moments_pred[kf][kb][km]/active.V_i;
+                    const double qj=neighbor.CellP[j].CBE_Rad_moments_pred[kf][kb][km]/V_j;
+                    for(int kd=0;kd<3;kd++) accum.CBE_Rad_B[kf][kb][km][kd]
+                        +=w*(qj-qi)*(-kernel.dp[kd]);
+                }
+#ifdef RT_INFRARED
+                if(kf==RT_FREQ_BIN_INFRARED) {
+                    const double si=active.local.CBE_Rad_IR_S_pred[kb]/active.V_i;
+                    const double sj=neighbor.CellP[j].CBE_Rad_IR_S_pred[kb]/V_j;
+                    for(int kd=0;kd<3;kd++) accum.CBE_Rad_IR_S_B[kb][kd]
+                        +=w*(sj-si)*(-kernel.dp[kd]);
+                }
+#endif
+            }
+#endif
         }
 #endif
     }
@@ -599,6 +627,16 @@ struct GradientsSpec
             for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
                 for(int kd = 0; kd < 3; kd++)
                     dst.CBE_B[kb][km][kd] += src.CBE_B[kb][km][kd];
+#ifdef CBE_INTEGRATOR_RADIATION
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+                for(int km=0;km<9;km++) for(int kd=0;kd<3;kd++)
+                    dst.CBE_Rad_B[kf][kb][km][kd]+=src.CBE_Rad_B[kf][kb][km][kd];
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int kd=0;kd<3;kd++)
+            dst.CBE_Rad_IR_S_B[kb][kd]+=src.CBE_Rad_IR_S_B[kb][kd];
+#endif
+#endif
 #endif
 
 #if defined(KERNEL_CRK_FACES)
@@ -653,9 +691,22 @@ struct CbeGasGradLimitActive {
     double U[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
     double grad[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
     double prev_rho[CBE_INTEGRATOR_NBASIS][3];
+#ifdef CBE_INTEGRATOR_RADIATION
+    double rad[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    float rad_grad[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#ifdef RT_INFRARED
+    double rad_s[CBE_INTEGRATOR_NBASIS];
+    float rad_s_grad[CBE_INTEGRATOR_NBASIS][3];
+#endif
+#endif
 };
 struct CbeGasGradLimitNeighbor { int j; struct particle_data *P; struct gas_cell_data *CellP; };
-struct CbeGasGradLimitOut { double phi[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS]; };
+struct CbeGasGradLimitOut {
+    double phi[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+#ifdef CBE_INTEGRATOR_RADIATION
+    double rad_phi[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS];
+#endif
+};
 
 struct CbeGasGradLimitSpec {
     static constexpr const char *loop_name = "cbe_gas_grad_limit";
@@ -683,6 +734,9 @@ struct CbeGasGradLimitSpec {
     KOKKOS_INLINE_FUNCTION static void zero_accum(AccumData &a) {
         for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
             for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) a.phi[kb][km] = 1;
+#ifdef CBE_INTEGRATOR_RADIATION
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) a.rad_phi[kf][kb]=1;
+#endif
     }
     KOKKOS_INLINE_FUNCTION static ActiveData load_active(const DeviceContext &ctx, int, int i,
                                                           double h, const CallScalars&) {
@@ -696,6 +750,19 @@ struct CbeGasGradLimitSpec {
             }
             for(int kd = 0; kd < 3; kd++) a.prev_rho[kb][kd] = ctx.CellP[i].Gradients_CBE_prev_rho[kb][kd];
         }
+#ifdef CBE_INTEGRATOR_RADIATION
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+            for(int km=0;km<9;km++) {
+                a.rad[kf][kb][km]=ctx.CellP[i].CBE_Rad_moments_pred[kf][kb][km];
+                for(int kd=0;kd<3;kd++) a.rad_grad[kf][kb][km][kd]=ctx.CellP[i].CBE_Rad_gradients[kf][kb][km][kd];
+            }
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            a.rad_s[kb]=ctx.CellP[i].CBE_Rad_IR_S_pred[kb];
+            for(int kd=0;kd<3;kd++) a.rad_s_grad[kb][kd]=ctx.CellP[i].CBE_Rad_IR_S_gradients[kb][kd];
+        }
+#endif
+#endif
         return a;
     }
     KOKKOS_INLINE_FUNCTION static NeighborData load_neighbor(const DeviceContext &ctx, int j,
@@ -744,9 +811,41 @@ struct CbeGasGradLimitSpec {
             for(int km = CBE_STRESS_BEGIN; km < CBE_STRESS_END; km++) out.phi[kb][km] = phi_s;
 #endif
         }
+#ifdef CBE_INTEGRATOR_RADIATION
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double phi=out.rad_phi[kf][kb],dq[9],trial[9];
+            const double e0=a.rad[kf][kb][0]/a.V_i;
+            const double ej0=n.CellP[j].CBE_Rad_moments_pred[kf][kb][0]/V_j;
+            const double e_scale=DMAX(DMAX(fabs(e0),fabs(ej0)),MIN_REAL_NUMBER);
+            for(int km=0;km<9;km++) {
+                dq[km]=-0.5*(a.rad_grad[kf][kb][km][0]*dp[0]+a.rad_grad[kf][kb][km][1]*dp[1]+a.rad_grad[kf][kb][km][2]*dp[2]);
+                const double qi=a.rad[kf][kb][km]/a.V_i;
+                const double qj=n.CellP[j].CBE_Rad_moments_pred[kf][kb][km]/V_j;
+                phi=DMIN(phi,cbe_bj_phi_pair_scaled(qj-qi,dq[km],e_scale,0.0));
+            }
+            if(dq[0]<0) phi=DMIN(phi,DMAX(0.0,(e0-1.0e-10*DMAX(e0,MIN_REAL_NUMBER))/(-dq[0])));
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) {
+                const double s0=a.rad_s[kb]/a.V_i;
+                const double ds=-0.5*(a.rad_s_grad[kb][0]*dp[0]+a.rad_s_grad[kb][1]*dp[1]+a.rad_s_grad[kb][2]*dp[2]);
+                if(ds<0) phi=DMIN(phi,DMAX(0.0,s0/(-ds)));
+            }
+#endif
+            phi=DMAX(0.0,DMIN(1.0,phi));
+            for(int it=0;it<24;it++) {
+                for(int km=0;km<9;km++) trial[km]=a.rad[kf][kb][km]+a.V_i*phi*dq[km];
+                if(cbe_rad_row_realizable(trial)) break;
+                phi*=0.5;
+            }
+            out.rad_phi[kf][kb]=phi;
+        }
+#endif
     }
     KOKKOS_INLINE_FUNCTION static void merge_accum(AccumData &d, const AccumData &s) {
         for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) d.phi[kb][km] = DMIN(d.phi[kb][km], s.phi[kb][km]);
+#ifdef CBE_INTEGRATOR_RADIATION
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) d.rad_phi[kf][kb]=DMIN(d.rad_phi[kf][kb],s.rad_phi[kf][kb]);
+#endif
     }
     static void apply_active_writeback(const neighbor_loop_args&, int, int i, const AccumData &a);
 };
