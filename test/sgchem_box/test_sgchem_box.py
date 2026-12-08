@@ -315,7 +315,10 @@ def test_sgchem_startup(tables, box):
 
     bad = path.join(HERE, "output_tables_changed")
     makedirs(bad, exist_ok=True)
-    for f in ("energy-table-x.txt", "eh2-table.txt", "H2-cooling-ratios.dat", "wss_z_collis.txt"):
+    # the check compares each table with the hash its install recorded in stella_tables.stamp next to it
+    # (galaxy_sf/stella_tables_check.h): copy the stamp with the tables, so the changed file is caught
+    assert path.exists(path.join(tables, "stella_tables.stamp")), "the installed tables carry no stella_tables.stamp"
+    for f in ("energy-table-x.txt", "eh2-table.txt", "H2-cooling-ratios.dat", "wss_z_collis.txt", "stella_tables.stamp"):
         shutil.copy(path.join(tables, f), bad)
     with open(path.join(bad, "wss_z_collis.txt"), "a") as f:
         f.write("\n")
@@ -325,7 +328,7 @@ def test_sgchem_startup(tables, box):
     finally:
         chdir(ROOT)
     log = open(path.join(HERE, f"test_{NAME}.out")).read()
-    assert "wss_z_collis.txt has hash" in log and "run scripts/get_stella_deps.sh" in log
+    assert "wss_z_collis.txt has hash" in log and "install with scripts/get_stella_tables.sh" in log
     assert "SGCHEM: chemistry tables built" not in log
 
 
@@ -369,10 +372,10 @@ def test_sgchem_ledger_negative_total(tmp_path):
     src = open(path.join(ROOT, "src", "system", "ledger.cc")).read()
     code = "\n".join(l for l in src.splitlines() if l.startswith(("#define LEDGER_NLIMB", "#define LEDGER_EXP0")))
     code += "\n" + re.search(r"^struct ledger_sum \{.*?\};\n", src, re.S | re.M).group(0)
-    for f in ("ledger_normalize", "ledger_add_exact", "ledger_merge", "ledger_value"):
-        code += re.search(rf"^static \w+ {f}\(.*?^}}\n", src, re.S | re.M).group(0)
+    for f in ("ledger_normalize", "ledger_exact_pieces", "ledger_add_exact", "ledger_merge", "ledger_value"):
+        code += re.search(rf"^(?:static|KOKKOS_INLINE_FUNCTION) \w+ {f}\(.*?^}}\n", src, re.S | re.M).group(0)
     c = tmp_path / "ledger_value_unit.cc"
-    c.write_text("#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n" + code + """
+    c.write_text("#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#define KOKKOS_INLINE_FUNCTION static inline\n" + code + """
 int main(void) {
     struct ledger_sum s = {{0}, 0};
     ledger_add_exact(&s, 1.5); ledger_add_exact(&s, -4.0); ledger_normalize(&s);

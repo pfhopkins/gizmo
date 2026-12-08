@@ -909,17 +909,6 @@
 #define STAR_DIRECT_GRAVITY_TYPE 4
 #define SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES (4)
 #endif
-#ifdef STARS_INTEGRATED_BY_RUMI /* Type-4 stars integrated by the RUMI++ library (gravity/rumi): star-star pairs leave the tree */
-#if defined(STARS_HERMITE_DIRECT_GRAVITY)
-#error "STARS_INTEGRATED_BY_RUMI and STARS_HERMITE_DIRECT_GRAVITY both integrate the Type-4 stars: choose one"
-#endif
-#if !defined(STAR_DIRECT_GRAVITY_TYPE) && (defined(SINK_PARTICLES) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_DIRECT_GRAVITY) || defined(HERMITE_INTEGRATION) || defined(SINK_CALC_DISTANCES) || defined(SPECIAL_POINT_MOTION) || defined(PMGRID) || defined(KETJU_REGULARIZATION)) /* first pass only: this file is read twice */
-#error "STARS_INTEGRATED_BY_RUMI takes over the tree's sink node moments for Type 4: not combinable with sinks, SINGLE_STAR_DIRECT_GRAVITY, Hermite, other SINK_CALC_DISTANCES users, PMGRID or KETJU_REGULARIZATION"
-#endif
-#define SINGLE_STAR_DIRECT_GRAVITY /* the exact star-star sum (stars not yet integrated by RUMI++) */
-#define STAR_DIRECT_GRAVITY_TYPE 4
-#define SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES (4)
-#endif
 #ifdef STARS_APPROACH_TIMESTEP /* Type-4 stars: STARFORGE's two-body step (approach and free-fall time to the nearest star, from the gravity walk) */
 #ifndef STARS_APPROACH_TIMESTEP_CHECKED /* first pass only: this file is read twice */
 #define STARS_APPROACH_TIMESTEP_CHECKED
