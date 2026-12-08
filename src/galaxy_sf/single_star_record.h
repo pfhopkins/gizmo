@@ -119,6 +119,10 @@ static inline int single_star_slot(int star_idx) {return star_idx - 1;}
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
 static inline double single_star_birth_mass(int s) {return (SingleStars.M_birth[s] > 0) ? SingleStars.M_birth[s] : SingleStars.M_drawn[s];} /* [Msun] */
 double single_star_wind_cumulative(double logM, double logZ, double log_age); /* [Msun], single_star_feedback.cc */
+#ifdef INPUT_READ_STELLA_STARS
+double single_star_ic_wind_state(int i, int *repaired); /* wind state of a single star read from initial conditions that do not hold it, single_star_feedback.cc */
+int single_star_ic_past_death(int i);   /* 1: a single star of the initial conditions alive but older than its table lifetime */
+#endif
 #endif
 
 /* records travelling with their stars through a raw particle exchange (SUBFIND redistribution; domain_exchange has its own copy of this):

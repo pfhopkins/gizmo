@@ -20,6 +20,7 @@
 #GALSF_RESOLVEDISM_CR_INJECT_FULL_SHARE # with COSMIC_RAY_FLUID (single bin): full CosmicRay_SNeFraction enters the CR fluid (divides out reduced-speed factor)
 #GALSF_RESOLVEDISM_PHOTOION_BILL_HE_ELECTRONS # with CHEMISTRYNETWORK=17: photoionisation recombination bill includes He+ electrons (1 + ABHE)
 #GALSF_FB_PHOTOIONIZATION_RECOMBINATION_AT_CELL_TEMPERATURE # photoionisation recombination bill uses T-dependent case-B alpha_B(T) above 1e4 K
+#INPUT_READ_STELLA_STARS                # start flag 0 from ICs with Stella stars: a Type 4 with SingleStarDrawnMass > 0 keeps its StellarFormationTime and record, its Metallicity is its birth Z (no SingleStarDrawnMass: no single stars; a single star needs StellarFormationTime, SingleStarBirthMetallicity, event bits 0-3, if alive an age within its lifetime, else the run stops; an aged living star without its wind state, or with 0 there, is put on its table track; absent HDF5 datasets found per file; binary IC formats 1/2 cannot flag an absent block, untested); other Type 4 particles get the zero or random age as without it
 #GALSF_FB_MECHANICAL_HEALPIX_WEIGHTS
 #GALSF_ISMDUSTCHEM_MODEL=(1)            # live dust carrier (needed by GALSF_ISMDUSTCHEM_HU_MODEL; drop SGCHEM_DGR_REMY_RUYER14)
 #GALSF_ISMDUSTCHEM_HU_MODEL

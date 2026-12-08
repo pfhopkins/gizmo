@@ -353,6 +353,48 @@ double single_star_eventrates(int i, double dt)
     return 1;
 }
 
+#ifdef INPUT_READ_STELLA_STARS
+/* 1 if single star i of the initial conditions is alive (no event bits) but older than its table death age (t_PMS + lifetime) */
+int single_star_ic_past_death(int i)
+{
+    int s = single_star_slot(P[i].StarIdx);
+    double logM, logZ; single_star_logMZ(s, &logM, &logZ);
+    return (SingleStars.event_bits[s] == 0 && single_star_age_yr(i) > single_star_death_age_yr(logM, logZ));
+}
+
+/* wind state of single star i read from initial conditions that do not hold it (NaN: dataset absent, read_ic.cc): no wind is owed at the
+   start. A living star with winds has returned the table's cumulative wind up to its present table age, the same reset as a merger
+   product (single_star_mergers.cc), so its first delivery is the table's wind from that age on; otherwise none returned (0 = M_drawn).
+   A living star with winds and an age > 0 whose ICs give 0 (or less) for either field is put back on its track the same way (Uli,
+   2026-12-05): *repaired is set to 1 then. An age-0 star with 0 is on its track already.
+   Returns, for a living star with winds whose SingleStarBirthMass was read and kept, |that (0 = M_drawn) - (mass + table wind up to
+   its last wind age)| in Msun, for read_ic's warning; else -1. */
+double single_star_ic_wind_state(int i, int *repaired)
+{
+    int s = single_star_slot(P[i].StarIdx);
+    double la = 0, M_birth = 0, d = -1;
+    int unset_la = isnan(SingleStars.last_wind_log_age[s]), unset_Mb = isnan(SingleStars.M_birth[s]);
+    *repaired = 0;
+#ifdef GALSF_RESOLVEDISM_WINDS
+    if(SingleStars.event_bits[s] == 0) {
+        if(single_star_age_yr(i) > 0) { /* present values of 0 or below: off the track */
+            if(!unset_la && SingleStars.last_wind_log_age[s] <= 0) {unset_la = 1; *repaired = 1;}
+            if(!unset_Mb && SingleStars.M_birth[s] <= 0) {unset_Mb = 1; *repaired = 1;}
+        }
+        double logM, logZ; single_star_logMZ(s, &logM, &logZ);
+        double t = single_star_table_age(DMIN(single_star_age_yr(i), single_star_death_age_yr(logM, logZ)), logM, logZ);
+        la = (t > 0) ? single_star_log_table_age(t) : 0;
+        double la_now = unset_la ? la : SingleStars.last_wind_log_age[s];
+        M_birth = P[i].Mass * UNIT_MASS_IN_SOLAR + ((la_now > 0) ? single_star_wind_cumulative(logM, logZ, la_now) : 0);
+        if(!unset_Mb) {d = fabs(((SingleStars.M_birth[s] > 0) ? SingleStars.M_birth[s] : SingleStars.M_drawn[s]) - M_birth);}
+    }
+#endif
+    if(unset_la) {SingleStars.last_wind_log_age[s] = la;}
+    if(unset_Mb) {SingleStars.M_birth[s] = M_birth;}
+    return d;
+}
+#endif
+
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (NUM_LIVE_ELEMENT_SPECIES >= 10)
 /* dust condensed in the event's ejecta (Choban+22 efficiencies), in the species of
    GALSF_ISMDUSTCHEM_MODEL: SN carbon 0.15 of C, silicate 3.5e-4 and iron 1e-3 of the key element; Type Ia iron 5e-3;
