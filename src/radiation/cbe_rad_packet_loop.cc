@@ -79,7 +79,9 @@ void CbeRadGasReturnSpec::ghost_writeback_end(const neighbor_loop_args&,const Ne
 void cbe_rad_packet_ambient_gather(void)
 {
     const int scratch_needed=DMAX(All.MaxPart,NumPart+ghost_get_num_ghosts());
-    if(!cbe_rad_packet_scratch_ensure(scratch_needed>0?scratch_needed:1)) return;
+    cbe_rad_packet_scratch_ensure(scratch_needed>0?scratch_needed:1);
+    gizmo_exit_bad_stop_if_requested("cbe_rad:ambient_scratch");
+    if(!s_packet_scratch) return;
     for(int i:ActiveParticleList) if(i>=0&&i<NumPart&&P[i].TimeBin>=0&&TimeBinActive[P[i].TimeBin]&&CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) {
         memset(&s_packet_scratch[i],0,sizeof(s_packet_scratch[i]));
     }
