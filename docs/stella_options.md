@@ -228,8 +228,10 @@ Tests: test/stella_audit_round1.
   get MAINTAIN_TREE_IN_REARRANGE, as STARFORGE sink runs always do; off: upstream behaviour. Not in the Stella configs (no
   sink macro in Stella, Uli 2026-12-02); add it to a BH-promotion build.
 The first two flags are on in the Stella configs (Uli 2026-11-29).
-- GALSF_RESOLVEDISM_SF_CRITERION (no switch, STL-599): Stella's name for the GALSF_SFR_CRITERION bitmask (the upstream alias
-  SINGLE_STAR_SINK_FORMATION stays defined, = 64, read by nothing else in Stella); only bit 64 (Jeans mass, galaxy_sf/sfr_eff.cc) is allowed, others stop the build.
+- GALSF_RESOLVEDISM_SF_CRITERION (switch, Uli 2026-12-08, GKS-273): Stella's star-formation criterion, Jeans mass
+  (galaxy_sf/sfr_eff.cc). Needs GALSF_RESOLVEDISM_SAMPLE_IMF; GALSF_SFR_CRITERION stops a Stella build (its upstream alias would
+  define SINGLE_STAR_SINK_FORMATION, a STARFORGE macro). The hybrid model (GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL) keeps
+  GALSF_SFR_CRITERION for its SSP cells and GALSF_RESOLVEDISM_HYBRID_STELLA_SFR_CRITERION for its Stella cells.
 - TEST_RAISE_METAL_SLOT0_AFTER_READ=<dZ> (test only): raises every gas cell's Metallicity[0] by dZ after the start-up read, so a
   deposit's H closure moves that mass (STL-393 test).
 Tests: test/stella_small_fixes.
@@ -268,7 +270,7 @@ with GALSF_RESOLVEDISM_ names, and what stella_dev has:
 | GALSF_RESOLVEDISM_PHOTOION_EVERY_STEP (mode of GALSF_FB_PHOTOIONIZATION_PER_DIRECTION) | same name, required with GALSF_RESOLVEDISM_PHOTOION |
 | GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES, GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE | none (node light of the last tree build) |
 | GALSF_RESOLVEDISM_ELEMENT_ABUNDANCE_BLOCK | no switch: ElementAbundance written with GALSF_RESOLVEDISM_METALS_INDIVIDUAL |
-| GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY | none (bit 2 of GALSF_SFR_CRITERION stops a Stella build) |
+| GALSF_RESOLVEDISM_SF_CONVERGING_FLOW_ONLY | none (GALSF_SFR_CRITERION stops a Stella build) |
 | GALSF_RESOLVEDISM_SNE_MECHANICAL_COUPLING | none (Stella SNe are thermal, resolvedism_fb_thermal.cc) |
 | GALSF_RESOLVEDISM_TYPE_IA_CHANDRASEKHAR_MATTER | same name, required with GALSF_RESOLVEDISM_TYPE_IA |
 | GALSF_RESOLVEDISM_IA_COMPANION_SHARE | no switch: always with GALSF_RESOLVEDISM_TYPE_IA |

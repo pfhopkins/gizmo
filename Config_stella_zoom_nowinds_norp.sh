@@ -22,7 +22,7 @@ GALSF_RESOLVEDISM                       % single stars with masses drawn from th
 GALSF_RESOLVEDISM_STELLAR_TABLES        % stellar evolution from the stella-tables tables
 GALSF_RESOLVEDISM_SAMPLE_IMF            % a new star collects its drawn mass from the gas around it
 N_STELLAR_MASS=5                        % sampled-star slots per star particle (stella_dev only)
-GALSF_SFR_CRITERION=(64)                % Stella star-formation criterion, Jeans mass (defines GALSF_RESOLVEDISM_SF_CRITERION)
+GALSF_RESOLVEDISM_SF_CRITERION      % Stella star-formation criterion: Jeans mass (Hu and Sternberg 2023)
 GALSF_RESOLVEDISM_MERGE_KEEPS_SF_COOLDOWN % a gas merge keeps the SF cooldown (gku: always with the criterion)
 GALSF_RESOLVEDISM_POPIII_STARS          % Pop III channel in gas below PopIII_Zcrit_solar
 ## feedback

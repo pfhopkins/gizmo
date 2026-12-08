@@ -370,20 +370,20 @@
 #endif
 
 
-#ifdef GALSF_RESOLVEDISM_SF_CRITERION
-#error "GALSF_RESOLVEDISM_SF_CRITERION is derived from GALSF_SFR_CRITERION, not a Config switch (STL-599)"
+#if defined(GALSF_RESOLVEDISM_SF_CRITERION) && !defined(GALSF_RESOLVEDISM_SAMPLE_IMF)
+#error "GALSF_RESOLVEDISM_SF_CRITERION (Stella's SF criterion) needs GALSF_RESOLVEDISM_SAMPLE_IMF"
+#endif
+#if defined(GALSF_RESOLVEDISM_SF_CRITERION) && defined(GALSF_SFR_CRITERION)
+#error "GALSF_RESOLVEDISM_SF_CRITERION replaces GALSF_SFR_CRITERION in Stella builds: set only one"
+#endif
+#if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL) && defined(GALSF_SFR_CRITERION)
+#error "Stella (GALSF_RESOLVEDISM_SAMPLE_IMF): set GALSF_RESOLVEDISM_SF_CRITERION, not GALSF_SFR_CRITERION (its alias would define SINGLE_STAR_SINK_FORMATION)"
 #endif
 #if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL) && defined(SINGLE_STAR_SINK_FORMATION)
 #error "Stella (GALSF_RESOLVEDISM_SAMPLE_IMF): SINGLE_STAR_SINK_FORMATION is not supported as a Config switch; set GALSF_SFR_CRITERION=(64) (STL-599)"
 #endif
 #ifdef GALSF_SFR_CRITERION // flag for pure cross-compatibility [identical functionality, just ease-of-use for galaxy simulators here]
 #define SINGLE_STAR_SINK_FORMATION GALSF_SFR_CRITERION
-#endif
-#if defined(GALSF_SFR_CRITERION) && defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL) /* Stella's name for the SF criterion (STL-599) */
-#define GALSF_RESOLVEDISM_SF_CRITERION (GALSF_SFR_CRITERION)
-#if ((GALSF_RESOLVEDISM_SF_CRITERION) & ~64)
-#error "Stella (GALSF_RESOLVEDISM_SAMPLE_IMF): GALSF_SFR_CRITERION supports only bit 64 (Jeans mass) in Stella"
-#endif
 #endif
 /* gku_stella_dev's names for behaviour stella_dev always has: required in Stella builds, no off path (GKS-243) */
 #if defined(GALSF_RESOLVEDISM_SAMPLE_IMF) && !defined(GALSF_RESOLVEDISM_PER_PARTICLE_STAR_MODEL)
