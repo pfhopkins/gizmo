@@ -12,7 +12,7 @@
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
-#include "../galaxy_sf/single_star_checks.h" /* SINGLE_STAR_CHECK (TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) */
+#include "../galaxy_sf/single_star_checks.h" /* GALSF_RESOLVEDISM_CHECK (TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) */
 
 #ifdef HYDRO_MULTIFLUID_DM_COOLING
 /* DMCoolTables OWNER (mirrors the CoolTables pattern below at line ~94 for
@@ -421,7 +421,7 @@ static void cooling_fold_reports(const struct CoolingSlotReport *r, int n)
         sgchem_cum_equilib += r[j].equilib_warnings;
         if(r[j].cr_capped) {static long n_capped = 0; if(n_capped++ == 0) {printf("SGCHEM: CR ionisation heating %g exceeds e_CR %g (ID %llu); capped at e_CR (first of possibly more)\n", r[j].cr_capped_de, r[j].cr_capped_ecr, r[j].id);}}
 #if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_RESOLVEDISM_TREECOL_PIXELS)
-        if(r[j].check_dgr_ran) {SINGLE_STAR_CHECK("dgr_consistent", !r[j].check_dgr_fail, "ID=%llu T=%g Temp_stored=%g", r[j].id, r[j].check_dgr_T, r[j].check_dgr_Tstored); SINGLE_STAR_CHECK_RAN("dgr_consistent", 1);}
+        if(r[j].check_dgr_ran) {GALSF_RESOLVEDISM_CHECK("dgr_consistent", !r[j].check_dgr_fail, "ID=%llu T=%g Temp_stored=%g", r[j].id, r[j].check_dgr_T, r[j].check_dgr_Tstored); GALSF_RESOLVEDISM_CHECK_RAN("dgr_consistent", 1);}
 #endif
         if(r[j].rc) {printf("SGCHEM FATAL: code %d on task %d (cell ID=%llu)\n", r[j].rc, ThisTask, r[j].id); fflush(stdout); endrun(78100 + r[j].rc);}
 #endif

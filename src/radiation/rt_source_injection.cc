@@ -169,7 +169,7 @@ void rt_source_injection(void)
         if (!rt_sourceinjection_active_check(i)) continue;
         if (P[i].Type == 5) { any_local_sink = 1; }
         active_src.push_back(i);
-#ifndef SINGLE_STAR_ION_PHOTON_ENERGY_FROM_TABLES
+#ifndef GALSF_RESOLVEDISM_ION_PHOTON_ENERGY_FROM_TABLES
         RtSrcLocalIn loc;
         rt_source_injection_fill_local(i, P, CellP, &loc);
         host_locals.push_back(loc);
@@ -184,12 +184,12 @@ void rt_source_injection(void)
      * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION builds can also use ONEWAY on steps
      * without active sinks. */
     int local_flags[2] = { (num_active > 0) ? 1 : 0, any_local_sink };
-#ifdef SINGLE_STAR_ION_PHOTON_ENERGY_FROM_TABLES
+#ifdef GALSF_RESOLVEDISM_ION_PHOTON_ENERGY_FROM_TABLES
     if(single_star_ion_light_count_active()) {local_flags[0] = 1;} /* the bin's photon energy is set before the sources are, on calls with a source anywhere */
 #endif
     int global_flags[2] = { 0, 0 };
     MPI_Allreduce(local_flags, global_flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-#ifdef SINGLE_STAR_ION_PHOTON_ENERGY_FROM_TABLES
+#ifdef GALSF_RESOLVEDISM_ION_PHOTON_ENERGY_FROM_TABLES
     if(global_flags[0]) {single_star_ion_photon_energy_update();}
     for(int i : active_src) {RtSrcLocalIn loc; rt_source_injection_fill_local(i, P, CellP, &loc); host_locals.push_back(loc);}
 #endif

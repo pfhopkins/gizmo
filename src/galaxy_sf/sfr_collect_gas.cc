@@ -324,8 +324,8 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
         ssc_run<SscApplySpec>(list, in, aux);
 #ifdef TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS
         for(const SscGrantRecord& r : records) { /* donors keep more than the collection floor */
-            SINGLE_STAR_CHECK("donor_mass_floor", P[r.j].Mass >= (1 - 1.0e-9) * 0.01 * All.MinMassForParticleMerger, "donor ID=%llu M_left=%.3e M_merge=%.3e", (unsigned long long)P[r.j].ID, (double)P[r.j].Mass, All.MinMassForParticleMerger);}
-        SINGLE_STAR_CHECK_RAN("donor_mass_floor", (long)records.size());
+            GALSF_RESOLVEDISM_CHECK("donor_mass_floor", P[r.j].Mass >= (1 - 1.0e-9) * 0.01 * All.MinMassForParticleMerger, "donor ID=%llu M_left=%.3e M_merge=%.3e", (unsigned long long)P[r.j].ID, (double)P[r.j].Mass, All.MinMassForParticleMerger);}
+        GALSF_RESOLVEDISM_CHECK_RAN("donor_mass_floor", (long)records.size());
 #endif
 #if defined(OUTPUT_MASS_METAL_ENERGY_LEDGER) && defined(COSMIC_RAY_FLUID)
         ledger_add(LEDGER_E_CR_COLLECTED, e_cr_0 - ssc_local_cr_energy());
@@ -394,10 +394,10 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
 #if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_RESOLVEDISM_SF_CRITERION)
     for(int j : net_donors) { /* every donor is blocked and cools down as the parent does */
         double t_cool = (CellP[j].Density > 0) ? All.SFCooldownFreeFallFraction * sqrt(3. * M_PI / (32. * All.G * CellP[j].Density * All.cf_a3inv)) : 0;
-        SINGLE_STAR_CHECK("donor_cooldown", CellP[j].SingleStarSpawnBlock == 1 && CellP[j].SingleStarSFCooldown >= (1 - 1.0e-12) * t_cool,
+        GALSF_RESOLVEDISM_CHECK("donor_cooldown", CellP[j].SingleStarSpawnBlock == 1 && CellP[j].SingleStarSFCooldown >= (1 - 1.0e-12) * t_cool,
                           "donor ID=%llu block=%d cooldown=%.6e expected=%.6e", (unsigned long long)P[j].ID, (int)CellP[j].SingleStarSpawnBlock, (double)CellP[j].SingleStarSFCooldown, t_cool);
     }
-    SINGLE_STAR_CHECK_RAN("donor_cooldown", (long)net_donors.size());
+    GALSF_RESOLVEDISM_CHECK_RAN("donor_cooldown", (long)net_donors.size());
 #endif
     { /* stars a parent formed together: set apart around it, the group's centre of mass and momentum kept (single_star_birth_offsets.h) */
         static constexpr uint64_t BIRTH_OFFSET_RNG_SALT = gizmo_loop_rng_salt("single_star_birth_offset");
@@ -451,10 +451,10 @@ double single_stars_collect_gas(long long tot_spawned, long long tot_awaiting_ga
 void single_star_attach_to_new_star(int i_star, int i, double M_drawn)
 {
 #ifdef TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS
-    SINGLE_STAR_CHECK("tree_insert", P[i_star].Pos[0] == P[i].Pos[0] && P[i_star].Pos[1] == P[i].Pos[1] && P[i_star].Pos[2] == P[i].Pos[2]
+    GALSF_RESOLVEDISM_CHECK("tree_insert", P[i_star].Pos[0] == P[i].Pos[0] && P[i_star].Pos[1] == P[i].Pos[1] && P[i_star].Pos[2] == P[i].Pos[2]
                       && (Father[i_star] == Father[i] || (TreeReconstructFlag && Father[i_star] == -1)), "ID=%llu parent=%d node=%d parent_node=%d",
                       (unsigned long long)P[i_star].ID, i, Father[i_star], Father[i]); /* linked beside its parent */
-    SINGLE_STAR_CHECK_RAN("tree_insert", 1);
+    GALSF_RESOLVEDISM_CHECK_RAN("tree_insert", 1);
 #endif
     P[i_star].Type = 4;
     P[i_star].StellarAge = All.Time;

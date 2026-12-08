@@ -4,8 +4,8 @@
  * Grudic: gas that a supernova of this step can reach before its own step ends caps its next step at 0.5 CourantFac of the arrival
  * time and, if inactive, is woken. One-way search from each supernova, radius = how far its fastest signal gets in the longest
  * occupied step; run only on steps with a supernova, evaluated where the cell lives. */
-#ifndef SINGLE_STAR_SN_WAKE_H
-#define SINGLE_STAR_SN_WAKE_H
+#ifndef GALSF_RESOLVEDISM_SN_WAKE_H
+#define GALSF_RESOLVEDISM_SN_WAKE_H
 #include <Kokkos_Core.hpp>
 #include "../declarations/allvars.h"
 #ifdef SNE_BROADCAST_TIMESTEP

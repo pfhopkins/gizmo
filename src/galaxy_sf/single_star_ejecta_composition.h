@@ -3,8 +3,8 @@
 /* Net-yield birth-composition swap for single-star SN, AGB and wind ejecta (GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION,
    STL-403). Self-contained header so both single_star_feedback.cc and test/unit/test_stella_feedback_parity_extensions.cc
    exercise the exact same implementation. */
-#ifndef SINGLE_STAR_EJECTA_COMPOSITION_H
-#define SINGLE_STAR_EJECTA_COMPOSITION_H
+#ifndef GALSF_RESOLVEDISM_EJECTA_COMPOSITION_H
+#define GALSF_RESOLVEDISM_EJECTA_COMPOSITION_H
 
 #if defined(GALSF_RESOLVEDISM_EJECTA_CARRY_BIRTH_COMPOSITION)
 /* Swaps the yield table's assumed initial composition X_init(logZ) for the star's actual birth element mass fractions
@@ -34,4 +34,4 @@ KOKKOS_INLINE_FUNCTION double single_star_ejecta_birth_composition(
 }
 #endif
 
-#endif /* SINGLE_STAR_EJECTA_COMPOSITION_H */
+#endif /* GALSF_RESOLVEDISM_EJECTA_COMPOSITION_H */

@@ -3,76 +3,76 @@
 /* Compact record of an IMF-sampled single star (GALSF_RESOLVEDISM): the few quantities only such stars carry,
    in rank-local struct-of-arrays slots, reached through P[i].StarIdx (slot + 1; 0 = no record). It follows its particle
    through domain exchange and restart files and is written to snapshots. */
-#ifndef SINGLE_STAR_RECORD_H
-#define SINGLE_STAR_RECORD_H
+#ifndef GALSF_RESOLVEDISM_RECORD_H
+#define GALSF_RESOLVEDISM_RECORD_H
 #include <stdint.h>
 #include <vector>
 #ifdef GALSF_RESOLVEDISM_RECORDS
 #ifdef KETJU_REGULARIZATION
 #include "../gravity/ketju/ketju_member_state.h"
 #ifdef KETJU_PN_REMNANT_TAG
-#define SINGLE_STAR_RECORD_KETJU_FIELDS(X) X(struct ketju_member_state, ketju, "chain member state") X(int8_t, remnant_tag, "remnant type + 1; 0 = live star")
+#define GALSF_RESOLVEDISM_RECORD_KETJU_FIELDS(X) X(struct ketju_member_state, ketju, "chain member state") X(int8_t, remnant_tag, "remnant type + 1; 0 = live star")
 #else
-#define SINGLE_STAR_RECORD_KETJU_FIELDS(X) X(struct ketju_member_state, ketju, "chain member state")
+#define GALSF_RESOLVEDISM_RECORD_KETJU_FIELDS(X) X(struct ketju_member_state, ketju, "chain member state")
 #endif
 #else
-#define SINGLE_STAR_RECORD_KETJU_FIELDS(X)
+#define GALSF_RESOLVEDISM_RECORD_KETJU_FIELDS(X)
 #endif
 #ifdef STARS_INTEGRATED_BY_RUMI
 #include "../gravity/rumi/rumi_member_state.h"
-#define SINGLE_STAR_RECORD_RUMI_FIELDS(X) X(struct rumi_member_state, rumi, "RUMI++ step state")
+#define GALSF_RESOLVEDISM_RECORD_RUMI_FIELDS(X) X(struct rumi_member_state, rumi, "RUMI++ step state")
 #else
-#define SINGLE_STAR_RECORD_RUMI_FIELDS(X)
+#define GALSF_RESOLVEDISM_RECORD_RUMI_FIELDS(X)
 #endif
 
 #ifdef GALSF_RESOLVEDISM_EVENT_LOGS
-#define SINGLE_STAR_RECORD_LOG_FIELDS(X) X(double, u_ambient, "mass-weighted gas specific energy around the star [code]")
+#define GALSF_RESOLVEDISM_RECORD_LOG_FIELDS(X) X(double, u_ambient, "mass-weighted gas specific energy around the star [code]")
 #else
-#define SINGLE_STAR_RECORD_LOG_FIELDS(X)
+#define GALSF_RESOLVEDISM_RECORD_LOG_FIELDS(X)
 #endif
 
 /* the fields: X(type, name, comment); a field is added together with its first user */
 #ifdef GALSF_RESOLVEDISM_POPIII_STARS
-#define SINGLE_STAR_RECORD_POPIII_FIELDS(X) X(int8_t, popIII, "1: formed through the Pop III channel (pristine gas, Pop III IMF, birth Z below the critical Z)")
+#define GALSF_RESOLVEDISM_RECORD_POPIII_FIELDS(X) X(int8_t, popIII, "1: formed through the Pop III channel (pristine gas, Pop III IMF, birth Z below the critical Z)")
 #else
-#define SINGLE_STAR_RECORD_POPIII_FIELDS(X)
+#define GALSF_RESOLVEDISM_RECORD_POPIII_FIELDS(X)
 #endif
-#define SINGLE_STAR_RECORD_FIELDS(X) \
+#define GALSF_RESOLVEDISM_RECORD_FIELDS(X) \
     X(double, M_drawn, "drawn IMF mass [Msun]: the evolution mass for the tables") \
     X(double, Z_birth, "total metallicity at birth (mass fraction)") \
-    SINGLE_STAR_RECORD_POPIII_FIELDS(X) \
-    SINGLE_STAR_RECORD_TABLE_FIELDS(X) \
-    SINGLE_STAR_RECORD_FEEDBACK_FIELDS(X) \
-    SINGLE_STAR_RECORD_KETJU_FIELDS(X) \
-    SINGLE_STAR_RECORD_RUMI_FIELDS(X)
+    GALSF_RESOLVEDISM_RECORD_POPIII_FIELDS(X) \
+    GALSF_RESOLVEDISM_RECORD_TABLE_FIELDS(X) \
+    GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X) \
+    GALSF_RESOLVEDISM_RECORD_KETJU_FIELDS(X) \
+    GALSF_RESOLVEDISM_RECORD_RUMI_FIELDS(X)
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
 #if defined(GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE) || defined(GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES)
 struct single_star_tree_lum {float L[N_RT_FREQ_BINS];};
-#define SINGLE_STAR_RECORD_TREE_FIELDS(X) X(struct single_star_tree_lum, tree_lum, "band luminosities as the gravity-tree nodes last saw them [code]")
+#define GALSF_RESOLVEDISM_RECORD_TREE_FIELDS(X) X(struct single_star_tree_lum, tree_lum, "band luminosities as the gravity-tree nodes last saw them [code]")
 #else
-#define SINGLE_STAR_RECORD_TREE_FIELDS(X)
+#define GALSF_RESOLVEDISM_RECORD_TREE_FIELDS(X)
 #endif
-#ifdef SINGLE_STAR_ION_PHOTON_ENERGY_FROM_TABLES
-#define SINGLE_STAR_RECORD_ION_FIELDS(X) X(double, L_ion_counted, "ionising light [erg/s] in the rank sum of the mean photon energy") X(double, Q_ion_counted, "ionising photons [1/s], likewise")
+#ifdef GALSF_RESOLVEDISM_ION_PHOTON_ENERGY_FROM_TABLES
+#define GALSF_RESOLVEDISM_RECORD_ION_FIELDS(X) X(double, L_ion_counted, "ionising light [erg/s] in the rank sum of the mean photon energy") X(double, Q_ion_counted, "ionising photons [1/s], likewise")
 #else
-#define SINGLE_STAR_RECORD_ION_FIELDS(X)
+#define GALSF_RESOLVEDISM_RECORD_ION_FIELDS(X)
 #endif
-#ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
-#define SINGLE_STAR_RECORD_DUST_FIELDS(X) X(double, dust_ambient, "mass-weighted dust mass fraction of the gas around the star")
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE_LIVE_DUST
+#define GALSF_RESOLVEDISM_RECORD_DUST_FIELDS(X) X(double, dust_ambient, "mass-weighted dust mass fraction of the gas around the star")
 #else
-#define SINGLE_STAR_RECORD_DUST_FIELDS(X)
+#define GALSF_RESOLVEDISM_RECORD_DUST_FIELDS(X)
 #endif
-#define SINGLE_STAR_RECORD_TABLE_FIELDS(X) \
+#define GALSF_RESOLVEDISM_RECORD_TABLE_FIELDS(X) \
     X(float, rho_birth, "physical gas density of the parent cell at birth [code]; 0 = unknown") \
-    SINGLE_STAR_RECORD_ION_FIELDS(X) \
-    SINGLE_STAR_RECORD_DUST_FIELDS(X) \
-    SINGLE_STAR_RECORD_TREE_FIELDS(X)
+    GALSF_RESOLVEDISM_RECORD_ION_FIELDS(X) \
+    GALSF_RESOLVEDISM_RECORD_DUST_FIELDS(X) \
+    GALSF_RESOLVEDISM_RECORD_TREE_FIELDS(X)
 #else
-#define SINGLE_STAR_RECORD_TABLE_FIELDS(X)
+#define GALSF_RESOLVEDISM_RECORD_TABLE_FIELDS(X)
 #endif
 
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
-#define SINGLE_STAR_RECORD_FEEDBACK_FIELDS(X) \
+#define GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X) \
     X(double, M_at_SN_trigger, "particle mass when its supernova was triggered [code]; 0 = none pending") \
     X(uint16_t, no_deposit_count, "steps a triggered event found no neighbour weight") \
     X(double, last_wind_log_age, "table age (log10 yr) up to which winds have been returned; 0 = none yet") \
@@ -80,23 +80,23 @@ struct single_star_tree_lum {float L[N_RT_FREQ_BINS];};
     X(double, wind_mass, "wind mass of this step's delivery [Msun], held while the delivery couples") \
     X(double, wind_speed, "wind speed of this step's delivery [km/s]") \
     X(uint8_t, event_bits, "single_star_event_bits") \
-    SINGLE_STAR_RECORD_LOG_FIELDS(X)
+    GALSF_RESOLVEDISM_RECORD_LOG_FIELDS(X)
 enum single_star_event_bits {SINGLE_STAR_EVENT_SN_DONE = 1, SINGLE_STAR_EVENT_AGB_DONE = 2};
 #else
-#define SINGLE_STAR_RECORD_FEEDBACK_FIELDS(X)
+#define GALSF_RESOLVEDISM_RECORD_FEEDBACK_FIELDS(X)
 #endif
 
 /* one record, as it travels between ranks */
 struct single_star_record {
 #define SSR_MEMBER(type, name, comment) type name;
-    SINGLE_STAR_RECORD_FIELDS(SSR_MEMBER)
+    GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_MEMBER)
 #undef SSR_MEMBER
 };
 
 /* the slots: one array per field, plus the used flag */
 struct single_star_records {
 #define SSR_ARRAY(type, name, comment) type *name;
-    SINGLE_STAR_RECORD_FIELDS(SSR_ARRAY)
+    GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_ARRAY)
 #undef SSR_ARRAY
     uint8_t *used;
     int capacity, n_used;

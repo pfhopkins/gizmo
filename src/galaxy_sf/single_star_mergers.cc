@@ -7,14 +7,14 @@
 #include "../core/proto.h"
 #include "single_star_mergers.h"
 #include "single_star_record.h"
-#ifdef SINGLE_STAR_MERGER_PRODUCT
+#ifdef GALSF_RESOLVEDISM_MERGER_PRODUCT
 #include "stellar_evolution_tables.h"
 #endif
 
 /* the survivor of a merger takes the victims' metals and drawn mass */
 #ifdef STAR_MERGERS_SHARED
 
-#ifdef SINGLE_STAR_MERGER_PRODUCT
+#ifdef GALSF_RESOLVEDISM_MERGER_PRODUCT
 /* formation time (StellarFormationTime convention) of a star that is age_yr old now */
 static double star_formation_time_for_age(double age_yr)
 {
@@ -61,7 +61,7 @@ void star_mergers_apply(std::vector<star_merger_action> &actions, const char *ta
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
             if(P[v].StarIdx > 0) {buf[n_met + 3] = single_star_birth_mass(single_star_slot(P[v].StarIdx));}
 #endif
-#ifdef SINGLE_STAR_MERGER_PRODUCT
+#ifdef GALSF_RESOLVEDISM_MERGER_PRODUCT
             if(P[v].StarIdx > 0) {buf[n_met + 2] = single_star_age_yr(v);}
 #endif
 #endif
@@ -92,7 +92,7 @@ void star_mergers_apply(std::vector<star_merger_action> &actions, const char *ta
         for(int k = 0; k < NUM_METAL_SPECIES; k++) P[s_idx].Metallicity[k] = (a.M_old * P[s_idx].Metallicity[k] + a.buf_sum[k]) / M_sum;
 #endif
 #ifdef GALSF_RESOLVEDISM
-#ifdef SINGLE_STAR_MERGER_PRODUCT
+#ifdef GALSF_RESOLVEDISM_MERGER_PRODUCT
         if(P[s_idx].StarIdx > 0 && SingleStars.M_drawn[single_star_slot(P[s_idx].StarIdx)] > 0 && SingleStars.event_bits[single_star_slot(P[s_idx].StarIdx)] == 0) {
             /* a main-sequence star of the merged mass, birth Z mass-weighted, MS fraction 0.1 sum_i M_i f_i / M (Hurley, Pols & Tout 2002 eq. 80) */
             int s = single_star_slot(P[s_idx].StarIdx);

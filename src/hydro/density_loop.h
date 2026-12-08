@@ -143,7 +143,7 @@ struct DensityAccumData {
 #ifdef GALSF_RESOLVEDISM_EVENT_LOGS
     MyDouble                   UAround;
 #endif
-#ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE_LIVE_DUST
     MyDouble                   DustAround;
 #endif
 
@@ -413,7 +413,7 @@ struct DensitySpec {
 #ifdef GALSF_RESOLVEDISM_EVENT_LOGS
         local.UAround          += peer.UAround;
 #endif
-#ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE_LIVE_DUST
         local.DustAround       += peer.DustAround;
 #endif
         local.DrkernNgb        += peer.DrkernNgb;
@@ -994,7 +994,7 @@ struct DensitySpec {
 #ifdef GALSF_RESOLVEDISM_EVENT_LOGS
         accum.UAround          = 0;
 #endif
-#ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE_LIVE_DUST
         accum.DustAround       = 0;
 #endif
         accum.DrkernNgb        = 0;
@@ -1257,7 +1257,7 @@ struct DensitySpec {
 #ifdef GALSF_RESOLVEDISM_EVENT_LOGS
         accum.UAround += mj_wk * (double)CellPj->InternalEnergyPred;
 #endif
-#ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE_LIVE_DUST
         accum.DustAround += mj_wk * (double)CellPj->ISMDustChem_Dust_Metal[0];
 #endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))

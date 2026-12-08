@@ -62,7 +62,7 @@ static int single_star_luminosity_age(int i, double *logM, double *logZ, double 
 /* age [yr] from which single star i ionises: stars of at least 8 Msun, from the end of the pre-main sequence and of
    min(Kelvin-Helmholtz time 1.5e7 yr (M/Msun)^-2.1, free-fall time at the birth density), at most 1 Myr, as the reference
    implementation (no second delay when the birth density is unknown); -1 if it never does */
-double single_star_ionizing_onset_yr(int i) {return single_star_ionizing_onset_yr_core(stellar_tables_host_view(), SINGLE_STAR_RECORD_HOST_VIEW(), P, i);} /* single_star_luminosity_functions.h */
+double single_star_ionizing_onset_yr(int i) {return single_star_ionizing_onset_yr_core(stellar_tables_host_view(), GALSF_RESOLVEDISM_RECORD_HOST_VIEW(), P, i);} /* single_star_luminosity_functions.h */
 
 /* as single_star_luminosity_age, for the ionising band (from single_star_ionizing_onset_yr) */
 static int single_star_ionizing_age(int i, double *logM, double *logZ, double *log_age)
@@ -95,8 +95,8 @@ double single_star_ionizing_photon_rate(int i)
 
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM) && defined(GALSF_FB_MECHANICAL)
 
-#define SINGLE_STAR_WIND_MIN_MASS 8.0    /* drawn mass [Msun] above which winds are returned during the star's life */
-#define SINGLE_STAR_AGB_SPEED_KMS 30.0   /* planetary-nebula ejection speed */
+#define GALSF_RESOLVEDISM_WIND_MIN_MASS 8.0    /* drawn mass [Msun] above which winds are returned during the star's life */
+#define GALSF_RESOLVEDISM_AGB_SPEED_KMS 30.0   /* planetary-nebula ejection speed */
 #ifdef GALSF_RESOLVEDISM_TYPE_IA
 #define IA_T_MIN_GYR 0.04     /* minimum delay [Gyr] */
 #define IA_F_WD 0.76          /* mass fraction of the IMF in white-dwarf progenitors */
@@ -236,7 +236,7 @@ static void single_star_event_of(int i, int kind, struct single_star_event *ev)
         return;
     }
     if(kind == SSE_AGB) {
-        ev->v_kms = SINGLE_STAR_AGB_SPEED_KMS;
+        ev->v_kms = GALSF_RESOLVEDISM_AGB_SPEED_KMS;
     } else {
         ev->E = 1.e51;
 #ifdef RESOLVED_ISM_VARIABLE_SN_ENERGY /* Uli 2026-11-19: by default every explosion 1e51 erg */
@@ -279,15 +279,15 @@ static double single_star_stochastic_mass_now(int s, double logM, double logZ, i
     }
     return DMAX(SingleStars.M_drawn[s] - w, 0) / UNIT_MASS_IN_SOLAR;
 }
-#define SINGLE_STAR_TRIGGER_MASS(i, s, logM, logZ, wd) single_star_stochastic_mass_now(s, logM, logZ, wd)
+#define GALSF_RESOLVEDISM_TRIGGER_MASS(i, s, logM, logZ, wd) single_star_stochastic_mass_now(s, logM, logZ, wd)
 #else
-#define SINGLE_STAR_TRIGGER_MASS(i, s, logM, logZ, wd) (P[i].Mass)
+#define GALSF_RESOLVEDISM_TRIGGER_MASS(i, s, logM, logZ, wd) (P[i].Mass)
 #endif
 static long long SingleStarStochasticClamps = 0;
 #ifdef GALSF_RESOLVEDISM_STOCHASTIC_IMF
-#define SINGLE_STAR_MASS_AFTER_DEATH(i, ev) (P[i].Mass) /* the carrier keeps what the ejecta left: no remnant reset */
+#define GALSF_RESOLVEDISM_MASS_AFTER_DEATH(i, ev) (P[i].Mass) /* the carrier keeps what the ejecta left: no remnant reset */
 #else
-#define SINGLE_STAR_MASS_AFTER_DEATH(i, ev) ((ev).M_rem / UNIT_MASS_IN_SOLAR)
+#define GALSF_RESOLVEDISM_MASS_AFTER_DEATH(i, ev) ((ev).M_rem / UNIT_MASS_IN_SOLAR)
 #endif /* stochastic IMF: events whose ejecta exceeded the carrier particle's mass */
 
 double single_star_eventrates(int i, double dt)
@@ -307,7 +307,7 @@ double single_star_eventrates(int i, double dt)
         p *= (TEST_SINGLE_STARS_TYPE_IA_RATE_MULTIPLIER); /* test only */
 #endif
         if(single_star_random_number(i, SINGLE_STAR_IA_RNG_SALT, (uint64_t)All.Ti_Current, 0) < p) {
-            SingleStars.M_at_SN_trigger[s] = SINGLE_STAR_TRIGGER_MASS(i, s, logM, logZ, 1); P[i].SNe_ThisTimeStep = 1; return 1;
+            SingleStars.M_at_SN_trigger[s] = GALSF_RESOLVEDISM_TRIGGER_MASS(i, s, logM, logZ, 1); P[i].SNe_ThisTimeStep = 1; return 1;
         }
 #endif
         return 0;
@@ -335,9 +335,9 @@ double single_star_eventrates(int i, double dt)
 #endif
     if(!dead) {
         double t = single_star_table_age(DMIN(age, age_end), logM, logZ), la = single_star_log_table_age(t), dM_min = 1.e-10;
-        if(!winds || SingleStars.M_drawn[s] < SINGLE_STAR_WIND_MIN_MASS || t <= 0) {return 0;}
+        if(!winds || SingleStars.M_drawn[s] < GALSF_RESOLVEDISM_WIND_MIN_MASS || t <= 0) {return 0;}
 #ifndef GALSF_RESOLVEDISM_WINDS_CONTINUOUS
-        dM_min = DMIN(0.01 + 0.19 * (SingleStars.M_drawn[s] - SINGLE_STAR_WIND_MIN_MASS) / 342., 0.2) * SingleStars.M_drawn[s]; /* hold it until the mass owed is 1% (8 Msun) to 20% of the drawn mass */
+        dM_min = DMIN(0.01 + 0.19 * (SingleStars.M_drawn[s] - GALSF_RESOLVEDISM_WIND_MIN_MASS) / 342., 0.2) * SingleStars.M_drawn[s]; /* hold it until the mass owed is 1% (8 Msun) to 20% of the drawn mass */
 #endif
         double dM = single_star_wind_owed(i, s, logM, logZ, la);
         if(dM > dM_min) {single_star_deliver_wind(i, s, logM, logZ, la, dM);}
@@ -348,7 +348,7 @@ double single_star_eventrates(int i, double dt)
         double t = single_star_table_age(t_end, logM, logZ), la = single_star_log_table_age(t), dM = (t > 0) ? single_star_wind_owed(i, s, logM, logZ, la) : 0;
         if(dM > 1.e-6 && SingleStars.no_deposit_count[s] < 2) {single_star_deliver_wind(i, s, logM, logZ, la, dM); return 0;}
     }
-    SingleStars.M_at_SN_trigger[s] = SINGLE_STAR_TRIGGER_MASS(i, s, logM, logZ, 0); /* death: store the mass for every pack of the event (the particle's, or with the stochastic IMF the drawn star's) */
+    SingleStars.M_at_SN_trigger[s] = GALSF_RESOLVEDISM_TRIGGER_MASS(i, s, logM, logZ, 0); /* death: store the mass for every pack of the event (the particle's, or with the stochastic IMF the drawn star's) */
     if(is_wd) {P[i].MassReturn_ThisTimeStep = 1;} else {P[i].SNe_ThisTimeStep = 1;}
     return 1;
 }
@@ -776,8 +776,8 @@ void single_star_feedback_finalize(const int *list, int n)
 #endif
 #ifdef TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS
         if(ev.Mej > 0) { /* a booked event left the star; trace of its table ejecta and the slot yields it sent */
-            SINGLE_STAR_CHECK("fb_booked_deposited", removed >= (1 - 1.0e-6) * ev.Mej, "kind=%d ID=%llu M_ejecta=%g removed=%g", kind, (unsigned long long)P[i].ID, ev.Mej, removed);
-            SINGLE_STAR_CHECK_RAN("fb_booked_deposited", 1);
+            GALSF_RESOLVEDISM_CHECK("fb_booked_deposited", removed >= (1 - 1.0e-6) * ev.Mej, "kind=%d ID=%llu M_ejecta=%g removed=%g", kind, (unsigned long long)P[i].ID, ev.Mej, removed);
+            GALSF_RESOLVEDISM_CHECK_RAN("fb_booked_deposited", 1);
             struct addFB_evaluate_data_in_ tr; memset(&tr, 0, sizeof(tr)); single_star_particle2in(&tr, i, (kind == SSE_SN || kind == SSE_IA) ? 0 : 1);
             const char *ch[5] = {"", "SN", "AGB", "wind", "Ia"};
             printf("SINGLE_STAR_YIELDS ch=%s ID=%llu t=%.17g table", ch[kind], (unsigned long long)P[i].ID, All.Time);
@@ -807,7 +807,7 @@ void single_star_feedback_finalize(const int *list, int n)
           if(ev.E > 0 || ev.v_kms > 1000.) {ledger_add(LEDGER_E_CR_OFFERED, All.CosmicRay_SNeFraction * e);}}
 #endif
          ESTEP_BOOK((kind == SSE_IA) ? EBK_FB_IA : (kind == SSE_AGB) ? EBK_FB_AGB : (kind == SSE_WIND) ? EBK_FB_WIND : (ev.E > 0) ? EBK_FB_SN : EBK_FB_FAILED, (ev.E > 0) ? dm * (ev.E / UNIT_ENERGY_IN_CGS) / (ev.Mej / UNIT_MASS_IN_SOLAR) : 0.5 * dm * pow(ev.v_kms / UNIT_VEL_IN_KMS, 2)); /* energy trace: what the event gives, at the star, booked by kind as stella_dev (fb_sn, fb_ia, fb_failed, fb_wind, fb_agb; all in the fb_mech stage) */
-         if(kind != SSE_WIND) {double dr = P[i].Mass - SINGLE_STAR_MASS_AFTER_DEATH(i, ev); ledger_add(LEDGER_M_REMNANT_RESET, dr); ledger_add(LEDGER_MZ_STARS_LOST, dr * P[i].Metallicity[0]);
+         if(kind != SSE_WIND) {double dr = P[i].Mass - GALSF_RESOLVEDISM_MASS_AFTER_DEATH(i, ev); ledger_add(LEDGER_M_REMNANT_RESET, dr); ledger_add(LEDGER_MZ_STARS_LOST, dr * P[i].Metallicity[0]);
 #ifdef LEDGER_SLOTS
              for(int k = 0; k < NUM_METAL_SPECIES; k++) {ledger_add_slot(LEDGER_SLOT_FROM_STARS, k, dr * P[i].Metallicity[k]);}
 #endif
@@ -826,10 +826,10 @@ void single_star_feedback_finalize(const int *list, int n)
             continue; /* winds are frequent: not logged per step */
         }
         ssfb_rows.insert(ssfb_rows.end(), row, row + SSFB_LOG_COLS);
-        ESTEP_BOOK(EBK_FB_REMNANT_KIN, 0.5 * (SINGLE_STAR_MASS_AFTER_DEATH(i, ev) - P[i].Mass) * P[i].Vel.norm_sq() * All.cf_a2inv); /* kinetic energy of the mass the remnant reset removes */
-        P[i].Mass = SINGLE_STAR_MASS_AFTER_DEATH(i, ev); /* exactly the table remnant (0: PISN, Type Ia removes the particle); stochastic IMF: the carrier's rest */
+        ESTEP_BOOK(EBK_FB_REMNANT_KIN, 0.5 * (GALSF_RESOLVEDISM_MASS_AFTER_DEATH(i, ev) - P[i].Mass) * P[i].Vel.norm_sq() * All.cf_a2inv); /* kinetic energy of the mass the remnant reset removes */
+        P[i].Mass = GALSF_RESOLVEDISM_MASS_AFTER_DEATH(i, ev); /* exactly the table remnant (0: PISN, Type Ia removes the particle); stochastic IMF: the carrier's rest */
 #ifdef TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS
-        if(ev.M_trigger - ev.M_rem > 1.0e-6) {SINGLE_STAR_CHECK("fb_booked_deposited", P[i].Mass * UNIT_MASS_IN_SOLAR < ev.M_trigger * (1 - 1.0e-6), "kind=%d ID=%llu M_trigger=%g M_now=%g", kind, (unsigned long long)P[i].ID, ev.M_trigger, P[i].Mass * UNIT_MASS_IN_SOLAR);}
+        if(ev.M_trigger - ev.M_rem > 1.0e-6) {GALSF_RESOLVEDISM_CHECK("fb_booked_deposited", P[i].Mass * UNIT_MASS_IN_SOLAR < ev.M_trigger * (1 - 1.0e-6), "kind=%d ID=%llu M_trigger=%g M_now=%g", kind, (unsigned long long)P[i].ID, ev.M_trigger, P[i].Mass * UNIT_MASS_IN_SOLAR);}
 #endif
         SingleStars.event_bits[s] |= (kind == SSE_AGB) ? SINGLE_STAR_EVENT_AGB_DONE : SINGLE_STAR_EVENT_SN_DONE;
 #ifdef KETJU_PN_REMNANT_TAG

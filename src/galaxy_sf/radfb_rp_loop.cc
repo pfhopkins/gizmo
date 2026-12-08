@@ -636,7 +636,7 @@ static double radfb_rp_gas_kinetic_energy(void) /* this rank's gas kinetic energ
    and one Allreduce lie between them). */
 KOKKOS_INLINE_FUNCTION double radp_cell_dgr(const struct particle_data *pp, const struct gas_cell_data *cell, int i) /* the cell's dust-to-gas ratio for the direct term; hot gas none */
 {
-#ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE_LIVE_DUST
     return (cell[i].Temp > 1.0e5) ? 0 : DMAX(sgchem_cell_dust_to_gas_ratio(pp, cell, i), 0.); /* the cell's live dust */
 #else
     return (cell[i].Temp > 1.0e5) ? 0 : DMAX(sgchem_dust_to_gas_ratio(pp[i].Metallicity[0]), 0.);

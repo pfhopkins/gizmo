@@ -1219,7 +1219,7 @@ double single_star_ionizing_luminosity_cgs(int i);
 double single_star_ionizing_photon_rate(int i);
 double single_star_ionizing_onset_yr(int i);
 #if defined(GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE) || defined(GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES)
-#define SINGLE_STAR_TREE_LUM_TOL 1.e-2 /* a star's band luminosity may drift this fraction of its own before the nodes follow it */
+#define GALSF_RESOLVEDISM_TREE_LUM_TOL 1.e-2 /* a star's band luminosity may drift this fraction of its own before the nodes follow it */
 #endif
 #ifdef GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE
 void single_star_light_switch_check(void);
@@ -1282,7 +1282,7 @@ int single_star_band_luminosities_cgs(int i, double *L, double *L_bol); /* host 
 #if defined(GALSF_RESOLVEDISM_TREECOL_PIXELS_STELLAR_BAND_FLUXES) || defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS)
 int single_star_rt_band_luminosities(int i, int mode, double *lum, struct particle_data *pp); /* host only */
 #endif
-#ifdef SINGLE_STAR_ION_PHOTON_ENERGY_FROM_TABLES
+#ifdef GALSF_RESOLVEDISM_ION_PHOTON_ENERGY_FROM_TABLES
 int single_star_ion_light_count_active(void);
 void single_star_ion_photon_energy_update(void);
 #endif

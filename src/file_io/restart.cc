@@ -58,7 +58,7 @@ static struct restart_layout_header restart_layout_header_of_this_run(void)
 #endif
 #ifdef GALSF_RESOLVEDISM_RECORDS
 #define SSR_BYTES(type, name, comment) + sizeof(type)
-    hdr.item_size[RESTART_ITEM_SINGLE_STAR] = 0 SINGLE_STAR_RECORD_FIELDS(SSR_BYTES) + sizeof(uint8_t); /* bytes per record slot */
+    hdr.item_size[RESTART_ITEM_SINGLE_STAR] = 0 GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_BYTES) + sizeof(uint8_t); /* bytes per record slot */
 #undef SSR_BYTES
 #ifdef GALSF_FB_PHOTOIONIZATION_PER_DIRECTION
     hdr.item_size[RESTART_ITEM_PHOTOION_FRONT] = (unsigned long long) photoion_front_record_bytes();
@@ -555,7 +555,7 @@ void restart(int modus)
 	      if(modus) {single_star_record_reset(cap);}
 	      if(cap > 0) {
 #define SSR_IO(type, name, comment) byten(SingleStars.name, cap * sizeof(type), modus);
-	          SINGLE_STAR_RECORD_FIELDS(SSR_IO)
+	          GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_IO)
 #undef SSR_IO
 	          byten(SingleStars.used, cap * sizeof(uint8_t), modus);
 	      }

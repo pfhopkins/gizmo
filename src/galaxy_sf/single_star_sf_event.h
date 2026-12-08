@@ -1,8 +1,8 @@
 /* Copyright (c) 2026 Ulrich Steinwandel
    Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
 /* One single-star formation event: the decision of which stars form, as a pure function, shared by sfr_eff.cc and the unit tests. */
-#ifndef SINGLE_STAR_SF_EVENT_H
-#define SINGLE_STAR_SF_EVENT_H
+#ifndef GALSF_RESOLVEDISM_SF_EVENT_H
+#define GALSF_RESOLVEDISM_SF_EVENT_H
 #include <math.h>
 #include <vector>
 

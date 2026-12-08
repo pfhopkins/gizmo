@@ -1,12 +1,12 @@
-#ifndef SINGLE_STAR_MERGERS_H
-#define SINGLE_STAR_MERGERS_H
+#ifndef GALSF_RESOLVEDISM_MERGERS_H
+#define GALSF_RESOLVEDISM_MERGERS_H
 /* Stellar mergers handed back from the few-body integrator (KETJU or RUMI++): the victims' metals and drawn masses go to the survivor. */
 #include <vector>
 #if (defined(KETJU_REGULARIZATION) && (defined(KETJU_MERGE_STARS) || defined(KETJU_MERGE_BH))) || defined(STARS_INTEGRATED_BY_RUMI)
 #define STAR_MERGERS_SHARED
 #endif
 #if ((defined(KETJU_REGULARIZATION) && defined(KETJU_MERGE_STARS)) || defined(STARS_INTEGRATED_BY_RUMI)) && defined(GALSF_RESOLVEDISM) && defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_FB_MECHANICAL)
-#define SINGLE_STAR_MERGER_PRODUCT /* collision products get table state (Hurley+2002 rejuvenation) */
+#define GALSF_RESOLVEDISM_MERGER_PRODUCT /* collision products get table state (Hurley+2002 rejuvenation) */
 #endif
 #ifdef STAR_MERGERS_SHARED
 /* one merger: the victim (merged away) and the survivor that takes its mass and metals */

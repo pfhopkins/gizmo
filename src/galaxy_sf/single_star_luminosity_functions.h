@@ -5,8 +5,8 @@
    The host wrappers in single_star_luminosity.cc call them with the host tables and SingleStars; a device kernel with
    All.StellarTablesDev and All.SingleStarRecDev (read through the translation unit's All mirror). Include after allvars.h
    and proto.h; in a Kokkos translation unit after gpu_all_mirror.h. */
-#ifndef SINGLE_STAR_LUMINOSITY_FUNCTIONS_H
-#define SINGLE_STAR_LUMINOSITY_FUNCTIONS_H
+#ifndef GALSF_RESOLVEDISM_LUMINOSITY_FUNCTIONS_H
+#define GALSF_RESOLVEDISM_LUMINOSITY_FUNCTIONS_H
 
 #include "stellar_evolution_tables.h"
 #include "../gravity/cosmology_functions.h"   /* evaluate_time_since_t_initial_in_Gyr_core */
@@ -14,7 +14,7 @@
 #if defined(GALSF_RESOLVEDISM_STELLAR_TABLES) && defined(GALSF_RESOLVEDISM)
 
 /* the host records as a view (SingleStars lives in shared space: the same addresses as All.SingleStarRecDev) */
-#define SINGLE_STAR_RECORD_HOST_VIEW() (SingleStarRecordView{SingleStars.M_drawn, SingleStars.Z_birth, SingleStars.rho_birth})
+#define GALSF_RESOLVEDISM_RECORD_HOST_VIEW() (SingleStarRecordView{SingleStars.M_drawn, SingleStars.Z_birth, SingleStars.rho_birth})
 
 KOKKOS_INLINE_FUNCTION double single_star_band_lum_cgs(double log_l) {double l = pow(10., log_l); return (isfinite(l) && l > 0) ? l : 0;}
 
@@ -23,11 +23,11 @@ KOKKOS_INLINE_FUNCTION double single_star_band_lum_cgs(double log_l) {double l =
    Without GRAVTREE_SOURCE_LAZY_SUPPORTED (GR_TABULATED_COSMOLOGY*) the age reads host-only tables and no device code calls
    these lookups: the host function then serves both passes */
 #if (defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)) && defined(GRAVTREE_SOURCE_DEVICE_TU) && defined(GRAVTREE_SOURCE_LAZY_SUPPORTED)
-#define SINGLE_STAR_TIME_SINCE_GYR(t) evaluate_time_since_t_initial_in_Gyr_core(t)
+#define GALSF_RESOLVEDISM_TIME_SINCE_GYR(t) evaluate_time_since_t_initial_in_Gyr_core(t)
 #else
-#define SINGLE_STAR_TIME_SINCE_GYR(t) evaluate_time_since_t_initial_in_Gyr(t)
+#define GALSF_RESOLVEDISM_TIME_SINCE_GYR(t) evaluate_time_since_t_initial_in_Gyr(t)
 #endif
-KOKKOS_INLINE_FUNCTION double single_star_age_yr_core(const struct particle_data *pp, int i) {return DMAX(SINGLE_STAR_TIME_SINCE_GYR(pp[i].StellarAge), 0.) * 1.e9;}
+KOKKOS_INLINE_FUNCTION double single_star_age_yr_core(const struct particle_data *pp, int i) {return DMAX(GALSF_RESOLVEDISM_TIME_SINCE_GYR(pp[i].StellarAge), 0.) * 1.e9;}
 
 /* age [yr] at which a star of 8 Msun or more starts to ionise: the end of its pre-main sequence, at least the shorter of
    1.5e7 M^-2.1 yr and the free-fall time of its birth cloud, at most 1 Myr; -1 below 8 Msun or without a record */
@@ -170,4 +170,4 @@ KOKKOS_INLINE_FUNCTION int single_star_rt_band_luminosities_core(const StellarTa
 
 #endif /* band fluxes */
 #endif /* tables */
-#endif /* SINGLE_STAR_LUMINOSITY_FUNCTIONS_H */
+#endif /* GALSF_RESOLVEDISM_LUMINOSITY_FUNCTIONS_H */

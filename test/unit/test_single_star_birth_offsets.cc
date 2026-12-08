@@ -1,7 +1,7 @@
 // Unit test: placement of stars born from one parent in one call (src/galaxy_sf/single_star_birth_offsets.h). Stars born together
 // used to keep the parent's position bitwise, so a snapshot restart soon after such a birth stopped on coincident positions (GKS-TI18).
 // Bars per group (n = 2..64 stars, masses 0.08..150 Msun, 200 groups): mass-weighted mean offset <= 1e-14 h (the group's centre of
-// mass stays at the parent's position); every offset at most 2 SINGLE_STAR_BIRTH_OFFSET_FRACTION h; every pair of stars at least
+// mass stays at the parent's position); every offset at most 2 GALSF_RESOLVEDISM_BIRTH_OFFSET_FRACTION h; every pair of stars at least
 // 1e-6 h apart (the start-up check flags pairs below ~1e-4 of the local scale); the offsets are a function of the stars' own
 // uniforms only (same input, same output).
 #include "test_harness.h"
@@ -37,7 +37,7 @@ TEST_CASE("groups keep their centre of mass, stars sit apart, offsets are small"
     }
     printf("  centre of mass %.3e h, offsets %.4f..%.4f h, closest pair %.4e h\n", worst_com, worst_lo, worst_hi, worst_min);
     CHECK(worst_com <= 1e-14);
-    CHECK(worst_hi <= 2.0 * SINGLE_STAR_BIRTH_OFFSET_FRACTION);
+    CHECK(worst_hi <= 2.0 * GALSF_RESOLVEDISM_BIRTH_OFFSET_FRACTION);
     CHECK(worst_min >= 1e-6);
 }
 

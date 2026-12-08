@@ -369,7 +369,7 @@ void gravity_tree(void)
         stale_loc[1] = ketju_active_candidates();
 #endif
 #ifdef GALSF_RESOLVEDISM_LIGHT_UPDATES_NODE_COPIES
-        stale_loc[2] = (single_star_light_exchange_scan(SINGLE_STAR_TREE_LUM_TOL) > 0);
+        stale_loc[2] = (single_star_light_exchange_scan(GALSF_RESOLVEDISM_TREE_LUM_TOL) > 0);
 #endif
         MPI_Allreduce(stale_loc, stale_glob, 3, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         TreeMomentsStaleFlag_global = stale_glob[0];

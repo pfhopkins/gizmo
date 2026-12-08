@@ -29,7 +29,7 @@ static size_t ssr_slot_bytes(void)
 {
     size_t b = sizeof(uint8_t) + sizeof(int);
 #define SSR_SIZE(type, name, comment) b += sizeof(type);
-    SINGLE_STAR_RECORD_FIELDS(SSR_SIZE)
+    GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_SIZE)
 #undef SSR_SIZE
     return b;
 }
@@ -50,7 +50,7 @@ void single_star_record_resize(int capacity)
     int n_old = SingleStars.capacity;
     if(capacity <= n_old) {return;}
 #define SSR_GROW(type, name, comment) SingleStars.name = (type *) ssr_grow(SingleStars.name, sizeof(type), n_old, capacity);
-    SINGLE_STAR_RECORD_FIELDS(SSR_GROW)
+    GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_GROW)
 #undef SSR_GROW
     SingleStars.used = (uint8_t *) ssr_grow(SingleStars.used, sizeof(uint8_t), n_old, capacity);
     single_star_free_slots = (int *) ssr_grow(single_star_free_slots, sizeof(int), n_old, capacity);
@@ -70,7 +70,7 @@ void single_star_record_publish(void)
 void single_star_record_reset(int capacity)
 {
 #define SSR_FREE(type, name, comment) gizmo_gpu_free_shared(SingleStars.name);
-    SINGLE_STAR_RECORD_FIELDS(SSR_FREE)
+    GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_FREE)
 #undef SSR_FREE
     gizmo_gpu_free_shared(SingleStars.used); gizmo_gpu_free_shared(single_star_free_slots);
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, -(long long)SingleStars.capacity * (long long)ssr_slot_bytes());
@@ -90,7 +90,7 @@ int single_star_record_new(const struct single_star_record *r)
     int s = single_star_free_slots[--single_star_n_free];
     SingleStars.used[s] = 1; SingleStars.n_used++;
 #define SSR_SET(type, name, comment) SingleStars.name[s] = r->name;
-    SINGLE_STAR_RECORD_FIELDS(SSR_SET)
+    GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_SET)
 #undef SSR_SET
     return s + 1;
 }
@@ -109,7 +109,7 @@ void single_star_record_get(int star_idx, struct single_star_record *r)
     memset(r, 0, sizeof(*r));
     if(star_idx <= 0 || s >= SingleStars.capacity || !SingleStars.used[s]) {return;}
 #define SSR_GET(type, name, comment) r->name = SingleStars.name[s];
-    SINGLE_STAR_RECORD_FIELDS(SSR_GET)
+    GALSF_RESOLVEDISM_RECORD_FIELDS(SSR_GET)
 #undef SSR_GET
 }
 

@@ -602,7 +602,7 @@ KOKKOS_INLINE_FUNCTION double sgchem_cell_step(const struct SGChemDeviceData *sg
 #if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_RESOLVEDISM_TREECOL_PIXELS)
     if(temp > 1.0e5 && cell[i].Temp > 1.0e5) { /* hot gas: no dust in the chemistry nor in the TreeCol columns */
         double m_tc[TREECOL_PIXELS_NSPECIES]; treecol_pixels_species_masses(pp, cell, i, m_tc);
-        rep->check_dgr_ran = 1; /* the host books and prints the check (SINGLE_STAR_CHECK) */
+        rep->check_dgr_ran = 1; /* the host books and prints the check (GALSF_RESOLVEDISM_CHECK) */
         if(!(in.dust_to_gas_ratio == 0 && m_tc[TREECOL_PIXELS_DUST] == 0)) {rep->check_dgr_fail = 1; rep->check_dgr_T = temp; rep->check_dgr_Tstored = cell[i].Temp;}
     }
 #endif

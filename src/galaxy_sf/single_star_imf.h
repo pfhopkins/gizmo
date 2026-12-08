@@ -4,8 +4,8 @@
    -1.3 above, on [max(m_min, 0.08), 350] Msun), by the exact inverse of its cumulative distribution (one uniform), on the
    keyed counter-based generator of gpu_rng.h. With the star-formation acceptance probability M_cell/M_star the formed
    stars follow the number-weighted Kroupa IMF (LYRA, Gutcke et al. 2021). Host and device. */
-#ifndef SINGLE_STAR_IMF_H
-#define SINGLE_STAR_IMF_H
+#ifndef GALSF_RESOLVEDISM_IMF_H
+#define GALSF_RESOLVEDISM_IMF_H
 #include <math.h>
 #include <stdint.h>
 #include "../declarations/gpu_rng.h"

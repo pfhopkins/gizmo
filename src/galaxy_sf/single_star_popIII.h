@@ -1,7 +1,7 @@
 /* Copyright (c) 2026 Ulrich Steinwandel
  * Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
-#ifndef SINGLE_STAR_POPIII_H
-#define SINGLE_STAR_POPIII_H
+#ifndef GALSF_RESOLVEDISM_POPIII_H
+#define GALSF_RESOLVEDISM_POPIII_H
 /* Pop III star formation (GALSF_RESOLVEDISM_POPIII_STARS): pristine-gas switch, SF criterion and IMF.
  * Pure functions, shared by sfr_eff.cc and test/unit/test_popIII_sf.cc.
  * Pop III stars use the lowest stellar-table row (Z = 1e-4 absolute) until stella-tables has a Z = 0 row. */

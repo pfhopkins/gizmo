@@ -1538,7 +1538,7 @@
 
 /* the star-side radiation pressure of single stars absorbs on the live dust around the star */
 #if defined(GALSF_FB_RADPRESSURE_SINGLE_STAR_BANDS) && (defined(GALSF_ISMDUSTCHEM_FIVE_ELEMENT_MODEL) || defined(GALSF_ISMDUSTCHEM_HU_MODEL))
-#define SINGLE_STAR_RADPRESSURE_LIVE_DUST
+#define GALSF_RESOLVEDISM_RADPRESSURE_LIVE_DUST
 #endif
 
 #ifdef GALSF_RESOLVEDISM_RT_TABLE_BANDS /* single stars source the moment solver's bins from the tables (disjoint bins, radiation-pressure and band energy counted once) */
@@ -1719,7 +1719,7 @@
 
 /* one ionising bin sourced by single stars: its photon energy follows the living stars' tables (the bin's photons per unit energy must be the stars') */
 #if defined(GALSF_RESOLVEDISM_RT_TABLE_BANDS) && defined(RT_CHEM_PHOTOION) && !defined(RT_PHOTOION_MULTIFREQUENCY) && !defined(RT_STARBENCH_TEST)
-#define SINGLE_STAR_ION_PHOTON_ENERGY_FROM_TABLES
+#define GALSF_RESOLVEDISM_ION_PHOTON_ENERGY_FROM_TABLES
 #endif
 
 /* enable appropriate flags for X-ray sub-modules */

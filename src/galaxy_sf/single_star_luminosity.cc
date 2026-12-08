@@ -45,12 +45,12 @@ typedef Kokkos::DefaultHostExecutionSpace SslLightSpace;
 /* L[SINGLE_STAR_BAND_*] [erg/s] and the bolometric luminosity (single_star_band_luminosities_core) */
 int single_star_band_luminosities_cgs(int i, double *L, double *L_bol)
 {
-    const int on = single_star_band_luminosities_core(stellar_tables_host_view(), SINGLE_STAR_RECORD_HOST_VIEW(), P, i, L, L_bol);
+    const int on = single_star_band_luminosities_core(stellar_tables_host_view(), GALSF_RESOLVEDISM_RECORD_HOST_VIEW(), P, i, L, L_bol);
 #if defined(TEST_SINGLE_STARS_PRINT_INVARIANT_CHECKS) && defined(GALSF_FB_MECHANICAL) && !defined(TEST_SINGLE_STARS_LUMINOSITY_PINNED) && !defined(TEST_SINGLE_STARS_RADIATION_OFF)
     if(on) {
         int s = single_star_slot(P[i].StarIdx);
-        SINGLE_STAR_CHECK("lifetime_consistent", !(SingleStars.event_bits[s] & (SINGLE_STAR_EVENT_SN_DONE | SINGLE_STAR_EVENT_AGB_DONE)), "ID=%llu M=%g radiates after its death", (unsigned long long)P[i].ID, SingleStars.M_drawn[s]);
-        SINGLE_STAR_CHECK_RAN("lifetime_consistent", 1);
+        GALSF_RESOLVEDISM_CHECK("lifetime_consistent", !(SingleStars.event_bits[s] & (SINGLE_STAR_EVENT_SN_DONE | SINGLE_STAR_EVENT_AGB_DONE)), "ID=%llu M=%g radiates after its death", (unsigned long long)P[i].ID, SingleStars.M_drawn[s]);
+        GALSF_RESOLVEDISM_CHECK_RAN("lifetime_consistent", 1);
     }
 #endif
     return on;
@@ -61,11 +61,11 @@ int single_star_band_luminosities_cgs(int i, double *L, double *L_bol)
 /* as rt_get_source_luminosity: fills lum[] [code units], returns 1 for a shining star (pp is P here) */
 int single_star_rt_band_luminosities(int i, int mode, double *lum, struct particle_data *pp)
 {
-    return single_star_rt_band_luminosities_core(stellar_tables_host_view(), SINGLE_STAR_RECORD_HOST_VIEW(), i, mode, lum, pp);
+    return single_star_rt_band_luminosities_core(stellar_tables_host_view(), GALSF_RESOLVEDISM_RECORD_HOST_VIEW(), i, mode, lum, pp);
 }
 #endif
 
-#ifdef SINGLE_STAR_ION_PHOTON_ENERGY_FROM_TABLES
+#ifdef GALSF_RESOLVEDISM_ION_PHOTON_ENERGY_FROM_TABLES
 /* mean photon energy of the one ionising bin = sum L_ion / sum Q over the living stars above 8 Msun, from the tables at
    their current ages: the stars' hardness instead of a fixed blackbody's. Emission and the cells' rates and heating read
    the same number, so the photon count is kept. Each star's share is renewed on its own active steps and kept in its
@@ -125,15 +125,15 @@ void single_star_ion_photon_energy_update(void)
    over the kernel column at the star, f_b = 1 - exp(-sigma_b DGR N_H) with sigma = 2.0 (PE + 6-8), 1.3 (NUV), 0.5 (OPT)
    x 1e-21 cm^2, LW not counted (inside PE), capped at L_bol; plus the IR boost tau_IR = 5 DGR Sigma [cm^2/g] on the
    absorbed light. GALSF_FB_RADPRESSURE_COUNT_6_8EV_TWICE adds 6-8 eV to the NUV term.
-   Stars below SINGLE_STAR_RADPRESSURE_MIN_MASS push nothing */
-#define SINGLE_STAR_RADPRESSURE_MIN_MASS 2.0 /* [Msun] drawn mass */
+   Stars below GALSF_RESOLVEDISM_RADPRESSURE_MIN_MASS push nothing */
+#define GALSF_RESOLVEDISM_RADPRESSURE_MIN_MASS 2.0 /* [Msun] drawn mass */
 double single_star_radpressure_momentum_cgs(int i, double dt_cgs, double *tau_IR)
 {
     double L[SINGLE_STAR_NBANDS], L_bol;
     *tau_IR = 0;
-    if(P[i].StarIdx <= 0 || SingleStars.M_drawn[single_star_slot(P[i].StarIdx)] < SINGLE_STAR_RADPRESSURE_MIN_MASS) {return 0;}
+    if(P[i].StarIdx <= 0 || SingleStars.M_drawn[single_star_slot(P[i].StarIdx)] < GALSF_RESOLVEDISM_RADPRESSURE_MIN_MASS) {return 0;}
     if(!single_star_band_luminosities_cgs(i, L, &L_bol)) {return 0;}
-#ifdef SINGLE_STAR_RADPRESSURE_LIVE_DUST
+#ifdef GALSF_RESOLVEDISM_RADPRESSURE_LIVE_DUST
 #ifndef SGCHEM_LIVE_DUST_MILKY_WAY
 #define SGCHEM_LIVE_DUST_MILKY_WAY 0.01 /* Milky Way dust mass fraction, without SGCHEM (sgchem_dust_to_gas.h) */
 #endif
@@ -368,7 +368,7 @@ void single_star_light_exchange_stats(double *out4) {for(int k = 0; k < 4; k++) 
 
 #ifdef GALSF_RESOLVEDISM_LIGHT_REFRESHES_TREE /* opt-in: by default the nodes keep the light of the last build (trunk's bounded staleness) */
 /* before a gravity call: refresh the tree node moments (luminosities) if a single star started to shine, started to ionise or went
-   dark since the last call, or its band luminosity moved by more than SINGLE_STAR_TREE_LUM_TOL of its own since the nodes last
+   dark since the last call, or its band luminosity moved by more than GALSF_RESOLVEDISM_TREE_LUM_TOL of its own since the nodes last
    saw it; reduced in gravity_tree, so no collective here. A switch or a drift sets 2: on several ranks gravity_tree then
    rebuilds, which re-sends the node light to the ranks holding copies (one rank: a refresh) */
 void single_star_light_switch_check(void)
@@ -381,7 +381,7 @@ void single_star_light_switch_check(void)
     if(n <= 0) {return;}
     if(on_device) {GIZMO_GPU_ENSURE_ALL_FRESH();} /* the light and the age read All */
     const StellarTablesView T = on_device ? All.StellarTablesDev : stellar_tables_host_view();
-    const SingleStarRecordView R = SINGLE_STAR_RECORD_HOST_VIEW();
+    const SingleStarRecordView R = GALSF_RESOLVEDISM_RECORD_HOST_VIEW();
     struct particle_data *kp = P; struct gas_cell_data *kc = CellP; const struct single_star_tree_lum *tl = SingleStars.tree_lum;
 #if defined(GALSF_FB_MECHANICAL)
     const uint8_t *ev = SingleStars.event_bits;
@@ -394,7 +394,7 @@ void single_star_light_switch_check(void)
         for(int b = 0; b < N_RT_FREQ_BINS; b++) {
             const double l0 = tl[s].L[b], lb = (float) lum[b]; /* as stored */
             if((l0 == 0) != (lb == 0)) {n_stale++; return;} /* a band switched on or off */
-            if(fabs(lb - l0) > SINGLE_STAR_TREE_LUM_TOL * DMAX(fabs(lb), fabs(l0))) {n_stale++; return;}
+            if(fabs(lb - l0) > GALSF_RESOLVEDISM_TREE_LUM_TOL * DMAX(fabs(lb), fabs(l0))) {n_stale++; return;}
         }
         if(R.M_drawn[s] <= mcut) {return;}
 #if defined(GALSF_FB_MECHANICAL)
