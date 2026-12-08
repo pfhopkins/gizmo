@@ -1310,24 +1310,21 @@ static void cbe_rad_material_update(int i, double dt, int mode, struct particle_
         if(kf==RT_FREQ_BIN_INFRARED) continue;
 #endif
         const double fabsorb=rt_absorb_frac_albedo(i,kf,pp,cell);
-        const double la=C_LIGHT_CODE_REDUCED*rho*cell[i].Rad_Kappa[kf]*fabsorb;
-        const double ls=C_LIGHT_CODE_REDUCED*rho*cell[i].Rad_Kappa[kf]*(1-fabsorb);
-        const double fa=exp(-DMAX(0.0,la*dt)),fs=exp(-DMAX(0.0,ls*dt));
+        const double chi_a=rho*cell[i].Rad_Kappa[kf]*fabsorb;
+        const double chi_s=rho*cell[i].Rad_Kappa[kf]*(1-fabsorb);
+        const double vmat[3]={cell[i].VelPred[0]/All.cf_atime,cell[i].VelPred[1]/All.cf_atime,cell[i].VelPred[2]/All.cf_atime};
         for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
             double row[9]; for(int km=0;km<9;km++) row[km]=(mode==0?cell[i].CBE_Rad_moments[kf][kb][km]:cell[i].CBE_Rad_moments_pred[kf][kb][km])+dt*cell[i].CBE_Rad_moments_dt[kf][kb][km];
-            const double oldE=row[0],oldM[3]={row[1],row[2],row[3]};
-            for(int km=0;km<9;km++) row[km]*=fa;
+            double absorbed=0,dMrow[3]={0};
+            cbe_rad_material_row_operator(row,dt,chi_a,chi_s,vmat,absorbed,dMrow);
             const int donation_bin=rt_get_donation_target_bin(kf);
-            if(donation_bin>=0) donation[donation_bin]+=DMAX(0.0,oldE-row[0]);
-            const double E=row[0];
-            for(int kd=0;kd<3;kd++) { const double Meq=(4.0/3.0)*E*(cell[i].VelPred[kd]/All.cf_atime)/C_LIGHT_CODE; row[1+kd]=Meq+(row[1+kd]-Meq)*fs; }
-            row[4]=E/3+(row[4]-E/3)*fs; row[5]=E/3+(row[5]-E/3)*fs; for(int km=6;km<9;km++) row[km]*=fs;
+            if(donation_bin>=0) donation[donation_bin]+=absorbed;
             if(kb==0) {
                 const double emit=DMAX(0.0,cell[i].Rad_Je[kf]*dt); row[0]+=emit; row[4]+=emit/3; row[5]+=emit/3;
-                for(int kd=0;kd<3;kd++) row[1+kd]+=(4.0/3.0)*emit*(cell[i].VelPred[kd]/All.cf_atime)/C_LIGHT_CODE;
+                for(int kd=0;kd<3;kd++) { const double emom=(4.0/3.0)*emit*(cell[i].VelPred[kd]/All.cf_atime)/C_LIGHT_CODE; row[1+kd]+=emom; dMrow[kd]+=emom; }
             }
             cbe_rad_repair_row(row);
-            for(int kd=0;kd<3;kd++) dM_rad[kd]+=row[1+kd]-oldM[kd];
+            for(int kd=0;kd<3;kd++) dM_rad[kd]+=dMrow[kd];
             for(int km=0;km<9;km++) { if(mode==0) cell[i].CBE_Rad_moments[kf][kb][km]=row[km]; else cell[i].CBE_Rad_moments_pred[kf][kb][km]=row[km]; }
         }
         double Eband=0; for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) Eband+=(mode==0)?cell[i].CBE_Rad_moments[kf][kb][0]:cell[i].CBE_Rad_moments_pred[kf][kb][0];
@@ -1384,6 +1381,12 @@ static void cbe_rad_material_update(int i, double dt, int mode, struct particle_
         gas_fraction=kappa_gas/(kappa_total+MIN_REAL_NUMBER);
 #endif
         gas_fraction=DMAX(0.0,DMIN(1.0,gas_fraction));
+#ifndef COOLING
+        /* Without a gas thermal-energy equation there is nowhere to deposit
+         * gas-absorbed IR energy.  Treat that share as dust absorption so the
+         * immediately re-emitted grey IR energy remains conservative. */
+        gas_fraction=0;
+#endif
         double tau=DMIN(fabs(a0_abs)*dt,50.0);
         double transmission=exp(-tau),slab=slab_averaging_function(tau);
         if(!(tau>0)) { transmission=1; slab=1; }
@@ -1462,6 +1465,9 @@ static void cbe_rad_material_update(int i, double dt, int mode, struct particle_
 KOKKOS_INLINE_FUNCTION
 void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    if(pp[i].Type==0) return; /* packet-only radiation: gas is updated only by the conservative packet return */
+#endif
 #ifdef HYDRO_MULTIFLUID_DM
     if(pp[i].FluidType == FLUID_DM) {return;} /* the dark fluid neither absorbs nor emits baryonic radiation */
 #endif

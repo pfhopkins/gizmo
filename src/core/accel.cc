@@ -241,7 +241,10 @@ void compute_additional_forces_for_all_particles(void)
 #if defined(DM_FUZZY)
     DMGrad_gradient_calc();
 #endif
-#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    cbe_rad_packet_ambient_gather();
+#endif
+#if (defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
     /* Persistent CBE basis-moment gradients refreshed for AGSForce-active
      * particles each call; inactive particles retain prior-step gradients
      * (hydro semantics). Independent of DMGrad_gradient_calc (different
@@ -253,6 +256,9 @@ void compute_additional_forces_for_all_particles(void)
 #endif
 #if defined(DM_FUZZY) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(DM_SIDM)
     AGSForce_calc();
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    cbe_rad_packet_material_update_and_return();
 #endif
 #if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
     apply_grain_dragforce(); /* if we are solving a coupled set of grains via aerodynamic drag, this is where their acceleration should be calculated */

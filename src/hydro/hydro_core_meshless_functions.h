@@ -283,7 +283,7 @@ void hydro_core_meshless_compute_pair(
         double vgeom_dot_n=0,veq_dot_n=0;
         for(int kd=0;kd<3;kd++) {
             N_out[kd]=-Face_Area_Vec[kd]/Face_Area_Norm;
-            dp_hat[kd]=kernel.dp[kd]*rinv;
+            dp_hat[kd]=-kernel.dp[kd]*rinv;
 #ifdef FREEZE_HYDRO
             v_face_phys[kd]=0;
             v_gas_face_phys[kd]=0;
@@ -309,7 +309,23 @@ void hydro_core_meshless_compute_pair(
 #ifdef RT_INFRARED
             if(kf==RT_FREQ_BIN_INFRARED) { Si=local.CBE_Rad_IR_S_pred[kb]; Sj=CellP[j].CBE_Rad_IR_S_pred[kb]; }
 #endif
-            cbe_rad_ugks_face_flux(ri,rj,invVi,invVj,N_out,dp_hat,beta_geom,beta_eq,C_LIGHT_CODE_REDUCED,
+            const double ei_center=ri[0]*invVi,ej_center=rj[0]*invVj;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+            const double off_i[3]={-0.5*kernel.dp[0],-0.5*kernel.dp[1],-0.5*kernel.dp[2]};
+            const double off_j[3]={ 0.5*kernel.dp[0], 0.5*kernel.dp[1], 0.5*kernel.dp[2]};
+            const float *gsi=(const float*)0,*gsj=(const float*)0;
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) { gsi=&local.CBE_Rad_IR_S_gradients[kb][0]; gsj=&CellP[j].CBE_Rad_IR_S_gradients[kb][0]; }
+#endif
+            double rif[9],rjf[9],Sif=Si,Sjf=Sj;
+            cbe_rad_reconstruct_face_row(ri,V_i,&local.CBE_Rad_gradients[kf][kb][0][0],off_i,
+                v_face_phys,dt_i,All.cf_atime,C_LIGHT_CODE_REDUCED,Si,gsi,rif,Sif);
+            cbe_rad_reconstruct_face_row(rj,V_j,&CellP[j].CBE_Rad_gradients[kf][kb][0][0],off_j,
+                v_face_phys,dt_j,All.cf_atime,C_LIGHT_CODE_REDUCED,Sj,gsj,rjf,Sjf);
+            for(int km=0;km<9;km++) { ri[km]=rif[km]; rj[km]=rjf[km]; }
+            Si=Sif; Sj=Sjf;
+#endif
+            cbe_rad_ugks_face_flux(ri,rj,invVi,invVj,N_out,dp_hat,ei_center,ej_center,beta_geom,beta_eq,C_LIGHT_CODE_REDUCED,
                 rhoi,rhoj,local.Rad_Kappa[kf],CellP[j].Rad_Kappa[kf],
                 dt_i,dt_j,kernel.r*All.cf_atime,Si,Sj,ff,fs);
             for(int km=0;km<9;km++) out.CBE_Rad_moments_dt[kf][kb][km]-=Face_Area_Norm*ff[km];

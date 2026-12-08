@@ -493,8 +493,14 @@ struct pre_hydro_force_ghost_payload {
     MyFloat Rad_Kappa[N_RT_FREQ_BINS];
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
     MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_gradients[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#endif
 #ifdef RT_INFRARED
     MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    float CBE_Rad_IR_S_gradients[CBE_INTEGRATOR_NBASIS][3];
+#endif
 #endif
 #endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
@@ -570,8 +576,14 @@ static void pre_hydro_force_ghost_pack(int index, char *dst)
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Kappa[kf] = CellP[index].Rad_Kappa[kf]; }
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
         memcpy(p.CBE_Rad_moments_pred,CellP[index].CBE_Rad_moments_pred,sizeof(p.CBE_Rad_moments_pred));
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        memcpy(p.CBE_Rad_gradients,CellP[index].CBE_Rad_gradients,sizeof(p.CBE_Rad_gradients));
+#endif
 #ifdef RT_INFRARED
         memcpy(p.CBE_Rad_IR_S_pred,CellP[index].CBE_Rad_IR_S_pred,sizeof(p.CBE_Rad_IR_S_pred));
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        memcpy(p.CBE_Rad_IR_S_gradients,CellP[index].CBE_Rad_IR_S_gradients,sizeof(p.CBE_Rad_IR_S_gradients));
+#endif
 #endif
 #endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
@@ -648,8 +660,14 @@ static void pre_hydro_force_ghost_unpack(int index, const char *src)
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Kappa[kf] = p.Rad_Kappa[kf]; }
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
     memcpy(CellP[index].CBE_Rad_moments_pred,p.CBE_Rad_moments_pred,sizeof(p.CBE_Rad_moments_pred));
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    memcpy(CellP[index].CBE_Rad_gradients,p.CBE_Rad_gradients,sizeof(p.CBE_Rad_gradients));
+#endif
 #ifdef RT_INFRARED
     memcpy(CellP[index].CBE_Rad_IR_S_pred,p.CBE_Rad_IR_S_pred,sizeof(p.CBE_Rad_IR_S_pred));
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    memcpy(CellP[index].CBE_Rad_IR_S_gradients,p.CBE_Rad_IR_S_gradients,sizeof(p.CBE_Rad_IR_S_gradients));
+#endif
 #endif
 #endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)

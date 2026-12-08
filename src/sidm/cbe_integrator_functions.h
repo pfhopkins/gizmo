@@ -3412,6 +3412,97 @@ static void cbe_rad_repair_row(double row[9])
     row[7]=E*D[0][2]; row[8]=E*D[1][2];
 }
 
+/* Extrapolate an extensive radiation row through gradients of q=row/V_com.
+ * One ray parameter multiplies every moment (and the optional IR entropy),
+ * preserving proportional beam moments.  Backtracking keeps energy positive,
+ * entropy non-negative, and the normalized moment matrix realizable before the
+ * final roundoff repair. */
+KOKKOS_INLINE_FUNCTION
+static bool cbe_rad_row_realizable(const double row[9])
+{
+    /* Face slopes are intentionally stored as float.  The admissibility
+     * backtracker must therefore tolerate float-level perturbations of a
+     * rank-one boundary state; cbe_rad_repair_row() projects the accepted
+     * face back onto the realizable set immediately afterwards. */
+    const double tol=2.0e-6;
+    const double E=row[0];
+    if(!(E>0) || !isfinite(E)) return false;
+    const double m[3]={row[1]/E,row[2]/E,row[3]/E};
+    const double m2=m[0]*m[0]+m[1]*m[1]+m[2]*m[2];
+    if(!isfinite(m2) || m2>1.0+tol) return false;
+    const double D[3][3]={{row[4]/E,row[6]/E,row[7]/E},
+                          {row[6]/E,row[5]/E,row[8]/E},
+                          {row[7]/E,row[8]/E,1-row[4]/E-row[5]/E}};
+    double C[4][4]={{0}},eval[4]={0},evec[4][4]={{0}};
+    for(int i=0;i<3;i++) for(int j=0;j<3;j++) C[i][j]=D[i][j]-m[i]*m[j];
+    cbe_rad_symmetric_eigen(C,3,eval,evec);
+    return isfinite(eval[0]) && eval[0]>=-tol;
+}
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_reconstruct_face_row(const double center[9], double V_com,
+    const float *grad_q, const double offset[3], const double v_face_phys[3],
+    double dt_phys, double cf_atime, double c_r, double S_center,
+    const float *grad_s, double face[9], double &S_face)
+{
+    const double invV=(V_com>0)?1.0/V_com:0.0;
+    double offset_pred[3]={offset[0],offset[1],offset[2]};
+    if(center[0]>0 && dt_phys>0 && cf_atime>0) {
+        for(int kd=0;kd<3;kd++) {
+            const double reduced_flux=DMAX(-1.0,DMIN(1.0,center[1+kd]/center[0]));
+            const double v_characteristic=c_r*reduced_flux;
+            offset_pred[kd]-=0.5*dt_phys*(v_characteristic-v_face_phys[kd])/cf_atime;
+        }
+    }
+    double q0[9],dq[9];
+    for(int km=0;km<9;km++) {
+        q0[km]=center[km]*invV;
+        dq[km]=grad_q ? grad_q[3*km+0]*offset_pred[0]
+                           +grad_q[3*km+1]*offset_pred[1]
+                           +grad_q[3*km+2]*offset_pred[2] : 0.0;
+    }
+    const double s0=S_center*invV;
+    const double ds=grad_s ? grad_s[0]*offset_pred[0]+grad_s[1]*offset_pred[1]+grad_s[2]*offset_pred[2] : 0.0;
+    double alpha=1.0,trial[9];
+    for(int it=0;it<24;it++) {
+        for(int km=0;km<9;km++) trial[km]=(q0[km]+alpha*dq[km])*V_com;
+        const double st=(s0+alpha*ds)*V_com;
+        const bool ok=(trial[0]>=1.0e-10*DMAX(center[0],MIN_REAL_NUMBER))
+                   && (st>=0) && cbe_rad_row_realizable(trial);
+        if(ok) break;
+        alpha*=0.5;
+    }
+    for(int km=0;km<9;km++) face[km]=(q0[km]+alpha*dq[km])*V_com;
+    S_face=DMAX(0.0,(s0+alpha*ds)*V_com);
+    cbe_rad_repair_row(face);
+}
+
+/* SSOT material operator for one CBE radiation row.  Both the gas-cell
+ * adapter and the packet adapter supply physical extinction coefficients and
+ * the material velocity; this routine owns absorption, scattering relaxation,
+ * realizability repair, and the exact extensive exchange bookkeeping. */
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_material_row_operator(double row[9], double dt,
+    double chi_a, double chi_s, const double v_material_phys[3],
+    double &absorbed_energy, double delta_moment[3])
+{
+    const double oldE=row[0],oldM[3]={row[1],row[2],row[3]};
+    const double fa=exp(-DMAX(0.0,C_LIGHT_CODE_REDUCED*chi_a*dt));
+    const double fs=exp(-DMAX(0.0,C_LIGHT_CODE_REDUCED*chi_s*dt));
+    for(int km=0;km<9;km++) row[km]*=fa;
+    const double E=row[0];
+    for(int kd=0;kd<3;kd++) {
+        const double Meq=(4.0/3.0)*E*v_material_phys[kd]/C_LIGHT_CODE;
+        row[1+kd]=Meq+(row[1+kd]-Meq)*fs;
+    }
+    row[4]=E/3+(row[4]-E/3)*fs;
+    row[5]=E/3+(row[5]-E/3)*fs;
+    for(int km=6;km<9;km++) row[km]*=fs;
+    cbe_rad_repair_row(row);
+    absorbed_energy=DMAX(0.0,oldE-row[0]);
+    for(int kd=0;kd<3;kd++) delta_moment[kd]=row[1+kd]-oldM[kd];
+}
+
 KOKKOS_INLINE_FUNCTION
 static void cbe_rad_decompose_s2(const double input[9], double &eta_iso,
                                  int &n_atoms, double w_atom[4], double n_atom[4][3])
@@ -3501,6 +3592,7 @@ static void cbe_rad_half_flux(const double input[9], double inv_V_phys,
 KOKKOS_INLINE_FUNCTION
 static void cbe_rad_ugks_face_flux(const double row_i[9], const double row_j[9],
     double inv_V_i_phys, double inv_V_j_phys, const double N_out[3], const double dp_hat[3],
+    double e_i_center_phys, double e_j_center_phys,
     double beta_geom, double beta_eq,
     double c_r, double rho_i_phys, double rho_j_phys, double kappa_i,
     double kappa_j, double dt_i, double dt_j,
@@ -3518,8 +3610,11 @@ static void cbe_rad_ugks_face_flux(const double row_i[9], const double row_j[9],
     double equilibrium[9]={-c_r*beta_eq*ef,c_r*ef*N_out[0]/3,c_r*ef*N_out[1]/3,c_r*ef*N_out[2]/3,
                            -c_r*beta_eq*ef/3,-c_r*beta_eq*ef/3,0,0,0};
     const double normal_projection=N_out[0]*dp_hat[0]+N_out[1]*dp_hat[1]+N_out[2]*dp_hat[2];
-    const double grad=(dx_phys>0)?((ej-ei)/dx_phys)*normal_projection:0;
-    const double time_coeff=(lambda>0)?((1-2*B+ex)/lambda):0;
+    const double grad=(dx_phys>0)?((e_j_center_phys-e_i_center_phys)/dx_phys)*normal_projection:0;
+    const double time_numerator=(z<1.0e-3)
+        ? z*z*(1.0/6.0-z/12.0+z*z/40.0)
+        : (1-2*B+ex);
+    const double time_coeff=(lambda>0)?(time_numerator/lambda):0;
     const double diffusion=-c_r*c_r*time_coeff*grad/3;
     for(int k=0;k<9;k++) flux_out[k]=B*(fi[k]-fj[k])+(1-B)*equilibrium[k];
     flux_out[0]+=diffusion;

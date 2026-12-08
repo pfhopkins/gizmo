@@ -65,7 +65,7 @@
 
 #include "../declarations/allvars.h"
 
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS) && defined(CBE_INTEGRATOR_OWN_MESH)
+#if defined(CBE_INTEGRATOR_WITHGRADIENTS) && (defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH))
 
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/mode_b_local_walker.h"
@@ -80,6 +80,8 @@ int AGSForce_isactive(int i);   /* forward decl; defined in gravity/ags_force_lo
 /* Toplevel — defined in sidm/cbe_integrator_gradients.cc; also declared
  * (guarded) in core/proto.h. */
 void CBEGrad_gradient_calc(void);
+
+#ifdef CBE_INTEGRATOR_OWN_MESH
 
 /* ============================================================================
  * Spec types.
@@ -808,8 +810,57 @@ struct CBEGradSpec {
     }
 };
 
+#else /* radiation-only packet gradients: ephemeral sidecar, never P[] */
+#include "../radiation/cbe_rad_packet_loop.h"
+struct CBEGradSpec {
+    static constexpr const char *loop_name="cbe_rad_gradients";
+    static constexpr bool writeback_writes_only_own_particle=true;
+    static constexpr ModeBEvalOMP modeb_eval_omp=ModeBEvalOMP::BitwiseReadonly;
+    static constexpr int search_mode=MODE_B_SEARCH_SYMMETRIC;
+    static constexpr unsigned int neighbor_type_mask=CBE_INTEGRATOR_RADIATION_PARTICLETYPES;
+    static constexpr mode_b_radius_policy_t radius_policy=MODE_B_RADIUS_NONGAS_AGS;
+    static constexpr WritePattern write_pattern=WritePattern::ActiveReduceOnly;
+    static constexpr SidxCacheKind sidx_cache_kind=SidxCacheKind::None;
+    static constexpr bool uses_ghost_writeback=false,uses_ghost_write_detector=false;
+    struct CallScalars {NlrCommonScalars common;int pass;};
+    struct ActiveData {Vec3<double> pos;double h_search,h,V;int index;double row[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];float grad[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
+#ifdef RT_INFRARED
+        double s[CBE_INTEGRATOR_NBASIS];float grad_s[CBE_INTEGRATOR_NBASIS][3];
+#endif
+    };
+    struct AccumData {double M[3][3],B[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3],phi[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS];
+#ifdef RT_INFRARED
+        double Bs[CBE_INTEGRATOR_NBASIS][3];
+#endif
+    };
+    struct NeighborData {particle_data *P;int j;};
+    struct DeviceContext:NeighborLoopDeviceContextBase {CbeRadPacketScratch *scratch;};
+    struct Aux {int pass;CbeRadPacketScratch *scratch;};
+    using ScatterData=NoScatter;using IdentityFields=NoIdentity;using IterControl=NotIterative;
+    static bool is_active(int i);static double search_radius(const neighbor_loop_args&,int,int i);static CallScalars populate_call_scalars(const neighbor_loop_args&);
+    static void populate_device_context(const neighbor_loop_args&,DeviceContext&);static void apply_active_writeback(const neighbor_loop_args&,int,int,const AccumData&);
+    KOKKOS_INLINE_FUNCTION static void zero_accum(AccumData&o){for(size_t b=0;b<sizeof(o);b++)((char*)&o)[b]=0;for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)o.phi[f][m]=1;}
+    KOKKOS_INLINE_FUNCTION static ActiveData load_active(const DeviceContext&c,int,int i,double hs,const CallScalars&){ActiveData a{};a.pos=c.P[i].Pos;a.h_search=hs;a.h=c.P[i].AGS_KernelRadius;a.V=get_particle_volume_ags_P(i,c.P);a.index=i;for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)for(int k=0;k<9;k++){a.row[f][m][k]=c.P[i].CBE_Rad_moments_pred[f][m][k];for(int d=0;d<3;d++)a.grad[f][m][k][d]=c.scratch[i].grad[f][m][k][d];}
+#ifdef RT_INFRARED
+        for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++){a.s[m]=c.P[i].CBE_Rad_IR_S_pred[m];for(int d=0;d<3;d++)a.grad_s[m][d]=c.scratch[i].grad_s[m][d];}
+#endif
+        return a;}
+    KOKKOS_INLINE_FUNCTION static NeighborData load_neighbor(const DeviceContext&c,int j,const IdentitySidecar&,const ActiveData&){return {c.P,j};}
+    KOKKOS_INLINE_FUNCTION static void pair_kernel(const ActiveData&a,const NeighborData&n,AccumData&o,NoScatter&,const CallScalars&cs){const int j=n.j;const volatile int is_rad=CBE_INTEGRATOR_RAD_DOES_TYPE(n.P[j].Type);if(!is_rad||!(n.P[j].Mass>0))return;Vec3<double> dp=a.pos-n.P[j].Pos;nearest_xyz(dp);const double r2=dp.norm_sq(),hj=n.P[j].AGS_KernelRadius;if(!(r2>0)||(r2>=a.h*a.h&&r2>=hj*hj))return;const double Vj=get_particle_volume_ags_P(j,n.P);if(cs.pass==0){if(r2>=a.h*a.h)return;double hi,h3,h4,W,dW;kernel_hinv(a.h,&hi,&h3,&h4);kernel_main(sqrt(r2)*hi,h3,h4,&W,&dW,0);const double w=W*Vj;for(int x=0;x<3;x++)for(int y=0;y<3;y++)o.M[x][y]+=w*dp[x]*dp[y];for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)for(int k=0;k<9;k++){const double dq=n.P[j].CBE_Rad_moments_pred[f][m][k]/Vj-a.row[f][m][k]/a.V;for(int d=0;d<3;d++)o.B[f][m][k][d]+=w*dq*(-dp[d]);}
+#ifdef RT_INFRARED
+            for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++){const double ds=n.P[j].CBE_Rad_IR_S_pred[m]/Vj-a.s[m]/a.V;for(int d=0;d<3;d++)o.Bs[m][d]+=w*ds*(-dp[d]);}
+#endif
+        }else{for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++){double phi=o.phi[f][m],trial[9];const double e_scale=DMAX(DMAX(fabs(a.row[f][m][0]/a.V),fabs(n.P[j].CBE_Rad_moments_pred[f][m][0]/Vj)),MIN_REAL_NUMBER);for(int k=0;k<9;k++){const double qi=a.row[f][m][k]/a.V,qj=n.P[j].CBE_Rad_moments_pred[f][m][k]/Vj,pred=-0.5*(a.grad[f][m][k][0]*dp[0]+a.grad[f][m][k][1]*dp[1]+a.grad[f][m][k][2]*dp[2]);phi=DMIN(phi,cbe_bj_phi_pair_scaled(qj-qi,pred,e_scale,0));}phi=DMAX(0.0,DMIN(1.0,phi));for(int it=0;it<24;it++){for(int k=0;k<9;k++)trial[k]=a.row[f][m][k]-0.5*a.V*phi*(a.grad[f][m][k][0]*dp[0]+a.grad[f][m][k][1]*dp[1]+a.grad[f][m][k][2]*dp[2]);if(cbe_rad_row_realizable(trial))break;phi*=0.5;}o.phi[f][m]=phi;}}}
+    KOKKOS_INLINE_FUNCTION static void merge_accum(AccumData&d,const AccumData&s){for(int x=0;x<3;x++)for(int y=0;y<3;y++)d.M[x][y]+=s.M[x][y];for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++){d.phi[f][m]=DMIN(d.phi[f][m],s.phi[f][m]);for(int k=0;k<9;k++)for(int x=0;x<3;x++)d.B[f][m][k][x]+=s.B[f][m][k][x];}
+#ifdef RT_INFRARED
+        for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)for(int x=0;x<3;x++)d.Bs[m][x]+=s.Bs[m][x];
+#endif
+    }
+};
+#endif /* carrier */
+
 /* Toplevel runner instantiation. Non-iterative form — paralleling DMGrad. */
 extern template void run_neighbor_loop<CBEGradSpec>(const neighbor_loop_args&);
 
-#endif /* CBE_INTEGRATOR_WITHGRADIENTS && CBE_INTEGRATOR_OWN_MESH */
+#endif /* WITHGRADIENTS && either CBE carrier */
 #endif /* CBE_INTEGRATOR_GRADIENTS_H */

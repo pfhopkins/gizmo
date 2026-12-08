@@ -74,8 +74,11 @@
 #include "../gravity/ags_force_loop.h"
 #endif
 
-#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#if (defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
 #include "../sidm/cbe_integrator_gradients.h"
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+#include "../radiation/cbe_rad_packet_loop.h"
 #endif
 
 #include "../hydro/density_loop.h"
@@ -7764,8 +7767,15 @@ template void run_neighbor_loop_iterative<DMDispersionSpec>(const neighbor_loop_
  * toplevel via Aux::loop_iteration. Persistent storage on
  * P[i].Gradients_CBE_basis_moments; standard P[] ghost transport carries
  * gradients across ranks (no scratch, no custom Alltoallv). */
-#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#if (defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
 template void run_neighbor_loop<CBEGradSpec>(const neighbor_loop_args&);
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+template void run_neighbor_loop<CbeRadAmbientGatherSpec>(const neighbor_loop_args&);
+template void run_neighbor_loop<CbeRadGasReturnSpec>(const neighbor_loop_args&);
+#ifdef RT_SOURCE_INJECTION
+template void run_neighbor_loop<CbeRadSourceNormSpec>(const neighbor_loop_args&);
+#endif
 #endif
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
 template void run_neighbor_loop<CbeGasGradLimitSpec>(const neighbor_loop_args&);
