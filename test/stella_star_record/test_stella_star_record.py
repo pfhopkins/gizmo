@@ -37,7 +37,7 @@ def _params(test_dir, name, **over):
 
 
 def _run(test_dir, nranks, params, flag, tag, expect_ok=True):
-    cmd = mpi_launch_command(nranks, 0) + ["./GIZMO", params, str(flag)]
+    cmd = mpi_launch_command(nranks, 0) + ["./GIZMO", params] + ([str(flag)] if flag else [])  # a fresh start takes no flag
     env = os.environ.copy(); env["OMP_NUM_THREADS"] = "1"
     with open(test_dir / f"test_{tag}.out", "w") as o, open(test_dir / f"test_{tag}.err", "w") as e:
         r = subprocess.run(cmd, cwd=test_dir, env=env, stdout=o, stderr=e, check=False, timeout=1800)
