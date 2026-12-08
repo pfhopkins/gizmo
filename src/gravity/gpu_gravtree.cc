@@ -1964,7 +1964,7 @@ gpu_grav_packet_scratch_plan(int q_dev, int mask_words, int team_size, int front
     p.lane_sums      = sums_in_scratch ? layout.take((size_t) team_size * sizeof(gpu_grav_member_sums_t), alignof(gpu_grav_member_sums_t)) : 0;
     p.frontier       = layout.take((size_t) frontier_cap * sizeof(device_packet_item_t), alignof(device_packet_item_t));
     p.frontier_masks = layout.take((size_t) frontier_cap * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
-    p.records        = layout.take((size_t) chunk_cap * sizeof(grav_walk_record_t), alignof(grav_walk_record_t));
+    p.records        = layout.take((size_t) chunk_cap * sizeof(int), alignof(int));   /* device engine consumes only the 4-byte node/leaf index; saves 8 B/record vs host grav_walk_record_t */
     p.record_masks   = layout.take((size_t) chunk_cap * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
     p.local          = layout.take((size_t) team_size * local_stack * sizeof(device_packet_item_t), alignof(device_packet_item_t));
     p.local_masks    = layout.take((size_t) team_size * local_stack * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
@@ -2050,7 +2050,7 @@ struct GravPacketMaskedPolicy {
     KOKKOS_INLINE_FUNCTION gpu_grav_packet_step_t
     visit_leaf(const Engine &e, int no, const gpu_grav_open_inputs_t *open,
                const device_packet_mask_word_t *mask, device_packet_mask_word_t *accept_mask,
-               int *ctr, grav_walk_record_t *records, device_packet_mask_word_t *rmasks) const
+               int *ctr, int *records, device_packet_mask_word_t *rmasks) const
     {
         const int W = e.trav.mask_words;
         device_packet_mask_clear(accept_mask, W);
@@ -2061,7 +2061,7 @@ struct GravPacketMaskedPolicy {
         if(!device_packet_mask_any(accept_mask, W)) {return GRAV_PACKET_STEP_CONTINUE;}
         const int r = e.trav.record_reserve(ctr);
         if(r < 0) {return GRAV_PACKET_STEP_YIELD;}   /* chunk full: the flush follows; resume here */
-        records[r].no = no; records[r].kind = GRAV_NODE_LOCAL; records[r].leaf_tag = LET_LEAF_TAG_NODE;
+        records[r] = no;
         device_packet_mask_copy(rmasks + (size_t) r * W, accept_mask, W);
         return GRAV_PACKET_STEP_CONTINUE;
     }
@@ -2072,7 +2072,7 @@ struct GravPacketMaskedPolicy {
     KOKKOS_INLINE_FUNCTION gpu_grav_packet_step_t
     visit_node(const Engine &e, int no, const gpu_grav_node_prelude_t &nd, const gpu_grav_open_inputs_t *open,
                const device_packet_mask_word_t *mask, device_packet_mask_word_t *accept_mask,
-               device_packet_mask_word_t *open_mask, int *ctr, grav_walk_record_t *records,
+               device_packet_mask_word_t *open_mask, int *ctr, int *records,
                device_packet_mask_word_t *rmasks, int &n_note, int &n_unship) const
     {
         const int W = e.trav.mask_words;
@@ -2092,7 +2092,7 @@ struct GravPacketMaskedPolicy {
         if(device_packet_mask_any(accept_mask, W)) {
             const int r = e.trav.record_reserve(ctr);
             if(r < 0) {return GRAV_PACKET_STEP_YIELD;}   /* chunk full: resume at this node after the flush (its decisions are re-made identically) */
-            records[r].no = no; records[r].kind = nd.node_kind; records[r].leaf_tag = nd.fl_tag;
+            records[r] = no;
             device_packet_mask_copy(rmasks + (size_t) r * W, accept_mask, W);
         }
         return GRAV_PACKET_STEP_CONTINUE;
@@ -2186,7 +2186,7 @@ struct GpuGravPacketWalk {
      * team barrier); if another lane fails in pass 1, the whole packet is still discarded safely
      * after the post-flush barrier.  Single-walker packets keep single-pass append order, and
      * eval_nodes_inline teams already have pure-leaf chunks. */
-    KOKKOS_INLINE_FUNCTION void flush_lane_records(const grav_walk_record_t *records, const device_packet_mask_word_t *rmasks,
+    KOKKOS_INLINE_FUNCTION void flush_lane_records(const int *records, const device_packet_mask_word_t *rmasks,
                                                    int n_rec, int sub_lane, int lanes, int member, int W,
                                                    const gpu_grav_member_inputs_t &in, grav_pair_core_acc_t &core,
                                                    grav_pair_optional_acc_t &pair, gpu_grav_member_optional_sums_t &optional_sums,
@@ -2196,9 +2196,9 @@ struct GpuGravPacketWalk {
             const int treeParticleSlots = ctx.treeParticleSlots;
             int lane_ok = 1;
             for(int r = sub_lane; r < n_rec; r += lanes) {
-                if(records[r].no < treeParticleSlots) {continue;}
+                if(records[r] < treeParticleSlots) {continue;}
                 if(!device_packet_mask_test(rmasks + (size_t) r * W, member)) {continue;}
-                if(!evaluate_record(records[r].no, in, core, pair, optional_sums)) {
+                if(!evaluate_record(records[r], in, core, pair, optional_sums)) {
                     trav.fail(ctr, GRAV_PACKET_FAIL_RECORD_UNUSABLE);
                     lane_ok = 0;
                     break;
@@ -2206,9 +2206,9 @@ struct GpuGravPacketWalk {
             }
             if(lane_ok) {
                 for(int r = sub_lane; r < n_rec; r += lanes) {
-                    if(records[r].no >= treeParticleSlots) {continue;}
+                    if(records[r] >= treeParticleSlots) {continue;}
                     if(!device_packet_mask_test(rmasks + (size_t) r * W, member)) {continue;}
-                    if(!evaluate_record(records[r].no, in, core, pair, optional_sums)) {
+                    if(!evaluate_record(records[r], in, core, pair, optional_sums)) {
                         trav.fail(ctr, GRAV_PACKET_FAIL_RECORD_UNUSABLE);
                         break;
                     }
@@ -2217,7 +2217,7 @@ struct GpuGravPacketWalk {
         } else {
             for(int r = sub_lane; r < n_rec; r += lanes) {
                 if(!device_packet_mask_test(rmasks + (size_t) r * W, member)) {continue;}
-                if(!evaluate_record(records[r].no, in, core, pair, optional_sums)) {
+                if(!evaluate_record(records[r], in, core, pair, optional_sums)) {
                     trav.fail(ctr, GRAV_PACKET_FAIL_RECORD_UNUSABLE);
                     break;
                 }
@@ -2237,7 +2237,7 @@ struct GpuGravPacketWalk {
                                      device_packet_item_t *local, device_packet_mask_word_t *lmasks,
                                      const gpu_grav_open_inputs_t *open,
                                      device_packet_item_t *frontier, device_packet_mask_word_t *fmasks,
-                                     grav_walk_record_t *records, device_packet_mask_word_t *rmasks, int *ctr,
+                                     int *records, device_packet_mask_word_t *rmasks, int *ctr,
                                      const gpu_grav_member_inputs_t *inline_in,
                                      gpu_grav_member_sums_t *inline_sums) const
     {
@@ -2331,7 +2331,7 @@ struct GpuGravPacketWalk {
         gpu_grav_open_inputs_t    *open     = (gpu_grav_open_inputs_t *)    (scratch + plan.open_inputs);
         device_packet_item_t      *frontier = (device_packet_item_t *)      (scratch + plan.frontier);
         device_packet_mask_word_t *fmasks   = (device_packet_mask_word_t *) (scratch + plan.frontier_masks);
-        grav_walk_record_t        *records  = (grav_walk_record_t *)        (scratch + plan.records);
+        int                       *records  = (int *)                       (scratch + plan.records);
         device_packet_mask_word_t *rmasks   = (device_packet_mask_word_t *) (scratch + plan.record_masks);
         device_packet_item_t      *local    = (device_packet_item_t *)      (scratch + plan.local) + (size_t) t * Policy::local_stack;
         device_packet_mask_word_t *lmasks   = (device_packet_mask_word_t *) (scratch + plan.local_masks) + (size_t) t * Policy::local_stack * W;

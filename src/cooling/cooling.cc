@@ -5,7 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <cstdint>
+#include <new>
 #include <string>
+#include <vector>
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
@@ -125,6 +128,23 @@ KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, str
    Included unconditionally: builds without cooling still define the empty view
    this file hands out, and that definition needs the complete type. */
 #include "cooling_tables.h"
+
+/* Persistent grow-only SharedSpace buffers for GPU cooling dispatch (cool_map and
+ * compact_dtime). Retained bounds: g_cool_map_cap is bounded by <= max(2 * NumPart + 65536,
+ * need_map) entries (<= 4 B/entry, shrunk whenever g_cool_map_cap > 2 * NumPart + 65536 and
+ * need_map <= NumPart), and g_cool_dtime_cap <= cool_batch (<= 8 B/slot, i.e. <= 8 MiB
+ * in-place at GPU_COOLING_IN_PLACE_BATCH_CELLS=1048576 or <= 256 KiB staged).
+ * Released before Kokkos::finalize() in gizmo_kokkos_finalize() and on allocation failure. */
+static int    *g_cool_map_cache   = NULL;
+static int     g_cool_map_cap     = 0;
+static double *g_cool_dtime_cache = NULL;
+static int     g_cool_dtime_cap   = 0;
+
+static void cooling_gpu_release_buffers(void)
+{
+    if(g_cool_map_cache)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_cache);   g_cool_map_cache = NULL;   g_cool_map_cap = 0;}
+    if(g_cool_dtime_cache) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_cache); g_cool_dtime_cache = NULL; g_cool_dtime_cap = 0;}
+}
 
 #ifdef COOLING
 
@@ -364,6 +384,191 @@ static inline void finish_cooling_host_deferred_dust_updates(int i, double dtime
 #if GPU_COOLING_IN_PLACE_BATCH_CELLS <= 0
 #error "GPU_COOLING_IN_PLACE_BATCH_CELLS must be a positive number of cells"
 #endif
+static inline bool cooling_cell_is_eligible(int i)
+{
+    if(P[i].Type != 0 || P[i].Mass <= 0) {return false;}
+#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
+    if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {return false;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
+#endif
+#ifdef GALSF_EFFECTIVE_EQS
+    if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {return false;} /* no cooling for effective-eos star-forming particles */
+#endif
+#ifdef GALSF_FB_TURNOFF_COOLING
+    if(CellP[i].DelayTimeCoolingSNe > 0) { /* no cooling for particles marked in delayed cooling */
+#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+        CellP[i].InternalEnergy += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergyPred += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergy_FromIR_Pending = 0; set_eos_pressure(i, P, CellP); /* with cooling off there is nothing to balance the absorbed IR against: heat the gas directly */
+#endif
+        return false;}
+#endif
+    return true;
+}
+
+#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+static inline int cooling_fp64_biased_exp(double v)
+{
+    if(!(v > 0.0)) {return -1;}
+    uint64_t bits = 0;
+    memcpy(&bits, &v, sizeof(bits));
+    return (int) ((bits >> 52) & 0x7FFULL);
+}
+
+static int cooling_gpu_ensure_buffers(int need_map, int need_dtime)
+{
+    /* Bound retained cool_map to O(NumPart): shrink if particle count dropped by >2x. */
+    const int map_shrink_limit = (NumPart > 0) ? (2 * NumPart + 65536) : 65536;
+    if(g_cool_map_cache && g_cool_map_cap > map_shrink_limit && need_map <= NumPart) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_cache);
+        g_cool_map_cache = NULL;
+        g_cool_map_cap = 0;
+    }
+    if(need_map > 0 && need_map > g_cool_map_cap) {
+        if(g_cool_map_cache) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_cache);
+            g_cool_map_cache = NULL;
+            g_cool_map_cap = 0;
+        }
+        const size_t bytes = (size_t) need_map * sizeof(int);
+        g_cool_map_cache = (int *) gizmo_gpu_alloc_shared(bytes, NULL);
+        if(!g_cool_map_cache) {
+            cooling_gpu_release_buffers();
+            return 0;
+        }
+        gizmo_gpu_place_shared_host(g_cool_map_cache, bytes, "cool_map");
+        g_cool_map_cap = need_map;
+    }
+    if(need_dtime > 0 && need_dtime > g_cool_dtime_cap) {
+        if(g_cool_dtime_cache) {
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_cache);
+            g_cool_dtime_cache = NULL;
+            g_cool_dtime_cap = 0;
+        }
+        const size_t bytes = (size_t) need_dtime * sizeof(double);
+        g_cool_dtime_cache = (double *) gizmo_gpu_alloc_shared(bytes, NULL);
+        if(!g_cool_dtime_cache) {
+            cooling_gpu_release_buffers();
+            return 0;
+        }
+        gizmo_gpu_place_shared_host(g_cool_dtime_cache, bytes, "cool_dtime");
+        g_cool_dtime_cap = need_dtime;
+    }
+    return 1;
+}
+
+/* Zero-ULP O(N) 1024-bucket counting sort grouping active gas cells by monotonic
+ * physical regime (Density exponent, InternalEnergyPred exponent, TimeBin) before
+ * device dispatch.  Every cell's cooling solve and post-cooling tail read/write only
+ * that cell, so reordering leaves per-cell physics bit-for-bit identical while reducing
+ * intra-warp Brent/fixed-point divergence.  Returns true if sorted_out was populated;
+ * falls back cleanly to unsorted cool_indices on small N or host allocation failure. */
+static bool cooling_sort_for_gpu_warps(const std::vector<int> &cool_indices, std::vector<int> &sorted_out)
+{
+    const int N_active = (int) cool_indices.size();
+    if(N_active < 4096) {return false;}
+    constexpr int N_BUCKETS = 1024;
+    const int *src = cool_indices.data();
+
+    int er_min = 4096, er_max = -1;
+    int eu_min = 4096, eu_max = -1;
+    int tb_min = 1024, tb_max = -1;
+    const int use_omp = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) N_active);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(min:er_min,eu_min,tb_min) reduction(max:er_max,eu_max,tb_max) if(use_omp)
+#endif
+    for(int k = 0; k < N_active; k++) {
+        const int i = src[k];
+        const int er = cooling_fp64_biased_exp((double) CellP[i].Density);
+        if(er >= 0) {
+            if(er < er_min) {er_min = er;}
+            if(er > er_max) {er_max = er;}
+        }
+        const int eu = cooling_fp64_biased_exp((double) CellP[i].InternalEnergyPred);
+        if(eu >= 0) {
+            if(eu < eu_min) {eu_min = eu;}
+            if(eu > eu_max) {eu_max = eu;}
+        }
+        const int tb = (int) P[i].TimeBin;
+        if(tb < tb_min) {tb_min = tb;}
+        if(tb > tb_max) {tb_max = tb;}
+    }
+
+    const int dr  = (er_max > er_min) ? (er_max - er_min) : 0;
+    const int du  = (eu_max > eu_min) ? (eu_max - eu_min) : 0;
+    const int dtb = (tb_max > tb_min) ? (tb_max - tb_min) : 0;
+    auto bucket_of = [er_min, dr, eu_min, du, tb_min, dtb](int i) -> int {
+        int kr = 0, ku = 0, kt = 0;
+        if(dr > 0) {
+            const int er = cooling_fp64_biased_exp((double) CellP[i].Density);
+            if(er >= 0) {
+                kr = ((er - er_min) * 15) / dr;
+                if(kr < 0) {kr = 0;} else if(kr > 15) {kr = 15;}
+            }
+        }
+        if(du > 0) {
+            const int eu = cooling_fp64_biased_exp((double) CellP[i].InternalEnergyPred);
+            if(eu >= 0) {
+                ku = ((eu - eu_min) * 15) / du;
+                if(ku < 0) {ku = 0;} else if(ku > 15) {ku = 15;}
+            }
+        }
+        if(dtb > 0) {
+            kt = (((int) P[i].TimeBin - tb_min) * 3) / dtb;
+            if(kt < 0) {kt = 0;} else if(kt > 3) {kt = 3;}
+        }
+        return (kt << 8) | (kr << 4) | ku;
+    };
+
+    try {
+        sorted_out.resize((size_t) N_active);
+        int max_threads = 1;
+#ifdef _OPENMP
+        if(use_omp) {max_threads = omp_get_max_threads(); if(max_threads < 1) {max_threads = 1;}}
+#endif
+        std::vector<int> hist((size_t) max_threads * (size_t) N_BUCKETS, 0);
+        int *dst = sorted_out.data();
+        if(max_threads == 1) {
+            int *cnt = hist.data();
+            for(int k = 0; k < N_active; k++) {cnt[bucket_of(src[k])]++;}
+            int run = 0;
+            for(int b = 0; b < N_BUCKETS; b++) {const int c = cnt[b]; cnt[b] = run; run += c;}
+            for(int k = 0; k < N_active; k++) {const int i = src[k]; dst[cnt[bucket_of(i)]++] = i;}
+        } else {
+#ifdef _OPENMP
+#pragma omp parallel num_threads(max_threads)
+            {
+                const int nt  = omp_get_num_threads();
+                const int tid = omp_get_thread_num();
+                const int lo  = (int) (((long long) N_active * (long long) tid) / (long long) nt);
+                const int hi  = (int) (((long long) N_active * (long long) (tid + 1)) / (long long) nt);
+                int *my_cnt   = hist.data() + (size_t) tid * (size_t) N_BUCKETS;
+                for(int k = lo; k < hi; k++) {my_cnt[bucket_of(src[k])]++;}
+#pragma omp barrier
+#pragma omp single
+                {
+                    int run = 0;
+                    for(int b = 0; b < N_BUCKETS; b++) {
+                        for(int t = 0; t < nt; t++) {
+                            int &slot = hist[(size_t) t * (size_t) N_BUCKETS + (size_t) b];
+                            const int c = slot;
+                            slot = run;
+                            run += c;
+                        }
+                    }
+                }
+                for(int k = lo; k < hi; k++) {
+                    const int i = src[k];
+                    dst[my_cnt[bucket_of(i)]++] = i;
+                }
+            }
+#endif
+        }
+        return true;
+    } catch(const std::bad_alloc &) {
+        sorted_out.clear();
+        return false;
+    }
+}
+#endif
+
 /* this is the 'parent' loop to do the cell cooling+chemistry. this is now openmp-parallelized, since the semi-implicit iteration can be a non-negligible cost.
    From the device-offload count up, the active cells go to the device in batches: where the device reads the particle storage in
    place, the kernels work on P and CellP directly through a list of the active cells (kernel slot -> cell; the per-slot timestep
@@ -374,24 +579,48 @@ void cooling_parent_routine(void)
     PRINT_STATUS("Cooling and Chemistry update");
     /* Step 1: Determine indices of active gas particles eligible for cooling. */
     std::vector<int> cool_indices;
-    cool_indices.reserve(ActiveParticleList.size());
-    for (int i : ActiveParticleList)
+    const size_t n_list = ActiveParticleList.size();
+#ifdef _OPENMP
+    if(n_list >= 16384 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) n_list)) {
+        const int max_threads = (omp_get_max_threads() > 1) ? omp_get_max_threads() : 1;
+        std::vector<std::vector<int>> local_idx((size_t) max_threads);
+        std::vector<size_t> offsets((size_t) max_threads + 1, 0);
+        const int *alist = ActiveParticleList.data();
+#pragma omp parallel num_threads(max_threads)
+        {
+            const int nt  = omp_get_num_threads();
+            const int tid = omp_get_thread_num();
+            const size_t lo = (n_list * (size_t) tid) / (size_t) nt;
+            const size_t hi = (n_list * (size_t) (tid + 1)) / (size_t) nt;
+            std::vector<int> &mine = local_idx[(size_t) tid];
+            mine.reserve((hi - lo) / 2 + 16);
+            for(size_t k = lo; k < hi; k++) {
+                const int i = alist[k];
+                if(cooling_cell_is_eligible(i)) {mine.push_back(i);}
+            }
+#pragma omp barrier
+#pragma omp single
+            {
+                size_t total = 0;
+                for(int t = 0; t < nt; t++) {
+                    offsets[(size_t) t] = total;
+                    total += local_idx[(size_t) t].size();
+                }
+                offsets[(size_t) nt] = total;
+                cool_indices.resize(total);
+            }
+            if(!mine.empty()) {
+                memcpy(cool_indices.data() + offsets[(size_t) tid], mine.data(), mine.size() * sizeof(int));
+            }
+        }
+    } else
+#endif
     {
-        if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
-#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
-        if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
-#endif
-#ifdef GALSF_EFFECTIVE_EQS
-        if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {continue;} /* no cooling for effective-eos star-forming particles */
-#endif
-#ifdef GALSF_FB_TURNOFF_COOLING
-        if(CellP[i].DelayTimeCoolingSNe > 0) { /* no cooling for particles marked in delayed cooling */
-#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
-            CellP[i].InternalEnergy += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergyPred += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergy_FromIR_Pending = 0; set_eos_pressure(i, P, CellP); /* with cooling off there is nothing to balance the absorbed IR against: heat the gas directly */
-#endif
-            continue;}
-#endif
-        cool_indices.push_back(i);
+        cool_indices.reserve(n_list);
+        for (int i : ActiveParticleList)
+        {
+            if(cooling_cell_is_eligible(i)) {cool_indices.push_back(i);}
+        }
     }
     int N_active = (int) cool_indices.size();
     if(N_active == 0) {return;}
@@ -413,6 +642,10 @@ void cooling_parent_routine(void)
     const int in_place = gizmo_particle_storage_device_reads_in_place();
     const int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_BATCH_SIZE;
     int batch_cap = (N_active < cool_batch) ? N_active : cool_batch;
+    std::vector<int> sorted_indices;
+    const int *dispatch_indices = cooling_sort_for_gpu_warps(cool_indices, sorted_indices)
+                                      ? sorted_indices.data()
+                                      : cool_indices.data();
     /* Where the device reads the particle storage in place (coherent host-device memory, or storage placed on the device),
        the kernels work on P and CellP directly through the list of active cells: no gather, no copies, no scatter -- the
        whole structs (3080 bytes a cell) never move, only what the cooling solve touches is read. Otherwise whole-struct
@@ -421,16 +654,21 @@ void cooling_parent_routine(void)
     struct ParticleStagingBatch batch = {};
     int buffers_ready = in_place ? 1 : particle_staging_acquire(&batch, batch_cap);
     int *cool_map = NULL;   /* in place: the active cells, readable by the device */
-    if(in_place) {
-        cool_map = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
-        if(cool_map) {memcpy(cool_map, cool_indices.data(), (size_t) N_active * sizeof(int));} else {buffers_ready = 0;}
+    double *compact_dtime = NULL;
+    if(buffers_ready) {
+        if(!cooling_gpu_ensure_buffers(in_place ? N_active : 0, batch_cap)) {
+            buffers_ready = 0;
+        } else {
+            cool_map = in_place ? g_cool_map_cache : NULL;
+            compact_dtime = g_cool_dtime_cache;
+            if(in_place && cool_map) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) N_active))
+#endif
+                for(int k = 0; k < N_active; k++) {cool_map[k] = dispatch_indices[k];}
+            }
+        }
     }
-    /* dtime is captured on the host at gather time because
-       get_particle_timestep_in_physical is host-only. It is the one deliberate
-       exception to staging through host-then-device memory: at 8 bytes an element
-       against 3080 for the structs, a third buffer plus a third copy would cost more
-       than the shared-memory read it saves. */
-    double *compact_dtime = (double *) gizmo_gpu_alloc_shared((size_t) batch_cap * sizeof(double), NULL);
     if(!buffers_ready || !compact_dtime) {
         /* No batch buffers means this rank cools nothing this step. The count is
          * zeroed rather than returning, so the loop below runs zero batches and
@@ -457,7 +695,7 @@ void cooling_parent_routine(void)
         struct gas_cell_data *kc = CellP;
         const int *kmap = in_place ? cool_map + batch_start : NULL;   /* kernel slot j -> cell kmap[j]; staged: slot j is cell j */
         if(!in_place) {
-            if(!particle_staging_gather(&batch, cool_indices.data() + batch_start, batch_n, P, CellP)) {break;}
+            if(!particle_staging_gather(&batch, dispatch_indices + batch_start, batch_n, P, CellP)) {break;}
             /* Every index here is gas by construction (the eligibility loop above skips
                Type != 0), so the staging leaves the order alone and every slot has a cell. */
             count = batch.count; kp = batch.dev_P; kc = batch.dev_Cell;
@@ -467,17 +705,20 @@ void cooling_parent_routine(void)
 #endif
         for(int j = 0; j < count; j++)
         {
-            double dt = get_particle_timestep_in_physical(cool_indices[batch_start + j], P);
+            double dt = get_particle_timestep_in_physical(dispatch_indices[batch_start + j], P);
 #ifdef TRANSPORT_SUBCYCLE_COOLING
             dt *= All.Transport_Subcycle_dt_fraction; /* cooling fires N times in the subcycle loop, each with dt/N */
 #endif
             compact_dtime[j] = dt;
         }
 
-        /* Dispatch batch to GPU */
-        gizmo_gpu_kernel_launch("cooling_loop", count, KOKKOS_LAMBDA(int j) {
+        /* Dispatch cooling_loop and post_cooling_tail back-to-back on the same explicit
+         * execution-space instance so in-order execution is guaranteed across every Kokkos
+         * backend with a single batch fence, while keeping device stack reservations separate. */
+        Kokkos::DefaultExecutionSpace cool_space;
+        gizmo_gpu_kernel_launch_async(cool_space, "cooling_loop", count, KOKKOS_LAMBDA(int j) {
             do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
-        }, batch_start);
+        }, __FILE__, __LINE__);
 
 
         /* Post-cooling tail device kernel. Three blocks, each independently
@@ -509,7 +750,7 @@ void cooling_parent_routine(void)
             double               *kdt = compact_dtime;
             /* Host-built, captured by value -- see eos_tables_view. */
             struct EosTableView eos_tables = eos_tables_view();
-            gizmo_gpu_kernel_launch("post_cooling_tail", count, KOKKOS_LAMBDA(int jslot) {
+            gizmo_gpu_kernel_launch_async(cool_space, "post_cooling_tail", count, KOKKOS_LAMBDA(int jslot) {
                 const int j = kmap ? kmap[jslot] : jslot;   /* the cell; kdt is per slot */
                 set_eos_pressure_impl(j, kp, kc, &eos_tables);
 #ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
@@ -534,7 +775,9 @@ void cooling_parent_routine(void)
 #endif /* GALSF_FB_FIRE_RT_HIIHEATING */
                 }
 #endif /* GALSF_ISMDUSTCHEM_MODEL */
-            }, batch_start);
+            }, __FILE__, __LINE__);
+            cool_space.fence();
+            gizmo_gpu_check_last_error("post_cooling_tail", count, batch_start);
         }
 
         /* Scatter batch back. The equation of state has already run, in the
@@ -548,8 +791,6 @@ void cooling_parent_routine(void)
     gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 
     if(!in_place) {particle_staging_release(&batch);}
-    if(cool_map) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(cool_map);}
-    if(compact_dtime) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_dtime);}
 
   } else
 #endif
@@ -2997,6 +3238,7 @@ void gizmo_kokkos_finalize(void)
     gizmo_gpu_copy_staging_release();
     gizmo_gpu_device_cache_release();
     gizmo_gpu_shared_cache_release();
+    cooling_gpu_release_buffers();
 #ifdef GALSF_FB_MECHANICAL
     mechfb_persistent_buffers_release();
 #endif
