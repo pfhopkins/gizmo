@@ -1,7 +1,7 @@
 """Static check: no shipped Stella production config (Config_stella_*.sh) has an effective SINK_*, STARFORGE_*,
-STARS_APPROACH_* or SINGLE_STAR_* macro (Uli 2026-12-02: nothing sink-related in Stella; D71) except the upstream alias
-SINGLE_STAR_SINK_FORMATION = GALSF_SFR_CRITERION = 64 (kept, STL-599 decision b), the SF criterion is
-GALSF_RESOLVEDISM_SF_CRITERION = 64, any other criterion bit stops the build, and the files that read them still compile. Needs the build modules (mpicxx, gsl, hdf5, fftw) like any build."""
+STARS_APPROACH_* or SINGLE_STAR_* macro (Uli 2026-12-02: nothing sink-related in Stella; D71), with no exception: the SF
+criterion is its own switch GALSF_RESOLVEDISM_SF_CRITERION (Uli 2026-12-08), GALSF_SFR_CRITERION (whose upstream alias defines
+SINGLE_STAR_SINK_FORMATION) stops a Stella build, and the files that read them still compile. Needs the build modules (mpicxx, gsl, hdf5, fftw) like any build."""
 import os
 import re
 import shutil
@@ -38,10 +38,8 @@ def dry_compile(d, src):
 
 
 SINK_FAMILY = re.compile(r"^#define ((?:SINK_|STARFORGE_|STARS_APPROACH_|SINGLE_STAR_)\w*)\b", re.M)  # feature prefixes (TAG_SINK_*, CPU_SINKS are not features; BH_ may appear in KETJU builds)
-ALIAS = {"SINGLE_STAR_SINK_FORMATION"}  # upstream alias of GALSF_SFR_CRITERION, kept in Stella (STL-599 decision b); asserted = 64 below
-PROBE = ('#include "declarations/allvars.h"\n#if !defined(GALSF_RESOLVEDISM_SF_CRITERION) || ((GALSF_RESOLVEDISM_SF_CRITERION) != 64)\n'
-         '#error "GALSF_RESOLVEDISM_SF_CRITERION != 64"\n#endif\n#if !defined(SINGLE_STAR_SINK_FORMATION) || ((SINGLE_STAR_SINK_FORMATION) != 64)\n'
-         '#error "SINGLE_STAR_SINK_FORMATION != 64"\n#endif\n')
+PROBE = ('#include "declarations/allvars.h"\n#ifndef GALSF_RESOLVEDISM_SF_CRITERION\n#error "GALSF_RESOLVEDISM_SF_CRITERION not set"\n#endif\n'
+         '#ifdef SINGLE_STAR_SINK_FORMATION\n#error "SINGLE_STAR_SINK_FORMATION defined"\n#endif\n')
 
 
 def header_unit(d, mode):
@@ -61,7 +59,7 @@ def test_stella_config_has_no_sink_family_macro(cfg):
         assert r.returncode == 0, r.stderr[-1500:]
         r = header_unit(d, "-E -dM")
         assert r.returncode == 0, r.stderr[-1500:]
-        effective = sorted(set(SINK_FAMILY.findall(r.stdout)) - ALIAS)
+        effective = sorted(set(SINK_FAMILY.findall(r.stdout)))
         assert not effective, cfg + ": effective sink/STARFORGE-family macros " + ", ".join(effective)
         for src in SOURCES + ["galaxy_sf/sfr_eff.cc"]:
             cmd = dry_compile(d, src).replace(" -c ", " -fsyntax-only ").split(" -o ")[0]
@@ -71,22 +69,22 @@ def test_stella_config_has_no_sink_family_macro(cfg):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def test_stella_sf_criterion_other_bits_stop_the_build():
+def test_stella_old_sf_criterion_form_stops_the_build():
     d = prepare("Config_stella_cloud.sh", "")
     try:
         c = open(os.path.join(d, "Config.sh")).read()
-        assert "GALSF_SFR_CRITERION=(64)" in c
-        open(os.path.join(d, "Config.sh"), "w").write(c.replace("GALSF_SFR_CRITERION=(64)", "GALSF_SFR_CRITERION=(64+2)"))
+        assert re.search(r"^GALSF_RESOLVEDISM_SF_CRITERION\b", c, re.M)
+        open(os.path.join(d, "Config.sh"), "w").write(re.sub(r"^GALSF_RESOLVEDISM_SF_CRITERION\b[^\n]*", "GALSF_SFR_CRITERION=(64)", c, flags=re.M))
         r = subprocess.run(["make", "GIZMO_config.h"], cwd=d, capture_output=True, text=True)
         assert r.returncode == 0, r.stderr[-1500:]
         r = header_unit(d, "-fsyntax-only")
-        assert r.returncode != 0 and "only bit 64" in r.stderr, r.stderr[-1500:]
+        assert r.returncode != 0 and "not GALSF_SFR_CRITERION" in r.stderr, r.stderr[-1500:]
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
 
 @pytest.mark.parametrize("extra,message", [("SINGLE_STAR_SINK_FORMATION=(64)\n", "SINGLE_STAR_SINK_FORMATION is not supported"),
-                                           ("GALSF_RESOLVEDISM_SF_CRITERION=(64)\n", "not a Config switch")])
+                                           ("GALSF_SFR_CRITERION=(64)\n", "set only one")])
 def test_stella_sf_criterion_set_directly_stops_the_build(extra, message):
     d = prepare("Config_stella_cloud.sh", extra)
     try:

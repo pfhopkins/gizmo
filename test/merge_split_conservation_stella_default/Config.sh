@@ -15,7 +15,7 @@ GALSF_RESOLVEDISM_METALS_INDIVIDUAL
 GALSF_RESOLVEDISM_RADPRESSURE
 GALSF_RESOLVEDISM_TYPE_IA
 SGCHEM_DGR_REMY_RUYER14          % DGR: Remy-Ruyer+14 broken power law below 0.26 Zsun (linear in Z above)
-GALSF_SFR_CRITERION=(64)       % Jeans mass only (Hu & Sternberg 2023): M_J < N_ngb * m_gas
+GALSF_RESOLVEDISM_SF_CRITERION      % Stella star-formation criterion: Jeans mass (Hu and Sternberg 2023)
 COOLING
 COOLING_OPERATOR_SPLIT
 SGCHEM

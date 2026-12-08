@@ -13,7 +13,7 @@ HYDRO_MESHLESS_FINITE_MASS               % MFM hydro
 GALSF_RESOLVEDISM                        % Stella master switch (resolved-ISM star formation)
 GALSF_RESOLVEDISM_FB                     % stellar feedback (SN, Ia, winds, AGB, radp)  [req DO_DENSITY_AROUND_NONGAS_PARTICLES] [excl GALSF_FB_MECHANICAL/THERMAL, GALSF_FB_FIRE_*]
 GALSF_RESOLVEDISM_STELLAR_TABLES         % HDF5 single-star tables (lifetimes, yields, luminosities)  [auto by WINDS, TYPE_IA, RADPRESSURE, METALS_INDIVIDUAL]
-GALSF_SFR_CRITERION=(64)                 % Jeans-mass-only SF criterion (Hu & Sternberg 2023)
+GALSF_RESOLVEDISM_SF_CRITERION      % Stella star-formation criterion: Jeans mass (Hu and Sternberg 2023)
 DO_DENSITY_AROUND_NONGAS_PARTICLES       % kernel weights around stars (required by FB)
 
 ########## Star formation / IMF ##########
