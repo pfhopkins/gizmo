@@ -51,7 +51,7 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
 static long long stella_ic_no_drawn_mass; /* Type 4 particles read without a drawn mass */
 static void stella_ic_stars_check(void)
 {
-    long long n[7] = {stella_ic_no_drawn_mass, 0, 0, 0, 0, 0, 0}; /* + no age, age after TimeBegin, no birth Z, birth Z <= 0, stars, formation scale factor <= 0 */
+    long long n[8] = {stella_ic_no_drawn_mass, 0, 0, 0, 0, 0, 0, 0}; /* + no age, age after TimeBegin, no birth Z, birth Z <= 0, stars, formation scale factor <= 0, mass <= 0 */
     for(int i = 0; i < NumPart; i++) {
         if(P[i].Type != 4 || P[i].StarIdx <= 0) {continue;}
         double Zb = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];
@@ -59,8 +59,9 @@ static void stella_ic_stars_check(void)
         if(isnan(P[i].StellarAge)) {n[1]++;} else if(P[i].StellarAge > All.TimeBegin) {n[2]++;}
         if(All.ComovingIntegrationOn && !isnan(P[i].StellarAge) && P[i].StellarAge <= 0) {n[6]++;} /* a formation scale factor; physical time 0 is legal */
         if(isnan(Zb)) {n[3]++;} else if(Zb <= 0) {n[4]++;}
+        if(!(P[i].Mass > 0)) {n[7]++;} /* a massless star would be taken for one still collecting its gas */
     }
-    MPI_Allreduce(MPI_IN_PLACE, n, 7, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(MPI_IN_PLACE, n, 8, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     if(ThisTask == 0) {
         printf("INPUT_READ_STELLA_STARS: %lld single stars in the initial conditions keep their formation time and record\n", n[5]);
         if(n[0]) {printf("INPUT_READ_STELLA_STARS: the ICs have no SingleStarDrawnMass for %lld Type 4 particles: they are not single stars\n", n[0]);}
@@ -69,6 +70,7 @@ static void stella_ic_stars_check(void)
         if(n[3]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have no SingleStarBirthMetallicity dataset\n", n[3]);}
         if(n[4]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a SingleStarBirthMetallicity of zero or below\n", n[4]);}
         if(n[6]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a formation scale factor of zero or below (ComovingIntegrationOn)\n", n[6]);}
+        if(n[7]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a mass of zero or below\n", n[7]);}
         fflush(stdout);
     }
     if(n[1]) {endrun(91603);}
@@ -76,6 +78,7 @@ static void stella_ic_stars_check(void)
     if(n[3]) {endrun(91605);}
     if(n[4]) {endrun(91606);}
     if(n[6]) {endrun(91608);}
+    if(n[7]) {endrun(91609);}
 }
 #endif
 
@@ -609,7 +612,8 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
 #ifdef GALSF_RESOLVEDISM
-        case IO_SINGLE_STAR_DRAWN_MASS: /* a star with a drawn mass > 0 gets a record; the birth metallicity fills it */
+        case IO_SINGLE_STAR_DRAWN_MASS: /* a star with a drawn mass > 0 gets a record; the birth metallicity fills it, so the
+                                           drawn mass is read first (it comes first in enum iofields) */
         case IO_SINGLE_STAR_BIRTH_Z:
             for(n = 0; n < pc; n++) {
                 double v = *fp++;

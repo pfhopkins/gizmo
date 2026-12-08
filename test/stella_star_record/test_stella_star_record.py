@@ -128,12 +128,16 @@ def test_records_restart(built):
     (dict(drop=("SingleStarBirthMetallicity",)), 91605, "have no SingleStarBirthMetallicity dataset"),
     (dict(drop=("StellarFormationTime",)), 91603, "have no StellarFormationTime dataset"),
     ("zeroZ", 91606, "have a SingleStarBirthMetallicity of zero or below"),
-], ids=["no_birth_Z", "no_formation_time", "birth_Z_zero"])
+    ("zeroM", 91609, "have a mass of zero or below"),
+], ids=["no_birth_Z", "no_formation_time", "birth_Z_zero", "mass_zero"])
 def test_ic_star_stops(built, variant, code, text):
     ic = f"bad_{code}_ics"
     if variant == "zeroZ":
         z = np.append(built["s"]["Z"], 0.0); z[0] = 0.0
         make_ics(TEST_DIR / f"{ic}.hdf5", alter={"SingleStarBirthMetallicity": z})
+    elif variant == "zeroM":
+        m = np.append(np.float32(built["s"]["M"] / 1e10).astype(np.float64), np.float64(np.float32(1e-9))); m[0] = 0.0
+        make_ics(TEST_DIR / f"{ic}.hdf5", alter={"Masses": m})
     else:
         make_ics(TEST_DIR / f"{ic}.hdf5", **variant)
     p = _params(TEST_DIR, f"bad_{code}.params", OutputDir=f"output_bad_{code}", InitCondFile=ic)
