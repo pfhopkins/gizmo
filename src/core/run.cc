@@ -740,13 +740,14 @@ void calculate_non_standard_physics(void)
        and the RT block above, so nothing mutates the particle array or the
        ghost lifecycle between this build and the end of the loop. */
     transport_subcycle_prepare_topology();
+    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_setup");
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
     for(int transport_sub = 0; transport_sub < All.Transport_Subcycle_N; transport_sub += transport_subcycle_round_step()) {
-    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_substep");
-    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's previous sub-step */
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
     transport_subcycle_kick(transport_sub);
     gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_kick");
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's sub-step */
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)

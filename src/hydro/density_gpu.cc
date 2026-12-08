@@ -1237,9 +1237,21 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
             }
         }
+        /* Free sub-step-0 geometry + tb/any markers immediately BEFORE the sparse wakeup pass so
+         * peak HBM never rises on the common path; keep ONLY g_substep_first_row_wakeup alive
+         * when the rare std::bad_alloc chunked fallback needs to stream it. */
+        if(!wakeup_all_rows_fallback) {
+            hydro_substep_first_geom_release();
+        } else {
+            if(g_substep_first_any_wakeup) {gizmo_gpu_free_device(g_substep_first_any_wakeup); g_substep_first_any_wakeup = nullptr;}
+            if(g_substep_first_tb_active)  {gizmo_gpu_free_device(g_substep_first_tb_active);  g_substep_first_tb_active = nullptr;}
+            if(g_substep_dev_geom_cells)   {gizmo_gpu_free_device(g_substep_dev_geom_cells);   g_substep_dev_geom_cells = nullptr;}
+            g_substep_first_geom_active = 0;
+            g_substep_first_any_inactive_local = 0;
+        }
+
         /* Sparse wakeup-only Riemann pass for rows that actually touched an inactive neighbor j.
-         * Preserves bit-for-bit identical P[j].wakeup and NeedToWakeupParticles_local.
-         * Keep g_substep_first_row_wakeup alive until after any chunked fallback below. */
+         * Preserves bit-for-bit identical P[j].wakeup and NeedToWakeupParticles_local. */
         if(wakeup_all_rows_fallback || !wakeup_rows.empty()) {
             const int n_wake = wakeup_all_rows_fallback ? num_active : (int)wakeup_rows.size();
             auto eval_wakeup_row = KOKKOS_LAMBDA(int aa,
@@ -1352,6 +1364,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                     }
                 }
                 if(need_wakeup_host) {NeedToWakeupParticles_local = 1;}
+                hydro_substep_first_geom_release();
             } else if(n_wake < 1024) {
                 int need_wakeup_host = 0;
                 const int *wk_ptr = wakeup_rows.data();
@@ -1413,8 +1426,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 gpu_particles_arena_invalidate();
             }
         }
-        /* Free sub-step-0-only geometry and wakeup marker buffers; g_substep_dev_cells persists for s > 0. */
-        hydro_substep_first_geom_release();
+        if(wakeup_all_rows_fallback) {hydro_substep_first_geom_release();}
         return;
     }
 #endif /* TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM */

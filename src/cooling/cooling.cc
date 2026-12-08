@@ -4086,7 +4086,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 double ef = e0 * e_abs_0 + total_de_dt * dt_entr * slabfac;
                 if(!isfinite(ef) || !isfinite(total_de_dt)) {
                     if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
-                    return; /* abort this cell before absorption, IR re-emission, or momentum updates; flush triggers controlled stop */
+                    return; /* abort rest of this cell's update; kcells[i] is not written and host triggers controlled stop before publishing */
                 }
                 if(ef < 0.) {ef = 0.;}
                 double de_abs = e0 + total_de_dt * dt_entr - ef;
@@ -4222,6 +4222,15 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
             for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {kd.ET[kf].set_isotropic(1. / 3.);}
 #endif
 
+            /* Validate final radiation energies after re-emission, bin donations, and optional ISRF
+             * background before publishing to compact device cells or allowing host export/flush. */
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
+                if(!isfinite((double)kd.Rad_E_gamma[kf])) {
+                    if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                    return;
+                }
+            }
+
             /* Write updated dynamic fields directly into g_substep_dev_cells[i] in HBM. */
             if(k_update_cells && i >= 0 && i < kcells_slots) {
                 struct transport_substep_cell_compact &dst = kcells[i];
@@ -4241,10 +4250,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         return 1;
     }
 
-    /* Between sub-steps on multi-rank runs: download ONLY boundary cells that appear in this
-     * rank's MPI ghost send list and updated on this sub-step (aa < n_act). */
-    if(NTask > 1 && n_act > 0 && g_kick_hbm_exp_n > 0) {
-        const int n_exp_now = (int)(std::upper_bound(g_kick_export_rows.begin(), g_kick_export_rows.end(), n_act - 1) - g_kick_export_rows.begin());
+    /* Between sub-steps: download boundary export cells (multi-rank) and the 8-byte fatal warning
+     * counter on the same stream/fence so any non-finite cell triggers an immediate controlled stop
+     * before publishing partial state to peers or running another sub-step. */
+    if(n_act > 0) {
+        int warn_h[2] = {0, 0};
+        const int n_exp_now = (NTask > 1 && g_kick_hbm_exp_n > 0)
+            ? (int)(std::upper_bound(g_kick_export_rows.begin(), g_kick_export_rows.end(), n_act - 1) - g_kick_export_rows.begin())
+            : 0;
         if(n_exp_now > 0) {
             const int *kexp_rows = g_kick_dev_exp_rows;
             const struct transport_substep_kick_static *kstat = g_kick_dev_static;
@@ -4270,14 +4283,32 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 Kokkos::View<const struct transport_substep_kick_ghost_export *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_kick_dev_exp_buf, (size_t)n_exp_now);
                 Kokkos::DefaultExecutionSpace exec;
                 Kokkos::deep_copy(exec, h_v, d_v);
+                if(g_kick_dev_warn_flags) {
+                    Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
+                    Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
+                    Kokkos::deep_copy(exec, hw_v, dw_v);
+                }
                 exec.fence("transport_substep_kick_exp_dl");
             } else {
                 gizmo_gpu_copy_to_host(g_kick_host_exp_buf, g_kick_dev_exp_buf,
                                        (size_t)n_exp_now * sizeof(struct transport_substep_kick_ghost_export));
+                if(g_kick_dev_warn_flags) {
+                    gizmo_gpu_copy_to_host(warn_h, g_kick_dev_warn_flags, 2 * sizeof(int));
+                }
             }
             g_kick_host_dyn_h2d_inflight = 0;
             hydro_substep_dev_cache_note_stream_fenced();
             gizmo_gpu_check_last_error("transport_substep_kick_compact_kernel", n_act, -1);
+            if(warn_h[0] > 0) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma cell-substep events; stopping before boundary export",
+                         ThisTask, warn_h[0]);
+                PRINT_WARNING("%s\n", msg);
+                gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
+                transport_substep_kick_hbm_device_release();
+                return 1;
+            }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_exp_now))
 #endif
@@ -4292,6 +4323,25 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 CellP_host[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
                 CellP_host[i].Radiation_Temperature           = src.Radiation_Temperature;
                 CellP_host[i].Dust_Temperature                = src.Dust_Temperature;
+            }
+        } else if(g_kick_dev_warn_flags) {
+            Kokkos::DefaultExecutionSpace exec;
+            Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
+            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
+            Kokkos::deep_copy(exec, hw_v, dw_v);
+            exec.fence("transport_substep_kick_warn_dl");
+            g_kick_host_dyn_h2d_inflight = 0;
+            hydro_substep_dev_cache_note_stream_fenced();
+            gizmo_gpu_check_last_error("transport_substep_kick_compact_kernel", n_act, -1);
+            if(warn_h[0] > 0) {
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                         "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma cell-substep events; stopping before next sub-step",
+                         ThisTask, warn_h[0]);
+                PRINT_WARNING("%s\n", msg);
+                gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
+                transport_substep_kick_hbm_device_release();
+                return 1;
             }
         }
     }

@@ -250,17 +250,29 @@ static int  g_kick_top_shadow_base = -1;
 static unsigned int g_kick_top_valid_gen = 0;
 static unsigned int g_kick_top_flag_gen = 0;
 
-static void kick_top_shadow_prepare(void)
+static int kick_top_shadow_prepare(void)
 {
     const long gen = force_treebuild_generation();
     const int base = All.TreeNodeIndexBase;
-    if(g_kick_top_shadow_gen == gen && g_kick_top_shadow_n == NTopnodes && g_kick_top_shadow_base == base) {return;}
+    if(g_kick_top_shadow_gen == gen && g_kick_top_shadow_n == NTopnodes && g_kick_top_shadow_base == base) {return 1;}
     const size_t need = (size_t)(NTopnodes > 0 ? NTopnodes : 0);
-    if(need > g_kick_top_father.size()) {
-        g_kick_top_father.resize(need);
-        g_kick_top_depends.resize(need);
-        g_kick_top_valid.resize(need, 0u);
-        g_kick_top_flag.resize(need, 0u);
+    const size_t have = std::min(std::min(g_kick_top_father.size(), g_kick_top_depends.size()),
+                                 std::min(g_kick_top_valid.size(), g_kick_top_flag.size()));
+    if(need > have) {
+        try {
+            g_kick_top_father.resize(need);
+            g_kick_top_depends.resize(need);
+            g_kick_top_valid.resize(need, 0u);
+            g_kick_top_flag.resize(need, 0u);
+        } catch(const std::bad_alloc &) {
+            g_kick_top_shadow_gen  = -1;
+            g_kick_top_shadow_n    = 0;
+            g_kick_top_shadow_base = -1;
+            gizmo_request_controlled_stop(7717,
+                "force_kick_top_shadow: host allocation failed for top-tree topology shadow",
+                __FILE__, __LINE__, __FUNCTION__);
+            return 0;
+        }
     }
     g_kick_top_valid_gen++;
     if(g_kick_top_valid_gen == 0u) {
@@ -270,12 +282,13 @@ static void kick_top_shadow_prepare(void)
     g_kick_top_shadow_gen  = gen;
     g_kick_top_shadow_n    = NTopnodes;
     g_kick_top_shadow_base = base;
+    return 1;
 }
 
 }  /* temporarily close anonymous namespace for external treebuild hook */
 void force_kick_top_shadow_on_treebuild(void)
 {
-    kick_top_shadow_prepare();
+    (void) kick_top_shadow_prepare();
 }
 namespace {
 
@@ -677,7 +690,17 @@ void force_finish_kick_nodes(void)
     int *node_slot = (int *) mymalloc("fut_node_slot", (NTopnodes > 0 ? NTopnodes : 1) * sizeof(int));
     int nuniq = 0;
 
-    kick_top_shadow_prepare();
+    if(!kick_top_shadow_prepare())
+      {
+        /* Controlled stop already requested above; clean up mymalloc LIFO and return safely. */
+        myfree(node_slot);
+        myfree(uniq);
+        myfree(rec_all);
+        myfree(rec_loc);
+        myfree(offset_dp);
+        myfree(counts);
+        return;
+      }
     const int base = All.TreeNodeIndexBase;
     g_kick_top_flag_gen++;
     if(g_kick_top_flag_gen == 0u)
