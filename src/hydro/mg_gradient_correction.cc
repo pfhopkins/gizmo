@@ -1070,6 +1070,10 @@ static int mg_solve_backend(double *x)
         ncols_in = ncols_host.data(); rows_in = rows_host.data(); cols_in = cols_host.data(); vals_in = vals_host.data();
     }
 #endif
+#ifdef MG_HYPRE_ON_DEVICE
+    /* Drain cached device blocks before HYPRE allocates its ParCSR matrix and AMG workspace directly on the device. */
+    gizmo_gpu_device_cache_drain();
+#endif
     HYPRE_IJMatrix A;
     HYPRE_IJMatrixCreate(MPI_COMM_WORLD, ilower, iupper, ilower, iupper, &A);
     HYPRE_IJMatrixSetObjectType(A, HYPRE_PARCSR);
@@ -1080,6 +1084,9 @@ static int mg_solve_backend(double *x)
     HYPRE_IJMatrixGetObject(A, (void **)&parcsr_A);
     /* HYPRE holds its own copy of the matrix now: the insertion arrays go, except the row ids the vectors still read */
     mg_device_free(ins.ncols); mg_device_free(ins.cols); mg_device_free(ins.vals);
+#ifdef MG_HYPRE_ON_DEVICE
+    gizmo_gpu_device_cache_drain();
+#endif
 #ifndef MG_HYPRE_ON_DEVICE
     ncols_host.clear(); ncols_host.shrink_to_fit(); cols_host.clear(); cols_host.shrink_to_fit(); vals_host.clear(); vals_host.shrink_to_fit();
 #endif

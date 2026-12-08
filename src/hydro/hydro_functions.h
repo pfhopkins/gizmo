@@ -113,6 +113,7 @@ void hydro_accumulate_neighbor(
     struct transport_substep_pair_geom *substep_geom = nullptr)
 {
     int k;
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY && (!TimeBinActive_arr || TimeBinActive_arr[P[j].TimeBin])) return;
     if(P[j].Mass <= 0) return;
     if(CellP[j].Density <= 0) return;
 #ifdef GALSF_SUBGRID_WINDS
@@ -174,9 +175,21 @@ void hydro_accumulate_neighbor(
 #endif
 
 #ifdef HYDRO_SPH
+    const bool substep_first_no_riemann = false;
     const bool skip_vsig_prep = false;
 #else
-    const bool skip_vsig_prep = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER) && (substep_vsig != nullptr);
+#if defined(HYDRO_PAIR_SUBSTEP_CACHED_GEOM) && !defined(COSMIC_RAY_FLUID)
+    /* Under explicit M1 RT without CR, neither rt_diffusion_explicit nor cached
+     * substep_geom consumes Riemann_out or kernel.vsig; the Riemann solve on
+     * sub-step 0 is only needed for inactive neighbors j that can receive wakeups. */
+    const bool substep_first_no_riemann = (substep_mode == HYDRO_PAIR_SUBSTEP_FIRST)
+                                          && (substep_vsig == nullptr)
+                                          && (!TimeBinActive_arr || TimeBinActive_arr[P[j].TimeBin]);
+#else
+    const bool substep_first_no_riemann = false;
+#endif
+    const bool skip_vsig_prep = ((substep_mode == HYDRO_PAIR_SUBSTEP_LATER) && (substep_vsig != nullptr))
+                                || substep_first_no_riemann;
 #endif
     if(!skip_vsig_prep) {
         kernel.sound_j = CellP[j].effective_soundspeed();
@@ -187,7 +200,7 @@ void hydro_accumulate_neighbor(
 #else
         kernel.sound_j = 0;
 #endif
-        kernel.vsig = *substep_vsig;
+        kernel.vsig = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && substep_vsig != nullptr) ? *substep_vsig : 0.0;
     }
 
 #ifdef COSMIC_RAY_FLUID
@@ -204,11 +217,13 @@ void hydro_accumulate_neighbor(
     Vec3<double> BPred_j = {};
     double PhiPred_j = 0;
 #ifdef MAGNETIC
-    BPred_j = CellP[j].Bfield();
-    NGB_SHEARBOX_BOUNDARY_BCORR_(local.Pos, P[j].Pos, BPred_j, -1);
+    if(!substep_first_no_riemann) {
+        BPred_j = CellP[j].Bfield();
+        NGB_SHEARBOX_BOUNDARY_BCORR_(local.Pos, P[j].Pos, BPred_j, -1);
 #ifdef DIVBCLEANING_DEDNER
-    PhiPred_j = CellP[j].PhiPred / P[j].Mass;
+        PhiPred_j = CellP[j].PhiPred / P[j].Mass;
 #endif
+    }
 #endif
 
     /* kernel evaluation at h_i (precomputed per row) and h_j */
@@ -397,7 +412,8 @@ void hydro_accumulate_neighbor(
                                          cr_pressure_j_ptr,
                                          Face_Area_Vec, Face_Area_Norm,
                                          face_vel_i, face_vel_j, face_area_dot_vel,
-                                         mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out, substep_mode,
+                                         mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out,
+                                         substep_first_no_riemann ? HYDRO_PAIR_SUBSTEP_LATER : substep_mode,
                                          TimeBinActive_arr, NeedToWakeup_flag, WakeupDirty_arr);
     }
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_vsig) {*substep_vsig = kernel.vsig;}
@@ -504,6 +520,7 @@ void hydro_accumulate_neighbor(
     chimes_turb_diff_ions_compute_pair(local, P[j], CellP[j], kernel, rinv, Face_Area_Vec, Face_Area_Norm,
                                        face_density_for_diffusion, v_hll, dt_hydrostep, dt_hydrostep_i, mdot_estimated, out);
     }
+    if(substep_mode != HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY) {
     {
         /* Riemann_out / face_area_dot_vel exist only under !HYDRO_SPH; local
            shims default to zero so the function signature stays the same. */
@@ -546,6 +563,7 @@ void hydro_accumulate_neighbor(
                                            V_i, V_j, Particle_Size_i, Particle_Size_j,
                                            face_vel_i, face_vel_j, tau_c_i_ptr, dt_hydrostep, out);
 #endif
+    }
     }
 
     /* ---- Flux assignment to particle i (hydro pass only) ---- */
@@ -619,7 +637,7 @@ void hydro_accumulate_neighbor(
 #endif
 #endif
     }
-    if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {return;} /* signal speed and wake-ups are those of the first sub-step */
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER || substep_first_no_riemann) {return;} /* signal speed and wake-ups are those of the first sub-step (active-active pairs never wake up) */
 
     /* Signal velocity for timestepping. This is an i-side accumulation and
      * MUST stay here, updated on every pair, ABOVE the j-side writes below.
@@ -720,32 +738,25 @@ struct transport_substep_local {
 #endif
 };
 
-struct transport_substep_out {
-#if defined(RT_SOLVER_EXPLICIT)
-#if defined(RT_EVOLVE_ENERGY)
-    MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS];
+/* transport_substep_out and transport_substep_cell_compact are defined in hydro_pair_types.h */
+
+KOKKOS_INLINE_FUNCTION
+double transport_substep_cell_dt_phys(int j, struct particle_data *P)
+{
+    return get_particle_timestep_in_physical(j, P);
+}
+#ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
+KOKKOS_INLINE_FUNCTION
+double transport_substep_cell_dt_phys(int j, struct transport_substep_cell_compact *P)
+{
+    return P[j].dt_phys;
+}
 #endif
-#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS];
-#endif
-#if defined(RT_INFRARED)
-    MyFloat Dt_Rad_E_gamma_T_weighted_IR;
-#endif
-#endif
-#ifdef COSMIC_RAY_FLUID
-    MyDouble DtCosmicRayEnergy[N_CR_PARTICLE_BINS];
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-    MyDouble DtCosmicRay_Number_in_Bin[N_CR_PARTICLE_BINS];
-#endif
-#endif
-#if !defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID)
-    int _unused_pad;
-#endif
-};
 
 /* Cached-geometry later transport sub-step pair evaluation: replays the frozen
  * face geometry and Riemann signal speed from sub-step 0 without recomputing
  * separation vectors, kernels, finite-volume faces, or Riemann/HLL setup. */
+template <typename ParticleT = struct particle_data, typename CellT = struct gas_cell_data>
 KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor_substep_cached(
     const struct transport_substep_local &local,
@@ -753,12 +764,12 @@ void hydro_accumulate_neighbor_substep_cached(
     int j, double V_i, double V_i_phys, double inv_V_i_phys,
     double inv_a3inv, double inv_atime, double Particle_Size_i,
     const struct transport_substep_pair_geom &geom,
-    struct particle_data *P, struct gas_cell_data *CellP)
+    ParticleT *P, CellT *CellP)
 {
     if(!(geom.Face_Area_Norm > 0.0)) {return;}
     if(!(P[j].Mass > 0 && CellP[j].Density > 0)) {return;}
 
-    double dt_hydrostep = DMAX((double)local.dt_hydrostep_i, get_particle_timestep_in_physical(j, P));
+    double dt_hydrostep = DMAX((double)local.dt_hydrostep_i, transport_substep_cell_dt_phys(j, P));
 #ifdef TRANSPORT_SUBCYCLE
     dt_hydrostep *= All.Transport_Subcycle_dt_fraction;
 #endif

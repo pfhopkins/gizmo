@@ -26,13 +26,15 @@
 
 /* RT_ENHANCED_NUMERICAL_DIFFUSION default is established in hydro_pair_types.h. */
 
-template <typename LocalT, typename OutT>
+template <typename LocalT, typename OutT,
+          typename ParticleT = struct particle_data,
+          typename CellT = struct gas_cell_data>
 KOKKOS_INLINE_FUNCTION
 void rt_diffusion_explicit_compute_pair_impl(
     const LocalT &local,
     int j,
-    struct particle_data *P,
-    struct gas_cell_data *CellP,
+    ParticleT *P,
+    CellT *CellP,
     const Vec3<MyDouble> &VelPred_j,
     const Vec3<MyDouble> &ParticleVel_j,
     const struct kernel_hydra *kernel_ptr,

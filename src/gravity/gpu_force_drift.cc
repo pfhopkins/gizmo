@@ -231,6 +231,50 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
     int      maxNodes_snap  = MaxNodes;               /* foreign-range base */
     int      n_nodes        = n_local_nodes + n_foreign_nodes;
 
+    integertime ti_target   = time1;
+    const int   refresh_all = refresh_mirrors_already_current;   /* captured by value */
+
+    /* Use the SHIFTED pointers (Nodes = Nodes_base - tree_base, Extnodes = Extnodes_base - tree_base)
+     * so that Nodes_uvm[tree_base + k] == Nodes_base[k] for all k in [0, Numnodestree). */
+    struct NODE     *Nodes_uvm    = Nodes;
+    struct extNODE  *Extnodes_uvm = Extnodes;
+
+    /* The mirror pointers, packed: the kernel captures ONE value, and the subset consumer
+     * fills the same pack from the same SoA so both publish through one unit. */
+    const struct gpu_node_mirror_ptrs_t mirror = gpu_node_mirror_ptrs(soa);
+    const double max_kernel_radius = (double) All.MaxKernelRadius;
+
+#if !defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) || (GPU_TREE_NODE_ARRAYS_PLACEMENT != 2)
+    /* Host-resident AoS path (e.g. Frontier MI250X over 36 GB/s IF): drift Nodes[]/Extnodes[]
+     * in-place on host OpenMP and stream write-only mirror stores into the SoA, avoiding bulk
+     * H2D prefetch/migration of hundreds of MB of AoS pages that host walks would fault back. */
+    {
+        int bound_invalid_host = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:bound_invalid_host) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_nodes))
+#endif
+        for(int kk = 0; kk < n_nodes; kk++) {
+            const int k  = (kk < n_local_nodes) ? kk : (maxNodes_snap + (kk - n_local_nodes));
+            const int no = tree_base + k;
+            const bool node_already_current = (Nodes_uvm[no].Ti_current == ti_target);
+            if(node_already_current && !refresh_all) {continue;}
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+            const double dilation = return_node_timestep_dilation_factor(no);
+#else
+            const double dilation = 1.0;
+#endif
+            double dt_drift = 0.0, dt_widen = 0.0;
+            if(!node_already_current) {node_motion_intervals(Nodes_uvm[no].Ti_current, ti_target, dilation, &table_view, dt_drift, dt_widen);}
+            if(gpu_node_drift_apply(Nodes_uvm, Extnodes_uvm, no, ti_target,
+                                    dt_drift, dt_widen, /*fold_kick=*/!node_already_current, max_kernel_radius)) {bound_invalid_host = 1;}
+            gpu_node_mirror_publish(mirror, k, no, Nodes_uvm, Extnodes_uvm);
+        }
+        node_bound_invalid_report(&bound_invalid_host, "gpu_force_drift_nodes");
+        gpu_gravity_soa_mark_drift_certified(time1);
+        if(refresh_mirrors_already_current) {gpu_node_dirty_begin_epoch();}
+        return 0;
+    }
+#else
 #ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
     /* Pre-compute per-node dilation factors on the host (cheap O(n_nodes) loop
      * with one All.SpecialParticle_Position_ForRefinement comparison per node
@@ -247,19 +291,6 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
     }
 #endif
 
-
-    integertime ti_target   = time1;
-    const int   refresh_all = refresh_mirrors_already_current;   /* captured by value */
-
-    /* Use the SHIFTED pointers (Nodes = Nodes_base - tree_base, Extnodes = Extnodes_base - tree_base)
-     * so that Nodes_uvm[tree_base + k] == Nodes_base[k] for all k in [0, Numnodestree). */
-    struct NODE     *Nodes_uvm    = Nodes;
-    struct extNODE  *Extnodes_uvm = Extnodes;
-
-    /* The mirror pointers, packed: the kernel captures ONE value, and the subset consumer
-     * fills the same pack from the same SoA so both publish through one unit. */
-    const struct gpu_node_mirror_ptrs_t mirror = gpu_node_mirror_ptrs(soa);
-    const double max_kernel_radius = (double) All.MaxKernelRadius;
     int *bound_invalid = node_bound_invalid_flag();
     if(!bound_invalid) {
         printf("gpu_force_drift_nodes: flag alloc failed\n");
@@ -344,6 +375,7 @@ extern "C" int gpu_force_drift_nodes_ex(integertime time1, int refresh_mirrors_a
        would stay behind with nothing left to say so. */
     if(refresh_mirrors_already_current) {gpu_node_dirty_begin_epoch();}
     return 0;
+#endif
 }
 
 /* Bring every node in `list` current at `time1` and publish its mirror -- the per-node work of the

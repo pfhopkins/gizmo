@@ -23,19 +23,35 @@
  * imbalance (slowest minus fastest rank), summed over the current tree's life; the map turns on when that exceeds the
  * map's measured build time (before its first build, the measured tree build time).  A mapped tree that did not save
  * more than the map's build cost turns it off, and it is retried only above the imbalance that failed to pay.  While it
- * is not wanted a tree build builds nothing and frees everything the map owns.  When wanted it is built after the
- * top-leaf moment exchange of a tree build or moment refresh (one Alltoall + Alltoallv), or at the start of a symmetric
- * discovery when no time has passed since the last tree build.  Every decision is rank-uniform and routing stays exact
- * whatever the gate decides.  Each rank keeps the lists for its own leaves U.  Host only; read-only during the walks. */
+ * is not wanted a tree build builds nothing and frees everything the map owns.  When wanted, a tree build or moment
+ * refresh arms a deferred build (one Alltoall + Alltoallv) that runs at the first opportunity while no time has passed
+ * since the build: after force_update_hmax (folding post-density KernelRadius/divVmax), at any earlier symmetric
+ * discovery (with a defensive post-hmax refresh if >= 5% of global particles are active and >= 5% of top leaves went
+ * stale), or at the end-of-hydro fallback when no discovery has run on the tree yet.  Every decision is rank-uniform
+ * and routing stays exact whatever the gate decides.  Each rank keeps the lists for its own leaves U.
+ * Host only; read-only during the walks. */
 
-/* Collective.  After the top-leaf moment exchange of a tree build or a moment refresh; usable = 0 on a build that
- * covers only part of the particles (the map then stays off until the next full build). */
+/* Collective.  After the top-leaf moment exchange of a tree build or a moment refresh: closes the prior tree's gate
+ * account and arms a deferred build for this All.Ti_Current (executed by source_reach_map_build_if_due at the first
+ * SYMMETRIC discovery or end of hydro so post-density KernelRadius/divVmax are already folded). usable = 0 on a build
+ * that covers only part of the particles (the map then stays off until the next full build). */
 void source_reach_map_build(int usable);
 /* At the start of a tree build: until rebuilt, symmetric exports use the node bound. */
 void source_reach_map_invalidate(void);
-/* At the start of a symmetric discovery: build the map now if the gate wants it, it is not built, and no time has passed
- * since the last tree build.  Collective; the condition is rank-uniform. */
+/* At a rank-uniform point after force_update_hmax() (or inside a symmetric discovery / end of hydro at the treebuild
+ * timestamp): build the map now if the gate wants it, no time has passed since the last tree build, and either it is
+ * not built yet or (defensive path when built pre-density) force_update_hmax() advanced the hmax generation with >= 5%
+ * of global particles active and >= 5% of top leaves stale at this same All.Ti_Current (at most one stale-refresh per
+ * build). Charges any build/collective time to CPU_TREEBUILD via cpu_charge_child so every caller attributes map work
+ * uniformly. Collective; rank-uniform. */
 void source_reach_map_build_if_due(void);
+/* End-of-hydro fallback variant: invokes source_reach_map_build_if_due() unless the current tree is unmapped and has
+ * already recorded discoveries (!g_map_this_tree && g_n_tree > 0), so a final discovery that just enabled g_wanted
+ * does not trigger a speculative map build right before tree close with zero mapped discoveries. Collective; rank-uniform. */
+void source_reach_map_build_if_due_no_discovery(void);
+/* Release any active map and disarm deferred builds at All.Ti_Current without touching tree-build timing/gate state
+ * (used after post-hydro Hermite position correction so walks fall back to the exact conservative node bound). */
+void source_reach_map_drop(void);
 /* The gate's measurements ride the final receiver vote of a corridor discovery (MPI_MIN over SOURCE_REACH_GATE_NVOTE long longs, times in microseconds):
  * fill before it with this discovery's own time, apply after it.  Rank-uniform decisions. */
 enum {SOURCE_REACH_GATE_NVOTE = 6, SOURCE_REACH_GATE_STOPPED = 4};

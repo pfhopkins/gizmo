@@ -870,8 +870,26 @@ struct BfsItem {
 }  /* anonymous namespace */
 
 
+/* BFS level boundaries [g_bfs_level_bounds[L], g_bfs_level_bounds[L+1]) in SoA node indices
+ * for the most recent successful gpu_topology_emit_bfs() call. Every node emitted during level L
+ * has its father strictly below g_bfs_level_bounds[L]. */
+static int g_bfs_level_bounds[GIZMO_GPU_MORTON_MAX_DEPTH + 6];
+static int g_bfs_num_levels = 0;
+
+extern "C" int gpu_topology_bfs_level_bounds(const int **bounds_out)
+{
+    if(bounds_out) {*bounds_out = (g_bfs_num_levels > 0) ? g_bfs_level_bounds : NULL;}
+    return g_bfs_num_levels;
+}
+
+extern "C" void gpu_topology_invalidate_bfs_levels(void)
+{
+    g_bfs_num_levels = 0;
+}
+
 extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_out)
 {
+    g_bfs_num_levels = 0;
     GIZMO_GPU_ENSURE_ALL_FRESH();
     if(new_node_count_out) {*new_node_count_out = start_node_index;}
 
@@ -1071,6 +1089,9 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     /* BFS loop: each iteration processes wl_curr, populates wl_next. */
     BfsItem *wl_curr = wl_a;
     BfsItem *wl_next = wl_b;
+    int bfs_bounds_tmp[GIZMO_GPU_MORTON_MAX_DEPTH + 6];
+    int bfs_nlevels_tmp = 0;
+    bfs_bounds_tmp[0] = h[TOPO_CTR_BFS_NODES];
     int level_guard = 0;
     while(h[cur] > 0 && h[TOPO_CTR_BFS_FAIL] == 0 && level_guard < GIZMO_GPU_MORTON_MAX_DEPTH + 4) {
         int curr_size = h[cur];
@@ -1255,6 +1276,7 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
             gizmo_gpu_free_device(wl_b);
             return 3;
         }
+        bfs_bounds_tmp[++bfs_nlevels_tmp] = h[TOPO_CTR_BFS_NODES];
     }
     gizmo_gpu_free_device(wl_a);
     gizmo_gpu_free_device(wl_b);
@@ -1351,6 +1373,10 @@ extern "C" int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_o
     if(work_left > 0 && level_guard >= GIZMO_GPU_MORTON_MAX_DEPTH + 4 && rc == 0) {
         printf("gpu_topology_emit_bfs: BFS exceeded depth guard (level=%d) with work still pending -- a node is not subdividing\n", level_guard);
         return 4;
+    }
+    if(rc == 0) {
+        g_bfs_num_levels = bfs_nlevels_tmp;
+        for(int L = 0; L <= bfs_nlevels_tmp; L++) {g_bfs_level_bounds[L] = bfs_bounds_tmp[L];}
     }
     return rc;
 }
@@ -1593,6 +1619,7 @@ extern "C" void gpu_topology_build_release(void)
     g_prepared_npart = -1;
     g_npart_cap = 0;
     g_topleaf_cap = 0;
+    g_bfs_num_levels = 0;
 }
 
 

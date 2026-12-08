@@ -13,6 +13,7 @@
 #include "../gravity/gpu_gravity_tree.h"   /* gpu_gravity_tree_mark_born_current */
 #include "../mesh/neighbor_list.h"
 #include "../mesh/gpu_neighbor_list.h"
+#include "../mesh/source_reach_map.h"
 #include "../cooling/disk_betacool.h"
 #include "../cooling/planet_heating.h"
 #include "../solids/grain_promotion.h"
@@ -175,6 +176,7 @@ void run(void)
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
 #endif
+        source_reach_map_build_if_due_no_discovery();	/* fallback if hydro/force_update_hmax did not run at All.Ti_Current (no-op if already built or discovery ran) */
 #ifdef GENERAL_RELATIVITY
         compute_initial_accelerations(); /* GR: seed HydroAccel/DtInternalEnergy from the initial fluxes (a first kick over a nominal step) */
 #endif
@@ -518,6 +520,7 @@ void run(void)
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
 #endif
+        source_reach_map_build_if_due_no_discovery();	/* fallback if hydro/force_update_hmax did not run at All.Ti_Current (no-op if already built or discovery ran) */
 #ifdef DM_HEATING
         apply_dm_heating();  /* add continuous DM annihilation+decay heating into DtInternalEnergy (after hydro zeros it, before transport/cooling consumes it) */
         cpu_charge(CPU_COOLINGSFR, measure_time());
@@ -550,6 +553,7 @@ void run(void)
         gravity_tree();	/* re-compute gravitational accelerations for synchronous particles */
         HermiteOnlyFlag = 0;
         do_hermite_correction();
+        source_reach_map_drop();	/* Hermite corrector overwrites P[i].Pos; fall back to exact node bounds until next build */
         cpu_charge(CPU_KICKS, measure_time());
 #endif
         /* Check whether we need to interrupt the run */
@@ -736,12 +740,14 @@ void calculate_non_standard_physics(void)
        and the RT block above, so nothing mutates the particle array or the
        ghost lifecycle between this build and the end of the loop. */
     transport_subcycle_prepare_topology();
+    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_setup");
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());
     for(int transport_sub = 0; transport_sub < All.Transport_Subcycle_N; transport_sub += transport_subcycle_round_step()) {
-    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_substep");
-    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's previous sub-step */
     /* --- recompute transport fluxes every sub-step and apply kick --- */
     transport_subcycle_exchange_fluxes(transport_sub);
     transport_subcycle_kick(transport_sub);
+    gizmo_exit_bad_stop_if_requested("run:transport_subcycle_after_kick");
+    cpu_charge(CPU_TRANSPORT_SYNC, measure_time());   /* the stop poll is collective: what it holds is the wait for the slowest rank's sub-step */
 #endif
 
 #if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
