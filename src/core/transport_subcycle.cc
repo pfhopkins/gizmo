@@ -990,6 +990,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     int direct_substep_out = 0;
 #endif
     if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && n_rows_now > 0
+       && g_substep_vsig == NULL
        && hydro_substep_dev_cache_can_run_first_compact(n_rows_now, csr_pairs_now)) {
         if(hydro_substep_dev_cache_pack_first(P, CellP, N_gas, ghost_get_num_local(), ghost_get_num_ghosts())) {
             direct_substep_out = 1;
@@ -1151,18 +1152,21 @@ void transport_subcycle_kick(int transport_sub)
     cpu_charge(CPU_MISC, measure_time());
     double sub_frac = All.Transport_Subcycle_dt_fraction;
     const int is_last = transport_subcycle_last_round(transport_sub);
+    const int was_hbm_active = transport_substep_kick_hbm_is_active();
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     /* the cells updating at this sub-step (the first rows of the list), each over the sub-steps its update covers */
     const int n_act = transport_level_rows_at(transport_sub);
     const struct transport_level_rows levels_now = transport_level_rows_for(transport_sub);
-    if(transport_substep_kick_hbm_is_active()
-       && transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last)) {
+    if(was_hbm_active) {
+        const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, n_act, sub_frac, levels_now, 1, is_last);
         if(is_last) {
             transport_substep_cache_release();
             transport_level_clear_strides();
         }
-        cpu_charge(CPU_TRANSPORT_KICK, measure_time());
-        return;
+        if(hbm_ok) {
+            cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+            return;
+        }
     }
 #if !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)
     const int prepack_kick = (!is_last && hydro_substep_dev_cache_can_prepack_kick(n_act)) ? 1 : 0;
@@ -1189,11 +1193,13 @@ void transport_subcycle_kick(int transport_sub)
     const int n_act = (int)ActiveParticleList.size();
     {
         const struct transport_level_rows no_levels = {0, 1, {0}};
-        if(transport_substep_kick_hbm_is_active()
-           && transport_substep_kick_hbm_run(P, CellP, gizmo_sym_num_active, sub_frac, no_levels, 0, is_last)) {
+        if(was_hbm_active) {
+            const int hbm_ok = transport_substep_kick_hbm_run(P, CellP, gizmo_sym_num_active, sub_frac, no_levels, 0, is_last);
             if(is_last) {transport_substep_cache_release();}
-            cpu_charge(CPU_TRANSPORT_KICK, measure_time());
-            return;
+            if(hbm_ok) {
+                cpu_charge(CPU_TRANSPORT_KICK, measure_time());
+                return;
+            }
         }
     }
 #if !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS)

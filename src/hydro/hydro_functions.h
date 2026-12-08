@@ -182,6 +182,7 @@ void hydro_accumulate_neighbor(
      * substep_geom consumes Riemann_out or kernel.vsig; the Riemann solve on
      * sub-step 0 is only needed for inactive neighbors j that can receive wakeups. */
     const bool substep_first_no_riemann = (substep_mode == HYDRO_PAIR_SUBSTEP_FIRST)
+                                          && (substep_vsig == nullptr)
                                           && (!TimeBinActive_arr || TimeBinActive_arr[P[j].TimeBin]);
 #else
     const bool substep_first_no_riemann = false;

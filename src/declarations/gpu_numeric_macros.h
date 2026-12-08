@@ -28,7 +28,10 @@ static inline __device__ __host__ int gizmo_gpu_isfinite(double x) {
     return (bits & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
 }
 static inline __device__ __host__ int gizmo_gpu_isnan(double x) {
-    return (x != x);
+    /* Branchless IEEE-754 bit check (immune to -ffast-math folding `x != x` to false). */
+    unsigned long long bits = 0;
+    memcpy(&bits, &x, sizeof(bits));
+    return (bits & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL;
 }
 #undef isfinite
 #undef isnan

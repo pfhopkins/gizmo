@@ -495,6 +495,87 @@ double dust_dEdt_with_context(int i, double T, double Tdust, double dust_absorpt
     return result_dedt;
 }
 
+#ifdef COOLING
+/* Shared bracketed + secant/bisection equilibrium dust temperature solver.
+ * Single source of truth for both rt_eqm_dust_temp() (general path) and
+ * rt_eqm_dust_temp_from_context_pure() (zero P/CellP reads, compact HBM kick). */
+template <typename EvalFn>
+static KOKKOS_INLINE_FUNCTION
+double rt_eqm_dust_temp_solve_impl(int i_id, double T, double Tdust_guess, double dEdt_guess, EvalFn &&eval_dEdt)
+{
+    const double Tmax = MAX_DUST_TEMP;
+    double T_old, T_lower = 0, T_upper = MAX_REAL_NUMBER, T_secant, Tdust = Tdust_guess;
+    double dEdt = dEdt_guess, dEdt_upper = 0, dEdt_lower = 0, fac, scalefac;
+    int n_iter = 0;
+
+    if(dEdt == 0) {return Tdust_guess;}
+    if(dEdt < 0)
+    {
+        scalefac = 0.9;
+        const double Tdust_floor = 2.73 / All.cf_atime; // CMB temperature floor
+        T_upper = DMIN(Tmax, Tdust); dEdt_upper = dEdt_guess;
+        while(dEdt < 0 && Tdust > Tdust_floor && n_iter < MAXITER) {
+            Tdust *= scalefac; Tdust = DMAX(Tdust, Tdust_floor);
+            dEdt = eval_dEdt(Tdust);
+            if(dEdt == 0) {return Tdust;}
+            scalefac *= 0.9;
+            n_iter++;
+        }
+        if(dEdt < 0) {
+            if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_floor, dEdt);}
+            return DMAX(Tdust, Tdust_floor);
+        }
+        T_lower = Tdust; dEdt_lower = dEdt;
+    } else {
+        T_lower = Tdust; dEdt_lower = dEdt_guess;
+        scalefac = 1.1;
+        while(dEdt > 0 && Tdust < Tmax && n_iter < MAXITER) {
+            Tdust *= scalefac; Tdust = DMIN(Tdust, Tmax);
+            dEdt = eval_dEdt(Tdust);
+            if(dEdt == 0) {return Tdust;}
+            scalefac *= 1.1;
+            n_iter++;
+        }
+        if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
+        T_upper = Tdust; dEdt_upper = dEdt;
+    }
+    if(T_upper == Tmax && dEdt_upper > 0) {return Tmax;}
+    if(T_lower >= Tmax) {return Tmax;}
+
+    /* secant-method Tdust iteration (a Brent-style bracketed rootfind here was
+       tested but became unreliable in hyper-zoom-in runs with dust near max
+       temperature; the secant method below is more robust for this case). */
+    T_old = Tdust; double dEdt_old = dEdt; Tdust = Tdust_guess; dEdt = dEdt_guess;
+    double dT_dustgas = T - Tdust;
+    do
+    {
+        dT_dustgas = T - Tdust;
+        T_secant = Tdust - dEdt * (Tdust - T_old) / (dEdt - dEdt_old);
+        T_secant = DMAX(DMIN(T_secant, T_upper), T_lower);
+        dEdt_old = dEdt;
+        dEdt = eval_dEdt(T_secant);
+        fac = fabs(T_secant - Tdust) / (MIN_REAL_NUMBER + fabs(Tdust - T_old));
+        if(fac < 0.5) {
+            T_old = Tdust;
+            Tdust = T_secant;
+        } else {
+            T_old = Tdust;
+            Tdust = sqrt(T_lower * T_upper);
+            dEdt = eval_dEdt(Tdust);
+            fac = 0.5;
+        }
+        if(dEdt > 0) {T_lower = Tdust;} else {T_upper = Tdust;}
+        n_iter++;
+        if(n_iter > MAXITER - 10) {
+            PRINT_WARNING("Warning: Dust temperature iteration converging slowly: ID=%lld iter=%d T=%g Tdust=%g Tdust_guess=%g T_upper=%g T_lower=%g dEdt=%g fac=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_guess, T_upper, T_lower, dEdt, fac);
+            if(n_iter > MAXITER) {break;}
+        }
+    } while(fabs(dT_dustgas - (T - Tdust)) > 1.e-3 * fabs(T - Tdust));
+    (void)dEdt_lower;
+    return Tdust;
+}
+#endif /* COOLING */
+
 #if defined(RT_INFRARED) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && !defined(GALSF_ISMDUSTCHEM_MODEL)
 /* Pure dust-to-metals ratio vs solar for RT_INFRARED (zero P/CellP reads; identical to
  * return_dust_to_metals_ratio_vs_solar() lines 313-317). */
@@ -529,84 +610,18 @@ double dust_dEdt_from_context_pure(double T, double Tdust, double dust_absorptio
 
 #ifdef COOLING
 /* Pure equilibrium dust-temperature solver consuming a precomputed dust_dEdt_context
- * (zero P/CellP reads). Shared single source of truth for rt_eqm_dust_temp() and
- * the compact HBM transport sub-step kick kernel. */
+ * (zero P/CellP reads). Delegates root-finding to rt_eqm_dust_temp_solve_impl(). */
 static KOKKOS_INLINE_FUNCTION
 double rt_eqm_dust_temp_from_context_pure(int i_id, double T, double dust_absorption_rate,
                                           double Tdust_prev, const struct dust_dEdt_context &dedt_ctx)
 {
-    const double Tmax = MAX_DUST_TEMP;
-    const double Tdust_guess = DMIN(DMAX(Tdust_prev, 1.), Tmax);
+    const double Tdust_guess = DMIN(DMAX(Tdust_prev, 1.), MAX_DUST_TEMP);
     if(T == 0) {return Tdust_guess;}
-
-    double T_old, T_lower = 0, T_upper = MAX_REAL_NUMBER, T_secant, Tdust = Tdust_guess;
-    double dEdt, dEdt_upper, dEdt_lower, fac, dEdt_guess, scalefac;
-    int n_iter = 0;
-    const double fdustmet_init = rt_ir_fdust_vs_solar_pure(Tdust);
-    dEdt_guess = dEdt = dust_dEdt_from_context_pure(T, Tdust_guess, dust_absorption_rate, fdustmet_init, dedt_ctx);
-
-    if(dEdt == 0) {return Tdust_guess;}
-    if(dEdt < 0)
-    {
-        scalefac = 0.9;
-        const double Tdust_floor = 2.73 / All.cf_atime;
-        T_upper = DMIN(Tmax, Tdust); dEdt_upper = dEdt_guess;
-        while(dEdt < 0 && Tdust > Tdust_floor && n_iter < MAXITER) {
-            Tdust *= scalefac; Tdust = DMAX(Tdust, Tdust_floor);
-            dEdt = dust_dEdt_from_context_pure(T, Tdust, dust_absorption_rate, fdustmet_init, dedt_ctx);
-            if(dEdt == 0) {return Tdust;}
-            scalefac *= 0.9;
-            n_iter++;
-        }
-        if(dEdt < 0) {
-            if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_floor, dEdt);}
-            return DMAX(Tdust, Tdust_floor);
-        }
-        T_lower = Tdust; dEdt_lower = dEdt;
-    } else {
-        T_lower = Tdust; dEdt_lower = dEdt_guess;
-        scalefac = 1.1;
-        while(dEdt > 0 && Tdust < Tmax && n_iter < MAXITER) {
-            Tdust *= scalefac; Tdust = DMIN(Tdust, Tmax);
-            dEdt = dust_dEdt_from_context_pure(T, Tdust, dust_absorption_rate, fdustmet_init, dedt_ctx);
-            if(dEdt == 0) {return Tdust;}
-            scalefac *= 1.1;
-            n_iter++;
-        }
-        if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n", (long long)i_id, n_iter, T, Tdust, dEdt); return DMIN(Tdust, Tmax);}
-        T_upper = Tdust; dEdt_upper = dEdt;
-    }
-    if(T_upper == Tmax && dEdt_upper > 0) {return Tmax;}
-    if(T_lower >= Tmax) {return Tmax;}
-
-    T_old = Tdust; double dEdt_old = dEdt; Tdust = Tdust_guess; dEdt = dEdt_guess;
-    double dT_dustgas = T - Tdust;
-    do
-    {
-        dT_dustgas = T - Tdust;
-        T_secant = Tdust - dEdt * (Tdust - T_old) / (dEdt - dEdt_old);
-        T_secant = DMAX(DMIN(T_secant, T_upper), T_lower);
-        dEdt_old = dEdt;
-        dEdt = dust_dEdt_from_context_pure(T, T_secant, dust_absorption_rate, fdustmet_init, dedt_ctx);
-        fac = fabs(T_secant - Tdust) / (MIN_REAL_NUMBER + fabs(Tdust - T_old));
-        if(fac < 0.5) {
-            T_old = Tdust;
-            Tdust = T_secant;
-        } else {
-            T_old = Tdust;
-            Tdust = sqrt(T_lower * T_upper);
-            dEdt = dust_dEdt_from_context_pure(T, Tdust, dust_absorption_rate, fdustmet_init, dedt_ctx);
-            fac = 0.5;
-        }
-        if(dEdt > 0) {T_lower = Tdust;} else {T_upper = Tdust;}
-        n_iter++;
-        if(n_iter > MAXITER - 10) {
-            PRINT_WARNING("Warning: Dust temperature iteration converging slowly: ID=%lld iter=%d T=%g Tdust=%g Tdust_guess=%g T_upper=%g T_lower=%g dEdt=%g fac=%g.\n", (long long)i_id, n_iter, T, Tdust, Tdust_guess, T_upper, T_lower, dEdt, fac);
-            if(n_iter > MAXITER) {break;}
-        }
-    } while(fabs(dT_dustgas - (T - Tdust)) > 1.e-3 * fabs(T - Tdust));
-    (void)dEdt_lower;
-    return Tdust;
+    const double fdustmet_init = rt_ir_fdust_vs_solar_pure(Tdust_guess);
+    const double dEdt_guess = dust_dEdt_from_context_pure(T, Tdust_guess, dust_absorption_rate, fdustmet_init, dedt_ctx);
+    return rt_eqm_dust_temp_solve_impl(i_id, T, Tdust_guess, dEdt_guess, [&](double td) {
+        return dust_dEdt_from_context_pure(T, td, dust_absorption_rate, fdustmet_init, dedt_ctx);
+    });
 }
 #endif /* COOLING */
 #endif /* RT_INFRARED && !RT_OPACITY_FROM_EXPLICIT_GRAINS && !GALSF_ISMDUSTCHEM_MODEL */
@@ -634,9 +649,7 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
         return rt_eqm_dust_temp_from_context_pure(i, T, dust_absorption_rate, cell[i].Dust_Temperature, dedt_ctx);
     }
 #endif
-    double T_old, T_lower=0, T_upper=MAX_REAL_NUMBER, T_secant, Tdust_guess, Tdust, dEdt, dEdt_upper, dEdt_lower, fac, dEdt_guess, scalefac;
-    double Tmax=1e10; // upper-bound dust temperature above which we definitely don't believe our detailed (tiny) dust abundance
-    Tmax = MAX_DUST_TEMP; // this is now a global variable
+    double Tdust_guess;
     /* First we come up with a reasonable guess for the dust temp based on available info */
 #ifdef RT_INFRARED
     Tdust_guess = DMIN(DMAX(cell[i].Dust_Temperature, 1.), MAX_DUST_TEMP); // previous dust temperature should be a good guess
@@ -659,78 +672,12 @@ double rt_eqm_dust_temp(int i, double T, double dust_absorption_rate, struct par
     /* We now have our initial guess */
     if(T==0) {return Tdust_guess;} // if just calling for a rough estimate this is good enough
 
-    Tdust = Tdust_guess;
-    int n_iter=0;
     const struct dust_dEdt_context dedt_ctx = dust_dEdt_make_context(i, T, pp, cell);
-    double fdustmet_init = return_dust_to_metals_ratio_vs_solar(i, Tdust, pp, cell); /* need this for reference but can't let it change over iterations */
-    dEdt_guess = dEdt = dust_dEdt_with_context(i,T,Tdust_guess,dust_absorption_rate,fdustmet_init, pp, cell, dedt_ctx);
-
-    if(dEdt==0){return Tdust_guess;}
-    /* bracketing the dust temperature */
-    if(dEdt < 0)
-    {
-	scalefac = 0.9;
-	double Tdust_floor = 2.73 / All.cf_atime; // CMB temperature: dust cannot radiatively cool below the ambient radiation bath, so floor the bracket search here
-	T_upper = DMIN(Tmax,Tdust), dEdt_upper = dEdt_guess;
-	while(dEdt<0 && Tdust > Tdust_floor && n_iter < MAXITER) {
-	    Tdust *= scalefac; Tdust = DMAX(Tdust,Tdust_floor);
-	    dEdt = dust_dEdt_with_context(i,T,Tdust,dust_absorption_rate,fdustmet_init, pp, cell, dedt_ctx);
-        if(dEdt==0){return Tdust;}
-	    scalefac *= 0.9;
-	    n_iter++;
-	}
-	if(dEdt < 0) { // could not bracket downward: equilibrium dust temp is at/below the radiation-bath floor, or we hit the iteration cap -- return the floored value (warn only on the cap, the floor is a physical outcome)
-	    if(n_iter >= MAXITER) {PRINT_WARNING("Dust temperature bracketing (cooling side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g Tfloor=%g dEdt=%g.\n",(long long)i,n_iter,T,Tdust,Tdust_floor,dEdt);}
-	    return DMAX(Tdust,Tdust_floor);
-	}
-	T_lower = Tdust, dEdt_lower = dEdt;
-    } else {
-	T_lower = Tdust, dEdt_lower = dEdt_guess;
-	scalefac = 1.1;
-	while(dEdt>0 && Tdust < Tmax && n_iter < MAXITER) {
-	    Tdust *= scalefac; Tdust = DMIN(Tdust,Tmax);
-	    dEdt = dust_dEdt_with_context(i,T,Tdust,dust_absorption_rate,fdustmet_init, pp, cell, dedt_ctx);
-        if(dEdt==0){return Tdust;}
-	    scalefac *= 1.1;
-	    n_iter++;
-	    }
-	    if(n_iter >= MAXITER && dEdt > 0) {PRINT_WARNING("Dust temperature bracketing (heating side) failed to converge: ID=%lld iter=%d T=%g Tdust=%g dEdt=%g.\n",(long long)i,n_iter,T,Tdust,dEdt); return DMIN(Tdust,Tmax);}
-	    T_upper = Tdust, dEdt_upper = dEdt;
-    }
-    if(T_upper==Tmax && dEdt_upper > 0) {return Tmax;}
-    if(T_lower>=Tmax) {return Tmax;}
-
-    /* secant-method Tdust iteration (a Brent-style bracketed rootfind here was
-       tested but became unreliable in hyper-zoom-in runs with dust near max
-       temperature; the secant method below is more robust for this case). */
-    T_old = Tdust; double dEdt_old = dEdt; Tdust = Tdust_guess; dEdt = dEdt_guess; // For our second guess we take the backeting value opposite of the initial guess.
-    double dT_dustgas = T-Tdust;
-    do  // secant method iterations with bisection as a backup; usually converges to machine epsilon in 4-5 iterations
-    {
-        dT_dustgas = T - Tdust;
-        T_secant = Tdust - dEdt * (Tdust - T_old) / (dEdt - dEdt_old);
-        T_secant = DMAX(DMIN(T_secant,T_upper),T_lower);
-        dEdt_old = dEdt;
-        dEdt = dust_dEdt_with_context(i,T,T_secant,dust_absorption_rate,fdustmet_init, pp, cell, dedt_ctx);
-        fac = fabs(T_secant - Tdust)/(MIN_REAL_NUMBER+fabs(Tdust-T_old)); //fabs(dEdt)/(MIN_REAL_NUMBER+fabs(dEdt_old));
-        if(fac < 0.5) { // accept the secant iteration if it is converging more rapidly
-            T_old=Tdust;
-            Tdust=T_secant;
-        } else { // if secant isn't working do bisection iteration instead; guaranteed to reduce the error
-            T_old = Tdust;
-            Tdust = sqrt(T_lower*T_upper);
-            dEdt = dust_dEdt_with_context(i,T,Tdust,dust_absorption_rate,fdustmet_init, pp, cell, dedt_ctx);
-            fac = 0.5;
-        }
-        if(dEdt>0) {T_lower=Tdust;} else {T_upper=Tdust;} // either way, update upper and lower bounds
-        n_iter++;
-        if(n_iter > MAXITER-10) {
-            PRINT_WARNING("Warning: Dust temperature iteration converging slowly: ID=%lld iter=%d T=%g Tdust=%g Tdust_guess=%g T_upper=%g T_lower=%g dEdt=%g fac=%g.\n",(long long)(long long)i /* particle index */,n_iter,T,Tdust,Tdust_guess, T_upper, T_lower,dEdt, fac);
-            if(n_iter > MAXITER){break;}
-        }
-    } while(fabs(dT_dustgas - (T-Tdust)) > 1.e-3 * fabs(T-Tdust)); // sufficient to converge dust cooling to 10^-3 tolerance, at this point uncertainties in dust properties will dominate the error budget
-
-    return Tdust;
+    const double fdustmet_init = return_dust_to_metals_ratio_vs_solar(i, Tdust_guess, pp, cell); /* need this for reference but can't let it change over iterations */
+    const double dEdt_guess = dust_dEdt_with_context(i, T, Tdust_guess, dust_absorption_rate, fdustmet_init, pp, cell, dedt_ctx);
+    return rt_eqm_dust_temp_solve_impl(i, T, Tdust_guess, dEdt_guess, [&](double td) {
+        return dust_dEdt_with_context(i, T, td, dust_absorption_rate, fdustmet_init, pp, cell, dedt_ctx);
+    });
 }
 
 

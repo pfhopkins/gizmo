@@ -170,6 +170,9 @@ static struct transport_substep_cell_geom *g_substep_host_geom = nullptr;
 static int g_substep_host_geom_cap = 0;
 static int g_substep_first_geom_active = 0;
 static int g_substep_first_any_inactive_local = 0;
+static int *g_substep_first_tb_active = nullptr;
+static unsigned char *g_substep_first_row_wakeup = nullptr;
+static int *g_substep_first_any_wakeup = nullptr;
 #endif
 
 template <typename DstT>
@@ -247,6 +250,18 @@ static inline void pack_substep_cell_geom(struct transport_substep_cell_geom &ds
 
 static void hydro_substep_first_geom_release(void)
 {
+    if(g_substep_first_any_wakeup) {
+        gizmo_gpu_free_device(g_substep_first_any_wakeup);
+        g_substep_first_any_wakeup = nullptr;
+    }
+    if(g_substep_first_row_wakeup) {
+        gizmo_gpu_free_device(g_substep_first_row_wakeup);
+        g_substep_first_row_wakeup = nullptr;
+    }
+    if(g_substep_first_tb_active) {
+        gizmo_gpu_free_device(g_substep_first_tb_active);
+        g_substep_first_tb_active = nullptr;
+    }
     if(g_substep_dev_geom_cells) {
         gizmo_gpu_free_device(g_substep_dev_geom_cells);
         g_substep_dev_geom_cells = nullptr;
@@ -676,6 +691,18 @@ int hydro_substep_dev_cache_pack_first(struct particle_data *P_host,
                                             (size_t)num_ghosts * sizeof(struct transport_substep_cell_geom));
         }
     }
+    /* Pre-stage wakeup marker buffers BEFORE committing to compact sub-step 0 dispatch, so any
+     * device allocation failure cleanly declines compact dispatch and falls back to the standard
+     * evaluator without leaving flux outputs unwritten. */
+    if(any_inactive && g_substep_dev_csr_rows > 0) {
+        g_substep_first_tb_active  = (int *) gizmo_gpu_alloc_device((size_t)TIMEBINS * sizeof(int), "tsub_first_tb");
+        g_substep_first_row_wakeup = (unsigned char *) gizmo_gpu_alloc_device((size_t)g_substep_dev_csr_rows * sizeof(unsigned char), "tsub_first_row_wk");
+        g_substep_first_any_wakeup = (int *) gizmo_gpu_alloc_device(sizeof(int), "tsub_first_any_wk");
+        if(!g_substep_first_tb_active || !g_substep_first_row_wakeup || !g_substep_first_any_wakeup) {
+            hydro_substep_first_geom_release();
+            return 0;
+        }
+    }
     g_substep_dev_cells_packed = 1;
     g_substep_dirty_prefix_max = 0;
     g_substep_prepacked_act_rows = 0;
@@ -908,6 +935,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 #endif
 #ifdef TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
     const bool use_first_compact_kernel = (substep_mode == HYDRO_PAIR_SUBSTEP_FIRST
+                                           && substep_vsig == nullptr
                                            && gizmo_gpu_default_space_is_host() == 0
                                            && g_substep_dev_csr_active
                                            && g_substep_dev_cells_active
@@ -940,26 +968,14 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
      * an inactive neighbor j (which can receive wakeups) run a sparse wakeup-only Riemann pass. */
     if(use_first_compact_kernel) {
         int any_wakeup_host = 0;
+        bool wakeup_all_rows_fallback = false;
         std::vector<int> wakeup_rows;
         if(num_active > 0) {
             const bool check_wakeup = (g_substep_first_any_inactive_local != 0);
-            int *d_tb_active = nullptr;
-            unsigned char *d_row_wakeup = nullptr;
-            int *d_any_wakeup = nullptr;
+            int *d_tb_active = g_substep_first_tb_active;
+            unsigned char *d_row_wakeup = g_substep_first_row_wakeup;
+            int *d_any_wakeup = g_substep_first_any_wakeup;
             if(check_wakeup) {
-                d_tb_active  = (int *) gizmo_gpu_alloc_device((size_t)TIMEBINS * sizeof(int), "tsub_first_tb");
-                d_row_wakeup = (unsigned char *) gizmo_gpu_alloc_device((size_t)num_active * sizeof(unsigned char), "tsub_first_row_wk");
-                d_any_wakeup = (int *) gizmo_gpu_alloc_device(sizeof(int), "tsub_first_any_wk");
-                if(!d_tb_active || !d_row_wakeup || !d_any_wakeup) {
-                    if(d_any_wakeup) {gizmo_gpu_free_device(d_any_wakeup);}
-                    if(d_row_wakeup) {gizmo_gpu_free_device(d_row_wakeup);}
-                    if(d_tb_active)  {gizmo_gpu_free_device(d_tb_active);}
-                    hydro_substep_first_geom_release();
-                    gizmo_request_controlled_stop(7717,
-                        "hydro_evaluate_gpu: could not allocate compact sub-step 0 wakeup markers",
-                        __FILE__, __LINE__, __FUNCTION__);
-                    return;
-                }
                 gizmo_gpu_copy_to_device_staged(d_tb_active, TimeBinActive, (size_t)TIMEBINS * sizeof(int));
                 Kokkos::DefaultExecutionSpace exec;
                 Kokkos::View<unsigned char *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> v_rw(d_row_wakeup, (size_t)num_active);
@@ -1161,16 +1177,20 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             if(check_wakeup) {
                 gizmo_gpu_copy_to_host(&any_wakeup_host, d_any_wakeup, sizeof(int));
                 if(any_wakeup_host != 0) {
-                    std::vector<unsigned char> h_row_wakeup((size_t)num_active);
-                    gizmo_gpu_copy_to_host(h_row_wakeup.data(), d_row_wakeup, (size_t)num_active * sizeof(unsigned char));
-                    wakeup_rows.reserve((size_t)num_active / 8 + 16);
-                    for(int aa = 0; aa < num_active; aa++) {
-                        if(h_row_wakeup[aa]) {wakeup_rows.push_back(aa);}
+                    try {
+                        std::vector<unsigned char> h_row_wakeup((size_t)num_active);
+                        gizmo_gpu_copy_to_host(h_row_wakeup.data(), d_row_wakeup, (size_t)num_active * sizeof(unsigned char));
+                        wakeup_rows.reserve((size_t)num_active / 8 + 16);
+                        for(int aa = 0; aa < num_active; aa++) {
+                            if(h_row_wakeup[aa]) {wakeup_rows.push_back(aa);}
+                        }
+                    } catch(const std::bad_alloc &) {
+                        /* Fall back to evaluating wakeups over all rows without host list staging,
+                         * preserving the collective ghost-writeback sequence on this rank. */
+                        wakeup_rows.clear();
+                        wakeup_all_rows_fallback = true;
                     }
                 }
-                gizmo_gpu_free_device(d_any_wakeup);
-                gizmo_gpu_free_device(d_row_wakeup);
-                gizmo_gpu_free_device(d_tb_active);
             }
             if(g_substep_defer_out_dl && use_direct_cellp) {
                 /* Deferred to HBM kick kernel */
@@ -1222,8 +1242,8 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
 
         /* Sparse wakeup-only Riemann pass for rows that actually touched an inactive neighbor j.
          * Preserves bit-for-bit identical P[j].wakeup and NeedToWakeupParticles_local. */
-        if(!wakeup_rows.empty()) {
-            const int n_wake = (int)wakeup_rows.size();
+        if(wakeup_all_rows_fallback || !wakeup_rows.empty()) {
+            const int n_wake = wakeup_all_rows_fallback ? num_active : (int)wakeup_rows.size();
             auto eval_wakeup_row = KOKKOS_LAMBDA(int aa,
                                                  const int64_t *offsets, const int *neighbors, const int *active,
                                                  struct particle_data *kp, struct gas_cell_data *kc,
@@ -1313,16 +1333,19 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 }
             };
 
-            if(n_wake < 1024) {
+            if(n_wake < 1024 || wakeup_all_rows_fallback) {
                 int need_wakeup_host = 0;
-                const int *wk_ptr = wakeup_rows.data();
+                const int *wk_ptr = wakeup_all_rows_fallback ? nullptr : wakeup_rows.data();
                 const struct transport_level_rows klevels = levels;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_wake))
+#pragma omp parallel for schedule(dynamic, 16) reduction(|:need_wakeup_host) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_wake))
 #endif
                 for(int w = 0; w < n_wake; w++) {
-                    eval_wakeup_row(wk_ptr[w], csr_offsets_host, csr_neighbors_host, active_indices_host,
-                                    P_host, CellP_host, TimeBinActive, &need_wakeup_host, WakeupDirty, klevels);
+                    int local_nw = 0;
+                    const int aa_w = wk_ptr ? wk_ptr[w] : w;
+                    eval_wakeup_row(aa_w, csr_offsets_host, csr_neighbors_host, active_indices_host,
+                                    P_host, CellP_host, TimeBinActive, &local_nw, WakeupDirty, klevels);
+                    if(local_nw) {need_wakeup_host |= 1;}
                 }
                 if(need_wakeup_host) {NeedToWakeupParticles_local = 1;}
             } else {

@@ -3313,8 +3313,8 @@ void gizmo_kokkos_finalize(void)
     gpu_force_update_release();
     domain_sumcost_release();
 #ifdef TRANSPORT_SUBCYCLE
-    extern void transport_substep_kick_hbm_host_buffers_free(void);
-    transport_substep_kick_hbm_host_buffers_free();
+    extern void transport_substep_kick_hbm_release_all(void);
+    transport_substep_kick_hbm_release_all();
     hydro_substep_host_cache_release();
 #endif
 #if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
@@ -3448,9 +3448,6 @@ struct transport_substep_kick_dyn {
     MyDouble InternalEnergy_FromIR_Pending;
 #endif
     MyFloat Last_Dt_Rad_E_gamma[N_RT_FREQ_BINS];
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-    Vec3<MyFloat> Last_Dt_Rad_Flux[N_RT_FREQ_BINS];
-#endif
     MyFloat Last_Dt_Rad_E_gamma_T_weighted_IR;
 };
 
@@ -3467,6 +3464,7 @@ static struct transport_substep_kick_static *g_kick_dev_static = nullptr;
 static struct transport_substep_kick_dyn    *g_kick_dev_dyn    = nullptr;
 static int *g_kick_dev_exp_rows = nullptr;
 static struct transport_substep_kick_ghost_export *g_kick_dev_exp_buf = nullptr;
+static int *g_kick_dev_warn_flags = nullptr; /* [0]: NaN Rad_E_gamma count, [1]: large mom_fac count */
 
 static struct transport_substep_kick_static *g_kick_host_static = nullptr;
 static int g_kick_host_static_cap = 0;
@@ -3487,8 +3485,14 @@ static int g_kick_host_dyn_h2d_inflight = 0;
 static constexpr size_t GIZMO_KICK_PINNED_RETAIN_CAP_BYTES = 128ULL * 1024ULL * 1024ULL;
 static constexpr size_t GIZMO_KICK_HOST_RETAIN_CAP_BYTES   = 256ULL * 1024ULL * 1024ULL;
 
-void transport_substep_kick_hbm_host_buffers_free(void)
+void transport_substep_kick_hbm_release_all(void)
 {
+    if(g_kick_host_dyn_h2d_inflight) {
+        Kokkos::DefaultExecutionSpace().fence("transport_substep_kick_release_all");
+        g_kick_host_dyn_h2d_inflight = 0;
+        hydro_substep_dev_cache_note_stream_fenced();
+    }
+    if(g_kick_dev_warn_flags) {gizmo_gpu_free_device(g_kick_dev_warn_flags); g_kick_dev_warn_flags = nullptr;}
     if(g_kick_dev_exp_buf) {gizmo_gpu_free_device(g_kick_dev_exp_buf); g_kick_dev_exp_buf = nullptr;}
     if(g_kick_dev_exp_rows){gizmo_gpu_free_device(g_kick_dev_exp_rows); g_kick_dev_exp_rows = nullptr;}
     if(g_kick_dev_dyn)     {gizmo_gpu_free_device(g_kick_dev_dyn);     g_kick_dev_dyn = nullptr;}
@@ -3516,6 +3520,7 @@ static void transport_substep_kick_hbm_device_release(void)
         g_kick_host_dyn_h2d_inflight = 0;
         hydro_substep_dev_cache_note_stream_fenced();
     }
+    if(g_kick_dev_warn_flags) {gizmo_gpu_free_device(g_kick_dev_warn_flags); g_kick_dev_warn_flags = nullptr;}
     if(g_kick_dev_exp_buf) {gizmo_gpu_free_device(g_kick_dev_exp_buf); g_kick_dev_exp_buf = nullptr;}
     if(g_kick_dev_exp_rows){gizmo_gpu_free_device(g_kick_dev_exp_rows); g_kick_dev_exp_rows = nullptr;}
     if(g_kick_dev_dyn)     {gizmo_gpu_free_device(g_kick_dev_dyn);     g_kick_dev_dyn = nullptr;}
@@ -3546,7 +3551,7 @@ static void transport_substep_kick_hbm_device_release(void)
     if(st_b + cur_dyn_b + cur_exp_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
         if(g_kick_host_static) {free(g_kick_host_static); g_kick_host_static = nullptr; g_kick_host_static_cap = 0;}
         if(cur_dyn_b + cur_exp_b > GIZMO_KICK_HOST_RETAIN_CAP_BYTES) {
-            transport_substep_kick_hbm_host_buffers_free();
+            transport_substep_kick_hbm_release_all();
         }
     }
 }
@@ -3572,6 +3577,16 @@ void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, 
         g_kick_host_dyn_h2d_inflight = 0;
         hydro_substep_dev_cache_note_stream_fenced();
         gizmo_gpu_check_last_error("transport_substep_kick_hbm_flush", n_rows, -1);
+        if(g_kick_dev_warn_flags) {
+            int warn_h[2] = {0, 0};
+            gizmo_gpu_copy_to_host(warn_h, g_kick_dev_warn_flags, 2 * sizeof(int));
+            if(warn_h[0] > 0) {
+                PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma values (floored to 0).\n", ThisTask, warn_h[0]);
+            }
+            if(warn_h[1] > 0) {
+                PRINT_WARNING("transport_substep_kick_hbm: Task=%d encountered %d cells with extreme radiation momentum back-reaction (mom_fac <= 0 or > 2).\n", ThisTask, warn_h[1]);
+            }
+        }
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows))
 #endif
@@ -3586,9 +3601,6 @@ void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, 
                 CellP_host[i].Rad_Flux_Pred[kf]    = kd.Rad_Flux[kf];
                 CellP_host[i].ET[kf]               = kd.ET[kf];
                 CellP_host[i].Dt_Rad_E_gamma[kf]   = kd.Last_Dt_Rad_E_gamma[kf];
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-                CellP_host[i].Dt_Rad_Flux[kf]      = kd.Last_Dt_Rad_Flux[kf];
-#endif
             }
             CellP_host[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = kd.Rad_Kappa_IR;
             CellP_host[i].Radiation_Temperature           = kd.Radiation_Temperature;
@@ -3628,14 +3640,19 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         int n_send = 0;
         const int *send_idx = ghost_get_send_home_idx(&n_send);
         if(send_idx != nullptr && n_send > 0 && cells_slots > 0) {
-            std::vector<unsigned char> is_exp((size_t)cells_slots, (unsigned char)0);
-            for(int q = 0; q < n_send; q++) {
-                const int s = send_idx[q];
-                if(s >= 0 && s < cells_slots) {is_exp[s] = 1;}
-            }
-            for(int aa = 0; aa < n_rows_all; aa++) {
-                const int i = active_indices[aa];
-                if(i >= 0 && i < cells_slots && is_exp[i]) {g_kick_export_rows.push_back(aa);}
+            try {
+                std::vector<unsigned char> is_exp((size_t)cells_slots, (unsigned char)0);
+                for(int q = 0; q < n_send; q++) {
+                    const int s = send_idx[q];
+                    if(s >= 0 && s < cells_slots) {is_exp[s] = 1;}
+                }
+                for(int aa = 0; aa < n_rows_all; aa++) {
+                    const int i = active_indices[aa];
+                    if(i >= 0 && i < cells_slots && is_exp[i]) {g_kick_export_rows.push_back(aa);}
+                }
+            } catch(const std::bad_alloc &) {
+                g_kick_export_rows.clear();
+                return 0;
             }
         }
     }
@@ -3779,15 +3796,20 @@ int transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_
         return 0;
     }
 
-    g_kick_dev_static = (struct transport_substep_kick_static *) gizmo_gpu_alloc_device(st_bytes, "tsub_kick_dev_static");
-    g_kick_dev_dyn    = (struct transport_substep_kick_dyn *)    gizmo_gpu_alloc_device(dyn_bytes, "tsub_kick_dev_dyn");
+    g_kick_dev_static     = (struct transport_substep_kick_static *) gizmo_gpu_alloc_device(st_bytes, "tsub_kick_dev_static");
+    g_kick_dev_dyn        = (struct transport_substep_kick_dyn *)    gizmo_gpu_alloc_device(dyn_bytes, "tsub_kick_dev_dyn");
+    g_kick_dev_warn_flags = (int *) gizmo_gpu_alloc_device(2 * sizeof(int), "tsub_kick_dev_warn");
     if(n_exp > 0) {
         g_kick_dev_exp_rows = (int *) gizmo_gpu_alloc_device(exp_rows_bytes, "tsub_kick_dev_exp_rows");
         g_kick_dev_exp_buf  = (struct transport_substep_kick_ghost_export *) gizmo_gpu_alloc_device(exp_buf_bytes, "tsub_kick_dev_exp_buf");
     }
-    if(!g_kick_dev_static || !g_kick_dev_dyn || (n_exp > 0 && (!g_kick_dev_exp_rows || !g_kick_dev_exp_buf))) {
+    if(!g_kick_dev_static || !g_kick_dev_dyn || !g_kick_dev_warn_flags || (n_exp > 0 && (!g_kick_dev_exp_rows || !g_kick_dev_exp_buf))) {
         transport_substep_kick_hbm_device_release();
         return 0;
+    }
+    {
+        const int warn_zero[2] = {0, 0};
+        gizmo_gpu_copy_to_device_staged(g_kick_dev_warn_flags, warn_zero, 2 * sizeof(int));
     }
 
     gizmo_gpu_copy_to_device_staged(g_kick_dev_static, g_kick_host_static, st_bytes);
@@ -3818,8 +3840,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 {
     if(!g_kick_hbm_active) {return 0;}
     if(n_act > g_kick_hbm_rows) {
+        gizmo_request_controlled_stop(7717,
+            "transport_substep_kick_hbm_run: n_act exceeds prepared HBM kick row count after deferred output",
+            __FILE__, __LINE__, __FUNCTION__);
         transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
-        return 0;
+        return 1;
     }
     GIZMO_GPU_ENSURE_ALL_FRESH();
     int csr_rows = 0, out_rows = 0, cells_slots = 0, cells_active = 0;
@@ -3828,8 +3853,11 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
     hydro_substep_dev_cache_get_kick_views(&csr_rows, &dev_active, &dev_out_v, &out_rows,
                                            &dev_cells_v, &cells_slots, &cells_active);
     if(!cells_active || !dev_out_v || !dev_cells_v || n_act > out_rows) {
+        gizmo_request_controlled_stop(7717,
+            "transport_substep_kick_hbm_run: HBM cache views unavailable after deferred output",
+            __FILE__, __LINE__, __FUNCTION__);
         transport_substep_kick_hbm_flush_and_release(P_host, CellP_host);
-        return 0;
+        return 1;
     }
 
     if(n_act > 0) {
@@ -3837,6 +3865,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         struct transport_substep_kick_dyn *kdyn = g_kick_dev_dyn;
         const struct transport_substep_out *kout = (const struct transport_substep_out *)dev_out_v;
         struct transport_substep_cell_compact *kcells = (struct transport_substep_cell_compact *)dev_cells_v;
+        int *kwarn = g_kick_dev_warn_flags;
         const int kcells_slots = cells_slots;
         const struct transport_level_rows klevels = levels_now;
         const double ksub_frac = sub_frac;
@@ -3860,9 +3889,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 #endif
                 dt_e_arr[kf] = dte;
                 kd.Last_Dt_Rad_E_gamma[kf] = (MyFloat)dte;
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-                kd.Last_Dt_Rad_Flux[kf] = tout.Dt_Rad_Flux[kf];
-#endif
             }
             const double dt_ir_tw = (double)tout.Dt_Rad_E_gamma_T_weighted_IR;
             kd.Last_Dt_Rad_E_gamma_T_weighted_IR = (MyFloat)dt_ir_tw;
@@ -4047,6 +4073,10 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 if(e0_postabs + de_postabs < f_min * e0_postabs) {slabfac *= fabs((1. - f_min) * e0_postabs) / (fabs(de_postabs) + MIN_REAL_NUMBER);}
 
                 double ef = e0 * e_abs_0 + total_de_dt * dt_entr * slabfac;
+                if(!isfinite(ef)) {
+                    if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                    ef = 0.;
+                }
                 if(ef < 0.) {ef = 0.;}
                 double de_abs = e0 + total_de_dt * dt_entr - ef;
                 const double de_emission_minus_absorption = ef - DMAX(0., (e0 + dt_e_gamma_band * dt_entr * slabfac));
@@ -4078,12 +4108,8 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     const double teqm_inv = kappa_band * ks.rho_phys * C_LIGHT_CODE_REDUCED + MIN_REAL_NUMBER;
                     Vec3<double> vdh = E_rad_forflux * (v_i + kd.ET[kf].matvec(v_i));
                     double DeltaFluxEff[3] = {0., 0., 0.};
-#ifdef RT_COMPGRAD_EDDINGTON_TENSOR
                     const double gfac = (ks.Mass / ks.rho_phys) * (C_LIGHT_CODE_REDUCED * C_LIGHT_CODE_REDUCED / teqm_inv) * All.cf_a3inv / All.cf_atime;
                     for(int k_dir = 0; k_dir < 3; k_dir++) {DeltaFluxEff[k_dir] -= gfac * ks.Grad_Rad_E_ET[kf][k_dir];}
-#else
-                    for(int k_dir = 0; k_dir < 3; k_dir++) {DeltaFluxEff[k_dir] += (double)tout.Dt_Rad_Flux[kf][k_dir] / teqm_inv;}
-#endif
                     for(int k_dir = 0; k_dir < 3; k_dir++) {DeltaFluxEff[k_dir] += vdh[k_dir];}
 
                     const double tau = dt_entr * teqm_inv;
@@ -4114,6 +4140,9 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 
             const double mom_fac = 1. - RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS * total_erad_emission_minus_absorption
                                    / (ks.Mass * C_LIGHT_CODE_REDUCED * C_LIGHT_CODE_REDUCED);
+            if(!(mom_fac > 0. && mom_fac <= 2.)) {
+                if(kwarn) {Kokkos::atomic_inc(&kwarn[1]);}
+            }
             for(int k_dir = 0; k_dir < 3; k_dir++) {
                 kd.dp[k_dir]  += kd.Vel[k_dir] * (mom_fac - 1.) * ks.Mass;
                 kd.Vel[k_dir] *= mom_fac;
@@ -4188,9 +4217,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {
                     dst.Rad_E_gamma_Pred[kf] = kd.Rad_E_gamma[kf];
                     dst.Rad_Flux_Pred[kf]    = kd.Rad_Flux[kf];
-#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
-                    dst.ET[kf]               = kd.ET[kf];
-#endif
                 }
                 dst.Rad_Kappa[RT_FREQ_BIN_INFRARED] = kd.Rad_Kappa_IR;
                 dst.Radiation_Temperature           = kd.Radiation_Temperature;
@@ -4261,7 +4287,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
     return 1;
 }
 #else
-void transport_substep_kick_hbm_host_buffers_free(void) {}
+void transport_substep_kick_hbm_release_all(void) {}
 int  transport_substep_kick_hbm_is_active(void) {return 0;}
 void transport_substep_kick_hbm_flush_and_release(struct particle_data *P_host, struct gas_cell_data *CellP_host) {(void)P_host; (void)CellP_host;}
 int  transport_substep_kick_hbm_prepare(struct particle_data *P_host, struct gas_cell_data *CellP_host, const int *active_indices, int n_rows_all) {(void)P_host; (void)CellP_host; (void)active_indices; (void)n_rows_all; return 0;}
