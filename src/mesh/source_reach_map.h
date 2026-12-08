@@ -23,10 +23,12 @@
  * imbalance (slowest minus fastest rank), summed over the current tree's life; the map turns on when that exceeds the
  * map's measured build time (before its first build, the measured tree build time).  A mapped tree that did not save
  * more than the map's build cost turns it off, and it is retried only above the imbalance that failed to pay.  While it
- * is not wanted a tree build builds nothing and frees everything the map owns.  When wanted it is built after the
- * top-leaf moment exchange of a tree build or moment refresh (one Alltoall + Alltoallv), or at the start of a symmetric
- * discovery when no time has passed since the last tree build.  Every decision is rank-uniform and routing stays exact
- * whatever the gate decides.  Each rank keeps the lists for its own leaves U.  Host only; read-only during the walks. */
+ * is not wanted a tree build builds nothing and frees everything the map owns.  When wanted, a tree build or moment
+ * refresh arms a deferred build (one Alltoall + Alltoallv) that runs at the first post-hmax opportunity
+ * (source_reach_map_build_if_due after force_update_hmax, at a symmetric discovery, or at the end-of-hydro fallback
+ * while no time has passed since the build), so post-density KernelRadius/divVmax are already folded.  Every decision
+ * is rank-uniform and routing stays exact whatever the gate decides.  Each rank keeps the lists for its own leaves U.
+ * Host only; read-only during the walks. */
 
 /* Collective.  After the top-leaf moment exchange of a tree build or a moment refresh: closes the prior tree's gate
  * account and arms a deferred build for this All.Ti_Current (executed by source_reach_map_build_if_due at the first
@@ -37,9 +39,10 @@ void source_reach_map_build(int usable);
 void source_reach_map_invalidate(void);
 /* At a rank-uniform point after force_update_hmax() (or inside a symmetric discovery / end of hydro at the treebuild
  * timestamp): build the map now if the gate wants it, no time has passed since the last tree build, and either it is
- * not built yet or force_update_hmax() advanced the hmax generation and marked >= 5% of top leaves stale at this same
- * All.Ti_Current (at most one stale-refresh per build). Charges any build/collective time to CPU_TREEBUILD via
- * cpu_charge_child so every caller attributes map work uniformly. Collective; rank-uniform. */
+ * not built yet or (defensive path when built pre-density) force_update_hmax() advanced the hmax generation with >= 5%
+ * of global particles active and >= 5% of top leaves stale at this same All.Ti_Current (at most one stale-refresh per
+ * build). Charges any build/collective time to CPU_TREEBUILD via cpu_charge_child so every caller attributes map work
+ * uniformly. Collective; rank-uniform. */
 void source_reach_map_build_if_due(void);
 /* The gate's measurements ride the final receiver vote of a corridor discovery (MPI_MIN over SOURCE_REACH_GATE_NVOTE long longs, times in microseconds):
  * fill before it with this discovery's own time, apply after it.  Rank-uniform decisions. */

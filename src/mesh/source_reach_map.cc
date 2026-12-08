@@ -43,7 +43,8 @@ int g_valid = 0;
 int g_wanted = 0;                 /* the map is to be built */
 integertime g_tree_ti = -1;       /* time of the last tree build or moment refresh; -1 once a due build was tried */
 int g_tree_usable = 0;            /* that build's usable flag */
-double g_t_tree0 = -1, g_t_lastbuild_end = -1;   /* local wall clock: start of the current tree build, start of the last map build call */
+double g_t_tree0 = -1;                           /* local wall clock: start of the current tree build */
+long g_last_tree_gen = -1;                       /* force_treebuild_generation() of the tree whose account is open (rank-uniform) */
 double g_tb_local = 0, g_b_local = -1;           /* local: last tree build time; map build time summed over the last mapped tree (-1: never built) */
 double g_E_tree = 0;              /* corridor imbalance (slowest - fastest rank) summed over the current tree so far */
 int g_n_tree = 0;                 /* the symmetric discoveries in that sum */
@@ -65,7 +66,7 @@ std::vector<unsigned char> g_stale;                      /* per top leaf */
 int g_stale_count = 0;                                   /* count of stale leaves on this rank (atomic) */
 long g_build_hmax_gen = -1;                              /* force_hmax_refresh_generation() when current map was built */
 int g_b_dirty = 0;                                       /* 1 if g_b_local changed since last g_B_all sync (rank-uniform) */
-constexpr long long SRM_STALE_REFRESH_INV_FRAC = 20;     /* refresh at >= 5% stale top leaves (MPI_MAX is a lower bound) */
+constexpr long long SRM_STALE_REFRESH_INV_FRAC = 20;     /* defensive refresh at >= 5% stale top leaves (if built pre-density) */
 constexpr long long SRM_STALE_REFRESH_ACTIVE_INV_FRAC = 20; /* ...and >= 5% of All.TotNumPart active globally */
 std::vector<float> g_top_enclose;                        /* per top-level node: half side of a cube on its centre holding every leaf below at the build */
 std::vector<SourceReachEntry> g_recv;                   /* lists for this rank's leaves U, sorted by (U, T) */
@@ -267,6 +268,7 @@ void build_failed(int vote, double t_call)
     if(vote == 0 && g_wanted) {
         const double t_failed = MPI_Wtime() - t_call;
         g_b_local = g_map_this_tree ? g_b_local + t_failed : t_failed;   /* every attempt of this tree, as for a successful build */
+        g_b_dirty = 1;
         g_wanted = 0; g_E_nogain = g_E_off_last;
         if(ThisTask == 0) {printf("source-reach map: off (its build failed)\n"); fflush(stdout);}
     }
@@ -415,31 +417,34 @@ void source_reach_map_build(int usable)
     g_valid = 0;
     g_now_ti = -1;
     const double t_call = MPI_Wtime();
-    if(g_t_tree0 > g_t_lastbuild_end) {   /* a new tree (not a moment refresh): close the last tree's account */
-        g_tb_local = t_call - g_t_tree0;
+    const long tree_gen = force_treebuild_generation();
+    if(tree_gen != g_last_tree_gen) {   /* rank-uniform: new tree topology (not a moment refresh); close the last tree's account */
+        g_tb_local = (g_t_tree0 >= 0.0 && t_call > g_t_tree0) ? (t_call - g_t_tree0) : 0.0;
+        if(g_b_dirty) {
+            /* Publish cumulative build/attempt cost if a build or failed attempt ran after the last discovery vote. */
+            double b_all = g_b_local;
+            MPI_Allreduce(&g_b_local, &b_all, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+            g_B_all = b_all;
+            g_b_dirty = 0;
+        }
         if(g_map_this_tree) {
-            if(g_b_dirty) {
-                /* Publish cumulative build cost if a build/refresh ran after the last discovery vote. */
-                double b_all = g_b_local;
-                MPI_Allreduce(&g_b_local, &b_all, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-                g_B_all = b_all;
-                g_b_dirty = 0;
-            }
-            /* saved = the imbalance the same discoveries had without the map, at the unmapped rate, minus what they had with it */
-            const double saved = ((g_n_off_last > 0) ? g_E_off_last / g_n_off_last : 0.0) * g_n_tree - g_E_tree;
-            /* the map did not save more than it cost: drop it.  A no-map rate that is only a lower bound (a stopped cold call)
-               skips this decision once -- the first mapped tree, which carries the build at the first timestep assignment -- and
-               is then used as it stands; a wrong drop is corrected by the next unmapped tree, which measures the true rate */
-            const int skip_once = g_off_censored; g_off_censored = 0;
-            if(!(saved > g_B_all) && !skip_once) {
-                g_wanted = 0; g_E_nogain = g_E_off_last;
-                if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree)\n", saved, g_B_all); fflush(stdout);}
+            if(g_n_tree > 0) {
+                /* saved = the imbalance the same discoveries had without the map, at the unmapped rate, minus what they had with it */
+                const double saved = ((g_n_off_last > 0) ? g_E_off_last / g_n_off_last : 0.0) * g_n_tree - g_E_tree;
+                /* the map did not save more than it cost: drop it.  A no-map rate that is only a lower bound (a stopped cold call)
+                   skips this decision once -- the first mapped tree with mapped discoveries -- and is then used as it stands;
+                   a wrong drop is corrected by the next unmapped tree, which measures the true rate */
+                const int skip_once = g_off_censored; g_off_censored = 0;
+                if(!(saved > g_B_all) && !skip_once) {
+                    g_wanted = 0; g_E_nogain = g_E_off_last;
+                    if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree)\n", saved, g_B_all); fflush(stdout);}
+                }
             }
         } else if(g_n_tree > 0) {g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_off_censored = g_cur_censored;}
         g_cur_censored = 0;
-        g_E_tree = 0; g_n_tree = 0; g_map_this_tree = 0; g_b_dirty = 0;
+        g_E_tree = 0; g_n_tree = 0; g_map_this_tree = 0;
+        g_last_tree_gen = tree_gen;
     }
-    g_t_lastbuild_end = t_call;   /* this tree's account is open: a later call before the next tree build is a moment refresh */
     g_tree_ti = All.Ti_Current; g_tree_usable = usable;
     /* Defer the map build until the first SYMMETRIC discovery (or end of hydro at this
      * All.Ti_Current): density() is ONEWAY and force_update_hmax() updates KernelRadius
@@ -475,8 +480,8 @@ void source_reach_map_build_if_due(void)
     int stale_any = 0;
     MPI_Allreduce(&stale_local, &stale_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     g_tree_ti = -1;   /* at most one stale-refresh per treebuild timestamp */
-    /* MPI_MAX of per-rank stale counts is a lower bound on total stale leaves (exact only for
-     * leaves replicated via DomainList); under-triggering safely retains the conservative node bound. */
+    /* Every rank normally holds the full stale set after the hmax exchange; MPI_MAX guarantees a
+     * rank-uniform decision in the device-cap corner case (defensive path if built pre-density). */
     if(NTopleaves > 0 && (long long) stale_any * SRM_STALE_REFRESH_INV_FRAC >= (long long) NTopleaves) {
         build_now(g_tree_usable);
     }
