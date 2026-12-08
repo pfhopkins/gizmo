@@ -15,8 +15,8 @@
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
 /* get_ISMDustChemEvo_bin_mass is KOKKOS_INLINE_FUNCTION (Chunk 1, 2026-05-26). */
 #include "../solids/ism_dust_chemistry_functions.h"
-#include "../galaxy_sf/single_star_record.h"
 #endif
+#include "../galaxy_sf/single_star_record.h"
 
 /*! \file io.c
  *  \brief Output of a snapshot file to disk.
@@ -5787,7 +5787,9 @@ void write_header_attributes_in_hdf5(hid_t handle, const long long *npart_this_f
         if(NUM_LIVE_SPECIES_FOR_COOLTABLES==10) {zkey[1]=2; zkey[2]=6; zkey[3]=7; zkey[4]=8; zkey[5]=10; zkey[6]=12; zkey[7]=14; zkey[8]=16; zkey[9]=20; zkey[10]=26;} /* He,C,N,O,Ne,Mg,Si,S,Ca,Fe */
         for(k=0;k<NUM_RPROCESS_SPECIES;k++) {zkey[1+NUM_LIVE_SPECIES_FOR_COOLTABLES+k]=-1;}
         for(k=0;k<NUM_AGE_TRACERS;k++) {zkey[AGE_TRACER_OFFSET+k]=-2;}
+#ifdef STARFORGE_FEEDBACK_TRACERS
         for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {zkey[STARFORGE_FEEDBACK_TRACER_OFFSET+k]=-3;}
+#endif
         H5Awrite(hdf5_attribute, H5T_NATIVE_INT, zkey); H5Aclose(hdf5_attribute); H5Sclose(hdf5_dataspace);}
 
 #ifdef GALSF_ISMDUSTCHEM_MODEL
