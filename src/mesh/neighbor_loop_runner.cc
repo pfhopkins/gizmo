@@ -4076,10 +4076,18 @@ void NlrIterDriver<Spec>::acquire_arena_and_init_ctx_mode_a()
         args.CellP     = (gizmo_host_all_ptr()->TotN_gas > 0) ? CellP : nullptr;
     }
 
-    if (NTask > 1 && args.extra_ghost_record != nullptr &&
-        ghost_refresh_values_compact(args.extra_ghost_record) != GHOST_REFRESH_OK) {
-        endrun(81216);
-        return;
+    if (NTask > 1 && args.extra_ghost_record != nullptr) {
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        if (args.extra_ghost_record == cbe_rad_scratch_record_ptr()) {
+            const int need = DMAX(All.MaxPart, NumPart + ghost_get_num_ghosts());
+            cbe_rad_packet_scratch_ensure(need > 0 ? need : 1);
+            gizmo_exit_bad_stop_if_requested("nlr:iter_acquire_scratch");
+        }
+#endif
+        if (ghost_refresh_values_compact(args.extra_ghost_record) != GHOST_REFRESH_OK) {
+            endrun(81216);
+            gizmo_exit_bad_stop_if_requested("nlr:iter_acquire_refresh");
+        }
     }
 
     /* === (2) Arena acquire ONCE per call, with refreshed args === */
@@ -4243,10 +4251,18 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
     args.P         = P;
     args.CellP     = (gizmo_host_all_ptr()->TotN_gas > 0) ? CellP : nullptr;
 
-    if (NTask > 1 && args.extra_ghost_record != nullptr &&
-        ghost_refresh_values_compact(args.extra_ghost_record) != GHOST_REFRESH_OK) {
-        endrun(81217);
-        gizmo_exit_bad_stop_if_requested("nlr:iter_rebuild_refresh");
+    if (NTask > 1 && args.extra_ghost_record != nullptr) {
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        if (args.extra_ghost_record == cbe_rad_scratch_record_ptr()) {
+            const int need = DMAX(All.MaxPart, NumPart + ghost_get_num_ghosts());
+            cbe_rad_packet_scratch_ensure(need > 0 ? need : 1);
+            gizmo_exit_bad_stop_if_requested("nlr:iter_rebuild_scratch");
+        }
+#endif
+        if (ghost_refresh_values_compact(args.extra_ghost_record) != GHOST_REFRESH_OK) {
+            endrun(81217);
+            gizmo_exit_bad_stop_if_requested("nlr:iter_rebuild_refresh");
+        }
     }
 
     /* === (6) Fresh arena view of new pool === */

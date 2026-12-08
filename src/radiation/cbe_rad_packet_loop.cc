@@ -15,11 +15,11 @@
 static CbeRadPacketScratch *s_packet_scratch=nullptr;
 static int s_packet_capacity=0;
 
-static void cbe_rad_packet_scratch_ensure(int n)
+bool cbe_rad_packet_scratch_ensure(int n)
 {
-    if(n<=s_packet_capacity) return;
+    if(n<=s_packet_capacity) return (s_packet_scratch!=nullptr);
     CbeRadPacketScratch *grown=(CbeRadPacketScratch*)gizmo_gpu_alloc_shared((size_t)n*sizeof(*grown),"cbe_rad_packet_scratch");
-    if(!grown) {endrun(81218);return;}
+    if(!grown) {endrun(81218);return false;}
     memset(grown,0,(size_t)n*sizeof(*grown));
     if(s_packet_scratch) {
         memcpy(grown,s_packet_scratch,(size_t)s_packet_capacity*sizeof(*grown));
@@ -27,6 +27,7 @@ static void cbe_rad_packet_scratch_ensure(int n)
     }
     s_packet_scratch=grown;
     s_packet_capacity=n;
+    return true;
 }
 CbeRadPacketScratch *cbe_rad_packet_scratch_host(void) {return s_packet_scratch;}
 int cbe_rad_packet_scratch_capacity(void) {return s_packet_capacity;}
@@ -38,7 +39,6 @@ void cbe_rad_packet_scratch_free(void)
 static void cbe_rad_scratch_pack(int i,char *dst){CbeRadPacketScratch z{};const CbeRadPacketScratch *s=cbe_rad_packet_scratch_host();memcpy(dst,(s&&i<cbe_rad_packet_scratch_capacity())?&s[i]:&z,sizeof(z));}
 static void cbe_rad_scratch_unpack(int i,const char *src)
 {
-    if(i>=s_packet_capacity) cbe_rad_packet_scratch_ensure(DMAX(DMAX(All.MaxPart,NumPart+ghost_get_num_ghosts()),i+1));
     CbeRadPacketScratch *s=cbe_rad_packet_scratch_host();if(s&&i<s_packet_capacity)memcpy(&s[i],src,sizeof(*s));
 }
 const struct ghost_compact_record *cbe_rad_scratch_record_ptr(void)
@@ -51,7 +51,7 @@ const struct ghost_compact_record *cbe_rad_scratch_record_ptr(void)
 bool CbeRadSourceNormSpec::is_active(int i){return P[i].Type!=0&&((1<<P[i].Type)&RT_SOURCES)&&P[i].Mass>0&&P[i].KernelRadius>0&&P[i].TimeBin>=0;}
 double CbeRadSourceNormSpec::search_radius(const neighbor_loop_args&,int,int i){return P[i].KernelRadius;}
 void CbeRadSourceNormSpec::apply_active_writeback(const neighbor_loop_args&a,int,int i,const AccumData&o){a.P[i].KernelSum_Around_RT_Source=o.sum;}
-void cbe_rad_source_packet_normalize(void){int *l=nullptr,n=0;nlr_build_active_list(CbeRadSourceNormSpec::is_active,&l,&n,"cbe_rad_source_norm_active");neighbor_loop_args a=nlr_default_args();a.active_list=l;a.num_active=n;run_neighbor_loop<CbeRadSourceNormSpec>(a);nlr_free_active_list(l);}
+void cbe_rad_source_packet_normalize(void){int *l=nullptr,n=0;if(!nlr_build_active_list(CbeRadSourceNormSpec::is_active,&l,&n,"cbe_rad_source_norm_active"))return;neighbor_loop_args a=nlr_default_args();a.active_list=l;a.num_active=n;run_neighbor_loop<CbeRadSourceNormSpec>(a);nlr_free_active_list(l);}
 #endif
 
 bool CbeRadAmbientGatherSpec::is_active(int i) {return CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)&&P[i].TimeBin>=0&&P[i].Mass>0&&P[i].AGS_KernelRadius>0;}
@@ -79,7 +79,7 @@ void CbeRadGasReturnSpec::ghost_writeback_end(const neighbor_loop_args&,const Ne
 void cbe_rad_packet_ambient_gather(void)
 {
     const int scratch_needed=DMAX(All.MaxPart,NumPart+ghost_get_num_ghosts());
-    cbe_rad_packet_scratch_ensure(scratch_needed>0?scratch_needed:1);
+    if(!cbe_rad_packet_scratch_ensure(scratch_needed>0?scratch_needed:1)) return;
     for(int i:ActiveParticleList) if(i>=0&&i<NumPart&&P[i].TimeBin>=0&&TimeBinActive[P[i].TimeBin]&&CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) {
         memset(&s_packet_scratch[i],0,sizeof(s_packet_scratch[i]));
     }
