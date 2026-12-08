@@ -99,6 +99,16 @@ int gpu_ewald_walk_primary(void);
 
 #ifdef __cplusplus
 }
+
+/* Fill per-particle RT/sink/CR gravity-tree source arrays on the default execution space
+ * via the SSOT gravtree_fill_particle_source_inputs() helper.  Available when
+ * GRAVTREE_SOURCE_LAZY_SUPPORTED is enabled; returns 0 on completion, 1 if device-side
+ * source helpers are unavailable (caller falls back to host loop).  Any unused payload
+ * pointer may be NULL.  All non-NULL output buffers must be accessible from the default
+ * execution space. */
+int gpu_grav_fill_source_inputs_device(int N, struct particle_data *P_dev, struct gas_cell_data *CellP_dev,
+                                       MyFloat *d_src_lum, double *d_src_lum_G0, double *d_src_lum_ion,
+                                       MyFloat *d_bh_lum, Vec3<MyFloat> *d_bh_angle, MyFloat *d_cr_inject);
 #endif
 
 /* One committed walk of target i, as work for the next domain decomposition: its interactions added

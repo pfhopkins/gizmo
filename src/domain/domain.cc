@@ -2157,70 +2157,221 @@ void domain_exchange(void)
 
   if(g_domain_export_valid)
     {
-      /* O(N_movers) descending compaction: remove all non-gas movers first (from highest
-       * index down to N_gas), so P[NumPart-1] is guaranteed non-mover before any swap; then
-       * remove all gas movers from highest index (< N_gas) down to 0, so both P[N_gas-1]
-       * and P[NumPart-1] are guaranteed non-movers. */
+      /* O(N_movers) compaction: on non-CHIMES builds with a large export batch, run
+       * OpenMP-parallel pack + disjoint hole/survivor compaction after all auxiliary
+       * index arrays are allocated and verified (falling back cleanly to the serial
+       * path on std::bad_alloc before mutating any particle state). */
       const int orig_ngas = N_gas;
+      const int orig_numpart = NumPart;
       const long m_total = (long) g_domain_export_list.size();
-      for(long k = m_total - 1; k >= 0; k--)
+      int par_done = 0;
+#ifndef CHIMES
+      if(m_total >= 4096 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, m_total))
         {
-          const int idx = g_domain_export_list[(size_t) k].idx;
-          if(idx < orig_ngas) {break;} /* ascending list: all remaining entries are gas */
-          if((P[idx].Type & (32 + 16)) != (32 + 16)) {continue;}
-          P[idx].Type &= 15;
-          target = g_domain_export_list[(size_t) k].dest;
-          partBuf[offset[target] + count[target]] = P[idx];
-          keyBuf[offset[target] + count[target]]  = Key[idx];
-          count[target]++;
-          P[idx]   = P[NumPart - 1];
-          Key[idx] = Key[NumPart - 1];
-          NumPart--;
-        }
-      for(long k = m_total - 1; k >= 0; k--)
-        {
-          const int idx = g_domain_export_list[(size_t) k].idx;
-          if(idx >= orig_ngas) {continue;}
-          if((P[idx].Type & (32 + 16)) != (32 + 16)) {continue;}
-          P[idx].Type &= 15;
-          target = g_domain_export_list[(size_t) k].dest;
-          partBuf[offset_gas[target] + count_gas[target]] = P[idx];
-          keyBuf[offset_gas[target] + count_gas[target]]  = Key[idx];
-#ifdef CHIMES
-          for(i = 0; i < ChimesGlobalVars.totalNumberOfSpecies; i++) {gasAbundancesBuf[((offset_gas[target] + count_gas[target]) * ChimesGlobalVars.totalNumberOfSpecies) + i] = ChimesGasVars[idx].abundances[i];}
-          free_gas_abundances_memory(&(ChimesGasVars[idx]), &ChimesGlobalVars);
-          ChimesGasVars[idx].abundances = NULL;
-          ChimesGasVars[idx].isotropic_photon_density = NULL;
-          ChimesGasVars[idx].G0_parameter = NULL;
-          ChimesGasVars[idx].H2_dissocJ = NULL;
-          gasChimesBuf[offset_gas[target] + count_gas[target]] = ChimesGasVars[idx];
-#endif
-          gasBuf[offset_gas[target] + count_gas[target]] = CellP[idx];
-          count_gas[target]++;
-
-          P[idx]     = P[N_gas - 1];
-          CellP[idx] = CellP[N_gas - 1];
-          Key[idx]   = Key[N_gas - 1];
-#ifdef CHIMES
-          if(idx < N_gas - 1)
+          try
             {
-              for(abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++)
-                {tempAbundanceArray[abunIndex] = ChimesGasVars[N_gas - 1].abundances[abunIndex];}
-              free_gas_abundances_memory(&(ChimesGasVars[N_gas - 1]), &ChimesGlobalVars);
-              ChimesGasVars[N_gas - 1].abundances = NULL;
-              ChimesGasVars[N_gas - 1].isotropic_photon_density = NULL;
-              ChimesGasVars[N_gas - 1].G0_parameter = NULL;
-              ChimesGasVars[N_gas - 1].H2_dissocJ = NULL;
-              ChimesGasVars[idx] = ChimesGasVars[N_gas - 1];
-              allocate_gas_abundances_memory(&(ChimesGasVars[idx]), &ChimesGlobalVars);
-              for(abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++)
-                {ChimesGasVars[idx].abundances[abunIndex] = tempAbundanceArray[abunIndex];}
-            }
+              std::vector<long> mover_slot((size_t) m_total, -1);
+              std::vector<unsigned char> mover_is_gas((size_t) m_total, 0);
+              std::vector<long> count_tmp((size_t) NTask, 0);
+              std::vector<long> count_gas_tmp((size_t) NTask, 0);
+              int n_ng_move = 0, n_g_move = 0;
+
+              /* Deterministic slot assignment matching the serial descending order so
+               * partBuf / gasBuf / keyBuf contents stay bit-for-bit identical. */
+              for(long k = m_total - 1; k >= 0; k--)
+                {
+                  const int idx = g_domain_export_list[(size_t) k].idx;
+                  if(idx < orig_ngas) {break;}
+                  if((P[idx].Type & (32 + 16)) != (32 + 16)) {continue;}
+                  const int dest = g_domain_export_list[(size_t) k].dest;
+                  mover_slot[(size_t) k]   = offset[dest] + count_tmp[(size_t) dest]++;
+                  mover_is_gas[(size_t) k] = 2;
+                  n_ng_move++;
+                }
+              for(long k = m_total - 1; k >= 0; k--)
+                {
+                  const int idx = g_domain_export_list[(size_t) k].idx;
+                  if(idx >= orig_ngas) {continue;}
+                  if((P[idx].Type & (32 + 16)) != (32 + 16)) {continue;}
+                  const int dest = g_domain_export_list[(size_t) k].dest;
+                  mover_slot[(size_t) k]   = offset_gas[dest] + count_gas_tmp[(size_t) dest]++;
+                  mover_is_gas[(size_t) k] = 1;
+                  n_g_move++;
+                }
+
+              /* Pre-allocate and build disjoint hole/survivor pairings solely from
+               * mover_slot / mover_is_gas BEFORE mutating any P / CellP / Key / count. */
+              const int new_numpart_ng = orig_numpart - n_ng_move;
+              const int new_ngas       = orig_ngas    - n_g_move;
+              std::vector<unsigned char> tail_moved_ng((size_t) n_ng_move, 0);
+              std::vector<unsigned char> tail_moved_g((size_t) n_g_move, 0);
+              std::vector<int> holes_ng, survs_ng, holes_g, survs_g;
+              holes_ng.reserve((size_t) n_ng_move);
+              survs_ng.reserve((size_t) n_ng_move);
+              holes_g.reserve((size_t) n_g_move);
+              survs_g.reserve((size_t) n_g_move);
+
+              for(long k = 0; k < m_total; k++)
+                {
+                  if(mover_slot[(size_t) k] < 0) {continue;}
+                  const int idx = g_domain_export_list[(size_t) k].idx;
+                  if(mover_is_gas[(size_t) k] == 2)
+                    {
+                      if(idx < new_numpart_ng) {holes_ng.push_back(idx);}
+                      else if(idx < orig_numpart) {tail_moved_ng[(size_t)(idx - new_numpart_ng)] = 1;}
+                    }
+                  else if(mover_is_gas[(size_t) k] == 1)
+                    {
+                      if(idx < new_ngas) {holes_g.push_back(idx);}
+                      else if(idx < orig_ngas) {tail_moved_g[(size_t)(idx - new_ngas)] = 1;}
+                    }
+                }
+              for(int s = new_numpart_ng; s < orig_numpart; s++)
+                {
+                  if(!tail_moved_ng[(size_t)(s - new_numpart_ng)]) {survs_ng.push_back(s);}
+                }
+              for(int s = new_ngas; s < orig_ngas; s++)
+                {
+                  if(!tail_moved_g[(size_t)(s - new_ngas)]) {survs_g.push_back(s);}
+                }
+
+              if(holes_ng.size() == survs_ng.size() && holes_g.size() == survs_g.size())
+                {
+                  for(int t = 0; t < NTask; t++)
+                    {
+                      count[t]     = count_tmp[(size_t) t];
+                      count_gas[t] = count_gas_tmp[(size_t) t];
+                    }
+
+                  /* Parallel pack into partBuf / gasBuf / keyBuf and clear export flags. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
 #endif
-          P[N_gas - 1]   = P[NumPart - 1];
-          Key[N_gas - 1] = Key[NumPart - 1];
-          NumPart--;
-          N_gas--;
+                  for(long k = 0; k < m_total; k++)
+                    {
+                      const long slot = mover_slot[(size_t) k];
+                      if(slot < 0) {continue;}
+                      const int idx = g_domain_export_list[(size_t) k].idx;
+                      P[idx].Type &= 15;
+                      partBuf[slot] = P[idx];
+                      keyBuf[slot]  = Key[idx];
+                      if(mover_is_gas[(size_t) k] == 1) {gasBuf[slot] = CellP[idx];}
+                    }
+
+                  /* Disjoint parallel compaction of non-gas slots [orig_ngas, orig_numpart). */
+                  const size_t n_h_ng = holes_ng.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_h_ng >= 1024)
+#endif
+                  for(size_t j = 0; j < n_h_ng; j++)
+                    {
+                      const int dst = holes_ng[j], src = survs_ng[j];
+                      P[dst]   = P[src];
+                      Key[dst] = Key[src];
+                    }
+                  NumPart = new_numpart_ng;
+
+                  /* Disjoint parallel compaction of gas slots [0, orig_ngas). */
+                  const size_t n_h_g = holes_g.size();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_h_g >= 1024)
+#endif
+                  for(size_t j = 0; j < n_h_g; j++)
+                    {
+                      const int dst = holes_g[j], src = survs_g[j];
+                      P[dst]     = P[src];
+                      CellP[dst] = CellP[src];
+                      Key[dst]   = Key[src];
+                    }
+
+                  /* Disjoint parallel shift of tail non-gas slots into [new_ngas, orig_ngas). */
+                  const int keep_ng = NumPart - orig_ngas;
+                  const int n_shift = (n_g_move < keep_ng) ? n_g_move : keep_ng;
+                  if(n_shift > 0)
+                    {
+                      const int src_base = NumPart - n_shift;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(n_shift >= 1024)
+#endif
+                      for(int j = 0; j < n_shift; j++)
+                        {
+                          P[new_ngas + j]   = P[src_base + j];
+                          Key[new_ngas + j] = Key[src_base + j];
+                        }
+                    }
+                  N_gas = new_ngas;
+                  NumPart -= n_g_move;
+                  par_done = 1;
+                }
+            }
+          catch(const std::bad_alloc &)
+            {
+              par_done = 0;
+            }
+        }
+#endif
+      if(!par_done)
+        {
+          /* Serial O(N_movers) fallback (CHIMES, small batches, or host scratch OOM). */
+          for(long k = m_total - 1; k >= 0; k--)
+            {
+              const int idx = g_domain_export_list[(size_t) k].idx;
+              if(idx < orig_ngas) {break;} /* ascending list: all remaining entries are gas */
+              if((P[idx].Type & (32 + 16)) != (32 + 16)) {continue;}
+              P[idx].Type &= 15;
+              target = g_domain_export_list[(size_t) k].dest;
+              partBuf[offset[target] + count[target]] = P[idx];
+              keyBuf[offset[target] + count[target]]  = Key[idx];
+              count[target]++;
+              P[idx]   = P[NumPart - 1];
+              Key[idx] = Key[NumPart - 1];
+              NumPart--;
+            }
+          for(long k = m_total - 1; k >= 0; k--)
+            {
+              const int idx = g_domain_export_list[(size_t) k].idx;
+              if(idx >= orig_ngas) {continue;}
+              if((P[idx].Type & (32 + 16)) != (32 + 16)) {continue;}
+              P[idx].Type &= 15;
+              target = g_domain_export_list[(size_t) k].dest;
+              partBuf[offset_gas[target] + count_gas[target]] = P[idx];
+              keyBuf[offset_gas[target] + count_gas[target]]  = Key[idx];
+#ifdef CHIMES
+              for(i = 0; i < ChimesGlobalVars.totalNumberOfSpecies; i++) {gasAbundancesBuf[((offset_gas[target] + count_gas[target]) * ChimesGlobalVars.totalNumberOfSpecies) + i] = ChimesGasVars[idx].abundances[i];}
+              free_gas_abundances_memory(&(ChimesGasVars[idx]), &ChimesGlobalVars);
+              ChimesGasVars[idx].abundances = NULL;
+              ChimesGasVars[idx].isotropic_photon_density = NULL;
+              ChimesGasVars[idx].G0_parameter = NULL;
+              ChimesGasVars[idx].H2_dissocJ = NULL;
+              gasChimesBuf[offset_gas[target] + count_gas[target]] = ChimesGasVars[idx];
+#endif
+              gasBuf[offset_gas[target] + count_gas[target]] = CellP[idx];
+              count_gas[target]++;
+
+              P[idx]     = P[N_gas - 1];
+              CellP[idx] = CellP[N_gas - 1];
+              Key[idx]   = Key[N_gas - 1];
+#ifdef CHIMES
+              if(idx < N_gas - 1)
+                {
+                  for(abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++)
+                    {tempAbundanceArray[abunIndex] = ChimesGasVars[N_gas - 1].abundances[abunIndex];}
+                  free_gas_abundances_memory(&(ChimesGasVars[N_gas - 1]), &ChimesGlobalVars);
+                  ChimesGasVars[N_gas - 1].abundances = NULL;
+                  ChimesGasVars[N_gas - 1].isotropic_photon_density = NULL;
+                  ChimesGasVars[N_gas - 1].G0_parameter = NULL;
+                  ChimesGasVars[N_gas - 1].H2_dissocJ = NULL;
+                  ChimesGasVars[idx] = ChimesGasVars[N_gas - 1];
+                  allocate_gas_abundances_memory(&(ChimesGasVars[idx]), &ChimesGlobalVars);
+                  for(abunIndex = 0; abunIndex < ChimesGlobalVars.totalNumberOfSpecies; abunIndex++)
+                    {ChimesGasVars[idx].abundances[abunIndex] = tempAbundanceArray[abunIndex];}
+                }
+#endif
+              P[N_gas - 1]   = P[NumPart - 1];
+              Key[N_gas - 1] = Key[NumPart - 1];
+              NumPart--;
+              N_gas--;
+            }
         }
       g_domain_export_valid = 0;
       long long sum_compacted = 0, sum_expected = 0;

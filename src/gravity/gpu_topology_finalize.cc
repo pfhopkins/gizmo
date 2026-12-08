@@ -290,7 +290,12 @@ extern "C" int *gpu_father_alloc(int tree_particle_slots)
     if(bytes == 0) {return NULL;}
     /* NULL on exhaustion, so the caller's controlled-stop path (force_treeallocate)
        fires instead of a hard terminate. */
-    return (int *) gizmo_gpu_alloc_shared(bytes, "tree_father");
+    int *ptr = (int *) gizmo_gpu_alloc_shared(bytes, "tree_father");
+#ifndef GPU_TREE_STORAGE_PLACEMENT
+#define GPU_TREE_STORAGE_PLACEMENT 0
+#endif
+    if(ptr) {gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_STORAGE_PLACEMENT, "tree_father");}
+    return ptr;
 }
 
 extern "C" void gpu_father_free(int *p)
@@ -515,6 +520,15 @@ extern "C" int gpu_tree_node_arrays_on_device(void)
 #endif
 }
 
+extern "C" int gpu_tree_storage_on_device(void)
+{
+#if defined(GPU_TREE_STORAGE_PLACEMENT) && (GPU_TREE_STORAGE_PLACEMENT == 2)
+    return gizmo_gpu_default_space_is_host() ? 0 : 1;
+#else
+    return 0;
+#endif
+}
+
 extern "C" void gpu_tree_fill_int(int *ptr, size_t count, int value)
 {
     if(!ptr || count == 0) {return;}
@@ -522,6 +536,14 @@ extern "C" void gpu_tree_fill_int(int *ptr, size_t count, int value)
                          KOKKOS_LAMBDA(const size_t i) { ptr[i] = value; });
     Kokkos::fence();
     gizmo_gpu_check_last_error("gpu_tree_fill_int", (int) count);
+}
+
+extern "C" void gpu_tree_copy_to_host_bytes(void *dst_host, const void *src_shared, size_t bytes)
+{
+    if(!dst_host || !src_shared || bytes == 0) {return;}
+    Kokkos::View<char *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dst_v((char *) dst_host, bytes);
+    Kokkos::View<const char *, GIZMO_KOKKOS_SHARED_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> src_v((const char *) src_shared, bytes);
+    Kokkos::deep_copy(dst_v, src_v);
 }
 
 

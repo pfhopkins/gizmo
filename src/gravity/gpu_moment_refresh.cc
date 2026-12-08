@@ -46,9 +46,12 @@
  *     the MI250X HIPManaged atomic penalty.
  *     `Kokkos::deep_copy` flushes results into the SharedSpace SoA before
  *     the host-side AoS writeback.
- *   * Per-particle precomputed inputs (RT lum, sink lum, CR injection)
- *     live in SharedSpace, mirroring gpu_gravtree.cc:1216+.
- *   * Father[i] is mirrored into a SharedSpace int* once per call.
+ *   * Per-particle precomputed inputs (RT lum, sink lum, CR injection) live in
+ *     DefaultExecutionSpace::memory_space and are filled on device via
+ *     gpu_grav_fill_source_inputs_device() when GRAVTREE_SOURCE_LAZY_SUPPORTED
+ *     is enabled, or in SharedSpace via an OpenMP host fallback otherwise.
+ *   * Father[i] is read directly from its SharedSpace allocation by the device
+ *     accumulation kernel without a host copy.
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
@@ -66,6 +69,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
+#include "gpu_gravtree.h"
 #include "forcetree.h"
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound */
 #include "gravtree_moment_kernel.h"
@@ -130,11 +134,10 @@ gpu_force_softening_kernelradius(const struct particle_data *Pp, int p)
 }
 
 /* =================================================================== */
-/* Per-particle precomputed inputs (RT, sink, CR). Same pattern as     */
-/* gpu_gravtree.cc precomputed-input pattern. Allocated in SharedSpace so the device */
-/* kernel can read them, but populated on host because the CPU helpers  */
-/* (rt_get_source_luminosity, sink_lum_bol, cr_get_source_injection_rate)*/
-/* are not GPU-callable.                                                */
+/* Per-particle precomputed inputs (RT, sink, CR). Populated on the    */
+/* default execution space via gpu_grav_fill_source_inputs_device()    */
+/* when GRAVTREE_SOURCE_LAZY_SUPPORTED is enabled, or via an OpenMP    */
+/* host loop into SharedSpace otherwise.                               */
 /* =================================================================== */
 /* Exhaustion is reported by returning NULL, which the pool guards below -- free
  * the pool, hand the caller a soft bad-stop -- are written against. The space is
@@ -173,7 +176,16 @@ struct precomputed_t {
 /* Persistent grow-and-keep pool for the per-particle source-input buffers,
  * mirroring the gpu_gravity_tree.cc SoA idiom: reused across refreshes,
  * reallocated only when NumPart grows, freed when the tree is freed
- * (gpu_moment_refresh_release).  Removes per-refresh allocator churn. */
+ * (gpu_moment_refresh_release).  When GRAVTREE_SOURCE_LAZY_SUPPORTED is enabled,
+ * gpu_grav_fill_source_inputs_device() populates these buffers directly on the
+ * default execution space, so they live in DefaultExecutionSpace::memory_space
+ * (device HBM on GPU builds, host RAM on OpenMP builds); otherwise they stay in
+ * SharedSpace for the OpenMP host fallback.  One alias governs both alloc and free. */
+#ifdef GRAVTREE_SOURCE_LAZY_SUPPORTED
+using PreMemSpace = Kokkos::DefaultExecutionSpace::memory_space;
+#else
+using PreMemSpace = GIZMO_KOKKOS_SHARED_SPACE;
+#endif
 static precomputed_t pre_persist_ = {};
 static int           pre_cap_     = 0;   /* current capacity in particles */
 static void precompute_free_(precomputed_t& pre);   /* defined just below */
@@ -187,21 +199,21 @@ static int precompute_ensure_(int N)
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
     precomputed_t& pre = pre_persist_;
 #ifdef RT_USE_GRAVTREE
-    pre.src_lum = (MyFloat *) mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("treescratch_moment_srclum", (long)N * N_RT_FREQ_BINS * sizeof(MyFloat));
+    pre.src_lum = (MyFloat *) mr_alloc<PreMemSpace>("treescratch_moment_srclum", (long)N * N_RT_FREQ_BINS * sizeof(MyFloat));
     if(!pre.src_lum) {printf("gpu_moment_refresh: src_lum alloc failed\n"); endrun(913301); precompute_free_(pre); pre_cap_ = 0; return 1;}
 #ifdef CHIMES_STELLAR_FLUXES
-    pre.src_lum_G0  = (double *) mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("treescratch_moment_srclum_g0", (long)N * CHIMES_LOCAL_UV_NBINS * sizeof(double));
-    pre.src_lum_ion = (double *) mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("treescratch_moment_srclum_ion", (long)N * CHIMES_LOCAL_UV_NBINS * sizeof(double));
+    pre.src_lum_G0  = (double *) mr_alloc<PreMemSpace>("treescratch_moment_srclum_g0", (long)N * CHIMES_LOCAL_UV_NBINS * sizeof(double));
+    pre.src_lum_ion = (double *) mr_alloc<PreMemSpace>("treescratch_moment_srclum_ion", (long)N * CHIMES_LOCAL_UV_NBINS * sizeof(double));
     if(!pre.src_lum_G0 || !pre.src_lum_ion) {printf("gpu_moment_refresh: CHIMES alloc failed\n"); endrun(913302); precompute_free_(pre); pre_cap_ = 0; return 1;}
 #endif
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    pre.bh_lum   = (MyFloat *)       mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("treescratch_moment_bhlum", (long)N * sizeof(MyFloat));
-    pre.bh_angle = (Vec3<MyFloat> *) mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("treescratch_moment_bhangle", (long)N * sizeof(Vec3<MyFloat>));
+    pre.bh_lum   = (MyFloat *)       mr_alloc<PreMemSpace>("treescratch_moment_bhlum", (long)N * sizeof(MyFloat));
+    pre.bh_angle = (Vec3<MyFloat> *) mr_alloc<PreMemSpace>("treescratch_moment_bhangle", (long)N * sizeof(Vec3<MyFloat>));
     if(!pre.bh_lum || !pre.bh_angle) {printf("gpu_moment_refresh: bh_lum alloc failed\n"); endrun(913303); precompute_free_(pre); pre_cap_ = 0; return 1;}
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    pre.cr_inject = (MyFloat *) mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("treescratch_moment_crinject", (long)N * sizeof(MyFloat));
+    pre.cr_inject = (MyFloat *) mr_alloc<PreMemSpace>("treescratch_moment_crinject", (long)N * sizeof(MyFloat));
     if(!pre.cr_inject) {printf("gpu_moment_refresh: cr_inject alloc failed\n"); endrun(913304); precompute_free_(pre); pre_cap_ = 0; return 1;}
 #endif
 #endif
@@ -209,43 +221,63 @@ static int precompute_ensure_(int N)
     return 0;
 }
 
-/* Reinitialize the active [0,N) range every refresh: bulk-zero the buffers (the
- * pool is reused, so prior contents must be cleared), then write the active
- * source payloads via the shared SSOT helper.  The full-NumPart scan is
- * unchanged (source sparsification is a separate, profiling-gated change). */
-static void precompute_fill_(int N)
+/* Reinitialize the active [0,N) range every refresh via the shared SSOT helper.
+ * When device source helpers are available, runs a single GPU parallel_for that
+ * writes both active values and zeros (no host memset or serial host loop).
+ * Otherwise falls back to an OpenMP-parallelized host loop over SharedSpace. */
+static void precompute_fill_(int N, struct particle_data *P_dev, struct gas_cell_data *CellP_dev)
 {
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
     precomputed_t& pre = pre_persist_;
+    MyFloat *arg_src_lum = NULL;
+    double *arg_src_lum_G0 = NULL, *arg_src_lum_ion = NULL;
+    MyFloat *arg_bh_lum = NULL, *arg_cr_inject = NULL;
+    Vec3<MyFloat> *arg_bh_angle = NULL;
 #ifdef RT_USE_GRAVTREE
-    memset(pre.src_lum, 0, (long)N * N_RT_FREQ_BINS * sizeof(MyFloat));
+    arg_src_lum = pre.src_lum;
 #ifdef CHIMES_STELLAR_FLUXES
-    memset(pre.src_lum_G0,  0, (long)N * CHIMES_LOCAL_UV_NBINS * sizeof(double));
-    memset(pre.src_lum_ion, 0, (long)N * CHIMES_LOCAL_UV_NBINS * sizeof(double));
+    arg_src_lum_G0  = pre.src_lum_G0;
+    arg_src_lum_ion = pre.src_lum_ion;
 #endif
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    memset(pre.bh_lum,   0, (long)N * sizeof(MyFloat));
-    memset(pre.bh_angle, 0, (long)N * sizeof(Vec3<MyFloat>));
+    arg_bh_lum   = pre.bh_lum;
+    arg_bh_angle = pre.bh_angle;
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    memset(pre.cr_inject, 0, (long)N * sizeof(MyFloat));
+    arg_cr_inject = pre.cr_inject;
 #endif
+    if(gpu_grav_fill_source_inputs_device(N, P_dev, CellP_dev, arg_src_lum, arg_src_lum_G0, arg_src_lum_ion,
+                                          arg_bh_lum, arg_bh_angle, arg_cr_inject) == 0)
+    {
+        return;
+    }
 
-    /* Single host pass: gated physics in the shared SSOT helper, then copy ONLY
-     * the active entries into this venue's SharedSpace arrays (already bulk-zeroed
-     * above), matching the legacy per-section write pattern. */
+    /* Host fallback (builds where GRAVTREE_SOURCE_LAZY_SUPPORTED is off, so PreMemSpace is SharedSpace). */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, N))
+#endif
     for(int p = 0; p < N; p++) {
         struct gravtree_source_inputs_t in;
         gravtree_fill_particle_source_inputs(p, P, CellP, &in);
 #ifdef RT_USE_GRAVTREE
+        const long base_rt = (long) p * N_RT_FREQ_BINS;
         if(in.rt_active) {
-            int kf;
-            for(kf = 0; kf < N_RT_FREQ_BINS; kf++) {pre.src_lum[(long)p * N_RT_FREQ_BINS + kf] = in.src_lum[kf];}
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {pre.src_lum[base_rt + kf] = in.src_lum[kf];}
 #ifdef CHIMES_STELLAR_FLUXES
-            for(kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
-                pre.src_lum_G0[(long)p * CHIMES_LOCAL_UV_NBINS + kf]  = in.src_lum_G0[kf];
-                pre.src_lum_ion[(long)p * CHIMES_LOCAL_UV_NBINS + kf] = in.src_lum_ion[kf];
+            const long base_ch = (long) p * CHIMES_LOCAL_UV_NBINS;
+            for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+                pre.src_lum_G0[base_ch + kf]  = in.src_lum_G0[kf];
+                pre.src_lum_ion[base_ch + kf] = in.src_lum_ion[kf];
+            }
+#endif
+        } else {
+            for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) {pre.src_lum[base_rt + kf] = (MyFloat) 0;}
+#ifdef CHIMES_STELLAR_FLUXES
+            const long base_ch = (long) p * CHIMES_LOCAL_UV_NBINS;
+            for(int kf = 0; kf < CHIMES_LOCAL_UV_NBINS; kf++) {
+                pre.src_lum_G0[base_ch + kf]  = 0.0;
+                pre.src_lum_ion[base_ch + kf] = 0.0;
             }
 #endif
         }
@@ -254,67 +286,38 @@ static void precompute_fill_(int N)
         if(in.bh_active) {
             pre.bh_lum[p]   = in.bh_lum;
             pre.bh_angle[p] = in.bh_angle;
+        } else {
+            pre.bh_lum[p]   = (MyFloat) 0;
+            pre.bh_angle[p] = Vec3<MyFloat>{(MyFloat) 0, (MyFloat) 0, (MyFloat) 0};
         }
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-        if(in.cr_inject != 0) {pre.cr_inject[p] = in.cr_inject;}
+        pre.cr_inject[p] = in.cr_inject;
 #endif
     }
 #else
-    (void) N;
+    (void) N; (void) P_dev; (void) CellP_dev;
 #endif
 }
 
 static void precompute_free_(precomputed_t& pre)
 {
 #ifdef RT_USE_GRAVTREE
-    if(pre.src_lum) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.src_lum); pre.src_lum = NULL;}
+    if(pre.src_lum) {Kokkos::kokkos_free<PreMemSpace>(pre.src_lum); pre.src_lum = NULL;}
 #ifdef CHIMES_STELLAR_FLUXES
-    if(pre.src_lum_G0)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.src_lum_G0);  pre.src_lum_G0  = NULL;}
-    if(pre.src_lum_ion) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.src_lum_ion); pre.src_lum_ion = NULL;}
+    if(pre.src_lum_G0)  {Kokkos::kokkos_free<PreMemSpace>(pre.src_lum_G0);  pre.src_lum_G0  = NULL;}
+    if(pre.src_lum_ion) {Kokkos::kokkos_free<PreMemSpace>(pre.src_lum_ion); pre.src_lum_ion = NULL;}
 #endif
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-    if(pre.bh_lum)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.bh_lum);   pre.bh_lum   = NULL;}
-    if(pre.bh_angle) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.bh_angle); pre.bh_angle = NULL;}
+    if(pre.bh_lum)   {Kokkos::kokkos_free<PreMemSpace>(pre.bh_lum);   pre.bh_lum   = NULL;}
+    if(pre.bh_angle) {Kokkos::kokkos_free<PreMemSpace>(pre.bh_angle); pre.bh_angle = NULL;}
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    if(pre.cr_inject) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(pre.cr_inject); pre.cr_inject = NULL;}
+    if(pre.cr_inject) {Kokkos::kokkos_free<PreMemSpace>(pre.cr_inject); pre.cr_inject = NULL;}
 #endif
 }
 } /* anonymous namespace */
-
-/* ------------------------------------------------------------------ */
-/* Father[i] mirror in SharedSpace.  Persistent grow-and-keep pool      */
-/* (same idiom as the source-input pool above): grown only when NumPart */
-/* grows, refilled from Father[] every refresh, freed when the tree is  */
-/* freed (gpu_moment_refresh_release).                                   */
-/* ------------------------------------------------------------------ */
-static int *fmirror_persist_ = NULL;
-static int  fmirror_cap_     = 0;   /* current capacity in particles */
-
-static int *father_mirror_ensure_(int N)
-{
-    /* At least one entry: a rank holding no particles (a few-body run decomposed over more ranks than it
-     * has busy particles) still builds a tree, and NULL is this function's failure signal. */
-    if(fmirror_cap_ < N || !fmirror_persist_) {
-        const int cap = (N > 1) ? N : 1;
-        if(fmirror_persist_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(fmirror_persist_); fmirror_persist_ = NULL;}
-        fmirror_persist_ = (int *) mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("treescratch_moment_fmirror", (long)cap * sizeof(int));
-        if(!fmirror_persist_) {printf("gpu_moment_refresh: Father mirror alloc failed\n"); endrun(913305); fmirror_cap_ = 0; return NULL;}
-        fmirror_cap_ = cap;
-    }
-    /* Father[] only has All.TreeParticleSlots entries, while N counts every particle P[] holds, and
-     * that can be the larger of the two once the particle capacity is raised mid-step.  Slots beyond
-     * the tree's own are filled with the value the tree already uses for a particle it does not
-     * contain, so consumers treat them as absent instead of reading past the array.  Imported ghosts
-     * need no special handling here: their slots were not in the tree at its last build, so they
-     * already carry that same value. */
-    const int ncopy = (N < All.TreeParticleSlots) ? N : All.TreeParticleSlots;
-    for(int i = 0; i < ncopy; i++) {fmirror_persist_[i] = Father[i];}
-    for(int i = ncopy; i < N; i++) {fmirror_persist_[i] = -1;}
-    return fmirror_persist_;
-}
 
 /* =================================================================== */
 /* Bundle scratch Views + factor per-payload reductions into            */
@@ -816,9 +819,10 @@ extern "C" int gpu_moment_refresh(int active_root_node)
     if(!soa) {printf("gpu_moment_refresh: SoA null\n"); return 1;}
 
     if(precompute_ensure_(N) != 0) {return 1;}   /* soft bad-stop: ensure freed the pool on failure; caller (forcetree) drains at next poll */
-    precompute_fill_(N);
-    int *fmirror = father_mirror_ensure_(N);
-    if(!fmirror) {return 1;}   /* soft bad-stop: persistent pools kept; caller drains at next poll */
+    precompute_fill_(N, P_dev, CellP_dev);
+    const int *father_arr = Father;
+    const int n_part_in_tree = (N < All.TreeParticleSlots) ? N : All.TreeParticleSlots;
+    if(n_part_in_tree > 0 && !father_arr) {printf("gpu_moment_refresh: Father null\n"); return 1;}
 
     /* ---------------- 2. device-local scratch --------------------------- */
     /* Bundled into mr_scratch_t so the per-payload helpers (zero /
@@ -866,8 +870,8 @@ extern "C" int gpu_moment_refresh(int active_root_node)
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     MyFloat *cr_inj_ = pre_persist_.cr_inject;
 #endif
-    Kokkos::parallel_for("mr_part_accum", N, KOKKOS_LAMBDA(int i) {
-        int f = fmirror[i];
+    Kokkos::parallel_for("mr_part_accum", n_part_in_tree, KOKKOS_LAMBDA(int i) {
+        int f = father_arr[i];
         if(f < tree_base || f >= tree_base + n) {return;}
         int k = f - tree_base;
         const struct particle_data *pa = &P_dev[i];
@@ -1018,11 +1022,8 @@ extern "C" int gpu_moment_refresh(int active_root_node)
     gpu_moment_writeback_to_aos(n);
 
     /* ---------------- cleanup ----------------------------------------- */
-    /* The source-input + Father-mirror pools are persistent (grow-and-keep);
-     * they are reused next refresh and freed when the tree is freed
-     * (gpu_moment_refresh_release).  No per-call free here. */
-    (void) fmirror;
-
+    /* The source-input pool is persistent (grow-and-keep); it is reused next
+     * refresh and freed when the tree is freed (gpu_moment_refresh_release). */
     return 0;
 }
 
@@ -1036,8 +1037,6 @@ extern "C" void gpu_moment_refresh_release(void)
 {
     precompute_free_(pre_persist_);
     pre_cap_ = 0;
-    if(fmirror_persist_) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(fmirror_persist_); fmirror_persist_ = NULL;}
-    fmirror_cap_ = 0;
     mr_rawpool_free_();
     raw_cap_ = 0;
 }

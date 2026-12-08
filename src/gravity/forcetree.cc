@@ -238,6 +238,7 @@ static void tree_sync_mem_account_(void)
     if(g_retained_tree.foreign_type)  {bytes += (long long) g_retained_tree.foreign_cap * (long long) sizeof(int);}
     if(g_retained_tree.foreign_zeta)  {bytes += (long long) g_retained_tree.foreign_cap * (long long) sizeof(MyFloat);}
     if(g_retained_tree.foreign_soft)  {bytes += (long long) g_retained_tree.foreign_cap * (long long) sizeof(MyFloat);}
+    bytes += let_local_tree_stage_bytes();
     gizmo_mem_account_set(GIZMO_MEM_TREE_NODES, bytes);
 }
 
@@ -275,7 +276,9 @@ static int retained_tree_release_all_for_oom_(void)
                      g_retained_tree.nextnode || g_retained_tree.father ||
                      g_retained_tree.foreign_tag || g_retained_tree.foreign_type ||
                      g_retained_tree.foreign_zeta || g_retained_tree.foreign_soft ||
+                     (let_local_tree_stage_bytes() > 0) ||
                      (!gpu_gravity_tree_valid())) ? 1 : 0;
+    let_local_tree_stage_release();
     retained_tree_free_foreign_();
     retained_tree_free_father_();
     retained_tree_free_nextnode_();
@@ -801,6 +804,7 @@ let_build_attempt:
     long long foreign_needed = 0;
 #ifdef TREE_IMPORTS_FOREIGN_SUBTREES
     let_exchange_status_t let_status = let_run_exchange(&foreign_needed);
+    tree_sync_mem_account_();
 #else
     let_exchange_status_t let_status = LET_OK;   /* no consumer of imported subtrees in this build */
 #endif
@@ -4317,7 +4321,7 @@ void gizmo_tree_mem_breakdown(double *local_mb, double *foreign_cap_mb, double *
     long long sidecar = 2LL * (long long) sizeof(int) + 2LL * (long long) sizeof(MyFloat);  /* Tag+Type+Zeta+Soft */
     *foreign_cap_mb = (double)((long long) AllocatedForeignNodes * (node_pair + sidecar)) / MB;
     long long nextnode_slots = (long long) All.TreeParticleSlots + (long long) NTopnodes + (long long) MaxForeignNodes;
-    *aux_mb = (double)(((long long) All.TreeParticleSlots + nextnode_slots) * (long long) sizeof(int)) / MB;  /* Father + Nextnode */
+    *aux_mb = (double)(((long long) All.TreeParticleSlots + nextnode_slots) * (long long) sizeof(int) + let_local_tree_stage_bytes()) / MB;  /* Father + Nextnode + LET host stage */
     *foreign_alloc_nodes   = AllocatedForeignNodes;
     *foreign_used_hw_nodes = Numforeignnodes_highwater;
     *foreign_floor_nodes   = RuntimeMinLETForeignNodes;
@@ -4331,6 +4335,7 @@ void force_treefree_keep_storage(void)
 {
     source_reach_map_invalidate();   /* the map describes the tree being torn down */
     mode_b_host_tree_invalidate();
+    let_local_tree_stage_release();
     if(tree_allocated_flag)
     {
         gpu_gravity_tree_alias_nextnode(NULL, 0);
@@ -4417,6 +4422,7 @@ void force_treefree(void)
 {
     source_reach_map_invalidate();   /* the map describes the tree being freed */
     mode_b_host_tree_free();
+    let_local_tree_stage_release();
     if(tree_allocated_flag)
     {
         /* SharedSpace (UVM) frees for GPU-addressable tree

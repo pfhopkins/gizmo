@@ -66,6 +66,167 @@
 
 
 
+/* ----------------------------------------------------------------------
+ * Host-DRAM staging of the local tree arrays during let_run_exchange().
+ *
+ * Placement is governed by two independent machine settings:
+ *   - GPU_TREE_NODE_ARRAYS_PLACEMENT == 2 (gpu_tree_node_arrays_on_device()):
+ *       places Nodes_base and Extnodes_base in device HBM.
+ *   - GPU_TREE_STORAGE_PLACEMENT == 2 (gpu_tree_storage_on_device()):
+ *       places Nextnode, Father, and soa->suns_backup in device HBM.
+ *
+ * Because let_compute_local_payload() and let_pack walk these arrays from
+ * host OpenMP threads up to (NTask - 1) times per build, each device-resident
+ * group is staged independently via one bulk DMA copy of the live local slice
+ * into grow-and-keep host DRAM.  Unshifted base pointers are retained (no
+ * out-of-bounds pointer arithmetic) and deactivated before let_exchange_nodes()
+ * may grow or mutate the live tree.  Any host allocation failure falls back
+ * silently to direct reads of the canonical arrays.
+ * ---------------------------------------------------------------------- */
+struct LETLocalTreeHostStage {
+    struct NODE    *nodes_base;
+    struct extNODE *extnodes_base;
+    int            *suns_base;
+    int            *nextnode;
+    int            *father;
+    int             nodes_cap;
+    int             suns_cap;
+    int             part_cap;
+    int             tree_base;
+    int             nnodes;
+    int             npart;
+    int             has_nodes;
+    int             has_suns;
+    int             has_part;
+    int             active;
+};
+static struct LETLocalTreeHostStage g_let_stage = {};
+
+extern "C" void let_local_tree_stage_release(void)
+{
+    free(g_let_stage.nodes_base);    g_let_stage.nodes_base    = NULL;
+    free(g_let_stage.extnodes_base); g_let_stage.extnodes_base = NULL;
+    free(g_let_stage.suns_base);     g_let_stage.suns_base     = NULL;
+    free(g_let_stage.nextnode);      g_let_stage.nextnode      = NULL;
+    free(g_let_stage.father);        g_let_stage.father        = NULL;
+    g_let_stage.nodes_cap = g_let_stage.suns_cap = g_let_stage.part_cap = 0;
+    g_let_stage.tree_base = g_let_stage.nnodes = g_let_stage.npart = 0;
+    g_let_stage.has_nodes = g_let_stage.has_suns = g_let_stage.has_part = 0;
+    g_let_stage.active = 0;
+}
+
+extern "C" long long let_local_tree_stage_bytes(void)
+{
+    long long bytes = 0;
+    if(g_let_stage.nodes_base)    {bytes += (long long) g_let_stage.nodes_cap * (long long) sizeof(struct NODE);}
+    if(g_let_stage.extnodes_base) {bytes += (long long) g_let_stage.nodes_cap * (long long) sizeof(struct extNODE);}
+    if(g_let_stage.suns_base)     {bytes += (long long) g_let_stage.suns_cap  * 8LL * (long long) sizeof(int);}
+    if(g_let_stage.nextnode)      {bytes += (long long) g_let_stage.part_cap  * (long long) sizeof(int);}
+    if(g_let_stage.father)        {bytes += (long long) g_let_stage.part_cap  * (long long) sizeof(int);}
+    return bytes;
+}
+
+static void let_local_tree_stage_begin(void)
+{
+    g_let_stage.active = 0;
+    g_let_stage.has_nodes = g_let_stage.has_suns = g_let_stage.has_part = 0;
+    const int stage_nodes   = gpu_tree_node_arrays_on_device();
+    const int stage_storage = gpu_tree_storage_on_device();
+    if((!stage_nodes && !stage_storage) || Numnodestree <= 0) {return;}
+
+    const int nnodes = Numnodestree;
+    const int npart  = (NumPart < All.TreeParticleSlots) ? ((NumPart > 0) ? NumPart : 0) : All.TreeParticleSlots;
+    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+    const int want_nodes = (stage_nodes && Nodes_base && Extnodes_base) ? 1 : 0;
+    const int want_suns =
+#if TREE_LEAF_BUCKET_SIZE > 1
+        (stage_storage && soa && soa->suns_backup && gpu_gravity_tree_capacity() >= nnodes) ? 1 : 0;
+#else
+        0;
+#endif
+    const int want_part = (stage_storage && npart > 0 && Nextnode && Father) ? 1 : 0;
+    if(!want_nodes && !want_suns && !want_part) {return;}
+
+    if(want_nodes && g_let_stage.nodes_cap < nnodes) {
+        struct NODE *nb = (struct NODE *) realloc(g_let_stage.nodes_base, (size_t) nnodes * sizeof(struct NODE));
+        if(!nb) {let_local_tree_stage_release(); return;}
+        g_let_stage.nodes_base = nb;
+        struct extNODE *eb = (struct extNODE *) realloc(g_let_stage.extnodes_base, (size_t) nnodes * sizeof(struct extNODE));
+        if(!eb) {let_local_tree_stage_release(); return;}
+        g_let_stage.extnodes_base = eb;
+        g_let_stage.nodes_cap = nnodes;
+    }
+    if(want_suns && g_let_stage.suns_cap < nnodes) {
+        int *sb = (int *) realloc(g_let_stage.suns_base, (size_t) nnodes * 8 * sizeof(int));
+        if(!sb) {let_local_tree_stage_release(); return;}
+        g_let_stage.suns_base = sb;
+        g_let_stage.suns_cap = nnodes;
+    }
+    if(want_part && g_let_stage.part_cap < npart) {
+        int *nx = (int *) realloc(g_let_stage.nextnode, (size_t) npart * sizeof(int));
+        if(!nx) {let_local_tree_stage_release(); return;}
+        g_let_stage.nextnode = nx;
+        int *fa = (int *) realloc(g_let_stage.father, (size_t) npart * sizeof(int));
+        if(!fa) {let_local_tree_stage_release(); return;}
+        g_let_stage.father = fa;
+        g_let_stage.part_cap = npart;
+    }
+
+    if(want_nodes) {
+        gpu_tree_copy_to_host_bytes(g_let_stage.nodes_base,    Nodes_base,    (size_t) nnodes * sizeof(struct NODE));
+        gpu_tree_copy_to_host_bytes(g_let_stage.extnodes_base, Extnodes_base, (size_t) nnodes * sizeof(struct extNODE));
+        g_let_stage.has_nodes = 1;
+    }
+    if(want_suns) {
+        gpu_tree_copy_to_host_bytes(g_let_stage.suns_base, soa->suns_backup, (size_t) nnodes * 8 * sizeof(int));
+        g_let_stage.has_suns = 1;
+    }
+    if(want_part) {
+        gpu_tree_copy_to_host_bytes(g_let_stage.nextnode, Nextnode, (size_t) npart * sizeof(int));
+        gpu_tree_copy_to_host_bytes(g_let_stage.father,   Father,   (size_t) npart * sizeof(int));
+        g_let_stage.has_part = 1;
+    }
+    g_let_stage.tree_base = All.TreeNodeIndexBase;
+    g_let_stage.nnodes    = nnodes;
+    g_let_stage.npart     = npart;
+    g_let_stage.active    = 1;
+}
+
+static inline void let_local_tree_stage_end(void)
+{
+    g_let_stage.active = 0;
+}
+
+static inline const struct NODE &let_ro_node(int no)
+{
+    if(g_let_stage.active && g_let_stage.has_nodes) {
+        const int k = no - g_let_stage.tree_base;
+        if(k >= 0 && k < g_let_stage.nnodes) {return g_let_stage.nodes_base[k];}
+    }
+    return Nodes[no];
+}
+
+static inline const struct extNODE &let_ro_extnode(int no)
+{
+    if(g_let_stage.active && g_let_stage.has_nodes) {
+        const int k = no - g_let_stage.tree_base;
+        if(k >= 0 && k < g_let_stage.nnodes) {return g_let_stage.extnodes_base[k];}
+    }
+    return Extnodes[no];
+}
+
+static inline int let_ro_nextnode(int p)
+{
+    if(g_let_stage.active && g_let_stage.has_part && p >= 0 && p < g_let_stage.npart) {return g_let_stage.nextnode[p];}
+    return Nextnode[p];
+}
+
+static inline int let_ro_father(int p)
+{
+    if(g_let_stage.active && g_let_stage.has_part && p >= 0 && p < g_let_stage.npart) {return g_let_stage.father[p];}
+    return Father[p];
+}
+
 /* The node size the walk may reach before this tree is rebuilt.  The growth rule is the walk's own
  * (TREE_NODE_WIDENING_DELTA over the undilated drift factor), evaluated over the tree's expected
  * lifetime; vmax already carries each member's own dilation.  Used ONLY to decide essentiality: the
@@ -73,7 +234,7 @@
 static double let_node_len_over_tree_lifetime(int no, double len)
 {
     if(tree_lifetime_dti() <= 0) {return len;}
-    return len + TREE_NODE_WIDENING_DELTA((double) Extnodes[no].vmax, tree_lifetime_drift());
+    return len + TREE_NODE_WIDENING_DELTA((double) let_ro_extnode(no).vmax, tree_lifetime_drift());
 }
 
 
@@ -205,17 +366,18 @@ static inline int let_target_classify(int i, const int *tl_lookup, double *oa, d
      * would over-import on their behalf. Trees built over a particle subset (the halo finder's
      * group and candidate trees) are what produces them; a full tree holds every local particle,
      * so nothing is skipped there. */
-    if(Father[i] < 0) {return LET_TARGET_NONE;}
+    const int fi = let_ro_father(i);
+    if(fi < 0) {return LET_TARGET_NONE;}
 
     /* Map particle -> the topleaf whose box contains it, via the Father chain. Top-tree leaves do
      * not nest, so the chain passes through EXACTLY ONE topleaf (the containing one) before climbing
      * internal top-tree nodes to the root -- the first topleaf reached IS that topleaf. */
-    int tl = -1, no = Father[i], guard = 0;
+    int tl = -1, no = fi, guard = 0;
     while(no >= All.TreeNodeIndexBase && no < All.TreeNodeIndexBase + MaxNodes && guard++ < 1024)
     {
         int cand = tl_lookup[no - All.TreeNodeIndexBase];
         if(cand >= 0) { tl = cand; break; }
-        no = Nodes[no].u.d.father;
+        no = let_ro_node(no).u.d.father;
     }
     /* No topleaf on the Father chain at all -> genuine tree-topology corruption (NOT mere drift): the target has no
      * geometry in ANY cover; the caller counts it for the collective controlled stop in let_run_exchange. */
@@ -431,10 +593,11 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
         if(DomainTask[i] != ThisTask) continue;
         int no = DomainNodeIndex[i];
         if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) continue;
-        double cx = (double) Nodes[no].center[0];
-        double cy = (double) Nodes[no].center[1];
-        double cz = (double) Nodes[no].center[2];
-        double half = 0.5 * (double) Nodes[no].len;
+        const struct NODE &nd_tl = let_ro_node(no);
+        double cx = (double) nd_tl.center[0];
+        double cy = (double) nd_tl.center[1];
+        double cz = (double) nd_tl.center[2];
+        double half = 0.5 * (double) nd_tl.len;
         if(cx - half < out->bbox_min[0]) out->bbox_min[0] = cx - half;
         if(cy - half < out->bbox_min[1]) out->bbox_min[1] = cy - half;
         if(cz - half < out->bbox_min[2]) out->bbox_min[2] = cz - half;
@@ -762,9 +925,10 @@ static int let_build_cover_tree(struct LETPackContext *pk, int R)
         int t  = g_orphan_all[k].topleaf;
         int no = (t >= 0 && t < NTopleaves) ? DomainNodeIndex[t] : -1;
         if(no < All.TreeNodeIndexBase || no >= All.TreeNodeIndexBase + MaxNodes) continue;
-        double h = 0.5 * (double) Nodes[no].len;
+        const struct NODE &nd_or = let_ro_node(no);
+        double h = 0.5 * (double) nd_or.len;
         struct LETCoverLeaf *L = &pk->cover_leaves[nleaf++];
-        for(int d = 0; d < 3; d++) { L->bmin[d] = (double) Nodes[no].center[d] - h; L->bmax[d] = (double) Nodes[no].center[d] + h; }
+        for(int d = 0; d < 3; d++) { L->bmin[d] = (double) nd_or.center[d] - h; L->bmax[d] = (double) nd_or.center[d] + h; }
         L->s = g_orphan_all[k].s;
     }
     /* Widen every leaf by how far its targets may move before the tree is rebuilt, so the cover holds them where the
@@ -1117,11 +1281,16 @@ static int let_bucket_scratch_ready(struct LETPackContext *pk)
 static int let_bucket_members(int no, int head, int sib_terminator,
                               int *slot_out, int *boundary_out, int *members_out)
 {
-    struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
-    if(!soa || !soa->suns_backup) {return 0;}
     const int psoa = no - All.TreeNodeIndexBase;
     if(psoa < 0 || psoa >= Numnodestree) {return 0;}
-    const int *suns = soa->suns_backup + (long) psoa * 8;
+    const int *suns = NULL;
+    if(g_let_stage.active && g_let_stage.has_suns && psoa < g_let_stage.nnodes) {
+        suns = g_let_stage.suns_base + (long) psoa * 8;
+    } else {
+        struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
+        if(!soa || !soa->suns_backup) {return 0;}
+        suns = soa->suns_backup + (long) psoa * 8;
+    }
 
     int slot = -1;
     for(int k = 0; k < 8; k++) {if(suns[k] == head) {slot = k; break;}}
@@ -1136,7 +1305,7 @@ static int let_bucket_members(int no, int head, int sib_terminator,
         if(p < 0 || p >= All.TreeParticleSlots) {return -1;}  /* a member has to be a particle */
         if(n >= TREE_LEAF_BUCKET_SIZE) {return -1;}           /* longer than a leaf can be */
         members_out[n++] = p;
-        p = Nextnode[p];
+        p = let_ro_nextnode(p);
     }
     if(n < 1) {return -1;}
     *slot_out = slot; *boundary_out = boundary;
@@ -1161,12 +1330,13 @@ static int let_bucket_members(int no, int head, int sib_terminator,
 static void let_bucket_cube(int no, int slot, const int *members, int n,
                             double *cen_out, double *len_out)
 {
-    const double plen = (double) Nodes[no].len;
+    const struct NODE &nd_b = let_ro_node(no);
+    const double plen = (double) nd_b.len;
     const double off  = 0.25 * plen;
     double cen[3];
-    cen[0] = (double) Nodes[no].center[0] + ((slot & 1) ? off : -off);
-    cen[1] = (double) Nodes[no].center[1] + ((slot & 2) ? off : -off);
-    cen[2] = (double) Nodes[no].center[2] + ((slot & 4) ? off : -off);
+    cen[0] = (double) nd_b.center[0] + ((slot & 1) ? off : -off);
+    cen[1] = (double) nd_b.center[1] + ((slot & 2) ? off : -off);
+    cen[2] = (double) nd_b.center[2] + ((slot & 4) ? off : -off);
 
     int inside = 1;
     for(int m = 0; m < n && inside; m++)
@@ -1180,9 +1350,9 @@ static void let_bucket_cube(int no, int slot, const int *members, int n,
     if(inside) {cen_out[0] = cen[0]; cen_out[1] = cen[1]; cen_out[2] = cen[2]; *len_out = 0.5 * plen;}
     else
     {
-        cen_out[0] = (double) Nodes[no].center[0];
-        cen_out[1] = (double) Nodes[no].center[1];
-        cen_out[2] = (double) Nodes[no].center[2];
+        cen_out[0] = (double) nd_b.center[0];
+        cen_out[1] = (double) nd_b.center[1];
+        cen_out[2] = (double) nd_b.center[2];
         *len_out   = plen;
     }
 }
@@ -1430,18 +1600,19 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
     /* Check essential-for-R BEFORE shipping.  If not essential, the walk will
      * close at the parent; we don't need to ship this node either (parent's
      * multipole already covers it). */
-    double cx = (double) Nodes[no].center[0];
-    double cy = (double) Nodes[no].center[1];
-    double cz = (double) Nodes[no].center[2];
-    double sx = (double) Nodes[no].u.d.s[0];
-    double sy = (double) Nodes[no].u.d.s[1];
-    double sz = (double) Nodes[no].u.d.s[2];
-    double len = (double) Nodes[no].len;
-    double mass = (double) Nodes[no].u.d.mass;
-    double maxsoft = (double) Nodes[no].maxsoft;
+    const struct NODE &nd_src = let_ro_node(no);
+    double cx = (double) nd_src.center[0];
+    double cy = (double) nd_src.center[1];
+    double cz = (double) nd_src.center[2];
+    double sx = (double) nd_src.u.d.s[0];
+    double sy = (double) nd_src.u.d.s[1];
+    double sz = (double) nd_src.u.d.s[2];
+    double len = (double) nd_src.len;
+    double mass = (double) nd_src.u.d.mass;
+    double maxsoft = (double) nd_src.maxsoft;
     int node_nsink = 0;
 #if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
-    node_nsink = Nodes[no].N_SINK;
+    node_nsink = nd_src.N_SINK;
 #endif
     double len_decide = let_node_len_over_tree_lifetime(no, len);
     int is_essential = let_node_essential_for_rank(pk, cx, cy, cz, sx, sy, sz, len_decide, mass, maxsoft, node_nsink);
@@ -1457,14 +1628,14 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE
     w->leaf_id = 0;
 #endif
-    w->node = Nodes[no];     /* full struct copy including all #ifdef payloads */
+    w->node = nd_src;     /* full struct copy including all #ifdef payloads */
     /* The per-node type-presence bits mean "present and owned by the rank that holds this node",
      * so they must not travel: on the receiver this node describes somebody else's particles, and
      * the receiver's walks only ever look for its own.  Cleared here rather than on arrival so a
      * foreign node can never be seen carrying them.  (The synthesized-leaf builders below assign
      * their bitflags outright and so carry none already.) */
     w->node.u.d.bitflags &= ~BITFLAG_TYPEPRESENT_MASK;
-    w->extnode = Extnodes[no];
+    w->extnode = let_ro_extnode(no);
     /* Edge pointers default to the subtree-exit marker; EMIT overwrites sibling with a
      * wire index (or an encoded terminator resolved by RELABEL) and nextnode with the
      * first shipped child's wire index when this node is opened-into. */
@@ -1485,7 +1656,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
      * that means "the import is short", and would ship it without the leaf identity the receiver
      * restores -- so the same particle would be softened and AGS-symmetrized differently depending
      * on which side of the prune it fell. */
-    if(!(Nodes[no].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
+    if(!(nd_src.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)))
     {
         /* This single-particle source-tree node is shipped as a multipole, so the receiver
          * must consume it as a real foreign leaf.  Recover the underlying particle from the
@@ -1494,7 +1665,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
          * synthesized-leaf path.  Hard-check the child is a real particle (p < TreeParticleSlots); if not, the
          * tree is malformed -- ship it as a truncated aggregate so the receiver treats it as
          * terminal and surfaces it, rather than mis-routing a non-particle as a leaf. */
-        int p = Nodes[no].u.d.nextnode;
+        int p = nd_src.u.d.nextnode;
         if(p >= 0 && p < All.TreeParticleSlots)
         {
             struct particle_data *pa = &P[p];
@@ -1551,7 +1722,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
      * next-child wire-idx (last child's sibling = sentinel = "exit subtree"). */
     int first_child_wire_idx = -1;
     int last_child_wire_idx = -1;
-    int child = Nodes[no].u.d.nextnode;
+    int child = nd_src.u.d.nextnode;
     while(child != sib_terminator && child >= 0)
     {
         int next_child;
@@ -1578,7 +1749,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
                 if(pk->pack_oom) return;   /* realloc failed: bail before the OOB write */
                 child_wire_idx = (*count)++;
                 let_synthesize_particle_leaf(child, LET_WIRE_EXIT, &(*buf)[child_wire_idx]);
-                next_child = Nextnode[child];  /* particle's next walk target */
+                next_child = let_ro_nextnode(child);  /* particle's next walk target */
             }
         }
         else if(child < All.TreeNodeIndexBase)
@@ -1594,7 +1765,7 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
         else if(child < All.TreeNodeIndexBase + MaxNodes)
         {
             /* Local internal node -- recurse */
-            int child_sib = Nodes[child].u.d.sibling;
+            int child_sib = let_ro_node(child).u.d.sibling;
             child_wire_idx = *count;
             pack_recurse(pk, child, child_sib, subtree_root_topleaf_no, buf, count, capacity);
             if(pk->pack_oom) return;   /* recursion hit a realloc OOM: bail */
@@ -1857,14 +2028,15 @@ static long long let_wire_encode_destination(struct LETPackContext *pk, const st
 /* The essentiality pack_recurse decides for a node, decided for a top leaf before any of it ships. */
 static int let_topleaf_essential(struct LETPackContext *pk, int no)
 {
+    const struct NODE &nd_tl = let_ro_node(no);
     int node_nsink = 0;
 #if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
-    node_nsink = Nodes[no].N_SINK;
+    node_nsink = nd_tl.N_SINK;
 #endif
-    return let_node_essential_for_rank(pk, (double) Nodes[no].center[0], (double) Nodes[no].center[1], (double) Nodes[no].center[2],
-                                       (double) Nodes[no].u.d.s[0], (double) Nodes[no].u.d.s[1], (double) Nodes[no].u.d.s[2],
-                                       let_node_len_over_tree_lifetime(no, (double) Nodes[no].len), (double) Nodes[no].u.d.mass,
-                                       (double) Nodes[no].maxsoft, node_nsink);
+    return let_node_essential_for_rank(pk, (double) nd_tl.center[0], (double) nd_tl.center[1], (double) nd_tl.center[2],
+                                       (double) nd_tl.u.d.s[0], (double) nd_tl.u.d.s[1], (double) nd_tl.u.d.s[2],
+                                       let_node_len_over_tree_lifetime(no, (double) nd_tl.len), (double) nd_tl.u.d.mass,
+                                       (double) nd_tl.maxsoft, node_nsink);
 }
 #endif
 
@@ -1888,8 +2060,9 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
     {
         const int i = own_topleaves[k];
         int topleaf_no = DomainNodeIndex[i];
-        int subtree_root = Nodes[topleaf_no].u.d.nextnode;
-        int sib_term = Nodes[topleaf_no].u.d.sibling;
+        const struct NODE &nd_tl = let_ro_node(topleaf_no);
+        int subtree_root = nd_tl.u.d.nextnode;
+        int sib_term = nd_tl.u.d.sibling;
 
         /* Record wire offset BEFORE this topleaf's pack, so we can emit a
          * subtree header covering [wire_offset, *count) on the way out. */
@@ -1910,7 +2083,7 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
            present, and a walk that opens it -- the copy having gone stale since this build -- records the import as
            short and is repaired, as at any other truncated node.  Not done with SUBFIND, whose potential walk opens by
            its own test and uses a truncated node as it finds it, so there every top leaf keeps its children. */
-        if((Nodes[topleaf_no].u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)) && Nodes[topleaf_no].u.d.mass > 0
+        if((nd_tl.u.d.bitflags & (1u << BITFLAG_MULTIPLEPARTICLES)) && nd_tl.u.d.mass > 0
            && !let_topleaf_essential(pk, topleaf_no)) {continue;}   /* a massless top leaf with particles still ships, so R's check at install sees it redirected, as before */
 #endif
         while(child != sib_term && child >= 0)
@@ -1939,7 +2112,7 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
                     child_wire_idx = count;
                     let_synthesize_particle_leaf(child, LET_WIRE_EXIT, &(*out_buf)[count]);
                     count++;
-                    next_child = Nextnode[child];
+                    next_child = let_ro_nextnode(child);
                 }
             }
             else if(child < All.TreeNodeIndexBase)
@@ -1955,7 +2128,7 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
             }
             else if(child < All.TreeNodeIndexBase + MaxNodes)
             {
-                int child_sib = Nodes[child].u.d.sibling;
+                int child_sib = let_ro_node(child).u.d.sibling;
                 child_wire_idx = count;
                 pack_recurse(pk, child, child_sib, topleaf_no, out_buf, &count, out_capacity);
                 if(pk->pack_oom) goto pack_oom_bail;   /* recursion hit a realloc OOM: ship nothing for R */
@@ -2056,7 +2229,7 @@ static void let_pack_subset_in_runs(int n_workers, const int *own_topleaves, int
         weight_prefix.assign((size_t) n_own + 1, 0);
         for(int k = 0; k < n_own; k++)
         {
-            const long np = Nodes[DomainNodeIndex[own_topleaves[k]]].N_part;
+            const long np = let_ro_node(DomainNodeIndex[own_topleaves[k]]).N_part;
             weight_prefix[(size_t) k + 1] = weight_prefix[(size_t) k] + ((np > 0) ? np : 1);
         }
         dest_run_begin.assign((size_t) n_sel, 0);
@@ -3020,6 +3193,11 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
      * grouped) that the pack now uses: per-topleaf refines min_dist selectivity while
      * this all-local scalar cover keeps completeness. The shared cell predicate
      * (conservative + walk-consistent) + the self-sizing foreign arena keep it safe. */
+    /* Stage local tree slices into host DRAM once via bulk DMA when either
+     * device-preferred tree placement group is active, so payload + multi-destination
+     * pack walks read local DRAM. */
+    let_local_tree_stage_begin();
+
     struct LETPerRankPayload my_payload;
     let_compute_local_payload(&my_payload);
 
@@ -3149,9 +3327,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         if(DomainTask[i] != ThisTask) continue;
         const int topleaf_no = DomainNodeIndex[i];
         if(topleaf_no < All.TreeNodeIndexBase || topleaf_no >= All.TreeNodeIndexBase + MaxNodes) continue;
-        const int subtree_root = Nodes[topleaf_no].u.d.nextnode;
+        const struct NODE &nd_tl = let_ro_node(topleaf_no);
+        const int subtree_root = nd_tl.u.d.nextnode;
         if(subtree_root < 0) continue;                                   /* empty topleaf */
-        if(subtree_root == Nodes[topleaf_no].u.d.sibling) continue;      /* topleaf has no descendants */
+        if(subtree_root == nd_tl.u.d.sibling) continue;                  /* topleaf has no descendants */
         own_topleaves.push_back(i);
     }
     /* Workers for the pack: one destination per worker, or with fewer destinations than workers (two ranks included) each
@@ -3194,6 +3373,9 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
 
         const bool can_split = (n_workers > 1 && n_dest >= 1 && n_own >= 2);
+        const long long avg_worker = (tot_last > 0 && n_workers > 0)
+                                         ? ((tot_last + (long long) n_workers - 1) / (long long) n_workers) : 0LL;
+        constexpr long long HEAVY_STRAGGLER_MIN_RECORDS = 8192;
         for(int r = 0; r < NTask; r++)
         {
             if(r == ThisTask || !all_payloads[r].has_cover) {continue;}
@@ -3207,6 +3389,19 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
                     {r_cnt = (4LL * (long long) n_workers + (long long) n_dest - 1) / (long long) n_dest;}
                 if(r_cnt < 1) {r_cnt = 1;}
                 if(r_cnt > (long long) n_own) {r_cnt = (long long) n_own;}
+                heavy_specs.push_back({r, (int) r_cnt, last_r});
+            }
+            else if(can_split && tot_last > 0 && last_r > avg_worker && last_r >= HEAVY_STRAGGLER_MIN_RECORDS)
+            {
+                /* Even when n_dest >= n_workers (e.g. 32 ranks x 18 threads on clustered zooms),
+                 * a single neighbor can receive 5-10x the per-worker average and stall every other
+                 * core and rank at MPI_Alltoall.  Split ONLY those heavy stragglers into runs while
+                 * keeping the light destinations on the zero-copy pk->scratch LPT path. */
+                long long r_cnt = (2LL * last_r + avg_worker - 1) / avg_worker;
+                if(r_cnt < 2) {r_cnt = 2;}
+                const long long max_runs = (2LL * (long long) n_workers < (long long) n_own)
+                                               ? (2LL * (long long) n_workers) : (long long) n_own;
+                if(r_cnt > max_runs) {r_cnt = max_runs;}
                 heavy_specs.push_back({r, (int) r_cnt, last_r});
             }
             else
@@ -3353,6 +3548,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             endrun(any[1] > 0 ? 90001028 : 90000093);
         }
     }
+
+    /* Deactivate local-tree host staging before let_exchange_nodes() may grow or
+     * mutate foreign storage in Nodes_base / Extnodes_base. */
+    let_local_tree_stage_end();
 
     let_exchange_status_t exch_status = let_exchange_nodes(send_per_rank, send_count, send_units,
                        send_hdr_per_rank, send_hdr_count, foreign_needed_out);
