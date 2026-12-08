@@ -608,16 +608,17 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
             const double trS_j = cbe_basis_T_trace_active(prim_j[n], 1.0);
             const double sD    = DMAX(DMAX(trS_i, trS_j), 0.0) / (double)NUMDIMS;
             const double sig3  = sD * sqrt(sD);
+            double phi_q=1.0;
             for(int kk = 0; kk < NUMDIMS; kk++) {
                 const int qs = cbe_q_idx(kk);
                 const double scale_q =
                     DMAX(DMAX(fabs(prim_i[m][qs]), fabs(prim_j[n][qs])), sig3);
                 const double dprim = prim_j[n][qs] - prim_i[m][qs];
-                double phi_q = cbe_bj_phi_pair_scaled(dprim, g_row[qs], scale_q, 0.0);
-                if(phi_q < 0) phi_q = 0;
-                if(phi_q > 1) phi_q = 1;
-                if(phi_q < accum.phi[m][qs]) accum.phi[m][qs] = phi_q;
+                double phi_k = cbe_bj_phi_pair_scaled(dprim, g_row[qs], scale_q, 0.0);
+                if(phi_k < phi_q)phi_q=phi_k;
             }
+            if(phi_q<0)phi_q=0;if(phi_q>1)phi_q=1;
+            for(int kk=0;kk<NUMDIMS;kk++){const int qs=cbe_q_idx(kk);if(phi_q<accum.phi[m][qs])accum.phi[m][qs]=phi_q;}
         }
 #endif  /* CBE_INTEGRATOR_HEATFLUX */
     }

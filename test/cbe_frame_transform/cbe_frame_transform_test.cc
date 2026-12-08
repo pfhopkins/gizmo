@@ -128,10 +128,13 @@ static double tilt_shat_of_a(double a) {
  * rounding in (w-w0)/c, and a hard zero there silently drops the edge node. */
 static double shape_pdf(double w, double rho, double u_out, double sigma_x, double shp) {
 #if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
-    const double x = (w - u_out) / sigma_x;
-    const double he3 = x*x*x - 3.0*x;
-    return rho / sigma_x * (1.0/2.5066282746310002) * exp(-0.5*x*x)
-           * (1.0 + shp/6.0*he3);
+    const double r = (shp > 0.0) ? shp : 1.0;
+    const double c = 0.79788456080286535588, d = r - 1.0;
+    const double s1 = 1.0 / sqrt((1.0 - c*c)*d*d + r), s2 = r * s1;
+    const double mode = u_out - c * sigma_x * (s2 - s1);
+    const double w_s = (w < mode) ? (sigma_x * s1) : (sigma_x * s2);
+    const double z = (w - mode) / w_s;
+    return rho * c / (sigma_x * (s1 + s2)) * exp(-0.5 * z * z);
 #else
     const double a = shp;
     const double var_x = 1.0/3.0 - a*a/9.0;
@@ -147,12 +150,25 @@ static double shape_pdf(double w, double rho, double u_out, double sigma_x, doub
 static void run_shape_checks() {
     printf("  shape algebra (%s arm)\n",
 #if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
-        "Gaussian-Hermite");
+        "split-normal");
 #else
         "top-hat tilt");
 #endif
 
-#if !defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+    check("splitnorm r(0)", cbe_splitnorm_r_from_shat(0.0), 1.0, 1.0);
+    {
+        const double smax = CBE_SHAT_MAX * (1.0 - 1.0e-9);
+        double worst_rt = 0.0;
+        for(int i = 0; i <= 200; i++) {
+            const double s = -smax + 2.0*smax*i/200.0;
+            const double rv = cbe_splitnorm_r_from_shat(s);
+            const double rt = fabs(cbe_splitnorm_shat_from_r(rv) - s);
+            if(rt > worst_rt) worst_rt = rt;
+        }
+        check("splitnorm roundtrip", worst_rt, 0.0, 1.0e2);
+    }
+#else
     /* (a) tilt inversion: exact zero, odd symmetry, |a|<=1, and forward
      * roundtrip shat(a(shat)) == shat over the full range incl. endpoints. */
     check("tilt a(0)", cbe_tilt_a_from_shat(0.0), 0.0, 1.0);
@@ -183,8 +199,8 @@ static void run_shape_checks() {
     for(int is = -2; is <= 2; is++) {
         const double shat = 0.49 * CBE_SHAT_MAX * is;
 #if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
-        const double shp = shat;
-        const double wlo0 = -12.0*sigma_x, whi0 = 12.0*sigma_x;
+        const double shp = cbe_splitnorm_r_from_shat(shat);
+        const double wlo0 = -24.0*sigma_x, whi0 = 24.0*sigma_x;
 #else
         const double shp = cbe_tilt_a_from_shat(shat);
         const double var_x = 1.0/3.0 - shp*shp/9.0;
@@ -198,17 +214,31 @@ static void run_shape_checks() {
             const double lo = ((u_out + wlo0) > 0.0) ? (u_out + wlo0) : 0.0;
             const double hi = u_out + whi0;
             for(int k = 0; k < 5; k++) {
-                double m_q = 0.0;
-                if(hi > lo) {                     /* Simpson, 4000 panels */
-                    const int NP = 4000; const double h = (hi - lo) / NP;
+                auto simpson = [&](double a, double b) {
+                    if(!(b > a)) return 0.0;
+                    const int NP = 4000; const double h = (b - a) / NP;
+                    double acc = 0.0;
                     for(int n = 0; n <= NP; n++) {
-                        const double w = lo + h*n;
+                        const double w = a + h*n;
                         double wk = 1.0; for(int kk = 0; kk < k; kk++) wk *= w;
                         const double f = wk * shape_pdf(w, rho, u_out, sigma_x, shp);
-                        m_q += f * ((n == 0 || n == NP) ? 1.0 : ((n % 2) ? 4.0 : 2.0));
+                        acc += f * ((n == 0 || n == NP) ? 1.0 : ((n % 2) ? 4.0 : 2.0));
                     }
-                    m_q *= h / 3.0;
+                    return acc * h / 3.0;
+                };
+                double m_q = 0.0;
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+                {
+                    const double rv = (shp > 0.0) ? shp : 1.0;
+                    const double cc = 0.79788456080286535588, dd = rv - 1.0;
+                    const double s1 = 1.0 / sqrt((1.0 - cc*cc)*dd*dd + rv), s2 = rv * s1;
+                    const double mode = u_out - cc * sigma_x * (s2 - s1);
+                    if(mode > lo && mode < hi) m_q = simpson(lo, mode) + simpson(mode, hi);
+                    else m_q = simpson(lo, hi);
                 }
+#else
+                m_q = simpson(lo, hi);
+#endif
                 double sc = rho; for(int kk = 0; kk < k; kk++) sc *= (fabs(u_out) + sigma_x);
                 const double rel = fabs(m_cf[k] - m_q) / sc;
                 if(rel > worst_q) worst_q = rel;

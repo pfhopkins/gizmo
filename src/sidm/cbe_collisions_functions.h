@@ -84,6 +84,9 @@ int cbe_collision_bgk_isotropic(double moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGR
     const double inv_ma = 1.0 / m_a;
     double u_a[3] = {0,0,0};
     for(int k = 0; k < NUMDIMS; k++) u_a[k] = p_a[k] * inv_ma;
+#ifdef CBE_INTEGRATOR_HEATFLUX
+    double u_a_sq=0.0;for(int k=0;k<NUMDIMS;k++)u_a_sq+=u_a[k]*u_a[k];
+#endif
 
     /* cell central second-moment trace (code velocity^2): Tr(S^com) = Tr(T_a)/m_a - |u_a|^2 */
     double Scom_tr = 0;
@@ -106,6 +109,12 @@ int cbe_collision_bgk_isotropic(double moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGR
         if(!(m_b > 0)) continue;
         const double inv_mb = 1.0 / m_b;
         double u_b[3] = {0,0,0}, dv[3] = {0,0,0}, u_new[3] = {0,0,0};
+#ifdef CBE_INTEGRATOR_HEATFLUX
+        for(int k=0;k<NUMDIMS;k++) {
+            const double Qeq=m_b*u_a[k]*(u_a_sq+((double)NUMDIMS+2.0)*sigeq2);
+            cbe_basis_q_w(moments[b],k,(1.0-eta)*cbe_basis_q_r(moments[b],k)+eta*Qeq);
+        }
+#endif
         for(int k = 0; k < NUMDIMS; k++) {
             u_b[k]  = cbe_basis_p_r(moments[b], k) * inv_mb;
             dv[k]   = u_b[k] - u_a[k];                        /* frame-invariant */

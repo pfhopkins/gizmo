@@ -543,13 +543,13 @@ void cbe_boost_absolute_moment_row(
 
 /* Representable dimensionless skew bound of each face-shape family: the
  * top-hat linear tilt loses positivity at |a|=1 (|shat| = 2*sqrt(2)/5); the
- * Gaussian-Hermite tilt (never strictly positive) is trusted to the
- * hyperbolicity edge of the 4-moment system. Used ONLY to keep the tilt
+ * split-normal family is strictly positive and uses the regularized design
+ * working bound. Used ONLY to keep the shape
  * inversion's acos argument inside its mathematical domain; realizability
  * enforcement on the evolved q itself happens with the cell-state repair,
  * where it is ledgered, not silently at the flux. */
 #if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
-static const double CBE_SHAT_MAX = 0.9;                 /* Hermite hyperbolicity edge */
+static const double CBE_SHAT_MAX = 0.9;                 /* split-normal working bound */
 #else
 static const double CBE_SHAT_MAX = 0.565685424949238;  /* linear tilt |a|<=1 bound */
 #endif
@@ -590,12 +590,50 @@ double cbe_tilt_a_from_shat(double shat)
     return (shat > 0.0) ? -sqrt(y) : sqrt(y);
 }
 
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+KOKKOS_INLINE_FUNCTION
+double cbe_splitnorm_shat_from_r(double r)
+{
+    const double c = 0.79788456080286535588;
+    const double d = r - 1.0, den = (1.0-c*c)*d*d + r;
+    const double num = c*d*(-1.0+3.0*r-r*r) + 2.0*c*c*c*d*d*d;
+    return num/(den*sqrt(den));
+}
+
+KOKKOS_INLINE_FUNCTION
+double cbe_splitnorm_r_from_shat(double shat)
+{
+    if(shat == 0.0) return 1.0;
+    const double target=fabs(shat), c=0.79788456080286535588;
+    double ylo=0.0, yhi=16.0;
+    const double y0 = 2.5 * target / ((1.0 - target > 0.05) ? (1.0 - target) : 0.05);
+    double y = (y0 < yhi) ? y0 : yhi;
+    for(int it=0;it<16;it++) {
+        const double r=exp(y), d=r-1.0, den=(1.0-c*c)*d*d+r;
+        const double h=-1.0+3.0*r-r*r;
+        const double num=c*d*h+2.0*c*c*c*d*d*d;
+        const double val=num/(den*sqrt(den));
+        if(fabs(val-target)<1.0e-14) break;
+        if(val<target)ylo=y;else yhi=y;
+        const double dn=c*(h+d*(3.0-2.0*r))+6.0*c*c*c*d*d;
+        const double dd=2.0*(1.0-c*c)*d+1.0;
+        const double deriv=r*(dn*den-1.5*num*dd)/(den*den*sqrt(den));
+        const double d_safe = (deriv > MIN_REAL_NUMBER) ? deriv : MIN_REAL_NUMBER;
+        double yn=y-(val-target)/d_safe;
+        if(!(yn>ylo&&yn<yhi)||!isfinite(yn))yn=0.5*(ylo+yhi);
+        y=yn;
+    }
+    const double rp=exp(y);
+    return (shat>0.0)?rp:1.0/rp;
+}
+#endif
+
 /* One-sided face-frame moments m_k = int_{w'>0} w'^k g(w') dw', k=0..4, of the
  * skew face shape g centered at u_out with normal-stress speed c_x (= sqrt(3)
  * sigma_x). shp is the ARM-NATIVE skew dof:
  *   top-hat : shp = a in [-1,1]      linear tilt (rho/2c)(1+a x), x=(w'-w0')/c
- *   Gaussian: shp = shat             Gaussian * (1 + (shat/6) He3)
- * At shp=0 both reduce to the symmetric one-sided moments (so the skew deltas
+ *   Gaussian: shp = r=sigma_2/sigma_1 of the standardized split normal
+ * At a=0 or r=1 both reduce to the symmetric one-sided moments (so the skew deltas
  * in cbe_face_flux_scalars vanish analytically at q=0). No branching on the
  * support edges is needed -- the compact family's lo-clip and the Gaussian's
  * Q_n tail integrals cover the F0 / warm / vacuum cases continuously. */
@@ -616,33 +654,36 @@ void cbe_shape_onesided_moments(double rho, double u_out, double c_x, double shp
     static constexpr double Cbin[5][5] = {{1,0,0,0,0},{1,1,0,0,0},{1,2,1,0,0},
                                           {1,3,3,1,0},{1,4,6,4,1}};
 #if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
-    /* Hermite-3 tilt: R_j = Q_j + (shat/6)(Q_{j+3} - 3 Q_{j+1}); Q_n(t) =
-     * int_t^inf x^n phi dx, t = -u_out/sigma_x (face at w'=0). |t| is capped
-     * at 40: beyond that the tail is < 1e-340 (phi underflows to exactly 0 and
-     * the recursion returns the correct all-out / all-in limits), while an
-     * uncapped t from a near-cold sigma_x can overflow t^{n-1} into inf*0=NaN. */
-    double t = -u_out / sigma_x;
-    t = (t > 40.0) ? 40.0 : ((t < -40.0) ? -40.0 : t);
-    double Q[8];
-    const double phi_t = exp(-0.5 * t * t) / 2.5066282746310002;   /* /sqrt(2pi) */
-    Q[0] = 0.5 * erfc(t / 1.4142135623730951);
-    Q[1] = phi_t;
-    {
-        double tpow = t;                                /* t^{n-1}, iterated */
-        for(int n = 2; n < 8; n++) { Q[n] = tpow * phi_t + (n - 1) * Q[n - 2]; tpow *= t; }
+    const double r = (shp > 0.0) ? shp : 1.0;
+    if(r == 1.0) { /* exact symmetric-Gaussian fast path */
+        double t=-u_out/sigma_x; t=(t>40.0)?40.0:((t<-40.0)?-40.0:t);
+        double Q[5],tp=t; const double ph=exp(-0.5*t*t)/2.5066282746310002;
+        Q[0]=0.5*erfc(t/1.4142135623730951); Q[1]=ph;
+        for(int n=2;n<5;n++){Q[n]=tp*ph+(n-1)*Q[n-2];tp*=t;}
+        double sp[5];sp[0]=1.0;for(int j=1;j<5;j++)sp[j]=sp[j-1]*sigma_x;
+        for(int k=0;k<5;k++){double z=0.0,up=1.0;for(int j=k;j>=0;j--){z+=Cbin[k][j]*up*sp[j]*Q[j];up*=u_out;}m_out[k]=rho*z;}
+        return;
     }
-    double R[5];
-    for(int j = 0; j < 5; j++) R[j] = Q[j] + (shp / 6.0) * (Q[j + 3] - 3.0 * Q[j + 1]);
-    double sigpow[5]; sigpow[0] = 1.0;
-    for(int j = 1; j < 5; j++) sigpow[j] = sigpow[j - 1] * sigma_x;
-    for(int k = 0; k < 5; k++) {
-        double acc = 0.0, upow = 1.0;   /* u_out^{k-j} built downward */
-        for(int j = k; j >= 0; j--) {
-            acc += Cbin[k][j] * upow * sigpow[j] * R[j];
-            upow *= u_out;
-        }
-        m_out[k] = rho * acc;
+    const double c=0.79788456080286535588,d=r-1.0;
+    const double s1=1.0/sqrt((1.0-c*c)*d*d+r),s2=r*s1;
+    const double mode=u_out-c*sigma_x*(s2-s1);
+    double answer[5]={0,0,0,0,0};
+    for(int side=0;side<2;side++) {
+        const double ss=(side==0)?s1:s2,width=sigma_x*ss;
+        if(side==0 && !(mode>0.0))continue;
+        double edge=(side==0)?mode/width:((-mode/width>0.0)?-mode/width:0.0);
+        edge=(edge<40.0)?edge:40.0;
+        double Qe[5],Q0[5]={0.5,0.39894228040143267794,0.5,0.79788456080286535588,1.5};
+        const double ph=exp(-0.5*edge*edge)/2.5066282746310002;
+        Qe[0]=0.5*erfc(edge/1.4142135623730951);Qe[1]=ph;
+        double ep=edge;for(int n=2;n<5;n++){Qe[n]=ep*ph+(n-1)*Qe[n-2];ep*=edge;}
+        double wp[5];wp[0]=1.0;for(int j=1;j<5;j++)wp[j]=wp[j-1]*width;
+        for(int k=0;k<5;k++){double z=0.0,mp=1.0;for(int j=k;j>=0;j--){
+            const double I=(side==0)?(Q0[j]-Qe[j]):Qe[j];
+            z+=Cbin[k][j]*mp*wp[j]*((side==0&&(j&1))?-I:I);mp*=mode;}
+            answer[k]+=2.0*ss/(s1+s2)*z;}
     }
+    for(int k=0;k<5;k++)m_out[k]=rho*answer[k];
 #else
     /* Linear tilt: g dx = (1/2)(1 + a x) dx on x in [-1,1], w' = w0' + c x, with
      * c = sigma_x/sqrt(var_x), w0' = u_out - c a/3 (preserves mean = u_out).
