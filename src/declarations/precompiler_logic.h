@@ -203,10 +203,7 @@
 #if defined(CBE_INTEGRATOR_RADIATION) && !defined(CBE_INTEGRATOR)
 #error "CBE_INTEGRATOR_RADIATION requires CBE_INTEGRATOR."
 #endif
-#if defined(CBE_INTEGRATOR_RADIATION) && (defined(RT_M1) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_OTVET) || defined(RT_LOCALRAYGRID) || defined(RT_EVOLVE_INTENSITIES) || defined(RT_COMOVING))
-#error "CBE_INTEGRATOR_RADIATION is incompatible with every other radiation transport solver."
-#endif
-#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && (defined(HYDRO_SPH) || defined(GR_HYDRO))
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH) && (defined(HYDRO_SPH) || defined(GENERAL_RELATIVITY))
 #error "CBE_INTEGRATOR_ON_GAS_MESH requires Newtonian meshless finite-volume hydro."
 #endif
 #if defined(CBE_INTEGRATOR_DUST) && !defined(CBE_INTEGRATOR)
@@ -241,6 +238,9 @@
 #endif
 #if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_RADIATION_PARTICLETYPES)
 #define CBE_INTEGRATOR_RADIATION_PARTICLETYPES ((CBE_INTEGRATOR_PARTICLETYPES) & ~1)
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && ((CBE_INTEGRATOR_RADIATION_PARTICLETYPES & 1) != 0)
+#error "CBE_INTEGRATOR_RADIATION_PARTICLETYPES cannot place Type 0 gas on the radiation packet mesh."
 #endif
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
 #define CBE_INTEGRATOR_RAD_DOES_TYPE(t) (((CBE_INTEGRATOR_RADIATION_PARTICLETYPES) & (1 << (t))) != 0)
@@ -283,7 +283,7 @@
 #define CBE_INTEGRATOR_COLLISIONS
 #endif
 #endif
-#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS) && !defined(DM_SIDM)
+#if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(DM_SIDM)
 #define CBE_NEIGHBOUR_CORRIDOR /* CBEGrad's two passes and AGSForce share one ghost import and one neighbour list per subgroup (sidm/cbe_integrator_gradients.cc); SIDM types never carry CBE, so a DM_SIDM build keeps the separate searches */
 #endif
 /* CBE collision operators: each can be given a different numerical code to check against in the subroutines employing them */
@@ -332,13 +332,7 @@
 #endif
 #endif
 #else
-#if (BOX_SPATIAL_DIMENSION==1) || defined(ONEDIMS)
-#define CBE_INTEGRATOR_NMOMENTS 2
-#elif (BOX_SPATIAL_DIMENSION==2) || defined(TWODIMS)
-#define CBE_INTEGRATOR_NMOMENTS 3
-#else
-#define CBE_INTEGRATOR_NMOMENTS 4
-#endif
+#define CBE_INTEGRATOR_NMOMENTS (BOX_SPATIAL_DIMENSION + 1)
 #endif
 #define CBE_COST_TRACE_W2   1
 #define CBE_ASSIGN_GREEDY   0
@@ -766,6 +760,10 @@
 #define RT_REPROCESS_INJECTED_PHOTONS
 #define RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
 #endif // closes SINGLE_STAR_RT_DEFAULTS
+
+#if defined(CBE_INTEGRATOR_RADIATION) && (defined(RT_M1) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_OTVET) || defined(RT_LOCALRAYGRID) || defined(RT_EVOLVE_INTENSITIES) || defined(RT_COMOVING))
+#error "CBE_INTEGRATOR_RADIATION is incompatible with every other radiation transport solver."
+#endif
 
 #if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY) && !defined(RT_INFRARED) && !defined(SELFGRAVITY_OFF)) /* the column densities come from the gravity tree walk */
 #define RT_USE_TREECOL_FOR_NH 6 /* This gives a better approximation for column density than the usual scale-length estimator, but is overkill for typical 1e-3msun-resolving simulations that only marginally resolve the opacity limit. Enable for high (<1e-5msun) resolution sims */

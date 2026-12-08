@@ -36,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
 #include <map>
 #include <vector>
 #include <Kokkos_Core.hpp>
@@ -429,7 +430,7 @@ const nlr_external_csr *cbe_corridor_list(int subgroup)
  * Called from core/accel.cc in the pre-force phase, paralleling
  * DMGrad_gradient_calc.
  * ========================================================================== */
-void CBEGrad_gradient_calc(void)
+static void cbe_massive_gradient_calc(void)
 {
     cpu_charge(CPU_MISC, measure_time());
     const double t00 = my_second();  const double child0_span = CPU_ChildCharged;
@@ -443,6 +444,10 @@ void CBEGrad_gradient_calc(void)
 #else
     AgsForcePartition part;
     ags_force_partition_actives(part);
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    for(std::vector<int> &rows : part.actives)
+        rows.erase(std::remove_if(rows.begin(),rows.end(),[](int i){return !CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type);}),rows.end());
 #endif
     if(part.masks.empty()) {
         { const double t_end = my_second();
@@ -507,12 +512,14 @@ void CBEGrad_gradient_calc(void)
           cpu_chain_sync(t_end); }
 }
 
-#else /* CBE_INTEGRATOR_RAD_OWN_MESH without massive own mesh */
-bool CBEGradSpec::is_active(int i) {return CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)&&P[i].TimeBin>=0&&P[i].Mass>0&&P[i].AGS_KernelRadius>0;}
-double CBEGradSpec::search_radius(const neighbor_loop_args&,int,int i){return P[i].AGS_KernelRadius;}
-CBEGradSpec::CallScalars CBEGradSpec::populate_call_scalars(const neighbor_loop_args&a){CallScalars s;s.common=nlr_common_scalars_from_all();s.pass=static_cast<const Aux*>(a.aux)->pass;return s;}
-void CBEGradSpec::populate_device_context(const neighbor_loop_args&a,DeviceContext&c){c.scratch=static_cast<const Aux*>(a.aux)->scratch;}
-void CBEGradSpec::apply_active_writeback(const neighbor_loop_args&a,int,int i,const AccumData&o)
+#endif /* CBE_INTEGRATOR_OWN_MESH */
+
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+bool CBERadGradSpec::is_active(int i) {return CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)&&P[i].TimeBin>=0&&P[i].Mass>0&&P[i].AGS_KernelRadius>0;}
+double CBERadGradSpec::search_radius(const neighbor_loop_args&,int,int i){return P[i].AGS_KernelRadius;}
+CBERadGradSpec::CallScalars CBERadGradSpec::populate_call_scalars(const neighbor_loop_args&a){CallScalars s;s.common=nlr_common_scalars_from_all();s.pass=static_cast<const Aux*>(a.aux)->pass;return s;}
+void CBERadGradSpec::populate_device_context(const neighbor_loop_args&a,DeviceContext&c){c.scratch=static_cast<const Aux*>(a.aux)->scratch;}
+void CBERadGradSpec::apply_active_writeback(const neighbor_loop_args&a,int,int i,const AccumData&o)
 {
     CbeRadPacketScratch &s=static_cast<const Aux*>(a.aux)->scratch[i];const int pass=static_cast<const Aux*>(a.aux)->pass;
     if(pass==0){double M[3][3],Mi[3][3];for(int x=0;x<3;x++)for(int y=0;y<3;y++)M[x][y]=o.M[x][y];bool ok=false;double tr=(M[0][0]+M[1][1]+M[2][2])/3,reg=1.05*tr/(10*CONDITION_NUMBER_DANGER);for(int it=0;it<50;it++){const double c=matrix_invert_ndims(M,Mi);ok=isfinite(c)&&c<10*CONDITION_NUMBER_DANGER;if(ok)break;for(int d=0;d<3;d++)M[d][d]+=DMAX(reg,MIN_REAL_NUMBER);reg*=1.2;}for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)for(int k=0;k<9;k++)for(int d=0;d<3;d++){double g=0;if(ok)for(int e=0;e<3;e++)g+=Mi[d][e]*o.B[f][m][k][e];s.grad[f][m][k][d]=(float)(isfinite(g)?g:0);}
@@ -525,10 +532,20 @@ void CBEGradSpec::apply_active_writeback(const neighbor_loop_args&a,int,int i,co
 #endif
         }}
 }
+static void cbe_rad_packet_gradient_calc(void)
+{
+    CbeRadPacketScratch *scratch=cbe_rad_packet_scratch_host();if(!scratch)return;int *list=nullptr,n=0;if(!nlr_build_active_list(CBERadGradSpec::is_active,&list,&n,"cbe_rad_grad_active"))return;
+    for(int pass=0;pass<2;pass++){CBERadGradSpec::Aux aux{pass,scratch};neighbor_loop_args args=nlr_default_args();args.active_list=list;args.num_active=n;args.aux=&aux;args.neighbor_type_mask_override=CBE_INTEGRATOR_RADIATION_PARTICLETYPES;run_neighbor_loop<CBERadGradSpec>(args);}nlr_free_active_list(list);
+}
+#endif /* CBE_INTEGRATOR_RAD_OWN_MESH */
+
 void CBEGrad_gradient_calc(void)
 {
-    CbeRadPacketScratch *scratch=cbe_rad_packet_scratch_host();if(!scratch)return;int *list=nullptr,n=0;if(!nlr_build_active_list(CBEGradSpec::is_active,&list,&n,"cbe_rad_grad_active"))return;
-    for(int pass=0;pass<2;pass++){CBEGradSpec::Aux aux{pass,scratch};neighbor_loop_args args=nlr_default_args();args.active_list=list;args.num_active=n;args.aux=&aux;args.neighbor_type_mask_override=CBE_INTEGRATOR_RADIATION_PARTICLETYPES;run_neighbor_loop<CBEGradSpec>(args);}ghost_refresh_values_compact(cbe_rad_scratch_record_ptr());nlr_free_active_list(list);
+#ifdef CBE_INTEGRATOR_OWN_MESH
+    cbe_massive_gradient_calc();
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    cbe_rad_packet_gradient_calc();
+#endif
 }
-#endif /* carrier */
 #endif /* WITHGRADIENTS && either CBE carrier */

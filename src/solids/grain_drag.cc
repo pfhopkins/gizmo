@@ -28,6 +28,9 @@
 #include "../gravity/ags_functions.h"
 #include "grain_helper_functions.h"
 #include "grain_physics_functions.h"
+#ifdef DO_FLUID_DRAG_CALCULATION_WITHBFIELDS
+#include "grain_charge_functions.h"
+#endif
 #ifdef CBE_INTEGRATOR_DUST
 #include "../sidm/cbe_integrator_functions.h"
 #endif
@@ -157,11 +160,6 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
             cbe_absolute_to_relative_row(mass,p,T,Q,new_frame,pp[idx].CBE_basis_moments[b]);
             for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++)
                 pp[idx].CBE_basis_moments_pred[b][m]=pp[idx].CBE_basis_moments[b][m];
-            double rate_m,rate_p[3],rate_T[3][3],rate_Q[3];
-            cbe_relative_row_to_absolute(pp[idx].CBE_basis_moments_dt[b],old_frame,
-                                         &rate_m,rate_p,rate_T,rate_Q);
-            cbe_absolute_to_relative_row(rate_m,rate_p,rate_T,rate_Q,new_frame,
-                                         pp[idx].CBE_basis_moments_dt[b]);
         }
         for(int k=0;k<3;k++) {
             const double delta_p=dust_momentum_after[k]-dust_momentum_before[k];
@@ -176,14 +174,13 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
         pp[idx].Grain_DeltaInternalEnergyDrag=drag_heat;
 #endif
 #ifdef GRAIN_EVOLUTION
-        if(dt>0) grain_evolution_local_step(idx,pp,dt,cbe_rms_slip_phys);
+        if(dt>0) grain_evolution_local_step(idx,pp,dt,cbe_rms_slip_phys,true);
         if(mass_before_evolution>0 && pp[idx].Mass!=mass_before_evolution) {
             const double scale=pp[idx].Mass/mass_before_evolution;
             for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++)
                 for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++) {
                     pp[idx].CBE_basis_moments[b][m]*=scale;
                     pp[idx].CBE_basis_moments_pred[b][m]*=scale;
-                    pp[idx].CBE_basis_moments_dt[b][m]*=scale;
                 }
         }
 #endif
@@ -232,7 +229,13 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
         {
             double grain_charge_cinv = 0;
 #if defined(GRAIN_FLUID) || defined(HYDRO_MULTIFLUID_DUST_DRAG) /* below block calculates grain-gas drag, only makes sense for dust modules specifically */
+#ifdef GRAIN_FLUID
             grain_charge_cinv = grain_dynamics_charge_to_mass(R_grain_cgs, cs, gamma_eff);
+#else
+            grain_charge_cinv = grain_charge_to_mass_code(
+                grain_charge_dynamics_fit(R_grain_cgs, cs, gamma_eff),
+                R_grain_cgs, grain_rho_cgs);
+#endif
 #endif
             /* this part defines the non-relativistic Boris integrator */
             Vec3<double> bhat, efield={}; double bmag=0, efield_coeff=0;

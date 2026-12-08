@@ -239,11 +239,13 @@ void rt_source_injection_fill_local(int i,
     int active_check = rt_get_source_luminosity(i, 0, lum, P_host, CellP_host);
 
     double dt = 1.;
-#if defined(RT_INJECT_PHOTONS_DISCRETELY)
+#if defined(RT_INJECT_PHOTONS_DISCRETELY) || (defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(CBE_INTEGRATOR_ON_GAS_MESH))
     dt = get_particle_feedback_timestep_in_physical(i, P_host);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
     if (P_host[i].Type == 5) { dt = P_host[i].dt_since_last_gas_search; }
 #endif
+#endif
+#if defined(RT_INJECT_PHOTONS_DISCRETELY)
 #if defined(RT_EVOLVE_FLUX)
     for (int k = 0; k < 3; k++) {
         if (P_host[i].Type == 0) { loc->Vel[k] = CellP_host[i].VelPred[k]; }
@@ -411,7 +413,9 @@ void RtSrcInjectionSpec::ghost_writeback_begin(const neighbor_loop_args& /*args*
 void RtSrcInjectionSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                                const NeighborLoopPlan& /*plan*/)
 {
+#ifdef CBE_INTEGRATOR_RADIATION
     Kokkos::fence();
+#endif
     ghost_writeback_end_bundle(rtsrcinjection_ghost_writeback_bundle_ptr());
 }
 

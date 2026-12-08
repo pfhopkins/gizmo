@@ -4179,7 +4179,9 @@ struct LETPatchHeader {
 static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableView &tables, std::vector<struct LETNodeWire> &out)
 {
     if(P[p_idx].Ti_current > All.Ti_Current) {return 0;}
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
     const int pa_gravitates = (P[p_idx].GravitatingMass() > 0);
+#endif
     moment_particle_src<MyFloat> src;
     let_fill_particle_src(p_idx, &src);
     if(P[p_idx].Ti_current < All.Ti_Current)
@@ -4189,7 +4191,11 @@ static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableVi
         struct particle_motion_prediction motion(P, CellP, p_idx);
         predict_particle_motion(motion, All.Ti_Current, &tables);
         for(int k = 0; k < 3; k++) {src.pos[k] = motion.pos_[k]; src.vel[k] = motion.vel_[k];}
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
         src.mass = pa_gravitates ? motion.mass_ : 0.0;
+#else
+        src.mass = motion.mass_;
+#endif
     }
     struct LETNodeWire w;
     let_emit_particle_leaf_from_src(p_idx, &src, LET_WIRE_EXIT, &w);

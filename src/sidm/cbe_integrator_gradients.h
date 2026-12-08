@@ -81,6 +81,10 @@ int AGSForce_isactive(int i);   /* forward decl; defined in gravity/ags_force_lo
  * (guarded) in core/proto.h. */
 void CBEGrad_gradient_calc(void);
 
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+#include "../radiation/cbe_rad_packet_loop.h"
+#endif
+
 #ifdef CBE_INTEGRATOR_OWN_MESH
 
 /* ============================================================================
@@ -810,9 +814,11 @@ struct CBEGradSpec {
     }
 };
 
-#else /* radiation-only packet gradients: ephemeral sidecar, never P[] */
-#include "../radiation/cbe_rad_packet_loop.h"
-struct CBEGradSpec {
+#endif /* CBE_INTEGRATOR_OWN_MESH */
+
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+/* Packet gradients use an ephemeral sidecar, never P[]. */
+struct CBERadGradSpec {
     static constexpr const char *loop_name="cbe_rad_gradients";
     static constexpr bool writeback_writes_only_own_particle=true;
     static constexpr ModeBEvalOMP modeb_eval_omp=ModeBEvalOMP::BitwiseReadonly;
@@ -857,10 +863,15 @@ struct CBEGradSpec {
 #endif
     }
 };
-#endif /* carrier */
+#endif /* CBE_INTEGRATOR_RAD_OWN_MESH */
 
 /* Toplevel runner instantiation. Non-iterative form — paralleling DMGrad. */
+#ifdef CBE_INTEGRATOR_OWN_MESH
 extern template void run_neighbor_loop<CBEGradSpec>(const neighbor_loop_args&);
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+extern template void run_neighbor_loop<CBERadGradSpec>(const neighbor_loop_args&);
+#endif
 
 #endif /* WITHGRADIENTS && either CBE carrier */
 #endif /* CBE_INTEGRATOR_GRADIENTS_H */

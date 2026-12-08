@@ -11,9 +11,11 @@
 /* Ephemeral, non-restart packet state.  It is allocated outside P[] for the
  * synchronous ambient/gradient/force/material span in accel.cc. */
 struct CbeRadPacketScratch {
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
     float grad[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9][3];
 #ifdef RT_INFRARED
     float grad_s[CBE_INTEGRATOR_NBASIS][3];
+#endif
 #endif
     double Z,rho,v_gas[3],T_gas,T_dust,chi_a[N_RT_FREQ_BINS],chi_s[N_RT_FREQ_BINS];
     double return_energy,return_momentum[3];

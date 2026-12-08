@@ -857,8 +857,12 @@ gpu_grav_particle_source_at(struct particle_data *P_dev, struct gas_cell_data *C
     struct particle_motion_prediction motion(P_dev, CellP_dev, no);
     predict_particle_motion(motion, ti, &tables);
     out.pos = motion.pos_; out.vel = motion.vel_;
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
     const volatile int source_gravitates = P_dev[no].GravitatingMass() > 0;
     out.mass = source_gravitates ? motion.mass_ : 0.0;
+#else
+    out.mass = motion.mass_;
+#endif
     return out;
 }
 

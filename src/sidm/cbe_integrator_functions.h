@@ -2708,6 +2708,28 @@ void cbe_zero_gas_cell_state(struct gas_cell_data &cell)
         for(int kd = 0; kd < 3; kd++) cell.Gradients_CBE_prev_rho[kb][kd] = 0;
 #endif
     }
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+            for(int km=0;km<9;km++) {
+                cell.CBE_Rad_moments[kf][kb][km]=0;
+                cell.CBE_Rad_moments_pred[kf][kb][km]=0;
+                cell.CBE_Rad_moments_dt[kf][kb][km]=0;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+                for(int kd=0;kd<3;kd++) cell.CBE_Rad_gradients[kf][kb][km][kd]=0;
+#endif
+            }
+#ifdef RT_INFRARED
+    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+        cell.CBE_Rad_IR_S[kb]=0;
+        cell.CBE_Rad_IR_S_pred[kb]=0;
+        cell.CBE_Rad_IR_S_dt[kb]=0;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        for(int kd=0;kd<3;kd++) cell.CBE_Rad_IR_S_gradients[kb][kd]=0;
+#endif
+    }
+#endif
+#endif
 }
 
 KOKKOS_INLINE_FUNCTION

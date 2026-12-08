@@ -900,7 +900,7 @@ int split_particle_i(int i, int n_particles_split, double r_near)
             }
         }
 #ifdef RT_INFRARED
-        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[j].CBE_Rad_IR_S[kb]=mass_of_new_particle*CellP[i].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S[kb]-=CellP[j].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_pred[kb]=CellP[j].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S_pred[kb]=CellP[i].CBE_Rad_IR_S[kb]; }
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[j].CBE_Rad_IR_S[kb]=mass_of_new_particle*CellP[i].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S[kb]-=CellP[j].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_pred[kb]=CellP[j].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S_pred[kb]=CellP[i].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_dt[kb]=mass_of_new_particle*CellP[i].CBE_Rad_IR_S_dt[kb]; CellP[i].CBE_Rad_IR_S_dt[kb]-=CellP[j].CBE_Rad_IR_S_dt[kb]; }
 #endif
         cbe_rad_publish_bridge(i,P,CellP); cbe_rad_publish_bridge(j,P,CellP);
 #endif
@@ -929,10 +929,12 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
             int k_dir; k_dir=0;
+#if !(defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
             CellP[j].Rad_E_gamma[k] = mass_of_new_particle * CellP[i].Rad_E_gamma[k]; CellP[i].Rad_E_gamma[k] -= CellP[j].Rad_E_gamma[k];
 #if defined(RT_EVOLVE_ENERGY)
             CellP[j].Rad_E_gamma_Pred[k] = mass_of_new_particle * CellP[i].Rad_E_gamma_Pred[k]; CellP[i].Rad_E_gamma_Pred[k] -= CellP[j].Rad_E_gamma_Pred[k];
             CellP[j].Dt_Rad_E_gamma[k] = mass_of_new_particle * CellP[i].Dt_Rad_E_gamma[k]; CellP[i].Dt_Rad_E_gamma[k] -= CellP[j].Dt_Rad_E_gamma[k];
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
             for(k_dir=0;k_dir<3;k_dir++)
@@ -1518,10 +1520,12 @@ int merge_particles_ij(int i, int j, double target_share)
     for(k=0;k<N_RT_FREQ_BINS;k++)
     {
         CellP[j].ET[k] = wt_j * CellP[j].ET[k] + wt_i * CellP[i].ET[k];
+#if !(defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
         CellP[j].Rad_E_gamma[k] = CellP[j].Rad_E_gamma[k] + CellP[i].Rad_E_gamma[k]; /* this is a photon number, so its conserved (we simply add) */
 #if defined(RT_EVOLVE_ENERGY)
         CellP[j].Rad_E_gamma_Pred[k] = CellP[j].Rad_E_gamma_Pred[k] + CellP[i].Rad_E_gamma_Pred[k];
         CellP[j].Dt_Rad_E_gamma[k] = CellP[j].Dt_Rad_E_gamma[k] + CellP[i].Dt_Rad_E_gamma[k];
+#endif
 #endif
 #if defined(RT_EVOLVE_FLUX)
         for(k_dir=0;k_dir<3;k_dir++)
@@ -1672,7 +1676,7 @@ int merge_particles_ij(int i, int j, double target_share)
         cbe_rad_repair_row(row); for(int km=0;km<9;km++) CellP[j].CBE_Rad_moments[kf][kb][km]=CellP[j].CBE_Rad_moments_pred[kf][kb][km]=row[km];
     }
 #ifdef RT_INFRARED
-    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[j].CBE_Rad_IR_S[kb]+=CellP[i].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_pred[kb]=CellP[j].CBE_Rad_IR_S[kb]; }
+    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[j].CBE_Rad_IR_S[kb]+=CellP[i].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_pred[kb]=CellP[j].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_dt[kb]+=CellP[i].CBE_Rad_IR_S_dt[kb]; }
 #endif
     cbe_rad_publish_bridge(j,P,CellP);
 #endif

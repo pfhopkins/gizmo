@@ -408,6 +408,9 @@ static void ags_force_run_partition(AgsForcePartition &part, int via_corridor)
                                ? active_list_concat.data() : nullptr;
     args.num_active          = total_active_local;
     args.aux                 = &aux;
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    args.extra_ghost_record  = cbe_rad_scratch_record_ptr();
+#endif
     args.num_subgroups       = (int)subgroups.size();
     args.subgroups           = subgroups.data();
     args.ghost_safety_factor = gizmo_ghost_safety_factor();

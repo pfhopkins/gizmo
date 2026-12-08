@@ -30,7 +30,7 @@
 #ifndef GRAIN_CHARGE_FUNCTIONS_H
 #define GRAIN_CHARGE_FUNCTIONS_H
 
-#if defined(GRAIN_LORENTZFORCE) || defined(MHD_NON_IDEAL) || (defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (4|8)))
+#if defined(GRAIN_LORENTZFORCE) || defined(MHD_NON_IDEAL) || defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS) || (defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (4|8)))
 
 KOKKOS_INLINE_FUNCTION
 double grain_charge_dynamics_fit(double grain_radius_cgs, double sound_speed_code,
@@ -60,6 +60,7 @@ double grain_charge_to_mass_code(double charge_e, double grain_radius_cgs,
     return charge_e * units / grain_mass_code;
 }
 
+#ifdef GRAIN_FLUID
 KOKKOS_INLINE_FUNCTION
 double grain_dynamics_charge_to_mass(double grain_radius_cgs, double sound_speed_code,
                                      double gamma_eff)
@@ -77,6 +78,7 @@ double grain_dynamics_charge_to_mass(double grain_radius_cgs, double sound_speed
 #endif
     return q_over_m;
 }
+#endif
 
 /* --------------------------------------------------------------------------
  * Equilibrium grain charge Z (signed, in units of e). Lifted from the inline
