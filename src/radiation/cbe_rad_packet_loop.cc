@@ -27,7 +27,11 @@ CbeRadPacketScratch *cbe_rad_packet_scratch_host(void) {return s_packet_scratch;
 int cbe_rad_packet_scratch_capacity(void) {return s_packet_capacity;}
 static void cbe_rad_scratch_pack(int i,char *dst){CbeRadPacketScratch z{};const CbeRadPacketScratch *s=cbe_rad_packet_scratch_host();memcpy(dst,(s&&i<cbe_rad_packet_scratch_capacity())?&s[i]:&z,sizeof(z));}
 static void cbe_rad_scratch_unpack(int i,const char *src){CbeRadPacketScratch *s=cbe_rad_packet_scratch_host();if(s&&i<cbe_rad_packet_scratch_capacity())memcpy(&s[i],src,sizeof(*s));}
-extern const ghost_compact_record cbe_rad_scratch_record={sizeof(CbeRadPacketScratch),cbe_rad_scratch_pack,cbe_rad_scratch_unpack};
+const struct ghost_compact_record *cbe_rad_scratch_record_ptr(void)
+{
+    static const struct ghost_compact_record rec={sizeof(CbeRadPacketScratch),cbe_rad_scratch_pack,cbe_rad_scratch_unpack};
+    return &rec;
+}
 
 #ifdef RT_SOURCE_INJECTION
 bool CbeRadSourceNormSpec::is_active(int i){return P[i].Type!=0&&((1<<P[i].Type)&RT_SOURCES)&&P[i].Mass>0&&P[i].KernelRadius>0&&P[i].TimeBin>=0;}
@@ -70,7 +74,7 @@ void cbe_rad_packet_ambient_gather(void)
         CbeRadAmbientGatherSpec::Aux aux{s_packet_scratch}; neighbor_loop_args args=nlr_default_args();args.active_list=list;args.num_active=n;args.aux=&aux;
         run_neighbor_loop<CbeRadAmbientGatherSpec>(args);nlr_free_active_list(list);
     }
-    ghost_refresh_values_compact(&cbe_rad_scratch_record);
+    ghost_refresh_values_compact(cbe_rad_scratch_record_ptr());
 }
 
 void cbe_rad_packet_material_update_and_return(void)

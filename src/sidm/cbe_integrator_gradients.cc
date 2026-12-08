@@ -528,7 +528,7 @@ void CBEGradSpec::apply_active_writeback(const neighbor_loop_args&a,int,int i,co
 void CBEGrad_gradient_calc(void)
 {
     CbeRadPacketScratch *scratch=cbe_rad_packet_scratch_host();if(!scratch)return;int *list=nullptr,n=0;if(!nlr_build_active_list(CBEGradSpec::is_active,&list,&n,"cbe_rad_grad_active"))return;
-    for(int pass=0;pass<2;pass++){CBEGradSpec::Aux aux{pass,scratch};neighbor_loop_args args=nlr_default_args();args.active_list=list;args.num_active=n;args.aux=&aux;args.neighbor_type_mask_override=CBE_INTEGRATOR_RADIATION_PARTICLETYPES;run_neighbor_loop<CBEGradSpec>(args);}ghost_refresh_values_compact(&cbe_rad_scratch_record);nlr_free_active_list(list);
+    for(int pass=0;pass<2;pass++){CBEGradSpec::Aux aux{pass,scratch};neighbor_loop_args args=nlr_default_args();args.active_list=list;args.num_active=n;args.aux=&aux;args.neighbor_type_mask_override=CBE_INTEGRATOR_RADIATION_PARTICLETYPES;run_neighbor_loop<CBEGradSpec>(args);}ghost_refresh_values_compact(cbe_rad_scratch_record_ptr());nlr_free_active_list(list);
 }
 #endif /* carrier */
 #endif /* WITHGRADIENTS && either CBE carrier */

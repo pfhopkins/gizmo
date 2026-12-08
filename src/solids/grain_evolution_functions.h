@@ -43,7 +43,6 @@
 #ifdef GRAIN_EVOLUTION
 
 #include <math.h>
-#include <Kokkos_Core.hpp>
 
 #include "../declarations/allvars.h"
 #include "grain_collisional_outcomes.h"
@@ -125,6 +124,7 @@ GrainEvolutionCollisionResult grain_evolution_collision_outcome(double a_1_cm,
     return result;
 }
 
+#ifdef KOKKOS_VERSION
 template <typename LocalT, typename OutT>
 KOKKOS_INLINE_FUNCTION
 void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particle_data *P, const Vec3<double> &dv, OutT &out)
@@ -245,6 +245,7 @@ void grain_evolution_consume_claimed(const LocalT &local, struct particle_data &
     Kokkos::atomic_store(&Pj.Grain_CoagClaim, (MyIDType)0);
 }
 #endif
+#endif /* KOKKOS_VERSION */
 #endif
 
 #if (GRAIN_EVOLUTION & (8|16))
