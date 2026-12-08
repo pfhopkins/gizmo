@@ -3,7 +3,6 @@
 import platform
 import shlex
 import subprocess
-import sys
 from os import system, environ, path, chdir, cpu_count, remove, makedirs
 from urllib.error import HTTPError, URLError
 from urllib.request import urlretrieve
@@ -440,21 +439,6 @@ def get_cooling_tables(test_directory="."):
         # look for data/cooling/TREECOOL under the test dir.
         treecool_src = path.join(REPO_ROOT, "data", "cooling", "TREECOOL")
         system(f"cp {treecool_src} {test_directory}")
-
-
-def get_stellar_evolution_tables() -> dict:
-    """Install the stella-tables tables once with scripts/get_stella_tables.sh (the newest commit of stella-tables main, no
-    pinned commit) into its default install, or into GIZMO_STELLA_TABLES_DIR when that is set, and return the parameter value
-    pointing at them. An install is reused as it is; the code checks the files against the hashes their install recorded. The
-    script runs with this interpreter as PYTHON (it has numpy and h5py, which the harness needs anyway)."""
-    repo_root = path.dirname(path.dirname(path.dirname(path.dirname(path.abspath(__file__)))))
-    own = environ.get("GIZMO_STELLA_TABLES_DIR")
-    cmd = ["bash", path.join(repo_root, "scripts", "get_stella_tables.sh")] + ([own] if own else [])
-    out = subprocess.run(cmd, capture_output=True, text=True, env={**environ, "PYTHON": environ.get("PYTHON", sys.executable)})
-    if out.returncode != 0:
-        raise RuntimeError(f"get_stella_tables.sh failed:\n{out.stdout}\n{out.stderr}")
-    line = [l for l in out.stdout.splitlines() if l.startswith("parameter file: StellarTablesFile ")][-1]
-    return {"StellarTablesFile": line.split()[3]}
 
 
 def write_params_with_overrides(paramsfile: str, overrides: dict) -> str:

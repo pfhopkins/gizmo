@@ -39,7 +39,7 @@
  * it allows the introduction of new global variables in a simple way. The only thing to do is to introduce
  * them into this structure.
  */
-#include "../galaxy_sf/stellar_evolution_tables.h" /* struct StellarTablesView */
+#include "../galaxy_sf/stellar_tables_view.h" /* struct StellarTablesView */
 struct global_data_all_processes
 {
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES

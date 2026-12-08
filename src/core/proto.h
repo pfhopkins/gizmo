@@ -1487,6 +1487,11 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
 void        gizmo_collect_controlled_stop(void);
 int         gizmo_poll_controlled_stop(void);   /* collect + return global code; for top-level poll points */
 void        gizmo_exit_bad_stop_if_requested(const char *poll_site);  /* collect + graceful finalize+exit if any rank flagged; barrier-equivalent sync */
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+void stellar_evolution_tables_init(void);  /* start-up check of the installed tables (rank 0) */
+void stellar_evolution_tables_load(void);  /* collective: read on rank 0, shared per node, device copy */
+void stellar_evolution_tables_free(void);  /* collective: device copies and the node-shared window; idempotent */
+#endif
 int         gizmo_controlled_stop_code(void);
 const char *gizmo_controlled_stop_local_reason(void);
 /* Asking the working memory pool whether something will fit, before trying to take it.

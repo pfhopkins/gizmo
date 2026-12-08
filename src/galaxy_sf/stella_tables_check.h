@@ -1,6 +1,6 @@
 /* Copyright (c) 2026 Ulrich Steinwandel
  * Author: Ulrich Steinwandel (uli@mpa-garching.mpg.de) */
-/* Startup record and check of the installed Stella tables (no pinned version): each file is checked against the hash its
+/* Startup record and check of the installed Stella tables: each file is checked against the hash its
  * install recorded (stella_tables.stamp next to the resolved file) and the stella-tables commit of that install is printed.
  * Hash definition as scripts/stella_tables_hash.py: HDF5 = sha256 over the datasets sorted by path (path, zero byte,
  * native-order data); other files = sha256 of the bytes. Tables come from scripts/get_stella_tables.sh; never fetched here. */
@@ -15,15 +15,6 @@
 #include <vector>
 #include <algorithm>
 #include <hdf5.h>
-
-/* empty or SET_ME: the run-directory link tables/ (tables[/file]), as the Stella params set it. The paths come from the parameter
-   file only; the binary reads no environment variable for them (as stella_dev's binary) */
-static inline void stella_tables_default_path(char *dst, size_t n, const char *tag, const char *file)
-{
-    if(*dst && strcmp(dst, "SET_ME")) {return;}
-    snprintf(dst, n, "tables%s%s", *file ? "/" : "", file);
-    printf("%-50s%s (not set: the run-directory link tables/ to the stella-tables install)\n", tag, dst);
-}
 
 struct StellaSha256 {
     uint32_t h[8]; uint64_t len; unsigned char buf[64]; size_t nbuf;
@@ -72,14 +63,21 @@ struct StellaSha256 {
     }
 };
 
+/* every dataset reached by a hard link (the tables have one link per object), found with H5Lvisit (HDF5 >= 1.8) */
 #if H5_VERSION_GE(1, 12, 0)
-typedef H5O_info2_t stella_h5o_info_t;
+typedef H5L_info2_t stella_h5l_info_t;
+#define STELLA_H5LVISIT H5Lvisit2
 #else
-typedef H5O_info_t stella_h5o_info_t;
+typedef H5L_info_t stella_h5l_info_t;
+#define STELLA_H5LVISIT H5Lvisit
 #endif
-static inline herr_t stella_tables_collect_dataset(hid_t, const char *name, const stella_h5o_info_t *info, void *out)
+static inline herr_t stella_tables_collect_dataset(hid_t g, const char *name, const stella_h5l_info_t *info, void *out)
 {
-    if(info->type == H5O_TYPE_DATASET) {((std::vector<std::string> *)out)->push_back(name);}
+    if(info->type != H5L_TYPE_HARD) {return 0;}
+    hid_t o = H5Oopen(g, name, H5P_DEFAULT);
+    if(o < 0) {return -1;}
+    if(H5Iget_type(o) == H5I_DATASET) {((std::vector<std::string> *)out)->push_back(name);}
+    H5Oclose(o);
     return 0;
 }
 
@@ -92,18 +90,27 @@ static inline std::string stella_tables_hash(const char *path)
         hid_t f = H5Fopen(path, H5F_ACC_RDONLY, H5P_DEFAULT);
         if(f < 0) {return "";}
         std::vector<std::string> names;
-#if H5_VERSION_GE(1, 12, 0)
-        H5Ovisit3(f, H5_INDEX_NAME, H5_ITER_INC, stella_tables_collect_dataset, &names, H5O_INFO_BASIC);
-#else
-        H5Ovisit1(f, H5_INDEX_NAME, H5_ITER_INC, stella_tables_collect_dataset, &names);
-#endif
+        if(STELLA_H5LVISIT(f, H5_INDEX_NAME, H5_ITER_INC, stella_tables_collect_dataset, &names) < 0) {H5Fclose(f); return "";}
         std::sort(names.begin(), names.end());
         std::vector<char> data;
         for(const std::string &name : names) {
-            hid_t d = H5Dopen2(f, name.c_str(), H5P_DEFAULT), t = H5Dget_type(d), nt = H5Tget_native_type(t, H5T_DIR_ASCEND), sp = H5Dget_space(d);
-            data.resize((size_t)H5Sget_simple_extent_npoints(sp) * H5Tget_size(nt));
-            herr_t rc = data.empty() ? 0 : H5Dread(d, nt, H5S_ALL, H5S_ALL, H5P_DEFAULT, data.data());
-            H5Sclose(sp); H5Tclose(nt); H5Tclose(t); H5Dclose(d);
+            /* every handle checked: a damaged file gives "" (a failed check), never an exception on rank 0 alone */
+            hid_t d = H5Dopen2(f, name.c_str(), H5P_DEFAULT);
+            hid_t t = (d >= 0) ? H5Dget_type(d) : -1;
+            hid_t nt = (t >= 0) ? H5Tget_native_type(t, H5T_DIR_ASCEND) : -1;
+            hid_t sp = (d >= 0) ? H5Dget_space(d) : -1;
+            hssize_t npts = (sp >= 0) ? H5Sget_simple_extent_npoints(sp) : -1;
+            size_t esz = (nt >= 0) ? H5Tget_size(nt) : 0;
+            const bool ok = (d >= 0 && t >= 0 && nt >= 0 && sp >= 0 && npts >= 0 && esz > 0 && (size_t)npts <= ((size_t)1 << 40) / esz);
+            herr_t rc = -1;
+            if(ok) {
+                try {data.resize((size_t)npts * esz);} catch(...) {data.clear(); npts = -1;}
+                if(npts >= 0) {rc = data.empty() ? 0 : H5Dread(d, nt, H5S_ALL, H5S_ALL, H5P_DEFAULT, data.data());}
+            }
+            if(sp >= 0) {H5Sclose(sp);}
+            if(nt >= 0) {H5Tclose(nt);}
+            if(t >= 0) {H5Tclose(t);}
+            if(d >= 0) {H5Dclose(d);}
             if(rc < 0) {H5Fclose(f); return "";}
             sh.update(name.c_str(), name.size() + 1); sh.update(data.data(), data.size());
         }
@@ -136,7 +143,7 @@ static inline bool stella_tables_stamp(const char *path, const char *base, std::
     return true;
 }
 
-/* root attribute build_environment of an HDF5 table (the stella-tables build environment, STL-535); "" if absent */
+/* root attribute build_environment of an HDF5 table (the stella-tables build environment); "" if absent */
 static inline std::string stella_tables_build_env(const char *path)
 {
     std::string out;
@@ -171,6 +178,7 @@ static inline int stella_tables_verify(const std::vector<std::string> &paths)
         std::string got = stella_tables_hash(p.c_str()), commit, want;
         bool hashes = false, st = stella_tables_stamp(p.c_str(), base, commit, want, hashes);
         if(got.empty()) {printf("STELLA TABLES: %s cannot be read; install with scripts/get_stella_tables.sh\n", p.c_str()); bad++; continue;}
+        if(!st) {printf("STELLA TABLES: WARNING: no stella_tables.stamp next to %s: commit unknown and the file not checked against a recorded hash (custom or offline tables)\n", p.c_str());}
         if(commit.empty()) {commit = st ? "unknown (stamp without commit)" : "unknown (no stella_tables.stamp)";}
         if(hashes && want.empty()) {printf("STELLA TABLES: %s: its install (stella-tables %s) records hashes, none for this file\n", p.c_str(), commit.c_str()); bad++; continue;}
         if(!want.empty() && got != want) {

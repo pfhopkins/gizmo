@@ -113,6 +113,9 @@ void gizmo_exit_bad_stop_if_requested(const char *poll_site)
                r ? r : "(reason set on other rank only)");
         fflush(stdout);
     }
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+    stellar_evolution_tables_free(); /* device copies and the node-shared window, before Kokkos and MPI end */
+#endif
     gizmo_kokkos_finalize();  /* must precede MPI_Finalize */
     MPI_Finalize();
     exit(1);                  /* small fixed nonzero; full code/reason printed above */

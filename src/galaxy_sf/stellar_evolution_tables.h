@@ -56,21 +56,7 @@ struct StellarEvolutionTables {
 extern struct StellarEvolutionTables StellarTbl;
 
 
-/* The tables as one memory space holds them: plain pointers, captured by value into a kernel. The host view points into
-   StellarTbl (rank copy and node-shared segment); the device view (All.StellarTablesDev, set by stellar_evolution_tables_load
-   and kept across a restart) points into Kokkos Views in the device space, or at the host tables where the default execution
-   space reads host memory (host backends, APUs). Every lookup below is one KOKKOS_INLINE_FUNCTION used on both: the host
-   accessors further down call it with the host view. */
-struct StellarTablesView {
-    const double *log_Z, *log_M, *log_age, *lifetime_yr, *remnant_mass, *t_PMS, *elem_ej_SN_mass, *elem_ej_AGB_mass, *elem_ej_wind_total, *type_ia_yields;
-    const int *remnant_type;
-    const float *v_wind, *log_L_LW, *log_L_FUV_total, *log_L_FUV_M1, *log_L_NUV, *log_L_OPT_NIR, *log_L_bol, *log_Q_ion, *log_L_ion_tot, *log_L_ion_H0, *log_L_ion_He0, *log_L_ion_He1, *log_L_ion_He2, *log_Q_ion_H0;
-    const float *surface_abundances, *elem_ej_wind_cumulative;
-};
-
-/* the star-record columns the lookups of a star read (SingleStars, galaxy_sf/single_star_record.h; slot = StarIdx - 1). The
-   records live in Kokkos shared space; All.SingleStarRecDev holds their current addresses (single_star_record_publish). */
-struct SingleStarRecordView {const double *M_drawn, *Z_birth; const float *rho_birth;};
+#include "stellar_tables_view.h" /* struct StellarTablesView */
 
 /* flat index helpers */
 #define STBL_IDX2(iz,im)       ((iz) * STBL_NM + (im))
@@ -127,7 +113,7 @@ KOKKOS_INLINE_FUNCTION double stbl_interp2d_rt_aware(const StellarTablesView &T,
 }
 
 /* trilinear on a [NZ x NM x NAGE] float array; corners flagged dead (-99 in the log tables) are left out and the rest
-   renormalised; all dead gives -99 */
+   renormalised; all dead gives -99; a NaN input or table value gives NaN (never taken as dead) */
 KOKKOS_INLINE_FUNCTION double stbl_interp3d(const StellarTablesView &T, const float *arr, double logM, double logZ, double log_age)
 {
     int iz, im, ia; double fz, fm, fa;
@@ -144,7 +130,7 @@ KOKKOS_INLINE_FUNCTION double stbl_interp3d(const StellarTablesView &T, const fl
         fz*(1-fm)*(1-fa),     fz*(1-fm)*fa,
         fz*fm*(1-fa),         fz*fm*fa };
     double vsum = 0, wsum = 0;
-    for(int k = 0; k < 8; k++) { if(v[k] > -90.0) { vsum += w[k]*v[k]; wsum += w[k]; } }
+    for(int k = 0; k < 8; k++) { if(!(v[k] <= -90.0)) { vsum += w[k]*v[k]; wsum += w[k]; } }
     if(wsum <= 0) return -99.0;   /* every corner dead -> dead star */
     return vsum / wsum;
 }
@@ -161,7 +147,7 @@ KOKKOS_INLINE_FUNCTION int stbl_remnant_type(const StellarTablesView &T, double 
 }
 
 #ifdef GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP
-/* GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP (STL-391, 392, 411; off by default, as on stella_dev): the age lookups of wind
+/* GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP (off by default): the age lookups of wind
    speed, surface abundances and cumulative wind read each grid star at the same fraction of its own lifetime as the star.
    Without it every grid star is read at the star's own age, per-corner clamped at the corner's lifetime (below the #else). */
 
@@ -271,11 +257,11 @@ KOKKOS_INLINE_FUNCTION double stbl_wind_cumulative(const StellarTablesView &T, d
     return (corners[0]*(1-fm) + corners[1]*fm)*(1-fz) + (corners[2]*(1-fm) + corners[3]*fm)*fz;
 }
 
-#else /* !GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP: every grid star read at the star's own age, as stella_dev without the flag */
+#else /* !GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP: every grid star read at the star's own age */
 
 /* Cumulative wind of one element of a grid star at log10(age): cum holds it at the N grid ages, stride values apart (all wind at the
    grid ages after death); total = all wind of that element (elem_ej_wind_total). The age is clamped at the star's lifetime; between
-   the last grid age before death and death the rest leaves linearly in log age (stella_dev resolvedism_cum_wind_star) */
+   the last grid age before death and death the rest leaves linearly in log age */
 KOKKOS_INLINE_FUNCTION double stbl_cum_wind_star(const float *cum, int stride, const double *log_age, int N, double lifetime_yr, double total, double log_age_q)
 {
     double llt = (lifetime_yr > 0) ? log10(lifetime_yr) : log_age[N - 1];
@@ -289,7 +275,7 @@ KOKKOS_INLINE_FUNCTION double stbl_cum_wind_star(const float *cum, int stride, c
 }
 
 /* Wind speed of a grid star at log10(age) (v holds it at the N grid ages, stride values apart): between the last grid age before
-   death and death the speed of that last grid age (stella_dev resolvedism_v_wind_star) */
+   death and death the speed of that last grid age */
 KOKKOS_INLINE_FUNCTION double stbl_v_wind_star(const float *v, int stride, const double *log_age, int N, double lifetime_yr, double log_age_q)
 {
     double llt = (lifetime_yr > 0) ? log10(lifetime_yr) : log_age[N - 1];
@@ -323,7 +309,7 @@ KOKKOS_INLINE_FUNCTION double stbl_surface_abundance(const StellarTablesView &T,
     const int im_c[4] = {im, im+1, im, im+1};
     for(int c = 0; c < 4; c++) {
         double lt = T.lifetime_yr[STBL_IDX2(iz_c[c], im_c[c])];
-        double log_age_c = (lt > 0 && pow(10.0, log_age) > lt) ? log10(lt) : log_age;
+        double log_age_c = (lt > 0 && log_age > log10(lt)) ? log10(lt) : log_age;
         int ia_c; double fa_c;
         stbl_idx_bsearch(T.log_age, STBL_NAGE, log_age_c, &ia_c, &fa_c);
         double v0 = T.surface_abundances[STBL_IDX4(iz_c[c], im_c[c], ia_c,   elem)];
@@ -335,7 +321,7 @@ KOKKOS_INLINE_FUNCTION double stbl_surface_abundance(const StellarTablesView &T,
 
 /* Cumulative wind ejecta [Msun] of element `elem` from birth up to log_age: bilinear over the four grid stars, each read at the
    star's age, clamped at its lifetime, with the late wind between its last grid age and death released linearly in log age up to
-   elem_ej_wind_total (STL-537: unconditional, as stella_dev) */
+   elem_ej_wind_total (unconditional) */
 KOKKOS_INLINE_FUNCTION double stbl_wind_cumulative(const StellarTablesView &T, double logM, double logZ, double log_age, int elem)
 {
     if(!T.elem_ej_wind_cumulative || !T.elem_ej_wind_total || elem < 0 || elem >= STBL_NELEM) return 0;
@@ -370,7 +356,7 @@ KOKKOS_INLINE_FUNCTION void stbl_death_fractions(const StellarTablesView &T, int
     double sum = 0;
     for(int k = 0; k < STBL_NELEM; k++) {e[k] = (ej[k] > 0) ? ej[k] : 0;}
 #ifndef GALSF_RESOLVEDISM_TABLES_PHASE_MATCHED_LOOKUP
-    { /* as stella_dev: the cumulative wind lookup at the grid star's lifetime, which with the late-wind release is its total wind */
+    { /* the cumulative wind lookup at the grid star's lifetime, which with the late-wind release is its total wind */
         const int iz = inode / STBL_NM, im = inode % STBL_NM;
         const double log_end = log10((T.lifetime_yr[inode] > 100.) ? T.lifetime_yr[inode] : 100.);
         for(int k = 0; k < STBL_NELEM; k++) {e[k] += stbl_wind_cumulative(T, T.log_M[im], T.log_Z[iz], log_end, k);}
@@ -414,10 +400,7 @@ KOKKOS_INLINE_FUNCTION double stbl_death_ejecta(const StellarTablesView &T, doub
 
 struct StellarTablesView stellar_tables_host_view(void); /* the host tables, for the host accessors and as the source of the device copy */
 
-void stellar_evolution_tables_init(void);  /* start-up check (rank 0) */
 int  stellar_tables_verify(const std::vector<std::string> &paths); /* stellar_tables_check.cc */
-void stellar_evolution_tables_load(void);  /* collective: read on rank 0, share per node */
-void stellar_evolution_tables_free(void);  /* releases the node-shared segment */
 
 /* (logM, logZ): log10 of initial mass [Msun] and of metallicity (mass fraction) */
 double stellar_lifetime(double logM, double logZ);          /* [yr] */

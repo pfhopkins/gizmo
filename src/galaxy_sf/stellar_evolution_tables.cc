@@ -15,8 +15,8 @@
 #include "stellar_evolution_tables.h"
 
 /* Single-star stellar-evolution tables (stella-tables, github.com/Ulli1991/stella-tables): lifetimes, tracks, band
-   luminosities, winds, yields, remnants. Installed outside the repository by scripts/get_stella_tables.sh (the newest
-   commit of stella-tables main, no pinned version); the parameter StellarTablesFile names the main table, the wind table is
+   luminosities, winds, yields, remnants. Installed outside the repository by scripts/get_stella_tables.sh (a pinned stella-tables
+   commit by default); the required parameter StellarTablesFile names the main table, the wind table is
    read from the same directory. Both are checked against the hashes their install recorded (stellar_tables_check.cc). */
 
 #ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
@@ -92,15 +92,24 @@ static_assert(offsetof(struct StellarEvolutionTables, type_ia_yields) == offseto
    device memory (about 340 MB per rank with the full grid), kept until stellar_evolution_tables_free, which runs before Kokkos
    is finalised. The tables do not change after the load, so the copy never goes stale. */
 static std::vector<void *> stbl_device_copies;
-static long long stbl_device_bytes = 0;
+static long long stbl_device_bytes = 0, stbl_ledger_bytes = 0; /* device copies; all bytes booked in GIZMO_MEM_SINGLE_STARS */
+static int stbl_device_failed = 0; /* a device allocation failed: no further copies, the controlled stop follows */
+static void stbl_free_device_copies(void)
+{
+    for(void *d : stbl_device_copies) {gizmo_gpu_free_device(d);} /* before Kokkos is finalised */
+    gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, -stbl_device_bytes); stbl_ledger_bytes -= stbl_device_bytes;
+    stbl_device_copies.clear(); stbl_device_bytes = 0;
+}
 template<typename T> static const T *stbl_to_device(const T *src, size_t n, const char *label)
 {
-    if(!src || n == 0) {return NULL;}
+    if(!src || n == 0 || stbl_device_failed) {return NULL;}
     const size_t bytes = n * sizeof(T);
     void *d = gizmo_gpu_alloc_device(bytes, label);
-    if(!d) {printf("Stellar evolution tables: rank %d has no device memory for %s (%zu bytes)\n", ThisTask, label, bytes); fflush(stdout); endrun(7803);}
+    if(!d) {printf("Stellar evolution tables: rank %d has no device memory for %s (%zu bytes)\n", ThisTask, label, bytes); fflush(stdout);
+        stbl_device_failed = 1; endrun(7803); return NULL;} /* host endrun only requests the stop: never copy to NULL */
     gizmo_gpu_copy_to_device(d, src, bytes);
     stbl_device_copies.push_back(d); stbl_device_bytes += (long long) bytes;
+    gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long) bytes); stbl_ledger_bytes += (long long) bytes;
     return (const T *) d;
 }
 static void stellar_tables_device_build(void)
@@ -115,29 +124,30 @@ static void stellar_tables_device_build(void)
     d.elem_ej_SN_mass = stbl_to_device(h.elem_ej_SN_mass, n2d * STBL_NELEM, "stbl_ej_SN"); d.elem_ej_AGB_mass = stbl_to_device(h.elem_ej_AGB_mass, n2d * STBL_NELEM, "stbl_ej_AGB");
     d.elem_ej_wind_total = stbl_to_device(h.elem_ej_wind_total, n2d * STBL_NELEM, "stbl_wind_total");
     d.type_ia_yields = stbl_to_device(h.type_ia_yields, (size_t)STBL_NZ * STBL_NELEM, "stbl_ia_yields");
-    const float *const *src3[] = {&h.v_wind, &h.log_L_LW, &h.log_L_FUV_total, &h.log_L_FUV_M1, &h.log_L_NUV, &h.log_L_OPT_NIR, &h.log_L_bol, &h.log_Q_ion, &h.log_L_ion_tot, &h.log_L_ion_H0, &h.log_L_ion_He0, &h.log_L_ion_He1, &h.log_L_ion_He2, &h.log_Q_ion_H0};
-    const float **dst3[] = {&d.v_wind, &d.log_L_LW, &d.log_L_FUV_total, &d.log_L_FUV_M1, &d.log_L_NUV, &d.log_L_OPT_NIR, &d.log_L_bol, &d.log_Q_ion, &d.log_L_ion_tot, &d.log_L_ion_H0, &d.log_L_ion_He0, &d.log_L_ion_He1, &d.log_L_ion_He2, &d.log_Q_ion_H0};
+    const float *const *src3[] = {&h.v_wind, &h.log_L_LW, &h.log_L_FUV_total, &h.log_L_FUV_M1, &h.log_L_NUV, &h.log_L_OPT_NIR, &h.log_L_bol, &h.log_Q_ion, &h.log_L_ion_tot, &h.log_L_ion_H0, &h.log_L_ion_He0, &h.log_L_ion_He1, &h.log_L_ion_He2};
+    const float **dst3[] = {&d.v_wind, &d.log_L_LW, &d.log_L_FUV_total, &d.log_L_FUV_M1, &d.log_L_NUV, &d.log_L_OPT_NIR, &d.log_L_bol, &d.log_Q_ion, &d.log_L_ion_tot, &d.log_L_ion_H0, &d.log_L_ion_He0, &d.log_L_ion_He1, &d.log_L_ion_He2};
     for(size_t k = 0; k < sizeof(src3) / sizeof(src3[0]); k++) {*dst3[k] = stbl_to_device(*src3[k], n3d, "stbl_3d");}
     d.surface_abundances = stbl_to_device(h.surface_abundances, n4d, "stbl_surface_abundances");
     d.elem_ej_wind_cumulative = stbl_to_device(h.elem_ej_wind_cumulative, n4d, "stbl_wind_cumulative");
     Kokkos::fence();
+    if(stbl_device_failed) {stbl_free_device_copies(); return;} /* the view stays empty; the controlled stop is pending */
     All.StellarTablesDev = d;
     if(ThisTask == 0) {printf("Stellar evolution tables: device copy %.0f MB per rank\n", stbl_device_bytes / 1e6);}
 }
 
 void stellar_evolution_tables_free(void)
 {
-    for(void *d : stbl_device_copies) {gizmo_gpu_free_device(d);} /* before Kokkos is finalised */
-    stbl_device_copies.clear(); stbl_device_bytes = 0;
+    stbl_free_device_copies();
     memset(&All.StellarTablesDev, 0, sizeof(All.StellarTablesDev));
     if(stbl_win != MPI_WIN_NULL) {MPI_Win_free(&stbl_win);}
+    gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, -stbl_ledger_bytes); stbl_ledger_bytes = 0;
+    StellarTbl.loaded = 0;
 }
 
 void stellar_evolution_tables_load(void)
 {
     const size_t n2d = (size_t)STBL_NZ * STBL_NM, n3d = n2d * STBL_NAGE, n4d = n3d * STBL_NELEM;
-    enum {N3_HE = 0};
-    enum {N3 = 13 + N3_HE};
+    enum {N3 = 13};
     float **f3[N3] = {&StellarTbl.v_wind, &StellarTbl.log_L_LW, &StellarTbl.log_L_FUV_total, &StellarTbl.log_L_FUV_M1, &StellarTbl.log_L_NUV, &StellarTbl.log_L_OPT_NIR, &StellarTbl.log_L_bol, &StellarTbl.log_Q_ion, &StellarTbl.log_L_ion_tot, &StellarTbl.log_L_ion_H0, &StellarTbl.log_L_ion_He0, &StellarTbl.log_L_ion_He1, &StellarTbl.log_L_ion_He2
     };
     const char *n3[N3] = {"v_wind", "log_L_LW", "log_L_FUV_total", "log_L_FUV_M1", "log_L_NUV", "log_L_OPT_NIR", "log_L_bol", "log_Q_ion", "log_L_ion_tot", "log_L_ion_H0", "log_L_ion_He0", "log_L_ion_He1", "log_L_ion_He2"
@@ -154,7 +164,9 @@ void stellar_evolution_tables_load(void)
     MPI_Info_set(stbl_info, "mpi_assert_memory_alloc_kinds", "system");
     MPI_Win_allocate_shared(segsize, sizeof(float), stbl_info, GizmoNodeComm, &seg, &stbl_win);
     MPI_Info_free(&stbl_info);
+    MPI_Win_set_errhandler(stbl_win, MPI_ERRORS_ARE_FATAL); /* a window error stops the run at once */
     gizmo_mem_account_add(GIZMO_MEM_SINGLE_STARS, (long long) segsize + (long long) sizeof(StellarTbl)); /* the segment on its node's lead rank; the plain tables on every rank */
+    stbl_ledger_bytes += (long long) segsize + (long long) sizeof(StellarTbl);
     { MPI_Aint sz; int du; MPI_Win_shared_query(stbl_win, 0, &sz, &du, &seg); }
     for(int k = 0; k < N3; k++) {*f3[k] = seg + k * n3d;}
     StellarTbl.surface_abundances = seg + N3 * n3d;
@@ -197,14 +209,17 @@ void stellar_evolution_tables_load(void)
     /* everything before the pointers is plain data: one broadcast to all ranks */
     MPI_Bcast(&StellarTbl, (int)offsetof(struct StellarEvolutionTables, v_wind), MPI_BYTE, 0, MPI_COMM_WORLD);
     MPI_Bcast(StellarTbl.elem_ej_SN_mass, (int)(3 * n2d * STBL_NELEM + (size_t)STBL_NZ * STBL_NELEM), MPI_DOUBLE, 0, MPI_COMM_WORLD);
-    /* the shared segment: from world rank 0 to the other node leaders, in chunks below INT_MAX */
+    /* the shared segment: from world rank 0 to the other node leaders, in chunks below INT_MAX, written inside a passive epoch
+       so MPI_Win_sync orders the leader's stores before the node barrier and the other ranks' loads after it */
+    MPI_Win_lock_all(MPI_MODE_NOCHECK, stbl_win);
     MPI_Comm leaders;
     MPI_Comm_split(MPI_COMM_WORLD, (GizmoNodeRankOfTask == 0) ? 0 : MPI_UNDEFINED, ThisTask, &leaders);
     if(leaders != MPI_COMM_NULL) {
         for(size_t off = 0; off < nfloat; off += 100000000) {MPI_Bcast(seg + off, (int)DMIN(100000000, nfloat - off), MPI_FLOAT, 0, leaders);}
         MPI_Comm_free(&leaders);
     }
-    MPI_Win_fence(0, stbl_win); MPI_Barrier(GizmoNodeComm); MPI_Win_fence(0, stbl_win);
+    MPI_Win_sync(stbl_win); MPI_Barrier(GizmoNodeComm); MPI_Win_sync(stbl_win);
+    MPI_Win_unlock_all(stbl_win);
     StellarTbl.loaded = 1;
     stbl_host = stellar_tables_host_view();
     stellar_tables_device_build();
