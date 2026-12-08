@@ -57,10 +57,10 @@ complete() { local f; for f in "${FILES[@]}"; do [ -s "$1/$f" ] || return 1; don
 if command -v timeout >/dev/null 2>&1; then TMO=(timeout 60); elif command -v gtimeout >/dev/null 2>&1; then TMO=(gtimeout 60); else TMO=(); fi
 
 mkdir -p "$(dirname "$PREFIX")"; PREFIX="$(cd "$(dirname "$PREFIX")" && pwd)/$(basename "$PREFIX")"
-NEW="$PREFIX.new.$$"; HOST="$(hostname)"; ME="$HOST $$"; LOCKS=()
+NEW="$PREFIX.new.$$"; HOST="$(hostname)"; ME="$HOST $$"; LOCKS=(); STALE=()
 # Locks are directories (mkdir is atomic on every file system, flock is not across nodes); LOCK/owner holds "host pid",
 # written atomically (rename). A lock is taken over only if its owner is on this host and no longer runs, or if it has
-# no owner file and is over 60 s old; the takeover renames the lock away (one renamer wins) and checks it moved the lock it
+# no owner file and is over 10 min old (mtimes come from other nodes' clocks); the takeover renames the lock away (one renamer wins) and checks it moved the lock it
 # judged. A lock on another host is waited for, never taken over: pids of other hosts cannot be checked from here.
 lock_take() {   # lock_take DIR: wait up to 600 s
     local L="$1" i O OH OP S
@@ -72,12 +72,12 @@ lock_take() {   # lock_take DIR: wait up to 600 s
         O="$(cat "$L/owner" 2>/dev/null || true)"; OH="${O% *}"; OP="${O##* }"; S=""
         if [ -n "$O" ]; then
             if [ "$OH" = "$HOST" ] && ! kill -0 "$OP" 2>/dev/null; then S=1; fi
-        elif [ -n "$(find "$L" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then S=1; fi
+        elif [ -n "$(find "$L" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then S=1; fi
         if [ -n "$S" ] && mv "$L" "$L.stale.$$" 2>/dev/null; then
             if [ "$(cat "$L.stale.$$/owner" 2>/dev/null || true)" = "$O" ]; then
                 echo "get_stella_tables: took over the lock $L left by ${O:-an installer that wrote no owner}"; rm -rf "$L.stale.$$"
             elif [ ! -e "$L" ] && mv "$L.stale.$$" "$L" 2>/dev/null; then :   # it changed hands meanwhile: given back
-            else echo "get_stella_tables: WARNING: moved a lock that had changed hands to $L.stale.$$; its owner may still be installing" >&2; fi
+            else STALE+=("$L.stale.$$"); echo "get_stella_tables: WARNING: moved a lock that had changed hands to $L.stale.$$; its owner may still be installing" >&2; fi
             continue
         fi
         [ "$i" = 1 ] && echo "get_stella_tables: waiting for the installer holding $L (${O:-owner not yet written})"
@@ -88,6 +88,7 @@ lock_take() {   # lock_take DIR: wait up to 600 s
 cleanup() {   # only locks still ours
     local L; rm -rf "$NEW"
     for L in ${LOCKS[@]+"${LOCKS[@]}"}; do [ "$(cat "$L/owner" 2>/dev/null || true)" = "$ME" ] && rm -rf "$L"; done
+    for L in ${STALE[@]+"${STALE[@]}"}; do [ -e "$L" ] && echo "get_stella_tables: left $L (a lock that changed hands; remove it once its owner $(cat "$L/owner" 2>/dev/null || echo '?') has finished)" >&2; done
     return 0
 }
 trap cleanup EXIT
@@ -153,6 +154,8 @@ if [ "$INSTALL" = 1 ]; then
     rm -rf "$NEW/.download"
     H=""; for f in "${FILES[@]}"; do
         h="$("$PY" -I "$GIZMO/scripts/stella_tables_hash.py" "$NEW/$f")" || die "hashing $f failed (python with numpy and h5py: set PYTHON); nothing installed"
+        # copies from a stamped install are checked against its hashes; a build/ has no stamp, and there a truncated file
+        # is only caught if it fails to open as HDF5 (usually, not certainly)
         if [ -n "${STELLA_TABLES_FROM:-}" ] && [ -f "$SRC/stella_tables.stamp" ]; then
             want="$(sed -n "s/^hash: \([0-9a-f]*\)  $f\$/\1/p" "$SRC/stella_tables.stamp" | head -1)"
             [ -n "$want" ] && [ "${h%% *}" = "$want" ] || die "$f copied from $SRC has hash ${h%% *}, its stamp records ${want:-none}; nothing installed"
