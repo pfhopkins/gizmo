@@ -47,6 +47,7 @@
 
 #include "../declarations/allvars.h"
 #include "ghost_writeback.h"
+#include "../core/wakeup_sidecar.h"
 
 /* ============================================================================
  * gw_detail — engine-internal namespace; the manifest macros below dispatch
@@ -208,7 +209,7 @@ struct ParticleMaxOp {
              * ghost-received home wakeup, and flag local wakeup work (mirrors
              * the generator-side need_wakeup signal; harmless if already set). */
             if (P[d->home_index].wakeup != 0) {
-                if (WakeupDirty) { WakeupDirty[d->home_index] = 1; }
+                wakeup_sidecar_mark(d->home_index);
                 NeedToWakeupParticles_local = 1;
             }
         }

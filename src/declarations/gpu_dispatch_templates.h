@@ -206,6 +206,38 @@ inline void gizmo_gpu_kernel_launch_async(const Kokkos::DefaultExecutionSpace &s
     if(cudaPeekAtLastError() != cudaSuccess) {gizmo_fatal_hard_exit_reviewed(90009002, "an asynchronous kernel launch was refused", file, line, tag);}
 #elif defined(__HIPCC__)
     if(hipPeekAtLastError() != hipSuccess) {gizmo_fatal_hard_exit_reviewed(90009002, "an asynchronous kernel launch was refused", file, line, tag);}
+#else
+    (void)file; (void)line;
+#endif
+}
+
+template<typename F>
+inline void gizmo_gpu_team_kernel_launch_async(const Kokkos::DefaultExecutionSpace &space, const char *tag,
+                                               int league, int team_size, F&& f, const char *file, int line)
+{
+    Kokkos::TeamPolicy<> policy(space, league, team_size, 1);
+    Kokkos::parallel_for(tag, policy, std::forward<F>(f));
+#if defined(__CUDACC__)
+    if(cudaPeekAtLastError() != cudaSuccess) {gizmo_fatal_hard_exit_reviewed(90009002, "an asynchronous kernel launch was refused", file, line, tag);}
+#elif defined(__HIPCC__)
+    if(hipPeekAtLastError() != hipSuccess) {gizmo_fatal_hard_exit_reviewed(90009002, "an asynchronous kernel launch was refused", file, line, tag);}
+#else
+    (void)file; (void)line;
+#endif
+}
+
+template<int MaxLanes, typename F>
+inline void gizmo_gpu_bounded_team_kernel_launch_async(const Kokkos::DefaultExecutionSpace &space, const char *tag,
+                                                       int league, int team_size, F&& f, const char *file, int line)
+{
+    Kokkos::TeamPolicy<Kokkos::LaunchBounds<MaxLanes, 1> > policy(space, league, team_size, 1);
+    Kokkos::parallel_for(tag, policy, std::forward<F>(f));
+#if defined(__CUDACC__)
+    if(cudaPeekAtLastError() != cudaSuccess) {gizmo_fatal_hard_exit_reviewed(90009002, "an asynchronous kernel launch was refused", file, line, tag);}
+#elif defined(__HIPCC__)
+    if(hipPeekAtLastError() != hipSuccess) {gizmo_fatal_hard_exit_reviewed(90009002, "an asynchronous kernel launch was refused", file, line, tag);}
+#else
+    (void)file; (void)line;
 #endif
 }
 

@@ -25,6 +25,7 @@
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
 #endif
 
+#include "../core/wakeup_sidecar.h"
 #include "hydro_pair_types.h"
 #include "compute_finitevol_faces_functions.h"
 #include "hydro_core_meshless_functions.h"
@@ -73,7 +74,8 @@ void hydro_accumulate_neighbor(
     int j, double dt_hydrostep_i,
     struct particle_data *P, struct gas_cell_data *CellP,
     int *TimeBinActive_arr, int *NeedToWakeup_flag,
-    unsigned char *WakeupDirty_arr, int substep_mode, double *substep_vsig)
+    const WakeupDirtyDeviceView &WakeupDirty_view,
+    int substep_mode, double *substep_vsig)
 {
     int k;
     if(P[j].Mass <= 0) return;
@@ -595,7 +597,7 @@ void hydro_accumulate_neighbor(
             int wakeup_val = wakeup_flag_from_timebin(local.TimeBin);
             HYDRO_ATOMIC_MAX(&P[j].wakeup, wakeup_val);
             if(NeedToWakeup_flag) HYDRO_ATOMIC_STORE(NeedToWakeup_flag, 1);
-            if(WakeupDirty_arr) { WakeupDirty_arr[j] = 1; }   /* dirty-sidecar mark (byte store; race-benign) */
+            wakeup_sidecar_mark_device(WakeupDirty_view, j);
         }
     }
 

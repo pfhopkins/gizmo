@@ -709,6 +709,11 @@ extern "C" void gizmo_gpu_place_shared_host(void *p, size_t nbytes, const char *
     gizmo_gpu_place_shared(p, nbytes, PARTICLE_STORAGE_PLACEMENT_HOST, what);
 }
 
+extern "C" void gizmo_gpu_place_shared_device(void *p, size_t nbytes, const char *what)
+{
+    gizmo_gpu_place_shared(p, nbytes, PARTICLE_STORAGE_PLACEMENT_DEVICE, what);
+}
+
 /* Device blocks of a call's lifetime are reused instead of returned.  Each allocation and release costs host time on a GPU --
  * the runtime call, and for Kokkos a copy of the block's header to the device and a wait for it -- tens of times per step on
  * the steps whose device work is small (measured on Grace-Blackwell: ~9.5 ms of a 300 ms step).  A released block of up to
@@ -911,6 +916,13 @@ extern "C" void gizmo_gpu_shared_cache_release(void)
 extern "C" void *gizmo_gpu_alloc_shared_cached(size_t nbytes, const char *label)
 {
     if(nbytes == 0) {return NULL;}
+    auto place_host_if_sysmem = [](void *ptr, size_t bytes, const char *what) {
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+        if(ptr && bytes > 0) {gizmo_gpu_place_shared_host(ptr, bytes, what ? what : "gpu_shared_cached");}
+#else
+        (void)ptr; (void)bytes; (void)what;
+#endif
+    };
 #ifdef DEVICE_CACHE_ENABLED
     const int c = shared_cache_class(nbytes);
     if(c >= 0) {
@@ -923,9 +935,11 @@ extern "C" void *gizmo_gpu_alloc_shared_cached(size_t nbytes, const char *label)
                 return p;
             }
         }
-        void *p = shared_alloc_plain(shared_cache_class_bytes(c), "gpu_shared_cache");
-        if(!p) {gizmo_gpu_shared_cache_drain(); p = shared_alloc_plain(shared_cache_class_bytes(c), "gpu_shared_cache");}
+        const size_t cbytes = shared_cache_class_bytes(c);
+        void *p = shared_alloc_plain(cbytes, "gpu_shared_cache");
+        if(!p) {gizmo_gpu_shared_cache_drain(); p = shared_alloc_plain(cbytes, "gpu_shared_cache");}
         if(p) {
+            place_host_if_sysmem(p, cbytes, "gpu_shared_cache");
             std::lock_guard<std::mutex> guard(g_shared_cache_mutex);
             /* Bookkeeping must stay non-throwing: if host RAM is exhausted, return p
              * untracked so free_shared_cached releases it directly. */
@@ -933,15 +947,25 @@ extern "C" void *gizmo_gpu_alloc_shared_cached(size_t nbytes, const char *label)
             return p;
         }
         p = shared_alloc_plain(nbytes, label);
-        if(p) {std::lock_guard<std::mutex> guard(g_shared_cache_mutex); g_shared_cache_issued.erase(p);}
+        if(p) {
+            place_host_if_sysmem(p, nbytes, label);
+            std::lock_guard<std::mutex> guard(g_shared_cache_mutex);
+            g_shared_cache_issued.erase(p);
+        }
         return p;
     }
     void *p = shared_alloc_plain(nbytes, label);
     if(!p) {gizmo_gpu_shared_cache_drain(); p = shared_alloc_plain(nbytes, label);}
-    if(p) {std::lock_guard<std::mutex> guard(g_shared_cache_mutex); g_shared_cache_issued.erase(p);}
+    if(p) {
+        place_host_if_sysmem(p, nbytes, label);
+        std::lock_guard<std::mutex> guard(g_shared_cache_mutex);
+        g_shared_cache_issued.erase(p);
+    }
     return p;
 #else
-    return shared_alloc_plain(nbytes, label);
+    void *p = shared_alloc_plain(nbytes, label);
+    place_host_if_sysmem(p, nbytes, label);
+    return p;
 #endif
 }
 

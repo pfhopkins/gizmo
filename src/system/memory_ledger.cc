@@ -12,6 +12,7 @@
 #include <limits.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/wakeup_sidecar.h"
 #include "../gravity/gpu_topology_build.h"   /* the optional device memory reported by the preflight */
 
 /* Size of the working memory pool when the run's particle count cannot be read up front, which
@@ -703,6 +704,8 @@ int gizmo_memory_preflight(void)
     long long particles_per_rank =
                          (long long) All.MaxPart    * (long long) sizeof(struct particle_data)   /* P */
                        + (long long) All.MaxPart    * (long long) sizeof(unsigned char)          /* WakeupDirty */
+                       + (long long) wakeup_sidecar_block_count(All.MaxPart) * (long long) sizeof(unsigned int) /* WakeupDirtyBlock */
+                       + (long long)(2 + wakeup_sidecar_block_count(All.MaxPart)) * (long long) sizeof(int)     /* WakeupDirtyBlockQueue */
                        + (long long) All.MaxPartGas * (long long) sizeof(struct gas_cell_data)   /* CellP */
                        + 3LL * (long long) All.MaxPart * (long long) sizeof(int)                 /* STL timebin lists */
                        + (long long) All.MaxPart    * (long long) sizeof(unsigned char)          /* ProcessedFlag (host, outside the Base arena) */

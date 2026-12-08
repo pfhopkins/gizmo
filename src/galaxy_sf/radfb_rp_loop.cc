@@ -546,7 +546,7 @@ static void radfb_rp_write_momwinds_log(int num_firing_local)
     fprintf(FdMomWinds, "%.16g %g %g %g %g %g %g %g %g \n",
             All.Time, n_checked, n_firing, n_touched, avg_radius,
             mom_supply, mom_coupled, avg_v, avg_taufac);
-    fflush(FdMomWinds);
+    if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {fflush(FdMomWinds);}
     PRINT_STATUS(" ..Nstars_checked=%g Nstars_firing=%g Ncells_pushed=%g <R_search>=%g (L/c)dt=%g dP_coupled=%g <dv_cell>=%g <dP_IR_offered/dP_single>=%g",
                  n_checked, n_firing, n_touched, avg_radius,
                  mom_supply, mom_coupled, avg_v, avg_taufac);

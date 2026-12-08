@@ -131,7 +131,7 @@ ThermalFBSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
 void ThermalFBSpec::populate_device_context(const neighbor_loop_args& args,
                                              DeviceContext& ctx)
 {
-    ctx.wakeup_dirty_base = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup. Set before the num_active<=0 early return so the field is never uninitialized. */
+    ctx.wakeup_dirty = wakeup_sidecar_device_view();   /* global UVM sidecar; kernel marks on wakeup. Set before the num_active<=0 early return so the field is never uninitialized. */
 
     Aux *aux = nlr_aux<ThermalFBSpec>(args);
     const int N = args.num_active;

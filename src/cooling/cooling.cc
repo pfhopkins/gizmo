@@ -456,14 +456,13 @@ static int cooling_gpu_ensure_buffers(int need_map, int need_dtime)
 
 /* Zero-ULP O(N) 1024-bucket counting sort grouping active gas cells by monotonic
  * physical regime (Density exponent, InternalEnergyPred exponent, TimeBin) before
- * device dispatch.  Every cell's cooling solve and post-cooling tail read/write only
- * that cell, so reordering leaves per-cell physics bit-for-bit identical while reducing
- * intra-warp Brent/fixed-point divergence.  Returns true if sorted_out was populated;
- * falls back cleanly to unsorted cool_indices on small N or host allocation failure. */
-static bool cooling_sort_for_gpu_warps(const std::vector<int> &cool_indices, std::vector<int> &sorted_out)
+ * device dispatch.  Scatters directly into caller-provided `dst` (size >= N_active)
+ * so the in-place GPU path sorts straight into g_cool_map_cache with zero extra copy.
+ * Returns true if `dst` was populated; falls back cleanly on small N or host OOM. */
+static bool cooling_sort_for_gpu_warps_into(const std::vector<int> &cool_indices, int *dst)
 {
     const int N_active = (int) cool_indices.size();
-    if(N_active < 4096) {return false;}
+    if(N_active < 4096 || dst == NULL) {return false;}
     constexpr int N_BUCKETS = 1024;
     const int *src = cool_indices.data();
 
@@ -518,13 +517,11 @@ static bool cooling_sort_for_gpu_warps(const std::vector<int> &cool_indices, std
     };
 
     try {
-        sorted_out.resize((size_t) N_active);
         int max_threads = 1;
 #ifdef _OPENMP
         if(use_omp) {max_threads = omp_get_max_threads(); if(max_threads < 1) {max_threads = 1;}}
 #endif
         std::vector<int> hist((size_t) max_threads * (size_t) N_BUCKETS, 0);
-        int *dst = sorted_out.data();
         if(max_threads == 1) {
             int *cnt = hist.data();
             for(int k = 0; k < N_active; k++) {cnt[bucket_of(src[k])]++;}
@@ -563,7 +560,6 @@ static bool cooling_sort_for_gpu_warps(const std::vector<int> &cool_indices, std
         }
         return true;
     } catch(const std::bad_alloc &) {
-        sorted_out.clear();
         return false;
     }
 }
@@ -642,10 +638,11 @@ void cooling_parent_routine(void)
     const int in_place = gizmo_particle_storage_device_reads_in_place();
     const int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_BATCH_SIZE;
     int batch_cap = (N_active < cool_batch) ? N_active : cool_batch;
-    std::vector<int> sorted_indices;
-    const int *dispatch_indices = cooling_sort_for_gpu_warps(cool_indices, sorted_indices)
-                                      ? sorted_indices.data()
-                                      : cool_indices.data();
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+    const int need_dtime = batch_cap;
+#else
+    const int need_dtime = 0;
+#endif
     /* Where the device reads the particle storage in place (coherent host-device memory, or storage placed on the device),
        the kernels work on P and CellP directly through the list of active cells: no gather, no copies, no scatter -- the
        whole structs (3080 bytes a cell) never move, only what the cooling solve touches is read. Otherwise whole-struct
@@ -654,28 +651,56 @@ void cooling_parent_routine(void)
     struct ParticleStagingBatch batch = {};
     int buffers_ready = in_place ? 1 : particle_staging_acquire(&batch, batch_cap);
     int *cool_map = NULL;   /* in place: the active cells, readable by the device */
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
     double *compact_dtime = NULL;
+#endif
+    std::vector<int> sorted_indices;
+    const int *dispatch_indices = cool_indices.data();
     if(buffers_ready) {
-        if(!cooling_gpu_ensure_buffers(in_place ? N_active : 0, batch_cap)) {
+        if(!cooling_gpu_ensure_buffers(in_place ? N_active : 0, need_dtime)) {
             buffers_ready = 0;
         } else {
             cool_map = in_place ? g_cool_map_cache : NULL;
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
             compact_dtime = g_cool_dtime_cache;
+#endif
             if(in_place && cool_map) {
+                /* Sort directly into g_cool_map_cache to avoid an extra N_active allocation and copy. */
+                if(!cooling_sort_for_gpu_warps_into(cool_indices, cool_map)) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) N_active))
 #endif
-                for(int k = 0; k < N_active; k++) {cool_map[k] = dispatch_indices[k];}
+                    for(int k = 0; k < N_active; k++) {cool_map[k] = cool_indices[k];}
+                }
+                dispatch_indices = cool_map;
+            } else if(!in_place) {
+                bool sorted_ok = false;
+                try {
+                    if(N_active >= 4096) {
+                        sorted_indices.resize((size_t) N_active);
+                        sorted_ok = cooling_sort_for_gpu_warps_into(cool_indices, sorted_indices.data());
+                    }
+                } catch(const std::bad_alloc &) {
+                    sorted_indices.clear();
+                    sorted_ok = false;
+                }
+                dispatch_indices = sorted_ok ? sorted_indices.data() : cool_indices.data();
             }
         }
     }
-    if(!buffers_ready || !compact_dtime) {
+    const bool buffers_ok = buffers_ready
+                            && (!in_place || cool_map != NULL)
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+                            && (compact_dtime != NULL)
+#endif
+                            ;
+    if(!buffers_ok) {
         /* No batch buffers means this rank cools nothing this step. The count is
          * zeroed rather than returning, so the loop below runs zero batches and
          * any collective past it is still reached by every rank. */
         char msg[256];
-        const size_t wanted = in_place ? ((size_t) N_active * sizeof(int) + (size_t) batch_cap * sizeof(double))
-                                       : ((size_t) batch_cap * (2 * (sizeof(struct particle_data) + sizeof(struct gas_cell_data)) + sizeof(int) + sizeof(double)));   /* host + device copies, index, timestep */
+        const size_t wanted = in_place ? ((size_t) N_active * sizeof(int) + (size_t) need_dtime * sizeof(double))
+                                       : ((size_t) batch_cap * (2 * (sizeof(struct particle_data) + sizeof(struct gas_cell_data)) + sizeof(int)) + (size_t) need_dtime * sizeof(double));
         snprintf(msg, sizeof(msg),
                  "cooling: could not allocate the buffers for a batch of %d cells (%.1f MB); "
                  "no cooling is applied on this rank",
@@ -700,6 +725,7 @@ void cooling_parent_routine(void)
                Type != 0), so the staging leaves the order alone and every slot has a cell. */
             count = batch.count; kp = batch.dev_P; kc = batch.dev_Cell;
         }
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
@@ -711,6 +737,7 @@ void cooling_parent_routine(void)
 #endif
             compact_dtime[j] = dt;
         }
+#endif
 
         /* Dispatch cooling_loop and post_cooling_tail back-to-back on the same explicit
          * execution-space instance so in-order execution is guaranteed across every Kokkos
@@ -747,7 +774,9 @@ void cooling_parent_routine(void)
          * loop already exercises; nesting would double the stack at the
          * H200 OOM limit. */
         {
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
             double               *kdt = compact_dtime;
+#endif
             /* Host-built, captured by value -- see eos_tables_view. */
             struct EosTableView eos_tables = eos_tables_view();
             gizmo_gpu_kernel_launch_async(cool_space, "post_cooling_tail", count, KOKKOS_LAMBDA(int jslot) {
@@ -1882,6 +1911,9 @@ int InitCoolMemory(void)
                      "InitCoolMemory: could not allocate cooling table %s (%.1f MB)", \
                      #name, (double) _bytes / (1024.0 * 1024.0)); \
             gizmo_request_controlled_stop(7717, _msg, __FILE__, __LINE__, __FUNCTION__); \
+        } else { \
+            /* Small read-mostly tables (~714 KB total) read heavily by device cooling kernels. */ \
+            gizmo_gpu_place_shared_device(name, _bytes, #name); \
         } \
     } while(0)
     COOLMEM(CoolTables.BetaH0,    double, NCOOLTAB + 1);

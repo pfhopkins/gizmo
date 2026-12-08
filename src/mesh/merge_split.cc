@@ -1599,8 +1599,8 @@ int merge_particles_ij(int i, int j, double target_share)
  * The GPU gravity walk reads node nextnode/sibling from the SoA mirror, so each
  * node-pointer write must update both AoS and SoA.  (Particle Nextnode[] is
  * aliased into the SoA, so particle/pseudo writes need no explicit mirror.) */
-static inline void rearrange_set_node_nextnode(int no, int v){ Nodes[no].u.d.nextnode = v; gpu_set_soa_nextnode(no, v); mode_b_host_tree_invalidate(); }
-static inline void rearrange_set_node_sibling (int no, int v){ Nodes[no].u.d.sibling  = v; gpu_set_soa_sibling (no, v); mode_b_host_tree_invalidate(); }
+static inline void rearrange_set_canonical_node_nextnode(int no, int v){ Nodes[no].u.d.nextnode = v; gpu_set_soa_nextnode(no, v); }
+static inline void rearrange_set_canonical_node_sibling (int no, int v){ Nodes[no].u.d.sibling  = v; gpu_set_soa_sibling (no, v); }
 
 namespace {
 
@@ -1612,13 +1612,12 @@ namespace {
  *
  * This batch composes any sequence of swap(a, b) and remove(r) operations into
  * a sparse target-value map F(old) -> new plus exact per-slot Nextnode values
- * next_cur[x] for every touched particle slot x in S, keeping Father[] and
- * source_reach_map updated immediately.  On flush(), one OpenMP linear pass
- * over Nextnode[0..part_scan_end), pseudo-particle Nextnode[TreeParticleSlots..
- * TreeParticleSlots+NTopleaves), local Nodes_base[0..Numnodestree), and foreign
- * Nodes_base[MaxNodes..MaxNodes+Numforeignnodes) applies F(v) with a fast
- * [min_k, max_k] reject (touching only the few matching entries), then writes
- * back Nextnode[x] = next_cur[x] for x in S. */
+ * next_cur[x] for every touched particle slot x in S, keeping Father[],
+ * source_reach_map, and the host-DRAM Mode-B tree mirror updated in place.
+ * On flush(), when the host-DRAM Mode-B tree mirror is valid, the linear scan
+ * reads host-DRAM mirror arrays instead of GPU-HBM Nextnode[]/Nodes_base[] and
+ * writes matching slots to both the mirror and canonical arrays (keeping the
+ * host-DRAM mirror alive across star formation and sink accretion). */
 struct TreeRearrangeBatch {
     struct SlotEntry {
         int slot;
@@ -1661,7 +1660,12 @@ struct TreeRearrangeBatch {
         SlotEntry e;
         e.slot = s;
         e.map_val = s;
-        e.next_cur = (Nextnode && s >= 0 && s < All.TreeParticleSlots) ? eval_map(Nextnode[s]) : -1;
+        const ModeBHostTreeView *hv = mode_b_host_tree_view_if_ready();
+        if(hv && s >= 0 && s < hv->tree_slots) {
+            e.next_cur = eval_map(hv->nextnode[s]);
+        } else {
+            e.next_cur = (Nextnode && s >= 0 && s < All.TreeParticleSlots) ? eval_map(Nextnode[s]) : -1;
+        }
         slots.push_back(e);
         if(s + 1 > part_scan_end && s + 1 <= All.TreeParticleSlots) {part_scan_end = s + 1;}
         return (int) slots.size() - 1;
@@ -1672,7 +1676,6 @@ struct TreeRearrangeBatch {
         if(a == b) {return;}
         if(slots.size() >= AUTO_FLUSH_SLOTS) {flush();}
         source_reach_map_swap_slots(a, b);
-        mode_b_host_tree_invalidate();
         const int ia = ensure_slot(a);
         const int ib = ensure_slot(b);
         const int tmp_next = slots[ia].next_cur;
@@ -1682,6 +1685,7 @@ struct TreeRearrangeBatch {
             const int tmp_f = Father[a];
             Father[a] = Father[b];
             Father[b] = tmp_f;
+            mode_b_host_tree_swap_father(a, b);
         }
         const int n = (int) slots.size();
         for(int k = 0; k < n; k++) {
@@ -1696,7 +1700,6 @@ struct TreeRearrangeBatch {
     {
         if(slots.size() >= AUTO_FLUSH_SLOTS) {flush();}
         source_reach_map_clear_slot(r);
-        mode_b_host_tree_invalidate();
         const int ir = ensure_slot(r);
         const int repl = slots[ir].next_cur;
         const int n = (int) slots.size();
@@ -1726,7 +1729,7 @@ struct TreeRearrangeBatch {
     void flush()
     {
         if(slots.empty()) {return;}
-        if(!Nextnode || !Nodes_base) {slots.clear(); return;}
+        if(!Nextnode || !Nodes_base) {mode_b_host_tree_invalidate(); slots.clear(); return;}
 
         std::vector<MapPair> active;
         active.reserve(slots.size());
@@ -1736,6 +1739,30 @@ struct TreeRearrangeBatch {
             }
         }
 
+        const int p_end = part_scan_end;
+        const int pseudo_base = All.TreeParticleSlots;
+        const int n_pseudo = (NTopleaves > 0) ? NTopleaves : 0;
+        const int n_local = (Numnodestree > 0) ? Numnodestree : 0;
+        const int n_foreign = (Numforeignnodes > 0) ? Numforeignnodes : 0;
+        const int tree_base = All.TreeNodeIndexBase;
+        const int max_nodes = MaxNodes;
+        int *const next_arr = Nextnode;
+        struct NODE *const nodes_arr = Nodes_base;
+
+        ModeBHostTreeMutableView hmv{};
+        bool use_host_tree = (mode_b_host_tree_mutable_view_if_ready(&hmv) != 0)
+                             && (p_end <= hmv.tree_slots)
+                             && (n_local == hmv.num_nodes)
+                             && (n_pseudo == hmv.ntopleaves)
+                             && (pseudo_base == hmv.tree_slots);
+        if(use_host_tree) {
+            for(size_t k = 0; k < slots.size(); k++) {
+                const int s = slots[k].slot;
+                if(s < 0 || s >= hmv.tree_slots) {use_host_tree = false; break;}
+            }
+        }
+        if(!use_host_tree) {mode_b_host_tree_invalidate();}
+
         if(!active.empty()) {
             std::sort(active.begin(), active.end(),
                       [](const MapPair &x, const MapPair &y) {return x.key < y.key;});
@@ -1744,66 +1771,57 @@ struct TreeRearrangeBatch {
             const int min_k = pairs[0].key;
             const int max_k = pairs[npairs - 1].key;
 
-            const int p_end = part_scan_end;
-            const int pseudo_base = All.TreeParticleSlots;
-            const int n_pseudo = (NTopleaves > 0) ? NTopleaves : 0;
-            const int n_local = (Numnodestree > 0) ? Numnodestree : 0;
-            const int n_foreign = (Numforeignnodes > 0) ? Numforeignnodes : 0;
-            const int tree_base = All.TreeNodeIndexBase;
-            const int max_nodes = MaxNodes;
-            int *const next_arr = Nextnode;
-            struct NODE *const nodes_arr = Nodes_base;
+            auto rewrite_val = [&](int v) -> int {
+                if(npairs == 1) {return (v == pairs[0].key) ? pairs[0].val : v;}
+                if(npairs == 2) {
+                    if(v == pairs[0].key) {return pairs[0].val;}
+                    if(v == pairs[1].key) {return pairs[1].val;}
+                    return v;
+                }
+                return lookup_active(v, pairs, npairs, min_k, max_k);
+            };
 
-            if(npairs == 1) {
-                const int k0 = pairs[0].key, v0 = pairs[0].val;
+            if(use_host_tree) {
+                int *const h_next = hmv.nextnode;
+                ModeBHostNode *const h_nodes = hmv.nodes;
 #ifdef _OPENMP
                 const int use_omp_p = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) p_end);
                 #pragma omp parallel for schedule(static) if(use_omp_p)
 #endif
                 for(int i = 0; i < p_end; i++) {
-                    if(next_arr[i] == k0) {next_arr[i] = v0;}
+                    const int v = h_next[i];
+                    const int nv = rewrite_val(v);
+                    if(nv != v) {h_next[i] = nv; next_arr[i] = nv;}
                 }
                 for(int i = 0; i < n_pseudo; i++) {
-                    if(next_arr[pseudo_base + i] == k0) {next_arr[pseudo_base + i] = v0;}
+                    const int v = h_next[pseudo_base + i];
+                    const int nv = rewrite_val(v);
+                    if(nv != v) {h_next[pseudo_base + i] = nv; next_arr[pseudo_base + i] = nv;}
                 }
 #ifdef _OPENMP
-                const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
+                const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_local);
                 #pragma omp parallel for schedule(static) if(use_omp_n)
 #endif
-                for(int kk = 0; kk < n_local + n_foreign; kk++) {
-                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
-                    if(nodes_arr[idx].u.d.nextnode == k0) {rearrange_set_node_nextnode(tree_base + idx, v0);}
-                    if(nodes_arr[idx].u.d.sibling  == k0) {rearrange_set_node_sibling (tree_base + idx, v0);}
-                }
-            } else if(npairs == 2) {
-                const int k0 = pairs[0].key, v0 = pairs[0].val;
-                const int k1 = pairs[1].key, v1 = pairs[1].val;
-#ifdef _OPENMP
-                const int use_omp_p = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) p_end);
-                #pragma omp parallel for schedule(static) if(use_omp_p)
-#endif
-                for(int i = 0; i < p_end; i++) {
-                    const int v = next_arr[i];
-                    if(v == k0) {next_arr[i] = v0;}
-                    else if(v == k1) {next_arr[i] = v1;}
-                }
-                for(int i = 0; i < n_pseudo; i++) {
-                    const int v = next_arr[pseudo_base + i];
-                    if(v == k0) {next_arr[pseudo_base + i] = v0;}
-                    else if(v == k1) {next_arr[pseudo_base + i] = v1;}
+                for(int kk = 0; kk < n_local; kk++) {
+                    const int vn = h_nodes[kk].nextnode;
+                    const int nvn = rewrite_val(vn);
+                    if(nvn != vn) {h_nodes[kk].nextnode = nvn; rearrange_set_canonical_node_nextnode(tree_base + kk, nvn);}
+                    const int vs = h_nodes[kk].sibling;
+                    const int nvs = rewrite_val(vs);
+                    if(nvs != vs) {h_nodes[kk].sibling = nvs; rearrange_set_canonical_node_sibling(tree_base + kk, nvs);}
                 }
 #ifdef _OPENMP
-                const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
-                #pragma omp parallel for schedule(static) if(use_omp_n)
+                const int use_omp_f = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_foreign);
+                #pragma omp parallel for schedule(static) if(use_omp_f)
 #endif
-                for(int kk = 0; kk < n_local + n_foreign; kk++) {
-                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
+                for(int ff = 0; ff < n_foreign; ff++) {
+                    const int idx = max_nodes + ff;
                     const int vn = nodes_arr[idx].u.d.nextnode;
-                    if(vn == k0) {rearrange_set_node_nextnode(tree_base + idx, v0);}
-                    else if(vn == k1) {rearrange_set_node_nextnode(tree_base + idx, v1);}
+                    const int nvn = rewrite_val(vn);
+                    if(nvn != vn) {rearrange_set_canonical_node_nextnode(tree_base + idx, nvn);}
                     const int vs = nodes_arr[idx].u.d.sibling;
-                    if(vs == k0) {rearrange_set_node_sibling(tree_base + idx, v0);}
-                    else if(vs == k1) {rearrange_set_node_sibling(tree_base + idx, v1);}
+                    const int nvs = rewrite_val(vs);
+                    if(nvs != vs) {rearrange_set_canonical_node_sibling(tree_base + idx, nvs);}
                 }
             } else {
 #ifdef _OPENMP
@@ -1812,12 +1830,12 @@ struct TreeRearrangeBatch {
 #endif
                 for(int i = 0; i < p_end; i++) {
                     const int v = next_arr[i];
-                    const int nv = lookup_active(v, pairs, npairs, min_k, max_k);
+                    const int nv = rewrite_val(v);
                     if(nv != v) {next_arr[i] = nv;}
                 }
                 for(int i = 0; i < n_pseudo; i++) {
                     const int v = next_arr[pseudo_base + i];
-                    const int nv = lookup_active(v, pairs, npairs, min_k, max_k);
+                    const int nv = rewrite_val(v);
                     if(nv != v) {next_arr[pseudo_base + i] = nv;}
                 }
 #ifdef _OPENMP
@@ -1827,11 +1845,11 @@ struct TreeRearrangeBatch {
                 for(int kk = 0; kk < n_local + n_foreign; kk++) {
                     const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
                     const int vn = nodes_arr[idx].u.d.nextnode;
-                    const int nvn = lookup_active(vn, pairs, npairs, min_k, max_k);
-                    if(nvn != vn) {rearrange_set_node_nextnode(tree_base + idx, nvn);}
+                    const int nvn = rewrite_val(vn);
+                    if(nvn != vn) {rearrange_set_canonical_node_nextnode(tree_base + idx, nvn);}
                     const int vs = nodes_arr[idx].u.d.sibling;
-                    const int nvs = lookup_active(vs, pairs, npairs, min_k, max_k);
-                    if(nvs != vs) {rearrange_set_node_sibling(tree_base + idx, nvs);}
+                    const int nvs = rewrite_val(vs);
+                    if(nvs != vs) {rearrange_set_canonical_node_sibling(tree_base + idx, nvs);}
                 }
             }
         }
@@ -1839,9 +1857,11 @@ struct TreeRearrangeBatch {
         /* Publish exact Nextnode[slot] for every touched particle slot (superseding any scan rewrite). */
         for(size_t k = 0; k < slots.size(); k++) {
             const int s = slots[k].slot;
-            if(s >= 0 && s < All.TreeParticleSlots) {Nextnode[s] = slots[k].next_cur;}
+            if(s >= 0 && s < All.TreeParticleSlots) {
+                Nextnode[s] = slots[k].next_cur;
+                if(use_host_tree) {hmv.nextnode[s] = slots[k].next_cur;}
+            }
         }
-        mode_b_host_tree_invalidate();
         slots.clear();
     }
 };
@@ -1919,6 +1939,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     if(Grains_promoted) identity_changed = 1;
 #endif
 
+    const int orig_numpart = NumPart;
     int do_loop_check = 0;
     if(Gas_split>0)
     {
@@ -1943,6 +1964,12 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
         do_loop_check = 1;
     }
 #endif
+    /* Defensive superset invariant: if newly split/appended slots extended NumPart,
+     * ensure both levels of WakeupDirty cover them before any swaps run. */
+    if(WakeupDirty && WakeupDirtyValid && NumPart > orig_numpart)
+    {
+        for(int k_new = orig_numpart; k_new < NumPart; k_new++) {wakeup_sidecar_mark(k_new);}
+    }
     if(NumPart <= N_gas) {do_loop_check=0;}
     if(N_gas <= 0) {do_loop_check=0;}
 
@@ -1964,6 +1991,13 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 psave = P[i]; /* otherwise, save the old pointer */
                 P[i] = P[j]; /* now set the pointer equal to this new P[j] */
                 P[j] = psave; /* now set the P[j] equal to the old, saved pointer */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char wi = WakeupDirty[i], wj = WakeupDirty[j];
+                    WakeupDirty[i] = wj;
+                    WakeupDirty[j] = wi;
+                    if(wj) {wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                    if(wi) {wakeup_sidecar_mark_block_host(j >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                }
                 /* so we've swapped the two P[i] and P[j] */
                 gascellsave = CellP[i];
                 CellP[i] = CellP[j];
@@ -2017,6 +2051,11 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_gas = WakeupDirty[ngas_local - 1];
+                    WakeupDirty[i] = w_gas;
+                    if(w_gas) {wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);}
+                }
                 if(repair_walk_links) {tree_batch.swap(i, ngas_local - 1);}
                 else {force_tree_swap_attachment_slots(i, ngas_local-1);}
                 /* swap with properties of last gas particle (i-- below will force a check of this so its ok) */
@@ -2027,6 +2066,14 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 #endif
 
                 P[ngas_local - 1] = P[numpart_local - 1]; /* redirect the final gas pointer to go to the final particle (BH) */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_end = WakeupDirty[numpart_local - 1];
+                    WakeupDirty[ngas_local - 1] = w_end;
+                    WakeupDirty[numpart_local - 1] = 0;
+                    if(w_end && (ngas_local - 1) != (numpart_local - 1)) {
+                        wakeup_sidecar_mark_block_host((ngas_local - 1) >> WAKEUP_DIRTY_BLOCK_SHIFT);
+                    }
+                }
                 if(repair_walk_links) {tree_batch.swap(ngas_local - 1, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(ngas_local - 1, numpart_local-1);}
                 ngas_local--; /* shorten the total N_gas count */
@@ -2038,6 +2085,14 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 P[i] = P[numpart_local - 1]; /* re-directs pointer for this particle to pointer at final particle -- so we
                                         swap the two; note that ordering -does not- matter among the non-fluid/gas cells
                                         so its fine if this mixes up the list ordering of different particle types */
+                if(WakeupDirty && WakeupDirtyValid) {
+                    const unsigned char w_end = WakeupDirty[numpart_local - 1];
+                    WakeupDirty[i] = w_end;
+                    WakeupDirty[numpart_local - 1] = 0;
+                    if(w_end && i != (numpart_local - 1)) {
+                        wakeup_sidecar_mark_block_host(i >> WAKEUP_DIRTY_BLOCK_SHIFT);
+                    }
+                }
                 if(repair_walk_links) {tree_batch.swap(i, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(i, numpart_local - 1);}
             }
@@ -2047,6 +2102,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
             count_elim++;
         }
     if(repair_walk_links) {tree_batch.flush();}
+    wakeup_sidecar_shrink_numpart_host(NumPart, numpart_local);
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */
 
     {
@@ -2086,8 +2142,10 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
        the case where the spawn reservoir was over threshold but nothing was actually spawned.  The
        reduced count is what is tested, so every rank reaches the same decision and none of them is
        left walking a tree the others rebuilt. */
+    if(flag && !repair_walk_links) {mode_b_host_tree_invalidate();}
     if(flag_sum && !repair_walk_links) {TreeReconstructFlag = 1;}
-    wakeup_sidecar_invalidate();   /* particle indices compacted/reordered → rebuild WakeupDirty from P[] next scan */
+    /* WakeupDirty and WakeupDirtyBlock were maintained in place across every swap,
+     * compaction, and split above, so no full-P[] sidecar invalidation is needed. */
 }
 
 

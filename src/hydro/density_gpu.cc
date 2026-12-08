@@ -214,7 +214,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         const int kmode = substep_mode;
         double *kvsig = substep_vsig;
         const struct transport_level_rows klevels = levels;
-        unsigned char *kWakeupDirty = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
+        WakeupDirtyDeviceView kWakeupDirty = wakeup_sidecar_device_view();   /* global UVM sidecar; kernel marks on wakeup */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
         double *ismdc = d_ismdc;
         const int ismdc_n = n_ismdc;

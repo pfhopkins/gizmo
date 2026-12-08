@@ -2218,10 +2218,14 @@ static_assert(NLR_TEAM_WIDTH_ONEWAY <= nlr_mode_a_team_max_lanes && NLR_TEAM_WID
 template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_bounded_team_size_max<nlr_mode_a_team_max_lanes>(f);}
 template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f)
     {gizmo_gpu_bounded_team_kernel_launch<nlr_mode_a_team_max_lanes>(tag, league, width, std::forward<F>(f));}
+template <typename F> static inline void nlr_mode_a_team_launch_async(const Kokkos::DefaultExecutionSpace &space, const char *tag, int league, int width, F&& f, const char *file, int line)
+    {gizmo_gpu_bounded_team_kernel_launch_async<nlr_mode_a_team_max_lanes>(space, tag, league, width, std::forward<F>(f), file, line);}
 #else
 template <typename F> static inline int nlr_mode_a_team_size_max(const F& f) {return gizmo_gpu_team_size_max(f);}
 template <typename F> static inline void nlr_mode_a_team_launch(const char *tag, int league, int width, F&& f)
     {gizmo_gpu_team_kernel_launch(tag, league, width, std::forward<F>(f));}
+template <typename F> static inline void nlr_mode_a_team_launch_async(const Kokkos::DefaultExecutionSpace &space, const char *tag, int league, int width, F&& f, const char *file, int line)
+    {gizmo_gpu_team_kernel_launch_async(space, tag, league, width, std::forward<F>(f), file, line);}
 #endif
 
 /* Lanes per row for a TeamRowReduce Spec, or 1 to select the flat kernel.
@@ -2303,8 +2307,14 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         nlr_stop_no_staging_memory(Spec::loop_name, "the per-active search radii", radii_uvm_bytes);
         return;
     }
-    for(int aa = 0; aa < N; aa++) {
-        radii_uvm[aa] = radii[aa];
+#ifdef _OPENMP
+    if(N >= 65536 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, (long long) N)) {
+#pragma omp parallel for schedule(static)
+        for(int aa = 0; aa < N; aa++) {radii_uvm[aa] = radii[aa];}
+    } else
+#endif
+    {
+        memcpy(radii_uvm, radii, radii_uvm_bytes);
     }
 
     /* (2) Host, pre-arena: capture per-call scalar globals into a POD. */
@@ -2400,6 +2410,25 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         if(k < (size_t)N) { K = (int)k; }
     }
 
+    /* On coherent host-resident particle storage (GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY),
+     * double-buffer multi-chunk staging across two ping-pong slots within the same
+     * NLR_MODE_A_STAGING_BYTES_CAP budget so host apply_active_writeback for chunk c
+     * overlaps GPU stage_active + pair_kernel for chunk c+1. Safe by the
+     * mode_a_chunked_active_staging disjoint-field contract plus !writes_neighbour_motion. */
+    const bool double_buf_want =
+        chunk_ok
+        && (K < N)
+        && !nlr_spec_writes_neighbour_motion_v<Spec>
+        && !gizmo_gpu_default_space_is_host()
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
+        && true;
+#else
+        && false;
+#endif
+    if(double_buf_want) {
+        K = (K >= 2) ? (K / 2) : 1;
+    }
+
     /* Allocate chunk-sized ActiveData[] and AccumData[] arrays, both through
      * non-throwing allocators. They live in DIFFERENT spaces: the staged
      * actives are device-only (see nlr_active_stage_alloc_bytes), the
@@ -2410,11 +2439,13 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * ledger rather than a hard terminate. run_mode_a issues no MPI, so the
      * request drains collectively at the caller's next phase poll (same as the
      * external-CSR contract-violation path above). */
-    ActiveData *d_actives = (ActiveData *) nlr_active_stage_alloc_bytes((size_t)K * sizeof(ActiveData), "modea_active_data");
-    AccumData  *d_accums  = (AccumData  *) nlr_shared_cached_alloc_bytes((size_t)K * sizeof(AccumData),  "modea_accum_data");
-    if(d_actives == NULL || d_accums == NULL) {
-        nlr_shared_cached_free_bytes(d_accums);
-        nlr_active_stage_free(d_actives);
+    ActiveData *d_actives_buf[2] = {NULL, NULL};
+    AccumData  *d_accums_buf[2]  = {NULL, NULL};
+    d_actives_buf[0] = (ActiveData *) nlr_active_stage_alloc_bytes((size_t)K * sizeof(ActiveData), "modea_active_data");
+    d_accums_buf[0]  = (AccumData  *) nlr_shared_cached_alloc_bytes((size_t)K * sizeof(AccumData),  "modea_accum_data");
+    if(d_actives_buf[0] == NULL || d_accums_buf[0] == NULL) {
+        nlr_shared_cached_free_bytes(d_accums_buf[0]);
+        nlr_active_stage_free(d_actives_buf[0]);
         nlr_shared_cached_free_bytes(radii_uvm);
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
@@ -2425,6 +2456,19 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
             __FILE__, __LINE__, __FUNCTION__);
         return;
     }
+    bool use_double_buf = false;
+    if(double_buf_want) {
+        d_actives_buf[1] = (ActiveData *) nlr_active_stage_alloc_bytes((size_t)K * sizeof(ActiveData), "modea_active_data_b");
+        d_accums_buf[1]  = (AccumData  *) nlr_shared_cached_alloc_bytes((size_t)K * sizeof(AccumData),  "modea_accum_data_b");
+        if(d_actives_buf[1] != NULL && d_accums_buf[1] != NULL) {
+            use_double_buf = true;
+        } else {
+            nlr_shared_cached_free_bytes(d_accums_buf[1]); d_accums_buf[1] = NULL;
+            nlr_active_stage_free(d_actives_buf[1]);       d_actives_buf[1] = NULL;
+        }
+    }
+    ActiveData *d_actives = d_actives_buf[0];
+    AccumData  *d_accums  = d_accums_buf[0];
 
     /* Build DeviceContext. Specs that extend Spec::DeviceContext beyond
      * NeighborLoopDeviceContextBase get populate_device_context invoked
@@ -2447,8 +2491,10 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * obtained and return — this function issues no MPI, so the request drains
      * at the caller's next phase poll. The guard releases the hook's buffers. */
     if(ctx.populate_failed) {
-        nlr_shared_cached_free_bytes(d_accums);
-        nlr_active_stage_free(d_actives);   /* device space, not shared -- see nlr_active_stage_alloc_bytes */
+        nlr_shared_cached_free_bytes(d_accums_buf[1]);
+        nlr_active_stage_free(d_actives_buf[1]);
+        nlr_shared_cached_free_bytes(d_accums_buf[0]);
+        nlr_active_stage_free(d_actives_buf[0]);   /* device space, not shared -- see nlr_active_stage_alloc_bytes */
         nlr_shared_cached_free_bytes(radii_uvm);
         if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
         gpu_particles_arena_release();
@@ -2476,69 +2522,128 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
         team_width = nlr_mode_a_team_width<Spec>(probe);
     }
 
-    for(int c0 = 0; c0 < N; c0 += K) {
-        const int n = (N - c0 < K) ? (N - c0) : K;
-
-        /* stage ActiveData for [c0, c0+n) into chunk-local [0,n). No fence here:
-         * the pair kernel launches immediately next in the same default execution
-         * space and fences at completion. */
-        Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
-            const int aa = c0 + kk;
-            d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
-                                              radii_uvm[aa], cs);
-        });
-
-        /* pair-kernel over [c0, c0+n) — generic over Spec.
-         *
-         * Two assignments of the same physics. The flat form gives one work item
-         * per active particle, which then walks its whole CSR row in sequence.
-         * The team form gives one team per active particle whose lanes stride
-         * the row together and combine through Spec::merge_accum. Which one runs
-         * is decided by nlr_mode_a_team_width from structural properties only;
-         * width 1 selects the flat form, and does so through if constexpr, so a
-         * width-1 Spec compiles to exactly the kernel it compiled to before
-         * teams existed rather than to a one-lane imitation of a team. */
-        {
-            const double t_pair_kernel_start = my_second();
-            const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
+    if(use_double_buf) {
+        Kokkos::DefaultExecutionSpace mode_a_space;
+        const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
+        auto launch_chunk_async = [&](int slot, int c0, int n) {
+            ActiveData *act_slot = d_actives_buf[slot];
+            AccumData  *acc_slot = d_accums_buf[slot];
+            gizmo_gpu_kernel_launch_async(mode_a_space, "nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
+                const int aa = c0 + kk;
+                act_slot[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
+                                                 radii_uvm[aa], cs);
+            }, __FILE__, __LINE__);
 
             auto flat_kernel = KOKKOS_LAMBDA(int kk) {
-                /* Named here, unconditionally, so that the capture happens outside the
-                 * `if constexpr` below: a device lambda may not first-capture a variable
-                 * inside one, and a Spec that does not write neighbour motion would
-                 * otherwise reach the capture only through the discarded branch. */
                 const struct GxMotionTargetSet &targets = motion_targets;
                 const int aa = c0 + kk;
-                Spec::zero_accum(d_accums[kk]);
-                const ActiveData& a = d_actives[kk];
-                ScatterData s{};                     /* NoScatter for ActiveReduceOnly */
+                Spec::zero_accum(acc_slot[kk]);
+                const ActiveData& a = act_slot[kk];
+                ScatterData s{};
                 int64_t start = offsets[aa], end = offsets[aa + 1];
                 for(int64_t nn = start; nn < end; nn++) {
                     int j = neighbors[nn];
                     if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(targets, j);}
-                    IdentitySidecar id{};            /* NoIdentity */
+                    IdentitySidecar id{};
                     NeighborData nb = Spec::load_neighbor(ctx, j, id, a);
-                    Spec::pair_kernel(a, nb, d_accums[kk], s, cs);
+                    Spec::pair_kernel(a, nb, acc_slot[kk], s, cs);
                 }
             };
 
             if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
                 if(team_width > 1) {
-                    TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
-                    nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
+                    TeamKernel fn{ctx, act_slot, acc_slot, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
+                    nlr_mode_a_team_launch_async(mode_a_space, Spec::loop_name, n, team_width, fn, __FILE__, __LINE__);
+                } else {
+                    gizmo_gpu_kernel_launch_async(mode_a_space, Spec::loop_name, n, flat_kernel, __FILE__, __LINE__);
+                }
+            } else {
+                gizmo_gpu_kernel_launch_async(mode_a_space, Spec::loop_name, n, flat_kernel, __FILE__, __LINE__);
+            }
+        };
+
+        int cur_slot = 0;
+        int cur_c0   = 0;
+        int cur_n    = (N < K) ? N : K;
+        {
+            const double t_pair_kernel_start = my_second();
+            launch_chunk_async(cur_slot, cur_c0, cur_n);
+            mode_a_space.fence();
+            gizmo_gpu_check_last_error(Spec::loop_name, cur_n, cur_c0);
+            cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
+        }
+        for(int next_c0 = cur_c0 + cur_n; next_c0 < N; next_c0 += K) {
+            const int next_slot = cur_slot ^ 1;
+            const int next_n    = (N - next_c0 < K) ? (N - next_c0) : K;
+            const double t_launch_start = my_second();
+            launch_chunk_async(next_slot, next_c0, next_n);
+            const double dt_launch = timediff(t_launch_start, my_second());
+
+            /* Overlap host writeback of finished chunk cur_slot with GPU chunk next_slot. */
+            nlr_apply_active_writebacks<Spec>(args, cur_c0, cur_n, d_accums_buf[cur_slot]);
+
+            const double t_fence_start = my_second();
+            mode_a_space.fence();
+            gizmo_gpu_check_last_error(Spec::loop_name, next_n, next_c0);
+            cpu_charge_child(CPU_PAIR_KERNEL, dt_launch + timediff(t_fence_start, my_second()));
+
+            cur_slot = next_slot;
+            cur_c0   = next_c0;
+            cur_n    = next_n;
+        }
+        nlr_apply_active_writebacks<Spec>(args, cur_c0, cur_n, d_accums_buf[cur_slot]);
+    } else {
+        for(int c0 = 0; c0 < N; c0 += K) {
+            const int n = (N - c0 < K) ? (N - c0) : K;
+
+            /* stage ActiveData for [c0, c0+n) into chunk-local [0,n). No fence here:
+             * the pair kernel launches immediately next in the same default execution
+             * space and fences at completion. */
+            Kokkos::parallel_for("nlr_stage_active", n, KOKKOS_LAMBDA(int kk) {
+                const int aa = c0 + kk;
+                d_actives[kk] = Spec::load_active(ctx, aa, d_active_idx[aa],
+                                                  radii_uvm[aa], cs);
+            });
+
+            /* pair-kernel over [c0, c0+n) — generic over Spec. */
+            {
+                const double t_pair_kernel_start = my_second();
+                const struct GxMotionTargetSet motion_targets = gx_motion_target_view();
+
+                auto flat_kernel = KOKKOS_LAMBDA(int kk) {
+                    const struct GxMotionTargetSet &targets = motion_targets;
+                    const int aa = c0 + kk;
+                    Spec::zero_accum(d_accums[kk]);
+                    const ActiveData& a = d_actives[kk];
+                    ScatterData s{};                     /* NoScatter for ActiveReduceOnly */
+                    int64_t start = offsets[aa], end = offsets[aa + 1];
+                    for(int64_t nn = start; nn < end; nn++) {
+                        int j = neighbors[nn];
+                        if constexpr (nlr_spec_writes_neighbour_motion_v<Spec>) {gx_motion_target_mark(targets, j);}
+                        IdentitySidecar id{};            /* NoIdentity */
+                        NeighborData nb = Spec::load_neighbor(ctx, j, id, a);
+                        Spec::pair_kernel(a, nb, d_accums[kk], s, cs);
+                    }
+                };
+
+                if constexpr (nlr_mode_a_pair_policy<Spec>() == ModeAPairAssignment::TeamRowReduce) {
+                    if(team_width > 1) {
+                        TeamKernel fn{ctx, d_actives, d_accums, offsets, neighbors, nullptr, nullptr, c0, cs, motion_targets};
+                        nlr_mode_a_team_launch(Spec::loop_name, n, team_width, fn);
+                    } else {
+                        gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
+                    }
                 } else {
                     gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
                 }
-            } else {
-                gizmo_gpu_kernel_launch(Spec::loop_name, n, flat_kernel);
+                cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
             }
-            cpu_charge_child(CPU_PAIR_KERNEL, timediff(t_pair_kernel_start, my_second()));
-        }
-        /* Launches fenced internally by gizmo_gpu_kernel_launch. UVM coherent ->
-         * host reads d_accums[0,n) directly. */
+            /* Launches fenced internally by gizmo_gpu_kernel_launch. UVM coherent ->
+             * host reads d_accums[0,n) directly. */
 
-        /* (4) host writeback for [c0, c0+n) before the next chunk reuses arrays. */
-        nlr_apply_active_writebacks<Spec>(args, c0, n, d_accums);
+            /* (4) host writeback for [c0, c0+n) before the next chunk reuses arrays. */
+            nlr_apply_active_writebacks<Spec>(args, c0, n, d_accums);
+        }
     }
 
 
@@ -2546,8 +2651,10 @@ static void run_mode_a(const neighbor_loop_args& args, const double *radii)
      * the next loop; on the external-CSR path the free releases only what we
      * staged (gnl offsets/neighbors/d_active), the caller owning its host CSR
      * and any device list it lent. */
-    nlr_shared_cached_free_bytes(d_accums);
-    nlr_active_stage_free(d_actives);
+    nlr_shared_cached_free_bytes(d_accums_buf[1]);
+    nlr_active_stage_free(d_actives_buf[1]);
+    nlr_shared_cached_free_bytes(d_accums_buf[0]);
+    nlr_active_stage_free(d_actives_buf[0]);
     nlr_shared_cached_free_bytes(radii_uvm);
     if(!gnl_borrowed) {gpu_ngb_list_free(&gnl);}
     gpu_particles_arena_mark_clean_after_scatter(Spec::loop_name);

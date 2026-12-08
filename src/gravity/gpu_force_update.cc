@@ -159,7 +159,7 @@ extern "C" void gpu_force_update_tree(void)
     /* flags: claim cursor, claim overflow, a kicked node found not current,
      * vmax-raised cursor, vmax-raised overflow; then the claim list, top-level
      * node indices, and vmax-raised list (only nodes whose vmax actually grew). */
-    const size_t vmax_by_chains = (size_t) n_active_alloc * 16;
+    const size_t vmax_by_chains = (size_t) n_active_alloc * claim_depth;
     size_t vmax_raised_cap = (vmax_by_chains > 1024) ? vmax_by_chains : 1024;
     if(Numnodestree > 0 && vmax_raised_cap > (size_t) Numnodestree) {vmax_raised_cap = (size_t) Numnodestree;}
     const size_t int_bytes = ((size_t) ntop + 1 + (size_t) n_active_alloc + 5 + claim_cap + (size_t) n_top + vmax_raised_cap) * sizeof(int);

@@ -467,6 +467,31 @@ const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void)
     return &g_host_tree.view;
 }
 
+int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out)
+{
+    if(!out || mode_b_host_tree_view_if_ready() == nullptr) {return 0;}
+    out->nodes      = g_host_tree.nodes.data();
+    out->nextnode   = g_host_tree.nextnode.data();
+    out->father     = g_host_tree.father.data();
+    out->tree_base  = g_host_tree.view.tree_base;
+    out->num_nodes  = g_host_tree.view.num_nodes;
+    out->tree_slots = g_host_tree.view.tree_slots;
+    out->ntopleaves = g_host_tree.view.ntopleaves;
+    return 1;
+}
+
+void mode_b_host_tree_swap_father(int a, int b)
+{
+    if(!g_host_tree.valid || a == b) {return;}
+    if(a < 0 || a >= g_host_tree.view.tree_slots || b < 0 || b >= g_host_tree.view.tree_slots) {
+        mode_b_host_tree_invalidate();
+        return;
+    }
+    const int tmp = g_host_tree.father[(size_t) a];
+    g_host_tree.father[(size_t) a] = g_host_tree.father[(size_t) b];
+    g_host_tree.father[(size_t) b] = tmp;
+}
+
 void mode_b_host_tree_sync_node(int no)
 {
     if(!g_host_tree.valid || !Nodes || !Extnodes) {return;}

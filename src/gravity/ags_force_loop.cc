@@ -93,7 +93,7 @@ void AgsForceSpec::populate_device_context(const neighbor_loop_args& args,
     ctx.need_wakeup_uvm = NULL;
 #if defined(DM_SIDM)
 #endif
-    ctx.wakeup_dirty_base = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
+    ctx.wakeup_dirty = wakeup_sidecar_device_view();   /* global UVM sidecar; kernel marks on wakeup */
     ctx.need_wakeup_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
     /* Zeroed the moment it exists: cleanup_device_context reads it on every exit
      * path, including the failure return below. */

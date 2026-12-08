@@ -122,7 +122,8 @@ const ModeBTopleafMap &mode_b_topleaf_map_current(void);
  * (center, len, vmax, ti_current, nextnode, sibling, bitflags, father) and SYMMETRIC walks
  * add line 1 (divVmax, hmax_per_type[6], hmax). Kept coherent via full rebuild on
  * force_treebuild / force_refresh_node_moments / restart load, invalidation on teardown /
- * domain decomposition / rearrange, and incremental sync on hmax, kick, motion-bound,
+ * domain decomposition / non-repaired rearrange, and incremental pointer/Father sync on
+ * rearrange_particle_sequence (TreeRearrangeBatch), hmax, kick, motion-bound,
  * position-set, and particle-insertion updates. */
 struct alignas(64) ModeBHostNode {
     double center[3];
@@ -149,12 +150,25 @@ struct ModeBHostTreeView {
     int ntopleaves;
 };
 
+struct ModeBHostTreeMutableView {
+    ModeBHostNode *nodes;
+    int *nextnode;
+    int *father;
+    int tree_base;
+    int num_nodes;
+    int tree_slots;
+    int ntopleaves;
+};
+
 /* Build/refresh the host-DRAM view during an already-global tree-build, moment-refresh,
  * or restart-load phase (never from per-step Mode-B walks, so tiny-N steps never pay
  * O(Numnodestree + NumPart) work). Safe no-op on CPU/host builds or on host OOM. */
 void mode_b_host_tree_build(void);
 /* Returns non-NULL iff the host-DRAM view is active and valid for the standing tree. */
 const ModeBHostTreeView *mode_b_host_tree_view_if_ready(void);
+/* Populates *out and returns 1 iff the host-DRAM view is active and valid for in-place
+ * standing-tree pointer maintenance (TreeRearrangeBatch); otherwise returns 0. */
+int mode_b_host_tree_mutable_view_if_ready(ModeBHostTreeMutableView *out);
 /* Lifecycle & incremental coherency hooks (all O(1) no-ops when the view is not active). */
 void mode_b_host_tree_invalidate(void);
 void mode_b_host_tree_free(void);
@@ -163,6 +177,7 @@ void mode_b_host_tree_sync_nodes(const int *nodes, int n);
 void mode_b_host_tree_raise_vmax(int no, double vmax);
 void mode_b_host_tree_raise_len(int no, double len);
 void mode_b_host_tree_raise_divvmax(int no, double divvmax);
+void mode_b_host_tree_swap_father(int a, int b);
 void mode_b_host_tree_on_insert(int iparent, int ichild, int next_after_parent,
                                 int father, int ptype, double htmp, double new_hmax);
 

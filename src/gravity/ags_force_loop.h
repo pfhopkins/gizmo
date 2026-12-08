@@ -39,6 +39,7 @@
 
 #include "../declarations/gpu_rng.h"
 #include "../mesh/neighbor_loop_runner.h"
+#include "../core/wakeup_sidecar.h"
 #include "../mesh/mode_b_local_walker.h"   /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
 /* NOTE: caller TUs must include "../mesh/kernel.h" before this header
  * (kernel_main / kernel_hinv used by the inline pair body; no include guard). */
@@ -283,7 +284,7 @@ struct AgsForceActiveState {
  * lookup. */
 struct AgsForceDeviceContext : NeighborLoopDeviceContextBase {
     int               *need_wakeup_uvm;    /* UVM, single int; sticky across iters/subgroups */
-    unsigned char     *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
+    WakeupDirtyDeviceView wakeup_dirty;        /* 2-level + queue wakeup dirty sidecar (global UVM) */
 #if defined(DM_SIDM)
 #endif
 };
@@ -310,7 +311,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     const int             j            = neighbor.j;
     struct particle_data &Pj           = *neighbor.neighbor_particle;
     int                  *need_wakeup  = neighbor.need_wakeup;
-    unsigned char        *wakeup_dirty_base = neighbor.wakeup_dirty_base;
+    const WakeupDirtyDeviceView wakeup_dirty = neighbor.wakeup_dirty;
     const AgsForceLocalIn& local       = active.local;
 
     if(!(Pj.Mass > 0) || !(Pj.AGS_KernelRadius > 0)) return;
@@ -369,7 +370,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
             int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
             Kokkos::atomic_max(&Pj.wakeup, wakeup_val);
             if(need_wakeup) { Kokkos::atomic_store(need_wakeup, 1); }
-            if(wakeup_dirty_base) { wakeup_dirty_base[j] = 1; }   /* dirty-sidecar mark */
+            wakeup_sidecar_mark_device(wakeup_dirty, j);
         }
     }
 #endif
@@ -388,7 +389,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
                 int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
                 Kokkos::atomic_max(&Pj.wakeup, wakeup_val);
                 if(need_wakeup) { Kokkos::atomic_store(need_wakeup, 1); }
-                if(wakeup_dirty_base) { wakeup_dirty_base[j] = 1; }   /* dirty-sidecar mark */
+                wakeup_sidecar_mark_device(wakeup_dirty, j);
             }
             /* The kick lands on Pj.Vel immediately, mid-loop, so a later pair
              * involving j scatters off the UPDATED velocity. That is required,
@@ -411,7 +412,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     }
 #endif
 
-    (void)P_base; (void)j; (void)need_wakeup; (void)wakeup_dirty_base;  /* may be unused under specific physics combos */
+    (void)P_base; (void)j; (void)need_wakeup; (void)wakeup_dirty;  /* may be unused under specific physics combos */
 }
 
 
@@ -470,7 +471,7 @@ struct AgsForceSpec {
         int                   j;            /* for flux helpers' (j, P) signature */
         struct particle_data *P_base;       /* = dctx.P */
         int                  *need_wakeup;
-        unsigned char        *wakeup_dirty_base;  /* WakeupDirty sidecar base */
+        WakeupDirtyDeviceView wakeup_dirty;        /* 2-level + queue wakeup dirty sidecar */
 #if defined(DM_SIDM)
 #endif
     };
@@ -677,7 +678,7 @@ struct AgsForceSpec {
         n.j                 = j;
         n.P_base            = dctx.P;
         n.need_wakeup       = dctx.need_wakeup_uvm;
-        n.wakeup_dirty_base = dctx.wakeup_dirty_base;
+        n.wakeup_dirty = dctx.wakeup_dirty;
 #if defined(DM_SIDM)
 #endif
         return n;

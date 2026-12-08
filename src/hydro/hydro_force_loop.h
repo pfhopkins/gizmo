@@ -104,7 +104,7 @@ struct HydroForceNeighborData
     struct gas_cell_data *CellP;
     int                  *TimeBinActive_ptr;    /* evaluating ctx UVM */
     int                  *need_wakeup_ptr;      /* evaluating ctx UVM */
-    unsigned char        *wakeup_dirty_ptr;     /* WakeupDirty sidecar base */
+    WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar */
 };
 
 /* DeviceContext extension. UVM pointers backing the per-call scratch the
@@ -115,7 +115,7 @@ struct HydroForceDeviceContext : NeighborLoopDeviceContextBase
 {
     int  *TimeBinActive_uvm;   /* UVM int[TIMEBINS]; populate copies from host */
     int  *need_wakeup_uvm;     /* UVM int[1]; populate inits to 0 */
-    unsigned char *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
+    WakeupDirtyDeviceView wakeup_dirty;          /* 2-level + queue wakeup dirty sidecar (global UVM) */
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     /* UVM double[num_active * NUM_ISMDUSTCHEM_PASSIVE_SCALARS]; host-precomputed
      * per-active passive scalars (legacy density_gpu.cc:169-188). nullptr when
@@ -457,7 +457,7 @@ struct HydroForceSpec
         nb.CellP              = ctx.CellP;
         nb.TimeBinActive_ptr  = ctx.TimeBinActive_uvm;
         nb.need_wakeup_ptr    = ctx.need_wakeup_uvm;
-        nb.wakeup_dirty_ptr   = ctx.wakeup_dirty_base;
+        nb.wakeup_dirty       = ctx.wakeup_dirty;
         return nb;
     }
 
@@ -504,7 +504,7 @@ struct HydroForceSpec
             neighbor.P, neighbor.CellP,
             neighbor.TimeBinActive_ptr,
             neighbor.need_wakeup_ptr,
-            neighbor.wakeup_dirty_ptr, HYDRO_PAIR_HYDRO_PASS, nullptr);
+            neighbor.wakeup_dirty, HYDRO_PAIR_HYDRO_PASS, nullptr);
     }
 
     /* Host writebacks (post-dispatch). Body in hydro_force_loop.cc.
