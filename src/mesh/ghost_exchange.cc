@@ -1265,7 +1265,8 @@ static void gx_walk_export_discover(
     const struct gx_query_t *local_queries, int n_local_queries,
     int num_pool, unsigned int supply_mask, int search_mode,
     struct ghost_send_set *send_set,
-    struct gx_walk_export_result *res)
+    struct gx_walk_export_result *res,
+    int allow_cold_probe = 1)
 {
     if(res) memset(res, 0, sizeof(*res));
     /* The walk searches with the SAME j-side reach the accept admits with.
@@ -1463,7 +1464,7 @@ static void gx_walk_export_discover(
      * accepts candidates (threaded) and emits serially. */
     /* cold-call probe: with no map yet and one buildable now, a walk that has run longer than the map would cost stops; the
        discovery is then redone with the map (below), so nothing from the stopped walk is used */
-    const double probe_budget = (search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;
+    const double probe_budget = (allow_cold_probe && search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;
 #ifdef _OPENMP
 #define GX_PROBE_CLOCK() omp_get_wtime()   /* thread-safe: read in the threaded walk below */
 #else
@@ -1572,7 +1573,7 @@ static void gx_walk_export_discover(
            redone once (the probe is off on the retry: g_valid is now 1, or build_failed cleared g_tree_ti) */
         if(receiver_ok) {gx_send_set_abandon(send_set);}
         source_reach_map_build_if_due();
-        gx_walk_export_discover(spec, local_queries, n_local_queries, num_pool, supply_mask, search_mode, send_set, res);
+        gx_walk_export_discover(spec, local_queries, n_local_queries, num_pool, supply_mask, search_mode, send_set, res, /*allow_cold_probe=*/0);
         return;
     }
     if(!receiver_ok_all) {

@@ -24,10 +24,11 @@
  * map's measured build time (before its first build, the measured tree build time).  A mapped tree that did not save
  * more than the map's build cost turns it off, and it is retried only above the imbalance that failed to pay.  While it
  * is not wanted a tree build builds nothing and frees everything the map owns.  When wanted, a tree build or moment
- * refresh arms a deferred build (one Alltoall + Alltoallv) that runs at the first post-hmax opportunity
- * (source_reach_map_build_if_due after force_update_hmax, at a symmetric discovery, or at the end-of-hydro fallback
- * while no time has passed since the build), so post-density KernelRadius/divVmax are already folded.  Every decision
- * is rank-uniform and routing stays exact whatever the gate decides.  Each rank keeps the lists for its own leaves U.
+ * refresh arms a deferred build (one Alltoall + Alltoallv) that runs at the first opportunity while no time has passed
+ * since the build: after force_update_hmax (folding post-density KernelRadius/divVmax), at any earlier symmetric
+ * discovery (with a defensive post-hmax refresh if >= 5% of global particles are active and >= 5% of top leaves went
+ * stale), or at the end-of-hydro fallback when no discovery has run on the tree yet.  Every decision is rank-uniform
+ * and routing stays exact whatever the gate decides.  Each rank keeps the lists for its own leaves U.
  * Host only; read-only during the walks. */
 
 /* Collective.  After the top-leaf moment exchange of a tree build or a moment refresh: closes the prior tree's gate
@@ -44,6 +45,10 @@ void source_reach_map_invalidate(void);
  * build). Charges any build/collective time to CPU_TREEBUILD via cpu_charge_child so every caller attributes map work
  * uniformly. Collective; rank-uniform. */
 void source_reach_map_build_if_due(void);
+/* End-of-hydro fallback variant: invokes source_reach_map_build_if_due() only when no symmetric discovery has run on
+ * the current tree yet (g_n_tree == 0), so a final discovery that just enabled g_wanted does not trigger a speculative
+ * map build right before tree close with zero mapped discoveries. Collective; rank-uniform. */
+void source_reach_map_build_if_due_no_discovery(void);
 /* The gate's measurements ride the final receiver vote of a corridor discovery (MPI_MIN over SOURCE_REACH_GATE_NVOTE long longs, times in microseconds):
  * fill before it with this discovery's own time, apply after it.  Rank-uniform decisions. */
 enum {SOURCE_REACH_GATE_NVOTE = 6, SOURCE_REACH_GATE_STOPPED = 4};

@@ -176,7 +176,7 @@ void run(void)
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
 #endif
-        source_reach_map_build_if_due();	/* fallback if hydro/force_update_hmax did not run at All.Ti_Current (no-op if already built) */
+        source_reach_map_build_if_due_no_discovery();	/* fallback if hydro/force_update_hmax did not run at All.Ti_Current (no-op if already built or discovery ran) */
 #ifdef GENERAL_RELATIVITY
         compute_initial_accelerations(); /* GR: seed HydroAccel/DtInternalEnergy from the initial fluxes (a first kick over a nominal step) */
 #endif
@@ -520,7 +520,7 @@ void run(void)
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
 #endif
-        source_reach_map_build_if_due();	/* fallback if hydro/force_update_hmax did not run at All.Ti_Current (no-op if already built) */
+        source_reach_map_build_if_due_no_discovery();	/* fallback if hydro/force_update_hmax did not run at All.Ti_Current (no-op if already built or discovery ran) */
 #ifdef DM_HEATING
         apply_dm_heating();  /* add continuous DM annihilation+decay heating into DtInternalEnergy (after hydro zeros it, before transport/cooling consumes it) */
         cpu_charge(CPU_COOLINGSFR, measure_time());

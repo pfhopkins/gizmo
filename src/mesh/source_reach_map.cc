@@ -428,17 +428,15 @@ void source_reach_map_build(int usable)
             g_b_dirty = 0;
         }
         if(g_map_this_tree) {
-            if(g_n_tree > 0) {
-                /* saved = the imbalance the same discoveries had without the map, at the unmapped rate, minus what they had with it */
-                const double saved = ((g_n_off_last > 0) ? g_E_off_last / g_n_off_last : 0.0) * g_n_tree - g_E_tree;
-                /* the map did not save more than it cost: drop it.  A no-map rate that is only a lower bound (a stopped cold call)
-                   skips this decision once -- the first mapped tree with mapped discoveries -- and is then used as it stands;
-                   a wrong drop is corrected by the next unmapped tree, which measures the true rate */
-                const int skip_once = g_off_censored; g_off_censored = 0;
-                if(!(saved > g_B_all) && !skip_once) {
-                    g_wanted = 0; g_E_nogain = g_E_off_last;
-                    if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree)\n", saved, g_B_all); fflush(stdout);}
-                }
+            /* saved = the imbalance the same discoveries had without the map, at the unmapped rate, minus what they had with it */
+            const double saved = ((g_n_off_last > 0) ? g_E_off_last / g_n_off_last : 0.0) * g_n_tree - g_E_tree;
+            /* the map did not save more than it cost: drop it (including an unused mapped tree with g_n_tree==0).
+               A no-map rate that is only a lower bound (a stopped cold call) skips this decision once -- the first
+               mapped tree -- and is then used as it stands; a wrong drop is corrected by the next unmapped tree. */
+            const int skip_once = g_off_censored; g_off_censored = 0;
+            if(!(saved > g_B_all) && !skip_once) {
+                g_wanted = 0; g_E_nogain = g_E_off_last;
+                if(ThisTask == 0) {printf("source-reach map: off (saved %g s, cost %g s per tree)\n", saved, g_B_all); fflush(stdout);}
             }
         } else if(g_n_tree > 0) {g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_off_censored = g_cur_censored;}
         g_cur_censored = 0;
@@ -488,6 +486,15 @@ void source_reach_map_build_if_due(void)
     cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_srm, my_second()), child0_srm));
 }
 
+void source_reach_map_build_if_due_no_discovery(void)
+{
+    /* End-of-hydro fallback: only build when no symmetric discovery has run on this tree yet.
+     * If a discovery already ran and just turned g_wanted on (g_n_tree > 0), wait for the next
+     * tree rather than building a map right before tree close with zero mapped discoveries. */
+    if(g_n_tree > 0) {return;}
+    source_reach_map_build_if_due();
+}
+
 double source_reach_map_cold_budget(void)
 {
     if(g_valid || g_tree_ti != All.Ti_Current || g_E_nogain >= 0) {return -1.0;}
@@ -510,7 +517,8 @@ void source_reach_map_gate_apply(const long long *a, int symmetric)
     const double tmax = -a[0] * 1.0e-6, tmin = a[1] * 1.0e-6, tb = -a[2] * 1.0e-6;
     g_B_all = (a[3] > 0) ? -1.0 : -a[3] * 1.0e-6;
     g_b_dirty = 0;
-    g_E_tree += DMAX(tmax - tmin, 0.0); g_n_tree++;
+    /* Do not mix unmapped discoveries (e.g. after a failed stale refresh cleared g_valid) into mapped savings. */
+    if(!g_map_this_tree || g_valid) {g_E_tree += DMAX(tmax - tmin, 0.0); g_n_tree++;}
     if(g_map_this_tree && g_valid) {
         /* a map decays on a long-lived tree (members past what it allowed for fall back to the node bound); once the imbalance it has
            let back exceeds what a tree build and a map build cost, the tree is rebuilt, and the map with it (rank-uniform) */
