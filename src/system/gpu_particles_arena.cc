@@ -1015,6 +1015,11 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
     }
 }
 
+extern "C" void gizmo_gpu_free_shared(void *ptr)
+{
+    if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);}
+}
+
 extern "C" void gizmo_gpu_free_device(void *ptr)
 {
     if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);}

@@ -9,6 +9,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../galaxy_sf/single_star_record.h"
 #include "../domain/domain.h"
 
 /* Particles of each type in the input file whose header was read last. The io_header keeps a 32-bit
@@ -42,6 +43,42 @@ static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {
  * by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
+#ifdef INPUT_READ_STELLA_STARS
+/* fresh start (RestartFlag 0) with the single stars of the initial conditions. An absent dataset of the stars (formation time,
+   drawn mass, birth metallicity) arrives as NaN, told apart from a value of zero: the stars missing one are counted here and the
+   run stops. The fill is per file, so in multi-file ICs a star in a file without the dataset is caught. Binary IC formats (1, 2)
+   have no block labels, so an absent block cannot be told this way. ICs without SingleStarDrawnMass have no single stars. */
+static long long stella_ic_no_drawn_mass; /* Type 4 particles read without a drawn mass */
+static void stella_ic_stars_check(void)
+{
+    long long n[7] = {stella_ic_no_drawn_mass, 0, 0, 0, 0, 0, 0}; /* + no age, age after TimeBegin, no birth Z, birth Z <= 0, stars, formation scale factor <= 0 */
+    for(int i = 0; i < NumPart; i++) {
+        if(P[i].Type != 4 || P[i].StarIdx <= 0) {continue;}
+        double Zb = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];
+        n[5]++;
+        if(isnan(P[i].StellarAge)) {n[1]++;} else if(P[i].StellarAge > All.TimeBegin) {n[2]++;}
+        if(All.ComovingIntegrationOn && !isnan(P[i].StellarAge) && P[i].StellarAge <= 0) {n[6]++;} /* a formation scale factor; physical time 0 is legal */
+        if(isnan(Zb)) {n[3]++;} else if(Zb <= 0) {n[4]++;}
+    }
+    MPI_Allreduce(MPI_IN_PLACE, n, 7, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(ThisTask == 0) {
+        printf("INPUT_READ_STELLA_STARS: %lld single stars in the initial conditions keep their formation time and record\n", n[5]);
+        if(n[0]) {printf("INPUT_READ_STELLA_STARS: the ICs have no SingleStarDrawnMass for %lld Type 4 particles: they are not single stars\n", n[0]);}
+        if(n[1]) {printf("INPUT_READ_STELLA_STARS: %lld single stars (positive drawn mass) have no StellarFormationTime dataset\n", n[1]);}
+        if(n[2]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a StellarFormationTime after TimeBegin (negative age)\n", n[2]);}
+        if(n[3]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have no SingleStarBirthMetallicity dataset\n", n[3]);}
+        if(n[4]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a SingleStarBirthMetallicity of zero or below\n", n[4]);}
+        if(n[6]) {printf("INPUT_READ_STELLA_STARS: %lld single stars have a formation scale factor of zero or below (ComovingIntegrationOn)\n", n[6]);}
+        fflush(stdout);
+    }
+    if(n[1]) {endrun(91603);}
+    if(n[2]) {endrun(91604);}
+    if(n[3]) {endrun(91605);}
+    if(n[4]) {endrun(91606);}
+    if(n[6]) {endrun(91608);}
+}
+#endif
+
 void read_ic(char *fname)
 {
     long i; int num_files, rest_files, ngroups, gr, filenr, primaryTask, lastTask, groupTaskIterator;
@@ -57,6 +94,9 @@ void read_ic(char *fname)
      * the optional-block HDF5 reader inside the `if(hdf5_dataset >= 0)`
      * branch after H5Dread succeeds. */
     for(int t = 0; t < 6; t++) { CBE_Moments_LoadedFromIC_PType[t] = 0; }
+#endif
+#ifdef INPUT_READ_STELLA_STARS
+    stella_ic_no_drawn_mass = 0;
 #endif
 #ifdef METALS
     for(int t = 0; t < 6; t++) { Metallicity_LoadedFromIC_PType[t] = 0; }
@@ -399,6 +439,9 @@ void read_ic(char *fname)
     }
 
     for(i = 0; i < N_gas; i++) {CellP[i].InternalEnergyPred = CellP[i].InternalEnergy = DMAX(All.MinEgySpec, CellP[i].InternalEnergy);}
+#ifdef INPUT_READ_STELLA_STARS
+    if(RestartFlag == 0) {stella_ic_stars_check();}
+#endif
     gizmo_exit_bad_stop_if_requested("read_ic:done");   /* final all-rank drain (replaces the closing barrier) */
     if(ThisTask == 0) {printf("Reading done. Total number of particles :  %d%09d\n\n", (int) (All.TotNumPart / 1000000000), (int) (All.TotNumPart % 1000000000)); fflush(stdout);}
 
@@ -565,6 +608,26 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+#ifdef GALSF_RESOLVEDISM
+        case IO_SINGLE_STAR_DRAWN_MASS: /* a star with a drawn mass > 0 gets a record; the birth metallicity fills it */
+        case IO_SINGLE_STAR_BIRTH_Z:
+            for(n = 0; n < pc; n++) {
+                double v = *fp++;
+                if(blocknr == IO_SINGLE_STAR_DRAWN_MASS) {
+#ifdef INPUT_READ_STELLA_STARS
+                    if(RestartFlag == 0 && P[offset + n].Type == 4 && isnan(v)) {stella_ic_no_drawn_mass++;}
+#endif
+                    if(v > 0 && P[offset + n].StarIdx <= 0) {struct single_star_record r; memset(&r, 0, sizeof(r)); P[offset + n].StarIdx = single_star_record_new(&r);}
+                    if(P[offset + n].StarIdx > 0) {SingleStars.M_drawn[single_star_slot(P[offset + n].StarIdx)] = v;}
+                } else if(P[offset + n].StarIdx > 0) {SingleStars.Z_birth[single_star_slot(P[offset + n].StarIdx)] = v;}
+            }
+            break;
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+        case IO_SINGLE_STAR_BIRTH_DENSITY: /* fills an existing record */
+            for(n = 0; n < pc; n++) {double v = *fp++; if(P[offset + n].StarIdx > 0) {SingleStars.rho_birth[single_star_slot(P[offset + n].StarIdx)] = (float) v;}}
+            break;
+#endif
+#endif
         case IO_AGE:		/* Age of stars */
 #ifdef GALSF
             for(n = 0; n < pc; n++) {P[offset + n].StellarAge = *fp++;}
@@ -1547,6 +1610,13 @@ int read_file(char *fname, int readTask, int lastTask)
                       absent dataset zero-fills (= formed at t=0). */
                    && blocknr != IO_AGE
 #endif
+#ifdef INPUT_READ_STELLA_STARS
+                   && blocknr != IO_SINGLE_STAR_DRAWN_MASS && blocknr != IO_SINGLE_STAR_BIRTH_Z /* initial conditions may carry single stars */
+#ifdef GALSF_RESOLVEDISM_STELLAR_TABLES
+                   && blocknr != IO_SINGLE_STAR_BIRTH_DENSITY
+#endif
+                   && blocknr != IO_AGE /* their formation times: init.cc keeps them for the stars with a record */
+#endif
                    )
                                 continue;	/* ignore all other blocks in initial conditions */
 
@@ -1902,6 +1972,13 @@ int read_file(char *fname, int readTask, int lastTask)
                                         {
                                             if(get_input_float_bytes(blocknr) == sizeof(double)) {for(int n_one = 0; n_one < pc; n_one++) {((double *) CommBuffer)[n_one] = -1;}}
                                             else {for(int n_one = 0; n_one < pc; n_one++) {((float *) CommBuffer)[n_one] = -1;}}
+                                        }
+#endif
+#ifdef INPUT_READ_STELLA_STARS
+                                        if(RestartFlag == 0 && type == 4 && (blocknr == IO_AGE || blocknr == IO_SINGLE_STAR_DRAWN_MASS || blocknr == IO_SINGLE_STAR_BIRTH_Z)) /* absent: NaN = not in the file, told apart from a present zero */
+                                        {
+                                            if(get_input_float_bytes(blocknr) == sizeof(double)) {for(int n_one = 0; n_one < pc; n_one++) {((double *) CommBuffer)[n_one] = NAN;}}
+                                            else {for(int n_one = 0; n_one < pc; n_one++) {((float *) CommBuffer)[n_one] = NAN;}}
                                         }
 #endif
                                         if(RestartFlag == 2 && (blocknr == IO_EOS_STRESS_TENSOR || blocknr == IO_EOS_RECENT_YIELD_MEMORY) && ThisTask == readTask && !printed_missing_stress)

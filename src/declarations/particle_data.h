@@ -17,6 +17,9 @@ extern ALIGN(32) struct particle_data
 #else
     MyIDType ID_generation;
 #endif
+#ifdef GALSF_RESOLVEDISM_RECORDS
+    int StarIdx;                    /*!< single-star record slot + 1, 0 = none (galaxy_sf/single_star_record.h) */
+#endif
     
     integertime Ti_begstep;         /*!< marks start of current timestep of particle on integer timeline */
     integertime Ti_current;         /*!< current time of the particle */

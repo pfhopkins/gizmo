@@ -10,6 +10,7 @@
 #include "../declarations/gpu_rng.h"
 #include "../mesh/kernel.h"
 #include "../eos/composition_registry.h"
+#include "../galaxy_sf/single_star_record.h"
 
 
 /*! \file init.c
@@ -297,6 +298,9 @@ void init(void)
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type != 5) /* sink particles have their age read from the IC */
 #endif
+#ifdef INPUT_READ_STELLA_STARS
+            if(!(P[i].Type == 4 && P[i].StarIdx > 0)) /* single stars of the ICs (a record: read_ic.cc) keep their formation time */
+#endif
             {P[i].StellarAge = 0;}
         }
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
@@ -379,6 +383,9 @@ void init(void)
         if(RestartFlag == 0) {
 #if defined(INPUT_READ_SINKPROPS) && defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type != 5) /* sink particles have their age read from the IC */
+#endif
+#ifdef INPUT_READ_STELLA_STARS
+            if(!(P[i].Type == 4 && P[i].StarIdx > 0)) /* single stars of the ICs (a record: read_ic.cc) keep their formation time */
 #endif
             {static constexpr uint64_t INITIAL_STELLAR_AGE_RNG_SALT = gizmo_loop_rng_salt("initial_stellar_age");
              double u_age = particle_random_number(i, INITIAL_STELLAR_AGE_RNG_SALT, 0, 0);
@@ -472,11 +479,18 @@ void init(void)
 
 
 #ifdef METALS
-        if(RestartFlag == 0 && Metallicity_LoadedFromIC_PType[P[i].Type] != 1) { /* types whose ICs held this build's full Metallicity keep it */
+        if(RestartFlag == 0 && (Metallicity_LoadedFromIC_PType[P[i].Type] != 1 /* types whose ICs held this build's full Metallicity keep it */
+#ifdef INPUT_READ_STELLA_STARS
+                                || (P[i].Type == 4 && P[i].StarIdx > 0) /* but a single star of the ICs takes its birth metallicity, below */
+#endif
+                                )) {
 #if defined(INIT_STELLAR_METALS_AGES_DEFINED)
             P[i].Metallicity[0] = All.InitMetallicityinSolar*All.SolarAbundances[0];
 #else
             P[i].Metallicity[0] = 0;
+#endif
+#ifdef INPUT_READ_STELLA_STARS
+            if(P[i].Type == 4 && P[i].StarIdx > 0) {P[i].Metallicity[0] = SingleStars.Z_birth[single_star_slot(P[i].StarIdx)];} /* its birth metallicity, solar pattern */
 #endif
             /* initialize abundance ratios. for now, assume solar. only set the base cooling/tracer species,
                not dustchem or nuclear passive scalars which are initialized from ICs or their own modules. */

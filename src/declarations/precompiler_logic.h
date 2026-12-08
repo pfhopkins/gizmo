@@ -1999,6 +1999,17 @@
 #define EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
 #endif
 
+/* single stars (Stella): a compact record per IMF-sampled star (galaxy_sf/single_star_record.h) */
+#if defined(INPUT_READ_STELLA_STARS) && !defined(GALSF_RESOLVEDISM)
+#error "INPUT_READ_STELLA_STARS needs GALSF_RESOLVEDISM"
+#endif
+#if defined(GALSF_RESOLVEDISM) && !defined(GALSF)
+#error "GALSF_RESOLVEDISM needs GALSF (the stars' formation times)"
+#endif
+#ifdef GALSF_RESOLVEDISM
+#define GALSF_RESOLVEDISM_RECORDS /* compact star records and P[i].StarIdx */
+#endif
+
 /* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
 #if defined(HYDRO_KERNEL_SURFACE_VOLCORR) && (defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS))
 #define KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE /* cells carry a CompositionType: the surface correction stands down at material interfaces (mesh/kernel.h) */

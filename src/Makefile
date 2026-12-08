@@ -1307,6 +1307,12 @@ INCL     += structure/hbt/hbt_catalogue.h structure/hbt/hbt_history_core.h struc
             structure/hbt/hbt_collective_mpi.h structure/hbt/hbt_so_core.h
 endif
 
+# single-star records (GALSF_RESOLVEDISM): per-star slots that follow the particle through exchange, restart and snapshots
+ifeq (GALSF_RESOLVEDISM,$(findstring GALSF_RESOLVEDISM,$(CONFIGVARS)))
+OBJS     += galaxy_sf/single_star_record.o
+INCL     += galaxy_sf/single_star_record.h
+endif
+
 # single-star stellar evolution tables (stella-tables, installed with scripts/get_stella_tables.sh); the lookups are
 # header-only (stellar_evolution_tables.h), the load and the device copy are GPU-compiled
 ifeq (GALSF_RESOLVEDISM_STELLAR_TABLES,$(findstring GALSF_RESOLVEDISM_STELLAR_TABLES,$(CONFIGVARS)))
