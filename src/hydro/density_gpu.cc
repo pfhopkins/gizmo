@@ -210,23 +210,8 @@ static inline void pack_substep_cell_full(struct transport_substep_cell_compact 
     pack_substep_cell_dyn(dst, c);
 }
 
-static void hydro_substep_cells_release(void)
-{
-    /* Release device HBM allocations immediately so domain/treebuild sees full HBM;
-     * retain host/pinned staging buffers across steps (freed at shutdown by
-     * hydro_substep_host_cache_release()) to avoid per-step hipHostMalloc/mmap churn. */
-    if(g_substep_dev_out)   {gizmo_gpu_free_device(g_substep_dev_out);   g_substep_dev_out = nullptr;}
-    g_substep_dev_out_rows = 0;
-    if(g_substep_dev_dyn)   {gizmo_gpu_free_device(g_substep_dev_dyn);   g_substep_dev_dyn = nullptr;}
-    g_substep_dev_dyn_cap = 0;
-    if(g_substep_dev_cells) {gizmo_gpu_free_device(g_substep_dev_cells); g_substep_dev_cells = nullptr;}
-    g_substep_dev_cells_slots = 0;
-    g_substep_dev_cells_packed = 0;
-    g_substep_dev_cells_active = 0;
-    g_substep_dirty_prefix_max = 0;
-    g_substep_prepacked_act_rows = 0;
-    g_substep_ghost_sync_all = 0;
-}
+static constexpr size_t GIZMO_SUBSTEP_PINNED_RETAIN_CAP_BYTES = 128ULL * 1024ULL * 1024ULL;
+static constexpr size_t GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES   = 256ULL * 1024ULL * 1024ULL;
 
 static void hydro_substep_host_buffers_free(void)
 {
@@ -245,6 +230,50 @@ static void hydro_substep_host_buffers_free(void)
     }
     g_substep_host_dyn_pinned = 0;
     g_substep_host_dyn_cap = 0;
+    std::vector<int>().swap(g_substep_ghost_idx_buf);
+}
+
+static void hydro_substep_cells_release(void)
+{
+    /* Release device HBM allocations immediately so domain/treebuild sees full HBM;
+     * retain host/pinned staging buffers across steps only up to bounded caps so
+     * peak full-step buffers are not held indefinitely. */
+    if(g_substep_dev_out)   {gizmo_gpu_free_device(g_substep_dev_out);   g_substep_dev_out = nullptr;}
+    g_substep_dev_out_rows = 0;
+    if(g_substep_dev_dyn)   {gizmo_gpu_free_device(g_substep_dev_dyn);   g_substep_dev_dyn = nullptr;}
+    g_substep_dev_dyn_cap = 0;
+    if(g_substep_dev_cells) {gizmo_gpu_free_device(g_substep_dev_cells); g_substep_dev_cells = nullptr;}
+    g_substep_dev_cells_slots = 0;
+    g_substep_dev_cells_packed = 0;
+    g_substep_dev_cells_active = 0;
+    g_substep_dirty_prefix_max = 0;
+    g_substep_prepacked_act_rows = 0;
+    g_substep_ghost_sync_all = 0;
+    std::vector<int>().swap(g_substep_ghost_idx_buf);
+    const size_t dyn_b  = (size_t)g_substep_host_dyn_cap  * sizeof(struct transport_substep_cell_dyn);
+    const size_t out_b  = (size_t)g_substep_host_out_cap  * sizeof(struct transport_substep_out);
+    const size_t full_b = (size_t)g_substep_host_full_cap * sizeof(struct transport_substep_cell_compact);
+    const size_t pinned_b = (g_substep_host_dyn_pinned ? dyn_b : 0) + (g_substep_host_out_pinned ? out_b : 0);
+    if(pinned_b > GIZMO_SUBSTEP_PINNED_RETAIN_CAP_BYTES) {
+        if(g_substep_host_dyn && g_substep_host_dyn_pinned) {
+            gizmo_gpu_free_pinned_host(g_substep_host_dyn);
+            g_substep_host_dyn = nullptr; g_substep_host_dyn_pinned = 0; g_substep_host_dyn_cap = 0;
+        }
+        if(g_substep_host_out && g_substep_host_out_pinned) {
+            gizmo_gpu_free_pinned_host(g_substep_host_out);
+            g_substep_host_out = nullptr; g_substep_host_out_pinned = 0; g_substep_host_out_cap = 0;
+        }
+    }
+    const size_t cur_dyn_b = (size_t)g_substep_host_dyn_cap * sizeof(struct transport_substep_cell_dyn);
+    const size_t cur_out_b = (size_t)g_substep_host_out_cap * sizeof(struct transport_substep_out);
+    if(full_b + cur_dyn_b + cur_out_b > GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES) {
+        if(g_substep_host_full) {
+            free(g_substep_host_full); g_substep_host_full = nullptr; g_substep_host_full_cap = 0;
+        }
+        if(cur_dyn_b + cur_out_b > GIZMO_SUBSTEP_HOST_RETAIN_CAP_BYTES) {
+            hydro_substep_host_buffers_free();
+        }
+    }
 }
 #endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
 
@@ -319,7 +348,7 @@ void hydro_substep_host_cache_release(void)
 #endif
 }
 
-void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, int n_sub,
+void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, long long total_later_rows,
                                      int n_rows_later,
                                      const int *active_host,
                                      const int64_t *offsets_host,
@@ -355,10 +384,10 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, int n_sub,
 
 #ifdef TRANSPORT_SUBSTEP_COMPACT_HBM
     /* Stage 2 (rank-local, amortized O(n_slots) gate): Compact HBM cell snapshot + pinned sparse-delta
-     * staging + pinned output buffer. Only enabled when this rank's substep work amortizes the one-time
-     * O(n_slots) initial pack, so tiny-N steps do zero O(n_slots) work while busy ranks get full HBM speed. */
-    const long long n_later_sub = (n_sub > 1) ? (long long)(n_sub - 1) : 1LL;
-    if(n_slots <= 0 || n_rows_later < 2048 || (long long)n_rows_later * n_later_sub < (long long)n_slots / 2) {
+     * staging + pinned output buffer. Only enabled when this rank's cumulative later-round row work
+     * amortizes the one-time O(n_slots) initial pack, so tiny-N steps do zero O(n_slots) work while
+     * busy ranks get full HBM speed. */
+    if(n_slots <= 0 || n_rows_later < 2048 || total_later_rows < (long long)n_slots / 2) {
         return;
     }
     const int dyn_cap = n_rows_later + ((num_ghosts > 0) ? num_ghosts : 0);
@@ -410,7 +439,7 @@ void hydro_substep_dev_cache_acquire(int n_slots, int num_ghosts, int n_sub,
     g_substep_ghost_sync_all   = 0;
     g_substep_dev_cells_active = 1;
 #else
-    (void)n_slots; (void)num_ghosts; (void)n_sub;
+    (void)n_slots; (void)num_ghosts; (void)total_later_rows;
 #endif
 }
 
@@ -487,19 +516,26 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
     g_substep_prepacked_act_rows = 0;
 
     int n_gh_up = 0;
-    const bool use_ghost_filter = (num_ghosts > 0 && filter_active && !g_substep_ghost_sync_all
-                                   && slot_stride != nullptr && filter_s_a >= 0);
+    bool use_ghost_filter = (num_ghosts > 0 && filter_active && !g_substep_ghost_sync_all
+                             && slot_stride != nullptr && filter_s_a >= 0);
     if(use_ghost_filter) {
         g_substep_ghost_idx_buf.clear();
-        for(int g = 0; g < num_ghosts; g++) {
-            const int idx = num_local + g;
-            const int st = (idx >= 0 && idx < slot_stride_len) ? slot_stride[idx] : 0;
-            if(st <= 0) {continue;}
-            if(((filter_s_a & (st - 1)) == 0) || (filter_s_b >= 0 && (filter_s_b & (st - 1)) == 0)) {
-                g_substep_ghost_idx_buf.push_back(idx);
+        try {
+            for(int g = 0; g < num_ghosts; g++) {
+                const int idx = num_local + g;
+                const int st = (idx >= 0 && idx < slot_stride_len) ? slot_stride[idx] : 0;
+                if(st <= 0) {continue;}
+                if(((filter_s_a & (st - 1)) == 0) || (filter_s_b >= 0 && (filter_s_b & (st - 1)) == 0)) {
+                    g_substep_ghost_idx_buf.push_back(idx);
+                }
             }
+            n_gh_up = (int)g_substep_ghost_idx_buf.size();
+        } catch(const std::bad_alloc &) {
+            g_substep_ghost_idx_buf.clear();
+            use_ghost_filter = false;
+            n_gh_up = num_ghosts;
+            g_substep_ghost_sync_all = 0;
         }
-        n_gh_up = (int)g_substep_ghost_idx_buf.size();
     } else {
         n_gh_up = (num_ghosts > 0) ? num_ghosts : 0;
         g_substep_ghost_sync_all = 0;
@@ -558,8 +594,9 @@ void hydro_substep_dev_cache_sync_cells(struct particle_data *P_host,
             }
         }
     }
-    /* Async 0-fence DMA upload on default in-order stream (ordered ahead of hydro_substep_scatter_dyn
-     * and hydro_substep_cached_compact_kernel; single fence happens after output download). */
+    /* Async DMA upload on default in-order stream (ordered ahead of hydro_substep_scatter_dyn and
+     * hydro_substep_cached_compact_kernel; gizmo_gpu_kernel_launch fences after the flux kernel,
+     * guaranteeing g_substep_host_dyn reads have completed before the next kick prepacks into it). */
     if(g_substep_host_dyn_pinned) {
         Kokkos::View<struct transport_substep_cell_dyn *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> d_v(g_substep_dev_dyn, (size_t)n_delta);
         Kokkos::View<const struct transport_substep_cell_dyn *, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> h_v(g_substep_host_dyn, (size_t)n_delta);

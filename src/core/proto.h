@@ -1602,7 +1602,7 @@ GIZMO_GPU_FUNCTION void rt_eddington_update_calculation(int j, struct particle_d
 #ifdef RADTRANSFER
 GIZMO_GPU_FUNCTION void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
 #ifdef RT_INFRARED
-GIZMO_GPU_FUNCTION double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell);
 #endif
 #endif
 #endif

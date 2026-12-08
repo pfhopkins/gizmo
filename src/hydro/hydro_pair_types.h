@@ -201,16 +201,16 @@ struct transport_substep_out {
  * Reuses rt_diffusion_explicit_compute_pair_impl verbatim via template parameters,
  * eliminating per-substep XNACK host<->GPU paging of full CellP on discrete GPUs. */
 struct transport_substep_cell_compact {
-    MyFloat Mass;
-    MyFloat Density;
+    MyDouble Mass;
+    MyDouble Density;
     double dt_phys;
-    Vec3<MyFloat> VelPred;
+    Vec3<MyDouble> VelPred;
 #ifdef SHEARING_BOX
     Vec3<MyDouble> Pos;
 #endif
 #ifdef SINK_WIND_SPAWN
     MyIDType ID;
-    MyFloat ConditionNumber; /* already sign-flipped when FlagForConstrainedGradients == 0 */
+    MyDouble ConditionNumber; /* already sign-flipped when FlagForConstrainedGradients == 0 */
 #endif
     MyDouble Rad_E_gamma_Pred[N_RT_FREQ_BINS];
     Vec3<MyDouble> Rad_Flux_Pred[N_RT_FREQ_BINS];

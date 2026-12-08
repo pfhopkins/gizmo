@@ -1613,7 +1613,7 @@ static SidxRaiseWorkspace g_sidx_raise_ws;
 
 static void sidx_raise_ws_free(void)
 {
-    if(g_sidx_raise_ws.d_rec) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(g_sidx_raise_ws.d_rec); g_sidx_raise_ws.d_rec = nullptr;}
+    if(g_sidx_raise_ws.d_rec) {gizmo_gpu_free_device(g_sidx_raise_ws.d_rec); g_sidx_raise_ws.d_rec = nullptr;}
     if(g_sidx_raise_ws.h_rec) {
         if(g_sidx_raise_ws.h_pinned) {gizmo_gpu_free_pinned_host(g_sidx_raise_ws.h_rec);}
         else                         {delete[] g_sidx_raise_ws.h_rec;}
@@ -1627,6 +1627,8 @@ void sidx_raise_workspace_release(void)
 {
     if(g_sidx_raise_ws.d_rec) {Kokkos::fence();}
     sidx_raise_ws_free();
+    delete g_step_sidx_pending_motion;
+    g_step_sidx_pending_motion = nullptr;
 }
 
 static int sidx_raise_ws_ensure(int want)
@@ -1651,7 +1653,7 @@ static int sidx_raise_ws_ensure(int want)
             catch(const std::bad_alloc &) {h_rec = nullptr;}
         }
         if(!h_rec) {
-            Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_rec);
+            gizmo_gpu_free_device(d_rec);
             continue;
         }
         g_sidx_raise_ws.d_rec    = d_rec;
@@ -1833,7 +1835,7 @@ static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *r
             if(r.j < 0) {return;}
             const int slot = slot_of[r.j - source_base];
             if(slot < 0) {return;}
-            if(r.type == SIDX_RAISE_LEFT_POOL) {pool[slot] = -1; return;}
+            if(r.type == SIDX_RAISE_LEFT_POOL) {Kokkos::atomic_store(&pool[slot], -1); return;}
             struct SidxRaise m;
             for(int d = 0; d < 3; d++) {m.u_min[d] = r.u_min[d]; m.u_max[d] = r.u_max[d];}
             if(shear_folds && m.u_min[0] <= m.u_max[0]) {sidx_image_velocity_union(m.u_min, m.u_max, shear_folds[2 * (size_t)slot], shear_folds[2 * (size_t)slot + 1]);}
@@ -1851,10 +1853,17 @@ static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *r
             for(int node = tile->bvh_leaf; node >= 0 && sidx_widen(&bvh[node], m); node = bvh[node].parent) {}
         });
         Kokkos::fence();
-        gizmo_gpu_check_last_error("sidx_raise_members", nk);
+        if(gizmo_gpu_check_last_error("sidx_raise_members", nk) != 0) {
+            gizmo_gpu_free_device(d_rec);
+            seg->rebuild_needed = 1;
+            return 2;
+        }
     }
     gizmo_gpu_free_device(d_rec);
-    if(!walk_paths) {sidx_widen_all_levels(seg);}
+    if(!walk_paths && sidx_widen_all_levels(seg) != 0) {
+        seg->rebuild_needed = 1;
+        return 2;
+    }
     return 0;
 }
 
@@ -1886,41 +1895,50 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
         if(!g_step_sidx_pending_motion) {seg->rebuild_needed = 1; return;}
     }
     std::vector<SidxRaiseRecord> tmp;
-    try {tmp.resize((size_t) n);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
-    int fault = 0;
+    const int chunk_max = (n < (int) SIDX_PENDING_MOTION_CAP) ? n : (int) SIDX_PENDING_MOTION_CAP;
+    try {tmp.resize((size_t) chunk_max);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
+    for(int base = 0; base < n; base += chunk_max) {
+        const int nc = (n - base < chunk_max) ? (n - base) : chunk_max;
+        int fault = 0;
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) reduction(|:fault) if(n >= 1024)
+        #pragma omp parallel for schedule(static) reduction(|:fault) if(nc >= 1024)
 #endif
-    for(int k = 0; k < n; k++) {
-        SidxRaiseRecord &r = tmp[(size_t) k];
-        const int j = idx_host[k];
-        r.j = -1; r.type = -1; r.r = 0; r.r_drifted = 0; r.rho = 0;
-        for(int d = 0; d < 3; d++) {r.u_min[d] = MAX_REAL_NUMBER; r.u_max[d] = -MAX_REAL_NUMBER;}
-        if(j < source_base || j >= source_end) {continue;}
-        const int type = (int) P[j].Type;
-        if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {r.j = j; r.type = SIDX_RAISE_LEFT_POOL; continue;}
-        if(!sfc_pool_member(&P[j], type_bitmask)) {continue;}
-        if(sfc_member_motion_range(j, P, CellP, r.u_min, r.u_max, &r.rho)) {fault |= 1; continue;}
-        r.j = j;
-    }
-    if(fault) {
-        seg->rebuild_needed = 1;
-        sidx_clear_pending_motion();
-        gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
-                                      "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
-        return;
-    }
-    try {
-        for(int k = 0; k < n; k++) {
-            if(tmp[(size_t) k].j >= 0) {g_step_sidx_pending_motion->push_back(tmp[(size_t) k]);}
+        for(int k = 0; k < nc; k++) {
+            SidxRaiseRecord &r = tmp[(size_t) k];
+            const int j = idx_host[base + k];
+            r.j = -1; r.type = -1; r.r = 0; r.r_drifted = 0; r.rho = 0;
+            for(int d = 0; d < 3; d++) {r.u_min[d] = MAX_REAL_NUMBER; r.u_max[d] = -MAX_REAL_NUMBER;}
+            if(j < source_base || j >= source_end) {continue;}
+            const int type = (int) P[j].Type;
+            if(type < 0 || type >= TILE_NUM_PTYPES || !((1 << type) & type_bitmask)) {r.j = j; r.type = SIDX_RAISE_LEFT_POOL; continue;}
+            if(!sfc_pool_member(&P[j], type_bitmask)) {continue;}
+            if(sfc_member_motion_range(j, P, CellP, r.u_min, r.u_max, &r.rho)) {fault |= 1; continue;}
+            r.j = j;
         }
-    } catch(const std::bad_alloc &) {
-        seg->rebuild_needed = 1;
-        sidx_clear_pending_motion();
-        return;
-    }
-    if(g_step_sidx_pending_motion->size() >= SIDX_PENDING_MOTION_CAP) {
-        sidx_flush_pending_motion(idx);
+        if(fault) {
+            seg->rebuild_needed = 1;
+            sidx_clear_pending_motion();
+            gizmo_request_controlled_stop(7740, "a particle kept in the neighbour index has a velocity that is not finite, "
+                                          "so no search can bound where it is", __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        try {
+            for(int k = 0; k < nc; k++) {
+                if(tmp[(size_t) k].j >= 0) {
+                    if(g_step_sidx_pending_motion->size() >= SIDX_PENDING_MOTION_CAP) {
+                        if(sidx_flush_pending_motion(idx) != 0) {return;}
+                    }
+                    g_step_sidx_pending_motion->push_back(tmp[(size_t) k]);
+                }
+            }
+        } catch(const std::bad_alloc &) {
+            seg->rebuild_needed = 1;
+            sidx_clear_pending_motion();
+            return;
+        }
+        if(g_step_sidx_pending_motion->size() >= SIDX_PENDING_MOTION_CAP) {
+            if(sidx_flush_pending_motion(idx) != 0) {return;}
+        }
     }
 }
 
@@ -2791,8 +2809,8 @@ static void ngl_build_impl(struct particle_data *P_shared, int num_total,
         int k = 1;
         while(k < num_active && gnl->offsets[k + 1] <= max_pairs) {k++;}
         *fit_sources = k;
-        Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_counts);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(d_scratch);
+        gizmo_gpu_free_device(d_counts);
+        gizmo_gpu_free_device(d_scratch);
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_source_pos);
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_radii);
         ngl_leave_csr_empty(gnl, num_active);

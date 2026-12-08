@@ -2288,22 +2288,22 @@ struct GpuGravPacketWalk {
                     }
                 } else {
                     /* All walk scratch (including ctr, read above) is dead once every thread passes
-                       this barrier; fold in O(log2(lanes)) steps using <= team_size/2 overlaid slots. */
+                       this barrier; fold in O(log2(lanes)) steps using <= team_size/2 overlaid slots
+                       in ascending adjacent-pair order so every combine(left, right) has all lanes in
+                       left < all lanes in right (preserving exact left-most tie-breaking). */
                     team.team_barrier();
                     gpu_grav_member_sums_t *partials = (gpu_grav_member_sums_t *) (scratch + plan.lane_sums);
                     const int half_stride = lanes / 2;
-                    for(int rem = lanes; rem > 1; ) {
-                        const int hi_start = (rem + 1) / 2;
-                        const int n_hi = rem - hi_start;
-                        if(serves && sub_lane >= hi_start && sub_lane < rem) {
-                            partials[(size_t) member * half_stride + (sub_lane - hi_start)] = sums;
+                    for(int stride = 1; stride < lanes; stride <<= 1) {
+                        const int span = stride << 1;
+                        if(serves && (sub_lane & (span - 1)) == stride) {
+                            partials[(size_t) member * half_stride + (sub_lane / span)] = sums;
                         }
                         team.team_barrier();
-                        if(serves && sub_lane < n_hi) {
-                            gpu_grav_member_sums_combine(sums, partials[(size_t) member * half_stride + sub_lane], in.open.ptype);
+                        if(serves && (sub_lane & (span - 1)) == 0 && (sub_lane + stride) < lanes) {
+                            gpu_grav_member_sums_combine(sums, partials[(size_t) member * half_stride + (sub_lane / span)], in.open.ptype);
                         }
                         team.team_barrier();
-                        rem = hi_start;
                     }
                 }
             }

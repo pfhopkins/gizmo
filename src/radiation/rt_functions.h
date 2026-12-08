@@ -1510,9 +1510,12 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
 #endif
 #if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
     /* Cell-invariant IR gas opacity state + Trad/fdust caches shared across non-IR dust bands,
-     * IR pre/post-advection absorption, post-Tdust opacity fraction, and optional final Rad_Kappa[IR]. */
+     * IR pre/post-advection absorption, post-Tdust opacity fraction, and optional final Rad_Kappa[IR].
+     * Snapshot InternalEnergy/InternalEnergyPred at init so any subsequent heating (COOLING_OPERATOR_SPLIT,
+     * FLD pressure work, intensity work) invalidates the cached H- ionization state. */
     struct rt_ir_gas_cell_state ir_gas_st;
     int ir_gas_st_ready = 0;
+    double ir_gas_u0 = 0.0, ir_gas_up0 = 0.0;
     struct rt_ir_trad_gas_cache ir_trad_tc;
     ir_trad_tc.Trad_eval = -1.0;
     ir_trad_tc.have_k_electron = 0;
@@ -1523,6 +1526,19 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
         return ir_fdust_val;
     };
     double ir_last_ktot = 0.0, ir_last_tdust = -1.0, ir_last_trad = -1.0;
+    auto ensure_ir_gas_state_fresh = [&]() {
+        if(!ir_gas_st_ready
+           || (double)cell[i].InternalEnergy != ir_gas_u0
+           || (double)cell[i].InternalEnergyPred != ir_gas_up0) {
+            rt_ir_gas_cell_state_init(i, pp, cell, &ir_gas_st);
+            ir_gas_st_ready = 1;
+            ir_gas_u0 = (double)cell[i].InternalEnergy;
+            ir_gas_up0 = (double)cell[i].InternalEnergyPred;
+            ir_trad_tc.Trad_eval = -1.0;
+            ir_last_tdust = -1.0;
+            ir_last_trad = -1.0;
+        }
+    };
     const double nonir_Zfac =
 #ifdef METALS
         (i >= 0) ? (pp[i].Metallicity[0] / All.SolarAbundances[0]) : 1.0;
@@ -1535,8 +1551,7 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
 #else
         0.35;
 #endif
-    const double nonir_rho_c = (C_LIGHT_CODE_REDUCED) * 0.5 * UNIT_SURFDEN_IN_CGS * (cell[i].Density * All.cf_a3inv);
-    (void)nonir_Zfac; (void)nonir_kappa_HHe; (void)nonir_rho_c;
+    (void)nonir_Zfac; (void)nonir_kappa_HHe;
 #endif
 #endif
 
@@ -1564,7 +1579,7 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
 #if defined(RT_INFRARED) && !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
             double ir_ktot = 0, ir_kgas_abs = 0, ir_tdust_eval = 0, ir_trad_eval = 0;
             if(kf == RT_FREQ_BIN_INFRARED) {
-                if(!ir_gas_st_ready) {rt_ir_gas_cell_state_init(i, pp, cell, &ir_gas_st); ir_gas_st_ready = 1;}
+                ensure_ir_gas_state_fresh();
                 rt_ir_clamp_cell_temps(i, cell, &ir_tdust_eval, &ir_trad_eval);
                 const double fd0 = eval_fdust_cached(ir_tdust_eval);
                 double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
@@ -1586,22 +1601,22 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
 #endif
 #ifdef RT_LYMAN_WERNER
                 if(!handled_dust_band && kf == RT_FREQ_BIN_LYMAN_WERNER) {
-                    const double z_d = nonir_Zfac * eval_fdust_cached(cell[i].Dust_Temperature);
-                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(nonir_kappa_HHe, 900. * z_d) * UNIT_SURFDEN_IN_CGS) * cell[i].Density * All.cf_a3inv));
+                    const double fd = eval_fdust_cached(cell[i].Dust_Temperature);
+                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(nonir_kappa_HHe, 900. * nonir_Zfac * fd) * UNIT_SURFDEN_IN_CGS) * cell[i].Density * All.cf_a3inv));
                     handled_dust_band = true;
                 }
 #endif
 #ifdef RT_NUV
                 if(!handled_dust_band && kf == RT_FREQ_BIN_NUV) {
-                    const double z_d = nonir_Zfac * eval_fdust_cached(cell[i].Dust_Temperature);
-                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(nonir_kappa_HHe, 480. * z_d) * UNIT_SURFDEN_IN_CGS) * cell[i].Density * All.cf_a3inv));
+                    const double fd = eval_fdust_cached(cell[i].Dust_Temperature);
+                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(nonir_kappa_HHe, 480. * nonir_Zfac * fd) * UNIT_SURFDEN_IN_CGS) * cell[i].Density * All.cf_a3inv));
                     handled_dust_band = true;
                 }
 #endif
 #ifdef RT_OPTICAL_NIR
                 if(!handled_dust_band && kf == RT_FREQ_BIN_OPTICAL_NIR) {
-                    const double z_d = nonir_Zfac * eval_fdust_cached(cell[i].Dust_Temperature);
-                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(nonir_kappa_HHe, 180. * z_d) * UNIT_SURFDEN_IN_CGS) * cell[i].Density * All.cf_a3inv));
+                    const double fd = eval_fdust_cached(cell[i].Dust_Temperature);
+                    a0_abs = -((C_LIGHT_CODE_REDUCED) * 0.5 * ((DMAX(nonir_kappa_HHe, 180. * nonir_Zfac * fd) * UNIT_SURFDEN_IN_CGS) * cell[i].Density * All.cf_a3inv));
                     handled_dust_band = true;
                 }
 #endif
@@ -1647,7 +1662,9 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
                     cell[i].Radiation_Temperature = DMIN(cell[i].Radiation_Temperature, T_max);
                     cell[i].Radiation_Temperature = DMAX(cell[i].Radiation_Temperature, DMAX(T_min, MIN_REAL_NUMBER)); // numerator above can go negative in extreme dynamic-range regimes; floor before use below to avoid log10(negative)=NaN propagating into the opacity table lookup
 #if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
-                    if(cell[i].Radiation_Temperature != ir_trad_eval || cell[i].Dust_Temperature != ir_tdust_eval) {
+                    const bool u_changed_adv = (ir_gas_st_ready && ((double)cell[i].InternalEnergy != ir_gas_u0 || (double)cell[i].InternalEnergyPred != ir_gas_up0));
+                    ensure_ir_gas_state_fresh();
+                    if(u_changed_adv || cell[i].Radiation_Temperature != ir_trad_eval || cell[i].Dust_Temperature != ir_tdust_eval) {
                         rt_ir_clamp_cell_temps(i, cell, &ir_tdust_eval, &ir_trad_eval);
                         const double fd1 = eval_fdust_cached(ir_tdust_eval);
                         double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
@@ -1681,8 +1698,10 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
                 if(cell[i].Dust_Temperature < T_min) {cell[i].Dust_Temperature = T_min;}
                 double Tdust_eff = cell[i].Dust_Temperature, Trad_eff = cell[i].Radiation_Temperature;
 #if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+                const bool u_changed_pre = (ir_gas_st_ready && ((double)cell[i].InternalEnergy != ir_gas_u0 || (double)cell[i].InternalEnergyPred != ir_gas_up0));
+                ensure_ir_gas_state_fresh();
                 double kappa_gas = ir_kgas_abs, kappa_total = ir_ktot;
-                if(Tdust_eff != ir_tdust_eval || Trad_eff != ir_trad_eval) {
+                if(u_changed_pre || Tdust_eff != ir_tdust_eval || Trad_eff != ir_trad_eval) {
                     const double fd2 = eval_fdust_cached(Tdust_eff);
                     double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                     rt_kappa_adaptive_IR_from_cache(Tdust_eff, Trad_eff, fd2, 1, 1,
@@ -1943,12 +1962,12 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
 #ifdef RT_INFRARED
     if(ir_kappa_out) {
 #if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+        ensure_ir_gas_state_fresh();
         double T_dust_f = 0, Trad_f = 0;
         rt_ir_clamp_cell_temps(i, cell, &T_dust_f, &Trad_f);
         if(ir_gas_st_ready && T_dust_f == ir_last_tdust && Trad_f == ir_last_trad) {
             *ir_kappa_out = ir_last_ktot;
         } else {
-            if(!ir_gas_st_ready) {rt_ir_gas_cell_state_init(i, pp, cell, &ir_gas_st); ir_gas_st_ready = 1;}
             const double fd_f = eval_fdust_cached(T_dust_f);
             double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
             rt_kappa_adaptive_IR_from_cache(T_dust_f, Trad_f, fd_f, 1, 1,
@@ -1979,10 +1998,10 @@ void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *
 
 #ifdef RT_INFRARED
 KOKKOS_INLINE_FUNCTION
-double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
+double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell)
 {
     double ir_kappa = 0.0;
-    rt_update_driftkick_impl(i, dt_entr, mode, pp, cell, &ir_kappa);
+    rt_update_driftkick_impl(i, dt_entr, 0, pp, cell, &ir_kappa);
     return ir_kappa;
 }
 #endif

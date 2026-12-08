@@ -24,7 +24,7 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                int, int *, int, int64_t *, int *, int64_t, void *, int, double *,
                                struct transport_substep_pair_geom *, int64_t, struct transport_level_rows,
                                int);
-extern void hydro_substep_dev_cache_acquire(int, int, int, int, const int *, const int64_t *, const int *, int64_t, size_t);
+extern void hydro_substep_dev_cache_acquire(int, int, long long, int, const int *, const int64_t *, const int *, int64_t, size_t);
 extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct gas_cell_data *,
                                                int, int, int, const int *, int, int,
                                                int, const int *, int, int, int);
@@ -426,7 +426,7 @@ static void transport_substep_cache_release(void)
     if(g_substep_vsig) {gizmo_gpu_free_device(g_substep_vsig); g_substep_vsig = NULL;}
 }
 
-static int transport_substep_later_row_limit(void);
+static int transport_substep_later_row_limit(long long *total_rows_out);
 
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && defined(GALSF)
 static void transport_substep_vsig_acquire(void)
@@ -459,7 +459,8 @@ static void transport_substep_vsig_acquire(void)
 static void transport_substep_cache_acquire(void)
 {
     transport_substep_cache_release();
-    const int n_rows_later = transport_substep_later_row_limit();
+    long long total_later_rows = 0;
+    const int n_rows_later = transport_substep_later_row_limit(&total_later_rows);
     const int64_t n_pairs_later = (n_rows_later > 0) ? gizmo_sym_neighbor_list.offsets[n_rows_later] : 0;
     const size_t pairs = (size_t)(gizmo_sym_neighbor_list.total_pairs > 0 ? gizmo_sym_neighbor_list.total_pairs : 1);
     const size_t n_act = (size_t)(gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1);
@@ -567,7 +568,7 @@ static void transport_substep_cache_acquire(void)
 #endif
     {
         const int n_slots = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
-        hydro_substep_dev_cache_acquire(n_slots, ghost_get_num_ghosts(), All.Transport_Subcycle_N,
+        hydro_substep_dev_cache_acquire(n_slots, ghost_get_num_ghosts(), total_later_rows,
                                         n_rows_later,
                                         gizmo_sym_active_indices,
                                         gizmo_sym_neighbor_list.offsets,
@@ -838,22 +839,28 @@ static int transport_subcycle_last_round(int transport_sub) {return transport_su
 #endif
 
 /* Exact upper bound on rows that will execute in any later sub-step (s > 0) of
- * the current step, clamped to [0, gizmo_sym_num_active]. */
-static int transport_substep_later_row_limit(void)
+ * the current step, clamped to [0, gizmo_sym_num_active], plus the exact sum of
+ * later-round row evaluations in *total_rows_out (when non-null). */
+static int transport_substep_later_row_limit(long long *total_rows_out)
 {
     const int n_act = gizmo_sym_num_active;
+    if(total_rows_out) {*total_rows_out = 0;}
     if(n_act <= 0 || All.Transport_Subcycle_N <= 1) {return 0;}
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
     const int step = (g_level_round_step > 0) ? g_level_round_step : 1;
     int max_rows = 0;
+    long long sum_rows = 0;
     for(int s = step; s < All.Transport_Subcycle_N; s += step) {
         int r = transport_level_rows_at(s);
         if(r < 0) {r = 0;}
         if(r > n_act) {r = n_act;}
         if(r > max_rows) {max_rows = r;}
+        sum_rows += (long long)r;
     }
+    if(total_rows_out) {*total_rows_out = sum_rows;}
     return max_rows;
 #else
+    if(total_rows_out) {*total_rows_out = (long long)n_act * (long long)(All.Transport_Subcycle_N - 1);}
     return n_act;
 #endif
 }
@@ -960,6 +967,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #endif
 #endif
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
+    else if(transport_sub > 0) {hydro_substep_dev_cache_release();}
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
     const int direct_later_out = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && g_substep_geom_active && csr_pairs_now <= g_substep_geom_pairs) ? 1 : 0;
 #else
@@ -1167,7 +1175,7 @@ void transport_subcycle_kick(int transport_sub)
 #if defined(RT_INFRARED) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
         /* Fuse final Rad_Kappa[RT_FREQ_BIN_INFRARED] refresh into rt_update_driftkick so the
          * cell-invariant IR gas state and Trad cache are evaluated once per cell per sub-step. */
-        CellP[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = rt_update_driftkick_and_ir_kappa(i, sub_dt * span, 0, P, CellP);
+        CellP[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = rt_update_driftkick_and_ir_kappa(i, sub_dt * span, P, CellP);
         rt_eddington_update_calculation(i, P, CellP);
 #else
         rt_update_driftkick(i, sub_dt * span, 0, P, CellP); /* kick: advance conserved variables over the sub-steps this update covers (exact absorption over the interval) */

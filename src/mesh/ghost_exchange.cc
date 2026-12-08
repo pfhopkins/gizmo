@@ -211,14 +211,11 @@ static inline double gx_policy_scaled_h(int j,
 static long g_glt_cache_hits = 0;
 static long g_glt_cache_misses = 0;
 
-static std::vector<std::vector<unsigned char>> g_glt_par_marks;
-
 static void glt_cache_free(void)
 {
     if(g_glt_cache.pool)      { free(g_glt_cache.pool);      g_glt_cache.pool = NULL; }
     if(g_glt_cache.j_to_pool) { free(g_glt_cache.j_to_pool); g_glt_cache.j_to_pool = NULL; }
     if(g_glt_cache.mark)      { free(g_glt_cache.mark);      g_glt_cache.mark = NULL; }
-    std::vector<std::vector<unsigned char>>().swap(g_glt_par_marks);
     g_glt_cache.valid = 0;
     g_glt_cache.NumPart_when_built = -1;
     g_glt_cache.identity_epoch_when_built = -1;
@@ -666,36 +663,44 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
     if(gizmo_full_drift_ti() != t_now) {
         if(gx_drift_distinct_begin() != 0) {s->failed = 1; return 1;}
 #ifdef _OPENMP
+        int par_drift_done = 0;
         if(rows_threaded && n_rows >= 256) {
             const int nthr_d = omp_get_max_threads();
-            std::vector<std::vector<int>> tbehind((size_t)(nthr_d > 0 ? nthr_d : 1));
-            unsigned int *seen = gx_behind_seen.data();
-            const unsigned int gen = gx_behind_seen_gen;
-            int alloc_fail = 0;
+            std::vector<std::vector<int>> tbehind;
+            int tb_ok = 1;
+            try {tbehind.resize((size_t)(nthr_d > 0 ? nthr_d : 1));}
+            catch(const std::bad_alloc &) {tb_ok = 0;}
+            if(tb_ok) {
+                unsigned int *seen = gx_behind_seen.data();
+                const unsigned int gen = gx_behind_seen_gen;
+                int alloc_fail = 0;
 #pragma omp parallel for schedule(dynamic, 64)
-            for(long r = 0; r < n_rows; r++) {
-                if(__atomic_load_n(&alloc_fail, __ATOMIC_RELAXED)) {continue;}
-                const int tid = omp_get_thread_num();
-                std::vector<int> &mine = tbehind[(size_t)tid];
-                const int *idx = rows[r].local_index;
-                const int cnt = rows[r].count;
-                for(int k = 0; k < cnt; k++) {
-                    const int j = idx[k];
-                    if(j < 0 || j >= NumPart || P[j].Ti_current == t_now) {continue;}
-                    if(__atomic_load_n(&seen[(size_t)j], __ATOMIC_RELAXED) == gen) {continue;}
-                    if(__atomic_exchange_n(&seen[(size_t)j], gen, __ATOMIC_RELAXED) != gen) {
-                        try {mine.push_back(j);} catch(const std::bad_alloc &) {__atomic_store_n(&alloc_fail, 1, __ATOMIC_RELAXED); break;}
+                for(long r = 0; r < n_rows; r++) {
+                    if(__atomic_load_n(&alloc_fail, __ATOMIC_RELAXED)) {continue;}
+                    const int tid = omp_get_thread_num();
+                    std::vector<int> &mine = tbehind[(size_t)tid];
+                    const int *idx = rows[r].local_index;
+                    const int cnt = rows[r].count;
+                    for(int k = 0; k < cnt; k++) {
+                        const int j = idx[k];
+                        if(j < 0 || j >= NumPart || P[j].Ti_current == t_now) {continue;}
+                        if(__atomic_load_n(&seen[(size_t)j], __ATOMIC_RELAXED) == gen) {continue;}
+                        if(__atomic_exchange_n(&seen[(size_t)j], gen, __ATOMIC_RELAXED) != gen) {
+                            try {mine.push_back(j);} catch(const std::bad_alloc &) {__atomic_store_n(&alloc_fail, 1, __ATOMIC_RELAXED); break;}
+                        }
                     }
                 }
+                if(alloc_fail) {gx_drift_distinct_storage_failed(); s->failed = 1; return 1;}
+                try {
+                    size_t total_b = 0;
+                    for(const auto &v : tbehind) {total_b += v.size();}
+                    gx_behind_list.reserve(total_b);
+                    for(const auto &v : tbehind) {gx_behind_list.insert(gx_behind_list.end(), v.begin(), v.end());}
+                } catch(const std::bad_alloc &) {gx_drift_distinct_storage_failed(); s->failed = 1; return 1;}
+                par_drift_done = 1;
             }
-            if(alloc_fail) {gx_drift_distinct_storage_failed(); s->failed = 1; return 1;}
-            try {
-                size_t total_b = 0;
-                for(const auto &v : tbehind) {total_b += v.size();}
-                gx_behind_list.reserve(total_b);
-                for(const auto &v : tbehind) {gx_behind_list.insert(gx_behind_list.end(), v.begin(), v.end());}
-            } catch(const std::bad_alloc &) {gx_drift_distinct_storage_failed(); s->failed = 1; return 1;}
-        } else
+        }
+        if(!par_drift_done)
 #endif
         {
             for(long r = 0; r < n_rows; r++) {
@@ -733,9 +738,12 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         row->count = n_accepted;
     }
 
-    /* Emit accepted slots per peer. When multiple peers are present on a threaded call, deduplicate
-     * and sort each peer's independent run in parallel, then install the sorted runs into send_set
-     * in exact ascending peer order (bit-for-bit identical to serial gx_send_set_emit). */
+    /* Emit accepted slots per peer. When multiple complete peers precede the trailing peer on a
+     * threaded call, deduplicate and sort each closed peer's independent run [0, n_peers - 1) in
+     * parallel via per-peer sort+unique (O(accepted) memory, zero full-pool scratch), install them
+     * into send_set in exact ascending peer order, and emit the final peer through serial
+     * gx_send_set_emit so it stays open with its marks intact if a batched caller continues that
+     * same peer in the next call (bit-for-bit identical to serial gx_send_set_emit). */
     int emitted_parallel = 0;
 #ifdef _OPENMP
     if(rows_threaded && n_rows >= 256 && s->peer < 0 && s->num_pool > 0) {
@@ -743,77 +751,72 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         std::vector<PeerRun> pruns;
         int order_ok = 1;
         int prev_peer = s->last_peer;
-        for(long r = 0; r < n_rows; r++) {
-            if(rows[r].count < 0) {order_ok = 0; break;}
-            if(rows[r].count == 0) {continue;}
-            const int p = rows[r].peer;
-            if(p < 0 || p >= NTask) {order_ok = 0; break;}
-            if(!pruns.empty() && pruns.back().peer == p) {
-                pruns.back().r1 = r + 1;
-            } else {
-                if(p <= prev_peer) {order_ok = 0; break;}
-                prev_peer = p;
-                pruns.push_back({p, r, r + 1});
+        try {
+            for(long r = 0; r < n_rows; r++) {
+                if(rows[r].count < 0) {order_ok = 0; break;}
+                if(rows[r].count == 0) {continue;}
+                const int p = rows[r].peer;
+                if(p < 0 || p >= NTask) {order_ok = 0; break;}
+                if(!pruns.empty() && pruns.back().peer == p) {
+                    pruns.back().r1 = r + 1;
+                } else {
+                    if(p <= prev_peer) {order_ok = 0; break;}
+                    prev_peer = p;
+                    pruns.push_back({p, r, r + 1});
+                }
             }
-        }
+        } catch(const std::bad_alloc &) {order_ok = 0;}
         const int n_peers = (int)pruns.size();
-        if(order_ok && n_peers > 1) {
+        const int n_par_peers = n_peers - 1;   /* leave final peer open via serial gx_send_set_emit */
+        if(order_ok && n_par_peers >= 2) {
             int n_workers = omp_get_max_threads();
-            if(n_workers > n_peers) {n_workers = n_peers;}
+            if(n_workers > n_par_peers) {n_workers = n_par_peers;}
             if(n_workers < 1) {n_workers = 1;}
             int prep_ok = 1;
             std::vector<std::vector<int>> peer_unique;
             try {
-                peer_unique.resize((size_t)n_peers);
-                if((int)g_glt_par_marks.size() < n_workers) {g_glt_par_marks.resize((size_t)n_workers);}
-                for(int w = 0; w < n_workers; w++) {
-                    if((int)g_glt_par_marks[(size_t)w].size() < s->num_pool) {
-                        g_glt_par_marks[(size_t)w].assign((size_t)s->num_pool, 0);
-                    }
-                }
+                peer_unique.resize((size_t)n_par_peers);
             } catch(const std::bad_alloc &) {prep_ok = 0;}
             if(prep_ok) {
                 int any_err = 0;
-#pragma omp parallel num_threads(n_workers)
-                {
-                    const int tid = omp_get_thread_num();
-                    unsigned char *pmark = g_glt_par_marks[(size_t)tid].data();
-#pragma omp for schedule(dynamic, 1)
-                    for(int pi = 0; pi < n_peers; pi++) {
-                        if(__atomic_load_n(&any_err, __ATOMIC_RELAXED)) {continue;}
-                        std::vector<int> &out = peer_unique[(size_t)pi];
-                        const long r0 = pruns[(size_t)pi].r0, r1 = pruns[(size_t)pi].r1;
-                        int local_err = 0;
-                        try {
-                            for(long r = r0; r < r1; r++) {
-                                const int *sl = rows[r].local_index;
-                                const int cnt = rows[r].count;
-                                for(int k = 0; k < cnt; k++) {
-                                    const int slot = sl[k];
-                                    if((unsigned)slot >= (unsigned)s->num_pool) {local_err = 1; break;}
-                                    if(!pmark[slot]) {pmark[slot] = 1; out.push_back(slot);}
-                                }
-                                if(local_err) {break;}
+#pragma omp parallel for schedule(dynamic, 1) num_threads(n_workers)
+                for(int pi = 0; pi < n_par_peers; pi++) {
+                    if(__atomic_load_n(&any_err, __ATOMIC_RELAXED)) {continue;}
+                    std::vector<int> &out = peer_unique[(size_t)pi];
+                    const long r0 = pruns[(size_t)pi].r0, r1 = pruns[(size_t)pi].r1;
+                    int local_err = 0;
+                    try {
+                        size_t raw_cnt = 0;
+                        for(long r = r0; r < r1; r++) {raw_cnt += (size_t)rows[r].count;}
+                        out.reserve(raw_cnt);
+                        for(long r = r0; r < r1; r++) {
+                            const int *sl = rows[r].local_index;
+                            const int cnt = rows[r].count;
+                            for(int k = 0; k < cnt; k++) {
+                                const int slot = sl[k];
+                                if((unsigned)slot >= (unsigned)s->num_pool) {local_err = 1; break;}
+                                out.push_back(slot);
                             }
-                        } catch(const std::bad_alloc &) {local_err = 1;}
-                        for(int slot : out) {pmark[slot] = 0;}
-                        if(local_err) {
-                            out.clear();
-                            __atomic_store_n(&any_err, 1, __ATOMIC_RELAXED);
-                        } else {
-                            std::sort(out.begin(), out.end());
+                            if(local_err) {break;}
                         }
+                    } catch(const std::bad_alloc &) {local_err = 1;}
+                    if(local_err) {
+                        out.clear();
+                        __atomic_store_n(&any_err, 1, __ATOMIC_RELAXED);
+                    } else {
+                        std::sort(out.begin(), out.end());
+                        out.erase(std::unique(out.begin(), out.end()), out.end());
                     }
                 }
                 if(!any_err) {
                     long total_add = 0;
-                    for(int pi = 0; pi < n_peers; pi++) {total_add += (long)peer_unique[(size_t)pi].size();}
+                    for(int pi = 0; pi < n_par_peers; pi++) {total_add += (long)peer_unique[(size_t)pi].size();}
                     int cap_ok = 1;
                     while(s->used + total_add > s->capacity) {
                         if(gx_send_set_grow(s) != 0) {cap_ok = 0; break;}
                     }
                     if(cap_ok) {
-                        for(int pi = 0; pi < n_peers; pi++) {
+                        for(int pi = 0; pi < n_par_peers; pi++) {
                             const int peer = pruns[(size_t)pi].peer;
                             const std::vector<int> &u = peer_unique[(size_t)pi];
                             const int n_u = (int)u.size();
@@ -822,6 +825,13 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
                             if(n_u > 0) {memcpy(s->slots + s->used, u.data(), (size_t)n_u * sizeof(int));}
                             s->used += n_u;
                             s->last_peer = peer;
+                        }
+                        /* Emit the final peer serially so s->peer stays open with marks set. */
+                        const long last_r0 = pruns[(size_t)n_par_peers].r0;
+                        const long last_r1 = pruns[(size_t)n_par_peers].r1;
+                        for(long r = last_r0; r < last_r1; r++) {
+                            if(rows[r].count > 0 &&
+                               gx_send_set_emit(s, rows[r].peer, rows[r].local_index, rows[r].count) != 0) {return 1;}
                         }
                         emitted_parallel = 1;
                     }

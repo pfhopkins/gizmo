@@ -616,19 +616,6 @@ static void domain_init_subcycle_work_total(void)
 }
 #endif
 
-static void domain_free_aux_cost_arrays(void)
-{
-#if (DOMAIN_TIMEBINS == 1)
-    /* Backed by persistent g_bin_cost_buf (released at shutdown by domain_sumcost_release()). */
-    domainBinGravCost  = NULL;
-    domainBinHydroCost = NULL;
-#endif
-#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
-    /* Backed by persistent g_subcycle_cost_buf (released at shutdown by domain_sumcost_release()). */
-    domainWorkSubcycle = NULL;
-#endif
-}
-
 /* Cached per-particle topleaf index populated by domain_sumCost() and consumed by Pass 4
  * flagging, domain_countToGo(), and domain_exchange() Pass 1 (avoiding 3 redundant O(NumPart)
  * top-tree walks). Invalidated as soon as domain_exchange() mutates P[]/Key[] or a decomposition exits. */
@@ -636,6 +623,22 @@ static int   *g_domain_particle_leaf = NULL;
 static size_t g_domain_particle_leaf_cap = 0;
 static int    g_domain_particle_leaf_n = 0;
 static int    g_domain_particle_leaf_valid = 0;
+
+static void domain_trim_sumcost_retained(int allow_leaf_free);
+
+static void domain_free_aux_cost_arrays(void)
+{
+#if (DOMAIN_TIMEBINS == 1)
+    /* Backed by persistent g_bin_cost_buf (trimmed below if above retention cap). */
+    domainBinGravCost  = NULL;
+    domainBinHydroCost = NULL;
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    /* Backed by persistent g_subcycle_cost_buf (trimmed below if above retention cap). */
+    domainWorkSubcycle = NULL;
+#endif
+    domain_trim_sumcost_retained(/*allow_leaf_free=*/!g_domain_particle_leaf_valid);
+}
 
 static inline int domain_particle_leaf_cached(int k)
 {
@@ -4488,6 +4491,41 @@ static int   *g_sumcost_int = NULL;
 static size_t g_sumcost_int_cap = 0;
 static constexpr size_t GIZMO_SUMCOST_RETAIN_CAP_BYTES = 192ULL * 1024ULL * 1024ULL;
 
+static void domain_trim_sumcost_retained(int allow_leaf_free)
+{
+    size_t kept = g_sumcost_flt_cap * sizeof(float) + g_sumcost_int_cap * sizeof(int);
+#if (DOMAIN_TIMEBINS == 1)
+    kept += g_bin_cost_cap * sizeof(float);
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    kept += g_subcycle_cost_cap * sizeof(float);
+#endif
+    kept += g_domain_particle_leaf_cap * sizeof(int);
+    if(kept <= GIZMO_SUMCOST_RETAIN_CAP_BYTES) {return;}
+    if(g_sumcost_flt_cap * sizeof(float) + g_sumcost_int_cap * sizeof(int) > GIZMO_SUMCOST_RETAIN_CAP_BYTES / 2)
+    {
+        free(g_sumcost_flt); g_sumcost_flt = NULL; g_sumcost_flt_cap = 0;
+        free(g_sumcost_int); g_sumcost_int = NULL; g_sumcost_int_cap = 0;
+    }
+#if (DOMAIN_TIMEBINS == 1)
+    if(!domainBinGravCost && g_bin_cost_buf)
+    {
+        free(g_bin_cost_buf); g_bin_cost_buf = NULL; g_bin_cost_cap = 0;
+    }
+#endif
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+    if(!domainWorkSubcycle && g_subcycle_cost_buf)
+    {
+        free(g_subcycle_cost_buf); g_subcycle_cost_buf = NULL; g_subcycle_cost_cap = 0;
+    }
+#endif
+    if(allow_leaf_free && !g_domain_particle_leaf_valid && g_domain_particle_leaf)
+    {
+        free(g_domain_particle_leaf); g_domain_particle_leaf = NULL;
+        g_domain_particle_leaf_cap = 0; g_domain_particle_leaf_n = 0;
+    }
+}
+
 void domain_sumcost_release(void)
 {
     free(g_sumcost_flt); g_sumcost_flt = NULL; g_sumcost_flt_cap = 0;
@@ -4531,6 +4569,7 @@ void domain_sumCost(void)
   }
   int *pleaf_out = (NumPart > 0 && g_domain_particle_leaf && (size_t) NumPart <= g_domain_particle_leaf_cap) ? g_domain_particle_leaf : NULL;
 
+  int aux_alloc_ok = 1;
 #if (DOMAIN_TIMEBINS == 1)
   /* Persistent contiguous per-timebin cost buffer [domainBinGravCost | domainBinHydroCost],
    * avoiding 20 MB/call calloc/free page-fault storms and enabling a single combined Allreduce. */
@@ -4545,6 +4584,7 @@ void domain_sumCost(void)
   }
   domainBinGravCost  = g_bin_cost_buf;
   domainBinHydroCost = g_bin_cost_buf ? (g_bin_cost_buf + bin_elems_alloc) : NULL;
+  if(!g_bin_cost_buf) {aux_alloc_ok = 0;}
   int last_k_for_bin[TIMEBINS];
   domain_build_timebin_last_k(last_k_for_bin);
 #endif
@@ -4556,7 +4596,22 @@ void domain_sumCost(void)
       g_subcycle_cost_cap = g_subcycle_cost_buf ? ntl : 0;
   }
   domainWorkSubcycle = g_subcycle_cost_buf;
+  if(!g_subcycle_cost_buf) {aux_alloc_ok = 0;}
 #endif
+  {
+      int aux_alloc_all = 0;
+      MPI_Allreduce(&aux_alloc_ok, &aux_alloc_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+      if(!aux_alloc_all)
+      {
+          if(!aux_alloc_ok)
+          {
+              fprintf(stderr, "domain_sumCost: rank %d failed to allocate auxiliary cost buffers (NTopleaves=%d)\n",
+                      ThisTask, NTopleaves);
+              fflush(stderr);
+          }
+          endrun(912340);
+      }
+  }
 
   PRINT_STATUS(" ..NTopleaves= %d  NTopnodes=%d (space for %d)", NTopleaves, NTopnodes, MaxTopNodes);
 

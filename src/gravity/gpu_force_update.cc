@@ -552,10 +552,15 @@ extern "C" void gpu_force_update_hmax_scratch_release(void)
 
 /* After the exchange: claimed (drifted) nodes were already published by
    gpu_device_node_list_bring_current(), and raised-band nodes (local and remote)
-   were added to the node dirty set. Keep the scratch buffer for reuse. */
+   were added to the node dirty set. Keep the scratch buffer for reuse only up to
+   GIZMO_FORCE_UPDATE_RETAIN_CAP so peak full-step buffers are not pinned permanently. */
 extern "C" void gpu_force_update_hmax_release(void)
 {
     DomainList = NULL;
+    if(g_hmax_update_scratch_cap > GIZMO_FORCE_UPDATE_RETAIN_CAP)
+    {
+        gpu_force_update_hmax_scratch_release();
+    }
 }
 
 extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_records)

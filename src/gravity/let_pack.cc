@@ -2172,10 +2172,11 @@ static long long let_stream_encoder_finish(struct LETPackContext *pk, const stru
         return -1;
     }
     /* Keep kinds and payload separate until let_exchange_nodes assembles flat_send, avoiding an
-     * O(payload_bytes) in-place memmove and shrink realloc on every destination.  Only trim
-     * large (>2x) geometric overshoots so peak heap remains bounded. */
+     * O(payload_bytes) in-place memmove on every destination. Trim slack beyond max(64 KiB, need/8)
+     * so retained per-destination buffers stay tightly bounded alongside flat_send. */
     unsigned char *kbuf = pk->wire_kinds;
-    if(kbuf && pk->wire_kinds_cap > 2 * n && pk->wire_kinds_cap > 65536)
+    const size_t k_slack = (n / 8 > 65536) ? (n / 8) : 65536;
+    if(kbuf && pk->wire_kinds_cap > n + k_slack)
     {
         unsigned char *shrunk = (unsigned char *) realloc(kbuf, n);
         if(shrunk)
@@ -2186,7 +2187,8 @@ static long long let_stream_encoder_finish(struct LETPackContext *pk, const stru
     }
     unsigned char *pbuf = pk->wire_payload;
     const size_t pay_keep = (enc->payload_bytes > 0) ? enc->payload_bytes : 1;
-    if(pbuf && pk->wire_payload_cap > 2 * pay_keep && pk->wire_payload_cap > 65536)
+    const size_t p_slack = (pay_keep / 8 > 65536) ? (pay_keep / 8) : 65536;
+    if(pbuf && pk->wire_payload_cap > pay_keep + p_slack)
     {
         unsigned char *shrunk = (unsigned char *) realloc(pbuf, pay_keep);
         if(shrunk)
@@ -3736,7 +3738,26 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 
     /* Pack per remote rank: each destination's encoded stream (record count, and size in stream units)
      * and its subtree headers.  Streaming destinations keep kinds and payload split until flat_send
-     * assembly so let_stream_encoder_finish avoids a destination-wide memmove. */
+     * assembly so let_stream_encoder_finish avoids a destination-wide memmove.  Preflight all 7 arena
+     * blocks collectively so an arena-tight rank returns LET_ARENA_SHORT cleanly before mymalloc hard-exits. */
+    {
+        const size_t meta_bytes =
+              gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(unsigned char *))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(unsigned char *))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(size_t))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(struct LETSubtreeHeader *))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
+        int meta_ok = gizmo_alloc_fits_this_rank(meta_bytes, 7) ? 1 : 0;
+        int meta_ok_all = 0;
+        MPI_Allreduce(&meta_ok, &meta_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(!meta_ok_all)
+        {
+            myfree(all_payloads);
+            return LET_ARENA_SHORT;
+        }
+    }
     unsigned char **send_per_rank = (unsigned char **) mymalloc("LET_send_perrank", NTask * sizeof(unsigned char *));
     unsigned char **send_kinds_per_rank = (unsigned char **) mymalloc("LET_send_kinds", NTask * sizeof(unsigned char *));
     size_t *send_payload_bytes = (size_t *) mymalloc("LET_send_paybytes", NTask * sizeof(size_t));
@@ -3795,24 +3816,19 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             g_let_leaf_cache.state = (unsigned char *) mymalloc("LET_leaf_cstate", (size_t) cache_npart * sizeof(unsigned char));
             g_let_leaf_cache.wire  = (struct LETNodeWire *) mymalloc("LET_leaf_cwire", (size_t) cache_npart * sizeof(struct LETNodeWire));
             g_let_leaf_cache.n     = cache_npart;
-            if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart))
-            {
+            const int use_omp_lc = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart);
+            const size_t lc_chunk = 65536;
+            const size_t lc_nchunks = ((size_t) cache_npart + lc_chunk - 1) / lc_chunk;
 #ifdef _OPENMP
-#pragma omp parallel
-                {
-                    const int nth = omp_get_num_threads(), tid = omp_get_thread_num();
-                    const size_t lo = ((size_t) cache_npart * (size_t) tid) / (size_t) nth;
-                    const size_t hi = ((size_t) cache_npart * (size_t)(tid + 1)) / (size_t) nth;
-                    if(hi > lo) {memset(g_let_leaf_cache.state + lo, 0, hi - lo);}
-                }
-#else
-                memset(g_let_leaf_cache.state, 0, (size_t) cache_npart);
+#pragma omp parallel for schedule(static) if(use_omp_lc)
 #endif
-            }
-            else
+            for(size_t ci = 0; ci < lc_nchunks; ci++)
             {
-                memset(g_let_leaf_cache.state, 0, (size_t) cache_npart);
+                const size_t lo = ci * lc_chunk;
+                const size_t hi = (lo + lc_chunk < (size_t) cache_npart) ? (lo + lc_chunk) : (size_t) cache_npart;
+                memset(g_let_leaf_cache.state + lo, 0, hi - lo);
             }
+            (void) use_omp_lc;
             leaf_cache_alloc = 1;
         }
 #if TREE_LEAF_BUCKET_SIZE > 1
@@ -3833,24 +3849,19 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             g_let_bucket_cache.n_part    = cache_npart;
             g_let_bucket_cache.pool_cap  = bpool_cap;
             g_let_bucket_cache.pool_used = 0;
-            if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart))
-            {
+            const int use_omp_bc = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart);
+            const size_t bc_chunk = 16384;
+            const size_t bc_nchunks = ((size_t) cache_npart + bc_chunk - 1) / bc_chunk;
 #ifdef _OPENMP
-#pragma omp parallel
-                {
-                    const int nth = omp_get_num_threads(), tid = omp_get_thread_num();
-                    const size_t lo = ((size_t) cache_npart * (size_t) tid) / (size_t) nth;
-                    const size_t hi = ((size_t) cache_npart * (size_t)(tid + 1)) / (size_t) nth;
-                    if(hi > lo) {memset(g_let_bucket_cache.slot + lo, 0xFF, (hi - lo) * sizeof(int));}
-                }
-#else
-                memset(g_let_bucket_cache.slot, 0xFF, (size_t) cache_npart * sizeof(int));
+#pragma omp parallel for schedule(static) if(use_omp_bc)
 #endif
-            }
-            else
+            for(size_t ci = 0; ci < bc_nchunks; ci++)
             {
-                memset(g_let_bucket_cache.slot, 0xFF, (size_t) cache_npart * sizeof(int));
+                const size_t lo = ci * bc_chunk;
+                const size_t hi = (lo + bc_chunk < (size_t) cache_npart) ? (lo + bc_chunk) : (size_t) cache_npart;
+                memset(g_let_bucket_cache.slot + lo, 0xFF, (hi - lo) * sizeof(int));
             }
+            (void) use_omp_bc;
             bucket_cache_alloc = 1;
         }
 #endif

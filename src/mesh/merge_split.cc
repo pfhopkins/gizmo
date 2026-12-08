@@ -1764,6 +1764,7 @@ struct TreeRearrangeBatch {
                     if(next_arr[i] == k0) {next_arr[i] = v0;}
                 }
                 for(int i = 0; i < n_pseudo; i++) {
+                    if(DomainTask[i] == ThisTask) {continue;}
                     if(next_arr[pseudo_base + i] == k0) {next_arr[pseudo_base + i] = v0;}
                 }
 #ifdef _OPENMP
@@ -1788,6 +1789,7 @@ struct TreeRearrangeBatch {
                     else if(v == k1) {next_arr[i] = v1;}
                 }
                 for(int i = 0; i < n_pseudo; i++) {
+                    if(DomainTask[i] == ThisTask) {continue;}
                     const int v = next_arr[pseudo_base + i];
                     if(v == k0) {next_arr[pseudo_base + i] = v0;}
                     else if(v == k1) {next_arr[pseudo_base + i] = v1;}
@@ -1816,6 +1818,7 @@ struct TreeRearrangeBatch {
                     if(nv != v) {next_arr[i] = nv;}
                 }
                 for(int i = 0; i < n_pseudo; i++) {
+                    if(DomainTask[i] == ThisTask) {continue;}
                     const int v = next_arr[pseudo_base + i];
                     const int nv = lookup_active(v, pairs, npairs, min_k, max_k);
                     if(nv != v) {next_arr[pseudo_base + i] = nv;}

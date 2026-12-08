@@ -53,6 +53,7 @@ void reconstruct_timebins(void)
 
 #ifdef _OPENMP
     const int n_thr = (NumPart > 0 && gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart)) ? omp_get_max_threads() : 1;
+    int par_rebuilt = 0;
     if(n_thr > 1)
     {
         struct TimeBinChunkState {
@@ -70,7 +71,11 @@ void reconstruct_timebins(void)
             double sink_medd[TIMEBINS];
 #endif
         };
-        std::vector<TimeBinChunkState> chunks(n_thr);
+        std::vector<TimeBinChunkState> chunks;
+        int chunks_ok = 1;
+        try {chunks.resize((size_t)n_thr);} catch(const std::bad_alloc &) {chunks_ok = 0;}
+        if(chunks_ok)
+        {
         int actual_nthreads = 1;
 #pragma omp parallel num_threads(n_thr)
         {
@@ -161,8 +166,10 @@ void reconstruct_timebins(void)
 #endif
             }
         }
+        par_rebuilt = 1;
+        }
     }
-    else
+    if(!par_rebuilt)
 #endif
     {
         for(int i = 0; i < NumPart; i++)

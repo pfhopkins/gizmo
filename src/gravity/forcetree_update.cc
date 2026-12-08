@@ -80,8 +80,16 @@ void force_update_tree(void)
      * node and every mirror. */
     const int host_drifted_nodes_now = !gpu_gravity_tree_nodes_current_at(All.Ti_Current)
                                        && (force_host_lazy_drift_ti() == All.Ti_Current);
+#if defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) && (GPU_TREE_NODE_ARRAYS_PLACEMENT == 2)
+    /* When tree node arrays live in device HBM, a large closed kick list into a small coming step
+     * would stall on host serial kicks over PCIe/NVLink; key on max(n_kicks, NumForceUpdateAtSyncPoint).
+     * When tree node arrays live in host system memory (placement != 2), the host serial path runs at
+     * local RAM speed without GPU launch or XNACK ping-pong overhead, so keep keying on NumForceUpdateAtSyncPoint. */
     const long long n_kicks = (long long) ActiveParticleList.size();
     const long long n_update = (n_kicks > (long long) NumForceUpdateAtSyncPoint) ? n_kicks : (long long) NumForceUpdateAtSyncPoint;
+#else
+    const long long n_update = (long long) NumForceUpdateAtSyncPoint;
+#endif
     const int few_updates = All.TreeUpdateHostBelowActive > 0 && n_update < All.TreeUpdateHostBelowActive;
     const int to_host = host_drifted_nodes_now || few_updates;
 

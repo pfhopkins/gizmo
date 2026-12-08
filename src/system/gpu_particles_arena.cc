@@ -1055,16 +1055,18 @@ static void *device_alloc_plain(size_t nbytes, const char *label)
 extern "C" void gizmo_gpu_device_cache_drain(void)
 {
 #ifdef DEVICE_CACHE_ENABLED
-    std::vector<void *> blocks;
+    std::vector<void *> local_kept[DEVICE_CACHE_CLASSES];
     {
         std::lock_guard<std::mutex> guard(g_device_cache_mutex);
         for(int c = 0; c < DEVICE_CACHE_CLASSES; c++) {
-            for(void *p : g_device_cache_kept[c]) {blocks.push_back(p); g_device_cache_issued.erase(p);}
-            g_device_cache_kept[c].clear();
+            for(void *p : g_device_cache_kept[c]) {g_device_cache_issued.erase(p);}
+            local_kept[c].swap(g_device_cache_kept[c]);
         }
         g_device_cache_kept_bytes = 0;
     }
-    for(void *p : blocks) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(p);}
+    for(int c = 0; c < DEVICE_CACHE_CLASSES; c++) {
+        for(void *p : local_kept[c]) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(p);}
+    }
 #endif
 }
 
@@ -1105,7 +1107,12 @@ extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
         /* a class-size block under one label, so kept bytes are never booked to whichever caller first used the size */
         void *p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");
         if(!p) {gizmo_gpu_device_cache_drain(); p = device_alloc_plain(device_cache_class_bytes(c), "gpu_device_cache");}
-        if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued[p] = c; return p;}
+        if(p) {
+            std::lock_guard<std::mutex> guard(g_device_cache_mutex);
+            try {g_device_cache_issued[p] = c;}
+            catch(const std::bad_alloc &) {g_device_cache_issued.erase(p);}
+            return p;
+        }
         /* Rounded class-size allocation failed even after draining the cache: retry at exact nbytes as non-cacheable. */
         p = device_alloc_plain(nbytes, label);
         if(p) {std::lock_guard<std::mutex> guard(g_device_cache_mutex); g_device_cache_issued.erase(p);}
@@ -1146,9 +1153,13 @@ extern "C" void gizmo_gpu_free_device(void *ptr)
             const int c = it->second;
             const size_t blk_bytes = device_cache_class_bytes(c);
             if(!g_device_cache_closed && g_device_cache_kept_bytes + blk_bytes <= DEVICE_CACHE_CAP) {
-                g_device_cache_kept[c].push_back(ptr);
-                g_device_cache_kept_bytes += blk_bytes;
-                return;
+                try {
+                    g_device_cache_kept[c].push_back(ptr);
+                    g_device_cache_kept_bytes += blk_bytes;
+                    return;
+                } catch(const std::bad_alloc &) {
+                    /* Host bookkeeping OOM: fall through and return the block directly to the device. */
+                }
             }
             g_device_cache_issued.erase(it);
         }

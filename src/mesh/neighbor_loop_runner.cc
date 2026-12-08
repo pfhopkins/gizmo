@@ -6767,23 +6767,34 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
     const size_t scratch_bytes = (size_t) n * sizeof(typename Spec::IterScratch);
     Kokkos::parallel_for("nlr_mode_d_iteration_begin", Kokkos::RangePolicy<>(0, (long long) scratch_bytes),
                          KOKKOS_LAMBDA(long long b) {scratch[b] = 0;});
-    std::vector<int> live_host((size_t) n);
-    for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
-        const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
-        const int *act_idx = drv.args.subgroups[sg].active_indices;
-        for(int k = 0; k < m; k++) {live_host[(size_t) (base + k)] = base + k;}
-        if(m > 1 && act_idx) {
-            bool sorted = true;
-            for(int k = 1; k < m; k++) {if(act_idx[k] < act_idx[k - 1]) {sorted = false; break;}}
-            if(!sorted) {
-                std::sort(live_host.begin() + base, live_host.begin() + base + m,
-                          [act_idx, base](int a, int b) {return act_idx[a - base] < act_idx[b - base];});
+    int live_seeded_on_host = 0;
+    try {
+        std::vector<int> live_host((size_t) n);
+        for(int k = 0; k < n; k++) {live_host[(size_t) k] = k;}
+        for(int sg = 0; sg < drv.args.num_subgroups; sg++) {
+            const int m = drv.active_set_size[sg], base = drv.call_slot_base[sg];
+            const int *act_idx = drv.args.subgroups[sg].active_indices;
+            if(m > 1 && act_idx) {
+                bool sorted = true;
+                for(int k = 1; k < m; k++) {if(act_idx[k] < act_idx[k - 1]) {sorted = false; break;}}
+                if(!sorted) {
+                    std::sort(live_host.begin() + base, live_host.begin() + base + m,
+                              [act_idx, base](int a, int b) {return act_idx[a - base] < act_idx[b - base];});
+                }
             }
         }
+        mode_d_copy_async_to_device(copy_space, L.iter_live[0], live_host.data(), (size_t) n * sizeof(int));
+        copy_space.fence("mode_d_iter_begin_inputs");
+        live_seeded_on_host = 1;
+    } catch(const std::bad_alloc &) {
+        live_seeded_on_host = 0;
     }
-    mode_d_copy_async_to_device(copy_space, L.iter_live[0], live_host.data(), (size_t) n * sizeof(int));
-    copy_space.fence("mode_d_iter_begin_inputs");
-    (void)any_copied;
+    if(!live_seeded_on_host) {
+        int *live0 = L.iter_live[0];
+        Kokkos::parallel_for("nlr_mode_d_live_identity", Kokkos::RangePolicy<>(0, n),
+                             KOKKOS_LAMBDA(int k) {live0[k] = k;});
+        if(any_copied) {copy_space.fence("mode_d_iter_begin_inputs");}
+    }
 }
 
 /* The end of a call's device iteration: at its last iteration, or where its remainder goes on to Mode B.  Every slot's
