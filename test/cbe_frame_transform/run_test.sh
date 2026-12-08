@@ -9,12 +9,13 @@ rc=0
 
 # NUMDIMS -> CBE_INTEGRATOR_NMOMENTS with SECONDMOMENT + HEATFLUX:
 #   1 + D + D(D+1)/2 + D   ->  1D:4  2D:8  3D:13
+# Optional 3rd arg = extra -D flags (used to exercise the Gaussian flux arm).
 run_dim() {
-    D="$1"; NM="$2"
+    D="$1"; NM="$2"; XFLAGS="${3:-}"
     bin="./_ft_test_${D}d"
     "$CXX" -std=c++17 -O2 -Wall -Wextra \
-        -DNUMDIMS="$D" -DCBE_INTEGRATOR_NMOMENTS="$NM" \
-        cbe_frame_transform_test.cc -o "$bin" || { echo "BUILD FAIL ${D}D"; rc=1; return; }
+        -DNUMDIMS="$D" -DCBE_INTEGRATOR_NMOMENTS="$NM" $XFLAGS \
+        cbe_frame_transform_test.cc -o "$bin" || { echo "BUILD FAIL ${D}D $XFLAGS"; rc=1; return; }
     "$bin" || rc=1
     rm -f "$bin"
 }
@@ -22,6 +23,9 @@ run_dim() {
 run_dim 1 4
 run_dim 2 8
 run_dim 3 13
+# Gaussian flux arm (the shape-algebra checks pick the arm by the flag; the
+# frame transforms are arm-independent, so one 1D build suffices).
+run_dim 1 4 -DCBE_INTEGRATOR_RP_GAUSSIAN
 
 if [ "$rc" -eq 0 ]; then echo "ALL DIMENSIONS PASS"; else echo "SOME DIMENSIONS FAILED"; fi
 exit "$rc"

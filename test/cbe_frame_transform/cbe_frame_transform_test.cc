@@ -108,6 +108,152 @@ static void run_case(const char* name, const std::vector<Sample>& s, const doubl
     for(int k=0;k<CBE_INTEGRATOR_NMOMENTS;k++) check("prim roundtrip", mom2[k], row_rel[k], scale);
 }
 
+/* ---- face-shape algebra checks (cbe_tilt_a_from_shat +
+ * cbe_shape_onesided_moments) ------------------------------------------------
+ * Arm selected by CBE_INTEGRATOR_RP_GAUSSIAN exactly as in production.
+ * Dimension-independent scalar math; runs in every build. */
+
+#if !defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+/* Forward skew of the tilt family (analytic), for the inversion roundtrip. */
+static double tilt_shat_of_a(double a) {
+    const double var = 1.0/3.0 - a*a/9.0;
+    const double mu3 = -2.0*a/15.0 + 2.0*a*a*a/27.0;
+    return mu3 / (var * sqrt(var));
+}
+#endif
+
+/* Shape PDF g(w') for the active arm (matches cbe_shape_onesided_moments).
+ * The compact support test carries an FP tolerance and evaluates at clamped x:
+ * quadrature nodes AT the support edge can land marginally outside [-1,1] from
+ * rounding in (w-w0)/c, and a hard zero there silently drops the edge node. */
+static double shape_pdf(double w, double rho, double u_out, double sigma_x, double shp) {
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+    const double x = (w - u_out) / sigma_x;
+    const double he3 = x*x*x - 3.0*x;
+    return rho / sigma_x * (1.0/2.5066282746310002) * exp(-0.5*x*x)
+           * (1.0 + shp/6.0*he3);
+#else
+    const double a = shp;
+    const double var_x = 1.0/3.0 - a*a/9.0;
+    const double c = sigma_x / sqrt(var_x);
+    const double w0 = u_out - c*a/3.0;
+    double x = (w - w0) / c;
+    if(fabs(x) > 1.0 + 1.0e-12) return 0.0;
+    x = (x < -1.0) ? -1.0 : ((x > 1.0) ? 1.0 : x);
+    return rho / c * 0.5 * (1.0 + a*x);
+#endif
+}
+
+static void run_shape_checks() {
+    printf("  shape algebra (%s arm)\n",
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+        "Gaussian-Hermite");
+#else
+        "top-hat tilt");
+#endif
+
+#if !defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+    /* (a) tilt inversion: exact zero, odd symmetry, |a|<=1, and forward
+     * roundtrip shat(a(shat)) == shat over the full range incl. endpoints. */
+    check("tilt a(0)", cbe_tilt_a_from_shat(0.0), 0.0, 1.0);
+    const double smax = CBE_SHAT_MAX * (1.0 - 1.0e-9);
+    double worst_rt = 0.0, worst_odd = 0.0;
+    for(int i = 0; i <= 2000; i++) {
+        const double s = -smax + 2.0*smax*i/2000.0;
+        const double av = cbe_tilt_a_from_shat(s);
+        if(fabs(av) > 1.0) { printf("    FAIL |a|>1 at s=%g\n", s); g_fail++; }
+        const double rt = fabs(tilt_shat_of_a(av) - s);
+        if(rt > worst_rt) worst_rt = rt;
+        const double od = fabs(cbe_tilt_a_from_shat(-s) + av);
+        if(od > worst_odd) worst_odd = od;
+    }
+    check("tilt roundtrip", worst_rt, 0.0, 1.0e2);   /* abs tol 1e-10 via TOL*scale */
+    check("tilt oddness",   worst_odd, 0.0, 1.0e2);
+    /* endpoint: |a| -> 1 at the representable bound */
+    if(fabs(cbe_tilt_a_from_shat(smax)) < 0.999) {
+        printf("    FAIL tilt endpoint |a(smax)|=%g < 0.999\n",
+               fabs(cbe_tilt_a_from_shat(smax))); g_fail++;
+    }
+#endif
+
+    /* (b) one-sided moments vs direct Simpson quadrature of the shape PDF,
+     * over a grid of (u_out, shat) states incl. F0 / warm / receding faces. */
+    const double rho = 1.7, sigma_x = 0.8, c_x = 1.7320508075688772 * sigma_x;
+    double worst_q = 0.0;
+    for(int is = -2; is <= 2; is++) {
+        const double shat = 0.49 * CBE_SHAT_MAX * is;
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+        const double shp = shat;
+        const double wlo0 = -12.0*sigma_x, whi0 = 12.0*sigma_x;
+#else
+        const double shp = cbe_tilt_a_from_shat(shat);
+        const double var_x = 1.0/3.0 - shp*shp/9.0;
+        const double cc = sigma_x / sqrt(var_x);
+        const double wlo0 = -cc*shp/3.0 - cc, whi0 = -cc*shp/3.0 + cc;   /* about u_out=0 */
+#endif
+        for(int iu = -3; iu <= 3; iu++) {
+            const double u_out = 0.7 * c_x * iu;
+            double m_cf[5];
+            cbe_shape_onesided_moments(rho, u_out, c_x, shp, m_cf);
+            const double lo = ((u_out + wlo0) > 0.0) ? (u_out + wlo0) : 0.0;
+            const double hi = u_out + whi0;
+            for(int k = 0; k < 5; k++) {
+                double m_q = 0.0;
+                if(hi > lo) {                     /* Simpson, 4000 panels */
+                    const int NP = 4000; const double h = (hi - lo) / NP;
+                    for(int n = 0; n <= NP; n++) {
+                        const double w = lo + h*n;
+                        double wk = 1.0; for(int kk = 0; kk < k; kk++) wk *= w;
+                        const double f = wk * shape_pdf(w, rho, u_out, sigma_x, shp);
+                        m_q += f * ((n == 0 || n == NP) ? 1.0 : ((n % 2) ? 4.0 : 2.0));
+                    }
+                    m_q *= h / 3.0;
+                }
+                double sc = rho; for(int kk = 0; kk < k; kk++) sc *= (fabs(u_out) + sigma_x);
+                const double rel = fabs(m_cf[k] - m_q) / sc;
+                if(rel > worst_q) worst_q = rel;
+            }
+        }
+    }
+    if(worst_q > 1.0e-8) { printf("    FAIL onesided vs quadrature rel=%.3e\n", worst_q); g_fail++; }
+    else printf("    onesided vs quadrature: max rel = %.2e\n", worst_q);
+
+    /* (c) symmetric consistency: at shp=0, m1/m2/m3 must reproduce the
+     * production symmetric flux-scalar branch formulas (pins the m_k index
+     * mapping used by the skew deltas: F_m = m1, pstress = (m2-u m1)/S,
+     * gomega = (m3 - 2u m2 + u^2 m1)/S^2 - m1/S). */
+    double worst_s = 0.0;
+    for(int iu = -6; iu <= 6; iu++) {
+        const double u_out = 0.35 * c_x * iu;
+        double m0[5];
+        cbe_shape_onesided_moments(rho, u_out, c_x, 0.0, m0);
+        double Fm, ps, go;
+#if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
+        const double xi = u_out / sigma_x;
+        const double Phi = 0.5 * erfc(-xi / 1.4142135623730951);
+        const double phi = exp(-0.5*xi*xi) / 2.5066282746310002;
+        Fm = rho * (sigma_x * phi + u_out * Phi); ps = rho * Phi; go = rho * phi / sigma_x;
+#else
+        if(u_out >= c_x)       { Fm = rho * u_out; ps = rho; go = 0.0; }
+        else if(u_out > -c_x)  { const double up = u_out/c_x, onep = 1.0+up, omu2 = 1.0-up*up;
+                                 Fm = 0.25*rho*c_x*onep*onep;
+                                 ps = 0.25*rho*(2.0-up)*onep*onep;
+                                 go = 0.375*rho*omu2*omu2/c_x; }
+        else                   { Fm = 0.0; ps = 0.0; go = 0.0; }
+#endif
+        const double S = sigma_x * sigma_x;
+        const double d1 = fabs(m0[1] - Fm) / (rho * sigma_x);
+        const double d2 = fabs((m0[2] - u_out*m0[1])/S - ps) / rho;
+        const double d3 = fabs((m0[3] - 2.0*u_out*m0[2] + u_out*u_out*m0[1])/(S*S) - m0[1]/S - go)
+                          / (rho / sigma_x);
+        if(d1 > worst_s) worst_s = d1;
+        if(d2 > worst_s) worst_s = d2;
+        if(d3 > worst_s) worst_s = d3;
+    }
+    if(worst_s > 1.0e-12) { printf("    FAIL symmetric-branch consistency rel=%.3e\n", worst_s); g_fail++; }
+    else printf("    symmetric-branch consistency: max rel = %.2e\n", worst_s);
+}
+
 int main() {
     printf("== cbe_frame_transform_test NUMDIMS=%d ==\n", NUMDIMS);
 
@@ -133,6 +279,8 @@ int main() {
         {2.0, { 1.5,  1.5,  1.5}},
     };
     run_case("axis4", b, V2);
+
+    run_shape_checks();
 
     if(g_fail == 0) { printf("PASS (NUMDIMS=%d)\n", NUMDIMS); return 0; }
     printf("FAILED: %d check(s) (NUMDIMS=%d)\n", g_fail, NUMDIMS);

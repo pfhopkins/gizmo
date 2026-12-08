@@ -1427,6 +1427,49 @@ When either `ADAPTIVE_GRAVSOFT_FORGAS` or `ADAPTIVE_GRAVSOFT_FORALL` or `ADAPTIV
 
 
 
+<a name="config-gravity-cbe"></a>
+### _Continuum Vlasov (6D Phase-Space Integration) Methods_ 
+
+```bash
+##-----------------------------------------------------------------------------------------------------
+# -------------------------------------- Continuum Vlasov (6D Phase-Space Integration) Methods -- directly integrate the collisionless/weakly-collisional Boltzmann (Vlasov) equation in place of N-body sampling; paper in preparation, Hopkins 2026. Still under active development/testing; discuss with PFH before production use.
+#CBE_INTEGRATOR=8               # top-level switch: represent the local velocity distribution function (DF) in each cell/particle as a Lagrangian mixture of this many basis functions (N_basis), evolved via Godunov-type fluxes between cells and bases instead of Monte-Carlo/N-body sampling. Designated particle types (CBE_INTEGRATOR_PARTICLETYPES) carry the representation; those types are automatically given adaptive gravitational softening (as ADAPTIVE_GRAVSOFT_FORALL). Cite Hopkins 2026 (in prep) if used.
+#CBE_INTEGRATOR_PARTICLETYPES=2 # bitmask (as for PM_PLACEHIGHRESREGION above) of which particle types carry the CBE moment representation; default = type 1 (standard collisionless/DM type)
+#CBE_INTEGRATOR_SECONDMOMENT    # evolve the second (stress) moment of each basis, i.e. the 10-moment scheme [mass, momentum, symmetric D(D+1)/2 stress tensor], giving each basis its own independent, anisotropic velocity dispersion rather than a single fixed effective softening/sound-speed. Recommended default whenever CBE_INTEGRATOR is used.
+#CBE_INTEGRATOR_HEATFLUX        # extend to the 13-moment closure by additionally evolving a contracted third-moment (heat-flux) vector per basis. Implies CBE_INTEGRATOR_SECONDMOMENT. More accurate near-Maxwellian, but requires more careful realizability handling far from equilibrium; still experimental.
+#CBE_INTEGRATOR_WITHGRADIENTS   # enable second-order, slope-limited (piecewise-linear) spatial reconstruction of each basis' primitive variables to the cell faces, instead of first-order (piecewise-constant) reconstruction. Strongly recommended for production accuracy.
+#CBE_INTEGRATOR_RP_GAUSSIAN     # use the exact one-sided Gaussian-basis Riemann flux solution for inter-cell/inter-basis fluxes, instead of the default compact-support ("top-hat") approximate solver. Method-comparison option (not the production default).
+#CBE_INTEGRATOR_COLLISIONS      # enable an intra-cell collision operator acting locally on the basis mixture within each cell (e.g. isotropic hard-sphere elastic scattering), allowing the method to interpolate smoothly between the collisionless and strongly-collisional (fluid) limits. Defaults to isotropic BGK-type relaxation (CBE_COLLISION_MODEL=CBE_COLLISION_MODEL_BGK_ISOTROPIC) unless CBE_COLLISION_MODEL is set explicitly. Requires setting the run-time parameter CBECollisionCrossSection>0 (default 0, i.e. collisions OFF/no-op even with this flag compiled in).
+#CBE_INTEGRATOR_STRICT_FACE_SPD_GUARD  # additional (more expensive) guard strictly enforcing positive-definiteness of the reconstructed face-state stress tensor at every face, beyond the default realizability-repair operator. Safety/diagnostic option.
+#CBE_INTEGRATOR_OUTPUT_MOREINFO # output additional per-basis diagnostic information in snapshots (enables OUTPUT_ADDITIONAL_RUNINFO)
+#CBE_INTEGRATOR_OUTBUDGET_VERBOSE # per-basis outflow-budget ledger debug printf path (diagnostic only; verbose, not for production runs)
+##-----------------------------------------------------------------------------------------------------
+```
+
+These flags implement a Lagrangian, finite-volume method for directly integrating the continuum collisionless (or weakly-collisional) Boltzmann/Vlasov equation in $6+1$-dimensional phase space, in place of the traditional Monte-Carlo/N-body sampling of point-mass "particles." Each cell (mesh-generating point) carries a set of `CBE_INTEGRATOR` velocity-space basis functions -- Gaussian-like components with independently evolved mass, mean velocity, and (optionally) anisotropic velocity dispersion -- which are advanced in time via a Godunov-type scheme: at each face between neighboring cells, a basis on one side is paired with the most similar basis on the other side (by a Wasserstein-like velocity-space cost, with a "free-slot" fallback that routes mass into the least-populated basis when no good match exists), a one-sided Riemann-type flux is computed between the paired bases, and the mass/momentum/stress moments of each basis are updated conservatively. The method is designed to couple transparently to the existing $N$-body/tree gravity, adaptive softening, and domain-decomposition machinery in GIZMO -- so a `CBE_INTEGRATOR`-active particle type still has a well-defined position and mass for gravity purposes, but its velocity-space content is a continuum DF rather than a $\delta$-function. This can represent multiple crossing streams, phase-mixed/thermalized distributions, and everything in between, with a modest, bounded cost multiplier relative to standard $N$-body methods (rather than the exponential blow-up of grid-based Vlasov solvers). A methods paper describing the algorithm, its validation on standard collisionless test problems, and example applications to dark matter, stellar dynamics, and weakly-collisional gas/dust is in preparation (Hopkins 2026); cite this if the module is used.
+
+**CBE\_INTEGRATOR**: Top-level switch turning on the CBE integrator for the particle types specified by `CBE_INTEGRATOR_PARTICLETYPES`. The value sets the number of basis functions $N_{\rm basis}$ carried per particle/cell (e.g. `=8`); more bases can represent more complex, multi-modal, or strongly anisotropic DFs at increased memory and compute cost. Enabling this automatically implies adaptive gravitational softening for the same particle types (as `ADAPTIVE_GRAVSOFT_FORALL`), since the volume-partition on which the CBE fluxes are defined requires a well-defined, adaptive smoothing/interaction length. This module is still under active development and validation; discuss with PFH about the current status and appropriate use cases before using it in a production/publication run.
+
+**CBE\_INTEGRATOR\_PARTICLETYPES**: Bitmask (identical convention to `PM_PLACEHIGHRESREGION`/`DM_SIDM` above) specifying which particle types carry the CBE basis-function representation. Defaults to type 1 (the standard collisionless/dark-matter type) if not set.
+
+**CBE\_INTEGRATOR\_SECONDMOMENT**: Evolves the second moment (symmetric stress tensor) of each basis in addition to its mass and mean velocity -- the "10-moment" scheme (mass + $D$-component momentum + $D(D+1)/2$-component symmetric stress, in $D$ spatial dimensions). This lets each basis carry its own anisotropic velocity dispersion, rather than assuming a single width/softening for the whole DF, and is the recommended default for any use of `CBE_INTEGRATOR`.
+
+**CBE\_INTEGRATOR\_HEATFLUX**: Extends the moment hierarchy to 13 moments by additionally evolving a contracted third-moment (heat-flux) vector for each basis (implies `CBE_INTEGRATOR_SECONDMOMENT`). This can improve convergence and accuracy for DFs close to a local Maxwellian, at the cost of requiring more careful realizability/positivity handling as the DF departs further from equilibrium (see the discussion of 10- vs. 13-moment trade-offs in the method paper). Still experimental.
+
+**CBE\_INTEGRATOR\_WITHGRADIENTS**: Enables second-order spatial reconstruction: each basis' primitive variables (density, mean velocity, and -- if `CBE_INTEGRATOR_SECONDMOMENT` is on -- stress) are extrapolated to the cell faces via slope-limited gradients (a Barth-\&-Jesperson-style limiter, component-separated between density, velocity, and stress to avoid one noisy component spuriously damping the others), rather than using the first-order, piecewise-constant cell-centered values directly. Strongly recommended for production runs; first-order (this flag off) is useful mainly for basic testing/debugging.
+
+**CBE\_INTEGRATOR\_RP\_GAUSSIAN**: Selects the exact one-sided Gaussian-basis Riemann flux solution for the inter-basis fluxes at each face, in place of the default compact-support ("top-hat") approximate solver. The top-hat solver truncates the flux exactly at the signal speed and is the current production default (better-behaved for e.g. long-term dynamical/orbital tests); the Gaussian solver is provided primarily for direct method comparison.
+
+**CBE\_INTEGRATOR\_COLLISIONS**: Adds an intra-cell (purely local, no inter-particle communication) collision operator that relaxes the basis mixture within each cell toward a more isotropic/thermalized state, allowing the same method to smoothly span the collisionless-to-strongly-collisional continuum (e.g. reproducing ordinary hydrodynamics in the strongly-collisional limit). Defaults to isotropic, elastic hard-sphere (BGK-type) relaxation if `CBE_COLLISION_MODEL` is not set explicitly to a different model. This flag only enables the operator's machinery -- it is a no-op (zero cross-section) until the run-time parameter `CBECollisionCrossSection` is set `>0` (see below).
+
+**CBE\_INTEGRATOR\_STRICT\_FACE\_SPD\_GUARD**: Optional, more expensive guard that strictly enforces symmetric positive-definiteness of the reconstructed face-state stress tensor at every face (beyond the realizability-repair operator that is always applied after each conservative update). Primarily a safety/diagnostic option for stress-testing new configurations.
+
+**CBE\_INTEGRATOR\_OUTPUT\_MOREINFO**: Outputs additional per-basis diagnostic quantities to snapshots (automatically enables `OUTPUT_ADDITIONAL_RUNINFO`). Useful for debugging/validating the basis-function representation; not needed for normal production runs.
+
+**CBE\_INTEGRATOR\_OUTBUDGET\_VERBOSE**: Enables a verbose debug printf path for the per-basis outflow-budget ledger. Diagnostic only; produces substantial output and is not intended for production runs.
+
+
+
 <a name="config-gravity-pressure"></a>
 ### _Artificial Pressure Floors_ 
 
@@ -3331,6 +3374,10 @@ Reminder, for a truly 'isothermal' test with sound speed unity, set `EOS_ENFORCE
     DM_DecayRate                    0   % Gamma in s^-1
     DM_DecayHeatingFraction         0   % f_h^dec in [0,1] -- fraction of m_chi c^2 thermalized locally per decay
 
+    %-------------- Parameters for the Continuum Vlasov (CBE) integrator (CBE_INTEGRATOR on)
+    CBEMassEffFloor          0.1   % floor fraction (of cell mass) below which a basis is exempted from the per-basis mass-flux timestep criterion, so near-empty placeholder/free-slot bases cannot force a pathologically small step
+    CBECollisionCrossSection 0     % sigma/mu_p [cross-section per unit mass, code units], for the intra-cell CBE collision operator (CBE_INTEGRATOR_COLLISIONS on); 0 = disabled (no-op)
+
 **DarkEnergyConstantW**: If `GR_TABULATED_COSMOLOGY` is on, but none of the flags to actually read tabulated data are set (`GR_TABULATED_COSMOLOGY_W`, `GR_TABULATED_COSMOLOGY_H`, `GR_TABULATED_COSMOLOGY_G`), simple setting this parameter allows you to use an arbitrary constant (time-independent) value of the Dark Energy equation-of-state parameter "w". If the table is read, this will be ignored.
 
 **TabulatedCosmologyFile**: If the tabulated data is read, this specifies the name (file-path) of the file which contains the tabulated time-dependent cosmological parameters. The code will assume the file is standard ASCII text, with the relevant data in 5 columns separated by spaces. The format should be:
@@ -3352,6 +3399,10 @@ Reminder, for a truly 'isothermal' test with sound speed unity, set `EOS_ENFORCE
 **DM\_DecayRate**: If `DM_HEATING` is on, the DM particle decay rate $\Gamma$ in cgs (s$^{-1}$). A sterile-neutrino X-ray-line scenario corresponds to $\Gamma$ determined by $(m_s, \sin^2 2\theta)$. Setting this to zero disables the decay channel. The implementation neglects DM mass loss from decay ($\Gamma t \ll 1$ assumed for any realistic decaying-DM run).
 
 **DM\_DecayHeatingFraction**: If `DM_HEATING` is on, the fraction $f_h^{\rm dec} \in [0,1]$ of $m_\chi c^2$ per decay that thermalizes locally in the gas. For a 2-body decay $\chi \to \gamma + \nu$ where only the photon couples to gas, this is approximately $1/2$ (the photon carries half the rest-mass energy). Hard-aborts if outside $[0,1]$.
+
+**CBEMassEffFloor**: If `CBE_INTEGRATOR` is on, the floor fraction (of the total cell mass $m_{a}$) below which a basis' mass $m_{a,\alpha}$ is exempted from the per-basis mass-flux timestep criterion (see the method paper, \S~"Timestep Constraints"). Without this floor, a near-empty basis (e.g. an empty free slot, or one freshly reset by the realizability-repair operator) receiving a cell-scale flux would force a pathologically small timestep; the floor regularizes the effective mass used in that criterion to $m_{a,\alpha}^{\rm eff} = \max(m_{a,\alpha},\,{\tt CBEMassEffFloor}\times m_{a})$. Default `0.1` if not set in the parameterfile.
+
+**CBECollisionCrossSection**: If `CBE_INTEGRATOR_COLLISIONS` is on, this sets the intra-cell collision cross-section per unit (physical) particle mass, $\sigma/\mu_{p}$, in code units. This is the actual physical control for the collision operator: the flag alone only compiles in the machinery, and the operator is a no-op (zero collision rate) unless this parameter is set `>0`. Setting it to zero (the default) leaves the module compiled but inert.
 
 
 
