@@ -4246,7 +4246,7 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
     if (NTask > 1 && args.extra_ghost_record != nullptr &&
         ghost_refresh_values_compact(args.extra_ghost_record) != GHOST_REFRESH_OK) {
         endrun(81217);
-        return;
+        gizmo_exit_bad_stop_if_requested("nlr:iter_rebuild_refresh");
     }
 
     /* === (6) Fresh arena view of new pool === */

@@ -3332,6 +3332,9 @@ void gizmo_kokkos_finalize(void)
 #if defined(RT_SOURCE_INJECTION) && defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
     rt_source_injection_release_touched_tracker();
 #endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+    cbe_rad_packet_scratch_free();
+#endif
     gpu_topology_build_release();
     gizmo_gpu_copy_staging_release();
 #ifdef HERMITE_FOREIGN_SOURCE_TABLE

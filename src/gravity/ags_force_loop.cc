@@ -88,7 +88,7 @@ void AgsForceSpec::populate_device_context(const neighbor_loop_args& args,
                                             DeviceContext& ctx)
 {
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-    ctx.cbe_rad_scratch=static_cast<const Aux*>(args.aux)->cbe_rad_scratch;
+    ctx.cbe_rad_scratch=cbe_rad_packet_scratch_host();
     ctx.cbe_rad_scratch_capacity=cbe_rad_packet_scratch_capacity();
 #endif
 
@@ -395,9 +395,6 @@ static void ags_force_run_partition(AgsForcePartition &part, int via_corridor)
      * load_active's by-value snapshot (i side) and direct P[j] access
      * (j side, naturally ghost-imported). */
     AgsForceSpec::Aux aux{};
-#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-    aux.cbe_rad_scratch=cbe_rad_packet_scratch_host();
-#endif
 
     neighbor_loop_args_iterative args{};
     static_cast<neighbor_loop_args&>(args) = nlr_default_args();

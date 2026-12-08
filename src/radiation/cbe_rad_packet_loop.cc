@@ -18,15 +18,29 @@ static int s_packet_capacity=0;
 static void cbe_rad_packet_scratch_ensure(int n)
 {
     if(n<=s_packet_capacity) return;
-    if(s_packet_scratch) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_packet_scratch);
+    CbeRadPacketScratch *grown=(CbeRadPacketScratch*)gizmo_gpu_alloc_shared((size_t)n*sizeof(*grown),"cbe_rad_packet_scratch");
+    if(!grown) {endrun(81218);return;}
+    memset(grown,0,(size_t)n*sizeof(*grown));
+    if(s_packet_scratch) {
+        memcpy(grown,s_packet_scratch,(size_t)s_packet_capacity*sizeof(*grown));
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_packet_scratch);
+    }
+    s_packet_scratch=grown;
     s_packet_capacity=n;
-    s_packet_scratch=(CbeRadPacketScratch*)gizmo_gpu_alloc_shared((size_t)n*sizeof(*s_packet_scratch),"cbe_rad_packet_scratch");
-    memset(s_packet_scratch,0,(size_t)n*sizeof(*s_packet_scratch));
 }
 CbeRadPacketScratch *cbe_rad_packet_scratch_host(void) {return s_packet_scratch;}
 int cbe_rad_packet_scratch_capacity(void) {return s_packet_capacity;}
+void cbe_rad_packet_scratch_free(void)
+{
+    if(s_packet_scratch) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_packet_scratch);
+    s_packet_scratch=nullptr;s_packet_capacity=0;
+}
 static void cbe_rad_scratch_pack(int i,char *dst){CbeRadPacketScratch z{};const CbeRadPacketScratch *s=cbe_rad_packet_scratch_host();memcpy(dst,(s&&i<cbe_rad_packet_scratch_capacity())?&s[i]:&z,sizeof(z));}
-static void cbe_rad_scratch_unpack(int i,const char *src){CbeRadPacketScratch *s=cbe_rad_packet_scratch_host();if(s&&i<cbe_rad_packet_scratch_capacity())memcpy(&s[i],src,sizeof(*s));}
+static void cbe_rad_scratch_unpack(int i,const char *src)
+{
+    if(i>=s_packet_capacity) cbe_rad_packet_scratch_ensure(DMAX(DMAX(All.MaxPart,NumPart+ghost_get_num_ghosts()),i+1));
+    CbeRadPacketScratch *s=cbe_rad_packet_scratch_host();if(s&&i<s_packet_capacity)memcpy(&s[i],src,sizeof(*s));
+}
 const struct ghost_compact_record *cbe_rad_scratch_record_ptr(void)
 {
     static const struct ghost_compact_record rec={sizeof(CbeRadPacketScratch),cbe_rad_scratch_pack,cbe_rad_scratch_unpack};
@@ -37,7 +51,7 @@ const struct ghost_compact_record *cbe_rad_scratch_record_ptr(void)
 bool CbeRadSourceNormSpec::is_active(int i){return P[i].Type!=0&&((1<<P[i].Type)&RT_SOURCES)&&P[i].Mass>0&&P[i].KernelRadius>0&&P[i].TimeBin>=0;}
 double CbeRadSourceNormSpec::search_radius(const neighbor_loop_args&,int,int i){return P[i].KernelRadius;}
 void CbeRadSourceNormSpec::apply_active_writeback(const neighbor_loop_args&a,int,int i,const AccumData&o){a.P[i].KernelSum_Around_RT_Source=o.sum;}
-void cbe_rad_source_packet_normalize(void){int *l=nullptr,n=0;if(!nlr_build_active_list(CbeRadSourceNormSpec::is_active,&l,&n,"cbe_rad_source_norm_active"))return;neighbor_loop_args a=nlr_default_args();a.active_list=l;a.num_active=n;run_neighbor_loop<CbeRadSourceNormSpec>(a);nlr_free_active_list(l);}
+void cbe_rad_source_packet_normalize(void){int *l=nullptr,n=0;nlr_build_active_list(CbeRadSourceNormSpec::is_active,&l,&n,"cbe_rad_source_norm_active");neighbor_loop_args a=nlr_default_args();a.active_list=l;a.num_active=n;run_neighbor_loop<CbeRadSourceNormSpec>(a);nlr_free_active_list(l);}
 #endif
 
 bool CbeRadAmbientGatherSpec::is_active(int i) {return CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)&&P[i].TimeBin>=0&&P[i].Mass>0&&P[i].AGS_KernelRadius>0;}
@@ -82,22 +96,37 @@ void cbe_rad_packet_material_update_and_return(void)
     int have_return_local=0;
     for(int i:ActiveParticleList) if(i>=0&&i<NumPart&&CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)&&P[i].Mass>0) {
         CbeRadPacketScratch &s=s_packet_scratch[i]; const double dt=get_particle_timestep_in_physical(i,P); if(!(dt>0))continue;
-        double donation[N_RT_FREQ_BINS]={0},dErad=0,dM[3]={0};
+        double donation[N_RT_FREQ_BINS]={0},donation_pred[N_RT_FREQ_BINS]={0};
+        double Erad_before=0,M_before[3]={0};
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            Erad_before+=P[i].CBE_Rad_moments[kf][kb][0];
+            for(int kd=0;kd<3;kd++) M_before[kd]+=P[i].CBE_Rad_moments[kf][kb][kd+1];
+        }
         for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
             for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
-                double old[9],row[9];for(int km=0;km<9;km++) old[km]=row[km]=P[i].CBE_Rad_moments_pred[kf][kb][km];
-                double absorbed=0,dm[3]={0};cbe_rad_material_row_operator(row,dt,s.chi_a[kf],s.chi_s[kf],s.v_gas,absorbed,dm);
+                double row[9],row_pred[9];for(int km=0;km<9;km++){row[km]=P[i].CBE_Rad_moments[kf][kb][km];row_pred[km]=P[i].CBE_Rad_moments_pred[kf][kb][km];}
+                double absorbed=0,absorbed_pred=0,dm[3]={0},dm_pred[3]={0};
+                cbe_rad_material_row_operator(row,dt,s.chi_a[kf],s.chi_s[kf],s.v_gas,absorbed,dm);cbe_rad_repair_row(row);
+                cbe_rad_material_row_operator(row_pred,dt,s.chi_a[kf],s.chi_s[kf],s.v_gas,absorbed_pred,dm_pred);cbe_rad_repair_row(row_pred);
                 const int kt=rt_get_donation_target_bin(kf);if(kt>=0)donation[kt]+=absorbed;
-                for(int km=0;km<9;km++) P[i].CBE_Rad_moments_dt[kf][kb][km]+=(row[km]-old[km])/dt;
-                dErad+=row[0]-old[0];for(int kd=0;kd<3;kd++)dM[kd]+=dm[kd];
+                if(kt>=0)donation_pred[kt]+=absorbed_pred;
+                for(int km=0;km<9;km++){P[i].CBE_Rad_moments[kf][kb][km]=row[km];P[i].CBE_Rad_moments_pred[kf][kb][km]=row_pred[km];}
             }
         }
-        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) if(donation[kf]>0) {
-            const double e=donation[kf];P[i].CBE_Rad_moments_dt[kf][0][0]+=e/dt;P[i].CBE_Rad_moments_dt[kf][0][4]+=e/(3*dt);P[i].CBE_Rad_moments_dt[kf][0][5]+=e/(3*dt);dErad+=e;
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) if(donation[kf]>0||donation_pred[kf]>0) {
+            double *row=P[i].CBE_Rad_moments[kf][0],*row_pred=P[i].CBE_Rad_moments_pred[kf][0];
+            row[0]+=donation[kf];row[4]+=donation[kf]/3;row[5]+=donation[kf]/3;cbe_rad_repair_row(row);
+            row_pred[0]+=donation_pred[kf];row_pred[4]+=donation_pred[kf]/3;row_pred[5]+=donation_pred[kf]/3;cbe_rad_repair_row(row_pred);
 #ifdef RT_INFRARED
-            if(kf==RT_FREQ_BIN_INFRARED) P[i].CBE_Rad_IR_S_dt[0]+=e/(DMAX(s.T_dust,MIN_REAL_NUMBER)*dt);
+            if(kf==RT_FREQ_BIN_INFRARED) {P[i].CBE_Rad_IR_S[0]+=donation[kf]/DMAX(s.T_dust,MIN_REAL_NUMBER);P[i].CBE_Rad_IR_S_pred[0]+=donation_pred[kf]/DMAX(s.T_dust,MIN_REAL_NUMBER);}
 #endif
         }
+        double Erad_after=0,M_after[3]={0};
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            Erad_after+=P[i].CBE_Rad_moments[kf][kb][0];
+            for(int kd=0;kd<3;kd++) M_after[kd]+=P[i].CBE_Rad_moments[kf][kb][kd+1];
+        }
+        const double dErad=Erad_after-Erad_before;double dM[3];for(int kd=0;kd<3;kd++)dM[kd]=M_after[kd]-M_before[kd];
         s.return_energy=-dErad/RT_SPEEDOFLIGHT_REDUCTION;
 #if !defined(FREEZE_HYDRO) && !defined(RT_DISABLE_RAD_PRESSURE)
         for(int kd=0;kd<3;kd++)s.return_momentum[kd]=-All.cf_atime*dM[kd]/C_LIGHT_CODE_REDUCED;

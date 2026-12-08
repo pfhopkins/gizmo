@@ -1599,6 +1599,7 @@ GIZMO_GPU_FUNCTION void rt_update_driftkick(int i, double dt_entr, int mode, str
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
 void cbe_rad_packet_ambient_gather(void);
 void cbe_rad_packet_material_update_and_return(void);
+void cbe_rad_packet_scratch_free(void);
 void cbe_rad_source_packet_normalize(void);
 #endif
 #endif

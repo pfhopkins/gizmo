@@ -649,6 +649,17 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+        case IO_GRAIN_COMPOSITION:
+#ifdef GRAIN_EVOLUTION
+            for(n = 0; n < pc; pindex++)
+                if(P[pindex].Type == type)
+                {
+                    for(k = 0; k < GRAIN_NUM_SPECIES; k++) *fp++ = (MyOutputFloat) P[pindex].Composition[k];
+                    n++;
+                }
+#endif
+            break;
+
         case IO_DUST_TO_GAS:        /* dust to gas mass ratio */
 #ifdef OUTPUT_DUST_TO_GAS_RATIO
             for(n = 0; n < pc; pindex++)
@@ -2332,6 +2343,7 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
         case IO_DTOSTAR:
         case IO_STAR_EFFECTIVE_SIZE:
         case IO_GRAINSIZE:
+        case IO_GRAIN_COMPOSITION:
         case IO_DUST_TO_GAS:
         case IO_DELAYTIME:
         case IO_HSMS:
@@ -2698,6 +2710,11 @@ int get_values_per_blockelement(enum iofields blocknr)
             values = 12;
             break;
 #endif
+        case IO_GRAIN_COMPOSITION:
+#ifdef GRAIN_EVOLUTION
+            values = GRAIN_NUM_SPECIES;
+#endif
+            break;
         case IO_POS:
         case IO_VEL:
         case IO_PARTVEL:
@@ -3203,6 +3220,7 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             break;
 
         case IO_GRAINSIZE:
+        case IO_GRAIN_COMPOSITION:
             nngb=0;
 #ifdef GRAIN_FLUID
             for(i=0;i<6;i++) {if((1 << i) & (GRAIN_PTYPES)) {nngb+=npart_in_file[i];} else {typelist[i]=0;}}
@@ -3357,6 +3375,12 @@ int blockpresent(enum iofields blocknr)
 
         case IO_GRAINSIZE:
 #ifdef GRAIN_FLUID
+            return 1;
+#endif
+            break;
+
+        case IO_GRAIN_COMPOSITION:
+#ifdef GRAIN_EVOLUTION
             return 1;
 #endif
             break;
@@ -4103,6 +4127,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
         case IO_GRAINSIZE:
             strncpy(label, "GRSZ", 4);
             break;
+        case IO_GRAIN_COMPOSITION:
+            strncpy(label, "GRCM", 4);
+            break;
         case IO_DUST_TO_GAS:
             strncpy(label, "GRDG", 4);
             break;
@@ -4598,6 +4625,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             break;
         case IO_GRAINSIZE:
             strcpy(buf, "GrainSize");
+            break;
+        case IO_GRAIN_COMPOSITION:
+            strcpy(buf, "GrainComposition");
             break;
         case IO_DUST_TO_GAS:
             strcpy(buf, "DustToGasRatio_Local");

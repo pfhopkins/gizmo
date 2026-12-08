@@ -584,6 +584,10 @@ void grain_evolution_local_step_state(GrainLocalEvolState &state,double dt,bool 
     }
     double total_delta=0; for(int k=0;k<GRAIN_EVOLUTION_NUM_ICE;k++) total_delta+=state.dust_mass_delta[k];
     const double new_mass=old_mass+total_delta;
+    if(new_mass==old_mass) {
+        for(int k=0;k<GRAIN_EVOLUTION_NUM_ICE;k++) state.dust_mass_delta[k]=0;
+        state.gas_energy_delta=0;
+    }
     if(new_mass>0 && total_delta!=0) {
         for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
             double ms=old_mass*state.composition[s];

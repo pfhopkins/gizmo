@@ -74,6 +74,7 @@ void GrainBackrxSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
  * mesh/ghost_writeback.cc (retired in the cleanup commit):
  *   P[j].Vel[k]                        (always, Vec3)
  *   P[j].dp[k]                         (always, Vec3)
+ *   P[j].Mass                          (COND/SUBL mass transfer)
  *   P[j].Grain_AccelTimeMin            (always, min-reduce)
  *   CellP[j].VelPred[k]               (always, Vec3)
  *   CellP[j].VolatileSpecies[kv]       (GRAIN_EVOLUTION & (32|64), array)
@@ -85,6 +86,9 @@ void GrainBackrxSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 GHOST_WRITEBACK_BUNDLE_BEGIN(grainbackrx)
     GHOST_WRITEBACK_PARTICLE_ADD_VEC3(Vel)
     GHOST_WRITEBACK_PARTICLE_ADD_VEC3(dp)
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+    GHOST_WRITEBACK_PARTICLE_ADD(Mass)
+#endif
     GHOST_WRITEBACK_PARTICLE_MIN(Grain_AccelTimeMin)
     GHOST_WRITEBACK_GAS_ADD_VEC3(VelPred)
 #if defined(CBE_INTEGRATOR_DUST)
