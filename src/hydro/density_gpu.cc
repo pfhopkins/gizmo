@@ -248,13 +248,13 @@ static inline void pack_substep_cell_geom(struct transport_substep_cell_geom &ds
     dst.TimeBin         = p.TimeBin;
 }
 
-static void hydro_substep_first_geom_release(void)
+static void hydro_substep_first_geom_release(bool keep_row_wakeup = false)
 {
     if(g_substep_first_any_wakeup) {
         gizmo_gpu_free_device(g_substep_first_any_wakeup);
         g_substep_first_any_wakeup = nullptr;
     }
-    if(g_substep_first_row_wakeup) {
+    if(!keep_row_wakeup && g_substep_first_row_wakeup) {
         gizmo_gpu_free_device(g_substep_first_row_wakeup);
         g_substep_first_row_wakeup = nullptr;
     }
@@ -1240,15 +1240,7 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
         /* Free sub-step-0 geometry + tb/any markers immediately BEFORE the sparse wakeup pass so
          * peak HBM never rises on the common path; keep ONLY g_substep_first_row_wakeup alive
          * when the rare std::bad_alloc chunked fallback needs to stream it. */
-        if(!wakeup_all_rows_fallback) {
-            hydro_substep_first_geom_release();
-        } else {
-            if(g_substep_first_any_wakeup) {gizmo_gpu_free_device(g_substep_first_any_wakeup); g_substep_first_any_wakeup = nullptr;}
-            if(g_substep_first_tb_active)  {gizmo_gpu_free_device(g_substep_first_tb_active);  g_substep_first_tb_active = nullptr;}
-            if(g_substep_dev_geom_cells)   {gizmo_gpu_free_device(g_substep_dev_geom_cells);   g_substep_dev_geom_cells = nullptr;}
-            g_substep_first_geom_active = 0;
-            g_substep_first_any_inactive_local = 0;
-        }
+        hydro_substep_first_geom_release(wakeup_all_rows_fallback);
 
         /* Sparse wakeup-only Riemann pass for rows that actually touched an inactive neighbor j.
          * Preserves bit-for-bit identical P[j].wakeup and NeedToWakeupParticles_local. */
@@ -1426,7 +1418,6 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
                 gpu_particles_arena_invalidate();
             }
         }
-        if(wakeup_all_rows_fallback) {hydro_substep_first_geom_release();}
         return;
     }
 #endif /* TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM */

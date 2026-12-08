@@ -4091,6 +4091,10 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 if(ef < 0.) {ef = 0.;}
                 double de_abs = e0 + total_de_dt * dt_entr - ef;
                 const double de_emission_minus_absorption = ef - DMAX(0., (e0 + dt_e_gamma_band * dt_entr * slabfac));
+                if(!isfinite(de_abs) || !isfinite(de_emission_minus_absorption)) {
+                    if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                    return; /* abort rest of this cell's update before splitting/re-emission; kcells[i] untouched */
+                }
                 if(de_abs <= 0.) {de_abs = 0.;}
 
                 int donation_target_bin = rt_get_donation_target_bin(kf);
@@ -4106,6 +4110,10 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                     const double de_reemit = e0 + total_de_dt * dt_entr - ef;
 #endif
                     ef += de_reemit;
+                }
+                if(!isfinite(ef)) {
+                    if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                    return;
                 }
                 if(donation_target_bin >= 0) {kd.Rad_E_gamma[donation_target_bin] += (MyFloat)de_abs;}
                 if(ef < 0.) {ef = 0.;}
@@ -4323,25 +4331,6 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 CellP_host[i].Rad_Kappa[RT_FREQ_BIN_INFRARED] = src.Rad_Kappa_IR;
                 CellP_host[i].Radiation_Temperature           = src.Radiation_Temperature;
                 CellP_host[i].Dust_Temperature                = src.Dust_Temperature;
-            }
-        } else if(g_kick_dev_warn_flags) {
-            Kokkos::DefaultExecutionSpace exec;
-            Kokkos::View<int *, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>> hw_v(warn_h, 2);
-            Kokkos::View<const int *, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>> dw_v(g_kick_dev_warn_flags, 2);
-            Kokkos::deep_copy(exec, hw_v, dw_v);
-            exec.fence("transport_substep_kick_warn_dl");
-            g_kick_host_dyn_h2d_inflight = 0;
-            hydro_substep_dev_cache_note_stream_fenced();
-            gizmo_gpu_check_last_error("transport_substep_kick_compact_kernel", n_act, -1);
-            if(warn_h[0] > 0) {
-                char msg[256];
-                snprintf(msg, sizeof(msg),
-                         "transport_substep_kick_hbm: Task=%d encountered %d non-finite post-kick Rad_E_gamma cell-substep events; stopping before next sub-step",
-                         ThisTask, warn_h[0]);
-                PRINT_WARNING("%s\n", msg);
-                gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
-                transport_substep_kick_hbm_device_release();
-                return 1;
             }
         }
     }
