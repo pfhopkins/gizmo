@@ -48,6 +48,14 @@ extern struct gas_cell_data
     MyDouble CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
     MyDouble CBE_basis_out_mass_dt[CBE_INTEGRATOR_NBASIS];
     MyDouble CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_DUST
+    MyDouble CBE_GrainNumber;       /*!< conserved grain-number proxy sum_b(M_d,b)/a^3 */
+    MyDouble CBE_GrainNumber_dt;    /*!< gas-face transport rate of CBE_GrainNumber */
+#ifdef GRAIN_EVOLUTION
+    MyDouble CBE_DustSpeciesMass[GRAIN_NUM_SPECIES];    /*!< extensive dust species masses */
+    MyDouble CBE_DustSpeciesMass_dt[GRAIN_NUM_SPECIES]; /*!< gas-face transport rates */
+#endif
+#endif
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS
     MyDouble Gradients_CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
     MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];

@@ -1591,6 +1591,9 @@ int read_file(char *fname, int readTask, int lastTask)
 #ifdef PIC_MHD
                    && blocknr != IO_GRAINTYPE
 #endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+                   && blocknr != IO_GRAINSIZE
+#endif
 #ifdef HYDRO_MULTIFLUID
                    && blocknr != IO_FLUIDTYPE
 #endif

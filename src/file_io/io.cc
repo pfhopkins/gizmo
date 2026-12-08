@@ -639,7 +639,7 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
             break;
 
         case IO_GRAINSIZE:		/* grain size */
-#ifdef GRAIN_FLUID
+#if defined(GRAIN_FLUID)
             for(n = 0; n < pc; pindex++)
                 if(P[pindex].Type == type)
                 {
@@ -3203,6 +3203,16 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             break;
 
         case IO_GRAINSIZE:
+            nngb=0;
+#ifdef GRAIN_FLUID
+            for(i=0;i<6;i++) {if((1 << i) & (GRAIN_PTYPES)) {nngb+=npart_in_file[i];} else {typelist[i]=0;}}
+#endif
+#if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+            if(!typelist[0]) {typelist[0]=1; nngb+=npart_in_file[0];}
+#endif
+            return nngb;
+            break;
+
         case IO_GRAINTYPE:
             nngb=0;
 #ifdef GRAIN_FLUID

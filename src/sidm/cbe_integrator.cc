@@ -327,6 +327,12 @@ void do_cbe_initialization(void)
     for(i = 0; i < NumPart; i++) {
         if(P[i].Type != 0) continue;
         CellP[i].CBE_MaxSignalVel = 0;
+#ifdef CBE_INTEGRATOR_DUST
+        CellP[i].CBE_GrainNumber_dt = 0;
+#ifdef GRAIN_EVOLUTION
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) CellP[i].CBE_DustSpeciesMass_dt[s]=0;
+#endif
+#endif
         for(j = 0; j < CBE_INTEGRATOR_NBASIS; j++) {
             CellP[i].CBE_basis_out_mass_dt[j] = 0;
             for(k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {
@@ -351,6 +357,12 @@ void do_cbe_initialization(void)
     for(int i = 0; i < NumPart; i++) {
         if(P[i].Type != 0) continue;
         CellP[i].CBE_MaxSignalVel = 0;
+#ifdef CBE_INTEGRATOR_DUST
+        CellP[i].CBE_GrainNumber_dt = 0;
+#ifdef GRAIN_EVOLUTION
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) CellP[i].CBE_DustSpeciesMass_dt[s]=0;
+#endif
+#endif
         for(int b = 0; b < CBE_INTEGRATOR_NBASIS; b++) {
             CellP[i].CBE_basis_out_mass_dt[b] = 0;
             for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {

@@ -235,6 +235,12 @@ struct hydro_data_in
     int TimeBin;
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
     MyDouble CBE_basis_moments_pred[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+#ifdef CBE_INTEGRATOR_DUST
+    MyDouble CBE_GrainSize;
+#ifdef GRAIN_EVOLUTION
+    MyDouble CBE_DustComposition[GRAIN_NUM_SPECIES];
+#endif
+#endif
 #ifdef CBE_INTEGRATOR_WITHGRADIENTS
     MyDouble Gradients_CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
     MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
@@ -264,6 +270,12 @@ struct hydro_data_out
     MyDouble CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
     MyDouble CBE_basis_out_mass_dt[CBE_INTEGRATOR_NBASIS];
     MyDouble CBE_MaxSignalVel;
+#ifdef CBE_INTEGRATOR_DUST
+    MyDouble CBE_GrainNumber_dt;
+#ifdef GRAIN_EVOLUTION
+    MyDouble CBE_DustSpeciesMass_dt[GRAIN_NUM_SPECIES];
+#endif
+#endif
 #endif
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
     MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];

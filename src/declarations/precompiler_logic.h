@@ -259,9 +259,6 @@
 #define CBE_INTEGRATOR_OWN_MESH
 #endif
 #endif
-#if defined(CBE_INTEGRATOR_DUST) && ((CBE_INTEGRATOR_PARTICLETYPES & 8) != 0) && defined(GRAIN_COLLISIONS) && defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
-#error "CBE_INTEGRATOR_DUST does not support coagulation, fragmentation, or shattering."
-#endif
 #endif
 
 #if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH) || defined(DM_FUZZY)
@@ -281,7 +278,7 @@
 #else
 #define CBE_INTEGRATOR_DOES_TYPE(t) (((1<<(t)) & (CBE_INTEGRATOR_PARTICLETYPES)) != 0)
 #endif
-#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_COLLISIONS) && ((CBE_INTEGRATOR_PARTICLETYPES & 8) != 0)
+#if defined(CBE_INTEGRATOR_DUST) && (defined(GRAIN_COLLISIONS) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)))
 #ifndef CBE_INTEGRATOR_COLLISIONS
 #define CBE_INTEGRATOR_COLLISIONS
 #endif
@@ -1702,8 +1699,8 @@
 #if defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
 #error "GRAIN_EVOLUTION is mutually exclusive with GALSF_ISMDUSTCHEM_GRAINSIZEEVO (different mass-conservation models: per-superparticle vs bin-based fluid)."
 #endif
-#if (GRAIN_EVOLUTION & 7) && !defined(GRAIN_COLLISIONS)
-#error "GRAIN_EVOLUTION pairwise bits (1|2|4 = COAG/FRAG/SHAT) require GRAIN_COLLISIONS for the neighbor-loop scaffolding."
+#if (GRAIN_EVOLUTION & 7) && !defined(GRAIN_COLLISIONS) && !defined(CBE_INTEGRATOR_DUST)
+#error "GRAIN_EVOLUTION pairwise bits (1|2|4 = COAG/FRAG/SHAT) require GRAIN_COLLISIONS for Monte-Carlo grains or CBE_INTEGRATOR_DUST for mono-size CBE evolution."
 #endif
 #if (GRAIN_EVOLUTION & (32|64)) && !defined(GRAIN_BACKREACTION)
 #error "GRAIN_EVOLUTION condensation/sublimation bits (32|64 = COND/SUBL) require GRAIN_BACKREACTION -- they piggyback on the same kernel-weighted grain->gas writeback infrastructure (no parallel ghost-writeback path is built)."

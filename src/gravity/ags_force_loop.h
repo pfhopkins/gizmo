@@ -331,7 +331,14 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
 
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
     /* The coagulation consume pass repeats no pair physics: it only resolves claims. */
-    if(scalars.coag_consume) { grain_evolution_consume_claimed(local, Pj, accum); return; }
+    if(scalars.coag_consume) {
+        volatile int cbe_dust_neighbor = 0;
+#ifdef CBE_INTEGRATOR_DUST
+        cbe_dust_neighbor = CBE_INTEGRATOR_MASSIVE_DOES_TYPE(Pj.Type);
+#endif
+        if(!cbe_dust_neighbor) grain_evolution_consume_claimed(local, Pj, accum);
+        return;
+    }
 #endif
 
     AgsForceKernel kernel;

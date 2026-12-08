@@ -31,6 +31,12 @@
 #endif
 
 #include "cbe_integrator_functions.h"   /* moment-slot accessors: cbe_basis_p_r/_w, cbe_basis_T_r/_w */
+#if defined(CBE_INTEGRATOR_DUST)
+#include "../solids/grain_helper_functions.h"
+#ifdef GRAIN_EVOLUTION
+#include "../solids/grain_evolution_functions.h"
+#endif
+#endif
 
 #if defined(CBE_INTEGRATOR) && defined(CBE_INTEGRATOR_COLLISIONS)
 
@@ -156,6 +162,70 @@ int cbe_collision_apply(double moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMO
             return 0;
     }
 }
+
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
+KOKKOS_INLINE_FUNCTION
+double cbe_grain_evolution_collision_step(double moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
+                                           double rho_phys, double grain_size,
+                                           double cross_section_renorm,
+                                           double cf_atime, double dt_phys,
+                                           double grain_size_min,
+                                           int collision_model, double restitution)
+{
+    if(!(rho_phys>0) || !(grain_size>0) || !(cf_atime>0) || !(dt_phys>0)) return grain_size;
+    /* Four-point generalized Gauss-Laguerre rule for the collision-weighted
+     * Maxwellian speed measure x exp(-x), with v=2 sigma sqrt(x). */
+    const double xq[4]={0.743291927981431,2.57163500764628,5.73117875168910,10.9538943126830};
+    const double wq[4]={0.446870593188642,0.477635772897476,0.074177784718620,0.001315849195262};
+    double remaining=dt_phys;
+    for(int sub=0;sub<100000 && remaining>0;sub++) {
+        double m=0,p[3]={0,0,0},trT=0;
+        for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
+            const double mb=moments[b][0];
+            if(!(mb>0)) continue;
+            m+=mb;
+            for(int k=0;k<NUMDIMS;k++) {p[k]+=cbe_basis_p_r(moments[b],k); trT+=cbe_basis_T_r(moments[b],k,k);}
+        }
+        if(!(m>0)) return grain_size;
+        double trS=trT/m;
+        for(int k=0;k<NUMDIMS;k++) trS-=(p[k]/m)*(p[k]/m);
+        if(!(trS>0)) {
+            cbe_collision_apply(moments,rho_phys,grain_cross_section_per_unit_mass(grain_size,cross_section_renorm),
+                                cf_atime,remaining,collision_model,restitution);
+            break;
+        }
+        const double sigma_code=sqrt(trS/NUMDIMS);
+        double y_eff=0;
+        for(int q=0;q<4;q++) {
+            const double v_cgs=2.0*sigma_code*sqrt(xq[q])*UNIT_VEL_IN_CGS/cf_atime;
+            const GrainEvolutionCollisionResult result=grain_evolution_collision_outcome(grain_size,grain_size,v_cgs);
+            double y=0;
+#if (GRAIN_EVOLUTION & 1)
+            if(result.outcome==GRAIN_EVOLUTION_COLLISION_COAG) y=-0.5;
+#endif
+#if (GRAIN_EVOLUTION & 2)
+            if(result.outcome==GRAIN_EVOLUTION_COLLISION_FRAG && result.yield_eps<1) y=result.yield_eps/(1.0-result.yield_eps);
+#endif
+#if (GRAIN_EVOLUTION & 4)
+            if(result.outcome==GRAIN_EVOLUTION_COLLISION_SHAT && result.yield_eps<1) y=result.yield_eps/(1.0-result.yield_eps);
+#endif
+            y_eff+=wq[q]*y;
+        }
+        const double sigma_over_mass=grain_cross_section_per_unit_mass(grain_size,cross_section_renorm);
+        const double nu=rho_phys*sigma_over_mass*(4.0/1.7724538509055159)*sigma_code/cf_atime;
+        const double lambda=nu*y_eff;
+        double dt_sub=remaining;
+        if(sub<99999 && fabs(lambda)*dt_sub>0.25) dt_sub=0.25/fabs(lambda);
+        cbe_collision_apply(moments,rho_phys,sigma_over_mass,cf_atime,dt_sub,
+                            collision_model,restitution);
+        if(lambda!=0) grain_size*=exp(-lambda*dt_sub/3.0);
+        if(grain_size<grain_size_min) grain_size=grain_size_min;
+        remaining-=dt_sub;
+        if(!(dt_sub>0) || !isfinite(grain_size)) return grain_size_min;
+    }
+    return grain_size;
+}
+#endif
 
 #endif  /* CBE_INTEGRATOR && CBE_INTEGRATOR_COLLISIONS */
 #endif  /* CBE_COLLISIONS_FUNCTIONS_H */

@@ -481,6 +481,12 @@ void hydro_force_initial_operations_preloop(void)
             CellP[i].MaxSignalVel = MIN_REAL_NUMBER;
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
             CellP[i].CBE_MaxSignalVel = 0;
+#ifdef CBE_INTEGRATOR_DUST
+            CellP[i].CBE_GrainNumber_dt = 0;
+#ifdef GRAIN_EVOLUTION
+            for(int s=0;s<GRAIN_NUM_SPECIES;s++) CellP[i].CBE_DustSpeciesMass_dt[s]=0;
+#endif
+#endif
             for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
                 CellP[i].CBE_basis_out_mass_dt[kb] = 0;
                 for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)

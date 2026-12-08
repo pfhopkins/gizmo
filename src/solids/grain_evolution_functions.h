@@ -83,6 +83,48 @@ int grain_evolution_composition_index_to_outcome_kind(int s)
  * grain_outcomes_elastic_props(). Uses silicate elastic props as the
  * default species lookup (composition-weighted thresholds are a future
  * refinement). */
+enum GrainEvolutionCollisionOutcome {
+    GRAIN_EVOLUTION_COLLISION_NONE = 0,
+    GRAIN_EVOLUTION_COLLISION_COAG = 1,
+    GRAIN_EVOLUTION_COLLISION_FRAG = 2,
+    GRAIN_EVOLUTION_COLLISION_SHAT = 3
+};
+
+struct GrainEvolutionCollisionResult {
+    int outcome;
+    double yield_eps;
+};
+
+/* Single source of truth for the velocity-dependent collision outcome used by
+ * both Monte-Carlo grains and the mono-size CBE operator.  yield_eps is the
+ * mass-equivalent fragment yield: N changes by 1/(1-eps) for FRAG/SHAT. */
+KOKKOS_INLINE_FUNCTION
+GrainEvolutionCollisionResult grain_evolution_collision_outcome(double a_1_cm,
+                                                                 double a_2_cm,
+                                                                 double v_rel_cgs)
+{
+    GrainEvolutionCollisionResult result = {GRAIN_EVOLUTION_COLLISION_NONE,0};
+    if(!(a_1_cm>0) || !(a_2_cm>0) || !(v_rel_cgs>=0)) return result;
+    const struct GrainOutcomeElasticProps ep = grain_outcomes_elastic_props(GRAIN_OUTCOME_SPECIES_SILICATE);
+    double v_shat=ep.v_shat;
+    if(All.GrainEvolution_VelThreshShat>0) v_shat=All.GrainEvolution_VelThreshShat*UNIT_VEL_IN_CGS;
+    double v_coag=grain_outcomes_v_coag_dominik(a_1_cm,a_2_cm,ep.gamma,ep.E_young,ep.nu_poisson,All.Grain_Internal_Density);
+    if(v_coag>v_shat) v_coag=v_shat;
+    double v_stick=v_coag*All.GrainEvolution_StickingCoeff;
+    if(All.GrainEvolution_VelThreshFrag>0) v_stick=DMIN(All.GrainEvolution_VelThreshFrag*UNIT_VEL_IN_CGS,v_shat);
+    if(v_rel_cgs<v_stick) {result.outcome=GRAIN_EVOLUTION_COLLISION_COAG; return result;}
+    if(v_rel_cgs<v_shat) {
+        result.outcome=GRAIN_EVOLUTION_COLLISION_FRAG;
+        result.yield_eps=0.1*(v_rel_cgs*v_rel_cgs)/(v_shat*v_shat);
+        if(result.yield_eps>0.5) result.yield_eps=0.5;
+        return result;
+    }
+    result.outcome=GRAIN_EVOLUTION_COLLISION_SHAT;
+    result.yield_eps=0.5*v_rel_cgs/v_shat;
+    if(result.yield_eps>0.9) result.yield_eps=0.9;
+    return result;
+}
+
 template <typename LocalT, typename OutT>
 KOKKOS_INLINE_FUNCTION
 void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particle_data *P, const Vec3<double> &dv, OutT &out)
@@ -91,26 +133,15 @@ void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particl
     if(P[j].Mass <= 0 || P[j].Grain_Size <= 0) { return; }
     double dv_mag = sqrt(dv.norm_sq()) * UNIT_VEL_IN_CGS / All.cf_atime; /* cgs cm/s */
 
-    /* Elastic / breakup thresholds. Use silicate defaults for both pair
-     * sides; refining to composition-weighted thresholds is a clean
-     * extension that doesn't change the resolver's structural shape. */
-    struct GrainOutcomeElasticProps ep = grain_outcomes_elastic_props(GRAIN_OUTCOME_SPECIES_SILICATE);
     double a_i_cm = local.Grain_Size;
     double a_j_cm = (double)P[j].Grain_Size;
-    /* shattering onset: species value, unless GrainEvolution_VelThreshShat (physical, code units) overrides it */
-    double v_shat = ep.v_shat;
-    if(All.GrainEvolution_VelThreshShat > 0) { v_shat = All.GrainEvolution_VelThreshShat * UNIT_VEL_IN_CGS; }
-    double v_coag = grain_outcomes_v_coag_dominik(a_i_cm, a_j_cm, ep.gamma, ep.E_young, ep.nu_poisson, All.Grain_Internal_Density);
-    if(v_coag > v_shat) { v_coag = v_shat; } /* clamp -- match ISMDustChem update_dust_shattering_and_coagulation:1619 */
-    /* coagulation/fragmentation boundary: sticking speed, unless GrainEvolution_VelThreshFrag overrides it */
-    double v_stick = v_coag * All.GrainEvolution_StickingCoeff;
-    if(All.GrainEvolution_VelThreshFrag > 0) { v_stick = DMIN(All.GrainEvolution_VelThreshFrag * UNIT_VEL_IN_CGS, v_shat); }
+    const GrainEvolutionCollisionResult collision=grain_evolution_collision_outcome(a_i_cm,a_j_cm,dv_mag);
 
 #if (GRAIN_EVOLUTION & 1)
     /* Bit 0 COAG: low-velocity collision -> stick. Local claims j; the largest
      * claim token wins j (MAX-merged home across ranks), and the winner absorbs
      * it in the consume pass. Counting the claim keeps local in that pass. */
-    if(dv_mag < v_stick) {
+    if(collision.outcome == GRAIN_EVOLUTION_COLLISION_COAG) {
         Kokkos::atomic_max(&P[j].Grain_CoagClaim, local.coag_token);
         out.Grain_CoagClaims += 1;
         return;
@@ -132,9 +163,8 @@ void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particl
      *
      * Size update: a_new = a_old * (1 - frag_eff)^(1/3) -- the cube-root
      * reflects the conserved super-particle mass with implicit N growth. */
-    if(dv_mag >= v_stick && dv_mag < v_shat) {
-        double frag_eff = 0.1 * (dv_mag * dv_mag) / (v_shat * v_shat);
-        if(frag_eff > 0.5) { frag_eff = 0.5; }
+    if(collision.outcome == GRAIN_EVOLUTION_COLLISION_FRAG) {
+        double frag_eff = collision.yield_eps;
         double frag_factor = pow(1.0 - frag_eff, 1.0/3.0);
         /* Local i-side accumulator (multiplicative; applied in host
          * post-pass alongside the COAG mass update). */
@@ -169,9 +199,8 @@ void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particl
      * v_shat (FRAG saturates at frag_eff = 0.1; SHAT starts at
      * shat_eff = 0.5) -- this matches the bin-based ISMDustChem model
      * where v_shat is a real threshold, not a smooth crossover. */
-    if(dv_mag >= v_shat) {
-        double shat_eff = 0.5 * dv_mag / v_shat;
-        if(shat_eff > 0.9) { shat_eff = 0.9; }
+    if(collision.outcome == GRAIN_EVOLUTION_COLLISION_SHAT) {
+        double shat_eff = collision.yield_eps;
         double shat_factor = pow(1.0 - shat_eff, 1.0/3.0);
         out.Grain_DeltaErosionFrac *= shat_factor;
         MyFloat old_a, new_a, returned_a;
@@ -184,7 +213,7 @@ void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particl
         return;
     }
 #endif
-    (void)dv_mag; (void)ep; (void)v_stick; (void)v_shat;
+    (void)dv_mag; (void)collision;
 }
 
 #if (GRAIN_EVOLUTION & 1)
@@ -468,22 +497,127 @@ void grain_evolution_apply_cond_subl(int i, struct particle_data *P, double dt)
 }
 #endif
 
+struct GrainLocalEvolState {
+    double dust_mass;
+    double grain_size;
+    double composition[GRAIN_NUM_SPECIES];
+    double rho_gas_phys;
+    double gas_temperature;
+    double v_slip_rms_phys;
+    double cell_volume_code;
+#if (GRAIN_EVOLUTION & (32|64))
+    double volatile_fraction[GRAIN_NUM_VOLATILE_SPECIES];
+    double dust_mass_delta[GRAIN_NUM_VOLATILE_SPECIES];
+    double gas_energy_delta;
+#endif
+};
+
+/* Carrier-independent local grain evolution.  The state contains only local
+ * thermodynamic inputs and extensive dust variables, so MC particles,
+ * own-mesh CBE particles and gas-anchored CBE cells share this operator. */
+KOKKOS_INLINE_FUNCTION
+void grain_evolution_local_step_state(GrainLocalEvolState &state,double dt,bool update_size_on_cond_subl=false)
+{
+    if(!(state.dust_mass>0) || !(state.grain_size>0) || !(state.rho_gas_phys>0) || !(dt>0)) return;
+#if (GRAIN_EVOLUTION & (8|16))
+    double T_eff=0;
+#if (GRAIN_EVOLUTION & 8)
+    if(state.gas_temperature>0) T_eff+=state.gas_temperature;
+#endif
+#if (GRAIN_EVOLUTION & 16)
+    const double v_cgs=state.v_slip_rms_phys*UNIT_VEL_IN_CGS;
+    T_eff+=0.5*PROTONMASS_CGS*v_cgs*v_cgs/BOLTZMANN_CGS;
+#endif
+    if(T_eff>1.e4) {
+        double refractory=0,yield=0;
+        for(int s=0;s<GRAIN_NUM_REFRACTORY_SPECIES;s++) refractory+=state.composition[s];
+        if(refractory>0) {
+            const double logt=log10(T_eff);
+            for(int s=0;s<GRAIN_NUM_REFRACTORY_SPECIES;s++)
+                yield+=state.composition[s]*grain_outcomes_sputter_erosion_dadt_per_nH(logt,grain_evolution_composition_index_to_outcome_kind(s));
+            yield/=refractory;
+            const double nH=HYDROGEN_MASSFRAC*state.rho_gas_phys*UNIT_DENSITY_IN_CGS/PROTONMASS_CGS;
+            const double da=-yield*1.e-4*nH*1.e9*All.GrainEvolution_ThermalSputteringScaling*dt*UNIT_TIME_IN_GYR;
+            const double old_a=state.grain_size;
+            state.grain_size=DMAX(All.Grain_Size_Min,old_a+da);
+            if(state.grain_size<old_a) state.dust_mass*=pow(state.grain_size/old_a,3);
+        }
+    }
+#endif
+#if (GRAIN_EVOLUTION & (32|64))
+    if(!(state.gas_temperature>0) || !(state.cell_volume_code>0)) return;
+    for(int k=0;k<GRAIN_NUM_VOLATILE_SPECIES;k++) state.dust_mass_delta[k]=0;
+    state.gas_energy_delta=0;
+    const double T=state.gas_temperature;
+    const double rho_cgs=state.rho_gas_phys*UNIT_DENSITY_IN_CGS;
+    const double volume_cgs=state.cell_volume_code/All.cf_a3inv*UNIT_LENGTH_IN_CGS*UNIT_LENGTH_IN_CGS*UNIT_LENGTH_IN_CGS;
+    const double old_mass=state.dust_mass;
+    const double old_mass_cgs=old_mass*UNIT_MASS_IN_CGS;
+    const double sticking=(All.GrainEvolution_StickingCoeff>0)?All.GrainEvolution_StickingCoeff:1;
+    for(int k=0;k<GRAIN_EVOLUTION_NUM_ICE;k++) {
+        const double Ts=grain_outcomes_ice_snowline_T(k);
+        const double mv=grain_outcomes_ice_molecular_weight(k)*PROTONMASS_CGS;
+        const double latent=grain_outcomes_ice_latent_heat_cgs(k);
+        const double vth=sqrt(8*BOLTZMANN_CGS*T/(M_PI*mv));
+        double dM_cgs=0;
+#if (GRAIN_EVOLUTION & 32)
+        if(T<Ts && state.volatile_fraction[k]>0) {
+            const double rhov=rho_cgs*state.volatile_fraction[k];
+            dM_cgs=old_mass_cgs*3*sticking*vth*rhov/(4*state.grain_size*All.Grain_Internal_Density)*dt*UNIT_TIME_IN_CGS;
+            dM_cgs=DMIN(dM_cgs,0.5*volume_cgs*rhov);
+        }
+#endif
+#if (GRAIN_EVOLUTION & 64)
+        if(T>=Ts) {
+            const int s=GRAIN_NUM_REFRACTORY_SPECIES+k;
+            if(state.composition[s]>0) {
+                double ex=latent*mv/BOLTZMANN_CGS*(1/Ts-1/T); if(ex>50) ex=50;
+                double rhosat=rho_cgs*state.volatile_fraction[k]*exp(ex); if(!(rhosat>0)) rhosat=1.e-30*rho_cgs;
+                dM_cgs=-old_mass_cgs*3*sticking*vth*rhosat/(4*state.grain_size*All.Grain_Internal_Density)*dt*UNIT_TIME_IN_CGS;
+                dM_cgs=DMAX(dM_cgs,-0.5*old_mass_cgs*state.composition[s]);
+            }
+        }
+#endif
+        state.dust_mass_delta[k]=dM_cgs/UNIT_MASS_IN_CGS;
+        state.gas_energy_delta+=dM_cgs*latent/UNIT_ENERGY_IN_CGS;
+    }
+    double total_delta=0; for(int k=0;k<GRAIN_EVOLUTION_NUM_ICE;k++) total_delta+=state.dust_mass_delta[k];
+    const double new_mass=old_mass+total_delta;
+    if(new_mass>0 && total_delta!=0) {
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+            double ms=old_mass*state.composition[s];
+            if(s>=GRAIN_NUM_REFRACTORY_SPECIES) ms+=state.dust_mass_delta[s-GRAIN_NUM_REFRACTORY_SPECIES];
+            state.composition[s]=DMAX(0.0,ms)/new_mass;
+        }
+        if(update_size_on_cond_subl) state.grain_size*=pow(new_mass/old_mass,1.0/3.0);
+        state.dust_mass=new_mass;
+    }
+#endif
+}
+
 /* Per-superparticle local step. Dispatches to the active local-operator bits
  * (3|4|5|6 = THERM_SPUT|NTHERM_SPUT|COND|SUBL). All operators run inside
  * grain_drag_kernel (solids/grain_drag.cc) and any back-reaction they
  * generate piggybacks on the generic grainbackrx ghost-writeback bundle in
  * solids/grain_physics_loop.cc. No parallel pass. */
 KOKKOS_INLINE_FUNCTION
-void grain_evolution_local_step(int i, struct particle_data *P, double dt)
+void grain_evolution_local_step(int i, struct particle_data *P, double dt, double v_slip_rms_phys=-1)
 {
-#if (GRAIN_EVOLUTION & (8|16))
-    grain_evolution_apply_sputter(i, P, dt);
-#endif
+    GrainLocalEvolState state={};
+    state.dust_mass=P[i].Mass; state.grain_size=P[i].Grain_Size;
+    state.rho_gas_phys=P[i].Gas_Density*All.cf_a3inv; state.gas_temperature=P[i].Gas_Temperature;
+    state.v_slip_rms_phys=(v_slip_rms_phys>=0)?v_slip_rms_phys:sqrt((P[i].Vel-P[i].Gas_Velocity).norm_sq())/All.cf_atime;
+    state.cell_volume_code=(4.0*M_PI/3.0)*P[i].KernelRadius*P[i].KernelRadius*P[i].KernelRadius;
+    for(int s=0;s<GRAIN_NUM_SPECIES;s++) state.composition[s]=P[i].Composition[s];
 #if (GRAIN_EVOLUTION & (32|64))
-    grain_evolution_apply_cond_subl(i, P, dt);
+    for(int k=0;k<GRAIN_NUM_VOLATILE_SPECIES;k++) state.volatile_fraction[k]=P[i].Gas_VolatileSpecies[k];
 #endif
-#if !(GRAIN_EVOLUTION & (8|16|32|64))
-    (void)i; (void)P; (void)dt;
+    grain_evolution_local_step_state(state,dt,(v_slip_rms_phys>=0));
+    P[i].Mass=state.dust_mass; P[i].Grain_Size=state.grain_size;
+    for(int s=0;s<GRAIN_NUM_SPECIES;s++) P[i].Composition[s]=(MyFloat)state.composition[s];
+#if (GRAIN_EVOLUTION & (32|64))
+    for(int k=0;k<GRAIN_NUM_VOLATILE_SPECIES;k++) P[i].Grain_DeltaVolatileMass[k]+=(MyFloat)state.dust_mass_delta[k];
+    P[i].Grain_DeltaInternalEnergyHeating+=(MyFloat)state.gas_energy_delta;
 #endif
 }
 

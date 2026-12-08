@@ -308,6 +308,13 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
         CellP[i].CBE_basis_out_mass_dt[kb] += out->CBE_basis_out_mass_dt[kb];
     }
     CellP[i].CBE_MaxSignalVel = DMAX(CellP[i].CBE_MaxSignalVel, out->CBE_MaxSignalVel);
+#ifdef CBE_INTEGRATOR_DUST
+    CellP[i].CBE_GrainNumber_dt += out->CBE_GrainNumber_dt;
+#ifdef GRAIN_EVOLUTION
+    for(int gs=0;gs<GRAIN_NUM_SPECIES;gs++)
+        CellP[i].CBE_DustSpeciesMass_dt[gs] += out->CBE_DustSpeciesMass_dt[gs];
+#endif
+#endif
 #endif
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
     for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)

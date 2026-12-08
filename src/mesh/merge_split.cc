@@ -863,6 +863,20 @@ int split_particle_i(int i, int n_particles_split, double r_near)
         /* set the pointers equal to one another -- all quantities get copied, we only have to modify what needs changing */
         CellP[j] = CellP[i];
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#ifdef CBE_INTEGRATOR_DUST
+        CellP[j].CBE_GrainNumber = mass_of_new_particle*CellP[i].CBE_GrainNumber;
+        CellP[i].CBE_GrainNumber -= CellP[j].CBE_GrainNumber;
+        CellP[j].CBE_GrainNumber_dt = mass_of_new_particle*CellP[i].CBE_GrainNumber_dt;
+        CellP[i].CBE_GrainNumber_dt -= CellP[j].CBE_GrainNumber_dt;
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION)
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+            CellP[j].CBE_DustSpeciesMass[s]=mass_of_new_particle*CellP[i].CBE_DustSpeciesMass[s];
+            CellP[i].CBE_DustSpeciesMass[s]-=CellP[j].CBE_DustSpeciesMass[s];
+            CellP[j].CBE_DustSpeciesMass_dt[s]=mass_of_new_particle*CellP[i].CBE_DustSpeciesMass_dt[s];
+            CellP[i].CBE_DustSpeciesMass_dt[s]-=CellP[j].CBE_DustSpeciesMass_dt[s];
+        }
+#endif
+#endif
         for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
             CellP[j].CBE_basis_out_mass_dt[kb] = mass_of_new_particle * CellP[i].CBE_basis_out_mass_dt[kb];
             CellP[i].CBE_basis_out_mass_dt[kb] -= CellP[j].CBE_basis_out_mass_dt[kb];
@@ -1606,6 +1620,16 @@ int merge_particles_ij(int i, int j, double target_share)
     /* finally zero out the particle mass so it will be deleted */
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
     {
+#ifdef CBE_INTEGRATOR_DUST
+        CellP[j].CBE_GrainNumber += CellP[i].CBE_GrainNumber;
+        CellP[j].CBE_GrainNumber_dt += CellP[i].CBE_GrainNumber_dt;
+#if defined(CBE_INTEGRATOR_DUST) && defined(GRAIN_EVOLUTION)
+        for(int s=0;s<GRAIN_NUM_SPECIES;s++) {
+            CellP[j].CBE_DustSpeciesMass[s] += CellP[i].CBE_DustSpeciesMass[s];
+            CellP[j].CBE_DustSpeciesMass_dt[s] += CellP[i].CBE_DustSpeciesMass_dt[s];
+        }
+#endif
+#endif
         double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
         double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
         cbe_build_flux_frame_Q_from_canonical_moments(CellP[i].CBE_basis_moments,
@@ -1629,6 +1653,16 @@ int merge_particles_ij(int i, int j, double target_share)
         cbe_repair_absolute_basis_states(CellP[j].CBE_basis_moments,
                                          All.CBEMassEffFloor);
         cbe_sync_gas_pred_to_conserved(CellP[j]);
+#ifdef CBE_INTEGRATOR_DUST
+        double merged_dust_mass=0;
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) merged_dust_mass+=DMAX(CellP[j].CBE_basis_moments[kb][0],0.0);
+        if(merged_dust_mass>0 && CellP[j].CBE_GrainNumber>0)
+            P[j].Grain_Size=(MyFloat)DMAX(All.Grain_Size_Min,pow(merged_dust_mass/CellP[j].CBE_GrainNumber,1.0/3.0));
+#ifdef GRAIN_EVOLUTION
+        if(merged_dust_mass>0) for(int s=0;s<GRAIN_NUM_SPECIES;s++)
+            P[j].Composition[s]=(MyFloat)(DMAX(0.0,CellP[j].CBE_DustSpeciesMass[s])/merged_dust_mass);
+#endif
+#endif
         cbe_on_gas_cell_destroy(i);
     }
 #endif
