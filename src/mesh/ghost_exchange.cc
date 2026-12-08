@@ -768,7 +768,21 @@ int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *r
         } catch(const std::bad_alloc &) {order_ok = 0;}
         const int n_peers = (int)pruns.size();
         const int n_par_peers = n_peers - 1;   /* leave final peer open via serial gx_send_set_emit */
+        /* Bound aggregate temporary hit-dedup scratch to <= 64 MiB (16M ints) so dense overlapping
+         * rows with massive duplicate counts fall back cleanly to zero-extra-scratch serial emit. */
+        static constexpr size_t GX_PAR_EMIT_MAX_RAW_HITS = 16ULL * 1024ULL * 1024ULL;
+        size_t total_par_raw_hits = 0;
         if(order_ok && n_par_peers >= 2) {
+            for(int pi = 0; pi < n_par_peers; pi++) {
+                const long r0 = pruns[(size_t)pi].r0, r1 = pruns[(size_t)pi].r1;
+                for(long r = r0; r < r1; r++) {
+                    total_par_raw_hits += (size_t)rows[r].count;
+                    if(total_par_raw_hits > GX_PAR_EMIT_MAX_RAW_HITS) {break;}
+                }
+                if(total_par_raw_hits > GX_PAR_EMIT_MAX_RAW_HITS) {break;}
+            }
+        }
+        if(order_ok && n_par_peers >= 2 && total_par_raw_hits <= GX_PAR_EMIT_MAX_RAW_HITS) {
             int n_workers = omp_get_max_threads();
             if(n_workers > n_par_peers) {n_workers = n_par_peers;}
             if(n_workers < 1) {n_workers = 1;}

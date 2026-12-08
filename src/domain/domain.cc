@@ -1247,6 +1247,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
         if(ThisTask == 0) {printf("Domain: one top leaf holds %g of a balanced quantity (fair share %g, largest task share %g, %g after the last full decomposition), which a lightweight repartition cannot split. Rebuilding the top tree with a full decomposition.\n",
                                   leaf_share, 1.0 / NTask, domain_assigned_objective, domain_leaf_share_after_full);}
         g_domain_particle_leaf_valid = 0;
+        domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
         domain_light_free_work_arrays();
         Key = NULL;
         /* merge/split already ran at the top of this call */
@@ -1309,6 +1310,7 @@ void domain_Decomposition_light(int UseAllTimeBins, int do_particle_mergesplit_k
 
     domain_light_free_work_arrays();
     g_domain_particle_leaf_valid = 0;
+    domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
 
     t1 = my_second();
     PRINT_STATUS(" ..lightweight domain repartition done. (took %g sec%s)", timediff(t0, t1), kept_owners ? "; segments kept with their owners" : "");
@@ -2358,6 +2360,7 @@ int domain_decompose(void)
     }
     while(ret > 0);
     g_domain_particle_leaf_valid = 0;
+    domain_trim_sumcost_retained(/*allow_leaf_free=*/1);
 
     return 0;
 }
@@ -4609,7 +4612,11 @@ void domain_sumCost(void)
                       ThisTask, NTopleaves);
               fflush(stderr);
           }
+          myfree(local_count_pair);
+          myfree(local_work_pair);
           endrun(912340);
+          gizmo_exit_bad_stop_if_requested("domain_sumCost:aux_alloc");
+          return;
       }
   }
 

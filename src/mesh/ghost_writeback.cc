@@ -108,6 +108,21 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     /* ---- Per-callback per-rank count matrix.
      * send_count[c * NTask + t] = number of cb-c records to send to rank t. */
     int *send_count = (int *) calloc((size_t)N * NTask, sizeof(int));
+    {
+        int sc_ok = send_count ? 1 : 0, sc_ok_all = 0;
+        MPI_Allreduce(&sc_ok, &sc_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if (!sc_ok_all) {
+            if (!sc_ok) {
+                fprintf(stderr, "ghost_writeback_end_bundle: rank %d failed to allocate send_count (%d x %d)\n",
+                        ThisTask, N, NTask);
+                fflush(stderr);
+            }
+            free(send_count);
+            endrun(7741);
+            gizmo_exit_bad_stop_if_requested("ghost_writeback:send_count");
+            return;
+        }
+    }
 
     /* ---- SINGLE COUNT + RECORD PASS over ghosts.
      * Recording compact (g, c) hits avoids calling delta_for_ghost a second time
@@ -260,6 +275,8 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
             free(pack_progress); free(send_buf); free(cb_off); free(send_byte_disp); free(send_bytes); free(send_count);
             thread_hits.clear(); thread_hits.shrink_to_fit();
             endrun(7741);
+            gizmo_exit_bad_stop_if_requested("ghost_writeback:send_layout");
+            return;
         }
     }
 
@@ -310,6 +327,23 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
      * counts of records arriving FROM each rank. */
     int *alltoall_send = (int *) malloc((size_t)NTask * N * sizeof(int));
     int *alltoall_recv = (int *) malloc((size_t)NTask * N * sizeof(int));
+    int *recv_count    = (int *) calloc((size_t)N * NTask, sizeof(int));
+    {
+        int cnt_ok = (alltoall_send && alltoall_recv && recv_count) ? 1 : 0, cnt_ok_all = 0;
+        MPI_Allreduce(&cnt_ok, &cnt_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if (!cnt_ok_all) {
+            if (!cnt_ok) {
+                fprintf(stderr, "ghost_writeback_end_bundle: rank %d failed to allocate count exchange buffers (%d x %d)\n",
+                        ThisTask, N, NTask);
+                fflush(stderr);
+            }
+            free(recv_count); free(alltoall_recv); free(alltoall_send);
+            free(send_buf); free(send_bytes); free(send_byte_disp); free(send_count);
+            endrun(7741);
+            gizmo_exit_bad_stop_if_requested("ghost_writeback:count_exchange");
+            return;
+        }
+    }
     for (int t = 0; t < NTask; t++) {
         for (int c = 0; c < N; c++) {
             alltoall_send[t * N + c] = send_count[c * NTask + t];
@@ -317,7 +351,6 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     }
     MPI_Alltoall(alltoall_send, N, MPI_INT, alltoall_recv, N, MPI_INT, MPI_COMM_WORLD);
     /* Untranspose to recv_count[c * NTask + t] = # cb-c records arriving from rank t. */
-    int *recv_count = (int *) calloc((size_t)N * NTask, sizeof(int));
     for (int t = 0; t < NTask; t++) {
         for (int c = 0; c < N; c++) {
             recv_count[c * NTask + t] = alltoall_recv[t * N + c];
@@ -359,6 +392,8 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
             free(recv_buf); free(recv_byte_disp); free(recv_bytes); free(recv_count);
             free(send_buf); free(send_bytes); free(send_byte_disp); free(send_count);
             endrun(7741);
+            gizmo_exit_bad_stop_if_requested("ghost_writeback:recv_layout");
+            return;
         }
     }
 

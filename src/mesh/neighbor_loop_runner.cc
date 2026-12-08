@@ -6790,6 +6790,7 @@ static void nlr_mode_d_iteration_begin(NlrIterDriver<Spec>& drv)
         live_seeded_on_host = 0;
     }
     if(!live_seeded_on_host) {
+        /* Slot order affects cache/tree locality only; every slot writes to its own call-slot index. */
         int *live0 = L.iter_live[0];
         Kokkos::parallel_for("nlr_mode_d_live_identity", Kokkos::RangePolicy<>(0, n),
                              KOKKOS_LAMBDA(int k) {live0[k] = k;});

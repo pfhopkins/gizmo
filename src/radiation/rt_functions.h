@@ -1526,18 +1526,49 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
         return ir_fdust_val;
     };
     double ir_last_ktot = 0.0, ir_last_tdust = -1.0, ir_last_trad = -1.0;
-    auto ensure_ir_gas_state_fresh = [&]() {
-        if(!ir_gas_st_ready
-           || (double)cell[i].InternalEnergy != ir_gas_u0
-           || (double)cell[i].InternalEnergyPred != ir_gas_up0) {
+#if defined(COOLING) && !defined(CHIMES)
+    double ir_gas_ne0 = 0.0;
+#endif
+#if defined(COOLING) && defined(RT_CHEM_PHOTOION)
+    double ir_gas_hi0 = 0.0, ir_gas_hii0 = 0.0;
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM)
+    double ir_gas_fmol0 = 0.0;
+#endif
+    auto ensure_ir_gas_state_fresh = [&]() -> bool {
+        bool stale = !ir_gas_st_ready
+                  || (double)cell[i].InternalEnergy != ir_gas_u0
+                  || (double)cell[i].InternalEnergyPred != ir_gas_up0;
+#if defined(COOLING) && !defined(CHIMES)
+        if(!stale && (double)cell[i].Ne != ir_gas_ne0) {stale = true;}
+#endif
+#if defined(COOLING) && defined(RT_CHEM_PHOTOION)
+        if(!stale && ((double)cell[i].HI != ir_gas_hi0 || (double)cell[i].HII != ir_gas_hii0)) {stale = true;}
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM)
+        if(!stale && (double)cell[i].MolecularMassFraction != ir_gas_fmol0) {stale = true;}
+#endif
+        if(stale) {
             rt_ir_gas_cell_state_init(i, pp, cell, &ir_gas_st);
             ir_gas_st_ready = 1;
             ir_gas_u0 = (double)cell[i].InternalEnergy;
             ir_gas_up0 = (double)cell[i].InternalEnergyPred;
+#if defined(COOLING) && !defined(CHIMES)
+            ir_gas_ne0 = (double)cell[i].Ne;
+#endif
+#if defined(COOLING) && defined(RT_CHEM_PHOTOION)
+            ir_gas_hi0 = (double)cell[i].HI;
+            ir_gas_hii0 = (double)cell[i].HII;
+#endif
+#if defined(COOL_MOLECFRAC_NONEQM)
+            ir_gas_fmol0 = (double)cell[i].MolecularMassFraction;
+#endif
             ir_trad_tc.Trad_eval = -1.0;
             ir_last_tdust = -1.0;
             ir_last_trad = -1.0;
+            return true;
         }
+        return false;
     };
     const double nonir_Zfac =
 #ifdef METALS
@@ -1662,9 +1693,8 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
                     cell[i].Radiation_Temperature = DMIN(cell[i].Radiation_Temperature, T_max);
                     cell[i].Radiation_Temperature = DMAX(cell[i].Radiation_Temperature, DMAX(T_min, MIN_REAL_NUMBER)); // numerator above can go negative in extreme dynamic-range regimes; floor before use below to avoid log10(negative)=NaN propagating into the opacity table lookup
 #if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
-                    const bool u_changed_adv = (ir_gas_st_ready && ((double)cell[i].InternalEnergy != ir_gas_u0 || (double)cell[i].InternalEnergyPred != ir_gas_up0));
-                    ensure_ir_gas_state_fresh();
-                    if(u_changed_adv || cell[i].Radiation_Temperature != ir_trad_eval || cell[i].Dust_Temperature != ir_tdust_eval) {
+                    const bool st_rebuilt_adv = ensure_ir_gas_state_fresh();
+                    if(st_rebuilt_adv || cell[i].Radiation_Temperature != ir_trad_eval || cell[i].Dust_Temperature != ir_tdust_eval) {
                         rt_ir_clamp_cell_temps(i, cell, &ir_tdust_eval, &ir_trad_eval);
                         const double fd1 = eval_fdust_cached(ir_tdust_eval);
                         double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
@@ -1698,10 +1728,9 @@ void rt_update_driftkick_impl(int i, double dt_entr, int mode, struct particle_d
                 if(cell[i].Dust_Temperature < T_min) {cell[i].Dust_Temperature = T_min;}
                 double Tdust_eff = cell[i].Dust_Temperature, Trad_eff = cell[i].Radiation_Temperature;
 #if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
-                const bool u_changed_pre = (ir_gas_st_ready && ((double)cell[i].InternalEnergy != ir_gas_u0 || (double)cell[i].InternalEnergyPred != ir_gas_up0));
-                ensure_ir_gas_state_fresh();
+                const bool st_rebuilt_pre = ensure_ir_gas_state_fresh();
                 double kappa_gas = ir_kgas_abs, kappa_total = ir_ktot;
-                if(u_changed_pre || Tdust_eff != ir_tdust_eval || Trad_eff != ir_trad_eval) {
+                if(st_rebuilt_pre || Tdust_eff != ir_tdust_eval || Trad_eff != ir_trad_eval) {
                     const double fd2 = eval_fdust_cached(Tdust_eff);
                     double kd_tot = 0, kd_abs = 0, kg_tot = 0, kg_abs = 0;
                     rt_kappa_adaptive_IR_from_cache(Tdust_eff, Trad_eff, fd2, 1, 1,

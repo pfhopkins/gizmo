@@ -63,12 +63,12 @@ integertime force_host_lazy_drift_ti(void)
  *  is the one whose kicks have just been closed out — the correct set for this point in
  *  the KDK sequence, and the quantity that sizes the work here.
  *
- *  The route therefore keys on the larger of the kicks being propagated (the step just
- *  closed, ActiveParticleList.size()) and the coming step's count (NumForceUpdateAtSyncPoint),
- *  matching gpu_force_update.cc: when a large step closes into a small coming step, the
- *  device path still propagates those kicks in parallel using its chain-only drift rather
- *  than serializing tens or hundreds of thousands of kicks on the host over device-placed
- *  node arrays. */
+ *  When tree node arrays are explicitly device-placed (GPU_TREE_NODE_ARRAYS_PLACEMENT == 2),
+ *  the route keys on the larger of the kicks being propagated (the step just closed,
+ *  ActiveParticleList.size()) and the coming step's count (NumForceUpdateAtSyncPoint), matching
+ *  gpu_force_update.cc so large closed kick lists into small coming steps stay parallel on device.
+ *  Under all other placements (default/unhinted or host-placed), it keys on NumForceUpdateAtSyncPoint
+ *  so small coming steps avoid unnecessary GPU launches and cross-bus page migration. */
 void force_update_tree(void)
 {
     /* Two tests.  The count: small updates stay on the host to avoid device launch overhead,
@@ -81,10 +81,10 @@ void force_update_tree(void)
     const int host_drifted_nodes_now = !gpu_gravity_tree_nodes_current_at(All.Ti_Current)
                                        && (force_host_lazy_drift_ti() == All.Ti_Current);
 #if defined(GPU_TREE_NODE_ARRAYS_PLACEMENT) && (GPU_TREE_NODE_ARRAYS_PLACEMENT == 2)
-    /* When tree node arrays live in device HBM, a large closed kick list into a small coming step
+    /* With explicit device placement (== 2), a large closed kick list into a small coming step
      * would stall on host serial kicks over PCIe/NVLink; key on max(n_kicks, NumForceUpdateAtSyncPoint).
-     * When tree node arrays live in host system memory (placement != 2), the host serial path runs at
-     * local RAM speed without GPU launch or XNACK ping-pong overhead, so keep keying on NumForceUpdateAtSyncPoint. */
+     * Under all other placements (default/unhinted or host-placed), keep keying on NumForceUpdateAtSyncPoint
+     * to avoid extra GPU launches and XNACK page ping-pong on small coming steps. */
     const long long n_kicks = (long long) ActiveParticleList.size();
     const long long n_update = (n_kicks > (long long) NumForceUpdateAtSyncPoint) ? n_kicks : (long long) NumForceUpdateAtSyncPoint;
 #else

@@ -3754,6 +3754,12 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         MPI_Allreduce(&meta_ok, &meta_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if(!meta_ok_all)
         {
+            if(!meta_ok)
+            {
+                printf("LET pack: rank %d cannot allocate 7 send-metadata arrays (%g MB requested, %g MB arena free).\n",
+                       ThisTask, (double) meta_bytes / (1024.0 * 1024.0), (double) FreeBytes / (1024.0 * 1024.0));
+                fflush(stdout);
+            }
             myfree(all_payloads);
             return LET_ARENA_SHORT;
         }

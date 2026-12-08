@@ -1805,14 +1805,17 @@ static void sidx_clear_pending_motion(void)
     if(g_step_sidx_pending_motion) {g_step_sidx_pending_motion->clear();}
 }
 
-/* Upload and apply already-computed SidxRaiseRecord[0..n) onto seg in bounded chunks, then
- * widen ancestor BVH nodes once.  Returns 0 on success, 2 if device staging was refused. */
-static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *records, int n)
+/* Upload and apply already-computed SidxRaiseRecord[0..n) onto seg in bounded chunks.
+ * When defer_bvh_sweep != 0, tile bounds are updated without ancestor path walks or a full
+ * BVH sweep so a multi-chunk caller can issue one sidx_widen_all_levels(seg) at the end.
+ * Returns 0 on success, 2 if device staging or kernel execution failed. */
+static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *records, int n, int defer_bvh_sweep = 0)
 {
     if(n <= 0 || !seg->valid) {return 0;}
     const int source_base = seg->source_base;
     const double touched_tiles = (n < seg->ntiles) ? (double) n : (double) seg->ntiles;
-    const int walk_paths = (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
+    const int walk_paths = !defer_bvh_sweep
+                        && (touched_tiles * seg->nlevels <= SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
     const int chunk = (n < SIDX_RAISE_CHUNK) ? n : SIDX_RAISE_CHUNK;
     SidxRaiseRecord *d_rec = (SidxRaiseRecord *) ngl_alloc_device((size_t) chunk * sizeof(SidxRaiseRecord), "sidx_raise_records");
     if(!d_rec) {seg->rebuild_needed = 1; return 2;}
@@ -1860,20 +1863,20 @@ static int sidx_apply_records(gpu_index_segment_t *seg, const SidxRaiseRecord *r
         }
     }
     gizmo_gpu_free_device(d_rec);
-    if(!walk_paths && sidx_widen_all_levels(seg) != 0) {
+    if(!walk_paths && !defer_bvh_sweep && sidx_widen_all_levels(seg) != 0) {
         seg->rebuild_needed = 1;
         return 2;
     }
     return 0;
 }
 
-static int sidx_flush_pending_motion(gpu_spatial_index_t *idx)
+static int sidx_flush_pending_motion(gpu_spatial_index_t *idx, int defer_bvh_sweep = 0)
 {
     if(idx != &g_step_sidx || !g_step_sidx_pending_motion || g_step_sidx_pending_motion->empty()) {return 0;}
     gpu_index_segment_t *seg = &idx->owned;
     if(!seg->valid || seg->rebuild_needed) {g_step_sidx_pending_motion->clear(); return 0;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    const int rc = sidx_apply_records(seg, g_step_sidx_pending_motion->data(), (int) g_step_sidx_pending_motion->size());
+    const int rc = sidx_apply_records(seg, g_step_sidx_pending_motion->data(), (int) g_step_sidx_pending_motion->size(), defer_bvh_sweep);
     g_step_sidx_pending_motion->clear();
     return rc;
 }
@@ -1897,6 +1900,13 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
     std::vector<SidxRaiseRecord> tmp;
     const int chunk_max = (n < (int) SIDX_PENDING_MOTION_CAP) ? n : (int) SIDX_PENDING_MOTION_CAP;
     try {tmp.resize((size_t) chunk_max);} catch(const std::bad_alloc &) {seg->rebuild_needed = 1; sidx_clear_pending_motion(); return;}
+    /* Decide once across the complete raise whether chunked flushes should defer ancestor
+     * propagation to a single post-loop sidx_widen_all_levels(seg) sweep. */
+    const size_t total_expected = g_step_sidx_pending_motion->size() + (size_t) n;
+    const double total_touched = (total_expected < (size_t) seg->ntiles) ? (double) total_expected : (double) seg->ntiles;
+    const int multi_chunk_defer = (total_expected >= SIDX_PENDING_MOTION_CAP)
+                               && (total_touched * (double) seg->nlevels > SIDX_PATH_WALK_FACTOR * (double)(seg->ntiles + seg->bvh_nnodes));
+    int did_deferred_flush = 0;
     for(int base = 0; base < n; base += chunk_max) {
         const int nc = (n - base < chunk_max) ? (n - base) : chunk_max;
         int fault = 0;
@@ -1926,7 +1936,8 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             for(int k = 0; k < nc; k++) {
                 if(tmp[(size_t) k].j >= 0) {
                     if(g_step_sidx_pending_motion->size() >= SIDX_PENDING_MOTION_CAP) {
-                        if(sidx_flush_pending_motion(idx) != 0) {return;}
+                        if(sidx_flush_pending_motion(idx, multi_chunk_defer) != 0) {return;}
+                        if(multi_chunk_defer) {did_deferred_flush = 1;}
                     }
                     g_step_sidx_pending_motion->push_back(tmp[(size_t) k]);
                 }
@@ -1937,7 +1948,16 @@ void gpu_step_sidx_raise_motion(const int *idx_host, int n)
             return;
         }
         if(g_step_sidx_pending_motion->size() >= SIDX_PENDING_MOTION_CAP) {
-            if(sidx_flush_pending_motion(idx) != 0) {return;}
+            if(sidx_flush_pending_motion(idx, multi_chunk_defer) != 0) {return;}
+            if(multi_chunk_defer) {did_deferred_flush = 1;}
+        }
+    }
+    if(did_deferred_flush) {
+        if(!g_step_sidx_pending_motion->empty()) {
+            if(sidx_flush_pending_motion(idx, /*defer_bvh_sweep=*/1) != 0) {return;}
+        }
+        if(sidx_widen_all_levels(seg) != 0) {
+            seg->rebuild_needed = 1;
         }
     }
 }
