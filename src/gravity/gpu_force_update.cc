@@ -44,6 +44,7 @@
 #include "../declarations/gpu_error_check.h"
 #include "../system/gpu_particles_arena.h"
 #include "gpu_gravity_tree.h"
+#include "gpu_topology_finalize.h"      /* gizmo_gpu_place_shared */
 #include "../mesh/ghost_writeback.h"   /* ghost_get_num_local: the rank's own element count */
 #include "forcetree.h"
 #include "../core/timestep_functions.h"   /* dilation, for the motion bound; particle_radius_growth_rate */
@@ -727,7 +728,7 @@ extern "C" int gpu_force_update_hmax_local(struct gpu_hmax_reach_record *reach_r
         g_hmax_update_scratch = (char *) gizmo_gpu_alloc_shared(need_bytes, "hmax_update_scratch");
         if(!g_hmax_update_scratch) {return 1;}
 #if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY
-        gizmo_gpu_place_shared_host(g_hmax_update_scratch, need_bytes, "hmax_update_scratch");
+        gizmo_gpu_place_shared(g_hmax_update_scratch, need_bytes, /*host*/ 1, "hmax_update_scratch");
 #endif
         g_hmax_update_scratch_cap = need_bytes;
     }
