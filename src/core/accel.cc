@@ -7,6 +7,7 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../hydro/hydro_corridor.h" /* gizmo_hydro_corridor_mg_step */
+#include "../mesh/source_reach_map.h" /* source_reach_map_build_if_due: post-hmax build for both Mode A and Mode B hydro */
 
 /*! \file accel.c
  *  \brief driver routines to carry out force computation
@@ -83,6 +84,7 @@ void compute_hydro_densities_and_forces(void)
         ags_density();
 #endif
         force_update_hmax();	/* update kernel lengths in tree */
+        source_reach_map_build_if_due();	/* build deferred map with post-density KernelRadius/divVmax before Mode A or Mode B symmetric walks */
         /*! This function updates the hmax-values in tree nodes that hold gas. These values are needed to find all neighbors in the hydro-force computation.  Since the KernelRadius-values are potentially changed in the gas-denity computation, force_update_hmax() should be carried out before the hydrodynamical forces are computed, i.e. after density(). */
 
         PRINT_STATUS(" ..density & tree-update computation done...");
@@ -179,6 +181,7 @@ void compute_hydro_densities_and_forces(void)
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
         ags_density(); // if there are no gas particles but ags-all is active, still need to enter this loop //
         force_update_hmax();    /* update kernel lengths in tree */
+        source_reach_map_build_if_due();
 #endif
         compute_additional_forces_for_all_particles();
     }

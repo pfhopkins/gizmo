@@ -294,9 +294,13 @@ void build_now(int usable)
     tree_lifetime_ensure();   /* collective, rank-uniform here: computed by the LET build, or now */
     g_lifetime_drift = tree_lifetime_drift();
     g_scale_max = gizmo_ghost_safety_factor() * gizmo_ghost_safety_factor();
-    std::vector<int> send_counts(NTask, 0), recv_counts(NTask, 0), send_offsets(NTask, 0), recv_offsets(NTask, 0);
+    std::vector<int> send_counts, recv_counts, send_offsets, recv_offsets;
     std::vector<SourceReachEntry> outgoing;
     try {
+        send_counts.assign(NTask, 0);
+        recv_counts.assign(NTask, 0);
+        send_offsets.assign(NTask, 0);
+        recv_offsets.assign(NTask, 0);
         g_widen_allowed.assign(NTopleaves, 0.0f);
         g_growth_allowed.assign(NTopleaves, 0.0f);
         g_stale.assign(NTopleaves, 0);
@@ -305,10 +309,10 @@ void build_now(int usable)
         g_own.clear();
         for(int t = 0; t < NTopleaves; t++) {
             const int no = DomainNodeIndex[t];
-            /* every rank holds the owner's speed and growth bounds here, bit-identical: top-leaf
-               moment exchange syncs vmax/divVmax at build/refresh, force_update_hmax all-gathers
-               any raised divVmax before hydro, and vmax is not raised until post-hydro kicks -- so
-               every rank rounds them to the same allowance the owner's lists were tested with (or less) */
+            /* top-leaf moment exchange syncs vmax/divVmax at build/refresh, force_update_hmax
+               exchanges raised top-leaf divVmax before hydro, and vmax is not raised until
+               post-hydro kicks; every rank rounds each leaf's bounds down to the same allowance
+               the owner's lists were tested with (or less) */
             g_widen_allowed[t] = float_at_or_below(TREE_NODE_WIDENING_DELTA((double) Extnodes[no].vmax, g_lifetime_drift));
             g_growth_allowed[t] = float_at_or_below((double) Extnodes[no].divVmax * g_lifetime_drift);
             if(DomainTask[t] == ThisTask) {
@@ -436,26 +440,32 @@ void source_reach_map_build(int usable)
     release_all();
 }
 
-int source_reach_map_build_if_due(void)
+void source_reach_map_build_if_due(void)
 {
-    if(!g_wanted || g_tree_ti != All.Ti_Current) {return 0;}   /* rank-uniform */
+    if(!g_wanted || g_tree_ti != All.Ti_Current) {return;}   /* rank-uniform */
     if(!g_valid) {
+        const double t_srm = my_second();
+        const double child0_srm = CPU_ChildCharged;
         build_now(g_tree_usable);
-        return 1;
+        cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_srm, my_second()), child0_srm));
+        return;
     }
     /* Already built at this All.Ti_Current (e.g. an earlier SYMMETRIC loop ran before density()):
      * only check for stale leaves after force_update_hmax() advances the hmax generation, so an
      * immediate cold-probe retry or repeated pre-density call neither adds a reduction nor consumes
-     * the post-density refresh opportunity. */
-    if(force_hmax_refresh_generation() == g_build_hmax_gen) {return 0;}
+     * the post-density refresh opportunity. Gate the second full build on >= 5% stale top leaves so
+     * a tiny-N step with a few stale leaves stays on the conservative node bound instead of rescanning. */
+    if(force_hmax_refresh_generation() == g_build_hmax_gen) {return;}
+    const double t_srm = my_second();
+    const double child0_srm = CPU_ChildCharged;
     int stale_local = __atomic_load_n(&g_stale_count, __ATOMIC_RELAXED);
     int stale_any = 0;
     MPI_Allreduce(&stale_local, &stale_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     g_tree_ti = -1;   /* at most one stale-refresh per treebuild timestamp */
-    if(stale_any > 0) {
+    if(NTopleaves > 0 && (long long) stale_any * 20LL >= (long long) NTopleaves) {
         build_now(g_tree_usable);
     }
-    return 1;
+    cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_srm, my_second()), child0_srm));
 }
 
 double source_reach_map_cold_budget(void)
