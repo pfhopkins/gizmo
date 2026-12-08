@@ -14,12 +14,18 @@
 #define GIZMO_GPU_NUMERIC_MACROS_H
 
 #ifdef GIZMO_GPU_COMPILER
+#include <string.h>
 static inline __device__ __host__ int gizmo_gpu_isfinite(double x) {
-    /* Range check avoids `(x - x == 0.0)`, which clang/hipcc under default FP
-     * contraction fuses with an upstream `a * b` into `fma(a, b, -x) != 0`
-     * (the rounding residual), falsely returning 0 for almost every finite
-     * floating-point product on GPU. Also evaluates `x` only once. */
-    return (x >= -1.7976931348623157e+308) && (x <= 1.7976931348623157e+308);
+    /* Branchless IEEE-754 exponent-bit check (compiles to a single hardware
+     * v_cmp_class_f64 on AMDGPU and integer bitmask on CUDA/CPU). Avoids both
+     * `(x - x == 0.0)` FMA contraction into `fma(a, b, -x) != 0` on finite
+     * products and extra CFG branches / 64-bit FP constants in register-heavy
+     * device kernels (e.g., cooling.cc on ROCm 7.0.2). Evaluates `x` once. */
+    static_assert(sizeof(double) == sizeof(unsigned long long),
+                  "gizmo_gpu_isfinite requires 64-bit IEEE-754 double");
+    unsigned long long bits = 0;
+    memcpy(&bits, &x, sizeof(bits));
+    return (bits & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
 }
 static inline __device__ __host__ int gizmo_gpu_isnan(double x) {
     return (x != x);
