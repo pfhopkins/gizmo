@@ -148,10 +148,11 @@ static void hbt_sf_gather(const void *local, long nitems, size_t itemsize, std::
     {
         long long tot = 0;
         for(int t = 0; t < NTask; t++) {cnt[t] = (int)nb[t]; dsp[t] = (int)tot; tot += nb[t];}
-        if(tot > INT_MAX) {bad = 1;} else {out.resize((size_t)(tot > 0 ? tot : 1) * itemsize);}
+        if(tot > INT_MAX) {bad = 1;}
+        else {try {out.resize((size_t)(tot > 0 ? tot : 1) * itemsize);} catch(const std::bad_alloc &) {out.clear(); bad = 2;}}
     }
     MPI_Bcast(&bad, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    if(bad) {if(ThisTask == 0) {printf("SUBFIND_HBT: more than 2^31 items (group members in total) for task 0\n");} HBT_SF_FAIL(1192); out.clear(); return;}
+    if(bad) {if(ThisTask == 0) {printf(bad == 2 ? "SUBFIND_HBT: out of memory gathering group members on task 0\n" : "SUBFIND_HBT: more than 2^31 items (group members in total) for task 0\n");} HBT_SF_FAIL(1192); out.clear(); return;}
     MPI_Datatype item; MPI_Type_contiguous((int)itemsize, MPI_BYTE, &item); MPI_Type_commit(&item);
     MPI_Gatherv((void *)local, (int)nitems, item, ThisTask == 0 ? out.data() : NULL, cnt.data(), dsp.data(), item, 0, MPI_COMM_WORLD);
     MPI_Type_free(&item);
@@ -391,26 +392,28 @@ int hbt_next_catalogue_only_number(double scheduled)
 static void hbt_sf_overdensity(long long ng, std::vector<double> &gpos, std::vector<double> &guess, std::vector<double> &mfloor, const double *rho, int nd, double box, std::vector<double> &som, std::vector<double> &sor, long long *nrounds)
 {
     *nrounds = 0; som.assign((size_t)(nd * ng) + 1, 0.); sor.assign((size_t)(nd * ng) + 1, 0.);
-    if(ng <= 0 || 3 * ng > INT_MAX / 2) {return;}
+    if(ng <= 0) {return;}
+    if(3 * ng > INT_MAX / 2) {if(ThisTask == 0) {printf("SUBFIND_HBT: %lld groups exceed MPI int-count limit for spherical-overdensity search\n", ng);} HBT_SF_FAIL(1207); return;}
     gpos.resize(3 * (size_t)ng + 3); guess.resize((size_t)ng + 1); mfloor.resize((size_t)ng + 1);
     MPI_Bcast(gpos.data(), (int)(3 * ng), MPI_DOUBLE, 0, MPI_COMM_WORLD); MPI_Bcast(guess.data(), (int)ng, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     MPI_Bcast(mfloor.data(), (int)ng, MPI_DOUBLE, 0, MPI_COMM_WORLD);
     hbt_tree_storage T;
     {
-        const size_t n = (size_t)NumPart; std::vector<double> x(3 * n + 3), m(n + 1), zero(n + 1, 0.); std::vector<long> idx(n + 1);
-        /* masses as multiples of a power-of-two unit with the whole box below 2^51 units: every partial sum is exact, so the
-           masses and radii do not depend on the order of the sums, i.e. on the number of tasks (largest error per particle 2^-52 of the box mass) */
-        double mmax = 0, mmax_all = 0; long long nloc = (long long)n, nall = 0;
-        for(size_t i = 0; i < n; i++) {if(P[i].Mass > mmax) {mmax = P[i].Mass;}}
-        MPI_Allreduce(&mmax, &mmax_all, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD); MPI_Allreduce(&nloc, &nall, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        const double unit = (mmax_all > 0 && nall > 0) ? ldexp(1., (int)ceil(log2(mmax_all * (double)nall)) - 51) : 1.;
-        for(size_t i = 0; i < n; i++)
-        {
-            for(int k = 0; k < 3; k++) {double y = P[i].Pos[k]; if(box > 0) {y -= box * floor(y / box); if(y >= box) {y = 0;}} x[3 * i + k] = y;}
-            m[i] = unit * nearbyint(P[i].Mass / unit); idx[i] = (long)i;
+        int so_err = 0, so_err_all = 0;
+        try {
+            const size_t n = (size_t)NumPart; std::vector<double> x(3 * n + 3), m(n + 1), zero(n + 1, 0.); std::vector<long> idx(n + 1);
+            for(size_t i = 0; i < n; i++)   /* masses summed in double, in the tree's fixed order on each task, then over tasks */
+            {
+                for(int k = 0; k < 3; k++) {double y = P[i].Pos[k]; if(box > 0) {y -= box * floor(y / box); if(y >= box) {y = 0;}} x[3 * i + k] = y;}
+                m[i] = P[i].Mass; idx[i] = (long)i;
+            }
+            hbt_particles q; q.pos = x.data(); q.vel = x.data(); q.mass = m.data(); q.h = zero.data(); q.utherm = zero.data();
+            T.build(q, 0., idx.data(), (long)n, 8);
+        } catch(const std::bad_alloc &) {
+            so_err = 1;
         }
-        hbt_particles q; q.pos = x.data(); q.vel = x.data(); q.mass = m.data(); q.h = zero.data(); q.utherm = zero.data();
-        T.build(q, 0., idx.data(), (long)n, 8);
+        MPI_Allreduce(&so_err, &so_err_all, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(so_err_all) {if(ThisTask == 0) {printf("SUBFIND_HBT: out of memory building spherical-overdensity tree\n");} HBT_SF_FAIL(1208); return;}
     }
     const hbt_tree_view tv = T.view();
     const double rmax = (box > 0) ? 0.49 * box : 1e30, h0 = All.Hubble_H0_CodeUnits;
@@ -541,14 +544,43 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
             }
         }
     };
-    if(ThisTask == 0) {setup();}
+    if(ThisTask == 0)
+    {
+        try {setup();}
+        catch(const std::bad_alloc &) {printf("SUBFIND_HBT: out of memory on task 0 during setup\n"); HBT_SF_FAIL(1208);}
+    }
     {   /* a failure of the set-up on task 0 stops all tasks here, before any of them waits for its groups */
         int err = hbt_sf_err; MPI_Bcast(&err, 1, MPI_INT, 0, MPI_COMM_WORLD);
         if(err) {if(hbt_sf_err == 0) {hbt_sf_err = err;} gizmo_exit_bad_stop_if_requested("hbt_subfind:setup"); return;}
     }
     int mycnt = 0;
     MPI_Scatter(cnt.data(), 1, MPI_INT, &mycnt, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    std::vector<xmem> my((size_t)mycnt + 1);
+    std::vector<xmem> my;
+    std::vector<long long> myord, myrank, lps, lpz;
+    std::vector<double> lp, lv, lm, lh, lu;
+    std::vector<int> lt;
+    {
+        int alloc_err = 0, alloc_err_all = 0;
+        try {
+            my.resize((size_t)mycnt + 1);
+            myord.resize((size_t)mycnt + 1);
+            myrank.assign((size_t)mycnt + 1, HBT_NONE);
+            lp.resize(3 * (size_t)mycnt + 3); lv.resize(3 * (size_t)mycnt + 3);
+            lm.resize((size_t)mycnt + 1); lh.resize((size_t)mycnt + 1); lu.resize((size_t)mycnt + 1);
+            lt.resize((size_t)mycnt + 1); lps.resize((size_t)mycnt + 1); lpz.resize((size_t)mycnt + 1);
+        } catch(const std::bad_alloc &) {
+            alloc_err = 1;
+            my.clear(); myord.clear(); myrank.clear();
+            lp.clear(); lv.clear(); lm.clear(); lh.clear(); lu.clear(); lt.clear(); lps.clear(); lpz.clear();
+        }
+        MPI_Allreduce(&alloc_err, &alloc_err_all, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(alloc_err_all) {
+            if(ThisTask == 0) {printf("SUBFIND_HBT: out of memory allocating per-task group buffers\n");}
+            HBT_SF_FAIL(1208);
+            gizmo_exit_bad_stop_if_requested("hbt_subfind:scatter_alloc");
+            return;
+        }
+    }
     MPI_Datatype xtype; MPI_Type_contiguous((int)sizeof(xmem), MPI_BYTE, &xtype); MPI_Type_commit(&xtype);
     MPI_Scatterv(sendbuf.data(), cnt.data(), dsp.data(), xtype, my.data(), mycnt, xtype, 0, MPI_COMM_WORLD);
     MPI_Type_free(&xtype);
@@ -557,11 +589,9 @@ void hbt_subfind(int num, group_properties *Grp, int ngroups, hbt_member_t *mem,
 
     /* every task: its groups, one after the other */
     struct subrow {long long group, rank, prev; int from_pool; hbt_subhalo_props p; unsigned long long mbid, mbchild; long long off[6];};
-    std::vector<subrow> mysubs; std::vector<long long> myord((size_t)mycnt + 1), myrank((size_t)mycnt + 1, HBT_NONE);   /* per member in the group's output order: list position, rank over the type mask */
+    std::vector<subrow> mysubs;
     long long cnts[5] = {0, 0, 0, 0, 0};   /* candidates, too short, dissolved, failed unbindings, bound members */
     {
-        std::vector<double> lp(3 * (size_t)mycnt + 3), lv(3 * (size_t)mycnt + 3), lm((size_t)mycnt + 1), lh((size_t)mycnt + 1), lu((size_t)mycnt + 1); std::vector<int> lt((size_t)mycnt + 1);
-        std::vector<long long> lps((size_t)mycnt + 1), lpz((size_t)mycnt + 1);
         for(int i = 0; i < mycnt; i++)
         {
             for(int k = 0; k < 3; k++) {lp[3 * i + k] = my[i].pos[k]; lv[3 * i + k] = my[i].vel[k];}
@@ -991,7 +1021,7 @@ void hbt_run_cadence(void)
 {
     if(!(All.TimeBetOnTheFlySubfind > (All.ComovingIntegrationOn ? 1. : 0.) && All.Time >= All.TimeNextOnTheFlySubfind)) {return;}
     const int nr = hbt_next_catalogue_only_number(All.TimeNextOnTheFlySubfind);   /* -1: a snapshot's catalogue was written since the scheduled time */
-    if(nr >= 0) {fof_fof(nr);}
+    if(nr >= 0) {gizmo_full_drift_to(All.Ti_Current); fof_fof(nr);}
     while(All.Time >= All.TimeNextOnTheFlySubfind) {if(All.ComovingIntegrationOn) {All.TimeNextOnTheFlySubfind *= All.TimeBetOnTheFlySubfind;} else {All.TimeNextOnTheFlySubfind += All.TimeBetOnTheFlySubfind;}}
     gizmo_exit_bad_stop_if_requested("run:after_hbt_catalogue");
 }
@@ -1046,7 +1076,7 @@ void hbt_fof_check_keys(void)
     MPI_Allreduce(&ndup, &ndup_all, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     myfree(ends); myfree(keys);
     if(ThisTask == 0) {printf("FOF: particle keys (ID, child number): %lld duplicates among %lld particles\n", ndup_all, (long long)All.TotNumPart);}
-    if(ndup_all != 0) {if(ThisTask == 0) {printf("FOF: particle keys are not unique; SUBFIND_HBT needs unique keys\n");} endrun(1186);}
+    if(ndup_all != 0) {if(ThisTask == 0) {printf("FOF: particle keys are not unique; SUBFIND_HBT needs unique keys\n");} endrun(1186); gizmo_exit_bad_stop_if_requested("fof:hbt_keys");}
 }
 
 static double hbt_star_birth_mass_msun(int p)

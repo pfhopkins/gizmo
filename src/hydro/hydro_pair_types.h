@@ -43,7 +43,7 @@
 /* Later transport sub-steps can replay cached pair geometry (written on sub-step 0)
  * when every enabled transport consumer reads only those cached pair scalars plus
  * current per-cell transport fields (no kernel.dp, rinv, bhat, or alfven2). */
-#if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
+#if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
     !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && \
     !defined(CRFLUID_INJECTION_AT_SHOCKS) && \
     !defined(RT_EVOLVE_INTENSITIES) && \

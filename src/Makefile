@@ -640,15 +640,16 @@ endif
 #----------------------------------------------------------------------------------------------
 
 ifeq ($(SYSTYPE),"Orion_Kokkos")
-## MPCDF Orion CPU nodes with the Kokkos OpenMP backend. -ffp-contract=off preserves the bit-exact
-## position->key contract in domain/domain_key_functions.h across SIMD/FMA optimization levels. Kokkos 5.0.0 with the OpenMP backend, built by each user
+## MPCDF Orion CPU nodes (Xeon Platinum 8480+, Sapphire Rapids on both login and compute nodes) with the Kokkos OpenMP
+## backend. Fixed -march=sapphirerapids (no -ffast-math, keeping the position->key contract in declarations/typedefs.h).
+## Kokkos 5.0.0 with the OpenMP backend, built by each user
 ## (no module): KOKKOS_HOME_ORION is its prefix (environment, Makefile.systype or make line).
 ## Load the MPCDF gcc, Open MPI, hdf5-serial, fftw-mpi and gsl modules (they set HDF5_HOME, FFTW_HOME, GSL_HOME); the run
 ## paths below mean LD_LIBRARY_PATH need not be set at run time.
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O3 -march=native -ffp-contract=off -funroll-loops -g -Wall
+OPTIMIZE = -O2 -march=sapphirerapids -funroll-loops -g -Wall
 OPTIMIZE += -fopenmp   # the Kokkos OpenMP backend needs it whether or not OPENMP is set
 KOKKOS_CPPFLAGS = -I$(KOKKOS_HOME_ORION)/include
 KOKKOS_LIBS_PATH = -L$(KOKKOS_HOME_ORION)/lib64

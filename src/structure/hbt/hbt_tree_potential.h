@@ -272,12 +272,16 @@ struct hbt_tree_potential
         }
         if(direct)
         {
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 64)
+#endif
             for(long i = i0; i < i1; i++) {out[tgt[i] - off] = hbt_potential_row(tgt[i], src, nsrc, q, box, phi);}
             return;
         }
         const hbt_tree_view t = store.view(); const double theta2 = (par.theta > 0) ? par.theta * par.theta : 0.;
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 256)
+#endif
         for(long i = i0; i < i1; i++)
         {
             const long p = tgt[i]; double xt[3];

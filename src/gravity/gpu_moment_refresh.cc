@@ -335,24 +335,17 @@ using MrMemSpace  = MrExSpace::memory_space;
 using MrScrSpace  = Kokkos::AnonymousSpace;
 using MrUnmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
 
-/* Whether moment accumulators can bind directly to the SharedSpace SoA without a
- * duplicate device scratch pool or trailing deep_copy pass: true on CPU builds
- * (MrMemSpace == GIZMO_KOKKOS_SHARED_SPACE) and on hardware-coherent APUs/superchips
- * (MI300A HBM3, Grace-Hopper) where SharedSpace atomics run directly in coherent HBM
- * without the MI250X discrete-fabric HIPManaged atomic penalty. */
+/* Whether moment accumulators bind directly to the SharedSpace SoA, without the device scratch pool and the trailing
+ * deep_copy: on HIP builds whose memory is host-coherent (MI300A: SharedSpace atomics in coherent HBM, without the MI250X
+ * fabric penalty on HIPManaged atomics). Grace-Hopper could take the same path and CPU builds trivially could, but neither
+ * has been timed or checked for it, so both keep the staged scratch. */
 static inline bool mr_direct_bind_to_soa_(void)
 {
-#ifdef GIZMO_MOMENT_REFRESH_FORCE_MODE_FOR_TEST
-    const int fm = gizmo_test_mr_force_mode();
-    if(fm >= 0) {return fm != 0;}
+#if defined(KOKKOS_ENABLE_HIP)   /* MI300A: coherent HBM shared by host and device */
+    /* assumes XNACK on: gfx942:xnack+ code objects do not load with it off, so a run that gets here has it */
+    if constexpr (Kokkos::SpaceAccessibility<MrExSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {return gizmo_gpu_memory_is_host_coherent() != 0;}
 #endif
-    if constexpr (std::is_same<MrMemSpace, GIZMO_KOKKOS_SHARED_SPACE>::value) {
-        return true;
-    } else if constexpr (Kokkos::SpaceAccessibility<MrExSpace, GIZMO_KOKKOS_SHARED_SPACE>::accessible) {
-        return gizmo_gpu_memory_is_host_coherent() != 0;
-    } else {
-        return false;
-    }
+    return false;   /* CUDA (incl. Grace-Hopper) and CPU builds keep the staged scratch until timed and checked there */
 }
 
 /* The scratch is held as UNMANAGED Views over either the SharedSpace SoA directly
@@ -891,9 +884,9 @@ extern "C" int gpu_moment_refresh(int active_root_node)
     /* ---------------- 2. device-local or direct-SoA scratch ------------ */
     /* Bundled into mr_scratch_t so the per-payload helpers (zero /
      * propagate / normalize / pending_init) above can be reused unchanged
-     * by gpu_moment_refresh_topnodes().  When MrMemSpace and SharedSpace
-     * share hardware-coherent memory (CPU, MI300A APU, Grace-Hopper), bind
-     * scr.* directly to soa->* and skip the duplicate pool + deep_copy pass. */
+     * by gpu_moment_refresh_topnodes().  Where mr_direct_bind_to_soa_() allows
+     * it (HIP builds on host-coherent memory: MI300A), bind scr.* directly to
+     * soa->* and skip the duplicate pool + deep_copy pass. */
     const bool direct_soa = mr_direct_bind_to_soa_();
     mr_scratch_t scr;
     if(mr_scratch_bind_(scr, soa, n, direct_soa) != 0) {return 1;}   /* soft bad-stop: pool freed by ensure on failure; caller drains at next poll */
@@ -1026,12 +1019,18 @@ extern "C" int gpu_moment_refresh(int active_root_node)
     gizmo_gpu_check_last_error("mr_moment_refresh", n);
 
     /* ---------------- Bulk deep-copy scratch → SharedSpace SoA -------- */
-    /* Skipped when scr.* is already bound directly over soa->*. */
+    /* Skipped when scr.* is already bound directly over soa->*.
+     * On the staged path, enqueue all scratch -> SharedSpace SoA copies
+     * asynchronously on the default execution space; gpu_moment_writeback_to_aos(n)
+     * immediately below runs in-order on the same default execution space and
+     * fences upon completion. */
     if(!direct_soa) {
         using UV_unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-        auto cp = [](auto *dst, const auto *src_p, size_t cnt) {
+        const Kokkos::DefaultExecutionSpace mr_ex;
+        auto cp = [&mr_ex](auto *dst, const auto *src_p, size_t cnt) {
             using ValT = std::remove_const_t<std::remove_pointer_t<decltype(src_p)>>;
-            Kokkos::deep_copy(Kokkos::View<ValT*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>(dst, cnt),
+            Kokkos::deep_copy(mr_ex,
+                              Kokkos::View<ValT*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>(dst, cnt),
                               Kokkos::View<const ValT*, MrMemSpace, UV_unmanaged>(src_p, cnt));
         };
 
@@ -1090,8 +1089,31 @@ extern "C" int gpu_moment_refresh(int active_root_node)
         cp(soa->s_dm,    raw_.s_dm,    (size_t)n);
         cp(soa->vs_dm,   raw_.vs_dm,   (size_t)n);
 #endif
-
-        Kokkos::fence();
+    } else {
+        /* First direct call: one copy at the staged path's copy point, so the HIP runtime opens its copy-engine queue before
+           the staging streams exist, as on the staged path; otherwise it opens one more (~133 MB host memory per rank).
+           1 MiB because small copies (4 KiB and below on MI300A) run as a kernel and open no copy-engine queue. */
+        static bool queue_warmed = false;
+        if(!queue_warmed) {
+            constexpr size_t warmup_elems = 262144;
+            constexpr size_t warmup_bytes = warmup_elems * sizeof(int);
+            int *wsrc = (int *) mr_alloc<MrMemSpace>("mr_queue_warmup_src", warmup_bytes);
+            int *wdst = wsrc ? (int *) mr_alloc<GIZMO_KOKKOS_SHARED_SPACE>("mr_queue_warmup_dst", warmup_bytes) : NULL;
+            if(!wsrc || !wdst) {
+                if(wdst) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(wdst);}
+                if(wsrc) {Kokkos::kokkos_free<MrMemSpace>(wsrc);}
+                printf("gpu_moment_refresh: queue warmup alloc failed\n");
+                endrun(913306);
+                return 1;
+            }
+            using UV_unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
+            Kokkos::deep_copy(Kokkos::View<int*, GIZMO_KOKKOS_SHARED_SPACE, UV_unmanaged>(wdst, warmup_elems),
+                              Kokkos::View<const int*, MrMemSpace, UV_unmanaged>(wsrc, warmup_elems));
+            Kokkos::fence();
+            Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(wdst);
+            Kokkos::kokkos_free<MrMemSpace>(wsrc);
+            queue_warmed = true;
+        }
     }
 
     /* ---------------- AoS write-back ---------------------------------- */
