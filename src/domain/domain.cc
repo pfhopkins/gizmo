@@ -3030,15 +3030,6 @@ void domain_exchange(void)
 			   MPI_BYTE, target, TAG_KEY,
 			   Key + offset_recv[target], count_recv[target] * sizeof(peanokey),
 			   MPI_BYTE, target, TAG_KEY, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-#ifdef GALSF_RESOLVEDISM_RECORDS
-	      {
-	        int n_send = (int) ssr_send[target].size(), n_recv = 0; /* the receiver counts the stars with records it just received */
-	        for(int q = 0; q < count_recv[target]; q++) {if(P[offset_recv[target] + q].StarIdx > 0) {n_recv++;}}
-	        ssr_recv[target].resize(n_recv);
-	        MPI_Sizelimited_Sendrecv(ssr_send[target].data(), n_send * sizeof(struct single_star_record), MPI_BYTE, target, TAG_SINGLESTAR_DATA,
-			   ssr_recv[target].data(), n_recv * sizeof(struct single_star_record), MPI_BYTE, target, TAG_SINGLESTAR_DATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-	      }
-#endif
 	    }
 	}
     }
@@ -3060,6 +3051,18 @@ void domain_exchange(void)
 #endif 
 
 #ifdef GALSF_RESOLVEDISM_RECORDS
+  /* the star records, after the particles on either exchange path (non-blocking or the blocking fallback): the receiver
+     counts the stars it just received */
+  for(ngrp = 1; ngrp < (1 << PTask); ngrp++)
+    {
+      target = ThisTask ^ ngrp;
+      if(target >= NTask) {continue;}
+      int n_send = (int) ssr_send[target].size(), n_recv = 0;
+      for(int q = 0; q < count_recv[target]; q++) {if(P[offset_recv[target] + q].StarIdx > 0) {n_recv++;}}
+      ssr_recv[target].resize(n_recv);
+      MPI_Sizelimited_Sendrecv(ssr_send[target].data(), n_send * sizeof(struct single_star_record), MPI_BYTE, target, TAG_SINGLESTAR_DATA,
+                               ssr_recv[target].data(), n_recv * sizeof(struct single_star_record), MPI_BYTE, target, TAG_SINGLESTAR_DATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    }
   /* received stars take new local slots, in the order their records were sent */
   for(target = 0; target < NTask; target++)
     {
