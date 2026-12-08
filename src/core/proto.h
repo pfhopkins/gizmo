@@ -665,6 +665,7 @@ enum {
   GIZMO_KOKBUCKET_NGL,                  /* label prefix ngl_ (remaining neighbour-list memory: build/refresh scratch) */
   GIZMO_KOKBUCKET_MG_GRAPH,             /* label prefix mg_graph_  (MG div(B) face graph, its per-row values and build scratch) */
   GIZMO_KOKBUCKET_MG_INSERT,            /* label prefix mg_insert_ (MG solver insertion arrays, freed once HYPRE has assembled) */
+  GIZMO_KOKBUCKET_DEVICE_CACHE,         /* label gpu_device_cache (reusable device blocks of a call's lifetime, in use or kept) */
   GIZMO_KOKBUCKET_UNCLASSIFIED,
   GIZMO_KOKBUCKET_COUNT
 };
@@ -696,6 +697,9 @@ extern "C" void  gizmo_gpu_free_pinned_host(void *ptr);                         
 extern "C" void  gizmo_gpu_free_device(void *ptr);                                              /* releases gizmo_gpu_alloc_device memory */
 extern "C" void  gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes); /* blocking bulk copies between */
 extern "C" void  gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes); /* the same, for a large pageable source: through a small persistent page-locked buffer */
+extern "C" void  gizmo_gpu_device_cache_drain(void);     /* returns the device blocks kept for reuse */
+extern "C" void  gizmo_gpu_device_cache_release(void);   /* the same at teardown, and later releases pass through */
+extern "C" size_t gizmo_gpu_device_cache_bytes(void);    /* bytes kept for reuse (free on demand) */
 extern "C" void  gizmo_gpu_copy_staging_release(void);   /* releases that buffer (teardown) */
 extern "C" void  gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, size_t nbytes);   /* host and device-only memory (waits for all device work first) */
 /* 1 when the particle storage is CUDA managed memory, which MPI must not receive into directly: such receives go
@@ -764,6 +768,7 @@ int drift_particles_batch(const int *idx, int n_idx, integertime time1,
 void gpu_drift_workspace_release(void);
 void gpu_force_update_release(void);
 void domain_sumcost_release(void);
+void hydro_substep_host_cache_release(void);
 void put_symbol(double t0, double t1, char c);
 void write_cpu_log(void);
 int get_timestep_bin(integertime ti_step);
@@ -993,6 +998,7 @@ void ghost_exchange_cleanup(void);
  * do not infer liveness from ghost_get_num_ghosts()==0, which also holds for a live
  * zero-ghost pool. */
 int ghost_pool_is_live(void);
+const int *ghost_get_send_home_idx(int *count_out);
 /* Local particles may be added, removed or reordered only while no ghost pool is live: imported ghosts
  * occupy the slots just past the local particles.  Every function that changes the local layout calls
  * this first and returns at once when it returns 1, having requested a controlled stop that names `who`.
@@ -1601,6 +1607,9 @@ void cbe_rad_packet_ambient_gather(void);
 void cbe_rad_packet_material_update_and_return(void);
 void cbe_rad_packet_scratch_free(void);
 void cbe_rad_source_packet_normalize(void);
+#endif
+#ifdef RT_INFRARED
+GIZMO_GPU_FUNCTION double rt_update_driftkick_and_ir_kappa(int i, double dt_entr, struct particle_data *pp, struct gas_cell_data *cell);
 #endif
 #endif
 #endif

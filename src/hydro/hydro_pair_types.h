@@ -27,9 +27,10 @@
 
 /* What one call of the hydro pair function (hydro_accumulate_neighbor) computes:
    the full hydro pass, or the first / a later transport sub-step (TRANSPORT_SUBCYCLE). */
-#define HYDRO_PAIR_HYDRO_PASS     0
-#define HYDRO_PAIR_SUBSTEP_FIRST  1
-#define HYDRO_PAIR_SUBSTEP_LATER  2
+#define HYDRO_PAIR_HYDRO_PASS         0
+#define HYDRO_PAIR_SUBSTEP_FIRST      1
+#define HYDRO_PAIR_SUBSTEP_LATER      2
+#define HYDRO_PAIR_SUBSTEP_WAKEUP_ONLY 3
 /* Later sub-steps may skip the reconstruction and Riemann solve only where nothing they
    feed into the transport fluxes changes between sub-steps: not with MFV (each sub-step's
    mass flux carries cosmic rays across the face), not with cooling inside the sub-steps
@@ -170,5 +171,103 @@ double hll_correction_fn(double ui, double uj, double wt, double kappa,
     k_hll = (0.2 + k_hll) / (0.2 + k_hll + k_hll * k_hll);
     return -1.0 * k_hll * Face_Area_Norm * v_hll * (ui - uj);
 }
+
+#ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+struct transport_substep_out {
+#if defined(RT_SOLVER_EXPLICIT)
+#if defined(RT_EVOLVE_ENERGY)
+    MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_INFRARED)
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR;
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    MyDouble DtCosmicRayEnergy[N_CR_PARTICLE_BINS];
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    MyDouble DtCosmicRay_Number_in_Bin[N_CR_PARTICLE_BINS];
+#endif
+#endif
+#if !defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID)
+    int _unused_pad;
+#endif
+};
+
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID) && !defined(CBE_INTEGRATOR_RADIATION)
+#define TRANSPORT_SUBSTEP_COMPACT_HBM
+/* Compact device-resident cell snapshot (~312 B/cell vs ~3,336 B/cell for P+CellP)
+ * holding every per-cell field read by hydro_substep_cached_kernel on later sub-steps.
+ * Reuses rt_diffusion_explicit_compute_pair_impl verbatim via template parameters,
+ * eliminating per-substep XNACK host<->GPU paging of full CellP on discrete GPUs. */
+struct transport_substep_cell_compact {
+    MyDouble Mass;
+    MyDouble Density;
+    double dt_phys;
+    Vec3<MyDouble> VelPred;
+#ifdef SHEARING_BOX
+    Vec3<MyDouble> Pos;
+#endif
+#ifdef SINK_WIND_SPAWN
+    MyIDType ID;
+    MyDouble ConditionNumber; /* already sign-flipped when FlagForConstrainedGradients == 0 */
+#endif
+    MyDouble Rad_E_gamma_Pred[N_RT_FREQ_BINS];
+    Vec3<MyDouble> Rad_Flux_Pred[N_RT_FREQ_BINS];
+    MyDouble Rad_Kappa[N_RT_FREQ_BINS];
+#ifdef RT_FLUXLIMITER
+    MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
+#endif
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    SymmetricTensor2<MyDouble> ET[N_RT_FREQ_BINS];
+#endif
+#ifdef RT_INFRARED
+    MyDouble Radiation_Temperature;
+#endif
+    KOKKOS_INLINE_FUNCTION double flux_limiter(int k_freq) const {
+#ifdef RT_FLUXLIMITER
+        return Rad_Flux_Limiter[k_freq];
+#else
+        (void)k_freq;
+        return 1.0;
+#endif
+    }
+};
+
+#if !defined(KERNEL_CRK_FACES) && !defined(EOS_ELASTIC) && !defined(HYDRO_REGULAR_GRID)
+#define TRANSPORT_SUBSTEP_FIRST_COMPACT_HBM
+/* Substep-0-only geometry companion (~96 B/cell) held in device HBM only for the
+ * duration of sub-step 0 and freed immediately afterward. Supplies the exact inputs
+ * needed by compute_finitevol_faces() and inactive-neighbor wakeup detection without
+ * reading full 3.4 KB CellP over XNACK or bloating transport_substep_cell_compact. */
+struct transport_substep_cell_geom {
+    Vec3<MyDouble> Pos;
+    MyDouble KernelRadius;
+    SymmetricTensor2<MyDouble> NV_T;
+    MyDouble ConditionNumber;
+#ifdef GALSF_SUBGRID_WINDS
+    MyFloat DelayTime;
+#endif
+#ifdef HYDRO_MULTIFLUID
+    unsigned char FluidType;
+#endif
+    signed char TimeBin;
+};
+#endif /* !KERNEL_CRK_FACES && !EOS_ELASTIC && !HYDRO_REGULAR_GRID */
+
+#if defined(RADTRANSFER) && defined(RT_INFRARED) && \
+    defined(RT_EVOLVE_FLUX) && defined(RT_COMPGRAD_EDDINGTON_TENSOR) && \
+    !defined(TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS) && \
+    !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) && !defined(GALSF_ISMDUSTCHEM_MODEL) && \
+    !defined(GALSF_FB_FIRE_RT_LONGRANGE) && !defined(NUCLEAR_NETWORK_NEUTRINOS) && \
+    !defined(RT_FREEFREE) && !defined(CHIMES) && \
+    !defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && \
+    !defined(HYDRO_MULTIFLUID_DM) && !defined(COOLING_OPERATOR_SPLIT)
+#define TRANSPORT_SUBSTEP_KICK_COMPACT_HBM
+#endif
+#endif /* TRANSPORT_SUBSTEP_COMPACT_HBM */
+#endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */
 
 #endif /* HYDRO_PAIR_TYPES_H */

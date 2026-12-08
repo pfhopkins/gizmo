@@ -470,7 +470,7 @@ extern "C" void let_compute_local_payload(struct LETPerRankPayload *out)
     /* Node[no] -> topleaf index, over ALL topleaves (owned AND foreign). Ownership is checked AFTER lookup
      * (DomainTask[t]==ThisTask), not baked into the map -- one SSOT lookup. */
     int *tl_lookup = (int *) mymalloc("LET_tl_lookup_scalars", (size_t) MaxNodes * sizeof(int));
-    for(int j = 0; j < MaxNodes; j++) tl_lookup[j] = -1;
+    memset(tl_lookup, -1, (size_t) MaxNodes * sizeof(int));
     for(int t = 0; t < NTopleaves; t++)
     {
         int no = DomainNodeIndex[t];
@@ -1830,12 +1830,17 @@ static void pack_recurse(struct LETPackContext *pk, int no, int sib_terminator,
         (*buf)[my_idx].node.u.d.nextnode = first_child_wire_idx;
         if(last_child_wire_idx >= 0)
         {
-            /* Last child's sibling is the level's continuation, resolved to a wire index by
-             * RELABEL.  A negative sender terminator (GADGET "end of walk") is a true subtree
-             * exit -> LET_WIRE_EXIT directly (the encoding is only valid for non-negative
-             * indices: ENCODE(-1) would alias above BASE and escape IS_ENCODED). */
-            (*buf)[last_child_wire_idx].node.u.d.sibling =
-                (sib_terminator < 0) ? LET_WIRE_EXIT : LET_EDGE_SENTINEL_ENCODE(sib_terminator);
+            /* Preorder exit resolution: when the child loop reached sib_terminator (or a negative
+             * GADGET terminator), this level's continuation in the emitted preorder wire graph is
+             * *count (the next shipped wire index after this subtree, mapped to LET_WIRE_EXIT by
+             * let_relabel_subtree if *count == hi_w).  Only on a premature negative break when
+             * sib_terminator >= 0 do we emit the encoded sentinel so let_relabel_subtree's full map
+             * preserves exact malformed-tree diagnostics (endrun 90000071/72/73/76). */
+            if(child == sib_terminator || sib_terminator < 0)
+                (*buf)[last_child_wire_idx].node.u.d.sibling =
+                    (sib_terminator < 0) ? LET_WIRE_EXIT : (*count);
+            else
+                (*buf)[last_child_wire_idx].node.u.d.sibling = LET_EDGE_SENTINEL_ENCODE(sib_terminator);
         }
     }
     else
@@ -1908,15 +1913,18 @@ static int let_resolve_continuation(int x, int topleaf_term,
     return LET_WIRE_EXIT;
 }
 
-/* RELABEL a just-emitted topleaf subtree [lo_w,hi_w): scan for encoded edges first so
- * subtrees with no encoded sibling continuations never allocate or sort the map. */
+/* RELABEL a just-emitted topleaf subtree [lo_w,hi_w): convert preorder rightmost-spine
+ * exits (sibling == hi_w) to LET_WIRE_EXIT in one O(n) pass.  Only if a malformed-tree
+ * encoded sentinel is present do we allocate and sort the fallback key->wire map. */
 static int let_relabel_subtree(struct LETPackContext *pk, struct LETNodeWire *buf, int lo_w, int hi_w,
                                int topleaf_term)
 {
     int has_encoded = 0;
     for(int w = lo_w; w < hi_w; w++)
     {
-        if(LET_EDGE_SENTINEL_IS_ENCODED(buf[w].node.u.d.sibling)) {has_encoded = 1; break;}
+        const int sib = buf[w].node.u.d.sibling;
+        if(sib == hi_w) {buf[w].node.u.d.sibling = LET_WIRE_EXIT;}
+        else if(LET_EDGE_SENTINEL_IS_ENCODED(sib)) {has_encoded = 1;}
     }
     if(!has_encoded) {return 0;}
     const int n = hi_w - lo_w;
@@ -2119,11 +2127,10 @@ static int let_stream_encode_subtree(struct LETPackContext *pk, struct let_strea
     const size_t new_pay_bytes = enc->payload_bytes + sub_pay_bytes;
     if(need_kinds > SIZE_MAX - new_pay_bytes || need_kinds + new_pay_bytes > SIZE_MAX - LET_WIRE_UNIT_BYTES)
         {pk->pack_oom = 1; return -1;}
-    const size_t need_stream = ((need_kinds + new_pay_bytes + LET_WIRE_UNIT_BYTES - 1) / LET_WIRE_UNIT_BYTES) * LET_WIRE_UNIT_BYTES;
-    if(pk->wire_payload_cap < need_stream)
+    if(pk->wire_payload_cap < new_pay_bytes)
     {
         size_t new_cap = pk->wire_payload_cap ? pk->wire_payload_cap : 65536;
-        while(new_cap < need_stream) {new_cap = (new_cap <= SIZE_MAX / 2) ? (new_cap * 2) : need_stream;}
+        while(new_cap < new_pay_bytes) {new_cap = (new_cap <= SIZE_MAX / 2) ? (new_cap * 2) : new_pay_bytes;}
         unsigned char *np = (unsigned char *) realloc(pk->wire_payload, new_cap);
         if(!np)
         {
@@ -2146,9 +2153,12 @@ static int let_stream_encode_subtree(struct LETPackContext *pk, struct let_strea
 }
 
 static long long let_stream_encoder_finish(struct LETPackContext *pk, const struct let_stream_encoder *enc,
-                                           unsigned char **out)
+                                           unsigned char **out_kinds, unsigned char **out_payload,
+                                           size_t *out_payload_bytes)
 {
-    *out = NULL;
+    *out_kinds = NULL;
+    *out_payload = NULL;
+    *out_payload_bytes = 0;
     if(enc->total_records <= 0) {return 0;}
     const size_t n = (size_t) enc->total_records;
     if(n > SIZE_MAX - enc->payload_bytes) {pk->pack_oom = 1; return -1;}
@@ -2161,27 +2171,39 @@ static long long let_stream_encoder_finish(struct LETPackContext *pk, const stru
         pk->pack_oom = 1;
         return -1;
     }
-    const size_t stream_bytes = units * LET_WIRE_UNIT_BYTES;
-    /* pk->wire_payload already holds >= stream_bytes from let_stream_encode_subtree().
-     * Move payload right in place, prepend kinds, and transfer ownership to *out without a second
-     * destination-sized allocation.  Shrinking excess geometric slack is best-effort only so a
-     * usable buffer is never discarded. */
-    unsigned char *buf = pk->wire_payload;
-    memmove(buf + n, buf, enc->payload_bytes);
-    memcpy(buf, pk->wire_kinds, n);
-    memset(buf + bytes, 0, stream_bytes - bytes);
-    if(pk->wire_payload_cap > stream_bytes + 4096)
+    /* Keep kinds and payload separate until let_exchange_nodes assembles flat_send, avoiding an
+     * O(payload_bytes) in-place memmove on every destination. Trim slack beyond max(64 KiB, need/8)
+     * so retained per-destination buffers stay tightly bounded alongside flat_send. */
+    unsigned char *kbuf = pk->wire_kinds;
+    const size_t k_slack = (n / 8 > 65536) ? (n / 8) : 65536;
+    if(kbuf && pk->wire_kinds_cap > n + k_slack)
     {
-        unsigned char *shrunk = (unsigned char *) realloc(buf, stream_bytes);
+        unsigned char *shrunk = (unsigned char *) realloc(kbuf, n);
         if(shrunk)
         {
-            buf = shrunk;
-            let_wire_note_delta(pk, -((long long)(pk->wire_payload_cap - stream_bytes)));
+            kbuf = shrunk;
+            let_wire_note_delta(pk, -((long long)(pk->wire_kinds_cap - n)));
         }
     }
+    unsigned char *pbuf = pk->wire_payload;
+    const size_t pay_keep = (enc->payload_bytes > 0) ? enc->payload_bytes : 1;
+    const size_t p_slack = (pay_keep / 8 > 65536) ? (pay_keep / 8) : 65536;
+    if(pbuf && pk->wire_payload_cap > pay_keep + p_slack)
+    {
+        unsigned char *shrunk = (unsigned char *) realloc(pbuf, pay_keep);
+        if(shrunk)
+        {
+            pbuf = shrunk;
+            let_wire_note_delta(pk, -((long long)(pk->wire_payload_cap - pay_keep)));
+        }
+    }
+    pk->wire_kinds = NULL;
+    pk->wire_kinds_cap = 0;
     pk->wire_payload = NULL;
     pk->wire_payload_cap = 0;
-    *out = buf;
+    *out_kinds = kbuf;
+    *out_payload = pbuf;
+    *out_payload_bytes = enc->payload_bytes;
     return (long long) units;
 }
 
@@ -2313,11 +2335,15 @@ static int let_pack_topleaves(struct LETPackContext *pk, const int *own_topleave
             }
             child = next_child;
         }
-        /* Last top-level child: continuation = sib_term (= topleaf.sibling), resolved to a wire
-         * index / LET_WIRE_EXIT by RELABEL.  Negative terminator -> LET_WIRE_EXIT directly. */
+        /* Last top-level child exits this topleaf directly (sib_term == topleaf_term).  Only on a
+         * premature negative break with sib_term >= 0 do we fall back to the encoded sentinel. */
         if(last_child_wire_idx >= 0)
-            (*out_buf)[last_child_wire_idx].node.u.d.sibling =
-                (sib_term < 0) ? LET_WIRE_EXIT : LET_EDGE_SENTINEL_ENCODE(sib_term);
+        {
+            if(child == sib_term || sib_term < 0)
+                (*out_buf)[last_child_wire_idx].node.u.d.sibling = LET_WIRE_EXIT;
+            else
+                (*out_buf)[last_child_wire_idx].node.u.d.sibling = LET_EDGE_SENTINEL_ENCODE(sib_term);
+        }
 
         /* Emit subtree header if this topleaf shipped any nodes */
         int subtree_count = count - wire_offset_before;
@@ -2634,7 +2660,9 @@ extern "C" void let_note_particle_slots_rearranged(void)
     g_let_slot_rearrange_epoch++;
 }
 
-extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per_rank,
+static let_exchange_status_t let_exchange_nodes_impl(unsigned char **send_buf_per_rank,
+                                   unsigned char **send_kinds_per_rank,
+                                   const size_t *send_payload_bytes_per_rank,
                                    const int *send_count_per_rank,
                                    const int *send_units_per_rank,
                                    struct LETSubtreeHeader **send_hdr_per_rank,
@@ -2761,7 +2789,12 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
             g_foreign_slot_prefix.resize((size_t) NTask + 1);
             for(int r = 0; r < NTask; r++) { g_foreign_slot_prefix[(size_t) r] = slot_prefix[r]; }
             g_foreign_slot_prefix[(size_t) NTask] = acc;
-            g_foreign_remote_id.assign((size_t)(AllocatedForeignNodes > 0 ? AllocatedForeignNodes : 0), INT_MIN);
+            const int n_rid = (AllocatedForeignNodes > 0) ? AllocatedForeignNodes : 0;
+            g_foreign_remote_id.resize((size_t) n_rid);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, n_rid))
+#endif
+            for(int q = 0; q < n_rid; q++) {g_foreign_remote_id[(size_t) q] = INT_MIN;}
         }
         catch(const std::bad_alloc &)
         {
@@ -2975,8 +3008,20 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
         {
             if(round_send_units[r] > 0 && send_buf_per_rank[r])
             {
-                memcpy(flat_send + (size_t) send_offsets[r] * unit_sz, send_buf_per_rank[r],
-                       (size_t) round_send_units[r] * unit_sz);
+                unsigned char *dst = flat_send + (size_t) send_offsets[r] * unit_sz;
+                const size_t stream_bytes = (size_t) round_send_units[r] * unit_sz;
+                if(send_kinds_per_rank && send_kinds_per_rank[r])
+                {
+                    const size_t nk = (size_t) send_count_per_rank[r];
+                    const size_t np = send_payload_bytes_per_rank[r];
+                    if(nk > 0) {memcpy(dst, send_kinds_per_rank[r], nk);}
+                    if(np > 0) {memcpy(dst + nk, send_buf_per_rank[r], np);}
+                    if(nk + np < stream_bytes) {memset(dst + nk + np, 0, stream_bytes - (nk + np));}
+                }
+                else
+                {
+                    memcpy(dst, send_buf_per_rank[r], stream_bytes);
+                }
             }
             if(round_send_hdr_counts[r] > 0 && send_hdr_per_rank[r])
             {
@@ -3069,6 +3114,19 @@ extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per
     myfree(recv_counts_int);
     myfree(send_counts_int);
     return unpack_status;
+}
+
+extern "C" let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per_rank,
+                                   const int *send_count_per_rank,
+                                   const int *send_units_per_rank,
+                                   struct LETSubtreeHeader **send_hdr_per_rank,
+                                   const int *send_hdr_count_per_rank,
+                                   long long *foreign_needed_out)
+{
+    return let_exchange_nodes_impl(send_buf_per_rank, NULL, NULL,
+                                   send_count_per_rank, send_units_per_rank,
+                                   send_hdr_per_rank, send_hdr_count_per_rank,
+                                   foreign_needed_out);
 }
 
 /* ----------------------------------------------------------------------
@@ -3169,7 +3227,7 @@ static int let_wire_plan_stream(const unsigned char *stream, int rcount, int run
  * local topleaf continuation (left as it is in a block no header covers).  Returns 0 on a record that cannot be
  * decoded or holds a link that is neither; the failing record and its raw links go to *bad_j, *bad_sib, *bad_next
  * when asked for (the caller's report, after the parallel pass). */
-enum { LET_DECODE_SOA_BATCH = 32 };
+enum { LET_DECODE_SOA_BATCH = 64 };
 
 template <class Sink>
 static int let_wire_decode_block(const struct let_decode_block &b, Sink &sink,
@@ -3679,15 +3737,52 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     }
 
     /* Pack per remote rank: each destination's encoded stream (record count, and size in stream units)
-     * and its subtree headers. */
+     * and its subtree headers.  Streaming destinations keep kinds and payload split until flat_send
+     * assembly so let_stream_encoder_finish avoids a destination-wide memmove.  Preflight all 7 arena
+     * blocks collectively so an arena-tight rank returns LET_ARENA_SHORT cleanly before mymalloc hard-exits. */
+    {
+        const size_t meta_bytes =
+              gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(unsigned char *))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(unsigned char *))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(size_t))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(struct LETSubtreeHeader *))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int))
+            + gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
+        int meta_ok = gizmo_alloc_fits_this_rank(meta_bytes, 7) ? 1 : 0;
+        int meta_ok_all = 0;
+        MPI_Allreduce(&meta_ok, &meta_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(!meta_ok_all)
+        {
+            if(!meta_ok)
+            {
+                if(meta_bytes > FreeBytes)
+                {
+                    printf("LET pack: rank %d cannot allocate 7 send-metadata arrays (%g MB requested, %g MB arena free).\n",
+                           ThisTask, (double) meta_bytes / (1024.0 * 1024.0), (double) FreeBytes / (1024.0 * 1024.0));
+                }
+                else
+                {
+                    printf("LET pack: rank %d lacks 7 free arena block-table slots for send-metadata arrays (%g MB requested, %g MB arena free).\n",
+                           ThisTask, (double) meta_bytes / (1024.0 * 1024.0), (double) FreeBytes / (1024.0 * 1024.0));
+                }
+                fflush(stdout);
+            }
+            myfree(all_payloads);
+            return LET_ARENA_SHORT;
+        }
+    }
     unsigned char **send_per_rank = (unsigned char **) mymalloc("LET_send_perrank", NTask * sizeof(unsigned char *));
+    unsigned char **send_kinds_per_rank = (unsigned char **) mymalloc("LET_send_kinds", NTask * sizeof(unsigned char *));
+    size_t *send_payload_bytes = (size_t *) mymalloc("LET_send_paybytes", NTask * sizeof(size_t));
     struct LETSubtreeHeader **send_hdr_per_rank = (struct LETSubtreeHeader **) mymalloc("LET_send_hdr_perrank",
         NTask * sizeof(struct LETSubtreeHeader *));
     int *send_count     = (int *) mymalloc("LET_send_count",     NTask * sizeof(int));
     int *send_units     = (int *) mymalloc("LET_send_units",     NTask * sizeof(int));
     int *send_hdr_count = (int *) mymalloc("LET_send_hdr_count", NTask * sizeof(int));
     for(int r = 0; r < NTask; r++) {
-        send_per_rank[r] = NULL; send_count[r] = 0; send_units[r] = 0;
+        send_per_rank[r] = NULL; send_kinds_per_rank[r] = NULL; send_payload_bytes[r] = 0;
+        send_count[r] = 0; send_units[r] = 0;
         send_hdr_per_rank[r] = NULL; send_hdr_count[r] = 0;
     }
 
@@ -3735,10 +3830,19 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             g_let_leaf_cache.state = (unsigned char *) mymalloc("LET_leaf_cstate", (size_t) cache_npart * sizeof(unsigned char));
             g_let_leaf_cache.wire  = (struct LETNodeWire *) mymalloc("LET_leaf_cwire", (size_t) cache_npart * sizeof(struct LETNodeWire));
             g_let_leaf_cache.n     = cache_npart;
+            const int use_omp_lc = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart);
+            const size_t lc_chunk = 65536;
+            const size_t lc_nchunks = ((size_t) cache_npart + lc_chunk - 1) / lc_chunk;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart))
+#pragma omp parallel for schedule(static) if(use_omp_lc)
 #endif
-            for(int p = 0; p < cache_npart; p++) {g_let_leaf_cache.state[p] = 0;}
+            for(size_t ci = 0; ci < lc_nchunks; ci++)
+            {
+                const size_t lo = ci * lc_chunk;
+                const size_t hi = (lo + lc_chunk < (size_t) cache_npart) ? (lo + lc_chunk) : (size_t) cache_npart;
+                memset(g_let_leaf_cache.state + lo, 0, hi - lo);
+            }
+            (void) use_omp_lc;
             leaf_cache_alloc = 1;
         }
 #if TREE_LEAF_BUCKET_SIZE > 1
@@ -3759,10 +3863,19 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             g_let_bucket_cache.n_part    = cache_npart;
             g_let_bucket_cache.pool_cap  = bpool_cap;
             g_let_bucket_cache.pool_used = 0;
+            const int use_omp_bc = gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart);
+            const size_t bc_chunk = 16384;
+            const size_t bc_nchunks = ((size_t) cache_npart + bc_chunk - 1) / bc_chunk;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, cache_npart))
+#pragma omp parallel for schedule(static) if(use_omp_bc)
 #endif
-            for(int p = 0; p < cache_npart; p++) {g_let_bucket_cache.slot[p] = -1;}
+            for(size_t ci = 0; ci < bc_nchunks; ci++)
+            {
+                const size_t lo = ci * bc_chunk;
+                const size_t hi = (lo + bc_chunk < (size_t) cache_npart) ? (lo + bc_chunk) : (size_t) cache_npart;
+                memset(g_let_bucket_cache.slot + lo, 0xFF, (hi - lo) * sizeof(int));
+            }
+            (void) use_omp_bc;
             bucket_cache_alloc = 1;
         }
 #endif
@@ -3791,8 +3904,10 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
     const int par_dest = (n_workers > 1 && NTask > 2) ? 1 : 0;
 #ifdef _OPENMP
     static std::vector<int> g_last_send_count;
+    static std::vector<size_t> g_last_send_payload_bytes;
     std::vector<int> dest_order;
     std::vector<unsigned char> heavy_done;
+    const int have_pay_hist = (par_dest && (int) g_last_send_count.size() == NTask && (int) g_last_send_payload_bytes.size() == NTask) ? 1 : 0;
     if(par_dest)
     {
         const int have_hist = ((int) g_last_send_count.size() == NTask) ? 1 : 0;
@@ -3906,16 +4021,42 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
             {
                 struct let_stream_encoder enc = {0, 0, let_wire_record_bytes(LET_WIRE_KIND_FULL),
                                                        let_wire_record_bytes(LET_WIRE_KIND_LEAF)};
+#ifdef _OPENMP
+                /* Best-effort history pre-reservation from prior build to eliminate ~9x geometric
+                 * realloc doublings per destination; a failed pre-reserve falls back silently. */
+                if(have_pay_hist && g_last_send_count[(size_t) r] > 0)
+                {
+                    const size_t prev_k = (size_t) g_last_send_count[(size_t) r];
+                    const size_t want_k = prev_k + (prev_k >> 3) + 64;
+                    if(pk->wire_kinds_cap < want_k)
+                    {
+                        unsigned char *nk = (unsigned char *) realloc(pk->wire_kinds, want_k);
+                        if(nk) {let_wire_note_delta(pk, (long long)(want_k - pk->wire_kinds_cap)); pk->wire_kinds = nk; pk->wire_kinds_cap = want_k;}
+                    }
+                    const size_t prev_p = g_last_send_payload_bytes[(size_t) r];
+                    if(prev_p > 0)
+                    {
+                        const size_t want_p = prev_p + (prev_p >> 3) + 4096;
+                        if(pk->wire_payload_cap < want_p)
+                        {
+                            unsigned char *np = (unsigned char *) realloc(pk->wire_payload, want_p);
+                            if(np) {let_wire_note_delta(pk, (long long)(want_p - pk->wire_payload_cap)); pk->wire_payload = np; pk->wire_payload_cap = want_p;}
+                        }
+                    }
+                }
+#endif
                 n = let_pack_topleaves(pk, own_topleaves.data(), 0, (int) own_topleaves.size(),
                                        &pk->scratch, &pk->scratch_cap,
                                        &send_hdr_per_rank[r], &hcap, &hcnt, &enc);
                 /* Finalize this destination's encoded stream; on any failure it ships nothing, like a failed pack. */
-                units = pk->pack_oom ? -1 : let_stream_encoder_finish(pk, &enc, &send_per_rank[r]);
+                units = pk->pack_oom ? -1 : let_stream_encoder_finish(pk, &enc, &send_kinds_per_rank[r], &send_per_rank[r], &send_payload_bytes[r]);
             }
         }
         if(units < 0)
         {
+            if(send_kinds_per_rank[r]) {free(send_kinds_per_rank[r]); send_kinds_per_rank[r] = NULL;}
             if(send_per_rank[r]) {free(send_per_rank[r]); send_per_rank[r] = NULL;}
+            send_payload_bytes[r] = 0;
             n = 0; hcnt = 0;
         }
         send_count[r] = n;
@@ -3925,8 +4066,12 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
 #ifdef _OPENMP
     if(par_dest)
     {
-        try {g_last_send_count.assign(send_count, send_count + NTask);}
-        catch(const std::bad_alloc &) {g_last_send_count.clear();}
+        try
+        {
+            g_last_send_count.assign(send_count, send_count + NTask);
+            g_last_send_payload_bytes.assign(send_payload_bytes, send_payload_bytes + NTask);
+        }
+        catch(const std::bad_alloc &) {g_last_send_count.clear(); g_last_send_payload_bytes.clear();}
     }
 #endif
     }
@@ -4015,21 +4160,25 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         }
     }
 
-    let_exchange_status_t exch_status = let_exchange_nodes(send_per_rank, send_count, send_units,
+    let_exchange_status_t exch_status = let_exchange_nodes_impl(send_per_rank, send_kinds_per_rank, send_payload_bytes,
+                       send_count, send_units,
                        send_hdr_per_rank, send_hdr_count, foreign_needed_out);
 
     /* Free per-rank send buffers (allocated via realloc, not mymalloc) */
     for(int r = 0; r < NTask; r++) {
+        if(send_kinds_per_rank[r]) free(send_kinds_per_rank[r]);
         if(send_per_rank[r]) free(send_per_rank[r]);
         if(send_hdr_per_rank[r]) free(send_hdr_per_rank[r]);
     }
     gizmo_let_wire_reset();   /* all wire+hdr buffers for this exchange are freed; zero the running total (high-water kept) */
 
-    /* Cleanup */
+    /* Cleanup (strict LIFO myfree order) */
     myfree(send_hdr_count);
     myfree(send_units);
     myfree(send_count);
     myfree(send_hdr_per_rank);
+    myfree(send_payload_bytes);
+    myfree(send_kinds_per_rank);
     myfree(send_per_rank);
     myfree(all_payloads);
     /* Worst-status wins: a send-buffer malloc failure (g_let_pack_oom) is not

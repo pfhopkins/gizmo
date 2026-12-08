@@ -33,6 +33,7 @@
 #endif
 
 #include <vector>
+#include <algorithm>
 #include <set>
 #include <array>
 #include "../mesh/gpu_neighbor_list.h"
@@ -1711,54 +1712,262 @@ int merge_particles_ij(int i, int j, double target_share)
 static inline void rearrange_set_node_nextnode(int no, int v){ Nodes[no].u.d.nextnode = v; gpu_set_soa_nextnode(no, v); }
 static inline void rearrange_set_node_sibling (int no, int v){ Nodes[no].u.d.sibling  = v; gpu_set_soa_sibling (no, v); }
 
-void swap_treewalk_pointers(int i, int j){
-    source_reach_map_swap_slots(i, j);
-    let_note_particle_slots_rearranged();
-    // walk the tree and any time we see a nextnode or sibling set to i, swap it to j and vice versa
-    int no, next, pre_sibling_i=-1, pre_sibling_j=-1, previous_node_i, previous_node_j;
-    no = All.TreeNodeIndexBase;
+namespace {
 
-    while(no >= 0){ // walk the whole tree, starting from the root node (=All.TreeNodeIndexBase)
-        if(no >= All.TreeParticleSlots && no < All.TreeNodeIndexBase) {
-            /* No valid object lives between the particle slots and the node index base: malformed tree. */
-            endrun(90001024); break;}
-        if(no < All.TreeParticleSlots) { // we got a particle
-            next=Nextnode[no];
-            if(no != i && no != j){ // don't mess with Nextnodes if looking at i or j - handle that separately
-                if(next == i) {Nextnode[no] = j; previous_node_i = no;}
-                else if(next == j) { Nextnode[no] = i; previous_node_j = no;}
-            }
-            no = next;
-        } else if(no < All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes)  { // we have a local or foreign tree node (LET)
-            next = Nodes[no].u.d.nextnode;
-            if(next == i) { previous_node_i = no; rearrange_set_node_nextnode(no, j);}
-            else if(next == j) { previous_node_j = no; rearrange_set_node_nextnode(no, i);}
-            if(Nodes[no].u.d.sibling == i) {rearrange_set_node_sibling(no, j); pre_sibling_i = no;}
-            else if(Nodes[no].u.d.sibling == j) { rearrange_set_node_sibling(no, i); pre_sibling_j = no;}
-            no = next;
-        } else { // pseudoparticle (index shifted up by MaxForeignNodes)
-            int pseudo_idx = All.TreeParticleSlots + (no - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes);
-            next = Nextnode[pseudo_idx];
-            if(next==i) {Nextnode[pseudo_idx] = j;}
-            else if(next == j) {Nextnode[pseudo_idx] = i;}
-            no = next;
+/* Batched standing-tree walk-pointer repair for MAINTAIN_TREE_IN_REARRANGE.
+ *
+ * The legacy swap_treewalk_pointers / remove_particle_from_treewalk chased the
+ * full linked list from the root once per particle move/deletion (O(N_tree)
+ * pointer-chasing serial work per op, costing 2-7 s per sink spawn on firebig).
+ *
+ * This batch composes any sequence of swap(a, b) and remove(r) operations into
+ * a sparse target-value map F(old) -> new plus exact per-slot Nextnode values
+ * next_cur[x] for every touched particle slot x in S, keeping Father[] and
+ * source_reach_map updated immediately.  On flush(), one OpenMP linear pass
+ * over Nextnode[0..part_scan_end), pseudo-particle Nextnode[TreeParticleSlots..
+ * TreeParticleSlots+NTopleaves), local Nodes_base[0..Numnodestree), and foreign
+ * Nodes_base[MaxNodes..MaxNodes+Numforeignnodes) applies F(v) with a fast
+ * [min_k, max_k] reject (touching only the few matching entries), then writes
+ * back Nextnode[x] = next_cur[x] for x in S. */
+struct TreeRearrangeBatch {
+    struct SlotEntry {
+        int slot;
+        int map_val;   /* F(slot): current target for any original pointer equal to `slot` */
+        int next_cur;  /* exact current Nextnode[slot] reflecting all ops recorded so far */
+    };
+    struct MapPair {
+        int key;
+        int val;
+    };
+
+    static constexpr size_t AUTO_FLUSH_SLOTS = 512;
+    int part_scan_end;
+    std::vector<SlotEntry> slots;
+
+    explicit TreeRearrangeBatch(int numpart_bound)
+    {
+        int cap = All.TreeParticleSlots;
+        if(numpart_bound < 0) {numpart_bound = 0;}
+        part_scan_end = (numpart_bound < cap) ? numpart_bound : cap;
+    }
+
+    int find_slot(int s) const
+    {
+        const int n = (int) slots.size();
+        for(int k = 0; k < n; k++) {if(slots[k].slot == s) {return k;}}
+        return -1;
+    }
+
+    int eval_map(int v) const
+    {
+        const int idx = find_slot(v);
+        return (idx >= 0) ? slots[idx].map_val : v;
+    }
+
+    int ensure_slot(int s)
+    {
+        int idx = find_slot(s);
+        if(idx >= 0) {return idx;}
+        SlotEntry e;
+        e.slot = s;
+        e.map_val = s;
+        e.next_cur = (Nextnode && s >= 0 && s < All.TreeParticleSlots) ? eval_map(Nextnode[s]) : -1;
+        slots.push_back(e);
+        if(s + 1 > part_scan_end && s + 1 <= All.TreeParticleSlots) {part_scan_end = s + 1;}
+        return (int) slots.size() - 1;
+    }
+
+    void swap(int a, int b)
+    {
+        if(a == b) {return;}
+        if(slots.size() >= AUTO_FLUSH_SLOTS) {flush();}
+        source_reach_map_swap_slots(a, b);
+        let_note_particle_slots_rearranged();
+        const int ia = ensure_slot(a);
+        const int ib = ensure_slot(b);
+        const int tmp_next = slots[ia].next_cur;
+        slots[ia].next_cur = slots[ib].next_cur;
+        slots[ib].next_cur = tmp_next;
+        if(Father) {
+            const int tmp_f = Father[a];
+            Father[a] = Father[b];
+            Father[b] = tmp_f;
+        }
+        const int n = (int) slots.size();
+        for(int k = 0; k < n; k++) {
+            if(slots[k].map_val == a) {slots[k].map_val = b;}
+            else if(slots[k].map_val == b) {slots[k].map_val = a;}
+            if(slots[k].next_cur == a) {slots[k].next_cur = b;}
+            else if(slots[k].next_cur == b) {slots[k].next_cur = a;}
         }
     }
 
-    if(Nextnode[i] == j){ // handle case if i->j
-        Nextnode[i] = Nextnode[j];
-        Nextnode[j] = i;
-    } else if (Nextnode[j] == i) { // if j->i
-        Nextnode[j] = Nextnode[i];
-        Nextnode[i] = j;
-    } else { // neither i->j nor j->i
-        no = Nextnode[i];
-        Nextnode[i] = Nextnode[j];
-        Nextnode[j] = no;
+    void remove(int r)
+    {
+        if(slots.size() >= AUTO_FLUSH_SLOTS) {flush();}
+        source_reach_map_clear_slot(r);
+        let_note_particle_slots_rearranged();
+        const int ir = ensure_slot(r);
+        const int repl = slots[ir].next_cur;
+        const int n = (int) slots.size();
+        for(int k = 0; k < n; k++) {
+            if(slots[k].map_val == r) {slots[k].map_val = repl;}
+            if(k != ir && slots[k].next_cur == r) {slots[k].next_cur = repl;}
+        }
     }
-    no = Father[i];
-    Father[i] = Father[j];
-    Father[j] = no;
+
+    static inline int lookup_active(int v, const MapPair *pairs, int npairs, int min_k, int max_k)
+    {
+        if(v < min_k || v > max_k) {return v;}
+        if(npairs <= 8) {
+            for(int k = 0; k < npairs; k++) {if(pairs[k].key == v) {return pairs[k].val;}}
+            return v;
+        }
+        int lo = 0, hi = npairs - 1;
+        while(lo <= hi) {
+            const int mid = (lo + hi) >> 1;
+            const int mk = pairs[mid].key;
+            if(mk == v) {return pairs[mid].val;}
+            if(mk < v) {lo = mid + 1;} else {hi = mid - 1;}
+        }
+        return v;
+    }
+
+    void flush()
+    {
+        if(slots.empty()) {return;}
+        if(!Nextnode || !Nodes_base) {slots.clear(); return;}
+
+        std::vector<MapPair> active;
+        active.reserve(slots.size());
+        for(size_t k = 0; k < slots.size(); k++) {
+            if(slots[k].map_val != slots[k].slot) {
+                active.push_back(MapPair{slots[k].slot, slots[k].map_val});
+            }
+        }
+
+        if(!active.empty()) {
+            std::sort(active.begin(), active.end(),
+                      [](const MapPair &x, const MapPair &y) {return x.key < y.key;});
+            const MapPair *pairs = active.data();
+            const int npairs = (int) active.size();
+            const int min_k = pairs[0].key;
+            const int max_k = pairs[npairs - 1].key;
+
+            const int p_end = part_scan_end;
+            const int pseudo_base = All.TreeParticleSlots;
+            const int n_pseudo = (NTopleaves > 0) ? NTopleaves : 0;
+            const int n_local = (Numnodestree > 0) ? Numnodestree : 0;
+            const int n_foreign = (Numforeignnodes > 0) ? Numforeignnodes : 0;
+            const int tree_base = All.TreeNodeIndexBase;
+            const int max_nodes = MaxNodes;
+            int *const next_arr = Nextnode;
+            struct NODE *const nodes_arr = Nodes_base;
+
+            if(npairs == 1) {
+                const int k0 = pairs[0].key, v0 = pairs[0].val;
+#ifdef _OPENMP
+                const int use_omp_p = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) p_end);
+                #pragma omp parallel for schedule(static) if(use_omp_p)
+#endif
+                for(int i = 0; i < p_end; i++) {
+                    if(next_arr[i] == k0) {next_arr[i] = v0;}
+                }
+                for(int i = 0; i < n_pseudo; i++) {
+                    if(DomainTask[i] == ThisTask) {continue;}
+                    if(next_arr[pseudo_base + i] == k0) {next_arr[pseudo_base + i] = v0;}
+                }
+#ifdef _OPENMP
+                const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
+                #pragma omp parallel for schedule(static) if(use_omp_n)
+#endif
+                for(int kk = 0; kk < n_local + n_foreign; kk++) {
+                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
+                    if(nodes_arr[idx].u.d.nextnode == k0) {rearrange_set_node_nextnode(tree_base + idx, v0);}
+                    if(nodes_arr[idx].u.d.sibling  == k0) {rearrange_set_node_sibling (tree_base + idx, v0);}
+                }
+            } else if(npairs == 2) {
+                const int k0 = pairs[0].key, v0 = pairs[0].val;
+                const int k1 = pairs[1].key, v1 = pairs[1].val;
+#ifdef _OPENMP
+                const int use_omp_p = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) p_end);
+                #pragma omp parallel for schedule(static) if(use_omp_p)
+#endif
+                for(int i = 0; i < p_end; i++) {
+                    const int v = next_arr[i];
+                    if(v == k0) {next_arr[i] = v0;}
+                    else if(v == k1) {next_arr[i] = v1;}
+                }
+                for(int i = 0; i < n_pseudo; i++) {
+                    if(DomainTask[i] == ThisTask) {continue;}
+                    const int v = next_arr[pseudo_base + i];
+                    if(v == k0) {next_arr[pseudo_base + i] = v0;}
+                    else if(v == k1) {next_arr[pseudo_base + i] = v1;}
+                }
+#ifdef _OPENMP
+                const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
+                #pragma omp parallel for schedule(static) if(use_omp_n)
+#endif
+                for(int kk = 0; kk < n_local + n_foreign; kk++) {
+                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
+                    const int vn = nodes_arr[idx].u.d.nextnode;
+                    if(vn == k0) {rearrange_set_node_nextnode(tree_base + idx, v0);}
+                    else if(vn == k1) {rearrange_set_node_nextnode(tree_base + idx, v1);}
+                    const int vs = nodes_arr[idx].u.d.sibling;
+                    if(vs == k0) {rearrange_set_node_sibling(tree_base + idx, v0);}
+                    else if(vs == k1) {rearrange_set_node_sibling(tree_base + idx, v1);}
+                }
+            } else {
+#ifdef _OPENMP
+                const int use_omp_p = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) p_end);
+                #pragma omp parallel for schedule(static) if(use_omp_p)
+#endif
+                for(int i = 0; i < p_end; i++) {
+                    const int v = next_arr[i];
+                    const int nv = lookup_active(v, pairs, npairs, min_k, max_k);
+                    if(nv != v) {next_arr[i] = nv;}
+                }
+                for(int i = 0; i < n_pseudo; i++) {
+                    if(DomainTask[i] == ThisTask) {continue;}
+                    const int v = next_arr[pseudo_base + i];
+                    const int nv = lookup_active(v, pairs, npairs, min_k, max_k);
+                    if(nv != v) {next_arr[pseudo_base + i] = nv;}
+                }
+#ifdef _OPENMP
+                const int use_omp_n = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long)(n_local + n_foreign));
+                #pragma omp parallel for schedule(static) if(use_omp_n)
+#endif
+                for(int kk = 0; kk < n_local + n_foreign; kk++) {
+                    const int idx = (kk < n_local) ? kk : (max_nodes + (kk - n_local));
+                    const int vn = nodes_arr[idx].u.d.nextnode;
+                    const int nvn = lookup_active(vn, pairs, npairs, min_k, max_k);
+                    if(nvn != vn) {rearrange_set_node_nextnode(tree_base + idx, nvn);}
+                    const int vs = nodes_arr[idx].u.d.sibling;
+                    const int nvs = lookup_active(vs, pairs, npairs, min_k, max_k);
+                    if(nvs != vs) {rearrange_set_node_sibling(tree_base + idx, nvs);}
+                }
+            }
+        }
+
+        /* Publish exact Nextnode[slot] for every touched particle slot (superseding any scan rewrite). */
+        for(size_t k = 0; k < slots.size(); k++) {
+            const int s = slots[k].slot;
+            if(s >= 0 && s < All.TreeParticleSlots) {Nextnode[s] = slots[k].next_cur;}
+        }
+        slots.clear();
+    }
+};
+
+} /* anonymous namespace */
+
+void swap_treewalk_pointers(int i, int j){
+    if(i == j) {return;}
+    int bound = NumPart;
+    if(i + 1 > bound) {bound = i + 1;}
+    if(j + 1 > bound) {bound = j + 1;}
+    TreeRearrangeBatch batch(bound);
+    batch.swap(i, j);
+    batch.flush();
 }
 
 
@@ -1766,30 +1975,11 @@ void swap_treewalk_pointers(int i, int j){
   This routine deletes a particle from the linked list for the treewalk, preserving the lists's integrity. This must be run if you are deleting particles but don't want to do a while treebuild after. - MYG
 */
 void remove_particle_from_treewalk(int i){
-    source_reach_map_clear_slot(i);
-    let_note_particle_slots_rearranged();
-    int no, next;
-    long iter = 0, iter_max = (long)All.TreeParticleSlots + MaxNodes + MaxForeignNodes + 1; // defensive bound: a valid chain visits each slot at most once
-    no = All.TreeNodeIndexBase;
-    while(no >= 0){ // walk the tree to find anything that might point to i and redirect it to i's nextnode
-        if(no >= All.TreeParticleSlots && no < All.TreeNodeIndexBase) {endrun(90001024); break;} /* gap: malformed tree */
-        if(no < All.TreeParticleSlots){
-            next = Nextnode[no];
-            if(Nextnode[no] == i) {Nextnode[no] = Nextnode[i];}
-        } else if (no < All.TreeNodeIndexBase + MaxNodes + MaxForeignNodes){ // local or foreign tree node (LET; must match swap_treewalk_pointers)
-            next = Nodes[no].u.d.nextnode;
-            if(next == i) {rearrange_set_node_nextnode(no, Nextnode[i]);}
-            if(Nodes[no].u.d.sibling == i) {rearrange_set_node_sibling(no, Nextnode[i]);}
-        } else { // pseudoparticle (index shifted up by MaxForeignNodes)
-            next = Nextnode[All.TreeParticleSlots + (no - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)];
-            if(next == i) {Nextnode[All.TreeParticleSlots + (no - All.TreeNodeIndexBase - MaxNodes - MaxForeignNodes)] = Nextnode[i];}
-        }
-        no = next;
-        if(++iter > iter_max){ // corrupt/cyclic chain: stop gracefully instead of hanging forever
-            printf("WARNING: remove_particle_from_treewalk(i=%d) aborted after %ld iters (no=%d) -- possible tree-chain cycle\n", i, iter, no);
-            break;
-        }
-    }
+    int bound = NumPart;
+    if(i + 1 > bound) {bound = i + 1;}
+    TreeRearrangeBatch batch(bound);
+    batch.remove(i);
+    batch.flush();
 }
 
 /*! This is an important routine used throughout -- any time particle masses are variable OR particles can
@@ -1868,6 +2058,8 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     if(NumPart <= N_gas) {do_loop_check=0;}
     if(N_gas <= 0) {do_loop_check=0;}
 
+    TreeRearrangeBatch tree_batch(NumPart);
+
     /* if more gas than stars, need to be sure the block ordering is correct (gas first, then stars) */
     if(do_loop_check)
     {
@@ -1888,7 +2080,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 gascellsave = CellP[i];
                 CellP[i] = CellP[j];
                 CellP[j] = gascellsave;  /* have the gas particle take its gas/fluid cell pointer with it */
-                if(repair_walk_links) {swap_treewalk_pointers(i,j);}
+                if(repair_walk_links) {tree_batch.swap(i, j);}
                 else {force_tree_swap_attachment_slots(i,j);}   /* the parent follows the particle */
 #ifdef CHIMES /* swap chimes-specific 'gasvars' structure which is separate from the default code gas cell structure */
                 gasVarsSave = ChimesGasVars[i]; ChimesGasVars[i] = ChimesGasVars[j]; ChimesGasVars[j] = gasVarsSave;
@@ -1906,9 +2098,25 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
     count_gaselim = 0;
     count_sink_elim = 0;
     /* loop over entire block looking for things with zero mass, which need to be eliminated.
-       compact against local counters, then publish NumPart/N_gas once after the loop. */
+       Fast parallel pre-scan skips the serial scan completely when no particle needs elimination
+       (common case on lightweight domain decompositions: 80 ms -> ~2 ms). */
     int numpart_local = NumPart, ngas_local = N_gas;
-    for(i = 0; i < numpart_local; i++)
+    int first_bad = numpart_local;
+#ifdef _OPENMP
+    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) numpart_local))
+    {
+#pragma omp parallel for schedule(static) reduction(min:first_bad)
+        for(int k = 0; k < numpart_local; k++)
+        {
+            if(P[k].Mass <= 0 || !isfinite(P[k].Mass)) {if(k < first_bad) {first_bad = k;}}
+        }
+    }
+    else
+#endif
+    {
+        first_bad = 0;
+    }
+    for(i = first_bad; i < numpart_local; i++)
         if(P[i].Mass <= 0 || !isfinite(P[i].Mass))
         {
             P[i].Mass = 0; if(P[i].Type==0) {CellP[i].Mass = P[i].Mass;}
@@ -1921,7 +2129,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 
                 P[i] = P[ngas_local - 1];
                 CellP[i] = CellP[ngas_local - 1];
-                if(repair_walk_links) {swap_treewalk_pointers(i, ngas_local-1);}
+                if(repair_walk_links) {tree_batch.swap(i, ngas_local - 1);}
                 else {force_tree_swap_attachment_slots(i, ngas_local-1);}
                 /* swap with properties of last gas particle (i-- below will force a check of this so its ok) */
 #ifdef CHIMES
@@ -1931,7 +2139,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
 #endif
 
                 P[ngas_local - 1] = P[numpart_local - 1]; /* redirect the final gas pointer to go to the final particle (BH) */
-                if(repair_walk_links) {swap_treewalk_pointers(ngas_local - 1, numpart_local-1); remove_particle_from_treewalk(numpart_local - 1);}
+                if(repair_walk_links) {tree_batch.swap(ngas_local - 1, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(ngas_local - 1, numpart_local-1);}
                 ngas_local--; /* shorten the total N_gas count */
                 count_gaselim++; /* record that a BH was eliminated */
@@ -1942,7 +2150,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
                 P[i] = P[numpart_local - 1]; /* re-directs pointer for this particle to pointer at final particle -- so we
                                         swap the two; note that ordering -does not- matter among the non-fluid/gas cells
                                         so its fine if this mixes up the list ordering of different particle types */
-                if(repair_walk_links) {swap_treewalk_pointers(i, numpart_local - 1); remove_particle_from_treewalk(numpart_local - 1);}
+                if(repair_walk_links) {tree_batch.swap(i, numpart_local - 1); tree_batch.remove(numpart_local - 1);}
                 else {force_tree_swap_attachment_slots(i, numpart_local - 1);}
             }
 
@@ -1950,6 +2158,7 @@ void rearrange_particle_sequence(int tree_rebuilt_before_next_walk)
             i--;
             count_elim++;
         }
+    if(repair_walk_links) {tree_batch.flush();}
     NumPart = numpart_local; N_gas = ngas_local; /* publish compacted counts once */
 
     {
