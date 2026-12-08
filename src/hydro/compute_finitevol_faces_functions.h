@@ -43,11 +43,11 @@ double kernel_gradient_face_area(const KernelT &kernel, double wt_i, double wt_j
     return face_kernel;
 }
 
-template <typename LocalT, typename KernelT>
+template <typename LocalT, typename CellJ, typename KernelT>
 KOKKOS_INLINE_FUNCTION
 void compute_finitevol_faces(
     const LocalT &local,
-    const struct gas_cell_data &CPj,
+    const CellJ &CPj,
     const KernelT &kernel,
     double rinv,
     double r2,

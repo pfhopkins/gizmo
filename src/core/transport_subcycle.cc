@@ -24,7 +24,9 @@ extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                int, int *, int, int64_t *, int *, int64_t, void *, int, double *,
                                struct transport_substep_pair_geom *, int64_t, struct transport_level_rows,
                                int);
-extern void hydro_substep_dev_cache_acquire(int, int, long long, int, const int *, const int64_t *, const int *, int64_t, size_t);
+extern void hydro_substep_dev_cache_acquire(int, int, long long, int, int64_t, int, const int *, const int64_t *, const int *, int64_t, size_t);
+extern int  hydro_substep_dev_cache_can_run_first_compact(int, int64_t);
+extern int  hydro_substep_dev_cache_pack_first(struct particle_data *, struct gas_cell_data *, int, int, int);
 extern void hydro_substep_dev_cache_sync_cells(struct particle_data *, struct gas_cell_data *,
                                                int, int, int, const int *, int, int,
                                                int, const int *, int, int, int);
@@ -486,6 +488,7 @@ static void transport_substep_cache_acquire(void)
     (void)n_pairs_later; (void)staging_overflow; (void)substep_staging; (void)prior_cache_bytes;
 
 #ifdef HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN
+    if(All.Transport_Subcycle_N > 1) {
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
     {
         const size_t max_pairs_geom = max_sz / sizeof(struct transport_substep_pair_geom);
@@ -529,10 +532,11 @@ static void transport_substep_cache_acquire(void)
         }
     }
 #endif
+    }
 #endif
 
 #ifdef TRANSPORT_GRADIENTS_DIRECT_FASTPATH
-    {
+    if(All.Transport_Subcycle_N > 1) {
         const size_t max_pairs_w = max_sz / sizeof(struct transport_grad_pair_weight);
         int overflow = (staging_overflow || n_pairs_later < 0 || (size_t)n_pairs_later > max_pairs_w) ? 1 : 0;
         const size_t nbytes = overflow ? 0 : ((size_t)n_pairs_later * sizeof(struct transport_grad_pair_weight));
@@ -569,6 +573,7 @@ static void transport_substep_cache_acquire(void)
     {
         const int n_slots = IMAX(NumPart, ghost_get_num_local() + ghost_get_num_ghosts());
         hydro_substep_dev_cache_acquire(n_slots, ghost_get_num_ghosts(), total_later_rows,
+                                        gizmo_sym_num_active, gizmo_sym_neighbor_list.total_pairs,
                                         n_rows_later,
                                         gizmo_sym_active_indices,
                                         gizmo_sym_neighbor_list.offsets,
@@ -889,7 +894,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     later_ok = 1;
 #endif
 #if defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) || defined(TRANSPORT_GRADIENTS_DIRECT_FASTPATH)
-    if(transport_sub == 0 && All.Transport_Subcycle_N > 1) {transport_substep_cache_acquire();}
+    if(transport_sub == 0) {transport_substep_cache_acquire();}
 #endif
     if(transport_sub == 0) {cpu_charge(CPU_TRANSPORT_FLUX1, measure_time());}   /* the pair signal-speed store the later sub-steps read */
     int refreshed = GHOST_REFRESH_OK;
@@ -969,11 +974,17 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     if(transport_sub > 0 && later_ok) {substep_mode = HYDRO_PAIR_SUBSTEP_LATER;}
     else if(transport_sub > 0) {hydro_substep_dev_cache_release();}
 #ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
-    const int direct_later_out = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && g_substep_geom_active && csr_pairs_now <= g_substep_geom_pairs) ? 1 : 0;
+    int direct_substep_out = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER && g_substep_geom_active && csr_pairs_now <= g_substep_geom_pairs) ? 1 : 0;
 #else
-    const int direct_later_out = 0;
+    int direct_substep_out = 0;
 #endif
-    if(!direct_later_out) {
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && n_rows_now > 0
+       && hydro_substep_dev_cache_can_run_first_compact(n_rows_now, csr_pairs_now)) {
+        if(hydro_substep_dev_cache_pack_first(P, CellP, N_gas, ghost_get_num_local(), ghost_get_num_ghosts())) {
+            direct_substep_out = 1;
+        }
+    }
+    if(!direct_substep_out) {
         transport_flux_initial_operations(n_rows_now);
     }
     (void)n_rows_grad;
@@ -981,10 +992,10 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
     /* GPU/neighbor-list path: reuse the hydro GPU kernel with the symmetric CSR list.
        The hydro kernel computes face geometry + RT fluxes (via rt_diffusion_explicit.h);
        we scatter only the RT output fields and discard the hydro force outputs.
-       On cached later sub-steps (direct_later_out=1), the kernel writes transport Dt_*
+       On compact HBM sub-steps (direct_substep_out=1), the kernel writes transport Dt_*
        directly into CellP[ii] (skipping hydro_out alloc/copy and serial scatter loops). */
     {
-        struct hydro_data_out *hydro_out = direct_later_out
+        struct hydro_data_out *hydro_out = direct_substep_out
             ? NULL
             : (struct hydro_data_out *) mymalloc("transport_hydro_out",
                 (n_rows_now > 0 ? n_rows_now : 1) * sizeof(struct hydro_data_out));
@@ -1021,7 +1032,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                                gizmo_sym_active_indices, n_grad_dirty, n_rows_now,
                                                gh_filt_ok, gh_strides, gh_stride_len, gh_s_a, gh_s_b);
         }
-        if(transport_sub == 0 || n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
+        if(n_rows_now > 0) {   /* nothing to evaluate on a rank with no updating cell (no collectives inside) */
             hydro_evaluate_gpu(P, CellP, NumPart,
                                gizmo_sym_active_indices, n_rows_now,
                                gizmo_sym_neighbor_list.offsets,
@@ -1030,11 +1041,11 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
                                (void *)hydro_out, substep_mode, g_substep_vsig,
                                g_substep_geom_active ? g_substep_geom : NULL,
                                g_substep_geom_active ? g_substep_geom_pairs : 0,
-                               levels_now, direct_later_out);
+                               levels_now, direct_substep_out);
         }
         if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST) {ghost_writeback_end_bundle(transport_substep_ghost_writeback_bundle_ptr());}
 
-        if(!direct_later_out) {
+        if(!direct_substep_out) {
             /* Scatter only the transport (RT and cosmic-ray) rate outputs; discard the hydro forces */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
@@ -1080,7 +1091,7 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
        the work terms must be re-added so each sub-step's kick includes them.
        (Already fused into the direct writeback when direct_later_out=1.) */
 #if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_ENERGY)
-    if(!direct_later_out) {
+    if(!direct_substep_out) {
 #ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_rows_now))
