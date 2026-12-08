@@ -26,11 +26,11 @@
 #include "../core/timestep_functions.h"
 #include "../mesh/kernel.h"
 #include "../gravity/ags_functions.h"
-#include "grain_helper_functions.h"
-#include "grain_physics_functions.h"
 #ifdef DO_FLUID_DRAG_CALCULATION_WITHBFIELDS
 #include "grain_charge_functions.h"
 #endif
+#include "grain_helper_functions.h"
+#include "grain_physics_functions.h"
 #ifdef CBE_INTEGRATOR_DUST
 #include "../sidm/cbe_integrator_functions.h"
 #endif
@@ -182,6 +182,13 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
                     pp[idx].CBE_basis_moments[b][m]*=scale;
                     pp[idx].CBE_basis_moments_pred[b][m]*=scale;
                 }
+#if defined(GRAIN_BACKREACTION) && (GRAIN_EVOLUTION & (32|64))
+            for(int k=0;k<NUMDIMS;k++) {
+                const double delta_p_evolution=(scale-1)*dust_momentum_after[k];
+                pp[idx].dp[k]+=delta_p_evolution;
+                pp[idx].Grain_DeltaMomentum[k]+=delta_p_evolution;
+            }
+#endif
         }
 #endif
         return;

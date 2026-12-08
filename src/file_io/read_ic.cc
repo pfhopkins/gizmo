@@ -593,6 +593,13 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+        case IO_GRAIN_COMPOSITION:
+#ifdef GRAIN_EVOLUTION
+            for(n = 0; n < pc; n++)
+                for(k = 0; k < GRAIN_NUM_SPECIES; k++) P[offset + n].Composition[k] = *fp++;
+#endif
+            break;
+
         case IO_GRAINTYPE:
 #if defined(PIC_MHD)
             for(n = 0; n < pc; n++) {P[offset + n].MHD_PIC_SubType = *ip_int++;}
@@ -1593,6 +1600,9 @@ int read_file(char *fname, int readTask, int lastTask)
 #endif
 #if defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
                    && blocknr != IO_GRAINSIZE
+#ifdef GRAIN_EVOLUTION
+                   && blocknr != IO_GRAIN_COMPOSITION
+#endif
 #endif
 #ifdef HYDRO_MULTIFLUID
                    && blocknr != IO_FLUIDTYPE

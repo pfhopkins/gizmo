@@ -284,7 +284,12 @@
 #endif
 #endif
 #if defined(CBE_INTEGRATOR_OWN_MESH) && defined(CBE_INTEGRATOR_WITHGRADIENTS) && !defined(CBE_INTEGRATOR_RAD_OWN_MESH) && !defined(DM_SIDM)
+/* RAD_OWN is excluded: its packet-gradient pass runs between the massive
+ * gradients and AGSForce, and its ghost import would renumber the corridor pool. */
 #define CBE_NEIGHBOUR_CORRIDOR /* CBEGrad's two passes and AGSForce share one ghost import and one neighbour list per subgroup (sidm/cbe_integrator_gradients.cc); SIDM types never carry CBE, so a DM_SIDM build keeps the separate searches */
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && defined(RT_SOURCE_INJECTION) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
+#define RT_INJECT_PHOTONS_DISCRETELY
 #endif
 /* CBE collision operators: each can be given a different numerical code to check against in the subroutines employing them */
 #define CBE_COLLISION_MODEL_BGK_ISOTROPIC 1 /* isotropic elastic hard-sphere relaxation to Maxwellian (BGK) */
@@ -313,7 +318,7 @@
 #define CBE_INTEGRATOR_NMOMENTS 10  /* 10 non-trivial moments [0th/norm, 3-mom, 6-symm-tensor] */
 #endif
 #else
-#define CBE_INTEGRATOR_NMOMENTS (BOX_SPATIAL_DIMENSION + 1)
+#define CBE_INTEGRATOR_NMOMENTS (NUMDIMS + 1)
 #endif
 #define CBE_COST_TRACE_W2   1
 #define CBE_ASSIGN_GREEDY   0

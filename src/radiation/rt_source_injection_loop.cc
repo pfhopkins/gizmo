@@ -352,7 +352,7 @@ memcpy(x.s,P[j].CBE_Rad_IR_S,sizeof(x.s));memcpy(x.sp,P[j].CBE_Rad_IR_S_pred,siz
 #endif
 }
 static void snapshot(void *v,int ng,int nl){Ctx*c=(Ctx*)v;if(ng<=0)return;c->snap=(State*)malloc((size_t)ng*sizeof(State));if(!c->snap){endrun(7733);return;}for(int g=0;g<ng;g++)load(nl+g,c->snap[g]);}
-static int changed(void *v,int g,int nl){State x;load(nl+g,x);return memcmp(&x,&((Ctx*)v)->snap[g],sizeof(x))!=0;}
+static int changed(void *v,int g,int nl){Ctx*c=(Ctx*)v;if(!c->snap)return 0;State x;load(nl+g,x);return memcmp(&x,&c->snap[g],sizeof(x))!=0;}
 static void pack(void *v,int g,int nl,void*out){Wire&w=*(Wire*)out;w.home=ghost_get_home_index()[g];State x;load(nl+g,x);const State&b=((Ctx*)v)->snap[g];MyFloat *d=(MyFloat*)&w.d,*p=(MyFloat*)&x,*q=(MyFloat*)&b;for(size_t k=0;k<sizeof(State)/sizeof(MyFloat);k++)d[k]=p[k]-q[k];}
 static void apply(void*,const void*in){const Wire&w=*(const Wire*)in;for(int f=0;f<N_RT_FREQ_BINS;f++)for(int m=0;m<CBE_INTEGRATOR_NBASIS;m++)for(int k=0;k<9;k++){P[w.home].CBE_Rad_moments[f][m][k]+=w.d.m[f][m][k];P[w.home].CBE_Rad_moments_pred[f][m][k]+=w.d.mp[f][m][k];}
 #ifdef RT_INFRARED
@@ -443,7 +443,8 @@ void rt_source_injection_run_loop(const int *active_src,
                                    int any_active_sink)
 {
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
-    if(!rt_source_injection_begin_touched_tracker()) return;
+    rt_source_injection_begin_touched_tracker();
+    gizmo_exit_bad_stop_if_requested("rt_source_injection:touched_tracker");
 #endif
     RtSrcInjectionSpec::Aux aux{};
     aux.host_locals     = host_locals;
@@ -470,7 +471,8 @@ void rt_source_injection_run_loop(const int *active_src,
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
     Kokkos::fence();
     const int n=*s_rt_n_touched_local_gas;
-    if(n<0 || n>s_rt_touched_capacity) { endrun(7733); return; }
+    if(n<0 || n>s_rt_touched_capacity) endrun(7733);
+    gizmo_exit_bad_stop_if_requested("rt_source_injection:touched_publish");
     for(int q=0;q<n;q++) { const int i=s_rt_touched_local_gas[q]; if(i>=0 && i<N_gas && P[i].Mass>0) cbe_rad_publish_bridge(i,P,CellP); }
 #endif
 }

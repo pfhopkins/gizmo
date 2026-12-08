@@ -105,17 +105,32 @@ static void grain_backrx_pair_kernel(
     if(gas_rho <= 0) return;
     double wt = -wk_i / gas_rho;
 
+    double Mass_j = (double)P[j].Mass;
+    double delta_gas_mass = 0;
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+    double delta_dust_mass = 0;
+    for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) delta_dust_mass += (double)local.Grain_DeltaVolatileMass[kv];
+    delta_gas_mass = wt * delta_dust_mass * Mass_j;
+#endif
+    const double Mass_j_new = Mass_j + delta_gas_mass;
+    if(!(Mass_j_new > 0)) return;
+
     double dv[3]; double dv2 = 0;
     for(int k = 0; k < 3; k++) {
-        dv[k] = wt * (double)local.Grain_DeltaMomentum[k];
+        const double delta_p_gas = Mass_j * wt * (double)local.Grain_DeltaMomentum[k];
+        dv[k] = (delta_p_gas - delta_gas_mass * (double)P[j].Vel[k]) / Mass_j_new;
         dv2 += dv[k] * dv[k];
     }
-    double Mass_j = (double)P[j].Mass;
     for(int k = 0; k < 3; k++) {
         Kokkos::atomic_add(&P[j].Vel[k],        (MyDouble)dv[k]);
-        Kokkos::atomic_add(&CellP[j].VelPred[k], (MyDouble)dv[k]);
-        Kokkos::atomic_add(&P[j].dp[k],         (MyFloat)(dv[k] * Mass_j));
+        const double dv_pred = (Mass_j * wt * (double)local.Grain_DeltaMomentum[k]
+                               - delta_gas_mass * (double)CellP[j].VelPred[k]) / Mass_j_new;
+        Kokkos::atomic_add(&CellP[j].VelPred[k], (MyDouble)dv_pred);
+        Kokkos::atomic_add(&P[j].dp[k],         (MyFloat)(Mass_j * wt * (double)local.Grain_DeltaMomentum[k]));
     }
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+    if(delta_gas_mass != 0) Kokkos::atomic_add(&P[j].Mass,(MyDouble)delta_gas_mass);
+#endif
 
     /* atomic minimum update on P[j].Grain_AccelTimeMin.
      * The CPU path reads prev, computes new = min(X, Y, prev), and writes if
@@ -125,14 +140,6 @@ static void grain_backrx_pair_kernel(
         2.0 * All.ErrTolIntAccuracy * pgsize * All.cf_atime * All.cf_atime / sqrt(dv2 + MIN_REAL_NUMBER),
         4.0 * (double)local.Grain_AccelTimeMin);
     Kokkos::atomic_min(&P[j].Grain_AccelTimeMin, (MyFloat)taccel_cand);
-
-#if defined(CBE_INTEGRATOR_DUST)
-    if(local.Grain_DeltaInternalEnergyDrag != 0) {
-        const double du=-wt*(double)local.Grain_DeltaInternalEnergyDrag;
-        Kokkos::atomic_add(&CellP[j].InternalEnergy,(MyDouble)du);
-        Kokkos::atomic_add(&CellP[j].InternalEnergyPred,(MyDouble)du);
-    }
-#endif
 
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
     /* Scatter COND/SUBL back-reaction. Same kernel weight `wt`
@@ -158,12 +165,26 @@ static void grain_backrx_pair_kernel(
      *
      * Both atomic-add to CellP[j] like the momentum scatter does. */
     for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) {
-        Kokkos::atomic_add(&CellP[j].VolatileSpecies[kv], (MyFloat)(wt * (double)local.Grain_DeltaVolatileMass[kv]));
+        const double delta_species_mass=Mass_j*wt*(double)local.Grain_DeltaVolatileMass[kv];
+        const double dx=(delta_species_mass-delta_gas_mass*(double)CellP[j].VolatileSpecies[kv])/Mass_j_new;
+        Kokkos::atomic_add(&CellP[j].VolatileSpecies[kv],(MyFloat)dx);
     }
-    if(local.Grain_DeltaInternalEnergyHeating != 0) {
-        double du = -wt * (double)local.Grain_DeltaInternalEnergyHeating;
-        Kokkos::atomic_add(&CellP[j].InternalEnergy,     (MyDouble)du);
-        Kokkos::atomic_add(&CellP[j].InternalEnergyPred, (MyDouble)du);
+#endif
+
+#if defined(CBE_INTEGRATOR_DUST) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64)))
+    double delta_internal_energy=0;
+#ifdef CBE_INTEGRATOR_DUST
+    delta_internal_energy+=(double)local.Grain_DeltaInternalEnergyDrag;
+#endif
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+    delta_internal_energy+=(double)local.Grain_DeltaInternalEnergyHeating;
+#endif
+    if(delta_internal_energy!=0 || delta_gas_mass!=0) {
+        const double delta_u_total=-Mass_j*wt*delta_internal_energy;
+        const double du=(delta_u_total-delta_gas_mass*(double)CellP[j].InternalEnergy)/Mass_j_new;
+        const double du_pred=(delta_u_total-delta_gas_mass*(double)CellP[j].InternalEnergyPred)/Mass_j_new;
+        Kokkos::atomic_add(&CellP[j].InternalEnergy,(MyDouble)du);
+        Kokkos::atomic_add(&CellP[j].InternalEnergyPred,(MyDouble)du_pred);
     }
 #endif
 }

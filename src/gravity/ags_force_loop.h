@@ -619,16 +619,9 @@ struct AgsForceSpec {
 #endif
     };
 
-    /* Aux is empty under the v5 corrective architecture — CBE gradients are
-     * persistent on P[i].Gradients_CBE_basis_moments and ghost-transported
-     * naturally by standard P[] import, so there is no scratch pointer to
-     * thread through here. Kept as the conventional empty struct so the
-     * Spec contract typedef remains satisfied. */
-    struct Aux {
-#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
-        CbeRadPacketScratch *cbe_rad_scratch;
-#endif
-    };
+    /* Host-only packet scratch is fetched when the DeviceContext is populated,
+     * after any Mode-A ghost import may have grown it. */
+    struct Aux {};
 
     static constexpr bool uses_ghost_write_detector = true;
     static constexpr bool uses_ghost_writeback      = true;
