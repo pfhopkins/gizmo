@@ -343,12 +343,10 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
      * -- are skipped. Restricted to GRAIN_PTYPES sources: Type==0 dust-fluid
      * sources will not be compatible in COND/SUBL/sputter */
     if(drag_eligible_source && (grain_subtype <= 2) && (dt > 0)) {
-#if defined(GRAIN_BACKREACTION) && (GRAIN_EVOLUTION & (32|64))
-        const double m0_evol = pp[idx].Mass;
-#endif
         grain_evolution_local_step(idx, pp, dt, vgas_mag);
 #if defined(GRAIN_BACKREACTION) && (GRAIN_EVOLUTION & (32|64))
-        const double dm_evol = pp[idx].Mass - m0_evol;
+        double dm_evol = 0;
+        for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) dm_evol += (double)pp[idx].Grain_DeltaVolatileMass[kv];
         if(dm_evol != 0) {
             for(int k = 0; k < 3; k++) {
                 const double dp_evol = dm_evol * pp[idx].Vel[k];
@@ -454,6 +452,9 @@ void grain_drag_evaluate(struct particle_data *P_host, struct gas_cell_data *Cel
         P_host[ii].Mass       = compact_P[j].Mass;
         P_host[ii].Grain_Size = compact_P[j].Grain_Size;
 #if (GRAIN_EVOLUTION & (32|64))
+#ifdef GRAIN_BACKREACTION
+        P_host[ii].dp = compact_P[j].dp;
+#endif
         for(int s = 0; s < GRAIN_NUM_SPECIES; s++) { P_host[ii].Composition[s] = compact_P[j].Composition[s]; }
         for(int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; kv++) { P_host[ii].Grain_DeltaVolatileMass[kv] = compact_P[j].Grain_DeltaVolatileMass[kv]; }
         P_host[ii].Grain_DeltaInternalEnergyHeating = compact_P[j].Grain_DeltaInternalEnergyHeating;
