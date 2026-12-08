@@ -28,6 +28,9 @@
    rt_kappa, rt_absorb_frac_albedo and rt_update_driftkick. Defined inline there
    so the device pass has a definition rather than an unresolvable extern call. */
 #include "../nuclear/nuclear_physics_functions.h"
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../sidm/cbe_integrator_functions.h"
+#endif
 
 /* Forward decl: rt_kappa is defined at ~L522, but called earlier in this
  * file from rt_eqm_dust_temp (under SINGLE_STAR_SINK_DYNAMICS + RADTRANSFER,
@@ -1099,6 +1102,9 @@ int check_if_absorbed_photons_can_be_reemitted_into_same_band(int kfreq)
 KOKKOS_INLINE_FUNCTION
 void rt_eddington_update_calculation(int j, struct particle_data *pp, struct gas_cell_data *cell)
 {
+#ifdef CBE_INTEGRATOR_RADIATION
+    (void)j; (void)pp; (void)cell; return;
+#endif
 #ifdef RT_OTVET
     return; /* eddington tensor is calculated elsewhere [in the gravity subroutine]: don't mess with it here! */
 #endif
@@ -1223,12 +1229,245 @@ void rt_apply_boundary_conditions(int i, struct particle_data *pp, struct gas_ce
 
 
 #ifdef RADTRANSFER
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_publish_bridge(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    (void)pp;
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+        double q[9]={0},qp[9]={0};
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) {
+            q[km]+=cell[i].CBE_Rad_moments[kf][kb][km]; qp[km]+=cell[i].CBE_Rad_moments_pred[kf][kb][km];
+        }
+        cell[i].Rad_E_gamma[kf]=q[0]; cell[i].Rad_E_gamma_Pred[kf]=qp[0];
+        for(int kd=0;kd<3;kd++) { cell[i].Rad_Flux[kf][kd]=C_LIGHT_CODE_REDUCED*q[1+kd]; cell[i].Rad_Flux_Pred[kf][kd]=C_LIGHT_CODE_REDUCED*qp[1+kd]; }
+        if(q[0]>0) {
+            cell[i].ET[kf][0][0]=q[4]/q[0]; cell[i].ET[kf][1][1]=q[5]/q[0]; cell[i].ET[kf][2][2]=1-cell[i].ET[kf][0][0]-cell[i].ET[kf][1][1];
+            cell[i].ET[kf][0][1]=cell[i].ET[kf][1][0]=q[6]/q[0]; cell[i].ET[kf][0][2]=cell[i].ET[kf][2][0]=q[7]/q[0]; cell[i].ET[kf][1][2]=cell[i].ET[kf][2][1]=q[8]/q[0];
+        } else {
+            for(int a=0;a<3;a++) for(int b=0;b<3;b++) cell[i].ET[kf][a][b]=(a==b)/3.0;
+        }
+    }
+#ifdef RT_INFRARED
+    double E=0,S=0; for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { E+=cell[i].CBE_Rad_moments[RT_FREQ_BIN_INFRARED][kb][0]; S+=cell[i].CBE_Rad_IR_S[kb]; }
+    if(S>0) cell[i].Radiation_Temperature=E/S;
+#endif
+}
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_apply_redshift(int i, double a_beg, double a_end, int mode,
+                                   struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(!(a_beg>0) || !(a_end>0) || a_beg==a_end) return;
+    const double redshift=a_beg/a_end;
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) {
+        if(mode==0) cell[i].CBE_Rad_moments[kf][kb][km]*=redshift;
+        else cell[i].CBE_Rad_moments_pred[kf][kb][km]*=redshift;
+    }
+    cbe_rad_publish_bridge(i,pp,cell);
+}
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_absorb_external_delta(int i, int kf, double dE, double T_em,
+                                          struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(dE>=0) {
+        int kb=0; double emin=cell[i].CBE_Rad_moments[kf][0][0];
+        for(int b=1;b<CBE_INTEGRATOR_NBASIS;b++) if(cell[i].CBE_Rad_moments[kf][b][0]<emin) { emin=cell[i].CBE_Rad_moments[kf][b][0]; kb=b; }
+        cell[i].CBE_Rad_moments[kf][kb][0]+=dE; cell[i].CBE_Rad_moments[kf][kb][4]+=dE/3; cell[i].CBE_Rad_moments[kf][kb][5]+=dE/3;
+#ifdef RT_INFRARED
+        if(kf==RT_FREQ_BIN_INFRARED && T_em>0) cell[i].CBE_Rad_IR_S[kb]+=dE/T_em;
+#endif
+    } else {
+        double E=0; for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) E+=cell[i].CBE_Rad_moments[kf][kb][0];
+        const double f=(E>0)?DMAX(0.0,1+dE/E):0;
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            for(int km=0;km<9;km++) cell[i].CBE_Rad_moments[kf][kb][km]*=f;
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) cell[i].CBE_Rad_IR_S[kb]*=f;
+#endif
+        }
+    }
+    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+        double row[9]; for(int km=0;km<9;km++) row[km]=cell[i].CBE_Rad_moments[kf][kb][km]; cbe_rad_repair_row(row);
+        for(int km=0;km<9;km++) cell[i].CBE_Rad_moments[kf][kb][km]=cell[i].CBE_Rad_moments_pred[kf][kb][km]=row[km];
+#ifdef RT_INFRARED
+        if(kf==RT_FREQ_BIN_INFRARED) cell[i].CBE_Rad_IR_S_pred[kb]=cell[i].CBE_Rad_IR_S[kb];
+#endif
+    }
+    cbe_rad_publish_bridge(i,pp,cell);
+}
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_material_update(int i, double dt, int mode, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(!(dt>0) || !(pp[i].Mass>0)) { cbe_rad_publish_bridge(i,pp,cell); return; }
+    const double rho=cell[i].Density*All.cf_a3inv;
+    double dM_rad[3]={0},vel0[3],vel1[3];
+    double donation[N_RT_FREQ_BINS]={0};
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+#ifdef RT_INFRARED
+        if(kf==RT_FREQ_BIN_INFRARED) continue;
+#endif
+        const double fabsorb=rt_absorb_frac_albedo(i,kf,pp,cell);
+        const double la=C_LIGHT_CODE_REDUCED*rho*cell[i].Rad_Kappa[kf]*fabsorb;
+        const double ls=C_LIGHT_CODE_REDUCED*rho*cell[i].Rad_Kappa[kf]*(1-fabsorb);
+        const double fa=exp(-DMAX(0.0,la*dt)),fs=exp(-DMAX(0.0,ls*dt));
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double row[9]; for(int km=0;km<9;km++) row[km]=(mode==0?cell[i].CBE_Rad_moments[kf][kb][km]:cell[i].CBE_Rad_moments_pred[kf][kb][km])+dt*cell[i].CBE_Rad_moments_dt[kf][kb][km];
+            const double oldE=row[0],oldM[3]={row[1],row[2],row[3]};
+            for(int km=0;km<9;km++) row[km]*=fa;
+            const int donation_bin=rt_get_donation_target_bin(kf);
+            if(donation_bin>=0) donation[donation_bin]+=DMAX(0.0,oldE-row[0]);
+            const double E=row[0];
+            for(int kd=0;kd<3;kd++) { const double Meq=(4.0/3.0)*E*(cell[i].VelPred[kd]/All.cf_atime)/C_LIGHT_CODE; row[1+kd]=Meq+(row[1+kd]-Meq)*fs; }
+            row[4]=E/3+(row[4]-E/3)*fs; row[5]=E/3+(row[5]-E/3)*fs; for(int km=6;km<9;km++) row[km]*=fs;
+            if(kb==0) {
+                const double emit=DMAX(0.0,cell[i].Rad_Je[kf]*dt); row[0]+=emit; row[4]+=emit/3; row[5]+=emit/3;
+                for(int kd=0;kd<3;kd++) row[1+kd]+=(4.0/3.0)*emit*(cell[i].VelPred[kd]/All.cf_atime)/C_LIGHT_CODE;
+            }
+            cbe_rad_repair_row(row);
+            for(int kd=0;kd<3;kd++) dM_rad[kd]+=row[1+kd]-oldM[kd];
+            for(int km=0;km<9;km++) { if(mode==0) cell[i].CBE_Rad_moments[kf][kb][km]=row[km]; else cell[i].CBE_Rad_moments_pred[kf][kb][km]=row[km]; }
+        }
+        double Eband=0; for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) Eband+=(mode==0)?cell[i].CBE_Rad_moments[kf][kb][0]:cell[i].CBE_Rad_moments_pred[kf][kb][0];
+        if(mode==0) cell[i].Rad_E_gamma[kf]=Eband; else cell[i].Rad_E_gamma_Pred[kf]=Eband;
+    }
+#ifdef RT_INFRARED
+    {
+        const int kf=RT_FREQ_BIN_INFRARED;
+        double E0=0,S0=0,M0[3]={0};
+        const double scatter_fraction=1-rt_absorb_frac_albedo(i,kf,pp,cell);
+        const double fs=exp(-DMAX(0.0,C_LIGHT_CODE_REDUCED*rho*cell[i].Rad_Kappa[kf]*scatter_fraction*dt));
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double row[9];
+            for(int km=0;km<9;km++) {
+                row[km]=(mode==0?cell[i].CBE_Rad_moments[kf][kb][km]:cell[i].CBE_Rad_moments_pred[kf][kb][km])+dt*cell[i].CBE_Rad_moments_dt[kf][kb][km];
+            }
+            for(int kd=0;kd<3;kd++) M0[kd]+=row[1+kd];
+            const double E=row[0];
+            for(int kd=0;kd<3;kd++) { const double Meq=(4.0/3.0)*E*(cell[i].VelPred[kd]/All.cf_atime)/C_LIGHT_CODE; row[1+kd]=Meq+(row[1+kd]-Meq)*fs; }
+            row[4]=E/3+(row[4]-E/3)*fs; row[5]=E/3+(row[5]-E/3)*fs; for(int km=6;km<9;km++) row[km]*=fs;
+            for(int km=0;km<9;km++) { if(mode==0) cell[i].CBE_Rad_moments[kf][kb][km]=row[km]; else cell[i].CBE_Rad_moments_pred[kf][kb][km]=row[km]; }
+            const double s=(mode==0?cell[i].CBE_Rad_IR_S[kb]:cell[i].CBE_Rad_IR_S_pred[kb])+dt*cell[i].CBE_Rad_IR_S_dt[kb];
+            if(mode==0) cell[i].CBE_Rad_IR_S[kb]=s; else cell[i].CBE_Rad_IR_S_pred[kb]=s;
+            E0+=(mode==0)?cell[i].CBE_Rad_moments[kf][kb][0]:cell[i].CBE_Rad_moments_pred[kf][kb][0];
+            S0+=s;
+        }
+        E0=DMAX(E0,0.0); S0=DMAX(S0,0.0);
+        const double T_min=get_min_allowed_dustIRrad_temperature();
+        const double Trad0=DMAX((S0>0)?E0/S0:(double)cell[i].Radiation_Temperature,DMAX(T_min,MIN_REAL_NUMBER));
+        cell[i].Radiation_Temperature=Trad0;
+        if(mode==0) cell[i].Rad_E_gamma[kf]=E0; else cell[i].Rad_E_gamma_Pred[kf]=E0;
+        double ir_ktot=0,ir_kgas_abs=0,ir_tdust_eval=0,ir_trad_eval=0;
+#if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+        double a0_abs=-rt_ir_eval_clamped_absorption_rate(i,pp,cell,&ir_ktot,&ir_kgas_abs,&ir_tdust_eval,&ir_trad_eval);
+#else
+        double a0_abs=-rt_absorption_rate(i,kf,pp,cell);
+#endif
+        const double total_absorption_rate=donation[kf]/dt+fabs(a0_abs)*E0;
+#ifdef COOLING
+        const double T_gas=cell[i].temperature();
+        if(mode==0) cell[i].Dust_Temperature=rt_eqm_dust_temp(i,T_gas,total_absorption_rate*(rho/cell[i].Mass)*C_LIGHT_CODE/C_LIGHT_CODE_REDUCED,pp,cell);
+#else
+        const double T_gas=cell[i].Dust_Temperature;
+#endif
+        if(cell[i].Dust_Temperature<T_min) cell[i].Dust_Temperature=T_min;
+        const double Tdust=cell[i].Dust_Temperature;
+        double gas_fraction=0;
+#if !defined(RT_OPACITY_FROM_EXPLICIT_GRAINS)
+        if(Tdust!=ir_tdust_eval || Trad0!=ir_trad_eval) a0_abs=-rt_ir_eval_clamped_absorption_rate(i,pp,cell,&ir_ktot,&ir_kgas_abs,&ir_tdust_eval,&ir_trad_eval);
+        gas_fraction=ir_kgas_abs/(ir_ktot+MIN_REAL_NUMBER);
+#else
+        const double kappa_gas=rt_kappa_adaptive_IR_band(i,Tdust,Trad0,-1,-1,pp,cell);
+        const double kappa_total=rt_kappa_adaptive_IR_band(i,Tdust,Trad0,0,0,pp,cell);
+        gas_fraction=kappa_gas/(kappa_total+MIN_REAL_NUMBER);
+#endif
+        gas_fraction=DMAX(0.0,DMIN(1.0,gas_fraction));
+        double tau=DMIN(fabs(a0_abs)*dt,50.0);
+        double transmission=exp(-tau),slab=slab_averaging_function(tau);
+        if(!(tau>0)) { transmission=1; slab=1; }
+        const double donation_energy=DMAX(donation[kf],0.0);
+        const double source_energy=DMAX(cell[i].Rad_Je[kf]*dt,0.0);
+        const double source_total=donation_energy+source_energy;
+        double E_after_abs=E0*transmission+source_total*slab;
+        if(E_after_abs<0) E_after_abs=0;
+        double absorbed=E0+source_total-E_after_abs;
+        if(absorbed<0) absorbed=0;
+        const double gas_heat=absorbed*gas_fraction;
+        const double dust_reemit=absorbed*(1-gas_fraction);
+        const double Enew=E_after_abs+dust_reemit;
+#ifdef COOLING
+        if(mode==0 && gas_heat>0) {
+#ifdef COOLING_OPERATOR_SPLIT
+            cell[i].InternalEnergy+=gas_heat/cell[i].Mass;
+#else
+            if(cell[i].CoolingIsOperatorSplitThisTimestep) cell[i].InternalEnergy+=gas_heat/cell[i].Mass;
+            else cell[i].InternalEnergy_FromIR_Pending+=gas_heat/cell[i].Mass;
+#endif
+        }
+#endif
+        const double gas_emit_temperature=DMAX(Trad0,T_gas);
+        const double Snew=E0*transmission/Trad0+donation_energy*slab/Tdust+source_energy*slab/gas_emit_temperature+dust_reemit/Tdust;
+        if(Enew<E0 && E0>0) {
+            const double f=DMAX(Enew/E0,0.0);
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) {
+                if(mode==0) cell[i].CBE_Rad_moments[kf][kb][km]*=f; else cell[i].CBE_Rad_moments_pred[kf][kb][km]*=f;
+            }
+        } else if(Enew>E0) {
+            const double dE=Enew-E0;
+            if(mode==0) { cell[i].CBE_Rad_moments[kf][0][0]+=dE; cell[i].CBE_Rad_moments[kf][0][4]+=dE/3; cell[i].CBE_Rad_moments[kf][0][5]+=dE/3; }
+            else { cell[i].CBE_Rad_moments_pred[kf][0][0]+=dE; cell[i].CBE_Rad_moments_pred[kf][0][4]+=dE/3; cell[i].CBE_Rad_moments_pred[kf][0][5]+=dE/3; }
+        }
+        if(Snew<S0 && S0>0) {
+            const double f=DMAX(Snew/S0,0.0);
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { if(mode==0) cell[i].CBE_Rad_IR_S[kb]*=f; else cell[i].CBE_Rad_IR_S_pred[kb]*=f; }
+        } else if(Snew>S0) {
+            if(mode==0) cell[i].CBE_Rad_IR_S[0]+=Snew-S0; else cell[i].CBE_Rad_IR_S_pred[0]+=Snew-S0;
+        }
+        double M1[3]={0};
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double row[9]; for(int km=0;km<9;km++) row[km]=(mode==0)?cell[i].CBE_Rad_moments[kf][kb][km]:cell[i].CBE_Rad_moments_pred[kf][kb][km];
+            cbe_rad_repair_row(row);
+            for(int km=0;km<9;km++) { if(mode==0) cell[i].CBE_Rad_moments[kf][kb][km]=row[km]; else cell[i].CBE_Rad_moments_pred[kf][kb][km]=row[km]; }
+            for(int kd=0;kd<3;kd++) M1[kd]+=row[1+kd];
+        }
+        for(int kd=0;kd<3;kd++) dM_rad[kd]+=M1[kd]-M0[kd];
+        if(mode==0) cell[i].Radiation_Temperature=DMAX((Snew>0)?Enew/Snew:Trad0,T_min);
+    }
+#endif
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) if(donation[kf]>0) {
+#ifdef RT_INFRARED
+        if(kf==RT_FREQ_BIN_INFRARED) continue;
+#endif
+        if(mode==0) { cell[i].CBE_Rad_moments[kf][0][0]+=donation[kf]; cell[i].CBE_Rad_moments[kf][0][4]+=donation[kf]/3; cell[i].CBE_Rad_moments[kf][0][5]+=donation[kf]/3; }
+        else { cell[i].CBE_Rad_moments_pred[kf][0][0]+=donation[kf]; cell[i].CBE_Rad_moments_pred[kf][0][4]+=donation[kf]/3; cell[i].CBE_Rad_moments_pred[kf][0][5]+=donation[kf]/3; }
+    }
+#if !defined(FREEZE_HYDRO) && !defined(RT_DISABLE_RAD_PRESSURE)
+    for(int kd=0;kd<3;kd++) vel0[kd]=(mode==0)?pp[i].Vel[kd]:cell[i].VelPred[kd];
+    for(int kd=0;kd<3;kd++) {
+        const double impulse_can=-All.cf_atime*dM_rad[kd]/C_LIGHT_CODE_REDUCED;
+        vel1[kd]=vel0[kd]+impulse_can/pp[i].Mass;
+        if(mode==0) { pp[i].Vel[kd]+=impulse_can/pp[i].Mass; pp[i].dp[kd]+=impulse_can; }
+        cell[i].VelPred[kd]=vel1[kd];
+    }
+    double dK=0; for(int kd=0;kd<3;kd++) dK+=0.5*pp[i].Mass*(vel1[kd]*vel1[kd]-vel0[kd]*vel0[kd])/(All.cf_atime*All.cf_atime);
+    if(mode==0) cell[i].InternalEnergy-=dK/pp[i].Mass;
+    cell[i].InternalEnergyPred-=dK/pp[i].Mass;
+#endif
+    cbe_rad_publish_bridge(i,pp,cell);
+}
+#endif
 /***********************************************************************************************************/
 KOKKOS_INLINE_FUNCTION
 void rt_update_driftkick(int i, double dt_entr, int mode, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #ifdef HYDRO_MULTIFLUID_DM
     if(pp[i].FluidType == FLUID_DM) {return;} /* the dark fluid neither absorbs nor emits baryonic radiation */
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    cbe_rad_material_update(i,dt_entr,mode,pp,cell);
+    return;
 #endif
 #if defined(RT_EVOLVE_ENERGY) || defined(RT_EVOLVE_INTENSITIES)
     int kf, k_tmp; double total_erad_emission_minus_absorption = 0;

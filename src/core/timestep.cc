@@ -1104,10 +1104,15 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 
 #if defined(RADTRANSFER)
             {
+#if defined(CBE_INTEGRATOR_RADIATION)
+                double dt_rad=radiation_courant_dt(p,L_particle);
+                dt_courant=dt_rad;
+#else
 #ifdef SUPER_TIMESTEP_DIFFUSION
                 double dt_rad = radiation_transport_dt(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, &dt_superstep_explicit);
 #else
                 double dt_rad = radiation_transport_dt(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, NULL);
+#endif
 #endif
                 if(dt_rad < dt) {
 #ifdef TRANSPORT_SUBCYCLE

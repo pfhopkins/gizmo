@@ -18,6 +18,9 @@
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
 #include "../sidm/cbe_integrator_functions.h"
 #endif
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
 #include "../hydro/nonideal_mhd_functions.h"
 #endif
@@ -483,7 +486,12 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
                 demin=DMAX(0.025*CellP[i].InternalEnergy, u_floor); emin=0.025*(erad_tot/rsol_fac + CellP[i].InternalEnergy*P[i].Mass); enew=DMAX(erad_tot/rsol_fac + dEnt*P[i].Mass, emin);
                 if(enew > erad_tot/rsol_fac + dEnt*P[i].Mass) {dEnt=(enew - erad_tot/rsol_fac) / P[i].Mass;} /* only where the floor binds: recomputing from enew otherwise leaves ~1e-16 of erad_tot/rsol_fac as an error in u */
                 if(dEnt < demin) {dErad=rsol_fac*(dEnt-demin)*P[i].Mass; dEnt=demin; /* dErad is a total energy, like erad_tot */ EOS_LIMIT_RECORD_KICK_RADIATION_FLOOR(CellP[i].CompositionType);}
-                if(dErad<-0.975*erad_tot) {dErad=-0.975*erad_tot;} CellP[i].InternalEnergy = dEnt; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {CellP[i].Rad_E_gamma[kfreq] *= 1 + dErad/erad_tot;}
+                if(dErad<-0.975*erad_tot) {dErad=-0.975*erad_tot;} CellP[i].InternalEnergy = dEnt;
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+                for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {const double dE_k=CellP[i].Rad_E_gamma[kfreq]*dErad/erad_tot; cbe_rad_absorb_external_delta(i,kfreq,dE_k,CellP[i].temperature(),P,CellP);}
+#else
+                for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {CellP[i].Rad_E_gamma[kfreq] *= 1 + dErad/erad_tot;}
+#endif
                 for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) { /* the flux and intensities carry the same radiation: scale them with it (with intensities the band energy is rebuilt from them) */
 #if defined(RT_EVOLVE_FLUX)
                     CellP[i].Rad_Flux[kfreq] *= 1 + dErad/erad_tot;
@@ -623,6 +631,13 @@ void set_predicted_quantities_for_extra_physics(int i)
 #endif
         }
         rt_eddington_update_calculation(i, P, CellP);
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        for(int kfr=0;kfr<N_RT_FREQ_BINS;kfr++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) CellP[i].CBE_Rad_moments_pred[kfr][kb][km]=CellP[i].CBE_Rad_moments[kfr][kb][km];
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S_pred[kb]=CellP[i].CBE_Rad_IR_S[kb];
+#endif
+        cbe_rad_publish_bridge(i,P,CellP);
+#endif
 #endif
 #ifdef RT_EVOLVE_INTENSITIES
         for(kf=0;kf<N_RT_FREQ_BINS;kf++) {for(k=0;k<N_RT_INTENSITY_BINS;k++) {CellP[i].Rad_Intensity_Pred[kf][k] = CellP[i].Rad_Intensity[kf][k];}}
@@ -714,6 +729,13 @@ void do_kick_for_extra_physics(int i, integertime tstart, integertime tend, doub
 #endif
 
 #ifdef RADTRANSFER
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    if(All.ComovingIntegrationOn) {
+        const double a_beg=All.TimeBegin*exp(tstart*All.Timebase_interval);
+        const double a_end=All.TimeBegin*exp(tend*All.Timebase_interval);
+        cbe_rad_apply_redshift(i,a_beg,a_end,0,P,CellP);
+    }
+#endif
 #ifndef TRANSPORT_SUBCYCLE  /* when subcycling, RT kicks are handled in the subcycle loop */
     rt_update_driftkick(i,dt_entr,0,P,CellP);
 #endif

@@ -1713,6 +1713,18 @@ void fill_write_buffer(enum iofields blocknr, int *startindex, int pc, int type)
 #endif
             break;
 
+        case IO_CBE_RAD_MOMENTS:
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+            for(n=0;n<pc;pindex++) if(P[pindex].Type==type) {
+                for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) *dp++=(double)CellP[pindex].CBE_Rad_moments[kf][kb][km];
+#ifdef RT_INFRARED
+                for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) *dp++=(double)CellP[pindex].CBE_Rad_IR_S[kb];
+#endif
+                n++;
+            }
+#endif
+            break;
+
         case IO_EOS_STRESS_TENSOR:
 #if defined(EOS_ELASTIC)
             for(n = 0; n < pc; pindex++)
@@ -2183,6 +2195,7 @@ static size_t binary_input_float_bytes(enum iofields blocknr) /* element width o
     if(blocknr == IO_POS) {return sizeof(MyInputPosFloat);}
     if(blocknr == IO_DAMAGE_POROSITY_FLAWSPERMASS) {return sizeof(double);} /* a fixed per-element value: always double, so it round-trips exactly */
     if(blocknr == IO_CBE_GAS_MOMENTS) {return sizeof(double);}
+    if(blocknr == IO_CBE_RAD_MOMENTS) {return sizeof(double);}
     return sizeof(MyInputFloat);
 }
 size_t get_input_float_bytes(enum iofields blocknr)
@@ -2556,6 +2569,11 @@ int get_bytes_per_blockelement(enum iofields blocknr, int mode)
             break;
 #endif
 
+        case IO_CBE_RAD_MOMENTS:
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+            bytes_per_blockelement=CBE_INTEGRATOR_RADIATION_IO_VALUES*sizeof(double); break;
+#endif
+
         case IO_GRADVEL:
         case IO_GRADMAG:
         case IO_EOS_STRESS_TENSOR:
@@ -2637,6 +2655,9 @@ int get_datatype_in_block(enum iofields blocknr)
             typekey = 3;		/* double, whatever the output precision */
             break;
         case IO_CBE_GAS_MOMENTS:
+            typekey = 3;
+            break;
+        case IO_CBE_RAD_MOMENTS:
             typekey = 3;
             break;
             
@@ -2822,6 +2843,11 @@ int get_values_per_blockelement(enum iofields blocknr)
             values = (CBE_INTEGRATOR_NBASIS*CBE_INTEGRATOR_NMOMENTS);
 #endif
             break;
+        case IO_CBE_RAD_MOMENTS:
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+            values=CBE_INTEGRATOR_RADIATION_IO_VALUES;
+#endif
+            break;
 
         case IO_EDDINGTON_TENSOR:
 #if defined(OUTPUT_EDDINGTON_TENSOR)
@@ -2993,6 +3019,8 @@ long long get_particles_in_block(enum iofields blocknr, int *typelist, const lon
             for(i = 0; i < 6; i++) typelist[i] = 0;
             typelist[0] = (ngas > 0);
             return ngas;
+        case IO_CBE_RAD_MOMENTS:
+            for(i=0;i<6;i++) typelist[i]=0; typelist[0]=(ngas>0); return ngas;
 
         case IO_MASS:
             for(i = 0; i < 6; i++)
@@ -3844,6 +3872,11 @@ int blockpresent(enum iofields blocknr)
             return 1;
 #endif
             break;
+        case IO_CBE_RAD_MOMENTS:
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+            return 1;
+#endif
+            break;
 
         case IO_PARTVEL:
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -4295,6 +4328,9 @@ void get_Tab_IO_Label(enum iofields blocknr, char *label)
             break;
         case IO_CBE_GAS_MOMENTS:
             strncpy(label, "CBGM", 4);
+            break;
+        case IO_CBE_RAD_MOMENTS:
+            strncpy(label, "CBRM", 4);
             break;
         case IO_EOSCOMP:
             strncpy(label, "COMP", 4);
@@ -4785,6 +4821,9 @@ void get_dataset_name(enum iofields blocknr, char *buf)
             break;
         case IO_CBE_GAS_MOMENTS:
             strcpy(buf, "CBEMoments");
+            break;
+        case IO_CBE_RAD_MOMENTS:
+            strcpy(buf, "CBERadMoments");
             break;
         case IO_EOSCOMP:
             strcpy(buf, "CompositionType");

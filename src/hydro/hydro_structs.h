@@ -240,6 +240,14 @@ struct hydro_data_in
     MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
 #endif
 #endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat Rad_AbsorbFraction[N_RT_FREQ_BINS];
+    MyFloat CBE_Rad_dt_face;
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+#endif
+#endif
 };
 
 
@@ -256,6 +264,12 @@ struct hydro_data_out
     MyDouble CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
     MyDouble CBE_basis_out_mass_dt[CBE_INTEGRATOR_NBASIS];
     MyDouble CBE_MaxSignalVel;
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S_dt[CBE_INTEGRATOR_NBASIS];
+#endif
 #endif
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
     MyFloat MaxShockMachNumber;

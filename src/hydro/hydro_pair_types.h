@@ -44,6 +44,7 @@
  * when every enabled transport consumer reads only those cached pair scalars plus
  * current per-cell transport fields (no kernel.dp, rinv, bhat, or alfven2). */
 #if defined(TRANSPORT_SUBCYCLE) && defined(HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN) && \
+    !defined(CBE_INTEGRATOR_RADIATION) && \
     !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && \
     !defined(CRFLUID_INJECTION_AT_SHOCKS) && \
     !defined(RT_EVOLVE_INTENSITIES) && \

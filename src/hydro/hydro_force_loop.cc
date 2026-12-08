@@ -309,6 +309,13 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
     }
     CellP[i].CBE_MaxSignalVel = DMAX(CellP[i].CBE_MaxSignalVel, out->CBE_MaxSignalVel);
 #endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
+        CellP[i].CBE_Rad_moments_dt[kf][kb][km] += out->CBE_Rad_moments_dt[kf][kb][km];
+#ifdef RT_INFRARED
+    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S_dt[kb] += out->CBE_Rad_IR_S_dt[kb];
+#endif
+#endif
 #ifdef GENERAL_RELATIVITY
     CellP[i].DtVolume += out->DtVolume;
 #endif
@@ -477,6 +484,12 @@ struct pre_hydro_force_ghost_payload {
 #endif
 #ifdef RADTRANSFER
     MyFloat Rad_Kappa[N_RT_FREQ_BINS];
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+#endif
+#endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
 #endif
@@ -548,6 +561,12 @@ static void pre_hydro_force_ghost_pack(int index, char *dst)
 #endif
 #ifdef RADTRANSFER
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Kappa[kf] = CellP[index].Rad_Kappa[kf]; }
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        memcpy(p.CBE_Rad_moments_pred,CellP[index].CBE_Rad_moments_pred,sizeof(p.CBE_Rad_moments_pred));
+#ifdef RT_INFRARED
+        memcpy(p.CBE_Rad_IR_S_pred,CellP[index].CBE_Rad_IR_S_pred,sizeof(p.CBE_Rad_IR_S_pred));
+#endif
+#endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
         for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Flux_Limiter[kf] = CellP[index].Rad_Flux_Limiter[kf]; }
 #endif
@@ -620,6 +639,12 @@ static void pre_hydro_force_ghost_unpack(int index, const char *src)
 #endif
 #ifdef RADTRANSFER
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Kappa[kf] = p.Rad_Kappa[kf]; }
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    memcpy(CellP[index].CBE_Rad_moments_pred,p.CBE_Rad_moments_pred,sizeof(p.CBE_Rad_moments_pred));
+#ifdef RT_INFRARED
+    memcpy(CellP[index].CBE_Rad_IR_S_pred,p.CBE_Rad_IR_S_pred,sizeof(p.CBE_Rad_IR_S_pred));
+#endif
+#endif
 #if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Flux_Limiter[kf] = p.Rad_Flux_Limiter[kf]; }
 #endif

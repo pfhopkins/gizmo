@@ -52,6 +52,17 @@ extern struct gas_cell_data
     MyDouble Gradients_CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
     MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
 #endif
+
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    MyFloat CBE_Rad_moments[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S[CBE_INTEGRATOR_NBASIS];
+    MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+    MyFloat CBE_Rad_IR_S_dt[CBE_INTEGRATOR_NBASIS];
+#endif
+#endif
 #endif
 
     float HydroWorkEstimate;        /*!< hydro work since the last domain decomposition: the per-step neighbour-count weight summed over active steps (an estimate, not a measurement); predictive like P[].GravWork */
@@ -419,7 +430,7 @@ extern struct gas_cell_data
     MyFloat Rad_Intensity_Pred[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS]; /*!< predicted [drifted] values of intensities */
     MyFloat Dt_Rad_Intensity[N_RT_FREQ_BINS][N_RT_INTENSITY_BINS]; /*!< time derivative of intensities */
 #endif
-#ifdef RT_EVOLVE_FLUX
+#if defined(RT_EVOLVE_FLUX) || defined(CBE_INTEGRATOR_RADIATION)
     Vec3<MyFloat> Rad_Flux[N_RT_FREQ_BINS];    /*!< photon energy flux density (energy/time/area), for methods which track this explicitly (e.g. M1) */
     Vec3<MyFloat> Rad_Flux_Pred[N_RT_FREQ_BINS];/*!< predicted photon energy flux density for drift operations (needed for adaptive timestepping) */
 #if !defined(RT_COMPGRAD_EDDINGTON_TENSOR) /* otherwise the flux update takes the pressure-tensor divergence from the gradients and never reads this */

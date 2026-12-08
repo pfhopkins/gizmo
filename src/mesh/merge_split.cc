@@ -28,6 +28,9 @@
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
 #include "../sidm/cbe_integrator_functions.h"
 #endif
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 
 #include <vector>
 #include <set>
@@ -873,6 +876,20 @@ int split_particle_i(int i, int n_particles_split, double r_near)
             }
         }
 #endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            for(int km=0;km<9;km++) {
+                CellP[j].CBE_Rad_moments[kf][kb][km]=mass_of_new_particle*CellP[i].CBE_Rad_moments[kf][kb][km];
+                CellP[i].CBE_Rad_moments[kf][kb][km]-=CellP[j].CBE_Rad_moments[kf][kb][km];
+                CellP[j].CBE_Rad_moments_pred[kf][kb][km]=CellP[j].CBE_Rad_moments[kf][kb][km]; CellP[i].CBE_Rad_moments_pred[kf][kb][km]=CellP[i].CBE_Rad_moments[kf][kb][km];
+                CellP[j].CBE_Rad_moments_dt[kf][kb][km]=mass_of_new_particle*CellP[i].CBE_Rad_moments_dt[kf][kb][km]; CellP[i].CBE_Rad_moments_dt[kf][kb][km]-=CellP[j].CBE_Rad_moments_dt[kf][kb][km];
+            }
+        }
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[j].CBE_Rad_IR_S[kb]=mass_of_new_particle*CellP[i].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S[kb]-=CellP[j].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_pred[kb]=CellP[j].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S_pred[kb]=CellP[i].CBE_Rad_IR_S[kb]; }
+#endif
+        cbe_rad_publish_bridge(i,P,CellP); cbe_rad_publish_bridge(j,P,CellP);
+#endif
         //memcpy(CellP[j],CellP[i],sizeof(struct gas_cell_data)); // safer copy to make sure we don't just end up with a pointer re-direct
         /* boost the condition number to be conservative, so we don't trigger madness in the kernel */
         CellP[i].ConditionNumber *= 10.0;
@@ -1614,6 +1631,16 @@ int merge_particles_ij(int i, int j, double target_share)
         cbe_sync_gas_pred_to_conserved(CellP[j]);
         cbe_on_gas_cell_destroy(i);
     }
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+        double row[9]; for(int km=0;km<9;km++) { CellP[j].CBE_Rad_moments[kf][kb][km]+=CellP[i].CBE_Rad_moments[kf][kb][km]; row[km]=CellP[j].CBE_Rad_moments[kf][kb][km]; CellP[j].CBE_Rad_moments_dt[kf][kb][km]+=CellP[i].CBE_Rad_moments_dt[kf][kb][km]; }
+        cbe_rad_repair_row(row); for(int km=0;km<9;km++) CellP[j].CBE_Rad_moments[kf][kb][km]=CellP[j].CBE_Rad_moments_pred[kf][kb][km]=row[km];
+    }
+#ifdef RT_INFRARED
+    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[j].CBE_Rad_IR_S[kb]+=CellP[i].CBE_Rad_IR_S[kb]; CellP[j].CBE_Rad_IR_S_pred[kb]=CellP[j].CBE_Rad_IR_S[kb]; }
+#endif
+    cbe_rad_publish_bridge(j,P,CellP);
 #endif
     P[i].Mass = 0; CellP[i].Mass = P[i].Mass;
     P[j].Mass = mtot; CellP[j].Mass = P[j].Mass;

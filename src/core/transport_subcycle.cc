@@ -20,6 +20,9 @@
 #include "../hydro/hydro_structs.h"
 #include "../hydro/compute_finitevol_faces_functions.h"
 #include "../hydro/hydro_pair_types.h"
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
                                int, int *, int, int64_t *, int *, int64_t, void *, int, double *,
                                struct transport_substep_pair_geom *, int64_t, struct transport_level_rows,
@@ -200,6 +203,12 @@ void transport_flux_initial_operations(int n_rows)
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_INTENSITIES)
         for(k=0; k<N_RT_FREQ_BINS; k++) {for(int k_dir=0; k_dir<N_RT_INTENSITY_BINS; k_dir++) {CellP[i].Dt_Rad_Intensity[k][k_dir] = 0;}}
 #endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) CellP[i].CBE_Rad_moments_dt[kf][kb][km]=0;
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S_dt[kb]=0;
+#endif
+#endif
 #ifdef COSMIC_RAY_FLUID
         for(k=0; k<N_CR_PARTICLE_BINS; k++) {
             CellP[i].DtCosmicRayEnergy[k] = 0;
@@ -241,6 +250,12 @@ static inline void transport_substep_ghost_fields(struct gas_cell_data &c, Visit
 #endif
 #ifdef RT_SOLVER_EXPLICIT
     visit(c.Rad_E_gamma_Pred);
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    visit(c.CBE_Rad_moments_pred);
+#ifdef RT_INFRARED
+    visit(c.CBE_Rad_IR_S_pred);
+#endif
+#endif
 #ifndef TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
     visit(c.Rad_Kappa);
 #ifdef RT_INFRARED
@@ -935,6 +950,13 @@ void transport_subcycle_exchange_fluxes(int transport_sub)
 #if defined(RT_SOLVER_EXPLICIT) && defined(RT_EVOLVE_INTENSITIES)
                 for(int kf=0; kf<N_RT_FREQ_BINS; kf++) {for(int k_dir=0; k_dir<N_RT_INTENSITY_BINS; k_dir++) {CellP[ii].Dt_Rad_Intensity[kf][k_dir] += hydro_out[aa].Dt_Rad_Intensity[kf][k_dir];}}
 #endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+                for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
+                    CellP[ii].CBE_Rad_moments_dt[kf][kb][km]+=hydro_out[aa].CBE_Rad_moments_dt[kf][kb][km];
+#ifdef RT_INFRARED
+                for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[ii].CBE_Rad_IR_S_dt[kb]+=hydro_out[aa].CBE_Rad_IR_S_dt[kb];
+#endif
+#endif
 #ifdef COSMIC_RAY_FLUID
                 for(int kb=0; kb<N_CR_PARTICLE_BINS; kb++) {
                     CellP[ii].DtCosmicRayEnergy[kb] += hydro_out[aa].DtCosmicRayEnergy[kb];
@@ -1057,6 +1079,14 @@ void transport_subcycle_kick(int transport_sub)
                 CellP[i].Rad_Intensity_Pred[kf][ka] = CellP[i].Rad_Intensity[kf][ka];
 #endif
         }
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
+            CellP[i].CBE_Rad_moments_pred[kf][kb][km]=CellP[i].CBE_Rad_moments[kf][kb][km];
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S_pred[kb]=CellP[i].CBE_Rad_IR_S[kb];
+#endif
+        cbe_rad_publish_bridge(i,P,CellP);
+#endif
 #endif
 
 #ifdef COSMIC_RAY_FLUID

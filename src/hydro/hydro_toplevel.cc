@@ -252,7 +252,7 @@ void hydro_final_operations_and_cleanup(void)
             // = du/dlna -3*(gamma-1)*u ; then dlna/dt = H(z) =  All.cf_hubble_a //
 
 
-#if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_FLUX) && !defined(RT_RADPRESSURE_IN_HYDRO) /* // -- moved for OTVET+FLD to drift-kick operation to deal with limiters more accurately -- // */
+#if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_FLUX) && !defined(RT_RADPRESSURE_IN_HYDRO) && !defined(CBE_INTEGRATOR_RADIATION) /* // -- moved for OTVET+FLD to drift-kick operation to deal with limiters more accurately -- // */
             /* calculate the radiation pressure force */
             Vec3<double> radacc = {}; int kfreq;
             double dt_rt = dt; /* the interval over which the radiation is updated once: the sub-step when the transport is subcycled */
@@ -305,7 +305,7 @@ void hydro_final_operations_and_cleanup(void)
             CellP[i].HydroAccel += radacc; // physical units, as desired
 #endif
 #endif
-#ifdef RT_RADPRESSURE_IN_HYDRO
+#if defined(RT_RADPRESSURE_IN_HYDRO) && !defined(CBE_INTEGRATOR_RADIATION)
             int kfreq; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {
 #ifdef HYDRO_MULTIFLUID_DM
                 if(P[i].FluidType == FLUID_DM) {break;} /* the dark fluid has no coupling to baryonic radiation */
@@ -486,6 +486,12 @@ void hydro_force_initial_operations_preloop(void)
                 for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
                     CellP[i].CBE_basis_moments_dt[kb][km] = 0;
             }
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+            for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) CellP[i].CBE_Rad_moments_dt[kf][kb][km]=0;
+#ifdef RT_INFRARED
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S_dt[kb]=0;
+#endif
 #endif
 #ifdef MHD_NON_IDEAL_EVOLVED_FLUX
             {   /* the face fluxes must see the evolved non-ideal field relaxed toward the current from THIS step's gradients, as the
