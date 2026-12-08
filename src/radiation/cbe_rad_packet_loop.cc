@@ -74,12 +74,12 @@ void cbe_rad_packet_ambient_gather(void)
         CbeRadAmbientGatherSpec::Aux aux{s_packet_scratch}; neighbor_loop_args args=nlr_default_args();args.active_list=list;args.num_active=n;args.aux=&aux;
         run_neighbor_loop<CbeRadAmbientGatherSpec>(args);nlr_free_active_list(list);
     }
-    ghost_refresh_values_compact(cbe_rad_scratch_record_ptr());
 }
 
 void cbe_rad_packet_material_update_and_return(void)
 {
     if(!s_packet_scratch) return;
+    int have_return_local=0;
     for(int i:ActiveParticleList) if(i>=0&&i<NumPart&&CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)&&P[i].Mass>0) {
         CbeRadPacketScratch &s=s_packet_scratch[i]; const double dt=get_particle_timestep_in_physical(i,P); if(!(dt>0))continue;
         double donation[N_RT_FREQ_BINS]={0},dErad=0,dM[3]={0};
@@ -98,16 +98,22 @@ void cbe_rad_packet_material_update_and_return(void)
             if(kf==RT_FREQ_BIN_INFRARED) P[i].CBE_Rad_IR_S_dt[0]+=e/(DMAX(s.T_dust,MIN_REAL_NUMBER)*dt);
 #endif
         }
-        s.return_energy=-dErad;
+        s.return_energy=-dErad/RT_SPEEDOFLIGHT_REDUCTION;
 #if !defined(FREEZE_HYDRO) && !defined(RT_DISABLE_RAD_PRESSURE)
         for(int kd=0;kd<3;kd++)s.return_momentum[kd]=-All.cf_atime*dM[kd]/C_LIGHT_CODE_REDUCED;
 #endif
+        if(s.return_energy!=0||s.return_momentum[0]!=0||s.return_momentum[1]!=0||s.return_momentum[2]!=0) have_return_local=1;
     }
+    int have_return=have_return_local;
+    if(NTask>1) MPI_Allreduce(MPI_IN_PLACE,&have_return,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+    if(!have_return) return;
     for(int i=0;i<N_gas;i++){CellP[i].CBE_Rad_ReturnEnergy=0;CellP[i].CBE_Rad_ReturnMomentum={};}
     int *list=nullptr,n=0;if(nlr_build_active_list(CbeRadGasReturnSpec::is_active,&list,&n,"cbe_rad_return_active")) {
         CbeRadGasReturnSpec::Aux aux{s_packet_scratch};neighbor_loop_args args=nlr_default_args();args.active_list=list;args.num_active=n;args.aux=&aux;run_neighbor_loop<CbeRadGasReturnSpec>(args);nlr_free_active_list(list);
     }
-    for(int i=0;i<N_gas;i++) if(P[i].Type==0&&P[i].Mass>0) {
+    for(int i=0;i<N_gas;i++) if(P[i].Type==0&&P[i].Mass>0&&
+        (CellP[i].CBE_Rad_ReturnEnergy!=0||CellP[i].CBE_Rad_ReturnMomentum[0]!=0||
+         CellP[i].CBE_Rad_ReturnMomentum[1]!=0||CellP[i].CBE_Rad_ReturnMomentum[2]!=0)) {
         const double dE=CellP[i].CBE_Rad_ReturnEnergy;const Vec3<double> dp=CellP[i].CBE_Rad_ReturnMomentum;
 #if !defined(FREEZE_HYDRO) && !defined(RT_DISABLE_RAD_PRESSURE)
         const Vec3<double> v0=P[i].Vel;P[i].Vel+=dp/P[i].Mass;P[i].dp+=dp;CellP[i].VelPred+=dp/P[i].Mass;

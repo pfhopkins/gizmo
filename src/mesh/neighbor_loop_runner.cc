@@ -205,6 +205,7 @@ neighbor_loop_args nlr_default_args(void)
     args.num_active          = 0;             /* caller fills */
     args.active_call_slot    = nullptr;       /* the caller's list is the call's list */
     args.aux                 = nullptr;       /* caller fills */
+    args.extra_ghost_record  = nullptr;
     args.ghost_safety_factor = gizmo_ghost_safety_factor();
     args.neighbor_type_mask_override = 0;      /* 0 => use Spec::neighbor_type_mask */
     args.external_csr        = nullptr;        /* nullptr => runner builds its own CSR */
@@ -4075,6 +4076,12 @@ void NlrIterDriver<Spec>::acquire_arena_and_init_ctx_mode_a()
         args.CellP     = (gizmo_host_all_ptr()->TotN_gas > 0) ? CellP : nullptr;
     }
 
+    if (NTask > 1 && args.extra_ghost_record != nullptr &&
+        ghost_refresh_values_compact(args.extra_ghost_record) != GHOST_REFRESH_OK) {
+        endrun(81216);
+        return;
+    }
+
     /* === (2) Arena acquire ONCE per call, with refreshed args === */
     GIZMO_GPU_ENSURE_ALL_FRESH();
     gpu_particles_arena_set_site(Spec::loop_name);
@@ -4235,6 +4242,12 @@ void NlrIterDriver<Spec>::rebuild_mode_a_arena_and_ctx_for_current_active_union(
     args.num_total = NumPart;
     args.P         = P;
     args.CellP     = (gizmo_host_all_ptr()->TotN_gas > 0) ? CellP : nullptr;
+
+    if (NTask > 1 && args.extra_ghost_record != nullptr &&
+        ghost_refresh_values_compact(args.extra_ghost_record) != GHOST_REFRESH_OK) {
+        endrun(81217);
+        return;
+    }
 
     /* === (6) Fresh arena view of new pool === */
     GIZMO_GPU_ENSURE_ALL_FRESH();
@@ -7768,7 +7781,12 @@ template void run_neighbor_loop_iterative<DMDispersionSpec>(const neighbor_loop_
  * P[i].Gradients_CBE_basis_moments; standard P[] ghost transport carries
  * gradients across ranks (no scratch, no custom Alltoallv). */
 #if (defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#ifdef CBE_INTEGRATOR_OWN_MESH
 template void run_neighbor_loop<CBEGradSpec>(const neighbor_loop_args&);
+#endif
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+template void run_neighbor_loop<CBERadGradSpec>(const neighbor_loop_args&);
+#endif
 #endif
 #ifdef CBE_INTEGRATOR_RAD_OWN_MESH
 template void run_neighbor_loop<CbeRadAmbientGatherSpec>(const neighbor_loop_args&);

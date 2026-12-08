@@ -903,12 +903,14 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                     if(fabs(de_rad) > MIN_REAL_NUMBER)
                     {
                         de_rad_tot_final += de_rad; // add to our running total                        
-#ifdef RT_INFRARED  
+#if defined(RT_INFRARED) && !(defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
                         if(k==RT_FREQ_BIN_INFRARED) {cell[i].Radiation_Temperature = cell[i].Radiation_Temperature_CoolingWeighted;} // need to also update the IR band temperature measure
 #endif
                         double Rad_E_gamma_before = cell[i].Rad_E_gamma[k]; // save for immediate use below
+#if !(defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH))
                         cell[i].Rad_E_gamma[k] += de_rad; /* energy gained by gas is lost here (or vice versa if dust is acting as a net coolant) */
                         cell[i].Rad_E_gamma_Pred[k] = cell[i].Rad_E_gamma[k]; /* updated drifted */
+#endif
 #if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
                         cbe_rad_absorb_external_delta(i,k,de_rad,
 #ifdef RT_INFRARED

@@ -1111,6 +1111,15 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #if defined(CBE_INTEGRATOR_RADIATION)
                 double dt_rad=radiation_courant_dt(p,L_particle);
                 dt_courant=dt_rad;
+#if defined(RT_CHEM_PHOTOION) && defined(RT_TIMESTEP_LIMIT_RECOMBINATION)
+                double ne_cgs=CellP[p].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS;
+                double dt_recombination=All.CourantFac*(3.3e12/ne_cgs)/UNIT_TIME_IN_CGS;
+                double dE_dt=0; for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) dE_dt+=CellP[p].CBE_Rad_moments_dt[RT_FREQ_BIN_H0][kb][0];
+                double dt_change=1.e10*dt;
+                if(CellP[p].Rad_E_gamma[RT_FREQ_BIN_H0]>0&&fabs(dE_dt)>0) dt_change=CellP[p].Rad_E_gamma[RT_FREQ_BIN_H0]/fabs(dE_dt);
+                dt_recombination=DMIN(DMAX(dt_recombination,dt_change),DMAX(dt_courant,dt_rad));
+                if(dt_recombination<dt_rad) dt_rad=dt_recombination;
+#endif
 #else
 #ifdef SUPER_TIMESTEP_DIFFUSION
                 double dt_rad = radiation_transport_dt(p, dt, L_particle, csnd, dt_prefac_diffusion, &dt_courant, &dt_superstep_explicit);

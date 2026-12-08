@@ -602,7 +602,9 @@ void grain_evolution_local_step_state(GrainLocalEvolState &state,double dt,bool 
  * generate piggybacks on the generic grainbackrx ghost-writeback bundle in
  * solids/grain_physics_loop.cc. No parallel pass. */
 KOKKOS_INLINE_FUNCTION
-void grain_evolution_local_step(int i, struct particle_data *P, double dt, double v_slip_rms_phys=-1)
+void grain_evolution_local_step(int i, struct particle_data *P, double dt,
+                                double v_slip_rms_phys=-1,
+                                bool update_size_on_cond_subl=false)
 {
     GrainLocalEvolState state={};
     state.dust_mass=P[i].Mass; state.grain_size=P[i].Grain_Size;
@@ -613,7 +615,7 @@ void grain_evolution_local_step(int i, struct particle_data *P, double dt, doubl
 #if (GRAIN_EVOLUTION & (32|64))
     for(int k=0;k<GRAIN_NUM_VOLATILE_SPECIES;k++) state.volatile_fraction[k]=P[i].Gas_VolatileSpecies[k];
 #endif
-    grain_evolution_local_step_state(state,dt,(v_slip_rms_phys>=0));
+    grain_evolution_local_step_state(state,dt,update_size_on_cond_subl);
     P[i].Mass=state.dust_mass; P[i].Grain_Size=state.grain_size;
     for(int s=0;s<GRAIN_NUM_SPECIES;s++) P[i].Composition[s]=(MyFloat)state.composition[s];
 #if (GRAIN_EVOLUTION & (32|64))

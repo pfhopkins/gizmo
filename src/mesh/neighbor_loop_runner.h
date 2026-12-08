@@ -1367,6 +1367,9 @@ struct neighbor_loop_args {
     const int *active_call_slot;
     void  *aux;                  /* spec-defined POD for per-active side arrays;
                                   * recover the typed pointer with nlr_aux<Spec>(args). */
+    const struct ghost_compact_record *extra_ghost_record = nullptr;
+                                 /* Optional sidecar values refreshed into a live
+                                  * iterative Mode-A ghost pool before device staging. */
     double ghost_safety_factor;  /* caller fills via gizmo_ghost_safety_factor()
                                   * unconditionally; runner uses ONLY on paths
                                   * that call gizmo_request_filtered_ghost_import. */
