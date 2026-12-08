@@ -23,6 +23,7 @@ struct CbeRadPacketScratch {
 
 CbeRadPacketScratch *cbe_rad_packet_scratch_host(void);
 int cbe_rad_packet_scratch_capacity(void);
+bool cbe_rad_packet_scratch_ensure(int n);
 void cbe_rad_packet_scratch_free(void);
 const struct ghost_compact_record *cbe_rad_scratch_record_ptr(void);
 void cbe_rad_packet_ambient_gather(void);

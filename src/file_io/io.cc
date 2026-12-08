@@ -3380,7 +3380,7 @@ int blockpresent(enum iofields blocknr)
             break;
 
         case IO_GRAIN_COMPOSITION:
-#ifdef GRAIN_EVOLUTION
+#if defined(GRAIN_EVOLUTION) && defined(CBE_INTEGRATOR_DUST) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
             return 1;
 #endif
             break;

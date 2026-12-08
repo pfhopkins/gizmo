@@ -129,7 +129,12 @@ static void grain_backrx_pair_kernel(
         Kokkos::atomic_add(&P[j].dp[k],         (MyFloat)(Mass_j * wt * (double)local.Grain_DeltaMomentum[k]));
     }
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
-    if(delta_gas_mass != 0) Kokkos::atomic_add(&P[j].Mass,(MyDouble)delta_gas_mass);
+    if(delta_gas_mass != 0) {
+        Kokkos::atomic_add(&P[j].Mass,(MyDouble)delta_gas_mass);
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+        Kokkos::atomic_add(&CellP[j].MassTrue,(MyDouble)delta_gas_mass);
+#endif
+    }
 #endif
 
     /* atomic minimum update on P[j].Grain_AccelTimeMin.
@@ -179,12 +184,11 @@ static void grain_backrx_pair_kernel(
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
     delta_internal_energy+=(double)local.Grain_DeltaInternalEnergyHeating;
 #endif
-    if(delta_internal_energy!=0 || delta_gas_mass!=0) {
+    if(delta_internal_energy!=0) {
         const double delta_u_total=-Mass_j*wt*delta_internal_energy;
-        const double du=(delta_u_total-delta_gas_mass*(double)CellP[j].InternalEnergy)/Mass_j_new;
-        const double du_pred=(delta_u_total-delta_gas_mass*(double)CellP[j].InternalEnergyPred)/Mass_j_new;
+        const double du=delta_u_total/Mass_j_new;
         Kokkos::atomic_add(&CellP[j].InternalEnergy,(MyDouble)du);
-        Kokkos::atomic_add(&CellP[j].InternalEnergyPred,(MyDouble)du_pred);
+        Kokkos::atomic_add(&CellP[j].InternalEnergyPred,(MyDouble)du);
     }
 #endif
 }

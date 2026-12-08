@@ -288,9 +288,6 @@
  * gradients and AGSForce, and its ghost import would renumber the corridor pool. */
 #define CBE_NEIGHBOUR_CORRIDOR /* CBEGrad's two passes and AGSForce share one ghost import and one neighbour list per subgroup (sidm/cbe_integrator_gradients.cc); SIDM types never carry CBE, so a DM_SIDM build keeps the separate searches */
 #endif
-#if defined(CBE_INTEGRATOR_RAD_OWN_MESH) && defined(RT_SOURCE_INJECTION) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
-#define RT_INJECT_PHOTONS_DISCRETELY
-#endif
 /* CBE collision operators: each can be given a different numerical code to check against in the subroutines employing them */
 #define CBE_COLLISION_MODEL_BGK_ISOTROPIC 1 /* isotropic elastic hard-sphere relaxation to Maxwellian (BGK) */
 #ifdef CBE_INTEGRATOR_COLLISIONS
@@ -1319,7 +1316,7 @@
 #endif
 
 #ifdef RT_SOURCE_INJECTION
-#if defined(GALSF) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
+#if (defined(GALSF) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
 #define RT_INJECT_PHOTONS_DISCRETELY // modules will not work correctly with differential timestepping with point sources without discrete injection
 #endif
 #if defined(RT_INJECT_PHOTONS_DISCRETELY) && defined(RT_RAD_PRESSURE_FORCES) && (defined(RT_ENABLE_R15_GRADIENTFIX) || defined(GALSF)) && !defined(CBE_INTEGRATOR_RADIATION)

@@ -343,7 +343,20 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
      * -- are skipped. Restricted to GRAIN_PTYPES sources: Type==0 dust-fluid
      * sources will not be compatible in COND/SUBL/sputter */
     if(drag_eligible_source && (grain_subtype <= 2) && (dt > 0)) {
+#if defined(GRAIN_BACKREACTION) && (GRAIN_EVOLUTION & (32|64))
+        const double m0_evol = pp[idx].Mass;
+#endif
         grain_evolution_local_step(idx, pp, dt, vgas_mag);
+#if defined(GRAIN_BACKREACTION) && (GRAIN_EVOLUTION & (32|64))
+        const double dm_evol = pp[idx].Mass - m0_evol;
+        if(dm_evol != 0) {
+            for(int k = 0; k < 3; k++) {
+                const double dp_evol = dm_evol * pp[idx].Vel[k];
+                pp[idx].Grain_DeltaMomentum[k] += dp_evol;
+                pp[idx].dp[k] += dp_evol;
+            }
+        }
+#endif
     }
 #endif
 }
