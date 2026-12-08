@@ -21,6 +21,11 @@
 #endif
 
 #ifdef CBE_INTEGRATOR
+enum CbeFaceMotionPolicy {
+    CBE_FACE_VEL_ROOT_SOLVE_ZERO_MASS = 0,
+    CBE_FACE_VEL_PRESCRIBED = 1
+};
+
 /* Per-loop FNV-1a salt for the drift-kick basis-resplit RNG. Mixed into the
  * counter so the CBE drift-kick stream is independent of any other loop that
  * happens to share (Ti_Current, ID, tag). See gpu_rng.h for rationale. */
@@ -852,6 +857,29 @@ CbeFaceFluxScalars cbe_face_flux_scalars(double rho, double u_out, double c_x, d
 
 
 #if defined(CBE_INTEGRATOR_COLLISIONS)
+KOKKOS_INLINE_FUNCTION
+void cbe_flux_collisional_ale_state(double rho, double u_normal,
+                                    const double velocity[3], double pressure,
+                                    const double n_hat[3],
+                                    double Gc[CBE_INTEGRATOR_NMOMENTS])
+{
+    Gc[0] = rho * u_normal;
+    for(int k = 0; k < NUMDIMS; k++)
+        cbe_basis_p_w(Gc, k, Gc[0] * velocity[k] + pressure * n_hat[k]);
+#if defined(CBE_INTEGRATOR_SECONDMOMENT)
+    for(int a = 0; a < NUMDIMS; a++) {
+        for(int b = a; b < NUMDIMS; b++) {
+            const double delta_ab = (a == b) ? 1.0 : 0.0;
+            cbe_basis_T_w(Gc, a, b,
+                Gc[0] * velocity[a] * velocity[b]
+                + pressure * (u_normal * delta_ab
+                              + velocity[a] * n_hat[b]
+                              + velocity[b] * n_hat[a]));
+        }
+    }
+#endif
+}
+
 /* --------------------------------------------------------------------------
  * Fluid HLLC collisional flux for the collisional Riemann term (method paper,
  * "How Collisional Can the Method Go?"). This is the strongly-collisional
@@ -875,21 +903,31 @@ CbeFaceFluxScalars cbe_face_flux_scalars(double rho, double u_out, double c_x, d
  * velocity, needed to put the pressure-work energy flux back into the lab frame.
  * Output Gc[] is the PER-UNIT-AREA flux (mass, momentum, 2nd-moment slots) in the
  * n_hat-outward frame; the caller multiplies by |Area| and distributes by mass
- * fraction. The intermediate pressure P_star IS the non-vacuum criterion: a valid
- * (non-vacuum) star state has P_star > 0, and P_star -> 0 continuously at the
- * vacuum boundary, so gating on P_star gives a positive, continuous pressure with
- * no clamp. Returns the F1 flux if P_star > 0, else zero.
+ * fraction. Contact-following faces return the zero-mass pressure/work flux.
+ * Prescribed faces sample the upwind or star state at the face velocity and
+ * include ALE advection of mass, momentum, and second moments.
  * -------------------------------------------------------------------------- */
 KOKKOS_INLINE_FUNCTION
-void cbe_flux_collisional_hllc(double rho_L, double vn_L, double P_L, double c_L,
-                               double rho_R, double vn_R, double P_R, double c_R,
+void cbe_flux_collisional_hllc(double rho_L, double vn_L, const double v_L[3], double P_L, double c_L,
+                               double rho_R, double vn_R, const double v_R[3], double P_R, double c_R,
                                double v_F_normal, const double n_hat[3],
+                               CbeFaceMotionPolicy motion_policy,
                                double Gc[CBE_INTEGRATOR_NMOMENTS])
 {
     for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) Gc[k] = 0.0;
     const double c_star = DMAX(c_L, c_R);
     const double S_L = DMIN(vn_L, vn_R) - c_star;
     const double S_R = DMAX(vn_L, vn_R) + c_star;
+    if(motion_policy == CBE_FACE_VEL_PRESCRIBED) {
+        if(S_L >= 0.0) {
+            cbe_flux_collisional_ale_state(rho_L, vn_L, v_L, P_L, n_hat, Gc);
+            return;
+        }
+        if(S_R <= 0.0) {
+            cbe_flux_collisional_ale_state(rho_R, vn_R, v_R, P_R, n_hat, Gc);
+            return;
+        }
+    }
     const double eta_L = rho_L * (S_L - vn_L);
     const double eta_R = rho_R * (S_R - vn_R);
     const double deta  = eta_L - eta_R;
@@ -897,7 +935,24 @@ void cbe_flux_collisional_hllc(double rho_L, double vn_L, double P_L, double c_L
     const double inv_deta = 1.0 / deta;
     const double S_star = ((P_R - P_L) + (eta_L * vn_L - eta_R * vn_R)) * inv_deta;
     const double P_star = (P_L * eta_R - P_R * eta_L + eta_L * eta_R * (vn_R - vn_L)) * (-inv_deta);
-    if(!(P_star > 0.0)) return;                              /* vacuum star region -> zero flux */
+    if(!(P_star > 0.0)) return;
+    if(motion_policy == CBE_FACE_VEL_PRESCRIBED) {
+        const bool sample_left = (S_star >= 0.0);
+        const double *v_side = sample_left ? v_L : v_R;
+        const double rho_side = sample_left ? rho_L : rho_R;
+        const double S_side = sample_left ? S_L : S_R;
+        const double vn_side = sample_left ? vn_L : vn_R;
+        const double denom = S_side - S_star;
+        if(!(fabs(denom) > MIN_REAL_NUMBER)) return;
+        const double rho_sample = rho_side * (S_side - vn_side) / denom;
+        double v_sample[3] = {v_side[0], v_side[1], v_side[2]};
+        for(int k = 0; k < NUMDIMS; k++)
+            v_sample[k] += (S_star - vn_side) * n_hat[k];
+        if(!(rho_sample > 0.0) || !isfinite(rho_sample)) return;
+        cbe_flux_collisional_ale_state(rho_sample, S_star, v_sample,
+                                        P_star, n_hat, Gc);
+        return;
+    }
     /* F1: zero mass flux; momentum = P_star n_hat; 2nd-moment (energy) is the
      * lab-frame pressure work P_star * (S_star + v_F_normal) * 2/D on the diagonal
      * (isotropic; off-diagonals zero). S_star is the face-relative contact speed;
@@ -1124,6 +1179,36 @@ void cbe_build_flux_frame_Q_from_stored_moments(
         for(int a=0; a<NUMDIMS; a++) {
             cbe_basis_p_a(Q_out[m], a, Q_out[m][0] * Vel_code[a] * inv_a);
         }
+    }
+}
+
+/* Convert extensive absolute canonical moments, w=a v_pec, to physical
+ * per-volume moments for a face solve. */
+KOKKOS_INLINE_FUNCTION
+void cbe_build_flux_frame_Q_from_canonical_moments(
+    const double U[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
+    double V_com,
+    double cf_a3inv,
+    double cf_atime,
+    double Q_out[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS])
+{
+    const double density_scale = cf_a3inv / DMAX(V_com, MIN_REAL_NUMBER);
+    const double inv_a = 1.0 / cf_atime;
+    for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++) {
+        Q_out[m][0] = U[m][0] * density_scale;
+        for(int a = 0; a < NUMDIMS; a++)
+            cbe_basis_p_w(Q_out[m], a, cbe_basis_p_r(U[m], a) * density_scale * inv_a);
+#if defined(CBE_INTEGRATOR_SECONDMOMENT)
+        const double stress_scale = density_scale * inv_a * inv_a;
+        for(int a = 0; a < NUMDIMS; a++)
+            for(int b = a; b < NUMDIMS; b++)
+                cbe_basis_T_w(Q_out[m], a, b, cbe_basis_T_r(U[m], a, b) * stress_scale);
+#endif
+#if defined(CBE_INTEGRATOR_HEATFLUX)
+        const double heat_scale = density_scale * inv_a * inv_a * inv_a;
+        for(int a = 0; a < NUMDIMS; a++)
+            cbe_basis_q_w(Q_out[m], a, cbe_basis_q_r(U[m], a) * heat_scale);
+#endif
     }
 }
 
