@@ -176,7 +176,13 @@ void run(void)
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
 #endif
-        source_reach_map_build_if_due();	/* finalize deferred map build while particles are still at All.Ti_Current (no-op if already built) */
+        {
+            const double t_srm = my_second();
+            const double child0_srm = CPU_ChildCharged;
+            if(source_reach_map_build_if_due()) {
+                cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_srm, my_second()), child0_srm));
+            }
+        }
 #ifdef GENERAL_RELATIVITY
         compute_initial_accelerations(); /* GR: seed HydroAccel/DtInternalEnergy from the initial fluxes (a first kick over a nominal step) */
 #endif
@@ -520,7 +526,13 @@ void run(void)
 #if !(defined(GENERAL_RELATIVITY) && defined(GR_TEST_PARTICLE)) /* GR geodesic test particles: no hydro */
         compute_hydro_densities_and_forces();	/* densities, gradients, & hydro-accels for synchronous particles */
 #endif
-        source_reach_map_build_if_due();	/* finalize deferred map build while particles are still at All.Ti_Current (no-op if already built) */
+        {
+            const double t_srm = my_second();
+            const double child0_srm = CPU_ChildCharged;
+            if(source_reach_map_build_if_due()) {
+                cpu_charge_child(CPU_TREEBUILD, cpu_minus_children(timediff(t_srm, my_second()), child0_srm));
+            }
+        }
 #ifdef DM_HEATING
         apply_dm_heating();  /* add continuous DM annihilation+decay heating into DtInternalEnergy (after hydro zeros it, before transport/cooling consumes it) */
         cpu_charge(CPU_COOLINGSFR, measure_time());

@@ -63,6 +63,7 @@ double g_scale_max = 1.0;         /* the largest j-side reach scale the lists co
 std::vector<float> g_widen_allowed, g_growth_allowed;   /* per top leaf: motion and growth (divVmax x drift) the build allowed for */
 std::vector<unsigned char> g_stale;                      /* per top leaf */
 int g_stale_count = 0;                                   /* count of stale leaves on this rank (atomic) */
+long g_build_hmax_gen = -1;                              /* force_hmax_refresh_generation() when current map was built */
 std::vector<float> g_top_enclose;                        /* per top-level node: half side of a cube on its centre holding every leaf below at the build */
 std::vector<SourceReachEntry> g_recv;                   /* lists for this rank's leaves U, sorted by (U, T) */
 std::vector<float> g_covered;                            /* per particle slot: its radius at the build, rounded down; -1 = not a member then */
@@ -241,6 +242,7 @@ inline bool by_u_then_t(const SourceReachEntry &a, const SourceReachEntry &b) {r
 void release_all(void)
 {
     g_valid = 0;
+    g_build_hmax_gen = -1;
     __atomic_store_n(&g_stale_count, 0, __ATOMIC_RELAXED);
     std::vector<SourceReachEntry>().swap(g_recv);
     std::vector<OwnLeaf>().swap(g_own);
@@ -303,8 +305,10 @@ void build_now(int usable)
         g_own.clear();
         for(int t = 0; t < NTopleaves; t++) {
             const int no = DomainNodeIndex[t];
-            /* every rank holds the owner's speed and growth bounds here, bit-identical, just exchanged with the top-leaf moments,
-               so every rank rounds them to the same allowance the owner's lists were tested with (or less) */
+            /* every rank holds the owner's speed and growth bounds here, bit-identical: top-leaf
+               moment exchange syncs vmax/divVmax at build/refresh, force_update_hmax all-gathers
+               any raised divVmax before hydro, and vmax is not raised until post-hydro kicks -- so
+               every rank rounds them to the same allowance the owner's lists were tested with (or less) */
             g_widen_allowed[t] = float_at_or_below(TREE_NODE_WIDENING_DELTA((double) Extnodes[no].vmax, g_lifetime_drift));
             g_growth_allowed[t] = float_at_or_below((double) Extnodes[no].divVmax * g_lifetime_drift);
             if(DomainTask[t] == ThisTask) {
@@ -378,10 +382,20 @@ void build_now(int usable)
             own.recv_end = a;
         }
     }
+    if(!g_map_this_tree && g_n_tree > 0) {
+        /* This tree ran unmapped up to its first successful map build: commit its
+         * unmapped rate to the baseline now (never on a moment refresh or failed build). */
+        g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_E_tree = 0; g_n_tree = 0;
+        g_off_censored = g_cur_censored; g_cur_censored = 0;
+    }
     g_valid = 1;
+    g_build_hmax_gen = force_hmax_refresh_generation();
     g_e_fresh = -1; g_E_decay = 0;
     const double t_build = MPI_Wtime() - t_call;
     g_b_local = g_map_this_tree ? g_b_local + t_build : t_build;   /* every map build of this tree (moment refreshes too) */
+    double b_all = g_b_local;
+    MPI_Allreduce(&g_b_local, &b_all, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+    g_B_all = b_all;   /* rank-uniform cumulative build cost, current even if the tree closes before another discovery */
     g_map_this_tree = 1;
 }
 
@@ -422,21 +436,18 @@ void source_reach_map_build(int usable)
     release_all();
 }
 
-void source_reach_map_build_if_due(void)
+int source_reach_map_build_if_due(void)
 {
-    if(!g_wanted || g_tree_ti != All.Ti_Current) {return;}   /* rank-uniform */
+    if(!g_wanted || g_tree_ti != All.Ti_Current) {return 0;}   /* rank-uniform */
     if(!g_valid) {
-        if(g_n_tree > 0) {
-            g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_E_tree = 0; g_n_tree = 0;   /* the tree so far ran without a map */
-            g_off_censored = g_cur_censored; g_cur_censored = 0;
-        }
         build_now(g_tree_usable);
-        if(!g_valid) {g_tree_ti = -1;}   /* failed build is not repeated before the next tree */
-        return;
+        return 1;
     }
     /* Already built at this All.Ti_Current (e.g. an earlier SYMMETRIC loop ran before density()):
-     * if post-density force_update_hmax() marked any leaves stale while every particle is still
-     * at All.Ti_Current, refresh once with the updated radii. */
+     * only check for stale leaves after force_update_hmax() advances the hmax generation, so an
+     * immediate cold-probe retry or repeated pre-density call neither adds a reduction nor consumes
+     * the post-density refresh opportunity. */
+    if(force_hmax_refresh_generation() == g_build_hmax_gen) {return 0;}
     int stale_local = __atomic_load_n(&g_stale_count, __ATOMIC_RELAXED);
     int stale_any = 0;
     MPI_Allreduce(&stale_local, &stale_any, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -444,6 +455,7 @@ void source_reach_map_build_if_due(void)
     if(stale_any > 0) {
         build_now(g_tree_usable);
     }
+    return 1;
 }
 
 double source_reach_map_cold_budget(void)
