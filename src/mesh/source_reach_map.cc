@@ -536,7 +536,7 @@ void source_reach_map_build(int usable)
         } else if(g_n_tree > 0) {g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_off_censored = g_cur_censored;}
         g_cur_censored = 0;
         g_E_tree = 0; g_n_tree = 0; g_map_this_tree = 0;
-        g_dens_fresh = -1; g_dens_q_fresh = 0; g_E_decay = 0;
+        g_dens_fresh = -1; g_dens_q_fresh = 0; g_dens_time_pending = 0.0; g_dens_q_pending = 0; g_E_decay = 0;
         g_last_tree_gen = tree_gen;
     }
     g_tree_ti = All.Ti_Current; g_tree_usable = usable;

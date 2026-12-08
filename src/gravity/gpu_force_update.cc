@@ -174,11 +174,28 @@ extern "C" int gpu_force_finish_kick_apply(const int *uniq_host, const struct To
     gizmo_gpu_copy_to_device_staged(d_acc,  acc_host,  acc_bytes);
 
     if(!gpu_gravity_tree_nodes_current_at(ti_now)) {
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+        /* gpu_device_node_list_bring_current() reads list[i] on host when zoom dilation is enabled. */
+        int *shared_uniq = (int *) gizmo_gpu_alloc_shared(uniq_bytes, "finish_kick_uniq_shared");
+        if(!shared_uniq) {
+            if(transient) {gizmo_gpu_free_device(dev_buf);}
+            return 0;
+        }
+        memcpy(shared_uniq, uniq_host, uniq_bytes);
+        const int bring_rc = gpu_device_node_list_bring_current(shared_uniq, nuniq, All.TreeNodeIndexBase,
+                                                                gpu_gravity_tree_capacity(), ti_now);
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(shared_uniq);
+        if(bring_rc != 0) {
+            if(transient) {gizmo_gpu_free_device(dev_buf);}
+            return 0;
+        }
+#else
         if(gpu_device_node_list_bring_current(d_uniq, nuniq, All.TreeNodeIndexBase,
                                               gpu_gravity_tree_capacity(), ti_now) != 0) {
             if(transient) {gizmo_gpu_free_device(dev_buf);}
             return 0;
         }
+#endif
     }
 
     struct NODE *No = Nodes;
