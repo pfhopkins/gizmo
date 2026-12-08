@@ -461,11 +461,6 @@ void cbe_dust_drag_lorentz_basis_update(
             for(int i=0;i<NUMDIMS;i++) for(int j=0;j<NUMDIMS;j++)
                 for(int q=0;q<NUMDIMS;q++) stress_new[i][j]+=psi_central*psi_central*tmp[i][q]*rotation_central[j][q];
             cbe_basis_T_store_active(primitive,stress_new);
-#ifdef CBE_INTEGRATOR_HEATFLUX
-            double q_old[3],q_rot[3]; cbe_basis_q_load_3(primitive,q_old);
-            cbe_dust_matvec(rotation_central,q_old,q_rot);
-            for(int k=0;k<NUMDIMS;k++) cbe_basis_q_w(primitive,k,psi_central*psi_central*psi_central*q_rot[k]);
-#endif
             cbe_primitives_to_moments_row(primitive,moments[b]);
             if(coupled) {
                 for(int k=0;k<NUMDIMS;k++) gas_velocity[k]-=(new_p[k]-old_p[k])/gas_mass;
@@ -1627,11 +1622,6 @@ void cbe_build_flux_frame_Q_from_canonical_moments(
             for(int b = a; b < NUMDIMS; b++)
                 cbe_basis_T_w(Q_out[m], a, b, cbe_basis_T_r(U[m], a, b) * stress_scale);
 #endif
-#if defined(CBE_INTEGRATOR_HEATFLUX)
-        const double heat_scale = density_scale * inv_a * inv_a * inv_a;
-        for(int a = 0; a < NUMDIMS; a++)
-            cbe_basis_q_w(Q_out[m], a, cbe_basis_q_r(U[m], a) * heat_scale);
-#endif
     }
 }
 
@@ -2733,18 +2723,18 @@ void cbe_repair_absolute_basis_states(
 
     const double origin[3] = {0, 0, 0};
     for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
-        double m, p[3], T[3][3], Q[3];
-        cbe_relative_row_to_absolute(moments[kb], origin, &m, p, T, Q);
-        cbe_absolute_to_relative_row(m, p, T, Q, V_bulk, moments[kb]);
+        double m, p[3], T[3][3];
+        cbe_relative_row_to_absolute(moments[kb], origin, &m, p, T);
+        cbe_absolute_to_relative_row(m, p, T, V_bulk, moments[kb]);
     }
 
     cbe_repair_basis_states_core(moments, (double *)0);
     (void)meff_floor_frac;
 
     for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
-        double m, p[3], T[3][3], Q[3];
-        cbe_relative_row_to_absolute(moments[kb], V_bulk, &m, p, T, Q);
-        cbe_absolute_to_relative_row(m, p, T, Q, origin, moments[kb]);
+        double m, p[3], T[3][3];
+        cbe_relative_row_to_absolute(moments[kb], V_bulk, &m, p, T);
+        cbe_absolute_to_relative_row(m, p, T, origin, moments[kb]);
     }
 }
 
@@ -2859,6 +2849,16 @@ void do_cbe_drift_kick_gas_kernel(struct gas_cell_data &cell, double dt,
     for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
         for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
             cell.CBE_basis_moments_pred[kb][km] = cell.CBE_basis_moments[kb][km];
+}
+
+KOKKOS_INLINE_FUNCTION
+void cbe_boost_absolute_moment_row(
+    double row[CBE_INTEGRATOR_NMOMENTS], const double dw[3])
+{
+    double m, p[3], T[3][3];
+    cbe_relative_row_to_absolute(row, dw, &m, p, T);
+    const double origin[3] = {0, 0, 0};
+    cbe_absolute_to_relative_row(m, p, T, origin, row);
 }
 
 KOKKOS_INLINE_FUNCTION

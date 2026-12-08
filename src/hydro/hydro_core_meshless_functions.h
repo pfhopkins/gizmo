@@ -256,12 +256,6 @@ void hydro_core_meshless_compute_pair(
                                   cbe_basis_T_r(out.CBE_basis_moments_dt[kb], ka, kb2)
                                   + a * a * cbe_basis_T_r(physical_dt[kb], ka, kb2));
 #endif
-#ifdef CBE_INTEGRATOR_HEATFLUX
-            for(int kd = 0; kd < NUMDIMS; kd++)
-                cbe_basis_q_w(out.CBE_basis_moments_dt[kb], kd,
-                              cbe_basis_q_r(out.CBE_basis_moments_dt[kb], kd)
-                              + a * a * a * cbe_basis_q_r(physical_dt[kb], kd));
-#endif
         }
         if(cbe_out.set_wakeup_j) {
             const int wakeup_val = wakeup_flag_from_timebin(local.TimeBin);

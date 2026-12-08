@@ -109,9 +109,9 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
         const double old_frame[3]={pp[idx].Vel[0],pp[idx].Vel[1],pp[idx].Vel[2]};
         const double zero_frame[3]={0,0,0};
         for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
-            double mass,p[3],T[3][3],Q[3];
-            cbe_relative_row_to_absolute(pp[idx].CBE_basis_moments[b],old_frame,&mass,p,T,Q);
-            cbe_absolute_to_relative_row(mass,p,T,Q,zero_frame,absolute[b]);
+            double mass,p[3],T[3][3];
+            cbe_relative_row_to_absolute(pp[idx].CBE_basis_moments[b],old_frame,&mass,p,T);
+            cbe_absolute_to_relative_row(mass,p,T,zero_frame,absolute[b]);
             for(int k=0;k<NUMDIMS;k++) dust_momentum_before[k]+=p[k];
         }
         double gas_velocity[3]={pp[idx].Gas_Velocity[0],pp[idx].Gas_Velocity[1],pp[idx].Gas_Velocity[2]};
@@ -155,9 +155,9 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
         double new_frame[3]={old_frame[0],old_frame[1],old_frame[2]};
         if(total_mass>0) for(int k=0;k<NUMDIMS;k++) new_frame[k]=dust_momentum_after[k]/total_mass;
         for(int b=0;b<CBE_INTEGRATOR_NBASIS;b++) {
-            double mass,p[3],T[3][3],Q[3];
-            cbe_relative_row_to_absolute(absolute[b],zero_frame,&mass,p,T,Q);
-            cbe_absolute_to_relative_row(mass,p,T,Q,new_frame,pp[idx].CBE_basis_moments[b]);
+            double mass,p[3],T[3][3];
+            cbe_relative_row_to_absolute(absolute[b],zero_frame,&mass,p,T);
+            cbe_absolute_to_relative_row(mass,p,T,new_frame,pp[idx].CBE_basis_moments[b]);
             for(int m=0;m<CBE_INTEGRATOR_NMOMENTS;m++)
                 pp[idx].CBE_basis_moments_pred[b][m]=pp[idx].CBE_basis_moments[b][m];
         }
@@ -538,9 +538,6 @@ void cbe_dust_gas_drag(void)
                 for(int k=0;k<NUMDIMS;k++) cbe_basis_p_a(CellP[i].CBE_basis_moments[b],k,dm*gas_velocity[k]);
                 for(int a=0;a<NUMDIMS;a++) for(int c=a;c<NUMDIMS;c++)
                     cbe_basis_T_w(CellP[i].CBE_basis_moments[b],a,c,cbe_basis_T_r(CellP[i].CBE_basis_moments[b],a,c)+dm*gas_velocity[a]*gas_velocity[c]);
-#ifdef CBE_INTEGRATOR_HEATFLUX
-                for(int k=0;k<NUMDIMS;k++) cbe_basis_q_w(CellP[i].CBE_basis_moments[b],k,cbe_basis_q_r(CellP[i].CBE_basis_moments[b],k)+dm*gas_velocity[k]*vg2);
-#endif
             }
         }
         if(dust_mass_delta!=0) {

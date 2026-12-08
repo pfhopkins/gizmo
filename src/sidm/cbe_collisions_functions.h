@@ -135,10 +135,6 @@ int cbe_collision_bgk_isotropic(double moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGR
             }
             for(int a=0;a<NUMDIMS;a++) for(int c=a;c<NUMDIMS;c++)
                 cbe_basis_T_w(primitive,a,c,energy_factor*cbe_basis_T_r(primitive,a,c));
-#ifdef CBE_INTEGRATOR_HEATFLUX
-            for(int k=0;k<NUMDIMS;k++)
-                cbe_basis_q_w(primitive,k,energy_factor*velocity_factor*cbe_basis_q_r(primitive,k));
-#endif
             cbe_primitives_to_moments_row(primitive,moments[b]);
         }
     }
