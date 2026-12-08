@@ -200,6 +200,12 @@
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && !defined(CBE_INTEGRATOR)
 #error "CBE_INTEGRATOR_ON_GAS_MESH requires CBE_INTEGRATOR."
 #endif
+#if defined(CBE_INTEGRATOR_RADIATION) && !defined(CBE_INTEGRATOR)
+#error "CBE_INTEGRATOR_RADIATION requires CBE_INTEGRATOR."
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && (defined(RT_M1) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_OTVET) || defined(RT_LOCALRAYGRID) || defined(RT_EVOLVE_INTENSITIES) || defined(RT_COMOVING))
+#error "CBE_INTEGRATOR_RADIATION is incompatible with every other radiation transport solver."
+#endif
 #if defined(CBE_INTEGRATOR_ON_GAS_MESH) && (defined(HYDRO_SPH) || defined(GR_HYDRO))
 #error "CBE_INTEGRATOR_ON_GAS_MESH requires Newtonian meshless finite-volume hydro."
 #endif
@@ -287,7 +293,13 @@
 #define CBE_INTEGRATOR_NMOMENTS 10  /* 10 non-trivial moments [0th/norm, 3-mom, 6-symm-tensor] */
 #endif
 #else
-#define CBE_INTEGRATOR_NMOMENTS ((BOX_SPATIAL_DIMENSION)+1)
+#if (BOX_SPATIAL_DIMENSION==1) || defined(ONEDIMS)
+#define CBE_INTEGRATOR_NMOMENTS 2
+#elif (BOX_SPATIAL_DIMENSION==2) || defined(TWODIMS)
+#define CBE_INTEGRATOR_NMOMENTS 3
+#else
+#define CBE_INTEGRATOR_NMOMENTS 4
+#endif
 #endif
 #define CBE_COST_TRACE_W2   1
 #define CBE_ASSIGN_GREEDY   0
@@ -371,7 +383,7 @@
 #define TURB_DIFF_METALS_LOWORDER           /*! memory-saving custom mod */
 #define GALSF_FB_MECHANICAL                 /*! top-level switch for mechanical feedback modules */
 #define GALSF_FB_FIRE_STELLAREVOLUTION (FIRE_PHYSICS_DEFAULTS) /*! turns on default FIRE processes+lookup tables including gas return, SNe, R-process, etc. this carries a number matching the defaults set you choose */
-#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID))
+#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION))
 /* Sub-grid FIRE RT modules: only enabled when no explicit RT solver is active.
    When a real RT method (RT_M1, RT_OTVET, RT_FLUXLIMITEDDIFFUSION, or RT_LOCALRAYGRID)
    is on, photoionization / local radiation pressure / long-range starlight propagation
@@ -402,7 +414,7 @@
 #if !defined(CHIMES) /* the net cooling rate it writes is a query of the in-code network, which CHIMES replaces */
 #define OUTPUT_COOLRATE
 #endif
-#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID))
+#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION))
 #define RT_USE_GRAVTREE_SAVE_RAD_FLUX  /* LEBRON-style gravtree flux save; mutex with explicit RT solvers (same reasoning as the GALSF_FB_FIRE_RT_* / SINK_*_HEATING blocks) */
 #endif
 #define OUTPUT_POTENTIAL
@@ -475,7 +487,7 @@
 #if !defined(SINK_ALPHADISK_ACCRETION)
 #define SINK_ALPHADISK_ACCRETION (1.e10) /* smooth out accretion + allow super-eddington capture with alpha-disk model */
 #endif
-#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID))
+#if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION))
 /* AGN-source counterparts of the FIRE sub-grid stellar RT modules. They share
    the LEBRON/gravity-tree numerical infrastructure (RT_USE_GRAVTREE,
    valid_gas_particle_for_rt accumulators, etc.) and are therefore mutually
@@ -784,11 +796,11 @@
 #endif
 #endif
 
-#if (defined(SINGLE_STAR_FB_JETS) || defined(SINGLE_STAR_FB_WINDS) || defined(SINGLE_STAR_FB_RT_HEATING) || defined(SINGLE_STAR_FB_SNE) || defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(SINGLE_STAR_FB_LOCAL_RP)) && defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_SINK_DYNAMICS)
+#if (defined(SINGLE_STAR_FB_JETS) || defined(SINGLE_STAR_FB_WINDS) || defined(SINGLE_STAR_FB_RT_HEATING) || defined(SINGLE_STAR_FB_SNE) || defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION) || defined(SINGLE_STAR_FB_LOCAL_RP)) && defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_SINK_DYNAMICS)
 #define SINGLE_STAR_FB_TIMESTEPLIMIT // general flag indicating feedback is on
 #endif
 
-#if defined(SINGLE_STAR_FB_RT_HEATING) && !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID))
+#if defined(SINGLE_STAR_FB_RT_HEATING) && !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION))
 #define GALSF_FB_FIRE_RT_LONGRANGE  // turn on FIRE RT approximation: no Type-4 particles so don't worry about its approximations
 #define SINK_PHOTONMOMENTUM // enable BHs within the FIRE-RT framework.
 #define RT_DISABLE_RAD_PRESSURE
@@ -1215,13 +1227,21 @@
 #endif
 
 /* options for FLD or OTVET or M1 or Ray/Rad_Intensity modules */
-#if defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID)
+#if defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID) || defined(CBE_INTEGRATOR_RADIATION)
 #ifndef RADTRANSFER
 #define RADTRANSFER // RADTRANSFER is ON, obviously
 #endif
 #define RT_SOURCE_INJECTION // need source injection enabled to define emissivity
 #define RT_SOLVER_EXPLICIT // explicit solutions (much more accurate/flexible)
 #endif /* end of options for our general RHD methods */
+
+#ifdef CBE_INTEGRATOR_RADIATION
+#ifdef RT_INFRARED
+#define CBE_INTEGRATOR_RADIATION_IO_VALUES (N_RT_FREQ_BINS*CBE_INTEGRATOR_NBASIS*9+CBE_INTEGRATOR_NBASIS)
+#else
+#define CBE_INTEGRATOR_RADIATION_IO_VALUES (N_RT_FREQ_BINS*CBE_INTEGRATOR_NBASIS*9)
+#endif
+#endif
 
 /* OTVET-specific options [uses the gravity tree to calculate the Eddington tensor] */
 #if defined(RT_OTVET)
@@ -1246,7 +1266,7 @@
 /* check if we are -explicitly- evolving the radiation energy density [0th moment], in which case we need to carry time-derivatives of the field */
 #if defined(RT_SOLVER_EXPLICIT) && !defined(RT_EVOLVE_INTENSITIES) // only needed if we are -not- evolving intensities and -are- solving explicitly
 #define RT_EVOLVE_ENERGY
-#if !defined(RT_EVOLVE_FLUX) // evolving energy explicitly but not flux, flux-limiting is not disabled
+#if !defined(RT_EVOLVE_FLUX) && !defined(CBE_INTEGRATOR_RADIATION) // evolving energy explicitly but not flux, flux-limiting is not disabled
 #define RT_FLUXLIMITER // default to include flux-limiter under these conditions
 #endif
 #endif
@@ -1260,7 +1280,7 @@
 #if defined(GALSF) && !defined(RT_INJECT_PHOTONS_DISCRETELY)
 #define RT_INJECT_PHOTONS_DISCRETELY // modules will not work correctly with differential timestepping with point sources without discrete injection
 #endif
-#if defined(RT_INJECT_PHOTONS_DISCRETELY) && defined(RT_RAD_PRESSURE_FORCES) && (defined(RT_ENABLE_R15_GRADIENTFIX) || defined(GALSF))
+#if defined(RT_INJECT_PHOTONS_DISCRETELY) && defined(RT_RAD_PRESSURE_FORCES) && (defined(RT_ENABLE_R15_GRADIENTFIX) || defined(GALSF)) && !defined(CBE_INTEGRATOR_RADIATION)
 #define RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION // adds correction for un-resolved extinction which cannot generate photon momentum with M1, FLD, OTVET, etc.
 #endif
 #endif

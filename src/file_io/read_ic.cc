@@ -10,6 +10,9 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../domain/domain.h"
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 
 /* Particles of each type in the input file whose header was read last. The io_header keeps a 32-bit
    field for this because the unformatted-binary formats fix its 256-byte layout, but an HDF5 file can
@@ -1060,6 +1063,25 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+        case IO_CBE_RAD_MOMENTS:
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+            for(n=0;n<pc;n++) {
+                for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) for(int km=0;km<9;km++) CellP[offset+n].CBE_Rad_moments[kf][k][km]=(MyFloat)(*fp++);
+#ifdef RT_INFRARED
+                for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) CellP[offset+n].CBE_Rad_IR_S[k]=(MyFloat)(*fp++);
+#endif
+                for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) {
+                    double row[9]; for(int km=0;km<9;km++) row[km]=CellP[offset+n].CBE_Rad_moments[kf][k][km]; cbe_rad_repair_row(row);
+                    for(int km=0;km<9;km++) CellP[offset+n].CBE_Rad_moments[kf][k][km]=CellP[offset+n].CBE_Rad_moments_pred[kf][k][km]=row[km];
+                }
+#ifdef RT_INFRARED
+                for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) CellP[offset+n].CBE_Rad_IR_S_pred[k]=CellP[offset+n].CBE_Rad_IR_S[k];
+#endif
+                cbe_rad_publish_bridge(offset+n,P,CellP);
+            }
+#endif
+            break;
+
         /* damage and porosity are integrated history, not diagnostics: they cannot be recomputed
          * from the other fields, so a snapshot restart has to read them back, and an HDF5 IC may set
          * them (init.cc initializes them on a fresh binary-IC start). A file written without these
@@ -1565,6 +1587,9 @@ int read_file(char *fname, int readTask, int lastTask)
 #endif
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
                    && blocknr != IO_CBE_GAS_MOMENTS
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+                   && blocknr != IO_CBE_RAD_MOMENTS
 #endif
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(INPUT_READ_SINKPROPS)
                    && blocknr != IO_R_PROTOSTAR

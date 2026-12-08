@@ -253,6 +253,49 @@ void hydro_core_meshless_compute_pair(
     }
 #endif
 
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#ifdef TRANSPORT_SUBCYCLE
+    const volatile int cbe_rad_transport_pass=(substep_mode!=HYDRO_PAIR_HYDRO_PASS);
+#else
+    const volatile int cbe_rad_transport_pass=(substep_mode==HYDRO_PAIR_HYDRO_PASS);
+#endif
+    if(cbe_rad_transport_pass && Face_Area_Norm>0) {
+        double N_out[3],dp_hat[3],rsol_v_frame[3],vdotn=0;
+        for(int kd=0;kd<3;kd++) {
+            N_out[kd]=-Face_Area_Vec[kd]/Face_Area_Norm;
+            dp_hat[kd]=kernel.dp[kd]*rinv;
+#ifdef FREEZE_HYDRO
+            rsol_v_frame[kd]=0;
+#else
+            rsol_v_frame[kd]=RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS*v_frame[kd];
+#endif
+            vdotn+=rsol_v_frame[kd]*N_out[kd];
+        }
+        const double beta_F=vdotn/(C_LIGHT_CODE_REDUCED*All.cf_atime);
+        double dt_i=local.CBE_Rad_dt_face,dt_j=get_particle_timestep_in_physical(j,P);
+#ifdef TRANSPORT_SUBCYCLE
+        dt_i*=All.Transport_Subcycle_dt_fraction; dt_j*=All.Transport_Subcycle_dt_fraction;
+#endif
+        const double rhoi=local.Density*All.cf_a3inv,rhoj=CellP[j].Density*All.cf_a3inv;
+        const double invVi=All.cf_a3inv/V_i,invVj=All.cf_a3inv/V_j;
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double ri[9],rj[9],ff[9],fs=0;
+            for(int km=0;km<9;km++) { ri[km]=local.CBE_Rad_moments_pred[kf][kb][km]; rj[km]=CellP[j].CBE_Rad_moments_pred[kf][kb][km]; }
+            double Si=0,Sj=0;
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) { Si=local.CBE_Rad_IR_S_pred[kb]; Sj=CellP[j].CBE_Rad_IR_S_pred[kb]; }
+#endif
+            cbe_rad_ugks_face_flux(ri,rj,invVi,invVj,N_out,dp_hat,beta_F,C_LIGHT_CODE_REDUCED,
+                rhoi,rhoj,local.Rad_Kappa[kf],CellP[j].Rad_Kappa[kf],
+                dt_i,dt_j,kernel.r*All.cf_atime,Si,Sj,ff,fs);
+            for(int km=0;km<9;km++) out.CBE_Rad_moments_dt[kf][kb][km]-=Face_Area_Norm*ff[km];
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) out.CBE_Rad_IR_S_dt[kb]-=Face_Area_Norm*fs;
+#endif
+        }
+    }
+#endif
+
 #ifdef GENERAL_RELATIVITY
     face_vel_i += dot(local.VelCoord, n_unit); face_vel_j += dot(grj.VelCoord_j, n_unit); /* GR: coordinate (dx/dt) velocities of the mesh-generating points */
 #else

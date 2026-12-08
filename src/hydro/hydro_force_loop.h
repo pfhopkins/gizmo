@@ -266,6 +266,18 @@ struct HydroForceSpec
             local.RestMassDensity = active.enabled ? gr_get_primitive_density(kc[i].Density, kc[i].VelPred, gri, gri->limiter) : 0;
         }
 #endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        local.CBE_Rad_dt_face=get_particle_timestep_in_physical(i,kp);
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+            local.Rad_Kappa[kf]=kc[i].Rad_Kappa[kf];
+            local.Rad_AbsorbFraction[kf]=rt_absorb_frac_albedo(i,kf,kp,kc);
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
+                local.CBE_Rad_moments_pred[kf][kb][km]=kc[i].CBE_Rad_moments_pred[kf][kb][km];
+        }
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) local.CBE_Rad_IR_S_pred[kb]=kc[i].CBE_Rad_IR_S_pred[kb];
+#endif
+#endif
         local.Pressure          = kc[i].Pressure;
         local.ConditionNumber   = kc[i].ConditionNumber;
 #ifdef MHD_CONSTRAINED_GRADIENT
@@ -561,6 +573,13 @@ struct HydroForceSpec
             dst.CBE_basis_out_mass_dt[kb] += src.CBE_basis_out_mass_dt[kb];
         }
         MERGE_MAX(CBE_MaxSignalVel);
+#endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
+            dst.CBE_Rad_moments_dt[kf][kb][km] += src.CBE_Rad_moments_dt[kf][kb][km];
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) dst.CBE_Rad_IR_S_dt[kb] += src.CBE_Rad_IR_S_dt[kb];
+#endif
 #endif
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
         MERGE_MAX(MaxShockMachNumber);

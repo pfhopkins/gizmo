@@ -72,6 +72,9 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 #include "../core/timestep_functions.h"
 KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, struct particle_data *pp, struct gas_cell_data *cell);
 #include "../radiation/rt_functions.h"
+#if defined(RT_SOURCE_INJECTION) && defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#include "../radiation/rt_source_injection_loop_api.h"
+#endif
 #include "../core/proto.h"
 #include "../sidm/dm_fluid_functions.h"      /* set_dark_eos_pressure (called from set_eos_pressure_impl above; also pulled via eos_functions.h transitively but explicit is clearer) */
 #include "../sidm/dm_cooling_functions.h"    /* HYDRO_MULTIFLUID_DM_COOLING cooling chain + do_dark_cooling_for_particle (DMCoolTables defined above) */
@@ -906,6 +909,15 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                         double Rad_E_gamma_before = cell[i].Rad_E_gamma[k]; // save for immediate use below
                         cell[i].Rad_E_gamma[k] += de_rad; /* energy gained by gas is lost here (or vice versa if dust is acting as a net coolant) */
                         cell[i].Rad_E_gamma_Pred[k] = cell[i].Rad_E_gamma[k]; /* updated drifted */
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+                        cbe_rad_absorb_external_delta(i,k,de_rad,
+#ifdef RT_INFRARED
+                            (k==RT_FREQ_BIN_INFRARED ? cell[i].Radiation_Temperature_CoolingWeighted : cell[i].temperature()),
+#else
+                            cell[i].temperature(),
+#endif
+                            pp,cell);
+#endif
 #if defined(RT_EVOLVE_INTENSITIES)
                         { /* emission is isotropic: each of the N bins gets de_rad/N of energy. absorption takes the same fraction from every bin, keeping them positive and the angular shape intact */
                             int k_tmp; double e_bins=0; for(k_tmp=0;k_tmp<N_RT_INTENSITY_BINS;k_tmp++) {e_bins += RT_INTENSITY_BINS_DOMEGA*cell[i].Rad_Intensity[k][k_tmp];}
@@ -3314,6 +3326,9 @@ void gizmo_kokkos_finalize(void)
 #endif
 #ifdef GALSF_FB_FIRE_RT_LOCALRP
     radfb_rp_release_persistent_buffers();
+#endif
+#if defined(RT_SOURCE_INJECTION) && defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    rt_source_injection_release_touched_tracker();
 #endif
     gpu_topology_build_release();
     gizmo_gpu_copy_staging_release();

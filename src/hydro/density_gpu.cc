@@ -436,6 +436,18 @@ void hydro_evaluate_gpu(struct particle_data *P_host, struct gas_cell_data *Cell
             local.Gradients.Velocity = kc[ii].Gradients.Velocity;
             local.NV_T = kc[ii].NV_T;
             local.TimeBin = kp[ii].TimeBin;
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+            local.CBE_Rad_dt_face=get_particle_timestep_in_physical(ii,kp);
+            for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+                local.Rad_Kappa[kf]=kc[ii].Rad_Kappa[kf];
+                local.Rad_AbsorbFraction[kf]=rt_absorb_frac_albedo(ii,kf,kp,kc);
+                for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++)
+                    local.CBE_Rad_moments_pred[kf][kb][km]=kc[ii].CBE_Rad_moments_pred[kf][kb][km];
+            }
+#ifdef RT_INFRARED
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) local.CBE_Rad_IR_S_pred[kb]=kc[ii].CBE_Rad_IR_S_pred[kb];
+#endif
+#endif
 #ifdef MAGNETIC
             local.BPred = kc[ii].Bfield(); /* Bfield() = BPred * Density/Mass: convert from mass-weighted storage to physical B */
             local.Gradients.B = kc[ii].Gradients.B;

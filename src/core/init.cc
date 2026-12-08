@@ -10,6 +10,9 @@
 #include "../declarations/gpu_rng.h"
 #include "../mesh/kernel.h"
 #include "../eos/composition_registry.h"
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 
 
 /*! \file init.c
@@ -1072,6 +1075,18 @@ void init(void)
 #endif
 #ifdef CBE_INTEGRATOR
     do_cbe_initialization();
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int i=0;i<N_gas;i++) {
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double row[9]; for(int km=0;km<9;km++) row[km]=CellP[i].CBE_Rad_moments[kf][kb][km]; cbe_rad_repair_row(row);
+            for(int km=0;km<9;km++) { CellP[i].CBE_Rad_moments[kf][kb][km]=CellP[i].CBE_Rad_moments_pred[kf][kb][km]=row[km]; CellP[i].CBE_Rad_moments_dt[kf][kb][km]=0; }
+        }
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) { CellP[i].CBE_Rad_IR_S_pred[kb]=CellP[i].CBE_Rad_IR_S[kb]; CellP[i].CBE_Rad_IR_S_dt[kb]=0; }
+#endif
+        cbe_rad_publish_bridge(i,P,CellP);
+    }
+#endif
 #endif
 
 #ifdef DM_DISPERSION_LOOP_ACTIVE

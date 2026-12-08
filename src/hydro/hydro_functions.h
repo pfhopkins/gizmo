@@ -540,10 +540,12 @@ void hydro_accumulate_neighbor(
         rt_direct_ray_transport_compute_pair(local, P[j], CellP[j], VelPred_j, particle_vel_j_for_rt,
                                              Face_Area_Vec, Face_Area_Norm, V_i, V_j, Particle_Size_j,
                                              tau_c_i_ptr, dt_hydrostep, out);
+#if !defined(CBE_INTEGRATOR_RADIATION)
         rt_diffusion_explicit_compute_pair(local, j, P, CellP, VelPred_j, particle_vel_j_for_rt,
                                            kernel, rinv, Face_Area_Vec, Face_Area_Norm,
                                            V_i, V_j, Particle_Size_i, Particle_Size_j,
                                            face_vel_i, face_vel_j, tau_c_i_ptr, dt_hydrostep, out);
+#endif
     }
 
     /* ---- Flux assignment to particle i (hydro pass only) ---- */

@@ -3331,6 +3331,203 @@ static void do_cbe_postgravity_kernel(struct particle_data& pi)
 }
 #endif /* CBE_INTEGRATOR_OWN_MESH */
 
+#ifdef CBE_INTEGRATOR_RADIATION
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_symmetric_eigen(const double input[4][4], int n,
+                                    double eigenvalue[4], double eigenvector[4][4])
+{
+    double a[4][4]={{0}};
+    for(int i=0;i<n;i++) for(int j=0;j<n;j++) a[i][j]=input[i][j];
+    for(int i=0;i<4;i++) for(int j=0;j<4;j++) eigenvector[i][j]=(i==j);
+    for(int sweep=0;sweep<32;sweep++) {
+        int p=0,q=1;
+        double largest=0;
+        for(int i=0;i<n;i++) for(int j=i+1;j<n;j++)
+            if(fabs(a[i][j])>largest) { largest=fabs(a[i][j]); p=i; q=j; }
+        double scale=1;
+        for(int i=0;i<n;i++) scale+=fabs(a[i][i]);
+        if(largest<=2.0e-15*scale) break;
+        const double angle=0.5*atan2(2*a[p][q],a[q][q]-a[p][p]);
+        const double c=cos(angle),s=sin(angle);
+        for(int k=0;k<n;k++) {
+            const double akp=a[k][p],akq=a[k][q];
+            a[k][p]=c*akp-s*akq; a[k][q]=s*akp+c*akq;
+        }
+        for(int k=0;k<n;k++) {
+            const double apk=a[p][k],aqk=a[q][k];
+            a[p][k]=c*apk-s*aqk; a[q][k]=s*apk+c*aqk;
+        }
+        a[p][q]=a[q][p]=0;
+        for(int k=0;k<n;k++) {
+            const double vkp=eigenvector[k][p],vkq=eigenvector[k][q];
+            eigenvector[k][p]=c*vkp-s*vkq;
+            eigenvector[k][q]=s*vkp+c*vkq;
+        }
+    }
+    for(int i=0;i<n;i++) eigenvalue[i]=a[i][i];
+    for(int i=0;i<n-1;i++) for(int j=i+1;j<n;j++) if(eigenvalue[j]<eigenvalue[i]) {
+        const double x=eigenvalue[i]; eigenvalue[i]=eigenvalue[j]; eigenvalue[j]=x;
+        for(int k=0;k<n;k++) { const double y=eigenvector[k][i]; eigenvector[k][i]=eigenvector[k][j]; eigenvector[k][j]=y; }
+    }
+}
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_repair_row(double row[9])
+{
+    const double E=row[0];
+    if(!(E>0) || !isfinite(E)) { for(int k=0;k<9;k++) row[k]=0; return; }
+    double m[3]={row[1]/E,row[2]/E,row[3]/E};
+    double m2=m[0]*m[0]+m[1]*m[1]+m[2]*m[2];
+    if(!isfinite(m2)) { m[0]=m[1]=m[2]=0; m2=0; }
+    if(m2>1) { const double f=1/sqrt(m2); for(int k=0;k<3;k++) m[k]*=f; m2=1; }
+    double D[3][3]={{row[4]/E,row[6]/E,row[7]/E},
+                    {row[6]/E,row[5]/E,row[8]/E},
+                    {row[7]/E,row[8]/E,1-row[4]/E-row[5]/E}};
+    double C4[4][4]={{0}};
+    for(int i=0;i<3;i++) for(int j=0;j<3;j++) C4[i][j]=D[i][j]-m[i]*m[j];
+    double eval[4]={0},evec[4][4]={{0}};
+    cbe_rad_symmetric_eigen(C4,3,eval,evec);
+    const double target=DMAX(0.0,1-m2);
+    double sorted[3]={eval[2],eval[1],eval[0]},theta=0,cumulative=0;
+    int active=0;
+    for(int j=0;j<3;j++) {
+        cumulative+=sorted[j];
+        const double trial=(cumulative-target)/(j+1);
+        if(sorted[j]-trial>0 || (j==0 && target==0)) { active=j+1; theta=trial; }
+    }
+    if(target==0) { active=0; theta=sorted[0]; }
+    double projected[3]={0};
+    for(int j=0;j<3;j++) if(active>0) projected[j]=DMAX(0.0,eval[j]-theta);
+    double sum=projected[0]+projected[1]+projected[2];
+    if(sum>0) for(int j=0;j<3;j++) projected[j]*=target/sum;
+    for(int i=0;i<3;i++) for(int j=0;j<3;j++) {
+        D[i][j]=m[i]*m[j];
+        for(int q=0;q<3;q++) D[i][j]+=projected[q]*evec[i][q]*evec[j][q];
+    }
+    row[1]=E*m[0]; row[2]=E*m[1]; row[3]=E*m[2];
+    row[4]=E*D[0][0]; row[5]=E*D[1][1]; row[6]=E*D[0][1];
+    row[7]=E*D[0][2]; row[8]=E*D[1][2];
+}
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_decompose_s2(const double input[9], double &eta_iso,
+                                 int &n_atoms, double w_atom[4], double n_atom[4][3])
+{
+    double row[9]; for(int k=0;k<9;k++) row[k]=input[k];
+    eta_iso=0; n_atoms=0;
+    for(int a=0;a<4;a++) { w_atom[a]=0; for(int k=0;k<3;k++) n_atom[a][k]=0; }
+    if(!(row[0]>0)) { eta_iso=1; return; }
+    const double E=row[0],r3=sqrt(3.0);
+    double H[4][4]={{1,row[1]/E,row[2]/E,row[3]/E},
+      {row[1]/E,row[4]/E,row[6]/E,row[7]/E},
+      {row[2]/E,row[6]/E,row[5]/E,row[8]/E},
+      {row[3]/E,row[7]/E,row[8]/E,1-row[4]/E-row[5]/E}};
+    double A[4][4];
+    for(int i=0;i<4;i++) for(int j=0;j<4;j++) A[i][j]=H[i][j]*(i?r3:1)*(j?r3:1);
+    double ae[4],av[4][4]; cbe_rad_symmetric_eigen(A,4,ae,av);
+    eta_iso=DMIN(1.0,DMAX(0.0,ae[0]));
+    double R[4][4];
+    for(int i=0;i<4;i++) for(int j=0;j<4;j++)
+        R[i][j]=H[i][j]-eta_iso*((i==j) ? (i?1.0/3.0:1.0) : 0.0);
+    double re[4],rv[4][4]; cbe_rad_symmetric_eigen(R,4,re,rv);
+    double L[4][4]={{0}}; int rank=0;
+    const double rscale=1+fabs(R[0][0])+fabs(R[1][1])+fabs(R[2][2])+fabs(R[3][3]);
+    for(int q=0;q<4;q++) if(re[q]>2.0e-14*rscale) {
+        const double s=sqrt(re[q]); for(int i=0;i<4;i++) L[i][rank]=s*rv[i][q]; rank++;
+    }
+    for(int t=0;t<rank-1;t++) {
+        int p=-1,q=-1;
+        for(int a=t;a<rank;a++) {
+            double d=L[0][a]*L[0][a]; for(int k=1;k<4;k++) d-=L[k][a]*L[k][a];
+            if(d<=0 && p<0) p=a; if(d>=0 && q<0) q=a;
+        }
+        if(p<0 || q<0) break;
+        if(p==q) { if(p!=t) for(int k=0;k<4;k++) { const double x=L[k][t]; L[k][t]=L[k][p]; L[k][p]=x; } continue; }
+        if(p!=t) { for(int k=0;k<4;k++) { const double x=L[k][t]; L[k][t]=L[k][p]; L[k][p]=x; } if(q==t) q=p; }
+        double a=0,b=0,d=0;
+        for(int k=0;k<4;k++) { const double sign=(k==0)?1.0:-1.0; a+=sign*L[k][t]*L[k][t]; b+=sign*L[k][t]*L[k][q]; d+=sign*L[k][q]*L[k][q]; }
+        const double phi=0.5*atan2(2*b,a-d),cp=cos(phi),sp=sin(phi);
+        const double hi=0.5*(a+d)+sqrt(DMAX(0.0,0.25*(a-d)*(a-d)+b*b));
+        const double lo=a+d-hi,den=DMAX(hi-lo,MIN_REAL_NUMBER);
+        const double x=sqrt(DMAX(0.0,-lo/den)),y=sqrt(DMAX(0.0,hi/den));
+        const double c=x*cp+y*(-sp),s=x*sp+y*cp;
+        for(int k=0;k<4;k++) { const double u=L[k][t],v=L[k][q]; L[k][t]=c*u+s*v; L[k][q]=-s*u+c*v; }
+    }
+    for(int a=0;a<rank;a++) {
+        if(L[0][a]<0) for(int k=0;k<4;k++) L[k][a]=-L[k][a];
+        const double w=L[0][a]*L[0][a]; if(!(w>0)) continue;
+        w_atom[n_atoms]=w;
+        for(int k=0;k<3;k++) n_atom[n_atoms][k]=L[k+1][a]/L[0][a];
+        n_atoms++;
+    }
+    for(int a=0;a<n_atoms-1;a++) for(int b=a+1;b<n_atoms;b++) {
+        volatile int swap=(w_atom[b]>w_atom[a]);
+        if(!swap && w_atom[b]==w_atom[a]) for(int k=0;k<3;k++) if(n_atom[b][k]!=n_atom[a][k]) { swap=n_atom[b][k]<n_atom[a][k]; break; }
+        if(swap) { const double w=w_atom[a]; w_atom[a]=w_atom[b]; w_atom[b]=w; for(int k=0;k<3;k++) { const double x=n_atom[a][k]; n_atom[a][k]=n_atom[b][k]; n_atom[b][k]=x; } }
+    }
+}
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_half_flux(const double input[9], double inv_V_phys,
+                              const double N_out[3], double beta_F, double c_r,
+                              double flux_out[9], double &flux_E_frac_out)
+{
+    for(int k=0;k<9;k++) flux_out[k]=0; flux_E_frac_out=0;
+    double row[9]; for(int k=0;k<9;k++) row[k]=input[k]; cbe_rad_repair_row(row);
+    const double e=row[0]*inv_V_phys; if(!(e>0) || !(c_r>0)) return;
+    double eta,w[4],n[4][3]; int na; cbe_rad_decompose_s2(row,eta,na,w,n);
+    const double beta=DMIN(1.0,DMAX(-1.0,beta_F)),s=beta;
+    const double J0=0.5*(1-s)*(0.5*(1+s)-beta);
+    const double J1=0.5*(1-s)*((1+s+s*s)/3.0-0.5*beta*(1+s));
+    const double J2=0.5*(1-s)*((1+s+s*s+s*s*s)/4.0-beta*(1+s+s*s)/3.0);
+    const double pref=c_r*e*eta,JT=0.5*(J0-J2);
+    flux_out[0]+=pref*J0;
+    for(int k=0;k<3;k++) flux_out[1+k]+=pref*J1*N_out[k];
+    double T[3][3]; for(int i=0;i<3;i++) for(int j=0;j<3;j++) T[i][j]=pref*(J2*N_out[i]*N_out[j]+JT*((i==j)-N_out[i]*N_out[j]));
+    flux_out[4]+=T[0][0]; flux_out[5]+=T[1][1]; flux_out[6]+=T[0][1]; flux_out[7]+=T[0][2]; flux_out[8]+=T[1][2];
+    for(int a=0;a<na;a++) {
+        const double mu=n[a][0]*N_out[0]+n[a][1]*N_out[1]+n[a][2]*N_out[2];
+        const double f=c_r*e*w[a]*DMAX(0.0,mu-beta);
+        flux_out[0]+=f; for(int k=0;k<3;k++) flux_out[1+k]+=f*n[a][k];
+        flux_out[4]+=f*n[a][0]*n[a][0]; flux_out[5]+=f*n[a][1]*n[a][1];
+        flux_out[6]+=f*n[a][0]*n[a][1]; flux_out[7]+=f*n[a][0]*n[a][2]; flux_out[8]+=f*n[a][1]*n[a][2];
+    }
+    flux_E_frac_out=flux_out[0]/(c_r*e);
+}
+
+KOKKOS_INLINE_FUNCTION
+static void cbe_rad_ugks_face_flux(const double row_i[9], const double row_j[9],
+    double inv_V_i_phys, double inv_V_j_phys, const double N_out[3], const double dp_hat[3], double beta_F,
+    double c_r, double rho_i_phys, double rho_j_phys, double kappa_i,
+    double kappa_j, double dt_i, double dt_j,
+    double dx_phys, double S_i, double S_j, double flux_out[9], double &flux_S_out)
+{
+    double fi[9],fj[9],frac_i,frac_j,N_in[3]={-N_out[0],-N_out[1],-N_out[2]};
+    cbe_rad_half_flux(row_i,inv_V_i_phys,N_out,beta_F,c_r,fi,frac_i);
+    cbe_rad_half_flux(row_j,inv_V_j_phys,N_in,-beta_F,c_r,fj,frac_j);
+    const double li=c_r*DMAX(0.0,rho_i_phys*kappa_i),lj=c_r*DMAX(0.0,rho_j_phys*kappa_j);
+    const double lambda=(li>0 && lj>0)?2*li*lj/(li+lj):0;
+    const double h=DMAX(0.0,DMIN(dt_i,dt_j)),z=lambda*h;
+    const double ex=(z<50)?exp(-z):0;
+    const double B=(z<1.0e-6)?1-0.5*z+z*z/6:(1-ex)/z;
+    const double ei=row_i[0]*inv_V_i_phys,ej=row_j[0]*inv_V_j_phys,ef=0.5*(ei+ej);
+    double equilibrium[9]={-c_r*beta_F*ef,c_r*ef*N_out[0]/3,c_r*ef*N_out[1]/3,c_r*ef*N_out[2]/3,
+                           -c_r*beta_F*ef/3,-c_r*beta_F*ef/3,0,0,0};
+    const double normal_projection=N_out[0]*dp_hat[0]+N_out[1]*dp_hat[1]+N_out[2]*dp_hat[2];
+    const double grad=(dx_phys>0)?((ej-ei)/dx_phys)*normal_projection:0;
+    const double time_coeff=(lambda>0)?((1-2*B+ex)/lambda):0;
+    const double diffusion=-c_r*c_r*time_coeff*grad/3;
+    for(int k=0;k<9;k++) flux_out[k]=B*(fi[k]-fj[k])+(1-B)*equilibrium[k];
+    flux_out[0]+=diffusion;
+    const double fourth=-c_r*c_r*time_coeff*grad/15;
+    flux_out[4]+=fourth*(1+2*N_out[0]*N_out[0]);
+    flux_out[5]+=fourth*(1+2*N_out[1]*N_out[1]);
+    flux_out[6]+=fourth*(2*N_out[0]*N_out[1]); flux_out[7]+=fourth*(2*N_out[0]*N_out[2]); flux_out[8]+=fourth*(2*N_out[1]*N_out[2]);
+    const double ratio_i=(row_i[0]>0)?S_i/row_i[0]:0,ratio_j=(row_j[0]>0)?S_j/row_j[0]:0;
+    flux_S_out=flux_out[0]*((flux_out[0]>=0)?ratio_i:ratio_j);
+}
+#endif
+
 #endif /* CBE_INTEGRATOR */
 
 #endif /* CBE_INTEGRATOR_FUNCTIONS_H */

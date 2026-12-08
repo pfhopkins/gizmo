@@ -14,6 +14,9 @@
 #include "../core/proto.h"
 #include "../mesh/kernel.h"
 #include "../sidm/dm_cooling_tables.h"   /* InitCool_dm() declaration only; the full dm_fluid_functions.h chain belongs in GPU_OBJS TUs where Kokkos_Core.hpp is in-scope, not in host TUs like this one */
+#ifdef CBE_INTEGRATOR_RADIATION
+#include "../radiation/rt_functions.h"
+#endif
 
 
 /*! \file begrun.c
@@ -701,6 +704,29 @@ void begrun(void)
 #endif
 #ifdef RADTRANSFER
     rt_set_simple_inits(RestartFlag);
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    for(int i=0;i<N_gas;i++) {
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) {
+            double cbe_energy=0;
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) cbe_energy+=CellP[i].CBE_Rad_moments[kf][kb][0];
+            if(cbe_energy==0 && CellP[i].Rad_E_gamma[kf]>0) {
+                const double E=CellP[i].Rad_E_gamma[kf];
+                for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) for(int km=0;km<9;km++) CellP[i].CBE_Rad_moments[kf][kb][km]=CellP[i].CBE_Rad_moments_pred[kf][kb][km]=0;
+                CellP[i].CBE_Rad_moments[kf][0][0]=CellP[i].CBE_Rad_moments_pred[kf][0][0]=E;
+                CellP[i].CBE_Rad_moments[kf][0][4]=CellP[i].CBE_Rad_moments_pred[kf][0][4]=E/3;
+                CellP[i].CBE_Rad_moments[kf][0][5]=CellP[i].CBE_Rad_moments_pred[kf][0][5]=E/3;
+#ifdef RT_INFRARED
+                if(kf==RT_FREQ_BIN_INFRARED) {
+                    const double T=DMAX((double)CellP[i].Radiation_Temperature,MIN_REAL_NUMBER);
+                    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) CellP[i].CBE_Rad_IR_S[kb]=CellP[i].CBE_Rad_IR_S_pred[kb]=0;
+                    CellP[i].CBE_Rad_IR_S[0]=CellP[i].CBE_Rad_IR_S_pred[0]=E/T;
+                }
+#endif
+            }
+        }
+        cbe_rad_publish_bridge(i,P,CellP);
+    }
+#endif
 #endif
 #if defined(COOLING) && defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES)
     if(RestartFlag != 1) /* the external chemistry's species are in place now (from the IC file or snapshot, or CHIMES's equilibrium start): fill the cache the rest of the code reads from the cell. a restart restores it with the cells. this runs after rt_set_simple_inits, which resets the radiation chemistry's ionization states */

@@ -112,6 +112,14 @@ struct RtSrcInjActiveState {
  * Trivially copyable; runner captures by value into device lambdas. */
 struct RtSrcInjDeviceContext : NeighborLoopDeviceContextBase {
     const RtSrcLocalIn *per_active_local;   /* UVM, [num_active]; nullptr when num_active==0 */
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+    int          *touched_local_gas;
+    int          *n_touched_local_gas;
+    unsigned int *touched_epoch;
+    int           touched_capacity;
+    int           num_local_gas;
+    unsigned int  epoch;
+#endif
 };
 
 /* ============================================================================
@@ -130,13 +138,14 @@ struct RtSrcInjDeviceContext : NeighborLoopDeviceContextBase {
  * rt_source_injection_apply_grain_rdi_boundary_fixup() there.
  * ========================================================================== */
 KOKKOS_INLINE_FUNCTION
-static void rt_source_injection_pair_body(
+static int rt_source_injection_pair_body(
     const RtSrcLocalIn& local,
     struct particle_data& Pj,
     struct gas_cell_data& Cj,
     double r2,
     const Vec3<double>& dp)
 {
+    int touched=0;
     double r = sqrt(r2);
     double hinv, hinv3, hinv4;
     kernel_hinv(local.KernelRadius, &hinv, &hinv3, &hinv4);
@@ -175,6 +184,7 @@ static void rt_source_injection_pair_body(
 
     for (int k = 0; k < N_RT_FREQ_BINS; k++) {
         double dE = wk * local.Luminosity[k];
+        if(dE!=0) touched=1;
         Vec3<double> dfluxes = {};
         /* returned accreted radiation (in the last band) had no direction when the sink captured it: it is given back as energy
            only (spread over the neighbours with the same weights), with isotropic intensities, no first-absorption kick and no
@@ -242,6 +252,28 @@ static void rt_source_injection_pair_body(
 #ifdef RT_EVOLVE_ENERGY
         Kokkos::atomic_add(&Cj.Rad_E_gamma_Pred[k], dE);
 #endif
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        {
+            double nhat[3]={-dp[0]/r,-dp[1]/r,-dp[2]/r}; volatile int axis=0;
+            if(fabs(nhat[1])>fabs(nhat[axis])) axis=1; if(fabs(nhat[2])>fabs(nhat[axis])) axis=2;
+            const int kb=(2*axis+(nhat[axis]<0))%CBE_INTEGRATOR_NBASIS;
+            const double eb=f_beamed*dE,ei=(1-f_beamed)*dE;
+            const double add[9]={dE,eb*nhat[0],eb*nhat[1],eb*nhat[2],eb*nhat[0]*nhat[0]+ei/3,eb*nhat[1]*nhat[1]+ei/3,eb*nhat[0]*nhat[1],eb*nhat[0]*nhat[2],eb*nhat[1]*nhat[2]};
+            for(int km=0;km<9;km++) { Kokkos::atomic_add(&Cj.CBE_Rad_moments[k][kb][km],(MyFloat)add[km]); Kokkos::atomic_add(&Cj.CBE_Rad_moments_pred[k][kb][km],(MyFloat)add[km]); }
+#ifdef RT_REPROCESS_INJECTED_PHOTONS
+            if(donation_bin>-1 && dE_donation>0) {
+                const double iso[9]={dE_donation,0,0,0,dE_donation/3,dE_donation/3,0,0,0};
+                for(int km=0;km<9;km++) { Kokkos::atomic_add(&Cj.CBE_Rad_moments[donation_bin][kb][km],(MyFloat)iso[km]); Kokkos::atomic_add(&Cj.CBE_Rad_moments_pred[donation_bin][kb][km],(MyFloat)iso[km]); }
+#ifdef RT_INFRARED
+                if(donation_bin==RT_FREQ_BIN_INFRARED) { const double Td=DMAX((double)Cj.Dust_Temperature,MIN_REAL_NUMBER); Kokkos::atomic_add(&Cj.CBE_Rad_IR_S[kb],(MyFloat)(dE_donation/Td)); Kokkos::atomic_add(&Cj.CBE_Rad_IR_S_pred[kb],(MyFloat)(dE_donation/Td)); }
+#endif
+            }
+#endif
+#ifdef RT_INFRARED
+            if(k==RT_FREQ_BIN_INFRARED) { const double Temit=DMAX((double)Cj.Radiation_Temperature,MIN_REAL_NUMBER); Kokkos::atomic_add(&Cj.CBE_Rad_IR_S[kb],(MyFloat)(dE/Temit)); Kokkos::atomic_add(&Cj.CBE_Rad_IR_S_pred[kb],(MyFloat)(dE/Temit)); }
+#endif
+        }
+#endif
 #ifdef RT_REPROCESS_INJECTED_PHOTONS
         if (donation_bin > -1) {
             Kokkos::atomic_add(&Cj.Rad_E_gamma[donation_bin], dE_donation);
@@ -282,6 +314,7 @@ static void rt_source_injection_pair_body(
 #endif /* RT_EVOLVE_FLUX */
 #endif /* RT_INJECT_PHOTONS_DISCRETELY */
     } /* for k < N_RT_FREQ_BINS */
+    return touched;
 }
 
 /* ============================================================================
@@ -332,6 +365,15 @@ struct RtSrcInjectionSpec {
     struct NeighborData {
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        int           neighbor_index;
+        int          *touched_local_gas;
+        int          *n_touched_local_gas;
+        unsigned int *touched_epoch;
+        int           touched_capacity;
+        int           num_local_gas;
+        unsigned int  epoch;
+#endif
     };
 
     /* Aux — toplevel-owned active source pack. host_locals[active_slot] is
@@ -429,6 +471,15 @@ struct RtSrcInjectionSpec {
         n.neighbor_particle = &dctx.P[j];
         n.neighbor_cell     = (dctx.CellP != nullptr && dctx.P[j].Type == 0)
                               ? &dctx.CellP[j] : nullptr;
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        n.neighbor_index      = j;
+        n.touched_local_gas   = dctx.touched_local_gas;
+        n.n_touched_local_gas = dctx.n_touched_local_gas;
+        n.touched_epoch       = dctx.touched_epoch;
+        n.touched_capacity    = dctx.touched_capacity;
+        n.num_local_gas       = dctx.num_local_gas;
+        n.epoch               = dctx.epoch;
+#endif
         return n;
     }
 
@@ -484,7 +535,19 @@ struct RtSrcInjectionSpec {
         if (Pj.StellarAge == All.Time) return;
 #endif
 
-        rt_source_injection_pair_body(active.local, Pj, Cj, r2, dp);
+        const int touched=rt_source_injection_pair_body(active.local, Pj, Cj, r2, dp);
+#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+        if(touched && neighbor.neighbor_index>=0 && neighbor.neighbor_index<neighbor.num_local_gas &&
+           neighbor.touched_local_gas && neighbor.n_touched_local_gas && neighbor.touched_epoch) {
+            const unsigned int old=Kokkos::atomic_exchange(&neighbor.touched_epoch[neighbor.neighbor_index],neighbor.epoch);
+            if(old!=neighbor.epoch) {
+                const int slot=Kokkos::atomic_fetch_add(neighbor.n_touched_local_gas,1);
+                if(slot<neighbor.touched_capacity) neighbor.touched_local_gas[slot]=neighbor.neighbor_index;
+            }
+        }
+#else
+        (void)touched;
+#endif
     }
 };
 
