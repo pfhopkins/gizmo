@@ -41,7 +41,7 @@ struct OwnLeaf {
 int g_valid = 0;
 /* Demand gate.  Every decision is rank-uniform (taken from vote results); only the local timings differ per rank. */
 int g_wanted = 0;                 /* the map is to be built */
-integertime g_tree_ti = -1;       /* time of the last tree build or moment refresh; -1 once a due build was tried */
+integertime g_tree_ti = -1;       /* armed at a tree build or moment refresh; -1 after a failed build, invalidate, or stale check */
 int g_tree_usable = 0;            /* that build's usable flag */
 double g_t_tree0 = -1;                           /* local wall clock: start of the current tree build */
 long g_last_tree_gen = -1;                       /* force_treebuild_generation() of the tree whose account is open (rank-uniform) */
@@ -269,7 +269,7 @@ void build_failed(int vote, double t_call)
         const double t_failed = MPI_Wtime() - t_call;
         g_b_local = g_map_this_tree ? g_b_local + t_failed : t_failed;   /* every attempt of this tree, as for a successful build */
         g_b_dirty = 1;
-        g_wanted = 0; g_E_nogain = g_E_off_last;
+        g_wanted = 0; g_E_nogain = (!g_map_this_tree && g_n_tree > 0) ? DMAX(g_E_off_last, g_E_tree) : g_E_off_last;
         if(ThisTask == 0) {printf("source-reach map: off (its build failed)\n"); fflush(stdout);}
     }
     release_all();

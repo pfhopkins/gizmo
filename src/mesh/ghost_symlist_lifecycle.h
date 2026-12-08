@@ -138,9 +138,9 @@ static inline void gizmo_request_filtered_ghost_import(const char *caller_name,
 
     double t1 = my_second(); double child0_gi = CPU_ChildCharged;
     ghost_exchange_run(&sp);
+    cpu_charge_child(CPU_GHOSTIMPORT, cpu_minus_children(timediff(t1, my_second()), child0_gi));
     free(qh);
     free(qpos);
-    cpu_charge_child(CPU_GHOSTIMPORT, cpu_minus_children(timediff(t1, my_second()), child0_gi));
 }
 
 /* gizmo_request_filtered_ghost_import_fresh — collective-safe variant.
