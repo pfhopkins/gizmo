@@ -3885,6 +3885,7 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
 
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, Kokkos::LaunchBounds<256, 2>> kick_policy(0, n_act);
         Kokkos::parallel_for("transport_substep_kick_compact_kernel", kick_policy, KOKKOS_LAMBDA(int aa) {
+            if(kwarn && Kokkos::atomic_load(&kwarn[0]) > 0) {return;}
             const struct transport_substep_kick_static &ks = kstat[aa];
             const int i = ks.cell_idx;
             if(i < 0) {return;}
@@ -4105,15 +4106,22 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
                 if(kf == RT_FREQ_BIN_INFRARED) {
 #ifdef COOLING
                     const double de_reemit = de_abs * (1. - IRBand_opacity_fraction_from_gas_absorption);
-                    kd.InternalEnergy_FromIR_Pending += (de_abs * IRBand_opacity_fraction_from_gas_absorption) / ks.Mass;
+                    const double de_heat = (de_abs * IRBand_opacity_fraction_from_gas_absorption) / ks.Mass;
+                    ef += de_reemit;
+                    const double next_u_ir_pending = kd.InternalEnergy_FromIR_Pending + de_heat;
+                    if(!isfinite(ef) || !isfinite(next_u_ir_pending)) {
+                        if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                        return;
+                    }
+                    kd.InternalEnergy_FromIR_Pending = next_u_ir_pending;
 #else
                     const double de_reemit = e0 + total_de_dt * dt_entr - ef;
-#endif
                     ef += de_reemit;
-                }
-                if(!isfinite(ef)) {
-                    if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
-                    return;
+                    if(!isfinite(ef)) {
+                        if(kwarn) {Kokkos::atomic_inc(&kwarn[0]);}
+                        return;
+                    }
+#endif
                 }
                 if(donation_target_bin >= 0) {kd.Rad_E_gamma[donation_target_bin] += (MyFloat)de_abs;}
                 if(ef < 0.) {ef = 0.;}
@@ -4258,9 +4266,14 @@ int transport_substep_kick_hbm_run(struct particle_data *P_host, struct gas_cell
         return 1;
     }
 
-    /* Between sub-steps: download boundary export cells (multi-rank) and the 8-byte fatal warning
-     * counter on the same stream/fence so any non-finite cell triggers an immediate controlled stop
-     * before publishing partial state to peers or running another sub-step. */
+    /* Between sub-steps: when this rank has boundary exports (n_exp_now > 0), download them and
+     * the 8-byte fatal warning counter on the same stream/fence so any non-finite cell triggers an
+     * immediate controlled stop before publishing partial state to peers. When n_exp_now == 0,
+     * avoid adding a blocking GPU fence per sub-step: the kick kernel short-circuits on
+     * kwarn[0] > 0 (preventing any subsequent sub-step from mutating kdyn or kcells after a fatal
+     * cell), nothing is published to host or peers, and either the next export round or the final
+     * transport_substep_kick_hbm_flush_and_release() reads warn_h[0] and triggers controlled stop
+     * 7718 before copying anything back to CellP_host/P_host. */
     if(n_act > 0) {
         int warn_h[2] = {0, 0};
         const int n_exp_now = (NTask > 1 && g_kick_hbm_exp_n > 0)

@@ -55,10 +55,6 @@ double g_E_nogain = -1;           /* the unmapped imbalance at which the map las
 double g_B_all = -1;              /* the map's build cost, slowest rank (-1: never built) */
 double g_e_fresh = -1;            /* corridor imbalance of the first discovery on the current map (-1: none yet) */
 double g_q_fresh = 0;             /* that discovery's largest per-rank query count */
-double g_dens_fresh = -1;         /* density runner wall time of the first density call on the current tree (-1: none yet) */
-double g_dens_q_fresh = 0;        /* that density call's largest per-rank active count */
-double g_dens_time_pending = 0;   /* local wall time of the most recent density() call, piggybacked on next gate vote */
-long long g_dens_q_pending = 0;   /* local active count of that density() call */
 int g_cur_censored = 0;           /* the current tree's no-map imbalance includes a stopped cold call (a lower bound) */
 int g_off_censored = 0;           /* the no-map baseline in g_E_off_last is such a lower bound */
 double g_E_decay = 0;             /* imbalance above that, summed since: the map's decay, to set against a rebuild */
@@ -86,6 +82,15 @@ double g_now_drift = 0.0;
  * performance choice, not a bound: on the fire and nuclear-zoom test problems all but ~1 in 50,000 post-density radii stay
  * within 10% of their value at the build (most within 1%), and 1.25 bought fewer stale leaves at more envelopes. */
 const double SOURCE_REACH_RADIUS_MARGIN = 1.1;
+
+/* Per-leaf drift allowance caps (measured performance choices, not correctness bounds): on long-lived
+ * trees with high-divVmax nuclear leaves, uncapped divVmax * g_lifetime_drift clips grown_radius() to
+ * All.MaxKernelRadius, causing O(NTopleaves) full-box scans in build_own_lists() (7-8 s on 64-1024 GPUs
+ * in caar_x8 / caar_x128). Capping widen at 4x the leaf side and growth at 2.0 keeps build_own_lists()
+ * O(0.1-0.5 s) while covering >99% of normal top-leaf drift; any fast leaf that later exceeds its cap
+ * automatically falls back to the exact node bound in source_reach_map_verdict(). */
+const double SOURCE_REACH_MAX_WIDEN_LEAF_MULT = 4.0;
+const double SOURCE_REACH_MAX_GROWTH_ALLOWANCE = 2.0;
 
 inline float float_at_or_above(double x) {float f = (float) x; return ((double) f >= x) ? f : nextafterf(f, INFINITY);}
 inline float float_at_or_below(double x) {float f = (float) x; return ((double) f <= x) ? f : nextafterf(f, -INFINITY);}
@@ -329,17 +334,14 @@ void build_now(int usable)
                post-hydro kicks; every rank rounds each leaf's bounds down to the same allowance
                the owner's lists were tested with (or less) */
             /* Cap per-leaf drift allowances to a local multiple of each leaf's own scale.
-             * Nodes[no].len, Extnodes[no].vmax/divVmax, and g_lifetime_drift are replicated
-             * identically across all ranks, so these caps are strictly rank-uniform.  This
-             * prevents high-divVmax nuclear leaves from clipping grown_radius() to
-             * All.MaxKernelRadius on long-lived trees (which caused O(NTopleaves) full-box
-             * scans in build_own_lists); if a fast leaf later outgrows its cap,
-             * source_reach_map_verdict() automatically falls back to the exact node bound. */
+             * Nodes[no].len, Extnodes[no].vmax/divVmax, and g_lifetime_drift are replicated at
+             * top-leaf flush (any local excess before flush only makes the owner's cap slightly
+             * more conservative in source_reach_map_verdict(), which already marks the leaf stale). */
             const double raw_widen  = TREE_NODE_WIDENING_DELTA((double) Extnodes[no].vmax, g_lifetime_drift);
             const double raw_growth = (double) Extnodes[no].divVmax * g_lifetime_drift;
-            const double max_widen  = 4.0 * (double) Nodes[no].len;
+            const double max_widen  = SOURCE_REACH_MAX_WIDEN_LEAF_MULT * (double) Nodes[no].len;
             g_widen_allowed[t]  = float_at_or_below(DMIN(raw_widen, max_widen));
-            g_growth_allowed[t] = float_at_or_below(DMIN(raw_growth, 2.0));
+            g_growth_allowed[t] = float_at_or_below(DMIN(raw_growth, SOURCE_REACH_MAX_GROWTH_ALLOWANCE));
             if(DomainTask[t] == ThisTask) {
                 OwnLeaf own; own.leaf = t; own.half_len = float_at_or_below(0.5 * (double) Nodes[no].len);
                 own.recv_first = own.recv_end = 0;
@@ -460,6 +462,7 @@ void build_now(int usable)
                     }
                 }
                 g_recv.swap(sorted_recv);
+                std::vector<SourceReachEntry>().swap(sorted_recv);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16)
 #endif
@@ -536,7 +539,6 @@ void source_reach_map_build(int usable)
         } else if(g_n_tree > 0) {g_E_off_last = g_E_tree; g_n_off_last = g_n_tree; g_off_censored = g_cur_censored;}
         g_cur_censored = 0;
         g_E_tree = 0; g_n_tree = 0; g_map_this_tree = 0;
-        g_dens_fresh = -1; g_dens_q_fresh = 0; g_dens_time_pending = 0.0; g_dens_q_pending = 0; g_E_decay = 0;
         g_last_tree_gen = tree_gen;
     }
     g_tree_ti = All.Ti_Current; g_tree_usable = usable;
@@ -605,12 +607,6 @@ double source_reach_map_cold_budget(void)
     return (g_b_local >= 0) ? g_b_local : g_tb_local;   /* what the map would cost: its last build, or the tree build it is part of */
 }
 
-void source_reach_map_note_density_time(double t_density, long long n_active)
-{
-    g_dens_time_pending = (t_density > 0.0) ? t_density : 0.0;
-    g_dens_q_pending = (n_active > 0) ? n_active : 0;
-}
-
 void source_reach_map_gate_fill(long long *v, double t_discovery, int stopped, long long n_queries)
 {
     v[0] = -vote_us(t_discovery);                            /* -> slowest rank */
@@ -619,57 +615,29 @@ void source_reach_map_gate_fill(long long *v, double t_discovery, int stopped, l
     v[3] = (g_b_local < 0) ? 1 : -vote_us(g_b_local);        /* -> slowest map build; 1 = never built */
     v[4] = stopped ? -1 : 0;                                 /* -> some rank stopped its cold receiver walk */
     v[5] = -(n_queries > 0 ? n_queries : 0);                 /* -> the largest per-rank query count */
-    v[6] = -vote_us(g_dens_time_pending);                    /* -> slowest rank's recent density() wall time */
-    v[7] = -(g_dens_q_pending > 0 ? g_dens_q_pending : 0);   /* -> largest per-rank density() active count */
-    g_dens_time_pending = 0.0;
-    g_dens_q_pending = 0;
 }
 
 void source_reach_map_gate_apply(const long long *a, int symmetric)
 {
-    const double tb = -a[2] * 1.0e-6;
+    if(!symmetric) {return;}
+    const double tmax = -a[0] * 1.0e-6, tmin = a[1] * 1.0e-6, tb = -a[2] * 1.0e-6;
     g_B_all = (a[3] > 0) ? -1.0 : -a[3] * 1.0e-6;
     g_b_dirty = 0;
-    const double d_tmax = -a[6] * 1.0e-6;
-    const double d_q = (double) (-a[7]);
-    if(d_q > 0.0 && d_tmax > 0.0) {
-        if(g_dens_fresh < 0.0) {g_dens_fresh = d_tmax; g_dens_q_fresh = d_q;}
-        else {
-            const double allowed_d = DMAX(0.05, g_dens_fresh * DMAX(0.10, d_q / DMAX(1.0, g_dens_q_fresh)));
-            g_E_decay += DMAX(d_tmax - allowed_d, 0.0);
-        }
-    }
-    if(!symmetric) {
-        if(tb > 0.0) {
-            const double rebuild_cost = tb + (g_map_this_tree ? DMAX(g_B_all, 0.0) : 0.0);
-            if(g_E_decay > rebuild_cost && !TreeReconstructFlag) {
-                TreeReconstructFlag = 1;
-                if(ThisTask == 0) {printf("source-reach map: tree rebuild requested (tree widening decay %g s > rebuild cost %g s)\n", g_E_decay, rebuild_cost); fflush(stdout);}
-                g_E_decay = 0;
-            }
-        }
-        return;
-    }
-    const double tmax = -a[0] * 1.0e-6, tmin = a[1] * 1.0e-6;
     /* Do not mix unmapped discoveries (e.g. after a failed stale refresh cleared g_valid) into mapped savings. */
     if(!g_map_this_tree || g_valid) {g_E_tree += DMAX(tmax - tmin, 0.0); g_n_tree++;}
     if(g_map_this_tree && g_valid) {
         /* a map decays on a long-lived tree (members past what it allowed for fall back to the node bound); once the imbalance it has
-           let back (plus any density widening decay) exceeds what a tree build and a map build cost, the tree is rebuilt (rank-uniform) */
+           let back exceeds what a tree build and a map build cost, the tree is rebuilt, and the map with it (rank-uniform) */
         const double e = DMAX(tmax - tmin, 0.0);
         const double q = (double) (-a[5]);
-        if(q > 0.0) {
-            if(g_e_fresh < 0) {g_e_fresh = e; g_q_fresh = q;}
-            /* what a fresh map lets through at this call's size: scaled with query count, with a small tiny-step noise floor */
-            const double allowed = DMAX(0.02, g_e_fresh * DMAX(0.05, q / DMAX(1.0, g_q_fresh)));
-            g_E_decay += DMAX(e - allowed, 0.0);
-        }
-    }
-    if(tb > 0.0) {
-        const double rebuild_cost = tb + (g_map_this_tree ? DMAX(g_B_all, 0.0) : 0.0);
+        if(g_e_fresh < 0) {g_e_fresh = e; g_q_fresh = q;}
+        /* what a fresh map lets through at this call's size: the first call's imbalance, scaled up with the query count */
+        const double allowed = g_e_fresh * DMAX(1.0, q / DMAX(1.0, g_q_fresh));
+        g_E_decay += DMAX(e - allowed, 0.0);
+        const double rebuild_cost = tb + DMAX(g_B_all, 0.0);
         if(g_E_decay > rebuild_cost && !TreeReconstructFlag) {
             TreeReconstructFlag = 1;
-            if(ThisTask == 0) {printf("source-reach map: tree rebuild requested (map + density decay %g s > tree + map build %g s)\n", g_E_decay, rebuild_cost); fflush(stdout);}
+            if(ThisTask == 0) {printf("source-reach map: tree rebuild requested (map decay %g s > tree + map build %g s)\n", g_E_decay, rebuild_cost); fflush(stdout);}
             g_E_decay = 0;
         }
     }
