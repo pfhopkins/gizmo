@@ -182,7 +182,9 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
                     pp[idx].CBE_basis_moments[b][m]*=scale;
                     pp[idx].CBE_basis_moments_pred[b][m]*=scale;
                 }
+        }
 #if defined(GRAIN_BACKREACTION) && (GRAIN_EVOLUTION & (32|64))
+        if(mass_before_evolution>0) {
             double dm_vol=0;
             for(int kv=0;kv<GRAIN_NUM_VOLATILE_SPECIES;kv++) dm_vol+=(double)pp[idx].Grain_DeltaVolatileMass[kv];
             if(dm_vol!=0) {
@@ -193,8 +195,8 @@ static void grain_drag_kernel(int idx, struct particle_data *pp, struct gas_cell
                     pp[idx].Grain_DeltaMomentum[k]+=delta_p_evolution;
                 }
             }
-#endif
         }
+#endif
 #endif
         return;
     }
