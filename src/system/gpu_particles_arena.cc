@@ -1,4 +1,4 @@
-/* gpu_particles_arena.cc — Step 13 Phase 1
+/* gpu_particles_arena.cc
  *
  * See gpu_particles_arena.h for design notes.
  *
@@ -9,8 +9,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <Kokkos_Core.hpp>
+#include <exception>
+#include <string>
+#if defined(KOKKOS_ENABLE_HIP)
+#include <hip/hip_runtime.h>   /* hipMemAdvise, for the particle-storage placement policy below */
+#elif defined(KOKKOS_ENABLE_CUDA)
+#include <cuda_runtime.h>      /* cudaMemAdvise, for the particle-storage placement policy below */
+#endif
 
 /* GPU All mirror: must precede allvars.h so nvc++ sees `All` (=All_dev) when it
  * eagerly parses templates in declarations/allvars.h that reference it. Matches
@@ -19,15 +27,15 @@
 #include "../declarations/allvars.h"
 #include "../declarations/lifecycle_counters.h"
 #include "../core/proto.h"
-#include "../core/step_phases.h"
+#include "../core/timestep_functions.h"
 #include "gpu_particles_arena.h"
 #include "../mesh/gpu_neighbor_list.h"
 
 
-/* Under UVM-canonical particles (commit 0d9e74b4), P[] and CellP[] live in
+/* Under UVM-canonical particles, P[] and CellP[] live in
  * Kokkos::SharedSpace and the arena is a pure pointer alias. Acquire copies
  * pointers; invalidate / mark_clean / refresh / set_site are pure no-ops kept
- * as stable API for callers. The Phase-8a debug-guard infrastructure
+ * as stable API for callers. The prior debug-guard infrastructure
  * (per-acquire serial counters, per-call-site tracking strings) was removed
  * since the byte-compare guard it served is unreachable under the alias
  * scheme. */
@@ -48,7 +56,6 @@ extern "C" void gpu_particles_arena_acquire(int min_capacity,
     g_gpu_arena_acquire_counter++;
 
     if(min_capacity <= 0) {min_capacity = 1;}
-    gizmo_step_phase_record("arena_acquire_calls", 1.0);
     arena_P         = P_host;
     arena_CellP     = CellP_host;
     arena_capacity_ = min_capacity;
@@ -70,6 +77,458 @@ extern "C" void gpu_particles_arena_refresh_from_host(int min_capacity,
     (void)min_capacity; (void)P_host; (void)CellP_host; (void)site;
 }
 
+/* ---- compact staging buffers (see the contract in gpu_particles_arena.h) ---- */
+
+/* Persistent grow-only pinned staging pool: avoids per-call hipMalloc/hipFree/munmap
+ * churn and pageable DMA bounce copies across cooling and drift batches. Handed back
+ * before Kokkos::finalize() via particle_staging_pool_release(). */
+static struct ParticleStagingBatch g_stage_pool = {NULL, NULL, NULL, NULL, NULL, 0, 0, 0};
+static int g_stage_pool_in_use = 0;
+static int g_stage_pool_pinned = 0;
+/* Second pinned host-only staging slot for double-buffered async host/GPU pipelining
+ * (shares the primary batch's single device allocation -> zero extra GPU HBM). */
+static struct ParticleStagingBatch g_stage_host2 = {NULL, NULL, NULL, NULL, NULL, 0, 0, 0};
+static int g_stage_host2_in_use = 0;
+static int g_stage_host2_pinned = 0;
+
+static void *particle_staging_alloc_pinned_host(size_t nbytes, const char *label)
+{
+    try { return Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label ? label : "particle_staging_pinned", nbytes); }
+    catch(const std::exception &) { return NULL; }
+}
+
+static void particle_staging_free_raw(struct ParticleStagingBatch *batch, int is_pinned)
+{
+    if(!batch) {return;}
+    if(is_pinned) {
+        if(batch->host_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(batch->host_P);    batch->host_P    = NULL;}
+        if(batch->host_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(batch->host_Cell); batch->host_Cell = NULL;}
+    } else {
+        delete[] batch->host_P;    batch->host_P    = NULL;
+        delete[] batch->host_Cell; batch->host_Cell = NULL;
+    }
+    delete[] batch->index;     batch->index     = NULL;
+    if(batch->dev_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(batch->dev_P);    batch->dev_P    = NULL;}
+    if(batch->dev_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(batch->dev_Cell); batch->dev_Cell = NULL;}
+    batch->capacity = batch->count = batch->gas_count = 0;
+}
+
+static void particle_staging_free_host2(void)
+{
+    if(g_stage_host2_pinned) {
+        if(g_stage_host2.host_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(g_stage_host2.host_P);    g_stage_host2.host_P    = NULL;}
+        if(g_stage_host2.host_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(g_stage_host2.host_Cell); g_stage_host2.host_Cell = NULL;}
+    } else {
+        delete[] g_stage_host2.host_P;    g_stage_host2.host_P    = NULL;
+        delete[] g_stage_host2.host_Cell; g_stage_host2.host_Cell = NULL;
+    }
+    delete[] g_stage_host2.index; g_stage_host2.index = NULL;
+    g_stage_host2.dev_P = NULL; g_stage_host2.dev_Cell = NULL;
+    g_stage_host2.capacity = g_stage_host2.count = g_stage_host2.gas_count = 0;
+    g_stage_host2_pinned = 0;
+}
+
+/* Reclaim the idle persistent staging pool under memory pressure. Returns 1 if
+ * resident storage was actually released, so callers can retry the failed alloc once. */
+extern "C" int particle_staging_pool_trim_if_idle(void)
+{
+    int trimmed = 0;
+    if(!g_stage_pool_in_use && (g_stage_pool.host_P || g_stage_pool.host_Cell
+                                || g_stage_pool.index || g_stage_pool.dev_P || g_stage_pool.dev_Cell))
+    {
+        particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+        g_stage_pool_pinned = 0;
+        trimmed = 1;
+    }
+    if(!g_stage_host2_in_use && (g_stage_host2.host_P || g_stage_host2.host_Cell || g_stage_host2.index))
+    {
+        particle_staging_free_host2();
+        trimmed = 1;
+    }
+    return trimmed;
+}
+
+extern "C" void particle_staging_pool_release(void)
+{
+    particle_staging_free_host2();
+    g_stage_host2_in_use = 0;
+    particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+    g_stage_pool_in_use = 0;
+    g_stage_pool_pinned = 0;
+}
+
+/* Explicit per-rank combined pinned-host retention budget covering BOTH the primary staging
+ * pool and the optional double-buffering partner. Enforced whenever the primary grows or either
+ * slot returns to the pool: evicts an idle partner first, and releases an idle primary if it
+ * alone exceeds the cap so heavy multi-physics configs do not park excess page-locked RAM. */
+static const size_t PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES = 800ULL * 1024ULL * 1024ULL;
+
+static void particle_staging_enforce_pinned_retain_budget(void)
+{
+    const size_t elem_bytes = sizeof(struct particle_data) + sizeof(struct gas_cell_data);
+    const size_t primary_bytes = (g_stage_pool_pinned && g_stage_pool.host_P)
+                               ? ((size_t)g_stage_pool.capacity * elem_bytes) : 0;
+    const size_t partner_bytes = (g_stage_host2_pinned && g_stage_host2.host_P)
+                               ? ((size_t)g_stage_host2.capacity * elem_bytes) : 0;
+    if(primary_bytes + partner_bytes > PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES)
+    {
+        if(!g_stage_host2_in_use && g_stage_host2.host_P)
+        {
+            particle_staging_free_host2();
+        }
+        if(!g_stage_pool_in_use && primary_bytes > PARTICLE_STAGING_COMBINED_PINNED_RETAIN_BUDGET_BYTES)
+        {
+            particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+            g_stage_pool_pinned = 0;
+        }
+    }
+}
+
+extern "C" int particle_staging_acquire(struct ParticleStagingBatch *batch, int capacity)
+{
+    if(!batch) {return 0;}
+    /* Free anything the batch is already holding, so re-acquiring cannot strand the
+       previous buffers. Requires the caller to have zero-initialised it once. */
+    particle_staging_release(batch);
+    if(capacity <= 0) {capacity = 1;}
+
+    /* Primary path: borrow from the persistent pinned pool (O(1) reuse when capacity fits). */
+    if(!g_stage_pool_in_use)
+    {
+        if(g_stage_pool.capacity >= capacity && g_stage_pool.host_P && g_stage_pool.host_Cell
+           && g_stage_pool.index && g_stage_pool.dev_P && g_stage_pool.dev_Cell)
+        {
+            g_stage_pool_in_use = 1;
+            *batch = g_stage_pool;
+            batch->count = batch->gas_count = 0;
+            return 1;
+        }
+        particle_staging_free_raw(&g_stage_pool, g_stage_pool_pinned);
+        g_stage_pool_pinned = 0;
+
+        struct ParticleStagingBatch fresh = {NULL, NULL, NULL, NULL, NULL, 0, 0, 0};
+        int pinned = 0;
+        fresh.host_P    = (struct particle_data *) particle_staging_alloc_pinned_host(
+                              (size_t)capacity * sizeof(struct particle_data), "particle_staging_hP");
+        fresh.host_Cell = (struct gas_cell_data *) particle_staging_alloc_pinned_host(
+                              (size_t)capacity * sizeof(struct gas_cell_data), "particle_staging_hCell");
+        if(fresh.host_P && fresh.host_Cell)
+        {
+            pinned = 1;
+        }
+        else
+        {
+            if(fresh.host_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(fresh.host_P);    fresh.host_P    = NULL;}
+            if(fresh.host_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(fresh.host_Cell); fresh.host_Cell = NULL;}
+            try {
+                fresh.host_P    = new struct particle_data[(size_t)capacity];
+                fresh.host_Cell = new struct gas_cell_data[(size_t)capacity];
+            }
+            catch(const std::exception &) { particle_staging_free_raw(&fresh, 0); return 0; }
+        }
+        try { fresh.index = new int[(size_t)capacity]; }
+        catch(const std::exception &) { particle_staging_free_raw(&fresh, pinned); return 0; }
+        fresh.dev_P    = (struct particle_data *) gizmo_gpu_alloc_device(
+                             (size_t)capacity * sizeof(struct particle_data), "particle_staging_P");
+        fresh.dev_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_device(
+                             (size_t)capacity * sizeof(struct gas_cell_data), "particle_staging_Cell");
+        if(!fresh.host_P || !fresh.host_Cell || !fresh.index || !fresh.dev_P || !fresh.dev_Cell)
+            { particle_staging_free_raw(&fresh, pinned); return 0; }
+        fresh.capacity = capacity;
+        g_stage_pool = fresh;
+        g_stage_pool_pinned = pinned;
+        g_stage_pool_in_use = 1;
+        particle_staging_enforce_pinned_retain_budget();
+        *batch = g_stage_pool;
+        batch->count = batch->gas_count = 0;
+        return 1;
+    }
+
+    /* Fallback path if a second batch is ever acquired while the pool is in use. */
+    try {
+        batch->host_P    = new struct particle_data[(size_t)capacity];
+        batch->host_Cell = new struct gas_cell_data[(size_t)capacity];
+        batch->index     = new int[(size_t)capacity];
+    }
+    catch(const std::exception &) { particle_staging_free_raw(batch, 0); return 0; }
+    batch->dev_P    = (struct particle_data *) gizmo_gpu_alloc_device(
+                          (size_t)capacity * sizeof(struct particle_data), "particle_staging_P");
+    batch->dev_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_device(
+                          (size_t)capacity * sizeof(struct gas_cell_data), "particle_staging_Cell");
+    if(!batch->host_P || !batch->host_Cell || !batch->index || !batch->dev_P || !batch->dev_Cell)
+        { particle_staging_free_raw(batch, 0); return 0; }
+    batch->capacity = capacity;
+    return 1;
+}
+
+extern "C" void particle_staging_release(struct ParticleStagingBatch *batch)
+{
+    if(!batch) {return;}
+    if(g_stage_pool_in_use && batch->dev_P && batch->dev_P == g_stage_pool.dev_P)
+    {
+        g_stage_pool_in_use = 0;
+        particle_staging_enforce_pinned_retain_budget();
+        batch->host_P = NULL; batch->host_Cell = NULL;
+        batch->dev_P  = NULL; batch->dev_Cell  = NULL;
+        batch->index  = NULL;
+        batch->capacity = batch->count = batch->gas_count = 0;
+        return;
+    }
+    particle_staging_free_raw(batch, 0);
+}
+
+using UmHostP   = Kokkos::View<struct particle_data*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmHostC   = Kokkos::View<struct gas_cell_data*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmPinnedP = Kokkos::View<struct particle_data*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmPinnedC = Kokkos::View<struct gas_cell_data*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmDevP    = Kokkos::View<struct particle_data*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+using UmDevC    = Kokkos::View<struct gas_cell_data*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+
+static inline int particle_staging_host_is_pinned(const struct ParticleStagingBatch *batch)
+{
+    return (g_stage_pool_pinned && batch->host_P == g_stage_pool.host_P)
+        || (g_stage_host2_pinned && batch->host_P == g_stage_host2.host_P);
+}
+
+extern "C" int particle_staging_acquire_host_partner(const struct ParticleStagingBatch *primary,
+                                                     int capacity,
+                                                     struct ParticleStagingBatch *partner)
+{
+    if(!primary || !partner || capacity <= 0 || capacity > primary->capacity
+       || !primary->dev_P || !primary->dev_Cell) {return 0;}
+    if(!particle_staging_host_is_pinned(primary)) {return 0;}
+    if(g_stage_host2_in_use) {return 0;}
+    if(g_stage_host2.capacity < capacity || !g_stage_host2.host_P || !g_stage_host2.host_Cell || !g_stage_host2.index)
+    {
+        particle_staging_free_host2();
+        g_stage_host2.host_P = (struct particle_data *) particle_staging_alloc_pinned_host(
+                                   (size_t)capacity * sizeof(struct particle_data), "particle_staging_hP2");
+        g_stage_host2.host_Cell = (struct gas_cell_data *) particle_staging_alloc_pinned_host(
+                                   (size_t)capacity * sizeof(struct gas_cell_data), "particle_staging_hCell2");
+        if(!g_stage_host2.host_P || !g_stage_host2.host_Cell)
+        {
+            g_stage_host2_pinned = 1;   /* free any partial pinned allocation cleanly */
+            particle_staging_free_host2();
+            return 0;
+        }
+        g_stage_host2_pinned = 1;
+        try { g_stage_host2.index = new int[(size_t)capacity]; }
+        catch(const std::exception &) { particle_staging_free_host2(); return 0; }
+        g_stage_host2.capacity = capacity;
+    }
+    g_stage_host2_in_use = 1;
+    *partner = g_stage_host2;
+    partner->dev_P    = primary->dev_P;
+    partner->dev_Cell = primary->dev_Cell;
+    partner->capacity = capacity;
+    partner->count = partner->gas_count = 0;
+    return 1;
+}
+
+extern "C" void particle_staging_release_host_partner(struct ParticleStagingBatch *partner)
+{
+    if(!partner) {return;}
+    if(g_stage_host2_in_use && partner->host_P && partner->host_P == g_stage_host2.host_P)
+    {
+        g_stage_host2_in_use = 0;
+        particle_staging_enforce_pinned_retain_budget();
+    }
+    partner->host_P = NULL; partner->host_Cell = NULL;
+    partner->dev_P  = NULL; partner->dev_Cell  = NULL;
+    partner->index  = NULL;
+    partner->capacity = partner->count = partner->gas_count = 0;
+}
+
+extern "C" int particle_staging_pack_host(struct ParticleStagingBatch *batch, const int *idx, int n,
+                                          struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(!batch) {return 0;}
+    batch->count = batch->gas_count = 0;
+    if(!idx || !pp || n <= 0) {return 0;}
+    if(n > batch->capacity) {
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "particle staging: asked to stage %d elements into %d slots",
+                 n, batch->capacity);
+        gizmo_request_controlled_stop(7718, msg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+
+    int n_gas = 0, tail = n, k;
+    for(k = 0; k < n; k++)
+    {
+        if(pp[idx[k]].Type == 0) {batch->index[n_gas++] = idx[k];}
+        else                     {batch->index[--tail]  = idx[k];}
+    }
+    if(n_gas > 0 && !cell) {
+        gizmo_request_controlled_stop(7719, "particle staging: gas particles staged but CellP is null",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+
+    batch->count     = n;
+    batch->gas_count = n_gas;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int j = 0; j < n; j++)
+    {
+        const int i = batch->index[j];
+        batch->host_P[j] = pp[i];
+        if(j < n_gas) {batch->host_Cell[j] = cell[i];}
+    }
+    return 1;
+}
+
+extern "C" int particle_staging_h2d_async(struct ParticleStagingBatch *batch)
+{
+    if(!batch || batch->count <= 0) {return 1;}
+    const int n = batch->count, n_gas = batch->gas_count;
+    const Kokkos::DefaultExecutionSpace exec;
+    try {
+        if(particle_staging_host_is_pinned(batch)) {
+            Kokkos::deep_copy(exec, UmDevP(batch->dev_P, (size_t)n), UmPinnedP(batch->host_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmDevC(batch->dev_Cell, (size_t)n_gas), UmPinnedC(batch->host_Cell, (size_t)n_gas));}
+        } else {
+            Kokkos::deep_copy(exec, UmDevP(batch->dev_P, (size_t)n), UmHostP(batch->host_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmDevC(batch->dev_Cell, (size_t)n_gas), UmHostC(batch->host_Cell, (size_t)n_gas));}
+        }
+        return 1;
+    }
+    catch(const std::exception &) { return 0; }
+}
+
+extern "C" int particle_staging_d2h_async(struct ParticleStagingBatch *batch)
+{
+    if(!batch || batch->count <= 0) {return 1;}
+    const int n = batch->count, n_gas = batch->gas_count;
+    const Kokkos::DefaultExecutionSpace exec;
+    try {
+        if(particle_staging_host_is_pinned(batch)) {
+            Kokkos::deep_copy(exec, UmPinnedP(batch->host_P, (size_t)n), UmDevP(batch->dev_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmPinnedC(batch->host_Cell, (size_t)n_gas), UmDevC(batch->dev_Cell, (size_t)n_gas));}
+        } else {
+            Kokkos::deep_copy(exec, UmHostP(batch->host_P, (size_t)n), UmDevP(batch->dev_P, (size_t)n));
+            if(n_gas > 0) {Kokkos::deep_copy(exec, UmHostC(batch->host_Cell, (size_t)n_gas), UmDevC(batch->dev_Cell, (size_t)n_gas));}
+        }
+        return 1;
+    }
+    catch(const std::exception &) { return 0; }
+}
+
+extern "C" void particle_staging_unpack_host(struct ParticleStagingBatch *batch,
+                                             struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(!batch || !pp || batch->count <= 0) {return;}
+    const int n = batch->count, n_gas = batch->gas_count;
+    if(n_gas > 0 && !cell) {return;}
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int j = 0; j < n; j++)
+    {
+        const int i = batch->index[j];
+        pp[i] = batch->host_P[j];
+        if(j < n_gas) {cell[i] = batch->host_Cell[j];}
+    }
+}
+
+extern "C" int particle_staging_gather(struct ParticleStagingBatch *batch, const int *idx, int n,
+                                       struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(!particle_staging_pack_host(batch, idx, n, pp, cell)) {return 0;}
+    /* Construct fence label before queueing GPU work so label allocation cannot fail
+     * after a copy is already in flight. */
+    std::string fence_label;
+    try { fence_label = "stg_gather"; }
+    catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging gather label alloc failed: %s", e.what());
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        batch->count = batch->gas_count = 0;
+        return 0;
+    }
+    const int copy_ok = particle_staging_h2d_async(batch);
+    /* Always drain the submitting execution space even if the second copy threw,
+     * so any already-enqueued particle copy completes before returning. If the
+     * fence itself fails, device completion is unknown -> fail-fast per gizmo_fatal.h
+     * rather than letting callers reuse/free buffers or run Kokkos::finalize(). */
+    try { Kokkos::DefaultExecutionSpace().fence(fence_label); }
+    catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging gather fence failed: %s", e.what());
+        gizmo_fatal_hard_exit_reviewed(90009003, msg, __FILE__, __LINE__, __FUNCTION__);
+    }
+    if(!copy_ok) {
+        gizmo_request_controlled_stop(90009001, "particle staging: host-to-device copy failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        batch->count = batch->gas_count = 0;
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int particle_staging_scatter(struct ParticleStagingBatch *batch,
+                                        struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(!batch || !pp || batch->count <= 0) {return 1;}
+    if(batch->gas_count > 0 && !cell) {return 0;}
+    std::string fence_label;
+    try { fence_label = "stg_scatter"; }
+    catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging scatter label alloc failed: %s", e.what());
+        gizmo_request_controlled_stop(90009001, msg, __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+    const int copy_ok = particle_staging_d2h_async(batch);
+    /* Drain even on partial copy failure so completion is guaranteed before returning.
+     * Fence failure leaves completion unknown -> fail-fast per gizmo_fatal.h. */
+    try { Kokkos::DefaultExecutionSpace().fence(fence_label); }
+    catch(const std::exception &e) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "particle staging scatter fence failed: %s", e.what());
+        gizmo_fatal_hard_exit_reviewed(90009003, msg, __FILE__, __LINE__, __FUNCTION__);
+    }
+    if(!copy_ok) {
+        gizmo_request_controlled_stop(90009001, "particle staging: device-to-host copy failed",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 0;
+    }
+    particle_staging_unpack_host(batch, pp, cell);
+    return 1;
+}
+
+/* See the header for why the storage is per-caller and why the refresh is
+   unconditional. */
+extern "C" int drift_kick_table_mirror_refresh(double **storage, struct DriftKickTableView *view)
+{
+    if(!storage || !view) {return 1;}
+
+    *view = drift_kick_table_view(NULL, NULL, 0.0, 0.0, All.Timebase_interval,
+                                  All.ComovingIntegrationOn ? 1 : 0);
+    if(!view->comoving) {return 0;}   /* tables never built; the elapsed-time branch needs none of them */
+
+    if(!*storage) {
+        *storage = (double *) gizmo_gpu_alloc_shared(2 * DRIFT_TABLE_LENGTH * sizeof(double), NULL);
+        if(!*storage) {
+            gizmo_request_controlled_stop(929701, "drift/gravkick table mirror allocation failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            return 1;
+        }
+    }
+    for(int i = 0; i < DRIFT_TABLE_LENGTH; i++) {
+        (*storage)[i]                      = DriftTable[i];
+        (*storage)[DRIFT_TABLE_LENGTH + i] = GravKickTable[i];
+    }
+    *view = drift_kick_table_view(*storage, *storage + DRIFT_TABLE_LENGTH,
+                                  DriftTable_logTimeBegin, DriftTable_logTimeMax,
+                                  All.Timebase_interval, 1);
+    return 0;
+}
+
 extern "C" void gpu_particles_arena_release(void)
 {
     /* P/CellP storage is owned by allocate.cc and persists to process exit;
@@ -80,12 +539,605 @@ extern "C" void gpu_particles_arena_release(void)
     arena_valid_    = 0;
 }
 
-extern "C" void *gpu_particles_uvm_alloc(size_t nbytes)
+/* ---------------------------------------------------------------------------------------
+ * Placement policy for the bulk managed particle arrays (P and CellP).
+ *
+ * On AMD GPUs these arrays live in HIP managed memory and are demand-paged: a page moves
+ * to whichever side touched it last. Every timestep both sides sweep them -- the host in
+ * domain exchange, Peano-Hilbert ordering, ghost writeback and merge/split, the device in
+ * the tree data path, the neighbour walks and the physics kernels -- so the traffic
+ * pattern decides whether the pages settle anywhere at all.
+ *
+ * Which way that falls depends on how much reuse each page gets, and measurement on
+ * Frontier shows the two regimes cleanly. On a SMALL footprint the device's repeated walks
+ * give each page enough reuse that it settles device-resident, and biasing the pages toward
+ * the host merely turns those reads into permanent Infinity-Fabric traffic: a 1e7-particle
+ * run loses 2-5%. On a LARGE footprint no page gets that reuse, every cycle re-migrates the
+ * array wholesale, and the migration never converges: a 4e7-particle run gains ~10% from a
+ * stable host placement, and a 291.8-million-particle restart on 16 nodes gains a factor of
+ * 4.2 on the first density pass -- without it that job spent its entire 30-minute wall on
+ * startup and reached one sync-point, against 78 with it. Adding nodes does not help,
+ * because the page count is set by the problem size and not by the rank count.
+ *
+ * So the policy is chosen from the per-rank footprint rather than applied unconditionally,
+ * and it is applied only to P and CellP. It must NOT be extended to the tree's device
+ * mirror, which is read tens of thousands of times per build and is unambiguously
+ * device-owned; the same advice applied there costs ~43 s in the gravity walk alone.
+ *
+ * What the advice does is set a PREFERRED location and map the other side in as an
+ * accessor. It is a placement bias, not a prohibition on migrating, and it does not change
+ * what any code may read or write. Correctness never depends on it: if the runtime declines
+ * the hint the run is slower, and nothing else changes.
+ *
+ * NVIDIA GPUs split by memory model. A PCIe-attached GPU (A100, H100 PCIe) demand-pages managed
+ * memory between host and device as above, but measured there the device side should own it: on
+ * a 12M-particle cosmological zoom on Lonestar6 A100 nodes (6 ranks, ~7 GB of particle storage
+ * per rank) device-preferred placement ran 5% faster than no hint, while host-preferred gained in
+ * the tree build and the gradient and force loops and gave all of it back in the density walk,
+ * the kicks and the sinks, finishing level with no hint. So a PCIe-attached GPU prefers the
+ * device at any footprint. A Grace-Hopper node reads managed memory coherently from both sides;
+ * there the default is no hint, since a host preference would hold the arrays in the Grace
+ * memory, which the GPU reaches at a fraction of its own memory's bandwidth. An explicit
+ * override applies on both.
+ * -------------------------------------------------------------------------------------- */
+
+/*! Footprint above which host-preferred placement is chosen, as total per-rank bytes of P
+ *  plus CellP. Empirical, from the three Frontier workloads above, at 64 to 128 ranks: the
+ *  4e7-particle case measures ~2.3 GB per rank and wins, the 3e8-particle case ~9 GB per rank
+ *  and wins outright, and the 1e7-particle case -- several times smaller again, and with a
+ *  much smaller gas fraction -- loses. That leaves a wide window rather than a boundary, so
+ *  the exact value is not delicate; it is a first cut to be revisited as production-size
+ *  measurements accumulate, and a run can be forced either way to measure it.
+ *
+ *  Note that this is ALLOCATED CAPACITY, not the count of live particles, so it carries
+ *  PartAllocFactor with it -- as do the three figures above, which were read from the
+ *  allocations themselves, so the cutoff and the calibration are in the same units. Live
+ *  particles are the better predictor of how many pages actually move, and the two part
+ *  company on a run with an unusually generous allocation factor; a run near the cutoff
+ *  should be measured both ways rather than reasoned about. */
+#define PARTICLE_STORAGE_HOST_PREFERRED_MIN_BYTES ((size_t) 1024 * 1024 * 1024)
+
+/*! ⚠ THE HOST-PREFERRED PLACEMENT IS A STOPGAP, NOT A DESIGN. It is here because the largest
+ *  runs would otherwise not complete, and it is accepted on those terms alone. Keeping the bulk
+ *  particle storage on the host is the opposite of what this port is for: every routine moved
+ *  onto the device has to reach across the fabric for it, so the hint buys a large win today by
+ *  making a larger one harder to reach. It is a debt to be repaid by putting enough of the
+ *  consumers on the device that the storage can follow them, not a setting to tune around.
+ *
+ *  ⛔ THEREFORE: a single device flip measured against this placement is NOT a verdict on that
+ *  flip. Priced one at a time against host-resident storage, every one of them loses, because
+ *  each pays the fabric crossing alone while the saving only appears once enough of them move
+ *  together. Any such measurement must be paired with an arm that moves the placement too --
+ *  which is what the DEVICE setting below exists for.
+ *
+ *  Where this rank's particle storage should prefer to live. `particle_arena_bytes` is the total
+ *  for P plus CellP, so the two arrays always decide together and a gas-free run is judged on P
+ *  alone. GPU_PARTICLE_STORAGE_PLACEMENT overrides the decision for validation and tuning;
+ *  leaving it unset is the production path. */
+#define PARTICLE_STORAGE_PLACEMENT_NONE   0   /* no hint: pages settle wherever they are used */
+#define PARTICLE_STORAGE_PLACEMENT_HOST   1   /* prefer host, map the device in as an accessor */
+#define PARTICLE_STORAGE_PLACEMENT_DEVICE 2   /* prefer device, map the host in as an accessor */
+
+#if defined(KOKKOS_ENABLE_CUDA)
+/*! Whether the host reads and writes CUDA managed memory in place (Grace-Hopper) rather than through page
+ *  migration (a PCIe-attached GPU). Storage outside CUDA managed memory is not paged at all and counts as
+ *  coherent; an attribute that cannot be read counts as not coherent. */
+static int cuda_managed_memory_is_host_coherent(void)
+{
+    static int coherent = -1;
+    if(coherent < 0) {
+        int attr = 0, dev = 0;
+        if(!std::is_same<GIZMO_KOKKOS_SHARED_SPACE, Kokkos::CudaUVMSpace>::value) {coherent = 1;}
+        else if(cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&attr, cudaDevAttrDirectManagedMemAccessFromHost, dev) == cudaSuccess) {coherent = attr ? 1 : 0;}
+        else {coherent = 0;}
+    }
+    return coherent;
+}
+#endif
+
+#if defined(KOKKOS_ENABLE_HIP)
+/*! Whether the host and HIP device share unified physical HBM as an integrated APU (MI300A, where
+ *  hipDeviceAttributeIntegrated == 1 and Kokkos_ARCH_AMD_GFX942_APU makes HIPSpace host-accessible)
+ *  rather than crossing a discrete host-device fabric (MI250X on Frontier, where hipDeviceAttributeIntegrated == 0
+ *  even when XNACK pageable access is enabled over 36 GB/s Infinity Fabric). */
+static int hip_memory_is_host_coherent_apu(void)
+{
+    static int coherent = -1;
+    if(coherent < 0) {
+        int integrated = 0, dev = 0;
+        if(Kokkos::SpaceAccessibility<Kokkos::HostSpace, Kokkos::HIPSpace>::accessible &&
+           hipGetDevice(&dev) == hipSuccess &&
+           hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess) {
+            coherent = integrated ? 1 : 0;
+        } else {
+            coherent = 0;
+        }
+    }
+    return coherent;
+}
+#endif
+
+static int particle_storage_placement(size_t particle_arena_bytes)
+{
+#if defined(GPU_PARTICLE_STORAGE_PLACEMENT)
+    (void) particle_arena_bytes;
+    /* Anything outside the three named values keeps the original meaning of a nonzero setting,
+     * so a Config carrying an older value still selects what it always selected. */
+    return (GPU_PARTICLE_STORAGE_PLACEMENT == PARTICLE_STORAGE_PLACEMENT_NONE)
+             ? PARTICLE_STORAGE_PLACEMENT_NONE
+         : (GPU_PARTICLE_STORAGE_PLACEMENT == PARTICLE_STORAGE_PLACEMENT_DEVICE)
+             ? PARTICLE_STORAGE_PLACEMENT_DEVICE
+             : PARTICLE_STORAGE_PLACEMENT_HOST;
+#else
+#if defined(KOKKOS_ENABLE_CUDA)
+    (void) particle_arena_bytes;
+    return cuda_managed_memory_is_host_coherent() ? PARTICLE_STORAGE_PLACEMENT_NONE : PARTICLE_STORAGE_PLACEMENT_DEVICE;
+#elif defined(KOKKOS_ENABLE_HIP)
+    if(hip_memory_is_host_coherent_apu()) {return PARTICLE_STORAGE_PLACEMENT_NONE;}
+    return (particle_arena_bytes >= PARTICLE_STORAGE_HOST_PREFERRED_MIN_BYTES)
+             ? PARTICLE_STORAGE_PLACEMENT_HOST : PARTICLE_STORAGE_PLACEMENT_NONE;
+#else
+    return (particle_arena_bytes >= PARTICLE_STORAGE_HOST_PREFERRED_MIN_BYTES)
+             ? PARTICLE_STORAGE_PLACEMENT_HOST : PARTICLE_STORAGE_PLACEMENT_NONE;
+#endif
+#endif
+}
+
+#if defined(KOKKOS_ENABLE_CUDA)
+/* cudaMemAdvise takes the target as a device ordinal (cudaCpuDeviceId for the host) up to CUDA 12 and as a cudaMemLocation from CUDA 13 on. */
+static cudaError_t cuda_memory_advise(void *p, size_t nbytes, cudaMemoryAdvise advice, int device)
+{
+#if CUDART_VERSION >= 13000
+    cudaMemLocation location;
+    location.type = (device == cudaCpuDeviceId) ? cudaMemLocationTypeHost : cudaMemLocationTypeDevice;
+    location.id = (device == cudaCpuDeviceId) ? 0 : device;
+    return cudaMemAdvise(p, nbytes, advice, location);
+#else
+    return cudaMemAdvise(p, nbytes, advice, device);
+#endif
+}
+#endif
+
+/*! Ask the driver for one placement on one managed buffer: a preferred location on one side and
+ *  in-place access from the other, so whichever side is preferred, the other reaches the pages
+ *  without moving them. The two requests are independent and either can be refused alone, so each
+ *  outcome is returned as text for the caller's report. Returns 1 if both were accepted, 0 if
+ *  either was refused, and -1 where nothing was asked of the driver (no GPU, no current device,
+ *  or storage that is not managed memory), so the caller reports neither a hint nor a refusal. */
+static int managed_memory_advise(void *p, size_t nbytes, int placement, const char **pref_result, const char **access_result)
+{
+    *pref_result = *access_result = "not applicable";
+    const int on_device = (placement == PARTICLE_STORAGE_PLACEMENT_DEVICE);
+#if defined(KOKKOS_ENABLE_HIP)
+    int dev = 0;
+    if(hipGetDevice(&dev) != hipSuccess) {return -1;}   /* nothing was asked of the driver */
+    hipError_t rc_pref = hipMemAdvise(p, nbytes, hipMemAdviseSetPreferredLocation, on_device ? dev : hipCpuDeviceId);
+    hipError_t rc_acc  = hipMemAdvise(p, nbytes, hipMemAdviseSetAccessedBy, on_device ? hipCpuDeviceId : dev);
+    *pref_result = hipGetErrorString(rc_pref); *access_result = hipGetErrorString(rc_acc);
+    return (rc_pref == hipSuccess && rc_acc == hipSuccess);
+#elif defined(KOKKOS_ENABLE_CUDA)
+    if(!std::is_same<GIZMO_KOKKOS_SHARED_SPACE, Kokkos::CudaUVMSpace>::value) {return -1;}
+    int dev = 0;
+    if(cudaGetDevice(&dev) != cudaSuccess) {return -1;}   /* nothing was asked of the driver */
+    cudaError_t rc_pref = cuda_memory_advise(p, nbytes, cudaMemAdviseSetPreferredLocation, on_device ? dev : cudaCpuDeviceId);
+    cudaError_t rc_acc  = cuda_memory_advise(p, nbytes, cudaMemAdviseSetAccessedBy, on_device ? cudaCpuDeviceId : dev);
+    *pref_result = cudaGetErrorString(rc_pref); *access_result = cudaGetErrorString(rc_acc);
+    return (rc_pref == cudaSuccess && rc_acc == cudaSuccess);
+#else
+    (void) p; (void) nbytes; (void) on_device;
+    return -1;
+#endif
+}
+
+
+/* The placement the driver accepted for each live bulk-array buffer (P and CellP; during a capacity change the old and new
+ * buffers of each briefly coexist), keyed by its address: set when it is allocated, dropped when it is freed. */
+struct ParticleStoragePlacementRecord {const void *buffer; int placement;};
+static ParticleStoragePlacementRecord particle_storage_placements[4] = {};
+
+static void particle_storage_placement_record(const void *buffer, int placement)
+{
+    for(auto &r : particle_storage_placements) {if(r.buffer == buffer) {r.placement = placement; return;}}
+    for(auto &r : particle_storage_placements) {if(!r.buffer) {r.buffer = buffer; r.placement = placement; return;}}
+}
+
+static int particle_storage_placement_of(const void *buffer)
+{
+    for(const auto &r : particle_storage_placements) {if(buffer && r.buffer == buffer) {return r.placement;}}
+    return PARTICLE_STORAGE_PLACEMENT_NONE;   /* unknown buffer: no confirmed placement */
+}
+
+/*! Apply the placement policy to one freshly allocated buffer, before anything touches it, so
+ *  that the first write already lands where the policy wants it. `particle_arena_bytes` is
+ *  zero for buffers that are not one of the bulk particle record arrays, which is how
+ *  everything else served by this allocator is left alone. */
+static void particle_storage_apply_placement(void *p, size_t nbytes, size_t particle_arena_bytes)
+{
+    if(!p || nbytes == 0 || particle_arena_bytes == 0) {return;}
+    const int placement = particle_storage_placement(particle_arena_bytes);
+    particle_storage_placement_record(p, PARTICLE_STORAGE_PLACEMENT_NONE);   /* until a hint is accepted below */
+    if(placement == PARTICLE_STORAGE_PLACEMENT_NONE) {return;}
+    const char *where = (placement == PARTICLE_STORAGE_PLACEMENT_DEVICE) ? "device" : "host";
+    const char *pref_result, *access_result;
+    const int accepted = managed_memory_advise(p, nbytes, placement, &pref_result, &access_result);
+    if(accepted < 0) {return;}
+    if(!accepted)
+    {
+        /* The two calls are independent, so one of them can be refused on its own and leave
+         * the other standing. Name which, rather than claim the default placement is back:
+         * a later measurement made against a half-applied hint is otherwise read as a
+         * measurement of the default. Said once; the run continues either way. */
+        static int reported = 0;
+        if(!reported && ThisTask == 0)
+        {
+            reported = 1;
+            printf("Particle storage: the %s-preferred placement hint was not fully applied "
+                   "(preferred location: %s; other-side access: %s). Whatever part of it was accepted "
+                   "stands, and the run continues at whatever speed that gives.\n",
+                   where, pref_result, access_result);
+            fflush(stdout);
+        }
+        return;
+    }
+    particle_storage_placement_record(p, placement);
+    /* Deliberately not latched: the capacity can change while the run is going, and each
+     * change reallocates and re-applies. One line per application is what shows that it did,
+     * and capacity changes are rare enough to be worth a line of their own anyway. */
+    if(ThisTask == 0)
+    {
+        printf("Particle storage: %s-preferred placement applied to %g MByte "
+               "(particle arrays total %g MByte on this rank).\n",
+               where,
+               (double) nbytes / (1024.0 * 1024.0),
+               (double) particle_arena_bytes / (1024.0 * 1024.0));
+        fflush(stdout);
+    }
+}
+
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY && defined(KOKKOS_ENABLE_CUDA)
+/*! The bulk particle records (P, CellP) in ordinary page-aligned system memory with a host preferred-location hint, instead of
+ *  CUDA managed memory. On a GPU that reaches pageable memory through the host page tables (cudaDevAttrPageableMemoryAccess and
+ *  cudaDevAttrPageableMemoryAccessUsesHostPageTables both 1: the hardware path over a coherent link, as on Grace-Blackwell) the
+ *  device reads and writes the records in place, while host loops find them in their own memory; the first attribute alone would
+ *  also admit a software-managed path, which this storage is not meant for. Every other shared-space buffer is unchanged. Asked for
+ *  on a GPU without both, the storage is refused by name rather than served from managed memory. */
+static void *system_particle_buffers[4] = {};
+
+/* The two device attributes the storage needs: access to pageable memory at all, and access through the host page tables (the
+   hardware path over the coherent link, not a software-managed one); each is 1 or 0, -1 when it could not be read. */
+static int pageable_access = -1, pageable_access_host_page_tables = -1;
+
+static int node_reaches_pageable_memory(void)
+{
+    static int ok = -1;
+    if(ok < 0)
+    {
+        int dev = 0, a = 0, b = 0;
+        if(cudaGetDevice(&dev) == cudaSuccess)
+        {
+            if(cudaDeviceGetAttribute(&a, cudaDevAttrPageableMemoryAccess, dev) == cudaSuccess) {pageable_access = a ? 1 : 0;}
+            if(cudaDeviceGetAttribute(&b, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess) {pageable_access_host_page_tables = b ? 1 : 0;}
+        }
+        ok = (pageable_access == 1 && pageable_access_host_page_tables == 1) ? 1 : 0;
+    }
+    return ok;
+}
+
+static void *system_particle_alloc(size_t nbytes)
+{
+    if(!node_reaches_pageable_memory())
+    {
+        static int reported = 0;
+        if(!reported && ThisTask == 0)
+        {
+            reported = 1;
+            printf("GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY is set, but this GPU does not reach pageable system memory through the host "
+                   "page tables (cudaDevAttrPageableMemoryAccess = %d, cudaDevAttrPageableMemoryAccessUsesHostPageTables = %d; -1 = could "
+                   "not be read; both must be 1): the particle storage is not allocated.\n", pageable_access, pageable_access_host_page_tables);
+            fflush(stdout);
+        }
+        return NULL;
+    }
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE), rounded = ((nbytes + page - 1) / page) * page;
+    void *p = aligned_alloc(page, rounded);
+    if(!p) {return NULL;}
+    if(cuda_memory_advise(p, rounded, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId) != cudaSuccess) {free(p); return NULL;}
+    for(auto &slot : system_particle_buffers) {if(!slot) {slot = p; return p;}}
+    free(p);   /* more live particle arrays than the table holds: refuse rather than lose track of how to free one */
+    return NULL;
+}
+
+static int system_particle_release(void *ptr)
+{
+    for(auto &slot : system_particle_buffers) {if(slot == ptr) {slot = NULL; free(ptr); return 1;}}
+    return 0;
+}
+#endif
+
+extern "C" void *gpu_particles_uvm_alloc(size_t nbytes, const char *label, size_t particle_arena_bytes)
 {
     if(nbytes == 0) {return NULL;}
-    void *p = Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes);
-    if(p) {memset(p, 0, nbytes);}
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY && defined(KOKKOS_ENABLE_CUDA)
+    if(particle_arena_bytes != 0)   /* the bulk particle records only; sidecars and every other buffer stay in shared space */
+    {
+        void *sp = system_particle_alloc(nbytes);
+        if(sp)
+        {
+            memset(sp, 0, nbytes);   /* first touch on the host, so the pages start in system memory */
+            particle_storage_placement_record(sp, PARTICLE_STORAGE_PLACEMENT_NONE);
+            static int reported = 0;
+            if(!reported && ThisTask == 0)
+            {
+                reported = 1;
+                printf("Particle storage: the particle records are in system memory with a host preferred-location hint "
+                       "(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY); rank 0's first buffer: %g MByte of %s.\n",
+                       (double) nbytes / (1024.0 * 1024.0), label ? label : "particle records");
+                fflush(stdout);
+            }
+        }
+        return sp;
+    }
+#endif
+    /* kokkos_malloc THROWS on host-OOM; catch -> NULL so the caller's NULL-check
+       (allocate.cc alloc_fail_local) fires instead of a hard terminate. The label
+       names the buffer in the Kokkos allocation stream and any future OOM message. */
+    void *p = NULL;
+    try { p = Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label ? label : "particle_soa_unlabeled", nbytes); }
+    catch(const std::exception &) { return NULL; }
+    if(p) {particle_storage_apply_placement(p, nbytes, particle_arena_bytes); memset(p, 0, nbytes);}
     return p;
+}
+
+/* Whether MPI must receive into the particle storage (P, CellP) through host staging rather than directly.
+ * Where CUDA managed memory is not coherent with the host (a PCIe-attached GPU) its pages migrate between host
+ * and device, and an MPI receive written straight into them can be lost: measured on Lonestar6 A100 nodes,
+ * imported and exchanged particles arrived still holding what their slots held before.  Where the host reads
+ * managed memory in place (GH200) nothing migrates, and the receive is direct.  HIP builds receive directly:
+ * their large particle arrays are placed host-preferred (particle_storage_apply_placement) and no loss has been
+ * seen there; host builds hold the storage in ordinary host memory.  Decided here, where the Kokkos memory space
+ * and the device are visible, for the host-compiled exchange code that cannot see them; an attribute that cannot
+ * be read counts as not coherent. */
+extern "C" int gizmo_particle_storage_needs_staged_mpi_receive(void)
+{
+#if defined(KOKKOS_ENABLE_CUDA)
+    return cuda_managed_memory_is_host_coherent() ? 0 : 1;
+#else
+    return 0;
+#endif
+}
+
+/* Whether a device kernel can read and write scattered particle records in place without moving their pages: where
+ * the host and device share coherent memory (Grace-Hopper; builds without a GPU, whose storage is host memory), or
+ * where the bulk arrays are placed device-preferred.  Host-preferred or unhinted storage on memory that is not coherent
+ * (a PCIe-attached NVIDIA GPU, an MI250X) is reached across the fabric page by page instead, so a loop that needs
+ * only a few fields of each record is cheaper staged through compact buffers.  Read from the placement the driver
+ * accepted for the current P and CellP buffers, so a Config override, the size-based default and a refused hint are all seen. */
+extern "C" int gizmo_gpu_memory_is_host_coherent(void)
+{
+#if defined(KOKKOS_ENABLE_CUDA)
+    return cuda_managed_memory_is_host_coherent();
+#elif defined(KOKKOS_ENABLE_HIP)
+    return hip_memory_is_host_coherent_apu();
+#else
+    return 1;
+#endif
+}
+
+extern "C" int gizmo_particle_storage_device_reads_in_place(void)
+{
+    if(gizmo_gpu_memory_is_host_coherent()) {return 1;}
+    /* Both current arrays must be confirmed device-preferred (a run without gas has no CellP); anything partial or
+       unknown counts as not, and the caller stages compactly. */
+    const int p_on_device = (particle_storage_placement_of(P) == PARTICLE_STORAGE_PLACEMENT_DEVICE);
+    const int cellp_on_device = !CellP || (particle_storage_placement_of(CellP) == PARTICLE_STORAGE_PLACEMENT_DEVICE);
+    return (p_on_device && cellp_on_device) ? 1 : 0;
+}
+
+/* Non-throwing allocation for the GPU transients, one entry point per memory space. Kokkos throws
+   when it cannot serve a request, and an exception leaving a dispatcher takes the rank down where it
+   stands, before the phase boundary that drains a controlled stop -- so one rank dies and the others
+   wait on it. Returning NULL instead lets the caller name what it could not get, ask for the stop and
+   return, and the run finishes the way every other failure does. Nothing is caught on success, so a
+   run that never exhausts memory pays nothing. The label is forwarded exactly as given, including
+   absent: the memory ledger buckets allocations by label prefix, so inventing one here would move a
+   call site into a different bucket. */
+extern "C" void *gizmo_gpu_alloc_shared(size_t nbytes, const char *label)
+{
+    try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
+                       : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
+    catch(const std::exception &) {
+        if(particle_staging_pool_trim_if_idle())
+        {
+            try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(label, nbytes)
+                               : Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
+}
+
+/*! Place a shared-space buffer that one side reads far more than the other.
+ *
+ *  The particle records get their placement inside their own allocator, keyed on how big the
+ *  arena is; this is for the buffers that are not particle records and were therefore, until now,
+ *  left with no hint at all -- which is not a neutral state. An unhinted managed buffer settles
+ *  where it is FIRST TOUCHED and is then reached from the other side page by page, so a structure
+ *  the host builds and the device reads ends up host-resident for the whole of every device read
+ *  of it, at whatever the fabric costs.
+ *
+ *  `placement` is one of the PARTICLE_STORAGE_PLACEMENT_* values, so a caller can carry its own
+ *  tri-state knob and this stays the one place that knows how to speak to the driver. */
+extern "C" void gizmo_gpu_place_shared(void *p, size_t nbytes, int placement, const char *what)
+{
+    if(!p || nbytes == 0 || placement == PARTICLE_STORAGE_PLACEMENT_NONE) {return;}
+    const int on_device = (placement == PARTICLE_STORAGE_PLACEMENT_DEVICE);
+    const char *pref_result, *access_result;
+    const int accepted = managed_memory_advise(p, nbytes, placement, &pref_result, &access_result);
+    if(accepted < 0) {return;}
+    /* Reported once per buffer kind rather than per allocation: the tree reallocates whenever it
+     * grows, and a line each time would bury the one fact worth having, which is whether the hint
+     * was accepted at all. A refusal is named because a later measurement taken against a
+     * half-applied hint otherwise reads as a measurement of the default. */
+    static int reported_ok = 0, reported_bad = 0;
+    if(!accepted) {
+        if(!reported_bad && ThisTask == 0) {
+            reported_bad = 1;
+            printf("%s placement: the %s-preferred hint was not fully applied (preferred location: %s; "
+                   "other-side access: %s). Whatever part of it was accepted stands.\n",
+                   what ? what : "shared buffer", on_device ? "device" : "host",
+                   pref_result, access_result);
+            fflush(stdout);
+        }
+        return;
+    }
+    if(!reported_ok && ThisTask == 0) {
+        reported_ok = 1;
+        printf("%s placement: %s-preferred applied (first buffer %g MByte).\n",
+               what ? what : "shared buffer", on_device ? "device" : "host",
+               (double) nbytes / (1024.0 * 1024.0));
+        fflush(stdout);
+    }
+}
+
+extern "C" void *gizmo_gpu_alloc_device(size_t nbytes, const char *label)
+{
+    try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
+                       : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
+    catch(const std::exception &) {
+        if(particle_staging_pool_trim_if_idle())
+        {
+            try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(label, nbytes)
+                               : Kokkos::kokkos_malloc<GIZMO_KOKKOS_DEVICE_SPACE>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
+}
+
+extern "C" void gizmo_gpu_free_device(void *ptr)
+{
+    if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_DEVICE_SPACE>(ptr);}
+}
+
+extern "C" void gizmo_gpu_copy_to_device(void *dst_device, const void *src_host, size_t nbytes)
+{
+    if(nbytes == 0) {return;}
+    Kokkos::deep_copy(Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device, nbytes),
+                      Kokkos::View<const char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_host, nbytes));
+}
+
+/* A large copy from PAGEABLE host memory to the device, through one small page-locked staging buffer in chunks.
+   One deep_copy of a gigabyte-sized pageable buffer stalls for seconds at random on Grace + Blackwell (the device LET
+   install, fire2ics on one node: 1.3-6.6 s on ~6% of exchanges for 1.2-2.2 GB, mean 0.1 s), and every rank then waits for
+   the one that stalled; staged in 64 MB chunks it did not stall once in 160 exchanges (max 0.19 s). Pinning the whole
+   buffer instead also removed the stalls, but holding gigabytes page-locked per rank slowed the next large managed
+   allocation 5-13x on a node short of host memory, so only the staging buffer is pinned: 64 MB per rank, allocated on
+   first use, kept (counted in the ledger's pinned-host family) and released by gizmo_gpu_copy_staging_release at teardown;
+   if it cannot be had it is not asked for again.
+   Each chunk's copy completes before the next chunk is written into the buffer (deep_copy is blocking), so the buffer is
+   never refilled under a copy still reading it. Without the staging buffer (it could not be had) the plain copy runs. */
+static void  *g_copy_staging = NULL;
+static size_t g_copy_staging_bytes = 0;
+static int    g_copy_staging_refused = 0;   /* the pinned allocation failed once: not asked for again */
+static const size_t COPY_STAGING_CHUNK_BYTES = (size_t) 64 << 20;
+static const size_t COPY_STAGING_PIECE_BYTES = (size_t) 1 << 20;
+
+extern "C" void gizmo_gpu_copy_to_device_staged(void *dst_device, const void *src_host, size_t nbytes)
+{
+    if(nbytes == 0) {return;}
+    if(!g_copy_staging && !g_copy_staging_refused && nbytes > COPY_STAGING_CHUNK_BYTES)
+    {
+        g_copy_staging = gizmo_gpu_alloc_pinned_host(COPY_STAGING_CHUNK_BYTES, "copy_to_device_staging");
+        if(g_copy_staging) {g_copy_staging_bytes = COPY_STAGING_CHUNK_BYTES; gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, (long long) g_copy_staging_bytes);}
+        else {g_copy_staging_refused = 1;}
+    }
+    if(!g_copy_staging || nbytes <= COPY_STAGING_CHUNK_BYTES) {gizmo_gpu_copy_to_device(dst_device, src_host, nbytes); return;}
+    for(size_t off = 0; off < nbytes; off += g_copy_staging_bytes)
+    {
+        const size_t n = (nbytes - off < g_copy_staging_bytes) ? nbytes - off : g_copy_staging_bytes;
+        /* The host copy into the staging buffer is most of the cost (measured: 92%, 12.7 GB/s on one thread against 154 GB/s
+           for the device copy), so it runs on the rank's threads, 1 MB to a piece. */
+        const long npieces = (long) ((n + COPY_STAGING_PIECE_BYTES - 1) / COPY_STAGING_PIECE_BYTES);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(long q = 0; q < npieces; q++)
+        {
+            const size_t a = (size_t) q * COPY_STAGING_PIECE_BYTES, m = (n - a < COPY_STAGING_PIECE_BYTES) ? n - a : COPY_STAGING_PIECE_BYTES;
+            memcpy((char *) g_copy_staging + a, (const char *) src_host + off + a, m);
+        }
+        Kokkos::deep_copy(Kokkos::View<char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_device + off, n),
+                          Kokkos::View<const char*, GIZMO_KOKKOS_PINNED_HOST_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) g_copy_staging, n));
+    }
+}
+
+extern "C" void gizmo_gpu_copy_staging_release(void)
+{
+    if(!g_copy_staging) {return;}
+    gizmo_gpu_free_pinned_host(g_copy_staging);
+    gizmo_mem_account_add(GIZMO_MEM_PINNED_HOST, -(long long) g_copy_staging_bytes);
+    g_copy_staging = NULL; g_copy_staging_bytes = 0;
+}
+
+extern "C" void gizmo_gpu_copy_to_host(void *dst_host, const void *src_device, size_t nbytes)
+{
+    if(nbytes == 0) {return;}
+    Kokkos::fence("gizmo_gpu_copy_to_host");   /* device-wide: the source may have been written by a library on its own stream */
+    Kokkos::deep_copy(Kokkos::View<char*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((char *) dst_host, nbytes),
+                      Kokkos::View<const char*, GIZMO_KOKKOS_DEVICE_SPACE, Kokkos::MemoryTraits<Kokkos::Unmanaged>>((const char *) src_device, nbytes));
+}
+
+extern "C" void *gizmo_gpu_alloc_host(size_t nbytes, const char *label)
+{
+    try { return label ? Kokkos::kokkos_malloc<Kokkos::HostSpace>(label, nbytes)
+                       : Kokkos::kokkos_malloc<Kokkos::HostSpace>(nbytes); }
+    catch(const std::exception &) {
+        if(particle_staging_pool_trim_if_idle())
+        {
+            try { return label ? Kokkos::kokkos_malloc<Kokkos::HostSpace>(label, nbytes)
+                               : Kokkos::kokkos_malloc<Kokkos::HostSpace>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
+}
+
+/* Page-locked host memory is a node resource: it cannot be paged out, so what one rank pins is
+   gone for every other process on the node until it is released. Callers hold it for a bounded
+   span and check the result like every allocation here. */
+extern "C" void *gizmo_gpu_alloc_pinned_host(size_t nbytes, const char *label)
+{
+    try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, nbytes)
+                       : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(nbytes); }
+    catch(const std::exception &) {
+        if(particle_staging_pool_trim_if_idle())
+        {
+            try { return label ? Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(label, nbytes)
+                               : Kokkos::kokkos_malloc<GIZMO_KOKKOS_PINNED_HOST_SPACE>(nbytes); }
+            catch(const std::exception &) {}
+        }
+        return NULL;
+    }
+}
+
+extern "C" void gizmo_gpu_free_pinned_host(void *ptr)
+{
+    if(ptr) {Kokkos::kokkos_free<GIZMO_KOKKOS_PINNED_HOST_SPACE>(ptr);}
+}
+
+extern "C" void gpu_particles_uvm_free(void *ptr)
+{
+    /* Paired with gpu_particles_uvm_alloc so a capacity change can allocate the replacement
+       buffer before releasing the old one. Lives here, not in allocate.cc, for the same reason
+       the alloc does: that TU must not include <Kokkos_Core.hpp>. */
+    if(ptr) {
+        for(auto &r : particle_storage_placements) {if(r.buffer == ptr) {r.buffer = NULL; r.placement = PARTICLE_STORAGE_PLACEMENT_NONE;}}
+#if defined(GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY) && GPU_PARTICLE_STORAGE_IN_SYSTEM_MEMORY && defined(KOKKOS_ENABLE_CUDA)
+        if(system_particle_release(ptr)) {return;}
+#endif
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ptr);
+    }
 }
 
 extern "C" struct particle_data *gpu_particles_arena_P(void)     {return arena_valid_ ? arena_P     : NULL;}

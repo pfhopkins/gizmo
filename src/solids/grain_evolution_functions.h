@@ -1,13 +1,16 @@
-/* grain_evolution_functions.h -- per-superparticle stochastic grain evolution
- * (Phase 17b). Header-only, KOKKOS_INLINE_FUNCTION-callable, no rdc.
+/* grain_evolution_functions.h -- per-superparticle stochastic grain evolution.
+ * Header-only, KOKKOS_INLINE_FUNCTION-callable, no rdc.
  *
  * Provides (across the GRAIN_EVOLUTION bitfield):
  *   pairwise outcomes (bits 0|1|2 = COAG|FRAG|SHAT):
  *       grain_evolution_resolve_pairwise(...)
  *           - called from inside the GRAIN_COLLISIONS pair kernel after a
  *             scatter is resolved, picks coag/frag/shat branch by |dv|, mass
- *             ratio and species thresholds, mutates Mass+Grain_Size+Composition
- *             on both super-particles atomically.
+ *             ratio and species thresholds. Frag/shat shrink both grains at
+ *             once; coag only claims the neighbour for absorption.
+ *       grain_evolution_consume_claimed(...)
+ *           - the second adaptive-softening force pass: an absorber takes the
+ *             neighbours whose claim it won, and clears those claims.
  *
  *   local operators (bits 3|4|5|6 = THERM_SPUT|NTHERM_SPUT|COND|SUBL):
  *       grain_evolution_local_step(...)
@@ -18,15 +21,15 @@
  *             Composition[], and (bits 5|6) deposits or withdraws latent heat
  *             into CellP[host].DtInternalEnergy.
  *
- * No physics is implemented in C1 -- this is the no-op scaffolding pass.
- * Operators populate over commits C3..C9; activation gates them on individual
- * bits so each commit either no-ops or activates exactly one bit (bisectable).
+ * Each capability is bit-gated independently via the GRAIN_EVOLUTION bitfield,
+ * so a build can enable a subset of the physics without touching the rest
+ * (bisectable).
  *
  * Yield curves, threshold velocities, sticking coefficients, latent heats and
  * per-species bulk densities live in solids/grain_collisional_outcomes.h
- * (extracted from solids/ism_dust_chemistry.cc in commit C2 so the fluid
- * ISMDustChem module and this per-superparticle module share one
- * source-of-truth for the physics constants).
+ * (extracted from solids/ism_dust_chemistry.cc so the fluid ISMDustChem
+ * module and this per-superparticle module share one source-of-truth for
+ * the physics constants).
  *
  * Pairwise + local operators always live in the same compile unit (called
  * back-to-back per timestep from the same dispatch); no benefit to splitting.
@@ -64,17 +67,20 @@ int grain_evolution_composition_index_to_outcome_kind(int s)
 /* Pairwise outcome resolver: decides COAG / FRAG / SHAT based on |dv| vs
  * per-species thresholds, given that a collision has fired (the SIDM
  * scatter prob-gate already handled "did a collision happen"). Mutates
- * the local-side accumulators on out (gathered to P[ii] in the host
- * post-pass in gravity/ags_rkern.cc) and atomically mutates P[j].
+ * the local-side accumulators on out (applied to P[i] by
+ * AgsForceSpec::apply_active_writeback); frag/shat shrink P[j].Grain_Size
+ * atomically, coag only writes a claim on P[j].
  *
- * Per-pair routing: SIDM dedup ensures only the lower-ID side processes
- * each pair (sidm_core_flux_functions.h:62), so "local" is the actor.
- * COAG outcome convention: local always absorbs j (mass-conservative;
- * statistical bias toward lower-ID-as-absorber is harmless for stochastic
- * coagulation). FRAG/SHAT (C8/C9): both local and j shrink; symmetric.
+ * Per-pair routing: the SIDM pair dedup has exactly one side of each pair
+ * evaluate it (sidm_core_flux_functions.h), so "local" is the actor.
+ * COAG outcome convention: local claims j for absorption (atomic max of its
+ * claim token; one winner per j across all ranks once the claims are merged
+ * home). The mass moves in the second pass (grain_evolution_consume_claimed),
+ * so no grain is absorbed twice and none both absorbs and is absorbed.
+ * FRAG/SHAT: both local and j shrink; symmetric.
  *
  * Thresholds: v_coag from grain_outcomes_v_coag_dominik(); v_shat from
- * grain_outcomes_elastic_props(). C7 uses silicate elastic props as the
+ * grain_outcomes_elastic_props(). Uses silicate elastic props as the
  * default species lookup (composition-weighted thresholds are a future
  * refinement). */
 template <typename LocalT, typename OutT>
@@ -86,33 +92,27 @@ void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particl
     double dv_mag = sqrt(dv.norm_sq()) * UNIT_VEL_IN_CGS / All.cf_atime; /* cgs cm/s */
 
     /* Elastic / breakup thresholds. Use silicate defaults for both pair
-     * sides in C7; refining to composition-weighted thresholds is a clean
+     * sides; refining to composition-weighted thresholds is a clean
      * extension that doesn't change the resolver's structural shape. */
     struct GrainOutcomeElasticProps ep = grain_outcomes_elastic_props(GRAIN_OUTCOME_SPECIES_SILICATE);
     double a_i_cm = local.Grain_Size;
     double a_j_cm = (double)P[j].Grain_Size;
+    /* shattering onset: species value, unless GrainEvolution_VelThreshShat (physical, code units) overrides it */
+    double v_shat = ep.v_shat;
+    if(All.GrainEvolution_VelThreshShat > 0) { v_shat = All.GrainEvolution_VelThreshShat * UNIT_VEL_IN_CGS; }
     double v_coag = grain_outcomes_v_coag_dominik(a_i_cm, a_j_cm, ep.gamma, ep.E_young, ep.nu_poisson, All.Grain_Internal_Density);
-    if(v_coag > ep.v_shat) { v_coag = ep.v_shat; } /* clamp -- match ISMDustChem update_dust_shattering_and_coagulation:1619 */
+    if(v_coag > v_shat) { v_coag = v_shat; } /* clamp -- match ISMDustChem update_dust_shattering_and_coagulation:1619 */
+    /* coagulation/fragmentation boundary: sticking speed, unless GrainEvolution_VelThreshFrag overrides it */
+    double v_stick = v_coag * All.GrainEvolution_StickingCoeff;
+    if(All.GrainEvolution_VelThreshFrag > 0) { v_stick = DMIN(All.GrainEvolution_VelThreshFrag * UNIT_VEL_IN_CGS, v_shat); }
 
 #if (GRAIN_EVOLUTION & 1)
-    /* Bit 0 COAG: low-velocity collision -> stick. Local absorbs j fully.
-     * Mass conservation between the pair: M_local += M_j, M_j -> 0.
-     * Composition mixing: per-species mass accumulator on out so the
-     * host-side post-pass can do the mass-fraction renormalization with
-     * full multi-source visibility (multiple j-neighbors of the same i
-     * may all be absorbed in one step). */
-    if(dv_mag < v_coag * All.GrainEvolution_StickingCoeff) {
-        double M_j = (double)P[j].Mass;
-        if(M_j <= 0) { return; }
-        out.Grain_DeltaCoagMass += M_j;
-        for(int s = 0; s < GRAIN_NUM_SPECIES; s++) {
-            out.Grain_DeltaCoag_CompositionMass[s] += M_j * (double)P[j].Composition[s];
-        }
-        /* Atomically zero out j -- it is now fully absorbed. The grain
-         * super-particle persists in the array but is inert
-         * (Mass = 0 short-circuits all GRAIN_FLUID code paths). */
-        Kokkos::atomic_store(&P[j].Mass,       (MyDouble)0.0);
-        Kokkos::atomic_store(&P[j].Grain_Size, (MyFloat)0.0);
+    /* Bit 0 COAG: low-velocity collision -> stick. Local claims j; the largest
+     * claim token wins j (MAX-merged home across ranks), and the winner absorbs
+     * it in the consume pass. Counting the claim keeps local in that pass. */
+    if(dv_mag < v_stick) {
+        Kokkos::atomic_max(&P[j].Grain_CoagClaim, local.coag_token);
+        out.Grain_CoagClaims += 1;
         return;
     }
 #endif
@@ -128,12 +128,12 @@ void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particl
      * fragmentation_max = 0.1 at v = v_shat (10% mass-equivalent size
      * shrink per collision event near the SHAT threshold). Closed-form
      * monotonic in (dv/v_shat)^2 so the FRAG branch hands off smoothly to
-     * SHAT in C9 without a discontinuity.
+     * SHAT without a discontinuity.
      *
      * Size update: a_new = a_old * (1 - frag_eff)^(1/3) -- the cube-root
      * reflects the conserved super-particle mass with implicit N growth. */
-    if(dv_mag >= v_coag * All.GrainEvolution_StickingCoeff && dv_mag < ep.v_shat) {
-        double frag_eff = 0.1 * (dv_mag * dv_mag) / (ep.v_shat * ep.v_shat);
+    if(dv_mag >= v_stick && dv_mag < v_shat) {
+        double frag_eff = 0.1 * (dv_mag * dv_mag) / (v_shat * v_shat);
         if(frag_eff > 0.5) { frag_eff = 0.5; }
         double frag_factor = pow(1.0 - frag_eff, 1.0/3.0);
         /* Local i-side accumulator (multiplicative; applied in host
@@ -169,8 +169,8 @@ void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particl
      * v_shat (FRAG saturates at frag_eff = 0.1; SHAT starts at
      * shat_eff = 0.5) -- this matches the bin-based ISMDustChem model
      * where v_shat is a real threshold, not a smooth crossover. */
-    if(dv_mag >= ep.v_shat) {
-        double shat_eff = 0.5 * dv_mag / ep.v_shat;
+    if(dv_mag >= v_shat) {
+        double shat_eff = 0.5 * dv_mag / v_shat;
         if(shat_eff > 0.9) { shat_eff = 0.9; }
         double shat_factor = pow(1.0 - shat_eff, 1.0/3.0);
         out.Grain_DeltaErosionFrac *= shat_factor;
@@ -184,8 +184,38 @@ void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particl
         return;
     }
 #endif
-    (void)dv_mag; (void)ep;
+    (void)dv_mag; (void)ep; (void)v_stick; (void)v_shat;
 }
+
+#if (GRAIN_EVOLUTION & 1)
+/* Consume pass of coagulation: the absorber `local` visits every neighbour, and
+ * acts only on those whose merged claim names it. If local was itself claimed
+ * (local.coag_blocked, read before any pair of this pass runs) it absorbs
+ * nothing, so no grain both absorbs and is absorbed; its targets survive. The
+ * claim is cleared either way, which is what returns every claim to 0 by the
+ * end of the force pass. Composition mixing: per-species mass accumulator on
+ * out so the host-side post-pass renormalizes with every absorbed neighbour. */
+template <typename LocalT, typename OutT>
+KOKKOS_INLINE_FUNCTION
+void grain_evolution_consume_claimed(const LocalT &local, struct particle_data &Pj, OutT &out)
+{
+    if(Kokkos::atomic_load(&Pj.Grain_CoagClaim) != local.coag_token) { return; }
+    if(!local.coag_blocked) {
+        double M_j = (double)Pj.Mass;
+        if(M_j > 0) {
+            out.Grain_DeltaCoagMass += M_j;
+            for(int s = 0; s < GRAIN_NUM_SPECIES; s++) {
+                out.Grain_DeltaCoag_CompositionMass[s] += M_j * (double)Pj.Composition[s];
+            }
+            /* j is now fully absorbed: the super-particle persists in the array
+             * but is inert (Mass = 0 short-circuits all GRAIN_FLUID code paths). */
+            Kokkos::atomic_store(&Pj.Mass,       (MyDouble)0.0);
+            Kokkos::atomic_store(&Pj.Grain_Size, (MyFloat)0.0);
+        }
+    }
+    Kokkos::atomic_store(&Pj.Grain_CoagClaim, (MyIDType)0);
+}
+#endif
 #endif
 
 #if (GRAIN_EVOLUTION & (8|16))
@@ -193,7 +223,7 @@ void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particl
  * material via ion impact. Same physical process for both bits, differing
  * only in the energy source of the impinging ions:
  *   bit 3 THERM_SPUT  -> ions drawn from a hot gas thermal distribution
- *                        (T_thermal from Gas_InternalEnergy)
+ *                        (T_thermal from the interpolated Gas_Temperature)
  *   bit 4 NTHERM_SPUT -> ions seen by a grain drifting through gas
  *                        (T_drift = (1/2) m_p v_drift^2 / k_B)
  * When both bits are active the rates do not add independently -- they are
@@ -211,9 +241,8 @@ void grain_evolution_resolve_pairwise(const LocalT &local, int j, struct particl
  * Physics: sputter shrinks each individual grain (ion-impact ejection of
  * surface atoms), so number-of-grains in the super-particle is conserved and
  * the super-particle Mass scales as Grain_Size^3. Refractory vapor is
- * dropped from the total mass budget at this commit (per the locked Phase
- * 17b plan -- bit 5 COND will reclaim it once the gas-phase
- * VolatileSpecies array is wired in C5). Sputter is energy-neutral against
+ * dropped from the total mass budget for now -- bit 5 COND will reclaim it
+ * once the gas-phase VolatileSpecies array is wired in. Sputter is energy-neutral against
  * the gas thermal pool by construction (the impinging-ion KE comes from gas
  * thermal/kinetic energy, the rearrangement is implicit), so no
  * DtInternalEnergy back-reaction; latent-heat coupling is reserved for
@@ -232,16 +261,10 @@ void grain_evolution_apply_sputter(int i, struct particle_data *P, double dt)
     /* Build effective sputter temperature from the active source bits. */
     double T_eff = 0.0;
 #if (GRAIN_EVOLUTION & 8)
-    /* Thermal contribution. Gas T estimated from the kernel-weighted
-     * Gas_InternalEnergy already carried on the grain super-particle (see
-     * hydro/density.cc:720) using mu = 0.6 (singly-ionized H+He);
-     * sputtering activates only at T > 1e4 K where this is accurate to
-     * ~10%. A future refinement could read mu from the host gas cell's
-     * chemistry, but the polynomial Y(T) varies far more slowly with T
-     * than the 10% T-uncertainty would matter. */
-    if(P[i].Gas_InternalEnergy > 0) {
-        const double mu_ionized = 0.6;
-        T_eff += P[i].Gas_InternalEnergy * mu_ionized * (GAMMA_DEFAULT - 1.0) * U_TO_TEMP_UNITS;
+    /* Thermal contribution, from the kernel-weighted gas temperature carried on the
+     * grain super-particle. */
+    if(P[i].Gas_Temperature > 0) {
+        T_eff += P[i].Gas_Temperature;
     }
 #endif
 #if (GRAIN_EVOLUTION & 16)
@@ -318,20 +341,16 @@ void grain_evolution_apply_sputter(int i, struct particle_data *P, double dt)
  *   Grain_DeltaInternalEnergyHeating > 0 -> COND latent release heats gas
  *   Grain_DeltaInternalEnergyHeating < 0 -> SUBL latent absorption cools gas
  *
- * C5b is COND only -- bit 5 fires below T_snow[k] for each ice species.
- * C6 will add the SUBL branch (T > T_snow[k]) symmetrically. */
+ * Bit 5 (COND) fires below T_snow[k] for each ice species; bit 6 (SUBL)
+ * fires above T_snow[k] symmetrically. */
 KOKKOS_INLINE_FUNCTION
 void grain_evolution_apply_cond_subl(int i, struct particle_data *P, double dt)
 {
     if(P[i].Mass <= 0 || P[i].Grain_Size <= 0 || P[i].Gas_Density <= 0) { return; }
-    if(P[i].Gas_InternalEnergy <= 0) { return; }
+    if(P[i].Gas_Temperature <= 0) { return; }
     if(P[i].KernelRadius <= 0) { return; }
 
-    /* Gas T from kernel-weighted Gas_InternalEnergy. Use mu = 2.3 (cold
-     * molecular H2 + He), accurate at the < 200 K regime where ice
-     * condensation/sublimation actually drives mantle dynamics. */
-    const double mu_molecular = 2.3;
-    double T_gas = P[i].Gas_InternalEnergy * mu_molecular * (GAMMA_DEFAULT - 1.0) * U_TO_TEMP_UNITS;
+    double T_gas = P[i].Gas_Temperature;
     if(T_gas <= 0) { return; }
 
     double rho_gas_cgs = (double)P[i].Gas_Density * UNIT_DENSITY_IN_CGS * All.cf_a3inv;
@@ -347,8 +366,8 @@ void grain_evolution_apply_cond_subl(int i, struct particle_data *P, double dt)
     /* Per-ice-species net flux. Handles VolatileSpecies[0..2] =
      * H2O/CO/CO2 <-> grain Composition[3..5] mantles. VolatileSpecies[3]
      * (refractory vapor) is intentionally NOT handled here -- there is no
-     * source for it yet in Phase 17b (sputter -> vapor coupling reserved
-     * for later). dM > 0 = COND (gas->grain), dM < 0 = SUBL (grain->gas).
+     * source for it yet (sputter -> vapor coupling reserved for later).
+     * dM > 0 = COND (gas->grain), dM < 0 = SUBL (grain->gas).
      * Direction is set by sign of (T_snow - T_gas):
      *   T_gas < T_snow_k -> COND (gas-driven, magnitude limited by
      *                       available volatile in kernel volume)

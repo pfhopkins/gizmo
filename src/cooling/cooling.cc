@@ -40,7 +40,7 @@ struct dm_cooling_tables_t DMCoolTables = {-1.0, 9.0, 0, nullptr, nullptr, nullp
 #include "../declarations/gpu_dispatch_templates.h"
 #include "../system/gpu_particles_arena.h"
 GIZMO_GPU_FUNCTION double sigmoid_sqrt(double x); /* forward decl; defined inline in proto.h */
-double ThermalProperties(double u, double rho, int target, double *mu_guess, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, struct particle_data *pp, struct gas_cell_data *cell);
+GIZMO_GPU_FUNCTION double ThermalProperties(double u, double rho, int target, double *mu_guess, double *ne_guess, double *nH0_guess, double *nHp_guess, struct particle_data *pp, struct gas_cell_data *cell);
 /* Forward decls for symbols called by eos_functions.h / rt_functions.h under
    various FIRE / COOL_MOLECFRAC / SINGLE_STAR flag combinations.  Must be declared
    before the including headers so overload resolution inside their inline bodies
@@ -53,11 +53,19 @@ GIZMO_GPU_FUNCTION double evaluate_NH_from_GradRho(const Vec3<MyFloat>& gradrho,
 #if defined(EOS_TRUELOVE_PRESSURE) || defined(TRUELOVE_CRITERION_PRESSURE)
 /* mesh/kernel.h needed BEFORE eos_functions.h: KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER
  * macro is used inside eos_functions.h's set_eos_pressure_impl Truelove
- * pressure branch. Cannot be included from inside eos_functions.h itself —
- * kernel.h has no header guards and would trigger same-TU
- * redefinition/reinclude errors if pulled in by both eos_functions.h and
- * any other consumer in the same TU. Phase D fix 2026-05-21 config 118. */
+ * pressure branch. It is included here rather than from inside
+ * eos_functions.h, whose other includers do not all need it (kernel.h
+ * carries #pragma once, so a second inclusion below is harmless). */
 #include "../mesh/kernel.h"
+#endif
+/* Outside the conditional above: the shutdown release is needed in every build,
+   not only the ones that pull kernel.h. */
+#include "../mesh/gpu_neighbor_list.h"   /* gx_touched_set_release at shutdown */
+#include "../gravity/gpu_gravity_tree.h" /* gpu_node_dirty_release at shutdown */
+#include "../gravity/forcetree.h"        /* force_tree_release_retained at shutdown */
+#include "../gravity/gpu_topology_build.h" /* gpu_topology_build_release at shutdown */
+#if defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_FIRE_RT_LOCALRP)
+#include "../galaxy_sf/galsf_gpu_decls.h"  /* mechfb/radfb_rp shutdown releases */
 #endif
 #include "../eos/eos_functions.h"
 #include "../eos/hydrogen_molecule_functions.h"
@@ -73,22 +81,23 @@ KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, str
 /* CR utility functions (cosmic_ray_utilities.cc is not GPU_OBJS) */
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-/* Lambda_Dust_HighTemperature_Gas_ISM (called from CoolingRate which is
- * KOKKOS_INLINE_FUNCTION) — migrated to header to clear #20011-D.
- * Phase D 2026-05-21. */
+/* Lambda_Dust_HighTemperature_Gas_ISM is called from CoolingRate, which is
+ * device-callable, so its definition lives in this header. */
 #include "../solids/ism_dust_chemistry_functions.h"
 #endif
 /* Simple steady-state chemistry — single source in simple_chemistry.h */
 #include "./simple_chemistry.h"
+#ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
+#include "../mesh/kernel.h"                        /* kernel_main, for the tensile-instability factor elastic_physics_functions.h defines */
+#include "../solids/elastic_physics_functions.h" /* elastic_project_after_eos_P, in the post-cooling tail */
+#endif
 /* NOTE: set_eos_pressure and finish_cooling_host_deferred_dust_updates are
  * intentionally NOT called inside do_the_cooling_for_particle (host or device).
  * Their bodies call ThermalProperties (which calls convert_u_to_temp ->
  * hydrogen_molecule chain), doubling the device stack depth and causing CUDA OOM
- * on the H200. Phase 2 chunk 2 (2026-05-27) routes both into a separate
- * post_cooling_tail device kernel:
- *   - set_eos_pressure_impl runs in the device tail when
- *     POST_COOLING_DEVICE_EOS_SUPPORTED (otherwise the GPU-path scatter loop
- *     calls the host wrapper).
+ * on the H200. Both are instead routed into a separate post_cooling_tail
+ * device kernel:
+ *   - set_eos_pressure_impl runs in the device tail, in every configuration.
  *   - dust + molecfrac + DelayTimeHII run in the device tail when
  *     GALSF_ISMDUSTCHEM_MODEL. Their host wrapper
  *     finish_cooling_host_deferred_dust_updates is no longer invoked from the
@@ -110,12 +119,14 @@ KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, str
  *   and massively modified/extended for GIZMO, primarily by Phil Hopkins, Mike Grudic, and Alex Richings.
  */
 
-#ifdef COOLING
-
 /* Cooling tables consolidated into a single struct (cooling_tables.h).
    With GPU offload: __managed__ so device kernels can access directly.
-   Without: plain static. Pointer members point to separately allocated memory. */
+   Without: plain static. Pointer members point to separately allocated memory.
+   Included unconditionally: builds without cooling still define the empty view
+   this file hands out, and that definition needs the complete type. */
 #include "cooling_tables.h"
+
+#ifdef COOLING
 
 #if !defined(CHIMES)
 #if defined(GIZMO_GPU_COMPILER)
@@ -128,6 +139,22 @@ struct cooling_tables_t CoolTables = {-1.0, 9.0, 0, NULL,NULL,NULL,NULL,NULL,NUL
    No convenience aliases — they caused linker symbol ownership bugs on CUDA. */
 #endif /* !CHIMES */
 
+/* Hand out the tables owned by this file, as data. Everything outside this
+   file reaches them this way; nothing outside declares the instances. Call it
+   on the host immediately before a dispatch, so the view carries whatever the
+   tables hold at that moment. */
+struct PhysicsTablesView gizmo_physics_tables_view(void)
+{
+    struct PhysicsTablesView view = {};
+#if !defined(CHIMES)
+    view.cooling = &CoolTables;
+#endif
+#ifdef HYDRO_MULTIFLUID_DM_COOLING
+    view.dm_cooling = &DMCoolTables;
+#endif
+    return view;
+}
+
 #ifdef HYDRO_MULTIFLUID_DM_COOLING
 /* DMCoolTables OWNER's builder bodies. The __managed__ instance is defined
    earlier in this file (above the eos_functions.h include); the integral
@@ -137,16 +164,28 @@ struct cooling_tables_t CoolTables = {-1.0, 9.0, 0, NULL,NULL,NULL,NULL,NULL,NUL
 /* dm cooling table builder. Mirrors InitCoolMemory + the cooling-table
    construction loop below for the SM cooling case. Single owner TU (cooling.cc)
    for the kokkos_malloc<SharedSpace>; called once at startup from begrun.cc. */
-static void dm_InitCoolMemory_impl(void)
+static int dm_InitCoolMemory_impl(void)
 {
     const size_t N = (size_t)(NCOOLTAB_DM + 1);
-    #define DMCOOLMEM(name) DMCoolTables.name = (double *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(#name, N * sizeof(double))
+    int all_tables_obtained = 1;
+    #define DMCOOLMEM(name) do { \
+        DMCoolTables.name = (double *) gizmo_gpu_alloc_shared(N * sizeof(double), #name); \
+        if(!DMCoolTables.name) { \
+            all_tables_obtained = 0; \
+            char _msg[256]; \
+            snprintf(_msg, sizeof(_msg), \
+                     "dm cooling tables: could not allocate %s (%.1f MB)", \
+                     #name, (double)(N * sizeof(double)) / (1024.0 * 1024.0)); \
+            gizmo_request_controlled_stop(7717, _msg, __FILE__, __LINE__, __FUNCTION__); \
+        } \
+    } while(0)
     DMCOOLMEM(BetaH0);
     DMCOOLMEM(AlphaHp);
     DMCOOLMEM(AlphaHpRate);
     DMCOOLMEM(GammaeH0);
     DMCOOLMEM(Betaff);
     #undef DMCOOLMEM
+    return all_tables_obtained;
 }
 
 static void dm_MakeCoolingTable_impl(void)
@@ -176,13 +215,13 @@ static void dm_MakeCoolingTable_impl(void)
     }
 }
 
-void InitCool_dm(void) { dm_InitCoolMemory_impl(); dm_MakeCoolingTable_impl(); }
+void InitCool_dm(void) { if(dm_InitCoolMemory_impl()) { dm_MakeCoolingTable_impl(); } }
 #endif /* HYDRO_MULTIFLUID_DM_COOLING */
 
 #if defined(CHIMES)
 int ChimesEqmMode, ChimesUVBMode, ChimesInitIonState, N_chimes_full_output_freq, Chimes_incl_full_output = 1;
 double chimes_rad_field_norm_factor, shielding_length_factor, cr_rate;
-char ChimesDataPath[256], ChimesEqAbundanceTable[196], ChimesPhotoIonTable[196];
+char ChimesDataPath[DEFAULT_PATH_BUFFERSIZE_TOUSE], ChimesEqAbundanceTable[DEFAULT_PATH_BUFFERSIZE_TOUSE], ChimesPhotoIonTable[DEFAULT_PATH_BUFFERSIZE_TOUSE];
 struct gasVariables *ChimesGasVars;
 struct globalVariables ChimesGlobalVars;
 #ifdef CHIMES_METAL_DEPLETION
@@ -198,7 +237,16 @@ struct Chimes_depletion_data_structure *ChimesDepletionData;
    KOKKOS_FUNCTION marks them __device__ __host__ so nvcc recognizes them as device-callable
    when they appear in call expressions within other KOKKOS_FUNCTION bodies in this TU.
    nvcc may issue advisory warning #20040 (consistent redeclaration) but this is harmless. */
-KOKKOS_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
+/* CHIMES and Grackle solve the cooling in host-only external libraries. Their builds cool on the host loop alone, and the
+   entry points that reach the library are compiled for the host only; every other build keeps them device-callable. */
+#if defined(CHIMES) || defined(COOL_GRACKLE)
+#define COOLING_SOLVE_IN_HOST_LIBRARY
+#define COOLING_SOLVE_FUNCTION
+#else
+#define COOLING_SOLVE_FUNCTION KOKKOS_FUNCTION
+#endif
+COOLING_SOLVE_FUNCTION void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell);
+COOLING_SOLVE_FUNCTION double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double DoInstabilityCooling(double m_old, double u, double rho, double dt, double fac, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell);
@@ -216,8 +264,63 @@ KOKKOS_FUNCTION double CoolingRate(double logT, double rho, double n_elec_guess,
 #else
 #define KOKKOS_INLINE_FUNCTION
 #endif
-#define COOLING_FUNCTIONS_OWNER
 #include "cooling_functions.h"
+
+#if !defined(CHIMES)
+/* Host-facing entry points, and the ones this file's own kernels use.
+   The bodies live in cooling_functions.h and take the tables as data; this
+   file owns the tables, so it is the one place allowed to name them. Every
+   caller elsewhere -- on the host through these symbols, on the device by
+   passing its own view -- goes through that single set of bodies. */
+KOKKOS_INLINE_FUNCTION
+struct PhysicsTablesView cooling_owner_tables_view(void)
+{
+    struct PhysicsTablesView view = {};
+    view.cooling = &CoolTables;
+#ifdef HYDRO_MULTIFLUID_DM_COOLING
+    view.dm_cooling = &DMCoolTables;
+#endif
+    return view;
+}
+
+KOKKOS_INLINE_FUNCTION
+double return_local_gammamultiplier(int target, struct gas_cell_data *cell)
+{
+    struct PhysicsTablesView tables_view = cooling_owner_tables_view();
+    return return_local_gammamultiplier_impl(target, cell, &tables_view);
+}
+
+KOKKOS_INLINE_FUNCTION
+double find_abundances_and_rates(double logT, double rho, int target, double shieldfac, int return_cooling_mode, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, double *mu_guess, double *LambdaExc_return, double *LambdaIon_return, double *LambdaRec_return, double *LambdaFF_return, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    struct PhysicsTablesView tables_view = cooling_owner_tables_view();
+    return find_abundances_and_rates_impl(logT, rho, target, shieldfac, return_cooling_mode, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, LambdaExc_return, LambdaIon_return, LambdaRec_return, LambdaFF_return, pp, cell, &tables_view);
+}
+
+#if defined(EOS_SUBSTELLAR_ISM)
+KOKKOS_INLINE_FUNCTION
+double convert_temp_to_u(double temp, double rho, int target, double *cv, double *ne, double *nH0, double *nHp, double *nHe0, double *nHep, double *nHepp, double *mu, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    struct PhysicsTablesView tables_view = cooling_owner_tables_view();
+    return convert_temp_to_u_impl(temp, rho, target, cv, ne, nH0, nHp, nHe0, nHep, nHepp, mu, pp, cell, &tables_view);
+}
+
+KOKKOS_INLINE_FUNCTION
+double convert_u_to_temp(double u, double rho, int target, double *ne, double *nH0, double *nHp, double *nHe0, double *nHep, double *nHepp, double *mu, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    struct PhysicsTablesView tables_view = cooling_owner_tables_view();
+    return convert_u_to_temp_impl(u, rho, target, ne, nH0, nHp, nHe0, nHep, nHepp, mu, pp, cell, &tables_view);
+}
+#else
+KOKKOS_INLINE_FUNCTION
+double convert_u_to_temp(double u, double rho, int target, double *ne_guess, double *nH0_guess, double *nHp_guess, double *nHe0_guess, double *nHep_guess, double *nHepp_guess, double *mu_guess, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    struct PhysicsTablesView tables_view = cooling_owner_tables_view();
+    return convert_u_to_temp_impl(u, rho, target, ne_guess, nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu_guess, pp, cell, &tables_view);
+}
+#endif /* EOS_SUBSTELLAR_ISM */
+
+#endif /* !CHIMES */
 #ifdef TWO_TEMPERATURE_PLASMA
 #include "two_temperature_functions.h"
 #endif
@@ -229,7 +332,7 @@ KOKKOS_FUNCTION double evaluate_Compton_heating_cooling_rate(int target, double 
 KOKKOS_FUNCTION double get_background_radiation_temperature_for_emission_corrections(int target, struct gas_cell_data *cell);
 KOKKOS_FUNCTION void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell);
 KOKKOS_FUNCTION double molecfrac_rootfind_function(double fH2, double x00, double x01, double x_b_0, double x_c, double y_a, double G_LW_dt_unshielded);
-KOKKOS_FUNCTION double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z);
+KOKKOS_FUNCTION double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z, int target);
 KOKKOS_FUNCTION double GetLambdaSpecies(long kspecies, long NCOOLTAB_LOCAL, long ki, long kip, long kj, double dki, double dkj, double tmin, double tdiff);
 double chimes_convert_u_to_temp(double u, double rho, int target, struct particle_data *pp, struct gas_cell_data *cell);
 
@@ -255,9 +358,30 @@ static inline void finish_cooling_host_deferred_dust_updates(int i, double dtime
 }
 #endif
 
+#ifndef GPU_COOLING_IN_PLACE_BATCH_CELLS
+#define GPU_COOLING_IN_PLACE_BATCH_CELLS 32768   /* cells per device cooling launch when the device reads the particle storage in place; a machine block of the Makefile may raise it */
+#endif
+#if GPU_COOLING_IN_PLACE_BATCH_CELLS <= 0
+#error "GPU_COOLING_IN_PLACE_BATCH_CELLS must be a positive number of cells"
+#endif
 /* this is the 'parent' loop to do the cell cooling+chemistry. this is now openmp-parallelized, since the semi-implicit iteration can be a non-negligible cost.
-   Uses a gather-dispatch-scatter pattern with compact arrays so that the cooling chain operates on contiguous memory
-   indexed 0..N_active-1, enabling future GPU offloading. */
+   From the device-offload count up, the active cells go to the device in batches: where the device reads the particle storage in
+   place, the kernels work on P and CellP directly through a list of the active cells (kernel slot -> cell; the per-slot timestep
+   array is indexed by slot); otherwise each batch is gathered into compact copies indexed 0..batch-1 and scattered back. Below that
+   count the host cools the cells in place. */
+#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+static double *g_cool_dtime_buf = NULL;
+static int     g_cool_dtime_cap = 0;
+static int    *g_cool_map_buf   = NULL;
+static int     g_cool_map_cap   = 0;
+
+static void cooling_gpu_buffers_release(void)
+{
+    if(g_cool_map_buf)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);   g_cool_map_buf   = NULL; g_cool_map_cap   = 0;}
+    if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf); g_cool_dtime_buf = NULL; g_cool_dtime_cap = 0;}
+}
+#endif
+
 void cooling_parent_routine(void)
 {
     PRINT_STATUS("Cooling and Chemistry update");
@@ -267,212 +391,207 @@ void cooling_parent_routine(void)
     for (int i : ActiveParticleList)
     {
         if(P[i].Type != 0 || P[i].Mass <= 0) {continue;}
+#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
+        if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {continue;} /* a solid material of a gas+solid build is not gas: no gas cooling or chemistry (its hydro work is applied in the kick) */
+#endif
 #ifdef GALSF_EFFECTIVE_EQS
         if((CellP[i].Density*All.cf_a3inv > All.PhysDensThresh) && ((All.ComovingIntegrationOn==0) || (CellP[i].Density>=All.OverDensThresh))) {continue;} /* no cooling for effective-eos star-forming particles */
 #endif
 #ifdef GALSF_FB_TURNOFF_COOLING
-        if(CellP[i].DelayTimeCoolingSNe > 0) {continue;} /* no cooling for particles marked in delayed cooling */
+        if(CellP[i].DelayTimeCoolingSNe > 0) { /* no cooling for particles marked in delayed cooling */
+#if defined(RT_INFRARED) && !defined(COOLING_OPERATOR_SPLIT)
+            CellP[i].InternalEnergy += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergyPred += CellP[i].InternalEnergy_FromIR_Pending; CellP[i].InternalEnergy_FromIR_Pending = 0; set_eos_pressure(i, P, CellP); /* with cooling off there is nothing to balance the absorbed IR against: heat the gas directly */
+#endif
+            continue;}
 #endif
         cool_indices.push_back(i);
     }
     int N_active = (int) cool_indices.size();
-#if defined(GIZMO_POSTCOOL_ORACLE) && (defined(POST_COOLING_DEVICE_EOS_SUPPORTED) || defined(GALSF_ISMDUSTCHEM_MODEL))
-    /* ORACLE accumulators -- hoisted above the early-return and outside the
-     * GPU/CPU branch decision so the MPI_Allreduce below is reached by every
-     * rank, regardless of local N_active or whether the GPU offload threshold
-     * is met. Neutral init (zeros) so ranks that take the CPU path or the
-     * early-return contribute MPI_MAX-neutral / MPI_SUM-neutral values. */
-    double oracle_max_rel_Press = 0.0, oracle_max_rel_Temp = 0.0, oracle_max_rel_Gamma = 0.0, oracle_max_rel_Cs = 0.0;
-    double oracle_max_rel_DustMetal = 0.0, oracle_max_rel_DustSource = 0.0, oracle_max_rel_DustSpecies = 0.0;
-    double oracle_max_rel_DustNumberInBin = 0.0, oracle_max_rel_DustSlopeInBin = 0.0;
-    double oracle_max_rel_CinCO = 0.0, oracle_max_rel_DenseMolFrac = 0.0, oracle_max_rel_DelayTimeSputt = 0.0;
-    double oracle_max_rel_MolFrac = 0.0, oracle_max_rel_MolFracNeutH = 0.0;
-    double oracle_max_rel_DelayTimeHII = 0.0;
-    long long oracle_n_mismatch = 0;
-    unsigned long long oracle_first_mismatch_ID = 0ULL;
-    long long oracle_n_compared = 0; /* cells actually device-vs-host compared; <= N_active */
-    const double oracle_tol = 1.0e-10;
-    /* DO NOT early-return when N_active==0 under ORACLE -- must reach the
-     * MPI_Allreduce below. Dispatch loop is a no-op for N_active==0. */
-#else
     if(N_active == 0) {return;}
-#endif
 
-    /* Steps 2-4: Gather / Dispatch / Scatter in batches.
-     *
-     * Why batching:  CUDA allocates stack_size × N_launched_threads bytes of HBM3 at
-     * kernel launch.  stack_size is set to 4096 at init (sufficient for the cooling
-     * chain).  Without batching a large N_active (e.g. entire startup timestep) can
-     * launch millions of threads, exhausting device memory with stack alone.  Batching
-     * to GPU_COOL_BATCH_SIZE caps peak stack at 4096 × GPU_COOL_BATCH_SIZE bytes per
-     * launch.  At 32768 that is 128 MB — safe even when many MPI ranks share a GPU.
-     *
-     * The compact arrays are also kept small (GPU_COOL_BATCH_SIZE × struct_size) rather
-     * than N_active × struct_size, further reducing UVM pressure.
+    /* Steps 2-4: gather / dispatch / scatter, in batches.
+     * Staged (the device cannot read the particle storage in place): each batch is copied whole into host and device
+     * buffers, so the batch bounds that memory -- GPU_COOL_BATCH_SIZE cells, on every machine.
+     * In place: nothing is copied; the batch bounds only the length of one launch and the per-slot timestep array (8 bytes
+     * a cell). A launch lasts as long as its slowest cell (cells take different numbers of solver iterations), so a large
+     * device runs few long launches faster than many short ones: GPU_COOLING_IN_PLACE_BATCH_CELLS, 32768 unless the
+     * machine's Makefile block raises it.
+     * Neither bound controls the device stack reservation, which follows the per-thread limit set at start-up (on GB200,
+     * measured: reserved once per context when the limit is set, before any launch, whatever the launch size).
      */
-#if !defined(CHIMES)
-  if(N_active >= GPU_MIN_PARTICLES_FOR_OFFLOAD) {
+#if !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+  if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active)) {
     GIZMO_GPU_ENSURE_ALL_FRESH(); /* device cooling reads All mirrors; tiny-N CPU path reads host All directly */
-    static const int GPU_COOL_BATCH_SIZE = 32768;
+    static const int GPU_COOL_STAGED_BATCH_LADDER[] = {131072, 65536, 32768};
+    const int in_place = gizmo_particle_storage_device_reads_in_place();
+    int cool_batch = in_place ? GPU_COOLING_IN_PLACE_BATCH_CELLS : GPU_COOL_STAGED_BATCH_LADDER[0];
+    int batch_cap = (N_active < cool_batch) ? N_active : cool_batch;
+    /* Where the device reads the particle storage in place (coherent host-device memory, or storage placed on the device),
+       the kernels work on P and CellP directly through the list of active cells: no gather, no copies, no scatter -- the
+       whole structs (3080 bytes a cell) never move, only what the cooling solve touches is read. Otherwise whole-struct
+       staging, shared with the other batched device loops: pooled pinned host buffers filled in parallel, direct DMA each
+       way, and device memory the kernel actually reads. Keeping 131072 cells per staged launch amortizes stiff-cell solver
+       tails across fewer GPU launches while the optional pinned host partner overlaps host gather/scatter with device work;
+       if staging or its timestep buffer does not fit, step down cleanly through 65536 -> 32768 cells. */
+    struct ParticleStagingBatch batch[2] = {{}, {}};
+    int buffers_ready = 0;
+    int pipe_host = 0;
+    int *cool_map = NULL;   /* in place: the active cells, readable by the device */
+    auto ensure_cool_dtime = [&](int want) -> int {
+        if(want <= g_cool_dtime_cap && g_cool_dtime_buf) {return 1;}
+        double *nb = (double *) gizmo_gpu_alloc_shared((size_t) want * sizeof(double), NULL);
+        if(nb) {
+            if(g_cool_dtime_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_dtime_buf);}
+            g_cool_dtime_buf = nb; g_cool_dtime_cap = want;
+            return 1;
+        }
+        return (g_cool_dtime_cap >= want && g_cool_dtime_buf) ? 1 : 0;
+    };
+    if(!in_place) {
+        int prev_cap = -1;
+        for(int tier = 0; tier < (int)(sizeof(GPU_COOL_STAGED_BATCH_LADDER) / sizeof(GPU_COOL_STAGED_BATCH_LADDER[0])); tier++) {
+            const int try_batch = GPU_COOL_STAGED_BATCH_LADDER[tier];
+            const int try_cap   = (N_active < try_batch) ? N_active : try_batch;
+            if(try_cap == prev_cap) {continue;}
+            prev_cap = try_cap;
+            cool_batch = try_batch;
+            batch_cap  = try_cap;
+            if(!particle_staging_acquire(&batch[0], batch_cap)) {continue;}
+            if(!ensure_cool_dtime(batch_cap)) {
+                particle_staging_release(&batch[0]);
+                particle_staging_pool_trim_if_idle();
+                continue;
+            }
+            buffers_ready = 1;
+            if(N_active > cool_batch) {
+                if(particle_staging_acquire_host_partner(&batch[0], batch_cap, &batch[1])) {
+                    if(ensure_cool_dtime(2 * batch_cap)) {pipe_host = 1;}
+                    else {particle_staging_release_host_partner(&batch[1]);}
+                }
+            }
+            break;
+        }
+    } else {
+        buffers_ready = 1;
+        if(N_active > g_cool_map_cap) {
+            int *nb = (int *) gizmo_gpu_alloc_shared((size_t) N_active * sizeof(int), NULL);
+            if(nb) {
+                if(g_cool_map_buf) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_cool_map_buf);}
+                g_cool_map_buf = nb; g_cool_map_cap = N_active;
+            }
+        }
+        cool_map = (g_cool_map_cap >= N_active) ? g_cool_map_buf : NULL;
+        if(cool_map) {memcpy(cool_map, cool_indices.data(), (size_t) N_active * sizeof(int));} else {buffers_ready = 0;}
+        if(buffers_ready && !ensure_cool_dtime(batch_cap)) {buffers_ready = 0;}
+    }
+    double *compact_dtime = (buffers_ready && g_cool_dtime_cap >= batch_cap) ? g_cool_dtime_buf : NULL;
+    if(!buffers_ready || !compact_dtime) {
+        /* No batch buffers means this rank cools nothing this step. The count is
+         * zeroed rather than returning, so the loop below runs zero batches and
+         * any collective past it is still reached by every rank. */
+        char msg[256];
+        const size_t wanted = in_place ? ((size_t) N_active * sizeof(int) + (size_t) batch_cap * sizeof(double))
+                                       : ((size_t) batch_cap * (2 * (sizeof(struct particle_data) + sizeof(struct gas_cell_data)) + sizeof(int) + sizeof(double)));   /* host + device copies, index, timestep */
+        snprintf(msg, sizeof(msg),
+                 "cooling: could not allocate the buffers for a batch of %d cells (%.1f MB); "
+                 "no cooling is applied on this rank",
+                 batch_cap, (double) wanted / (1024.0 * 1024.0));
+        gizmo_request_controlled_stop(7717, msg, __FILE__, __LINE__, __FUNCTION__);
+        N_active = 0;
+    }
 
-    int batch_cap = (N_active < GPU_COOL_BATCH_SIZE) ? N_active : GPU_COOL_BATCH_SIZE;
-    struct particle_data *compact_P    = (struct particle_data *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(batch_cap * sizeof(struct particle_data));
-    struct gas_cell_data *compact_Cell = (struct gas_cell_data *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(batch_cap * sizeof(struct gas_cell_data));
-    /* Per-particle dtime captured at gather time (host) so the device
-     * post_cooling_tail kernel can drive update_dust_processes /
-     * update_explicit_molecular_fraction / DelayTimeHII countdown.
-     * get_particle_timestep_in_physical is host-only and not worth porting. */
-    double *compact_dtime = (double *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(batch_cap * sizeof(double));
-
-    /* ORACLE accumulators are hoisted to function scope above for MPI
-     * collective correctness (see comment near N_active early-return). */
-
-    for(int batch_start = 0; batch_start < N_active; batch_start += GPU_COOL_BATCH_SIZE)
-    {
-        int batch_n = N_active - batch_start;
-        if(batch_n > GPU_COOL_BATCH_SIZE) {batch_n = GPU_COOL_BATCH_SIZE;}
-
-        /* Gather batch */
-        for(int j = 0; j < batch_n; j++)
+    auto fill_dtime_slot = [&](double *dst_dt, const int *idx_arr, int cnt) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for(int j = 0; j < cnt; j++)
         {
-            int i = cool_indices[batch_start + j];
-            compact_P[j]    = P[i];
-            compact_Cell[j] = CellP[i];
-            double dt = get_particle_timestep_in_physical(i, P);
+            double dt = get_particle_timestep_in_physical(idx_arr[j], P);
 #ifdef TRANSPORT_SUBCYCLE_COOLING
             dt *= All.Transport_Subcycle_dt_fraction; /* cooling fires N times in the subcycle loop, each with dt/N */
 #endif
-            compact_dtime[j] = dt;
+            dst_dt[j] = dt;
         }
+    };
 
-/* RETIREMENT NOTE (Step 5 B2): the [GPU_RT_DIAG] A/B comparison blocks below
- * are dormant under the default build (gated by GIZMO_DEBUG_RT_COOLING).
- * Retire together with the GIZMO_DEBUG_RT_COOLING flag in the eventual
- * cleanup pass that retires that flag. Until then they remain available for
- * GPU↔CPU bit-comparison debugging of the cooling kernel. */
-#ifdef GIZMO_DEBUG_RT_COOLING
-        /* GPU_RT_DIAG: save pre-cooling state for a few particles to compare GPU vs CPU */
-        static int gpu_rt_diag_count = 0;
-        static const int GPU_RT_DIAG_NPART = 5; /* compare this many particles */
-        struct particle_data saved_P[GPU_RT_DIAG_NPART];
-        struct gas_cell_data saved_Cell[GPU_RT_DIAG_NPART];
-        int diag_n = (batch_start == 0 && gpu_rt_diag_count < 20) ? DMIN(GPU_RT_DIAG_NPART, batch_n) : 0;
-        for(int dd = 0; dd < diag_n; dd++) { saved_P[dd] = compact_P[dd]; saved_Cell[dd] = compact_Cell[dd]; }
-#endif /* GIZMO_DEBUG_RT_COOLING */
-
-        /* Dispatch batch to GPU */
-        {
-            struct particle_data *kp = compact_P;
-            struct gas_cell_data *kc = compact_Cell;
-            gizmo_gpu_kernel_launch("cooling_loop", batch_n, KOKKOS_LAMBDA(int j) {
-                do_the_cooling_for_particle(j, kp, kc);
-            }, batch_start);
+    const Kokkos::DefaultExecutionSpace exec;
+    const struct EosTableView eos_tables = eos_tables_view();
+    /* Pre-construct the std::string label required by Kokkos::ExecutionSpace::fence(const std::string&)
+     * before queueing GPU work so allocation cannot throw while kernels/copies are in flight. */
+    std::string cool_fence_label;
+    if(N_active > 0) {
+        try { cool_fence_label = pipe_host ? "cool_pipe" : "cool_batch"; }
+        catch(const std::exception &e) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "cooling: fence label alloc failed: %s", e.what());
+            gizmo_request_controlled_stop(7717, msg, __FILE__, __LINE__, __FUNCTION__);
+            N_active = 0;
         }
-
-#ifdef GIZMO_DEBUG_RT_COOLING
-        /* GPU_RT_DIAG: compare GPU output with CPU re-run on same inputs.
-         * The GPU kernel (device code) may use FMA and CUDA math; the host re-run
-         * uses the host compiler's math. Differences reveal GPU-specific divergence. */
-        if(diag_n > 0) {
-            gpu_rt_diag_count++;
-            /* Make a fresh copy of the saved inputs for CPU re-run */
-            struct particle_data *cpu_P = (struct particle_data *) malloc(diag_n * sizeof(struct particle_data));
-            struct gas_cell_data *cpu_Cell = (struct gas_cell_data *) malloc(diag_n * sizeof(struct gas_cell_data));
-            memcpy(cpu_P, saved_P, diag_n * sizeof(struct particle_data));
-            memcpy(cpu_Cell, saved_Cell, diag_n * sizeof(struct gas_cell_data));
-            for(int dd = 0; dd < diag_n; dd++) {
-                do_the_cooling_for_particle(dd, cpu_P, cpu_Cell);
-            }
-            for(int dd = 0; dd < diag_n; dd++) {
-                /* GPU output (now in compact_Cell/compact_P after fence) */
-                double rdiff_u  = fabs(compact_Cell[dd].InternalEnergy - cpu_Cell[dd].InternalEnergy) / (fabs(cpu_Cell[dd].InternalEnergy) + 1e-30);
-                double rdiff_ne = fabs(compact_Cell[dd].Ne - cpu_Cell[dd].Ne) / (fabs(cpu_Cell[dd].Ne) + 1e-30);
-                printf("[GPU_RT_DIAG] step=%d ID=%llu  u: gpu=%.15e cpu=%.15e rdiff=%.4e\n",
-                    gpu_rt_diag_count, (unsigned long long)compact_P[dd].ID, compact_Cell[dd].InternalEnergy, cpu_Cell[dd].InternalEnergy, rdiff_u);
-                printf("[GPU_RT_DIAG]   Ne: gpu=%.10e cpu=%.10e rdiff=%.4e\n",
-                    compact_Cell[dd].Ne, cpu_Cell[dd].Ne, rdiff_ne);
-#if defined(RT_INFRARED)
-                double rdiff_Trad = fabs(compact_Cell[dd].Radiation_Temperature - cpu_Cell[dd].Radiation_Temperature) / (fabs(cpu_Cell[dd].Radiation_Temperature) + 1e-30);
-                double rdiff_Tdust = fabs(compact_Cell[dd].Dust_Temperature - cpu_Cell[dd].Dust_Temperature) / (fabs(cpu_Cell[dd].Dust_Temperature) + 1e-30);
-                printf("[GPU_RT_DIAG]   Trad: gpu=%.10e cpu=%.10e rdiff=%.4e\n",
-                    compact_Cell[dd].Radiation_Temperature, cpu_Cell[dd].Radiation_Temperature, rdiff_Trad);
-                printf("[GPU_RT_DIAG]   Tdust: gpu=%.10e cpu=%.10e rdiff=%.4e\n",
-                    compact_Cell[dd].Dust_Temperature, cpu_Cell[dd].Dust_Temperature, rdiff_Tdust);
-#endif
-#if defined(RT_EVOLVE_ENERGY)
-                for(int kk=0; kk<N_RT_FREQ_BINS; kk++) {
-                    double rdiff_E = fabs(compact_Cell[dd].Rad_E_gamma[kk] - cpu_Cell[dd].Rad_E_gamma[kk]) / (fabs(cpu_Cell[dd].Rad_E_gamma[kk]) + 1e-30);
-                    if(rdiff_E > 1e-10) { /* only print if meaningful difference */
-                        printf("[GPU_RT_DIAG]   k=%d  RadE: gpu=%.12e cpu=%.12e rdiff=%.4e\n",
-                            kk, compact_Cell[dd].Rad_E_gamma[kk], cpu_Cell[dd].Rad_E_gamma[kk], rdiff_E);
-                    }
-                }
-#endif
-            }
-            free(cpu_P); free(cpu_Cell);
-            fflush(stdout);
+    }
+    auto peek_gpu_launch_error = [](const char *tag, char *err_buf, size_t err_cap,
+                                    const char **failed_tag_out) -> int {
+#if defined(__CUDACC__)
+        const cudaError_t err = cudaPeekAtLastError();
+        if(err != cudaSuccess) {
+            if(failed_tag_out) {*failed_tag_out = tag;}
+            snprintf(err_buf, err_cap, "cooling: kernel '%s' launch refused: %s",
+                     tag, cudaGetErrorString(err));
+            return 0;
         }
-#endif /* GIZMO_DEBUG_RT_COOLING */
-
-        /* Post-cooling tail device kernel (Phase 2 chunk 2, 2026-05-27).
-         * Three blocks, each independently #ifdef-gated:
-         *   - POST_COOLING_DEVICE_EOS_SUPPORTED -> set_eos_pressure_impl
-         *     (defined iff EOS_HELMHOLTZ/EOS_TILLOTSON/EOS_ANEOS/
-         *     HYDRO_GENERATE_TARGET_MESH are all inactive; see
-         *     declarations/precompiler_logic.h).
-         *   - GALSF_ISMDUSTCHEM_MODEL -> update_dust_processes + (gated)
-         *     update_explicit_molecular_fraction + (gated) DelayTimeHII
-         *     countdown. The outer GALSF_ISMDUSTCHEM_MODEL gate is coupling
-         *     parity with the existing branch in do_the_cooling_for_particle
-         *     (lines ~860+, #if !defined(GALSF_ISMDUSTCHEM_MODEL)), where
-         *     non-ISMDUSTCHEM builds already run the second-half molecfrac
-         *     update and DelayTimeHII countdown inline with cooling. It is
-         *     NOT a physics descope: every Config still runs molecfrac+HII
-         *     exactly once per cooling call, either inline (no-dust) or here
-         *     (dust). The kernel body mirrors finish_cooling_host_deferred_dust_updates
-         *     byte-for-byte so the GPU path and the CPU OMP fallback (below)
-         *     compute the same physics for every supported Config (multi-path
-         *     principle, Phil directive 6).
-         * Kernel launches whenever EITHER family is active. The post-Chunk-2
-         * GPU-path scatter loop skips finish_cooling_host_deferred_dust_updates
-         * (the device kernel above did it) and skips set_eos_pressure when
-         * POST_COOLING_DEVICE_EOS_SUPPORTED (likewise). Solid-EOS+dust builds
-         * still get device dust here AND host set_eos_pressure in the scatter
-         * loop -- the two gates are orthogonal by design (codex 2026-05-26).
-         * Separate kernel from the cooling loop above to keep per-launch
-         * device stack depth bounded -- set_eos_pressure_impl and
-         * update_dust_processes each call ThermalProperties (->
-         * convert_u_to_temp -> hydrogen_molecule chain), which the cooling
-         * loop already exercises; nesting would double the stack at the
-         * H200 OOM limit. */
-#if defined(GIZMO_POSTCOOL_ORACLE) && (defined(POST_COOLING_DEVICE_EOS_SUPPORTED) || defined(GALSF_ISMDUSTCHEM_MODEL))
-        /* ORACLE: snapshot compact arrays BEFORE the device tail kernel so we
-         * can re-run the host wrapper(s) on the same inputs and diff afterwards. */
-        struct particle_data *oracle_P_scratch = (struct particle_data *) malloc(batch_n * sizeof(struct particle_data));
-        struct gas_cell_data *oracle_Cell_scratch = (struct gas_cell_data *) malloc(batch_n * sizeof(struct gas_cell_data));
-        memcpy(oracle_P_scratch,    compact_P,    batch_n * sizeof(struct particle_data));
-        memcpy(oracle_Cell_scratch, compact_Cell, batch_n * sizeof(struct gas_cell_data));
+#elif defined(__HIPCC__)
+        const hipError_t err = hipPeekAtLastError();
+        if(err != hipSuccess) {
+            if(failed_tag_out) {*failed_tag_out = tag;}
+            snprintf(err_buf, err_cap, "cooling: kernel '%s' launch refused: %s",
+                     tag, hipGetErrorString(err));
+            return 0;
+        }
+#else
+        (void)tag; (void)err_buf; (void)err_cap; (void)failed_tag_out;
 #endif
-#if defined(POST_COOLING_DEVICE_EOS_SUPPORTED) || defined(GALSF_ISMDUSTCHEM_MODEL)
-        {
-            struct particle_data *kp = compact_P;
-            struct gas_cell_data *kc = compact_Cell;
-            double               *kdt = compact_dtime;
-            gizmo_gpu_kernel_launch("post_cooling_tail", batch_n, KOKKOS_LAMBDA(int j) {
-#ifdef POST_COOLING_DEVICE_EOS_SUPPORTED
-                set_eos_pressure_impl(j, kp, kc);
+        return 1;
+    };
+    /* Returns 1 when both kernels submitted cleanly, 0 on launch exception or runtime
+     * launch error (preserving any exception detail in err_buf while alive so cooling
+     * routes recoverable launch refusals through the collective controlled-stop path). */
+    auto launch_cooling_pair_async = [&peek_gpu_launch_error](const Kokkos::DefaultExecutionSpace &ex, int count,
+                                        struct particle_data *kp, struct gas_cell_data *kc,
+                                        const int *kmap, double *kdt, struct EosTableView eos_tab,
+                                        char *err_buf, size_t err_cap, const char **failed_tag_out) -> int {
+        try {
+            Kokkos::parallel_for("cooling_loop", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int j) {
+                if(gizmo_gpu_device_has_error()) { return; }
+                do_the_cooling_for_particle(kmap ? kmap[j] : j, kp, kc);
+            });
+        } catch(const std::exception &e) {
+            if(failed_tag_out) {*failed_tag_out = "cooling_loop";}
+            snprintf(err_buf, err_cap, "cooling: kernel 'cooling_loop' launch failed: %s", e.what());
+            return 0;
+        }
+        if(!peek_gpu_launch_error("cooling_loop", err_buf, err_cap, failed_tag_out)) { return 0; }
+        /* Post-cooling tail device kernel (same in-order execution space -> no mid-batch fence).
+         * Separate kernel from cooling_loop to keep per-launch device stack depth bounded. */
+        try {
+            Kokkos::parallel_for("post_cooling_tail", Kokkos::RangePolicy<>(ex, 0, count), KOKKOS_LAMBDA(int jslot) {
+                if(gizmo_gpu_device_has_error()) { return; }
+                const int j = kmap ? kmap[jslot] : jslot;
+                set_eos_pressure_impl(j, kp, kc, &eos_tab);
+                if(gizmo_gpu_device_has_error()) { return; }
+#ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
+                elastic_project_after_eos_P(j, kc, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-                if((kdt[j] > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
-                    update_dust_processes(j, kdt[j] * UNIT_TIME_IN_MYR * 0.001, kp, kc);
+                if((kdt[jslot] > 0) && (kc[j].Mass > 0) && (kp[j].Type == 0)) {
+                    update_dust_processes(j, kdt[jslot] * UNIT_TIME_IN_MYR * 0.001, kp, kc);
+                    if(gizmo_gpu_device_has_error()) { return; }
 #ifdef COOL_MOLECFRAC_NONEQM
-                    update_explicit_molecular_fraction(j, 0.5 * kdt[j] * UNIT_TIME_IN_CGS, kp, kc);
+                    update_explicit_molecular_fraction(j, 0.5 * kdt[jslot] * UNIT_TIME_IN_CGS, kp, kc);
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
                     if(kc[j].DelayTimeHII > 0) {
-                        kc[j].DelayTimeHII -= kdt[j];
+                        kc[j].DelayTimeHII -= kdt[jslot];
                     #if ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
-                        if(kc[j].DelayTimeHII <= 0) {kc[j].DelayTimeHII = -DMAX(fabs(kc[j].DelayTimeHII), fabs(kdt[j]));}
+                        if(kc[j].DelayTimeHII <= 0) {kc[j].DelayTimeHII = -DMAX(fabs(kc[j].DelayTimeHII), fabs(kdt[jslot]));}
                     #endif
                     }
                   #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
@@ -481,165 +600,148 @@ void cooling_parent_routine(void)
 #endif /* GALSF_FB_FIRE_RT_HIIHEATING */
                 }
 #endif /* GALSF_ISMDUSTCHEM_MODEL */
-            }, batch_start);
+            });
+        } catch(const std::exception &e) {
+            if(failed_tag_out) {*failed_tag_out = "post_cooling_tail";}
+            snprintf(err_buf, err_cap, "cooling: kernel 'post_cooling_tail' launch failed: %s", e.what());
+            return 0;
         }
-#endif
-#if defined(GIZMO_POSTCOOL_ORACLE) && (defined(POST_COOLING_DEVICE_EOS_SUPPORTED) || defined(GALSF_ISMDUSTCHEM_MODEL))
-        /* ORACLE: re-run the public host wrapper(s) on the scratch arrays.
-         * Match the device kernel's gate structure (codex Phase 2 chunk 2 rule
-         * "oracle covers the whole tail, not just EOS"): set_eos_pressure runs
-         * when POST_COOLING_DEVICE_EOS_SUPPORTED; finish_cooling_host_deferred_dust_updates
-         * runs when GALSF_ISMDUSTCHEM_MODEL (with the same dtime + Mass + Type
-         * guard the kernel uses). Wrappers are the host reference path; matching
-         * the wrapper, not the inline impl, is what we want. */
-        for(int j = 0; j < batch_n; j++) {
-#ifdef POST_COOLING_DEVICE_EOS_SUPPORTED
-            set_eos_pressure(j, oracle_P_scratch, oracle_Cell_scratch);
-#endif
-#if defined(GALSF_ISMDUSTCHEM_MODEL)
-            if((compact_dtime[j] > 0) && (oracle_Cell_scratch[j].Mass > 0) && (oracle_P_scratch[j].Type == 0)) {
-                finish_cooling_host_deferred_dust_updates(j, compact_dtime[j], oracle_P_scratch, oracle_Cell_scratch);
-            }
-#endif
-        }
-        /* Diff every field the post_cooling_tail kernel can write -- EOS
-         * scalars, dust scalars + arrays, molecfrac scalars, DelayTimeHII --
-         * accumulating bounded per-class max-rel summaries plus a global
-         * mismatch count above oracle_tol and the first offending particle ID.
-         * No per-particle output (codex Phase 2 chunk 2 rule "oracle covers
-         * the whole tail"). Per-class maxima keep the oracle line bounded
-         * regardless of array length / particle count. */
-        for(int j = 0; j < batch_n; j++) {
-            #define POSTCOOL_ORACLE_CMP(a_val, b_val, accum) do { \
-                double dn = fabs((a_val) - (b_val)); \
-                double dd = fabs(b_val) + 1.0e-300; \
-                double rd = dn / dd; \
-                if(rd > (accum)) (accum) = rd; \
-                if(rd > oracle_tol) { \
-                    oracle_n_mismatch++; \
-                    if(oracle_first_mismatch_ID == 0ULL) oracle_first_mismatch_ID = (unsigned long long)compact_P[j].ID; \
-                } \
-            } while(0)
-            #define POSTCOOL_ORACLE_CMP_ARR(a_arr, b_arr, n, accum) do { \
-                for(int _k = 0; _k < (n); _k++) { \
-                    POSTCOOL_ORACLE_CMP((a_arr)[_k], (b_arr)[_k], (accum)); \
-                } \
-            } while(0)
-            #define POSTCOOL_ORACLE_CMP_2D(a_arr, b_arr, n1, n2, accum) do { \
-                for(int _k1 = 0; _k1 < (n1); _k1++) for(int _k2 = 0; _k2 < (n2); _k2++) { \
-                    POSTCOOL_ORACLE_CMP((a_arr)[_k1][_k2], (b_arr)[_k1][_k2], (accum)); \
-                } \
-            } while(0)
-#ifdef POST_COOLING_DEVICE_EOS_SUPPORTED
-            POSTCOOL_ORACLE_CMP(compact_Cell[j].Pressure,    oracle_Cell_scratch[j].Pressure,    oracle_max_rel_Press);
-            POSTCOOL_ORACLE_CMP(compact_Cell[j].Temperature, oracle_Cell_scratch[j].Temperature, oracle_max_rel_Temp);
-            POSTCOOL_ORACLE_CMP(compact_Cell[j].Gamma,       oracle_Cell_scratch[j].Gamma,       oracle_max_rel_Gamma);
-#ifdef EOS_GENERAL
-            POSTCOOL_ORACLE_CMP(compact_Cell[j].SoundSpeed,  oracle_Cell_scratch[j].SoundSpeed,  oracle_max_rel_Cs);
-#endif
-#endif /* POST_COOLING_DEVICE_EOS_SUPPORTED */
-#if defined(GALSF_ISMDUSTCHEM_MODEL)
-            /* Dust arrays always present under ISMDUSTCHEM_MODEL */
-            POSTCOOL_ORACLE_CMP_ARR(compact_Cell[j].ISMDustChem_Dust_Metal,
-                                    oracle_Cell_scratch[j].ISMDustChem_Dust_Metal,
-                                    NUM_ISMDUSTCHEM_ELEMENTS, oracle_max_rel_DustMetal);
-            POSTCOOL_ORACLE_CMP_ARR(compact_Cell[j].ISMDustChem_Dust_Source,
-                                    oracle_Cell_scratch[j].ISMDustChem_Dust_Source,
-                                    NUM_ISMDUSTCHEM_SOURCES, oracle_max_rel_DustSource);
-            POSTCOOL_ORACLE_CMP_ARR(compact_Cell[j].ISMDustChem_Dust_Species,
-                                    oracle_Cell_scratch[j].ISMDustChem_Dust_Species,
-                                    NUM_ISMDUSTCHEM_SPECIES, oracle_max_rel_DustSpecies);
-            POSTCOOL_ORACLE_CMP(compact_Cell[j].ISMDustChem_DelayTimeSNeSputtering,
-                                oracle_Cell_scratch[j].ISMDustChem_DelayTimeSNeSputtering, oracle_max_rel_DelayTimeSputt);
-            /* C_in_CO + MassFractionInDenseMolecular and the grain-bin arrays
-             * are mutually exclusive in cell_data.h (lines 65-73): GRAINSIZEEVO
-             * builds carry the grain bins instead of the dense-MC C-tracking
-             * scalars. Gate the oracle comparisons accordingly. */
-#if defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
-            POSTCOOL_ORACLE_CMP_2D(compact_Cell[j].ISMDustChem_Dust_NumberInBin,
-                                   oracle_Cell_scratch[j].ISMDustChem_Dust_NumberInBin,
-                                   NUM_ISMDUSTCHEM_SPECIES, NUM_ISMDUSTCHEM_SIZE_BINS, oracle_max_rel_DustNumberInBin);
-            POSTCOOL_ORACLE_CMP_2D(compact_Cell[j].ISMDustChem_Dust_SlopeInBin,
-                                   oracle_Cell_scratch[j].ISMDustChem_Dust_SlopeInBin,
-                                   NUM_ISMDUSTCHEM_SPECIES, NUM_ISMDUSTCHEM_SIZE_BINS, oracle_max_rel_DustSlopeInBin);
-#else
-            POSTCOOL_ORACLE_CMP(compact_Cell[j].ISMDustChem_C_in_CO,
-                                oracle_Cell_scratch[j].ISMDustChem_C_in_CO, oracle_max_rel_CinCO);
-            POSTCOOL_ORACLE_CMP(compact_Cell[j].ISMDustChem_MassFractionInDenseMolecular,
-                                oracle_Cell_scratch[j].ISMDustChem_MassFractionInDenseMolecular, oracle_max_rel_DenseMolFrac);
-#endif /* GALSF_ISMDUSTCHEM_GRAINSIZEEVO */
-#if defined(GALSF_FB_FIRE_RT_HIIHEATING)
-            POSTCOOL_ORACLE_CMP(compact_Cell[j].DelayTimeHII, oracle_Cell_scratch[j].DelayTimeHII, oracle_max_rel_DelayTimeHII);
-#endif
-#endif /* GALSF_ISMDUSTCHEM_MODEL */
-#if defined(OUTPUT_MOLECULAR_FRACTION) || defined(COOL_MOLECFRAC_NONEQM)
-            POSTCOOL_ORACLE_CMP(compact_Cell[j].MolecularMassFraction,
-                                oracle_Cell_scratch[j].MolecularMassFraction, oracle_max_rel_MolFrac);
-#endif
-#if defined(COOL_MOLECFRAC_NONEQM)
-            POSTCOOL_ORACLE_CMP(compact_Cell[j].MolecularMassFraction_perNeutralH,
-                                oracle_Cell_scratch[j].MolecularMassFraction_perNeutralH, oracle_max_rel_MolFracNeutH);
-#endif
-            #undef POSTCOOL_ORACLE_CMP_2D
-            #undef POSTCOOL_ORACLE_CMP_ARR
-            #undef POSTCOOL_ORACLE_CMP
-        }
-        free(oracle_P_scratch); free(oracle_Cell_scratch);
-        oracle_n_compared += batch_n;
-#endif
+        if(!peek_gpu_launch_error("post_cooling_tail", err_buf, err_cap, failed_tag_out)) { return 0; }
+        return 1;
+    };
 
-        /* Scatter batch back. Post Chunk 2 (2026-05-27):
-         *   - set_eos_pressure runs on host ONLY when POST_COOLING_DEVICE_EOS_SUPPORTED
-         *     is undefined (solid-EOS or HYDRO_GENERATE_TARGET_MESH builds).
-         *     Otherwise the device tail kernel above already ran it.
-         *   - The deferred dust+molecfrac+DelayTimeHII tail now runs on device
-         *     inside the post_cooling_tail kernel above; no host call here.
-         *     The CPU OMP fallback (below) still calls
-         *     finish_cooling_host_deferred_dust_updates host-side. */
-        for(int j = 0; j < batch_n; j++)
+    auto finish_batch_and_check = [&](const char *tag, int count, int batch_start, int submit_ok, const char *err_buf) -> int {
+        /* Drain the execution space using the pre-constructed label before reading back,
+         * reusing, or releasing any buffers. If the fence itself fails, device completion
+         * is unknown and queued kernels/copies may still reference P/CellP, staging slots,
+         * or cooling buffers -> fail-fast per core/gizmo_fatal.h instead of continuing. */
+        try { exec.fence(cool_fence_label); }
+        catch(const std::exception &e) {
+            char fence_msg[256];
+            snprintf(fence_msg, sizeof(fence_msg), "cooling: fence '%s' failed: %s", tag, e.what());
+            gizmo_fatal_hard_exit_reviewed(90009003, fence_msg, __FILE__, __LINE__, __FUNCTION__);
+        }
+        const int gpu_err = gizmo_gpu_check_last_error(tag, count, batch_start);
+        if(!submit_ok || gpu_err) {
+            if(!gpu_err) {
+                gizmo_request_controlled_stop(90009001, (err_buf && err_buf[0]) ? err_buf : "cooling: asynchronous transfer or launch failed",
+                                              __FILE__, __LINE__, __FUNCTION__);
+            }
+            return 0;
+        }
+        return 1;
+    };
+
+    if(pipe_host && N_active > 0) {
+        /* Double-buffered async pipeline: while the GPU runs H2D + cooling_loop + post_cooling_tail
+         * + D2H on batch b (using the single dev_P/dev_Cell buffer), the host OpenMP threads unpack
+         * completed batch b-1 and pack batch b+1 + compact_dtime into the alternate pinned host slot. */
+        const int n_batches = (N_active + cool_batch - 1) / cool_batch;
+        const int b0_n = (N_active < cool_batch) ? N_active : cool_batch;
+        int next_packed = particle_staging_pack_host(&batch[0], cool_indices.data(), b0_n, P, CellP);
+        if(next_packed) {fill_dtime_slot(compact_dtime, batch[0].index, batch[0].count);}
+        int last_done_slot = -1;
+        for(int b = 0; b < n_batches && next_packed; b++)
         {
-            int i = cool_indices[batch_start + j];
-            CellP[i] = compact_Cell[j];
-            P[i]     = compact_P[j];
-#ifndef POST_COOLING_DEVICE_EOS_SUPPORTED
-            set_eos_pressure(i, P, CellP);
-#endif
+            const int cur = b & 1, nxt = cur ^ 1;
+            const int batch_start = b * cool_batch;
+            double *cur_dt = compact_dtime + (size_t) cur * (size_t) batch_cap;
+            char err_buf[256] = "";
+            const char *failed_tag = NULL;
+            int submit_ok = particle_staging_h2d_async(&batch[cur]);
+            if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: host-to-device copy failed");}
+            if(submit_ok) {
+                submit_ok = launch_cooling_pair_async(exec, batch[cur].count, batch[cur].dev_P, batch[cur].dev_Cell, NULL, cur_dt, eos_tables, err_buf, sizeof(err_buf), &failed_tag);
+            }
+            if(submit_ok) {
+                submit_ok = particle_staging_d2h_async(&batch[cur]);
+                if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: device-to-host copy failed");}
+            }
+
+            /* Overlap host scatter of already-completed batch b-1 + host gather of batch b+1 behind batch b on GPU. */
+            if(last_done_slot >= 0) {
+                particle_staging_unpack_host(&batch[last_done_slot], P, CellP);
+                last_done_slot = -1;
+            }
+            next_packed = 0;
+            if(submit_ok && b + 1 < n_batches) {
+                const int nb_start = (b + 1) * cool_batch;
+                int nb_n = N_active - nb_start;
+                if(nb_n > cool_batch) {nb_n = cool_batch;}
+                next_packed = particle_staging_pack_host(&batch[nxt], cool_indices.data() + nb_start, nb_n, P, CellP);
+                if(next_packed) {
+                    fill_dtime_slot(compact_dtime + (size_t) nxt * (size_t) batch_cap, batch[nxt].index, batch[nxt].count);
+                }
+            }
+            if(!finish_batch_and_check(failed_tag ? failed_tag : "cooling_batch_pipe", batch[cur].count, batch_start, submit_ok, err_buf)) {break;}
+            last_done_slot = cur;
+        }
+        if(last_done_slot >= 0) {
+            particle_staging_unpack_host(&batch[last_done_slot], P, CellP);
+        }
+    } else {
+        for(int batch_start = 0; batch_start < N_active; batch_start += cool_batch)
+        {
+            int batch_n = N_active - batch_start;
+            if(batch_n > cool_batch) {batch_n = cool_batch;}
+
+            /* Gather batch (staged), or point the kernels at the storage itself (in place) */
+            int count = batch_n;
+            struct particle_data *kp = P;
+            struct gas_cell_data *kc = CellP;
+            const int *kmap = in_place ? cool_map + batch_start : NULL;
+            char err_buf[256] = "";
+            const char *failed_tag = NULL;
+            int submit_ok = 1;
+            if(!in_place) {
+                if(!particle_staging_pack_host(&batch[0], cool_indices.data() + batch_start, batch_n, P, CellP)) {break;}
+                count = batch[0].count; kp = batch[0].dev_P; kc = batch[0].dev_Cell;
+                fill_dtime_slot(compact_dtime, batch[0].index, count);
+                submit_ok = particle_staging_h2d_async(&batch[0]);
+                if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: host-to-device copy failed");}
+            } else {
+                fill_dtime_slot(compact_dtime, cool_indices.data() + batch_start, count);
+            }
+            if(submit_ok) {
+                submit_ok = launch_cooling_pair_async(exec, count, kp, kc, kmap, compact_dtime, eos_tables, err_buf, sizeof(err_buf), &failed_tag);
+            }
+            if(submit_ok && !in_place) {
+                submit_ok = particle_staging_d2h_async(&batch[0]);
+                if(!submit_ok) {snprintf(err_buf, sizeof(err_buf), "cooling: device-to-host copy failed");}
+            }
+            if(!finish_batch_and_check(failed_tag ? failed_tag : "cooling_batch", count, batch_start, submit_ok, err_buf)) {break;}
+            if(!in_place) {particle_staging_unpack_host(&batch[0], P, CellP);}
         }
     }
-    gpu_particles_arena_invalidate(); /* host P/CellP scattered; arena stale */
+    gpu_particles_arena_invalidate(); /* host P/CellP scattered or written in place; arena stale */
 
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_dtime);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);
-
-    /* ORACLE MPI_Allreduce + print HOISTED OUT of the GPU branch (below both
-     * branches close) so that every rank reaches it, even when N_active is 0
-     * or the rank takes the CPU path. See comment near function-entry oracle
-     * accumulators for the collective-correctness rationale. */
+    if(pipe_host) {particle_staging_release_host_partner(&batch[1]);}
+    if(!in_place) {particle_staging_release(&batch[0]);}
 
   } else
 #endif
   { /* CPU path: OpenMP-parallel dispatch (also used as fallback for small N on GPU builds) */
-    struct particle_data *compact_P    = (struct particle_data *) malloc(N_active * sizeof(struct particle_data));
-    struct gas_cell_data *compact_Cell = (struct gas_cell_data *) malloc(N_active * sizeof(struct gas_cell_data));
-    for(int j = 0; j < N_active; j++)
-    {
-        compact_P[j] = P[cool_indices[j]];
-        compact_Cell[j] = CellP[cool_indices[j]];
-    }
+    /* Cooled in place. do_the_cooling_for_particle reads and writes only element i
+     * of the arrays it is handed, so the host has nothing to gain from compacting
+     * first: the copy in and the copy back are pure overhead here. The device path
+     * above stages only where the device cannot read the particle storage in place:
+     * there the compaction is what puts the elements somewhere the kernel can read. */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic)
+    const int cool_chunk = gizmo_omp_particle_chunk((long long) N_active);
+#pragma omp parallel for schedule(dynamic, cool_chunk)
 #endif
     for(int j = 0; j < N_active; j++)
     {
-        do_the_cooling_for_particle(j, compact_P, compact_Cell);
+        do_the_cooling_for_particle(cool_indices[j], P, CellP);
     }
+    /* each cell's equation of state and dust tail read and write only that cell, so this runs on all threads too */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, cool_chunk) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) N_active))
+#endif
     for(int j = 0; j < N_active; j++)
     {
         int i = cool_indices[j];
-        CellP[i] = compact_Cell[j];
-        P[i] = compact_P[j];
-        set_eos_pressure(i, P, CellP);
+        refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
         double dtime = get_particle_timestep_in_physical(i, P);
 #ifdef TRANSPORT_SUBCYCLE_COOLING
@@ -648,61 +750,7 @@ void cooling_parent_routine(void)
         if((dtime>0)&&(CellP[i].Mass>0)&&(P[i].Type==0)) {finish_cooling_host_deferred_dust_updates(i, dtime, P, CellP);}
 #endif
     }
-    free(compact_Cell);
-    free(compact_P);
   } /* end CPU/GPU path selection */
-
-#if defined(GIZMO_POSTCOOL_ORACLE) && (defined(POST_COOLING_DEVICE_EOS_SUPPORTED) || defined(GALSF_ISMDUSTCHEM_MODEL))
-    /* MPI-aggregate the bounded ORACLE summary across ranks (audit-E1 Phase 1d +
-     * Phase 2 chunk 2 extension for the deferred-tail fields). Hoisted to this
-     * post-branches location so all ranks reach it -- ranks that took the early
-     * return (N_active==0), the CPU path, or didn't accumulate any oracle data
-     * contribute neutral zeros to MPI_MAX / MPI_SUM, which is correct.
-     *
-     * Reported N_compared is the GLOBAL SUM of cells actually device-vs-host
-     * compared (only the GPU branch fills it), NOT the local rank's N_active
-     * (which can include cells dispatched via the CPU fallback path that has
-     * no host-vs-device comparison). Codex 2026-05-30 review: the label must
-     * reflect what was actually compared so the oracle output stays honest. */
-    double local_max[15] = {
-        /* 0-3 EOS */            oracle_max_rel_Press, oracle_max_rel_Temp, oracle_max_rel_Gamma, oracle_max_rel_Cs,
-        /* 4-6 dust arrays */    oracle_max_rel_DustMetal, oracle_max_rel_DustSource, oracle_max_rel_DustSpecies,
-        /* 7-9 dust scalars */   oracle_max_rel_CinCO, oracle_max_rel_DenseMolFrac, oracle_max_rel_DelayTimeSputt,
-        /* 10-11 grain bins */   oracle_max_rel_DustNumberInBin, oracle_max_rel_DustSlopeInBin,
-        /* 12-13 molecfrac */    oracle_max_rel_MolFrac, oracle_max_rel_MolFracNeutH,
-        /* 14 HII countdown */   oracle_max_rel_DelayTimeHII
-    };
-    double global_max[15];
-    MPI_Allreduce(local_max, global_max, 15, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
-    long long global_n_mismatch = 0;
-    MPI_Allreduce(&oracle_n_mismatch, &global_n_mismatch, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    unsigned long long global_first_ID = 0ULL;
-    MPI_Allreduce(&oracle_first_mismatch_ID, &global_first_ID, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
-    long long global_n_compared = 0;
-    MPI_Allreduce(&oracle_n_compared, &global_n_compared, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-    if(ThisTask == 0) {
-        printf("[POSTCOOL_ORACLE] step=%lld N_compared=%lld tol=%.1e   max_rel: "
-               "Press=%.3e Temp=%.3e Gamma=%.3e Cs=%.3e   "
-               "DustMetal=%.3e DustSource=%.3e DustSpecies=%.3e "
-               "CinCO=%.3e DenseMolFrac=%.3e DelayTimeSputt=%.3e "
-               "DustNumberInBin=%.3e DustSlopeInBin=%.3e "
-               "MolFrac=%.3e MolFracNeutH=%.3e DelayTimeHII=%.3e   "
-               "mismatches=%lld first_ID=%llu\n",
-            (long long)All.NumCurrentTiStep, global_n_compared, oracle_tol,
-            global_max[0], global_max[1], global_max[2], global_max[3],
-            global_max[4], global_max[5], global_max[6],
-            global_max[7], global_max[8], global_max[9],
-            global_max[10], global_max[11],
-            global_max[12], global_max[13], global_max[14],
-            global_n_mismatch, global_first_ID);
-        fflush(stdout);
-    }
-#endif
-
-#ifdef CHIMES /* CHIMES records some extra timing information here owing to large possible imbalances */
-  CPU_Step[CPU_COOLINGSFR] += measure_time(); MPI_Barrier(MPI_COMM_WORLD);
-  CPU_Step[CPU_COOLSFRIMBAL] += measure_time(); PRINT_STATUS("CHIMES chemistry and cooling finished");
-#endif
 }
 
 
@@ -714,7 +762,7 @@ void cooling_parent_routine(void)
    conditional blocks — unlike OpenMP 'declare target' on NVC++ 24.7. */
 
 /* subroutine which actually sends the particle data to the cooling routine and updates the entropies */
-KOKKOS_FUNCTION
+COOLING_SOLVE_FUNCTION
 void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #ifdef HYDRO_MULTIFLUID_DM
@@ -725,7 +773,8 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
      * this file alongside CoolTables), so this is device-clean. */
     if(pp[i].FluidType == FLUID_DM) {
 #ifdef HYDRO_MULTIFLUID_DM_COOLING
-        do_dark_cooling_for_particle(i, pp, cell);
+        struct PhysicsTablesView dm_tables_view = cooling_owner_tables_view();
+        do_dark_cooling_for_particle(i, pp, cell, &dm_tables_view);
 #endif
         return;
     }
@@ -740,11 +789,18 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         double uold = DMAX(All.MinEgySpec, cell[i].InternalEnergy); int k; k=0; ne_in=0; ne_out=0;
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
 #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
-        double uion=HIIRegion_Temp/(0.59*(5./3.-1.)*U_TO_TEMP_UNITS); if(cell[i].DelayTimeHII>0) {if(uold<uion) {uold=uion;}} /* u_old should be >= ionized temp if used here [unless using newer model] */
+        double uion=HIIRegion_Temp/(MEAN_MOLECULAR_WEIGHT_IONIZED*(GAMMA_DEFAULT-1.)*U_TO_TEMP_UNITS); if(cell[i].DelayTimeHII>0) {if(uold<uion) {uold=uion;}} /* u_old should be >= ionized temp if used here [unless using newer model] */
 #else
         if(cell[i].DelayTimeHII < 0) { // this cell re-combined at the end of the previous timestep and has not been re-ionized yet, so we need to recombine it correctly given our sub-grid model (at fixed T not fixed U)
-            cell[i].DelayTimeHII = 0; cell[i].InternalEnergy *= 0.59/1.28; cell[i].Ne = DMIN(cell[i].Ne , 0.01); // assume efficient recombination here, at fixed temperature, and reset conserved quantities
+            cell[i].DelayTimeHII = 0;
+#ifndef CHIMES /* the energy rescaling below holds the temperature through a change of composition that CHIMES carries in its own abundances */
+            cell[i].InternalEnergy *= MEAN_MOLECULAR_WEIGHT_IONIZED/MEAN_MOLECULAR_WEIGHT_ATOMIC; cell[i].MeanMolecularWeight = MEAN_MOLECULAR_WEIGHT_ATOMIC; cell[i].Ne = DMIN(cell[i].Ne , 0.01); // assume efficient recombination here, at fixed temperature, and reset conserved quantities
             cell[i].InternalEnergyPred = cell[i].InternalEnergy;
+            cell[i].HI = DMAX(0, DMIN(1, 1. - cell[i].Ne / 1.2)); // keep the neutral fraction consistent with the recombined electron fraction. the temperature is unchanged here by construction
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+            cell[i].u_anchor = cell[i].InternalEnergy; /* the energy and the molecular weight above were rescaled together precisely to hold the temperature fixed, so the anchor has to move with them, or the cached pair would report the change this branch exists to avoid */
+#endif
+#endif
             }
 #endif
 #endif
@@ -766,7 +822,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #ifdef PMGRID
         grav_acc += All.cf_a2inv * pp[i].GravPM;
 #endif
-        DtInternalEnergyEffCGS -= All.cf_atime * dot(cell[i].GravWorkTerm, grav_acc);
+        DtInternalEnergyEffCGS += All.cf_atime * dot(cell[i].GravWorkTerm, grav_acc);
 #endif
         /* limit the magnitude of the hydro dtinternalenergy */
         if(DtInternalEnergyEffCGS < 0) {
@@ -780,6 +836,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
             }
         }
         DtInternalEnergyEffCGS = DMIN(DtInternalEnergyEffCGS ,  1.e4*cell[i].InternalEnergy/dtime ); // equivalent to saying we cant massively enhance internal energy in a single timestep from the hydro work terms: should be big, since just numerical [shocks are real!]
+#ifdef RT_INFRARED
+        if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {double du_IR = cell[i].InternalEnergy_FromIR_Pending; cell[i].InternalEnergy_FromIR_Pending = 0; DtInternalEnergyEffCGS += du_IR / dtime;} /* IR absorbed since the last cooling call, as a heating rate over this call: a real energy input, not a numerical hydro term, so it is added after the hydro-work limits */
+#endif
         /* and convert to cgs before use in the cooling sub-routine */
         DtInternalEnergyEffCGS *= (UNIT_SPECEGY_IN_CGS/UNIT_TIME_IN_CGS) * (PROTONMASS_CGS/HYDROGEN_MASSFRAC);
         if(cell[i].CoolingIsOperatorSplitThisTimestep==0) {cell[i].DtInternalEnergy = DtInternalEnergyEffCGS;} // if unsplit, send this converted variable to cooling below
@@ -789,6 +848,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         ne_in = cell[i].Ne; ne_out = ne_in; /* this variable is not defined if chimes is on */
 #endif
         unew = DoCooling(uold, cell[i].Density * All.cf_a3inv, dtime, ne_in, &ne_out, i, pp, cell);
+        if(gizmo_gpu_device_has_error()) {return;}
 #if !defined(CHIMES)
         cell[i].Ne = ne_out; /* update the free electron variable */
 #endif
@@ -799,6 +859,13 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
             if(unew<uion) {unew=uion; if(cell[i].DtInternalEnergy<0) cell[i].DtInternalEnergy=0;}
 #ifndef CHIMES
             cell[i].Ne = 1.0 + 2.0*yhelium(i, pp); /* fully ionized. note that this gives Ne as free electron fraction per H */
+#ifndef COOL_GRACKLE
+            cell[i].HI = 0; cell[i].MeanMolecularWeight = MEAN_MOLECULAR_WEIGHT_IONIZED; /* fully ionized, as assumed for the ionized-energy floor above */
+            cell[i].Temperature = cell[i].gas_temperature_from_u(unew);
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+            cell[i].u_anchor = unew;
+#endif
+#endif
 #endif
         }
 #endif
@@ -817,31 +884,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 #if defined(RADTRANSFER) /* account for cooling radiation which should, according to our modules, come out in certain bands */
         double nHcgs = cell[i].nHcgs(); /* hydrogen number dens in cgs units */
         double ratefact = (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * nHcgs * nHcgs / (cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS) * (dtime*UNIT_TIME_IN_CGS) / (UNIT_SPECEGY_IN_CGS) * cell[i].Mass; /* need to account for RSOL factors in emission/absorption rates */
-        double de_u = (unew - cell[i].InternalEnergy) * cell[i].Mass; /* change in the total internal energy of the gas cell [integrating over everything] */
         double de_rad_tot_final = 0, de_rad_tot = 0; for(k=0;k<N_RT_FREQ_BINS;k++) {de_rad_tot += cell[i].Lambda_RadiativeCooling_toRHDBins[k] * ratefact;} /* energy gained by gas needs to be subtracted from radiation. positive lambda means gas cooling (gas energy loss, so radiation energy gain, so positive here) */
-        double de_u_rad = -de_rad_tot, de_u_work = de_u - de_u_rad; /* variables for below showing total change in gas energy from radiation, and placeholder for the hydro work term */
-        de_u_work = (cell[i].DtInternalEnergy*(UNIT_SPECEGY_IN_CGS/UNIT_TIME_IN_CGS)*(PROTONMASS_CGS/HYDROGEN_MASSFRAC)) / nHcgs * ratefact; /* account for hydro work going into the system as an energy source */
-#ifndef COOLING_OPERATOR_SPLIT
-        de_u_work = DtInternalEnergyEffCGS / nHcgs * ratefact; /* use the combined and rate-limited value which is more accurately computed above */
-#endif
-        double de_u_radabs=0; /* need to collect absorbed photon energy to know how much energy to limit the 'dumped' energy to */
-        for(k=0;k<N_RT_FREQ_BINS;k++)
-        {
-            int k_donor = rt_get_donation_target_bin(k); /* this is used to indicate whether in the rad drift-kick loop, absorption is immediately re-radiated or not, ie. whether or not we should account for it here */
-            double tau = fabs(rt_absorption_rate(i,k, pp, cell) * dtime), f_abs = 1.-exp(-tau); if(tau<0.01) {f_abs=tau*(1.-tau/2.);} /* fraction of energy absorbed in the timestep */
-            double absorpted_rad_energy = DMIN(cell[i].Rad_E_gamma[k],cell[i].Rad_E_gamma_Pred[k]) * f_abs; /* estimate energy from the band that is absorbed in this timestep */
-#ifdef RT_INFRARED
-            if(k==RT_FREQ_BIN_INFRARED) {
-                k_donor = -1; /* we use this below to indicate radiation which hasn't been re-radiated, which is handled in a special way for the adaptive bin here [which by default re-emits to itself], so set this here */
-                double opacity_fraction_from_gas_absorption = rt_kappa_adaptive_IR_band(i,cell[i].Dust_Temperature,cell[i].Radiation_Temperature,-1,-1, pp, cell) / (rt_kappa_adaptive_IR_band(i,cell[i].Dust_Temperature,cell[i].Radiation_Temperature,0,0, pp, cell) + MIN_REAL_NUMBER); /* want the opacity from gas absorption as a fraction of total, because this is -not- assumed to re-radiate immediately in the drift/kick routine */
-                absorpted_rad_energy *= opacity_fraction_from_gas_absorption;
-            }
-#endif
-            if(k_donor >= 0) {continue;} /* re-emitted immediately, ignore */
-            de_u_radabs += fabs(absorpted_rad_energy); /* sum up absorbed photon energy */
-        }
-        de_u_work += de_u_radabs; /* add this to the energy reservoir represented by the work function */
-        double de_u_touse = de_u - de_u_work; /* this is the actual difference between the implicit hydro work+absorption term and the total term, i.e. a corrected de_u_rad, which we use below */
 
         for(k=0;k<N_RT_FREQ_BINS;k++)
         {
@@ -850,8 +893,9 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                 double de_rad = cell[i].Lambda_RadiativeCooling_toRHDBins[k] * ratefact; /* energy gained by gas needs to be subtracted from radiation. positive lambda means gas cooling (gas energy loss, so radiation energy gain, so positive here) */
                 if(fabs(de_rad) > MIN_REAL_NUMBER)
                 {
-                    double de_rad_min = DMIN(DMAX(-0.99*cell[i].Rad_E_gamma[k], -de_u_touse), 0); // don't let the radiation loss take all the radiation energy into negative, or more than the energy gained from cooling+heating
-                    double de_rad_max = DMAX(DMIN(10.*unew*cell[i].Mass, -de_u_touse), 0); // don't let the radiation gain take more than some large factor times the current energy, or more than the energy lost from cooling+heating
+                    /* the cooling solve has charged the gas c/c_tilde times this, whatever heating it also received, so the return is not limited by the gas's net energy change: only kept from emptying the band or running away */
+                    double de_rad_min = DMIN(-0.99*cell[i].Rad_E_gamma[k], 0); // don't let the radiation loss take all the radiation energy into negative
+                    double de_rad_max = DMAX(10.*unew*cell[i].Mass, 0); // don't let the radiation gain take more than some large factor times the current energy
                     de_rad = DMAX(DMIN(de_rad, de_rad_max), de_rad_min); // limit de_rad appropriately
                     if(fabs(de_rad) > MIN_REAL_NUMBER)
                     {
@@ -863,14 +907,19 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                         cell[i].Rad_E_gamma[k] += de_rad; /* energy gained by gas is lost here (or vice versa if dust is acting as a net coolant) */
                         cell[i].Rad_E_gamma_Pred[k] = cell[i].Rad_E_gamma[k]; /* updated drifted */
 #if defined(RT_EVOLVE_INTENSITIES)
-                        int k_tmp; for(k_tmp=0;k_tmp<N_RT_INTENSITY_BINS;k_tmp++) {cell[i].Rad_Intensity[k][k_tmp] += de_rad/RT_INTENSITY_BINS_DOMEGA; cell[i].Rad_Intensity_Pred[k][k_tmp] += de_rad/RT_INTENSITY_BINS_DOMEGA;}
+                        { /* emission is isotropic: each of the N bins gets de_rad/N of energy. absorption takes the same fraction from every bin, keeping them positive and the angular shape intact */
+                            int k_tmp; double e_bins=0; for(k_tmp=0;k_tmp<N_RT_INTENSITY_BINS;k_tmp++) {e_bins += RT_INTENSITY_BINS_DOMEGA*cell[i].Rad_Intensity[k][k_tmp];}
+                            double f_keep = (e_bins > 0) ? DMAX(e_bins+de_rad, 0)/e_bins : 1;
+                            for(k_tmp=0;k_tmp<N_RT_INTENSITY_BINS;k_tmp++) {if(de_rad > 0) {cell[i].Rad_Intensity[k][k_tmp] += de_rad/(4.*M_PI); cell[i].Rad_Intensity_Pred[k][k_tmp] += de_rad/(4.*M_PI);} else {cell[i].Rad_Intensity[k][k_tmp] *= f_keep; cell[i].Rad_Intensity_Pred[k][k_tmp] *= f_keep;}}
+                        }
 #endif
                         int kv; // add leading-order relativistic corrections here, accounting for gas motion in the addition/subtraction to the flux
 #if defined(RT_EVOLVE_FLUX)
                         double corrfac = 0; if(Rad_E_gamma_before > 0 && cell[i].Rad_E_gamma[k] > 0) {corrfac = cell[i].Rad_E_gamma[k] / (MIN_REAL_NUMBER + Rad_E_gamma_before);}
                         if(corrfac > 0) {cell[i].Rad_Flux[k] *= corrfac; cell[i].Rad_Flux_Pred[k] *= corrfac;} else {for(kv=0;kv<3;kv++) {double fluxfac = RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS*cell[i].VelPred[kv]/All.cf_atime * de_rad; cell[i].Rad_Flux[k][kv] += fluxfac; cell[i].Rad_Flux_Pred[k][kv] += fluxfac;}}
 #endif
-                        double momfac = 1. - de_rad / (cell[i].Mass * C_LIGHT_CODE*C_LIGHT_CODE_REDUCED); // back-reaction on gas from emission [note peculiar units here, its b/c of how we fold in the existing value of v and tilde[u] in our derivation - one rsol factor in denominator needed]
+                        const double frame_fac = RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS / (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE); /* 1 in the mixed frame; 0 in the comoving frame, where emission is isotropic in the fluid frame and gives no back-reaction */
+                        double momfac = 1. - frame_fac * de_rad / (cell[i].Mass * C_LIGHT_CODE*C_LIGHT_CODE_REDUCED); // back-reaction on gas from emission [note peculiar units here, its b/c of how we fold in the existing value of v and tilde[u] in our derivation - one rsol factor in denominator needed]
                         pp[i].dp += pp[i].Vel * ((momfac - 1.) * cell[i].Mass); pp[i].Vel *= momfac; cell[i].VelPred *= momfac;
                     }
                 }
@@ -887,18 +936,18 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
         cell[i].InternalEnergyPred = cell[i].InternalEnergy;
 
 #ifdef TWO_TEMPERATURE_PLASMA
-        /* C2/C3a/C3b: 2-T plasma post-cooling update. Two operations, in order:
+        /* 2-T plasma post-cooling update. Two operations, in order:
            (1) Apply the radiative delta to u_e. Of the cooling-step Δu_total =
-               unew - uold, the hydro work component went to ions (D3 default
+               unew - uold, the hydro work component went to ions (default
                f_e=0); the radiative component went to electrons. The cooling
-               iteration already evaluated rates at T_e (see C3b lambda above)
+               iteration already evaluated rates at T_e (see the lambda above)
                so this is consistent.
-           (2) Spitzer analytic e-i equilibration (C2): redistributes (u_e, u_i)
+           (2) Spitzer analytic e-i equilibration: redistributes (u_e, u_i)
                at fixed total via exp(-alpha*dt) decay of (T_e - T_i).
            n_i (ion number density used in both energy partition and Spitzer
            rate denominator alpha = (1 + n_e/n_i) nu_eq) = n_H + n_He = n_H * (1
            + yhelium), independent of ionization state since each helium nucleus
-           contributes one heavy particle to the kinetic energy budget (C3a). */
+           contributes one heavy particle to the kinetic energy budget. */
         {
             const double rho_phys     = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
             const double n_e_phys     = cell[i].n_e_cell;
@@ -915,7 +964,7 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
             const double du_total_code = cell[i].InternalEnergy - u_old_code;
             const double du_rad_code   = du_total_code - hydro_du_code;
             /* (1) absorb radiative delta into u_e (always to electrons), plus
-               C4a fraction f_e of NON-conduction hydro dissipation, plus C4b
+               fraction f_e of NON-conduction hydro dissipation, plus the
                full conduction contribution (Spitzer-Härm electron heat under
                TWO_TEMPERATURE_PLASMA bit 2). f_e=0 default -> only radiative
                + conduction (if bit 2 active); f_e=1 -> electrons absorb full du. */
@@ -935,18 +984,6 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
                                                        n_e_phys, n_i_phys, rho_phys, dt_phys);
             cell[i].u_e_cell = u_e_new;
             cell[i].T_e_cell = two_temp_T_e_from_u_e(u_e_new, rho_phys, n_e_phys);
-#ifdef GIZMO_DEBUG_TWO_TEMP
-            if(pp[i].ID == 1 || pp[i].ID == 1000) {
-                const double T_total = (2./3.) * rho_phys * cell[i].InternalEnergy * UNIT_SPECEGY_IN_CGS
-                                     / ((n_e_phys + n_i_phys) * BOLTZMANN_CGS);
-                const double nu_eq = two_temp_nu_eq(T_e_before, n_e_phys);
-                const double alpha_dt = (1. + n_e_phys/n_i_phys) * nu_eq * dt_phys;
-                printf("[2T_DIAG] t=%.6e ID=%llu n_e=%.3e T_total=%.3e T_e_postrad=%.3e T_e_after=%.3e alpha*dt=%.3e du_rad/du_tot=%.3e\n",
-                       All.Time, (unsigned long long)pp[i].ID, n_e_phys, T_total, T_e_before, cell[i].T_e_cell, alpha_dt,
-                       (du_total_code != 0) ? du_rad_code/du_total_code : 0.);
-                fflush(stdout);
-            }
-#endif
         }
 #endif
 
@@ -977,10 +1014,20 @@ void do_the_cooling_for_particle(int i, struct particle_data *pp, struct gas_cel
 }
 
 
+#ifndef CHIMES
+struct CoolingCRHeatCache {
+    int valid;
+    double had_sum;
+    double coul_sum;
+};
+static KOKKOS_FUNCTION double CoolingRate_cached(double logT, double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
+static KOKKOS_FUNCTION double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache);
+#endif
+
 /* returns new internal energy per unit mass.
  * Arguments are passed in code units, density is proper density.
  */
-KOKKOS_FUNCTION
+COOLING_SOLVE_FUNCTION
 double DoCooling(double u_old, double rho, double dt, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
 {
     double u, du; u=0; du=0;
@@ -1002,13 +1049,16 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
         double r=u/u_old; if(r>1) {r=1/r;} if(fabs(r-1)>1.e-4) {r=(r-1)/log(r);} r=DMAX(0,DMIN(r,1));
         du *= 0.5*r; if(du<-0.5*u) {du=-0.5*u;} u+=du;
     }
-#else
-    /* with full operator splitting we just call grackle normally. note this is usually fine,
-     but can lead to artificial noise at high densities and low temperatures, especially if something
-     like artificial pressure (but not temperature) floors are used such that the temperature gets
+    else
+#endif
+    {
+    /* with full operator splitting (or when the kick has already applied this step's hydro work) we just call grackle
+     normally. note this is usually fine, but can lead to artificial noise at high densities and low temperatures, especially
+     if something like artificial pressure (but not temperature) floors are used such that the temperature gets
      'contaminated' by the pressure terms */
     u = CallGrackle(u_old, rho, dt, ne_guess, target, 0);
-#endif
+    }
+    if(ne_eval) {*ne_eval = cell[target].Ne;} /* the electron abundance grackle just solved, which CallGrackle saved; the caller stores what comes back here */
     return DMAX(u,All.MinEgySpec);
 #endif
 
@@ -1027,7 +1077,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     chimes_update_turbulent_abundances(target, 1, pp, cell); 
 #endif 
 
-    return DMAX(u, All.MinEgySpec);
+    u = DMAX(u, All.MinEgySpec);
+    chimes_cache_solved_state(target, u, cell); /* the rest of the code reads the chemistry from the cell, at the energy the cell will hold */
+    return u;
 
 #else // CHIMES
 
@@ -1040,10 +1092,10 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     ratefact = nHcgs * nHcgs / rho;
     u = u_upper = u_lower =  u_old; /* initialize values */
 #ifdef TWO_TEMPERATURE_PLASMA
-    /* 2-T plasma (Phase 16 C3b): the radiative cooling rate is physically a
-       function of T_e, not T_total. Inside the rootfind we track T_e
-       implicitly: of the trial du, the hydro-source portion goes to ions and
-       the remaining radiative portion goes to electrons (D3 default f_e=0).
+    /* 2-T plasma: the radiative cooling rate is physically a function of
+       T_e, not T_total. Inside the rootfind we track T_e implicitly: of the
+       trial du, the hydro-source portion goes to ions and the remaining
+       radiative portion goes to electrons (default f_e=0).
        u_e_trial = u_e_old + (du - hydro_du), and T_e_trial = (2/3) rho
        u_e_trial / (n_e k_B). Pass T_e_trial in place of T_total to CoolingRate
        so all rate components (line cooling, free-free, recombination, photo-
@@ -1054,12 +1106,12 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     const double u_e_old_cgs_2T = cell[target].u_e_cell * UNIT_SPECEGY_IN_CGS;
     const double n_e_phys_2T    = cell[target].n_e_cell;
     const double hydro_du_2T    = ratefact * cell[target].DtInternalEnergy * dt / nHcgs;
-    /* C4a: fraction of hydro dissipation deposited into electrons. f_e=0 (default,
+    /* Fraction of hydro dissipation deposited into electrons. f_e=0 (default,
        collisionless-shock limit, ions absorb all dissipation) recovers pure
        (du - hydro_du) for u_e_trial; f_e=1 makes electrons absorb the same du as
        u_total (single-fluid limit). */
     const double f_e_2T         = All.TwoTemp_ShockElectronFraction;
-    /* C4b: under bit 2 of TWO_TEMPERATURE_PLASMA, conduction is electron heat
+    /* Under bit 2 of TWO_TEMPERATURE_PLASMA, conduction is electron heat
        (Spitzer-Härm) and routes 100% to u_e regardless of f_e. The non-
        conduction hydro work continues to follow f_e. Conduction's contribution
        is captured separately in the hydro pair loop and stored in
@@ -1072,69 +1124,146 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
     const double hydro_du_to_e_2T = f_e_2T * hydro_du_2T;
 #endif
 #endif
-    auto cooling_rootfind_function = [&](double du) { /* control the *relative* error on the *change* in u */
+#ifdef RT_INFRARED
+    const double Tdust_entry = cell[target].Dust_Temperature; /* the dust solve starts from the stored dust temperature and writes its answer back: each trial energy starts it from the start-of-step value, not from the previous trial's */
+#endif
+    CoolingCRHeatCache cr_heat_cache = {0, 0.0, 0.0};
+#if (defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && (N_CR_PARTICLE_BINS > 2) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+    if(target >= 0) {
+        CR_gas_heating_precompute(target, nHcgs, pp, cell, &cr_heat_cache.had_sum, &cr_heat_cache.coul_sum);
+        cr_heat_cache.valid = 1;
+    }
+#endif
+    auto cooling_residual_u_du = [&](double u_trial, double du) { /* control the *relative* error on the *change* in u */
+#ifdef RT_INFRARED
+        cell[target].Dust_Temperature = Tdust_entry;
+#endif
 #ifdef TWO_TEMPERATURE_PLASMA
-        double u_e_trial = u_e_old_cgs_2T + (du - hydro_du_2T) + hydro_du_to_e_2T;
+        double u_e_trial = (u_trial < 0.5 * u_old)
+            ? (u_trial + (u_e_old_cgs_2T - u_old) - hydro_du_2T + hydro_du_to_e_2T)
+            : (u_e_old_cgs_2T + (du - hydro_du_2T) + hydro_du_to_e_2T);
         if(!(u_e_trial > 0)) {u_e_trial = (u_e_old_cgs_2T > 0) ? 1e-30 * u_e_old_cgs_2T : 1e-30;}
         double T_e_trial = (2./3.) * rho * u_e_trial / (n_e_phys_2T * BOLTZMANN_CGS);
         if(!(T_e_trial > 0)) {T_e_trial = 1.0;}
-        return du - ratefact * CoolingRate(log10(T_e_trial), rho, ne_guess, ne_eval, target, pp, cell) * dt;
+        return du - ratefact * CoolingRate_cached(log10(T_e_trial), rho, ne_guess, ne_eval, target, pp, cell, &cr_heat_cache) * dt;
 #else
-        return du - ratefact * CoolingRateFromU(u_old+du, rho, ne_guess, ne_eval, target, pp, cell) * dt;
+        return du - ratefact * CoolingRateFromU_cached(u_trial, rho, ne_guess, ne_eval, target, pp, cell, &cr_heat_cache) * dt;
 #endif
     };
-    double du_net = cooling_rootfind_function(u - u_old), du_net_upper = du_net, du_net_lower = du_net;
-#ifdef GIZMO_DEBUG_RT_COOLING
-    if(pp[target].ID == 1 || pp[target].ID == 100 || pp[target].ID == 1000) {printf("[DOCOOL_INIT] ID=%llu u_old=%.10e rho=%.10e dt=%.10e ne=%.10e du_net=%.10e Tdust=%.10e Trad=%.10e RadE_IR=%.10e\n",
-        (unsigned long long)pp[target].ID, u_old, rho, dt, ne_guess, du_net, cell[target].Dust_Temperature, cell[target].Radiation_Temperature, cell[target].Rad_E_gamma[RT_FREQ_BIN_INFRARED]);}
-#endif
+    double du_net = cooling_residual_u_du(u, u - u_old), du_net_upper = du_net, du_net_lower = du_net;
+
+    /* Net cooling is solved in x = ln(u/u_old), passing u_trial = u_old*exp(x) explicitly
+       (so huge cooling factors never underflow u_old + du to 0) and du = u_old*expm1(x)
+       for accuracy near x = 0. Net heating is solved in x = u - u_old. Bracketing and Brent
+       share the exact same x_residual(x) and energy reconstruction so endpoint signs cannot
+       diverge across a coordinate roundtrip. */
+    const int solve_in_log = (du_net > 0);
+    const double x_min = solve_in_log ? ((u_old > u_min) ? log(u_min / u_old) : 0.0) : (u_min - u_old);
+    auto u_from_x = [&](double x) {
+        if(x <= x_min) { return u_min; }
+        return DMAX(u_min, solve_in_log ? (u_old * exp(x)) : (u_old + x));
+    };
+    auto x_residual = [&](double x) {
+        const double u_trial = u_from_x(x);
+        const double du_trial = (x <= x_min) ? (u_min - u_old)
+            : (solve_in_log ? (u_old * expm1(x)) : (u_trial - u_old));
+        return cooling_residual_u_du(u_trial, du_trial);
+    };
+    double x_upper = 0.0, x_lower = 0.0;
 
     /* bracketing */
     double u_step_fac = 1.1;
     int bracket_iter = 0, skip_rootfind = 0;
     while(du_net_upper * du_net_lower > 0 && bracket_iter<MAXITER){
-        if((u_lower <= All.MinEgySpec) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
-        u_upper *= u_step_fac; 
-        du_net_upper = cooling_rootfind_function(u_upper - u_old);
-	if(du_net*du_net_upper < 0){u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
-	u_lower = DMAX(u_lower/u_step_fac,All.MinEgySpec); // bound u_lower because we don't trust cooling function below this
-        du_net_lower = cooling_rootfind_function(u_lower - u_old);
-	if(du_net*du_net_lower < 0){u_upper = u; du_net_upper = du_net; break;} // let u_lower an u_old be the brackets
+        if((u_lower <= u_min) && isfinite(u_lower) && isfinite(u_upper) && isfinite(du_net_lower) && isfinite(du_net_upper) && (du_net_lower > 0) && (du_net_upper > 0)){skip_rootfind = 1; break;} // will never find the root because bouncing off the lower limit
+        if(solve_in_log) {
+            const double log_step = log(u_step_fac);
+            x_upper += log_step;
+            u_upper = u_from_x(x_upper);
+            du_net_upper = x_residual(x_upper);
+            if(du_net*du_net_upper < 0){x_lower = 0.0; u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
+            x_lower = DMAX(x_lower - log_step, x_min);
+            u_lower = u_from_x(x_lower);
+            du_net_lower = x_residual(x_lower);
+            if(du_net*du_net_lower < 0){x_upper = 0.0; u_upper = u; du_net_upper = du_net; break;} // let u_lower and u_old be the brackets
+        } else {
+            u_upper *= u_step_fac;
+            x_upper = u_upper - u_old;
+            u_upper = u_from_x(x_upper);
+            du_net_upper = x_residual(x_upper);
+            if(du_net*du_net_upper < 0){x_lower = 0.0; u_lower = u; du_net_lower = du_net; break;} // let u_upper and u_old be the brackets
+            u_lower = DMAX(u_lower/u_step_fac, u_min); // bound u_lower because we don't trust cooling function below this
+            x_lower = u_lower - u_old;
+            u_lower = u_from_x(x_lower);
+            du_net_lower = x_residual(x_lower);
+            if(du_net*du_net_lower < 0){x_upper = 0.0; u_upper = u; du_net_upper = du_net; break;} // let u_lower and u_old be the brackets
+        }
         u_step_fac *= 1.1;
         bracket_iter++;
     }
-    if(fabs(du_net_upper) < MIN_REAL_NUMBER || !isfinite(du_net_upper)) {u=u_upper;}
-    else if(fabs(du_net_lower) < MIN_REAL_NUMBER || !isfinite(du_net_lower)) {u=u_lower;}
+    if(isfinite(du_net_upper) && fabs(du_net_upper) < MIN_REAL_NUMBER && isfinite(u_upper)) {u=u_upper;}
+    else if(isfinite(du_net_lower) && fabs(du_net_lower) < MIN_REAL_NUMBER && isfinite(u_lower)) {u=u_lower;}
     else {
         if(!skip_rootfind){ // assuming we're not bouncing off the min temp
-            if((du_net_upper * du_net_lower >= 0) || isnan(du_net_lower) || isnan(du_net_upper)) {PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper); endrun(10);}
+            if((du_net_upper * du_net_lower >= 0) || !isfinite(du_net_lower) || !isfinite(du_net_upper) || !isfinite(u_lower) || !isfinite(u_upper)) {
+                PRINT_WARNING("Could not bracket cooling solution. ID=%lld u_min=%g u=%g u_lower=%g u_upper=%g f_lower=%g f_upper=%g\n", (long long)(long long)target /* particle index */, u_min, u, u_lower,u_upper, du_net_lower, du_net_upper);
+                endrun(10);
+                return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
+            }
             
-            /* core iteration to convergence */
-            BrentRootfindResult rfr = brent_rootfind(cooling_rootfind_function,
-                                                    u_upper-u_old, u_lower-u_old,
-                                                    du_net_upper, du_net_lower,
-                                                    1e-2, 1e-15 * u_old, MAXITER);
-            u = rfr.x + u_old;
+            /* Scaling rel_tol by 1/max(1, |x_b|) keeps the accepted log-width <= 1e-2 even for large cooling
+               factors while remaining relative to |du| near x = 0. */
+            const double x_a = x_upper;
+            const double x_b = x_lower;
+            const double f_a = du_net_upper;
+            const double f_b = du_net_lower;
+            const double rel_tol_use = solve_in_log ? (1e-2 / DMAX(1.0, fabs(x_b))) : 1e-2;
+            const double x_min_log = (u_min > 0.0 && u_old > 0.0 && isfinite(u_min) && isfinite(u_old))
+                                     ? (log(u_min) - log(u_old)) : DMIN(x_a, x_b);
+            const double x_min_use = DMIN(DMIN(x_a, x_b), solve_in_log ? x_min_log : (u_min - u_old));
+            const double x_max_use = solve_in_log ? DMAX(0.0, DMAX(x_a, x_b)) : DMAX(1e300, DMAX(x_a, x_b)); /* net cooling solves in x = ln(u/u_old) <= 0 */
+            BrentRootfindResult rfr = brent_rootfind(x_residual, x_a, x_b,
+                                                    f_a, f_b,
+                                                    rel_tol_use, solve_in_log ? 1e-15 : (1e-15 * u_old), MAXITER,
+                                                    x_min_use, x_max_use);
+            u = u_from_x(rfr.x);
 
             /* crash condition */
-            if((rfr.iter >= MAXITER) || isnan(u)) {
-                printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, u_upper-u_old, u_lower-u_old, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
+            if((rfr.iter >= MAXITER) || isnan(u) || gizmo_gpu_device_has_error()) {
+                if(!gizmo_gpu_device_has_error()) {
+                    printf("failed to converge in DoCooling(cell): x_new=%g x_a=%g x_b=%g error=%g u_in=%g u_upper=%g u_lower=%g rho_in=%g dt=%g ne_in=%g ne_out=%g target=%d ID=%ld \n",rfr.x, x_a, x_b, rfr.error, u_old, u_upper, u_lower, rho,dt,ne_guess,*ne_eval,target, (long)(long long)target); endrun(10);
+                }
+                return DMAX(u_old, u_min) / UNIT_SPECEGY_IN_CGS;
             }
             u = DMAX(u_min,u);
-        } else {u = All.MinEgySpec;}
+        } else {u = u_min;}
     }
 
     double specific_energy_codeunits_toreturn = u / UNIT_SPECEGY_IN_CGS;    /* in internal units */
-    cell[target].Ne = *ne_eval;
+    /* solve the chemical state once at the converged energy, outside the iteration: this is the key
+       chemistry update, and it is the saved thermochemistry that the equation of state, the radiation
+       modules and the dust chemistry read back instead of re-solving it themselves. u and rho are cgs
+       here. the values carried through the iteration are the initial guess. every saved field comes
+       from this one evaluation, so they describe the same state as the energy actually returned:
+       the electron fraction left by the last rate evaluation is at a trial energy, not this one */
+    {
+        double mu_final = 1, ne_final = *ne_eval, nHI = cell[target].HI, nHII = DMAX(0, 1. - nHI), nHeI = 1, nHeII = 0, nHeIII = 0;
+        double temp_final = convert_u_to_temp(u, rho, target, &ne_final, &nHI, &nHII, &nHeI, &nHeII, &nHeIII, &mu_final, pp, cell);
+        *ne_eval = ne_final; /* what the caller saves, and what seeds the next step */
+        cell[target].Ne = ne_final; cell[target].HI = nHI;
+        cell[target].MeanMolecularWeight = mu_final; /* the composition half of the cache: it stays valid as the energy moves */
+        cell[target].Temperature = temp_final;
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+        cell[target].u_anchor = u / UNIT_SPECEGY_IN_CGS; /* exact re-anchor at the converged state */
+#endif
+        cell[target].Gamma = cell[target].gamma_eos_value(); /* the other half, so the pair describes this solve rather than the previous equation-of-state call */
 #ifdef RT_CHEM_PHOTOION
-    /* set variables used by RT routines; this must be set only -outside- of iteration, since this is the key chemistry update */
-    double u_in=specific_energy_codeunits_toreturn, rho_in=cell[target].Density*All.cf_a3inv, mu=1, temp, ne=1, nHI=cell[target].HI, nHII=cell[target].HII, nHeI=1, nHeII=0, nHeIII=0;
-    temp = ThermalProperties(u_in, rho_in, target, &mu, &ne, &nHI, &nHII, &nHeI, &nHeII, &nHeIII, pp, cell);
-    cell[target].HI = nHI; cell[target].HII = nHII;
+        cell[target].HII = nHII;
 #ifdef RT_CHEM_PHOTOION_HE
-    cell[target].HeI = nHeI; cell[target].HeII = nHeII; cell[target].HeIII = nHeIII;
+        cell[target].HeI = nHeI; cell[target].HeII = nHeII; cell[target].HeIII = nHeIII;
 #endif
 #endif
+    }
 
     /* safe return */
     return specific_energy_codeunits_toreturn;
@@ -1150,9 +1279,9 @@ double DoCooling(double u_old, double rho, double dt, double ne_guess, double *n
 double GetCoolingTime(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #if defined(COOL_GRACKLE) && !defined(GALSF_EFFECTIVE_EQS)
-    double LambdaNet = CallGrackle(u_old, rho, 0.0, ne_guess, target, 1);
-    if(LambdaNet >= 0) LambdaNet = 0.0;
-    return LambdaNet / UNIT_TIME_IN_CGS;
+    double t_grackle = CallGrackle(u_old, rho, 0.0, ne_guess, target, 1); /* Grackle's cooling time, in code units: negative for net cooling, positive for net heating */
+    if(t_grackle >= 0) {return 0;} /* net heating */
+    return -t_grackle;
 #else
     rho *= UNIT_DENSITY_IN_CGS;	/* convert to physical cgs units */
     u_old *= UNIT_SPECEGY_IN_CGS;
@@ -1160,6 +1289,23 @@ double GetCoolingTime(double u_old, double rho, double ne_guess, double *ne_eval
     double LambdaNet = CoolingRateFromU(u_old, rho, ne_guess, ne_eval, target, pp, cell);
     if(LambdaNet >= 0) {return 0;} /* net heating due to UV background */
     return u_old / (-(nHcgs * nHcgs / rho) * LambdaNet) / UNIT_TIME_IN_CGS;
+#endif
+}
+
+/* net rate of change of the specific internal energy from cooling and heating, -du/dt in code units:
+ * positive for net cooling, negative for net heating (where GetCoolingTime above reports only zero).
+ * Arguments as for GetCoolingTime. */
+double GetNetCoolingRate(double u_old, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
+{
+#if defined(COOL_GRACKLE) && !defined(GALSF_EFFECTIVE_EQS)
+    double t_grackle = CallGrackle(u_old, rho, 0.0, ne_guess, target, 1); /* Grackle's signed cooling time u/(du/dt), in code units */
+    return (t_grackle != 0) ? -u_old / t_grackle : 0;
+#else
+    rho *= UNIT_DENSITY_IN_CGS;	/* convert to physical cgs units */
+    double u_cgs = u_old * UNIT_SPECEGY_IN_CGS;
+    double nHcgs = HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS;	/* hydrogen number dens in cgs units */
+    double LambdaNet = CoolingRateFromU(u_cgs, rho, ne_guess, ne_eval, target, pp, cell); /* (heating - cooling) / nH^2, cgs */
+    return -(nHcgs * nHcgs / rho) * LambdaNet * UNIT_TIME_IN_CGS / UNIT_SPECEGY_IN_CGS;
 #endif
 }
 
@@ -1228,6 +1374,16 @@ double chimes_convert_u_to_temp(double u, double rho, int target, struct particl
 {
   return u * (cell[target].gamma_eos_value()-1) * PROTONMASS_CGS * ((double) calculate_mean_molecular_weight(&(ChimesGasVars[target]), &ChimesGlobalVars)) / BOLTZMANN_CGS;
 }
+
+/* This function hands the chemistry CHIMES holds for a cell to the cell's shared cache (store_solved_chemistry), which is what
+ * the rest of the code reads. u_code is the specific energy the abundances belong to. */
+void chimes_cache_solved_state(int target, double u_code, struct gas_cell_data *cell)
+{
+  const ChimesFloat *abundance = ChimesGasVars[target].abundances; const int *species = ChimesGlobalVars.speciesIndices;
+  cell[target].store_solved_chemistry(u_code, (double) calculate_mean_molecular_weight(&(ChimesGasVars[target]), &ChimesGlobalVars), cell[target].gamma_eos_value(),
+                                      abundance[species[sp_elec]], abundance[species[sp_HI]], abundance[species[sp_HII]],
+                                      DMIN(1, DMAX(0, 2. * abundance[species[sp_H2]]))); /* factor 2: the mass fraction of the hydrogen that is in H2 */
+}
 // CHIMES
 #elif  defined(EOS_SUBSTELLAR_ISM)
 /*
@@ -1244,14 +1400,20 @@ Argument cv will return the specific heat capacity at constant volume du/dT
 #endif // CHIMES / EOS_SUBSTELLAR_ISM
 
 #ifndef CHIMES
+static KOKKOS_FUNCTION
+double CoolingRateFromU_cached(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache)
+{
+    double nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu; nH0_guess = DMAX(0,DMIN(1,1.-ne_guess/1.2));
+    double temp = convert_u_to_temp(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell);
+    double Lambda = CoolingRate_cached(log10(temp), rho, ne_guess, ne_eval, target, pp, cell, cr_cache);
+    return Lambda;
+}
+
 /*  this function first computes the self-consistent temperature and abundance ratios, and then it calculates (heating rate-cooling rate)/n_h^2 in cgs units */
 KOKKOS_FUNCTION
 double CoolingRateFromU(double u, double rho, double ne_guess, double *ne_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
 {
-    double nH0_guess, nHp_guess, nHe0_guess, nHep_guess, nHepp_guess, mu; nH0_guess = DMAX(0,DMIN(1,1.-ne_guess/1.2));
-    double temp = convert_u_to_temp(u, rho, target, &ne_guess, &nH0_guess, &nHp_guess, &nHe0_guess, &nHep_guess, &nHepp_guess, &mu, pp, cell);
-    double Lambda = CoolingRate(log10(temp), rho, ne_guess, ne_eval, target, pp, cell);
-    return Lambda;
+    return CoolingRateFromU_cached(u, rho, ne_guess, ne_eval, target, pp, cell, nullptr);
 }
 
 
@@ -1269,11 +1431,21 @@ extern FILE *fd;
 KOKKOS_FUNCTION
 double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell)
 {
+    return CoolingRate_cached(logT, rho, n_elec_guess, n_elec_eval, target, pp, cell, nullptr);
+}
+
+static KOKKOS_FUNCTION
+double CoolingRate_cached(double logT,  double rho, double n_elec_guess, double *n_elec_eval, int target, struct particle_data *pp, struct gas_cell_data *cell, const CoolingCRHeatCache *cr_cache)
+{
+    (void)cr_cache;
+    double photoelec_cached = 0.0;
+    int photoelec_cached_valid = 0;
+    (void)photoelec_cached; (void)photoelec_cached_valid;
     double n_elec=n_elec_guess, nH0, nHe0, nHp, nHep, nHepp, mu; /* ionization states [computed below] */
     double Lambda, Heat, LambdaFF, LambdaCompton, LambdaExc, LambdaExcH0, LambdaExcHep, LambdaIon, LambdaIonH0, LambdaIonHe0, LambdaIonHep;
-    double LambdaRec, LambdaRecHp, LambdaRecHep, LambdaRecHepp, LambdaRecHepd, T, T_cmb_radeff, shieldfac, LambdaMol, LambdaMetal, LambdaPElec, LambdaDust, Heat_Ion_from_UVB, Heat_Ion_from_RHD;
+    double LambdaRec, LambdaRecHp, LambdaRecHep, LambdaRecHepp, LambdaRecHepd, T, T_cmb_radeff, shieldfac, LambdaMol, LambdaMetal, LambdaNeb, LambdaPElec, LambdaDust, Heat_Ion_from_UVB, Heat_Ion_from_RHD;
     double nHcgs = HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS;	/* hydrogen number dens in cgs units */
-    Lambda=0; Heat=0; LambdaMol=0; LambdaFF=0; LambdaRec=0; LambdaExc=0; LambdaIon=0; LambdaMetal=0; LambdaCompton=0; LambdaPElec=0; LambdaDust=0; Heat_Ion_from_UVB=0; Heat_Ion_from_RHD=0; /* make sure these are all initialized to zero */
+    Lambda=0; Heat=0; LambdaMol=0; LambdaFF=0; LambdaRec=0; LambdaExc=0; LambdaIon=0; LambdaMetal=0; LambdaNeb=0; LambdaCompton=0; LambdaPElec=0; LambdaDust=0; Heat_Ion_from_UVB=0; Heat_Ion_from_RHD=0; /* make sure these are all initialized to zero */
     if(logT <= CoolTables.Tmin) {logT = CoolTables.Tmin + 0.5 * CoolTables.deltaT;}	/* floor at CoolTables.Tmin */
     if(!isfinite(rho)) {return 0;}
     T = pow(10.0, logT);
@@ -1319,6 +1491,44 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
         *n_elec_eval = n_elec; /* save this value for the output cycle */
         LambdaCompton = evaluate_Compton_heating_cooling_rate(target,T,nHcgs,n_elec,shieldfac, cell); /* note this can have either sign: heating or cooling */
         if(LambdaCompton > 0) {Lambda += LambdaCompton;}
+        double metal_table_weight = 1; /* share of the tabulated metal-line cooling kept, after the handover to the nebular term below */
+
+#if defined(RT_CHEM_PHOTOION) && defined(METALS)
+        /* Nebular (photoionized forbidden-line) cooling from O+, O++, N+, S+, Ne+: Kim, Gong, Kim &
+           Ostriker 2023 (ApJS 264, 10), Eq. 47. Two models of the metal-line cooling: the tables assume every species is ionized
+           by the UV background and collisions; in gas ionized by the local radiation followed here that is wrong for all of them, and
+           this term (dominated by N, O, Ne, S, which set its normalization) gives the ~1e4 K equilibrium of an HII region instead.
+           The share of the ionization owed to the local radiation selects between them: that share, times the ionized fraction, of the
+           table cooling hands over to this term, and gas ionized by the background or by collisions keeps the tables. The rate is per nH^2 like the
+           other channels, since the volumetric rate goes as n_e*n_H+. METALS is in the guard because the metallicity arrays exist
+           only under it. */
+        if(T > 2.0e3 && T < 5.0e4 && n_elec > 0 && nHp > 0 && target >= 0) {
+            double T4 = T * 1.0e-4, lnT4 = log(T4), ne_100 = nHcgs * n_elec / 100.; /* electron density in units of 100 cm^-3 */
+            double log10_fneb = 0.692 + lnT4*(-0.586 + lnT4*(0.816 + lnT4*(-0.505 + lnT4*(0.118 + lnT4*(0.00766 - 0.00508*lnT4)))));
+            double neb_metals = pp[target].Metallicity[0] / All.SolarAbundances[0]; /* the fit's ions (N, O, Ne, S) relative to solar: total metallicity, or the species themselves where tracked */
+#ifdef COOL_METAL_LINES_BY_SPECIES
+            neb_metals = (Z[3] + Z[4] + Z[5] + Z[8]) / (All.SolarAbundances[3] + All.SolarAbundances[4] + All.SolarAbundances[5] + All.SolarAbundances[8]);
+#endif
+            LambdaNeb = n_elec * nHp * neb_metals
+                * 3.68e-23 * exp(-DMIN(3.86/T4, 100.)) / sqrt(T4) * pow(10., log10_fneb)
+                / (1. + 0.12*pow(ne_100, 0.38 - 0.12*lnT4)); /* collisional de-excitation: multi-line, so a temperature-dependent power rather than a single critical density */
+            double neb_weight = 1. / ((1. + exp(DMIN(10.*(T - 2.75e4)/1.5e4, 60.))) * (1. + exp(DMIN(10.*(3.e3 - T)/2.e3, 60.)))); /* taper out over 2e4-3.5e4 K, and over 4e3-2e3 K where the fit no longer applies */
+            double ionization_rate_local = 0; /* per neutral H atom, cgs */
+            for(int k_band = 0; k_band < N_RT_FREQ_BINS; k_band++) {if(RT_BAND_IS_IONIZING(k_band) && (All.rt_ion_G_HI[k_band] > 0)) {ionization_rate_local += All.rt_ion_sigma_HI[k_band] * (C_LIGHT_CGS / UNIT_LENGTH_IN_CGS) * rt_ionizing_band_photon_number_density(target, k_band, cell);}}
+            double table_position = (logT - CoolTables.Tmin) / CoolTables.deltaT; int j_table = (int)table_position; double f_table = table_position - j_table;
+            double ionization_rate_other = n_elec * nHcgs * ((1.-f_table) * CoolTables.GammaeH0[j_table] + f_table * CoolTables.GammaeH0[j_table+1]); /* collisions */
+            { /* the background counts as other; what the long-range local flux multiplies it by is local radiation */
+                struct PhysicsTablesView tables_view = cooling_owner_tables_view(); /* device-callable, unlike gizmo_physics_tables_view */
+                double rate_uvb = return_uvb_HI_rate_unshielded(1., &tables_view) * shieldfac;
+                ionization_rate_other += rate_uvb;
+                ionization_rate_local += return_uvb_HI_rate_unshielded(local_gammamultiplier, &tables_view) * shieldfac - rate_uvb;
+            }
+            double local_share = neb_weight * ionization_rate_local / (ionization_rate_local + ionization_rate_other + MIN_REAL_NUMBER);
+            LambdaNeb *= local_share;
+            metal_table_weight = 1. - local_share * DMIN(1., DMAX(0., nHp));
+            if(LambdaNeb > 0) {Lambda += LambdaNeb;}
+        }
+#endif
         
 #ifdef COOL_METAL_LINES_BY_SPECIES
         /* can restrict to low-densities where not self-shielded, but let shieldfac (in ne) take care of this self-consistently */
@@ -1329,10 +1539,11 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 #endif
         {
             /* cooling rates tabulated for each species from Wiersma, Schaye, & Smith tables (2008) */
-            LambdaMetal = GetCoolingRateWSpecies(nHcgs, logT, Z); //* nHcgs*nHcgs;
+            LambdaMetal = GetCoolingRateWSpecies(nHcgs, logT, Z, target); //* nHcgs*nHcgs;
             /* tables normalized so ne*ni/(nH*nH) included already, so just multiply by nH^2 */
             /* (sorry, -- dont -- multiply by nH^2 here b/c that's how everything is normalized in this function) */
             LambdaMetal *= n_elec;
+            LambdaMetal *= metal_table_weight;
             /* (modified now to correct out tabulated ne so that calculated ne can be inserted; ni not used b/c it should vary species-to-species */
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
             if(logT<2) {LambdaMetal *= exp(-DMIN((2.-logT)*(2.-logT)/0.1,40.));}
@@ -1358,16 +1569,8 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 #ifdef COOL_LOW_TEMPERATURES
         if(logT <= 5.3)
         {
-            /* approx to cooling function for solar metallicity and nH=1 cm^(-3) -- want to do something
-             much better, definitely, but for now use this just to get some idea of system with cooling to very low-temp */
-            LambdaMol = 2.8958629e-26/(pow(T/125.21547,-4.9201887)+pow(T/1349.8649,-1.7287826)+pow(T/6450.0636,-0.30749082));
-            LambdaMol *= (1-shieldfac) / (1. + nHcgs/700.); // above the critical density, cooling rate suppressed by ~1/n; use critical density of CO[J(1-0)] as a proxy for this
-            double Z_sol=1, truncation_factor=1; /* if don't have actual metallicities, we'll assume solar */
+            double truncation_factor = 1;
             if(logT>4.5) {double dx=(logT-4.5)/0.20; truncation_factor *= exp(-DMIN(dx*dx,40.));} /* continuous cutoff here just to avoid introducing artificial features in temperature-density */
-#ifdef COOL_METAL_LINES_BY_SPECIES
-            Z_sol = Z[0] / All.SolarAbundances[0]; /* use actual metallicity for this */
-#endif
-            LambdaMol *= (1+Z_sol)*(0.001 + 0.1*nHcgs/(1.+nHcgs) + 0.09*nHcgs/(1.+0.1*nHcgs) + Z_sol*Z_sol/(1.0+nHcgs)); // gives very crude estimate of metal-dependent terms //
 #if defined(COOL_METAL_LINES_BY_SPECIES) && ((GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION))
             double column = evaluate_NH_from_GradRho(cell[target].Gradients.Density,pp[target].KernelRadius,cell[target].Density,pp[target].NumNgb,1,target,pp) * UNIT_SURFDEN_IN_CGS; // converts to cgs
             double Z_C = DMAX(1.e-6, Z[2]/All.SolarAbundances[2]), sqrt_T=sqrt(T), ncrit_CO=1.9e4*sqrt_T, Sigma_crit_CO=3.0e-5*T/Z_C, T3=T/1.e3, EXPmax=90.; // carbon abundance (relative to solar and 1/2 factor for original assumed 0.5 depletion), critical density and column
@@ -1378,43 +1581,62 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 // #ifdef SIMPLE_STEADYSTATE_CHEMISTRY            
 // #endif
             double f_Cplus_CCO=1./(1.+nHcgs/3.e3); // very crude estimate used to transition between C+ cooling curve and C/CO [nearly-identical] cooling curves above C+ critical density, where C+ rate rapidly declines        
-            double photoelec=get_FUV_G0(target, shieldfac, 0, pp, cell); f_Cplus_CCO = (nHcgs/(340.*DMAX(0.1,photoelec))); f_Cplus_CCO=1./(1.+f_Cplus_CCO*f_Cplus_CCO/sqrt_T); // fco/(1-fco) ~ 0.0022 * ((n/50 cm^-3)/G0)^2 * (100K/T)^(1/2) from Tielens
+            double photoelec=get_FUV_G0(target, shieldfac, 0, pp, cell);
+            photoelec_cached = photoelec; photoelec_cached_valid = 1;
+            f_Cplus_CCO = (nHcgs/(340.*DMAX(0.1,photoelec))); f_Cplus_CCO=1./(1.+f_Cplus_CCO*f_Cplus_CCO/sqrt_T); // fco/(1-fco) ~ 0.0022 * ((n/50 cm^-3)/G0)^2 * (100K/T)^(1/2) from Tielens
             double Lambda_Cplus = Z_C * (4.7e-28 * (pow(T,0.15) + 1.04e4*n_elec/sqrt_T) * exp(-DMIN(91.211/T,EXPmax)) + 2.08e-29*exp(-DMIN(23.6/T,EXPmax))); // fit from Barinovs et al., ApJ, 620, 537, 2005, and Wilson & Bell MNRAS 337 1027 2002; assuming factor of 0.5 depletion factor in ISM; rate per C+ relative to solar; + plus [CI]-609 µm line cooling from Hocuk⋆ et al. 2016MNRAS.456.2586H
             double Lambda_CCO = Z_C * T*sqrt_T * 2.73e-31 / (1. + (nHcgs/ncrit_CO)*(1.+1.*DMAX(column,0.017)/Sigma_crit_CO)); // fit from Hollenbach & McKee 1979 for CO (+CH/OH/HCN/OH/HCl/H20/etc., but those don't matter), with slight re-calibration of normalization (factor ~1.4 or so) to better fit the results from the full Glover+Clark network. As Glover+Clark show, if you shift gas out of CO into C+ and O, you have almost no effect on the integrated cooling rate, so this is a surprisingly good approximation without knowing anything about the detailed chemical/molecular state of the gas. uncertainties in e.g. ambient radiation are -much- larger. also note this rate is really carbon-dominated as the limiting abundance, so should probably use that.
             
             /* Large-velocity-gradient limiter for the CO cooling rate from Whitworth & Jaffa arXiv:1811.06814; compute Lambda_HI and use this as an upper bound */
             double gradv_norm_kms_pc = cell[target].velocity_gradient_norm() * UNIT_VEL_IN_KMS / UNIT_LENGTH_IN_PC; // velocity gradient in km/s/pc
-            double Lambda_CO_HI = 4.42e-28 * gradv_norm_kms_pc * pow(T,4) / (nHcgs * nHcgs);
+            const double T2 = T * T;
+            double Lambda_CO_HI = 4.42e-28 * gradv_norm_kms_pc * (T2 * T2) / (nHcgs * nHcgs);
             double Lambda_CO = DMIN(Lambda_CO_HI, (1.-f_Cplus_CCO) * Lambda_CCO); // Let the LVG value be the limiter
 
             double Lambda_Metals = f_Cplus_CCO * Lambda_Cplus + Lambda_CO; // interpolate between both regimes //
-            /* in the above Lambda_Metals expression, the column density expression attempts to account for the optically-thick correction in a slab. this is largely redundant (not exactly, b/c this is specific for CO-type molecules) with our optically-thick cooling module already included below, so we will not double-count it here [coefficient set to zero]. But it's included so you can easily turn it back on, if desired, instead of using the module below. */
-            double Lambda_H2_thick = (6.7e-19*exp(-DMIN(5.86/T3,EXPmax)) + 1.6e-18*exp(-DMIN(11.7/T3,EXPmax)) + 3.e-24*exp(-DMIN(0.51/T3,EXPmax)) + 9.5e-22*pow(T3,3.76)*exp(-DMIN(0.0022/(T3*T3*T3),EXPmax))/(1.+0.12*pow(T3,2.1))) / nHcgs; // super-critical H2-H cooling rate [per H2 molecule]
-            double Lambda_HD_thin = ((1.555e-25 + 1.272e-26*pow(T,0.77))*exp(-DMIN(128./T,EXPmax)) + (2.406e-25 + 1.232e-26*pow(T,0.92))*exp(-DMIN(255./T,EXPmax))) * exp(-DMIN(T3*T3/25.,EXPmax)); // optically-thin HD cooling rate [assuming all D locked into HD at temperatures where this is relevant], per molecule
+            /* Evaluate f_molec first: when f_molec <= 0 (most warm/ionized gas at T <= 2e5 K),
+               both Lambda_H2 and Lambda_HD are identically zero, skipping 9 pow() + 5 exp(). */
             double f_molec = 0.5 * Get_Gas_Molecular_Mass_Fraction(target, T, nH0, n_elec, sqrt(shieldfac)*(CoolTables.gJH0/2.29e-10), pp, cell); // [0.5*f_molec for H2/HD cooling b/c cooling rates above are per molecule, not per nucleon]
+            double Lambda_H2 = 0.0, Lambda_HD = 0.0;
+            if(f_molec > 0)
+            {
+                const double inv_T3 = 1.0 / T3;
+                double Lambda_H2_thick = (6.7e-19*exp(-DMIN(5.86*inv_T3,EXPmax)) + 1.6e-18*exp(-DMIN(11.7*inv_T3,EXPmax)) + 3.e-24*exp(-DMIN(0.51*inv_T3,EXPmax)) + 9.5e-22*pow(T3,3.76)*exp(-DMIN(0.0022*inv_T3*inv_T3*inv_T3,EXPmax))/(1.+0.12*pow(T3,2.1))) / nHcgs; // super-critical H2-H cooling rate [per H2 molecule]
+                double Lambda_HD_thin = ((1.555e-25 + 1.272e-26*pow(T,0.77))*exp(-DMIN(128./T,EXPmax)) + (2.406e-25 + 1.232e-26*pow(T,0.92))*exp(-DMIN(255./T,EXPmax))) * exp(-DMIN(T3*T3/25.,EXPmax)); // optically-thin HD cooling rate [assuming all D locked into HD at temperatures where this is relevant], per molecule
 
-            double q = logT - 3., Y_Hefrac=DMAX(0.,DMIN(1.,Z[1])), X_Hfrac=DMAX(0.,DMIN(1.,1.-Y_Hefrac-Z[0])); // variable used below
-            double Lambda_H2_thin = DMAX(nH0-2.*f_molec,0) * X_Hfrac * pow(10., DMAX(-103. + 97.59*logT - 48.05*logT*logT + 10.8*logT*logT*logT - 0.9032*logT*logT*logT*logT , -50.)); // sub-critical H2 cooling rate from H2-H collisions [per H2 molecule]; this from Galli & Palla 1998
-            Lambda_H2_thin += Y_Hefrac * pow(10., DMAX(-23.6892 + 2.18924*q -0.815204*q*q + 0.290363*q*q*q -0.165962*q*q*q*q + 0.191914*q*q*q*q*q, -50.)); // H2-He; often more efficient than H2-H at very low temperatures (<100 K); this and other H2-x terms below from Glover & Abel 2008
-            Lambda_H2_thin += f_molec * X_Hfrac * pow(10., DMAX(-23.9621 + 2.09434*q -0.771514*q*q + 0.436934*q*q*q -0.149132*q*q*q*q -0.0336383*q*q*q*q*q, -50.)); // H2-H2; can be more efficient than H2-H when H2 fraction is order-unity
-            Lambda_H2_thin += nHp * X_Hfrac * pow(10., DMAX(-21.7167 + 1.38658*q -0.379153*q*q + 0.114537*q*q*q -0.232142*q*q*q*q + 0.0585389*q*q*q*q*q, -50.)); // H2-H+; very efficient if somehow appreciable H+ fraction remains
-            double logLambdaH2_e = -34.2862 -48.5372*q -77.1212*q*q -51.3525*q*q*q -15.1692*q*q*q*q -0.981203*q*q*q*q*q; // H2-e [generally sub-dominant to H2-H+; can dominate if free e- largely from other sources (e.g. Mg, etc.), but in those conditions essentially impossible for H2 cooling to dominate
-            if(logT>2.30103) {logLambdaH2_e = -22.1903 + 1.5729*q -0.213351*q*q + 0.961498*q*q*q -0.910232*q*q*q*q + 0.137497*q*q*q*q*q;}
-            Lambda_H2_thin += n_elec * X_Hfrac * pow(10., DMAX(logLambdaH2_e, -50.));
+                double q = logT - 3., Y_Hefrac=DMAX(0.,DMIN(1.,Z[1])), X_Hfrac=DMAX(0.,DMIN(1.,1.-Y_Hefrac-Z[0])); // variable used below
+                double Lambda_H2_thin = DMAX(nH0-2.*f_molec,0) * X_Hfrac * exp(M_LN10 * DMAX(((((-0.9032*logT + 10.8)*logT - 48.05)*logT + 97.59)*logT - 103.), -50.)); // sub-critical H2 cooling rate from H2-H collisions [per H2 molecule]; this from Galli & Palla 1998
+                Lambda_H2_thin += Y_Hefrac * exp(M_LN10 * DMAX((((((0.191914*q - 0.165962)*q + 0.290363)*q - 0.815204)*q + 2.18924)*q - 23.6892), -50.)); // H2-He; Glover & Abel 2008
+                Lambda_H2_thin += f_molec * X_Hfrac * exp(M_LN10 * DMAX((((((-0.0336383*q - 0.149132)*q + 0.436934)*q - 0.771514)*q + 2.09434)*q - 23.9621), -50.)); // H2-H2
+                Lambda_H2_thin += nHp * X_Hfrac * exp(M_LN10 * DMAX((((((0.0585389*q - 0.232142)*q + 0.114537)*q - 0.379153)*q + 1.38658)*q - 21.7167), -50.)); // H2-H+
+                double logLambdaH2_e = (logT>2.30103)
+                    ? (((((0.137497*q - 0.910232)*q + 0.961498)*q - 0.213351)*q + 1.5729)*q - 22.1903)
+                    : (((((-0.981203*q - 15.1692)*q - 51.3525)*q - 77.1212)*q - 48.5372)*q - 34.2862);
+                Lambda_H2_thin += n_elec * X_Hfrac * exp(M_LN10 * DMAX(logLambdaH2_e, -50.));
 
-            double f_HD = DMIN(0.00126*f_molec , 4.0e-5*nH0); // ratio of HD molecules to H2 molecules: in low limit, HD easier to form so saturates at about 0.13% of H2 molecules, following Galli & Palla 1998, but obviously cannot exceed the cosmic ratio of D/H=4e-5
-            double nH_over_ncrit = Lambda_H2_thin / Lambda_H2_thick , Lambda_HD = f_HD * Lambda_HD_thin / (1. + (f_HD/(f_molec+MIN_REAL_NUMBER))*nH_over_ncrit), Lambda_H2 = f_molec * Lambda_H2_thin / (1. + nH_over_ncrit); // correct cooling rates for densities above critical
+                double f_HD = DMIN(0.00126*f_molec , 4.0e-5*nH0); // ratio of HD molecules to H2 molecules: in low limit, HD easier to form so saturates at about 0.13% of H2 molecules, following Galli & Palla 1998, but obviously cannot exceed the cosmic ratio of D/H=4e-5
+                double nH_over_ncrit = Lambda_H2_thin / Lambda_H2_thick;
+                Lambda_HD = f_HD * Lambda_HD_thin / (1. + (f_HD/(f_molec+MIN_REAL_NUMBER))*nH_over_ncrit);
+                Lambda_H2 = f_molec * Lambda_H2_thin / (1. + nH_over_ncrit); // correct cooling rates for densities above critical
+                if(!isfinite(Lambda_H2) || Lambda_H2 < 0) {Lambda_H2=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
+                if(!isfinite(Lambda_HD) || Lambda_HD < 0) {Lambda_HD=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
+            }
             double Lambda_Metals_Neutral = nH0 * Lambda_Metals; // finally note our metal terms here are all for atomic or molecular, not ionized (handled in tables above)
             if(!isfinite(Lambda_Metals_Neutral) || Lambda_Metals_Neutral < 0) {Lambda_Metals_Neutral=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
-            if(!isfinite(Lambda_H2) || Lambda_H2 < 0) {Lambda_H2=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
-            if(!isfinite(Lambda_HD) || Lambda_HD < 0) {Lambda_HD=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
             LambdaMol = Lambda_Metals_Neutral + Lambda_H2 + Lambda_HD; // combine to get total cooling rate
+#else
+            /* approx to cooling function for solar metallicity and nH=1 cm^(-3) -- want to do something
+             much better, definitely, but for now use this just to get some idea of system with cooling to very low-temp */
+            LambdaMol = 2.8958629e-26/(pow(T/125.21547,-4.9201887)+pow(T/1349.8649,-1.7287826)+pow(T/6450.0636,-0.30749082));
+            LambdaMol *= (1-shieldfac) / (1. + nHcgs/700.); // above the critical density, cooling rate suppressed by ~1/n; use critical density of CO[J(1-0)] as a proxy for this
+            double Z_sol=1; /* if don't have actual metallicities, we'll assume solar */
+#ifdef COOL_METAL_LINES_BY_SPECIES
+            Z_sol = Z[0] / All.SolarAbundances[0]; /* use actual metallicity for this */
+#endif
+            LambdaMol *= (1+Z_sol)*(0.001 + 0.1*nHcgs/(1.+nHcgs) + 0.09*nHcgs/(1.+0.1*nHcgs) + Z_sol*Z_sol/(1.0+nHcgs)); // gives very crude estimate of metal-dependent terms //
 #endif
             LambdaMol *= truncation_factor; // cutoff factor from above for where the tabulated rates take over at high temperatures
-            LambdaDust = gas_dust_heating_coeff(target,T,Tdust, pp, cell) * (T-Tdust);// Note our sign convention is such that positive lambda = gas cooling
-#if !defined(GALSF_ISMDUSTCHEM_MODEL)
-            if(T>3.e5) {double dx=(T-3.e5)/2.e5; LambdaDust *= exp(-DMIN(dx*dx,40.));} /* needs to truncate at high temperatures b/c of dust destruction (in some modules we solve for this explicitly - in that case can protect this more explicitly, but here, we will make a simple approximation, otherwise we run into problems. note this is not sublimation generally, but sputtering, that causes the destruction */
-#endif
+            LambdaDust = gas_dust_heating_coeff(target,T,Tdust, pp, cell) * (T-Tdust);// Note our sign convention is such that positive lambda = gas cooling. The coefficient carries the high-temperature (sputtering) cut-off
             LambdaDust *= truncation_factor; // cutoff factor from above for where the tabulated rates take over at high temperatures
             if(!isfinite(LambdaDust)) {LambdaDust=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
             if(!isfinite(LambdaMol)) {LambdaMol=0;} // here to check vs underflow errors since dividing by some very small numbers, but in that limit Lambda should be negligible
@@ -1445,10 +1667,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
             {
                 if(RT_BAND_IS_IONIZING(k))
                 {
-                    double n_gamma_tot = cell[target].rt_photon_number_density(k);
-#ifdef RT_INFRARED
-                    n_gamma_tot += rt_irband_egydensity_in_band(target,All.RHD_bins_nu_min_ev[k],All.RHD_bins_nu_max_ev[k], cell) / (DMAX(All.rt_nu_eff_eV[RT_FREQ_BIN_H0],cell[target].Radiation_Temperature/2959.81)*ELECTRONVOLT_IN_ERGS/UNIT_ENERGY_IN_CGS);
-#endif
+                    double n_gamma_tot = rt_ionizing_band_photon_number_density(target, k, cell);
                     double c_nH_time_n_photons_vol = c_light_nH * n_gamma_tot; // gives photon flux
                     double cross_section_ion, kappa_ion, dummy;
                     if(All.rt_ion_G_HI[k] > 0)
@@ -1480,7 +1699,15 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
         }
 #endif
 
+#if (defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && (N_CR_PARTICLE_BINS > 2) && !defined(CRFLUID_ALT_DISABLE_LOSSES)
+        if(cr_cache && cr_cache->valid) {
+            Heat += CR_gas_heating_from_precompute(n_elec, nH0, cr_cache->had_sum, cr_cache->coul_sum);
+        } else {
+            Heat += CR_gas_heating(target, n_elec, nH0, nHcgs, pp, cell); // CR hadronic+Coulomb+ionization heating //
+        }
+#else
         Heat += CR_gas_heating(target, n_elec, nH0, nHcgs, pp, cell); // CR hadronic+Coulomb+ionization heating //
+#endif
 #if defined(COOL_LOW_TEMPERATURES)
         if(LambdaMol<0) {Heat -= LambdaMol;} // Molecular line heating (Trad_mol_cooling_batch > Tgas) //
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2) || !defined(GALSF_FB_FIRE_STELLAREVOLUTION)
@@ -1493,7 +1720,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
         /* Photoelectric heating following Bakes & Thielens 1994 (also Wolfire 1995); now with 'update' from Wolfire 2005 for PAH [fudge factor 0.5 below] */
         if((target >= 0) && (T < 1.0e6))
         {
-            double photoelec = get_FUV_G0(target, shieldfac, 0, pp, cell);
+            double photoelec = photoelec_cached_valid ? photoelec_cached : get_FUV_G0(target, shieldfac, 0, pp, cell);
             if(photoelec > 0)
             {
                 LambdaPElec = -1.3e-24 * photoelec / nHcgs * (pp[target].Metallicity[0]/All.SolarAbundances[0]) * return_dust_to_metals_ratio_vs_solar(target,0, pp, cell); // negative sign for lambda b/c heating
@@ -1511,7 +1738,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
     {
         /* at high T (fully ionized); only free-free and Compton cooling are present.  Assumes no heating. */
         Heat = LambdaExc = LambdaExcH0 = LambdaExcHep = LambdaIon = LambdaIonH0 = LambdaIonHe0 = LambdaIonHep = LambdaRec = LambdaRecHp = LambdaRecHep = LambdaRecHepp = LambdaRecHepd = 0;
-        nHp = 1.0; nHep = 0; nHepp = yhelium(target, pp); n_elec = nHp + 2.0 * nHepp; /* very hot: H and He both fully ionized */
+        nH0 = 0; nHp = 1.0; nHe0 = 0; nHep = 0; nHepp = yhelium(target, pp); n_elec = nHp + 2.0 * nHepp; /* very hot: H and He both fully ionized */
         *n_elec_eval = n_elec; /* save this value for the output cycle */
 
         LambdaFF = 1.42e-27 * sqrt(T) * (1.1 + 0.34 * exp(-(5.5 - logT) * (5.5 - logT) / 3)) * (nHp + 4 * nHepp) * n_elec * (1. + sqrt(T/0.4e10)); // free-free (with simplified relativistic correction)
@@ -1523,13 +1750,24 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
     if(target >= 0) { /* attempt to account for gas-phase absorption self-opacity to cooling radiation here in limit where optically-thick regions are poorly resolved: only valid in some limits, so not really general here */
         double gas_self_absorption_opacity = rt_kappa_adaptive_IR_band(target,T,T,-1,-1, pp, cell), surface_density_fromcenter = 0.5 * (cell[target].Density*All.cf_a3inv) * (pp[target].Get_Particle_Size()*All.cf_atime);
         double tau_self = gas_self_absorption_opacity * surface_density_fromcenter, fcorr = 1./(1.+tau_self*tau_self);
-        Heat*=fcorr; Lambda*=fcorr; LambdaMetal*=fcorr; LambdaExc*=fcorr; LambdaRec*=fcorr; LambdaIon*=fcorr; LambdaPElec*=fcorr; LambdaFF*=fcorr; LambdaMol*=fcorr; LambdaDust*=fcorr; LambdaCompton*=fcorr;
+        Heat*=fcorr; Lambda*=fcorr; LambdaMetal*=fcorr; LambdaNeb*=fcorr; LambdaExc*=fcorr; LambdaRec*=fcorr; LambdaIon*=fcorr; LambdaPElec*=fcorr; LambdaFF*=fcorr; LambdaMol*=fcorr; LambdaDust*=fcorr; LambdaCompton*=fcorr;
     }
 #endif
 
 
+#if defined(RT_NUV) || defined(RT_INFRARED)
+    if(target>=0) { /* the bins hold this evaluation's emission only: the cooling solve evaluates the rate several times per step */
+#if defined(RT_NUV)
+        cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_NUV] = 0;
+#endif
+#if defined(RT_INFRARED)
+        cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] = 0;
+#endif
+    }
+#endif
 #if defined(RT_NUV)
     double Lambda_rad_NUV = LambdaMetal; // most of LambdaMetal coming out in the NUV, as we define it
+    Lambda_rad_NUV += LambdaNeb; // the nebular forbidden lines of photoionized gas, handed over from the metal tables above: they come out with the rest of LambdaMetal
     Lambda_rad_NUV += LambdaExc; // this represents gas kinetic energy lost to collisional excitation. but each is assumed to produce a cascade back to the ground state, which should emit. note collisional ionization is not included here since the thermal energy is lost to the ionization energy, not to radiation, and the recombination luminosity is tallied separately.
     //Lambda_rad_NUV += LambdaIon; // this is the collisional ionization, distinct from the recombination luminosity. per above, this isn't directly into radiation. if you assumed it did lead to recombination, could use instead of LambdaRec, though would then ignore all but collisional ionization equilibrium. we're usually assuming case B recombination (UV emitted photons re-absorbed), so we'll assume a cascade for these into NUV/optical and other bands [otherwise should be added to photo-ionizing band]. still ignore LambdaRec, because otherwise this will double-count the UV background
     Lambda_rad_NUV += LambdaRec * DMAX(1.-shieldfac,0.) * DMIN(1.,DMAX(0.,Heat_Ion_from_RHD/(Heat_Ion_from_UVB+Heat_Ion_from_RHD+MIN_REAL_NUMBER))); // recombination radiation -- needs to be rate-limited to avoid 2x-counting the UVB, which is what the shieldfac and local_gammamultiplier terms attempt to account for here
@@ -1542,7 +1780,6 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
     if(target>=0) {
         int which_bin_to_cool_to = RT_FREQ_BIN_NUV; // default to NUV bin
 #if defined(RT_INFRARED)
-        cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_NUV] = cell[target].Lambda_RadiativeCooling_toRHDBins[RT_FREQ_BIN_INFRARED] = 0; // set to nil before deciding if we will add radiation here, to avoid double-counting with previous-loop information
         if(cell[target].Radiation_Temperature > 1.e4) {which_bin_to_cool_to = RT_FREQ_BIN_INFRARED;} // our more-accurate effective/adaptive IR band is already covering these wavelengths, rather than do the noisy step of cooling to NUV, re-absorbing with less accurate opacities and down-grading to the grey-band, just dump directly to the grey-band
 #endif
 #if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) /* may want to make broader, but restrict to these flags for now */
@@ -1605,7 +1842,7 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
     {
         double surface_density = evaluate_NH_from_GradRho(cell[target].Gradients.Density,pp[target].KernelRadius,cell[target].Density,pp[target].NumNgb,1,target,pp);
         surface_density *=  UNIT_SURFDEN_IN_CGS; // converts to cgs
-        double effective_area = 2.3 * PROTONMASS_CGS / surface_density; // since cooling rate is ultimately per-particle, need a particle-weight here
+        double effective_area = (PROTONMASS_CGS / HYDROGEN_MASSFRAC) / surface_density; // the rates are per H nucleus (nHcgs = HYDROGEN_MASSFRAC*rho/m_p), so the slab rate per unit mass is weighted by the mass per H nucleus
         double kappa_eff; // effective kappa, accounting for metal abundance, temperature, and density //
 	
 	    kappa_eff = rt_kappa_adaptive_IR_band(target,T,T,0,1, pp, cell) / UNIT_SURFDEN_IN_CGS; // will return simple opacity law kappa = 0.1cm^2/g (T/10K)^2, capped at 5 cm^2/g, in code units [convert to physical here]
@@ -1647,13 +1884,28 @@ double CoolingRate(double logT,  double rho, double n_elec_guess, double *n_elec
 
 
 
-void InitCoolMemory(void)
+int InitCoolMemory(void)
 {
     /* With Kokkos+CUDA (Kokkos+GPU), allocate cooling table arrays in CUDA unified
        memory via Kokkos so they are accessible from device kernels. The pointer variables
        themselves are __managed__ (see top of file), so assigning to them here is fine.
        Without GPU offload, use the normal mymalloc pool. */
-#define COOLMEM(name, type, n) name = (type *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(#name, (n) * sizeof(type))
+    /* A table that could not be had is reported and leaves the pointer null; the
+     * caller stops before MakeCoolingTable would fill it. Every rank asks for the
+     * same sizes, so they reach the stop together. */
+    int all_tables_obtained = 1;
+#define COOLMEM(name, type, n) do { \
+        const size_t _bytes = (size_t)(n) * sizeof(type); \
+        name = (type *) gizmo_gpu_alloc_shared(_bytes, #name); \
+        if(!name) { \
+            all_tables_obtained = 0; \
+            char _msg[256]; \
+            snprintf(_msg, sizeof(_msg), \
+                     "InitCoolMemory: could not allocate cooling table %s (%.1f MB)", \
+                     #name, (double) _bytes / (1024.0 * 1024.0)); \
+            gizmo_request_controlled_stop(7717, _msg, __FILE__, __LINE__, __FUNCTION__); \
+        } \
+    } while(0)
     COOLMEM(CoolTables.BetaH0,    double, NCOOLTAB + 1);
     COOLMEM(CoolTables.BetaHep,   double, NCOOLTAB + 1);
     COOLMEM(CoolTables.AlphaHp,   double, NCOOLTAB + 1);
@@ -1670,6 +1922,7 @@ void InitCoolMemory(void)
     if(All.ComovingIntegrationOn) { COOLMEM(CoolTables.SpCoolTable1, float, kspecies*i_nH*i_T); }
 #endif
 #undef COOLMEM
+    return all_tables_obtained;
 }
 
 
@@ -1817,12 +2070,22 @@ static int nheattab;		/* length of table */
 void ReadIonizeParams(const char *fname)
 {
     int i; FILE *fdcool;
-    if(!(fdcool = fopen(fname, "r"))) {printf(" Cannot read ionization table in file `%s'. Make sure the correct TREECOOL file is placed in the code run-time directory, and that any leading comments (e.g. lines preceded by ##) are deleted from the file.\n", fname); endrun(456); return;}
+    if(!(fdcool = fopen(fname, "r"))) {printf(" Cannot read ionization table in file `%s'. Make sure the correct TREECOOL file is placed in the code run-time directory.\n", fname); endrun(456); return;}
     for(i=0; i<TABLESIZE; i++) {inlogz[i]=100; gH0[i]=0; gHe[i]=0; gHep[i]=0; eH0[i]=0; eHe[i]=0; eHep[i]=0;}
-    for(i=0; i<TABLESIZE; i++) {if(fscanf(fdcool, "%g %lg %lg %lg %lg %lg %lg", &inlogz[i], &gH0[i], &gHe[i], &gHep[i], &eH0[i], &eHe[i], &eHep[i]) == EOF) {break;}}
+    char line[1024]; int n_rows = 0;
+    while(fgets(line, sizeof(line), fdcool))
+    {
+        const char *text = line + strspn(line, " \t\r\n");
+        if(*text == '\0' || *text == '#') {continue;} /* blank lines and comments (e.g. the citation header of the distributed tables) */
+        char extra; /* the table keeps one row past the last entry (see TABLESIZE), and the extra conversion refuses anything after the seventh number */
+        if(n_rows >= TABLESIZE-1 || sscanf(text, "%g %lg %lg %lg %lg %lg %lg %c", &inlogz[n_rows], &gH0[n_rows], &gHe[n_rows], &gHep[n_rows], &eH0[n_rows], &eHe[n_rows], &eHep[n_rows], &extra) != 7)
+            {printf(" Ionization table `%s': row %d is not exactly 7 numbers, or the table has more than %d rows:\n %s\n", fname, n_rows+1, (int)TABLESIZE-1, text); fclose(fdcool); endrun(456); return;}
+        n_rows++;
+    }
     fclose(fdcool);
     for(i=0, nheattab=0; i<TABLESIZE; i++) {if(gH0[i] != 0.0) {nheattab++;} else {break;}} /*  nheattab is the number of entries in the table */
     if(ThisTask == 0) printf(" ..read ionization table [TREECOOL] with %d non-zero UVB entries in file `%s'. Make sure to cite the authors from which the UV background was compiled! (See user guide for the correct references).\n", nheattab, fname);
+    if((ThisTask == 0) && (nheattab == 0)) {printf(" WARNING: the ionization table `%s' has no non-zero entries: this run has no UV background, and with it no tabulated metal-line cooling.\n", fname);}
 }
 
 
@@ -1972,6 +2235,7 @@ void IonizeParamsFunction(void)
 #endif // !(CHIMES)
 
 
+#if !defined(CHIMES) /* the in-code network's tables; CHIMES reads its own */
 /* Check for required cooling data files and provide them from defaults if missing */
 static bool file_exists(const char *path) {FILE *f = fopen(path, "r"); if(f) {fclose(f); return true;} return false;}
 
@@ -1996,6 +2260,7 @@ static void ensure_cooling_tables_exist(void) {
     }
     MPI_Barrier(MPI_COMM_WORLD);
 }
+#endif /* !CHIMES */
 
 
 void InitCool(void)
@@ -2052,13 +2317,14 @@ void InitCool(void)
 
     // Initialise the CHIMES module.
     init_chimes(&ChimesGlobalVars);
+    All.ChimesNumSpecies = ChimesGlobalVars.totalNumberOfSpecies;
 
 #ifdef CHIMES_METAL_DEPLETION
     chimes_init_depletion_data();
 #endif
 
 #else // CHIMES
-    InitCoolMemory();
+    if(!InitCoolMemory()) { return; }   /* tables absent: the stop is already requested */
     MakeCoolingTable();
     ensure_cooling_tables_exist();
     ReadIonizeParams("TREECOOL");
@@ -2079,7 +2345,7 @@ void InitCool(void)
 #ifdef COOL_METAL_LINES_BY_SPECIES
 /* Metal-line table lookup — KOKKOS_FUNCTION so device kernels can call it */
 KOKKOS_FUNCTION
-double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z)
+double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z, int target)
 {
     double ne_over_nh_tbl=1, Lambda=0;
     int k, N_species_active = (int)NUM_LIVE_SPECIES_FOR_COOLTABLES;
@@ -2091,24 +2357,56 @@ double GetCoolingRateWSpecies(double nHcgs, double logT, double *Z)
     long i_T=iymax+1, inHT=i_T*(ixmax+1);
     if(All.ComovingIntegrationOn && All.SpeciesTableInUse<48) {dz=log10(1/All.Time)*48; dz=dz-(int)dz; mdz=1-dz;} else {dz=0; mdz=1;}
 
+    /* A density that is not positive and finite, or a non-finite temperature,
+     * cannot index these tables, and it means the cell reached cooling with
+     * invalid state -- the real error is wherever that state was produced.
+     * Report the values, which are the evidence for finding it, and stop.
+     * Catching it here is not optional: log10 of a negative density is a NaN,
+     * every comparison against a NaN is false, so a NaN would pass BOTH bounds
+     * below and convert to a large negative table index. */
+    if(!((nHcgs > 0) && isfinite(nHcgs) && isfinite(logT)))
+    {
+        printf("GetCoolingRateWSpecies: cell=%d reached the metal-line tables with unusable state "
+               "nHcgs=%g logT=%g -- invalid upstream, stopping\n", target, nHcgs, logT);
+        endrun(90001019);
+        return 0;
+    }
+
     dx = (log10(nHcgs)-(-8.0))/(0.0-(-8.0))*ixmax;
     dy = (logT-2.0)/(9.0-2.0)*iymax;
-    if(dx<0) {dx=0;} else {if(dx>ixmax) {dx=ixmax;}}
+    /* written so that a NaN, if one ever reaches here, lands on 0 rather than
+     * passing through: !(x>=0) is true for a NaN where x<0 is false */
+    if(!(dx>=0)) {dx=0;} else {if(dx>ixmax) {dx=ixmax;}}
     ix0=(int)dx; ix1=ix0+1; if(ix1>ixmax) {ix1=ixmax;}
     dx=dx-ix0;
-    if(dy<0) {dy=0;} else {if(dy>iymax) {dy=iymax;}}
+    if(!(dy>=0)) {dy=0;} else {if(dy>iymax) {dy=iymax;}}
     iy0=(int)dy; iy1=iy0+1; if(iy1>iymax) {iy1=iymax;}
     dy=dy-iy0;
     long index_x0y0=iy0+ix0*i_T, index_x0y1=iy1+ix0*i_T, index_x1y0=iy0+ix1*i_T, index_x1y1=iy1+ix1*i_T;
 
-    ne_over_nh_tbl = GetLambdaSpecies(0,index_x0y0,index_x0y1,index_x1y0,index_x1y1,dx,dy,dz,mdz);
+    const double mdx = 1.0 - dx, mdy = 1.0 - dy;
+    const double w00 = mdx * mdy, w01 = mdx * dy, w10 = dx * mdy, w11 = dx * dy;
+    auto interp_species = [&](long k_index) -> double {
+        const long x0y0 = index_x0y0 + k_index, x0y1 = index_x0y1 + k_index;
+        const long x1y0 = index_x1y0 + k_index, x1y1 = index_x1y1 + k_index;
+        const double v0 = w00 * CoolTables.SpCoolTable0[x0y0] + w01 * CoolTables.SpCoolTable0[x0y1]
+                        + w10 * CoolTables.SpCoolTable0[x1y0] + w11 * CoolTables.SpCoolTable0[x1y1];
+        if(dz > 0) {
+            const double v1 = w00 * CoolTables.SpCoolTable1[x0y0] + w01 * CoolTables.SpCoolTable1[x0y1]
+                            + w10 * CoolTables.SpCoolTable1[x1y0] + w11 * CoolTables.SpCoolTable1[x1y1];
+            return mdz * v0 + dz * v1;
+        }
+        return v0;
+    };
+
+    ne_over_nh_tbl = interp_species(0);
     if(ne_over_nh_tbl > 0)
     {
-        double zfac = 0.0127 / All.SolarAbundances[0];
+        const double inv_zfac = All.SolarAbundances[0] / 0.0127;
         for (k=1; k<N_species_active; k++)
         {
             long k_index = k * inHT;
-            Lambda += GetLambdaSpecies(k_index,index_x0y0,index_x0y1,index_x1y0,index_x1y1,dx,dy,dz,mdz) * Z[k+1]/(All.SolarAbundances[k+1]*zfac);
+            Lambda += interp_species(k_index) * (Z[k+1] * inv_zfac / All.SolarAbundances[k+1]);
         }
         Lambda /= ne_over_nh_tbl;
     }
@@ -2154,6 +2452,9 @@ void selfshield_local_incident_uv_flux(void)
     for(int idx = 0; idx < n_act; ++idx)
     {
         int i = ActiveParticleList[idx];
+#ifdef ADAPTIVE_TREEFORCE_UPDATE
+        if(!gravity_treeforce_candidate_frozen(idx)) {continue;} /* tree walk skipped this step: the cell still holds the last walk's flux, already converted and attenuated below, so keep it as is */
+#endif
         if(P[i].Type==0)
         {
             if((CellP[i].Rad_Flux_UV>0) && (P[i].KernelRadius>0) && (CellP[i].Density>0) && (P[i].Mass>0) && (All.Time>0))
@@ -2186,6 +2487,15 @@ void selfshield_local_incident_uv_flux(void)
 
 
 
+/* Safe log-linear interpolation a^f0 * b^f1 without 0 * -inf NaN at endpoints or nonpositive operands. */
+static KOKKOS_INLINE_FUNCTION double cooling_log_interp_pos(double f0, double a, double f1, double b)
+{
+    if(f1 <= 0.0) {return a;}
+    if(f0 <= 0.0) {return b;}
+    if(a <= 0.0 || b <= 0.0) {return 0.0;}
+    return exp(f0 * log(a) + f1 * log(b));
+}
+
 /* subroutine to update the molecular fraction using our implicit solver for a simple --single-species-- network (just H2) */
 KOKKOS_FUNCTION
 void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle_data *pp, struct gas_cell_data *cell)
@@ -2194,12 +2504,19 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
 #ifdef COOL_MOLECFRAC_NONEQM
     // first define a number of environmental variables that are fixed over this update step
     double fH2_initial = cell[i].MolecularMassFraction_perNeutralH; // initial molecular fraction per H atom, entering this subroutine, needed for update below
-    double xn_e=1, nh0=0, nHe0, nHepp, nhp, nHep, temperature, mu_meanwt=1, rho=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergy;
-    temperature = ThermalProperties(u0, rho, i, &mu_meanwt, &xn_e, &nh0, &nhp, &nHe0, &nHep, &nHepp, pp, cell); // get thermodynamic properties [will assume fixed value of fH2 at previous update value]
-    double T=1, f_dustgas_solar=1, urad_G0=1, xH0=1, x_e=0, nH_cgs=rho*UNIT_DENSITY_IN_NHCGS; // initialize definitions of some variables used below to prevent compiler warnings
+    double xn_e=1, nh0=0, nHe0=1, nHepp=0, nhp=0, nHep=0, temperature, mu_meanwt=1, rho=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergy;
+    /* this runs inside the cooling solver, where the helium ionization state is wanted at full
+       accuracy for the molecular rates below, so solve for it here as this always has [assumes a
+       fixed value of fH2 at the previous update value] */
+    xn_e = cell[i].Ne; nh0 = cell[i].HI;
+    temperature = convert_u_to_temp(u0*UNIT_SPECEGY_IN_CGS, rho*UNIT_DENSITY_IN_CGS, i, &xn_e, &nh0, &nhp, &nHe0, &nHep, &nHepp, &mu_meanwt, pp, cell);
+    double T=1, f_dustgas_solar=1, urad_G0=1, xH0=1, x_e=0, nH_cgs=HYDROGEN_MASSFRAC*rho*UNIT_DENSITY_IN_NHCGS; // nH_cgs is the number density of hydrogen nuclei, which the abundances below are relative to
     f_dustgas_solar=1; urad_G0=1; // initialize metal/dust and radiation fields. will assume solar-Z and spatially-uniform Habing field for incident FUV radiation unless reset below.
 #ifdef RT_ISRF_BACKGROUND
     urad_G0 = All.InterstellarRadiationFieldStrength;
+#if !defined(RADTRANSFER) || defined(RT_USE_GRAVTREE)
+    urad_G0 = get_FUV_G0(i, 0, 0, pp, cell); /* no transported FUV band: the background as photoelectric heating takes it (Draine field, dust-attenuated along the column); H2 self-shielding is applied below */
+#endif
 #endif
 #if defined(GALSF_FB_FIRE_RT_HIIHEATING)
     if(cell[i].DelayTimeHII > 0) {cell[i].MolecularMassFraction_perNeutralH=cell[i].MolecularMassFraction=0; return;} // force gas flagged as in HII regions to have zero molecular fraction
@@ -2214,7 +2531,11 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
 #endif
     /* get incident radiation field from whatever module we are using to track it */
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
+#if defined(RT_ISRF_BACKGROUND) && !defined(CHIMES) && (!defined(RADTRANSFER) || defined(RT_USE_GRAVTREE))
+    urad_G0 = DMAX(get_FUV_G0(i, 0, 0, pp, cell), 1.e-10); /* local long-range UV plus dust-attenuated ISRF (UVB added once below) */
+#else
     urad_G0 = DMAX(cell[i].Rad_Flux_UV, 1.e-10); // note this is ALREADY self-shielded by dust, so we need to be careful about 2x-counting the self-shielding approximation below; hence limit this to a rather sizeable value  //
+#endif
 #endif
 #if defined(RT_PHOTOELECTRIC) || defined(RT_LYMAN_WERNER)
     int whichbin = RT_FREQ_BIN_LYMAN_WERNER;
@@ -2230,10 +2551,10 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
 #endif
     // define a number of variables needed in the shielding module
     double dx_cell = pp[i].Get_Particle_Size() * All.cf_atime; // cell size
-    double surface_density_H2_0 = 5.e14 * PROTONMASS_CGS, x_exp_fac=0.00085, w0=0.2; // characteristic cgs column for -molecular line- self-shielding
+    double surface_density_H2_0 = 5.e14 * 2.*PROTONMASS_CGS, x_exp_fac=0.00085, w0=0.2; // mass column of the characteristic H2 column [5e14 molecules per cm^2] for -molecular line- self-shielding
     w0 = 0.035; // actual calibration from Drain, Gnedin, Richings, others: 0.2 is more appropriate as a re-calibration for sims doing local eqm without ability to resolve shielding at higher columns
     //double surface_density_local = xH0 * cell[i].Density * All.cf_a3inv * dx_cell * UNIT_SURFDEN_IN_CGS; // this is -just- the [neutral] depth through the local cell/slab. note G0 is -already- attenuated in the pre-processing by dust.
-    double surface_density_local = xH0 * evaluate_NH_from_GradRho(pp[i].GradRho,pp[i].KernelRadius,cell[i].Density,pp[i].NumNgb,1,i,pp) * UNIT_SURFDEN_IN_CGS; // this is -just- the [neutral] depth to infinity with our Sobolev-type approximation. Note G0 is already attenuated by dust, but we need to include H2 self-shielding, for which it is appropriate to integrate to infinity.
+    double surface_density_local = HYDROGEN_MASSFRAC * xH0 * evaluate_NH_from_GradRho(pp[i].GradRho,pp[i].KernelRadius,cell[i].Density,pp[i].NumNgb,1,i,pp) * UNIT_SURFDEN_IN_CGS; // this is -just- the [neutral] depth to infinity with our Sobolev-type approximation. Note G0 is already attenuated by dust, but we need to include H2 self-shielding, for which it is appropriate to integrate to infinity.
     double v_thermal_rms = 0.111*sqrt(T); // sqrt(3*kB*T/2*mp), since want rms thermal speed of -molecular H2- in kms
     double gradv = cell[i].velocity_gradient_norm();
     double dv_turb=gradv*dx_cell*UNIT_VEL_IN_KMS; // delta-velocity across cell
@@ -2250,22 +2571,22 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
     double fH2=0, sqrt_T=sqrt(T), nH0=xH0*nH_cgs, EXPmax=90.; int iter=0; // define some variables for below, including neutral H number density, free electron number, etc.
     double x_p = DMIN(DMAX(nhp , x_e/10.), 2.); // get free H+ fraction [cap because irrelevant to below in very low regime //
     /* use interpolation function from Glover & Abel 2008 [GA08], section 2.1.3, for interpolating between ground state (v=0) and LTE assumptions for states for collisional dissociation rates */
-    double XH=HYDROGEN_MASSFRAC, xH2_guess=XH*DMAX(DMIN(cell[i].MolecularMassFraction,1.),0.), xH_guess=DMAX(XH-xH2_guess,0), xHe_guess=nHe0+nHep+nHepp;
-    double logT4=log_T-4., ncr_H=pow(10.,3.0-0.416*logT4-0.327*logT4*logT4), ncr_H2=pow(10.,4.845-1.3*logT4+1.62*logT4*logT4), ncr_He=pow(10.,5.0792*(1.-1.23e-5*(T-2000.)));
+    double xH2_guess=DMAX(DMIN(cell[i].MolecularMassFraction,1.),0.), xH_guess=DMAX(1.-xH2_guess,0), xHe_guess=nHe0+nHep+nHepp; // abundances per hydrogen nucleus, as in GA08
+    double logT4=log_T-4., ncr_H=exp(M_LN10*(3.0-0.416*logT4-0.327*logT4*logT4)), ncr_H2=exp(M_LN10*(4.845-1.3*logT4+1.62*logT4*logT4)), ncr_He=exp(M_LN10*(5.0792*(1.-1.23e-5*(T-2000.))));
     double ncrit = 1./(xH_guess/ncr_H + xH2_guess/ncr_H2 + xHe_guess/ncr_He), n_ncrit=nH_cgs/ncrit, f_v0_LTE=1./(1.+n_ncrit), f_LTE_v0 = 1.-f_v0_LTE;
 
     double b_H2Hp = DMAX(0., -3.3232183e-7 + 3.3735382e-7*ln_T -1.4491368e-7*ln_T*ln_T + 3.4172805e-8*ln_T*ln_T*ln_T -4.7813720e-9*ln_T*ln_T*ln_T*ln_T +3.9731542e-10*ln_T*ln_T*ln_T*ln_T*ln_T -1.8171411e-11*ln_T*ln_T*ln_T*ln_T*ln_T*ln_T +3.5311932e-13*ln_T*ln_T*ln_T*ln_T*ln_T*ln_T*ln_T) * exp(-DMIN(21237.15/T,EXPmax)) * (nhp*nH_cgs) * clumping_factor; // H2-H+ dissociation, GA08-TableA1-7; note their expression (GA08) has an error where they write log[T] but this gives unphysical values. it should be ln[T], as it is correctly written in the original Savin et al. 2004 paper from which this fitting function is taken
-    double b_H2e_v0 = 4.49e-9 * pow(T,0.11) * exp(-DMIN(101858./T,EXPmax)), b_H2e_LTE = 1.91e-9 * pow(T,0.136) * exp(-DMIN(53407.1/T,EXPmax)), b_H2e = pow(10., f_v0_LTE*log10(b_H2e_v0) + f_LTE_v0*log10(b_H2e_LTE)) * (x_e*nH_cgs) * clumping_factor; // collisional H2-e- dissociation; GA08-A1-8
-    double b_H2HI_v0 = 6.67e-12 * sqrt_T * exp(-DMIN(1.+63593./T,EXPmax)), b_H2HI_LTE = 3.52e-9 * exp(-DMIN(43900./T,EXPmax)), b_H2HI = pow(10., f_v0_LTE*log10(b_H2HI_v0) + f_LTE_v0*log10(b_H2HI_LTE)) * (xH0*nH_cgs) * clumping_factor; // collisional H2-H dissociation; GA08-A1-10
-    double b_H2H2_v0 = 5.996e-30 * pow(T,4.1881) * exp(-DMIN(54657.4/T,EXPmax)) / pow(1. + 6.761e-6*T , 5.6881), b_H2H2_LTE = 1.3e-9 * exp(-DMIN(53300./T,EXPmax)), b_H2H2 = pow(10., f_v0_LTE*log10(b_H2H2_v0) + f_LTE_v0*log10(b_H2H2_LTE)) * (xH0*nH_cgs/2.) * clumping_factor; // collisional H2-H2 dissociation; GA08-A1-10
-    double b_H2He_v0_log = -27.029 + 3.801*log_T - 29487./T, b_H2He_LTE_log = -2.729 - 1.75*log_T - 23474./T, b_H2He = pow(10., f_v0_LTE*b_H2He_v0_log + f_LTE_v0*b_H2He_LTE_log) * (nHe0*nH_cgs) * clumping_factor; // collisional H2-He dissociation, GA08-A1-11
+    double b_H2e_v0 = 4.49e-9 * pow(T,0.11) * exp(-DMIN(101858./T,EXPmax)), b_H2e_LTE = 1.91e-9 * pow(T,0.136) * exp(-DMIN(53407.1/T,EXPmax)), b_H2e = cooling_log_interp_pos(f_v0_LTE, b_H2e_v0, f_LTE_v0, b_H2e_LTE) * (x_e*nH_cgs) * clumping_factor; // collisional H2-e- dissociation; GA08-A1-8
+    double b_H2HI_v0 = 6.67e-12 * sqrt_T * exp(-DMIN(1.+63593./T,EXPmax)), b_H2HI_LTE = 3.52e-9 * exp(-DMIN(43900./T,EXPmax)), b_H2HI = cooling_log_interp_pos(f_v0_LTE, b_H2HI_v0, f_LTE_v0, b_H2HI_LTE) * (xH0*nH_cgs) * clumping_factor; // collisional H2-H dissociation; GA08-A1-10
+    double b_H2H2_v0 = 5.996e-30 * pow(T,4.1881) * exp(-DMIN(54657.4/T,EXPmax)) / pow(1. + 6.761e-6*T , 5.6881), b_H2H2_LTE = 1.3e-9 * exp(-DMIN(53300./T,EXPmax)), b_H2H2 = cooling_log_interp_pos(f_v0_LTE, b_H2H2_v0, f_LTE_v0, b_H2H2_LTE) * (xH0*nH_cgs/2.) * clumping_factor; // collisional H2-H2 dissociation; GA08-A1-10
+    double b_H2He_v0_log = -27.029 + 3.801*log_T - 29487./T, b_H2He_LTE_log = -2.729 - 1.75*log_T - 23474./T, b_H2He = exp(M_LN10 * (f_v0_LTE*b_H2He_v0_log + f_LTE_v0*b_H2He_LTE_log)) * (nHe0*nH_cgs) * clumping_factor; // collisional H2-He dissociation, GA08-A1-11
     double b_H2Hep = (3.7e-14*exp(DMIN(35./T,EXPmax)) + 7.2e-15) * ((nHep+nHepp)*nH_cgs) * clumping_factor; // collisional H2-He+ dissociation, GA08-A1-24+25
     // D questionable - this will really just convert to HD, should exclude here
-    double b_H2D; if(T<=2000.) {b_H2D=pow(10.,-56.4737 +5.88886*log_T +7.19692*log_T*log_T +2.25069*log_T*log_T*log_T -2.16903*log_T*log_T*log_T*log_T +0.317887*log_T*log_T*log_T*log_T*log_T);} else {b_H2D=3.17e-10 * exp(-DMIN(5207./T,EXPmax));}
+    double b_H2D; if(T<=2000.) {b_H2D=exp(M_LN10 * (-56.4737 +5.88886*log_T +7.19692*log_T*log_T +2.25069*log_T*log_T*log_T -2.16903*log_T*log_T*log_T*log_T +0.317887*log_T*log_T*log_T*log_T*log_T));} else {b_H2D=3.17e-10 * exp(-DMIN(5207./T,EXPmax));}
     b_H2D *= (xH0*2.527e-5*nH_cgs) * clumping_factor; // collisional H2-D dissociation, GA08-A1-37, using D abundance from Cooke, Pettini,& Steidel 2018
     double b_H2Dp = 1.e-9 * (DMAX(0.417 + 0.846*log_T - 0.137*log_T*log_T,  0.)) * (nhp*2.527e-5*nH_cgs) * clumping_factor; // collisional H2-D+ dissociation, GA08-A1-39, using D abundance from Cooke, Pettini,& Steidel 2018
     b_H2D*=1.e-10; b_H2Dp*=1.e-10; // see note above on D: include some non-zero here as a 'safety factor', but the overwhelming fraction is going to HD which we account for implicitly in cooling functions so dont explicitly solve here
-    double b_H2ext = b_H2Hp + b_H2e + b_H2He + b_H2Hep + b_H2Dp; b_H2HI += b_H2D; b_H2ext*=1./2.; b_H2HI*=1./2.; b_H2H2*=1./4.; // collect dissociation terms where the secondary (e.g. e- does -not- scale with fmol as we define it here, and those where it does to different powers; 1/2 here is to account for nH2 = (1/2) * fH2 * nH because we will solve for fH2 as a mass fraction, becomes 1/4 in H2-H2 equation
+    double b_H2ext = b_H2Hp + b_H2e + b_H2He + b_H2Hep + b_H2Dp; b_H2HI += b_H2D; b_H2ext*=1./2.; b_H2HI*=1./2.; b_H2H2*=1./2.; // collect dissociation terms where the secondary (e.g. e- does -not- scale with fmol as we define it here, and those where it does to different powers; 1/2 here is to account for nH2 = (1/2) * fH2 * nH because we will solve for fH2 as a mass fraction, becomes 1/4 in H2-H2 equation
     
     double Tdust = 30.; // need to assume something about dust temperature for reaction rates below for dust-phase formation
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2) || defined(SINGLE_STAR_SINK_DYNAMICS)
@@ -2302,10 +2623,11 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
 //#endif
     // want to solve the implicit equation: f_f = f_0 + g[f_f]*dt, where g[f_f] = df_dt evaluated at f=f_f, so root-find: dt*g[f_f] + f_0-f_f = 0
     // can write this as a quadtratic: x_a*f^2 - x_b_0*f - xb_LW*f + x_c = 0, where xb_LW is a non-linear function of f accounting for the H2 self-shielding terms
-    double G_LW_dt_unshielded = G_LW * dtime_cgs; // LW term without shielding, multiplied by timestep for dimensions needed below
-    double x_a_00 = (b_3B + b_H2HI - b_H2H2) * dtime_cgs; // terms quadratic in f -- this term can in principle be positive or negative, usually positive
-    double x_b_00 = (a_GP + a_Z + 2.*b_3B + b_H2HI + b_H2ext + xi_cr_H2) * dtime_cgs; // terms linear in f [note sign, pulling the -sign out here] -- positive-definite, not including '1' for f term
-    double x_c_00 = (a_GP + a_Z + b_3B) * dtime_cgs; // terms independent of f -- positive-definite, not including f0 term
+    double dtime_f = 2. * dtime_cgs; // the rates above are dot[nH2]/nH0, and the variable solved for is the mass fraction f = 2*nH2/nH0, which changes twice as fast
+    double G_LW_dt_unshielded = G_LW * dtime_f; // LW term without shielding, multiplied by timestep for dimensions needed below
+    double x_a_00 = (b_3B + b_H2HI - b_H2H2) * dtime_f; // terms quadratic in f -- this term can in principle be positive or negative, usually positive
+    double x_b_00 = (a_GP + a_Z + 2.*b_3B + b_H2HI + b_H2ext + xi_cr_H2) * dtime_f; // terms linear in f [note sign, pulling the -sign out here] -- positive-definite, not including '1' for f term
+    double x_c_00 = (a_GP + a_Z + b_3B) * dtime_f; // terms independent of f -- positive-definite, not including f0 term
 
     // use the previous-timestep value of fH2 to guess the shielding term and then compute the resulting fH2
     fH2_tmp=fH2_initial; x_ss_1=1.+fH2_tmp*x01; x_ss_sqrt=sqrt(1.+fH2_tmp*x00); y_ss=(1.-w0)/(x_ss_1*x_ss_1) + w0/x_ss_sqrt*exp(-DMIN(EXPmax,x_exp_fac*x_ss_sqrt)); // calculate the shielding term
@@ -2359,9 +2681,16 @@ void update_explicit_molecular_fraction(int i, double dtime_cgs, struct particle
             }
         }
 
+        if(!isfinite(root_x_a) || !isfinite(root_x_b) || !isfinite(root_f_a) || !isfinite(root_f_b)) {
+            PRINT_WARNING("ERROR: Non-finite endpoints in H_2 molecular fraction solver for particle %lld (x_a=%g x_b=%g f_a=%g f_b=%g)\n",
+                          (long long)(long long)i, root_x_a, root_x_b, root_f_a, root_f_b);
+            endrun(234528);
+            return;
+        }
         if(root_f_a * root_f_b < 0){
             // specify desired relative error in fH2 and call the rootfinder
             BrentRootfindResult rfr = brent_rootfind(molecfrac_root_fn, root_x_a, root_x_b, root_f_a, root_f_b, 1e-3, 0., MAXITER);
+            if(gizmo_gpu_device_has_error()) { return; }
             fH2 = rfr.x;
             if(rfr.iter > MAXITER) { PRINT_WARNING("WARNING: Particle %lld did not converge to desired H_2 abundance tolerance\n",(long long)(long long)i); }
         } else { // must be at 0 or 1 within machine precision of solution but not bracketing - choose the closer bracketing value of 0 or 1
@@ -2403,6 +2732,9 @@ KOKKOS_FUNCTION double gas_dust_heating_coeff(int i, double T, double Tdust, str
     if(i>=0) {Z_sol = pp[i].Metallicity[0]/All.SolarAbundances[0];}
 #endif
     double fdust = return_dust_to_metals_ratio_vs_solar(i,Tdust, pp, cell); // accounting for dust destruction; we avoid calling the function for this because it can create a circular dependency
+#if !defined(GALSF_ISMDUSTCHEM_MODEL)
+    if(T>3.e5) {double dx=(T-3.e5)/2.e5; fdust *= exp(-DMIN(dx*dx,40.));} /* grains are sputtered in hot gas: without an explicit dust model, cut the coupling off above ~3e5 K. Here, not only in the gas cooling term, so the dust-temperature solves see the same coupling */
+#endif
     return 1.116e-32 * sqrt(T)*(1.-0.8*exp(-75./T)) * Z_sol * fdust;  // Meijerink & Spaans 2005; Hollenbach & McKee 1979,1989. Assumes 10 Angstrom minimum grain size.
 }
 
@@ -2419,7 +2751,9 @@ KOKKOS_FUNCTION MyFloat get_FUV_G0(int target, MyFloat shieldfac, int mode, stru
     G0 += cell[target].Rad_Flux_UV;
     if(CoolTables.gJH0 > 0 && shieldfac > 0) {G0 += sqrt(shieldfac) * (CoolTables.gJH0 / 2.29e-10);} // uvb contribution //
 #endif
+#if (defined(RT_ISRF_BACKGROUND) && (!defined(RADTRANSFER) || defined(RT_USE_GRAVTREE))) || defined(SIMPLE_STEADYSTATE_CHEMISTRY)
     double column = evaluate_NH_from_GradRho(pp[target].GradRho, pp[target].KernelRadius, cell[target].Density, pp[target].NumNgb, 1, target, pp) * UNIT_SURFDEN_IN_CGS; // converts to cgs
+#endif
 #ifdef RT_PHOTOELECTRIC
     G0 += cell[target].Rad_E_gamma[RT_FREQ_BIN_PHOTOELECTRIC] * (cell[target].Density * All.cf_a3inv / cell[target].Mass) * UNIT_EGY_DENSITY_IN_HABING; // convert to Habing field //
 #endif
@@ -2486,7 +2820,19 @@ KOKKOS_FUNCTION double evaluate_Compton_heating_cooling_rate(int target, double 
     double e_CMB_eV=0.262*All.cf_a3inv/All.cf_atime, T_cmb = 2.73/All.cf_atime; // CMB [energy in eV/cm^3, T in K]
     Lambda += compton_prefac_eV * n_elec * e_CMB_eV * (T-T_cmb);
 
-    double e_UVB_eV = shielding_factor_for_exgalbg * 7.8e-3 * pow(All.cf_atime,3.9)/(1.+pow(DMAX(-1.+1./All.cf_atime,0.001)/1.7,4.4)); // this comes from the cosmic optical+UV backgrounds. small correction, so treat simply, and ignore when self-shielded.
+    double uvb_atime_fac;
+    KOKKOS_IF_ON_HOST((
+        thread_local double last_uvb_a = -1.0, last_uvb_fac = 0.0;
+        if(All.cf_atime != last_uvb_a) {
+            last_uvb_a = All.cf_atime;
+            last_uvb_fac = 7.8e-3 * pow(last_uvb_a, 3.9) / (1. + pow(DMAX(-1. + 1./last_uvb_a, 0.001) / 1.7, 4.4));
+        }
+        uvb_atime_fac = last_uvb_fac;
+    ))
+    KOKKOS_IF_ON_DEVICE((
+        uvb_atime_fac = 7.8e-3 * pow(All.cf_atime,3.9)/(1.+pow(DMAX(-1.+1./All.cf_atime,0.001)/1.7,4.4));
+    ))
+    double e_UVB_eV = shielding_factor_for_exgalbg * uvb_atime_fac; // this comes from the cosmic optical+UV backgrounds. small correction, so treat simply, and ignore when self-shielded.
     Lambda += compton_prefac_eV * n_elec * e_UVB_eV * (T-2.e4); // assume very crude approx Compton temp ~2e4 for UVB
     
 #if defined(RADTRANSFER) || defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY) // use actual explicitly-evolved radiation field, if possible
@@ -2581,13 +2927,17 @@ KOKKOS_FUNCTION double get_background_radiation_temperature_for_emission_correct
 #if defined(RT_INFRARED)
     if(target >= 0)
     {
-        double e_tmp_CMB = 0.262*All.cf_a3inv/All.cf_atime;
-#ifdef RT_ISRF_BACKGROUND
-        if(!All.ComovingIntegrationOn) {e_tmp_CMB *= pow(1.+All.RadiationBackgroundRedshift,4);}
-#endif
         double e_tot_to_evol_eVcgs = (cell[target].Density*All.cf_a3inv/cell[target].Mass) * UNIT_PRESSURE_IN_EV;
         double e_tmp_IR = cell[target].Rad_E_gamma_Pred[RT_FREQ_BIN_INFRARED] * e_tot_to_evol_eVcgs, T_tmp_IR = cell[target].Radiation_Temperature;
-        return (e_tmp_IR * T_tmp_IR + e_tmp_CMB * T_cmb) / (e_tmp_IR + e_tmp_CMB); // if evolving IR band, use sum of it plus cmb for background
+        /* bath for the line-emission correction: the temperature of a blackbody with the energy density of the band plus the CMB
+           (a_rad = 4.7222e-3 eV/cm^3/K^4). A diluted field (colour temperature well above this) is a cold bath, and a thermalized one
+           gives back its colour temperature, which caps it */
+        double a_rad = 4.7222e-3, e_bath = e_tmp_IR;
+#ifndef RT_ISRF_BACKGROUND
+        e_bath += a_rad * T_cmb*T_cmb*T_cmb*T_cmb; // with the background field the band already holds the CMB
+#endif
+        double T_u = pow(e_bath / a_rad, 0.25);
+        return DMAX(T_cmb, DMIN(T_tmp_IR, T_u));
     }
 #endif
     return T_cmb; // default to assume total radiation temperature is cmb-dominated
@@ -2610,7 +2960,7 @@ void chimes_update_gas_vars(int target, struct particle_data *pp, struct gas_cel
 #ifdef COOL_METAL_LINES_BY_SPECIES
   double H_mass_fraction = 1.0 - (pp[target].Metallicity[0] + pp[target].Metallicity[1]);
 #else
-  double H_mass_fraction = XH;
+  double H_mass_fraction = HYDROGEN_MASSFRAC;
 #endif
 
   ChimesGasVars[target].temperature = (ChimesFloat) chimes_convert_u_to_temp(u_old_cgs, rho_cgs, target, pp, cell);
@@ -2904,12 +3254,16 @@ void chimes_gizmo_exit(void)
 void gizmo_kokkos_initialize(int argc, char *argv[]) {
     Kokkos::initialize(argc, argv);
 #if defined(__CUDACC__)
-    {size_t stack_size = 65536; /* 64KB per thread — cooling kernel is deeply nested:
-         DoCooling → CoolingRateFromU → convert_u_to_temp → find_abundances_and_rates
-         plus metal cooling table lookups. 32KB may overflow on some GPU architectures. */
+    {/* Per-thread stack. The device reserves this for every thread it can hold at once (~20 GB per
+        context at 64 KB on a GB200), so it is kept near what the kernels need: 16 KB covers the
+        deepest compiled stack frame of any kernel in the build (about 10 KB when last measured).
+        It is a floor -- CUDA raises it by itself, at that kernel's first launch, for a kernel that
+        needs more -- so check the resource report if a new kernel's frame approaches it. */
+     size_t stack_size = 16384, stack_held = 0;
      cudaError_t _e = cudaDeviceSetLimit(cudaLimitStackSize, stack_size);
-     if(_e != cudaSuccess) {printf("[GPU] WARNING: cudaDeviceSetLimit(stack,%zu) failed: %s\n", stack_size, cudaGetErrorString(_e)); fflush(stdout);}
-     else {printf("[GPU] CUDA thread stack size set to %zu bytes\n", stack_size); fflush(stdout);}}
+     if(_e == cudaSuccess) {_e = cudaDeviceGetLimit(&stack_held, cudaLimitStackSize);}
+     if(_e != cudaSuccess) {printf("[GPU] WARNING: setting the CUDA thread stack size to %zu bytes failed: %s\n", stack_size, cudaGetErrorString(_e)); fflush(stdout);}
+     else {printf("[GPU] CUDA thread stack size %zu bytes (requested %zu)\n", stack_held, stack_size); fflush(stdout);}}
 #elif defined(__HIPCC__)
     {size_t stack_size = 65536;
      hipError_t _e = hipDeviceSetLimit(hipLimitStackSize, stack_size);
@@ -2917,7 +3271,58 @@ void gizmo_kokkos_initialize(int argc, char *argv[]) {
      else {printf("[GPU] HIP thread stack size set to %zu bytes\n", stack_size); fflush(stdout);}}
 #endif
 }
-void gizmo_kokkos_finalize(void) { Kokkos::finalize(); }
+/* Free and total memory of this rank's device, as the runtime reports them.  Returns 1 when it reports them;
+   0 when there is no separate device or the query fails, which callers read as unknown.  Advisory: ranks
+   sharing a device can allocate between this query and their own use of the memory. */
+int gizmo_gpu_device_memory(size_t *free_bytes, size_t *total_bytes)
+{
+#if defined(__CUDACC__)
+    return (cudaMemGetInfo(free_bytes, total_bytes) == cudaSuccess) ? 1 : 0;
+#elif defined(__HIPCC__)
+    return (hipMemGetInfo(free_bytes, total_bytes) == hipSuccess) ? 1 : 0;
+#else
+    (void) free_bytes; (void) total_bytes;
+    return 0;
+#endif
+}
+void gizmo_kokkos_finalize(void)
+{
+    /* Persistent device-side state is handed back before Kokkos is torn down;
+       finalizing with allocations still tracked is what this ordering avoids.
+       This is the single chokepoint every shutdown path already routes through. */
+#ifdef OUTPUT_TIMING_BREAKDOWN
+    timing_breakdown_release();   /* its callbacks off and its timing events destroyed first */
+#endif
+    gx_touched_set_release();
+    gx_mode_d_staging_release();
+    nlr_mode_d_packet_workspace_release();
+    gx_top_leaf_map_release();
+    gx_motion_target_release();
+    sidx_raise_workspace_release();
+    gpu_node_dirty_release();
+    gpu_gravtree_tables_release();
+    force_tree_release_retained();
+    particle_staging_pool_release();
+    gpu_drift_workspace_release();
+    gpu_force_update_release();
+    domain_sumcost_release();
+#if defined(COOLING) && !defined(COOLING_SOLVE_IN_HOST_LIBRARY)
+    cooling_gpu_buffers_release();
+#endif
+#ifdef GALSF_FB_MECHANICAL
+    mechfb_release_touched_tracker();
+#endif
+#ifdef GALSF_FB_FIRE_RT_LOCALRP
+    radfb_rp_release_persistent_buffers();
+#endif
+    gpu_topology_build_release();
+    gizmo_gpu_copy_staging_release();
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    hermite_ghost_table_release();
+    let_foreign_leaf_id_release();
+#endif
+    Kokkos::finalize();
+}
 /* Best-effort drain of in-flight device work. Used by the reviewed hard-abort
  * path (core/run.cc) to quiesce the GPU before MPI_Abort, reducing (not
  * eliminating) the Vista CG-stuck wedge risk. Guarded so it is safe to call
@@ -2939,6 +3344,7 @@ static std::vector<struct global_data_all_processes *> &gizmo_all_device_mirror_
 }
 extern "C" void gizmo_register_all_device_mirror(struct global_data_all_processes *m)
 {
+    if(!m) return;  /* HIP: ignore a pre-managed-init NULL &AllDeviceMirror capture */
     auto &reg = gizmo_all_device_mirror_registry();
     for(auto *x : reg) { if(x == m) return; }
     reg.push_back(m);
@@ -2949,14 +3355,26 @@ extern "C" void gizmo_register_all_device_mirror(struct global_data_all_processe
    copies: leading fence drains any in-flight kernels reading mirrors,
    trailing fence publishes new values to subsequent launches. On
    host-only Kokkos backends there is no mirror; the function reduces
-   to the dilation-factor refresh + fences. */
+   to the fences. */
 void gizmo_gpu_sync_all(void) {
-    refresh_timestep_dilation_factors_for_gpu();
     Kokkos::fence();
 #if defined(GIZMO_GPU_COMPILER)
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
     auto &reg = gizmo_all_device_mirror_registry();
-    for(auto *m : reg) { *m = *host_all; }
+    for(auto *m : reg) { if(m) *m = *host_all; }  /* skip any residual NULL (HIP pre-init capture) */
 #endif
     Kokkos::fence();
 }
+
+#ifndef COOLING
+/* Builds without the tables still need this symbol, so that code taking a view
+   reads the same in every configuration and no call site has to ask which one
+   it is in. The view is empty; the physics that would consult it is compiled
+   out alongside the tables. A CHIMES build is NOT one of these: it still
+   compiles the definition above, whose body is what the CHIMES gate empties. */
+struct PhysicsTablesView gizmo_physics_tables_view(void)
+{
+    struct PhysicsTablesView view = {};
+    return view;
+}
+#endif

@@ -26,6 +26,7 @@
 #include <hdf5.h>
 #include "../../declarations/allvars.h"
 #include "../../core/proto.h"
+#include "../../core/wakeup_sidecar.h"
 #include "../../domain/domain.h"
 
 
@@ -52,6 +53,28 @@ static struct subfind_id_list
 static int Nids;
 
 
+/* The tree over every local particle.  Group finding decomposed the domain before it started
+ * (fof_fof), so each particle sits in a top-leaf its own rank owns and the build has nothing to ask
+ * of its caller; a request to restore ownership or to re-decompose means that contract was broken,
+ * and SUBFIND cannot repair it here, where group finding's allocations sit on top of the domain's. */
+static void subfind_build_whole_tree(const char *what_for)
+{
+  const int status = force_treebuild(NumPart, NULL);
+  if(status >= 0) {return;}
+  if(ThisTask == 0)
+    {
+      printf("SUBFIND (tree for %s): the whole-tree build returned %s (%d).\n", what_for,
+             status == FORCE_TREE_NEEDS_OWNERSHIP_RESTORE ? "FORCE_TREE_NEEDS_OWNERSHIP_RESTORE: particles sit in top-leaves other ranks own" :
+             status == FORCE_TREE_NEEDS_DOMAIN_REBUILD ? "FORCE_TREE_NEEDS_DOMAIN_REBUILD: particles lie outside the extent the domain was built on" :
+             "a failed build", status);
+      fflush(stdout);
+    }
+  endrun(91569);
+  /* Stop here: nothing after this has a tree to walk.  Every negative status is decided by a
+     reduction inside the build, so every rank arrives together. */
+  gizmo_exit_bad_stop_if_requested("subfind:whole_tree_build");
+}
+
 void subfind(int num)
 {
 #if defined(FOF_DENSITY_SPLIT_TYPES)
@@ -66,7 +89,8 @@ void subfind(int num)
 
 #ifdef FOF_DENSITY_SPLIT_TYPES
   struct unbind_data *d;
-  int j, n, count[6], countall[6];
+  int j, n;
+  long long count[6], countall[6];   /* countall is summed over ranks */
 #endif
 
   if(ThisTask == 0)
@@ -82,7 +106,7 @@ void subfind(int num)
   for(i = 0; i < NumPart; i++)
     count[P[i].Type]++;
 
-  MPI_Allreduce(count, countall, 6, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(count, countall, 6, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
 
   /* do first loop: basically just defining the rkern for different species */
   for(j = 0; j < 6; j++)
@@ -91,7 +115,7 @@ void subfind(int num)
 	{
 	  //if(j == 5) {countall[j] = 0;}	/* this will prevent that the sink particles are treated separately */
 
-	  force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPart);
+	  force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPartExpandable);
 
 	  if(countall[j] > All.DesLinkNgb)
 	    {
@@ -103,9 +127,9 @@ void subfind(int num)
 
 	      t0 = my_second();
 	      if(ThisTask == 0)
-		printf("Tree construction for species %d (%d).\n", j, countall[j]);
+		printf("Tree construction for species %d (%lld).\n", j, countall[j]);
 
-	      CPU_Step[CPU_FOF] += measure_time();
+	      cpu_charge(CPU_FOF, measure_time());
 
 	      force_treebuild(count[j], d);
 
@@ -121,9 +145,9 @@ void subfind(int num)
 	      if(ThisTask == 0)
 		printf("Tree construction.\n");
 
-	      CPU_Step[CPU_FOF] += measure_time();
+	      cpu_charge(CPU_FOF, measure_time());
 
-	      force_treebuild(NumPart, NULL);
+	      subfind_build_whole_tree("split-type densities");
 
 	      t1 = my_second();
 	      if(ThisTask == 0)
@@ -154,7 +178,7 @@ void subfind(int num)
     {
       if((1 << j) & (FOF_DENSITY_SPLIT_TYPES))
 	{
-	  force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPart);
+	  force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPartExpandable);
 
 	  /* build index list of particles of selectes species */
 	  d = (struct unbind_data *) mymalloc("	  d", count[j] * sizeof(struct unbind_data));
@@ -164,9 +188,9 @@ void subfind(int num)
 
 	  t0 = my_second();
 	  if(ThisTask == 0)
-	    printf("Tree construction for species %d (%d).\n", j, countall[j]);
+	    printf("Tree construction for species %d (%lld).\n", j, countall[j]);
 
-	  CPU_Step[CPU_FOF] += measure_time();
+	  cpu_charge(CPU_FOF, measure_time());
 
 	  force_treebuild(count[j], d);
 
@@ -216,15 +240,15 @@ void subfind(int num)
 
     }
 #else
-  force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPart);
+  force_treeallocate((int) (All.TreeAllocFactor * All.MaxPart) + NTopnodes, All.MaxPartExpandable);
 
   t0 = my_second();
   if(ThisTask == 0)
     printf("Tree construction.\n");
 
-  CPU_Step[CPU_FOF] += measure_time();
+  cpu_charge(CPU_FOF, measure_time());
 
-  force_treebuild(NumPart, NULL);
+  subfind_build_whole_tree("dark matter densities");
 
   t1 = my_second();
   if(ThisTask == 0)
@@ -343,6 +367,7 @@ void subfind(int num)
 
   t0 = my_second();
   qsort(P, NumPart, sizeof(struct particle_data), subfind_compare_P_GrNr_DM_Density);
+  wakeup_sidecar_invalidate();   /* P[] reordered in place → rebuild WakeupDirty from P[] next scan */
   t1 = my_second();
   if(ThisTask == 0)
     printf("sort of local particles()() took %g sec\n", timediff(t0, t1));
@@ -390,6 +415,7 @@ void subfind(int num)
   /* bringing back particles in original positions, such that gas particles are aligned */
   t0 = my_second();
   qsort(P, NumPart, sizeof(struct particle_data), subfind_compare_P_origindex);
+  wakeup_sidecar_invalidate();   /* P[] reordered in place → rebuild WakeupDirty from P[] next scan */
   t1 = my_second();
   if(ThisTask == 0)
     printf("unsorting of local particles()() took %g sec\n", timediff(t0, t1));
@@ -399,9 +425,10 @@ void subfind(int num)
 
   /* now determine the remaining spherical overdensity values for the non-local groups */
 
-  domain_free_trick();
+  /* GrNr is -1 here, so this is whole-system work and keeps the outer sizing. */
+  domain_free_trick(All.DomainSegmentsPerRank);
 
-  CPU_Step[CPU_FOF] += measure_time();
+  cpu_charge(CPU_FOF, measure_time());
 
 
 #ifdef FOF_DENSITY_SPLIT_TYPES
@@ -427,9 +454,9 @@ void subfind(int num)
   if(ThisTask == 0)
     printf("subfind_exchange() (for return to original CPU)  took %g sec\n", timediff(t0, t1));
 
-  domain_Decomposition(1, 0, 0);
+  domain_Decomposition(1, 0, 0, 0);
 
-  force_treebuild(NumPart, NULL);
+  subfind_build_whole_tree("spherical overdensities");
 
 
   /* compute spherical overdensities for FOF groups */
@@ -467,7 +494,7 @@ void subfind(int num)
 
   myfree(SubGroup);
 
-  CPU_Step[CPU_FOF] += measure_time();
+  cpu_charge(CPU_FOF, measure_time());
 }
 
 
@@ -554,10 +581,6 @@ void subfind_save_final(int num)
   for(i = 0; i < Ngroups; i++)
     Group[i].FirstSub += Send_offset[ThisTask];
 
-
-  MPI_Allgather(&Nids, 1, MPI_INT, Send_count, 1, MPI_INT, MPI_COMM_WORLD);
-  for(j = 1, Send_offset[0] = 0; j < NTask; j++)
-    Send_offset[j] = Send_offset[j - 1] + Send_count[j - 1];
 
   if(ThisTask == 0)
     {
@@ -1001,13 +1024,16 @@ int get_datatype_in_sub(enum siofields blocknr)
       typekey = 2;		/* native long long */
       break;
 
-    case SIO_GLEN:
     case SIO_GOFF:
+    case SIO_SOFF:
+      typekey = 2;		/* native long long: offsets into the global ID list */
+      break;
+
+    case SIO_GLEN:
     case SIO_NCON:
     case SIO_NSUB:
     case SIO_FSUB:
     case SIO_SLEN:
-    case SIO_SOFF:
     case SIO_PFOF:
     case SIO_GRNR:
     case SIO_PTYP:
@@ -1093,6 +1119,7 @@ void subfind_save_local_catalogue(int num)
   MyOutputFloat *fp;
   int *fp_int, nwrite, ndim, bytes_per_blockelement, bnr, type, datatype, bytes;
   MyIDType *fp_id;
+  long long *fp_ll;
   enum siofields blocknr;
   unsigned int blksize;
 
@@ -1181,7 +1208,8 @@ void subfind_save_local_catalogue(int num)
     }
   if(All.SnapFormat == 3)
     {
-      write_header_attributes_in_hdf5(hdf5_headergrp);
+      const long long npart_this_file[6] = {Ngroups, Nsubgroups, Nids, 0, 0, 0};
+      write_header_attributes_in_hdf5(hdf5_headergrp, npart_this_file);
     }
   else
     {
@@ -1385,6 +1413,7 @@ void subfind_save_local_catalogue(int num)
 	  fp = (MyOutputFloat *) IOBuffer;
 	  fp_int = (int *) IOBuffer;
 	  fp_id = (MyIDType *) IOBuffer;
+	  fp_ll = (long long *) IOBuffer;
 
 	  switch (blocknr)
 	    {
@@ -1394,7 +1423,7 @@ void subfind_save_local_catalogue(int num)
 	      break;
 	    case SIO_GOFF:
 	      for(i = 0; i < nwrite; i++)
-		fp_int[i] = Group[i].Offset;
+		fp_ll[i] = Group[i].Offset;
 	      break;
 	    case SIO_MTOT:
 	      for(i = 0; i < nwrite; i++)
@@ -1446,7 +1475,7 @@ void subfind_save_local_catalogue(int num)
 	      for(i = 0; i < nwrite; i++) fp_int[i] = SubGroup[i].Len;
 	      break;
 	    case SIO_SOFF:
-	      for(i = 0; i < nwrite; i++) fp_int[i] = SubGroup[i].Offset;
+	      for(i = 0; i < nwrite; i++) fp_ll[i] = SubGroup[i].Offset;
 	      break;
 	    case SIO_PFOF:
 	      for(i = 0; i < nwrite; i++) fp_int[i] = SubGroup[i].SubParent;

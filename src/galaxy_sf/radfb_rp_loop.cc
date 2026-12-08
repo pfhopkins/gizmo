@@ -2,7 +2,7 @@
  *
  * Inline pair body (radfb_rp_pair_kick), structs, and KOKKOS_INLINE_FUNCTION
  * hooks live in radfb_rp_loop.h so they inline from device kernels (Mode A)
- * and host walkers (Mode B / Brute oracle). This translation unit holds
+ * and host walkers (Mode B). This translation unit holds
  * host-only hooks: is_active (defensive cosmo-aware Type filter), per-active
  * radius, per-call scalars capture (NlrCommonScalars + host-precomputed unit
  * factors via nlr_host_all_ptr), populate/cleanup_device_context (UVM staging
@@ -10,13 +10,9 @@
  * + ctx.iter_index_snapshot — THE single source of truth for iter-gated
  * writeback), apply_active_writeback (source-side jet_momentum_used decrement
  * under STELLAREVOLUTION>2), merge_accum (sum wt_sum + sum jet_momentum_used),
- * after_iter (iter-0 writes ctx.scratch.wt_sum = accum.wt_sum, returns
- * Converged/NeedsMore; iter-1 always Converged — no P/CellP writes, oracle-
- * safe), and after_iter_global (post-iter staging hook, NO physics-side
- * writes; bridges drv.scratch_uvm[sg][slot].wt_sum into
- * drv.ctx.per_active_local[slot].wt_sum and drv.scratch_oracle_uvm[sg][slot].wt_sum
- * into drv.ctx_oracle.per_active_local[slot].wt_sum, then Kokkos::fence(),
- * so iter-1's device kernels read the staged denominator).
+ * and after_iter (iter 0 stages accum.wt_sum / wt_area into the source's own
+ * entry of ctx.per_active_local, which iter 1's kernels read, and returns
+ * Converged/NeedsMore; iter 1 always Converged — no P/CellP writes).
  *
  * Also holds: ghost-writeback bundle (PARTICLE_ADD_VEC3 on Vel/dp +
  * GAS_ADD_VEC3 on VelPred — new generic op landed for this port), and the
@@ -28,8 +24,7 @@
  * NOT called via Spec::is_active because is_active is a bool predicate and
  * the gate produces per-source LocalIn + search-radius payload).
  *
- * Phase 4 / Wave 3 / radfb_local. Written by Phil Hopkins
- * (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
 #include <mpi.h>
@@ -71,11 +66,7 @@ bool RadFBRPSpec::is_active(int i)
      * the canonical out-of-line accessor is retained as explicit-intent
      * documentation. */
     const struct global_data_all_processes *HostAll = gizmo_host_all_ptr();
-    if (HostAll->ComovingIntegrationOn) {
-        if (P[i].Type != 4) return false;
-    } else {
-        if (P[i].Type < 2 || P[i].Type > 4) return false;
-    }
+    if (!is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) return false; // stellar-candidate type (see proto.h)
     if (P[i].Mass <= 0 || !isfinite((double)P[i].Mass)) return false;
     if (P[i].KernelRadius <= 0) return false;
     if (P[i].DensityAroundParticle <= 0) return false;
@@ -102,9 +93,8 @@ double RadFBRPSpec::search_radius(const neighbor_loop_args& args,
  * accessor (feedback_all_dev_trap_host_side rule). Pair kernel reads NO
  * All.* / UNIT_* macros directly — all such reads route through scalars.
  * (NOTE: rt_kappa, called from inside the pair body, retains its own
- * legacy All.* reach. That is documented + tracked in
- * OPEN_rt_kappa_per_cell_cache.md and is NOT a regression — matches
- * legacy radfb_local_gpu.cc behavior.) */
+ * legacy All.* reach. That is NOT a regression — matches legacy
+ * radfb_local_gpu.cc behavior.) */
 RadFBRPCallScalars radfb_rp_build_call_scalars(void)
 {
     const struct global_data_all_processes *h = nlr_host_all_ptr();
@@ -137,15 +127,28 @@ RadFBRPSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
  * DEVICE-CONTEXT LIFECYCLE
  *
  * populate allocates a UVM array of RadFBRPLocalIn[N] and copies in from
- * args.aux->host_locals. cleanup frees it. The runner separately calls
- * populate for drv.ctx AND drv.ctx_oracle — each gets its own UVM buffer
- * (oracle-safe per Phase 4.B.0 step 2c.4 P1).
+ * args.aux->host_locals. cleanup frees it.
  * ========================================================================== */
+
+/* Persistent grow-only SharedSpace staging buffer up to an explicit retention cap (4 MiB):
+ * avoids per-step hipMallocManaged/hipFree churn on tiny/medium steps without parking
+ * large-step peaks permanently. Calls above the cap allocate/free per call. */
+static const size_t    RADFB_RP_LOCAL_RETAIN_MAX_BYTES = 4ULL * 1024ULL * 1024ULL;
+static RadFBRPLocalIn *s_radfb_local_in = nullptr;
+static int             s_radfb_local_in_cap = 0;
+
+void radfb_rp_release_persistent_buffers(void)
+{
+    if (s_radfb_local_in) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
+        s_radfb_local_in = nullptr;
+    }
+    s_radfb_local_in_cap = 0;
+}
 
 void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
                                            DeviceContext& ctx)
 {
-    ctx.oracle_dry_run       = false;
     ctx.iter_index_snapshot  = 0;     /* will be refreshed by reset_per_iter on every iter */
 
     Aux *aux = nlr_aux<RadFBRPSpec>(args);
@@ -154,39 +157,68 @@ void RadFBRPSpec::populate_device_context(const neighbor_loop_args& args,
         ctx.per_active_local = nullptr;
         return;
     }
-    RadFBRPLocalIn *uvm = (RadFBRPLocalIn *)
-        Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(N * sizeof(RadFBRPLocalIn));
-    std::memcpy(uvm, aux->host_locals, N * sizeof(RadFBRPLocalIn));
+    const size_t need_bytes = (size_t) N * sizeof(RadFBRPLocalIn);
+    RadFBRPLocalIn *uvm = nullptr;
+    if (need_bytes <= RADFB_RP_LOCAL_RETAIN_MAX_BYTES) {
+        if (N > s_radfb_local_in_cap || !s_radfb_local_in) {
+            if (s_radfb_local_in) {
+                Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_radfb_local_in);
+                s_radfb_local_in = nullptr;
+                s_radfb_local_in_cap = 0;
+            }
+            const int max_retain = (int)(RADFB_RP_LOCAL_RETAIN_MAX_BYTES / sizeof(RadFBRPLocalIn));
+            int new_cap = (N < 256) ? 256 : N;
+            if (new_cap > max_retain) {new_cap = N;}
+            uvm = (RadFBRPLocalIn *) gizmo_gpu_alloc_shared((size_t) new_cap * sizeof(RadFBRPLocalIn), NULL);
+            if(!uvm && new_cap > N) {
+                new_cap = N;
+                uvm = (RadFBRPLocalIn *) gizmo_gpu_alloc_shared(need_bytes, NULL);
+            }
+            if(uvm) {
+                s_radfb_local_in = uvm;
+                s_radfb_local_in_cap = new_cap;
+            }
+        } else {
+            uvm = s_radfb_local_in;
+        }
+    } else {
+        uvm = (RadFBRPLocalIn *) gizmo_gpu_alloc_shared(need_bytes, NULL);
+    }
+    if(!uvm) {
+        ctx.per_active_local = nullptr;
+        ctx.populate_failed = 1;
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "radiation-pressure feedback: could not stage %d active sources (%.1f MB); "
+                 "no momentum is deposited",
+                 N, (double) need_bytes / (1024.0 * 1024.0));
+        gizmo_request_controlled_stop(7728, msg, __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    std::memcpy(uvm, aux->host_locals, need_bytes);
     /* wt_sum field starts at 0 (carried through from radfb_rp_local_fill).
-     * iter-0 device kernel accumulates into accum.wt_sum; iter-0 after_iter
-     * stashes that into ctx.scratch.wt_sum; iter-0 after_iter_global bridges
-     * scratch→loc.wt_sum before iter-1 dispatches. */
+     * iter-0 kernels accumulate into accum.wt_sum; iter-0 after_iter stages
+     * it into the source's own entry here before iter 1 dispatches. */
     ctx.per_active_local = uvm;
 }
 
 void RadFBRPSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                           DeviceContext& ctx)
 {
-    if (ctx.per_active_local) {
+    if (ctx.per_active_local && ctx.per_active_local != s_radfb_local_in) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.per_active_local);
-        ctx.per_active_local = nullptr;
     }
+    ctx.per_active_local = nullptr;
 }
 
 /* ============================================================================
  * PER-ITER RESET — THE single source of truth for iter-gated writeback.
  *
  * Set BEFORE any rank can enter a detector/writeback hook (runner ordering
- * guarantee at mesh/neighbor_loop_runner.cc:4038-4058). Called separately
- * for drv.ctx and drv.ctx_oracle; each ctx gets its own iter_index_snapshot
- * mirror. Aux::iter_index is shared (one Aux per call); since reset for
- * production fires before oracle reset in the runner, the Aux value reflects
- * whichever ctx was reset most recently — but since iter_index is identical
- * for both ctxs at any given outer iter, this is consistent.
+ * guarantee in the runner's iterative driver). Aux::iter_index is shared
+ * (one Aux per call) and mirrors ctx.iter_index_snapshot.
  *
- * NO data staging here — that happens in after_iter_global of the PREVIOUS
- * iter (which bridges from drv.scratch_uvm / drv.scratch_oracle_uvm into
- * the corresponding ctx's per_active_local).
+ * NO data staging here — iteration 0's after_iter stages the weights.
  * ========================================================================== */
 
 void RadFBRPSpec::reset_per_iter_device_context(
@@ -203,14 +235,11 @@ void RadFBRPSpec::reset_per_iter_device_context(
 }
 
 /* ============================================================================
- * AFTER_ITER — writes ctx.scratch.wt_sum on iter 0 (the only allowed write —
- * scratch IS the runner's per-active iterative state; no P/CellP/source-side
- * writes; oracle-safe per mechfb r5+r6+r7).
+ * AFTER_ITER — the only write is the source's own entry of per_active_local
+ * (no P/CellP/source-side writes).
  *
- * iter 0: stash accum.wt_sum into ctx.scratch.wt_sum (runner pass-specific:
- *         production after_iter writes drv.scratch_uvm[sg][slot]; oracle
- *         after_iter writes drv.scratch_oracle_uvm[sg][slot]; both bridged
- *         into their respective ctx.per_active_local in after_iter_global).
+ * iter 0: stage accum.wt_sum / wt_area into ctx.per_active_local[call slot],
+ *         read by iter 1's kernels as the kick denominator.
  *         Return NeedsMore if wt_sum > 0; Converged otherwise (source had
  *         no valid neighbors → skip iter 1).
  * iter 1: Converged (always; no third iter).
@@ -219,92 +248,9 @@ void RadFBRPSpec::reset_per_iter_device_context(
 IterResult RadFBRPSpec::after_iter(const AfterIterContext<RadFBRPSpec>& ctx,
                                     const AccumData& accum)
 {
-    if (ctx.iter_index == 0) {
-        ctx.scratch.wt_sum = accum.wt_sum;
-        if (accum.wt_sum <= 0) {
-            return IterResult{IterStatus::Converged, ctx.h_search_current};
-        }
-        return IterResult{IterStatus::NeedsMore, ctx.h_search_current};
-    }
-    /* iter >= 1 — kicks applied; we're done. */
-    return IterResult{IterStatus::Converged, ctx.h_search_current};
+    return after_iter_body(ctx.iter_index, ctx.h_search_current, ctx.device_ctx.per_active_local, ctx.call_slot, accum);
 }
 
-/* ============================================================================
- * AFTER_ITER_GLOBAL — post-iter staging hook. NO physics-side writes.
- *
- * Mutates per_active_local UVM buffers on both drv.ctx and drv.ctx_oracle
- * (the runner allocates them independently per 2c.4 P1). Does NOT touch
- * P[i], CellP[i], or any source/neighbor physics state — this is pure
- * iter-to-iter scalar bridging through the runner's intended per-active
- * iterative state (IterScratch → per_active_local).
- *
- * Fires once per iter on production (post both after_iter loops + compare;
- * mesh/neighbor_loop_runner.cc:4314-4316). For iter 0 only, copies
- * IterScratch.wt_sum (set by after_iter — production: drv.scratch_uvm[sg];
- * oracle: drv.scratch_oracle_uvm[sg]) into the corresponding ctx's
- * per_active_local[slot].wt_sum so iter-1's device kernel reads the staged
- * denominator.
- *
- * Reading from scratch_uvm (the runner's intended per-active iter-state)
- * rather than directly from accum_uvm is the more stable contract — if the
- * runner later changes when/whether accum_uvm is zeroed between hooks,
- * this hook still works. accum.wt_sum was already routed into scratch by
- * after_iter (which is the hook with both accum AND scratch in scope).
- *
- * drv is const-ref. per_active_local-pointee mutation is legal through the
- * const pointer (pointer itself is fixed; pointed-to UVM buffer writable).
- * Same idiom as mechfb_loop.cc::after_iter_global.
- *
- * Kokkos::fence() AFTER host writes — required for SharedSpace/UVM ordering
- * before iter-1's device dispatch reads the staged values.
- *
- * No-op for iter >= 1 (no iter-2 to stage for).
- * ========================================================================== */
-
-void RadFBRPSpec::after_iter_global(const neighbor_loop_args& args,
-                                     const NlrIterDriver<RadFBRPSpec>& drv)
-{
-    (void)args;
-    if (drv.iter_index != 0) return;
-    if (drv.args.num_subgroups < 1) return;
-    const int sg = 0;
-    const NlrSubgroup& subgroup = drv.args.subgroups[sg];
-    const int N = subgroup.num_active_local;
-    if (N <= 0) return;
-
-    bool wrote_any = false;
-
-    /* Bridge production: drv.scratch_uvm[sg][slot].wt_sum
-     *                 → drv.ctx.per_active_local[slot].wt_sum */
-    if (drv.ctx.per_active_local != nullptr
-        && (int)drv.scratch_uvm.size() > sg
-        && drv.scratch_uvm[sg] != nullptr) {
-        for (int slot = 0; slot < N; slot++) {
-            drv.ctx.per_active_local[slot].wt_sum =
-                drv.scratch_uvm[sg][slot].wt_sum;
-        }
-        wrote_any = true;
-    }
-
-    /* Bridge oracle: drv.scratch_oracle_uvm[sg][slot].wt_sum
-     *             → drv.ctx_oracle.per_active_local[slot].wt_sum.
-     * Oracle context has its own scratch trajectory (drv.scratch_oracle_uvm)
-     * and its own per_active_local — bridging must be done independently. */
-    if (drv.ctx_oracle_initialized
-        && drv.ctx_oracle.per_active_local != nullptr
-        && (int)drv.scratch_oracle_uvm.size() > sg
-        && drv.scratch_oracle_uvm[sg] != nullptr) {
-        for (int slot = 0; slot < N; slot++) {
-            drv.ctx_oracle.per_active_local[slot].wt_sum =
-                drv.scratch_oracle_uvm[sg][slot].wt_sum;
-        }
-        wrote_any = true;
-    }
-
-    /* Fence host writes to UVM before iter-1's device dispatch reads them. */
-    if (wrote_any) Kokkos::fence();
-}
 
 /* ============================================================================
  * SOURCE-SIDE HOST WRITEBACK
@@ -320,10 +266,29 @@ void RadFBRPSpec::after_iter_global(const neighbor_loop_args& args,
  * canonical target). active_slot unused.
  * ========================================================================== */
 
+/* Running totals for the MomWinds.txt log, gathered over one call. The
+ * per-source half is filled by the gate loop in
+ * radiation_pressure_winds_consolidated; the per-cell half is drained out of
+ * each source's accumulator in apply_active_writeback below, which the runner
+ * calls once per active source after the kicks have landed. Reset at the top
+ * of every call. */
+static double radfb_rp_log_n_checked   = 0;
+static double radfb_rp_log_mom_supply  = 0;
+static double radfb_rp_log_sum_radius  = 0;
+static double radfb_rp_log_n_touched   = 0;
+static double radfb_rp_log_mom_coupled = 0;
+static double radfb_rp_log_sum_v_kick  = 0;
+static double radfb_rp_log_sum_taufac  = 0;
+
 void RadFBRPSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
                                           int /*active_slot*/, int i,
                                           const AccumData& accum)
 {
+    radfb_rp_log_n_touched   += accum.n_touched;
+    radfb_rp_log_mom_coupled += accum.mom_coupled;
+    radfb_rp_log_sum_v_kick  += accum.sum_v_kick;
+    radfb_rp_log_sum_taufac  += accum.sum_taufac;
+
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
     if (P[i].NewStar_Momentum_For_JetFeedback > 0
         && accum.jet_momentum_used > 0) {
@@ -346,25 +311,15 @@ void RadFBRPSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
  * jet_momentum_used : additive across peer accumulators (iter-1 reduce).
  * ========================================================================== */
 
-void RadFBRPSpec::merge_accum(AccumData& local_accum, const AccumData& peer_accum)
-{
-#define ACCUM_ADD(field)  local_accum.field += peer_accum.field;
-    ACCUM_ADD(wt_sum)
-    ACCUM_ADD(jet_momentum_used)
-#undef ACCUM_ADD
-}
 
 /* ============================================================================
  * HOST STOCHASTIC GATE (SSOT) — toplevel calls this per active source pre-
  * runner. Returns 1 if the source passes the gate (fills *loc + *radius);
  * 0 if it doesn't fire this step (skip — not added to runner active list).
  *
- * Ported verbatim from radfb_local_gpu.cc::radfb_rp_local_fill (legacy
- * `static` helper, now public). RNG draw inside the gate retains the
- * legacy single-rank ordering (`get_random_number(P[i].ID + ThisTask + i + 2)`)
- * — that's a source-level stochastic acceptance, NOT a per-pair RNG, so
- * the runner's order-independent per-pair RNG shift (RADFBRP_RNG_SHIFT in
- * radfb_rp_loop.h) doesn't apply here.
+ * The gate's random number is one draw per source per step, keyed on the
+ * source and the current time -- a source-level acceptance, separate from
+ * the per-pair draw in radfb_rp_loop.h.
  * ========================================================================== */
 
 int radfb_rp_local_fill(int i,
@@ -391,17 +346,14 @@ int radfb_rp_local_fill(int i,
     const double unit_density_in_nhcgs = unit_density_in_cgs / PROTONMASS_CGS;
 
     /* type / mass / age guards — cosmo-aware */
-    if (P_host[i].Type != 4) {
-        if (!(!HostAll->ComovingIntegrationOn
-              && (P_host[i].Type == 2 || P_host[i].Type == 3))) return 0;
-    }
+    if (!is_galsf_stellar_candidate_type(P_host[i].Type, HostAll->ComovingIntegrationOn)) return 0; // stellar-candidate type (see proto.h)
     if (P_host[i].Mass <= 0 || !isfinite((double)P_host[i].Mass)) return 0;
     if (P_host[i].DensityAroundParticle <= 0) return 0;
 
     double star_age = evaluate_stellar_age_Gyr(i);
     if (star_age >= radfb_rp_age_threshold_value()) return 0;
 
-    double dt = get_particle_feedback_timestep_in_physical(i);
+    double dt = get_particle_feedback_timestep_in_physical(i, P);
     if (dt <= 0 || !isfinite(dt)) return 0;
 
     /* luminosity */
@@ -414,14 +366,33 @@ int radfb_rp_local_fill(int i,
                      * (dt * unit_time_in_cgs) / C_LIGHT_CGS;
     dE_over_c /= (unit_mass_in_cgs * unit_vel_in_cgs);
 
-    /* search radius */
+    /* Radius over which this star hands its momentum to the gas around it.
+     *
+     * This is a local pass only: whatever is not absorbed here is carried by
+     * the long-range radiation pressure terms in the gravity tree, so erring
+     * small costs little, while erring large costs a great deal of work for
+     * momentum that would have been delivered anyway.
+     *
+     * The base of two kernel radii holds of order two hundred gas cells at the
+     * usual neighbour number, which is about as much as a crude sub-grid
+     * estimate can justify. It opens out only where the gas is thick enough to
+     * its own infrared re-radiation for multiple scattering to reach further,
+     * which at these resolutions is rare. The ceiling stops a runaway; the
+     * floor only guards against a star whose kernel radius is degenerate.
+     *
+     * Historical note, since it caused real trouble: this radius was once the
+     * LIMIT on an iterative search that started at the star's own kernel and
+     * grew until it bracketed ten to a few hundred cells. It was padded
+     * heavily on purpose so it would not throttle that search. It is now the
+     * search radius itself, so the padding is no longer free and the old
+     * values are not appropriate to it. */
     double rho_phys = P_host[i].DensityAroundParticle * HostAll->cf_a3inv;
     double h_phys   = P_host[i].KernelRadius * HostAll->cf_atime;
-    double RtauMax  = P_host[i].KernelRadius
-                    * (5.0 + 2.0 * rt_kappa(i, RT_FREQ_BIN_FIRE_UV, P_host, CellP_host)
-                       * P_host[i].KernelRadius * P_host[i].DensityAroundParticle * HostAll->cf_a2inv);
-    RtauMax = DMAX(1.0 / (unit_length_in_kpc * HostAll->cf_atime),
-                   DMIN(10.0 / (unit_length_in_kpc * HostAll->cf_atime), RtauMax));
+    double tau_IR   = rt_kappa(i, RT_FREQ_BIN_FIRE_IR, P_host, CellP_host)
+                    * rho_phys * h_phys;
+    double RtauMax  = P_host[i].KernelRadius * (2.0 + tau_IR);
+    RtauMax = DMAX(1.0e-3 / (unit_length_in_kpc * HostAll->cf_atime),
+                   DMIN(1.0 / (unit_length_in_kpc * HostAll->cf_atime), RtauMax));
 
     /* stochastic gate */
     double v_wind_threshold = 15.0 / unit_vel_in_kms;
@@ -429,8 +400,6 @@ int radfb_rp_local_fill(int i,
     v_wind_threshold = 0.2 / unit_vel_in_kms;
 #endif
     double delta_v = v_wind_threshold;
-    double tau_IR  = rt_kappa(i, RT_FREQ_BIN_FIRE_IR, P_host, CellP_host)
-                   * rho_phys * h_phys;
     double dv_guess = (dE_over_c / P_host[i].Mass) * (1.0 + tau_IR);
     double prob = dv_guess / delta_v * 2000.0;
 
@@ -451,17 +420,20 @@ int radfb_rp_local_fill(int i,
     if (prob < 1.0 && prob > 0) dE_over_c /= prob;
 #endif
 
-    double p_random = get_random_number(P_host[i].ID + ThisTask + i + 2);
+    static constexpr uint64_t RP_SOURCE_GATE_RNG_SALT = gizmo_loop_rng_salt("radiation_pressure_source_gate");
+    double p_random = gizmo_gpu_rand_double(gizmo_rng_particle_event_key(P_host[i]), gizmo_rng_event_counter(RP_SOURCE_GATE_RNG_SALT, (uint64_t)HostAll->Ti_Current, 0));
     if (p_random > prob) return 0;     /* doesn't fire this step */
 
     /* fill struct */
     loc->Pos          = P_host[i].Pos;
     loc->KernelRadius = (MyFloat)RtauMax;
+    loc->SourceKernelRadius = (MyFloat)P_host[i].KernelRadius;
     loc->dE_over_c    = (MyFloat)dE_over_c;
     loc->f_lum_ion    = (MyFloat)f_lum_ion;
-    loc->ID           = P_host[i].ID;
-    loc->wt_sum       = 0;                /* zero at iter-0 entry; filled by
-                                           * after_iter_global before iter 1 */
+    loc->rng_key      = gizmo_rng_particle_event_key(P_host[i]);
+    loc->wt_sum       = 0;
+    loc->wt_area      = 0;                /* zero at iter-0 entry; filled by
+                                           * iteration 0's after_iter before iter 1 */
 #if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2)
     loc->delta_v_imparted_rp = (MyFloat)delta_v;
 #endif
@@ -543,25 +515,6 @@ void RadFBRPSpec::ghost_writeback_end(const neighbor_loop_args& args,
 }
 
 /* ============================================================================
- * DIAGNOSTICS — env-gated.
- * compare_accum: per-iter byte-walk. Iter 0 cares about wt_sum; iter 1
- * cares about jet_momentum_used. Both summed into the relative residual
- * with a denom-floor of 1.0 (mirrors thermal_fb pattern).
- * ========================================================================== */
-
-double RadFBRPSpec::compare_accum(const AccumData& local, const AccumData& oracle)
-{
-    const double wa = local.wt_sum,            wb = oracle.wt_sum;
-    const double ja = (double)local.jet_momentum_used,
-                 jb = (double)oracle.jet_momentum_used;
-    const double dw    = std::fabs(wa - wb);
-    const double dj    = std::fabs(ja - jb);
-    const double denom_w = std::fmax(1.0, std::fmax(std::fabs(wa), std::fabs(wb)));
-    const double denom_j = std::fmax(1.0, std::fmax(std::fabs(ja), std::fabs(jb)));
-    return std::fmax(dw / denom_w, dj / denom_j);
-}
-
-/* ============================================================================
  * TOPLEVEL CALLER — radiation_pressure_winds_consolidated
  *
  * Lives HERE (not in radfb_local.cc) so the RP runner-template wire-up stays
@@ -575,7 +528,8 @@ double RadFBRPSpec::compare_accum(const AccumData& local, const AccumData& oracl
  * Replaces the legacy `radfb_local.cc::radiation_pressure_winds_gpu` thin
  * wrapper. Active Type-4 (cosmo-aware: + Types 2/3 non-cosmo) stars scatter
  * UV / IR / jet radiation-pressure kicks into surrounding gas neighbors.
- * Iterative 2-pass inside the runner: iter 0 accumulates Σ h_j² (the kick-
+ * Iterative 2-pass inside the runner: iter 0 accumulates the covering-factor
+ * weight (the kick-
  * normalization denominator) into AccumData; iter 1 applies kicks with the
  * staged denominator. Ghost-writeback bundle (generic Vec3 ops, gated to
  * iter 1 by Aux::iter_index) propagates j-side Vel / VelPred / dp deltas
@@ -591,6 +545,43 @@ double RadFBRPSpec::compare_accum(const AccumData& local, const AccumData& oracl
  * RadFBRPSpec::is_active (above) is a defensive Type re-check only.
  * ========================================================================== */
 
+/* MomWinds.txt — what this call actually did. Restores the log the legacy routine
+ * wrote and the column key in begrun.cc still describes; the write itself was lost
+ * in the port to the runner, so the file has been created and left empty ever since.
+ * The first columns are new: how many stars were examined against how many fired
+ * says whether the stochastic pre-check is doing its job, and the mean search radius
+ * is the number that sets what this loop costs.
+ *
+ * Called on EVERY step, including those where nothing fired: a step with sources
+ * available and none emitting is exactly what columns (2) and (3) exist to show, and
+ * skipping it would leave the log silent on the case it was added to expose. Every
+ * rank must reach the reduce, so both call sites are on paths every rank takes. */
+static void radfb_rp_write_momwinds_log(int num_firing_local)
+{
+    double loc_tot[8] = {radfb_rp_log_n_checked,   (double) num_firing_local,
+                         radfb_rp_log_sum_radius,  radfb_rp_log_mom_supply,
+                         radfb_rp_log_n_touched,   radfb_rp_log_mom_coupled,
+                         radfb_rp_log_sum_v_kick,  radfb_rp_log_sum_taufac};
+    double glob_tot[8] = {0,0,0,0,0,0,0,0};
+    MPI_Reduce(loc_tot, glob_tot, 8, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    if (ThisTask != 0) {return;}
+
+    const double n_checked  = glob_tot[0], n_firing    = glob_tot[1];
+    const double sum_radius = glob_tot[2], mom_supply  = glob_tot[3];
+    const double n_touched  = glob_tot[4], mom_coupled = glob_tot[5];
+    const double sum_v      = glob_tot[6];
+    const double avg_radius = sum_radius  / (MIN_REAL_NUMBER + n_firing);
+    const double avg_v      = sum_v       / (MIN_REAL_NUMBER + n_touched);
+    const double avg_taufac = glob_tot[7] / (MIN_REAL_NUMBER + mom_coupled);
+    fprintf(FdMomWinds, "%.16g %g %g %g %g %g %g %g %g \n",
+            All.Time, n_checked, n_firing, n_touched, avg_radius,
+            mom_supply, mom_coupled, avg_v, avg_taufac);
+    fflush(FdMomWinds);
+    PRINT_STATUS(" ..Nstars_checked=%g Nstars_firing=%g Ncells_pushed=%g <R_search>=%g (L/c)dt=%g dP_coupled=%g <dv_cell>=%g <dP_IR_offered/dP_single>=%g",
+                 n_checked, n_firing, n_touched, avg_radius,
+                 mom_supply, mom_coupled, avg_v, avg_taufac);
+}
+
 void radiation_pressure_winds_consolidated(void)
 {
     /* Build the gated active list with per-source LocalIn. Mirrors legacy
@@ -601,6 +592,11 @@ void radiation_pressure_winds_consolidated(void)
      * vector. radfb_rp_local_fill's `src_radius_out` parameter is retained
      * for API symmetry with the legacy entry point but its return slot is
      * discarded. */
+    radfb_rp_log_n_checked   = 0; radfb_rp_log_mom_supply  = 0;
+    radfb_rp_log_sum_radius  = 0; radfb_rp_log_n_touched   = 0;
+    radfb_rp_log_mom_coupled = 0; radfb_rp_log_sum_v_kick  = 0;
+    radfb_rp_log_sum_taufac  = 0;
+
     std::vector<int>             active_src;
     std::vector<RadFBRPLocalIn>  host_locals;
     {
@@ -615,10 +611,18 @@ void radiation_pressure_winds_consolidated(void)
             for (int a = 0; a < num_active_global_in; a++) {
                 int i = ActiveParticleList[a];
                 RadFBRPLocalIn loc;
-                double radius_discard;
-                if (radfb_rp_local_fill(i, P, CellP, &loc, &radius_discard)) {
+                double radius_out;
+                if (is_galsf_stellar_candidate_type(P[i].Type, HostAll->ComovingIntegrationOn)) {
+                    radfb_rp_log_n_checked += 1.0;
+                }
+                if (radfb_rp_local_fill(i, P, CellP, &loc, &radius_out)) {
                     active_src.push_back(i);
                     host_locals.push_back(loc);
+                    radfb_rp_log_mom_supply += (double)loc.dE_over_c;
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+                    radfb_rp_log_mom_supply += (double)loc.jet_momentum_tocouple;
+#endif
+                    radfb_rp_log_sum_radius += radius_out;
                 }
             }
         }
@@ -629,9 +633,9 @@ void radiation_pressure_winds_consolidated(void)
      * collectives inside (ghost_exchange, Allreduce, Alltoallv) stay in
      * lockstep. The runner accepts num_active=0 as a no-op participant.
      * Short-circuit ONLY if globally zero firing sources. */
-    int global_num_active = 0;
-    MPI_Allreduce(&num_active, &global_num_active, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    if (global_num_active == 0) return;
+    int any_local = (num_active > 0) ? 1 : 0, any_active = 0;
+    MPI_Allreduce(&any_local, &any_active, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (!any_active) {radfb_rp_write_momwinds_log(num_active); return;}
 
     /* Aux carries non-owning pointers to the toplevel-owned active arrays.
      * iter_index is set by reset_per_iter_device_context on every iter.
@@ -664,6 +668,8 @@ void radiation_pressure_winds_consolidated(void)
     args.ghost_safety_factor = gizmo_ghost_safety_factor();
 
     run_neighbor_loop_iterative<RadFBRPSpec>(args);
+
+    radfb_rp_write_momwinds_log(num_active);
 
     /* host_locals + active_src are stack-local std::vectors; their lifetime
      * extends through the runner call. apply_active_writeback reads

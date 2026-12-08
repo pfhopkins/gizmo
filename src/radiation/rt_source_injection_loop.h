@@ -1,5 +1,5 @@
 /* rt_source_injection_loop.h — RtSrcInjectionSpec for the runner-template port
- * of rt_source_injection (Phase 4 / Wave 3).
+ * of rt_source_injection.
  *
  * Non-iterative scatter loop: active non-gas sources with luminosity and
  * positive `KernelSum_Around_RT_Source` deposit radiation energy / flux /
@@ -16,11 +16,11 @@
  *       nlr_build_active_list is NOT used (it would re-include sources for
  *       which the pre-fill has already mutated host state).
  *
- *   (2) Search mode = MODE_B_SEARCH_SYMMETRIC matches the legacy GPU
- *       evaluator's NGB_SEARCH_SYMMETRIC (rt_source_injection_gpu.cc:178).
- *       This is correctness-required under RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
- *       (the kernel needs h_j-sided neighbors when All.TimeStep>0); benign
- *       overhead in the other config (the body rejects r2 >= h_i^2 either way).
+ *   (2) Search mode = MODE_B_SEARCH_ONEWAY whenever extended sink reach is
+ *       inactive (!RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION, or steps with zero
+ *       active sinks via RtSrcInjectionOnewaySpec); MODE_B_SEARCH_SYMMETRIC
+ *       only when RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION is enabled and an
+ *       active sink is present (needing j-side r < h_j reach when All.TimeStep>0).
  *
  * SSOT for rt_source_injection physics types and per-pair kernel — supersedes
  * the pre-port `rt_source_injection_functions.h` and the legacy
@@ -83,24 +83,21 @@ struct RtSrcInjCallScalars {
 };
 
 /* ============================================================================
- * AccumData — ORACLE / DEBUG TELEMETRY ONLY.
+ * AccumData — EMPTY for this Spec, and that is correct.
  *
- * Production physics is the atomic_adds into Pj / Cj inside the pair kernel
- * (gas-side fields: Rad_Je / Rad_E_gamma / Rad_E_gamma_Pred /
- * Rad_Intensity[/Pred] / Rad_Flux[/Pred] / VelPred, particle-side fields:
- * P[j].Vel / P[j].dp). AccumData here is NOT a physics surrogate — it carries
- * a single scalar (sum of pair-wise dE = wk * Σ_k local.Luminosity[k]) and a
- * pair counter, used by compare_accum for the env-gated oracle pass.
+ * This loop accumulates nothing per active. All of its output is the
+ * atomic_adds into Pj / Cj inside the pair kernel (gas-side: Rad_Je /
+ * Rad_E_gamma / Rad_E_gamma_Pred / Rad_Intensity[/Pred] / Rad_Flux[/Pred] /
+ * VelPred; particle-side: P[j].Vel / P[j].dp), carried across ranks by the
+ * ghost-writeback bundle. The type remains because the Spec contract requires
+ * the alias and the runner's per-active reduce is written in terms of it.
  *
  * Order-independence: every j-side write this loop performs is a fresh
  * atomic_add into fields this loop neither reads nor accumulates from within
- * the pair body. Contrast with thermal_fb (Pj.Mass read then atomic_add'd in
- * the same loop → algorithmic order-dependence → accum_tolerance=1e-3).
- * Hence accum_tolerance = 1e-10 here (real precision bound, not parity bound).
+ * the pair body, so the result does not depend on source order. Contrast with
+ * thermal_fb, which reads Pj.Mass and atomic_adds to it in the same loop.
  * ========================================================================== */
 struct RtSrcInjAccum {
-    double    sum_dE;
-    long long pair_count;
 };
 
 /* Runner ActiveData. `pos` and `h_search` are top-level (runner's Mode B
@@ -109,14 +106,12 @@ struct RtSrcInjActiveState {
     Vec3<double>           pos;
     double                 h_search;
     RtSrcLocalIn           local;
-    RtSrcInjCallScalars    scalars;
 };
 
-/* DeviceContext extension: UVM-resident per-active host-fill array + oracle
- * flag. Trivially copyable; runner captures by value into device lambdas. */
+/* DeviceContext extension: UVM-resident per-active host-fill array.
+ * Trivially copyable; runner captures by value into device lambdas. */
 struct RtSrcInjDeviceContext : NeighborLoopDeviceContextBase {
     const RtSrcLocalIn *per_active_local;   /* UVM, [num_active]; nullptr when num_active==0 */
-    bool                oracle_dry_run;
 };
 
 /* ============================================================================
@@ -140,9 +135,7 @@ static void rt_source_injection_pair_body(
     struct particle_data& Pj,
     struct gas_cell_data& Cj,
     double r2,
-    const Vec3<double>& dp,
-    bool oracle_dry_run,
-    RtSrcInjAccum& accum)
+    const Vec3<double>& dp)
 {
     double r = sqrt(r2);
     double hinv, hinv3, hinv4;
@@ -150,7 +143,7 @@ static void rt_source_injection_pair_body(
 
     double wk;
 #ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
-    if (All.TimeStep > 0) {
+    if (All.TimeStep > 0 && local.Is_Sink) { /* a sink's normaliser is its angle-weighted sum from sink_feed; other sources keep the kernel sum */
         wk = sink_fb_angleweight_localcoupling_gpu(Pj, Cj, 0., r, local.KernelRadius)
              / local.KernelSum_Around_RT_Source;
     } else {
@@ -159,6 +152,7 @@ static void rt_source_injection_pair_body(
 #else
     wk = (1. - r2 * hinv * hinv) / local.KernelSum_Around_RT_Source;
 #endif
+    if (!(wk >= 0)) { wk = 0; } /* kernel weight must never be negative */
 
 #ifdef RT_EVOLVE_INTENSITIES
     int kx;
@@ -166,30 +160,29 @@ static void rt_source_injection_pair_body(
     for (kx = 0; kx < N_RT_INTENSITY_BINS; kx++) {
         double cos_t = 0;
         for (int kq = 0; kq < 3; kq++) {
-            cos_t += All.Rad_Intensity_Direction[kx][kq] * dp[kq] / r;
+            cos_t -= All.Rad_Intensity_Direction[kx][kq] * dp[kq] / r; /* dp points from this cell to the source; photons travel along -dp */
         }
         double wt = cos_t * cos_t * cos_t * cos_t;
         if (cos_t < 0) wt = 0;
         angle_wt_Inu[kx] = wt;
         angle_wt_Inu_sum += wt;
     }
-#endif
-
-    /* Oracle/debug accumulator — order-independent (atomic across pairs by
-     * runner-provided AccumData reduce). NOT a physics surrogate. */
-    double dE_pair_sum = 0;
-    for (int k_acc = 0; k_acc < N_RT_FREQ_BINS; k_acc++) {
-        dE_pair_sum += wk * local.Luminosity[k_acc];
+    if (!(angle_wt_Inu_sum > 0)) { /* no direction bin faces away from the source: deposit isotropically */
+        for (kx = 0; kx < N_RT_INTENSITY_BINS; kx++) { angle_wt_Inu[kx] = 1; }
+        angle_wt_Inu_sum = N_RT_INTENSITY_BINS;
     }
-    accum.sum_dE     += dE_pair_sum;
-    accum.pair_count += 1;
-
-    /* j-side atomic writes — suppressed under oracle dry-run. */
-    if (oracle_dry_run) return;
+#endif
 
     for (int k = 0; k < N_RT_FREQ_BINS; k++) {
         double dE = wk * local.Luminosity[k];
         Vec3<double> dfluxes = {};
+        /* returned accreted radiation (in the last band) had no direction when the sink captured it: it is given back as energy
+           only (spread over the neighbours with the same weights), with isotropic intensities, no first-absorption kick and no
+           outward flux. f_beamed is the emitted share of this band's deposit */
+        double f_beamed = 1;
+#ifdef RT_REINJECT_ACCRETED_PHOTONS
+        if (k == N_RT_FREQ_BINS - 1 && dE > 0) { f_beamed = DMAX(0., 1. - wk * local.Reinjected_Energy / dE); }
+#endif
 
 #if !defined(RT_INJECT_PHOTONS_DISCRETELY)
         Kokkos::atomic_add(&Cj.Rad_Je[k], dE);
@@ -201,7 +194,7 @@ static void rt_source_injection_pair_body(
         double slabfac_x = x_abs * rt_slab_avg_loop(x_abs);
         if (slabfac_x != slabfac_x || slabfac_x <= 0) { slabfac_x = 0; } else if (slabfac_x > 1) { slabfac_x = 1; }
 #if !defined(RT_DISABLE_RAD_PRESSURE) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
-        double dv = -slabfac_x * dE / (C_LIGHT_CODE_REDUCED * Pj.Mass);
+        double dv = -slabfac_x * f_beamed * dE / (C_LIGHT_CODE_REDUCED * Pj.Mass);
         for (int kv = 0; kv < 3; kv++) {
             double dv_tmp = dv * (dp[kv] / r) * All.cf_atime;
             Kokkos::atomic_add(&Pj.Vel[kv], dv_tmp);
@@ -239,7 +232,7 @@ static void rt_source_injection_pair_body(
 
 #if defined(RT_EVOLVE_FLUX) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
         {
-            double dflux = -dE * C_LIGHT_CODE_REDUCED / r;
+            double dflux = -f_beamed * dE * C_LIGHT_CODE_REDUCED / r;
             dfluxes += dflux * dp;
         }
 #endif
@@ -259,12 +252,21 @@ static void rt_source_injection_pair_body(
 #endif
 #ifdef RT_EVOLVE_INTENSITIES
         {
-            double dflux_int = dE / angle_wt_Inu_sum;
+            double dflux_int = f_beamed * dE / (angle_wt_Inu_sum * RT_INTENSITY_BINS_DOMEGA); /* intensities hold energy/DOMEGA per bin */
+            double dI_isotropic = (1. - f_beamed) * dE / (4. * M_PI); /* the returned share, isotropic */
             for (int kv = 0; kv < N_RT_INTENSITY_BINS; kv++) {
-                double dI_temp = dflux_int * angle_wt_Inu[kv];
+                double dI_temp = dflux_int * angle_wt_Inu[kv] + dI_isotropic;
                 Kokkos::atomic_add(&Cj.Rad_Intensity[k][kv], dI_temp);
                 Kokkos::atomic_add(&Cj.Rad_Intensity_Pred[k][kv], dI_temp);
             }
+#ifdef RT_REPROCESS_INJECTED_PHOTONS
+            if (donation_bin > -1) { /* reprocessed light is re-emitted isotropically */
+                for (int kv = 0; kv < N_RT_INTENSITY_BINS; kv++) {
+                    Kokkos::atomic_add(&Cj.Rad_Intensity[donation_bin][kv], dE_donation / (4. * M_PI));
+                    Kokkos::atomic_add(&Cj.Rad_Intensity_Pred[donation_bin][kv], dE_donation / (4. * M_PI));
+                }
+            }
+#endif
         }
 #endif
 #if defined(RT_EVOLVE_FLUX)
@@ -287,11 +289,18 @@ static void rt_source_injection_pair_body(
  * ========================================================================== */
 struct RtSrcInjectionSpec {
     static constexpr const char *loop_name = "rtsrcinjection";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: radiation scatter atomic_add to Cj.Rad fields, Pj.Vel, Pj.dp; source-snapshot deltas never read back -> ulp */
 
-    /* Search policy. SYMMETRIC matches legacy rt_source_injection_gpu.cc:178
-     * (NGB_SEARCH_SYMMETRIC unconditional). Correctness-required under
-     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION; benign otherwise. */
+    /* Search policy. Only sinks under RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION can
+     * accept pairs with r2 >= h_i^2 (extended j-side reach r < h_j). Otherwise
+     * pair_kernel unconditionally rejects r2 >= h_i^2, so MODE_B_SEARCH_ONEWAY
+     * is exact and enables both Mode B (small-N) and Mode D (large-N) without
+     * symmetric ghost import. */
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
+#else
+    static constexpr int                     search_mode        = MODE_B_SEARCH_ONEWAY;
+#endif
     static constexpr unsigned int            neighbor_type_mask = (1u << 0);   /* gas only */
     static constexpr mode_b_radius_policy_t  radius_policy      = MODE_B_RADIUS_DEFAULT;
 
@@ -299,12 +308,16 @@ struct RtSrcInjectionSpec {
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::GasOnly;
     static constexpr bool           uses_ghost_writeback      = true;
+#if !defined(RT_DISABLE_RAD_PRESSURE) && defined(RT_INJECT_PHOTONS_DISCRETELY_ADD_MOMENTUM_FOR_LOCAL_EXTINCTION)
+    static constexpr bool writes_neighbour_motion = true;   /* the injected radiation momentum kicks the neighbour */
+#else
+    static constexpr bool writes_neighbour_motion = false;  /* no momentum kick compiled: velocities are not written */
+#endif
     static constexpr bool           uses_ghost_write_detector = true;
 
     /* Real precision bound (not algorithmic-parity floor): the pair kernel
      * writes only into Pj/Cj fields that this loop never reads back during
      * the loop. No thermal_fb-style read-then-write self-coupling. */
-    static constexpr double accum_tolerance = 1e-10;
 
     /* Type aliases. */
     using CallScalars    = RtSrcInjCallScalars;
@@ -315,12 +328,10 @@ struct RtSrcInjectionSpec {
     using IdentityFields = NoIdentity;
     using IterControl    = NotIterative;
 
-    /* NeighborData: non-const pointers (kernel writes to *neighbor_*).
-     * Oracle flag propagated per-call from ctx via load_neighbor. */
+    /* NeighborData: non-const pointers (kernel writes to *neighbor_*). */
     struct NeighborData {
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;
-        bool                  oracle_dry_run;
     };
 
     /* Aux — toplevel-owned active source pack. host_locals[active_slot] is
@@ -342,10 +353,10 @@ struct RtSrcInjectionSpec {
      * belt-and-suspenders re-check. */
     static bool        is_active(int particle_index);
 
-    /* Per-active search radius. Reads from aux->host_locals[active_slot]; under
-     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION the legacy code scaled the search
-     * radius by 3 (rt_source_injection.cc:91); the LocalIn field itself stays
-     * un-scaled (truthful name), the ×3 is applied here only. */
+    /* Per-active search radius = the source's un-scaled KernelRadius (reads from
+     * aux->host_locals[active_slot]). When SYMMETRIC is active (sink with
+     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION), the runner discovers the j-side
+     * (r < h_j) reach independently, so the source radius is not inflated. */
     static double      search_radius(const neighbor_loop_args& args,
                                       int active_slot, int i);
 
@@ -362,11 +373,14 @@ struct RtSrcInjectionSpec {
                                         const AccumData& accum);
 
     /* Additive merge — manifest in rt_source_injection_loop.cc. */
-    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum);
-
-    /* Oracle suppression flag. */
-    static void set_oracle_brute_pass(DeviceContext& ctx, bool on) {
-        ctx.oracle_dry_run = on;
+    /* ============================================================================
+     * MERGE — nothing to merge; AccumData is empty for this Spec (see its
+     * definition in rt_source_injection_loop.h). Declared because the Spec
+     * contract requires it.
+     * ========================================================================== */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& /*local_accum*/, const AccumData& /*peer_accum*/)
+    {
     }
 
     /* Ghost-writeback + write-detector bookkeeping.
@@ -375,15 +389,12 @@ struct RtSrcInjectionSpec {
     static void ghost_writeback_end       (const neighbor_loop_args&, const NeighborLoopPlan&);
 
     /* Diagnostics — env-gated. */
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
 
     /* ====================================================================
      * Device hooks (header-inline).
      * ==================================================================== */
     KOKKOS_INLINE_FUNCTION
-    static void zero_accum(AccumData& accum) {
-        accum.sum_dE     = 0;
-        accum.pair_count = 0;
+    static void zero_accum(AccumData& /*accum*/) {
     }
 
     KOKKOS_INLINE_FUNCTION
@@ -397,8 +408,8 @@ struct RtSrcInjectionSpec {
             a.pos[0] = (double)a.local.Pos[0];
             a.pos[1] = (double)a.local.Pos[1];
             a.pos[2] = (double)a.local.Pos[2];
-            /* h_search comes from the runner (already includes the
-             * RT_SINK_ANGLEWEIGHT 3x scaling via Spec::search_radius). */
+            /* h_search comes from the runner (the un-scaled source radius; when
+             * SYMMETRIC search is used, the runner adds the j-side reach). */
             a.h_search = h_search;
         } else {
             a.pos[0] = (double)dctx.P[i].Pos[0];
@@ -406,7 +417,7 @@ struct RtSrcInjectionSpec {
             a.pos[2] = (double)dctx.P[i].Pos[2];
             a.h_search = h_search;
         }
-        a.scalars = scalars;
+        (void)scalars;
         return a;
     }
 
@@ -418,15 +429,15 @@ struct RtSrcInjectionSpec {
         n.neighbor_particle = &dctx.P[j];
         n.neighbor_cell     = (dctx.CellP != nullptr && dctx.P[j].Type == 0)
                               ? &dctx.CellP[j] : nullptr;
-        n.oracle_dry_run    = dctx.oracle_dry_run;
         return n;
     }
 
     KOKKOS_INLINE_FUNCTION
     static void pair_kernel(const ActiveData& active,
                              const NeighborData& neighbor,
-                             AccumData& accum,
-                             NoScatter& /*scatter*/) {
+                             AccumData& /*accum*/,
+                             NoScatter& /*scatter*/,
+                            const CallScalars& /*cs*/) {
         /* Source-level early-outs — mirror the legacy lambda guard at
          * rt_source_injection_gpu.cc:193. wk = (1 - r2/h2) / KernelSum_Around_RT_Source
          * would divide by zero on degenerate sources. */
@@ -454,12 +465,18 @@ struct RtSrcInjectionSpec {
         if (r2 <= 0) return;
 
         /* Rejection mirrors legacy lambda at rt_source_injection_gpu.cc:205-208.
-         * KernelRadius (loc.KernelRadius) is the source's UN-scaled radius;
-         * Spec::search_radius applies any ×3 scaling for the BVH/walker only. */
+         * KernelRadius (loc.KernelRadius) is the source's un-scaled radius, the
+         * same radius the search uses; under RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION,
+         * the extended-reach branch below accepts j-side (r < h_j) pairs for sinks.
+         * The r2>=h2 exclusion must be unconditional: All.TimeStep reads 0 at
+         * the first step after any sync-point, and gating the exclusion on it
+         * let far-outside-kernel pairs through with a negative kernel weight. */
         const double h2 = (double)active.local.KernelRadius * (double)active.local.KernelRadius;
 #ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
-        if ((All.TimeStep > 0) && (r2 >= h2)
-            && (r2 >= (double)Pj.KernelRadius * (double)Pj.KernelRadius)) return;
+        if (r2 >= h2) {
+            bool extended_reach = (All.TimeStep > 0) && active.local.Is_Sink && (r2 < (double)Pj.KernelRadius * (double)Pj.KernelRadius); /* only a sink's angle weight reaches past its own kernel */
+            if (!extended_reach) return;
+        }
 #else
         if (r2 >= h2) return;
 #endif
@@ -467,10 +484,17 @@ struct RtSrcInjectionSpec {
         if (Pj.StellarAge == All.Time) return;
 #endif
 
-        rt_source_injection_pair_body(active.local, Pj, Cj,
-                                       r2, dp, neighbor.oracle_dry_run, accum);
+        rt_source_injection_pair_body(active.local, Pj, Cj, r2, dp);
     }
 };
+
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+/* Identical Spec using MODE_B_SEARCH_ONEWAY for steps with zero active sinks,
+ * where pair_kernel rejects every pair with r2 >= h_i^2. */
+struct RtSrcInjectionOnewaySpec : public RtSrcInjectionSpec {
+    static constexpr int search_mode = MODE_B_SEARCH_ONEWAY;
+};
+#endif
 
 #endif /* RT_SOURCE_INJECTION */
 

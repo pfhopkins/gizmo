@@ -32,11 +32,11 @@
 /* Legacy CPU-tree scaffolding (struct kernel_DynamicDiff, DynamicDiffdata_in,
  * DynamicDiffdata_out, DynamicDiffdata_out_iter, particle2in/out2particle
  * forward decls + bodies, and the DynamicDiff_evaluate / _primary / _secondary
- * functions at the bottom of this file) was retired in Step 5 Phase D2.5-ext.
- * Wave 5: dynamic_diff_calc() now dispatches one runner-template pass per
- * external iteration via dynamicdiff_gpu_toplevel() (DynDiffSpec). The
- * temporary_data_dyndiff + Quantities_for_Smooth_Gradients struct definitions
- * moved to turb/difffilter_loop_api.h (SSOT — shared with the GPU TU). */
+ * functions at the bottom of this file) was retired. dynamic_diff_calc() now
+ * dispatches one runner-template pass per external iteration via
+ * dynamicdiff_gpu_toplevel() (DynDiffSpec). The temporary_data_dyndiff +
+ * Quantities_for_Smooth_Gradients struct definitions moved to
+ * turb/difffilter_loop_api.h (shared with the GPU TU). */
 
 static struct temporary_data_dyndiff *DynamicDiffDataPasser;
 
@@ -52,7 +52,7 @@ static struct temporary_data_dyndiff *DynamicDiffDataPasser;
  */
 void dynamic_diff_calc(void) {
     PRINT_STATUS("Start dynamic diffusion calculations...");
-    CPU_Step[CPU_MISC] += measure_time();
+    cpu_charge(CPU_MISC, measure_time());
     int i, j, k, v, u, ngrp, ndone, ndone_flag, dynamic_iteration;
     double shear_factor, dynamic_denominator, trace = 0, trace_dynamic_fac = 0, hhat2 = 0, leonardTensor[3][3], prefactor = 0;
 #ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
@@ -67,8 +67,8 @@ void dynamic_diff_calc(void) {
 
     /* allocate buffers to arrange communication */
     DynamicDiffDataPasser = (struct temporary_data_dyndiff *) mymalloc("DynamicDiffDataPasser", N_gas * sizeof(struct temporary_data_dyndiff));
-    CPU_Step[CPU_DYNDIFFMISC] += measure_time();
-    t0 = my_second();
+    cpu_charge(CPU_DYNDIFFMISC, measure_time());
+    t0 = my_second(); double child0_span = CPU_ChildCharged;
     PRINT_STATUS(" ..begin initializing smoothed quantities.");
 
     /* Because of smoothing operation, we don't zero these out, they get set to their current value */
@@ -327,9 +327,9 @@ void dynamic_diff_calc(void) {
     myfree(DynamicDiffDataPasser);
  
     /* collect some timing information */
-    t1 = WallclockTime = my_second();
-    timeall = timediff(t0, t1);
-    CPU_Step[CPU_DYNDIFFCOMPUTE] += timeall;
+    t1 = my_second(); cpu_chain_sync(t1);
+    timeall = cpu_minus_children(timediff(t0, t1), child0_span);
+    cpu_charge(CPU_DYNDIFFCOMPUTE, timeall);
     PRINT_STATUS(" ..dynamic diffusion calculations done.");
 }
 

@@ -3,16 +3,15 @@
  *
  * SSOT: included by both ism_dust_chemistry.cc (which provides the host
  * external symbols via the #undef KOKKOS_INLINE_FUNCTION pattern, mirroring
- * eos.cc/eos_functions.h) and -- in Phase 2 chunk 2 -- cooling/cooling.cc so
- * the GPU post-cooling-tail kernel can call these inline.
+ * eos.cc/eos_functions.h) and cooling/cooling.cc so the GPU post-cooling-tail
+ * kernel can call these inline.
  *
- * Chunk 1 scope: header migration only. NO call-site changes. The cooling-
- * tail call path remains host-only via the same external symbol that existed
- * pre-migration. See OPEN_post_cooling_kernel_phase2.md.
+ * Header migration only: no call-site changes. The cooling-tail call path
+ * remains host-only via the same external symbol that existed before.
  *
- * Diagnostic helpers (check_dust_fields, ISMDustChemEvo_check_bins_after_update,
+ * Diagnostic helpers (ISMDustChemEvo_check_bins_after_update,
  * ISMDustChemEvo_check_yields_before_update) are NOT migrated -- they have
- * zero callers in the deferred cooling hot path and remain host-only in
+ * zero callers in the cooling hot path and remain host-only in
  * ism_dust_chemistry.cc.
  *
  * Include order: after allvars.h (struct types + All) and proto.h.
@@ -30,10 +29,10 @@
 #endif
 
 /* Self-sufficient dependency includes so any TU that pulls this header gets
- * every symbol the migrated bodies use. Originally Chunk 1 leaned on
- * ism_dust_chemistry.cc's own include block; that left cooling.cc (Phase 2
- * chunk 2) missing gpu_rng.h for the shattering/coagulation RNG path under
- * GALSF_ISMDUSTCHEM_GRAINSIZEEVO. */
+ * every symbol the bodies below use. This header cannot rely on
+ * ism_dust_chemistry.cc's own include block, since cooling.cc also includes
+ * it directly and needs gpu_rng.h for the shattering/coagulation RNG path
+ * under GALSF_ISMDUSTCHEM_GRAINSIZEEVO. */
 #include "../declarations/gpu_rng.h"   /* gizmo_gpu_rand_double */
 #include "grain_collisional_outcomes.h"
 
@@ -45,25 +44,25 @@
  * GALSF_ISMDUSTCHEM_VAR_IRON_INCL_FRAC; the .cc includes this header before
  * any function body that needs the constants. */
 #define ACCRETION_T_CUTOFF 300  /* gas-dust accretion cutoff temp (K); also used as cutoff for density enhancements of dust-dust coagulation */
-#if (GALSF_ISMDUSTCHEM_MODEL & 4)
+#if (GALSF_ISMDUSTCHEM_MODEL & 8)
 #define GALSF_ISMDUSTCHEM_VAR_IRON_INCL_FRAC 0.7 /* fraction of iron-dust mass locked as inclusions in silicates */
 #else
 #define GALSF_ISMDUSTCHEM_VAR_IRON_INCL_FRAC 0 /* no iron inclusions tracked */
 #endif
-#if ((GALSF_ISMDUSTCHEM_MODEL & 16) || (GALSF_ISMDUSTCHEM_MODEL & 32)) && defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
+#ifdef GALSF_ISMDUSTCHEM_GRAINSIZEEVO
 #define MAXIMUM_SUBCYCLE_STEPS 200
 #define ACC_SPUT_SUBCYCLE_PARAMETER 0.3
 #define SHAT_COAG_SUBCYCLE_PARAMETER 0.1
 #define COAGULATION_DENSITY_ENHANCEMENT 2000
 #endif
 
-/* Forward declarations for every migrated function (Chunk 1 + Phase D
- * helpers). The inline bodies below reference each other regardless of
- * source-order; proto.h intentionally does NOT carry plain host prototypes
- * for these (device-callability trap for Chunk 2's post_cooling_tail kernel
- * — a plain `void foo(...)` proto.h decl seen first would force device
- * lambda calls to bind host-only). All forward decls tagged
- * KOKKOS_INLINE_FUNCTION so the eventual inline definitions match. */
+/* Forward declarations for every function defined below. The inline bodies
+ * reference each other regardless of source-order; proto.h intentionally
+ * does NOT carry plain host prototypes for these (device-callability trap
+ * for the post_cooling_tail kernel — a plain `void foo(...)` proto.h decl
+ * seen first would force device lambda calls to bind host-only). All
+ * forward decls tagged KOKKOS_INLINE_FUNCTION so the eventual inline
+ * definitions match. */
 KOKKOS_INLINE_FUNCTION int ismdustchem_spec_indx_to_outcome_kind(int spec_indx);
 KOKKOS_INLINE_FUNCTION void ISMDustChem_get_elem_yields_from_species_yields(double *dust_yields, double *species_yields);
 KOKKOS_INLINE_FUNCTION void ISMDustChem_get_species_properties(int spec_indx, double *dust_atomic_weight, double *bulk_dens);
@@ -85,15 +84,16 @@ KOKKOS_INLINE_FUNCTION void update_ISMDustChemEvo_bin_number_and_slope(int i, in
 KOKKOS_INLINE_FUNCTION void check_for_slope_limiting(int k, double bulk_dens, double *number_in_bin, double *slope_in_bin, double mass_in_bin);
 KOKKOS_INLINE_FUNCTION void ISMDustChemEvo_update_bins_given_grain_size_change(int i, int j, double *bin_da, double mass_limit, struct gas_cell_data *cell);
 KOKKOS_INLINE_FUNCTION void ISMDustChemEvo_update_bins_given_mass_change(int i, int j, double *bin_dM, double bulk_dens, struct gas_cell_data *cell);
-KOKKOS_INLINE_FUNCTION double shattering_coagulation_polynomial(int i, int spec_indx, int bin_i, int bin_j, struct gas_cell_data *cell);
+KOKKOS_INLINE_FUNCTION double ISMDustChemEvo_explicit_shat_coag_poly(double ail, double aiu, double aic, double ajl, double aju, double ajc, double Ni, double si, double Nj, double sj);
+KOKKOS_INLINE_FUNCTION double ISMDustChemEvo_fast_shat_coag_poly(int i, int spec_indx, int bin_i, int bin_j, struct gas_cell_data *cell);
+void ISMDustChemEvo_precompute_poly_coeffs(void); /* host-only: runs once at init, before any device dispatch */
 KOKKOS_INLINE_FUNCTION void ISMDustChemEvo_get_new_bin_N_and_slope_given_mass_change(double *bin_dM, double *bin_M, double *bin_N, double *bin_slope, double *new_bin_N, double *new_bin_slope, double bulk_dens);
 #endif
 
-/* === Phase D 2026-05-21 migrations (commit 45602b53) — preserved here unchanged.
- *     These are the original two helpers Phase D moved out of ism_dust_chemistry.cc
- *     to clear #20011-D ("host function called from __host__ __device__"). Bodies
- *     untouched. The Chunk 1 expansion below adds the rest of the
- *     update_dust_processes call graph to the same header. === */
+/* === These two helpers were moved out of ism_dust_chemistry.cc to clear a
+ *     "host function called from __host__ __device__" build error. Bodies
+ *     untouched. The rest of the update_dust_processes call graph follows
+ *     below in the same header. === */
 
 /* Approximate dust cooling via electron-dust collisions for MRN sized dust in
  * plasmas from Dwek(1987)+Dwek&Werner(1981). Surpasses metal-line cooling
@@ -130,10 +130,9 @@ double ISMDustChem_Return_Mass_Where_Dust_Shocked(double rho_cell_in_code_units,
 {
     double vs7=1., local_n0=rho_cell_in_code_units*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS; // dust destruction efficiency, minimum gas shock velocity in ~10^7 cm/s which destroys dust, and number density around SNe
     double mass_shocked_in_code_units; // mass shocked to 100 km/s which destroys dust. use the weights to distribute shocked mass across the neighboring gas particles
-#if (GALSF_ISMDUSTCHEM_MODEL & 16)  || (GALSF_ISMDUSTCHEM_MODEL & 32)
-    /* From detailed SNR simulations in Kirchschlager+ 2022/24 */
+#ifdef GALSF_ISMDUSTCHEM_GRAINSIZEEVO
+    /* From detailed SNR simulations in Schaffler+ 2025 */
     // TBD
-
     /* From fits in Yamasawa+ 2011 */
     mass_shocked_in_code_units = 1535 * Esne51_into_cell / (pow(local_n0, 0.202) * pow(Z_cell/All.SolarAbundances[0]+0.039,0.298) * UNIT_MASS_IN_SOLAR);
 #else
@@ -170,11 +169,6 @@ void ISMDustChem_get_elem_yields_from_species_yields(double *dust_yields, double
         else if (spec_indx==All.ISMDustChem_Carb_Index) {
             dust_yields[2] += species_yields[k];
         }
-        /******** SiC ********/
-        else if (spec_indx==All.ISMDustChem_SiC_Index) {
-            dust_yields[2] += species_yields[k] * All.ISMDustChem_AtomicMassTable[2] / (All.ISMDustChem_AtomicMassTable[2] + All.ISMDustChem_AtomicMassTable[7]);
-            dust_yields[7] += species_yields[k] * All.ISMDustChem_AtomicMassTable[7] / (All.ISMDustChem_AtomicMassTable[2] + All.ISMDustChem_AtomicMassTable[7]);
-        }
         /******** METALLIC IRON ********/
         else if (spec_indx==All.ISMDustChem_FreeIron_Index || spec_indx==All.ISMDustChem_InclIron_Index) {
             dust_yields[10] += species_yields[k];
@@ -195,22 +189,17 @@ void ISMDustChem_get_species_properties(int spec_indx, double *dust_atomic_weigh
     /******** SILICATE ********/
     if (spec_indx==All.ISMDustChem_Sil_Index) {
         *dust_atomic_weight = All.ISMDustChem_EffectiveSilicateDustAtomicWeight;
-        *bulk_dens = All.ISMDustChem_SpeciesBulkDens[0];
+        *bulk_dens = All.ISMDustChem_SpeciesBulkDens[spec_indx];
     }
     /******** CARBONACEOUS ********/
     else if (spec_indx==All.ISMDustChem_Carb_Index) {
         *dust_atomic_weight = All.ISMDustChem_AtomicMassTable[2];
-        *bulk_dens = All.ISMDustChem_SpeciesBulkDens[1];
-    }
-    /******** SiC ********/
-    else if (spec_indx==All.ISMDustChem_SiC_Index) {
-        *dust_atomic_weight = All.ISMDustChem_AtomicMassTable[2]+All.ISMDustChem_AtomicMassTable[7];
-        *bulk_dens = All.ISMDustChem_SpeciesBulkDens[2];
+        *bulk_dens = All.ISMDustChem_SpeciesBulkDens[spec_indx];
     }
     /******** METALLIC IRON ********/
     else if (spec_indx==All.ISMDustChem_FreeIron_Index || spec_indx==All.ISMDustChem_InclIron_Index) {
         *dust_atomic_weight = All.ISMDustChem_AtomicMassTable[10];
-        *bulk_dens = All.ISMDustChem_SpeciesBulkDens[3];
+        *bulk_dens = All.ISMDustChem_SpeciesBulkDens[All.ISMDustChem_FreeIron_Index]; // both free and inclusion iron use the metallic-iron bulk density (FreeIron slot); InclIron_Index is a species-field index (4), not an index into the size-3 SpeciesBulkDens array
     }
     /******** O RESERVOIR ********/
     else if (spec_indx==All.ISMDustChem_ORes_Index) {
@@ -223,27 +212,27 @@ KOKKOS_INLINE_FUNCTION
 void ISMDustChem_get_species_key_elem(int spec_indx, double *dust_metallicity, int *key_elem, double *key_num_atoms, double *key_mass)
 {
     int k;
-    /* Entry-time defaults. Per codex 2026-05-27: on CUDA the non-silicate
-     * branches below NEVER explicitly write *key_num_atoms; on host that's
-     * fine because the default-init below persists, but nvc++ aggressive
-     * device-side optimization can elide the store as dead-code if it
-     * concludes the only downstream writer is the silicate branch. The
-     * resulting register-uninitialized read gives garbage species_yields[]
-     * in update_dust_accretion -> DustSpecies diverges first and
-     * catastrophically (matches Vista t2 oracle signature: step 88,
+    /* Entry-time defaults. On CUDA the non-silicate branches below NEVER
+     * explicitly write *key_num_atoms; on host that's fine because the
+     * default-init below persists, but nvc++ aggressive device-side
+     * optimization can elide the store as dead-code if it concludes the
+     * only downstream writer is the silicate branch. The resulting
+     * register-uninitialized read gives garbage species_yields[] in
+     * update_dust_accretion -> DustSpecies diverges first and
+     * catastrophically (matches observed signature: step 88,
      * DustSpecies=1.5e+01 while DustMetal/Source still ~5e-13). Defensive
      * per-branch reassignment below makes the function independent of the
      * entry-time init surviving any optimization. The value 1.0 is the
-     * physically-correct atoms-per-formula-unit count for carbon, SiC
-     * (Si or C key), free iron, and the O reservoir; preserves
-     * pre-Phase-2-port behaviour exactly. */
+     * physically-correct atoms-per-formula-unit count for carbon,
+     * free iron, and the O reservoir; preserves prior behaviour exactly. */
     *key_elem = -1; *key_num_atoms = 1.0; *key_mass = 1.0;
     /******** SILICATE ********/
     if (spec_indx==All.ISMDustChem_Sil_Index) {
         double sil_elem_abunds[GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES] = {0.};
-        *key_elem = 0;
+        for(k=0;k<GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES;k++) {if (All.ISMDustChem_SilicateNumberOfAtomsTable[k] > 0) {*key_elem = k; break;}} // start with first element in silicates
         for(k=0;k<GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES;k++)
         {
+            if (All.ISMDustChem_SilicateNumberOfAtomsTable[k] <= 0) {continue;} // if no atoms of this element in silicate composition then skip
             int index = All.ISMDustChem_SilicateMetallicityFieldIndexTable[k];
             sil_elem_abunds[k] = dust_metallicity[index] / All.ISMDustChem_AtomicMassTable[index];
             // If an element is missing nothing else to do
@@ -256,16 +245,6 @@ void ISMDustChem_get_species_key_elem(int spec_indx, double *dust_metallicity, i
     }
     /******** CARBONACEOUS ********/
     else if (spec_indx==All.ISMDustChem_Carb_Index) {if (dust_metallicity[2]>0) {*key_elem=2; *key_num_atoms=1.0; *key_mass=All.ISMDustChem_AtomicMassTable[*key_elem];}}
-    /******** SiC ********/
-    else if (spec_indx==All.ISMDustChem_SiC_Index) {
-        if (dust_metallicity[2]>0 && dust_metallicity[7]>0)
-        {
-            if (dust_metallicity[7]/All.ISMDustChem_AtomicMassTable[7] < dust_metallicity[2]/All.ISMDustChem_AtomicMassTable[2]) *key_elem = 7;
-            else *key_elem = 2;
-            *key_num_atoms = 1.0;
-            *key_mass = All.ISMDustChem_AtomicMassTable[*key_elem];
-        }
-    }
     /******** METALLIC IRON ********/
     else if (spec_indx==All.ISMDustChem_FreeIron_Index || spec_indx==All.ISMDustChem_InclIron_Index) {if (dust_metallicity[10]>0) {*key_elem=10; *key_num_atoms=1.0; *key_mass=All.ISMDustChem_AtomicMassTable[*key_elem];}}
     /******** O RESERVOIR ********/
@@ -275,8 +254,8 @@ void ISMDustChem_get_species_key_elem(int spec_indx, double *dust_metallicity, i
 KOKKOS_INLINE_FUNCTION
 void update_dust_processes(int i, double dtime_gyr, struct particle_data *pp, struct gas_cell_data *cell)
 {
-    int k; double ne=1, nh0=0, nHe0, nHepp, nhp, nHeII, temp, mu_meanwt=1, rho=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergyPred;
-    temp = ThermalProperties(u0, rho, i, &mu_meanwt, &ne, &nh0, &nhp, &nHe0, &nHeII, &nHepp, pp, cell);
+    int k; double ne=1, nh0=0, nhp=0, temp, mu_meanwt=1, rho=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergyPred;
+    temp = ThermalProperties(u0, rho, i, &mu_meanwt, &ne, &nh0, &nhp, pp, cell);
     rho*=UNIT_DENSITY_IN_CGS;
 
 #if !defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
@@ -328,8 +307,7 @@ void update_dense_molecular_fields(int i, double temp, double rho, double nh0, d
     /* Pass `pp` explicitly: proto.h declares evaluate_NH_from_GradRho with
      * `struct particle_data *pp = P` default, where P is the host extern.
      * On device, P is undefined -> nvcc error "identifier 'P' is undefined
-     * in device code". Mac OMP tolerated the default; Vista CUDA caught it.
-     * Surface-and-fix Phase 2 chunk 3 sweep, 2026-05-27. */
+     * in device code". Mac OMP tolerated the default; Vista CUDA caught it. */
     double surface_density = evaluate_NH_from_GradRho(pp[i].GradRho,pp[i].KernelRadius,cell[i].Density,pp[i].NumNgb,1,i,pp) * UNIT_SURFDEN_IN_CGS; // converts to cgs
     // shielding length giving effective radius of gas particle
     double l_shield = surface_density / rho;
@@ -372,43 +350,6 @@ void update_dust_accretion(int i, double dtime_gyr, double temp, double rho, str
     double dust_yields[NUM_ISMDUSTCHEM_ELEMENTS] = {0.0};
     int source = 0;
 
-    /* elemental model */
-#if (GALSF_ISMDUSTCHEM_MODEL & 1)
-    cell[i].ISMDustChem_Dust_Metal[0] = 0.; // First renorm dust due to building numerical error that can arise from stellar feedback. This may no longer be necessary.
-    for (k=2;k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {cell[i].ISMDustChem_Dust_Metal[0] += cell[i].ISMDustChem_Dust_Metal[k];}
-    double total = cell[i].ISMDustChem_Dust_Source[0]+cell[i].ISMDustChem_Dust_Source[1]+cell[i].ISMDustChem_Dust_Source[2]+cell[i].ISMDustChem_Dust_Source[3];
-    for (k=0;k<NUM_ISMDUSTCHEM_SOURCES;k++) cell[i].ISMDustChem_Dust_Source[k] = DMAX(0,cell[i].ISMDustChem_Dust_Metal[0]/total*cell[i].ISMDustChem_Dust_Source[k]);
-
-    /* Accretion happens everywhere no matter the gas phase */
-    double rho_ref = PROTONMASS_CGS; // 1 H atom cm^-3
-    T_ref = 20.; avg_grain_radius = 0.032; /* um */ t_ref = 0.2; /* Gyr */
-    growth_timescale = t_ref * (rho_ref / rho) * pow((T_ref / temp), .5) / All.ISMDustChem_DustAccretionScaling;
-    // Calculate the fraction of mass of a certain element to be added to dust due to accretion
-    for (k=2;k<NUM_ISMDUSTCHEM_ELEMENTS;k++)
-    {
-        double in_mol_frac; // fraction of element in molecular form and unable to accrete onto dust (CO is the only molecule considered)
-        if (k==2) {in_mol_frac = cell[i].ISMDustChem_C_in_CO;}
-        else if (k==4) {in_mol_frac = cell[i].ISMDustChem_C_in_CO * All.ISMDustChem_AtomicMassTable[4] / All.ISMDustChem_AtomicMassTable[2];}
-        else {in_mol_frac = 0.;}
-        // If no dust, metals, or all metals in dust then no accretion
-        if (pp[i].Metallicity[k] == 0. || cell[i].ISMDustChem_Dust_Metal[k] == 0. || (pp[i].Metallicity[k] - cell[i].ISMDustChem_Dust_Metal[k]) <= 0) {dF = 0.;}
-        else
-        {
-            dF = dtime_gyr * (1. - cell[i].ISMDustChem_Dust_Metal[k] / (pp[i].Metallicity[k] - in_mol_frac)) * (cell[i].ISMDustChem_Dust_Metal[k] / growth_timescale);
-            // Check in case we use up the rest of the remaining metal in the gas phase and deal with unphysical values
-            dF = DMIN(pp[i].Metallicity[k] - cell[i].ISMDustChem_Dust_Metal[k] - in_mol_frac,DMAX(0.,dF));
-            dust_yields[k] = dF;
-            dust_yields[0] += dust_yields[k];
-        }
-    }
-    // Update dust yields and creation source
-    if (dust_yields[0] != 0.)
-    {
-        cell[i].ISMDustChem_Dust_Source[source] += dust_yields[0];
-        for (k=0;k< NUM_ISMDUSTCHEM_ELEMENTS;k++) {cell[i].ISMDustChem_Dust_Metal[k] += dust_yields[k];}
-    }
-#endif // model == 1, elemental model
-#if (GALSF_ISMDUSTCHEM_MODEL & 2)
     /* Restrict accretion only to MC environments by assuming sticking efficiency of 1 for
      * T <= 300K and 0 otherwise. Check the three main dust species that can form through
      * accretion in the ISM silicates, carbon, and metallic iron.
@@ -550,7 +491,7 @@ void update_dust_accretion(int i, double dtime_gyr, double temp, double rho, str
             }
             else if (spec_indx==All.ISMDustChem_FreeIron_Index) {
                 // nano-particle sized or MRN-sized iron
-                if(GALSF_ISMDUSTCHEM_MODEL & 4) {t_ref_CNM = 1.66E-6; t_ref_MC = 0.139E-3;}
+                if(GALSF_ISMDUSTCHEM_MODEL & 8) {t_ref_CNM = 1.66E-6; t_ref_MC = 0.139E-3;} // iron is nano-sized when the iron-inclusions species (bit 8 under the current model numbering) is tracked
                 else {t_ref_CNM = 0.252E-3; t_ref_MC = 1.38E-3;} // Gyr
                 t_ref = (t_ref_CNM * t_ref_MC) / (cell[i].ISMDustChem_MassFractionInDenseMolecular * t_ref_CNM + (1.-cell[i].ISMDustChem_MassFractionInDenseMolecular) * t_ref_MC) / All.ISMDustChem_DustAccretionScaling;
                 key_elem_DZ = cell[i].ISMDustChem_Dust_Metal[key_elem] / pp[i].Metallicity[key_elem];
@@ -611,13 +552,12 @@ void update_dust_accretion(int i, double dtime_gyr, double temp, double rho, str
             for (k=0;k<NUM_ISMDUSTCHEM_SPECIES;k++) cell[i].ISMDustChem_Dust_Species[k] += species_yields[k];
             // update new dust mass
             for (k = 0; k < NUM_ISMDUSTCHEM_ELEMENTS; k++) {cell[i].ISMDustChem_Dust_Metal[k] += dust_yields[k];}
-            if(GALSF_ISMDUSTCHEM_MODEL & 4) { // Update amount of free-flying iron and iron inclusions since some of the free-flying particles become inclusions in silicates. Scales with local amount of silicates
+            if(GALSF_ISMDUSTCHEM_MODEL & 8) { // Update amount of free-flying iron and iron inclusions since some of the free-flying particles become inclusions in silicates. Scales with local amount of silicates
                 ISMDustChem_update_iron_inclusions(i, pp, cell);
             }
         }
 #endif
     }  // if (temp <= 300)
-#endif // species model
 }
 
 KOKKOS_INLINE_FUNCTION
@@ -630,49 +570,15 @@ void update_dust_sputtering(int i, double dtime_gyr, double temp, double rho, st
         double sputter_timescale, t_ref, T_ref, avg_grain_radius;
         double dust_yields[NUM_ISMDUSTCHEM_ELEMENTS] = {0.0};
 
-#if (GALSF_ISMDUSTCHEM_MODEL & 1)
-        T_ref = 2E6; avg_grain_radius = 0.032; /* um */ t_ref = 0.17; /* Gyr */
-        sputter_timescale = t_ref * (avg_grain_radius / 0.1) / (rho*1E27) * (pow((T_ref/ temp), 2.5) + 1.) / All.ISMDustChem_ThermalSputteringScaling;
-        // Calculate the fraction of mass of a certain element to be destroyed due to thermal sputtering
-        for (k=2;k<NUM_ISMDUSTCHEM_ELEMENTS;k++)
-        {
-            if (cell[i].ISMDustChem_Dust_Metal[k] <= 0.) {dF = 0.;}
-            else {dF = - dtime_gyr * (cell[i].ISMDustChem_Dust_Metal[k] / (sputter_timescale / 3.));}
-            // can't destroy more dust then there is available and deal with unphysical values
-            dF = DMAX(-cell[i].ISMDustChem_Dust_Metal[k],DMIN(0,dF));
-            dust_yields[k] = dF;
-            dust_yields[0] += dF;
-        }
-
-        // Update dust yields and sources
-        if (dust_yields[0] != 0.)
-        {
-            // Assume all dust sources are destroyed evenly
-            for(k=0;k<NUM_ISMDUSTCHEM_SOURCES;k++) {cell[i].ISMDustChem_Dust_Source[k] *= (1.+dust_yields[0]/cell[i].ISMDustChem_Dust_Metal[0]);}
-            for (k=0;k<NUM_ISMDUSTCHEM_ELEMENTS;k++)
-            {
-                cell[i].ISMDustChem_Dust_Metal[k] += dust_yields[k];
-            }
-            // Deal with rounding error causing total dust to not equal zero
-            int no_dust = 1;
-            for (k=2; k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {if (cell[i].ISMDustChem_Dust_Metal[k] > 0.) {no_dust = 0; break;}}
-            if (no_dust)
-            {
-                cell[i].ISMDustChem_Dust_Metal[0] = 0.;
-                // if all dust is destroyed need to zero creation sources
-                for(k=0;k<NUM_ISMDUSTCHEM_SOURCES;k++) {cell[i].ISMDustChem_Dust_Source[k] = 0.;}
-            }
-        }
-#endif // model == 1, elemental model
-#if (GALSF_ISMDUSTCHEM_MODEL & 2) && !defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
+#ifndef GALSF_ISMDUSTCHEM_GRAINSIZEEVO
         double species_yields[NUM_ISMDUSTCHEM_SPECIES] = {0.0};
         T_ref = 2E6; /* K */ t_ref = 0.17; /* Gyr */
 
         for (k=0;k<NUM_ISMDUSTCHEM_SPECIES;k++) {
             spec_indx = All.ISMDustChem_TrackedSpeciesIDTable[k];
             avg_grain_radius = 0.032; /* um */
-            // If assuming nano-particle iron, need to use different grain size
-            if ((GALSF_ISMDUSTCHEM_MODEL & 4) && spec_indx==All.ISMDustChem_FreeIron_Index) {avg_grain_radius = 0.0032; }
+            // If assuming nano-particle iron, need to use different grain size (nano when iron-inclusions species, bit 8 under the current model numbering, is tracked)
+            if ((GALSF_ISMDUSTCHEM_MODEL & 8) && spec_indx==All.ISMDustChem_FreeIron_Index) {avg_grain_radius = 0.0032; }
             sputter_timescale = t_ref * (avg_grain_radius / 0.1) / (rho*1E27) * (pow((T_ref/ temp), 2.5) + 1.) /  All.ISMDustChem_ThermalSputteringScaling;
             dF = - dtime_gyr * (cell[i].ISMDustChem_Dust_Species[k] / (sputter_timescale / 3.));
             dF = DMAX(-cell[i].ISMDustChem_Dust_Species[k],DMIN(0,dF)); // can't destroy more dust then there is available
@@ -687,7 +593,7 @@ void update_dust_sputtering(int i, double dtime_gyr, double temp, double rho, st
             for(k=0;k<NUM_ISMDUSTCHEM_SOURCES;k++) {cell[i].ISMDustChem_Dust_Source[k] *= (1.+dust_yields[0]/cell[i].ISMDustChem_Dust_Metal[0]);}
             // Update new dust mass
             for (k=0;k<NUM_ISMDUSTCHEM_SPECIES;k++) cell[i].ISMDustChem_Dust_Species[k] += species_yields[k];
-            // If all dust (silicates, carbonaceous, SiC, and free-flying iron) is destroyed zero everything to avoid rounding error
+            // If all dust (silicates, carbonaceous, and free-flying iron) is destroyed zero everything to avoid rounding error
             int all_dest = 1;
             for (k=0;k<NUM_ISMDUSTCHEM_SPECIES;k++) {if(cell[i].ISMDustChem_Dust_Species[k]>0 && All.ISMDustChem_TrackedSpeciesIDTable[k]!=All.ISMDustChem_InclIron_Index) {all_dest = 0; break;}}
             if (all_dest)
@@ -698,14 +604,12 @@ void update_dust_sputtering(int i, double dtime_gyr, double temp, double rho, st
             }
             else {
             for (k=0;k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {cell[i].ISMDustChem_Dust_Metal[k] = DMAX(0,cell[i].ISMDustChem_Dust_Metal[k]+dust_yields[k]);}
-            if(GALSF_ISMDUSTCHEM_MODEL & 4) { // Update amount of free-flying iron and iron inclusions since some of the inclusions are released as silicates are sputtered. This scales with local amount of silicates. Note if all free-flying dust is destroyed then we assume all iron inclusions are also destroyed
+            if(GALSF_ISMDUSTCHEM_MODEL & 8) { // Update amount of free-flying iron and iron inclusions since some of the inclusions are released as silicates are sputtered. This scales with local amount of silicates. Note if all free-flying dust is destroyed then we assume all iron inclusions are also destroyed
                     ISMDustChem_update_iron_inclusions(i, pp, cell);
                 }
             }
         }
-#endif // dust species model w/o size evo
-
-#if (GALSF_ISMDUSTCHEM_MODEL & 2) && defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
+#else
         int k_cycle, n_subcycle;
         double species_yields[NUM_ISMDUSTCHEM_SPECIES] = {0.0};
         double Y_sput, dadt, dust_formula_mass, clumping_factor;
@@ -758,18 +662,21 @@ void update_dust_sputtering(int i, double dtime_gyr, double temp, double rho, st
         for(k=0;k<NUM_ISMDUSTCHEM_SOURCES;k++)  {cell[i].ISMDustChem_Dust_Source[k] *= dust_yields[0]/cell[i].ISMDustChem_Dust_Metal[0];}
         for(k=0;k<NUM_ISMDUSTCHEM_SPECIES;k++)  {cell[i].ISMDustChem_Dust_Species[k] = species_yields[k];}
         for(k=0;k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {cell[i].ISMDustChem_Dust_Metal[k] = dust_yields[k];}
-#endif // dust species model w/ size evo
+#endif // size evo
     } // temperature cutoff
 }
 
 KOKKOS_INLINE_FUNCTION
 void update_dust_shattering_and_coagulation(int i, double dtime_gyr, double temp, double rho, struct particle_data *pp, struct gas_cell_data *cell)
 {
-#if (GALSF_ISMDUSTCHEM_MODEL & 2) && defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
+#ifdef GALSF_ISMDUSTCHEM_GRAINSIZEEVO
 
     // Gas cell volume (cm^-3), relative velocity between colliding grains (cm/s), mass of shattered grains (g), i, j, k grain velocities (cm/s), mach factor for grain velocities, cos theta for angle of impact between two grains
     double Vcell, vikrel, vkjrel, mshat, vgri, vgrk, vgrj, Mach=cell[i].ISMDustChem_MachNumber, cos_imp_angle, b_time_Mach, clumping_factor;
     double vgr[NUM_ISMDUSTCHEM_SIZE_BINS], vrel[NUM_ISMDUSTCHEM_SIZE_BINS][NUM_ISMDUSTCHEM_SIZE_BINS];
+    double m_bin[NUM_ISMDUSTCHEM_SIZE_BINS]; // typical grain mass per bin, depends only on bulk_dens+bin geometry (fixed per species)
+    double vcoag_cache[NUM_ISMDUSTCHEM_SIZE_BINS][NUM_ISMDUSTCHEM_SIZE_BINS]; // grain_outcomes_v_coag_dominik is symmetric in its two size args, precompute once per species
+    double poly[NUM_ISMDUSTCHEM_SIZE_BINS][NUM_ISMDUSTCHEM_SIZE_BINS]; // interaction-rate polynomial, rebuilt each subcycle since it depends on current bin N/slope state
     double nH_cgs = HYDROGEN_MASSFRAC * rho / PROTONMASS_CGS; // hydrogen number dens in cgs units
     // Dust physical properties
     // shattering and coagulation thresholds (cm/s), critical pressure (dyn cm^-2), surface energy per area (dyn cm^-2), Poisson's ratio (dyn cm^-2), Young's modulus
@@ -796,13 +703,12 @@ void update_dust_shattering_and_coagulation(int i, double dtime_gyr, double temp
         if (nH_cgs <= nH_min) {enh_factor=1;}
         else if (nH_cgs <= nH_max) {enh_factor = pow(nH_cgs/nH_min, enh_power);}
         else {enh_factor = COAGULATION_DENSITY_ENHANCEMENT * All.ISMDustChem_CoagDensityEnhancementScaling;}
-        enh_factor = COAGULATION_DENSITY_ENHANCEMENT * All.ISMDustChem_CoagDensityEnhancementScaling;
         nH_cgs *= enh_factor;
         Vcell /= enh_factor;
         // Need to curtail Mach number for grain velocities to be below coagulation threshold
         Mach=1;
     }
-    uint64_t dust_rng_key = (uint64_t)pp[i].ID, dust_rng_ctr = (uint64_t)(11 + All.NumCurrentTiStep);
+    static constexpr uint64_t DUST_IMPACT_ANGLE_RNG_SALT = gizmo_loop_rng_salt("dust_impact_angle"); const uint64_t dust_rng_key = gizmo_rng_particle_event_key(pp[i]);
 
     for(k=0;k<NUM_ISMDUSTCHEM_SPECIES;k++)  {
         if (cell[i].ISMDustChem_Dust_Species[k] <= 0) {continue;} // No dust nothin to do
@@ -830,16 +736,19 @@ void update_dust_shattering_and_coagulation(int i, double dtime_gyr, double temp
         // Calculate relative velocities between grain bins given random impact angle
         // Cant randomize for each term in each sum since this would change vrel for interactions between the same 2 bins
 
-        // WARNING
-        // For some reason using the global random number generator leads to undefined behaviour in the sim at large.
-        // In my case the mechanical feedback routine is producing very large injection masses that don't match up with the expected yields!
-        // Using a new random number generator fixes this for now. Will need to investigate.
-        //cos_imp_angle = 2.0*(get_random_number((MyIDType) (pp[i].ID+5+k))-0.5);
-        cos_imp_angle = 2.0*gizmo_gpu_rand_double(dust_rng_key, dust_rng_ctr++)-1.0;
+        // one impact angle per cell, step and species
+        cos_imp_angle = 2.0*gizmo_gpu_rand_double(dust_rng_key, gizmo_rng_event_counter(DUST_IMPACT_ANGLE_RNG_SALT, (uint64_t)All.Ti_Current, (uint64_t)k))-1.0;
 
         for (bin_i=0;bin_i<NUM_ISMDUSTCHEM_SIZE_BINS;bin_i++) {
-            for (bin_k=0;bin_k<NUM_ISMDUSTCHEM_SIZE_BINS;bin_k++) {
-                vrel[bin_i][bin_k] = sqrt(vgr[bin_i]*vgr[bin_i] + vgr[bin_k]*vgr[bin_k] - 2*vgr[bin_i]*vgr[bin_k]*cos_imp_angle); // cm/s
+            double aic_i = All.ISMDustChem_GrainBinCenters[bin_i];
+            m_bin[bin_i] = 4./3.*M_PI*bulk_dens*aic_i*aic_i*aic_i; // typical grain mass in this bin
+            for (bin_k=bin_i;bin_k<NUM_ISMDUSTCHEM_SIZE_BINS;bin_k++) { // vrel + vcoag are symmetric in (bin_i,bin_k): compute upper triangle once, mirror
+                double aic_k = All.ISMDustChem_GrainBinCenters[bin_k];
+                double vr = sqrt(vgr[bin_i]*vgr[bin_i] + vgr[bin_k]*vgr[bin_k] - 2*vgr[bin_i]*vgr[bin_k]*cos_imp_angle); // cm/s
+                vrel[bin_i][bin_k] = vr; vrel[bin_k][bin_i] = vr;
+                double vc = All.ISMDustChem_VCoagScaling * grain_outcomes_v_coag_dominik(aic_i, aic_k, gamma, E_young, nu_poisson, bulk_dens); // cm/s
+                if (vc > vshat) vc = vshat; // Rare cases where coagualation threshold is higher than shattering threshold
+                vcoag_cache[bin_i][bin_k] = vc; vcoag_cache[bin_k][bin_i] = vc;
             }
         }
 
@@ -848,25 +757,30 @@ void update_dust_shattering_and_coagulation(int i, double dtime_gyr, double temp
         k_cycle=0;
         while (k_cycle <= n_subcycle) {
             dMdt_moved=0; dNdt_moved=0; total_N=0;
+            // rebuild the interaction-rate polynomial cache each subcycle (depends on current per-bin N/slope state, which ISMDustChemEvo_update_bins_given_mass_change updates between subcycles)
+            for (bin_i=0;bin_i<NUM_ISMDUSTCHEM_SIZE_BINS;bin_i++) {
+                for (bin_j=0;bin_j<NUM_ISMDUSTCHEM_SIZE_BINS;bin_j++) {
+                    poly[bin_i][bin_j] = ISMDustChemEvo_fast_shat_coag_poly(i, k, bin_i, bin_j, cell);
+                }
+            }
             for (bin_i=0;bin_i<NUM_ISMDUSTCHEM_SIZE_BINS;bin_i++) {
                 ailower = All.ISMDustChem_GrainBinEdges[bin_i], aiupper = All.ISMDustChem_GrainBinEdges[bin_i+1], aicenter=All.ISMDustChem_GrainBinCenters[bin_i];
-                miavg = 4/3*M_PI*bulk_dens*aicenter*aicenter*aicenter;
+                miavg = m_bin[bin_i];
                 mlost_shat = 0; mgained_shat = 0; mlost_coag = 0; mgained_coag = 0;
 
                 for (bin_k=0;bin_k<NUM_ISMDUSTCHEM_SIZE_BINS;bin_k++) {
                     akcenter=All.ISMDustChem_GrainBinCenters[bin_k];
-                    mk = 4/3*M_PI*bulk_dens*akcenter*akcenter*akcenter;
+                    mk = m_bin[bin_k];
 
                     vikrel = vrel[bin_i][bin_k];
                     // Mass lost from bin i due to shattering collisions with grains in bin k
-                    if (vikrel > vshat) {mlost_shat += All.ISMDustChem_ShatteringScaling * vikrel * shattering_coagulation_polynomial(i, k, bin_i, bin_k, cell);}
-                    vcoag = All.ISMDustChem_VCoagScaling * grain_outcomes_v_coag_dominik(aicenter, akcenter, gamma, E_young, nu_poisson, bulk_dens); // cm/s
-                    if (vcoag > vshat) vcoag = vshat; // Rare cases where coagualation threshold is higher than shattering threshold
+                    if (vikrel > vshat) {mlost_shat += All.ISMDustChem_ShatteringScaling * vikrel * poly[bin_i][bin_k];}
+                    vcoag = vcoag_cache[bin_i][bin_k];
                     // Mass lost from bin i due to coagulating collisions with grains in bin k
-                    if (vikrel <= vcoag) {mlost_coag += All.ISMDustChem_CoagulationScaling * (vikrel) * shattering_coagulation_polynomial(i, k, bin_i, bin_k, cell);}
+                    if (vikrel <= vcoag) {mlost_coag += All.ISMDustChem_CoagulationScaling * (vikrel) * poly[bin_i][bin_k];}
                     for (bin_j=0;bin_j<NUM_ISMDUSTCHEM_SIZE_BINS;bin_j++) {
                         ajcenter=All.ISMDustChem_GrainBinCenters[bin_j];
-                        mj = 4/3*M_PI*bulk_dens*ajcenter*ajcenter*ajcenter; // Typical mass of grains in bin j
+                        mj = m_bin[bin_j]; // Typical mass of grains in bin j
                         vkjrel = vrel[bin_k][bin_j];
 
                         // Calculate the mass of grains injected into bin i
@@ -893,30 +807,25 @@ void update_dust_shattering_and_coagulation(int i, double dtime_gyr, double temp
                             }
                             // Check to injected mass from remnant (if there is any) of grain in bin k after shattering
                             if (mej < mk) {
-                                aremnant = DMAX(0,pow(akcenter*akcenter*akcenter - mej/(4/3*M_PI*bulk_dens),1./3.));
+                                aremnant = DMAX(0,pow(akcenter*akcenter*akcenter - mej/(4./3.*M_PI*bulk_dens),1./3.));
                                 mremnant = DMAX(0,mk-mej);
                                 if (aremnant > ailower && aremnant <= aiupper) {mkj_shat += mremnant;}
                             }
-                            mgained_shat += All.ISMDustChem_ShatteringScaling * vkjrel * mkj_shat * shattering_coagulation_polynomial(i, k, bin_k, bin_j, cell);
+                            mgained_shat += All.ISMDustChem_ShatteringScaling * vkjrel * mkj_shat * poly[bin_k][bin_j];
                         }
-                        vcoag = All.ISMDustChem_VCoagScaling * grain_outcomes_v_coag_dominik(akcenter, ajcenter, gamma, E_young, nu_poisson, bulk_dens); // cm/s
-                        if (vcoag > vshat) vcoag = vshat; // Rare cases where coagualation threshold is higher than shattering threshold
+                        vcoag = vcoag_cache[bin_k][bin_j];
                         // Mass gained in bin i due to coagulating collisions between grains in bin k and bin j producing aggregate grains
                         if (vkjrel <= vcoag) {
                             aaggregate = pow((mk + mj)/(4*M_PI/3*bulk_dens),1./3.);
                             if (aaggregate < aiupper && aaggregate >= ailower) {mkj_coag = (mk + mj)/2;} // Counted twice so divide by 2
                             else {mkj_coag = 0;}
-                            mgained_coag += All.ISMDustChem_CoagulationScaling * (vkjrel) * mkj_coag * shattering_coagulation_polynomial(i, k, bin_k, bin_j, cell);
+                            mgained_coag += All.ISMDustChem_CoagulationScaling * (vkjrel) * mkj_coag * poly[bin_k][bin_j];
                         }
                     }
                 }
                 // Note change in Vcell due to coagulation density enhancement only applied to coagulation mass change
                 total_mlost = (mlost_coag+mlost_shat)*M_PI*miavg; // units of g/s cm^3
                 total_mgained = (mgained_coag+mgained_shat)*M_PI; // units of g/s cm^3
-                if (k_cycle==0) {
-                    cell[i].ISMDustChem_Shat_dMdt[k][bin_i] = (mgained_shat-mlost_shat)*clumping_factor/Vcell; // g/s
-                    cell[i].ISMDustChem_Coag_dMdt[k][bin_i] = (mgained_coag-mlost_coag)*clumping_factor/Vcell; // g/s
-                }
                 dM[bin_i] = (total_mgained-total_mlost)*clumping_factor/Vcell*dt_subcycle*1E9*SECONDS_PER_YEAR; // grams
                 // Keep track of the net mass and number grains moved out of bins for time step subcycling check
                 if (k_cycle==0) {
@@ -1154,7 +1063,7 @@ void ISMDustChemEvo_update_bins_given_grain_size_change(int i, int j, double *bi
             }
             else {avg_size = 0;}
             // 2: number of grains to be rebinned by shrinking grains to the max grain size but conserving mass
-            rebinned_number = new_bin_masses[l+1]/(4/3*M_PI*bulk_dens*pow(m_high_edge,3));
+            rebinned_number = new_bin_masses[l+1]/(4./3.*M_PI*bulk_dens*pow(m_high_edge,3));
             // 3: new average grain size in last bin after shrinking rebinned grains
             new_avg_size = (last_bin_num*avg_size + rebinned_number*m_high_edge) / (last_bin_num + rebinned_number);
             // 4: new total mass after we shift all excess mass back into last bin
@@ -1208,16 +1117,15 @@ void ISMDustChemEvo_update_bins_given_mass_change(int i, int j, double *bin_dM, 
 }
 
 KOKKOS_INLINE_FUNCTION
-double shattering_coagulation_polynomial(int i, int spec_indx, int bin_i, int bin_j, struct gas_cell_data *cell)
+double ISMDustChemEvo_explicit_shat_coag_poly(double ail, double aiu, double aic, double ajl, double aju, double ajc, double Ni, double si, double Nj, double sj)
 {
-    double Ni, Nj, si, sj, ail, aiu, aic, ajl, aju, ajc, Iij;
-    ail = All.ISMDustChem_GrainBinEdges[bin_i], aiu = All.ISMDustChem_GrainBinEdges[bin_i+1]; aic = All.ISMDustChem_GrainBinCenters[bin_i];
-    ajl = All.ISMDustChem_GrainBinEdges[bin_j], aju = All.ISMDustChem_GrainBinEdges[bin_j+1]; ajc = All.ISMDustChem_GrainBinCenters[bin_j];
-    Ni = cell[i].ISMDustChem_Dust_NumberInBin[spec_indx][bin_i]; si = cell[i].ISMDustChem_Dust_SlopeInBin[spec_indx][bin_i];
-    Nj = cell[i].ISMDustChem_Dust_NumberInBin[spec_indx][bin_j]; sj = cell[i].ISMDustChem_Dust_SlopeInBin[spec_indx][bin_j];
     /* Interaction rate between grains of bin_i and bin_j.
-       An ugly polynomial but it's analytically solvable */
-    Iij = (12*(2*aiu*aiu + 3*aiu*(ajl + aju) + 2*(ajl*ajl + ajl*aju + aju*aju))*Ni*Nj +
+       An ugly polynomial but it's analytically solvable. Every term contains exactly one of
+       {Ni,si} and one of {Nj,sj}: this is bilinear in (Ni,si) vs (Nj,sj), so the geometry-only
+       coefficients can be precomputed once (ISMDustChemEvo_precompute_poly_coeffs) and combined
+       per-particle via a 4-term dot product (ISMDustChemEvo_fast_shat_coag_poly) instead of
+       re-evaluating this full expression every call. */
+    double Iij = (12*(2*aiu*aiu + 3*aiu*(ajl + aju) + 2*(ajl*ajl + ajl*aju + aju*aju))*Ni*Nj +
      6*aiu*(-2*aic*(2*aiu*aiu + 3*aiu*(ajl + aju) + 2*(ajl*ajl + ajl*aju + aju*aju)) +
         aiu*(3*aiu*aiu + 4*aiu*(ajl + aju) + 2*(ajl*ajl + ajl*aju + aju*aju)))*Nj*si +
      6*(-3*ajl*ajl*ajl*ajl + 2*aiu*aiu*(2*ajc - ajl - aju)*(ajl - aju) + 3*aju*aju*aju*aju + 4*ajc*(ajl*ajl*ajl - aju*aju*aju) +
@@ -1237,7 +1145,22 @@ double shattering_coagulation_polynomial(int i, int spec_indx, int bin_i, int bi
            aju*aju*(-4*Nj + (4*ajc - 3*aju)*aju*sj) +
            4*aic*(3*ajl*Nj + 3*ajc*ajl*ajl*sj - 2*ajl*ajl*ajl*sj + aju*(3*Nj + aju*(-3*ajc + 2*aju)*sj)))))/72.;
 
-    return DMAX(0,Iij); // Limit to 0 to avoid negative values due to rounding errors
+    return Iij;
+}
+
+/* ISMDustChemEvo_precompute_poly_coeffs (host-only, writes All.* config, runs once at init) is
+   defined in ism_dust_chemistry.cc, NOT here — this header is included non-inline by 5 different
+   .cc files (merge_split.cc, io.cc, cooling.cc, hydro_toplevel.cc, ism_dust_chemistry.cc itself),
+   so a non-KOKKOS_INLINE_FUNCTION definition here would emit a strong symbol in every one of them
+   (multiple-definition link error). See ism_dust_chemistry.cc for the TU that owns this symbol. */
+
+KOKKOS_INLINE_FUNCTION
+double ISMDustChemEvo_fast_shat_coag_poly(int i, int spec_indx, int bin_i, int bin_j, struct gas_cell_data *cell)
+{
+    double Ni = cell[i].ISMDustChem_Dust_NumberInBin[spec_indx][bin_i], si = cell[i].ISMDustChem_Dust_SlopeInBin[spec_indx][bin_i];
+    double Nj = cell[i].ISMDustChem_Dust_NumberInBin[spec_indx][bin_j], sj = cell[i].ISMDustChem_Dust_SlopeInBin[spec_indx][bin_j];
+    return DMAX(0, All.ISMDustChem_C_NiNj[bin_i][bin_j]*Ni*Nj + All.ISMDustChem_C_Njsi[bin_i][bin_j]*si*Nj
+                 + All.ISMDustChem_C_Nisj[bin_i][bin_j]*Ni*sj + All.ISMDustChem_C_sisj[bin_i][bin_j]*si*sj); // Limit to 0 to avoid negative values due to rounding errors
 }
 
 KOKKOS_INLINE_FUNCTION

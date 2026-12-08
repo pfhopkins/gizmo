@@ -31,8 +31,7 @@ double rt_photoion_chem_return_temperature(int i, double internal_energy, struct
 #ifdef RT_ILIEV_TEST1
     return 1e4; // use a fixed temp if this special flag for numerical testing is enabled
 #endif
-    double mol_wt = 4 / (1 + 3 * HYDROGEN_MASSFRAC + 4 * HYDROGEN_MASSFRAC * cell[i].Ne);
-    return mol_wt * (cell[i].gamma_eos_value()-1) * internal_energy * U_TO_TEMP_UNITS;
+    return cell[i].gas_temperature_at_u(internal_energy); /* composition from the cooling solve, rather than a local estimate from Ne */
 }
 
 
@@ -44,6 +43,9 @@ void rt_update_chemistry_for_particle(int i, struct particle_data *pp, struct ga
 {
     if(pp[i].Type != 0) return;
     double dtime = get_particle_timestep_in_physical(i, pp);
+#if defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING)
+    dtime *= All.Transport_Subcycle_dt_fraction; /* called N times in the subcycle loop, each with dt/N, as cooling is */
+#endif
     if(dtime <= 0 || cell[i].Mass <= 0) return;
 
     double fac = UNIT_TIME_IN_CGS / (UNIT_LENGTH_IN_CGS*UNIT_LENGTH_IN_CGS*UNIT_LENGTH_IN_CGS);
@@ -159,11 +161,11 @@ void rt_update_chemistry_for_particle(int i, struct particle_data *pp, struct ga
 
 void rt_get_sigma(void)
 {
-    /* rt_get_sigma writes initialization fields to host All. Under 93897f62
-       the device-pass redirect (`#define All AllDeviceMirror`) is gated, 
-       so on the host pass `All` already resolves to the host
-       extern. The push_macro/undef block below is now defensive-only
-       (belt-and-suspenders), retained to document host-write intent. */
+    /* rt_get_sigma writes initialization fields to host All. The device-pass
+       redirect (`#define All AllDeviceMirror`) is gated, so on the host pass
+       `All` already resolves to the host extern. The push_macro/undef block
+       below is now defensive-only (belt-and-suspenders), retained to
+       document host-write intent. */
 #pragma push_macro("All")
 #undef All
     extern struct global_data_all_processes All;
@@ -176,18 +178,23 @@ void rt_get_sigma(void)
     }
     double fac = 1.0 / (UNIT_LENGTH_IN_CGS*UNIT_LENGTH_IN_CGS);
 
-#ifndef RT_PHOTOION_MULTIFREQUENCY
-    /* just the hydrogen ionization bin */
-    All.rt_ion_sigma_HI[RT_FREQ_BIN_H0] = 6.3e-18 * fac; // cross-section (blackbody-weighted) for photons
-    All.rt_ion_nu_min[RT_FREQ_BIN_H0] = 13.6; // minimum frequency [in eV] of photons of interest
-    All.rt_nu_eff_eV[RT_FREQ_BIN_H0] = 27.2; // typical blackbody-weighted frequency [in eV] of photons of interest: to convert energies to numbers
-    All.rt_ion_G_HI[RT_FREQ_BIN_H0] = (All.rt_nu_eff_eV[RT_FREQ_BIN_H0]-13.6)*ELECTRONVOLT_IN_ERGS/UNIT_ENERGY_IN_CGS; // absorption cross-section weighted photon energy in code units
-#else
-
-    /* now we use the multi-bin spectral information */
+    /* Integrate a blackbody at the source effective temperature over each ionizing band, so the
+       single-band and multi-band treatments go through one piece of machinery. This separates two
+       quantities that are physically distinct and were previously forced to satisfy
+       G = nu_eff - 13.6 with a hard-coded nu_eff of 27.2 eV:
+         rt_nu_eff_eV  the number-weighted mean photon energy, for converting energy to photon number
+         rt_ion_G_*    the cross-section-weighted mean excess energy, i.e. the photoelectron energy
+       Tying them together over-heated the gas and mis-counted the photons. */
+#ifdef RT_CHEM_PHOTOION_HE
 #define N_BINS_FOR_IONIZATION 4
     double nu_vec[N_BINS_FOR_IONIZATION] = {13.6, 24.6, 54.4, 70.0};
     int i_vec[N_BINS_FOR_IONIZATION] = {RT_FREQ_BIN_H0, RT_FREQ_BIN_He0, RT_FREQ_BIN_He1, RT_FREQ_BIN_He2};
+#else
+#define N_BINS_FOR_IONIZATION 1
+    /* one hydrogen-ionizing band spanning 13.6 eV to the same upper limit the multi-band case uses */
+    double nu_vec[N_BINS_FOR_IONIZATION] = {13.6};
+    int i_vec[N_BINS_FOR_IONIZATION] = {RT_FREQ_BIN_H0};
+#endif
 
     int i, j, integral=10000;
     double e, d_nu, e_start, e_end, sum_HI_sigma=0, sum_HI_G=0, hc=C_LIGHT_CGS*6.6262e-27, I_nu, sig, f, fac_two, T_eff, sum_egy_allbands=0;
@@ -275,7 +282,6 @@ void rt_get_sigma(void)
     for(i = 0; i < N_RT_FREQ_BINS; i++) {All.rt_ion_precalc_stellar_luminosity_fraction[i] /= sum_egy_allbands;}
 
     if(ThisTask == 0) {for(i = 0; i < N_RT_FREQ_BINS; i++) {printf("%g %g | %g %g | %g %g\n",All.rt_ion_sigma_HI[i]/fac, All.rt_ion_G_HI[i]/fac_two,All.rt_ion_sigma_HeI[i]/fac, All.rt_ion_G_HeI[i]/fac_two,All.rt_ion_sigma_HeII[i]/fac, All.rt_ion_G_HeII[i]/fac_two);}}
-#endif
 #pragma pop_macro("All")
 }
 
@@ -291,13 +297,28 @@ void rt_update_chemistry(void)
     int *chem_indices = (int *) malloc(N_active * sizeof(int));
     {int j = 0; for(int i : ActiveParticleList) {if(P[i].Type == 0) chem_indices[j++] = i;}}
 
-    if(N_active >= GPU_MIN_PARTICLES_FOR_OFFLOAD)
+    if(gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, N_active))
     {
         GIZMO_GPU_ENSURE_ALL_FRESH(); /* device RT chemistry kernel reads All mirrors; tiny-N CPU path reads host All directly */
         /* Gather into compact SharedSpace arrays */
         int batch_n = N_active;
-        struct particle_data *compact_P    = (struct particle_data *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(batch_n * sizeof(struct particle_data));
-        struct gas_cell_data *compact_Cell = (struct gas_cell_data *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(batch_n * sizeof(struct gas_cell_data));
+        const size_t chem_stage_bytes = (size_t) batch_n * (sizeof(struct particle_data)
+                                                            + sizeof(struct gas_cell_data));
+        struct particle_data *compact_P    = (struct particle_data *) gizmo_gpu_alloc_shared((size_t) batch_n * sizeof(struct particle_data), NULL);
+        struct gas_cell_data *compact_Cell = (struct gas_cell_data *) gizmo_gpu_alloc_shared((size_t) batch_n * sizeof(struct gas_cell_data), NULL);
+        if(!compact_P || !compact_Cell) {
+            /* Released here and nulled, because this path falls through to the
+             * shared release at the end of the block rather than returning. */
+            if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell); compact_Cell = NULL;}
+            if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);    compact_P = NULL;}
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "radiative chemistry: could not stage %d cells (%.1f MB); "
+                     "their ionization states are not advanced",
+                     batch_n, (double) chem_stage_bytes / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(7719, msg, __FILE__, __LINE__, __FUNCTION__);
+            batch_n = 0;
+        }
         for(int j = 0; j < batch_n; j++)
         {
             compact_P[j]    = P[chem_indices[j]];
@@ -322,33 +343,23 @@ void rt_update_chemistry(void)
         }
         gpu_particles_arena_invalidate(); /* host P/CellP scattered; arena stale */
 
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);
-        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);
+        if(compact_Cell) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_Cell);}
+        if(compact_P)    {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
 
     } else if(N_active > 0)
     { /* CPU path: OpenMP-parallel dispatch (fallback for small N on GPU builds) */
-        struct particle_data *compact_P    = (struct particle_data *) malloc(N_active * sizeof(struct particle_data));
-        struct gas_cell_data *compact_Cell = (struct gas_cell_data *) malloc(N_active * sizeof(struct gas_cell_data));
-        for(int j = 0; j < N_active; j++)
-        {
-            compact_P[j]    = P[chem_indices[j]];
-            compact_Cell[j] = CellP[chem_indices[j]];
-        }
+        /* Updated in place. rt_update_chemistry_for_particle reads and writes only
+         * element i of the arrays it is handed, so the host gains nothing by
+         * compacting first: the copy in and the copy back are pure overhead here.
+         * The device path above still stages, because there the compaction is what
+         * puts the elements somewhere the kernel can read. */
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
         for(int j = 0; j < N_active; j++)
         {
-            rt_update_chemistry_for_particle(j, compact_P, compact_Cell);
+            rt_update_chemistry_for_particle(chem_indices[j], P, CellP);
         }
-        for(int j = 0; j < N_active; j++)
-        {
-            int ii = chem_indices[j];
-            CellP[ii] = compact_Cell[j];
-            P[ii]     = compact_P[j];
-        }
-        free(compact_Cell);
-        free(compact_P);
     } /* end CPU/GPU path selection */
 
     free(chem_indices);

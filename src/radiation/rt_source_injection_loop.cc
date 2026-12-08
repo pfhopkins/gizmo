@@ -3,16 +3,16 @@
  *
  * Inline pair body (rt_source_injection_pair_body), structs, and
  * KOKKOS_INLINE_FUNCTION Spec hooks live in rt_source_injection_loop.h so they
- * inline from device kernels (Mode A) and host walkers (Mode B / brute oracle).
+ * inline from device kernels (Mode A) and host walkers (Mode B).
  * This translation unit holds host-only hooks: search_radius,
  * populate_call_scalars (NlrCommonScalars common), populate/cleanup_device_context
  * (UVM staging), apply_active_writeback (no-op), merge_accum, ghost-writeback
- * manifest + lifecycle hooks, compare_accum, rt_source_injection_fill_local
+ * manifest + lifecycle hooks, rt_source_injection_fill_local
  * (the per-source host pack — SSOT), and the non-template wrapper
  * `rt_source_injection_run_loop` (the only entry point from the host
  * orchestration TU in radiation/rt_source_injection.cc).
  *
- * Phase 4 / Wave 3 / rt_source_injection. Written by Phil Hopkins
+ * rt_source_injection. Written by Phil Hopkins
  * (phopkins@caltech.edu) for GIZMO.
  */
 
@@ -59,12 +59,15 @@ bool RtSrcInjectionSpec::is_active(int i)
 /* ============================================================================
  * SEARCH RADIUS
  *
- * SSOT is RtSrcLocalIn::KernelRadius (un-scaled). Under
- * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION the legacy host code at
- * rt_source_injection.cc:91 scaled the BVH search radius by ×3 (because the
- * pair kernel rejects only when r >= h_i AND r >= h_j; we need to discover h_j
- * neighbors out to ~3*h_i). The ×3 lives HERE only — the LocalIn carries the
- * truthful un-scaled radius the pair kernel logic uses.
+ * The source's own un-scaled KernelRadius. The pair kernel accepts a gas
+ * neighbor when r < h_i OR (under angle-weighting) r < h_j, so discovery must
+ * cover both the i-side reach (h_i) and the j-side reach (gas whose own kernel
+ * reaches the source). The SYMMETRIC search discovers the j-side (r < h_j)
+ * reach independently, so the source radius does NOT need to be inflated to
+ * find large-h_j gas. A one-sided search that lacks j-side discovery must
+ * over-search to ~3*h_i to approximate it; for sparse sources with large
+ * h_i that inflation imports a 27x shell of candidates the pair kernel then
+ * rejects, and can engulf a whole distant mass concentration.
  * ========================================================================== */
 double RtSrcInjectionSpec::search_radius(const neighbor_loop_args& args,
                                          int active_slot, int i)
@@ -76,9 +79,6 @@ double RtSrcInjectionSpec::search_radius(const neighbor_loop_args& args,
     } else {
         h = (double)args.P[i].KernelRadius;   /* fallback; shouldn't fire in production */
     }
-#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
-    h *= 3.0;
-#endif
     return h;
 }
 
@@ -103,7 +103,6 @@ RtSrcInjectionSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
 void RtSrcInjectionSpec::populate_device_context(const neighbor_loop_args& args,
                                                   DeviceContext& ctx)
 {
-    ctx.oracle_dry_run = false;
 
     Aux *aux = nlr_aux<RtSrcInjectionSpec>(args);
     const int N = args.num_active;
@@ -112,7 +111,18 @@ void RtSrcInjectionSpec::populate_device_context(const neighbor_loop_args& args,
         return;
     }
     RtSrcLocalIn *uvm = (RtSrcLocalIn *)
-        Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(N * sizeof(RtSrcLocalIn));
+        gizmo_gpu_alloc_shared((size_t) N * sizeof(RtSrcLocalIn), NULL);
+    if(!uvm) {
+        ctx.per_active_local = nullptr;
+        ctx.populate_failed = 1;
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "radiation source injection: could not stage %d active sources (%.1f MB); "
+                 "no photons are injected",
+                 N, (double)((size_t) N * sizeof(RtSrcLocalIn)) / (1024.0 * 1024.0));
+        gizmo_request_controlled_stop(7729, msg, __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
     std::memcpy(uvm, aux->host_locals, N * sizeof(RtSrcLocalIn));
     ctx.per_active_local = uvm;
 }
@@ -141,14 +151,6 @@ void RtSrcInjectionSpec::apply_active_writeback(const neighbor_loop_args& /*args
     /* intentionally empty */
 }
 
-/* ============================================================================
- * MERGE — additive on both telemetry fields.
- * ========================================================================== */
-void RtSrcInjectionSpec::merge_accum(AccumData& local_accum, const AccumData& peer_accum)
-{
-    local_accum.sum_dE     += peer_accum.sum_dE;
-    local_accum.pair_count += peer_accum.pair_count;
-}
 
 /* ============================================================================
  * HOST-FILL HELPER (SSOT)
@@ -172,6 +174,9 @@ void rt_source_injection_fill_local(int i,
     loc->Pos                         = P_host[i].Pos;
     loc->KernelRadius                = P_host[i].KernelRadius;
     loc->KernelSum_Around_RT_Source  = P_host[i].KernelSum_Around_RT_Source;
+#if defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+    loc->Is_Sink                     = (P_host[i].Type == 5) ? 1 : 0;
+#endif
 
     double lum[N_RT_FREQ_BINS];
     int active_check = rt_get_source_luminosity(i, 0, lum, P_host, CellP_host);
@@ -194,8 +199,10 @@ void rt_source_injection_fill_local(int i,
         else                                          { loc->Luminosity[k] = lum[k] * dt; }
     }
 #ifdef RT_REINJECT_ACCRETED_PHOTONS
+    loc->Reinjected_Energy = 0;
     if (P_host[i].Type == 5 && active_check) {
         loc->Luminosity[N_RT_FREQ_BINS - 1] += P_host[i].Sink_accreted_photon_energy;
+        loc->Reinjected_Energy = P_host[i].Sink_accreted_photon_energy;
         P_host[i].Sink_accreted_photon_energy = 0;
     }
 #endif
@@ -261,22 +268,9 @@ void RtSrcInjectionSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
     ghost_writeback_end_bundle(rtsrcinjection_ghost_writeback_bundle_ptr());
 }
 
-/* ============================================================================
- * DIAGNOSTICS — env-gated oracle compare.
- *
- * AccumData here is TELEMETRY (sum_dE = Σ_pair wk*Σ_k Lum[k]; pair_count). Not
- * a physics surrogate — the real j-side writes are atomic_add direct in the
- * pair kernel, and audited by the per-field ghost-writeback bundle.
- * ========================================================================== */
-double RtSrcInjectionSpec::compare_accum(const AccumData& local, const AccumData& oracle)
-{
-    const double va = local.sum_dE;
-    const double vb = oracle.sum_dE;
-    const double denom = std::fmax(1.0, std::fmax(std::fabs(va), std::fabs(vb)));
-    const double rel_dE = std::fabs(va - vb) / denom;
-    const double pair_diff = (local.pair_count == oracle.pair_count) ? 0.0 : 1.0;
-    return std::fmax(rel_dE, pair_diff);
-}
+/* This Spec accumulates nothing per active: the real j-side writes are
+ * atomic_add direct in the pair kernel, and are carried cross-rank by the
+ * per-field ghost-writeback bundle above. */
 
 /* ============================================================================
  * RUNNER WRAPPER (non-template)
@@ -288,13 +282,14 @@ double RtSrcInjectionSpec::compare_accum(const AccumData& local, const AccumData
  * Caller pre-conditions:
  *   - active_src + host_locals are toplevel-owned buffers, valid for the
  *     duration of this call.
- *   - global_num_active > 0 (host TU has done the MPI_Allreduce gate).
+ *   - some rank has an active source (host TU has done the MPI_Allreduce gate).
  *   - rt_source_injection_initial_operations_preloop has already run for any
  *     gas-source self-emission case.
  * ========================================================================== */
 void rt_source_injection_run_loop(const int *active_src,
                                    const struct RtSrcLocalIn *host_locals,
-                                   int num_active)
+                                   int num_active,
+                                   int any_active_sink)
 {
     RtSrcInjectionSpec::Aux aux{};
     aux.host_locals     = host_locals;
@@ -310,6 +305,14 @@ void rt_source_injection_run_loop(const int *active_src,
     args.num_active  = num_active;
     args.aux         = &aux;
 
+#ifdef RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
+    if (!any_active_sink) {
+        run_neighbor_loop<RtSrcInjectionOnewaySpec>(args);
+        return;
+    }
+#else
+    (void)any_active_sink;
+#endif
     run_neighbor_loop<RtSrcInjectionSpec>(args);
 }
 

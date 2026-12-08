@@ -1,4 +1,4 @@
-/* gpu_pseudo_update.h — Step 13 Phase 6.7
+/* gpu_pseudo_update.h
  *
  * GPU/SoA-native replacements for the three CPU end-game stages that run
  * after gpu_topology_writeback_d_to_aos in force_treebuild (and in
@@ -8,8 +8,8 @@
  *   6.7b  gpu_scatter_pseudo_to_soa()    post-exchange AoS→SoA scatter
  *   6.7c  gpu_topnode_moment_resum()     replaces force_treeupdate_pseudos()
  *
- * Phase 6.8a removed the trailing gpu_gravity_tree_mark_all_dirty() call;
- * Phase 7.a removed the entire mark_dirty/dirty_/seed_dirty_ machinery.
+ * The trailing gpu_gravity_tree_mark_all_dirty() call and the entire
+ * mark_dirty/dirty_/seed_dirty_ machinery have been removed.
  * The SoA stays authoritative throughout: build kernels populate it, the
  * GPU drift kernel updates it in-place per stale-Ti_current node.
  *
@@ -24,32 +24,37 @@
 extern "C" {
 #endif
 
-/* Phase 6.7a: Bitflag pass.  Three GPU parallel_for waves up father_soa:
+/* Bitflag pass.  Three GPU parallel_for waves up father_soa:
  *   1. BITFLAG_TOPLEVEL              from each DomainNodeIndex[i]
  *   2. BITFLAG_INTERNAL_TOPLEVEL     from parent of each DomainNodeIndex[i]
  *   3. BITFLAG_DEPENDS_ON_LOCAL_ELEMENT  from each ThisTask-owned topleaf
  * Then mirrors bitflags_soa[0..NTopnodes) → Nodes[].u.d.bitflags (AoS) so
- * that force_exchange_pseudodata (still CPU in 6.7a/b) can read correct
+ * that force_exchange_pseudodata (still CPU) can read correct
  * bitflags from AoS.  Replaces force_flag_localnodes().  Returns 0 on
  * success. */
 int gpu_force_flag_localnodes(void);
 
-/* Phase 6.7b: After force_exchange_pseudodata() has scattered foreign-rank
+/* After force_exchange_pseudodata() has scattered foreign-rank
  * pseudo moments into AoS Nodes[], copy them into the corresponding SoA
  * slots so the SoA is authoritative for all topleaf nodes.  O(NTopleaves)
  * CPU loop.  Returns 0 on success. */
 int gpu_scatter_pseudo_to_soa(void);
 
-/* Phase 9.2-pre: After let_unpack_and_install copies a foreign sender's
- * NODE+extNODE bytes into the AoS foreign-node range, mirror the same
- * data into the SoA so the GPU walk can read foreign nodes via SoA.
- * `slot_base_abs` is the absolute Node index of the first foreign node
- * for this sender (= MaxPart + MaxNodes + Numforeignnodes_at_start_of_sender),
- * `count` is the number of consecutive foreign nodes to scatter.
- * Returns 0 on success. */
-int gpu_scatter_foreign_to_soa(int slot_base_abs, int count);
+/* Mirror a contiguous batch of `n` imported decoded records starting at absolute node index
+ * `no_first` into the SoA `m`, streaming one field array at a time. */
+struct gpu_gravity_tree_soa_t;
+struct LETNodeWire;
+void gpu_mirror_publish_imported_batch(struct gpu_gravity_tree_soa_t *m, int no_first,
+                                       const struct LETNodeWire *recs, int n);
+void gpu_mirror_publish_imported_node(struct gpu_gravity_tree_soa_t *m, int no, const struct LETNodeWire *rec);
+/* The LET install's decode-and-store pass on the device (GPU_TREE_PASSES_ON_DEVICE): -1 = every block installed, >= 0 = the lowest
+   failing block, -2 = not taken (no device copy; nothing written). */
+struct let_install_block;
+long long gpu_let_install_blocks(const unsigned char *recv_buf, size_t recv_bytes, const struct let_install_block *blocks, int nblocks,
+                                 integertime ti_build, int full_bytes, int leaf_bytes, int foreign_id_cap,
+                                 int *foreign_remote_id_host, int foreign_remote_id_cap);
 
-/* Phase 9.2-pre: mirror a single AoS field write into the corresponding SoA
+/* Mirror a single AoS field write into the corresponding SoA
  * slot.  Used by let_unpack_and_install to redirect a local topleaf's
  * nextnode at the foreign subtree root inside SoA, since the topleaf's SoA
  * entry was last populated by the GPU build pipeline (which knew nothing
@@ -61,7 +66,14 @@ int gpu_set_soa_nextnode(int abs_idx, int new_nextnode);
  * with their AoS edits between full tree builds. */
 int gpu_set_soa_sibling(int abs_idx, int new_sibling);
 
-/* Phase 6.7c: Re-sum ancestor topnode moments directly in SoA after the
+/* Bitflags twin of gpu_set_soa_nextnode: mirror one node's AoS bitflags word into its SoA slot. */
+int gpu_set_soa_bitflags(int abs_idx, unsigned int new_bitflags);
+
+/* Mirror one foreign node's leaf_tag update into the SoA foreign-leaf sidecar (used when
+ * an on-demand LET patch attaches children to a previously truncated foreign node). */
+int gpu_set_soa_foreign_leaf_tag(int abs_idx, int new_tag);
+
+/* Re-sum ancestor topnode moments directly in SoA after the
  * foreign pseudo data is in place (i.e. after gpu_scatter_pseudo_to_soa).
  * Recursive CPU walk of the topnode tree (all NTopnodes nodes; typically
  * O(100-1000) so CPU is fine).  Reads/writes SoA bitflags, s, mass,

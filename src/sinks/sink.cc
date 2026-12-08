@@ -6,6 +6,7 @@
 #include "../declarations/allvars.h"
 #include "../declarations/gpu_rng.h"
 #include "../core/proto.h"
+#include "../mesh/gpu_neighbor_list.h"   /* gizmo_mark_position_dirty_indices */
 #include "../mesh/kernel.h"
 #include "../gravity/gravtree_force_kernel.h"   /* shared angleweight SSOT (grav_sink_fb_angleweight) */
 #include "../mesh/ghost_writeback.h"
@@ -87,110 +88,6 @@ void sink_accretion(void)
 
 
 
-/* calculate escape velocity to use for bounded-ness calculations relative to the sink */
-double sink_vesc(int j, double mass, double r_code, double sink_softening)
-{
-    double cs_to_add = 10. / UNIT_VEL_IN_KMS; /* we can optionally add a 'fudge factor' to v_esc to set a minimum value; useful for -some- galaxy applications */
-#if defined(SINK_SEED_GROWTH_TESTS) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINK_GRAVCAPTURE_FIXEDSINKRADIUS)
-    cs_to_add = 0;
-#endif
-    double m_eff = mass + P[j].Mass; // acount for 2-body mass
-#if defined(SINK_SEED_GROWTH_TESTS) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINK_GRAVCAPTURE_FIXEDSINKRADIUS)
-    double gas_density = -1; if(P[j].Type == 0) {gas_density = CellP[j].Density;}
-#ifdef GRAIN_FLUID
-    if((1<<P[j].Type) & GRAIN_PTYPES) {gas_density = P[j].Gas_Density;}
-#endif
-    if(gas_density > 0) {m_eff += 4.*M_PI * r_code*r_code*r_code * gas_density;} // assume an isothermal sphere interior, for Shu-type solution
-#endif
-    double hinv = 1./sink_softening, fac=2.*All.G*m_eff/All.cf_atime;
-#if defined(SINK_REPOSITION_ON_POTMIN)
-    return sqrt(fac/r_code + cs_to_add*cs_to_add); // in this case BH dynamics are intentionally inexact and gravitational BH velocities not well-resolved, so use the larger Keplerian term here
-#endif
-    return sqrt(fac*fabs(kernel_gravity(r_code*hinv,hinv,hinv*hinv*hinv,-1)) + cs_to_add*cs_to_add); // accounts for softening [non-Keplerian inside softening]
-}
-
-/* check whether a particle is sufficiently bound to the BH to qualify for 'gravitational capture' */
-int sink_check_boundedness(int j, double vrel, double vesc, double dr_code, double sink_radius) // need to know the sink radius, which can be distinct from both the softening and search radii
-{
-#if defined(SINK_REPOSITION_ON_POTMIN)
-    if(P[j].Type == 5) {return 1;} // if this module is active, we aren't doing exact BH-BH dynamics, so default is to be unrestrictive for BH-BH mergers //
-#endif
-
-    /* if pair is a gas particle make sure to account for its pressure and internal energy */
-    double cs=0; if(P[j].Type==0) {
-        double vA = CellP[j].Alfven_speed();
-        if(fabs(CellP[j].gamma_eos_value()-1) < 0.1) {cs = sqrt(vA*vA + 3.*CellP[j].Pressure/CellP[j].Density);} // assume you're running gamma ~ 1 to hack an isothermal EOS, so we assume gamma=5/3 for boundedness calculation
-        else {cs = sqrt(vA*vA + 2.*CellP[j].InternalEnergy);} // effective speed [since what we really want is internal energy] to add to relative velocity to compare with escape speed for boundedness check
-    } // use the fast MHD wavespeed to account for magnetic+thermal energy (but not e.g. cosmic ray), in allowing accretion //
-
-#ifdef SINGLE_STAR_SINK_DYNAMICS
-    double gas_density = -1; if(P[j].Type == 0) {gas_density = CellP[j].Density;}
-#ifdef GRAIN_FLUID
-    if((1<<P[j].Type) & GRAIN_PTYPES) {gas_density = P[j].Gas_Density;}
-#endif
-    if(gas_density > 0)
-    {
-        if((P[j].Get_Particle_Size() > sink_radius*1.396263) && (P[j].Type == 0)) {return 0;} // particle volume should be less than sink volume, enforcing a minimum spatial resolution around the sink
-#if defined(COOLING)  // check if we're probably sitting at the bottom of a quasi-hydrostatic Larson core
-        double nHcgs = HYDROGEN_MASSFRAC * (gas_density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS);
-        if(nHcgs > 1e13 && (cs > 0.1 * vrel || P[j].Type != 0)) {double m_eff = 4. * M_PI * dr_code * dr_code * dr_code * gas_density; vesc = DMAX(sqrt(2*All.G * m_eff / dr_code), vesc);} // assume an isothermal sphere interior, for Shu-type solution, and re-estimate vesc using self-gravity of the gas
-#endif
-    }
-#endif
-
-    double v2 = (vrel*vrel+cs*cs)/(vesc*vesc); int bound = 0;
-    if(v2 < 1)
-    {
-        double apocenter = dr_code / (1.-v2); // furthest distance the cell -could- get from the sink, on a purely radial orbit [ignoring internal energy effects, in e.g. a Keplerian potential, this is approximately twice the equivalent circular orbit, while for a highly-eccentric orbit, this is exactly the apocentric radius]
-        double apocenter_max = 2.*SinkParticle_GravityKernelRadius; //  = few x epsilon (softening length); check that this is within 2x epsilon is statement that circular orbit with equivalent energy is entirely inside epsilon //
-#ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS // Bate 1995-style criterion, with a fixed sink/accretion radius that is distinct from both the force softening and the search radius
-#ifdef GRAIN_FLUID
-        if((1 << P[j].Type) & (GRAIN_PTYPES)) {if(dr_code>1.4*sink_radius) {return 0;} else {return 1;}} // simply yes-no, if bound and within sink radius, gets accreted
-#endif
-        if(dr_code>sink_radius) {return 0;} else {return 1;} // simply yes-no, if bound and within sink radius, gets accreted
-#endif
-#if !defined(SINGLE_STAR_SINK_DYNAMICS) && !defined(SINK_GRAVCAPTURE_FIXEDSINKRADIUS) && defined(SINK_SEED_GROWTH_TESTS)
-        double r_j = ForceSoftening_KernelRadius(j);
-        if(P[j].Type == 0) {r_j = DMAX(r_j , P[j].KernelRadius);}
-        apocenter_max = DMAX(10.0*SinkParticle_GravityKernelRadius,DMIN(50.0*SinkParticle_GravityKernelRadius,r_j));
-        if(P[j].Type == 5) {apocenter_max = DMIN(apocenter_max , 1.*SinkParticle_GravityKernelRadius);}
-#endif
-        if(apocenter < apocenter_max) {bound = 1;}
-    }
-    return bound;
-}
-
-
-
-/* weight function for local (short-range) coupling terms from the sink particle, including the single-scattering radiation pressure and the bal winds */
-double sink_fb_angleweight_localcoupling(int j, double cos_theta, double r, double H_kernel)
-{
-    // this follows what we do with SNe, and applies a normalized weight based on the fraction of the solid angle subtended by the particle //
-    if(r <= 0 || H_kernel <= 0) return 0;
-    double H_j = P[j].KernelRadius;
-    if((r >= H_j && r >= H_kernel) || (H_j <= 0) || (P[j].Mass <= 0) || (CellP[j].Density <= 0)) return 0;
-    /* now calculate all the kernel quantities we need */
-    double hinv=1./H_kernel,hinv_j=1./H_j,hinv3_j=hinv_j*hinv_j*hinv_j,wk_j=0,u=r/H_kernel; /* note these lines and many below assume 3D sims! */
-    double dwk_j=0,u_j=r*hinv_j,hinv4_j=hinv_j*hinv3_j,V_j=P[j].Mass/CellP[j].Density;
-    double hinv3=hinv*hinv*hinv,hinv4=hinv*hinv3,wk=0,dwk=0;
-    if(u<1) {kernel_main(u,hinv3,hinv4,&wk,&dwk,0);} else {wk=dwk=0;}
-    if(u_j<1) {kernel_main(u_j,hinv3_j,hinv4_j,&wk_j,&dwk_j,0);} else {wk_j=dwk_j=0;}
-    double V_i = 4.*M_PI/3. * H_kernel*H_kernel*H_kernel / (All.DesNumNgb * All.SinkNgbFactor); // this is approximate, will be wrong (but ok b/c just increases weight to neighbors) when not enough neighbors found //
-    if(V_i<0 || isnan(V_i)) {V_i=0;}
-    if(V_j<0 || isnan(V_j)) {V_j=0;}
-    double face_area = fabs(V_i*V_i*dwk + V_j*V_j*dwk_j); // effective face area //
-    wk = 0.5 * (1. - 1./sqrt(1. + face_area / (M_PI*r*r))); // corresponding geometric weight //
-#if defined(SINK_FB_VOLUMEWEIGHTED)
-    wk = 0.5 * (V_j/V_i) * (V_i*wk + V_j*wk_j); // weight in the limit N_particles >> 1 for equal-mass particles (accounts for self-shielding if some in dense disk)
-#endif
-#if defined(SINK_FB_COLLIMATED)
-    double costheta2=cos_theta*cos_theta, eps_width_jet=0.35; eps_width_jet*=eps_width_jet; /* eps_width^2 is approximate with in radians of 'core' of jet */
-    wk *= eps_width_jet * (eps_width_jet + costheta2) / ((eps_width_jet + 1) * (eps_width_jet + (1-costheta2)));
-#endif
-    if((wk <= 0)||(isnan(wk))) return 0; // no point in going further, there's no physical weight here
-    return wk;
-}
-
 
 
 /* function below is used for long-range sink particle radiation fields -- used only in the forcetree routines (where they
@@ -210,7 +107,7 @@ double sink_fb_angleweight(double sink_lum_input, Vec3<double>& sink_angle, doub
 void set_sink_mdot(int i, int n, double dt)
 {
     double mdot=0; int k; k=0;
-    double soundspeed2; soundspeed2 = CellP[n].soundspeed2_from_u(SinkTempInfo[i].Sink_SurroudingGasInternalEnergy);
+    double soundspeed2; soundspeed2 = soundspeed2_from_u_nongas(SinkTempInfo[i].Sink_SurroudingGasInternalEnergy); /* n indexes the sink, which has no cell entry */
 #ifdef SINK_GRAVACCRETION
     double m_tmp_for_accrate, mdisk_for_accrate, sink_mass, fac;
     double rmax_for_accrate,fgas_for_accrate,f_disk_for_accrate, f0_for_accrate;
@@ -382,7 +279,7 @@ void set_sink_mdot(int i, int n, double dt)
         if(SINK_MDOT_FROM_ALPHAMODEL>0) {t_acc_disk = 100. * t_acc_disk * (1 / (Gm_i * DMIN(reff, j*j*Gm_i))) / soundspeed2;} // Shakura-Sunyaev prescription with alpha=0.01, using minimum of sink and circularization radius
 #endif
 #if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES)
-        t_acc_disk = DMIN(t_acc_disk , 50. / UNIT_TIME_IN_YR); /* custom hack for now for 'fast' disk accretion - will be replaced by physical model later */
+        t_acc_disk = DMIN(t_acc_disk , 50. / UNIT_TIME_IN_YR); /* imposes a fast fixed disk-accretion timescale as an approximation, pending a physical model */
 #endif
 #if defined(TIDAL_TIMESTEP_CRITERION) /* limit the accretion timescale to not be more than some multiple of the maximum disk dynamical time allowed by tidal truncation */
         double tidal_tensor_mag2 = P[n].tidal_tensorps.frobenius_norm_sq();
@@ -421,7 +318,7 @@ void set_sink_mdot(int i, int n, double dt)
             double mdot_ROI_alt = psi_magdisk * P[n].Sink_Mass_Reservoir * omega_enc;
             if(mdot_ROI_alt > mdot_ROI) {mdot_ROI = mdot_ROI_alt;}
         }
-        double mdot_Edd = m_sink / (5.e7 / UNIT_TIME_IN_YR);
+        double mdot_Edd = sink_eddington_mdot(m_sink);
         double mdot_crit_ROI = (2.*psi_magdisk) * mdot_Edd;
         mdot = 0;
         if(mdot_ROI > mdot_crit_ROI)
@@ -459,14 +356,16 @@ void set_sink_mdot(int i, int n, double dt)
     {
         omega_ri=sqrt(All.G*P[n].DensityAroundParticle*All.cf_a3inv); /* dynamical frequency in physical units */
         n0_sgrid_elements=10.0; norm_subgrid=0.55*3.256/sqrt(n0_sgrid_elements);
-        nsubgridvar=(long)P[n].ID + (long)(All.Time/((All.TimeMax-All.TimeBegin)/1000.));
-        /* this line just allows 'resetting' the time constants every so often, while generally keeping them steady */
+        nsubgridvar=(long)(All.Time/((All.TimeMax-All.TimeBegin)/1000.));
+        /* this line just allows 'resetting' the time constants every so often, while generally keeping them steady: the draws below depend only on the sink's identity and this interval */
+        static constexpr uint64_t SUBGRID_PHASE_RNG_SALT = gizmo_loop_rng_salt("sink_subgrid_variability_phase"), SUBGRID_AMPLITUDE_RNG_SALT = gizmo_loop_rng_salt("sink_subgrid_variability_amplitude");
+        const uint64_t subgrid_key = gizmo_rng_particle_identity((uint64_t)P[n].ID, (uint64_t)P[n].ID_child_number, 0); /* not the generation: a sink advances it with every cell it spawns */
         double fac;
         if(All.ComovingIntegrationOn) {fac=omega_ri * (evaluate_time_since_t_initial_in_Gyr(0.001)/(UNIT_TIME_IN_GYR));} else {fac=omega_ri * All.Time;} /* All.Time is physical time, this is good */
         if(n0_sgrid_elements >= 1) {
             for(jsub=1;jsub<=n0_sgrid_elements;jsub++) {
-                varsg1=gizmo_gpu_rand_double((uint64_t)nsubgridvar, (uint64_t)jsub);
-                varsg2=gizmo_gpu_rand_gaussian((uint64_t)nsubgridvar, (uint64_t)(100+jsub));
+                varsg1=gizmo_gpu_rand_double(subgrid_key, gizmo_rng_event_counter(SUBGRID_PHASE_RNG_SALT, (uint64_t)nsubgridvar, (uint64_t)jsub));
+                varsg2=gizmo_gpu_rand_gaussian(subgrid_key, gizmo_rng_event_counter(SUBGRID_AMPLITUDE_RNG_SALT, (uint64_t)nsubgridvar, (uint64_t)jsub));
                 time_var_subgridvar=fac*pow(omega_ri*dt,-((float)jsub)/n0_sgrid_elements) + 2.*M_PI*varsg1;
                 mdot *= exp( norm_subgrid*cos(time_var_subgridvar)*varsg2 );
             }}
@@ -676,9 +575,6 @@ int sink_isactive(int i)
 void sink_final_operations(void)
 {
     int i, k, n, bin; double dt, mass_disk, mdot_disk, MgasBulge, MstarBulge, r0; k=0;
-#ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
-    int count_sink_elim=0, tot_sink_elim;
-#endif
 
 #ifdef SINK_REPOSITION_ON_POTMIN
     for (int n : ActiveParticleList)
@@ -686,7 +582,7 @@ void sink_final_operations(void)
             if(P[n].Sink_PotentialMinimumOfNeighbors < 0.5 * SINK_MINPOTVALUE_INIT)
             {
                 double fac_sink_shift=0;
-                dt = get_particle_feedback_timestep_in_physical(n);
+                dt = get_particle_feedback_timestep_in_physical(n, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
                 dt = P[n].dt_since_last_gas_search;
 #endif
@@ -701,6 +597,8 @@ void sink_final_operations(void)
                     if(fac_sink_shift > 1.e-4) {fac_sink_shift = 1.-exp(-fac_sink_shift);} // make sure we can't overshoot by using this smooth interpolation function
                 }
                 P[n].Pos += (P[n].Sink_PotentialMinimumOfNeighborsPos - P[n].Pos) * fac_sink_shift;
+                gizmo_mark_position_dirty_indices(&n, 1);
+                gravity_note_set_positions(&n, 1);
             }
 #endif
 
@@ -712,15 +610,9 @@ void sink_final_operations(void)
         /* Skip swallowed-sink slots. sink_swk_pair_kernel zeroes Mass / Sink_Mass / Sink_Mdot
          * on the absorbed sink; running radiation-loss / timebin accounting / protostellar
          * evolution (ps_Tc bisection) on those zeroed fields is the cause of the post-Accretion-done
-         * Vista stall + degenerate-input ps_Tc warnings. Increment count_sink_elim here to preserve
-         * the pre-fix bookkeeping (the prior late-check at end of loop body served the same role
-         * AFTER the bad protostellar-update call). */
-        if(P[n].Type != 5 || P[n].Mass <= 0 || !isfinite(P[n].Mass) || P[n].SwallowID != 0) {
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-            count_sink_elim++;
-#endif
-            continue;
-        }
+         * Vista stall + degenerate-input ps_Tc warnings. They are not counted out of All.TotSinks here: the
+         * rearrange that removes them does that. */
+        if(P[n].Type != 5 || P[n].Mass <= 0 || !isfinite(P[n].Mass) || P[n].SwallowID != 0) {continue;}
         int update_sink_moments = 0; // flag whether to go into the block below updating conserved quantities like mass, momentum, etc
         if(P[n].Mass > 0)
         {
@@ -734,6 +626,7 @@ void sink_final_operations(void)
         {
 #ifdef HERMITE_INTEGRATION
             P[n].AccretedThisTimestep = 1;
+            const Vec3<double> pos_before_accretion = P[n].Pos, vel_before_accretion = P[n].Vel;
 #endif
             double m_new; m_new = P[n].Mass + SinkTempInfo[i].accreted_Mass;
 #if (SINK_FOLLOW_ACCRETED_ANGMOM == 1) /* in this case we are only counting this if its coming from BH particles */
@@ -747,6 +640,20 @@ void sink_final_operations(void)
 #endif
 #if defined(SINK_FOLLOW_ACCRETED_COM) && !defined(SINK_REPOSITION_ON_POTMIN)
             P[n].Pos = (P[n].Pos*m_new + SinkTempInfo[i].accreted_centerofmass) / m_new;
+            gizmo_mark_position_dirty_indices(&n, 1);
+            gravity_note_set_positions(&n, 1);
+#endif
+#ifdef HERMITE_INTEGRATION
+            if(eligible_for_hermite(n, P))
+            {   /* The Hermite predictor and corrector that follow rebuild this step's end state from the state saved at its
+                   start. Accretion changed position and velocity at the step's end, so shift that starting state such that both
+                   return the post-accretion state: the velocity by the velocity jump, the position by the position jump less the
+                   distance that velocity jump would otherwise add over the step. */
+                const double dt_grav = get_gravkick_factor(P[n].Ti_begstep, P[n].Ti_begstep + P[n].integertime_step(), n, 0);
+                const Vec3<double> dvel = P[n].Vel - vel_before_accretion;
+                P[n].OldVel += dvel;
+                P[n].OldPos += (P[n].Pos - pos_before_accretion) - dvel * dt_grav;
+            }
 #endif
 #if defined(SINK_FOLLOW_ACCRETED_ANGMOM)
             P[n].Sink_Specific_AngMom = (P[n].Sink_Specific_AngMom*P[n].Mass + SinkTempInfo[i].accreted_J) / m_new;
@@ -779,7 +686,7 @@ void sink_final_operations(void)
 
         /* Correct for the mass loss due to radiation and BAL winds */
         /* always substract the radiation energy from P[n].Sink_Mass && P[n].Mass */
-        dt = get_particle_feedback_timestep_in_physical(n);
+        dt = get_particle_feedback_timestep_in_physical(n, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
         dt = P[n].dt_since_last_gas_search;
 #endif
@@ -795,7 +702,7 @@ void sink_final_operations(void)
 #if defined(SINGLE_STAR_TIMESTEPPING)
         /* save local effective signal velocity of gas for sink particle CFL-like timestep criterion */
         P[n].Sink_SurroundingGasVel = SinkTempInfo[i].Sink_SurroundingGasVel.norm_sq();
-        P[n].Sink_SurroundingGasVel += CellP[n].soundspeed2_from_u(SinkTempInfo[i].Sink_SurroudingGasInternalEnergy);
+        P[n].Sink_SurroundingGasVel += soundspeed2_from_u_nongas(SinkTempInfo[i].Sink_SurroudingGasInternalEnergy); /* n indexes the sink, which has no cell entry */
         P[n].Sink_SurroundingGasVel = sqrt(P[n].Sink_SurroundingGasVel);
 #endif
 
@@ -806,7 +713,7 @@ void sink_final_operations(void)
         dm_wind = DMAX(P[n].Sink_Mdot_ROI - P[n].Sink_Mdot, 0.) * dt; /* wind mass loss rate from the alpha disk */
 #endif
 #ifdef SINGLE_STAR_FB_JETS
-        if((P[n].Sink_Mass * UNIT_MASS_IN_SOLAR < 0.01) || P[n].Mass < 3.5*P[n].Sink_Formation_Mass) {dm_wind = 0;} // no jets launched yet if <0.01 msun or if we haven't accreted enough to get a reliable jet direction
+        dm_wind = single_star_jet_mdot(n) * dt; // the unclamped jet rate, shared with the wind/jet channel comparison so the two cannot pick different rates; zero before the jet is launched. The clamps below still limit what is actually taken
 #endif
         if(dm_wind > P[n].Mass) {dm_wind = P[n].Mass;}
 #if defined(SINK_ALPHADISK_ACCRETION)
@@ -817,13 +724,22 @@ void sink_final_operations(void)
         if(dm_wind > P[n].Sink_Mass) {dm_wind = P[n].Sink_Mass;}
         P[n].Sink_Mass -= dm_wind;
 #endif
+#ifdef SINGLE_STAR_FB_JETS
+        /* accretion-tied jet mass always banks in its own reservoir, whether or not the jets currently hold
+           the discrete-spawn channel. If they do not, it simply waits here: unlike the winds below, jets get
+           no continuous-injection fallback. Zero dm_wind so the unconditional add at the bottom, which serves
+           the no-jets build and the SNe ejecta, cannot double-count this into unspawned_wind_mass. */
+        P[n].unspawned_jet_mass += dm_wind; dm_wind = 0;
+#endif
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
 #if defined(SINGLE_STAR_FB_WINDS)
        if(P[n].ProtoStellarStage == 5) {
-           if(P[n].wind_mode == 1) {
-                dm_wind = single_star_wind_mdot(n,0) * dt;
-                P[n].Sink_Mass -= dm_wind;
-            }
+           if(P[n].wind_mode == 1) { // the winds hold the discrete-spawn channel: compute and bank the main-sequence wind mass loss here
+                double dm_wind_star = single_star_wind_mdot(n,0) * dt;
+                P[n].Sink_Mass -= dm_wind_star;
+                P[n].unspawned_wind_mass += dm_wind_star;
+                dm_wind = 0; // the jet-formula value above is already banked in its own reservoir, so keep the add at the bottom from stacking on top of dm_wind_star
+            } // else: the jets hold the channel, so wind mass loss is handled entirely by the continuous mechanical_fb injection, which computes the same rate and debits Sink_Mass there (mechfb_loop.cc); doing nothing here avoids debiting the same mass twice
         } // wind loss rate previously calculated in stellar_evolution at the end of the previous timestep: remove mass lost via winds
 #endif
 #if defined(SINGLE_STAR_FB_SNE)
@@ -849,9 +765,18 @@ void sink_final_operations(void)
             }
         }
 #endif
+#if defined(SINGLE_STAR_FB_JETS)
+        /* past the jets/winds competition: fold whatever is still waiting in the jet reservoir into the wind
+           reservoir, which is what drains from here on. This covers stage 7 as well as 6, because a star can
+           collapse straight to a relic (white dwarf, or direct-collapse black hole) without ever passing
+           through the supernova stage, and that mass has already been debited from the sink. */
+        if(P[n].ProtoStellarStage >= 6) {P[n].unspawned_wind_mass += P[n].unspawned_jet_mass; P[n].unspawned_jet_mass = 0;}
+#endif
 #endif
         P[n].unspawned_wind_mass += dm_wind;
-        double n_unspawned = P[n].unspawned_wind_mass / ((SINK_WIND_SPAWN)*target_mass_for_wind_spawning(n)); // number of spawned gas cells that can be made from the mass in the reservoir
+        /* the same pair of calls the eligibility test in spawn_sink_wind_feedback() makes, so the two cannot
+           disagree; pairing one reservoir with the other channel's cell mass would misjudge this by their ratio */
+        double n_unspawned = *active_unspawned_mass_ptr(n) / ((SINK_WIND_SPAWN)*target_mass_for_wind_spawning(n)); // number of spawned gas cells that can be made from the mass in the reservoir
         if(n_unspawned> Max_Unspawned_MassUnits_fromSink) {Max_Unspawned_MassUnits_fromSink = n_unspawned;} // track the maximum integer number of elements this sink could spawn
 #endif
 
@@ -861,6 +786,7 @@ void sink_final_operations(void)
 
         /* dump the results to the 'sink_details' files */
         mass_disk=0; mdot_disk=0; MgasBulge=0; MstarBulge=0; r0 = P[n].KernelRadius * All.cf_atime;
+        Vec3<double> pos_reported = gizmo_reported_position(P[n].Pos);
 #ifdef SINK_ALPHADISK_ACCRETION
         mass_disk = P[n].Sink_Mass_Reservoir;
         mdot_disk = SinkTempInfo[i].mdot_reservoir;
@@ -874,19 +800,19 @@ void sink_final_operations(void)
 #ifdef SINGLE_STAR_STARFORGE_DEFAULTS
         fprintf(FdSinksDetails, "time=%.16g ID=%llu mtot=%g msink=%g mdisk=%g sink_mdot=%g mdot_disk=%g  dtime=%g ngb_density=%g ngb_internalenergy=%g mgas_kernel=%g mstar_kernel=%g r_kernel=%g pos=%2.16g %2.16g %2.16g vel=%2.16g %2.16g %2.16g angmom_kernel=%g %g %g  sink_angmom=%g %g %g\n",
                 All.Time, (unsigned long long)P[n].ID,  P[n].Mass, P[n].Sink_Mass, mass_disk, P[n].Sink_Mdot, mdot_disk, dt, P[n].DensityAroundParticle*All.cf_a3inv, SinkTempInfo[i].Sink_SurroudingGasInternalEnergy,
-                SinkTempInfo[i].Mgas_in_Kernel, SinkTempInfo[i].Mstar_in_Kernel, r0, P[n].Pos[0], P[n].Pos[1], P[n].Pos[2],  P[n].Vel[0], P[n].Vel[1], P[n].Vel[2],
+                SinkTempInfo[i].Mgas_in_Kernel, SinkTempInfo[i].Mstar_in_Kernel, r0, pos_reported[0], pos_reported[1], pos_reported[2],  P[n].Vel[0], P[n].Vel[1], P[n].Vel[2],
                 SinkTempInfo[i].Jgas_in_Kernel[0], SinkTempInfo[i].Jgas_in_Kernel[1], SinkTempInfo[i].Jgas_in_Kernel[2], P[n].Sink_Specific_AngMom[0]*P[n].Mass, P[n].Sink_Specific_AngMom[1]*P[n].Mass, P[n].Sink_Specific_AngMom[2]*P[n].Mass ); fflush(FdSinksDetails);
 #else
         fprintf(FdSinksDetails, "time=%.16g ID=%llu  mtot=%g msink=%g mdisk=%g sink_mdot=%g mdot_disk=%g dtime=%g ngb_density=%g ngb_internalenergy=%g sfr_kernel=%g mgas_kernel=%g mstar_kernel=%g mgasbulge=%g mstarbulge=%g r_kernel=%g pos=%2.16g %2.16g %2.16g vel=%2.16g %2.16g %2.16g angmomgas_kernel=%g %g %g angmomstar_kernel=%g %g %g\n",
                 All.Time, (unsigned long long)P[n].ID,  P[n].Mass, P[n].Sink_Mass, mass_disk, P[n].Sink_Mdot, mdot_disk, dt, P[n].DensityAroundParticle*All.cf_a3inv, SinkTempInfo[i].Sink_SurroudingGasInternalEnergy, SinkTempInfo[i].Sfr_in_Kernel,
-                SinkTempInfo[i].Mgas_in_Kernel, SinkTempInfo[i].Mstar_in_Kernel, MgasBulge, MstarBulge, r0, P[n].Pos[0], P[n].Pos[1], P[n].Pos[2],  P[n].Vel[0], P[n].Vel[1], P[n].Vel[2],
+                SinkTempInfo[i].Mgas_in_Kernel, SinkTempInfo[i].Mstar_in_Kernel, MgasBulge, MstarBulge, r0, pos_reported[0], pos_reported[1], pos_reported[2],  P[n].Vel[0], P[n].Vel[1], P[n].Vel[2],
                 SinkTempInfo[i].Jgas_in_Kernel[0], SinkTempInfo[i].Jgas_in_Kernel[1], SinkTempInfo[i].Jgas_in_Kernel[2], SinkTempInfo[i].Jstar_in_Kernel[0], SinkTempInfo[i].Jstar_in_Kernel[1], SinkTempInfo[i].Jstar_in_Kernel[2] ); fflush(FdSinksDetails);
 #endif
 #else
 
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
         fprintf(FdSinksDetails, "Timestep Summary: BH=%llu time=%.16g msink=%g mdisk=%g mtot=%g sink_mdot=%g mdot_disk=%g ngb_density=%g ngb_internalenergy=%g  pos=%2.16g %2.16g %2.16g\n", (unsigned long long)P[n].ID, All.Time, P[n].Sink_Mass, mass_disk, P[n].Mass, P[n].Sink_Mdot, mdot_disk,
-                P[n].DensityAroundParticle*All.cf_a3inv, SinkTempInfo[i].Sink_SurroudingGasInternalEnergy, P[n].Pos[0], P[n].Pos[1], P[n].Pos[2]); fflush(FdSinksDetails);
+                P[n].DensityAroundParticle*All.cf_a3inv, SinkTempInfo[i].Sink_SurroudingGasInternalEnergy, pos_reported[0], pos_reported[1], pos_reported[2]); fflush(FdSinksDetails);
 #endif
 #endif
 
@@ -898,16 +824,12 @@ void sink_final_operations(void)
 
 /* check promotion and clipping flags */
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-        singlestar_subgrid_protostellar_evolution_update_track(n, dm, dt);
-        if((P[n].Type!=5) || (P[n].Mass<=0) || !isfinite(P[n].Mass)) {count_sink_elim++;} // our subroutine has promoted or removed this sink: one fewer BH-type particle exists now //
+        singlestar_subgrid_protostellar_evolution_update_track(n, dm, dt); // a sink left with no mass is removed, and All.TotSinks updated, by the next rearrange_particle_sequence()
+#elif defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        P[n].MaxFeedbackVel = single_star_feedback_velocity_fortimestep(n); /* the track update above sets this when it is compiled; otherwise the start-up placeholder would stay */
 #endif
         
     } // for(i=0; i<N_active_loc_Sink; i++)
-
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-    MPI_Allreduce(&count_sink_elim, &tot_sink_elim, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    All.TotSinks -= tot_sink_elim;
-#endif
 
 }
 

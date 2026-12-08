@@ -18,12 +18,6 @@
 #define DEDNER_IMPLICIT_LIMITER 0.75
 #endif
 
-#if defined(TURB_DIFFUSION)
-#define SAVE_FACE_DENSITY 1
-#endif
-#if defined(MAGNETIC)
-#define SAVE_FACE_BFIELD 1
-#endif
 #if defined(VISCOSITY) && defined(MAGNETIC)
 //#define SAVE_FACE_VFIELD 1 // for now we use a simpler midpoint velocity; this should be updated for hydro solvers (not just mhd) //
 #endif
@@ -44,6 +38,10 @@ struct Input_vec_Riemann
 {
     struct Conserved_var_Riemann L;
     struct Conserved_var_Riemann R;
+#ifdef GENERAL_RELATIVITY
+    struct gr_metric gr;            /*!< metric coefficients at the face */
+    Vec3<double> v_frame;           /*!< Eulerian velocity of the face */
+#endif
 };
 struct Riemann_outputs
 {
@@ -58,11 +56,8 @@ struct Riemann_outputs
     MyDouble phi_normal_db;
 #endif
 #endif
-#ifdef SAVE_FACE_DENSITY
-    MyDouble Face_Density;
-#endif
-#ifdef SAVE_FACE_BFIELD
-    Vec3<MyDouble> Face_B;
+#ifdef MAGNETIC
+    MyDouble Face_MagneticPressure; /* symmetric magnetic-pressure estimate used by the MFM entropic energy switch (see HLLD_Riemann_solver) */
 #endif
 #ifdef SAVE_FACE_VFIELD
     Vec3<MyDouble> Face_Vel;
@@ -172,7 +167,7 @@ static GIZMO_GPU_FUNCTION void reconstruct_face_states(double Q_i, MyFloat Grad_
 #else
     double fac_minmax = 0.5; /* 0.5, 0.1 works; 1.0 unstable; 0.75 is stable but begins to 'creep' */
     double fac_meddev = 0.375; /* 0.25,0.375 work well; 0.5 unstable; 0.44 is on-edge */
-#if (SLOPE_LIMITER_TOLERANCE == 2)
+#if (SLOPE_LIMITER_TOLERANCE == 2) && !defined(GENERAL_RELATIVITY) /* GR: no aggressive slope limiters */
     fac_minmax=0.75;
     fac_meddev=0.40;
 #endif
@@ -357,9 +352,6 @@ static GIZMO_GPU_FUNCTION void Riemann_solver(struct Input_vec_Riemann Riemann_v
     if((Riemann_out->P_M<0)||(isnan(Riemann_out->P_M))||(Riemann_out->P_M>press_tot_limiter))
     {
         Riemann_solver_exact(Riemann_vec, Riemann_out, n_unit, v_line_L, v_line_R, cs_L, cs_R, h_L, h_R);
-#ifdef SAVE_FACE_DENSITY
-        Riemann_out->Face_Density = 0.5*(Riemann_vec.L.rho + Riemann_vec.R.rho);
-#endif
     }
 #endif // cooling/galsf
 #endif // eos_general
@@ -369,8 +361,7 @@ static GIZMO_GPU_FUNCTION void Riemann_solver(struct Input_vec_Riemann Riemann_v
     {
         double rho_k,s_k,v_k,cs_m = DMAX(Riemann_vec.L.cs,Riemann_vec.R.cs);
 #ifdef MAGNETIC
-        double v_line_L = dot(Riemann_vec.L.v, n_unit);
-        double v_line_R = dot(Riemann_vec.R.v, n_unit);
+        double v_line_L = Riemann_vec.L.v[0], v_line_R = Riemann_vec.R.v[0]; /* the states were rotated to the face above: component 0 is along n_unit */
 #endif
         if(Riemann_out->S_M>0) {rho_k=Riemann_vec.L.rho; v_k=v_line_L; s_k=DMIN(v_line_L,v_line_R)-cs_m;} else {rho_k=Riemann_vec.R.rho; v_k=v_line_R; s_k=DMAX(v_line_L,v_line_R)+cs_m;}
         if(s_k != Riemann_out->S_M) {Riemann_out->Mdot_estimated=rho_k*Riemann_out->S_M*(s_k-v_k)/(s_k-Riemann_out->S_M);} else {Riemann_out->Mdot_estimated=0;}
@@ -401,18 +392,6 @@ static GIZMO_GPU_FUNCTION void HLLC_Riemann_solver(struct Input_vec_Riemann Riem
     Riemann_out->Fluxes.rho = 0; /* vanishes by definition in this frame */
     Riemann_out->Fluxes.v = Riemann_out->P_M * n_unit; /* becomes extremely simple for MFM in this frame */
     Riemann_out->Fluxes.p = Riemann_out->P_M * Riemann_out->S_M; /* becomes extremely simple for MFM in this frame */
-#ifdef SAVE_FACE_DENSITY
-    {double tol_s_fd = 1.e-12 * (fabs(S_L) + fabs(S_R) + MIN_REAL_NUMBER);
-    if((fabs(Riemann_out->S_M) < tol_s_fd) || ((Riemann_out->P_M<=0)&&(!isnan(Riemann_out->P_M))))
-    {
-        Riemann_out->Face_Density = 0.5*(Riemann_vec.L.rho+Riemann_vec.R.rho);
-    } else {
-        Riemann_out->Face_Density = 0.5 * (Riemann_vec.L.rho*(S_L-v_line_L)/(S_L-Riemann_out->S_M) +
-                                           Riemann_vec.R.rho*(S_R-v_line_R)/(S_R-Riemann_out->S_M));
-        if(fabs(Riemann_out->S_M-S_L) < tol_s_fd) {Riemann_out->Face_Density=Riemann_vec.L.rho;}
-        if(fabs(Riemann_out->S_M-S_R) < tol_s_fd) {Riemann_out->Face_Density=Riemann_vec.R.rho;}
-    }}
-#endif
 #endif
 }
 
@@ -455,14 +434,6 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_Rusanov(struct Input_vec_Riemann R
     Riemann_out->Fluxes.v = 0.5 * (f_rho_left * Riemann_vec.L.v + f_rho_right * Riemann_vec.R.v + (Riemann_vec.L.p + Riemann_vec.R.p) * n_unit);
     Riemann_out->Fluxes.p = 0.5 * (f_rho_left * h_L + f_rho_right * h_R + S_plus * (Riemann_vec.R.p - Riemann_vec.L.p));
 #endif
-#ifdef SAVE_FACE_DENSITY
-    {double tol_s_rs = 1.e-12 * (fabs(S_L) + fabs(S_R) + MIN_REAL_NUMBER);
-    Riemann_out->Face_Density = 0.5 * (Riemann_vec.L.rho*(S_L-v_line_L)/(S_L-Riemann_out->S_M) +
-                                       Riemann_vec.R.rho*(S_R-v_line_R)/(S_R-Riemann_out->S_M));
-    if(fabs(Riemann_out->S_M-S_L) < tol_s_rs) {Riemann_out->Face_Density=Riemann_vec.L.rho;}
-    if(fabs(Riemann_out->S_M-S_R) < tol_s_rs) {Riemann_out->Face_Density=Riemann_vec.R.rho;}
-    if((Riemann_out->P_M<=0)&&(!isnan(Riemann_out->P_M))) {Riemann_out->Face_Density = 0.5*(Riemann_vec.L.rho+Riemann_vec.R.rho);}}
-#endif
     return;
 }
 
@@ -501,9 +472,6 @@ static GIZMO_GPU_FUNCTION void Riemann_solver_KurganovTadmor_PWK(struct Input_ve
     Riemann_out->Fluxes.rho = 0; /* vanishes by definition in this frame */
     Riemann_out->Fluxes.v = (Riemann_vec.R.v-Riemann_vec.L.v)*(f_rho_left*f_rho_right*denom) + (Riemann_out->P_M)*n_unit;
     Riemann_out->Fluxes.p = (S_M*(f_rho_left*Riemann_vec.R.p + f_rho_right*Riemann_vec.L.p) + (h_R-h_L)*f_rho_left*f_rho_right) * denom;
-#endif
-#ifdef SAVE_FACE_DENSITY
-    Riemann_out->Face_Density = 0.5*(Riemann_vec.L.rho+Riemann_vec.R.rho);
 #endif
     return;
 }
@@ -610,9 +578,6 @@ static GIZMO_GPU_FUNCTION void HLLC_fluxes(struct Input_vec_Riemann Riemann_vec,
         Riemann_out->Fluxes.rho = Riemann_vec.L.rho * (v_line_L - v_line_frame);
         Riemann_out->Fluxes.p = Riemann_vec.L.rho * h_L * (v_line_L - v_line_frame) + Riemann_vec.L.p * v_line_frame;
         Riemann_out->Fluxes.v = Riemann_out->Fluxes.rho * Riemann_vec.L.v + Riemann_vec.L.p * n_unit;
-#ifdef SAVE_FACE_DENSITY
-        Riemann_out->Face_Density = Riemann_vec.L.rho;
-#endif
     } else {
         if((S_L <= v_line_frame)&&(v_line_frame <= S_M))
         {
@@ -626,9 +591,6 @@ static GIZMO_GPU_FUNCTION void HLLC_fluxes(struct Input_vec_Riemann Riemann_vec,
 
             dv2 = nfac * (S_L - v_line_frame) * (S_M - v_line_L) + Riemann_vec.L.p;
             Riemann_out->Fluxes.v = Riemann_out->Fluxes.rho * Riemann_vec.L.v + dv2 * n_unit;
-#ifdef SAVE_FACE_DENSITY
-            Riemann_out->Face_Density = nfac;
-#endif
         } else {
             if((S_M <= v_line_frame)&&(v_line_frame <= S_R))
             {
@@ -642,16 +604,10 @@ static GIZMO_GPU_FUNCTION void HLLC_fluxes(struct Input_vec_Riemann Riemann_vec,
 
                 dv2 = nfac * (S_R - v_line_frame) * (S_M - v_line_R) + Riemann_vec.R.p;
                 Riemann_out->Fluxes.v = Riemann_out->Fluxes.rho * Riemann_vec.R.v + dv2 * n_unit;
-#ifdef SAVE_FACE_DENSITY
-                Riemann_out->Face_Density = nfac;
-#endif
             } else {
                 Riemann_out->Fluxes.rho = Riemann_vec.R.rho * (v_line_R - v_line_frame);
                 Riemann_out->Fluxes.p = Riemann_vec.R.rho * h_R * (v_line_R - v_line_frame) + Riemann_vec.R.p * v_line_frame;
                 Riemann_out->Fluxes.v = Riemann_out->Fluxes.rho * Riemann_vec.R.v + Riemann_vec.R.p * n_unit;
-#ifdef SAVE_FACE_DENSITY
-                Riemann_out->Face_Density = Riemann_vec.R.rho;
-#endif
             }
         }
     }
@@ -1152,6 +1108,7 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
             vdotB_L,vdotB_R,B2_L,B2_R,cs2rho_L,cs2rho_R,tmp,c_eff,Bx2,rho_wt_L,rho_wt_R;
     struct Conserved_var_Riemann U_s,U_ss,V_s, *Interface_State;
     Interface_State = &Riemann_vec.L;
+    double face_magnetic_pressure = -1; /* set where the two sides' star states differ in tangential field; otherwise taken from the interface state */
     B2_L = Riemann_vec.L.B.norm_sq();
     B2_R = Riemann_vec.R.B.norm_sq();
 
@@ -1177,7 +1134,9 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
 #ifdef DIVBCLEANING_DEDNER
     /* use the solution for the modified Bx, given the action of the phi-field; 
         however this must be slope-limited to ensure the 'corrected' Bx remains stable */
-#if !defined(MHD_CONSTRAINED_GRADIENT) || defined(COOLING) || defined(GALSF)
+#if !defined(MHD_CONSTRAINED_GRADIENT) && !defined(MHD_MODIFIED_GRADIENT)
+    /* (never under the constrained- or modified-gradient methods: both minimize the face sum of (1/2)(B_L+B_R).A,
+        so the face-normal field must be that same arithmetic mean; the wavespeed-weighted mean would re-introduce divergence) */
     /* this is the formulation from E. Gaburov assuming -two- wavespeeds (cL and cR); this down-weights the correction term
      under some circumstances, which appears to increase stability */
     double cL = Riemann_out->cfast_L; // may want to try with correction for approach speed; this helps to stabilize things in the cL=cR case
@@ -1280,8 +1239,10 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
     if(within_sampled_vacuum == 1)
     {
         
-        /* ok, we are supersonically separating, the only safe thing to do is to assign no fluxes of conserved quantities */
-        P_M = MIN_REAL_NUMBER; S_M = v_frame = Riemann_out->B_normal_corrected = 0; // vanishing //
+        /* ok, we are supersonically separating, the only safe thing to do is to assign no fluxes of conserved quantities.
+           The face-normal magnetic field is NOT zeroed: across a vacuum the density vanishes but B_n is continuous into the
+           neighbour, so the face keeps the normal field computed above (it enters the divergence and the moving-face terms) */
+        P_M = MIN_REAL_NUMBER; S_M = v_frame = 0; // vanishing //
 #ifdef DIVBCLEANING_DEDNER
         Riemann_out->phi_normal_mean = Riemann_out->phi_normal_db = 0; // vanishing
 #endif
@@ -1354,6 +1315,28 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                     Riemann_out->Fluxes.B[1] -= S_L * Riemann_vec.L.B[1];
                     Riemann_out->Fluxes.B[2] -= S_L * Riemann_vec.L.B[2];
 
+                    /* the right-hand star state: needed for the star-star state, and for the face magnetic pressure when the two star states are not joined */
+                    V_s.rho = rho_wt_R / (S_R - S_M);
+                    double sqrt_rho_star_alt = sqrt(V_s.rho);
+                    V_s.v[0] = S_M;
+                    V_s.B[0] = Bx;
+                    tmp = rho_wt_R * (S_R - S_M) - Bx2;
+                    if(fabs(tmp) < SMALL_NUMBER * P_M)
+                    {
+                        V_s.v[1] = Riemann_vec.R.v[1];
+                        V_s.v[2] = Riemann_vec.R.v[2];
+                        V_s.B[1] = Riemann_vec.R.B[1];
+                        V_s.B[2] = Riemann_vec.R.B[2];
+                    } else {
+                        tmp = 1/tmp;
+                        tmp2 = tmp * (S_M - vxR) * Bx;
+                        V_s.v[1] = Riemann_vec.R.v[1] - Riemann_vec.R.B[1] * tmp2;
+                        V_s.v[2] = Riemann_vec.R.v[2] - Riemann_vec.R.B[2] * tmp2;
+                        tmp2 = tmp * (rho_wt_R*(S_R-vxR) - Bx2);
+                        V_s.B[1] = Riemann_vec.R.B[1] * tmp2;
+                        V_s.B[2] = Riemann_vec.R.B[2] * tmp2;
+                    }
+
                     if((v_frame <= S_star) || (0.5*Bx2 < SMALL_NUMBER * P_M))
                     {
                         /* left Alfven wave :: F_L - S_L*U_L + (S_L-a_x)*U_star */
@@ -1365,6 +1348,7 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                         Riemann_out->Fluxes.B[1] += dS * U_s.B[1];
                         Riemann_out->Fluxes.B[2] += dS * U_s.B[2];
                         Interface_State = &U_s;
+                        face_magnetic_pressure = 0.25 * (U_s.B.norm_sq() + V_s.B.norm_sq()); /* tangential B jumps across the contact: average the two sides */
 
                     } else {
                         /* ok the star and star-star states are different, need to compute them separately */
@@ -1385,26 +1369,7 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
                         double sign_Bx = 1.0;
                         if(Bx < 0) sign_Bx = -1.0;
 
-                        /* getting the middle states requires both sides: get the necessary R quantities */
-                        V_s.rho = rho_wt_R / (S_R - S_M);
-                        double sqrt_rho_star_alt = sqrt(V_s.rho);
                         double irhowt = 1/(sqrt_rho_star + sqrt_rho_star_alt);
-                        tmp = rho_wt_R * (S_R - S_M) - Bx2;
-                        if(fabs(tmp) < SMALL_NUMBER * P_M)
-                        {
-                            V_s.v[1] = Riemann_vec.R.v[1];
-                            V_s.v[2] = Riemann_vec.R.v[2];
-                            V_s.B[1] = Riemann_vec.R.B[1];
-                            V_s.B[2] = Riemann_vec.R.B[2];
-                        } else {
-                            tmp = 1/tmp;
-                            tmp2 = tmp * (S_M - vxR) * Bx;
-                            V_s.v[1] = Riemann_vec.R.v[1] - Riemann_vec.R.B[1] * tmp2;
-                            V_s.v[2] = Riemann_vec.R.v[2] - Riemann_vec.R.B[2] * tmp2;
-                            tmp2 = tmp * (rho_wt_R*(S_R-vxR) - Bx2);
-                            V_s.B[1] = Riemann_vec.R.B[1] * tmp2;
-                            V_s.B[2] = Riemann_vec.R.B[2] * tmp2;
-                        }
                         for(k=1;k<3;k++)
                         {
                             U_ss.v[k] = irhowt * (sqrt_rho_star*U_s.v[k] + sqrt_rho_star_alt*V_s.v[k] +
@@ -1562,12 +1527,7 @@ static GIZMO_GPU_FUNCTION void HLLD_Riemann_solver(struct Input_vec_Riemann Riem
 #endif
     Riemann_out->S_M=v_frame;
     Riemann_out->P_M=P_M;
-#ifdef SAVE_FACE_DENSITY
-    Riemann_out->Face_Density = Interface_State->rho;
-#endif
-#ifdef SAVE_FACE_BFIELD
-    Riemann_out->Face_B = Interface_State->B;
-#endif
+    Riemann_out->Face_MagneticPressure = (face_magnetic_pressure >= 0) ? face_magnetic_pressure : 0.5 * Interface_State->B.norm_sq();
 #ifdef SAVE_FACE_VFIELD
     Riemann_out->Face_Vel = Interface_State->v;
 #endif
@@ -1630,10 +1590,6 @@ static GIZMO_GPU_FUNCTION void rotate_fluxes_back_to_lab(struct Riemann_outputs 
     v = Riemann_out->Fluxes.B;
     Riemann_out->Fluxes.B = v[0]*rot_matrix.n + v[1]*rot_matrix.m + v[2]*rot_matrix.p;
 #endif
-#ifdef SAVE_FACE_BFIELD
-    v = Riemann_out->Face_B;
-    Riemann_out->Face_B = v[0]*rot_matrix.n + v[1]*rot_matrix.m + v[2]*rot_matrix.p;
-#endif
 #ifdef SAVE_FACE_VFIELD
     v = Riemann_out->Face_Vel;
     Riemann_out->Face_Vel = v[0]*rot_matrix.n + v[1]*rot_matrix.m + v[2]*rot_matrix.p;
@@ -1643,3 +1599,6 @@ static GIZMO_GPU_FUNCTION void rotate_fluxes_back_to_lab(struct Riemann_outputs 
 
 #endif // MAGNETIC //
 
+#ifdef GENERAL_RELATIVITY
+#include "../gr/gr_riemann_functions.h" /* the GR solvers (gr_riemann_solver replaces Riemann_solver in the meshless core); needs the rotation routines above */
+#endif

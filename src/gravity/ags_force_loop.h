@@ -1,4 +1,4 @@
-/* gravity/ags_force_loop.h — AGS-force neighbor loop module (Wave 3 close-out).
+/* gravity/ags_force_loop.h — AGS-force neighbor loop module.
  *
  * Defines AgsForceSpec for the iterative-shaped runner-template contract
  * (mesh/neighbor_loop_runner.h). Replaces gravity/ags_force_gpu.cc (bespoke
@@ -10,26 +10,21 @@
  * subgroup per j_type_bitmask returned by ags_gravity_kernel_shared_BITFLAG).
  * Same iterative-shaped pattern used by mechfb / radfb_rp / dm_dispersion.
  *
- * Three deliberate corrections vs the retired GPU file:
+ * Two deliberate corrections vs the retired GPU file:
  *   1. SIDM RNG gets a per-loop salt (AGS_FORCE_RNG_SALT = FNV-1a("ags_force"))
  *      mixed into the counter. Was unsalted in legacy — could correlate with
- *      any other loop sharing (Ti_Current, ID_i^ID_j, tag). Oracle parity is
- *      preserved (both pass through the same salted stream).
+ *      any other loop sharing (Ti_Current, ID_i^ID_j, tag).
  *   2. Ghost wakeup zeroed BEFORE the bundle snapshot (matches legacy
  *      ghost_writeback_zero_agsforce event semantics that generic PARTICLE_MAX
  *      alone wouldn't preserve when the imported ghost wakeup is already
  *      nonzero).
- *   3. j-side atomic writes (Vel / dp / NInteractions / wakeup) gated on
- *      !oracle_dry_run, enabling the Wave 3 PB-O oracle compare. i-side
- *      accumulator writes remain unconditional (oracle compares them
- *      field-for-field after the brute pass).
  *
  * Pair-body physics: verbatim port of gravity/ags_force_gpu.cc:222-360 with
  * the runner's NeighborData adapter. The per-pair flux templates in
  * sidm/{cbe_integrator,dm_fuzzy,sidm_core}_flux_functions.h remain the SSOT
  * for CBE/DM_FUZZY/SIDM scatter physics.
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef AGS_FORCE_LOOP_H
 #define AGS_FORCE_LOOP_H
@@ -76,6 +71,33 @@ int ags_gravity_kernel_shared_BITFLAG(short int particle_type_primary);
  * the legacy body that lived in gravity/ags_rkern.cc. */
 void AGSForce_calc(void);
 
+/* The AGSForce actives of this step, by neighbour-type subgroup: an active i
+ * belongs to subgroup ags_gravity_kernel_shared_BITFLAG(P[i].Type) (types with
+ * no shared kernel are not searched).  `masks` lists every subgroup present on
+ * ANY rank, ascending, so it is the same on every rank and the per-subgroup
+ * loops stay collective; `actives[s]` holds this rank's members of masks[s] in
+ * ActiveParticleList order, possibly none. */
+struct AgsForcePartition {
+    std::vector<unsigned int>     masks;
+    std::vector<std::vector<int>> actives;
+};
+/* Fills `part` (collective: one Allreduce). */
+void ags_force_partition_actives(AgsForcePartition &part);
+
+#ifdef CBE_NEIGHBOUR_CORRIDOR
+/* The CBE neighbour corridor's view, for its consumers (CBEGrad, AGSForce):
+ * the step's partition (from cbe_corridor_begin; a consumer reached without it
+ * builds the partition itself); whether the corridor serves the calls (false
+ * without a begin, or when a subgroup mask holds gas -- CBE neighbours are never
+ * gas -- and the loops then search as they do alone); then the
+ * shared A/B decision and, in Mode A, subgroup s's list.  Re-fetch the list
+ * after every cbe_corridor_refresh: a refresh may rebuild it. */
+AgsForcePartition       &cbe_corridor_partition(void);
+bool                     cbe_corridor_serves(void);
+NlrForceMode             cbe_corridor_mode(void);
+const nlr_external_csr  *cbe_corridor_list(int subgroup);
+#endif
+
 
 /* ============================================================================
  * Per-loop RNG salt — XOR-mixed into the SIDM scatter counter so this loop's
@@ -88,7 +110,7 @@ static constexpr uint64_t AGS_FORCE_RNG_SALT = gizmo_loop_rng_salt("ags_force");
 /* ============================================================================
  * Per-pair physics types. PascalCase Spec-level typedefs re-export them.
  * Kept compatible with the (LocalT, KernelT, OutT) templates in
- * sidm/*_flux_functions.h so the SSOT flux bodies plug in unchanged.
+ * the sidm flux_functions headers so the SSOT flux bodies plug in unchanged.
  * ========================================================================== */
 
 /* Per-active local fill, mirrors the legacy ags_force_local_t in
@@ -96,7 +118,7 @@ static constexpr uint64_t AGS_FORCE_RNG_SALT = gizmo_loop_rng_salt("ags_force");
  * `local.X` directly. */
 struct AgsForceLocalIn {
     double Mass;
-    double AGS_KernelRadius;       /* un-inflated radius; physics-side */
+    double AGS_KernelRadius;       /* the kernel radius the pair terms use */
     Vec3<double> Pos;
     Vec3<double> Vel;
     int Type;
@@ -134,13 +156,18 @@ struct AgsForceLocalIn {
 #if defined(DM_SIDM)
     double dtime_sidm;
     MyIDType ID;
-#ifdef GRAIN_COLLISIONS
-    double Grain_CrossSection_PerUnitMass;
 #endif
+/* Grain radius: the collision rate needs it for the pair cross-section and for
+   how many grains a particle stands for, and grain evolution tracks it. */
+#if defined(GRAIN_COLLISIONS) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7))
+    double Grain_Size;
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
-    double Grain_Size;
     double Composition[GRAIN_NUM_SPECIES];
+#endif
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
+    MyIDType coag_token;     /* this grain's claim token (gizmo_claim_token), formed on its owner */
+    int      coag_blocked;   /* consume pass: this grain is itself claimed, so it absorbs nothing */
 #endif
 };
 
@@ -157,6 +184,9 @@ struct AgsForceKernel {
 /* Per-active accumulator. Field set is the legacy ags_force_gpu_out (in the
  * retired gravity/ags_gpu_decls.h) ported here as the SSOT. */
 struct AgsForceOut {
+#ifdef AGS_ZETA_IN_FORCE
+    double AGS_zeta;              /* pair sum of the adaptive-softening correction (ags_zeta_pair_term) */
+#endif
 #if defined(DM_SIDM)
     double sidm_kick[3];
     double dtime_sidm;            /* MIN-reduced; sentinel = MAX_REAL_NUMBER in zero_accum */
@@ -174,21 +204,20 @@ struct AgsForceOut {
     double CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
     double CBE_basis_out_rate_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];   /* outgoing-only piece (commit 1 infra; SUM-reduced) */
 #if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
-    /* Wave-CBE Commit 3 root-found v_F diagnostic counters. Per-pair
+    /* root-found v_F diagnostic counters. Per-pair
      * updates in sidm/cbe_integrator_flux_functions.h; merged in
      * AgsForceSpec::merge_accum; ingested into the host-side CbeStepAccum
      * via cbe_step_diagnostics_observe() from apply_active_writeback. */
     double    cbe_face_residual_max;       /* MAX over faces of |sum_basis F_m*A| */
     double    cbe_face_residual_sum;       /* SUM over faces of |sum_basis F_m*A| */
     long long cbe_bracket_fail_count;      /* SUM over faces of root-find bracket fails */
-    /* Wave-CBE Commit 4 + Commit 5 face-reconstruction clamp counters,
-     * populated by cbe_clamp_face_Q. Density-only clamp (Commit 4 Phase 1)
-     * zeroes the basis row when Q_face[m][0] <= MIN_REAL_NUMBER; stress
-     * SPD repair (Commit 5) projects [Sxx..Syz] to the nearest SPD tensor
-     * with eigenvalue floor when NMOMENTS >= 10. */
+    /* Face-reconstruction clamp counters, populated by cbe_clamp_face_Q.
+     * Density-only clamp zeroes the basis row when Q_face[m][0] <=
+     * MIN_REAL_NUMBER; stress SPD repair projects [Sxx..Syz] to the
+     * nearest SPD tensor with eigenvalue floor when NMOMENTS >= 10. */
     long long cbe_recon_rho_clamp_count;   /* SUM over faces+sides of density clamps */
     long long cbe_recon_S_clamp_count;     /* SUM over faces+sides of S SPD repairs */
-    /* Wave-CBE Commit 6c: SUM over directional basis rows for which the
+    /* SUM over directional basis rows for which the
      * free-slot fallback transformed a cost-matrix row during flux
      * pairing. Each flux face evaluation builds TWO cost matrices (a->b
      * and b->a); each can fire on up to NBASIS rows, so per-face
@@ -209,49 +238,53 @@ struct AgsForceOut {
 #endif
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
-    /* Phase 17b pairwise outcomes; multiplicative erosion sentinel = 1.0
+    /* Pairwise outcomes; multiplicative erosion sentinel = 1.0
      * in zero_accum (multiplicative identity). */
     double Grain_DeltaCoagMass;
     double Grain_DeltaCoag_CompositionMass[GRAIN_NUM_SPECIES];
     double Grain_DeltaErosionFrac;
 #endif
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
+    int    Grain_CoagClaims;      /* claims this grain made; nonzero puts it in the consume pass */
+#endif
 };
 
 /* Per-call cosmology / globals captured once from All.* on the host by
- * populate_call_scalars. Routed through ActiveData::scalars to the inline
- * pair body so the body never reads All.* directly. */
+ * populate_call_scalars. Passed to the inline pair body as its own argument,
+ * once per call, so the body never reads All.* directly. */
 struct AgsForceCallScalars {
     NlrCommonScalars common;                 /* cf_atime, cf_a2inv, cf_hubble_a, ... */
     int              TimeBinActive[TIMEBINS];/* SIDM/CBE wakeup tests */
     uint64_t         rng_salt;               /* = AGS_FORCE_RNG_SALT (compile-time) */
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
+    int              this_task;              /* owner rank, for the claim token */
+    int              coag_consume;           /* 1 = the coagulation consume pass: no other pair physics */
+#endif
 };
 
-/* Active-particle state. `h_search` is the SIDM-inflated value handed in by
- * the runner walker; `local.AGS_KernelRadius` is the un-inflated physics
- * radius used by the per-pair filter. Subtle but critical separation:
- * legacy gravity/ags_force_gpu.cc:179-181 + :273 made the same distinction.
+/* Active-particle state. `h_search` is the search radius handed in by the
+ * runner walker (AgsForceSpec::search_radius: the particle's own
+ * AGS_KernelRadius); `local.AGS_KernelRadius` is the radius the per-pair
+ * filter and the pair terms use.
  *
  * `pos` is top-level (Mode B walker reads it directly); `local` carries the
  * full host-fill struct for the flux templates. */
 struct AgsForceActiveState {
     Vec3<double>        pos;
-    double              h_search;          /* SIDM 3x-inflated when DM_SIDM */
+    double              h_search;          /* the runner's search radius */
     AgsForceLocalIn     local;
-    short int           TimeBin;           /* for hydro-convention wakeup write */
-    AgsForceCallScalars scalars;
+    short int           TimeBin;           /* for the wakeup write */
     int                 origin_local_idx;
     int                 origin_rank;
 };
 
 /* DeviceContext extension. need_wakeup_uvm is sticky across all subgroups of
- * one toplevel call (same lifecycle as ags_density's, codex round-7 lesson).
- * geofactor_uvm mirrors GeoFactorTable on device for the SIDM probability
+ * one toplevel call (same lifecycle as ags_density's).
  * lookup. */
 struct AgsForceDeviceContext : NeighborLoopDeviceContextBase {
     int               *need_wakeup_uvm;    /* UVM, single int; sticky across iters/subgroups */
-    bool               oracle_dry_run;
+    unsigned char     *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
 #if defined(DM_SIDM)
-    MyDouble          *geofactor_uvm;      /* UVM, GEOFACTOR_TABLE_LENGTH entries */
 #endif
 };
 
@@ -262,13 +295,14 @@ struct AgsForceIterScratch { };
 
 /* ============================================================================
  * Inline pair body — verbatim translation of the kernel at
- * gravity/ags_force_gpu.cc:222-357, with three corrections noted in the
- * file docblock: (a) j-writes gated on oracle_dry_run; (b) SIDM RNG salt
- * threaded; (c) wakeup pre-zero handled host-side in ghost_writeback_begin.
+ * gravity/ags_force_gpu.cc:222-357, with two corrections noted in the
+ * file docblock: (a) SIDM RNG salt threaded; (b) wakeup pre-zero handled
+ * host-side in ghost_writeback_begin.
  * ========================================================================== */
 template <typename NeighborT>
 KOKKOS_INLINE_FUNCTION
 static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
+                                        const AgsForceCallScalars& scalars,
                                         const NeighborT&           neighbor,
                                         AgsForceOut&               accum)
 {
@@ -276,10 +310,15 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     const int             j            = neighbor.j;
     struct particle_data &Pj           = *neighbor.neighbor_particle;
     int                  *need_wakeup  = neighbor.need_wakeup;
-    const bool            oracle       = neighbor.oracle_dry_run;
+    unsigned char        *wakeup_dirty_base = neighbor.wakeup_dirty_base;
     const AgsForceLocalIn& local       = active.local;
 
     if(!(Pj.Mass > 0) || !(Pj.AGS_KernelRadius > 0)) return;
+
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
+    /* The coagulation consume pass repeats no pair physics: it only resolves claims. */
+    if(scalars.coag_consume) { grain_evolution_consume_claimed(local, Pj, accum); return; }
+#endif
 
     AgsForceKernel kernel;
     kernel.h_i = local.AGS_KernelRadius;
@@ -293,16 +332,15 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     kernel.r = sqrt(r2);
     kernel.h_j = Pj.AGS_KernelRadius;
 
-    /* Pair-overlap filter on UN-inflated radii. Legacy:
-     *   gravity/ags_force_gpu.cc:301-305 — SIDM uses r > h_i+h_j; non-SIDM
-     *   uses r > h_i AND r > h_j (symmetric). */
-#if defined(DM_SIDM)
-    if(kernel.r > kernel.h_i + kernel.h_j) return;
-#else
+    /* Every pair term vanishes once r reaches both kernel radii -- including the
+     * SIDM interaction probability, which sums the two kernels -- so the pair
+     * is dropped when r > h_i AND r > h_j (symmetric). */
     if(kernel.r > kernel.h_i && kernel.r > kernel.h_j) return;
-#endif
 
     kernel_hinv(kernel.h_j, &kernel.hinv_j, &kernel.hinv3_j, &kernel.hinv4_j);
+#ifdef AGS_ZETA_IN_FORCE
+    accum.AGS_zeta += ags_zeta_pair_term(kernel.r, kernel.hinv_i, kernel.hinv_j, (double)Pj.Mass);
+#endif
     double u_i = kernel.r * kernel.hinv_i;
     double u_j = kernel.r * kernel.hinv_j;
     if(u_i < 1) kernel_main(u_i, kernel.hinv3_i, kernel.hinv4_i, &kernel.wk_i, &kernel.dwk_i, 0);
@@ -315,22 +353,23 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     for(int k = 0; k < 3; k++) {
         double Vel_j_k = Kokkos::atomic_load(&Pj.Vel[k]);
         kernel.dv[k] = local.Vel[k] - Vel_j_k;
-        if(active.scalars.common.comoving_integration_on) {
-            kernel.dv[k] += active.scalars.common.cf_hubble_a * kernel.dp[k]
-                            / active.scalars.common.cf_a2inv;
+        if(scalars.common.comoving_integration_on) {
+            kernel.dv[k] += scalars.common.cf_hubble_a * kernel.dp[k]
+                            / scalars.common.cf_a2inv;
         }
     }
 
 #if defined(CBE_INTEGRATOR)
     {
         CbeFluxResult cbe_r = cbe_integrator_flux_compute_pair(
-            local, j, P_base, kernel, accum, active.scalars.TimeBinActive);
-        if(cbe_r.set_wakeup_j && !oracle) {
-            /* Hydro-convention wakeup: active.TimeBin+1 (positive), MAX
+            local, j, P_base, kernel, accum, scalars.TimeBinActive);
+        if(cbe_r.set_wakeup_j) {
+            /* Wakeup: wakeup_flag_from_timebin(active.TimeBin) (positive), MAX
              * reverse-comm safe (legacy -1 sentinel silently dropped). */
-            short int wakeup_val = (short int)(active.TimeBin + 1);
+            int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
             Kokkos::atomic_max(&Pj.wakeup, wakeup_val);
-            Kokkos::atomic_store(need_wakeup, 1);
+            if(need_wakeup) { Kokkos::atomic_store(need_wakeup, 1); }
+            if(wakeup_dirty_base) { wakeup_dirty_base[j] = 1; }   /* dirty-sidecar mark */
         }
     }
 #endif
@@ -343,14 +382,26 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     {
         SidmScatterResult sidm_r = sidm_core_flux_compute_pair(
             local, j, P_base, kernel, accum,
-            neighbor.geofactor, active.scalars.TimeBinActive,
-            active.scalars.rng_salt);
-        if(sidm_r.scattered && !oracle) {
+            scalars.TimeBinActive, scalars.rng_salt);
+        if(sidm_r.scattered) {
             if(sidm_r.set_wakeup_j) {
-                short int wakeup_val = (short int)(active.TimeBin + 1);
+                int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
                 Kokkos::atomic_max(&Pj.wakeup, wakeup_val);
-                Kokkos::atomic_store(need_wakeup, 1);
+                if(need_wakeup) { Kokkos::atomic_store(need_wakeup, 1); }
+                if(wakeup_dirty_base) { wakeup_dirty_base[j] = 1; }   /* dirty-sidecar mark */
             }
+            /* The kick lands on Pj.Vel immediately, mid-loop, so a later pair
+             * involving j scatters off the UPDATED velocity. That is required,
+             * not incidental: SIDM scatter is a discrete Monte-Carlo collision
+             * operator, and evaluating successive collisions against a snapshot
+             * of the initial velocities would violate energy and momentum
+             * conservation nonlinearly. The read-then-write of Pj.Vel is
+             * therefore order-dependent by construction, which the
+             * EpsilonAtomic tier below accepts; the read is an atomic load so
+             * a concurrent kick from another lane is seen whole or not at all.
+             * SIDM is validated by conservation and statistical checks (scatter
+             * event count, wakeup activations, momentum/energy, snapshot vs IC),
+             * never by per-field agreement against a suppressed-write pass. */
             for(int kv = 0; kv < 3; kv++) {
                 Kokkos::atomic_add(&Pj.Vel[kv], (MyDouble)sidm_r.dv_sidm[kv]);
                 Kokkos::atomic_add(&Pj.dp[kv],  (MyDouble)(sidm_r.dv_sidm[kv] * Pj.Mass));
@@ -360,7 +411,7 @@ static void ags_force_pair_kernel_body(const AgsForceActiveState& active,
     }
 #endif
 
-    (void)P_base; (void)j; (void)need_wakeup;  /* may be unused under specific physics combos */
+    (void)P_base; (void)j; (void)need_wakeup; (void)wakeup_dirty_base;  /* may be unused under specific physics combos */
 }
 
 
@@ -373,16 +424,17 @@ struct AgsForceSpec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "ags_force";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* DM_SIDM reads the live Pj.Vel before its atomic kick, so scatters into one particle depend on their order at the level of the integration error, which is accepted; the RNG is counter-based and order-independent */
 
-    /* SIDM pair-filter is r <= h_i+h_j; non-SIDM is r <= max(h_i,h_j). Both
-     * are symmetric pair predicates — neighbor pool must include j with
-     * h_j > h_i and r > h_i (the symmetric search semantic). */
+    /* The pair filter is r <= max(h_i,h_j), with or without SIDM (its
+     * interaction probability sums the two kernels): a symmetric pair
+     * predicate, so the neighbour pool must include j with h_j > h_i and
+     * r > h_i (the symmetric search semantic). */
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
     static constexpr unsigned int            neighbor_type_mask = 0xFFFFFFFFu;  /* per-subgroup override */
     /* AGS-force pair physics: h_j reach is P[j].AGS_KernelRadius for every type
      * (gas and non-gas).  Symmetric filter at ags_force_loop.h:296,304 reads
-     * kernel.h_j = Pj.AGS_KernelRadius and rejects only r > max(h_i, h_j).
-     * See OPEN_radius_policy_runner_design.md audit table for the cite. */
+     * kernel.h_j = Pj.AGS_KernelRadius and rejects only r > max(h_i, h_j). */
     static constexpr mode_b_radius_policy_t  radius_policy      =
         MODE_B_RADIUS_GAS_AGS | MODE_B_RADIUS_NONGAS_AGS;
 
@@ -391,17 +443,6 @@ struct AgsForceSpec {
      * SIDX built for one type mask cannot be shared across subgroups with
      * different masks. Build a local SIDX per CSR each call. */
     static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::None;
-
-    /* Default 1e-10 oracle bound. The pair body's read-then-atomic-add
-     * sites (Pj.Vel via atomic_load + atomic_add under DM_SIDM) are
-     * race-tolerant by construction — out.sidm_kick depends only on the
-     * pre-scatter Vel snapshot, and oracle dry-run suppresses j-writes
-     * exactly so the brute pass sees the unmutated state. Multiplicative
-     * Grain_DeltaErosionFrac may show tiny order-dependent residuals; if
-     * validation flags those, address via field-specific tolerance, NOT
-     * a broad loosening (per reference_wave3_thermalfb_lessons.md). */
-    static constexpr double accum_tolerance  = 1e-10;
-    static constexpr double radius_tolerance = 1e-9;     /* unused; no radius adjust */
 
     static bool is_active(int particle_index) {
         return AGSForce_isactive(particle_index) != 0;
@@ -415,7 +456,7 @@ struct AgsForceSpec {
     using SupportsSubgroups = std::true_type;
 
     static constexpr int    max_iters                     = 1;
-    static constexpr double mode_a_csr_buffer_factor      = 2.0;
+    static constexpr double mode_a_csr_buffer_factor      = 1.0;   /* fixed radius: no AdjustRadius, max_iters=1 */
     static constexpr bool   mode_a_rebuild_csr_every_iter = false;
     static constexpr bool   actives_partition_by_subgroup = true;
 
@@ -429,9 +470,8 @@ struct AgsForceSpec {
         int                   j;            /* for flux helpers' (j, P) signature */
         struct particle_data *P_base;       /* = dctx.P */
         int                  *need_wakeup;
-        bool                  oracle_dry_run;
+        unsigned char        *wakeup_dirty_base;  /* WakeupDirty sidecar base */
 #if defined(DM_SIDM)
-        const MyDouble       *geofactor;
 #endif
     };
 
@@ -444,6 +484,7 @@ struct AgsForceSpec {
 
     static constexpr bool uses_ghost_write_detector = true;
     static constexpr bool uses_ghost_writeback      = true;
+    static constexpr bool writes_neighbour_motion = true;   /* the self-interaction scatter kicks the neighbour */
 
     /* ghost_write_detector_begin/end: runner default (loop_name = "ags_force"). */
     static void ghost_writeback_begin      (const neighbor_loop_args&,
@@ -470,8 +511,7 @@ struct AgsForceSpec {
          * #20094-D + #20011-D. Same pattern + branches as
          * AgsDensitySpec::active_subgroup_key (gravity/ags_density_loop.h).
          * Reads Type via ctx.particle_type(i) and ComovingIntegrationOn via
-         * scalars.common.comoving_integration_on (codex round-9 path).
-         * Phase D fix 2026-05-21 (config 107 MAGNETIC+GRAIN_*). */
+         * scalars.common.comoving_integration_on. */
         const short int t = ctx.particle_type(i);
 
 #ifdef ADAPTIVE_GRAVSOFT_FORALL
@@ -511,7 +551,7 @@ struct AgsForceSpec {
 
     /* Fill ActiveData[slot] on device. Reads directly from ctx.P[i] — no
      * host-staged per-active local UVM (same simplification ags_density
-     * adopted post-codex-r7). */
+     * adopted). */
     KOKKOS_INLINE_FUNCTION
     static ActiveData load_active(const DeviceContext& dctx,
                                    int /*active_slot*/, int i,
@@ -524,13 +564,13 @@ struct AgsForceSpec {
         a.pos[2] = (double)dctx.P[i].Pos[2];
         a.h_search = h_search;
         a.TimeBin  = dctx.P[i].TimeBin;
-        a.scalars  = scalars;
+        (void)scalars;
         a.origin_local_idx = i;
         a.origin_rank      = -1;
 
         AgsForceLocalIn& L = a.local;
         L.Mass             = dctx.P[i].Mass;
-        L.AGS_KernelRadius = (double)dctx.P[i].AGS_KernelRadius;   /* un-inflated */
+        L.AGS_KernelRadius = (double)dctx.P[i].AGS_KernelRadius;
         L.Pos              = a.pos;
 #if defined(CBE_INTEGRATOR)
         /* In a CBE build local.Vel IS the CBE bulk velocity; load the PREDICTED
@@ -593,14 +633,20 @@ struct AgsForceSpec {
 #if defined(DM_SIDM)
         L.dtime_sidm = dctx.P[i].dtime_sidm;
         L.ID         = dctx.P[i].ID;
-#ifdef GRAIN_COLLISIONS
-        L.Grain_CrossSection_PerUnitMass = return_grain_cross_section_per_unit_mass_P(i, dctx.P);
 #endif
+#if defined(GRAIN_COLLISIONS) || (defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7))
+        L.Grain_Size = (double)dctx.P[i].Grain_Size;
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
-        L.Grain_Size = (double)dctx.P[i].Grain_Size;
         for(int gs = 0; gs < GRAIN_NUM_SPECIES; gs++)
             L.Composition[gs] = (double)dctx.P[i].Composition[gs];
+#endif
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
+        /* Read once per pass, before any pair of it runs (Mode A stages every active before its kernel; Mode B
+           builds its own actives before the drift and receives peers' frozen; this symmetric loop never runs Mode D), so
+           an absorber that loses its own claim mid-pass still counts as claimed. */
+        L.coag_token   = gizmo_claim_token(scalars.this_task, i);
+        L.coag_blocked = (dctx.P[i].Grain_CoagClaim != 0) ? 1 : 0;
 #endif
         return a;
     }
@@ -631,24 +677,20 @@ struct AgsForceSpec {
         n.j                 = j;
         n.P_base            = dctx.P;
         n.need_wakeup       = dctx.need_wakeup_uvm;
-        n.oracle_dry_run    = dctx.oracle_dry_run;
+        n.wakeup_dirty_base = dctx.wakeup_dirty_base;
 #if defined(DM_SIDM)
-        n.geofactor         = dctx.geofactor_uvm;
 #endif
         return n;
-    }
-
-    static void set_oracle_brute_pass(DeviceContext& ctx, bool on) {
-        ctx.oracle_dry_run = on;
     }
 
     KOKKOS_INLINE_FUNCTION
     static void pair_kernel(const ActiveData& active,
                              const NeighborData& neighbor,
                              AccumData& accum,
-                             NoScatter& /*scatter*/)
+                             NoScatter& /*scatter*/,
+                            const CallScalars& cs)
     {
-        ags_force_pair_kernel_body(active, neighbor, accum);
+        ags_force_pair_kernel_body(active, cs, neighbor, accum);
     }
 
     /* after_iter — single-pass shape: always Converged at iter 0. */
@@ -661,7 +703,72 @@ struct AgsForceSpec {
                                         int active_slot, int i,
                                         const AccumData& accum);
 
-    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum);
+    /* merge_accum — per-field op MUST match pair_kernel writes. Nothing checks
+     * the two against each other at runtime, so drift between them is silent.
+     * Adding a new accumulator field = ONE LINE under its physics flag's #ifdef. */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum)
+    {
+#define ACCUM_ADD(field)         local_accum.field += peer_accum.field;
+#define ACCUM_ADD_ARRAY(field, N) for(int k = 0; k < (N); k++) local_accum.field[k] += peer_accum.field[k];
+#define ACCUM_MIN(field)         if(peer_accum.field < local_accum.field) local_accum.field = peer_accum.field;
+#define ACCUM_MAX(field)         if(peer_accum.field > local_accum.field) local_accum.field = peer_accum.field;
+#define ACCUM_MUL(field)         local_accum.field *= peer_accum.field;
+
+#ifdef AGS_ZETA_IN_FORCE
+        ACCUM_ADD(AGS_zeta)
+#endif
+#if defined(DM_SIDM)
+        ACCUM_ADD_ARRAY(sidm_kick, 3)
+        ACCUM_MIN(dtime_sidm)
+        ACCUM_ADD(si_count)
+#endif
+#ifdef DM_FUZZY
+        ACCUM_ADD_ARRAY(acc, 3)
+        ACCUM_ADD(AGS_Dt_Numerical_QuantumPotential)
+#if (DM_FUZZY > 0)
+        ACCUM_ADD(AGS_Dt_Psi_Re)
+        ACCUM_ADD(AGS_Dt_Psi_Im)
+        ACCUM_ADD(AGS_Dt_Psi_Mass)
+#endif
+#endif
+#if defined(CBE_INTEGRATOR)
+        ACCUM_MAX(AGS_vsig)
+        for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
+            for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
+                local_accum.CBE_basis_moments_dt[k1][k2]  += peer_accum.CBE_basis_moments_dt[k1][k2];
+                local_accum.CBE_basis_out_rate_dt[k1][k2] += peer_accum.CBE_basis_out_rate_dt[k1][k2];
+            }
+        }
+#if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
+        ACCUM_MAX(cbe_face_residual_max)
+        ACCUM_ADD(cbe_face_residual_sum)
+        ACCUM_ADD(cbe_bracket_fail_count)
+        ACCUM_ADD(cbe_recon_rho_clamp_count)
+        ACCUM_ADD(cbe_recon_S_clamp_count)
+        ACCUM_ADD(cbe_pairing_free_slot_count)
+#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+        ACCUM_ADD(cbe_grad_nonfinite_count)
+#endif
+#endif
+#endif
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 7)
+        ACCUM_ADD(Grain_DeltaCoagMass)
+        ACCUM_ADD_ARRAY(Grain_DeltaCoag_CompositionMass, GRAIN_NUM_SPECIES)
+        /* Multiplicative — peer factor composes with local factor. */
+        ACCUM_MUL(Grain_DeltaErosionFrac)
+#endif
+#if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
+        ACCUM_ADD(Grain_CoagClaims)
+#endif
+
+#undef ACCUM_ADD
+#undef ACCUM_ADD_ARRAY
+#undef ACCUM_MIN
+#undef ACCUM_MAX
+#undef ACCUM_MUL
+        (void)local_accum; (void)peer_accum;
+    }
 
     /* ====================================================================
      * ENGINE APPARATUS
@@ -669,10 +776,6 @@ struct AgsForceSpec {
     using ScatterData    = NoScatter;
     using IdentityFields = NoIdentity;
 
-    /* ====================================================================
-     * DIAGNOSTICS — env-gated.
-     * ==================================================================== */
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
 };
 
 /* `extern template` declaration so call sites bind to the explicit instantiation

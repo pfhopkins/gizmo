@@ -1,12 +1,12 @@
-/* gpu_morton_functions.h -- Step 13 Phase 6.5b/6.5c0
+/* gpu_morton_functions.h
  *
  * KOKKOS_INLINE_FUNCTION primitives for Morton-key-based octree topology
  * construction.  These live in a header (rather than a .cc) so they can be
  * called from device kernels in other translation units without rdc/device
  * linking (per GIZMO's header-only GPU design constraint).
  *
- * Phase 6.5c0: upgraded from 63-bit (21 bits/axis) to 128-bit (42 bits/axis)
- * Morton precision to match GIZMO's CPU build (BITS_PER_DIMENSION = 42 in
+ * Uses 128-bit (42 bits/axis) Morton precision (rather than 63-bit /
+ * 21 bits/axis) to match GIZMO's CPU build (BITS_PER_DIMENSION = 42 in
  * declarations/typedefs.h).  Tree topology is now bit-equivalent to CPU
  * within FP/sort-stability tolerances on every supported simulation regime
  * (typical galaxy, normal high-res ~1e-9, hyper-refinement ~1e-12).
@@ -31,8 +31,8 @@
  *   - LCP (longest common prefix) bit count, in [0, 126].
  *   - Octant extraction at a given octree depth (0 = root, max = 41).
  *   - 8-way split-range location within a sorted Morton range.
- *   - IEEE-754-mantissa-bit-trick double->42-bit-int conversion (matches
- *     the host domain_double_to_int).
+ * The position -> integer coordinate mapping the keys are built from is
+ * NOT here: it is domain/domain_key_functions.h, shared with the host.
  *
  * Pure / stateless / header-only -- no device linker requirements.
  *
@@ -121,25 +121,12 @@ KOKKOS_INLINE_FUNCTION Morton128 gpu_morton_encode128(uint64_t x42, uint64_t y42
     return k;
 }
 
-/* IEEE-754 mantissa-bit-trick conversion of a double in [1.0, 2.0) to a
- * 42-bit unsigned integer in [0, 2^42).  Matches host domain_double_to_int
- * with BITS_PER_DIMENSION = 42 (domain/domain.cc:2711).
- *
- * Caller must arrange the input as (Pos - DomainCorner) / DomainLen + 1.0
- * to land in [1.0, 2.0); positions outside the domain box clamp at the
- * caller layer. */
-KOKKOS_INLINE_FUNCTION uint64_t gpu_morton_double_to_int42(double d) {
-    union { double d; uint64_t ull; } u;
-    u.d = d;
-    return (u.ull & 0xFFFFFFFFFFFFFull) >> (52 - 42);
-}
-
 /* ------------------------- LCP / octant / split --------------------------- */
 
 /* clz64: count leading zeros of a uint64_t. */
 KOKKOS_INLINE_FUNCTION int gpu_morton_clz64(uint64_t x) {
     if(x == 0) {return 64;}
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__) || __HIP_DEVICE_COMPILE__
     return __clzll((unsigned long long)x);
 #else
     int n = 0;
@@ -237,7 +224,7 @@ KOKKOS_INLINE_FUNCTION void gpu_morton_split_8way(const int       *sorted_idx,
 /* In-place reshuffle of a sorted_idx range using random per-particle octants
  * (collocation handler).  Mirrors CPU forcetree.cc:267-273 random subnode
  * assignment when Nodes[th].len < EPSILON_FOR_TREERND_SUBNODE_SPLITTING *
- * split_scale: each particle gets a random octant from get_random_number(P[i].ID).
+ * split_scale: each particle gets a random octant keyed on its ID.
  *
  *   sorted_idx_range[0..count) -- in-place: read particle indices, write
  *                                 reshuffled by random octant.
@@ -246,13 +233,88 @@ KOKKOS_INLINE_FUNCTION void gpu_morton_split_8way(const int       *sorted_idx,
  *                                 BFS level samples an independent stream.
  *   child_starts[0..8]         -- output octant boundaries.
  *
- * Uses a thread-local scratch of fixed size MAX_COLLOC_RANGE.  If the range
- * exceeds this, returns -1 (caller signals failure; user must use a different
- * IC or upgrade scratch budget).  On success returns 0. */
-#define GIZMO_GPU_MORTON_COLLOC_SCRATCH 512
+ * Every range, of any size, goes through one buffer-free counting sort, so there is no range this
+ * cannot split and no failure to report. */
 
+/* The octant a collocated particle is assigned to.  Deterministic in (ID, counter), which is what
+ * lets the placement pass recompute it instead of remembering it -- the property that removes the
+ * need for any per-thread buffer. */
 template <class IDFunc>
-KOKKOS_INLINE_FUNCTION int gpu_morton_split_8way_random_inplace(
+KOKKOS_INLINE_FUNCTION int gpu_morton_colloc_octant(IDFunc id_of, int idx, uint64_t counter)
+{
+    const double r = gizmo_gpu_rand_double((uint64_t) id_of(idx), counter);
+    int o = (int)(8.0 * r);
+    if(o < 0) {o = 0;}
+    if(o > 7) {o = 7;}
+    return o;
+}
+
+/* Particle IDs are not unique -- wind-spawned cells all carry one stamped ID, and an initial
+ * condition can carry duplicates of its own -- so the assignment above can hand every member of a
+ * range the SAME octant.  The split is then a no-op, the node does not subdivide, and the walk
+ * recurses on an unchanged set until it hits its depth guard.  Measured on the forged initial
+ * condition: 531 particles sharing one ID all land in octant 2.
+ *
+ * The recovery splits on the build slots instead, which are distinct by construction.  Taking the
+ * three bits at and below the first bit where the range's lowest and highest slot differ puts those
+ * two in different octants, so the split is always at least two ways and the range strictly shrinks;
+ * a range of N is down to singletons in about log2(N) levels, well inside the depth guard.  Only a
+ * range the ID could not separate reaches this, so an ordinary range is unaffected.
+ *
+ * Returns the shift to apply, or -1 if the slots are identical too, which cannot happen for a
+ * well-formed build and leaves the caller no worse off than before. */
+KOKKOS_INLINE_FUNCTION int gpu_morton_slot_radix_shift(const int *range, int count)
+{
+    if(count <= 1) {return -1;}
+    unsigned int smin = (unsigned int) range[0], smax = smin;
+    for(int j = 1; j < count; j++) {
+        const unsigned int v = (unsigned int) range[j];
+        if(v < smin) {smin = v;}
+        if(v > smax) {smax = v;}
+    }
+    unsigned int diff = smin ^ smax;
+    if(diff == 0u) {return -1;}
+    int hb = 0;
+    while(diff >>= 1u) {hb++;}
+    return (hb >= 2) ? (hb - 2) : 0;   /* clamp: near bit 0 this is a two- or four-way split */
+}
+
+KOKKOS_INLINE_FUNCTION int gpu_morton_slot_octant(int slot, int shift)
+{
+    return (int)((((unsigned int) slot) >> shift) & 7u);
+}
+
+/* Whether a completed count left every member in one octant, i.e. the assignment separated nothing. */
+KOKKOS_INLINE_FUNCTION int gpu_morton_counts_are_degenerate(const int counts[8], int count)
+{
+    if(count <= 1) {return 0;}
+    for(int k = 0; k < 8; k++) {if(counts[k] == count) {return 1;}}
+    return 0;
+}
+
+/* Split a collocated range eight ways in place, without any fixed thread-local buffer.
+ *
+ * Two counting passes and a cycle placement, so nothing is snapshotted and the device frame stays
+ * small.  The earlier form kept two fixed-size automatic arrays -- about 2.5 KiB of private memory
+ * reserved per work item in every kernel that instantiates this, whether or not the branch was ever
+ * taken.  A counting sort needs no such snapshot, so the arrays are gone and with them the frame;
+ * the cost is recomputing each element's octant during placement, which is a hash of an integer and
+ * is nothing beside the memory it replaces.
+ *
+ * Identifiers are not unique -- wind-spawned cells share one stamped ID, and an initial condition
+ * can carry duplicates -- so an ID-keyed assignment can hand every member of a range the same
+ * octant and split nothing.  When the count says that happened, the assignment is redone from the
+ * build slots, which are distinct by construction. */
+template <typename IDFunc>
+KOKKOS_INLINE_FUNCTION int gpu_morton_colloc_octant_or_slot(IDFunc id_of, int idx, uint64_t counter,
+                                                            int slot_shift)
+{
+    return (slot_shift >= 0) ? gpu_morton_slot_octant(idx, slot_shift)
+                             : gpu_morton_colloc_octant(id_of, idx, counter);
+}
+
+template <typename IDFunc>
+KOKKOS_INLINE_FUNCTION void gpu_morton_split_8way_random_inplace(
     int           *sorted_idx_range,
     int            count,
     IDFunc         id_of,
@@ -261,44 +323,47 @@ KOKKOS_INLINE_FUNCTION int gpu_morton_split_8way_random_inplace(
 {
     if(count <= 0) {
         for(int k = 0; k < 9; k++) {child_starts[k] = 0;}
-        return 0;
+        return;
     }
-    if(count > GIZMO_GPU_MORTON_COLLOC_SCRATCH) {return -1;}
 
-    int      idx_buf[GIZMO_GPU_MORTON_COLLOC_SCRATCH];
-    unsigned char oct_buf[GIZMO_GPU_MORTON_COLLOC_SCRATCH];
-    int      counts[8] = {0,0,0,0,0,0,0,0};
-
-    /* 1. Snapshot input + assign random octant per particle, count occupants. */
+    int counts[8] = {0,0,0,0,0,0,0,0};
     for(int j = 0; j < count; j++) {
-        int idx = sorted_idx_range[j];
-        idx_buf[j] = idx;
-        uint64_t pid = (uint64_t) id_of(idx);
-        double   r   = gizmo_gpu_rand_double(pid, counter);
-        int      o   = (int)(8.0 * r);
-        if(o < 0) {o = 0;}
-        if(o > 7) {o = 7;}
-        oct_buf[j] = (unsigned char)o;
-        counts[o]++;
+        counts[gpu_morton_colloc_octant(id_of, sorted_idx_range[j], counter)]++;
     }
 
-    /* 2. Exclusive scan -> child_starts. */
-    int sum = 0;
-    for(int k = 0; k < 8; k++) {
-        child_starts[k] = sum;
-        sum += counts[k];
+    /* If the identifiers separated nothing, redo the assignment from the slots. */
+    int slot_shift = -1;
+    if(gpu_morton_counts_are_degenerate(counts, count)) {
+        const int shift = gpu_morton_slot_radix_shift(sorted_idx_range, count);
+        if(shift >= 0) {
+            slot_shift = shift;
+            for(int k = 0; k < 8; k++) {counts[k] = 0;}
+            for(int j = 0; j < count; j++) {
+                counts[gpu_morton_slot_octant(sorted_idx_range[j], slot_shift)]++;
+            }
+        }
     }
+
+    int sum = 0;
+    for(int k = 0; k < 8; k++) {child_starts[k] = sum; sum += counts[k];}
     child_starts[8] = sum;
 
-    /* 3. Scatter back into sorted_idx_range using cursors per octant. */
-    int cursors[8];
-    for(int k = 0; k < 8; k++) {cursors[k] = child_starts[k];}
-    for(int j = 0; j < count; j++) {
-        int o = (int)oct_buf[j];
-        sorted_idx_range[cursors[o]] = idx_buf[j];
-        cursors[o]++;
+    /* Cycle placement: each increment of cursor[o] finalises one element of octant o, and there are
+     * exactly counts[o] of them, so no cursor can pass its slice. */
+    int cursor[8];
+    for(int k = 0; k < 8; k++) {cursor[k] = child_starts[k];}
+    for(int k = 0; k < 8; k++)
+    {
+        while(cursor[k] < child_starts[k + 1])
+        {
+            const int idx = sorted_idx_range[cursor[k]];
+            const int o   = gpu_morton_colloc_octant_or_slot(id_of, idx, counter, slot_shift);
+            if(o == k) {cursor[k]++; continue;}
+            const int dst = cursor[o]++;
+            sorted_idx_range[cursor[k]] = sorted_idx_range[dst];
+            sorted_idx_range[dst]       = idx;
+        }
     }
-    return 0;
 }
 
 

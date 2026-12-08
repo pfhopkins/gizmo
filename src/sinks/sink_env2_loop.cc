@@ -1,15 +1,14 @@
-/* sinks/sink_env2_loop.cc — host-only hooks for SinkEnv2Spec (Phase 4 3d.2).
+/* sinks/sink_env2_loop.cc — host-only hooks for SinkEnv2Spec.
  *
  * Mechanical-after-pattern port mirroring sinks/sink_env1_loop.cc. sink_env2
  * is pure i-side (no j-writes); merge_accum is two ACCUM_ADD lines; no
- * ghost-writeback bundle, no oracle dry-run hook needed (oracle's brute
- * pass is safe without side-effect suppression). populate_device_context
- * stages per-active Jgas/Jstar from host into UVM (Phase 4.A.0 extension).
+ * ghost-writeback bundle. populate_device_context stages per-active
+ * Jgas/Jstar from host into UVM.
  *
  * Replaces the SINK_GRAVACCRETION==0 branch of
  * sinks/sink_environment_gpu.cc::sink_environment_second_evaluate_gpu.
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
 #include <mpi.h>
@@ -54,19 +53,9 @@ void SinkEnv2Spec::apply_active_writeback(const neighbor_loop_args& args,
     aux->per_active_accum[active_slot] = accum;
 }
 
-/* Per-field merge (Mode B remote). sink_env2 has only two additive fields. */
-void SinkEnv2Spec::merge_accum(AccumData& local_accum, const AccumData& peer_accum)
-{
-#define ACCUM_ADD(field)  local_accum.field += peer_accum.field;
-
-    ACCUM_ADD(MgasBulge_in_Kernel)
-    ACCUM_ADD(MstarBulge_in_Kernel)
-
-#undef ACCUM_ADD
-}
 
 /* ============================================================================
- * PHASE 4.A.0 DEVICE CONTEXT LIFECYCLE
+ * DEVICE CONTEXT LIFECYCLE
  *
  * Stage host-side per-active Jgas/Jstar (from SinkTempInfo[t].* on the
  * caller side) into a UVM array for device-side load_active. Same pattern
@@ -83,7 +72,18 @@ void SinkEnv2Spec::populate_device_context(const neighbor_loop_args& args,
         return;
     }
     SinkEnv2PerActiveIn *uvm = (SinkEnv2PerActiveIn *)
-        Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(N * sizeof(SinkEnv2PerActiveIn));
+        gizmo_gpu_alloc_shared((size_t) N * sizeof(SinkEnv2PerActiveIn), NULL);
+    if(!uvm) {
+        ctx.per_active_in = nullptr;
+        ctx.populate_failed = 1;
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "sink environment: could not stage %d active sinks (%.1f MB); "
+                 "their angular momenta are not measured",
+                 N, (double)((size_t) N * sizeof(SinkEnv2PerActiveIn)) / (1024.0 * 1024.0));
+        gizmo_request_controlled_stop(7725, msg, __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
     std::memcpy(uvm, aux->host_inputs, N * sizeof(SinkEnv2PerActiveIn));
     ctx.per_active_in = uvm;
 }
@@ -103,28 +103,6 @@ void SinkEnv2Spec::cleanup_device_context(const neighbor_loop_args& /*args*/,
  * ::ghost_write_detector_end() via the ghost_write_detector_name override
  * in sink_env2_loop.h. sink_env2 has no ghost_writeback bundle
  * (uses_ghost_writeback = false). */
-
-/* ============================================================================
- * DIAGNOSTICS — env-gated. Two MyFloat fields → byte-walk as MyFloat.
- * ========================================================================== */
-
-double SinkEnv2Spec::compare_accum(const AccumData& local, const AccumData& oracle)
-{
-    double max_rel = 0.0;
-    const MyFloat *pa = reinterpret_cast<const MyFloat*>(&local);
-    const MyFloat *pb = reinterpret_cast<const MyFloat*>(&oracle);
-    static_assert(sizeof(AccumData) % sizeof(MyFloat) == 0,
-        "SinkEnv2Spec::AccumData must be MyFloat-aligned for byte-walk compare");
-    const size_t n = sizeof(AccumData) / sizeof(MyFloat);
-    for(size_t k = 0; k < n; k++) {
-        double va = (double)pa[k], vb = (double)pb[k];
-        double denom = std::fmax(std::fabs(va), std::fabs(vb));
-        double diff  = std::fabs(va - vb);
-        double rel   = (denom > 0.0) ? (diff / denom) : diff;
-        if(rel > max_rel) max_rel = rel;
-    }
-    return max_rel;
-}
 
 #endif /* SINK_GRAVACCRETION == 0 */
 #endif /* SINK_PARTICLES */

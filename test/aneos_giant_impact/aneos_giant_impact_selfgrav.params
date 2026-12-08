@@ -1,6 +1,6 @@
 % ANEOS giant-impact HSE validation gate (SELFGRAVITY=ON variant).
 % Earth-mass differentiated body (forsterite mantle 68% + iron core 32%) built
-% with the Phase 17h HSE IC builder against the Stewart S19/S20 tables.
+% with the HSE IC builder against the Stewart S19/S20 tables.
 % t_dyn(surface) ~ 740 s; TimeMax = 8000 s ~ 11 t_dyn.
 %
 %        HYDRO_MESHLESS_FINITE_MASS
@@ -20,7 +20,6 @@ TimeBetStatistics                  100.0
 BoxSize                            6.0e9
 DesNumNgb                          32
 MaxNumNgbDeviation                 0.1
-MaxHsml                            1.0e9
 
 CourantFac                         0.3
 ErrTolIntAccuracy                  0.01
@@ -40,9 +39,6 @@ SofteningBulge                     1.0e7
 SofteningStars                     1.0e7
 SofteningBndry                     1.0e7
 
-MaxMemSize                         1500
-PartAllocFactor                    5
-BufferSize                         100
 
 ResubmitOn                         0
 ResubmitCommand                    none

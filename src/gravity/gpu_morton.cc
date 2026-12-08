@@ -1,14 +1,14 @@
-/* gpu_morton.cc -- Step 13 Phase 6.5a/6.5c0
+/* gpu_morton.cc
  *
  * 128-bit Morton encoding (42 bits/axis) + parallel sort infrastructure for
  * the GPU tree-build insertion kernel.  See gpu_morton.h for the API and
  * integration plan.
  *
- * Phase 6.5c0 upgrade: keys store as Morton128 = (uint64_t hi, uint64_t lo)
- * to match GIZMO's CPU build precision (BITS_PER_DIMENSION = 42).  Encoding
- * uses the same IEEE-754 mantissa-bit-trick as the host
- * domain_double_to_int (domain/domain.cc:2711) for bit-equivalent integer
- * coordinate extraction.
+ * Keys store as Morton128 = (uint64_t hi, uint64_t lo)
+ * to match GIZMO's CPU build precision (BITS_PER_DIMENSION = 42).  The
+ * position -> integer coordinate mapping is the shared one in
+ * domain/domain_key_functions.h, the same source the host decomposition
+ * keys with.
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
@@ -27,8 +27,11 @@
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
 #include "../system/gpu_particles_arena.h"
+#include "../domain/domain_key_functions.h"
 #include "gpu_morton.h"
 #include "gpu_morton_functions.h"
+
+static_assert(BITS_PER_DIMENSION == 42, "the 128-bit Morton encode splits each axis into two 21-bit halves");
 
 
 namespace {
@@ -40,20 +43,19 @@ static int        g_morton_keys_cap = 0;
 
 extern "C" struct Morton128 *gpu_morton_keys_acquire(int npart)
 {
-    if(npart <= 0) {return g_morton_keys;}
-    if(g_morton_keys_cap < npart) {
+    const int cap_needed = (npart > 1) ? npart : 1;   /* a rank holding no particles still gets storage: NULL means a failed allocation */
+    if(g_morton_keys_cap < cap_needed) {
         if(g_morton_keys) {
             Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(g_morton_keys);
             g_morton_keys = NULL;
         }
-        g_morton_keys = (Morton128 *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(
-            (long)npart * sizeof(Morton128));
+        g_morton_keys = (Morton128 *) gizmo_gpu_alloc_shared((long)cap_needed * sizeof(Morton128), "treescratch_build_morton");
         if(!g_morton_keys) {
             printf("gpu_morton: keys alloc failed (npart=%d)\n", npart);
             g_morton_keys_cap = 0;
             return NULL;
         }
-        g_morton_keys_cap = npart;
+        g_morton_keys_cap = cap_needed;
     }
     return g_morton_keys;
 }
@@ -77,32 +79,18 @@ extern "C" int gpu_morton_compute_global_keys(int npart)
     }
 
     /* Capture domain bounds.  DomainCorner / DomainLen are host globals not
-     * mirrored in All_dev; pass by value into the kernel.  Match host
-     * convention from domain.cc:496-498 / forcetree.cc:236-238: feed
-     * domain_double_to_int the value (Pos - DomainCorner)/DomainLen + 1.0
-     * (in [1.0, 2.0)), and let the IEEE-754 mantissa-bit-trick extract
-     * 42 bits of fractional position. */
+     * mirrored in All_dev; pass by value into the kernel. */
     const double dc0 = DomainCorner[0];
     const double dc1 = DomainCorner[1];
     const double dc2 = DomainCorner[2];
     const double dlen = DomainLen;
-    const double inv_dlen = (dlen > 0.0) ? (1.0 / dlen) : 0.0;
+    const int    bits = BITS_PER_DIMENSION;
 
     Morton128 *keys = g_morton_keys;
     Kokkos::parallel_for("morton_encode_global", npart, KOKKOS_LAMBDA(int i) {
-        double fx = (P_dev[i].Pos[0] - dc0) * inv_dlen;
-        double fy = (P_dev[i].Pos[1] - dc1) * inv_dlen;
-        double fz = (P_dev[i].Pos[2] - dc2) * inv_dlen;
-        /* Clamp into [0, 1) so that (frac + 1.0) lies in [1.0, 2.0).
-         * Domain decomp pre-wraps periodic cases; this clamp protects
-         * against rare boundary FP drift. */
-        if(fx < 0.0) {fx = 0.0;} if(fx >= 1.0) {fx = 0.99999999999999988897;}
-        if(fy < 0.0) {fy = 0.0;} if(fy >= 1.0) {fy = 0.99999999999999988897;}
-        if(fz < 0.0) {fz = 0.0;} if(fz >= 1.0) {fz = 0.99999999999999988897;}
-        uint64_t ix = gpu_morton_double_to_int42(fx + 1.0);
-        uint64_t iy = gpu_morton_double_to_int42(fy + 1.0);
-        uint64_t iz = gpu_morton_double_to_int42(fz + 1.0);
-        keys[i] = gpu_morton_encode128(ix, iy, iz);
+        uint64_t c[3];
+        domain_key_integer_coordinates(P_dev[i].Pos[0], P_dev[i].Pos[1], P_dev[i].Pos[2], dc0, dc1, dc2, dlen, bits, c);
+        keys[i] = gpu_morton_encode128(c[0], c[1], c[2]);
     });
     Kokkos::fence();
     gizmo_gpu_check_last_error("morton_encode_global", npart);

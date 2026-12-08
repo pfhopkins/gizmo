@@ -1,6 +1,8 @@
 /* This structure holds all the information that is stored for each particle of the simulation. */
 
+#ifdef KOKKOS_ENABLE_OPENMPTARGET
 #pragma omp begin declare target
+#endif
 extern ALIGN(32) struct particle_data
 {
     short int Type;                 /*!< flags particle type.  0=gas, 1=halo/high-res dm, 2=alt dm/disk/collisionless, 3=pic/dust/bulge/alt dm, 4=new stars, 5=sink */
@@ -19,7 +21,7 @@ extern ALIGN(32) struct particle_data
     integertime Ti_begstep;         /*!< marks start of current timestep of particle on integer timeline */
     integertime Ti_current;         /*!< current time of the particle */
 #if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
-    MyDouble TimestepDilationFactor; /*!< host-computed timestep dilation factor cached for GPU kernels */
+    MyDouble TimestepDilationFactor; /*!< timestep dilation factor, frozen when this particle's timestep was assigned */
 #endif
     
     ALIGN(32) Vec3<MyDouble> Pos;   /*!< particle position at its current time */
@@ -30,10 +32,21 @@ extern ALIGN(32) struct particle_data
     MyFloat Particle_DivVel;        /*!< velocity divergence of neighbors (for predict step) */
     
     Vec3<MyDouble> GravAccel;       /*!< particle acceleration due to gravity */
+#ifdef GRAVACCEL_RETAINED_ON_SKIPPED_WALK
+    Vec3<MyDouble> GravAccel_Retained; /*!< GravAccel as the gravity call finalized it, before forces added after gravity: what a skipped walk advances (precompiler_logic.h) */
+#endif
 #ifdef PMGRID
     Vec3<MyFloat> GravPM;           /*!< particle acceleration due to long-range PM gravity force */
 #endif
-    MyFloat OldAcc;                    /*!< magnitude of old gravitational force. Used in relative opening criterion */
+    MyFloat OldAcc;                    /*!< acceleration scale the relative tree-opening criterion is measured against:
+                                            the magnitude of the previous gravity-tree (+Ewald+PM) acceleration, in the
+                                            non-G units the predicate expects. Refreshed ONLY when the tree is built, from
+                                            OldAcc_LatestWalk, because the imported ghost tree is pruned against this value
+                                            and every walk living on that tree must open exactly what the import covers. */
+    MyFloat OldAcc_LatestWalk;         /*!< the same quantity as measured by the most recent gravity walk, held here until
+                                            the next tree build promotes it into OldAcc. Captured before the radiation,
+                                            analytic-gravity and companion terms enter GravAccel, so it stays a property of
+                                            the force the tree computes rather than of everything acting on the particle. */
 #ifdef SPECIAL_POINT_MOTION
     Vec3<MyFloat> Acc_Total_PrevStep;  /*!< old total acceleration on a given cell/particle */
 #endif
@@ -42,7 +55,7 @@ extern ALIGN(32) struct particle_data
     Vec3<MyFloat> OldPos;
     Vec3<MyFloat> OldVel;
     Vec3<MyFloat> OldJerk;
-    short int AccretedThisTimestep;     /*!< flag to decide whether to stick with the KDK step for stability reasons, e.g. when actively accreting */
+    short int AccretedThisTimestep;     /*!< set when a sink accreted this step (eligible_for_hermite does not read it) */
 #endif
 #ifdef COUNT_MASS_IN_GRAVTREE
     MyFloat TreeMass;  /*!< Mass seen by the particle as it sums up the gravitational force from the tree - should be equal to total mass, a useful debug diagnostic  */
@@ -57,9 +70,10 @@ extern ALIGN(32) struct particle_data
 #define COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
     SymmetricTensor2<MyFloat> tidal_tensorps;            /*!< tidal tensor (=second derivatives of grav. potential) */
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    MyFloat tidal_tensor_mag_prev;                       /*!< saved frobenius norm of the tidal tensor, from the previous timestep >*/
+    MyFloat tidal_tensor_mag_prev;                       /*!< frobenius norm of the tidal tensor at its latest measurement (tree walk) >*/
+    MyFloat tidal_tensor_frac_change;                    /*!< fractional change of that norm between its last two measurements, for the timestep >*/
     SymmetricTensor2<MyFloat> tidal_tensorps_prevstep;   /*!< save the entire tensor if this is active >*/
-    MyFloat tidal_zeta;                                  /*!< also need to calculate an analog of the ags zeta variable here >*/
+    MyFloat tidal_zeta;                                  /*!< raw kernel sum from the last tree walk; the timestep converts it into the zeta correction (an analog of the AGS zeta) without storing that back >*/
 #endif
 #ifdef PMGRID
     SymmetricTensor2<MyFloat> tidal_tensorpsPM;          /*!< for TreePM simulations, long range tidal field */
@@ -69,9 +83,6 @@ extern ALIGN(32) struct particle_data
 #ifdef ADAPTIVE_TREEFORCE_UPDATE
     MyFloat time_since_last_treeforce;
     MyFloat tdyn_step_for_treeforce;
-#ifndef COMPUTE_JERK_IN_GRAVTREE
-#define COMPUTE_JERK_IN_GRAVTREE
-#endif
 #endif
     
 #ifdef COMPUTE_JERK_IN_GRAVTREE
@@ -97,9 +108,13 @@ extern ALIGN(32) struct particle_data
 #endif
     
     MyFloat KernelRadius;           /*!< search radius around particle for neighbors/interactions */
+#ifdef SUBFIND_HBT
+    MyDouble HBTSnapSoftening;       /*!< snapshot run (RestartFlag 3): the run's gravitational kernel radius, for SUBFIND_HBT */
+#endif
     MyFloat ForceSoftening;         /*!< host-cached value of ForceSoftening_KernelRadius(p): single source of
                                          truth for both CPU and GPU walks. Recomputed for active particles each
-                                         gravity_tree() call by compute_all_force_softening() in forcetree.cc */
+                                         gravity_tree() call by compute_all_force_softening() in forcetree.cc;
+                                         an inactive particle keeps its last active step's value by design */
     MyFloat NumNgb;                 /*!< neighbor number around particle */
     MyFloat DrkernNgbFactor;        /*!< correction factor needed for varying kernel lengths */
 #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
@@ -141,7 +156,12 @@ extern ALIGN(32) struct particle_data
     MyFloat Grain_Size;
 #endif
     MyFloat Gas_Density;
-    MyFloat Gas_InternalEnergy;
+    MyFloat Gas_Temperature;  /* kernel-weighted temperature of the surrounding gas. carried rather than the internal
+                                 energy because a grain has no cell, and so no composition with which to convert one to
+                                 the other; the modules that want a soundspeed rebuild it from this and the estimated
+                                 mean molecular weight */
+    MyFloat Gas_fion;         /* kernel-weighted ionized fraction of the surrounding gas, or negative where the
+                                 configuration solves no chemistry to supply one */
     Vec3<MyFloat> Gas_Velocity;
     MyFloat Grain_AccelTimeMin;
 #if defined(GRAIN_BACKREACTION)
@@ -156,9 +176,14 @@ extern ALIGN(32) struct particle_data
      * affect only the ice species). Sum is 1 by construction; refractory subset
      * is composition[0..GRAIN_NUM_REFRACTORY_SPECIES-1], ice subset is the remainder. */
     MyFloat Composition[GRAIN_NUM_SPECIES];
+#if (GRAIN_EVOLUTION & 1)
+    /* Claim token (gizmo_claim_token) of the grain that will absorb this one in the current
+     * adaptive-softening force pass, which writes it and clears it again; 0 at all other times. */
+    MyIDType Grain_CoagClaim;
+#endif
 #if (GRAIN_EVOLUTION & (32|64))
     /* Kernel-weighted local gas-phase volatile mass fractions, populated by the
-     * density loop (mirrors Gas_InternalEnergy). Read by the condensation/
+     * density loop (mirrors Gas_Temperature). Read by the condensation/
      * sublimation operator inside grain_drag_kernel to compute exchange rates. */
     MyFloat Gas_VolatileSpecies[GRAIN_NUM_VOLATILE_SPECIES];
     /* Per-step accumulators for grain->gas back-reaction from COND/SUBL.
@@ -182,6 +207,9 @@ extern ALIGN(32) struct particle_data
     int IndexMapToTempStruc;   /*!< allows for mapping to SinkTempInfo struc */
 #ifdef SINK_WIND_SPAWN
     MyFloat unspawned_wind_mass;    /*!< tabulates the wind mass which has not yet been spawned */
+#ifdef SINGLE_STAR_FB_JETS
+    MyFloat unspawned_jet_mass;    /*!< separate reservoir for jet (accretion) mass not yet spawned; jets and main-sequence winds bank into their own reservoirs, and only whichever currently holds the discrete-spawn channel (wind_mode) drains, see sink.cc */
+#endif
 #endif
 #ifdef SINK_COUNTPROGS
     int Sink_CountProgs;
@@ -284,6 +312,7 @@ extern ALIGN(32) struct particle_data
 #ifdef SINGLE_STAR_FB_WINDS
     MyFloat Wind_direction[6]; // direction of wind launches, to reduce anisotropy launches go along a random axis then a random perpendicular one, then one perpendicular to both.
     int wind_mode; // tells what kind of wind model to use, 1 for particle spawning and 2 for using the FIRE wind module
+    double wind_mode_time; // time of the last wind mode change, used for hysteresis. Must be double: this holds All.Time, and at large code times a float quantum can exceed the interval between mode evaluations, so the elapsed time would read as zero and pin the mode permanently
 #endif
 #ifdef  SINGLE_STAR_FB_SNE
     MyFloat Mass_final; //final mass of the star before going SN (Since this is not saved to snapshots, hard restarts in the middle of spawning an SN will do weird things)
@@ -321,14 +350,26 @@ extern ALIGN(32) struct particle_data
 #endif
 #endif
     
-    float GravCost[GRAVCOSTLEVELS];   /*!< weight factor used for balancing the work-load */
+    /* Work since the last domain decomposition, which the next one balances on. These predict the next
+     * interval's work rather than conserve anything: a split copies them to every child (each child walks
+     * as a full target), a merge keeps the larger. Reset after each production decomposition. */
+    float GravWork;                   /*!< gravity interactions evaluated for this particle as a walk target */
+    signed char MinGravWorkBin;       /*!< smallest timebin it walked on, -1 if it has not walked */
+#if defined(GALSF) && !defined(CHIMES)
+    signed char MinExtraWorkBin;      /*!< smallest timebin its stellar prior was recorded on, -1 if none */
+    float ExtraWorkEstimate;          /*!< provisional prior for stellar feedback work: the star-age weight summed over active steps */
+#endif
     
     integertime dt_step;
     
 #if defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) || defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
     MyFloat Time_Of_Last_MergeSplit;
 #endif
-    
+
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
+    int Refinement_Flag;            /*!< tag read from the ICs (field 'RefinementFlag'): particles with value 1 define the nuclear-zoom refinement anchor (mass-weighted COM, or densest-particle) tracked in All.SpecialParticle_Position_ForRefinement[0] */
+#endif
+
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
     MyFloat Time_Of_Last_SmoothedVelUpdate;
 #endif
@@ -342,7 +383,7 @@ extern ALIGN(32) struct particle_data
     MyDouble AGS_vsig;          /*!< signal velocity of particle approach, to properly time-step */
 #endif
     
-    short int wakeup;                     /*!< flag to wake up particle */
+    int wakeup;                           /*!< flag to wake up particle (int: a 4-byte field keeps every device atomic on it lock-free) */
     
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
     MyFloat StarParticleEffectiveSize;   /*!< effective 'size' of a star particle at formation */
@@ -394,10 +435,9 @@ extern ALIGN(32) struct particle_data
      * name. Slot layout matches the moment row exactly: slot 0 = ρ;
      * slots 1..NUMDIMS = v_k; stress slots (cbe_T_idx packing) = S_kl.
      * Per basis, per slot, per spatial direction. Field-name rename
-     * deferred (out of scope; touches scatter / IO / snapshot). See
-     * OPEN_cbe_primitive_grad_design.md §3 and the helpers
-     * cbe_moments_to_primitives_row / cbe_primitives_to_moments_row in
-     * sidm/cbe_integrator_functions.h.
+     * not done (out of scope; touches scatter / IO / snapshot). See
+     * the helpers cbe_moments_to_primitives_row / cbe_primitives_to_moments_row
+     * in sidm/cbe_integrator_functions.h.
      *
      * Refreshed for AGSForce-active particles each call by
      * CBEGrad_gradient_calc() (sidm/cbe_integrator_gradients.cc);
@@ -432,19 +472,9 @@ extern ALIGN(32) struct particle_data
 #endif
     }
 
-#ifdef GIZMO_NLR_ITER_HARNESS_TEST
-    /* Synthetic harness j-side counter (Phase 4.B.0 step 3 Stage B step 3).
-     *
-     * EXISTS ONLY UNDER GIZMO_NLR_ITER_HARNESS_TEST. Not present in
-     * production builds. Used exclusively by IterHarnessGhostSpec's
-     * pair_kernel to write a deterministic value to neighbor P[j], with
-     * PARTICLE_MAX ghost writeback collapsing cross-rank ghost copies
-     * back to the home owner. Brute oracle pass suppresses the write
-     * (ctx.oracle_dry_run); harness asserts the post-call value
-     * distinguishes production-only-fired from oracle-also-fired. */
-    int NlrIterHarnessJFlag;
-#endif
 }
 *P,                /*!< holds particle data on local processor */
 *DomainPartBuf;        /*!< buffer for particle data used in domain decomposition */
+#ifdef KOKKOS_ENABLE_OPENMPTARGET
 #pragma omp end declare target
+#endif

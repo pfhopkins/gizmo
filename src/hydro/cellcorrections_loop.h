@@ -5,11 +5,10 @@
  * for active gas particles. Pure i-side accumulate: no j-side writes, no
  * ghost-writeback, no iteration. Same topology as gradients / hydro_force
  * (symmetric gas-gas, GasOnly cache, per-active P[i].KernelRadius) — this
- * Spec is the first WAVE 5 corridor consumer, lands ahead of GradientsSpec.
- *
- * Commit 5a scope: Spec parity with the legacy host walker in
- * hydro/density.cc:62-162; runner builds its own CSR (no external CSR
- * injection yet — commit 5b adds that + hoists corridor CSR begin).
+ * Spec is the first consumer in the hydro corridor, ahead of GradientsSpec.
+ * Matches the legacy host walker in hydro/density.cc:62-162; consumes the
+ * corridor's shared external CSR when published, else the runner builds
+ * its own CSR from a narrow active list.
  *
  * Written by Philip F. Hopkins (phopkins@caltech.edu) for GIZMO. */
 
@@ -58,13 +57,13 @@ struct CellcorrectionsActiveData {
     double       h_search;  /* per-active radius (P[i].KernelRadius) — required
                              * by runner's Mode B remote walker contract
                              * (mesh/neighbor_loop_runner.cc:927) */
-    bool         enabled;   /* commit 5b external-CSR contract: corridor row
-                             * list is broad (Type==0 && Mass>0) but the
-                             * narrow filter (KernelRadius>0, Density>0,
+    bool         enabled;   /* external-CSR row gate: the corridor row list
+                             * is broad (Type==0 && Mass>0) but the narrow
+                             * filter (KernelRadius>0, Density>0,
                              * GasGrad_isactive, …) is finer. Set in
                              * load_active; pair_kernel early-returns if
                              * false so subset-non-members contribute zero.
-                             * For the legacy 5a / Mode B path the active
+                             * On the non-corridor / Mode B path the active
                              * list is already narrow, so enabled=true. */
 #ifdef HYDRO_MULTIFLUID
     unsigned char FluidType;  /* packed P[i].FluidType — for same_lagrangian_fluid_id() */
@@ -99,8 +98,8 @@ static void cellcorrections_pair_kernel(const CellcorrectionsActiveData &active,
 #if defined(HYDRO_MULTIFLUID)
     if (!same_lagrangian_fluid_id(active.FluidType, nb.FluidType)) return;
 #endif
-    /* Per-row narrow-filter gate (commit 5b external-CSR consumption):
-     * corridor row list is broad; rows that fail the narrow GasGrad_isactive
+    /* Per-row narrow-filter gate (external-CSR consumption): the corridor
+     * row list is broad; rows that fail the narrow GasGrad_isactive
      * predicate contribute zero. apply_active_writeback's += keeps
      * CellP[i].Volume_1 untouched for disabled rows (accum stays 0). */
     if(!active.enabled) return;
@@ -113,6 +112,9 @@ static void cellcorrections_pair_kernel(const CellcorrectionsActiveData &active,
     double r2 = dp.norm_sq();
     double h_j = nb.kernel_radius;
     if(r2 >= h_j * h_j) return;
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
+    if(gr_pair_crosses_excised_hole(active.pos, active.h_search, dp, h_j)) return; /* a black hole lies between i and j */
+#endif
     double hinv, hinv3, hinv4, wk = 0, dwk = 0;
     kernel_hinv(h_j, &hinv, &hinv3, &hinv4);
     double u = sqrt(r2) * hinv;
@@ -127,6 +129,7 @@ static void cellcorrections_pair_kernel(const CellcorrectionsActiveData &active,
 struct CellcorrectionsSpec {
     /* Identity */
     static constexpr const char *loop_name = "cellcorrections";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (out.volume_1 += vol0^2*wk); no j-write, no atomics -> threaded eval bit-identical */
 
     /* Search policy. Symmetric so the pair contributes whenever r < h_j
      * (j's kernel) even if r > h_i; gas-only neighbor_type_mask matches
@@ -134,11 +137,13 @@ struct CellcorrectionsSpec {
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
     static constexpr unsigned int            neighbor_type_mask = (1u << 0);
     static constexpr mode_b_radius_policy_t  radius_policy      = MODE_B_RADIUS_DEFAULT;
+    /* The pair kernel drops every pair with r >= h_j, so a list searched
+     * wider (the corridor's under TURB_DIFF_DYNAMIC) gives the same sums. */
+    static constexpr bool accepts_wider_neighbor_list = true;
 
     /* Writeback policy. Pure i-side accumulate; no ghost-writeback. */
     static constexpr WritePattern   write_pattern    = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind  = SidxCacheKind::GasOnly;
-    static constexpr double         accum_tolerance  = 1e-10;
     static constexpr bool           uses_ghost_writeback       = false;
     static constexpr bool           uses_ghost_write_detector  = false;
 
@@ -235,7 +240,8 @@ struct CellcorrectionsSpec {
     static void pair_kernel(const ActiveData& active,
                              const NeighborData& neighbor,
                              AccumData& accum,
-                             NoScatter& /*scatter*/)
+                             NoScatter& /*scatter*/,
+                            const CallScalars& /*cs*/)
     {
         cellcorrections_pair_kernel(active, neighbor, accum);
     }
@@ -245,14 +251,14 @@ struct CellcorrectionsSpec {
                                         int active_slot, int i,
                                         const AccumData& accum);
 
-    /* Per-field merge of a peer-rank accum into local accum (Mode B remote). */
+    /* Per-field merge of a peer-rank accum into local accum (Mode B remote),
+     * and the join of the Mode-A within-row lane reduction. */
+    KOKKOS_INLINE_FUNCTION
     static void merge_accum(AccumData& local, const AccumData& peer)
     {
         local.volume_1 += peer.volume_1;
     }
 
-    /* Oracle comparison (env-gated by runner). Body in .cc. */
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
 };
 
 #endif /* HYDRO_VOLUME_CORRECTIONS */

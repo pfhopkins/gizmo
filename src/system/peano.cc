@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include <algorithm>
 
 #include "../declarations/allvars.h"
@@ -26,10 +27,269 @@ static struct peano_hilbert_data
 
 static int *Id;
 
-void peano_hilbert_order(void)
+
+/*! Coincident particles -- bitwise-identical positions -- are never safe. Beyond having no
+ *  relative geometry for a spatial index to order them by, they break every routine that treats a
+ *  separation of zero as "the same particle" or divides by it, which is most of the pair physics.
+ *  So this is an invariant, checked on every ordering, not a one-off validation of the input.
+ *
+ *  Identical positions imply identical Peano keys, so the array sorted just above already groups
+ *  them and the scan is one pass over it: no extra sort, allocation, or communication. Reporting
+ *  is capped, and the scan stops early once the cap is reached, since the run ends regardless.
+ */
+#define COINCIDENT_REPORT_MAX 8
+#define COINCIDENT_SCAN_CAP 4096
+
+static void report_coincident_pair(int iu, int iv, long nseen)
 {
+    if(nseen < COINCIDENT_REPORT_MAX)
+    {
+        double dx = P[iu].Pos[0] - P[iv].Pos[0], dy = P[iu].Pos[1] - P[iv].Pos[1], dz = P[iu].Pos[2] - P[iv].Pos[2];
+        double sep = sqrt(dx*dx + dy*dy + dz*dz);
+        printf("Coincident particle positions: IDs %llu and %llu (types %d and %d) at (%.17g, %.17g, %.17g), separation %.6g\n",
+               (unsigned long long) P[iu].ID, (unsigned long long) P[iv].ID, P[iu].Type, P[iv].Type,
+               P[iu].Pos[0], P[iu].Pos[1], P[iu].Pos[2], sep);
+        fflush(stdout);
+    }
+}
+
+/*! scan one key-sorted block, from the sort array (keys already in hand, nothing recomputed) */
+static long scan_block_for_coincident(struct peano_hilbert_data *m, int n, long nseen)
+{
+    long ndup = 0; int a, b;
+    for(a = 0; a < n; a = b)
+    {
+        for(b = a + 1; b < n && m[b].key == m[a].key; b++) {}   /* run of identical keys */
+        if(b - a < 2) {continue;}
+        for(int u = a; u < b; u++) for(int v = u + 1; v < b; v++)
+        {
+            int iu = m[u].index, iv = m[v].index;
+            if(P[iu].Pos[0] == P[iv].Pos[0] && P[iu].Pos[1] == P[iv].Pos[1] && P[iu].Pos[2] == P[iv].Pos[2])
+            {
+                report_coincident_pair(iu, iv, nseen + ndup); ndup++;
+                if(ndup >= COINCIDENT_SCAN_CAP) {return ndup;}
+            }
+        }
+    }
+    return ndup;
+}
+
+#define COINCIDENT_RUN_MAX 64
+#define COINCIDENT_NEIGHBOUR_WINDOW 32
+/*! Fraction of a repair displacement below which a separation is treated as coincidence. */
+#define COINCIDENT_DETECT_FRACTION 1.0e-2
+
+/*! Local length scale for a coincident group: the distance to the nearest particle that is NOT at
+ *  the same position, searched over a bounded window of the ordering. Peano ordering has locality
+ *  but no strict nearest-neighbour guarantee, so this is an estimate and can only be an
+ *  overestimate of the true nearest distance -- which is why the caller also caps it by the
+ *  particle's own kernel/softening scale when that is available, and why the displacement is a
+ *  small fraction of it rather than a fraction of order one.
+ */
+/*! The separation below which two coordinates carry no information: displacing by less than this
+ *  is lost in the mantissa, so particles this close cannot be told apart or pushed apart. */
+static double coordinate_resolution_floor(int i)
+{
+    double xmax = fabs(P[i].Pos[0]);
+    if(fabs(P[i].Pos[1]) > xmax) {xmax = fabs(P[i].Pos[1]);}
+    if(fabs(P[i].Pos[2]) > xmax) {xmax = fabs(P[i].Pos[2]);}
+    if(xmax < 1.0) {xmax = 1.0;}
+    return 65536.0 * DBL_EPSILON * xmax;
+}
+
+static double local_separation_scale(int i, int blk_lo, int blk_hi)
+{
+    double best = 0; int nsampled = 0;
+    double floor2 = coordinate_resolution_floor(i); floor2 *= floor2;
+    /* The window counts usable partners, not slots. Particles at one position are adjacent in this
+     * ordering, so a group filling the window leaves every slot skipped below and the scale comes
+     * back zero for the one case this exists to handle. Walking outward instead leaves the group and
+     * stops, so the cost is the group size plus the window rather than the block. */
+    for(int step = 1; step < blk_hi - blk_lo && nsampled < COINCIDENT_NEIGHBOUR_WINDOW; step++)
+    {
+        for(int side = 0; side < 2; side++)
+        {
+            int j = (side == 0) ? (i - step) : (i + step);
+            if(j < blk_lo || j >= blk_hi) {continue;}
+            double dx = P[j].Pos[0] - P[i].Pos[0], dy = P[j].Pos[1] - P[i].Pos[1], dz = P[j].Pos[2] - P[i].Pos[2];
+            double r2 = dx*dx + dy*dy + dz*dz;
+            if(r2 <= floor2) {continue;}               /* the coincident partners themselves: a partner
+                                                          a few ulp away is as uninformative as one at
+                                                          exactly zero, and must not become the scale */
+            nsampled++;
+            if(best == 0 || r2 < best) {best = r2;}
+        }
+    }
+    return (best > 0) ? sqrt(best) : 0;
+}
+
+/*! Length scale that sets what a meaningful separation is here. Order matters: the distance to the
+ *  nearest other particle comes from positions alone, so it is trustworthy this early -- the first
+ *  ordering runs before any density or kernel iteration. The kernel/softening radius is consulted
+ *  only when it is SMALLER, so a not-yet-filled or stale cache can shrink the scale but never
+ *  inflate it, and the parameter softening is the last resort. */
+static double coincident_local_scale(int i, int blk_lo, int blk_hi, const char **src)
+{
+    double s = local_separation_scale(i, blk_lo, blk_hi); *src = "local separation";
+    double h_kernel = ForceSoftening_KernelRadius(i);     /* zero until the cache is first filled */
+    if(h_kernel > 0 && (s == 0 || h_kernel < s)) {s = h_kernel; *src = "softening";}
+    if(s == 0) {s = All.ForceSoftening[P[i].Type]; *src = "type softening";}
+    return s;
+}
+
+/*! Bitwise-identical positions are the invariant the rest of the code actually depends on, but a
+ *  pair that merely starts a few ulp apart converges to bitwise-identical on its own: with equal
+ *  mass and velocity the two co-move, and roundoff in the force sum erases an offset that small
+ *  within a few hundred steps. Validating the input therefore has to use a tolerance, not equality.
+ *  The threshold is a small fraction of the displacement a repair would apply, and the code never
+ *  places anything closer than EPSILON_FOR_TREERND_SUBNODE_SPLITTING times the local scale, so this
+ *  cannot flag a pair the code itself would regard as separated. With no usable scale it degrades
+ *  to the exact test. */
+static int positions_are_coincident(int iu, int iv, int blk_lo, int blk_hi)
+{
+    if(P[iu].Pos[0] == P[iv].Pos[0] && P[iu].Pos[1] == P[iv].Pos[1] && P[iu].Pos[2] == P[iv].Pos[2]) {return 1;}
+    const char *src; double s = coincident_local_scale(iu, blk_lo, blk_hi, &src);
+    if(!(s > 0)) {return 0;}
+    double tol = COINCIDENT_DETECT_FRACTION * EPSILON_FOR_TREERND_SUBNODE_SPLITTING * s;
+    if(tol < coordinate_resolution_floor(iu)) {return 0;}   /* below this nothing can be separated anyway */
+    double dx = P[iu].Pos[0] - P[iv].Pos[0], dy = P[iu].Pos[1] - P[iv].Pos[1], dz = P[iu].Pos[2] - P[iv].Pos[2];
+    return (dx*dx + dy*dy + dz*dz) < tol*tol;
+}
+
+#ifdef IO_REPAIR_COINCIDENT_POSITIONS
+/*! Deterministic unit vector for separating one coincident pair. Restricted to the active
+ *  dimensions: displacing out of the plane of a 2D setup would be a physics change, not a repair.
+ *
+ *  Seeded from the pair's identifier AND an ordinal, because the identifier alone is not distinct:
+ *  every spawned wind cell carries one stamped ID and an input can hold duplicates of its own, so a
+ *  whole coincident group hashed to ONE direction and was displaced as a rigid body -- it never
+ *  separated, which is the only thing this routine exists to do. The ordinal is distinct by
+ *  construction, so each pair of a group is pushed a different way.
+ *  The cost is that the direction is no longer reproducible across a change of rank count, since
+ *  the ordinal follows this rank's ordering. That is an arbitrary tie-break, not physics, and it is
+ *  worth the exchange: the alternative reproduces a direction that does not work. */
+static void coincident_repair_direction(MyIDType id, unsigned long long ordinal, double n[3])
+{
+    unsigned long long h = ((unsigned long long) id ^ (ordinal * 0xD1B54A32D192ED03ULL))
+                           * 0x9E3779B97F4A7C15ULL;   /* splitmix-style mix */
+    h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 27; h *= 0x94D049BB133111EBULL; h ^= h >> 31;
+    double u = (double)((h >> 11) & 0x1FFFFFFFFFFFFFULL) / 9007199254740992.0;      /* [0,1) */
+    double v = (double)((h >> 40) & 0xFFFFFFULL) / 16777216.0;                      /* [0,1) */
+    double phi = 2.0 * M_PI * u;
+#if (NUMDIMS == 1)
+    n[0] = (v < 0.5) ? -1.0 : 1.0; n[1] = 0; n[2] = 0;
+#elif (NUMDIMS == 2)
+    n[0] = cos(phi); n[1] = sin(phi); n[2] = 0;
+#else
+    double ct = 2.0 * v - 1.0, st = sqrt((ct * ct < 1.0) ? (1.0 - ct * ct) : 0.0);
+    n[0] = st * cos(phi); n[1] = st * sin(phi); n[2] = ct;
+#endif
+}
+
+/*! Separate one coincident pair, preserving the pair's centre of mass. Returns 0 on success, or
+ *  nonzero if no displacement exists that is simultaneously far above floating-point roundoff and
+ *  far below the local physical scale -- in which case the caller must stop rather than perturb,
+ *  because "repair" would then be a change to the problem. */
+static int repair_coincident_pair(int iu, int iv, int blk_lo, int blk_hi)
+{
+    const char *src; double s = coincident_local_scale(iu, blk_lo, blk_hi, &src);
+    if(s <= 0) {return 1;}
+
+    double delta = EPSILON_FOR_TREERND_SUBNODE_SPLITTING * s;
+    if(delta < coordinate_resolution_floor(iu)) {return 2;}   /* would be lost in the mantissa */
+    if(delta > 0.1 * s) {return 3;}                        /* must not reorder against the neighbours */
+
+    /* One ordinal per repair on this rank, so the members of a single degenerate group -- which
+     * share an identifier and therefore hashed identically -- are pushed apart rather than
+     * translated together. */
+    static unsigned long long coincident_repair_ordinal = 0;
+    double n[3]; coincident_repair_direction((P[iu].ID < P[iv].ID) ? P[iu].ID : P[iv].ID,
+                                             coincident_repair_ordinal++, n);
+    double mu = P[iu].Mass, mv = P[iv].Mass, mtot = mu + mv;
+    double wu = (mtot > 0) ? (mv / mtot) : 0.5, wv = (mtot > 0) ? (mu / mtot) : 0.5;
+    double old0 = P[iu].Pos[0], old1 = P[iu].Pos[1], old2 = P[iu].Pos[2];
+    for(int k = 0; k < 3; k++) {P[iu].Pos[k] += delta * wu * n[k]; P[iv].Pos[k] -= delta * wv * n[k];}
+#ifdef GENERAL_RELATIVITY
+    if(P[iu].Type == 0) {set_metric_coefficients(P[iu].Pos, &(CellP[iu].gr));} /* the metric at the new positions */
+    if(P[iv].Type == 0) {set_metric_coefficients(P[iv].Pos, &(CellP[iv].gr));}
+#endif
+
+    printf("Repaired coincident pair: IDs %llu and %llu at (%.17g, %.17g, %.17g) separated by %.6g "
+           "(%s scale %.6g) -> (%.17g, %.17g, %.17g) and (%.17g, %.17g, %.17g)\n",
+           (unsigned long long) P[iu].ID, (unsigned long long) P[iv].ID, old0, old1, old2, delta, src, s,
+           P[iu].Pos[0], P[iu].Pos[1], P[iu].Pos[2], P[iv].Pos[0], P[iv].Pos[1], P[iv].Pos[2]);
+    fflush(stdout);
+    return 0;
+}
+#endif
+
+/*! Full pass over both key-sorted blocks, by particle index (valid once the reorders have run).
+ *  This covers same-block AND cross-species coincidences, at the cost of one key evaluation per
+ *  particle, so it runs only on the first ordering -- as validation of the input. Cross-species
+ *  pairs need no runtime invariant: distinct species do not integrate identically, so an
+ *  incidental overlap separates itself, and the spawn paths enforce a minimum separation anyway
+ *  (merge_split.cc and the sink analog).
+ *
+ *  With repair enabled a perturbed particle's key may shift by a cell, so this pass could in
+ *  principle mis-order afterwards. That is safe in the only direction that matters: the next
+ *  ordering re-sorts from scratch and its always-on block scan would catch anything left, so
+ *  nothing coincident can survive undetected past the following domain decomposition.
+ */
+static long coincident_pass(int do_repair, long nseen, long *nfailed)
+{
+    long ndup = 0; int a = 0, b = N_gas, members[COINCIDENT_RUN_MAX];
+#ifndef IO_REPAIR_COINCIDENT_POSITIONS
+    (void) do_repair; (void) nfailed;
+#endif
+    peanokey ka = (a < N_gas) ? domain_peano_key(a) : 0;
+    peanokey kb = (b < NumPart) ? domain_peano_key(b) : 0;
+    while(a < N_gas || b < NumPart)
+    {
+        peanokey k;
+        if(a >= N_gas) {k = kb;} else if(b >= NumPart) {k = ka;} else {k = (ka <= kb) ? ka : kb;}
+        int nm = 0;
+        while(a < N_gas && ka == k)
+        {
+            if(nm < COINCIDENT_RUN_MAX) {members[nm++] = a;}
+            a++; ka = (a < N_gas) ? domain_peano_key(a) : 0;
+        }
+        while(b < NumPart && kb == k)
+        {
+            if(nm < COINCIDENT_RUN_MAX) {members[nm++] = b;}
+            b++; kb = (b < NumPart) ? domain_peano_key(b) : 0;
+        }
+        if(nm < 2) {continue;}
+        for(int u = 0; u < nm; u++) for(int v = u + 1; v < nm; v++)
+        {
+            int iu = members[u], iv = members[v];
+            int blo = (iu < N_gas) ? 0 : N_gas, bhi = (iu < N_gas) ? N_gas : NumPart;
+            if(positions_are_coincident(iu, iv, blo, bhi))
+            {
+#ifdef IO_REPAIR_COINCIDENT_POSITIONS
+                if(do_repair)
+                {
+                    int lo = blo, hi = bhi;
+                    int rc = repair_coincident_pair(iu, iv, lo, hi);
+                    if(rc) {(*nfailed)++;} else {ndup++;}
+                    continue;
+                }
+#endif
+                report_coincident_pair(iu, iv, nseen + ndup); ndup++;
+                if(ndup >= COINCIDENT_SCAN_CAP) {return ndup;}
+            }
+        }
+    }
+    return ndup;
+}
+
+int peano_hilbert_order(void)
+{
+  if(ghost_require_no_live_pool_for_layout_change("peano_hilbert_order")) {return 0;}
+  mg_note_gas_slots_changed(); /* the gas cells are reordered */
   int i; PRINT_STATUS("Begin Peano-Hilbert order...");
-    
+  static int first_ordering = 1;   /* the cross-block pass is input validation: first ordering only */
+  long ndup_local = 0;
+
   if(N_gas)
     {
       mp = (struct peano_hilbert_data *) mymalloc("mp", sizeof(struct peano_hilbert_data) * N_gas);
@@ -42,6 +302,10 @@ void peano_hilbert_order(void)
 	}
 
       mysort_peano(mp, N_gas, sizeof(struct peano_hilbert_data), peano_compare_key);
+
+      /* before reorder_gas(), while mp[].index still refers to current P[] slots. The first
+       * ordering is covered by the fuller index-based pass below instead, so it is skipped here. */
+      if(!first_ordering) {ndup_local += scan_block_for_coincident(mp, N_gas, ndup_local);}
 
       for(i = 0; i < N_gas; i++)
 	Id[mp[i].index] = i;
@@ -70,6 +334,8 @@ void peano_hilbert_order(void)
 
       mysort_peano(mp + N_gas, NumPart - N_gas, sizeof(struct peano_hilbert_data), peano_compare_key);
 
+      if(!first_ordering) {ndup_local += scan_block_for_coincident(mp + N_gas, NumPart - N_gas, ndup_local);}
+
       for(i = N_gas; i < NumPart; i++)
 	Id[mp[i].index] = i;
 
@@ -81,7 +347,59 @@ void peano_hilbert_order(void)
       myfree(mp);
     }
 
+  long nfailed = 0;
+  if(first_ordering)
+    {
+      ndup_local = coincident_pass(0, 0, &nfailed);
+#ifdef IO_REPAIR_COINCIDENT_POSITIONS
+      if(ndup_local > 0)
+        {
+          coincident_pass(1, 0, &nfailed);          /* separate them, preserving each pair's centre of mass */
+          ndup_local = coincident_pass(0, 0, &nfailed) + nfailed;   /* whatever could not be repaired remains fatal */
+        }
+#endif
+    }
+
+  /* every rank reduces the same total and so stops together: no peer is left in a collective */
+  long ndup_total = 0;
+  MPI_Allreduce(&ndup_local, &ndup_total, 1, MPI_LONG, MPI_SUM, MPI_COMM_WORLD);
+  if(ndup_total > 0)
+    {
+      if(ThisTask == 0)
+        {
+          printf("\nProblem: found %ld coincident particle pair%s (first few listed above).\n"
+                 "Coincident particles are never valid: they have no relative geometry for a neighbor search or an\n"
+                 "opening criterion to act on, and any pair term that divides by their separation is undefined.\n",
+                 ndup_total, (ndup_total == 1) ? "" : "s");
+          if(first_ordering)
+            {
+              printf("The input check also counts pairs that are not identical to the bit but sit far below the local\n"
+                     "scale: with equal mass and velocity such a pair co-moves, and roundoff erases the offset until\n"
+                     "the positions collapse onto each other mid-run.\n");
+#ifdef IO_REPAIR_COINCIDENT_POSITIONS
+              printf("IO_REPAIR_COINCIDENT_POSITIONS is enabled, but these could not be repaired: no displacement\n"
+                     "exists that is at once above the resolution of the coordinates and below the local physical\n"
+                     "scale, so separating them would change the problem. Fix the input file.\n");
+#else
+              printf("These came in with the initial conditions: separate or merge them and rerun, or build with\n"
+                     "IO_REPAIR_COINCIDENT_POSITIONS to have the code separate them at startup. Separating them by\n"
+                     "hand only works if the displacement is a real fraction of the local spacing -- a nudge of a\n"
+                     "few ulp is undone by roundoff within a few hundred steps.\n");
+#endif
+            }
+          else
+            {printf("These appeared during the run, after step %lld: they were not bitwise-coincident in the input,\n"
+                    "but two particles can converge to the same position if they start within a few ulp of each\n"
+                    "other, so check the input for near-duplicate pairs before concluding this is a code bug.\n",
+                    (long long) All.NumCurrentTiStep);}
+          fflush(stdout);
+        }
+      endrun(223);
+    }
+  first_ordering = 0;
+
     PRINT_STATUS(" ..Peano-Hilbert done");
+    return 1;
 }
 
 
@@ -94,6 +412,7 @@ int peano_compare_key(const void *a, const void *b)
 
 void reorder_gas(void)
 {
+  if(ghost_require_no_live_pool_for_layout_change("reorder_gas")) {return;}
   int i;
   struct particle_data Psave, Psource;
   struct gas_cell_data GasPsave, GasPsource;
@@ -149,6 +468,7 @@ void reorder_gas(void)
 
 void reorder_particles(void)
 {
+  if(ghost_require_no_live_pool_for_layout_change("reorder_particles")) {return;}
   int i;
   struct particle_data Psave, Psource;
   int idsource, idsave, dest;

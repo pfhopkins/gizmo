@@ -7,6 +7,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <limits.h>
+#include <float.h>
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
@@ -38,6 +40,8 @@
  */
 
 
+
+void report_parameters_a_restart_cannot_change(const void *from_file);
 
 void begrun(void)
 {
@@ -86,7 +90,7 @@ void begrun(void)
     (!defined(TURB_DIFF_METALS) || !defined(TURB_DIFF_METALS_LOWORDER))
   /* Bad-stop poll for the CHIMES_TURB_DIFF_IONS config checks above, which run
    * BEFORE read_parameter_file() (so the post-read poll below cannot catch
-   * them). After the Stage-1d macro flip those all-rank endrun()s become
+   * them). After the macro flip those all-rank endrun()s become
    * bad-stop requests; this drains them to main()'s post-begrun finalize
    * before any parameter is consumed. No-op until the flip. Gated on exactly
    * the invalid compile combinations where those early bad-stops can fire, so
@@ -95,19 +99,42 @@ void begrun(void)
 #endif
 
   read_parameter_file(ParameterFile);	/* ... read in parameters for this run */
+  particle_receive_staging_init();   /* a failure is a controlled stop, drained by the poll below */
 
   /* Bad-stop poll: parameter/config validation (inside read_parameter_file)
-   * uses all-rank endrun -> bad-stop request after the Stage-1d macro flip.
+   * uses all-rank endrun -> bad-stop request after the macro flip.
    * Catch it here, before any setup consumes invalid parameters; the return
    * drains to main()'s post-begrun finalize. No-op until the flip activates
    * those bad-stops. */
   if(gizmo_poll_controlled_stop()) return;
+
+#ifdef RANDOMIZE_GRAVTREE
+  if(ThisTask == 0)
+    {
+      printf("RANDOMIZE_GRAVTREE is on: the domain frame is re-drawn at random for every tree\n"
+             "  rebuild the timestep loop schedules, so the tree-force errors decorrelate between\n"
+             "  rebuilds and the spurious centre-of-mass drift they otherwise accumulate is\n"
+             "  suppressed. The frame is what positions are keyed against, so each of those\n"
+             "  rebuilds now also costs a full domain decomposition: this run cannot reuse one\n"
+             "  decomposition across several rebuilds, and TreeRebuild_ActiveFraction (%g)\n"
+             "  therefore sets the decomposition rate as well as DomainBuild_ActiveFraction (%g).\n"
+             "  How much that costs depends on the problem, and it is worst on GPUs, where a\n"
+             "  decomposition re-stages the particle data. Leave it off unless the decorrelation is\n"
+             "  what you are after.\n",
+             All.TreeRebuild_ActiveFraction, All.DomainBuild_ActiveFraction);
+    }
+#endif
 
   /* Ensure the HDF5 deflate (gzip) filter is available before any IC /
    * snapshot read — registers a zlib-backed replacement only if the linked
    * HDF5 library was built without zlib (no-op otherwise). See
    * file_io/hdf5_deflate_filter.cc. */
   gizmo_register_hdf5_deflate_filter();
+
+  /* Decide how big the working memory pool should be before building it. This reads only the
+   * header of the file the run is about to load, and touches nothing that the pool owns -- it has
+   * to run here because the pool is the first thing built and everything else comes out of it. */
+  gizmo_size_memory_arena();
 
   mymalloc_init();
 
@@ -125,6 +152,10 @@ void begrun(void)
   set_units();
   set_cosmo_factors_for_current_time();
   All.Time = All.TimeBegin;
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC<0)
+  gr_load_metric_table(); /* the tabulated metric into shared memory (the pointer travels with the All mirror) */
+  if(gizmo_poll_controlled_stop()) return; /* a bad or missing table stops here, before any metric is evaluated */
+#endif
 
   gizmo_gpu_sync_all();  /* sync All to GPU managed copies before any EOS/cooling calls */
 
@@ -140,7 +171,7 @@ void begrun(void)
 #endif
 
     /* boxSize / boxHalf / boxSize_[XYZ] / boxHalf_[XYZ] are macros into
-       All.BoxSize — no per-startup sync needed (Step 5 Phase E0). */
+       All.BoxSize — no per-startup sync needed. */
 
 #ifdef BOX_SHEARING
     double L_box_towrap = All.BoxSize;
@@ -150,8 +181,7 @@ void begrun(void)
     /* Shearing_Box_Vel_Offset is a macro (allvars.h:118) expanding to
        (All.Shearing_Box_Vel_Offset); use the bare macro name — `All.`
        prefix double-resolves and errors with "expected a member name"
-       under nvc++. Phase D fix 2026-05-21, same root cause as
-       timestep.cc:1414. */
+       under nvc++. same root cause as timestep.cc:1414. */
     Shearing_Box_Vel_Offset = BOX_SHEARING_Q * BOX_SHEARING_OMEGA_BOX_CENTER * L_box_towrap;
     calc_shearing_box_pos_offset();
 #endif
@@ -210,7 +240,6 @@ void begrun(void)
 
 
 
-  gizmo_rng_init(&random_generator, (uint64_t)(42 + ThisTask));
 
 #ifdef PMGRID
   if(RestartFlag != 3 && RestartFlag != 4) {long_range_init();}
@@ -230,14 +259,38 @@ void begrun(void)
 #endif
 
 #ifdef EOS_ANEOS
-    for(int aneos_k = 0; aneos_k < All.AneosNumMaterials; aneos_k++) {
-        int aneos_ierr = aneos_read_table(All.AneosTableFiles[aneos_k], aneos_k);
-        if(aneos_ierr) {printf("ANEOS: error loading table %d from %s\n", aneos_k, All.AneosTableFiles[aneos_k]); endrun(1);}
+    if(All.AneosNumMaterials < 0 || All.AneosNumMaterials > EOS_ANEOS_MAX_MATERIALS)
+    {
+        if(ThisTask == 0) {printf("AneosNumMaterials = %d, but this build holds at most %d tables (set EOS_ANEOS_MAX_MATERIALS in Config.sh)\n", All.AneosNumMaterials, EOS_ANEOS_MAX_MATERIALS);}
+        endrun(1);
+        return; /* every rank reads the same AneosNumMaterials: none loads a table */
     }
+    {
+        size_t aneos_bytes = 0;
+        for(int aneos_k = 0; aneos_k < All.AneosNumMaterials; aneos_k++) {
+            int aneos_ierr = aneos_read_table(All.AneosTableFiles[aneos_k], aneos_k);
+            if(aneos_ierr) {printf("ANEOS: error loading table %d from %s\n", aneos_k, All.AneosTableFiles[aneos_k]); endrun(1);}
+            if(ThisTask == 0) {aneos_report_table(aneos_k, All.AneosTableFiles[aneos_k]);}
+            aneos_bytes += aneos_table_bytes(aneos_k);
+        }
+        if(ThisTask == 0) {printf("ANEOS: %d of %d table slots loaded (EOS_ANEOS_MAX_MATERIALS), %.1f MB on every rank (one allocation the host and the device share)\n",
+                                  All.AneosNumMaterials, EOS_ANEOS_MAX_MATERIALS, aneos_bytes / 1048576.0);}
+    }
+    if(gizmo_poll_controlled_stop()) return; /* a table that failed to load stops the run here, in every build */
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+    eos_limits_init(); /* before init(): its first equation-of-state evaluations are counted (the startup line of eos_limits.txt) */
+    if(gizmo_poll_controlled_stop()) return;
+#endif
+
+#ifdef EOS_ELASTIC
+    solid_material_resolve(); /* strength/damage/porosity per CompositionType, from the presets and the parameterfile, before init() uses them */
+    if(gizmo_poll_controlled_stop()) return;
 #endif
 
 #ifdef NUCLEAR_NETWORK
     InitNuclearNetwork();
+    if(gizmo_poll_controlled_stop()) return; /* a network that failed to load stops the run here */
 #endif
 
 #ifdef TURB_DRIVING
@@ -245,7 +298,6 @@ void begrun(void)
 #endif
 
 #if defined(DM_SIDM)
-    init_geofactor_table();
 #endif
 
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
@@ -254,9 +306,13 @@ void begrun(void)
     
   All.TimeLastRestartFile = CPUThisRun;
 
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+  if(RestartFlag <= 2) {open_sn_details_log();} /* before init(): a star in the initial conditions already past its lifetime explodes there. The post-processing modes (3 and up) end inside init() and write no log */
+#endif
   if(RestartFlag == 0 || RestartFlag == 2 || RestartFlag == 3 || RestartFlag == 4 || RestartFlag == 5 || RestartFlag == 6)
     {
       init();			/* ... read in initial model */
+      if(gizmo_poll_controlled_stop()) return; /* initial conditions refused while being set up (e.g. a CompositionType naming no material) */
     }
   else
     {
@@ -270,9 +326,24 @@ void begrun(void)
 				   Note:  All.PartAllocFactor is treated in restart() separately.
 				 */
 
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC<0)
+      /* the restart file holds the previous run's table address, size and file name: keep the table loaded above */
+      All.GR_MetricTable = all.GR_MetricTable; All.GR_MetricTableN = all.GR_MetricTableN; All.GR_MetricTableLog = all.GR_MetricTableLog;
+      strcpy(All.GR_MetricTableFile, all.GR_MetricTableFile);
+#endif
+      /* P[].wakeup is serialized; the flag that gates process_wake_ups on it is not. Force one pass so the
+         requests that came back are serviced, instead of resuming with the gate shut over them. */
+      NeedToWakeupParticles_local = 1;
+
       All.MinSizeTimestep = all.MinSizeTimestep;
       All.MaxSizeTimestep = all.MaxSizeTimestep;
-      All.BufferSize = all.BufferSize;
+      All.CommChunkSize = all.CommChunkSize;
+      /* The arena was built above, before this file was read, at a size worked out for THIS run.
+       * Keeping this run's value rather than the one recorded by the run that wrote the file is
+       * what makes that safe: a restart may be on different nodes, and every consumer of this
+       * number -- the memory ledger above all -- would otherwise report a size that is not the
+       * one actually reserved. */
+      All.WorkingMemoryPoolSize = all.WorkingMemoryPoolSize;
       All.TimeLimitCPU = all.TimeLimitCPU;
       All.ResubmitOn = all.ResubmitOn;
       All.SnapFormat = all.SnapFormat;
@@ -283,6 +354,73 @@ void begrun(void)
       All.ErrTolIntAccuracy = all.ErrTolIntAccuracy;
       All.MinGasKernelRadiusFractional = all.MinGasKernelRadiusFractional;
       All.MinGasTemp = all.MinGasTemp;
+      All.MinEgySpec = all.MinEgySpec; /* the energy floor set_units() derives from MinGasTemp */
+      /* Which neighbour-loop and gravity-walk paths a step takes is a choice about how to compute,
+       * not part of the state being resumed, so a restart is free to be given different values.
+       * Without these the restart quietly kept whichever values the chain was first started with,
+       * while the startup echo reported the ones in the parameter file -- so a run could be walking
+       * a different path than its own log said, with nothing to show for it. */
+      All.NeighborLoopModeBThresholdSum = all.NeighborLoopModeBThresholdSum;
+      All.NeighborLoopModeBThresholdMax = all.NeighborLoopModeBThresholdMax;
+      All.NeighborLoopModeDThresholdSum = all.NeighborLoopModeDThresholdSum;
+      All.NeighborLoopModeDThresholdMax = all.NeighborLoopModeDThresholdMax;
+      All.GPUElementOffloadMinCount = all.GPUElementOffloadMinCount;
+      All.GPUTreeOffloadMinCount = all.GPUTreeOffloadMinCount;
+      All.GPUParticleLoopOffloadMinCount = all.GPUParticleLoopOffloadMinCount;
+      All.GPUDriftOffloadMinCount = all.GPUDriftOffloadMinCount;
+      All.GPUTreeWalkOffloadMinCount = all.GPUTreeWalkOffloadMinCount;
+      All.GravityHostWalkBelowActive = all.GravityHostWalkBelowActive;
+      All.HostThreadMinCount = all.HostThreadMinCount;
+      All.TreeUpdateHostBelowActive = all.TreeUpdateHostBelowActive;
+      All.TreeUpdateFullSweep_ActiveFraction = all.TreeUpdateFullSweep_ActiveFraction;
+      /* The rest of this block is the same kind of thing: how accurately or how often something is
+       * computed, rather than what is being computed.  A physical coefficient is deliberately not
+       * here -- changing one mid-run either changes the problem or, worse, changes what the data
+       * already in the restart file means. */
+#ifdef DEVELOPER_MODE
+      All.ErrTolTheta = all.ErrTolTheta;
+#endif
+#if defined(TURB_DIFFUSION) && defined(TURB_DIFF_DYNAMIC)
+      All.TurbDynamicDiffFac = all.TurbDynamicDiffFac;
+      All.TurbDynamicDiffIterations = all.TurbDynamicDiffIterations;
+      All.TurbDynamicDiffMax = all.TurbDynamicDiffMax;
+      All.TurbDynamicDiffSmoothing = all.TurbDynamicDiffSmoothing;
+#endif
+#ifdef NUCLEAR_NETWORK
+      All.NuclearBurningFloor_T = all.NuclearBurningFloor_T;
+      All.NuclearBurningFloor_rho = all.NuclearBurningFloor_rho;
+      All.NuclearNSE_T_threshold = all.NuclearNSE_T_threshold;
+#endif
+#ifdef TURB_DRIVING
+      All.TurbDriving_Global_DtTurbUpdates = all.TurbDriving_Global_DtTurbUpdates;
+#ifdef TURB_DRIVING_TARGET_SIGMA
+      All.TurbDriving_TargetSigma_Radius = all.TurbDriving_TargetSigma_Radius;
+      All.TurbDriving_TargetSigma_Kp = all.TurbDriving_TargetSigma_Kp;
+      All.TurbDriving_TargetSigma_Ti = all.TurbDriving_TargetSigma_Ti;
+#endif
+#endif
+#if defined(TURB_DRIVING) && defined(TURB_DRIVING_SPECTRUMGRID)
+      All.TimeBetTurbSpectrum = all.TimeBetTurbSpectrum;
+#endif
+#if (defined(SINK_PARTICLES) || defined(GALSF_SUBGRID_WINDS)) && defined(FOF)
+      All.TimeBetOnTheFlyFoF = all.TimeBetOnTheFlyFoF;
+#endif
+#if defined(GALSF) && defined(GALSF_SUBGRID_WINDS)
+      All.WindFreeTravelDensFac = all.WindFreeTravelDensFac;
+#endif
+#if defined(SINK_PARTICLES) && defined(SINK_WIND_SPAWN) && defined(SINGLE_STAR_FB_WINDS)
+      All.Cell_Spawn_Mass_ratio_MS = all.Cell_Spawn_Mass_ratio_MS;
+#endif
+#ifdef SINK_WIND_SPAWN_SET_BFIELD_POLTOR
+      All.Sink_spawn_injectionradius = all.Sink_spawn_injectionradius;
+#endif
+#if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
+      All.GrainPromotion_DustGasRatioThresh = all.GrainPromotion_DustGasRatioThresh;
+      All.GrainPromotion_MassThresh_cgs = all.GrainPromotion_MassThresh_cgs;
+#endif
+#ifdef CBE_INTEGRATOR
+      All.CBEMassEffFloor = all.CBEMassEffFloor;
+#endif
 #ifdef CHIMES
       All.ChimesThermEvolOn = all.ChimesThermEvolOn;
 #endif
@@ -310,7 +448,8 @@ void begrun(void)
         All.ErrTolForceAcc = all.ErrTolForceAcc;
         All.NumFilesPerSnapshot = all.NumFilesPerSnapshot;
         All.NumFilesWrittenInParallel = all.NumFilesWrittenInParallel;
-        All.TreeDomainUpdateFrequency = all.TreeDomainUpdateFrequency;
+        All.TreeRebuild_ActiveFraction = all.TreeRebuild_ActiveFraction;
+        All.DomainBuild_ActiveFraction = all.DomainBuild_ActiveFraction;
 #ifdef MHD_MODIFIED_GRADIENT
         All.ActiveFractionForMGSweep = all.ActiveFractionForMGSweep;
         All.Flag_SkipMGSolve = 0; /* first timestep always runs the MG global solve */
@@ -321,6 +460,9 @@ void begrun(void)
 #endif
 
         All.OutputListOn = all.OutputListOn;
+#ifdef SUBFIND_HBT
+        hbt_restart_parameters(all.TimeBetOnTheFlySubfind);
+#endif
         All.CourantFac = all.CourantFac;
         
         All.OutputListLength = all.OutputListLength;
@@ -330,6 +472,7 @@ void begrun(void)
 #ifdef GALSF
         All.CritPhysDensity = all.CritPhysDensity;
         All.MaxSfrTimescale = all.MaxSfrTimescale;
+        All.PhysDensThresh = all.PhysDensThresh; /* the code-unit threshold set_units_sfr() derives from CritPhysDensity */
 #endif
 #ifdef SPHAV_CD10_VISCOSITY_SWITCH
         All.ArtBulkViscConst = all.ArtBulkViscConst;
@@ -342,14 +485,17 @@ void begrun(void)
 #ifdef SPHAV_ARTIFICIAL_CONDUCTIVITY
         All.ArtCondConstant = all.ArtCondConstant;
 #endif
-#if defined(SPH_TP12_ARTIFICIAL_RESISTIVITY)
+#if defined(MAGNETIC) && defined(SPH_TP12_ARTIFICIAL_RESISTIVITY)
         All.ArtMagDispConst = all.ArtMagDispConst;
 #endif
-#ifdef DIVBCLEANING_DEDNER
+#if defined(MAGNETIC) && defined(DIVBCLEANING_DEDNER)
         All.DivBcleanParabolicSigma = all.DivBcleanParabolicSigma;
         All.DivBcleanHyperbolicSigma = all.DivBcleanHyperbolicSigma;
-        All.FastestWaveSpeed = 0.0;
-        All.FastestWaveDecay = 0.0;
+        /* FastestWaveSpeed/FastestWaveDecay are derived state, not parameters, and restart() has just
+           restored them. They are recomputed only on a global timestep or when zero (find_timesteps), so
+           zeroing them here forced an off-schedule recompute at the resume step, which off a global sync
+           gives a different value than the resumed run was carrying and perturbs the Dedner damping rate
+           of every cell. */
 #endif
 #ifdef SINK_PARTICLES
         All.SinkEddingtonFactor = all.SinkEddingtonFactor;
@@ -389,20 +535,20 @@ void begrun(void)
         All.Sink_Rad_MomentumFactor = all.Sink_Rad_MomentumFactor;
 #endif
 #endif // sinks
-#ifdef GALSF_FB_FIRE_RT_LOCALRP
+#if defined(GALSF) && defined(GALSF_FB_FIRE_RT_LOCALRP)
         All.RP_Local_Momentum_Renormalization = all.RP_Local_Momentum_Renormalization;
 #endif
-#ifdef GALSF_FB_FIRE_RT_HIIHEATING
+#if defined(GALSF) && defined(GALSF_FB_FIRE_RT_HIIHEATING)
         All.HIIRegion_fLum_Coupled = all.HIIRegion_fLum_Coupled;
 #endif
 #ifdef RT_LEBRON
         All.PhotonMomentum_Coupled_Fraction = all.PhotonMomentum_Coupled_Fraction;
 #endif
-#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+#if defined(RT_LEBRON) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
         All.PhotonMomentum_fUV = all.PhotonMomentum_fUV;
         All.PhotonMomentum_fOPT = all.PhotonMomentum_fOPT;
 #endif
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+#if defined(GALSF) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
         All.SNe_Energy_Renormalization = all.SNe_Energy_Renormalization;
         All.StellarMassLoss_Rate_Renormalization = all.StellarMassLoss_Rate_Renormalization;
         All.StellarMassLoss_Energy_Renormalization = all.StellarMassLoss_Energy_Renormalization;
@@ -410,7 +556,7 @@ void begrun(void)
 #ifdef COSMIC_RAY_FLUID
       All.CosmicRayDiffusionCoeff = all.CosmicRayDiffusionCoeff;
 #endif
-#ifdef GALSF_FB_FIRE_AGE_TRACERS
+#if defined(GALSF) && defined(GALSF_FB_FIRE_AGE_TRACERS)
       All.AgeTracerRateNormalization = all.AgeTracerRateNormalization;
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
       strcpy(All.AgeTracerListFilename, all.AgeTracerListFilename);
@@ -419,7 +565,7 @@ void begrun(void)
       All.AgeTracerBinEnd = all.AgeTracerBinEnd;
 #endif
 #endif
-#ifdef CR_DYNAMICAL_INJECTION_IN_SNE
+#if defined(GALSF) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && (defined(COSMIC_RAY_FLUID) || defined(COSMIC_RAY_SUBGRID_LEBRON)) && defined(CR_DYNAMICAL_INJECTION_IN_SNE)
         All.CosmicRay_SNeFraction = all.CosmicRay_SNeFraction;
 #endif
 
@@ -481,11 +627,16 @@ void begrun(void)
 #endif
 #ifdef EOS_ANEOS
         All.AneosNumMaterials = all.AneosNumMaterials;
-        for(int aneos_k = 0; aneos_k < ANEOS_MAX_MATERIALS; aneos_k++)
+        for(int aneos_k = 0; aneos_k < EOS_ANEOS_MAX_MATERIALS; aneos_k++)
             strcpy(All.AneosTableFiles[aneos_k], all.AneosTableFiles[aneos_k]);
 #endif
 
       if(All.TimeMax != all.TimeMax) {readjust_timebase(All.TimeMax, all.TimeMax);}
+
+      /* Everything a restart is allowed to take from the parameter file has now been taken.  Say
+       * which of the rest the file asked for and did not get, since they were read and echoed on
+       * the way in and would otherwise look as though they had been applied. */
+      report_parameters_a_restart_cannot_change(&all);
     }
 
 #ifdef GALSF_EFFECTIVE_EQS
@@ -495,12 +646,19 @@ void begrun(void)
   char contfname[DEFAULT_PATH_BUFFERSIZE_TOUSE];
   snprintf(contfname, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%scont", All.OutputDir);
   unlink(contfname);
+#ifdef SUBFIND_HBT
+  hbt_index_start();
+#endif
   open_outputfiles();
 
 #ifdef PMGRID
   long_range_init_regionsize();
 #endif
   reconstruct_timebins();
+  {   /* the first timesteps of a run come before its first sync point: start the lowest occupied bin from the particles as read */
+      int lowest_occupied_bin = TIMEBINS; for(int n = 0; n < TIMEBINS; n++) {if(TimeBinCount[n] > 0) {lowest_occupied_bin = n; break;}}
+      MPI_Allreduce(&lowest_occupied_bin, &LowestOccupiedTimeBinGlobal, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+  }
 
 
 #ifndef BOX_SHEARING
@@ -508,8 +666,13 @@ void begrun(void)
     int i;
     for(i = 0; i < NumPart; i++)
     {
+#ifdef GENERAL_RELATIVITY
+      P[i].Pos[2] = P[i].GravAccel[2] = 0; /* GR: the z-velocity is kept: it is part of the state, since it enters the Lorentz factor */
+      if(P[i].Type == 0) {CellP[i].HydroAccel[2] = 0;}
+#else
       P[i].Pos[2] = P[i].Vel[2] = P[i].GravAccel[2] = 0;
       if(P[i].Type == 0) {CellP[i].VelPred[2] = CellP[i].HydroAccel[2] = 0;}
+#endif
     }
 #endif
 #endif
@@ -535,12 +698,36 @@ void begrun(void)
 #ifdef RADTRANSFER
     rt_set_simple_inits(RestartFlag);
 #endif
+#if defined(COOLING) && defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES)
+    if(RestartFlag != 1) /* the external chemistry's species are in place now (from the IC file or snapshot, or CHIMES's equilibrium start): fill the cache the rest of the code reads from the cell. a restart restores it with the cells. this runs after rt_set_simple_inits, which resets the radiation chemistry's ionization states */
+    {
+        for(int ig = 0; ig < N_gas; ig++)
+        {
+#if defined(CHIMES)
+            chimes_cache_solved_state(ig, CellP[ig].InternalEnergy, CellP);
+#ifdef CHIMES_TURB_DIFF_IONS
+            chimes_update_turbulent_abundances(ig, 1, P, CellP); /* the abundance-times-mass the turbulent ion diffusion carries */
+#endif
+#elif defined(COOL_GRACKLE)
+            grackle_cache_species_state(ig);
+#endif
+        }
+    }
+#endif
 
 
   if(All.ComovingIntegrationOn) {init_drift_table();}
 
   if(RestartFlag == 2)
-    {All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + 100);}
+    { /* the snapshot we start from was written at an output time that its header time matches only to a few ulps.
+         One ulp is ~256*TimeBegin/(TimeMax-TimeBegin) ticks of the 2^60-tick timeline, so a fixed skip of 100 ticks can
+         pick that output time again and rewrite the starting state under the next number. Skip every output time
+         within 4 ulps (relative 4*DBL_EPSILON) of TimeBegin instead, and never fewer than 100 ticks. */
+        double ticks_tol = floor(4. * DBL_EPSILON * (All.ComovingIntegrationOn ? 1. : fabs(All.TimeBegin)) / All.Timebase_interval) + 1.;
+        integertime ti_skip = 100;
+        if(ticks_tol > (double)ti_skip) {ti_skip = (ticks_tol < (double)TIMEBASE) ? (integertime)ticks_tol : TIMEBASE;}
+        All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + ti_skip);
+    }
   else if(RestartFlag == 1)
     {All.Ti_nextoutput = find_next_outputtime(All.Ti_Current + 1);}
   else
@@ -553,36 +740,6 @@ void begrun(void)
                             Without this re-sync, GPU TUs see stale All_dev with SolarAbundances[0]==0,
                             causing division-by-zero in gas_dust_heating_coeff on the first kick. */
 
-#ifdef GIZMO_NLR_ITER_HARNESS_TEST
-  /* Phase 4.B.0 step 3: synthetic iterative harness opt-in.
-   *
-   * KNOWN HARNESS LIMITATION (codex 2026-05-10 step-3 review):
-   * Iterative Mode A ghost-writeback reverse-comm CANNOT be validated
-   * from this begrun-end placement: at this point the simulation has
-   * not yet entered run() and the ghost-exchange/tree machinery isn't
-   * fully primed, so `gizmo_request_filtered_ghost_import_fresh`
-   * returns 0 ghosts regardless of where rank 0 places its actives in
-   * space (probe loop over 64 rank-1 candidates verified).
-   *
-   * The harness's IterHarnessGhostSpec subtest detects this case via
-   * its probe loop and emits VP 11 SKIP with a clear message rather
-   * than a misleading PASS or FAIL. Real Mode A reverse-comm coverage
-   * falls to ags_density 3d.4 (the first iterative+ghost_writeback
-   * production user). All other VPs (1, 2, 3, 4, 5, 7, 8, 9, 11
-   * ctx-reset-symmetry, 11 Mode B suppression+parity) ARE validated
-   * by the harness here.
-   *
-   * Future extension to make Mode A reverse-comm testable: move this
-   * invocation to core/run.cc after first-step setup, OR build a
-   * uniform mini-IC for the harness. Both are non-trivial; deferred. */
-  {
-    extern bool gizmo_nlr_iter_harness_run_enabled(void);
-    extern void run_iter_harness_tests(void);
-    if (gizmo_nlr_iter_harness_run_enabled()) {
-      run_iter_harness_tests();  /* never returns; endrun(0) inside */
-    }
-  }
-#endif
 }
 
 
@@ -592,6 +749,26 @@ void begrun(void)
  */
 void set_units(void)
 {
+#ifdef GENERAL_RELATIVITY
+  /* GR: geometric units, G = c = 1. The mass unit M_u is UnitMass_in_g (as usual divided by HubbleParam); the velocity unit is c and the
+     length unit the gravitational radius G M_u/c^2 (time unit G M_u/c^3), so that every module working in cgs (cooling, radiation, tabulated
+     equations of state) is consistent with the GR equations. UnitLength_in_cm, UnitVelocity_in_cm_per_s and GravityConstantInternal from the
+     parameter file are overridden. */
+  {
+      const double M_u = UNIT_MASS_IN_CGS, L_par = UNIT_LENGTH_IN_CGS, V_par = UNIT_VEL_IN_CGS, G_par = All.G;
+      All.UnitVelocity_in_cm_per_s = C_LIGHT_CGS;
+      All.UnitLength_in_cm = GRAVITY_G_CGS * M_u / (C_LIGHT_CGS*C_LIGHT_CGS) * All.HubbleParam;
+      All.G = 1;
+      if(ThisTask == 0)
+      {
+          printf("\nGR: geometric units (G = c = 1) from the mass unit UnitMass_in_g = %g g = %g M_sun: length unit G M_u/c^2 = %g cm, time unit G M_u/c^3 = %g s\n",
+                 M_u, M_u/SOLAR_MASS_CGS, UNIT_LENGTH_IN_CGS, UNIT_TIME_IN_CGS);
+          if(fabs(L_par/UNIT_LENGTH_IN_CGS - 1) > 1e-6 || fabs(V_par/UNIT_VEL_IN_CGS - 1) > 1e-6 || (G_par > 0 && fabs(G_par - 1) > 1e-6))
+          {printf("GR: WARNING: the parameter file sets UnitLength_in_cm = %g, UnitVelocity_in_cm_per_s = %g, GravityConstantInternal = %g: overridden by the geometric units above\n",
+                  L_par*All.HubbleParam, V_par, G_par);}
+      }
+  }
+#endif
   /* convert some physical input parameters to internal units */
   if(All.G <= 0) {All.G = GRAVITY_G_CGS * UNIT_MASS_IN_CGS / (UNIT_LENGTH_IN_CGS * UNIT_VEL_IN_CGS*UNIT_VEL_IN_CGS);}
 #ifdef GR_TABULATED_COSMOLOGY_G
@@ -632,13 +809,17 @@ void set_units(void)
 #endif
     All.MinEgySpec = All.MinGasTemp / (meanweight * (GAMMA_DEFAULT-1) * U_TO_TEMP_UNITS);
 
-#ifdef DISK_BETA_COOL
+#ifdef COOL_DISK_BETA
     All.BetaCool_u_irr = All.BetaCool_Tirr / (meanweight * (GAMMA_DEFAULT-1) * U_TO_TEMP_UNITS);
 #endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
     All.GrainPromotion_MassThresh = All.GrainPromotion_MassThresh_cgs / UNIT_MASS_IN_CGS;
+#ifdef CHIMES
+    if(ThisTask == 0) {printf("ERROR: GRAIN_FLUID_PROMOTION cannot be combined with CHIMES: a promoted cell has no CHIMES chemistry state.\n");}
+    endrun(1156);
 #endif
-#ifdef PLANET_HEATING
+#endif
+#ifdef COOL_PLANET_HEATING
     {
         double cgs_to_code_rate = UNIT_TIME_IN_CGS / UNIT_SPECEGY_IN_CGS;
         All.PlanetHeating_RadQ0  = All.PlanetHeating_RadQ0_cgs  * cgs_to_code_rate;
@@ -667,8 +848,7 @@ void set_units(void)
 
 #ifdef DM_HEATING
     /* CGS → code unit conversions, and parameter sanity validation. The
-     * heating rate is dE/dt/m_gas; the dimensional analysis (see
-     * OPEN_dm_heating_design.md) gives:
+     * heating rate is dE/dt/m_gas; dimensional analysis gives:
      *   <sigma v>/m_chi:  cm^3 s^-1 g^-1 → code (L^3/T/M):  × UNIT_MASS · UNIT_TIME / UNIT_LENGTH^3
      *   Gamma:            s^-1          → code (1/T):       × UNIT_TIME */
     {
@@ -744,6 +924,35 @@ void set_units(void)
 
 /*!  This function opens various log-files that report on the status and performance of the simulation.
         On restart from restart-files, (start-option 1), the code will append to these files. */
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+/* SN_details.txt is appended to, and closed again, by whichever task holds a star that explodes or collapses; that can happen as
+   early as init() (a star in the initial conditions already past its lifetime). So task 0 creates it, with its header on a fresh
+   start, before init() runs; opened later, in open_outputfiles(), it truncated the lines init() had written. */
+void open_sn_details_log(void)
+{
+  if(ThisTask == 0)
+  {
+    char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE], prefix_char[100] = "###";
+    mkdir(All.OutputDir, 02755);
+    snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "SN_details.txt");
+    FILE *FdSinkSNDetails = fopen(buf, (RestartFlag == 0) ? "w" : "a");
+    if(!FdSinkSNDetails) {printf("error in opening file '%s'\n", buf); endrun(1);} /* no return: every rank reaches the barrier below */
+    else {
+    if(RestartFlag == 0) {
+      fprintf(FdSinkSNDetails,"%s Sink Supernova/Explosion log-file [SINK_PARTICLES]. See User Guide for details. Columns represent: \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (1) Simulation time [code units] \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (2) Sink ID to explode/implode \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (3) Sink mass [code units] \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (4,5,6) Sink x,y,z position [code units] \n",prefix_char);
+      fprintf(FdSinkSNDetails,"%s   (7,8,9) Sink x,y,z velocity [code units] \n",prefix_char);
+    }
+    fclose(FdSinkSNDetails);
+    }
+  }
+  MPI_Barrier(MPI_COMM_WORLD);
+}
+#endif
+
 void open_outputfiles(void)
 {
   char mode[2], buf[DEFAULT_PATH_BUFFERSIZE_TOUSE];
@@ -842,9 +1051,7 @@ void open_outputfiles(void)
     snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "energy.txt");
     if(!(FdEnergy = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1);}
 #if defined(CBE_INTEGRATOR) && (defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO))
-    /* CBE per-output-interval diagnostic counters log (Wave-CBE Commit 2,
-     * 2026-05-24). Counters populated by Wave-CBE Commits 3 (root-found
-     * v_F), 4 (gradient/reconstruction), 5 (SPD repair); columns
+    /* CBE per-output-interval diagnostic counters log. Counters populated by Wave-CBE ; columns
      * documented in the header line written below. Separate file rather
      * than tagged lines in energy.txt to keep energy.txt fixed-column. */
     snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "cbe_diagnostics.txt");
@@ -852,18 +1059,18 @@ void open_outputfiles(void)
     else if(RestartFlag == 0 && ThisTask == 0) {
         fprintf(FdCbeDiagnostics, "%s CBE per-output-interval diagnostic counters. One line per energy_statistics() emit. Columns:\n", prefix_char);
         fprintf(FdCbeDiagnostics, "%s   (1) Simulation time [code units]\n", prefix_char);
-        fprintf(FdCbeDiagnostics, "%s   (2) max |sum_basis F_m * A| over pair evaluations (Commit 3 populates; 0 otherwise)\n", prefix_char);
-        fprintf(FdCbeDiagnostics, "%s   (3) sum |sum_basis F_m * A| over pair evaluations (Commit 3); note each geometric face contributes once per active-side evaluation, so cosmology runs see ~2x the unique-face count\n", prefix_char);
-        fprintf(FdCbeDiagnostics, "%s   (4) root-find bracket-widening failure count (Commit 3)\n", prefix_char);
-        fprintf(FdCbeDiagnostics, "%s   (5) Q-face rho-clamp count (Commit 4 Phase 1 populates)\n", prefix_char);
-        fprintf(FdCbeDiagnostics, "%s   (6) Q-face Sxx-clamp count (Commit 5 SPD repair populates; 0 in Commits 3/4)\n", prefix_char);
-        fprintf(FdCbeDiagnostics, "%s   (7) sum |dP| from repair (Commit 5)\n", prefix_char);
-        fprintf(FdCbeDiagnostics, "%s   (8) sum |dT| from repair (Commit 5)\n", prefix_char);
+        fprintf(FdCbeDiagnostics, "%s   (2) max |sum_basis F_m * A| over pair evaluations \n", prefix_char);
+        fprintf(FdCbeDiagnostics, "%s   (3) sum |sum_basis F_m * A| over pair evaluations; note each geometric face contributes once per active-side evaluation, so cosmology runs see ~2x the unique-face count\n", prefix_char);
+        fprintf(FdCbeDiagnostics, "%s   (4) root-find bracket-widening failure count\n", prefix_char);
+        fprintf(FdCbeDiagnostics, "%s   (5) Q-face rho-clamp count\n", prefix_char);
+        fprintf(FdCbeDiagnostics, "%s   (6) Q-face Sxx-clamp count\n", prefix_char);
+        fprintf(FdCbeDiagnostics, "%s   (7) sum |dP| from repair\n", prefix_char);
+        fprintf(FdCbeDiagnostics, "%s   (8) sum |dT| from repair\n", prefix_char);
 #if defined(CBE_INTEGRATOR_WITHGRADIENTS)
-        fprintf(FdCbeDiagnostics, "%s   (9) cbe_grad_nonfinite_count: non-finite grad.dp events in CBE flux reconstruction (Commit 4 Phase 2 #5)\n", prefix_char);
-        fprintf(FdCbeDiagnostics, "%s   (10) cbe_pairing_free_slot_count: free-slot fallback row transforms during flux pairing (Commit 6c)\n", prefix_char);
+        fprintf(FdCbeDiagnostics, "%s   (9) cbe_grad_nonfinite_count: non-finite grad.dp events in CBE flux reconstruction\n", prefix_char);
+        fprintf(FdCbeDiagnostics, "%s   (10) cbe_pairing_free_slot_count: free-slot fallback row transforms during flux pairing\n", prefix_char);
 #else
-        fprintf(FdCbeDiagnostics, "%s   (9) cbe_pairing_free_slot_count: free-slot fallback row transforms during flux pairing (Commit 6c)\n", prefix_char);
+        fprintf(FdCbeDiagnostics, "%s   (9) cbe_pairing_free_slot_count: free-slot fallback row transforms during flux pairing\n", prefix_char);
 #endif
     }
 #endif
@@ -873,28 +1080,28 @@ void open_outputfiles(void)
     snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "balance.txt");
     if(!(FdBalance = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1); return;}
     fprintf(FdBalance, "\n");
+    /* Each bucket below paints two characters into the map: work share / imbalance share.
+       Buckets with no charge site are never painted and are marked with the sentinel. */
+    fprintf(FdBalance, "unused slot    = '_' (no writer; never appears in the map)\n");
+    fprintf(FdBalance, "a character may be reused by a second bucket: the map is painted in the\n");
+    fprintf(FdBalance, "order listed here, each bucket contiguous, so position separates the two.\n");
     fprintf(FdBalance, "Treewalk1      = '%c' / '%c'\n", CPU_Symbol[CPU_TREEWALK1], CPU_SymbolImbalance[CPU_TREEWALK1]);
-    fprintf(FdBalance, "Treewalk2      = '%c' / '%c'\n", CPU_Symbol[CPU_TREEWALK2], CPU_SymbolImbalance[CPU_TREEWALK2]);
-    fprintf(FdBalance, "Treewait1      = '%c' / '%c'\n", CPU_Symbol[CPU_TREEWAIT1], CPU_SymbolImbalance[CPU_TREEWAIT1]);
     fprintf(FdBalance, "Treewait2      = '%c' / '%c'\n", CPU_Symbol[CPU_TREEWAIT2], CPU_SymbolImbalance[CPU_TREEWAIT2]);
-    fprintf(FdBalance, "Treesend       = '%c' / '%c'\n", CPU_Symbol[CPU_TREESEND], CPU_SymbolImbalance[CPU_TREESEND]);
-    fprintf(FdBalance, "Treerecv       = '%c' / '%c'\n", CPU_Symbol[CPU_TREERECV], CPU_SymbolImbalance[CPU_TREERECV]);
     fprintf(FdBalance, "Treebuild      = '%c' / '%c'\n", CPU_Symbol[CPU_TREEBUILD], CPU_SymbolImbalance[CPU_TREEBUILD]);
     fprintf(FdBalance, "Treehmaxupdate = '%c' / '%c'\n", CPU_Symbol[CPU_TREEHMAXUPDATE], CPU_SymbolImbalance[CPU_TREEHMAXUPDATE]);
     fprintf(FdBalance, "Treemisc =       '%c' / '%c'\n", CPU_Symbol[CPU_TREEMISC], CPU_SymbolImbalance[CPU_TREEMISC]);
     fprintf(FdBalance, "Domain decomp  = '%c' / '%c'\n", CPU_Symbol[CPU_DOMAIN], CPU_SymbolImbalance[CPU_DOMAIN]);
     fprintf(FdBalance, "Peano-Hilbert  = '%c' / '%c'\n", CPU_Symbol[CPU_PEANO], CPU_SymbolImbalance[CPU_PEANO]);
     fprintf(FdBalance, "Density compute= '%c' / '%c'\n", CPU_Symbol[CPU_DENSCOMPUTE], CPU_SymbolImbalance[CPU_DENSCOMPUTE]);
-    fprintf(FdBalance, "Density imbal  = '%c' / '%c'\n", CPU_Symbol[CPU_DENSWAIT], CPU_SymbolImbalance[CPU_DENSWAIT]);
-    fprintf(FdBalance, "Density commu  = '%c' / '%c'\n", CPU_Symbol[CPU_DENSCOMM], CPU_SymbolImbalance[CPU_DENSCOMM]);
+    fprintf(FdBalance, "Gradients      = '%c' / '%c'\n", CPU_Symbol[CPU_DENSWAIT], CPU_SymbolImbalance[CPU_DENSWAIT]);
     fprintf(FdBalance, "Density misc   = '%c' / '%c'\n", CPU_Symbol[CPU_DENSMISC], CPU_SymbolImbalance[CPU_DENSMISC]);
+    fprintf(FdBalance, "Ghost import   = '%c' / '%c'\n", CPU_Symbol[CPU_GHOSTIMPORT], CPU_SymbolImbalance[CPU_GHOSTIMPORT]);
+    fprintf(FdBalance, "Ghost imp corr = '%c' / '%c'\n", CPU_Symbol[CPU_GHOSTIMPORT_SYMM], CPU_SymbolImbalance[CPU_GHOSTIMPORT_SYMM]);
     fprintf(FdBalance, "Hydro compute  = '%c' / '%c'\n", CPU_Symbol[CPU_HYDCOMPUTE], CPU_SymbolImbalance[CPU_HYDCOMPUTE]);
-    fprintf(FdBalance, "Hydro imbalance= '%c' / '%c'\n", CPU_Symbol[CPU_HYDWAIT], CPU_SymbolImbalance[CPU_HYDWAIT]);
-    fprintf(FdBalance, "Hydro comm     = '%c' / '%c'\n", CPU_Symbol[CPU_HYDCOMM], CPU_SymbolImbalance[CPU_HYDCOMM]);
-    fprintf(FdBalance, "Hydro misc     = '%c' / '%c'\n", CPU_Symbol[CPU_HYDMISC], CPU_SymbolImbalance[CPU_HYDMISC]);
     fprintf(FdBalance, "Drifts         = '%c' / '%c'\n", CPU_Symbol[CPU_DRIFT], CPU_SymbolImbalance[CPU_DRIFT]);
+    fprintf(FdBalance, "Kicks          = '%c' / '%c'\n", CPU_Symbol[CPU_KICKS], CPU_SymbolImbalance[CPU_KICKS]);
+    fprintf(FdBalance, "Log & stats    = '%c' / '%c'\n", CPU_Symbol[CPU_LOGMSG], CPU_SymbolImbalance[CPU_LOGMSG]);
     fprintf(FdBalance, "Find-timesteps = '%c' / '%c'\n", CPU_Symbol[CPU_FIND_TIMESTEPS], CPU_SymbolImbalance[CPU_FIND_TIMESTEPS]);
-    fprintf(FdBalance, "Potential      = '%c' / '%c'\n", CPU_Symbol[CPU_POTENTIAL], CPU_SymbolImbalance[CPU_POTENTIAL]);
     fprintf(FdBalance, "PM-gravity     = '%c' / '%c'\n", CPU_Symbol[CPU_MESH], CPU_SymbolImbalance[CPU_MESH]);
     fprintf(FdBalance, "Snapshot dump  = '%c' / '%c'\n", CPU_Symbol[CPU_SNAPSHOT], CPU_SymbolImbalance[CPU_SNAPSHOT]);
     fprintf(FdBalance, "Sink           = '%c' / '%c'\n", CPU_Symbol[CPU_SINKS], CPU_SymbolImbalance[CPU_SINKS]);
@@ -906,28 +1113,27 @@ void open_outputfiles(void)
     fprintf(FdBalance, "HII-module     = '%c' / '%c'\n", CPU_Symbol[CPU_HIIHEATING], CPU_SymbolImbalance[CPU_HIIHEATING]);
     fprintf(FdBalance, "Local wind kick= '%c' / '%c'\n", CPU_Symbol[CPU_LOCALWIND], CPU_SymbolImbalance[CPU_LOCALWIND]);
     fprintf(FdBalance, "RHD-nonfluxops = '%c' / '%c'\n", CPU_Symbol[CPU_RTNONFLUXOPS], CPU_SymbolImbalance[CPU_RTNONFLUXOPS]);
+    fprintf(FdBalance, "Transport-topo = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_TOPO], CPU_SymbolImbalance[CPU_TRANSPORT_TOPO]);
+    fprintf(FdBalance, "Transport-ghost= '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_GHOST], CPU_SymbolImbalance[CPU_TRANSPORT_GHOST]);
+    fprintf(FdBalance, "Transport-flx1 = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_FLUX1], CPU_SymbolImbalance[CPU_TRANSPORT_FLUX1]);
+    fprintf(FdBalance, "Transport-flxN = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_FLUXN], CPU_SymbolImbalance[CPU_TRANSPORT_FLUXN]);
+    fprintf(FdBalance, "Transport-sync = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_SYNC], CPU_SymbolImbalance[CPU_TRANSPORT_SYNC]);
+    fprintf(FdBalance, "Transport-kick = '%c' / '%c'\n", CPU_Symbol[CPU_TRANSPORT_KICK], CPU_SymbolImbalance[CPU_TRANSPORT_KICK]);
     fprintf(FdBalance, "AGS-nongas-comp= '%c' / '%c'\n", CPU_Symbol[CPU_AGSDENSCOMPUTE], CPU_SymbolImbalance[CPU_AGSDENSCOMPUTE]);
     fprintf(FdBalance, "AGS-imbal      = '%c' / '%c'\n", CPU_Symbol[CPU_AGSDENSWAIT], CPU_SymbolImbalance[CPU_AGSDENSWAIT]);
     fprintf(FdBalance, "AGS-comm       = '%c' / '%c'\n", CPU_Symbol[CPU_AGSDENSCOMM], CPU_SymbolImbalance[CPU_AGSDENSCOMM]);
     fprintf(FdBalance, "AGS-misc       = '%c' / '%c'\n", CPU_Symbol[CPU_AGSDENSMISC], CPU_SymbolImbalance[CPU_AGSDENSMISC]);
     fprintf(FdBalance, "DynDiffusn-comp= '%c' / '%c'\n", CPU_Symbol[CPU_DYNDIFFCOMPUTE], CPU_SymbolImbalance[CPU_DYNDIFFCOMPUTE]);
-    fprintf(FdBalance, "DynDiffusn-imbl= '%c' / '%c'\n", CPU_Symbol[CPU_DYNDIFFWAIT], CPU_SymbolImbalance[CPU_DYNDIFFWAIT]);
-    fprintf(FdBalance, "DynDiffusn-comm= '%c' / '%c'\n", CPU_Symbol[CPU_DYNDIFFCOMM], CPU_SymbolImbalance[CPU_DYNDIFFCOMM]);
     fprintf(FdBalance, "DynDiffusn-misc= '%c' / '%c'\n", CPU_Symbol[CPU_DYNDIFFMISC], CPU_SymbolImbalance[CPU_DYNDIFFMISC]);
     fprintf(FdBalance, "MultiDiff-comp = '%c' / '%c'\n", CPU_Symbol[CPU_IMPROVDIFFCOMPUTE], CPU_SymbolImbalance[CPU_IMPROVDIFFCOMPUTE]);
-    fprintf(FdBalance, "MultiDiff-imbl = '%c' / '%c'\n", CPU_Symbol[CPU_IMPROVDIFFWAIT], CPU_SymbolImbalance[CPU_IMPROVDIFFWAIT]);
-    fprintf(FdBalance, "MultiDiff-comm = '%c' / '%c'\n", CPU_Symbol[CPU_IMPROVDIFFCOMM], CPU_SymbolImbalance[CPU_IMPROVDIFFCOMM]);
-    fprintf(FdBalance, "MultiDiff-misc = '%c' / '%c'\n", CPU_Symbol[CPU_IMPROVDIFFMISC], CPU_SymbolImbalance[CPU_IMPROVDIFFMISC]);
     fprintf(FdBalance, "Miscellaneous  = '%c' / '%c'\n", CPU_Symbol[CPU_MISC], CPU_SymbolImbalance[CPU_MISC]);
-    /* Step-15-era buckets surfaced during the GPU optimization pass. */
-    fprintf(FdBalance, "GPU ngb-build  = '%c' / '%c'\n", CPU_Symbol[CPU_GPU_NGB_BUILD],     CPU_SymbolImbalance[CPU_GPU_NGB_BUILD]);
-    fprintf(FdBalance, "SIDX refresh   = '%c' / '%c'\n", CPU_Symbol[CPU_SIDX_REFRESH],      CPU_SymbolImbalance[CPU_SIDX_REFRESH]);
-    fprintf(FdBalance, "Lazy drift hk  = '%c' / '%c'\n", CPU_Symbol[CPU_LAZY_DRIFT],        CPU_SymbolImbalance[CPU_LAZY_DRIFT]);
-    fprintf(FdBalance, "GPU kernel     = '%c' / '%c'\n", CPU_Symbol[CPU_GPU_KERNEL],        CPU_SymbolImbalance[CPU_GPU_KERNEL]);
-    fprintf(FdBalance, "Grav precomp   = '%c' / '%c'\n", CPU_Symbol[CPU_GRAV_PRECOMP],      CPU_SymbolImbalance[CPU_GRAV_PRECOMP]);
-    fprintf(FdBalance, "Force-upd-tree = '%c' / '%c'\n", CPU_Symbol[CPU_FORCE_UPDATE_TREE], CPU_SymbolImbalance[CPU_FORCE_UPDATE_TREE]);
+    /* Neighbor-loop engine and sink sub-phase buckets. */
+    fprintf(FdBalance, "Ngb-list build = '%c' / '%c'\n", CPU_Symbol[CPU_NGB_BUILD],     CPU_SymbolImbalance[CPU_NGB_BUILD]);
+    fprintf(FdBalance, "Pair kernel    = '%c' / '%c'\n", CPU_Symbol[CPU_PAIR_KERNEL],        CPU_SymbolImbalance[CPU_PAIR_KERNEL]);
     fprintf(FdBalance, "Sink env       = '%c' / '%c'\n", CPU_Symbol[CPU_SINK_ENV],          CPU_SymbolImbalance[CPU_SINK_ENV]);
     fprintf(FdBalance, "Sink feed/swk  = '%c' / '%c'\n", CPU_Symbol[CPU_SINK_FEEDSWK],      CPU_SymbolImbalance[CPU_SINK_FEEDSWK]);
+    fprintf(FdBalance, "Sidx refresh   = '%c' / '%c'\n", CPU_Symbol[CPU_SIDX_REFRESH],      CPU_SymbolImbalance[CPU_SIDX_REFRESH]);
+    fprintf(FdBalance, "Tree update    = '%c' / '%c'\n", CPU_Symbol[CPU_FORCE_UPDATE_TREE], CPU_SymbolImbalance[CPU_FORCE_UPDATE_TREE]);
     fprintf(FdBalance, "\n");
 #endif
 
@@ -950,11 +1156,14 @@ void open_outputfiles(void)
     else if(RestartFlag == 0) {
         fprintf(FdMomWinds,"%s Local Photon-momentum model log-file [GALSF_FB_FIRE_RT_LOCALRP]. See User Guide for details. Columns represent: \n",prefix_char);
         fprintf(FdMomWinds,"%s   (1) Simulation time [code units] \n",prefix_char);
-        fprintf(FdMomWinds,"%s   (2) Number of cells affected by short-range radiation pressure \n",prefix_char);
-        fprintf(FdMomWinds,"%s   (3) Total photon momentum (L/c x dt) for which this is being calculated (code units) in timestep \n",prefix_char);
-        fprintf(FdMomWinds,"%s   (4) Total momentum actually coupled to gas [code units] \n",prefix_char);
-        fprintf(FdMomWinds,"%s   (5) Average velocity of the discretized kicks assigned to gas cells from photon momentum \n",prefix_char);
-        fprintf(FdMomWinds,"%s   (6) Mean infrared optical depth of incident gas being illuminated \n",prefix_char);
+        fprintf(FdMomWinds,"%s   (2) Number of star particles checked against the emission criterion this timestep \n",prefix_char);
+        fprintf(FdMomWinds,"%s   (3) Number of those actually emitting, after the stochastic pre-check \n",prefix_char);
+        fprintf(FdMomWinds,"%s   (4) Number of cells affected by short-range radiation pressure \n",prefix_char);
+        fprintf(FdMomWinds,"%s   (5) Mean radius searched around each emitting star [code units] \n",prefix_char);
+        fprintf(FdMomWinds,"%s   (6) Total photon momentum (L/c x dt) for which this is being calculated (code units) in timestep \n",prefix_char);
+        fprintf(FdMomWinds,"%s   (7) Total momentum actually coupled to gas [code units] \n",prefix_char);
+        fprintf(FdMomWinds,"%s   (8) Average velocity of the discretized kicks assigned to gas cells from photon momentum \n",prefix_char);
+        fprintf(FdMomWinds,"%s   (9) Mean infrared multiple-scattering boost PER COUPLED CELL: for each cell, the infrared kick it was offered against the bare single-scattering momentum per unit mass, averaged over cells and weighted by the momentum each one received. This is a per-cell mean and not the total boost to the coupled momentum in column (7); the momentum weighting pulls it toward the cells nearest the source, so it runs well above the median cell \n",prefix_char);
     }
 #endif
 
@@ -992,20 +1201,6 @@ void open_outputfiles(void)
   if(!(FdPhotoIonChemStats = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1);}
 #endif
 
-#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-  FILE *FdSinkSNDetails;
-  snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "SN_details.txt");
-  if(!(FdSinkSNDetails = fopen(buf, mode))) {printf("error in opening file '%s'\n", buf); endrun(1); return;}
-  else if(RestartFlag == 0) {
-      fprintf(FdSinkSNDetails,"%s Sink Supernova/Explosion log-file [SINK_PARTICLES]. See User Guide for details. Columns represent: \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (1) Simulation time [code units] \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (2) Sink ID to explode/implode \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (3) Sink mass [code units] \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (4,5,6) Sink x,y,z position [code units] \n",prefix_char);
-      fprintf(FdSinkSNDetails,"%s   (7,8,9) Sink x,y,z velocity [code units] \n",prefix_char);
-  }
-  fclose(FdSinkSNDetails); /* this is special and we close it because we'll risk collisions re-opening it from each task when needed, since it's rare enough we don't need separate files for each */
-#endif
 
 #ifdef SINK_PARTICLES
   snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "sinks.txt");
@@ -1062,6 +1257,231 @@ void open_outputfiles(void)
 
 
 
+/* What the parameter file actually set, recorded as it is read.  Resuming from a restart file takes
+ * most of All from that file, so a parameter that is not one of the few copied back above is read,
+ * echoed, and then quietly replaced -- which reads exactly like it took effect.  Keeping the field's
+ * position rather than its name lets one loop report every such parameter without a line of code per
+ * parameter.  Only fields inside All are kept: a handful of parameters point elsewhere, and those
+ * are not what a restart file overwrites. */
+#define PARAMETERS_FROM_FILE_MAX 300
+static struct { char name[64]; size_t offset; int kind; } ParametersFromFile[PARAMETERS_FROM_FILE_MAX];
+static int NParametersFromFile = 0;   /* kind: 0 floating point, 1 integer, 2 text */
+
+static void note_parameter_from_file(const char *name, void *address, int kind)
+{
+    if(NParametersFromFile >= PARAMETERS_FROM_FILE_MAX) {return;}
+    char *base = (char *) &All, *end = base + sizeof(All), *p = (char *) address;
+    if(p < base || p >= end) {return;}
+    snprintf(ParametersFromFile[NParametersFromFile].name, sizeof(ParametersFromFile[0].name), "%s", name);
+    ParametersFromFile[NParametersFromFile].offset = (size_t) (p - base);
+    ParametersFromFile[NParametersFromFile].kind = kind;
+    NParametersFromFile++;
+}
+
+/*! Report the parameters this run was given but cannot use, because resuming from a restart file
+ *  takes them from the file instead.  Called once, after the restart state has been read and the
+ *  handful of parameters a restart may change have been copied back, with `from_file` being All as
+ *  the parameter file left it. */
+void report_parameters_a_restart_cannot_change(const void *from_file)
+{
+    if(ThisTask != 0) {return;}
+    int reported = 0;
+    for(int p = 0; p < NParametersFromFile; p++)
+    {
+        const char *in_use = (const char *) &All + ParametersFromFile[p].offset;
+        const char *wanted = (const char *) from_file + ParametersFromFile[p].offset;
+        char shown_use[64], shown_want[64];
+        int differs = 0;
+        switch(ParametersFromFile[p].kind)
+        {
+            case 0:
+                differs = (*(const double *) in_use != *(const double *) wanted);
+                snprintf(shown_use, sizeof(shown_use), "%g", *(const double *) in_use);
+                snprintf(shown_want, sizeof(shown_want), "%g", *(const double *) wanted);
+                break;
+            case 1:
+                differs = (*(const int *) in_use != *(const int *) wanted);
+                snprintf(shown_use, sizeof(shown_use), "%d", *(const int *) in_use);
+                snprintf(shown_want, sizeof(shown_want), "%d", *(const int *) wanted);
+                break;
+            default:
+                differs = (strcmp(in_use, wanted) != 0);
+                snprintf(shown_use, sizeof(shown_use), "%.60s", in_use);
+                snprintf(shown_want, sizeof(shown_want), "%.60s", wanted);
+                break;
+        }
+        if(!differs) {continue;}
+        if(!reported)
+        {
+            printf("\nResuming from a restart file, so the following cannot be taken from the parameter\n"
+                   "file: each keeps the value the run was started with. Begin from an initial condition\n"
+                   "or a snapshot to change them.\n");
+        }
+        reported++;
+        printf("   %-46s parameter file: %-16s in use: %s\n", ParametersFromFile[p].name, shown_want, shown_use);
+    }
+    if(reported) {printf("\n"); fflush(stdout);}
+}
+
+/* The per-MPI-task counts from which work moves from the host to the device.  Two anchors set the defaults of the counts
+ * that scale with them, and every count that has a control of its own keeps it as an override:
+ *   GPUElementOffloadMinCount (elements): per-particle loops use it, the particle drift a quarter of it.
+ *   GPUTreeOffloadMinCount (tree-walk sources): the neighbour-loop walk batch uses it, the gravity walk a quarter of it,
+ *     and the spatial-index builds 2x (imported members), 32x (own members to be sorted) and 64x (own members in order).
+ * An own control of -1 takes the anchor's value, 0 sends the work to the device whenever there is any, a positive value is exact.
+ * Every default was measured on Frontier, an MI250X GCD against 7 OpenMP threads, so on a machine with another host-thread
+ * count per device these are starting points, not constants of nature.
+ *   Per-particle loops: a kernel launch and the staging copies cost a fixed amount that the per-element work of cooling,
+ *     the nuclear network and the like must exceed.
+ *   Drift: its per-element work is far smaller, so it wants a lower count.  Where the particle arrays are device-visible the
+ *     device drift works on them in place.  Measured on a 128-rank galaxy run at matched time, the host is ahead by ~0.3 ms
+ *     per step up to ~1e3 particles in all, and the two tie from ~1e4 in all, where the busiest ranks hold ~1e3 each.  That
+ *     is for a cheap equation of state; a tabulated or solid one makes the device's share grow.
+ *   Tree-walk batch: a three-way choice -- fewer sources than the host-thread count below run on one host core, fewer than this count
+ *     on the host threads, at or above it on the device.  The lower boundary is the neighbour-loop runner's own OpenMP floor,
+ *     so a count at or below it leaves the threaded tier empty.  A walk is a dependent chain per source: a small batch gives
+ *     the device nothing to overlap while it still pays a launch and a fence.  Device batches below this count were measured
+ *     3-7x slower per member than the host tier (FIRE-dwarf, a FIRE zoom-in), and moving every batch below it to the device
+ *     cost 231 s of a 685 s run on a 128-rank cosmological zoom.  Decided per batch and per rank from that batch's own source
+ *     count, because a rank's own actives and the queries it received differ by orders of magnitude inside one call.
+ *     This prices the device walk as it is today; the deficit at small batches is a defect of that walk still being worked off
+ *     (row D-GPU), so the count is to be re-measured as the walk improves, not inherited.
+ *   Gravity walk: the walk of a rank with fewer active candidates runs on the host.
+ *   Spatial-index builds: a device build pays about a millisecond in launches, staging and allocation and then runs several
+ *     times faster per member.  Imported builds cross over between 4096 and 8192 particles; full-rank owned builds of
+ *     0.5-1.1M members run 4.5x (sorted) and 2.2x (in order) faster on the device, ~30k-member owned builds are still slower
+ *     there, and an in-order build skips the passes the device speeds up most, so its crossover lies higher. */
+static const int GPU_OFFLOAD_DEFAULT_ANCHOR = 4096;
+struct GpuOffloadRule
+{
+    const char *what;                       /* named in the startup report */
+    int global_data_all_processes::*own;    /* the control that sets this count by itself, or null */
+    const char *own_name;
+    int global_data_all_processes::*anchor; /* the anchor that sets its default */
+    const char *anchor_name;
+    int times, per;                         /* the default is anchor * times / per */
+};
+static constexpr GpuOffloadRule gpu_offload_rules[GPU_OFFLOAD_NUM_SITES] =   /* in the order of enum GizmoOffloadSite */
+{
+    {"per-particle loops",                          &global_data_all_processes::GPUParticleLoopOffloadMinCount, "GPUParticleLoopOffloadMinCount", &global_data_all_processes::GPUElementOffloadMinCount, "GPUElementOffloadMinCount", 1, 1},
+    {"particle drift",                              &global_data_all_processes::GPUDriftOffloadMinCount,        "GPUDriftOffloadMinCount",        &global_data_all_processes::GPUElementOffloadMinCount, "GPUElementOffloadMinCount", 1, 4},
+    {"neighbour-loop tree-walk batch",              &global_data_all_processes::GPUTreeWalkOffloadMinCount,     "GPUTreeWalkOffloadMinCount",     &global_data_all_processes::GPUTreeOffloadMinCount,    "GPUTreeOffloadMinCount",    1, 1},
+    {"gravity tree walk",                           &global_data_all_processes::GravityHostWalkBelowActive,     "GravityHostWalkBelowActive",     &global_data_all_processes::GPUTreeOffloadMinCount,    "GPUTreeOffloadMinCount",    1, 4},
+    {"spatial-index build, own members in order",   nullptr, nullptr,                                                                                &global_data_all_processes::GPUTreeOffloadMinCount,    "GPUTreeOffloadMinCount",    64, 1},
+    {"spatial-index build, own members sorted",     nullptr, nullptr,                                                                                &global_data_all_processes::GPUTreeOffloadMinCount,    "GPUTreeOffloadMinCount",    32, 1},
+    {"spatial-index build, imported members",       nullptr, nullptr,                                                                                &global_data_all_processes::GPUTreeOffloadMinCount,    "GPUTreeOffloadMinCount",    2, 1},
+};
+static_assert(gpu_offload_rules[GPU_OFFLOAD_NUM_SITES - 1].what != nullptr, "a count of GizmoOffloadSite has no row");
+static_assert(gpu_offload_rules[GPU_OFFLOAD_SIDX_OWNED_PRESORTED].times == 64 && gpu_offload_rules[GPU_OFFLOAD_SIDX_OWNED_SORTED].times == 32 &&
+              gpu_offload_rules[GPU_OFFLOAD_SIDX_IMPORTED].times == 2, "the spatial-index rows are out of the order of GizmoOffloadSite");
+enum {GPU_OFFLOAD_FROM_DEFAULT = 0, GPU_OFFLOAD_FROM_OWN_CONTROL = 1, GPU_OFFLOAD_FROM_ANCHOR = 2};
+
+static int gpu_offload_resolve(int site, int *origin)
+{
+    const GpuOffloadRule &rule = gpu_offload_rules[site];
+    if(rule.own) {
+        const int own = All.*(rule.own);
+        if(own >= 0) {if(origin) {*origin = GPU_OFFLOAD_FROM_OWN_CONTROL;} return own;}
+    }
+    const int anchor_set = All.*(rule.anchor);
+    const long long anchor = (anchor_set >= 0) ? anchor_set : GPU_OFFLOAD_DEFAULT_ANCHOR;
+    if(origin) {*origin = (anchor_set >= 0) ? GPU_OFFLOAD_FROM_ANCHOR : GPU_OFFLOAD_FROM_DEFAULT;}
+    const long long count = anchor * rule.times / rule.per;
+    return (count > INT_MAX) ? INT_MAX : (int) count;
+}
+
+int gizmo_gpu_offload_min_count(enum GizmoOffloadSite site)
+{
+    return gpu_offload_resolve((int) site, nullptr);
+}
+
+/* A count of 0 means "the device whenever there is any work", and an empty batch is none: the device paths allocate
+ * for their batch and take no zero-size launch. */
+int gizmo_gpu_offload_takes(enum GizmoOffloadSite site, long long count)
+{
+    return (count > 0 && count >= (long long) gpu_offload_resolve((int) site, nullptr)) ? 1 : 0;
+}
+
+/* The per-MPI-task counts from which a host loop runs on all OpenMP threads.  One anchor, HostThreadMinCount, sets them all;
+ * unset, it is max(64, 4 x threads): starting the threads must be repaid by a few items each, and that floor grows with the
+ * thread count.  Each kind of loop scales it by how much work one item is:
+ *   Neighbour-loop work (host walks, evaluations, writebacks): the anchor itself.
+ *   Per-particle loops: a quarter of it, since one element's update costs several times a neighbour-loop item's bookkeeping.
+ *   Bookkeeping (a few operations or a copy per item): 64 times it, since such an item repays almost none of the start.
+ * At 16 or fewer threads these give 64, 16 and 4096: the first two are the values the code used before they were collected here,
+ * the last a starting value for loops that do almost nothing per item; none is a measured crossover. */
+static const int HOST_THREAD_DEFAULT_FLOOR = 64, HOST_THREAD_DEFAULT_PER_THREAD = 4;
+struct HostThreadRule {const char *what; int times, per;};   /* the count is the anchor * times / per, rounded up */
+static constexpr HostThreadRule host_thread_rules[HOST_THREAD_NUM_SITES] =   /* in the order of enum GizmoHostThreadSite */
+{
+    {"per-particle loops",       1, 4},
+    {"neighbour-loop host work", 1, 1},
+    {"bookkeeping loops",       64, 1},
+};
+static_assert(host_thread_rules[HOST_THREAD_NUM_SITES - 1].what != nullptr, "a count of GizmoHostThreadSite has no row");
+
+int gizmo_host_thread_count(void)
+{
+#ifdef _OPENMP
+    return omp_get_max_threads();
+#else
+    return 1;
+#endif
+}
+
+static long long host_thread_resolve(int site, int nthreads)
+{
+    const long long default_anchor = (HOST_THREAD_DEFAULT_PER_THREAD * (long long) nthreads > HOST_THREAD_DEFAULT_FLOOR) ?
+                                     HOST_THREAD_DEFAULT_PER_THREAD * (long long) nthreads : HOST_THREAD_DEFAULT_FLOOR;
+    const long long anchor = (All.HostThreadMinCount >= 0) ? All.HostThreadMinCount : default_anchor;
+    const long long per = host_thread_rules[site].per;
+    return (anchor * host_thread_rules[site].times + per - 1) / per;   /* rounded up, so only an anchor of 0 threads every loop that has work */
+}
+
+int gizmo_host_threads_take(enum GizmoHostThreadSite site, long long count)
+{
+    const int nthreads = gizmo_host_thread_count();
+    if(nthreads <= 1 || count <= 0) {return 0;}
+    return (count >= host_thread_resolve((int) site, nthreads)) ? 1 : 0;
+}
+
+void gizmo_gpu_offload_report(void)
+{
+    if(ThisTask != 0) {return;}
+    printf("Work moves to the device at or above these counts per MPI task (0: whenever there is any work):\n");
+    for(int site = 0; site < GPU_OFFLOAD_NUM_SITES; site++)
+    {
+        int origin = GPU_OFFLOAD_FROM_DEFAULT;
+        const int count = gpu_offload_resolve(site, &origin);
+        const GpuOffloadRule &rule = gpu_offload_rules[site];
+        char source[160];
+        if(origin == GPU_OFFLOAD_FROM_OWN_CONTROL) {snprintf(source, sizeof(source), "set by %s", rule.own_name);}
+        else
+        {
+            char ratio[24] = "";   /* how the anchor is scaled to this count */
+            if(rule.per != 1) {snprintf(ratio, sizeof(ratio), " / %d", rule.per);}
+            else if(rule.times != 1) {snprintf(ratio, sizeof(ratio), " x %d", rule.times);}
+            snprintf(source, sizeof(source), "from %s%s%s", (origin == GPU_OFFLOAD_FROM_DEFAULT) ? "default " : "", rule.anchor_name, ratio);
+        }
+        printf("   %-46s %10d   (%s)\n", rule.what, count, source);
+    }
+    printf("   %-46s %10d   (TreeUpdateHostBelowActive, independent of the anchors; below it the dynamic tree update runs on the host)\n",
+           "gravity tree update", All.TreeUpdateHostBelowActive);
+    const int nthreads = gizmo_host_thread_count();
+    printf("Host loops run on all %d OpenMP threads at or above these counts per MPI task%s:\n", nthreads, (nthreads > 1) ? "" : " (one thread: never)");
+    for(int site = 0; site < HOST_THREAD_NUM_SITES; site++)
+    {
+        const HostThreadRule &rule = host_thread_rules[site];
+        char ratio[32] = "";
+        if(rule.times != 1 && rule.per != 1) {snprintf(ratio, sizeof(ratio), " x %d / %d", rule.times, rule.per);}
+        else if(rule.per != 1) {snprintf(ratio, sizeof(ratio), " / %d", rule.per);}
+        else if(rule.times != 1) {snprintf(ratio, sizeof(ratio), " x %d", rule.times);}
+        printf("   %-46s %10lld   (from %s%s)\n", rule.what, host_thread_resolve(site, nthreads),
+               (All.HostThreadMinCount >= 0) ? "HostThreadMinCount" : "default HostThreadMinCount = max(64, 4 x threads)", ratio);
+    }
+    fflush(stdout);
+}
+
 /*! This function parses the parameterfile in a simple way.  Each paramater is
  *  defined by a keyword (`tag'), and can be either of type douple, int, or
  *  character string.  The routine makes sure that each parameter appears
@@ -1073,13 +1493,17 @@ void read_parameter_file(char *fname)
 #define REAL 1
 #define STRING 2
 #define INT 3
-#define MAXTAGS 300
+#ifdef EOS_ANEOS
+#define MAXTAGS (500 + 18 * EOS_ANEOS_MAX_MATERIALS) /* the per-table tags (18 per table with strength, damage and melt) scale with the table count */
+#else
+#define MAXTAGS 500
+#endif
 
     FILE *fd, *fdout;
     char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf1[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf2[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf3[DEFAULT_PATH_BUFFERSIZE_TOUSE], tag[MAXTAGS][50], alternate_tag[MAXTAGS][50];
-    int i, j, nt, id[MAXTAGS], pnum, errorFlag = 0;
+    int i, j, nt, id[MAXTAGS], errorFlag = 0;
     void *addr[MAXTAGS];
-    double safe_memorypertask = mpi_report_comittable_memory(0,0); /* used for some checks below */
+    size_t strcap[MAXTAGS]; memset(strcap, 0, sizeof(strcap));
 #ifdef CHIMES
     double Tdust_buf, Tmol_buf, relTol_buf, absTol_buf, expTol_buf, z_reion_buf;
 #endif
@@ -1117,21 +1541,25 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "InitCondFile");
       strcpy(alternate_tag[nt], "Initial_Conditions_File");
       addr[nt] = All.InitCondFile;
+      strcap[nt] = sizeof(All.InitCondFile);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "OutputDir");
       strcpy(alternate_tag[nt], "Output_Directory");
       addr[nt] = All.OutputDir;
+      strcap[nt] = sizeof(All.OutputDir);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "SnapshotFileBase");
       strcpy(alternate_tag[nt], "Snapshot_Filename_Base");
       addr[nt] = All.SnapshotFileBase;
+      strcap[nt] = sizeof(All.SnapshotFileBase);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "RestartFile");
       strcpy(alternate_tag[nt], "Restart_Filename_Base");
       addr[nt] = All.RestartFile;
+      strcap[nt] = sizeof(All.RestartFile);
       id[nt++] = STRING;
 
 #ifdef DEVELOPER_MODE
@@ -1143,12 +1571,14 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "ResubmitCommand");
       strcpy(alternate_tag[nt], "Shell_Resubmission_Command");
       addr[nt] = All.ResubmitCommand;
+      strcap[nt] = sizeof(All.ResubmitCommand);
       id[nt++] = STRING;
 #endif
 
       strcpy(tag[nt], "OutputListFilename");
       strcpy(alternate_tag[nt], "Snapshot_Times_Table_Filename");
       addr[nt] = All.OutputListFilename;
+      strcap[nt] = sizeof(All.OutputListFilename);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "OutputListOn");
@@ -1186,9 +1616,9 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.BoxSize;
       id[nt++] = REAL;
 
-      strcpy(tag[nt], "MaxMemSize");
-      strcpy(alternate_tag[nt], "Max_Memory_Per_MPI_Task_in_MB");
-      addr[nt] = &All.MaxMemSize;
+      strcpy(tag[nt], "WorkingMemoryPoolSize");
+      strcpy(alternate_tag[nt], "Working_Mem_Pool_Per_Task_in_MB");
+      addr[nt] = &All.WorkingMemoryPoolSize;
       id[nt++] = INT;
 
       strcpy(tag[nt], "TimeOfFirstSnapshot");
@@ -1245,14 +1675,17 @@ void read_parameter_file(char *fname)
       id[nt++] = REAL;
 #endif
 
-      strcpy(tag[nt], "TreeDomainUpdateFrequency");
-      strcpy(alternate_tag[nt], "TreeRebuild_ActiveFraction");
-      addr[nt] = &All.TreeDomainUpdateFrequency;
+      /* Registered before the tree fraction below, because the tree fraction defaults to whatever
+         this one ends up being and the not-set-in-file loop resolves the tags in this order. */
+      strcpy(tag[nt], "DomainBuild_ActiveFraction");
+      strcpy(alternate_tag[nt], "TreeDomainUpdateFrequency");   /* the one parameter these two were split out of: a file
+                                                                    carrying only the old name keeps its old behaviour, since
+                                                                    the tree fraction below then inherits this value */
+      addr[nt] = &All.DomainBuild_ActiveFraction;
       id[nt++] = REAL;
 
-      strcpy(tag[nt], "LETAllocFactor");
-      strcpy(alternate_tag[nt], "LET_ForeignNode_HeadroomFactor");
-      addr[nt] = &All.LETAllocFactor;
+      strcpy(tag[nt], "TreeRebuild_ActiveFraction");
+      addr[nt] = &All.TreeRebuild_ActiveFraction;
       id[nt++] = REAL;
 
 #ifdef MHD_MODIFIED_GRADIENT
@@ -1559,6 +1992,7 @@ void read_parameter_file(char *fname)
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
         strcpy(tag[nt], "AgeTracerListFilename");
         addr[nt] = &All.AgeTracerListFilename;
+        strcap[nt] = sizeof(All.AgeTracerListFilename);
         id[nt++] = STRING;
 #else
         strcpy(tag[nt], "AgeTracerBinStart");
@@ -1686,8 +2120,63 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.DesNumNgb;
         id[nt++] = REAL;
 
+        strcpy(tag[nt], "NeighborLoopModeBThresholdSum");
+        addr[nt] = &All.NeighborLoopModeBThresholdSum;
+        id[nt++] = INT;
 
-#ifdef SUBFIND
+        strcpy(tag[nt], "NeighborLoopModeBThresholdMax");
+        addr[nt] = &All.NeighborLoopModeBThresholdMax;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "NeighborLoopModeDThresholdSum");
+        addr[nt] = &All.NeighborLoopModeDThresholdSum;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "NeighborLoopModeDThresholdMax");
+        addr[nt] = &All.NeighborLoopModeDThresholdMax;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "GPUElementOffloadMinCount");
+        addr[nt] = &All.GPUElementOffloadMinCount;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "GPUTreeOffloadMinCount");
+        addr[nt] = &All.GPUTreeOffloadMinCount;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "GPUParticleLoopOffloadMinCount");
+        addr[nt] = &All.GPUParticleLoopOffloadMinCount;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "GPUDriftOffloadMinCount");
+        addr[nt] = &All.GPUDriftOffloadMinCount;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "GPUTreeWalkOffloadMinCount");
+        addr[nt] = &All.GPUTreeWalkOffloadMinCount;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "GravityHostWalkBelowActive");
+        addr[nt] = &All.GravityHostWalkBelowActive;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "HostThreadMinCount");
+        addr[nt] = &All.HostThreadMinCount;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "TreeUpdateHostBelowActive");
+        addr[nt] = &All.TreeUpdateHostBelowActive;
+        id[nt++] = INT;
+
+        strcpy(tag[nt], "TreeUpdateFullSweep_ActiveFraction");
+        addr[nt] = &All.TreeUpdateFullSweep_ActiveFraction;
+        id[nt++] = REAL;
+#ifdef SUBFIND_HBT
+        strcpy(tag[nt], "TimeBetOnTheFlySubfind"); addr[nt] = &All.TimeBetOnTheFlySubfind; id[nt++] = REAL;
+#endif
+
+
+#if defined(SUBFIND) || defined(SUBFIND_HBT)
       strcpy(tag[nt], "DesLinkNgb");
       strcpy(alternate_tag[nt], "Subfind_FOFLink_NeighborNumber");
       addr[nt] = &All.DesLinkNgb;
@@ -1728,12 +2217,14 @@ void read_parameter_file(char *fname)
 #ifdef COOL_GRACKLE
         strcpy(tag[nt], "GrackleDataFile");
         addr[nt] = All.GrackleDataFile;
+        strcap[nt] = sizeof(All.GrackleDataFile);
         id[nt++] = STRING;
 #endif
 
 #ifdef NUCLEAR_NETWORK
         strcpy(tag[nt], "NuclearNetworkDataFile");
         addr[nt] = All.NuclearNetworkDataFile;
+        strcap[nt] = sizeof(All.NuclearNetworkDataFile);
         id[nt++] = STRING;
 
         strcpy(tag[nt], "NuclearBurningFloor_T");
@@ -1814,9 +2305,9 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.SofteningBndryMaxPhys;
       id[nt++] = REAL;
 
-      strcpy(tag[nt], "BufferSize");
-      strcpy(alternate_tag[nt], "MPI_Buffersize_in_MB");
-      addr[nt] = &All.BufferSize;
+      strcpy(tag[nt], "CommChunkSize");
+      strcpy(alternate_tag[nt], "MPI_Comm_Chunk_Size_in_MB");
+      addr[nt] = &All.CommChunkSize;
       id[nt++] = REAL;
 
       strcpy(tag[nt], "PartAllocFactor");
@@ -1846,7 +2337,7 @@ void read_parameter_file(char *fname)
       strcpy(tag[nt], "ADM_MolecularFraction");  addr[nt] = &All.ADM_MolecularFraction;  id[nt++] = REAL;
 #endif
 
-#ifdef DISK_BETA_COOL
+#ifdef COOL_DISK_BETA
       strcpy(tag[nt], "BetaCool_Beta");
       addr[nt] = &All.BetaCool_Beta;
       id[nt++] = REAL;
@@ -1855,7 +2346,7 @@ void read_parameter_file(char *fname)
       addr[nt] = &All.BetaCool_Tirr;
       id[nt++] = REAL;
 #endif
-#ifdef PLANET_HEATING
+#ifdef COOL_PLANET_HEATING
       strcpy(tag[nt], "PlanetHeating_RadQ0_cgs");
       addr[nt] = &All.PlanetHeating_RadQ0_cgs;
       id[nt++] = REAL;
@@ -2115,6 +2606,7 @@ void read_parameter_file(char *fname)
 #if defined(GR_TABULATED_COSMOLOGY_W) || defined(GR_TABULATED_COSMOLOGY_G) || defined(GR_TABULATED_COSMOLOGY_H)
       strcpy(tag[nt], "TabulatedCosmologyFile");
       addr[nt] = All.TabulatedCosmologyFile;
+      strcap[nt] = sizeof(All.TabulatedCosmologyFile);
       id[nt++] = STRING;
 #endif
 #endif
@@ -2161,6 +2653,22 @@ void read_parameter_file(char *fname)
 #endif
 
 
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC==1)
+      strcpy(tag[nt], "GR_Mass");
+      addr[nt] = All.MetricParams;
+      id[nt++] = REAL;
+
+      strcpy(tag[nt], "GR_Spin");
+      addr[nt] = All.MetricParams+1;
+      id[nt++] = REAL;
+#endif
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC<0)
+      strcpy(tag[nt], "GR_MetricTableFile");
+      addr[nt] = All.GR_MetricTableFile;
+      strcap[nt] = sizeof(All.GR_MetricTableFile);
+      id[nt++] = STRING;
+#endif
+
 #ifdef MAGNETIC
 #ifdef MHD_B_SET_IN_PARAMS
       strcpy(tag[nt], "BiniX");
@@ -2206,6 +2714,7 @@ void read_parameter_file(char *fname)
 #if defined(EOS_TABULATED) && !defined(EOS_ANEOS)
         strcpy(tag[nt], "EosTable");
         addr[nt] = All.EosTable;
+        strcap[nt] = sizeof(All.EosTable);
         id[nt++] = STRING;
 #endif
 
@@ -2256,23 +2765,78 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.AneosNumMaterials;
         id[nt++] = INT;
 
-        for(int aneos_k = 0; aneos_k < ANEOS_MAX_MATERIALS; aneos_k++) {
+        for(int aneos_k = 0; aneos_k < EOS_ANEOS_MAX_MATERIALS; aneos_k++) {
+            if(nt >= MAXTAGS) {printf("Parameter registry full at AneosTable%d (room for %d tags: raise MAXTAGS in begrun.cc)\n", aneos_k, MAXTAGS); errorFlag = 1; break;}
             char aneos_tagname[64];
             snprintf(aneos_tagname, sizeof(aneos_tagname), "AneosTable%d", aneos_k);
             strcpy(tag[nt], aneos_tagname);
             addr[nt] = All.AneosTableFiles[aneos_k];
+            strcap[nt] = sizeof(All.AneosTableFiles[aneos_k]);
             id[nt++] = STRING;
         }
 #endif
 
 #ifdef EOS_ELASTIC
-        strcpy(tag[nt], "Tillotson_EOS_params_mu");
-        addr[nt] = &All.Tillotson_EOS_params[0][10];
+        /* the custom solid material (CompositionType 0 of a Tillotson or plain elastic build); optional, refused in init() if cells use it incomplete */
+        strcpy(tag[nt], "SolidMaterial_ShearModulus");
+        strcpy(alternate_tag[nt], "Tillotson_EOS_params_mu");
+        addr[nt] = &All.SolidMaterialCustom.ShearModulus;
         id[nt++] = REAL;
 
-        strcpy(tag[nt], "Tillotson_EOS_params_Y0");
-        addr[nt] = &All.Tillotson_EOS_params[0][11];
+        strcpy(tag[nt], "SolidMaterial_YieldStrength");
+        strcpy(alternate_tag[nt], "Tillotson_EOS_params_Y0");
+        addr[nt] = &All.SolidMaterialCustom.YieldStrength;
         id[nt++] = REAL;
+#ifdef EOS_DAMAGE_POROSITY
+        {
+            const char *names[8] = {"WeibullK", "WeibullM", "InternalFriction", "Cohesion", "YieldStrengthMax", "InitialDistention", "CrushPressureElastic", "CrushPressureSolid"};
+            double *fields[8] = {&All.SolidMaterialCustom.WeibullK, &All.SolidMaterialCustom.WeibullM, &All.SolidMaterialCustom.InternalFriction,
+                                 &All.SolidMaterialCustom.Cohesion, &All.SolidMaterialCustom.YieldStrengthMax,
+                                 &All.SolidMaterialCustom.InitialDistention, &All.SolidMaterialCustom.CrushPressureElastic, &All.SolidMaterialCustom.CrushPressureSolid};
+            for(int k_f = 0; k_f < 8; k_f++) {snprintf(tag[nt], sizeof(tag[nt]), "SolidMaterial_%s", names[k_f]); addr[nt] = fields[k_f]; id[nt++] = REAL;}
+            strcpy(tag[nt], "SolidMaterial_FractureActivation"); addr[nt] = &All.SolidMaterialCustom.FractureActivation; id[nt++] = REAL;
+#if (NUMDIMS < 3)
+            strcpy(tag[nt], "FractureOutOfPlaneExtent"); addr[nt] = &All.FractureOutOfPlaneExtent; id[nt++] = REAL;
+#endif
+            for(int k_p = 1; k_p < N_TILLOTSON_MATERIALS; k_p++) {snprintf(tag[nt], sizeof(tag[nt]), "SolidMaterialPreset%d_FractureActivation", k_p); addr[nt] = &All.SolidMaterialPresetFractureActivation[k_p]; id[nt++] = REAL;}
+#if ((EOS_DAMAGE_POROSITY) & 4)
+            {
+                const char *porosity_names[3] = {"InitialDistention", "CrushPressureElastic", "CrushPressureSolid"};
+                for(int k_p = 1; k_p < N_TILLOTSON_MATERIALS; k_p++) {for(int k_f = 0; k_f < 3; k_f++) {snprintf(tag[nt], sizeof(tag[nt]), "SolidMaterialPreset%d_%s", k_p, porosity_names[k_f]); addr[nt] = &All.SolidMaterialPresetPorosity[k_p][k_f]; id[nt++] = REAL;}}
+            }
+#endif
+        }
+#endif
+#ifdef EOS_ELASTIC_MELT
+        /* thermal softening (melt) and molten cavitation: the custom material and each preset (not given: resolved in solid_material_resolve) */
+    static const char *solid_strength_model_names[N_SOLID_STRENGTH_MODEL_INPUTS] = {"MeltModel", "MeltSpecificEnergy", "MeltTemperature0", "MeltSimonA", "MeltSimonC",
+                                                                                 "MeltOhnakaXi", "CavitationStrength"};
+        for(int k_f = 0; k_f < N_SOLID_STRENGTH_MODEL_INPUTS; k_f++) {snprintf(tag[nt], sizeof(tag[nt]), "SolidMaterial_%s", solid_strength_model_names[k_f]); addr[nt] = &((double *)&All.SolidStrengthModelCustom)[k_f]; id[nt++] = REAL;}
+        for(int k_p = 1; k_p < N_TILLOTSON_MATERIALS; k_p++) {for(int k_f = 0; k_f < N_SOLID_STRENGTH_MODEL_INPUTS; k_f++) {
+            snprintf(tag[nt], sizeof(tag[nt]), "SolidMaterialPreset%d_%s", k_p, solid_strength_model_names[k_f]); addr[nt] = &((double *)&All.SolidStrengthModelPreset[k_p])[k_f]; id[nt++] = REAL;}}
+#endif
+#ifdef EOS_ANEOS
+        /* per ANEOS table: the solid material it names (preset 1-6, or 0 = its own values below) */
+        for(int aneos_k = 0; aneos_k < EOS_ANEOS_MAX_MATERIALS; aneos_k++) {
+            if(nt + 17 > MAXTAGS) {printf("Parameter registry full at AneosTable%d_* (room for %d tags: raise MAXTAGS in begrun.cc)\n", aneos_k, MAXTAGS); errorFlag = 1; break;} /* at most 17 per table below */
+            struct solid_material *custom = &All.AneosSolidMaterialCustom[aneos_k];
+            snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_SolidMaterial", aneos_k); addr[nt] = &All.AneosSolidMaterialChoice[aneos_k]; id[nt++] = INT;
+            snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_ShearModulus", aneos_k); addr[nt] = &custom->ShearModulus; id[nt++] = REAL;
+            snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_YieldStrength", aneos_k); addr[nt] = &custom->YieldStrength; id[nt++] = REAL;
+#ifdef EOS_DAMAGE_POROSITY
+            snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_WeibullK", aneos_k); addr[nt] = &custom->WeibullK; id[nt++] = REAL;
+            snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_WeibullM", aneos_k); addr[nt] = &custom->WeibullM; id[nt++] = REAL;
+            snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_InternalFriction", aneos_k); addr[nt] = &custom->InternalFriction; id[nt++] = REAL;
+            snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_Cohesion", aneos_k); addr[nt] = &custom->Cohesion; id[nt++] = REAL;
+            snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_YieldStrengthMax", aneos_k); addr[nt] = &custom->YieldStrengthMax; id[nt++] = REAL;
+            snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_ReferenceDensity", aneos_k); addr[nt] = &custom->ReferenceDensity; id[nt++] = REAL;
+            snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_FractureActivation", aneos_k); addr[nt] = &custom->FractureActivation; id[nt++] = REAL;
+#endif
+#ifdef EOS_ELASTIC_MELT
+            for(int k_f = 0; k_f < N_SOLID_STRENGTH_MODEL_INPUTS; k_f++) {snprintf(tag[nt], sizeof(tag[nt]), "AneosTable%d_%s", aneos_k, solid_strength_model_names[k_f]); addr[nt] = &((double *)&All.AneosSolidStrengthModel[aneos_k])[k_f]; id[nt++] = REAL;}
+#endif
+        }
+#endif
 #endif
 
 #if defined(RT_CHEM_PHOTOION) && !(defined(GALSF_FB_FIRE_RT_HIIHEATING) || defined(GALSF))
@@ -2371,6 +2935,23 @@ void read_parameter_file(char *fname)
         addr[nt] = &All.TurbDriving_Global_DrivingRandomNumberKey;
         id[nt++] = INT;
 
+#ifdef TURB_DRIVING_TARGET_SIGMA
+        strcpy(tag[nt], "TurbDrive_TargetSigma_Radius"); // gas within this distance of the box centre is measured (code units); <= 0: all gas
+        strcpy(alternate_tag[nt], "TurbDrive_TargetSigma_Radius");
+        addr[nt] = &All.TurbDriving_TargetSigma_Radius;
+        id[nt++] = REAL;
+
+        strcpy(tag[nt], "TurbDrive_TargetSigma_Kp"); // proportional gain of the rms-velocity loop
+        strcpy(alternate_tag[nt], "TurbDrive_TargetSigma_Kp");
+        addr[nt] = &All.TurbDriving_TargetSigma_Kp;
+        id[nt++] = REAL;
+
+        strcpy(tag[nt], "TurbDrive_TargetSigma_Ti"); // integral time of the loop, in units of TurbDrive_MaxWavelength/TurbDrive_ApproxRMSVturb; <= 0 disables
+        strcpy(alternate_tag[nt], "TurbDrive_TargetSigma_Ti");
+        addr[nt] = &All.TurbDriving_TargetSigma_Ti;
+        id[nt++] = REAL;
+#endif
+
         /* Andreas Bauer's paper on turbulence:
          // sub-sonic (Mach~0.3) test: //
          ST_decay        1.
@@ -2410,14 +2991,17 @@ void read_parameter_file(char *fname)
 #ifdef CHIMES
       strcpy(tag[nt], "Chimes_data_path");
       addr[nt] = ChimesDataPath;
+      strcap[nt] = sizeof(ChimesDataPath);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "PhotoIonTable");
       addr[nt] = ChimesPhotoIonTable;
+      strcap[nt] = sizeof(ChimesPhotoIonTable);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "EqAbundanceTable");
       addr[nt] = ChimesEqAbundanceTable;
+      strcap[nt] = sizeof(ChimesEqAbundanceTable);
       id[nt++] = STRING;
 
       strcpy(tag[nt], "Thermal_Evolution_On");
@@ -2539,6 +3123,8 @@ void read_parameter_file(char *fname)
 #endif
 #endif  // CHIMES
 
+        if(nt > MAXTAGS) {printf("Parameter registry overflow: %d tags for room for %d (raise MAXTAGS in begrun.cc)\n", nt, MAXTAGS); errorFlag = 1;}
+
         if((fd = fopen(fname, "r")))
         {
             snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", fname, "-usedvalues");
@@ -2554,12 +3140,22 @@ void read_parameter_file(char *fname)
                 {
 
                     *buf = 0;
-                    fgets(buf, 200, fd);
+                    if(fgets(buf, sizeof(buf), fd) == NULL) {break;}   /* EOF, or a read error feof() will not report */
+                    int line_was_truncated = (strlen(buf) == sizeof(buf) - 1 && buf[sizeof(buf) - 2] != '\n' && !feof(fd));   /* !feof distinguishes a cut line from a final line that merely ends without a newline */
                     if(sscanf(buf, "%s%s%s", buf1, buf2, buf3) < 2)
                         continue;
 
                     if(buf1[0] == '%')
                         continue;
+                    /* Only now is this known to be a parameter line rather than a comment. A line
+                       that filled the buffer without its newline was cut mid-value, and the tail
+                       would be read as a line of its own -- a parameter set from a fragment. */
+                    if(line_was_truncated)
+                    {
+                        printf("PARAMETER FILE ERROR: line longer than %d characters in '%s':\n  %.60s...\n",
+                               (int) sizeof(buf) - 1, fname, buf);
+                        endrun(886601);
+                    }
 
                     for(i = 0, j = -1; i < nt; i++)
                         if((strcmp(buf1, tag[i]) == 0) || (strcmp(buf1, alternate_tag[i]) == 0))
@@ -2571,6 +3167,9 @@ void read_parameter_file(char *fname)
 
                     if(j >= 0)
                     {
+                        /* Remember that the file set this one, so a restart can report the ones it
+                         * is about to override rather than echoing them as though they took. */
+                        note_parameter_from_file(buf1, addr[j], (id[j] == REAL) ? 0 : ((id[j] == INT) ? 1 : 2));
                         switch (id[j])
                         {
                             case REAL:
@@ -2579,6 +3178,13 @@ void read_parameter_file(char *fname)
                                 fprintf(stdout, "%-50s%g\n", buf1, *((double *) addr[j]));
                                 break;
                             case STRING:
+                                if(strcap[j] > 0 && strlen(buf2) >= strcap[j]) /* would run on into the next field */
+                                {
+                                    printf("ERROR. Parameter '%s' in parameter file '%s' is %d characters long, but at most %d characters are allowed.\n",
+                                           buf1, fname, (int) strlen(buf2), (int) strcap[j] - 1);
+                                    errorFlag = 1;
+                                    break;
+                                }
                                 strcpy((char *) addr[j], buf2);
                                 fprintf(fdout, "%-50s%s\n", buf1, buf2);
                                 fprintf(stdout, "%-50s%s\n", buf1, buf2);
@@ -2600,13 +3206,27 @@ void read_parameter_file(char *fname)
                 printf("\n");
 
                 i = strlen(All.OutputDir);
-                if(i > 0) {if(All.OutputDir[i - 1] != '/') {strcat(All.OutputDir, "/");}}
+                if(i > 0 && All.OutputDir[i - 1] != '/')
+                {
+                    if(i + 1 < (int) sizeof(All.OutputDir)) {strcat(All.OutputDir, "/");}
+                    else
+                    {
+                        printf("ERROR. Parameter 'OutputDir' in parameter file '%s' is %d characters long, but at most %d characters are allowed without a trailing '/'.\n",
+                               fname, i, (int) sizeof(All.OutputDir) - 2);
+                        errorFlag = 1;
+                    }
+                }
+                if(strlen(All.OutputDir) + DMAX(strlen(All.RestartFile), strlen(All.SnapshotFileBase)) + 64 > DEFAULT_PATH_BUFFERSIZE_TOUSE) /* the room each output path built from them needs */
+                {
+                    printf("OutputDir and RestartFile or SnapshotFileBase are too long for the paths built from them (together they must stay about 64 characters under %d).\n", DEFAULT_PATH_BUFFERSIZE_TOUSE);
+                    errorFlag = 1;
+                }
 
                 snprintf(buf1, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", fname, "-usedvalues");
                 snprintf(buf2, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "parameters-usedvalues");
                 /* silence cp stderr when output dir does not yet exist; mkdir -p ensures the dest exists */
-                snprintf(buf3, DEFAULT_PATH_BUFFERSIZE_TOUSE, "mkdir -p %s 2>/dev/null; cp %s %s 2>/dev/null", All.OutputDir, buf1, buf2);
-                int ret; ret = system(buf3);
+                if(errorFlag == 0) {char copy_command[3*DEFAULT_PATH_BUFFERSIZE_TOUSE + 64]; snprintf(copy_command, sizeof(copy_command), "mkdir -p %s 2>/dev/null; cp %s %s 2>/dev/null", All.OutputDir, buf1, buf2);
+                int ret = system(copy_command); (void)ret;}
             }
         }
         else
@@ -2622,7 +3242,7 @@ void read_parameter_file(char *fname)
             {
                 if(strcmp("ComovingIntegrationOn",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to assume this is a NON-cosmological (static-spacetime) simulation (=%d) \n",tag[i],alternate_tag[i],All.ComovingIntegrationOn); continue;}
                 if(strcmp("OutputListOn",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to assume the snapshots will be output at user-specified intervals rather than adopting a list from a given file (=%d) \n",tag[i],alternate_tag[i],All.OutputListOn); continue;}
-                if(strcmp("BufferSize",tag[i])==0) {*((double *)addr[i])=100; printf("Tag %s (%s) not set in parameter file: defaulting to 100MB MPI Buffer allocation (adjust if needed for your machine) (=%g) \n",tag[i],alternate_tag[i],All.BufferSize); continue;}
+                if(strcmp("CommChunkSize",tag[i])==0) {*((double *)addr[i])=comm_chunk_megabytes_default(); printf("Tag %s (%s) not set in parameter file: sending particle data between tasks in chunks of %g MB. Set it here only to override that.\n",tag[i],alternate_tag[i],All.CommChunkSize); continue;}
             }
         }
         /* ok now safe to do a loop that has statements (e.g. if's) which can depend on some of the variables above */
@@ -2633,18 +3253,19 @@ void read_parameter_file(char *fname)
                 /* skip the flags we already addressed above so we dont throw an unintentional error */
                 if(strcmp("ComovingIntegrationOn",tag[i])==0) {continue;}
                 if(strcmp("OutputListOn",tag[i])==0) {continue;}
-                if(strcmp("BufferSize",tag[i])==0) {continue;}
+                if(strcmp("CommChunkSize",tag[i])==0) {continue;}
                 /* now move on to the flags we have not addressed already */
-                //if(strcmp("MaxMemSize",tag[i])==0) {*((int *)addr[i])=(int)(0.99*safe_memorypertask); printf("Tag %s (%s) not set in parameter file: We will try to assign a memory-per-MPI task according to the number of MPI tasks in total and average number of tasks per node, and the minimum available memory per node. This gives %d MB per task. Depending on your configuration, and system memory overhead, you may need to increase or decrease this.\n",tag[i],alternate_tag[i],All.MaxMemSize); continue;}
                 /* below more like what is needed for safe runs on Frontera, notoriously picky about memory for the system */
-                //if(strcmp("MaxMemSize",tag[i])==0) {*((int *)addr[i])=(int)(0.93*safe_memorypertask-All.BufferSize); printf("Tag %s (%s) not set in parameter file: We will try to assign a memory-per-MPI task according to the number of MPI tasks in total and average number of tasks per node, and the minimum available memory per node. This gives %d MB per task. Depending on your configuration, and system memory overhead, you may need to increase or decrease this.\n",tag[i],alternate_tag[i],All.MaxMemSize); continue;}
-                if(strcmp("MaxMemSize",tag[i])==0) {*((int *)addr[i])=(int)(0.90*safe_memorypertask); printf("Tag %s (%s) not set in parameter file: We will try to assign a memory-per-MPI task according to the number of MPI tasks in total and average number of tasks per node, and the minimum available memory per node. This gives %d MB per task. Depending on your configuration, and system memory overhead, you may need to increase or decrease this.\n",tag[i],alternate_tag[i],All.MaxMemSize); continue;}
+                if(strcmp("WorkingMemoryPoolSize",tag[i])==0) {*((int *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: the size of the working memory pool will be worked out from what this run needs, once its particle count is known. Set it here only to override that.\n",tag[i],alternate_tag[i]); continue;}
                 if(strcmp("ICFormat",tag[i])==0) {*((int *)addr[i])=3; printf("Tag %s (%s) not set in parameter file: defaulting to standard hdf5 ICs format (=%d) - change this if needed for your ICs (many codes generate ICs in the old GADGET unformatted binary format, which requires value=1 here) \n",tag[i],alternate_tag[i],All.ICFormat); continue;}
-                if(strcmp("NumFilesWrittenInParallel",tag[i])==0) {*((int *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to only main-task writes (=%d) \n",tag[i],alternate_tag[i],All.NumFilesWrittenInParallel); continue;}
+                if(strcmp("NumFilesWrittenInParallel",tag[i])==0) {*((int *)addr[i]) = NTask; printf("Tag %s (%s) not set in parameter file: defaulting to the number of MPI ranks, so every rank writes or reads its restart file at once (=%d) \n",tag[i],alternate_tag[i],All.NumFilesWrittenInParallel); continue;}
                 if(strcmp("NumFilesPerSnapshot",tag[i])==0) {*((int *)addr[i])=1; printf("Tag %s (%s) not set in parameter file: defaulting to single-file snapshots (=%d) \n",tag[i],alternate_tag[i],All.NumFilesPerSnapshot); continue;}
                 if(strcmp("SnapFormat",tag[i])==0) {*((int *)addr[i])=3; printf("Tag %s (%s) not set in parameter file: defaulting to standard hdf5 snapshot format (=%d) \n",tag[i],alternate_tag[i],All.SnapFormat); continue;}
                 if(strcmp("RestartFile",tag[i])==0) {strcpy((char *)addr[i],"restart"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'restart' \n",tag[i],alternate_tag[i]); continue;}
                 if(strcmp("SnapshotFileBase",tag[i])==0) {strcpy((char *)addr[i],"snapshot"); printf("Tag %s (%s) not set in parameter file: defaulting to value = 'snapshot' \n",tag[i],alternate_tag[i]); continue;}
+#ifdef SUBFIND_HBT
+                if(strcmp("TimeBetOnTheFlySubfind",tag[i])==0) {*((double *)addr[i]) = 0; printf("Tag %s (%s) not set in parameter file: defaulting to 0 (subhalo catalogues at snapshots only) \n", tag[i], alternate_tag[i]); continue;}
+#endif
                 if(All.ComovingIntegrationOn==0)
                 {
                     if(strcmp("TimeBegin",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: since this is a non-cosmological simulation, defaulting to assume time starts at t = %g \n",tag[i],alternate_tag[i],All.TimeBegin); continue;}
@@ -2677,6 +3298,16 @@ void read_parameter_file(char *fname)
                     if(strcmp("MaxSizeTimestep",tag[i])==0) {*((double *)addr[i])=(1.e-3*All.TimeMax); printf("Tag %s (%s) not set in parameter file: it is often unsafe to not set a maximum timestep. We will default to assume 0.1 percent of the maximum time (=%g), but this may need to be set lower. \n",tag[i],alternate_tag[i],All.MaxSizeTimestep); continue;}
                 }
                 if(strcmp("DesNumNgb",tag[i])==0) {*((double *)addr[i])=(0.5*(KERNEL_NMIN+KERNEL_NMAX)); printf("Tag %s (%s) not set in parameter file: you did not set a target effective neighbor number for the interaction kernel. Trying to set a reasonable guess of =%g based on the kernel specified, but PLEASE CHECK that this is intended and experiment with different values or set your own for safety. \n",tag[i],alternate_tag[i],All.DesNumNgb); continue;}
+                if(strcmp("NeighborLoopModeBThresholdSum",tag[i])==0) {*((int *)addr[i])=-1; continue;} /* unset -> each loop's built-in default */
+                if(strcmp("NeighborLoopModeBThresholdMax",tag[i])==0) {*((int *)addr[i])=-1; continue;} /* unset -> each loop's built-in default */
+                if(strcmp("NeighborLoopModeDThresholdSum",tag[i])==0) {*((int *)addr[i])=-1; continue;} /* unset -> 0: Mode D wherever Mode B is not chosen */
+                if(strcmp("NeighborLoopModeDThresholdMax",tag[i])==0) {*((int *)addr[i])=-1; continue;}
+                if(strcmp("GPUElementOffloadMinCount",tag[i])==0 || strcmp("GPUTreeOffloadMinCount",tag[i])==0 || strcmp("GPUParticleLoopOffloadMinCount",tag[i])==0 ||
+                   strcmp("GPUDriftOffloadMinCount",tag[i])==0 || strcmp("GPUTreeWalkOffloadMinCount",tag[i])==0 || strcmp("GravityHostWalkBelowActive",tag[i])==0 ||
+                   strcmp("HostThreadMinCount",tag[i])==0)
+                    {*((int *)addr[i])=-1; continue;} /* unset -> the count the anchor gives it; the startup report lists every resolved count */
+                if(strcmp("TreeUpdateFullSweep_ActiveFraction",tag[i])==0) {*((double *)addr[i])=2; printf("Tag %s (%s) not set in parameter file: defaulting to %g -- the device tree update drifts every node of the tree unless the rank-local fraction of elements it updates is below this, in which case it brings current only the nodes the update touches. \n",tag[i],alternate_tag[i],All.TreeUpdateFullSweep_ActiveFraction); continue;}
+                if(strcmp("TreeUpdateHostBelowActive",tag[i])==0) {*((int *)addr[i])=1000; printf("Tag %s (%s) not set in parameter file: defaulting to run the dynamic tree update on the host below %d RANK-LOCAL elements due a force update per step (0 would disable this and use the device path whenever it is allowed). \n",tag[i],alternate_tag[i],All.TreeUpdateHostBelowActive); continue;}
 #ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
                 if(strcmp("AGS_DesNumNgb",tag[i])==0) {*((double *)addr[i])=(0.5*(KERNEL_NMIN+KERNEL_NMAX)); printf("Tag %s (%s) not set in parameter file: you did not set a target effective neighbor number for the adaptive-gravity (non-fluid) interaction kernel. Trying to set a reasonable guess (=%g) based on the kernel specified, but PLEASE CHECK that this is intended and experiment with different values or set your own for safety. \n",tag[i],alternate_tag[i],All.AGS_DesNumNgb); continue;}
 #endif
@@ -2687,10 +3318,10 @@ void read_parameter_file(char *fname)
 #else
                 if(strcmp("MinGasKernelRadiusFractional",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to assume no mininum (=%g) \n",tag[i],alternate_tag[i],All.MinGasKernelRadiusFractional); continue;}
 #endif
-                if(strcmp("TreeDomainUpdateFrequency",tag[i])==0) {*((double *)addr[i])=0.005; printf("Tag %s (%s) not set in parameter file: defaulting to guess that we should re-build whenever 0.5 percent of the system is active. But this should be adjusted manually for performance and accuracy in most cases (=%g) \n",tag[i],alternate_tag[i],All.TreeDomainUpdateFrequency); continue;}
-                if(strcmp("LETAllocFactor",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to 1.0 (LET active with 1x MaxNodes foreign headroom; increase if LET unpack overflows) (=%g) \n",tag[i],alternate_tag[i],All.LETAllocFactor); continue;}
+                if(strcmp("DomainBuild_ActiveFraction",tag[i])==0) {*((double *)addr[i])=0.05; printf("Tag %s (%s) not set in parameter file: defaulting to guess that we should re-decompose whenever 5 percent of the system is active. But this should be adjusted manually for performance and accuracy in most cases (=%g) \n",tag[i],alternate_tag[i],All.DomainBuild_ActiveFraction); continue;}
+                if(strcmp("TreeRebuild_ActiveFraction",tag[i])==0) {*((double *)addr[i])=All.DomainBuild_ActiveFraction; printf("Tag %s (%s) not set in parameter file: defaulting to rebuild the gravity tree on the same active fraction the domain is decomposed on (=%g). A decomposition always brings a new tree with it, so a larger value here has no effect; a smaller one rebuilds the tree on steps that keep the existing decomposition. \n",tag[i],alternate_tag[i],All.TreeRebuild_ActiveFraction); continue;}
 #ifdef MHD_MODIFIED_GRADIENT
-                if(strcmp("ActiveFractionForMGSweep",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to run MG global solve when any gas is active (=%g) \n",tag[i],alternate_tag[i],All.ActiveFractionForMGSweep); continue;}
+                if(strcmp("ActiveFractionForMGSweep",tag[i])==0) {*((double *)addr[i])=DMIN(All.TreeRebuild_ActiveFraction, All.DomainBuild_ActiveFraction); printf("Tag %s (%s) not set in parameter file: defaulting to run the MG global solve on steps where at least the fraction of gas is active at which the tree or domain is rebuilt (=%g, the smaller of TreeRebuild_ActiveFraction=%g and DomainBuild_ActiveFraction=%g), i.e. when the step already does work over every element; on smaller steps the retained MG correction plus the local CG correction is used. Set 0 to solve on every step with active gas (much more expensive with a deep timestep hierarchy). \n",tag[i],alternate_tag[i],All.ActiveFractionForMGSweep,All.TreeRebuild_ActiveFraction,All.DomainBuild_ActiveFraction); continue;}
 #endif
 #ifdef TWO_TEMPERATURE_PLASMA
                 if(strcmp("TwoTemp_InitialTeOverTgas",tag[i])==0) {*((double *)addr[i])=1.0; printf("Tag %s (%s) not set in parameter file: defaulting to LTE seed (T_e = T_gas) at startup (=%g) \n",tag[i],alternate_tag[i],All.TwoTemp_InitialTeOverTgas); continue;}
@@ -2706,7 +3337,7 @@ void read_parameter_file(char *fname)
                 if(strcmp("CBECollisionCrossSection",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to 0 = collisions disabled (=%g) \n",tag[i],alternate_tag[i],All.CBECollisionCrossSection); continue;}
 #endif
                 if(strcmp("TimeLimitCPU",tag[i])==0) {*((double *)addr[i])=8.6e4; printf("Tag %s (%s) not set in parameter file: defaulting to 24-hours before auto-shutdown (=%g) \n",tag[i],alternate_tag[i],All.TimeLimitCPU); continue;}
-                if(strcmp("PartAllocFactor",tag[i])==0) {*((double *)addr[i])=10.0; printf("Tag %s (%s) not set in parameter file: defaulting to %g (needed for ghost particle headroom in multi-rank runs) \n",tag[i],alternate_tag[i],All.PartAllocFactor); continue;}
+                if(strcmp("PartAllocFactor",tag[i])==0) {*((double *)addr[i])=2.0; printf("Tag %s (%s) not set in parameter file: defaulting to %g (the largest local particle imbalance the decomposition may produce; room for imported ghosts is measured and added separately) \n",tag[i],alternate_tag[i],All.PartAllocFactor); continue;}
 #if !(defined(BOX_PERIODIC) || defined(BOX_SHEARING) || defined(BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE) || defined(BOX_LONG_X) || defined(BOX_LONG_Y) || defined(BOX_LONG_Z))
                 if(strcmp("BoxSize",tag[i])==0) {*((double *)addr[i])=0; continue;} /* can ignore box size */
 #endif
@@ -2744,6 +3375,10 @@ void read_parameter_file(char *fname)
                 if(strcmp("InitMetallicity",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to zero (Z=%g) \n",tag[i],alternate_tag[i],All.InitMetallicityinSolar); continue;}
                 if(strcmp("InitStellarAge",tag[i])==0) {*((double *)addr[i])=10.; printf("Tag %s (%s) not set in parameter file: defaulting to very old pre-existing stars [if any exist, otherwise this is irrelevant] (=%g Gyr) \n",tag[i],alternate_tag[i],All.InitStellarAgeinGyr); continue;}
 #endif
+#ifdef GRAIN_EVOLUTION
+                if(strcmp("GrainEvolution_VelThreshFrag",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to zero (=%g; use the sticking speed)\n",tag[i],alternate_tag[i],All.GrainEvolution_VelThreshFrag); continue;}
+                if(strcmp("GrainEvolution_VelThreshShat",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to zero (=%g; use the species value)\n",tag[i],alternate_tag[i],All.GrainEvolution_VelThreshShat); continue;}
+#endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
                 if(strcmp("Initial_ISMDustChem_Depletion",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to zero (=%g) \n",tag[i],alternate_tag[i],All.Initial_ISMDustChem_Depletion); continue;}
                 if(strcmp("Initial_ISMDustChem_SiltoCarbRatio",tag[i])==0) {*((double *)addr[i])=0.; printf("Tag %s (%s) not set in parameter file: defaulting to zero (=%g)\n",tag[i],alternate_tag[i],All.Initial_ISMDustChem_SiliconToCarbonRatio); continue;}
@@ -2752,6 +3387,7 @@ void read_parameter_file(char *fname)
                 if(strcmp("AGBDustScaling",tag[i])==0) {*((double *)addr[i])=1.; printf("Tag %s (%s) not set in parameter file: defaulting to one (=%g)\n",tag[i],alternate_tag[i],All.ISMDustChem_AGBDustScaling); continue;}
                 if(strcmp("DustAccretionScaling",tag[i])==0) {*((double *)addr[i])=1.; printf("Tag %s (%s) not set in parameter file: defaulting to one (=%g)\n",tag[i],alternate_tag[i],All.ISMDustChem_DustAccretionScaling); continue;}
                 if(strcmp("ThermalSputteringScaling",tag[i])==0) {*((double *)addr[i])=1.; printf("Tag %s (%s) not set in parameter file: defaulting to one (=%g)\n",tag[i],alternate_tag[i],All.ISMDustChem_ThermalSputteringScaling); continue;}
+                if(strcmp("AccretionTcutoffScaling",tag[i])==0) {*((double *)addr[i])=1.; printf("Tag %s (%s) not set in parameter file: defaulting to one (=%g)\n",tag[i],alternate_tag[i],All.ISMDustChem_AccretionTcutoffScaling); continue;}
                 if(strcmp("SNeGasClearedOfDustScaling",tag[i])==0) {*((double *)addr[i])=1.; printf("Tag %s (%s) not set in parameter file: defaulting to one (=%g)\n",tag[i],alternate_tag[i],All.ISMDustChem_SNeGasClearedOfDustScaling); continue;}
 #if defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
                 if(strcmp("ISMDustChem_Grain_Size_Min",tag[i])==0) {*((double *)addr[i])=1E-7; printf("Tag %s (%s) not set in parameter file: defaulting to 1E-7 (=%g)\n",tag[i],alternate_tag[i],All.ISMDustChem_Grain_Size_Min); continue;}
@@ -2865,17 +3501,29 @@ void read_parameter_file(char *fname)
                 if(strcmp("ST_decay",tag[i])==0) {*((double *)addr[i])=-1; printf("Tag %s (%s) not set in parameter file: defaulting to assume driving-scale mode coherence time is given by expected rms eddy turnover time ~ L_drive / rms v_turb (=%g) \n",tag[i],alternate_tag[i],All.TurbDriving_Global_DecayTime); continue;}
                 if(strcmp("ST_SpectForm",tag[i])==0) {*((int *)addr[i])=2; printf("Tag %s (%s) not set in parameter file: defaulting to assume driving follows a Kolmogorov spectrum (=%d) \n",tag[i],alternate_tag[i],All.TurbDriving_Global_DrivingSpectrumKey); continue;}
                 if(strcmp("ST_Seed",tag[i])==0) {*((int *)addr[i])=42; printf("Tag %s (%s) not set in parameter file: defaulting to the answer to everything (=%d) \n",tag[i],alternate_tag[i],All.TurbDriving_Global_DrivingRandomNumberKey); continue;}
+#ifdef TURB_DRIVING_TARGET_SIGMA
+                if(strcmp("TurbDrive_TargetSigma_Radius",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to measuring all gas (=%g) \n",tag[i],alternate_tag[i],All.TurbDriving_TargetSigma_Radius); continue;}
+                if(strcmp("TurbDrive_TargetSigma_Kp",tag[i])==0) {*((double *)addr[i])=2.0; printf("Tag %s (%s) not set in parameter file: defaulting to proportional gain (=%g) \n",tag[i],alternate_tag[i],All.TurbDriving_TargetSigma_Kp); continue;}
+                if(strcmp("TurbDrive_TargetSigma_Ti",tag[i])==0) {*((double *)addr[i])=0.25; printf("Tag %s (%s) not set in parameter file: defaulting to integral time in units of TurbDrive_MaxWavelength/TurbDrive_ApproxRMSVturb (=%g) \n",tag[i],alternate_tag[i],All.TurbDriving_TargetSigma_Ti); continue;}
+#endif
                 if(strcmp("ST_SolWeight",tag[i])==0) {*((double *)addr[i])=0.5; printf("Tag %s (%s) not set in parameter file: defaulting to assume the so-called natural mix of modes for pressure-free turbulence (=%g) \n",tag[i],alternate_tag[i],All.TurbDriving_Global_SolenoidalFraction); continue;}
 #endif
 #ifdef GALSF_FB_FIRE_AGE_TRACERS
-                if(strcmp("AgeTracerEventsPerTimeBin",tag[i])==0) {*((double *)addr[i])=10; printf("Tag %s (%s) not set in parameter file: defaulting to aim for ~10 age-tracer deposition events per timebin (=%g) \n",tag[i],alternate_tag[i],All.AgeTracerRateNormalization); continue;}
+                if(strcmp("AgeTracerEventsPerTimeBin",tag[i])==0) {*((double *)addr[i])=10; printf("Tag %s (%s) not set in parameter file: defaulting to aim for ~10 enrichment-age-tracer deposition events per timebin (=%g) \n",tag[i],alternate_tag[i],All.AgeTracerRateNormalization); continue;}
 #if !defined(GALSF_FB_FIRE_AGE_TRACERS_CUSTOM)
-                if(strcmp("AgeTracerBinStart",tag[i])==0) {*((double *)addr[i])=1.; printf("Tag %s (%s) not set in parameter file: left-edge of first age-tracer bin is early in stellar evolution (=%g Myr) \n",tag[i],alternate_tag[i],All.AgeTracerBinStart); continue;}
-                if(strcmp("AgeTracerBinEnd",tag[i])==0) {*((double *)addr[i])=14000.; printf("Tag %s (%s) not set in parameter file: right-edge of last age-tracer bin is at ~t_Hubble (=%g Myr) \n",tag[i],alternate_tag[i],All.AgeTracerBinEnd); continue;}
+                if(strcmp("AgeTracerBinStart",tag[i])==0) {*((double *)addr[i])=1.; printf("Tag %s (%s) not set in parameter file: left-edge of first enrichment-age-tracer bin, to determine log spacing (=%g Myr) \n",tag[i],alternate_tag[i],All.AgeTracerBinStart); continue;}
+                if(strcmp("AgeTracerBinEnd",tag[i])==0) {*((double *)addr[i])=13700.; printf("Tag %s (%s) not set in parameter file: right-edge of last enrichment-age-tracer bin, to determine log spacing, is at ~t_Hubble (=%g Myr) \n",tag[i],alternate_tag[i],All.AgeTracerBinEnd); continue;}
 #endif
 #endif
 #ifdef EOS_ANEOS
-                if(strncmp(tag[i], "AneosTable", 10)==0) {strcpy((char *)addr[i], "none"); continue;} /* unused ANEOS table slots default to 'none' */
+                if(strncmp(tag[i], "AneosTable", 10)==0) { /* unused ANEOS table slots default to 'none'; their per-table solid material to 'not given' */
+                    if(id[i] == STRING) {strcpy((char *)addr[i], "none");} else if(id[i] == INT) {*((int *)addr[i]) = -1;} else {*((double *)addr[i]) = NAN;}
+                    continue;}
+#endif
+#ifdef EOS_ELASTIC
+                if(strncmp(tag[i], "SolidMaterial_", 14)==0) {*((double *)addr[i]) = NAN; continue;} /* not given: refused in init() only if cells carry the custom material */
+                if(strncmp(tag[i], "SolidMaterialPreset", 19)==0) {*((double *)addr[i]) = NAN; continue;} /* not given: the preset keeps the default law */
+                if(strcmp(tag[i], "FractureOutOfPlaneExtent")==0) {*((double *)addr[i]) = NAN; continue;} /* not given: refused in init() only if a 1D/2D material uses tensile flaws */
 #endif
 #ifdef DM_HEATING
                 if(strcmp("DM_AnnihilationSigmaV_over_mChi",tag[i])==0) {*((double *)addr[i])=0; printf("Tag %s (%s) not set in parameter file: defaulting to 0 (annihilation channel disabled) \n",tag[i],alternate_tag[i]); continue;}
@@ -2923,9 +3571,9 @@ void read_parameter_file(char *fname)
         ChimesGlobalVars.reionisation_redshift = (ChimesFloat) z_reion_buf;
     }
     MPI_Bcast(&ChimesGlobalVars, sizeof(struct globalVariables), MPI_BYTE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(&ChimesDataPath, 256 * sizeof(char), MPI_BYTE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(&ChimesEqAbundanceTable, 196 * sizeof(char), MPI_BYTE, 0, MPI_COMM_WORLD);
-    MPI_Bcast(&ChimesPhotoIonTable, 196 * sizeof(char), MPI_BYTE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&ChimesDataPath, sizeof(ChimesDataPath), MPI_BYTE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&ChimesEqAbundanceTable, sizeof(ChimesEqAbundanceTable), MPI_BYTE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(&ChimesPhotoIonTable, sizeof(ChimesPhotoIonTable), MPI_BYTE, 0, MPI_COMM_WORLD);
     MPI_Bcast(&chimes_rad_field_norm_factor, sizeof(double), MPI_BYTE, 0, MPI_COMM_WORLD);
     MPI_Bcast(&shielding_length_factor, sizeof(double), MPI_BYTE, 0, MPI_COMM_WORLD);
     MPI_Bcast(&cr_rate, sizeof(double), MPI_BYTE, 0, MPI_COMM_WORLD);
@@ -2976,6 +3624,10 @@ void read_parameter_file(char *fname)
 
     All.CourantFac = 0.4;
     All.ErrTolIntAccuracy = 0.02;
+#ifdef GENERAL_RELATIVITY /* the more conservative defaults of Lupi (2023) */
+    All.CourantFac = 0.2;
+    All.ErrTolIntAccuracy = 0.01;
+#endif
     All.ErrTolTheta = 0.7;
     All.ErrTolForceAcc = 0.0025;
     All.MaxRMSDisplacementFac = 0.25;
@@ -3059,7 +3711,7 @@ void read_parameter_file(char *fname)
     if(All.MaxNumNgbDeviation > 0.05) {All.MaxNumNgbDeviation = 0.05;}
 #endif
     
-#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(SINK_WIND_SPAWN)
+#if defined(MAGNETIC) || defined(HYDRO_MESHLESS_FINITE_VOLUME) || defined(SINK_WIND_SPAWN) || defined(GENERAL_RELATIVITY)
     if(All.CourantFac > 0.2) {All.CourantFac = 0.2;}
     /* (PFH) safety factor needed for MHD calc, because people keep using the same CFac as hydro! */
 #endif
@@ -3069,14 +3721,17 @@ void read_parameter_file(char *fname)
 #endif
 
     /* now we're going to do a bunch of checks */
-    if(All.MaxMemSize > safe_memorypertask)
-    {
-        if(ThisTask==0) {printf("WARNING: MaxMemSize (Max_Memory_Per_MPI_Task_in_MB=%d) is currently set to a larger value than the maximum safe amount of memory recommended per task, given by pinging the system for allocatable memory and dividing it among the tasks per node (=%g MB). Depending on the details of your node and core configuration and memory use, this may work, but it is not safe, and can crash if too many processes on a node try to use their full memory at once.\n",All.MaxMemSize,safe_memorypertask); fflush(stdout);}
-    }
+    /* The working memory pool is checked against what this machine can give a task in
+       gizmo_size_memory_arena(), which runs after this and sees the size whether it came from here
+       or was worked out from the run itself. Checking it here as well would miss the second case
+       and say it twice in the first. */
     if((All.ErrTolIntAccuracy<=0)||(All.ErrTolIntAccuracy>0.05))
     {
         if(ThisTask==0) {printf("ErrTolIntAccuracy must be >0 and <0.05 to ensure stability \n");} endrun(1);
     }
+#ifdef SUBFIND_HBT
+    hbt_check_parameters();
+#endif
     if((All.ErrTolTheta<=0.1)||(All.ErrTolTheta>=0.9))
     {
         if(ThisTask==0) {printf("ErrTolTheta must be >0.1 and <0.9 to ensure stability \n");} endrun(1);
@@ -3085,13 +3740,40 @@ void read_parameter_file(char *fname)
     {
         if(ThisTask==0) {printf("CourantFac must be >0 and <0.5 to ensure stability \n");} endrun(1);
     }
+    if(All.NeighborLoopModeBThresholdSum < -1)
+    {
+        if(ThisTask==0) {printf("NeighborLoopModeBThresholdSum must be >= -1 (-1 = unset/use per-loop defaults, 0 = disable Mode B on adaptive paths, positive = threshold)\n");} endrun(1);
+    }
+    if(All.NeighborLoopModeBThresholdMax < -1)
+    {
+        if(ThisTask==0) {printf("NeighborLoopModeBThresholdMax must be >= -1 (-1 = unset/use per-loop defaults, 0 = disable Mode B on adaptive paths, positive = threshold)\n");} endrun(1);
+    }
+    if(All.NeighborLoopModeDThresholdSum < -1 || All.NeighborLoopModeDThresholdMax < -1)
+    {
+        if(ThisTask==0) {printf("NeighborLoopModeDThresholdSum and NeighborLoopModeDThresholdMax must be >= -1 (-1 = unset, 0 = no bound beyond the fewest actives one device batch holds, positive = lower bound on the summed / per-rank-max active count)\n");} endrun(1);
+    }
+    gizmo_nlr_report_dispatch_thresholds();
+    if(All.GPUElementOffloadMinCount < -1 || All.GPUTreeOffloadMinCount < -1 || All.GPUParticleLoopOffloadMinCount < -1 ||
+       All.GPUDriftOffloadMinCount < -1 || All.GPUTreeWalkOffloadMinCount < -1 || All.GravityHostWalkBelowActive < -1)
+    {
+        if(ThisTask==0) {printf("GPUElementOffloadMinCount, GPUTreeOffloadMinCount, GPUParticleLoopOffloadMinCount, GPUDriftOffloadMinCount, GPUTreeWalkOffloadMinCount and GravityHostWalkBelowActive must be >= -1 (-1 = unset, 0 = the device whenever there is any work, positive = the rank-local count from which the work moves to the device)\n");} endrun(1);
+    }
+    if(All.HostThreadMinCount < -1)
+    {
+        if(ThisTask==0) {printf("HostThreadMinCount must be >= -1 (-1 = unset, 0 = host loops threaded whenever there is any work, positive = the rank-local count from which they run on all OpenMP threads)\n");} endrun(1);
+    }
+    if(All.TreeUpdateFullSweep_ActiveFraction < 0)
+    {
+        if(ThisTask==0) {printf("TreeUpdateFullSweep_ActiveFraction must be >= 0 (0 = the device tree update always drifts every node; larger = it brings current only the kicked chains when the rank-local update fraction is below this)\n");} endrun(1);
+    }
+    if(All.TreeUpdateHostBelowActive < 0)
+    {
+        if(ThisTask==0) {printf("TreeUpdateHostBelowActive must be >= 0 (0 = no count-based host routing, positive = rank-local force-update count below which the host tree update is used)\n");} endrun(1);
+    }
+    gizmo_gpu_offload_report();
     if((All.ErrTolForceAcc<=0)||(All.ErrTolForceAcc>=0.01))
     {
         if(ThisTask==0) {printf("ErrTolForceAcc must be >0 and <0.01 to ensure stability \n");} endrun(1);
-    }
-    if(All.LETAllocFactor <= 0)
-    {
-        if(ThisTask==0) {printf("LETAllocFactor must be >0 in GPU builds: the legacy gravity export fallback is retired, so LET cannot be disabled. Use the default 1.0 or increase this value if LET unpack overflows.\n");} endrun(1);
     }
     if((All.MaxRMSDisplacementFac<=0)||(All.MaxRMSDisplacementFac>0.25))
     {
@@ -3162,16 +3844,9 @@ void read_parameter_file(char *fname)
 #endif
 
 
-    for(pnum = 0; All.NumFilesWrittenInParallel > (1 << pnum); pnum++);
-
-    if(All.NumFilesWrittenInParallel != (1 << pnum))
+    if(All.NumFilesWrittenInParallel < 1 || All.NumFilesWrittenInParallel > NTask)
     {
-        if(ThisTask == 0) {printf("NumFilesWrittenInParallel MUST be a power of 2\n");} endrun(1);
-    }
-
-    if(All.NumFilesWrittenInParallel > NTask)
-    {
-        if(ThisTask == 0) {printf("NumFilesWrittenInParallel MUST be smaller than number of processors\n");} endrun(1);
+        if(ThisTask == 0) {printf("NumFilesWrittenInParallel must be at least 1 and no larger than the number of MPI ranks (%d)\n", NTask);} endrun(1);
     }
 
 #if defined(BOX_LONG_X) ||  defined(BOX_LONG_Y) || defined(BOX_LONG_Z)
@@ -3209,7 +3884,7 @@ void read_parameter_file(char *fname)
 int read_agetracerlist(char *fname)
 {
     FILE *fd; int count,i=0; char buf[512]; double age_bin;
-    if(!(fd = fopen(fname, "r"))) {printf("can't read age tracer list in file '%s'\n", fname); return 1;}
+    if(!(fd = fopen(fname, "r"))) {printf("can't read enrichment-age-tracer list in file '%s'\n", fname); return 1;}
     while(1)
     {
       if(fgets(buf, 500, fd) != buf) {break;}
@@ -3218,7 +3893,7 @@ int read_agetracerlist(char *fname)
       {
           if(i >= NUM_AGE_TRACERS+1)
           {
-              PRINT_WARNING("Too many entries in age tracer list. You should increase NUM_AGE_TRACERS=%d",(int)NUM_AGE_TRACERS);
+              PRINT_WARNING("Too many entries in enrichment-age-tracer list. You should increase NUM_AGE_TRACERS=%d",(int)NUM_AGE_TRACERS);
               endrun(314);
               break;
           }
@@ -3226,9 +3901,9 @@ int read_agetracerlist(char *fname)
           i++;
       }
     }
-    if(i < NUM_AGE_TRACERS+1) {PRINT_WARNING("Not enough entries in age tracer list. Found %d entries, but we need %d\n", i, NUM_AGE_TRACERS+1); endrun(314);}
+    if(i < NUM_AGE_TRACERS+1) {PRINT_WARNING("Not enough entries in enrichment-age-tracer list. Found %d entries, but we need %d\n", i, NUM_AGE_TRACERS+1); endrun(314);}
     fclose(fd);
-    if(ThisTask==0) {printf("Read age tracer bin set. Found %d age tracer bin edges in age tracer list.\n", i); fflush(stdout);}
+    if(ThisTask==0) {printf("Read enrichment-age-tracer bin set. Found %d age bin edges in age list.\n", i); fflush(stdout);}
     return 0;
 }
 #endif
@@ -3322,12 +3997,17 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
 #endif
 #ifdef TURB_DRIVING
       StTPrev /= 2;
+      StTUpdatedAt /= 2;
 #endif
+      if(All.HighestActiveTimeBin > 0) {All.HighestActiveTimeBin--;} /* every occupied bin moves down by one below */
+      if(All.HighestOccupiedTimeBin > 0) {All.HighestOccupiedTimeBin--;}
 
     for(i = 0; i < NumPart; i++)
 	{
         P[i].Ti_begstep /= 2;
         P[i].Ti_current /= 2;
+        P[i].dt_step /= 2;
+        if(P[i].wakeup > 0 && wakeup_timebin_from_flag(P[i].wakeup) > 0) {P[i].wakeup = wakeup_flag_from_timebin(wakeup_timebin_from_flag(P[i].wakeup) - 1);} /* a pending request names its waker's bin, which moves down with the others */
         if(P[i].TimeBin > 0)
 	    {
 	      P[i].TimeBin--;
@@ -3335,5 +4015,10 @@ void readjust_timebase(double TimeMax_old, double TimeMax_new)
 	    }
 	}
   }
+  /* The flags restored from the restart files mark the bins synchronised now in the OLD bin numbering, and the resume
+     builds its first active list from them before any sync point recomputes them: with the particles' bins lowered,
+     particles in the middle of a step would be treated as active. Recompute them in the new numbering, by the same rule
+     find_next_sync_point_and_drift uses. */
+  for(i = 1, TimeBinActive[0] = 1; i < TIMEBINS; i++) {TimeBinActive[i] = ((All.Ti_Current % GET_INTEGERTIME_FROM_TIMEBIN(i)) == 0) ? 1 : 0;}
   All.TimeMax = TimeMax_new;
 }

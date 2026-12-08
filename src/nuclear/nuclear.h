@@ -12,7 +12,9 @@
 
 #ifdef NUCLEAR_NETWORK
 
+#ifndef GIZMO_config_H
 #include "../GIZMO_config.h"
+#endif
 #include "../declarations/allvars.h"
 
 #ifndef NUCLEAR_NETWORK_NSPECIES
@@ -49,7 +51,7 @@ enum nuclear_species_aprox13 {
  * respective address spaces. Namespace-scope `__device__ static constexpr`
  * arrays cannot be safely read by the host instance of a __host__ __device__
  * inline function (#20091-D); function-local constexpr removes that
- * ambiguity. See feedback_gpu §B.4b + codex 2026-05-21 Phase C review. */
+ * ambiguity. */
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
@@ -124,10 +126,17 @@ void InitNuclearNetwork(void);
    Called each timestep from core/run.cc. */
 void nuclear_parent_routine(void);
 
-/* Pure function: evaluate the nuclear network for a single particle.
-   No global state access — only reads from the const rate tables and
-   the input struct. Thread-safe, GPU-kernel-safe. */
-KOKKOS_FUNCTION int CallNuclearNetwork(const struct nuclear_input *in, struct nuclear_output *out);
+/* Evaluate the nuclear network for a single particle. The built-in solver has no
+   global state: it only reads the const rate tables and the input struct, so it is
+   thread-safe and callable in device kernels. The external solvers are host libraries:
+   their builds call this from the host only, and SkyNet's one shared network is
+   serialised by a mutex in its wrapper. */
+#if !defined(NUCLEAR_NETWORK_SOLVER) || (NUCLEAR_NETWORK_SOLVER == 0)
+#define NUCLEAR_NETWORK_CALLABLE KOKKOS_FUNCTION
+#else
+#define NUCLEAR_NETWORK_CALLABLE
+#endif
+NUCLEAR_NETWORK_CALLABLE int CallNuclearNetwork(const struct nuclear_input *in, struct nuclear_output *out);
 
 /* Update Ye and Abar in compact cell data from network output.
    Called per-particle after CallNuclearNetwork in the dispatch loop. */
@@ -142,16 +151,11 @@ KOKKOS_FUNCTION void nuclear_fixup_mass_fractions(int j, struct particle_data *p
 /* Ye/Abar computation from mass fractions — used by all solvers */
 KOKKOS_FUNCTION void nuclear_compute_ye_abar(const double X[NUM_NUCLEAR_SPECIES], double *Ye_out, double *Abar_out);
 
-#ifdef NUCLEAR_NETWORK_NEUTRINOS
-/* Neutrino emission estimate from thermal processes (pair, plasmon). Pure function. */
-KOKKOS_FUNCTION void nuclear_neutrino_emission(double rho_cgs, double T9, double Ye,
-                               double nu_lum[3], double nu_emean[3]);
-/* Neutrino opacity for RT bands */
-double nuclear_neutrino_opacity(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
-double nuclear_neutrino_absorb_frac(int i, int k_freq, struct particle_data *pp, struct gas_cell_data *cell);
-/* Ye feedback from neutrino absorption after RT kick */
-void nuclear_neutrino_ye_feedback(int i, double dt_code, struct particle_data *pp, struct gas_cell_data *cell);
-#endif
+/* The neutrino routines (emission, opacity, absorbed fraction, Ye feedback) are
+   defined inline in nuclear_physics_functions.h so they are callable from device
+   code; include that header to use them. No prototypes here — a declaration
+   visible without the definition would make the compiler emit an external device
+   call that has no device-side symbol to resolve against. */
 
 /* ---------------------------------------------------------------------------
    Solver-specific entry points (dispatched by CallNuclearNetwork)

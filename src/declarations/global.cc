@@ -49,7 +49,7 @@ void compute_global_quantities_of_system(void)
         sys.EnergyPotComp[P[i].Type] += 0.5 * P[i].Mass * P[i].Potential / a1;
 #endif
         integertime dt_integerstep = P[i].integertime_step();
-        dt_entr = dt_hydrokick = (All.Ti_Current - (P[i].Ti_begstep + dt_integerstep / 2)) * unit_integertime_in_physical(i);
+        dt_entr = dt_hydrokick = (All.Ti_Current - (P[i].Ti_begstep + dt_integerstep / 2)) * unit_integertime_in_physical(i, P);
         dt_gravkick = get_gravkick_factor((P[i].Ti_begstep + dt_integerstep / 2), All.Ti_Current, i, 0);
 
         vel = P[i].Vel + P[i].GravAccel * dt_gravkick;
@@ -61,18 +61,38 @@ void compute_global_quantities_of_system(void)
         vel += P[i].GravPM * dt_gravkick_pm;
 #endif
         
+#ifdef GENERAL_RELATIVITY
+        if(P[i].Type == 0)
+        {
+            /* GR: the kinetic energy m h (W - 1), with m the conserved rest mass and W the Lorentz factor seen by the Eulerian observer:
+               the relativistic kinetic energy of the flow including the enthalpy it carries, which tends to (1/2) m v^2 for slow flows and is
+               m (W - 1) for a test particle */
+            const struct gr_metric *gr = &(CellP[i].gr);
+            double h = 1 + CellP[i].InternalEnergy + CellP[i].Pressure/gr_get_primitive_density(CellP[i].Density, P[i].Vel, gr, gr->limiter);
+            Vec3<double> vphys = Vphys(P[i].Vel, gr);
+            double W = lorentz_factor(gr->gamma, vphys, gr->limiter), v2 = gr->gamma.quad(vphys);
+            sys.EnergyKinComp[P[i].Type] += P[i].Mass * h * (W*W*v2/(W + 1.)); /* W - 1 = W^2 v^2/(W + 1), without the cancellation for slow flows */
+        }
+        else
+#endif
         sys.EnergyKinComp[P[i].Type] += 0.5 * P[i].Mass * vel.norm_sq() / a2;
         if(P[i].Type == 0) {egyspec = entr; sys.EnergyIntComp[0] += P[i].Mass * egyspec;}
         
+        /* Both of the quantities below are measured from the origin, so they are reported in the
+           frame the initial conditions were written in, as the snapshots are: otherwise the centre
+           of mass would move with the frame and the angular momentum would be taken about a
+           different point after every shift. */
+        Vec3<double> pos_reported = gizmo_reported_position(P[i].Pos);
+
         for(j = 0; j < 3; j++)
         {
             sys.MomentumComp[P[i].Type][j] += P[i].Mass * vel[j];
-            sys.CenterOfMassComp[P[i].Type][j] += P[i].Mass * P[i].Pos[j];
+            sys.CenterOfMassComp[P[i].Type][j] += P[i].Mass * pos_reported[j];
         }
-        
-        sys.AngMomentumComp[P[i].Type][0] += P[i].Mass * (P[i].Pos[1] * vel[2] - P[i].Pos[2] * vel[1]);
-        sys.AngMomentumComp[P[i].Type][1] += P[i].Mass * (P[i].Pos[2] * vel[0] - P[i].Pos[0] * vel[2]);
-        sys.AngMomentumComp[P[i].Type][2] += P[i].Mass * (P[i].Pos[0] * vel[1] - P[i].Pos[1] * vel[0]);
+
+        sys.AngMomentumComp[P[i].Type][0] += P[i].Mass * (pos_reported[1] * vel[2] - pos_reported[2] * vel[1]);
+        sys.AngMomentumComp[P[i].Type][1] += P[i].Mass * (pos_reported[2] * vel[0] - pos_reported[0] * vel[2]);
+        sys.AngMomentumComp[P[i].Type][2] += P[i].Mass * (pos_reported[0] * vel[1] - pos_reported[1] * vel[0]);
     }
   
   /* some the stuff over all processors */
@@ -156,6 +176,41 @@ int is_particle_a_special_zoom_target(int i)
     if(P[i].Type == 3) {return 1;}
 #endif
     return 0;
+}
+#endif
+
+
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
+/* Producer for the tag-derived nuclear-zoom anchor: computes the refinement-region center from the
+   set of IC-tagged particles (P[i].Refinement_Flag==1) and writes it into slot 0 of the SSOT array
+   All.SpecialParticle_Position_ForRefinement, which every downstream consumer (merge/split mass
+   targeting, gravity boundaries, RT source placement, sink machinery) already reads. This REPLACES
+   the Type-3 special-particle producer for slot 0; all consumers are unchanged. Called once per
+   timestep from find_timesteps(). Mode 1 (default) = mass-weighted COM of all tagged particles;
+   mode 2 = position of the single densest tagged gas cell. All ranks call it (global reduction);
+   every rank ends with an identical slot-0 value. */
+void update_tag_anchor_refinement_center(void)
+{
+    int i, k;
+#if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR == 2)
+    /* lock onto the single densest tagged gas cell (Type 0) */
+    struct {double dens; int rank;} local_max, global_max;
+    local_max.dens = -MAX_REAL_NUMBER; local_max.rank = ThisTask;
+    double best_pos_local[3]={0,0,0};
+    for(i=0; i<NumPart; i++) {if(P[i].Refinement_Flag==1 && P[i].Type==0 && P[i].Mass>0) {if(CellP[i].Density > local_max.dens) {local_max.dens = CellP[i].Density; best_pos_local[0]=P[i].Pos[0]; best_pos_local[1]=P[i].Pos[1]; best_pos_local[2]=P[i].Pos[2];}}}
+    MPI_Allreduce(&local_max, &global_max, 1, MPI_DOUBLE_INT, MPI_MAXLOC, MPI_COMM_WORLD); /* find rank holding the global densest tagged cell */
+    double best_pos_global[3]={0,0,0};
+    if(ThisTask == global_max.rank) {for(k=0;k<3;k++) {best_pos_global[k]=best_pos_local[k];}}
+    MPI_Bcast(best_pos_global, 3, MPI_DOUBLE, global_max.rank, MPI_COMM_WORLD); /* broadcast its position to all ranks */
+    if(global_max.dens > -MAX_REAL_NUMBER/2.) {All.SpecialParticle_Position_ForRefinement[0] = {best_pos_global[0], best_pos_global[1], best_pos_global[2]};} /* only update if at least one tagged cell exists */
+#else
+    /* mass-weighted center of mass of all tagged particles */
+    double sum_m_local=0, sum_mx_local[3]={0,0,0}, sum_m_global=0, sum_mx_global[3]={0,0,0};
+    for(i=0; i<NumPart; i++) {if(P[i].Refinement_Flag==1 && P[i].Mass>0) {sum_m_local += P[i].Mass; for(k=0;k<3;k++) {sum_mx_local[k] += P[i].Mass * P[i].Pos[k];}}}
+    MPI_Allreduce(&sum_m_local, &sum_m_global, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    MPI_Allreduce(sum_mx_local, sum_mx_global, 3, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+    if(sum_m_global > 0) {All.SpecialParticle_Position_ForRefinement[0] = {sum_mx_global[0] / sum_m_global, sum_mx_global[1] / sum_m_global, sum_mx_global[2] / sum_m_global};} /* only update if any tagged particles exist */
+#endif
 }
 #endif
 

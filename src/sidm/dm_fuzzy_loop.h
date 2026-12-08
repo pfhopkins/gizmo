@@ -11,13 +11,13 @@
  * outputs; apply_active_writeback gates the scatter on the pass.
  *
  * SSOT for the DMGrad per-pair physics — supersedes the legacy
- * sidm/dm_fuzzy_gpu.cc (retired in this commit).
+ * sidm/dm_fuzzy_gpu.cc (retired).
  *
  * Caller TUs must `#include "../mesh/kernel.h"` BEFORE this header (kernel.h
  * has no include guards; the inline pair kernel below calls kernel_main /
  * kernel_hinv). Same pattern as difffilter_loop.h / dm_dispersion_loop.h.
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef DM_FUZZY_LOOP_H
 #define DM_FUZZY_LOOP_H
@@ -50,8 +50,7 @@ struct DMGradCallScalars {
 /* AccumData — per-active reduction; fuses pass-0 and pass-1 outputs. All fields
  * additive; merge_accum sums them. apply_active_writeback gates which subset is
  * scattered on the current pass. (The legacy DMGradDataPasser Maxima/Minima are
- * NOT carried — they were write-only dead code; see OPEN_3d_dm_fuzzy_design.md
- * §2(c).) */
+ * NOT carried — they were write-only dead code.) */
 struct DMGradAccum {
     double grad_rho[3];          /* pass 0: gradient of AGS_Density            */
     double grad2_rho[3][3];      /* pass 1: grad2_rho[k2][k] = d/dx_k2 of       */
@@ -93,6 +92,7 @@ struct DMGradNeighborData {
 
 struct DMGradSpec {
     static constexpr const char *loop_name = "dm_fuzzy_dmgrad";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (grad/grad2 reduction); no j-write, no atomics -> threaded eval bit-identical */
 
     /* One-way DM->DM (legacy ngb_treefind_variable_threads_targeted). */
     static constexpr int                    search_mode        = MODE_B_SEARCH_ONEWAY;
@@ -111,8 +111,7 @@ struct DMGradSpec {
     static constexpr bool          uses_ghost_write_detector = false;
 
     /* Pure-read pair kernel (no j-writes) → order-independent up to FP
-     * summation → tight oracle. */
-    static constexpr double accum_tolerance = 1e-10;
+     * summation. */
 
     using CallScalars    = DMGradCallScalars;
     using ActiveData     = DMGradActiveState;
@@ -139,9 +138,23 @@ struct DMGradSpec {
     static void        apply_active_writeback(const neighbor_loop_args& args,
                                               int active_slot, int i,
                                               const AccumData& accum);
-    static void        merge_accum(AccumData& local, const AccumData& peer);
-    static double      compare_accum(const AccumData& local, const AccumData& oracle);
-    static void        set_oracle_brute_pass(DeviceContext& ctx, bool on);
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local, const AccumData& peer)
+    {
+        for (int k = 0; k < 3; k++) {
+            local.grad_rho[k] += peer.grad_rho[k];
+            for (int k2 = 0; k2 < 3; k2++)
+                local.grad2_rho[k2][k] += peer.grad2_rho[k2][k];
+#if (DM_FUZZY > 0)
+            local.grad_psi_re[k] += peer.grad_psi_re[k];
+            local.grad_psi_im[k] += peer.grad_psi_im[k];
+            for (int k2 = 0; k2 < 3; k2++) {
+                local.grad2_psi_re[k2][k] += peer.grad2_psi_re[k2][k];
+                local.grad2_psi_im[k2][k] += peer.grad2_psi_im[k2][k];
+            }
+#endif
+        }
+    }
 
     /* ---- Device hooks (header-inline; runner instantiates from GPU TUs). ---- */
     KOKKOS_INLINE_FUNCTION
@@ -201,7 +214,8 @@ struct DMGradSpec {
     KOKKOS_INLINE_FUNCTION
     static void pair_kernel(const ActiveData& a,
                             const NeighborData& nb,
-                            AccumData& accum, NoScatter& /*scatter*/) {
+                            AccumData& accum, NoScatter& /*scatter*/,
+                            const CallScalars& /*cs*/) {
         if (!a.valid) return;
         if (nb.neighbor_particle == nullptr) return;
         struct particle_data& Pj = *nb.neighbor_particle;

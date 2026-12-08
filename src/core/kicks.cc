@@ -5,9 +5,18 @@
 #include <math.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "timestep_functions.h" /* apply_special_boundary_conditions_P */
+#ifdef GENERAL_RELATIVITY
+#include "../gr/gr_kick_functions.h" /* gr_kick_impl */
+#endif
 #include "../system/gpu_particles_arena.h"
+#include "../mesh/gpu_neighbor_list.h" /* gpu_sidx_notify_owned_changed */
+#include <vector>
 #ifdef CBE_INTEGRATOR
 #include "../sidm/sidm_gpu_decls.h"
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+#include "../hydro/nonideal_mhd_functions.h"
 #endif
 
 /*!
@@ -40,7 +49,12 @@ void do_first_halfstep_kick(void)
     }
 #endif
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) private(ti_step, tstart, tend)
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
+#else
+    const int kick_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
+#endif
+#pragma omp parallel for schedule(dynamic, kick_chunk) private(ti_step, tstart, tend)
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     /* as currently written with some revisions to MFV methods, should only update on active timesteps */
@@ -71,7 +85,7 @@ void do_first_halfstep_kick(void)
             int ii = ActiveParticleList[_a];
             if(P[ii].Mass > 0 && CBE_INTEGRATOR_DOES_TYPE(P[ii].Type)) {
                 cbe_active[k] = ii;
-                cbe_dt[k] = (double)(P[ii].integertime_step()/2) * unit_integertime_in_physical(ii);
+                cbe_dt[k] = (double)(P[ii].integertime_step()/2) * unit_integertime_in_physical(ii, P);
                 k++;
             }
         }
@@ -102,7 +116,7 @@ void do_second_halfstep_kick(void)
             int ii = ActiveParticleList[_a];
             if(P[ii].Mass > 0 && CBE_INTEGRATOR_DOES_TYPE(P[ii].Type)) {
                 cbe_active[k] = ii;
-                cbe_dt[k] = (double)(P[ii].integertime_step()/2) * unit_integertime_in_physical(ii);
+                cbe_dt[k] = (double)(P[ii].integertime_step()/2) * unit_integertime_in_physical(ii, P);
                 k++;
             }
         }
@@ -120,7 +134,12 @@ void do_second_halfstep_kick(void)
     }
 #endif
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) private(ti_step, tstart, tend)
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    const int kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
+#else
+    const int kick_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
+#endif
+#pragma omp parallel for schedule(dynamic, kick_chunk) private(ti_step, tstart, tend)
 #endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     for(i = 0; i < NumPart; i++)
@@ -156,29 +175,23 @@ void do_second_halfstep_kick(void)
 #ifdef TURB_DRIVING
     do_turb_driving_step_second_half();
 #endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+    eos_limits_count_cell_updates();
+#endif
     gpu_particles_arena_invalidate(); /* host Vel/Entropy kicked; arena stale */
 }
 
 #ifdef HERMITE_INTEGRATION
-int eligible_for_hermite(int i)
+/* The Hermite predictor and corrector write positions outside a drift (in parallel loops); the device leaf
+ * mirror is told afterwards, on one thread, about every particle they may have moved. */
+static void mark_hermite_positions_written(void)
 {
-    if(!(HERMITE_INTEGRATION & (1<<P[i].Type))) {return 0;} // hermite flag said to not include these types
-#if defined(CBE_INTEGRATOR)
-    if(CBE_INTEGRATOR_DOES_TYPE(P[i].Type)) {return 0;} // CBE moment particles: not compatible with Hermite
-#elif defined(DM_FUZZY)
-    if(P[i].Type==1) {return 0;} // fuzzy-DM: not compatible with Hermite
-#endif
-#if defined(GRAIN_FLUID)
-    if((1 << P[i].Type) & (GRAIN_PTYPES)) {return 0;} // not compatible with these flags for these types
-#endif
-#if defined(SINK_PARTICLES) || defined(GALSF)
-    if(P[i].StellarAge >= DMAX(All.Time - 2*(get_particle_timestep_in_physical(i)*All.cf_hubble_a), 0)) {return 0;} // if we were literally born yesterday then let things settle down a bit with the less-accurate, but more-robust regular integration
-    if(P[i].AccretedThisTimestep) {return 0;}
-#endif
-#if (SINGLE_STAR_TIMESTEPPING > 0)
-    if(P[i].SuperTimestepFlag >= 2) {return 0;}
-#endif   
-    return 1;
+    std::vector<int> moved;
+    for(int _apl = 0; _apl < (int)ActiveParticleList.size(); _apl++) {
+        const int i = ActiveParticleList[_apl];
+        if(eligible_for_hermite(i, P) && P[i].Mass > 0) {moved.push_back(i);}
+    }
+    gizmo_mark_position_dirty_indices(moved.data(), (int)moved.size());
 }
 
 // Initial "prediction" step of Hermite integration, performed after the initial force evaluation 
@@ -187,11 +200,12 @@ void do_hermite_prediction(void)
 {
     int i; integertime ti_step, tstart=0, tend=0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) private(ti_step, tstart, tend)
+    const int hermite_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
+#pragma omp parallel for schedule(dynamic, hermite_chunk) private(ti_step, tstart, tend)
 #endif
     for (int _apl = 0; _apl < (int)ActiveParticleList.size(); _apl++) {
         int i = ActiveParticleList[_apl];
-	if(eligible_for_hermite(i)) { /* check if we're actually eligible */
+	if(eligible_for_hermite(i, P)) { /* check if we're actually eligible */
 	    if(P[i].Mass > 0) { /* skip massless particles scheduled for deletion */
 		ti_step = P[i].integertime_step();
 		tstart = P[i].Ti_begstep;    /* beginning of step */
@@ -208,18 +222,22 @@ void do_hermite_prediction(void)
             P[i].Pos = P[i].OldPos + (P[i].OldVel + (P[i].Hermite_OldAcc + P[i].OldJerk * (dt_grav/3)) * (dt_grav/2)) * dt_grav;
             P[i].Vel = P[i].OldVel + (P[i].Hermite_OldAcc + P[i].OldJerk * (dt_grav/2)) * dt_grav;
 		}}} // for (int _apl : ActiveParticleList)
+    mark_hermite_positions_written();
 }
 
 void do_hermite_correction(void) // corrector step
 {
     int i; integertime ti_step, tstart=0, tend=0;
+    int gas_corrected = 0; /* the corrector writes positions, which the kept gas neighbour index must see */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) private(ti_step, tstart, tend)
+    const int hermite_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
+#pragma omp parallel for schedule(dynamic, hermite_chunk) private(ti_step, tstart, tend) reduction(+:gas_corrected)
 #endif
     for (int _apl = 0; _apl < (int)ActiveParticleList.size(); _apl++) {
         int i = ActiveParticleList[_apl];
-	if(eligible_for_hermite(i)){
+	if(eligible_for_hermite(i, P)){
                 if(P[i].Mass > 0) {
+                    if(P[i].Type == 0) {gas_corrected++;}
                     ti_step = P[i].integertime_step();
                     tstart = P[i].Ti_begstep;    /* beginning of step */
                     tend = P[i].Ti_begstep + ti_step;    /* end of step */
@@ -235,6 +253,8 @@ void do_hermite_correction(void) // corrector step
                     }
 #endif
 		}}} //     for (int _apl : ActiveParticleList)
+    mark_hermite_positions_written();
+    if(gas_corrected > 0) {gpu_sidx_notify_owned_changed();}
 }
 #endif // HERMITE_INTEGRATION
 
@@ -245,7 +265,8 @@ void apply_long_range_kick(integertime tstart, integertime tend)
     int i;
     double dt_gravkick = get_gravkick_factor(tstart, tend, -1, 0);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic)
+    const int pm_kick_chunk = gizmo_omp_particle_chunk((long long) NumPart);
+#pragma omp parallel for schedule(dynamic, pm_kick_chunk)
 #endif
     for(i = 0; i < NumPart; i++)
     {
@@ -275,7 +296,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
             double dMass=0; // fraction of delta_conserved to couple per kick step (each 'kick' is 1/2-timestep) // double dv[3], v_old[3], dMass, ent_old=0, d_inc = 0.5;
             if(mode != 0) // update the --conserved-- variables of each particle //
             {
-                dMass = ((tend - tstart) * unit_integertime_in_physical(i)) * CellP[i].DtMass; if(dMass * CellP[i].dMass < 0) {dMass = 0;} // slope-limit: no opposite reconstruction! //
+                dMass = ((tend - tstart) * unit_integertime_in_physical(i, P)) * CellP[i].DtMass; if(dMass * CellP[i].dMass < 0) {dMass = 0;} // slope-limit: no opposite reconstruction! //
                 if((fabs(dMass) > fabs(CellP[i].dMass))) {dMass = CellP[i].dMass;} // try to get close to what the time-integration scheme would give //
                 CellP[i].dMass -= dMass;
             } else {dMass = CellP[i].dMass;}
@@ -283,6 +304,9 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 
             /* load and update the particle masses : particle mass update here, from hydro fluxes */
             mass_old = CellP[i].MassTrue; mass_pred = P[i].Mass; mass_new = mass_old + dMass; CellP[i].MassTrue = mass_new; // UNITS: remember all time derivatives (DtX, dX) are in -physical- units; as are mass, entropy/internal energy, but -not- velocity //
+#ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
+            if(mass_old > 0 && mass_new > 0 && CellP[i].Density_ExplicitInt > 0) {CellP[i].Density_ExplicitInt *= mass_new / mass_old;} /* the integrated density follows -rho div(v) below; the mass a cell exchanges here changes its density at fixed volume */
+#endif
             /* double e_old = mass_old * CellP[i].InternalEnergy; for(j = 0; j< 3; j++) e_old += 0.5*mass_old * (P[i].Vel[j]/All.cf_atime)*(P[i].Vel[j]/All.cf_atime); // physical //
             for(j = 0; j < 3; j++) // momentum-space-kick
             {
@@ -302,7 +326,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
     if(TimeBinActive[P[i].TimeBin])
     {
         /* get the timestep (physical units for dt_entr and dt_hydrokick) */
-        dt_entr = dt_hydrokick = (tend - tstart) * unit_integertime_in_physical(i);
+        dt_entr = dt_hydrokick = (tend - tstart) * unit_integertime_in_physical(i, P);
         dt_gravkick = get_gravkick_factor(tstart, tend, i, 0);
         
         if(P[i].Type==0)
@@ -313,16 +337,39 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
             grav_acc += P[i].GravPM * All.cf_a2inv;
 #endif
 
+#ifdef GENERAL_RELATIVITY
+            {
+                /* GR: update the conserved variables (fluxes from the hydro loop + metric source terms) and convert the result back into
+                   rates of change of the primitive velocity and specific internal energy (HydroAccel, DtInternalEnergy), applied below */
+                /* the masses before and after this half-kick are those of the mass update above (MFV: MassTrue before and after the
+                   limited dMass; MFM: P.Mass), so that D = mass/V in the inversion is the mass the cell actually has, whatever the limiter
+                   or the remainder of dMass do) */
+                gr_kick_impl(i, dt_hydrokick, mass_old, mass_new, mode, P, CellP);
+            }
+#endif
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             /* calculate the contribution to the energy change from the mass fluxes in the gravitation field */
-            dEnt_Gravity += -dot(CellP[i].GravWorkTerm, grav_acc) * All.cf_atime * dt_hydrokick;
+            dEnt_Gravity += dot(CellP[i].GravWorkTerm, grav_acc) * All.cf_atime * dt_hydrokick;
 #endif
+#ifdef GENERAL_RELATIVITY
+            double du_tot = mass_pred/mass_new*CellP[i].DtInternalEnergy * dt_hydrokick + dEnt_Gravity; /* the GR kick rate is defined with this mass_pred/mass_new factor */
+#else
             double du_tot = CellP[i].DtInternalEnergy * dt_hydrokick + dEnt_Gravity;
+#endif
 #if defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
-            if((mode == 1) && (du_tot != 0) && (dt_hydrokick > 0)) { /* if about to consider second-halfstep kick (just after hydro), decide if we need to split this particular cell on this particular timestep, since this un-split solver can lead to energy conservation problems if the mechanical heating is much larger than cooling */
+            if((mode == 1) && (du_tot != 0) && (dt_hydrokick > 0)) { /* if about to consider second-halfstep kick (just after hydro) */
+                CellP[i].CoolingIsOperatorSplitThisTimestep=0; /* default to assume un-split */
+#ifdef EOS_TYPES_DEFAULTGAS_AND_SOLIDS
+                if(eos_branch_of(CellP[i].CompositionType) != EOS_BRANCH_NONE) {CellP[i].CoolingIsOperatorSplitThisTimestep=1;} /* a solid material takes no gas cooling, so its hydro work is applied here, never handed to the cooling solver */
+#endif
+#if 0 /* this is a more sophisticated check to see if we need to split the cooling from the hydro work term, but it is not currently used because it is less accurate for complicated non-trivial chemistry, which we now adopt, and the energy conservation issues were more related to older problems in the code that we have since fixed*/
+                /* decide if we need to split this particular cell on this particular timestep, since this un-split solver can lead to energy conservation problems if the mechanical heating is much larger than cooling; compare the effective heating rate from the hydro work term to a reference cooling time (which is set to a typical cooling time for the cell, based on its density and the current timestep) */
                 CellP[i].CoolingIsOperatorSplitThisTimestep=1; /* default to assume split */
-                double DtInternalEnergyEffCGS = (UNIT_SPECEGY_IN_CGS/UNIT_TIME_IN_CGS) * (PROTONMASS_CGS/HYDROGEN_MASSFRAC) * (du_tot/dt_hydrokick), DtInternalEnergyReference = 1.e-23*CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS; /* define the effective work term in cgs and a reference typical cooling time */
-                if(DtInternalEnergyEffCGS < DtInternalEnergyReference) {CellP[i].CoolingIsOperatorSplitThisTimestep=0;} /* cooling is fast compared to the hydro work term, or the hydro term is negative [cooling], so un-split the operation */
+                double DtInternalEnergyEff = du_tot / dt_hydrokick; double DtInternalEnergyReference = 1.e-20*CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS / ((UNIT_SPECEGY_IN_CGS/UNIT_TIME_IN_CGS) * (PROTONMASS_CGS/HYDROGEN_MASSFRAC)); /* define the effective work term and a reference typical cooling time (converted to code units) */
+                double DtInternalEnergyDyn = DMAX(2.*CellP[i].InternalEnergy / dt_hydrokick, CellP[i].InternalEnergy * fabs(P[i].Particle_DivVel)*All.cf_a2inv); /* define a dynamical time for the cell, based on either the timestep or the divergence of the velocity field */
+                DtInternalEnergyReference = DMAX(DtInternalEnergyReference, DtInternalEnergyDyn); /* use the larger of the two as the reference cooling time */
+                if(DtInternalEnergyEff < DtInternalEnergyReference) {CellP[i].CoolingIsOperatorSplitThisTimestep=0;} /* cooling is fast compared to the hydro work term, or the hydro term is negative [cooling], so un-split the operation */
+#endif
             }
             if(CellP[i].CoolingIsOperatorSplitThisTimestep==0) {du_tot=0;} /* cooling in unsplit, so zero contribution here */
 #endif
@@ -368,7 +415,7 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
                 CellP[i].DtPhi = (1./3.) * (CellP[i].Phi*All.cf_a3inv) * P[i].Particle_DivVel*All.cf_a2inv; // cf_a3inv from mass-based phi-fluxes
 #endif
 #endif
-                if(All.ComovingIntegrationOn) {CellP[i].DtInternalEnergy -= 3*(CellP[i].gamma_eos_value()-1) * CellP[i].InternalEnergyPred * All.cf_hubble_a;}
+                if(All.ComovingIntegrationOn) {CellP[i].DtInternalEnergy -= 3*(CellP[i].Gamma-1) * CellP[i].InternalEnergyPred * All.cf_hubble_a;}
                 dEnt = CellP[i].InternalEnergy + CellP[i].DtInternalEnergy * dt_hydrokick; /* gravity term not included here, as it makes this unstable */
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                 CellP[i].dMass = CellP[i].DtMass = 0;
@@ -377,39 +424,61 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
 #endif // closes ENERGY_ENTROPY_SWITCH_IS_ACTIVE
             
 #ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
-            CellP[i].Density_ExplicitInt *= exp(-DMIN(1.5,DMAX(-1.5,P[i].Particle_DivVel*All.cf_a2inv * dt_hydrokick))); /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */
-            if(CellP[i].FaceClosureError > 0) {double drho2 = CellP[i].Gradients.Density.norm_sq(); /* the evolved density evolves back to the explicit density on a relaxation time of order the sound-crossing or tension wave-crossing time across the density gradient length */
+            double divergence_for_volume = P[i].Particle_DivVel;
+#ifdef SOLID_VOLUME_FROM_SOLID_NEIGHBOURS
+            if(CellP[i].SolidBesideGas) {divergence_for_volume = CellP[i].SolidVelocityDivergence;} /* a solid beside gas: its own material's divergence */
+#endif
+            CellP[i].Density_ExplicitInt *= exp(-DMIN(1.5,DMAX(-1.5,divergence_for_volume*All.cf_a2inv * dt_hydrokick))); /*!< explicitly integrated volume/density variable to be used if integrating the SPH-like form of the continuity directly */
+            int relax_to_kernel_density = (CellP[i].KernelDensityForVolumeRelaxation > 0 && isfinite(CellP[i].KernelDensityForVolumeRelaxation));
+#ifdef SOLID_VOLUME_FROM_SOLID_NEIGHBOURS
+            if(CellP[i].SolidBesideGas) {relax_to_kernel_density = 0;} /* its kernel density counts the gas around it: it keeps its own integrated volume */
+#endif
+            if(relax_to_kernel_density) {double drho2 = CellP[i].Gradients.Density.norm_sq(); /* the evolved density evolves back to the explicit density on a relaxation time of order the sound-crossing or tension wave-crossing time across the density gradient length */
                 if(drho2>0 && CellP[i].Density_ExplicitInt>0 && CellP[i].Density>0) {
                     double Lgrad = CellP[i].Density / sqrt(drho2); Lgrad=DMAX(Lgrad,P[i].KernelRadius); double cs_eff_forrestoringforce=CellP[i].effective_soundspeed(); /* gradient scale length and sound speed */
-#if defined(EOS_TILLOTSON)
-                    cs_eff_forrestoringforce=DMIN(cs_eff_forrestoringforce , sqrt(All.Tillotson_EOS_params[CellP[i].CompositionType][10] / CellP[i].Density)); /* speed of deviatoric waves, which is most relevant, if defined */
+#if defined(EOS_ELASTIC)
+                    {double mu_shear = solid_material_is_elastic(CellP[i].CompositionType) ? solid_material_of(CellP[i].CompositionType).ShearModulus : 0;
+                    if(mu_shear > 0) {cs_eff_forrestoringforce=DMIN(cs_eff_forrestoringforce , sqrt(mu_shear / CellP[i].Density));}} /* speed of deviatoric (transverse) waves, which is most relevant, in a solid with strength */
 #endif
-                    double delta = 0.1 * dt_hydrokick * cs_eff_forrestoringforce / Lgrad, q0=log(CellP[i].Density_ExplicitInt), q1=log(P[i].Mass/CellP[i].FaceClosureError), qn=0; if(delta > 0.005) {qn=q0*exp(-delta) + q1*(1.-exp(-delta));} else {qn=q0 + (q1-q0)*delta*(1.-0.5*delta);} /* evolves in log-space across this span */
-                    CellP[i].Density_ExplicitInt = exp(q0); /* set final density */
+                    double delta = 0.1 * dt_hydrokick * cs_eff_forrestoringforce / Lgrad, q0=log(CellP[i].Density_ExplicitInt), q1=log(CellP[i].KernelDensityForVolumeRelaxation), qn=0; if(delta > 0.005) {qn=q0*exp(-delta) + q1*(1.-exp(-delta));} else {qn=q0 + (q1-q0)*delta*(1.-0.5*delta);} /* evolves in log-space across this span */
+                    if(isfinite(qn)) {CellP[i].Density_ExplicitInt = exp(qn);} /* set final density (relaxed toward the kernel density) */
                 }}
 #endif
 
+            double u_floor = 0; /* the lowest energy the material's equation of state is valid at (0: none) */
+#ifdef EOS_ANEOS
+            {double rho_eos = CellP[i].Density;
+#ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
+            if(mode == 1) {rho_eos = CellP[i].Density_ExplicitInt;} /* the density the equation of state is evaluated at after this kick (assigned below) */
+#endif
+            u_floor = lowest_valid_internal_energy(ANEOS_Tables, CellP[i].CompositionType, rho_eos);}
+#endif
 #ifdef RADTRANSFER /* block here to deal with tricky cases where radiation energy density is -much- larger than thermal, re-distribute the energy that would have taken us negative in gas back into radiation */
             int kfreq; double erad_tot=0,emin=0,enew=0,demin=0,dErad=0,rsol_fac=C_LIGHT_CODE_REDUCED/C_LIGHT_CODE;  for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {erad_tot+=CellP[i].Rad_E_gamma[kfreq];}
-            if(erad_tot > 0) // do some checks if this helps or hurts (identical setup in predict) - seems relatively ok for now, in new form
+            if(erad_tot > 0) // do some checks if this helps or hurts (identical setup in predict)
             {
                 double u_before_radblock = CellP[i].InternalEnergy;
-                demin=0.025*CellP[i].InternalEnergy; emin=0.025*(erad_tot/rsol_fac + CellP[i].InternalEnergy*P[i].Mass); enew=DMAX(erad_tot/rsol_fac + dEnt*P[i].Mass, emin);
-                dEnt=(enew - erad_tot/rsol_fac) / P[i].Mass; if(dEnt < demin) {dErad=rsol_fac*(dEnt-demin); dEnt=demin;}
+                demin=DMAX(0.025*CellP[i].InternalEnergy, u_floor); emin=0.025*(erad_tot/rsol_fac + CellP[i].InternalEnergy*P[i].Mass); enew=DMAX(erad_tot/rsol_fac + dEnt*P[i].Mass, emin);
+                if(enew > erad_tot/rsol_fac + dEnt*P[i].Mass) {dEnt=(enew - erad_tot/rsol_fac) / P[i].Mass;} /* only where the floor binds: recomputing from enew otherwise leaves ~1e-16 of erad_tot/rsol_fac as an error in u */
+                if(dEnt < demin) {dErad=rsol_fac*(dEnt-demin)*P[i].Mass; dEnt=demin; /* dErad is a total energy, like erad_tot */ EOS_LIMIT_RECORD_KICK_RADIATION_FLOOR(CellP[i].CompositionType);}
                 if(dErad<-0.975*erad_tot) {dErad=-0.975*erad_tot;} CellP[i].InternalEnergy = dEnt; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {CellP[i].Rad_E_gamma[kfreq] *= 1 + dErad/erad_tot;}
-                #ifdef GIZMO_DEBUG_RT_COOLING
-                /* KICK_RADBLOCK_DIAG — by particle ID */
-                {static int krbd_n=0; if(krbd_n<30 && (P[i].ID==1 || P[i].ID==100 || P[i].ID==1000)) {
-                    printf("[KICK_RADBLOCK] ID=%llu mode=%d u_before=%.10e u_after=%.10e du_tot=%.6e dEnt=%.6e erad=%.6e DtU=%.6e dt=%.6e CoolSplit=%d\n",
-                        (unsigned long long)P[i].ID, mode, u_before_radblock, CellP[i].InternalEnergy, du_tot, dEnt, erad_tot, CellP[i].DtInternalEnergy, dt_hydrokick, CellP[i].CoolingIsOperatorSplitThisTimestep);
-                    fflush(stdout); krbd_n++;}}
-                #endif /* GIZMO_DEBUG_RT_COOLING */
+                for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) { /* the flux and intensities carry the same radiation: scale them with it (with intensities the band energy is rebuilt from them) */
+#if defined(RT_EVOLVE_FLUX)
+                    CellP[i].Rad_Flux[kfreq] *= 1 + dErad/erad_tot;
+#endif
+#if defined(RT_EVOLVE_INTENSITIES)
+                    {int k_om; for(k_om=0;k_om<N_RT_INTENSITY_BINS;k_om++) {CellP[i].Rad_Intensity[kfreq][k_om] *= 1 + dErad/erad_tot;}}
+#endif
+                }
             } else {
-                if(dEnt < 0.5*CellP[i].InternalEnergy) {CellP[i].InternalEnergy *= 0.5;} else {CellP[i].InternalEnergy = dEnt;}
+                EOS_LIMIT_RECORD_KICK_CATCH(CellP[i].CompositionType, CellP[i].InternalEnergy, dEnt, u_floor, P[i].Mass);
+                CellP[i].InternalEnergy = internal_energy_positivity_catch(CellP[i].InternalEnergy, dEnt, u_floor);
             }
 #else
-            if(dEnt < 0.5*CellP[i].InternalEnergy) {CellP[i].InternalEnergy *= 0.5;} else {CellP[i].InternalEnergy = dEnt;}
+            EOS_LIMIT_RECORD_KICK_CATCH(CellP[i].CompositionType, CellP[i].InternalEnergy, dEnt, u_floor, P[i].Mass);
+            CellP[i].InternalEnergy = internal_energy_positivity_catch(CellP[i].InternalEnergy, dEnt, u_floor);
 #endif
+            EOS_LIMIT_RECORD_KICK_MIN_ENERGY(CellP[i].CompositionType, CellP[i].InternalEnergy, P[i].Mass);
             CellP[i].enforce_temperature_floor(); /* if we've fallen below the minimum temperature, force the 'floor' */
         }
         
@@ -447,10 +516,13 @@ void do_the_kick(int i, integertime tstart, integertime tend, integertime tcurre
         P[i].Vel += dp * (1.0 / mass_new); /* correctly accounts for mass change if its allowed */
 
 #ifdef DILATION_FOR_STELLAR_KINEMATICS_ONLY
-        double a_fac = return_timestep_dilation_factor(i,0);
-        if(a_fac > 1.) {
-            double cfac = dt_gravkick * (1. - 1./a_fac);
-            P[i].Vel += P[i].acc_of_nearest_special * cfac; /* add back in the mean kick of the surrounding stuff to dilate only the local dynamics */
+        double dilation = timestep_dilation_factor(i, P); /* f = 1/a <= 1 */
+        if(dilation < 1.) {
+            /* the kick above spanned only the fraction f of the raw interval, since dt_gravkick
+               already carries the f. add back the mean kick of the surroundings over the remaining
+               (1-f) of the raw interval, so that only the relative dynamics are dilated */
+            double cfac = dt_gravkick * (1./dilation - 1.);
+            P[i].Vel += P[i].acc_of_nearest_special * cfac;
         }
 #endif
 
@@ -516,6 +588,9 @@ void set_predicted_quantities_for_extra_physics(int i)
 #endif
         }
 #endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+        CellP[i].NonIdealMHDFluxPred = CellP[i].NonIdealMHDFlux;
+#endif
         
 #if defined(RT_EVOLVE_ENERGY)
         for(kf=0;kf<N_RT_FREQ_BINS;kf++)
@@ -533,9 +608,12 @@ void set_predicted_quantities_for_extra_physics(int i)
 
 #ifdef EOS_ELASTIC
         CellP[i].Elastic_Stress_Tensor_Pred = CellP[i].Elastic_Stress_Tensor;
+#ifdef EOS_ELASTIC_MELT
+        CellP[i].StrengthFractionPred = CellP[i].StrengthFraction;
+#endif
 #endif
         
-        set_eos_pressure(i, P, CellP);
+        refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
     }
 }
 
@@ -609,6 +687,9 @@ void do_kick_for_extra_physics(int i, integertime tstart, integertime tend, doub
     CosmicRay_Update_DriftKick(i,dt_entr,0,P,CellP);
 #endif
 #endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    nonideal_mhd_flux_update_driftkick(i,dt_entr,0,P,CellP);
+#endif
 
 #ifdef RADTRANSFER
 #ifndef TRANSPORT_SUBCYCLE  /* when subcycling, RT kicks are handled in the subcycle loop */
@@ -630,48 +711,4 @@ void do_kick_for_extra_physics(int i, integertime tstart, integertime tend, doub
 
     
     
-void apply_special_boundary_conditions(int i, double mass_for_dp, int mode)
-{
-#if BOX_DEFINED_SPECIAL_XYZ_BOUNDARY_CONDITIONS_ARE_ACTIVE
-    double box_upper[3]; int j;
-    box_upper[0]=boxSize_X; box_upper[1]=boxSize_Y; box_upper[2]=boxSize_Z;
-    for(j=0; j<3; j++)
-    {
-        if(P[i].Pos[j] <= 0)
-        {
-            if(special_boundary_condition_xyz_def_reflect[j] == 0 || special_boundary_condition_xyz_def_reflect[j] == -1)
-            {
-                if(P[i].Vel[j]<0) {P[i].Vel[j]=-P[i].Vel[j]; if(P[i].Type==0) {CellP[i].VelPred[j]=P[i].Vel[j]; CellP[i].HydroAccel[j]=0;} if(mode==1) {P[i].dp[j]+=2*P[i].Vel[j]*mass_for_dp;}}
-                P[i].Pos[j]=DMAX((0.+((double)P[i].ID)*2.e-8)*box_upper[j], 0.1*P[i].Pos[j]); // old  was 1e-9, safer on some problems, but can artificially lead to 'trapping' in some low-res tests
-#ifdef GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION
-                P[i].Pos[j]+=3.e-3*boxSize_X; P[i].Vel[j] += 0.1; /* special because of our wierd boundary condition for this problem, sorry to have so many hacks for this! */
-#endif
-#ifdef RT_EVOLVE_FLUX
-                if(P[i].Type==0) {int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++) {if(CellP[i].Rad_Flux[kf][j]<0) {CellP[i].Rad_Flux[kf][j]=-CellP[i].Rad_Flux[kf][j]; CellP[i].Rad_Flux_Pred[kf][j]=CellP[i].Rad_Flux[kf][j];}}}
-#endif
-
-#ifdef COSMIC_RAY_FLUID
-                if(P[i].Type==0) {int kf; for(kf=0;kf<N_CR_PARTICLE_BINS;kf++) {if(CellP[i].CosmicRayFlux[kf][j]<0) {CellP[i].CosmicRayFlux[kf][j]=-CellP[i].CosmicRayFlux[kf][j]; CellP[i].CosmicRayFluxPred[kf][j]=CellP[i].CosmicRayFlux[kf][j];}}}
-#endif
-            }
-            if(special_boundary_condition_xyz_def_outflow[j] == 0 || special_boundary_condition_xyz_def_outflow[j] == -1) {P[i].Mass=0; if(P[i].Type==0) {CellP[i].Mass=0;} if(mode==1) {P[i].dp[0]=P[i].dp[1]=P[i].dp[2]=0;}}
-        }
-        else if (P[i].Pos[j] >= box_upper[j])
-        {
-            if(special_boundary_condition_xyz_def_reflect[j] == 0 || special_boundary_condition_xyz_def_reflect[j] == 1)
-            {
-                if(P[i].Vel[j]>0) {P[i].Vel[j]=-P[i].Vel[j]; if(P[i].Type==0) {CellP[i].VelPred[j]=P[i].Vel[j]; CellP[i].HydroAccel[j]=0;} if(mode==1) {P[i].dp[j]+=2*P[i].Vel[j]*mass_for_dp;}}
-                P[i].Pos[j]=box_upper[j]*(1.-((double)P[i].ID)*2.e-8);
-#ifdef RT_EVOLVE_FLUX
-                if(P[i].Type==0) {int kf; for(kf=0;kf<N_RT_FREQ_BINS;kf++) {if(CellP[i].Rad_Flux[kf][j]>0) {CellP[i].Rad_Flux[kf][j]=-CellP[i].Rad_Flux[kf][j]; CellP[i].Rad_Flux_Pred[kf][j]=CellP[i].Rad_Flux[kf][j];}}}
-#endif
-#ifdef COSMIC_RAY_FLUID
-                if(P[i].Type==0) {int kf; for(kf=0;kf<N_CR_PARTICLE_BINS;kf++) {if(CellP[i].CosmicRayFlux[kf][j]>0) {CellP[i].CosmicRayFlux[kf][j]=-CellP[i].CosmicRayFlux[kf][j]; CellP[i].CosmicRayFluxPred[kf][j]=CellP[i].CosmicRayFlux[kf][j];}}}
-#endif
-            }
-            if(special_boundary_condition_xyz_def_outflow[j] == 0 || special_boundary_condition_xyz_def_outflow[j] == 1) {P[i].Mass=0; if(P[i].Type==0) {CellP[i].Mass=0;} if(mode==1) {P[i].dp[0]=P[i].dp[1]=P[i].dp[2]=0;}}
-        }
-    }
-#endif
-    return;
-}
+void apply_special_boundary_conditions(int i, double mass_for_dp, int mode) { apply_special_boundary_conditions_P(i, mass_for_dp, mode, All.Ti_Current, P, CellP); }

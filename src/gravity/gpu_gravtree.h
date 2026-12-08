@@ -1,10 +1,10 @@
-/* gpu_gravtree.h — Step 13 Phase 4 Tier 1a
+/* gpu_gravtree.h
  *
  * Core gravity tree walk on GPU (no optional payloads).
  *
  * Runs BEFORE the OpenMP-parallelized CPU primary loop (gravity_primary_loop)
  * as an opportunistic accelerator. For each active particle:
- *   - GPU thread walks the local tree using the Phase-3 SoA mirror.
+ *   - GPU thread walks the local tree using the SoA mirror.
  *   - If it encounters a pseudo-particle (remote node owned by another rank),
  *     it sets failed[i]=1 and exits. The host then leaves ProcessedFlag[i]
  *     unset so the CPU primary loop handles it (with the existing MPI export
@@ -14,7 +14,7 @@
  *
  * GPU gravity tree (always active on Kokkos builds). PMGRID, ADAPTIVE_GRAVSOFT_*,
  * EVALPOTENTIAL, RT/SINK/SINGLE_STAR/CR/TIDAL/JERK payloads, periodic Ewald,
- * HERMITE/ATFU, and FIRE_BHS MencInRcrit are all supported via the Phase 9-10
+ * HERMITE/ATFU, and FIRE_BHS MencInRcrit are all supported via the
  * LET work.
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
@@ -36,8 +36,52 @@ extern "C" {
  *
  * Returns the number of particles that completed successfully on GPU. When
  * the build lacks Kokkos, this is an unconditional no-op
- * (returns 0) so callers in gravity_tree() stay simple. */
-int gpu_gravtree_walk_primary(void);
+ * (returns 0) so callers in gravity_tree() stay simple.
+ * host_candidates_left (may be NULL) receives how many walk candidates this
+ * pass leaves to the host loop -- an upper bound on any early return. */
+int gpu_gravtree_walk_primary(int *host_candidates_left);
+/* The device schedule the last primary walk used on this rank, written into the per-call timings
+ * record. It carries the row the call ASKED for and the row it actually ran, because the two
+ * differ exactly when the backend could not launch the requested one -- and a pricing arm that
+ * cannot see that difference is reading a measurement of a shape nobody chose. Mode FLAT with
+ * zeros is a call that took the ordinary one-lane-per-target walk.
+ */
+/* Which device schedule ran. 0 = one lane per target, the target's own serial walk (the ordinary
+ * schedule: a dense call whose targets reach about half the device's lanes, a call whose packet row
+ * cannot be launched, and the replay of a packet that gives up); 1 = one walker
+ * per team with the members sharing its traversal; 2 = one target per team with the team's lanes
+ * sharing that target's traversal. -1 when no device walk ran at all.
+ *
+ * None of these is a routing decision: every one of them is on the device, and which of them ran
+ * says nothing about whether the call could have gone to the host. */
+#define GRAV_PACKET_MODE_NONE        (-1)
+#define GRAV_PACKET_MODE_FLAT         0
+#define GRAV_PACKET_MODE_PACKET       1
+#define GRAV_PACKET_MODE_COOPERATIVE  2
+
+struct gpu_grav_packet_shape_t {
+    int mode;              /* one of the above */
+    int team;              /* threads in the team */
+    int q_dev;             /* members (targets) per packet */
+    int n_walkers;         /* threads that traverse; 1 is the depth-first single-walker traversal */
+    int frontier;          /* items the shared frontier holds */
+    int chunk;             /* records held between flushes */
+    int steps_per_round;   /* node steps a walker takes before the round boundary */
+    int row_requested;
+    int row_effective;
+    long long scratch_bytes;
+    int team_max;          /* flat walk: the largest team this backend allows with its slots, -1 when the team form was not tried */
+};
+void gpu_gravtree_packet_shape(struct gpu_grav_packet_shape_t *out);
+
+/* Packets the device engine gave up on the last primary walk, by reason, so that a traversal
+ * exhausting the engine's continuation budget is visible instead of being a silent slow path.
+ * Slot 0 is unused; the rest follow the engine's own reason order (malformed index,
+ * pseudo-particle, no continuation, unusable record, no progress in a round). Zero on a
+ * host-routed call. */
+#define GRAV_PACKET_FAIL_REASON_SLOTS 6
+void gpu_gravtree_packet_failures(long long *out, int n);
+int  gpu_gravtree_packet_failure_reasons(void);
 
 /* GPU Ewald-correction walk. Called from gravity_tree() when Ewald_iter==1
  * (pure-tree periodic, BOX_PERIODIC && !GRAVITY_NOT_PERIODIC && !PMGRID).
@@ -55,5 +99,14 @@ int gpu_ewald_walk_primary(void);
 #ifdef __cplusplus
 }
 #endif
+
+/* One committed walk of target i, as work for the next domain decomposition: its interactions added
+ * to P[i].GravWork, and the timebin it walked on kept if it is the smallest so far. The host and the
+ * device walk both record through here, so a step split between them adds one measure. */
+static inline void gravity_record_walk_work(int i, int n_interactions)
+{
+    P[i].GravWork += (float) n_interactions;
+    P[i].MinGravWorkBin = min_work_bin(P[i].MinGravWorkBin, (signed char) P[i].TimeBin);
+}
 
 #endif /* GIZMO_GPU_GRAVTREE_H */

@@ -5,13 +5,13 @@
  * live in dm_dispersion_loop.h so the runner instantiates them from GPU TUs.
  * This file owns: is_active, search_radius, populate_call_scalars,
  * apply_active_writeback (endrun sentinel), apply_active_writeback_iterative,
- * after_iter (bisection convergence check), merge_accum, compare_accum,
- * set_oracle_brute_pass, and dm_dispersion_finalize_post_runner.
+ * after_iter (bisection convergence check), merge_accum, and
+ * dm_dispersion_finalize_post_runner.
  *
- * Phase 4 Wave-4 / 3d.D. Replaces disp_density_evaluate_gpu();
+ * Replaces disp_density_evaluate_gpu();
  * dm_dispersion_gpu.cc retired by DMDispersionSpec.
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
 #include <mpi.h>
@@ -93,12 +93,12 @@ void DMDispersionSpec::apply_active_writeback(const neighbor_loop_args& /*args*/
 }
 
 /* ============================================================================
- * apply_active_writeback_iterative — oracle-safe production writeback.
+ * apply_active_writeback_iterative — production writeback.
  *
  * Runner calls this INSTEAD of apply_active_writeback in the post-iter-loop
- * writeback, passing the converged radius and IterScratch. Oracle does NOT
- * invoke writeback at all — its accum lives in a separate accum_oracle_uvm
- * buffer. Therefore writing args.aux here is oracle-safe.
+ * writeback, passing the converged radius and IterScratch. That loop runs
+ * exactly once per active, which is what makes writing args.aux here
+ * single-valued.
  * ========================================================================== */
 void DMDispersionSpec::apply_active_writeback_iterative(
         const neighbor_loop_args& args,
@@ -112,57 +112,6 @@ void DMDispersionSpec::apply_active_writeback_iterative(
     aux->per_active_final_h[active_slot]     = final_h;
 }
 
-/* ============================================================================
- * set_oracle_brute_pass — no-op.
- *
- * No j-side writes in this Spec (uses_ghost_writeback=false), so no
- * suppression is needed during the oracle brute pass. Runner calls without
- * SFINAE guard; body is a no-op.
- * ========================================================================== */
-void DMDispersionSpec::set_oracle_brute_pass(DeviceContext& /*ctx*/, bool /*on*/)
-{
-    /* no-op; dm_dispersion pair_kernel has no j-side writes */
-}
-
-/* ============================================================================
- * compare_accum — per-field max relative diff for oracle comparison.
- *
- * All five AccumData fields are double; relative diff uses fmax(1, |a|, |b|)
- * as denominator to avoid divide-by-zero on zero fields.
- * ========================================================================== */
-double DMDispersionSpec::compare_accum(const AccumData& local, const AccumData& oracle)
-{
-    double max_rel = 0.0;
-    auto upd = [&](double a, double b) {
-        const double denom = std::fmax(1.0, std::fmax(std::fabs(a), std::fabs(b)));
-        const double rel   = std::fabs(a - b) / denom;
-        if (rel > max_rel) max_rel = rel;
-    };
-    upd(local.Ngb,        oracle.Ngb);
-    upd(local.DM_Vx,      oracle.DM_Vx);
-    upd(local.DM_Vy,      oracle.DM_Vy);
-    upd(local.DM_Vz,      oracle.DM_Vz);
-    upd(local.DM_VelDisp, oracle.DM_VelDisp);
-    upd(local.DM_Rho,     oracle.DM_Rho);
-    return max_rel;
-}
-
-/* ============================================================================
- * merge_accum — Mode B remote peer merge (all fields additive).
- *
- * All five fields are simple sums; no MIN reductions (unlike density's
- * Sink_TimeBinGasNeighbor). Mismatch vs pair_kernel semantics = silent
- * multi-rank corruption; only oracle validation catches it.
- * ========================================================================== */
-void DMDispersionSpec::merge_accum(AccumData& local, const AccumData& peer)
-{
-    local.Ngb        += peer.Ngb;
-    local.DM_Vx      += peer.DM_Vx;
-    local.DM_Vy      += peer.DM_Vy;
-    local.DM_Vz      += peer.DM_Vz;
-    local.DM_VelDisp += peer.DM_VelDisp;
-    local.DM_Rho     += peer.DM_Rho;
-}
 
 /* ============================================================================
  * after_iter — bisection convergence check + radius update.
@@ -182,94 +131,11 @@ void DMDispersionSpec::merge_accum(AccumData& local, const AccumData& peer)
 IterResult DMDispersionSpec::after_iter(const AfterIterContext<DMDispersionSpec>& ctx,
                                          const AccumData& accum)
 {
-    const neighbor_loop_args_iterative& args = ctx.args;
-    const int    i       = ctx.i;
-    const double ngb     = accum.Ngb;
-    double       new_h   = ctx.h_search_current;
-    DMDispIterScratch& scratch = ctx.scratch;
-    const int    iter    = ctx.iter_index;
-
-    /* maxsoft: legacy dm_dispersion.cc:107 */
-    const double maxsoft = DMIN(ctx.scalars.max_kernel_radius,
-                                10.0 * (double)args.P[i].KernelRadius);
-
-    /* Convergence check (legacy lines 108-117):
-     *   redo = (Ngb out of target band) AND (bracket not tight)
-     *   Force converge if h >= maxsoft (clamp to maxsoft). */
-    int redo_particle = 0;
-    if (((ngb < kDesNumNgb - kDesNumNgbDev) || (ngb > kDesNumNgb + kDesNumNgbDev))
-        && ((double)scratch.Right - (double)scratch.Left > 0.001 * (double)scratch.Left
-            || scratch.Left == 0 || scratch.Right == 0))
-    {
-        redo_particle = 1;
-    }
-    if (new_h >= maxsoft) {
-        new_h = maxsoft;
-        redo_particle = 0;
-    }
-
-    if (!redo_particle) {
-        return IterResult{IterStatus::Converged, new_h};
-    }
-
-    /* Iteration warning (legacy line 127-130) */
-    if (iter >= MAXITER - 10) {
-        PRINT_WARNING("DM disp: i=%d task=%d ID=%llu Type=%d KernelRadiusDM=%g Left=%g Right=%g Ngbs=%g Right-Left=%g\n   pos=(%g|%g|%g)\n",
-            i, ThisTask, (unsigned long long)args.P[i].ID, args.P[i].Type,
-            new_h, (double)scratch.Left, (double)scratch.Right, ngb,
-            (double)scratch.Right - (double)scratch.Left,
-            args.P[i].Pos[0], args.P[i].Pos[1], args.P[i].Pos[2]);
-    }
-
-    /* Bracket update (legacy lines 124-125) */
-    if (ngb < kDesNumNgb - kDesNumNgbDev) {
-        if (new_h > (double)scratch.Left) scratch.Left = (float)new_h;
-    } else {
-        if (scratch.Right > 0) {
-            if (new_h < (double)scratch.Right) scratch.Right = (float)new_h;
-        } else {
-            scratch.Right = (float)new_h;
-        }
-    }
-
-    /* New radius computation (legacy lines 133-172) */
-    if (scratch.Right > 0 && scratch.Left > 0) {
-        /* Geometric interpolation between right/left (legacy line 139-150) */
-        if (ngb > 1) {
-            new_h *= pow(kDesNumNgb / ngb, 1.0 / NUMDIMS);
-        } else {
-            new_h *= 2.0;
-        }
-        if ((new_h < (double)scratch.Right) && (new_h > (double)scratch.Left)) {
-            new_h = pow(new_h * new_h * new_h * new_h
-                        * (double)scratch.Left * (double)scratch.Right, 1.0/6.0);
-        } else {
-            if (new_h > (double)scratch.Right) new_h = (double)scratch.Right;
-            if (new_h < (double)scratch.Left)  new_h = (double)scratch.Left;
-            new_h = pow(new_h * (double)scratch.Left * (double)scratch.Right, 1.0/3.0);
-        }
-    } else {
-        /* One-sided bracket (legacy lines 155-172) */
-        if (scratch.Right == 0 && scratch.Left == 0) {
-            printf("DMDispersionSpec::after_iter: Right==0 && Left==0 && KernelRadiusDM=%g (task=%d)\n", new_h, ThisTask); fflush(stdout);
-            endrun(90001011);
-            return IterResult{IterStatus::Converged, new_h};   /* graceful: bad-stop set; stop iterating this active with the last valid DM-dispersion radius; drains at runner completion -> phase poll (per-active: NO immediate collective) */
-        }
-        double fac;
-        if (scratch.Right == 0 && scratch.Left > 0) {
-            if (ngb > 1) { fac = log(kDesNumNgb / ngb) / NUMDIMS; } else { fac = 1.4; }
-            if (ngb < 2*kDesNumNgb && ngb > 0.1*kDesNumNgb) { new_h *= exp(fac); }
-            else { new_h *= 1.26; }
-        }
-        if (scratch.Right > 0 && scratch.Left == 0) {
-            if (ngb > 1) { fac = log(kDesNumNgb / ngb) / NUMDIMS; } else { fac = 1.4; }
-            fac = DMAX(fac, -1.535);
-            if (ngb < 2*kDesNumNgb && ngb > 0.1*kDesNumNgb) { new_h *= exp(fac); }
-            else { new_h /= 1.26; }
-        }
-    }
-
-    return IterResult{IterStatus::AdjustRadius, new_h};
+    int stop_code = 0;
+    const IterResult r = after_iter_body(ctx.args.P, ctx.i, ctx.iter_index, ctx.h_search_current,
+                                         ctx.scalars, ctx.scratch, accum, ThisTask, stop_code);
+    if(stop_code) {endrun(stop_code);}
+    return r;
 }
 
 /* ============================================================================

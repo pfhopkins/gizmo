@@ -21,12 +21,18 @@
 #endif
 #endif
 
+#ifndef GIZMO_config_H
 #include "../GIZMO_config.h"
+#endif
 #include "precompiler_logic.h"
 #include "constants.h"
 #include "macros.h"
 #include "typedefs.h"
+#include "../eos/composition_registry.h"
 #include "../math_types/vec3.h"
+#if defined(COOLING) && defined(COOL_GRACKLE)
+#include <grackle.h> /* for the code_units member below; this header is also reached without allvars.h */
+#endif
 
 /*! This structure contains data which is the SAME for all tasks (mostly code parameters read from the
  * parameter file).  Holding this data in a structure is convenient for writing/reading the restart file, and
@@ -62,17 +68,25 @@ struct global_data_all_processes
 
   int MaxPart;			/*!< This gives the maxmimum number of particles that can be stored on one processor. */
   int MaxPartGas;		/*!< This gives the maxmimum number of gas cells that can be stored on one processor. */
+  int MaxPartAssignable;	/*!< Ceiling on the number of LOCAL particles the domain decomposition may assign to a rank.  IDENTICAL ON EVERY RANK, and that is its contract: the decomposition compares an already-reduced load against it and gates a COLLECTIVE re-split on the result, so a rank-dependent value makes ranks disagree about whether to re-split.  Distinct from MaxPart, which is this rank's PHYSICAL storage and additionally covers imported ghosts, may differ between ranks, and may grow while the run is going.  Storage is at least this large whenever the decomposition runs, which is what makes an assignment that fits this cap always fit the storage; resize_particle_storage refuses to take storage below it.  (The one window where MaxPart is deliberately smaller than the storage behind it is the restart payload read: storage is allocated at the raised capacity while this and MaxPart both still report the writer's, so the serialized tree reads back into the layout it was written with.  That window lasts for the read and no longer -- restart() puts both in force at the end of it, before any step runs, and code that grows storage or refuses a spawn mid-step must never see the smaller value.)  Set from PartAllocFactor and the balanced particle count when the ICs are read, and worked out again from both at every restart, since the factor is defined relative to a count that moves as particles are created and destroyed; uniform by construction in both places, needing no communication, and carried through restart files with the rest of this struct. */
+  int MaxPartExpandable;	/*!< Hard ceiling on MaxPart for the whole run: the largest particle capacity this rank may ever be raised to.  Fixed once when the ICs are read and carried through restart files; nothing recomputes it, so a run's index layout never moves.  It is deliberately generous -- it spends a whole per-rank share of node memory on particle slots, ignoring the tree, transport buffers and the arena, which also need room -- because its job is to bound an index space cheaply, not to predict what fits; whether the memory is really there stays the allocator's answer.  It is held down by two other terms: a wide multiple of the starting capacity, so a small problem on a large machine does not size for slots it will never hold, and a cap that keeps the tree's per-particle side arrays within a small stated share of a node.  Those side arrays are sized from this rather than from the current capacity, which is what makes a particle index that outruns them impossible to construct; they cost a couple of dozen bytes per slot against a per-slot particle record that is one to two orders of magnitude larger, so the exchange is cheap wherever the particle record is fat and is bounded by the share term where it is not.  Identical on every rank, which is what lets TreeNodeIndexBase be a shared constant. */
+  int TreeNodeIndexBase;	/*!< First index of the gravity tree's node range.  The index space has THREE regions, not two: particle indices occupy [0,TreeParticleSlots), the span [TreeParticleSlots,TreeNodeIndexBase) holds NO valid object and a walk that lands there is reading a malformed tree, and tree nodes / foreign nodes / pseudo-particles all live at or above TreeNodeIndexBase.  Its ONLY contract is "larger than any local particle index any rank ever uses, identical on every rank, constant for the run"; it is a namespace separator, NOT a memory size.  Set once from MaxPart when the ICs are read, carried through restart files with the rest of this struct.  NOTHING may be sized from it -- array sizes follow real counts (see MaxNodes, MaxForeignNodes, TreeParticleSlots). */
+  int TreeParticleSlots;	/*!< Particle-slot count the LIVE tree's per-particle side arrays were allocated with: Father[] spans [0,TreeParticleSlots), Nextnode[]'s particle segment likewise, and Nextnode[]'s pseudo-particle segment starts at that offset.  A COUNT of real storage, distinct from TreeNodeIndexBase (where node INDICES start).  Published by force_treeallocate from its tree_particle_slots argument BEFORE any tree payload is read or walked -- that publish-before-use is the correctness contract.  The copy carried through restart files inside this struct IS relied upon, in exactly one place: a restart read allocates the reader's tree with it, because the file's tree side arrays and its pseudo-particle offset describe the WRITER's slot count, which the capacity may since have outgrown.  It therefore has the same status as MaxNodes and MaxForeignNodes -- a serialized description of a physical layout that must be reproduced, not re-derived. */
   int ICFormat;			/*!< selects different versions of IC file-format */
   int SnapFormat;		/*!< selects different versions of snapshot file-formats */
   int NumFilesPerSnapshot;	/*!< number of files in multi-file snapshot dumps */
   int NumFilesWrittenInParallel;	/*!< maximum number of files that may be written simultaneously when writing/reading restart-files, or when writing snapshot files */
-  double BufferSize;		/*!< size of communication buffer in MB */
-  long BunchSize;     	        /*!< number of particles fitting into the buffer in the parallel tree algorithm  */
+  double CommChunkSize;		/*!< Size in MB of the chunk particle data is sent between tasks in: the snapshot and initial-conditions field blocks, the generic chunked all-to-all, and the neighbour loops' round batches.  A round-count/memory trade, not a capacity: a smaller chunk means more rounds, never a failure.  Worked out by the code from what a round has to hold, unless the parameter file asks for a size. */
+  long BunchSize;     	        /*!< how many targets the gravity walk can record as not covered by the locally-built tree before it stops the run */
 
-  double PartAllocFactor;	/*!< in order to maintain work-load balance, the particle load will usually NOT be balanced.  Each processor allocates memory for PartAllocFactor times the average number of particles to allow for that */
+  double PartAllocFactor;	/*!< The largest local particle imbalance the decomposition may produce, as a multiple of the balanced count: MaxPartAssignable = PartAllocFactor * ceil(TotNumPart/NTask), the balanced count rounded up so a rank can hold the larger side of an uneven split.  It is a ceiling on ASSIGNMENT, not a storage size.  Room for imported ghosts is no longer taken from it: ghosts share the P[]/CellP[] arrays, but the amount is measured per rank from the imports that actually happen and added on top, and an import that still does not fit raises the capacity when it arrives.  So this only needs to cover the imbalance the decomposition really reaches, which is why the default is small.  Raising it still inflates MaxNodes / MaxForeignNodes and the domain caps, not ghost room. */
   double TreeAllocFactor;	/*!< Each processor allocates a number of nodes which is TreeAllocFactor times the maximum(!) number of particles.  Note: A typical local tree for N particles needs usually about ~0.65*N nodes. */
-  double TopNodeAllocFactor;	/*!< Each processor allocates a number of nodes which is TreeAllocFactor times the maximum(!) number of particles.  Note: A typical local tree for N particles needs usually about ~0.65*N nodes. */
-  double LETAllocFactor;        /*!< Step 13 Phase 9: foreign-node headroom in Nodes_base/Extnodes_base/Nextnode for the Locally Essential Tree.  Foreign-node capacity = ceil(LETAllocFactor * MaxNodes).  Default 1.0; raise for clustered runs that exhaust the foreign buffer (endrun message will name this param).  Only used on GPU builds. */
+  int DomainSegmentsPerRank;	/*!< Number of separate contiguous Peano-Hilbert segments handed to each rank by the
+				  domain decomposition.  Settled once when the initial conditions are read, from the
+				  particle count and the number of ranks (domain_segments_per_rank_for_particles), and
+				  constant for the run thereafter.  Unrelated to TopNodeAllocFactor below, which is
+				  only a capacity for the top-tree arrays. */
+  double TopNodeAllocFactor;	/*!< Sizes the TOP-level (domain-decomposition) tree, not the full local tree: MaxTopNodes = TopNodeAllocFactor * MaxPart + 1.  Much smaller than TreeAllocFactor (default ~0.008 vs ~0.45) because the top-tree holds one node per top-level domain cell, not one per particle; auto-ratchets on top-node overflow. */
 
 #ifdef DM_SCALARFIELD_SCREENING
   double ScalarBeta;
@@ -81,8 +95,8 @@ struct global_data_all_processes
 
   /* some gas/fluid arbitrary-mesh parameters */
   double DesNumNgb;		/*!< Desired number of gas cell neighbours */
-#ifdef SUBFIND
-  int DesLinkNgb;       /*! < Number of neighbors used for linking and density estimation in SUBFIND */
+#if defined(SUBFIND) || defined(SUBFIND_HBT)
+  int DesLinkNgb;       /*! < Number of neighbors used for linking and density estimation in SUBFIND; smallest subhalo (members) of SUBFIND_HBT */
 #endif
 
   double MaxNumNgbDeviation;	/*!< Maximum allowed deviation neighbour number */
@@ -96,12 +110,12 @@ struct global_data_all_processes
   double ADM_ElectronMass;      /*!< m_e_ADM in g (SM value ELECTRONMASS) */
   double ADM_MolecularFraction; /*!< dark-H2 fraction by mass, 0..1 */
 #endif
-#ifdef DISK_BETA_COOL
+#ifdef COOL_DISK_BETA
   double BetaCool_Beta;         /*!< beta in t_cool = beta / Omega */
   double BetaCool_Tirr;         /*!< irradiation-floor temperature [K]; 0 disables floor */
   double BetaCool_u_irr;        /*!< derived: u corresponding to BetaCool_Tirr */
 #endif
-#ifdef PLANET_HEATING
+#ifdef COOL_PLANET_HEATING
   double PlanetHeating_RadQ0_cgs; /*!< input: initial radiogenic specific heating rate [erg/g/s] */
   double PlanetHeating_RadTau_cgs;/*!< input: radiogenic e-folding decay time [s] */
   double PlanetHeating_AccQ0_cgs; /*!< input: background accretional heating rate [erg/g/s]; 0=off */
@@ -111,7 +125,7 @@ struct global_data_all_processes
 #endif
 #ifdef GRAIN_EVOLUTION
   double GrainEvolution_StickingCoeff;          /*!< global sticking-coefficient multiplier for pairwise outcomes (bits 0|1|2) and condensation (bit 5). 1.0 = use species defaults from grain_collisional_outcomes.h. */
-  double GrainEvolution_VelThreshFrag;          /*!< |dv| threshold for fragmentation onset [code velocity]; 0 = use species defaults. */
+  double GrainEvolution_VelThreshFrag;          /*!< |dv| threshold for fragmentation onset [code velocity]; 0 = use the sticking speed. */
   double GrainEvolution_VelThreshShat;          /*!< |dv| threshold for shattering onset [code velocity]; 0 = use species defaults. */
   double GrainEvolution_ThermalSputteringScaling; /*!< global multiplier on the Nozawa+(2006) thermal-sputter erosion rate (bit 3). Mirrors All.ISMDustChem_ThermalSputteringScaling. 1.0 = nominal. */
 #endif
@@ -122,6 +136,7 @@ struct global_data_all_processes
 #endif
 #ifdef CHIMES
   int ChimesThermEvolOn;        /*!< Flag to determine whether to evolve the temperature in CHIMES. */
+  int ChimesNumSpecies;         /*!< Number of CHIMES species tracked in each cell: the value of ChimesGlobalVars.totalNumberOfSpecies, which sits in host memory, for code that runs on the device. */
 #ifdef CHIMES_STELLAR_FLUXES
   double Chimes_f_esc_ion;
   double Chimes_f_esc_G0;
@@ -132,7 +147,7 @@ struct global_data_all_processes
 #ifdef SPHAV_ARTIFICIAL_CONDUCTIVITY
   double ArtCondConstant;
 #endif
-#ifdef SINGLE_STAR_SINK_DYNAMICS
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT)
     double MeanGasParticleMass; /*!< the mean gas particle mass */
 #endif
     double MinMassForParticleMerger; /*!< the minimum mass of a gas particle below which it will be merged into a neighbor */
@@ -140,7 +155,7 @@ struct global_data_all_processes
 
   /* some force counters  */
   long long TotNumOfForces;	/*!< counts total number of force computations  */
-  long long NumForcesSinceLastDomainDecomp;	/*!< count particle updates since last domain decomposition */
+  long long NumForcesSinceLastTreeBuild;	/*!< count particle updates since the last gravity tree build */
 
   /* various cosmological factors that are only a function of the current scale factor, and in Newtonian runs are set to 1 */
   double cf_atime, cf_a2inv, cf_a3inv, cf_hubble_a, cf_hubble_a2;
@@ -168,6 +183,10 @@ struct global_data_all_processes
   MyDouble Shearing_Box_Vel_Offset; /*!< shearing box velocity offset (in All for GPU access) */
   MyDouble Shearing_Box_Pos_Offset; /*!< shearing box position offset (in All for GPU access) */
 #endif
+#if defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
+  short int special_boundary_condition_xyz_def_reflect[3]; /*!< per-axis reflecting-boundary code (in All for GPU access) */
+  short int special_boundary_condition_xyz_def_outflow[3]; /*!< per-axis outflow-boundary code (in All for GPU access) */
+#endif
 
   /* Code options */
   int ComovingIntegrationOn;	/*!< flags that comoving integration is enabled */
@@ -180,6 +199,9 @@ struct global_data_all_processes
 
   /* parameters determining output frequency */
   int SnapshotFileCount;	/*!< number of snapshot that is written next */
+#ifdef SUBFIND_HBT
+  double TimeBetOnTheFlySubfind, TimeNextOnTheFlySubfind; /*!< catalogue-only outputs of SUBFIND_HBT (0: none; a factor in comoving runs) */
+#endif
   double TimeBetSnapshot,	/*!< simulation time interval between snapshot files */
     TimeOfFirstSnapshot,	/*!< simulation time of first snapshot files */
     CpuTimeBetRestartFile,	/*!< cpu-time between regularly generated restart files */
@@ -210,7 +232,6 @@ struct global_data_all_processes
 
   int    CPU_TimeBinCountMeasurements[TIMEBINS];
   double CPU_TimeBinMeasurements[TIMEBINS][NUMBER_OF_MEASUREMENTS_TO_RECORD];
-  int LevelToTimeBin[GRAVCOSTLEVELS];
 
   /* variables that keep track of cumulative CPU consumption */
   double TimeLimitCPU;
@@ -226,7 +247,23 @@ struct global_data_all_processes
          MaxSizeTimestep;		/*!< maximum allowed timestep */
   double MaxRMSDisplacementFac;	/*!< this determines a global timestep criterion for cosmological simulations in comoving coordinates.  To this end, the code computes the rms velocity
 				   of all particles, and limits the timestep such that the rms displacement is a fraction of the mean particle separation (determined from the particle mass and the cosmological parameters). This parameter specifies this fraction. */
-  int MaxMemSize;
+  int WorkingMemoryPoolSize;		/*!< Per-MPI-task size in MB of the working memory pool, the scoped last-in-first-out arena mymalloc hands blocks out of.  NOT a total memory budget: the particle arrays, the tree, device scratch and the transport buffers are allocated outside it and accounted separately.  Worked out by the code from the tenants that actually draw on it, unless the parameter file asks for a size, in which case that size is used untouched. */
+  int NeighborLoopModeBThresholdSum;	/*!< optional Mode-A/B dispatch threshold on the summed active-neighbor count; -1 = unset (each loop's built-in default) */
+  int NeighborLoopModeBThresholdMax;	/*!< optional Mode-A/B dispatch threshold on the max-rank active-neighbor count; -1 = unset (each loop's built-in default) */
+  int NeighborLoopModeDThresholdSum;	/*!< optional lower bound on the summed active count for Mode D on the calls Mode B does not take; -1 = unset (= 0) */
+  int NeighborLoopModeDThresholdMax;	/*!< optional lower bound on the max-rank active count for Mode D on the calls Mode B does not take; -1 = unset (= the built-in 100000) */
+  int GPUElementOffloadMinCount;	/*!< per-MPI-task count of elements from which a per-particle loop runs on the device; sets the defaults of the particle-loop and drift counts below. -1 = unset (4096) */
+  int GPUTreeOffloadMinCount;	/*!< per-MPI-task count of tree-walk sources from which the walk runs on the device; sets the defaults of the tree-walk, gravity-walk and spatial-index counts. -1 = unset (4096) */
+  int GPUParticleLoopOffloadMinCount;	/*!< own count for the per-particle loops (cooling, nuclear network, turbulence driving, RT chemistry, grain drag, CBE integrator). -1 = unset (GPUElementOffloadMinCount), 0 = the device whenever there is any work */
+  int GPUDriftOffloadMinCount;	/*!< own count for the particle drift. -1 = unset (a quarter of GPUElementOffloadMinCount), 0 = the device whenever there is any work */
+  int GPUTreeWalkOffloadMinCount;	/*!< own count for the sources in one batch of a neighbour-loop tree walk, which is also the fewest actives Mode D takes on its busiest rank. -1 = unset (GPUTreeOffloadMinCount), 0 = the device whenever there is any work */
+  int GravityHostWalkBelowActive;	/*!< below this many RANK-LOCAL active gravity candidates the gravity tree walk runs on the host instead of the device. 0 disables the count-based routing. -1 = unset (a quarter of GPUTreeOffloadMinCount) */
+  int HostThreadMinCount;	/*!< per-MPI-task count of items from which a host loop runs on all OpenMP threads instead of one; sets the counts of the per-particle, neighbour-loop and bookkeeping host loops. -1 = unset (max(64, 4 x OpenMP threads)), 0 = threaded whenever there is any work */
+  double TreeUpdateFullSweep_ActiveFraction;	/*!< when the device runs the dynamic tree update, it drifts every node in the tree first (which also certifies the whole tree current for the walks that follow)
+					   only if the rank-local fraction of elements being updated is at least this; below it, it brings current just the chains of nodes the kick touches. 0 = always sweep every node; above 1 = chains only, with the sweep kept as the answer to a chain list that overflows. Default 2. */
+  int TreeUpdateHostBelowActive;	/*!< below this many RANK-LOCAL elements due a force update at the sync point, the dynamic tree update runs on the host, which drifts nodes lazily as it
+					   touches them instead of sweeping every node up front. 0 disables the count-based routing; the host still owns the rest of any time step in which a node has already been drifted lazily, since the device sweep
+					   cannot refresh those nodes' mirror. Default 1000. */
   double CourantFac;		/*!< Courant factor */
 #ifdef CBE_INTEGRATOR
   double CBEMassEffFloor;	/*!< CBE timestep m_eff floor fraction: m_eff = max(m_b, CBEMassEffFloor*m_cell) in the per-basis mass-depletion + moment-accel timestep criteria, so near-empty placeholder/free-slot bases cannot force an absurdly small step. Timestep-only (does not touch flux/update). Default 0.1. */
@@ -235,11 +272,23 @@ struct global_data_all_processes
   double CBECollisionCrossSection;	/*!< sigma/mu_p (cross-section per unit physical particle mass) in code units, for the intra-cell CBE collision operator + collisional Riemann term. 0 disables (no-op). */
 #endif
 
-  /* frequency of tree reconstruction/domain decomposition */
-  double TreeDomainUpdateFrequency;	/*!< controls frequency of domain decompositions  */
+  /* how much of the system has to be active before the tree is rebuilt, and before the particles
+     are redistributed between tasks. A decomposition always brings a new tree with it, so setting
+     the tree fraction above the domain fraction has no effect; setting it below rebuilds the tree
+     on steps that keep the existing decomposition. */
+  double TreeRebuild_ActiveFraction;	/*!< rebuild the gravity tree once this fraction of the system is active */
+  double DomainBuild_ActiveFraction;	/*!< redo the domain decomposition once this fraction of the system is active */
+  /* Adaptive load-balance weights: exponential moving averages over the decomposition history
+     (domain_update_adaptive_weights). Cross-step state, kept in All so a resume carries them: reset to
+     their seeds, the next split lands on different topnode boundaries and every rank gets a different
+     particle set. */
+  double DomainFacWork;		/*!< weight for gravity work */
+  double DomainFacWorkGas;	/*!< weight for hydro work (0 when no gas is present) */
+  double DomainFacLoad;		/*!< weight for particle count (memory) */
 #ifdef MHD_MODIFIED_GRADIENT
   double ActiveFractionForMGSweep;  /*!< minimum active gas fraction to trigger the global MG div(B) solve; on smaller timesteps the local CG correction is used instead */
   int Flag_SkipMGSolve;             /*!< per-timestep flag: 1 = skip MG global solve this step (use CG fallback), 0 = run MG */
+  double MG_RelativeFieldInvMeanB2; /*!< MHD_MODIFIED_GRADIENT_RELATIVE_FIELD_WEIGHT: 1 / mean |B|^2 over the cells of the last accepted MG solve, normalising its face weights (held until the next accepted solve; 0 before the first, or if the field was zero everywhere) */
 #endif
 #ifdef TWO_TEMPERATURE_PLASMA
   double TwoTemp_InitialTeOverTgas; /*!< initial T_e / T_gas ratio used at the LTE seed in eos.cc on the first call (when u_e_cell == 0). Default 1.0 (LTE start). Set to !=1 in the param file to start in a 2-T initial state, e.g. for the 2T_relaxation regression test (electrons cold, ions hot, watch the analytic Spitzer relaxation toward T_eq). */
@@ -265,19 +314,23 @@ struct global_data_all_processes
     SofteningStarsMaxPhys,	/*!< for type 4 */
     SofteningBndryMaxPhys;	/*!< for type 5 */
 
-  double ForceSoftening[6];	/*!< current (comoving) gravitational softening lengths for each particle type -- multiplied by a factor 1/KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER to define the maximum kernel extent - at that scale the force is Newtonian */
+  double ForceSoftening[6];	/*!< current (comoving) gravitational softening for each particle type, as the radius of the kernel's compact support
+                                     (the force is exactly Newtonian beyond it). Set from the Plummer-equivalent Softening_Type* parameters (capped
+                                     at their MaxPhys values in comoving runs) as softening / KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER (gravtree.cc):
+                                     2.8x the Plummer-equivalent value for a cubic spline */
 
   /*! If particle masses are all equal for one type, the corresponding entry in MassTable is set to this value, * allowing the size of the snapshot files to be reduced */
   double MassTable[6];
 
-  /* some filenames */
-  char InitCondFile[100],
-    OutputDir[100],
-    SnapshotFileBase[100],
-    RestartFile[100], ResubmitCommand[100], OutputListFilename[100];
+  /* some filenames: sized as the parameter reader's line buffers and every local path buffer. Fixed-size arrays, since this struct is sent and written as raw bytes. */
+  char InitCondFile[DEFAULT_PATH_BUFFERSIZE_TOUSE],
+    OutputDir[DEFAULT_PATH_BUFFERSIZE_TOUSE],
+    SnapshotFileBase[DEFAULT_PATH_BUFFERSIZE_TOUSE],
+    RestartFile[DEFAULT_PATH_BUFFERSIZE_TOUSE], ResubmitCommand[DEFAULT_PATH_BUFFERSIZE_TOUSE],
+    OutputListFilename[DEFAULT_PATH_BUFFERSIZE_TOUSE];
 
 #ifdef COOL_GRACKLE
-    char GrackleDataFile[100];
+    char GrackleDataFile[DEFAULT_PATH_BUFFERSIZE_TOUSE];
 #endif
     /*! table with desired output times */
     double OutputListTimes[MAXLEN_OUTPUTLIST];
@@ -291,6 +344,14 @@ struct global_data_all_processes
     double TimeBetTurbSpectrum;
     double TimeNextTurbSpectrum;
     int FileNumberTurbSpectrum;
+#endif
+#ifdef TURB_DRIVING_TARGET_SIGMA
+    double TurbDriving_TargetSigma_Radius;   /* only gas within this distance of the box centre is measured; <= 0: all gas */
+    double TurbDriving_TargetSigma_Kp;       /* proportional gain on ln(v_target / v_rms) */
+    double TurbDriving_TargetSigma_Ti;       /* integral time, in units of TurbDrive_MaxWavelength / TurbDrive_ApproxRMSVturb; <= 0: no integral term */
+    double TurbDriving_TargetSigma_Gain;     /* factor on the driving acceleration, set at each driving update */
+    double TurbDriving_TargetSigma_Integral; /* integral term, in units of ln(gain) */
+    int TurbDriving_TargetSigma_Started;     /* 0 until the first update that measures any gas */
 #endif
 #endif
 
@@ -383,6 +444,14 @@ struct global_data_all_processes
     int CR_secondary_target_bin[N_CR_PARTICLE_BINS][N_CR_PARTICLE_SPECIES];
     double CR_frag_secondary_coeff[N_CR_PARTICLE_BINS][N_CR_PARTICLE_SPECIES];
     double CR_frag_coeff[N_CR_PARTICLE_BINS];
+    double CR_diffusion_coeff_bin_factor[N_CR_PARTICLE_BINS]; /* each bin's diffusivity relative to GV protons, for the constant-coefficient models (diffusion_coefficient_constant) */
+    double CR_gamma_eos_in_bin[N_CR_PARTICLE_BINS]; /* each bin's CR adiabatic index (gamma_eos_of_crs_in_bin) */
+    double CR_ion_rate_weight[N_CR_PARTICLE_BINS];  /* each bin's static Bethe-Bloch ionization weight at bin center */
+    double CR_xm_e[N_CR_PARTICLE_BINS];             /* dimensionless energy lower bound (xm or xm^2) for slope LUT */
+    double CR_xp_e[N_CR_PARTICLE_BINS];             /* dimensionless energy upper bound (xp or xp^2) for slope LUT */
+    double CR_inv_log_width_e[N_CR_PARTICLE_BINS];  /* 1 / log(CR_xp_e / CR_xm_e) for slope LUT */
+    double CR_ln_xm[N_CR_PARTICLE_BINS];            /* log(min_rigidity / center_rigidity) */
+    double CR_ln_xp[N_CR_PARTICLE_BINS];            /* log(max_rigidity / center_rigidity) */
     double CR_rad_decay_coeff[N_CR_PARTICLE_BINS];
     int CR_species_ID_active_list[N_CR_PARTICLE_SPECIES];
 #endif
@@ -441,7 +510,7 @@ struct global_data_all_processes
     double AgeTracerRateNormalization;              /* Determines Fraction of time to do age tracer deposition (with checks depending on time bin width for current star) */
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
     double AgeTracerTimeBins[NUM_AGE_TRACERS+1];    /* Bin edges (left) for stellar age passive scalar tracers when using custom (uneven) bins the final value is the right edge of the final bin, hence a total size +1 the number of tracers */
-    char   AgeTracerListFilename[100];              /* file name to read ages from (in Myr) as a single column */
+    char AgeTracerListFilename[DEFAULT_PATH_BUFFERSIZE_TOUSE];              /* file name to read ages from (in Myr) as a single column */
 #else
     double AgeTracerBinStart;                       /* left bin edge of first age tracers (Myr) - for log spaced bins */
     double AgeTracerBinEnd;                         /* right bin edge of last age tracer (Myr)  - for log spaced bins */
@@ -509,8 +578,8 @@ struct global_data_all_processes
     double Initial_ISMDustChem_SiliconToCarbonRatio; /* sets rough mass ratio between silicates are carbonaceous dust for given initial depletion */
     double ISMDustChem_AtomicMassTable[NUM_ISMDUSTCHEM_ELEMENTS]; /* atomic mass for each element in metallicity field */
     double ISMDustChem_SNeSputteringShutOffTime; /* amount of time to turn off thermal sputtering after SNe event to avoid double counting dust destruction */
-    int ISMDustChem_SilicateMetallicityFieldIndexTable[GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES]; /* index in metallicity field for elements which make up silicate dust (O, Mg, Si, and possibly Fe) */
-    double ISMDustChem_SilicateNumberOfAtomsTable[GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES]; /* number of O, Mg, Si, and possibly Fe in one formula unit of silicate dust */
+    int ISMDustChem_SilicateMetallicityFieldIndexTable[GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES]; /* index in metallicity field for elements which make up silicate dust (O, Mg, Si, and Fe) */
+    double ISMDustChem_SilicateNumberOfAtomsTable[GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES]; /* number of O, Mg, Si, and Fe in one formula unit of silicate dust */
     double ISMDustChem_EffectiveSilicateDustAtomicWeight; /* atomic weight of one formula unit of silicate dust, depends on which optional module you use */
     // Scaling arguements from parameter file used to adjust each dust process
     double ISMDustChem_SNeIIDustScaling;
@@ -520,17 +589,14 @@ struct global_data_all_processes
     double ISMDustChem_ThermalSputteringScaling;
     double ISMDustChem_AccretionTcutoffScaling;
     double ISMDustChem_SNeGasClearedOfDustScaling;
-#if (GALSF_ISMDUSTCHEM_MODEL & 2)
-    double ISMDustChem_SpeciesBulkDens[4]; /* condensed bulk density for silicates, carbonaceous, SiC, and metallic iron */
+    double ISMDustChem_SpeciesBulkDens[3]; /* condensed bulk density for silicates, carbonaceous, and metallic iron */
     int ISMDustChem_TrackedSpeciesIDTable[NUM_ISMDUSTCHEM_SPECIES]; /* contains unique ID numbers for each tracked dust species which correspond to their location in ISMDustChem_SpeciesFieldIndexTable. Returns -1 for untracked species  */
-    int ISMDustChem_SpeciesFieldIndexTable[6]; /* index in dust species field for given dust species. Length should be equal to the number of unique indices listed below. */
+    int ISMDustChem_SpeciesFieldIndexTable[NUM_ISMDUSTCHEM_SPECIES_IDS]; /* index in dust species field for given dust species. Sparse table indexed by fixed species ID (0..NUM_ISMDUSTCHEM_SPECIES_IDS-1), returns the packed field slot or -1 if untracked. */
     int ISMDustChem_Sil_Index;
     int ISMDustChem_Carb_Index;
-    int ISMDustChem_SiC_Index;
     int ISMDustChem_FreeIron_Index ;
     int ISMDustChem_ORes_Index;
     int ISMDustChem_InclIron_Index;
-#endif
 #if defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
     double UnitGrainNumber; /* factor to convert internal grain number unit to number of grains */
     double UnitGrainLength_in_cm; /* factor to convert internal grain length unit to cm */
@@ -547,6 +613,10 @@ struct global_data_all_processes
     double ISMDustChem_GrainBinSize; /* bin width of logarithmically spaced grain sizes */
     double ISMDustChem_GrainBinEdges[NUM_ISMDUSTCHEM_SIZE_BINS+1]; /* edges of each grain size bin */
     double ISMDustChem_GrainBinCenters[NUM_ISMDUSTCHEM_SIZE_BINS]; /* centers of each grain size bin in log space */
+    double ISMDustChem_C_NiNj[NUM_ISMDUSTCHEM_SIZE_BINS][NUM_ISMDUSTCHEM_SIZE_BINS]; /* pre-computed coefficients for coagulation/shattering polynomial */
+    double ISMDustChem_C_Njsi[NUM_ISMDUSTCHEM_SIZE_BINS][NUM_ISMDUSTCHEM_SIZE_BINS];
+    double ISMDustChem_C_Nisj[NUM_ISMDUSTCHEM_SIZE_BINS][NUM_ISMDUSTCHEM_SIZE_BINS];
+    double ISMDustChem_C_sisj[NUM_ISMDUSTCHEM_SIZE_BINS][NUM_ISMDUSTCHEM_SIZE_BINS];
 #endif
 #endif
 
@@ -557,7 +627,7 @@ struct global_data_all_processes
 #ifndef GR_TABULATED_COSMOLOGY_W
 #define GR_TABULATED_COSMOLOGY_W
 #endif
-  char TabulatedCosmologyFile[100];	/*!< tabulated parameters for expansion and/or gravity */
+  char TabulatedCosmologyFile[DEFAULT_PATH_BUFFERSIZE_TOUSE];	/*!< tabulated parameters for expansion and/or gravity */
 #ifdef GR_TABULATED_COSMOLOGY_G
   double Gini;
 #endif
@@ -590,6 +660,17 @@ struct global_data_all_processes
 
 #if defined(CONDUCTION_SPITZER) || defined(VISCOSITY_BRAGINSKII)
     double ElectronFreePathFactor;	/*!< Factor to get electron mean free path */
+#endif
+
+#ifdef GENERAL_RELATIVITY
+#if (GR_METRIC==1)
+  double MetricParams[2];       /*!< Kerr metric: mass and dimensionless spin of the black hole (GR_Mass, GR_Spin in the parameter file) */
+#endif
+#if (GR_METRIC<0)
+  char GR_MetricTableFile[DEFAULT_PATH_BUFFERSIZE_TOUSE]; /*!< tabulated static spherically symmetric metric (TOV): "# N log" header, then N rows "r M(r) -g_tt r_iso" */
+  double *GR_MetricTable;       /*!< the table in shared (device-visible) memory: [0,N) r, [N,2N) M, [2N,3N) -g_tt, [3N,4N) r_iso */
+  int GR_MetricTableN, GR_MetricTableLog;
+#endif
 #endif
 
 #ifdef MAGNETIC
@@ -644,19 +725,44 @@ struct global_data_all_processes
 #endif
 
 #if defined(EOS_TILLOTSON) || defined(EOS_ELASTIC)
-  double Tillotson_EOS_params[7][18]; /*! < holds parameters for Tillotson EOS for solids; slots 12-15 (k_Weibull, m_Weibull, mu_DP, alpha_0) and slots 16-17 (P_e, P_s) are used only under EOS_DAMAGE_POROSITY */
+  double Tillotson_EOS_params[N_TILLOTSON_MATERIALS][10]; /*! < Tillotson EOS coefficients a, b, u_0, rho_0, A, B, u_s, u_s', alpha, beta per row (0 = custom, 1-6 presets) */
+#endif
+#ifdef EOS_ELASTIC
+  struct solid_material SolidMaterial[N_SOLID_MATERIAL_IDS]; /*!< strength/damage/porosity per CompositionType, resolved at startup: read through solid_material_of() */
+  struct solid_material SolidMaterialCustom; /*!< the custom material (CompositionType 0 of a Tillotson or plain elastic build), from the SolidMaterial_* parameters */
+#ifdef EOS_DAMAGE_POROSITY
+  double FractureOutOfPlaneExtent; /*!< 1D/2D tensile flaws: thickness (2D) or cross-sectional area (1D) that turns an element's NDIM-volume into a volume */
+  double SolidMaterialPresetFractureActivation[N_TILLOTSON_MATERIALS]; /*!< per preset row 1-6: its fracture law (SolidMaterialPreset<N>_FractureActivation; not given = tensile flaws) */
+  double SolidMaterialPresetPorosity[N_TILLOTSON_MATERIALS][3]; /*!< per preset row 1-6: InitialDistention, CrushPressureElastic, CrushPressureSolid (SolidMaterialPreset<N>_*; not given = the preset's own) */
+#endif
+#ifdef EOS_ELASTIC_MELT
+  struct solid_strength_model SolidStrengthModel[N_SOLID_MATERIAL_IDS]; /*!< melt and cavitation per CompositionType, resolved at startup */
+  struct solid_strength_model_input SolidStrengthModelCustom; /*!< the custom material's SolidMaterial_Melt* / _CavitationStrength parameters */
+  struct solid_strength_model_input SolidStrengthModelPreset[N_TILLOTSON_MATERIALS]; /*!< per preset row 1-6: SolidMaterialPreset<N>_* overrides */
+#endif
 #endif
 
 #ifdef EOS_TABULATED
-    char EosTable[100];
+    char EosTable[DEFAULT_PATH_BUFFERSIZE_TOUSE];
 #endif
 
 #ifdef EOS_ANEOS
-#ifndef ANEOS_MAX_MATERIALS
-#define ANEOS_MAX_MATERIALS 7
-#endif
     int  AneosNumMaterials;                       /* number of ANEOS material tables to load */
-    char AneosTableFiles[ANEOS_MAX_MATERIALS][256]; /* file paths for each material's SESAME table */
+    char AneosTableFiles[EOS_ANEOS_MAX_MATERIALS][DEFAULT_PATH_BUFFERSIZE_TOUSE]; /* file paths for each material's SESAME table */
+#ifdef EOS_ELASTIC
+    int  AneosSolidMaterialChoice[EOS_ANEOS_MAX_MATERIALS];                   /* per table: 1-6 = preset, 0 = the table's own values (AneosTable<N>_SolidMaterial) */
+    struct solid_material AneosSolidMaterialCustom[EOS_ANEOS_MAX_MATERIALS];  /* per table custom values (AneosTable<N>_ShearModulus etc.) */
+#ifdef EOS_ELASTIC_MELT
+    struct solid_strength_model_input AneosSolidStrengthModel[EOS_ANEOS_MAX_MATERIALS]; /* per table AneosTable<N>_Melt* / _CavitationStrength parameters */
+#endif
+#endif
+#endif
+
+#ifdef RANDOMIZE_GRAVTREE
+    long long RandomTreeDraws;  /*!< how many random tree offsets or frame shifts have been drawn: with the time, it names each draw, so decompositions at one time differ. Lives here so a restart resumes the same sequence. */
+#endif
+#ifdef RANDOMIZE_GRAVTREE_PERIODIC
+    Vec3<double> RandomShift;   /*!< how far the coordinates presently sit from the frame the initial conditions were written in, kept in [0,box). Subtracted back out wherever a physical coordinate is reported. Lives here so a restart resumes in the frame it stopped in. */
 #endif
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
@@ -699,7 +805,7 @@ struct global_data_all_processes
   double Sink_jet_precess_period;
 #endif
 #ifdef NUCLEAR_NETWORK
-    char NuclearNetworkDataFile[256];
+    char NuclearNetworkDataFile[DEFAULT_PATH_BUFFERSIZE_TOUSE];
     double NuclearBurningFloor_T;
     double NuclearBurningFloor_rho;
     double NuclearNSE_T_threshold;

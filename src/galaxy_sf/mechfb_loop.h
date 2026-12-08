@@ -1,18 +1,16 @@
 /* mechfb_loop.h — MechFBSpec for the runner-template port of
- * mechanical_fb_evaluate_gpu (Phase 4 / Wave 3 / 3e.1).
+ * mechanical_fb_evaluate_gpu.
  *
- * Milestone 3 (physics-complete): full Spec contract — real pair_kernel
+ * Physics-complete: full Spec contract — real pair_kernel
  * (calls mechanical_fb_pair_kernel in mechanical_fb_functions.h), real
  * load_active (builds MechFBLocalIn + MechFBSourceMode + DeviceContext
  * snapshots per active per mode), real reset_per_iter_device_context
  * (repack + mode-machine advance).
  *
- * SSOT design: ../OPEN_3d_mechfb_design.md (v0.4-final, codex-approved).
- *
- * Aux is HOST-ONLY (existing iterative-runner contract; design v0.4-final
- * correction). Mutable per-iter state visible to the device lives in
- * MechFBDeviceContext (extends NeighborLoopDeviceContextBase, captured by
- * value into the device lambda each iter).
+ * Aux is HOST-ONLY (existing iterative-runner contract). Mutable per-iter
+ * state visible to the device lives in MechFBDeviceContext (extends
+ * NeighborLoopDeviceContextBase, captured by value into the device lambda
+ * each iter).
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO. */
 #pragma once
@@ -47,7 +45,7 @@
  *     mechanical_fb_per_source_setup. Avoids re-running per_source_setup
  *     for every pair.
  *   - DeviceContext field snapshots (LocalGasMechFBInfoTemp / d_gas_iter /
- *     num_local_gas / oracle_dry_run / P_base / CellP_base) — pair_kernel
+ *     num_local_gas / P_base / CellP_base) — pair_kernel
  *     does NOT receive DeviceContext, so any ctx-derived value the j-side
  *     writes need must ride here.
  *
@@ -70,17 +68,11 @@ struct MechFBActiveState {
      * top of the retired legacy evaluator's kernel. Without it, a
      * source in the toplevel superset that is NOT active for THIS specific
      * mode would still run pair_kernel for every neighbor — for modes 0+ that
-     * would atomic-add N_injected even with otherwise-zero deltas (codex r7
-     * 2026-05-14). pair_kernel early-returns on !is_active_this_mode;
+     * would atomic-add N_injected even with otherwise-zero deltas.
+     * pair_kernel early-returns on !is_active_this_mode;
      * after_iter_global re-checks host-side and skips the per-mode source
      * write for inactive entries. */
     bool                   is_active_this_mode;
-
-    /* Per-call cosmology + physics + unit factors (codex r6 fix). Carried
-     * per-active so the pair kernel reads scalars.* instead of bare All.* —
-     * follows the density-port pattern (DensitySpec::ActiveData also stores
-     * a CallScalars copy). Cost ~200 B per active; trivially copyable. */
-    MechFBCallScalars      scalars;
 
     /* DeviceContext snapshots routed through ActiveData because pair_kernel
      * has no ctx parameter. Trivially copyable; cost is a few pointers + ints
@@ -89,9 +81,11 @@ struct MechFBActiveState {
     struct MechFBGasDelta *d_gas_iter;               /* ghost-side scratch (Mode A multi-rank only; nullptr when num_ghosts==0) */
     int                    num_local_gas;            /* = N_gas      ; home/non-gas boundary */
     int                    num_local_particles;      /* = NumPart    ; non-gas/imported-ghost boundary */
-    bool                   oracle_dry_run;
     struct particle_data  *P_base;                   /* dctx.P; pair_kernel needs full P array for the refactored legacy kernel */
     struct gas_cell_data  *CellP_base;               /* dctx.CellP; nullable when CellP unavailable */
+    int                   *d_touched_local_gas;      /* compact list of local gas cells transitioning N_injected 0->1 */
+    int                   *d_n_touched_local_gas;    /* atomic count (>cap signals fallback full scan) */
+    int                    touched_local_gas_cap;
 };
 
 /* AccumData = legacy MechFBOut (M_coupled + Area_weighted_sum[]). */
@@ -118,7 +112,6 @@ struct MechFBDeviceContext : NeighborLoopDeviceContextBase {
     /* Mutable across iters (set by after_iter_global; runner re-captures). */
     int   loop_iteration;                         /* = modes[mode_idx] */
     int   mode_idx;                               /* 0..num_modes-1 */
-    bool  oracle_dry_run;                         /* set via Spec::set_oracle_brute_pass */
 
     /* Immutable across iters but device-visible (set in populate_device_context). */
     int   num_modes;                              /* 3 / 4 / 5 / 6 per FIRE flags */
@@ -130,6 +123,9 @@ struct MechFBDeviceContext : NeighborLoopDeviceContextBase {
     struct MechFBGasDelta      *LocalGasMechFBInfoTemp;  /* SharedSpace, length num_local_gas */
     struct MechFBGasDelta      *d_gas_iter;              /* SharedSpace, length n_ghost_alloc, nullptr in Mode B */
     const struct MechFBLocalIn *per_active_local;        /* SharedSpace, length num_active; repacked per iter */
+    int                        *d_touched_local_gas;     /* SharedSpace compact touched local gas indices */
+    int                        *d_n_touched_local_gas;   /* SharedSpace atomic touched count */
+    int                         touched_local_gas_cap;
 };
 
 /* ============================================================================
@@ -149,6 +145,17 @@ struct MechFBDeviceContext : NeighborLoopDeviceContextBase {
 struct MechFBSpec {
     /* Identity */
     static constexpr const char *loop_name = "mechfb";
+    /* Eval-thread tier: every j-side write is a Kokkos::atomic_* into the
+     * MechFBGasDelta buffer (gd) — atomic_add for the reductions (m/TE/KE/Z/p/
+     * CR/N/dust injected), atomic_max for max_source_wakeup (order-invariant).
+     * No direct P[j]/CellP[j] write, no gd read-back.
+     * Deltas are per-pair-independent (stable P[j] snapshot + local copies,
+     * NO running cross-source state → not the thermal_fb read-then-write class),
+     * so the i-side myout is order-independent and only the FP atomic-add
+     * reduction on gd re-orders → ulp class. The ghost-writeback apply
+     * (verify_and_assign_local_mechfb_integrals) runs post-eval, outside the
+     * threaded region. → EpsilonAtomic (not bitwise). */
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic;
 
     /* Search policy: NGB_SEARCH_SYMMETRIC + gas-only — mirrors the
      * retired legacy evaluator's gpu_ngb_list_build call. */
@@ -164,18 +171,15 @@ struct MechFBSpec {
     static constexpr bool           uses_ghost_write_detector = false;
 
     /* Convergence + iter policy. Mode-machine: max_iters = 6 covers the
-     * widest FIRE config (-2..3); accum/radius tolerances are non-radius-
-     * iterative and never trigger Converged-by-tolerance (after_iter uses
-     * mode_idx to drive the state machine). */
-    static constexpr double accum_tolerance  = 1e-8;
-    static constexpr double radius_tolerance = 1e-9;
+     * widest FIRE config (-2..3). This loop is not radius-iterative; after_iter
+     * uses mode_idx to drive the state machine. */
     using                    IterControl = Iterative;
     using                    IterScratch = NoIterScratch;
     static constexpr int     max_iters   = 6;
 
     /* Mode A CSR policy. mode_a_rebuild_csr_every_iter=false is LOAD-BEARING
      * (design §F): preserves legacy 1-CSR-shared-across-6-modes optimization. */
-    static constexpr double mode_a_csr_buffer_factor      = 1.3;
+    static constexpr double mode_a_csr_buffer_factor      = 1.0;   /* fixed radius across its iterations: no AdjustRadius */
     static constexpr bool   mode_a_rebuild_csr_every_iter = false;
 
     /* Single j-mask subgroup (gas-only). SupportsSubgroups OMITTED (default
@@ -191,21 +195,16 @@ struct MechFBSpec {
 
     /* Aux — host-only per-call state. Owned by mechanical_fb_calc_toplevel
      * (lives on the toplevel stack for the duration of the runner call).
-     * Mutable per-iter from reset_per_iter_device_context (advances mode_idx
-     * + refills host_locals_scratch) and from after_iter_global (per-active
-     * n_couplings_thistask increment when accum.M_coupled > 0; production-only
-     * per codex r6). */
+     * Mutable per-iter from reset_per_iter_device_context (advances mode_idx). */
     struct Aux {
         int                          num_modes;                 /* 3..6 per FIRE flags */
         int                          modes[6];                  /* {-2, -1, 0, 1, 2, 3} */
         int                          mode_idx;                  /* 0..num_modes-1 */
-        std::vector<MechFBLocalIn>   host_locals_scratch;       /* [num_active]; repacked each iter */
         struct MechFBGasDelta       *LocalGasMechFBInfoTemp;    /* SharedSpace ptr; owned by toplevel */
         int                          num_local_gas;             /* = N_gas */
         int                          num_local_particles;       /* = NumPart (= ghost_get_num_local()) */
-        int                          n_couplings_thistask;      /* accumulated host-side counter */
 
-        /* Milestone 3.5 — ghost-side scratch + ghost-writeback validation counter.
+        /* Ghost-side scratch + ghost-writeback validation counter.
          * Aux is the SOLE OWNER of d_gas_iter: lazy alloc/grow in
          * reset_per_iter_device_context based on ghost_get_num_ghosts(); free
          * via cleanup_device_context (single free path; mechfb_run_iterative
@@ -218,7 +217,7 @@ struct MechFBSpec {
          * ghost-side MechFBGasDelta entry is shipped. End of mechfb_run_iterative
          * MPI_Allreduce-sums across ranks and rank-0 prints; nonzero proves the
          * new Mode-A-multi-rank ghost-writeback path was actually exercised
-         * (codex review 2026-05-14: "did not abort" is not sufficient evidence). */
+         * ("did not abort" alone is not sufficient evidence). */
         long long                    total_ghost_packs;
 
     };
@@ -239,21 +238,23 @@ struct MechFBSpec {
                                        int active_slot, int i,
                                        const AccumData& accum);
 
-    static void merge_accum(AccumData& local, const AccumData& peer);
+    /* merge_accum — Mode B remote peer accumulator merge. M_coupled adds;
+     * Area_weighted_sum[] adds per element. Mirrors the legacy device-side
+     * accumulation in mechanical_fb_pair_kernel (myout.Area_weighted_sum[k] +=). */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local, const AccumData& peer) {
+        local.M_coupled += peer.M_coupled;
+        for (int k = 0; k < AREA_WEIGHTED_SUM_ELEMENTS; ++k) {
+            local.Area_weighted_sum[k] += peer.Area_weighted_sum[k];
+        }
+    }
 
-    /* Oracle suppression: flips ctx.oracle_dry_run; pair_kernel gates j-side
-     * atomic writes on the flag (i-side accum still completed). */
-    static void set_oracle_brute_pass(DeviceContext& ctx, bool on);
-
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
-
-    /* Per-active post-iter hook — STATUS-ONLY (codex r6 fix 2026-05-14).
+    /* Per-active post-iter hook — STATUS-ONLY.
      * Returns NeedsMore until iter_index >= num_modes-1, then Converged.
-     * Must NOT mutate host P[i] / CellP[i] / Aux: the iterative runner calls
-     * after_iter twice with oracle enabled (production accum at runner.cc:4128
-     * + oracle accum at runner.cc:4189), so any mutation here would double-
-     * apply under GIZMO_NLR_ORACLE=1. Source-side host writes live in
-     * after_iter_global (production-only; runner.cc:4310-4313). */
+     * Must NOT mutate host P[i] / CellP[i] / Aux. It is called from inside the
+     * runner's per-iter convergence pass, which visits only the slots still in
+     * the compacted active set; the source-side host writes have to see every
+     * slot of the subgroup, so they live in after_iter_global instead. */
     static IterResult after_iter(const AfterIterContext<MechFBSpec>& ctx,
                                  const AccumData& accum);
 
@@ -263,19 +264,16 @@ struct MechFBSpec {
      *   mode -2: mech_fb_apply_aws_out for k in [0, 7)
      *   mode -1: mech_fb_apply_aws_out for k in [7, AREA_WEIGHTED_SUM_ELEMENTS)
      *   mode >= 0 (and accum.M_coupled > 0): mech_fb_apply_source_mass_out
-     *     + aux->n_couplings_thistask++
-     * Runs ONCE per outer iter (production-only — runner.cc:4310-4313 calls
-     * it AFTER both production+oracle after_iter passes and after oracle
-     * compare), so oracle dual-walk does not double-apply. */
+     * Runs ONCE per outer iter, after the per-active after_iter pass. */
     static void after_iter_global(const neighbor_loop_args& args,
                                   const NlrIterDriver<MechFBSpec>& drv);
 
-    /* Per-iter device-context refresh (Phase 4.B.0 step 2c.1 SFINAE hook).
+    /* Per-iter device-context refresh (SFINAE-detected hook).
      * Runner calls this once per outer iter BEFORE per-subgroup dispatch with
      * mutable ctx. Responsibilities:
      *   - set ctx.mode_idx = iter_index, ctx.loop_iteration = aux->modes[iter_index]
-     *   - call mechfb_repack_per_active_local for the new mode (reads host P[i]
-     *     post-after_iter_global writes, writes MechFBLocalIn into ctx.per_active_local UVM)
+     *   - fill ctx.per_active_local directly via mech_fb_local_fill for the new mode
+     *     (reads host P[i] post-after_iter_global writes)
      * Critical: without this hook the runner stays on the iter-0 mode forever. */
     static void reset_per_iter_device_context(const neighbor_loop_args_iterative& args,
                                                DeviceContext& ctx,
@@ -283,7 +281,7 @@ struct MechFBSpec {
 
     /* Custom ghost-writeback callback (MechFBGasDelta is a parallel array, not
      * a gas_cell_data member — manifest macros don't fit; pattern from
-     * sinks/sink_swk_loop.cc:194-455). Milestone 3.5: real callback bundle in
+     * sinks/sink_swk_loop.cc:194-455). The real callback bundle in
      * mechfb_writeback_detail (mechfb_loop.cc) ships nonzero ghost-side
      * MechFBGasDelta entries to home ranks. ghost_writeback_begin populates
      * the bundle's Ctx from Aux (d_gas_iter, LocalGasMechFBInfoTemp,
@@ -328,14 +326,14 @@ struct MechFBSpec {
             a.pos[2]   = (MyDouble)dctx.P[i].Pos[2];
             a.h_search = (MyFloat) h_search;
         }
-        /* Carry the per-call scalars on the ActiveData so pair_kernel + the
-         * refactored mechanical_fb_pair_kernel / inject_cosmic_rays_into_delta
-         * read scalars.* (precomputed unit factors, cf_atime/etc., CR rigidity
-         * arrays) without touching bare All.*. Density port pattern (codex r6
-         * fix). */
-        a.scalars = scalars;
+        /* The per-call scalars reach pair_kernel + the refactored
+         * mechanical_fb_pair_kernel / inject_cosmic_rays_into_delta as their
+         * own argument (precomputed unit factors, cf_atime/etc., CR rigidity
+         * arrays), so those bodies never touch bare All.*. Follows the
+         * pattern. */
 
-        /* Per-mode active mask (codex r7 fix) — mirrors the retired legacy
+
+        /* Per-mode active mask — mirrors the retired legacy
          * evaluator's per-mode active guard. ctx.P points at the runner-managed
          * particle array (Mode A: arena P_gpu; Mode B: owner-local P), both
          * of which have stable .SNe_ThisTimeStep / .MassReturn_ThisTimeStep /
@@ -347,30 +345,28 @@ struct MechFBSpec {
          * Computed ONCE per active per iter here; pair_kernel reads via
          * active.source_mode. Takes scalars for All.cf_atime / All.cf_a3inv /
          * All.CosmicRay_SNeFraction / UNIT_*_IN_* reads. */
-        mechanical_fb_per_source_setup(a.local, a.loop_iteration, a.scalars, a.source_mode);
+        mechanical_fb_per_source_setup(a.local, a.loop_iteration, scalars, a.source_mode);
 
         /* Snapshot DeviceContext fields the pair kernel needs but cannot read
          * directly (pair_kernel has no ctx parameter).
          *
-         * MPI- AND ORACLE-SAFETY: every field set below is rank-local AND
-         * eval-pass-local. They get OVERWRITTEN by
-         * MechFBSpec::bind_active_to_eval_context (below) inside the runner's
-         * evaluate_pairs_post_drift, once per active per eval pass, using the
-         * exact eval ctx in play. So:
-         *   - Mode-B-remote PEER eval on a receiver rank uses receiver's ctx
-         *     (not sender's stale pointers shipped via MPI envelope).
-         *   - Oracle brute-pass uses ctx_oracle_*.oracle_dry_run = true (not
-         *     the false captured here at original load_active time), so j-side
-         *     atomic writes are suppressed during brute as designed.
+         * MPI SAFETY: every field set below is rank-local AND eval-pass-local.
+         * They get OVERWRITTEN by MechFBSpec::bind_active_to_eval_context
+         * (below) inside the runner's evaluate_pairs_post_drift, once per
+         * active per eval pass, using the exact eval ctx in play — so a
+         * Mode-B-remote PEER eval on a receiver rank uses the receiver's ctx,
+         * not the sender's stale pointers shipped via the MPI envelope.
          * The values set here matter only for the FIRST eval pass on the
-         * active rank in Production mode (the bind hook is idempotent there). */
+         * active rank (the bind hook is idempotent there). */
         a.LocalGasMechFBInfoTemp = dctx.LocalGasMechFBInfoTemp;
         a.d_gas_iter             = dctx.d_gas_iter;
         a.num_local_gas          = dctx.num_local_gas;
         a.num_local_particles    = dctx.num_local_particles;
-        a.oracle_dry_run         = dctx.oracle_dry_run;
         a.P_base                 = dctx.P;
         a.CellP_base             = dctx.CellP;
+        a.d_touched_local_gas    = dctx.d_touched_local_gas;
+        a.d_n_touched_local_gas  = dctx.d_n_touched_local_gas;
+        a.touched_local_gas_cap  = dctx.touched_local_gas_cap;
 
         return a;
     }
@@ -378,32 +374,33 @@ struct MechFBSpec {
     /* Per-eval-pass binding hook (see nlr_spec_has_bind_active_to_eval_context
      * docstring in mesh/neighbor_loop_runner.h). The runner calls this for
      * every active right before its pair_kernel inside evaluate_pairs_post_drift,
-     * with the EXACT ctx of that eval pass — so:
-     *   1. Mode-B-remote PEER eval: receiver's ctx values overwrite the
-     *      sender's rank-local snapshots that arrived via MPI envelope
-     *      (fixes the np=2 wind_singlestar SIGSEGV in mechanical_fb_pair_kernel
-     *      where rank 0 was using rank 1's P_base etc).
-     *   2. Oracle paths (OracleCompare / OracleIterative): the runner copies
-     *      ctx into ctx_oracle_* and flips oracle_dry_run via
-     *      set_oracle_brute_pass on the COPY. Without per-eval-pass binding,
-     *      active.oracle_dry_run would stay at the original ctx's value
-     *      (false) on the brute pass, j-side atomic_adds would fire twice,
-     *      and the oracle would silently miss the double-coupling. Codex
-     *      flagged this 2026-05-20 after the initial rebind-only fix.
+     * with the EXACT ctx of that eval pass — so on a Mode-B-remote PEER eval
+     * the receiver's ctx values overwrite the sender's rank-local snapshots
+     * that arrived via MPI envelope (fixes the np=2 wind_singlestar SIGSEGV in
+     * mechanical_fb_pair_kernel where rank 0 was using rank 1's P_base etc).
      *
      * Source-owned physics fields (pos, h_search, local, source_mode,
-     * loop_iteration, is_active_this_mode, scalars) are preserved here — they
-     * describe the sender's star / per-call physics and are stable across
-     * ranks and eval passes. */
+     * loop_iteration, is_active_this_mode) are preserved here — they describe
+     * the sender's star and travel with the query over the envelope.
+     *
+     * Per-call scalars are NOT among them and must not be added: they are one
+     * value for the whole call, passed as their own argument, and the receiver
+     * uses its OWN snapshot. That is sound only because CallScalars is
+     * required to be rank-invariant (neighbor_loop_runner.h TRAP 1). A
+     * rank-local value put there would NOT travel with the query and the two
+     * ranks would compute different physics for the same pair; such a field
+     * belongs in ActiveData, which does travel. */
     static void bind_active_to_eval_context(const DeviceContext& eval_ctx,
                                              ActiveData& active) {
         active.LocalGasMechFBInfoTemp = eval_ctx.LocalGasMechFBInfoTemp;
         active.d_gas_iter             = eval_ctx.d_gas_iter;
         active.num_local_gas          = eval_ctx.num_local_gas;
         active.num_local_particles    = eval_ctx.num_local_particles;
-        active.oracle_dry_run         = eval_ctx.oracle_dry_run;
         active.P_base                 = eval_ctx.P;
         active.CellP_base             = eval_ctx.CellP;
+        active.d_touched_local_gas    = eval_ctx.d_touched_local_gas;
+        active.d_n_touched_local_gas  = eval_ctx.d_n_touched_local_gas;
+        active.touched_local_gas_cap  = eval_ctx.touched_local_gas_cap;
     }
 
     KOKKOS_INLINE_FUNCTION
@@ -420,20 +417,21 @@ struct MechFBSpec {
     /* pair_kernel — runner-template port of the legacy per-pair body.
      *
      * Delegates the actual physics to mechanical_fb_pair_kernel (signature
-     * refactored in milestone 3 to accept home/ghost gas-delta pointers +
-     * num_local_gas + oracle_dry_run). The runner-port responsibilities here:
+     * refactored to accept home/ghost gas-delta pointers +
+     * num_local_gas). The runner-port responsibilities here:
      *   1. Pre-filter (Pj.Type==0 / Mass>0, dp/r2, h_i/h_j gate, r2max gate)
      *      mirroring mechanical_fb_evaluate_gpu's inner neighbor loop.
      *   2. Route j-side writes: home gas → LocalGasMechFBInfoTemp[j];
-     *      imported ghost → d_gas_iter[j-num_local_particles] (milestone 3.5
-     *      ghost-writeback path; shipped to home ranks via custom bundle callback).
-     *   3. Forward to mechanical_fb_pair_kernel with ownership-split + oracle
+     *      imported ghost → d_gas_iter[j-num_local_particles] (ghost-writeback
+     *      path; shipped to home ranks via custom bundle callback).
+     *   3. Forward to mechanical_fb_pair_kernel with the ownership-split
      *      params from ActiveData. */
     KOKKOS_INLINE_FUNCTION
     static void pair_kernel(const ActiveData& i_active,
                             const NeighborData& neighbor,
-                            AccumData& accum, NoScatter& /*scatter*/) {
-        /* Per-mode active mask (codex r7 fix) — equivalent of the retired
+                            AccumData& accum, NoScatter& /*scatter*/,
+                            const CallScalars& cs) {
+        /* Per-mode active mask — equivalent of the retired
          * legacy evaluator's per-mode active guard. Sources in the toplevel superset
          * that are NOT active for THIS specific mode short-circuit the entire
          * pair body. Without this guard, mode>=0 calls for inactive sources
@@ -471,7 +469,7 @@ struct MechFBSpec {
          * the gas-only mask in load_neighbor rejects local non-gas before
          * we get here (defensive abort fires inside the helper if it doesn't).
          *
-         * Milestone 3.5 (multi-rank Mode A): the d_gas_iter buffer is lazily
+         * In multi-rank Mode A, the d_gas_iter buffer is lazily
          * allocated and zeroed each iter by reset_per_iter_device_context
          * based on ghost_get_num_ghosts(); ghost_writeback_begin/end pair
          * (declared below, defined in mechfb_loop.cc) ships nonzero deltas
@@ -480,13 +478,15 @@ struct MechFBSpec {
             i_active.local, i_active.source_mode, i_active.loop_iteration,
             neighbor.neighbor_index,
             i_active.P_base, i_active.CellP_base,
-            i_active.scalars,
+            cs,
             /*home_gas_delta      */ i_active.LocalGasMechFBInfoTemp,
             /*ghost_gas_delta     */ i_active.d_gas_iter,
             /*num_local_gas       */ i_active.num_local_gas,
             /*num_local_particles */ i_active.num_local_particles,
-            /*oracle_dry_run      */ i_active.oracle_dry_run,
-            dp, r2, accum);
+            dp, r2, accum,
+            i_active.d_touched_local_gas,
+            i_active.d_n_touched_local_gas,
+            i_active.touched_local_gas_cap);
     }
 };
 
@@ -496,24 +496,16 @@ struct MechFBSpec {
  * mechfb_compute_num_modes — picks 3/4/5/6 per FIRE config.
  * mechfb_populate_aux_initial — fills Aux from caller-provided lists at the
  *   start of mechanical_fb_calc_toplevel (before the runner call).
- * mechfb_repack_per_active_local — host-side per-mode repack of MechFBLocalIn
- *   into the SharedSpace per_active_local buffer. Called from
- *   after_iter_global between iters; also called once initially in
- *   populate_device_context before the first iter.
  * ========================================================================== */
 int  mechfb_compute_num_modes(void);
 void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
-                                 int num_active,
                                  struct MechFBGasDelta *LocalGasMechFBInfoTemp,
                                  int num_local_gas);
-void mechfb_repack_per_active_local(const neighbor_loop_args& args,
-                                    MechFBSpec::Aux& aux,
-                                    int loop_iteration);
 
 #endif /* GALSF_FB_MECHANICAL */
 
-/* NOTE: toplevel helpers callable from non-GPU TUs (mechfb_alloc_local_gas_delta,
- * mechfb_free_local_gas_delta, mechfb_run_iterative) are declared in
+/* NOTE: the toplevel helpers callable from non-GPU TUs (mechfb_run_iterative,
+ * mechfb_get_persistent_gas_delta, mechfb_reset_one_gas_delta) are declared in
  * galaxy_sf/galsf_gpu_decls.h — keep this header GPU-TU-only because it
  * includes mechanical_fb_functions.h whose inline pair_kernel body uses
  * Kokkos:: symbols. */

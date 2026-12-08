@@ -9,7 +9,13 @@
 
 
 
-#ifndef DISABLE_MEMORY_MANAGER
+/* Working memory comes from the managed pool. There was once a switch here that swapped these for
+   bare malloc and free; it is gone, because everything that keeps a run inside its memory now
+   works by asking the pool how much room is left. Without the pool the pool always looks empty:
+   the transport of tree nodes between ranks sizes its rounds from the free space and would take
+   the largest round every time, the checks that refuse an allocation before it is attempted would
+   always agree to it, and the memory report would have nothing to report. The pool also hands
+   back memory aligned as the physics kernels expect, which plain malloc does not promise. */
 
 #define  mymalloc(x, y)            mymalloc_fullinfo(x, y, __FUNCTION__, __FILE__, __LINE__)
 #define  mymalloc_movable(x, y, z) mymalloc_movable_fullinfo(x, y, z, __FUNCTION__, __FILE__, __LINE__)
@@ -19,7 +25,7 @@
 #define  myfree_movable(x)         myfree_movable_fullinfo(x, __FUNCTION__, __FILE__, __LINE__)
 #define  report_memory_usage(x, y) report_detailed_memory_usage_of_largest_task(x, y, __FUNCTION__, __FILE__, __LINE__)
 
-// compiler specific data alignment hints: use only with memory manager as malloc'd memory is not sufficiently aligned
+// compiler specific data alignment hints
 // (experimenting right now with removing this, as many compilers internal AVX optimizations appear to be doing marginally better, and can resolve crashes on some compilers)
 #if defined(__xlC__) // XLC compiler
 #define ALIGN(n) __attribute__((__aligned__(n)))
@@ -27,18 +33,6 @@
 #define ALIGN(n) __attribute__((__aligned__(n)))
 #elif defined(__INTEL_COMPILER) // Intel Compiler
 #define ALIGN(n) __declspec(align(n))
-#endif
-
-#else
-
-#define  mymalloc(x, y)            malloc(y)
-#define  mymalloc_movable(x, y, z) malloc(z)
-#define  myrealloc(x, y)           realloc(x, y)
-#define  myrealloc_movable(x, y)   realloc(x, y)
-#define  myfree(x)                 free(x)
-#define  myfree_movable(x)         free(x)
-#define  report_memory_usage(x, y) printf("Memory manager disabled.\n")
-
 #endif
 
 #ifndef ALIGN // Unknown Compiler or using default malloc
@@ -146,7 +140,7 @@ TMP_WRAP_Z_S(x,y,z,sign);} /* note the ORDER MATTERS here for shearing boxes: Y-
    core/proto.h. Plain C++ linkage matches core/proto.h. */
 void        gizmo_request_controlled_stop(int code, const char *reason,
                                           const char *file, int line, const char *func);
-[[noreturn]] void gizmo_emergency_hold_reviewed(int code, const char *reason,
+[[noreturn]] void gizmo_fatal_hard_exit_reviewed(int code, const char *reason,
                                             const char *file, int line, const char *func);
 
 /* ---- GPU portability layer ----
@@ -165,32 +159,52 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
 #define GIZMO_GPU_DEVICE
 #endif
 /* KOKKOS_FUNCTION / KOKKOS_INLINE_FUNCTION: defined by Kokkos headers when
-   Kokkos is active.  On non-GPU builds, define to nothing/inline
-   so code annotated with these compiles without Kokkos. */
+   Kokkos is active.  On non-GPU builds, define to nothing/inline so code
+   annotated with these compiles without Kokkos.  Under a GPU device compiler the
+   fallback MUST be host+device: some TUs include this header (via allvars.h)
+   before Kokkos_Core.hpp, so a KOKKOS_INLINE_FUNCTION-annotated decl would
+   otherwise expand to host-only `inline`, then re-declare host+device once Kokkos
+   redefines the macro -> clang 'cannot overload' (nvcc merged this silently). */
 #ifndef KOKKOS_FUNCTION
+#if defined(GIZMO_GPU_COMPILER)
+#define KOKKOS_FUNCTION __host__ __device__
+#else
 #define KOKKOS_FUNCTION
 #endif
+#endif
 #ifndef KOKKOS_INLINE_FUNCTION
+#if defined(GIZMO_GPU_COMPILER)
+#define KOKKOS_INLINE_FUNCTION __host__ __device__ inline
+#else
 #define KOKKOS_INLINE_FUNCTION inline
+#endif
 #endif
 /* Kokkos memory space abstraction: Kokkos::SharedSpace is backend-agnostic
    (maps to CudaUVMSpace on NVIDIA, HIPManagedSpace on AMD).  Define a
    convenience alias so allocation code doesn't hardcode a backend. */
 #define GIZMO_KOKKOS_SHARED_SPACE Kokkos::SharedSpace
-/* Device-only memory space: GPU HBM on CUDA builds, falls back to SharedSpace
-   elsewhere.  Use for arrays that are kernel-read-only and can be fed via
-   explicit deep_copy from a SharedSpace/HostSpace stage — the previous
-   "half-port" (only scratch/counts in CudaSpace, kernel still reading
-   compact_xyzh/tiles/bvh/pool through UVM) showed no benefit because the
-   hot read path was unchanged.  A complete port (build phase fills SharedSpace
-   stage, deep_copy to CudaSpace mirror, kernel reads CudaSpace) eliminates
-   HMM/TLB-miss overhead on small-N kernels where one thread does ~1000s of
-   scattered UVM reads through the BVH and compact_xyzh.  The PM_ERR_COUNT
-   crash that followed the prior partial port was independent (PMGRID=512
-   single-rank int overflow in MPI_Sendrecv slab transposes — fixed in
-   gravity/pm_*.cc memcpy-self-send patch). */
+/* Page-locked host memory the device copies to and from directly (plain host memory
+   on a build with no device). */
+#define GIZMO_KOKKOS_PINNED_HOST_SPACE Kokkos::SharedHostPinnedSpace
+/* Device-only memory space: GPU HBM on a GPU backend, SharedSpace when there is
+   no device (host builds).  Use for arrays that are kernel-read-only and can be
+   fed via explicit deep_copy from a SharedSpace/HostSpace stage — a partial move
+   (only scratch/counts device-resident, kernel still reading
+   compact_xyzh/tiles/bvh/pool through managed memory) buys nothing, because the
+   hot read path is unchanged.  Moving the whole read path (build phase fills a
+   SharedSpace stage, deep_copy to the device mirror, kernel reads the mirror)
+   is what removes the page-state/TLB-miss overhead on small-N kernels, where a
+   single thread makes thousands of scattered managed-memory reads through the
+   BVH and compact_xyzh.
+   Nothing allocated here may be dereferenced on the host: stage through
+   SharedSpace/HostSpace and deep_copy in both directions.
+   The PM_ERR_COUNT crash that once followed a partial move was independent
+   (PMGRID=512 single-rank int overflow in MPI_Sendrecv slab transposes — fixed
+   in gravity/pm_*.cc memcpy-self-send patch). */
 #ifdef KOKKOS_ENABLE_CUDA
 #define GIZMO_KOKKOS_DEVICE_SPACE Kokkos::CudaSpace
+#elif defined(KOKKOS_ENABLE_HIP)
+#define GIZMO_KOKKOS_DEVICE_SPACE Kokkos::HIPSpace
 #else
 #define GIZMO_KOKKOS_DEVICE_SPACE GIZMO_KOKKOS_SHARED_SPACE
 #endif
@@ -211,13 +225,23 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
    the host post-kernel error check consumes and routes to a graceful stop. */
 #include "gpu_device_error_sentinel.h"
 
-#if (defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__))
+#if (defined(__CUDA_ARCH__) || __HIP_DEVICE_COMPILE__)
 /* GPU-device endrun/PRINT_WARNING.  Device code cannot call MPI_Abort, but it
    must not continue after a fatal physics/error path.  Record the code+line in
    the per-TU sentinel and print the source location, then trap the kernel so the
    host post-kernel error check sees the failure and routes to controlled-stop. */
 #if defined(__CUDA_ARCH__)
 #define GIZMO_GPU_DEVICE_TRAP() asm volatile("trap;")
+#elif defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+/* On AMD ROCm/HIP, __builtin_trap() emits `s_trap 2`, which triggers an
+   unrecoverable async HSA queue abort (HSA_STATUS_ERROR_EXCEPTION 0x1016)
+   before Kokkos::fence() returns, swallowing GPU printf output and preventing
+   gizmo_gpu_check_last_error() from reading gizmo_gpu_err_sentinel.
+   __builtin_amdgcn_endpgm() emits `s_endpgm`, terminating the wavefront
+   immediately without fall-through while still flushing device printf and
+   letting the host post-fence check read gizmo_gpu_err_sentinel and route
+   the recorded device endrun through controlled-stop. */
+#define GIZMO_GPU_DEVICE_TRAP() __builtin_amdgcn_endpgm()
 #else
 #define GIZMO_GPU_DEVICE_TRAP() __builtin_trap()
 #endif
@@ -246,13 +270,43 @@ void        gizmo_request_controlled_stop(int code, const char *reason,
 #define PRINT_WARNING(...) {char termbuf1[MAX_PATH_BUFFERSIZE_TOUSE], termbuf2[MAX_PATH_BUFFERSIZE_TOUSE]; snprintf(termbuf1, MAX_PATH_BUFFERSIZE_TOUSE, "WARNING issued on task=%d, function %s(), file %s, line %d", ThisTask, __FUNCTION__, __FILE__, __LINE__); snprintf(termbuf2, MAX_PATH_BUFFERSIZE_TOUSE, __VA_ARGS__); fflush(stdout); printf("%s: %s\n", termbuf1, termbuf2); fflush(stdout);}
 #endif
 #ifndef OUTPUT_ADDITIONAL_RUNINFO
-#define PRINT_STATUS(...) {if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) {if(ThisTask==0) {fflush(stdout); printf( __VA_ARGS__ ); printf("\n"); fflush(stdout);}}}
+#define PRINT_STATUS_THIS_STEP (All.HighestActiveTimeBin == All.HighestOccupiedTimeBin) /* same on every task, so it may also gate a collective that only feeds a status print */
 #else
-#define PRINT_STATUS(...) {if(ThisTask==0) {fflush(stdout); printf( __VA_ARGS__ ); printf("\n"); fflush(stdout);}}
+#define PRINT_STATUS_THIS_STEP (1)
 #endif
+#define PRINT_STATUS(...) {if(PRINT_STATUS_THIS_STEP) {if(ThisTask==0) {fflush(stdout); printf( __VA_ARGS__ ); printf("\n"); fflush(stdout);}}}
 
+
+/* A drifted tree node's size grows to bound the particles it may now contain: the node is widened
+ * by this factor times its maximum member speed times the drift interval.  The node drift, the
+ * gravity and neighbour walks that reach a node behind the walk time, and the LET pack (which must
+ * predict the SAME growth when it decides what to ship) all take the widening from
+ * TREE_NODE_WIDENING_DELTA, so the rule is written once.  vmax already carries each member's own
+ * timestep dilation, so the interval is the undilated one.  A macro, like the rest of this file,
+ * so it is usable in device code and this header can be included more than once. */
+#define TREE_DRIFT_VELOCITY_PREFAC 2.0
+#define TREE_NODE_WIDENING_DELTA(vmax, dt_undilated) (TREE_DRIFT_VELOCITY_PREFAC * (double)(vmax) * (double)(dt_undilated))
+
+/* How far ahead the LET pack assumes the tree it is building will be reused.  The rebuild cadence
+ * gives a point estimate of that lifetime; the estimate can fall short, and the opening rules grow
+ * monotonically with node size, so a sender that prunes against an under-estimate under-ships and
+ * the walk then resolves structure its import does not carry.  This factor buys headroom on the
+ * estimate.  It is not a proof of sufficiency -- the incomplete-import detector remains the
+ * backstop for the rare miss -- but a run of the cosmological and nuclear-zoom problems needed a
+ * repair on 1 step in ~3000 with it, against 1 in 4 without any allowance at all.  Config may set
+ * it to another whole number; 0 drops the allowance and leaves every miss to the repair. */
+#ifndef LET_TREE_LIFETIME_PAD_FACTOR
+#define LET_TREE_LIFETIME_PAD_FACTOR 2
+#endif
+#if (LET_TREE_LIFETIME_PAD_FACTOR) < 0 /* a non-integer value also stops the build on this line */
+#error "LET_TREE_LIFETIME_PAD_FACTOR must be a whole number >= 0"
+#endif
 
 /* macro name concatenation for our modular precompiler method of writing new loops easily */
 
 #define MACRO_NAME_CONCATENATE(A, B) MACRO_NAME_CONCATENATE_(A, B)
 #define MACRO_NAME_CONCATENATE_(A, B) A##B
+
+#if defined(GENERAL_RELATIVITY) && !defined(SLOPE_LIMITER_POSITIVITY_RANGE_FAC)
+#define SLOPE_LIMITER_POSITIVITY_RANGE_FAC (0.5)  /* GR: fraction of the maximum neighbour distance over which the positivity-preserving slope limiter acts (local_slopelimiter), as in Lupi (2023); Newtonian builds use the full distance */
+#endif

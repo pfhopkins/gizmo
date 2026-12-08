@@ -3,12 +3,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <algorithm>
+#include <new>
+#include <vector>
 #include "../declarations/gpu_rng.h"
 #include "../system/eigen_symmetric.h"
 #include "../declarations/allvars.h"
 #include "../declarations/multifluid_helpers.h"
 #include "../core/proto.h"
+#if defined(SINK_FOLLOW_ACCRETED_ANGMOM)
+static constexpr uint64_t NEW_SINK_SPIN_RNG_SALT = gizmo_loop_rng_salt("new_sink_spin"); /* the spin direction of a sink made here */
+#endif
+static constexpr uint64_t SINK_SEED_MASS_RNG_SALT = gizmo_loop_rng_salt("sink_seed_mass"); /* also drawn under this name in fof.cc */
+#include "../core/wakeup_sidecar.h"
 #include "../mesh/kernel.h"
+#define GRAVTREE_SOURCE_HOST_OWNER_TU  /* expose the source-helper core bodies (host-inline) for the wrappers below */
+#include "stellar_evolution_functions.h"
+#undef GRAVTREE_SOURCE_HOST_OWNER_TU
 
 /*!
  *  routines for star formation in cosmological/galaxy/single-star/black hole simulations
@@ -105,7 +116,8 @@ void assign_imf_properties_from_starforming_gas(int i, int i_star)
 
 #ifdef GALSF_SFR_IMF_SAMPLING
     double mu = 0.0115 * P[i].Mass * UNIT_MASS_IN_SOLAR; // 1 O-star per 100 Msun [more exactly calculated here as number of stars per solar mass with mass > 8 Msun, from our adopted Kroupa IMF from 0.01-100 Msun]
-    unsigned int kk = (unsigned int)gizmo_gpu_rand_poisson((uint64_t)P[i].ID, (uint64_t)(121 + All.NumCurrentTiStep) << 8, mu);
+    static constexpr uint64_t MASSIVE_STAR_COUNT_RNG_SALT = gizmo_loop_rng_salt("massive_star_count_at_formation");
+    unsigned int kk = (unsigned int)gizmo_gpu_rand_poisson(particle_event_rng_key(i), gizmo_rng_event_counter(MASSIVE_STAR_COUNT_RNG_SALT, (uint64_t)All.Ti_Current, 0), mu);
     P[i_star].IMF_NumMassiveStars = (double)kk;
 #ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
     P[i_star].IMF_NumMassiveStars = 0; // set to zero, these will increase with time now
@@ -118,16 +130,11 @@ void assign_imf_properties_from_starforming_gas(int i, int i_star)
 
 
 
-/* return the stellar age in Gyr for a given labeled age, needed throughout for stellar feedback */
+/* return the stellar age in Gyr for a given labeled age, needed throughout for stellar feedback.
+   body in stellar_evolution_functions.h (single source for host + device) */
 double evaluate_stellar_age_Gyr(long i)
 {
-    double tform_code = P[i].StellarAge; // formation time as tracked in-code
-#if defined(GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF)
-    if(P[i].Type==4) {tform_code = P[i].IMF_WeightedMeanStellarFormationTime;} // use this 'effective' age for this module, to reflect the spread-out duration of SF
-#endif
-    double age = evaluate_time_since_t_initial_in_Gyr(tform_code);
-    age = DMAX(age, 1.e-5); // set a floor for some routines
-    return age;
+    return evaluate_stellar_age_Gyr_core(i, P);
 }
 
 
@@ -194,7 +201,7 @@ double get_starformation_rate(int i, int mode)
     if(All.ComovingIntegrationOn && CellP[i].Density < All.OverDensThresh) {flag=0;} /* below overdensity threshold required for SF */
     if(CellP[i].Density*All.cf_a3inv < All.PhysDensThresh) {flag=0;} /* below physical density threshold */
 #if defined(GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED) && (GALSF_SFR_VIRIAL_SCALING <= 0)
-    if(flag==0) {CellP[i].AlphaVirial_SF_TimeSmoothed=0;} /* for time-smoothed virial param, reset to nil if fall below threshold */
+    if(flag==0 && mode==0) {CellP[i].AlphaVirial_SF_TimeSmoothed=0;} /* for time-smoothed virial param, reset to nil if fall below threshold (not when only evaluating the rate for output) */
 #endif
     tsfr = sqrt(All.PhysDensThresh / (CellP[i].Density * All.cf_a3inv)) * All.MaxSfrTimescale; /* set default SFR timescale to scale appropriately with the gas dynamical time */
     rateOfSF = P[i].Mass / tsfr; /* 'normal' sfr from density law above */
@@ -232,7 +239,7 @@ double get_starformation_rate(int i, int mode)
             gradv[3*j + k]=vt; dv2abs+=vt*vt; if(j==k) {divv+=vt;} // save for possible use below
         }}
     dv2abs_0=dv2abs; // save for possible use below
-#if defined(SINGLE_STAR_SINK_DYNAMICS) && defined(SINGLE_STAR_SINK_FORMATION) && ((defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC)) // if we have to deal with optically-thick thermo
+#if defined(SINGLE_STAR_SINK_DYNAMICS) && defined(SINGLE_STAR_SINK_FORMATION) && defined(SINK_OPACITY_LIMIT_THERMODYNAMICS) // if we have to deal with optically-thick thermo
     double nHcgs = HYDROGEN_MASSFRAC * (CellP[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS);
     if(nHcgs > 1e13) {v_fast = DMIN(v_fast, 0.2/UNIT_VEL_IN_KMS);} // limiter to permit sink formation in simulations that really resolve the opacity limit and bog down when an optically-thick core forms. Modify this if you want to follow first collapse more/less - scale as c_s ~ n^(1/5)
 #endif
@@ -252,10 +259,11 @@ double get_starformation_rate(int i, int mode)
     double Mach_eff_2=0, cs2_contrib=2.*k_cs*k_cs; Mach_eff_2=dv2abs/cs2_contrib; dv2abs+=2.*k_cs*k_cs; // account for thermal+magnetic pressure with standard Jeans criterion (k^2*cs^2 vs 4pi*G*rho) //
     double alpha_vir = dv2abs / (8.*M_PI * All.G * CellP[i].Density * All.cf_a3inv); // coefficient comes from different density profiles, assuming a constant velocity gradient tensor: 22.6=constant-density cube, 8pi[approximate]=constant-density sphere, e.g. rho~exp(-r^n) n={4,8,16,32,64}->{17.1,22.1,24.1,24.9,25.1,25.15} [approaches uniform-density sphere as n->infinity]
 #if defined(GALSF_SFR_VIRIAL_CRITERION_TIMEAVERAGED) /* compute and prepare to use our time-rolling average virial criterion */
-    double dtime = get_particle_timestep_in_physical(i); /* the physical time-step */
+    double dtime = get_particle_timestep_in_physical(i, P); /* the physical time-step */
     double alpha_0=1./(1.+alpha_vir), dtau=DMIN(1.,DMAX(0.,exp(-(DMIN(DMAX(8.*dtime/tsfr,0.),20.))))); /* dimensionless units for below */
-    CellP[i].AlphaVirial_SF_TimeSmoothed = DMIN(DMAX(CellP[i].AlphaVirial_SF_TimeSmoothed * dtau + alpha_0 * (1.-dtau) , 1.e-10), 1.); /* update rolling time-averaged virial parameter */
-    alpha_vir = 1./CellP[i].AlphaVirial_SF_TimeSmoothed - 1.; /* use the rolling average below */
+    double alpha_smoothed = DMIN(DMAX(CellP[i].AlphaVirial_SF_TimeSmoothed * dtau + alpha_0 * (1.-dtau) , 1.e-10), 1.); /* rolling time-averaged virial parameter */
+    if(mode == 0) {CellP[i].AlphaVirial_SF_TimeSmoothed = alpha_smoothed;} /* the stored average advances once per timestep, not when only evaluating the rate for output */
+    alpha_vir = 1./alpha_smoothed - 1.; /* use the rolling average below */
 #endif
     if(exceeds_force_softening_threshold) {alpha_vir /= 10.;} /* account for gravitational softening effects here, making this threshold less steep */
 #if (GALSF_SFR_VIRIAL_SCALING == -1)
@@ -278,8 +286,8 @@ double get_starformation_rate(int i, int mode)
 #endif // virial sf criteria/scaling block
 
 #if (SINGLE_STAR_SINK_FORMATION & 256) /* scale SFR to fraction of 'molecular' gas in cell */
-    double ne=1, nh0=0, nHe0, nHepp, nhp, nHeII, temperature, mu_meanwt=1, rho=CellP[i].Density*All.cf_a3inv, u0=CellP[i].InternalEnergyPred; // pull various known thermal properties, prepare to extract others //
-    temperature = ThermalProperties(u0, rho, i, &mu_meanwt, &ne, &nh0, &nhp, &nHe0, &nHeII, &nHepp, P, CellP); // get thermodynamic properties, like neutral fraction, temperature, etc, that we will use below //
+    double ne=1, nh0=0, nhp=0, temperature, mu_meanwt=1, rho=CellP[i].Density*All.cf_a3inv, u0=CellP[i].InternalEnergyPred; // pull various known thermal properties, prepare to extract others //
+    temperature = ThermalProperties(u0, rho, i, &mu_meanwt, &ne, &nh0, &nhp, P, CellP); // get thermodynamic properties, like neutral fraction, temperature, etc, that we will use below //
     rateOfSF *= Get_Gas_Molecular_Mass_Fraction(i, temperature, nh0, ne, 0., P, CellP);
 #endif
 
@@ -321,7 +329,7 @@ double get_starformation_rate(int i, int mode)
     if(exceeds_force_softening_threshold==0 && rateOfSF>0) {
         if(P[i].tidal_tensorps[0][0]+P[i].tidal_tensorps[1][1]+P[i].tidal_tensorps[2][2] >= 0) {rateOfSF=0;} else { /* first check the trace: if this is positive, overall divergence, one eigenvalue must be positive, so don't need to check individual eigenvalues */
             /* ok, the trace is negative, and SFR non-zero so its possible this could get through, and gravity sufficiently reliable to check individual eigenvalues */
-            double h_i=ForceSoftening_KernelRadius(i), fac_self=-P[i].Mass*kernel_gravity(0.,1.,1.,1)/(h_i*h_i*h_i); /* add the self-contribution (tree loop currently excludes the self-self force, since not needed normally for gravity */
+            double h_i=ForceSoftening_KernelRadius(i), fac_self=-All.G*P[i].Mass*kernel_gravity(0.,1.,1.,1)/(h_i*h_i*h_i); /* tidal_tensorps already carries G. add the self-contribution (tree loop currently excludes the self-self force, since not needed normally for gravity */
             double tt[9]; for(j=0;j<3;j++) {for(k=0;k<3;k++) {tt[3*j+k] = P[i].tidal_tensorps[j][k]; if(j==k) {tt[3*j+k] += fac_self;}}} /* copy the tidal tensor to a convenient vector, adding the self-contribution since that is -definitely- potentially important for this self-gravity criterion. note the self-contribution is strictly diagonal for a spherically-symmetric softening */
             double eval_tt[3]={0}; eigen_symmetric_values(tt, eval_tt, 3);
             for(k=0; k<3; k++) {if(eval_tt[k] >= 0) {rateOfSF=0;}} /* check each eigenvalue, if any is >= 0, we set the SFR=0 */
@@ -335,7 +343,7 @@ double get_starformation_rate(int i, int mode)
 
 #if (SINGLE_STAR_SINK_FORMATION & 8) /* restrict to cell which neither 'sees' or 'is seen by' a sink too close */
     if(P[i].Sink_Ngb_Flag) {rateOfSF=0;} /* cell cannot be 'seen' by -any- sink as a potential interacting neighbor */
-    if(P[i].Min_Distance_to_Sink < P[i].KernelRadius) {rateOfSF=0;} /* cell does not overlap with a sink */
+    if(P[i].Min_Distance_to_Sink < DMAX(P[i].KernelRadius, SinkParticle_GravityKernelRadius)) {rateOfSF=0;} /* cell does not overlap with a sink, nor lie within any sink's softening (holds even when that sink is inactive this step) */
 #if (defined(COOLING) || defined(EOS_GMC_BAROTROPIC)) // if the simulation has opacity limit physics
     if(P[i].Min_Distance_to_Sink * All.cf_atime * UNIT_LENGTH_IN_AU < 0.1) {rateOfSF=0;} /* distance to nearest sink is much greater than the size of a Larson core (at least a few AU), else the core should be accreted by the pre-existing protostar star */
 #endif
@@ -359,7 +367,7 @@ double get_starformation_rate(int i, int mode)
 /* compute the 'effective eos' cooling/heating, including thermal feedback sources, here */
 void update_internalenergy_for_galsf_effective_eos(int i, double tcool, double tsfr, double cloudmass_fraction, double rateOfSF)
 {
-    double dtime = get_particle_timestep_in_physical(i); /*  the actual time-step */
+    double dtime = get_particle_timestep_in_physical(i, P); /*  the actual time-step */
     double x = cloudmass_fraction, factorEVP = pow(CellP[i].Density * All.cf_a3inv / All.PhysDensThresh, -0.8) * All.FactorEVP, trelax = tsfr * (1 - x) / x / (All.FactorSN * (1 + factorEVP));
     double egyhot = All.EgySpecSN / (1 + factorEVP) + All.EgySpecCold, egyeff = egyhot * (1 - x) + All.EgySpecCold * x, egycurrent = CellP[i].InternalEnergy, ne, ne_out;
     ne=1.0; ne_out=ne;
@@ -380,7 +388,7 @@ void update_internalenergy_for_galsf_effective_eos(int i, double tcool, double t
     /* now update the thermal variables */
     CellP[i].InternalEnergy = (egyeff + (egycurrent - egyeff) * exp(-dtime / trelax));
     CellP[i].InternalEnergyPred = CellP[i].InternalEnergy;
-    set_eos_pressure(i, P, CellP);
+    refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED);
     //CellP[i].dInternalEnergy = 0;
     CellP[i].DtInternalEnergy = 0; /* HERE, it's ok, b/c effective EOS is designed to model new pressure even under compressions,
                                  (since we're zero'ing the second-half-step from the hydro step) */
@@ -393,67 +401,21 @@ void update_internalenergy_for_galsf_effective_eos(int i, double tcool, double t
 /* parent routine for star formation. for 'effective equation of state' models for star-forming gas, this also updates their effective EOS parameters */
 void star_formation_parent_routine(void)
 {
-    int i, bin, flag, stars_spawned, tot_spawned, stars_converted, tot_converted, number_of_stars_generated;
-    unsigned int bits; double dtime, mass_of_star, p, prob, rate_in_msunperyear, sfrrate, totsfrrate, sum_sm, total_sm, sm=0, rate, sum_mass_stars, total_sum_mass_stars;
-#if defined(SINK_SEED_FROM_LOCALGAS) || defined(SINGLE_STAR_SINK_DYNAMICS)
-    int num_sink_formed=0, tot_sink_formed=0;
-#endif
+    if(ghost_require_no_live_pool_for_layout_change("star_formation_parent_routine")) {return;}
+    int bin, stars_spawned, stars_converted;
+    long long tot_spawned, tot_converted;   /* summed over ranks */
+    unsigned int bits; double rate_in_msunperyear, sfrrate, totsfrrate, sum_sm, total_sm, rate, sum_mass_stars, total_sum_mass_stars;
+    int num_sink_formed=0, tot_sink_formed=0;   /* zero in builds that cannot form sinks; counted with the stars below */
     for(bin = 0; bin < TIMEBINS; bin++) {if(TimeBinActive[bin]) {TimeBinSfr[bin] = 0;}}
     stars_spawned = stars_converted = 0; sum_sm = sum_mass_stars = 0;
     for(bits = 0; GALSF_GENERATIONS > (1 << bits); bits++);
 
-    for (int i : ActiveParticleList)
-    {
-        if((P[i].Type == 0)&&(P[i].Mass>0))
-        {
-            CellP[i].Sfr = 0; flag = 1; /* will be reset below if flag==0, but default to flag = 1 (non-eligible) */
-            dtime = get_particle_timestep_in_physical(i); /*  the actual time-step */
-            
-            /* check whether an initial (not fully-complete!) conditions for star formation are fulfilled for a given particle */
-            if(CellP[i].Density * All.cf_a3inv >= All.PhysDensThresh) {flag = 0;} // if sufficiently dense, go forward into SF routine //
-            if(All.ComovingIntegrationOn) {if(CellP[i].Density < All.OverDensThresh) {flag = 1;}} // (additional density check for cosmological runs) //
-            
-#ifdef GALSF_SUBGRID_WINDS
-            if(CellP[i].DelayTime > 0) {flag=1; CellP[i].DelayTime -= dtime;} /* no star formation for particles in the wind; update our wind delay-time calculations */
-            if((CellP[i].DelayTime < 0) || (CellP[i].Density*All.cf_a3inv < All.WindFreeTravelDensFac*All.PhysDensThresh)) {CellP[i].DelayTime=0;}
-#endif
-#ifdef GALSF_FB_TURNOFF_COOLING
-            if(CellP[i].DelayTimeCoolingSNe > 0) {flag=1; CellP[i].DelayTimeCoolingSNe -= dtime;} /* no star formation for particles in the wind; update our wind delay-time calculations */
-#endif
-            
-            if((flag == 0)&&(dtime>0))        /* active star formation (upon start-up, we need to protect against dt==0) */
-            {
-                /* Alright, now we consider the actual gas-to-star particle conversion and associated steps */
-                sm = get_starformation_rate(i, 0) * dtime; // expected stellar mass formed this timestep (this also updates entropies for the effective equation-of-state model) //
-                p = sm / P[i].Mass;
-                double pfac = 1.-exp(-p);
-                if(p<0.1) {pfac=p*(1.-0.5*p*(1.-p/3.));} // avoids this accidentally setting to 0 if p is small, from floating-point errors
-                sum_sm += P[i].Mass * pfac;
-                
-                /* the upper bits of the gas particle ID store how many stars this gas particle gas already generated */
-                if(bits == 0) {number_of_stars_generated = 0;} else {number_of_stars_generated = (P[i].ID >> (sizeof(MyIDType) * 8 - bits));}
-                
-                mass_of_star = P[i].Mass / (GALSF_GENERATIONS - number_of_stars_generated);
-                if(number_of_stars_generated >= GALSF_GENERATIONS-1) mass_of_star=P[i].Mass;
-                
-                CellP[i].Sfr = sm / dtime * UNIT_MASS_IN_SOLAR / UNIT_TIME_IN_YR;
-                if(dtime>0) {TimeBinSfr[P[i].TimeBin] += CellP[i].Sfr;}
-                
-                prob = P[i].Mass / mass_of_star * pfac;
-                
-#if defined(METALS) && defined(GALSF_EFFECTIVE_EQS) // does instantaneous enrichment //
-                double w = get_random_number(P[i].ID);
-                P[i].Metallicity[0] += w * All.SolarAbundances[0] * pfac;
-                if(NUM_METAL_SPECIES>=10) {int k; for(k=1;k<NUM_METAL_SPECIES;k++) {P[i].Metallicity[k] += w * All.SolarAbundances[k] * pfac;}}
-#endif
-                
-                if(get_random_number(P[i].ID + 1) < prob)    /* ok, make a star */
-                {
-                    
+    auto execute_star_formation = [&](int i, int number_of_stars_generated, double mass_of_star) -> bool {
 #ifdef SINK_SEED_FROM_LOCALGAS
                     /* before making a star, assess whether or not we can instead make a sink seed particle */
-                    p = return_probability_of_this_forming_sink_from_seed_model(i);
-                    if(get_random_number(P[i].ID + 2) < p)
+                    double p_sink = return_probability_of_this_forming_sink_from_seed_model(i);
+                    static constexpr uint64_t SINK_SEED_CHOICE_RNG_SALT = gizmo_loop_rng_salt("sink_seed_instead_of_star");
+                    if(particle_random_number(i, SINK_SEED_CHOICE_RNG_SALT, (uint64_t)All.Ti_Current, 0) < p_sink)
                     {
                         /* make a sink particle */
                         P[i].Mass = CellP[i].Mass; /* sync mass before type conversion */
@@ -461,6 +423,8 @@ void star_formation_parent_routine(void)
                         if(P[i].FluidType == FLUID_DM) { P[i].Type = 3; } else /* dark fluid -> inert collisionless Type=3 */
 #endif
                         { P[i].Type = 5; }
+                        P[i].ForceSoftening = compute_force_softening_kernel_radius(i); /* the cached softening still holds the gas cell's; the sink radius below must see the new type's */
+                        force_tree_note_type_presence(i);  /* the element's type is final here, so tell the standing tree before anything walks it looking for that type */
                         TimeBinCountGas[P[i].TimeBin]--;
                         num_sink_formed++;
                         Stars_converted++;
@@ -469,10 +433,10 @@ void star_formation_parent_routine(void)
                         P[i].Sink_Mass = All.SeedSinkMass;
                         if(All.SeedSinkMassSigma > 0)
                         {
-                            P[i].Sink_Mass = pow( 10., log10(All.SeedSinkMass) + gizmo_gpu_rand_gaussian((uint64_t)P[i].ID, (uint64_t)(17 + All.NumCurrentTiStep)) * All.SeedSinkMassSigma );
+                            P[i].Sink_Mass = pow( 10., log10(All.SeedSinkMass) + gizmo_gpu_rand_gaussian(particle_event_rng_key(i), gizmo_rng_event_counter(SINK_SEED_MASS_RNG_SALT, (uint64_t)All.Ti_Current, 0)) * All.SeedSinkMassSigma );
                         }
                         P[i].Sink_Formation_Mass = P[i].Mass; // save the mass we had at the time of sink formation, because we will use this later to understand how the sink has grown
-                        if(p>1) P[i].Sink_Mass *= p; /* assume multiple seeds in particle merge */
+                        if(p_sink>1) P[i].Sink_Mass *= p_sink; /* assume multiple seeds in particle merge */
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
                         P[i].Mass = CellP[i].MassTrue + CellP[i].dMass;
 #endif
@@ -486,12 +450,18 @@ void star_formation_parent_routine(void)
                         P[i].Sink_AccretionDeficit = 0;
 #endif
 #if defined(SINK_FOLLOW_ACCRETED_ANGMOM)
-                        double sink_mu=2.0*get_random_number(P[i].ID+3)-1.0, sink_phi=2*M_PI*get_random_number(P[i].ID+4), sink_sin=sqrt(1-sink_mu*sink_mu);
+                        double sink_mu=2.0*particle_random_number(i, NEW_SINK_SPIN_RNG_SALT, (uint64_t)All.Ti_Current, 0)-1.0, sink_phi=2*M_PI*particle_random_number(i, NEW_SINK_SPIN_RNG_SALT, (uint64_t)All.Ti_Current, 1), sink_sin=sqrt(1-sink_mu*sink_mu);
                         double spin_prefac = All.G * P[i].Sink_Mass / C_LIGHT_CODE; // assume initially maximally-spinning BH with random orientation
                         P[i].Sink_Specific_AngMom[0]=spin_prefac * sink_sin*cos(sink_phi); P[i].Sink_Specific_AngMom[1]=spin_prefac * sink_sin*sin(sink_phi); P[i].Sink_Specific_AngMom[2]=spin_prefac * sink_mu;
 #endif
 #ifdef SINK_WIND_SPAWN
                         P[i].unspawned_wind_mass = 0;
+#ifdef SINGLE_STAR_FB_JETS
+                        P[i].unspawned_jet_mass = 0; /* slots are reused, so zeroing at allocation is not enough */
+#endif
+#ifdef SINGLE_STAR_FB_WINDS
+                        P[i].wind_mode = 0;                         P[i].wind_mode_time = All.Time; /* the mode is persistent state that the spawning hysteresis reads, so a recycled slot must not inherit the previous star's channel */
+#endif
 #endif
 #ifdef SINK_COUNTPROGS
                         P[i].Sink_CountProgs = 1;
@@ -519,14 +489,25 @@ void star_formation_parent_routine(void)
                     } else {
                         /* here we spawn a new star particle, so have to do some extra work to note that the total number of particles in the code is modified, and create the new particle */
                         i_star = NumPart + stars_spawned;
+                        if(!gizmo_particle_index_fits_live_tree(i_star))
+                        {
+                            /* Storage has room, but the tree standing right now cannot index this
+                             * slot, and a star has to be inserted into it.  Skip this one and let it
+                             * form after the next rebuild -- the same deferral the code already takes
+                             * when it declines to spawn. */
+                            PRINT_WARNING("On Task=%d we skip spawning a star at index %d: the standing tree has only %d particle slots. It can form after the next tree rebuild.",ThisTask, i_star, All.TreeParticleSlots);
+                            fflush(stdout);
+                            return false;
+                        }
                         if(i_star >= All.MaxPart)
                         {
                             PRINT_WARNING("On Task=%d with NumPart=%d we try to spawn %d particles. Sorry, no space left...(All.MaxPart=%d)",ThisTask, NumPart, stars_spawned, All.MaxPart);
                             fflush(stdout);
                             endrun(8888);
-                            continue; /* no space to spawn: soft-stop and skip this particle's spawn (no OOB P[i_star] write / push_back / timebin mutation). The ActiveParticleList loop has no in-body collective, so continue can't desync the post-loop Allreduces; drains at the next poll. */
+                            return false; /* no space to spawn: soft-stop and skip this particle's spawn (no OOB P[i_star] write / push_back / timebin mutation). The ActiveParticleList loop has no in-body collective, so returning false to continue can't desync the post-loop Allreduces; drains at the next poll. */
                         }
                         P[i_star] = P[i]; // copy the entire structure to the new particle, needed to initialize
+                        wakeup_sidecar_mark(i_star);   /* whole-struct copy inherits P[i].wakeup into the new star slot */
                         ActiveParticleList.push_back(i_star);
                         NumForceUpdate++;
                         TimeBinCount[P[i_star].TimeBin]++;
@@ -564,11 +545,17 @@ void star_formation_parent_routine(void)
                         P[i_star].NewStar_Momentum_For_JetFeedback = P[i_star].Mass * 40./UNIT_VEL_IN_KMS;
 #endif
 #if defined(SINK_FOLLOW_ACCRETED_ANGMOM)
-                        double sink_mu=2.0*get_random_number(P[i].ID+3)-1.0, sink_phi=2*M_PI*get_random_number(P[i].ID+4), sink_sin=sqrt(1-sink_mu*sink_mu);
+                        double sink_mu=2.0*particle_random_number(i_star, NEW_SINK_SPIN_RNG_SALT, (uint64_t)All.Ti_Current, 0)-1.0, sink_phi=2*M_PI*particle_random_number(i_star, NEW_SINK_SPIN_RNG_SALT, (uint64_t)All.Ti_Current, 1), sink_sin=sqrt(1-sink_mu*sink_mu);
                         P[i_star].Sink_Specific_AngMom[0]=sink_sin*cos(sink_phi); P[i_star].Sink_Specific_AngMom[1]=sink_sin*sin(sink_phi); P[i_star].Sink_Specific_AngMom[2]=sink_mu;
 #endif
 #ifdef SINK_WIND_SPAWN
                         P[i_star].unspawned_wind_mass = 0;
+#ifdef SINGLE_STAR_FB_JETS
+                        P[i_star].unspawned_jet_mass = 0; /* slots are reused, so zeroing at allocation is not enough */
+#endif
+#ifdef SINGLE_STAR_FB_WINDS
+                        P[i_star].wind_mode = 0;                         P[i_star].wind_mode_time = All.Time; /* the mode is persistent state that the spawning hysteresis reads, so a recycled slot must not inherit the previous star's channel */
+#endif
 #endif
 #ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
                         P[i_star].StarParticleEffectiveSize = DMIN(ForceSoftening_KernelRadius(i) , All.ForceSoftening[4]); // assign an initial effective size here, which corresponds to the minimum of the gas force softening or the stellar constant assignment //
@@ -582,6 +569,8 @@ void star_formation_parent_routine(void)
                             if(P[i_star].FluidType == FLUID_DM) { P[i_star].Type = 3; } else /* dark fluid -> inert collisionless Type=3 */
 #endif
                             { P[i_star].Type = 5; }
+                            P[i_star].ForceSoftening = compute_force_softening_kernel_radius(i_star); /* the cached softening still holds the gas cell's; the sink radius below must see the new type's */
+                            force_tree_note_type_presence(i_star);  /* the element's type is final here, so tell the standing tree before anything walks it looking for that type */
                             num_sink_formed++;
                             P[i_star].Sink_Mass = DMAX(All.SeedSinkMass, DMIN(0.5*P[i_star].Mass , 0.01/UNIT_MASS_IN_SOLAR)); // if desired to make this appreciable fraction of particle mass, please do so in params file
                             P[i_star].Sink_Formation_Mass = P[i_star].Mass; // save the mass we had at the time of sink formation, because we will use this later to understand how the sink has grown
@@ -596,13 +585,13 @@ void star_formation_parent_routine(void)
 #endif
                             TreeMomentsStaleFlag = 1; /* particle changed type/mass: tree pointers maintained by MAINTAIN_TREE_IN_REARRANGE, just refresh moments */
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
-                            P[i_star].SinkRadius = ForceSoftening_KernelRadius(i);
+                            P[i_star].SinkRadius = ForceSoftening_KernelRadius(i_star);
                             double cs = 0.2 / UNIT_VEL_IN_KMS;
 #if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY) && !defined(RT_INFRARED)) || defined(EOS_GMC_BAROTROPIC)
                             double nHcgs = HYDROGEN_MASSFRAC * (CellP[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_NHCGS);
                             if(nHcgs > 1e10) cs *= pow(nHcgs/1e10, 1./5); // if we're getting opacity-limited then we can set a smaller sink radius, since cs ~ n^1/5
 #endif
-                            P[i_star].SinkRadius = DMAX(0.79 * P[i_star].Mass * All.G / (cs * cs), ForceSoftening_KernelRadius(i)); // volume-equivalent particle radius R= (3V/(4PI))^(1/3) at the density where cell length = Jeans length/2
+                            P[i_star].SinkRadius = DMAX(0.79 * P[i_star].Mass * All.G / (cs * cs), ForceSoftening_KernelRadius(i_star)); // volume-equivalent particle radius R= (3V/(4PI))^(1/3) at the density where cell length = Jeans length/2
 #endif
 #ifdef SINGLE_STAR_FIND_BINARIES
                             P[i_star].Min_Sink_OrbitalTime=MAX_REAL_NUMBER; P[i_star].comp_dx = {}; P[i_star].comp_dv = {}; P[i_star].is_in_a_binary = 0;
@@ -614,7 +603,7 @@ void star_formation_parent_routine(void)
                             P[i_star].Sink_Mass_Reservoir = DMAX(DMAX(0, P[i_star].Mass-P[i_star].Sink_Mass), All.SeedReservoirMass);
 #endif
 #if defined(SINK_FOLLOW_ACCRETED_ANGMOM)
-                            double sink_mu=2.0*get_random_number(P[i].ID+3)-1.0, sink_phi=2*M_PI*get_random_number(P[i].ID+4), sink_sin=sqrt(1-sink_mu*sink_mu);
+                            double sink_mu=2.0*particle_random_number(i_star, NEW_SINK_SPIN_RNG_SALT, (uint64_t)All.Ti_Current, 0)-1.0, sink_phi=2*M_PI*particle_random_number(i_star, NEW_SINK_SPIN_RNG_SALT, (uint64_t)All.Ti_Current, 1), sink_sin=sqrt(1-sink_mu*sink_mu);
                             double spin_prefac = All.G * P[i_star].Sink_Mass / C_LIGHT_CODE; // assume initially maximally-spinning BH with random orientation
                             P[i_star].Sink_Specific_AngMom[0]=spin_prefac*sink_sin*cos(sink_phi); P[i_star].Sink_Specific_AngMom[1]= spin_prefac * sink_sin*sin(sink_phi); P[i_star].Sink_Specific_AngMom[2]=spin_prefac * sink_mu;
 #endif
@@ -638,6 +627,9 @@ void star_formation_parent_routine(void)
                             if (P[i_star].Mass*UNIT_MASS_IN_SOLAR < 0.012) {P[i_star].ProtoStellarRadius_inSolar =  5.24 * pow(P[i_star].Mass*UNIT_MASS_IN_SOLAR, 1./3);} // constant density
                             else {P[i_star].ProtoStellarRadius_inSolar = 10. * (P[i_star].Mass*UNIT_MASS_IN_SOLAR);} // M propto R above this mass
 #endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+                            P[i_star].MaxFeedbackVel = single_star_feedback_velocity_fortimestep(i_star); // the progenitor cell still holds the start-up placeholder, which would make the new sink's first timestep needlessly short
+#endif
 #ifdef OUTPUT_SINK_FORMATION_PROPS //save the at-formation properties of sink particles
                             double NH = evaluate_NH_from_GradRho(P[i].GradRho,P[i].KernelRadius,CellP[i].Density,P[i].NumNgb,1,i);
                             double dv2_abs = 0; /* calculate local velocity dispersion (including hubble-flow correction) in physical units */
@@ -649,7 +641,8 @@ void star_formation_parent_routine(void)
                                                 + (CellP[i].Gradients.Velocity[2][0]+CellP[i].Gradients.Velocity[0][2])*(CellP[i].Gradients.Velocity[2][0]+CellP[i].Gradients.Velocity[0][2]) + (CellP[i].Gradients.Velocity[2][1]+CellP[i].Gradients.Velocity[1][2])*(CellP[i].Gradients.Velocity[2][1]+CellP[i].Gradients.Velocity[1][2])) +
                                        (2./3.)*((CellP[i].Gradients.Velocity[0][0]*CellP[i].Gradients.Velocity[0][0] + CellP[i].Gradients.Velocity[1][1]*CellP[i].Gradients.Velocity[1][1] + CellP[i].Gradients.Velocity[2][2]*CellP[i].Gradients.Velocity[2][2]) - (CellP[i].Gradients.Velocity[1][1]*CellP[i].Gradients.Velocity[2][2] + CellP[i].Gradients.Velocity[0][0]*CellP[i].Gradients.Velocity[1][1] + CellP[i].Gradients.Velocity[0][0]*CellP[i].Gradients.Velocity[2][2]))) * All.cf_a2inv*All.cf_a2inv;
                             // saves at formation sink properties in a table: 0:Time 1:ID 2:Mass 3-5:Position 6-8:Velocity 9-11:Magnetic field 12:Internal energy 13:Density 14:cs_effective 15:particle size 16:local surface density 17:local velocity dispersion 18: distance to closest BH
-                            fprintf(FdSinkFormationDetails,"%.16g %llu %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g \n", All.Time, (unsigned long long)P[i].ID, P[i_star].Mass, P[i].Pos[0], P[i].Pos[1], P[i].Pos[2],  P[i].Vel[0], P[i].Vel[1],P[i].Vel[2], tempB[0], tempB[1], tempB[2], CellP[i].InternalEnergyPred, CellP[i].Density * All.cf_a3inv, CellP[i].effective_soundspeed() , P[i].Get_Particle_Size() * All.cf_atime, NH, dv2_abs, P[i].Min_Distance_to_Sink ); fflush(FdSinkFormationDetails);
+                            Vec3<double> pos_reported = gizmo_reported_position(P[i].Pos);
+                            fprintf(FdSinkFormationDetails,"%.16g %llu %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g \n", All.Time, (unsigned long long)P[i].ID, P[i_star].Mass, pos_reported[0], pos_reported[1], pos_reported[2],  P[i].Vel[0], P[i].Vel[1],P[i].Vel[2], tempB[0], tempB[1], tempB[2], CellP[i].InternalEnergyPred, CellP[i].Density * All.cf_a3inv, CellP[i].effective_soundspeed() , P[i].Get_Particle_Size() * All.cf_atime, NH, dv2_abs, P[i].Min_Distance_to_Sink ); fflush(FdSinkFormationDetails);
 #endif
                         }
 #endif // SINGLE_STAR_SINK_DYNAMICS
@@ -658,49 +651,196 @@ void star_formation_parent_routine(void)
                         if(P[i_star].FluidType == FLUID_DM) { if(P[i_star].Type != 3) {P[i_star].Type = 3;} } else /* dark fluid -> inert collisionless Type=3 */
 #endif
                         { if(P[i_star].Type != 5) {P[i_star].Type = 4;} } // if we didn't set to type 5 above, default to type 4
+                        /* a new star (type 4; a sink formed above has already asked for a refresh) enters the type-conditioned node
+                           moments, its luminosity among them, only at the next build or refresh, deliberately: its luminosity keys off its
+                           age, zero at formation (see the moment-refresh note in gravtree.cc) */
+                        force_tree_note_type_presence(i_star);  /* the element's type is final here, so tell the standing tree before anything walks it looking for that type */
+                        if(i_star != i) {gravity_note_inserted_motion_bound(i_star);}  /* a spawned element's speed is readable only now */
 
 #ifdef SINK_SEED_FROM_LOCALGAS
                     } /* closes else for decision to make a sink particle */
 #endif
-                }
-                
-#if defined(METALS) && defined(GALSF_EFFECTIVE_EQS) // does instantaneous enrichment //
-                if(P[i].Type == 0)    /* to protect using a particle that has been turned into a star */
-                {
-                    P[i].Metallicity[0] += (1 - w) * All.SolarAbundances[0] * pfac;
-                    if(NUM_METAL_SPECIES>=10) {int k; for(k=1;k<NUM_METAL_SPECIES;k++) {P[i].Metallicity[k] += (1-w) * All.SolarAbundances[k] * pfac;}}
-                }
+        return true;
+    };
+
+    struct SfEvalResult
+    {
+        int flag;
+        int form_star;
+        int n_gen;
+        double dtime;
+        double sm;
+        double pfac;
+        double mass_of_star;
+        double sfr_added;
+        double sm_added;
+    };
+    static constexpr uint64_t STAR_FORMATION_RNG_SALT = gizmo_loop_rng_salt("star_formation");
+
+    /* Single per-particle evaluator shared by both the OpenMP and serial paths. */
+    auto evaluate_sf_particle = [&](int idx, double prev_sm) -> SfEvalResult {
+        SfEvalResult res{};
+        res.flag = 1;
+        res.sm = prev_sm;
+        CellP[idx].Sfr = 0;
+        res.dtime = get_particle_timestep_in_physical(idx, P);
+
+        if(CellP[idx].Density * All.cf_a3inv >= All.PhysDensThresh) {res.flag = 0;}
+        if(All.ComovingIntegrationOn && (CellP[idx].Density < All.OverDensThresh)) {res.flag = 1;}
+#ifdef GALSF_SUBGRID_WINDS
+        if(CellP[idx].DelayTime > 0) {res.flag = 1; CellP[idx].DelayTime -= res.dtime;}
+        if((CellP[idx].DelayTime < 0) || (CellP[idx].Density * All.cf_a3inv < All.WindFreeTravelDensFac * All.PhysDensThresh)) {CellP[idx].DelayTime = 0;}
 #endif
-            } // closes check of flag==0 for star-formation operation
-            
-#if defined(GALSF_SUBGRID_WINDS)
-            if( (flag==0 || All.ComovingIntegrationOn==0) && (P[i].Mass>0) && (P[i].Type==0) && (dtime>0) && (All.Time>0) )
+#ifdef GALSF_FB_TURNOFF_COOLING
+        if(CellP[idx].DelayTimeCoolingSNe > 0) {res.flag = 1; CellP[idx].DelayTimeCoolingSNe -= res.dtime;}
+#endif
+        if((res.flag == 0) && (res.dtime > 0))
+        {
+            res.sm = get_starformation_rate(idx, 0) * res.dtime;
+            const double p_i = res.sm / P[idx].Mass;
+            res.pfac = (p_i < 0.1) ? (p_i * (1. - 0.5 * p_i * (1. - p_i / 3.))) : (1. - exp(-p_i));
+            res.sm_added = P[idx].Mass * res.pfac;
+
+            res.n_gen = (bits == 0) ? 0 : (int)(P[idx].ID >> (sizeof(MyIDType) * 8 - bits));
+            res.mass_of_star = (res.n_gen >= GALSF_GENERATIONS - 1) ? P[idx].Mass : (P[idx].Mass / (GALSF_GENERATIONS - res.n_gen));
+
+            CellP[idx].Sfr = res.sm / res.dtime * UNIT_MASS_IN_SOLAR / UNIT_TIME_IN_YR;
+            res.sfr_added = CellP[idx].Sfr;
+
+            const double prob_i = P[idx].Mass / res.mass_of_star * res.pfac;
+            if(particle_random_number(idx, STAR_FORMATION_RNG_SALT, (uint64_t)All.Ti_Current, 0) < prob_i) {res.form_star = 1;}
+        }
+        return res;
+    };
+
+#if defined(_OPENMP) && !defined(GALSF_EFFECTIVE_EQS) && !defined(COOL_GRACKLE) && !defined(GALSF_SUBGRID_WINDS)
+    const long n_act_sf = (long) ActiveParticleList.size();
+    if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, n_act_sf))
+    {
+        struct SfCandidate { long order; int i; int n_gen; double mass_of_star; };
+        std::vector<SfCandidate> cands;
+        int cand_oom = 0;
+        const int sf_chunk = gizmo_omp_particle_chunk(n_act_sf);
+        const int *act_data = ActiveParticleList.data();
+
+        #pragma omp parallel
+        {
+            double local_sum_sm = 0.0;
+            double local_tb_sfr[TIMEBINS] = {0.0};
+            std::vector<SfCandidate> local_cands;
+            int local_oom = 0;
+
+            #pragma omp for schedule(dynamic, sf_chunk) nowait
+            for(long k = 0; k < n_act_sf; k++)
             {
-                double pvtau_return[4];
-                assign_wind_kick_from_sf_routine(i,sm,dtime,pvtau_return);
+                const int idx = act_data[k];
+                if((P[idx].Type == 0) && (P[idx].Mass > 0))
+                {
+                    const SfEvalResult res = evaluate_sf_particle(idx, 0.0);
+                    if((res.flag == 0) && (res.dtime > 0))
+                    {
+                        local_sum_sm += res.sm_added;
+                        local_tb_sfr[P[idx].TimeBin] += res.sfr_added;
+                        if(res.form_star)
+                        {
+                            try { local_cands.push_back({k, idx, res.n_gen, res.mass_of_star}); }
+                            catch(const std::bad_alloc &) { local_oom = 1; }
+                        }
+                    }
+                }
             }
+
+            #pragma omp critical(SfrParentMerge)
+            {
+                sum_sm += local_sum_sm;
+                for(int b = 0; b < TIMEBINS; b++) {TimeBinSfr[b] += local_tb_sfr[b];}
+                if(local_oom) {cand_oom = 1;}
+                else if(!local_cands.empty() && !cand_oom)
+                {
+                    try { cands.insert(cands.end(), local_cands.begin(), local_cands.end()); }
+                    catch(const std::bad_alloc &) { cand_oom = 1; }
+                }
+            }
+        }
+
+        if(cand_oom)
+        {
+            gizmo_request_controlled_stop(8889, "star_formation_parent_routine: OOM collecting star-formation candidates",
+                                          __FILE__, __LINE__, __FUNCTION__);
+        }
+        else if(!cands.empty())
+        {
+            std::sort(cands.begin(), cands.end(), [](const SfCandidate &a, const SfCandidate &b) { return a.order < b.order; });
+            for(const SfCandidate &cand : cands)
+            {
+                (void) execute_star_formation(cand.i, cand.n_gen, cand.mass_of_star);
+            }
+        }
+    }
+    else
 #endif
-            
-        } /* End of If Type = 0 */
-    } /* end of main loop over active particles, huzzah! */
+    {
+        double sm_carry = 0.0;
+        const size_t n_act_ser = ActiveParticleList.size();
+        for(size_t k_ser = 0; k_ser < n_act_ser; k_ser++)
+        {
+            const int i = ActiveParticleList[k_ser];
+            if((P[i].Type == 0) && (P[i].Mass > 0))
+            {
+                const SfEvalResult res = evaluate_sf_particle(i, sm_carry);
+                sm_carry = res.sm;
+                if((res.flag == 0) && (res.dtime > 0))
+                {
+                    sum_sm += res.sm_added;
+                    TimeBinSfr[P[i].TimeBin] += res.sfr_added;
+#if defined(METALS) && defined(GALSF_EFFECTIVE_EQS)
+                    static constexpr uint64_t SF_ENRICHMENT_RNG_SALT = gizmo_loop_rng_salt("star_formation_enrichment");
+                    double w = particle_random_number(i, SF_ENRICHMENT_RNG_SALT, (uint64_t)All.Ti_Current, 0);
+                    P[i].Metallicity[0] += w * All.SolarAbundances[0] * res.pfac;
+                    if(NUM_METAL_SPECIES >= 10) {for(int k = 1; k < NUM_METAL_SPECIES; k++) {P[i].Metallicity[k] += w * All.SolarAbundances[k] * res.pfac;}}
+#endif
+                    if(res.form_star)
+                    {
+                        if(!execute_star_formation(i, res.n_gen, res.mass_of_star)) {continue;}
+                    }
+#if defined(METALS) && defined(GALSF_EFFECTIVE_EQS)
+                    if(P[i].Type == 0)
+                    {
+                        P[i].Metallicity[0] += (1 - w) * All.SolarAbundances[0] * res.pfac;
+                        if(NUM_METAL_SPECIES >= 10) {for(int k = 1; k < NUM_METAL_SPECIES; k++) {P[i].Metallicity[k] += (1 - w) * All.SolarAbundances[k] * res.pfac;}}
+                    }
+#endif
+                }
+#if defined(GALSF_SUBGRID_WINDS)
+                if((res.flag == 0 || All.ComovingIntegrationOn == 0) && (P[i].Mass > 0) && (P[i].Type == 0) && (res.dtime > 0) && (All.Time > 0))
+                {
+                    double pvtau_return[4];
+                    assign_wind_kick_from_sf_routine(i, res.sm, res.dtime, pvtau_return);
+                }
+#endif
+            }
+        }
+    }
     
     
     
     
+    {   /* every count this pass changed, in one reduction */
+        long long local[3] = {stars_spawned, stars_converted, num_sink_formed}, total[3];
+        MPI_Allreduce(local, total, 3, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        tot_spawned = total[0]; tot_converted = total[1]; tot_sink_formed = (int) total[2];
+    }
 #if defined(SINK_SEED_FROM_LOCALGAS) || defined(SINGLE_STAR_SINK_DYNAMICS)
-    MPI_Allreduce(&num_sink_formed, &tot_sink_formed, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if( (ThisTask==0) && (tot_sink_formed > 0) )
     {
         printf("Sink formation: %d gas particles converted into sinks\n",tot_sink_formed);
-        All.TotSinks += tot_sink_formed;
     } // if(tot_sink_formed > 0)
+    All.TotSinks += tot_sink_formed;   /* on every rank, so every rank's copy of the total agrees */
 #endif
-    
-    MPI_Allreduce(&stars_spawned, &tot_spawned, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    MPI_Allreduce(&stars_converted, &tot_converted, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+
     if(tot_spawned > 0 || tot_converted > 0)
     {
-        if(ThisTask==0) printf("SFR: spawned %d stars, converted %d gas particles into stars\n", tot_spawned, tot_converted);
+        if(ThisTask==0) printf("SFR: spawned %lld stars, converted %lld gas particles into stars\n", tot_spawned, tot_converted);
         All.TotNumPart += tot_spawned;
         All.TotN_gas -= tot_converted;
         NumPart += stars_spawned;
@@ -714,9 +854,9 @@ void star_formation_parent_routine(void)
     if(All.HighestActiveTimeBin == All.HighestOccupiedTimeBin)
 #endif
     {
-        MPI_Allreduce(&sfrrate, &totsfrrate, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Reduce(&sum_sm, &total_sm, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-        MPI_Reduce(&sum_mass_stars, &total_sum_mass_stars, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        double local_log[3] = {sum_sm, sfrrate, sum_mass_stars}, total_log[3] = {0};   /* read only by rank 0's log line */
+        MPI_Reduce(local_log, total_log, 3, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+        total_sm = total_log[0]; totsfrrate = total_log[1]; total_sum_mass_stars = total_log[2];
         if(ThisTask == 0)
         {
             if(All.TimeStep > 0) {rate = total_sm / (All.TimeStep / (All.cf_atime*All.cf_hubble_a));} else {rate = 0;}
@@ -726,7 +866,7 @@ void star_formation_parent_routine(void)
             fflush(FdSfr); // can flush it, because only occuring on domain-level steps anyways
         } // thistask==0
     }
-    CPU_Step[CPU_COOLINGSFR] += measure_time();
+    cpu_charge(CPU_COOLINGSFR, measure_time());
 } /* end of main sfr_cooling routine */
 
 
@@ -798,21 +938,22 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double pvt
     prob = 1 - exp(-p);
 #endif
 
-    if(get_random_number(P[i].ID + 2) < prob)	/* ok, make the particle go into the wind */
+    static constexpr uint64_t WIND_RNG_SALT = gizmo_loop_rng_salt("subgrid_wind_launch");
+    if(particle_random_number(i, WIND_RNG_SALT, (uint64_t)All.Ti_Current, 0) < prob)	/* ok, make the particle go into the wind */
     {
 #if !defined(GALSF_WINDS_ORIENTATION)
 #define GALSF_WINDS_ORIENTATION 0   // determine the wind acceleration orientation //
 #endif
 
 #if (GALSF_WINDS_ORIENTATION==0) // random wind direction
-        double theta = acos(2 * get_random_number(P[i].ID + 3) - 1);
-        double phi = 2 * M_PI * get_random_number(P[i].ID + 4);
+        double theta = acos(2 * particle_random_number(i, WIND_RNG_SALT, (uint64_t)All.Ti_Current, 1) - 1);
+        double phi = 2 * M_PI * particle_random_number(i, WIND_RNG_SALT, (uint64_t)All.Ti_Current, 2);
         dir[0] = sin(theta) * cos(phi); dir[1] = sin(theta) * sin(phi); dir[2] = cos(theta);
-        if(get_random_number(P[i].ID + 5) < 0.5) {dir = -dir;}
+        if(particle_random_number(i, WIND_RNG_SALT, (uint64_t)All.Ti_Current, 3) < 0.5) {dir = -dir;}
 #endif
 #if (GALSF_WINDS_ORIENTATION==1) // polar wind (defined by accel.cross.vel)
         dir = cross(P[i].GravAccel, P[i].Vel);
-        if(get_random_number(P[i].ID + 5) < 0.5) {dir = -dir;}
+        if(particle_random_number(i, WIND_RNG_SALT, (uint64_t)All.Ti_Current, 3) < 0.5) {dir = -dir;}
 #endif
 #if (GALSF_WINDS_ORIENTATION==2) // along density gradient //
         dir = -P[i].GradRho;
@@ -828,7 +969,7 @@ void assign_wind_kick_from_sf_routine(int i, double sm, double dtime, double pvt
             CellP[i].VelPred[j] += v * All.cf_atime * dir[j];
         }
         CellP[i].DelayTime = All.WindFreeTravelMaxTimeFactor / All.cf_hubble_a;
-    } /* if(get_random_number(P[i].ID + 2) < prob) */
+    } /* if(wind launched) */
 }
 #endif // defined(GALSF_SUBGRID_WINDS)
 

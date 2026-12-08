@@ -39,14 +39,10 @@ void determine_where_addthermalFB_events_occur(void)
     for (int i : ActiveParticleList)
     {
         /* Cosmology-aware stellar filter — mirrors mechanical_fb.cc:75-82.
-         * Pre-port code strict-gated on Type==4 only; that missed valid
-         * stars (Types 2/3) in non-cosmological sims. Fix landed 3e.2
-         * (Phil confirmed 2026-05-15; SSOT'd with ThermalFBSpec::is_active). */
-        if(All.ComovingIntegrationOn) {
-            if(P[i].Type != 4) {continue;}
-        } else {
-            if((P[i].Type < 2) || (P[i].Type > 4)) {continue;}
-        }
+         * Legacy code strict-gated on Type==4 only; that missed valid
+         * stars (Types 2/3) in non-cosmological sims. SSOT'd with
+         * ThermalFBSpec::is_active. */
+        if(!is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn)) {continue;} // stellar-candidate type (see proto.h)
         if(P[i].Mass <= 0) {continue;}
         check += mechanical_fb_calculate_eventrates(i,1); // this should do the calculation and add to number of SNe as needed //
     } // for (int i : ActiveParticleList) //
@@ -54,27 +50,27 @@ void determine_where_addthermalFB_events_occur(void)
 }
 
 
-/* Deposit thermal feedback to gas — runner-template caller (Phase 4 / Wave 3 / 3e.2).
+/* Deposit thermal feedback to gas — runner-template caller.
  *
  * Replaces the legacy active-list construction + thermal_fb_evaluate_gpu call.
  * ThermalFBSpec::is_active is the SSOT active predicate (former
- * addthermalFB_evaluate_active_check is retired in this commit; all paths
- * route through Spec::is_active). The runner handles ghost-import collective,
- * Mode-A/B dispatch, oracle gating, j-side ghost-writeback (via the manifest
- * bundle in thermal_fb_loop.cc), and per-active apply_active_writeback
- * (source-side Mass / dp loss). */
+ * addthermalFB_evaluate_active_check is retired; all paths route through
+ * Spec::is_active). The runner handles ghost-import collective, Mode-A/B
+ * dispatch, j-side ghost-writeback (via the manifest bundle
+ * in thermal_fb_loop.cc), and per-active apply_active_writeback (source-side
+ * Mass / dp loss). */
 void thermal_fb_calc(void)
 {
     PRINT_STATUS(" ..depositing thermal feedback to gas");
 
     /* ---- Build active list via the engine helper (filters by Spec::is_active,
-     *      MPI_Allreduce-gates on global count). */
+     *      returns false when no rank has an active source). */
     int *active_list = nullptr;
-    int  num_active = 0, num_global_active = 0;
+    int  num_active = 0;
     if (!nlr_build_active_list(ThermalFBSpec::is_active,
-                                &active_list, &num_active, &num_global_active,
+                                &active_list, &num_active,
                                 "thermalfb_active_list")) {
-        CPU_Step[CPU_SNIIHEATING] += measure_time();
+        cpu_charge(CPU_SNIIHEATING, measure_time());
         return;
     }
 
@@ -100,9 +96,8 @@ void thermal_fb_calc(void)
      *              per-active apply_active_writeback (source-side host writes
      *              to P[i].Mass / dp via aux->host_locals[slot].Vel).
      *      Mode B: per-active local + remote walkers; no ghost bundle (j-side
-     *              writes are local). Oracle dual-walk routes through
-     *              set_oracle_brute_pass(ctx, true) for the brute pass.
-     *      Phase 4.A.0 populate_device_context stages host_locals → UVM
+     *              writes are local).
+     *      populate_device_context stages host_locals → UVM
      *      ctx.per_active_local before kernel launch; cleanup frees UVM. */
     neighbor_loop_args args = nlr_default_args();
     args.active_list = active_list;
@@ -114,13 +109,13 @@ void thermal_fb_calc(void)
      * write via atomic_max in the pair kernel. Set the host-side
      * NeedToWakeupParticles_local flag so process_wake_ups() at the next
      * sync actually scans for and applies the wakeup writes. Setting this
-     * unconditionally (when num_global_active > 0) is safe: process_wake_ups
+     * unconditionally (this point is reached only when some rank has a source) is safe: process_wake_ups
      * only mutates particles with P[i].wakeup != 0, so a no-op scan is
      * harmless when no actual wakeup was written. Thermalfb has no UVM
      * need_wakeup signal of its own (unlike hydro_force / ags_force); this
      * is the simplest collective-safe equivalent. */
     extern int NeedToWakeupParticles_local;
-    if (num_global_active > 0) NeedToWakeupParticles_local = 1;
+    NeedToWakeupParticles_local = 1;
 
     /* ---- Free + return. host_locals must outlive run_neighbor_loop because
      *      apply_active_writeback (called from inside) reads it; freed here
@@ -128,7 +123,7 @@ void thermal_fb_calc(void)
     myfree(host_locals);
     nlr_free_active_list(active_list);
 
-    CPU_Step[CPU_SNIIHEATING] += measure_time();
+    cpu_charge(CPU_SNIIHEATING, measure_time());
 }
 
 

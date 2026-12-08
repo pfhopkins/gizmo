@@ -10,6 +10,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/wakeup_sidecar.h"
 
 
 /*!
@@ -61,6 +62,7 @@ static int compare_Aux_OriginTask_OriginIndex(const void *a, const void *b)
 
 void parallel_sort_special_P_GrNr_ID(void)
 {
+  if(ghost_require_no_live_pool_for_layout_change("parallel_sort_special_P_GrNr_ID")) {return;}
   int i, j, Nimport, ngrp, sendTask, recvTask;
 
   Aux = (struct aux_data *) mymalloc("Aux", NumPart * sizeof(struct aux_data));
@@ -102,7 +104,7 @@ void parallel_sort_special_P_GrNr_ID(void)
     }
 
   if(Nimport != NumPart)
-    gizmo_emergency_hold_reviewed(90002010, "REVIEWED_HARD_MID_PROTOCOL: parallel_sort_special Nimport!=NumPart after Alltoall, before Sendrecv", __FILE__, __LINE__, __FUNCTION__);
+    gizmo_fatal_hard_exit_reviewed(90002010, "REVIEWED_HARD_MID_PROTOCOL: parallel_sort_special Nimport!=NumPart after Alltoall, before Sendrecv", __FILE__, __LINE__, __FUNCTION__);
 
 
   struct particle_data *pbuf;
@@ -129,12 +131,12 @@ void parallel_sort_special_P_GrNr_ID(void)
 	  if(Send_count[recvTask] > 0 || Recv_count[recvTask] > 0)
 	    {
 	      /* get the particles */
-	      MPI_Sendrecv(&pbuf[Send_offset[recvTask]],
+	      MPI_Sendrecv_into_particle_storage(&pbuf[Send_offset[recvTask]],
 			   Send_count[recvTask] * sizeof(struct particle_data), MPI_BYTE,
 			   recvTask, TAG_PSRT_A,
 			   &P[Recv_offset[recvTask]],
 			   Recv_count[recvTask] * sizeof(struct particle_data), MPI_BYTE,
-			   recvTask, TAG_PSRT_A, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+			   recvTask, TAG_PSRT_A, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 0);
 	    }
 	}
     }
@@ -143,6 +145,7 @@ void parallel_sort_special_P_GrNr_ID(void)
 
 
   qsort(P, NumPart, sizeof(struct particle_data), io_compare_P_GrNr_ID);
+  wakeup_sidecar_invalidate();   /* P[] redistributed + reordered in place → rebuild WakeupDirty from P[] next scan */
 
 
   myfree(Aux);

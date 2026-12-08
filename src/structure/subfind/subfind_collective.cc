@@ -167,8 +167,10 @@ void subfind_process_group_collectively(int num)
     gizmo_exit_bad_stop_if_requested("subfind_process_group_collectively:grouplen_mismatch");
     /* distribute this halo among the processors */
     t0 = my_second();
-    domain_free_trick();
-    domain_Decomposition(1, 0, 0);
+    /* The decomposition below refines only this group, so size its layout from the group's GLOBAL
+     * particle count -- NumPartGroup is this rank's share alone. */
+    domain_free_trick(domain_segments_per_rank_for_particles((long long) totgrouplen1, NULL));
+    domain_Decomposition(1, 0, 0, 0);
     /* drain a soft stop from the domain top-tree group-count invariant before any downstream SUBFIND
        use of the (possibly bad) domain/top-tree state. */
     gizmo_exit_bad_stop_if_requested("subfind_process_group_collectively:post_domain_decomposition");
@@ -184,7 +186,7 @@ void subfind_process_group_collectively(int num)
     
     /* construct a tree for the halo */
     t0 = my_second();
-    force_treebuild(NumPartGroup, NULL);
+    if(force_treebuild(NumPartGroup, NULL) < 0) {endrun(91569);}
     t1 = my_second();
     if(ThisTask == 0) {printf("force_treebuild() took %g sec (presently allocated=%g MB)\n", timediff(t0, t1), AllocatedBytes / (1024.0 * 1024.0));}
     
@@ -428,7 +430,7 @@ void subfind_process_group_collectively(int num)
     }
     while(tot_count_leaves > 0);
     
-    force_treebuild(NumPartGroup, NULL);    /* re construct the tree for the collective part */
+    if(force_treebuild(NumPartGroup, NULL) < 0) {endrun(91569);}    /* re construct the tree for the collective part */
     
     /**** now we do the collective unbinding of the subhalo candidates that contain other subhalo candidates ****/
     ud = (struct unbind_data *)mymalloc("ud", NumPartGroup * sizeof(struct unbind_data));

@@ -7,13 +7,31 @@
  * cooling/cooling.cc:
  *
  *   1. __attribute__((constructor)) function — fires at C++ runtime
- *      startup (before main), broad safety net registering every
- *      TU's mirror.
+ *      startup (before main). Registers on CUDA, where the mirror's
+ *      address is a link-time constant. Registers NOTHING on HIP: the
+ *      address is still NULL at that point (see the note on
+ *      gizmo_all_device_mirror_register_this_tu below), so on AMD this
+ *      layer contributes no registrations at all.
  *   2. Dispatch-boundary forced registration — every call to
  *      GIZMO_GPU_ENSURE_ALL_FRESH() runs gizmo_all_device_mirror_register_this_tu()
- *      first, so any TU whose constructor was elided still registers
- *      on its first GPU dispatch. Correctness belt.
+ *      first, so a TU whose constructor registered nothing still registers
+ *      on its first GPU dispatch. Correctness belt, and the ONLY layer
+ *      that registers anything on HIP.
  *   3. Registry de-duplication — double registration is harmless.
+ *
+ * Because layer 2 is load-bearing on HIP, a GPU TU that launches kernels
+ * without ever calling GIZMO_GPU_ENSURE_ALL_FRESH() never registers its
+ * mirror, and every device-side `All.*` read in it returns ZERO — silently,
+ * with no crash, correct on CPU and CUDA, wrong on HIP. Place the call at
+ * an entry point that runs before every kernel launch in the TU (a coarse
+ * dispatch boundary, not immediately before one kernel); helpers reached
+ * only through such an entry point need no call of their own.
+ * To review coverage, list the .cc files that dispatch Kokkos work and
+ * confirm each has a belt call or a deliberate exemption:
+ *   grep -rlE 'Kokkos::parallel_(for|reduce|scan)' --include=*.cc src
+ * then check each hit for GIZMO_GPU_ENSURE_ALL_FRESH. This is a review aid,
+ * not a proof: whether an existing call actually precedes every launch
+ * still has to be read out of the code.
  *
  * During the device compilation pass (__CUDA_ARCH__ /
  * __HIP_DEVICE_COMPILE__), `#define All AllDeviceMirror` redirects
@@ -77,17 +95,26 @@ static __managed__ struct global_data_all_processes AllDeviceMirror;
 static inline void gizmo_all_device_mirror_register_this_tu(void) {
     static bool registered = false;
     if(!registered) {
-        gizmo_register_all_device_mirror(&AllDeviceMirror);
-        registered = true;
+        /* HIP: &AllDeviceMirror (a static __managed__ global) is NULL until the
+         * runtime's managed-var init constructor has run, which may fire AFTER
+         * this __attribute__((constructor)). Only mark registered once a valid
+         * (non-NULL) address is captured, so the post-init call from
+         * GIZMO_GPU_ENSURE_ALL_FRESH() registers the real address. On CUDA the
+         * address is a valid link-time constant, so this registers on first call. */
+        struct global_data_all_processes *p = &AllDeviceMirror;
+        if(p) {
+            gizmo_register_all_device_mirror(p);
+            registered = true;
+        }
     }
 }
 
-/* Layer 1: broad safety net. Fires before main() in every GPU TU that
+/* Broad safety net. Fires before main() in every GPU TU that
  * includes this header. Per-TU anonymous-namespace + static keeps the
  * function file-local. __attribute__((constructor)) is harder to elide
  * than an anonymous-namespace static object's constructor (which was
- * silently dropped in ~28 of ~30 TUs during 2026-05-17 dev — see
- * OPEN_allmir_m11i_treeforce_hang.md). */
+ * observed silently dropped in ~28 of ~30 TUs on Vista's nvcc/Kokkos
+ * toolchain). */
 namespace {
     __attribute__((constructor))
     static void _gizmo_all_device_mirror_autoreg(void) {
@@ -100,7 +127,7 @@ namespace {
    is the HIP equivalent. On the host pass of the same GPU TU, the
    redirect is NOT defined, so `All.foo` resolves to the host extern
    declared above. */
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(__CUDA_ARCH__) || __HIP_DEVICE_COMPILE__
 #define All AllDeviceMirror
 #endif
 

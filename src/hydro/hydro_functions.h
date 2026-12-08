@@ -51,8 +51,53 @@
 #define HYDRO_ATOMIC_MAX(ptr, val) Kokkos::atomic_max(ptr, val)
 
 
+/* Row-invariant precomputation for active particle i (computed once per row,
+ * reused across all neighbors j in hydro_accumulate_neighbor). */
+KOKKOS_INLINE_FUNCTION
+struct hydro_row_precomp hydro_row_precomp_init(const struct INPUT_STRUCT_NAME &local)
+{
+    struct hydro_row_precomp p = {};
+    if(local.Mass > 0 && local.Density > 0) {
+        p.V_i = (double)local.Mass / (double)local.Density;
+#if (NUMDIMS == 3)
+        p.Particle_Size_i = cbrt(p.V_i) * All.cf_atime;
+#elif (NUMDIMS == 2)
+        p.Particle_Size_i = sqrt(p.V_i) * All.cf_atime;
+#else
+        p.Particle_Size_i = p.V_i * All.cf_atime;
+#endif
+    }
+    if(local.KernelRadius > 0) {
+        kernel_hinv(local.KernelRadius, &p.hinv_i, &p.hinv3_i, &p.hinv4_i);
+    }
+#if defined(RT_SOLVER_EXPLICIT) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_EVOLVE_INTENSITIES) || !defined(RT_ENHANCED_NUMERICAL_DIFFUSION))
+    const double rho_a3inv = p.Particle_Size_i * local.Density * All.cf_a3inv;
+    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+        p.tau_c_i[k] = rho_a3inv * local.Rad_Kappa[k];
+    }
+#endif
+#if defined(COSMIC_RAY_FLUID) && defined(CRFLUID_EVOLVE_SPECTRUM)
+    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
+        p.cr_inv_gamma_m1[k] = 1.0 / (GAMMA_COSMICRAY(k) - 1.);
+    }
+#endif
+    return p;
+}
+
+
 /* Per-neighbor-pair hydro flux accumulation for particle i: kernel evaluation,
- * face reconstruction, Riemann solve, and flux accumulation into 'out'. */
+ * face reconstruction, Riemann solve, and flux accumulation into 'out'.
+ *
+ * substep_mode selects what a transport sub-step (TRANSPORT_SUBCYCLE) needs; the
+ * hydro pass uses HYDRO_PAIR_HYDRO_PASS and computes everything. A sub-step keeps
+ * only the cosmic-ray and radiation pair fluxes, which need the face geometry and
+ * the pair signal speed kernel.vsig (with MFM+GALSF the Riemann solve sets it).
+ * Where nothing the Riemann problem feeds changes between sub-steps
+ * (HYDRO_PAIR_SUBSTEP_REUSES_RIEMANN), the first sub-step solves it, stores
+ * kernel.vsig in *substep_vsig (if given) and raises the neighbours' wake-ups;
+ * later sub-steps restore kernel.vsig and compute only the face geometry and the
+ * transport fluxes. No sub-step computes the other modules, the hydro fluxes or the
+ * MFV mass flux to the neighbour. */
 KOKKOS_INLINE_FUNCTION
 void hydro_accumulate_neighbor(
     struct INPUT_STRUCT_NAME &local,
@@ -62,7 +107,9 @@ void hydro_accumulate_neighbor(
     int j, double dt_hydrostep_i,
     struct particle_data *P, struct gas_cell_data *CellP,
     int *TimeBinActive_arr, int *NeedToWakeup_flag,
-    bool allow_j_writes)
+    unsigned char *WakeupDirty_arr, int substep_mode, double *substep_vsig,
+    const struct hydro_row_precomp &precomp,
+    struct transport_substep_pair_geom *substep_geom = nullptr)
 {
     int k;
     if(P[j].Mass <= 0) return;
@@ -73,6 +120,9 @@ void hydro_accumulate_neighbor(
 
     double dt_hydrostep_j = get_particle_timestep_in_physical(j, P);
     double dt_hydrostep = DMAX(dt_hydrostep_i, dt_hydrostep_j);
+#ifdef TRANSPORT_SUBCYCLE
+    if(substep_mode != HYDRO_PAIR_HYDRO_PASS) {dt_hydrostep *= All.Transport_Subcycle_dt_fraction;} /* transport flux limiters act per sub-step */
+#endif
 
     kernel.dp = local.Pos - P[j].Pos;
     nearest_xyz(kernel.dp);
@@ -81,29 +131,71 @@ void hydro_accumulate_neighbor(
 
     if((r2 >= kernel.h_i * kernel.h_i) && (r2 >= kernel.h_j * kernel.h_j)) return;
     if(r2 <= 0) return;
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
+    if(gr_pair_crosses_excised_hole(local.Pos, kernel.h_i, kernel.dp, kernel.h_j)) return; /* a black hole lies between i and j */
+#endif
 
     kernel.r = sqrt(r2);
     double rinv = 1.0 / kernel.r;
-    double rinv_soft = 1.0 / sqrt(r2 + 0.0001 * kernel.h_i * kernel.h_i);
 
     Vec3<MyDouble> VelPred_j = CellP[j].VelPred;
     NGB_SHEARBOX_BOUNDARY_VELCORR_(local.Pos, P[j].Pos, VelPred_j, -1);
+#ifdef GENERAL_RELATIVITY
+    /* GR: Eulerian velocity of j, its spatial four-velocity W*v (reconstructed in the core) and the coordinate velocity of its mesh-generating point */
+    struct hydro_gr_pair_j grj;
+    const struct gr_metric *gr_j = &(CellP[j].gr);
+    grj.gr_limiter_j = gr_j->limiter;
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    Vec3<MyDouble> ParticleVel_j = CellP[j].VelPred;
+    grj.VelCoord_j = CellP[j].ParticleVel;
+#else
+    grj.VelCoord_j = CellP[j].VelPred;
+#endif
+    VelPred_j = Vphys(VelPred_j, gr_j);
+    {double Wlorentz_j = lorentz_factor(gr_j->gamma, VelPred_j, grj.gr_limiter_j); grj.FourVelocity_j = Wlorentz_j*VelPred_j;} /* (the velocity is limited in place where required) */
+#endif
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+    Vec3<MyDouble> ParticleVel_j = CellP[j].ParticleVel; /* the mesh-generating point of j, as for i */
     NGB_SHEARBOX_BOUNDARY_VELCORR_(local.Pos, P[j].Pos, ParticleVel_j, -1);
+#ifdef GENERAL_RELATIVITY
+    ParticleVel_j = Vphys(ParticleVel_j, gr_j);
+#endif
 #endif
     kernel.dv = local.Vel - VelPred_j;
     kernel.rho_ij_inv = 2.0 / (local.Density + CellP[j].Density);
-    double Particle_Size_j = P[j].Get_Particle_Size() * All.cf_atime;
-    double Particle_Size_i = local.Mass / local.Density;
-    Particle_Size_i = pow(Particle_Size_i, 1.0/NUMDIMS) * All.cf_atime;
+    /* both sides take the cell size from the cell volume, so every pair quantity built from them (face checks, transport speed caps) is the same seen from either cell */
+    double Particle_Size_i = precomp.Particle_Size_i;
+#if (NUMDIMS == 3)
+    double Particle_Size_j = cbrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
+#elif (NUMDIMS == 2)
+    double Particle_Size_j = sqrt(P[j].Mass / CellP[j].Density) * All.cf_atime;
+#else
+    double Particle_Size_j = (P[j].Mass / CellP[j].Density) * All.cf_atime;
+#endif
 
-    kernel.sound_j = CellP[j].effective_soundspeed();
-    kernel.vsig = kernel.sound_i + kernel.sound_j;
+#ifdef HYDRO_SPH
+    const bool skip_vsig_prep = false;
+#else
+    const bool skip_vsig_prep = (substep_mode == HYDRO_PAIR_SUBSTEP_LATER) && (substep_vsig != nullptr);
+#endif
+    if(!skip_vsig_prep) {
+        kernel.sound_j = CellP[j].effective_soundspeed();
+        kernel.vsig = kernel.sound_i + kernel.sound_j;
+    } else {
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+        kernel.sound_j = CellP[j].effective_soundspeed();
+#else
+        kernel.sound_j = 0;
+#endif
+        kernel.vsig = *substep_vsig;
+    }
 
 #ifdef COSMIC_RAY_FLUID
     double CosmicRayPressure_j[N_CR_PARTICLE_BINS];
-    for(k=0; k<N_CR_PARTICLE_BINS; k++) {CosmicRayPressure_j[k] = Get_Gas_CosmicRayPressure(j, k, CellP);}
+    const double cr_inv_vol_j = (CellP[j].Mass > 0 && CellP[j].Density > 0) ? (CellP[j].Density / CellP[j].Mass) : 0.0;
+    for(k=0; k<N_CR_PARTICLE_BINS; k++) {
+        double ecr_j = CellP[j].CosmicRayEnergyPred[k];
+        CosmicRayPressure_j[k] = (ecr_j > 0) ? ((GAMMA_COSMICRAY(k) - 1.) * ecr_j * cr_inv_vol_j) : 0.0;
+    }
 #endif
     /* BPred_j declared unconditionally so nonideal_mhd can take it as a plain
        arg; zero-init when MAGNETIC is off (function body guards with MHD_NON_IDEAL
@@ -118,12 +210,11 @@ void hydro_accumulate_neighbor(
 #endif
 #endif
 
-    /* kernel evaluation at h_i and h_j */
-    double hinv_i, hinv3_i, hinv4_i, hinv_j, hinv3_j, hinv4_j, u;
-    kernel_hinv(kernel.h_i, &hinv_i, &hinv3_i, &hinv4_i);
+    /* kernel evaluation at h_i (precomputed per row) and h_j */
+    double hinv_j, hinv3_j, hinv4_j, u;
     if(kernel.r < kernel.h_i) {
-        u = kernel.r * hinv_i;
-        kernel_main(u, hinv3_i, hinv4_i, &kernel.wk_i, &kernel.dwk_i, 0);
+        u = kernel.r * precomp.hinv_i;
+        kernel_main(u, precomp.hinv3_i, precomp.hinv4_i, &kernel.wk_i, &kernel.dwk_i, 0);
     } else { kernel.wk_i = kernel.dwk_i = 0; }
     kernel_hinv(kernel.h_j, &hinv_j, &hinv3_j, &hinv4_j);
     if(kernel.r < kernel.h_j) {
@@ -171,33 +262,55 @@ void hydro_accumulate_neighbor(
     kernel.p_over_rho2_i = local.Pressure / (local.Density*local.Density);
 #endif
 #endif
-#if defined(RT_SOLVER_EXPLICIT) && (N_RT_FREQ_BINS > 0)
-    double tau_c_i[N_RT_FREQ_BINS]; for(k=0;k<N_RT_FREQ_BINS;k++) {tau_c_i[k] = Particle_Size_i * local.Rad_Kappa[k]*local.Density*All.cf_a3inv;}
-#endif
 
     /* MHD signal velocity: full fast magnetosonic wave speed computation */
     /* magneticspeed_i/j declared unconditionally so hydro_core_sph can take
        them as plain args; zero under !MAGNETIC (unused on that path). */
     double magneticspeed_i = 0, magneticspeed_j = 0;
 #ifdef MAGNETIC
-    kernel.b2_j = BPred_j.norm_sq();
-    kernel.alfven2_j = kernel.b2_j * fac_magnetic_pressure / CellP[j].Density;
-    kernel.alfven2_j = DMIN(kernel.alfven2_j, 1000. * kernel.sound_j*kernel.sound_j);
-    double vcsa2_j = kernel.sound_j*kernel.sound_j + kernel.alfven2_j;
-    double vcsa2_i = kernel.sound_i*kernel.sound_i + kernel.alfven2_i;
-    double Bpro2_j = dot(BPred_j, kernel.dp) / kernel.r; Bpro2_j *= Bpro2_j;
-    magneticspeed_j = sqrt(0.5 * (vcsa2_j + sqrt(DMAX((vcsa2_j*vcsa2_j -
-            4 * kernel.sound_j*kernel.sound_j * Bpro2_j*fac_magnetic_pressure/CellP[j].Density), 0))));
-    double Bpro2_i = dot(local.BPred, kernel.dp) / kernel.r; Bpro2_i *= Bpro2_i;
-    magneticspeed_i = sqrt(0.5 * (vcsa2_i + sqrt(DMAX((vcsa2_i*vcsa2_i -
-            4 * kernel.sound_i*kernel.sound_i * Bpro2_i*fac_magnetic_pressure/local.Density), 0))));
-    kernel.vsig = magneticspeed_i + magneticspeed_j;
-    Bpro2_i /= kernel.b2_i; Bpro2_j /= kernel.b2_j;
+    if(!skip_vsig_prep) {
+        kernel.b2_j = BPred_j.norm_sq();
+        kernel.alfven2_j = kernel.b2_j * fac_magnetic_pressure / CellP[j].Density;
+        kernel.alfven2_j = DMIN(kernel.alfven2_j, 1000. * kernel.sound_j*kernel.sound_j);
+        double vcsa2_j = kernel.sound_j*kernel.sound_j + kernel.alfven2_j;
+        double vcsa2_i = kernel.sound_i*kernel.sound_i + kernel.alfven2_i;
+        double Bpro2_j = dot(BPred_j, kernel.dp) * rinv; Bpro2_j *= Bpro2_j;
+        magneticspeed_j = sqrt(0.5 * (vcsa2_j + sqrt(DMAX((vcsa2_j*vcsa2_j -
+                4 * kernel.sound_j*kernel.sound_j * Bpro2_j*fac_magnetic_pressure/CellP[j].Density), 0))));
+        double Bpro2_i = dot(local.BPred, kernel.dp) * rinv; Bpro2_i *= Bpro2_i;
+        magneticspeed_i = sqrt(0.5 * (vcsa2_i + sqrt(DMAX((vcsa2_i*vcsa2_i -
+                4 * kernel.sound_i*kernel.sound_i * Bpro2_i*fac_magnetic_pressure/local.Density), 0))));
+        kernel.vsig = magneticspeed_i + magneticspeed_j;
+        Bpro2_i /= kernel.b2_i; Bpro2_j /= kernel.b2_j;
+    } else {
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+        kernel.b2_j = BPred_j.norm_sq();
+        kernel.alfven2_j = kernel.b2_j * fac_magnetic_pressure / CellP[j].Density;
+        kernel.alfven2_j = DMIN(kernel.alfven2_j, 1000. * kernel.sound_j*kernel.sound_j);
+#endif
+    }
 #endif
 
     /* relative velocity along separation vector + hubble correction */
     kernel.vdotr2 = dot(kernel.dp, kernel.dv);
+#ifdef GENERAL_RELATIVITY
+    { /* relativistic composition of the approach velocity */
+        double vstar_i = dot(kernel.dp, local.Vel)*rinv, vstar_j = dot(kernel.dp, VelPred_j)*rinv;
+        kernel.vdotr2 *= 1./(1. - vstar_i*vstar_j);
+    }
+#endif
     if(All.ComovingIntegrationOn) {kernel.vdotr2 += All.cf_hubble_a2 * r2;}
+#ifdef GENERAL_RELATIVITY
+    {
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME)
+        double fac_appvel = 6;
+#else
+        double fac_appvel = 2;
+#endif
+        kernel.vsig += fac_appvel * fac_mu * fabs(kernel.vdotr2) * rinv;
+        kernel.vsig /= (1. + 0.25*(kernel.sound_i + kernel.sound_j)*fabs(kernel.vdotr2)*rinv);
+    }
+#else
     if(kernel.vdotr2 < 0)
     {
 #if defined(HYDRO_SPH) || defined(HYDRO_MESHLESS_FINITE_VOLUME)
@@ -206,6 +319,7 @@ void hydro_accumulate_neighbor(
         kernel.vsig -= fac_mu * kernel.vdotr2 * rinv;
 #endif
     }
+#endif
 
 #ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
     double KE = kernel.dv.norm_sq();
@@ -222,15 +336,28 @@ void hydro_accumulate_neighbor(
     tensile_correction_factor = get_negative_pressure_tensilecorrfac(kernel.r, kernel.h_i, kernel.h_j);
 #endif
 
-    double V_i = local.Mass / local.Density;
+    double V_i = precomp.V_i;
     double V_j = P[j].Mass / CellP[j].Density;
     double Face_Area_Norm = 0;
     Vec3<double> Face_Area_Vec;
     double face_vel_i = 0, face_vel_j = 0;
     double v_hll = 0;
     int kernel_mode = 0;
+    Vec3<double> face_velocity_jump = {}; /* velocity jump between the reconstructed face states (meshless methods) */
 
-    memset(&Fluxes, 0, sizeof(struct Conserved_var_Riemann));
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {
+#ifdef COSMIC_RAY_FLUID
+        for(k = 0; k < N_CR_PARTICLE_BINS; k++) {
+            Fluxes.CosmicRayPressure[k] = 0;
+#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
+            Fluxes.CosmicRayAlfvenEnergy[k][0] = 0;
+            Fluxes.CosmicRayAlfvenEnergy[k][1] = 0;
+#endif
+        }
+#endif
+    } else {
+        memset(&Fluxes, 0, sizeof(struct Conserved_var_Riemann));
+    }
 
 #ifndef HYDRO_SPH
     struct Input_vec_Riemann Riemann_vec;
@@ -258,15 +385,34 @@ void hydro_accumulate_neighbor(
         particle_vel_j_for_core = ParticleVel_j;
 #endif
         hydro_core_meshless_compute_pair(local, j, P, CellP, VelPred_j, particle_vel_j_for_core,
-                                         BPred_j, PhiPred_j, kernel, rinv, r2, V_i, V_j,
+                                         BPred_j, PhiPred_j,
+#ifdef GENERAL_RELATIVITY
+                                         grj,
+#endif
+                                         kernel, rinv, r2, V_i, V_j,
                                          Particle_Size_i, Particle_Size_j, cnumcrit2,
                                          fac_magnetic_pressure, tensile_correction_factor,
                                          epsilon_entropic_eos_big, epsilon_entropic_eos_small,
                                          cr_pressure_j_ptr,
                                          Face_Area_Vec, Face_Area_Norm,
                                          face_vel_i, face_vel_j, face_area_dot_vel,
-                                         mdot_estimated, Riemann_vec, Riemann_out, Fluxes, out);
+                                         mdot_estimated, face_velocity_jump, Riemann_vec, Riemann_out, Fluxes, out, substep_mode);
     }
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_vsig) {*substep_vsig = kernel.vsig;}
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_FIRST && substep_geom) {
+        if(Face_Area_Norm > 0) {
+            substep_geom->Face_Area_Vec[0] = Face_Area_Vec[0];
+            substep_geom->Face_Area_Vec[1] = Face_Area_Vec[1];
+            substep_geom->Face_Area_Vec[2] = Face_Area_Vec[2];
+            substep_geom->half_dfvel       = 0.5 * fabs(face_vel_i - face_vel_j);
+            substep_geom->vsig             = kernel.vsig;
+            substep_geom->r                = kernel.r;
+            substep_geom->Particle_Size_j  = Particle_Size_j;
+            substep_geom->Face_Area_Norm   = Face_Area_Norm;
+        }
+    }
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER && substep_vsig) {kernel.vsig = *substep_vsig;} /* S_M is not solved on later sub-steps: the
+       cosmic-ray pair term's Face_DivVel_ForAdOps, its only use, is not kept from a sub-step */
 #endif
 
 #ifdef FREEZE_HYDRO
@@ -284,23 +430,46 @@ void hydro_accumulate_neighbor(
     /* HLL diffusion setup: bhat, v_hll, B_dot_grad_weights.
        MUST come AFTER core solver because face_vel_i/j are computed there.
        bhat/bhat_mag are declared unconditionally so per-pair physics functions
-       can take them as plain arguments without #ifdef MAGNETIC in the signature. */
+       can take them as plain arguments without #ifdef MAGNETIC in the signature.
+       On transport sub-steps, v_hll is unused and bhat is only read when
+       CRFLUID_EVOLVE_SCATTERINGWAVES or CRFLUID_INJECTION_AT_SHOCKS is active. */
     Vec3<double> bhat = {};
     double bhat_mag = 0;
 #ifdef MAGNETIC
-    bhat = 0.5 * (local.BPred + BPred_j) * All.cf_a2inv;
-    bhat_mag = bhat.norm_sq();
-    if(bhat_mag>0) {bhat_mag=sqrt(bhat_mag); bhat /= bhat_mag;}
-    v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(magneticspeed_i,magneticspeed_j);
+#if defined(CRFLUID_EVOLVE_SCATTERINGWAVES) || defined(CRFLUID_INJECTION_AT_SHOCKS)
+    {
+        bhat = 0.5 * (local.BPred + BPred_j) * All.cf_a2inv;
+        bhat_mag = bhat.norm_sq();
+        if(bhat_mag>0) {bhat_mag=sqrt(bhat_mag); bhat /= bhat_mag;}
+    }
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+        v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(magneticspeed_i,magneticspeed_j);
+    }
 #else
-    v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(kernel.sound_i,kernel.sound_j);
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+        bhat = 0.5 * (local.BPred + BPred_j) * All.cf_a2inv;
+        bhat_mag = bhat.norm_sq();
+        if(bhat_mag>0) {bhat_mag=sqrt(bhat_mag); bhat /= bhat_mag;}
+        v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(magneticspeed_i,magneticspeed_j);
+    }
+#endif
+#else
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+        v_hll = 0.5*fabs(face_vel_i-face_vel_j) + DMAX(kernel.sound_i,kernel.sound_j);
+    }
 #endif
 
-    /* ---- Physics sub-modules ---- */
-    elastic_stress_tensor_force_compute_pair(local, P[j], CellP[j], VelPred_j, kernel, rinv,
+    /* ---- Physics sub-modules (hydro pass only) ---- */
+    Vec3<double> bflux_from_nonideal_effects = {};
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
+    int in_impedance_scope = elastic_stress_tensor_force_compute_pair(local, P[j], CellP[j], VelPred_j, kernel, face_velocity_jump, rinv,
                                              Face_Area_Vec, Face_Area_Norm,
                                              tensile_correction_factor, dt_hydrostep, Fluxes);
-    Vec3<double> bflux_from_nonideal_effects = {};
+#if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+    if(in_impedance_scope) {out.ElasticImpedanceNeighbour = 1;} /* a gas cell with a solid neighbour: its timestep is capped like a solid's (timestep.cc) */
+#else
+    (void)in_impedance_scope;
+#endif
     /* nonideal_mhd_compute_pair handles classical non-ideal MHD only
        (Ohmic / Hall / ambipolar). Battery sources are now applied as
        cell-centered host source terms in hydro_toplevel.cc. */
@@ -310,8 +479,9 @@ void hydro_accumulate_neighbor(
     /* Per-pair physics sub-modules. Functions guard their bodies with the
        relevant #ifdef so callers invoke unconditionally (no-op when disabled). */
     double face_density_for_diffusion = 0;
-#if defined(SAVE_FACE_DENSITY) && !defined(HYDRO_SPH)
-    face_density_for_diffusion = Riemann_out.Face_Density;
+#if defined(TURB_DIFFUSION) && !defined(HYDRO_SPH)
+    /* the reconstructed face densities of the two sides, averaged: the same value from either side of the pair. the face states are comoving; the diffusion weight is physical, as in the SPH branch */
+    face_density_for_diffusion = 0.5 * (Riemann_vec.L.rho + Riemann_vec.R.rho) * All.cf_a3inv;
 #endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
     /* 2-T plasma bit 2: capture the conduction-only contribution to Fluxes.p
@@ -328,9 +498,10 @@ void hydro_accumulate_neighbor(
                            Face_Area_Vec, Face_Area_Norm, v_hll, bhat, bhat_mag,
                            dt_hydrostep, Fluxes);
     turb_diff_metals_compute_pair(local, P[j], CellP[j], kernel, rinv, Face_Area_Vec, Face_Area_Norm,
-                                  face_density_for_diffusion, v_hll, dt_hydrostep, mdot_estimated, out);
+                                  face_density_for_diffusion, v_hll, dt_hydrostep, dt_hydrostep_i, mdot_estimated, out);
     chimes_turb_diff_ions_compute_pair(local, P[j], CellP[j], kernel, rinv, Face_Area_Vec, Face_Area_Norm,
-                                       face_density_for_diffusion, v_hll, dt_hydrostep, mdot_estimated, out);
+                                       face_density_for_diffusion, v_hll, dt_hydrostep, dt_hydrostep_i, mdot_estimated, out);
+    }
     {
         /* Riemann_out / face_area_dot_vel exist only under !HYDRO_SPH; local
            shims default to zero so the function signature stays the same. */
@@ -340,20 +511,25 @@ void hydro_accumulate_neighbor(
         face_area_dot_vel_val = face_area_dot_vel;
 #endif
         const double *cr_pressure_j_ptr = nullptr;
+        const double *cr_inv_gamma_m1_ptr = nullptr;
 #ifdef COSMIC_RAY_FLUID
         cr_pressure_j_ptr = CosmicRayPressure_j;
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+        cr_inv_gamma_m1_ptr = precomp.cr_inv_gamma_m1;
+#endif
 #endif
         cosmic_ray_diffusion_compute_pair(local, j, P, CellP, VelPred_j, kernel,
                                           Face_Area_Vec, Face_Area_Norm, V_i, V_j,
                                           Particle_Size_i, Particle_Size_j,
                                           face_vel_i, face_vel_j,
                                           face_area_dot_vel_val, riemann_S_M_val,
-                                          cr_pressure_j_ptr, bhat, dt_hydrostep, Fluxes, out);
+                                          cr_pressure_j_ptr, bhat, dt_hydrostep, Fluxes, out,
+                                          cr_inv_gamma_m1_ptr);
     }
     {
         const double *tau_c_i_ptr = nullptr;
-#if defined(RT_SOLVER_EXPLICIT) && (N_RT_FREQ_BINS > 0)
-        tau_c_i_ptr = tau_c_i;
+#if defined(RT_SOLVER_EXPLICIT) && (N_RT_FREQ_BINS > 0) && (!defined(RT_EVOLVE_FLUX) || defined(RT_EVOLVE_INTENSITIES) || !defined(RT_ENHANCED_NUMERICAL_DIFFUSION))
+        tau_c_i_ptr = precomp.tau_c_i;
 #endif
         Vec3<MyDouble> particle_vel_j_for_rt = {};
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -368,23 +544,26 @@ void hydro_accumulate_neighbor(
                                            face_vel_i, face_vel_j, tau_c_i_ptr, dt_hydrostep, out);
     }
 
-    /* ---- Flux assignment to particle i ---- */
+    /* ---- Flux assignment to particle i (hydro pass only) ---- */
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     {
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
         if(dmass_holder > 0) {dmass_limiter = P[j].Mass;} else {dmass_limiter = local.Mass;}
         dmass_limiter *= 0.1;
-        if(fabs(dmass_holder) > dmass_limiter) {dmass_holder *= dmass_limiter / fabs(dmass_holder);}
+        double mass_flux_accepted = Fluxes.rho; /* the part of this pair's mass flux this side actually transfers (to both cells) */
+        if(fabs(dmass_holder) > dmass_limiter) {mass_flux_accepted *= dmass_limiter / fabs(dmass_holder); dmass_holder *= dmass_limiter / fabs(dmass_holder);}
         /* Timestep-conditional mass flux for machine-accurate conservation */
         double dt_hydrostep_j_loc = get_particle_timestep_in_physical(j, P);
         if(local.dt_hydrostep_i < dt_hydrostep_j_loc) {
             out.dMass += dmass_holder;
         } else if(local.dt_hydrostep_i == dt_hydrostep_j_loc) {
-            out.dMass += 0.5 * dmass_holder;
-        }
+            out.dMass += 0.5 * dmass_holder; mass_flux_accepted *= 0.5;
+        } else {mass_flux_accepted = 0;}
         out.DtMass += Fluxes.rho;
-        Vec3<double> gravwork = kernel.dp * Fluxes.rho;
-        out.GravWorkTerm += gravwork;
+        /* mass dm moved from x_j to x_i changes the potential energy by -dm g.(x_i-x_j); the thermal energy of the cell
+           that transfers it repays that, so the pair's total energy is conserved (normalised per unit mass in hydro_toplevel) */
+        out.GravWorkTerm += kernel.dp * mass_flux_accepted;
 #ifdef METALS
         if(Fluxes.rho > 0) { for(k=0;k<NUM_METAL_SPECIES;k++) {out.Dyield[k] += (P[j].Metallicity[k] - local.Metallicity[k]) * dmass_holder;} }
 #endif
@@ -392,6 +571,18 @@ void hydro_accumulate_neighbor(
 #endif
     out.Acc += Fluxes.v;
     out.DtInternalEnergy += Fluxes.p;
+#if defined(GENERAL_RELATIVITY) && !defined(FREEZE_HYDRO)
+    {
+        /* the volume variation from the Riemann problems: the drift predicts the density and kernel radius of GR cells with it, and the
+           kick/predict use it for the volume that multiplies the conserved variables (with an ideal gas the inversion depends only on S/D
+           and tau/D, so the volume leaves the kicked primitives unchanged) */
+        double wt_face_sum = Face_Area_Norm * (-face_area_dot_vel + face_vel_i);
+#ifdef HYDRO_MESHLESS_FINITE_MASS
+        wt_face_sum = ((Riemann_out.P_M > 0) && !isnan(Riemann_out.P_M)) ? Face_Area_Norm * (-Riemann_out.S_M + face_vel_i) : 0; /* the face moves with the contact; none on a face without a valid solution */
+#endif
+        out.DtVolume += wt_face_sum;
+    }
+#endif
 #ifdef MAGNETIC
 #ifndef HYDRO_SPH
     out.Face_Area += Face_Area_Vec;
@@ -423,32 +614,38 @@ void hydro_accumulate_neighbor(
 #endif
 #endif
 #endif
+    }
+    if(substep_mode == HYDRO_PAIR_SUBSTEP_LATER) {return;} /* signal speed and wake-ups are those of the first sub-step */
 
-    /* ---- J-particle writes (Kokkos atomics for thread safety) ----
-     *
-     * allow_j_writes gates the entire j-side block. Production passes
-     * true (legacy behavior). The runner-Spec oracle "brute" pass
-     * (Mode B + oracle, diagnostic-only) passes false so the oracle
-     * dry-run does not mutate production CellP[j].dMass / P[j].wakeup
-     * state — without this gate the brute pass would double-apply
-     * j-side writes that the main pass already applied, corrupting
-     * the simulation. Same shape as sink_feed's oracle_dry_run pattern. */
-    /* Signal velocity for timestepping (i-side accum — MUST update every pair
-     * regardless of allow_j_writes. Without this update outside the gate,
-     * the oracle brute pass (allow_j_writes=false) leaves out.MaxSignalVel
-     * stuck at the kernel.sound_i seed → uniform 2× mismatch against the
-     * tree pass. Bug introduced by commit 8a (allow_j_writes gate) which
-     * accidentally swallowed this i-side update; surfaced by the commit 8
-     * runtime matrix oracle pass on 2026-05-20. */
-    if(kernel.vsig > out.MaxSignalVel) {out.MaxSignalVel = kernel.vsig;}
+    /* Signal velocity for timestepping. This is an i-side accumulation and
+     * MUST stay here, updated on every pair, ABOVE the j-side writes below.
+     * It was once placed among them behind a gate that could skip them, which
+     * left out.MaxSignalVel stuck at the kernel.sound_i seed.
+     * With unequal wave speeds (sound speeds, or with MAGNETIC the fast
+     * magnetosonic speeds along the pair) the fastest characteristic of the
+     * pair is the larger one, so this signal uses 2 max(c_i,c_j) in place of
+     * c_i + c_j (approach term unchanged). It sets the timestep, the wakeup
+     * test and everything else read from MaxSignalVel (divergence-cleaning
+     * and cosmic-ray transport speeds); kernel.vsig, used by the Riemann
+     * solver and dissipation, is not changed. MFM with GALSF keeps its
+     * contact-wave estimate as is. */
+    double vsig_timestep = kernel.vsig;
+#if !(defined(HYDRO_MESHLESS_FINITE_MASS) && defined(GALSF))
+#ifdef MAGNETIC
+    vsig_timestep += fabs(magneticspeed_i - magneticspeed_j);
+#else
+    vsig_timestep += fabs(kernel.sound_i - kernel.sound_j);
+#endif
+#endif
+    if(vsig_timestep > out.MaxSignalVel) {out.MaxSignalVel = vsig_timestep;}
 
-    if(allow_j_writes) {
-
+    /* ---- J-particle writes (Kokkos atomics for thread safety) ---- */
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
     /* MFV mass conservation: machine-accurate two-sided mass exchange, using
        timestep-conditional logic to avoid double-counting when both i and j
-       evaluate the same pair. */
-    {
+       evaluate the same pair. Only the hydro pass moves mass: the transport
+       sub-steps re-evaluate the same pairs for their transport fluxes. */
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS) {
         double dmass_holder = Fluxes.rho * dt_hydrostep_i, dmass_limiter;
         if(dmass_holder > 0) {dmass_limiter = P[j].Mass;} else {dmass_limiter = local.Mass;}
         dmass_limiter *= 0.1;
@@ -469,15 +666,155 @@ void hydro_accumulate_neighbor(
        flag it for wakeup. Uses Kokkos atomics for thread safety. */
     if(TimeBinActive_arr && !(TimeBinActive_arr[P[j].TimeBin]))
     {
-        if(kernel.vsig > WAKEUP * CellP[j].MaxSignalVel) {
-            short int wakeup_val = (short int)(local.TimeBin + 1);
+        if(vsig_timestep > WAKEUP * CellP[j].MaxSignalVel) {
+            int wakeup_val = wakeup_flag_from_timebin(local.TimeBin);
             HYDRO_ATOMIC_MAX(&P[j].wakeup, wakeup_val);
             if(NeedToWakeup_flag) HYDRO_ATOMIC_STORE(NeedToWakeup_flag, 1);
+            if(WakeupDirty_arr) { WakeupDirty_arr[j] = 1; }   /* dirty-sidecar mark (byte store; race-benign) */
         }
     }
 
-    } /* end allow_j_writes */
 }
 
+
+#ifdef HYDRO_PAIR_SUBSTEP_CACHED_GEOM
+/* Narrow per-active input/output PODs for later transport sub-steps (s > 0)
+ * replaying cached pair geometry. Every field read by cosmic_ray_diffusion and
+ * rt_diffusion_explicit under HYDRO_PAIR_SUBSTEP_CACHED_GEOM is enumerated here
+ * so omitted fields cannot compile. */
+struct transport_substep_local {
+#if defined(RT_SOLVER_EXPLICIT) && defined(SHEARING_BOX)
+    Vec3<MyDouble> Pos;
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    Vec3<MyFloat> Vel;
+#endif
+    MyFloat Mass;
+    double dt_hydrostep_i;
+#if defined(RT_SOLVER_EXPLICIT) && defined(SINK_WIND_SPAWN)
+    MyFloat ConditionNumber;
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    MyDouble Rad_E_gamma[N_RT_FREQ_BINS];
+    MyDouble RT_DiffusionCoeff[N_RT_FREQ_BINS];
+#if !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    SymmetricTensor2<MyDouble> ET[N_RT_FREQ_BINS];
+#endif
+    Vec3<MyDouble> Rad_Flux[N_RT_FREQ_BINS];
+#ifdef RT_INFRARED
+    MyDouble Radiation_Temperature;
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    double CosmicRayScalar[N_CR_PARTICLE_BINS];
+    MyDouble CosmicRayDiffusionCoeff[N_CR_PARTICLE_BINS];
+    Vec3<double> CosmicRayFluxPhys[N_CR_PARTICLE_BINS];
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+    double CR_inv_gamma_m1[N_CR_PARTICLE_BINS];
+    MyDouble CR_number_to_energy_ratio[N_CR_PARTICLE_BINS];
+#endif
+#endif
+};
+
+struct transport_substep_out {
+#if defined(RT_SOLVER_EXPLICIT)
+#if defined(RT_EVOLVE_ENERGY)
+    MyFloat Dt_Rad_E_gamma[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    Vec3<MyFloat> Dt_Rad_Flux[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_INFRARED)
+    MyFloat Dt_Rad_E_gamma_T_weighted_IR;
+#endif
+#endif
+#ifdef COSMIC_RAY_FLUID
+    MyDouble DtCosmicRayEnergy[N_CR_PARTICLE_BINS];
+#if defined(CRFLUID_EVOLVE_SPECTRUM)
+    MyDouble DtCosmicRay_Number_in_Bin[N_CR_PARTICLE_BINS];
+#endif
+#endif
+#if !defined(RT_SOLVER_EXPLICIT) && !defined(COSMIC_RAY_FLUID)
+    int _unused_pad;
+#endif
+};
+
+/* Cached-geometry later transport sub-step pair evaluation: replays the frozen
+ * face geometry and Riemann signal speed from sub-step 0 without recomputing
+ * separation vectors, kernels, finite-volume faces, or Riemann/HLL setup. */
+KOKKOS_INLINE_FUNCTION
+void hydro_accumulate_neighbor_substep_cached(
+    const struct transport_substep_local &local,
+    struct transport_substep_out &out,
+    int j, double V_i, double V_i_phys, double inv_V_i_phys,
+    double inv_a3inv, double inv_atime, double Particle_Size_i,
+    const struct transport_substep_pair_geom &geom,
+    struct particle_data *P, struct gas_cell_data *CellP)
+{
+    if(!(geom.Face_Area_Norm > 0.0)) {return;}
+    if(!(P[j].Mass > 0 && CellP[j].Density > 0)) {return;}
+
+    double dt_hydrostep = DMAX((double)local.dt_hydrostep_i, get_particle_timestep_in_physical(j, P));
+#ifdef TRANSPORT_SUBCYCLE
+    dt_hydrostep *= All.Transport_Subcycle_dt_fraction;
+#endif
+    const double V_j = (double)P[j].Mass / (double)CellP[j].Density;
+    const double inv_V_j = (double)CellP[j].Density / (double)P[j].Mass;
+    const double L_min = DMIN(Particle_Size_i, geom.Particle_Size_j);
+    const Vec3<double> Face_Area_Vec = {{geom.Face_Area_Vec[0], geom.Face_Area_Vec[1], geom.Face_Area_Vec[2]}};
+
+    struct transport_pair_reciprocals pre;
+    pre.V_i_phys = V_i_phys;
+    pre.V_j_phys = V_j * inv_a3inv;
+    pre.inv_V_i_phys = inv_V_i_phys;
+    pre.inv_V_j_phys = All.cf_a3inv * inv_V_j;
+    pre.inv_dt = (dt_hydrostep > 0.0) ? (1.0 / dt_hydrostep) : 0.0;
+    pre.L_min = L_min;
+    pre.inv_L_min = (L_min > 0.0) ? (1.0 / L_min) : 0.0;
+    pre.inv_atime = inv_atime;
+#ifdef COSMIC_RAY_FLUID
+    pre.cr_inv_vol_j_phys = (CellP[j].Mass == P[j].Mass)
+                            ? pre.inv_V_j_phys
+                            : ((CellP[j].Mass > 0 && CellP[j].Density > 0)
+                               ? (All.cf_a3inv * (double)CellP[j].Density / (double)CellP[j].Mass)
+                               : 0.0);
+#endif
+
+#ifdef COSMIC_RAY_FLUID
+    {
+        const Vec3<MyDouble> zero_vel = {};
+        const Vec3<double> zero_bhat = {};
+#ifdef CRFLUID_EVOLVE_SPECTRUM
+        const double *cr_inv_gamma_m1 = local.CR_inv_gamma_m1;
+#else
+        const double *cr_inv_gamma_m1 = nullptr;
+#endif
+        cosmic_ray_diffusion_compute_pair_impl<true>(
+            local, j, P, CellP, zero_vel,
+            geom.r, geom.vsig, 0.0, 0.0, 0.0,
+            Face_Area_Vec, geom.Face_Area_Norm, V_i, V_j,
+            Particle_Size_i, geom.Particle_Size_j,
+            geom.half_dfvel, 0.0, 0.0, 0.0,
+            nullptr, zero_bhat, dt_hydrostep, nullptr, out,
+            cr_inv_gamma_m1, &pre);
+    }
+#endif
+#ifdef RT_SOLVER_EXPLICIT
+    {
+        Vec3<MyDouble> VelPred_j = CellP[j].VelPred;
+#ifdef SHEARING_BOX
+        NGB_SHEARBOX_BOUNDARY_VELCORR_(local.Pos, P[j].Pos, VelPred_j, -1);
+#endif
+        const Vec3<MyDouble> zero_pvel = {};
+        rt_diffusion_explicit_compute_pair_impl(
+            local, j, P, CellP, VelPred_j, zero_pvel,
+            nullptr, 0.0, Face_Area_Vec, geom.Face_Area_Norm,
+            V_i, V_j, Particle_Size_i, geom.Particle_Size_j,
+            geom.half_dfvel, nullptr, dt_hydrostep, out, &pre);
+    }
+#endif
+    (void)local; (void)out; (void)V_i; (void)Particle_Size_i; (void)dt_hydrostep; (void)V_j; (void)Face_Area_Vec; (void)pre;
+}
+#endif /* HYDRO_PAIR_SUBSTEP_CACHED_GEOM */
 
 #endif /* HYDRO_FUNCTIONS_H */

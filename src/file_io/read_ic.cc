@@ -4,10 +4,19 @@
 #include <string.h>
 #include <math.h>
 #include <string.h>
+#include <limits.h>
 
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../domain/domain.h"
+
+/* Particles of each type in the input file whose header was read last. The io_header keeps a 32-bit
+   field for this because the unformatted-binary formats fix its 256-byte layout, but an HDF5 file can
+   hold far more than 2^31 particles of a type, so the reader counts from this 64-bit copy instead. Only
+   the share each rank receives has to fit a rank-local int, and that is checked against MaxPart. */
+static long long npart_in_file[6];
+static void npart_in_file_from_binary_header(void) {for(int t = 0; t < 6; t++) {npart_in_file[t] = header.npart[t];}}
 
 /*! This function reads initial conditions that are in the default file format
  * of Gadget, i.e. snapshot files can be used as input files.  However, when a
@@ -38,16 +47,19 @@ void read_ic(char *fname)
     long i; int num_files, rest_files, ngroups, gr, filenr, primaryTask, lastTask, groupTaskIterator;
     double u_init, molecular_weight; char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE];
 
-    CPU_Step[CPU_MISC] += measure_time();
+    cpu_charge(CPU_MISC, measure_time());
 
 #ifdef CBE_INTEGRATOR
-    /* C7 (2026-05-30): reset per-type VlasovMoments-loaded flags before
-     * any HDF5 open. Static globals are zero-initialized at process
-     * start but this defensive reset covers any future case where
-     * read_ic() is called more than once in-process. The flags are then
-     * set per PartType in the optional-block HDF5 reader inside the
-     * `if(hdf5_dataset >= 0)` branch after H5Dread succeeds. */
+    /* Reset per-type VlasovMoments-loaded flags before any HDF5 open.
+     * Static globals are zero-initialized at process start but this
+     * defensive reset covers any future case where read_ic() is called
+     * more than once in-process. The flags are then set per PartType in
+     * the optional-block HDF5 reader inside the `if(hdf5_dataset >= 0)`
+     * branch after H5Dread succeeds. */
     for(int t = 0; t < 6; t++) { CBE_Moments_LoadedFromIC_PType[t] = 0; }
+#endif
+#ifdef METALS
+    for(int t = 0; t < 6; t++) { Metallicity_LoadedFromIC_PType[t] = 0; }
 #endif
 
     NumPart = 0;
@@ -71,15 +83,21 @@ void read_ic(char *fname)
          * corrupt header may have set a bad-stop. Validate the input precision here too (the
          * per-file copy of this check still runs inside read_file() for multi-file ICs), then
          * drain BOTH before the header is used to size or allocate anything. */
+        /* precision check applies to the unformatted-binary formats only: their layout is implicit,
+         * so the header flag is the only record of it. HDF5 datasets carry their own dtype and are
+         * read at whatever precision they hold, so the flag cannot constrain that path. */
+        if(All.ICFormat != 3)
+        {
 #ifdef INPUT_IN_DOUBLEPRECISION
-        if(!header.flag_doubleprecision) {if(ThisTask == 0) {printf("\nProblem: Code compiled with INPUT_IN_DOUBLEPRECISION, but input files are in single precision!\n"); fflush(stdout);} endrun(11);}
+            if(!header.flag_doubleprecision) {if(ThisTask == 0) {printf("\nProblem: Code compiled with INPUT_IN_DOUBLEPRECISION, but input files are in single precision!\n"); fflush(stdout);} endrun(11);}
 #else
-        if(header.flag_doubleprecision) {if(ThisTask == 0) {printf("\nProblem: Code not compiled with INPUT_IN_DOUBLEPRECISION, but input files are in double precision!\n"); fflush(stdout);} endrun(10);}
+            if(header.flag_doubleprecision) {if(ThisTask == 0) {printf("\nProblem: Code not compiled with INPUT_IN_DOUBLEPRECISION, but input files are in double precision!\n"); fflush(stdout);} endrun(10);}
 #endif
+        }
         gizmo_exit_bad_stop_if_requested("read_ic:header");   /* drains corrupt-header (soft my_fread) + precision mismatch, before any header-derived sizing/alloc */
 
         if(header.num_files <= 1)
-            for(i = 0; i < 6; i++) { header.npartTotal[i] = header.npart[i]; header.npartTotalHighWord[i] = 0; }
+            for(i = 0; i < 6; i++) { header.npartTotal[i] = (unsigned int) (npart_in_file[i] & 0xFFFFFFFFLL); header.npartTotalHighWord[i] = (unsigned int) (npart_in_file[i] >> 32); }
 
         All.TotN_gas = header.npartTotal[0] + (((long long) header.npartTotalHighWord[0]) << 32);
         for(i = 0, All.TotNumPart = 0; i < 6; i++)
@@ -87,27 +105,137 @@ void read_ic(char *fname)
             All.TotNumPart += header.npartTotal[i];
             All.TotNumPart += (((long long) header.npartTotalHighWord[i]) << 32);
         }
+        /* The decomposition's granularity follows the particle load, and this is the first point
+           at which that load is known -- before any storage is sized from it.  Settled here once
+           for the run; a restart from restart-files carries the value it was given. */
+        int lowered_by_leaf_request = 0;
+        All.DomainSegmentsPerRank = domain_segments_per_rank_for_particles(All.TotNumPart, &lowered_by_leaf_request);
+        PRINT_STATUS("Domain segments per rank: %d (%lld particles over %d ranks%s)",
+                     All.DomainSegmentsPerRank, (long long) All.TotNumPart, NTask,
+                     lowered_by_leaf_request ? "; top-leaf request lowered by DOMAIN_MAX_REQUESTED_TOPLEAVES" : "");
+
         for(i = 0; i < 6; i++) {All.MassTable[i] = header.mass[i];}
 
-        All.MaxPart = (int) (All.PartAllocFactor * (All.TotNumPart / NTask));
-        All.MaxPartGas = (int) (All.PartAllocFactor * (All.TotN_gas / NTask));	/* sets the maximum number of particles that may reside on a processor */
-        if(All.PartAllocFactor < 10.0 && NTask > 1 && ThisTask == 0) {
-            printf("WARNING: PartAllocFactor=%.1f is low for the GPU neighbor-list build.\n", All.PartAllocFactor);
-            printf("  Ghost particles from other MPI ranks are appended to P[]/CellP[] arrays and need\n");
-            printf("  substantial headroom. Recommend PartAllocFactor >= 10 to avoid ghost overflow.\n");
+        /* The total may be any size; what a rank holds is indexed with an int, and the tree's node indices sit
+           above the particle range in the same int, which is why the capacity ceiling below stops at INT_MAX/4.
+           The per-rank capacity has to fit under that.  Every rank computes the same value, so all stop here
+           together if it does not. */
+        {
+            const double maxpart_wanted = All.PartAllocFactor * (double) balanced_particles_per_rank(All.TotNumPart, NTask);
+            const double maxpart_limit = (double) (INT_MAX / 4);
+            if(maxpart_wanted > maxpart_limit)
+            {
+                if(ThisTask == 0)
+                {
+                    printf("%lld particles over %d ranks need %.0f particle slots per rank (PartAllocFactor=%g), more than a rank "
+                           "can index (%.0f). Run on at least %.0f ranks.\n", (long long) All.TotNumPart, NTask, maxpart_wanted,
+                           All.PartAllocFactor, maxpart_limit, ceil(maxpart_wanted / maxpart_limit * (double) NTask));
+                    fflush(stdout);
+                }
+                endrun(91571);
+                gizmo_exit_bad_stop_if_requested("read_ic:maxpart");
+            }
         }
-#ifdef ALLOW_IMBALANCED_GASPARTICLELOAD
-        All.MaxPartGas = All.MaxPart;
-#endif
+        All.MaxPart = (int) (All.PartAllocFactor * balanced_particles_per_rank(All.TotNumPart, NTask));	/* sets the maximum number of particles that may reside on a processor */
+        /* The one place the gas COUNT decides whether gas storage exists: no storage exists yet to
+           ask instead, and a run's initial conditions are what settle it for the rest of the run.
+           Everywhere after this reads the storage, never the count -- see the helper. */
+        All.MaxPartGas = (All.TotN_gas > 0) ? All.MaxPart : 0;
+        All.MaxPartAssignable = All.MaxPart;   /* how many LOCAL particles a rank may be assigned, as
+                                                  opposed to how much storage it has.  The two start
+                                                  equal and the same expression on every rank makes the
+                                                  assignment cap uniform without communication. */
+        /* Fix, for the whole run, the largest particle capacity a rank may ever be raised to, and
+         * with it the gravity tree's node-index base.  Particle indices occupy
+         * [0,TreeNodeIndexBase) and every node/foreign-node/pseudo-particle index sits above it, so
+         * the base only has to exceed any local particle index that can ever occur; it is not a
+         * memory size and nothing is allocated from it.
+         *
+         * The ceiling divides the node's memory among the ranks sharing it and spends the whole
+         * share on particle slots.  That is a deliberate over-estimate -- the tree, transport
+         * buffers and the arena need room too -- because erring high costs almost nothing here
+         * while erring low would refuse a capacity the machine could have supplied.  Whether the
+         * memory is really there remains the allocator's answer at the moment it is asked.
+         * The second term keeps the tree's per-particle side arrays, which are sized from this
+         * ceiling, to a small share of the node: they cost a couple of dozen bytes per slot
+         * against a couple of thousand for the particle arrays, so on a run with substantial
+         * per-particle physics the memory term binds and this one never does; it only takes over
+         * for configurations whose particles are small enough that the ratio stops being tiny.
+         * Where the node's memory cannot be read, a multiple of the balanced particle count stands
+         * in -- it needs only to be comfortably above any capacity such a run would reach.
+         * A MAXIMUM across ranks keeps the value identical everywhere, which is what lets the node
+         * index base be a shared constant; on the homogeneous nodes these runs use, every rank
+         * computes the same number anyway.
+         *
+         * Whether the FULL index space (base plus the node, foreign-node and pseudo-particle
+         * ranges above it) fits an int depends on capacities that are not known until a tree is
+         * built, so the authoritative check lives in force_treeallocate.  A ceiling that leaves no
+         * room for the particle range is unusable, so ask for a stop and leave the base at 0: the
+         * tree-readiness checks then read "no tree" rather than accepting a base that collides with
+         * particle indices.  The stop drains at the poll below, before any of this is used. */
+        {
+            long long bytes_per_slot = (long long) sizeof(struct particle_data)
+                                     + 2 + 3 * (long long) sizeof(int);
+            if(All.TotN_gas > 0) {bytes_per_slot += (long long) sizeof(struct gas_cell_data);}
+            const long long tree_aux_bytes_per_slot = 2 * (long long) sizeof(int);   /* Father + Nextnode's particle segment */
+            const double    tree_aux_share_of_node  = 0.05;
+
+            /* Take the memory of the least generous node and the crowding of the most
+             * crowded one, so the share below is the smallest any rank actually has.  The
+             * result is the same number everywhere without a second reduction over it: a
+             * maximum over per-rank shares would instead let a partly-filled node -- one
+             * rank where its peers hold eight -- hand every other rank a share eight times
+             * what it owns, and the tree side arrays are allocated from this, not merely
+             * bounded by it. */
+            long long mem_total_kb = 0, committed_kb = 0, swaptot_kb = 0, swapfree_kb = 0;
+            (void) report_comittable_memory(&mem_total_kb, &committed_kb, &swaptot_kb, &swapfree_kb);
+            gizmo_node_comm_init();
+            long long ranks_per_node = (GizmoRanksThisNode > 0) ? (long long) GizmoRanksThisNode : 1;
+            if(mem_total_kb <= 0) {mem_total_kb = LLONG_MAX;}   /* unreadable here; let a peer that can read it decide */
+            MPI_Allreduce(MPI_IN_PLACE, &mem_total_kb,   1, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+            MPI_Allreduce(MPI_IN_PLACE, &ranks_per_node, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+
+            /* Also stay within reach of what this run could plausibly need.  The memory
+             * terms alone say nothing about the problem size, so a small run on a large
+             * machine would size the tree side arrays for hundreds of millions of slots it
+             * will never hold -- and they are written in full at every tree build.  The
+             * starting capacity already carries the user's imbalance allowance, so a wide
+             * multiple of it is far above anything a run reaches while still being finite. */
+            long long cap = 16LL * (long long) All.MaxPart;
+            if(mem_total_kb > 0 && mem_total_kb != LLONG_MAX)
+            {
+                const long long share = mem_total_kb * 1024 / ranks_per_node;
+                const long long cap_mem = share / bytes_per_slot;
+                const long long cap_aux = (long long)(tree_aux_share_of_node * (double) share)
+                                          / tree_aux_bytes_per_slot;
+                if(cap_mem < cap) {cap = cap_mem;}
+                if(cap_aux < cap) {cap = cap_aux;}
+            }
+            if(cap < (long long) All.MaxPart) {cap = (long long) All.MaxPart;}   /* never below what is already allocated */
+            if(cap > (long long)(INT_MAX / 4)) {cap = (long long)(INT_MAX / 4);}
+            const long long cap_uniform = cap;   /* every rank computed this from the same reduced inputs */
+
+            if(cap_uniform < (long long) All.MaxPart)
+            {
+                if(ThisTask == 0) {printf("MaxPart=%d is too large for the tree's integer index space (the largest usable ceiling, %lld, is below the particle range). Use more ranks, or lower PartAllocFactor.\n", All.MaxPart, cap_uniform); fflush(stdout);}
+                endrun(90001021);
+            }
+            else
+            {
+                All.MaxPartExpandable = (int) cap_uniform;
+                All.TreeNodeIndexBase = All.MaxPartExpandable;
+                if(ThisTask == 0) {printf("Allocating %d particle slots per rank; capacity may rise to %d; tree node indices start at %d.\n", All.MaxPart, All.MaxPartExpandable, All.TreeNodeIndexBase); fflush(stdout);}
+            }
+        }
 
         /* All-rank preflight + allocate. allocate_memory(1) sets a SOFT bad-stop (not an
-         * emergency-hold) on a preflight/UVM/STL OOM; CommBuffer gets the same cheap arena
+         * fatal hard-exit) on a preflight/UVM/STL OOM; CommBuffer gets the same cheap arena
          * preflight (it is now in an all-rank phase). The poll below reconciles any of these
          * across ranks and finalizes cleanly BEFORE any P/CellP/CommBuffer is dereferenced. */
         (void) allocate_memory(1);
 
         {
-            size_t cbuf_bytes = (size_t) All.BufferSize * 1024 * 1024;
+            size_t cbuf_bytes = comm_chunk_bytes();
             if(!gizmo_alloc_fits_all_ranks(gizmo_mymalloc_rounded_size(cbuf_bytes), 1))
                 gizmo_request_controlled_stop(2, "read_ic: CommBuffer arena preflight won't fit on >=1 rank", __FILE__, __LINE__, __FUNCTION__);
             else
@@ -120,6 +248,10 @@ void read_ic(char *fname)
             set_cosmo_factors_for_current_time();
         }
         gizmo_exit_bad_stop_if_requested("read_ic:alloc");   /* drains particle-storage + CommBuffer OOM, before any P/CellP/CommBuffer use */
+
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
+        {int i_rf; for(i_rf = 0; i_rf < All.MaxPart; i_rf++) {P[i_rf].Refinement_Flag = 0;}} /* zero the refinement tag across the whole allocated range before reads, so a particle whose IC lacks the RefinementFlag dataset defaults to untagged rather than garbage; the block read below overwrites with the true tag where present */
+#endif
     }
 
     rest_files = num_files;
@@ -178,7 +310,7 @@ void read_ic(char *fname)
     myfree(CommBuffer);
 
 #ifdef CBE_INTEGRATOR
-    /* C7 IC reader multi-rank fix: CBE_Moments_LoadedFromIC_PType[] is set
+    /* Multi-rank fix: CBE_Moments_LoadedFromIC_PType[] is set
      * inside read_file()'s H5Dread block, which only fires on the task
      * that actually reads the file (primaryTask via distribute_file for
      * the single-file case, or each task's own file when num_files>=NTask).
@@ -194,6 +326,12 @@ void read_ic(char *fname)
         for(int t = 0; t < 6; t++) { loaded_local[t] = CBE_Moments_LoadedFromIC_PType[t]; }
         MPI_Allreduce(loaded_local, CBE_Moments_LoadedFromIC_PType, 6, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
     }
+#endif
+#ifdef METALS
+    MPI_Allreduce(MPI_IN_PLACE, Metallicity_LoadedFromIC_PType, 6, MPI_INT, MPI_MAX, MPI_COMM_WORLD); /* set only on the tasks that read a file */
+    if(ThisTask == 0) {for(int t = 0; t < 6; t++) {
+        if(Metallicity_LoadedFromIC_PType[t] == 1) {printf("IC Metallicity kept for particle type %d (%d species) in place of InitMetallicity\n", t, (int) NUM_METAL_SPECIES);}
+        if(Metallicity_LoadedFromIC_PType[t] == 2) {printf("IC Metallicity of particle type %d does not have this build's %d species: it is initialized from InitMetallicity as before\n", t, (int) NUM_METAL_SPECIES);}}}
 #endif
 
     if(header.flag_ic_info != FLAG_SECOND_ORDER_ICS)
@@ -264,18 +402,37 @@ void read_ic(char *fname)
     gizmo_exit_bad_stop_if_requested("read_ic:done");   /* final all-rank drain (replaces the closing barrier) */
     if(ThisTask == 0) {printf("Reading done. Total number of particles :  %d%09d\n\n", (int) (All.TotNumPart / 1000000000), (int) (All.TotNumPart % 1000000000)); fflush(stdout);}
 
-    CPU_Step[CPU_SNAPSHOT] += measure_time();
+    cpu_charge(CPU_SNAPSHOT, measure_time());
 }
 
+
+/*! Cursor over the float-valued elements of CommBuffer. The staged width depends on the input
+ *  format (get_input_float_bytes is the SSOT): HDF5 blocks arrive as double, unformatted-binary
+ *  blocks at the compile-time MyInputFloat/MyInputPosFloat width. Dereferencing yields a double
+ *  either way, so the unpack below is written once and is correct for both.
+ */
+static_assert(sizeof(MyInputFloat) == sizeof(float) || sizeof(MyInputFloat) == sizeof(double), "MyInputFloat must be float or double: input_float_cursor treats any non-double staged width as float");
+static_assert(sizeof(MyInputPosFloat) == sizeof(float) || sizeof(MyInputPosFloat) == sizeof(double), "MyInputPosFloat must be float or double: see input_float_cursor");
+
+struct input_float_cursor
+{
+    const char *ptr; size_t width;
+    input_float_cursor(const void *buf, size_t w) : ptr((const char *) buf), width(w) {}
+    double at(long i) const {return (width == sizeof(double)) ? ((const double *) ptr)[i] : ((const float *) ptr)[i];}
+    double operator*(void) const {return at(0);}
+    double operator[](long i) const {return at(i);}
+    input_float_cursor &operator++(void) {ptr += width; return *this;}
+    input_float_cursor operator++(int) {input_float_cursor prev = *this; ptr += width; return prev;}
+    input_float_cursor &operator+=(long i) {ptr += i * (long) width; return *this;}
+};
 
 /*! This function reads out the buffer that was filled with particle data.
  */
 void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 {
-    long n, k; MyInputFloat *fp; MyInputPosFloat *fp_pos; MyIDType *ip; int *ip_int; float *fp_single;
-    fp = (MyInputFloat *) CommBuffer;
-    fp_pos = (MyInputPosFloat *) CommBuffer;
-    fp_single = (float *) CommBuffer;
+    long n, k; MyIDType *ip; int *ip_int;
+    input_float_cursor fp(CommBuffer, get_input_float_bytes(blocknr));
+    input_float_cursor fp_pos(CommBuffer, get_input_float_bytes(IO_POS));
     ip = (MyIDType *) CommBuffer;
     ip_int = (int *) CommBuffer;
 
@@ -302,10 +459,22 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 
         case IO_CHILD_ID:		// particle child ID //
             if(RestartFlag == 2) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}}
+#ifdef SUBFIND_HBT
+            if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_child_number = *ip++;}}
+#endif
             break;
 
         case IO_GENERATION_ID:		// particle generation ID //
             if(RestartFlag == 2) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
+#ifdef SUBFIND_HBT
+            if(RestartFlag == 3) {for(n = 0; n < pc; n++) {P[offset + n].ID_generation = *ip++;}}
+#endif
+            break;
+
+        case IO_REFINE_FLAG:		// nuclear-zoom refinement tag; read on ALL restart flags (incl. fresh IC start) so tagged ICs work as intended //
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
+            for(n = 0; n < pc; n++) {P[offset + n].Refinement_Flag = *ip++;}
+#endif
             break;
 
         case IO_MASS:		/* particle mass */
@@ -325,6 +494,63 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #ifndef CHIMES
             for(n = 0; n < pc; n++) {CellP[offset + n].Ne = *fp++;}
 #endif
+#endif
+            break;
+
+        /* Grackle species: on a snapshot restart they continue from the file (a fresh start sets them in init()) */
+        case IO_grHI:
+#if (COOL_GRACKLE_CHEMISTRY >= 1)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grHI = *fp++;}
+#endif
+            break;
+        case IO_grHII:
+#if (COOL_GRACKLE_CHEMISTRY >= 1)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grHII = *fp++;}
+#endif
+            break;
+        case IO_grHM:
+#if (COOL_GRACKLE_CHEMISTRY >= 1)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grHM = *fp++;}
+#endif
+            break;
+        case IO_grHeI:
+#if (COOL_GRACKLE_CHEMISTRY >= 1)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grHeI = *fp++;}
+#endif
+            break;
+        case IO_grHeII:
+#if (COOL_GRACKLE_CHEMISTRY >= 1)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grHeII = *fp++;}
+#endif
+            break;
+        case IO_grHeIII:
+#if (COOL_GRACKLE_CHEMISTRY >= 1)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grHeIII = *fp++;}
+#endif
+            break;
+        case IO_grH2I:
+#if (COOL_GRACKLE_CHEMISTRY >= 2)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grH2I = *fp++;}
+#endif
+            break;
+        case IO_grH2II:
+#if (COOL_GRACKLE_CHEMISTRY >= 2)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grH2II = *fp++;}
+#endif
+            break;
+        case IO_grDI:
+#if (COOL_GRACKLE_CHEMISTRY >= 3)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grDI = *fp++;}
+#endif
+            break;
+        case IO_grDII:
+#if (COOL_GRACKLE_CHEMISTRY >= 3)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grDII = *fp++;}
+#endif
+            break;
+        case IO_grHDI:
+#if (COOL_GRACKLE_CHEMISTRY >= 3)
+            for(n = 0; n < pc; n++) {CellP[offset + n].grHDI = *fp++;}
 #endif
             break;
 
@@ -384,7 +610,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
         case IO_DUSTCHEMSPECIESMET:
-#if (GALSF_ISMDUSTCHEM_MODEL & 2)
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
             for(n = 0; n < pc; n++) {for(k = 0; k < NUM_ISMDUSTCHEM_SPECIES; k++) {CellP[offset + n].ISMDustChem_Dust_Species[k] = *fp++;}} // Get dust species fractions
 #endif
             break;
@@ -434,6 +660,12 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+        case IO_NONIDEAL_FLUX:	/* evolved non-ideal MHD field: restored on a snapshot restart; absent from the file -> zeros */
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+            for(n = 0; n < pc; n++) {for(k = 0; k < 3; k++) {CellP[offset + n].NonIdealMHDFluxPred[k] = *fp++;}}
+#endif
+            break;
+
         case IO_BFLD:		/* Magnetic field */
 #ifdef MAGNETIC
             for(n = 0; n < pc; n++)
@@ -479,6 +711,8 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #ifdef SINK_PARTICLES
             for(n = 0; n < pc; n++) {P[offset + n].Sink_Mdot = *fp++;}
 #endif
+            break;
+
         case IO_R_PROTOSTAR:
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION
             for(n = 0; n < pc; n++) {P[offset + n].ProtoStellarRadius_inSolar = *fp++;}
@@ -525,6 +759,15 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_EOSTEMP:
             for(n = 0; n < pc; n++) {CellP[offset + n].Temperature = *fp++;}
             break;
+
+#ifdef TWO_TEMPERATURE_PLASMA
+        /* the electron temperature is integrated state under the two-temperature module, not a
+         * per-step cache, so a snapshot restart has to read it back: u_e_cell is not written to
+         * snapshots and eos.cc rebuilds it from this value on the first call */
+        case IO_TWOTEMP_TE:
+            for(n = 0; n < pc; n++) {CellP[offset + n].T_e_cell = *fp++;}
+            break;
+#endif
 
         case IO_EOSABAR:
 #ifdef EOS_CARRIES_ABAR
@@ -619,13 +862,21 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 
         case IO_CHIMES_ABUNDANCES:
 #if defined(CHIMES) && !defined(CHIMES_INITIALISE_IN_EQM)
+            {
+            long n_without_abundances = 0; /* a file without this block reads as zeros: those cells have no chemical state to start from */
             for (n = 0; n < pc; n++)
             {
     	        allocate_gas_abundances_memory(&(ChimesGasVars[offset + n]), &ChimesGlobalVars);
-	            for (k = 0; k < ChimesGlobalVars.totalNumberOfSpecies; k++) {ChimesGasVars[offset + n].abundances[k] = (ChimesFloat) (*fp++);}
-#ifdef CHIMES_TURB_DIFF_IONS
-                chimes_update_turbulent_abundances(n, 1, P, CellP);
-#endif
+                double abundance_total = 0;
+	            for (k = 0; k < ChimesGlobalVars.totalNumberOfSpecies; k++) {ChimesGasVars[offset + n].abundances[k] = (ChimesFloat) (*fp++); abundance_total += ChimesGasVars[offset + n].abundances[k];}
+                if(!(abundance_total > 0)) {n_without_abundances++;}
+            }
+            if(n_without_abundances > 0)
+            {
+                printf("Task %d: %ld gas cells have no CHIMES abundances in the initial-conditions file (no ChimesAbundances block; with CHIMES_REDUCED_OUTPUT, "
+                       "only every N_chimes_full_output_freq-th snapshot carries it). Supply them, or start from equilibrium with CHIMES_INITIALISE_IN_EQM.\n", ThisTask, n_without_abundances);
+                endrun(1894);
+            }
             }
 #endif
             break;
@@ -670,9 +921,21 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+        case IO_STAR_EFFECTIVE_SIZE:
+#ifdef GALSF_MERGER_STARCLUSTER_PARTICLES
+            for(n = 0; n < pc; n++) {P[offset + n].StarParticleEffectiveSize = *fp++;}
+#endif
+            break;
+
         case IO_UNSPMASS:
-#if defined(SINK_WIND_SPAWN) && defined(OUTPUT_UNSPAWNED_SINKMASS)
+#if defined(SINK_WIND_SPAWN)
              for(n = 0; n < pc; n++) {P[offset + n].unspawned_wind_mass = *fp++;}
+#endif
+            break;
+
+        case IO_UNSPJETMASS:
+#if defined(SINK_WIND_SPAWN) && defined(SINGLE_STAR_FB_JETS)
+             for(n = 0; n < pc; n++) {P[offset + n].unspawned_jet_mass = *fp++;}
 #endif
             break; 
             
@@ -703,6 +966,10 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_NH:        /* neutral hydrogen fraction */
 #if defined(RT_CHEM_PHOTOION)
             for(n = 0; n < pc; n++) {CellP[offset + n].HI = *fp++;}
+#elif defined(COOLING) && !defined(CHIMES) && !(COOL_GRACKLE_CHEMISTRY > 0)
+            /* the cooling solver saves this field, and io.cc writes it out for cooling runs with no
+               photo-ionization chemistry, so restore it here rather than dropping it */
+            for(n = 0; n < pc; n++) {CellP[offset + n].HI = *fp++;}
 #endif
             break;
             
@@ -724,7 +991,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
-        case IO_CBE_MOMENTS:   /* C7 (2026-05-30): real reader — see comment */
+        case IO_CBE_MOMENTS:   /* VlasovMoments reader — see comment below */
 #ifdef CBE_INTEGRATOR
             /* CommBuffer holds the per-particle flat array of
              * NBASIS*NMOMENTS MyInputFloat values, stored basis-major:
@@ -771,6 +1038,52 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
 #endif
             break;
 
+        /* damage and porosity are integrated history, not diagnostics: they cannot be recomputed
+         * from the other fields, so a snapshot restart has to read them back, and an HDF5 IC may set
+         * them (init.cc initializes them on a fresh binary-IC start). A file written without these
+         * datasets arrives as zeros; the distention floor in init.cc restores the material default. */
+        case IO_DAMAGE_POROSITY_DAMAGE:
+#ifdef EOS_DAMAGE_POROSITY
+            for(n = 0; n < pc; n++) {CellP[offset + n].Damage = *fp++;}
+#endif
+            break;
+
+        case IO_DAMAGE_POROSITY_DISTENTION:
+#ifdef EOS_DAMAGE_POROSITY
+            for(n = 0; n < pc; n++) {CellP[offset + n].Distention = *fp++;}
+#endif
+            break;
+
+        case IO_DAMAGE_POROSITY_ACTVCRACKS:
+#ifdef EOS_DAMAGE_POROSITY
+            for(n = 0; n < pc; n++) {CellP[offset + n].ActiveCracks = *fp++;}
+#endif
+            break;
+
+        case IO_DAMAGE_POROSITY_FLAWSPERMASS: /* fixed per element once set (its body's normalisation): read back, never recomputed; an absent dataset arrives as -1 = not set */
+#if defined(EOS_DAMAGE_POROSITY) && ((EOS_DAMAGE_POROSITY) & 1)
+            for(n = 0; n < pc; n++) {CellP[offset + n].TensileFlawsPerMass = *fp++;}
+#endif
+            break;
+
+        case IO_EOS_STRESS_TENSOR: /* evolved deviatoric stress: element 3*k+kf is S[kf][k], the inverse of the snapshot writer */
+#ifdef EOS_ELASTIC
+            for(n = 0; n < pc; n++) {for(k = 0; k < 3; k++) {for(int kf = 0; kf < 3; kf++) {CellP[offset + n].Elastic_Stress_Tensor[kf][k] = *fp++;}}}
+#endif
+            break;
+
+        case IO_EOS_RECENT_YIELD_MEMORY: /* evolved history of the same kind: the tensile correction depends on it */
+#ifdef EOS_ELASTIC
+            for(n = 0; n < pc; n++) {CellP[offset + n].RecentYieldMemory = *fp++;}
+#endif
+            break;
+
+        case IO_EOS_STRENGTH_FRACTION: /* evolved history: the strength fraction the stored stress was last projected with (thermal softening) */
+#ifdef EOS_ELASTIC_MELT
+            for(n = 0; n < pc; n++) {CellP[offset + n].StrengthFraction = *fp++;}
+#endif
+            break;
+
 
         /* the other input fields (if present) are not needed to define the
              initial conditions of the code */
@@ -781,7 +1094,6 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_AGS_PSI_RE:
         case IO_AGS_PSI_IM:
         case IO_EOSCS:
-        case IO_EOS_STRESS_TENSOR:
         case IO_SFR:
         case IO_POT:
         case IO_ACCEL:
@@ -798,6 +1110,10 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_TSTP:
         case IO_IMF:
         case IO_DIVB:
+#ifdef GENERAL_RELATIVITY
+        case IO_RHO0:
+        case IO_METRIC:
+#endif
         case IO_ABVC:
         case IO_COOLRATE:
         case IO_AMDC:
@@ -812,17 +1128,6 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_ACRB:
         case IO_VSTURB_DISS:
         case IO_VSTURB_DRIVE:
-        case IO_grHI:
-        case IO_grHII:
-        case IO_grHM:
-        case IO_grHeI:
-        case IO_grHeII:
-        case IO_grHeIII:
-        case IO_grH2I:
-        case IO_grH2II:
-        case IO_grDI:
-        case IO_grDII:
-        case IO_grHDI:
         case IO_TURB_DIFF_COEFF:
         case IO_DYNERROR:
         case IO_DYNERRORDEFAULT:
@@ -836,9 +1141,6 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_DELAY_TIME_HII:
         case IO_CHIMES_FLUX_G0:
         case IO_CHIMES_FLUX_ION:
-        case IO_DUSTCHEMGRAINBINSLOPES:
-        case IO_DUSTCHEM_COAG_MASSRATE:
-        case IO_DUSTCHEM_SHAT_MASSRATE:
         case IO_MACHNUM:
         case IO_DUST_TO_GAS:
         case IO_AMBIPOLAR:
@@ -846,6 +1148,18 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
         case IO_HALL:
         case IO_SOFT:
         case IO_SHOCKMACHNUM:
+            break;
+
+        case IO_HERMITE_POS:
+        case IO_HERMITE_VEL:
+            /* Output only, and discarded if a file carries them. These are not stored state: they
+               are the position and velocity the Hermite integrator predicts for the output time,
+               derived from a particle's retained start-of-step state, and no field holds them. The
+               state they are derived from is not written to a snapshot at all, so there is nothing
+               here to restore and writing these back into Pos/Vel would replace the actual state
+               with a prediction. Listed rather than left to fall through the switch, so the choice
+               is visible; reading fresh initial conditions skips them earlier anyway, with every
+               other block above IO_U. */
             break;
 
         case IO_LASTENTRY:
@@ -892,23 +1206,29 @@ static int read_file_sync_status(int readTask, int lastTask, int local_status)
 
 
 /*! This function reads a snapshot file and distributes the data it contains
- *  to tasks 'readTask' to 'lastTask'. Returns 0 on success, or a nonzero IC-error
+ *  to tasks 'readTask' to 'lastTask'. An HDF5 file shared by several tasks is read by all of them at
+ *  once: 'readTask' reads the header and passes it on, then each task opens the file read-only and reads
+ *  its own slice of every dataset, in the same chunks the distributing loop would have sent it, so the
+ *  result is the same (if any of them cannot open the file, 'readTask' sends every task its share instead);
+ *  the other formats are read by 'readTask' and sent out. Returns 0 on success, or a nonzero IC-error
  *  code on failure (a soft bad-stop is also requested; the caller's per-turn poll
  *  drains it to a clean finalize -- no MPI_Abort, the node releases).
  */
 int read_file(char *fname, int readTask, int lastTask)
 {
     int read_status = 0;   /* soft bad-stop accumulator; reconciled among participants below */
+    int parallel_ic = (All.ICFormat == 3) && (lastTask > readTask);   /* every task reads its own slice (see above); cleared below for a file some task cannot open */
     size_t blockmaxlen;
     long long i, n_in_file, n_for_this_task, ntask, pc, offset = 0, task, nall, nread, nstart, npart;
-    int blksize1, blksize2, type, bnr, bytes_per_blockelement, nextblock, typelist[6];
+    int blksize1, blksize2, type, bnr, bytes_per_blockelement, nextblock, typelist[6], id_bytes_in_file = sizeof(MyIDType);
     MPI_Status status;
     FILE *fd = 0;
     char label[4], buf[DEFAULT_PATH_BUFFERSIZE_TOUSE];
     enum iofields blocknr;
 
 
-    int rank, pcsum;
+    int rank;
+    long long pcsum;   /* offset of this slice in the file's dataset: spans every earlier rank's share, so 64-bit */
     hid_t hdf5_file = 0, hdf5_grp[6], hdf5_dataspace_in_file;
     hid_t hdf5_datatype = 0, hdf5_dataspace_in_memory, hdf5_dataset;
     hsize_t dims[2], count[2], start[2];
@@ -941,6 +1261,7 @@ int read_file(char *fname, int readTask, int lastTask)
                 SKIP;
                 my_fread(&header, sizeof(header), 1, fd);
                 SKIP2;
+                npart_in_file_from_binary_header();
 
                 if(blksize1 != 256 || blksize2 != 256)
                 {
@@ -956,14 +1277,37 @@ int read_file(char *fname, int readTask, int lastTask)
 
         if(All.ICFormat == 3)
         {
-            read_header_attributes_in_hdf5(fname);
-            hdf5_file = H5Fopen(fname, H5F_ACC_RDONLY, H5P_DEFAULT);
-            for(type = 0; type < 6; type++)
+            /* the reading task holds the file for the whole read: if it cannot open the file, its header or a particle
+               group, every participant stops together at Checkpoint A (the header it sends on is then never used) */
+            int hdr_rc = read_header_attributes_in_hdf5(fname, 1);
+            if(hdr_rc == 3)
             {
-                if(header.npart[type] > 0)
+                read_status = 125; /* unit-mismatch message already printed by read_header_attributes_in_hdf5 */
+            }
+            else if(hdr_rc)
+            {
+                printf("can't open file `%s' or its Header group for reading initial conditions.\n", fname); fflush(stdout);
+                read_status = 123;
+            }
+            else
+            {
+                int n_groups_open = 0;
+                hdf5_file = H5Fopen(fname, H5F_ACC_RDONLY, H5P_DEFAULT);
+                if(hdf5_file < 0) {printf("can't open file `%s' for reading initial conditions.\n", fname); fflush(stdout); read_status = 123;}
+                for(type = 0; type < 6 && read_status == 0; type++)
                 {
-                    snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "/PartType%d", type);
-                    hdf5_grp[type] = H5Gopen(hdf5_file, buf);
+                    if(npart_in_file[type] > 0)
+                    {
+                        snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "/PartType%d", type);
+                        hdf5_grp[type] = H5Gopen(hdf5_file, buf);
+                        if(hdf5_grp[type] < 0) {printf("no group %s in `%s'.\n", buf, fname); fflush(stdout); read_status = 124;}
+                        else {n_groups_open = type + 1;}
+                    }
+                }
+                if(read_status && hdf5_file >= 0)
+                {
+                    for(type = 0; type < n_groups_open; type++) {if(npart_in_file[type] > 0) {H5Gclose(hdf5_grp[type]);}}
+                    H5Fclose(hdf5_file);
                 }
             }
         }
@@ -972,12 +1316,14 @@ int read_file(char *fname, int readTask, int lastTask)
         for(task = readTask + 1; task <= lastTask; task++)
         {
             MPI_Ssend(&header, sizeof(header), MPI_BYTE, task, TAG_HEADER, MPI_COMM_WORLD);
+            MPI_Ssend(npart_in_file, 6, MPI_LONG_LONG, task, TAG_HEADER, MPI_COMM_WORLD);
         }
 
     }
     else
     {
         MPI_Recv(&header, sizeof(header), MPI_BYTE, readTask, TAG_HEADER, MPI_COMM_WORLD, &status);
+        MPI_Recv(npart_in_file, 6, MPI_LONG_LONG, readTask, TAG_HEADER, MPI_COMM_WORLD, &status);
     }
 
     /* CHECKPOINT A: reconcile header open/parse status among the participants BEFORE any
@@ -988,21 +1334,26 @@ int read_file(char *fname, int readTask, int lastTask)
     read_status = read_file_sync_status(readTask, lastTask, read_status);
     if(read_status) {endrun(read_status); return read_status;}
 
+    /* unformatted-binary formats only -- see the matching note in read_ic(): HDF5 datasets carry
+     * their own dtype and are read at the file's precision, so the header flag does not gate them */
+    if(All.ICFormat != 3)
+    {
 #ifdef INPUT_IN_DOUBLEPRECISION
-    if(header.flag_doubleprecision == 0)
-    {
-        if(ThisTask == 0) {printf("\nProblem: Code compiled with INPUT_IN_DOUBLEPRECISION, but input files are in single precision!\n"); fflush(stdout);}
-        /* Symmetric across all participants (identical header + compile flag) -- soft bad-stop + return together. */
-        endrun(11); return 11;
-    }
+        if(header.flag_doubleprecision == 0)
+        {
+            if(ThisTask == 0) {printf("\nProblem: Code compiled with INPUT_IN_DOUBLEPRECISION, but input files are in single precision!\n"); fflush(stdout);}
+            /* Symmetric across all participants (identical header + compile flag) -- soft bad-stop + return together. */
+            endrun(11); return 11;
+        }
 #else
-    if(header.flag_doubleprecision)
-    {
-        if(ThisTask == 0) {printf("\nProblem: Code not compiled with INPUT_IN_DOUBLEPRECISION, but input files are in double precision!\n"); fflush(stdout);}
-        /* Symmetric across all participants (identical header + compile flag) -- soft bad-stop + return together. */
-        endrun(10); return 10;
-    }
+        if(header.flag_doubleprecision)
+        {
+            if(ThisTask == 0) {printf("\nProblem: Code not compiled with INPUT_IN_DOUBLEPRECISION, but input files are in double precision!\n"); fflush(stdout);}
+            /* Symmetric across all participants (identical header + compile flag) -- soft bad-stop + return together. */
+            endrun(10); return 10;
+        }
 #endif
+    }
     /* Precision mismatch (above) is collective-symmetric: every participant sees the same
      * header.flag_doubleprecision and the same compile flag, so all return together -- no
      * peer is stranded, and the per-turn read_ic poll finalizes cleanly (no MPI_Abort). */
@@ -1014,28 +1365,61 @@ int read_file(char *fname, int readTask, int lastTask)
      * is never subset/turn-called from the IC path. By the time read_file() runs, All.TotNumPart
      * is already set and P/CellP/CommBuffer are already allocated; read_file() only reads data. */
 
+    if(parallel_ic)
+    {
+        /* A task other than the reader that cannot open the file (or its groups) does not stop the run: the reader has
+           the file open, so for this file the whole group falls back to the reader sending every task its share. */
+        int open_failed = 0;
+        if(ThisTask != readTask)
+        {
+            int n_groups_open = 0;
+            hdf5_file = H5Fopen(fname, H5F_ACC_RDONLY, H5P_DEFAULT);
+            if(hdf5_file < 0) {printf("task %d: can't open file `%s' for reading initial conditions.\n", ThisTask, fname); fflush(stdout); open_failed = 1;}
+            for(type = 0; type < 6 && !open_failed; type++)
+            {
+                if(npart_in_file[type] > 0)
+                {
+                    snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "/PartType%d", type);
+                    hdf5_grp[type] = H5Gopen(hdf5_file, buf);
+                    if(hdf5_grp[type] < 0) {printf("task %d: no group %s in `%s'.\n", ThisTask, buf, fname); fflush(stdout); open_failed = 1;}
+                    else {n_groups_open = type + 1;}
+                }
+            }
+            if(open_failed && hdf5_file >= 0)
+            {
+                for(type = 0; type < n_groups_open; type++) {if(npart_in_file[type] > 0) {H5Gclose(hdf5_grp[type]);}}
+                H5Fclose(hdf5_file);
+            }
+        }
+        if(read_file_sync_status(readTask, lastTask, open_failed))
+        {
+            if(ThisTask == readTask) {printf("IC file `%s': at least one of tasks %d-%d could not open it; task %d reads it and sends each task its share instead.\n", fname, readTask + 1, lastTask, readTask); fflush(stdout);}
+            if(ThisTask != readTask && !open_failed)
+            {
+                for(type = 5; type >= 0; type--) {if(npart_in_file[type] > 0) {H5Gclose(hdf5_grp[type]);}}
+                H5Fclose(hdf5_file);
+            }
+            parallel_ic = 0;
+        }
+    }
+
     if(ThisTask == readTask)
     {
-        for(i = 0, n_in_file = 0; i < 6; i++) {n_in_file += header.npart[i];}
+        for(i = 0, n_in_file = 0; i < 6; i++) {n_in_file += npart_in_file[i];}
 
+        long long type_total[6];
+        for(i = 0; i < 6; i++) {type_total[i] = (long long) header.npartTotal[i] + (((long long) header.npartTotalHighWord[i]) << 32);}
         printf("\nReading file `%s' on task=%d (contains %lld particles.)\n"
                " ..distributing this file to tasks %d-%d\n"
-               "Type 0 (gas):   %8d  (tot=%6d%09d) masstab=%g\n"
-               "Type 1 (halo):  %8d  (tot=%6d%09d) masstab=%g\n"
-               "Type 2 (alt):   %8d  (tot=%6d%09d) masstab=%g\n"
-               "Type 3 (pic):   %8d  (tot=%6d%09d) masstab=%g\n"
-               "Type 4 (stars): %8d  (tot=%6d%09d) masstab=%g\n"
-               "Type 5 (sink):  %8d  (tot=%6d%09d) masstab=%g\n\n", fname, ThisTask, n_in_file, readTask,
-               lastTask, header.npart[0], (int) (header.npartTotal[0] / 1000000000),
-               (int) (header.npartTotal[0] % 1000000000), All.MassTable[0], header.npart[1],
-               (int) (header.npartTotal[1] / 1000000000), (int) (header.npartTotal[1] % 1000000000),
-               All.MassTable[1], header.npart[2], (int) (header.npartTotal[2] / 1000000000),
-               (int) (header.npartTotal[2] % 1000000000), All.MassTable[2], header.npart[3],
-               (int) (header.npartTotal[3] / 1000000000), (int) (header.npartTotal[3] % 1000000000),
-               All.MassTable[3], header.npart[4], (int) (header.npartTotal[4] / 1000000000),
-               (int) (header.npartTotal[4] % 1000000000), All.MassTable[4], header.npart[5],
-               (int) (header.npartTotal[5] / 1000000000), (int) (header.npartTotal[5] % 1000000000),
-               All.MassTable[5]);
+               "Type 0 (gas):   %12lld  (tot=%15lld) masstab=%g\n"
+               "Type 1 (halo):  %12lld  (tot=%15lld) masstab=%g\n"
+               "Type 2 (alt):   %12lld  (tot=%15lld) masstab=%g\n"
+               "Type 3 (pic):   %12lld  (tot=%15lld) masstab=%g\n"
+               "Type 4 (stars): %12lld  (tot=%15lld) masstab=%g\n"
+               "Type 5 (sink):  %12lld  (tot=%15lld) masstab=%g\n\n", fname, ThisTask, n_in_file, readTask, lastTask,
+               npart_in_file[0], type_total[0], All.MassTable[0], npart_in_file[1], type_total[1], All.MassTable[1],
+               npart_in_file[2], type_total[2], All.MassTable[2], npart_in_file[3], type_total[3], All.MassTable[3],
+               npart_in_file[4], type_total[4], All.MassTable[4], npart_in_file[5], type_total[5], All.MassTable[5]);
         fflush(stdout);
     }
 
@@ -1049,7 +1433,7 @@ int read_file(char *fname, int readTask, int lastTask)
 
     for(type = 0, nall = 0; type < 6; type++)
     {
-        n_in_file = header.npart[type];
+        n_in_file = npart_in_file[type];
         n_for_this_task = n_in_file / ntask;
         if((ThisTask - readTask) < (n_in_file % ntask)) {n_for_this_task++;}
 
@@ -1096,6 +1480,9 @@ int read_file(char *fname, int readTask, int lastTask)
                 /* blocks only for restartflag == 0 */
                 if(RestartFlag == 0 && blocknr > IO_U
                    && blocknr != IO_BFLD
+#ifdef METALS
+                   && !(blocknr == IO_Z && All.ICFormat == 3) /* optional in HDF5 ICs: kept only if it holds exactly this build's species */
+#endif
 #ifdef INPUT_READ_KERNELRADIUS
                    && blocknr != IO_KERNELRADIUS
 #endif
@@ -1114,6 +1501,18 @@ int read_file(char *fname, int readTask, int lastTask)
 #endif
 #if (defined(EOS_TILLOTSON) || defined(EOS_ANEOS)) && !defined(IO_COMPOSITIONTYPE_NOT_IN_ICFILE)
                    && blocknr != IO_EOSCOMP
+#endif
+#ifdef EOS_ELASTIC
+                   && blocknr != IO_EOS_STRESS_TENSOR && blocknr != IO_EOS_RECENT_YIELD_MEMORY
+#endif
+#ifdef EOS_ELASTIC_MELT
+                   && blocknr != IO_EOS_STRENGTH_FRACTION
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+                   && blocknr != IO_DAMAGE_POROSITY_DAMAGE && blocknr != IO_DAMAGE_POROSITY_DISTENTION && blocknr != IO_DAMAGE_POROSITY_ACTVCRACKS
+#if ((EOS_DAMAGE_POROSITY) & 1)
+                   && blocknr != IO_DAMAGE_POROSITY_FLAWSPERMASS
+#endif
 #endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==1)||(HYDRO_FIX_MESH_MOTION==2)||(HYDRO_FIX_MESH_MOTION==3))
                    && blocknr != IO_PARTVEL
@@ -1134,7 +1533,7 @@ int read_file(char *fname, int readTask, int lastTask)
                    && blocknr != IO_FLUIDTYPE
 #endif
 #ifdef CBE_INTEGRATOR
-                   /* C7 IC reader: allow VlasovMoments through during
+                   /* Allow VlasovMoments through during
                     * RestartFlag==0 so the loaded values reach
                     * do_cbe_initialization. Without this, blockpresent()
                     * returns 1 but the dataset is silently skipped, and
@@ -1149,6 +1548,12 @@ int read_file(char *fname, int readTask, int lastTask)
                    && blocknr != IO_STAGE_PROTOSTAR
                    && blocknr != IO_AGE_PROTOSTAR
                    && blocknr != IO_LUM_SINGLESTAR
+#endif
+#if (defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)) && defined(INPUT_READ_SINKPROPS)
+                   /* the formation time is not only a protostellar-evolution property: eligible_for_hermite()'s
+                      settling window keys on it, so a pure-gravity sink build must be able to read a mature
+                      age from the IC too. Same gate init.cc uses to keep the read value for type 5. An
+                      absent dataset zero-fills (= formed at t=0). */
                    && blocknr != IO_AGE
 #endif
                    )
@@ -1176,6 +1581,15 @@ int read_file(char *fname, int readTask, int lastTask)
 #endif
 #endif
             
+#ifdef EOS_ELASTIC
+            if((blocknr == IO_EOS_STRESS_TENSOR || blocknr == IO_EOS_RECENT_YIELD_MEMORY || blocknr == IO_EOS_STRENGTH_FRACTION) && RestartFlag == 0 && All.ICFormat != 3) {continue;} /* a fresh binary IC need not carry it (stress then starts from zero); snapshots of every format do */
+#endif
+#ifdef EOS_DAMAGE_POROSITY
+            if((blocknr == IO_DAMAGE_POROSITY_DAMAGE || blocknr == IO_DAMAGE_POROSITY_DISTENTION || blocknr == IO_DAMAGE_POROSITY_ACTVCRACKS || blocknr == IO_DAMAGE_POROSITY_FLAWSPERMASS) && RestartFlag == 0 && All.ICFormat != 3) {continue;} /* likewise: an HDF5 IC may set them (e.g. a porous body), a fresh binary IC does not carry them */
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+            if(blocknr == IO_NONIDEAL_FLUX && All.ICFormat != 3) {continue;} /* HDF5 only: legacy binary formats never carry it (it starts from zero) */
+#endif
 #ifdef CRFLUID_ALT_SPECTRUM_SPECIALSNAPRESTART
             if(RestartFlag == 2 && blocknr == IO_COSMICRAY_SLOPES) {continue;}
 #if (CRFLUID_ALT_SPECTRUM_SPECIALSNAPRESTART==2)
@@ -1231,9 +1645,6 @@ int read_file(char *fname, int readTask, int lastTask)
             if(RestartFlag == 2 && blocknr == IO_MACHNUM) {continue;}
             if(RestartFlag == 2 && blocknr == IO_DUSTCHEMGRAINBINNUMBERS) {continue;}
             if(RestartFlag == 2 && blocknr == IO_DUSTCHEMGRAINBINMASS) {continue;}
-            if(RestartFlag == 2 && blocknr == IO_DUSTCHEMGRAINBINSLOPES) {continue;}
-            if(RestartFlag == 2 && blocknr == IO_DUSTCHEM_COAG_MASSRATE) {continue;}
-            if(RestartFlag == 2 && blocknr == IO_DUSTCHEM_SHAT_MASSRATE) {continue;}
 #endif
 #endif
 #endif
@@ -1249,18 +1660,19 @@ int read_file(char *fname, int readTask, int lastTask)
                 get_dataset_name(blocknr, buf);
                 printf("reading block %d (%s)...\n", bnr, buf);
             }
+            int printed_legacy_alias = 0;   /* limit the legacy-name notice below to one line per block */
+            int printed_missing_stress = 0; /* and the missing-stress warning */
 
             bytes_per_blockelement = get_bytes_per_blockelement(blocknr, 1);
-            if(blocknr == IO_ID && ((RestartFlag == 0 && All.ICFormat == 1) || (RestartFlag == 2 && All.SnapFormat == 1))) {bytes_per_blockelement = sizeof(unsigned int);} /* in this special case, the old unformatted fortran binary GADGET-2 format needs to be respected, which used unsigned int for IDs */
+            id_bytes_in_file = sizeof(MyIDType); /* binary IDs may be narrower than MyIDType: set from the record length below */
 #if (CRFLUID_ALT_SPECTRUM_SPECIALSNAPRESTART==1)
-            if(RestartFlag == 2 && blocknr == IO_COSMICRAY_ENERGY) {bytes_per_blockelement = (1) * sizeof(MyInputFloat);}
+            if(RestartFlag == 2 && blocknr == IO_COSMICRAY_ENERGY) {bytes_per_blockelement = (1) * get_input_float_bytes(blocknr);}
 #endif
 #ifdef METALS /* some trickery here to enable snapshot-restarts from runs with different numbers of metal species */
-            if(blocknr==IO_Z && RestartFlag==2 && All.ICFormat==3 && header.flag_metals<NUM_METAL_SPECIES && header.flag_metals>0) {bytes_per_blockelement = (header.flag_metals) * sizeof(MyInputFloat);}
+            if(blocknr==IO_Z && RestartFlag==2 && All.ICFormat==3 && header.flag_metals<NUM_METAL_SPECIES && header.flag_metals>0) {bytes_per_blockelement = (header.flag_metals) * get_input_float_bytes(blocknr);}
 #endif
-            size_t MyBufferSize = All.BufferSize;
-            blockmaxlen = (size_t) ((MyBufferSize * 1024 * 1024) / bytes_per_blockelement);
-            npart = get_particles_in_block(blocknr, &typelist[0]);
+            blockmaxlen = (size_t) (comm_chunk_bytes() / bytes_per_blockelement);
+            npart = get_particles_in_block(blocknr, &typelist[0], npart_in_file);
 
             if(npart > 0)
             {
@@ -1284,12 +1696,25 @@ int read_file(char *fname, int readTask, int lastTask)
                               SKIP2;
                               SKIP;
                             }
+                            /* binary IDs are 32-bit (legacy GADGET-2) or 64-bit (MUSIC, our own binary snapshots): the record length
+                             * says which (the markers are 4-byte, so compared mod 2^32) */
+                            if(blocknr == IO_ID || blocknr == IO_CHILD_ID || blocknr == IO_GENERATION_ID)
+                            {
+                                if((unsigned int) blksize1 == (unsigned int) (npart * sizeof(unsigned int))) {id_bytes_in_file = sizeof(unsigned int);}
+                                else if((unsigned int) blksize1 != (unsigned int) (npart * sizeof(MyIDType)))
+                                {
+                                    printf("ID block %d: record length %u bytes fits neither 32- nor 64-bit IDs for %lld particles\n", bnr, (unsigned int) blksize1, npart);
+                                    fflush(stdout);
+                                    if(read_status == 0) {endrun(1890);}
+                                    read_status = 1890;
+                                }
+                            }
                         }
                     }
 
                 for(type = 0, offset = 0, nread = 0; type < 6; type++)
                 {
-                    n_in_file = header.npart[type];
+                    n_in_file = npart_in_file[type];
 
                     pcsum = 0;
 
@@ -1306,6 +1731,7 @@ int read_file(char *fname, int readTask, int lastTask)
                         {
                             n_for_this_task = n_in_file / ntask;
                             if((task - readTask) < (n_in_file % ntask)) {n_for_this_task++;}
+                            if(parallel_ic && task != ThisTask) {pcsum += n_for_this_task; continue;}   /* another task's slice */
 
                             if(task == ThisTask)
                                 if(NumPart + n_for_this_task > All.MaxPart)
@@ -1324,13 +1750,16 @@ int read_file(char *fname, int readTask, int lastTask)
                                 pc = n_for_this_task;
                                 if(pc > (int)blockmaxlen) {pc = blockmaxlen;}
 
-                                if(ThisTask == readTask)
+                                if(ThisTask == readTask || parallel_ic)
                                 {
                                     if(All.ICFormat == 1 || All.ICFormat == 2)
                                     {
                                         if(read_status == 0)
                                         {
-                                            my_fread(CommBuffer, bytes_per_blockelement, pc, fd);
+                                            int narrow_ids = (id_bytes_in_file < (int) sizeof(MyIDType));
+                                            my_fread(CommBuffer, narrow_ids ? id_bytes_in_file : bytes_per_blockelement, pc, fd);
+                                            /* widen to MyIDType in place, last first so no unread ID is overwritten; memcpy because the two views alias */
+                                            if(narrow_ids) {for(long long k = pc - 1; k >= 0; k--) {unsigned int id32; memcpy(&id32, (char *) CommBuffer + k * sizeof(unsigned int), sizeof(id32)); ((MyIDType *) CommBuffer)[k] = id32;}}
                                             nread += pc;
                                         }
                                         else
@@ -1351,11 +1780,35 @@ int read_file(char *fname, int readTask, int lastTask)
                                         H5Eget_auto(&old_func, &old_client_data);
                                         H5Eset_auto(NULL, NULL);
                                         hdf5_dataset = H5Dopen(hdf5_grp[type], buf);
+                                        if(hdf5_dataset < 0)
+                                        {
+                                            /* modern dataset name absent: retry with the legacy pre-rename name
+                                             * (backward-compat for older HDF5 snapshots; see get_dataset_name_legacy_alias) */
+                                            char altbuf[DEFAULT_PATH_BUFFERSIZE_TOUSE]; get_dataset_name_legacy_alias(blocknr, altbuf);
+                                            if(altbuf[0] != '\0')
+                                            {
+                                                hdf5_dataset = H5Dopen(hdf5_grp[type], altbuf);
+                                                if(hdf5_dataset >= 0 && ThisTask == readTask && !printed_legacy_alias) {printf("   (block %d: '%s' absent, reading legacy-named '%s')\n", bnr, buf, altbuf); printed_legacy_alias = 1;}
+                                            }
+                                        }
                                         H5Eset_auto(old_func, old_client_data);
+#ifdef METALS
+                                        if(hdf5_dataset >= 0 && blocknr == IO_Z && RestartFlag == 0) /* the species list depends on the build: keep the ICs' metallicity only if it has exactly this build's columns */
+                                        {
+                                            hid_t filespace = H5Dget_space(hdf5_dataset); int ndims = H5Sget_simple_extent_ndims(filespace); hsize_t filedims[2] = {0, 1};
+                                            if(ndims == 1 || ndims == 2) {H5Sget_simple_extent_dims(filespace, filedims, NULL);}
+                                            H5Sclose(filespace);
+                                            int width_ok = (NUM_METAL_SPECIES == 1) ? (ndims == 1) : (ndims == 2 && filedims[1] == (hsize_t) NUM_METAL_SPECIES);
+                                            Metallicity_LoadedFromIC_PType[type] = width_ok ? 1 : 2;
+#ifndef NUCLEAR_NETWORK /* the nuclear network reads this block on a fresh start regardless, for its species */
+                                            if(!width_ok) {H5Dclose(hdf5_dataset); hdf5_dataset = -1;}
+#endif
+                                        }
+#endif
 
                                       if(hdf5_dataset >= 0)
                                       {
-                                        dims[0] = header.npart[type];
+                                        dims[0] = (hsize_t) npart_in_file[type];
                                         dims[1] = get_values_per_blockelement(blocknr);
 #if (CRFLUID_ALT_SPECTRUM_SPECIALSNAPRESTART==1)
                                         if(RestartFlag == 2 && blocknr == IO_COSMICRAY_ENERGY) {dims[1] = 1;}
@@ -1387,15 +1840,17 @@ int read_file(char *fname, int readTask, int lastTask)
                                         switch(get_datatype_in_block(blocknr))
                                         {
                                             case 0:
-                                                hdf5_datatype = H5Tcopy(H5T_NATIVE_UINT);
+                                                /* CompositionType is signed: reading it into an unsigned type clipped a negative id
+                                                 * to 0 in HDF5's conversion, before init could refuse it */
+                                                hdf5_datatype = H5Tcopy(blocknr == IO_EOSCOMP ? H5T_NATIVE_INT : H5T_NATIVE_UINT);
                                                 break;
 
                                             case 1:
-#ifdef INPUT_IN_DOUBLEPRECISION
+                                                /* read at the file's own precision: HDF5 converts the
+                                                 * stored dtype into this memory type. Reading a
+                                                 * double-precision dataset as float silently collapses
+                                                 * positions onto the float grid. */
                                                 hdf5_datatype = H5Tcopy(H5T_NATIVE_DOUBLE);
-#else
-                                                hdf5_datatype = H5Tcopy(H5T_NATIVE_FLOAT);
-#endif
                                                 break;
 
                                             case 2:
@@ -1403,11 +1858,7 @@ int read_file(char *fname, int readTask, int lastTask)
                                                 break;
 
                                             case 3:
-#if defined(INPUT_POSITIONS_IN_DOUBLE) || defined(INPUT_IN_DOUBLEPRECISION)
                                                 hdf5_datatype = H5Tcopy(H5T_NATIVE_DOUBLE);
-#else
-                                                hdf5_datatype = H5Tcopy(H5T_NATIVE_FLOAT);
-#endif
                                                 break;
                                         }
 
@@ -1430,7 +1881,7 @@ int read_file(char *fname, int readTask, int lastTask)
                                         H5Sclose(hdf5_dataspace_in_file);
                                         H5Dclose(hdf5_dataset);
 #ifdef CBE_INTEGRATOR
-                                        /* C7 (2026-05-30): per-type flag set ONLY here, inside the
+                                        /* Per-type flag set ONLY here, inside the
                                          * `if(hdf5_dataset >= 0)` block after a successful H5Dread.
                                          * Setting it inside empty_read_buffer's case would mark
                                          * absent-dataset zeros as "loaded" and silently corrupt the
@@ -1448,14 +1899,33 @@ int read_file(char *fname, int readTask, int lastTask)
                                         /* Optional HDF5 dataset absent: zero CommBuffer so empty_read_buffer's
                                          * dispatch defaults the field rather than reading stale buffer contents. */
                                         memset(CommBuffer, 0, bytes_per_blockelement * pc);
+#ifdef EOS_ELASTIC_MELT
+                                        if(blocknr == IO_EOS_STRENGTH_FRACTION) /* absent: the file's stress is taken as at the cold modulus (a present block is used as it is, zero included) */
+                                        {
+                                            if(get_input_float_bytes(blocknr) == sizeof(double)) {for(int n_one = 0; n_one < pc; n_one++) {((double *) CommBuffer)[n_one] = 1;}}
+                                            else {for(int n_one = 0; n_one < pc; n_one++) {((float *) CommBuffer)[n_one] = 1;}}
+                                        }
+#endif
+#if defined(EOS_DAMAGE_POROSITY) && ((EOS_DAMAGE_POROSITY) & 1)
+                                        if(blocknr == IO_DAMAGE_POROSITY_FLAWSPERMASS) /* absent: -1 = not set, told apart from a present value (zero included); init decides what an unset element gets */
+                                        {
+                                            if(get_input_float_bytes(blocknr) == sizeof(double)) {for(int n_one = 0; n_one < pc; n_one++) {((double *) CommBuffer)[n_one] = -1;}}
+                                            else {for(int n_one = 0; n_one < pc; n_one++) {((float *) CommBuffer)[n_one] = -1;}}
+                                        }
+#endif
+                                        if(RestartFlag == 2 && (blocknr == IO_EOS_STRESS_TENSOR || blocknr == IO_EOS_RECENT_YIELD_MEMORY) && ThisTask == readTask && !printed_missing_stress)
+                                        {
+                                            printf("WARNING: the snapshot has no '%s' block for particle type %d: this evolved solid state of these elements restarts from zero, not from its evolved value.\n", buf, type);
+                                            printed_missing_stress = 1;
+                                        }
                                       }
                                     }
 
                                 }
 
-                                if(ThisTask == readTask && task != readTask && pc > 0) {MPI_Ssend(CommBuffer, bytes_per_blockelement * pc, MPI_BYTE, task, TAG_PDATA, MPI_COMM_WORLD);}
+                                if(!parallel_ic && ThisTask == readTask && task != readTask && pc > 0) {MPI_Ssend(CommBuffer, bytes_per_blockelement * pc, MPI_BYTE, task, TAG_PDATA, MPI_COMM_WORLD);}
 
-                                if(ThisTask != readTask && task == ThisTask && pc > 0) {MPI_Recv(CommBuffer, bytes_per_blockelement * pc, MPI_BYTE, readTask, TAG_PDATA, MPI_COMM_WORLD, &status);}
+                                if(!parallel_ic && ThisTask != readTask && task == ThisTask && pc > 0) {MPI_Recv(CommBuffer, bytes_per_blockelement * pc, MPI_BYTE, readTask, TAG_PDATA, MPI_COMM_WORLD, &status);}
 
                                 if(ThisTask == task && read_status == 0)   /* skip the P[] write if this rank overflowed (read_status set); Recv above still completed the Ssend */
                                 {
@@ -1482,7 +1952,7 @@ int read_file(char *fname, int readTask, int lastTask)
                             {
                                 printf("incorrect block-sizes detected!\n");
                                 printf("Task=%d   blocknr=%d  blksize1=%d  blksize2=%d\n", ThisTask, bnr, blksize1, blksize2);
-                                if(blocknr == IO_ID) {printf("Possible mismatch of 32bit and 64bit ID's in IC file and GIZMO compilation !\n");}
+                                if(blocknr == IO_ID) {printf("The ID block's leading and trailing record lengths disagree: corrupt or inconsistent file\n");}
                                 fflush(stdout);
                                 /* soft: corrupt/misaligned binary block. This block's P2P already completed; keep the
                                  * outer block loop running (readTask keeps Ssending, peers keep Recv-ing) so no peer is
@@ -1498,20 +1968,20 @@ int read_file(char *fname, int readTask, int lastTask)
 
     for(type = 0; type < 6; type++)
     {
-        n_in_file = header.npart[type];
+        n_in_file = npart_in_file[type];
         n_for_this_task = n_in_file / ntask;
         if((ThisTask - readTask) < (n_in_file % ntask)) {n_for_this_task++;}
         NumPart += n_for_this_task;
         if(type == 0) {N_gas += n_for_this_task;}
     }
 
-    if(ThisTask == readTask)
+    if(ThisTask == readTask || parallel_ic)
     {
-        if(All.ICFormat == 1 || All.ICFormat == 2) {fclose(fd);}
+        if((All.ICFormat == 1 || All.ICFormat == 2) && ThisTask == readTask) {fclose(fd);}
 
         if(All.ICFormat == 3)
         {
-            for(type = 5; type >= 0; type--) {if(header.npart[type] > 0) {H5Gclose(hdf5_grp[type]);}}
+            for(type = 5; type >= 0; type--) {if(npart_in_file[type] > 0) {H5Gclose(hdf5_grp[type]);}}
             H5Fclose(hdf5_file);
         }
 
@@ -1524,79 +1994,155 @@ int read_file(char *fname, int readTask, int lastTask)
 
 /*! This function determines on how many files a given snapshot is distributed.
  */
-int find_files(char *fname)
+/*! Build the two candidate paths for an input set: the first file of a multi-file set, and the
+ *  single-file form. Shared so that everything asking "what does this input contain" spells the
+ *  names the same way. */
+static void input_candidate_paths(const char *fname, char *first_of_many, char *single, size_t n)
 {
-    FILE *fd; char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf1[DEFAULT_PATH_BUFFERSIZE_TOUSE]; int dummy;
-
-    snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s.%d", fname, 0);
-    snprintf(buf1, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s", fname);
-
     if(All.ICFormat == 3)
     {
-        snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s.%d.hdf5", fname, 0);
-        snprintf(buf1, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s.hdf5", fname);
+        snprintf(first_of_many, n, "%s.%d.hdf5", fname, 0);
+        snprintf(single, n, "%s.hdf5", fname);
     }
+    else
+    {
+        snprintf(first_of_many, n, "%s.%d", fname, 0);
+        snprintf(single, n, "%s", fname);
+    }
+}
+
+/*! Read one candidate file's header into the global `header` on rank 0 and broadcast it to
+ *  everyone. `single_file` marks the header as describing a one-file set, which the file itself
+ *  does not say. Returns the file count now in the header: zero means the file was not there.
+ *  Reads only the header, and takes nothing from the memory arena, so it is safe to call before
+ *  the arena exists. */
+static int read_input_header(char *path, int single_file, int quiet)
+{
+    FILE *fd; int dummy; int readable = 1;
+
+    if(ThisTask == 0)
+    {
+        if((fd = fopen(path, "r")))
+        {
+            if(All.ICFormat == 1 || All.ICFormat == 2)
+            {
+                /* A short read means a truncated file. On the run's own read that has to be
+                   reported and stop the run; when only looking ahead to see how big the input is,
+                   it must not, because the reader will reach the same file a moment later and say
+                   so properly. Hence the two readers. */
+                if(quiet)
+                {
+                    if(All.ICFormat == 2)
+                    {
+                        int k;
+                        for(k = 0; k < 4; k++) {if(fread(&dummy, sizeof(dummy), 1, fd) != 1) {readable = 0;}}
+                    }
+                    if(readable && fread(&dummy, sizeof(dummy), 1, fd) != 1)   {readable = 0;}
+                    if(readable && fread(&header, sizeof(header), 1, fd) != 1) {readable = 0;}
+                    if(readable && fread(&dummy, sizeof(dummy), 1, fd) != 1)   {readable = 0;}
+                    npart_in_file_from_binary_header();
+                }
+                else
+                {
+                    if(All.ICFormat == 2)
+                    {
+                        my_fread(&dummy, sizeof(dummy), 1, fd);
+                        my_fread(&dummy, sizeof(dummy), 1, fd);
+                        my_fread(&dummy, sizeof(dummy), 1, fd);
+                        my_fread(&dummy, sizeof(dummy), 1, fd);
+                    }
+
+                    my_fread(&dummy, sizeof(dummy), 1, fd);
+                    my_fread(&header, sizeof(header), 1, fd);
+                    my_fread(&dummy, sizeof(dummy), 1, fd);
+                    npart_in_file_from_binary_header();
+                }
+            }
+            fclose(fd);
+
+            if(All.ICFormat == 3 && read_header_attributes_in_hdf5(path)) {readable = 0;}
+
+            if(!readable)      {header.num_files = 0;}   /* truncated: report nothing usable found */
+            else if(single_file) {header.num_files = 1;}
+        }
+    }
+
+    MPI_Bcast(&header, sizeof(header), MPI_BYTE, 0, MPI_COMM_WORLD);
+    MPI_Bcast(npart_in_file, 6, MPI_LONG_LONG, 0, MPI_COMM_WORLD);
+
+    return header.num_files;
+}
+
+/*! Which file set this run reads its particles from. Starting from a snapshot reads that
+ *  snapshot rather than the initial-conditions file, and the snapshot's name depends on whether
+ *  it was written as one file or a directory of them. Everything that needs to know what the run
+ *  will read -- the reader itself, and the startup memory sizing -- asks here, so the two can
+ *  never disagree about which file that is. */
+void input_source_filename(char *out, size_t n)
+{
+    if(RestartFlag >= 2 && RestartSnapNum >= 0)
+    {
+        if(All.NumFilesPerSnapshot > 1)
+            {snprintf(out, n, "%s/snapdir_%03d/%s_%03d", All.OutputDir, RestartSnapNum, All.SnapshotFileBase, RestartSnapNum);}
+        else
+            {snprintf(out, n, "%s%s_%03d", All.OutputDir, All.SnapshotFileBase, RestartSnapNum);}
+    }
+    else {snprintf(out, n, "%s", All.InitCondFile);}
+}
+
+/*! Total number of particles recorded in an input set's header, or -1 if the header cannot be
+ *  read. Used at startup to size the memory arena before anything is allocated from it, which is
+ *  the only point early enough to do so; the value is an input to a size, never to physics.
+ *
+ *  A missing or unreadable file does not stop the run here: the run's own reader reaches the same
+ *  file shortly afterwards and reports it in its usual place, and the caller falls back to a
+ *  conservative size in the meantime. What that guarantee covers, exactly: the file is opened
+ *  before anything is read from it, a short read is detected rather than raised, and the global
+ *  header is restored on the way out. It does not extend to what the HDF5 library itself prints
+ *  when handed a file that is not the shape it expects -- reading an hdf5 header goes through the
+ *  usual reader, which may write its own complaints to the terminal before the run gets to its
+ *  own message. */
+long long peek_total_particles_in_input(const char *fname)
+{
+    char first_of_many[DEFAULT_PATH_BUFFERSIZE_TOUSE], single[DEFAULT_PATH_BUFFERSIZE_TOUSE];
+    struct io_header saved_header = header;
+    long long saved_npart_in_file[6];
+    for(int i = 0; i < 6; i++) {saved_npart_in_file[i] = npart_in_file[i];}
+    long long total = 0;
+    int found;
+
+    input_candidate_paths(fname, first_of_many, single, DEFAULT_PATH_BUFFERSIZE_TOUSE);
+
+    header.num_files = 0;
+    found = read_input_header(first_of_many, 0, 1);
+    if(found <= 0) {found = read_input_header(single, 1, 1);}
+
+    if(found > 0)
+    {
+        if(header.num_files <= 1)
+            for(int i = 0; i < 6; i++) {total += npart_in_file[i];}
+        else
+            for(int i = 0; i < 6; i++)
+                {total += header.npartTotal[i] + (((long long) header.npartTotalHighWord[i]) << 32);}
+    }
+
+    header = saved_header;   /* leave the header exactly as it was: the real read owns it */
+    for(int i = 0; i < 6; i++) {npart_in_file[i] = saved_npart_in_file[i];}
+
+    return (found > 0) ? total : -1;
+}
+
+int find_files(char *fname)
+{
+    char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE], buf1[DEFAULT_PATH_BUFFERSIZE_TOUSE];
+
+    input_candidate_paths(fname, buf, buf1, DEFAULT_PATH_BUFFERSIZE_TOUSE);
 
     header.num_files = 0;
 
-    if(ThisTask == 0)
-    {
-        if((fd = fopen(buf, "r")))
-        {
-            if(All.ICFormat == 1 || All.ICFormat == 2)
-            {
-                if(All.ICFormat == 2)
-                {
-                    my_fread(&dummy, sizeof(dummy), 1, fd);
-                    my_fread(&dummy, sizeof(dummy), 1, fd);
-                    my_fread(&dummy, sizeof(dummy), 1, fd);
-                    my_fread(&dummy, sizeof(dummy), 1, fd);
-                }
+    if(read_input_header(buf, 0, 0) > 0) {return header.num_files;}
 
-                my_fread(&dummy, sizeof(dummy), 1, fd);
-                my_fread(&header, sizeof(header), 1, fd);
-                my_fread(&dummy, sizeof(dummy), 1, fd);
-            }
-            fclose(fd);
-
-            if(All.ICFormat == 3) {read_header_attributes_in_hdf5(buf);}
-
-        }
-    }
-
-    MPI_Bcast(&header, sizeof(header), MPI_BYTE, 0, MPI_COMM_WORLD);
-
-    if(header.num_files > 0) {return header.num_files;}
-
-    if(ThisTask == 0)
-    {
-        if((fd = fopen(buf1, "r")))
-        {
-            if(All.ICFormat == 1 || All.ICFormat == 2)
-            {
-                if(All.ICFormat == 2)
-                {
-                    my_fread(&dummy, sizeof(dummy), 1, fd);
-                    my_fread(&dummy, sizeof(dummy), 1, fd);
-                    my_fread(&dummy, sizeof(dummy), 1, fd);
-                    my_fread(&dummy, sizeof(dummy), 1, fd);
-                }
-
-                my_fread(&dummy, sizeof(dummy), 1, fd);
-                my_fread(&header, sizeof(header), 1, fd);
-                my_fread(&dummy, sizeof(dummy), 1, fd);
-            }
-            fclose(fd);
-
-            if(All.ICFormat == 3) {read_header_attributes_in_hdf5(buf1);}
-
-            header.num_files = 1;
-        }
-    }
-
-    MPI_Bcast(&header, sizeof(header), MPI_BYTE, 0, MPI_COMM_WORLD);
-
-    if(header.num_files > 0) {return header.num_files;}
+    if(read_input_header(buf1, 1, 0) > 0) {return header.num_files;}
 
     if(ThisTask == 0)
     {
@@ -1605,7 +2151,7 @@ int find_files(char *fname)
         fflush(stdout);
     }
 
-    endrun(0);
+    endrun(1); /* a failure, not a normal end: the caller drains it at read_ic:header before the header is used */
     return 0;
 }
 
@@ -1651,12 +2197,14 @@ void distribute_file(int nfiles, int firstfile, int firsttask, int lasttask, int
 
 
 
-void read_header_attributes_in_hdf5(char *fname)
+int read_header_attributes_in_hdf5(char *fname, int check_units)
 {
     hid_t hdf5_file, hdf5_headergrp, hdf5_attribute;
 
     hdf5_file = H5Fopen(fname, H5F_ACC_RDONLY, H5P_DEFAULT);
+    if(hdf5_file < 0) {return 1;}   /* nothing read: the header keeps its previous contents */
     hdf5_headergrp = H5Gopen(hdf5_file, "/Header");
+    if(hdf5_headergrp < 0) {H5Fclose(hdf5_file); return 2;}
 
     /* Suppress HDF5 error messages for optional attributes that may not exist in the IC file.
        Many ICs lack attributes like Flag_DoublePrecision, Flag_Metals, cell merge/split limits, etc.
@@ -1672,17 +2220,31 @@ void read_header_attributes_in_hdf5(char *fname)
     H5Eset_auto(NULL, NULL);
 #endif
 
+    /* Counts are read as 64-bit, whatever width the file stores them at, so a file holding more than
+       2^31 particles of a type is read whole rather than narrowed. The 32-bit header field keeps a copy
+       capped at INT_MAX for the binary layout only; nothing in the reader counts from it. */
     hdf5_attribute = H5Aopen_name(hdf5_headergrp, "NumPart_ThisFile");
-    H5Aread(hdf5_attribute, H5T_NATIVE_INT, header.npart);
+    H5Aread(hdf5_attribute, H5T_NATIVE_LLONG, npart_in_file);
     H5Aclose(hdf5_attribute);
+    for(int t = 0; t < 6; t++) {header.npart[t] = (npart_in_file[t] > INT_MAX) ? INT_MAX : (int) npart_in_file[t];}
 
+    /* The total is a low and a high 32-bit word. Writers that store the whole count in the low word as a
+       64-bit integer are read correctly too: both words are read at 64 bits and recombined. */
+    unsigned long long total_low[6] = {0,0,0,0,0,0}, total_high[6] = {0,0,0,0,0,0};
     hdf5_attribute = H5Aopen_name(hdf5_headergrp, "NumPart_Total");
-    H5Aread(hdf5_attribute, H5T_NATIVE_UINT, header.npartTotal);
+    H5Aread(hdf5_attribute, H5T_NATIVE_ULLONG, total_low);
     H5Aclose(hdf5_attribute);
 
     hdf5_attribute = H5Aopen_name(hdf5_headergrp, "NumPart_Total_HighWord");
-    H5Aread(hdf5_attribute, H5T_NATIVE_UINT, header.npartTotalHighWord);
+    H5Aread(hdf5_attribute, H5T_NATIVE_ULLONG, total_high);
     H5Aclose(hdf5_attribute);
+    for(int t = 0; t < 6; t++)
+    {
+        /* a low word too large for 32 bits already holds the whole count: its writer stored it at 64 bits */
+        unsigned long long total = (total_low[t] > 0xFFFFFFFFULL) ? total_low[t] : total_low[t] + (total_high[t] << 32);
+        header.npartTotal[t] = (unsigned int) (total & 0xFFFFFFFFULL);
+        header.npartTotalHighWord[t] = (unsigned int) (total >> 32);
+    }
 
     hdf5_attribute = H5Aopen_name(hdf5_headergrp, "MassTable");
     H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, header.mass);
@@ -1718,6 +2280,39 @@ void read_header_attributes_in_hdf5(char *fname)
         hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Maximum_Mass_For_Cell_Split"); /* open it */
         H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MaxMassForParticleSplit); H5Aclose(hdf5_attribute);} /* read it and close */
 
+#if defined(SINGLE_STAR_SINK_DYNAMICS) || defined(STARFORGE_GMC_TURBINIT)
+    if(H5Aexists(hdf5_headergrp, "Mean_Gas_Cell_Mass_Of_Initial_Conditions")) {
+        hdf5_attribute = H5Aopen_name(hdf5_headergrp, "Mean_Gas_Cell_Mass_Of_Initial_Conditions");
+        H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &All.MeanGasParticleMass); H5Aclose(hdf5_attribute);}
+#endif
+
+    int unit_mismatch_stop = 0;
+    if(check_units)
+    {
+        /* The file's data are in the code units of the run that wrote it. A snapshot restart continues that run, so
+           different units in the parameterfile would silently rescale everything read: stop cleanly through Checkpoint A.
+           Initial conditions may be reused on purpose with other units, so there this only warns. Files without the attributes are not checked. */
+        const char *unit_name[4] = {"UnitLength_In_CGS", "UnitMass_In_CGS", "UnitVelocity_In_CGS", "UnitMagneticField_In_Gauss"};
+        double unit_now[4] = {UNIT_LENGTH_IN_CGS, UNIT_MASS_IN_CGS, UNIT_VEL_IN_CGS, 0};
+        int n_units = 3, n_mismatch = 0;
+#ifdef MAGNETIC
+        unit_now[3] = All.UnitMagneticField_in_gauss; n_units = 4; /* the unit of the MagneticField dataset */
+#endif
+        for(int k = 0; k < n_units; k++)
+        {
+            if(H5Aexists(hdf5_headergrp, unit_name[k]) <= 0) {continue;}
+            double unit_file = 0; hdf5_attribute = H5Aopen_name(hdf5_headergrp, unit_name[k]); H5Aread(hdf5_attribute, H5T_NATIVE_DOUBLE, &unit_file); H5Aclose(hdf5_attribute);
+            if(fabs(unit_file - unit_now[k]) > 1.e-3 * fabs(unit_now[k]))
+                {printf("%s: %s: %s = %g in the file header, but %g from the parameterfile\n", (RestartFlag == 2) ? "ERROR" : "WARNING", fname, unit_name[k], unit_file, unit_now[k]); n_mismatch++;}
+        }
+        if(n_mismatch > 0)
+        {
+            printf("The file is in different code units than the parameterfile sets: its contents %s.\n", (RestartFlag == 2) ? "would be misread. Fix the parameterfile (or the header attributes, if they are what is wrong)" : "are read as if they were in the parameterfile's units");
+            fflush(stdout);
+            if(RestartFlag == 2) {unit_mismatch_stop = 1;}
+        }
+    }
+
     H5Gclose(hdf5_headergrp);
     H5Fclose(hdf5_file);
 #if H5_VERSION_GE(1,8,0) && !defined(H5_USE_16_API)
@@ -1725,6 +2320,7 @@ void read_header_attributes_in_hdf5(char *fname)
 #else
     H5Eset_auto(old_func, old_client_data);
 #endif
+    return unit_mismatch_stop ? 3 : 0;
 }
 
 

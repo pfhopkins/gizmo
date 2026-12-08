@@ -11,12 +11,13 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "ghost_writeback.h"
+#include "gpu_neighbor_list.h"   /* the motion-target set the apply loop marks into */
 #include "../system/gpu_particles_arena.h"
 #include "../system/mpi_alltoallv_typed.h"
 
 
 /* ============================================================================
- * Generic ghost-writeback scaffold (Pass B.iv + B.iv.1 bundle-level exchange).
+ * Generic ghost-writeback scaffold (bundle-level exchange).
  *
  * begin_bundle: per-callback snapshot when num_ghosts>0; exactly-once
  *               arena_invalidate when num_ghosts>0. Strict no-op when
@@ -212,10 +213,10 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
 
     char *recv_buf = (char *) malloc((size_t)(total_recv_bytes > 0 ? total_recv_bytes : 1));
 
-    /* ---- ONE gizmo_mpi_alltoallv_typed on the byte stream (size = 1). */
-    gizmo_mpi_alltoallv_typed(send_buf, send_bytes, send_byte_disp,
-                              recv_buf, recv_bytes, recv_byte_disp,
-                              1, MPI_COMM_WORLD);
+    /* ---- ONE sparse P2P Alltoallv on the byte stream (size = 1). */
+    gizmo_mpi_alltoallv_p2p(send_buf, send_bytes, send_byte_disp,
+                            recv_buf, recv_bytes, recv_byte_disp,
+                            1, MPI_COMM_WORLD);
     free(send_buf); free(send_bytes); free(send_byte_disp); free(send_count);
 
     /* ---- SINGLE APPLY PASS over received bytes. For each rank-t segment
@@ -228,7 +229,14 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
             const size_t ds = cb->delta_size;
             int n_records = recv_count[c * NTask + t];
             for (int r = 0; r < n_records; r++) {
-                cb->apply_delta(cb->ctx, recv_buf + cb_base + (size_t)r * ds);
+                const void *rec = recv_buf + cb_base + (size_t)r * ds;
+                cb->apply_delta(cb->ctx, rec);
+                /* A loop that changes its neighbours' velocities has the runner
+                 * arm the motion-target set for its writeback: the owner this
+                 * delta landed on is then a particle whose bound must be raised.
+                 * Every delta record begins with its home index (the callbacks'
+                 * contract, ghost_writeback.h). */
+                if(gx_motion_target_armed()) {gx_motion_target_mark_host(*(const int *)rec);}
             }
             cb_base += (size_t)n_records * ds;
         }
@@ -243,41 +251,28 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     }
     gpu_particles_arena_invalidate();
 
-    /* Optional rank-0 traffic print. Backwards-compatible: bundles without a
-     * loop_name (manually-constructed bundles) stay silent. Uses MPI-summed
-     * global record count so rank 0 reports total traffic, not just its own
-     * share — avoids false-fail on multi-rank MA-N validation when rank 0
-     * is purely a receiver. */
-    if (bundle->loop_name != nullptr) {
+    /* Rank-0 traffic print, on status steps only (the reduction exists only to feed it, and the
+     * gate is the same on every task). Bundles without a loop_name stay silent. The record count
+     * is summed over tasks so rank 0 reports total traffic, not just its own share. */
+    if (bundle->loop_name != nullptr && PRINT_STATUS_THIS_STEP) {
         long long global_records = 0;
         MPI_Reduce(&local_records_sent, &global_records, 1, MPI_LONG_LONG,
                    MPI_SUM, 0, MPI_COMM_WORLD);
-        if (ThisTask == 0 && global_records > 0) {
-            printf("  Ghost writeback (%s): %lld records exchanged (global, sent==received)\n",
-                   bundle->loop_name, global_records);
-            fflush(stdout);
+        if (global_records > 0) {
+            PRINT_STATUS("  Ghost writeback (%s): %lld records exchanged (global, sent==received)",
+                         bundle->loop_name, global_records);
         }
     }
 }
 
-
-/* Compact delta struct for hydro j-writes.
- * Contains only the fields that hydro_force writes to j-particles. */
-struct ghost_delta_hydro_t {
-    int home_index;         /* P[]/CellP[] index on the home rank */
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    MyDouble dMass;         /* additive: CellP[j].dMass */
-#endif
-    short int wakeup;       /* max: P[j].wakeup */
-};
 
 
 /* --- AGSForce variant (RETIRED) -----------------------------------------
  * The standalone ghost_writeback_{zero_,}agsforce path was retired when
  * AgsForceSpec migrated to the generic ghost_writeback bundle scaffold
  * (PARTICLE_ADD_VEC3 on Vel/dp, PARTICLE_ADD on NInteractions, PARTICLE_MAX
- * on wakeup) wired up directly in gravity/ags_force_loop.cc. Deleted in the
- * sidm_core hygiene commit; no callers remained. */
+ * on wakeup) wired up directly in gravity/ags_force_loop.cc. Deleted once
+ * migrated; no callers remained. */
 
 
 
@@ -292,7 +287,7 @@ struct ghost_delta_hydro_t {
 
 
 /* ThermalFB snapshot-based ghost_writeback_thermalfb / ghost_writeback_zero_thermalfb
- * retired in 3e.2 cleanup; replaced by generic bundle in thermal_fb_loop.cc. */
+ * retired; replaced by generic bundle in thermal_fb_loop.cc. */
 
 
 
@@ -305,7 +300,7 @@ struct ghost_delta_hydro_t {
  * callers remained. */
 
 
-    /* --- Grain backreaction (B7a) variant (RETIRED) -------------------------
+    /* --- Grain backreaction variant (RETIRED) --------------------------------
      * The ghost_writeback_{zero_,}grainbackrx compatibility wrappers were
      * retired once GrainBackrxSpec migrated to the generic bundle scaffold:
      * solids/grain_physics_loop.cc reverse-communicates the grain_backrx
@@ -316,13 +311,13 @@ struct ghost_delta_hydro_t {
 
 
 
-/* RadFBRP variant retired in Phase 4 / Wave 3 / radfb_local cleanup.
+/* RadFBRP variant retired.
  * RadFBRPSpec in galaxy_sf/radfb_rp_loop.{h,cc} now owns the j-side
  * reverse-comm via the generic ghost-writeback bundle (PARTICLE_ADD_VEC3
  * on Vel/dp + GAS_ADD_VEC3 on VelPred). */
 
-/* RT source injection variant retired in Phase 4 / Wave 3 /
- * rt_source_injection cleanup. RtSrcInjectionSpec in
+/* RT source injection variant retired.
+ * RtSrcInjectionSpec in
  * radiation/rt_source_injection_loop.{h,cc} now owns the j-side
  * reverse-comm via the generic ghost-writeback bundle. Three new
  * generic ops added at the same time to mesh/ghost_writeback_ops.h
@@ -356,7 +351,7 @@ void ghost_write_detector_register_writeback(void) { gwd_wb_count++; }
  *
  * CellP may be NULL when this fires for a DM/sidm/CBE-only run with no gas
  * particles allocated (AgsDensity opted into the detector via the default
- * runner hook in commit 73af8554, and AgsDensity is the first detector
+ * runner hook, and AgsDensity is the first detector
  * client that can run with CellP unallocated). Skip the CellP snapshot in
  * that case; the gwd_CellP_snap pointer stays NULL from begin(). */
 void ghost_write_detector_resnapshot_after_lazy_drift(void)
@@ -386,15 +381,18 @@ void ghost_write_detector_begin(const char *kernel_name)
                 kernel_name ? kernel_name : "(null)", gwd_kernel);
         endrun(91234);
     }
-    gwd_P_snap = (struct particle_data *) malloc(n * sizeof(struct particle_data));
+    /* new[], not malloc: particle_data is over-aligned (32 bytes) and malloc
+     * cannot honour that. These cross function boundaries, so the LIFO arena is
+     * not an option; new[] aligns an over-aligned type on its own. */
+    gwd_P_snap = new struct particle_data[n];
     memcpy(gwd_P_snap, P + local, n * sizeof(struct particle_data));
     /* CellP=NULL guard: DM-only / sidm-only / CBE-only runs have no gas
      * particles and no CellP backing. The detector was added via the
-     * default runner hook in 73af8554 for AgsDensity, which is the first
+     * default runner hook for AgsDensity, which is the first
      * detector client that can fire with CellP unallocated. Leave
      * gwd_CellP_snap=NULL in that case; end() skips the CellP memcmp. */
     if(CellP != NULL) {
-        gwd_CellP_snap = (struct gas_cell_data *) malloc(n * sizeof(struct gas_cell_data));
+        gwd_CellP_snap = new struct gas_cell_data[n];
         memcpy(gwd_CellP_snap, CellP + local, n * sizeof(struct gas_cell_data));
     } else {
         gwd_CellP_snap = NULL;
@@ -475,8 +473,8 @@ void ghost_write_detector_end(void)
             endrun(91234);
         }
     }
-    free(gwd_P_snap);     gwd_P_snap = NULL;
-    free(gwd_CellP_snap); gwd_CellP_snap = NULL;
+    delete[] gwd_P_snap;     gwd_P_snap = NULL;
+    delete[] gwd_CellP_snap; gwd_CellP_snap = NULL;
     gwd_n_snap = 0;
     gwd_active = 0;
 }

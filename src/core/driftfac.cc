@@ -7,6 +7,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/timestep_functions.h"
 
 /*!
  * This routine calculates the pre-factors and timesteps for cosmological 
@@ -25,8 +26,6 @@
  * entirely to allow for more general cosmologies.
  */
 
-static double logTimeBegin;
-static double logTimeMax;
 
 
 double drift_integ(double a, void *param)
@@ -60,158 +59,47 @@ double growthfactor_integ(double a, void *param)
 void init_drift_table(void)
 {
   int i;
-  logTimeBegin = log(All.TimeBegin);
-  logTimeMax = log(All.TimeMax);
+  DriftTable_logTimeBegin = log(All.TimeBegin);
+  DriftTable_logTimeMax = log(All.TimeMax);
 
   for(i = 0; i < DRIFT_TABLE_LENGTH; i++)
     {
-      double a0 = exp(logTimeBegin);
-      double a1 = exp(logTimeBegin + ((logTimeMax - logTimeBegin) / DRIFT_TABLE_LENGTH) * (i + 1));
+      double a0 = exp(DriftTable_logTimeBegin);
+      double a1 = exp(DriftTable_logTimeBegin + ((DriftTable_logTimeMax - DriftTable_logTimeBegin) / DRIFT_TABLE_LENGTH) * (i + 1));
       DriftTable[i]   = gizmo_gl20_integrate(&drift_integ,   a0, a1, NULL);
       GravKickTable[i] = gizmo_gl20_integrate(&gravkick_integ, a0, a1, NULL);
     }
 }
 
 
+/* init_drift_table() runs only under ComovingIntegrationOn, so on a non-cosmological run the
+ * tables below are never filled and never read; the elapsed-time branch is taken instead.
+ */
+
 /*! This function integrates the cosmological prefactor for a drift step between time0 and time1. The value returned is
  *  \f[ \int_{a_0}^{a_1} \frac{{\rm d}a}{H(a)} \f]
- *  A lookup-table is used for reasons of speed.
+ *  A lookup-table is used for reasons of speed. mode selects whose timestep dilation applies:
+ *  0 for particle i, 1 for tree node i.
  */
-/*! OMP-safe variant of get_drift_factor — no static memo (the original's
- *  last_time0 / last_time1 / last_value race causes wrong values to be
- *  returned across threads when callers use different time0). Callers
- *  inside parallel regions (e.g. the SIDX drift refresh's per-tile
- *  bbox recompute, which needs a virtual at-time1 position per pool
- *  member) MUST use this entrypoint instead of get_drift_factor. */
-double get_drift_factor_omp_safe(integertime time0, integertime time1, int i, int mode)
-{
-    if(time0 == time1) return 0.0;
-    double dilation = return_timestep_dilation_factor(i, mode, P);
-    if(All.ComovingIntegrationOn == 0) {
-        return (time1 - time0) * All.Timebase_interval * dilation;
-    }
-    double a1 = logTimeBegin + time0 * All.Timebase_interval;
-    double a2 = logTimeBegin + time1 * All.Timebase_interval;
-    double rng = logTimeMax - logTimeBegin;
-    if(rng <= 0) return 0.0;
-    double u1 = (a1 - logTimeBegin) / rng * DRIFT_TABLE_LENGTH;
-    int i1 = (int) u1;
-    if(i1 >= DRIFT_TABLE_LENGTH) i1 = DRIFT_TABLE_LENGTH - 1;
-    double df1 = (i1 <= 1) ? u1 * DriftTable[0]
-                           : DriftTable[i1 - 1] + (DriftTable[i1] - DriftTable[i1 - 1]) * (u1 - i1);
-    double u2 = (a2 - logTimeBegin) / rng * DRIFT_TABLE_LENGTH;
-    int i2 = (int) u2;
-    if(i2 >= DRIFT_TABLE_LENGTH) i2 = DRIFT_TABLE_LENGTH - 1;
-    double df2 = (i2 <= 1) ? u2 * DriftTable[0]
-                           : DriftTable[i2 - 1] + (DriftTable[i2] - DriftTable[i2 - 1]) * (u2 - i2);
-    return (df2 - df1) * dilation;
-}
 
 double get_drift_factor(integertime time0, integertime time1, int i, int mode)
 {
-    double a1, a2, df1, df2, u1, u2;
-    int i1, i2;
-    static integertime last_time0 = -1, last_time1 = -1;
-    static double last_value;
-
-    if(All.ComovingIntegrationOn == 0)
-    {
-        return (time1 - time0) * All.Timebase_interval * return_timestep_dilation_factor(i, mode);
-    }
-    else
-    {
-        if(time0 == last_time0 && time1 == last_time1) {return last_value;}
-        /* note: will only be called for cosmological integration */
-        a1 = logTimeBegin + time0 * All.Timebase_interval;
-        a2 = logTimeBegin + time1 * All.Timebase_interval;
-        
-        if(logTimeMax > logTimeBegin)
-            u1 = (a1 - logTimeBegin) / (logTimeMax - logTimeBegin) * DRIFT_TABLE_LENGTH;
-        else
-            u1 = 0;
-        i1 = (int) u1;
-        if(i1 >= DRIFT_TABLE_LENGTH)
-            i1 = DRIFT_TABLE_LENGTH - 1;
-        
-        if(i1 <= 1)
-            df1 = u1 * DriftTable[0];
-        else
-            df1 = DriftTable[i1 - 1] + (DriftTable[i1] - DriftTable[i1 - 1]) * (u1 - i1);
-        
-        if(logTimeMax > logTimeBegin)
-            u2 = (a2 - logTimeBegin) / (logTimeMax - logTimeBegin) * DRIFT_TABLE_LENGTH;
-        else
-            u2 = 0;
-        i2 = (int) u2;
-        if(i2 >= DRIFT_TABLE_LENGTH)
-            i2 = DRIFT_TABLE_LENGTH - 1;
-        
-        if(i2 <= 1)
-            df2 = u2 * DriftTable[0];
-        else
-            df2 = DriftTable[i2 - 1] + (DriftTable[i2] - DriftTable[i2 - 1]) * (u2 - i2);
-        
-        last_time0 = time0;
-        last_time1 = time1;
-        last_value = (df2 - df1);
-        
-        return last_value * return_timestep_dilation_factor(i, mode);
-    }
+    double dilation = mode ? return_node_timestep_dilation_factor(i) : timestep_dilation_factor(i, P);
+    struct DriftKickTableView view = drift_kick_table_view_host();
+    return get_drift_factor_impl(time0, time1, dilation, &view);
 }
 
 
+/* The interval on the global clock, with no dilation: what a node's widening bound runs on. */
+double get_drift_factor_undilated(integertime time0, integertime time1)
+{
+    struct DriftKickTableView view = drift_kick_table_view_host();
+    return get_drift_factor_impl(time0, time1, 1.0, &view);
+}
+
 double get_gravkick_factor(integertime time0, integertime time1, int i, int mode)
 {
-  double a1, a2, df1, df2, u1, u2;
-  int i1, i2;
-  static integertime last_time0 = -1, last_time1 = -1;
-  static double last_value;
-
-    if(All.ComovingIntegrationOn == 0)
-    {
-        return (time1 - time0) * All.Timebase_interval * return_timestep_dilation_factor(i, mode);
-    }
-    else
-    {
-        
-        if(time0 == last_time0 && time1 == last_time1) {return last_value;}
-        
-        /* note: will only be called for cosmological integration */
-        
-        a1 = logTimeBegin + time0 * All.Timebase_interval;
-        a2 = logTimeBegin + time1 * All.Timebase_interval;
-        
-        if(logTimeMax > logTimeBegin)
-            u1 = (a1 - logTimeBegin) / (logTimeMax - logTimeBegin) * DRIFT_TABLE_LENGTH;
-        else
-            u1 = 0;
-        i1 = (int) u1;
-        if(i1 >= DRIFT_TABLE_LENGTH)
-            i1 = DRIFT_TABLE_LENGTH - 1;
-        
-        if(i1 <= 1)
-            df1 = u1 * GravKickTable[0];
-        else
-            df1 = GravKickTable[i1 - 1] + (GravKickTable[i1] - GravKickTable[i1 - 1]) * (u1 - i1);
-        
-        if(logTimeMax > logTimeBegin)
-            u2 = (a2 - logTimeBegin) / (logTimeMax - logTimeBegin) * DRIFT_TABLE_LENGTH;
-        else
-            u2 = 0;
-        i2 = (int) u2;
-        if(i2 >= DRIFT_TABLE_LENGTH)
-            i2 = DRIFT_TABLE_LENGTH - 1;
-        
-        if(i2 <= 1)
-            df2 = u2 * GravKickTable[0];
-        else
-            df2 = GravKickTable[i2 - 1] + (GravKickTable[i2] - GravKickTable[i2 - 1]) * (u2 - i2);
-        
-        last_time0 = time0;
-        last_time1 = time1;
-        
-        last_value = (df2 - df1);
-        
-        return last_value * return_timestep_dilation_factor(i, mode);
-    }
+    double dilation = mode ? return_node_timestep_dilation_factor(i) : timestep_dilation_factor(i, P);
+    struct DriftKickTableView view = drift_kick_table_view_host();
+    return get_gravkick_factor_impl(time0, time1, dilation, &view);
 }

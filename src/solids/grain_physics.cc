@@ -32,7 +32,7 @@ extern void grain_drag_evaluate(struct particle_data *, struct gas_cell_data *, 
 /* function to apply the drag on the grains from surrounding gas properties */
 void apply_grain_dragforce(void)
 {
-    CPU_Step[CPU_MISC] += measure_time();
+    cpu_charge(CPU_MISC, measure_time());
     PRINT_STATUS("Beginning particulate/grain/PIC force evaluation.");
 
     /* Gather only true active grains — non-grain actives are never processed by the
@@ -72,7 +72,7 @@ void apply_grain_dragforce(void)
     grain_backrx_calc(); /* assign the back-reaction force among neighbors [runner port] */
 #endif
     PRINT_STATUS(" ..particulate/grain/PIC force evaluation done.");
-    CPU_Step[CPU_DRAGFORCE] += measure_time();
+    cpu_charge(CPU_DRAGFORCE, measure_time());
 }
 
 
@@ -100,13 +100,13 @@ void apply_grain_dragforce(void)
 #ifdef GRAIN_COLLISIONS
 /* return_grain_cross_section_per_unit_mass / prob_of_grain_interaction /
    calculate_interact_kick were host-only functions with implicit global-P
-   access and GSL RNG. They have been moved to:
+   access and GSL RNG. They now live as:
      - solids/grain_helper_functions.h (return_grain_cross_section_per_unit_mass_P,
        prob_of_grain_interaction_tab)
      - sidm/sidm_helper_functions.h (calculate_interact_kick_rng)
-   as KOKKOS_INLINE_FUNCTION forms that thread particle_data and the
-   GeoFactorTable as explicit args and use the counter-based gpu_rng.
-   CPU callers pass `GeoFactorTable` directly; the B2 AGSForce GPU kernel
+   KOKKOS_INLINE_FUNCTION forms that thread particle_data and the
+   explicit args and use the counter-based gpu_rng.
+   The AGSForce GPU kernel
    passes a SharedSpace mirror. */
 #endif
 

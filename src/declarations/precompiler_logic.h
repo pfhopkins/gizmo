@@ -10,6 +10,20 @@
 #define EXPAND_PREPROCESSOR_(VAL)     DO_PREPROCESSOR_EXPAND_(VAL) /* checks for a NON-ZERO value of this parameter */
 #define CHECK_IF_PREPROCESSOR_HAS_NUMERICAL_VALUE_(VAL) !(EXPAND_PREPROCESSOR_(VAL) == 1) /* returns True if a non-zero int value of VAL is set */
 
+/* older spellings of renamed Config.sh flags that setups still use (or that are easy to type): accepted as aliases */
+#if defined(MERGESPLIT_HARDCODE_MAX_MASS) && defined(MERGE_SPLIT_HARDCODE_MAX_MASS) && !defined(MERGE_SPLIT_HARDCODE_MAX_MASS_FROM_OLDER_SPELLING)
+#error "Set only MERGE_SPLIT_HARDCODE_MAX_MASS (MERGESPLIT_HARDCODE_MAX_MASS is its older spelling)"
+#elif defined(MERGESPLIT_HARDCODE_MAX_MASS) && !defined(MERGE_SPLIT_HARDCODE_MAX_MASS)
+#define MERGE_SPLIT_HARDCODE_MAX_MASS MERGESPLIT_HARDCODE_MAX_MASS
+#define MERGE_SPLIT_HARDCODE_MAX_MASS_FROM_OLDER_SPELLING /* this file is included more than once per file: the alias above is ours, not a second user setting */
+#endif
+#if defined(MERGESPLIT_HARDCODE_MIN_MASS) && defined(MERGE_SPLIT_HARDCODE_MIN_MASS) && !defined(MERGE_SPLIT_HARDCODE_MIN_MASS_FROM_OLDER_SPELLING)
+#error "Set only MERGE_SPLIT_HARDCODE_MIN_MASS (MERGESPLIT_HARDCODE_MIN_MASS is its older spelling)"
+#elif defined(MERGESPLIT_HARDCODE_MIN_MASS) && !defined(MERGE_SPLIT_HARDCODE_MIN_MASS)
+#define MERGE_SPLIT_HARDCODE_MIN_MASS MERGESPLIT_HARDCODE_MIN_MASS
+#define MERGE_SPLIT_HARDCODE_MIN_MASS_FROM_OLDER_SPELLING /* this file is included more than once per file: the alias above is ours, not a second user setting */
+#endif
+
 /* set default slope limiters */
 #if !defined(SLOPE_LIMITER_TOLERANCE)
 #define SLOPE_LIMITER_TOLERANCE 1
@@ -21,6 +35,38 @@
 #define HYDRO_MESHLESS_FINITE_VOLUME /* only makes sense to use this modules with this 'backbone' of MFV here */
 #else
 #define HYDRO_MESHLESS_FINITE_MASS   /* otherwise default to MFM if nothing is specified */
+#endif
+#endif
+
+/* ----- general relativity (gr/gr.h): Lupi 2023 (GR hydro). The metric is prescribed (no self-gravity) ----- */
+#ifdef GENERAL_RELATIVITY
+#ifdef MAGNETIC
+#error "GENERAL_RELATIVITY is hydrodynamics only in this version: GR MHD is not available"
+#endif
+#if defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)
+#error "GENERAL_RELATIVITY does not work with the SPH solvers"
+#endif
+#ifndef GR_METRIC
+#define GR_METRIC (1)                 /* default: Kerr (Schwarzschild for GR_Spin=0) */
+#endif
+#if ((GENERAL_RELATIVITY != 0) && (GENERAL_RELATIVITY != 1)) || (GR_METRIC > 1)
+#error "GENERAL_RELATIVITY must be 0 (HLL) or 1 (HLLC), and GR_METRIC 0 (Minkowski), 1 (Kerr) or negative (tabulated)"
+#endif
+#ifndef SELFGRAVITY_OFF
+#define SELFGRAVITY_OFF               /* the metric is prescribed: no Newtonian self-gravity */
+#endif
+#if (GR_METRIC==1)
+#ifndef GR_METRIC_USE_BOYER_LINDQUIST
+#define GR_METRIC_USE_KERR_SCHILD    /* Kerr-Schild coordinates by default for a single black hole */
+#endif
+#endif
+#if (GR_METRIC>0)
+#ifndef PARTICLE_EXCISION
+#define PARTICLE_EXCISION             /* the cells inside GR_EXCISION_RADIUS horizon radii are removed */
+#endif
+#ifndef GR_EXCISION_RADIUS
+#define GR_EXCISION_RADIUS (1.05)     /* in units of the horizon radius */
+#endif
 #endif
 #endif
 
@@ -36,10 +82,6 @@
 /* determine whether the mesh is adaptive via splitting/merging (refinement) or 'frozen' to the initial number of elements */
 #if !defined(PREVENT_PARTICLE_MERGE_SPLIT) && (HYDRO_FIX_MESH_MOTION<5)
 #define PREVENT_PARTICLE_MERGE_SPLIT  /* particle merging/splitting doesn't make sense with frozen grids */
-#endif
-
-#ifdef PARTICLE_MERGE_SPLIT_EVERY_TIMESTEP
-#define MAINTAIN_TREE_IN_REARRANGE
 #endif
 
 #if (defined(HYDRO_DENSITY_SPH) || defined(HYDRO_PRESSURE_SPH)) && !defined(HYDRO_SPH)
@@ -65,7 +107,7 @@
 #endif
 
 #if defined(EOS_DAMAGE_POROSITY)
-/* Phase 17e: damage + porosity bitfield (bit 0 Grady-Kipp, bit 1 Drucker-Prager, bit 2 P-alpha Jutzi) auto-implies elastic+Tillotson machinery */
+/* damage + porosity bitfield (bit 0 fracture damage, bit 1 pressure-dependent strength, bit 2 P-alpha Jutzi) auto-implies elastic+Tillotson machinery */
 #ifndef EOS_TILLOTSON
 #define EOS_TILLOTSON
 #endif
@@ -74,8 +116,17 @@
 #endif
 #endif
 
-#if defined(PLANET_HEATING)
-/* Phase 17f: radiogenic + accretional heating; solid material required */
+#if defined(EOS_ELASTIC_MELT) && !defined(EOS_ELASTIC)
+#define EOS_ELASTIC /* thermal softening (melt) is a property of the elastic solids */
+#endif
+/* a solid strength that depends on the evolving state (pressure-dependent rock strength, EOS_DAMAGE_POROSITY model 2; thermal softening,
+   EOS_ELASTIC_MELT): the deviatoric stress is projected onto it after every accepted equation-of-state refresh (refresh_eos_and_project) */
+#if defined(EOS_ELASTIC) && ((defined(EOS_DAMAGE_POROSITY) && ((EOS_DAMAGE_POROSITY) & 2)) || defined(EOS_ELASTIC_MELT))
+#define ELASTIC_STATE_DEPENDENT_STRENGTH
+#endif
+
+#if defined(COOL_PLANET_HEATING)
+/* radiogenic + accretional heating; solid material required */
 #ifndef EOS_TILLOTSON
 #define EOS_TILLOTSON
 #endif
@@ -111,6 +162,17 @@
 #define NUCLEAR_NETWORK_NSPECIES 13
 #endif
 #define NUM_NUCLEAR_SPECIES NUCLEAR_NETWORK_NSPECIES
+#if (NUCLEAR_NETWORK_SOLVER == 2)
+#error "NUCLEAR_NETWORK_SOLVER=2 is a stub that does no burning (nuclear/nuclear_torch.cc marks where an external network can be connected): use 0 (built-in) or 1 (SkyNet)"
+#elif (NUCLEAR_NETWORK_SOLVER != 0) && (NUCLEAR_NETWORK_SOLVER != 1)
+#error "NUCLEAR_NETWORK_SOLVER must be 0 (built-in network) or 1 (SkyNet)"
+#endif
+#if (NUCLEAR_NETWORK_NSPECIES != 13)
+#error "NUCLEAR_NETWORK_NSPECIES must be 13: both solvers use the 13-species table"
+#endif
+#if (NUCLEAR_NETWORK_SOLVER == 1) && (defined(NUCLEAR_NETWORK_NSE_TABLE) || defined(NUCLEAR_NETWORK_NEUTRINOS))
+#error "NUCLEAR_NETWORK_NSE_TABLE and NUCLEAR_NETWORK_NEUTRINOS work with the built-in network only, not with SkyNet"
+#endif
 #ifdef NUCLEAR_NETWORK_NEUTRINOS
 #ifndef RADTRANSFER
 #define RADTRANSFER  /* neutrino transport requires RT framework */
@@ -151,6 +213,9 @@
 #define CBE_INTEGRATOR_PARTICLETYPES 2 /* Particle types carrying a CBE moment distribution (bitmask over Type; default type = 1 */
 #endif
 #define CBE_INTEGRATOR_DOES_TYPE(t) (((1<<(t)) & (CBE_INTEGRATOR_PARTICLETYPES)) != 0) /* macro for utility purposes */
+#if defined(CBE_INTEGRATOR_WITHGRADIENTS) && !defined(DM_SIDM)
+#define CBE_NEIGHBOUR_CORRIDOR /* CBEGrad's two passes and AGSForce share one ghost import and one neighbour list per subgroup (sidm/cbe_integrator_gradients.cc); SIDM types never carry CBE, so a DM_SIDM build keeps the separate searches */
+#endif
 /* CBE collision operators: each can be given a different numerical code to check against in the subroutines employing them */
 #define CBE_COLLISION_MODEL_BGK_ISOTROPIC 1 /* isotropic elastic hard-sphere relaxation to Maxwellian (BGK) */
 #ifdef CBE_INTEGRATOR_COLLISIONS
@@ -198,7 +263,7 @@
 #define CBE_PAIRING_COST            CBE_COST_TRACE_W2 /* harness §4.4 production default (flipped) */
 #endif
 #ifndef CBE_PAIRING_USE_FREE_SLOT
-#define CBE_PAIRING_USE_FREE_SLOT   1                 /* harness §4.4 production default (flipped in C6c from C6b temp 0) */
+#define CBE_PAIRING_USE_FREE_SLOT   1                 /* production default */
 #endif
 #ifndef CBE_PAIRING_ASSIGN
 #define CBE_PAIRING_ASSIGN          CBE_ASSIGN_GREEDY /* harness §4.1 + Phil */
@@ -231,11 +296,33 @@
 #if !defined(ADAPTIVE_GRAVSOFT_FORGAS)
 #define ADAPTIVE_GRAVSOFT_FORGAS            /*! default choice is adaptive force softening for gas, but not stars [since ambiguously defined] */
 #endif
-#define ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING /* comment out to revert to behavior of taking 'greater' softening in pairwise kernel interactions with adaptive softenings enabled. really only needed currently for this particular AGS model given how it computes zeta terms (could be made optional with one more loop for those as well) */
+/* Where the non-gas adaptive-softening correction 'zeta' is summed (gas sums its own in the hydro gradients). With the
+   forces of a pair inside the softening symmetrized by averaging, the sum needs only the element's own softening, so the
+   softening (density) loop can take it; taking the larger softening needs both converged softenings, which the force
+   loop that CBE / fuzzy DM / SIDM already run over these elements has. Without such a loop, averaging is used. */
+#if defined(ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING)
+#define AGS_ZETA_IN_DENSITY
+#elif defined(CBE_INTEGRATOR) || defined(DM_FUZZY) || defined(DM_SIDM)
+#define AGS_ZETA_IN_FORCE
+#else
+#define AGS_ZETA_IN_DENSITY
+#define ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING /* symmetrize pairs inside the softening by averaging, instead of taking the larger softening */
+#endif
 #endif
 
 #if defined(COOL_GRACKLE) && !defined(COOLING)
 #define COOLING
+#endif
+/* a chemistry library that tracks species hands each cell's result to the shared cache (store_solved_chemistry in cell_data.h), which is
+   where every other module reads it: the species fractions, and for molecular networks the H2 fraction. A new library defines these two */
+#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 1))
+#define EXTERNAL_CHEMISTRY_REPORTS_SPECIES
+#endif
+#if defined(CHIMES) || (defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2))
+#define EXTERNAL_CHEMISTRY_REPORTS_H2
+#endif
+#if defined(COOL_GRACKLE) && (COOL_GRACKLE_CHEMISTRY >= 2)
+#define EOS_CHEMISTRY_PROVIDES_GAMMA /* the chemistry library evolves the molecules and stores the adiabatic index of the state it solved, and the equation of state uses it */
 #endif
 
 
@@ -250,13 +337,6 @@
 #define METALS                              /*! follow metals as passive scalars, use in cooling, etc */
 #define TURB_DIFF_METALS                    /*! explicit sub-grid diffusivity for metals/passive scalars */
 #define TURB_DIFF_METALS_LOWORDER           /*! memory-saving custom mod */
-#define STOP_WHEN_BELOW_MINTIMESTEP         /*! this is general good practice */
-#if !defined(MULTIPLEDOMAINS)
-#define MULTIPLEDOMAINS 32                  /*! slightly closer to our usual default, but users should feel free to adjust */
-#endif
-#if !defined(DOMAIN_LIGHTWEIGHT_REPARTITION)
-#define DOMAIN_LIGHTWEIGHT_REPARTITION      /*! enable lightweight domain repartition that reuses the top tree between full decompositions */
-#endif
 #define GALSF_FB_MECHANICAL                 /*! top-level switch for mechanical feedback modules */
 #define GALSF_FB_FIRE_STELLAREVOLUTION (FIRE_PHYSICS_DEFAULTS) /*! turns on default FIRE processes+lookup tables including gas return, SNe, R-process, etc. this carries a number matching the defaults set you choose */
 #if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID))
@@ -269,7 +349,9 @@
 #define GALSF_FB_FIRE_RT_LOCALRP            /*! turn on local radiation pressure coupling to gas - account for local multiple-scattering and isotropic local absorption */
 #define GALSF_FB_FIRE_RT_LONGRANGE          /*! continuous acceleration from starlight (uses luminosity tree) to propagate FIRE RT */
 #endif
-#define GALSF_FB_FIRE_AGE_TRACERS 16        /*! tracks a set of passive scalars corresponding to stellar ages for chemical evolution model postprocessing */
+#if !defined(GALSF_FB_FIRE_AGE_TRACERS)
+#define GALSF_FB_FIRE_AGE_TRACERS 16        /*! enrichment-age-tracer model, tracks a set of passive scalars corresponding to stellar ages for modeling metal enrichment in postprocessing */
+#endif
 
 #if !defined(ADAPTIVE_GRAVSOFT_FORGAS)
 #define ADAPTIVE_GRAVSOFT_FORGAS            /*! default choice is adaptive force softening for gas, but not stars [since ambiguously defined] */
@@ -281,9 +363,13 @@
 #endif
 
 #if (FIRE_PHYSICS_DEFAULTS == 3)
+#if !defined(CHIMES) && !defined(COOL_GRACKLE) /* CHIMES and Grackle replace the default network this model belongs to: its molecules would not match the composition they cache */
 #define COOL_MOLECFRAC_NONEQM
+#endif
 #define OUTPUT_MOLECULAR_FRACTION
+#if !defined(CHIMES) /* the net cooling rate it writes is a query of the in-code network, which CHIMES replaces */
 #define OUTPUT_COOLRATE
+#endif
 #if !(defined(RT_OTVET) || defined(RT_FLUXLIMITEDDIFFUSION) || defined(RT_M1) || defined(RT_LOCALRAYGRID))
 #define RT_USE_GRAVTREE_SAVE_RAD_FLUX  /* LEBRON-style gravtree flux save; mutex with explicit RT solvers (same reasoning as the GALSF_FB_FIRE_RT_* / SINK_*_HEATING blocks) */
 #endif
@@ -292,6 +378,9 @@
 #define ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT (0.1/UNIT_LENGTH_IN_KPC)
 #define GALSF_SFR_IMF_SAMPLING /* use the IMF-sampling discrete number of O-star scheme, no penalty at low mass-res */
 #define FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT (1) /* ramp the SNe rate and massive stellar feedback fraction of total mass (essentially L/M) at low metallicities, leaves no dwarf stars below [Z/H]<-7 or so ramping down to -5 */
+#if !defined(ADAPTIVE_TREEFORCE_UPDATE)
+#define ADAPTIVE_TREEFORCE_UPDATE (0.0625) /* re-walk the tree for a particle's gravity only once per this fraction of its dynamical time, extrapolating with the jerk in between */
+#endif
 #endif // defaults = 3
 
 #if defined(FIRE_MHD)
@@ -388,6 +477,18 @@
 
 #endif // FIRE_PHYSICS_DEFAULTS clauses
 
+/* Lightweight domain repartition rebalances the particle load while reusing the
+   existing top-level tree, and is used whenever a full decomposition was not
+   actually requested.  It is the default for every configuration: a full
+   decomposition rewrites the particle arrays wholesale, which is far more
+   expensive than the rebalance it performs, and on an accelerator it also
+   discards the residency of everything that reads those arrays afterwards.
+   Full decomposition still runs whenever one is required.  Set
+   DOMAIN_NO_LIGHTWEIGHT_REPARTITION to force a full decomposition every time. */
+#if !defined(DOMAIN_LIGHTWEIGHT_REPARTITION) && !defined(DOMAIN_NO_LIGHTWEIGHT_REPARTITION)
+#define DOMAIN_LIGHTWEIGHT_REPARTITION
+#endif
+
 /* SINK_COMPTON_HEATING shares the per-sink angle-weighted luminosity tree
  * infrastructure (mass_sinklumwt_forradfb, NODE::sink_lum / sink_lum_grad,
  * pseudo-node aggregation) with SINK_PHOTONMOMENTUM — the Compton incident
@@ -397,7 +498,7 @@
  * disable-able at runtime via the All.PhotonMomentum_Coupled_Fraction
  * parameter, so a Compton-only physics setup is still expressible. Placed
  * OUTSIDE the FIRE_PHYSICS_DEFAULTS clauses block so it fires for any Config
- * that explicitly enables SINK_COMPTON_HEATING. Phase D 2026-05-21. */
+ * that explicitly enables SINK_COMPTON_HEATING. */
 #if defined(SINK_COMPTON_HEATING) && !defined(SINK_PHOTONMOMENTUM)
 #define SINK_PHOTONMOMENTUM
 #endif
@@ -420,7 +521,7 @@
 #define CRFLUID_DIFFUSION_MODEL 0
 #endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
-#define GAMMA_COSMICRAY(k) ((4.0+gamma_eos_of_crs_in_bin(k))/3.0)
+#define GAMMA_COSMICRAY(k) (gamma_eos_of_crs_in_bin(k)) /*! adiabatic index of the CRs in bin k: 4/3 relativistic to 5/3 non-relativistic */
 #if (CRFLUID_EVOLVE_SPECTRUM == 2)
 #define N_CR_PARTICLE_BINS 70       /*<! set default bin number here -- needs to match hard-coded list in function 'CR_spectrum_define_bins', for now> */
 #define N_CR_PARTICLE_SPECIES 8     /*<! total number of CR species to be evolved. must be set here because of references below*/
@@ -494,19 +595,21 @@
 #ifdef SINGLE_STAR_STARFORGE_DEFAULTS /* bunch of options -NOT- strictly required here, but this is a temporary convenience block */
 #define INPUT_POSITIONS_IN_DOUBLE
 #define OUTPUT_POTENTIAL
-#ifndef SINGLE_STAR_AND_SSP_HYBRID_MODEL
+#if !defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL) && !defined(DISABLE_GRADUAL_SNAPSHOT_RESTART)
 #define IO_GRADUAL_SNAPSHOT_RESTART
 #endif
 #ifndef IO_SINKS_ONLY_SNAPSHOT_FREQUENCY
 #define IO_SINKS_ONLY_SNAPSHOT_FREQUENCY 0 /* Determines the number of snapshots with reduced data (stars only) per full snapshots (gas+stars), e.g., setting it to 2 means 2/3 of the snapshots will be reduced, 1/3 will have full data. Setting it to 0 disables it.  */
 #endif
 #define SINGLE_STAR_SINK_DYNAMICS
-#if !defined(PMGRID) && !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) && !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
+#if !defined(PMGRID) && !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) && !defined(USE_TIMESTEP_DILATION_FOR_ZOOMS) && !defined(DISABLE_HERMITE_INTEGRATION)
 #define HERMITE_INTEGRATION 32 // bitflag for which particles to do 4th-order Hermite integration
 #endif
 #define ADAPTIVE_GRAVSOFT_FORGAS
 #define GRAVITY_ACCURATE_FEWBODY_INTEGRATION
-#define SINGLE_STAR_TIMESTEPPING 0
+#ifndef SINGLE_STAR_TIMESTEPPING
+#define SINGLE_STAR_TIMESTEPPING 0 /* a run may set 1 or 2 in Config.sh to super-timestep hard binaries */
+#endif
 #define SINGLE_STAR_ACCRETION 12
 #define SINGLE_STAR_SINK_FORMATION (0+1+2+4+8+16+32+64+2048) // 0=density threshold, 1=virial criterion, 2=convergent flow, 4=local extremum, 8=no sink in kernel, 16=not falling into sink, 32=hill (tidal) criterion, 64=Jeans criterion, 128=converging flow along all principle axes, 256=self-shielding/molecular, 512=multi-free-fall (smooth dependence on virial), 1024=numerical escape if too dense, 2048=virial is time-averaged
 #ifndef SINGLE_STAR_DIRECT_GRAVITY_RADIUS
@@ -515,11 +618,12 @@
 #ifndef ADAPTIVE_TREEFORCE_UPDATE
 #define ADAPTIVE_TREEFORCE_UPDATE (0.0625) // optimization
 #endif
-#if !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT)
+#if !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && !defined(FIRE_SUPERLAGRANGIAN_JEANS_REFINEMENT) && !defined(OUTPUT_ADDITIONAL_RUNINFO) && !defined(IO_SUPPRESS_TIMEBIN_STDOUT)
 #define IO_SUPPRESS_TIMEBIN_STDOUT 16 // only prints outputs to log file if the highest active timebin index is within n of the highest timebin (dt_bin=2^(-N)*dt_bin,max)
 #endif
 #define OUTPUT_SINK_ACCRETION_HIST // save accretion histories
 #define OUTPUT_SINK_FORMATION_PROPS // save at-formation properties of sink particles
+#define INPUT_READ_SINKPROPS // read sink properties (ProtoStellarStage, ZAMS_Mass, ...) back from the IC or snapshot. Without this a star written as main-sequence comes back as a protostar and has to re-evolve, so everything gated on the main-sequence stage -- winds, and the channel the spawning uses -- is silently dead for the first part of the run
 #if ( defined(STARFORGE_GMC_TURBINIT) || defined(STARFORGE_FILAMENT_TURBINIT) ) // these flags should be given numerical values equal to the desired virial parameter
 #define TURB_DRIVING
 #define GRAVITY_ANALYTIC
@@ -541,6 +645,27 @@
 #define TURB_DIFF_METALS_LOWORDER
 #endif
 #ifdef SINGLE_STAR_FB_RAD
+#define SINGLE_STAR_RT_DEFAULTS
+#define RT_OPTICAL_NIR
+#define RT_NUV
+#define RT_PHOTOELECTRIC
+#ifndef RT_CHEM_PHOTOION
+#define RT_CHEM_PHOTOION 1
+#endif
+#define RT_INFRARED
+#if !defined(RT_ISRF_BACKGROUND) && !defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
+#define RT_ISRF_BACKGROUND
+#endif
+#if defined(RT_INFRARED)
+#define RT_REINJECT_ACCRETED_PHOTONS // need to reinject any photons that are removed from the simulation by the accretion algorithm; particularly important at small RSOL and high optical depths
+#endif
+#endif
+
+/* The RT transport settings shared by the STARFORGE radiative modules, named so a problem can
+   ask for the solver defaults without also pulling in the full radiative-feedback band set --
+   the HII_region tests do exactly that. SINGLE_STAR_FB_RAD defines it above, so what that flag
+   produces is unchanged. */
+#ifdef SINGLE_STAR_RT_DEFAULTS
 #define RT_M1
 #define RT_COMOVING
 #ifndef OUTPUT_RT_RAD_FLUX
@@ -557,26 +682,16 @@
 #endif
 #define RT_REPROCESS_INJECTED_PHOTONS
 #define RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION
-#define RT_OPTICAL_NIR
-#define RT_NUV
-#define RT_PHOTOELECTRIC
-#ifndef RT_CHEM_PHOTOION
-#define RT_CHEM_PHOTOION 1
-#endif
-#define RT_INFRARED
-#if !defined(RT_ISRF_BACKGROUND) && !defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
-#define RT_ISRF_BACKGROUND
-#endif
-#if defined(RT_INFRARED)
-#define RT_REINJECT_ACCRETED_PHOTONS // need to reinject any photons that are removed from the simulation by the accretion algorithm; particularly important at small RSOL and high optical depths
-#endif
-#endif
-#if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY) && !defined(RT_INFRARED) && !defined(NOGRAVITY))
+#endif // closes SINGLE_STAR_RT_DEFAULTS
+
+#if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY) && !defined(RT_INFRARED) && !defined(SELFGRAVITY_OFF)) /* the column densities come from the gravity tree walk */
 #define RT_USE_TREECOL_FOR_NH 6 /* This gives a better approximation for column density than the usual scale-length estimator, but is overkill for typical 1e-3msun-resolving simulations that only marginally resolve the opacity limit. Enable for high (<1e-5msun) resolution sims */
 #endif
 #ifdef COOLING
 #define SIMPLE_STEADYSTATE_CHEMISTRY
+#if !defined(CHIMES) && !defined(COOL_GRACKLE) /* not compatible with CHIMES or Grackle, which replace the default network this model belongs to */
 #define COOL_MOLECFRAC_NONEQM
+#endif
 #define EOS_SUBSTELLAR_ISM
 #define OUTPUT_MOLECULAR_FRACTION
 #if defined(MAGNETIC) && !defined(CONDUCTION) && !defined(VISCOSITY) // if we have cooling and magnetic fields, enable conduction + viscosity
@@ -601,6 +716,16 @@
 #endif
 #endif
 #endif // closes SINGLE_STAR_STARFORGE_DEFAULTS settings
+
+/* starforge names this INPUT_READ_TEMPERATURE; we already had the same capability as
+   INPUT_READ_EOSTEMP. Alias them rather than renaming either, so a Config.sh written against
+   either name works and no existing use changes. */
+#if defined(INPUT_READ_TEMPERATURE) && !defined(INPUT_READ_EOSTEMP)
+#define INPUT_READ_EOSTEMP
+#endif
+#if defined(INPUT_READ_EOSTEMP) && !defined(INPUT_READ_TEMPERATURE)
+#define INPUT_READ_TEMPERATURE
+#endif
 
 
 #ifdef SINGLE_STAR_SINK_DYNAMICS
@@ -647,6 +772,19 @@
 
 #if defined(SINGLE_STAR_FB_JETS) || ((defined(SINGLE_STAR_FB_WINDS) || defined(SINGLE_STAR_FB_SNE)) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION))
 #define SINK_WIND_SPAWN (2) // leverage the BHFB model already developed within the FIRE-BHs framework. gives accurate launching of arbitrarily-structured jets.
+/* Retirement criteria for spawned outflow cells, default-on for the STARFORGE protostellar spawning
+   model they were built and tested against. Both act ONLY on a spawned cell, never on ordinary
+   de-refinement. Keyed on the protostellar model rather than on the feature macros alone, so
+   black-hole and alpha-disk spawning, which share this machinery but have not been priced against
+   these criteria, keep the previous behaviour unless asked for explicitly. */
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+#if !defined(SINK_SPAWN_MERGE_ANY_NEIGHBOR) && !defined(SINK_SPAWN_NO_MERGE) && !defined(SINK_SPAWN_MERGE_WHEN_AMBIENT)
+#define SINK_SPAWN_MERGE_WHEN_AMBIENT
+#endif
+#if !defined(MERGE_SPLIT_ALLOW_KINETIC_DISSIPATION) && !defined(MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION)
+#define MERGE_SPLIT_LIMIT_KINETIC_DISSIPATION
+#endif
+#endif
 #if !defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
 #define MAINTAIN_TREE_IN_REARRANGE // don't rebuild the domains/tree every time a particle is spawned - salvage the existing one by redirecting pointers as needed
 #endif
@@ -698,13 +836,16 @@
 #if !defined(GRAVITY_HYBRID_OPENING_CRIT)
 #define GRAVITY_HYBRID_OPENING_CRIT // use both Barnes-Hut + relative tree opening criterion
 #endif
-#if !defined(STOP_WHEN_BELOW_MINTIMESTEP)
-#define STOP_WHEN_BELOW_MINTIMESTEP // stop when below min timestep to prevent bad timestepping
-#endif
 #define TIDAL_TIMESTEP_CRITERION // use tidal tensor timestep criterion
 #endif
 #ifdef HERMITE_INTEGRATION
 #define COMPUTE_JERK_IN_GRAVTREE /* needs to be computed in order to do the Hermite integration */
+#if !(defined(SINGLE_STAR_DIRECT_GRAVITY) && ((HERMITE_INTEGRATION) == 32))
+#define HERMITE_FOREIGN_SOURCE_TABLE /* Hermite passes take a foreign Hermite-type leaf at its owner's predicted state (gravtree.cc). Not needed when Hermite covers only sinks and their mutual gravity is the direct sum, which the tree never evaluates */
+#endif
+#if defined(SINK_WIND_SPAWN) && !defined(MAINTAIN_TREE_IN_REARRANGE)
+#define MAINTAIN_TREE_IN_REARRANGE /* spawning winds is the one thing that re-sequences the particles while the tree is still standing, and the Hermite pass walks that tree after the source terms have run, deliberately skipping the rebuild they asked for.  Together they need a tree whose links are repaired as particles move rather than one waiting to be rebuilt.  Every other caller re-sequences either inside a decomposition or immediately before a build, so this asks nothing of a run that does not spawn. */
+#endif
 #ifndef TIDAL_TIMESTEP_CRITERION
 #define TIDAL_TIMESTEP_CRITERION // use tidal tensor timestep criterion -- otherwise won't effectively leverage the Hermite integrator timesteps
 #endif
@@ -727,9 +868,12 @@
 #endif
 
 
-#ifdef ADAPTIVE_TREEFORCE_UPDATE // instead of going into the tree every timestep, only update gravity with a frequency set by this fraction of dynamical timescale (default for gas only)
+#ifdef ADAPTIVE_TREEFORCE_UPDATE // instead of going into the tree every timestep, only update gravity with a frequency set by this fraction of dynamical timescale (every type; single-star sinks always update)
 #ifndef TIDAL_TIMESTEP_CRITERION
 #define TIDAL_TIMESTEP_CRITERION // need this to estimate the dynamical time
+#endif
+#ifndef COMPUTE_JERK_IN_GRAVTREE
+#define COMPUTE_JERK_IN_GRAVTREE // the steps between tree forces extrapolate the acceleration with the jerk
 #endif
 #endif
 
@@ -740,13 +884,6 @@
 #endif
 #endif
 
-
-#ifdef MHD_CONSTRAINED_GRADIENT
-/* make sure mid-point gradient calculation for cleaning terms is enabled */
-#ifndef MHD_CONSTRAINED_GRADIENT_MIDPOINT
-#define MHD_CONSTRAINED_GRADIENT_MIDPOINT
-#endif
-#endif
 
 /* MHD_BATTERY_MECHANISMS: in-situ EMF generation. Bitfield, see Template_Config.sh.
    bit 0 (=1) Biermann, bit 1 (=2) radiative-ionization, bit 2 (=4) dust TVA, bit 3 (=8) dust-explicit. */
@@ -814,34 +951,10 @@
 #define GIZMO_TRACK_ELECTRON_STATE
 #endif
 
-/* POST_COOLING_DEVICE_EOS_SUPPORTED — narrow compile-time gate for the
-   post-cooling-kernel set_eos_pressure call site (audit-E1 follow-up, 2026-05-20).
-   When defined: the device post-cooling kernel calls set_eos_pressure_impl on the
-   compact arrays, and the host scatter loop does NOT call set_eos_pressure.
-   When undefined: the device post-cooling kernel skips set_eos_pressure, and the
-   host scatter loop calls set_eos_pressure on the global P/CellP arrays (current
-   behavior, unchanged).
 
-   Builds that use host-only branches inside set_eos_pressure_impl must keep
-   the host path (gate undefined). Specifically:
-     EOS_HELMHOLTZ  -- calls eos_compute()         (host-only table lookup)
-     EOS_TILLOTSON  -- calls calculate_tillotson_eos() (inline but not GPU-marked)
-     EOS_ANEOS      -- calls aneos_compute()       (host-only table lookup)
-     HYDRO_GENERATE_TARGET_MESH -- calls return_user_desired_target_pressure/density
-                                   (host-only refinement helpers)
-
-   NOTHING ELSE in the post-cooling kernel keys off this macro — dust, molecfrac,
-   DelayTimeHII have their own independent gates (GALSF_ISMDUSTCHEM_MODEL,
-   COOL_MOLECFRAC_NONEQM, GALSF_FB_FIRE_RT_HIIHEATING).
-
-   HYDRO_MULTIFLUID_DM is intentionally NOT in this disable set: its
-   set_eos_pressure_impl early return calls set_dark_eos_pressure which is
-   KOKKOS_INLINE_FUNCTION (sidm/dm_fluid_functions.h), so the device kernel
-   path is fully supported under DM builds. */
-#if !defined(EOS_HELMHOLTZ) && !defined(EOS_TILLOTSON) && !defined(EOS_ANEOS) && !defined(HYDRO_GENERATE_TARGET_MESH)
-#define POST_COOLING_DEVICE_EOS_SUPPORTED
+#if defined(MHD_MODIFIED_GRADIENT_RELATIVE_FIELD_WEIGHT) && !defined(MHD_MODIFIED_GRADIENT)
+#error "MHD_MODIFIED_GRADIENT_RELATIVE_FIELD_WEIGHT selects the face weighting of the MHD_MODIFIED_GRADIENT solve: enable MHD_MODIFIED_GRADIENT as well"
 #endif
-
 #ifdef MHD_MODIFIED_GRADIENT
 #ifndef MAGNETIC
 #define MAGNETIC
@@ -880,6 +993,38 @@
 #endif
 #endif
 
+/* One name for "the tree carries sink velocity as well as sink position". Every site below is
+   already inside #ifdef SINK_CALC_DISTANCES, so that conjunct is what the name adds rather than
+   a narrowing. Tested here because this is past the last place SINK_CALC_DISTANCES can be set
+   (the GRAVITY_ANALYTIC block just above). */
+#if defined(SINK_CALC_DISTANCES) && (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES) || defined(SPECIAL_POINT_MOTION))
+#define SINK_NODE_MOTION_TRACKED
+#endif
+
+
+#ifdef SINGLE_STAR_DIRECT_GRAVITY /* exact O(N_star^2) star-star gravity, replacing the tree for those pairs */
+#if !defined(SINK_CALC_DISTANCES)
+#define SINK_CALC_DISTANCES /* the tree's node-level sink_mass is what tells the walk which nodes to drop for star targets */
+#endif
+#if defined(SINGLE_STAR_FIND_BINARIES)
+/* SINGLE_STAR_FIND_BINARIES identifies a binary companion during the tree walk, from the very
+   star-star node interactions this flag removes, and the direct sum does not reconstruct it.
+   Silently losing binary detection would change the integration, so refuse the combination. */
+#error "SINGLE_STAR_DIRECT_GRAVITY is incompatible with SINGLE_STAR_FIND_BINARIES (and hence with SINGLE_STAR_TIMESTEPPING > 0): the binary search reads the star-star tree interactions that direct summation removes. Use one or the other."
+#endif
+#endif
+
+
+/* Drift and kick the sink node moments between rebuilds, as the main moments already are. Requires
+   sink_vel to exist to drift with, hence the condition below -- which must be tested here, after every
+   site that can turn SINK_CALC_DISTANCES on (the last is the GRAVITY_ANALYTIC block just above).
+   SINGLE_STAR_DIRECT_GRAVITY is in the list because it subtracts the sink monopole from mixed nodes and
+   so needs sink_pos on the same clock as u.d.s; it can be set without SINGLE_STAR_TIMESTEPPING, and
+   where it is, the sink_vel declaration and the moment sums that fill it widen to match this macro. */
+#if defined(SINK_CALC_DISTANCES) && (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES) || defined(SPECIAL_POINT_MOTION) || defined(SINGLE_STAR_DIRECT_GRAVITY))
+#define SINK_NODE_MOTION_TRACKED
+#endif
+
 
 
 #if defined(GRAIN_FLUID) || defined(HYDRO_MULTIFLUID_DUST_DRAG) || defined(HYDRO_MULTIFLUID_IONNEUTRAL)
@@ -905,13 +1050,13 @@
 
 
 #if defined(COOL_MOLECFRAC)
-#if (COOL_MOLECFRAC == 6) && !defined(COOL_MOLECFRAC_NONEQM)
+#if (COOL_MOLECFRAC == 6) && !defined(COOL_MOLECFRAC_NONEQM) && !defined(CHIMES) && !defined(COOL_GRACKLE)
 #define COOL_MOLECFRAC_NONEQM // estimate molecular fractions for thermochemistry+cooling with explicitly-evolved non-equilibirum H2 formation+destruction with clumping and self-shielding (Hopkins et al arXiv:2203.00040)
 #endif
 #endif
 
 
-#if defined(EOS_SUBSTELLAR_ISM) || defined(COOL_MOLECFRAC_NONEQM)
+#if defined(EOS_SUBSTELLAR_ISM) || defined(COOL_MOLECFRAC_NONEQM) || defined(EOS_CHEMISTRY_PROVIDES_GAMMA)
 #define EOS_GAMMA_VARIABLE
 #endif
 
@@ -920,6 +1065,11 @@
 #ifndef EOS_GENERAL
 #define EOS_GENERAL /*! needs to be on for this to work */
 #endif
+#endif
+/* GR assumes an ideal gas with the constant adiabatic index GAMMA_DEFAULT (EOS_GAMMA) everywhere: inversion (h = 1 + Gamma u), pressure,
+   sound speed, Riemann solvers and the drift re-inversion */
+#if defined(GENERAL_RELATIVITY) && defined(EOS_GENERAL)
+#error "GENERAL_RELATIVITY assumes an ideal gas with a constant adiabatic index (EOS_GAMMA): it does not work with the general equations of state (EOS_GENERAL)"
 #endif
 #define GAMMA_DEFAULT (EOS_GAMMA)
 
@@ -934,7 +1084,7 @@
 #endif
 
 
-#ifndef  GALSF_GENERATIONS
+#if defined(GALSF) && !defined(GALSF_GENERATIONS)
 #define  GALSF_GENERATIONS     1    /*!< Number of star particles that may be created per gas particle */
 #endif
 
@@ -952,13 +1102,13 @@
 #define CRFLUID_REDUCED_C_CODE(k) (return_CRbin_M1speed(k)) // allow for bin-to-bin variations in RSOL
 
 
+#if defined(FOF) || defined(SUBFIND) /* the group finders are the only users of the link types */
 #ifndef FOF_PRIMARY_LINK_TYPES
 #define FOF_PRIMARY_LINK_TYPES 2
 #endif
-
-
 #ifndef FOF_SECONDARY_LINK_TYPES
 #define FOF_SECONDARY_LINK_TYPES 0
+#endif
 #endif
 
 
@@ -972,7 +1122,27 @@
 #define COOL_LOWTEMP_THIN_ONLY // don't want to double-count trapping of radiation if we're doing it self-consistently
 #endif
 
+/* the thermodynamics follows gas into the optically thick regime (cooling not restricted to optically thin gas, the infrared
+   radiation that traps it, or a barotropic equation of state), so a collapsing core stalls at the opacity limit: sink formation
+   and sink capture both ask this one question (after every block above that can switch on one of its inputs) */
+#if (defined(COOLING) && !defined(COOL_LOWTEMP_THIN_ONLY)) || defined(RT_INFRARED) || defined(EOS_GMC_BAROTROPIC)
+#define SINK_OPACITY_LIMIT_THERMODYNAMICS
+#endif
 
+
+
+#if defined(CHIMES_HII_REGIONS) && !defined(GALSF_FB_FIRE_RT_HIIHEATING)
+#define GALSF_FB_FIRE_RT_HIIHEATING // must be on, this module uses the same code
+#endif
+#if defined(CHIMES) && defined(GALSF_FB_FIRE_RT_HIIHEATING) && !defined(CHIMES_HII_REGIONS)
+#define CHIMES_HII_REGIONS // with CHIMES, the HII-region heating acts through CHIMES (the default model assumes the in-code network's composition)
+#endif
+#if defined(CHIMES_HII_REGIONS) && !defined(CHIMES_STELLAR_FLUXES)
+#define CHIMES_STELLAR_FLUXES // the HII regions pass CHIMES the stellar fluxes in its age bins
+#endif
+#if defined(CHIMES_STELLAR_FLUXES) && !defined(GALSF_FB_FIRE_RT_LONGRANGE)
+#define GALSF_FB_FIRE_RT_LONGRANGE // the stellar fluxes CHIMES reads come from FIRE's long-range radiation (its luminosity tree and bands)
+#endif
 
 /* ----- giant block of options for RHD modules ------ */
 
@@ -997,6 +1167,18 @@
    mesh/compute_finitevol_faces.cc can be retargeted; for neutrinos use multigroup-M1. */
 #ifdef RT_DIFFUSION_IMPLICIT
 #error "RT_DIFFUSION_IMPLICIT has been retired. Use RT_M1 with subcycling (TRANSPORT_SUBCYCLE) instead."
+#endif
+
+/* The counts from which work moves to the device are parameterfile parameters now; a Config.sh line that still sets one
+   of the old compile-time values would be ignored without this. */
+#ifdef GPU_MIN_PARTICLES_FOR_OFFLOAD
+#error "GPU_MIN_PARTICLES_FOR_OFFLOAD has been replaced by the parameterfile parameter GPUParticleLoopOffloadMinCount (or GPUElementOffloadMinCount for all per-particle loops and the drift). Remove it from Config.sh."
+#endif
+#ifdef GPU_MIN_PARTICLES_FOR_DRIFT_OFFLOAD
+#error "GPU_MIN_PARTICLES_FOR_DRIFT_OFFLOAD has been replaced by the parameterfile parameter GPUDriftOffloadMinCount. Remove it from Config.sh."
+#endif
+#ifdef GPU_MIN_SOURCES_FOR_WALK_OFFLOAD
+#error "GPU_MIN_SOURCES_FOR_WALK_OFFLOAD has been replaced by the parameterfile parameter GPUTreeWalkOffloadMinCount (or GPUTreeOffloadMinCount for the walk, the gravity walk and the spatial-index builds together). Remove it from Config.sh."
 #endif
 
 /* options for FLD or OTVET or M1 or Ray/Rad_Intensity modules */
@@ -1054,6 +1236,19 @@
 #if (defined(RT_FLUXLIMITER) || defined(RT_RAD_PRESSURE_FORCES) || defined(RT_SOLVER_EXPLICIT)) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR) //&& !defined(RT_EVOLVE_FLUX) && !defined(RT_EVOLVE_INTENSITIES))
 #define RT_COMPGRAD_EDDINGTON_TENSOR
 #endif
+/* the neighbour-loop gradient of the Eddington-tensor-weighted radiation energy is read only by the flux limiter and by OTVET; otherwise (M1, or
+   any method without a flux limiter) the gradient finalization replaces it with ET.grad(E) before anything reads it, so it is neither computed nor carried */
+#if defined(RT_COMPGRAD_EDDINGTON_TENSOR) && (defined(RT_FLUXLIMITER) || defined(RT_OTVET))
+#define RT_COMPGRAD_ET_IN_NGB_LOOP
+#endif
+/* the transport sub-steps recompute the cosmic-ray and radiation gradients before each sub-step only if there are any */
+#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_REFRESH_GRADIENTS) && (defined(COSMIC_RAY_FLUID) || defined(RT_COMPGRAD_EDDINGTON_TENSOR))
+#define TRANSPORT_SUBCYCLE_REFRESHES_GRADIENTS
+#endif
+/* each cell takes only the transport sub-steps it needs; with cooling inside the sub-steps every active cell takes all of them */
+#if defined(TRANSPORT_SUBCYCLE) && defined(TRANSPORT_SUBCYCLE_PER_CELL_LEVELS) && !(defined(TRANSPORT_SUBCYCLE_COOLING) && defined(COOLING))
+#define TRANSPORT_SUBCYCLE_CELL_LEVELS
+#endif
 
 /* enable appropriate chemistry flags if we are using the photoionization modules */
 #if defined(RT_CHEM_PHOTOION)
@@ -1082,12 +1277,60 @@
 #ifndef RT_SPEEDOFLIGHT_REDUCTION
 #define RT_SPEEDOFLIGHT_REDUCTION (1.0)
 #endif
-#ifndef RT_SOURCES
+
+/* non-ideal MHD: MHD_NON_IDEAL (bare or =1) solves the non-ideal terms as diffusive fluxes; MHD_NON_IDEAL=2 instead evolves the
+   non-ideal electric field explicitly with a reduced speed of light. The reduced speed defaults to the one already used by an
+   explicit radiation solver, else by cosmic rays, else the true speed of light. */
+#ifdef MHD_NON_IDEAL
+#if !((MHD_NON_IDEAL+0 == 0) || (MHD_NON_IDEAL+0 == 1) || (MHD_NON_IDEAL+0 == 2))
+#error "MHD_NON_IDEAL must be set bare, =1 (diffusive non-ideal fluxes) or =2 (evolved non-ideal electric field)"
+#endif
+#if (MHD_NON_IDEAL+0 == 2)
+#define MHD_NON_IDEAL_EVOLVED_FLUX
+#if !defined(MHD_NON_IDEAL_SPEEDOFLIGHT_REDUCTION)
+#if defined(RT_SOLVER_EXPLICIT)
+#define MHD_NON_IDEAL_SPEEDOFLIGHT_REDUCTION (RT_SPEEDOFLIGHT_REDUCTION)
+#elif defined(COSMIC_RAY_FLUID)
+#define MHD_NON_IDEAL_SPEEDOFLIGHT_REDUCTION (CRFLUID_SPEEDOFLIGHT_REDUCTION)
+#else
+#define MHD_NON_IDEAL_SPEEDOFLIGHT_REDUCTION (1.0)
+#endif
+#endif
+#endif
+#endif
+#if (defined(RADTRANSFER) || defined(RT_USE_GRAVTREE) || defined(RT_SOURCE_INJECTION)) && !defined(RT_SOURCES) /* only radiation code reads the source types */
 #define RT_SOURCES 1+2+4+8+16+32 // default to allowing all types to act as sources //
 #endif
 
 #if !defined(RT_USE_GRAVTREE) && defined(RT_SELFGRAVITY_OFF) && !defined(SELFGRAVITY_OFF)
 #define SELFGRAVITY_OFF // safely define SELFGRAVITY_OFF in this case, otherwise we act like there is gravity except in the final setting of accelerations
+#endif
+
+/* after every definition of SELFGRAVITY_OFF (also the one RT_SELFGRAVITY_OFF implies above) */
+#ifdef SUBFIND_HBT /* history-based subhalo finder (structure/hbt/), an alternative to SUBFIND */
+#if !defined(FOF)
+#error "SUBFIND_HBT finds the subhaloes of the FOF groups: switch on FOF"
+#endif
+#if defined(SUBFIND)
+#error "SUBFIND_HBT and SUBFIND are alternative subhalo finders and read the parameter DesLinkNgb with different meanings (SUBFIND: neighbour number of its density estimate; SUBFIND_HBT: smallest subhalo): set only one of them"
+#endif
+#if (defined(BOX_SPATIAL_DIMENSION) && (BOX_SPATIAL_DIMENSION < 3)) || defined(ONEDIM) || defined(TWODIMS)
+#error "SUBFIND_HBT works in three dimensions: its unbinding potential and spherical-overdensity masses are three-dimensional"
+#endif
+#if defined(SELFGRAVITY_OFF)
+#error "SUBFIND_HBT unbinds subhaloes with their own gravitational potential: it needs self-gravity"
+#endif
+#if defined(BOX_LONG_X) || defined(BOX_LONG_Y) || defined(BOX_LONG_Z) || defined(BOX_SHEARING) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
+#error "SUBFIND_HBT wraps separations in a cubic periodic box or not at all: it does not handle long, shearing, reflecting or outflow boxes"
+#endif
+#endif
+
+/* a particle whose tree walk is skipped advances the tree and direct-sum part of its gravity with the jerk. Forces added to GravAccel after the gravity call (drag and
+   grain radiation under the drag flag, quantum pressure, the shearing-box Coriolis force) must then not ride along on that value, so in these builds that
+   part is kept apart in GravAccel_Retained and the analytic terms are added afresh every step. Without this list a skipped walk keeps the
+   acceleration its last walk finalized, analytic terms included. Any new force added to GravAccel after gravity must join this list. */
+#if defined(ADAPTIVE_TREEFORCE_UPDATE) && !defined(SELFGRAVITY_OFF) && !defined(RT_SELFGRAVITY_OFF) && (defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION) || defined(DM_FUZZY) || defined(BOX_SHEARING))
+#define GRAVACCEL_RETAINED_ON_SKIPPED_WALK
 #endif
 
 /* turn on outputs appropriately */
@@ -1121,6 +1364,8 @@
 
 #ifdef RT_CHEM_PHOTOION
 #define RT_BAND_IS_IONIZING(k) ((k==RT_FREQ_BIN_H0) || (k==RT_FREQ_BIN_He0) || (k==RT_FREQ_BIN_He1) || (k==RT_FREQ_BIN_He2))
+#else
+#define RT_BAND_IS_IONIZING(k) (0) /* no ionizing bands without photo-ionization chemistry */
 #endif
 
 #ifndef GALSF_FB_FIRE_RT_LONGRANGE
@@ -1221,10 +1466,14 @@
 
 #if defined(GALSF) || defined(SINK_PARTICLES) || defined(RADTRANSFER) || defined(OUTPUT_DENS_AROUND_NONGAS) || defined(CHIMES) || defined(RT_REPROCESS_INJECTED_PHOTONS)
 #define DO_DENSITY_AROUND_NONGAS_PARTICLES
-#if !defined(ALLOW_IMBALANCED_GASPARTICLELOAD)
-#define ALLOW_IMBALANCED_GASPARTICLELOAD
 #endif
-#endif
+
+/* ALLOW_IMBALANCED_GASPARTICLELOAD is retired: the gas-cell capacity now always follows the
+   particle capacity (see gizmo_set_gas_capacity_from_maxpart), so what the flag used to request
+   is unconditional. Imported ghosts share the particle index space and a gas ghost can land at
+   any index in that range, so a smaller CellP[] cannot be made safe. A run with no gas anywhere
+   still allocates no CellP[]. A config that still sets the flag builds and runs unchanged: it asks
+   for the behaviour that is now unconditional. */
 
 #if defined(SINK_SWALLOWGAS)
 #define SINK_FOLLOW_ACCRETED_COM
@@ -1236,11 +1485,25 @@
 #endif
 #endif
 
+#if defined(GENERAL_RELATIVITY) && !defined(GR_DRIFT_LEGACY) && !defined(GR_DRIFT_HOLD_INTERNAL_ENERGY)
+#define GR_DRIFT_HOLD_INTERNAL_ENERGY /* GR: the drift holds D, S_j and u fixed and recomputes W and tau at the new metric (default); GR_DRIFT_LEGACY restores the drift of Lupi (2023) */
+#endif
+
 #ifdef MAGNETIC /* recommended MHD switches -- only turn these off for de-bugging */
 #define DIVBCLEANING_DEDNER         /* hyperbolic/parabolic div-cleaing (Dedner 2002), with TP improvements */
 #ifdef HYDRO_SPH /* MHD switches specific to SPH MHD */
 #define SPH_TP12_ARTIFICIAL_RESISTIVITY   /* turns on magnetic dissipation ('artificial resistivity'): uses tricco switch =h*|gradB|/|B| */
 #endif
+#endif
+
+/* constrained gradients (and MHD_MODIFIED_GRADIENT, which turns them on above) fit the cleaning-field gradient at the
+   face mid-points; that needs the Dedner field, so it is on exactly when both are, whatever the order they were set in */
+#if defined(MHD_CONSTRAINED_GRADIENT) && defined(DIVBCLEANING_DEDNER)
+#ifndef MHD_CONSTRAINED_GRADIENT_MIDPOINT
+#define MHD_CONSTRAINED_GRADIENT_MIDPOINT
+#endif
+#else
+#undef MHD_CONSTRAINED_GRADIENT_MIDPOINT
 #endif
 
 #if defined(TURB_DIFF_ENERGY) || defined(TURB_DIFF_VELOCITY) || defined(TURB_DIFF_MASS) || defined(TURB_DIFF_METALS)
@@ -1255,9 +1518,17 @@
 
 #if defined(RT_OPACITY_FROM_EXPLICIT_GRAINS) || defined(GALSF_ISMDUSTCHEM_MODEL) || defined(RT_INFRARED)
 #define OUTPUT_DUST_TO_GAS_RATIO // helpful if these special modules are on to see this output and save it for use in analysis
+/* All three modules above are written against the Metallicity[] passive-scalar
+ * array -- the dust-to-gas output enabled just above reads Metallicity[0]
+ * directly -- so metals must be tracked for them to mean anything. Enabling any
+ * of them without METALS previously failed to compile in the snapshot writer
+ * rather than saying so; none of them is usable without it in practice. */
+#if !defined(METALS)
+#define METALS
+#endif
 #endif
 
-/* Phase 10.6: COMPUTE_POTENTIAL_ENERGY / OUTPUT_POTENTIAL / EVALPOTENTIAL are now equivalent.
+/* COMPUTE_POTENTIAL_ENERGY / OUTPUT_POTENTIAL / EVALPOTENTIAL are now equivalent.
  * Any one set implies the others.  The standalone gravity/potential.cc (separate force_treebuild
  * + export-style force_treeevaluate_potential) is retired; potentials come from the unified
  * gravity tree walk (gravtree.cc with EVALPOTENTIAL). */
@@ -1310,8 +1581,10 @@
 #ifndef BOX_SHEARING_Q
 #define BOX_SHEARING_Q (3.0/2.0)
 #endif
-/* set omega - usually we will default to always using time coordinates such that Omega = 1 at the box center */
+/* Omega at the box center, in code units: defaults to 1 (time in units of 1/Omega) */
+#ifndef BOX_SHEARING_OMEGA_BOX_CENTER
 #define BOX_SHEARING_OMEGA_BOX_CENTER 1.0
+#endif
 /* need analytic gravity on so we can add the appropriate source terms to the EOM */
 #ifndef GRAVITY_ANALYTIC
 #define GRAVITY_ANALYTIC
@@ -1325,11 +1598,11 @@
 #endif // BOX_SHEARING
 
 
-#ifdef DISK_BETA_COOL
+#ifdef COOL_DISK_BETA
 /* minimal beta-cooling for protoplanetary-disk problems; mutually exclusive with COOLING.
  * see cooling/disk_betacool.h for the actual operator and design notes. */
 #if defined(COOLING)
-#error "DISK_BETA_COOL is mutually exclusive with COOLING (both write CellP.InternalEnergy)."
+#error "COOL_DISK_BETA is mutually exclusive with COOLING (both write CellP.InternalEnergy)."
 #endif
 #endif
 
@@ -1390,6 +1663,15 @@
 #endif
 #endif // GRAIN_FLUID_PROMOTION
 
+/* gas+solid builds: a solid cell beside gas deforms with its own material (hydro/gradients_loop.cc). Its stress rate (EOS_ELASTIC)
+   and, where cell volumes are integrated (MFM), its volume use the velocity gradient of its solid neighbours, while gas keeps its kernel density */
+#if defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS) && (defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS)) && defined(HYDRO_EXPLICITLY_INTEGRATE_VOLUME) && defined(HYDRO_MESHLESS_FINITE_MASS) && !defined(HYDRO_SPH)
+#define SOLID_VOLUME_FROM_SOLID_NEIGHBOURS
+#endif
+#if defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS) && (defined(EOS_ELASTIC) || defined(SOLID_VOLUME_FROM_SOLID_NEIGHBOURS))
+#define SOLID_OWN_VELOCITY_GRADIENT
+#endif
+
 
 
 /* block for metals and other passive scalars, should stay in this order. like the RHD, probably a more elegant way to do this with functions, but designed here to use compiler logic instead */
@@ -1407,7 +1689,7 @@
 #endif
 
 #ifdef STARFORGE_FEEDBACK_TRACERS
-#define NUM_STARFORGE_FEEDBACK_TRACERS (STARFORGE_FEEDBACK_TRACERS)
+#define NUM_STARFORGE_FEEDBACK_TRACERS 3 /* one per channel (0=jets, 1=winds, 2=SNe), whatever value the flag carries: the writers fill all three */
 #else
 #define NUM_STARFORGE_FEEDBACK_TRACERS 0
 #endif
@@ -1427,38 +1709,28 @@
 #define OUTPUT_MOLECULAR_FRACTION // useful since we track dense molecular fraction
 #endif
 
+#ifndef GALSF_ISMDUSTCHEM_SILICATE_COMPOSITION
+#define GALSF_ISMDUSTCHEM_SILICATE_COMPOSITION (1) /* default: olivine-pyroxene mix; the module reads this as a plain integer, so it must always be defined when GALSF_ISMDUSTCHEM_MODEL is active */
+#endif
 #define NUM_ISMDUSTCHEM_ELEMENTS (1+NUM_LIVE_SPECIES_FOR_COOLTABLES) // number of metal species evolved for dust
 #define NUM_ISMDUSTCHEM_SOURCES (4) // Sources of dust creation/growth 0=gas-dust accretion, 1=SNe Ia, 2=SNe II, 3=AGB outflows
-#if (GALSF_ISMDUSTCHEM_MODEL & 2)
-#if (GALSF_ISMDUSTCHEM_MODEL & 4) && (GALSF_ISMDUSTCHEM_MODEL & 8)
-#define NUM_ISMDUSTCHEM_SPECIES 6 /* 0=silicates, 1=carbonaceous, 2=SiC, 3=free-flying iron, 4=O reservoir, 5=iron inclusions in silicates */
-#elif (GALSF_ISMDUSTCHEM_MODEL & 4) || (GALSF_ISMDUSTCHEM_MODEL & 8)
-#define NUM_ISMDUSTCHEM_SPECIES 5 /* 0=silicates, 1=carbonaceous, 2=SiC, 3=free-flying iron, 4=O reservoir or iron inclusions in silicates */
-#elif ((GALSF_ISMDUSTCHEM_MODEL & 16) || (GALSF_ISMDUSTCHEM_MODEL & 32)) && defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
-#ifndef OUTPUT_MACH_NUMBER
-#define OUTPUT_MACH_NUMBER
+#define NUM_ISMDUSTCHEM_SPECIES (2*(GALSF_ISMDUSTCHEM_MODEL & 1) + (GALSF_ISMDUSTCHEM_MODEL & 2)/2 + (GALSF_ISMDUSTCHEM_MODEL & 4)/4 + (GALSF_ISMDUSTCHEM_MODEL & 8)/8) /* number of dust species tracked, depends on the model */
+#define NUM_ISMDUSTCHEM_SPECIES_IDS (5) /* number of possible species IDs (0=silicate,1=carbon,2=free iron,3=O reservoir,4=iron inclusions); the sparse SpeciesFieldIndexTable is indexed by these fixed IDs, not the packed tracked-species count */
+#if !(GALSF_ISMDUSTCHEM_MODEL & 1)
+#error "GALSF_ISMDUSTCHEM_MODEL requires bit 1 (silicates+carbon are the base species always tracked); e.g. use (1), (1+2), ..."
 #endif
-#if (GALSF_ISMDUSTCHEM_MODEL & 16)
-#define NUM_ISMDUSTCHEM_SPECIES 3 /* 0=silicates, 1=carbonaceous, 3=metallic iron */
-#elif (GALSF_ISMDUSTCHEM_MODEL & 32)
-#define NUM_ISMDUSTCHEM_SPECIES 2 /* 0=silicates, 1=carbonaceous */
+#if (GALSF_ISMDUSTCHEM_MODEL & 8) && !(GALSF_ISMDUSTCHEM_MODEL & 2)
+#error "GALSF_ISMDUSTCHEM_MODEL bit 8 (iron inclusions in silicates) requires bit 2 (metallic iron)"
+#endif
+#define GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES 4 /* O, Mg, Si, and Fe needed to make silicates */
+/* total number of dustchem passive scalars in the Metallicity array */
+#ifdef GALSF_ISMDUSTCHEM_GRAINSIZEEVO
+#ifndef OUTPUT_MACH_NUMBER // mach number is used for subresolved clumping in grain size evo model
+#define OUTPUT_MACH_NUMBER
 #endif
 #define NUM_ISMDUSTCHEM_SIZE_BINS (GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
 #define UNIT_GRAIN_NUMBER      (All.UnitGrainNumber)
 #define UNIT_GRAIN_LENGTH      (All.UnitGrainLength_in_cm)
-#else
-#define NUM_ISMDUSTCHEM_SPECIES 4 /* 0=silicates, 1=carbonaceous, 2=SiC, 3=free-flying iron */
-#endif
-#else
-#define NUM_ISMDUSTCHEM_SPECIES 0 /* no explicit dust species evolved */
-#endif
-#if (GALSF_ISMDUSTCHEM_MODEL & 4) || (GALSF_ISMDUSTCHEM_MODEL & 16) // explicit iron nanoparticle model active
-#define GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES 3 /* Assume only O, Mg, and Si in silicate structure while Fe is already present via iron inclusions */
-#else
-#define GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES 4 /* O, Mg, Si, and Fe needed to make silicates */
-#endif
-/* total number of dustchem passive scalars in the Metallicity array */
-#if ((GALSF_ISMDUSTCHEM_MODEL & 16) || (GALSF_ISMDUSTCHEM_MODEL & 32)) && defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
 #define NUM_ISMDUSTCHEM_PASSIVE_SCALARS (NUM_ISMDUSTCHEM_ELEMENTS+NUM_ISMDUSTCHEM_SOURCES+NUM_ISMDUSTCHEM_SPECIES+(2*NUM_ISMDUSTCHEM_SPECIES*NUM_ISMDUSTCHEM_SIZE_BINS))
 #else
 #define NUM_ISMDUSTCHEM_PASSIVE_SCALARS (NUM_ISMDUSTCHEM_ELEMENTS+NUM_ISMDUSTCHEM_SOURCES+NUM_ISMDUSTCHEM_SPECIES)
@@ -1481,6 +1753,8 @@
 #define NUM_METAL_SPECIES (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS+NUM_ISMDUSTCHEM_PASSIVE_SCALARS+NUM_NUCLEAR_PASSIVE_SCALARS)
 
 /* offset of ISM dustchem species within Metallicity array */
+#define AGE_TRACER_OFFSET (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES) /* first enrichment-age-tracer slot in Metallicity[]; other tracers and scalars follow */
+#define STARFORGE_FEEDBACK_TRACER_OFFSET (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS) /* first feedback-tracer slot in Metallicity[]; dust-chemistry and nuclear scalars follow the tracers */
 #define ISMDUSTCHEM_SPECIES_OFFSET_IN_METALLICITY (1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES+NUM_AGE_TRACERS+NUM_STARFORGE_FEEDBACK_TRACERS)
 
 /* Sub-block offsets within Metallicity[] / yields[] / Z_injected[] for the dustchem layout.
@@ -1537,9 +1811,6 @@
 #endif
 
 
-#if defined(CHIMES_HII_REGIONS) && !defined(GALSF_FB_FIRE_RT_HIIHEATING)
-#define GALSF_FB_FIRE_RT_HIIHEATING // must be on, this module uses the same code
-#endif
 #ifdef CHIMES_STELLAR_FLUXES /* The following defines the stellar age bins that we will use to define the UV spectra from stars used in CHIMES. */
 #define CHIMES_LOCAL_UV_NBINS 8
 #define CHIMES_LOCAL_UV_AGE_LOW 0.0
@@ -1559,11 +1830,22 @@
 #error "GALSF_EFFECTIVE_EQS requires GALSF_SFR_CRITERION=0; molecular/virial/etc. criteria are not defined for this model (molecular fraction is undefined in the effective EOS)."
 #endif
 
+#if defined(GALSF_SUBGRID_WINDS) && !defined(GALSF_EFFECTIVE_EQS)
+#error "GALSF_SUBGRID_WINDS requires GALSF_EFFECTIVE_EQS; the wind energy and speed are normalized by the effective-EOS supernova energy (FactorSN, EgySpecSN), which exists only with that model."
+#endif
+
 
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
 #if !(CHECK_IF_PREPROCESSOR_HAS_NUMERICAL_VALUE_(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)) // allow to be set to integer value to represent a >1 number of special zoom sites
 #undef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM
 #define SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM (1)
+#endif
+#endif
+
+#ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR // tag-derived nuclear-zoom anchor: slot 0 of SpecialParticle_Position_ForRefinement comes from IC-tagged particles instead of a Type-3 special particle. requires SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM (it reuses that module's SpecialParticle refinement array), which is enforced naturally since the producer writes to that NUCLEAR_ZOOM-gated array.
+#if !(CHECK_IF_PREPROCESSOR_HAS_NUMERICAL_VALUE_(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR)) // 1 = mass-weighted COM of tagged particles (default); 2 = lock onto densest tagged particle
+#undef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
+#define SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR (1)
 #endif
 #endif
 
@@ -1582,15 +1864,178 @@
 /* Reduced speed-of-light factor for PIC dust dynamics. Global default so the
  * grain drag (solids/grain_drag.cc) and the PIC timestep limiter (core/timestep.cc)
  * use the same value; overridable from Config.sh. */
-#ifndef PIC_SPEEDOFLIGHT_REDUCTION
+#if defined(PIC_MHD) && !defined(PIC_SPEEDOFLIGHT_REDUCTION)
 #define PIC_SPEEDOFLIGHT_REDUCTION (1)
 #endif
 
 /* Fractional amount by which adaptive-gravity softening lengths are allowed to
  * vary in a single timestep. Global so the AGS radius solver (gravity/ags_rkern.cc)
  * and the AGS density loop (gravity/ags_density_loop.cc) share one tolerance. */
-#ifndef AGS_DSOFT_TOL
+#if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE) && !defined(AGS_DSOFT_TOL)
 #define AGS_DSOFT_TOL (0.5)
 #endif
 
+/* CBE_INTEGRATOR_SECONDMOMENT dimension fence.
+ *
+ * The original guard fenced ALL CBE at 3D because every momentum-slot
+ * access in sidm/cbe_integrator{.cc, _functions.h, _flux_functions.h}
+ * hard-coded [1]/[2]/[3] as p_x/p_y/p_z. This was lifted to
+ * NUMDIMS = 1, 2, 3 for the no-SECONDMOMENT path once
+ * sidm/cbe_integrator_functions.h gained dimension-aware momentum-slot
+ * helpers (cbe_basis_p_r/_w/_a, _load_3, _store_3, _v_load_3) and the
+ * init / conservation / flux / drift-kick / postgrav sites were migrated
+ * through them.
+ *
+ * The SECONDMOMENT D!=3 fence has since been lifted as well: all
+ * stress-block helpers (cbe_face_K_and_vn_from_Q, cbe_flux_hllc_vacuum,
+ * cbe_basis_row_is_realizable, cbe_basis_row_project_central_stress_to_PSD,
+ * cbe_clamp_face_Q, drift-kick repair, postgravity dT block) access stress
+ * slots via cbe_T_idx / cbe_basis_T_r/_w with loops bounded by NUMDIMS, so
+ * the layout-dependent code is dim-agnostic. The relative-frame T_abs
+ * boost in cbe_build_flux_frame_Q_from_stored_moments lets the flux
+ * solver see absolute-frame Q. The frame conversion on the storage side
+ * was moved from a continuous-time differential postgravity formula into
+ * a finite absolute-update round-trip inside do_cbe_drift_kick_kernel
+ * (see SSOT helpers cbe_relative_row_to_absolute /
+ * cbe_absolute_to_relative_row); postgravity is now reduced to a
+ * mass-closure safety net, and pi.Vel is updated directly from the
+ * post-update mass-weighted-mean basis velocity rather than through a
+ * GravAccel injection. With these pieces in place, the SECONDMOMENT-on
+ * low-D code passes the 1D uniform warm two-stream and the warm
+ * density-wave analytic gates (mass, central S, total M/p/E preserved
+ * to roundoff).
+ *
+ * Caveat: the 3D-only Cauchy-Schwarz + det-test repair sub-block at
+ * sidm/cbe_integrator_functions.h is intentionally gated #if (NUMDIMS == 3)
+ * — that whole repair chain (diagonal floor + CS + det + SPD projection +
+ * split-largest) is slated for replacement by a conservative-shift repair.
+ * The active-dim SPD projection is what carries realizability now that
+ * 1D/2D SECONDMOMENT is reachable. */
 
+
+/* Gravtree source-luminosity lazy-touch capability predicate.
+ * The per-particle source payload can be evaluated on-device at each gravity
+ * walk particle-open (lazy) only when every enabled gravtree source family has
+ * a device-callable core. All families are device-ported EXCEPT the
+ * GR_TABULATED_COSMOLOGY* set, whose expansion/gravity history is read from a
+ * host-only tabulated file. Undefined => the eager dense O(NumPart) source
+ * prepass is used (correct, just not tiny-N optimized). Any future gravtree
+ * source family lacking a device core must be added to this exclusion.
+ * This is a COMPILE-TIME capability predicate; the eager-vs-lazy choice at
+ * runtime is made by a separate structural (num_active) threshold. */
+#if !defined(GR_TABULATED_COSMOLOGY) && !defined(GR_TABULATED_COSMOLOGY_W) \
+ && !defined(GR_TABULATED_COSMOLOGY_G) && !defined(GR_TABULATED_COSMOLOGY_H)
+#define GRAVTREE_SOURCE_LAZY_SUPPORTED
+#endif
+
+
+/* RANDOMIZE_GRAVTREE: pick the randomization method, and refuse the setups where the
+ * periodic one is not a symmetry.  Placed at the end of this file so every flag tested
+ * below has already been auto-defined above.
+ *
+ * Which method applies is decided by whether GRAVITY is periodic, not by whether the box is.
+ * Under GRAVITY_NOT_PERIODIC the tree works in bare separations, so translating coordinates
+ * mod box is not a symmetry -- wrapping a particle across a face would move it a whole box
+ * away gravitationally.  Those runs (STARFORGE setups, and shearing boxes, which define
+ * GRAVITY_NOT_PERIODIC themselves) keep the method that moves and enlarges the root node
+ * instead, and pay a bit of Peano resolution per dimension for it.  Where gravity is periodic
+ * that cost is not worth paying: translating every coordinate by a random vector decorrelates
+ * the tree the same way while the root node stays the size of the box, which matters most for
+ * a zoom, whose nested region and load balance the doubling would damage.
+ *
+ * A run carrying a nested high-resolution PM region keeps the root-node method as well.
+ * Translating coordinates would move that region across a box face, and pm_init_regionsize()
+ * measures its extent with a plain min/max over the wrapped coordinates, so a region lying across
+ * a face measures as box-sized: the nested mesh coarsens to the whole box and the resolution the
+ * zoom exists for is gone, with nothing to see.  Making that safe means teaching the region
+ * measurement and its membership test about wrapping, which is a piece of PM design rather than a
+ * detail of this feature, so until then those runs pay the root node's Peano resolution instead. */
+#if defined(RANDOMIZE_GRAVTREE) && defined(BOX_PERIODIC) && !defined(GRAVITY_NOT_PERIODIC) && !defined(PM_PLACEHIGHRESREGION)
+#define RANDOMIZE_GRAVTREE_PERIODIC
+
+/* The translation is a symmetry only for physics that reads separations.  Anything that reads
+ * a position against a fixed reference -- the origin, the box centre, a point written into the
+ * source, a stored anchor -- gives a different answer in the moved frame, and gives it quietly.
+ * Coordinate outputs are moved back before they are written, and the stored coordinate state
+ * that belongs to the frame is carried along with it, but a potential or a driving field
+ * anchored in space cannot be, so those combinations are refused here rather than left to
+ * produce wrong physics with nothing to see. */
+#if defined(GRAVITY_ANALYTIC)
+#error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, and an analytic potential is anchored in space: the matter would move relative to it. Use one or the other."
+#endif
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC != 0)
+#error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, and the prescribed metric is centred on the box: the matter would move relative to the hole or star. Use one or the other."
+#endif
+#if defined(GRAVITY_SPHERICAL_SYMMETRY)
+#error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, and GRAVITY_SPHERICAL_SYMMETRY measures radius from the box centre. Use one or the other."
+#endif
+#if defined(TURB_DRIVING)
+#error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, and the turbulent driving field is defined in the box frame: the gas would sample a different phase of it after every shift. Use one or the other."
+#endif
+#if defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
+#error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition, which a reflecting or outflow boundary is not invariant under. Use one or the other."
+#endif
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM)
+#error "RANDOMIZE_GRAVTREE with periodic gravity translates every coordinate by a random vector each decomposition. The nuclear-zoom refinement centre would travel with the frame, but the distance to it is measured without wrapping, so a zoom region sitting across a box face would be measured through the box instead of around it, changing both refinement and the timestep dilation. Use one or the other."
+#endif
+/* Group catalogues are written straight out rather than through the snapshot path, so their
+   positions would carry the moved frame with nothing recording the offset. Group finding itself is
+   translation-invariant, so the answer is to run it on the snapshots in postprocessing. Refused
+   here rather than where the catalogue is written, because a stop requested at that point returns
+   to a caller that goes on to exchange particles collectively before the stop is drained. */
+#if defined(FOF) || defined(SUBFIND)
+#error "RANDOMIZE_GRAVTREE with periodic gravity moves the coordinate frame at every decomposition, and the group catalogues FOF/SUBFIND write are not un-shifted back to the frame the snapshots report. Run group finding on the snapshots in postprocessing instead."
+#endif
+#endif
+/* Stopping when a cell asks for a step below MinSizeTimestep is the safe
+   default. A run that reaches that point has almost always gone unstable, and
+   the alternative is to clamp the step and keep going: the code then spends
+   its entire wall-clock allocation making no progress, and the diagnostic
+   naming the cell that failed scrolls past instead of ending the run. Define
+   CONTINUE_BELOW_MINTIMESTEP to restore the clamp-and-continue behaviour for
+   a problem where reaching the floor is expected and survivable. */
+#if defined(CONTINUE_BELOW_MINTIMESTEP) && defined(STOP_WHEN_BELOW_MINTIMESTEP)
+#error "CONTINUE_BELOW_MINTIMESTEP and STOP_WHEN_BELOW_MINTIMESTEP ask for opposite things at the timestep floor. Set at most one; stopping is the default with neither."
+#endif
+#if !defined(CONTINUE_BELOW_MINTIMESTEP)
+#define STOP_WHEN_BELOW_MINTIMESTEP
+#endif
+
+
+/* Anchor the cached internal-energy -> temperature conversion at the last solve
+   (T = Temperature + (Gamma-1)*mu*U_TO_TEMP*(u - u_anchor)) rather than extrapolating that same
+   slope through the origin. The chord form under-cools shocked gas through the helium-ionization
+   band and mislabels warm molecular shell gas at matched energy, because the energy is the integral
+   of the specific heat while Gamma carries only its local value. The cached pair is coherent only if
+   every writer of Temperature updates the anchor beside it. The equations of state below each set
+   Temperature from a solver this cache cannot follow, and the table dispatch is per-cell rather than
+   per-build, so a compile gate cannot separate them: refuse the combination instead of silently
+   reading a stale anchor. */
+#if defined(EOS_SUBSTELLAR_ISM) && defined(COOLING) && !defined(CHIMES)
+#if defined(COOL_GRACKLE) || defined(EOS_HELMHOLTZ) || defined(EOS_ANEOS) || defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+#error "EOS_SUBSTELLAR_ISM anchors the cached energy-to-temperature conversion, which requires every writer of the cached temperature to update its anchor alongside. Grackle, Helmholtz, ANEOS, Tillotson, elastic and mixed gas/solid equations of state each set that temperature from a solver the cache cannot follow, and the table dispatch is per-cell, so the combination is refused rather than reading a stale anchor. CHIMES is excluded by the gate above rather than here."
+#endif
+#define EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+#endif
+
+/* last, after every block that can switch on an equation of state (GRAIN_FLUID_PROMOTION turns on EOS_TILLOTSON above) */
+#if defined(HYDRO_KERNEL_SURFACE_VOLCORR) && (defined(EOS_TILLOTSON) || defined(EOS_ELASTIC) || defined(EOS_ANEOS))
+#define KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE /* cells carry a CompositionType: the surface correction stands down at material interfaces (mesh/kernel.h) */
+#endif
+
+/* what the tabulated equations of state imply: the global parameter, cell and EOS structures depend on these, so every file must see them */
+#ifdef EOS_HELMHOLTZ
+#define EOS_TABULATED
+#define EOS_USES_CGS
+#define EOS_CARRIES_YE
+#define EOS_CARRIES_ABAR
+#define EOS_PROVIDES_ENTROPY
+#define EOS_PROVIDES_CV
+#endif
+
+#ifdef EOS_ANEOS
+#define EOS_TABULATED
+#define EOS_USES_CGS
+#define EOS_PROVIDES_ENTROPY
+#define EOS_PROVIDES_CV
+#endif

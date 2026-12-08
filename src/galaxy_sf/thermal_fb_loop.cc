@@ -2,15 +2,15 @@
  *
  * Inline pair body (thermal_fb_pair_kernel), structs, and KOKKOS_INLINE_FUNCTION
  * hooks live in thermal_fb_loop.h so they inline from device kernels (Mode A)
- * and host walkers (Mode B / Brute oracle). This translation unit holds
+ * and host walkers (Mode B). This translation unit holds
  * host-only hooks: is_active, per-active radius, per-call scalars capture
  * (NlrCommonScalars + host-precomputed unit factors via nlr_host_all_ptr),
- * populate/cleanup_device_context (Phase 4.A.0 UVM staging),
+ * populate/cleanup_device_context,
  * apply_active_writeback (source-side mass + momentum loss), merge_accum,
- * ghost-writeback manifest + lifecycle hooks, compare_accum, and
- * thermal_fb_local_fill (the per-source host pack — SSOT).
+ * ghost-writeback manifest + lifecycle hooks, and thermal_fb_local_fill
+ * (the per-source host pack — SSOT).
  *
- * Phase 4 / Wave 3 / 3e.2. Written by Phil Hopkins (phopkins@caltech.edu)
+ * Written by Phil Hopkins (phopkins@caltech.edu)
  * for GIZMO.
  */
 
@@ -52,13 +52,8 @@ bool ThermalFBSpec::is_active(int i)
     /* Cosmology-aware "is-stellar" gate — mirrors mechanical_fb.cc:75-82.
      * Pre-port thermal_fb.cc gated strictly on Type==4 regardless of cosmo
      * mode, which is a long-standing latent inconsistency with the mechfb
-     * convention: in non-cosmological sims, Types 2/3/4 are all valid stars.
-     * Fix landed in 3e.2 per directive 5 (Phil confirmed 2026-05-15). */
-    if (All.ComovingIntegrationOn) {
-        if (P[i].Type != 4) return false;
-    } else {
-        if (P[i].Type < 2 || P[i].Type > 4) return false;
-    }
+     * convention: in non-cosmological sims, Types 2/3/4 are all valid stars. */
+    if (!is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn)) return false; // stellar-candidate type (see proto.h)
     if (P[i].KernelRadius <= 0)     return false;
     if (P[i].NumNgb <= 0)           return false;
     if (P[i].SNe_ThisTimeStep <= 0) return false;
@@ -77,8 +72,8 @@ double ThermalFBSpec::search_radius(const neighbor_loop_args& args,
 
 /* thermal_fb_build_call_scalars — SSOT for the per-call cosmology + unit-
  * conversion struct. Routes `All.*` reads through nlr_host_all_ptr() as
- * stylistic intent-tagging for host-snapshot semantics (under 93897f62 the
- * device-pass redirect is gated so bare host reads are
+ * stylistic intent-tagging for host-snapshot semantics (the device-pass
+ * redirect is gated so bare host reads are
  * also correct). The kernel reads NO `All.*` and NO `UNIT_*` macros — all
  * such reads route through scalars. SSOT — single owner is
  * Spec::populate_call_scalars. */
@@ -123,7 +118,7 @@ ThermalFBSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
 }
 
 /* ============================================================================
- * PHASE 4.A.0 DEVICE-CONTEXT LIFECYCLE
+ * DEVICE-CONTEXT LIFECYCLE
  *
  * populate allocates a UVM array of ThermalFBLocalIn[N] and copies in from
  * args.aux->host_locals. cleanup frees it. Mirrors SinkFeedSpec exactly.
@@ -132,7 +127,7 @@ ThermalFBSpec::populate_call_scalars(const neighbor_loop_args& /*args*/)
 void ThermalFBSpec::populate_device_context(const neighbor_loop_args& args,
                                              DeviceContext& ctx)
 {
-    ctx.oracle_dry_run = false;
+    ctx.wakeup_dirty_base = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup. Set before the num_active<=0 early return so the field is never uninitialized. */
 
     Aux *aux = nlr_aux<ThermalFBSpec>(args);
     const int N = args.num_active;
@@ -141,7 +136,18 @@ void ThermalFBSpec::populate_device_context(const neighbor_loop_args& args,
         return;
     }
     ThermalFBLocalIn *uvm = (ThermalFBLocalIn *)
-        Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(N * sizeof(ThermalFBLocalIn));
+        gizmo_gpu_alloc_shared((size_t) N * sizeof(ThermalFBLocalIn), NULL);
+    if(!uvm) {
+        ctx.per_active_local = nullptr;
+        ctx.populate_failed = 1;
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "thermal feedback: could not stage %d active sources (%.1f MB); "
+                 "no feedback is deposited",
+                 N, (double)((size_t) N * sizeof(ThermalFBLocalIn)) / (1024.0 * 1024.0));
+        gizmo_request_controlled_stop(7727, msg, __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
     std::memcpy(uvm, aux->host_locals, N * sizeof(ThermalFBLocalIn));
     ctx.per_active_local = uvm;
 }
@@ -181,7 +187,7 @@ void ThermalFBSpec::apply_active_writeback(const neighbor_loop_args& args,
 
     /* All arithmetic stays in MyDouble — Vel and Mass are both declared
      * MyDouble in particle_data, so no narrowing cast (the legacy did the
-     * same; codex review 2026-05-15 caught a MyFloat narrowing here). */
+     * same; avoids a MyFloat narrowing here). */
     for (int k = 0; k < 3; k++) {
         P[i].dp[k] -= (MyDouble)M_coupled * loc.Vel[k];
     }
@@ -194,12 +200,6 @@ void ThermalFBSpec::apply_active_writeback(const neighbor_loop_args& args,
  * Single additive scalar (M_coupled). One line under the macro discipline.
  * ========================================================================== */
 
-void ThermalFBSpec::merge_accum(AccumData& local_accum, const AccumData& peer_accum)
-{
-#define ACCUM_ADD(field)  local_accum.field += peer_accum.field;
-    ACCUM_ADD(M_coupled)
-#undef ACCUM_ADD
-}
 
 /* ============================================================================
  * HOST-FILL HELPER (SSOT)
@@ -276,7 +276,7 @@ void thermal_fb_local_fill(int i,
  * GHOST_WRITEBACK_GAS_MAX op (cross-rank max-reduce) to match the device-side
  * atomic_max semantics. The legacy ghost_writeback_thermalfb path applied
  * snapshot-diff additive on this field, which over-shoots when multiple
- * remote ranks each produce post>snap. See OPEN_3d_thermalfb_design.md.
+ * remote ranks each produce post>snap.
  * ========================================================================== */
 
 GHOST_WRITEBACK_BUNDLE_BEGIN(thermalfb)
@@ -294,7 +294,7 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(thermalfb)
 #ifdef GALSF_FB_TURNOFF_COOLING
     GHOST_WRITEBACK_GAS_MAX(DelayTimeCoolingSNe)
 #endif
-    /* wakeup written via atomic_max(Pj.wakeup, source.TimeBin+1) in
+    /* wakeup written via atomic_max(Pj.wakeup, wakeup_flag_from_timebin(source.TimeBin)) in
      * thermal_fb_pair_kernel. MAX-reverse-comm semantics match the device
      * side. Pre-zero of imported ghost wakeup happens in ghost_writeback_begin
      * below (same pattern as gravity/ags_force_loop.cc:317-339 -- without
@@ -328,22 +328,6 @@ void ThermalFBSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                           const NeighborLoopPlan& /*plan*/)
 {
     ghost_writeback_end_bundle(thermalfb_ghost_writeback_bundle_ptr());
-}
-
-/* ============================================================================
- * DIAGNOSTICS — env-gated.
- * compare_accum: byte-walk of M_coupled (oracle gate; GIZMO_NLR_ORACLE=1).
- * ========================================================================== */
-
-double ThermalFBSpec::compare_accum(const AccumData& local, const AccumData& oracle)
-{
-    const double va = (double)local.M_coupled;
-    const double vb = (double)oracle.M_coupled;
-    /* Denom floor = max(1, |a|, |b|) keeps relative comparisons stable when
-     * M_coupled is tiny (e.g. early-step transient): avoids amplifying
-     * floating-point noise on small denominators (codex review 2026-05-15). */
-    const double denom = std::fmax(1.0, std::fmax(std::fabs(va), std::fabs(vb)));
-    return std::fabs(va - vb) / denom;
 }
 
 #else  /* !GALSF_FB_THERMAL */

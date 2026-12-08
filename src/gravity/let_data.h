@@ -1,31 +1,102 @@
 /*! \file let_data.h
- *  \brief Step 13 Phase 9.1b -- Locally Essential Tree (LET) wire-format and
+ *  \brief Locally Essential Tree (LET) wire-format and
  *         per-rank-payload data structures.
  *
- *  Phase 9 of the Step-13 GPU domain/gravity port replaces the iterative
- *  do-while(ndone<NTask) gravity export with a one-shot LET exchange: each
- *  rank ships every other rank the local-tree subtrees that are "essential"
- *  for that rank's particles, then walks its own particles through the
- *  resulting foreign tree without mid-walk MPI.
+ *  Replaces the iterative do-while(ndone<NTask) gravity export with a
+ *  one-shot LET exchange: each rank ships every other rank the local-tree
+ *  subtrees that are "essential" for that rank's particles, then walks its
+ *  own particles through the resulting foreign tree without mid-walk MPI.
  *
  *  This header defines:
  *    - struct LETPerRankPayload  -- ~96 bytes / remote rank, broadcast via
  *      MPI_Allgather to inform the LET pack on every rank what each remote
  *      rank's particles look like (worst-case bounds for opening criteria).
- *    - struct LETNodeWire        -- fixed-size record for one shipped foreign
- *      node, packed contiguously: { remote_id, NODE, extNODE }.  Remote_id
- *      is the source rank's Nodes_base[] index, used as the lookup key in
- *      the unpack pointer-remap step (9.1e).
- *
- *  See ~/.claude/projects/.../memory/handoff_step13_phase9_walk_audit.md for
- *  the audit of all 20 walk-kernel opening branches that drove the LET
- *  payload design.
+ *    - struct LETNodeWire        -- the full record of one shipped foreign node
+ *      { remote_id, NODE, extNODE, leaf identity }.  A destination's import is
+ *      packed and relabelled into these; what crosses the network is their compact
+ *      encoding (let_pack.cc, the wire codec), and the receiver decodes it back
+ *      into this form before installing.
  */
 #ifndef GIZMO_LET_DATA_H
 #define GIZMO_LET_DATA_H
 
 #include <stdint.h>
 #include "../declarations/allvars.h"
+
+/* Device-callable without forcing a Kokkos dependency on host-only includers. */
+#ifndef KOKKOS_INLINE_FUNCTION
+#define KOKKOS_INLINE_FUNCTION inline
+#endif
+
+
+/* How a foreign (imported) node was shipped, carried per node on the LET wire and mirrored into
+ * the receiver's ForeignLeafTag sidecar.  This is what makes "can this node be descended?" an
+ * explicit property of the import rather than something the walk infers from pointer values.
+ *
+ * The sender prunes the import against its own evaluation of the opening predicate: a node no
+ * target on the receiving rank would open is shipped WITHOUT its children.  Any later walk that
+ * evaluates the predicate STRICTER than the sender did can then ask to descend a node whose
+ * children were never sent.  Inferring that from `nextnode < 0` catches it only under the last
+ * topleaf, where the subtree's exit resolves to "end of walk"; under every other topleaf the exit
+ * resolves to a VALID SIBLING, so the walk steps out of the foreign subtree and drops that node's
+ * mass with no diagnostic at all.  Tagging the truncation where it happens makes the test exact
+ * for every topleaf. */
+#define LET_LEAF_TAG_NODE                0  /* interior node; its children were shipped -> descendable */
+#define LET_LEAF_TAG_REAL_LEAF           1  /* single-particle leaf; terminal, consume with leaf semantics */
+#define LET_LEAF_TAG_TRUNCATED_AGGREGATE 2  /* aggregate shipped multipole-only because the sender's cover
+                                             * closed on it; terminal, NOT descendable.  A rebuild against
+                                             * current positions re-runs that cover test, so a walk that
+                                             * opens one of these is asking for a tree that is merely
+                                             * stale -- repairable. */
+#define LET_LEAF_TAG_UNSHIPPABLE_SUBTREE 3  /* aggregate the sender found ESSENTIAL but could not ship
+                                             * whole: every child was a pseudo-particle or another rank's
+                                             * foreign node, so the children are not this sender's to
+                                             * send.  Terminal like the above, and NOT repairable -- the
+                                             * condition is topological, so rebuilding reproduces it
+                                             * exactly.  The two must not share a tag: the repair would
+                                             * spend a full tree+LET rebuild and then stop anyway.
+                                             * A malformed singleton (a one-particle node whose child is
+                                             * not a particle) is also marked with this, but no walk ever
+                                             * sees it: that is local tree corruption, and the pack stops
+                                             * the run collectively once every rank has packed. */
+
+typedef enum {
+    GRAV_NODE_LOCAL = 0,        /* not imported: ordinary local tree node */
+    GRAV_NODE_FOREIGN_OPENABLE, /* imported with its children -> may be descended */
+    GRAV_NODE_FOREIGN_LEAF,     /* imported single-particle leaf: terminal, leaf semantics */
+    GRAV_NODE_FOREIGN_TRUNCATED,/* multipole-only (imported so, or another rank's top leaf whose subtree was not shipped):
+                                 * terminal, and opening it means the import is short */
+    GRAV_NODE_FOREIGN_UNSHIPPABLE /* terminal, and opening it means the import is short in a way no
+                                   * rebuild can fix -- the sender never owned the children */
+} grav_node_kind_t;
+
+/* Classify a node ONCE, before any decision that might descend it.  Both walks call this ahead of
+ * the single-particle branch AND the acceptance predicate, so the wire tag is the single authority
+ * on descendability and no path can reach `nextnode` on a node whose children were never sent.
+ * The nextnode<0 sentinel is kept as a backstop: a node the packer failed to tag is still treated
+ * as terminal rather than followed. */
+KOKKOS_INLINE_FUNCTION
+grav_node_kind_t grav_classify_node(int in_foreign, int leaf_tag, int nextnode, unsigned int bitflags)
+{
+    /* Another rank's top leaf that no target here would open, so its owner shipped nothing for it (marked at install, and only
+     * there): the replicated copy already carries the owner's moments.  It is used where it stands, exactly like a truncated
+     * imported aggregate, and opening it means the import is short.  Any other node of this rank's own tree is local, so a
+     * pointer into the pseudo-particles from an unmarked node still reaches the walks' pseudo-particle stop. */
+    if(!in_foreign) {return (bitflags & (1u << BITFLAG_SUBTREE_NOT_IMPORTED)) ? GRAV_NODE_FOREIGN_TRUNCATED : GRAV_NODE_LOCAL;}
+    if(leaf_tag == LET_LEAF_TAG_REAL_LEAF) {return GRAV_NODE_FOREIGN_LEAF;}
+    if(leaf_tag == LET_LEAF_TAG_UNSHIPPABLE_SUBTREE) {return GRAV_NODE_FOREIGN_UNSHIPPABLE;}
+    if(leaf_tag == LET_LEAF_TAG_TRUNCATED_AGGREGATE || nextnode < 0) {return GRAV_NODE_FOREIGN_TRUNCATED;}
+    return GRAV_NODE_FOREIGN_OPENABLE;
+}
+
+/* A terminal node is consumed where it stands; only these two kinds may reach the accept path
+ * after the predicate says OPEN. */
+KOKKOS_INLINE_FUNCTION
+int grav_node_is_terminal(grav_node_kind_t k)
+{
+    return (k == GRAV_NODE_FOREIGN_LEAF || k == GRAV_NODE_FOREIGN_TRUNCATED
+            || k == GRAV_NODE_FOREIGN_UNSHIPPABLE);
+}
 
 /* ----------------------------------------------------------------------
  * Per-rank payload (LET pack input)
@@ -37,9 +108,13 @@
  * to ship.
  *
  * Worst-case bounds:
- *   bbox_min/max         : tightest AABB containing all of R's particles
- *                          (or R's topleaf bboxes — implementation choice).
- *                          min_dist(node, bbox) gives r-bound for all r-in-test.
+ *   bbox_min/max         : union AABB of R's owned topleaf boxes. RETAINED FOR
+ *                          WIRE COMPAT + has_cover ONLY -- the LET pack no longer
+ *                          uses these coords for essentiality: it walks R's
+ *                          per-topleaf cover TREE (each topleaf box tested
+ *                          separately, built sender-side from replicated topleaf
+ *                          geometry), which restores the min_dist selectivity the
+ *                          single union box destroyed for spatially-spread ranks.
  *   min_OldAcc           : min(P[i].OldAcc) over R's particles.  The
  *                          relative criterion `M*len² > r⁴ * OldAcc * C`
  *                          opens more aggressively when OldAcc is small;
@@ -75,17 +150,79 @@ struct LETPerRankPayload {
     int    has_sink;
     int    has_cover;       /* rank owns >=1 local topleaf; receivers with has_cover==0 (empty
                                ranks) are shipped nothing -- the no-real-receiver guard. */
+    int    n_orphans;       /* count of this rank's drift-orphan receiver-cover records (see
+                               LETOrphanRecord). Rides this Allgather so every rank learns every
+                               rank's orphan count -> the orphan-record Allgatherv is entered
+                               collectively (all ranks agree total>0) or skipped (total==0). */
+    int    n_clusters;      /* count of this rank's rule-1 cluster cover leaves (see LETCoverLeaf).
+                               Rides this Allgather exactly like n_orphans so the cluster-cover
+                               Allgatherv is entered collectively (all ranks agree total>0). */
+    /* NOTE (per-cover scalar refinement): min_OldAcc/max_soft_by_type/min_soft/has_sink here are
+       the WHOLE-RANK worst case, DERIVED (reduced) from the per-topleaf LETTopleafScalars table so
+       they can never drift from it (SSOT). LET essentiality now reads the per-TOPLEAF scalars from
+       that table (target-local, tighter); these whole-rank values remain for has_cover + wire-compat
+       + a conservative fallback (e.g. the empty-owned-topleaf case, baked into the table by the owner). */
 };
-/* Sizeof = 14 doubles + 2 ints = 120 B (8-B aligned, no tail pad).
- * Total bandwidth for the per-rank Allgather: NTask * 120 B (e.g. 120 KB at
- * NTask=1024) -- negligible. */
+/* LETPerRankPayload sizeof = 14 doubles + 3 ints (+4 tail pad) = 128 B (8-B aligned).
+ * Per-rank Allgather bandwidth: NTask * 128 B (e.g. 128 KB at NTask=1024) -- negligible. */
+
+/* Per-topleaf worst-case opening-criterion scalars for the LET cover tree. One record per topleaf,
+ * aggregated over the OWNER rank's particles falling in that topleaf, Allgatherv'd (mirroring the
+ * DomainMoment exchange) so every sender holds every receiver-topleaf's scalars. The LET cover tree
+ * feeds each source node the DECIDING topleaf's OWN scalars instead of the rank-wide worst case:
+ * a strictly TARGET-LOCAL refinement of the same opening predicate (fewer spurious opens; strict
+ * subset of the whole-rank essential set; the permanent under-import detector is the hard gate). */
+struct LETTopleafScalars {
+    double min_OldAcc;           /* relative-accel criterion (min over the topleaf's particles) */
+    double max_soft_by_type[6];  /* relative-softening open (max per type over the topleaf) */
+    double min_soft;             /* non-NEIGHBORS node-softening open (min over the topleaf) */
+    double max_displacement;     /* how far, per axis, any of these targets may move over the tree's expected lifetime;
+                                  * the sender widens the leaf's box by it, as it widens its own nodes by their vmax */
+    int    has_sink;             /* sink-direct gate (any Type-5 in the topleaf) */
+    int    populated;            /* 1 iff this owned topleaf actually holds >=1 local target particle; 0 = empty
+                                  * (no real targets). Empty leaves formerly got a whole-rank worst-case fallback
+                                  * (port-safety over-coverage) which made them FALSE targets and defeated the
+                                  * per-topleaf PM-cull -> whole-tree LET import. Cover excludes !populated leaves. */
+};
+
+/* Drift-orphan receiver-cover record.  Under ADAPTIVE_TREEFORCE_UPDATE the tree is REUSED while
+ * particles drift; a particle still RESIDENT/local on rank R can drift so its Father chain reaches a
+ * topleaf t whose DomainTask[t] != R (t is only the current tree geometry containing it -- NOT a
+ * change of which rank owns the target).  Such a target is outside every one of R's OWNED-topleaf
+ * cover boxes, so R's per-topleaf cover would drop it -> under-import.  Instead R publishes one orphan
+ * record per reached foreign topleaf t (merged worst-case over R's local orphans reaching t); every
+ * sender appends it to R's cover as an extra leaf with topleaf t's box geometry + these scalars.
+ * The receiver rank R is implied by the Allgatherv slice this record arrives in (see g_orphan_off). */
+struct LETOrphanRecord {
+    int    topleaf;              /* reached foreign topleaf t: cover-leaf geometry = DomainNodeIndex[t] box */
+    int    _pad;                 /* 8-B align */
+    struct LETTopleafScalars s;  /* merged worst-case opening scalars over R's local targets reaching t */
+};
+
+/* One RULE-1 cluster cover leaf: an arbitrary AABB over a group of R's target particles + the conservative
+ * opening scalars over that group.  A rank's targets are grouped WITHIN each populated owned topleaf by
+ * softening OCTAVE (floor(log2(ForceSoftening_KernelRadius))) and by the octave of their displacement over
+ * the tree's lifetime -- one cluster per distinct pair present -- so an over-softened subset gets its OWN
+ * tight box carrying its large softening instead of smearing that softening over the whole topleaf box (the
+ * measured LET over-import), and a few fast targets get their own box widened by their own motion instead of
+ * widening everyone else's.  Clusters are Allgatherv'd (like
+ * orphan records) so every sender holds every receiver's cluster leaves for the cover-tree essentiality
+ * test.  This struct doubles as the in-memory cover-leaf scratch (clusters + orphans both become these). */
+struct LETCoverLeaf {
+    double bmin[3], bmax[3];     /* tight AABB over the group's member positions at build time (arbitrary, NOT
+                                  * Nodes[]-backed); the sender widens it by s.max_displacement */
+    struct LETTopleafScalars s;  /* min_OldAcc / max_soft_by_type / min_soft / max_displacement / has_sink over the group
+                                  * (populated=1) */
+};
 
 /* ----------------------------------------------------------------------
- * Wire format for one shipped foreign node (LET payload exchange)
+ * Full record for one shipped foreign node.
  *
- * Each shipped node is a packed record { remote_id, NODE, extNODE }.  NODE+extNODE
- * bytes are copied verbatim from the sender's UVM Nodes_base/Extnodes_base — both
- * sides have identical compile flags so byte layouts match.
+ * The sender packs a destination's import into these { remote_id, NODE, extNODE, leaf identity }
+ * records; the wire codec in let_pack.cc then encodes each one into a compact form that leaves out
+ * the fields no reader of an imported node uses, and the receiver decodes that back into this
+ * record before installing it.  Both sides have identical compile flags, so they agree on the
+ * fields.
  *
  * By the time a node is shipped, the SENDER has relabelled NODE.u.d.{sibling,nextnode}
  * into WIRE-LOCAL topology: each value is either a wire index into this sender's
@@ -96,7 +233,11 @@ struct LETPerRankPayload {
  * ---------------------------------------------------------------------- */
 struct LETNodeWire {
     int    remote_id;      /* sender's Nodes_base index (identity/debug only; NOT topology) */
-    int    leaf_tag;       /* 1 = real foreign single-particle leaf source; 0 = node/multipole.
+    int    leaf_tag;       /* LET_LEAF_TAG_* (gravtree_opening.h): 0 = node whose children were
+                            * shipped, 1 = real single-particle leaf, 2 = aggregate shipped
+                            * multipole-only because the sender's opening test closed on it --
+                            * terminal and NOT descendable, which the receiver's walk must know
+                            * explicitly rather than infer from a continuation pointer.
                             * A foreign singleton (one particle, shipped as a synthesized terminal
                             * multipole) must be consumed with PARTICLE-LEAF secondary-source
                             * semantics, not node semantics -- see the leaf-identity sidecar below
@@ -116,14 +257,18 @@ struct LETNodeWire {
                             * force (which uses the pure ForceSoftening) -- the rank-asymmetric softening
                             * that injects momentum under adaptive softening.  Carry the pure value. */
     int     leaf_type;     /* source particle Type -> ptype_sec */
-    int     _pad1;         /* explicit tail pad to keep the record 8B-aligned */
+    int     _pad1;         /* explicit tail pad: keeps an array of these records 8-byte aligned */
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    MyIDType leaf_id;      /* source particle ID for a real leaf, 0 otherwise: the key into the Hermite
+                            * passes' owner-side source table (HermiteGhostTab) */
+#endif
 };
 #ifdef __cplusplus
 #include <cstddef>
-/* The wire record is the unit MPI_Alltoallv exchanges (sizeof(LETNodeWire) bytes); all ranks compile
- * the same struct, so the ABI is self-consistent per build.  Adding the leaf sidecar is an INTENTIONAL
- * wire-layout change -- assert structural/alignment invariants (NOT a brittle compile-flag-independent
- * numeric size) so an accidental reorder/misalignment fails loudly at compile time. */
+/* The full record lives in arrays (the pack's scratch) and as the decoder's output; it never crosses the
+ * network as such -- the wire codec in let_pack.cc sends its fields one by one.  Assert the structural /
+ * alignment invariants (NOT a brittle compile-flag-dependent numeric size) so an accidental reorder or
+ * misalignment fails loudly at compile time. */
 static_assert(offsetof(struct LETNodeWire, node) % alignof(struct NODE) == 0,
               "LETNodeWire.node misaligned vs struct NODE alignment");
 static_assert(sizeof(struct LETNodeWire) >= sizeof(struct NODE) + sizeof(struct extNODE),
@@ -131,12 +276,9 @@ static_assert(sizeof(struct LETNodeWire) >= sizeof(struct NODE) + sizeof(struct 
 static_assert(sizeof(struct LETNodeWire) % 8 == 0,
               "LETNodeWire not 8-byte aligned");
 #endif
-/* Wire size: 8 B header + sizeof(NODE) + sizeof(extNODE).  NODE is ALIGN(32);
- * with all #ifdef payloads off, sizeof(NODE) ~ 144 B, sizeof(extNODE) ~ 80 B,
- * total ~ 232 B per shipped node.  With heavy payloads (RT_USE_GRAVTREE,
- * SINK_*, ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION) it inflates to ~400-500 B.
- * The post-build pad in NODE.u.d (after the struct fields, before the union
- * close) is included in sizeof(NODE) so the wire layout is unambiguous. */
+/* What a record costs on the wire is set by the codec's field list, not by this struct: a FULL record
+ * carries every field a reader of an imported node uses, a LEAF record (most single-particle leaves)
+ * fewer; both depend on the compile flags. */
 
 /* ----------------------------------------------------------------------
  * Foreign-leaf sidecar arrays (receiver side).
@@ -144,15 +286,23 @@ static_assert(sizeof(struct LETNodeWire) % 8 == 0,
  * The receiver walk reads node fields from Nodes_base[] (CPU) / the GPU SoA, neither of which can
  * carry per-foreign-leaf particle identity (NODE is shared with the local tree and must not be
  * fattened).  These three parallel arrays hold the installed leaf identity for the foreign-node
- * range, sized MaxForeignNodes and indexed by foreign_slot = no - (MaxPart + MaxNodes) -- NOT the
- * ordinary node SoA index no - MaxPart.  Allocated/freed with the foreign-node arena in
- * force_treeallocate/force_treefree; memset-0 reset on each LET exchange (let_run_exchange).  The GPU
- * mirror lives in the tree SoA (foreign_leaf_*), scattered from these in gpu_scatter_foreign_to_soa.
+ * range, sized AllocatedForeignNodes and indexed by foreign_slot = no - (TreeNodeIndexBase + MaxNodes) --
+ * NOT the ordinary node SoA index no - TreeNodeIndexBase.  Allocated and zeroed with the foreign-node
+ * storage (in force_treeallocate for the storage it reserves, in force_tree_grow_foreign_storage for a
+ * larger import) and freed in force_treefree; the install writes every slot of the import, and a slot
+ * past it is reachable from no node.  The GPU mirror lives in the tree SoA
+ * (foreign_leaf_*), copied from these by gpu_mirror_publish_imported_batch.
  * ---------------------------------------------------------------------- */
-extern int     *ForeignLeafTag;   /* 1 = real foreign single-particle leaf; 0 = node/multipole */
+extern int     *ForeignLeafTag;   /* one of LET_LEAF_TAG_* above: NODE (descendable), REAL_LEAF, or
+                                   * TRUNCATED_AGGREGATE.  Read it through grav_classify_node -- the
+                                   * last two are both terminal but mean different things, so a bare
+                                   * nonzero test would consume a truncated aggregate as a leaf. */
 extern int     *ForeignLeafType;  /* source particle Type for a foreign leaf  (-> ptype_sec) */
 extern MyFloat *ForeignLeafZeta;  /* source particle AGS_zeta for a foreign leaf (-> zeta_sec) */
 extern MyFloat *ForeignLeafSoft;  /* source particle ForceSoftening for a foreign leaf (-> h_p) */
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+extern MyIDType *ForeignLeafID;   /* source particle ID for a foreign leaf, same indexing; SharedSpace, own capacity */
+#endif
 
 /* Subtree-exit on the wire: a relabelled sibling/nextnode that leaves the shipped
  * subtree carries LET_WIRE_EXIT (defined in let_pack.cc), which the receiver maps to
@@ -160,7 +310,7 @@ extern MyFloat *ForeignLeafSoft;  /* source particle ForceSoftening for a foreig
  * leaves a subtree; all other topology is wire-local. */
 
 /* ----------------------------------------------------------------------
- * Per-subtree header (Phase 9.1e_v2)
+ * Per-subtree header
  *
  * Sender emits one LETSubtreeHeader per OUR topleaf shipped to a given
  * receiver R.  The header tells the receiver:
@@ -187,7 +337,7 @@ struct LETSubtreeHeader {
 };
 
 /* ----------------------------------------------------------------------
- * Function prototypes (defined in let_pack.cc, 9.1c-e)
+ * Function prototypes (defined in let_pack.cc)
  * ---------------------------------------------------------------------- */
 
 #ifdef __cplusplus
@@ -195,27 +345,11 @@ extern "C" {
 #endif
 
 /*! Compute this rank's LETPerRankPayload from local particle state.  Called
- *  once per gravity-tree build, just before the LET exchange.
- *
- *  If active_bitmap is non-NULL: bbox spans only ACTIVE topleaves on this
- *  rank, and per-particle bounds (OldAcc, softening, has_sink) span only
- *  ActiveParticleList.  This is the Phase 9.5 "tight" mode -- safe iff the
- *  receiver's walk only consults LET data for its active particles.
- *
- *  If active_bitmap is NULL: bbox spans all MY topleaves and per-particle
- *  bounds span all NumPart.  Phase 9.4 conservative mode -- always safe,
- *  including for RT/TREECOL walks that may consult foreign-tree column
- *  density for non-active particles. */
-void let_compute_local_payload(struct LETPerRankPayload *out,
-                               const uint64_t *active_bitmap,
-                               int bitmap_n_words);
-
-/*! Phase 9.5: compute this rank's active-topleaf bitmap.  bitmap is sized
- *  n_words = (NTopleaves+63)/64 uint64_t.  Bit tl is set iff topleaf tl is
- *  owned by this rank AND at least one particle in ActiveParticleList lives
- *  in it.  If ActiveParticleList is empty, all of MY topleaves' bits are set
- *  (conservative fallback).  Bits for topleaves owned by other ranks are 0. */
-void let_compute_local_active_bitmap(uint64_t *bitmap, int n_words);
+ *  once per gravity-tree build, just before the LET exchange.  bbox spans all MY
+ *  topleaves and per-particle bounds span all NumPart: always safe, including for
+ *  RT/TREECOL walks that may consult foreign-tree column density for non-active
+ *  particles. */
+void let_compute_local_payload(struct LETPerRankPayload *out);
 
 /*! MPI_Allgather all ranks' LETPerRankPayload into a buffer indexed by rank
  *  (so payload[r] gives rank r's payload).  Returns 0 on success. */
@@ -226,18 +360,18 @@ int  let_exchange_payloads(const struct LETPerRankPayload *local,
  *  array.  Walks Nodes_base[] from the root, including each node n the shared
  *  opening predicate would OPEN for R's cover (let_node_essential_for_rank).
  *  Ships nothing to a receiver with no local cover (all_ranks[R].has_cover==0).
- *  receiver_active_bitmap is consulted ONLY in the experimental active-receiver-
- *  cover mode (LET_ACTIVE_RECEIVER_COVER_EXPERIMENTAL); it is NULL on the default
- *  all-local path.  Returns the number of nodes packed; *out grown as needed. */
-int  let_pack_for_rank(int R,
+ *  own_topleaves[0..n_own_topleaves) lists this rank's top leaves that have
+ *  a subtree to pack, in ascending order; it does not depend on R, so the caller builds it once
+ *  per exchange.  Returns the number of nodes packed; *out grown as needed. */
+struct LETPackContext;   /* the packing scratch, private to let_pack.cc */
+int  let_pack_for_rank(struct LETPackContext *pk, int R,
                        const struct LETPerRankPayload *all_ranks,
+                       const int *own_topleaves, int n_own_topleaves,
                        struct LETNodeWire **out_buf,
                        int *out_capacity,
                        struct LETSubtreeHeader **out_hdr_buf,
                        int *out_hdr_capacity,
-                       int *out_hdr_count,
-                       const uint64_t *receiver_active_bitmap,
-                       int bitmap_n_words);
+                       int *out_hdr_count);
 
 /*! LET exchange outcome.  Distinguishes the retryable foreign-arena overflow
  *  (force_treebuild grows the arena and rebuilds) from non-retryable failures
@@ -248,48 +382,81 @@ typedef enum {
     LET_OK = 0,
     LET_OVERFLOW_RETRYABLE,   /* receiver foreign arena too small; rebuild larger */
     LET_PACK_OOM,             /* send-buffer realloc failed; not retryable */
+    LET_ARENA_SHORT,          /* a round of transport buffers does not fit the Base arena; not
+                                 retryable, and decided collectively, so every rank carries it.
+                                 Separate from PACK_OOM because that one is a single rank's failed
+                                 realloc: the two want different reporting, and only the rank that
+                                 is actually short has anything to say about this one. */
+    LET_FOREIGN_STORAGE_SHORT,/* no node memory to hold the foreign nodes this rank counted; decided
+                                 collectively, so every rank carries it.  Distinct from
+                                 OVERFLOW_RETRYABLE, which means the import does not fit the INDEX
+                                 range and IS fixed by rebuilding with a larger ceiling: this one is
+                                 the memory itself running out, which a rebuild cannot change. */
     LET_UNPACK_INTERNAL       /* malformed exchange; not retryable */
 } let_exchange_status_t;
 
-/*! Adaptive lower bound (in nodes) on the LET foreign-node arena MaxForeignNodes.
- *  0 at startup; force_treebuild ratchets it up on a retryable overflow so the
- *  arena self-sizes to the run's evolving clustering.  force_treeallocate is the
- *  sole consumer.  NOT a parameter: All.LETAllocFactor is the input floor, this is
- *  the runtime adaptive floor.  Not restart-persisted (recomputed each run). */
+/*! Adaptive lower bound (in nodes) on the foreign-node INDEX ceiling MaxForeignNodes.
+ *  0 at startup; force_treebuild ratchets it up when an import does not fit the index
+ *  range, so the range follows the run's evolving clustering.  force_treeallocate is the
+ *  sole consumer, and it starts the range from the local tree's own size plus a synthesis
+ *  allowance, which does not predict what a rank imports; this floor is what sizes the range
+ *  thereafter.  Restart-persisted, since it co-determines the index layout a restart file's
+ *  serialized node indices were written against.
+ *  It does NOT hold node memory: the nodes are allocated to this rank's own imports
+ *  (AllocatedForeignNodes), so a generous ceiling costs only its Nextnode ints. */
 extern long long RuntimeMinLETForeignNodes;
 
-/*! Two-phase MPI exchange + local install in one scope.  Phase 1 Alltoalls
- *  per-rank node-counts and header-counts; Phase 2 Alltoallvs the
- *  LETNodeWire and LETSubtreeHeader bytes; then directly calls
+/*! Since-start high-water of Numforeignnodes (the peak foreign nodes actually
+ *  installed by any LET exchange). Diagnostic only: the memory ledger reports
+ *  foreign "used" from this, because Numforeignnodes itself is reset to 0 by
+ *  force_treeallocate before a controlled-stop ledger fires -- current-at-print
+ *  would read a misleading 0. Updated at the let_pack install site. */
+extern long long Numforeignnodes_highwater;
+
+/*! MPI exchange + local install in one scope, in two passes.  The first
+ *  Alltoalls per-rank record counts, encoded sizes (in stream units) and header
+ *  counts; the second Alltoallvs the encoded streams and LETSubtreeHeader bytes;
+ *  then directly calls
  *  let_unpack_and_install on the received buffers before freeing all
  *  scratch in strict LIFO order.  Inlining the install keeps mymalloc
  *  stack discipline correct -- earlier draft returned flat_recv /
  *  flat_hdr_recv to the caller, leaving them mid-stack and triggering
- *  "not the last allocated block" aborts when intermediates were freed. */
-let_exchange_status_t let_exchange_nodes(struct LETNodeWire **send_buf_per_rank,
+ *  "not the last allocated block" aborts when intermediates were freed.
+ *
+ *  the second pass runs in windows over the peer offsets rather than as one exchange of
+ *  everything, because the flattened send and receive buffers live in the Base
+ *  arena, which is a fixed reservation and on a large run cannot hold a whole
+ *  exchange at once.  Each window is sized from the arena's own remaining space,
+ *  so a run with room still exchanges in a single window. */
+let_exchange_status_t let_exchange_nodes(unsigned char **send_buf_per_rank,
                         const int *send_count_per_rank,
+                        const int *send_units_per_rank,
                         struct LETSubtreeHeader **send_hdr_per_rank,
                         const int *send_hdr_count_per_rank,
                         long long *foreign_needed_out);
 
-/*! Install received foreign nodes into Nodes_base[] / Extnodes_base[] /
- *  SoA at slots [MaxPart+MaxNodes, MaxPart+MaxNodes+Numforeignnodes): rebase each
+/*! Decode the received streams and install the foreign nodes into Nodes_base[] / Extnodes_base[] /
+ *  SoA at slots [TreeNodeIndexBase+MaxNodes, TreeNodeIndexBase+MaxNodes+Numforeignnodes): rebase each
  *  wire-local sibling/nextnode to slot_base+wire, map LET_WIRE_EXIT to the owning
  *  topleaf's continuation, redirect each affected local topleaf's u.d.nextnode to
  *  the corresponding foreign subtree root.  Returns LET_OK on success.
  *
- *  CRITICAL: if Numforeignnodes would exceed MaxForeignNodes after install,
- *  endrun() with the LETAllocFactor restart message (matches Phase 9.0
- *  buffer-overflow policy).  Future option (b) -- graceful shrink + revert
- *  to legacy export -- documented in handoff_step13_phase9_locked.md but
- *  not implemented unless practical memory limits demand it. */
-let_exchange_status_t let_unpack_and_install(const struct LETNodeWire *recv_buf,
+ *  foreign_slot_prefix[r] is where sender r's nodes start, as a prefix sum over the
+ *  whole receive vector.  A sender therefore occupies the same slots whichever
+ *  exchange window carried it, which is what lets the walk -- and so the order the
+ *  gravity sum accumulates in -- stay independent of the exchange schedule.
+ *
+ *  Capacity is checked against the complete receive vector by the caller, before
+ *  the first window installs anything; the per-sender bound in here is the
+ *  backstop.  On overflow the return is RETRYABLE and force_treebuild ratchets the
+ *  arena and rebuilds -- all overflow messaging is owned by that loop. */
+let_exchange_status_t let_unpack_and_install(const unsigned char *recv_buf,
                             const int *recv_count_per_rank,
-                            int recv_count_total,
+                            const int *recv_units_per_rank,
                             const struct LETSubtreeHeader *recv_hdr_buf,
                             const int *recv_hdr_count_per_rank,
                             int recv_hdr_count_total,
-                            long long *foreign_needed_out);
+                            const int *foreign_slot_prefix);
 
 /*! Top-level LET exchange.  Called from gravity_tree() after the local tree
  *  is built and force_exchange_pseudodata() has run.  Composes the four
@@ -297,6 +464,21 @@ let_exchange_status_t let_unpack_and_install(const struct LETNodeWire *recv_buf,
  *  (on overflow) the total foreign-node capacity the receiver needed, so the
  *  force_treebuild retry loop can ratchet RuntimeMinLETForeignNodes. */
 let_exchange_status_t let_run_exchange(long long *foreign_needed_out);
+
+/*! Targeted on-demand LET patch for incomplete imports.  Fetches only the missing
+ *  children of truncated foreign nodes recorded by the walk from their owning ranks
+ *  and installs them in place into existing foreign headroom, avoiding a global
+ *  tree rebuild when a small handful of nodes are opened after drift/feedback.
+ *  Collective across MPI_COMM_WORLD.  Returns 1 if all shortfalls were patched
+ *  in place (caller may re-run the walk immediately), or 0 if a full tree rebuild
+ *  is required (e.g. shortfall list overflow, insufficient foreign headroom, or
+ *  unpatchable target). */
+int let_patch_shortfalls(long long *nodes_added_global_out, long long *roots_patched_global_out);
+
+/*! Notify the LET patch provenance tracker that local particle slots in the standing
+ *  tree were swapped or removed (MAINTAIN_TREE_IN_REARRANGE), invalidating cached
+ *  particle-head bucket identifiers exported before the rearrangement. */
+void let_note_particle_slots_rearranged(void);
 
 /*! LET completeness finalizer.  Call from force_treebuild() after
  *  gpu_scatter_pseudo_to_soa(): redirects provably-empty unredirected foreign

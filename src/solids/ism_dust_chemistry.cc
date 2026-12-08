@@ -11,15 +11,14 @@
 #include "grain_collisional_outcomes.h"
 
 
-/* Chunk 1 (Phase 2 post-cooling-kernel port, 2026-05-26) -- single source
- * of truth for update_dust_processes and its full hot-path call graph now
- * lives in ism_dust_chemistry_functions.h. This .cc retains only host-only
- * helpers (Initialize_*, SNe/wind/AGB yield helpers, renormalize, the three
- * diagnostic check_* functions) plus the eos.cc-style non-inline include
- * below that emits the host external symbols for the migrated set.
+/* Single source of truth for update_dust_processes and its full hot-path
+ * call graph lives in ism_dust_chemistry_functions.h. This .cc retains only
+ * host-only helpers (Initialize_*, SNe/wind/AGB yield helpers, renormalize,
+ * the three diagnostic check_* functions) plus the eos.cc-style non-inline
+ * include below that emits the host external symbols for the migrated set.
  *
- * Chunk 1 contract: no call-site changes anywhere; pre-existing host call
- * chain (cooling_parent_routine -> host scatter loop ->
+ * No call-site changes anywhere; the host call chain
+ * (cooling_parent_routine -> host scatter loop ->
  * finish_cooling_host_deferred_dust_updates -> update_dust_processes)
  * resolves to the same external symbol it did before. */
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
@@ -36,6 +35,34 @@
  */
 
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
+
+
+#if defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
+/* host-only: computes the 4 bin-geometry-only coefficients (via superposition at the 4 unit
+   vectors, using the KOKKOS_INLINE_FUNCTION ISMDustChemEvo_explicit_shat_coag_poly from
+   ism_dust_chemistry_functions.h) so ISMDustChemEvo_fast_shat_coag_poly can replace the O(N_bins^3)
+   per-particle polynomial evaluation with an O(1) 4-term dot product against cached coefficients.
+   Runs once, called from Initialize_ISMDustChem_Global_Variables() below, before any
+   gizmo_gpu_sync_all() call pushes the populated All struct to device. Symbol owned by this TU
+   (ism_dust_chemistry.cc) only -- do not add a definition to ism_dust_chemistry_functions.h,
+   which is included non-inline by 5 different .cc files. */
+void ISMDustChemEvo_precompute_poly_coeffs(void)
+{
+    int bin_i, bin_j;
+    for (bin_i=0; bin_i<NUM_ISMDUSTCHEM_SIZE_BINS; bin_i++) {
+        double ail = All.ISMDustChem_GrainBinEdges[bin_i], aiu = All.ISMDustChem_GrainBinEdges[bin_i+1], aic = All.ISMDustChem_GrainBinCenters[bin_i];
+        for (bin_j=0; bin_j<NUM_ISMDUSTCHEM_SIZE_BINS; bin_j++) {
+            double ajl = All.ISMDustChem_GrainBinEdges[bin_j], aju = All.ISMDustChem_GrainBinEdges[bin_j+1], ajc = All.ISMDustChem_GrainBinCenters[bin_j];
+            /* Iij is bilinear in (Ni,si) vs (Nj,sj):
+             * Iij = C_NiNj*Ni*Nj + C_Njsi*si*Nj + C_Nisj*Ni*sj + C_sisj*si*sj */
+            All.ISMDustChem_C_NiNj[bin_i][bin_j] = ISMDustChemEvo_explicit_shat_coag_poly(ail,aiu,aic, ajl,aju,ajc, 1,0, 1,0);
+            All.ISMDustChem_C_Njsi[bin_i][bin_j] = ISMDustChemEvo_explicit_shat_coag_poly(ail,aiu,aic, ajl,aju,ajc, 0,1, 1,0);
+            All.ISMDustChem_C_Nisj[bin_i][bin_j] = ISMDustChemEvo_explicit_shat_coag_poly(ail,aiu,aic, ajl,aju,ajc, 1,0, 0,1);
+            All.ISMDustChem_C_sisj[bin_i][bin_j] = ISMDustChemEvo_explicit_shat_coag_poly(ail,aiu,aic, ajl,aju,ajc, 0,1, 0,1);
+        }
+    }
+}
+#endif
 
 
 /* Intializes global dust variables at startup of runs */
@@ -59,68 +86,70 @@ void Initialize_ISMDustChem_Global_Variables()
     All.ISMDustChem_SilicateMetallicityFieldIndexTable[0] = 4;
     All.ISMDustChem_SilicateMetallicityFieldIndexTable[1] = 6;
     All.ISMDustChem_SilicateMetallicityFieldIndexTable[2] = 7;
-    // number of O, Mg, and Si in one formula unit of silicate dust
+    All.ISMDustChem_SilicateMetallicityFieldIndexTable[3] = 10;
+    // number of O, Mg, Si, and Fe in one formula unit of silicate dust
     All.ISMDustChem_SilicateNumberOfAtomsTable[0] = 3.63;
     All.ISMDustChem_SilicateNumberOfAtomsTable[1] = 1.06;
     All.ISMDustChem_SilicateNumberOfAtomsTable[2] = 1.;
-#if (GALSF_ISMDUSTCHEM_MODEL & 16) || (GALSF_ISMDUSTCHEM_MODEL & 32)
-    All.ISMDustChem_SilicateNumberOfAtomsTable[0] += 2; // add 2 more O atoms for silicates to account for excess O depletions with no known carrier
-#if (GALSF_ISMDUSTCHEM_MODEL & 32)
-    All.ISMDustChem_SilicateMetallicityFieldIndexTable[3] = 10; All.ISMDustChem_SilicateNumberOfAtomsTable[3] = 1.; // add extra Fe as well if not accounting for separate iron species
-#endif
-#endif
-#if (!(GALSF_ISMDUSTCHEM_MODEL & 4) && !(GALSF_ISMDUSTCHEM_MODEL & 16))
-    All.ISMDustChem_SilicateMetallicityFieldIndexTable[3] = 10; All.ISMDustChem_SilicateNumberOfAtomsTable[3] = 0.571; // add Fe as well if not accounting for iron inclusions
-#endif
+    All.ISMDustChem_SilicateNumberOfAtomsTable[3] = 0.571;
+    if (GALSF_ISMDUSTCHEM_SILICATE_COMPOSITION & 2) {All.ISMDustChem_SilicateNumberOfAtomsTable[0] += 2;} // add 2 more O atoms for silicates to account for excess O depletions with no known carrier
+    if (GALSF_ISMDUSTCHEM_SILICATE_COMPOSITION & 4) {All.ISMDustChem_SilicateNumberOfAtomsTable[3] += 1;} // add extra Fe to better match Fe depletions
+    if (GALSF_ISMDUSTCHEM_SILICATE_COMPOSITION & 8) {All.ISMDustChem_SilicateNumberOfAtomsTable[3] = 0;} // remove all Fe from silicates (use with separate metallic iron species)
     All.ISMDustChem_EffectiveSilicateDustAtomicWeight = 0.; for(j=0;j<GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES;j++) {All.ISMDustChem_EffectiveSilicateDustAtomicWeight += All.ISMDustChem_SilicateNumberOfAtomsTable[j] * All.ISMDustChem_AtomicMassTable[All.ISMDustChem_SilicateMetallicityFieldIndexTable[j]];}
-    if(GALSF_ISMDUSTCHEM_MODEL & 2) {
-        All.ISMDustChem_SpeciesBulkDens[0]=3.13;
-        All.ISMDustChem_SpeciesBulkDens[1]=2.25;
-        All.ISMDustChem_SpeciesBulkDens[2]=3.21;
-        All.ISMDustChem_SpeciesBulkDens[3]=7.86;
-    }
 
-#if (GALSF_ISMDUSTCHEM_MODEL & 2)
     All.ISMDustChem_Sil_Index = 0;
     All.ISMDustChem_Carb_Index = 1;
-    All.ISMDustChem_SiC_Index = 2;
-    All.ISMDustChem_FreeIron_Index = 3;
-    All.ISMDustChem_ORes_Index = 4;
-    All.ISMDustChem_InclIron_Index = 5;
-    for (j=0;j<6;j++) {All.ISMDustChem_SpeciesFieldIndexTable[j] = -1;}
+    All.ISMDustChem_FreeIron_Index = 2;
+    All.ISMDustChem_ORes_Index = 3;
+    All.ISMDustChem_InclIron_Index = 4;
+
+    // Internal densities for main dust species
+    All.ISMDustChem_SpeciesBulkDens[All.ISMDustChem_Sil_Index]=3.13; // g cm^-3
+    All.ISMDustChem_SpeciesBulkDens[All.ISMDustChem_Carb_Index]=2.25;
+    All.ISMDustChem_SpeciesBulkDens[All.ISMDustChem_FreeIron_Index]=7.86;
+
+    for (j=0;j<NUM_ISMDUSTCHEM_SPECIES_IDS;j++) {All.ISMDustChem_SpeciesFieldIndexTable[j] = -1;}
     // silicates and carbonaceous dust are always tracked
     All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_Sil_Index] = 0;
     All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_Carb_Index] = 1;
     All.ISMDustChem_TrackedSpeciesIDTable[0]=All.ISMDustChem_Sil_Index;
     All.ISMDustChem_TrackedSpeciesIDTable[1]=All.ISMDustChem_Carb_Index;
-#if (GALSF_ISMDUSTCHEM_MODEL & 4) || (GALSF_ISMDUSTCHEM_MODEL & 8)
-    /* 2=SiC, 3=free-flying iron, 4=O reservoir, 5=iron inclusions in silicates */
-    All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_SiC_Index] = 2;
-    All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_FreeIron_Index] = 3;
-    All.ISMDustChem_TrackedSpeciesIDTable[2]=All.ISMDustChem_SiC_Index;
-    All.ISMDustChem_TrackedSpeciesIDTable[3]=All.ISMDustChem_FreeIron_Index;
-#if (GALSF_ISMDUSTCHEM_MODEL & 4) && !(GALSF_ISMDUSTCHEM_MODEL & 8)
-    All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_InclIron_Index] = 4;
-    All.ISMDustChem_TrackedSpeciesIDTable[4]=All.ISMDustChem_InclIron_Index;
-#elif !(GALSF_ISMDUSTCHEM_MODEL & 4) && (GALSF_ISMDUSTCHEM_MODEL & 8)
-    All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_ORes_Index] = 4;
-    All.ISMDustChem_TrackedSpeciesIDTable[4]=All.ISMDustChem_ORes_Index;
-#elif (GALSF_ISMDUSTCHEM_MODEL & 4) && (GALSF_ISMDUSTCHEM_MODEL & 8)
-    All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_ORes_Index] = 4;
-    All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_InclIron_Index] = 5;
-    All.ISMDustChem_TrackedSpeciesIDTable[4]=All.ISMDustChem_ORes_Index;
-    All.ISMDustChem_TrackedSpeciesIDTable[5]=All.ISMDustChem_InclIron_Index;
-#endif
-#elif ((GALSF_ISMDUSTCHEM_MODEL & 16) || (GALSF_ISMDUSTCHEM_MODEL & 32)) && defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
-#if (GALSF_ISMDUSTCHEM_MODEL & 16)
-    All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_FreeIron_Index] = 2;
-    All.ISMDustChem_TrackedSpeciesIDTable[2]=All.ISMDustChem_FreeIron_Index;
-#endif
+    j=2; /* start index for any additional species beyond silicates and carbonaceous dust which are always tracked */
+    if (GALSF_ISMDUSTCHEM_MODEL & 2)
+    {
+        All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_FreeIron_Index] = j;
+        All.ISMDustChem_TrackedSpeciesIDTable[j]=All.ISMDustChem_FreeIron_Index;
+        j++;
+    }
+    if (GALSF_ISMDUSTCHEM_MODEL & 4)
+    {
+        All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_ORes_Index] = j;
+        All.ISMDustChem_TrackedSpeciesIDTable[j]=All.ISMDustChem_ORes_Index;
+        j++;
+    }
+    if (GALSF_ISMDUSTCHEM_MODEL & 8)
+    {
+        All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_InclIron_Index] = j;
+        All.ISMDustChem_TrackedSpeciesIDTable[j]=All.ISMDustChem_InclIron_Index;
+        j++;
+    }
+#ifdef GALSF_ISMDUSTCHEM_GRAINSIZEEVO
     All.ISMDustChem_GrainBinSize = pow(10,log10(All.ISMDustChem_Grain_Size_Max/All.ISMDustChem_Grain_Size_Min)/NUM_ISMDUSTCHEM_SIZE_BINS);
     for(j=0;j<NUM_ISMDUSTCHEM_SIZE_BINS+1;j++) {All.ISMDustChem_GrainBinEdges[j] = pow(All.ISMDustChem_GrainBinSize,j)*All.ISMDustChem_Grain_Size_Min;}
     for(j=0;j<NUM_ISMDUSTCHEM_SIZE_BINS;j++) {All.ISMDustChem_GrainBinCenters[j] = (All.ISMDustChem_GrainBinEdges[j+1]+All.ISMDustChem_GrainBinEdges[j])/2.;}
+    ISMDustChemEvo_precompute_poly_coeffs(); /* precompute coag/shat polynomial coefficients following bin edges/centers init above; must run before gizmo_gpu_sync_all() pushes All to device */
 #endif
+    /* the initial carbonaceous depletion divides by the silicon-to-carbon ratio (Initialize_ISMDustChem_Particle_Variables) */
+#if defined(IO_DUST_NOT_IN_ICFILE)
+    int dust_set_from_parameters = (RestartFlag == 0 || RestartFlag == 2);
+#else
+    int dust_set_from_parameters = (RestartFlag == 0);
 #endif
+    if(dust_set_from_parameters && (GALSF_ISMDUSTCHEM_MODEL & 1) && All.Initial_ISMDustChem_Depletion > 0 && All.Initial_ISMDustChem_SiliconToCarbonRatio <= 0)
+    {
+        if(ThisTask==0) {printf("Initial_ISMDustChem_Depletion > 0 with carbonaceous dust requires Initial_ISMDustChem_SiltoCarbRatio > 0 (it is %g)\n", All.Initial_ISMDustChem_SiliconToCarbonRatio);}
+        endrun(1);
+    }
 }
 
 
@@ -138,48 +167,39 @@ void Initialize_ISMDustChem_Particle_Variables(int i, struct particle_data *pp, 
 #if !defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
         cell[i].ISMDustChem_C_in_CO = cell[i].ISMDustChem_MassFractionInDenseMolecular = 0.;
 #endif
-        double temp_cutoff=1E5, ne=1, nh0=0, nHe0, nHepp, nhp, nHeII, temp, mu_meanwt=1, rho=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergyPred;
-        temp = ThermalProperties(u0, rho, i, &mu_meanwt, &ne, &nh0, &nhp, &nHe0, &nHeII, &nHepp, pp, cell);
+        double temp_cutoff=1E5, ne=1, nh0=0, nhp=0, temp, mu_meanwt=1, rho=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergyPred;
+        temp = ThermalProperties(u0, rho, i, &mu_meanwt, &ne, &nh0, &nhp, pp, cell);
         if(All.Initial_ISMDustChem_Depletion > 0 && temp < temp_cutoff)
         {
             for(j=0;j<NUM_ISMDUSTCHEM_ELEMENTS;j++) {cell[i].ISMDustChem_Dust_Metal[j] = 0.;}
-            if(GALSF_ISMDUSTCHEM_MODEL & 1) {
-                cell[i].ISMDustChem_Dust_Metal[4] = All.Initial_ISMDustChem_Depletion*pp[i].Metallicity[4]; // Silicate dust O
-                cell[i].ISMDustChem_Dust_Metal[6] = All.Initial_ISMDustChem_Depletion*pp[i].Metallicity[6]; // Silicate dust Mg
-                cell[i].ISMDustChem_Dust_Metal[7] = All.Initial_ISMDustChem_Depletion*pp[i].Metallicity[7]; // Silicate dust Si
-                cell[i].ISMDustChem_Dust_Metal[10] = All.Initial_ISMDustChem_Depletion*pp[i].Metallicity[10]; // Silicate dust Fe
-                cell[i].ISMDustChem_Dust_Metal[2] = DMIN(pp[i].Metallicity[2],cell[i].ISMDustChem_Dust_Metal[4]+cell[i].ISMDustChem_Dust_Metal[6]+cell[i].ISMDustChem_Dust_Metal[7]+cell[i].ISMDustChem_Dust_Metal[10]/All.Initial_ISMDustChem_SiliconToCarbonRatio); // Carbonaceous dust
-            }
-            if(GALSF_ISMDUSTCHEM_MODEL & 2) {
-                double sil_mass_frac=0., spec_indx;
-                for (j=0;j<NUM_ISMDUSTCHEM_SPECIES;j++) {
-                    spec_indx = All.ISMDustChem_TrackedSpeciesIDTable[j];
-                    if (spec_indx==All.ISMDustChem_Sil_Index) {
-                        // Silicate dust
-                        cell[i].ISMDustChem_Dust_Metal[7] = All.Initial_ISMDustChem_Depletion*pp[i].Metallicity[7]; // Set Si depletion
-                        sil_mass_frac+=cell[i].ISMDustChem_Dust_Metal[7];
-                        for(k=0;k<GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES;k++) {
-                            // Set element depletions for all other elements in silicates given initial Si depletion
-                            if(All.ISMDustChem_SilicateMetallicityFieldIndexTable[k] != 7){
-                                cell[i].ISMDustChem_Dust_Metal[All.ISMDustChem_SilicateMetallicityFieldIndexTable[k]] += cell[i].ISMDustChem_Dust_Metal[7] / (All.ISMDustChem_SilicateNumberOfAtomsTable[2] * All.ISMDustChem_AtomicMassTable[7]) * (All.ISMDustChem_SilicateNumberOfAtomsTable[k] * All.ISMDustChem_AtomicMassTable[All.ISMDustChem_SilicateMetallicityFieldIndexTable[k]]);
-                                sil_mass_frac += cell[i].ISMDustChem_Dust_Metal[All.ISMDustChem_SilicateMetallicityFieldIndexTable[k]];
-                            }
+            double sil_mass_frac=0., spec_indx;
+            for (j=0;j<NUM_ISMDUSTCHEM_SPECIES;j++) {
+                spec_indx = All.ISMDustChem_TrackedSpeciesIDTable[j];
+                if (spec_indx==All.ISMDustChem_Sil_Index) {
+                    // Silicate dust
+                    cell[i].ISMDustChem_Dust_Metal[7] = All.Initial_ISMDustChem_Depletion*pp[i].Metallicity[7]; // Set Si depletion
+                    sil_mass_frac+=cell[i].ISMDustChem_Dust_Metal[7];
+                    for(k=0;k<GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES;k++) {
+                        // Set element depletions for all other elements in silicates given initial Si depletion
+                        if(All.ISMDustChem_SilicateMetallicityFieldIndexTable[k] != 7 && All.ISMDustChem_SilicateNumberOfAtomsTable[k] > 0) { // if this element is in silicate composition and not Si itself then set depletion based on Si depletion and silicate stoichiometry
+                            cell[i].ISMDustChem_Dust_Metal[All.ISMDustChem_SilicateMetallicityFieldIndexTable[k]] += cell[i].ISMDustChem_Dust_Metal[7] / (All.ISMDustChem_SilicateNumberOfAtomsTable[2] * All.ISMDustChem_AtomicMassTable[7]) * (All.ISMDustChem_SilicateNumberOfAtomsTable[k] * All.ISMDustChem_AtomicMassTable[All.ISMDustChem_SilicateMetallicityFieldIndexTable[k]]);
+                            sil_mass_frac += cell[i].ISMDustChem_Dust_Metal[All.ISMDustChem_SilicateMetallicityFieldIndexTable[k]];
                         }
-                        cell[i].ISMDustChem_Dust_Species[j] = sil_mass_frac;
                     }
-                    else if (spec_indx==All.ISMDustChem_Carb_Index) {
-                        // Carbonaceous dust
-                        cell[i].ISMDustChem_Dust_Metal[2] = DMIN(pp[i].Metallicity[2],sil_mass_frac/All.Initial_ISMDustChem_SiliconToCarbonRatio);
-                        cell[i].ISMDustChem_Dust_Species[j] = cell[i].ISMDustChem_Dust_Metal[2];
-                    }
-                    else if (spec_indx==All.ISMDustChem_FreeIron_Index) {
-                        // Free-flying iron
-                        cell[i].ISMDustChem_Dust_Metal[10] = All.Initial_ISMDustChem_Depletion*pp[i].Metallicity[10];
-                        cell[i].ISMDustChem_Dust_Species[j] = (1.-GALSF_ISMDUSTCHEM_VAR_IRON_INCL_FRAC)*cell[i].ISMDustChem_Dust_Metal[10];
-                    }
-                    else if (spec_indx==All.ISMDustChem_InclIron_Index) {
-                        cell[i].ISMDustChem_Dust_Species[j] = GALSF_ISMDUSTCHEM_VAR_IRON_INCL_FRAC*cell[i].ISMDustChem_Dust_Metal[10];
-                    }
+                    cell[i].ISMDustChem_Dust_Species[j] = sil_mass_frac;
+                }
+                else if (spec_indx==All.ISMDustChem_Carb_Index) {
+                    // Carbonaceous dust
+                    cell[i].ISMDustChem_Dust_Metal[2] = DMIN(pp[i].Metallicity[2],sil_mass_frac/All.Initial_ISMDustChem_SiliconToCarbonRatio);
+                    cell[i].ISMDustChem_Dust_Species[j] = cell[i].ISMDustChem_Dust_Metal[2];
+                }
+                else if (spec_indx==All.ISMDustChem_FreeIron_Index) {
+                    // Free-flying iron
+                    cell[i].ISMDustChem_Dust_Metal[10] = All.Initial_ISMDustChem_Depletion*pp[i].Metallicity[10];
+                    cell[i].ISMDustChem_Dust_Species[j] = (1.-GALSF_ISMDUSTCHEM_VAR_IRON_INCL_FRAC)*cell[i].ISMDustChem_Dust_Metal[10];
+                }
+                else if (spec_indx==All.ISMDustChem_InclIron_Index) {
+                    cell[i].ISMDustChem_Dust_Species[j] = GALSF_ISMDUSTCHEM_VAR_IRON_INCL_FRAC*cell[i].ISMDustChem_Dust_Metal[10];
                 }
             }
             for (j=1;j<NUM_ISMDUSTCHEM_ELEMENTS;j++) {cell[i].ISMDustChem_Dust_Metal[0] += cell[i].ISMDustChem_Dust_Metal[j];}
@@ -233,12 +253,6 @@ void Initialize_ISMDustChemEvo_Particle_Variables(int i, struct particle_data *p
         {
             for (j=0;j<NUM_ISMDUSTCHEM_SPECIES;j++) {for(k=0;k<NUM_ISMDUSTCHEM_SIZE_BINS;k++) {cell[i].ISMDustChem_Dust_NumberInBin[j][k]=0;cell[i].ISMDustChem_Dust_SlopeInBin[j][k]=0;}}
         }
-        for (j=0;j<NUM_ISMDUSTCHEM_SPECIES;j++) {
-            for(k=0;k<NUM_ISMDUSTCHEM_SIZE_BINS;k++) {
-                cell[i].ISMDustChem_Shat_dMdt[j][k] = 0;
-                cell[i].ISMDustChem_Coag_dMdt[j][k] = 0;
-            }
-        }
     }
 #if !defined(IO_DUST_NOT_IN_ICFILE)
     // Simulations track the number and slope and not the mass of dust in each bin, but only the mass and number are
@@ -250,12 +264,6 @@ void Initialize_ISMDustChemEvo_Particle_Variables(int i, struct particle_data *p
                 bin_number = cell[i].ISMDustChem_Dust_NumberInBin[j][k];
                 bin_mass = cell[i].ISMDustChem_Dust_SlopeInBin[j][k];
                 update_ISMDustChemEvo_bin_number_and_slope(i,j,k,bin_number,bin_mass, cell);
-            }
-        }
-        for (j=0;j<NUM_ISMDUSTCHEM_SPECIES;j++) {
-            for(k=0;k<NUM_ISMDUSTCHEM_SIZE_BINS;k++) {
-                cell[i].ISMDustChem_Shat_dMdt[j][k] = 0;
-                cell[i].ISMDustChem_Coag_dMdt[j][k] = 0;
             }
         }
     }
@@ -276,7 +284,7 @@ void Initialize_ISMDustChemEvo_Particle_Variables(int i, struct particle_data *p
 
 /* Lambda_Dust_HighTemperature_Gas_ISM migrated to
  * solids/ism_dust_chemistry_functions.h as KOKKOS_INLINE_FUNCTION
- * (Phase D 2026-05-21 #20011-D fix — called from CoolingRate which is
+ * (called from CoolingRate which is
  * KOKKOS_INLINE_FUNCTION). */
 
 
@@ -289,24 +297,8 @@ void ISMDustChem_get_SNe_dust_yields(double *yields, int i, double t_gyr, int SN
 #endif
     if(t_gyr < SNeIa_age) {source_key=2;} // 1=1a, 2=II
     for(k=0;k<NUM_ISMDUSTCHEM_ELEMENTS+NUM_ISMDUSTCHEM_SOURCES+NUM_ISMDUSTCHEM_SPECIES;k++) {yields[k+ISMDUSTCHEM_DUST_METAL_OFFSET_IN_METALLICITY]=0;} // initialize yields to null
-    if(GALSF_ISMDUSTCHEM_MODEL & 1) {
-        double C_condens_eff     = DMIN(1,All.ISMDustChem_SNeIIDustScaling*0.5),
-               other_condens_eff = DMIN(1,All.ISMDustChem_SNeIIDustScaling*0.8);
-        dust_yields[2] = C_condens_eff * yields[2];         // C
-        dust_yields[6] = other_condens_eff * yields[6];     // Mg
-        dust_yields[7] = other_condens_eff * yields[7];     // Si
-        dust_yields[10] = other_condens_eff * yields[10];   // Fe
-        dust_yields[4] = 16 * (dust_yields[6]/All.ISMDustChem_AtomicMassTable[6] + dust_yields[7]/All.ISMDustChem_AtomicMassTable[7] + dust_yields[10]/All.ISMDustChem_AtomicMassTable[10]); // O
-        if(dust_yields[4]>yields[4]) {dust_yields[4]=yields[4];} // Just in case there's not enough O
-        for(k=2;k<NUM_ISMDUSTCHEM_ELEMENTS;k++)  dust_yields[0] += dust_yields[k]; // Fraction of yields that is dust
-        for(k=0;k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {yields[k+ISMDUSTCHEM_DUST_METAL_OFFSET_IN_METALLICITY]=dust_yields[k];}
-        yields[ISMDUSTCHEM_DUST_SOURCE_OFFSET_IN_METALLICITY+source_key] = dust_yields[0]; // total yield goes to the source term of this type
-        return; // all done, if only using this model
-    } // below follows species model, will be default if above not set
-
     double SNeII_sil_cond = DMIN(1,All.ISMDustChem_SNeIIDustScaling*0.2),
            SNeII_C_cond   = DMIN(1,All.ISMDustChem_SNeIIDustScaling*0.2),
-           SNeII_SiC_cond = DMIN(1,All.ISMDustChem_SNeIIDustScaling*0.0003),
            SNeII_Fe_cond  = DMIN(1,All.ISMDustChem_SNeIIDustScaling*0.2),
            SNeI_Fe_cond   = DMIN(1,All.ISMDustChem_SNeIaDustScaling*0.005),
            SNeII_cond;
@@ -322,7 +314,6 @@ void ISMDustChem_get_SNe_dust_yields(double *yields, int i, double t_gyr, int SN
             if (key_elem != -1) {
                 if (spec_indx==All.ISMDustChem_Sil_Index) {SNeII_cond=SNeII_sil_cond;}
                 else if (spec_indx==All.ISMDustChem_Carb_Index) {SNeII_cond=SNeII_C_cond;}
-                else if (spec_indx==All.ISMDustChem_SiC_Index) {SNeII_cond=SNeII_SiC_cond;}
                 else if (spec_indx==All.ISMDustChem_FreeIron_Index) {SNeII_cond=SNeII_Fe_cond;}
                 else {SNeII_cond=0;}
 
@@ -362,26 +353,26 @@ void ISMDustChem_get_wind_dust_yields(double *yields, int i, struct gas_cell_dat
     transition_age =  0.044;
 #endif
     if(star_age <= transition_age) {return;} // no yield here if too young, otherwise continue
-    if(GALSF_ISMDUSTCHEM_MODEL & 1) {
-        double condens_eff = DMIN(1,All.ISMDustChem_AGBDustScaling*0.8);
-        if((yields[2]/All.ISMDustChem_AtomicMassTable[2])/(yields[4]/All.ISMDustChem_AtomicMassTable[4]) > 1.0) // AGB stars with abundace ratio C/O > 1 only produce carbonacous dust
-        {
-            dust_yields[2] = yields[2] - 0.75*yields[4]; dust_yields[0] = dust_yields[2]; // C
-        } else { // AGB stars with abundance C/O < 1 produce general silicate dust
-            dust_yields[6] = condens_eff * yields[6]; // Mg
-            dust_yields[7] = condens_eff * yields[7]; // Si
-            dust_yields[10] = condens_eff * yields[10]; // Fe
-            dust_yields[4] = 16 * (dust_yields[6]/All.ISMDustChem_AtomicMassTable[6] + dust_yields[7]/All.ISMDustChem_AtomicMassTable[7] + dust_yields[10]/All.ISMDustChem_AtomicMassTable[10]); // O
-            // Check to make sure we dont produce too much O dust given the leftover O dust not in CO
-            if (dust_yields[4] > yields[4]-(4./3.*yields[2])) {dust_yields[4] = yields[4]-(4./3.*yields[2]);}
-            for(k=2;k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {dust_yields[0]+=dust_yields[k];}
-        }
-        for(k=0;k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {yields[k+ISMDUSTCHEM_DUST_METAL_OFFSET_IN_METALLICITY]=dust_yields[k];}
-        yields[ISMDUSTCHEM_DUST_SOURCE_OFFSET_IN_METALLICITY+source_key] = dust_yields[0]; // total yield goes to the source term of this type
-        return; // end routine
-    } // below follows species model, and will be default if above not set
+
+    // Simple AGB yields routine based solely on C to O ratios
+    // double condens_eff = DMIN(1,All.ISMDustChem_AGBDustScaling*0.8);
+    // if((yields[2]/All.ISMDustChem_AtomicMassTable[2])/(yields[4]/All.ISMDustChem_AtomicMassTable[4]) > 1.0) // AGB stars with abundace ratio C/O > 1 only produce carbonacous dust
+    // {
+    //     dust_yields[2] = yields[2] - 0.75*yields[4]; dust_yields[0] = dust_yields[2]; // C
+    // } else { // AGB stars with abundance C/O < 1 produce general silicate dust
+    //     dust_yields[6] = condens_eff * yields[6]; // Mg
+    //     dust_yields[7] = condens_eff * yields[7]; // Si
+    //     dust_yields[10] = condens_eff * yields[10]; // Fe
+    //     dust_yields[4] = 16 * (dust_yields[6]/All.ISMDustChem_AtomicMassTable[6] + dust_yields[7]/All.ISMDustChem_AtomicMassTable[7] + dust_yields[10]/All.ISMDustChem_AtomicMassTable[10]); // O
+    //     // Check to make sure we dont produce too much O dust given the leftover O dust not in CO
+    //     if (dust_yields[4] > yields[4]-(4./3.*yields[2])) {dust_yields[4] = yields[4]-(4./3.*yields[2]);}
+    //     for(k=2;k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {dust_yields[0]+=dust_yields[k];}
+    // }
+    // for(k=0;k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {yields[k+ISMDUSTCHEM_DUST_METAL_OFFSET_IN_METALLICITY]=dust_yields[k];}
+    // yields[ISMDUSTCHEM_DUST_SOURCE_OFFSET_IN_METALLICITY+source_key] = dust_yields[0]; // total yield goes to the source term of this type
+    // return; // end routine
     double dt,Z,elem_yield,wind_rate;
-    dt=get_particle_feedback_timestep_in_physical(i)*UNIT_TIME_IN_GYR;
+    dt=get_particle_feedback_timestep_in_physical(i, P)*UNIT_TIME_IN_GYR;
     Z = Z_for_stellar_evol(i);
     // Take difference in cumulative dust production between start and end time to get estimate of instantaneous dust injection rate (M_solar/Gyr)
     double total_dust=0;
@@ -417,15 +408,15 @@ void ISMDustChem_get_wind_dust_yields(double *yields, int i, struct gas_cell_dat
                 for (j=0;j<NUM_ISMDUSTCHEM_SPECIES;j++) {
                     spec_indx = All.ISMDustChem_TrackedSpeciesIDTable[j];
                     // C
-                    if (k==2 && (spec_indx==All.ISMDustChem_Carb_Index || spec_indx==All.ISMDustChem_SiC_Index)) {species_yields[j] *= yields[k]/dust_yields[k];}
+                    if (k==2 && (spec_indx==All.ISMDustChem_Carb_Index)) {species_yields[j] *= yields[k]/dust_yields[k];}
                     // O
                     else if (k==4 && (spec_indx==All.ISMDustChem_Sil_Index)) {species_yields[j] *= yields[k]/dust_yields[k];}
                     // Mg
                     else if (k==6 && (spec_indx==All.ISMDustChem_Sil_Index)) {species_yields[j] *= yields[k]/dust_yields[k];}
                     // Si
-                    else if (k==7 && (spec_indx==All.ISMDustChem_Sil_Index || spec_indx==All.ISMDustChem_SiC_Index)) {species_yields[j] *= yields[k]/dust_yields[k];}
-                    // Fe with special check if its in both silicates and metallic iron or just metallic
-                    else if (k==10 && ((GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES==3 && spec_indx==All.ISMDustChem_FreeIron_Index) || (GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES==4 && (spec_indx==All.ISMDustChem_Sil_Index || spec_indx==All.ISMDustChem_FreeIron_Index)))) {
+                    else if (k==7 && (spec_indx==All.ISMDustChem_Sil_Index)) {species_yields[j] *= yields[k]/dust_yields[k];}
+                    // Fe with special check if its in both silicates and metallic iron or just metallic iron
+                    else if (k==10 && ((spec_indx==All.ISMDustChem_FreeIron_Index) || (All.ISMDustChem_SilicateMetallicityFieldIndexTable[3]>0 && (spec_indx==All.ISMDustChem_Sil_Index)))) {
                         species_yields[j] *= yields[k]/dust_yields[k];
                     }
                 }
@@ -457,7 +448,7 @@ void ISMDustChem_get_wind_dust_yields(double *yields, int i, struct gas_cell_dat
 /* Simple fit to cumulative AGB dust production for a Kroupa IMF stellar population only with specific metallicities and stellar ages (assuming stars become AGBs at the ends of the main sequence lifetime) derived from AGB dust creation data table in Zhukovska+(08) */
 double specific_Z_AGB_dust(int spec_indx, double star_age, int z_bound)
 {
-    /* spec_indx: 0 = silicate, 1 = carbon, 2 = silicon carbide, 3 = metallic iron */
+    /* spec_indx: silicate, carbon, metallic iron */
     /* z_bound: 0 = 2*Z_solar, 1 = Z_solar, 2 = 0.4*Z_solar, 3 = 0.2*Z_solar, 4 = 0.05*Z_solar*/
     double cum_return=0;
     double logt = log10(star_age);
@@ -515,33 +506,6 @@ double specific_Z_AGB_dust(int spec_indx, double star_age, int z_bound)
                 else {cum_return = 5.73E-5*(logt - 3.65) + 3.80E-4;}
             }
     }
-    else if (spec_indx==All.ISMDustChem_SiC_Index) {
-            if (z_bound == 0) {
-                if (star_age < 272) {cum_return = 3.55E-7*logt - 6.64E-7;}
-                else if (star_age < 890) {cum_return = 1.03E-4*(logt - 2.44) + 2.00E-7;}
-                else {cum_return = 8.64E-7*(logt - 2.95) + 5.31E-5;}
-            }
-            else if (z_bound == 1) {
-                if (star_age < 272) {cum_return = 3.73E-7*logt - 6.33E-7;}
-                else if (star_age < 1544) {cum_return = 2.93E-5*(logt - 2.43) +  2.75E-7;}
-                else {cum_return = 5.82E-7*(logt - 3.19) + 2.24E-5;}
-            }
-            else if (z_bound == 2) {
-                if (star_age < 235) {cum_return = 1.06E-7*logt - 1.74E-7;}
-                else if (star_age < 4812) {cum_return = 1.04E-6*(logt - 2.37) + 7.84E-8;}
-                else {cum_return = 2.47E-7*(logt - 3.68) + 1.44E-6;}
-            }
-            else if (z_bound == 3) {
-                if (star_age < 202) {cum_return = 6.38E-9*logt - 1.02E-8;}
-                else if (star_age < 3394) {cum_return = 2.48E-8*(logt - 2.31) + 4.52E-9;}
-                else {cum_return = 9.51E-9*(logt - 3.53) + 3.48E-8;}
-            }
-            else if (z_bound == 4) {
-                if (star_age < 245) {cum_return = 2.97E-11*logt - 4.81E-11;}
-                else if (star_age < 2392) {cum_return = 1.11E-10*(logt - 2.39) + 2.28E-11;}
-                else {cum_return = 3.73E-13*(logt - 3.38) + 1.33E-10;}
-            }
-    }
     else if (spec_indx==All.ISMDustChem_FreeIron_Index) {
             if (z_bound == 0) {
                 if (star_age < 525) {cum_return = 5.98E-6*logt - 9.97E-6;}
@@ -579,7 +543,7 @@ double specific_Z_AGB_dust(int spec_indx, double star_age, int z_bound)
 /* Simple fit to cumulative AGB dust mass returns for a stellar population*/
 double cumulative_AGB_dust_returns(int dust_type, double star_age, double z)
 {
-    /* dust_type: 0 = silicate, 1 = carbon, 2 = silicon carbide, 3 = metallic iron */
+    /* dust_type: silicate, carbon, metallic iron */
     double cumulative_mass;
     if (z <= 0.05)     {cumulative_mass = specific_Z_AGB_dust(dust_type,star_age,4);}
     else if (z <= 0.2) {cumulative_mass = specific_Z_AGB_dust(dust_type,star_age,4) + (z-0.05)/(0.2-0.05)*(specific_Z_AGB_dust(dust_type,star_age,3) - specific_Z_AGB_dust(dust_type,star_age,4));}
@@ -714,7 +678,7 @@ double return_ismdustchem_species_of_interest_for_diffusion_and_yields(int i, in
 
 /* ISMDustChem_Return_Mass_Where_Dust_Shocked migrated to
  * solids/ism_dust_chemistry_functions.h as KOKKOS_INLINE_FUNCTION
- * (Phase D 2026-05-21 #20011-D fix — called from mechanical_fb_pair_kernel
+ * (called from mechanical_fb_pair_kernel
  * which is KOKKOS_INLINE_FUNCTION). */
 
 
@@ -723,7 +687,7 @@ void update_ISMDustChem_after_mechanical_injection(int j, double mass_shocked, d
 {
     // If SNe events happened need to first destroy the appropriate amount of dust if there is any dust
     int k,l,spec_indx;
-#if ((GALSF_ISMDUSTCHEM_MODEL & 16)  || (GALSF_ISMDUSTCHEM_MODEL & 32)) && defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
+#ifdef GALSF_ISMDUSTCHEM_GRAINSIZEEVO
     // Mass is injected before this function in the feedback routine so this check will fail if we don't make a temporary mass change
     // For evolving grain sizes the fraction of dust destroyed depends on the initial grain size distribution
     // This uses a novel routine presented in Choban+25 (in prep) to approximate shattering and subsequent sputtering of dust grains
@@ -790,9 +754,9 @@ void update_ISMDustChem_after_mechanical_injection(int j, double mass_shocked, d
             for(k=0;k<NUM_ISMDUSTCHEM_SPECIES;k++) {
                 spec_indx = All.ISMDustChem_TrackedSpeciesIDTable[k];
                 // Take out the iron inclusions protected in silicate dust and then add it back in later
-                if(GALSF_ISMDUSTCHEM_MODEL & 4 && spec_indx==All.ISMDustChem_InclIron_Index) {
-                    protected_frac += CellP[j].ISMDustChem_Dust_Species[spec_indx]/CellP[j].ISMDustChem_Dust_Metal[0];
-                    CellP[j].ISMDustChem_Dust_Metal[10] -= CellP[j].ISMDustChem_Dust_Species[spec_indx]; // Assume all dust species are destroyed evenly but leave out iron inclusions
+                if(GALSF_ISMDUSTCHEM_MODEL & 8 && spec_indx==All.ISMDustChem_InclIron_Index) {
+                    protected_frac += CellP[j].ISMDustChem_Dust_Species[k]/CellP[j].ISMDustChem_Dust_Metal[0]; // Dust_Species is packed by tracked-species slot: index by k, not the fixed species ID
+                    CellP[j].ISMDustChem_Dust_Metal[10] -= CellP[j].ISMDustChem_Dust_Species[k]; // Assume all dust species are destroyed evenly but leave out iron inclusions
             }
                 else {CellP[j].ISMDustChem_Dust_Species[k] *= 1.-massfrac_destroyed;} // Assume all dust species are destroyed evenly
             }
@@ -804,7 +768,7 @@ void update_ISMDustChem_after_mechanical_injection(int j, double mass_shocked, d
                 CellP[j].ISMDustChem_Dust_Metal[k] *= 1.-massfrac_destroyed;
                 CellP[j].ISMDustChem_Dust_Metal[0] += CellP[j].ISMDustChem_Dust_Metal[k];
             }
-            if(GALSF_ISMDUSTCHEM_MODEL & 4) { // Add the protected iron dust back in
+            if(GALSF_ISMDUSTCHEM_MODEL & 8) { // Add the protected iron dust back in
                 int incl_indx = All.ISMDustChem_SpeciesFieldIndexTable[All.ISMDustChem_InclIron_Index];
                 CellP[j].ISMDustChem_Dust_Metal[10] += CellP[j].ISMDustChem_Dust_Species[incl_indx];
                 CellP[j].ISMDustChem_Dust_Metal[0] += CellP[j].ISMDustChem_Dust_Species[incl_indx];
@@ -813,7 +777,7 @@ void update_ISMDustChem_after_mechanical_injection(int j, double mass_shocked, d
             }
         }
     }
-#endif // GALSF_ISMDUSTCHEM_MODEL & 16 || GALSF_ISMDUSTCHEM_MODEL & 32
+#endif // GALSF_ISMDUSTCHEM_GRAINSIZEEVO
     // Inject newly created dust from star
     int skip_injection = 1;
     // AGB dust routines can give neglible amounts of dust and the feedback routine can cause yields with initially zero dust to have floating point precision errors.
@@ -974,15 +938,15 @@ void ISMDustChemEvo_renormalize_dust_fields(int i, struct particle_data *pp, str
                 for (j=0;j<NUM_ISMDUSTCHEM_SPECIES;j++) {
                     spec_indx = All.ISMDustChem_TrackedSpeciesIDTable[j];
                     // C
-                    if (k==2 && (spec_indx==All.ISMDustChem_Carb_Index || spec_indx==All.ISMDustChem_SiC_Index)) {cell[i].ISMDustChem_Dust_Species[j] *= pp[i].Metallicity[k]/dust_yields[k];}
+                    if (k==2 && (spec_indx==All.ISMDustChem_Carb_Index)) {cell[i].ISMDustChem_Dust_Species[j] *= pp[i].Metallicity[k]/dust_yields[k];}
                     // O
                     else if (k==4 && (spec_indx==All.ISMDustChem_Sil_Index || spec_indx==All.ISMDustChem_ORes_Index)) {cell[i].ISMDustChem_Dust_Species[j] *= pp[i].Metallicity[k]/dust_yields[k];}
                     // Mg
                     else if (k==6 && (spec_indx==All.ISMDustChem_Sil_Index)) {cell[i].ISMDustChem_Dust_Species[j] *= pp[i].Metallicity[k]/dust_yields[k];}
                     // Si
-                    else if (k==7 && (spec_indx==All.ISMDustChem_Sil_Index || spec_indx==All.ISMDustChem_SiC_Index)) {cell[i].ISMDustChem_Dust_Species[j] *= pp[i].Metallicity[k]/dust_yields[k];}
+                    else if (k==7 && (spec_indx==All.ISMDustChem_Sil_Index)) {cell[i].ISMDustChem_Dust_Species[j] *= pp[i].Metallicity[k]/dust_yields[k];}
                     // Fe with special check if its in both silicates and metallic iron or just metallic
-                    else if (k==10 && ((GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES==3 && (spec_indx==All.ISMDustChem_FreeIron_Index || spec_indx==All.ISMDustChem_InclIron_Index)) || (GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES==4 && (spec_indx==All.ISMDustChem_Sil_Index || spec_indx==All.ISMDustChem_FreeIron_Index)))) {
+                    else if (k==10 && ((spec_indx==All.ISMDustChem_FreeIron_Index) || (spec_indx==All.ISMDustChem_InclIron_Index) || (All.ISMDustChem_SilicateMetallicityFieldIndexTable[3]>0 && (spec_indx==All.ISMDustChem_Sil_Index)))) {
                         cell[i].ISMDustChem_Dust_Species[j] *= pp[i].Metallicity[k]/dust_yields[k];
                     }
                 }
@@ -1001,77 +965,6 @@ void ISMDustChemEvo_renormalize_dust_fields(int i, struct particle_data *pp, str
 
 // Updates the mass fraction of metallic iron inclusions assuming some set fraction of metallic iron is locked in other dust species as inclusions
 // The inclusion fraction is set to GALSF_ISMDUSTCHEM_VAR_IRON_INCL_FRAC * fraction of maximum silicate mass formed.
-
-
-// Debugging function to check dust element metallicites against total dust species masses.
-void check_dust_fields(int i, int update_process, struct particle_data *pp, struct gas_cell_data *cell)
-{
-    int k,j;
-    double elem_yields[NUM_ISMDUSTCHEM_ELEMENTS] = {0.};
-    double source_total=0;
-    for (k=0;k<NUM_ISMDUSTCHEM_SOURCES;k++) {source_total += cell[i].ISMDustChem_Dust_Source[k];}
-    // silicate
-    if (All.ISMDustChem_SpeciesFieldIndexTable[0]!=-1) {
-    for (k=0;k<GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES;k++)
-    {
-        elem_yields[All.ISMDustChem_SilicateMetallicityFieldIndexTable[k]] += cell[i].ISMDustChem_Dust_Species[All.ISMDustChem_SpeciesFieldIndexTable[0]] * All.ISMDustChem_SilicateNumberOfAtomsTable[k] * All.ISMDustChem_AtomicMassTable[All.ISMDustChem_SilicateMetallicityFieldIndexTable[k]] / All.ISMDustChem_EffectiveSilicateDustAtomicWeight;
-        }
-    }
-    // carbonaceous
-    if (All.ISMDustChem_SpeciesFieldIndexTable[1]!=-1) {
-    elem_yields[2] += cell[i].ISMDustChem_Dust_Species[All.ISMDustChem_SpeciesFieldIndexTable[1]];
-    }
-#if (GALSF_ISMDUSTCHEM_MODEL & 4) || (GALSF_ISMDUSTCHEM_MODEL & 8)
-    // SiC
-    if (All.ISMDustChem_SpeciesFieldIndexTable[2]!=-1) {
-    elem_yields[2] += cell[i].ISMDustChem_Dust_Species[All.ISMDustChem_SpeciesFieldIndexTable[2]] * All.ISMDustChem_AtomicMassTable[2] / (All.ISMDustChem_AtomicMassTable[2] + All.ISMDustChem_AtomicMassTable[7]);
-    elem_yields[7] += cell[i].ISMDustChem_Dust_Species[All.ISMDustChem_SpeciesFieldIndexTable[2]] * All.ISMDustChem_AtomicMassTable[7] / (All.ISMDustChem_AtomicMassTable[2] + All.ISMDustChem_AtomicMassTable[7]);
-    }
-
-    // metallic iron
-    elem_yields[10] += cell[i].ISMDustChem_Dust_Species[All.ISMDustChem_SpeciesFieldIndexTable[3]];
-
-    // metallic iron inclusions
-#if (GALSF_ISMDUSTCHEM_MODEL & 4) && !(GALSF_ISMDUSTCHEM_MODEL & 8)
-    elem_yields[10] += cell[i].ISMDustChem_Dust_Species[All.ISMDustChem_SpeciesFieldIndexTable[4]];
-#elif (GALSF_ISMDUSTCHEM_MODEL & 4) && (GALSF_ISMDUSTCHEM_MODEL & 8)
-    elem_yields[10] += cell[i].ISMDustChem_Dust_Species[All.ISMDustChem_SpeciesFieldIndexTable[5]];
-#endif
-
-    // oxygen reservoir
-#if (GALSF_ISMDUSTCHEM_MODEL & 8)
-    elem_yields[4] += cell[i].ISMDustChem_Dust_Species[All.ISMDustChem_SpeciesFieldIndexTable[4]];
-#endif
-#endif
-
-    for (k=2;k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {elem_yields[0] += elem_yields[k];}
-
-    int mismatch = 0;
-    for (k=0;k<NUM_ISMDUSTCHEM_ELEMENTS;k++){
-        if (cell[i].ISMDustChem_Dust_Metal[k]>0 && (fabs(cell[i].ISMDustChem_Dust_Metal[k]-elem_yields[k])/cell[i].ISMDustChem_Dust_Metal[k]>0.0001 || cell[i].ISMDustChem_Dust_Metal[k]>pp[i].Metallicity[k])) {mismatch+=1;}
-        if(cell[i].ISMDustChem_Dust_Metal[k]<0) {mismatch+=1;}
-    }
-    for (k=0;k<NUM_ISMDUSTCHEM_SPECIES;k++) {
-        if(cell[i].ISMDustChem_Dust_Species[k]<0) {mismatch+=1;}
-    }
-
-    if (mismatch>0){
-        printf("Yield mismatch process %i\n",update_process);
-        for (k=0;k<GALSF_ISMDUSTCHEM_VAR_ELEM_IN_SILICATES;k++){
-            printf("k: %i index: %f atomic: %f weight: %f \n", k, All.ISMDustChem_SilicateNumberOfAtomsTable[k],All.ISMDustChem_AtomicMassTable[All.ISMDustChem_SilicateMetallicityFieldIndexTable[k]], All.ISMDustChem_EffectiveSilicateDustAtomicWeight);
-        }
-        printf("total spec: %e elem:%e source:%e \n",elem_yields[0],cell[i].ISMDustChem_Dust_Metal[0],source_total);
-        for (k=0;k<NUM_ISMDUSTCHEM_ELEMENTS;k++) {
-            printf("k:%i spec_elem: %e elem:%e metal:%e \n",k,elem_yields[k],cell[i].ISMDustChem_Dust_Metal[k],pp[i].Metallicity[k]);
-        }
-        for (k=0;k<NUM_ISMDUSTCHEM_SPECIES;k++) {
-            printf("k;%i spec: %e \n",k,cell[i].ISMDustChem_Dust_Species[k]);
-        }
-        for (k=0;k<NUM_ISMDUSTCHEM_SOURCES;k++) {source_total += cell[i].ISMDustChem_Dust_Source[k];}
-        fflush(stdout);
-        endrun(11);
-    }
-}
 
 
 #if defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)

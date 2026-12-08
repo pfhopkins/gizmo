@@ -1,4 +1,4 @@
-/* gpu_topology_finalize.cc — Step 13 Phase 6.6
+/* gpu_topology_finalize.cc
  *
  * Replaces the sibling / father / Father[] outputs of
  * force_update_node_recursive with three GPU passes.  See
@@ -11,14 +11,57 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 
 #include <Kokkos_Core.hpp>
+#if defined(KOKKOS_ENABLE_HIP)
+#include <hip/hip_runtime.h>   /* hipMemPrefetchAsync, for the release path below */
+#endif
+#include <exception>
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../declarations/gpu_error_check.h"
 #include "gpu_gravity_tree.h"
+
+/* Two of the passes that finish a tree build write only the canonical node arrays and do no
+ * arithmetic at all -- one clears a handful of ephemeral fields on every node, the other fills the
+ * particle-level Father[] array with -1.  They are memsets with a stride.  Running them on the
+ * accelerator is the wrong side of the machine for that: measured on Frontier at 64 ranks against
+ * the identical Kokkos code on the OpenMP backend, the node reset costs 974 microseconds per call
+ * on the device and 84 on the host, and the Father fill 1263 against 157.  Both numbers are set by
+ * how much memory the pass walks, not by how much it computes -- the moment kernel, which does the
+ * real arithmetic over the same arrays, costs about the same 950 microseconds on the device while
+ * doing eight times the work of the reset.
+ *
+ * So they run on the host.  Doing that removed 12.09 seconds of wall from a 15-minute run and took
+ * the tree build from 1.45 to 1.32 times the cost of the same run with no GPU at all, with the work
+ * matched exactly and every other phase unmoved.  Nearly a third of that saving was not the passes
+ * themselves but the collective that follows them: it had been absorbing the imbalance they left
+ * behind, and it fell with them.
+ *
+ * ⚠ MEASURED ON AMD ONLY.  On a CPU-only build this is what already happened -- the host execution
+ * space IS the default one -- so nothing changes there.  On NVIDIA it has never been run.  The
+ * argument for it is not AMD-specific (a memset has no use for an accelerator), but the arrays are
+ * managed memory, and on hardware where the host and device caches are coherent the balance between
+ * "run it where the data is" and "run it where the parallelism is" may land differently.  If you are
+ * tuning on NVIDIA, this is a fair thing to measure and change; it is not a setting anyone has
+ * proven right there.
+ *
+ * The fences are required, not decorative: the device work ahead of these passes has to land before
+ * the host touches the same managed pages, and the host's writes have to be visible to the device
+ * passes that follow.
+ *
+ * GPU_TREE_PASSES_ON_DEVICE=1 (a machine choice, set in a SYSTYPE block) runs both on the default
+ * execution space instead: where the node pages live on the device (GPU_TREE_NODE_ARRAYS_PLACEMENT=2), a
+ * host pass between two device passes moves every page of the arrays across and back,
+ * which costs more than the pass. */
+#if defined(GPU_TREE_PASSES_ON_DEVICE) && GPU_TREE_PASSES_ON_DEVICE
+using GxTreeResetRange = Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>;
+#else
+using GxTreeResetRange = Kokkos::RangePolicy<Kokkos::DefaultHostExecutionSpace>;
+#endif
 #include "gpu_topology_finalize.h"
 #include "forcetree.h"
 
@@ -28,7 +71,8 @@ extern "C" int gpu_topology_finalize_father(int n)
     if(n <= 0) {return 0;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
-    int MaxPart = All.MaxPart;
+    int tree_base = All.TreeNodeIndexBase;
+    int tree_slots = All.TreeParticleSlots;
 
     int min_nodes = MaxNodes + 1;
     gpu_gravity_tree_acquire(min_nodes, Nodes_base, Extnodes_base);
@@ -66,37 +110,41 @@ extern "C" int gpu_topology_finalize_father(int n)
         father_soa[k]   = -1;
         bitflags_soa[k] = 0u;
     });
-    Kokkos::parallel_for("topo_father_init_parts", MaxPart, KOKKOS_LAMBDA(int i) {
+    Kokkos::fence();
+    Kokkos::parallel_for("topo_father_init_parts", GxTreeResetRange(0, tree_slots), KOKKOS_LAMBDA(int i) {
         Father_uvm[i] = -1;
     });
-    Kokkos::fence();
+    Kokkos::fence();   /* the device passes below must see these writes */
     gizmo_gpu_check_last_error("topo_father_init", n);
 
     /* Main pass: one thread per internal node.  For each occupied child slot,
-     * write that child's father back to this node (absolute index = MaxPart + k).
-     * Internal child  -> father_soa[child - MaxPart] = parent_abs.
+     * write that child's father back to this node (absolute index = tree_base + k).
+     * Internal child  -> father_soa[child - tree_base] = parent_abs.
      * Particle child  -> Father_uvm[child]           = parent_abs.
-     * Pseudo-particle children (>= MaxPart + MaxNodes) carry no per-particle
-     * Father[] entry (matches FUNR which only sets Father for no < MaxPart). */
+     * Pseudo-particle children (>= tree_base + MaxNodes) carry no per-particle
+     * Father[] entry; Father[] is written only for real particle slots (no < tree_slots). */
     int MaxNodes_ = MaxNodes;
     Kokkos::parallel_for("topo_father_main", n, KOKKOS_LAMBDA(int k) {
-        int parent_abs = MaxPart + k;
+        int parent_abs = tree_base + k;
         long base = (long)k * 8;
         for(int s = 0; s < 8; s++) {
             int c = suns_backup[base + s];
             if(c < 0) {continue;}
-            if(c < MaxPart) {
-                /* particle */
+            if(c < tree_slots) {
+                /* particle: the head of its leaf.  Any further members of a multi-particle leaf are
+                 * given the same father by gpu_leaf_chain_assign_fathers, which divides each leaf
+                 * across threads rather than walking it here in one. */
                 Father_uvm[c] = parent_abs;
-            } else if(c < MaxPart + MaxNodes_) {
+            } else if(c >= tree_base && c < tree_base + MaxNodes_) {
                 /* internal node */
-                father_soa[c - MaxPart] = parent_abs;
+                father_soa[c - tree_base] = parent_abs;
             }
             /* else: pseudo-particle — no Father[] entry */
         }
     });
     Kokkos::fence();
     gizmo_gpu_check_last_error("topo_father_main", n);
+
 
     return 0;
 }
@@ -106,7 +154,7 @@ extern "C" int gpu_topology_finalize_sibling(int n)
     if(n <= 0) {return 0;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
-    int MaxPart = All.MaxPart;
+    int tree_base = All.TreeNodeIndexBase;
 
     int min_nodes = MaxNodes + 1;
     gpu_gravity_tree_acquire(min_nodes, Nodes_base, Extnodes_base);
@@ -120,25 +168,25 @@ extern "C" int gpu_topology_finalize_sibling(int n)
     int *father_soa  = soa->father;
     int *sibling_soa = soa->sibling;
 
-    /* One thread per internal node k (absolute id = MaxPart + k).
+    /* One thread per internal node k (absolute id = tree_base + k).
      * Walk up via father chain until we find a parent slot whose later
      * positions contain an occupied entry — that's the sibling.  Reaching
-     * a parent_abs < MaxPart (i.e. -1 for root) means no sibling -> -1.
+     * a parent_abs < tree_base (i.e. -1 for root) means no sibling -> -1.
      *
      * Cost is O(depth * 8) per thread.  For Phil's clustered FIRE/STARFORGE
      * runs depth maxes around 30-50; per-thread work is bounded and uniform
      * enough for good GPU occupancy.  All reads are from suns_backup and
      * father_soa, both SharedSpace UVM. */
     Kokkos::parallel_for("topo_sibling_walk", n, KOKKOS_LAMBDA(int k) {
-        int cur_abs = MaxPart + k;
+        int cur_abs = tree_base + k;
         int found = -1;
         for(int safety = 0; safety < 64; safety++) {
-            int parent_abs = father_soa[cur_abs - MaxPart];
-            if(parent_abs < MaxPart) {
+            int parent_abs = father_soa[cur_abs - tree_base];
+            if(parent_abs < tree_base) {
                 /* Reached root or hit an unset father (defensive). */
                 break;
             }
-            long pb = (long)(parent_abs - MaxPart) * 8;
+            long pb = (long)(parent_abs - tree_base) * 8;
             /* Locate cur_abs in parent's suns. */
             int slot = -1;
             for(int s = 0; s < 8; s++) {
@@ -176,9 +224,9 @@ extern "C" int gpu_topology_writeback_d_to_aos(int n)
 
     int          *sibling_soa = soa->sibling;
     int          *father_soa  = soa->father;
-    struct NODE  *Nodes_uvm   = Nodes_base;   /* UVM on the Kokkos path (6.8d) */
+    struct NODE  *Nodes_uvm   = Nodes_base;   /* UVM on the Kokkos path */
 
-    /* Phase 6.8f: GPU kernel writeback (was host OMP loop).  With Nodes_base
+    /* GPU kernel writeback (was host OMP loop).  With Nodes_base
      * UVM-resident, the same parallel writes happen device-side without an
      * extra page-touch on host.  Independent stores per node slot — no
      * synchronization needed.  The legacy CPU tree-walks (gravtree.cc) read
@@ -198,24 +246,22 @@ extern "C" int gpu_node_reset_ephemeral(int n)
     if(n <= 0) {return 0;}
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
-    /* Codex 2026-05-12: host-side scalar capture from `All.*` in a GPU TU
-     * MUST use the canonical out-of-line accessor, not bare All.* (which
-     * resolves to All_dev here and can be stale). Capture once to locals
-     * so the Kokkos lambda [=] captures the correct host values. See
-     * feedback_all_dev_trap_host_side.md. */
+    /* Host-side scalar capture from `All.*` in a GPU TU MUST use the
+     * canonical out-of-line accessor, not bare All.* (which resolves to
+     * All_dev here and can be stale). Capture once to locals so the
+     * Kokkos lambda [=] captures the correct host values. */
     const struct global_data_all_processes *host_all = gizmo_host_all_ptr();
-    int MaxPart = host_all->MaxPart;
     integertime ti_current = host_all->Ti_Current;
     int         glob_flag  = GlobFlag;
 
-    struct NODE    *Nodes_uvm    = Nodes_base;     /* UVM (6.8d) */
+    struct NODE    *Nodes_uvm    = Nodes_base;     /* UVM */
     struct extNODE *Extnodes_uvm = Extnodes_base;
 
-    Kokkos::parallel_for("node_reset_ephemeral", n, KOKKOS_LAMBDA(int k) {
-        /* k is the SoA index; absolute Nodes[] index is MaxPart + k.
+    Kokkos::fence();
+    Kokkos::parallel_for("node_reset_ephemeral", GxTreeResetRange(0, n), KOKKOS_LAMBDA(int k) {
+        /* k is the SoA index; absolute Nodes[] index is All.TreeNodeIndexBase + k.
          * Nodes_base/Extnodes_base are the unshifted arrays (Nodes ==
-         * Nodes_base - MaxPart), so we index directly with k. */
-        Nodes_uvm[k].GravCost          = 0;
+         * Nodes_base - All.TreeNodeIndexBase), so we index directly with k. */
         Nodes_uvm[k].Ti_current        = ti_current;
         Extnodes_uvm[k].dp             = {};
         Extnodes_uvm[k].Ti_lastkicked  = ti_current;
@@ -226,17 +272,24 @@ extern "C" int gpu_node_reset_ephemeral(int n)
 #ifdef DM_SCALARFIELD_SCREENING
         Extnodes_uvm[k].dp_dm          = {};
 #endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        /* the UVM arena is not zeroed at allocation, so without this the first fold divides
+           garbage into sink_vel and from there into the sink timestep criteria */
+        Extnodes_uvm[k].sink_dp        = {};
+#endif
     });
     Kokkos::fence();
     gizmo_gpu_check_last_error("node_reset_ephemeral", n);
     return 0;
 }
 
-extern "C" int *gpu_father_alloc(int maxpart)
+extern "C" int *gpu_father_alloc(int tree_particle_slots)
 {
-    size_t bytes = (size_t)maxpart * sizeof(int);
-    int *p = (int *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(bytes);
-    return p;
+    size_t bytes = (size_t)tree_particle_slots * sizeof(int);
+    if(bytes == 0) {return NULL;}
+    /* NULL on exhaustion, so the caller's controlled-stop path (force_treeallocate)
+       fires instead of a hard terminate. */
+    return (int *) gizmo_gpu_alloc_shared(bytes, "tree_father");
 }
 
 extern "C" void gpu_father_free(int *p)
@@ -244,19 +297,194 @@ extern "C" void gpu_father_free(int *p)
     if(p) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}
 }
 
-/* Phase 6.8: generic SharedSpace alloc/free for Nodes_base, Extnodes_base,
+/* Generic SharedSpace alloc/free for Nodes_base, Extnodes_base,
  * Nextnode (and any future tree-storage array that needs to be GPU-addressable).
  * Pattern matches gpu_father_alloc/free; struct sizes are computed at call site
  * in forcetree.cc which has the NODE/extNODE definitions in scope. */
-extern "C" void *gpu_tree_alloc_bytes(size_t bytes)
+/* Releasing one of these SharedSpace blocks costs far more than allocating it did:
+ * on a GPU build the block is managed memory whose pages are spread across host and
+ * device when the tree is torn down, and the unmap has to reconcile that.  Measured on
+ * one FIRE zoom, releasing the node arrays and the mirror ran at 0.149 GB/s against
+ * 2.26 GB/s to copy the same bytes, and cost about half of every tree build.  Migrating
+ * a block back to the host in one bulk call immediately before releasing it removes
+ * that: the migration runs at ~7 GB/s and the release then costs essentially nothing.
+ *
+ * Touching the pages by hand does NOT work -- a strided host read changes nothing and a
+ * strided host write costs more than it saves.  It is the single bulk migration that
+ * matters, which is why this is one call and not a loop.
+ *
+ * The block's length is recorded when it is allocated rather than passed in at the
+ * release: every release site would otherwise have to repeat the size, and a length
+ * that is too long would read past the allocation.  A block this table has no room for
+ * is simply not recorded, and is then released the way it always was.
+ */
+#define GIZMO_SHARED_TRACKED_SLOTS 256
+static struct {void *ptr; size_t bytes;} shared_tracked[GIZMO_SHARED_TRACKED_SLOTS];
+static int shared_tracked_count = 0;
+
+static void shared_tracked_record(void *ptr, size_t bytes)
+{
+    if(!ptr) {return;}
+    /* An address already present is updated rather than added again, so a block that
+     * ever escaped through some other release path cannot leave an entry behind that a
+     * later allocation at the same address would inherit. */
+    for(int i = 0; i < shared_tracked_count; i++) {
+        if(shared_tracked[i].ptr == ptr) {shared_tracked[i].bytes = bytes; return;}
+    }
+    if(shared_tracked_count >= GIZMO_SHARED_TRACKED_SLOTS) {return;}   /* untracked, still correct */
+    shared_tracked[shared_tracked_count].ptr = ptr;
+    shared_tracked[shared_tracked_count].bytes = bytes;
+    shared_tracked_count++;
+}
+
+static size_t shared_tracked_take(void *ptr)
+{
+    for(int i = 0; i < shared_tracked_count; i++) {
+        if(shared_tracked[i].ptr == ptr) {
+            size_t bytes = shared_tracked[i].bytes;
+            shared_tracked[i] = shared_tracked[--shared_tracked_count];
+            return bytes;
+        }
+    }
+    return 0;
+}
+
+#if defined(KOKKOS_ENABLE_HIP)
+/* Whether [ptr, ptr + bytes) lies inside one recorded block, so a migration can never reach
+ * past the allocation it was asked about.  The entry is left in place.  Compared as integer
+ * addresses: ordering pointers into unrelated allocations is not defined. */
+static int shared_tracked_covers(const void *ptr, size_t bytes)
+{
+    const uintptr_t p = (uintptr_t) ptr;
+    for(int i = 0; i < shared_tracked_count; i++) {
+        const uintptr_t b = (uintptr_t) shared_tracked[i].ptr;
+        const size_t block = shared_tracked[i].bytes;
+        if(p >= b && p - b < block && bytes <= block - (p - b)) {return 1;}
+    }
+    return 0;
+}
+
+/* The one driver call that moves part of a shared-space block, in either direction.  It returns
+ * the driver's answer with the error already cleared: a refusal only costs speed, and a sticky
+ * error left set would be handed to the next routine that checks, which would stop the run and
+ * name a kernel that did nothing wrong.  An error that has broken the device is not hidden by
+ * this -- it stays with the device and the next kernel's own check reports it. */
+static hipError_t shared_prefetch(void *ptr, size_t bytes, int destination)
+{
+    const hipError_t rc = hipMemPrefetchAsync(ptr, bytes, destination, 0);
+    if(rc != hipSuccess) {(void) hipGetLastError();}
+    return rc;
+}
+#endif
+
+/*! Put a shared-space block into the state its release is cheapest from.  Call
+ *  immediately before releasing it; safe on any pointer, and does nothing for a block
+ *  whose length was never recorded.  Whether there is anything to do is a property of
+ *  the backend: where shared space is ordinary host memory there is no migration and
+ *  the release was never expensive. */
+extern "C" void gizmo_gpu_prepare_shared_for_free(void *ptr)
+{
+    if(!ptr) {return;}
+    size_t bytes = shared_tracked_take(ptr);
+    if(bytes == 0) {return;}
+#if defined(KOKKOS_ENABLE_HIP)
+    if(shared_prefetch(ptr, bytes, hipCpuDeviceId) != hipSuccess)
+    {
+        /* Failing to migrate only costs speed: the block is released either way and the
+         * answer does not change. */
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+        /* Once per run: the release still happens and the answer is unaffected, but the
+         * run is paying the slow release this exists to avoid, and nothing else would
+         * say so. */
+        static int reported = 0;
+        if(!reported && ThisTask == 0)
+        {
+            reported = 1;
+            printf("Note: could not migrate a tree block to host memory before releasing it; "
+                   "tree builds will be slower than they need to be.\n");
+            fflush(stdout);
+        }
+#endif
+    }
+    /* Waits for the migration, and -- after a refused one too, whose error was cleared -- for any
+       device work still using the block, reporting an earlier asynchronous device error through the
+       check every kernel launch uses rather than dropping it. */
+    if(hipDeviceSynchronize() != hipSuccess) {gizmo_gpu_check_last_error("earlier asynchronous device work (reported while releasing a tree block)", 0);}
+#endif
+}
+
+/*! Move `n` ranges of shared-space blocks to the device in one bulk migration each, and wait for
+ *  them, before a kernel that reads and writes all of them.  A managed page the host touched last
+ *  stays on the host until the device faults it across, one page at a time: measured on Frontier, a
+ *  device sweep of every tree node after a tree build cost 6.6-12.6 s that way, against 0.8 s to
+ *  migrate the same pages in bulk and 0.2 s for the sweep after it.  Pages already on the device
+ *  are left where they are.  Each range must lie inside one block whose length was recorded at
+ *  allocation; any other range is not moved.  Moving costs only time, so a range that cannot be
+ *  moved is said once and the caller carries on.
+ *  On HIP only: the stall was measured there, and on a GPU whose host access does not migrate
+ *  pages there is no measurement to say a prefetch would help rather than cost. */
+extern "C" void gizmo_gpu_prefetch_shared_to_device(int n, void *const *ptrs, const size_t *bytes, const char *what)
+{
+#if defined(KOKKOS_ENABLE_HIP)
+    int dev = 0;
+    hipError_t refusal = hipGetDevice(&dev);
+    int attempted = 0, outside_record = 0;
+    if(refusal != hipSuccess) {(void) hipGetLastError();}
+    else {
+        for(int i = 0; i < n; i++) {
+            if(!ptrs[i] || bytes[i] == 0) {continue;}
+            if(!shared_tracked_covers(ptrs[i], bytes[i])) {outside_record = 1; continue;}
+            const hipError_t rc = shared_prefetch(ptrs[i], bytes[i], dev);
+            attempted = 1;
+            if(rc != hipSuccess) {refusal = rc;}
+        }
+    }
+    if(refusal != hipSuccess || outside_record) {
+        static int reported = 0;
+        if(!reported && ThisTask == 0) {
+            reported = 1;
+            printf("Note: could not move part of the %s to the device before the kernel that reads it (%s); "
+                   "the answer is unchanged but slower than it needs to be (reported once).\n", what ? what : "shared memory",
+                   (refusal != hipSuccess) ? hipGetErrorString(refusal) : "a range lies outside every recorded allocation");
+            fflush(stdout);
+        }
+    }
+    /* Waits for the migration, and after any call at all -- a refused one included, whose error was
+       cleared -- reports an earlier asynchronous device error through the check every kernel launch
+       uses, rather than leaving it to surface later against an innocent kernel. */
+    if(attempted && hipDeviceSynchronize() != hipSuccess) {gizmo_gpu_check_last_error("earlier asynchronous device work (reported while moving shared memory to the device)", 0);}
+#else
+    (void) n; (void) ptrs; (void) bytes; (void) what;
+#endif
+}
+
+extern "C" void *gpu_tree_alloc_bytes(size_t bytes, const char *label)
 {
     if(bytes == 0) {return NULL;}
-    return Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(bytes);
+    /* NULL on exhaustion, so the caller's controlled-stop path fires instead of a
+       hard terminate. The label names the buffer in the allocation stream. */
+    void *ptr = gizmo_gpu_alloc_shared(bytes, label ? label : "tree_alloc");
+    shared_tracked_record(ptr, bytes);
+    return ptr;
+}
+
+/* The tree's node arrays (Nodes, Extnodes and the imported-leaf sidecars), which the tree build, the import install, the drift and
+   moment passes and the host walks all write or read: GPU_TREE_NODE_ARRAYS_PLACEMENT says where their pages prefer to live on a GPU
+   with managed memory -- 0 no hint, 1 host (device mapped in), 2 device (host mapped in); a machine choice, set in a SYSTYPE block.
+   The arrays the device walk reads (Nextnode and the tree's device mirror) are allocated elsewhere (GPU_TREE_STORAGE_PLACEMENT). */
+#ifndef GPU_TREE_NODE_ARRAYS_PLACEMENT
+#define GPU_TREE_NODE_ARRAYS_PLACEMENT 0
+#endif
+extern "C" void *gpu_tree_alloc_host_built_bytes(size_t bytes, const char *label)
+{
+    void *ptr = gpu_tree_alloc_bytes(bytes, label);
+    if(ptr) {gizmo_gpu_place_shared(ptr, bytes, GPU_TREE_NODE_ARRAYS_PLACEMENT, label ? label : "tree node arrays");}
+    return ptr;
 }
 
 extern "C" void gpu_tree_free_bytes(void *p)
 {
-    if(p) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}
+    if(p) {gizmo_gpu_prepare_shared_for_free(p); Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);}
 }
 
 

@@ -1,13 +1,13 @@
-/* gpu_gravtree.cc — Step 13 Phase 4 Tier 1a / Phase 2-A
+/* gpu_gravtree.cc
  *
- * GPU gravity walk (mode=0 primary-tree path).  Tier 1a–1c: core walk with
- * PMGRID, ADAPTIVE_GRAVSOFT_FORALL, SYMMETRIZE, EVALPOTENTIAL.  Phase 2-A:
+ * GPU gravity walk (mode=0 primary-tree path).  Core walk with
+ * PMGRID, ADAPTIVE_GRAVSOFT_FORALL, SYMMETRIZE, EVALPOTENTIAL, plus
  * RT cluster payloads (RT_USE_GRAVTREE, GALSF_FB_FIRE_RT_LONGRANGE,
  * CHIMES_STELLAR_FLUXES, RT_USE_TREECOL_FOR_NH).
  *
  * rt_get_source_luminosity() is not GPU-callable; it is pre-computed on CPU
  * for all local particles into a SharedSpace array (d_src_lum) before kernel
- * launch.  Node stellar luminosities come from the Phase 2-I SoA extension.
+ * launch.  Node stellar luminosities come from the SoA extension.
  * rt_kappa() is KOKKOS_INLINE_FUNCTION and runs on device for RT_LEBRON
  * fac_stellum initialisation.
  *
@@ -19,25 +19,44 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <type_traits>
+
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#include "../core/step_phases.h"
+/* This TU alone exposes the device-callable gravtree source-payload helpers
+ * (rt_get_source_luminosity / sink_lum_bol_core / cr_get_source_injection_rate and
+ * their stellar-evolution/cosmology leaves), so the source payload can be evaluated
+ * on-device at each local particle-open. The compile-time capability predicate
+ * GRAVTREE_SOURCE_LAZY_SUPPORTED gates body visibility; the runtime eager/lazy choice
+ * is a separate active-count threshold. Must precede the source-helper header includes. */
+#ifdef GRAVTREE_SOURCE_LAZY_SUPPORTED
+#define GRAVTREE_SOURCE_DEVICE_TU
+#endif
 #include "../system/gpu_particles_arena.h"
+#include "../core/timestep_functions.h"   /* Hermite source eligibility + prediction, shared verbatim with the host walk */
 #include "../declarations/gpu_error_check.h"
+#include "../declarations/gpu_dispatch_templates.h"   /* the backend's lane count, which decides how lanes spread over targets */
+#include "../mesh/device_packet_walk.h"               /* the packet traversal mechanics this walk shares with the neighbour walk */
 #include "gpu_gravity_tree.h"
+#include "../mesh/gpu_neighbor_list.h"            /* the particle touched set's epoch lifecycle (host side) */
 #include "gpu_gravtree.h"
 #include "forcetree.h"
 #include "gravity_box_distance.h"   /* shared CPU/GPU gravity box-distance SSOT */
 #include "gravtree_opening.h"       /* shared CPU/GPU primary-walk acceptance-geometry predicate (SSOT) */
+#include "let_data.h"             /* LET_LEAF_TAG_* + grav_classify_node (import topology vocabulary) */
 
 #include "../mesh/kernel.h"
 #include "gravtree_force_kernel.h"  /* shared CPU/GPU accepted-source contribution physics (SSOT) */
 #include "gravtree_ewald.h"         /* shared CPU/GPU Ewald image-correction trilinear interp (SSOT) */
-#include "gravtree_moment_sources.h" /* shared host-only per-particle source-input physics gates (SSOT) */
+#include "gravtree_moment_kernel.h" /* the node-motion arithmetic the drift runs, for predicting a node on read */
 #include "pm_highres_region.h"      /* pmforce_is_particle_high_res SSOT (device-callable) */
+/* gravtree_moment_sources.h (the SSOT source-input fill helper) is included further
+ * below, AFTER the device-callable source cores, so that in this DEVICE_TU the helper
+ * binds its RT/sink/CR calls to the inline device bodies rather than the proto.h host
+ * decls. See the source-core include block after the walk-data struct definitions. */
 
 
 /* Single gate for the Ewald periodic-image POTENTIAL correction added in the
@@ -80,7 +99,7 @@ double gpu_force_softening_kernel_radius(const struct particle_data *Pp, int p)
  * ADAPTIVE_GRAVSOFT_FORGAS || AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
  * (the latter auto-defines under FORALL/CBE_INTEGRATOR/DM_FUZZY/SIDM).
  * The accessor must match the field gate — NOT include GALSF_MERGER_STARCLUSTER_PARTICLES
- * alone, which doesn't enable AGS_zeta. Phase D fix 2026-05-21 config 126. */
+ * alone, which doesn't enable AGS_zeta. */
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
 static KOKKOS_INLINE_FUNCTION
 double gpu_get_ags_zeta(const struct particle_data *Pp, int p)
@@ -89,32 +108,77 @@ double gpu_get_ags_zeta(const struct particle_data *Pp, int p)
 }
 #endif
 
-/* C1 permanent invariant guard (always on; NOT a SPIKE).  A tree-node multipole must never stand in
+/* Permanent invariant guard (always enforced).  A tree-node multipole must never stand in
  * for a particle leaf where any enabled leaf interaction (AGS softening/zeta, ...) distinguishes
  * them.  In the one-shot LET that risk is a foreign TERMINAL node the shared opening predicate wanted
  * to OPEN but cannot descend (nextnode<0): if it is a tagged real single-particle leaf it is routed
  * through particle-leaf secondary semantics below (legal); otherwise it is an unopenable aggregate
- * that would be silently downgraded to a multipole, which is ILLEGAL until C2/owner-continuation
+ * that would be silently downgraded to a multipole, which is ILLEGAL until an owner-continuation path
  * exists.  The host hard-surfaces (controlled stop) when g_inv_fterm_aggregate>0 after the walk. */
 /* Device-written (Kokkos::atomic_add inside the walk) + host-read (report/reset/controlled-stop).
  * On a GPU compiler the storage MUST be device-addressable, so use the same `__managed__` idiom as
  * gpu_device_error_sentinel.h; on the Mac OpenMP build (no GPU compiler) a plain host static suffices
  * (the Kokkos lambda runs on host threads).  Plain `static long long` here built on Mac but failed the
  * Vista nvcc compile (#20096-D: address of a host variable in device code). */
+#define GPU_GRAV_SHORTFALL_CAP 512
 #if defined(GIZMO_GPU_COMPILER)
-static __managed__ long long g_inv_fleaf_routed    = 0;   /* predicate-OPEN foreign terminal routed as a real leaf */
 static __managed__ long long g_inv_fterm_aggregate = 0;   /* predicate-OPEN foreign terminal, NOT a leaf -> illegal */
+static __managed__ long long g_unship_aggregate = 0;      /* ... of which the sender could never have shipped */
+static __managed__ int g_shortfall_nodes[GPU_GRAV_SHORTFALL_CAP];
+static __managed__ int g_shortfall_count = 0;
 #else
-static long long g_inv_fleaf_routed    = 0;
 static long long g_inv_fterm_aggregate = 0;
+static long long g_unship_aggregate = 0;
+static int g_shortfall_nodes[GPU_GRAV_SHORTFALL_CAP];
+static int g_shortfall_count = 0;
 #endif
+
+static KOKKOS_INLINE_FUNCTION void gpu_grav_record_shortfall_node(int no)
+{
+    if(no < 0) {return;}
+    unsigned int slot = ((unsigned int) no * 2654435761u) & (GPU_GRAV_SHORTFALL_CAP - 1);
+    for(int probe = 0; probe < GPU_GRAV_SHORTFALL_CAP; probe++) {
+        const int cur = Kokkos::atomic_load(&g_shortfall_nodes[slot]);
+        if(cur == no) {return;}
+        if(cur == -1) {
+            const int prev = Kokkos::atomic_compare_exchange(&g_shortfall_nodes[slot], -1, no);
+            if(prev == -1) {Kokkos::atomic_inc(&g_shortfall_count); return;}
+            if(prev == no) {return;}
+        }
+        slot = (slot + 1u) & (GPU_GRAV_SHORTFALL_CAP - 1);
+    }
+    Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);
+}
+
+static void gpu_grav_reset_shortfall_nodes(void)
+{
+    g_inv_fterm_aggregate = 0;
+    g_unship_aggregate = 0;
+    g_shortfall_count = 0;
+    for(int s = 0; s < GPU_GRAV_SHORTFALL_CAP; s++) {g_shortfall_nodes[s] = -1;}
+}
+
+static void gpu_grav_flush_shortfall_nodes(void)
+{
+    gravity_note_incomplete_import_count(g_inv_fterm_aggregate);
+    gravity_note_unshippable_import(g_unship_aggregate);
+    if(g_shortfall_count > 0) {
+        int compacted[GPU_GRAV_SHORTFALL_CAP];
+        int n_rec = 0;
+        for(int s = 0; s < GPU_GRAV_SHORTFALL_CAP; s++) {
+            const int v = g_shortfall_nodes[s];
+            if(v >= 0) {compacted[n_rec++] = v;}
+        }
+        gravity_note_incomplete_import_nodes(compacted, n_rec, (g_shortfall_count > GPU_GRAV_SHORTFALL_CAP) ? 1 : 0);
+    }
+}
 
 /* The device replicas of weight_function_for_weighted_motion_smoothing and
  * ags_gravity_kernel_shared_BITFLAG were collapsed into gravtree_force_kernel.h
  * (grav_weight_function_for_weighted_motion_smoothing / gravtree_ags_kernel_shared_bitflag),
  * shared verbatim with the CPU walk. */
 
-/* Phase 2-A: RT payload data passed to the GPU walk kernel.
+/* RT payload data passed to the GPU walk kernel.
  * src_lum[p * N_RT_FREQ_BINS + kf] = per-particle luminosity precomputed on
  * CPU via rt_get_source_luminosity().  Only populated when RT_USE_GRAVTREE is
  * active.  Sized for [NumPart * N_RT_FREQ_BINS] in SharedSpace. */
@@ -129,7 +193,7 @@ struct gpu_rt_walk_data_t {
 };
 #endif
 
-/* Phase 2-C: sink radiation payload.  Pre-computed on CPU before the kernel
+/* Sink radiation payload.  Pre-computed on CPU before the kernel
  * launches because sink_lum_bol() (and, under SINGLE_STAR_SINK_DYNAMICS,
  * calculate_individual_stellar_luminosity()) are not GPU-callable.
  * bh_lum[p]   = sink_lum_bol(P[p].Sink_Mdot, P[p].Sink_Mass, p) when P[p]
@@ -137,8 +201,8 @@ struct gpu_rt_walk_data_t {
  * bh_angle[p] = P[p].Sink_Specific_AngMom (if SINK_FOLLOW_ACCRETED_ANGMOM)
  *               or P[p].GradRho otherwise.  Used for angle-weighted
  *               luminosity at particle leafs.  Node-level sink_lum /
- *               sink_lum_grad already live in the SoA (Phase 2-I). */
-/* Phase 2-D: COSMIC_RAY_SUBGRID_LEBRON payload.  cr_get_source_injection_rate
+ *               sink_lum_grad already live in the SoA. */
+/* COSMIC_RAY_SUBGRID_LEBRON payload.  cr_get_source_injection_rate
  * is not GPU-callable so per-particle injection is precomputed on host.
  * t_max_cr = DMIN(1., evaluate_time_since_t_initial_in_Gyr(All.TimeBegin))/
  * UNIT_TIME_IN_GYR, passed as scalar (independent of target). */
@@ -159,6 +223,23 @@ struct gpu_sink_walk_data_t {
  * (grav_sink_fb_angleweight, component args), shared verbatim with the host function. */
 #endif /* SINK_PHOTONMOMENTUM */
 
+/* ---- Device-callable source cores for the lazy per-open source evaluation ----
+ * This TU opens GRAVTREE_SOURCE_DEVICE_TU, so gravtree_moment_sources.h's fill helper is
+ * KOKKOS_INLINE here and its RT/sink/CR calls must see the inline device bodies. Pull the
+ * enabled families' *_functions.h cores in FIRST (rt_functions.h is already included above
+ * under RT_USE_GRAVTREE and transitively carries the stellar-evolution/cosmology + sink
+ * leaves; sink/CR are added here for the non-RT source configs). Host/default TUs compile
+ * the helper as static-inline against the proto.h host wrappers and skip this block. */
+#if defined(GRAVTREE_SOURCE_DEVICE_TU)
+#ifdef SINK_PHOTONMOMENTUM
+#include "../sinks/sink_functions.h"                       /* sink_lum_bol_core */
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+#include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"  /* cr_get_source_injection_rate */
+#endif
+#endif
+#include "gravtree_moment_sources.h" /* SSOT per-particle source-input fill helper (static-inline host / KOKKOS_INLINE device) */
+
 /* Ewald periodic-image POTENTIAL correction for the primary walk.  Under
  * pure-tree periodic gravity with EVALPOTENTIAL the CPU walk (forcetree.cc)
  * adds mass*ewald_pot_corr(dr) to the potential of every accepted interaction;
@@ -177,6 +258,102 @@ struct gpu_ewald_pot_data_t {
     int            active;    /* 1 iff potcorr is a valid acquired table */
 };
 
+/* Hermite pass state for the device walk. HermiteOnlyFlag and TimeBinActive[] are host
+ * globals, so the walk cannot read them; the host snapshots them into a few words and
+ * passes them by value (the prediction reads the walk's own drift/kick table view).
+ * No device allocation and no per-particle array -- this is the few-body regime, where a
+ * pass over the particles would cost more than the walk it serves. */
+#ifdef HERMITE_INTEGRATION
+struct gpu_hermite_walk_data_t {
+    struct HermiteWalkState   state;
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    const struct hermite_ghost_entry *ghost;   /* owner-side Hermite source table, NULL outside a multi-rank Hermite pass */
+    int n_ghost;
+    const MyIDType *foreign_leaf_id;           /* ForeignLeafID (SharedSpace), indexed by foreign slot */
+#endif
+};
+#endif
+
+/* A source the walk found standing AHEAD of the walk time.  No drift produces that state, so it is
+ * not a case to route around: the walk reads the source as stored, counts it and keeps the first
+ * offender, and the host stops the run once the kernel has finished. */
+struct gpu_grav_time_fault_t {
+    int n_particles, n_nodes;   /* sources found ahead, counted at every read */
+    int claimed;                /* the first reader to raise this writes the offender below */
+    int first_no;
+    integertime first_ti;
+};
+
+static KOKKOS_INLINE_FUNCTION void
+gpu_grav_note_source_ahead(struct gpu_grav_time_fault_t *fault, int is_node, int no, integertime ti_source)
+{
+    Kokkos::atomic_add(is_node ? &fault->n_nodes : &fault->n_particles, 1);
+    if(Kokkos::atomic_fetch_add(&fault->claimed, 1) == 0) {fault->first_no = no; fault->first_ti = ti_source;}
+}
+
+/* Host, once the walk's kernels have finished: a source found ahead of the walk time means this pass
+ * read a state no drift produces, so its forces are not valid.  Report the first offender and stop. */
+static void gpu_grav_report_time_fault(const char *walk, const struct gpu_grav_time_fault_t *fault, integertime ti, int errorcode)
+{
+    if(fault->n_particles == 0 && fault->n_nodes == 0) {return;}
+    printf("%s: task %d: %d particle and %d node reads found a source AHEAD of the walk time %lld (first: index %d at %lld); no drift produces that state\n",
+           walk, ThisTask, fault->n_particles, fault->n_nodes, (long long) ti, fault->first_no, (long long) fault->first_ti);
+    fflush(stdout);
+    endrun(errorcode);
+}
+
+/* This translation unit's SharedSpace mirror of the drift/gravkick tables, allocated on first
+ * use and reused.  Every device walk here reads it, to predict a source to the walk time and for
+ * the Hermite source prediction.  One storage, because a device symbol cannot be shared across
+ * translation units without relocatable device code and a second copy of the same 16 KB table
+ * would have to be kept in step with this one.  Stays NULL on a non-cosmological run: the refresh returns an
+ * elapsed-time view that reads no table at all. */
+static double *tu_drift_kick_table_dev = NULL;
+static char   *tu_grav_walk_scratch_buf = NULL;
+static size_t  tu_grav_walk_scratch_cap = 0;
+
+static char *gpu_grav_walk_scratch_acquire(size_t bytes)
+{
+    if(bytes == 0) {bytes = 64;}
+    if(tu_grav_walk_scratch_buf && tu_grav_walk_scratch_cap >= bytes) {
+        return tu_grav_walk_scratch_buf;
+    }
+    char *old_buf = tu_grav_walk_scratch_buf;
+    if(old_buf) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(old_buf);
+        tu_grav_walk_scratch_buf = NULL;
+        tu_grav_walk_scratch_cap = 0;
+    }
+    size_t want = bytes;
+    if(bytes < (size_t) (64ULL * 1024ULL * 1024ULL)) {
+        size_t padded = bytes + (bytes >> 2);
+        if(padded > want) {want = padded;}
+    }
+    char *fresh = (char *) gizmo_gpu_alloc_shared(want, "gravity_walk");
+    if(!fresh && want != bytes) {
+        want = bytes;
+        fresh = (char *) gizmo_gpu_alloc_shared(want, "gravity_walk");
+    }
+    if(fresh) {
+        tu_grav_walk_scratch_buf = fresh;
+        tu_grav_walk_scratch_cap = want;
+    }
+    return fresh;
+}
+
+extern "C" void gpu_gravtree_tables_release(void)
+{
+    if(tu_grav_walk_scratch_buf) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_grav_walk_scratch_buf);
+        tu_grav_walk_scratch_buf = NULL;
+        tu_grav_walk_scratch_cap = 0;
+    }
+    if(tu_drift_kick_table_dev) {
+        Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(tu_drift_kick_table_dev);
+        tu_drift_kick_table_dev = NULL;
+    }
+}
+
 /* Host: acquire the Ewald tables (idempotent) and fill the potential POD.
  * Returns 0 on success (out->active=1), nonzero if the tables are not ready
  * (out->active=0); the caller treats a nonzero return as a hard stop. */
@@ -186,9 +363,9 @@ static int gpu_ewald_acquire_pot_data(struct gpu_ewald_pot_data_t *out);
 
 /* -------------------------------------------------------------------------
  * Compile-time payload gates.
- * Tier 1c + Phase 2-A flags are now unlocked.  Everything else that hasn't
- * been ported remains #error'd so wrong-physics on those configs is caught
- * at compile time rather than producing silent incorrect results.
+ * Everything not yet ported remains #error'd so wrong-physics on those
+ * configs is caught at compile time rather than producing silent incorrect
+ * results.
  * ---------------------------------------------------------------------- */
 /* ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION: ported.
  * - Softening lookup: handled by P[i].ForceSoftening cache (single source of truth in
@@ -202,16 +379,15 @@ static int gpu_ewald_acquire_pot_data(struct gpu_ewald_pot_data_t *out);
  * The type-4 mass-based softening override lives in compute_force_softening_kernel_radius()
  * (forcetree.cc:67-69) and is read on GPU as Pp[p].ForceSoftening — single source of truth. */
 /* GALSF_MERGER_STARCLUSTER_PARTICLES (type-4 star cluster softening via
- * StarParticleEffectiveSize) handled inline in gpu_force_softening_kernel_radius
- * below — enabled for Phase 2-D. */
-/* ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT (type-0 softening cap) handled inline
- * in gpu_force_softening_kernel_radius below — enabled for Phase 2-C. */
-/* COMPUTE_TIDAL_TENSOR_IN_GRAVTREE + COMPUTE_JERK_IN_GRAVTREE: ported in Phase 5
- * (ATFU). Tidal tensor accumulation + jerk both mirror forcetree.cc:2081-2292.
+ * StarParticleEffectiveSize) and ADAPTIVE_GRAVSOFT_MAX_SOFT_HARD_LIMIT (type-0 softening
+ * cap): both live in compute_force_softening_kernel_radius(), and the walk reads the
+ * result from the same P[i].ForceSoftening cache. */
+/* COMPUTE_TIDAL_TENSOR_IN_GRAVTREE + COMPUTE_JERK_IN_GRAVTREE: ported (ATFU).
+ * Tidal tensor accumulation + jerk both mirror forcetree.cc:2081-2292.
  * All sub-cases are ported; see the entries below for details. */
 /* COMPUTE_TIDAL_TENSOR + PMGRID: ported.  shortrange_table_tidal is mirrored
- * to SharedSpace at the top of gpu_gravtree_walk_primary() and consumed in the
- * tidal accumulation block (mirrors forcetree.cc:2538-2549). */
+ * to SharedSpace once per run by gpu_shortrange_tables_acquire() and consumed
+ * in the tidal accumulation block (mirrors forcetree.cc:2538-2549). */
 /* COMPUTE_TIDAL_TENSOR_IN_GRAVTREE + ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING: ported.
  * The averaging branch in the inside-softening force-kernel section now sets fac_tidal
  * and averages fac2_tidal alongside fac_accel/fac_pot (mirrors forcetree.cc:2393-2394). */
@@ -221,7 +397,7 @@ static int gpu_ewald_acquire_pot_data(struct gpu_ewald_pot_data_t *out);
  * The shell-theorem fac2_tidal override at the top of the tidal accumulation
  * block handles this case alongside the standard non-spherical formula. */
 /* SINK_PHOTONMOMENTUM, SINK_COMPTON_HEATING, SINK_DYNFRICTION_FROMTREE:
- * ported in Phase 2-C. */
+ * ported. */
 /* SPECIAL_POINT_MOTION + SPECIAL_POINT_WEIGHTED_MOTION: ported.
  * Walk-side accumulation of nearest-special-particle vel/acc lives in the
  * SINK_CALC_DISTANCES branches (leaf-particle and node paths). The Acc_Total_PrevStep
@@ -231,8 +407,8 @@ static int gpu_ewald_acquire_pot_data(struct gpu_ewald_pot_data_t *out);
  * grav_weight_function_for_weighted_motion_smoothing() (gravtree_force_kernel.h). */
 /* SINK_CALC_DISTANCES, SINGLE_STAR_SINK_DYNAMICS, SINGLE_STAR_TIMESTEPPING,
  * SINGLE_STAR_FIND_BINARIES, SINGLE_STAR_FB_TIMESTEPLIMIT, SINGLE_STAR_STARFORGE_DEFAULTS:
- * ported in Phase 2-B. */
-/* COSMIC_RAY_SUBGRID_LEBRON: ported in Phase 2-D. Reads SoA cr_injection at
+ * ported. */
+/* COSMIC_RAY_SUBGRID_LEBRON: ported. Reads SoA cr_injection at
  * node accepts + per-particle precomputed d_cr_inject at leaf nodes (since
  * cr_get_source_injection_rate is not GPU-callable). */
 /* COUNT_MASS_IN_GRAVTREE: ported. tree_mass accumulator declared at function entry,
@@ -253,9 +429,9 @@ static int gpu_ewald_acquire_pot_data(struct gpu_ewald_pot_data_t *out);
  * NEIGHBORS_MUST_BE_COMPUTED activates the sphere-box intersection opening criterion
  * in the walk loop above (mirrors forcetree.cc:2122-2130). HERMITE_INTEGRATION
  * additionally requires COMPUTE_JERK_IN_GRAVTREE which is auto-defined and already
- * ported (Phase 5): GravJerk written at line ~1155 and scattered back at line ~1478,
+ * ported: GravJerk written at line ~1155 and scattered back at line ~1478,
  * read by the Hermite predictor in core/kicks.cc:212 and gravtree.cc:571. */
-/* ADAPTIVE_TREEFORCE_UPDATE: Phase 5.  Pre-walk skip-flag filtering in the
+/* ADAPTIVE_TREEFORCE_UPDATE: pre-walk skip-flag filtering in the
  * dispatcher + jerk accumulation in the walk kernel.  Skip-flag particles
  * (needs_new_treeforce()==0) bypass the GPU walk and use the CPU post-loop
  * jerk extrapolation path at gravtree.cc:512-520 (GravAccel += GravJerk*dt). */
@@ -281,896 +457,2310 @@ static int gpu_ewald_acquire_pot_data(struct gpu_ewald_pot_data_t *out);
 
 
 /* -------------------------------------------------------------------------
- * gpu_gravtree_walk_one — device-side walk for a single target particle.
+ * The device walk, in units.
  *
- * Returns 1 on success (acc written), 0 on failure (pseudo-particle hit;
- * host must run CPU walk for this target).  Mirrors force_treeevaluate()
- * mode=0 with SINK/CR/DM/tidal payload branches stripped (gated above).
- * Phase 2-A RT payloads (RT_USE_GRAVTREE, treecol, CHIMES, FIRE longrange)
- * are included here; they accumulate into CellP_dev[target] which the host
- * scatter loop copies back to CellP[].
+ * A walk has a per-call context (the tree and the tables, read-only), a member
+ * (one target: its fixed inputs to the opening decision and the pair evaluation,
+ * and everything it accumulates), and per-element steps: a member-independent
+ * node prelude, a per-member decision, and a per-member evaluation of an accepted
+ * element through the SoA / P_dev adapter and the shared pair seam
+ * (grav_pair_evaluate_core, gravtree_force_kernel.h -- the CPU walk uses the
+ * same seam). gpu_gravtree_walk_one composes them for one target, evaluating each
+ * accepted element at encounter; a packet walk composes the same units for several
+ * targets sharing one traversal, recording elements and evaluating later. Every
+ * unit has one call site per walk so the compiler keeps a member in registers.
  * ---------------------------------------------------------------------- */
-static KOKKOS_INLINE_FUNCTION int
-gpu_gravtree_walk_one(int target,
-                      int maxPart, int maxNodes, int maxForeignNodes,    /* Phase 9: foreign-node range size; pseudos start at maxPart+maxNodes+maxForeignNodes */
-                      struct particle_data *P_dev,
-                      struct gas_cell_data *CellP_dev,
-                      const struct gpu_gravity_tree_soa_t *tree_soa,
+
+/* Per-call inputs, captured by value into the kernel. */
+struct gpu_grav_walk_ctx_t {
+    int treeBase, treeParticleSlots, maxNodes, maxForeignNodes;   /* pseudos start at treeBase+maxNodes+maxForeignNodes */
+    struct particle_data *P_dev;
+    struct gas_cell_data *CellP_dev;
+    integertime ti;   /* the walk time: every source is read as it stands at this time, predicted there if it is behind */
+    struct gpu_gravity_tree_soa_t tree_soa;   /* the SoA handle set, by value (a struct of pointers into SharedSpace) */
+    struct extNODE *Extnodes;   /* the node arrays (shifted like Nodes), read only for the pending momenta of a kicked node */
+    struct DriftKickTableView tables;   /* the drift/kick factors a prediction reads */
+    struct gpu_grav_time_fault_t *time_fault;   /* sources found ahead of the walk time (see its definition) */
 #ifdef GRAVITY_HYBRID_OPENING_CRIT
-                      int is_first_step,   /* hybrid opening: relative criterion applies only after step 0 */
+    int is_first_step;   /* hybrid opening: relative criterion applies only after step 0 */
 #endif
-                      grav_pm_shortrange_t pm,   /* PM short-range config by value (empty when !PMGRID); per-target PLACEHIGHRESREGION override below mutates this local copy */
+    grav_pm_shortrange_t pm;   /* PM short-range config (empty when !PMGRID); a member overrides its copy under PM_PLACEHIGHRESREGION */
 #ifdef RT_USE_GRAVTREE
-                      const struct gpu_rt_walk_data_t *rt_data,
+    struct gpu_rt_walk_data_t rt_data;
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-                      const struct gpu_sink_walk_data_t *sink_data,
+    struct gpu_sink_walk_data_t sink_data;
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-                      const struct gpu_cr_walk_data_t *cr_data,
+    struct gpu_cr_walk_data_t cr_data;
 #endif
-                      const struct gpu_ewald_pot_data_t *ewald_pot,  /* periodic-image potential correction (unconditional; read only under the pure-tree-periodic EVALPOTENTIAL gate) */
-                      Vec3<double> &acc_out,
-                      int &ninter_out,
-                      double &pot_out,
-                      int &n_foreign_out)   /* Phase 9.3 diag: #foreign node visits */
-{
-    Vec3<double> pos = P_dev[target].Pos;
-    int ptype = P_dev[target].Type;
-    double pmass = P_dev[target].Mass;
-    if(pmass <= 0) {acc_out = Vec3<double>{0,0,0}; ninter_out = 0; pot_out = 0.0; n_foreign_out = 0; return 1;}
+    bool use_lazy_source;   /* evaluate the source payload on-device at each local leaf (no dense eager arrays) */
+#ifdef HERMITE_INTEGRATION
+    struct gpu_hermite_walk_data_t hermite;   /* Hermite pass state, by value (a few words) */
+#endif
+    struct gpu_ewald_pot_data_t ewald_pot;   /* periodic-image potential correction (read only under the pure-tree-periodic EVALPOTENTIAL gate) */
+};
 
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL) || defined(GALSF_MERGER_STARCLUSTER_PARTICLES)
-    double soft = gpu_force_softening_kernel_radius(P_dev, target);
-#else
-    double soft = All.ForceSoftening[ptype];
+/* One target of a walk: its inputs to the opening decision and to the pair
+ * evaluation, fixed for the walk, and everything the walk accumulates for it.
+ * Mirrors the CPU walk's member (forcetree.cc). */
+/* What the opening decision reads about a target at every node. A packet walk keeps a
+ * copy of every member's in team scratch, where every walker reads them. */
+struct gpu_grav_open_inputs_t {
+    Vec3<double> pos; int ptype; double soft, aold;
+#ifdef PMGRID
+    double rcut, rcut2;
 #endif
-    double zeta = 0.0;    /* unconditional (matches CPU walk); passed to the shared pair kernel, consumed there only under #if AGS */
+    int alive;   /* 0 for a massless target, which takes part in nothing */
+};
+
+/* A member is split in two.  The INPUTS are fixed for the walk: what the opening decision and the
+ * pair evaluation read about the target.  The SUMS are everything the walk accumulates for it.  A
+ * packet team holds one copy of a member's inputs and gives each of the lanes working on that member
+ * its own sums, folded together when the packet commits (where the team keeps them is the packet
+ * policy's sums_in_scratch); every field of the sums is listed, with the rule that combines it, in
+ * gpu_grav_member_sums_combine below. */
+struct gpu_grav_member_inputs_t {
+    int target;
+    struct gpu_grav_open_inputs_t open;
+    /* pair evaluation inputs */
+    double pmass, zeta;
+    grav_pair_tgt_t tgt;
+#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
+    Vec3<double> vel;
+#endif
+#ifdef GRAVITY_SPHERICAL_SYMMETRY
+    double sph_center[3];
+#endif
+#ifdef RT_USE_GRAVTREE
+    int valid_gas_particle_for_rt;   /* read into a volatile local at each use: nvc++ constant-propagates a plain gate inside the walk loop */
+#if defined(RT_LEBRON) && !defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
+    double fac_stellum[N_RT_FREQ_BINS];
+#endif
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    int cr_active_gate;
+#endif
+#ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
+    double r_for_total_menclosed;
+#endif
+};
+
+struct gpu_grav_member_optional_sums_t {
+#ifdef COUNT_MASS_IN_GRAVTREE
+    double tree_mass;
+#endif
+#ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
+    double m_enc_in_rcrit;
+#endif
+#ifdef RT_USE_TREECOL_FOR_NH
+    double treecol_angular_bins[RT_USE_TREECOL_FOR_NH];
+#endif
+#ifdef SINK_COMPTON_HEATING
+    double incident_flux_agn;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    double SubGrid_CosmicRayEnergyDensity;
+#endif
+#ifdef CHIMES_STELLAR_FLUXES
+    double chimes_flux_G0[CHIMES_LOCAL_UV_NBINS], chimes_flux_ion[CHIMES_LOCAL_UV_NBINS];
+#endif
+#ifdef RT_OTVET
+    SymmetricTensor2<double> RT_ET[N_RT_FREQ_BINS];
+#endif
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+    double incident_flux_uv, incident_flux_euv;
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+    double Rad_E_gamma[N_RT_FREQ_BINS];
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
+    Vec3<double> Rad_Flux[N_RT_FREQ_BINS];
+#endif
+#ifdef SINK_CALC_DISTANCES
+    grav_sink_prox_accum_t sink_prox;   /* nearest-sink + single-star timestep/binary accumulators (shared with the CPU walk) */
+#endif
+};
+
+/* Everything the walk accumulates for one member: the core every build has, and the optional
+ * groups.  The evaluation takes the three parts separately, so a walk may keep them in different
+ * places (see the packet policy's sums_in_scratch). */
+struct gpu_grav_member_sums_t {
+    grav_pair_core_acc_t core;
+    [[no_unique_address]] grav_pair_optional_acc_t pair;   /* tidal tensor / jerk / tidal-zeta, under their flags; takes no space when empty */
+    gpu_grav_member_optional_sums_t optional;
+};
+
+/* Every field of the sums, with the rule that combines two partial sums of the same member into one:
+ * `a` takes in `b`.  THE single list for this member: a field added to gpu_grav_member_optional_sums_t
+ * is added here in the same edit, or the packet engine's fold silently drops it (the pair and
+ * sink-proximity accumulators carry their own rules beside their definitions).  Every rule is a sum, a minimum, or a
+ * minimum carrying the fields that describe what attained it; on equal minima `a` keeps its own.
+ * target_ptype is the member's type, which the sink-proximity rules need. */
+KOKKOS_INLINE_FUNCTION void gpu_grav_member_sums_combine(gpu_grav_member_sums_t &member_a, const gpu_grav_member_sums_t &member_b, int target_ptype)
+{
+    grav_pair_core_acc_combine(member_a.core, member_b.core);
+    grav_pair_optional_acc_combine(member_a.pair, member_b.pair);
+    gpu_grav_member_optional_sums_t &a = member_a.optional; const gpu_grav_member_optional_sums_t &b = member_b.optional;
+#ifdef COUNT_MASS_IN_GRAVTREE
+    a.tree_mass += b.tree_mass;
+#endif
+#ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
+    a.m_enc_in_rcrit += b.m_enc_in_rcrit;
+#endif
+#ifdef RT_USE_TREECOL_FOR_NH
+    for(int k = 0; k < RT_USE_TREECOL_FOR_NH; k++) {a.treecol_angular_bins[k] += b.treecol_angular_bins[k];}
+#endif
+#ifdef SINK_COMPTON_HEATING
+    a.incident_flux_agn += b.incident_flux_agn;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    a.SubGrid_CosmicRayEnergyDensity += b.SubGrid_CosmicRayEnergyDensity;
+#endif
+#ifdef CHIMES_STELLAR_FLUXES
+    for(int k = 0; k < CHIMES_LOCAL_UV_NBINS; k++) {a.chimes_flux_G0[k] += b.chimes_flux_G0[k]; a.chimes_flux_ion[k] += b.chimes_flux_ion[k];}
+#endif
+#ifdef RT_OTVET
+    for(int f = 0; f < N_RT_FREQ_BINS; f++) {for(int k = 0; k < 6; k++) {a.RT_ET[f].data[k] += b.RT_ET[f].data[k];}}
+#endif
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+    a.incident_flux_uv += b.incident_flux_uv; a.incident_flux_euv += b.incident_flux_euv;
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+    for(int f = 0; f < N_RT_FREQ_BINS; f++) {a.Rad_E_gamma[f] += b.Rad_E_gamma[f];}
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
+    for(int f = 0; f < N_RT_FREQ_BINS; f++) {for(int k = 0; k < 3; k++) {a.Rad_Flux[f][k] += b.Rad_Flux[f][k];}}
+#endif
+#ifdef SINK_CALC_DISTANCES
+    grav_sink_prox_accum_combine(a.sink_prox, b.sink_prox, target_ptype);
+#endif
+    (void) target_ptype;
+}
+
+/* What an accepted element carries from its load to the shared evaluation, beyond
+ * the pair inputs in grav_pair_src_t: the payload values the walker-local blocks
+ * consume. Set on every path that reaches the evaluation. */
+struct gpu_grav_src_payload_t {
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    double gasmass;
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    Vec3<double> d_dm;   /* displacement to the DM mass centre (= the total CoM only for a pure-DM leaf) */
+    double mass_dm_local;
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    double cr_injection;
+#endif
+#ifdef RT_USE_GRAVTREE
+    double mass_stellarlum[N_RT_FREQ_BINS];
+    Vec3<double> d_stellarlum;
+#ifdef CHIMES_STELLAR_FLUXES
+    double chimes_mass_stellarlum_G0[CHIMES_LOCAL_UV_NBINS];
+    double chimes_mass_stellarlum_ion[CHIMES_LOCAL_UV_NBINS];
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    double mass_sinklumwt_forradfb;
+#endif
+#endif
+};
+
+/* Everything one target contributes to an opening decision, and nothing it contributes to a
+ * pair evaluation.  `zeta` and the per-target PM override come out with the inputs because the
+ * member prologue below needs them in the same breath.
+ * Returns 0 for a massless target, which takes part in nothing. */
+static KOKKOS_INLINE_FUNCTION int
+gpu_grav_open_inputs_init(const gpu_grav_walk_ctx_t &ctx, int target,
+                          gpu_grav_open_inputs_t &open, double &pmass, double &zeta,
+                          grav_pm_shortrange_t &pm)
+{
+    struct particle_data *P_dev = ctx.P_dev;
+    open.pos = P_dev[target].Pos;
+    open.ptype = P_dev[target].Type;
+    open.alive = 0;
+    pmass = P_dev[target].Mass;
+    zeta = 0.0;
+    pm = ctx.pm;
+    if(pmass <= 0) {return 0;}
+    open.alive = 1;
+    const int ptype = open.ptype;
+
+    double soft = gpu_force_softening_kernel_radius(P_dev, target);
+    /* zeta is set unconditionally (matches CPU walk); passed to the shared pair kernel,
+     * consumed there only under #if AGS */
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
     grav_target_select_soft_and_zeta(ptype, gpu_get_ags_zeta(P_dev, target), soft, zeta);
 #endif
-    double aold = All.ErrTolForceAcc * P_dev[target].OldAcc;
+    open.soft = soft;
+    open.aold = All.ErrTolForceAcc * P_dev[target].OldAcc;
 
 #if defined(PMGRID) && defined(PM_PLACEHIGHRESREGION)
     /* high-res zoom particles use the finer short-range PM cutoff (mirrors forcetree.cc target
      * prologue). The dispatcher passes the coarse-mesh rcut/asmthfac; override per target here. */
-    if(pmforce_is_particle_high_res(ptype, pos)) {
+    if(pmforce_is_particle_high_res(ptype, open.pos)) {
         pm.rcut = All.Rcut[1]; pm.rcut2 = pm.rcut * pm.rcut; pm.asmthfac = grav_pm_asmthfac(All.Asmth[1]);
     }
 #endif
+#ifdef PMGRID
+    open.rcut = pm.rcut; open.rcut2 = pm.rcut2;
+#endif
+    return 1;
+}
 
-    /* fed unconditionally to the shared pair kernel (consumed there only under the
-     * symmetrize-by-averaging #if); matches the CPU walk's unconditional precompute. */
-    const int ags_bitflag_primary = gravtree_ags_kernel_shared_bitflag(ptype);
-
-    /* ------------------------------------------------------------------ *
-     * Phase 2-B: SINK_CALC_DISTANCES + SINGLE_STAR_* local accumulators.  *
-     * Mirrors forcetree.cc:1509-1526.                                     *
-     * ------------------------------------------------------------------ */
-#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
-    Vec3<double> vel = P_dev[target].Vel;
-#endif
-#ifdef COMPUTE_JERK_IN_GRAVTREE
-    Vec3<double> jerk_acc = {0,0,0};
-#endif
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-    SymmetricTensor2<double> tidal_acc = {};
-#endif
+/* Zero one member's sums: every field starts at the identity of the rule that folds it
+ * (gpu_grav_member_sums_combine), so a partial that never evaluates anything folds in as nothing. */
+static KOKKOS_INLINE_FUNCTION void
+gpu_grav_member_optional_sums_init(gpu_grav_member_optional_sums_t &optional)
+{
 #ifdef COUNT_MASS_IN_GRAVTREE
     /* Diagnostic: total mass seen by this target during the walk, summed only
      * over accepted interactions (mirrors forcetree.cc). The walk excludes the
      * target's own leaf (r2==0); the post-loop +=P[i].Mass in gravtree.cc
      * finalizes the sum. */
-    double tree_mass = 0.0;
+    optional.tree_mass = 0.0;
 #endif
-#ifdef DM_SCALARFIELD_SCREENING
-    /* Per-interaction DM-scalar-field state: d_dm is the displacement to the
-     * dark-matter mass center (= total CoM only when source is a pure-DM leaf
-     * particle), mass_dm_local is the mass at that center. Both reset each
-     * leaf/node iteration. Mirrors forcetree.cc:646-647 declarations. */
-    Vec3<double> d_dm = {0,0,0};
-    double mass_dm_local = 0.0;
+#ifdef SINK_COMPTON_HEATING
+    optional.incident_flux_agn = 0.0;
 #endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    /* Walk-side accumulators for the tidal-criterion adaptive softening
-     * correction (mirrors forcetree.cc:1822 + 2491 + 2519-2524). tidal_zeta is a
-     * scalar accumulator analogous to AGS zeta; the per-pair acc_corr_zeta gets
-     * folded directly into acc as we go. The primary's previous-step tidal
-     * tensor is loaded once from P_dev[target] for use in the per-pair sum. */
-    double tidal_zeta = 0.0;
-    SymmetricTensor2<double> i_zeta_tidal_tt;
-    SymmetricTensor2<double> j_zeta_tidal_tt; /* set per-interaction in leaf/node branches */
-    {
-        SymmetricTensor2<MyFloat> tmp = P_dev[target].tidal_tensorps_prevstep;
-        for(int kk = 0; kk < 6; kk++) i_zeta_tidal_tt.data[kk] = (double) tmp.data[kk];
-    }
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    optional.SubGrid_CosmicRayEnergyDensity = 0.0;
+#endif
+#ifdef SINK_CALC_DISTANCES
+    grav_sink_prox_accum_init(optional.sink_prox);
+#endif
+#ifdef RT_USE_TREECOL_FOR_NH
+    {int kb; for(kb=0; kb<RT_USE_TREECOL_FOR_NH; kb++) {optional.treecol_angular_bins[kb]=0.0;}}
+#endif
+#ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
+    optional.m_enc_in_rcrit = 0.0;
+#endif
+#ifdef CHIMES_STELLAR_FLUXES
+    {int kc; for(kc=0; kc<CHIMES_LOCAL_UV_NBINS; kc++) {optional.chimes_flux_G0[kc]=0; optional.chimes_flux_ion[kc]=0;}}
+#endif
+#ifdef RT_OTVET
+    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {optional.RT_ET[kf] = {};}}
+#endif
+#ifdef GALSF_FB_FIRE_RT_LONGRANGE
+    optional.incident_flux_uv = 0.0; optional.incident_flux_euv = 0.0;
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
+    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {optional.Rad_E_gamma[kf]=0.0;}}
+#endif
+#if defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
+    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {optional.Rad_Flux[kf]={};}}
+#endif
+}
+
+static KOKKOS_INLINE_FUNCTION void
+gpu_grav_member_sums_init(gpu_grav_member_sums_t &sums)
+{
+    grav_pair_core_acc_init(sums.core);
+    grav_pair_optional_acc_init(sums.pair);
+    gpu_grav_member_optional_sums_init(sums.optional);
+}
+
+/* Set up one target's inputs for the walk (the CPU walk's target prologue).
+ * Returns 0 for a massless target, which takes part in nothing and writes zeros. */
+static KOKKOS_INLINE_FUNCTION int
+gpu_grav_member_inputs_init(const gpu_grav_walk_ctx_t &ctx, int target, gpu_grav_member_inputs_t &in)
+{
+    struct particle_data *P_dev = ctx.P_dev;
+    in.target = target;
+    double zeta = 0.0; grav_pm_shortrange_t pm;
+    if(!gpu_grav_open_inputs_init(ctx, target, in.open, in.pmass, zeta, pm)) {return 0;}
+    in.zeta = zeta;
+    const int ptype = in.open.ptype; const double pmass = in.pmass;
+    const double soft = in.open.soft;
+
+    /* fed unconditionally to the shared pair kernel (consumed there only under the
+     * symmetrize-by-averaging #if); matches the CPU walk's unconditional precompute. */
+    const int ags_bitflag_primary = gravtree_ags_kernel_shared_bitflag(ptype);
+
+#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
+    in.vel = P_dev[target].Vel;
 #endif
 #ifdef GRAVITY_SPHERICAL_SYMMETRY
     /* Shell-theorem gravity: forces from any source at r_source > r_target
      * vanish; forces from r_source < r_target use a 1/r^3 enclosed-mass formula
-     * pointed toward the box center. Mirrors forcetree.cc:1745-1750 + 2446-2449. */
-    double sph_center[3] = {0.0, 0.0, 0.0};
+     * pointed toward the box center. Mirrors forcetree.cc. */
+    in.sph_center[0] = 0.0; in.sph_center[1] = 0.0; in.sph_center[2] = 0.0;
 #ifdef BOX_PERIODIC
-    sph_center[0] = 0.5 * boxSize_X;
-    sph_center[1] = 0.5 * boxSize_Y;
-    sph_center[2] = 0.5 * boxSize_Z;
+    in.sph_center[0] = 0.5 * boxSize_X;
+    in.sph_center[1] = 0.5 * boxSize_Y;
+    in.sph_center[2] = 0.5 * boxSize_Z;
 #endif
-    double r_target = 0.0; /* set per-interaction inside the PM short-range gate (mirrors the CPU walk) */
-    double r_source = 0.0; /* set per-interaction in leaf/node branches */
-#endif
-#ifdef SINK_DYNFRICTION_FROMTREE
-    double target_sink_mass = (ptype == 5) ? P_dev[target].Sink_Mass : 0.0;
-#endif
-#ifdef SINK_COMPTON_HEATING
-    double incident_flux_agn = 0.0;
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    double SubGrid_CosmicRayEnergyDensity = 0.0;
-    double cr_injection = 0.0; /* per-interaction; reset in leaf/node blocks */
-#endif
-#ifdef SINK_CALC_DISTANCES
-    grav_sink_prox_accum_t sink_prox; grav_sink_prox_accum_init(sink_prox); /* nearest-sink + single-star timestep/binary accumulators (gravtree_force_kernel.h, shared with the CPU walk) */
-#endif
-
-    /* ------------------------------------------------------------------ *
-     * RT cluster local accumulators (Phase 2-A).  All gated by the same   *
-     * #ifdefs as the CPU walk in forcetree.cc.                             *
-     * ------------------------------------------------------------------ */
-#ifdef RT_USE_TREECOL_FOR_NH
-    const double angular_bin_size = 4.0 * M_PI / RT_USE_TREECOL_FOR_NH;
-    double treecol_angular_bins[RT_USE_TREECOL_FOR_NH];
-    {int kb; for(kb=0; kb<RT_USE_TREECOL_FOR_NH; kb++) {treecol_angular_bins[kb]=0.0;}}
-#endif
-
-#ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
-    double m_enc_in_rcrit = 0.0, r_for_total_menclosed = grav_target_menc_radius(soft); /* baseline Rcrit_min applied in the helper */
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     /* per-target CR gate (the host precompute leaves t_max_cr=0 unless All.Time>All.TimeBegin,
      * mirroring the CPU walk's gate) */
-    int cr_active_gate = (cr_data->t_max_cr > 0) ? 1 : 0;
+    in.cr_active_gate = (ctx.cr_data.t_max_cr > 0) ? 1 : 0;
 #endif
-
+#ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
+    in.r_for_total_menclosed = grav_target_menc_radius(soft); /* baseline Rcrit_min applied in the helper */
+#endif
 #ifdef RT_USE_GRAVTREE
-    double mass_stellarlum[N_RT_FREQ_BINS];
-    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {mass_stellarlum[kf]=0.0;}}
-#ifdef CHIMES_STELLAR_FLUXES
-    double chimes_mass_stellarlum_G0[CHIMES_LOCAL_UV_NBINS];
-    double chimes_mass_stellarlum_ion[CHIMES_LOCAL_UV_NBINS];
-    double chimes_flux_G0[CHIMES_LOCAL_UV_NBINS];
-    double chimes_flux_ion[CHIMES_LOCAL_UV_NBINS];
-    {int kc; for(kc=0; kc<CHIMES_LOCAL_UV_NBINS; kc++) {chimes_mass_stellarlum_G0[kc]=0; chimes_mass_stellarlum_ion[kc]=0; chimes_flux_G0[kc]=0; chimes_flux_ion[kc]=0;}}
-#endif
-    Vec3<double> d_stellarlum = {};
-#ifdef SINK_PHOTONMOMENTUM
-    double mass_sinklumwt_forradfb = 0.0; /* per-interaction; reset in leaf/node blocks */
-#endif
     /* valid-gas RT gate via the shared helper */
-    volatile int valid_gas_particle_for_rt = grav_target_valid_gas_for_rt(ptype, soft, pmass); /* volatile: nvc++ constant-propagates this to 0 inside the walk loop otherwise */
-#ifdef RT_OTVET
-    SymmetricTensor2<double> RT_ET[N_RT_FREQ_BINS];
-    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {RT_ET[kf] = {};}}
+    in.valid_gas_particle_for_rt = grav_target_valid_gas_for_rt(ptype, soft, pmass);
+#ifdef HYDRO_MULTIFLUID_DM
+    if(in.valid_gas_particle_for_rt && P_dev[target].FluidType == FLUID_DM) {in.valid_gas_particle_for_rt = 0;} /* the dark fluid takes no baryonic radiation */
 #endif
 #endif /* RT_USE_GRAVTREE */
 
-#ifdef GALSF_FB_FIRE_RT_LONGRANGE
-    double incident_flux_uv = 0.0, incident_flux_euv = 0.0;
-#endif
-#if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
-    double Rad_E_gamma[N_RT_FREQ_BINS];
-    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {Rad_E_gamma[kf]=0.0;}}
-#endif
-#if defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
-    Vec3<double> Rad_Flux[N_RT_FREQ_BINS];
-    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {Rad_Flux[kf]={};}}
-#endif
-
-    /* RT_LEBRON radiation-pressure coupling factor (forcetree.cc:1596-1604).
-     * Pre-computed once per target before the walk loop because it only
-     * depends on the target's properties.  Skipped when save-flux mode is
-     * active (flux is stored and converted to RP after the walk by the caller). */
+    /* RT_LEBRON radiation-pressure coupling factor (forcetree.cc). Once per target, before
+     * the walk, because it only depends on the target's properties. Skipped when save-flux
+     * mode is active (flux is stored and converted to RP after the walk by the caller). */
 #if defined(RT_USE_GRAVTREE) && defined(RT_LEBRON) && !defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
-    double fac_stellum[N_RT_FREQ_BINS];
-    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {fac_stellum[kf]=0.0;}}
-    if(valid_gas_particle_for_rt) {
-        double kappa_eff[N_RT_FREQ_BINS]; int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {kappa_eff[kf] = rt_kappa(-1, kf, P_dev, CellP_dev);}
-        grav_target_rt_fac_stellum(soft, pmass, kappa_eff, fac_stellum);
+    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {in.fac_stellum[kf]=0.0;}}
+    {
+        volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
+        if(valid_gas_particle_for_rt) {
+            double kappa_eff[N_RT_FREQ_BINS]; int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {kappa_eff[kf] = rt_kappa(-1, kf, P_dev, ctx.CellP_dev);}
+            grav_target_rt_fac_stellum(soft, pmass, kappa_eff, in.fac_stellum);
+        }
     }
 #endif
 
-    Vec3<double> acc = {0,0,0};
-    int ninter = 0;
-    double pot = 0.0;
-    int n_foreign = 0;  /* Phase 9.3 diag */
-
-    int no = maxPart;   /* root */
-
-    while(no >= 0)
-    {
-        double h = soft, h_p = -1.0;
-        Vec3<double> dr;
-        double r2, mass;
-#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
-        Vec3<double> dv = {0,0,0};
-#endif
+    /* the target's inputs to the shared pair evaluation, fixed for this walk */
+    grav_pair_tgt_t tgt{}; tgt.ptype = ptype; tgt.pmass = pmass; tgt.h = soft; tgt.zeta = zeta; tgt.ags_bitflag = ags_bitflag_primary; tgt.pm = pm;
 #ifdef SINK_DYNFRICTION_FROMTREE
-        double m_j_eff_for_df = 0.0;
-#endif
-        int ptype_sec = -1;   /* unconditional, matching the CPU walk: consumed by the shared pair kernel */
-        double zeta_sec = 0.0;   /* unconditional (matches CPU walk); assigned below only under #if AGS */
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-        double gasmass = 0.0;
-#endif
-
-        if(no < maxPart) /* particle leaf */
-        {
-            dr = P_dev[no].Pos - pos;
-            gravity_box_nearest_image(dr[0], dr[1], dr[2], -1);
-            r2 = dr.norm_sq();
-            mass = P_dev[no].Mass;
-#ifdef DM_SCALARFIELD_SCREENING
-            /* Set per-interaction DM state for this leaf particle (mirrors forcetree.cc:2055). */
-            if(ptype != 0 && P_dev[no].Type == 1) { d_dm = dr; mass_dm_local = mass; }
-            else { d_dm = Vec3<double>{0,0,0}; mass_dm_local = 0; }
-#endif
-#ifdef GRAVITY_SPHERICAL_SYMMETRY
-            r_source = grav_spherical_symmetry_r_from_center(P_dev[no].Pos[0],P_dev[no].Pos[1],P_dev[no].Pos[2],sph_center[0],sph_center[1],sph_center[2]);
+    tgt.sink_mass = (ptype == 5) ? P_dev[target].Sink_Mass : 0.0;
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-            /* Load secondary's previous-step tidal tensor (mirrors forcetree.cc:1945). */
-            {
-                SymmetricTensor2<MyFloat> tmp = P_dev[no].tidal_tensorps_prevstep;
-                for(int kk = 0; kk < 6; kk++) j_zeta_tidal_tt.data[kk] = (double) tmp.data[kk];
-            }
+    {
+        SymmetricTensor2<MyFloat> tmp = P_dev[target].tidal_tensorps_prevstep;
+        for(int kk = 0; kk < 6; kk++) tgt.i_zeta_tidal_tensorps_prevstep.data[kk] = (double) tmp.data[kk];
+    }
 #endif
-#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
-            dv = P_dev[no].Vel - vel;
+#ifdef GRAVITY_SPHERICAL_SYMMETRY
+    tgt.pos = in.open.pos; tgt.center[0] = in.sph_center[0]; tgt.center[1] = in.sph_center[1]; tgt.center[2] = in.sph_center[2];
 #endif
-#ifdef SINK_DYNFRICTION_FROMTREE
-            m_j_eff_for_df = mass;
+    in.tgt = tgt;
+    return 1;
+}
+
+/* A particle source as a walk at `ti` reads it, with nothing written back: position, velocity and
+ * mass predicted to the walk time by the step bodies the drift itself runs (predict_particle_motion,
+ * core/timestep_functions.h); a source already at the walk time is read as stored. A source AHEAD of
+ * the walk time, which no drift produces, is read as stored and reported. */
+struct gpu_grav_particle_now_t { Vec3<double> pos, vel; double mass; };   /* what a walk keeps of a particle source */
+static KOKKOS_INLINE_FUNCTION gpu_grav_particle_now_t
+gpu_grav_particle_source_at(struct particle_data *P_dev, struct gas_cell_data *CellP_dev, int no, integertime ti,
+                            const struct DriftKickTableView &tables, struct gpu_grav_time_fault_t *time_fault)
+{
+    gpu_grav_particle_now_t out;
+    const integertime ti_source = P_dev[no].Ti_current;
+    if(ti_source >= ti) {   /* read as stored, without building the predictor (which also loads the cell under MFV) */
+        if(ti_source > ti) {gpu_grav_note_source_ahead(time_fault, 0, no, ti_source);}
+        out.pos = P_dev[no].Pos; out.vel = P_dev[no].Vel; out.mass = P_dev[no].Mass;
+        return out;
+    }
+    struct particle_motion_prediction motion(P_dev, CellP_dev, no);
+    predict_particle_motion(motion, ti, &tables);
+    out.pos = motion.pos_; out.vel = motion.vel_; out.mass = motion.mass_;
+    return out;
+}
+
+/* A node's motion as a walk at `ti` reads it, with nothing written back: the state the drift would
+ * leave it in. A node at the walk time is read as stored, its pending kick left pending (a drift folds
+ * a kick only when it moves the node forward). A node behind it has its kick folded and its centres
+ * and length advanced by the node-motion arithmetic the drift runs (gravtree_moment_kernel.h), on the
+ * same two clocks and with the dilation taken at the centre before the advance, as the drift takes
+ * them. Everything is read from the mirror except the pending momenta, which live only in the node
+ * arrays and are read there only when the mirror says the node was kicked. Returns 1 for a node AHEAD
+ * of the walk time, which no drift produces: it is left as stored for the caller to report. */
+static KOKKOS_INLINE_FUNCTION int
+gpu_grav_node_motion_at(const struct gpu_gravity_tree_soa_t &soa, const struct extNODE *ext, int idx, int no,
+                        integertime ti, const struct DriftKickTableView &tables, node_motion_prediction &m)
+{
+    for(int j = 0; j < 3; j++) {m.s_[j] = (MyFloat) soa.s[idx][j]; m.vs_[j] = (MyFloat) soa.node_vs[idx][j]; m.dp_[j] = 0;}
+    m.len_ = soa.len[idx]; m.mass_ = (double) soa.mass[idx]; m.vmax_ = (double) soa.vmax[idx];
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    for(int j = 0; j < 3; j++) {m.rt_s_[j] = (MyFloat) soa.rt_source_lum_s[idx][j]; m.rt_vs_[j] = (MyFloat) soa.rt_source_lum_vs[idx][j]; m.rt_dp_[j] = 0;}
+    m.lum_tot_ = 0;
 #endif
-            /* secondary (leaf) softening, loaded unconditionally so a pair whose source softening
-             * exceeds the target's gets the symmetrized max(h,h_p) force (mirrors forcetree.cc:2093).
-             * ptype_sec/zeta_sec stay gated -- only the adaptive symmetrize-by-averaging path uses them. */
-            h_p = gpu_force_softening_kernel_radius(P_dev, no);
-            ptype_sec = P_dev[no].Type;
-#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
-            if(ptype_sec == 0) {zeta_sec = gpu_get_ags_zeta(P_dev, no);}
-#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
-            zeta_sec = gpu_get_ags_zeta(P_dev, no);
+#ifdef DM_SCALARFIELD_SCREENING
+    for(int j = 0; j < 3; j++) {m.s_dm_[j] = (MyFloat) soa.s_dm[idx][j]; m.vs_dm_[j] = (MyFloat) soa.vs_dm[idx][j]; m.dp_dm_[j] = 0;}
+    m.mass_dm_ = (double) soa.mass_dm[idx];
 #endif
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-            gasmass = (P_dev[no].Type == 0) ? P_dev[no].Mass : 0.0;
-#if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
-            /* gas at the inner edge of a sink's alpha-disk should not see a hole due to
-             * the sink (mirrors forcetree.cc leaf branch + the node-moment kernel). */
-            if(P_dev[no].Type == 5) {gasmass = (double) P_dev[no].Sink_Mass_Reservoir;}
+#ifdef SINK_NODE_MOTION_TRACKED
+    for(int j = 0; j < 3; j++) {m.sink_pos_[j] = (MyFloat) soa.sink_pos[idx][j]; m.sink_vel_[j] = (MyFloat) soa.sink_vel[idx][j]; m.sink_dp_[j] = 0;}
+    m.sink_mass_ = (double) soa.sink_mass[idx];
 #endif
+    const integertime node_ti = soa.node_ti[idx];
+    if(node_ti > ti) {return 1;}
+    if(node_ti == ti) {return 0;}
+
+    if(soa.bitflags[idx] & (1u << BITFLAG_NODEHASBEENKICKED))
+    {
+        for(int j = 0; j < 3; j++) {m.dp_[j] = ext[no].dp[j];}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        for(int j = 0; j < 3; j++) {m.rt_dp_[j] = ext[no].rt_source_lum_dp[j];}
+        {double l = 0; for(int b = 0; b < N_RT_FREQ_BINS; b++) {l += (double) soa.stellar_lum[(long) idx * N_RT_FREQ_BINS + b];} m.lum_tot_ = l;}
 #endif
-#ifdef RT_USE_GRAVTREE
-            /* Load leaf luminosity only for valid gas targets (mirrors forcetree.cc; the
-             * RT accumulation below is gated the same way, so non-gas targets never read
-             * these and skipping the loads avoids the wasted per-leaf table traffic). */
-            if(valid_gas_particle_for_rt)
-            {
-                d_stellarlum = dr;
-                int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {
-                    mass_stellarlum[kf] = rt_data->src_lum[(long)no * N_RT_FREQ_BINS + kf];
-                }
-#ifdef CHIMES_STELLAR_FLUXES
-                for(kf=0; kf<CHIMES_LOCAL_UV_NBINS; kf++) {
-                    chimes_mass_stellarlum_G0[kf] = rt_data->src_lum_G0[(long)no * CHIMES_LOCAL_UV_NBINS + kf];
-                    chimes_mass_stellarlum_ion[kf] = rt_data->src_lum_ion[(long)no * CHIMES_LOCAL_UV_NBINS + kf];
-                }
+#ifdef DM_SCALARFIELD_SCREENING
+        for(int j = 0; j < 3; j++) {m.dp_dm_[j] = ext[no].dp_dm[j];}
 #endif
-#ifdef SINK_PHOTONMOMENTUM
-                /* per-sink-leaf angle-weighted luminosity (shared formula helper) */
-                mass_sinklumwt_forradfb = 0.0;
-                if(P_dev[no].Type == 5) {
-                    double bhlum_t = (double) sink_data->bh_lum[no];
-                    mass_sinklumwt_forradfb = grav_sink_fb_angleweight(bhlum_t,
-                                                                       (double) sink_data->bh_angle[no][0], (double) sink_data->bh_angle[no][1], (double) sink_data->bh_angle[no][2],
-                                                                       dr[0], dr[1], dr[2]);
-                }
+#ifdef SINK_NODE_MOTION_TRACKED
+        for(int j = 0; j < 3; j++) {m.sink_dp_[j] = ext[no].sink_dp[j];}
 #endif
-            }
+        node_motion_fold_kick(m);
+    }
+    double dilation = 1.0;
+#ifdef USE_TIMESTEP_DILATION_FOR_ZOOMS
+    dilation = node_timestep_dilation_factor_at(Vec3<double>{(double) m.s_[0], (double) m.s_[1], (double) m.s_[2]});
 #endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-            /* Mirror forcetree.cc:1734-1736 leaf CR source injection. */
-            cr_injection = (double) cr_data->cr_inject[no];
-#endif
-            /* Sink-distance + single-star timestepping tracking on particle leafs via the
-             * shared helper (gravtree_force_kernel.h) — CPU-walk semantics verbatim. */
-#ifdef SINK_CALC_DISTANCES
-            if((r2 > 0) && (mass > 0))
-            {
-                grav_sink_prox_target_t prox_target = {}; prox_target.ptype = ptype; prox_target.pmass = pmass; prox_target.soft = soft;
-#if defined(SINGLE_STAR_TIMESTEPPING)
-                prox_target.vel = vel;
-#endif
-                grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = P_dev[no].Type; prox_src.src_mass = P_dev[no].Mass; prox_src.motion.vel = P_dev[no].Vel;
-#if defined(SPECIAL_POINT_MOTION) || defined(SPECIAL_POINT_WEIGHTED_MOTION)
-                prox_src.motion.acc = P_dev[no].Acc_Total_PrevStep;
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-                prox_src.motion.max_feedback_vel = P_dev[no].MaxFeedbackVel;
-#endif
-                grav_sink_prox_leaf_accumulate(r2, dr, prox_target, prox_src, sink_prox);
-            }
-#endif /* SINK_CALC_DISTANCES */
+    double dt_drift, dt_widen;
+    node_motion_intervals(node_ti, ti, dilation, &tables, dt_drift, dt_widen);
+    node_motion_advance(m, dt_drift, dt_widen);
+    return 0;
+}
+
+/* The member-independent view of a tree node: its moments as stored, its geometry at the
+ * walk time (gpu_grav_node_motion_at), its import classification, and what the walk does
+ * with it before any member decides. */
+enum gpu_grav_node_step_t { GPU_GRAV_NODE_SKIP_TO_SIBLING, GPU_GRAV_NODE_DESCEND, GPU_GRAV_NODE_DECIDE };
+struct gpu_grav_node_prelude_t {
+    int idx;                        /* SoA index no - treeBase */
+    Vec3<MyFloat> s_node;           /* centre of mass at the walk time (before any star-target subtraction) */
+    MyFloat len_node, msoft_node, mass_node;
+    Vec3<MyFloat> center_node;
+    node_motion_prediction motion;  /* every moving field at the walk time; s_node and len_node are copied out of it */
+    int in_foreign_n;
+    int fl_tag, fl_type;            /* foreign-leaf identity (sidecar), or 0 / -1 */
+    int fl_slot;                    /* foreign slot of the identity above, or -1 */
+    double fl_zeta, fl_soft;
+    grav_node_kind_t node_kind;
+    int sibling, nextnode;
+};
+
+/* Load a node and decide what is member-independent about it: an empty node is
+ * skipped; a single-particle local or openable-foreign node is descended for an
+ * exact force; anything else goes to the per-member decision. Mirrors forcetree.cc. */
+static KOKKOS_INLINE_FUNCTION gpu_grav_node_step_t
+gpu_grav_node_prelude(const gpu_grav_walk_ctx_t &ctx, int no, gpu_grav_node_prelude_t &nd)
+{
+    const struct gpu_gravity_tree_soa_t *tree_soa = &ctx.tree_soa;
+    const int idx = no - ctx.treeBase;
+    nd.idx = idx;
+    nd.msoft_node = tree_soa->maxsoft[idx];
+    nd.mass_node = tree_soa->mass[idx];
+    nd.center_node = tree_soa->center[idx];
+    nd.sibling = tree_soa->sibling[idx];
+    nd.nextnode = tree_soa->nextnode[idx];
+
+    /* LET guard (mirrors forcetree.cc): a foreign node with nextnode < 0 (unreplaced -1
+     * sentinel from unpack) must not be opened -- that would exit the walk and skip its force. */
+    nd.in_foreign_n = (no >= ctx.treeBase + ctx.maxNodes);
+
+    /* Foreign-leaf identity lookup.  foreign_slot = idx-maxNodes -- the foreign-only sidecar
+     * index, EXPLICIT and bounds-checked so it can never be confused with the SoA index idx. */
+    nd.fl_tag = 0; nd.fl_type = -1; nd.fl_zeta = 0.0; nd.fl_soft = 0.0; nd.fl_slot = -1;
+    if(nd.in_foreign_n && tree_soa->foreign_leaf_tag) {
+        int fs = idx - ctx.maxNodes;
+        if(fs >= 0 && fs < tree_soa->foreign_leaf_cap) {
+            nd.fl_slot = fs;
+            nd.fl_tag  = tree_soa->foreign_leaf_tag[fs];
+            nd.fl_type = tree_soa->foreign_leaf_type[fs];
+            nd.fl_zeta = (double) tree_soa->foreign_leaf_zeta[fs];
+            nd.fl_soft = (double) tree_soa->foreign_leaf_soft[fs];
         }
-        else if(no >= maxPart + maxNodes + maxForeignNodes) /* pseudo-particle — remote (Phase 9: foreign-node range below pseudos; foreign nodes treated as internal in the else branch below) */
-        {
-            return 0; /* host runs CPU walk for this target */
-        }
-        else /* tree node */
-        {
-            if(no >= maxPart + maxNodes && no < maxPart + maxNodes + maxForeignNodes) n_foreign++;  /* Phase 9.3 diag */
-            int idx = no - maxPart;
-            Vec3<MyFloat> s_node = Vec3<MyFloat>{(MyFloat)tree_soa->s[idx][0], (MyFloat)tree_soa->s[idx][1], (MyFloat)tree_soa->s[idx][2]};
-            MyFloat len_node = tree_soa->len[idx];
-            MyFloat msoft_node = tree_soa->maxsoft[idx];
-            MyFloat mass_node = tree_soa->mass[idx];
-            Vec3<MyFloat> center_node = tree_soa->center[idx];
+    }
 
-            dr[0] = s_node[0] - pos[0];
-            dr[1] = s_node[1] - pos[1];
-            dr[2] = s_node[2] - pos[2];
-            gravity_box_nearest_image(dr[0], dr[1], dr[2], -1);
-            r2 = dr.norm_sq();
+    /* empty-node skip: a zero-mass node contributes no force -> the sibling. Never
+     * converted to a forced multipole; also avoids descending empty nodes. */
+    if(nd.mass_node <= 0) {return GPU_GRAV_NODE_SKIP_TO_SIBLING;}
 
-            /* LET guard (mirrors forcetree.cc): if a foreign node has nextnode < 0
-             * (unreplaced -1 sentinel from unpack), opening it would immediately exit
-             * the while(no >= 0) walk, skipping this node's force contribution.
-             * Force multipole treatment instead. */
-            int in_foreign_n = (no >= maxPart + maxNodes);
-            int foreign_force_multipole = (in_foreign_n && (tree_soa->nextnode[idx] < 0));
+    /* Classify BEFORE anything that could descend, so the wire tag is the one authority on
+     * whether this node's children were shipped (mirrors forcetree.cc). */
+    nd.node_kind = grav_classify_node(nd.in_foreign_n, nd.fl_tag, nd.nextnode, tree_soa->bitflags[idx]);
 
-            /* C1: foreign-leaf identity lookup.  foreign_slot = no-(MaxPart+MaxNodes) = idx-maxNodes
-             * -- the foreign-only sidecar index, EXPLICIT and bounds-checked so it can never be
-             * confused with the per-node SoA index idx (= no-MaxPart). */
-            int    fl_tag = 0, fl_type = -1;
-            double fl_zeta = 0.0, fl_soft = 0.0;
-            if(in_foreign_n && tree_soa->foreign_leaf_tag) {
-                int fs = idx - maxNodes;
-                if(fs >= 0 && fs < tree_soa->foreign_leaf_cap) {
-                    fl_tag  = tree_soa->foreign_leaf_tag[fs];
-                    fl_type = tree_soa->foreign_leaf_type[fs];
-                    fl_zeta = (double) tree_soa->foreign_leaf_zeta[fs];
-                    fl_soft = (double) tree_soa->foreign_leaf_soft[fs];
-                }
-            }
+    /* single-particle node -> open to its leaf for an exact force.  Only a local node, or a
+     * foreign node shipped WITH its children, has anything below it: a foreign node reaching
+     * here with the multi-particle bit clear was shipped multipole-only, so its nextnode is
+     * the continuation past the subtree and following it would skip the node's mass. */
+    if(!(tree_soa->bitflags[idx] & (1 << BITFLAG_MULTIPLEPARTICLES))) {
+        if(nd.node_kind == GRAV_NODE_LOCAL || nd.node_kind == GRAV_NODE_FOREIGN_OPENABLE) {return GPU_GRAV_NODE_DESCEND;}
+    }
 
-            /* empty-node skip (mirrors forcetree.cc:2165): a zero-mass node contributes no
-             * force -> advance to the sibling. Not gated on foreign_force_multipole (a skip
-             * is never converted to a forced multipole); also avoids descending empty nodes. */
-            if(mass_node <= 0) { no = tree_soa->sibling[idx]; continue; }
+    /* Only a node some member judges needs its geometry, so only such a node is brought to the walk time. */
+    if(gpu_grav_node_motion_at(*tree_soa, ctx.Extnodes, idx, no, ctx.ti, ctx.tables, nd.motion)) {
+        gpu_grav_note_source_ahead(ctx.time_fault, 1, no, tree_soa->node_ti[idx]);
+    }
+    nd.s_node = Vec3<MyFloat>{nd.motion.s_[0], nd.motion.s_[1], nd.motion.s_[2]};
+    nd.len_node = nd.motion.len_;
+    return GPU_GRAV_NODE_DECIDE;
+}
 
-            /* single-particle node -> open to its leaf for an exact force (mirrors
-             * forcetree.cc:2171). A foreign single-particle node with nextnode<0 must instead
-             * be used as a multipole (opening it would exit the walk and drop its contribution),
-             * so gate on foreign_force_multipole, matching the LET-sentinel guard above. */
-            if(!(tree_soa->bitflags[idx] & (1 << BITFLAG_MULTIPLEPARTICLES))) {
-                if(!foreign_force_multipole) { no = tree_soa->nextnode[idx]; continue; }
-            }
-
-            /* Acceptance geometry via the shared predicate (gravtree_opening.h), the single home for
-             * the node opening decision. The caller owns the wrapped dr/r2 (also used below for the
-             * accepted-node force) and the foreign-multipole policy; the predicate is foreign-blind
-             * geometry. PM short-range cull, neighbour sphere-box / softening-open, the angular and
-             * relative opening criteria, and the sink-direct gate all live in the predicate. */
-            {
-                double cen0 = (double)center_node[0] - pos[0];
-                double cen1 = (double)center_node[1] - pos[1];
-                double cen2 = (double)center_node[2] - pos[2];
-#ifdef PMGRID
-                double pred_rcut = pm.rcut, pred_rcut2 = pm.rcut2;
+/* A node's centre of mass, mass and wrapped separation as ONE member judges and
+ * evaluates them. A star target takes no star mass from the tree (star-star pairs are
+ * summed exactly in star_direct_gravity_compute(); taking them here too would double
+ * them): the tree carries monopoles only, so removing the sinks is exact -- drop their
+ * mass and shift the centre of mass to what is left; both terms are on the same clock,
+ * since SINK_NODE_MOTION_TRACKED drifts sink_pos with sink_vel exactly as s is drifted
+ * with vs. Returns 0 for a pure-star node seen by a star member: nothing is left of it.
+ * The decision and the evaluation both derive the geometry through this one function. */
+static KOKKOS_INLINE_FUNCTION int
+gpu_grav_node_member_geometry(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_node_prelude_t &nd, const gpu_grav_open_inputs_t &open,
+                              Vec3<MyFloat> &s_node, MyFloat &mass_node, Vec3<double> &dr, double &r2)
+{
+    s_node = nd.s_node; mass_node = nd.mass_node;
+#ifdef SINGLE_STAR_DIRECT_GRAVITY
+    if((open.ptype == 5) && (ctx.tree_soa.sink_mass[nd.idx] > 0))
+    {
+        MyFloat sm = (MyFloat) ctx.tree_soa.sink_mass[nd.idx];
+        if(mass_node - sm <= 0) {return 0;} /* pure-star node */
+        Vec3<MyFloat> sp = Vec3<MyFloat>{nd.motion.sink_pos_[0], nd.motion.sink_pos_[1], nd.motion.sink_pos_[2]};   /* on the walk's clock (SINGLE_STAR_DIRECT_GRAVITY tracks sink motion) */
+        MyFloat mass_nosink = mass_node - sm;
+        for(int k = 0; k < 3; k++) {s_node[k] = (s_node[k]*mass_node - sp[k]*sm) / mass_nosink;}
+        mass_node = mass_nosink;
+    }
 #else
-                double pred_rcut = 0.0, pred_rcut2 = 0.0;
+    (void) ctx;
+#endif
+    dr[0] = s_node[0] - open.pos[0];
+    dr[1] = s_node[1] - open.pos[1];
+    dr[2] = s_node[2] - open.pos[2];
+    gravity_box_nearest_image(dr[0], dr[1], dr[2], -1);
+    r2 = dr.norm_sq();
+    return 1;
+}
+
+/* One member's opening decision at a node the prelude handed over, given the geometry
+ * it derived: SKIP, OPEN (descend), or ACCEPT (evaluate as a multipole, or with leaf
+ * semantics for a tagged foreign leaf). The predicate (gravtree_opening.h) is the single
+ * home for the acceptance geometry: PM short-range cull, neighbour sphere-box /
+ * softening-open, the angular and relative criteria, the sink-direct gate. The caller
+ * owns the wrapped dr/r2 and the foreign LET policy applied here: a terminal foreign
+ * node (a tagged single-particle leaf, or an aggregate shipped multipole-only) has no
+ * children here, so a predicate OPEN on it means "accept" -- for a truncated aggregate
+ * that is an import that no longer covers what this walk asks of it: reported through
+ * `note` (0 none, 1 truncated, 2 unshippable) so the caller can count it at once or hold
+ * it until its packet succeeds; the host reports the counts once after the walk. */
+#define GPU_GRAV_NOTE_NONE 0
+#define GPU_GRAV_NOTE_TRUNCATED 1
+#define GPU_GRAV_NOTE_UNSHIPPABLE 2
+static KOKKOS_INLINE_FUNCTION gravtree_open_t
+gpu_grav_node_member_decide(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_node_prelude_t &nd, const gpu_grav_open_inputs_t &open,
+                            MyFloat mass_node, double r2, int &note)
+{
+    note = GPU_GRAV_NOTE_NONE;
+    double cen0 = (double)nd.center_node[0] - open.pos[0];
+    double cen1 = (double)nd.center_node[1] - open.pos[1];
+    double cen2 = (double)nd.center_node[2] - open.pos[2];
+#ifdef PMGRID
+    double pred_rcut = open.rcut, pred_rcut2 = open.rcut2;
+#else
+    double pred_rcut = 0.0, pred_rcut2 = 0.0;
 #endif
 #ifdef GRAVITY_HYBRID_OPENING_CRIT
-                int pred_is_first_step = is_first_step;
+    int pred_is_first_step = ctx.is_first_step;
 #else
-                int pred_is_first_step = 0;
+    int pred_is_first_step = 0;
 #endif
 #if (defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES)) && defined(SINGLE_STAR_DIRECT_GRAVITY_RADIUS)
-                int pred_n_sink = (int)tree_soa->N_SINK[idx];
+    int pred_n_sink = (int)ctx.tree_soa.N_SINK[nd.idx];
 #else
-                int pred_n_sink = 0;
+    int pred_n_sink = 0;
 #endif
-                gravtree_open_t pred = gravtree_open_decision_from_distances(
-                    r2, cen0, cen1, cen2, soft, h, aold, ptype,
-                    (double)len_node, (double)mass_node, (double)msoft_node,
-                    pred_rcut, pred_rcut2, pred_n_sink, pred_is_first_step);
-                /* Foreign LET policy.  A foreign tagged leaf (fl_tag==1) is a TERMINAL leaf source:
-                 * its nextnode is the DFS CONTINUATION after the leaf, NOT a child to descend.  So a
-                 * predicate OPEN on it cannot mean "descend" (there is nowhere to descend) -- it must
-                 * mean "accept this already-leaf source with leaf semantics" (C1 supplies the leaf
-                 * identity at the payload load below).  foreign_force_multipole (the nextnode<0 sentinel
-                 * case) is the other terminal that must be accepted, not descended.  Both fall through to
-                 * the accept path; only a genuine descendable node takes nextnode.  (Pre-fix the descend
-                 * guard keyed on foreign_force_multipole alone, so a tagged leaf whose continuation
-                 * resolved to a valid >=0 slot was OPENED -> advanced to its continuation -> its mass
-                 * was never summed; the dropped foreign-leaf mass is rank-asymmetric, breaking force
-                 * reciprocity / momentum conservation at np>=2 under adaptive softening.) */
-                int foreign_real_leaf = (in_foreign_n && fl_tag == 1);
-                int must_accept_foreign_terminal = foreign_force_multipole || foreign_real_leaf;
-                if(pred == GRAV_SKIP_NODE) { no = tree_soa->sibling[idx]; continue; }
-                if(pred == GRAV_OPEN_NODE && !must_accept_foreign_terminal) { no = tree_soa->nextnode[idx]; continue; }
-                /* Permanent invariant guard (predicate-keyed): an OPEN that must_accept a foreign
-                 * terminal is LEGAL when the terminal is a tagged real leaf (fl_tag==1) -- routed
-                 * through particle-leaf semantics at the payload load below.  The ILLEGAL case is an
-                 * untagged forced multipole (foreign_force_multipole && !fl_tag): a non-particle foreign
-                 * terminal accepted as a multipole in leaf-sensitive support -- a silent physics
-                 * downgrade the host controlled-stops on after the walk. */
-                if(pred == GRAV_OPEN_NODE && must_accept_foreign_terminal) {
-                    if(fl_tag == 1) { Kokkos::atomic_add(&g_inv_fleaf_routed, 1LL); }
-                    else            { Kokkos::atomic_add(&g_inv_fterm_aggregate, 1LL); }
-                }
-            }
+    gravtree_open_t pred = gravtree_open_decision_from_distances(
+        r2, cen0, cen1, cen2, open.soft, open.soft, open.aold, open.ptype,
+        (double)nd.len_node, (double)mass_node, (double)nd.msoft_node,
+        pred_rcut, pred_rcut2, pred_n_sink, pred_is_first_step);
+    if(pred == GRAV_SKIP_NODE) {return GRAV_SKIP_NODE;}
+    if(pred == GRAV_OPEN_NODE && !grav_node_is_terminal(nd.node_kind)) {return GRAV_OPEN_NODE;}
+    if(pred == GRAV_OPEN_NODE && nd.node_kind == GRAV_NODE_FOREIGN_TRUNCATED)   {note = GPU_GRAV_NOTE_TRUNCATED;}
+    if(pred == GRAV_OPEN_NODE && nd.node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {note = GPU_GRAV_NOTE_UNSHIPPABLE;}
+    return GRAV_ACCEPT_MULTIPOLE;
+}
 
-            /* Node accepted — load payload fields */
-            h_p = msoft_node;
-            mass = mass_node;
-            /* C1: a tagged real foreign single-particle leaf must be consumed with particle-leaf
-             * secondary-source semantics.  The node payload above already supplied mass/h_p and the
-             * synthesized RT/sink/CR/tidal (singleton-aggregate == particle value); restore the two
-             * leaf-identity fields the node moment cannot carry (Type + AGS_zeta) via the shared seam
-             * so grav_force_pair applies AGS symmetrization/zeta exactly as on the source's home rank. */
-            if(fl_tag == 1) {
-                grav_apply_foreign_leaf_identity(fl_tag, fl_type, fl_zeta, fl_soft, &ptype_sec, &zeta_sec, &h_p);
-            }
-#ifdef DM_SCALARFIELD_SCREENING
-            /* Set per-interaction DM state for this accepted node (mirrors forcetree.cc:2272).
-             * d_dm uses the DM CoM s_dm, NOT the total CoM (s_node). */
-            if(ptype != 0) {
-                d_dm[0] = (double)tree_soa->s_dm[idx][0] - pos[0];
-                d_dm[1] = (double)tree_soa->s_dm[idx][1] - pos[1];
-                d_dm[2] = (double)tree_soa->s_dm[idx][2] - pos[2];
-                mass_dm_local = (double)tree_soa->mass_dm[idx];
-            } else { d_dm = Vec3<double>{0,0,0}; mass_dm_local = 0; }
-#endif
-#ifdef GRAVITY_SPHERICAL_SYMMETRY
-            r_source = grav_spherical_symmetry_r_from_center(s_node[0],s_node[1],s_node[2],sph_center[0],sph_center[1],sph_center[2]);
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-            /* Load node's previous-step tidal tensor from SoA (mirrors forcetree.cc:2278). */
-            for(int kk = 0; kk < 6; kk++) {
-                j_zeta_tidal_tt.data[kk] = (double) tree_soa->tidal_tensorps[(long)idx * 6 + kk];
-            }
-#endif
-#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
-            dv[0] = (double) tree_soa->node_vs[idx][0] - vel[0];
-            dv[1] = (double) tree_soa->node_vs[idx][1] - vel[1];
-            dv[2] = (double) tree_soa->node_vs[idx][2] - vel[2];
-#endif
-#ifdef SINK_DYNFRICTION_FROMTREE
-            {
-                long np = tree_soa->N_part[idx];
-                m_j_eff_for_df = (np > 0) ? (mass / (double)np) : 0.0;
-            }
-#endif
-#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
-            gasmass = tree_soa->gasmass[idx];
-#endif
-#ifdef RT_USE_GRAVTREE
-            /* Load node stellar luminosity only for valid gas targets (mirrors
-             * forcetree.cc; the RT accumulation below is gated the same way).
-             * valid_gas_particle_for_rt is volatile int -- nvc++ constant-propagates
-             * plain int gates in device code otherwise. */
-            if(valid_gas_particle_for_rt)
-            {
-                int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {
-                    mass_stellarlum[kf] = tree_soa->stellar_lum[idx * N_RT_FREQ_BINS + kf];
-                }
-#ifdef CHIMES_STELLAR_FLUXES
-                for(kf=0; kf<CHIMES_LOCAL_UV_NBINS; kf++) {
-                    chimes_mass_stellarlum_G0[kf] = tree_soa->chimes_stellar_lum_G0[(long)idx * CHIMES_LOCAL_UV_NBINS + kf];
-                    chimes_mass_stellarlum_ion[kf] = tree_soa->chimes_stellar_lum_ion[(long)idx * CHIMES_LOCAL_UV_NBINS + kf];
-                }
-#endif
-#ifdef RT_SEPARATELY_TRACK_LUMPOS
-                d_stellarlum[0] = tree_soa->rt_source_lum_s[idx][0] - pos[0];
-                d_stellarlum[1] = tree_soa->rt_source_lum_s[idx][1] - pos[1];
-                d_stellarlum[2] = tree_soa->rt_source_lum_s[idx][2] - pos[2];
-                gravity_box_nearest_image(d_stellarlum[0], d_stellarlum[1], d_stellarlum[2], -1);
+/* Count an import-completeness note in the shared per-walk ledger (the host reports it
+ * once after the walk). A single-target walk counts at once; a packet holds its notes
+ * and counts them only when it succeeds. */
+static KOKKOS_INLINE_FUNCTION void
+gpu_grav_note_commit(int n_truncated_or_unshippable, int n_unshippable)
+{
+    if(n_truncated_or_unshippable) {Kokkos::atomic_add(&g_inv_fterm_aggregate, (long long) n_truncated_or_unshippable);}
+    if(n_unshippable) {Kokkos::atomic_add(&g_unship_aggregate, (long long) n_unshippable);}
+}
+
+/* Whether a member takes a particle leaf at all: star-star pairs are summed exactly in
+ * star_direct_gravity_compute(), so a star member passes a star leaf. */
+static KOKKOS_INLINE_FUNCTION int
+gpu_grav_leaf_member_accepts(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_open_inputs_t &open)
+{
+#ifdef SINGLE_STAR_DIRECT_GRAVITY
+    if((open.ptype == 5) && (ctx.P_dev[no].Type == 5)) {return 0;}
 #else
-                d_stellarlum = dr;
+    (void) ctx; (void) no; (void) open;
 #endif
-#ifdef SINK_PHOTONMOMENTUM
-                /* node-aggregated sink angle-weighted luminosity (shared formula helper) */
-                mass_sinklumwt_forradfb = grav_sink_fb_angleweight((double) tree_soa->sink_lum[idx],
-                                                                   (double) tree_soa->sink_lum_grad[idx][0], (double) tree_soa->sink_lum_grad[idx][1], (double) tree_soa->sink_lum_grad[idx][2],
-                                                                   d_stellarlum[0], d_stellarlum[1], d_stellarlum[2]);
-#endif
-            }
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-            /* Mirror forcetree.cc:1956-1957 node-aggregated CR injection. */
-            cr_injection = (double) tree_soa->cr_injection[idx];
-#endif
-            /* Node-side sink distance + timestepping accumulators via the shared helper
-             * (gravtree_force_kernel.h) — CPU-walk semantics verbatim. The sink_vel/sink_acc
-             * SoA fields are populated from Nodes[] by gpu_pseudo_update + gpu_moment_refresh. */
-#ifdef SINK_CALC_DISTANCES
-#ifdef SPECIAL_POINT_WEIGHTED_MOTION
-            {
-                Vec3<double> node_vs = Vec3<double>{(double)tree_soa->node_vs[idx][0], (double)tree_soa->node_vs[idx][1], (double)tree_soa->node_vs[idx][2]};
-                grav_sink_prox_node_specialweighted(r2, node_vs, ptype, sink_prox);
-            }
-#endif
-            if(tree_soa->sink_mass[idx] > 0)
-            {
-                Vec3<double> sink_dr;
-                sink_dr[0] = tree_soa->sink_pos[idx][0] - pos[0];
-                sink_dr[1] = tree_soa->sink_pos[idx][1] - pos[1];
-                sink_dr[2] = tree_soa->sink_pos[idx][2] - pos[2];
-                gravity_box_nearest_image(sink_dr[0], sink_dr[1], sink_dr[2], -1);
-                grav_sink_prox_target_t prox_target = {}; prox_target.ptype = ptype; prox_target.pmass = pmass; prox_target.soft = soft;
-#if defined(SINGLE_STAR_TIMESTEPPING)
-                prox_target.vel = vel;
-#endif
-                grav_sink_prox_node_src_t prox_src = {}; prox_src.sink_mass = (double) tree_soa->sink_mass[idx];
-#if defined(SINGLE_STAR_FIND_BINARIES)
-                prox_src.n_sink = (int) tree_soa->N_SINK[idx];
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SPECIAL_POINT_MOTION)
-                prox_src.motion.vel = tree_soa->sink_vel[idx];
-#endif
-#if defined(SPECIAL_POINT_MOTION)
-                prox_src.motion.acc = tree_soa->sink_acc[idx];
-#endif
-#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
-                prox_src.motion.max_feedback_vel = tree_soa->MaxFeedbackVel[idx];
-#endif
-                grav_sink_prox_node_accumulate(r2, sink_dr, prox_src, prox_target, sink_prox);
-            }
-#endif /* SINK_CALC_DISTANCES */
-        }
+    return 1;
+}
 
-        /* Force kernel — common path for accepted particles and closed nodes. */
-        if((r2 > 0.0) && (mass > 0.0))
-        {
-            double r = sqrt(r2);
-            double fac_accel;
-            double fac_pot = 0;   /* unconditional; a dead 0 when !EVALPOTENTIAL (consumed only under that gate) */
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-            double fac_tidal = 0.0, fac2_tidal = 0.0; /* mirrors forcetree.cc:1489; populated in branches below */
-#endif
-            /* pair-wise gravity terms (Newtonian/softened selection, softening symmetrization,
-             * AGS zeta corrections) via the shared contribution kernel (gravtree_force_kernel.h),
-             * the single home for the pair physics on both walks. */
-            {
-                grav_force_pair_t pair_out = grav_force_pair(r, r2, mass, h, h_p, ptype, ptype_sec, pmass,
-                                                             zeta, zeta_sec, ags_bitflag_primary);
-                fac_accel = pair_out.fac_accel;
-#ifdef EVALPOTENTIAL
-                fac_pot = pair_out.fac_pot;
-#endif
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-                fac_tidal = pair_out.fac_tidal; fac2_tidal = pair_out.fac2_tidal;
-#endif
-            }
-            int tabindex = 0;   /* unconditional; computed + consumed only under PMGRID */
-#ifdef PMGRID
-            tabindex = grav_pm_shortrange_tabindex(pm.asmthfac, r);
-            /* PM short-range gate (mirrors forcetree.cc): wraps the acceleration,
-             * potential, dynamical-friction, adaptive-tidal-correction, tidal-tensor
-             * and jerk contributions ONLY. A source beyond the table range contributes
-             * nothing to those, but fac_accel stays UN-truncated for the payload blocks
-             * below the gate (TREECOL column estimate) -- there is no PM-side completion
-             * for those integrals, so truncating or zeroing them would be wrong. */
-            if(grav_pm_shortrange_in_range(tabindex))
-#endif
-            {
-#ifdef PMGRID
-            grav_force_apply_pm_truncation(pm, tabindex, fac_pot, fac_accel);
-#endif
-#ifdef GRAVITY_SPHERICAL_SYMMETRY
-            /* Shell-theorem override via the shared helper; pot above is unmodified, matching CPU sequencing. */
-            r_target = grav_spherical_symmetry_r_from_center(pos[0],pos[1],pos[2],sph_center[0],sph_center[1],sph_center[2]);
-            grav_spherical_symmetry_force_override(r_source, r_target, h, mass, sph_center[0],sph_center[1],sph_center[2], pos[0],pos[1],pos[2], dr, fac_accel);
-#endif
-            acc += fac_accel * dr;
-#ifdef EVALPOTENTIAL
-            pot    += fac_pot;
+/* Evaluate one loaded element for a member: the shared pair seam and then the
+ * walker-local payload blocks. The element's pair inputs are in src (dr wrapped,
+ * r2, mass, secondary softening/type/zeta and the gated per-pair terms); its payload
+ * values are in pl. */
+static KOKKOS_INLINE_FUNCTION void
+gpu_grav_evaluate_pair(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inputs_t &in, grav_pair_core_acc_t &core, grav_pair_optional_acc_t &pair, gpu_grav_member_optional_sums_t &optional_sums, grav_pair_src_t &src, const gpu_grav_src_payload_t &pl)
+{
+    if(!((src.r2 > 0.0) && (src.mass > 0.0))) {return;}
+    /* pair-wise gravity, PM truncation, and the accumulations inside the PM short-range
+     * gate, via the shared evaluation (gravtree_force_kernel.h), the single home for the
+     * pair physics on both walks */
+    grav_pair_result_t res = grav_pair_evaluate_core(in.tgt, src, core, pair);
+    const double r = res.r, fac_accel = res.fac_accel;
+    (void) r; (void) fac_accel;
 #ifdef GIZMO_GPU_EWALD_POT_CORRECTION
-            /* Ewald periodic-image potential correction (mirrors forcetree.cc:2300).
-             * Pure-tree periodic only; under PMGRID the long-range potential comes
-             * from the PM solver.  active is 1 in a healthy run (acquire failure
-             * hard-stops the caller); the guard only covers the post-endrun drain. */
-            if(ewald_pot->active) {
-                grav_ewald_interp_weights ew = grav_ewald_interp_setup(dr[0], dr[1], dr[2], ewald_pot->fac_intp);
-                pot += mass * grav_ewald_interp_apply(ewald_pot->potcorr, ew);
-            }
+    /* Ewald periodic-image potential correction (mirrors forcetree.cc), from dr as the
+     * evaluation left it. Pure-tree periodic only; under PMGRID the long-range potential
+     * comes from the PM solver.  active is 1 in a healthy run (acquire failure hard-stops
+     * the caller); the guard only covers the post-endrun drain. */
+    if(ctx.ewald_pot.active) {
+        grav_ewald_interp_weights ew = grav_ewald_interp_setup(src.dr[0], src.dr[1], src.dr[2], ctx.ewald_pot.fac_intp);
+        core.pot += src.mass * grav_ewald_interp_apply(ctx.ewald_pot.potcorr, ew);
+    }
 #endif
-#endif
-#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-            /* Adaptive softening 'tidal' correction terms via the shared helper
-             * (gravtree_force_kernel.h); GRAVITY_SPHERICAL_SYMMETRY override of
-             * fac2_tidal happens later, in the tidal accumulation block. */
-            grav_ags_tidal_criterion_accumulate(r, r2, dr, mass, h, h_p, ptype, ptype_sec, fac_tidal, fac2_tidal,
-                                                i_zeta_tidal_tt, j_zeta_tidal_tt, tidal_zeta, acc);
-#endif
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-#ifdef GRAVITY_SPHERICAL_SYMMETRY
-            fac2_tidal = grav_spherical_symmetry_fac2_tidal_override(r_source, r_target, h, mass);
-#endif
-            /* tidal-tensor accumulation via the shared helper (PM-truncated or bare;
-             * tabindex is in range here -- this call sits inside the PM short-range gate) */
-            grav_tidal_tensor_accumulate(dr, fac_tidal, fac2_tidal, pm, tabindex, tidal_acc);
-#endif
-#ifdef COMPUTE_JERK_IN_GRAVTREE
-            grav_jerk_accumulate(dv, dr, fac_accel, fac2_tidal, ptype, jerk_acc);
-#endif
-#ifdef SINK_DYNFRICTION_FROMTREE
-            /* dynamical-friction deflection for type-5 sink targets (shared helper) */
-            grav_sink_dynfriction_accumulate(dr, dv, fac_accel, mass, target_sink_mass, m_j_eff_for_df, ptype, acc);
-#endif /* SINK_DYNFRICTION_FROMTREE */
-            } /* closes the PM short-range gate (tabindex in range; mirrors forcetree.cc) */
-            ninter++;
 #ifdef COUNT_MASS_IN_GRAVTREE
-            /* counted only for accepted interactions (r2>0, mass>0), mirroring
-             * forcetree.cc -- the walk excludes the target's own (r2==0) leaf;
-             * the post-loop += P[i].Mass in gravtree.cc adds it back exactly once. */
-            tree_mass += mass;
+    /* counted only for accepted interactions (r2>0, mass>0), mirroring forcetree.cc -- the
+     * walk excludes the target's own (r2==0) leaf; gravtree.cc adds it back exactly once. */
+    optional_sums.tree_mass += src.mass;
 #endif
 
-            /* ------------------------------------------------------------ *
-             * RT cluster payloads (Phase 2-A).  Structure mirrors           *
-             * forcetree.cc: OUTSIDE the PM short-range gate, so for an      *
-             * out-of-range source fac_accel is the raw un-truncated value   *
-             * here (used by the TREECOL column estimate, which has no       *
-             * PM-side completion); RT_USE_GRAVTREE computes its own fac_rt  *
-             * from d_stellarlum independently.                              *
-             * ------------------------------------------------------------ */
+    /* RT cluster payloads.  Structure mirrors forcetree.cc: OUTSIDE the PM short-range
+     * gate, so for an out-of-range source fac_accel is the raw un-truncated value here
+     * (used by the TREECOL column estimate, which has no PM-side completion);
+     * RT_USE_GRAVTREE computes its own fac_rt from d_stellarlum independently. */
 #ifdef RT_USE_TREECOL_FOR_NH
-            grav_treecol_accumulate(dr, r, fac_accel, gasmass, mass, angular_bin_size, treecol_angular_bins);
+    {
+        const double angular_bin_size = 4.0 * M_PI / RT_USE_TREECOL_FOR_NH;
+        grav_treecol_accumulate(src.dr, r, fac_accel, pl.gasmass, src.mass, angular_bin_size, optional_sums.treecol_angular_bins);
+    }
 #endif
-
 #ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
-            /* Mirror forcetree.cc. Per-interaction mass accumulation, where
-             * each visited node contributes its multipole mass when within Rcrit. */
-            if(r < r_for_total_menclosed) {m_enc_in_rcrit += mass;}
+    /* per-interaction mass accumulation: each visited node contributes its multipole mass when within Rcrit */
+    if(r < in.r_for_total_menclosed) {optional_sums.m_enc_in_rcrit += src.mass;}
 #endif
-
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-            grav_cr_lebron_accumulate(ptype, r, soft, cr_injection, cr_active_gate, cr_data->t_max_cr, pm, SubGrid_CosmicRayEnergyDensity);
+    grav_cr_lebron_accumulate(in.open.ptype, r, in.open.soft, pl.cr_injection, in.cr_active_gate, ctx.cr_data.t_max_cr, in.tgt.pm, optional_sums.SubGrid_CosmicRayEnergyDensity);
 #endif
-
 #ifdef RT_USE_GRAVTREE
-            if(valid_gas_particle_for_rt)
-            {
-                /* payload formulas in the shared helper; fac_rt computed there from d_stellarlum
-                 * (may differ from dr when RT_SEPARATELY_TRACK_LUMPOS; otherwise d_stellarlum == dr) */
-                grav_rt_src_t rt_src = {}; rt_src.d_stellarlum = d_stellarlum; rt_src.soft = soft; rt_src.mass_stellarlum = mass_stellarlum;
+    {
+        volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
+        if(valid_gas_particle_for_rt)
+        {
+            /* payload formulas in the shared helper; fac_rt computed there from d_stellarlum
+             * (may differ from dr when RT_SEPARATELY_TRACK_LUMPOS; otherwise d_stellarlum == dr) */
+            grav_rt_src_t rt_src = {}; rt_src.d_stellarlum = pl.d_stellarlum; rt_src.soft = in.open.soft; rt_src.mass_stellarlum = pl.mass_stellarlum;
 #ifdef CHIMES_STELLAR_FLUXES
-                rt_src.chimes_mass_stellarlum_G0 = chimes_mass_stellarlum_G0; rt_src.chimes_mass_stellarlum_ion = chimes_mass_stellarlum_ion;
+            rt_src.chimes_mass_stellarlum_G0 = pl.chimes_mass_stellarlum_G0; rt_src.chimes_mass_stellarlum_ion = pl.chimes_mass_stellarlum_ion;
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-                rt_src.mass_sinklumwt_forradfb = mass_sinklumwt_forradfb;
+            rt_src.mass_sinklumwt_forradfb = pl.mass_sinklumwt_forradfb;
 #endif
 #if defined(RT_LEBRON) && !defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
-                rt_src.fac_stellum = fac_stellum;
+            rt_src.fac_stellum = in.fac_stellum;
 #endif
-                grav_rt_accum_t rt_accum = {};
+            grav_rt_accum_t rt_accum = {};
 #if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
-                rt_accum.Rad_E_gamma = Rad_E_gamma;
+            rt_accum.Rad_E_gamma = optional_sums.Rad_E_gamma;
 #endif
 #ifdef CHIMES_STELLAR_FLUXES
-                rt_accum.chimes_flux_G0 = chimes_flux_G0; rt_accum.chimes_flux_ion = chimes_flux_ion;
+            rt_accum.chimes_flux_G0 = optional_sums.chimes_flux_G0; rt_accum.chimes_flux_ion = optional_sums.chimes_flux_ion;
 #endif
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
-                rt_accum.incident_flux_uv = &incident_flux_uv; rt_accum.incident_flux_euv = &incident_flux_euv;
+            rt_accum.incident_flux_uv = &optional_sums.incident_flux_uv; rt_accum.incident_flux_euv = &optional_sums.incident_flux_euv;
 #endif
 #ifdef SINK_COMPTON_HEATING
-                rt_accum.incident_flux_agn = &incident_flux_agn;
+            rt_accum.incident_flux_agn = &optional_sums.incident_flux_agn;
 #endif
 #ifdef RT_OTVET
-                rt_accum.RT_ET = RT_ET;
+            rt_accum.RT_ET = optional_sums.RT_ET;
 #endif
 #if defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
-                rt_accum.Rad_Flux = Rad_Flux;
+            rt_accum.Rad_Flux = optional_sums.Rad_Flux;
 #endif
-                grav_rt_payload_accumulate(rt_src, rt_accum, acc);
-            } /* if(valid_gas_particle_for_rt) */
-#endif /* RT_USE_GRAVTREE */
-
-#ifdef DM_SCALARFIELD_SCREENING
-            /* Yukawa-screened scalar-field force on non-gas targets (shared helper;
-             * own table gate keyed on the dm-center distance, outside the main PM gate) */
-            if(ptype != 0)
-            {
-                grav_dm_scalarfield_accumulate(d_dm, mass_dm_local, h, pm, acc);
-            }
-#endif /* DM_SCALARFIELD_SCREENING */
-
-        } /* if((r2>0)&&(mass>0)) */
-
-        if(no < maxPart) {
-            no = tree_soa->nextnode_aux[no];
-        } else {
-            no = tree_soa->sibling[no - maxPart];
+            grav_rt_payload_accumulate(rt_src, rt_accum, core.acc);
         }
-    } /* while(no >= 0) */
-
-    /* ------------------------------------------------------------------ *
-     * Post-walk: write RT outputs to CellP_dev / P_dev.  The host scatter  *
-     * loop in gpu_gravtree_walk_primary copies these to CellP[] / P[].    *
-     * ------------------------------------------------------------------ */
-#ifdef RT_USE_TREECOL_FOR_NH
-    {int k; for(k=0; k<RT_USE_TREECOL_FOR_NH; k++) {P_dev[target].ColumnDensityBins[k] = treecol_angular_bins[k];}}
+    }
+#endif /* RT_USE_GRAVTREE */
+#ifdef DM_SCALARFIELD_SCREENING
+    /* Yukawa-screened scalar-field force on non-gas targets (shared helper;
+     * own table gate keyed on the dm-center distance, outside the main PM gate) */
+    if(in.open.ptype != 0)
+    {
+        Vec3<double> d_dm = pl.d_dm;   /* the helper takes the displacement by non-const reference */
+        grav_dm_scalarfield_accumulate(d_dm, pl.mass_dm_local, in.open.soft, in.tgt.pm, core.acc);
+    }
 #endif
-#ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
-    P_dev[target].MencInRcrit = m_enc_in_rcrit;
+}
+
+/* Load a particle leaf for a member through the P_dev adapter and evaluate it. The
+ * source's position, velocity and mass are its state at the walk time
+ * (gpu_grav_particle_source_at), except where the Hermite predictor replaces the position
+ * and velocity; everything else is read as stored. */
+static KOKKOS_INLINE_FUNCTION void
+gpu_grav_evaluate_leaf(const gpu_grav_walk_ctx_t &ctx, int no, const gpu_grav_member_inputs_t &in, grav_pair_core_acc_t &core, grav_pair_optional_acc_t &pair, gpu_grav_member_optional_sums_t &optional_sums)
+{
+    struct particle_data *P_dev = ctx.P_dev;
+    grav_pair_src_t src;
+    gpu_grav_src_payload_t pl;
+    src.h_p = -1.0; src.ptype_sec = -1; src.zeta_sec = 0.0;   /* unconditional, matching the CPU walk: consumed by the shared pair kernel */
+#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
+    src.dv = Vec3<double>{0,0,0};
+#endif
+#ifdef SINK_DYNFRICTION_FROMTREE
+    src.m_j_eff_for_df = 0.0;
+#endif
+#ifdef GRAVITY_SPHERICAL_SYMMETRY
+    src.r_source = 0.0;
+#endif
+
+    const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(P_dev, ctx.CellP_dev, no, ctx.ti, ctx.tables, ctx.time_fault);
+    Vec3<double> src_pos = motion.pos;
+    Vec3<double> src_vel = motion.vel;   /* unconditional, mirroring forcetree.cc: the sink-proximity block reads it under SINK_CALC_DISTANCES, which several flags reach without the jerk or dynamical-friction terms */
+#ifdef HERMITE_INTEGRATION
+    /* On a Hermite pass a source the Hermite integrator owns but is not advancing this
+       step is second-order wrong where it stands; evaluate it from its own start-of-step
+       state instead. Same helper and same conditions as the host walk, so the two agree
+       whichever one a step routes to. Single sources only; nothing is written back. */
+    if(hermite_source_needs_prediction(no, P_dev, ctx.hermite.state)) {
+        hermite_predict_source_state(no, P_dev, ctx.hermite.state, &ctx.tables, src_pos, src_vel);
+    }
+#endif
+    src.dr = src_pos - in.open.pos;
+    gravity_box_nearest_image(src.dr[0], src.dr[1], src.dr[2], -1);
+    src.r2 = src.dr.norm_sq();
+    src.mass = motion.mass;
+#if defined(GRAVTREE_SOURCE_DEVICE_TU)
+    /* Lazy source payload for this local leaf: evaluate the SSOT helper on-device
+     * (identical gates/formula to the eager prefill) instead of reading the dense
+     * arrays. Only local particle leaves reach this branch -- foreign leaves and
+     * nodes stay moment-backed. */
+    struct gravtree_source_inputs_t lazy_src;
+    if(ctx.use_lazy_source) { gravtree_fill_particle_source_inputs(no, P_dev, ctx.CellP_dev, &lazy_src); }
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    /* per-interaction DM state for this leaf particle (mirrors forcetree.cc) */
+    if(in.open.ptype != 0 && P_dev[no].Type == 1) { pl.d_dm = src.dr; pl.mass_dm_local = src.mass; }
+    else { pl.d_dm = Vec3<double>{0,0,0}; pl.mass_dm_local = 0; }
+#endif
+#ifdef GRAVITY_SPHERICAL_SYMMETRY
+    src.r_source = grav_spherical_symmetry_r_from_center(src_pos[0],src_pos[1],src_pos[2],in.sph_center[0],in.sph_center[1],in.sph_center[2]);
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    /* the secondary's previous-step tidal tensor (mirrors forcetree.cc) */
+    {
+        SymmetricTensor2<MyFloat> tmp = P_dev[no].tidal_tensorps_prevstep;
+        for(int kk = 0; kk < 6; kk++) src.j_zeta_tidal_tensorps_prevstep.data[kk] = (double) tmp.data[kk];
+    }
+#endif
+#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
+    src.dv = src_vel - in.vel;
+#endif
+#ifdef SINK_DYNFRICTION_FROMTREE
+    src.m_j_eff_for_df = src.mass;
+#endif
+    /* secondary (leaf) softening, loaded unconditionally so a pair whose source softening
+     * exceeds the target's gets the symmetrized max(h,h_p) force (mirrors forcetree.cc).
+     * ptype_sec/zeta_sec stay gated -- only the adaptive symmetrize-by-averaging path uses them. */
+    src.h_p = gpu_force_softening_kernel_radius(P_dev, no);
+    src.ptype_sec = P_dev[no].Type;
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS)
+    if(src.ptype_sec == 0) {src.zeta_sec = gpu_get_ags_zeta(P_dev, no);}
+#elif defined(ADAPTIVE_GRAVSOFT_FORALL)
+    src.zeta_sec = gpu_get_ags_zeta(P_dev, no);
+#endif
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    pl.gasmass = (P_dev[no].Type == 0) ? motion.mass : 0.0;
+#if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
+    /* gas at the inner edge of a sink's alpha-disk should not see a hole due to
+     * the sink (mirrors forcetree.cc leaf branch + the node-moment kernel). */
+    if(P_dev[no].Type == 5) {pl.gasmass = (double) P_dev[no].Sink_Mass_Reservoir;}
+#endif
 #endif
 #ifdef RT_USE_GRAVTREE
-    /* Use valid_gas_particle_for_rt (non-const int) throughout: nvc++ miscompiles raw boolean expressions in device code */
+    /* Load leaf luminosity only for valid gas targets (mirrors forcetree.cc; the RT
+     * accumulation is gated the same way, so non-gas targets never read these and
+     * skipping the loads avoids the wasted per-leaf table traffic). */
+    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {pl.mass_stellarlum[kf]=0.0;}}
+    pl.d_stellarlum = {};
+#ifdef CHIMES_STELLAR_FLUXES
+    {int kc; for(kc=0; kc<CHIMES_LOCAL_UV_NBINS; kc++) {pl.chimes_mass_stellarlum_G0[kc]=0; pl.chimes_mass_stellarlum_ion[kc]=0;}}
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    pl.mass_sinklumwt_forradfb = 0.0;
+#endif
+    {
+        volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
+        if(valid_gas_particle_for_rt)
+        {
+            pl.d_stellarlum = src.dr;
+            int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {
+#if defined(GRAVTREE_SOURCE_DEVICE_TU)
+                pl.mass_stellarlum[kf] = ctx.use_lazy_source ? (lazy_src.rt_active ? lazy_src.src_lum[kf] : (MyFloat)0)
+                                                             : ctx.rt_data.src_lum[(long)no * N_RT_FREQ_BINS + kf];
+#else
+                pl.mass_stellarlum[kf] = ctx.rt_data.src_lum[(long)no * N_RT_FREQ_BINS + kf];
+#endif
+            }
+#ifdef CHIMES_STELLAR_FLUXES
+            for(kf=0; kf<CHIMES_LOCAL_UV_NBINS; kf++) {
+#if defined(GRAVTREE_SOURCE_DEVICE_TU)
+                pl.chimes_mass_stellarlum_G0[kf]  = ctx.use_lazy_source ? (lazy_src.rt_active ? lazy_src.src_lum_G0[kf]  : 0.0) : ctx.rt_data.src_lum_G0[(long)no * CHIMES_LOCAL_UV_NBINS + kf];
+                pl.chimes_mass_stellarlum_ion[kf] = ctx.use_lazy_source ? (lazy_src.rt_active ? lazy_src.src_lum_ion[kf] : 0.0) : ctx.rt_data.src_lum_ion[(long)no * CHIMES_LOCAL_UV_NBINS + kf];
+#else
+                pl.chimes_mass_stellarlum_G0[kf] = ctx.rt_data.src_lum_G0[(long)no * CHIMES_LOCAL_UV_NBINS + kf];
+                pl.chimes_mass_stellarlum_ion[kf] = ctx.rt_data.src_lum_ion[(long)no * CHIMES_LOCAL_UV_NBINS + kf];
+#endif
+            }
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+            /* per-sink-leaf angle-weighted luminosity (shared formula helper) */
+            if(P_dev[no].Type == 5) {
+                double bhlum_t, bha0, bha1, bha2;
+#if defined(GRAVTREE_SOURCE_DEVICE_TU)
+                if(ctx.use_lazy_source) {
+                    bhlum_t = lazy_src.bh_active ? (double)lazy_src.bh_lum : 0.0;
+                    bha0 = lazy_src.bh_active ? (double)lazy_src.bh_angle[0] : 0.0;
+                    bha1 = lazy_src.bh_active ? (double)lazy_src.bh_angle[1] : 0.0;
+                    bha2 = lazy_src.bh_active ? (double)lazy_src.bh_angle[2] : 0.0;
+                } else
+#endif
+                {
+                    bhlum_t = (double) ctx.sink_data.bh_lum[no];
+                    bha0 = (double) ctx.sink_data.bh_angle[no][0]; bha1 = (double) ctx.sink_data.bh_angle[no][1]; bha2 = (double) ctx.sink_data.bh_angle[no][2];
+                }
+                pl.mass_sinklumwt_forradfb = grav_sink_fb_angleweight(bhlum_t, bha0, bha1, bha2, src.dr[0], src.dr[1], src.dr[2]);
+            }
+#endif
+        }
+    }
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    /* leaf CR source injection (mirrors forcetree.cc) */
+#if defined(GRAVTREE_SOURCE_DEVICE_TU)
+    pl.cr_injection = ctx.use_lazy_source ? (double) lazy_src.cr_inject : (double) ctx.cr_data.cr_inject[no];
+#else
+    pl.cr_injection = (double) ctx.cr_data.cr_inject[no];
+#endif
+#endif
+    /* Sink-distance + single-star timestepping tracking on particle leafs via the
+     * shared helper (gravtree_force_kernel.h) -- CPU-walk semantics verbatim. */
+#ifdef SINK_CALC_DISTANCES
+    if((src.r2 > 0) && (src.mass > 0))
+    {
+        grav_sink_prox_target_t prox_target = {}; prox_target.ptype = in.open.ptype; prox_target.pmass = in.pmass; prox_target.soft = in.open.soft;
+#if defined(SINGLE_STAR_TIMESTEPPING)
+        prox_target.vel = in.vel;
+#endif
+        grav_sink_prox_leaf_src_t prox_src = {}; prox_src.src_type = P_dev[no].Type; prox_src.src_mass = motion.mass; prox_src.motion.vel = src_vel;   /* the state this interaction was evaluated at, mirroring forcetree.cc, so (dr, vel) stays a consistent pair on a Hermite pass */
+#if defined(SPECIAL_POINT_MOTION) || defined(SPECIAL_POINT_WEIGHTED_MOTION)
+        prox_src.motion.acc = P_dev[no].Acc_Total_PrevStep;
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        prox_src.motion.max_feedback_vel = P_dev[no].MaxFeedbackVel;
+#endif
+        grav_sink_prox_leaf_accumulate(src.r2, src.dr, prox_target, prox_src, optional_sums.sink_prox);
+    }
+#endif /* SINK_CALC_DISTANCES */
+
+    gpu_grav_evaluate_pair(ctx, in, core, pair, optional_sums, src, pl);
+}
+
+/* Load an accepted node for a member through the SoA adapter and evaluate it, given
+ * the node's geometry as this member derived it (gpu_grav_node_member_geometry). A
+ * tagged real foreign single-particle leaf is consumed with particle-leaf secondary
+ * semantics: the node payload supplies mass/h_p and the synthesized RT/sink/CR/tidal
+ * terms (singleton-aggregate == particle value); the two leaf-identity fields the
+ * moment cannot carry (Type + AGS_zeta) are restored via the shared seam so
+ * grav_force_pair applies AGS symmetrization/zeta exactly as on the source's home rank. */
+static KOKKOS_INLINE_FUNCTION void
+gpu_grav_evaluate_node(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_node_prelude_t &nd, const gpu_grav_member_inputs_t &in, grav_pair_core_acc_t &core, grav_pair_optional_acc_t &pair, gpu_grav_member_optional_sums_t &optional_sums,
+                       const Vec3<MyFloat> &s_node, MyFloat mass_node, const Vec3<double> &dr, double r2)
+{
+    const struct gpu_gravity_tree_soa_t *tree_soa = &ctx.tree_soa;
+    const int idx = nd.idx;
+    grav_pair_src_t src;
+    gpu_grav_src_payload_t pl;
+    src.dr = dr; src.r2 = r2; src.mass = mass_node;
+    src.h_p = nd.msoft_node; src.ptype_sec = -1; src.zeta_sec = 0.0;
+#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
+    src.dv = Vec3<double>{0,0,0};
+#endif
+#ifdef SINK_DYNFRICTION_FROMTREE
+    src.m_j_eff_for_df = 0.0;
+#endif
+#ifdef GRAVITY_SPHERICAL_SYMMETRY
+    src.r_source = 0.0;
+#endif
+    if(nd.fl_tag == 1) {
+        grav_apply_foreign_leaf_identity(nd.fl_tag, nd.fl_type, nd.fl_zeta, nd.fl_soft, &src.ptype_sec, &src.zeta_sec, &src.h_p);
+    }
+#ifdef DM_SCALARFIELD_SCREENING
+    /* per-interaction DM state for this accepted node (mirrors forcetree.cc): d_dm uses the
+     * DM CoM s_dm, NOT the total CoM (s_node). */
+    if(in.open.ptype != 0) {
+        pl.d_dm[0] = (double)nd.motion.s_dm_[0] - in.open.pos[0];
+        pl.d_dm[1] = (double)nd.motion.s_dm_[1] - in.open.pos[1];
+        pl.d_dm[2] = (double)nd.motion.s_dm_[2] - in.open.pos[2];
+        pl.mass_dm_local = (double)tree_soa->mass_dm[idx];
+    } else { pl.d_dm = Vec3<double>{0,0,0}; pl.mass_dm_local = 0; }
+#endif
+#ifdef GRAVITY_SPHERICAL_SYMMETRY
+    src.r_source = grav_spherical_symmetry_r_from_center(s_node[0],s_node[1],s_node[2],in.sph_center[0],in.sph_center[1],in.sph_center[2]);
+#else
+    (void) s_node;
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    /* the node's previous-step tidal tensor from the SoA (mirrors forcetree.cc) */
+    for(int kk = 0; kk < 6; kk++) {
+        src.j_zeta_tidal_tensorps_prevstep.data[kk] = (double) tree_soa->tidal_tensorps[(long)idx * 6 + kk];
+    }
+#endif
+#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
+    src.dv[0] = (double) nd.motion.vs_[0] - in.vel[0];
+    src.dv[1] = (double) nd.motion.vs_[1] - in.vel[1];
+    src.dv[2] = (double) nd.motion.vs_[2] - in.vel[2];
+#endif
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    int k_gh = -1;   /* owner-side Hermite state of a foreign leaf, when one replaces the snapshot */
+    /* A foreign real leaf of a Hermite type, on a Hermite pass: the owner-side state (hermite_ghost_entry)
+       in place of the imported snapshot. Mirrors forcetree.cc. */
+    if(nd.fl_tag == 1 && ctx.hermite.ghost && ctx.hermite.foreign_leaf_id && nd.fl_slot >= 0
+       && (HERMITE_INTEGRATION & (1 << nd.fl_type)) && src.mass > 0)
+    {
+        k_gh = hermite_ghost_lookup(ctx.hermite.ghost, ctx.hermite.n_ghost, ctx.hermite.foreign_leaf_id[nd.fl_slot]);
+        if(k_gh >= 0) {
+            src.dr = ctx.hermite.ghost[k_gh].pos - in.open.pos;
+            gravity_box_nearest_image(src.dr[0], src.dr[1], src.dr[2], -1);
+            src.r2 = src.dr.norm_sq();
+#if defined(SINK_DYNFRICTION_FROMTREE) || defined(COMPUTE_JERK_IN_GRAVTREE)
+            src.dv = ctx.hermite.ghost[k_gh].vel - in.vel;
+#endif
+        }
+    }
+#endif
+#ifdef SINK_DYNFRICTION_FROMTREE
+    {
+        long np = tree_soa->N_part[idx];
+        src.m_j_eff_for_df = (np > 0) ? (src.mass / (double)np) : 0.0;
+    }
+#endif
+#ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
+    pl.gasmass = tree_soa->gasmass[idx];
+#endif
+#ifdef RT_USE_GRAVTREE
+    /* Load node stellar luminosity only for valid gas targets (mirrors forcetree.cc; the RT
+     * accumulation is gated the same way). */
+    {int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {pl.mass_stellarlum[kf]=0.0;}}
+    pl.d_stellarlum = {};
+#ifdef CHIMES_STELLAR_FLUXES
+    {int kc; for(kc=0; kc<CHIMES_LOCAL_UV_NBINS; kc++) {pl.chimes_mass_stellarlum_G0[kc]=0; pl.chimes_mass_stellarlum_ion[kc]=0;}}
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+    pl.mass_sinklumwt_forradfb = 0.0;
+#endif
+    {
+        volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;
+        if(valid_gas_particle_for_rt)
+        {
+            int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {
+                pl.mass_stellarlum[kf] = tree_soa->stellar_lum[idx * N_RT_FREQ_BINS + kf];
+            }
+#ifdef CHIMES_STELLAR_FLUXES
+            for(kf=0; kf<CHIMES_LOCAL_UV_NBINS; kf++) {
+                pl.chimes_mass_stellarlum_G0[kf] = tree_soa->chimes_stellar_lum_G0[(long)idx * CHIMES_LOCAL_UV_NBINS + kf];
+                pl.chimes_mass_stellarlum_ion[kf] = tree_soa->chimes_stellar_lum_ion[(long)idx * CHIMES_LOCAL_UV_NBINS + kf];
+            }
+#endif
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+            pl.d_stellarlum[0] = nd.motion.rt_s_[0] - in.open.pos[0];
+            pl.d_stellarlum[1] = nd.motion.rt_s_[1] - in.open.pos[1];
+            pl.d_stellarlum[2] = nd.motion.rt_s_[2] - in.open.pos[2];
+            gravity_box_nearest_image(pl.d_stellarlum[0], pl.d_stellarlum[1], pl.d_stellarlum[2], -1);
+#else
+            pl.d_stellarlum = src.dr;
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+            /* node-aggregated sink angle-weighted luminosity (shared formula helper) */
+            pl.mass_sinklumwt_forradfb = grav_sink_fb_angleweight((double) tree_soa->sink_lum[idx],
+                                                                  (double) tree_soa->sink_lum_grad[idx][0], (double) tree_soa->sink_lum_grad[idx][1], (double) tree_soa->sink_lum_grad[idx][2],
+                                                                  pl.d_stellarlum[0], pl.d_stellarlum[1], pl.d_stellarlum[2]);
+#endif
+        }
+    }
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+    /* node-aggregated CR injection (mirrors forcetree.cc) */
+    pl.cr_injection = (double) tree_soa->cr_injection[idx];
+#endif
+    /* Node-side sink distance + timestepping accumulators via the shared helper
+     * (gravtree_force_kernel.h) -- CPU-walk semantics verbatim. The sink_vel/sink_acc
+     * SoA fields are populated from Nodes[] by gpu_pseudo_update + gpu_moment_refresh. */
+#ifdef SINK_CALC_DISTANCES
+#ifdef SPECIAL_POINT_WEIGHTED_MOTION
+    {
+        Vec3<double> node_vs = Vec3<double>{(double)nd.motion.vs_[0], (double)nd.motion.vs_[1], (double)nd.motion.vs_[2]};
+        grav_sink_prox_node_specialweighted(src.r2, node_vs, in.open.ptype, optional_sums.sink_prox);
+    }
+#endif
+    if(tree_soa->sink_mass[idx] > 0)
+    {
+        Vec3<double> sink_dr;
+#ifdef SINK_NODE_MOTION_TRACKED
+        for(int k = 0; k < 3; k++) {sink_dr[k] = nd.motion.sink_pos_[k] - in.open.pos[k];}   /* moves with its sinks: at the walk time */
+#else
+        for(int k = 0; k < 3; k++) {sink_dr[k] = tree_soa->sink_pos[idx][k] - in.open.pos[k];}   /* not moved between builds */
+#endif
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+        if(k_gh >= 0) {sink_dr = ctx.hermite.ghost[k_gh].pos - in.open.pos;}   /* the singleton sink IS the leaf: same state as the force */
+#endif
+        gravity_box_nearest_image(sink_dr[0], sink_dr[1], sink_dr[2], -1);
+        grav_sink_prox_target_t prox_target = {}; prox_target.ptype = in.open.ptype; prox_target.pmass = in.pmass; prox_target.soft = in.open.soft;
+#if defined(SINGLE_STAR_TIMESTEPPING)
+        prox_target.vel = in.vel;
+#endif
+        grav_sink_prox_node_src_t prox_src = {}; prox_src.sink_mass = (double) tree_soa->sink_mass[idx];
+#if defined(SINGLE_STAR_FIND_BINARIES)
+        prox_src.n_sink = (int) tree_soa->N_SINK[idx];
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SPECIAL_POINT_MOTION)
+        prox_src.motion.vel = Vec3<double>{(double)nd.motion.sink_vel_[0], (double)nd.motion.sink_vel_[1], (double)nd.motion.sink_vel_[2]};
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+        if(k_gh >= 0) {prox_src.motion.vel = ctx.hermite.ghost[k_gh].vel;}
+#endif
+#endif
+#if defined(SPECIAL_POINT_MOTION)
+        prox_src.motion.acc = tree_soa->sink_acc[idx];
+#endif
+#if defined(SINGLE_STAR_TIMESTEPPING) && defined(SINGLE_STAR_FB_TIMESTEPLIMIT)
+        prox_src.motion.max_feedback_vel = tree_soa->MaxFeedbackVel[idx];
+#endif
+        grav_sink_prox_node_accumulate(src.r2, sink_dr, prox_src, prox_target, optional_sums.sink_prox);
+    }
+#endif /* SINK_CALC_DISTANCES */
+
+    gpu_grav_evaluate_pair(ctx, in, core, pair, optional_sums, src, pl);
+}
+
+/* Write a completed member's outputs to P_dev / CellP_dev (the host scatter loop in
+ * gpu_gravtree_walk_primary copies them to P[] / CellP[]) and return the three the
+ * caller collects directly. Mirrors forcetree.cc (mode=0). */
+static KOKKOS_INLINE_FUNCTION void
+gpu_grav_member_finish(const gpu_grav_walk_ctx_t &ctx, const gpu_grav_member_inputs_t &in, const grav_pair_core_acc_t &core, const grav_pair_optional_acc_t &pair, const gpu_grav_member_optional_sums_t &optional, Vec3<double> &acc_out, int &ninter_out, double &pot_out)
+{
+    struct particle_data *P_dev = ctx.P_dev; const int target = in.target;
+#ifdef RT_USE_GRAVTREE
+    struct gas_cell_data *CellP_dev = ctx.CellP_dev;
+    volatile int valid_gas_particle_for_rt = in.valid_gas_particle_for_rt;   /* nvc++ miscompiles raw boolean gates in device code */
+#endif
+#ifdef RT_USE_TREECOL_FOR_NH
+    {int k; for(k=0; k<RT_USE_TREECOL_FOR_NH; k++) {P_dev[target].ColumnDensityBins[k] = optional.treecol_angular_bins[k];}}
+#endif
+#ifdef SINK_SEED_FROM_LOCALGAS_TOTALMENCCRITERIA
+    P_dev[target].MencInRcrit = optional.m_enc_in_rcrit;
+#endif
+#ifdef RT_USE_GRAVTREE
 #ifdef RT_OTVET
     if(valid_gas_particle_for_rt) {
-        int k; for(k=0; k<N_RT_FREQ_BINS; k++) {CellP_dev[target].ET[k] = RT_ET[k];}
-    } else if(ptype == 0) {
+        int k; for(k=0; k<N_RT_FREQ_BINS; k++) {CellP_dev[target].ET[k] = optional.RT_ET[k];}
+    } else if(in.open.ptype == 0) {
         int k; for(k=0; k<N_RT_FREQ_BINS; k++) {CellP_dev[target].ET[k] = {};}
     }
 #endif
 #ifdef GALSF_FB_FIRE_RT_LONGRANGE
     if(valid_gas_particle_for_rt) {
-        CellP_dev[target].Rad_Flux_UV  = incident_flux_uv;
-        CellP_dev[target].Rad_Flux_EUV = incident_flux_euv;
+        CellP_dev[target].Rad_Flux_UV  = optional.incident_flux_uv;
+        CellP_dev[target].Rad_Flux_EUV = optional.incident_flux_euv;
     }
 #endif
 #ifdef CHIMES_STELLAR_FLUXES
     if(valid_gas_particle_for_rt) {
         int kc; for(kc=0; kc<CHIMES_LOCAL_UV_NBINS; kc++) {
-            CellP_dev[target].Chimes_G0[kc]          = chimes_flux_G0[kc];
-            CellP_dev[target].Chimes_fluxPhotIon[kc] = chimes_flux_ion[kc];
+            CellP_dev[target].Chimes_G0[kc]          = optional.chimes_flux_G0[kc];
+            CellP_dev[target].Chimes_fluxPhotIon[kc] = optional.chimes_flux_ion[kc];
         }
     }
 #endif
 #if defined(RT_USE_GRAVTREE_SAVE_RAD_ENERGY)
     if(valid_gas_particle_for_rt) {
-        int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {CellP_dev[target].Rad_E_gamma[kf] = Rad_E_gamma[kf];}
+        int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {CellP_dev[target].Rad_E_gamma[kf] = optional.Rad_E_gamma[kf];}
     }
 #endif
 #ifdef SINK_COMPTON_HEATING
     if(valid_gas_particle_for_rt) {
-        CellP_dev[target].Rad_Flux_AGN = incident_flux_agn;
+        CellP_dev[target].Rad_Flux_AGN = optional.incident_flux_agn;
     }
 #endif
 #if defined(RT_USE_GRAVTREE_SAVE_RAD_FLUX)
     if(valid_gas_particle_for_rt) {
-        int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {CellP_dev[target].Rad_Flux[kf] = Rad_Flux[kf];}
+        int kf; for(kf=0; kf<N_RT_FREQ_BINS; kf++) {CellP_dev[target].Rad_Flux[kf] = optional.Rad_Flux[kf];}
     }
 #endif
 #endif /* RT_USE_GRAVTREE */
-
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-    /* Mirror forcetree.cc:2478-2480. */
-    if(ptype == 0) {CellP_dev[target].SubGrid_CosmicRayEnergyDensity = SubGrid_CosmicRayEnergyDensity;}
+    if(in.open.ptype == 0) {ctx.CellP_dev[target].SubGrid_CosmicRayEnergyDensity = optional.SubGrid_CosmicRayEnergyDensity;}
 #endif
-
-    /* Phase 2-B: sink-distance / single-star timestepping outputs.
-     * Mirrors forcetree.cc:2499-2526 (mode=0). Scatter from P_dev back to P[]
-     * happens in the host post-walk loop (primary driver). */
 #ifdef SINK_CALC_DISTANCES
-    P_dev[target].Min_Distance_to_Sink = sqrt(sink_prox.Min_Distance_to_Sink2);
-    P_dev[target].Min_xyz_to_Sink = sink_prox.Min_xyz_to_Sink;
+    P_dev[target].Min_Distance_to_Sink = sqrt(optional.sink_prox.Min_Distance_to_Sink2);
+    P_dev[target].Min_xyz_to_Sink = optional.sink_prox.Min_xyz_to_Sink;
 #ifdef SINGLE_STAR_FIND_BINARIES
     P_dev[target].is_in_a_binary = 0;
-    P_dev[target].Min_Sink_OrbitalTime = sink_prox.Min_Sink_OrbitalTime;
-    if(sink_prox.Min_Sink_OrbitalTime < MAX_REAL_NUMBER) {
+    P_dev[target].Min_Sink_OrbitalTime = optional.sink_prox.Min_Sink_OrbitalTime;
+    if(optional.sink_prox.Min_Sink_OrbitalTime < MAX_REAL_NUMBER) {
         P_dev[target].is_in_a_binary = 1;
-        P_dev[target].comp_Mass = sink_prox.comp_Mass;
-        P_dev[target].comp_dx = sink_prox.comp_dx;
-        P_dev[target].comp_dv = sink_prox.comp_dv;
+        P_dev[target].comp_Mass = optional.sink_prox.comp_Mass;
+        P_dev[target].comp_dx = optional.sink_prox.comp_dx;
+        P_dev[target].comp_dv = optional.sink_prox.comp_dv;
     }
 #endif
 #ifdef SINGLE_STAR_TIMESTEPPING
-    P_dev[target].Min_Sink_Approach_Time = sqrt(sink_prox.Min_Sink_Approach_Time);
-    P_dev[target].Min_Sink_Freefall_time = sqrt(sqrt(sink_prox.Min_Sink_Freefall_time) / All.G);
+    P_dev[target].Min_Sink_Approach_Time = sqrt(optional.sink_prox.Min_Sink_Approach_Time);
+    P_dev[target].Min_Sink_Freefall_time = sqrt(sqrt(optional.sink_prox.Min_Sink_Freefall_time) / All.G);
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
-    P_dev[target].Min_Sink_FeedbackTime = sqrt(sink_prox.Min_Sink_FeedbackTime);
+    P_dev[target].Min_Sink_FeedbackTime = sqrt(optional.sink_prox.Min_Sink_FeedbackTime);
 #endif
 #endif
 #endif /* SINK_CALC_DISTANCES */
-
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-    P_dev[target].tidal_tensorps = tidal_acc;
+    P_dev[target].tidal_tensorps = pair.tidal_tensorps;
 #endif
 #ifdef COMPUTE_JERK_IN_GRAVTREE
-    P_dev[target].GravJerk = jerk_acc;
+    P_dev[target].GravJerk = pair.jerk;
 #endif
 #ifdef COUNT_MASS_IN_GRAVTREE
-    P_dev[target].TreeMass = tree_mass;
+    P_dev[target].TreeMass = optional.tree_mass;
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
-    P_dev[target].tidal_zeta = (MyFloat) tidal_zeta;
+    P_dev[target].tidal_zeta = (MyFloat) pair.tidal_zeta;
 #endif
 #ifdef SPECIAL_POINT_MOTION
-    P_dev[target].vel_of_nearest_special = Vec3<MyFloat>{(MyFloat)sink_prox.vel_of_nearest_special[0],
-                                                         (MyFloat)sink_prox.vel_of_nearest_special[1],
-                                                         (MyFloat)sink_prox.vel_of_nearest_special[2]};
-    P_dev[target].acc_of_nearest_special = Vec3<MyFloat>{(MyFloat)sink_prox.acc_of_nearest_special[0],
-                                                         (MyFloat)sink_prox.acc_of_nearest_special[1],
-                                                         (MyFloat)sink_prox.acc_of_nearest_special[2]};
+    P_dev[target].vel_of_nearest_special = Vec3<MyFloat>{(MyFloat)optional.sink_prox.vel_of_nearest_special[0],
+                                                         (MyFloat)optional.sink_prox.vel_of_nearest_special[1],
+                                                         (MyFloat)optional.sink_prox.vel_of_nearest_special[2]};
+    P_dev[target].acc_of_nearest_special = Vec3<MyFloat>{(MyFloat)optional.sink_prox.acc_of_nearest_special[0],
+                                                         (MyFloat)optional.sink_prox.acc_of_nearest_special[1],
+                                                         (MyFloat)optional.sink_prox.acc_of_nearest_special[2]};
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
-    P_dev[target].weight_sum_for_special_point_smoothing = (MyFloat) sink_prox.weight_sum_for_special_point_smoothing;
+    P_dev[target].weight_sum_for_special_point_smoothing = (MyFloat) optional.sink_prox.weight_sum_for_special_point_smoothing;
 #endif
 #endif
+    acc_out = core.acc;
+    ninter_out = core.ninter;
+    pot_out = core.pot;
+}
 
-    acc_out = acc;
-    ninter_out = ninter;
-    pot_out = pot;
-    n_foreign_out = n_foreign;
+/* -------------------------------------------------------------------------
+ * gpu_gravtree_walk_one -- the walk for a single target: the units above composed
+ * with each accepted element evaluated at encounter.
+ *
+ * The target's inputs, core sums and payload sums are the walk's own; its pair-optional sums (tidal
+ * tensor, jerk, tidal-zeta) live wherever the caller keeps them -- a local in the range launch, the
+ * lane's slot of team scratch in the team launch.
+ *
+ * Returns 1 on success (outputs written), 0 on failure (pseudo-particle hit; host runs the CPU walk
+ * for this target).  Every source is read at the walk time without being drifted (the leaf and node
+ * loads above).  Mirrors force_treeevaluate().
+ * ---------------------------------------------------------------------- */
+static KOKKOS_INLINE_FUNCTION int
+gpu_gravtree_walk_one(const gpu_grav_walk_ctx_t &ctx, int target, grav_pair_optional_acc_t &pair,
+                      Vec3<double> &acc_out, int &ninter_out, double &pot_out)
+{
+    gpu_grav_member_inputs_t in;
+    grav_pair_core_acc_t core;
+    gpu_grav_member_optional_sums_t optional;
+    grav_pair_core_acc_init(core);
+    grav_pair_optional_acc_init(pair);
+    gpu_grav_member_optional_sums_init(optional);
+    if(!gpu_grav_member_inputs_init(ctx, target, in)) {acc_out = Vec3<double>{0,0,0}; ninter_out = 0; pot_out = 0.0; return 1;}
+    const struct gpu_gravity_tree_soa_t *tree_soa = &ctx.tree_soa;
+    const int treeBase = ctx.treeBase, treeParticleSlots = ctx.treeParticleSlots;
+    const int pseudo_start = treeBase + ctx.maxNodes + ctx.maxForeignNodes;   /* foreign-node range below the pseudos */
+
+    int no = treeBase;   /* root */
+    while(no >= 0)
+    {
+        if(no >= treeParticleSlots && no < treeBase) {return 0;} /* gap: malformed tree -- defer; the CPU walk's guard stops loudly */
+        if(no < treeParticleSlots) /* particle leaf */
+        {
+            if(gpu_grav_leaf_member_accepts(ctx, no, in.open)) {gpu_grav_evaluate_leaf(ctx, no, in, core, pair, optional);}
+            no = tree_soa->nextnode_aux[no];
+            continue;
+        }
+        if(no >= pseudo_start) {return 0;} /* pseudo-particle -- remote: host runs the CPU walk for this target */
+
+        gpu_grav_node_prelude_t nd;
+        const gpu_grav_node_step_t step = gpu_grav_node_prelude(ctx, no, nd);
+        if(step == GPU_GRAV_NODE_SKIP_TO_SIBLING) {no = nd.sibling; continue;}
+        if(step == GPU_GRAV_NODE_DESCEND) {no = nd.nextnode; continue;}
+        Vec3<MyFloat> s_node; MyFloat mass_node; Vec3<double> dr; double r2;
+        if(!gpu_grav_node_member_geometry(ctx, nd, in.open, s_node, mass_node, dr, r2)) {no = nd.sibling; continue;} /* pure-star node, star target */
+        int note;
+        const gravtree_open_t pred = gpu_grav_node_member_decide(ctx, nd, in.open, mass_node, r2, note);
+        if(note != GPU_GRAV_NOTE_NONE) {
+            if(note == GPU_GRAV_NOTE_TRUNCATED) {gpu_grav_record_shortfall_node(no);}
+            gpu_grav_note_commit(1, (note == GPU_GRAV_NOTE_UNSHIPPABLE) ? 1 : 0);
+        }
+        if(pred == GRAV_SKIP_NODE) {no = nd.sibling; continue;}
+        if(pred == GRAV_OPEN_NODE) {no = nd.nextnode; continue;}
+        gpu_grav_evaluate_node(ctx, nd, in, core, pair, optional, s_node, mass_node, dr, r2);
+        no = nd.sibling;
+    }
+
+    gpu_grav_member_finish(ctx, in, core, pair, optional, acc_out, ninter_out, pot_out);
     return 1;
 }
 
 
-extern "C" int gpu_gravtree_walk_primary(void)
+#ifdef GRAV_PAIR_HAS_OPTIONAL_ACC
+static_assert(!std::is_empty<grav_pair_optional_acc_t>::value, "GRAV_PAIR_HAS_OPTIONAL_ACC must match grav_pair_optional_acc_t");
+/* The single-target walk launched as teams: one target per lane, each lane walking the tree on its
+ * own exactly as above, with its pair-optional sums (tidal tensor, jerk, tidal-zeta) in its own slot
+ * of team scratch rather than in thread-private memory, which on a device spills to scratch once the
+ * walk's registers are full.  Only that group goes to the slot: it is the one every pair evaluation
+ * updates, and the slots of a team must stay small enough not to cap how many teams are resident.
+ * No lane reads another lane's slot, so there is no barrier, fold or atomic; lanes past the last
+ * target in the final team simply return. */
+#define GRAV_FLAT_TEAM_SIZE 64
+struct GravFlatTeamWalk {
+    gpu_grav_walk_ctx_t ctx;
+    const int *d_idx; int num_active; int only_failed;
+    Vec3<double> *d_acc; int *d_ninter; double *d_pot; int *d_failed;
+    KOKKOS_INLINE_FUNCTION void operator()(const Kokkos::TeamPolicy<>::member_type &team) const
+    {
+        grav_pair_optional_acc_t *slots = (grav_pair_optional_acc_t *)
+            team.team_scratch(0).get_shmem((size_t) team.team_size() * sizeof(grav_pair_optional_acc_t));
+        const int a = team.league_rank() * team.team_size() + team.team_rank();
+        if(a >= num_active) {return;}
+        if(only_failed && !d_failed[a]) {return;}
+        Vec3<double> acc; int ninter; double pot;
+        if(gpu_gravtree_walk_one(ctx, d_idx[a], slots[team.team_rank()], acc, ninter, pot) == 1) {
+            d_acc[a] = acc; d_ninter[a] = ninter; d_pot[a] = pot; d_failed[a] = 0;
+        } else {
+            d_failed[a] = 1;   /* met a pseudo-particle */
+        }
+    }
+};
+
+/* Launch the team form. Returns the team size it ran with, or 0 when this backend cannot hold the
+ * team's slots, in which case nothing ran and the caller takes the range launch instead; team_max_out
+ * is the largest team the backend allows with those slots either way. */
+static int gpu_gravtree_walk_flat_teams(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int num_active, int only_failed,
+                                        Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed, int &team_max_out)
+{
+    GravFlatTeamWalk f;
+    f.ctx = ctx; f.d_idx = d_idx; f.num_active = num_active; f.only_failed = only_failed;
+    f.d_acc = d_acc; f.d_ninter = d_ninter; f.d_pot = d_pot; f.d_failed = d_failed;
+    const int team = GRAV_FLAT_TEAM_SIZE;
+    const size_t slot_bytes = (size_t) team * sizeof(grav_pair_optional_acc_t);
+    Kokkos::TeamPolicy<> probe(1, 1, 1);
+    probe.set_scratch_size(0, Kokkos::PerTeam(slot_bytes));
+    team_max_out = probe.team_size_max(f, Kokkos::ParallelForTag());
+    if(team_max_out < team) {return 0;}
+    const int league = (num_active + team - 1) / team;
+    if(league <= 0) {return team;}
+    Kokkos::TeamPolicy<> policy(league, team, 1);
+    policy.set_scratch_size(0, Kokkos::PerTeam(slot_bytes));
+    Kokkos::parallel_for("gravtree_walk_primary_teams", policy, f);
+    Kokkos::fence();
+    gizmo_gpu_check_last_error("gravtree_walk_primary_teams", league);
+    return team;
+}
+#else
+static_assert(std::is_empty<grav_pair_optional_acc_t>::value, "GRAV_PAIR_HAS_OPTIONAL_ACC must match grav_pair_optional_acc_t");
+/* The same sums without the pair member: the two must be the same size.  Not the sum of the members'
+ * sizes, which an empty optional group (itself one byte, padded) never satisfies. */
+struct gpu_grav_member_sums_without_pair_t {grav_pair_core_acc_t core; gpu_grav_member_optional_sums_t optional;};
+static_assert(sizeof(gpu_grav_member_sums_t) == sizeof(gpu_grav_member_sums_without_pair_t),
+              "an empty pair-optional group must take no space in the member sums (the packet engine sizes its scratch from them)");
+#endif
+
+
+/* -------------------------------------------------------------------------
+ * The packet engine: one team of threads walks the tree once for a packet of
+ * up to q_dev adjacent targets and evaluates every member's forces.
+ *
+ * Member m is thread m (m < q_eff). It publishes its opening inputs to team
+ * scratch, where the walker reads them. Its full inputs and its sums are held in
+ * registers exactly as the single-target walk does, or, under a policy with
+ * sums_in_scratch, in team scratch: the inputs published once and read in place by
+ * every lane evaluating the member, the sums in each lane's own slot, with the core
+ * taken into registers only for one evaluation pass. The traversal is shared: the walker
+ * carries one work item -- the next index, the first index NOT in the item, and
+ * the members still taking part -- and at every node each member in the item
+ * applies its own opening decision. Members that accept or skip a node the packet
+ * then descends are absent from that subtree; they re-join through the
+ * continuation (sibling, exit, mask) the walker stores when it descends, on its
+ * bounded local stack or, when that is full, on the team frontier. Accepted
+ * elements go to a bounded record chunk with the mask of the members that
+ * accepted them; whenever it fills, and once more when the traversal ends, every
+ * member evaluates its own records in append order through the same load and
+ * evaluate units as the single-target walk. With one walker the traversal is that
+ * walk's depth-first order, so each member's records are the sequence its own
+ * walk would have accumulated, in the same order.
+ *
+ * A packet that meets a pseudo-particle, or a malformed index, or that has no room
+ * left for a continuation, fails as a whole: nothing is written for any member. Its
+ * members are then walked one at a time by the single-target device walk, which
+ * leaves to the host loop exactly the targets that meet the pseudo-particle
+ * themselves, as the flat route does. The packet's import notes are held in
+ * scratch and counted only when it succeeds.
+ *
+ * Everything a team holds is in its level-0 scratch, sized for the launch shape
+ * in one place (gpu_grav_packet_scratch_plan) so the legality check sees the whole
+ * request; nothing here is sized by the configured packet size or by the tree.
+ * ---------------------------------------------------------------------- */
+
+#define GRAV_PACKET_Q_DEV_MAX 256               /* members per packet on the device; a larger configured packet size is walked as several packets */
+#define GRAV_PACKET_LOCAL_STACK 16              /* continuations a walker keeps itself; the oldest moves to the frontier when full */
+
+struct gpu_grav_packet_scratch_plan_t {
+    size_t open_inputs, member_inputs, lane_sums, frontier, frontier_masks, records, record_masks, local, local_masks, walker_masks, counters, bytes;
+};
+
+/* The scratch a team needs for one launch shape: q_dev members, team_size threads,
+ * a frontier of frontier_cap items, a chunk of chunk_cap records and a per-walker
+ * continuation stack local_stack deep.
+ *
+ * The frontier is the caller's: only several walkers share continuations, so a single-walker
+ * team asks for none.  Zero leaves the region empty rather than merely unused -- the scratch
+ * request is what team_size_max is asked about, so an unused region is a real cost in
+ * occupancy, not just in bytes. */
+static struct gpu_grav_packet_scratch_plan_t
+gpu_grav_packet_scratch_plan(int q_dev, int mask_words, int team_size, int frontier_cap, int chunk_cap, int local_stack, int shares_member_state)
+{
+    struct gpu_grav_packet_scratch_plan_t p;
+    DevicePacketScratchLayout layout;
+    p.open_inputs    = layout.take((size_t) q_dev * sizeof(gpu_grav_open_inputs_t), alignof(gpu_grav_open_inputs_t));
+    /* a flavour whose whole team evaluates, or that keeps its sums in scratch, publishes each member's
+       full inputs, which every lane working on that member reads, and has one slot of sums per thread:
+       the lane's running sums, or the partial it leaves for the fold when the packet commits */
+    p.member_inputs  = layout.take(shares_member_state ? (size_t) q_dev * sizeof(gpu_grav_member_inputs_t) : 0, alignof(gpu_grav_member_inputs_t));
+    p.lane_sums      = layout.take(shares_member_state ? (size_t) team_size * sizeof(gpu_grav_member_sums_t) : 0, alignof(gpu_grav_member_sums_t));
+    p.frontier       = layout.take((size_t) frontier_cap * sizeof(device_packet_item_t), alignof(device_packet_item_t));
+    p.frontier_masks = layout.take((size_t) frontier_cap * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
+    p.records        = layout.take((size_t) chunk_cap * sizeof(grav_walk_record_t), alignof(grav_walk_record_t));
+    p.record_masks   = layout.take((size_t) chunk_cap * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
+    p.local          = layout.take((size_t) team_size * local_stack * sizeof(device_packet_item_t), alignof(device_packet_item_t));
+    p.local_masks    = layout.take((size_t) team_size * local_stack * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));
+    p.walker_masks   = layout.take((size_t) team_size * 3 * mask_words * sizeof(device_packet_mask_word_t), alignof(device_packet_mask_word_t));   /* a walker's item mask + its two scratch masks */
+    p.counters       = layout.take(DEVICE_PACKET_COUNTER_SLOTS * sizeof(int), alignof(long long));
+    p.bytes = layout.bytes;
+    return p;
+}
+
+/* Why a packet gave itself up.  These are NOT interchangeable, which is the whole reason they
+ * are counted apart: meeting a pseudo-particle is the design working (the host owns those
+ * targets), while running out of room for a continuation is the engine hitting its own budget on
+ * a divergent traversal -- correctness is safe either way, but the second is a PERFORMANCE CLIFF
+ * in exactly the deep clustered subtrees this engine exists to speed up, and a single total would
+ * bury it under the ordinary pseudo replays. A malformed index is a broken tree. */
+enum {
+    GRAV_PACKET_FAIL_NONE = 0,
+    GRAV_PACKET_FAIL_MALFORMED_INDEX,    /* an index in the gap between particle slots and the node base */
+    GRAV_PACKET_FAIL_PSEUDO,             /* a pseudo-particle: the host walks every member */
+    GRAV_PACKET_FAIL_NO_CONTINUATION,    /* local stack and frontier both full */
+    GRAV_PACKET_FAIL_RECORD_UNUSABLE,    /* a record the flush could not reproduce */
+    GRAV_PACKET_FAIL_NO_PROGRESS,        /* a round in which no walker advanced and none was waiting on the chunk */
+    GRAV_PACKET_FAIL_REASONS
+};
+
+/* The gravity walk's own team counters, after the traversal's (mesh/device_packet_walk.h). */
+enum {
+    GRAV_PACKET_CTR_NOTE_INCOMPLETE = DEVICE_PACKET_CTR_CLIENT_BASE,   /* import-completeness notes, held until success */
+    GRAV_PACKET_CTR_NOTE_UNSHIPPABLE,
+    GRAV_PACKET_CTR_COUNT
+};
+static_assert(GRAV_PACKET_CTR_COUNT <= DEVICE_PACKET_COUNTER_SLOTS,
+              "the gravity walk's counters must fit the team's counter block");
+
+/* What a walker does when it reaches a node or a leaf: the per-node decision, and what
+ * becomes of the elements that decision accepts.
+ *
+ * The traversal itself -- the (no, exit, mask) work item, the local LIFO and the frontier, the
+ * give-up accounting -- is the same whatever is being decided, so it lives in
+ * mesh/device_packet_walk.h, written for any tree walk to use, and the flavour is a template
+ * parameter of the engine below.  One engine with a flavour parameter rather than one walk per
+ * flavour is what stops a second device traversal growing up beside this one with its own copy of
+ * the periodic-wrap convention and its own rule for which index classes a walk may follow
+ * (mesh/device_tree_walk.h states the same invariant for the neighbour walk).
+ *
+ * A flavour returns YIELD to stop the walker for this round with its item intact; the engine
+ * resumes at the same node afterwards, which is why a decision must be reproducible rather than
+ * consumed.  CONTINUE means the walker advances as the traversal says.
+ */
+enum gpu_grav_packet_step_t {
+    GRAV_PACKET_STEP_CONTINUE = 0,
+    GRAV_PACKET_STEP_YIELD          /* chunk full, or the packet gave up; the engine returns */
+};
+
+/* The masked flavour: every member judges every node for
+ * itself, and the elements it accepts are reserved in the record chunk for the member-major
+ * flush.  Bitwise per member against the single-target walk at n_walkers = 1. */
+struct GravPacketMaskedPolicy {
+    /* One thread per member evaluates that member's records; see GravPacketMaskedTeamPolicy for the
+       flavour that spreads them over a team wider than the packet. */
+    static constexpr bool team_evaluates   = false;
+    /* Where a member's inputs and a lane's sums live: in team scratch when the pair group carries the
+       tidal tensor and the jerk, whose per-member state otherwise spills from registers to slower
+       thread-private memory; in registers otherwise, which measured faster for the smaller state.
+       Compile-time, for the layout reason given at GravPacketMaskedTeamPolicy. */
+    static constexpr bool sums_in_scratch  = grav_pair_carries_tidal_tensor_and_jerk;
+    /* Compile-time so the walker's ring index stays a mask rather than a division. */
+    static constexpr int  local_stack      = GRAV_PACKET_LOCAL_STACK;
+    /* Members share one traversal and then evaluate its records in parallel, so the packet is
+       what makes that sharing worth having: the configured size. */
+    static constexpr int  packet_size      = TREE_QUERY_PACKET_SIZE;
+
+    /* Which members take this particle leaf, and the record that the flush evaluates. */
+    template <class Engine>
+    KOKKOS_INLINE_FUNCTION gpu_grav_packet_step_t
+    visit_leaf(const Engine &e, int no, const gpu_grav_open_inputs_t *open,
+               const device_packet_mask_word_t *mask, device_packet_mask_word_t *accept_mask,
+               int *ctr, grav_walk_record_t *records, device_packet_mask_word_t *rmasks) const
+    {
+        const int W = e.trav.mask_words;
+        device_packet_mask_clear(accept_mask, W);
+        for(int m = 0; m < e.q_dev; m++) {
+            if(!device_packet_mask_test(mask, m)) {continue;}
+            if(gpu_grav_leaf_member_accepts(e.ctx, no, open[m])) {device_packet_mask_set(accept_mask, m);}
+        }
+        if(!device_packet_mask_any(accept_mask, W)) {return GRAV_PACKET_STEP_CONTINUE;}
+        const int r = e.trav.record_reserve(ctr);
+        if(r < 0) {return GRAV_PACKET_STEP_YIELD;}   /* chunk full: the flush follows; resume here */
+        records[r].no = no; records[r].kind = GRAV_NODE_LOCAL; records[r].leaf_tag = LET_LEAF_TAG_NODE;
+        device_packet_mask_copy(rmasks + (size_t) r * W, accept_mask, W);
+        return GRAV_PACKET_STEP_CONTINUE;
+    }
+
+    /* Which members accept this node's multipole and which must descend into it, and the record
+     * for the accepting ones.  `open_mask` is the engine's: it decides the continuation from it. */
+    template <class Engine>
+    KOKKOS_INLINE_FUNCTION gpu_grav_packet_step_t
+    visit_node(const Engine &e, int no, const gpu_grav_node_prelude_t &nd, const gpu_grav_open_inputs_t *open,
+               const device_packet_mask_word_t *mask, device_packet_mask_word_t *accept_mask,
+               device_packet_mask_word_t *open_mask, int *ctr, grav_walk_record_t *records,
+               device_packet_mask_word_t *rmasks, int &n_note, int &n_unship, int &has_trunc) const
+    {
+        const int W = e.trav.mask_words;
+        device_packet_mask_clear(accept_mask, W); device_packet_mask_clear(open_mask, W);
+        n_note = 0; n_unship = 0; has_trunc = 0;
+        for(int m = 0; m < e.q_dev; m++) {
+            if(!device_packet_mask_test(mask, m)) {continue;}
+            Vec3<MyFloat> s_node; MyFloat mass_node; Vec3<double> dr; double r2;
+            if(!gpu_grav_node_member_geometry(e.ctx, nd, open[m], s_node, mass_node, dr, r2)) {continue;}   /* a star member is done with a pure-star node */
+            int note;
+            const gravtree_open_t pred = gpu_grav_node_member_decide(e.ctx, nd, open[m], mass_node, r2, note);
+            if(note != GPU_GRAV_NOTE_NONE) {
+                n_note++;
+                if(note == GPU_GRAV_NOTE_TRUNCATED) {has_trunc = 1;}
+                if(note == GPU_GRAV_NOTE_UNSHIPPABLE) {n_unship++;}
+            }
+            if(pred == GRAV_SKIP_NODE) {continue;}
+            if(pred == GRAV_OPEN_NODE) {device_packet_mask_set(open_mask, m); continue;}
+            device_packet_mask_set(accept_mask, m);
+        }
+        if(device_packet_mask_any(accept_mask, W)) {
+            const int r = e.trav.record_reserve(ctr);
+            if(r < 0) {return GRAV_PACKET_STEP_YIELD;}   /* chunk full: resume at this node after the flush (its decisions are re-made identically) */
+            records[r].no = no; records[r].kind = nd.node_kind; records[r].leaf_tag = nd.fl_tag;
+            device_packet_mask_copy(rmasks + (size_t) r * W, accept_mask, W);
+        }
+        return GRAV_PACKET_STEP_CONTINUE;
+    }
+};
+
+/* The same decisions and records, for a team WIDER than its packet (the cooperative schedule):
+ * once the chunk is full every thread evaluates, the team divided into one group of lanes per
+ * member, each lane holding a partial sum that is folded into the member's first lane when the
+ * packet commits.
+ *
+ * It is a separate flavour, not a runtime switch, so that each schedule is compiled for the work it
+ * actually does: a team of one thread per member never folds (with its sums in scratch it still
+ * publishes its inputs and keeps a slot per thread), and the fold's code changes how the compiler lays
+ * out the member state for the WHOLE kernel (one kernel serving both schedules ran a quarter slower per call
+ * at large N under the FIRE physics). */
+struct GravPacketMaskedTeamPolicy : GravPacketMaskedPolicy {
+    static constexpr bool team_evaluates = true;
+    /* Cooperative teams back up each walker's local ring with a shared frontier,
+     * so a 4-deep local stack keeps total team scratch under 32 KiB (allowing
+     * 2 resident teams per 64 KiB CU/SM) while overflowing excess continuations
+     * directly to idle walkers via the full frontier. */
+    static constexpr int  local_stack    = 4;
+};
+
+template <class Policy>
+struct GpuGravPacketWalk {
+    using TeamMember = Kokkos::TeamPolicy<>::member_type;
+    /* Member inputs published to team scratch and one slot of sums per thread: needed by a team whose
+       lanes share a member's evaluation, and by a policy that keeps its sums out of registers. */
+    static constexpr bool shares_member_state = Policy::team_evaluates || Policy::sums_in_scratch;
+    gpu_grav_walk_ctx_t ctx;
+    const int *d_idx;   /* candidates in ActiveParticleList order */
+    int n_cand, q_dev;
+    /* The shared traversal state: walkers, steps per round, frontier and chunk capacities, mask words.
+     *
+     * n_walkers = 1 is the single-walker traversal: the frontier publishes on the push and pops
+     * from its top, which is depth-first order and bitwise against the single-target walk.
+     * n_walkers = T is the cooperative traversal -- every thread walks, and an opened subtree is
+     * offered to the others through the frontier.  Members are still threads 0..q_eff-1, so a wide
+     * team with a narrow packet is a team where most threads only traverse, which is the shape a
+     * step with few targets and a deep tree wants.  steps_per_round is a column of the launch table,
+     * not a knob. */
+    DevicePacketTraversal<Policy::local_stack> trav;
+    struct gpu_grav_packet_scratch_plan_t plan;
+    Vec3<double> *d_acc; int *d_ninter; double *d_pot; int *d_failed;
+    int *d_fail_by_reason;   /* [GRAV_PACKET_FAIL_REASONS] packets given up, by reason */
+    /* The flavour, by value; it carries no state, only the per-node decisions. */
+    Policy policy;
+
+    /* One member's evaluation of a recorded element: the leaf through the P_dev adapter,
+     * a node re-derived from its index through the same prelude and geometry the walker
+     * used (the same statements, so the same values), then the shared evaluation. */
+    /* Returns 1 when the element was evaluated, 0 when the record cannot be reproduced.
+     *
+     * A record's accept mask is built only from members whose prelude reached the decision and
+     * whose geometry resolved, so re-deriving here reaches the same two answers -- the node index
+     * and the member's inputs are the same, and nothing between the decision and the flush moves
+     * them. Both are still tested rather than assumed: the invariant lives seventy lines away in
+     * the walker, and the cost of it being wrong is not a skipped contribution but an evaluation
+     * on uninitialised geometry. Declining hands the whole packet to the replay chain that
+     * already exists for every other reason a packet cannot be completed on the device. */
+    KOKKOS_INLINE_FUNCTION int evaluate_record(int no, const gpu_grav_member_inputs_t &in, grav_pair_core_acc_t &core,
+                                               grav_pair_optional_acc_t &pair, gpu_grav_member_optional_sums_t &optional_sums) const
+    {
+        if(no < ctx.treeParticleSlots) {gpu_grav_evaluate_leaf(ctx, no, in, core, pair, optional_sums); return 1;}
+        gpu_grav_node_prelude_t nd;
+        const gpu_grav_node_step_t step = gpu_grav_node_prelude(ctx, no, nd);
+        if(step != GPU_GRAV_NODE_DECIDE) {return 0;}   /* an accepted node is one the prelude handed to the decision */
+        Vec3<MyFloat> s_node; MyFloat mass_node; Vec3<double> dr; double r2;
+        if(!gpu_grav_node_member_geometry(ctx, nd, in.open, s_node, mass_node, dr, r2)) {return 0;}   /* a member with the bit set is never a star seeing a pure-star node */
+        gpu_grav_evaluate_node(ctx, nd, in, core, pair, optional_sums, s_node, mass_node, dr, r2);
+        return 1;
+    }
+
+    /* The walker: advance its item until its step budget runs out, the chunk is full, it runs out
+     * of work, or the packet fails. All of its state persists across the round boundary and the
+     * flush that follows: the item in the caller's variables, the continuations in scratch.
+     *
+     * Running out of work is not the end of the traversal -- another walker may be about to
+     * publish -- so the walker simply comes back idle and the round boundary decides. */
+    static constexpr int PEND_SF_CAP = 8;
+
+    KOKKOS_INLINE_FUNCTION void walk(int &no, int &exit, device_packet_mask_word_t *mask, int &item_live,
+                                     device_packet_mask_word_t *accept_mask, device_packet_mask_word_t *open_mask,
+                                     int &local_head, int &local_count,
+                                     device_packet_item_t *local, device_packet_mask_word_t *lmasks,
+                                     const gpu_grav_open_inputs_t *open,
+                                     device_packet_item_t *frontier, device_packet_mask_word_t *fmasks,
+                                     grav_walk_record_t *records, device_packet_mask_word_t *rmasks, int *ctr,
+                                     int *pend_sf, int &n_pend_sf, int &pend_sf_ovf) const
+    {
+        const int W = trav.mask_words;
+        const int treeBase = ctx.treeBase, treeParticleSlots = ctx.treeParticleSlots;
+        const int pseudo_start = treeBase + ctx.maxNodes + ctx.maxForeignNodes;
+        int budget = trav.steps_per_round, stepped = 0;
+
+        while(1)
+        {
+            /* the item is complete: resume the newest continuation, else one the frontier has
+               published, else come back idle and let the round boundary decide */
+            if(!item_live || no == exit) {
+                if(trav.next_item(no, exit, mask, item_live, local_head, local_count, local, lmasks, ctr, frontier, fmasks)) {continue;}
+                break;
+            }
+            if(budget <= 0) {break;}   /* back to the round boundary, item intact */
+            budget--; stepped++;
+            if(no < 0) {item_live = 0; continue;}   /* the single-target walk's end-of-walk sentinel: nothing beyond it */
+            if(no >= treeParticleSlots && no < treeBase) {trav.fail(ctr, GRAV_PACKET_FAIL_MALFORMED_INDEX); break;}   /* gap: malformed tree; the host walk stops loudly */
+            if(no < treeParticleSlots) /* particle leaf: per member, the star-star pass */
+            {
+                if(policy.visit_leaf(*this, no, open, mask, accept_mask, ctr, records, rmasks) == GRAV_PACKET_STEP_YIELD) {break;}
+                no = ctx.tree_soa.nextnode_aux[no];
+                continue;
+            }
+            if(no >= pseudo_start) {trav.fail(ctr, GRAV_PACKET_FAIL_PSEUDO); break;}   /* pseudo-particle: the host walks every member */
+
+            gpu_grav_node_prelude_t nd;
+            const gpu_grav_node_step_t step = gpu_grav_node_prelude(ctx, no, nd);
+            if(step == GPU_GRAV_NODE_SKIP_TO_SIBLING) {no = nd.sibling; continue;}
+            if(step == GPU_GRAV_NODE_DESCEND) {no = nd.nextnode; continue;}
+
+            /* the flavour judges the node and records what it accepts; the engine owns only
+               what the resulting open mask means for the traversal */
+            int n_note = 0, n_unship = 0, has_trunc = 0;
+            if(policy.visit_node(*this, no, nd, open, mask, accept_mask, open_mask, ctr, records, rmasks,
+                                 n_note, n_unship, has_trunc) == GRAV_PACKET_STEP_YIELD) {break;}
+            if(n_note)   {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE], n_note);}
+            if(n_unship) {trav.ctr_add(&ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE], n_unship);}
+            if(has_trunc && !pend_sf_ovf) {
+                int seen = 0;
+                for(int s = 0; s < n_pend_sf; s++) {if(pend_sf[s] == no) {seen = 1; break;}}
+                if(!seen) {
+                    if(n_pend_sf < PEND_SF_CAP) {pend_sf[n_pend_sf++] = no;}
+                    else {pend_sf_ovf = 1;}
+                }
+            }
+            if(!device_packet_mask_any(open_mask, W)) {no = nd.sibling; continue;}
+            /* the packet descends for the openers; the others re-join at the node's sibling */
+            if(!trav.descend(nd.nextnode, nd.sibling, no, exit, mask, open_mask, local_head, local_count, local, lmasks,
+                             ctr, frontier, fmasks, GRAV_PACKET_FAIL_NO_CONTINUATION)) {break;}
+        }
+        if(stepped) {trav.ctr_add(&ctr[DEVICE_PACKET_CTR_STEPPED], stepped);}
+    }
+
+    KOKKOS_INLINE_FUNCTION void operator()(const TeamMember &team) const
+    {
+        const int W = trav.mask_words;
+        const int p = team.league_rank();
+        const int first = p * q_dev;
+        const int q_eff = (n_cand - first < q_dev) ? (n_cand - first) : q_dev;
+        const int t = team.team_rank();
+        char *scratch = (char *) team.team_scratch(0).get_shmem(plan.bytes);
+        gpu_grav_open_inputs_t    *open     = (gpu_grav_open_inputs_t *)    (scratch + plan.open_inputs);
+        device_packet_item_t      *frontier = (device_packet_item_t *)      (scratch + plan.frontier);
+        device_packet_mask_word_t *fmasks   = (device_packet_mask_word_t *) (scratch + plan.frontier_masks);
+        grav_walk_record_t        *records  = (grav_walk_record_t *)        (scratch + plan.records);
+        device_packet_mask_word_t *rmasks   = (device_packet_mask_word_t *) (scratch + plan.record_masks);
+        device_packet_item_t      *local    = (device_packet_item_t *)      (scratch + plan.local) + (size_t) t * Policy::local_stack;
+        device_packet_mask_word_t *lmasks   = (device_packet_mask_word_t *) (scratch + plan.local_masks) + (size_t) t * Policy::local_stack * W;
+        device_packet_mask_word_t *wmasks   = (device_packet_mask_word_t *) (scratch + plan.walker_masks) + (size_t) t * 3 * W;
+        int                       *ctr      = (int *)                       (scratch + plan.counters);
+
+        /* the member this thread owns, if any; every thread publishes an entry so the
+           walker's loop over q_dev members reads only initialised inputs */
+        [[maybe_unused]] gpu_grav_member_inputs_t in;     /* used only when the sums are held in registers */
+        [[maybe_unused]] gpu_grav_member_sums_t sums;     /* used only when the sums are held in registers */
+        const int have_member = (t < q_eff);
+        /* The lanes that EVALUATE a member are not the lanes that traverse.  In the flavour whose team
+         * evaluates, every thread walks and, once the chunk is full, every thread also evaluates, the
+         * team being divided into one group of `lanes` threads per member, so a single target's
+         * records are spread over the team instead of queuing on one thread while the rest wait at
+         * the barrier.  Otherwise lanes == 1: one thread per member. */
+        const int lanes    = (Policy::team_evaluates && q_eff > 0) ? (team.team_size() / q_eff) : 1;
+        const int serves   = (q_eff > 0 && t < lanes * q_eff) ? 1 : 0;
+        const int member   = serves ? (t / lanes) : 0;   /* which member this thread evaluates for */
+        const int sub_lane = serves ? (t % lanes) : 0;
+        if(have_member) {
+            if constexpr (shares_member_state) {   /* published, for every lane working on this member */
+                gpu_grav_member_inputs_t *member_inputs = (gpu_grav_member_inputs_t *) (scratch + plan.member_inputs);
+                (void) gpu_grav_member_inputs_init(ctx, d_idx[first + t], member_inputs[t]);
+                open[t] = member_inputs[t].open;
+            } else {               /* this thread is the member's only lane */
+                (void) gpu_grav_member_inputs_init(ctx, d_idx[first + t], in);
+                open[t] = in.open;
+            }
+        } else if(t < q_dev) {
+            open[t].alive = 0;
+        }
+        /* Kept in scratch, a lane's sums start at the identity before the barrier below and so before
+           anything is evaluated; a lane that then evaluates nothing still holds the identity, which is
+           what the fold takes in from it.  The fold reads only the lanes of a member. */
+        if constexpr (Policy::sums_in_scratch) {
+            if(serves) {gpu_grav_member_sums_init(((gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t]);}
+        }
+        if(t == 0) {for(int c = 0; c < GRAV_PACKET_CTR_COUNT; c++) {ctr[c] = 0;}}
+        team.team_barrier();
+        /* otherwise every thread holds a partial sum, at the identity until it evaluates something,
+           and a thread that evaluates holds its member's inputs */
+        if constexpr (!Policy::sums_in_scratch) {
+            gpu_grav_member_sums_init(sums);
+            if constexpr (Policy::team_evaluates) {
+                if(serves) {in = ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member];}
+            }
+        }
+
+        /* Every thread below n_walkers traverses; the root item starts with one of them and the
+         * rest join as subtrees are offered. Members are threads below q_eff, so a team wider than
+         * the packet is a team whose extra threads only ever walk -- which is the point when a
+         * rank has few targets and a deep tree. */
+        const int is_walker = (t < trav.n_walkers);
+        int no = ctx.treeBase, exit = -1;
+        device_packet_mask_word_t *mask = wmasks, *accept_mask = wmasks + W, *open_mask = wmasks + 2 * W; device_packet_mask_clear(mask, W);
+        for(int m = 0; m < q_dev; m++) {if(open[m].alive) {device_packet_mask_set(mask, m);}}
+        int item_live = (t == 0) ? device_packet_mask_any(mask, W) : 0;   /* a packet of massless targets walks nothing */
+        int local_head = 0, local_count = 0;
+        int pend_sf[PEND_SF_CAP];
+        int n_pend_sf = 0, pend_sf_ovf = 0;
+
+        while(1)
+        {
+            if(is_walker && !ctr[DEVICE_PACKET_CTR_FAILED]) {
+                walk(no, exit, mask, item_live, accept_mask, open_mask, local_head, local_count, local, lmasks, open, frontier, fmasks, records, rmasks, ctr, pend_sf, n_pend_sf, pend_sf_ovf);
+                if(item_live || local_count > 0) {trav.ctr_add(&ctr[DEVICE_PACKET_CTR_WORKING], 1);}
+            }
+            /* the round boundary: the team meets, the frontier is compacted, the done verdict taken */
+            const int chunk_full = trav.round_boundary(team, ctr, frontier, fmasks, GRAV_PACKET_FAIL_NO_PROGRESS);
+            if(chunk_full < 0) {break;}   /* the packet gave up */
+
+            /* the chunk is full, or the traversal has finished: every member evaluates its records */
+            if(ctr[DEVICE_PACKET_CTR_RECORDS] > 0 && (chunk_full || ctr[DEVICE_PACKET_CTR_DONE])) {
+                /* the member's lanes take its records in turn: lane k of the member takes
+                   records k, k + lanes, k + 2*lanes, ... that carry the member's bit */
+                /* A record this member cannot reproduce fails the whole packet, exactly as a
+                   pseudo-particle does: nothing this team computed is committed, and the
+                   replay walks every member again. */
+                if constexpr (Policy::sums_in_scratch) {
+                    /* inputs read in place; the core taken from the lane's slot for this pass only and
+                       put back before the barrier below, the optional groups added to in the slot */
+                    const gpu_grav_member_inputs_t &in_shared = ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member];
+                    if(serves && in_shared.open.alive) {
+                        gpu_grav_member_sums_t &slot = ((gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
+                        grav_pair_core_acc_t core = slot.core;
+                        const int n_rec = ctr[DEVICE_PACKET_CTR_RECORDS];
+                        for(int r = sub_lane; r < n_rec; r += lanes) {
+                            if(!device_packet_mask_test(rmasks + (size_t) r * W, member)) {continue;}
+                            if(!evaluate_record(records[r].no, in_shared, core, slot.pair, slot.optional)) {trav.fail(ctr, GRAV_PACKET_FAIL_RECORD_UNUSABLE); break;}
+                        }
+                        slot.core = core;
+                    }
+                } else {
+                    if(serves && in.open.alive) {
+                        const int n_rec = ctr[DEVICE_PACKET_CTR_RECORDS];
+                        for(int r = sub_lane; r < n_rec; r += lanes) {
+                            if(!device_packet_mask_test(rmasks + (size_t) r * W, member)) {continue;}
+                            if(!evaluate_record(records[r].no, in, sums.core, sums.pair, sums.optional)) {trav.fail(ctr, GRAV_PACKET_FAIL_RECORD_UNUSABLE); break;}
+                        }
+                    }
+                }
+                team.team_barrier();
+                if(t == 0) {ctr[DEVICE_PACKET_CTR_RECORDS] = 0;}
+            }
+            team.team_barrier();
+            if(ctr[DEVICE_PACKET_CTR_FAILED]) {break;}
+            if(ctr[DEVICE_PACKET_CTR_DONE]) {break;}
+            team.team_barrier();
+        }
+
+        /* commit, or discard everything */
+        if(ctr[DEVICE_PACKET_CTR_FAILED]) {
+            /* Once per packet, not per member: the leader owns the tally, so the count is packets
+             * given up rather than targets replayed, which is the quantity the budget question
+             * asks.  d_failed is the replay's channel and is rewritten by it, so the reason needs
+             * this one of its own. */
+            if(t == 0 && d_fail_by_reason) {
+                const int r = ctr[DEVICE_PACKET_CTR_FAIL_REASON];
+                Kokkos::atomic_fetch_add(&d_fail_by_reason[(r > 0 && r < GRAV_PACKET_FAIL_REASONS) ? r : 0], 1);
+            }
+            if(have_member && d_failed) {d_failed[first + t] = 1;}
+            return;
+        }
+        /* Fold each member's partial sums into its first lane, in lane order.  `lanes` is the same on
+           every thread of the team, so the whole team takes this branch together or not at all. */
+        if constexpr (Policy::team_evaluates) {
+            if(lanes > 1) {
+                if constexpr (Policy::sums_in_scratch) {
+                    /* straight from the slots, with no barrier first: the loop above left through a
+                       barrier every thread reached after the last pass, and every slot write -- the
+                       initialisation, the pair and optional sums added during a pass, and each pass's
+                       core store -- came before one of its barriers */
+                    gpu_grav_member_sums_t *lane_sums = (gpu_grav_member_sums_t *) (scratch + plan.lane_sums);
+                    if(serves && sub_lane == 0) {
+                        const int ptype = ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member].open.ptype;
+                        for(int j = 1; j < lanes; j++) {gpu_grav_member_sums_combine(lane_sums[t], lane_sums[t + j], ptype);}
+                    }
+                } else {
+                    /* every thread leaves its whole partial in team scratch; a thread working on no
+                       member leaves the identity it was initialised to */
+                    gpu_grav_member_sums_t *partials = (gpu_grav_member_sums_t *) (scratch + plan.lane_sums);
+                    partials[t] = sums;
+                    team.team_barrier();
+                    if(serves && sub_lane == 0) {for(int j = 1; j < lanes; j++) {gpu_grav_member_sums_combine(sums, partials[t + j], in.open.ptype);}}
+                }
+            }
+        }
+        if(t == 0) {gpu_grav_note_commit(ctr[GRAV_PACKET_CTR_NOTE_INCOMPLETE], ctr[GRAV_PACKET_CTR_NOTE_UNSHIPPABLE]);}
+        if(pend_sf_ovf) {Kokkos::atomic_store(&g_shortfall_count, GPU_GRAV_SHORTFALL_CAP + 1);}
+        else {for(int s = 0; s < n_pend_sf; s++) {gpu_grav_record_shortfall_node(pend_sf[s]);}}
+        if(serves && sub_lane == 0) {
+            Vec3<double> acc = Vec3<double>{0,0,0}; int ninter = 0; double pot = 0.0;
+            if constexpr (Policy::sums_in_scratch) {
+                const gpu_grav_member_inputs_t &in_shared = ((const gpu_grav_member_inputs_t *) (scratch + plan.member_inputs))[member];
+                gpu_grav_member_sums_t &slot = ((gpu_grav_member_sums_t *) (scratch + plan.lane_sums))[t];
+                if(in_shared.open.alive) {gpu_grav_member_finish(ctx, in_shared, slot.core, slot.pair, slot.optional, acc, ninter, pot);}
+            } else {
+                if(in.open.alive) {gpu_grav_member_finish(ctx, in, sums.core, sums.pair, sums.optional, acc, ninter, pot);}
+            }
+            d_acc[first + member] = acc; d_ninter[first + member] = ninter; d_pot[first + member] = pot; d_failed[first + member] = 0;
+        }
+    }
+};
+
+/* The shape the last primary walk on this rank used, in full, so a pricing arm records what it
+ * measured rather than what it asked for. */
+static struct gpu_grav_packet_shape_t g_packet_shape = {GRAV_PACKET_MODE_NONE, 0, 0, 0, 0, 0, 0, -1, -1, 0};
+
+/* gravity_tree() writes it into the per-call timings record, so a run's readout says what was
+ * measured -- including the table row, which is how a backend that could not launch the requested
+ * shape is seen instead of silently changing the experiment. */
+extern "C" void gpu_gravtree_packet_shape(struct gpu_grav_packet_shape_t *out) {*out = g_packet_shape;}
+
+/* Packets given up on the last primary walk, by reason, alongside the shape: a cliff shows up as
+ * a NO_CONTINUATION count that grows while the shape stays put, which a total could not show. */
+/* The public slot count and the engine's reason list must not drift apart: the report indexes
+ * slots by hand, so a new reason added without widening the header would be counted and never
+ * printed. */
+static_assert(GRAV_PACKET_FAIL_REASONS == GRAV_PACKET_FAIL_REASON_SLOTS,
+              "gpu_gravtree.h's GRAV_PACKET_FAIL_REASON_SLOTS must match the engine's reason count");
+static long long g_packet_fail[GRAV_PACKET_FAIL_REASONS] = {0};
+extern "C" void gpu_gravtree_packet_failures(long long *out, int n)
+{
+    for(int r = 0; r < n; r++) {out[r] = (r < GRAV_PACKET_FAIL_REASONS) ? g_packet_fail[r] : 0;}
+}
+extern "C" int gpu_gravtree_packet_failure_reasons(void) {return GRAV_PACKET_FAIL_REASONS;}
+
+/* Host: choose the launch shape and run the packet engine over the candidates.
+ * Returns 0 on success (outputs and d_failed filled per candidate), 1 if no legal shape exists
+ * for this build, in which case the caller uses the single-target walk.
+ *
+ * Only the shape decides the scratch: the frontier exists only for several walkers, and the
+ * team-evaluation regions only for the team flavour -- the scratch request is what the legality
+ * bound reads, so a region left in "because it is unused anyway" would still cost occupancy.
+ *
+ * The team is NOT the packet width: it is the row's, and the members are the configured packet
+ * size when that is narrower, a configured size above the team being walked as several packets of
+ * team-many. That ceiling is deliberate -- every member owns a thread, so no thread carries
+ * several complete target states across rounds -- and it does mean a row chosen for occupancy
+ * caps how many targets can share one traversal, which is why both numbers are reported. */
+/* HOW THE DEVICE SPREADS ITS LANES OVER THIS CALL'S TARGETS.
+ *
+ * ⛔ This decides NOTHING about whether the device is used. That decision is made upstream from
+ * the rank's active count, exactly as it always has been, and nothing here is consulted for it or
+ * may change it. Every path below ends on the device; none of them can route work to the host.
+ *
+ * The question here is only which device schedule fits the call:
+ *
+ *   A WHOLE TEAM PER TARGET IS AFFORDABLE -- the cooperative schedule. Giving each of a handful of
+ *     targets one lane leaves almost the whole device idle while those few lanes each grind down a
+ *     long serial traversal, which is the defect the cooperative walk exists to remove. So each
+ *     target gets a TEAM, and that team's lanes share its descent.
+ *
+ *   OTHERWISE -- the ordinary schedule. Each lane takes a target and walks it alone, covering
+ *     several targets in turn when there are more targets than lanes.
+ *
+ * The key is structural -- lanes the machine has, against targets THIS RANK must walk -- not a
+ * tuned target count, so the same code chooses on a laptop thread pool and on a GPU three orders
+ * of magnitude wider:
+ *
+ *     cooperative  iff  lane_count / n_targets >= GRAV_COOP_MAX_LANES_PER_TARGET
+ *     team              = GRAV_COOP_MAX_LANES_PER_TARGET, one target per team
+ *
+ * The ordinary schedule is one independent pointer-chasing walk per lane, so a wavefront's lanes
+ * diverge across unrelated paths, and with fewer targets than lanes a call lasts as long as its
+ * slowest target's walk. Where that is the case the masked packet schedule below, several targets
+ * sharing ONE traversal, is faster; once a rank's targets reach about half the device's lanes the
+ * independent walks keep the device busy and the ordinary schedule is the faster one, so dense
+ * calls take it from there (gpu_grav_dense_walks_flat).
+ *
+ * ⛔ Capacity exhaustion inside a cooperative team is a RARE, COUNTED safety valve and must never
+ * be how an ordinary call gets handled: a packet that gives up is re-walked by the device
+ * single-target walk, which is the ordinary schedule, so correctness is safe and the cost is the
+ * traversal it threw away. The production schedules are therefore required to show zero
+ * give-ups; a deliberately undersized capacity is a gate-only positive control. */
+enum gpu_grav_sched_mode_t {
+    GRAV_SCHED_FLAT = 0,      /* one lane per target, the target's own serial walk: the fallback, and the replay of a packet that gives up */
+    GRAV_SCHED_PACKET,        /* one walker per team, members sharing its traversal: the dense schedule */
+    GRAV_SCHED_COOPERATIVE    /* one target per team, the team's lanes sharing that target's traversal */
+};
+
+/* A schedule is the WHOLE shape, because its pieces are not independent: a wide team is what gives
+ * a target with few companions more than one traversing lane, but it also multiplies the
+ * per-walker continuation storage, and that scratch is paid for in teams resident per compute
+ * unit. The capacities below are a starting bracket, not a measurement -- the B3 pricing campaign
+ * sets them, and reads `steps_per_round` (how long a walker runs before what it published becomes
+ * visible to an idle one) over {16, 32, 64, 128}. */
+struct gpu_grav_sched_row_t {
+    enum gpu_grav_sched_mode_t mode;
+    int team;              /* threads in the team */
+    int n_walkers;         /* of those, how many traverse */
+    int frontier_mul;      /* frontier items per walker */
+    int chunk;             /* records held between flushes */
+    int steps_per_round;
+};
+
+/* The cooperative schedules, widest first.
+ *
+ * ⛔ ONLY THE FIRST ROW IS SELECTED IN PRODUCTION, and deliberately so: a partially wide team is
+ * the shape that was MEASURED TO LOSE. On a 128-rank clustered zoom at the stock routing
+ * threshold, ranks taking the device route hold ~1e4 targets against ~2e5 lanes -- about 20 lanes
+ * per target, so a team of ~16 -- and on the six steps where that happened the imbalance row cost
+ * 101.8 s where the same steps without it cost 2-4 s apiece. Cooperation there buys a little
+ * traversal sharing on a device that was already fed, pays the barrier and frontier for it, and
+ * gives up the packet sharing (q_dev drops to 1) into the bargain; and because the schedule is
+ * chosen per rank, only the handful of ranks that qualify slow down, so the whole of it lands in
+ * the imbalance row while the other hundred ranks wait.
+ *
+ * The narrower rows therefore stay here as the shape a MEASURED dispatch table would fill in, and
+ * as the only way to exercise cooperation on a host backend whose lane count is its thread count.
+ * They are not reachable from the production criterion, and a team the backend cannot launch falls
+ * to GRAV_SCHED_FLAT -- still on the device -- rather than quietly narrowing, which would answer a
+ * pricing arm with a shape nobody chose. */
+static const struct gpu_grav_sched_row_t g_grav_coop_rows[] = {
+    {GRAV_SCHED_COOPERATIVE, 64, 64, 4, 128, 32},
+    {GRAV_SCHED_COOPERATIVE, 32, 32, 4, 256, 64},
+    {GRAV_SCHED_COOPERATIVE, 16, 16, 4, 256, 64},
+    {GRAV_SCHED_COOPERATIVE,  8,  8, 4, 256, 64},
+    {GRAV_SCHED_COOPERATIVE,  4,  4, 4, 256, 64},
+    {GRAV_SCHED_COOPERATIVE,  2,  2, 4, 256, 64},
+};
+static const int g_grav_coop_n_rows = (int) (sizeof(g_grav_coop_rows) / sizeof(g_grav_coop_rows[0]));
+
+/* The most lanes worth putting on one target's traversal. Beyond some width the walkers spend
+ * more of the round waiting at the barrier and contending for the frontier than they save on the
+ * descent, and the shared frontier has to hold a continuation for every one of them. Internal,
+ * and the pricing campaign's to set. */
+#define GRAV_COOP_MAX_LANES_PER_TARGET 64
+
+/* A DENSE call -- one where the device cannot give every target a whole team -- stays on a
+ * packet schedule while the rank's targets are fewer than about half the device's lanes:
+ * TREE_QUERY_PACKET_SIZE neighbouring targets share one traversal, each still judging every node
+ * for itself. On host backends (or as the fallback if a team launch is refused on GPU), that
+ * uses T=Q masked packets, which was 27-45% faster than independent per-lane walks at 1e2-1e4
+ * targets a rank on a 128-rank zoom. On GPU backends, using T=64 full-wavefront cooperative teams
+ * serving Q=8 packets across the entire sub-flat range eliminates the narrow 8-lane masked-packet
+ * dead zone and beat T=8 masked packets on 128-rank FIRE zoom (MI250X: treewalk -4.28 s, -28.3%
+ * in [0.1,0.3), -22.8% in [0.03,0.1), treeimbal -2.45 s) while preserving Q=8 packet sharing
+ * (unlike the older q_dev=1 partially wide T=16 loss noted above).
+ *
+ * At or above half the lanes the call takes the single-target walk instead. Independent per-lane
+ * walks then already keep the device busy, so sharing a traversal stops paying for its bookkeeping:
+ * on a 128-rank FIRE zoom (MI250X) the single-target walk was 25-30% faster on fully active calls and
+ * level with packets just below the threshold, where a call's time is set by its slowest target's
+ * walk rather than by the number of targets. The single-target walk is also the schedule when a
+ * packet row cannot be launched, and the replay for a packet that gives up. */
+static int gpu_grav_dense_walks_flat(int n_cand)
+{
+    return device_packet_lanes_saturated(n_cand, 2, gizmo_gpu_lane_count());
+}
+
+/* The cooperative row this call takes, or -1 for the ordinary schedule.
+ *
+ * On GPU backends, select row 0 (T=64 full-wavefront cooperative teams serving Q=8 packets)
+ * across the entire sub-flat range (!gpu_grav_dense_walks_flat) to avoid the under-filled
+ * 8-lane masked-packet dead zone. On host backends, engage cooperation only when the host
+ * thread pool can assign a full team per packet.
+ *
+ * ⛔ The threshold is evaluated per RANK from its own target count, because the schedule is
+ * this rank's. A global active count divided by the rank count is not this quantity and must
+ * not be substituted for it: the ranks are precisely what is inhomogeneous here. */
+static int gpu_grav_coop_first_row(int n_cand)
+{
+    if(n_cand <= 0) {return -1;}
+    if(!gizmo_gpu_default_space_is_host()) {
+        return gpu_grav_dense_walks_flat(n_cand) ? -1 : 0;
+    }
+    const int q = (TREE_QUERY_PACKET_SIZE < GRAV_PACKET_Q_DEV_MAX) ? TREE_QUERY_PACKET_SIZE : GRAV_PACKET_Q_DEV_MAX;
+    const int q_eff = (q > 1) ? q : 1;
+    const int n_packets = (n_cand + q_eff - 1) / q_eff;
+    if(gizmo_gpu_lane_count() / n_packets < GRAV_COOP_MAX_LANES_PER_TARGET) {return -1;}
+    return 0;
+}
+
+/* Run one schedule row, or report that the backend cannot launch it.
+ *
+ * Returns 0 on success, 1 when this row is not launchable here -- which is a statement about the
+ * row and the backend only. What the caller does about it (the next named row, then the ordinary
+ * device schedule) is the caller's, and in no case is it to send work to the host. */
+template <class Policy>
+static int gpu_grav_packet_launch_row(GpuGravPacketWalk<Policy> &f, const struct gpu_grav_sched_row_t &r,
+                                      int row_requested, int row_effective, const char *kernel_name,
+                                      struct gpu_grav_packet_shape_t *shape_out)
+{
+    {
+        int team = r.team;
+        if(team > GRAV_PACKET_Q_DEV_MAX) {team = GRAV_PACKET_Q_DEV_MAX;}
+        /* Members per packet: the configured packet size, or the team when that is narrower
+         * (78b.1), for EVERY evaluating schedule including the cooperative one.
+         *
+         * The cooperative schedule is a team of walkers on a packet, not on a single target. Both
+         * levels are wanted and they compose: the members share ONE traversal of the tree and then
+         * evaluate its records in parallel, while the team's threads share the descent that
+         * traversal makes. Forcing one member here -- which this did -- discards the first level
+         * entirely, so the tree was walked once per target rather than once per packet and the
+         * flush ran on a single lane of the team. */
+        f.q_dev = (Policy::packet_size < team) ? Policy::packet_size : team;
+        f.trav.n_walkers = (r.n_walkers < team) ? r.n_walkers : team;
+        f.trav.steps_per_round = r.steps_per_round;
+        f.trav.frontier_cap = (f.trav.n_walkers > 1)
+                                  ? ((r.frontier_mul * team > 16) ? r.frontier_mul * team : 16) : 0;
+        f.trav.chunk_cap    = r.chunk;
+        f.trav.mask_words   = device_packet_mask_words(f.q_dev);
+        f.plan = gpu_grav_packet_scratch_plan(f.q_dev, f.trav.mask_words, team, f.trav.frontier_cap, f.trav.chunk_cap,
+                                              Policy::local_stack, GpuGravPacketWalk<Policy>::shares_member_state);
+        if(gizmo_gpu_team_size_max(f, f.plan.bytes) < team) {return 1;}   /* this row does not fit this backend */
+        const int league = (f.n_cand + f.q_dev - 1) / f.q_dev;
+        gizmo_gpu_team_kernel_launch(kernel_name, league, team, f.plan.bytes, f);
+        if(shape_out) {
+            shape_out->mode = (int) r.mode;
+            shape_out->team = team; shape_out->q_dev = f.q_dev;
+            shape_out->n_walkers = f.trav.n_walkers; shape_out->frontier = f.trav.frontier_cap;
+            shape_out->chunk = f.trav.chunk_cap; shape_out->steps_per_round = f.trav.steps_per_round;
+            shape_out->row_requested = row_requested; shape_out->row_effective = row_effective;
+            shape_out->scratch_bytes = (long long) f.plan.bytes;
+        }
+        return 0;
+    }
+}
+
+/* Choose and run a device schedule for this call's targets.
+ *
+ * Returns 0 when the engine ran and filled the outputs, 1 when the call should take the ORDINARY
+ * device schedule -- the single-target walk the caller already has. ⛔ A 1 here never means "use
+ * the host": the host/device decision was taken before this function was reached and is not
+ * revisited by it. */
+template <class Policy>
+static int gpu_grav_packet_launch(GpuGravPacketWalk<Policy> &f, const char *kernel_name,
+                                  struct gpu_grav_packet_shape_t *shape_out)
+{
+    if constexpr (Policy::team_evaluates) {
+        /* The flavour for a team wider than its packet is taken only where the criterion gives
+         * every target a whole team, so this is the cooperative row.  ONE attempt, at the row the
+         * criterion chose. There is deliberately no step-down to a narrower cooperative team: a
+         * partial team is the shape that was measured to lose, so a backend that cannot launch
+         * the full one takes the ordinary device schedule instead. */
+        const int first_row = gpu_grav_coop_first_row(f.n_cand);
+        if(first_row < 0) {return 1;}
+        return gpu_grav_packet_launch_row(f, g_grav_coop_rows[first_row], first_row, first_row,
+                                          kernel_name, shape_out);
+    } else {
+        /* Not enough lanes for a whole team per target, but fewer targets than half the lanes:
+         * MASKED PACKETS, where TREE_QUERY_PACKET_SIZE targets adjacent in the active list, and
+         * therefore adjacent in space, share ONE traversal while each still judges every node for
+         * itself.  One independent traversal per lane instead has every lane chasing its own
+         * pointer chain, so a wavefront's lanes diverge across unrelated paths and the node loads
+         * they have in common are never shared.  From half the lanes up the call returns to the
+         * ordinary schedule (gpu_grav_dense_walks_flat). */
+        if(Policy::packet_size > 1 && !gpu_grav_dense_walks_flat(f.n_cand)) {
+            const int t = (Policy::packet_size < GRAV_PACKET_Q_DEV_MAX) ? Policy::packet_size
+                                                                        : GRAV_PACKET_Q_DEV_MAX;
+            const struct gpu_grav_sched_row_t dense = {GRAV_SCHED_PACKET, t, 1, 0, 256, 64};
+            return gpu_grav_packet_launch_row(f, dense, -1, -1, kernel_name, shape_out);
+        }
+        return 1;
+    }
+}
+
+template <class Policy>
+static int gpu_gravtree_walk_packets_as(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int n_cand,
+                                        Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed,
+                                        int *d_fail_by_reason, const char *kernel_name)
+{
+    GpuGravPacketWalk<Policy> f;
+    f.ctx = ctx; f.d_idx = d_idx; f.n_cand = n_cand;
+    f.d_acc = d_acc; f.d_ninter = d_ninter; f.d_pot = d_pot; f.d_failed = d_failed;
+    f.d_fail_by_reason = d_fail_by_reason;
+    return gpu_grav_packet_launch(f, kernel_name, &g_packet_shape);
+}
+
+/* Where every target can be given a whole team, the team evaluates each member's records over
+ * several lanes; elsewhere each member has one thread.  The two are separate kernels so that each
+ * is compiled for the evaluation it does (GravPacketMaskedTeamPolicy says why). */
+static int gpu_gravtree_walk_packets(const gpu_grav_walk_ctx_t &ctx, const int *d_idx, int n_cand,
+                                     Vec3<double> *d_acc, int *d_ninter, double *d_pot, int *d_failed,
+                                     int *d_fail_by_reason)
+{
+    if(gpu_grav_coop_first_row(n_cand) >= 0) {
+        if(gpu_gravtree_walk_packets_as<GravPacketMaskedTeamPolicy>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
+                                                                    d_fail_by_reason, "gravtree_walk_packets_team") == 0) {
+            return 0;
+        }
+    }
+    return gpu_gravtree_walk_packets_as<GravPacketMaskedPolicy>(ctx, d_idx, n_cand, d_acc, d_ninter, d_pot, d_failed,
+                                                                d_fail_by_reason, "gravtree_walk_packets");
+}
+
+#ifdef PMGRID
+/* SharedSpace mirrors of the PM short-range lookup tables. Seeded once and kept
+ * for the run: force_treeallocate() rebuilds the host tables from
+ * u = 3.0/NTAB*(i+0.5) via erfc/exp, a pure function of the table index, so
+ * every rebuild writes identical values and the device copy never goes stale.
+ * Same acquire-once shape as gpu_ewald_tables_acquire() below. */
+static float *g_d_shortrange_tab       = NULL;
+static float *g_d_shortrange_pot_tab   = NULL;
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+static float *g_d_shortrange_tidal_tab = NULL;
+#endif
+static int    g_shortrange_tables_ready = 0;
+
+static int gpu_shortrange_tables_acquire(void)
+{
+    if(g_shortrange_tables_ready) return 0;
+    const size_t sz = GIZMO_GPU_GRAVTREE_NTAB * sizeof(float);
+    g_d_shortrange_tab = (float *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
+    g_d_shortrange_pot_tab = (float *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
+    if(!g_d_shortrange_tab || !g_d_shortrange_pot_tab) {
+        printf("gpu_shortrange_tables_acquire: shortrange table alloc failed\n");
+        endrun(913205);
+        return 1;   /* soft bad-stop: caller drains without walking */
+    }
+    memcpy(g_d_shortrange_tab,     shortrange_table,           sz);
+    memcpy(g_d_shortrange_pot_tab, shortrange_table_potential, sz);
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    g_d_shortrange_tidal_tab = (float *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
+    if(!g_d_shortrange_tidal_tab) {
+        printf("gpu_shortrange_tables_acquire: shortrange tidal table alloc failed\n");
+        endrun(913206);
+        return 1;
+    }
+    memcpy(g_d_shortrange_tidal_tab, shortrange_table_tidal, sz);
+#endif
+    g_shortrange_tables_ready = 1;
+    return 0;
+}
+#endif
+
+/* Fused per-call scratch for the gravity walks.
+ *
+ * Both walks need several per-target arrays for the duration of one call.
+ * Allocated separately, each array costs its own device allocation, free and
+ * page advice on every call; carved from one block they cost a single set.
+ * The lifetime is unchanged: the block is acquired at the top of the walk and
+ * released before it returns.
+ *
+ * This plan is the only place the sizes and offsets are computed, so the
+ * allocation size and the carved pointers cannot drift apart. Each offset is
+ * aligned explicitly for its element type rather than relying on the field
+ * order. `with_potential_and_interactions` selects the primary walk's full
+ * set; the Ewald correction walk needs only the target index, the failure
+ * flag and the acceleration. */
+/* Offset value for a member this plan does not carry. */
+#define GRAV_WALK_SCRATCH_ABSENT ((size_t) -1)
+
+struct grav_walk_scratch_plan
+{
+    size_t bytes;
+    size_t acc, pot, idx, failed, ninter;
+    size_t fail_by_reason;   /* [GRAV_PACKET_FAIL_REASONS], written by the engine's team leaders */
+    size_t time_fault;       /* [1] gpu_grav_time_fault_t: sources found ahead of the walk time */
+};
+
+static inline size_t grav_walk_scratch_align(size_t offset, size_t alignment)
+{
+    return ((offset + alignment - 1) / alignment) * alignment;
+}
+
+static struct grav_walk_scratch_plan
+grav_walk_scratch_plan_for(int num_targets, int with_potential_and_interactions)
+{
+    struct grav_walk_scratch_plan plan;
+    const size_t n = (size_t) num_targets;
+    size_t offset = 0;
+
+    offset = grav_walk_scratch_align(offset, alignof(Vec3<double>));
+    plan.acc = offset;  offset += n * sizeof(Vec3<double>);
+
+    /* Poison, not 0: zero is the valid offset of `acc`, so an absent member
+     * carved by mistake would alias the acceleration array silently. */
+    plan.pot = plan.ninter = GRAV_WALK_SCRATCH_ABSENT;
+    if(with_potential_and_interactions) {
+        offset = grav_walk_scratch_align(offset, alignof(double));
+        plan.pot = offset;  offset += n * sizeof(double);
+    }
+    offset = grav_walk_scratch_align(offset, alignof(int));
+    plan.idx = offset;  offset += n * sizeof(int);
+    offset = grav_walk_scratch_align(offset, alignof(int));
+    plan.failed = offset;  offset += n * sizeof(int);
+    if(with_potential_and_interactions) {
+        offset = grav_walk_scratch_align(offset, alignof(int));
+        plan.ninter = offset;  offset += n * sizeof(int);
+    }
+    /* Not per target: one tally for the whole launch, carved from the same block so it needs no
+     * allocation of its own and is host-readable the moment the kernel has been waited on. */
+    offset = grav_walk_scratch_align(offset, alignof(int));
+    plan.fail_by_reason = offset;  offset += (size_t) GRAV_PACKET_FAIL_REASONS * sizeof(int);
+    offset = grav_walk_scratch_align(offset, alignof(struct gpu_grav_time_fault_t));
+    plan.time_fault = offset;  offset += sizeof(struct gpu_grav_time_fault_t);
+    plan.bytes = offset;
+    return plan;
+}
+
+/* Every device walk predicts nodes from their MIRROR, so the mirror must describe each node's state
+ * at that node's own time.  A host lazy drift advances a node and leaves its mirror behind, and
+ * claims it; the claims are answered here, before every device walk, whatever else has certified
+ * the tree -- O(claims), nothing when there are none.  When the claim record cannot say which nodes
+ * they are (it overflowed, or its fail-safe fired) the full mirror refresh answers instead: the only
+ * sweep that also rewrites nodes already at this time.  Never expected; reported.  Returns nonzero
+ * when not even that succeeded, after requesting the stop: the caller must not walk. */
+static int gpu_grav_answer_node_claims(integertime ti, const char *walk)
+{
+    if(gpu_node_dirty_bring_gravity_current(ti) == 0) {return 0;}
+    static int reported_claim_fallback = 0;
+    if(!reported_claim_fallback) {
+        reported_claim_fallback = 1;
+        printf("%s: task %d: the node claim record could not name the host-drifted nodes; refreshing every node mirror instead (reported once)\n", walk, ThisTask);
+        fflush(stdout);
+    }
+    if(gpu_force_drift_nodes_ex(ti, /*refresh_mirrors_already_current=*/1) == 0) {return 0;}
+    endrun(929702);
+    return 1;
+}
+
+extern "C" int gpu_gravtree_walk_primary(int *host_candidates_left)
 {
     GIZMO_GPU_ENSURE_ALL_FRESH();
-    if(Ewald_iter > 0) {return 0;}
-
     int num_active_total = (int) ActiveParticleList.size();
+    /* Cleared before any early return, so the shape reported for THIS call is this call's: a
+     * host-routed or empty call reports 0/0 rather than whatever the previous device call ran.
+     * The give-up tally is cleared with it and for the same reason -- it was cleared only where
+     * the engine runs, so a host-routed step re-reported, and re-reduced, the previous device
+     * call's counts against gpu_gravtree.h's promise that they read zero on such a call. */
+    {struct gpu_grav_packet_shape_t cleared = {GRAV_PACKET_MODE_NONE, 0, 0, 0, 0, 0, 0, -1, -1, 0, -1}; g_packet_shape = cleared;}
+    for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = 0;}
+    /* How many candidates this walk leaves to the host loop: every active until this walk has
+     * selected and taken some. The host loop sizes its per-thread packet workspace from it. */
+    if(host_candidates_left) {*host_candidates_left = (num_active_total > 0) ? num_active_total : 0;}
+    if(Ewald_iter > 0) {return 0;}
     if(num_active_total <= 0) {return 0;}
 
-    /* The CPU walk (forcetree.cc) JIT-drifts particles and nodes whose
-     * Ti_current is stale, at the point of encounter in the walk. Without
-     * this, inactive particles (outside the currently active timebin) hold
-     * stale positions since GIZMO only drifts active bins per sync-point
-     * (run.cc:629) and only rebuilds the tree occasionally. The GPU walk
-     * cannot call these host-only helpers from inside the Kokkos kernel,
-     * so we apply the drift once up-front here: drift all particles, then
-     * drift all nodes whose Ti_current lags All.Ti_Current.  Phase 7.a:
-     * the node drift loop is now a single GPU kernel that mutates UVM
-     * Nodes/Extnodes AND the SoA mirror in one pass — no host loop, no
-     * AoS->SoA reseed afterwards.  Cost is O(active drifted nodes) with
-     * GPU parallelism over Numnodestree (early-out when Ti_current matches). */
-    /* Phase 7+ sub-bucket timing — env-gated; no-op when GIZMO_VERBOSE_DIAG off. */
-    double t_grv_start = my_second();
-    /* Codex 2026-05-12 v2 (post-dbg27): host-side wrapper in GPU TU must
-     * use the out-of-line host accessor `gizmo_host_ti_current()` (defined
-     * in core/predict.cc). Retained as belt-and-suspenders documentation
-     * of host-snapshot intent for this call site; under 93897f62 the
-     * device-pass redirect is gated so direct host reads are also correct. */
+    /* The CPU walk (forcetree.cc) drifts a particle or a node whose Ti_current is stale at the
+     * moment it opens it. This walk drifts nothing: the targets are the active set, drifted here
+     * before the routing decision so that the candidacy test and both routes read current
+     * targets, and every source it reaches -- particle or node -- is read as it stands at the walk
+     * time, predicted there without being written back (gpu_grav_particle_source_at,
+     * gpu_grav_node_motion_at). */
+    /* Host-side wrapper in the GPU TU must use the out-of-line host accessor
+     * `gizmo_host_ti_current()` (defined in core/predict.cc) rather than a
+     * bare All.Ti_Current read, so the host-snapshot intent at this call
+     * site stays correct even when the device-pass redirect is active. */
     integertime ti_curr_host = gizmo_host_ti_current();
-    move_particles(ti_curr_host); /* drifts all P[], invalidates arena */
-    double t_grv_mp = my_second();
-    /* SoA must exist before the drift kernel — it writes mirror fields. */
+    move_particles(ti_curr_host); /* drifts the ACTIVE set; every other particle is still at its own Ti_current */
+    /* The SoA must exist before anything below reads or repairs the node mirror. */
     gpu_gravity_tree_acquire(MaxNodes + 1, Nodes_base, Extnodes_base);
-    if(gpu_force_drift_nodes(ti_curr_host) != 0) {
-        endrun(929702);
-        return 1;   /* soft bad-stop: skip walk on un-drifted nodes (idx_host not yet alloc'd); drains at next poll */
-    }
-    double t_grv_drift_nodes = my_second();
 
+    /* Select the particles this walk will actually cover BEFORE any device work: a step that
+     * turns out to walk nothing, or that is small enough to be cheaper on the host, must not pay
+     * for it.  The selection reads only particle state (ActiveParticleList, ProcessedFlag and the
+     * candidacy predicate), all of which move_particles above has already brought to
+     * ti_curr_host. */
     int *idx_host = (int *) mymalloc("gpu_grav_idx", num_active_total * sizeof(int));
     int num_active = 0;
     for(int a = 0; a < num_active_total; a++) {
         int i = ActiveParticleList[a];
         if(ProcessedFlag[i]) {continue;}
-#ifdef ADAPTIVE_TREEFORCE_UPDATE
-        /* Phase 5: exclude particles whose cached GravAccel+Jerk will be
-         * extrapolated in the CPU post-loop (gravtree.cc:512-520).  The
-         * CPU primary walk's line 733 check also skips these, so leaving
-         * ProcessedFlag unset here is correct. */
-        if(!needs_new_treeforce(i)) {continue;}
-#endif
+        /* SSOT pre-walk candidacy (Mass>0 + Hermite eligibility + needs_new_treeforce):
+         * the GPU pre-pass must use the same candidate set as the CPU primary walk +
+         * finalization, or it leaves a non-candidate's GravAccel fresh-written but raw.
+         * ProcessedFlag is intentionally left unset on a candidacy skip here (matches
+         * the CPU primary walk: a cached/extrapolated particle is finalized later). */
+        if(!gravity_treewalk_candidate_prewalk(i, a)) {continue;}
         idx_host[num_active++] = i;
     }
+    if(host_candidates_left) {*host_candidates_left = num_active;}
     if(num_active <= 0) {myfree(idx_host); return 0;}
-    double t_grv_active_list = my_second();
 
-    /* Acquire Phase 1 arena (P_dev + CellP_dev in SharedSpace) */
+    /* Few enough candidates that the host walk is the cheaper route (gravity_walk_route_to_host).
+     * Returning with ProcessedFlag untouched leaves every candidate to the host loop in gravtree.cc. */
+    if(gravity_walk_route_to_host(num_active)) {myfree(idx_host); return 0;}
+
+    /* Acquire the arena (P_dev + CellP_dev in SharedSpace) */
     gpu_particles_arena_set_site("gpu_gravtree_walk_primary");
     gpu_particles_arena_acquire(NumPart, P, CellP);
     struct particle_data    *P_dev    = gpu_particles_arena_P();
     struct gas_cell_data    *CellP_dev = gpu_particles_arena_CellP();
-    double t_grv_arena = my_second();
 
     int min_nodes = MaxNodes + 1;
     gpu_gravity_tree_acquire(min_nodes, Nodes_base, Extnodes_base);
-    /* Phase 6.8e: soa->nextnode_aux aliases UVM Nextnode[] (set by
+    /* soa->nextnode_aux aliases UVM Nextnode[] (set by
      * force_treeallocate); no per-walk memcpy needed. */
     struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
     /* CellP is legitimately NULL on a gas-free (DM-only) problem (TotN_gas==0).
@@ -1185,27 +2775,122 @@ extern "C" int gpu_gravtree_walk_primary(void)
         return 1;
     }
 
-    /* ------------------------------------------------------------------ *
-     * Phase 2: pre-compute per-particle gravity source inputs on the CPU.  *
-     * rt_get_source_luminosity / sink_lum_bol / cr_get_source_injection_rate*
-     * are not device-callable, so the gated physics lives once in the       *
-     * shared host helper gravtree_fill_particle_source_inputs() and is       *
-     * amortised to a single host pass before the GPU kernel launch.          *
-     * ------------------------------------------------------------------  */
+    int treeBase = All.TreeNodeIndexBase;
+    int treeParticleSlots_snap = All.TreeParticleSlots;
+    int maxNodes_snap = MaxNodes;
+    int maxForeignNodes_snap = MaxForeignNodes;    /* LET */
+    const struct gpu_gravity_tree_soa_t soa_snap = *soa;
+#ifdef GRAVITY_HYBRID_OPENING_CRIT
+    /* host-evaluate the first-step predicate once; captured by value into the device walk */
+    int is_first_step_snap = (All.Ti_Current == 0 && RestartFlag != 1);
+#endif
+
+#ifdef PMGRID
+    double rcut_snap     = All.Rcut[0];
+    double rcut2_snap    = rcut_snap * rcut_snap;
+    double asmthfac_snap = 0.5 / All.Asmth[0] * (GIZMO_GPU_GRAVTREE_NTAB / 3.0);
+    /* shortrange_table is a host global (forcetree.cc); the SharedSpace mirror the
+     * kernel reads is seeded once per run, not per call. */
+    if(gpu_shortrange_tables_acquire() != 0) {
+        myfree(idx_host);
+        return 1;
+    }
+#endif
+    /* read-only PM short-range config captured by value into the device walk (empty when
+     * !PMGRID; per-target PLACEHIGHRESREGION override happens inside the walk on its copy). */
+    grav_pm_shortrange_t pm_snap{};
+#ifdef PMGRID
+    pm_snap.rcut = rcut_snap; pm_snap.rcut2 = rcut2_snap; pm_snap.asmthfac = asmthfac_snap;
+    pm_snap.shortrange_tab = g_d_shortrange_tab;
+#ifdef EVALPOTENTIAL
+    pm_snap.shortrange_pot_tab = g_d_shortrange_pot_tab;
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    pm_snap.shortrange_tidal_tab = g_d_shortrange_tidal_tab;
+#endif
+#endif
+
+    /* Scratch arrays for per-target results, carved from a persistent grow-only SharedSpace block */
+    const struct grav_walk_scratch_plan scratch = grav_walk_scratch_plan_for(num_active, 1);
+    char *scratch_block = gpu_grav_walk_scratch_acquire(scratch.bytes);
+    if(!scratch_block) {
+        printf("gpu_gravtree_walk_primary: kokkos_malloc failed\n");
+        endrun(913201);
+        myfree(idx_host);   /* LIFO mymalloc cleanup before drain */
+        return 1;
+    }
+    int          *d_idx    = (int *)          (scratch_block + scratch.idx);
+    int          *d_failed = (int *)          (scratch_block + scratch.failed);
+    Vec3<double> *d_acc    = (Vec3<double> *) (scratch_block + scratch.acc);
+    int          *d_ninter = (int *)          (scratch_block + scratch.ninter);
+    double       *d_pot    = (double *)       (scratch_block + scratch.pot);
+    int          *d_fail_by_reason = (int *) (scratch_block + scratch.fail_by_reason);
+    memcpy(d_idx, idx_host, num_active * sizeof(int));
+    memset(d_failed, 0, num_active * sizeof(int));
+    memset(d_fail_by_reason, 0, GRAV_PACKET_FAIL_REASONS * sizeof(int));
+    for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = 0;}
+
+    /* The tables a prediction reads, refreshed once for the call: every source is read at the walk
+     * time from wherever it stands, and the Hermite source prediction shares them. */
+    struct DriftKickTableView tables_snap;
+    if(drift_kick_table_mirror_refresh(&tu_drift_kick_table_dev, &tables_snap) != 0) {
+        myfree(idx_host);   /* soft bad-stop already requested: no launch without the tables a prediction reads */
+        return 1;
+    }
+    struct gpu_grav_time_fault_t *time_fault = (struct gpu_grav_time_fault_t *) (scratch_block + scratch.time_fault);
+    memset(time_fault, 0, sizeof(struct gpu_grav_time_fault_t));
+
+    gpu_grav_walk_ctx_t ctx{};
+    ctx.treeBase = treeBase; ctx.treeParticleSlots = treeParticleSlots_snap;
+    ctx.maxNodes = maxNodes_snap; ctx.maxForeignNodes = maxForeignNodes_snap;
+    ctx.P_dev = P_dev; ctx.CellP_dev = CellP_dev; ctx.ti = ti_curr_host; ctx.tree_soa = soa_snap;
+    ctx.Extnodes = Extnodes; ctx.tables = tables_snap; ctx.time_fault = time_fault;
+#ifdef GRAVITY_HYBRID_OPENING_CRIT
+    ctx.is_first_step = is_first_step_snap;
+#endif
+    ctx.pm = pm_snap;
+
+    if(gpu_grav_answer_node_claims(ti_curr_host, "gpu_gravtree_walk_primary") != 0) {
+        myfree(idx_host);   /* LIFO mymalloc cleanup before drain */
+        return 1;   /* soft bad-stop: never walk a mirror that could not be brought up to date; drains at next poll */
+    }
+
+
+    /* Per-particle gravity source inputs (RT luminosity / sink bolometric luminosity /
+     * CR injection), evaluated via the shared SSOT helper gravtree_fill_particle_source_
+     * inputs(). Two modes, same physics:
+     *   EAGER: one host pass over all NumPart fills dense SharedSpace arrays the kernel
+     *          reads by particle id.
+     *   LAZY:  no dense arrays and no O(NumPart) pass -- the kernel evaluates the same
+     *          helper on-device at each local particle-open, so the cost scales with the
+     *          active set rather than NumPart.
+     * Selected by the active-count threshold below; the result is identical either way. */
+    bool use_lazy_source = false;
+#if defined(GRAVTREE_SOURCE_LAZY_SUPPORTED) && (defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON))
+    /* Use lazy when the step touches few particles -- either an absolute count or a small
+     * fraction of the local pool. Hard-coded (no env var, no parameter). */
+    {
+        const long   GRAVTREE_SOURCE_LAZY_CAP  = 256;
+        const double GRAVTREE_SOURCE_LAZY_FRAC = 0.01;
+        use_lazy_source = ((long)num_active <= GRAVTREE_SOURCE_LAZY_CAP) ||
+                          ((double)num_active < GRAVTREE_SOURCE_LAZY_FRAC * (double)NumPart);
+    }
+#endif
+
 #ifdef RT_USE_GRAVTREE
     MyFloat *d_src_lum = NULL;
 #ifdef CHIMES_STELLAR_FLUXES
     double *d_src_lum_G0 = NULL, *d_src_lum_ion = NULL;
 #endif
-    {
+    if(!use_lazy_source) {
         long sz = (long)NumPart * N_RT_FREQ_BINS * sizeof(MyFloat);
-        d_src_lum = (MyFloat *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(sz);
+        d_src_lum = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
         if(!d_src_lum) {printf("gpu_gravtree_walk_primary: d_src_lum alloc failed\n"); endrun(913202); myfree(idx_host); return 1;}
         memset(d_src_lum, 0, sz);
 #ifdef CHIMES_STELLAR_FLUXES
         long szc = (long)NumPart * CHIMES_LOCAL_UV_NBINS * sizeof(double);
-        d_src_lum_G0  = (double *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(szc);
-        d_src_lum_ion = (double *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(szc);
+        d_src_lum_G0  = (double *) gizmo_gpu_alloc_shared(szc, "gravity_walk");
+        d_src_lum_ion = (double *) gizmo_gpu_alloc_shared(szc, "gravity_walk");
         if(!d_src_lum_G0 || !d_src_lum_ion) {printf("gpu_gravtree_walk_primary: CHIMES lum alloc failed\n"); endrun(913203); myfree(idx_host); return 1;}
         memset(d_src_lum_G0,  0, szc);
         memset(d_src_lum_ion, 0, szc);
@@ -1216,11 +2901,11 @@ extern "C" int gpu_gravtree_walk_primary(void)
 #ifdef SINK_PHOTONMOMENTUM
     MyFloat       *d_bh_lum   = NULL;
     Vec3<MyFloat> *d_bh_angle = NULL;
-    {
+    if(!use_lazy_source) {
         long sz_lum  = (long)NumPart * sizeof(MyFloat);
         long sz_ang  = (long)NumPart * sizeof(Vec3<MyFloat>);
-        d_bh_lum   = (MyFloat *)       Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(sz_lum);
-        d_bh_angle = (Vec3<MyFloat> *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(sz_ang);
+        d_bh_lum   = (MyFloat *)       gizmo_gpu_alloc_shared(sz_lum, "gravity_walk");
+        d_bh_angle = (Vec3<MyFloat> *) gizmo_gpu_alloc_shared(sz_ang, "gravity_walk");
         if(!d_bh_lum || !d_bh_angle) {printf("gpu_gravtree_walk_primary: bh_lum alloc failed\n"); endrun(913210); myfree(idx_host); return 1;}
         memset(d_bh_lum,   0, sz_lum);
         memset(d_bh_angle, 0, sz_ang);
@@ -1229,24 +2914,29 @@ extern "C" int gpu_gravtree_walk_primary(void)
 
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
     MyFloat *d_cr_inject = NULL;
+    /* per-step CR-age scalar: needed by the walk's CR gate in BOTH modes (cr_active_gate
+     * + grav_cr_lebron_accumulate), so it is computed unconditionally, NOT inside the
+     * eager-only dense-array block. Lazy skips only the d_cr_inject ARRAY. */
     double   t_max_cr    = 0.0;
-    {
+    if(All.Time > All.TimeBegin) {
+        double t_gyr = evaluate_time_since_t_initial_in_Gyr(All.TimeBegin);
+        if(t_gyr > 1.0) {t_gyr = 1.0;}
+        t_max_cr = t_gyr / UNIT_TIME_IN_GYR;     /* per-step scalar; computed once, not per-particle */
+    }
+    if(!use_lazy_source) {
         long sz = (long)NumPart * sizeof(MyFloat);
-        d_cr_inject = (MyFloat *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(sz);
+        d_cr_inject = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
         if(!d_cr_inject) {printf("gpu_gravtree_walk_primary: cr_inject alloc failed\n"); endrun(913211); myfree(idx_host); return 1;}
         memset(d_cr_inject, 0, sz);
-        if(All.Time > All.TimeBegin) {
-            double t_gyr = evaluate_time_since_t_initial_in_Gyr(All.TimeBegin);
-            if(t_gyr > 1.0) {t_gyr = 1.0;}
-            t_max_cr = t_gyr / UNIT_TIME_IN_GYR;     /* per-step scalar; computed once, not per-particle */
-        }
     }
 #endif /* COSMIC_RAY_SUBGRID_LEBRON */
 
-    /* Single host pass: gated physics in the shared SSOT helper, then copy ONLY
-     * the active entries into this venue's SharedSpace arrays (already bulk-zeroed
-     * above), matching the legacy per-section write pattern. */
+    /* EAGER only: single host pass over all NumPart, gated physics in the shared SSOT
+     * helper, copying ONLY active entries into the bulk-zeroed SharedSpace arrays. In
+     * LAZY mode this whole O(NumPart) pass is skipped -- the kernel evaluates the same
+     * helper on-device at each local particle-open instead. */
 #if defined(RT_USE_GRAVTREE) || defined(SINK_PHOTONMOMENTUM) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+    if(!use_lazy_source)
     for(int p = 0; p < NumPart; p++) {
         struct gravtree_source_inputs_t in;
         gravtree_fill_particle_source_inputs(p, P, CellP, &in);
@@ -1293,62 +2983,29 @@ extern "C" int gpu_gravtree_walk_primary(void)
     cr_data_snap.t_max_cr  = t_max_cr;
 #endif /* COSMIC_RAY_SUBGRID_LEBRON */
 
-    double t_grv_precompute = my_second();
-    /* Scratch arrays for per-target results */
-    int *d_idx    = (int *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(int));
-    int *d_failed = (int *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(int));
-    Vec3<double> *d_acc = (Vec3<double> *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(Vec3<double>));
-    int *d_ninter = (int *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(int));
-    double *d_pot = (double *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(double));
-    int *d_foreign = (int *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(int));  /* Phase 9.3 diag */
-    if(!d_idx || !d_failed || !d_acc || !d_ninter || !d_pot || !d_foreign) {
-        printf("gpu_gravtree_walk_primary: kokkos_malloc failed\n");
-        endrun(913201);
-        myfree(idx_host);   /* LIFO mymalloc cleanup before drain */
-        return 1;
-    }
-    memcpy(d_idx, idx_host, num_active * sizeof(int));
-    memset(d_failed, 0, num_active * sizeof(int));
+    /* Release the optional per-call payload buffers. Defined once so the early
+     * returns below and the normal exit path cannot drift apart: endrun() only
+     * requests a controlled stop and returns, so a return that skips these
+     * leaks device memory on every call until the stop is polled -- precisely
+     * when device memory is already short. */
+    auto release_payload_buffers = [&]() {
+#ifdef RT_USE_GRAVTREE
+#ifdef CHIMES_STELLAR_FLUXES
+        if(d_src_lum_ion) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_src_lum_ion); d_src_lum_ion = NULL;}
+        if(d_src_lum_G0)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_src_lum_G0);  d_src_lum_G0  = NULL;}
+#endif
+        if(d_src_lum) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_src_lum); d_src_lum = NULL;}
+#endif
+#ifdef SINK_PHOTONMOMENTUM
+        if(d_bh_angle) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_bh_angle); d_bh_angle = NULL;}
+        if(d_bh_lum)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_bh_lum);   d_bh_lum   = NULL;}
+#endif
+#ifdef COSMIC_RAY_SUBGRID_LEBRON
+        if(d_cr_inject){Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_cr_inject); d_cr_inject = NULL;}
+#endif
+    };
 
-    int maxPart = All.MaxPart;
-    int maxNodes_snap = MaxNodes;
-    int maxForeignNodes_snap = MaxForeignNodes;    /* Phase 9 LET */
-    const struct gpu_gravity_tree_soa_t soa_snap = *soa;
-#ifdef GRAVITY_HYBRID_OPENING_CRIT
-    /* host-evaluate the first-step predicate once; captured by value into the device walk */
-    int is_first_step_snap = (All.Ti_Current == 0 && RestartFlag != 1);
-#endif
 
-#ifdef PMGRID
-    double rcut_snap     = All.Rcut[0];
-    double rcut2_snap    = rcut_snap * rcut_snap;
-    double asmthfac_snap = 0.5 / All.Asmth[0] * (GIZMO_GPU_GRAVTREE_NTAB / 3.0);
-    /* shortrange_table is a host global (forcetree.cc); copy to SharedSpace so
-     * the CUDA kernel can read it from device code. */
-    float *d_st  = (float *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(GIZMO_GPU_GRAVTREE_NTAB * sizeof(float));
-    float *d_sp  = (float *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(GIZMO_GPU_GRAVTREE_NTAB * sizeof(float));
-    if(!d_st || !d_sp) {printf("gpu_gravtree_walk_primary: shortrange table alloc failed\n"); endrun(913205); myfree(idx_host); return 1;}
-    memcpy(d_st, shortrange_table,           GIZMO_GPU_GRAVTREE_NTAB * sizeof(float));
-    memcpy(d_sp, shortrange_table_potential, GIZMO_GPU_GRAVTREE_NTAB * sizeof(float));
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-    float *d_stid = (float *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(GIZMO_GPU_GRAVTREE_NTAB * sizeof(float));
-    if(!d_stid) {printf("gpu_gravtree_walk_primary: shortrange tidal table alloc failed\n"); endrun(913206); myfree(idx_host); return 1;}
-    memcpy(d_stid, shortrange_table_tidal, GIZMO_GPU_GRAVTREE_NTAB * sizeof(float));
-#endif
-#endif
-    /* read-only PM short-range config captured by value into the device walk (empty when
-     * !PMGRID; per-target PLACEHIGHRESREGION override happens inside the walk on its copy). */
-    grav_pm_shortrange_t pm_snap{};
-#ifdef PMGRID
-    pm_snap.rcut = rcut_snap; pm_snap.rcut2 = rcut2_snap; pm_snap.asmthfac = asmthfac_snap;
-    pm_snap.shortrange_tab = d_st;
-#ifdef EVALPOTENTIAL
-    pm_snap.shortrange_pot_tab = d_sp;
-#endif
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-    pm_snap.shortrange_tidal_tab = d_stid;
-#endif
-#endif
 
 #ifdef RT_USE_GRAVTREE
     const struct gpu_rt_walk_data_t rt_data_dev = rt_data_snap;
@@ -1370,69 +3027,117 @@ extern "C" int gpu_gravtree_walk_primary(void)
     if(gpu_ewald_acquire_pot_data(&ewald_pot_snap) != 0) {
         printf("gpu_gravtree_walk_primary: Ewald potential-correction table unavailable; EVALPOTENTIAL periodic build requires it\n");
         endrun(913212);
+        release_payload_buffers();
         myfree(idx_host);   /* LIFO mymalloc cleanup; do not launch the walk with the term disabled */
         return 1;
     }
 #endif
     const struct gpu_ewald_pot_data_t ewald_pot_dev = ewald_pot_snap;
 
-    /* C1 invariant guard: reset the per-walk counters. */
-    g_inv_fleaf_routed = g_inv_fterm_aggregate = 0;
-
-    double t_grv_pre_kernel = my_second();
-    Kokkos::parallel_for("gravtree_walk_primary", num_active, KOKKOS_LAMBDA(int a) {
-        int target = d_idx[a];
-        Vec3<double> acc;
-        int ninter;
-        double pot;
-        int nforeign;
-        int ok = gpu_gravtree_walk_one(target, maxPart, maxNodes_snap, maxForeignNodes_snap,
-                                        P_dev, CellP_dev, &soa_snap,
-#ifdef GRAVITY_HYBRID_OPENING_CRIT
-                                        is_first_step_snap,
+#ifdef HERMITE_INTEGRATION
+    struct gpu_hermite_walk_data_t hermite_dev;
+    hermite_dev.state = HermiteWalk;
+#ifdef HERMITE_FOREIGN_SOURCE_TABLE
+    hermite_dev.ghost = HermiteGhostTab;
+    hermite_dev.n_ghost = NHermiteGhost;
+    hermite_dev.foreign_leaf_id = ForeignLeafID;
 #endif
-                                        pm_snap,
+#endif
+
+    /* Invariant guard: reset the per-walk counter and deduplicated shortfall set. */
+    gpu_grav_reset_shortfall_nodes();
+
+    /* The rest of the context: the source payload arrays and the Hermite and Ewald state.  The
+     * pointers it holds are SharedSpace / captured-snapshot addresses valid for the launch. */
 #ifdef RT_USE_GRAVTREE
-                                        &rt_data_dev,
+    ctx.rt_data = rt_data_dev;
 #endif
 #ifdef SINK_PHOTONMOMENTUM
-                                        &sink_data_dev,
+    ctx.sink_data = sink_data_dev;
 #endif
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
-                                        &cr_data_dev,
+    ctx.cr_data = cr_data_dev;
 #endif
-                                        &ewald_pot_dev,
-                                        acc, ninter, pot, nforeign);
-        if(ok) {
-            d_acc[a] = acc;
-            d_ninter[a] = ninter;
-            d_pot[a] = pot;
-            d_foreign[a] = nforeign;
-            d_failed[a] = 0;
-        } else {
-            d_failed[a] = 1;
+    ctx.use_lazy_source = use_lazy_source;
+#ifdef HERMITE_INTEGRATION
+    ctx.hermite = hermite_dev;
+#endif
+    ctx.ewald_pot = ewald_pot_dev;
+
+    /* Choose the device schedule for this call. The engine takes the call only when this rank has
+     * so few targets that giving each one a lane would leave most of the device idle; otherwise
+     * this returns nonzero and the ordinary single-target walk below takes every candidate, which
+     * is exactly what this code did before the cooperative walk existed.
+     *
+     * ⛔ Neither branch is a routing decision. The host/device question was settled before this
+     * point and is not reopened here: both of these run on the device. */
+    int walked_as_packets = (gpu_gravtree_walk_packets(ctx, d_idx, num_active, d_acc, d_ninter, d_pot, d_failed,
+                                                       d_fail_by_reason) == 0);
+    if(walked_as_packets) {
+        /* The launcher has waited on the kernel, so the tally is complete and in shared space. */
+        for(int r = 0; r < GRAV_PACKET_FAIL_REASONS; r++) {g_packet_fail[r] = (long long) d_fail_by_reason[r];}
+    } else {
+        /* Say so in the artifact rather than leaving the record empty: "the ordinary schedule ran"
+           and "no device walk ran" are different facts and a pricing arm has to tell them apart. */
+        g_packet_shape.mode = GRAV_PACKET_MODE_FLAT;
+    }
+    /* The single-target walk: every candidate when the engine did not run, otherwise only the
+     * members of packets that failed. A packet fails as a whole when any member meets a
+     * pseudo-particle, so its other members are walked here exactly as the flat route would
+     * have walked them, and only a target that meets the pseudo-particle itself is left to the
+     * host loop -- the same targets the flat route leaves it. */
+    {
+        const int only_failed = walked_as_packets;
+        /* On a device, when the build has pair-optional sums, the walk runs as teams so each lane's
+           pair-optional sums sit in team scratch; on a host backend, or with nothing in that group, the
+           range launch is the walk. The team size and its scratch go into the shape record, so an arm
+           can tell which form ran (T=0: the range form). */
+        int flat_team = 0, flat_team_max = -1; long long flat_team_scratch = 0;
+#ifdef GRAV_PAIR_HAS_OPTIONAL_ACC
+        if(!gizmo_gpu_default_space_is_host()) {
+            flat_team = gpu_gravtree_walk_flat_teams(ctx, d_idx, num_active, only_failed, d_acc, d_ninter, d_pot, d_failed, flat_team_max);
+            flat_team_scratch = (long long) GRAV_FLAT_TEAM_SIZE * (long long) sizeof(grav_pair_optional_acc_t);
         }
-    });
-    Kokkos::fence();
-    gizmo_gpu_check_last_error("gravtree_walk_primary", num_active);
-    /* C1 permanent invariant guard.  The routed count is informational (env-gated) -- it is the C1
-     * success signal alongside the np2-np1 force-ledger collapse.  An untagged predicate-OPEN foreign
-     * terminal is an unopenable aggregate that would silently downgrade leaf-sensitive physics to a
-     * multipole; until C2/owner-continuation exists this hard-surfaces as a controlled stop. */
-    if(getenv("GIZMO_GRAV_INVARIANT")) {
-        printf("[INV rank=%d] foreign-leaf routed=%lld | aggregate forced-accept (ILLEGAL)=%lld\n",
-               ThisTask, g_inv_fleaf_routed, g_inv_fterm_aggregate);
-        fflush(stdout);
+#endif
+        if(!walked_as_packets) {
+            g_packet_shape.team = flat_team;
+            g_packet_shape.team_max = flat_team_max;
+            g_packet_shape.scratch_bytes = flat_team_scratch;
+        }
+        if(flat_team == 0) {
+        /* Dynamic schedule, one target per iteration: per-target walk cost varies by orders of magnitude between dense and
+           sparse regions (more so for the targets left after the packet walk), so on the OpenMP backend a static split of
+           Peano-ordered targets leaves most threads waiting on the ones holding dense blocks. Chunk 1 also keeps every thread
+           busy at small num_active, and is what nvc++ builds get whatever chunk is set (Kokkos omits the chunk from the
+           pragma there). The CUDA and HIP backends ignore both the schedule and the chunk. */
+        Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>> walk_policy(0, num_active, Kokkos::ChunkSize(1));
+        Kokkos::parallel_for("gravtree_walk_primary", walk_policy, KOKKOS_LAMBDA(int a) {
+            if(only_failed && !d_failed[a]) {return;}
+            int target = d_idx[a];
+            Vec3<double> acc;
+            int ninter;
+            double pot;
+            grav_pair_optional_acc_t pair;
+            int ok = gpu_gravtree_walk_one(ctx, target, pair, acc, ninter, pot);
+            if(ok == 1) {
+                d_acc[a] = acc;
+                d_ninter[a] = ninter;
+                d_pot[a] = pot;
+                d_failed[a] = 0;
+            } else {
+                d_failed[a] = 1;   /* met a pseudo-particle */
+            }
+        });
+        Kokkos::fence();
+        gizmo_gpu_check_last_error("gravtree_walk_primary", num_active);
+        }
     }
-    if(g_inv_fterm_aggregate > 0) {
-        printf("[GRAV-INVARIANT VIOLATION rank=%d] %lld predicate-OPEN foreign-terminal nodes accepted "
-               "as multipoles but NOT tagged real leaves (unopenable aggregates in leaf-sensitive "
-               "support) -- silently downgrades adaptive-softening/zeta physics; C2/owner-continuation "
-               "required. Stopping.\n", ThisTask, g_inv_fterm_aggregate);
-        fflush(stdout);
-        endrun(90000087);
-    }
-    double t_grv_post_kernel = my_second();
+    gpu_grav_report_time_fault("gpu_gravtree_walk_primary", time_fault, ti_curr_host, 913213);
+    /* Import-completeness record.  A foreign node the sender shipped as a childless multipole, which
+     * this walk's predicate now wants to descend, means the import no longer covers what the walk
+     * asks of it.  Counted in the kernel and folded into the shared ledger here; gravity_tree()
+     * reduces it across ranks and decides collectively whether to rebuild and redo, or stop. */
+    gpu_grav_flush_shortfall_nodes();
 
     /* Scatter successes back to host; copy RT CellP fields from device mirror */
     int nsucceeded = 0;
@@ -1497,7 +3202,7 @@ extern "C" int gpu_gravtree_walk_primary(void)
             }
 #endif
 
-            /* Phase 5: tidal tensor + GravJerk scatter-back (ATFU/jerk path). */
+            /* Tidal tensor + GravJerk scatter-back (ATFU/jerk path). */
 #ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
             P[i].tidal_tensorps = P_dev[i].tidal_tensorps;
 #endif
@@ -1521,7 +3226,7 @@ extern "C" int gpu_gravtree_walk_primary(void)
 #endif
 #endif
 
-            /* Phase 2-B: sink-distance / single-star timestepping scatter-back */
+            /* Sink-distance / single-star timestepping scatter-back */
 #ifdef SINK_CALC_DISTANCES
             P[i].Min_Distance_to_Sink = P_dev[i].Min_Distance_to_Sink;
             P[i].Min_xyz_to_Sink      = P_dev[i].Min_xyz_to_Sink;
@@ -1545,105 +3250,37 @@ extern "C" int gpu_gravtree_walk_primary(void)
 
             ProcessedFlag[i] = 1;
             costtotal_added += d_ninter[a];
-            if(TakeLevel >= 0) {P[i].GravCost[TakeLevel] = d_ninter[a];}
+            gravity_record_walk_work(i, d_ninter[a]);
 
-            /* Round-3c arena mirror-update collapsed: under UVM-canonical
-             * (commit 0d9e74b4) P_dev = arena_P aliases host P[], so the
-             * struct copy P_dev[i] = P[i] is self-assignment. */
+            /* No arena mirror-update here: under UVM-canonical
+             * P_dev = arena_P aliases host P[], so the
+             * struct copy P_dev[i] = P[i] would be self-assignment. */
 
             nsucceeded++;
         }
     }
     Costtotal += costtotal_added;
 
-    /* Phase 9.3 diagnostic: print GPU walk summary + first 10 particles for LET vs no-LET comparison */
-    if(ThisTask == 0 && gizmo_verbose_diag()) {
-        long long tot_foreign = 0;
-        for(int a = 0; a < num_active; a++) { if(!d_failed[a]) tot_foreign += d_foreign[a]; }
-        printf("GPU_WALK_SUMMARY[t=0 LET=%d]: nsucceeded=%d/%d total_ninter=%.0f total_foreign=%lld avg_ninter=%.1f maxForeignNodes=%d Numforeignnodes=%d\n",
-               (maxForeignNodes_snap > 0) ? 1 : 0, nsucceeded, num_active, costtotal_added,
-               tot_foreign, (nsucceeded > 0) ? costtotal_added / nsucceeded : 0.0,
-               maxForeignNodes_snap, Numforeignnodes);
-        int nprinted = 0;
-        for(int a = 0; a < num_active && nprinted < 10; a++) {
-            int i = d_idx[a];
-            if(!d_failed[a]) {
-                Vec3<double> av = d_acc[a];
-                double amag = sqrt(av[0]*av[0] + av[1]*av[1] + av[2]*av[2]);
-                printf("GPU_WALK_PART[t=0 a=%d ID=%llu]: |acc|=%.8g acc=(%.6g,%.6g,%.6g) ninter=%d foreign=%d\n",
-                       i, (unsigned long long)P[i].ID, amag, av[0], av[1], av[2], d_ninter[a], d_foreign[a]);
-                nprinted++;
-            }
-        }
-        fflush(stdout);
-    }
-
-    /* Phase 8a Round 3c: replace invalidate with mark_clean. Per-active-i
+    /* mark_clean (not invalidate): the per-active-i
      * P_dev[i]=P[i] mirror in the scatter loop above keeps arena coherent
      * for the touched indices; untouched i's were unchanged from acquire-time
      * (kernel output went to d_* buffers, not arena). Verified safe with
      * GIZMO_GPU_ARENA_DEBUG=1. */
     gpu_particles_arena_mark_clean_after_scatter("gpu_gravtree_walk_primary");
-    /* No SoA invalidate: the next force_treebuild fully repopulates the SoA
-     * via the build pipeline; the next pre-walk drift mutates only the
-     * stale-Ti_current nodes via gpu_force_drift_nodes (UVM AoS + SoA in one
-     * kernel).  No host-side reseed scaffolding remains. */
+    /* No SoA invalidate: the walk wrote nothing to the tree, and the next force_treebuild fully
+     * repopulates the SoA via the build pipeline. */
 
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_foreign);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_pot);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_ninter);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_acc);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_failed);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_idx);
-
-#ifdef RT_USE_GRAVTREE
-#ifdef CHIMES_STELLAR_FLUXES
-    if(d_src_lum_ion) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_src_lum_ion);}
-    if(d_src_lum_G0)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_src_lum_G0);}
-#endif
-    if(d_src_lum) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_src_lum);}
-#endif
-#ifdef SINK_PHOTONMOMENTUM
-    if(d_bh_angle) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_bh_angle);}
-    if(d_bh_lum)   {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_bh_lum);}
-#endif
-#ifdef COSMIC_RAY_SUBGRID_LEBRON
-    if(d_cr_inject){Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_cr_inject);}
-#endif
-#ifdef PMGRID
-#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_stid);
-#endif
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_sp);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_st);
-#endif
-
+    release_payload_buffers();
     myfree(idx_host);
 
-    /* Phase 7+ sub-buckets — env-gated; no-op when GIZMO_VERBOSE_DIAG off.
-     * Codex flagged grav_tree_walk=2.07s as suspiciously similar to other
-     * full-NumPart taxes; this breakdown isolates which is to blame. */
-    {
-        double t_grv_done = my_second();
-        gizmo_step_phase_record("grav_move_particles",  timediff(t_grv_start,        t_grv_mp));
-        gizmo_step_phase_record("grav_drift_nodes",     timediff(t_grv_mp,           t_grv_drift_nodes));
-        gizmo_step_phase_record("grav_active_list",     timediff(t_grv_drift_nodes,  t_grv_active_list));
-        gizmo_step_phase_record("grav_arena_acquire",   timediff(t_grv_active_list,  t_grv_arena));
-        gizmo_step_phase_record("grav_full_precompute", timediff(t_grv_arena,        t_grv_precompute));
-        gizmo_step_phase_record("grav_scratch_alloc",   timediff(t_grv_precompute,   t_grv_pre_kernel));
-        gizmo_step_phase_record("grav_kernel",          timediff(t_grv_pre_kernel,   t_grv_post_kernel));
-        gizmo_step_phase_record("grav_postwalk",        timediff(t_grv_post_kernel,  t_grv_done));
-        /* Interaction counter from inside the function */
-        gizmo_step_phase_record("grav_num_active_dbl",  (double)num_active);
-    }
-
+    if(host_candidates_left) {*host_candidates_left = num_active - nsucceeded;}
     return nsucceeded;
 }
 
 
 
 /* ========================================================================= *
- * Phase 2-E: GPU Ewald-correction walk (pure-tree periodic gravity).         *
+ * GPU Ewald-correction walk (pure-tree periodic gravity).                   *
  *                                                                            *
  * Mirrors force_treeevaluate_ewald_correction() mode=0 (forcetree.cc:2631).  *
  * Runs as a second pass over active targets when Ewald_iter==1, after the    *
@@ -1673,10 +3310,10 @@ static int gpu_ewald_tables_acquire(void)
     gizmo_get_ewald_tables(&fx, &fy, &fz, &fp, &fi);
     long n  = (long)(GIZMO_EWALD_EN + 1) * (GIZMO_EWALD_EN + 1) * (GIZMO_EWALD_EN + 1);
     long sz = n * sizeof(MyFloat);
-    g_d_fcorrx  = (MyFloat *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(sz);
-    g_d_fcorry  = (MyFloat *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(sz);
-    g_d_fcorrz  = (MyFloat *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(sz);
-    g_d_potcorr = (MyFloat *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(sz);
+    g_d_fcorrx  = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
+    g_d_fcorry  = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
+    g_d_fcorrz  = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
+    g_d_potcorr = (MyFloat *) gizmo_gpu_alloc_shared(sz, "gravity_walk");
     if(!g_d_fcorrx || !g_d_fcorry || !g_d_fcorrz || !g_d_potcorr) {
         printf("gpu_ewald_tables_acquire: kokkos_malloc failed\n");
         endrun(914101);
@@ -1704,12 +3341,15 @@ static int gpu_ewald_acquire_pot_data(struct gpu_ewald_pot_data_t *out)
 #endif
 
 /* Device-side Ewald walk for a single target. Returns 1 on success (acc
- * written), 0 if a pseudo-particle was encountered (defer to CPU). */
+ * written), 0 if a pseudo-particle was encountered (defer to CPU). Every source
+ * is read at the walk time without being drifted, through the same two readers
+ * as the primary walk (position and mass only: the correction needs no more). */
 static KOKKOS_INLINE_FUNCTION int
 gpu_ewald_walk_one(int target,
-                   int maxPart, int maxNodes, int maxForeignNodes,    /* Phase 9 LET */
-                   struct particle_data *P_dev,
-                   const struct gpu_gravity_tree_soa_t *tree_soa,
+                   int treeBase, int treeParticleSlots, int maxNodes, int maxForeignNodes,    /* LET */
+                   struct particle_data *P_dev, struct gas_cell_data *CellP_dev, integertime ti,
+                   const struct gpu_gravity_tree_soa_t *tree_soa, const struct extNODE *ext_nodes,
+                   const struct DriftKickTableView &tables, struct gpu_grav_time_fault_t *time_fault,
 #ifdef GRAVITY_HYBRID_OPENING_CRIT
                    int is_first_step,   /* hybrid opening: relative criterion applies only after step 0 */
 #endif
@@ -1722,37 +3362,64 @@ gpu_ewald_walk_one(int target,
     double aold = errtolforceacc * P_dev[target].OldAcc;
     Vec3<double> acc = {0.0, 0.0, 0.0};
 
-    int no = maxPart; /* root node */
+    int no = treeBase; /* root node */
     while(no >= 0)
     {
-        double mass = 0.0;
+        double mass = 0.0, len_node = 0.0;
         Vec3<double> dr = {0.0, 0.0, 0.0};
         int is_leaf = 0;
         int idx = 0;
-        if(no < maxPart) /* particle leaf */
+        /* What the imported tree allows this walk to do with the node; set once per node, above every
+         * branch that could descend it, exactly as the primary walk does (see let_data.h).  Particle
+         * leaves never reach the branches that read it, so a local node is the right default. */
+        grav_node_kind_t node_kind = GRAV_NODE_LOCAL;
+        if(no >= treeParticleSlots && no < treeBase) {return 0;} /* gap: malformed tree -- defer; the CPU Ewald walk's guard stops loudly */
+        if(no < treeParticleSlots) /* particle leaf */
         {
-            dr[0] = P_dev[no].Pos[0] - pos[0];
-            dr[1] = P_dev[no].Pos[1] - pos[1];
-            dr[2] = P_dev[no].Pos[2] - pos[2];
-            mass  = P_dev[no].Mass;
+            const gpu_grav_particle_now_t motion = gpu_grav_particle_source_at(P_dev, CellP_dev, no, ti, tables, time_fault);
+            dr[0] = motion.pos[0] - pos[0];
+            dr[1] = motion.pos[1] - pos[1];
+            dr[2] = motion.pos[2] - pos[2];
+            mass  = motion.mass;
             is_leaf = 1;
         }
-        else if(no >= maxPart + maxNodes + maxForeignNodes) /* pseudo-particle — defer to CPU (Phase 9: foreign-node range below) */
+        else if(no >= treeBase + maxNodes + maxForeignNodes) /* pseudo-particle — defer to CPU (foreign-node range below) */
         {
             return 0;
         }
         else /* internal node */
         {
-            idx = no - maxPart;
-            /* skip single-particle node (open it to its daughter chain) */
+            idx = no - treeBase;
+            /* The wire tag is the authority on whether this node's children were shipped.  Read it
+             * before either descent below.  Only the tag is needed: the Ewald correction depends on
+             * mass and separation alone, so a foreign leaf carries no identity to restore. */
+            {
+                int in_foreign_n = (no >= treeBase + maxNodes);
+                int fl_tag = 0;
+                if(in_foreign_n && tree_soa->foreign_leaf_tag) {
+                    int fs = idx - maxNodes;
+                    if(fs >= 0 && fs < tree_soa->foreign_leaf_cap) {fl_tag = tree_soa->foreign_leaf_tag[fs];}
+                }
+                node_kind = grav_classify_node(in_foreign_n, fl_tag, tree_soa->nextnode[idx], tree_soa->bitflags[idx]);
+            }
+            /* skip single-particle node (open it to its daughter chain).  A terminal foreign node
+             * holds one particle whose multipole is that particle exactly, and its nextnode is the
+             * continuation past the subtree, so use it where it stands instead. */
             if(!(tree_soa->bitflags[idx] & (1 << BITFLAG_MULTIPLEPARTICLES))) {
-                no = tree_soa->nextnode[idx];
-                continue;
+                if(node_kind == GRAV_NODE_LOCAL || node_kind == GRAV_NODE_FOREIGN_OPENABLE) {
+                    no = tree_soa->nextnode[idx];
+                    continue;
+                }
+            }
+            node_motion_prediction motion;
+            if(gpu_grav_node_motion_at(*tree_soa, ext_nodes, idx, no, ti, tables, motion)) {
+                gpu_grav_note_source_ahead(time_fault, 1, no, tree_soa->node_ti[idx]);
             }
             mass  = tree_soa->mass[idx];
-            dr[0] = tree_soa->s[idx][0] - pos[0];
-            dr[1] = tree_soa->s[idx][1] - pos[1];
-            dr[2] = tree_soa->s[idx][2] - pos[2];
+            dr[0] = motion.s_[0] - pos[0];
+            dr[1] = motion.s_[1] - pos[1];
+            dr[2] = motion.s_[2] - pos[2];
+            len_node = motion.len_;   /* the geometric centre does not move between builds; the length is widened */
         }
 
         /* nearest-image wrap on the displacement (shared SSOT helper) */
@@ -1764,7 +3431,7 @@ gpu_ewald_walk_one(int target,
             /* Opening check + periodic-boundary skip (mirrors forcetree.cc:2769-2842) */
             double r2  = dr[0]*dr[0] + dr[1]*dr[1] + dr[2]*dr[2];
             if(r2 <= 0) r2 = 1e-300;
-            double len = tree_soa->len[idx];
+            double len = len_node;
             int openflag = 0;
             if(errtoltheta) {
                 if(len * len > r2 * errtoltheta * errtoltheta) openflag = 1;
@@ -1786,16 +3453,27 @@ gpu_ewald_walk_one(int target,
                 }
             }
             if(openflag) {
-                /* short-cut: if the node is entirely on one side of the periodic
-                 * boundary along any axis, we can safely skip it without opening */
-                double ux = tree_soa->center[idx][0] - pos[0]; if(ux >  boxhalf) ux -= boxsize; else if(ux < -boxhalf) ux += boxsize;
-                if(((ux < 0) ? -ux : ux) > 0.5*(boxsize - len)) { no = tree_soa->nextnode[idx]; continue; }
-                double uy = tree_soa->center[idx][1] - pos[1]; if(uy >  boxhalf) uy -= boxsize; else if(uy < -boxhalf) uy += boxsize;
-                if(((uy < 0) ? -uy : uy) > 0.5*(boxsize - len)) { no = tree_soa->nextnode[idx]; continue; }
-                double uz = tree_soa->center[idx][2] - pos[2]; if(uz >  boxhalf) uz -= boxsize; else if(uz < -boxhalf) uz += boxsize;
-                if(((uz < 0) ? -uz : uz) > 0.5*(boxsize - len)) { no = tree_soa->nextnode[idx]; continue; }
-                /* cell too large → must refine */
-                if(len > 0.20 * boxsize) { no = tree_soa->nextnode[idx]; continue; }
+                /* The multipole may still stand in for the whole node, but only if the node lies
+                 * wholly on one side of every periodic boundary -- otherwise its daughters map to
+                 * different nearest images -- and only if it is small compared with the box. */
+                int must_refine = 0;
+                for(int kdim = 0; kdim < 3 && !must_refine; kdim++) {
+                    double uk = tree_soa->center[idx][kdim] - pos[kdim];
+                    if(uk >  boxhalf) {uk -= boxsize;} else if(uk < -boxhalf) {uk += boxsize;}
+                    if(((uk < 0) ? -uk : uk) > 0.5*(boxsize - len)) { must_refine = 1; }
+                }
+                if(!must_refine && len > 0.20 * boxsize) { must_refine = 1; }  /* cell too large */
+                if(must_refine) {
+                    /* Only a node shipped with its children can be resolved below.  A foreign leaf is
+                     * a single particle, so refining it would change nothing.  A truncated aggregate
+                     * is neither: counted on device, reported once by the host after the walk. */
+                    if(!grav_node_is_terminal(node_kind)) { no = tree_soa->nextnode[idx]; continue; }
+                    if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED || node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {
+                        Kokkos::atomic_add(&g_inv_fterm_aggregate, 1LL);
+                        if(node_kind == GRAV_NODE_FOREIGN_TRUNCATED) {gpu_grav_record_shortfall_node(no);}
+                        if(node_kind == GRAV_NODE_FOREIGN_UNSHIPPABLE) {Kokkos::atomic_add(&g_unship_aggregate, 1LL);}
+                    }
+                }
             }
             no = tree_soa->sibling[idx];
         }
@@ -1826,9 +3504,11 @@ extern "C" int gpu_ewald_walk_primary(void)
     int num_active_total = (int) ActiveParticleList.size();
     if(num_active_total <= 0) {return 0;}
 
-    /* Particles have already been drifted by the primary walk (Ewald_iter==0);
-     * the tree SoA mirror is still valid. Just re-acquire (cache-hit).  Phase
-     * 6.8e: soa->nextnode_aux aliases UVM Nextnode[]; no per-walk memcpy. */
+    const integertime ti_curr_host = gizmo_host_ti_current();
+
+    /* Re-acquire the tree SoA (cache-hit).  soa->nextnode_aux aliases UVM Nextnode[]; no per-walk
+     * memcpy.  Sources are read at the walk time, as in the primary walk, so this pass runs whichever
+     * route the primary took. */
     int min_nodes = MaxNodes + 1;
     gpu_gravity_tree_acquire(min_nodes, Nodes_base, Extnodes_base);
     const struct gpu_gravity_tree_soa_t *soa = gpu_gravity_tree_soa();
@@ -1837,7 +3517,8 @@ extern "C" int gpu_ewald_walk_primary(void)
     gpu_particles_arena_set_site("gpu_gravtree_walk_ewald");
     gpu_particles_arena_acquire(NumPart, P, CellP);
     struct particle_data *P_dev = gpu_particles_arena_P();
-    if(!P_dev) {return 0;}
+    struct gas_cell_data *CellP_dev = gpu_particles_arena_CellP();   /* NULL on a gas-free problem; read only for a gas source */
+    if(!P_dev || ((All.TotN_gas > 0) && !CellP_dev)) {return 0;}
 
     if(gpu_ewald_tables_acquire() != 0) {return 1;}   /* soft bad-stop: tables not ready, skip walk (idx_host not yet alloc'd); drains at next poll */
 
@@ -1845,26 +3526,35 @@ extern "C" int gpu_ewald_walk_primary(void)
     int num_active = 0;
     for(int a = 0; a < num_active_total; a++) {
         int i = ActiveParticleList[a];
-        if(P[i].Mass <= 0) continue;
         if(ProcessedFlag[i]) continue;
-#ifdef ADAPTIVE_TREEFORCE_UPDATE
-        if(!needs_new_treeforce(i)) continue;
-#endif
+        /* SSOT pre-walk candidacy (Mass>0 + Hermite eligibility + needs_new_treeforce):
+         * parity with the CPU primary loop + finalization (see primary walk). */
+        if(!gravity_treewalk_candidate_prewalk(i, a)) continue;
         idx_host[num_active++] = i;
     }
     if(num_active == 0) { myfree(idx_host); return 0; }
 
-    int *d_idx    = (int *)          Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(int));
-    int *d_failed = (int *)          Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(int));
-    Vec3<double> *d_acc = (Vec3<double> *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(Vec3<double>));
-    if(!d_idx || !d_failed || !d_acc) {printf("gpu_ewald_walk_primary: kokkos_malloc failed\n"); endrun(914102); myfree(idx_host); return 1;}
+    if(gpu_grav_answer_node_claims(ti_curr_host, "gpu_ewald_walk_primary") != 0) {myfree(idx_host); return 1;}
+    struct DriftKickTableView tables_snap;
+    if(drift_kick_table_mirror_refresh(&tu_drift_kick_table_dev, &tables_snap) != 0) {myfree(idx_host); return 1;}   /* soft bad-stop already requested */
+
+    const struct grav_walk_scratch_plan scratch = grav_walk_scratch_plan_for(num_active, 0);
+    char *scratch_block = gpu_grav_walk_scratch_acquire(scratch.bytes);
+    if(!scratch_block) {printf("gpu_ewald_walk_primary: kokkos_malloc failed\n"); endrun(914102); myfree(idx_host); return 1;}
+    struct gpu_grav_time_fault_t *time_fault = (struct gpu_grav_time_fault_t *) (scratch_block + scratch.time_fault);
+    memset(time_fault, 0, sizeof(struct gpu_grav_time_fault_t));
+    const struct extNODE *Extnodes_snap = Extnodes;
+    int          *d_idx    = (int *)          (scratch_block + scratch.idx);
+    int          *d_failed = (int *)          (scratch_block + scratch.failed);
+    Vec3<double> *d_acc    = (Vec3<double> *) (scratch_block + scratch.acc);
     memcpy(d_idx, idx_host, num_active * sizeof(int));
     memset(d_failed, 0, num_active * sizeof(int));
 
     /* snapshot scalars */
-    const int maxPart            = All.MaxPart;
+    const int treeBase            = All.TreeNodeIndexBase;
+    const int treeParticleSlots_snap = All.TreeParticleSlots;
     const int maxNodes_snap      = MaxNodes;
-    const int maxForeignNodes_sn = MaxForeignNodes;    /* Phase 9 LET */
+    const int maxForeignNodes_sn = MaxForeignNodes;    /* LET */
     const double boxsize     = All.BoxSize;
     const double boxhalf     = 0.5 * All.BoxSize;
     const double fac_intp    = g_ewald_fac_intp;
@@ -1879,11 +3569,15 @@ extern "C" int gpu_ewald_walk_primary(void)
     const int is_first_step_snap = (All.Ti_Current == 0 && RestartFlag != 1);
 #endif
 
-    Kokkos::parallel_for("gpu_ewald_walk_primary", num_active, KOKKOS_LAMBDA(int a) {
+    /* Import-completeness guard: reset the per-walk counter (see the primary walk). */
+    gpu_grav_reset_shortfall_nodes();
+
+    Kokkos::RangePolicy<Kokkos::Schedule<Kokkos::Dynamic>> ewald_policy(0, num_active, Kokkos::ChunkSize(1));   /* as the tree walk: uneven per-target cost */
+    Kokkos::parallel_for("gpu_ewald_walk_primary", ewald_policy, KOKKOS_LAMBDA(int a) {
         int target = d_idx[a];
         Vec3<double> acc;
-        int ok = gpu_ewald_walk_one(target, maxPart, maxNodes_snap, maxForeignNodes_sn,
-                                     P_dev, &soa_snap,
+        int ok = gpu_ewald_walk_one(target, treeBase, treeParticleSlots_snap, maxNodes_snap, maxForeignNodes_sn,
+                                     P_dev, CellP_dev, ti_curr_host, &soa_snap, Extnodes_snap, tables_snap, time_fault,
 #ifdef GRAVITY_HYBRID_OPENING_CRIT
                                      is_first_step_snap,
 #endif
@@ -1891,11 +3585,16 @@ extern "C" int gpu_ewald_walk_primary(void)
                                      fac_intp, boxsize, boxhalf,
                                      errtoltheta, errtolforceacc,
                                      acc);
-        if(ok) {d_acc[a] = acc; d_failed[a] = 0;}
-        else   {d_failed[a] = 1;}
+        if(ok == 1) {d_acc[a] = acc; d_failed[a] = 0;}
+        else        {d_failed[a] = 1;}   /* met a pseudo-particle */
     });
     Kokkos::fence();
     gizmo_gpu_check_last_error("gpu_ewald_walk_primary", num_active);
+    gpu_grav_report_time_fault("gpu_ewald_walk_primary", time_fault, ti_curr_host, 914103);
+    /* Import-completeness record, same contract and same ledger as the primary walk: a foreign node
+     * the sender shipped as a childless multipole, which this walk has to resolve below, means the
+     * import no longer covers what the walk asks of it. */
+    gpu_grav_flush_shortfall_nodes();
 
     int nsucceeded = 0;
     for(int a = 0; a < num_active; a++) {
@@ -1909,9 +3608,6 @@ extern "C" int gpu_ewald_walk_primary(void)
         }
     }
 
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_acc);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_failed);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_idx);
     myfree(idx_host);
     return nsucceeded;
 #endif /* !PMGRID */

@@ -7,13 +7,14 @@
  *
  * Design (locked in plan v5):
  *  - Each cache registers a dense range [base, base+count) (segment-keyed
- *    by particle index, matching d_compact_xyzh's particle-index layout).
+ *    by particle index, as the marks are).
  *    Bitset sized count bits, indexed by (j - base).
- *  - mark_indices(j[], n) walks every registered cache, range-routes per-j,
- *    sets bits in ALL caches whose range covers j. Same for mark_range.
- *  - mark_all_global() sets all_dirty on every registered cache (preserves
- *    the global-scope semantics of the old gpu_compact_xyzh_mark_h_dirty_all
- *    for unknown-scope mutations).
+ *  - Each cache also names the fields it depends on (position, radius,
+ *    type); a mark names the fields that changed and reaches only the caches
+ *    that depend on one of them.
+ *  - mark_indices(j[], n, fields) walks every registered cache, range-routes
+ *    per-j, sets bits in every such cache whose range covers j. Same for
+ *    mark_range.
  *  - consume(handle, callback) iterates set bits via __builtin_ctzll,
  *    invokes callback(j) for each, clears that cache's bitset + all_dirty
  *    flag. Other caches' state is untouched.
@@ -33,30 +34,42 @@
 
 typedef int gpu_dirty_handle_t; /* opaque; -1 == invalid */
 
+/* What a mark says changed, and what a cache depends on. */
+#define GPU_DIRTY_FIELD_POSITION 1u
+#define GPU_DIRTY_FIELD_RADIUS   2u
+#define GPU_DIRTY_FIELD_TYPE     4u
+#define GPU_DIRTY_FIELD_SPATIAL  (GPU_DIRTY_FIELD_POSITION | GPU_DIRTY_FIELD_RADIUS)   /* a drift moves both */
+#define GPU_DIRTY_FIELD_ALL      (GPU_DIRTY_FIELD_SPATIAL | GPU_DIRTY_FIELD_TYPE)
+
 /* Register a dense particle-index range. Allocates a bitset sized to count
  * bits (rounded up to 64-bit word boundary). Returns a handle, or -1 on
  * out-of-slots. The caller stores the handle and unregisters it on cache
- * free. */
-gpu_dirty_handle_t gpu_dirty_tracker_register(int base, int count);
+ * free.
+ *
+ * start_clean tells the tracker whether the cache's h values are already
+ * current. Pass 1 when the caller has just written every row from the live
+ * P[] (nothing can have changed since), so the first consume does no work.
+ * Pass 0 when the backing store is uninitialised or of unknown age, which
+ * makes the first consume refresh the whole range.
+ *
+ * fields: the GPU_DIRTY_FIELD_* the cache's rows are computed from.
+ * promote_threshold: unique dirty indices above which the cache is treated as
+ * wholly dirty (<= 0: the default). */
+gpu_dirty_handle_t gpu_dirty_tracker_register(int base, int count, int start_clean, unsigned fields, int promote_threshold);
 
 /* Free the bitset and free the slot for reuse. Safe to call with -1. */
 void gpu_dirty_tracker_unregister(gpu_dirty_handle_t handle);
 
-/* Mark a list of particle indices dirty across all registered caches.
- * Each j is range-checked against each cache; bit set in every cache that
- * covers it. Promote-to-all fires per cache when popcount > threshold.
- * O(n * n_caches) — n_caches is typically 2 (gas + alltypes).  */
-void gpu_dirty_tracker_mark_indices(const int *indices, int n);
+/* Mark a list of particle indices whose `fields` changed, in every cache that
+ * depends on one of those fields. Each j is range-checked against each cache;
+ * bit set in every cache that covers it. Promote-to-all fires per cache when
+ * popcount > that cache's threshold. O(n * n_caches). */
+void gpu_dirty_tracker_mark_indices(const int *indices, int n, unsigned fields);
 
 /* Mark a contiguous range [start, end). Faster than mark_indices when
  * marking a large region (e.g. full-drift over [0, NumPart)) because
  * each cache's bitset can be set in O((end-start)/64) word writes. */
-void gpu_dirty_tracker_mark_range(int start, int end);
-
-/* Mark every registered cache's all_dirty flag (e.g. for unknown-scope
- * mutations). Preserves the global semantics of the old
- * gpu_compact_xyzh_mark_h_dirty_all. */
-void gpu_dirty_tracker_mark_all_global(void);
+void gpu_dirty_tracker_mark_range(int start, int end, unsigned fields);
 
 /* Iterate set bits for one cache's bitset, calling callback(j) for each.
  * If the cache's all_dirty flag is set, callback fires for every j in
@@ -65,6 +78,10 @@ void gpu_dirty_tracker_mark_all_global(void);
 void gpu_dirty_tracker_consume(gpu_dirty_handle_t handle,
                                void (*callback)(int j, void *userdata),
                                void *userdata);
+
+/* Clear one cache's bitset and all_dirty without visiting anything, for a
+ * caller that refreshes the whole range itself. */
+void gpu_dirty_tracker_clear(gpu_dirty_handle_t handle);
 
 /* Number of unique dirty indices for one cache. Returns count if
  * all_dirty is set; otherwise the popcount of the bitset. Used by callers

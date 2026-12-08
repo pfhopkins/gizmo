@@ -2,30 +2,26 @@
  * neighbor loop module.
  *
  * Defines AgsDensitySpec for the iterative neighbor-loop runner
- * (mesh/neighbor_loop_runner.h). 3d.4 in the Phase 4 sequencing plan
- * (OPEN_3d_sequencing_plan.md). First production user of the
- * `IterControl = Iterative` + `uses_ghost_writeback = true` path that
- * Phase 4.B.0 built and that the step-0 prep-commit (`ac3540c1` +
- * `4b76b094`) extended with the partition-by-subgroup contract +
- * rebuild-every-iter correctness fallback.
+ * (mesh/neighbor_loop_runner.h). Uses the `IterControl = Iterative` +
+ * `uses_ghost_writeback = true` path, extended with the partition-by-
+ * subgroup contract + rebuild-every-iter correctness fallback.
  *
- * Replaces the now-deleted gravity/ags_density_gpu.cc (retired in the
- * post-3d.4 cleanup commit after two-binary parity validation passed).
+ * Replaces the now-deleted gravity/ags_density_gpu.cc (retired after
+ * two-binary parity validation passed).
  *
  * Per-pair physics: ports the body at ags_density_gpu.cc:118-205 verbatim,
  * with NlrCommonScalars / per-active host-fill routing instead of direct
  * All.* reads (TRAP 1) and the wakeup write going through the
- * hydro-convention `atomic_max(TimeBin+1)` landed in commit `198214cc`
- * instead of the buggy `atomic_store(-1)` sentinel.
+ * `atomic_max(wakeup_flag_from_timebin(TimeBin))` instead of the buggy
+ * `atomic_store(-1)` sentinel.
  *
- * Three hard 3d.4 gates per OPEN_3d_agsdensity_design.md v0.4.2 §3.5 +
- * §10.2: partition-key assertion (debug-gated, validates `bm key drift`
- * is impossible across iters); CSR fallback rule (`mode_a_rebuild_csr_every_iter`
- * defaults false; flip to true only if a real PA-A divergence appears);
- * and cross-rank positive-wakeup propagation (validated by the two-binary
- * parity route, since retired).
+ * Three hard gates: partition-key assertion (debug-gated, validates `bm
+ * key drift` is impossible across iters); CSR fallback rule
+ * (`mode_a_rebuild_csr_every_iter` defaults false; flip to true only if a
+ * real PA-A divergence appears); and cross-rank positive-wakeup
+ * propagation (validated by the two-binary parity route, since retired).
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef AGS_DENSITY_LOOP_H
 #define AGS_DENSITY_LOOP_H
@@ -40,6 +36,7 @@
 
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/mode_b_local_walker.h"   /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
+#include "ags_functions.h"                /* ags_return_*soft_P, ags_invert_nvt_for_faces */
 /* NOTE: caller TUs must include "../mesh/kernel.h" before this header.
  * kernel.h has no include guards; defines kernel_main / kernel_gravity /
  * kernel_hinv used by the inline pair body below. */
@@ -61,9 +58,10 @@ double ags_return_maxsoft(int i);
  * ========================================================================== */
 
 /* Per-call cosmology + AGS scalars captured once from All.* on the host by
- * populate_call_scalars. Routed through ActiveData::scalars to the inline
- * pair body so the body never reads All.* directly (TRAP 1). TimeBinActive
- * is captured by value (TIMEBINS=60 ints, ~240 bytes — small enough). */
+ * populate_call_scalars. Passed to the inline pair body as its own argument,
+ * once per call, so the body never reads All.* directly (TRAP 1). TimeBinActive
+ * is captured by value (TIMEBINS=60 ints, ~240 bytes) — which is affordable
+ * precisely because this is per CALL, not per active particle. */
 struct AgsDensityCallScalars {
     NlrCommonScalars common;
     int              TimeBinActive[TIMEBINS];
@@ -75,11 +73,11 @@ struct AgsDensityCallScalars {
 };
 
 /* (Per-active state previously held in AgsDensityLocalIn + ctx.per_active_local
- * UVM is now read directly from ctx.P[i] in load_active. Codex round-7 caught
- * that the UVM array was indexed by subgroup-local active_slot which collides
- * across bm subgroups — see design v0.4.3 §5a follow-up. ctx.P is path-correct
- * on both Mode A (arena P_gpu) and Mode B (request-driven slab), and the
- * fields we read (Pos, Vel, TimeBin) are read-only.) */
+ * UVM is now read directly from ctx.P[i] in load_active. The old UVM array
+ * was indexed by subgroup-local active_slot, which collides across bm
+ * subgroups. ctx.P is path-correct on both Mode A (arena P_gpu) and Mode B
+ * (request-driven slab), and the fields we read (Pos, Vel, TimeBin) are
+ * read-only.) */
 
 /* AccumData. Per-iter i-side accumulators. Matches legacy ags_density_gpu.cc
  * out struct (Ngb, DrkernNgb, AGS_zeta, Particle_DivVel, AGS_vsig) plus
@@ -135,15 +133,15 @@ struct AgsDensityIterScratch {
 };
 
 /* DeviceContext extension. Single sticky call-scope flag for "any wakeup
- * written across all iters of this call" + oracle-suppression flag.
+ * written across all iters of this call".
  * Trivially copyable: the runner captures by value into Kokkos device
  * lambdas.
  *
  * need_wakeup_uvm is allocated + zeroed ONCE in populate_device_context
  * and propagated to NeedToWakeupParticles_local ONCE in
  * cleanup_device_context (at end of the whole iterative call). It is NOT
- * reset per iter — codex round-7 caught that per-iter reset would lose
- * non-final-iter wakeups (e.g. iter-1 sets need_wakeup, iter-N doesn't,
+ * reset per iter — a per-iter reset would lose non-final-iter wakeups
+ * (e.g. iter-1 sets need_wakeup, iter-N doesn't,
  * cleanup sees 0). Sticky matches the legacy GPU evaluator's per-CALL
  * d_need_wakeup semantic (legacy ags_density() ran one evaluator-call
  * per outer iter so the distinction didn't surface, but the runner does
@@ -152,22 +150,13 @@ struct AgsDensityDeviceContext : NeighborLoopDeviceContextBase {
     int                     *need_wakeup_uvm;    /* UVM, single int.
                                                   * Sticky across all iters
                                                   * of one runner call. */
-    int                      oracle_dry_run;     /* MUST stay 0 for AGS — see
-                                                  * caller-side endrun in
-                                                  * ags_density() against
-                                                  * GIZMO_NLR_ORACLE=1.
-                                                  * Codex round-7: oracle is
-                                                  * unsafe because after_iter
-                                                  * mutates P[i] which
-                                                  * contaminates the brute
-                                                  * pass's pair_kernel reads
-                                                  * of P[j].AGS_vsig. */
+    unsigned char           *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
 };
 
 /* Active-particle state passed into the pair body. `pos` and `h_search`
  * top-level so the runner's Mode B walker can read them directly;
  * `Vel` and `TimeBin` are the only per-active fields the kernel needs
- * (Vel for the dv computation, TimeBin for the hydro-convention wakeup
+ * (Vel for the dv computation, TimeBin for the wakeup
  * write). All read from ctx.P[i] in load_active — no per_active_local
  * UVM staging needed (was prone to subgroup-slot collision under
  * multi-bm partitioning). */
@@ -176,7 +165,6 @@ struct AgsDensityActiveState {
     double                 h_search;
     Vec3<double>           Vel;
     short int              TimeBin;
-    AgsDensityCallScalars  scalars;
     int                    origin_local_idx;
     int                    origin_rank;
 };
@@ -192,18 +180,14 @@ struct AgsDensityActiveState {
  *      P[i].* reads (TRAP 1). All gates preserved: ADAPTIVE_GRAVSOFT_FORALL,
  *      DM_FUZZY, CBE_INTEGRATOR (gate the wakeup test); GALSF (suppress
  *      wakeup for type-4 cosmo, type-2/3 non-cosmo); AGS_FACE_CALCULATION_IS_ACTIVE
- *      (NV_T accumulation). See OPEN_3d_agsdensity_design.md §1.1 for the
- *      full #ifdef coverage table.
+ *      (NV_T accumulation).
  *
- *   2. Wakeup write uses hydro-convention atomic_max(local.TimeBin + 1)
- *      instead of legacy atomic_store(-1). Bug fix landed in commit
- *      `198214cc` ("fix AGS wakeup reverse-comm convention"); legacy
- *      sentinel `-1` would silently drop under MAX reverse-comm. See
- *      design v0.4.2 §3a.
+ *   2. Wakeup write uses atomic_max(wakeup_flag_from_timebin(local.TimeBin))
+ *      instead of legacy atomic_store(-1); the legacy `-1` sentinel would
+ *      silently drop under MAX reverse-comm.
  *
- *   3. j-side writes are suppressed when ctx.oracle_dry_run is true so the
- *      runner's brute oracle pass doesn't double-apply (matches sink_feed
- *      pattern; design v0.4.2 §7).
+ *   3. (removed)
+ *      pattern).
  *
  *   4. *need_wakeup is atomic_or-d to 1 on any wakeup write (local or
  *      ghost-side). Caller copies to NeedToWakeupParticles_local after
@@ -216,19 +200,18 @@ struct AgsDensityActiveState {
  * ========================================================================== */
 KOKKOS_INLINE_FUNCTION
 static void ags_density_pair_kernel_body(const AgsDensityActiveState& active,
+                                          const AgsDensityCallScalars& scalars,
                                           struct particle_data&        neighbor_particle,
                                           struct gas_cell_data*        neighbor_cell,
                                           AgsDensityAccumData&         accum,
                                           int*                         need_wakeup,
-                                          int                          oracle_dry_run)
+                                          unsigned char*               wakeup_dirty_slot)
 {
     /* neighbor_cell is read for gas neighbors (CellP[j].VelPred); never
      * written. nullptr for non-gas neighbors and skipped via the
      * neighbor_particle.Type == 0 gate below. */
 
     if(neighbor_particle.Mass <= 0) return;
-
-    const AgsDensityCallScalars& scalars = active.scalars;
 
     const double h_i  = active.h_search;          /* runner-provided per-iter radius */
     const double h_i2 = h_i * h_i;
@@ -253,7 +236,9 @@ static void ags_density_pair_kernel_body(const AgsDensityActiveState& active,
 
     accum.Ngb       += wk;
     accum.DrkernNgb += -(NUMDIMS * hinv * wk + u * dwk);
-    accum.AGS_zeta  += (double)neighbor_particle.Mass * kernel_gravity(u, hinv, hinv3, 0);
+#ifdef AGS_ZETA_IN_DENSITY
+    accum.AGS_zeta  += ags_zeta_pair_term(r, hinv, 1. / (double)neighbor_particle.AGS_KernelRadius, (double)neighbor_particle.Mass);
+#endif
 
     if(r > 0) {
         Vec3<double> dv;
@@ -294,21 +279,20 @@ static void ags_density_pair_kernel_body(const AgsDensityActiveState& active,
 #if defined(GALSF)
         /* Suppress wakeup for stars / non-cosmo middle types
          * (legacy ags_density_gpu.cc:170-174). */
-        if((neighbor_particle.Type == 4) ||
-           ((scalars.common.comoving_integration_on == 0) &&
-            ((neighbor_particle.Type == 2) || (neighbor_particle.Type == 3)))) {
+        if(is_galsf_stellar_candidate_type(neighbor_particle.Type, scalars.common.comoving_integration_on)) {
             wakeup_condition = 0;
         }
 #endif
-        if(wakeup_condition && !oracle_dry_run) {
-            /* Hydro-convention wakeup write — `active.TimeBin + 1` (positive).
+        if(wakeup_condition) {
+            /* Wakeup write — `wakeup_flag_from_timebin(active.TimeBin)` (positive).
              * Cross-rank propagation works through ghost_writeback's MAX
              * reverse-comm. Legacy wrote (short int)-1, which the MAX path
-             * silently dropped against home=0; fixed in commit `198214cc`
-             * before this port landed. */
-            const short int wakeup_val = (short int)(active.TimeBin + 1);
+             * silently dropped against home=0; fixed before this port
+             * landed. */
+            const int wakeup_val = wakeup_flag_from_timebin(active.TimeBin);
             Kokkos::atomic_max(&neighbor_particle.wakeup, wakeup_val);
-            Kokkos::atomic_or(need_wakeup, 1);
+            if(need_wakeup) { Kokkos::atomic_or(need_wakeup, 1); }
+            if(wakeup_dirty_slot) { *wakeup_dirty_slot = 1; }   /* dirty-sidecar mark (byte store; race-benign) */
         }
 #endif
 
@@ -333,7 +317,7 @@ static void ags_density_pair_kernel_body(const AgsDensityActiveState& active,
  *   - actives_partition_by_subgroup = true (each active fixed to one bm
  *     subgroup by P[i].Type — see ags_gravity_kernel_shared_BITFLAG);
  *   - active_subgroup_key returning the bm key (= subgroup's j_type_bitmask);
- *   - hydro-convention `atomic_max(TimeBin+1)` wakeup writes via the
+ *   - `atomic_max(wakeup_flag_from_timebin(TimeBin))` wakeup writes via the
  *     `PARTICLE_MAX(wakeup)` ghost-writeback bundle (vs legacy `-1` sentinel).
  * ========================================================================== */
 struct AgsDensitySpec {
@@ -342,14 +326,16 @@ struct AgsDensitySpec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "ags_density";
+    static constexpr bool keeps_neighbour_mass_positive = true;   /* its only neighbour writes are the wakeup flags */
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: only j-writes are gated atomic_max(wakeup)+atomic_or(need_wakeup), both order-invariant, no read-back */
+    static constexpr bool writeback_writes_only_own_particle = true;   /* the writeback writes nothing: after_iter writes the active's own P[i] fields */
 
     /* search_mode is ONEWAY: the legacy ags_density CSR builder used
      * NGB_SEARCH_ONEWAY, and the pair predicate is one-way (r < h_i only —
      * no h_j check). Symmetric search would over-include neighbors via
-     * h_j logic and inflate NumNgb. AGSForce_calc is
-     * symmetric (overlap filter r > h_i + h_j) — that loop will be a
-     * separate port in Wave 3. (Codex round-7 caught this; was wrongly
-     * MODE_B_SEARCH_SYMMETRIC in the scaffold.)
+     * h_j logic and inflate NumNgb. AGSForce_calc is symmetric (its pair
+     * terms vanish at r >= max(h_i,h_j)) — that loop is a separate port.
+     * (Previously wrongly set to MODE_B_SEARCH_SYMMETRIC in the scaffold.)
      *
      * neighbor_type_mask is overridden per-subgroup by the runner from
      * subgroups[sg].j_type_bitmask (multi-bm support — ags_density
@@ -366,15 +352,6 @@ struct AgsDensitySpec {
      * invalid. Build a local SIDX per CSR until/unless a per-mask cache lands. */
     static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::None;
 
-    static constexpr double accum_tolerance  = 1e-10;
-    /* Runner reads radius_tolerance for iterative Specs (separate semantic
-     * object from accum_tolerance per 4.B.0 v3 Q2). For AGS the load-bearing
-     * convergence is the neighbor-count band check inside after_iter
-     * (rkern.cc:222-223), not a runner-level radius compare; this value
-     * is therefore not physics-load-bearing. Mirrors IterHarnessSpec's
-     * choice. */
-    static constexpr double radius_tolerance = 1e-9;
-
     static bool is_active(int particle_index) { return ags_density_isactive(particle_index) != 0; }
 
     /* Iterative + multi-subgroup traits (step 0 prep-commit additions) */
@@ -383,11 +360,11 @@ struct AgsDensitySpec {
     using SupportsSubgroups = std::true_type;
 
     static constexpr int    max_iters                       = MAXITER;
-    static constexpr double mode_a_csr_buffer_factor        = 2.0;
-    /* CSR correctness fallback per design v0.4.3 §10.2. The first-Vista
-     * regression that motivated flipping this to true was traced (codex
-     * round-10) to an unrelated bug: per-TU All_dev was unsynced, so
-     * AGS_DesNumNgb came through as 0 and bisection inverted. Root cause
+    static constexpr double mode_a_csr_buffer_factor        = 1.3;   /* same structure as density, where 1.3 measured optimal */
+    /* CSR correctness fallback. A regression that motivated flipping this
+     * to true was traced to an unrelated bug: per-TU All_dev was
+     * unsynced, so AGS_DesNumNgb came through as 0 and bisection
+     * inverted. Root cause
      * fixed in populate_call_scalars via gizmo_gpu_host_all_ptr(); leaving
      * this at the optimized default (false). Flip to true only if a NEW
      * divergence is observed that cannot be otherwise explained. */
@@ -396,7 +373,7 @@ struct AgsDensitySpec {
     /* Partition-by-subgroup contract per design v0.4.2 §5a. Each active i
      * lives in exactly one bm subgroup determined by P[i].Type (fixed for
      * lifetime). Runner asserts via active_subgroup_key under
-     * GIZMO_NLR_ASSERT_PARTITION / DEBUG. */
+     * DEBUG. */
     static constexpr bool actives_partition_by_subgroup     = true;
 
     using CallScalars   = AgsDensityCallScalars;
@@ -411,14 +388,15 @@ struct AgsDensitySpec {
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;     /* nullptr for non-gas / when no CellP */
         int                  *need_wakeup;       /* shared scratch in ctx */
-        int                   oracle_dry_run;    /* propagated from ctx */
+        unsigned char        *wakeup_dirty_slot; /* &WakeupDirty[j] */
     };
 
     /* Empty Aux — the Spec contract requires the typedef but ags_density
      * has no per-call host-only aux buffers. Active state is read directly
      * from ctx.P[i] in load_active; per-iter convergence + final P[i]
-     * scatter happens inside after_iter on host (where P[] is accessible).
-     * apply_active_writeback is a no-op. */
+     * scatter happens inside after_iter (on the host, or on the device when a
+     * Mode D call iterates there: after_iter_body is device-callable and must
+     * stay so). apply_active_writeback is a no-op. */
     struct Aux { };
 
     static constexpr bool uses_ghost_write_detector = true;
@@ -437,32 +415,22 @@ struct AgsDensitySpec {
 
     /* DeviceContext lifecycle. populate allocates + zeros need_wakeup_uvm;
      * cleanup frees it AND propagates the sticky-across-iters flag into
-     * NeedToWakeupParticles_local. NO per-iter reset (codex round-7:
-     * per-iter reset loses non-final-iter wakeups). */
+     * NeedToWakeupParticles_local. NO per-iter reset — a per-iter reset
+     * would lose non-final-iter wakeups. */
     static void populate_device_context(const neighbor_loop_args& args, DeviceContext& ctx);
     static void cleanup_device_context (const neighbor_loop_args& args, DeviceContext& ctx);
 
-    /* Oracle brute-pass hook — REQUIRED by runner contract but stays a
-     * no-op-with-warning here. AgsDensitySpec hard-stubs oracle (codex
-     * round-7): after_iter mutates P[i] for the convergence test, which
-     * contaminates the brute oracle pass's pair_kernel reads of
-     * P[j].AGS_vsig (the wakeup threshold). Caller (ags_rkern.cc::ags_density)
-     * endruns if GIZMO_NLR_ORACLE=1 is set. Two-binary parity (runner-build
-     * vs legacy-build) was the validation route before the legacy path was
-     * retired; the in-runner oracle remains hard-stubbed for AGS. */
-    static void set_oracle_brute_pass(DeviceContext& ctx, bool on);
-
-    /* Partition-key hook (design v0.4.3 §5a). Returns the bm key for the
+    /* Partition-key hook. Returns the bm key for the
      * subgroup this active belongs to.
      *
      * Inlined verbatim from ags_gravity_kernel_shared_BITFLAG
      * (gravity/ags_rkern.cc:45-79) WITHOUT the legacy helper's All.*
-     * read (codex round-9 blocker): legacy reads All.ComovingIntegrationOn
+     * read: legacy reads All.ComovingIntegrationOn
      * under GALSF; here we route through scalars.common.comoving_integration_on
      * which is host-snapshotted at populate_call_scalars time. Type comes
      * via ctx.particle_type(i) (path-correct: arena P on Mode A,
      * request-driven slab on Mode B). NO globals; the host-side debug
-     * partition assertion (runner.cc step 0) and any future device-side
+     * partition assertion in runner.cc and any future device-side
      * caller both see consistent values.
      *
      * Decision tree must match legacy bit-for-bit so the runner's per-iter
@@ -495,7 +463,7 @@ struct AgsDensitySpec {
 
 #if defined(GALSF) && ( (ADAPTIVE_GRAVSOFT_FORALL & 16) || (ADAPTIVE_GRAVSOFT_FORALL & 8) || (ADAPTIVE_GRAVSOFT_FORALL & 4) )
         /* GALSF branch reads comoving_integration_on through scalars,
-         * not the All global (codex round-9). */
+         * not the All global. */
         if(scalars.common.comoving_integration_on) {
             if(t == 4) { return 17; }       /* 2^0 + 2^4 */
         } else {
@@ -516,9 +484,9 @@ struct AgsDensitySpec {
 
     /* Build ActiveData[slot] on device. Reads per-active state directly
      * from ctx.P[i] — path-correct (Mode A: arena P_gpu; Mode B: request-
-     * driven slab). No per_active_local UVM staging — codex round-7 caught
-     * that the legacy UVM was indexed by subgroup-local active_slot which
-     * collides across bm subgroups in the multi-subgroup port.
+     * driven slab). No per_active_local UVM staging — the legacy UVM was
+     * indexed by subgroup-local active_slot, which collides across bm
+     * subgroups in the multi-subgroup port.
      *
      * Read fields are: Pos, Vel, TimeBin. All read-only — pair_kernel
      * never writes to P[i], only to neighbor P[j] (wakeup write). */
@@ -538,14 +506,14 @@ struct AgsDensitySpec {
         active.Vel[2]           = (double)dctx.P[i].Vel[2];
         active.TimeBin          = dctx.P[i].TimeBin;
         active.h_search         = h_search;
-        active.scalars          = scalars;
+        (void)scalars;
         active.origin_local_idx = active_slot;
         active.origin_rank      = -1;
         return active;
     }
 
     /* Build NeighborData. ctx.P / ctx.CellP are path-correct (Mode A arena
-     * or Mode B request-driven slab). need_wakeup and oracle_dry_run come
+     * or Mode B request-driven slab). need_wakeup comes
      * from the ctx. */
     KOKKOS_INLINE_FUNCTION
     static NeighborData load_neighbor(const DeviceContext& dctx,
@@ -557,7 +525,7 @@ struct AgsDensitySpec {
         neighbor.neighbor_particle = &dctx.P[j];
         neighbor.neighbor_cell     = (dctx.CellP && dctx.P[j].Type == 0) ? &dctx.CellP[j] : nullptr;
         neighbor.need_wakeup       = dctx.need_wakeup_uvm;
-        neighbor.oracle_dry_run    = dctx.oracle_dry_run;
+        neighbor.wakeup_dirty_slot = dctx.wakeup_dirty_base ? &dctx.wakeup_dirty_base[j] : nullptr;
         return neighbor;
     }
 
@@ -574,18 +542,19 @@ struct AgsDensitySpec {
     static void pair_kernel(const ActiveData&   active,
                              const NeighborData& neighbor,
                              AccumData&          accum,
-                             NoScatter&          /*scatter*/)
+                             NoScatter&          /*scatter*/,
+                            const CallScalars& cs)
     {
-        ags_density_pair_kernel_body(active,
+        ags_density_pair_kernel_body(active, cs,
                                       *neighbor.neighbor_particle,
                                       neighbor.neighbor_cell,
                                       accum,
                                       neighbor.need_wakeup,
-                                      neighbor.oracle_dry_run);
+                                      neighbor.wakeup_dirty_slot);
     }
 
     /* NO-OP for AgsDensitySpec. after_iter writes post-processed per-iter
-     * values directly to P[i] on host (legacy semantics — see
+     * values directly to P[i], on the host or the device (legacy semantics — see
      * ags_density_loop.cc::after_iter). No aux buffer; caller's post-runner
      * finalize pass reads P[i] directly. Declared because the runner
      * contract requires the hook to exist. */
@@ -595,13 +564,355 @@ struct AgsDensitySpec {
                                         const AccumData&          accum);
 
     /* Per-field merge for Mode B remote peer accumulators. */
-    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum);
+    /* ============================================================================
+     * MERGE_ACCUM — Mode B remote peer accumulator merge.
+     *
+     * Manifest pattern matching sink_feed_loop.cc::merge_accum. Per-field op
+     * MUST match what pair_kernel writes (field parity was validated by the
+     * retired two-binary route).
+     *
+     * AGS_vsig_max is MAX-merged (legacy ASSIGN_MAX in scatter); everything
+     * else is ADD-merged. AGS_FACE NV_T fields are ADD-merged (each peer
+     * contributes neighbor wk * dpos pairs that sum cleanly).
+     * ========================================================================== */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum)
+    {
+#define ACCUM_ADD(field) local_accum.field += peer_accum.field;
+#define ACCUM_MAX(field) if(peer_accum.field > local_accum.field) local_accum.field = peer_accum.field;
+
+        ACCUM_ADD(Ngb)
+        ACCUM_ADD(DrkernNgb)
+        ACCUM_ADD(AGS_zeta)
+        ACCUM_ADD(Particle_DivVel)
+        ACCUM_MAX(AGS_vsig_max)
+#if defined(AGS_FACE_CALCULATION_IS_ACTIVE)
+        ACCUM_ADD(NV_T_00)
+        ACCUM_ADD(NV_T_01)
+        ACCUM_ADD(NV_T_02)
+        ACCUM_ADD(NV_T_11)
+        ACCUM_ADD(NV_T_12)
+        ACCUM_ADD(NV_T_22)
+#endif
+
+#undef ACCUM_ADD
+#undef ACCUM_MAX
+    }
 
     /* Iterative hooks. */
     static IterResult after_iter      (const AfterIterContext<AgsDensitySpec>& ctx,
                                         const AccumData&                       accum);
-    static void       after_iter_global(const neighbor_loop_args&              args,
-                                         const struct NlrIterDriver<AgsDensitySpec>& drv);
+
+    /* The entry point a device iteration calls for each active: the body below. */
+    KOKKOS_INLINE_FUNCTION
+    static IterResult after_iter_device(const NlrDeviceIterContext<AgsDensitySpec>& c, const AccumData& accum)
+    {
+        return after_iter_body(c.P, c.i, c.iter_index, c.h_search_current, c.scalars, c.scratch, accum, c.this_task, c.stop_code);
+    }
+
+    /* after_iter_body -- AGS kernel-radius convergence for one active (contract at
+     * AgsDensitySpec::after_iter in ags_density_loop.cc). Host and device both run this one
+     * body. It writes the active's own AGS fields in P[i] through the same MyFloat stores as
+     * always, and re-reads them where it did before. A condition that must stop the run sets
+     * stop_code (the caller requests the stop: the host at once, a device iteration once every
+     * rank has agreed on it). */
+    KOKKOS_INLINE_FUNCTION
+    static IterResult after_iter_body(struct particle_data *P, int i, int iter, double current_h,
+                                      const CallScalars& scalars, IterScratch& scratch,
+                                      const AccumData& accum, int this_task, int &stop_code)
+    {
+
+        /* (0) Iter-0 initialization of IterScratch. The runner zero-memsets
+         * scratch at the start of every iterative call (see runner.cc:2370),
+         * so on iter 0 all fields are 0. AGS_Prev needs to capture the
+         * ENTRY-time radius for the AGS_DSOFT_TOL minsoft/maxsoft clamp
+         * (rkern.cc:90 + :205-206). Left = Right = 0 and the set_to_*rkern
+         * flags = 0 are already correct from the zero-memset; AGS_Prev is
+         * the only field needing explicit iter-0 setup. */
+        if(iter == 0) {
+            scratch.AGS_Prev = current_h;
+            /* Caller resets P[i].wakeup = 0 + AGS_vsig = 0 pre-runner
+             * (legacy rkern.cc:96-97 semantics, kept caller-side per
+             * design v0.4.2 §8). */
+        }
+
+        /* Final-radius writeback: the runner owns
+         * its own per-active radii_uvm[sg][slot] (mutated via AdjustRadius
+         * returns), but P[i].AGS_KernelRadius is what the post-runner
+         * caller finalize pass + downstream physics reads. Sync P[i] to
+         * the runner's current view EVERY iter so converged actives have
+         * their final radius land in P[i] without needing a separate
+         * writeback channel. Updated below at each return path. */
+        P[i].AGS_KernelRadius = (MyFloat)current_h;
+
+        /* Mode A per-iter state visibility: the
+         * P[i].* writes below are visible to subsequent Mode A pair_kernel
+         * walks because of UVM-canonical particle aliasing (system/
+         * gpu_particles_arena.cc: arena.P / arena.CellP
+         * are pure pointer aliases of host P / CellP under SharedSpace).
+         * Mode B request-driven walks rebuild the per-call slab from host
+         * P each call, so the host writes are also visible there. No
+         * separate arena-sync needed. */
+
+        /* (1) Post-process per-iter accumulator into normalized values. Writes
+         * into P[i] mirror legacy rkern.cc:179-196. */
+        double NumNgb_raw          = accum.Ngb;
+        double DrkernNgbFactor_raw = accum.DrkernNgb;
+        double Particle_DivVel_raw = accum.Particle_DivVel;
+        double AGS_zeta_raw        = accum.AGS_zeta;
+        double AGS_vsig            = accum.AGS_vsig_max;
+
+    #ifdef DM_FUZZY
+        /* AGS_Density tracks Mass * NumNgb (raw weighted count). Legacy
+         * rkern.cc:179. */
+        P[i].AGS_Density = (MyFloat)((double)P[i].Mass * NumNgb_raw);
+    #endif
+
+        double NumNgb_norm          = 0;
+        double DrkernNgbFactor_norm = 0;
+        double Particle_DivVel_norm = 0;
+        if(NumNgb_raw > 0) {
+            DrkernNgbFactor_norm = DrkernNgbFactor_raw * current_h / (NUMDIMS * NumNgb_raw);
+            Particle_DivVel_norm = Particle_DivVel_raw / NumNgb_raw;
+            NumNgb_norm          = NumNgb_raw * VOLUME_NORM_COEFF_FOR_NDIMS * pow(current_h, NUMDIMS);
+        }
+
+        /* Inverse-of-volume-element (legacy lines 191-195). */
+        if(DrkernNgbFactor_norm > -0.9) DrkernNgbFactor_norm = 1.0 / (1.0 + DrkernNgbFactor_norm);
+        else                            DrkernNgbFactor_norm = 1.0;
+        Particle_DivVel_norm *= DrkernNgbFactor_norm;
+
+        P[i].NumNgb          = (MyFloat)NumNgb_norm;
+        P[i].DrkernNgbFactor = (MyFloat)DrkernNgbFactor_norm;
+        P[i].Particle_DivVel = (MyFloat)Particle_DivVel_norm;
+        P[i].AGS_zeta        = (MyFloat)AGS_zeta_raw;
+        P[i].AGS_vsig        = (MyFloat)AGS_vsig;
+    #if defined(AGS_FACE_CALCULATION_IS_ACTIVE)
+        /* Invert the accumulated raw moment matrix into the symmetric, fully-
+         * populated face operator P[i].NV_T (the inverted tensor that the
+         * CBE/dm_fuzzy face construction and the DMGrad gradient estimator both
+         * consume). Storing the raw moment matrix here -- the prior behavior --
+         * produced unphysical faces (wrong magnitude, sometimes wrong sign) with
+         * no conditioning control. The condition number captured here drives the
+         * neighbor-count expansion in the convergence block below. Mirrors the
+         * hydro density path (DensitySpec::after_iter_body, hydro/density_loop.h). */
+        {
+            const double sym6[6] = { (double)accum.NV_T_00, (double)accum.NV_T_01, (double)accum.NV_T_02,
+                                     (double)accum.NV_T_11, (double)accum.NV_T_12, (double)accum.NV_T_22 };
+            double Tinv[3][3];
+            AgsNvtInversion inv = ags_invert_nvt_for_faces(sym6, current_h, Tinv);
+            for(int a = 0; a < 3; a++) { for(int b = 0; b < 3; b++) { P[i].NV_T[a][b] = (MyDouble)Tinv[a][b]; } }
+            if(inv.cn_expansion > scratch.condition_number_max) { scratch.condition_number_max = inv.cn_expansion; }
+        }
+    #endif
+
+        /* (2) Convergence test. minsoft / maxsoft clamping from
+         * scratch.AGS_Prev (rkern.cc:201-207). */
+        double minsoft = ags_return_minsoft_P(i, P);
+        double maxsoft = ags_return_maxsoft_P(i, P);
+        if(scalars.Time > scalars.TimeBegin) {
+            if(scratch.AGS_Prev * AGS_DSOFT_TOL > minsoft) minsoft = scratch.AGS_Prev * AGS_DSOFT_TOL;
+            if(scratch.AGS_Prev / AGS_DSOFT_TOL < maxsoft) maxsoft = scratch.AGS_Prev / AGS_DSOFT_TOL;
+        }
+        double desnumngb    = scalars.AGS_DesNumNgb;
+        double desnumngbdev = scalars.AGS_MaxNumNgbDeviation;
+
+    #if defined(AGS_FACE_CALCULATION_IS_ACTIVE)
+        /* Condition-number-driven neighbor expansion (mirrors hydro
+         * DensitySpec::after_iter_body): an ill-conditioned face matrix inflates the
+         * desired neighbor count, expanding the search radius next iteration,
+         * which lowers the condition number. Applied to BOTH target and deviation,
+         * and BEFORE the late-iter deviation relaxation below so that relaxation
+         * cannot silently undo the expanded target. */
+        {
+            const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
+            const double cn = scratch.condition_number_max;
+            double ncorr_ngb = 1.0;
+            if(cn > c0) { ncorr_ngb = sqrt(1.0 + (cn - c0) / (double)CONDITION_NUMBER_DANGER); }
+            if(ncorr_ngb > 2.0) { ncorr_ngb = 2.0; }
+            desnumngb    *= ncorr_ngb;
+            desnumngbdev *= ncorr_ngb;
+        }
+
+        /* AGS_FACE relaxes desnumngbdev later (iter > 10) since the face
+         * inversion is more sensitive (legacy rkern.cc:213-214). */
+        if(iter > 10) {
+            const double relax = exp(0.1 * log(desnumngb / (16.0 * desnumngbdev)) * ((double)iter - 9.0));
+            const double cap   = 0.25 * desnumngb;
+            const double bumped = desnumngbdev * relax;
+            desnumngbdev = (cap < bumped) ? cap : bumped;
+        }
+    #else
+        if(iter > 4) {
+            const double relax = exp(0.1 * log(desnumngb / (16.0 * desnumngbdev)) * ((double)iter - 3.0));
+            const double cap   = 0.25 * desnumngb;
+            const double bumped = desnumngbdev * relax;
+            desnumngbdev = (cap < bumped) ? cap : bumped;
+        }
+    #endif
+        if(scalars.Time <= scalars.TimeBegin) {
+            if(desnumngbdev > 0.0005) desnumngbdev = 0.0005;
+            if(iter > 50) {
+                const double relax = exp(0.1 * log(desnumngb / (16.0 * desnumngbdev)) * ((double)iter - 49.0));
+                const double cap   = 0.25 * desnumngb;
+                const double bumped = desnumngbdev * relax;
+                desnumngbdev = (cap < bumped) ? cap : bumped;
+            }
+        }
+
+        /* "Normal" range check (rkern.cc:221-223). */
+        int redo_particle = 0;
+        if((NumNgb_norm < (desnumngb - desnumngbdev) && current_h < 0.999 * maxsoft) ||
+           (NumNgb_norm > (desnumngb + desnumngbdev) && current_h > 1.001 * minsoft)) {
+            redo_particle = 1;
+        }
+
+        /* Max-kernel cap (rkern.cc:227-241). */
+        double new_h = current_h;
+        scratch.set_to_maxrkern = 0;
+        if((current_h >= 0.999 * maxsoft) && (NumNgb_norm < (desnumngb - desnumngbdev))) {
+            redo_particle = 0;
+            if(current_h == maxsoft) {
+                scratch.set_to_maxrkern = 0;
+            } else {
+                redo_particle           = 1;
+                new_h                   = maxsoft;
+                scratch.set_to_maxrkern = 1;
+            }
+        }
+
+        /* Min-kernel cap (rkern.cc:244-259). */
+        scratch.set_to_minrkern = 0;
+        if((current_h <= 1.001 * minsoft) && (NumNgb_norm > (desnumngb + desnumngbdev))) {
+            redo_particle = 0;
+            if(current_h == minsoft) {
+                scratch.set_to_minrkern = 0;
+            } else {
+                redo_particle           = 1;
+                new_h                   = minsoft;
+                scratch.set_to_minrkern = 1;
+            }
+        }
+
+        if(!redo_particle) {
+            /* Converged — runner removes from active_set. Caller-side final
+             * pass picks up P[i].AGS_KernelRadius at its current value. */
+            return IterResult{IterStatus::Converged, 0.0};
+        }
+
+        /* (3) Redo path: maxiter warning (rkern.cc:263-269). Match legacy
+         * print format verbatim so log grep parity is preserved. */
+        if(iter >= MAXITER - 10) {
+            PRINT_WARNING("AGS: i=%d task=%d ID=%llu Type=%d KernelRadius=%g Drkern=%g Left=%g "
+                          "Right=%g Ngbs=%g Right-Left=%g maxh_flag=%d minh_flag=%d  minsoft=%g "
+                          "maxsoft=%g desnum=%g desnumtol=%g redo=%d pos=(%g|%g|%g)\n",
+                          i, this_task, (unsigned long long)P[i].ID, (int)P[i].Type,
+                          current_h, P[i].DrkernNgbFactor, scratch.Left, scratch.Right,
+                          (float)P[i].NumNgb, scratch.Right - scratch.Left,
+                          scratch.set_to_maxrkern, scratch.set_to_minrkern,
+                          minsoft, maxsoft, desnumngb, desnumngbdev, redo_particle,
+                          P[i].Pos[0], P[i].Pos[1], P[i].Pos[2]);
+        }
+
+        /* Early-converged: Left/Right brackets are tight (rkern.cc:274-281).
+         * Legacy decrements npleft then sets TimeBin marker; we just return
+         * Converged here (TimeBin marker handled caller-side). */
+        if(scratch.Left > 0 && scratch.Right > 0 &&
+           (scratch.Right - scratch.Left) < 1.0e-3 * scratch.Left) {
+            return IterResult{IterStatus::Converged, 0.0};
+        }
+
+        if(scratch.set_to_maxrkern == 0 && scratch.set_to_minrkern == 0) {
+            /* Standard bisection update (rkern.cc:284-393). */
+            if(NumNgb_norm < (desnumngb - desnumngbdev)) {
+                if(current_h > scratch.Left) scratch.Left = current_h;
+            } else {
+                if(scratch.Right != 0) {
+                    if(current_h < scratch.Right) scratch.Right = current_h;
+                } else {
+                    scratch.Right = current_h;
+                }
+            }
+
+            if(scratch.Right > 0 && scratch.Left > 0) {
+                /* Geometric interpolation between Left/Right (rkern.cc:302-326). */
+                double maxjump = 0;
+                if(iter > 1) maxjump = 0.2 * log(scratch.Right / scratch.Left);
+                if(NumNgb_norm > 1) {
+                    double jumpvar = P[i].DrkernNgbFactor * log(desnumngb / NumNgb_norm) / NUMDIMS;
+                    if(iter > 1) {
+                        if(fabs(jumpvar) < maxjump) {
+                            jumpvar = (jumpvar < 0) ? -maxjump : maxjump;
+                        }
+                    }
+                    new_h = current_h * exp(jumpvar);
+                } else {
+                    new_h = current_h * 2.0;
+                }
+                if(new_h < scratch.Right && new_h > scratch.Left) {
+                    if(iter > 1) {
+                        const double hfac = exp(maxjump);
+                        if(new_h > scratch.Right / hfac) new_h = scratch.Right / hfac;
+                        if(new_h < scratch.Left  * hfac) new_h = scratch.Left  * hfac;
+                    }
+                } else {
+                    if(new_h > scratch.Right) new_h = scratch.Right;
+                    if(new_h < scratch.Left)  new_h = scratch.Left;
+                    new_h = pow(new_h * scratch.Left * scratch.Right, 1.0/3.0);
+                }
+            } else if(scratch.Right == 0 && scratch.Left == 0) {
+                printf("AGS: Right==0 && Left==0 && P[%d].AGS_KernelRadius=%g (task=%d)\n", i, current_h, this_task); KOKKOS_IF_ON_HOST((fflush(stdout);))
+                stop_code = 90001010;
+                return IterResult{IterStatus::Converged, current_h};   /* stop iterating this active with the last valid AGS radius; the caller requests the stop */
+            } else if(scratch.Right == 0 && scratch.Left > 0) {
+                /* No upper bound — geometric extrapolation (rkern.cc:336-364). */
+                double fac_lim;
+                if(NumNgb_norm > 1) fac_lim = log(desnumngb / NumNgb_norm) / NUMDIMS;
+                else                 fac_lim = 1.4;
+                if((NumNgb_norm < 2.0 * desnumngb) && (NumNgb_norm > 0.1 * desnumngb)) {
+                    double slope = P[i].DrkernNgbFactor;
+                    if(iter > 2 && slope < 1) slope = 0.5 * (slope + 1);
+                    double fac = fac_lim * slope;
+                    if(iter >= 4 && P[i].DrkernNgbFactor == 1.0) fac *= 10;
+                    if(fac < fac_lim + 0.231) new_h = current_h * exp(fac);
+                    else                       new_h = current_h * exp(fac_lim + 0.231);
+                } else {
+                    new_h = current_h * exp(fac_lim);
+                }
+            } else /* Right > 0 && Left == 0 */ {
+                /* No lower bound — geometric extrapolation (rkern.cc:366-393). */
+                double fac_lim;
+                if(NumNgb_norm > 1) fac_lim = log(desnumngb / NumNgb_norm) / NUMDIMS;
+                else                 fac_lim = 1.4;
+                if(fac_lim < -1.535) fac_lim = -1.535;
+                if((NumNgb_norm < 2.0 * desnumngb) && (NumNgb_norm > 0.1 * desnumngb)) {
+                    double slope = P[i].DrkernNgbFactor;
+                    if(iter > 2 && slope < 1) slope = 0.5 * (slope + 1);
+                    double fac = fac_lim * slope;
+                    if(iter >= 10 && P[i].DrkernNgbFactor == 1.0) fac *= 10;
+                    if(fac > fac_lim - 0.231) new_h = current_h * exp(fac);
+                    else                       new_h = current_h * exp(fac_lim - 0.231);
+                } else {
+                    new_h = current_h * exp(fac_lim);
+                }
+            }
+        }
+        /* else: set_to_max/minrkern path already set new_h above (maxsoft / minsoft) */
+
+        /* Min/max clamps (rkern.cc:397-400). */
+        if(new_h < minsoft) new_h = minsoft;
+        if(scratch.set_to_minrkern == 1) new_h = minsoft;
+        if(new_h > maxsoft) new_h = maxsoft;
+        if(scratch.set_to_maxrkern == 1) new_h = maxsoft;
+
+        /* Sync P[i] to the radius the runner will use next iter.
+         * Without this, P[i].AGS_KernelRadius would hold the
+         * iter-K value while radii_uvm[sg][slot] holds iter-(K+1) — and the
+         * post-runner finalize pass would see the stale K value. */
+        P[i].AGS_KernelRadius = (MyFloat)new_h;
+
+        return IterResult{IterStatus::AdjustRadius, new_h};
+    }
 
     /* ====================================================================
      * ENGINE APPARATUS
@@ -609,10 +920,6 @@ struct AgsDensitySpec {
     using ScatterData    = NoScatter;
     using IdentityFields = NoIdentity;
 
-    /* ====================================================================
-     * DIAGNOSTICS — env-gated.
-     * ==================================================================== */
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
 };
 
 #endif /* AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE */

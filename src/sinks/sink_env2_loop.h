@@ -4,16 +4,16 @@
  * branch only; pure i-side aggregator (no j-writes). Replaces
  * sinks/sink_environment_gpu.cc::sink_environment_second_evaluate_gpu.
  *
- * Phase 4 port 3d.2.  Mechanical-after-pattern port, mirroring sink_env1's
+ * Mechanical-after-pattern port, mirroring sink_env1's
  * template (Pass A+B). The only material additions vs sink_env1 are:
- *   - per-active input vectors (Jgas, Jstar) staged via the Phase 4.A.0
+ *   - per-active input vectors (Jgas, Jstar) staged via the
  *     DeviceContext extension (UVM-resident SinkEnv2PerActiveIn array).
  *     load_active reads them on device and stamps into ActiveData.
  *   - SinkEnv2-specific CallScalars is just NlrCommonScalars (common
  *     cosmology only); no sink-specific globals beyond the comoving flag,
  *     which is already in NlrCommonScalars.
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef SINK_ENV2_LOOP_H
 #define SINK_ENV2_LOOP_H
@@ -28,6 +28,7 @@
 
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/mode_b_local_walker.h"   /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
+#include "../mesh/ghost_exchange_functions.h" /* gx_pair_accept_wrap_and_test: the canonical pair accept */
 #include "sinks_gpu_decls.h"               /* struct sink_env_second_gpu_out */
 /* NOTE: caller TUs must include "../mesh/kernel.h" BEFORE this header
  * (NEAREST_XYZ etc. — same convention as sink_env1_loop.h). */
@@ -56,7 +57,7 @@ struct SinkEnv2PerActiveIn {
 /* Active-particle state passed into the pair body. Top-level pos +
  * h_search are runner-walker-facing fields (sink_env1 precedent —
  * Mode B walker reads these directly from the active struct). The
- * Jgas / Jstar fields come from the per-active UVM array (Phase 4.A.0
+ * Jgas / Jstar fields come from the per-active UVM array (the
  * DeviceContext extension). Trivially copyable for byte-level MPI
  * transfer in the Mode B remote path. */
 struct SinkEnv2ActiveState {
@@ -65,12 +66,11 @@ struct SinkEnv2ActiveState {
     Vec3<double>      vel;
     Vec3<double>      Jgas;
     Vec3<double>      Jstar;
-    NlrCommonScalars  scalars;
     int               origin_local_idx;
     int               origin_rank;
 };
 
-/* Phase 4.A.0 DeviceContext extension. Carries the UVM-resident
+/* DeviceContext extension. Carries the UVM-resident
  * per-active inputs (Jgas / Jstar) so load_active can read per-slot.
  * Allocated by populate_device_context, freed by cleanup_device_context
  * (RAII guard at runner exit on every dispatch path). Trivially
@@ -91,6 +91,7 @@ struct SinkEnv2DeviceContext : NeighborLoopDeviceContextBase {
 
 KOKKOS_INLINE_FUNCTION
 static void sink_env2_pair_kernel(const SinkEnv2ActiveState& active,
+                                  const NlrCommonScalars& scalars,
                                    const struct particle_data& neighbor_particle,
                                    struct sink_env_second_gpu_out& accum)
 {
@@ -116,9 +117,7 @@ static void sink_env2_pair_kernel(const SinkEnv2ActiveState& active,
             accum.MgasBulge_in_Kernel += (MyFloat)(2 * neighbor_particle.Mass);
         }
     }
-    if(neighbor_particle.Type == 4 ||
-       ((neighbor_particle.Type == 2 || neighbor_particle.Type == 3) &&
-        !active.scalars.comoving_integration_on)) {
+    if(is_galsf_stellar_candidate_type(neighbor_particle.Type, scalars.comoving_integration_on)) {
         if(dot(J_tmp, active.Jstar) < 0) {
             accum.MstarBulge_in_Kernel += (MyFloat)(2 * neighbor_particle.Mass);
         }
@@ -136,6 +135,7 @@ struct SinkEnv2Spec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "sink_env2";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (const j-pointer, MgasBulge/MstarBulge sums); no j-write -> threaded eval bit-identical */
     /* Legacy detector label preserved; differs from loop_name. Predates the
      * runner-template loop_name convention. Without this, the runner default
      * would label this Spec's detector "sink_env2" instead of the historical
@@ -158,14 +158,12 @@ struct SinkEnv2Spec {
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::AllTypes;
 
-    static constexpr double accum_tolerance = 1e-10;
-
     static bool is_active(int particle_index) { return sink_isactive(particle_index) != 0; }
 
     using CallScalars   = NlrCommonScalars;          /* common only — no extra globals */
     using ActiveData    = SinkEnv2ActiveState;
     using AccumData     = struct sink_env_second_gpu_out;
-    using DeviceContext = SinkEnv2DeviceContext;     /* Phase 4.A.0 extension */
+    using DeviceContext = SinkEnv2DeviceContext;
 
     /* NeighborData uses const pointers — sink_env2 is read-only on j-side
      * (mirrors sink_env1; differs from sink_feed which needs non-const for
@@ -197,7 +195,7 @@ struct SinkEnv2Spec {
                                       int active_slot, int i);
     static CallScalars populate_call_scalars(const neighbor_loop_args& args);
 
-    /* Phase 4.A.0 device-context lifecycle. populate copies host_inputs
+    /* Device-context lifecycle. populate copies host_inputs
      * into a UVM array; cleanup frees. cleanup runs unconditionally via
      * NlrDeviceContextCleanupGuard at runner exit on every path. */
     static void populate_device_context(const neighbor_loop_args& args, DeviceContext& ctx);
@@ -220,14 +218,16 @@ struct SinkEnv2Spec {
         active.vel[1] = (double)dctx.P[i].Vel[1];
         active.vel[2] = (double)dctx.P[i].Vel[2];
         active.h_search = h_search;
-        const SinkEnv2PerActiveIn& src = dctx.per_active_in[active_slot];
+        const SinkEnv2PerActiveIn zero_in{};
+        const SinkEnv2PerActiveIn& src = dctx.per_active_in ? dctx.per_active_in[active_slot]
+                                                            : zero_in;
         active.Jgas[0]  = (double)src.Jgas[0];
         active.Jgas[1]  = (double)src.Jgas[1];
         active.Jgas[2]  = (double)src.Jgas[2];
         active.Jstar[0] = (double)src.Jstar[0];
         active.Jstar[1] = (double)src.Jstar[1];
         active.Jstar[2] = (double)src.Jstar[2];
-        active.scalars  = scalars;
+        (void)scalars;
         active.origin_local_idx = active_slot;
         active.origin_rank      = -1;
         return active;
@@ -256,16 +256,33 @@ struct SinkEnv2Spec {
     static void pair_kernel(const ActiveData& active,
                              const NeighborData& neighbor,
                              AccumData& accum,
-                             NoScatter& /*scatter*/)
+                             NoScatter& /*scatter*/,
+                            const CallScalars& cs)
     {
-        sink_env2_pair_kernel(active, *neighbor.neighbor_particle, accum);
+        /* The list holds candidates, not only neighbours: the environment sums over the pairs
+           inside the symmetric kernel, r < max(h_i, h_j), with h_j this loop's reach. */
+        const struct particle_data &pj = *neighbor.neighbor_particle;
+        if(!gx_pair_accept_wrap_and_test(active.pos[0] - (double)pj.Pos[0], active.pos[1] - (double)pj.Pos[1],
+                                         active.pos[2] - (double)pj.Pos[2], active.h_search,
+                                         nlr_particle_symmetric_radius(pj, radius_policy), NGB_SEARCH_SYMMETRIC)) {return;}
+        sink_env2_pair_kernel(active, cs, *neighbor.neighbor_particle, accum);
     }
 
     static void apply_active_writeback(const neighbor_loop_args& args,
                                         int active_slot, int i,
                                         const AccumData& accum);
 
-    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum);
+    /* Per-field merge (Mode B remote). sink_env2 has only two additive fields. */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum)
+    {
+#define ACCUM_ADD(field)  local_accum.field += peer_accum.field;
+
+        ACCUM_ADD(MgasBulge_in_Kernel)
+        ACCUM_ADD(MstarBulge_in_Kernel)
+
+#undef ACCUM_ADD
+    }
 
     /* ====================================================================
      * ENGINE APPARATUS
@@ -274,10 +291,6 @@ struct SinkEnv2Spec {
     using IdentityFields = NoIdentity;
     using IterControl    = NotIterative;
 
-    /* ====================================================================
-     * DIAGNOSTICS — env-gated.
-     * ==================================================================== */
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
 };
 
 #endif /* SINK_GRAVACCRETION == 0 */

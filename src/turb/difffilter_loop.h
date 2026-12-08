@@ -1,10 +1,9 @@
 /* turb/difffilter_loop.h — DiffFilterSpec + DynDiffSpec for the runner-template
- * port of difffilter_evaluate_gpu / dynamicdiff_evaluate_gpu (Wave 5, item 1).
+ * port of difffilter_evaluate_gpu / dynamicdiff_evaluate_gpu.
  *
  * Both are non-iterative, scaled-symmetric gas-gas loops, pure i-side reduce
  * (no j-side writes, no ghost writeback). The symmetric search reaches
- * max(fac*h_i, fac*h_j) via the Spec hook symmetric_neighbor_radius_scale()
- * — see OPEN_3d_difffilter_design.md §2-3.
+ * max(fac*h_i, fac*h_j) via the Spec hook symmetric_neighbor_radius_scale().
  *
  * SSOT for the DiffFilter / DynamicDiff per-pair physics — supersedes the
  * legacy turb/difffilter_gpu.cc (retired in this commit).
@@ -13,7 +12,7 @@
  * has no include guards; the inline pair kernels below call kernel_main /
  * kernel_hinv). Same pattern as sink_feed_loop.h / thermal_fb_loop.h.
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef DIFFFILTER_LOOP_H
 #define DIFFFILTER_LOOP_H
@@ -77,19 +76,21 @@ struct DiffFilterNeighborData {
 
 struct DiffFilterSpec {
     static constexpr const char *loop_name = "difffilter";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (add/max/min reductions, const j); no j-write, no atomics -> threaded eval bit-identical */
 
     /* Scaled-symmetric gas-gas: search reaches max(fac*h_i, fac*h_j). */
     static constexpr int                    search_mode        = MODE_B_SEARCH_SYMMETRIC;
     static constexpr unsigned int           neighbor_type_mask = (1u << 0);  /* gas */
     static constexpr mode_b_radius_policy_t radius_policy       = MODE_B_RADIUS_DEFAULT;
+    /* The pair kernel drops every pair outside its own scaled radii, so a list
+     * searched wider is exact: the corridor's list is scaled by
+     * max(1, TurbDynamicDiffFac), wider than this loop's when the factor is below 1. */
+    static constexpr bool accepts_wider_neighbor_list = true;
 
     static constexpr WritePattern  write_pattern             = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind sidx_cache_kind           = SidxCacheKind::GasOnly;
     static constexpr bool          uses_ghost_writeback      = false;
     static constexpr bool          uses_ghost_write_detector = false;
-
-    /* Pure-read pair kernel (no j-writes) → no order dependence → tight oracle. */
-    static constexpr double accum_tolerance = 1e-10;
 
     using CallScalars    = DiffFilterCallScalars;
     using ActiveData     = DiffFilterActiveState;
@@ -113,9 +114,14 @@ struct DiffFilterSpec {
     static void        apply_active_writeback(const neighbor_loop_args& args,
                                               int active_slot, int i,
                                               const AccumData& accum);
-    static void        merge_accum(AccumData& local, const AccumData& peer);
-    static double      compare_accum(const AccumData& local, const AccumData& oracle);
-    static void        set_oracle_brute_pass(DeviceContext& ctx, bool on);
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local, const AccumData& peer)
+    {
+        local.norm_hat += peer.norm_hat;
+        for (int k = 0; k < 3; k++) local.velocity_bar_delta[k] += peer.velocity_bar_delta[k];
+        if (peer.filter_width_bar  > local.filter_width_bar)  local.filter_width_bar  = peer.filter_width_bar;
+        if (peer.max_dist_for_grad > local.max_dist_for_grad) local.max_dist_for_grad = peer.max_dist_for_grad;
+    }
 
     /* Scaled-symmetric search hook: j-side radius scaled by All.TurbDynamicDiffFac. */
     static double      symmetric_neighbor_radius_scale();
@@ -170,7 +176,8 @@ struct DiffFilterSpec {
     KOKKOS_INLINE_FUNCTION
     static void pair_kernel(const ActiveData& a,
                             const NeighborData& nb,
-                            AccumData& accum, NoScatter& /*scatter*/) {
+                            AccumData& accum, NoScatter& /*scatter*/,
+                            const CallScalars& /*cs*/) {
         if (!a.valid) return;
         if (nb.neighbor_particle == nullptr || nb.neighbor_cell == nullptr) return;
         struct particle_data& Pj = *nb.neighbor_particle;
@@ -251,8 +258,8 @@ struct DynDiffCallScalars {
 /* AccumData — fuses the legacy out0 + out_iter. dynamic_fac[/_const] additive
  * over all iterations; filter_width_hat max; the remaining fields are iter-0
  * only (apply_active_writeback gates them). maxima/minima are max/min
- * reductions, zero-initialized — see OPEN_3d_difffilter_design.md §6 for why
- * this fuses legacy kernel-init (±1e30) + host-scatter-from-0 exactly. */
+ * reductions, zero-initialized — this fuses legacy kernel-init (±1e30) +
+ * host-scatter-from-0 exactly. */
 struct DynDiffAccum {
     double dynamic_fac[3][3];
 #ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
@@ -300,17 +307,19 @@ struct DynDiffNeighborData {
 
 struct DynDiffSpec {
     static constexpr const char *loop_name = "dyndiff";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (add/max/min reductions, const j); no j-write, no atomics -> threaded eval bit-identical */
 
     static constexpr int                    search_mode        = MODE_B_SEARCH_SYMMETRIC;
     static constexpr unsigned int           neighbor_type_mask = (1u << 0);  /* gas */
     static constexpr mode_b_radius_policy_t radius_policy       = MODE_B_RADIUS_DEFAULT;
+    /* As DiffFilterSpec: the pair kernel drops every pair outside its own scaled
+     * radii, and the corridor's list may be scaled wider (factor below 1). */
+    static constexpr bool accepts_wider_neighbor_list = true;
 
     static constexpr WritePattern  write_pattern             = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind sidx_cache_kind           = SidxCacheKind::GasOnly;
     static constexpr bool          uses_ghost_writeback      = false;
     static constexpr bool          uses_ghost_write_detector = false;
-
-    static constexpr double accum_tolerance = 1e-10;
 
     using CallScalars    = DynDiffCallScalars;
     using ActiveData     = DynDiffActiveState;
@@ -337,9 +346,28 @@ struct DynDiffSpec {
     static void        apply_active_writeback(const neighbor_loop_args& args,
                                               int active_slot, int i,
                                               const AccumData& accum);
-    static void        merge_accum(AccumData& local, const AccumData& peer);
-    static double      compare_accum(const AccumData& local, const AccumData& oracle);
-    static void        set_oracle_brute_pass(DeviceContext& ctx, bool on);
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local, const AccumData& peer)
+    {
+        for (int k = 0; k < 3; k++) {
+            for (int v = 0; v < 3; v++) {
+                local.dynamic_fac[k][v]          += peer.dynamic_fac[k][v];
+#ifdef OUTPUT_TURB_DIFF_DYNAMIC_ERROR
+                local.dynamic_fac_const[k][v]    += peer.dynamic_fac_const[k][v];
+#endif
+                local.grad_velocity_hat[k][v]    += peer.grad_velocity_hat[k][v];
+                local.product_velocity_hat[k][v] += peer.product_velocity_hat[k][v];
+            }
+            if (peer.maxima_velocity_hat[k] > local.maxima_velocity_hat[k])
+                local.maxima_velocity_hat[k] = peer.maxima_velocity_hat[k];
+            if (peer.minima_velocity_hat[k] < local.minima_velocity_hat[k])
+                local.minima_velocity_hat[k] = peer.minima_velocity_hat[k];
+        }
+        if (peer.filter_width_hat > local.filter_width_hat)
+            local.filter_width_hat = peer.filter_width_hat;
+        local.dynamic_numerator_hat   += peer.dynamic_numerator_hat;
+        local.dynamic_denominator_hat += peer.dynamic_denominator_hat;
+    }
     static double      symmetric_neighbor_radius_scale();
 
     KOKKOS_INLINE_FUNCTION
@@ -386,7 +414,7 @@ struct DynDiffSpec {
         a.dynamic_numerator   = (double)Ci.Dynamic_numerator;
         a.dynamic_denominator = (double)Ci.Dynamic_denominator;
         a.filter_width_bar    = (double)Ci.FilterWidth_bar;
-        /* SHOULD_I_USE_SPH_GRADIENTS inlined (no macro coupling) — codex. */
+        /* SHOULD_I_USE_SPH_GRADIENTS inlined (no macro coupling). */
         a.sph_gradients_flag  = ((double)Ci.ConditionNumber > CONDITION_NUMBER_DANGER) ? 1 : 0;
         a.valid = ((double)ctx.P[i].Mass > 0 && (double)Ci.Density > 0
                    && a.kernel_radius > 0) ? 1 : 0;
@@ -418,7 +446,8 @@ struct DynDiffSpec {
     KOKKOS_INLINE_FUNCTION
     static void pair_kernel(const ActiveData& a,
                             const NeighborData& nb,
-                            AccumData& accum, NoScatter& /*scatter*/) {
+                            AccumData& accum, NoScatter& /*scatter*/,
+                            const CallScalars& /*cs*/) {
         if (!a.valid) return;
         if (nb.neighbor_particle == nullptr || nb.neighbor_cell == nullptr) return;
         struct particle_data& Pj = *nb.neighbor_particle;

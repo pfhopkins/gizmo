@@ -1,8 +1,12 @@
-/* grain_promotion.cc — Phase 17g: grain super-particle → solid body promotion.
- * Called from core/run.cc just before rearrange_particle_sequence().
+/* grain_promotion.cc — grain super-particle → solid body promotion.
+ * Called from core/run.cc alongside the other source terms. What it promotes is counted in
+ * Grains_promoted and folded into the gas block by the next rearrange_particle_sequence(), which
+ * is not part of this call.
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO. */
 
 #include "../declarations/allvars.h"
+#include "../core/proto.h"
+#include "../core/wakeup_sidecar.h"
 #include "grain_promotion.h"
 
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
@@ -40,8 +44,18 @@ void grain_promotion_parent_routine(void)
         grain_promotion_init_cellp(i);
 
         P[i].Type = 0;
+        refresh_eos_and_project(i, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED); /* pressure and sound speed (with the deviatoric stiffness) of the promoted material */
+        {   /* its first timestep is chosen before its first hydro force sets this: bound the pair timestep signal speed (2 max(c_i,c_j),
+               plus three times the approach speed) against the surrounding gas it carries (which includes its own material at rest) */
+            double c_promoted = CellP[i].effective_soundspeed(), c_gas = sqrt(gas_soundspeed2_around_grain(P[i].Gas_Temperature, P[i].Gas_fion));
+            double v_rel = sqrt((P[i].Gas_Velocity - P[i].Vel).norm_sq());
+            CellP[i].MaxSignalVel = 2. * DMAX(c_promoted, c_gas) + 3. * v_rel;
+        }
+        CellP[i].HydroWorkEstimate = 0; CellP[i].MinHydroWorkBin = -1;   /* a new cell; its gravity work history is kept */
+        force_tree_note_type_presence(i);  /* the element's type is final here, so tell the standing
+                                            * tree before anything walks it looking for that type */
         TimeBinCountGas[P[i].TimeBin]++;
-        P[i].wakeup = -1;
+        P[i].wakeup = -1; wakeup_sidecar_mark(i);
         NeedToWakeupParticles_local = 1;
         Grains_promoted++;
     }

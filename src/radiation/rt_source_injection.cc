@@ -25,10 +25,9 @@
  *    radiation-hydrodynamic approximations. Basically the same concept as
  *    injecting the radiation 'in a cell' surrounding the particle
  *
- *  Phase 4 / Wave 3 runner-template port (2026-05-17): the neighbor loop is now
- *  carried by RtSrcInjectionSpec via run_neighbor_loop<>. The legacy
- *  `rt_source_injection_evaluate_gpu` in rt_source_injection_gpu.cc is the
- *  cleanup commit's retirement target. This TU keeps the host orchestration:
+ *  The neighbor loop is carried by RtSrcInjectionSpec via run_neighbor_loop<>.
+ *  The legacy `rt_source_injection_evaluate_gpu` in rt_source_injection_gpu.cc
+ *  is superseded and slated for removal. This TU keeps the host orchestration:
  *  the gas self-source preloop, the rt_sourceinjection_active_check filter,
  *  the toplevel active-list build, and (under
  *  GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) the post-runner testproblem
@@ -63,14 +62,19 @@ void rt_source_injection_initial_operations_preloop(void);
 void rt_source_injection_initial_operations_preloop(void)
 {
     /* first, we do a loop over the gas particles themselves. these are trivial -- they don't need to share any information,
-     they just determine their own source functions. so we don't need to do any loops. and we can zero everything before the loop below. */
-    if(!(RT_SOURCES & 1)) return; // we skip this if gas cells don't have explicit source terms
+     they just determine their own source functions. so we don't need to do any loops. and we can zero everything before the loop below.
+     Active-gas loop: each cell's own source function updates on its own timestep;
+     ActiveParticleList also never contains ghost slots, so this stays correct
+     while a ghost pool is materialized inside NumPart. */
+#ifdef RT_INJECT_PHOTONS_DISCRETELY
+    if(!(RT_SOURCES & 1)) return; // gas cells have no explicit source terms and discrete injection does not write Rad_Je: nothing to do
+#endif
 
-    int j;
-    for(j=0;j<NumPart;j++) {
+    for(int j : ActiveParticleList) {
         if(P[j].Type==0) {
             double lum[N_RT_FREQ_BINS]; int k;
-            for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].Rad_Je[k]=0;} // need to zero -before- calling injection //
+            for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[j].Rad_Je[k]=0;} // need to zero -before- calling injection: continuous injection adds to it //
+            if(!(RT_SOURCES & 1)) {continue;} // gas cells have no explicit source terms
             int active_check = rt_get_source_luminosity(j,0,lum, P, CellP);
             /* here is where we would need to code some source luminosity for the gas */
             for(k=0;k<N_RT_FREQ_BINS;k++) if(active_check) {CellP[j].Rad_Je[k]=lum[k];}
@@ -97,8 +101,8 @@ void rt_source_injection_initial_operations_preloop(void)
  * for future test problems anyways"). Codebase convention `boxSize_Z` is used
  * for the z-slab (see e.g. rt_utilities.cc:108-110 for the same convention).
  *
- * Runs unconditionally on every rank — does NOT short-circuit on
- * global_num_active==0. This is INTENTIONAL: the helper imposes a problem-
+ * Runs unconditionally on every rank — does NOT short-circuit when
+ * no rank has an active source. This is INTENTIONAL: the helper imposes a problem-
  * specific boundary CONDITION on flux fields in the testproblem's z-slab
  * boundary layer regardless of which sources fired this step. It is boundary
  * maintenance, NOT "touched by source" cleanup. (The legacy in-pair
@@ -160,10 +164,12 @@ void rt_source_injection(void)
      * NumPart) avoids double-deposit from ghost-imported sources. */
     std::vector<int>          active_src;
     std::vector<RtSrcLocalIn> host_locals;
+    int any_local_sink = 0;
     for (int i : ActiveParticleList) {
         if (!rt_sourceinjection_active_check(i)) continue;
         RtSrcLocalIn loc;
         rt_source_injection_fill_local(i, P, CellP, &loc);
+        if (P[i].Type == 5) { any_local_sink = 1; }
         active_src.push_back(i);
         host_locals.push_back(loc);
     }
@@ -171,11 +177,15 @@ void rt_source_injection(void)
 
     /* Collective-symmetry: every rank must enter the runner so MPI collectives
      * inside (ghost_exchange, Allreduce, ghost_writeback Alltoallv) stay in
-     * lockstep on multi-rank runs. Short-circuit only when globally zero. */
-    int global_num_active = 0;
-    MPI_Allreduce(&num_active, &global_num_active, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    if (global_num_active > 0) {
-        rt_source_injection_run_loop(active_src.data(), host_locals.data(), num_active);
+     * lockstep on multi-rank runs. Short-circuit only when globally zero.
+     * Pack any_active_sink into the same Allreduce (zero extra collectives) so
+     * RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION builds can also use ONEWAY on steps
+     * without active sinks. */
+    int local_flags[2] = { (num_active > 0) ? 1 : 0, any_local_sink };
+    int global_flags[2] = { 0, 0 };
+    MPI_Allreduce(local_flags, global_flags, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if (global_flags[0]) {
+        rt_source_injection_run_loop(active_src.data(), host_locals.data(), num_active, global_flags[1]);
     }
 
 #if defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION) && defined(RT_EVOLVE_FLUX)
@@ -185,7 +195,7 @@ void rt_source_injection(void)
     rt_source_injection_apply_grain_rdi_boundary_fixup();
 #endif
 
-    CPU_Step[CPU_RTNONFLUXOPS] += measure_time(); /* collect timings and reset clock for next timing */
+    cpu_charge(CPU_RTNONFLUXOPS, measure_time()); /* collect timings and reset clock for next timing */
 }
 
 

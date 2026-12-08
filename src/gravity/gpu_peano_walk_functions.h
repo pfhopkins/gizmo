@@ -1,15 +1,15 @@
-/* gpu_peano_walk_functions.h -- Step 13 Phase 6.5c1
+/* gpu_peano_walk_functions.h
  *
  * KOKKOS_INLINE_FUNCTION primitives for device-side Peano-Hilbert key
  * computation and TopNodes-tree walking.  Mirrors the host implementation
  * in system/peano.cc (peano_and_morton_key) and gravity/forcetree.cc lines
  * 236-249 (TopNodes walk + DomainNodeIndex lookup).
  *
- * Why device-side: Phase 6.5 GPU tree-build kernel needs to assign each
+ * Why device-side: the GPU tree-build kernel needs to assign each
  * particle to its topleaf before sorting and emitting topology.  Doing
- * this on host would be a silent rollback of the Phase 6 goal of
- * eliminating per-tree-build CPU cost.  Per-particle Peano walk is
- * embarrassingly parallel and well-suited to GPU.
+ * this on host would be a silent rollback of the goal of eliminating
+ * per-tree-build CPU cost.  Per-particle Peano walk is embarrassingly
+ * parallel and well-suited to GPU.
  *
  * Lookup tables: subpix3[48][8] and rottable3[48][8] from system/peano.cc
  * are replicated here as static constexpr arrays.  Each is 384 bytes; both
@@ -31,7 +31,7 @@
 
 #include "../declarations/typedefs.h"
 #include "../declarations/allvars.h"   /* topnode_data definition */
-#include "gpu_morton_functions.h"      /* Morton128 + gpu_morton_double_to_int42 */
+#include "gpu_morton_functions.h"      /* Morton128 */
 
 /* ----------------------- Peano-Hilbert lookup tables ---------------------- */
 /* Replicated verbatim from system/peano.cc.
@@ -192,24 +192,33 @@ KOKKOS_INLINE_FUNCTION peanokey gpu_peano_and_morton_key(uint64_t  x,
 }
 
 /* Walk the TopNodes tree using the Peano-Hilbert key and return the
- * topleaf id (0..NTopleaves).  Mirrors gravity/forcetree.cc lines 243-249.
+ * topleaf id (0..NTopleaves).
  *
  *   tn         -- device-accessible TopNodes mirror
  *   key        -- particle's Peano-Hilbert key
  *
  * Returns leaf id; caller can index DomainNodeIndex[leaf] for the absolute
  * Nodes[] slot if needed.  Invariant: tn[no].Daughter < 0 marks a leaf
- * in the topnode tree. */
+ * in the topnode tree.
+ *
+ * The child index is the three key bits for this level, taken as a field.  Read that way it is
+ * 0..7 for ANY key whatsoever, so the descent stays inside the daughter block by construction and
+ * cannot run off tn[].  Deriving it arithmetically instead -- (key - StartKey) / (Size/8) -- agrees
+ * on a well-formed top tree, where Size is a power of eight and StartKey is aligned, but it is only
+ * as bounded as its inputs: peanokey is signed, so a key below StartKey yields a negative index and
+ * one past the node's span yields 8 or more.  The two host copies of this descent
+ * (domain_toptree_leaf, ghost_toptree_leaf) have always used the field form; this is the same
+ * algorithm, and it drops a 128-bit division from a per-particle device path. */
 KOKKOS_INLINE_FUNCTION int gpu_topleaf_for_key(const struct topnode_data *tn,
                                                peanokey                   key)
 {
-    int no = 0;
+    int      no    = 0;
+    peanokey mask  = ((peanokey)7) << (3 * (BITS_PER_DIMENSION - 1));
+    int      shift = 3 * (BITS_PER_DIMENSION - 1);
     while(tn[no].Daughter >= 0) {
-        peanokey rel  = (peanokey)(key - tn[no].StartKey);
-        peanokey size = tn[no].Size;
-        peanokey step = (peanokey)(size / 8);
-        int      child= (int)(rel / step);
-        no = tn[no].Daughter + child;
+        no = tn[no].Daughter + (int)((key & mask) >> shift);
+        mask >>= 3;
+        shift -= 3;
     }
     return tn[no].Leaf;
 }

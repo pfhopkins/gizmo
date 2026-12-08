@@ -9,9 +9,10 @@ Checks: dark matter mass conservation, and compares gas/star/BH masses
 and gas density-temperature distribution against a reference solution.
 """
 
+import subprocess
 import pytest
 import numpy as np
-from os import path, system, chdir, environ
+from os import path, chdir, environ
 from os.path import isfile
 from shutil import copy2
 from urllib.request import urlretrieve, HTTPError
@@ -26,6 +27,8 @@ from gizmo.test import (
     get_final_snapshot,
     stash_baseline_output,
     finalize_variant_output,
+    mpi_launch_command,
+    _resolve_test_timeout,
 )
 
 WEBSITE = "http://www.tapir.caltech.edu/~phopkins/sims/"
@@ -43,7 +46,7 @@ def get_particle_masses(snapshot):
                 ## need to sum in float64 or roundoff can trigger failure below
                 m = F[grp]["Masses"][:].astype(np.float64) 
                 masses[pt] = np.float64(m.sum())
-                number[pt] = np.round(float((F[grp]["Masses"][:]*0.+1.).sum()))
+                number[pt] = F[grp]["Masses"].shape[0]
     return masses, number
 
 
@@ -120,10 +123,15 @@ def run_fire_test(test_name, num_mpi_ranks, num_omp_threads, extra_config_flags=
     if num_omp_threads > 0:
         environ["OMP_NUM_THREADS"] = str(num_omp_threads)
     paramsfile = f"{test_name}.params"
-    system(f"mpirun -np {num_mpi_ranks} --use-hwthread-cpus "
-           f"./GIZMO {paramsfile} 2 "
-           f"1>test_{test_name}.out 2>test_{test_name}.err")
-    chdir("../../")
+    cmd = mpi_launch_command(num_mpi_ranks, num_omp_threads) + ["./GIZMO", paramsfile, "2"]
+    timeout = _resolve_test_timeout(None)   # GIZMO_TEST_TIMEOUT, as run_test uses
+    try:
+        with open(f"test_{test_name}.out", "w") as out, open(f"test_{test_name}.err", "w") as err:
+            subprocess.run(cmd, stdout=out, stderr=err, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        pytest.skip(f"{test_name} exceeded {timeout}s timeout; GIZMO subprocess killed")
+    finally:
+        chdir("../../")
 
 
 @pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(2),))

@@ -1,5 +1,5 @@
 /* rt_source_injection_local_in.h — host-clean per-source input pack for the
- * runner-template port of rt_source_injection (Phase 4 / Wave 3).
+ * runner-template port of rt_source_injection.
  *
  * This struct lives in its own tiny header so the host orchestration TU
  * (radiation/rt_source_injection.cc) can build `std::vector<RtSrcLocalIn>`
@@ -28,6 +28,12 @@ struct RtSrcLocalIn {
     MyFloat        Luminosity[N_RT_FREQ_BINS];
 #if defined(RT_EVOLVE_FLUX)
     Vec3<MyFloat>  Vel;
+#endif
+#if defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
+    int            Is_Sink;             /* sinks inject with the angle weights normalised in sink_feed; other sources with the kernel weight */
+#endif
+#if defined(RT_REINJECT_ACCRETED_PHOTONS)
+    MyFloat        Reinjected_Energy;   /* the part of the last band's Luminosity that is returned accreted radiation, not emission */
 #endif
 #if defined(RT_REPROCESS_INJECTED_PHOTONS) && defined(RT_CHEM_PHOTOION)
     MyDouble       Dt;

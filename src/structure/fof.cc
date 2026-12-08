@@ -5,14 +5,18 @@
 #include <math.h>
 #include <vector>
 #include <algorithm>
+#include <climits>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <inttypes.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/wakeup_sidecar.h"
 #include "../declarations/gpu_rng.h"
 #include "../mesh/neighbor_list.h"
 #include "group_search.h"
+#include "../mesh/gpu_neighbor_list.h"
+#include "../system/mpi_alltoallv_typed.h"
 
 /*! \file fof.c
  *  \brief parallel FoF group finder
@@ -61,7 +65,7 @@ static struct fofdata_out
 static struct fof_particle_list
 {
   MyIDType MinID;
-  MyIDType MinIDTask;
+  MyIDType MinIDOwner;   /* the routing task is group_search_owner_task(MinIDOwner) */
   int Pindex;
 }
  *FOF_PList;
@@ -73,12 +77,14 @@ static fof_id_list *ID_list;
 
 static double LinkL;
 static int NgroupsExt, Nids;
+static long long fof_ids_in_previous_files;   /* IDs written by lower ranks: the group_ids file header field */
 
 static int MyFOF_PRIMARY_LINK_TYPES;
 static int MyFOF_SECONDARY_LINK_TYPES;
 static int MyFOF_GROUP_MIN_SIZE;
 
 static MyIDType *Head, *Len, *Next, *Tail, *MinID, *MinIDTask;
+static MyIDType *MinIDOwner;   /* per-particle label owner, alongside MinID (group_search_owner_key) */
 static char *NonlocalFlag;
 
 
@@ -88,8 +94,8 @@ static float *fof_nearest_rkern;
 
 struct fof_label_t
 {
-  MyIDType id;
-  MyIDType task;
+  MyIDType MinID;
+  MyIDType MinIDOwner;   /* task and local index of the particle carrying MinID: IDs can repeat, so MinID alone does not name a group */
 };
 
 struct fof_remote_edge_t
@@ -103,15 +109,19 @@ struct fof_label_update_t
 {
   int index;
   MyIDType id;
-  MyIDType task;
+  MyIDType owner;
 };
 
-static inline int fof_label_less(const fof_label_t &a, const fof_label_t &b)
+/* the one ordering of groups everywhere below: by minimum particle ID, then by the owner of that particle,
+   since split and spawned particles keep their parent's ID and two groups can share a minimum ID */
+template<class A, class B> static inline int fof_key_cmp(const A &a, const B &b)
 {
-  if(a.id < b.id) return 1;
-  if(a.id > b.id) return 0;
-  return a.task < b.task;
+  if(a.MinID != b.MinID) {return (a.MinID < b.MinID) ? -1 : +1;}
+  if(a.MinIDOwner != b.MinIDOwner) {return (a.MinIDOwner < b.MinIDOwner) ? -1 : +1;}
+  return 0;
 }
+
+static inline int fof_label_less(const fof_label_t &a, const fof_label_t &b) {return fof_key_cmp(a, b) < 0;}
 
 static int fof_dsu_find(std::vector<int> &parent, int x)
 {
@@ -140,29 +150,63 @@ static void fof_exchange_label_updates(const std::vector<fof_label_update_t> &se
 {
   std::vector<int> recv_count(NTask, 0), send_disp(NTask, 0), recv_disp(NTask, 0);
   MPI_Alltoall((void *)send_count.data(), 1, MPI_INT, recv_count.data(), 1, MPI_INT, MPI_COMM_WORLD);
-  int total_send = 0, total_recv = 0;
+  long long total_send_ll = 0, total_recv_ll = 0;
   for(int task = 0; task < NTask; task++)
     {
-      if(task > 0)
-        {
-          send_disp[task] = send_disp[task - 1] + send_count[task - 1];
-          recv_disp[task] = recv_disp[task - 1] + recv_count[task - 1];
-        }
-      total_send += send_count[task];
-      total_recv += recv_count[task];
+      send_disp[task] = (int)total_send_ll;
+      recv_disp[task] = (int)total_recv_ll;
+      total_send_ll += send_count[task];
+      total_recv_ll += recv_count[task];
     }
+  if(total_send_ll > INT_MAX || total_recv_ll > INT_MAX)
+    gizmo_request_controlled_stop(990513, "fof label exchange: more than INT_MAX updates sent or received by one task", __FILE__, __LINE__, __FUNCTION__);
+  gizmo_exit_bad_stop_if_requested("fof:label_exchange_size");
+  const int total_send = (int)total_send_ll, total_recv = (int)total_recv_ll;
   recv_updates.resize(total_recv);
 
-  std::vector<int> send_bytes(NTask), recv_bytes(NTask), send_bdisp(NTask), recv_bdisp(NTask);
-  for(int task = 0; task < NTask; task++)
+  gizmo_mpi_alltoallv_typed(total_send > 0 ? send_updates.data() : NULL, send_count.data(), send_disp.data(),
+                            total_recv > 0 ? recv_updates.data() : NULL, recv_count.data(), recv_disp.data(),
+                            sizeof(fof_label_update_t), MPI_COMM_WORLD);
+}
+
+/* Neighbour lists of the sources [0, n) in batches: one list of all of a task's sources grows with the density (in a halo
+   centre a particle has of order 1e5 neighbours within the linking length) and can exceed the task's memory.  A batch is at
+   most FOF_NGB_MAX_SOURCES sources, and its pair count is bounded before any pair is allocated: the builder counts each
+   source's neighbours first and, above the bound, reports the longest prefix of the batch that fits, which is searched instead
+   (a single source above the bound is searched alone).  The bound is FOF_NGB_PAIR_BUDGET pairs, or a quarter of the working
+   pool's free bytes at 16 bytes per pair if that is smaller.  The next batch is sized from the pair density of the last one.
+   visit(first, count, nl) sees each batch's list, rows 0..count-1 = sources first..first+count-1.  Rank-local (no
+   communication): if a build has requested a stop (an allocation it could not have), the batches end at once and 1 is
+   returned; the caller drains the stop where every task meets. */
+#define FOF_NGB_PAIR_BUDGET (1LL << 25)   /* 128 MB of neighbour indices */
+#define FOF_NGB_MAX_SOURCES (1 << 16)     /* the builder's walk scratch is 2 KB per source: 128 MB */
+template <typename Visit>
+static int fof_neighbor_batches(std::vector<particle_data> &pool, gpu_spatial_index_t *idx, int *src, double *rad, size_t n,
+                                int type_mask, Visit visit, long long *nbatch, long long *maxpairs)
+{
+  size_t chunk = 1024;
+  for(size_t a0 = 0; a0 < n;)
     {
-      send_bytes[task] = send_count[task] * (int)sizeof(fof_label_update_t);
-      recv_bytes[task] = recv_count[task] * (int)sizeof(fof_label_update_t);
-      send_bdisp[task] = send_disp[task] * (int)sizeof(fof_label_update_t);
-      recv_bdisp[task] = recv_disp[task] * (int)sizeof(fof_label_update_t);
+      long long bound = (long long)(FreeBytes / 64);
+      if(bound > FOF_NGB_PAIR_BUDGET) {bound = FOF_NGB_PAIR_BUDGET;}
+      int na = (int)((chunk < n - a0) ? chunk : n - a0), fit = na;
+      neighbor_list_t nl = {NULL, NULL, 0, 0};
+      group_search_build_cross_type_nl(pool, src + a0, na, rad + a0, type_mask, &nl, idx, bound, &fit);
+      if(fit < na && !gizmo_controlled_stop_local_reason())
+        {
+          free_neighbor_list(&nl); na = fit;   /* the counts say this prefix fits */
+          group_search_build_cross_type_nl(pool, src + a0, na, rad + a0, type_mask, &nl, idx, -1, NULL);
+        }
+      if(gizmo_controlled_stop_local_reason()) {free_neighbor_list(&nl); return 1;}
+      const long long pairs = (long long)nl.total_pairs;
+      visit(a0, (size_t)na, nl);
+      free_neighbor_list(&nl);
+      a0 += na; (*nbatch)++; if(pairs > *maxpairs) {*maxpairs = pairs;}
+      double next = (pairs > 0) ? (double)na * (double)bound / (double)pairs : 4.0 * (double)na;
+      if(next > 4.0 * (double)na) {next = 4.0 * (double)na;}
+      chunk = (next < 64) ? 64 : ((next > (double)FOF_NGB_MAX_SOURCES) ? (size_t)FOF_NGB_MAX_SOURCES : (size_t)next);
     }
-  MPI_Alltoallv((void *)(total_send > 0 ? send_updates.data() : NULL), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                (void *)(total_recv > 0 ? recv_updates.data() : NULL), recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+  return 0;
 }
 
 static void fof_find_groups_modern(void)
@@ -173,8 +217,6 @@ static void fof_find_groups_modern(void)
     if(P[i].Mass > 0 && ((1 << P[i].Type) & MyFOF_PRIMARY_LINK_TYPES))
       primary_indices.push_back(i);
 
-  if(primary_indices.empty()) return;
-
   std::vector<int> local_to_primary(NumPart, -1);
   std::vector<int> parent(primary_indices.size()), rank(primary_indices.size(), 0);
   std::vector<fof_label_t> root_label(primary_indices.size());
@@ -183,44 +225,76 @@ static void fof_find_groups_modern(void)
       int i = primary_indices[a];
       local_to_primary[i] = a;
       parent[a] = a;
-      root_label[a].id = P[i].ID;
-      root_label[a].task = ThisTask;
+      root_label[a].MinID = P[i].ID;
+      root_label[a].MinIDOwner = group_search_owner_key(ThisTask, i);
     }
 
   group_search_import_pool_t import_pool;
   group_search_import_particles(MyFOF_PRIMARY_LINK_TYPES, MyFOF_PRIMARY_LINK_TYPES, LinkL, NULL, NULL, import_pool);
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+  {
+    long long ng = (long long)import_pool.ghost_home_task.size(), ng_max = 0;
+    MPI_Allreduce(&ng, &ng_max, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    PRINT_STATUS("FOF: imported particles for the primary search: at most %lld on one task (%zu bytes each)", ng_max, sizeof(particle_data));
+  }
+#endif
 
   std::vector<double> radii(primary_indices.size(), LinkL);
-  neighbor_list_t nl = {NULL, NULL, 0, 0};
-  group_search_build_cross_type_nl(import_pool.particles, primary_indices.data(), primary_indices.size(),
-                                   radii.data(), MyFOF_PRIMARY_LINK_TYPES, &nl);
-
-  std::vector<fof_remote_edge_t> remote_edges;
-  for(size_t a = 0; a < primary_indices.size(); a++)
-    {
-      int i = primary_indices[a];
-      for(int n = nl.offsets[a]; n < nl.offsets[a + 1]; n++)
+  /* boundary edges as (ghost, local component): one per pair is enough, since a component sends its one label to the ghost's
+     home (deduplicated after every batch, with the components as they stand then, and once more at the end) */
+  std::vector<std::pair<int, int> > ghost_comp;
+  size_t dedupe_thresh = 4096;
+  auto dedupe_edges = [&]() {
+      for(size_t e = 0; e < ghost_comp.size(); e++) {ghost_comp[e].second = fof_dsu_find(parent, ghost_comp[e].second);}
+      std::sort(ghost_comp.begin(), ghost_comp.end());
+      ghost_comp.erase(std::unique(ghost_comp.begin(), ghost_comp.end()), ghost_comp.end());
+      dedupe_thresh = (ghost_comp.size() * 2 > 4096) ? ghost_comp.size() * 2 : 4096;
+  };
+  long long nbatch = 0, maxpairs = 0;
+  gpu_spatial_index_t pool_idx = {};   /* one spatial index of the import pool for all batches */
+  fof_neighbor_batches(import_pool.particles, &pool_idx, primary_indices.data(), radii.data(), primary_indices.size(), MyFOF_PRIMARY_LINK_TYPES,
+    [&](size_t first, size_t count, const neighbor_list_t &nl) {
+      for(size_t r = 0; r < count; r++)
         {
-          int j = nl.neighbors[n];
-          if(j == i) continue;
-          if(group_search_distance2_particles(import_pool.particles[i], import_pool.particles[j]) >= LinkL * LinkL) continue;
-          if(j < NumPart)
+          const size_t a = first + r;
+          int i = primary_indices[a];
+          for(int64_t n = nl.offsets[r]; n < nl.offsets[r + 1]; n++)
             {
-              int b = (j >= 0 && j < NumPart) ? local_to_primary[j] : -1;
-              if(b >= 0) fof_dsu_union(parent, rank, root_label, a, b);
-            }
-          else
-            {
-              int g = j - NumPart;
-              fof_remote_edge_t edge;
-              edge.local_index = i;
-              edge.remote_task = import_pool.ghost_home_task[g];
-              edge.remote_index = import_pool.ghost_home_index[g];
-              remote_edges.push_back(edge);
+              int j = nl.neighbors[n];
+              if(j == i) continue;
+              if(group_search_distance2_particles(import_pool.particles[i], import_pool.particles[j]) >= LinkL * LinkL) continue;
+              if(j < NumPart)
+                {
+                  int b = (j >= 0 && j < NumPart) ? local_to_primary[j] : -1;
+                  if(b >= 0) fof_dsu_union(parent, rank, root_label, a, b);
+                }
+              else
+                {
+                  ghost_comp.push_back(std::make_pair(j - NumPart, (int)a));
+                }
             }
         }
+      if(ghost_comp.size() >= dedupe_thresh) {dedupe_edges();}
+    }, &nbatch, &maxpairs);
+  gpu_spatial_index_free(&pool_idx);
+  gizmo_exit_bad_stop_if_requested("fof:primary_neighbour_search");
+  dedupe_edges();
+  std::vector<fof_remote_edge_t> remote_edges(ghost_comp.size());
+  for(size_t e = 0; e < ghost_comp.size(); e++)
+    {
+      const int g = ghost_comp[e].first;
+      remote_edges[e].local_index = primary_indices[ghost_comp[e].second];
+      remote_edges[e].remote_task = import_pool.ghost_home_task[g];
+      remote_edges[e].remote_index = import_pool.ghost_home_index[g];
     }
-  free_neighbor_list(&nl);
+  std::vector<std::pair<int, int> >().swap(ghost_comp);
+#ifdef OUTPUT_ADDITIONAL_RUNINFO
+  {
+    long long nb_max = 0, mp_max = 0;
+    MPI_Allreduce(&nbatch, &nb_max, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD); MPI_Allreduce(&maxpairs, &mp_max, 1, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    PRINT_STATUS("FOF: primary neighbour search in at most %lld batches per task, largest batch %lld pairs (at most %lld)", nb_max, mp_max, (long long)FOF_NGB_PAIR_BUDGET);
+  }
+#endif
 
   long long n_remote_edges_local = remote_edges.size(), n_remote_edges_global = 0;
   MPI_Allreduce(&n_remote_edges_local, &n_remote_edges_global, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
@@ -248,8 +322,8 @@ static void fof_find_groups_modern(void)
           int root = fof_dsu_find(parent, a);
           int off = cursor[edge.remote_task]++;
           send_updates[off].index = edge.remote_index;
-          send_updates[off].id = root_label[root].id;
-          send_updates[off].task = root_label[root].task;
+          send_updates[off].id = root_label[root].MinID;
+          send_updates[off].owner = root_label[root].MinIDOwner;
         }
 
       std::vector<fof_label_update_t> recv_updates;
@@ -263,7 +337,7 @@ static void fof_find_groups_modern(void)
           int a = local_to_primary[idx];
           if(a < 0) continue;
           int root = fof_dsu_find(parent, a);
-          fof_label_t incoming = {recv_updates[u].id, recv_updates[u].task};
+          fof_label_t incoming = {recv_updates[u].id, recv_updates[u].owner};
           if(fof_label_less(incoming, root_label[root]))
             {
               root_label[root] = incoming;
@@ -288,8 +362,9 @@ static void fof_find_groups_modern(void)
     {
       int i = primary_indices[a];
       int root = fof_dsu_find(parent, a);
-      MinID[i] = root_label[root].id;
-      MinIDTask[i] = root_label[root].task;
+      MinID[i] = root_label[root].MinID;
+      MinIDOwner[i] = root_label[root].MinIDOwner;
+      MinIDTask[i] = group_search_owner_task(MinIDOwner[i]);
       Head[i] = i;
     }
 }
@@ -302,11 +377,16 @@ static void fof_find_nearest_dmparticle_modern(void)
     if(P[i].Mass > 0 && ((1 << P[i].Type) & MyFOF_SECONDARY_LINK_TYPES))
       secondary_indices.push_back(i);
 
-  if(secondary_indices.empty()) return;
+  {   /* every rank takes part in the collective import and search below, even with nothing of its own to attach */
+    int any_local = secondary_indices.empty() ? 0 : 1, any_global = 0;
+    MPI_Allreduce(&any_local, &any_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(!any_global) return;
+  }
 
   group_search_import_pool_t import_pool;
   group_search_import_particles(MyFOF_SECONDARY_LINK_TYPES, MyFOF_PRIMARY_LINK_TYPES, 4.0 * LinkL,
-                                MinID, MinIDTask, import_pool);
+                                MinID, MinIDOwner, import_pool);
+  gpu_spatial_index_t pool_idx = {};   /* one spatial index of the import pool for all passes and batches */
 
   std::vector<double> nearest_dist2(secondary_indices.size(), MAX_REAL_NUMBER);
   std::vector<unsigned char> done(secondary_indices.size(), 0);
@@ -329,48 +409,53 @@ static void fof_find_nearest_dmparticle_modern(void)
             active_radii.push_back(radius[a]);
           }
 
-      if(active_sources.empty()) break;
-
-      neighbor_list_t nl = {NULL, NULL, 0, 0};
-      group_search_build_cross_type_nl(import_pool.particles, active_sources.data(), active_sources.size(),
-                                       active_radii.data(), MyFOF_PRIMARY_LINK_TYPES, &nl);
-
-      for(size_t aa = 0; aa < active_sources.size(); aa++)
+      /* a rank with nothing left still takes part in the collective test at the end of the pass */
+      if(!active_sources.empty())
         {
-          int i = active_sources[aa];
-          int sec_pos = secondary_pos_by_index[i];
-          if(sec_pos < 0) continue;
-          double best_r2 = nearest_dist2[sec_pos];
-          int best_j = -1;
-          for(int n = nl.offsets[aa]; n < nl.offsets[aa + 1]; n++)
-            {
-              int j = nl.neighbors[n];
-              double r2 = group_search_distance2_particles(import_pool.particles[i], import_pool.particles[j]);
-              if(r2 < best_r2 && r2 < active_radii[aa] * active_radii[aa])
-                {
-                  best_r2 = r2;
-                  best_j = j;
-                }
-            }
-          if(best_j >= 0)
-            {
-              nearest_dist2[sec_pos] = best_r2;
-              done[sec_pos] = 1;
-              if(best_j < NumPart)
-                {
-                  MinID[i] = MinID[best_j];
-                  MinIDTask[i] = MinIDTask[best_j];
-                }
-              else
-                {
-                  int g = best_j - NumPart;
-                  MinID[i] = import_pool.ghost_label_id[g];
-                  MinIDTask[i] = import_pool.ghost_label_task[g];
-                }
-              Head[i] = i;
-            }
+          long long nbatch = 0, maxpairs = 0;
+          fof_neighbor_batches(import_pool.particles, &pool_idx, active_sources.data(), active_radii.data(), active_sources.size(), MyFOF_PRIMARY_LINK_TYPES,
+            [&](size_t first, size_t count, const neighbor_list_t &nl) {
+            for(size_t r = 0; r < count; r++)
+              {
+                const size_t aa = first + r;
+                int i = active_sources[aa];
+                int sec_pos = secondary_pos_by_index[i];
+                if(sec_pos < 0) continue;
+                double best_r2 = nearest_dist2[sec_pos];
+                int best_j = -1;
+                for(int64_t n = nl.offsets[r]; n < nl.offsets[r + 1]; n++)
+                  {
+                    int j = nl.neighbors[n];
+                    double r2 = group_search_distance2_particles(import_pool.particles[i], import_pool.particles[j]);
+                    if(r2 < best_r2 && r2 < active_radii[aa] * active_radii[aa])
+                      {
+                        best_r2 = r2;
+                        best_j = j;
+                      }
+                  }
+                if(best_j >= 0)
+                  {
+                    nearest_dist2[sec_pos] = best_r2;
+                    done[sec_pos] = 1;
+                    if(best_j < NumPart)
+                      {
+                        MinID[i] = MinID[best_j];
+                        MinIDOwner[i] = MinIDOwner[best_j];
+                        MinIDTask[i] = MinIDTask[best_j];
+                      }
+                    else
+                      {
+                        int g = best_j - NumPart;
+                        MinID[i] = import_pool.ghost_label_id[g];
+                        MinIDOwner[i] = import_pool.ghost_label_owner[g];
+                        MinIDTask[i] = group_search_owner_task(MinIDOwner[i]);
+                      }
+                    Head[i] = i;
+                  }
+              }
+            }, &nbatch, &maxpairs);
         }
-      free_neighbor_list(&nl);
+      gizmo_exit_bad_stop_if_requested("fof:secondary_neighbour_search");   /* every task, every pass */
 
       int nleft_local = 0;
       for(size_t a = 0; a < secondary_indices.size(); a++)
@@ -387,7 +472,7 @@ static void fof_find_nearest_dmparticle_modern(void)
               done[a] = 1;
             }
         }
-      MPI_Allreduce(&nleft_local, &nleft_global, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+      {int any_left = (nleft_local > 0) ? 1 : 0; MPI_Allreduce(&any_left, &nleft_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);}   /* any rank still searching */
       iter++;
       if(iter > MAXITER)
         {
@@ -398,6 +483,7 @@ static void fof_find_nearest_dmparticle_modern(void)
         }
     }
   while(nleft_global > 0);
+  gpu_spatial_index_free(&pool_idx);
 }
 
 
@@ -421,7 +507,7 @@ void fof_fof(int num)
       printf("\nBegin to compute FoF group catalogues...  (presently allocated=%g MB)\n", AllocatedBytes / (1024.0 * 1024.0));
     }
 
-  CPU_Step[CPU_MISC] += measure_time();
+  cpu_charge(CPU_MISC, measure_time());
 
 
   for(i = 0, ndm = 0, mass = 0; i < NumPart; i++)
@@ -442,6 +528,35 @@ void fof_fof(int num)
 
     PRINT_STATUS("Comoving linking length: %g : (presently allocated=%g MB) ",LinkL,AllocatedBytes / (1024.0 * 1024.0))
 
+#ifdef SUBFIND
+  /* SUBFIND builds its own trees, and it runs after the allocations below. If the gravity tree from
+     the last domain decomposition is still standing at that point, its DomainNodeIndex and
+     TopNodeNodeIndex sit underneath those allocations: SUBFIND's own force_treeallocate overwrites
+     the pointers to them, so nothing can release them and they strand above the domain blocks, where
+     they block the next domain_free(). Release that tree here instead, before anything is allocated
+     on top of it -- the same state group finding already runs in when it is invoked on a snapshot
+     rather than mid-step. Matched to the call condition below, so a build that skips SUBFIND keeps
+     its tree; force_treefree() does nothing when no tree is allocated, and SUBFIND discards the tree
+     before returning in any case.
+     TreeReconstructFlag says the tree is gone: the timestepper otherwise reuses it, updating it in
+     place with the last step's kicks (run.cc) and skipping construction before the next walk
+     (gravtree.cc), both of which would read storage that no longer exists.  DomainReconstructFlag
+     says the same thing to the decomposition, which is what holds the tree's storage: a rebuild on
+     its own would build into arrays this just released.
+     Decompose first.  Freeing the tree also drops the record of where each particle was attached,
+     so a particle that has drifted into a top-leaf another rank owns could no longer be placed by
+     SUBFIND's whole-tree build -- and SUBFIND cannot repartition to repair that, since by then the
+     allocations below sit on top of the domain's own blocks.  Here nothing does, so the
+     decomposition (over all time bins, as group finding's others are) hands every particle back to
+     the rank whose top-leaf it is in, and the tree it leaves is released as before. */
+  if(num >= 0 && DumpFlag != 2)
+    {
+      domain_Decomposition(1, 0, 0, 0);
+      gravity_clear_pending_motion_bounds();   /* noted against the top tree just replaced */
+      force_treefree(); TreeReconstructFlag = 1; DomainReconstructFlag = 1;
+    }
+#endif
+
   FOF_PList =
     (struct fof_particle_list *) mymalloc("FOF_PList", NumPart *
 					  sizemax(sizeof(struct fof_particle_list), 3 * sizeof(MyIDType)));
@@ -453,7 +568,9 @@ void fof_fof(int num)
   Next = (MyIDType *) mymalloc("Next", NumPart * sizeof(MyIDType));
   Tail = (MyIDType *) mymalloc("Tail", NumPart * sizeof(MyIDType));
 
-  CPU_Step[CPU_FOF] += measure_time();
+  MinIDOwner = (MyIDType *) mymalloc("MinIDOwner", NumPart * sizeof(MyIDType));
+
+  cpu_charge(CPU_FOF, measure_time());
 
   if(ThisTask == 0)
     printf("Modern FOF neighbor-list construction.\n");
@@ -467,10 +584,14 @@ void fof_fof(int num)
       Next[i] = -1;
       MinID[i] = P[i].ID;
       MinIDTask[i] = ThisTask;
+      MinIDOwner[i] = group_search_owner_key(ThisTask, i);
     }
 
 
   t0 = my_second();
+#ifdef SUBFIND_HBT
+  if(num >= 0) {hbt_fof_check_keys();}
+#endif
 
   fof_find_groups_modern();
 
@@ -511,15 +632,18 @@ void fof_fof(int num)
 				   before the run drains at the caller phase poll. NOT a meaningful clamp --
 				   the run is already stopping via the flag. */
 	  Tail[i] = ThisTask;
+	  MinIDOwner[i] = group_search_owner_key(ThisTask, i);
 	}
     }
 
   for(i = 0; i < NumPart; i++)
     {
       FOF_PList[i].MinID = Next[i];
-      FOF_PList[i].MinIDTask = Tail[i];
+      FOF_PList[i].MinIDOwner = MinIDOwner[i];   /* Head[i] == i: the labels above are already per particle, and MinIDOwner is not overlaid by FOF_PList */
       FOF_PList[i].Pindex = i;
     }
+
+  myfree(MinIDOwner);
 
   
   myfree(Tail);
@@ -535,7 +659,17 @@ void fof_fof(int num)
     printf("compiling local group data and catalogue took = %g sec\n", timediff(t0, t1));
 
 
-  MPI_Allreduce(&Ngroups, &TotNgroups, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+  {
+    long long ngroups_local = Ngroups, ngroups_total = 0;
+    MPI_Allreduce(&ngroups_local, &ngroups_total, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    if(ngroups_total > INT_MAX - 1)   /* group numbers are int, and TotNgroups + 1 marks particles in no group */
+      {
+        if(ThisTask == 0) {printf("FOF found %lld groups; at most %d are supported (group numbers are int).\n", ngroups_total, INT_MAX - 1);}
+        endrun(990513);
+        gizmo_exit_bad_stop_if_requested("fof:too_many_groups");
+      }
+    TotNgroups = (int) ngroups_total;
+  }
   sumup_large_ints(1, &Nids, &TotNids);
 
   if(TotNgroups > 0)
@@ -571,7 +705,7 @@ void fof_fof(int num)
   for(i = 0, start = 0; i < NgroupsExt; i++)
     {
       int bad_match = 0;
-      while(FOF_PList[start].MinID < FOF_GList[i].MinID)
+      while(fof_key_cmp(FOF_PList[start], FOF_GList[i]) < 0)
 	{
 	  start++;
 	  if(start >= NumPart)
@@ -579,16 +713,17 @@ void fof_fof(int num)
 	}
       if(bad_match) continue;
 
-      if(FOF_PList[start].MinID != FOF_GList[i].MinID)
-	{ endrun(123); continue; }	/* group MinID mismatch: soft bad-stop, skip this group */
+      if(fof_key_cmp(FOF_PList[start], FOF_GList[i]) != 0)
+	{ endrun(123); continue; }	/* group key mismatch: soft bad-stop, skip this group */
 
       for(lenloc = 0; start + lenloc < NumPart;)
-	if(FOF_PList[start + lenloc].MinID == FOF_GList[i].MinID)
+	if(fof_key_cmp(FOF_PList[start + lenloc], FOF_GList[i]) == 0)
 	  lenloc++;
 	else
 	  break;
 
       Group[i].MinID = FOF_GList[i].MinID;
+      Group[i].MinIDOwner = FOF_GList[i].MinIDOwner;
       Group[i].MinIDTask = FOF_GList[i].MinIDTask;
 
       fof_compute_group_properties(i, start, lenloc);
@@ -617,7 +752,7 @@ void fof_fof(int num)
 #endif
 #endif
 
-  CPU_Step[CPU_FOF] += measure_time();
+  cpu_charge(CPU_FOF, measure_time());
 
   if(num >= 0)
     {
@@ -635,7 +770,7 @@ void fof_fof(int num)
 
   PRINT_STATUS("Finished computing FoF groups.  (presently allocated=%g MB)", AllocatedBytes / (1024.0 * 1024.0));
 
-  CPU_Step[CPU_FOF] += measure_time();
+  cpu_charge(CPU_FOF, measure_time());
 
 }
 
@@ -657,7 +792,8 @@ void fof_compile_catalogue(void)
   for(i = 0; i < NumPart; i++)
     {
       FOF_GList[i].MinID = FOF_PList[i].MinID;
-      FOF_GList[i].MinIDTask = FOF_PList[i].MinIDTask;
+      FOF_GList[i].MinIDOwner = FOF_PList[i].MinIDOwner;
+      FOF_GList[i].MinIDTask = group_search_owner_task(FOF_PList[i].MinIDOwner);
       if(FOF_GList[i].MinIDTask == (MyIDType)ThisTask)
 	{
 	  FOF_GList[i].LocCount = 1;
@@ -684,7 +820,7 @@ void fof_compile_catalogue(void)
 	}
     }
 
-  /* eliminate duplicates in FOF_GList with respect to MinID */
+  /* eliminate duplicates in FOF_GList with respect to the group key */
 
   if(NumPart)
     NgroupsExt = 1;
@@ -693,7 +829,7 @@ void fof_compile_catalogue(void)
 
   for(i = 1, start = 0; i < NumPart; i++)
     {
-      if(FOF_GList[i].MinID == FOF_GList[start].MinID)
+      if(fof_key_cmp(FOF_GList[i], FOF_GList[start]) == 0)
 	{
 	  FOF_GList[start].LocCount += FOF_GList[i].LocCount;
 	  FOF_GList[start].ExtCount += FOF_GList[i].ExtCount;
@@ -767,7 +903,7 @@ void fof_compile_catalogue(void)
   for(i = 0, start = 0; i < nimport; i++)
     {
       int bad_match = 0;
-      while(FOF_GList[start].MinID < get_FOF_GList[i].MinID)
+      while(fof_key_cmp(FOF_GList[start], get_FOF_GList[i]) < 0)
 	{
 	  start++;
 	  if(start >= NgroupsExt)
@@ -791,7 +927,7 @@ void fof_compile_catalogue(void)
   for(i = 0, start = 0; i < nimport; i++)
     {
       int bad_match = 0;
-      while(FOF_GList[start].MinID < get_FOF_GList[i].MinID)
+      while(fof_key_cmp(FOF_GList[start], get_FOF_GList[i]) < 0)
 	{
 	  start++;
 	  if(start >= NgroupsExt)
@@ -1002,7 +1138,7 @@ void fof_exchange_group_data(void)
   for(i = 0, start = 0; i < nimport; i++)
     {
       int bad_match = 0;
-      while(Group[start].MinID < get_Group[i].MinID)
+      while(fof_key_cmp(Group[start], get_Group[i]) < 0)
 	{
 	  start++;
 	  if(start >= NgroupsExt)
@@ -1143,7 +1279,7 @@ void fof_save_groups(int num)
   for(i = 0, start = 0; i < Ngroups; i++)
     {
       int bad_match = 0;
-      while(FOF_GList[start].MinID < Group[i].MinID)
+      while(fof_key_cmp(FOF_GList[start], Group[i]) < 0)
 	{
 	  start++;
 	  if(start >= NgroupsExt)
@@ -1167,7 +1303,7 @@ void fof_save_groups(int num)
     }
 
   MPI_Allgather(&totlen, 1, MPI_INT, Send_count, 1, MPI_INT, MPI_COMM_WORLD);
-  unsigned int *uoffset = (unsigned int *)mymalloc("uoffset", NTask * sizeof(unsigned int));
+  long long *uoffset = (long long *)mymalloc("uoffset", NTask * sizeof(long long));
 
   for(j = 1, uoffset[0] = 0; j < NTask; j++)
     uoffset[j] = uoffset[j - 1] + Send_count[j - 1];
@@ -1180,6 +1316,9 @@ void fof_save_groups(int num)
   /* prepare list of ids with assigned group numbers */
 
   ID_list = (fof_id_list *)mymalloc("ID_list", sizeof(fof_id_list) * NumPart);
+#ifdef SUBFIND_HBT
+  hbt_fof_members_begin();
+#endif
 
 #ifdef SUBFIND
   for(i = 0; i < NumPart; i++)
@@ -1189,7 +1328,7 @@ void fof_save_groups(int num)
   for(i = 0, start = 0, Nids = 0; i < NgroupsExt; i++)
     {
       int bad_match = 0;
-      while(FOF_PList[start].MinID < FOF_GList[i].MinID)
+      while(fof_key_cmp(FOF_PList[start], FOF_GList[i]) < 0)
 	{
 	  start++;
 	  if(start >= NumPart)
@@ -1197,14 +1336,17 @@ void fof_save_groups(int num)
 	}
       if(bad_match) continue;
 
-      if(FOF_PList[start].MinID != FOF_GList[i].MinID)
-	{ endrun(1313); continue; }	/* group MinID mismatch: soft bad-stop, skip this group */
+      if(fof_key_cmp(FOF_PList[start], FOF_GList[i]) != 0)
+	{ endrun(1313); continue; }	/* group key mismatch: soft bad-stop, skip this group */
 
       for(lenloc = 0; start + lenloc < NumPart;)
-	if(FOF_PList[start + lenloc].MinID == FOF_GList[i].MinID)
+	if(fof_key_cmp(FOF_PList[start + lenloc], FOF_GList[i]) == 0)
 	  {
 	    ID_list[Nids].GrNr = FOF_GList[i].GrNr;
 	    ID_list[Nids].ID = P[FOF_PList[start + lenloc].Pindex].ID;
+#ifdef SUBFIND_HBT
+	    hbt_fof_member(FOF_PList[start + lenloc].Pindex, (long long) FOF_GList[i].GrNr);
+#endif
 #ifdef SUBFIND
 	    P[FOF_PList[start + lenloc].Pindex].GrNr = FOF_GList[i].GrNr;
 #endif
@@ -1220,13 +1362,13 @@ void fof_save_groups(int num)
   sumup_large_ints(1, &Nids, &totNids);
 
   MPI_Allgather(&Nids, 1, MPI_INT, Send_count, 1, MPI_INT, MPI_COMM_WORLD);
-  for(j = 1, Send_offset[0] = 0; j < NTask; j++)
-    Send_offset[j] = Send_offset[j - 1] + Send_count[j - 1];
+  for(j = 0, fof_ids_in_previous_files = 0; j < ThisTask; j++)
+    fof_ids_in_previous_files += Send_count[j];
 
 
   if(totNids != TotNids)
     {
-      printf("Task=%d Nids=%d totNids=%d TotNids=%d\n", ThisTask, Nids, (int) totNids, (int) TotNids);
+      printf("Task=%d Nids=%d totNids=%lld TotNids=%lld\n", ThisTask, Nids, totNids, TotNids);
       endrun(12);	/* symmetric (totNids is the post-sumup_large_ints global sum, TotNids is global): all ranks reach the poll together */
       gizmo_exit_bad_stop_if_requested("fof:save_totnids_mismatch");
     }
@@ -1260,6 +1402,9 @@ void fof_save_groups(int num)
     }
 
   myfree(ID_list);
+#ifdef SUBFIND_HBT
+  hbt_fof_subfind(num, (void *) Group, Ngroups);
+#endif
 
   t1 = my_second();
   PRINT_STATUS("Group catalogues saved. took = %g sec", timediff(t0, t1));
@@ -1296,11 +1441,13 @@ void fof_save_local_catalogue(int num)
   myfree(len);
 
   /* offset into id-list */
-  len = (int *)mymalloc("len", Ngroups * sizeof(int));
-  for(i = 0; i < Ngroups; i++)
-    len[i] = Group[i].Offset;
-  my_fwrite(len, Ngroups, sizeof(int), fd);
-  myfree(len);
+  {
+    long long *offset = (long long *)mymalloc("offset", Ngroups * sizeof(long long));
+    for(i = 0; i < Ngroups; i++)
+      offset[i] = Group[i].Offset;
+    my_fwrite(offset, Ngroups, sizeof(long long), fd);
+    myfree(offset);
+  }
 
   /* mass */
   mass = (float *)mymalloc("mass", Ngroups * sizeof(float));
@@ -1385,7 +1532,7 @@ void fof_save_local_catalogue(int num)
   my_fwrite(&Nids, sizeof(int), 1, fd);
   my_fwrite(&TotNids, sizeof(long long), 1, fd);
   my_fwrite(&NTask, sizeof(int), 1, fd);
-  my_fwrite(&Send_offset[ThisTask], sizeof(int), 1, fd);	/* this is the number of IDs in previous files */
+  my_fwrite(&fof_ids_in_previous_files, sizeof(long long), 1, fd);	/* this is the number of IDs in previous files */
   my_fwrite(ids, sizeof(MyIDType), Nids, fd);
   fclose(fd);
 }
@@ -1484,8 +1631,10 @@ void fof_make_sink_particles(void)
 #endif
                 { endrun(7772); continue; }	/* imported particle has wrong Type for a FOF sink: soft bad-stop, skip converting it (avoids bad P[] mutation); drains at caller phase poll */
         
-        P[import_indices[n]].Mass = CellP[import_indices[n]].Mass; /* sync mass before type conversion */
+        int seed_was_gas = (P[import_indices[n]].Type == 0); /* gas seeds carry cell data; star seeds have no CellP entry */
+        if(seed_was_gas) {P[import_indices[n]].Mass = CellP[import_indices[n]].Mass;} /* sync mass before type conversion */
         P[import_indices[n]].Type = 5;    /* make it a sink particle particle */
+        force_tree_note_type_presence(import_indices[n]);  /* the element's type is final here, so tell the standing tree before anything walks it looking for that type */
 #ifdef GALSF
         P[import_indices[n]].StellarAge = All.Time; /* reset formation time to match BH formation */
 #endif
@@ -1493,7 +1642,8 @@ void fof_make_sink_particles(void)
         if(All.SeedSinkMassSigma > 0)
         {
             /* compute gaussian random number: mean=0, sigma=All.SeedSinkMassSigma */
-            P[import_indices[n]].Sink_Mass = pow( 10., log10(All.SeedSinkMass) + gizmo_gpu_rand_gaussian((uint64_t)P[import_indices[n]].ID, (uint64_t)(17 + All.NumCurrentTiStep)) * All.SeedSinkMassSigma );
+            static constexpr uint64_t SINK_SEED_MASS_RNG_SALT = gizmo_loop_rng_salt("sink_seed_mass"); /* same event kind as the seed mass drawn in sfr_eff.cc */
+            P[import_indices[n]].Sink_Mass = pow( 10., log10(All.SeedSinkMass) + gizmo_gpu_rand_gaussian(particle_event_rng_key(import_indices[n]), gizmo_rng_event_counter(SINK_SEED_MASS_RNG_SALT, (uint64_t)All.Ti_Current, 0)) * All.SeedSinkMassSigma );
             unitmass_in_msun = UNIT_MASS_IN_SOLAR;
             if( P[import_indices[n]].Sink_Mass < 100./unitmass_in_msun )
                 P[import_indices[n]].Sink_Mass = 100./unitmass_in_msun;      // enforce lower limit of Mseed = 100 x Msun
@@ -1502,7 +1652,7 @@ void fof_make_sink_particles(void)
         }
         P[import_indices[n]].Sink_Mdot = 0;
         /* set hydro-ish variables */
-        if(P[import_indices[n]].Type == 0){
+        if(seed_was_gas) {
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             P[import_indices[n]].Mass = CellP[import_indices[n]].MassTrue + CellP[import_indices[n]].dMass;
 #endif
@@ -1517,6 +1667,12 @@ void fof_make_sink_particles(void)
 #endif
 #ifdef SINK_WIND_SPAWN
         P[import_indices[n]].unspawned_wind_mass = 0;
+#ifdef SINGLE_STAR_FB_JETS
+        P[import_indices[n]].unspawned_jet_mass = 0; /* slots are reused, so zeroing at allocation is not enough */
+#endif
+#ifdef SINGLE_STAR_FB_WINDS
+        P[import_indices[n]].wind_mode = 0;         P[import_indices[n]].wind_mode_time = All.Time; /* the mode is persistent state that the spawning hysteresis reads, so a recycled slot must not inherit the previous star's channel */
+#endif
 #endif
 #ifdef SINK_COUNTPROGS
         P[import_indices[n]].Sink_CountProgs = 1;
@@ -1529,7 +1685,9 @@ void fof_make_sink_particles(void)
 
     }
 
-  All.TotN_gas -= ntot;
+#if (SINK_SEED_FROM_FOF != 1)
+  All.TotN_gas -= ntot; /* only gas seeds leave the gas count */
+#endif
 
   myfree(export_indices);
   myfree(import_indices);
@@ -1545,14 +1703,13 @@ void fof_make_sink_particles(void)
 struct group_mass_MinID
 {
   unsigned long long MinID;
+  unsigned long long MinIDOwner;
   double mass;
 };
 
 int compare_group_mass_ID(const void *a, const void *b)
 {
-  if(((struct group_mass_MinID *) a)->MinID < (((struct group_mass_MinID *) b)->MinID)) {return -1;}
-  if(((struct group_mass_MinID *) a)->MinID > (((struct group_mass_MinID *) b)->MinID)) {return +1;}
-  return 0;
+  return fof_key_cmp(*(const struct group_mass_MinID *) a, *(const struct group_mass_MinID *) b);
 }
 
 void fof_assign_HostHaloMass(void)	/* assigns mass of host FoF group to CellP[].HostHaloMass for fluid cells */
@@ -1584,19 +1741,21 @@ void fof_assign_HostHaloMass(void)	/* assigns mass of host FoF group to CellP[].
     (struct group_mass_MinID *) mymalloc("required_groups", NgroupsExt * sizeof(struct group_mass_MinID));
 
   MPI_Datatype mpi_groups_mass_MinID;
-  MPI_Datatype used_types[2] = { MPI_UNSIGNED_LONG_LONG, MPI_DOUBLE };
-  int used_blocklen[2] = { 1, 1 };
-  MPI_Aint disp[2], cur_addr, start_addr;
+  MPI_Datatype used_types[3] = { MPI_UNSIGNED_LONG_LONG, MPI_UNSIGNED_LONG_LONG, MPI_DOUBLE };
+  int used_blocklen[3] = { 1, 1, 1 };
+  MPI_Aint disp[3], cur_addr, start_addr;
   MPI_Get_address(&required_groups[0], &start_addr);
   MPI_Get_address(&required_groups[0].MinID, &cur_addr);
   disp[0] = cur_addr - start_addr;
-  MPI_Get_address(&required_groups[0].mass, &cur_addr);
+  MPI_Get_address(&required_groups[0].MinIDOwner, &cur_addr);
   disp[1] = cur_addr - start_addr;
-  MPI_Type_create_struct(2, used_blocklen, disp, used_types, &mpi_groups_mass_MinID);
+  MPI_Get_address(&required_groups[0].mass, &cur_addr);
+  disp[2] = cur_addr - start_addr;
+  MPI_Type_create_struct(3, used_blocklen, disp, used_types, &mpi_groups_mass_MinID);
   MPI_Type_commit(&mpi_groups_mass_MinID);	/* defines an MPI datatpye containing group mass and group MinID */
 
   for(i = 0; i < NgroupsExt; i++)
-    required_groups[i].MinID = FOF_GList[i].MinID;
+    {required_groups[i].MinID = FOF_GList[i].MinID; required_groups[i].MinIDOwner = FOF_GList[i].MinIDOwner;}
 
   groups_to_export =
     (struct group_mass_MinID *) mymalloc("groups_to_export", nimport * sizeof(struct group_mass_MinID));
@@ -1612,7 +1771,7 @@ void fof_assign_HostHaloMass(void)	/* assigns mass of host FoF group to CellP[].
 
       while(i < Recv_count[j] && k < Ngroups)
 	{
-	  if(groups_to_export[start].MinID == Group[k].MinID)
+	  if(fof_key_cmp(groups_to_export[start], Group[k]) == 0)
 	    {
 	      groups_to_export[start].mass = Group[k].Mass;
 	      i++;
@@ -1645,7 +1804,7 @@ void fof_assign_HostHaloMass(void)	/* assigns mass of host FoF group to CellP[].
   for(i = 0, start = 0; i < NgroupsExt; i++)
     {
       int bad_group = 0;
-      while(FOF_PList[start].MinID < required_groups[i].MinID)
+      while(fof_key_cmp(FOF_PList[start], required_groups[i]) < 0)
 	{
 	  start++;
 	  if(start >= NumPart)
@@ -1657,7 +1816,7 @@ void fof_assign_HostHaloMass(void)	/* assigns mass of host FoF group to CellP[].
 	}
       if(bad_group) break;   /* halting: exit the group loop (no collective inside) rather than re-enter the while with start==NumPart (OOB) */
 
-      if(FOF_PList[start].MinID != required_groups[i].MinID)
+      if(fof_key_cmp(FOF_PList[start], required_groups[i]) != 0)
 	{  /* group not found: skip before the per-cell HostHaloMass writes */
 	  printf("fof_assign_HostHaloMass: FOF_PList[start].MinID != required (i=%d start=%d task=%d)\n", i, start, ThisTask); fflush(stdout);
 	  endrun(90001018);
@@ -1665,7 +1824,7 @@ void fof_assign_HostHaloMass(void)	/* assigns mass of host FoF group to CellP[].
 	}
 
       for(lenloc = 0; start + lenloc < NumPart;)
-	if(FOF_PList[start + lenloc].MinID == required_groups[i].MinID)
+	if(fof_key_cmp(FOF_PList[start + lenloc], required_groups[i]) == 0)
 	  {
 	    if(P[FOF_PList[start + lenloc].Pindex].Type == 0)
 	      CellP[FOF_PList[start + lenloc].Pindex].HostHaloMass = required_groups[i].mass;
@@ -1693,16 +1852,12 @@ void fof_assign_HostHaloMass(void)	/* assigns mass of host FoF group to CellP[].
 
 int fof_compare_FOF_PList_MinID(const void *a, const void *b)
 {
-  if(((struct fof_particle_list *) a)->MinID < ((struct fof_particle_list *) b)->MinID) {return -1;}
-  if(((struct fof_particle_list *) a)->MinID > ((struct fof_particle_list *) b)->MinID) {return +1;}
-  return 0;
+  return fof_key_cmp(*(const struct fof_particle_list *) a, *(const struct fof_particle_list *) b);
 }
 
 int fof_compare_FOF_GList_MinID(const void *a, const void *b)
 {
-  if(((fof_group_list *) a)->MinID < ((fof_group_list *) b)->MinID) {return -1;}
-  if(((fof_group_list *) a)->MinID > ((fof_group_list *) b)->MinID) {return +1;}
-  return 0;
+  return fof_key_cmp(*(const fof_group_list *) a, *(const fof_group_list *) b);
 }
 
 int fof_compare_FOF_GList_MinIDTask(const void *a, const void *b)
@@ -1716,17 +1871,14 @@ int fof_compare_FOF_GList_MinIDTask_MinID(const void *a, const void *b)
 {
   if(((fof_group_list *) a)->MinIDTask < ((fof_group_list *) b)->MinIDTask) {return -1;}
   if(((fof_group_list *) a)->MinIDTask > ((fof_group_list *) b)->MinIDTask) {return +1;}
-  if(((fof_group_list *) a)->MinID < ((fof_group_list *) b)->MinID) {return -1;}
-  if(((fof_group_list *) a)->MinID > ((fof_group_list *) b)->MinID) {return +1;}
-  return 0;
+  return fof_key_cmp(*(const fof_group_list *) a, *(const fof_group_list *) b);
 }
 
 int fof_compare_FOF_GList_LocCountTaskDiffMinID(const void *a, const void *b)
 {
   if(((fof_group_list *) a)->LocCount > ((fof_group_list *) b)->LocCount) {return -1;}
   if(((fof_group_list *) a)->LocCount < ((fof_group_list *) b)->LocCount) {return +1;}
-  if(((fof_group_list *) a)->MinID < ((fof_group_list *) b)->MinID) {return -1;}
-  if(((fof_group_list *) a)->MinID > ((fof_group_list *) b)->MinID) {return +1;}
+  {int c = fof_key_cmp(*(const fof_group_list *) a, *(const fof_group_list *) b); if(c) {return c;}}
   if((((fof_group_list *) a)->ExtCount - ((fof_group_list *) a)->MinIDTask) <
      (((fof_group_list *) b)->ExtCount - ((fof_group_list *) b)->MinIDTask)) {return -1;}
   if((((fof_group_list *) a)->ExtCount - ((fof_group_list *) a)->MinIDTask) >
@@ -1738,16 +1890,12 @@ int fof_compare_FOF_GList_ExtCountMinID(const void *a, const void *b)
 {
   if(((fof_group_list *) a)->ExtCount < ((fof_group_list *) b)->ExtCount) {return -1;}
   if(((fof_group_list *) a)->ExtCount > ((fof_group_list *) b)->ExtCount) {return +1;}
-  if(((fof_group_list *) a)->MinID < ((fof_group_list *) b)->MinID) {return -1;}
-  if(((fof_group_list *) a)->MinID > ((fof_group_list *) b)->MinID) {return +1;}
-  return 0;
+  return fof_key_cmp(*(const fof_group_list *) a, *(const fof_group_list *) b);
 }
 
 int fof_compare_Group_MinID(const void *a, const void *b)
 {
-  if(((group_properties *) a)->MinID < ((group_properties *) b)->MinID) {return -1;}
-  if(((group_properties *) a)->MinID > ((group_properties *) b)->MinID) {return +1;}
-  return 0;
+  return fof_key_cmp(*(const group_properties *) a, *(const group_properties *) b);
 }
 
 int fof_compare_Group_GrNr(const void *a, const void *b)
@@ -1768,10 +1916,7 @@ int fof_compare_Group_MinIDTask_MinID(const void *a, const void *b)
 {
   if(((group_properties *) a)->MinIDTask < ((group_properties *) b)->MinIDTask) {return -1;}
   if(((group_properties *) a)->MinIDTask > ((group_properties *) b)->MinIDTask) {return +1;}
-  if(((group_properties *) a)->MinID < ((group_properties *) b)->MinID) {return -1;}
-  if(((group_properties *) a)->MinID > ((group_properties *) b)->MinID) {return +1;}
-
-  return 0;
+  return fof_key_cmp(*(const group_properties *) a, *(const group_properties *) b);
 }
 
 
@@ -1814,10 +1959,11 @@ void read_fof(int num)
   int *list_of_ngroups, *list_of_nids, *list_of_allgrouplen;
   int *recvoffset;
   int grnr, ngrp, sendTask, recvTask;
-  int nprocgroup, primaryTask, groupTask, nid_previous;
+  int nprocgroup, primaryTask, groupTask;
+  long long nid_previous;
   int fof_compare_P_SubNr(const void *a, const void *b);
     PRINT_STATUS("Trying to read preexisting FoF group catalogues...  (presently allocated=%g MB)",AllocatedBytes / (1024.0 * 1024.0));
-  domain_Decomposition(1, 0, 0);
+  domain_Decomposition(1, 0, 0, 0);
 
   force_treefree();
 
@@ -1921,11 +2067,13 @@ void read_fof(int num)
 	      myfree(len);
 
 	      /* offset into id-list */
-	      len = (int *) mymalloc("len", ngroups * sizeof(int));
-	      my_fread(len, ngroups, sizeof(int), fd);
-	      for(i = 0; i < ngroups; i++)
-		tmpGroup[i].Offset = len[i];
-	      myfree(len);
+	      {
+		long long *offset = (long long *) mymalloc("offset", ngroups * sizeof(long long));
+		my_fread(offset, ngroups, sizeof(long long), fd);
+		for(i = 0; i < ngroups; i++)
+		  tmpGroup[i].Offset = offset[i];
+		myfree(offset);
+	      }
 
 	      /* mass */
 	      mass = (float *) mymalloc("mass", ngroups * sizeof(float));
@@ -2011,7 +2159,7 @@ void read_fof(int num)
 	      my_fread(&nids, sizeof(int), 1, fd);
 	      my_fread(&TotNids, sizeof(long long), 1, fd);
 	      my_fread(&ntask, sizeof(int), 1, fd);
-	      my_fread(&nid_previous, sizeof(int), 1, fd);	/* this is the number of IDs in previous files */
+	      my_fread(&nid_previous, sizeof(long long), 1, fd);	/* this is the number of IDs in previous files */
 
 
 	      fof_id_list *tmpID_list = (fof_id_list *) mymalloc("tmpID_list", nids * sizeof(fof_id_list));
@@ -2125,11 +2273,13 @@ void read_fof(int num)
 	      myfree(len);
 
 	      /* offset into id-list */
-	      len = (int *) mymalloc("len", Ngroups * sizeof(int));
-	      my_fread(len, Ngroups, sizeof(int), fd);
-	      for(i = 0; i < Ngroups; i++)
-		Group[i].Offset = len[i];
-	      myfree(len);
+	      {
+		long long *offset = (long long *) mymalloc("offset", Ngroups * sizeof(long long));
+		my_fread(offset, Ngroups, sizeof(long long), fd);
+		for(i = 0; i < Ngroups; i++)
+		  Group[i].Offset = offset[i];
+		myfree(offset);
+	      }
 
 	      /* mass */
 	      mass = (float *) mymalloc("mass", Ngroups * sizeof(float));
@@ -2159,7 +2309,7 @@ void read_fof(int num)
 	      my_fread(&Nids, sizeof(int), 1, fd);
 	      my_fread(&TotNids, sizeof(long long), 1, fd);
 	      my_fread(&ntask, sizeof(int), 1, fd);
-	      my_fread(&nid_previous, sizeof(int), 1, fd);	/* this is the number of IDs in previous files */
+	      my_fread(&nid_previous, sizeof(long long), 1, fd);	/* this is the number of IDs in previous files */
 
 	      ID_list = (fof_id_list *) mymalloc("ID_list", Nids * sizeof(fof_id_list));
 	      ids = (MyIDType *) mymalloc("ids", Nids * sizeof(MyIDType));
@@ -2272,6 +2422,7 @@ void read_fof(int num)
     P[i].SubNr = i;
 
   qsort(P, NumPart, sizeof(struct particle_data), io_compare_P_ID);
+  wakeup_sidecar_invalidate();   /* P[] reordered in place → rebuild WakeupDirty from P[] next scan */
   qsort(ID_list, Nids, sizeof(fof_id_list), fof_compare_ID_list_ID);
 
   for(i = 0; i < NumPart; i++)
@@ -2314,6 +2465,13 @@ void read_fof(int num)
 
 	      for(i = 0, j = 0; i < list_of_nids[recvTask]; i++)
 		{
+		  /* Matching is by identifier alone, so FOF/SUBFIND REQUIRES UNIQUE PARTICLE IDs.
+		     Where IDs repeat this scan stops at the first particle carrying the identifier and
+		     hands it the group number, so duplicates are assigned arbitrarily. Carrying the child
+		     number and generation here would fix the match but not the problem: the group_ids
+		     catalog on disk stores bare IDs, so a full-identity key cannot survive a write/read
+		     round trip without a versioned format change. Configurations that stamp duplicate IDs
+		     (SINK_WIND_SPAWN) are therefore not supported with group catalogs. */
 		  while(j < NumPart - 1 && P[j].ID < recv_ID_list[i].ID)
 		    j++;
 
@@ -2346,6 +2504,7 @@ void read_fof(int num)
 
   /* restore peano-hilbert order */
   qsort(P, NumPart, sizeof(struct particle_data), fof_compare_P_SubNr);
+  wakeup_sidecar_invalidate();   /* P[] reordered in place → rebuild WakeupDirty from P[] next scan */
   subfind(num);
   endrun(0);
 

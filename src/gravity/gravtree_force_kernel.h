@@ -22,11 +22,13 @@
  *   3. accumulate: a grav_<payload>_accumulate helper here, called by BOTH walks at the same
  *      structural point (inside/outside the PM short-range gate exactly as the physics needs).
  *   4. store: walk-side (CPU walk writes P[] directly; GPU walk writes P_dev/CellP_dev + host scatter).
- *   5. wire/SoA: extend the LET wire + tree SoA + gpu_scatter_foreign_to_soa + drift kernel.
+ *   5. wire/SoA: extend the LET wire + tree SoA + gpu_mirror_publish_imported_batch + drift kernel.
  *   6. moment construction: gpu_moment_refresh + force_treeupdate_pseudos (+ LET synth leaf).
  */
 
 #include "gravity_box_distance.h"
+#include "let_data.h"            /* LET_LEAF_TAG_* + grav_classify_node (import topology vocabulary) */
+
 
 #ifndef KOKKOS_INLINE_FUNCTION
 #define KOKKOS_INLINE_FUNCTION inline
@@ -207,7 +209,7 @@ struct grav_pm_shortrange_t {
 #endif
 };
 
-/* C1 foreign-leaf source seam (shared by the CPU and GPU walks -- the single home for foreign-leaf
+/* Foreign-leaf source seam (shared by the CPU and GPU walks -- the single home for foreign-leaf
  * secondary-source semantics, so the two walks cannot drift).  A foreign single particle is shipped as a
  * synthesized terminal multipole; the node payload carries mass/pos/etc. (singleton-exact), but it CANNOT
  * carry the leaf-identity fields the force needs.  When the accepted foreign node is a tagged real leaf,
@@ -224,9 +226,10 @@ KOKKOS_INLINE_FUNCTION
 int grav_apply_foreign_leaf_identity(int leaf_tag, int leaf_type, double leaf_zeta, double leaf_force_soft,
                                      int *ptype_sec, double *zeta_sec, double *h_p)
 {
-    if(leaf_tag == 1) { *ptype_sec = leaf_type; *zeta_sec = leaf_zeta; *h_p = leaf_force_soft; return 1; }
+    if(leaf_tag == LET_LEAF_TAG_REAL_LEAF) { *ptype_sec = leaf_type; *zeta_sec = leaf_zeta; *h_p = leaf_force_soft; return 1; }
     return 0;
 }
+
 
 /* zeta/zeta_sec (AGS-softening correction) and ags_bitflag_primary (symmetrize-by-
  * averaging) are passed unconditionally; callers supply 0 when the corresponding flag
@@ -302,7 +305,7 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
 #if defined(ADAPTIVE_GRAVSOFT_FORGAS) || defined(ADAPTIVE_GRAVSOFT_FORALL)
         double fac_corr = 0; int add_ags_zeta_terms_primary=1, add_ags_zeta_terms_secondary=1; u_p=r/h_p; // define the correction factor but also a clause to see if we should apply any 'correction' term at all
         if((r<=0) || (pmass<=0) || (mass<=0) || (ptype_sec<0)) {add_ags_zeta_terms_primary=0; add_ags_zeta_terms_secondary=0;} // define conditions to add these terms at all (don't go forward if any of these conditions are met)
-        if((zeta == 0) || (u >= 1) || (h <= 0)) {add_ags_zeta_terms_primary=0;} // other conditions that mean -dont- use the term for the ab side
+        if((zeta == 0) || (r >= h) || (h <= 0)) {add_ags_zeta_terms_primary=0;} // other conditions that mean -dont- use the term for the ab side (the target's own kernel support)
         if((zeta_sec == 0) || (u_p >= 1) || (h_p <= 0)) {add_ags_zeta_terms_secondary=0;} // other conditions that mean -dont- use the term for the ba side
         // correction only applies to 'shared-kernel' particles: so this needs to check if these are the same particles for which the 'shared' kernel lengths are computed.
         // ptype_sec>=0 guard: node sources carry ptype_sec=-1, for which both terms are already disabled above; the guard makes that explicit and avoids the legacy walk's `1<<(-1)` shift UB (result was discarded). Byte-identical to the legacy CPU/GPU walks.
@@ -316,7 +319,11 @@ KOKKOS_INLINE_FUNCTION grav_force_pair_t grav_force_pair(
         }
         if(add_ags_zeta_terms_primary) // ab side
         {
-            double dWdr, wp; kernel_main(u, h3_inv, h3_inv*h_inv, &wp, &dWdr, 1);
+            /* zeta multiplies the gradient of the target's OWN kernel: it comes from how the target's softening h moves with
+               the positions, which its own neighbour constraint sets. u and h_inv above are the pair's force softening, which
+               is the larger of the two when the forces are symmetrized by taking the maximum. */
+            double dWdr, wp, h_own_inv=1./h, h_own3_inv=h_own_inv*h_own_inv*h_own_inv;
+            kernel_main(r*h_own_inv, h_own3_inv, h_own3_inv*h_own_inv, &wp, &dWdr, 1);
             fac_corr += -(zeta/pmass) * dWdr / r; // go ahead and add the term
         }
         if(add_ags_zeta_terms_secondary) // ba side
@@ -450,7 +457,7 @@ KOKKOS_INLINE_FUNCTION void grav_ags_tidal_criterion_accumulate(double r, double
 #if !defined(ADAPTIVE_GRAVSOFT_SYMMETRIZE_FORCE_BY_AVERAGING)
         if(h >= h_p) {prefac_tt=1;} else {prefac_tt=1; h_touse=h_p; u_tt=sqrt(r2)/h_touse;} // this corresponds to adopting the MAX criterion for the softening
 #endif
-        if(u_tt<1 && prefac_tt>0) {tidal_zeta += prefac_tt * mass * kernel_gravity(u_tt,1./h,1./(h*h*h),0);} // simple sum to calculate this contribution, only from particles inside the kernel of the primary -- this is up here instead of below the if below because it needs to include the 'self' contribution here
+        if(u_tt<1 && prefac_tt>0) {tidal_zeta += prefac_tt * mass * kernel_gravity(u_tt,1./h,1./(h*h*h),0);} // simple sum over the other particles inside the kernel of the primary (r2 > 0 above leaves out the particle itself) -- this is up here instead of below the if below because it is summed for every such pair, whether or not either side uses the tidal softening
     }
     if(primary_uses_tidal_criterion || secondary_uses_tidal_criterion) // primary or secondary has associated correction terms here
     { // now this is correct, but always need to carefully ensure correction terms are only applied in the correct 'direction' if we have a mixed-particle-type pair //
@@ -550,6 +557,234 @@ KOKKOS_INLINE_FUNCTION void grav_jerk_accumulate(const Vec3<double> &dv, const V
     }
 }
 #endif /* COMPUTE_JERK_IN_GRAVTREE */
+
+
+/* ------------------------------------------------------------------------------------------
+ * Accepted-interaction record, and the shared evaluation of one accepted element.
+ *
+ * A walk has two phases per target: traversal decides which elements the target interacts
+ * with, and evaluation accumulates each of them. What survives from one to the other is only
+ * the element's identity and the classification the traversal already computed; every value
+ * the evaluation needs is re-derived from that identity through the walker's own storage, in
+ * the same statements the walker used before the split, so evaluating an element later reads
+ * exactly the state it would have read at encounter. That holds because every source drift
+ * happens during traversal, before the record is appended, and drifting is idempotent within
+ * a step; Hermite prediction is re-derived at evaluation from that drifted state.
+ * ---------------------------------------------------------------------------------------- */
+struct grav_walk_record_t {
+    int no;                  /* particle index (no < TreeParticleSlots) or node index */
+    grav_node_kind_t kind;   /* node only: the walk's classification of this node */
+    int leaf_tag;            /* node only: the LET leaf tag read for this node (LET_LEAF_TAG_*) */
+};
+
+/* Per-target inputs to the pair evaluation, fixed for the whole walk of one target. */
+struct grav_pair_tgt_t {
+    int ptype;
+    double pmass;
+    double h;                     /* target softening kernel radius */
+    double zeta;                  /* adaptive-softening correction term (0 when unused) */
+    int ags_bitflag;              /* types this target shares an adaptive-softening kernel with */
+    grav_pm_shortrange_t pm;      /* PM short-range snapshot incl. any high-res override (empty when !PMGRID) */
+#ifdef SINK_DYNFRICTION_FROMTREE
+    double sink_mass;             /* sink mass of a sink target, else 0 */
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    SymmetricTensor2<double> i_zeta_tidal_tensorps_prevstep;
+#endif
+#ifdef GRAVITY_SPHERICAL_SYMMETRY
+    Vec3<double> pos;
+    double center[3];
+#endif
+};
+
+/* Per-element inputs, loaded by the walker from its own storage for each accepted element.
+ * dr is the wrapped separation source - target and is overridden in place by the spherical-
+ * symmetry force law, so the payload blocks that follow see the same dr the accumulation used. */
+struct grav_pair_src_t {
+    Vec3<double> dr;
+    double r2, mass, h_p, zeta_sec;
+    int ptype_sec;                /* -1 for a node source */
+#if defined(COMPUTE_JERK_IN_GRAVTREE) || defined(SINK_DYNFRICTION_FROMTREE)
+    Vec3<double> dv;              /* source velocity - target velocity */
+#endif
+#ifdef SINK_DYNFRICTION_FROMTREE
+    double m_j_eff_for_df;        /* mean particle mass of the source (its mass for a leaf) */
+#endif
+#ifdef GRAVITY_SPHERICAL_SYMMETRY
+    double r_source;
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    SymmetricTensor2<double> j_zeta_tidal_tensorps_prevstep;
+#endif
+};
+
+/* The accumulators the pair evaluation writes, in two parts.  The core is what every build
+ * accumulates; the optional part is what only some builds carry.  They are separate types so a
+ * walk can keep them in different places -- the device flat team walk keeps the optional part in
+ * team scratch, and so does the packet walk when it carries the tidal tensor and the jerk -- while
+ * the evaluation itself stays one body. */
+struct grav_pair_core_acc_t {
+    Vec3<double> acc;
+    double pot;                   /* accumulated only under EVALPOTENTIAL */
+    int ninter;
+};
+
+/* Set exactly when the pair-optional accumulator below has a field (the device team form of the flat
+ * walk exists only then). */
+#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) || defined(COMPUTE_JERK_IN_GRAVTREE) || defined(ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION)
+#define GRAV_PAIR_HAS_OPTIONAL_ACC
+#endif
+struct grav_pair_optional_acc_t {
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    SymmetricTensor2<double> tidal_tensorps;
+#endif
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+    Vec3<double> jerk;
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    double tidal_zeta;
+#endif
+};
+
+/* True when the pair-optional accumulator carries both the tidal tensor and the jerk (every
+ * ADAPTIVE_TREEFORCE_UPDATE or Hermite build).  With that much per-target state the device packet
+ * walk keeps each member's inputs and each lane's sums in team scratch rather than in thread-private
+ * memory, which spills once the walk's registers are full; with less it keeps the member's inputs and
+ * sums in registers, which measured faster there.  (The jerk implies the tidal tensor; both are named
+ * because the pair is what was measured.) */
+#if defined(COMPUTE_TIDAL_TENSOR_IN_GRAVTREE) && defined(COMPUTE_JERK_IN_GRAVTREE)
+static constexpr bool grav_pair_carries_tidal_tensor_and_jerk = true;
+#else
+static constexpr bool grav_pair_carries_tidal_tensor_and_jerk = false;
+#endif
+
+/* A walk that keeps both parts together (the CPU walk). */
+struct grav_pair_acc_t {
+    grav_pair_core_acc_t core;
+    grav_pair_optional_acc_t optional;
+};
+
+KOKKOS_INLINE_FUNCTION void grav_pair_core_acc_init(grav_pair_core_acc_t &core)
+{
+    core.acc = Vec3<double>{0,0,0}; core.pot = 0.0; core.ninter = 0;
+}
+
+KOKKOS_INLINE_FUNCTION void grav_pair_optional_acc_init(grav_pair_optional_acc_t &optional)
+{
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    optional.tidal_tensorps = {};
+#endif
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+    optional.jerk = Vec3<double>{0,0,0};
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    optional.tidal_zeta = 0.0;
+#endif
+    (void) optional;
+}
+
+KOKKOS_INLINE_FUNCTION void grav_pair_acc_init(grav_pair_acc_t &out)
+{
+    grav_pair_core_acc_init(out.core);
+    grav_pair_optional_acc_init(out.optional);
+}
+
+/* Take another partial accumulation of the same target into `a`: every field here is a sum. */
+KOKKOS_INLINE_FUNCTION void grav_pair_core_acc_combine(grav_pair_core_acc_t &a, const grav_pair_core_acc_t &b)
+{
+    a.acc += b.acc; a.pot += b.pot; a.ninter += b.ninter;
+}
+
+KOKKOS_INLINE_FUNCTION void grav_pair_optional_acc_combine(grav_pair_optional_acc_t &a, const grav_pair_optional_acc_t &b)
+{
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    for(int k = 0; k < 6; k++) {a.tidal_tensorps.data[k] += b.tidal_tensorps.data[k];}
+#endif
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+    a.jerk += b.jerk;
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+    a.tidal_zeta += b.tidal_zeta;
+#endif
+    (void) a; (void) b;
+}
+
+/* What the walker's payload blocks consume after the evaluation: the separation and the
+ * acceleration prefactor as accumulated (PM-truncated when the source was in range of the
+ * short-range table, raw otherwise -- the column-integral payloads have no PM completion). */
+struct grav_pair_result_t {
+    double r;
+    double fac_accel;
+};
+
+/* Evaluate one accepted element for one target: the pair force, the PM short-range gate and
+ * truncation, the spherical-symmetry override, and every accumulation that lives inside the
+ * gate, in the order the CPU walk has always used. The periodic-image potential correction is
+ * NOT here: each walker adds it beside its own dr, since the two walks read dr at different
+ * points relative to the spherical-symmetry override. Under SINK_DYNFRICTION_FROMTREE together
+ * with ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION the device walk formerly added dynamical friction
+ * after the tidal correction; both are pure additions into acc, and the CPU order is used for
+ * both walks now. */
+KOKKOS_INLINE_FUNCTION grav_pair_result_t
+grav_pair_evaluate_core(const grav_pair_tgt_t &tgt, grav_pair_src_t &src, grav_pair_core_acc_t &core, grav_pair_optional_acc_t &optional)
+{
+    (void) optional;   /* written only under the optional pair flags */
+    const double r = sqrt(src.r2);
+    double fac_accel;
+    double fac_pot = 0;   /* a dead 0 when !EVALPOTENTIAL (consumed only under that gate) */
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+    double fac_tidal = 0.0, fac2_tidal = 0.0;
+#endif
+    {
+        grav_force_pair_t pair_out = grav_force_pair(r, src.r2, src.mass, tgt.h, src.h_p, tgt.ptype, src.ptype_sec, tgt.pmass,
+                                                     tgt.zeta, src.zeta_sec, tgt.ags_bitflag);
+        fac_accel = pair_out.fac_accel;
+#ifdef EVALPOTENTIAL
+        fac_pot = pair_out.fac_pot;
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+        fac_tidal = pair_out.fac_tidal; fac2_tidal = pair_out.fac2_tidal;
+#endif
+    }
+    int tabindex = 0;   /* computed and consumed only under PMGRID */
+#ifdef PMGRID
+    tabindex = grav_pm_shortrange_tabindex(tgt.pm.asmthfac, r);
+    if(grav_pm_shortrange_in_range(tabindex))
+#endif
+    {
+#ifdef PMGRID
+        grav_force_apply_pm_truncation(tgt.pm, tabindex, fac_pot, fac_accel);
+#endif
+#ifdef EVALPOTENTIAL
+        core.pot += fac_pot;
+#endif
+#ifdef GRAVITY_SPHERICAL_SYMMETRY
+        double r_target = grav_spherical_symmetry_r_from_center(tgt.pos[0],tgt.pos[1],tgt.pos[2],tgt.center[0],tgt.center[1],tgt.center[2]);
+        grav_spherical_symmetry_force_override(src.r_source, r_target, tgt.h, src.mass, tgt.center[0],tgt.center[1],tgt.center[2],
+                                               tgt.pos[0],tgt.pos[1],tgt.pos[2], src.dr, fac_accel);
+#endif
+        core.acc += fac_accel * src.dr;
+#ifdef SINK_DYNFRICTION_FROMTREE
+        grav_sink_dynfriction_accumulate(src.dr, src.dv, fac_accel, src.mass, tgt.sink_mass, src.m_j_eff_for_df, tgt.ptype, core.acc);
+#endif
+#ifdef ADAPTIVE_GRAVSOFT_FROM_TIDAL_CRITERION
+        grav_ags_tidal_criterion_accumulate(r, src.r2, src.dr, src.mass, tgt.h, src.h_p, tgt.ptype, src.ptype_sec, fac_tidal, fac2_tidal,
+                                            tgt.i_zeta_tidal_tensorps_prevstep, src.j_zeta_tidal_tensorps_prevstep, optional.tidal_zeta, core.acc);
+#endif
+#ifdef COMPUTE_TIDAL_TENSOR_IN_GRAVTREE
+#ifdef GRAVITY_SPHERICAL_SYMMETRY
+        fac2_tidal = grav_spherical_symmetry_fac2_tidal_override(src.r_source, r_target, tgt.h, src.mass);
+#endif
+        grav_tidal_tensor_accumulate(src.dr, fac_tidal, fac2_tidal, tgt.pm, tabindex, optional.tidal_tensorps);
+#endif
+#ifdef COMPUTE_JERK_IN_GRAVTREE
+        grav_jerk_accumulate(src.dv, src.dr, fac_accel, fac2_tidal, tgt.ptype, optional.jerk);
+#endif
+    }
+    core.ninter++;
+    grav_pair_result_t res; res.r = r; res.fac_accel = fac_accel;
+    return res;
+}
 
 
 /* ------------------------------------------------------------------------------------------
@@ -808,6 +1043,44 @@ KOKKOS_INLINE_FUNCTION void grav_sink_prox_accum_init(grav_sink_prox_accum_t &pr
 #endif
 }
 
+/* Take another partial accumulation of the same target into `a`, by the rules the accumulate functions
+ * below apply: minima, and the fields describing what attained a minimum move with it.  Under
+ * SPECIAL_POINT_WEIGHTED_MOTION the special-point motion of a special-point target is a weighted sum,
+ * while for any other target it is the nearest sink's motion, so the target's type decides the rule.
+ * On equal minima `a` keeps its own. */
+KOKKOS_INLINE_FUNCTION void grav_sink_prox_accum_combine(grav_sink_prox_accum_t &a, const grav_sink_prox_accum_t &b, int target_ptype)
+{
+    (void) target_ptype;
+    if(b.Min_Distance_to_Sink2 < a.Min_Distance_to_Sink2) {
+        a.Min_Distance_to_Sink2 = b.Min_Distance_to_Sink2;
+        a.Min_xyz_to_Sink = b.Min_xyz_to_Sink;
+#ifdef SPECIAL_POINT_MOTION
+#ifdef SPECIAL_POINT_WEIGHTED_MOTION
+        if(target_ptype != SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES)
+#endif
+        {a.vel_of_nearest_special = b.vel_of_nearest_special; a.acc_of_nearest_special = b.acc_of_nearest_special;}
+#endif
+    }
+#ifdef SPECIAL_POINT_WEIGHTED_MOTION
+    if(target_ptype == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {
+        a.vel_of_nearest_special += b.vel_of_nearest_special; a.acc_of_nearest_special += b.acc_of_nearest_special;
+    }
+    a.weight_sum_for_special_point_smoothing += b.weight_sum_for_special_point_smoothing;
+#endif
+#ifdef SINGLE_STAR_FIND_BINARIES
+    if(b.Min_Sink_OrbitalTime < a.Min_Sink_OrbitalTime) {
+        a.Min_Sink_OrbitalTime = b.Min_Sink_OrbitalTime; a.comp_Mass = b.comp_Mass; a.comp_dx = b.comp_dx; a.comp_dv = b.comp_dv;
+    }
+#endif
+#ifdef SINGLE_STAR_TIMESTEPPING
+    if(b.Min_Sink_Approach_Time < a.Min_Sink_Approach_Time) {a.Min_Sink_Approach_Time = b.Min_Sink_Approach_Time;}
+    if(b.Min_Sink_Freefall_time < a.Min_Sink_Freefall_time) {a.Min_Sink_Freefall_time = b.Min_Sink_Freefall_time;}
+#endif
+#ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
+    if(b.Min_Sink_FeedbackTime < a.Min_Sink_FeedbackTime) {a.Min_Sink_FeedbackTime = b.Min_Sink_FeedbackTime;}
+#endif
+}
+
 /* Target-side state shared by the leaf + node sink-proximity helpers (by value). */
 struct grav_sink_prox_target_t {
     int ptype; double pmass, soft;
@@ -915,7 +1188,14 @@ KOKKOS_INLINE_FUNCTION void grav_sink_prox_leaf_accumulate(double r2, const Vec3
 
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
 /* Node-source weighted-motion accumulation for special-point primaries (runs for every
- * accepted node, before the sink-aggregate block). */
+ * accepted node, before the sink-aggregate block).
+ *
+ * SPECIAL_POINT_WEIGHTED_MOTION IS UNFINISHED AND HAS NEVER BEEN USED: a stub kept as the place to
+ * implement it properly, not a form to design other code around. The intent is a weighted average:
+ * every accepted source adds wt * velocity (and a matching wt * acceleration) to the sums that are
+ * divided by weight_sum_for_special_point_smoothing afterwards. The node branch below does not do that
+ * yet -- it overwrites the velocity with the node's and zeroes the acceleration, so the result depends
+ * on visit order. */
 template <typename NodeVsT>
 KOKKOS_INLINE_FUNCTION void grav_sink_prox_node_specialweighted(double r2, const NodeVsT &node_vs, int ptype,
                                                                 grav_sink_prox_accum_t &prox)
@@ -925,7 +1205,7 @@ KOKKOS_INLINE_FUNCTION void grav_sink_prox_node_specialweighted(double r2, const
         double wt_special = grav_weight_function_for_weighted_motion_smoothing(sqrt(r2),1);
         prox.weight_sum_for_special_point_smoothing += wt_special;
         prox.vel_of_nearest_special = node_vs;
-        prox.acc_of_nearest_special = {}; /* no accel for now, that will be computed later, but keep this if needed */
+        prox.acc_of_nearest_special = {}; /* accel not computed here; left zeroed */
     }
 }
 #endif
@@ -938,7 +1218,7 @@ KOKKOS_INLINE_FUNCTION void grav_sink_prox_node_accumulate(double r2, const Vec3
                                                            grav_sink_prox_target_t target,
                                                            grav_sink_prox_accum_t &prox)
 {
-    (void) r2; (void) src; (void) target;
+    (void) r2; (void) src; (void) target; /* r2 is the distance to the node's mass centre: every term below uses the node's sink instead */
     double sink_r2 = sink_dr.norm_sq(); // + (nop->len)*(nop->len);
 #ifdef SPECIAL_POINT_WEIGHTED_MOTION
     if(target.ptype != SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES)
@@ -953,7 +1233,7 @@ KOKKOS_INLINE_FUNCTION void grav_sink_prox_node_accumulate(double r2, const Vec3
         }
 #ifdef SINGLE_STAR_TIMESTEPPING
     Vec3<double> sink_dv = src.motion.vel - target.vel; double vSqr=sink_dv.norm_sq(), M_total=src.sink_mass+target.pmass, r2soft;
-    r2soft = DMAX(SinkParticle_GravityKernelRadius, target.soft) * KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER; r2soft = r2 + r2soft*r2soft;
+    r2soft = DMAX(SinkParticle_GravityKernelRadius, target.soft) * KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER; r2soft = sink_r2 + r2soft*r2soft; /* the node's sink, as in the leaf form, not the node's mass centre */
     double tSqr = r2soft/(vSqr + MIN_REAL_NUMBER), tff4 = r2soft*r2soft*r2soft/(M_total*M_total);
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
     if(target.ptype == 0) {
@@ -966,7 +1246,7 @@ KOKKOS_INLINE_FUNCTION void grav_sink_prox_node_accumulate(double r2, const Vec3
 #ifdef SINGLE_STAR_FIND_BINARIES
     if(target.ptype == 5 && src.n_sink == 1) // only do it if we're looking at a single star in the node
     {
-        double specific_energy = 0.5*vSqr - All.G*M_total/sqrt(r2);
+        double specific_energy = 0.5*vSqr - All.G*M_total/sqrt(sink_r2); /* the companion's separation, which comp_dx below stores */
         if (specific_energy<0)
         {
             double semimajor_axis= -All.G*M_total/(2.*specific_energy);

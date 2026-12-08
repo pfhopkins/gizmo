@@ -26,14 +26,13 @@
 #ifdef SINK_PARTICLES // top-level flag
 
 
-/* Host-side fill of SinkFeedLocalIn for source particle i. Mirrors the
- * legacy sink_feed_local_fill from sinks/sink_feed_gpu.cc:49-107
- * verbatim. SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES now wired: per-i
+/* Host-side fill of SinkFeedLocalIn for source particle i. Under
+ * SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES the per-i
  * eligibility is filled here (per-j eligibility is filled in
  * sink_feed_loop.cc::populate_device_context). */
 static void sink_feed_fill_local(int i, struct SinkFeedLocalIn *loc)
 {
-    int j_tempinfo = P[i].IndexMapToTempStruc;
+    int j_tempinfo = sink_tempinfo_index(i, __FUNCTION__);
 
     loc->Pos          = P[i].Pos;
     loc->Vel          = P[i].Vel;
@@ -41,9 +40,11 @@ static void sink_feed_fill_local(int i, struct SinkFeedLocalIn *loc)
     loc->Mass         = P[i].Mass;
     loc->Sink_Mass    = P[i].Sink_Mass;
     loc->ID           = P[i].ID;
+    loc->claim_token  = gizmo_claim_token(ThisTask, i);
+    loc->rng_key      = gizmo_rng_particle_event_key(P[i]);
     loc->Density      = P[i].DensityAroundParticle;
     loc->Mdot         = P[i].Sink_Mdot;
-    loc->Dt           = (MyFloat)get_particle_feedback_timestep_in_physical(i);
+    loc->Dt           = (MyFloat)get_particle_feedback_timestep_in_physical(i, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
     loc->Dt           = P[i].dt_since_last_gas_search;
 #endif
@@ -78,13 +79,15 @@ static void sink_feed_fill_local(int i, struct SinkFeedLocalIn *loc)
     loc->Sink_AccretionDeficit = P[i].Sink_AccretionDeficit;
 #endif
 #ifdef SINK_THERMALFEEDBACK
+    /* The particle index is required, not optional: with a protostellar-evolution
+     * model the luminosity is a cached per-star quantity read from the particle,
+     * and the accretion rate and mass arguments are not used at all. */
     loc->thermal_energy = (MyFloat)(sink_lum_bol((double)P[i].Sink_Mdot,
-                                                  (double)P[i].Sink_Mass, -1)
+                                                  (double)P[i].Sink_Mass, i)
                                     * (double)loc->Dt);
 #endif
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
-    /* Per-i eligibility for the binary-merge-away criterion. Mirrors the
-     * legacy sink_feed.cc:46 fill on the CPU path. Per-j eligibility is
+    /* Per-i eligibility for the binary-merge-away criterion. Per-j eligibility is
      * filled by sink_feed_loop.cc::populate_device_context over the
      * full ctx.num_total range. */
     loc->Sink_eligible_for_binary_merge_away =
@@ -94,25 +97,24 @@ static void sink_feed_fill_local(int i, struct SinkFeedLocalIn *loc)
 
 
 /* Caller-side scatter manifest for sink_feed. Per-loop physics; the
- * runner doesn't see this. Operations match the pair_kernel per-field
- * write semantics (the oracle protects merge_accum specifically; this
- * scatter manifest must agree on op semantics field-for-field — drift is
- * silent because it lives downstream of the runner's oracle gate).
+ * runner doesn't see this. Operations must match the pair_kernel's
+ * per-field write semantics field-for-field — drift here is silent
+ * since it lives downstream of the runner's correctness checks.
  *
  * Adding a new scattered field for this loop = ONE LINE under the
  * appropriate physics flag's #ifdef.
  *
  * Two scatter targets, deliberately not unified into one abstraction
- * (codex invariant 8: don't collapse merge_accum / scatter / ghost-
- * writeback into one): SinkTempInfo[j_tempinfo] for additive aggregates,
- * P[i] direct for the potential-min value+pos pair. */
+ * (don't collapse merge_accum / scatter / ghost-writeback into one):
+ * SinkTempInfo[j_tempinfo] for additive aggregates, P[i] direct for
+ * the potential-min value+pos pair. */
 static void sink_feed_scatter_to_temp_info(const int *active_list,
                                             int num_active,
                                             const struct SinkFeedOut *per_active_accum)
 {
     for(int a = 0; a < num_active; a++) {
         int i = active_list[a];
-        int t = P[i].IndexMapToTempStruc;
+        int t = sink_tempinfo_index(i, __FUNCTION__);
 
 #define SCATTER_ADD(dst, src_field)        dst += per_active_accum[a].src_field;
 #define SCATTER_MIN_PAIR(dst_v, dst_p, src_v, src_p)                            \
@@ -143,15 +145,15 @@ static void sink_feed_scatter_to_temp_info(const int *active_list,
 
 void sink_feed_loop(void)
 {
-    CPU_Step[CPU_SINK_FEEDSWK] += measure_time();
+    cpu_charge(CPU_SINK_FEEDSWK, measure_time());
 
     /* ---------- engine: build active list ---------- */
     int *active_list = nullptr;
-    int  num_active = 0, num_global_active = 0;
+    int  num_active = 0;
     if(!nlr_build_active_list(SinkFeedSpec::is_active,
-                               &active_list, &num_active, &num_global_active,
+                               &active_list, &num_active,
                                "sinkfeed_active_list")) {
-        CPU_Step[CPU_SINK_FEEDSWK] += measure_time();
+        cpu_charge(CPU_SINK_FEEDSWK, measure_time());
         return;
     }
 
@@ -174,9 +176,9 @@ void sink_feed_loop(void)
      * Inside run_neighbor_loop: Mode A path runs detector_begin →
      * writeback_begin (snapshot ghost fields) → kernel → writeback_end
      * (snapshot-diff reverse-comm to home ranks) → detector_end. Mode B
-     * paths skip the bundle. Phase 4.A.0 populate_device_context
-     * stages host_locals into UVM ctx.per_active_local before the
-     * device kernel; cleanup_device_context frees it on exit. */
+     * paths skip the bundle. populate_device_context stages host_locals
+     * into UVM ctx.per_active_local before the device kernel;
+     * cleanup_device_context frees it on exit. */
     neighbor_loop_args args = nlr_default_args();
     args.active_list = active_list;
     args.num_active  = num_active;
@@ -184,8 +186,7 @@ void sink_feed_loop(void)
     run_neighbor_loop<SinkFeedSpec>(args);
 
     /* ---------- physics: caller scatter into SinkTempInfo + P[i] ----------
-     * Order-preserved per legacy sink_feed_gpu.cc:320 (ghost_writeback)
-     * → :327-340 (apply per-source outputs). The runner's bundle end
+     * Ghost writeback first, then the per-source outputs. The runner's bundle end
      * (Mode A) fires inside run_neighbor_loop above, so by the time
      * we reach this scatter the j-side reverse-comm has already landed.
      */
@@ -196,7 +197,7 @@ void sink_feed_loop(void)
     myfree(per_active_accum);
     nlr_free_active_list(active_list);
 
-    CPU_Step[CPU_SINK_FEEDSWK] += measure_time();
+    cpu_charge(CPU_SINK_FEEDSWK, measure_time());
 }
 
 

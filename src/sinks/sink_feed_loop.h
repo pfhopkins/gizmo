@@ -11,11 +11,10 @@
  * (sink_feed_pair_kernel) are absorbed below — the pair body's per-call
  * scalars now travel through SinkFeedCallScalars instead of direct All.*
  * reads (TRAP 1 compliance), and per-active host-staged inputs travel
- * through the SinkFeedDeviceContext extension wired in Phase 4.A.0
- * (mesh/neighbor_loop_runner.h §DeviceContext extension trait).
+ * through the SinkFeedDeviceContext extension (see mesh/neighbor_loop_runner.h's
+ * DeviceContext extension trait).
  *
- * Phase 4 port 3d.1.  Written by Phil Hopkins (phopkins@caltech.edu) and
- * Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef SINK_FEED_LOOP_H
 #define SINK_FEED_LOOP_H
@@ -45,6 +44,13 @@
  * accessors; misordered includes must compile-fail loudly, not silently
  * resolve to host-only `inline`. Same convention as neighbor_loop_runner.h. */
 
+/* Stochastic capture/swallow draws: key = the sink's event key combined with the neighbour's, counter =
+ * the site's salt and the current time. Keyed on particles, never on the owning rank or slot, so a draw does
+ * not depend on the decomposition; the neighbour's position (in its event key) separates a sink's own
+ * neighbours that share an ID (every wind-spawned cell carries one). One-sided: only the sink evaluates it. */
+static constexpr uint64_t SINK_CAPTURE_RNG_SALT = gizmo_loop_rng_salt("sink_eddington_limited_capture");
+static constexpr uint64_t SINK_SWALLOW_RNG_SALT = gizmo_loop_rng_salt("sink_stochastic_swallow");
+
 /* Forward decls. */
 int  sink_isactive(int i);
 int  sink_feed_is_active(int i);
@@ -55,14 +61,8 @@ int  sink_feed_is_active(int i);
  * ========================================================================== */
 
 /* Per-call cosmology + sink globals captured once from All.* on the host
- * by populate_call_scalars. Routed through ActiveData::scalars to the inline
- * pair body so the body never reads All.* directly (TRAP 1).
- *
- * rng_step uses a sink_feed-unique constant XOR shift on top of
- * NumCurrentTiStep. This is load-bearing: if multiple sink loops in the
- * same timestep used identical rng_step bases, a per-particle draw
- * "fires" simultaneously across loops. See feedback_rng_loop_uniqueness.md
- * in project memory. */
+ * by populate_call_scalars. Passed to the inline pair body as its own
+ * argument, once per call, so the body never reads All.* directly (TRAP 1). */
 struct SinkFeedCallScalars {
     NlrCommonScalars common;             /* cf_atime, cf_a2inv, newton_G, ... */
     double           sink_radius_grav;   /* SinkParticle_GravityKernelRadius */
@@ -71,7 +71,7 @@ struct SinkFeedCallScalars {
                                                  (zero otherwise) — pair-body readers are
                                                  themselves under matching #ifdefs, so the
                                                  fallback zero is never observed */
-    uint64_t         rng_step;           /* (uint64_t)NumCurrentTiStep ^ 0xfeed5117ULL */
+    uint64_t         rng_ti;             /* (uint64_t)All.Ti_Current, the event time of the draws */
 };
 
 /* Per-active host-fill struct, populated by populate_device_context() on
@@ -91,6 +91,8 @@ struct SinkFeedLocalIn {
     MyFloat Mdot;
     MyFloat Dt;
     MyIDType ID;
+    MyIDType claim_token;   /* sink ownership for the claim protocol; see gizmo_claim_token */
+    uint64_t rng_key;       /* the sink's event key (gizmo_rng_particle_event_key), for the stochastic draws */
 #ifdef SINK_GRAVCAPTURE_GAS
     MyFloat mass_to_swallow_edd;
 #endif
@@ -118,7 +120,7 @@ struct SinkFeedLocalIn {
     Vec3<MyFloat> Jgas_in_Kernel;
 #endif
 #ifdef SINK_THERMALFEEDBACK
-    MyFloat thermal_energy;     /* precomputed: sink_lum_bol(Mdot, Sink_Mass, -1) * Dt */
+    MyFloat thermal_energy;     /* precomputed: sink_lum_bol(Mdot, Sink_Mass, i) * Dt */
 #endif
 };
 
@@ -144,19 +146,19 @@ struct SinkFeedOut {
  * SinkEnv1ActiveState — `pos` and `h_search` are top-level (the runner's
  * Mode B walker reads them directly: see neighbor_loop_runner.cc:748,753).
  * `local` carries the host-fill struct for the rest of the per-active
- * physics; `scalars` carries per-call cosmology+globals; origin_* fields
- * carry the requester identity for Mode B remote replies. Trivially
+ * physics; origin_* fields carry the requester identity for Mode B remote
+ * replies. Per-call scalars are NOT here -- they are one value for the whole
+ * call and are passed alongside this record. Trivially
  * copyable for byte-level MPI transfer. */
 struct SinkFeedActiveState {
     Vec3<double>         pos;             /* P[i].Pos — runner reads directly */
     double               h_search;        /* runner-supplied search radius */
     SinkFeedLocalIn      local;
-    SinkFeedCallScalars  scalars;
     int                  origin_local_idx;
     int                  origin_rank;
 };
 
-/* Phase 4.A.0 DeviceContext extension. Carries a UVM-resident pointer
+/* DeviceContext extension. Carries a UVM-resident pointer
  * to the per-active host-fill array so device-side load_active can read
  * it. Allocated + populated by populate_device_context (on host, before
  * the runner's stage_active kernel); freed by cleanup_device_context
@@ -167,11 +169,6 @@ struct SinkFeedActiveState {
  * the Kokkos device lambda. Static_assert in runner.cc enforces this. */
 struct SinkFeedDeviceContext : NeighborLoopDeviceContextBase {
     const SinkFeedLocalIn *per_active_local;   /* UVM, [num_active] */
-    bool oracle_dry_run;                       /* set by SinkFeedSpec::set_oracle_brute_pass
-                                                  on the brute oracle pass; pair body
-                                                  suppresses j-side atomic writes when true.
-                                                  Default-initialised to false in
-                                                  populate_device_context. */
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
     /* UVM, length ctx.num_total. Same index space as ctx.P[j] — covers
      * local + imported-ghost slots after the Mode-A ghost-import step
@@ -192,11 +189,9 @@ struct SinkFeedDeviceContext : NeighborLoopDeviceContextBase {
  * (Mode A GPU lambda, Mode B local host walker, Mode B remote peer-to-peer).
  *
  * SwallowID semantics (D1/S-SYNC):
- *   - kernel-local (this body): atomic_exchange writes the active sink's ID
- *     into neighbor_particle.SwallowID under predicate. Multiple contending
- *     writers on the same rank resolve to one ID non-deterministically;
- *     this is legacy-equivalent (the CPU tree-walk also doesn't enforce a
- *     tiebreak within a rank).
+ *   - kernel-local (this body): atomic_max writes the active sink's ID into
+ *     neighbor_particle.SwallowID under predicate, so contending writers on
+ *     the same rank resolve to the largest ID in any order.
  *   - cross-rank: the home-rank merge in the ghost-writeback bundle uses
  *     PARTICLE_MAX (largest ID wins), making the cross-rank outcome
  *     deterministic. See ghost_writeback_ops.h::ParticleMaxOp.
@@ -225,29 +220,48 @@ struct SinkFeedDeviceContext : NeighborLoopDeviceContextBase {
  *
  * Validation note: the JSIDE_HASH harness will show small ie_sum / sw_max
  * divergence between Mode A and Mode B remote on this branch — these are
- * stochastic-allowed and do NOT constitute a regression as long as
- * the AccumData oracle (which doesn't include the scratch field — see
- * merge_accum manifest) shows zero mismatch.
+ * stochastic-allowed and do NOT constitute a regression. The scratch field is
+ * deliberately absent from the merge_accum manifest — see that manifest.
  *
- * RNG keys: per feedback_rng_loop_uniqueness.md, all per-pair draws key
- * on (local.ID ^ neighbor_particle.ID) and use scalars.rng_step which
- * carries a sink_feed-unique 0xfeed5117ULL XOR shift on top of
- * NumCurrentTiStep.
+ * RNG: per-pair draws are keyed on the sink and the neighbour (see the
+ * salts above).
  * ========================================================================== */
+
+/* Which of two sinks swallows the other, decided the same way from either side, so a pair has exactly one candidate unless
+ * the two mass measures disagree: the larger Sink_Mass, or the larger total Mass where the Sink_Mass ties; with sink dynamics
+ * a sink larger in Sink_Mass but smaller in total Mass swallows nothing, and neither does its partner (as in legacy). Both
+ * measures equal -- e.g. two sinks born from cells of one glass IC that have not yet accreted -- the wrapped separation
+ * j - i decides: it is antisymmetric, so the first axis on which it is nonzero is negative for exactly one of the pair. All
+ * three zero is r2 == 0, which the caller excludes. A NaN mass never merges. */
+KOKKOS_INLINE_FUNCTION
+static int sink_swallows_sink_neighbor(double sink_mass_i, double mass_i, double sink_mass_j, double mass_j, const Vec3<double>& dpos)
+{
+    if(!(sink_mass_i == sink_mass_i) || !(sink_mass_j == sink_mass_j) || !(mass_i == mass_i) || !(mass_j == mass_j)) {return 0;}
+    if(sink_mass_j != sink_mass_i)
+    {
+#ifdef SINGLE_STAR_SINK_DYNAMICS
+        if((mass_j != mass_i) && ((mass_j < mass_i) != (sink_mass_j < sink_mass_i))) {return 0;}
+#endif
+        return sink_mass_j < sink_mass_i;
+    }
+    if(mass_j != mass_i) {return mass_j < mass_i;}
+    if(dpos[0] != 0) {return dpos[0] < 0;}
+    if(dpos[1] != 0) {return dpos[1] < 0;}
+    return dpos[2] < 0;
+}
 
 KOKKOS_INLINE_FUNCTION
 static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
+                                  const SinkFeedCallScalars& scalars,
                                   struct particle_data& neighbor_particle,
                                   struct gas_cell_data* neighbor_cell,
-                                  SinkFeedOut& out,
-                                  bool oracle_dry_run
+                                  SinkFeedOut& out
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
                                   , unsigned char neighbor_binary_merge_eligible
 #endif
                                   )
 {
     const SinkFeedLocalIn& local       = active.local;
-    const SinkFeedCallScalars& scalars = active.scalars;
 
     if(neighbor_particle.Mass <= 0) return;
 
@@ -320,9 +334,13 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
 #endif
 
     /* ---- sink-sink merger check ---- */
+#ifndef DISABLE_SINK_MERGERS
     if(neighbor_particle.Type == 5) {
-        if(((local.ID != neighbor_particle.ID) || (r2 > 0)) &&
-           (SwallowID_j == 0) && (neighbor_particle.Sink_Mass < local.Sink_Mass)) {
+        /* Identity is a separation of zero: IDs are not unique, so the identifier half of this test
+         * did nothing the distance does not already do, and could only mis-fire. */
+        if((r2 > 0) && (SwallowID_j == 0) &&
+           sink_swallows_sink_neighbor((double)local.Sink_Mass, (double)local.Mass,
+                                       (double)neighbor_particle.Sink_Mass, (double)neighbor_particle.Mass, dpos)) {
 #ifdef SINGLE_STAR_SINK_DYNAMICS
             /* volatile per [[feedback_gpu]] §D.3 (nvc++ device-lambda
              * const-prop bug on int gate vars assigned conditionally —
@@ -330,9 +348,6 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
             volatile int allow_sink_merger = 1;
             if(r >= 1.0001 * neighbor_particle.Min_Distance_to_Sink)  allow_sink_merger = 0;
             if(r >= heff_j)                                            allow_sink_merger = 0;
-            if(neighbor_particle.Mass > local.Mass)                    allow_sink_merger = 0;
-            if((neighbor_particle.Mass == local.Mass) &&
-               (neighbor_particle.ID > local.ID))                      allow_sink_merger = 0;
             double max_rmerge = 1.0 * sink_radius;
             double max_mmerge = 10. * neighbor_particle.Sink_Formation_Mass;
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
@@ -358,24 +373,24 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
                                            vrel, vesc, r, sink_radius)) allow_sink_merger = 0;
 #endif
             if(r >= max_rmerge)                  allow_sink_merger = 0;
-            if(neighbor_particle.Mass > max_mmerge) allow_sink_merger = 0;
+            if(!(neighbor_particle.Mass <= max_mmerge)) allow_sink_merger = 0; /* negated so a NaN ceiling blocks rather than permits; an infinite one still permits */
             if(allow_sink_merger == 1)
 #endif
             {
-                if(vrel < vesc) { SwallowID_j = local.ID; }
+                if(vrel < vesc) { SwallowID_j = local.claim_token; }
             }
         }
     }
+#endif /* DISABLE_SINK_MERGERS */
 
     /* ---- grav-capture check (non-Type5) ---- */
 #if defined(SINK_GRAVCAPTURE_GAS) || defined(SINK_GRAVCAPTURE_NONGAS)
-    if(neighbor_particle.Type != 5 && SwallowID_j < local.ID) {
+    if(neighbor_particle.Type != 5 && SwallowID_j < local.claim_token) {
         volatile int do_gravcap = 1;
 #ifdef SINGLE_STAR_SINK_DYNAMICS
         {
-            double eps = DMAX(r, DMAX(heff_j, ags_h_i) * KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER);
-            if(eps * eps * eps / ((double)neighbor_particle.Mass + (double)local.Mass)
-               > neighbor_particle.SwallowTime) do_gravcap = 0;
+            if(sink_capture_freefall_time(neighbor_particle, r, ags_h_i, (double)local.Mass, scalars.sink_radius_grav)
+               > neighbor_particle.SwallowTime * (1. + 1.e-9)) do_gravcap = 0; /* the environment pass stored this same quantity from its own evaluation, which can round differently: an exact comparison drops the capture whenever this one comes out an ulp larger */
         }
 #endif
 #ifdef SINK_ALPHADISK_ACCRETION
@@ -395,7 +410,7 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
             if(do_gravcap && sink_check_boundedness_gpu(neighbor_particle, cell_ref,
                                                         vrel, vesc, r, sink_radius)) {
 #ifdef SINK_GRAVCAPTURE_NONGAS
-                if(neighbor_particle.Type != 0) { SwallowID_j = local.ID; }
+                if(neighbor_particle.Type != 0) { SwallowID_j = local.claim_token; }
 #endif
 #ifdef SINK_GRAVCAPTURE_GAS
                 if(neighbor_particle.Type == 0) {
@@ -405,14 +420,11 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
                     if(scalars.sink_accreted_fraction > 0)
                         p /= scalars.sink_accreted_fraction;
 #endif
-                    /* RNG site 1: keys on local.ID XOR neighbor.ID + per-loop-
-                     * unique rng_step (0xfeed5117ULL shift in populate_call_scalars). */
-                    double w = gizmo_gpu_rand_double((uint64_t)neighbor_particle.ID
-                                                     ^ (uint64_t)local.ID,
-                                                     scalars.rng_step);
-                    if(w < p) { SwallowID_j = local.ID; }
+                    double w = gizmo_gpu_rand_double(gizmo_rng_combine(local.rng_key, gizmo_rng_particle_event_key(neighbor_particle)),
+                                                     gizmo_rng_event_counter(SINK_CAPTURE_RNG_SALT, scalars.rng_ti, 0));
+                    if(w < p) { SwallowID_j = local.claim_token; }
 #else
-                    SwallowID_j = local.ID;
+                    SwallowID_j = local.claim_token;
 #endif
                 }
 #endif
@@ -428,7 +440,7 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
         if(u < 1) { kernel_main(u, hinv3, hinv * hinv3, &wk, &dwk, -1); }
 
 #if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
-        if(SwallowID_j < local.ID) {
+        if(SwallowID_j < local.claim_token) {
             double dm_toacc = (double)local.Sink_AccretionDeficit
                               - out.mass_markedswallow_scratch;
             double f_accreted = 1.;
@@ -452,12 +464,10 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
                 }
             }
 #endif
-            /* RNG site 2: same pairwise key + +1 counter offset to separate from site 1. */
-            double w = gizmo_gpu_rand_double((uint64_t)neighbor_particle.ID
-                                             ^ (uint64_t)local.ID,
-                                             scalars.rng_step + 1);
+            double w = gizmo_gpu_rand_double(gizmo_rng_combine(local.rng_key, gizmo_rng_particle_event_key(neighbor_particle)),
+                                             gizmo_rng_event_counter(SINK_SWALLOW_RNG_SALT, scalars.rng_ti, 0));
             if(w < p) {
-                SwallowID_j = local.ID;
+                SwallowID_j = local.claim_token;
                 out.mass_markedswallow_scratch += (double)neighbor_particle.Mass * f_accreted;
             }
         }
@@ -480,16 +490,15 @@ static void sink_feed_pair_kernel(const SinkFeedActiveState& active,
             double dE = (wk / (double)local.Density)
                         * (double)local.thermal_energy
                         * (double)neighbor_particle.Mass;
-            if(!oracle_dry_run) {
-                Kokkos::atomic_add(&neighbor_cell->Injected_Sink_Energy, dE);
-            }
+            Kokkos::atomic_add(&neighbor_cell->Injected_Sink_Energy, dE);
         }
 #endif
     }
 
-    /* ---- commit SwallowID if set ---- */
-    if(SwallowID_j > 0 && !oracle_dry_run) {
-        Kokkos::atomic_exchange(&neighbor_particle.SwallowID, SwallowID_j);
+    /* ---- commit SwallowID if set: the largest claiming sink wins, whatever the
+       order the claims arrive in, which is the same rule the cross-rank merge applies ---- */
+    if(SwallowID_j > 0) {
+        Kokkos::atomic_max(&neighbor_particle.SwallowID, SwallowID_j);
     }
 }
 
@@ -504,6 +513,16 @@ struct SinkFeedSpec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "sink_feed";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* the claim commits by atomic_max, so contending claims resolve to the largest sink ID whatever order they arrive in; the sink-sink branch still tests the SwallowID it read at entry, so a claim already committed by a smaller sink can cause a larger one to decline -- accepted, at the level of which of two eligible sinks wins a merger this step; the other j-writes are order-independent atomics */
+#if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
+    /* One lane walks a sink's whole row: in this configuration the pair body
+       keeps a running swallow budget in the accumulator
+       (mass_markedswallow_scratch), and each decision depends on the sum so far.
+       Lanes sharing a row would each own a copy of that budget and could together
+       claim the deficit once per lane. Splitting the row needs the budget turned
+       into a single atomically drained quantity first. */
+    static constexpr ModeAPairAssignment mode_a_pair_assignment = ModeAPairAssignment::RowSerial;
+#endif
 
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
     static constexpr unsigned int            neighbor_type_mask = (unsigned int)SINK_NEIGHBOR_BITFLAG;
@@ -528,28 +547,23 @@ struct SinkFeedSpec {
      * fires a handful of times per step) and keeps cache correctness aligned
      * with physics.  If perf data later motivates caching, add
      * gizmo_mark_force_softening_dirty_* plumbing at the softening-recompute
-     * site — do NOT broaden the policy to fit a cache (codex 2026-06-07). */
+     * site — do NOT broaden the policy to fit a cache. */
     static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::None;
-
-    static constexpr double accum_tolerance = 1e-10;
 
     static bool is_active(int particle_index) { return sink_feed_is_active(particle_index) != 0; }
 
     using CallScalars   = SinkFeedCallScalars;
     using ActiveData    = SinkFeedActiveState;
     using AccumData     = SinkFeedOut;
-    using DeviceContext = SinkFeedDeviceContext;     /* Phase 4.A.0 extension */
+    using DeviceContext = SinkFeedDeviceContext;
 
     /* NeighborData carries NON-CONST pointers — sink_feed's pair_kernel
-     * does atomic_exchange + atomic_add into neighbor_particle.SwallowID
-     * and neighbor_cell->Injected_Sink_Energy. sink_env1's NeighborData
+     * does atomic_max on neighbor_particle.SwallowID and atomic_add into
+     * neighbor_cell->Injected_Sink_Energy. sink_env1's NeighborData
      * uses const pointers because its pair body is read-only. */
     struct NeighborData {
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;     /* nullptr for non-gas / when no CellP */
-        bool oracle_dry_run;                     /* propagated from ctx by load_neighbor;
-                                                    pair body suppresses j-side atomic
-                                                    writes when true (oracle brute pass). */
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
         unsigned char binary_merge_eligible;    /* propagated from ctx.binary_merge_eligible[j]
                                                    by load_neighbor; passed through to the
@@ -582,7 +596,7 @@ struct SinkFeedSpec {
                                       int active_slot, int i);
     static CallScalars populate_call_scalars(const neighbor_loop_args& args);
 
-    /* Phase 4.A.0 device-context lifecycle. populate allocates the
+    /* Device-context lifecycle. populate allocates the
      * ctx.per_active_local UVM array and copies in from args.aux->host_locals.
      * cleanup frees the UVM. Both run on host (pre/post device dispatch). */
     static void populate_device_context(const neighbor_loop_args& args, DeviceContext& ctx);
@@ -597,8 +611,8 @@ struct SinkFeedSpec {
                                    double h_search,
                                    const CallScalars& scalars)
     {
-        ActiveData active;
-        active.local            = dctx.per_active_local[active_slot];
+        ActiveData active{};
+        if(dctx.per_active_local) { active.local = dctx.per_active_local[active_slot]; }
         /* Runner-facing top-level fields (Mode B walker reads pos/h_search
          * directly). Copy from the host-staged local so post-drift Mode B
          * walks use the same per-active position the host-fill captured. */
@@ -606,7 +620,7 @@ struct SinkFeedSpec {
         active.pos[1] = (double)active.local.Pos[1];
         active.pos[2] = (double)active.local.Pos[2];
         active.h_search         = h_search;
-        active.scalars          = scalars;
+        (void)scalars;
         active.origin_local_idx = active_slot;
         active.origin_rank      = -1;
         return active;
@@ -636,20 +650,14 @@ struct SinkFeedSpec {
         NeighborData neighbor;
         neighbor.neighbor_particle = &dctx.P[j];
         neighbor.neighbor_cell     = (dctx.CellP && dctx.P[j].Type == 0) ? &dctx.CellP[j] : nullptr;
-        neighbor.oracle_dry_run    = dctx.oracle_dry_run;
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
-        neighbor.binary_merge_eligible = dctx.binary_merge_eligible[j];
+        /* Absent when the table could not be staged: the run is already stopping,
+         * and no star is a merge candidate without it. Read defensively because
+         * the multi-rank responder walk reaches here for peers' queries even on a
+         * rank that has no actives of its own. */
+        neighbor.binary_merge_eligible = dctx.binary_merge_eligible ? dctx.binary_merge_eligible[j] : (unsigned char)0;
 #endif
         return neighbor;
-    }
-
-    /* Oracle brute-pass hook (Phase 4.A.0 contract): runner copies ctx and
-     * calls this before the brute evaluate pass to suppress j-side writes.
-     * Without it, oracle would atomic_exchange / atomic_add into P[j] /
-     * CellP[j] twice (tree + brute) and corrupt additive fields. */
-    static void set_oracle_brute_pass(DeviceContext& ctx, bool on)
-    {
-        ctx.oracle_dry_run = on;
     }
 
     /* The physics — forwards to the inline pair body above. The pair body
@@ -660,11 +668,11 @@ struct SinkFeedSpec {
     static void pair_kernel(const ActiveData& active,
                              const NeighborData& neighbor,
                              AccumData& accum,
-                             NoScatter& /*scatter*/)
+                             NoScatter& /*scatter*/,
+                             const CallScalars& cs)
     {
-        sink_feed_pair_kernel(active, *neighbor.neighbor_particle,
-                              neighbor.neighbor_cell, accum,
-                              neighbor.oracle_dry_run
+        sink_feed_pair_kernel(active, cs, *neighbor.neighbor_particle,
+                              neighbor.neighbor_cell, accum
 #ifdef SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES
                               , neighbor.binary_merge_eligible
 #endif
@@ -677,7 +685,39 @@ struct SinkFeedSpec {
 
     /* Per-field merge — manifest in sink_feed_loop.cc. mass_markedswallow_scratch
      * is intentionally NOT in the manifest (per-i scratch, not aggregable). */
-    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum);
+    /* Per-field merge of a peer's contribution (Mode B remote). Per-field op
+     * MUST match the pair_kernel writes. mass_markedswallow_scratch is
+     * intentionally NOT in the manifest — per-i scratch, not aggregable
+     * across peers. Nothing checks this manifest against pair_kernel at runtime,
+     * so drift between them is silent.
+     *
+     * Adding a new accumulator field for this loop = ONE LINE under the
+     * appropriate physics flag's #ifdef. */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum)
+    {
+#define ACCUM_ADD(field)                local_accum.field += peer_accum.field;
+#define ACCUM_ADD_VEC3(field)           for(int k = 0; k < 3; k++) local_accum.field[k] += peer_accum.field[k];
+#define ACCUM_MIN_PAIR(value, pos)                                              \
+        do {                                                                        \
+            if(peer_accum.value < local_accum.value) {                              \
+                local_accum.value = peer_accum.value;                               \
+                for(int k = 0; k < 3; k++) local_accum.pos[k] = peer_accum.pos[k];  \
+            }                                                                       \
+        } while(0);
+
+#ifdef SINK_CALC_LOCAL_ANGLEWEIGHTS
+        ACCUM_ADD(Sink_angle_weighted_kernel_sum)
+#endif
+#ifdef SINK_REPOSITION_ON_POTMIN
+        ACCUM_MIN_PAIR(Sink_PotentialMinimumOfNeighbors,
+                       Sink_PotentialMinimumOfNeighborsPos)
+#endif
+
+#undef ACCUM_ADD
+#undef ACCUM_ADD_VEC3
+#undef ACCUM_MIN_PAIR
+    }
 
     /* ====================================================================
      * ENGINE APPARATUS
@@ -686,10 +726,6 @@ struct SinkFeedSpec {
     using IdentityFields = NoIdentity;
     using IterControl    = NotIterative;
 
-    /* ====================================================================
-     * DIAGNOSTICS — env-gated.
-     * ==================================================================== */
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
 };
 
 #endif /* SINK_PARTICLES */

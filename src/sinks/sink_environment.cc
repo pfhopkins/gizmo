@@ -52,10 +52,9 @@ static void sink_normalize_temp_info_struct_after_environment_loop(int i)
 
 /* Scatter the per-active accumulator buffer back into SinkTempInfo.
  * Per-loop physics; the runner doesn't see this. Operations match the
- * pair_kernel per-field write ops (the oracle protects merge_accum
- * specifically, but this scatter manifest must agree on op semantics
- * field-for-field — drift is silent because it lives downstream of the
- * runner's oracle gate).
+ * pair_kernel per-field write ops. This scatter manifest must agree with them
+ * op-for-op field-for-field; nothing checks that at runtime, so drift is
+ * silent.
  *
  * Adding a new scattered field for this loop = ONE LINE under the
  * appropriate physics flag's #ifdef. */
@@ -65,7 +64,7 @@ static void sink_env1_scatter_to_temp_info(const int *active_list,
 {
     for(int a = 0; a < num_active; a++) {
         int i = active_list[a];
-        int t = P[i].IndexMapToTempStruc;
+        int t = sink_tempinfo_index(i, __FUNCTION__);
 
         /* Local op macros — scoped to this loop body via #undef below.
          * Semantically identical expansion to the prior hand-written
@@ -119,15 +118,15 @@ static void sink_env1_scatter_to_temp_info(const int *active_list,
 
 void sink_environment_loop(void)
 {
-    CPU_Step[CPU_SINK_ENV] += measure_time();
+    cpu_charge(CPU_SINK_ENV, measure_time());
 
     /* ---------- engine: build active list (count + Allreduce + skip-if-empty + fill) ---------- */
     int *active_list = nullptr;
-    int  num_active = 0, num_global_active = 0;
+    int  num_active = 0;
     if(!nlr_build_active_list(SinkEnv1Spec::is_active,
-                               &active_list, &num_active, &num_global_active,
+                               &active_list, &num_active,
                                "sinkenv_active_list")) {
-        CPU_Step[CPU_SINK_ENV] += measure_time();
+        cpu_charge(CPU_SINK_ENV, measure_time());
         return;
     }
 
@@ -157,7 +156,7 @@ void sink_environment_loop(void)
         sink_normalize_temp_info_struct_after_environment_loop(i);
     }
 
-    CPU_Step[CPU_SINK_ENV] += measure_time();
+    cpu_charge(CPU_SINK_ENV, measure_time());
 }
 
 
@@ -183,7 +182,7 @@ static void sink_env2_scatter_to_temp_info(const int *active_list,
 {
     for(int a = 0; a < num_active; a++) {
         int i = active_list[a];
-        int t = P[i].IndexMapToTempStruc;
+        int t = sink_tempinfo_index(i, __FUNCTION__);
 
 #define SCATTER_ADD(dst, src_field)  dst += per_active_accum[a].src_field;
 
@@ -198,18 +197,18 @@ static void sink_env2_scatter_to_temp_info(const int *active_list,
 
 void sink_environment_second_loop(void)
 {
-    /* Stage E2: pure aggregator (Bulge-Disk kinematic decomposition).
-     * Phase 4 3d.2 — runner-driven via SinkEnv2Spec. Same active set +
-     * radii + j_type_bitmask as Stage E1 (sink_environment_loop). */
-    CPU_Step[CPU_SINK_ENV] += measure_time();
+    /* Stage E2: pure aggregator (Bulge-Disk kinematic decomposition),
+     * runner-driven via SinkEnv2Spec. Same active set + radii +
+     * j_type_bitmask as Stage E1 (sink_environment_loop). */
+    cpu_charge(CPU_SINK_ENV, measure_time());
 
     /* ---------- engine: build active list ---------- */
     int *active_list = nullptr;
-    int  num_active = 0, num_global_active = 0;
+    int  num_active = 0;
     if(!nlr_build_active_list(SinkEnv2Spec::is_active,
-                               &active_list, &num_active, &num_global_active,
+                               &active_list, &num_active,
                                "sinkenv2_active_list")) {
-        CPU_Step[CPU_SINK_ENV] += measure_time();
+        cpu_charge(CPU_SINK_ENV, measure_time());
         return;
     }
 
@@ -221,11 +220,11 @@ void sink_environment_second_loop(void)
         mymalloc("sinkenv2_host_inputs", alloc_n * sizeof(SinkEnv2PerActiveIn));
 
     /* Fill per-active Jgas / Jstar from SinkTempInfo (populated by
-     * Stage E1's first pass). populate_device_context will copy this
+     * first pass). populate_device_context will copy this
      * into the UVM array attached to the runner's DeviceContext. */
     for(int a = 0; a < num_active; a++) {
         int i = active_list[a];
-        int t = P[i].IndexMapToTempStruc;
+        int t = sink_tempinfo_index(i, __FUNCTION__);
         for(int k = 0; k < 3; k++) {
             host_inputs[a].Jgas[k]  = SinkTempInfo[t].Jgas_in_Kernel[k];
             host_inputs[a].Jstar[k] = SinkTempInfo[t].Jstar_in_Kernel[k];
@@ -251,7 +250,7 @@ void sink_environment_second_loop(void)
     myfree(per_active_accum);
     nlr_free_active_list(active_list);
 
-    CPU_Step[CPU_SINK_ENV] += measure_time();
+    cpu_charge(CPU_SINK_ENV, measure_time());
 }
 
 #endif   //SINK_GRAVACCRETION == 0

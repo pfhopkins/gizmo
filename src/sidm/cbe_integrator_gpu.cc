@@ -4,7 +4,7 @@
  * AGSForce iterative neighbor loop closes).
  *
  * Both entries follow the same shape as solids/grain_drag.cc:
- *   - tiny-N (num_active < GPU_MIN_PARTICLES_FOR_OFFLOAD): direct host call
+ *   - tiny-N (num_active below the per-particle-loop offload count): direct host call
  *     in an OMP parallel-for loop. No arena, no Kokkos allocation, no
  *     compact gather. Each active index is unique → thread-safe.
  *   - large-N: compact gather of particle_data[num_active] in
@@ -15,7 +15,7 @@
  * inadvertently overwriting unrelated P[i] fields touched by other code
  * between the gather and the scatter.
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
 #include <mpi.h>
@@ -48,16 +48,16 @@
  * Kernel: do_cbe_drift_kick_kernel(pi, dt, dT_out).
  * Writes: pi.CBE_basis_moments[NBASIS][NMOMENTS] AND pi.Vel[0..2], plus the
  *        predictor reset's pi.CBE_basis_moments_pred / pi.CBE_VelPred (pred =
- *        post-kick conserved state). The absolute-update round-trip (codex
- *        2026-06-04) derives V_new from the post-update mass-weighted-mean
- *        basis velocity and writes it to pi.Vel directly. The GPU narrow
- *        scatter therefore must copy all of these fields back from compact_P.
+ *        post-kick conserved state). The absolute-update round-trip derives
+ *        V_new from the post-update mass-weighted-mean basis velocity and
+ *        writes it to pi.Vel directly. The GPU narrow scatter therefore must
+ *        copy all of these fields back from compact_P.
  * Reads: All.Time, All.TimeBegin, All.Ti_Current (via the kernel's basis-
  *        resplit branch); All-mirror handles the device read.
  *
- * Wave-CBE Commit 5 (2026-05-26): the kernel now returns a per-particle
- * SPD-repair trace increment (sum over basis of trace_after - trace_before)
- * via *dT_out. Compact per-active scratch dT_scratch[a] is host-summed and
+ * The kernel returns a per-particle SPD-repair trace increment (sum over
+ * basis of trace_after - trace_before) via *dT_out. Compact per-active
+ * scratch dT_scratch[a] is host-summed and
  * forwarded to cbe_step_diagnostics_observe_repair (col-7/8). The whole
  * accumulator path is guarded on OUTPUT_ADDITIONAL_RUNINFO ||
  * CBE_INTEGRATOR_OUTPUT_MOREINFO so production builds pay zero overhead
@@ -70,7 +70,7 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
 {
     if(num_active <= 0) return;
 
-    if(num_active < GPU_MIN_PARTICLES_FOR_OFFLOAD)
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_active))
     {
         /* Tiny-N OMP path: pure host calls, no arena, no Kokkos. Each
          * active index writes its own particle (unique by construction). */
@@ -127,16 +127,33 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
         return;
     }
 
-    /* Large-N GPU path: compact gather → kernel → narrow scatter. */
+    /* Large-N GPU path: in-place when particle storage is coherent/device-preferred, else compact gather → kernel → narrow scatter. */
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
-    struct particle_data *compact_P = (struct particle_data *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(struct particle_data));
-    int    *d_active = (int *)    Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(int));
-    double *d_dt     = (double *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(double));
+    const int in_place = gizmo_particle_storage_device_reads_in_place();
+    const size_t cbe_stage_bytes = (size_t) num_active * ((in_place ? 0 : sizeof(struct particle_data))
+                                                          + sizeof(int) + sizeof(double));
+    struct particle_data *compact_P = in_place ? NULL : (struct particle_data *) gizmo_gpu_alloc_shared((size_t) num_active * sizeof(struct particle_data), NULL);
+    int    *d_active = (int *)    gizmo_gpu_alloc_shared((size_t) num_active * sizeof(int), NULL);
+    double *d_dt     = (double *) gizmo_gpu_alloc_shared((size_t) num_active * sizeof(double), NULL);
+    if((!in_place && !compact_P) || !d_active || !d_dt) {
+        if(d_dt)      {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_dt);}
+        if(d_active)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
+        if(compact_P) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "cbe drift-kick: could not stage %d active particles (%.1f MB); "
+                 "their distribution-function moments are not advanced",
+                 num_active, (double) cbe_stage_bytes / (1024.0 * 1024.0));
+        gizmo_request_controlled_stop(7716, msg, __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
 #if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
-    double *dT_scratch = (double *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(double));
+    /* Diagnostic only: the drift-kick runs without it, as the host path already
+     * allows (its own scratch is optional there too). */
+    double *dT_scratch = (double *) gizmo_gpu_alloc_shared((size_t) num_active * sizeof(double), NULL);
 #  if defined(CBE_INTEGRATOR_HEATFLUX)
-    CbeQClampStats *qc_scratch = (CbeQClampStats *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(CbeQClampStats));
+    CbeQClampStats *qc_scratch = (CbeQClampStats *) gizmo_gpu_alloc_shared((size_t) num_active * sizeof(CbeQClampStats), NULL);
 #  else
     CbeQClampStats *qc_scratch = nullptr;
 #  endif
@@ -144,13 +161,14 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
     double *dT_scratch = nullptr;
     CbeQClampStats *qc_scratch = nullptr;
 #endif
-    for(int a = 0; a < num_active; a++) compact_P[a] = P_host[active_indices[a]];
+    if(!in_place) {for(int a = 0; a < num_active; a++) compact_P[a] = P_host[active_indices[a]];}
     memcpy(d_active, active_indices, num_active * sizeof(int));
     memcpy(d_dt,     dt_host,        num_active * sizeof(double));
 
     PRINT_STATUS("  CBE drift-kick (GPU): %d active", num_active);
     {
-        struct particle_data *kp = compact_P;
+        struct particle_data *kp = in_place ? P_host : compact_P;
+        const int *kidx = in_place ? d_active : nullptr;
         double *kdt = d_dt;
         double *kdT = dT_scratch;
         CbeQClampStats *kqc = qc_scratch;
@@ -158,7 +176,7 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
         gizmo_gpu_kernel_launch("cbe_drift_kick", num_active, KOKKOS_LAMBDA(int a) {
             double dT_local = 0.0;
             CbeQClampStats qc_local = {0, 0, 0.0, 0.0, 0.0};
-            do_cbe_drift_kick_kernel(kp[a], kdt[a],
+            do_cbe_drift_kick_kernel(kp[kidx ? kidx[a] : a], kdt[a],
                                      kdT ? &dT_local : (double*)nullptr,
                                      kmeff, kqc ? &qc_local : (CbeQClampStats*)nullptr);
             if(kdT) kdT[a] = dT_local;
@@ -169,34 +187,39 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
      * below already relies on this); host reads of dT_scratch[a] follow. */
 
     /* Narrow scatter: kernel writes CBE_basis_moments AND pi.Vel (the latter
-     * from the absolute-update round-trip's V_new = MMV derivation, codex
-     * 2026-06-04), AND the predictor reset writes CBE_basis_moments_pred /
+     * from the absolute-update round-trip's V_new = MMV derivation) with its
+     * momentum change in pi.dp, AND
+     * the predictor reset writes CBE_basis_moments_pred /
      * CBE_VelPred (pred = post-kick conserved state). All must be scattered
-     * back to P_host — the OMP path updates in place, but the GPU path runs on
+     * back to P_host — the OMP path updates in place, but the staged GPU path runs on
      * the compact copy, so dropping the pred fields here would leave host pred
-     * stale on the large-N path. */
-    for(int a = 0; a < num_active; a++) {
-        int ii = active_indices[a];
-        for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++)
-            for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {
-                P_host[ii].CBE_basis_moments[m][k]      = compact_P[a].CBE_basis_moments[m][k];
-                P_host[ii].CBE_basis_moments_pred[m][k] = compact_P[a].CBE_basis_moments_pred[m][k];
+     * stale on the staged large-N path. */
+    if(!in_place) {
+        for(int a = 0; a < num_active; a++) {
+            int ii = active_indices[a];
+            for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++)
+                for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {
+                    P_host[ii].CBE_basis_moments[m][k]      = compact_P[a].CBE_basis_moments[m][k];
+                    P_host[ii].CBE_basis_moments_pred[m][k] = compact_P[a].CBE_basis_moments_pred[m][k];
+                    P_host[ii].CBE_basis_moments_dt[m][k]   = compact_P[a].CBE_basis_moments_dt[m][k];
+                }
+            for(int k = 0; k < 3; k++) {
+                P_host[ii].Vel[k]         = compact_P[a].Vel[k];
+                P_host[ii].dp[k]          = compact_P[a].dp[k];
+                P_host[ii].CBE_VelPred[k] = compact_P[a].CBE_VelPred[k];
             }
-        for(int k = 0; k < 3; k++) {
-            P_host[ii].Vel[k]         = compact_P[a].Vel[k];
-            P_host[ii].CBE_VelPred[k] = compact_P[a].CBE_VelPred[k];
         }
     }
 
 #if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
-    {
+    if(dT_scratch) {   /* absent when the diagnostic scratch could not be had */
         double dT_sum = 0.0;
         for(int a = 0; a < num_active; a++) dT_sum += dT_scratch[a];
         cbe_step_diagnostics_observe_repair(/* dP */ 0.0, dT_sum);
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(dT_scratch);
     }
 #  if defined(CBE_INTEGRATOR_HEATFLUX)
-    {
+    if(qc_scratch) {
         CbeQClampStats qc = {0, 0, 0.0, 0.0, 0.0};
         for(int a = 0; a < num_active; a++) {
             qc.n_clamped += qc_scratch[a].n_clamped; qc.n_frozen += qc_scratch[a].n_frozen; qc.mass_clamped += qc_scratch[a].mass_clamped;
@@ -210,7 +233,7 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
 #endif
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_dt);
     Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);
+    if(compact_P) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
 }
 
 
@@ -218,11 +241,11 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
  * cbe_postgravity_evaluate_gpu — per-active post-AGSForce finalization.
  *
  * Kernel: do_cbe_postgravity_kernel(pi).
- * Writes: pi.CBE_basis_moments_dt[basis][0] only (mass-closure safety net;
- *         codex 2026-06-04). The CBE bulk-velocity injection into
- *         pi.GravAccel is GONE in the post-2026-06-04 design — bulk V is
- *         now derived from the post-update mass-weighted-mean basis
- *         velocity inside the drift-kick absolute round-trip.
+ * Writes: pi.CBE_basis_moments_dt[basis][0] only (mass-closure safety net).
+ *         The CBE bulk-velocity injection into pi.GravAccel is gone in the
+ *         current design — bulk V is now derived from the post-update
+ *         mass-weighted-mean basis velocity inside the drift-kick absolute
+ *         round-trip.
  * Reads: pi.Mass, pi.CBE_basis_moments_dt[basis][0], pi.CBE_basis_moments[basis][0].
  *
  * Called with active_indices = ActiveParticleList.data(),
@@ -234,7 +257,7 @@ void cbe_postgravity_evaluate_gpu(struct particle_data *P_host,
 {
     if(num_active <= 0) return;
 
-    if(num_active < GPU_MIN_PARTICLES_FOR_OFFLOAD)
+    if(!gizmo_gpu_offload_takes(GPU_OFFLOAD_PARTICLE_LOOP, num_active))
     {
         PRINT_STATUS("  CBE postgravity (OMP): %d active", num_active);
 #ifdef _OPENMP
@@ -247,27 +270,44 @@ void cbe_postgravity_evaluate_gpu(struct particle_data *P_host,
 
     GIZMO_GPU_ENSURE_ALL_FRESH();
 
-    struct particle_data *compact_P = (struct particle_data *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(num_active * sizeof(struct particle_data));
-    for(int a = 0; a < num_active; a++) compact_P[a] = P_host[active_indices[a]];
+    const int in_place = gizmo_particle_storage_device_reads_in_place();
+    const size_t postgravity_stage_bytes = (size_t) num_active * (in_place ? sizeof(int) : sizeof(struct particle_data));
+    int *d_active = in_place ? (int *) gizmo_gpu_alloc_shared((size_t) num_active * sizeof(int), NULL) : NULL;
+    struct particle_data *compact_P = in_place ? NULL : (struct particle_data *) gizmo_gpu_alloc_shared(postgravity_stage_bytes, NULL);
+    if(in_place ? !d_active : !compact_P) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "cbe post-gravity: could not stage %d active particles (%.1f MB); "
+                 "the closure correction is not applied",
+                 num_active, (double) postgravity_stage_bytes / (1024.0 * 1024.0));
+        gizmo_request_controlled_stop(7716, msg, __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
+    if(in_place) {memcpy(d_active, active_indices, (size_t) num_active * sizeof(int));}
+    else {for(int a = 0; a < num_active; a++) compact_P[a] = P_host[active_indices[a]];}
 
     PRINT_STATUS("  CBE postgravity (GPU): %d active", num_active);
     {
-        struct particle_data *kp = compact_P;
+        struct particle_data *kp = in_place ? P_host : compact_P;
+        const int *kidx = in_place ? d_active : nullptr;
         gizmo_gpu_kernel_launch("cbe_postgravity", num_active, KOKKOS_LAMBDA(int a) {
-            do_cbe_postgravity_kernel(kp[a]);
+            do_cbe_postgravity_kernel(kp[kidx ? kidx[a] : a]);
         });
     }
 
     /* Narrow scatter: kernel writes only the mass slot of the dt-accumulator
      * (closure-enforcing subtraction). Scatter that slot back; pi.GravAccel
      * is NOT touched anymore in the post-2026-06-04 design. */
-    for(int a = 0; a < num_active; a++) {
-        int ii = active_indices[a];
-        for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++)
-            P_host[ii].CBE_basis_moments_dt[m][0] = compact_P[a].CBE_basis_moments_dt[m][0];
+    if(!in_place) {
+        for(int a = 0; a < num_active; a++) {
+            int ii = active_indices[a];
+            for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++)
+                P_host[ii].CBE_basis_moments_dt[m][0] = compact_P[a].CBE_basis_moments_dt[m][0];
+        }
     }
 
-    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);
+    if(d_active)  {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(d_active);}
+    if(compact_P) {Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(compact_P);}
 }
 
 

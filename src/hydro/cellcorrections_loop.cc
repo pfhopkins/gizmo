@@ -1,7 +1,7 @@
 /* hydro/cellcorrections_loop.cc — host hooks + toplevel for CellcorrectionsSpec.
  *
  * See hydro/cellcorrections_loop.h for the Spec contract. This file owns the
- * host writeback (apply_active_writeback), the oracle compare, and the
+ * host writeback (apply_active_writeback) and the
  * toplevel cellcorrections_calc() that replaces the legacy walker that lived
  * in hydro/density.cc:62-162. The final per-active closure (Density,
  * Pressure update) remains in hydro/density.cc as
@@ -20,7 +20,6 @@
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#include "../core/step_phases.h"
 #include "../mesh/kernel.h"                   /* MUST precede cellcorrections_loop.h
                                                 * — kernel.h has no include guards */
 #include "../mesh/neighbor_loop_runner.h"
@@ -45,38 +44,29 @@ void CellcorrectionsSpec::apply_active_writeback(const neighbor_loop_args& /*arg
     CellP[i].Volume_1 += (MyDouble)accum.volume_1;
 }
 
-/* Oracle comparison: single-field L2 relative residual with floor. */
-double CellcorrectionsSpec::compare_accum(const AccumData& local, const AccumData& oracle)
-{
-    double a = local.volume_1;
-    double b = oracle.volume_1;
-    double denom = fmax(fmax(fabs(a), fabs(b)), 1e-30);
-    return fabs(a - b) / denom;
-}
-
 /* Toplevel — replaces the legacy walker in hydro/density.cc:62-162. The
  * runner handles ghost import + arena + CSR build + kernel launch
  * internally; the toplevel is just active-list filtering + dispatch +
  * the final closure (Density / Pressure) call. */
 void cellcorrections_calc(void)
 {
-    CPU_Step[CPU_DENSMISC] += measure_time();
-    double t00 = my_second();
+    cpu_charge(CPU_DENSMISC, measure_time());
+    double t00 = my_second();  const double child0_span = CPU_ChildCharged;
     PRINT_STATUS(" ..calculating first-order corrections to cell sizes/faces");
 
-    /* Commit 5b corridor consumption: when the corridor has built a Mode-A
-     * external CSR (NTask==1 only in 5b — see hydro_corridor.cc), consume
-     * it directly using the corridor's BROAD row list (Type==0 && Mass>0).
+    /* Corridor consumption: when the corridor has published a Mode-A
+     * external CSR (any rank count — see hydro_corridor.cc), consume it
+     * directly using the corridor's BROAD row list (Type==0 && Mass>0).
      * The narrow GasGrad_isactive predicate is applied per-row inside the
      * Spec via ActiveData::enabled — rows that don't pass contribute zero,
      * so apply_active_writeback's += leaves CellP[i].Volume_1 untouched.
-     * Otherwise (Mode B, UNSET, or NTask>1 conservative fallback), build
-     * the narrow active list ourselves — the legacy 5a behavior. */
+     * Otherwise (Mode B, UNSET, or an unpublished corridor), build the
+     * narrow active list ourselves. */
     const nlr_external_csr *corridor_csr = gizmo_hydro_corridor_external_csr();
     const GizmoHydroCorridorMode corridor_mode = gizmo_hydro_corridor_get_mode();
 
     int *active_list_local = nullptr;       /* allocated by nlr_build_active_list in fallback */
-    int  num_active = 0, num_global_active = 0;
+    int  num_active = 0;
     neighbor_loop_args args = nlr_default_args();
 
     if(corridor_csr != nullptr) {
@@ -87,29 +77,27 @@ void cellcorrections_calc(void)
         args.num_active  = corridor_csr->num_active;
         args.external_csr     = corridor_csr;
         args.dispatch_override = NlrForceMode::A;
-        if(ThisTask == 0 && gizmo_verbose_diag()) {
-            printf("[CELLCORRECTIONS] consuming corridor external_csr: num_active=%d total_pairs=%lld\n",
-                   corridor_csr->num_active, (long long)corridor_csr->total_pairs);
-            fflush(stdout);
-        }
     } else {
-        /* Fallback: 5a behavior — narrow active list built here. */
+        /* Mode B (request-driven, no corridor CSR): narrow active list built
+         * here. */
         if(!nlr_build_active_list(CellcorrectionsSpec::is_active,
-                                   &active_list_local, &num_active, &num_global_active,
+                                   &active_list_local, &num_active,
                                    "cellcorrections_active")) {
             /* No active gas anywhere globally — nothing to do. */
-            CPU_Step[CPU_DENSMISC] += measure_time();
+            cpu_charge(CPU_DENSMISC, measure_time());
             return;
+        }
+        /* Mode A always publishes a corridor view when there is active gas;
+         * reaching here in Mode A is a corridor sequencing bug — fail loudly,
+         * never quietly rebuild (that dual path is retired). */
+        if(corridor_mode == GizmoHydroCorridorMode::MODE_A) {
+            printf("FATAL: cellcorrections_calc in Mode A with active gas but no published corridor CSR on task %d.\n", ThisTask);
+            fflush(stdout);
+            endrun(7316);
         }
         args.active_list = active_list_local;
         args.num_active  = num_active;
-        /* Corridor mode-decision is still enforced even when the corridor
-         * didn't pre-build a CSR for us — forces runner dispatch to match
-         * the corridor-wide A/B choice (NTask>1 Mode A; Mode B any rank
-         * count). UNSET / None leaves the runner's adaptive/env logic. */
-        if(corridor_mode == GizmoHydroCorridorMode::MODE_A) {
-            args.dispatch_override = NlrForceMode::A;
-        } else if(corridor_mode == GizmoHydroCorridorMode::MODE_B) {
+        if(corridor_mode == GizmoHydroCorridorMode::MODE_B) {
             args.dispatch_override = NlrForceMode::B;
         }
     }
@@ -123,8 +111,8 @@ void cellcorrections_calc(void)
      * it into the GPU TU). */
     cellcorrections_final_operations_and_cleanup();
 
-    double t1 = WallclockTime = my_second();
-    CPU_Step[CPU_DENSMISC] += timediff(t00, t1);
+    double t1 = my_second(); cpu_chain_sync(t1);
+    cpu_charge(CPU_DENSMISC, cpu_minus_children(timediff(t00, t1), child0_span));
 }
 
 #endif /* HYDRO_VOLUME_CORRECTIONS */

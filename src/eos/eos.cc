@@ -24,33 +24,17 @@
  * This file was written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
-/*! this pair of functions: 'return_user_desired_target_density' and 'return_user_desired_target_pressure' should be used
- together with 'HYDRO_GENERATE_TARGET_MESH'. This will attempt to move the mesh and mass
- towards the 'target' pressure profile. Use this to build your ICs.
- The 'desired' pressure and density as a function of particle properties (most commonly, position) should be provided in the function below */
-double return_user_desired_target_density(int i)
-{
-    return 1; // uniform density everywhere -- will try to generate a glass //
-    /*
-     // this example would initialize a constant-density (density=rho_0) spherical cloud (radius=r_cloud) with a smooth density 'edge' (width=interp_width) surrounded by an ambient medium of density =rho_0/rho_contrast //
-     double dx=pp[i].Pos[0]-boxHalf_X, dy=pp[i].Pos[1]-boxHalf_Y, dz=pp[i].Pos[2]-boxHalf_Z, r=sqrt(dx*dx+dy*dy+dz*dz);
-     double rho_0=1, r_cloud=0.5*boxHalf_X, interp_width=0.1*r_cloud, rho_contrast=10.;
-     return rho_0 * ((1.-1./rho_contrast)*0.5*erfc(2.*(r-r_cloud)/interp_width) + 1./rho_contrast);
-     */
-}
-double return_user_desired_target_pressure(int i)
-{
-    return 1; // uniform pressure everywhere -- will try to generate a constant-pressure medium //
-    /*
-     // this example would initialize a radial pressure gradient corresponding to a self-gravitating, spherically-symmetric, infinite power-law
-     //   density profile rho ~ r^(-b) -- note to do this right, you need to actually set that power-law for density, too, in 'return_user_desired_target_density' above
-     double dx=pp[i].Pos[0]-boxHalf_X, dy=pp[i].Pos[1]-boxHalf_Y, dz=pp[i].Pos[2]-boxHalf_Z, r=sqrt(dx*dx+dy*dy+dz*dz);
-     double b = 2.; return 2.*M_PI/fabs((3.-b)*(1.-b)) * pow(return_user_desired_target_density(i),2) * r*r;
-     */
-}
+/*! 'return_user_desired_target_density' and 'return_user_desired_target_pressure',
+ used together with 'HYDRO_GENERATE_TARGET_MESH', are the USER EDIT POINT for the
+ target profile the mesh and mass are driven towards. Their bodies are now in
+ eos/eos_functions.h so set_eos_pressure_impl can call them from the device pass;
+ edit them there. The host symbols are still emitted from this file, by the
+ #undef KOKKOS_INLINE_FUNCTION block below. */
 
 /* ---- BEGIN device-compilable EOS functions (for GPU cooling loop) ---- */
+#ifdef KOKKOS_ENABLE_OPENMPTARGET
 #pragma omp begin declare target
+#endif
 
 /*!
     Updates the thermodynamic quantities determined by the current internal
@@ -60,9 +44,9 @@ double return_user_desired_target_pressure(int i)
     this subroutine needs to set the value of the 'press' variable (pressure), which you can see from the
     templates below can follow an arbitrary equation-of-state. for more general equations-of-state you want to specifically set the soundspeed
     variable as well. */
-/* set_eos_pressure: definition moved to cooling/cooling_functions.h for cross-TU GPU callability.
-   eos.cc includes cooling_functions.h (below) so the inline definition is available to callers
-   that link against eos.o. */
+/* set_eos_pressure: the host symbol is defined further down in this file; its body is
+   set_eos_pressure_impl in eos/eos_functions.h. See the note beside the definition for why
+   the two are separate and must stay that way. */
 
 
 /* Get_Gas_Ionized_Fraction: definition now in eos_functions.h */
@@ -88,35 +72,58 @@ double return_user_desired_target_pressure(int i)
 /* Function bodies now in _functions.h headers (single source of truth).
    Define KOKKOS_INLINE_FUNCTION as empty so functions are non-inline here,
    providing externally-visible symbols for other TUs that link via proto.h.
-   EOS_FUNCTIONS_ENABLE_HOST_ONLY_BRANCHES turns on the
-   EOS_HELMHOLTZ/EOS_TILLOTSON/EOS_ANEOS/HYDRO_GENERATE_TARGET_MESH branches
-   inside set_eos_pressure_impl — those branches call host-only routines
-   (eos_compute, aneos_compute, calculate_tillotson_eos,
-   return_user_desired_target_pressure/density) and must not be parsed by
-   device-side includers (cooling.cc).  Only this TU enables them so the
-   host external symbol behaves exactly as the pre-refactor function. */
+   Every branch of set_eos_pressure_impl is device-callable now, so there is
+   nothing for this TU to enable that others must not see. */
 #undef KOKKOS_INLINE_FUNCTION
+#ifdef GIZMO_GPU_COMPILER
+/* HD (not host-only): these eos_functions.h symbols are also called from device
+ * kernels, and clang rejects an HD proto.h decl re-declared host-only here (nvcc
+ * merged silently). Same pattern cooling.cc uses.
+ * Non-GPU builds keep the plain host strong symbol. */
+#define KOKKOS_INLINE_FUNCTION __host__ __device__
+#else
 #define KOKKOS_INLINE_FUNCTION
-#define EOS_FUNCTIONS_ENABLE_HOST_ONLY_BRANCHES
+#endif
 #include "eos_functions.h"
 
+#ifdef KOKKOS_ENABLE_OPENMPTARGET
 #pragma omp end declare target
+#endif
 
-/* set_eos_pressure — host symbol; the actual body lives in eos/eos_functions.h
-   as KOKKOS_INLINE_FUNCTION set_eos_pressure_impl (audit-E1 follow-up, 2026-05-20).
-   Migration preserves public API and external linkage exactly: existing host
-   callers (kicks/predict/sfr_eff/merge_split/init/density/density_loop/cooling-
-   scatter-fallback) continue to call this symbol unchanged.  The header pattern
-   matches the established Get_Gas_Molecular_Mass_Fraction / yhelium etc. setup
-   (single source of truth in eos_functions.h, external host symbol generated
-   in eos.cc via the `#undef KOKKOS_INLINE_FUNCTION` mechanism in this TU).
-   Do NOT include cooling_functions.h here — doing so creates __host__ non-inline
-   strong symbols for ThermalProperties/convert_u_to_temp/find_abundances_and_rates
-   that override cooling.cc's inline versions at link time, producing wrong results
-   on CUDA (bisected to commits f8d2619f..63474bcd). */
+/* set_eos_pressure — the host symbol. Its body is set_eos_pressure_impl in
+   eos/eos_functions.h, and the two are deliberately separate.
+
+   DO NOT COLLAPSE THEM INTO ONE. The body reads All in fifteen places, and in a GPU
+   translation unit All resolves to that unit's own managed mirror. Keeping one
+   non-inline host symbol here means every host caller shares a single mirror, while
+   the translation units that genuinely need the body on the device instantiate the
+   inline form themselves. Merging the two would inline it against a different mirror
+   in each unit, which links cleanly and returns wrong temperatures only on CUDA -- a
+   build with no device pass cannot see it.
+
+   For the same reason, do NOT include cooling_functions.h in this file: that creates
+   non-inline host symbols for ThermalProperties/convert_u_to_temp/
+   find_abundances_and_rates which override cooling.cc's at link time, with the same
+   silent CUDA-only result. Both were bisected empirically. */
 void set_eos_pressure(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
-    set_eos_pressure_impl(i, pp, cell);
+    struct EosTableView eos_tables = eos_tables_view();
+    set_eos_pressure_impl(i, pp, cell, &eos_tables);
+}
+
+/* refresh_eos_and_project -- the host entry for every ACCEPTED state change (kick, density pass and its final operations, cooling, star
+   formation, merge/split, grain promotion): the equation of state, then the projection of the deviatoric stress copies that state
+   stands for onto the material's strength at the refreshed state (solids/elastic_physics_functions.h), so the stress the forces read is
+   consistent with the pressure they read. Trial evaluations (root finding, tables) use the equation of state alone. The device paths
+   (drift, cooling) do the same two calls in their own kernels. */
+void refresh_eos_and_project(int i, int state_copies)
+{
+    set_eos_pressure(i, P, CellP);
+#ifdef ELASTIC_STATE_DEPENDENT_STRENGTH
+    elastic_project_after_eos(i, state_copies);
+#else
+    (void)state_copies;
+#endif
 }
 
 
@@ -133,14 +140,12 @@ void calculate_and_assign_nonideal_mhd_coefficients(int i, struct particle_data 
     double m_ion = 24.3; // Mg dominates ions in dense gas [where this is relevant]; this is ion mass in units of proton mass
     double zeta_cr = Get_CosmicRayIonizationRate_cgs(i, pp, cell); // cosmic ray ionization rate (fixed as constant for non-CR runs)
 #ifdef COOLING
-    double T_eff_atomic = 1.23 * (5./3.-1.) * U_TO_TEMP_UNITS * cell[i].InternalEnergyPred; /* we'll use this to make a quick approximation to the actual mean molecular weight here */
-    double nH_cgs = cell[i].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS, T_transition=DMIN(8000.,nH_cgs), f_mol=1./(1. + T_eff_atomic*T_eff_atomic/(T_transition*T_transition));
-    mean_molecular_weight = 4. / (1. + (3. + 4.*cell[i].Ne - 2.*f_mol) * HYDROGEN_MASSFRAC);
+    mean_molecular_weight = cell[i].MeanMolecularWeight; /* the composition the cooling solve determined, rather than a local estimate from Ne */
 #endif
 #ifdef METALS
     f_dustgas = 0.5 * pp[i].Metallicity[0] * return_dust_to_metals_ratio_vs_solar(i,0, pp, cell); // appropriate dust-to-metals ratio
 #endif
-    double temperature = mean_molecular_weight * (cell[i].gamma_eos_value()-1.) * U_TO_TEMP_UNITS * cell[i].InternalEnergyPred; // will use appropriate EOS to estimate temperature
+    double temperature = cell[i].gas_temperature_at_u(cell[i].InternalEnergyPred); // composition from the cooling solve, rather than the local estimate above
     // now everything should be fully-determined (given the inputs above and the known properties of the gas) //
     double m_neutral = mean_molecular_weight; // in units of the proton mass
     double ag01 = a_grain_micron/0.1, m_grain = 7.51e9 * ag01*ag01*ag01; // grain mass [internal density =3 g/cm^3]
@@ -269,7 +274,7 @@ void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct pa
     double du_conduction=0; for(k=0;k<3;k++) {du_conduction += cell[i].Gradients.InternalEnergy[k] * cell[i].Gradients.InternalEnergy[k];}
     double temp_scale_length = u_int / sqrt(du_conduction) * All.cf_atime;
     /* also the Whistler instability limits the heat flux at high-beta; Komarov et al., arXiv:1711.11462 (2017) */
-    cell[i].Kappa_Conduction /= (1 + (4.2 + 1./(3.*beta_i)) * electron_free_path / temp_scale_length); /* should be in physical units */
+    cell[i].Kappa_Conduction /= (1 + (4.2 + 1./(3.*DMAX(beta_i, MIN_REAL_NUMBER))) * electron_free_path / temp_scale_length); /* should be in physical units. beta_i=0 (no field) with a flat internal energy would otherwise give inf*0 */
 #ifdef DIFFUSION_OPTIMIZERS
     cell[i].Kappa_Conduction = DMIN(cell[i].Kappa_Conduction , 42.85 * rho * vf_lim * DMIN(20.*pp[i].Get_Particle_Size()*All.cf_atime , temp_scale_length));
 #endif
@@ -282,7 +287,8 @@ void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct pa
     /* calculate the viscosity coefficients: use the Braginskii shear tensor formulation expanded to first order */
     cell[i].Eta_ShearViscosity *= ion_frac * pow(u_int, 2.5); cell[i].Zeta_BulkViscosity = 0;
     /* again need to account for possible saturation (when the mean free path of ions is large): estimate whether we're in that limit with the gradients */
-    double ion_free_path = All.ElectronFreePathFactor * u_int * u_int / rho; double dv_magnitude=0, v_magnitude=0;
+    double ion_free_path = All.ElectronFreePathFactor * u_int * u_int / rho; double dv_magnitude=0, v_magnitude=1.0e-33; /* seeded nonzero: an IC exactly at rest leaves both
+        sums zero and the ratio below is 0/0, which makes the velocity scale length NaN and poisons the timestep */
     /* need an estimate of the internal energy gradient scale length, which we get by d(P/rho) = P/rho * (dP/P - drho/rho) */
     for(k=0;k<3;k++) {int k1;
         for(k1=0;k1<3;k1++) {
@@ -304,7 +310,7 @@ void calculate_and_assign_conduction_and_viscosity_coefficients(int i, struct pa
     if(P_effective_visc > P_magnetic) {cell[i].Eta_ShearViscosity = P_magnetic / fabs(double_dot_dv);}
 #endif
 #ifdef DIFFUSION_OPTIMIZERS
-    double eta_sat = rho * vf_lim / (ion_free_path * (1 + 4.2 * ion_free_path / vel_scale_length));
+    double eta_sat = rho * vf_lim * ion_free_path / (1 + 4.2 * ion_free_path / vel_scale_length); /* a dynamic viscosity (density x speed x length): rho v lambda when collisional, rho v L / 4.2 when saturated */
     if(eta_sat <= 0) {cell[i].Eta_ShearViscosity=0;}
     if(cell[i].Eta_ShearViscosity>0) {cell[i].Eta_ShearViscosity = 1. / (1./cell[i].Eta_ShearViscosity + 1./eta_sat);} // again, all physical units //
 #endif
@@ -378,6 +384,112 @@ void calculate_and_assign_turbulent_diffusion_coefficients(int i, struct particl
     cell[i].Eta_ShearViscosity += All.ShearViscosityCoeff * cell[i].TD_DiffCoeff * cell[i].Density * All.cf_a3inv; // physical
     cell[i].Zeta_BulkViscosity += All.BulkViscosityCoeff * cell[i].TD_DiffCoeff * cell[i].Density * All.cf_a3inv; // physical
 #endif
+}
+#endif
+
+#if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+/* eos_limits.txt: how often the solid / tabulated equations of state limited a state, per material. Each rank adds to two blocks
+   -- one in host memory (host loops), one in device memory (device kernels; the same memory as the host's in a build without a
+   device) -- so no counter memory moves between host and device except here, at an emit. */
+struct eos_limit_counts *EosLimitsHost = NULL, *EosLimitsDevice = NULL;
+static struct eos_limit_counts *EosLimitsSinceStart = NULL; /* rank 0: the reduced counts since this run started (or resumed) */
+static FILE *FdEosLimits = NULL;
+
+void eos_limits_init(void)
+{
+    const size_t n = sizeof(struct eos_limit_counts);
+    EosLimitsHost = (struct eos_limit_counts *) calloc(1, n);
+    EosLimitsSinceStart = (struct eos_limit_counts *) calloc(1, n);
+    EosLimitsDevice = (struct eos_limit_counts *) gizmo_gpu_alloc_device(n, "eos_limit_counts");
+    if(!EosLimitsHost || !EosLimitsSinceStart || !EosLimitsDevice) {printf("could not allocate the %zu-byte eos_limits.txt counters\n", n); endrun(1); return;}
+    gizmo_gpu_copy_to_device(EosLimitsDevice, EosLimitsHost, n); /* zeroed */
+}
+
+void eos_limits_record_host(int composition_type, int counter, int energy_index, double energy)
+{
+    if(!EosLimitsHost) {return;}
+    struct eos_limit_slot *slot = &EosLimitsHost->slot[eos_limit_slot_of(composition_type)];
+    eos_limit_atomic_count(&slot->count[counter], 1);
+    if(energy_index >= 0) {eos_limit_atomic_energy(&slot->energy[energy_index], energy);}
+}
+
+void eos_limits_count_cell_updates(void)
+{
+    if(!EosLimitsHost) {return;}
+    unsigned long long n_by_slot[EOS_LIMIT_SLOTS] = {0};
+    for(int k = 0; k < (int)ActiveParticleList.size(); k++) {int i = ActiveParticleList[k]; if(P[i].Type == 0 && P[i].Mass > 0) {n_by_slot[eos_limit_slot_of(CellP[i].CompositionType)]++;}}
+    for(int s = 0; s < EOS_LIMIT_SLOTS; s++) {EosLimitsHost->slot[s].count[EOS_LIMIT_CELL_UPDATES] += n_by_slot[s];}
+}
+
+static const char *eos_limit_count_names[EOS_LIMIT_N_COUNTS] = {"active cell-updates (the denominator)", "density below the table",
+    "density above the table", "energy below the lowest valid temperature's (state taken there)", "energy above the hottest row's (state taken there)",
+    "plateau: u(T) flat to the solve tolerance, T undetermined", "inversion did not converge, recovered by the full-column search (one root)",
+    "kick: energy update halved", "kick: energy raised to the table floor",
+    "kick: energy raised to MinEgySpec", "drift: predicted energy halved", "drift: predicted energy raised to the table floor", "drift: predicted energy raised to MinEgySpec",
+    "kick or drift: energy floor held by drawing on radiation"};
+static const char *eos_limit_energy_names[EOS_LIMIT_N_ENERGIES] = {"energy added by the kick halving", "energy added by the kick table floor", "energy added by the kick MinEgySpec floor"};
+
+static void eos_limits_open_file(void)
+{
+    char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE];
+    snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "eos_limits.txt");
+    if(!(FdEosLimits = fopen(buf, (RestartFlag == 0) ? "w" : "a"))) {printf("error in opening file '%s'\n", buf); endrun(1); return;}
+    fseek(FdEosLimits, 0, SEEK_END);
+    if(ftell(FdEosLimits) > 0) {return;} /* resuming a file that already has its header */
+    int c = 1;
+    fprintf(FdEosLimits, "### Equation-of-state limits per material (User Guide: eos_limits.txt). One line per material with any count, at every energy-statistics\n");
+    fprintf(FdEosLimits, "### output and at every restart write (also those of a wall-time or stop-file stop). 'Interval' = since the previous line set; 'since start' = since this run started or resumed (sum the\n");
+    fprintf(FdEosLimits, "### intervals over restarts for the whole run). Rates are events per active cell-update; the equation of state is evaluated a different\n");
+    fprintf(FdEosLimits, "### number of times per update on different paths and configurations, so they are not rates per evaluation. Kick counts are of active cells, both half-kicks; drift counts are of every drifted cell.\n");
+    fprintf(FdEosLimits, "###   (%d) simulation time  (%d) system step  (%d) 0 = startup (before the first step), 1 = run  (%d) CompositionType  (%d) equation of state (0 gas, 1 Tillotson, 2 table)\n", c, c+1, c+2, c+3, c+4); c += 5;
+    for(int k = 0; k < EOS_LIMIT_N_COUNTS; k++) {fprintf(FdEosLimits, "###   (%d) interval: %s\n", c++, eos_limit_count_names[k]);}
+    for(int k = 0; k < EOS_LIMIT_N_ENERGIES; k++) {fprintf(FdEosLimits, "###   (%d) interval: %s [code units]\n", c++, eos_limit_energy_names[k]);}
+    fprintf(FdEosLimits, "###   (%d) interval: widest plateau met, T_hot / T_cold - 1\n", c++);
+    fprintf(FdEosLimits, "###   (%d) interval: largest plateau pressure spread, |P_hot - P_cold| / max\n", c++);
+    for(int k = 0; k < EOS_LIMIT_N_COUNTS; k++) {fprintf(FdEosLimits, "###   (%d) since start: %s\n", c++, eos_limit_count_names[k]);}
+    for(int k = 0; k < EOS_LIMIT_N_ENERGIES; k++) {fprintf(FdEosLimits, "###   (%d) since start: %s [code units]\n", c++, eos_limit_energy_names[k]);}
+}
+
+void eos_limits_emit(int startup)
+{
+    if(!EosLimitsHost) {return;}
+    const size_t n = sizeof(struct eos_limit_counts);
+    struct eos_limit_counts interval;
+    gizmo_gpu_copy_to_host(&interval, EosLimitsDevice, n);
+    unsigned long long counts[EOS_LIMIT_SLOTS * EOS_LIMIT_N_COUNTS], counts_all[EOS_LIMIT_SLOTS * EOS_LIMIT_N_COUNTS];
+    double energies[EOS_LIMIT_SLOTS * EOS_LIMIT_N_ENERGIES], energies_all[EOS_LIMIT_SLOTS * EOS_LIMIT_N_ENERGIES];
+    double maxima[EOS_LIMIT_SLOTS * EOS_LIMIT_N_MAXIMA], maxima_all[EOS_LIMIT_SLOTS * EOS_LIMIT_N_MAXIMA];
+    for(int s = 0; s < EOS_LIMIT_SLOTS; s++)
+    {
+        const struct eos_limit_slot *d = &interval.slot[s], *h = &EosLimitsHost->slot[s];
+        for(int k = 0; k < EOS_LIMIT_N_COUNTS; k++) {counts[s * EOS_LIMIT_N_COUNTS + k] = d->count[k] + h->count[k];}
+        for(int k = 0; k < EOS_LIMIT_N_ENERGIES; k++) {energies[s * EOS_LIMIT_N_ENERGIES + k] = d->energy[k] + h->energy[k];}
+        for(int k = 0; k < EOS_LIMIT_N_MAXIMA; k++) {maxima[s * EOS_LIMIT_N_MAXIMA + k] = DMAX(d->maximum[k], h->maximum[k]);}
+    }
+    memset(EosLimitsHost, 0, n); memset(&interval, 0, n);
+    gizmo_gpu_copy_to_device(EosLimitsDevice, &interval, n); /* the next interval starts at zero */
+    MPI_Reduce(counts, counts_all, EOS_LIMIT_SLOTS * EOS_LIMIT_N_COUNTS, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(energies, energies_all, EOS_LIMIT_SLOTS * EOS_LIMIT_N_ENERGIES, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    MPI_Reduce(maxima, maxima_all, EOS_LIMIT_SLOTS * EOS_LIMIT_N_MAXIMA, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    if(ThisTask != 0) {return;}
+    if(!FdEosLimits) {eos_limits_open_file(); if(!FdEosLimits) {return;}}
+    for(int s = 0; s < EOS_LIMIT_SLOTS; s++)
+    {
+        struct eos_limit_slot *since = &EosLimitsSinceStart->slot[s];
+        int any = 0;
+        for(int k = 0; k < EOS_LIMIT_N_COUNTS; k++) {since->count[k] += counts_all[s * EOS_LIMIT_N_COUNTS + k]; if(since->count[k]) {any = 1;}}
+        for(int k = 0; k < EOS_LIMIT_N_ENERGIES; k++) {since->energy[k] += energies_all[s * EOS_LIMIT_N_ENERGIES + k];}
+        if(!any) {continue;}
+        fprintf(FdEosLimits, "%.16g %lld %d %d %d", All.Time, (long long) All.NumCurrentTiStep, startup ? 0 : 1, s, (int) eos_branch_of(s));
+        for(int k = 0; k < EOS_LIMIT_N_COUNTS; k++) {fprintf(FdEosLimits, " %llu", counts_all[s * EOS_LIMIT_N_COUNTS + k]);}
+        for(int k = 0; k < EOS_LIMIT_N_ENERGIES; k++) {fprintf(FdEosLimits, " %.8g", energies_all[s * EOS_LIMIT_N_ENERGIES + k]);}
+        fprintf(FdEosLimits, " %.6g %.6g", pow(10.0, maxima_all[s * EOS_LIMIT_N_MAXIMA + EOS_LIMIT_MAX_PLATEAU_LOGT_WIDTH]) - 1.0,
+                maxima_all[s * EOS_LIMIT_N_MAXIMA + EOS_LIMIT_MAX_PLATEAU_PRESSURE_SPREAD]);
+        for(int k = 0; k < EOS_LIMIT_N_COUNTS; k++) {fprintf(FdEosLimits, " %llu", since->count[k]);}
+        for(int k = 0; k < EOS_LIMIT_N_ENERGIES; k++) {fprintf(FdEosLimits, " %.8g", since->energy[k]);}
+        fprintf(FdEosLimits, "\n");
+    }
+    fflush(FdEosLimits);
 }
 #endif
 

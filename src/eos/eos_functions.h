@@ -22,7 +22,7 @@
 #define KOKKOS_FUNCTION
 #endif
 
-/* NOTE (Phase D 2026-05-21 config 118): the EOS_TRUELOVE_PRESSURE branch in
+/* NOTE: the EOS_TRUELOVE_PRESSURE branch in
  * set_eos_pressure_impl below uses KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER from
  * mesh/kernel.h. We do NOT include mesh/kernel.h here: kernel.h lacks
  * header guards and re-defining its inline-static helpers in the same TU
@@ -67,15 +67,7 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_Molecular_Mass_Fraction(int i, double temp
 #endif
 
     /* if tracking chemistry explicitly, return the explicitly-evolved H2 fraction */
-#ifdef CHIMES // use the CHIMES molecular network for H2
-    return DMIN(1,DMAX(0, ChimesGasVars[i].abundances[ChimesGlobalVars.speciesIndices[sp_H2]] * 2.0)); // factor 2 converts to mass fraction in molecular gas, as desired
-#endif
-
-#if (COOL_GRACKLE_CHEMISTRY >= 2) // Use GRACKLE explicitly-tracked H2 [using the molecular network if this is valid]
-    return DMIN(1,DMAX(0, cell[i].grH2I + cell[i].grH2II)); // include both states of H2 tracked
-#endif
-
-#if defined(COOL_MOLECFRAC_NONEQM) // use our simple 1-species network for explicitly-evolved H2 fraction
+#if defined(COOL_MOLECFRAC_NONEQM) || defined(EXTERNAL_CHEMISTRY_REPORTS_H2) // our simple 1-species network, or an external chemistry library, evolves the H2 fraction explicitly and leaves it in the cell
     return DMIN(1, DMAX(0, cell[i].MolecularMassFraction));
 #endif
 
@@ -92,7 +84,7 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_Molecular_Mass_Fraction(int i, double temp
     if(temperature > 3.e5) {return 0;} else {T=temperature;} // approximations below not designed for high temperatures, should simply give null
     xH0 = DMIN(DMAX(neutral_fraction,0.),1.); // get neutral fraction [given by call to this program]
     x_e = DMIN(DMAX(free_electron_ratio,0.),2.); // get free electron ratio [number per H nucleon]
-    nH_cgs = cell[i].Density*All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; // get nH defined as number of nucleons per cm^3
+    nH_cgs = HYDROGEN_MASSFRAC * cell[i].Density*All.cf_a3inv * UNIT_DENSITY_IN_NHCGS; // number density of hydrogen nuclei, which the fractions above and the estimators below are relative to
     Z_Zsol=1; urad_G0=1; // initialize metal and radiation fields. will assume solar-Z and spatially-uniform Habing field for incident FUV radiation unless reset below.
 #ifdef METALS
     Z_Zsol = pp[i].Metallicity[0]/All.SolarAbundances[0]; // metallicity in solar units [scale to total Z, since this mixes dust and C opacity], and enforce a low-Z floor to prevent totally unphysical behaviors at super-low Z [where there is still finite opacity in reality; e.g. Kramer's type and other opacities enforce floor around ~1e-3]
@@ -148,8 +140,8 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_Molecular_Mass_Fraction(int i, double temp
         double fH2_min = fH2; // we have just calculated fH2 with -no- molecular self-shielding, so this number can only go up from here
         // calculate a bundle of variables we will need below, to account for the velocity-gradient Sobolev approximation and slab attenuation of G0 //
         double dx_cell = pp[i].Get_Particle_Size() * All.cf_atime; // cell size
-        double surface_density_H2_0 = 5.e14 * PROTONMASS_CGS, x_exp_fac=0.00085, w0=0.2; // characteristic cgs column for -molecular line- self-shielding
-        double surface_density_local = xH0 * cell[i].Density * All.cf_a3inv * dx_cell * UNIT_SURFDEN_IN_CGS; // this is -just- the [neutral] depth through the local cell/slab. that's closer to what we want here, since G0 is -already- attenuated in the pre-processing step!
+        double surface_density_H2_0 = 5.e14 * 2.*PROTONMASS_CGS, x_exp_fac=0.00085, w0=0.2; // mass column of the characteristic H2 column [5e14 molecules per cm^2] for -molecular line- self-shielding
+        double surface_density_local = HYDROGEN_MASSFRAC * xH0 * cell[i].Density * All.cf_a3inv * dx_cell * UNIT_SURFDEN_IN_CGS; // this is -just- the [neutral] depth through the local cell/slab. that's closer to what we want here, since G0 is -already- attenuated in the pre-processing step!
         double v_thermal_rms = 0.111*sqrt(T); // sqrt(3*kB*T/2*mp), since want rms thermal speed of -molecular H2- in kms
         double gradv=cell[i].velocity_gradient_norm();
         double dv_turb=gradv*dx_cell*UNIT_VEL_IN_KMS; // delta-velocity across cell
@@ -238,9 +230,8 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_Molecular_Mass_Fraction(int i, double temp
 #endif
 
 
-/* Phase 2 chunk 2 surface-and-fix 2026-05-27: subordinate the
- * SINGLE_STAR_SINK_FORMATION-bit-256 fallback to any other already-selected
- * MOLECFRAC method. The original gate `(SINGLE_STAR_SINK_FORMATION & 256) ||
+/* Subordinate the SINGLE_STAR_SINK_FORMATION-bit-256 fallback to any other
+ * already-selected MOLECFRAC method. The original gate `(SINGLE_STAR_SINK_FORMATION & 256) ||
  * (COOL_MOLECFRAC == 2)` triggered simultaneously with the COOL_MOLECFRAC==5
  * block above for any Config carrying GALSF_FB_FIRE_STELLAREVOLUTION>2 +
  * COOLING + GALSF_SFR_CRITERION & 256 (e.g. an isodisk_mechfb run with the
@@ -281,8 +272,8 @@ KOKKOS_INLINE_FUNCTION double yhelium(int target, struct particle_data *pp)
 /* return mean molecular weight, appropriate for the approximations of the user-selected chemical network[s] */
 KOKKOS_INLINE_FUNCTION double Get_Gas_Mean_Molecular_Weight_mu(double T_guess, double rho, double *xH0, double *ne_guess, double urad_from_uvb_in_G0, int target, struct particle_data *pp, struct gas_cell_data *cell)
 {
-#if defined(CHIMES)
-    if(target >= 0) { return calculate_mean_molecular_weight(&(ChimesGasVars[target]), &ChimesGlobalVars); } else { return 0.59; }
+#if defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES)
+    if(target >= 0) { return cell[target].MeanMolecularWeight; } else { return 0.59; } /* as the chemistry last solved it */
 #elif defined(COOLING)
     double X=HYDROGEN_MASSFRAC, Y=1.-X, Z=0, fmol=0;
 #ifdef METALS
@@ -293,7 +284,7 @@ KOKKOS_INLINE_FUNCTION double Get_Gas_Mean_Molecular_Weight_mu(double T_guess, d
     }
 #endif
     if(target >= 0) { fmol = Get_Gas_Molecular_Mass_Fraction(target, T_guess, *xH0, *ne_guess, urad_from_uvb_in_G0, pp, cell); }
-    return 1. / ( X*(1-0.5*fmol) + Y/4. + *ne_guess*HYDROGEN_MASSFRAC + Z/(16.+12.*fmol) ); // since our ne is defined in some routines with He, should multiply by universal
+    return 1. / ( X*(1-0.5*fmol) + Y/4. + *ne_guess*X + Z/(16.+12.*fmol) ); // ne is electrons per H nucleus: count them with the nuclei's X, as convert_temp_to_u does
 #else
     return 4./(3.+5.*HYDROGEN_MASSFRAC); // fully-ionized H-He plasma
 #endif
@@ -342,12 +333,11 @@ KOKKOS_INLINE_FUNCTION
 double Get_Gas_Ionized_Fraction(int i, struct particle_data *pp, struct gas_cell_data *cell)
 {
 #ifdef COOLING
-#ifdef CHIMES
-  return (double) ChimesGasVars[i].abundances[ChimesGlobalVars.speciesIndices[sp_HII]];
+#if defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES)
+  return (double) cell[i].HII;
 #else
-    double ne=1, nh0=0, nHe0, nHepp, nhp, nHeII, temperature, mu_meanwt=1, rho=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergyPred;
-    temperature = ThermalProperties(u0, rho, i, &mu_meanwt, &ne, &nh0, &nhp, &nHe0, &nHeII, &nHepp, pp, cell); // get thermodynamic properties
-    double f_ion = DMIN(DMAX(DMAX(DMAX(1-nh0, nhp), ne/1.2), 1.e-8), 1.); // account for different measures above (assuming primordial composition)
+    double ne = cell[i].Ne, nh0 = cell[i].HI; // saved by the cooling solver; no need to re-solve the chemistry to answer this
+    double f_ion = DMIN(DMAX(DMAX(1-nh0, ne/1.2), 1.e-8), 1.); // account for different measures above (assuming primordial composition)
     if((!isfinite(f_ion)) || (f_ion<0)) {f_ion=0;}
     return f_ion;
 #endif
@@ -356,27 +346,113 @@ double Get_Gas_Ionized_Fraction(int i, struct particle_data *pp, struct gas_cell
 }
 
 
+#ifdef HYDRO_GENERATE_TARGET_MESH
+/* ==========================================================================
+ * USER EDIT POINT for HYDRO_GENERATE_TARGET_MESH.  EDIT THESE TWO BODIES.
+ *
+ * This pair of functions gives the 'target' density and pressure the mesh is
+ * driven towards, as a function of particle properties (most commonly
+ * position).  Use it to build ICs: the code moves mesh and mass towards the
+ * profile you return here.
+ *
+ * They live in this header rather than in eos.cc because set_eos_pressure_impl
+ * calls them from the device pass; eos.cc still emits the host symbols through
+ * its usual #undef KOKKOS_INLINE_FUNCTION block, so host callers are unchanged.
+ * Write ordinary arithmetic on pp[i] / cell[i] and All.*; anything calling a
+ * host-only library here would put that library on the device path.
+ * ========================================================================== */
+KOKKOS_INLINE_FUNCTION double return_user_desired_target_density(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return 1; // uniform density everywhere -- will try to generate a glass //
+    /*
+     // this example would initialize a constant-density (density=rho_0) spherical cloud (radius=r_cloud) with a smooth density 'edge' (width=interp_width) surrounded by an ambient medium of density =rho_0/rho_contrast //
+     double dx=pp[i].Pos[0]-boxHalf_X, dy=pp[i].Pos[1]-boxHalf_Y, dz=pp[i].Pos[2]-boxHalf_Z, r=sqrt(dx*dx+dy*dy+dz*dz);
+     double rho_0=1, r_cloud=0.5*boxHalf_X, interp_width=0.1*r_cloud, rho_contrast=10.;
+     return rho_0 * ((1.-1./rho_contrast)*0.5*erfc(2.*(r-r_cloud)/interp_width) + 1./rho_contrast);
+     */
+}
+KOKKOS_INLINE_FUNCTION double return_user_desired_target_pressure(int i, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    return 1; // uniform pressure everywhere -- will try to generate a constant-pressure medium //
+    /*
+     // this example would initialize a radial pressure gradient corresponding to a self-gravitating, spherically-symmetric, infinite power-law
+     //   density profile rho ~ r^(-b) -- note to do this right, you need to actually set that power-law for density, too, in 'return_user_desired_target_density' above
+     double dx=pp[i].Pos[0]-boxHalf_X, dy=pp[i].Pos[1]-boxHalf_Y, dz=pp[i].Pos[2]-boxHalf_Z, r=sqrt(dx*dx+dy*dy+dz*dz);
+     double b = 2.; return 2.*M_PI/fabs((3.-b)*(1.-b)) * pow(return_user_desired_target_density(i, pp, cell),2) * r*r;
+     */
+}
+#endif
+
+
+#if defined(COOLING)
+/* ================================================================
+   ThermalProperties — get temperature and ionization state from u
+   ================================================================ */
+/* Reads the thermochemical state the cooling solver saved on the cell. It does not
+   solve anything, reach a table, or write to the cell: the values it hands back are
+   the ones the last cooling update determined for this gas. A source with no cell of
+   its own (target < 0) has no such state, so the call reports nothing and returns 0 --
+   build the estimate you need locally instead. Helium is deliberately absent: nothing
+   outside the cooling solver consumed it, and it is not saved. */
+KOKKOS_INLINE_FUNCTION
+double ThermalProperties(double u, double rho, int target, double *mu_guess, double *ne_guess, double *nH0_guess, double *nHp_guess, struct particle_data *pp, struct gas_cell_data *cell)
+{
+    if(target < 0) {*ne_guess = 0; *nH0_guess = 0; *nHp_guess = 0; *mu_guess = 1; return 0;}
+#ifdef HYDRO_MULTIFLUID_DM
+    /* dark-fluid short-circuit: trivial adiabat T(u), no chemistry call-stack. */
+    if(pp[target].FluidType == FLUID_DM) {
+        *ne_guess = 0; *nH0_guess = 1; *nHp_guess = 0; *mu_guess = 1.0;
+        return (GAMMA_DEFAULT - 1.0) * (*mu_guess) * (PROTONMASS_CGS / BOLTZMANN_CGS)
+               * u * (UNIT_ENERGY_IN_CGS / UNIT_MASS_IN_CGS);
+    }
+#endif
+    *ne_guess = cell[target].Ne; *nH0_guess = cell[target].HI;
+#if defined(EXTERNAL_CHEMISTRY_REPORTS_SPECIES)
+    *nHp_guess = cell[target].HII; /* a species of its own there: with molecules, 1 - HI is not it */
+#else
+    *nHp_guess = DMAX(0, 1. - *nH0_guess);
+#endif
+    double temp = cell[target].gas_temperature_at_u(u);
+#if (GALSF_FB_FIRE_STELLAREVOLUTION <= 2) && defined(GALSF_FB_FIRE_RT_HIIHEATING) && !defined(CHIMES) && !defined(CHIMES_HII_REGIONS)
+    /* gas inside an HII region is held ionized by the local source, which the saved state
+       only picks up once the cell next cools */
+    if(cell[target].DelayTimeHII > 0) {*ne_guess = 1.0 + 2.0*yhelium(target, pp); *nH0_guess = 0; *nHp_guess = 1;}
+#endif
+    *mu_guess = cell[target].MeanMolecularWeight;
+    return temp;
+}
+#endif /* COOLING */
+
+
 /* ==========================================================================
  * set_eos_pressure_impl — compute pressure and soundspeed from EOS.
  *
- * Migrated from eos/eos.cc body 2026-05-20 (audit-E1 follow-up).  This is the
- * device-callable inline body.  The public host symbol `set_eos_pressure` in
- * eos.cc is now a one-line wrapper that calls this function.
+ * Migrated from eos/eos.cc.  This is the device-callable inline body.  The
+ * public host symbol `set_eos_pressure` in eos.cc is now a one-line wrapper
+ * that calls this function.
  *
- * Calls ThermalProperties (in cooling.cc via cooling_functions.h) by external
- * linkage.  This header does NOT include cooling_functions.h — doing so creates
- * __host__ non-inline strong symbols for ThermalProperties/convert_u_to_temp/
- * find_abundances_and_rates that override cooling.cc's inline versions at link
- * time, producing wrong results on CUDA (bisected to commits f8d2619f..63474bcd).
+ * Calls ThermalProperties, which is defined ABOVE in this header.  It used to live
+ * in cooling_functions.h and be reached by external linkage; that worked only for
+ * callers inside cooling.cc, because a device TU cannot resolve an external device
+ * call.  It reads saved cell state and needs nothing from the cooling solver, so it
+ * moved here beside yhelium and this body.
+ * ⚠ This header still must NOT include cooling_functions.h: that would emit non-inline
+ * strong symbols for convert_u_to_temp / find_abundances_and_rates competing with
+ * cooling.cc's, which reads a different per-TU All mirror and gives wrong results on
+ * CUDA only (confirmed by bisection).
  *
- * Branches that call host-only routines (eos_compute, aneos_compute,
- * calculate_tillotson_eos, return_user_desired_target_pressure/density) are
- * guarded by !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) so the
- * device compilation pass instantiates a no-op for those branches.  The
- * POST_COOLING_DEVICE_EOS_SUPPORTED gate in precompiler_logic.h prevents the
- * device kernel from CALLING set_eos_pressure_impl in builds where any of
- * those branches are active — so the no-op device path is never reached on
- * those builds and the host wrapper remains the single source of truth.
+ * Every branch runs wherever this body runs. The tabulated equations of state
+ * used to be the exception: EOS_HELMHOLTZ and EOS_ANEOS reached table-lookup
+ * routines that only existed on the host, so those two branches were fenced out
+ * of the device pass and a compile-time gate stopped the device kernel calling
+ * this function at all in such builds. Both tables now live in memory the
+ * device can read and both evaluation chains are header bodies, so the fence,
+ * the gate and the split have gone -- there is no configuration in which this
+ * function computes less than the whole equation of state.
+ *
+ * The tables are passed in, never fetched here. Their owners are host globals,
+ * and a device body that reached for one would read host memory and say
+ * nothing; the caller builds an EosTableView on the host and hands it over.
  * ========================================================================== */
 
 /* set_eos_pressure_impl below calls Get_Gas_CosmicRayPressure under
@@ -398,42 +474,406 @@ double Get_Gas_Ionized_Fraction(int i, struct particle_data *pp, struct gas_cell
 /* HYDRO_MULTIFLUID_DM: dark-fluid early-return into set_dark_eos_pressure.
    set_dark_eos_pressure is KOKKOS_INLINE_FUNCTION in sidm/dm_fluid_functions.h
    (pure arithmetic on macro constants + device-callable cell_data accessors),
-   so we dispatch into it unconditionally under HYDRO_MULTIFLUID_DM — no
-   __CUDA_ARCH__ exclusion needed. */
+   so we dispatch into it unconditionally under HYDRO_MULTIFLUID_DM. */
 #ifdef HYDRO_MULTIFLUID_DM
 #include "../declarations/multifluid_helpers.h"
 #include "../sidm/dm_fluid_functions.h"
 #endif
 
+/* Solid-EOS dispatch: eos_branch_of keys the switch below on CompositionType and
+   is pure arithmetic, so it is GPU-marked and the switch runs on either pass.
+   The functions here are `static inline`, i.e. internal linkage, so eos.cc's
+   non-inline re-include of this header cannot duplicate a strong symbol. */
+#if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+#include "composition_registry.h"
+#endif
+
+/* The tabulated equations of state. Their evaluation routines are header
+   bodies so that a device kernel can call them -- without relocatable device
+   code, a call that crosses a translation unit has nothing to resolve to. Each
+   include is gated exactly as its call site inside set_eos_pressure_impl is, so
+   a build that does not use one never parses it. */
+#ifdef EOS_ANEOS
+#include "aneos.h"
+#endif
+#ifdef EOS_HELMHOLTZ
+#include "helmholtz/helmholtz.h"
+#endif
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & (4|8))
+#include "../solids/dust_battery_functions.h"
+#endif
+
+/* The tables a call to set_eos_pressure_impl may need, as data.
+
+   The fields are gated once, here, and the struct itself always exists, so the
+   routines that take it keep one signature in every configuration. It is built
+   on the host immediately before a dispatch and captured by value; a device
+   body must never fetch it, because the owners are host globals and reading one
+   from a kernel gives the wrong memory with nothing to say so -- which is
+   exactly the defect the blocker survey caught when an earlier cut of this rung
+   called the accessor from inside the body instead of passing the result in. */
+struct EosTableView
+{
+#ifdef EOS_HELMHOLTZ
+    const HelmTable *helm;
+#endif
+#ifdef EOS_ANEOS
+    const struct aneos_table *aneos;
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+    struct eos_limit_counts *limits_host;   /* this rank's eos_limits.txt counts: the host pass of a body adds here */
+    struct eos_limit_counts *limits_device; /* and the device pass here (device memory; host memory in a build without a device) */
+#endif
+};
+
+#if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+extern struct eos_limit_counts *EosLimitsHost, *EosLimitsDevice; /* owned by eos.cc */
+
+/* The counter block the calling pass of a device-callable body adds to */
+KOKKOS_INLINE_FUNCTION struct eos_limit_counts *eos_limit_block(const struct EosTableView *eos_tables)
+{
+    if(!eos_tables) {return NULL;}
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return eos_tables->limits_device;
+#else
+    return eos_tables->limits_host;
+#endif
+}
+
+KOKKOS_INLINE_FUNCTION void eos_limit_count(const struct EosTableView *eos_tables, int composition_type, int counter)
+{
+    struct eos_limit_counts *block = eos_limit_block(eos_tables);
+    if(block) {eos_limit_atomic_count(&block->slot[eos_limit_slot_of(composition_type)].count[counter], 1);}
+}
+
+/* Count the limits, if any, that internal_energy_positivity_catch(u_old, u_new, u_floor) applies */
+KOKKOS_INLINE_FUNCTION void eos_limit_count_catch(const struct EosTableView *eos_tables, int composition_type, double u_old, double u_new, double u_floor,
+                                                  int counter_halved, int counter_floor)
+{
+    int event = internal_energy_positivity_catch_event(u_old, u_new, u_floor);
+    if(event & 1) {eos_limit_count(eos_tables, composition_type, counter_halved);}
+    if(event & 2) {eos_limit_count(eos_tables, composition_type, counter_floor);}
+}
+
+#ifdef EOS_ANEOS
+/* Count what an energy inversion reported (called only when it reported something) */
+KOKKOS_INLINE_FUNCTION void eos_limit_record_inversion(const struct EosTableView *eos_tables, int composition_type, const struct aneos_inversion_report *report)
+{
+    struct eos_limit_counts *block = eos_limit_block(eos_tables);
+    if(!block) {return;}
+    struct eos_limit_slot *slot = &block->slot[eos_limit_slot_of(composition_type)];
+    /* no root / several roots are not counted: they stop the run, and the stop prints the state instead */
+    const int flag_of[6] = {ANEOS_INVERSION_RHO_BELOW_TABLE, ANEOS_INVERSION_RHO_ABOVE_TABLE, ANEOS_INVERSION_U_BELOW_FLOOR, ANEOS_INVERSION_U_ABOVE_TABLE,
+                            ANEOS_INVERSION_PLATEAU, ANEOS_INVERSION_RECOVERED};
+    const int counter_of[6] = {EOS_LIMIT_RHO_BELOW_TABLE, EOS_LIMIT_RHO_ABOVE_TABLE, EOS_LIMIT_U_BELOW_FLOOR, EOS_LIMIT_U_ABOVE_TABLE,
+                               EOS_LIMIT_PLATEAU, EOS_LIMIT_RECOVERED};
+    for(int k = 0; k < 6; k++) {if(report->flags & flag_of[k]) {eos_limit_atomic_count(&slot->count[counter_of[k]], 1);}}
+    if(report->flags & ANEOS_INVERSION_PLATEAU)
+    {
+        eos_limit_atomic_max(&slot->maximum[EOS_LIMIT_MAX_PLATEAU_LOGT_WIDTH], report->plateau_logT_width);
+        eos_limit_atomic_max(&slot->maximum[EOS_LIMIT_MAX_PLATEAU_PRESSURE_SPREAD], report->plateau_P_spread);
+    }
+}
+#endif
+#define EOS_LIMIT_COUNT(...) eos_limit_count(__VA_ARGS__)
+#define EOS_LIMIT_COUNT_CATCH(...) eos_limit_count_catch(__VA_ARGS__)
+#else
+#define EOS_LIMIT_COUNT(...)        /* builds without a solid or tabulated equation of state count nothing */
+#define EOS_LIMIT_COUNT_CATCH(...)
+#endif
+
+/* Fill a view from the live tables.
+
+   ⚠ HOST ONLY, AND THAT IS A CONTRACT THE COMPILER CANNOT ENFORCE. It names the
+   owning globals, so calling it from a device body reads host memory and says
+   nothing -- the same silent-wrong-answer class the table pointers exist to
+   prevent. It is deliberately NOT device-annotated, but an unmarked function is
+   callable from an unmarked caller, so the guarantee rests on nothing being
+   allowed to call it from inside a KOKKOS_INLINE_FUNCTION body or a
+   KOKKOS_LAMBDA. The rule is easy to state and easy to check: the two
+   device-callable bodies that take an EosTableView -- set_eos_pressure_impl
+   and drift_particle_impl -- must not mention this function or either table
+   owner anywhere in their bodies.
+
+   It is also the single place a view is assembled -- call sites take the
+   result, they never build their own, because a hand-built view at four sites
+   is four places for a gated field to be forgotten. */
+inline struct EosTableView eos_tables_view(void)
+{
+    struct EosTableView view = {};
+#ifdef EOS_HELMHOLTZ
+    view.helm = helm_table_view();
+#endif
+#ifdef EOS_ANEOS
+    view.aneos = ANEOS_Tables;
+#endif
+#if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
+    view.limits_host = EosLimitsHost;
+    view.limits_device = EosLimitsDevice;
+#endif
+    return view;
+}
+
+#ifdef EOS_HELMHOLTZ
+/* The Helmholtz router: unit conversion, range validation with 0th-order
+   clamping, the Newton inversion, and the ideal-gas fallback for a solve that
+   fails even after clamping. Moved here verbatim from eos/eos_interface.cc,
+   which now owns only the table's lifetime. Every routine takes the table
+   explicitly: a body that reached for the file-scope instance would read host
+   memory from a kernel, silently. */
+
+#define BITMASK_SET_FLAG(BITMASK,FLAG)      (BITMASK) |= (FLAG)
+#define BITMASK_SET_ALL_FLAGS(BITMASK)      (BITMASK = ~(0))
+#define BITMASK_UNSET_FLAG(BITMASK,FLAG)    (BITMASK) &= ~(FLAG)
+#define BITMASK_UNSET_ALL_FLAGS(BITMASK)    (BITMASK) = 0
+#define BITMASK_CHECK_FLAG(BITMASK,FLAG)    (((BITMASK) & (FLAG)) == (FLAG))
+
+#define EOS_ERR_VALID         0
+#define EOS_ERR_RHO_LT_RHOMIN 1
+#define EOS_ERR_RHO_GT_RHOMAX 2
+#define EOS_ERR_EPS_LT_EPSMIN 4
+#define EOS_ERR_EPS_GT_EPSMAX 8
+#define EOS_ERR_COMPOSITION   16
+
+static KOKKOS_INLINE_FUNCTION int eos_input_to_cgs(struct eos_input * vars)
+{
+  vars->rho *= UNIT_DENSITY_IN_CGS;
+  vars->eps *= UNIT_SPECEGY_IN_CGS;
+  return 0;
+}
+
+static KOKKOS_INLINE_FUNCTION int eos_output_from_cgs(struct eos_output * vars)
+{
+  vars->press  /= UNIT_PRESSURE_IN_CGS;
+  vars->csound /= UNIT_VEL_IN_CGS;
+  return 0;
+}
+
+static KOKKOS_INLINE_FUNCTION int eos_validate(const HelmTable *tab, struct eos_input const * vars, struct eos_input * vars_adj, int * bitmask)
+{
+  *bitmask = EOS_ERR_VALID;
+  memcpy(vars_adj, vars, sizeof(*vars));
+
+#ifdef EOS_HELMHOLTZ
+  if(vars->Ye < 0)
+  {
+    BITMASK_SET_FLAG(*bitmask, EOS_ERR_COMPOSITION);
+    vars_adj->Ye = 0;
+  }
+  if(vars->Ye > 1)
+  {
+    BITMASK_SET_FLAG(*bitmask, EOS_ERR_COMPOSITION);
+    vars_adj->Ye = 1;
+  }
+  if(vars->Abar < 1)
+  {
+    BITMASK_SET_FLAG(*bitmask, EOS_ERR_COMPOSITION);
+    vars_adj->Abar = 1;
+  }
+
+  double rho_ye_min, rho_ye_max;
+  helm_get_rhoye_range(tab, &rho_ye_min, &rho_ye_max);
+  if(vars->rho * vars_adj->Ye < rho_ye_min)
+  {
+    BITMASK_SET_FLAG(*bitmask, EOS_ERR_RHO_LT_RHOMIN);
+    vars_adj->rho = rho_ye_min / vars_adj->Ye;
+    while(vars_adj->rho * vars_adj->Ye < rho_ye_min) {vars_adj->rho = nextafter(vars_adj->rho, HUGE_VAL);} /* rounding must not leave the clamped value outside the table */
+  }
+  if(vars->rho * vars_adj->Ye > rho_ye_max)
+  {
+    BITMASK_SET_FLAG(*bitmask, EOS_ERR_RHO_GT_RHOMAX);
+    vars_adj->rho = rho_ye_max / vars_adj->Ye;
+    while(vars_adj->rho * vars_adj->Ye > rho_ye_max) {vars_adj->rho = nextafter(vars_adj->rho, -HUGE_VAL);}
+  }
+
+  /* check energy range by evaluating at table T boundaries */
+  HelmInput hin;
+  HelmResult hout;
+  hin.rho  = vars_adj->rho;
+  hin.abar = vars_adj->Abar;
+  hin.ye   = vars_adj->Ye;
+
+  double tmin, tmax;
+  helm_get_temp_range(tab, &tmin, &tmax);
+
+  hin.temp = tmin;
+  if (helm_eos_from_temp(tab, &hin, &hout)) return 1;
+  double eps_min = hout.etot;
+
+  hin.temp = tmax;
+  if (helm_eos_from_temp(tab, &hin, &hout)) return 1;
+  double eps_max = hout.etot;
+
+  if(vars->eps < eps_min)
+  {
+    BITMASK_SET_FLAG(*bitmask, EOS_ERR_EPS_LT_EPSMIN);
+    vars_adj->eps = eps_min;
+  }
+  if(vars->eps > eps_max)
+  {
+    BITMASK_SET_FLAG(*bitmask, EOS_ERR_EPS_GT_EPSMAX);
+    vars_adj->eps = eps_max;
+  }
+#endif
+
+  return 0;
+}
+
+static KOKKOS_INLINE_FUNCTION int eos_compute_from_valid(const HelmTable *tab, struct eos_input const * in, struct eos_output * out)
+{
+#ifdef EOS_HELMHOLTZ
+  /* use Newton iteration to invert for T given (rho, eps, abar, ye) */
+  double temp_guess = in->temp;
+  double tmin, tmax;
+  helm_get_temp_range(tab, &tmin, &tmax);
+  if (temp_guess < tmin || temp_guess > tmax) {
+    /* initial guess from gamma=5/3 electron gas */
+    temp_guess = (2.0/3.0) * in->Abar * in->eps * helm_constants::me / helm_constants::kerg;
+  }
+
+  HelmResult hout;
+  int ierr = helm_eos_from_energy(tab, in->rho, in->eps,
+                                  in->Abar, in->Ye, temp_guess, &hout);
+  if (ierr) {
+    printf("%s:%d unexpected EOS failure!\n", __FILE__, __LINE__);
+    return 1;
+  }
+
+  out->press  = hout.ptot;
+  out->csound = hout.csound;
+  out->temp   = hout.temp;
+#ifdef EOS_PROVIDES_ENTROPY
+  out->entropy = hout.stot;
+#endif
+#ifdef EOS_PROVIDES_CV
+  out->cv = hout.cv;
+#endif
+#endif
+
+  return 0;
+}
+
 KOKKOS_INLINE_FUNCTION
-void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data *cell)
+int eos_compute_P(const HelmTable *tab, struct eos_input const * in_, struct eos_output * out_)
+{
+  struct eos_input in, in_adj;
+  memcpy(&in, in_, sizeof(in));
+#ifdef EOS_USES_CGS
+  eos_input_to_cgs(&in);
+#endif
+
+  int bitmask = 0;
+  int ierr = eos_validate(tab, &in, &in_adj, &bitmask);
+  if(ierr) {endrun(920903);}
+  if(bitmask != EOS_ERR_VALID)
+  {
+    /* One call carrying the same flags, rather than the chain of partial writes
+       this used to assemble. The body is compiled for the device now, where
+       stderr does not exist; and even on the host, concurrent work items
+       interleaved the pieces into unreadable lines. The condition and the
+       information are unchanged. */
+    printf("EOS ERROR:%s%s%s%s%s\n",
+           BITMASK_CHECK_FLAG(bitmask, EOS_ERR_COMPOSITION)   ? "/invalid composition" : "",
+           BITMASK_CHECK_FLAG(bitmask, EOS_ERR_RHO_LT_RHOMIN) ? "/density too low"     : "",
+           BITMASK_CHECK_FLAG(bitmask, EOS_ERR_RHO_GT_RHOMAX) ? "/density too large"   : "",
+           BITMASK_CHECK_FLAG(bitmask, EOS_ERR_EPS_LT_EPSMIN) ? "/temperature too low" : "",
+           BITMASK_CHECK_FLAG(bitmask, EOS_ERR_EPS_GT_EPSMAX) ? "/temperature too high": "");
+
+#ifdef EOS_USES_CGS
+    char const * unit_dens = "g/cm^3";
+    char const * unit_ene  = "erg/g";
+#else
+    char const * unit_dens = "";
+    char const * unit_ene  = "";
+#endif
+
+    printf("  rho  = %.19e %s\n", in.rho, unit_dens);
+    printf("  eps  = %.19e %s\n", in.eps, unit_ene);
+#ifdef EOS_CARRIES_YE
+    printf("  Ye   = %.19e\n", in.Ye);
+#endif
+#ifdef EOS_CARRIES_ABAR
+    printf("  Abar = %.19e\n", in.Abar);
+#endif
+    printf("Using 0th order extrapolation\n");
+    memcpy(&in, &in_adj, sizeof(in));
+  }
+  struct eos_output out;
+  ierr = eos_compute_from_valid(tab, &in, &out);
+  if (ierr) {
+    /* EOS evaluation failed even after clamping — use a fallback ideal gas estimate
+       rather than crashing. This can happen at extreme conditions during initialization. */
+    double gamma = 5.0/3.0;
+    out.press = (gamma - 1.0) * in.rho * in.eps;
+    out.csound = sqrt(gamma * out.press / in.rho);
+    out.temp = in.temp > 0 ? in.temp : 1.0e6;
+#ifdef EOS_PROVIDES_ENTROPY
+    out.entropy = 0;
+#endif
+#ifdef EOS_PROVIDES_CV
+    out.cv = in.eps / (out.temp + 1.0e-30);
+#endif
+    ierr = 0;
+  }
+#ifdef EOS_USES_CGS
+  ierr = eos_output_from_cgs(&out);
+  if(ierr) {endrun(920904);}
+#endif
+  memcpy(out_, &out, sizeof(out));
+
+  return 0;
+}
+
+#endif /* EOS_HELMHOLTZ */
+
+KOKKOS_INLINE_FUNCTION
+void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data *cell,
+                           const struct EosTableView *eos_tables)
 {
 #ifdef HYDRO_MULTIFLUID_DM
     if(pp[i].FluidType == FLUID_DM) { set_dark_eos_pressure(i, pp, cell); return; }
 #endif
     double soundspeed, press=0, temp=0, mu_meanwt=1, gamma_eos_index = GAMMA_DEFAULT; soundspeed=0;
-    if(All.Time > All.TimeBegin) {gamma_eos_index = cell[i].gamma_eos_value();} /* can only safely set this after initial startup, not on first call before proper cooling pass */
+#ifdef GENERAL_RELATIVITY /* GR: pressure from the rest-mass density (density_for_energy()), with the EOS of the con2prim (gr/gr_functions.h):
+                             an ideal gas with the constant adiabatic index GAMMA_DEFAULT (EOS_GENERAL is excluded in declarations/precompiler_logic.h) */
     cell[i].Gamma = gamma_eos_index;
-    press = (gamma_eos_index-1) * cell[i].InternalEnergyPred * cell[i].density_for_energy();
+    press = gr_pressure_rho0_u(cell[i].density_for_energy(), cell[i].InternalEnergyPred);
+    cell[i].Pressure = press;
+    return;
+#endif
 
 #ifdef COOLING
 #ifdef GIZMO_TRACK_ELECTRON_STATE
     double ne_battery_save = 1.0; /* electron fraction (per H), used to populate n_e_cell below; default = fully ionized for pre-init */
 #endif
-    if(All.Time <= All.TimeBegin) {
-        temp = cell[i].InternalEnergyPred * (gamma_eos_index-1.) * PROTONMASS_CGS / (BOLTZMANN_CGS) * UNIT_ENERGY_IN_CGS / UNIT_MASS_IN_CGS; /* use whatever was initialized already, because this hasn't been fully iterated in the cooling routine yet */
-    } else {
-        double ne=1, nh0=0, nHe0, nHepp, nhp, nHeII, rho_fortemp=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergyPred;
-        temp = ThermalProperties(u0, rho_fortemp, i, &mu_meanwt, &ne, &nh0, &nhp, &nHe0, &nHeII, &nHepp, pp, cell);
-        cell[i].Gamma = cell[i].gamma_eos_value();
+    {
+        /* the composition is seeded at initialization and owned by the cooling solve thereafter, so it is
+           read here rather than re-established: the first timestep calls this routine several times, and
+           overwriting the cache would discard the solve that has already run */
+        double ne=1, nh0=0, nhp=0, rho_fortemp=cell[i].Density*All.cf_a3inv, u0=cell[i].InternalEnergyPred;
+        temp = ThermalProperties(u0, rho_fortemp, i, &mu_meanwt, &ne, &nh0, &nhp, pp, cell);
 #ifdef GIZMO_TRACK_ELECTRON_STATE
         ne_battery_save = ne;
 #endif
     }
 #else
-    temp = cell[i].InternalEnergyPred * (gamma_eos_index-1.) * PROTONMASS_CGS / (BOLTZMANN_CGS) * UNIT_ENERGY_IN_CGS / UNIT_MASS_IN_CGS;
+    cell[i].MeanMolecularWeight = MEAN_MOLECULAR_WEIGHT_DEFAULT; /* no chemistry solved here, so the fallback composition */
+    temp = cell[i].gas_temperature_from_u(cell[i].InternalEnergyPred);
 #endif
+    /* this is the boundary that keeps Temperature fresh: it is the temperature of the energy the
+       cell holds right now. anything wanting another energy derives it with gas_temperature_from_u */
     cell[i].Temperature = temp;
+    /* after the temperature write: gamma_eos_value() reads Temperature under EOS_SUBSTELLAR_ISM */
+    if(All.Time > All.TimeBegin) {gamma_eos_index = cell[i].gamma_eos_value();} /* can only safely set this after initial startup, not on first call before proper cooling pass */
+#ifdef COOLING
+    cell[i].Gamma = cell[i].gamma_eos_value(); /* the stored index goes with this temperature, at startup too: gas_temperature_from_u reads the pair */
+#else
+    cell[i].Gamma = gamma_eos_index;
+#endif
+    press = (gamma_eos_index-1) * cell[i].InternalEnergyPred * cell[i].density_for_energy();
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+    cell[i].u_anchor = cell[i].InternalEnergyPred; /* re-anchor along the tangent so the pair stays coherent */
+#endif
 
 #ifdef GIZMO_TRACK_ELECTRON_STATE
     /* electron number density cache; consumed by the Biermann battery (grad n_e)
@@ -445,12 +885,14 @@ void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data
 #endif
     /* electron-temperature cache. Battery-only (no TWO_TEMPERATURE_PLASMA):
        T_e == T_gas every step. Under TWO_TEMPERATURE_PLASMA: this is the
-       one-time LTE seed (initial T_e = TwoTemp_InitialTeOverTgas * T_gas);
-       after the first cooling step the integrator owns u_e_cell + T_e_cell
-       and we leave them alone here. */
+       one-time seed of u_e_cell, taken from the electron temperature a
+       snapshot restart read back, or from LTE (T_e = TwoTemp_InitialTeOverTgas
+       * T_gas) on a fresh start, where T_e_cell is still zero; after the first
+       cooling step the integrator owns u_e_cell + T_e_cell and we leave them
+       alone here. */
 #ifdef TWO_TEMPERATURE_PLASMA
     if(!(cell[i].u_e_cell > 0)) {
-        const double T_e_init = temp * All.TwoTemp_InitialTeOverTgas;
+        const double T_e_init = (cell[i].T_e_cell > 0) ? cell[i].T_e_cell : (temp * All.TwoTemp_InitialTeOverTgas);
         const double rho_phys = cell[i].Density * All.cf_a3inv * UNIT_DENSITY_IN_CGS;
         const double u_e_phys = 1.5 * cell[i].n_e_cell * BOLTZMANN_CGS * T_e_init / rho_phys; /* erg/g */
         cell[i].T_e_cell = T_e_init;
@@ -540,16 +982,11 @@ void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data
     if(cell[i].Density*All.cf_a3inv >= All.PhysDensThresh) {press = All.FactorForSofterEQS * press + (1 - All.FactorForSofterEQS)  * (gamma_eos_index-1) * cell[i].Density * All.InitGasU;}
 #endif
 
-#if defined(EOS_FUNCTIONS_ENABLE_HOST_ONLY_BRANCHES) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-    /* Host-only EOS branches: call into table-lookup routines (eos_compute,
-       aneos_compute) and the Tillotson inline that is not GPU-marked.  These
-       are compiled IN only when eos.cc declares EOS_FUNCTIONS_ENABLE_HOST_ONLY_BRANCHES
-       before including this header — keeping cooling.cc and any other device-side
-       includer free of dependency on eos_compute/aneos_compute/eos_branch_of
-       headers.  POST_COOLING_DEVICE_EOS_SUPPORTED at the device kernel's call
-       site ensures the device kernel never reaches set_eos_pressure_impl in
-       builds where these branches are active. */
 #ifdef EOS_HELMHOLTZ
+    /* Tabulated EOS: a Newton inversion over table lookups, run wherever this
+       body runs. It used to be fenced off from the device pass because the
+       tables were host-only; they are not any more, so there is nothing left to
+       fence and no configuration in which this branch is skipped. */
     struct eos_input eos_in;
     struct eos_output eos_out;
     eos_in.rho  = cell[i].Density;
@@ -557,12 +994,26 @@ void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data
     eos_in.Ye   = cell[i].Ye;
     eos_in.Abar = cell[i].Abar;
     eos_in.temp = cell[i].Temperature;
-    int ierr = eos_compute(&eos_in, &eos_out);
-    assert(!ierr);
+    /* A null table means eos_init failed. That already asked for a controlled
+       stop, but the request only drains at the next phase boundary, so this code
+       still runs -- and dereferencing the table would turn a clean shutdown into
+       a segfault, on the device with nothing to read afterwards. Nothing here can
+       recover the physics; the only job is to reach the drain intact. The view
+       itself is checked before it is followed: every caller today passes the
+       address of a stack view, but a guard that dereferences the thing it is
+       guarding is not a guard. */
+    if(!eos_tables || !eos_tables->helm) {endrun(920905);}
+    else {
+    /* eos_compute_P clamps out-of-range input and falls back to an ideal gas if
+       the solve still fails, so it has no failure return; the check is kept
+       because that is a property of the routine rather than of this call. */
+    int ierr = eos_compute_P(eos_tables->helm, &eos_in, &eos_out);
+    if(ierr) {endrun(920901);}
     press      = eos_out.press;
     soundspeed = eos_out.csound;
     cell[i].Temperature = eos_out.temp;
-#endif
+    }
+#endif /* EOS_HELMHOLTZ */
 
 #if defined(EOS_TILLOTSON) || defined(EOS_ANEOS)
     /* Per-particle solid-EOS dispatch keyed on CompositionType. With a
@@ -579,17 +1030,44 @@ void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data
 #endif
 #ifdef EOS_ANEOS
         case EOS_BRANCH_ANEOS: {
+            /* Same reasoning as the Helmholtz branch above: a null descriptor
+               array means the tables never loaded, the stop is already requested,
+               and reading through it would replace a clean shutdown with a fault.
+               The view is checked before it is followed, for the same reason. */
+            if(!eos_tables || !eos_tables->aneos) {endrun(920906); break;}
             int aneos_mat = aneos_subindex(cell[i].CompositionType);
             double aneos_rho_cgs = cell[i].Density * UNIT_DENSITY_IN_CGS;
             double aneos_u_cgs   = cell[i].InternalEnergyPred * UNIT_SPECEGY_IN_CGS;
             double aneos_T_guess = cell[i].Temperature;
-            double aneos_P, aneos_cs, aneos_S, aneos_cv, aneos_grun;
+            double aneos_P, aneos_cs;
             int aneos_phase;
-            int aneos_ierr = aneos_compute(aneos_mat, aneos_rho_cgs, aneos_u_cgs, &aneos_T_guess,
-                          &aneos_P, &aneos_cs, &aneos_S, &aneos_cv, &aneos_grun, &aneos_phase);
-            assert(!aneos_ierr); /* bad/unloaded table or inversion failure -- mirrors the Helmholtz path above */
+            struct aneos_inversion_report aneos_report;
+            int aneos_ierr = aneos_compute_P(eos_tables->aneos, aneos_mat, aneos_rho_cgs, aneos_u_cgs, &aneos_T_guess,
+                          &aneos_P, &aneos_cs, NULL, NULL, NULL, &aneos_phase, &aneos_report); /* entropy, Cv and Gruneisen not needed here */
+            if(aneos_report.flags) {eos_limit_record_inversion(eos_tables, cell[i].CompositionType, &aneos_report);}
+            if(aneos_report.flags & (ANEOS_INVERSION_NO_ROOT | ANEOS_INVERSION_MULTIPLE_ROOTS))
+            {
+                /* the energy names no single temperature of this material at this density: any state chosen here would be
+                   arbitrary physics, so the run stops with the state that caused it */
+                printf("ERROR: cell ID %llu (CompositionType %d, ANEOS table %d): rho = %g g/cm^3, u = %g erg/g has %d temperatures in the table's valid range log10(T) = %g to %g (exactly one is needed). Stopping.\n",
+                       (unsigned long long) pp[i].ID, cell[i].CompositionType, aneos_mat, aneos_rho_cgs, aneos_u_cgs, aneos_report.n_roots,
+                       aneos_report.logT_lo, aneos_report.logT_hi);
+                endrun((aneos_report.n_roots == 0) ? 920910 : 920911);
+                return;
+            }
+            /* The cell's CompositionType names a material whose table was never
+               loaded: a setup error, and the same for every cell of that type, so
+               there is nothing to recover to. endrun requests a controlled stop on
+               the host and records the error for the host to see on the device --
+               where the assert this replaces would have been a trap, and where an
+               ideal-gas substitute would be silently wrong physics. */
+            if(aneos_ierr) {endrun(920902); break;}
             press      = aneos_P / UNIT_PRESSURE_IN_CGS;
             soundspeed = aneos_cs / UNIT_VEL_IN_CGS;
+#ifdef EOS_ELASTIC
+            soundspeed = sqrt(soundspeed*soundspeed + elastic_longitudinal_soundspeed2_excess(cell[i].CompositionType, cell[i].Density,
+                              solid_strength_fraction(cell[i].CompositionType, cell[i].InternalEnergyPred, aneos_T_guess, press))); /* longitudinal: bulk plus the deviatoric stiffness */
+#endif
             cell[i].Temperature = aneos_T_guess;
             cell[i].PhaseID = aneos_phase;
             break;
@@ -598,32 +1076,48 @@ void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data
         default:
             break;
     }
+#if defined(EOS_DAMAGE_POROSITY) && ((EOS_DAMAGE_POROSITY) & 1)
+    /* fractured material carries (1-D) of its tension; compression is unchanged (Benz & Asphaug 1994) */
+    if(press < 0) {double D_t = cell[i].Damage; if(D_t < 0) {D_t = 0;} if(D_t > 1) {D_t = 1;} press *= (1.0 - D_t);}
 #endif
-#endif /* !device for EOS_HELMHOLTZ/EOS_TILLOTSON/EOS_ANEOS */
+#ifdef EOS_ELASTIC_MELT
+    /* fully molten material (strength fraction 0) holds at most its cavitation strength in tension (0 by default: a liquid without cohesion);
+       a state-only limit, like the damage cut above. Solid material keeps its tension (its fracture model limits it) */
+    if(press < 0 && solid_material_is_elastic(cell[i].CompositionType))
+    {
+        double P_cavitation = All.SolidStrengthModel[cell[i].CompositionType].CavitationStrength;
+        if(press < -P_cavitation && solid_strength_fraction(cell[i].CompositionType, cell[i].InternalEnergyPred, cell[i].Temperature, press) == 0) {press = -P_cavitation;}
+    }
+#endif
+#endif
 
+/* The models below impose a fixed pressure-density curve (for the collapse models, a stand-in for efficient cooling); they are not a
+   variable-gamma or non-ideal EOS. The gas still responds to compression on short times with the adiabatic index gamma_eos_index (EOS_GAMMA, or the
+   molecular/atomic index set below), and that index sets the sound speed the Riemann solver and the timestep use. */
 #ifdef EOS_MHD_CORE_BAROTROPIC
-    press = 0.04*cell[i].Density*sqrt(1.+pow(cell[i].Density/1.47705e8 ,4./3.));
+    press = 0.04*cell[i].Density*sqrt(1.+pow(cell[i].Density/1.47705e8 ,4./3.)); /* isothermal core-collapse test EOS (Hopkins 2015), stiffening to rho^(5/3) */
 #endif
 #ifdef EOS_ENFORCE_ADIABAT
     press = EOS_ENFORCE_ADIABAT * pow(cell[i].Density, gamma_eos_index);
 #endif
 #if defined(EOS_ENFORCE_ADIABAT) || defined(EOS_MHD_CORE_BAROTROPIC)
 #ifdef TURB_DRIVING
-    cell[i].EgyDiss += (cell[i].InternalEnergy - press / (cell[i].Density * (gamma_eos_index-1.)));
+    cell[i].EgyDiss += pp[i].Mass * (cell[i].InternalEnergy - press / (cell[i].Density * (gamma_eos_index-1.))); /* energy (not specific energy), like EgyDrive */
 #endif
     cell[i].InternalEnergy = cell[i].InternalEnergyPred = press / (cell[i].Density * (gamma_eos_index-1.));
 #endif
 
-#ifdef EOS_GMC_BAROTROPIC
+#ifdef EOS_GMC_BAROTROPIC /* Masunaga & Inutsuka 2000, as eq. 4 of Federrath 2014: isothermal, then alternating transition and adiabatic segments */
     gamma_eos_index=7./5.; double rho=cell[i].density_for_energy(), nH_cgs=rho*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS;
-    if(nH_cgs > 2.30181e16) {gamma_eos_index=5./3.;}
+    if(nH_cgs > 2.30181e16) {gamma_eos_index=5./3.;} /* 7/5 for molecular gas, 5/3 once dissociated */
     if (nH_cgs < 1.49468e8) {press = 6.60677e-16 * nH_cgs;}
     else if (nH_cgs < 2.30181e11) {press = 1.00585e-16 * pow(nH_cgs, 1.1);}
     else if (nH_cgs < 2.30181e16) {press = 3.92567e-20 * pow(nH_cgs, gamma_eos_index);}
     else if (nH_cgs < 2.30181e21) {press = 3.1783e-15 * pow(nH_cgs, 1.1);}
     else {press = 2.49841e-27 * pow(nH_cgs, gamma_eos_index);}
 #if CHECK_IF_PREPROCESSOR_HAS_NUMERICAL_VALUE_(EOS_GMC_BAROTROPIC)
-#if (EOS_GMC_BAROTROPIC==1)
+#if (EOS_GMC_BAROTROPIC==1) /* Bate, Bonnell & Bromm 2003: isothermal, then rho^(7/5) at all higher densities, with no dissociation */
+    gamma_eos_index = 7./5.;
     if (nH_cgs < 6e10) {press = 6.60677e-16 * nH_cgs;}
     else press = 3.964062e-5 * pow(nH_cgs/6e10,1.4);
 #endif
@@ -669,24 +1163,31 @@ void set_eos_pressure_impl(int i, struct particle_data *pp, struct gas_cell_data
      * BEFORE proto.h for nvcc execution-space precedence — see
      * cooling.cc:15-20 comment). KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER macro
      * comes from mesh/kernel.h, included at top of this file under the same
-     * gate. Phase D fix 2026-05-21 config 118 EOS_TRUELOVE_PRESSURE. */
+     * gate. */
     double h_eff = DMAX(pp[i].Get_Particle_Size(), KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER*pp[i].ForceSoftening);
     double NJeans = 4;
     double xJeans = (NJeans * NJeans / gamma_eos_index) * All.G * h_eff*h_eff * cell[i].Density * cell[i].Density /All.cf_atime;
     if(xJeans>press) press=xJeans;
 #endif
 
-#if defined(EOS_FUNCTIONS_ENABLE_HOST_ONLY_BRANCHES) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
 #if defined(HYDRO_GENERATE_TARGET_MESH)
-    /* Host-only: return_user_desired_target_pressure/density are not device-callable
-       and live in eos.cc.  Only compiled in eos.cc's TU per the gate above. */
-    press = return_user_desired_target_pressure(i) * (cell[i].Density / return_user_desired_target_density(i));
-    cell[i].InternalEnergy = cell[i].InternalEnergyPred = return_user_desired_target_pressure(i) / ((gamma_eos_index-1) * cell[i].Density);
+    /* Device-callable: the two user-edit bodies are KOKKOS_INLINE_FUNCTION earlier in
+       this header, so this branch runs on either pass and no longer needs the
+       host-only guard. */
+    press = return_user_desired_target_pressure(i, pp, cell) * (cell[i].Density / return_user_desired_target_density(i, pp, cell));
+    cell[i].InternalEnergy = cell[i].InternalEnergyPred = return_user_desired_target_pressure(i, pp, cell) / ((gamma_eos_index-1) * cell[i].Density);
 #endif
-#endif /* host-only branch for HYDRO_GENERATE_TARGET_MESH */
 
 #ifdef EOS_GENERAL
-    if(soundspeed == 0) {cell[i].SoundSpeed = sqrt(gamma_eos_index * press / cell[i].density_for_energy());} else {cell[i].SoundSpeed = soundspeed;}
+    if(soundspeed == 0) {double rho_for_soundspeed = cell[i].density_for_energy(); /* every pressure term assembled above scales with the density, so P/rho keeps a finite limit as rho->0: evaluate that limit rather than forming 0/0 */
+        if(rho_for_soundspeed > 0) {cell[i].SoundSpeed = sqrt(gamma_eos_index * press / rho_for_soundspeed);} else {cell[i].SoundSpeed = sqrt(gamma_eos_index * (gamma_eos_index-1.) * cell[i].InternalEnergyPred);}
+    } else {cell[i].SoundSpeed = soundspeed;}
+#if defined(EOS_ELASTIC)
+    /* a solid with no tabulated or Tillotson EOS (those branches add it themselves): the signal speed includes its deviatoric stiffness */
+    if(eos_branch_of(cell[i].CompositionType) == EOS_BRANCH_NONE && solid_material_is_elastic(cell[i].CompositionType))
+        {cell[i].SoundSpeed = sqrt(cell[i].SoundSpeed*cell[i].SoundSpeed + elastic_longitudinal_soundspeed2_excess(cell[i].CompositionType, cell[i].Density,
+                                   solid_strength_fraction(cell[i].CompositionType, cell[i].InternalEnergyPred, cell[i].Temperature, press)));}
+#endif
 #endif
 
     cell[i].Pressure = press;

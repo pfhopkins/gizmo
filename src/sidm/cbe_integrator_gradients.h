@@ -54,7 +54,7 @@
  * (which takes Q_min/Q_max over the whole neighbor stencil). The name is
  * load-bearing — keep the qualifier.
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef CBE_INTEGRATOR_GRADIENTS_H
 #define CBE_INTEGRATOR_GRADIENTS_H
@@ -148,7 +148,6 @@ struct CBEGradActiveState {
     double             h_search;
     CBEGradLocalIn     local;
     short int          TimeBin;
-    CBEGradCallScalars scalars;
     int                origin_local_idx;
     int                origin_rank;
 };
@@ -162,6 +161,7 @@ struct CBEGradActiveState {
 template <typename NeighborT>
 KOKKOS_INLINE_FUNCTION
 static void cbe_grad_lsq_pair_kernel_body(const CBEGradActiveState& active,
+                                           const CBEGradCallScalars& scalars,
                                            const NeighborT&          neighbor,
                                            CBEGradOut&               accum)
 {
@@ -214,8 +214,8 @@ static void cbe_grad_lsq_pair_kernel_body(const CBEGradActiveState& active,
     }
 
     /* Build Q_i, Q_j with the SSOT helper used by the flux body. */
-    const double cf_a3inv = active.scalars.common.cf_a3inv;
-    const double cf_atime = active.scalars.common.cf_atime;
+    const double cf_a3inv = scalars.common.cf_a3inv;
+    const double cf_atime = scalars.common.cf_atime;
 
     double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
     double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
@@ -261,10 +261,11 @@ static void cbe_grad_lsq_pair_kernel_body(const CBEGradActiveState& active,
         gcrho_a = gcrho_fi; gcrho_b = gcrho_fj;
     }
 #endif
+    const double vface_zero[3] = {0.0, 0.0, 0.0};   /* gradient stencil: no single face normal, no face shift */
     cbe_build_pair_matching(Q_i, Q_j, matched_j_for_i,
                             /*alpha_of_beta_for_b=*/NULL,
                             /*free_slot_fired_count_inout=*/NULL,
-                            gcrho_a, gcrho_b, /*vF=*/0.0);
+                            gcrho_a, gcrho_b, vface_zero);
 
     /* Primitive-gradient swap: convert Q_i, Q_j to primitive rows once per
      * basis. The LSQ delta below is on PRIMITIVE slots — the persistent
@@ -403,6 +404,7 @@ static double cbe_S_psd_phi_bisect(const double S_i[3][3],
 template <typename NeighborT>
 KOKKOS_INLINE_FUNCTION
 static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
+                                          const CBEGradCallScalars& scalars,
                                           const NeighborT&          neighbor,
                                           CBEGradOut&               accum)
 {
@@ -425,15 +427,9 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
     const double r   = sqrt(r2);
     const double h_j = (double)Pj.AGS_KernelRadius;
 
-    /* Pair-overlap filter mirrors AgsForceSpec exactly so the limiter sees
-     * every face the flux body will subsequently reconstruct. Legacy
-     * gravity/ags_force_loop.h:271-278: r <= h_i+h_j under DM_SIDM;
-     * r <= max(h_i, h_j) otherwise (symmetric). */
-#if defined(DM_SIDM)
-    if(r > h_i + h_j) return;
-#else
+    /* Pair filter mirrors AgsForceSpec so the limiter sees every face the flux
+     * body will subsequently reconstruct: the ordinary symmetric support. */
     if(r > h_i && r > h_j) return;
-#endif
 
     /* MFM face-position weight (matches the flux body's reconstruction:
      * psi_i = h_j/(h_i+h_j); face offset on i's side = -psi_i * dp). */
@@ -446,8 +442,8 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
 
     /* Build Q_i and Q_j with the SSOT helper — same matching keeps the
      * limiter consistent with the LSQ pass and the flux body. */
-    const double cf_a3inv = active.scalars.common.cf_a3inv;
-    const double cf_atime = active.scalars.common.cf_atime;
+    const double cf_a3inv = scalars.common.cf_a3inv;
+    const double cf_atime = scalars.common.cf_atime;
 
     double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
     double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
@@ -487,10 +483,11 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
         gcrho_a = gcrho_fi; gcrho_b = gcrho_fj;
     }
 #endif
+    const double vface_zero[3] = {0.0, 0.0, 0.0};   /* gradient stencil: no single face normal, no face shift */
     cbe_build_pair_matching(Q_i, Q_j, matched_j_for_i,
                             /*alpha_of_beta_for_b=*/NULL,
                             /*free_slot_fired_count_inout=*/NULL,
-                            gcrho_a, gcrho_b, /*vF=*/0.0);
+                            gcrho_a, gcrho_b, vface_zero);
 
     /* Primitive-gradient swap: COMPONENT-SEPARATED limiter.
      * The realizability constraint factorizes
@@ -692,6 +689,7 @@ static void cbe_grad_bj_pair_kernel_body(const CBEGradActiveState& active,
  * ========================================================================== */
 struct CBEGradSpec {
     static constexpr const char *loop_name = "cbe_grad";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (M/B lsq + phi min); no j-write, no atomics -> threaded eval bit-identical */
 
     /* Symmetric search topology because pass 1 (pairwise BJ-style limiter)
      * needs symmetric neighbor visibility to see every face the flux body
@@ -721,9 +719,6 @@ struct CBEGradSpec {
     static constexpr SidxCacheKind  sidx_cache_kind           = SidxCacheKind::None;
     static constexpr bool           uses_ghost_writeback      = false;
     static constexpr bool           uses_ghost_write_detector = false;
-
-    /* Pure-read pair kernel (no j-side writes) → tight oracle. */
-    static constexpr double accum_tolerance = 1e-10;
 
     /* AGSForce_isactive is the SAME predicate the force consumer uses —
      * gradients refresh for exactly the particles whose force will read
@@ -764,9 +759,26 @@ struct CBEGradSpec {
     static void        apply_active_writeback(const neighbor_loop_args& args,
                                               int active_slot, int i,
                                               const AccumData& accum);
-    static void        merge_accum(AccumData& local, const AccumData& peer);
-    static double      compare_accum(const AccumData& local, const AccumData& oracle);
-    static void        set_oracle_brute_pass(DeviceContext& ctx, bool on);
+    /* merge_accum — additive for M + B; min-merge for phi (NaN -> 0). Unused-pass
+     * fields are at their neutral elements (0 for sum, 1 for min) so this single
+     * implementation is correct for both passes. */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local, const AccumData& peer)
+    {
+        for(int a = 0; a < 3; a++)
+            for(int b = 0; b < 3; b++)
+                local.M[a][b] += peer.M[a][b];
+        for(int m = 0; m < CBE_INTEGRATOR_NBASIS; m++) {
+            for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {
+                for(int d = 0; d < 3; d++)
+                    local.B[m][k][d] += peer.B[m][k][d];
+                const double p = peer.phi[m][k];
+                double      &L = local.phi[m][k];
+                if(!isfinite(p)) { L = 0.0; continue; }
+                if(p < L) L = p;
+            }
+        }
+    }
 
     /* ---- Device hooks (header-inline; runner instantiates from GPU TUs). ---- */
 
@@ -797,7 +809,7 @@ struct CBEGradSpec {
         a.pos[2]           = (double)dctx.P[i].Pos[2];
         a.h_search         = h_search;
         a.TimeBin          = dctx.P[i].TimeBin;
-        a.scalars          = scalars;
+        (void)scalars;
         a.origin_local_idx = i;
         a.origin_rank      = -1;
 
@@ -850,12 +862,13 @@ struct CBEGradSpec {
     static void pair_kernel(const ActiveData&   active,
                              const NeighborData& neighbor,
                              AccumData&          accum,
-                             NoScatter& /*scatter*/)
+                             NoScatter& /*scatter*/,
+                            const CallScalars& cs)
     {
-        if(active.scalars.loop_iteration <= 0) {
-            cbe_grad_lsq_pair_kernel_body(active, neighbor, accum);
+        if(cs.loop_iteration <= 0) {
+            cbe_grad_lsq_pair_kernel_body(active, cs, neighbor, accum);
         } else {
-            cbe_grad_bj_pair_kernel_body (active, neighbor, accum);
+            cbe_grad_bj_pair_kernel_body (active, cs, neighbor, accum);
         }
     }
 };

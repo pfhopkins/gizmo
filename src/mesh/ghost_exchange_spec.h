@@ -4,8 +4,10 @@
  *
  * The spec literal at the caller is the single source of truth for that
  * loop's (supply_type_mask, search_mode, query list). Editing those there
- * is the only edit needed to flip the call's physics. ghost_exchange.cc
- * has no per-caller knowledge.
+ * is the only edit needed to flip the call's physics. Dispatch keys only on
+ * spec fields, and every search mode routes: the sender opens against the
+ * cross-rank per-type node band, which bounds any radius policy a spec can
+ * declare. No per-caller special-casing lives in ghost_exchange.cc.
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO. */
 
@@ -41,10 +43,7 @@ struct ghost_exchange_spec_t {
     /* Multiplier on per-query h before the predicate. */
     double       safety_factor;
 
-    /* For diagnostic prints + the request-driven caller allowlist. Must
-     * match a name in ghost_request_driven_caller_safe() inside
-     * ghost_exchange.cc to actually go through request-driven. Otherwise
-     * the call falls back to legacy tile-overlap. */
+    /* Caller label for diagnostic prints only — dispatch never keys on it. */
     const char  *caller_name;
 
     /* Caller-owned explicit query list. n_queries >= 0 → use these. n_queries
@@ -55,8 +54,8 @@ struct ghost_exchange_spec_t {
     const double       (*query_pos)[3];
     const double        *query_h;
 
-    /* SSOT supply-side per-particle reach contract (Phil + codex 2026-06-07).
-     * Mirrors what local Mode A's gpu_ngb_list_build uses for the same Spec
+    /* SSOT supply-side per-particle reach contract. Mirrors what local
+     * Mode A's gpu_ngb_list_build uses for the same Spec
      * so the local CSR and the ghost-import candidate set are computed from
      * the IDENTICAL per-particle h_j formula on every rank.  Without this,
      * runner-driven imports under non-default Specs would silently disagree
@@ -71,9 +70,10 @@ struct ghost_exchange_spec_t {
      * + 1.0 explicitly; this preserves their pre-policy behavior byte-for-byte
      * (raw P[j].KernelRadius * safety_factor).  The struct provides no
      * defaults so the compiler enforces explicit-thread at every call site
-     * (codex 2026-06-07: "No LEGACY fallback in runner-driven paths"). */
+     * — no LEGACY fallback is allowed in runner-driven paths. */
     mode_b_radius_policy_t  radius_policy;
     double                  j_radius_scale;
+
 };
 
 #endif /* GHOST_EXCHANGE_SPEC_H */

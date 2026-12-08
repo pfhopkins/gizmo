@@ -10,7 +10,6 @@
 #include "../mesh/neighbor_list.h"
 #include "../mesh/sfc_tiles.h"
 #include "../mesh/ghost_symlist_lifecycle.h"
-#include "../core/step_phases.h"
 #include "../system/gpu_particles_arena.h"
 
 /*! \file density.c
@@ -49,14 +48,13 @@ void cellcorrections_final_operations_and_cleanup(void)
         if(GasGrad_isactive(i, P, CellP)) /* only cells eligible for gradients and hydro */
         {
             if(CellP[i].Volume_1 > 0) {CellP[i].Density = P[i].Mass / CellP[i].Volume_1;} else {CellP[i].Volume_1 = CellP[i].Volume_0;} // set the updated density. other variables that need volumes will all scale off this, so we can rely on it to inform everything else [if bad value here, revert to the 0th-order volume quadrature]
-            set_eos_pressure(i, P, CellP);
+            refresh_eos_and_project(i, STATE_COPY_PREDICTED);
         }}
 }
 
-/* cellcorrections_calc() moved to hydro/cellcorrections_loop.cc — runner-Spec
- * port. The final per-active closure (Density = Mass/Volume_1 +
- * set_eos_pressure) remains here as cellcorrections_final_operations_and_cleanup
- * above; the new toplevel calls it after the runner dispatch. See
- * OPEN_3d_hydro_corridor_design.md commit 5a. */
+/* cellcorrections_calc() moved to hydro/cellcorrections_loop.cc. The final
+ * per-active closure (Density = Mass/Volume_1 + set_eos_pressure) remains
+ * here as cellcorrections_final_operations_and_cleanup above; the toplevel
+ * calls it after the runner dispatch. */
 
 #endif // parent if statement for all code in the HYDRO_VOLUME_CORRECTIONS block

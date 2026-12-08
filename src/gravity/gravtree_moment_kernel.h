@@ -1,28 +1,29 @@
 #ifndef GRAVTREE_MOMENT_KERNEL_H
 #define GRAVTREE_MOMENT_KERNEL_H
 
-/* Node multipole/payload CONSTRUCTION physics — the single home for the per-node moment
+/* Node multipole/payload CONSTRUCTION physics, and node MOTION between builds (the drift arithmetic,
+ * node_motion_fold_kick / node_motion_advance near the end of this file) — the single home for the per-node moment
  * accumulation formulas shared by the live GPU construction venues: the local-tree refresh
  * (gpu_moment_refresh.cc, atomic into shared scratch) and the topnode re-sum
  * (gpu_pseudo_update.cc::topnode_resum_node_, plain into a local accumulator). Companion to
  * gravtree_force_kernel.h (the per-interaction CONTRIBUTION) and gravtree_opening.h (the node
  * opening DECISION).
  *
- * Contract (mirrors gravtree_force_kernel.h §38.3): helpers operate on small POD accumulators and
+ * Contract (mirrors the contract in gravtree_force_kernel.h): helpers operate on small POD accumulators and
  * source structs. Each venue OWNS loading its sources (from P_dev / scratch / SoA) and storing the
  * finished node (to scratch / SoA / AoS), casting to/from its native storage types; the helpers own
  * ONLY the physics/numerics between. This is what lets one physics body serve both the atomic and
  * the plain venue and stay bit-exact: the only per-venue difference is the WRITE POLICY (plain add /
  * Kokkos atomic add) injected as a template argument, plus the caller-side load casts.
  *
- * Kokkos-header discipline (feedback_gpu §B.4b + the K1b codex ruling): this header includes NO
+ * Kokkos-header discipline: this header includes NO
  * Kokkos header and names NO Kokkos symbol. The plain write policy (moment_plain_ops) lives here
  * unconditionally; the atomic policy (moment_atomic_ops) is defined in gpu_moment_refresh.cc where
  * Kokkos is already in scope, and passed in as the Ops template argument. forcetree.cc therefore
  * acquires NO Kokkos dependency from including this header (it consumes only the plain per-particle
- * hmax/vmax bound primitives at force_add_element_to_tree).
+ * hmax bound primitives at force_add_element_to_tree).
  *
- * Three source forms (§38.3 _source_from_leaf / _source_from_node split):
+ * Three source forms (_source_from_leaf / _source_from_node split):
  *   - from_particle           : a leaf particle's contribution (gas/sink/RT/sink-distance gates).
  *   - from_child_raw          : a child whose moments are still UN-normalized (Σ m x), as produced
  *                               by gpu_moment_refresh's scratch before the single end-of-pass
@@ -50,6 +51,10 @@
  *   5. finalize it in moment_finalize (the normalize/divide), if it has a normalized form.
  *   6. wire venue storage: scratch View / SoA / AoS load+store at each caller.
  *
+ * A node field that DRIFTS between builds (a centre moved by a velocity, with a pending momentum folded
+ * into that velocity) is added to the node-motion accessor(s), node_motion_fold_kick and
+ * node_motion_advance, and nowhere else: both drift venues run those.
+ *
  * The four LOCKSTEP sites for a payload field are moment_node_accum (values), moment_node_ref
  * (pointer mirror), moment_accum_zero, and moment_accum_apply: each must carry the same fields
  * under the same #ifdef gates. Accum/ref/apply drift is mostly caught at COMPILE time — apply
@@ -71,6 +76,9 @@
 #define KOKKOS_INLINE_FUNCTION inline
 #endif
 
+#include "../core/timestep_functions.h"   /* kernel_radius_drift_factor, for node_hmax_drift */
+#include "ags_functions.h"                 /* particle_radius_drifts_with_divergence_P, for the sources' radius_drifts */
+
 
 /* ==========================================================================================
  * Write policies. update mode is the only template parameter that distinguishes the two venues.
@@ -85,6 +93,7 @@ struct moment_plain_ops {
     template <class T> KOKKOS_INLINE_FUNCTION static void fmax(T *dst, T v) { if(v > *dst) { *dst = v; } }
     KOKKOS_INLINE_FUNCTION static void add_long(long *dst, long v) { *dst += v; }
     KOKKOS_INLINE_FUNCTION static void add_int (int  *dst, int  v) { *dst += v; }
+    KOKKOS_INLINE_FUNCTION static void or_uint(unsigned int *dst, unsigned int v) { *dst |= v; }
 };
 
 
@@ -97,6 +106,9 @@ struct moment_plain_ops {
  * ========================================================================================== */
 template <class AccT>
 struct moment_node_accum {
+    /* Types present below the node, in the (1u << Type) convention.  Unlike the other members this
+     * is a union rather than a sum, and it is the one payload that reaches the ref's bitflags. */
+    unsigned int type_mask;
     AccT       mass;
     Vec3<AccT> s;        /* Σ m x  (pre-normalize) */
     Vec3<AccT> vs;       /* Σ m v */
@@ -129,7 +141,7 @@ struct moment_node_accum {
 #ifdef SINK_CALC_DISTANCES
     AccT       sink_mass;
     Vec3<AccT> sink_pos;       /* Σ sm x */
-#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES) || defined(SPECIAL_POINT_MOTION)
+#if defined(SINK_NODE_MOTION_TRACKED)
     int        N_SINK;
     Vec3<AccT> sink_vel;       /* Σ sm v */
 #endif
@@ -185,7 +197,7 @@ struct moment_node_ref {
 #ifdef SINK_CALC_DISTANCES
     AccT          *sink_mass;
     Vec3<AccT>    *sink_pos;
-#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES) || defined(SPECIAL_POINT_MOTION)
+#if defined(SINK_NODE_MOTION_TRACKED)
     int           *N_SINK;
     Vec3<AccT>    *sink_vel;
 #endif
@@ -209,8 +221,9 @@ struct moment_node_ref {
 
 /* ==========================================================================================
  * Per-particle bound primitives — the textually-duplicated hmax/vmax formulas. Also consumed by
- * force_add_element_to_tree (forcetree.cc), which incrementally bounds a father node by one inserted
- * leaf. Plain scalars only -> no Kokkos, no storage knowledge.
+ * force_add_element_to_tree (forcetree.cc), which bounds a father node's hmax by one inserted leaf
+ * (its speed goes up the whole chain through gravity_note_inserted_motion_bound). Plain scalars only
+ * -> no Kokkos, no storage knowledge.
  * ========================================================================================== */
 
 /* Gas leaf's hmax contribution: its smoothing length capped at the global max kernel radius. */
@@ -219,18 +232,6 @@ KOKKOS_INLINE_FUNCTION static double moment_gas_hmax_from_kernelradius(double ke
     return (max_kernel_radius < kernel_radius) ? max_kernel_radius : kernel_radius;
 }
 
-/* Running per-component max |velocity| (vmax bound), folding one leaf's velocity into a start value. */
-KOKKOS_INLINE_FUNCTION static double moment_vmax_running_max(double vmax_start, double vx, double vy, double vz)
-{
-    double vmax = vmax_start;
-    double a;
-    a = (vx < 0) ? -vx : vx; if(a > vmax) { vmax = a; }
-    a = (vy < 0) ? -vy : vy; if(a > vmax) { vmax = a; }
-    a = (vz < 0) ? -vz : vz; if(a > vmax) { vmax = a; }
-    return vmax;
-}
-
-
 /* ==========================================================================================
  * Source builders. Each fills a moment_node_accum with one source's Σ-weighted contribution. Fields
  * the source does not touch are left 0 (neutral for + and, since every max field is >= 0, for fmax).
@@ -238,7 +239,7 @@ KOKKOS_INLINE_FUNCTION static double moment_vmax_running_max(double vmax_start, 
 
 /* Component-wise weighted vector cast: reproduces atomic_add_vec3<AccT, NativeT>(&dst, w * x), i.e.
  * the product w*x is formed in the NATIVE (double) operand precision and only THEN cast to AccT.
- * Doing the multiply in AccT instead would (under GIZMO_MIXED_PRECISION_GRAVITY, AccT=float) round
+ * Doing the multiply in AccT instead would (under GRAVITY_MIXED_PRECISION, AccT=float) round
  * the operands first — a precision downgrade and a bit difference. Mass/positions/velocities are all
  * double in this codebase, so the product is always double here. */
 template <class AccT>
@@ -268,12 +269,14 @@ template <class AccT>
 struct moment_particle_src {
     double        mass;
     double        pos[3];    /* position (already in node/box frame) */
-    double        vel[3];
+    double        vel[3];    /* the velocity that enters the node's mass-weighted mean */
+    double        motion_bound;  /* particle_motion_speed_bound: how fast it can move, per unit undilated interval */
     int           type;
     double        kernel_radius;
     double        max_kernel_radius;
     double        force_softening;   /* gpu_force_softening_kernelradius(pa) */
     double        particle_divvel;
+    int           radius_drifts;     /* particle_radius_drifts_with_divergence_P: its divergence grows the node's radii */
 #if defined(SINK_ALPHADISK_ACCRETION) && defined(RT_USE_TREECOL_FOR_NH)
     double        sink_mass_reservoir;
 #endif
@@ -307,12 +310,13 @@ KOKKOS_INLINE_FUNCTION static moment_node_accum<AccT> moment_source_from_particl
 {
     moment_node_accum<AccT> a = {};
 
+    a.type_mask = (p.type >= 0 && p.type < 6) ? (1u << (unsigned int) p.type) : 0u;
     a.mass  = (AccT) p.mass;
     a.s     = moment_weighted_vec3<AccT>(p.mass, p.pos[0], p.pos[1], p.pos[2]);
     a.vs    = moment_weighted_vec3<AccT>(p.mass, p.vel[0], p.vel[1], p.vel[2]);
     a.Npart = (long) 1;
 
-    a.vmax = (AccT) moment_vmax_running_max(0.0, p.vel[0], p.vel[1], p.vel[2]);
+    a.vmax = (AccT) p.motion_bound;
 
     a.maxsoft = (AccT) p.force_softening;
 #ifdef SINGLE_STAR_SINK_DYNAMICS
@@ -323,8 +327,8 @@ KOKKOS_INLINE_FUNCTION static moment_node_accum<AccT> moment_source_from_particl
 
     if(p.type == 0) {
         a.hmax    = (AccT) moment_gas_hmax_from_kernelradius(p.kernel_radius, p.max_kernel_radius);
-        a.divVmax = (AccT) p.particle_divvel;
     }
+    if(p.radius_drifts) {a.divVmax = (AccT) p.particle_divvel;}
 
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     if(p.type == 0) { a.gasmass = (AccT) p.mass; }
@@ -366,7 +370,7 @@ KOKKOS_INLINE_FUNCTION static moment_node_accum<AccT> moment_source_from_particl
     if(p.type == SPECIAL_POINT_TYPE_FOR_NODE_DISTANCES) {
         a.sink_mass = (AccT) p.mass;
         a.sink_pos  = moment_weighted_vec3<AccT>(p.mass, p.pos[0], p.pos[1], p.pos[2]);
-#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES) || defined(SPECIAL_POINT_MOTION)
+#if defined(SINK_NODE_MOTION_TRACKED)
         a.N_SINK   = 1;
         a.sink_vel = moment_weighted_vec3<AccT>(p.mass, p.vel[0], p.vel[1], p.vel[2]);
 #endif
@@ -411,6 +415,7 @@ KOKKOS_INLINE_FUNCTION static moment_node_accum<AccT> moment_source_from_child_n
 {
     moment_node_accum<AccT> a = {};
 
+    a.type_mask = c.type_mask;
     a.mass    = c.mass;
     a.s       = c.mass * c.s;
     a.vs      = c.mass * c.vs;
@@ -445,7 +450,7 @@ KOKKOS_INLINE_FUNCTION static moment_node_accum<AccT> moment_source_from_child_n
 #ifdef SINK_CALC_DISTANCES
     a.sink_mass = c.sink_mass;
     a.sink_pos  = c.sink_mass * c.sink_pos;
-#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES) || defined(SPECIAL_POINT_MOTION)
+#if defined(SINK_NODE_MOTION_TRACKED)
     a.N_SINK   = c.N_SINK;
     a.sink_vel = c.sink_mass * c.sink_vel;
 #endif
@@ -485,9 +490,13 @@ KOKKOS_INLINE_FUNCTION static void moment_accum_zero(const moment_node_ref<AccT>
     *r.vmax    = (AccT) 0;
     *r.divVmax = (AccT) 0;
     *r.maxsoft = (AccT) 0;
+    /* Only the topology bits survive.  That is what the type-presence field needs: it is rebuilt
+     * exactly by the accumulation that follows, so keeping the old bits here would preserve types
+     * that have since left the node and defeat the recomputation. */
     *r.bitflags = saved_bitflags & ((1u << BITFLAG_TOPLEVEL) |
                                      (1u << BITFLAG_DEPENDS_ON_LOCAL_ELEMENT) |
-                                     (1u << BITFLAG_INTERNAL_TOPLEVEL));
+                                     (1u << BITFLAG_INTERNAL_TOPLEVEL) |
+                                     (1u << BITFLAG_SUBTREE_NOT_IMPORTED));   /* import state, set at install: a moment refresh keeps it */
 #ifdef GRAVTREE_CALCULATE_GAS_MASS_IN_NODE
     *r.gasmass = (AccT) 0;
 #endif
@@ -511,7 +520,7 @@ KOKKOS_INLINE_FUNCTION static void moment_accum_zero(const moment_node_ref<AccT>
 #ifdef SINK_CALC_DISTANCES
     *r.sink_mass = (AccT) 0;
     *r.sink_pos  = Vec3<AccT>{};
-#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES) || defined(SPECIAL_POINT_MOTION)
+#if defined(SINK_NODE_MOTION_TRACKED)
     *r.N_SINK   = 0;
     *r.sink_vel = Vec3<AccT>{};
 #endif
@@ -538,6 +547,12 @@ KOKKOS_INLINE_FUNCTION static void moment_accum_zero(const moment_node_ref<AccT>
 template <class Ops, class AccT>
 KOKKOS_INLINE_FUNCTION static void moment_accum_apply(const moment_node_ref<AccT>& r, const moment_node_accum<AccT>& a)
 {
+    /* The types are unioned, not summed, and land in the ref's bitflags rather than in a payload
+     * of their own.  Venues that pass a null bitflags (the top-node re-sum, the LET wire builder)
+     * handle the field themselves at their store. */
+    if(r.bitflags && a.type_mask) {
+        Ops::or_uint(r.bitflags, (a.type_mask << BITFLAG_TYPEPRESENT_SHIFT) & BITFLAG_TYPEPRESENT_MASK);
+    }
     Ops::add(r.mass, a.mass);
     Ops::add_vec3(r.s,  a.s);
     Ops::add_vec3(r.vs, a.vs);
@@ -572,7 +587,7 @@ KOKKOS_INLINE_FUNCTION static void moment_accum_apply(const moment_node_ref<AccT
 #ifdef SINK_CALC_DISTANCES
     Ops::add(r.sink_mass, a.sink_mass);
     Ops::add_vec3(r.sink_pos, a.sink_pos);
-#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES) || defined(SPECIAL_POINT_MOTION)
+#if defined(SINK_NODE_MOTION_TRACKED)
     Ops::add_int(r.N_SINK, a.N_SINK);
     Ops::add_vec3(r.sink_vel, a.sink_vel);
 #endif
@@ -660,7 +675,7 @@ KOKKOS_INLINE_FUNCTION static void moment_finalize(const moment_node_ref<AccT>& 
 #ifdef SINK_CALC_DISTANCES
     if(*r.sink_mass > 0) {
         *r.sink_pos = *r.sink_pos / *r.sink_mass;
-#if defined(SINGLE_STAR_TIMESTEPPING) || defined(SINGLE_STAR_FIND_BINARIES) || defined(SPECIAL_POINT_MOTION)
+#if defined(SINK_NODE_MOTION_TRACKED)
         *r.sink_vel = *r.sink_vel / *r.sink_mass;
 #endif
 #if defined(SPECIAL_POINT_MOTION)
@@ -683,6 +698,168 @@ KOKKOS_INLINE_FUNCTION static void moment_finalize(const moment_node_ref<AccT>& 
         *r.vs_dm = Vec3<AccT>{};
     }
 #endif
+}
+
+
+/* ==========================================================================================
+ * Node MOTION between tree builds: the one home of a node's drift arithmetic.
+ *
+ * Between builds a node carries its centre of mass (and, under their flags, its luminosity-weighted,
+ * dark-matter and special-particle centres) with a velocity, plus the momentum its members were
+ * kicked by since it last moved. Drifting it folds that pending momentum into the velocities, then
+ * advances every centre, and widens its length by how far any member can have moved (on the
+ * undilated clock, which the caller supplies as dt_widen). WHETHER to fold is the caller's decision:
+ * every venue folds only when it moves a node forward (a kicked node that is already current keeps its
+ * velocity and pending momentum until its next drift) -- the host lazy drift, both device sweeps, and
+ * the walk's read-only prediction.
+ *
+ * The host lazy drift (force_drift_node) and the device sweep (gpu_node_drift_apply) both run
+ * exactly this; each keeps its own bookkeeping (drift factors, time stamps, flags, locking). The
+ * arithmetic reaches the node through an accessor that reads and writes each field where it lives
+ * (node_motion_in_arrays below, for the node arrays), one field at a time, as the moment helpers
+ * above reach their storage through moment_node_ref.
+ * ========================================================================================== */
+struct node_motion_in_arrays {
+    struct NODE *nodes; struct extNODE *ext; int no;
+    KOKKOS_INLINE_FUNCTION MyFloat  &s(int j)    const {return nodes[no].u.d.s[j];}
+    KOKKOS_INLINE_FUNCTION MyFloat  &vs(int j)   const {return ext[no].vs[j];}
+    KOKKOS_INLINE_FUNCTION MyDouble &dp(int j)   const {return ext[no].dp[j];}
+    KOKKOS_INLINE_FUNCTION MyFloat  &len()       const {return nodes[no].len;}
+    KOKKOS_INLINE_FUNCTION double    mass()      const {return (double) nodes[no].u.d.mass;}
+    KOKKOS_INLINE_FUNCTION double    vmax()      const {return (double) ext[no].vmax;}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    KOKKOS_INLINE_FUNCTION MyFloat  &rt_s(int j)  const {return nodes[no].rt_source_lum_s[j];}
+    KOKKOS_INLINE_FUNCTION MyFloat  &rt_vs(int j) const {return ext[no].rt_source_lum_vs[j];}
+    KOKKOS_INLINE_FUNCTION MyDouble &rt_dp(int j) const {return ext[no].rt_source_lum_dp[j];}
+    KOKKOS_INLINE_FUNCTION double    lum_tot()    const {double l = 0; for(int b = 0; b < N_RT_FREQ_BINS; b++) {l += (double) nodes[no].stellar_lum[b];} return l;}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    KOKKOS_INLINE_FUNCTION MyFloat  &s_dm(int j)  const {return nodes[no].s_dm[j];}
+    KOKKOS_INLINE_FUNCTION MyFloat  &vs_dm(int j) const {return ext[no].vs_dm[j];}
+    KOKKOS_INLINE_FUNCTION MyDouble &dp_dm(int j) const {return ext[no].dp_dm[j];}
+    KOKKOS_INLINE_FUNCTION double    mass_dm()    const {return (double) nodes[no].mass_dm;}
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    KOKKOS_INLINE_FUNCTION MyFloat  &sink_pos(int j) const {return nodes[no].sink_pos[j];}
+    KOKKOS_INLINE_FUNCTION MyFloat  &sink_vel(int j) const {return nodes[no].sink_vel[j];}
+    KOKKOS_INLINE_FUNCTION MyDouble &sink_dp(int j)  const {return ext[no].sink_dp[j];}
+    KOKKOS_INLINE_FUNCTION double    sink_mass()     const {return (double) nodes[no].sink_mass;}
+#endif
+};
+
+/* The same fields held as local values, for a walk that predicts a node to its own time and writes
+ * nothing back: the walk fills it from wherever it reads the node, and the fold and advance below run
+ * on it exactly as on the node arrays. The pending momenta and the luminosity sum are filled only when
+ * the walk folds a kick; until then they read as zero. */
+struct node_motion_prediction {
+    mutable MyFloat s_[3], vs_[3], len_; mutable MyDouble dp_[3]; double mass_, vmax_;
+    KOKKOS_INLINE_FUNCTION MyFloat  &s(int j)    const {return s_[j];}
+    KOKKOS_INLINE_FUNCTION MyFloat  &vs(int j)   const {return vs_[j];}
+    KOKKOS_INLINE_FUNCTION MyDouble &dp(int j)   const {return dp_[j];}
+    KOKKOS_INLINE_FUNCTION MyFloat  &len()       const {return len_;}
+    KOKKOS_INLINE_FUNCTION double    mass()      const {return mass_;}
+    KOKKOS_INLINE_FUNCTION double    vmax()      const {return vmax_;}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    mutable MyFloat rt_s_[3], rt_vs_[3]; mutable MyDouble rt_dp_[3]; double lum_tot_;
+    KOKKOS_INLINE_FUNCTION MyFloat  &rt_s(int j)  const {return rt_s_[j];}
+    KOKKOS_INLINE_FUNCTION MyFloat  &rt_vs(int j) const {return rt_vs_[j];}
+    KOKKOS_INLINE_FUNCTION MyDouble &rt_dp(int j) const {return rt_dp_[j];}
+    KOKKOS_INLINE_FUNCTION double    lum_tot()    const {return lum_tot_;}
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    mutable MyFloat s_dm_[3], vs_dm_[3]; mutable MyDouble dp_dm_[3]; double mass_dm_;
+    KOKKOS_INLINE_FUNCTION MyFloat  &s_dm(int j)  const {return s_dm_[j];}
+    KOKKOS_INLINE_FUNCTION MyFloat  &vs_dm(int j) const {return vs_dm_[j];}
+    KOKKOS_INLINE_FUNCTION MyDouble &dp_dm(int j) const {return dp_dm_[j];}
+    KOKKOS_INLINE_FUNCTION double    mass_dm()    const {return mass_dm_;}
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    mutable MyFloat sink_pos_[3], sink_vel_[3]; mutable MyDouble sink_dp_[3]; double sink_mass_;
+    KOKKOS_INLINE_FUNCTION MyFloat  &sink_pos(int j) const {return sink_pos_[j];}
+    KOKKOS_INLINE_FUNCTION MyFloat  &sink_vel(int j) const {return sink_vel_[j];}
+    KOKKOS_INLINE_FUNCTION MyDouble &sink_dp(int j)  const {return sink_dp_[j];}
+    KOKKOS_INLINE_FUNCTION double    sink_mass()     const {return sink_mass_;}
+#endif
+};
+
+/* Turn the pending momentum into velocity: each velocity is a mean over the particles it describes,
+ * so its momentum is divided by their mass (luminosity for the luminosity-weighted centre, the
+ * special-type mass for the sink centre). The momentum is then spent. Node masses and luminosities
+ * are finite and non-negative; a zero weight means no particles of that kind, so there is no velocity
+ * to change and the momentum is dropped. */
+template <class Node>
+KOKKOS_INLINE_FUNCTION static void node_motion_fold_kick(const Node &n)
+{
+    const double mass = n.mass();
+    const double fac  = (mass > 0) ? (1.0 / mass) : 0.0;
+    for(int j = 0; j < 3; j++) {n.vs(j) = (MyFloat)((double) n.vs(j) + fac * (double) n.dp(j)); n.dp(j) = 0;}
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+    {
+        const double l_tot = n.lum_tot(), fac_lum = (l_tot > 0) ? (1.0 / l_tot) : 0.0;
+        for(int j = 0; j < 3; j++) {n.rt_vs(j) = (MyFloat)((double) n.rt_vs(j) + fac_lum * (double) n.rt_dp(j)); n.rt_dp(j) = 0;}
+    }
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+    {
+        const double mass_dm = n.mass_dm(), fac_dm = (mass_dm > 0) ? (1.0 / mass_dm) : 0.0;
+        for(int j = 0; j < 3; j++) {n.vs_dm(j) = (MyFloat)((double) n.vs_dm(j) + fac_dm * (double) n.dp_dm(j)); n.dp_dm(j) = 0;}
+    }
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+    {
+        const double sink_mass = n.sink_mass(), fac_sink = (sink_mass > 0) ? (1.0 / sink_mass) : 0.0;
+        for(int j = 0; j < 3; j++) {n.sink_vel(j) = (MyFloat)((double) n.sink_vel(j) + fac_sink * (double) n.sink_dp(j)); n.sink_dp(j) = 0;}
+    }
+#endif
+}
+
+/* Advance every centre with its velocity over dt_drift, and widen the length by how far any member
+ * can have moved over dt_widen. Every centre moves on the same clock as s: a sink centre left behind
+ * would give the nearest-sink distance, the sink timestep criteria and the direct-gravity monopole
+ * subtraction a position from a different time. */
+template <class Node>
+KOKKOS_INLINE_FUNCTION static void node_motion_advance(const Node &n, double dt_drift, double dt_widen)
+{
+    for(int j = 0; j < 3; j++) {
+        n.s(j) = (MyFloat)((double) n.s(j) + (double) n.vs(j) * dt_drift);
+#ifdef RT_SEPARATELY_TRACK_LUMPOS
+        n.rt_s(j) = (MyFloat)((double) n.rt_s(j) + (double) n.rt_vs(j) * dt_drift);
+#endif
+#ifdef DM_SCALARFIELD_SCREENING
+        n.s_dm(j) = (MyFloat)((double) n.s_dm(j) + (double) n.vs_dm(j) * dt_drift);
+#endif
+#ifdef SINK_NODE_MOTION_TRACKED
+        n.sink_pos(j) = (MyFloat)((double) n.sink_pos(j) + (double) n.sink_vel(j) * dt_drift);
+#endif
+    }
+    n.len() = (MyFloat)((double) n.len() + TREE_NODE_WIDENING_DELTA(n.vmax(), dt_widen));
+}
+
+/* The kernel lengths a node bounds grow over its drift by aggregate_radius_bound applied to the largest
+ * member growth rate: a member may have drifted several times within the node's one interval, each drift
+ * capping only its own growth, so the node's growth is not capped -- only held under the ceiling no drift
+ * can pass.  Each member grows on its own dilated interval, by its divergence over that interval; divVmax
+ * holds each member's divergence times its dilation factor (particle_radius_growth_rate), so growing at it
+ * over the undilated interval dt_widen bounds every member's growth -- exactly for the member that sets it,
+ * while its factor stands -- where the node's own (centre-of-mass) interval would not.  divVmax is a maximum taken from zero, so the scalar hmax and the per-type bands
+ * only grow here (force_update_hmax raises them to the active members'; only a tree build re-seeds them,
+ * and can lower them; gravity_note_radius_growth_rates raises divVmax when a member's factor is frozen anew).
+ * divVmax is gathered from every member whose radius a drift advances by its own divergence
+ * (particle_radius_drifts_with_divergence_P), so it grows each band at least as fast as any of the band's
+ * members.  Returns nonzero when an input was not a finite non-negative number: the bands were
+ * set to the ceiling and the caller must report it. */
+KOKKOS_INLINE_FUNCTION static int node_hmax_drift(struct extNODE &ext, double dt_widen, double max_kernel_radius)
+{
+    int invalid = 0;
+    const double divvmax = (double) ext.divVmax;
+    /* a stored bound that is not a number is itself corrupt: report it and hold the ceiling */
+    if(!(ext.hmax >= 0)) {invalid = 1; ext.hmax = (MyFloat) max_kernel_radius;}
+    else if(ext.hmax > 0) {ext.hmax = (MyFloat) aggregate_radius_bound((double) ext.hmax, divvmax, dt_widen, max_kernel_radius, &invalid);}
+    for(int t = 0; t < 6; t++) {
+        if(!(ext.hmax_per_type[t] >= 0)) {invalid = 1; ext.hmax_per_type[t] = (MyFloat) max_kernel_radius;}
+        else if(ext.hmax_per_type[t] > 0) {ext.hmax_per_type[t] = (MyFloat) aggregate_radius_bound((double) ext.hmax_per_type[t], divvmax, dt_widen, max_kernel_radius, &invalid);}
+    }
+    return invalid;
 }
 
 #endif /* GRAVTREE_MOMENT_KERNEL_H */

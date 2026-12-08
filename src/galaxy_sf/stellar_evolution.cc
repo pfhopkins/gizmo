@@ -6,10 +6,17 @@
 #include "../declarations/gpu_rng.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+static constexpr uint64_t SN_EVENT_RNG_SALT = gizmo_loop_rng_salt("supernova_event"); /* whether a star particle has a supernova this step */
 #include "../mesh/kernel.h"
+#define GRAVTREE_SOURCE_HOST_OWNER_TU  /* expose the source-helper core bodies (host-inline) for the wrappers below */
+#include "stellar_evolution_functions.h"
+#undef GRAVTREE_SOURCE_HOST_OWNER_TU
 
 /* Routines for models that require stellar evolution: luminosities, mass loss, SNe rates, etc.
  * This file was written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
+ * The stellar age / luminosity / metallicity helper bodies live in
+ * stellar_evolution_functions.h (single source for host + device); the
+ * host externals below are wrappers around those cores.
  */
 #ifdef GALSF
 
@@ -18,47 +25,14 @@
     whether it should be treated as a stellar population with some total mass, with IMF-integrated properties */
 int is_particle_single_star_eligible(long i)
 {
-#if defined(SINGLE_STAR_SINK_DYNAMICS)
-    if(P[i].Type == 0 || P[i].Type == 5) // only type=0 or type=5 (sinks) are eligible in our models here to be 'single star' candidates
-    {
-#if defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL) // here's the interesting regime, where we have some criterion for deciding which cells are eligible for 'single-star' status
-        if(P[i].Type == 5) {return 1;} // all type-5 elements are assumed sinks
-        if(P[i].Type == 0) {if(P[i].Mass*UNIT_MASS_IN_SOLAR > (SINGLE_STAR_AND_SSP_HYBRID_MODEL)) {return 0;} else {return 1;}} // use a simple mass threshold to decide which model we will use, specified by using this as a compile-time parameter
-#else
-        return 1; // no hybrid model, so all particles satisfying these criteria are automatically single-star eligible
-#endif
-    }
-#endif
-    return 0; // catch - default to non-single-star (SSP), unless satisfy some of the criteria above
+    return is_particle_single_star_eligible_core(i, P);
 }
 
 
 /* return the light-to-mass ratio [in units of Lsun/Msun] of a star or stellar population with a given age; used throughout the code below */
 double evaluate_light_to_mass_ratio(double stellar_age_in_gyr, int i)
 {
-    if(is_particle_single_star_eligible(i)) // SINGLE-STAR VERSION: calculate single-star luminosity (and convert to solar luminosity-to-mass ratio, which this output assumes)
-    {
-#ifdef SINGLE_STAR_SINK_DYNAMICS
-        double m0=P[i].Mass; if(P[i].Type == 5) {m0=P[i].Sink_Mass;}
-        return calculate_individual_stellar_luminosity(0, m0, i) / m0 * (UNIT_LUM_IN_SOLAR) / (UNIT_MASS_IN_SOLAR);
-#endif
-    }
-    else // STELLAR-POPULATION VERSION: compute integrated mass-to-light ratio of an SSP
-    {
-        double lum=1; if(stellar_age_in_gyr < 0.01) {lum=1000;} // default to a dumb imf-averaged 'young/high-mass' vs 'old/low-mass' distinction
-#ifdef GALSF_FB_FIRE_STELLAREVOLUTION // fit to updated SB99 tracks: including rotation, new mass-loss tracks, etc.
-        if(stellar_age_in_gyr < 0.0035) {lum=1136.59;} else {double log_age=log10(stellar_age_in_gyr/0.0035); lum=1500.*pow(10.,-1.8*log_age+0.3*log_age*log_age-0.025*log_age*log_age*log_age);}
-#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-        double t1=0.0012, t2=0.0037, f1=800., f2=1100.*pow(Z_for_stellar_evol(i),-0.1), tx=log10(stellar_age_in_gyr/t2), t_g=log10(stellar_age_in_gyr/1.2)/0.05;
-        if(stellar_age_in_gyr<=t1) {lum=f1;} else if(stellar_age_in_gyr<=t2) {lum=f1*pow(stellar_age_in_gyr/t1,log(f2/f1)/log(t2/t1));} else {lum=f2*pow(10.,-1.82*tx+0.42*tx*tx-0.07*tx*tx*tx)*(1.+1.2*exp(-0.5*t_g*t_g));}
-#endif
-#endif
-#ifdef GALSF_SFR_IMF_SAMPLING_DISTRIBUTE_SF
-        lum *= calculate_relative_light_to_mass_ratio_from_imf(stellar_age_in_gyr,i,-1); // account for IMF variation model [if used; currently must be custom set as desired for modules]
-#endif
-        return lum;
-    }
-    return 0; // catch
+    return evaluate_light_to_mass_ratio_core(stellar_age_in_gyr, i, P);
 }
 
 
@@ -66,33 +40,7 @@ double evaluate_light_to_mass_ratio(double stellar_age_in_gyr, int i)
     mass, age, etc. Modify your assumptions about main-sequence evolution here. ONLY relevant for SINGLE-STAR inputs. */
 double calculate_individual_stellar_luminosity(double mdot, double mass, long i)
 {
-#if !defined(SINGLE_STAR_SINK_DYNAMICS)
-    return 0; /* not defined */
-#endif
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2) /* this is pre-calculated, simply return it */
-    return P[i].StarLuminosity_Solar / UNIT_LUM_IN_SOLAR;
-#endif
-    /* if above flags not defined, estimate accretion + main-sequence luminosity as simply as possible */
-    double lum=0, lum_sol=0, c_code = C_LIGHT_CODE, m_solar = mass * UNIT_MASS_IN_SOLAR;
-    double rad_eff_protostar = 5.0e-7; /* if below the deuterium burning limit, just use the potential energy efficiency at the surface of a jupiter-density object */
-    if(m_solar < 0.012) {rad_eff_protostar = 5.e-8 * pow(m_solar/0.00095,2./3.);}
-    lum = rad_eff_protostar * mdot * c_code*c_code;
-    if(m_solar >= 0.012) /* now for pre-main sequence and main sequence, need to also check the mass-luminosity relation */
-    {
-        if(m_solar < 0.43) {lum_sol = 0.185 * m_solar*m_solar;}
-        else if(m_solar < 2.) {lum_sol = m_solar*m_solar*m_solar*m_solar;}
-        else if(m_solar < 53.9) {lum_sol = 1.5 * m_solar*m_solar*m_solar * sqrt(m_solar);}
-        else {lum_sol = 32000. * m_solar;}
-    }
-#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 1) // now, account for pre-main sequence evolution and calculate accretion luminosity using protostellar radius
-    if(i > 0) {if(P[i].Type == 5) {
-        double eps_protostar=1.0, T4000_4 = pow(m_solar , 0.55), l_kh = 0.2263 * P[i].ProtoStellarRadius_inSolar*P[i].ProtoStellarRadius_inSolar * T4000_4; // protostellar temperature along Hayashi track and luminosity from KH contraction
-        lum = DMAX(lum_sol,l_kh) / UNIT_LUM_IN_SOLAR + eps_protostar * (All.G * P[i].Mass / (P[i].ProtoStellarRadius_inSolar / UNIT_LENGTH_IN_SOLAR)) * mdot; // assume GM/r liberated per unit mass. Note we need radius in code units here since everything else in 'lum' is code-units as well. for pre-ms evolution, if Hayashi-temp luminosity exceeds MS luminosity, use it. otherwise use main sequence luminosity, and assume the star is moving along the Henyey track
-        P[i].StarLuminosity_Solar = lum * UNIT_LUM_IN_SOLAR; //store total luminosity of the star in solar units
-    }}
-#endif
-    return lum;
-
+    return calculate_individual_stellar_luminosity_core(mdot, mass, i, P);
 }
 
 
@@ -100,59 +48,12 @@ double calculate_individual_stellar_luminosity(double mdot, double mass, long i)
     ONLY relevant for STELLAR POPULATION integrated inputs. "mode" denotes if we're interested in very massive stars (or other special behaviors): for now -1=bolometric, +1=very massive */
 double calculate_relative_light_to_mass_ratio_from_imf(double stellar_age_in_gyr, int i, int mode)
 {
-#ifdef GALSF_SFR_IMF_VARIATION // fitting function from David Guszejnov's IMF calculations (ok for Mturnover in range 0.01-100) for how mass-to-light ratio varies with IMF shape/effective turnover mass
-    double log_mimf = log10(P[i].IMF_Mturnover);
-    return (0.051+0.042*(log_mimf+2)+0.031*(log_mimf+2)*(log_mimf+2)) / 0.31;
-#endif
-#ifdef GALSF_SFR_IMF_SAMPLING // account for IMF sampling model if not evolving individual stars
-    double mu = 0.0115 * P[i].Mass * UNIT_MASS_IN_SOLAR; // 1 O-star per 100 Msun [more exactly calculated here as number of stars per solar mass with mass > 8 Msun, from our adopted Kroupa IMF from 0.01-100 Msun]
-    double t=stellar_age_in_gyr*1000.,t1=3.7,t2=7.,t3=44.,a0=0.13,mu_min=1.e-3*mu;
-    if(t>t3) {mu*=0;} else {if(t>t2) {mu*=(1.-a0)*(1.-(t-t2)/(t3-t2));} else {if(t>t1) {mu*=1.-a0*(t-t1)/(t2-t1);}}} // expectation value is declining with time, so 'effective multiplier' is larger
-    if(mode > 0) {
-        return P[i].IMF_NumMassiveStars / DMAX(mu,mu_min); // scales just with the number of massive stars
-    } else {
-        if(t>=t3) {return 1;} else {return 0.01 + P[i].IMF_NumMassiveStars / DMAX(mu,mu_min);} // scales with a minimum and a long-timescale baseline
-    }
-#endif
-    return 1; // Chabrier or Kroupa IMF //
+    return calculate_relative_light_to_mass_ratio_from_imf_core(stellar_age_in_gyr, i, mode, P);
 }
 
 
-#if defined(GALSF_FB_FIRE_RT_HIIHEATING) || (defined(RT_CHEM_PHOTOION) && defined(GALSF))
-/* routine to compute the -ionizing- luminosity coming from either individual stars or an SSP */
-double particle_ionizing_luminosity_in_cgs(long i)
-{
-    if(P[i].Mass <= 0 || !isfinite(P[i].Mass)) {return 0;}
-    if(is_particle_single_star_eligible(i)) /* SINGLE STAR VERSION: use effective temperature as a function of stellar mass and size to get ionizing photon production */
-    {
-#ifdef SINGLE_STAR_SINK_DYNAMICS
-        double l_sol=sink_lum_bol(0,P[i].Mass,i)*(UNIT_LUM_IN_SOLAR), m_sol=P[i].Mass*UNIT_MASS_IN_SOLAR, r_sol=pow(m_sol,0.738); // L/Lsun, M/Msun, R/Rsun
-        double T_eff=5780.*pow(l_sol/(r_sol*r_sol),0.25), x0=157800./T_eff, fion=0; // ZAMS effective temperature; x0=h*nu/kT for nu>13.6 eV; fion=fraction of blackbody emitted above x0
-        if(x0 < 30.) {double q=18./(x0*x0) + 1./(8. + x0 + 20.*exp(-x0/10.)); fion = exp(-1./q);} // accurate to <10% for a Planck spectrum to x0>30, well into vanishing flux //
-        return fion * l_sol * SOLAR_LUM_CGS; // return value in cgs, as desired for this routine [l_sol is in L_sun, by definition above] //
-#endif
-    }
-    else /* STELLAR POPULATION VERSION: use updated SB99 tracks: including rotation, new mass-loss tracks, etc. */
-    {
-        if(P[i].Type != 5)
-        {
-            double lm_ssp=0, star_age=evaluate_stellar_age_Gyr(i), t0=0.0035, tmax=0.02;
-#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-            tmax=0.15; lm_ssp=evaluate_light_to_mass_ratio(star_age,i); if(star_age<t0) {lm_ssp*=0.5;} else {lm_ssp*=0.5*pow(star_age/t0,-2.9);} /* slightly revised fit scales simply with Lbol [easier to modify]; see same references for stellar wind mass-loss rates; and extends to later ages (though most comes out at <100 Myr) */
-#else
-            if(star_age < t0) {lm_ssp=500.;} else {double log_age=log10(star_age/t0); lm_ssp=470.*pow(10.,-2.24*log_age-4.2*log_age*log_age) + 60.*pow(10.,-3.6*log_age);}
-#endif
-            if(star_age < 0.033) {lm_ssp *= 1.e-4 + calculate_relative_light_to_mass_ratio_from_imf(star_age,i,1);}
-            if(star_age >= tmax) {return 0;} // skip since old stars don't contribute
-            return lm_ssp * SOLAR_LUM_CGS * (P[i].Mass*UNIT_MASS_IN_SOLAR); // converts to cgs luminosity [lm_ssp is in Lsun/Msun, here]
-        } // (P[i].Type != 5)
-#ifdef SINK_HII_HEATING /* AGN template: light-to-mass ratio L(>13.6ev)/Mparticle in Lsun/Msun, above is dNion/dt = 5.5e54 s^-1 (Lbol/1e45 erg/s) */
-        if(P[i].Type == 5) {return 0.18 * sink_lum_bol(P[i].Sink_Mdot,P[i].Mass,i) * UNIT_LUM_IN_CGS;}
-#endif
-    }
-    return 0; // catch
-}
-#endif
+/* particle_ionizing_luminosity_in_cgs: body + host wrapper now in
+   radiation/rt_functions.h + rt_utilities.cc (RT source-spectrum ownership). */
 
 
 
@@ -234,7 +135,7 @@ double mechanical_fb_calculate_eventrates(int i, double dt)
     {
         double RSNe = 3.e-4; // assume a constant rate ~ 3e-4 SNe/Myr/solar mass for t = 0-30 Myr //
         double p = RSNe * (P[i].Mass*UNIT_MASS_IN_SOLAR) * (dt*UNIT_TIME_IN_MYR); // unit conversion factor
-        double n_sn_0=(float)floor(p); p-=n_sn_0; if(get_random_number(P[i].ID+6) < p) {n_sn_0++;} // determine if SNe occurs
+        double n_sn_0=(float)floor(p); p-=n_sn_0; if(particle_random_number(i, SN_EVENT_RNG_SALT, (uint64_t)All.Ti_Current, 0) < p) {n_sn_0++;} // determine if SNe occurs
         P[i].SNe_ThisTimeStep = n_sn_0; // assign to particle
         return RSNe;
     }
@@ -275,7 +176,7 @@ double mechanical_fb_calculate_eventrates_SNe(int i, double dt)
     if(star_age>agemax && P[i].IMF_NumMassiveStars>0) {RSNe += 2.516e-4*renorm;} // account for un-exploded O-stars
 #endif
     double p = RSNe * (P[i].Mass*UNIT_MASS_IN_SOLAR) * (dt*UNIT_TIME_IN_MYR); // unit conversion factor
-    double n_sn_0=(float)floor(p); p-=n_sn_0; if(get_random_number(P[i].ID+6) < p) {n_sn_0++;} // determine if SNe occurs
+    double n_sn_0=(float)floor(p); p-=n_sn_0; if(particle_random_number(i, SN_EVENT_RNG_SALT, (uint64_t)All.Ti_Current, 0) < p) {n_sn_0++;} // determine if SNe occurs
 #ifdef GALSF_SFR_IMF_SAMPLING
     if(star_age<agemax && P[i].IMF_NumMassiveStars<n_sn_0) {n_sn_0=P[i].IMF_NumMassiveStars;} // limit to number of O-stars for SNe //
 #endif
@@ -292,7 +193,8 @@ void mechanical_fb_calculate_eventrates_Rprocess(int i, double dt)
     if(star_age>=0.003) // rate is zero at <3e6 yr
     {
         double p = 3.0e-5 / (1000.*star_age) * (P[i].Mass*UNIT_MASS_IN_SOLAR) * (dt*UNIT_TIME_IN_MYR); // Nsne/Myr for a 1 Msun population
-        double n_sn_0=(float)floor(p); p-=n_sn_0; if(get_random_number(P[i].ID + 7) < p) {n_sn_0++;} // if > 1, this cuts that part off so we get appropriate n > 1 solution
+        static constexpr uint64_t RPROCESS_EVENT_RNG_SALT = gizmo_loop_rng_salt("rprocess_event");
+        double n_sn_0=(float)floor(p); p-=n_sn_0; if(particle_random_number(i, RPROCESS_EVENT_RNG_SALT, (uint64_t)All.Ti_Current, 0) < p) {n_sn_0++;} // if > 1, this cuts that part off so we get appropriate n > 1 solution
         P[i].RProcessEvent_ThisTimeStep = n_sn_0; // assign event
     }
 #endif
@@ -300,37 +202,39 @@ void mechanical_fb_calculate_eventrates_Rprocess(int i, double dt)
 
 
 #ifdef GALSF_FB_FIRE_AGE_TRACERS
-/* Finds the age tracer bin (passive scalar) corresponding to the given star's age (in Myr) */
+/* For enrichment-age-tracers, finds the age bin corresponding to the given star's age (in Myr).
+    If the age is less than the minimum age bin, include it in the first bin, and if it is greater
+    than the maximum age bin, include it in the final bin. */
 int get_age_tracer_bin(double age)
 {
-    int index = -1; int too_old_flag = -9;
+    int index = -1;
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
     /* Bins are custom with arbitrary sizes - perform a search */
-    if(age < All.AgeTracerTimeBins[0]) {index=0;} // initial bin
-        else if(age >= All.AgeTracerTimeBins[NUM_AGE_TRACERS]) {return too_old_flag;} /* do nothing here and continue */
-        else {index = binarySearch(All.AgeTracerTimeBins,age,0,NUM_AGE_TRACERS+1,NUM_AGE_TRACERS+1); /* find the bin */
-            if(age < All.AgeTracerTimeBins[index]) {PRINT_WARNING("Age tracer binary search not working %d  %f  %f  %f",index, age,All.AgeTracerTimeBins[index],All.AgeTracerTimeBins[index+1]); endrun(8888);}}
+    if(age < All.AgeTracerTimeBins[0]) {index=0;}  /* too young - return as the initial age bin */
+        else if(age >= All.AgeTracerTimeBins[NUM_AGE_TRACERS]) {index = NUM_AGE_TRACERS-1;}  /* too old - return as the final age bin */
+        else {index = binarySearch(All.AgeTracerTimeBins,age,0,NUM_AGE_TRACERS+1,NUM_AGE_TRACERS+1); /* find the age bin */
+            if(age < All.AgeTracerTimeBins[index]) {PRINT_WARNING("Enrichment-age-tracer binary search not working %d  %f  %f  %f",index, age,All.AgeTracerTimeBins[index],All.AgeTracerTimeBins[index+1]); endrun(8888);}}
 #else
     /* Bins are log-spaced we do not need to perform a search */
     double binstart=log10(All.AgeTracerBinStart), binend=log10(All.AgeTracerBinEnd), log_bin_dt=(binend - binstart)/((double)NUM_AGE_TRACERS);
-    if(age <= All.AgeTracerBinStart) {index=0;} /* initial bin */
-        else if(age >= All.AgeTracerBinEnd) {return too_old_flag;} /* do nothing here and continue [likely only in test problems] */
-        else {index=(int) floor((log10(age)-binstart)/log_bin_dt);} /* find bin */
+    if(age <= All.AgeTracerBinStart) {index=0;} /* too young - return as the initial age bin */
+        else if(age >= All.AgeTracerBinEnd) {index = NUM_AGE_TRACERS-1;}  /* too old - return as the final age bin */
+        else {index=(int) floor((log10(age)-binstart)/log_bin_dt);} /* find the age bin */
 #endif
-    if(index<0) {PRINT_WARNING("Age tracer binary search not working index=%d age=%f",index,age); endrun(8888); return too_old_flag;} // soft-stop + skip-deposit sentinel: callers treat the negative too_old_flag as out-of-range, avoiding a negative-index yields[] write
+    if(index < 0 || index >= NUM_AGE_TRACERS) {PRINT_WARNING("Enrichment-age-tracer binary search not working index=%d age=%f",index,age); endrun(8888);} // exit if invalid result
     return index; // return valid bin
 }
 
 
-/* Returns the start time, in Myr, of the age bin with index "k" */
+/* Returns the start time, in Myr, of the enrichment-age-tracer age bin with index "k" */
 double get_age_tracer_bin_start_time(int k)
 {
-    if(k<0) {return 0;} // always return 0 for arbitrarily low indices
-    if(k>NUM_AGE_TRACERS) {return get_age_tracer_bin_start_time(NUM_AGE_TRACERS);} // should never happen-set to same value as last value here
+    if(k <= 0) {return 0;}  /* return 0 Myr for arbitrarily small indices and for first bin */
+    if(k > NUM_AGE_TRACERS) {return get_age_tracer_bin_start_time(NUM_AGE_TRACERS);}  // should not happen, but set to final age bin just in case
 #ifdef GALSF_FB_FIRE_AGE_TRACERS_CUSTOM
-    return All.AgeTracerTimeBins[k]; // use pre-tabulated bin times, in Myr
+    return All.AgeTracerTimeBins[k]; // use pre-tabulated age bins, in Myr
 #else
-    return All.AgeTracerBinStart * pow(All.AgeTracerBinEnd/All.AgeTracerBinStart , ((double)k)/((double)NUM_AGE_TRACERS)); // uniform log-spaced bins
+    return All.AgeTracerBinStart * pow(All.AgeTracerBinEnd/All.AgeTracerBinStart , ((double)k)/((double)NUM_AGE_TRACERS)); // uniform log-spaced age bins
 #endif
 }
 #endif
@@ -342,6 +246,7 @@ void mechanical_fb_calculate_eventrates_Agetracers(int i, double dt)
 #ifdef GALSF_FB_FIRE_AGE_TRACERS
     P[i].AgeDeposition_ThisTimeStep=0; // reset
     if(P[i].Type != 4) {return;} // only new stars are eligible sources
+    static constexpr uint64_t AGE_TRACER_RNG_SALT = gizmo_loop_rng_salt("age_tracer_deposit");
     double rate_normalization = All.AgeTracerRateNormalization; // determines the fraction of time spent depositing tracers, or rate-per-particle
     if(rate_normalization == 0 || rate_normalization <= -1) {P[i].AgeDeposition_ThisTimeStep=1; return;} // rate_normalization = 0 means deposit every time step
     double stellar_age_myr = evaluate_stellar_age_Gyr(i)*1000.; int k = get_age_tracer_bin(stellar_age_myr); // get age in Myr and bin for age
@@ -349,9 +254,9 @@ void mechanical_fb_calculate_eventrates_Agetracers(int i, double dt)
     if(rate_normalization <= 0) // there is a constant probability of event -per timestep-, with 'amount returned' depending on timestep duration
     {
         if(dt*UNIT_TIME_IN_MYR/bin_dt_myr > fabs(rate_normalization)) {P[i].AgeDeposition_ThisTimeStep=1;} else  // if dt is large compared to bin spacing, might 'miss' an event, so we want to always make an event and return
-            {if(get_random_number(P[i].ID + 3) < fabs(rate_normalization)) {P[i].AgeDeposition_ThisTimeStep=1./fabs(rate_normalization);}} // rate limit according to the return fraction this represents fraction of time star should be depositing; if selected, deposit age tracer and use this scaling to increase the normalization of the tracer field
+            {if(particle_random_number(i, AGE_TRACER_RNG_SALT, (uint64_t)All.Ti_Current, 0) < fabs(rate_normalization)) {P[i].AgeDeposition_ThisTimeStep=1./fabs(rate_normalization);}} // rate limit according to the return fraction this represents fraction of time star should be depositing; if selected, deposit age tracer and use this scaling to increase the normalization of the tracer field
     } else { // there is a constant probability per -time- (target 'number of events per bin per particle'), with 'amount returned' constant
-        double p=fabs(rate_normalization)*(dt*UNIT_TIME_IN_MYR/bin_dt_myr), n_events=(float)floor(p); p-=n_events; if(get_random_number(P[i].ID + 3) < p) {n_events++;} // if > 1, this cuts that part off so we get appropriate n > 1 solution
+        double p=fabs(rate_normalization)*(dt*UNIT_TIME_IN_MYR/bin_dt_myr), n_events=(float)floor(p); p-=n_events; if(particle_random_number(i, AGE_TRACER_RNG_SALT, (uint64_t)All.Ti_Current, 0) < p) {n_events++;} // if > 1, this cuts that part off so we get appropriate n > 1 solution
         P[i].AgeDeposition_ThisTimeStep = n_events / fabs(rate_normalization); // assign event
     }
 #endif
@@ -369,8 +274,8 @@ void mechanical_fb_calculate_eventrates_Winds(int i, double dt)
         double fire_wind_rel_mass_res = 1e-4; /* relative mass resolution of winds, essentially the wind will get spawned in packets of fire_wind_rel_mass_res*(gas_mass_resolution) mass */
         D_RETURN_FRAC = (fire_wind_rel_mass_res * P[i].Sink_Formation_Mass) / P[i].Mass;
 #ifdef SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION /* for 'fancy' multi-stage modules, have a separate subroutine to compute this */
-        if(P[i].wind_mode != 2) {return;} /* only some eligible particles have winds in this module */
-        p = single_star_wind_mdot(i,0) * dt / P[i].Mass; /* actual mdot from its own subroutine, given in code units */
+        if(P[i].wind_mode == 1) {return;} /* the winds already hold the discrete-spawn channel (see single_star_wind_mdot), so there is nothing to inject continuously here. Jets get no continuous fallback: while the winds dominate, jet mass simply banks in its own reservoir (unspawned_jet_mass, sink.cc) and waits until the jets dominate again */
+        p = single_star_wind_mdot(i,0) * dt / P[i].Mass; /* the jets hold the discrete-spawn channel, so wind mass loss comes out here as continuous injection; actual mdot from its own subroutine, given in code units */
 #else /* otherwise use standard scaling from e.g. Castor, Abbot, & Klein */
         double m_sol=P[i].Mass*UNIT_MASS_IN_SOLAR, l_sol=sink_lum_bol(0,P[i].Mass,i)*UNIT_LUM_IN_SOLAR; /* luminosity in solar */
         double gam=DMIN(0.5,3.2e-5*l_sol/m_sol), alpha=0.5+0.4/(1.+16./m_sol), q0=(1.-alpha)*gam/(1.-gam), k0=1./30.; // Eddington factor (~L/Ledd for winds), capped at 1/2 for sanity reasons, approximate scaling for alpha factor with stellar type (weak effect)
@@ -412,7 +317,8 @@ void mechanical_fb_calculate_eventrates_Winds(int i, double dt)
     
     double n_wind_0=(double)floor(p/D_RETURN_FRAC); p-=n_wind_0*D_RETURN_FRAC; // if p >> return frac, should have > 1 event, so we inject the correct wind mass
     P[i].MassReturn_ThisTimeStep += n_wind_0*D_RETURN_FRAC; // add this in, then determine if there is a 'remainder' to be added as well
-    if(get_random_number(P[i].ID + 5) < p/D_RETURN_FRAC) {P[i].MassReturn_ThisTimeStep += D_RETURN_FRAC;} // add the 'remainder' stochastically
+    static constexpr uint64_t WIND_MASS_REMAINDER_RNG_SALT = gizmo_loop_rng_salt("stellar_wind_mass_remainder");
+    if(particle_random_number(i, WIND_MASS_REMAINDER_RNG_SALT, (uint64_t)All.Ti_Current, 0) < p/D_RETURN_FRAC) {P[i].MassReturn_ThisTimeStep += D_RETURN_FRAC;} // add the 'remainder' stochastically
 }
 
 
@@ -424,7 +330,8 @@ void particle2in_addFB_Rprocess(struct addFB_evaluate_data_in_ *in, int i)
 {
 #ifdef GALSF_FB_FIRE_RPROCESS
     if(P[i].RProcessEvent_ThisTimeStep<=0) {in->Msne=0; return;} // no event
-    int k; double star_age=evaluate_stellar_age_Gyr(i), p=get_random_number(P[i].ID + 8), pcrit, tcrit;
+    static constexpr uint64_t RPROCESS_SPECIES_RNG_SALT = gizmo_loop_rng_salt("rprocess_species");
+    int k; double star_age=evaluate_stellar_age_Gyr(i), p=particle_random_number(i, RPROCESS_SPECIES_RNG_SALT, (uint64_t)All.Ti_Current, 0), pcrit, tcrit;
     for(k=0;k<NUM_RPROCESS_SPECIES;k++)
     {
         if(k==0) {tcrit=0.03;  pcrit=0.3333333333;}  // model 0: tmin > 3e7 yr, rate = 1e-5
@@ -440,36 +347,39 @@ void particle2in_addFB_Rprocess(struct addFB_evaluate_data_in_ *in, int i)
 
 
 
-/* Routine injects passive scalar tracer field for each star particle according to the age of that particle for post processing stellar
+/* Enrichment-age-tracer: injects passive scalar tracer field for each star particle, according to the age of that particle, for post processing stellar
   abundances. Finds the appropriate time bin(s) to inject into given the star's age and the timestep. Normalization of these fields is
   somewhat arbitrary, but normalizing such that each star deposits 1 unit in each time bin (regardless of size) per solar mass. Thus,
-  scaling is simple (just multiply field by mass of metal species produced per solar mass of star formation to get an abundance) */
+  scaling is simple (just multiply field by mass of metal species produced per solar mass of star formation to get an abundance).
+  All yields[k] were set to 0 in particle2in_addFB() before this, so below, yields[k] += just sets the values. */
 void particle2in_addFB_ageTracer(struct addFB_evaluate_data_in_ *in, int i)
 {
 #ifdef GALSF_FB_FIRE_AGE_TRACERS
-    if(P[i].Type != 4) {return;} // only new stars are eligible for events
+    if(P[i].Type != 4) {return;} // only stars are eligible for events
     if(P[i].AgeDeposition_ThisTimeStep<=0) {return;} // no event
 
-    double M_norm = (P[i].Mass*UNIT_MASS_IN_SOLAR) * P[i].AgeDeposition_ThisTimeStep; /* AJE: may need to switch to normalizing over logbin spacing if bins are large too avoid small number issues  - this requires undoing the normalization in post */
-    double age_myr = evaluate_stellar_age_Gyr(i) * 1000.; int k = get_age_tracer_bin(age_myr); // get age in myr and corresponding tracer bin
-    if(k==-9) {printf("Stellar age greater than maximum allows in AGE_TRACERS bins\n"); return;} // error trap for age > max bin
-    double dt=get_particle_feedback_timestep_in_physical(i)*UNIT_TIME_IN_MYR, dt_half=0.5*dt, age_initial=age_myr-dt_half, age_final=age_myr+dt_half; // get particle timestep in Myr, and age at beginning/end of timestep centered on us
+    double M_norm = (P[i].Mass*UNIT_MASS_IN_SOLAR) * P[i].AgeDeposition_ThisTimeStep; /* AJE: may need to switch to normalizing over log bin spacing if bins are large too avoid small number issues  - this requires undoing the normalization in post */
+    double age_myr = evaluate_stellar_age_Gyr(i) * 1000.; int k = get_age_tracer_bin(age_myr); // get age in Myr and corresponding age bin
+    if(k==-9) {printf("Stellar age greater than maximum allows in AGE_TRACERS bins\n"); return;} // legacy error trap for age > max bin
+    double dt=get_particle_feedback_timestep_in_physical(i, P)*UNIT_TIME_IN_MYR, age_initial = age_myr - 0.5*dt, age_final = age_myr + 0.5*dt; // get particle timestep in Myr, and age at beginning and end of this timestep
     if(dt <= 0) {return;} // no event possible - must have arrived here in error
-    int k_age_start = 1+NUM_LIVE_SPECIES_FOR_COOLTABLES+NUM_RPROCESS_SPECIES; // first index of tracers
+    int k_age_start = AGE_TRACER_OFFSET; // first index of enrichment-age-tracers
 
-    // now deposit tracer fields, with check if multiple bins are crossed
+    // deposit tracer weights, with check if crossing age bins
     double t_start=get_age_tracer_bin_start_time(k), t_end=get_age_tracer_bin_start_time(k+1), bin_dt=t_end-t_start; // bin edges in Myr
     double amount_returned_normalizer = dt / bin_dt; // mode when AgeTracerRateNormalization <= 0 :: there is a constant probability of event -per timestep-, with 'amount returned' depending on timestep duration
     if(All.AgeTracerRateNormalization > 0) {amount_returned_normalizer = 1.;} // mode when AgeTracerRateNormalization < 0 :: there is a constant probability per -time- (target 'number of events per bin per particle'), with 'amount returned' constant
     M_norm *= amount_returned_normalizer; // re-normalize the total amount returned, appropriate for our timestepping scheme
-    if(((k>0) && (age_initial<t_start)) || ((k<NUM_AGE_TRACERS) && (age_final>t_end))) // timestep crosses multiple -valid- bins
+    if(( (k > 0) && (age_initial < t_start)) || ((k < NUM_AGE_TRACERS-1) && (age_final > t_end))) // timestep crosses multiple age bins (but ignore correction if crossing past final age bin)
     {
-        double age=age_initial, age_step=0; if(age_initial < t_start) {k--;} // step back a bin, set variables
-        while((age<age_final) && (k<=NUM_AGE_TRACERS)) { // loop over active bins to set yields in each bin
-            bin_dt = get_age_tracer_bin_start_time(k+1) - get_age_tracer_bin_start_time(k); age_step = DMIN(t_end, age_final); // get the step to the end of bin
-            in->yields[k+k_age_start] += ((age_step - age) / dt) * M_norm; // do fractional / full injection for each bin we cross
+        double age = age_initial, age_step = 0;
+        if(age_initial < t_start) {k--;} // step back an age bin
+        while((age < age_final) && (k < NUM_AGE_TRACERS)) { // loop over active age bins to set yields in each bin
+            t_end = get_age_tracer_bin_start_time(k+1);
+            age_step = DMIN(t_end, age_final); // get the step to the end of bin
+            in->yields[k+k_age_start] += ((age_step - age) / dt) * M_norm; // do fractional or full injection for each bin we cross; yields were set to 0, so this += just sets them
             age = age_step; k++;}
-    } else {in->yields[k+k_age_start] += M_norm;} // normalization is somewhat arbitrary, but choosing "1" unit per bin per solar mass of star for convenience
+    } else {in->yields[k+k_age_start] += M_norm;} // normalization is somewhat arbitrary, but choosing "1" unit per bin per solar mass of star for convenience; yields were set to 0, so this += just sets them
     in->Msne = 1.e-9 / UNIT_MASS_IN_SOLAR; // small number just to be nonzero
 #endif
     return;
@@ -477,10 +387,40 @@ void particle2in_addFB_ageTracer(struct addFB_evaluate_data_in_ *in, int i)
 
 
 
+/* whether the SNe from a stellar population of this age are Ia (=1) or core-collapse (=0): matches the rates above */
+int SNe_are_type_Ia(double t_gyr)
+{
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
+    return (t_gyr > 0.044) ? 1 : 0;
+#else
+    return (t_gyr > 0.03753) ? 1 : 0;
+#endif
+}
+
+
+/* ejecta energy of a single SNe from particle i, in code units */
+double SNe_energy_per_event(int i, int SNeIaFlag)
+{
+    double SNeEgy = All.SNe_Energy_Renormalization * 1.0e51/UNIT_ENERGY_IN_CGS; // assume each SNe has 1e51 erg
+#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2 && NUM_METAL_SPECIES>=10)
+    if(SNeIaFlag==0) {double z_eff = P[i].Metallicity[10]/All.SolarAbundances[10]; if(z_eff < 1) {SNeEgy *= pow(z_eff + 1.e-5 , -0.12);}} // updated to use same metallicity used for stellar evolution, rather than total metallicity, if this derives from pre-explosion winds, etc, for consistency
+#if (FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT > 1)
+    double z0 = P[i].Metallicity[0]/All.SolarAbundances[0];
+#if (FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT > 2)
+    SNeEgy *= pow(z0/0.1 + 1.e-3 , -0.2);
+#else
+    SNeEgy *= pow(z0/0.1 + 1.e-3 , -0.1);
+#endif
+#endif
+#endif
+    return SNeEgy;
+}
+
+
 void particle2in_addFB_SNe(struct addFB_evaluate_data_in_ *in, int i)
 {
     int k; if(P[i].SNe_ThisTimeStep<=0) {in->Msne=0; return;} // no event
-    double t_gyr = evaluate_stellar_age_Gyr(i); int SNeIaFlag=0; if(t_gyr > 0.03753) {SNeIaFlag=1;}; /* assume SNe before critical time are core-collapse, later are Ia */
+    double t_gyr = evaluate_stellar_age_Gyr(i); int SNeIaFlag = SNe_are_type_Ia(t_gyr);
     double Msne=10.5; if(SNeIaFlag) {Msne=1.4;} // average ejecta mass for single event (normalized to give total mass loss correctly)
 #ifdef METALS
     double yields[NUM_METAL_SPECIES]={0}; get_SNe_yields(yields,i,t_gyr,SNeIaFlag,&Msne); // call subroutine to collect the yields
@@ -490,21 +430,9 @@ void particle2in_addFB_SNe(struct addFB_evaluate_data_in_ *in, int i)
 #ifdef SINGLE_STAR_SINK_DYNAMICS
     if(is_particle_single_star_eligible(i)) {in->Msne = P[i].Mass;} // conserve mass and destroy star completely
 #endif
-    double SNeEgy = All.SNe_Energy_Renormalization*P[i].SNe_ThisTimeStep * 1.0e51/UNIT_ENERGY_IN_CGS; // assume each SNe has 1e51 erg
-#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2 && NUM_METAL_SPECIES>=10)
-    if(SNeIaFlag==0) {double z_eff = P[i].Metallicity[10]/All.SolarAbundances[10]; if(z_eff < 1) {SNeEgy *= pow(z_eff + 1.e-5 , -0.12);}} // updated to use same metallicity used for stellar evolution, rather than total metallicity, if this derives from pre-explosion winds, etc, for consistency
-#if (FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT > 1)
-    if(i>0) {double z0 = P[i].Metallicity[0]/All.SolarAbundances[0];
-#if (FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT > 2)
-        SNeEgy *= pow(z0/0.1 + 1.e-3 , -0.2);
-#else
-        SNeEgy *= pow(z0/0.1 + 1.e-3 , -0.1);
-#endif
-    }
-#endif
-#endif
+    double SNeEgy = P[i].SNe_ThisTimeStep * SNe_energy_per_event(i,SNeIaFlag);
     in->SNe_v_ejecta = sqrt(2.0*SNeEgy/(in->Msne)); // v_ej in code units
-#ifdef SNE_NONSINK_SPAWN
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
     if(P[i].Type == 4) {
         double frac_spawned = 0.5;
         P[i].unspawned_wind_mass += frac_spawned * (in->Msne);
@@ -521,7 +449,7 @@ void get_SNe_yields(double *yields, int i, double t_gyr, int SNeIaFlag, double *
 {
 #if (GALSF_FB_FIRE_STELLAREVOLUTION > 2) || (defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(SINGLE_STAR_FB_SNE))
 #if !defined(SINGLE_STAR_FB_SNE) || defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
-    if(!is_particle_single_star_eligible(i)) {if(t_gyr > 0.044) {SNeIaFlag=1;} else {SNeIaFlag=0;}} /* match to rates tabulation above to determine if Ia or CC */
+    if(!is_particle_single_star_eligible(i)) {SNeIaFlag = SNe_are_type_Ia(t_gyr);} /* match to rates tabulation above to determine if Ia or CC */
 #endif
     if(SNeIaFlag==1) {*Msne=1.4;} else {*Msne=8.72;} /* default to a mean mass for Ia vs CC SNe; for updated table of SNe rates and energetics, this is the updated mean mass per explosion to give the correct total SNe mass */
     int k; for(k=0;k<NUM_METAL_SPECIES;k++) {yields[k]=P[i].Metallicity[k];} /* initialize to surface abundances */
@@ -538,7 +466,7 @@ void get_SNe_yields(double *yields, int i, double t_gyr, int SNeIaFlag, double *
             /* Seitenzahl et al. 2013, model N100 [favored] */ //yields[2]=2.17e-3; yields[3]=2.29e-06; yields[4]=7.21e-2; yields[5]=2.55e-3; yields[6]=1.10e-2; yields[7]=2.05e-1; yields[8]=8.22e-2; yields[9]=1.05e-2; yields[10]=5.29e-1; // very high Si, seems bit less plausible vs other models here
             /* new benchmark model in Leung+Nomoto+18 [closer to WDD2 in lighter elements, to W7 in heavier elements] */ //yields[2]=1.21e-3; yields[3]=1.40e-10; yields[4]=4.06e-2; yields[5]=1.29e-4; yields[6]=7.86e-4; yields[7]=1.68e-1; yields[8]=8.79e-2; yields[9]=1.28e-2; yields[10]=6.14e-1; // arguably better theory motivation vs Mori+ combination
         } else { /* Core collapse :: temporary new time-dependent fits */
-            double t=t_gyr, tmin=0.0037, tbrk=0.0065, tmax=0.044, Mmax=35., Mbrk=10., Mmin=6.; // numbers for interpolation of ejecta masses [must be careful here that this integrates to the correct -total- ejecta mass]
+            double tmin=0.0037, t=DMAX(t_gyr,tmin), tbrk=0.0065, tmax=0.044, Mmax=35., Mbrk=10., Mmin=6.; // numbers for interpolation of ejecta masses [must be careful here that this integrates to the correct -total- ejecta mass]
             /* note these break times: tmin=3.7 Myr corresponds to the first explosions (Eddington-limited lifetime of the most massive stars),
              tbrk=6.5 Myr to the end of this early phase, stars with ZAMS mass ~30+ Msun here. curve flattens both from IMF but also b/c mass-loss less efficient. tmax=44 Myr to the last explosion determined by lifetime of 8 Msun stars */
             if(t<=tbrk) {*Msne=Mmax*pow(t/tmin, log(Mbrk/Mmax)/log(tbrk/tmin));} else {*Msne=Mbrk*pow(t/tbrk, log(Mmin/Mbrk)/log(tmax/tbrk));} // power-law interpolation of ejecta mass from initial to final value over duration of CC phase
@@ -579,7 +507,7 @@ void get_SNe_yields(double *yields, int i, double t_gyr, int SNeIaFlag, double *
     if(SNeIaFlag) {if(NUM_METAL_SPECIES>=10) {yields[1]=0.0;}} // no He yield for Ia SNe //
 #endif // fire-2 vs fire-2.x yields clause
 #ifdef STARFORGE_FEEDBACK_TRACERS
-    for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {yields[NUM_METAL_SPECIES-NUM_STARFORGE_FEEDBACK_TRACERS+k]=0;} yields[NUM_METAL_SPECIES-NUM_STARFORGE_FEEDBACK_TRACERS+2]=1; // this is 'fully' sne material, so mark as such here, so it is noted for all wind routines [whichever form of the wind subroutine we actually use, otherwise it would only appear in the jet version]
+    for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {yields[STARFORGE_FEEDBACK_TRACER_OFFSET+k]=0;} yields[STARFORGE_FEEDBACK_TRACER_OFFSET+2]=1; // this is 'fully' sne material, so mark as such here, so it is noted for all wind routines [whichever form of the wind subroutine we actually use, otherwise it would only appear in the jet version]
 #endif
     // just a catch to prevent un-physical yields, need to do this here before handing them off to other routines which may use the yields (currently just the dust routines)
     for(k=0;k<NUM_METAL_SPECIES;k++) {yields[k]=DMIN(1.,DMAX(0.,yields[k]));}
@@ -637,7 +565,7 @@ void get_wind_yields(double *yields, int i)
     if(is_particle_single_star_eligible(i))
     {
 #ifdef STARFORGE_FEEDBACK_TRACERS
-        for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {yields[NUM_METAL_SPECIES-NUM_STARFORGE_FEEDBACK_TRACERS+k]=0;} yields[NUM_METAL_SPECIES-NUM_STARFORGE_FEEDBACK_TRACERS+1]=1; // this is 'fully' wind material, so mark as such here, so it is noted for all wind routines [whichever form of the wind subroutine we actually use, otherwise it would only appear in the jet version]
+        for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {yields[STARFORGE_FEEDBACK_TRACER_OFFSET+k]=0;} yields[STARFORGE_FEEDBACK_TRACER_OFFSET+1]=1; // this is 'fully' wind material, so mark as such here, so it is noted for all wind routines [whichever form of the wind subroutine we actually use, otherwise it would only appear in the jet version]
 #endif
 #if !defined(SINGLE_STAR_AND_SSP_HYBRID_MODEL)
         return; /* nothing more complicated gets modeled here, just use initial surface abundances */
@@ -688,16 +616,7 @@ void get_wind_yields(double *yields, int i)
 
 double Z_for_stellar_evol(int i)
 {
-    if(i<0) {return 1;}
-#ifdef METALS
-    double Z_solar = P[i].Metallicity[0]/All.SolarAbundances[0]; // use total metallicity
-#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2) && defined(COOL_METAL_LINES_BY_SPECIES)
-    int i_Fe=10; Z_solar = P[i].Metallicity[i_Fe]/All.SolarAbundances[i_Fe]; // use Fe, specifically, for computing stellar properties, as its most relevant here. MAKE SURE this is set to the correct abundance in the list, to match Fe!
-#endif
-    return DMIN(DMAX(Z_solar,0.01),3.); // stellar evolution tables here are not arbitrarily extrapolable, so this is bounded //
-#else
-    return 1; // metals not evolved, return unity
-#endif
+    return Z_for_stellar_evol_core(i, P);
 }
 
 
@@ -712,7 +631,7 @@ void update_stellarnumber_and_timedistribofstarformation(void)
             if((dt_since_form_code < P[i].TimeDistribOfStarFormation) && (P[i].TimeDistribOfStarFormation > 0)) // candidate for 'spawning'
             {
                 double dt_remaining = P[i].TimeDistribOfStarFormation - dt_since_form_code; // time remaining to spawn
-                double dt_timestep = get_particle_feedback_timestep_in_physical(i); // timestep being taken [code units]
+                double dt_timestep = get_particle_feedback_timestep_in_physical(i, P); // timestep being taken [code units]
                 double d_tau = DMAX(DMIN( dt_timestep , dt_remaining) , 0) / P[i].TimeDistribOfStarFormation; // effective step size in dimensionless units
                 double f_highz=0.0115, f_m; f_m = f_highz; // 1/mass in solar per O-star number
 #ifdef FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT // SIMPLE_POPTHREE_MODEL
@@ -721,13 +640,15 @@ void update_stellarnumber_and_timedistribofstarformation(void)
                 zmin=-5.; zmax=-3.;
 #endif
                 if(z0<=zmin) {f_m=f_lowz;} else if(z0<zmax) {f_m=f_lowz + (f_highz-f_lowz)*(z0-zmin)/(zmax-zmin);}
+                f_m = DMIN(f_m , 0.1); // the target above can exceed what the mass allows: each massive star uses up ~10 Msun of the particle
 #endif
                 double n_expected_total = f_m * P[i].Mass * UNIT_MASS_IN_SOLAR; // default f_m above is 1 O-star per 100 Msun [more exactly calculated here as number of stars per solar mass with mass > 8 Msun, from our adopted Kroupa IMF from 0.01-100 Msun]
                 double dn_expected_in_dt = n_expected_total * d_tau; // expected number to spawn in this particular interval
-                unsigned int n_to_add = (unsigned int)gizmo_gpu_rand_poisson((uint64_t)P[i].ID, (uint64_t)(49531 + All.NumCurrentTiStep) << 8, dn_expected_in_dt);
+                static constexpr uint64_t NEW_MASSIVE_STARS_RNG_SALT = gizmo_loop_rng_salt("massive_star_count_during_evolution");
+                unsigned int n_to_add = (unsigned int)gizmo_gpu_rand_poisson(particle_event_rng_key(i), gizmo_rng_event_counter(NEW_MASSIVE_STARS_RNG_SALT, (uint64_t)All.Ti_Current, 0), dn_expected_in_dt);
                 if(n_to_add > 0) // hey, new stars!
                 {
-                    P[i].IMF_WeightedMeanStellarFormationTime = (P[i].IMF_NumMassiveStars * P[i].StellarAge + n_to_add * All.Time) / (P[i].IMF_NumMassiveStars + n_to_add); // update the effective stellar age (so e.g. if we lose stars, this can keep updating)
+                    P[i].IMF_WeightedMeanStellarFormationTime = (P[i].IMF_NumMassiveStars * P[i].IMF_WeightedMeanStellarFormationTime + n_to_add * All.Time) / (P[i].IMF_NumMassiveStars + n_to_add); // update the effective stellar age (so e.g. if we lose stars, this can keep updating)
                     P[i].IMF_NumMassiveStars += n_to_add; // add this to the number of massive stars that we are tracking explicitly
                 }
             }
@@ -740,12 +661,12 @@ void update_stellarnumber_and_timedistribofstarformation(void)
 #ifdef METALS
 void get_jet_yields(double *yields, int i) {
     int k; for(k=0;k<NUM_METAL_SPECIES;k++) {yields[k]=P[i].Metallicity[k];} /* return surface abundances, to leading order */
-#ifdef SNE_NONSINK_SPAWN
-    double t_gyr=evaluate_stellar_age_Gyr(i); int SNeIaFlag=0; if(t_gyr>0.03753) {SNeIaFlag=1;}; /* assume SNe before critical time are core-collapse, later are Ia */
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
+    double t_gyr=evaluate_stellar_age_Gyr(i); int SNeIaFlag = SNe_are_type_Ia(t_gyr);
     if(P[i].Type==4) {double Msne; get_SNe_yields(yields,i,t_gyr,SNeIaFlag,&Msne);}
 #endif
 #ifdef STARFORGE_FEEDBACK_TRACERS
-    for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {yields[NUM_METAL_SPECIES-NUM_STARFORGE_FEEDBACK_TRACERS+k]=0;} yields[NUM_METAL_SPECIES-NUM_STARFORGE_FEEDBACK_TRACERS+0]=1; // this is 'fully' jet material, so mark as such here, so it is noted for all wind routines [whichever form of the wind subroutine we actually use, otherwise it would only appear in the jet version]
+    for(k=0;k<NUM_STARFORGE_FEEDBACK_TRACERS;k++) {yields[STARFORGE_FEEDBACK_TRACER_OFFSET+k]=0;} yields[STARFORGE_FEEDBACK_TRACER_OFFSET+0]=1; // this is 'fully' jet material, so mark as such here, so it is noted for all wind routines [whichever form of the wind subroutine we actually use, otherwise it would only appear in the jet version]
 #endif
 }
 #endif
@@ -762,6 +683,22 @@ double single_star_jet_velocity(int n)
     return (All.Sink_outflow_jetlaunchvelscaling * sqrt(All.G * P[n].Sink_Mass / (10. / UNIT_LENGTH_IN_SOLAR))); // we use the flag as a multiplier times the Kepler velocity at the protostellar radius. Really we'd want v_kick = v_kep * m_accreted / m_kicked to get the right momentum; without a better guess, assume fiducial protostellar radius of 10*Rsun, as in Federrath 2014
 #endif
 }
+
+
+/* Rate at which accretion is diverted into the jet channel, in code units. This is the single definition
+   of that rate: sink.cc debits this*dt from the sink, and single_star_wind_mdot() weighs it against the
+   wind rate to decide which channel gets to spawn particles, so the two cannot pick different rates.
+   Returns zero before the jet is launched. Unclamped -- the caller applies any mass-availability limits. */
+double single_star_jet_mdot(int n)
+{
+    if(P[n].Type != 5) {return 0;}
+    if((P[n].Sink_Mass * UNIT_MASS_IN_SOLAR < 0.01) || (P[n].Mass < 3.5*P[n].Sink_Formation_Mass)) {return 0;} // no jets launched yet if <0.01 msun or if we haven't accreted enough to get a reliable jet direction
+#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+    return DMAX(P[n].Sink_Mdot_ROI - P[n].Sink_Mdot, 0.); // mass loss rate from the alpha disk
+#else
+    return (1.-All.Sink_accreted_fraction) / All.Sink_accreted_fraction * P[n].Sink_Mdot;
+#endif
+}
 #endif
 
 
@@ -769,7 +706,7 @@ double single_star_jet_velocity(int n)
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* begins large block of 'fancy' protostar-through-MS stellar evolution models */
 
 /* 'top-level' function to update the size (and other properties like effective temperature) of accreting protostars along relevant stellar evolution tracks */
-void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt)
+void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, double dt, int allow_stage_change) /* allow_stage_change = 0: update the track but keep the stage and its clock */
 {
     if(P[n].Type != 5) {return;} // only type-5 particles are eligible here
     
@@ -795,11 +732,30 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
     if (m_solar < 0.012) {r_new =  5.24 * pow(m_solar, 1./3);} // constant density for Jupiter-type objects
     P[n].ProtoStellarRadius_inSolar = (P[n].ProtoStellarRadius_inSolar * contraction_factor + r_new * mu) / (1. + mu); // new size (contraction + accretion both accounted for)
     if(m_solar <= 1) {R_main_sequence_ignition = pow(m_solar,0.8);} else {R_main_sequence_ignition = pow(m_solar,0.57);}
-    if(P[n].ProtoStellarRadius_inSolar <= R_main_sequence_ignition)
+    if(P[n].ProtoStellarRadius_inSolar <= R_main_sequence_ignition && allow_stage_change)
     {
         P[n].ProtoStellarRadius_inSolar = R_main_sequence_ignition; P[n].ProtoStellarStage = 5; // using same notation for MS as SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 1
     }
-    
+    /* update the cached protostellar luminosity here, on the star's own active cadence (as the ==2 track does below);
+       StarLuminosity_Solar is the single source of truth for the luminosity, read stale-by-contract by the source-
+       luminosity + wind/T_eff routines. Accretion+MS+Kelvin-Helmholtz estimate: m_solar from Sink_Mass, accretion
+       term GM/r from the dynamical P[n].Mass, per the prior single-star luminosity model. */
+    {
+        double m_solar_L = P[n].Sink_Mass * UNIT_MASS_IN_SOLAR, rad_eff_protostar = 5.0e-7, lum_sol_L = 0;
+        if(m_solar_L < 0.012) {rad_eff_protostar = 5.e-8 * pow(m_solar_L/0.00095, 2./3.);}
+        double lum_L = rad_eff_protostar * P[n].Sink_Mdot * C_LIGHT_CODE*C_LIGHT_CODE;
+        if(m_solar_L >= 0.012)
+        {
+            if(m_solar_L < 0.43) {lum_sol_L = 0.185 * m_solar_L*m_solar_L;}
+            else if(m_solar_L < 2.) {lum_sol_L = m_solar_L*m_solar_L*m_solar_L*m_solar_L;}
+            else if(m_solar_L < 53.9) {lum_sol_L = 1.5 * m_solar_L*m_solar_L*m_solar_L * sqrt(m_solar_L);}
+            else {lum_sol_L = 32000. * m_solar_L;}
+        }
+        double T4000_4 = pow(m_solar_L, 0.55), l_kh = 0.2263 * P[n].ProtoStellarRadius_inSolar*P[n].ProtoStellarRadius_inSolar * T4000_4; // Hayashi-track temperature + KH-contraction luminosity
+        lum_L = DMAX(lum_sol_L, l_kh) / UNIT_LUM_IN_SOLAR + (All.G * P[n].Mass / (P[n].ProtoStellarRadius_inSolar / UNIT_LENGTH_IN_SOLAR)) * P[n].Sink_Mdot; // GM/r liberated per unit accreted mass (radius in code units)
+        P[n].StarLuminosity_Solar = lum_L * UNIT_LUM_IN_SOLAR;
+    }
+
 #elif (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2) /* Protostellar evolution model based on the ORION version, see Offner 2009 Appendix B */
     double fk = 1.; // fraction of kinetic energy accreta has when it arrives at the accretion shock, relative to freefall from infinity
     double f_acc = 1.; // fraction of accretion power that is radiated away (the rest is advected into the star)
@@ -875,25 +831,28 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
             P[n].ProtoStellarRadius_inSolar = r * UNIT_LENGTH_IN_SOLAR;
             P[n].Mass_D = mass_D;
             // Debug message
-            // Check whether the star can progress to the next state
-            // move from "no burn" to "burning at fixed Tc" phase when central temperature gets high enough for D ignition
-            if ( (stage==1) && (Tc >= 1.5e6) && ((All.Time-P[n].StellarAge) > DMAX(3.*dt, 1e-4/(UNIT_TIME_IN_MYR)) ) ){ // further check that the sink has been promoted at least a couple of timesteps and 100 yr ago, so that we don't start D burning immediately after forming the sink (relevant in low res cases)
-                stage_increase = 1; // particle qualifies to the "fixed Tc burn" phase
-            }
-            // move from "burning at fixed Tc" to "variable Tc burn" phase when D runs out
-            if ( (stage==2) && (P[n].Mass_D <= 0) ){
-                P[n].Mass_D = 0;
-                stage_increase = 1; // particle qualifies to the "variable Tc burn" phase
-            }
-            // move from "variable Tc burn" to "shell burn" phase when radiation becomes strong enough to form a radiative zone
-            if ( (stage==3) && (t_KH/t_acc < 3.) ){
-                stage_increase = 1; // particle qualifies to the "shell burn" phase
-                P[n].ProtoStellarRadius_inSolar *= 3; //star swells due to the formation of radiative barrier
-            }
-            // move from "shell burn" to "main sequence" phase when the radius reaches the main sequence radius
-            if ( (stage<5) && (P[n].ProtoStellarRadius_inSolar <= ps_radius_MS_in_solar(mass)) ){
-                stage_increase = 1; // particle qualifies to become a ZAMS star
-                P[n].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(mass);
+            // Check whether the star can progress to the next state (including transition side effects such as swelling/clamping)
+            if(allow_stage_change)
+            {
+                // move from "no burn" to "burning at fixed Tc" phase when central temperature gets high enough for D ignition
+                if ( (stage==1) && (Tc >= 1.5e6) && ((evaluate_time_since_t_initial_in_Gyr(P[n].StellarAge) / UNIT_TIME_IN_GYR) > DMAX(3.*dt, 1e-4/(UNIT_TIME_IN_MYR)) ) ){ // further check that the sink has been promoted at least a couple of timesteps and 100 yr ago, so that we don't start D burning immediately after forming the sink (relevant in low res cases)
+                    stage_increase = 1; // particle qualifies to the "fixed Tc burn" phase
+                }
+                // move from "burning at fixed Tc" to "variable Tc burn" phase when D runs out
+                if ( (stage==2) && (P[n].Mass_D <= 0) ){
+                    P[n].Mass_D = 0;
+                    stage_increase = 1; // particle qualifies to the "variable Tc burn" phase
+                }
+                // move from "variable Tc burn" to "shell burn" phase when radiation becomes strong enough to form a radiative zone
+                if ( (stage==3) && (t_KH/t_acc < 3.) ){
+                    stage_increase = 1; // particle qualifies to the "shell burn" phase
+                    P[n].ProtoStellarRadius_inSolar *= 3; //star swells due to the formation of radiative barrier
+                }
+                // move from "shell burn" to "main sequence" phase when the radius reaches the main sequence radius
+                if ( (stage<5) && (P[n].ProtoStellarRadius_inSolar <= ps_radius_MS_in_solar(mass)) ){
+                    stage_increase = 1; // particle qualifies to become a ZAMS star
+                    P[n].ProtoStellarRadius_inSolar = ps_radius_MS_in_solar(mass);
+                }
             }
         }
         else{ // the protostar is in the "pre-collapse" state, no internal evolution, just check if it can be promoted to the next stage
@@ -902,7 +861,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
                 stage_increase = 1; // particle qualifies to the "no burning stage"
             }
         }
-        if(stage_increase) {
+        if(stage_increase && allow_stage_change) {
             P[n].ProtoStellarStage += stage_increase;
             P[n].StellarAge = All.Time; // store the time of the last promotion
             if(P[n].ProtoStellarStage == 5) {P[n].ZAMS_Mass = P[n].Sink_Mass;} // store the mass at which we reached the main sequence
@@ -914,12 +873,12 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
 #ifdef SINGLE_STAR_FB_SNE
             // Check age and see if we need to blow up this star
             double age_Gyr = evaluate_stellar_age_Gyr(n);
-            if ( age_Gyr > stellar_lifetime_in_Gyr(n) ) {
+            if ( (P[n].Mass > 0) && (age_Gyr > stellar_lifetime_in_Gyr(n)) && allow_stage_change ) { // a sink already merged away (mass 0) is only awaiting removal: it must not be given a remnant stage and mass here
                 P[n].ProtoStellarStage = 6; // time to explode
                 P[n].Mass_final = P[n].Sink_Mass; // record the final mass the star had
                 double n_stars_within_star_particle = 1; // allow for compact binary representations that might evolve differently
 #if defined(SINK_COUNTPROGS) && defined(SINGLE_STAR_MERGE_AWAY_CLOSE_BINARIES)
-                n_stars_within_star_particle = (double)P[i].Sink_CountProgs; // this was our tracker of binary consolidation events
+                n_stars_within_star_particle = (double)P[n].Sink_CountProgs; // this was our tracker of binary consolidation events
 #endif
                 if(P[n].Sink_Mass/n_stars_within_star_particle <= 1.4/UNIT_MASS_IN_SOLAR) {P[n].ProtoStellarStage = 7;} // should collapse to WD, no explosion
 #ifdef SINGLE_STAR_RELICS
@@ -927,14 +886,15 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
                 if(P[n].Sink_Mass >= 20./UNIT_MASS_IN_SOLAR) {P[n].ProtoStellarStage = 7;} // direct-collapse to relic (BH), skipping SNe entirely
 #endif
 #if defined(SINK_ALPHADISK_ACCRETION)
-                P[n].Sink_Mass_Reservoir = 0; // probably does not matter, but let's make sure these don't cause issues
-                P[n].Mass = P[n].Sink_Mass;
+                if(P[n].ProtoStellarStage == 6) { /* P.Mass holds the star, its disk and its banked outflow mass. An exploding star takes its disk out with the ejecta: move the disk into Sink_Mass, which the explosion drains, and leave P.Mass as it is, so the banked outflow is still spawned from it. Mass_final and the remnant checks above use the star alone. A star that collapses without exploding (stage 7) keeps its disk and goes on accreting it */
+                    P[n].Sink_Mass += P[n].Sink_Mass_Reservoir; P[n].Sink_Mass_Reservoir = 0;
+                }
 #endif
                 // Save properties of SN progenitor.
                 char buf[DEFAULT_PATH_BUFFERSIZE_TOUSE]; FILE *FdSinkSNDetails;
                 snprintf(buf, DEFAULT_PATH_BUFFERSIZE_TOUSE, "%s%s", All.OutputDir, "SN_details.txt");
                 FdSinkSNDetails = fopen(buf, "a");
-                if(FdSinkSNDetails) {fprintf(FdSinkSNDetails, "%.16g %llu %g %g %g %g %g %g %g \n", All.Time, (unsigned long long)P[n].ID, P[n].Sink_Mass, P[n].Pos[0], P[n].Pos[1],P[n].Pos[2],P[n].Vel[0], P[n].Vel[1],P[n].Vel[2]); fflush(FdSinkSNDetails);
+                if(FdSinkSNDetails) {Vec3<double> pos_reported = gizmo_reported_position(P[n].Pos); fprintf(FdSinkSNDetails, "%.16g %llu %g %g %g %g %g %g %g \n", All.Time, (unsigned long long)P[n].ID, P[n].Sink_Mass, pos_reported[0], pos_reported[1], pos_reported[2], P[n].Vel[0], P[n].Vel[1],P[n].Vel[2]); fflush(FdSinkSNDetails);
                 fclose(FdSinkSNDetails);}
             }
 #endif
@@ -954,7 +914,7 @@ void singlestar_subgrid_protostellar_evolution_update_track(int n, double dm, do
     if(P[n].ProtoStellarStage == 7) {
         P[n].StarLuminosity_Solar = 0; // default to no luminosity for safety
 #ifdef SINGLE_STAR_RELICS
-        if(P[n].Mass_final > 1.4) { // only interested here in the systems with -compact- remnants, for this calculation
+        if(P[n].Mass_final * UNIT_MASS_IN_SOLAR > 1.4) { // only interested here in the systems with -compact- remnants, for this calculation
             P[n].ProtoStellarRadius_inSolar = 6. * (2.12e-6 * P[n].Sink_Mass*UNIT_MASS_IN_SOLAR); // relics 'radius' = 6 * (G*Mbh/c^2), for ISCO
             double eps_r = evaluate_sink_radiative_efficiency(mdot,mass,n); // get compact remnant radiative efficiency
             P[n].StarLuminosity_Solar = eps_r * (1.44e13 * mdot_m_solar_per_year); // radiative efficiency times Mdot*c^2, in units of Lsolar
@@ -1024,29 +984,46 @@ double single_star_wind_mdot(int n, int set_mode) { //if set_mode is zero then t
     logmdot_wind = DMAX(logmdot_wind, logmdot_wind_high);
 #endif
     wind_mass_loss_rate = pow(10.0,logmdot_wind) / (UNIT_MASS_IN_SOLAR/UNIT_TIME_IN_YR); //reducing the rate to be more in line with observations, see Nathan Smith 2014, conversion to code units from Msun/yr
+#ifdef SINGLE_STAR_FB_WINDS_TEST_MDOT
+    wind_mass_loss_rate = SINGLE_STAR_FB_WINDS_TEST_MDOT / (UNIT_MASS_IN_SOLAR/UNIT_TIME_IN_YR); /* hard-coded Mdot [Msun/yr], for controlled wind tests */
+#endif
 
     // let's deal with the case of undefined wind mode (just promoted to MS or restart from snapshot)
     if ( set_mode && (wind_mass_loss_rate>0) ) {
         // let's calculate N_wind = Mdot_wind * t_wind / dm_wind, where t_wind is solved from: Mdot_wind * t_wind = material swept up = 4/3 pi rho (v_wind*t_wind)^3
         double v_wind = single_star_wind_velocity(n);
         double t_wind =sqrt( wind_mass_loss_rate * (3.0/(4.0*M_PI*P[n].DensityAroundParticle)) / (v_wind*v_wind*v_wind));
-        double N_wind = wind_mass_loss_rate * t_wind / target_mass_for_wind_spawning(n);
-
         int old_wind_mode = P[n].wind_mode;
-        if (N_wind >= n_particles_for_discrete_wind_spawn){
-            P[n].wind_mode = 1; // we can spawn enough particles per wind time
-        } else{
-            P[n].wind_mode = 2; // we can't spawn enough particles per wind time, switching to FIRE wind module to reduce burstiness
-        }
+        P[n].wind_mode = 1; double dm_wind_cell = target_mass_for_wind_spawning(n); P[n].wind_mode = old_wind_mode; // the mass winds are spawned with, as if winds held the discrete channel, whichever channel holds it now
+        double N_wind = wind_mass_loss_rate * t_wind / dm_wind_cell;
+#ifdef SINGLE_STAR_FB_WINDS_TEST_MODE
+        P[n].wind_mode = SINGLE_STAR_FB_WINDS_TEST_MODE; /* pin the mode, so a run can exercise one injection path on its own */
+#else
+        /* jets and main-sequence winds compete for the same discrete-spawn channel: whichever has the
+           larger momentum injection rate gets to spawn particles, and the other is deposited by continuous
+           injection instead (mechanical_fb_calculate_eventrates_Winds picks the matching formula off this
+           same wind_mode flag). Winds only get the discrete channel if they also produce enough mass per
+           wind-time to be resolved as discrete events (N_wind); otherwise jets keep it by default, even if
+           winds nominally dominate. */
+        double wind_mom_inj = v_wind * wind_mass_loss_rate;
 #ifdef SINGLE_STAR_FB_JETS
-        double spawning_min_wind_jet_mom_ratio = 10.0; // if winds are much more powerful than jets ( (wind momentum injection/jet momentum injection) > this value) then we can safely spawn the winds and neglect the jets if we want to
-        if ( (P[n].wind_mode == 1) && (P[n].Sink_Mdot>0) ){ // we want to spawn winds but we have jets too
-            double jet_mom_inj = single_star_jet_velocity(n) * P[n].Sink_Mdot;
-            double wind_mom_inj = v_wind * wind_mass_loss_rate;
-            if (spawning_min_wind_jet_mom_ratio < (spawning_min_wind_jet_mom_ratio * jet_mom_inj) ){ P[n].wind_mode = 2;} //w e switch back to the FIRE wind injection so that we can spawn the jet and have winds at the same time
-        }
+        double jet_mom_inj = single_star_jet_velocity(n) * single_star_jet_mdot(n); // zero before the jet is launched, so an unlaunched jet cannot take the channel from the winds
+#else
+        double jet_mom_inj = 0; // no jets compiled in: nothing for the winds to compete with
+#endif
+        int desired_wind_mode = 2; // default: jets (or nothing) hold the discrete-spawn channel and winds go continuous
+        if((wind_mom_inj > jet_mom_inj) && (N_wind >= n_particles_for_discrete_wind_spawn)) {desired_wind_mode = 1;} // winds dominate and are resolvable: they take the discrete channel and the jets go continuous instead
+        /* hysteresis: hold the current mode until at least 8 spawn events could have elapsed since the last
+           change, so the choice cannot chatter across either the momentum comparison or the N_wind boundary.
+           All.Time is a scale factor under comoving integration, so the elapsed time comes from the same
+           helper the stellar ages use rather than from differencing it. */
+        double dt_since_mode_change = evaluate_time_since_t_initial_in_Gyr(P[n].wind_mode_time) / UNIT_TIME_IN_GYR; // physical elapsed time, code units
+        double N_spawn_since_change = (wind_mass_loss_rate > 0) ? dt_since_mode_change * wind_mass_loss_rate / dm_wind_cell : 0;
+        if((desired_wind_mode != old_wind_mode) && (old_wind_mode != 0) && (N_spawn_since_change < 8)) {desired_wind_mode = old_wind_mode;} // not enough has elapsed: keep the current mode
+        P[n].wind_mode = desired_wind_mode;
 #endif
         if (old_wind_mode != P[n].wind_mode){
+            P[n].wind_mode_time = All.Time;
             printf("Wind mode change for star %llu to %d at %g. Mdot_wind %g\n",(unsigned long long)P[n].ID,P[n].wind_mode,All.Time, wind_mass_loss_rate);
         }
     }
@@ -1062,6 +1039,9 @@ double singlestar_WR_lifetime_Gyr(int n) { // calculate lifetime for star in Wol
 
 
 double single_star_wind_velocity(int n) { /* Let's get the wind velocity for MS stars */
+#if defined(SINGLE_STAR_FB_WINDS_TEST_MDOT) && defined(SINGLE_STAR_FB_WINDS_TEST_LUMINOSITY)
+    return sqrt(2*SINGLE_STAR_FB_WINDS_TEST_LUMINOSITY/UNIT_LUM_IN_CGS/(SINGLE_STAR_FB_WINDS_TEST_MDOT / (UNIT_MASS_IN_SOLAR/UNIT_TIME_IN_YR))); /* v_w from L_w=(1/2) Mdot v_w^2, for controlled wind tests */
+#endif
     double T_eff = 5814.33 * pow( P[n].StarLuminosity_Solar/(P[n].ProtoStellarRadius_inSolar*P[n].ProtoStellarRadius_inSolar), 0.25 ); // effective temperature in K
     double v_esc = single_star_escape_speed(n); // surface escape velocity - wind escape velocity should be O(1) factor times this, factor given below
     if(T_eff < 1.25e4){ return 0.7 * v_esc;}  // Lamers 1995
@@ -1073,6 +1053,7 @@ double single_star_escape_speed(int n){
     return (617.7 / UNIT_VEL_IN_KMS) * sqrt(P[n].Mass*UNIT_MASS_IN_SOLAR / P[n].ProtoStellarRadius_inSolar);
 }
 #endif // SINGLE_STAR_FB_WINDS
+#endif // SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION: closed here and reopened below, because the timestep feedback speed is needed without it too
 
 
 #ifdef SINGLE_STAR_FB_TIMESTEPLIMIT
@@ -1083,7 +1064,7 @@ double single_star_feedback_velocity_fortimestep(int n) {
 #endif    
     if(P[n].Type != 5) {return 0;}
     double v_fb, force, h, rho, v_shell; v_fb=0; force=0; h=P[n].Get_Particle_Size(); rho=P[n].DensityAroundParticle; v_shell=0;
-#ifdef SINGLE_STAR_FB_WINDS
+#if defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     double v_wind = single_star_wind_velocity(n);
     double mdot = single_star_wind_mdot(n, 0);
     force += mdot * v_wind;
@@ -1102,7 +1083,10 @@ double single_star_feedback_velocity_fortimestep(int n) {
     } else {v_shell = 0;}
     v_fb = DMAX(v_fb, v_shell);
 #endif
-#ifdef SINGLE_STAR_FB_SNE
+#ifdef SINGLE_STAR_FB_JETS
+    if(single_star_jet_mdot(n) > 0) {v_fb = DMAX(v_fb, single_star_jet_velocity(n));} /* jet cells are launched at this speed while the star accretes */
+#endif
+#if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     if(P[n].ProtoStellarStage == 6) {v_fb = DMAX(v_fb, single_star_SN_velocity(n));}
 #endif    
 #ifdef RADTRANSFER
@@ -1113,12 +1097,16 @@ double single_star_feedback_velocity_fortimestep(int n) {
 }
 
 #endif
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
 
 
 double stellar_lifetime_in_Gyr(int n) { //Estimate lifetime of star, using simple MS approximation t/Gyr ~ 9.6 M/L in solar
     double m_solar = P[n].Mass * UNIT_MASS_IN_SOLAR, lum = P[n].StarLuminosity_Solar; // mass in units of Msun
 #if (SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION == 2)
     lum = ps_lum_MS(P[n].ZAMS_Mass) * UNIT_LUM_IN_SOLAR; // just calculate the ZAMS luminosity
+#endif
+#ifdef SINGLE_STAR_FB_SNE
+    if(P[n].ProtoStellarStage == 6) {m_solar = P[n].Mass_final * UNIT_MASS_IN_SOLAR;} // exploding: P.Mass is being drained into the ejecta, so use the mass the star had when it exploded
 #endif
     return 9.6*(m_solar/lum) + 0.0034; // gives ~10Gyr for solar-type stars, ~40Myr for 8msun ZAMS, and asymptotes to 3.7 Myr at high mass [assuming those stars are near-Eddington-limited, where the 9.6*(M/L) term becomes -> 0.3 Myr
 }
@@ -1273,9 +1261,9 @@ double ps_radius_MS_in_solar(double m) {
 #ifdef SINGLE_STAR_FB_SNE_N_EJECTA_QUADRANT
 void single_star_SN_init_directions(void){
     /* routine to initialize the distribution of spawned wind particles during SNe. This is essentially a copy of the function rt_init_intensity_directions() in rt_utilities.c */
-    int n_polar = SINGLE_STAR_FB_SNE_N_EJECTA_QUADRANT;
-    if(n_polar < 1) {printf("Number of SN ejecta particles is invalid (<1). Terminating.\n"); endrun(53463431); return;} // soft-stop + return: skip the invalid mu[n_polar] VLA (n_polar<1 is stack-UB) below
-    double mu[n_polar]; int i,j,k,l,n=0,n_oct=n_polar*(n_polar+1)/2;
+    constexpr int n_polar = SINGLE_STAR_FB_SNE_N_EJECTA_QUADRANT, n_oct = n_polar*(n_polar+1)/2;
+    static_assert(n_polar >= 1, "SINGLE_STAR_FB_SNE_N_EJECTA_QUADRANT must be at least 1");
+    double mu[n_polar]; int i,j,k,l,n=0;
     double SN_Ejecta_Direction_tmp[n_oct][3];
     for(j=0;j<n_polar;j++) {mu[j] = sqrt( (j + 1./6.) / (n_polar - 1./2.) );}
     for(i=0;i<n_polar;i++)

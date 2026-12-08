@@ -1,5 +1,5 @@
 /* mesh/ghost_writeback_ops.h — physics-facing manifest macros for the
- * ghost-writeback scaffold (mesh/ghost_writeback.{h,cc}, Pass B.iv).
+ * ghost-writeback scaffold (mesh/ghost_writeback.{h,cc}).
  *
  * The science-author surface is the manifest itself:
  *
@@ -18,13 +18,14 @@
  * call ghost_writeback_begin_bundle / _end_bundle with this pointer.
  *
  * Operations available:
- *   GHOST_WRITEBACK_PARTICLE_MIN(field)         home P[j].field = min(home, ghost)        [B.iv]
- *   GHOST_WRITEBACK_PARTICLE_MAX(field)         home P[j].field = max(home, ghost)        [3d.1]
- *   GHOST_WRITEBACK_GAS_ADD(field)              snapshot-diff additive on CellP[j].field  [3d.1]
- *   GHOST_WRITEBACK_PARTICLE_ADD(field)         snapshot-diff additive on P[j].field      [3e.2]
- *   GHOST_WRITEBACK_PARTICLE_ADD_ARRAY(f, N)    snapshot-diff additive on P[j].field[N]   [3e.2]
- *   GHOST_WRITEBACK_PARTICLE_ADD_VEC3(field)    snapshot-diff additive on P[j].field (Vec3<T>) [3e.2]
- *   GHOST_WRITEBACK_GAS_MAX(field)              home CellP[j].field = max(home, ghost)    [3e.2]
+ *   GHOST_WRITEBACK_PARTICLE_MIN(field)         home P[j].field = min(home, ghost)
+ *   GHOST_WRITEBACK_PARTICLE_MAX(field)         home P[j].field = max(home, ghost)
+ *   GHOST_WRITEBACK_PARTICLE_MUL(field)         snapshot-ratio multiplicative on P[j].field (home *= ghost/snap)
+ *   GHOST_WRITEBACK_GAS_ADD(field)              snapshot-diff additive on CellP[j].field
+ *   GHOST_WRITEBACK_PARTICLE_ADD(field)         snapshot-diff additive on P[j].field
+ *   GHOST_WRITEBACK_PARTICLE_ADD_ARRAY(f, N)    snapshot-diff additive on P[j].field[N]
+ *   GHOST_WRITEBACK_PARTICLE_ADD_VEC3(field)    snapshot-diff additive on P[j].field (Vec3<T>)
+ *   GHOST_WRITEBACK_GAS_MAX(field)              home CellP[j].field = max(home, ghost)
  *   GHOST_WRITEBACK_GAS_ADD_VEC3(field)         snapshot-diff additive on CellP[j].field (Vec3<T>) [radfb_local]
  *   GHOST_WRITEBACK_GAS_ADD_ARRAY(f, N)         snapshot-diff additive on CellP[j].field[N]        [rt_source_injection]
  *   GHOST_WRITEBACK_GAS_ADD_2D(f, N1, N2)       snapshot-diff additive on CellP[j].field[N1][N2]   [rt_source_injection]
@@ -36,7 +37,7 @@
  *            (value > home) — NaN-safe (NaN never overwrites finite home,
  *            finite never overwrites a sticky-NaN home).
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef GHOST_WRITEBACK_OPS_H
 #define GHOST_WRITEBACK_OPS_H
@@ -52,6 +53,14 @@
  * here. Physics authors do not reference gw_detail directly.
  * ========================================================================== */
 namespace gw_detail {
+
+/* Structural wakeup-field detector (keyed on the FIELD member pointer, never a
+ * loop name): true ONLY for &particle_data::wakeup. Lets ParticleMaxOp preserve
+ * the process_wake_ups dirty-sidecar superset invariant when a home-rank wakeup
+ * arrives via ghost writeback, with zero cost / no instantiation for every other
+ * MAX field (the `if constexpr` false branch is discarded). */
+constexpr bool gw_is_wakeup_member(decltype(particle_data::wakeup) particle_data::* m) { return m == &particle_data::wakeup; }
+template <typename MP> constexpr bool gw_is_wakeup_member(MP) { return false; }
 
 /* ParticleMinOp<FieldT, MemPtr> — generic min-reduce reverse-comm for any
  * scalar field on particle_data.
@@ -133,8 +142,21 @@ const ghost_writeback_callback ParticleMinOp<FieldT, MemPtr>::callback = {
 };
 
 /* ParticleMaxOp — symmetric MAX variant of ParticleMinOp. Home keeps the
- * larger of (home, ghost) per delta record. Used by sink_feed for
- * P[j].SwallowID (D1/S-SYNC max-ID-wins tiebreak across ranks). */
+ * larger of (home, ghost) per delta record. Used by sink_feed for P[j].SwallowID: when two sinks on
+ * different ranks claim the same cell, the larger claim token wins.
+ *
+ * What that field holds is a TRANSIENT OWNERSHIP KEY, not an identity -- see gizmo_claim_token.
+ * It is exact and unique for a given particle layout, which is the property the claim protocol needs
+ * (the swallow pass matches it for equality against the sink that wrote it), and it is nonzero, so 0
+ * still means unclaimed.
+ *
+ * Which of two competing sinks wins is deliberately ARBITRARY -- the physics does not specify a
+ * winner, only that exactly one claimant survives. Note what kind of arbitrary it is: the token
+ * packs the owning rank above the slot, so MAX resolves contention rank-major, and the winner
+ * therefore moves with the rank count and with each decomposition. The identifier it replaced was
+ * decomposition-invariant but could not select at all once identifiers repeated, which is why it
+ * was replaced. Anything wanting a decomposition-invariant winner would have to give up the
+ * exactness, and no physics asks for one. */
 template <typename FieldT, FieldT particle_data::*MemPtr>
 struct ParticleMaxOp {
     static_assert(std::is_arithmetic<FieldT>::value || std::is_integral<FieldT>::value,
@@ -181,6 +203,15 @@ struct ParticleMaxOp {
         if (d->value > P[d->home_index].*MemPtr) {
             P[d->home_index].*MemPtr = d->value;
         }
+        if constexpr (gw_is_wakeup_member(MemPtr)) {
+            /* field==wakeup: keep the dirty-sidecar superset invariant on a
+             * ghost-received home wakeup, and flag local wakeup work (mirrors
+             * the generator-side need_wakeup signal; harmless if already set). */
+            if (P[d->home_index].wakeup != 0) {
+                if (WakeupDirty) { WakeupDirty[d->home_index] = 1; }
+                NeedToWakeupParticles_local = 1;
+            }
+        }
     }
 
     static void cleanup_fn(void *vctx) {
@@ -205,6 +236,81 @@ const ghost_writeback_callback ParticleMaxOp<FieldT, MemPtr>::callback = {
     & ParticleMaxOp<FieldT, MemPtr>::apply_fn,
     & ParticleMaxOp<FieldT, MemPtr>::cleanup_fn,
     & ParticleMaxOp<FieldT, MemPtr>::s_ctx,
+};
+
+/* ParticleMulOp — snapshot-ratio multiplicative reverse-comm for a scalar field on particle_data whose
+ * kernel updates are products (each event multiplies the field by a factor). Snapshot pre-kernel; pack
+ * the ratio post/snapshot for a ghost whose value changed; home multiplies by it, so the factors from
+ * every rank compose. A ghost whose snapshot is not positive sends nothing: there is no factor to recover
+ * from a zero. Used by grain fragmentation and shattering for P[j].Grain_Size. */
+template <typename FieldT, FieldT particle_data::*MemPtr>
+struct ParticleMulOp {
+    static_assert(std::is_floating_point<FieldT>::value,
+                  "GHOST_WRITEBACK_PARTICLE_MUL requires a floating-point scalar field");
+
+    struct Ctx {
+        FieldT *snap;
+        int     num_ghosts;
+    };
+    static Ctx s_ctx;
+
+    struct Delta {
+        int    home_index;
+        double factor;
+    };
+
+    static void snapshot_fn(void *vctx, int num_ghosts, int num_local) {
+        Ctx *c = static_cast<Ctx*>(vctx);
+        c->num_ghosts = num_ghosts;
+        if (num_ghosts <= 0) { c->snap = nullptr; return; }
+        c->snap = (FieldT*) malloc(num_ghosts * sizeof(FieldT));
+        for (int g = 0; g < num_ghosts; g++) {
+            c->snap[g] = P[num_local + g].*MemPtr;
+        }
+    }
+
+    static int delta_for_ghost_fn(void *vctx, int g, int num_local) {
+        Ctx *c = static_cast<Ctx*>(vctx);
+        if (!c->snap) return 0;
+        return (c->snap[g] > 0 && P[num_local + g].*MemPtr != c->snap[g]) ? 1 : 0;
+    }
+
+    static void pack_fn(void *vctx, int g, int num_local, void *out_delta) {
+        Ctx *c = static_cast<Ctx*>(vctx);
+        Delta *d = static_cast<Delta*>(out_delta);
+        int *home_index = ghost_get_home_index();
+        d->home_index = home_index[g];
+        d->factor     = (double)(P[num_local + g].*MemPtr) / (double)c->snap[g];
+    }
+
+    static void apply_fn(void *vctx, const void *in_delta) {
+        (void)vctx;
+        const Delta *d = static_cast<const Delta*>(in_delta);
+        P[d->home_index].*MemPtr = (FieldT)((double)(P[d->home_index].*MemPtr) * d->factor);
+    }
+
+    static void cleanup_fn(void *vctx) {
+        Ctx *c = static_cast<Ctx*>(vctx);
+        if (c->snap) { free(c->snap); c->snap = nullptr; }
+        c->num_ghosts = 0;
+    }
+
+    static const ghost_writeback_callback callback;
+};
+
+template <typename FieldT, FieldT particle_data::*MemPtr>
+typename ParticleMulOp<FieldT, MemPtr>::Ctx
+ParticleMulOp<FieldT, MemPtr>::s_ctx{nullptr, 0};
+
+template <typename FieldT, FieldT particle_data::*MemPtr>
+const ghost_writeback_callback ParticleMulOp<FieldT, MemPtr>::callback = {
+    sizeof(typename ParticleMulOp<FieldT, MemPtr>::Delta),
+    & ParticleMulOp<FieldT, MemPtr>::snapshot_fn,
+    & ParticleMulOp<FieldT, MemPtr>::delta_for_ghost_fn,
+    & ParticleMulOp<FieldT, MemPtr>::pack_fn,
+    & ParticleMulOp<FieldT, MemPtr>::apply_fn,
+    & ParticleMulOp<FieldT, MemPtr>::cleanup_fn,
+    & ParticleMulOp<FieldT, MemPtr>::s_ctx,
 };
 
 /* GasAddOp — snapshot-diff additive reverse-comm for any arithmetic field
@@ -994,6 +1100,11 @@ template <typename T> struct vec3_elem<Vec3<T>> { using type = T; };
 
 #define GHOST_WRITEBACK_PARTICLE_MAX(field)                                   \
     & ::gw_detail::ParticleMaxOp<                                             \
+        decltype(particle_data::field), &particle_data::field                 \
+      >::callback,
+
+#define GHOST_WRITEBACK_PARTICLE_MUL(field)                                   \
+    & ::gw_detail::ParticleMulOp<                                             \
         decltype(particle_data::field), &particle_data::field                 \
       >::callback,
 

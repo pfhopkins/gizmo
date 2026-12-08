@@ -6,14 +6,12 @@
  * Device-callable hooks (pair_kernel, zero_accum, load_active, load_neighbor)
  * live in grain_physics_loop.h so the runner instantiates them from GPU TUs.
  * This file owns: is_active, search_radius, populate_call_scalars,
- * apply_active_writeback, merge_accum, compare_accum, set_oracle_brute_pass,
- * ghost_writeback_begin/end (GrainBackrxSpec), and the two toplevels.
+ * apply_active_writeback, merge_accum, ghost_writeback_begin/end
+ * (GrainBackrxSpec), and the two toplevels.
  *
  * Replaces grain_backrx_evaluate_gpu + ghost_writeback_{zero_,}grainbackrx
  * and interpolate_fluxes_opacities_gasgrains_evaluate_gpu from
  * solids/grain_physics_gpu.cc (retired in the cleanup commit).
- *
- * See OPEN_3d_grain_physics_design.md.
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
@@ -35,21 +33,6 @@
 #include "../mesh/ghost_writeback_ops.h"   /* GHOST_WRITEBACK_BUNDLE_* manifest macros — explicit include, not pulled transitively (matches thermal_fb_loop.cc) */
 
 #ifdef DO_FLUID_ALTSPECIES_DRAG_CALCULATION
-
-/* ============================================================================
- * Finite-aware relative-error helper for compare_accum.
- * Same pattern as difffilter_loop.cc / dm_fuzzy_loop.cc.
- * ========================================================================== */
-namespace {
-inline bool nlr_is_finite(double x) { return (x == x) && (x - x == 0.0); }
-
-inline double nlr_rel_update(double max_rel, double a, double b) {
-    if(!nlr_is_finite(a) || !nlr_is_finite(b)) return 1e30;
-    const double denom = std::fmax(1.0, std::fmax(std::fabs(a), std::fabs(b)));
-    const double rel   = std::fabs(a - b) / denom;
-    return (rel > max_rel) ? rel : max_rel;
-}
-} /* anonymous namespace */
 
 
 /* ============================================================================
@@ -83,23 +66,6 @@ void GrainBackrxSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
                                              const AccumData& /*accum*/)
 {}
 
-void GrainBackrxSpec::merge_accum(AccumData& /*local_accum*/,
-                                  const AccumData& /*peer_accum*/)
-{}
-
-/* AccumData is empty; oracle compare trivially passes. */
-double GrainBackrxSpec::compare_accum(const AccumData& /*local*/,
-                                      const AccumData& /*oracle*/)
-{
-    return 0.0;
-}
-
-/* Propagate oracle flag to DeviceContext so load_neighbor can carry it into
- * NeighborData and pair_kernel can suppress j-writes during the brute pass. */
-void GrainBackrxSpec::set_oracle_brute_pass(DeviceContext& ctx, bool on)
-{
-    ctx.oracle_dry_run = on;
-}
 
 /* Ghost-writeback bundle for GrainBackrxSpec.
  *
@@ -143,7 +109,7 @@ void GrainBackrxSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
 /* Toplevel: grain_backrx_calc — replaces grain_backrx_evaluate_gpu +
  * ghost_writeback_{zero_,}grainbackrx.
  *
- * Hard invariant (codex-locked): active gas Grain_AccelTimeMin is reset to
+ * Hard invariant: active gas Grain_AccelTimeMin is reset to
  * MAX_REAL_NUMBER in apply_grain_dragforce() BEFORE this call. PARTICLE_MIN
  * only reduces the field; stale low values would permanently collapse gas
  * timesteps. This reset lives in grain_physics.cc, not here. */
@@ -152,14 +118,14 @@ void grain_backrx_calc(void)
     PRINT_STATUS(" ..assigning grain back-reaction to gas [runner]");
 
     /* Build the active-grain list via the engine helper (filters by
-     * GrainBackrxSpec::is_active, MPI_Allreduce-gates on the global count).
+     * GrainBackrxSpec::is_active; returns false when no rank has an active grain).
      * Without this the runner sees num_active=0 and does nothing. */
     int *active_list = nullptr;
-    int  num_active = 0, num_global_active = 0;
+    int  num_active = 0;
     if(!nlr_build_active_list(GrainBackrxSpec::is_active,
-                               &active_list, &num_active, &num_global_active,
+                               &active_list, &num_active,
                                "grain_backrx_active_list")) {
-        CPU_Step[CPU_DRAGFORCE] += measure_time();
+        cpu_charge(CPU_DRAGFORCE, measure_time());
         return;
     }
 
@@ -169,7 +135,7 @@ void grain_backrx_calc(void)
     run_neighbor_loop<GrainBackrxSpec>(args);
 
     nlr_free_active_list(active_list);
-    CPU_Step[CPU_DRAGFORCE] += measure_time();
+    cpu_charge(CPU_DRAGFORCE, measure_time());
 }
 
 #endif /* GRAIN_BACKREACTION */
@@ -219,43 +185,6 @@ void GrainRTGasSpec::apply_active_writeback(const neighbor_loop_args& args,
 #endif
 }
 
-void GrainRTGasSpec::merge_accum(AccumData& local_accum, const AccumData& peer_accum)
-{
-    local_accum.InterpolatedGeometricDustCrossSection +=
-        peer_accum.InterpolatedGeometricDustCrossSection;
-    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
-        local_accum.Interpolated_Opacity[k] += peer_accum.Interpolated_Opacity[k];
-    }
-#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 8)
-    for(int k = 0; k < 3; k++) {
-        local_accum.J_dust_contribution[k] += peer_accum.J_dust_contribution[k];
-    }
-#endif
-}
-
-double GrainRTGasSpec::compare_accum(const AccumData& local, const AccumData& oracle)
-{
-    double max_rel = 0.0;
-    max_rel = nlr_rel_update(max_rel,
-                             (double)local.InterpolatedGeometricDustCrossSection,
-                             (double)oracle.InterpolatedGeometricDustCrossSection);
-    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
-        max_rel = nlr_rel_update(max_rel,
-                                 (double)local.Interpolated_Opacity[k],
-                                 (double)oracle.Interpolated_Opacity[k]);
-    }
-#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 8)
-    for(int k = 0; k < 3; k++) {
-        max_rel = nlr_rel_update(max_rel,
-                                 (double)local.J_dust_contribution[k],
-                                 (double)oracle.J_dust_contribution[k]);
-    }
-#endif
-    return max_rel;
-}
-
-void GrainRTGasSpec::set_oracle_brute_pass(DeviceContext& /*ctx*/, bool /*on*/) {}
-
 
 /* ============================================================================
  * GrainRTGrainSpec host hooks.
@@ -290,32 +219,11 @@ void GrainRTGrainSpec::apply_active_writeback(const neighbor_loop_args& args,
     args.P[i].GravAccel += accum.Interpolated_Radiation_Acceleration / All.cf_a2inv;
 }
 
-void GrainRTGrainSpec::merge_accum(AccumData& local_accum, const AccumData& peer_accum)
-{
-    for(int k = 0; k < 3; k++) {
-        local_accum.Interpolated_Radiation_Acceleration[k] +=
-            peer_accum.Interpolated_Radiation_Acceleration[k];
-    }
-}
-
-double GrainRTGrainSpec::compare_accum(const AccumData& local, const AccumData& oracle)
-{
-    double max_rel = 0.0;
-    for(int k = 0; k < 3; k++) {
-        max_rel = nlr_rel_update(max_rel,
-                                 (double)local.Interpolated_Radiation_Acceleration[k],
-                                 (double)oracle.Interpolated_Radiation_Acceleration[k]);
-    }
-    return max_rel;
-}
-
-void GrainRTGrainSpec::set_oracle_brute_pass(DeviceContext& /*ctx*/, bool /*on*/) {}
-
 
 /* ============================================================================
  * grain_rt_opacity_calc — toplevel for both RT Specs.
  *
- * Hard invariant (codex-locked): under MHD_BATTERY_MECHANISMS & 8, active gas
+ * Hard invariant: under MHD_BATTERY_MECHANISMS & 8, active gas
  * CellP[i].J_dust_cell is zeroed here before run_neighbor_loop<GrainRTGasSpec>.
  * GrainRTGasSpec::apply_active_writeback uses += so without this pre-zero the
  * field would accumulate stale values from previous steps.
@@ -340,9 +248,9 @@ void grain_rt_opacity_calc(void)
             }
         }
         int *active_list = nullptr;
-        int  num_active = 0, num_global_active = 0;
+        int  num_active = 0;
         if(nlr_build_active_list(GrainRTGasSpec::is_active,
-                                  &active_list, &num_active, &num_global_active,
+                                  &active_list, &num_active,
                                   "grain_rt_gas_active_list")) {
             neighbor_loop_args args = nlr_default_args();
             args.active_list = active_list;
@@ -355,9 +263,9 @@ void grain_rt_opacity_calc(void)
     /* Direction 2: grain sources → gas neighbors (radiation acceleration). */
     {
         int *active_list = nullptr;
-        int  num_active = 0, num_global_active = 0;
+        int  num_active = 0;
         if(nlr_build_active_list(GrainRTGrainSpec::is_active,
-                                  &active_list, &num_active, &num_global_active,
+                                  &active_list, &num_active,
                                   "grain_rt_grain_active_list")) {
             neighbor_loop_args args = nlr_default_args();
             args.active_list = active_list;
@@ -367,7 +275,7 @@ void grain_rt_opacity_calc(void)
         }
     }
 
-    CPU_Step[CPU_DRAGFORCE] += measure_time();
+    cpu_charge(CPU_DRAGFORCE, measure_time());
 }
 
 #endif /* RT_OPACITY_FROM_EXPLICIT_GRAINS */

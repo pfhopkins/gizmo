@@ -1,5 +1,5 @@
 /* mechanical_fb_functions.h — GPU-callable structs + per-pair kernel body
- * for the mechanical_fb default-scheme GPU port (B8).
+ * for the mechanical_fb default-scheme GPU port.
  *
  * Covers all 6 modes (-2, -1, 0, 1, 2, 3) of addFB_evaluate default scheme
  * INCLUDING cosmic-ray injection (CR_DYNAMICAL_INJECTION_IN_SNE +
@@ -24,7 +24,7 @@
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"  /* KOKKOS_INLINE CR helpers */
 #endif
 #if defined(GALSF_ISMDUSTCHEM_MODEL)
-#include "../solids/ism_dust_chemistry_functions.h"  /* KOKKOS_INLINE ISMDustChem_Return_Mass_Where_Dust_Shocked (Phase D 2026-05-21 #20011-D fix) */
+#include "../solids/ism_dust_chemistry_functions.h"  /* KOKKOS_INLINE ISMDustChem_Return_Mass_Where_Dust_Shocked */
 #endif
 
 #ifdef GALSF_FB_MECHANICAL
@@ -34,8 +34,8 @@
 /* Cosmology + unit-factor + CR-rigidity scalars for mechfb kernel helpers.
  * Built host-side once per call via mechfb_fill_call_scalars (mechfb_loop.cc);
  * threaded into mechanical_fb_per_source_setup, mechanical_fb_pair_kernel, and
- * inject_cosmic_rays_into_delta so no helper reads bare All.* (codex r6 fix:
- * feedback_all_dev_trap_host_side.md — a per-TU All_dev mirror is unreliable). */
+ * inject_cosmic_rays_into_delta so no helper reads bare All.* directly
+ * (a per-TU All_dev mirror is unreliable). */
 struct MechFBCallScalars {
     NlrCommonScalars common;            /* cf_atime, cf_a2inv, cf_a3inv, … */
     double unit_length_in_kpc;
@@ -51,8 +51,7 @@ struct MechFBCallScalars {
      * CR_DYNAMICAL_INJECTION_IN_SNE is defined whenever COSMIC_RAY_FLUID OR
      * COSMIC_RAY_SUBGRID_LEBRON is, and the upstream field is in the same
      * gate — the mirror must match (not be narrowed to COSMIC_RAY_FLUID only)
-     * or the LEBRON-subgrid + FIRE_BHS path fails to compile (Phase D
-     * 2026-05-21). */
+     * or the LEBRON-subgrid + FIRE_BHS path fails to compile. */
     double CosmicRay_SNeFraction;
 #endif
 #if defined(COSMIC_RAY_FLUID) && defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(CRFLUID_EVOLVE_SPECTRUM)
@@ -60,9 +59,12 @@ struct MechFBCallScalars {
     double CR_global_max_rigidity_in_bin   [N_CR_PARTICLE_BINS];
     double CR_global_rigidity_at_bin_center[N_CR_PARTICLE_BINS];
 #endif
+#ifdef SINK_WIND_SPAWN
+    MyIDType SpawnedWindCellID;         /* mirrors All.SpawnedWindCellID */
+#endif
 };
 
-/* Ownership-split j-side write target + oracle gate (Phase 4 / Wave 3 / 3e.1).
+/* Ownership-split j-side write target.
  *
  * Picks the per-gas delta buffer for j-side atomic writes from inside the
  * pair kernel. P[] layout convention used here:
@@ -73,17 +75,14 @@ struct MechFBCallScalars {
  *   - num_local_gas       = N_gas      (local gas count this rank)
  *   - num_local_particles = NumPart    (= ghost_get_num_local() pre-import)
  *
- * MILESTONE 3.5 FIX: previously this helper used `j < num_local_gas` to
+ * Note: previously this helper used `j < num_local_gas` to
  * route home vs ghost, which silently corrupted memory whenever
  * NumPart > N_gas (any sim with non-gas particles) because imported ghosts
  * land at indices >= NumPart, NOT >= N_gas. The middle range [N_gas, NumPart)
  * is local non-gas — gas-only neighbor mask in load_neighbor should filter
  * these out before we ever reach the kernel; defensive abort if we don't.
  *
- * Returns the per-pair MechFBGasDelta target for atomic accumulation; the
- * j-side oracle gate (`if (oracle_dry_run) return;`) is applied SEPARATELY
- * by the kernel BEFORE calling this helper or any atomic_add. The helper
- * does not branch on oracle, and is safe to call after the gate.
+ * Returns the per-pair MechFBGasDelta target for atomic accumulation.
  *
  * Historical note: the retired legacy evaluator passed
  * num_local_gas = num_local_particles = num_all and ghost_gas_delta=nullptr,
@@ -161,7 +160,7 @@ struct MechFBSourceMode
 
 
 #if defined(COSMIC_RAY_FLUID) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
-/* Phase 2 kernel-callable CR injection: writes per-bin CR energy / number / direction
+/* Kernel-callable CR injection: writes per-bin CR energy / number / direction
  * deltas into MechFBGasDelta via Kokkos atomics instead of CellP directly.
  * Host scatter (in verify_and_assign_local_mechfb_integrals) normalizes direction and
  * applies to CellP[].CosmicRayEnergy/Pred/Number/Flux/FluxPred. */
@@ -170,7 +169,7 @@ static void inject_cosmic_rays_into_delta(
     double CR_energy_to_inject, double injection_velocity, int source_type,
     int target, const double *dir,
     struct particle_data *P_arr, struct gas_cell_data *cell,
-    /* Codex r6 fix: threaded per-call scalars; replaces bare-All reads of
+    /* Threaded per-call scalars; replaces bare-All reads of
      * CR_global_min/max/center rigidity arrays inside this body. */
     const struct MechFBCallScalars& scalars,
     int num_local_gas,
@@ -221,8 +220,8 @@ static void inject_cosmic_rays_into_delta(
 #endif /* COSMIC_RAY_FLUID && GALSF_FB_FIRE_STELLAREVOLUTION */
 
 
-/* Host-side helpers for the MechFBSpec runner-port (Phase 4 / Wave 3 / 3e.1
- * milestone 3). Defined in galaxy_sf/mechfb_loop.cc (single source of truth;
+/* Host-side helpers for the MechFBSpec runner-port.
+ * Defined in galaxy_sf/mechfb_loop.cc (single source of truth;
  * originally shared with the now-retired legacy mechanical_fb_gpu.cc
  * evaluator). All read host P only — no All.* access from these helpers. */
 void mech_fb_local_fill(int i, int loop_iteration,
@@ -277,7 +276,7 @@ static void mechanical_fb_per_source_setup(
     double wk_dummy = 0;
     kernel_main(0.0, 1.0, 1.0, &m.kernel_zero, &wk_dummy, -1);
     kernel_hinv((double)local.KernelRadius, &m.hinv, &m.hinv3, &m.hinv4);
-    /* Codex r6 fix: replace bare-All reads (All.cf_atime / All.cf_a3inv) and
+    /* Replace bare-All reads (All.cf_atime / All.cf_a3inv) and
      * macro reads (UNIT_*_IN_*) with threaded scalars. */
     double unitlength_in_kpc = scalars.unit_length_in_kpc * scalars.common.cf_atime;
     m.density_to_n = scalars.common.cf_a3inv * scalars.unit_density_in_NHcgs;
@@ -322,7 +321,7 @@ static void mechanical_fb_per_source_setup(
 #if defined(CR_DYNAMICAL_INJECTION_IN_SNE)
     /* Mirror CPU lines 548-555 in mechanical_fb.cc: compute CR energy budget
      * for this source at current velocity, subtracting it from the ejecta KE.
-     * Codex r6: All.CosmicRay_SNeFraction and UNIT_VEL_IN_KMS routed through
+     * All.CosmicRay_SNeFraction and UNIT_VEL_IN_KMS routed through
      * scalars (precomputed in populate_call_scalars). */
     m.CR_energy_to_inject = 0;
     if(v_ejecta_eff_init > 1000.0 / scalars.unit_vel_in_kms)
@@ -351,12 +350,12 @@ static void mechanical_fb_pair_kernel(
     int j,
     struct particle_data *P,
     struct gas_cell_data *CellP,
-    /* Threaded per-call scalars (codex r6 fix): cosmology factors,
+    /* Threaded per-call scalars: cosmology factors,
      * SolarAbundances[0], unit conversions, CR rigidity arrays. Replaces
      * bare All.* reads inside this body. Caller (runner-port pair_kernel)
      * builds it host-side via populate_call_scalars. */
     const struct MechFBCallScalars& scalars,
-    /* j-side ownership-split write target (Phase 4 / Wave 3 / 3e.1, milestone 3.5).
+    /* j-side ownership-split write target.
      * Three-way index split via mechfb_target_gas_delta (see helper above):
      *   home_gas_delta       : local gas range [0, num_local_gas)
      *   ghost_gas_delta      : imported-ghost range [num_local_particles, ...);
@@ -365,20 +364,23 @@ static void mechanical_fb_pair_kernel(
      *                          (legacy passes num_local_gas = num_local_particles
      *                          = num_all, so j < num_local_gas always holds).
      *   middle gap            : local non-gas range, gas-only mask should filter
-     *                          out, defensive abort if not.
-     * oracle_dry_run : if true, i-side accum (myout.*) still completes but
-     *                  every j-side atomic_add is suppressed (oracle brute-pass). */
+     *                          out, defensive abort if not. */
     struct MechFBGasDelta *home_gas_delta,
     struct MechFBGasDelta *ghost_gas_delta,
     int  num_local_gas,
     int  num_local_particles,
-    bool oracle_dry_run,
     const Vec3<double>& dp,  /* = local.Pos - P[j].Pos, nearest_xyz-corrected */
     double r2,
-    struct MechFBOut& myout)
+    struct MechFBOut& myout,
+    int *d_touched_local_gas = nullptr,
+    int *d_n_touched_local_gas = nullptr,
+    int  touched_local_gas_cap = 0)
 {
     const bool is_ghost = (j >= num_local_particles);
     if(P[j].Type != 0) return;
+#ifdef SINK_WIND_SPAWN
+    if(P[j].ID == scalars.SpawnedWindCellID) return; /* don't couple feedback onto sink-spawned jet cells */
+#endif
     double Mass_j = P[j].Mass;
     if(Mass_j <= 0) return;
     if(r2 <= 0) return;
@@ -508,24 +510,27 @@ static void mechanical_fb_pair_kernel(
     }
     rho_j *= 1 + dM_ejecta_in / Mass_j;
     Mass_j += dM_ejecta_in;
+    InternalEnergy_j *= Mass_j_0 / Mass_j; /* the ejecta bring no thermal energy of their own beyond what is coupled below: the cell's specific energy is shared over the added mass */
     myout.M_coupled += (MyFloat)dM_ejecta_in;
 
 #ifdef METALS
     {
-        int kmax_std = NUM_METAL_SPECIES;
-#if defined(NUM_AGE_TRACERS)
-        kmax_std = NUM_METAL_SPECIES - NUM_AGE_TRACERS;
-#endif
-        for(int k = 0; k < kmax_std; k++) {
+        /* the enrichment-age tracers occupy [AGE_TRACER_OFFSET, AGE_TRACER_OFFSET+NUM_AGE_TRACERS) and are coupled
+           separately below; every other species (including tracers and scalars stored after them) mixes normally */
+        const int k_age_begin = AGE_TRACER_OFFSET, k_age_end = AGE_TRACER_OFFSET + NUM_AGE_TRACERS;
+        for(int k = 0; k < k_age_begin; k++) {
+            Metallicity_j[k] = (1 - massratio_ejecta) * Metallicity_j[k] + massratio_ejecta * (double)local.yields[k];
+        }
+        for(int k = k_age_end; k < NUM_METAL_SPECIES; k++) {
             Metallicity_j[k] = (1 - massratio_ejecta) * Metallicity_j[k] + massratio_ejecta * (double)local.yields[k];
         }
 #ifdef GALSF_FB_FIRE_AGE_TRACERS
         if(loop_iteration == 3) {
-            for(int k = NUM_METAL_SPECIES - NUM_AGE_TRACERS; k < NUM_METAL_SPECIES; k++) {
+            for(int k = k_age_begin; k < k_age_end; k++) {
                 Metallicity_j[k] += pnorm * (double)local.yields[k] / Mass_j;
             }
         } else {
-            for(int k = NUM_METAL_SPECIES - NUM_AGE_TRACERS; k < NUM_METAL_SPECIES; k++) {
+            for(int k = k_age_begin; k < k_age_end; k++) {
                 Metallicity_j[k] = (1 - massratio_ejecta) * Metallicity_j[k] + massratio_ejecta * (double)local.yields[k];
             }
         }
@@ -545,21 +550,18 @@ static void mechanical_fb_pair_kernel(
     if(couple_anything_but_scalar_mass_and_metals)
     {
 #if defined(COSMIC_RAY_FLUID) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
-        /* Phase 2: CR injection via delta struct (host scatter applies in
-         * verify_and_assign_local_mechfb_integrals). j-side oracle gate
-         * applied externally below; suppress CR atomics when oracle is on. */
-        if (!oracle_dry_run) {
-            double crdir[3] = { -dp[0] / r, -dp[1] / r, -dp[2] / r };
+        /* CR injection via delta struct (host scatter applies in
+         * verify_and_assign_local_mechfb_integrals). */
+        double crdir[3] = { -dp[0] / r, -dp[1] / r, -dp[2] / r };
 #if defined(CR_DYNAMICAL_INJECTION_IN_SNE)
-            double cr_to_inject = pnorm * m.CR_energy_to_inject;
+        double cr_to_inject = pnorm * m.CR_energy_to_inject;
 #else
-            double cr_to_inject = 0;
+        double cr_to_inject = 0;
 #endif
-            inject_cosmic_rays_into_delta(cr_to_inject, (double)local.SNe_v_ejecta, loop_iteration,
-                                           j, crdir, P, CellP, scalars,
-                                           num_local_gas, num_local_particles,
-                                           home_gas_delta, ghost_gas_delta);
-        }
+        inject_cosmic_rays_into_delta(cr_to_inject, (double)local.SNe_v_ejecta, loop_iteration,
+                                       j, crdir, P, CellP, scalars,
+                                       num_local_gas, num_local_particles,
+                                       home_gas_delta, ghost_gas_delta);
 #endif
         double mom_prefactor = scalars.common.cf_atime * m.momentum_to_couple_term_units / Mass_j;
         if(mom_prefactor > 0) {
@@ -578,38 +580,34 @@ static void mechanical_fb_pair_kernel(
         if(d_Egy_internal > 0) InternalEnergy_j += d_Egy_internal;
     }
 
-    /* J-side oracle gate (Phase 4 / Wave 3 / 3e.1): i-side accum (myout.*)
-     * above always completes for both production + oracle passes; j-side
-     * atomic writes below are suppressed during the oracle brute pass so
-     * the oracle's separate per-active AccumData buffer isn't contaminated
-     * by writes to the production gas_delta. The CR injection branch above
-     * has its own `if (!oracle_dry_run)` gate (CR helper takes home/ghost). */
-    if (!oracle_dry_run) {
-        /* atomic accumulation into the per-gas delta struct */
-        struct MechFBGasDelta *gd =
-            mechfb_target_gas_delta(j, num_local_gas, num_local_particles,
-                                    home_gas_delta, ghost_gas_delta);
-        Kokkos::atomic_add(&gd->N_injected, 1);
-        /* Track max wakeup_val across all source events into this receiver,
-         * for the host-side direct-dU branch in mechanical_fb.cc to apply as
-         * P[j].wakeup = max(P[j].wakeup, max_source_wakeup). Standard hydro-
-         * convention encoding: wakeup_val = source.TimeBin + 1. */
-        Kokkos::atomic_max(&gd->max_source_wakeup, (int)local.TimeBin + 1);
-        Kokkos::atomic_add(&gd->m_injected, Mass_j - Mass_j_0);
-        Kokkos::atomic_add(&gd->TE_injected, Mass_j * InternalEnergy_j - Mass_j_0 * InternalEnergy_j_0);
-        Kokkos::atomic_add(&gd->KE_injected, KE_final - KE_initial);
-#ifdef METALS
-        for(int k = 0; k < NUM_METAL_SPECIES; k++) {
-            Kokkos::atomic_add(&gd->Z_injected[k], Mass_j * Metallicity_j[k] - Mass_j_0 * Metallicity_j_0[k]);
-        }
-#endif
-        for(int k = 0; k < 3; k++) {
-            Kokkos::atomic_add(&gd->p_injected[k], (Mass_j * Vel_j[k] - Mass_j_0 * Vel_j_0[k]) / scalars.common.cf_atime);
-        }
-#if defined(GALSF_ISMDUSTCHEM_MODEL)
-        Kokkos::atomic_add(&gd->Mass_Where_Dust_Shocked, Mass_Where_Dust_Shocked_pair);
-#endif
+    /* atomic accumulation into the per-gas delta struct */
+    struct MechFBGasDelta *gd =
+        mechfb_target_gas_delta(j, num_local_gas, num_local_particles,
+                                home_gas_delta, ghost_gas_delta);
+    const int prev_n = Kokkos::atomic_fetch_add(&gd->N_injected, 1);
+    if(prev_n == 0 && j < num_local_gas && d_touched_local_gas != nullptr && d_n_touched_local_gas != nullptr) {
+        const int slot = Kokkos::atomic_fetch_add(d_n_touched_local_gas, 1);
+        if(slot < touched_local_gas_cap) { d_touched_local_gas[slot] = j; }
     }
+    /* Track max wakeup_val across all source events into this receiver,
+     * for the host-side direct-dU branch in mechanical_fb.cc to apply as
+     * P[j].wakeup = max(P[j].wakeup, max_source_wakeup). Encoding:
+     * wakeup_val = wakeup_flag_from_timebin(source.TimeBin). */
+    Kokkos::atomic_max(&gd->max_source_wakeup, wakeup_flag_from_timebin(local.TimeBin));
+    Kokkos::atomic_add(&gd->m_injected, Mass_j - Mass_j_0);
+    Kokkos::atomic_add(&gd->TE_injected, Mass_j * InternalEnergy_j - Mass_j_0 * InternalEnergy_j_0);
+    Kokkos::atomic_add(&gd->KE_injected, KE_final - KE_initial);
+#ifdef METALS
+    for(int k = 0; k < NUM_METAL_SPECIES; k++) {
+        Kokkos::atomic_add(&gd->Z_injected[k], Mass_j * Metallicity_j[k] - Mass_j_0 * Metallicity_j_0[k]);
+    }
+#endif
+    for(int k = 0; k < 3; k++) {
+        Kokkos::atomic_add(&gd->p_injected[k], (Mass_j * Vel_j[k] - Mass_j_0 * Vel_j_0[k]) / scalars.common.cf_atime);
+    }
+#if defined(GALSF_ISMDUSTCHEM_MODEL)
+    Kokkos::atomic_add(&gd->Mass_Where_Dust_Shocked, Mass_Where_Dust_Shocked_pair);
+#endif
 }
 
 #endif /* GALSF_FB_MECHANICAL */

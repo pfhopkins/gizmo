@@ -14,16 +14,14 @@
 %   MAGNETIC
 %   MHD_BATTERY_MECHANISMS=1
 %   SELFGRAVITY_OFF
-%   GIZMO_USE_NEIGHBOR_LIST_FOR_DENSITY
 %
 InitCondFile                       biermann_growth_ics
 OutputDir                          output
-TimeMax                            0.01
+TimeMax                            0.002
 BoxSize                            1
-TimeBetSnapshot                    0.001
+TimeBetSnapshot                    0.0002
 MaxSizeTimestep                    0.001
 DesNumNgb                          20
-MaxMemSize                         1000
 ErrTolIntAccuracy                  0.01
 CourantFac                         0.2
 MaxRMSDisplacementFac              0.1

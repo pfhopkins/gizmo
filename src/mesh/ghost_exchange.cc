@@ -11,7 +11,7 @@
  *
  *  This file was written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  *
- *  KNOWN LIMITATIONS (Phase 0 — to be optimized):
+ *  KNOWN LIMITATIONS (to be optimized):
  *  - Sends full P[i]/CellP[i] structs per ghost (~2-5 KB/particle). Should use compact
  *    struct with only fields needed by the active kernel set (~200 bytes).
  *  - O(NTopleaves^2) overlap check between local and remote leaves. Should use spatial
@@ -28,22 +28,31 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
+#include <stdint.h>
 #include <vector>
+#include <algorithm>
 #include "../declarations/allvars.h"
 #include "../declarations/lifecycle_counters.h"
 #include "../core/proto.h"
 #include "../system/mpi_alltoallv_typed.h"
-#include "../core/step_phases.h"   /* gizmo_verbose_diag() */
-#include "gpu_neighbor_list.h" /* gpu_compact_xyzh_mark_h_dirty_range */
-#include "sfc_tiles.h"           /* build_sfc_tiles, build_tile_bvh, sfc_tile_t, tile_bvh_node_t */
+#include "gpu_neighbor_list.h" /* gpu_sidx_ghost_pool_cleanup */
+#include "sfc_tiles.h"           /* build_sfc_supply_pool, sfc_tile_t, tile_bvh_node_t */
 #include "neighbor_list.h"       /* NGB_SEARCH_ONEWAY, NGB_SEARCH_SYMMETRIC */
+#include "ghost_exchange_functions.h" /* gx_pair_accept_wrap_and_test: shared accept, wraps via the canonical macros */
+#include "ghost_writeback.h"     /* ghost_get_num_local (bounded fine-tree walk) */
 #include "ghost_exchange_spec.h"
+#include "mode_b_local_walker.h"
+#include "source_reach_map.h"   /* demand gate: a flood seen here requests the map */
+#ifdef _OPENMP
+#include <omp.h>                 /* threaded sender export + receiver walk below */
+#endif
 
 /*
  * ============================================================================
  * COMPACT GHOST STRUCT FIELD REQUIREMENTS (for future optimization)
  *
- * Phase 0 sends full P[i] + CellP[i] structs. When optimizing, the minimum
+ * Currently sends full P[i] + CellP[i] structs. When optimizing, the minimum
  * fields needed per kernel are:
  *
  * ALL kernels need from P: Pos[3], Mass, Type, KernelRadius, NumNgb, TimeBin
@@ -72,7 +81,16 @@
 static int NumPart_before_ghost = -1;
 static int N_gas_before_ghost = -1;
 static int NumGhostParticles = 0;
-static int PreviousGhostCount = 0; /* ghost count from the most recent completed exchange, for domain headroom */
+/* The largest ghost import this rank has completed, over the epoch running now and the one before
+ * it.  The capacity a rank needs is set by its worst import, not its most recent one, and ghost
+ * demand is strongly uneven between ranks, so this is kept per rank and is the measured term the
+ * epoch sizing asks for.  Two epochs rather than one because a single quiet epoch would otherwise
+ * be enough to justify releasing storage that the next one immediately asks for again, and paying
+ * two migrations to save memory for one epoch is a poor trade.  Neither value is carried across a
+ * restart: a restored capacity is already whatever the run had grown to, and the sizing refuses to
+ * lower it until it has observed an import. */
+static int GhostEpochHighWater = 0;
+static int GhostPreviousEpochHighWater = 0;
 
 /* Ghost provenance map: for each ghost particle, the home MPI rank and index.
    Used by ghost_writeback to reverse-communicate j-particle modifications.
@@ -84,73 +102,102 @@ static int *ghost_wb_recv_disp = NULL;      /* [NTask] displacement by source ra
 static int *ghost_wb_send_count = NULL;     /* [NTask] ghosts we sent to each rank */
 static int *ghost_wb_send_disp = NULL;      /* [NTask] displacement for what each rank got from us */
 
-/* Bucket 3 (SIDX overlay, Phase 1): persistent local-tree cache for the
- * request-driven ghost exchange path. Within a step, the local pool of
- * particles [0..NumPart_local) is stable across multiple ghost_exchange
- * calls (3-5 calls/step typical). Building tiles+BVH+compact_xyzh once per
- * call costs ~0.19s (gas) / ~0.65s (all-types) on the fire_m11i 6.2M/9.5M
- * pool. Caching them across calls saves N-1 of those builds per step.
+/* Send-side provenance for ghost_refresh_values(): the ordered list of LOCAL
+   indices this rank exported at the last import (grouped by ghost_wb_send_*),
+   so a value-only refresh can re-pack current owner P/CellP without re-running
+   discovery. Preserved unconditionally at import (ownership taken from the
+   per-import send_home_idx buffer), freed in ghost_exchange_cleanup(). The actual
+   refresh guard is (non-NULL ghost_send_home_idx) + (send/recv totals match the
+   live pool): a non-NULL pointer implies "an import happened and no cleanup since"
+   (cleanup NULLs it). The monotonic epoch below counts completed imports; it has
+   two consumers: (a) the refresh diagnostic harness asserts a value-refresh does
+   NO reimport (epoch unchanged) while a full cleanup+reimport bumps it; (b) the
+   hydro corridor records the epoch its published CSR was built from and permits
+   the value-refresh fast path ONLY on an epoch match — a live pool from some
+   OTHER import could pass the count checks by coincidence while the CSR still
+   indexes the old slot layout. */
+static int *ghost_send_home_idx = NULL;     /* [ghost_send_home_count] exported local indices, send order */
+static int  ghost_send_home_count = 0;      /* == total_send at last import */
+static unsigned long long g_ghost_provenance_epoch = 0; /* import counter (see above) */
+
+/* Persistent supply-pool cache for the request-driven ghost exchange.  Within
+ * a step the local pool [0..NumPart_local) is stable across the several
+ * ghost_exchange calls a step makes, so deriving membership once and reusing it
+ * saves N-1 scans of P[] per step.
  *
- * Invalidation is wired to the same hooks as gpu_step_sidx_invalidate_*:
- *   - run.cc post-drift  -> ghost_exchange_local_tree_invalidate_drift()
- *   - run.cc post-decomp -> ghost_exchange_local_tree_invalidate_full()
- * Drift/h updates mark the cache for exact refit from P[] on the next hit;
- * domain decomposition and pool/ordering changes fully free it.
+ * Membership only: which particles are eligible supply, and the reverse map
+ * from a particle to its pool slot.  Nothing position-dependent is cached --
+ * the routed producer reads live positions -- so the entry stays valid as the
+ * particles move, and is keyed on the supply-identity epoch that every event
+ * changing pool membership already bumps.  NumPart and the eligible type mask
+ * are checked at use time as a defensive cross-check.
  *
- * Cache key (NumPart, safety_factor, eligible pool mask) is also checked
- * at use time as a defensive cross-check; pool/ordering changes force a
- * rebuild. Drift/h changes mark the cache for an exact refit from P[].
- *
- * Memory footprint: ~165MB (Type-0/cell pool, 6.2M pool) or ~250MB (all-types,
- * 9.5M pool) per rank. Tolerable on Vista host. Allocated via plain
- * malloc/free to avoid mymalloc-stack LIFO violation when the cache
- * outlives the function frame. */
+ * Allocated with plain malloc/free: the entry outlives the function frame, which
+ * would violate the mymalloc stack's LIFO ordering. */
+
+/* Membership/order epoch for the supply pool.  Rank-local and compared only for
+ * equality: it answers "is the pool I cached still the same set, in the same
+ * order?", nothing more.  Bumped ONLY where particles are created, eliminated,
+ * or moved between slots (rearrange_particle_sequence); NEVER by drift, h, or a
+ * radius policy, none of which can change membership.  64-bit so wraparound is
+ * not a case anyone has to reason about. */
+static long long g_supply_identity_epoch = 0;
+
+extern "C" void ghost_exchange_supply_identity_changed(const char *reason)
+{
+    (void)reason;   /* named at the call site so the reason is greppable there */
+    g_supply_identity_epoch++;
+}
+
+/* Gas cells leaving the gas set without leaving their slots (a sink swallowing them zeroes
+ * their mass; they are compacted away later).  Rank-local, bumped by the rank that knows. */
+static long long g_gas_eligibility_epoch = 0;
+extern "C" void ghost_exchange_gas_eligibility_changed(const char *reason)
+{
+    (void)reason;
+    g_gas_eligibility_epoch++;
+}
+extern "C" void ghost_exchange_topology_stamp(long long *identity_epoch, long long *eligibility_epoch)
+{
+    *identity_epoch = g_supply_identity_epoch;
+    *eligibility_epoch = g_gas_eligibility_epoch;
+}
+
 struct ghost_local_tree_cache_t {
     int valid;
     int NumPart_when_built;
-    integertime Ti_when_built;
-    double safety_factor_when_built;
+    /* Identity generation this entry's pool/j_to_pool were built against. */
+    long long identity_epoch_when_built;
     unsigned int eligible_type_mask_when_built;
-    int needs_refit;
-    int ntiles;
     int num_pool;
-    int bvh_nnodes;
-    int bvh_root;
-    sfc_tile_t *tiles;            /* [ntiles] malloc */
     int *pool;                     /* [num_pool] malloc */
-    tile_bvh_node_t *bvh;          /* [bvh_nnodes] malloc */
-    float *compact_xyzh;           /* [num_pool*4] malloc; h field = supply-side policy * j_scale * safety baked in */
-    int *pool_types;               /* [num_pool] malloc */
     int *j_to_pool;                /* [NumPart_when_built] malloc, j -> pool_pos or -1 */
-    /* SSOT supply-side reach contract (codex 2026-06-07).  These four fields,
-     * together with the (NumPart, safety, eligible_pool_mask) triple above,
-     * form the cache-key invariant: any mismatch on any of them forces a full
-     * rebuild (NOT a refit).  Ti and the needs_refit dirty bit continue to
-     * trigger glt_cache_refit_from_particles() instead of a rebuild — Ti is
-     * NOT a rebuild key (codex correction #1: rebuilding every step would
-     * be exactly the work explosion this design is supposed to prevent). */
-    mode_b_radius_policy_t radius_policy_when_built;
-    double j_radius_scale_when_built;
+    unsigned char *mark;           /* [num_pool] calloc, the send set's per-peer dedup marker;
+                                      all zero between calls */
 };
-static struct ghost_local_tree_cache_t g_glt_cache = {0,-1,-1,0.0,GHOST_TYPE_ALL,0,0,0,0,0,NULL,NULL,NULL,NULL,NULL,NULL,
-                                                      MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
+/* Membership only: type mask + positive mass, so an entry stays valid as the
+ * particles move.  The routed producer reads live positions for everything
+ * position-dependent, which is why no geometry is cached beside this. */
+static struct ghost_local_tree_cache_t g_glt_cache = {
+    .valid = 0,
+    .NumPart_when_built = -1,
+    .identity_epoch_when_built = -1,
+    .eligible_type_mask_when_built = GHOST_TYPE_ALL,
+    .num_pool = 0,
+    .pool = NULL,
+    .j_to_pool = NULL,
+    .mark = NULL,
+};
 
 /* gx_policy_scaled_h — SSOT supply-side reach inside ghost_exchange.cc.
  *
- * Single helper used at every site that writes a per-particle supply h into
- * the ghost local-tree cache: fresh build (compact + tile bands via
- * build_sfc_tiles' scale_factor pathway), refit (glt_recompute_tile_), and
- * any future site that needs the supply-side reach.  The output is identical
- * to what build_sfc_tiles aggregates internally when called with
- *   (radius_policy, scale_factor = j_radius_scale * safety_factor)
- * so leaf compact h and BVH band hmax see the exact same supply-side reach
- * for every particle — closing the leaf-vs-band scale gap that would
- * otherwise let the BVH prune pairs the leaf would have accepted
- * (codex 2026-06-07 correction #3).
+ * The j-side reach this call searches with, for one particle, under the spec's
+ * radius policy and scale.  Used by the routed producer on both sides of the
+ * exchange, so sender and receiver agree on how far a supply particle reaches.
  *
  * Compile-flag gating on AGS_KernelRadius lives in nlr_radius_policy.h's
  * wrapper; never replicate the `#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE`
- * inside this TU. */
+ * here. */
 static inline double gx_policy_scaled_h(int j,
                                         mode_b_radius_policy_t radius_policy,
                                         double j_radius_scale,
@@ -160,317 +207,178 @@ static inline double gx_policy_scaled_h(int j,
            * j_radius_scale * safety_factor;
 }
 
-/* Bucket 3 narrow-refit machinery. Mirrors gpu_neighbor_list.cc's g_dirty_list
- * pattern for the GPU compact_xyzh refresh — same call sites populate both, but
- * different consumers (host ghost_exchange cache vs device GPU NL builder), so
- * the two lists have independent lifecycles.
- *
- *  - g_glt_dirty_all = true  : full refit needed (drift, fresh build seed, or
- *    list overflow promotion). Default = true so first refit is full.
- *  - g_glt_dirty_all = false : refresh only the indices in g_glt_dirty_list.
- *    Indices outside the cache pool (j_to_pool[j] == -1) are skipped cleanly.
- *
- * Promote-to-all threshold matches GPU side (1M indices). When the list grows
- * past that, narrow refit costs ~the same as full, so flip to dirty_all. */
-static const int G_GLT_DIRTY_PROMOTE_THRESHOLD = 1 << 20; /* 1M indices */
-static bool g_glt_dirty_all = true;
-static std::vector<int> g_glt_dirty_list;
-static inline void g_glt_dirty_clear_(void)
-{
-    g_glt_dirty_all = false;
-    g_glt_dirty_list.clear();
-}
-static inline void g_glt_dirty_mark_all_(void)
-{
-    g_glt_dirty_all = true;
-    g_glt_dirty_list.clear();
-}
-
 /* Diagnostic counters. */
 static long g_glt_cache_hits = 0;
 static long g_glt_cache_misses = 0;
-static long g_glt_cache_refits = 0;
-static long g_glt_cache_narrow_refits = 0;
 
 static void glt_cache_free(void)
 {
-    if(g_glt_cache.tiles)        { free(g_glt_cache.tiles);        g_glt_cache.tiles = NULL; }
-    if(g_glt_cache.pool)         { free(g_glt_cache.pool);         g_glt_cache.pool = NULL; }
-    if(g_glt_cache.bvh)          { free(g_glt_cache.bvh);          g_glt_cache.bvh = NULL; }
-    if(g_glt_cache.compact_xyzh) { free(g_glt_cache.compact_xyzh); g_glt_cache.compact_xyzh = NULL; }
-    if(g_glt_cache.pool_types)   { free(g_glt_cache.pool_types);   g_glt_cache.pool_types = NULL; }
-    if(g_glt_cache.j_to_pool)    { free(g_glt_cache.j_to_pool);    g_glt_cache.j_to_pool = NULL; }
+    if(g_glt_cache.pool)      { free(g_glt_cache.pool);      g_glt_cache.pool = NULL; }
+    if(g_glt_cache.j_to_pool) { free(g_glt_cache.j_to_pool); g_glt_cache.j_to_pool = NULL; }
+    if(g_glt_cache.mark)      { free(g_glt_cache.mark);      g_glt_cache.mark = NULL; }
     g_glt_cache.valid = 0;
     g_glt_cache.NumPart_when_built = -1;
-    g_glt_cache.Ti_when_built = -1;
-    g_glt_cache.safety_factor_when_built = 0.0;
+    g_glt_cache.identity_epoch_when_built = -1;
     g_glt_cache.eligible_type_mask_when_built = GHOST_TYPE_ALL;
-    g_glt_cache.radius_policy_when_built = MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES;
-    g_glt_cache.j_radius_scale_when_built = 1.0;
-    g_glt_cache.needs_refit = 0;
-    g_glt_cache.ntiles = 0;
     g_glt_cache.num_pool = 0;
-    g_glt_cache.bvh_nnodes = 0;
-    g_glt_cache.bvh_root = 0;
-    /* Cache gone -> no narrow-refit basis remains; force full on next build. */
-    g_glt_dirty_mark_all_();
 }
 
-extern "C" void ghost_exchange_local_tree_invalidate_drift(void)
-{
-    if(g_glt_cache.valid) g_glt_cache.needs_refit = 1;
-    /* Drift is a pool-wide event (every particle's Pos may have changed):
-     * the narrow-refit fast path can't represent that, so promote to full. */
-    g_glt_dirty_mark_all_();
-}
-extern "C" void ghost_exchange_local_tree_invalidate_full(void)  { glt_cache_free(); }
+/* The send set: which local pool slots this rank sends to which peer.
+ *
+ * The receiver walks hand it the slots they accept, peer by peer in ascending
+ * order, a peer possibly over several calls.  It keeps each (peer, slot) once,
+ * and when a peer is finished sorts that peer's slots, so the set reads out in
+ * send order -- destination rank ascending, then pool index ascending -- with
+ * no pass over the pool.  Work and memory are proportional to what is sent, not
+ * to NTask x num_pool, which on a step sending a handful of particles is the
+ * difference between reading a few slots and reading hundreds of millions.
+ *
+ * Duplicates are caught by a marker over the pool that is set for the peer being
+ * filled and cleared again when that peer is finished, so it only ever holds one
+ * peer's slots and is all zero between calls.  It is kept with the pool cache and
+ * never cleared wholesale: clearing it per call would touch the whole pool on
+ * every call, however little is sent.
+ *
+ * Emission never communicates, so ranks may emit in different numbers of calls
+ * and from different receiver backends.  A failure is rank-local until the caller
+ * agrees it across ranks. */
+struct ghost_send_set {
+    int  *slots;              /* unique matches, each peer's run contiguous */
+    long  capacity, used;
+    long *start;              /* [NTask] where peer t's run begins in slots */
+    int  *count;              /* [NTask] how many slots peer t is sent */
+    int   ntask_allocated;
+    unsigned char *mark;      /* [num_pool] owned by the pool cache */
+    int   num_pool;
+    long  marks_outstanding;  /* marks set and not yet cleared; zero between calls */
+    int   peer;               /* peer being filled, -1 when none is */
+    int   last_peer;          /* highest peer begun this call, -1 before the first */
+    int   failed;
+    const int *j_to_pool;     /* [npart_bound] local particle -> pool slot, negative when not in the pool */
+    int   npart_bound;
+};
+static struct ghost_send_set g_send_set = {NULL, 0, 0, NULL, NULL, 0, NULL, 0, 0, -1, -1, 0, NULL, 0};
 
-extern "C" void ghost_exchange_local_tree_mark_h_dirty_indices(const int *indices, int n)
+/* Sort the finished peer's run into pool order and clear its marks. */
+static void gx_send_set_finish_peer(struct ghost_send_set *s)
 {
-    if(n <= 0 || !indices) return;
-    if(g_glt_dirty_all) return; /* already covered by full-refit promotion */
-    if((int)(g_glt_dirty_list.size() + (size_t)n) > G_GLT_DIRTY_PROMOTE_THRESHOLD) {
-        g_glt_dirty_mark_all_();
-        return;
+    if(s->peer < 0) {return;}
+    int *run = s->slots + s->start[s->peer];
+    const int n = s->count[s->peer];
+    std::sort(run, run + n);
+    for(int k = 0; k < n; k++) {s->mark[run[k]] = 0;}
+    s->marks_outstanding -= n;
+    s->peer = -1;
+}
+
+/* Clear whatever marks the unfinished peer holds and drop the output.  Finished
+ * peers have cleared their own marks already, so this restores the all-zero
+ * marker whenever it is called. */
+static void gx_send_set_abandon(struct ghost_send_set *s)
+{
+    if(s->peer >= 0) {
+        for(long k = s->start[s->peer]; k < s->used; k++) {s->mark[s->slots[k]] = 0;}
+        s->marks_outstanding -= s->count[s->peer];
+        s->peer = -1;
     }
-    g_glt_dirty_list.reserve(g_glt_dirty_list.size() + (size_t)n);
+    free(s->slots);
+    s->slots = NULL;
+    s->capacity = s->used = 0;
+    s->failed = 1;
+}
+
+/* Returns 0, or nonzero with the set failed and nothing to abandon but its output. */
+static int gx_send_set_begin(struct ghost_send_set *s, unsigned char *mark, int num_pool,
+                             const int *j_to_pool, int npart_bound)
+{
+    s->failed = 1;
+    s->peer = -1;
+    s->last_peer = -1;
+    s->used = 0;
+    if(s->marks_outstanding != 0 || s->slots != NULL) {
+        printf("ERROR: ghost send set on task %d was not left clean by the previous call: %ld marks "
+               "still set, output buffer %s\n", ThisTask, s->marks_outstanding,
+               s->slots ? "never taken or dropped" : "released");
+        fflush(stdout);
+        gizmo_request_controlled_stop(7735, "ghost_exchange: send set not clear at the start of a call",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        return 1;
+    }
+    if(!mark) {return 1;}
+    if(s->ntask_allocated < NTask) {
+        free(s->start); free(s->count);
+        s->start = (long *) malloc((size_t)NTask * sizeof(long));
+        s->count = (int *)  malloc((size_t)NTask * sizeof(int));
+        if(!s->start || !s->count) {
+            free(s->start); free(s->count);
+            s->start = NULL; s->count = NULL; s->ntask_allocated = 0;
+            return 1;
+        }
+        s->ntask_allocated = NTask;
+    }
+    for(int t = 0; t < NTask; t++) {s->start[t] = 0; s->count[t] = 0;}
+    s->capacity = 256;
+    s->slots = (int *) malloc((size_t)s->capacity * sizeof(int));
+    if(!s->slots) {s->capacity = 0; return 1;}
+    s->mark = mark;
+    s->num_pool = num_pool;
+    s->j_to_pool = j_to_pool;
+    s->npart_bound = (j_to_pool != NULL) ? npart_bound : 0;
+    s->failed = 0;
+    return 0;
+}
+
+static int gx_send_set_grow(struct ghost_send_set *s)
+{
+    if(s->capacity > LONG_MAX / 2) {return 1;}
+    const long new_capacity = 2 * s->capacity;
+    if((unsigned long)new_capacity > (unsigned long)(SIZE_MAX / sizeof(int))) {return 1;}
+    int *grown = (int *) realloc(s->slots, (size_t)new_capacity * sizeof(int));
+    if(!grown) {return 1;}
+    s->slots = grown;
+    s->capacity = new_capacity;
+    return 0;
+}
+
+int gx_send_set_emit(struct ghost_send_set *s, int peer, const int *slots, int n)
+{
+    if(s->failed) {return 1;}
+    /* A peer out of range, arriving out of order or a second time, or a slot
+     * outside the pool, can only come from a broken receiver: its slots would be
+     * sent out of order or split, or written outside the marker, which outlives
+     * the call.  Stop rather than build on it. */
+    int bad = (peer < 0 || peer >= NTask || n < 0 || (peer != s->peer && peer <= s->last_peer));
+    for(int k = 0; k < n && !bad; k++) {bad = ((unsigned)slots[k] >= (unsigned)s->num_pool);}
+    if(bad) {
+        printf("ERROR: ghost send set on task %d was handed %d slots for peer %d after peer %d (pool %d); "
+               "peers must arrive in ascending order, each in one run, with slots inside the pool\n",
+               ThisTask, n, peer, s->last_peer, s->num_pool);
+        fflush(stdout);
+        gizmo_request_controlled_stop(7734, "ghost_exchange: send set handed an invalid emission",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        s->failed = 1;
+        return 1;
+    }
+    if(peer != s->peer) {
+        gx_send_set_finish_peer(s);
+        s->peer = peer;
+        s->last_peer = peer;
+        s->start[peer] = s->used;
+    }
     for(int k = 0; k < n; k++) {
-        int j = indices[k];
-        if(j >= 0) g_glt_dirty_list.push_back(j);
+        const int p = slots[k];
+        if(s->mark[p]) {continue;}
+        if(s->used == s->capacity && gx_send_set_grow(s) != 0) {s->failed = 1; return 1;}
+        s->mark[p] = 1;
+        s->marks_outstanding++;
+        s->slots[s->used++] = p;
+        s->count[peer]++;
     }
-    /* Mark cache for refit-on-next-hit even though it isn't fully invalidated.
-     * This wakes up the refit branch in the request-driven build path. */
-    if(g_glt_cache.valid) g_glt_cache.needs_refit = 1;
+    return 0;
 }
-
-extern "C" void ghost_exchange_local_tree_mark_h_dirty_range(int start, int end)
-{
-    if(end <= start) return;
-    if(g_glt_dirty_all) return;
-    int n = end - start;
-    if((int)(g_glt_dirty_list.size() + (size_t)n) > G_GLT_DIRTY_PROMOTE_THRESHOLD) {
-        g_glt_dirty_mark_all_();
-        return;
-    }
-    g_glt_dirty_list.reserve(g_glt_dirty_list.size() + (size_t)n);
-    for(int j = start; j < end; j++) g_glt_dirty_list.push_back(j);
-    if(g_glt_cache.valid) g_glt_cache.needs_refit = 1;
-}
-
-static unsigned int ghost_exchange_eligible_type_mask(void)
-{
-    static int initialized = 0;
-    static unsigned int mask = GHOST_TYPE_ALL;
-    if(initialized) return mask;
-    initialized = 1;
-
-    const char *e = getenv("GIZMO_GHOST_ELIGIBLE_TYPES");
-    if(!e || !e[0]) return mask;
-
-    unsigned int parsed = 0;
-    if(strchr(e, ',') || strchr(e, ' ')) {
-        const char *p = e;
-        while(*p) {
-            while(*p == ',' || *p == ' ' || *p == '\t') p++;
-            if(!*p) break;
-            char *endp = NULL;
-            long t = strtol(p, &endp, 10);
-            if(endp == p || t < 0 || t >= TILE_NUM_PTYPES) { parsed = 0; break; }
-            parsed |= (1u << (unsigned)t);
-            p = endp;
-        }
-    } else {
-        char *endp = NULL;
-        unsigned long v = strtoul(e, &endp, 0);
-        if(endp && *endp == '\0') parsed = (unsigned int)v;
-    }
-    parsed &= GHOST_TYPE_ALL;
-    if(parsed) mask = parsed;
-    return mask;
-}
-
-/* Recompute one tile's lo/hi/hmax/hmax_by_type fully from current P[] over its
- * pool members.  Also rewrites compact_xyzh + pool_types for those members.
- * Used by both full and narrow refit paths. */
-static inline void glt_recompute_tile_(int t)
-{
-    sfc_tile_t *tile = &g_glt_cache.tiles[t];
-    tile->hmax = 0;
-    for(int tt = 0; tt < TILE_NUM_PTYPES; tt++) tile->hmax_by_type[tt] = 0;
-    if(tile->count <= 0) {
-        for(int k = 0; k < 3; k++) { tile->lo[k] = 0; tile->hi[k] = 0; }
-        return;
-    }
-    int p0 = tile->first;
-    int j0 = g_glt_cache.pool[p0];
-    for(int k = 0; k < 3; k++) tile->lo[k] = tile->hi[k] = P[j0].Pos[k];
-    /* SSOT supply-side reach pulled from the cache's stored policy/scale
-     * (codex 2026-06-07).  For runner-driven imports this carries the
-     * Spec's radius_policy + nlr_spec_symmetric_j_radius_scale<Spec>();
-     * for legacy ghost_exchange wrappers it carries
-     * MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES + 1.0 → byte-equivalent to the
-     * pre-policy code that read P[j].KernelRadius * safety_factor.
-     * Leaf compact_xyzh[p*4+3] and tile band hmax_by_type[] use the
-     * IDENTICAL gx_policy_scaled_h output → no leaf-vs-band scale gap. */
-    const mode_b_radius_policy_t policy = g_glt_cache.radius_policy_when_built;
-    const double j_scale = g_glt_cache.j_radius_scale_when_built;
-    const double safety  = g_glt_cache.safety_factor_when_built;
-    for(int s = 0; s < tile->count; s++) {
-        int p = tile->first + s;
-        int j = g_glt_cache.pool[p];
-        int pt = (int)P[j].Type;
-        double h = gx_policy_scaled_h(j, policy, j_scale, safety);
-        g_glt_cache.compact_xyzh[p*4+0] = (float)P[j].Pos[0];
-        g_glt_cache.compact_xyzh[p*4+1] = (float)P[j].Pos[1];
-        g_glt_cache.compact_xyzh[p*4+2] = (float)P[j].Pos[2];
-        g_glt_cache.compact_xyzh[p*4+3] = (float)h;
-        g_glt_cache.pool_types[p] = pt;
-        for(int k = 0; k < 3; k++) {
-            if(P[j].Pos[k] < tile->lo[k]) tile->lo[k] = P[j].Pos[k];
-            if(P[j].Pos[k] > tile->hi[k]) tile->hi[k] = P[j].Pos[k];
-        }
-        if(h > tile->hmax) tile->hmax = h;
-        if(pt >= 0 && pt < TILE_NUM_PTYPES && h > tile->hmax_by_type[pt])
-            tile->hmax_by_type[pt] = h;
-    }
-}
-
-/* Pull one BVH node's lo/hi/hmax/hmax_by_type from its children/leaf-tile.
- * BVH is in children-first order so calling this for indices 0..bvh_nnodes-1
- * in order updates internal nodes after their children. */
-static inline void glt_recompute_bvh_node_(int n)
-{
-    tile_bvh_node_t *node = &g_glt_cache.bvh[n];
-    if(node->left < 0) {
-        int t = -(node->left + 1);
-        if(t < 0 || t >= g_glt_cache.ntiles) return;
-        sfc_tile_t *tile = &g_glt_cache.tiles[t];
-        for(int k = 0; k < 3; k++) { node->lo[k] = tile->lo[k]; node->hi[k] = tile->hi[k]; }
-        node->hmax = tile->hmax;
-        for(int tt = 0; tt < TILE_NUM_PTYPES; tt++) node->hmax_by_type[tt] = tile->hmax_by_type[tt];
-    } else {
-        tile_bvh_node_t *left = &g_glt_cache.bvh[node->left];
-        tile_bvh_node_t *right = &g_glt_cache.bvh[node->right];
-        for(int k = 0; k < 3; k++) {
-            node->lo[k] = DMIN(left->lo[k], right->lo[k]);
-            node->hi[k] = DMAX(left->hi[k], right->hi[k]);
-        }
-        node->hmax = DMAX(left->hmax, right->hmax);
-        for(int tt = 0; tt < TILE_NUM_PTYPES; tt++)
-            node->hmax_by_type[tt] = DMAX(left->hmax_by_type[tt], right->hmax_by_type[tt]);
-    }
-}
-
-/* Find the tile containing pool position pp via binary search on tile->first.
- * Tiles are stored in ascending pool-position order; tile.first values are
- * monotonically non-decreasing.  Returns -1 on out-of-range. */
-static inline int glt_tile_of_pool_pos_(int pp)
-{
-    int lo = 0, hi = g_glt_cache.ntiles - 1;
-    if(pp < 0 || g_glt_cache.ntiles <= 0) return -1;
-    if(pp < g_glt_cache.tiles[0].first) return -1;
-    while(lo < hi) {
-        int mid = (lo + hi + 1) / 2;
-        if(g_glt_cache.tiles[mid].first <= pp) lo = mid; else hi = mid - 1;
-    }
-    /* Sanity: pp must lie within [first, first+count). */
-    sfc_tile_t *tile = &g_glt_cache.tiles[lo];
-    if(pp >= tile->first && pp < tile->first + tile->count) return lo;
-    return -1;
-}
-
-static void glt_cache_refit_from_particles(void)
-{
-    if(!g_glt_cache.valid || !g_glt_cache.tiles || !g_glt_cache.pool ||
-       !g_glt_cache.bvh || !g_glt_cache.compact_xyzh || !g_glt_cache.pool_types) return;
-
-    /* Narrow path: refresh only tiles touched by g_glt_dirty_list, then walk
-     * BVH bottom-up updating only ancestor nodes of those tiles. */
-    if(!g_glt_dirty_all && !g_glt_dirty_list.empty() && g_glt_cache.j_to_pool) {
-        int n_dirty = (int)g_glt_dirty_list.size();
-        int ntiles = g_glt_cache.ntiles;
-        int bvh_nnodes = g_glt_cache.bvh_nnodes;
-        int NumPart_b = g_glt_cache.NumPart_when_built;
-        unsigned char *tile_dirty = (unsigned char *) calloc((size_t)(ntiles > 0 ? ntiles : 1), 1);
-        unsigned char *node_dirty = (unsigned char *) calloc((size_t)(bvh_nnodes > 0 ? bvh_nnodes : 1), 1);
-
-        /* Phase 1: refresh compact_xyzh + pool_types for each dirty j; mark its tile dirty. */
-        for(int k = 0; k < n_dirty; k++) {
-            int j = g_glt_dirty_list[k];
-            if(j < 0 || j >= NumPart_b) continue;
-            int pp = g_glt_cache.j_to_pool[j];
-            if(pp < 0 || pp >= g_glt_cache.num_pool) continue;
-            int t = glt_tile_of_pool_pos_(pp);
-            if(t < 0) continue;
-            tile_dirty[t] = 1;
-        }
-
-        /* Phase 2: re-scan each touched tile fully (cheaper than tracking which
-         * member exactly; tile_size ~64, dirty_count typically ~few-hundred). */
-        for(int t = 0; t < ntiles; t++) {
-            if(tile_dirty[t]) glt_recompute_tile_(t);
-        }
-
-        /* Phase 3: BVH bottom-up single pass.  At each leaf, propagate
-         * tile_dirty[tile] -> node_dirty[n].  At each internal node, OR its
-         * children's flags; if dirty, recompute lo/hi/hmax/hmax_by_type from
-         * children.  Children-first ordering is guaranteed by build_bvh_recursive. */
-        for(int n = 0; n < bvh_nnodes; n++) {
-            tile_bvh_node_t *node = &g_glt_cache.bvh[n];
-            if(node->left < 0) {
-                int t = -(node->left + 1);
-                if(t >= 0 && t < ntiles && tile_dirty[t]) {
-                    node_dirty[n] = 1;
-                    glt_recompute_bvh_node_(n);
-                }
-            } else {
-                int L = node->left, R = node->right;
-                int dL = (L >= 0 && L < bvh_nnodes) ? node_dirty[L] : 0;
-                int dR = (R >= 0 && R < bvh_nnodes) ? node_dirty[R] : 0;
-                if(dL || dR) {
-                    node_dirty[n] = 1;
-                    glt_recompute_bvh_node_(n);
-                }
-            }
-        }
-
-        free(tile_dirty);
-        free(node_dirty);
-        g_glt_dirty_clear_();
-        g_glt_cache.Ti_when_built = All.Ti_Current;
-        g_glt_cache.needs_refit = 0;
-        g_glt_cache_narrow_refits++;
-        return;
-    }
-
-    /* Full path: scan every tile + every BVH node. */
-    for(int t = 0; t < g_glt_cache.ntiles; t++) glt_recompute_tile_(t);
-    for(int n = 0; n < g_glt_cache.bvh_nnodes; n++) glt_recompute_bvh_node_(n);
-    g_glt_dirty_clear_();
-    g_glt_cache.Ti_when_built = All.Ti_Current;
-    g_glt_cache.needs_refit = 0;
-    g_glt_cache_refits++;
-}
-
-/* saved per-leaf hmax at time of ghost exchange, for h-growth detection */
-static double *saved_leaf_hmax = NULL;
-static int saved_leaf_hmax_n = 0;
-
 
 /* ---- Utility: walk TopNodes to find which leaf a particle belongs to ---- */
-static inline int ghost_toptree_leaf(peanokey key)
-{
-    int no = 0;
-    peanokey mask = ((peanokey)7) << (3 * (BITS_PER_DIMENSION - 1));
-    int shift = 3 * (BITS_PER_DIMENSION - 1);
-    while(TopNodes[no].Daughter >= 0)
-    {
-        no = TopNodes[no].Daughter + (int)((key & mask) >> shift);
-        mask >>= 3;
-        shift -= 3;
-    }
-    return TopNodes[no].Leaf;
-}
+static inline int ghost_toptree_leaf(peanokey key) {return domain_topleaf_of_key(key);}
 
 
 /*!
@@ -490,47 +398,47 @@ static inline int ghost_toptree_leaf(peanokey key)
 static inline int ghost_type_passes(int ptype, unsigned int mask) { return (mask & (1u << (unsigned)ptype)) != 0u; }
 
 /* Forward decls. */
-static void ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec);
-static void ghost_exchange_tile_overlap_impl(const struct ghost_exchange_spec_t *spec);
-static void gx_print_waste(const struct ghost_exchange_spec_t *spec, int this_call, int total_recv);
-static double gx_eff_h(int j, const struct ghost_exchange_spec_t *spec);
+/* Result of a single-backend ghost-exchange discovery attempt. The dispatcher
+ * (ghost_exchange_impl) owns admission policy: a tile attempt that cannot fit
+ * particle slots, or whose counts overflow the int MPI transport representation,
+ * returns WITHOUT materialising ghosts (clean rollback), and the dispatcher
+ * falls back to exact request-driven discovery. */
+enum ghost_exchange_result {
+    GHOST_EXCHANGE_COMPLETED = 0,
+    GHOST_EXCHANGE_PARTICLE_CAPACITY_EXCEEDED,
+    GHOST_EXCHANGE_COUNT_RANGE_EXCEEDED
+};
 
-/* Env gate: GIZMO_GHOST_REQUEST_DRIVEN=1 selects the per-active query-driven
- * exchange (Phase 2 design). Default 0 retains the legacy tile-overlap path
- * during validation. Once Phase 2 validates against R1 baseline waste
- * numbers, this becomes the only path and the gate goes away. */
-static int ghost_request_driven_enabled(void)
-{
-    static int cached = -1;
-    if(cached < 0) {
-        const char *e = getenv("GIZMO_GHOST_REQUEST_DRIVEN");
-        cached = (e && e[0] && e[0] != '0') ? 1 : 0;
-    }
-    return cached;
-}
+static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec);
 
-/* Caller allowlist for request-driven path. Only callers we have explicitly
- * audited for narrow supply_mask + caller-built query list go through
- * request-driven. Everything else falls back to legacy tile-overlap.
+/* Every spec uses the walk-export routed producer (sender fine-tree export +
+ * bounded receiver walk).  Kept as a named predicate because the two search
+ * modes reach that conclusion for different reasons, recorded here.
  *
- * Reason: shared all-types tree + supply_mask=ALL collapses per-type hmax
- * filter into scalar hmax → near-O(N) walk → 180 s/call regression seen on
- * Vista 2-rank fire_m11i (job 695755 era). The migration plan is to add
- * each caller here as it's converted to a typed spec; until then they go
- * legacy where the cost is bounded. */
-static int ghost_request_driven_caller_safe(const struct ghost_exchange_spec_t *spec)
+ * ONEWAY: its reach is the query's own radius, which the sender knows exactly,
+ * so routing needs nothing from the supply side.  The traversal AND export
+ * opener are both R_open = h_q (mode_b_local_walker.cc, the R_open branch and
+ * the topleaf export re-test), and the accept ignores h_j entirely
+ * (ghost_exchange_functions.h gx_pair_accept_wrap_and_test, ONEWAY branch).
+ * Query h already carries the spec safety factor, so a widened query cannot
+ * outgrow the opener.  KEEP THOSE THREE IN STEP: if ONEWAY accept ever gains an
+ * h_j term, or the opener stops using h_q, this must be re-derived.
+ *
+ * SYMMETRIC: the supply-side reach is bounded by the per-type node band the
+ * sender opener walks against.  The band is seeded from the conservative union
+ * of every radius source a leaf policy can select
+ * (force_hmax_per_type_particle_radius, MODE_B_RADIUS_ALL_SOURCES), so it
+ * dominates any radius_policy a spec can declare -- which is why this is a
+ * property of the BAND, not of the loop.  A new radius-policy bit therefore
+ * extends that union; it never needs a per-loop claim here.  A safety factor
+ * above 1 (TURB_DIFF_DYNAMIC) is not a disqualifier either: both walks scale
+ * the j-side reach they search with by the spec's safety factor, so their reach
+ * equals the accept's at any safety.
+ * Rank-uniform -- search_mode is a spec constant, identical on every rank, so
+ * this never splits ranks across a collective. */
+static inline int gx_walk_export_eligible(const struct ghost_exchange_spec_t *spec)
 {
-    if(!spec || !spec->caller_name) return 0;
-    const char *n = spec->caller_name;
-    if(strcmp(n, "hydro_oneway") == 0)        return 1;
-    if(strcmp(n, "hydro_symmetric") == 0)     return 1;
-    if(strncmp(n, "gradients_", 10) == 0)     return 1;
-    if(strcmp(n, "mech_fb_v1") == 0)          return 1;
-    if(strcmp(n, "sink_env1") == 0)           return 1;
-    if(strcmp(n, "sink_env2") == 0)           return 1;
-    if(strcmp(n, "sink_feed") == 0)           return 1;
-    if(strcmp(n, "sink_swk") == 0)            return 1;
-    return 0;
+    return spec != NULL;
 }
 
 static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec)
@@ -541,767 +449,603 @@ static void ghost_exchange_impl(const struct ghost_exchange_spec_t *spec)
      * declarations/lifecycle_counters.h. */
     g_ghost_import_counter++;
 
-    const int rd_enabled = ghost_request_driven_enabled();
-    const int caller_safe = ghost_request_driven_caller_safe(spec);
-    /* Phase 0 instrumentation: env-gated, all-ranks. Brackets dispatch so
-     * both impls are captured without duplication. Off ⇒ no work beyond
-     * one static int read. */
-    static const char *g_phase0_env_raw = getenv("GIZMO_PHASE0_DIAG");
-    static const int phase0_on = (g_phase0_env_raw && g_phase0_env_raw[0] == '1') ? 1 : 0;
-    static long long g_phase0_ghost_call_id = 0;
-    long long this_phase0_call = 0;
-    double t_phase0_start = 0;
-    int nlocal_pre = 0;
-    if(phase0_on) {
-        this_phase0_call = ++g_phase0_ghost_call_id;
-        t_phase0_start = my_second();
-        nlocal_pre = NumPart;
-    }
-    /* Codex 2026-05-12: explicit-query specs (n_queries >= 0) MUST go
-     * through the request-driven path. Tile-overlap has no way to use
-     * spec->query_pos / spec->query_h — it scans ActiveParticleList and
-     * filters by request_type_mask. For runner-issued specs with
-     * request_type_mask=0u + explicit query list, tile-overlap imports
-     * zero ghosts (all actives filtered out), silently breaking the
-     * caller's neighbor lookup. Force request-driven whenever queries
-     * are explicit, independent of env / allowlist. */
-    const int explicit_queries = (spec && spec->n_queries >= 0);
-    if(explicit_queries || (rd_enabled && caller_safe)) {
-        ghost_exchange_request_driven_impl(spec);
-    } else {
-        ghost_exchange_tile_overlap_impl(spec);
-    }
-    if(phase0_on) {
-        double dt_ghost_import = timediff(t_phase0_start, my_second());
-        int ghost_added = NumPart - nlocal_pre;
-        printf("PHASE0_GHOST rank=%d call=%lld caller=%s impl=%s "
-               "nlocal_pre=%d ghost_added=%d ntotal_post=%d dt_ghost_import=%.6f\n",
-               ThisTask, this_phase0_call,
-               spec->caller_name ? spec->caller_name : "?",
-               (explicit_queries || (rd_enabled && caller_safe)) ? "request_driven" : "tile_overlap",
-               nlocal_pre, ghost_added, NumPart, dt_ghost_import);
-        fflush(stdout);
-    }
+    /* Every request is answered by request-driven discovery, whatever its search
+     * mode: ONEWAY opens on the query's own radius, SYMMETRIC on the per-type
+     * node band that bounds any radius policy.  Neither is a property of a
+     * specific loop, so there is nothing here to key on. */
+    ghost_exchange_request_driven_impl(spec);
 }
 
 /* Public entry for new-style callers that build their own spec literal at
  * the call site (mech_fb_v1 onward). The literal IS the single source of
  * truth for that loop's physics — to flip mode / supply_mask / query list,
- * edit the literal at the caller. ghost_exchange.cc has no per-caller
- * knowledge. */
+ * edit the literal at the caller. Dispatch keys only on spec fields
+ * (explicit query list, or search_mode == NGB_SEARCH_ONEWAY). */
 extern "C" void ghost_exchange_run(const struct ghost_exchange_spec_t *spec)
 {
     ghost_exchange_impl(spec);
 }
 
-static void ghost_exchange_tile_overlap_impl(const struct ghost_exchange_spec_t *spec)
+static inline int ghost_particle_slots_fit(long long required)
 {
-    const double safety_factor = spec->safety_factor;
-    const unsigned int request_mask = spec->request_type_mask;
-    const unsigned int supply_mask  = spec->supply_type_mask;
-    const int  search_mode = spec->search_mode;
-    if(NTask <= 1) return;
-    double t_ghost_start = my_second(), t_ghost_phase;
-
-    /* save current state for cleanup */
-    NumPart_before_ghost = NumPart;
-    N_gas_before_ghost = N_gas;
-    NumGhostParticles = 0;
-
-    int i, k, task;
-    int tile_target = 64;
-
-    /* ================================================================
-       Step 1: Build SFC tiles from local particles.
-       Particles are already Peano-Hilbert sorted. Group into tiles of
-       ~tile_target particles, computing bbox and hmax per tile.
-       Uses malloc (not mymalloc) for tile metadata to avoid stack issues.
-       ================================================================ */
-    int local_ntiles = 0, num_pool = 0;
-
-    /* Count pool particles. supply_mask gates which Types may join the pool;
-     * removes tile-hmax pollution from non-supply types (e.g. DM init-time
-     * KernelRadius poisoning hydro tile bboxes). */
-    for(i = 0; i < NumPart; i++) {
-        if(P[i].Mass <= 0) continue;
-        if(!ghost_type_passes((int)P[i].Type, supply_mask)) continue;
-        num_pool++;
-    }
-
-    /* Build pool index array */
-    int *pool = (int *) malloc((num_pool > 0 ? num_pool : 1) * sizeof(int));
-    int p = 0;
-    for(i = 0; i < NumPart; i++) {
-        if(P[i].Mass <= 0) continue;
-        if(!ghost_type_passes((int)P[i].Type, supply_mask)) continue;
-        pool[p++] = i;
-    }
-
-    local_ntiles = (num_pool + tile_target - 1) / tile_target;
-    if(local_ntiles < 1) local_ntiles = 1;
-
-    /* Compact tile metadata for exchange. Two parallel bbox/hmax sets:
-     *   (lo, hi, hmax, count)         — over ALL particles in tile
-     *   (active_lo, active_hi, active_hmax, active_count) — over ACTIVE only
-     *
-     * The all-particle set governs what this rank can SUPPLY as ghosts (j may
-     * be inactive on its home rank but still a neighbor of an active i on a
-     * peer rank — WAKEUP-style semantics demand this).
-     *
-     * The active-only set governs what this rank actually NEEDS: only tiles
-     * containing at least one active particle drive remote-tile imports.
-     *
-     * Old code (pre-tile, tree-based ngb_treefind_variable_threads) iterated
-     * FirstActiveParticle and built per-rank exports off active i's search
-     * radius — the new tile path silently dropped that gating and was
-     * shipping ~all of the global pool on tiny-N steps. */
-    struct tile_meta_t {
-        double lo[3], hi[3], hmax;
-        int count;
-        double active_lo[3], active_hi[3], active_hmax;
-        int active_count;
-    };
-
-    tile_meta_t *local_meta = (tile_meta_t *) malloc(local_ntiles * sizeof(tile_meta_t));
-    int *tile_first = (int *) malloc(local_ntiles * sizeof(int)); /* index into pool[] */
-
-    /* Per-particle effective search radius: the largest kernel any enabled loop
-       will use when centred on this particle. Gas KernelRadius is always
-       included; additional fields are pulled in under their compile flags so
-       ghost bboxes cover the widest search any active kernel needs (e.g. DM
-       dispersion's KernelRadiusDM, adaptive-gravsoft's AGS_KernelRadius). */
-    auto effective_ghost_radius = [supply_mask](int j) -> double {
-        /* For typed callers (any non-all-types mask), use the simple
-         * KernelRadius — matches the legacy ngb search and avoids conflating
-         * AGS / DM / wind kernels into the hydro/sink/feedback radius. The
-         * all-types path retains the original conditional fan-in. */
-        if(supply_mask != GHOST_TYPE_ALL) {
-            if(!ghost_type_passes((int)P[j].Type, supply_mask)) return 0.0;
-            return (double)P[j].KernelRadius;
-        }
-        double h = P[j].KernelRadius;
-#ifdef DM_DISPERSION_LOOP_ACTIVE
-        if(P[j].Type == 0 && j < N_gas) {
-            if((double)CellP[j].KernelRadiusDM > h) h = CellP[j].KernelRadiusDM;
-        }
-#endif
-#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
-        if((double)P[j].AGS_KernelRadius > h) h = P[j].AGS_KernelRadius;
-#endif
-        return h;
-    };
-
-    /* Per-particle active flag — ActiveParticleList lookup at O(1). The active
-     * stats below restrict the tile's "what do I need from peers?" criterion
-     * to particles that will actually walk neighbors this step. Allocate as
-     * char rather than bool to keep the address-stable contract. */
-    char *is_active = (char *) calloc(NumPart > 0 ? NumPart : 1, sizeof(char));
-    for(size_t kk = 0; kk < ActiveParticleList.size(); kk++) {
-        int i_act = ActiveParticleList[kk];
-        if(i_act < 0 || i_act >= NumPart) continue;
-        /* request_mask gates which types' actives drive imports. */
-        if(!ghost_type_passes((int)P[i_act].Type, request_mask)) continue;
-        is_active[i_act] = 1;
-    }
-
-    for(int t = 0; t < local_ntiles; t++)
-    {
-        int start = t * tile_target;
-        int count = tile_target;
-        if(start + count > num_pool) count = num_pool - start;
-        tile_first[t] = start;
-        local_meta[t].count = count;
-        local_meta[t].hmax = 0;
-        local_meta[t].active_count = 0;
-        local_meta[t].active_hmax = 0;
-        for(k = 0; k < 3; k++) {
-            local_meta[t].active_lo[k] = 0;  /* will be overwritten on first active */
-            local_meta[t].active_hi[k] = 0;
-        }
-
-        int j0 = pool[start];
-        for(k = 0; k < 3; k++) local_meta[t].lo[k] = local_meta[t].hi[k] = P[j0].Pos[k];
-        {double h0 = effective_ghost_radius(j0); if(h0 > local_meta[t].hmax) local_meta[t].hmax = h0;}
-        if(is_active[j0]) {
-            local_meta[t].active_count = 1;
-            for(k = 0; k < 3; k++) local_meta[t].active_lo[k] = local_meta[t].active_hi[k] = P[j0].Pos[k];
-            double h0 = effective_ghost_radius(j0);
-            local_meta[t].active_hmax = h0;
-        }
-
-        for(int s = 1; s < count; s++) {
-            int j = pool[start + s];
-            for(k = 0; k < 3; k++) {
-                if(P[j].Pos[k] < local_meta[t].lo[k]) local_meta[t].lo[k] = P[j].Pos[k];
-                if(P[j].Pos[k] > local_meta[t].hi[k]) local_meta[t].hi[k] = P[j].Pos[k];
-            }
-            double hj = effective_ghost_radius(j);
-            if(hj > local_meta[t].hmax) local_meta[t].hmax = hj;
-            if(is_active[j]) {
-                if(local_meta[t].active_count == 0) {
-                    for(k = 0; k < 3; k++) local_meta[t].active_lo[k] = local_meta[t].active_hi[k] = P[j].Pos[k];
-                    local_meta[t].active_hmax = hj;
-                } else {
-                    for(k = 0; k < 3; k++) {
-                        if(P[j].Pos[k] < local_meta[t].active_lo[k]) local_meta[t].active_lo[k] = P[j].Pos[k];
-                        if(P[j].Pos[k] > local_meta[t].active_hi[k]) local_meta[t].active_hi[k] = P[j].Pos[k];
-                    }
-                    if(hj > local_meta[t].active_hmax) local_meta[t].active_hmax = hj;
-                }
-                local_meta[t].active_count++;
-            }
-        }
-    }
-    free(is_active);
-
-    /* Diagnostic: identify top-N tile-hmax outliers and what's setting them.
-     * Gated on GIZMO_VERBOSE_DIAG=1 + first 3 calls to keep output manageable.
-     * For each top tile we walk its particles to find the one(s) with the
-     * largest effective_ghost_radius and dump Type/Mass/h/Pos/ID/TimeBin.
-     * Goal: settle whether 582-scale tile hmax comes from DM init values,
-     * sink kernel inflation, stale gas, or a real outlier. */
-    {
-        static int gx_topn_calls = 0;
-        if(gizmo_verbose_diag() && gx_topn_calls < 3 && local_ntiles > 0) {
-            const int TOPN = 8;
-            int top_idx[TOPN]; double top_h[TOPN];
-            for(int q = 0; q < TOPN; q++) { top_idx[q] = -1; top_h[q] = -1.0; }
-            for(int t = 0; t < local_ntiles; t++) {
-                double h = local_meta[t].hmax;
-                int slot = -1;
-                for(int q = 0; q < TOPN; q++) { if(h > top_h[q]) { slot = q; break; } }
-                if(slot >= 0) {
-                    for(int q = TOPN - 1; q > slot; q--) { top_h[q] = top_h[q-1]; top_idx[q] = top_idx[q-1]; }
-                    top_h[slot] = h; top_idx[slot] = t;
-                }
-            }
-            for(int q = 0; q < TOPN && top_idx[q] >= 0; q++) {
-                int t = top_idx[q];
-                int start = tile_first[t];
-                int n = local_meta[t].count;
-                int worst_j = -1; double worst_h = -1.0;
-                for(int s = 0; s < n; s++) {
-                    int j = pool[start + s];
-                    double hj = effective_ghost_radius(j);
-                    if(hj > worst_h) { worst_h = hj; worst_j = j; }
-                }
-                if(worst_j >= 0) {
-                    printf("[GX_TOPHMAX rank=%d call=%d t=%d tile_hmax=%.6g particle: idx=%d ID=%llu Type=%d Mass=%.4g KernelRadius=%.6g Pos=(%.4g,%.4g,%.4g) TimeBin=%d active_count=%d tile_count=%d]\n",
-                           ThisTask, gx_topn_calls, t, top_h[q],
-                           worst_j, (unsigned long long)P[worst_j].ID, (int)P[worst_j].Type,
-                           (double)P[worst_j].Mass, (double)P[worst_j].KernelRadius,
-                           (double)P[worst_j].Pos[0], (double)P[worst_j].Pos[1], (double)P[worst_j].Pos[2],
-                           (int)P[worst_j].TimeBin, local_meta[t].active_count, local_meta[t].count);
-                }
-            }
-            fflush(stdout);
-            gx_topn_calls++;
-        }
-    }
-
-    /* Save per-tile hmax for h-growth detection */
-    if(saved_leaf_hmax) {free(saved_leaf_hmax); saved_leaf_hmax = NULL;}
-    saved_leaf_hmax_n = local_ntiles;
-    saved_leaf_hmax = (double *) malloc(local_ntiles * sizeof(double));
-    for(int t = 0; t < local_ntiles; t++) saved_leaf_hmax[t] = local_meta[t].hmax;
-
-    double t_ghost_tiles = timediff(t_ghost_start, my_second());
-
-    /* ================================================================
-       Step 2: Gather tile metadata from all ranks.
-       Each rank sends its tile count and metadata to all ranks.
-       ================================================================ */
-    t_ghost_phase = my_second();
-    int *all_ntiles = (int *) malloc(NTask * sizeof(int));
-    MPI_Allgather(&local_ntiles, 1, MPI_INT, all_ntiles, 1, MPI_INT, MPI_COMM_WORLD);
-
-    int *tile_disp = (int *) malloc(NTask * sizeof(int));
-    int total_tiles = 0;
-    for(task = 0; task < NTask; task++) {
-        tile_disp[task] = total_tiles;
-        total_tiles += all_ntiles[task];
-    }
-
-    /* Exchange tile metadata using MPI_Allgatherv with MPI_BYTE */
-    tile_meta_t *all_meta = (tile_meta_t *) malloc(total_tiles * sizeof(tile_meta_t));
-    int *meta_counts = (int *) malloc(NTask * sizeof(int));
-    int *meta_disps = (int *) malloc(NTask * sizeof(int));
-    for(task = 0; task < NTask; task++) {
-        meta_counts[task] = all_ntiles[task] * sizeof(tile_meta_t);
-        meta_disps[task] = tile_disp[task] * sizeof(tile_meta_t);
-    }
-    MPI_Allgatherv(local_meta, local_ntiles * sizeof(tile_meta_t), MPI_BYTE,
-                   all_meta, meta_counts, meta_disps, MPI_BYTE, MPI_COMM_WORLD);
-    free(meta_counts); free(meta_disps);
-
-    if(ThisTask == 0) {
-        double hmax_min = 1e30, hmax_max = 0, hmax_sum = 0;
-        for(int t = 0; t < local_ntiles; t++) {
-            if(local_meta[t].hmax < hmax_min) hmax_min = local_meta[t].hmax;
-            if(local_meta[t].hmax > hmax_max) hmax_max = local_meta[t].hmax;
-            hmax_sum += local_meta[t].hmax;
-        }
-        PRINT_STATUS("Ghost exchange (tile-based): %d local tiles, %d total across %d ranks, tile hmax=[%.4g, %.4g] avg=%.4g",
-                     local_ntiles, total_tiles, NTask, hmax_min, hmax_max, hmax_sum / local_ntiles);
-    }
-
-    double t_ghost_meta = timediff(t_ghost_phase, my_second());
-    double t_phase_overlap_start = my_second();
-
-    /* Diagnostic: number this ghost_exchange call to track progress in multi-call steps */
-    static int ghost_call_seq = 0;
-    ghost_call_seq++;
-    int this_call = ghost_call_seq;
-    if(gizmo_verbose_diag()) {
-        printf("[GX rank=%d call=%d] after_allgatherv: local_ntiles=%d total_tiles=%d NumPart=%d\n",
-               ThisTask, this_call, local_ntiles, total_tiles, NumPart);
-        fflush(stdout);
-    }
-
-    /* ================================================================
-       Step 3: Per-task tile overlap check.
-       For each remote task, check which of its tiles overlap with any
-       of our tiles AND which of our tiles overlap with any of its tiles.
-       No global Allreduce — each rank independently computes per-task
-       recv and send lists using the symmetric overlap criterion.
-       ================================================================ */
-
-    /* Per-tile need flags: need_from[total_tiles] = do WE need this remote tile?
-       send_to[local_ntiles * NTask] = does task t need our tile lt?
-     *
-     * Asymmetric criterion:
-     *   need_from[rt]            = our active tiles' bbox vs rt's all-bbox
-     *   send_to[lt][task]        = task's active tiles' bbox vs our lt's all-bbox
-     * Active-aware on each rank's REQUEST side, all-particle on the SUPPLY
-     * side (a remote inactive j may still be a neighbor of an active i — see
-     * WAKEUP). Tile pairs where the request side has zero actives early-exit
-     * — that's where the tiny-N wins come from. */
-    int *need_from = (int *) calloc(total_tiles, sizeof(int));
-    int *send_to = (int *) calloc(local_ntiles * NTask, sizeof(int));
-    int my_tile_start = tile_disp[ThisTask];
-
-    /* Per-axis min-AABB-AABB squared distance under periodic wrap. Returns
-     * negative gap on this axis if the AABBs overlap. Inlined for hot loop. */
-    auto axis_gap = [&](double c_a, double hw_a, double c_b, double hw_b, int kk) -> double {
-#if defined(BOX_PERIODIC)
-        int is_periodic = 1;
-        double bsize = (kk==0) ? boxSize_X : ((kk==1) ? boxSize_Y : boxSize_Z);
-#if defined(BOX_REFLECT_X)
-        if(kk==0) is_periodic = 0;
-#endif
-#if defined(BOX_REFLECT_Y)
-        if(kk==1) is_periodic = 0;
-#endif
-#if defined(BOX_REFLECT_Z)
-        if(kk==2) is_periodic = 0;
-#endif
-#if defined(BOX_OUTFLOW_X)
-        if(kk==0) is_periodic = 0;
-#endif
-#if defined(BOX_OUTFLOW_Y)
-        if(kk==1) is_periodic = 0;
-#endif
-#if defined(BOX_OUTFLOW_Z)
-        if(kk==2) is_periodic = 0;
-#endif
-#else
-        int is_periodic = 0;
-        double bsize = 0;
-#endif
-        double dx = fabs(c_a - c_b);
-        if(is_periodic && dx > 0.5 * bsize) dx = bsize - dx;
-        return dx - hw_a - hw_b;
-    };
-
-    /* Pass 1: need_from[rt] — driven by OUR active tiles. Outer loop over
-     * local tiles with active_count > 0 only (tiny-N: just a handful). */
-    for(int lt_idx = 0; lt_idx < local_ntiles; lt_idx++)
-    {
-        int lt = my_tile_start + lt_idx;
-        tile_meta_t *lm = &all_meta[lt];
-        if(lm->active_count == 0) continue;
-        double c_lo[3], c_hw[3];
-        for(k = 0; k < 3; k++) {
-            c_lo[k] = 0.5 * (lm->active_lo[k] + lm->active_hi[k]);
-            c_hw[k] = 0.5 * (lm->active_hi[k] - lm->active_lo[k]);
-        }
-        for(task = 0; task < NTask; task++)
-        {
-            if(task == ThisTask) continue;
-            int t_start = tile_disp[task];
-            int t_count = all_ntiles[task];
-            for(int rt_idx = 0; rt_idx < t_count; rt_idx++)
-            {
-                int rt = t_start + rt_idx;
-                if(need_from[rt]) continue;            /* already flagged by another lt */
-                tile_meta_t *rm = &all_meta[rt];
-                /* Search radius depends on caller mode:
-                 *   ONEWAY (density): r_ij < h_i — only the LOCAL active's h
-                 *     matters. Importing a remote tile because of its own
-                 *     particles' large h_j is incorrect for density.
-                 *   SYMMETRIC (gradients/sinks/etc.): r_ij < max(h_i, h_j) —
-                 *     remote h_j matters because j's kernel may reach back
-                 *     to i. */
-                double search_r = (search_mode == NGB_SEARCH_ONEWAY)
-                                    ? lm->active_hmax * safety_factor
-                                    : DMAX(lm->active_hmax, rm->hmax) * safety_factor;
-                if(search_r <= 0) continue;
-                double search_r2 = search_r * search_r;
-                double dist2 = 0;
-                int overlaps = 1;
-                for(k = 0; k < 3; k++) {
-                    double c_r = 0.5 * (rm->lo[k] + rm->hi[k]);
-                    double hw_r = 0.5 * (rm->hi[k] - rm->lo[k]);
-                    double gap = axis_gap(c_lo[k], c_hw[k], c_r, hw_r, k);
-                    if(gap <= 0) continue;
-                    if(gap > search_r) { overlaps = 0; break; }
-                    dist2 += gap * gap;
-                }
-                if(overlaps && dist2 < search_r2) need_from[rt] = 1;
-            }
-        }
-    }
-
-    /* Pass 2: derive send_to[lt][task] from peers' need_from directly.
-     *
-     * Earlier versions recomputed an "active-on-the-other-side" overlap test
-     * here. That's algebraically the same predicate as peer's pass 1 — but
-     * the two ranks running floating-point min-distance arithmetic on the
-     * same all_meta blob can disagree on a tile pair that lies right at the
-     * search-radius threshold. When they do, A says send_count[B]=N and B
-     * says recv_count[A]=N±1, and the downstream Alltoallv truncates with
-     * MPI_ERR_TRUNCATE. Killing the recompute entirely makes the two sides
-     * bit-identical by construction.
-     *
-     * Cost of the Allgather: total_tiles*NTask ints (~1.5 MB at 2 ranks ×
-     * 200k tiles, scales as O(NTask^2) — switch to Alltoall of per-rank
-     * slices if NTask grows past ~100). The pass-1 cost is unchanged: outer
-     * loop active-gated, ~handful of tiles on tiny-N. */
-    int *all_need_from = (int *) malloc((size_t)NTask * total_tiles * sizeof(int));
-    if(gizmo_verbose_diag()) {
-        printf("[GX rank=%d call=%d] BEFORE Allgather(need_from): total_tiles=%d NTask=%d\n",
-               ThisTask, this_call, total_tiles, NTask);
-        fflush(stdout);
-    }
-    MPI_Allgather(need_from, total_tiles, MPI_INT,
-                  all_need_from, total_tiles, MPI_INT, MPI_COMM_WORLD);
-    if(gizmo_verbose_diag()) {
-        printf("[GX rank=%d call=%d] AFTER  Allgather(need_from) OK\n", ThisTask, this_call);
-        fflush(stdout);
-    }
-    for(task = 0; task < NTask; task++)
-    {
-        if(task == ThisTask) continue;
-        const int *peer_need = all_need_from + (size_t)task * total_tiles;
-        for(int lt_idx = 0; lt_idx < local_ntiles; lt_idx++) {
-            send_to[lt_idx * NTask + task] = peer_need[my_tile_start + lt_idx];
-        }
-    }
-    free(all_need_from);
-
-    /* ================================================================
-       Step 4: Compute per-task send/recv counts from overlap results.
-       ================================================================ */
-    int *recv_count = (int *) mymalloc("ghost_rc", NTask * sizeof(int));
-    int *send_count = (int *) mymalloc("ghost_sc", NTask * sizeof(int));
-    memset(recv_count, 0, NTask * sizeof(int));
-    memset(send_count, 0, NTask * sizeof(int));
-
-    for(task = 0; task < NTask; task++) {
-        if(task == ThisTask) continue;
-        /* Recv: remote tiles we need from this task */
-        for(int rt = tile_disp[task]; rt < tile_disp[task] + all_ntiles[task]; rt++) {
-            if(need_from[rt]) recv_count[task] += all_meta[rt].count;
-        }
-        /* Send: our tiles this task needs */
-        for(int lt = 0; lt < local_ntiles; lt++) {
-            if(send_to[lt * NTask + task]) send_count[task] += local_meta[lt].count;
-        }
-    }
-
-    /* Compute totals and displacements */
-    int total_recv = 0, total_send = 0;
-    int *recv_disp = (int *) mymalloc("ghost_rd", NTask * sizeof(int));
-    int *send_disp = (int *) mymalloc("ghost_sd", NTask * sizeof(int));
-    recv_disp[0] = 0; send_disp[0] = 0;
-    for(task = 0; task < NTask; task++) {
-        total_recv += recv_count[task];
-        total_send += send_count[task];
-        if(task > 0) {
-            recv_disp[task] = recv_disp[task-1] + recv_count[task-1];
-            send_disp[task] = send_disp[task-1] + send_count[task-1];
-        }
-    }
-
-    int tiles_needed = 0, tiles_sent = 0;
-    for(int rt = 0; rt < total_tiles; rt++) tiles_needed += need_from[rt];
-    for(int lt = 0; lt < local_ntiles; lt++) {
-        for(task = 0; task < NTask; task++) { if(send_to[lt * NTask + task]) { tiles_sent++; break; } }
-    }
-
-    double t_ghost_overlap = timediff(t_phase_overlap_start, my_second()); /* steps 3+4 (overlap + schedule) */
-    double t_phase_mpi_start = my_second();
-
-    /* Check space: ghost particles are appended to P[]/CellP[] arrays, which are
-       allocated to All.MaxPart = PartAllocFactor * (TotNumPart / NTask).
-       If there isn't enough room, we MUST exit — silently skipping would produce
-       wrong results (incomplete neighbor data near domain boundaries). */
-    if(NumPart + total_recv > All.MaxPart) {
-        double needed_factor = (double)(NumPart + total_recv) / ((double)All.TotNumPart / NTask);
-        printf("\n=======================================================================\n");
-        printf("ERROR: Ghost exchange requires %d ghost particles on task %d,\n", total_recv, ThisTask);
-        printf("  but only %d free slots available (NumPart=%d, MaxPart=%d).\n",
-               All.MaxPart - NumPart, NumPart, All.MaxPart);
-        printf("  Current PartAllocFactor = %.2f\n", All.PartAllocFactor);
-        printf("  Minimum PartAllocFactor needed = %.2f (recommend %.2f for safety)\n",
-               needed_factor, needed_factor * 1.2);
-        printf("  Fix: increase PartAllocFactor in your parameterfile to at least %.1f\n",
-               needed_factor * 1.2);
-        printf("  (or increase the number of MPI ranks to reduce particles per rank)\n");
-        printf("=======================================================================\n");
-        fflush(stdout);
-        gizmo_request_controlled_stop(7701, "ghost_exchange: tile-overlap ghost append would exceed MaxPart (raise PartAllocFactor)", __FILE__, __LINE__, __FUNCTION__);
-    }
-    /* Per-rank capacity check above is asymmetric; drain it at this all-rank poll
-     * BEFORE Step 5, so no rank appends ghosts past MaxPart (OOB) or desyncs the
-     * collective pack/exchange. Every rank reaches this unconditionally. */
-    gizmo_exit_bad_stop_if_requested("ghost_exchange:capacity");
-
-    /* ================================================================
-       Step 5: Pack particles from tiles needed by each task.
-       ================================================================ */
-    struct particle_data *send_P = (struct particle_data *) mymalloc("ghost_sP",
-        (total_send > 0 ? total_send : 1) * sizeof(struct particle_data));
-    struct gas_cell_data *send_CellP = (struct gas_cell_data *) mymalloc("ghost_sC",
-        (total_send > 0 ? total_send : 1) * sizeof(struct gas_cell_data));
-    /* Record home index of each sent particle for ghost writeback */
-    int *send_home_idx = (int *) malloc((total_send > 0 ? total_send : 1) * sizeof(int));
-
-    int *task_offset = (int *) mymalloc("ghost_toff", NTask * sizeof(int));
-    memcpy(task_offset, send_disp, NTask * sizeof(int));
-
-    for(task = 0; task < NTask; task++)
-    {
-        if(send_count[task] <= 0) continue;
-        for(int t = 0; t < local_ntiles; t++)
-        {
-            if(!send_to[t * NTask + task]) continue;
-            for(int s = 0; s < local_meta[t].count; s++)
-            {
-                if(task_offset[task] >= send_disp[task] + send_count[task]) break;
-                int j = pool[tile_first[t] + s];
-                int off = task_offset[task]++;
-                send_P[off] = P[j];
-                send_home_idx[off] = j; /* record home index for writeback provenance */
-                if(P[j].Type == 0 && j < N_gas)
-                    send_CellP[off] = CellP[j];
-                else
-                    memset(&send_CellP[off], 0, sizeof(struct gas_cell_data));
-            }
-        }
-    }
-
-    /* ================================================================
-       Step 6: Exchange via MPI_Alltoallv.
-       ================================================================ */
-    /* Per-particle exchange: send_count/recv_count/send_disp/recv_disp are
-     * already in element units. gizmo_mpi_alltoallv_typed builds a contiguous
-     * MPI_Datatype per call so element-count int*'s drive the wire — dodging
-     * the 2.1 GB per-peer int-overflow that bites fire_m11i at >~6M parts/rank. */
-    if(gizmo_verbose_diag()) {
-        int ts=0, tr=0;
-        for(int tt=0; tt<NTask; tt++) { ts += send_count[tt]; tr += recv_count[tt]; }
-        printf("[GX rank=%d call=%d] BEFORE Alltoallv(P): total_send=%d total_recv=%d send[0]=%d recv[0]=%d\n",
-               ThisTask, this_call, ts, tr, send_count[0], recv_count[0]);
-        fflush(stdout);
-    }
-    gizmo_mpi_alltoallv_typed(send_P, send_count, send_disp,
-                              &P[NumPart], recv_count, recv_disp,
-                              sizeof(struct particle_data), MPI_COMM_WORLD);
-    if(gizmo_verbose_diag()) {
-        printf("[GX rank=%d call=%d] AFTER  Alltoallv(P) OK\n", ThisTask, this_call);
-        fflush(stdout);
-    }
-
-    /* CellP exchange: only meaningful when the simulation has any gas
-       particles globally. With TotN_gas==0 (N-body / DM-only runs), CellP
-       is allocated to size 0, so writing to &CellP[NumPart] would dereference
-       an out-of-bounds pointer. Skip the CellP alltoallv in that case —
-       no gas ghosts can exist if no gas exists anywhere. */
-    if(All.TotN_gas > 0) {
-        if(gizmo_verbose_diag()) {
-            printf("[GX rank=%d call=%d] BEFORE Alltoallv(CellP)\n", ThisTask, this_call);
-            fflush(stdout);
-        }
-        gizmo_mpi_alltoallv_typed(send_CellP, send_count, send_disp,
-                                  &CellP[NumPart], recv_count, recv_disp,
-                                  sizeof(struct gas_cell_data), MPI_COMM_WORLD);
-        if(gizmo_verbose_diag()) {
-            printf("[GX rank=%d call=%d] AFTER  Alltoallv(CellP) OK\n", ThisTask, this_call);
-            fflush(stdout);
-        }
-    }
-
-    /* Update counts */
-    NumGhostParticles = total_recv;
-    NumPart += total_recv;
-
-    /* Diagnostic: ghost composition by Type. If a hydro-context exchange is
-     * pulling non-supply Type ghosts back, the type-mask refactor needs to
-     * gate them out. Gated on GIZMO_VERBOSE_DIAG=1. */
-    if(gizmo_verbose_diag() && total_recv > 0) {
-        int by_type[6] = {0,0,0,0,0,0};
-        for(int g = 0; g < total_recv; g++) {
-            int gi = NumPart_before_ghost + g;
-            int tt = (int)P[gi].Type;
-            if(tt >= 0 && tt < 6) by_type[tt]++;
-        }
-        printf("[GX_GHOSTTYPE rank=%d call=%d caller=%s total_recv=%d  T0(cells)=%d T1=%d T2=%d T3=%d T4=%d T5=%d]\n",
-               ThisTask, this_call, (spec->caller_name ? spec->caller_name : "?"),
-               total_recv,
-               by_type[0], by_type[1], by_type[2], by_type[3], by_type[4], by_type[5]);
-        fflush(stdout);
-    }
-
-    /* Phase-0 import-waste diagnostic — see gx_print_waste(). */
-    gx_print_waste(spec, this_call, total_recv);
-
-    /* Multi-rank correctness: ghost slots [NumPart_before_ghost, NumPart) just
-     * received fresh particle_data from remote ranks via MPI_Alltoallv. Their
-     * KernelRadius values overwrote whatever was in those local P[] slots
-     * (uninitialized or stale from prior step's ghost import). Any subsequent
-     * cached gpu_ngb_list_build reading compact_xyzh[j*4+3] for h_j on those
-     * slots would see stale values without this dirty-mark, silently missing
-     * symmetric neighbor pairs where r<h_ghost.  Single-rank runs hit this
-     * branch only when NumGhostParticles>0 (rare for true 1-rank), so this
-     * fix is functionally a multi-rank correctness guarantee. */
-    if(NumGhostParticles > 0) {
-        gpu_compact_xyzh_mark_h_dirty_range(NumPart_before_ghost, NumPart);
-    }
-    /* SIDX lifecycle notify: fires on every rank for every exchange completion,
-     * INCLUDING the count==0 / no-receive path. count==0 invalidates any
-     * cached ghost segment from a prior import (no stale-ghost survival). */
-    gpu_sidx_notify_ghost_imported(NumPart_before_ghost, NumGhostParticles);
-
-    /* ================================================================
-       Step 7: Build ghost provenance map for writeback.
-       Exchange home indices so each ghost knows its home rank + index.
-       ================================================================ */
-    {
-        /* Exchange home indices: send_home_idx[total_send] → recv_home_idx[total_recv] */
-        int *recv_home_idx = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
-        if(gizmo_verbose_diag()) {
-            printf("[GX rank=%d call=%d] BEFORE Alltoallv(home_idx)\n", ThisTask, this_call);
-            fflush(stdout);
-        }
-        gizmo_mpi_alltoallv_typed(send_home_idx, send_count, send_disp,
-                                  recv_home_idx, recv_count, recv_disp,
-                                  sizeof(int), MPI_COMM_WORLD);
-        if(gizmo_verbose_diag()) {
-            printf("[GX rank=%d call=%d] AFTER  Alltoallv(home_idx) OK\n", ThisTask, this_call);
-            fflush(stdout);
-        }
-
-        /* Build per-ghost provenance: home_rank and home_index */
-        ghost_home_rank_map = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
-        ghost_home_index_map = recv_home_idx; /* take ownership — freed in cleanup */
-        for(task = 0; task < NTask; task++) {
-            for(int g = 0; g < recv_count[task]; g++) {
-                ghost_home_rank_map[recv_disp[task] + g] = task;
-            }
-        }
-
-        /* Preserve comm maps for reverse Alltoallv (malloc copies of mymalloc'd arrays) */
-        ghost_wb_recv_count = (int *) malloc(NTask * sizeof(int));
-        ghost_wb_recv_disp  = (int *) malloc(NTask * sizeof(int));
-        ghost_wb_send_count = (int *) malloc(NTask * sizeof(int));
-        ghost_wb_send_disp  = (int *) malloc(NTask * sizeof(int));
-        memcpy(ghost_wb_recv_count, recv_count, NTask * sizeof(int));
-        memcpy(ghost_wb_recv_disp,  recv_disp,  NTask * sizeof(int));
-        memcpy(ghost_wb_send_count, send_count, NTask * sizeof(int));
-        memcpy(ghost_wb_send_disp,  send_disp,  NTask * sizeof(int));
-    }
-
-    double t_ghost_mpi = timediff(t_phase_mpi_start, my_second()); /* steps 5+6 (pack + MPI + unpack) */
-    double t_ghost_end = my_second();
-    double t_ghost_total = timediff(t_ghost_start, t_ghost_end);
-
-    /* Active-count diagnostic (gated on GIZMO_VERBOSE_DIAG; collective so all
-     * ranks must call). Lets us correlate ghost-exchange wall with how many
-     * particles are actually active on this step. */
-    int n_active_global = 0;
-    if(gizmo_verbose_diag()) {
-        int n_active = (int)ActiveParticleList.size();
-        printf("[GX rank=%d call=%d] BEFORE MPI_Reduce(n_active=%d)\n", ThisTask, this_call, n_active);
-        fflush(stdout);
-        MPI_Reduce(&n_active, &n_active_global, 1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
-        printf("[GX rank=%d call=%d] AFTER  MPI_Reduce OK active_global=%d\n", ThisTask, this_call, n_active_global);
-        fflush(stdout);
-    }
-    if(ThisTask == 0) {
-        PRINT_STATUS("Ghost exchange: %d local + %d ghost = %d total (recv %d tiles, sent %d/%d) [%.4f s]",
-                     NumPart_before_ghost, NumGhostParticles, NumPart,
-                     tiles_needed, tiles_sent, local_ntiles, t_ghost_total);
-        if(gizmo_verbose_diag()) {
-            printf("  ghost_exchange phases: tiles_build=%.4f meta_allgather=%.4f overlap+sched=%.4f pack+mpi=%.4f total=%.4f  active_global=%d\n",
-                   t_ghost_tiles, t_ghost_meta, t_ghost_overlap, t_ghost_mpi, t_ghost_total,
-                   n_active_global);
-            fflush(stdout);
-        }
-    }
-    /* Warn if ghost particles used >80% of available headroom */
-    if(NumPart > 0.8 * All.MaxPart) {
-        double usage_frac = (double)NumPart / (double)All.MaxPart;
-        PRINT_WARNING("Ghost exchange: particle arrays %.0f%% full (%d/%d). "
-                      "Consider increasing PartAllocFactor (currently %.2f) to avoid running out of space.",
-                      100.0 * usage_frac, NumPart, All.MaxPart, All.PartAllocFactor);
-    }
-
-    /* Cleanup: mymalloc in reverse order, then free malloc'd send metadata */
-    myfree(task_offset);
-    myfree(send_CellP); myfree(send_P);
-    myfree(send_disp); myfree(recv_disp);
-    myfree(send_count); myfree(recv_count);
-    free(send_home_idx);
-    free(send_to); free(need_from);
-    free(all_meta); free(tile_disp); free(all_ntiles);
-    free(tile_first); free(local_meta); free(pool);
+    if(required > (long long)All.MaxPart) {return 0;}
+    if(All.TotN_gas > 0 && required > (long long)All.MaxPartGas) {return 0;}
+    return 1;
 }
 
+/* SSOT for "what a send slot contains": one exported particle's P (+ gas CellP,
+   zeroed for non-gas). Used by BOTH import pack loops and ghost_refresh_values()
+   so the refresh cannot drift from import. src_P/src_CellP are the value source
+   (production import + refresh pass P/CellP; the refresh harness passes a copy). */
+static inline void gx_pack_send_slot(const struct particle_data *src_P,
+                                     const struct gas_cell_data *src_CellP,
+                                     int j,
+                                     struct particle_data *dst_P,
+                                     struct gas_cell_data *dst_CellP)
+{
+    *dst_P = src_P[j];
+    if(src_P[j].Type == 0 && j < N_gas) *dst_CellP = src_CellP[j];
+    else                                memset(dst_CellP, 0, sizeof(struct gas_cell_data));
+}
 
-/* ============================================================================
- * Request-driven ghost exchange (Phase 2).
+/* Time every particle in the live ghost pool is current to, or -1 when there is
+ * no live certified pool. Set once per import/refresh, after every exported slot
+ * has been advanced to that time, and cleared wherever the pool it describes
+ * stops existing.
  *
- * Replaces the tile-overlap candidate generator + whole-tile MPI payload of
- * ghost_exchange_tile_overlap_impl with:
- *   1. Each rank builds a list of compact query records {pos[3], h, _pad}
- *      for each LOCAL active particle matching spec->request_type_mask.
- *   2. Per-rank query counts via Allgather; queries themselves via Allgatherv.
- *   3. For each remote rank's queries, walk the LOCAL pool and apply the
- *      EXACT predicate per particle (r_ij < h_i for ONEWAY,
- *      r_ij < max(h_i, h_j) for SYMMETRIC). Mark matched local pool indices
- *      in a bitmask per peer rank to dedupe (same j matched by N queries
- *      ships once).
- *   4. Per-peer match list is the basis for Alltoallv pack.
- *   5. Alltoallv particle_data + gas_cell_data + home_idx (existing typed
- *      Alltoallv used for the legacy path).
- *   6. Install as ghosts (NumPart += total_recv, mark dirty for compact_xyzh,
- *      build ghost_home_*_map, save ghost_wb_* arrays).
+ * Consumers compare it against the time they need rather than trusting it
+ * outright, so a stale or cleared stamp costs a per-particle check and never a
+ * wrong answer. Nothing can corrupt it in the other direction, because no path
+ * moves a particle backwards -- drift_particle refuses that outright. */
+static integertime g_ghost_pool_current_ti = -1;
+integertime ghost_pool_current_ti(void) { return g_ghost_pool_current_ti; }
+
+/* Advance every particle about to be exported to the current time, so nothing
+ * goes on the wire behind the time its receiver will read it at.
  *
- * Killshot diagnostic on Vista (job 694703) showed the legacy path imports
- * with 99.97-100% waste — millions of particles imported per call, of which
- * <1000 are actual neighbors under the criterion that imported them. This
- * path's match step performs the EXACT predicate before pack, so per-call
- * waste is zero by construction (modulo a small over-supply factor from
- * ghosts that pass for one query but turn out unused after kernel).
+ * A ghost shipped behind the current time has to be advanced again by every rank
+ * that receives it, in neighbour-list order, inside the barrier-sensitive part of
+ * the dispatch -- work the owner can do once, in pool order, here. It also lets a
+ * receiver rely on the pool's currency instead of re-deriving it per particle,
+ * and it is a prerequisite for ever shipping a compact ghost record: the fields
+ * the drift needs are exactly the ones a compaction would drop.
  *
- * For now the local-pool walk is a flat O(N_local_tiles * N_remote_queries)
- * scan with bbox-vs-sphere prune at the tile level; per-particle accept at
- * the leaf. A BVH speedup is straightforward later (the all-particle BVH
- * already used by the GPU neighbor list can be reused) but not a Phase-2
- * blocker — even the flat scan is dominated by per-particle work for the
- * tiny-N case that motivates this restructure.
- * ============================================================================ */
+ * Threaded, because the drift is real per-particle work -- it runs the implicit
+ * thermochemistry solve through set_eos_pressure. That requires each particle be
+ * visited exactly once: a particle exported to several ranks appears once per
+ * destination, and two threads testing its Ti_current before either writes would
+ * advance it twice. Establishing the distinct set first is what keeps the
+ * parallel pass safe, at one stamp compare per slot; the stamp is
+ * generation-counted so it never needs clearing between calls. */
+/* Returns 0 when every exported slot stands at t_now, nonzero when the drift that
+ * would have advanced them did not complete -- see drift_particles_batch. The pool
+ * stamp the callers publish rests on this having succeeded on EVERY rank, so a
+ * caller that stamps regardless would assert a currency the pool does not have,
+ * and the scan that would notice is the one the stamp suppresses. */
+/* The distinct particles behind a time, gathered from one or more index lists and
+ * then drifted together: begin, add each list, drift.  The batch drift threads over
+ * the particles it is handed, so each must appear once -- two threads advancing the
+ * same particle would drift it twice.  The stamp is generation-counted, so it never
+ * needs clearing between calls, and it is sized once to the particle count.
+ *
+ * The work list holds only the particles actually behind, so it is both the drift
+ * list and the h-dirty list.  drift_particle rescales KernelRadius, so a mark is owed
+ * for a particle that moved -- but marking every listed particle would drive the
+ * dirty tracker toward a full-pool refresh on the many steps where nothing was
+ * behind.
+ *
+ * begin and add return nonzero when their storage cannot grow; nothing has been
+ * drifted then, and a controlled stop is requested, because the particles these
+ * lists hold would otherwise be used behind the current time. */
+static std::vector<unsigned int> gx_behind_seen;
+static unsigned int gx_behind_seen_gen = 0;
+static std::vector<int> gx_behind_list;
+
+static int gx_drift_distinct_storage_failed(void)
+{
+    printf("ghost_exchange: task %d could not grow the list of particles to drift\n", ThisTask);
+    fflush(stdout);
+    gizmo_request_controlled_stop(7739, "ghost_exchange: could not allocate the drift work list",
+                                  __FILE__, __LINE__, __FUNCTION__);
+    return 1;
+}
+
+static int gx_drift_distinct_begin(void)
+{
+    try {
+        if(gx_behind_seen.size() < (size_t)NumPart) {gx_behind_seen.assign((size_t)NumPart, 0u);}
+    } catch(const std::bad_alloc &) {return gx_drift_distinct_storage_failed();}
+    if(++gx_behind_seen_gen == 0u) {std::fill(gx_behind_seen.begin(), gx_behind_seen.end(), 0u); gx_behind_seen_gen = 1u;}
+    gx_behind_list.clear();
+    return 0;
+}
+
+static int gx_drift_distinct_add(const int *idx, int n, integertime t_now)
+{
+    try {
+        for(int k = 0; k < n; k++) {
+            const int j = idx[k];
+            if(j < 0 || j >= NumPart) {continue;}
+            if(gx_behind_seen[(size_t)j] == gx_behind_seen_gen) {continue;}
+            gx_behind_seen[(size_t)j] = gx_behind_seen_gen;
+            if(P[j].Ti_current != t_now) {gx_behind_list.push_back(j);}
+        }
+    } catch(const std::bad_alloc &) {return gx_drift_distinct_storage_failed();}
+    return 0;
+}
+
+/* Returns 0 when every gathered particle stands at t_now, nonzero when the drift that
+ * would have advanced them did not complete -- see drift_particles_batch. */
+static int gx_drift_distinct_to_time(integertime t_now)
+{
+    if(gx_behind_list.empty()) {return 0;}
+    const int n_behind = (int)gx_behind_list.size();
+    const int *behind_idx = gx_behind_list.data();
+    const int drift_status = drift_particles_batch(behind_idx, n_behind, t_now);
+    gizmo_mark_kernel_radius_dirty_indices(behind_idx, n_behind);
+    return drift_status;
+}
+
+static int gx_certify_send_list_current(const int *home_idx, int n_slots, integertime t_now)
+{
+    if(!home_idx || n_slots <= 0) {return 0;}
+    if(gx_drift_distinct_begin() != 0 || gx_drift_distinct_add(home_idx, n_slots, t_now) != 0) {return 1;}
+    return gx_drift_distinct_to_time(t_now);
+}
+
+/* The receiver's half of discovery, shared by both backends.  A backend walks its
+ * envelopes and records, per envelope, the local particles that may be neighbours
+ * once drifted to the current time -- a superset, because a particle it did not
+ * drift may have moved since its position was stored.  This settles each row:
+ * drift the distinct candidates of the whole batch to the current time, keep
+ * exactly those the query accepts at their current position and radius, and hand
+ * their pool slots to the send set.  Accepting on stored positions instead would
+ * both miss particles that moved into reach and send ones that moved out of it.
+ *
+ * Nothing is emitted unless every candidate was drifted: storage that cannot grow,
+ * or a drift that did not complete, fails the batch before its first emission.
+ * Rows must arrive with peers in ascending order (the send set's contract), each with
+ * candidate storage of its own: a row's candidates are compacted in place, so no second
+ * buffer is needed, and rows are compacted at the same time on different threads.  The accept
+ * pass runs on all threads; the emission pass after it stays in row order. */
+int gx_send_set_accept_rows(struct ghost_send_set *s, struct gx_candidate_row *rows, long n_rows,
+                            int search_mode, mode_b_radius_policy_t radius_policy,
+                            double j_radius_scale, double safety_factor)
+{
+    if(s->failed) {return 1;}
+    const integertime t_now = All.Ti_Current;
+    /* The pool is reused only while it was built over exactly this particle set, and holds every
+       particle of positive mass; a candidate the walks could return is therefore always in it.  One
+       that is not, or a map of another size, means the cache is stale or the walk is malformed, and
+       dropping the candidate would silently narrow the answer -- so the run stops instead. */
+    if(!s->j_to_pool || s->npart_bound != NumPart) {
+        printf("ghost_exchange: task %d supply map covers %d particles, the rank holds %d\n", ThisTask, s->npart_bound, NumPart);
+        fflush(stdout);
+        gizmo_request_controlled_stop(7738, "ghost_exchange: receiver supply map does not match the particle set",
+                                      __FILE__, __LINE__, __FUNCTION__);
+        s->failed = 1;
+        return 1;
+    }
+
+    /* Every candidate must be a particle of this set with a supply-pool slot (above).  The rows are tested on all
+       threads; only a failure rescans them in order, so the message names the first bad candidate. */
+    const int rows_threaded = gizmo_host_threads_take(HOST_THREAD_NEIGHBOUR_WORK, n_rows);
+    int any_outside = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) reduction(|:any_outside) if(rows_threaded)
+#endif
+    for(long r = 0; r < n_rows; r++) {
+        const struct gx_candidate_row *row = &rows[r];
+        for(int c = 0; c < row->count; c++) {
+            const int j = row->local_index[c];
+            const int pp = (j >= 0 && j < NumPart) ? s->j_to_pool[j] : -1;
+            if(pp < 0 || pp >= s->num_pool) {any_outside = 1;}
+        }
+    }
+    for(long r = 0; any_outside && r < n_rows; r++) {
+        const struct gx_candidate_row *row = &rows[r];
+        for(int c = 0; c < row->count; c++) {
+            const int j = row->local_index[c];
+            const int pp = (j >= 0 && j < NumPart) ? s->j_to_pool[j] : -1;
+            if(pp < 0 || pp >= s->num_pool) {
+                printf("ghost_exchange: task %d receiver candidate %d (of 0..%d) has no supply-pool slot\n", ThisTask, j, NumPart - 1);
+                fflush(stdout);
+                gizmo_request_controlled_stop(7738, "ghost_exchange: receiver candidate outside the supply pool",
+                                              __FILE__, __LINE__, __FUNCTION__);
+                s->failed = 1;
+                return 1;
+            }
+        }
+    }
+
+    if(gx_drift_distinct_begin() != 0) {s->failed = 1; return 1;}
+    for(long r = 0; r < n_rows; r++) {
+        if(gx_drift_distinct_add(rows[r].local_index, rows[r].count, t_now) != 0) {s->failed = 1; return 1;}
+    }
+    if(gx_drift_distinct_to_time(t_now) != 0) {s->failed = 1; return 1;}
+
+    /* Exact acceptance at current positions; accepted pool slots replace the
+     * candidates at the front of each row.  Mass is tested again because the drift
+     * can remove a particle (an outflow boundary zeroes it).  Reach comes from THIS caller's spec, not
+     * from whatever policy the cached pool happened to be built under: pool
+     * membership is reused across differing radius policies, and only the tile/BVH/
+     * compact geometry may use the build-time policy, because its leaf h was baked
+     * with it.  Each row compacts only its own list, so the rows are accepted on all threads. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 64) if(rows_threaded)
+#endif
+    for(long r = 0; r < n_rows; r++) {
+        struct gx_candidate_row *row = &rows[r];
+        const struct gx_export_envelope_t *e = row->envelope;
+        int n_accepted = 0;
+        for(int c = 0; c < row->count; c++) {
+            const int j = row->local_index[c];
+            if(!(P[j].Mass > 0)) {continue;}
+            const double hj = gx_policy_scaled_h(j, radius_policy, j_radius_scale, safety_factor);
+            if(gx_pair_accept_wrap_and_test(e->pos[0] - (double)P[j].Pos[0],
+                                            e->pos[1] - (double)P[j].Pos[1],
+                                            e->pos[2] - (double)P[j].Pos[2],
+                                            e->h, hj, search_mode)) {
+                row->local_index[n_accepted++] = s->j_to_pool[j];
+            }
+        }
+        row->count = n_accepted;
+    }
+
+    for(long r = 0; r < n_rows; r++) {
+        if(rows[r].count > 0 &&
+           gx_send_set_emit(s, rows[r].peer, rows[r].local_index, rows[r].count) != 0) {return 1;}
+    }
+    return 0;
+}
+
+/* SSOT for the forward particle+cell transport: pack the exported slots and carry
+   them with two typed Alltoallv calls (P always; CellP only when gas exists
+   globally) with element-unit counts. Used by BOTH import impls (materialising
+   ghosts at &P[NumPart]) and ghost_refresh_values() (overwriting existing ghost
+   slots at &P[NumPart_before_ghost]). ghost_refresh_values_compact() passes a
+   compact record instead: one Alltoallv of rec->bytes per slot, always received into
+   staging and unpacked by the record into the existing ghost slots. Verbose per-impl
+   diagnostics stay at the call sites; only the pack and the transport are factored here.
+
+   The payload is carried in rounds rather than staged whole. A crowded step exports
+   a large multiple of a rank's own particles -- a near-all-active FIF step asked for
+   1110 MB of particle_data + gas_cell_data at once, more than the whole working pool
+   -- and staging that in one piece made this transport something that has to fit,
+   which is exactly what the pool is not sized for: it counts only what cannot be
+   broken up, and expects everything else to take more rounds when there is less room
+   (see arena_megabytes_from_tenants). Rounds put this transport back under that rule,
+   so a bigger pool buys fewer rounds and never decides whether the step works.
+
+   A round carries, for every peer, the next slice of that peer's run. Both ends
+   apply the same rule to the same per-peer counts, which were exchanged before this
+   is called, so each rank already knows what it will receive in each round and no
+   further count exchange is needed. Slices land at their final offsets, so the
+   delivered pool is identical to what a single round produced. */
+static void gx_pack_and_forward_particle_exchange(const int *send_home_idx,
+                                                  const int *send_count, const int *send_disp,
+                                                  struct particle_data *dst_P,
+                                                  struct gas_cell_data *dst_CellP,
+                                                  const int *recv_count, const int *recv_disp,
+                                                  const struct ghost_compact_record *rec,
+                                                  const int *recv_target_slots = NULL,
+                                                  int agreed_one_round = 0)
+{
+    /* rec, when given, carries only a compact record per slot (a value refresh of a few
+       fields of gas cells): packed by rec->pack, always received into staging and
+       unpacked into the ghost slots by rec->unpack. Otherwise each slot is the whole
+       particle and cell. When agreed_one_round is set on a compact refresh, the caller
+       has already collectively verified that every rank fits a single round and has work
+       to exchange, so the capacity collectives below are bypassed while reusing this
+       single pack/Alltoallv/unpack implementation. */
+    const size_t slot_bytes = rec ? rec->bytes : sizeof(struct particle_data) + sizeof(struct gas_cell_data);
+    /* Where the particle storage is CUDA managed memory, MPI does not write it directly: each round is received
+       into host staging and copied in (gizmo_particle_storage_needs_staged_mpi_receive).  Elsewhere the round is
+       received in place, as it always was. */
+    const int recv_staged = rec ? 1 : gizmo_particle_storage_needs_staged_mpi_receive();
+    const int recv_cellp = !rec && recv_staged && (All.TotN_gas > 0);
+    const int staging_blocks = (rec ? 1 : 2) + (recv_staged ? 1 : 0) + (recv_cellp ? 1 : 0) + 4 + (recv_staged ? 1 : 0);
+
+    int slots_per_peer = INT_MAX;
+    long long tightest_free = 0;
+    int rounds = 1;
+    long long heaviest_rank_bytes = 0;
+    size_t staging_bytes = 0;
+    int short_local = 0, short_any = 0;
+    if(!(agreed_one_round && rec != NULL)) {
+    /* How many slots per peer a round may carry. Sized from the room this rank has
+       now, shared out over the peers a round touches, and reduced to what the
+       tightest rank can manage so every rank cuts its runs at the same place. At
+       least one slot per peer: a round that cannot be afforded is reported below
+       rather than skipped, or the transport would never finish.
+
+       Half the free room, not all of it (a quarter when the round is also received
+       into staging): the staging buffers are taken while
+       the callers still hold their own working arrays, and a round sized to the
+       last free byte would be refused by the check below and turn a run that fits
+       into a stop. */
+    slots_per_peer = 1;
+    {
+        const size_t per_peer = slot_bytes * (size_t) ((NTask > 0) ? NTask : 1);
+        long long affordable = (per_peer > 0) ? (long long) (((size_t) FreeBytes / (recv_staged ? 4 : 2)) / per_peer) : 1;
+        if(affordable < 1) {affordable = 1;}
+        if(affordable > INT_MAX) {affordable = INT_MAX;}
+        /* The room left on the tightest rank rides along with the agreement, so
+           reporting it costs no collective of its own. */
+        long long want[2] = {affordable, (long long) FreeBytes}, least[2] = {1, 0};
+        MPI_Allreduce(want, least, 2, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+        slots_per_peer = (least[0] > 0) ? (int) least[0] : 1;
+        tightest_free  = least[1];
+    }
+
+    /* How many rounds cover the longest run anywhere. A rank with nothing to send
+       still has to enter every round its peers send in, so the longest run in either
+       direction on any rank sets the count for all of them.
+
+       The first round is the largest -- every peer contributes a full slice, and a
+       later round's slice can only be shorter -- and each round gives its buffers
+       back before the next takes any, so asking once whether the first round fits
+       answers the question for all of them. */
+    {
+        long long longest_run = 0, carried = 0, first_round = 0, first_recv_round = 0;
+        for(int t = 0; t < NTask; t++) {
+            if(send_count[t] > longest_run) {longest_run = send_count[t];}
+            if(recv_count[t] > longest_run) {longest_run = recv_count[t];}
+            carried += send_count[t];
+            first_round += (send_count[t] < slots_per_peer) ? send_count[t] : slots_per_peer;
+            first_recv_round += (recv_count[t] < slots_per_peer) ? recv_count[t] : slots_per_peer;
+        }
+        const size_t first_slots = (size_t) (first_round > 0 ? first_round : 1);
+        staging_bytes = rec ? gizmo_mymalloc_rounded_size(first_slots * rec->bytes)
+                            : gizmo_mymalloc_rounded_size(first_slots * sizeof(struct particle_data))
+                              + gizmo_mymalloc_rounded_size(first_slots * sizeof(struct gas_cell_data));
+        /* the per-peer count and offset arrays (four, five when staged) are taken before the round's buffers */
+        staging_bytes += (size_t) (4 + (recv_staged ? 1 : 0)) * gizmo_mymalloc_rounded_size((size_t) NTask * sizeof(int));
+        if(recv_staged) {
+            const size_t first_recv_slots = (size_t) (first_recv_round > 0 ? first_recv_round : 1);
+            if(rec) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * rec->bytes);}
+            else {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct particle_data));}
+            if(recv_cellp) {staging_bytes += gizmo_mymalloc_rounded_size(first_recv_slots * sizeof(struct gas_cell_data));}
+        }
+        short_local = gizmo_alloc_fits_this_rank(staging_bytes, staging_blocks) ? 0 : 1;
+        /* What this rank puts on the wire, and whether it can afford a round, travel
+           with the same agreement: the figure worth reporting belongs to whichever
+           rank carries most, and that is not reliably rank 0. One rank short stops
+           them all, together, before a byte is taken. */
+        long long mine[3] = {longest_run, carried * (long long) slot_bytes, short_local};
+        long long most[3] = {0, 0, 0};
+        MPI_Allreduce(mine, most, 3, MPI_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+        if(most[0] == 0 && !short_any) {return;}   /* nothing to send or receive on any rank */
+        rounds = (int) ((most[0] + slots_per_peer - 1) / slots_per_peer);
+        if(rounds < 1) {rounds = 1;}
+        heaviest_rank_bytes = most[1];
+        short_any = (most[2] != 0);
+    }
+
+    if(short_any)
+    {
+        if(short_local) {
+            /* Two different shortages reach here: not enough bytes free, or no room
+               left in the arena's table of live blocks. Say which, because raising
+               the pool answers the first and does nothing at all for the second. */
+            if((long long) staging_bytes > (long long) FreeBytes) {
+                printf("Ghost exchange: rank %d needs %g MB to carry one round of exported particles but "
+                       "has %g MB of working memory left. Raise Working_Mem_Pool_Per_Task_in_MB, or spread "
+                       "the run over more ranks. Stopping.\n",
+                       ThisTask, (double) staging_bytes / (1024.0 * 1024.0),
+                       (double) FreeBytes / (1024.0 * 1024.0));
+            } else {
+                printf("Ghost exchange: rank %d cannot take the %d staging buffers for one round: the "
+                       "working memory has %g MB free, so this is not a shortage of memory but of its "
+                       "table of live blocks. Something above is holding an unusual number of "
+                       "allocations. Stopping.\n",
+                       ThisTask, staging_blocks, (double) FreeBytes / (1024.0 * 1024.0));
+            }
+            fflush(stdout);
+        }
+        gizmo_request_controlled_stop(7727,
+            "ghost_exchange: not enough working memory to carry one round of the exported particles",
+            __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ghost_exchange:forward_round");
+        return;
+    }
+    }
+
+    /* Say how the exchange was split, on a change of round count or once the load
+       has grown by a quarter since the last word -- the same gating the tree's own
+       transport report uses, so a run that never needs a second round says this once
+       and a run growing toward one shows it coming. */
+    if(ThisTask == 0 && !rec)   /* compact refreshes are a small fraction of an import's load: not reported */
+    {
+        static int last_rounds_reported = -1;
+        static long long last_heaviest_reported = 0;
+        if(rounds != last_rounds_reported ||
+           heaviest_rank_bytes > last_heaviest_reported + last_heaviest_reported / 4)
+        {
+            last_rounds_reported    = rounds;
+            last_heaviest_reported  = heaviest_rank_bytes;
+            printf("Ghost exchange: %d round(s); heaviest rank carries %g MB, working memory free on the "
+                   "tightest rank %g MB\n",
+                   rounds, (double) heaviest_rank_bytes / (1024.0 * 1024.0),
+                   (double) tightest_free / (1024.0 * 1024.0));
+            fflush(stdout);
+        }
+    }
+
+    int *round_send_count = (int *) mymalloc("gx_fwd_sc", NTask * sizeof(int));
+    int *round_send_disp  = (int *) mymalloc("gx_fwd_sd", NTask * sizeof(int));
+    int *round_recv_count = (int *) mymalloc("gx_fwd_rc", NTask * sizeof(int));
+    int *round_recv_disp  = (int *) mymalloc("gx_fwd_rd", NTask * sizeof(int));
+    int *staged_disp      = recv_staged ? (int *) mymalloc("gx_fwd_rsd", NTask * sizeof(int)) : NULL;
+
+    for(int r = 0; r < rounds; r++)
+    {
+        const int taken = r * slots_per_peer;
+        int staged = 0;
+        for(int t = 0; t < NTask; t++)
+        {
+            int s = send_count[t] - taken; if(s < 0) {s = 0;} if(s > slots_per_peer) {s = slots_per_peer;}
+            int v = recv_count[t] - taken; if(v < 0) {v = 0;} if(v > slots_per_peer) {v = slots_per_peer;}
+            round_send_count[t] = s;
+            round_send_disp[t]  = staged;
+            staged += s;
+            round_recv_count[t] = v;
+            /* Straight into the slot this peer's run occupies in the delivered pool,
+               so nothing has to be moved afterwards and the result does not depend
+               on which round carried it. A peer whose run is already finished keeps
+               its run's own start, which is always a real offset: an empty slice must
+               still name somewhere inside the buffer, because the transport may form
+               the address before it notices the count is zero. */
+            round_recv_disp[t]  = (v > 0) ? (recv_disp[t] + taken) : recv_disp[t];
+        }
+
+        const size_t staging_slots = (size_t) (staged > 0 ? staged : 1);
+        if(rec) {
+            const size_t rb = rec->bytes;
+            char *send_rec = (char *) mymalloc("gx_fwd_sR", staging_slots * rb);
+#ifdef _OPENMP
+#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged))
+#endif
+            for(int t = 0; t < NTask; t++)
+            {
+                if(round_send_count[t] <= 0) {continue;}
+                const int *home = send_home_idx + send_disp[t] + taken;
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+                for(int k = 0; k < round_send_count[t]; k++)
+                {
+                    const int j = home[k];
+                    char *dst = send_rec + (size_t) (round_send_disp[t] + k) * rb;
+                    if(j < 0) {memset(dst, 0, rb); continue;}   /* an unclaimed slot, as in the whole-slot path */
+                    rec->pack(j, dst);
+                }
+            }
+            int staged_total = 0;
+            for(int t = 0; t < NTask; t++) {staged_disp[t] = staged_total; staged_total += round_recv_count[t];}
+            char *recv_rec = (char *) mymalloc("gx_fwd_rR", (size_t) (staged_total > 0 ? staged_total : 1) * rb);
+            gizmo_mpi_alltoallv_p2p(send_rec, round_send_count, round_send_disp,
+                                    recv_rec, round_recv_count, staged_disp, rb, MPI_COMM_WORLD);
+            const int slot_base = (int) (dst_P - P);   /* the delivered pool's first slot in P/CellP */
+#ifdef _OPENMP
+#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged_total))
+#endif
+            for(int t = 0; t < NTask; t++)
+            {
+                if(round_recv_count[t] <= 0) {continue;}
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+                for(int k = 0; k < round_recv_count[t]; k++)
+                    {const int dst_slot = recv_target_slots ? recv_target_slots[round_recv_disp[t] + k]
+                                                            : (slot_base + round_recv_disp[t] + k);
+                     rec->unpack(dst_slot, recv_rec + (size_t) (staged_disp[t] + k) * rb);}
+            }
+            myfree(recv_rec);
+            myfree(send_rec);
+            continue;
+        }
+        struct particle_data *send_P = (struct particle_data *) mymalloc("gx_fwd_sP",
+            staging_slots * sizeof(struct particle_data));
+        struct gas_cell_data *send_CellP = (struct gas_cell_data *) mymalloc("gx_fwd_sC",
+            staging_slots * sizeof(struct gas_cell_data));
+
+        /* Each slot is an independent copy into its own staging row, so every peer's run is shared out over the threads. */
+#ifdef _OPENMP
+#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged))
+#endif
+        for(int t = 0; t < NTask; t++)
+        {
+            /* Only step into the list for a peer this round still has slots for:
+               a run that finished in an earlier round would address past its end. */
+            if(round_send_count[t] <= 0) {continue;}
+            const int *home = send_home_idx + send_disp[t] + taken;
+#ifdef _OPENMP
+#pragma omp for schedule(static) nowait
+#endif
+            for(int k = 0; k < round_send_count[t]; k++)
+            {
+                const int j = home[k];
+                const int off = round_send_disp[t] + k;
+                /* A run that stopped early on its own guard leaves its remaining slots
+                   unclaimed. Send them as zeros: the receiver counts them but no home
+                   particle stands behind them, and staging is reused between rounds,
+                   so carrying them as they lie would put stale bytes on the wire. */
+                if(j < 0) {
+                    memset(&send_P[off], 0, sizeof(struct particle_data));
+                    memset(&send_CellP[off], 0, sizeof(struct gas_cell_data));
+                    continue;
+                }
+                gx_pack_send_slot(P, CellP, j, &send_P[off], &send_CellP[off]);
+            }
+        }
+
+        /* CellP is only exchanged when the simulation has any gas particles globally. With
+           TotN_gas==0 (N-body / DM-only runs) CellP is allocated to size 0, so writing
+           to dst_CellP would dereference out of bounds -- and no gas ghost can exist
+           if no gas exists anywhere. */
+        if(!recv_staged) {
+            gizmo_mpi_alltoallv_p2p(send_P, round_send_count, round_send_disp,
+                                    dst_P, round_recv_count, round_recv_disp,
+                                    sizeof(struct particle_data), MPI_COMM_WORLD);
+            if(All.TotN_gas > 0) {
+                gizmo_mpi_alltoallv_p2p(send_CellP, round_send_count, round_send_disp,
+                                        dst_CellP, round_recv_count, round_recv_disp,
+                                        sizeof(struct gas_cell_data), MPI_COMM_WORLD);
+            }
+        } else {
+            /* The round lands packed in host staging, one run per peer, and each run is copied to the slots
+               its peer's run occupies in the delivered pool. */
+            int staged_total = 0;
+            for(int t = 0; t < NTask; t++) {staged_disp[t] = staged_total; staged_total += round_recv_count[t];}
+            const size_t staged_slots = (size_t) (staged_total > 0 ? staged_total : 1);
+            struct particle_data *recv_P = (struct particle_data *) mymalloc("gx_fwd_rP",
+                staged_slots * sizeof(struct particle_data));
+            struct gas_cell_data *recv_CellP = recv_cellp ? (struct gas_cell_data *) mymalloc("gx_fwd_rC",
+                staged_slots * sizeof(struct gas_cell_data)) : NULL;
+            gizmo_mpi_alltoallv_p2p(send_P, round_send_count, round_send_disp,
+                                    recv_P, round_recv_count, staged_disp,
+                                    sizeof(struct particle_data), MPI_COMM_WORLD);
+            if(recv_cellp) {
+                gizmo_mpi_alltoallv_p2p(send_CellP, round_send_count, round_send_disp,
+                                        recv_CellP, round_recv_count, staged_disp,
+                                        sizeof(struct gas_cell_data), MPI_COMM_WORLD);
+            }
+            /* Each thread copies its own contiguous share of every peer's run. */
+#ifdef _OPENMP
+#pragma omp parallel if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, staged_total))
+#endif
+            {
+#ifdef _OPENMP
+                const long n_shares = omp_get_num_threads(), share = omp_get_thread_num();
+#else
+                const long n_shares = 1, share = 0;
+#endif
+                for(int t = 0; t < NTask; t++) {
+                    if(round_recv_count[t] <= 0) {continue;}
+                    const long first = (round_recv_count[t] * share) / n_shares, last = (round_recv_count[t] * (share + 1)) / n_shares;
+                    if(last <= first) {continue;}
+                    memcpy(&dst_P[round_recv_disp[t] + first], &recv_P[staged_disp[t] + first], (size_t) (last - first) * sizeof(struct particle_data));
+                    if(recv_cellp) {
+                        memcpy(&dst_CellP[round_recv_disp[t] + first], &recv_CellP[staged_disp[t] + first], (size_t) (last - first) * sizeof(struct gas_cell_data));
+                    }
+                }
+            }
+            if(recv_CellP) {myfree(recv_CellP);}
+            myfree(recv_P);
+        }
+
+        myfree(send_CellP);
+        myfree(send_P);
+    }
+
+    if(staged_disp) {myfree(staged_disp);}
+    myfree(round_recv_disp);
+    myfree(round_recv_count);
+    myfree(round_send_disp);
+    myfree(round_send_count);
+}
+
 struct gx_query_t {
     double pos[3];
     double h;
@@ -1309,227 +1053,392 @@ struct gx_query_t {
     int    _pad;
 };
 
-/* Per-particle supply-side reach for the [GX_WASTE] diagnostic.  Policy-aware
- * (codex 2026-06-07): under the SSOT supply contract, the diagnostic must
- * report the SAME reach the request-driven impl actually used — otherwise it
- * silently lies about whether ghost imports are oversized.  Returns 0 when
- * j's type is outside the spec's supply_type_mask. */
-static double gx_eff_h(int j, const struct ghost_exchange_spec_t *spec)
-{
-    if(!ghost_type_passes((int)P[j].Type, spec->supply_type_mask)) return 0.0;
-    return gx_policy_scaled_h(j, spec->radius_policy,
-                              spec->j_radius_scale, spec->safety_factor);
-}
+/* gx_export_envelope_t (the sender->supply wire record) is declared in
+ * mesh/neighbor_list.h: the device receiver traversal compiles in another
+ * translation unit and consumes the same records. */
 
-/* Print [GX_WASTE] for any ghost_exchange path. Walks (sampled) local actives
- * × imported ghosts, applies ONEWAY and SYMMETRIC predicates, prints the
- * per-ghost OR-aggregate waste ratio. PAIRS_BUDGET caps cost on global steps. */
-static void gx_print_waste(const struct ghost_exchange_spec_t *spec, int this_call, int total_recv)
+/* Walk-export routed producer — the discovery path for every spec that passes
+ * gx_walk_export_eligible().  Sender: per local query mode_b_walk_and_export -> per-peer
+ * NodeList -> fixed-size envelopes -> Alltoallv.  Receiver: mode_b_walk_from_start_nodes
+ * (resume from the exported NodeList) -> gx_pair_accept_wrap_and_test (the ghost-exchange SSOT predicate)
+ * -> the send set (which local pool slots go to which peer), which Steps 4-6 install from.
+ * MODE-GENERIC (search_mode is passed through): this is the install target for both search
+ * modes, so ONEWAY and SYMMETRIC discover on ONE substrate rather than two.
+ *
+ * COLLECTIVE-SAFE (C MPI buffers): every C allocation preceding a collective — the index
+ * arrays before the Alltoall, the envelope buffers before the Alltoallv, the send set's growth
+ * — is Allreduce-checked, so a NULL on ANY rank makes ALL ranks return the same status and
+ * ranks never diverge across a collective.  NOT covered: the C++ containers
+ * (ModeBExportSink, the per-peer envelope vectors) throw std::bad_alloc rank-locally rather
+ * than returning NULL, so an allocation failure there aborts that rank instead of returning
+ * a uniform status.  On GX_WALK_EXPORT_OK the send set is finished and holds the result; on
+ * any other status it holds nothing and its marker is clear.
+ *
+ * THREADING (host): the sender-query loop and the received-envelope walk are both
+ * `omp parallel for` — per-thread export sink and per-thread send buffers on the sender,
+ * pre-sized per-envelope candidate slots on the receiver, so each thread writes only its own
+ * index.  The walker's lazy node drift is the one shared mutation, each node drifted under its own lock
+ * (tree_node_bring_current).  The candidates' drift is threaded over distinct particles
+ * (gx_send_set_accept_rows), and so is the accept, each row compacting only its own list;
+ * merge and send-set emission run serially, which keeps the resulting SET order-independent
+ * and therefore deterministic across thread counts.
+ *
+ * MEMORY SHAPE: the threaded receiver materializes one candidate list per received envelope
+ * before the accept pass.  That is bounded by the exported envelope volume, which is
+ * measured sparse; a pathologically clustered geometry with very large tot_r would grow it,
+ * so it is a known scaling watch-point rather than a fixed bound. */
+/* RECEIVER_FAIL: some rank's receiver could not build its send set -- it could not
+ * grow, or it met a state that has already requested its own stop, printed by the
+ * rank that met it. */
+enum { GX_WALK_EXPORT_OK = 0, GX_WALK_EXPORT_UNAVAILABLE = 1, GX_WALK_EXPORT_ALLOC_FAIL = 2,
+       GX_WALK_EXPORT_RECEIVER_FAIL = 3 };
+struct gx_walk_export_result {
+    int status;   /* a GX_WALK_EXPORT_* value, uniform across ranks */
+};
+
+static void gx_walk_export_discover(
+    const struct ghost_exchange_spec_t *spec,
+    const struct gx_query_t *local_queries, int n_local_queries,
+    int num_pool, unsigned int supply_mask, int search_mode,
+    struct ghost_send_set *send_set,
+    struct gx_walk_export_result *res)
 {
-    if(!gizmo_verbose_diag()) return;
-    if(total_recv <= 0 || NumPart_before_ghost <= 0) return;
-    const unsigned int request_mask = spec->request_type_mask;
-    const int  search_mode = spec->search_mode;
-    const long long PAIRS_BUDGET = 10000000LL;
-    int sample_cap = (int)(PAIRS_BUDGET / (long long)total_recv);
-    if(sample_cap < 4) sample_cap = 4;
-    if(sample_cap > 1024) sample_cap = 1024;
-    int n_active_sample = 0;
-    int *active_indices = (int *) malloc((size_t)sample_cap * sizeof(int));
-    for(size_t kk = 0; kk < ActiveParticleList.size() && n_active_sample < sample_cap; kk++) {
-        int i_act = ActiveParticleList[kk];
-        if(i_act < 0 || i_act >= NumPart_before_ghost) continue;
-        if(!ghost_type_passes((int)P[i_act].Type, request_mask)) continue;
-        active_indices[n_active_sample++] = i_act;
-    }
-    int total_active_full = 0;
-    for(size_t kk = 0; kk < ActiveParticleList.size(); kk++) {
-        int i_act = ActiveParticleList[kk];
-        if(i_act < 0 || i_act >= NumPart_before_ghost) continue;
-        if(!ghost_type_passes((int)P[i_act].Type, request_mask)) continue;
-        total_active_full++;
-    }
-    long long pairs_tested = 0;
-    long long g_oneway_used = 0, g_symm_used = 0;
-    char *used_oneway = (char *) calloc(total_recv, sizeof(char));
-    char *used_symm   = (char *) calloc(total_recv, sizeof(char));
-    for(int aa = 0; aa < n_active_sample; aa++) {
-        int i = active_indices[aa];
-        /* Request-side h_i: under SSOT contract the QUERY radius comes from
-         * Spec::search_radius (= active_radii[a] * safety) on the runner path.
-         * For the diagnostic we don't have direct per-active access to that
-         * vector, so we approximate with the same supply-side gx_eff_h reach
-         * — accurate when search_radius matches the policy reach (the typical
-         * case for the Specs that use this diagnostic). Bounded error for the
-         * waste percentage; not used for any correctness gate. */
-        double h_i = gx_eff_h(i, spec);
-        double h2_i = h_i * h_i;
-        double px = P[i].Pos[0], py = P[i].Pos[1], pz = P[i].Pos[2];
-        for(int g = 0; g < total_recv; g++) {
-            int gi = NumPart_before_ghost + g;
-            double dx_raw = px - P[gi].Pos[0];
-            double dy_raw = py - P[gi].Pos[1];
-            double dz_raw = pz - P[gi].Pos[2];
-            MyDouble xtmp = 0; (void)xtmp;
-            double adx = NGB_PERIODIC_BOX_LONG_X(dx_raw, dy_raw, dz_raw, 1);
-            double ady = NGB_PERIODIC_BOX_LONG_Y(dx_raw, dy_raw, dz_raw, 1);
-            double adz = NGB_PERIODIC_BOX_LONG_Z(dx_raw, dy_raw, dz_raw, 1);
-            double r2 = adx*adx + ady*ady + adz*adz;
-            pairs_tested++;
-            if(!used_oneway[g] && r2 < h2_i) used_oneway[g] = 1;
-            if(!used_symm[g]) {
-                double h_j = gx_eff_h(gi, spec);
-                double h2_max = (h2_i > h_j*h_j) ? h2_i : h_j*h_j;
-                if(r2 < h2_max) used_symm[g] = 1;
+    if(res) memset(res, 0, sizeof(*res));
+    /* The walk searches with the SAME j-side reach the accept admits with.
+     * The accept uses gx_policy_scaled_h = radius(j,policy) * j_radius_scale *
+     * safety_factor, so both factors are folded here; the query side already
+     * carries safety (queries are built as h*safety). Were the walk to search
+     * with a smaller reach than the accept admits, it would silently discover
+     * fewer pairs than the caller asked for -- which is why a safety factor
+     * above 1 previously had to fall back to broadcast. */
+    const double walker_j_reach_scale = spec->j_radius_scale * spec->safety_factor;
+    /* (a) tree availability — collective all-or-none (a rank-local skip would deadlock the
+     * envelope Alltoallv below / the caller's compare Allreduce). */
+    int ok_local = (All.TreeNodeIndexBase > 0 && Nodes != NULL && Nextnode != NULL) ? 1 : 0;
+    int ok_all = 0;
+    MPI_Allreduce(&ok_local, &ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!ok_all) { if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE; return; }
+    if(search_mode != NGB_SEARCH_ONEWAY) {source_reach_map_build_if_due();}   /* collective; rank-uniform condition */
+    const double gate_t0 = MPI_Wtime();   /* this discovery's own time, from the common start the vote above gives */
+
+    /* (b) SENDER: build per-peer envelope lists (export is a byproduct of the walk).
+     * THREADED, following the same shape the runner uses: the topleaf map is built once
+     * and READ-ONLY during the walk (shared); each thread uses its own ModeBExportSink + its own
+     * per-peer send buffers; the walker's node lazy-drift is race-safe (omp
+     * per-node locks + release/acquire).  Each thread's per-peer buffers are copied directly
+     * into sendbuf below (no intermediate merged vector).  The routed SET is unchanged
+     * (order-independent bitmap); only per-peer envelope ORDER differs (D6: FP-reorder only). */
+    const ModeBTopleafMap &map = mode_b_topleaf_map_current();
+#ifdef _OPENMP
+    int nthr = omp_get_max_threads();
+#else
+    int nthr = 1;
+#endif
+    if(nthr < 1) nthr = 1;
+    std::vector<std::vector<std::vector<struct gx_export_envelope_t>>> tsend(nthr);
+    for(int th = 0; th < nthr; th++) tsend[th].assign(NTask, std::vector<struct gx_export_envelope_t>{});
+    {
+        std::vector<ModeBExportSink> tsink(nthr);
+        for(int th = 0; th < nthr; th++) tsink[th].ensure_size(NTask);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16)
+#endif
+        for(int qi = 0; qi < n_local_queries; qi++) {
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
+            ModeBExportSink &sink = tsink[tid];
+            sink.clear_all();
+            mode_b_walk_and_export(local_queries[qi].pos, local_queries[qi].h,
+                                   supply_mask, search_mode, spec->radius_policy,
+                                   /*cand_out=*/NULL, map, sink, walker_j_reach_scale);
+            for(int t : sink.sorted_touched_peers()) {
+                if(t == ThisTask) continue;
+                long nn = (long)sink.nodes_per_peer[t].size();
+                const std::vector<int> &nl = sink.nodes_per_peer[t];
+                for(long base = 0; base < nn; base += NODELISTLENGTH) {
+                    struct gx_export_envelope_t e;
+                    e.pos[0] = local_queries[qi].pos[0];
+                    e.pos[1] = local_queries[qi].pos[1];
+                    e.pos[2] = local_queries[qi].pos[2];
+                    e.h = local_queries[qi].h;
+                    e.n_nodes = (int)((nn - base < NODELISTLENGTH) ? (nn - base) : NODELISTLENGTH);
+                    for(int k = 0; k < e.n_nodes; k++) e.nodes[k] = nl[base + k];
+                    e._pad = 0;
+                    tsend[tid][t].push_back(e);
+                }
             }
         }
     }
-    for(int g = 0; g < total_recv; g++) {
-        g_oneway_used += used_oneway[g];
-        g_symm_used   += used_symm[g];
-    }
-    free(used_oneway); free(used_symm); free(active_indices);
-    double waste_o = 100.0 * (1.0 - (double)g_oneway_used / (double)total_recv);
-    double waste_s = 100.0 * (1.0 - (double)g_symm_used   / (double)total_recv);
-    printf("[GX_WASTE rank=%d call=%d caller=%s mode=%s imported=%d n_active=%d (sampled=%d) used_oneway=%lld used_symm=%lld waste_oneway=%.2f%% waste_symm=%.2f%% pairs_tested=%lld]\n",
-           ThisTask, this_call,
-           (spec->caller_name ? spec->caller_name : "?"),
-           (search_mode == NGB_SEARCH_ONEWAY ? "ONEWAY" : "SYMMETRIC"),
-           total_recv, total_active_full, n_active_sample,
-           g_oneway_used, g_symm_used, waste_o, waste_s, pairs_tested);
-    fflush(stdout);
-}
 
-/* Host-only BVH bbox-vs-sphere overlap test. Mirrors bbox_overlaps_sphere_gpu
- * (mesh/sfc_tiles_functions.h). For each axis, take the periodic-shortened
- * gap between sphere center and bbox; if any gap exceeds search_r, prune.
- * Otherwise sum-of-squares vs search_r2 for the final accept. */
-static inline int gx_bbox_overlaps_sphere(const double bbox_lo[3], const double bbox_hi[3],
-                                          const double pos[3], double search_r, double search_r2,
-                                          const int periodic_flags[3], const double box_sizes[3])
-{
-    double dist2 = 0;
-    for(int k = 0; k < 3; k++) {
-        double c = 0.5 * (bbox_lo[k] + bbox_hi[k]);
-        double hw = 0.5 * (bbox_hi[k] - bbox_lo[k]);
-        double d = pos[k] - c;
-        if(periodic_flags[k]) {
-            double bsize = box_sizes[k];
-            double bhalf = 0.5 * bsize;
-            if(d > bhalf) d -= bsize;
-            else if(d < -bhalf) d += bsize;
-        }
-        double a = (d > 0) ? d : -d;
-        double gap = a - hw;
-        if(gap <= 0) continue;            /* this axis overlaps */
-        if(gap > search_r) return 0;      /* prune fast */
-        dist2 += gap * gap;
+    /* (c) EXCHANGE: counts Alltoall + typed Alltoallv of fixed-size envelopes. */
+    int *sc = (int *) calloc(NTask, sizeof(int));
+    int *sd = (int *) calloc(NTask, sizeof(int));
+    int *rc = (int *) calloc(NTask, sizeof(int));
+    int *rd = (int *) calloc(NTask, sizeof(int));
+    if(!sc || !sd || !rc || !rd) {
+        /* index-array alloc failure is per-rank; make it collective before the Alltoall. */
+        int a_ok_local = 0, a_ok_all = 0;
+        MPI_Allreduce(&a_ok_local, &a_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        free(sc); free(sd); free(rc); free(rd);
+        if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return;
+    } else {
+        int a_ok_local = 1, a_ok_all = 0;
+        MPI_Allreduce(&a_ok_local, &a_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(!a_ok_all) { free(sc); free(sd); free(rc); free(rd); if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
     }
-    return (dist2 < search_r2) ? 1 : 0;
-}
-
-/* Host-only BVH walk for the request-driven path. Mirrors
- * search_neighbors_sfc_gpu's iterative stack-based walk. For each query,
- * traverses the local BVH, accepts at leaves with per-particle r_ij vs the
- * caller-specified predicate (ONEWAY or SYMMETRIC), marks matched pool
- * indices in match_bitmask. */
-/* Compute hmax_eff over the supply types only. Avoids the scalar-hmax
- * contamination where a particle of a type the caller didn't ask for poisons
- * the opener. Inlined; on a hot path. */
-static inline double gx_node_hmax_supply(const tile_bvh_node_t *node, unsigned int supply_mask)
-{
-    double m = 0;
-    for(int t = 0; t < TILE_NUM_PTYPES; t++) {
-        if((supply_mask & (1u << t)) == 0u) continue;
-        if(node->hmax_by_type[t] > m) m = node->hmax_by_type[t];
+    /* Per-peer counts are bounded by this rank's query set, but the prefix sums and
+     * totals are not: the typed Alltoallv below consumes int displacements, so a value
+     * past INT_MAX cannot be represented and would wrap into a NEGATIVE displacement,
+     * making the memcpy that fills sendbuf an out-of-bounds write before MPI is ever
+     * reached.  Same failure mode, and the same collective treatment, as the Step-4
+     * transport guard: detect before mutating anything, agree across ranks, and report
+     * a uniform status rather than truncating. */
+    long tot_s = 0, tot_r = 0;
+    int env_range_ok = 1;
+    for(int t = 0; t < NTask; t++) {
+        long n = 0;
+        for(int th = 0; th < nthr; th++) n += (long)tsend[th][t].size();
+        if(n > INT_MAX) { env_range_ok = 0; n = 0; }
+        sc[t] = (int)n;
     }
-    return m;
-}
-
-static void gx_walk_local_bvh(const float *compact_xyzh,
-                              const sfc_tile_t *tiles, int ntiles,
-                              const int *pool, int num_pool,
-                              const int *pool_types, /* [num_pool] — P[].Type per pool slot, for leaf supply-mask filter */
-                              unsigned int supply_mask,
-                              const tile_bvh_node_t *bvh, int bvh_root,
-                              const double pos_q[3], double h_q, int search_mode,
-                              const int periodic_flags[3], const double box_sizes[3],
-                              char *match_bitmask /* size num_pool */)
-{
-    (void)ntiles;
-    double h_q2 = h_q * h_q;
-    int stack[TILE_BVH_STACK_SIZE];
-    int sp = 0;
-    stack[sp++] = bvh_root;
-    while(sp > 0) {
-        int node_idx = stack[--sp];
-        const tile_bvh_node_t *node = &bvh[node_idx];
-        /* OPENER criterion. ONEWAY: r_ij<h_q so search_r is just h_q (subtree
-         * h's irrelevant). SYMMETRIC: r_ij<max(h_q,h_j); search_r = max(h_q,
-         * subtree-max-h-of-supply-types). Per-type hmax filter avoids node
-         * hmax being dominated by a type the caller didn't ask for. */
-        double node_hmax_eff = gx_node_hmax_supply(node, supply_mask);
-        double search_r = (search_mode == NGB_SEARCH_ONEWAY)
-                            ? h_q
-                            : ((h_q > node_hmax_eff) ? h_q : node_hmax_eff);
-        if(search_r <= 0) continue;
-        double search_r2 = search_r * search_r;
-        if(!gx_bbox_overlaps_sphere(node->lo, node->hi, pos_q, search_r, search_r2,
-                                    periodic_flags, box_sizes)) continue;
-        if(node->left < 0) {
-            /* Leaf: per-particle accept against EXACT predicate. */
-            int tile_idx = -(node->left + 1);
-            const sfc_tile_t *tile = &tiles[tile_idx];
-            for(int s = 0; s < tile->count; s++) {
-                int pool_pos = tile->first + s;
-                if(pool_pos < 0 || pool_pos >= num_pool) continue;
-                if(match_bitmask[pool_pos]) continue;
-                /* Supply-mask filter at leaf: skip particles of a type the
-                 * caller didn't ask for (no-op when tree was built with the
-                 * same mask, but required when tree is shared across callers). */
-                if(pool_types) {
-                    int pt = pool_types[pool_pos];
-                    if(pt < 0 || pt >= TILE_NUM_PTYPES) continue;
-                    if((supply_mask & (1u << (unsigned)pt)) == 0u) continue;
-                }
-                double dx = pos_q[0] - (double)compact_xyzh[pool_pos*4+0];
-                double dy = pos_q[1] - (double)compact_xyzh[pool_pos*4+1];
-                double dz = pos_q[2] - (double)compact_xyzh[pool_pos*4+2];
-                if(periodic_flags[0]) { double b=box_sizes[0], h=0.5*b; if(dx>h) dx-=b; else if(dx<-h) dx+=b; }
-                if(periodic_flags[1]) { double b=box_sizes[1], h=0.5*b; if(dy>h) dy-=b; else if(dy<-h) dy+=b; }
-                if(periodic_flags[2]) { double b=box_sizes[2], h=0.5*b; if(dz>h) dz-=b; else if(dz<-h) dz+=b; }
-                double r2 = dx*dx + dy*dy + dz*dz;
-                double thresh2;
-                if(search_mode == NGB_SEARCH_ONEWAY) {
-                    thresh2 = h_q2;
-                } else {
-                    double h_j = (double)compact_xyzh[pool_pos*4+3];
-                    double h_max = (h_q > h_j) ? h_q : h_j;
-                    thresh2 = h_max * h_max;
-                }
-                if(r2 < thresh2) match_bitmask[pool_pos] = 1;
+    MPI_Alltoall(sc, 1, MPI_INT, rc, 1, MPI_INT, MPI_COMM_WORLD);
+    for(int t = 0; t < NTask; t++) {
+        if(tot_s <= INT_MAX) sd[t] = (int)tot_s; else { sd[t] = 0; env_range_ok = 0; }
+        if(tot_r <= INT_MAX) rd[t] = (int)tot_r; else { rd[t] = 0; env_range_ok = 0; }
+        tot_s += sc[t];
+        tot_r += rc[t];
+    }
+    if(tot_s > INT_MAX || tot_r > INT_MAX) env_range_ok = 0;
+    {
+        int range_ok_all = 0;
+        MPI_Allreduce(&env_range_ok, &range_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+        if(!range_ok_all) {
+            if(ThisTask == 0) {
+                printf("ERROR: walk-export envelope counts exceed int MPI transport range (caller=%s)\n",
+                       spec->caller_name ? spec->caller_name : "?");
+                fflush(stdout);
             }
-        } else {
-            if(sp + 2 > TILE_BVH_STACK_SIZE) break;  /* defensive — shouldn't happen */
-            stack[sp++] = node->left;
-            stack[sp++] = node->right;
+            free(sc); free(sd); free(rc); free(rd);
+            if(res) res->status = GX_WALK_EXPORT_UNAVAILABLE;
+            return;
         }
     }
+    struct gx_export_envelope_t *sendbuf = (struct gx_export_envelope_t *) malloc((size_t)(tot_s > 0 ? tot_s : 1) * sizeof(struct gx_export_envelope_t));
+    struct gx_export_envelope_t *recv    = (struct gx_export_envelope_t *) malloc((size_t)(tot_r > 0 ? tot_r : 1) * sizeof(struct gx_export_envelope_t));
+    /* buffer alloc — collective before the Alltoallv (a NULL recv would fault the collective). */
+    int buf_ok_local = (sendbuf && recv) ? 1 : 0, buf_ok_all = 0;
+    MPI_Allreduce(&buf_ok_local, &buf_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    if(!buf_ok_all) { free(sendbuf); free(recv); free(sc); free(sd); free(rc); free(rd);
+                      if(res) res->status = GX_WALK_EXPORT_ALLOC_FAIL; return; }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) if(tot_s > 4096)
+#endif
+    for(int t = 0; t < NTask; t++) {
+        if(sc[t] <= 0) continue;
+        size_t pos = (size_t)sd[t];
+        for(int th = 0; th < nthr; th++) {
+            const size_t cnt = tsend[th][t].size();
+            if(cnt > 0) {
+                memcpy(sendbuf + pos, tsend[th][t].data(), cnt * sizeof(struct gx_export_envelope_t));
+                pos += cnt;
+            }
+        }
+    }
+    tsend.clear(); tsend.shrink_to_fit();
+    gizmo_mpi_alltoallv_p2p(sendbuf, sc, sd, recv, rc, rd,
+                            sizeof(struct gx_export_envelope_t), MPI_COMM_WORLD);
+    free(sendbuf); free(sc); free(sd);
+
+    /* (d) RECEIVER: bounded resume-walk from the exported NodeList -> SSOT accept -> send set.
+     * Two interchangeable backends feed the same send set, which keeps each (peer, slot)
+     * once and reads out in send order, so which one ran is not observable downstream.
+     *
+     * The device traversal is tried first and answers whenever the tree mirror
+     * is current.  It declines rank-locally otherwise, and this window holds no
+     * collectives, so a rank that declines simply does the work itself and no
+     * other rank needs to agree.  Declining is for an unusable device tree state
+     * or an allocation failure -- never for a disagreement, which would be a bug
+     * to fix rather than to route around.  A decline happens before the device has
+     * emitted anything; a failure after it has emitted is not a decline, because the
+     * host walk cannot run over a half-filled set, so it fails this rank instead. */
+    int receiver_ok = (gx_send_set_begin(send_set, g_glt_cache.mark, num_pool,
+                                         g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built) == 0);
+    int receiver_done_on_device = 0;
+    if(receiver_ok && tot_r > 0 && search_mode == NGB_SEARCH_ONEWAY) {
+        std::vector<int> envelope_peer;
+        int ep_ok = 1;
+        try {
+            envelope_peer.assign((size_t)tot_r, -1);
+        } catch(const std::bad_alloc &) {
+            ep_ok = 0;   /* decline device walk cleanly before emission; host walk answers */
+        }
+        if(ep_ok) {
+            for(int t = 0; t < NTask; t++) {
+                for(int r = 0; r < rc[t]; r++) {envelope_peer[(size_t)rd[t] + r] = t;}
+            }
+            const int device_outcome =
+                gx_device_receiver_walk(recv, tot_r, envelope_peer.data(),
+                                        supply_mask, search_mode,
+                                        spec->radius_policy, spec->j_radius_scale, spec->safety_factor,
+                                        g_glt_cache.j_to_pool, g_glt_cache.NumPart_when_built,
+                                        num_pool, send_set);
+            if(device_outcome == GX_RECEIVER_COMPLETED) {
+                receiver_done_on_device = 1;
+            } else if(device_outcome != GX_RECEIVER_DECLINED || send_set->used != 0 || send_set->peer >= 0) {
+                receiver_ok = 0;
+            }
+        }
+    }
+    /* Host backend.  THREADED: the WALK (dominant cost) runs per received envelope, appending
+     * into each thread's flat candidate buffer and recording a (tid, off, len) span per envelope.
+     * Row pointers into those thread buffers are formed serially after the OpenMP barrier, once
+     * buffer growth has finished, in ascending peer order; the shared accept then drifts and
+     * accepts candidates (threaded) and emits serially. */
+    /* cold-call probe: with no map yet and one buildable now, a walk that has run longer than the map would cost stops; the
+       discovery is then redone with the map (below), so nothing from the stopped walk is used */
+    const double probe_budget = (search_mode != NGB_SEARCH_ONEWAY) ? source_reach_map_cold_budget() : -1.0;
+#ifdef _OPENMP
+#define GX_PROBE_CLOCK() omp_get_wtime()   /* thread-safe: read in the threaded walk below */
+#else
+#define GX_PROBE_CLOCK() MPI_Wtime()
+#endif
+    const double probe_t0 = GX_PROBE_CLOCK();
+    int probe_stopped = 0;
+    if(receiver_ok && !receiver_done_on_device) {
+        struct gx_cand_span { int tid; size_t off; int len; };
+        std::vector<std::vector<int>> tcands;
+        std::vector<struct gx_cand_span> cand_spans;
+        try {
+            tcands.resize((size_t)nthr);
+            cand_spans.resize((size_t)(tot_r > 0 ? tot_r : 0));
+        } catch(const std::bad_alloc &) {
+            receiver_ok = 0;
+        }
+        int walk_oom = 0;
+        if(receiver_ok) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16)
+#endif
+        for(long k = 0; k < tot_r; k++) {
+            if(__atomic_load_n(&walk_oom, __ATOMIC_RELAXED)) {continue;}
+            if(probe_budget > 0) {
+                if(__atomic_load_n(&probe_stopped, __ATOMIC_RELAXED)) {continue;}
+                if((k & 63) == 0 && GX_PROBE_CLOCK() - probe_t0 > probe_budget) {__atomic_store_n(&probe_stopped, 1, __ATOMIC_RELAXED); continue;}
+            }
+#ifdef _OPENMP
+            const int tid = omp_get_thread_num();
+#else
+            const int tid = 0;
+#endif
+            const struct gx_export_envelope_t *e = &recv[k];
+            std::vector<int> &buf = tcands[(size_t)tid];
+            const size_t off = buf.size();
+            try {
+                mode_b_walk_from_start_nodes(e->pos, e->h, supply_mask, search_mode,
+                                             spec->radius_policy, e->nodes, e->n_nodes,
+                                             buf, walker_j_reach_scale);
+            } catch(const std::bad_alloc &) {
+                __atomic_store_n(&walk_oom, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+            const size_t nfound = buf.size() - off;
+            if(nfound > (size_t)INT_MAX) {
+                __atomic_store_n(&walk_oom, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+            cand_spans[(size_t)k] = {tid, off, (int)nfound};
+        }
+        }
+        /* One row per envelope that found candidates, pointing into its thread's flat candidate
+         * buffer, in ascending peer order.  The shared accept drifts the distinct candidates
+         * of every row together, then accepts at current positions. */
+        if(probe_stopped || walk_oom) {receiver_ok = 0;}   /* abandoned below; the vote tells every rank to redo/abort */
+        std::vector<struct gx_candidate_row> rows;
+        if(receiver_ok) try {
+            for(int t = 0; t < NTask; t++) {
+                if(t == ThisTask) continue;
+                for(int r = 0; r < rc[t]; r++) {
+                    const long k = (long)rd[t] + r;
+                    const struct gx_cand_span &sp = cand_spans[(size_t)k];
+                    if(sp.len <= 0) continue;
+                    struct gx_candidate_row row = {&recv[k], t, tcands[(size_t)sp.tid].data() + sp.off, sp.len};
+                    rows.push_back(row);
+                }
+            }
+        } catch(const std::bad_alloc &) {receiver_ok = 0;}
+        if(receiver_ok) {
+            if(gx_send_set_accept_rows(send_set, rows.data(), (long)rows.size(), search_mode,
+                                       spec->radius_policy, spec->j_radius_scale, spec->safety_factor) != 0) {receiver_ok = 0;}
+        }
+    }
+#undef GX_PROBE_CLOCK
+    free(recv); free(rc); free(rd);
+    if(receiver_ok) {
+        gx_send_set_finish_peer(send_set);
+        /* Every peer is finished, so every mark must be cleared again; one left set
+         * would silently drop that slot for some peer on a later call. */
+        if(send_set->marks_outstanding != 0) {
+            printf("ERROR: ghost send set on task %d finished with %ld marks still set\n",
+                   ThisTask, send_set->marks_outstanding);
+            fflush(stdout);
+            gizmo_request_controlled_stop(7735, "ghost_exchange: send set finished with its marker not clear",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            receiver_ok = 0;
+        }
+    }
+    if(!receiver_ok) {gx_send_set_abandon(send_set);}
+
+    /* The send set grows as it is filled, so whether it could be built is known only
+     * now.  Agree it here, where every rank arrives whichever backend it used, before
+     * the count and payload exchanges that follow. */
+    /* the same vote carries the source-reach map gate's timings (its decision is taken from the result, on every rank) */
+    long long gate_vote[1 + SOURCE_REACH_GATE_NVOTE], gate_all[1 + SOURCE_REACH_GATE_NVOTE];
+    gate_vote[0] = (long long) receiver_ok;
+    source_reach_map_gate_fill(gate_vote + 1, MPI_Wtime() - gate_t0, probe_stopped, (long long) n_local_queries);
+    int receiver_ok_all = 0;
+    MPI_Allreduce(gate_vote, gate_all, 1 + SOURCE_REACH_GATE_NVOTE, MPI_LONG_LONG, MPI_MIN, MPI_COMM_WORLD);
+    receiver_ok_all = (int) gate_all[0];
+    source_reach_map_gate_apply(gate_all + 1, search_mode != NGB_SEARCH_ONEWAY);
+    if(gate_all[1 + SOURCE_REACH_GATE_STOPPED] < 0) {
+        /* some rank stopped its cold walk: every rank drops its partial send set, the map is built now, and the discovery is
+           redone once (the probe is off on the retry: a map exists, or its build was tried for this tree) */
+        if(receiver_ok) {gx_send_set_abandon(send_set);}
+        source_reach_map_build_if_due();
+        gx_walk_export_discover(spec, local_queries, n_local_queries, num_pool, supply_mask, search_mode, send_set, res);
+        return;
+    }
+    if(!receiver_ok_all) {
+        if(receiver_ok) {gx_send_set_abandon(send_set);}
+        if(res) res->status = GX_WALK_EXPORT_RECEIVER_FAIL;
+        return;
+    }
+    if(res) res->status = GX_WALK_EXPORT_OK;
 }
 
+/* Non-finite test that survives fast-math (isnan/isfinite may fold to false under
+ * -ffinite-math-only): exponent all-ones => Inf or NaN. A non-finite query position
+ * or radius makes every distance test "match" and would import the whole domain, so
+ * the request-driven build below fails closed on it. */
+static inline int gx_query_nonfinite(double v) {
+    unsigned long long b; memcpy(&b, &v, sizeof(b));
+    return (((b >> 52) & 0x7ffULL) == 0x7ffULL);
+}
 
-static void ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec)
+static ghost_exchange_result ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_t *spec)
 {
-    if(NTask <= 1) return;
+    if(NTask <= 1) return GHOST_EXCHANGE_COMPLETED;
     const double safety_factor = spec->safety_factor;
     const unsigned int request_mask = spec->request_type_mask;
     const unsigned int supply_mask  = spec->supply_type_mask;
     const int  search_mode = spec->search_mode;
     double t_ghost_start = my_second();
-
     NumPart_before_ghost = NumPart;
     N_gas_before_ghost = N_gas;
     NumGhostParticles = 0;
+    g_ghost_pool_current_ti = -1;   /* see the tile impl's note */
 
     static int gx_call_seq_rd = 0;
     gx_call_seq_rd++;
@@ -1545,9 +1454,9 @@ static void ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_
      *       filter by spec->request_type_mask, build queries from
      *       P[i].Pos/KernelRadius. Used by ghost_exchange / ghost_exchange_hydro
      *       / ghost_exchange_hydro_oneway wrappers. */
-    double t_step1_start = my_second();
     int n_local_queries = 0;
     struct gx_query_t *local_queries = NULL;
+    int q_bad = -1;   /* first query index with a non-finite pos/h; -1 = all finite */
     if(spec->n_queries >= 0) {
         n_local_queries = spec->n_queries;
         local_queries = (struct gx_query_t *)
@@ -1559,23 +1468,21 @@ static void ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_
             local_queries[q].h    = spec->query_h[q] * safety_factor;
             local_queries[q].type = -1;   /* unspecified for caller-explicit */
             local_queries[q]._pad = 0;
+            if(q_bad < 0 &&
+               (gx_query_nonfinite(local_queries[q].pos[0]) || gx_query_nonfinite(local_queries[q].pos[1]) ||
+                gx_query_nonfinite(local_queries[q].pos[2]) || gx_query_nonfinite(local_queries[q].h))) q_bad = q;
         }
     } else {
-        for(size_t kk = 0; kk < ActiveParticleList.size(); kk++) {
-            int i = ActiveParticleList[kk];
-            if(i < 0 || i >= NumPart) continue;
-            if(P[i].Mass <= 0) continue;
-            if(!ghost_type_passes((int)P[i].Type, request_mask)) continue;
-            n_local_queries++;
-        }
+        auto requests = [&](long kk) {
+            const int i = ActiveParticleList[kk];
+            return i >= 0 && i < NumPart && P[i].Mass > 0 && ghost_type_passes((int)P[i].Type, request_mask);
+        };
+        GizmoOrderedSelection selection;
+        n_local_queries = (int) selection.count((long) ActiveParticleList.size(), HOST_THREAD_BOOKKEEPING, requests);
         local_queries = (struct gx_query_t *)
             malloc((size_t)(n_local_queries > 0 ? n_local_queries : 1) * sizeof(struct gx_query_t));
-        int q = 0;
-        for(size_t kk = 0; kk < ActiveParticleList.size(); kk++) {
-            int i = ActiveParticleList[kk];
-            if(i < 0 || i >= NumPart) continue;
-            if(P[i].Mass <= 0) continue;
-            if(!ghost_type_passes((int)P[i].Type, request_mask)) continue;
+        q_bad = (int) selection.fill(requests, [&](long kk, long q) {
+            const int i = ActiveParticleList[kk];
             local_queries[q].pos[0] = P[i].Pos[0];
             local_queries[q].pos[1] = P[i].Pos[1];
             local_queries[q].pos[2] = P[i].Pos[2];
@@ -1583,44 +1490,29 @@ static void ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_
             local_queries[q].h    = h * safety_factor;
             local_queries[q].type = (int)P[i].Type;
             local_queries[q]._pad = 0;
-            q++;
-        }
+            return gx_query_nonfinite(local_queries[q].pos[0]) || gx_query_nonfinite(local_queries[q].pos[1]) ||
+                   gx_query_nonfinite(local_queries[q].pos[2]) || gx_query_nonfinite(local_queries[q].h);
+        });
     }
 
-    double t_step1 = timediff(t_step1_start, my_second());
-    /* === Step 2: Allgather query counts, Allgatherv query records === */
-    double t_step2_start = my_second();
-    int *all_q_counts = (int *) malloc(NTask * sizeof(int));
-    MPI_Allgather(&n_local_queries, 1, MPI_INT, all_q_counts, 1, MPI_INT, MPI_COMM_WORLD);
-    int *q_disps = (int *) malloc(NTask * sizeof(int));
-    int total_queries = 0;
-    for(int t = 0; t < NTask; t++) {
-        q_disps[t] = total_queries;
-        total_queries += all_q_counts[t];
+    /* Fail-closed: a non-finite query position or radius makes every distance test
+     * "match" and would import the entire domain (a corrupt query must never turn
+     * into "ship everything"). Stop loudly instead; drains collectively at the poll. */
+    if(q_bad >= 0) {
+        printf("ERROR: non-finite request-driven query on task %d (caller=%s q=%d pos=(%g,%g,%g) h=%g)\n",
+               ThisTask, (spec->caller_name ? spec->caller_name : "?"), q_bad,
+               local_queries[q_bad].pos[0], local_queries[q_bad].pos[1], local_queries[q_bad].pos[2], local_queries[q_bad].h);
+        gizmo_request_controlled_stop(7708, "ghost_exchange (request-driven): non-finite query position or radius", __FILE__, __LINE__, __FUNCTION__);
     }
-    struct gx_query_t *all_queries = (struct gx_query_t *)
-        malloc((size_t)(total_queries > 0 ? total_queries : 1) * sizeof(struct gx_query_t));
+    gizmo_exit_bad_stop_if_requested("ghost_exchange:query_finite");
 
-    int *q_byte_counts = (int *) malloc(NTask * sizeof(int));
-    int *q_byte_disps  = (int *) malloc(NTask * sizeof(int));
-    for(int t = 0; t < NTask; t++) {
-        q_byte_counts[t] = all_q_counts[t] * (int)sizeof(struct gx_query_t);
-        q_byte_disps[t]  = q_disps[t]      * (int)sizeof(struct gx_query_t);
-    }
-    MPI_Allgatherv(local_queries, n_local_queries * (int)sizeof(struct gx_query_t), MPI_BYTE,
-                   all_queries,   q_byte_counts, q_byte_disps, MPI_BYTE,
-                   MPI_COMM_WORLD);
-    free(q_byte_counts); free(q_byte_disps);
-    double t_step2 = timediff(t_step2_start, my_second());
-
-    /* === Step 3: per-rank, walk local BVH against each remote rank's queries ===
+        /* === Step 3: per-rank, walk local BVH against each remote rank's queries ===
      *
      * Build a host-side SFC tile + BVH index over the supply-mask-filtered pool.
      * For each remote query, walk the BVH (O(log N + matches) per query, vs the
      * O(N) brute-force scan that had been a tiny-N proof-of-concept). Per-particle
      * acceptance at leaves uses the EXACT predicate (ONEWAY: r²<h_q²; SYMMETRIC:
      * r²<max(h_q,h_j)²) — same predicate the kernel applies later. */
-    double t_step3_start = my_second();
 
     /* SHARED-TREE build: build over GHOST_TYPE_ALL (all types with mass>0), not
      * just the caller's supply_mask. The walker's per-type hmax filter +
@@ -1629,274 +1521,255 @@ static void ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_
      *
      * Bucket 3 (SIDX overlay): the local tree (tiles, pool, bvh,
      * compact_xyzh, pool_types) is cached across calls within a step.
-     * Cache invalidated via ghost_exchange_local_tree_invalidate_*()
-     * hooks at drift / domain_decomp boundaries (run.cc). Within a step
-     * the pool is stable, so 2nd..Nth calls skip this whole stanza. */
-    sfc_tile_t *h_tiles = NULL;
+     * Membership is keyed on the supply-identity epoch, which every event that
+     * changes who is in the pool already bumps, so within a step the pool is
+     * stable and 2nd..Nth calls skip this whole stanza. */
+
     int *h_pool = NULL;
     int num_pool = 0;
-    int ntiles = 0;
-    tile_bvh_node_t *h_bvh = NULL;
-    int bvh_nnodes = 0;
-    int bvh_root = 0;
-    float *h_compact_xyzh = NULL;
-    int *h_pool_types = NULL;
     int from_cache = 0;
-    unsigned int desired_pool_mask = (ghost_exchange_eligible_type_mask() | supply_mask) & GHOST_TYPE_ALL;
-    /* Cache-key invariant (codex 2026-06-07): {NumPart, safety, supply-pool
-     * coverage, radius_policy, j_radius_scale}.  Ti and dirty bits drive REFIT
-     * (glt_cache_refit_from_particles), NOT rebuild — see below. */
-    int cache_match = (g_glt_cache.valid
+    /* All particle types are eligible as ghost sources. */
+    unsigned int desired_pool_mask = GHOST_TYPE_ALL;
+    /* Mask is compared for EXACT equality, not coverage. Reuse across a narrowed
+     * mask is unproven here — a narrower request would also make in-place Type
+     * changes membership-relevant, which the epoch does not track — so anything
+     * other than the all-types pool falls through to a full rebuild. */
+    const int mask_reusable = (desired_pool_mask == GHOST_TYPE_ALL);
+    const int identity_valid = (g_glt_cache.valid
+                       && g_glt_cache.pool && g_glt_cache.j_to_pool && g_glt_cache.mark
+                       && mask_reusable
+                       && g_glt_cache.eligible_type_mask_when_built == desired_pool_mask
                        && g_glt_cache.NumPart_when_built == NumPart
-                       && g_glt_cache.safety_factor_when_built == safety_factor
-                       && ((g_glt_cache.eligible_type_mask_when_built & desired_pool_mask) == desired_pool_mask)
-                       && g_glt_cache.radius_policy_when_built == spec->radius_policy
-                       && g_glt_cache.j_radius_scale_when_built == spec->j_radius_scale);
+                       && g_glt_cache.identity_epoch_when_built == g_supply_identity_epoch);
+    int cache_match = identity_valid;
+
     if(cache_match) {
-        h_tiles        = g_glt_cache.tiles;
         h_pool         = g_glt_cache.pool;
         num_pool       = g_glt_cache.num_pool;
-        ntiles         = g_glt_cache.ntiles;
-        h_bvh          = g_glt_cache.bvh;
-        bvh_nnodes     = g_glt_cache.bvh_nnodes;
-        bvh_root       = g_glt_cache.bvh_root;
-        h_compact_xyzh = g_glt_cache.compact_xyzh;
-        h_pool_types   = g_glt_cache.pool_types;
         from_cache = 1;
         g_glt_cache_hits++;
-        if(g_glt_cache.needs_refit || g_glt_cache.Ti_when_built != All.Ti_Current) {
-            glt_cache_refit_from_particles();
-        }
     } else {
+        /* RANK-LOCAL BRANCH — NO MPI CALLS IN HERE.  cache_match keys on rank-local
+         * NumPart, so ranks enter this independently; any collective placed here
+         * deadlocks as soon as one rank rebuilds and another does not. */
         g_glt_cache_misses++;
+        /* Call-local on purpose: a file-static would latch across calls, and every
+         * later rebuild would then skip fill+install while still publishing the
+         * pool pointers below -- a NULL walk. */
+        int cache_alloc_failed = 0;
         /* Free any stale entry before rebuild (cache key changed). */
         if(g_glt_cache.valid) glt_cache_free();
 
-        /* Fresh build via existing mymalloc path; we copy the result into
+        /* Fresh build via the existing mymalloc path; the result is copied into
          * malloc-backed cache buffers so it can outlive this function frame
          * without violating mymalloc LIFO ordering. */
-        sfc_tile_t *tmp_tiles = NULL;
         int *tmp_pool = NULL;
-        int tmp_num_pool = 0;
-        /* Tile bands and leaf compact h are computed from the IDENTICAL
-         * supply-side reach: nlr_particle_symmetric_radius(P[j], spec->radius_policy)
-         * * spec->j_radius_scale * safety_factor.  build_sfc_tiles bakes the
-         * scale into tile->hmax / tile->hmax_by_type[]; the loop below bakes it
-         * into c_compact[p*4+3] via gx_policy_scaled_h.  No leaf-vs-band scale
-         * gap, no BVH-prune-misses-pairs failure mode. */
-        int tmp_ntiles = build_sfc_tiles(P, NumPart, (int)desired_pool_mask, TILE_TARGET_SIZE,
-                                         &tmp_tiles, &tmp_pool, &tmp_num_pool,
-                                         spec->radius_policy,
-                                         spec->j_radius_scale * safety_factor);
-        tile_bvh_node_t *tmp_bvh = NULL;
-        int tmp_bvh_nnodes = build_tile_bvh(tmp_tiles, tmp_ntiles, &tmp_bvh);
-        int tmp_bvh_root = tmp_bvh_nnodes - 1;
+        int tmp_num_pool = build_sfc_supply_pool(P, NumPart, (int)desired_pool_mask, &tmp_pool);
 
         /* Allocate persistent cache buffers + copy. */
-        size_t sz_tiles   = (size_t)(tmp_ntiles > 0 ? tmp_ntiles : 1) * sizeof(sfc_tile_t);
-        size_t sz_pool    = (size_t)(tmp_num_pool > 0 ? tmp_num_pool : 1) * sizeof(int);
-        size_t sz_bvh     = (size_t)(tmp_bvh_nnodes > 0 ? tmp_bvh_nnodes : 1) * sizeof(tile_bvh_node_t);
-        size_t sz_compact = (size_t)(tmp_num_pool > 0 ? tmp_num_pool : 1) * 4 * sizeof(float);
-        size_t sz_types   = (size_t)(tmp_num_pool > 0 ? tmp_num_pool : 1) * sizeof(int);
-        sfc_tile_t      *c_tiles   = (sfc_tile_t *)      malloc(sz_tiles);
-        int             *c_pool    = (int *)             malloc(sz_pool);
-        tile_bvh_node_t *c_bvh     = (tile_bvh_node_t *) malloc(sz_bvh);
-        float           *c_compact = (float *)           malloc(sz_compact);
-        int             *c_types   = (int *)             malloc(sz_types);
-        /* Reverse map j -> pool_pos (-1 if j is not in this build's pool). Sized
-         * to NumPart_when_built; bounds-checked at narrow-refit lookup time. */
+        size_t sz_pool = (size_t)(tmp_num_pool > 0 ? tmp_num_pool : 1) * sizeof(int);
+        int   *c_pool  = (int *) malloc(sz_pool);
+        /* Reverse map j -> pool_pos (-1 if j is not in this build's pool). */
         size_t sz_jtop = (size_t)(NumPart > 0 ? NumPart : 1) * sizeof(int);
-        int             *c_jtop    = (int *)             malloc(sz_jtop);
+        int   *c_jtop  = (int *) malloc(sz_jtop);
+        /* The send set's dedup marker, one byte per pool slot.  Zeroed here, once per
+         * pool, and kept zero between calls by the send set itself. */
+        unsigned char *c_mark = (unsigned char *) calloc((size_t)(tmp_num_pool > 0 ? tmp_num_pool : 1), 1);
+        /* An allocation failure here would otherwise be a segfault: the buffers are
+         * written unconditionally just below, and this producer is now the only
+         * supplier, so there is nothing to fall back to.  The request is RANK-LOCAL
+         * on purpose -- this branch is entered per-rank (cache_match keys on
+         * rank-local NumPart), so a collective here would deadlock whenever ranks
+         * disagree about rebuilding.  The matching drain runs just past the branch,
+         * where every rank converges and before anything reads the pool. */
+        if(!c_pool || !c_jtop || !c_mark) {
+            printf("ERROR: supply-cache allocation failed on task %d (num_pool=%d NumPart=%d)\n",
+                   ThisTask, tmp_num_pool, NumPart);
+            fflush(stdout);
+            free(c_pool); free(c_jtop); free(c_mark);
+            c_pool = NULL; c_jtop = NULL; c_mark = NULL;
+            if(tmp_pool) myfree(tmp_pool);
+            gizmo_request_controlled_stop(7724, "ghost_exchange: supply-cache allocation failed",
+                                          __FILE__, __LINE__, __FUNCTION__);
+            cache_alloc_failed = 1;
+        }
+        if(!cache_alloc_failed) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, NumPart))
+#endif
         for(int j = 0; j < NumPart; j++) c_jtop[j] = -1;
-        if(tmp_ntiles > 0)     memcpy(c_tiles, tmp_tiles, (size_t)tmp_ntiles * sizeof(sfc_tile_t));
-        if(tmp_num_pool > 0)   memcpy(c_pool,  tmp_pool,  (size_t)tmp_num_pool * sizeof(int));
-        if(tmp_bvh_nnodes > 0) memcpy(c_bvh,   tmp_bvh,   (size_t)tmp_bvh_nnodes * sizeof(tile_bvh_node_t));
+        if(tmp_num_pool > 0) memcpy(c_pool, tmp_pool, (size_t)tmp_num_pool * sizeof(int));
+        /* The pool lists distinct particles, so each slot of the map is written by at most one entry. */
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if(gizmo_host_threads_take(HOST_THREAD_BOOKKEEPING, tmp_num_pool))
+#endif
         for(int p = 0; p < tmp_num_pool; p++) {
             int j = tmp_pool[p];
-            c_compact[p*4+0] = (float)P[j].Pos[0];
-            c_compact[p*4+1] = (float)P[j].Pos[1];
-            c_compact[p*4+2] = (float)P[j].Pos[2];
-            /* SSOT: leaf compact h uses the SAME formula as build_sfc_tiles'
-             * per-particle aggregation above (= gx_policy_scaled_h).  Result:
-             * leaf h_j == tile band band's contribution from this particle. */
-            c_compact[p*4+3] = (float)gx_policy_scaled_h(j, spec->radius_policy,
-                                                        spec->j_radius_scale,
-                                                        safety_factor);
-            c_types[p] = (int)P[j].Type;
             if(j >= 0 && j < NumPart) c_jtop[j] = p;
         }
 
-        /* Free mymalloc temps in LIFO order. */
-        if(tmp_bvh)   myfree(tmp_bvh);
-        if(tmp_tiles) myfree(tmp_tiles);
-        if(tmp_pool)  myfree(tmp_pool);
+        /* Free the mymalloc temp. */
+        if(tmp_pool) myfree(tmp_pool);
 
-        /* Install in cache. */
-        g_glt_cache.tiles = c_tiles;
-        g_glt_cache.pool  = c_pool;
-        g_glt_cache.bvh   = c_bvh;
-        g_glt_cache.compact_xyzh = c_compact;
-        g_glt_cache.pool_types   = c_types;
-        g_glt_cache.j_to_pool    = c_jtop;
-        g_glt_cache.ntiles    = tmp_ntiles;
-        g_glt_cache.num_pool  = tmp_num_pool;
-        g_glt_cache.bvh_nnodes = tmp_bvh_nnodes;
-        g_glt_cache.bvh_root  = tmp_bvh_root;
+        g_glt_cache.pool = c_pool;
+        g_glt_cache.j_to_pool = c_jtop;
+        g_glt_cache.mark = c_mark;
+        g_glt_cache.num_pool = tmp_num_pool;
         g_glt_cache.NumPart_when_built = NumPart;
-        g_glt_cache.Ti_when_built = All.Ti_Current;
-        g_glt_cache.safety_factor_when_built = safety_factor;
-        g_glt_cache.radius_policy_when_built = spec->radius_policy;
-        g_glt_cache.j_radius_scale_when_built = spec->j_radius_scale;
-        /* Fresh build seeded compact_xyzh from current P[]; any pre-existing
-         * dirty marks are obsolete.  Next refresh decides full vs narrow from
-         * marks accumulated AFTER this point. */
-        g_glt_dirty_clear_();
+        g_glt_cache.identity_epoch_when_built = g_supply_identity_epoch;
         g_glt_cache.eligible_type_mask_when_built = desired_pool_mask;
-        g_glt_cache.needs_refit = 0;
         g_glt_cache.valid = 1;
+        }   /* end fill+install (skipped when the cache allocation failed) */
 
-        h_tiles = c_tiles; h_pool = c_pool; num_pool = tmp_num_pool;
-        ntiles = tmp_ntiles; h_bvh = c_bvh; bvh_nnodes = tmp_bvh_nnodes;
-        bvh_root = tmp_bvh_root;
-        h_compact_xyzh = c_compact; h_pool_types = c_types;
+        h_pool = c_pool; num_pool = tmp_num_pool;
     }
-    (void)bvh_nnodes;
+    /* Both branches converge here, so this poll is reached by every rank: it drains a
+     * rank-local supply-cache allocation failure into an all-rank controlled stop
+     * BEFORE anything below dereferences the pool. */
+    gizmo_exit_bad_stop_if_requested("ghost_exchange:supply_cache_alloc");
 
-    /* Periodic flags / box sizes for the BVH walker. */
-    int periodic_flags[3] = { TILE_PERIODIC_X, TILE_PERIODIC_Y, TILE_PERIODIC_Z };
-    double box_sizes[3]   = { boxSize_X, boxSize_Y, boxSize_Z };
 
-    double t_step3_build = timediff(t_step3_start, my_second());
-    if(ThisTask == 0 && gizmo_verbose_diag()) {
-        printf("[GX_RD_CACHE rank=0 call=%d caller=%s %s build=%.4f num_pool=%d ntiles=%d pool_mask=0x%x hits=%ld misses=%ld refits=%ld narrow=%ld ghost_epoch=%llu pool_epoch=%llu ghost_start=%d ghost_count=%d]\n",
-               this_call, (spec->caller_name ? spec->caller_name : "?"),
-               (from_cache ? "HIT" : "MISS"), t_step3_build, num_pool, ntiles,
-               g_glt_cache.eligible_type_mask_when_built,
-               g_glt_cache_hits, g_glt_cache_misses, g_glt_cache_refits, g_glt_cache_narrow_refits,
-               (unsigned long long)gpu_sidx_ghost_epoch(),
-               (unsigned long long)gpu_sidx_pool_epoch(),
-               gpu_sidx_last_ghost_start(), gpu_sidx_last_ghost_count());
-        fflush(stdout);
-    }
-    double t_step3_walk_start = my_second();
-
-    /* Per-peer match bitmask over pool indices (dedup multiple queries → one ghost). */
-    char *matched = (char *) calloc((size_t)NTask * (size_t)(num_pool > 0 ? num_pool : 1), sizeof(char));
-    for(int t = 0; t < NTask; t++) {
-        if(t == ThisTask) continue;
-        int q_start = q_disps[t];
-        int q_count = all_q_counts[t];
-        char *match_for_t = matched + (size_t)t * (size_t)num_pool;
-        for(int qi = 0; qi < q_count; qi++) {
-            const struct gx_query_t *q = &all_queries[q_start + qi];
-            /* q->h already includes safety_factor (set at query-build time).
-             * compact_xyzh[*4+3] also includes safety_factor. So leaf r² check
-             * uses inflated radii on both sides of max(h_q, h_j). */
-            gx_walk_local_bvh(h_compact_xyzh, h_tiles, ntiles, h_pool, num_pool,
-                              h_pool_types, supply_mask,
-                              h_bvh, bvh_root,
-                              q->pos, q->h, search_mode,
-                              periodic_flags, box_sizes,
-                              match_for_t);
+    /* The routed walk-export producer (sender export + bounded receiver walk,
+     * collective-safe) fills the send set, reading the same g_glt_cache snapshot as
+     * the rest of this call.  Membership comes from the SSOT accept
+     * (gx_pair_accept_wrap_and_test), so the only way the set can differ from a full
+     * walk is routing COVERAGE, which the per-type node band establishes for every
+     * radius policy.
+     *
+     * It is the only producer.  If it could not build the set there is no substrate
+     * left that is known to be correct: the walks that once served as fallbacks read
+     * cached geometry which has been measured producing wrong densities where that
+     * geometry went stale, so reviving one would trade a visible failure for a silent
+     * one.  Stop instead.  The producer status is rank-uniform, so all ranks stop
+     * together.  The dominant failure mode is allocation under memory pressure; the
+     * recovery that fits it is a retry at reduced import padding inside this
+     * producer, which does not exist yet -- until it does, the honest outcome is this
+     * stop. */
+    struct ghost_send_set *send_set = &g_send_set;
+    struct gx_walk_export_result walk_export_res;
+    gx_walk_export_discover(spec, local_queries, n_local_queries,
+                            num_pool, supply_mask, search_mode,
+                            send_set, &walk_export_res);
+    if(walk_export_res.status != GX_WALK_EXPORT_OK) {
+        if(ThisTask == 0) {
+            printf("[ghost_exchange call=%d caller=%s: walk-export producer status %d, no send set built]\n",
+                   this_call, (spec->caller_name ? spec->caller_name : "?"), walk_export_res.status);
+            fflush(stdout);
         }
+        gizmo_request_controlled_stop(7723,
+            "ghost_exchange: walk-export producer unavailable and no correctness-proven fallback exists",
+            __FILE__, __LINE__, __FUNCTION__);
+        gizmo_exit_bad_stop_if_requested("ghost_exchange:walk_export_unavailable");
     }
 
-    double t_step3_walk = timediff(t_step3_walk_start, my_second());
-    if(ThisTask == 0 && gizmo_verbose_diag()) {
-        printf("[GX_RD rank=0 step3 build_tiles+bvh+compact=%.4f s walk_all_queries=%.4f s ntiles=%d num_pool=%d total_queries=%d]\n",
-               t_step3_build, t_step3_walk, ntiles, num_pool, total_queries);
-        fflush(stdout);
-    }
-
-    /* === Step 4: per-peer counts + index list === */
-    double t_step4_start = my_second();
+    /* === Step 4: per-peer counts === */
     int *send_count = (int *) mymalloc("gx_rd_sc", NTask * sizeof(int));
     int *recv_count = (int *) mymalloc("gx_rd_rc", NTask * sizeof(int));
     int *send_disp  = (int *) mymalloc("gx_rd_sd", NTask * sizeof(int));
     int *recv_disp  = (int *) mymalloc("gx_rd_rd", NTask * sizeof(int));
-    for(int t = 0; t < NTask; t++) { send_count[t] = 0; recv_count[t] = 0; }
-    for(int t = 0; t < NTask; t++) {
-        if(t == ThisTask) continue;
-        char *match_for_t = matched + (size_t)t * (size_t)num_pool;
-        int s = 0;
-        for(int p = 0; p < num_pool; p++) if(match_for_t[p]) s++;
-        send_count[t] = s;
-    }
+    for(int t = 0; t < NTask; t++) { send_count[t] = send_set->count[t]; recv_count[t] = 0; }
     MPI_Alltoall(send_count, 1, MPI_INT, recv_count, 1, MPI_INT, MPI_COMM_WORLD);
-    int total_send = 0, total_recv = 0;
-    for(int t = 0; t < NTask; t++) { total_send += send_count[t]; total_recv += recv_count[t]; }
-    send_disp[0] = 0; recv_disp[0] = 0;
-    for(int t = 1; t < NTask; t++) {
-        send_disp[t] = send_disp[t-1] + send_count[t-1];
-        recv_disp[t] = recv_disp[t-1] + recv_count[t-1];
+    /* CHECKED int64 totals + prefix displacements (same rationale as the tile
+     * impl). Request-driven is the last-resort Mode-A discovery — there is NO
+     * further fallback — so both a representation overflow and a particle-slot
+     * overflow fail HONESTLY via the collective controlled-stop poll, never a
+     * silent int wrap or OOB append. */
+    long long total_send_ll = 0, total_recv_ll = 0;
+    int count_range_ok = 1;
+    {
+        long long sdisp = 0, rdisp = 0;
+        for(int t = 0; t < NTask; t++) {
+            if(sdisp <= INT_MAX) send_disp[t] = (int)sdisp; else { send_disp[t] = 0; count_range_ok = 0; }
+            if(rdisp <= INT_MAX) recv_disp[t] = (int)rdisp; else { recv_disp[t] = 0; count_range_ok = 0; }
+            sdisp += send_count[t];
+            rdisp += recv_count[t];
+        }
+        total_send_ll = sdisp; total_recv_ll = rdisp;
+        if(total_send_ll > INT_MAX || total_recv_ll > INT_MAX) count_range_ok = 0;
+    }
+    int total_send = count_range_ok ? (int)total_send_ll : 0;
+    int total_recv = count_range_ok ? (int)total_recv_ll : 0;
+
+    /* Ghosts cannot be refused: this is the last-resort Mode-A discovery and there is nothing
+     * further to fall back to, so an import that does not fit the current capacity raises it.
+     * The capacity is the size of one memory block, and growing it is legal here with the gravity
+     * tree standing and no ghost yet written -- that is what makes it movable mid-step. The need is
+     * EXACT, since request-driven discovery already counted it, so nothing is added on top: a
+     * capacity only ever rises, and a margin would raise the run's footprint permanently on the
+     * strength of one crowded step. Whether the memory exists is the allocator's answer rather than
+     * a prediction of it; on failure the resize requests a controlled stop and leaves every array at
+     * a capacity the advertised one is backed by. Purely local -- no communication, and nothing on
+     * the common path but one comparison. Runs BEFORE the pack so the capacity is settled before
+     * anything is written at &P[NumPart]; the guard below still decides whether the append happens. */
+    {
+        const long long required = (long long) NumPart + total_recv_ll;
+        if(count_range_ok && required > (long long) All.MaxPart && required <= (long long) INT_MAX) {
+            (void) resize_particle_storage((int) required);
+        }
     }
 
-    /* Check space (mirrors legacy guard). */
-    if(NumPart + total_recv > All.MaxPart) {
+    /* Check space (mirrors legacy guard).  Request-driven is the last-resort
+     * Mode-A discovery — there is NO further fallback — so a count/displacement
+     * overflow of the int MPI transport range, or ghosts that would not fit
+     * P[]/CellP[], fail HONESTLY via the collective controlled-stop poll below.
+     * This stays the ONE predicate that decides whether the append may happen: if
+     * the growth above was refused or failed, it is this guard that stops the run. */
+    if(send_set->used != total_send_ll) {
+        /* Step 5 hands the send set's slots over as the send list, one per send
+         * position; a different length would pack past it or leave positions unset. */
+        printf("ERROR: request-driven ghost exchange on task %d: the send set holds %ld slots but the per-peer "
+               "counts send %lld.\n", ThisTask, send_set->used, total_send_ll);
+        gizmo_request_controlled_stop(7736, "ghost_exchange (request-driven): send set length disagrees with its counts",
+                                      __FILE__, __LINE__, __FUNCTION__);
+    } else if(!count_range_ok) {
+        printf("ERROR: request-driven ghost exchange counts exceed int MPI transport range on task %d.\n", ThisTask);
+        gizmo_request_controlled_stop(7703, "ghost_exchange (request-driven): ghost count/displacement exceeds int MPI transport range", __FILE__, __LINE__, __FUNCTION__);
+    } else if(!ghost_particle_slots_fit((long long)NumPart + total_recv_ll)) {
         printf("ERROR: request-driven ghost exchange needs %d ghosts on task %d, only %d free.\n",
                total_recv, ThisTask, All.MaxPart - NumPart);
-        gizmo_request_controlled_stop(7702, "ghost_exchange (request-driven): ghost append would exceed MaxPart (raise PartAllocFactor)", __FILE__, __LINE__, __FUNCTION__);
+        gizmo_request_controlled_stop(7702, "ghost_exchange (request-driven): ghost append would exceed the particle capacity and the capacity could not be raised to hold it (add ranks/nodes, or reduce ghost-import demand)", __FILE__, __LINE__, __FUNCTION__);
     }
     /* Per-rank capacity check above is asymmetric; drain it at this all-rank poll
      * BEFORE Step 5, so no rank appends ghosts past MaxPart (OOB) or desyncs the
      * collective pack/exchange. Every rank reaches this unconditionally. */
     gizmo_exit_bad_stop_if_requested("ghost_exchange:capacity_rd");
 
-    double t_step4 = timediff(t_step4_start, my_second());
-    /* === Step 5: pack particle data + cell data + home_idx === */
-    double t_step5_start = my_second();
-    struct particle_data *send_P = (struct particle_data *) mymalloc("gx_rd_sP",
-        (total_send > 0 ? total_send : 1) * sizeof(struct particle_data));
-    struct gas_cell_data *send_CellP = (struct gas_cell_data *) mymalloc("gx_rd_sC",
-        (total_send > 0 ? total_send : 1) * sizeof(struct gas_cell_data));
-    int *send_home_idx = (int *) malloc((total_send > 0 ? total_send : 1) * sizeof(int));
-    {
-        int *task_offset = (int *) mymalloc("gx_rd_toff", NTask * sizeof(int));
-        memcpy(task_offset, send_disp, NTask * sizeof(int));
-        for(int t = 0; t < NTask; t++) {
-            if(t == ThisTask) continue;
-            char *match_for_t = matched + (size_t)t * (size_t)num_pool;
-            for(int p = 0; p < num_pool; p++) {
-                if(!match_for_t[p]) continue;
-                int j = h_pool[p];
-                int off = task_offset[t]++;
-                send_P[off] = P[j];
-                send_home_idx[off] = j;
-                if(P[j].Type == 0 && j < N_gas) send_CellP[off] = CellP[j];
-                else memset(&send_CellP[off], 0, sizeof(struct gas_cell_data));
-            }
-        }
-        myfree(task_offset);
+    /* === Step 5: work out which local particle fills each send position ===
+     * The send set already lists each peer's pool slots in send order -- destination
+     * rank ascending, then pool index ascending -- in one contiguous run per peer,
+     * starting where send_disp[t] says, so mapping it through the pool in place IS
+     * the send list.  It is trimmed to its length first: it outlives this call as
+     * the refresh provenance, and growth by doubling can leave it up to twice that. */
+    int *send_home_idx = send_set->slots;
+    if(send_set->capacity > (long)total_send) {
+        int *fitted = (int *) realloc(send_home_idx, (size_t)(total_send > 0 ? total_send : 1) * sizeof(int));
+        if(fitted) {send_home_idx = fitted;}
     }
+    send_set->slots = NULL;
+    send_set->capacity = send_set->used = 0;
+    for(int off = 0; off < total_send; off++) {send_home_idx[off] = h_pool[send_home_idx[off]];}
+    /* Advance the exported particles before copying them, so nothing goes on the
+     * wire behind the time its receiver will read it at. */
+    const int send_list_current = gx_certify_send_list_current(send_home_idx, total_send, All.Ti_Current);
 
-    double t_step5 = timediff(t_step5_start, my_second());
-    /* === Step 6: Alltoallv particles + cells + home_idx === */
-    double t_step6_start = my_second();
-    gizmo_mpi_alltoallv_typed(send_P, send_count, send_disp,
-                              &P[NumPart], recv_count, recv_disp,
-                              sizeof(struct particle_data), MPI_COMM_WORLD);
-    if(All.TotN_gas > 0) {
-        gizmo_mpi_alltoallv_typed(send_CellP, send_count, send_disp,
-                                  &CellP[NumPart], recv_count, recv_disp,
-                                  sizeof(struct gas_cell_data), MPI_COMM_WORLD);
-    }
+    /* === Step 6: pack and Alltoallv particles + cells, then home_idx === */
+    gx_pack_and_forward_particle_exchange(send_home_idx, send_count, send_disp,
+                                          &P[NumPart], &CellP[NumPart], recv_count, recv_disp, NULL);
 
     /* Update counts now so home_idx receive can land at &P[NumPart_before_ghost+...] */
     NumGhostParticles = total_recv;
     NumPart += total_recv;
 
-    /* Mark dirty for compact_xyzh refresh (same as legacy). */
-    if(NumGhostParticles > 0) {
-        gpu_compact_xyzh_mark_h_dirty_range(NumPart_before_ghost, NumPart);
-    }
-    /* SIDX lifecycle notify: see comment in tile-overlap impl. Unconditional. */
-    gpu_sidx_notify_ghost_imported(NumPart_before_ghost, NumGhostParticles);
+    /* Every rank advanced its outgoing slots to this same All.Ti_Current above,
+       and the exchange is collective, so the pool just installed is current at
+       that time -- but only if that advance actually happened. */
+    if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
 
     /* Home-index exchange + provenance maps. */
     int *recv_home_idx = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
-    gizmo_mpi_alltoallv_typed(send_home_idx, send_count, send_disp,
-                              recv_home_idx, recv_count, recv_disp,
-                              sizeof(int), MPI_COMM_WORLD);
+    gizmo_mpi_alltoallv_p2p(send_home_idx, send_count, send_disp,
+                            recv_home_idx, recv_count, recv_disp,
+                            sizeof(int), MPI_COMM_WORLD);
     ghost_home_rank_map = (int *) malloc((total_recv > 0 ? total_recv : 1) * sizeof(int));
     ghost_home_index_map = recv_home_idx;
     for(int t = 0; t < NTask; t++) {
@@ -1914,67 +1787,57 @@ static void ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_
     memcpy(ghost_wb_send_count, send_count, NTask * sizeof(int));
     memcpy(ghost_wb_send_disp,  send_disp,  NTask * sizeof(int));
 
-    double t_step6 = timediff(t_step6_start, my_second());
+    /* Preserve send-side provenance for ghost_refresh_values() (take ownership
+       of send_home_idx; the free() below then no-ops on NULL). */
+    if(ghost_send_home_idx) free(ghost_send_home_idx);
+    ghost_send_home_idx   = send_home_idx;
+    ghost_send_home_count = total_send;
+    send_home_idx         = NULL;
+    g_ghost_provenance_epoch++;
+
     double t_ghost_total = timediff(t_ghost_start, my_second());
 
-    /* Per-rank, per-call Step1-Step6 wall breakdown. Pure diagnostic; gated on
-     * GIZMO_VERBOSE_DIAG=1 since both ranks emit (so the user can correlate). */
-    if(gizmo_verbose_diag()) {
-        printf("[GX_RD_TIME rank=%d call=%d caller=%s mode=%s s1_qbuild=%.4f s2_allgather=%.4f s3_build=%.4f s3_walk=%.4f s4_count=%.4f s5_pack=%.4f s6_alltoallv=%.4f total=%.4f n_local_queries=%d total_queries=%d num_pool=%d ntiles=%d total_send=%d total_recv=%d]\n",
-               ThisTask, this_call, (spec->caller_name ? spec->caller_name : "?"),
-               (search_mode == NGB_SEARCH_ONEWAY ? "ONEWAY" : "SYMMETRIC"),
-               t_step1, t_step2, t_step3_build, t_step3_walk,
-               t_step4, t_step5, t_step6, t_ghost_total,
-               n_local_queries, total_queries, num_pool, ntiles, total_send, total_recv);
-        fflush(stdout);
-    }
 
     if(ThisTask == 0) {
-        PRINT_STATUS("Ghost exchange (request-driven, %s, %s): %d local + %d ghost  queries=%d total_queries=%d num_pool=%d  [%.4f s]",
+        /* Every count below belongs to rank 0 alone. There is no global total to hand at this
+           point and reducing one for a log line would cost a collective on a hot path, so the
+           line says whose numbers these are: a quiet line means rank 0 asked for nothing, NOT
+           that the exchange did no work. The discovery walk and its per-peer bookkeeping run
+           over the supply pool whatever any one rank asked for.
+           The all-rank query total exists only on the broadcast path, where the queries are
+           gathered; it is reported when it is real and omitted when it is not, rather than
+           printed as a placeholder. */
+        PRINT_STATUS("Ghost exchange (request-driven, %s, %s): rank 0 holds %d local + %d ghost "
+                     "from %d queries; supply pool %d  [%.4f s]",
                      (spec->caller_name ? spec->caller_name : "?"),
                      (search_mode == NGB_SEARCH_ONEWAY ? "ONEWAY" : "SYMMETRIC"),
                      NumPart_before_ghost, NumGhostParticles,
-                     n_local_queries, total_queries, num_pool, t_ghost_total);
+                     n_local_queries, num_pool, t_ghost_total);
     }
 
     /* Diagnostic: ghost composition + import-waste ratio (should be ~0% for
      * the request-driven path by construction since per-particle accept ran
      * before pack — provides direct A/B vs the legacy tile-overlap waste). */
-    if(gizmo_verbose_diag() && total_recv > 0) {
-        int by_type[6] = {0,0,0,0,0,0};
-        for(int g = 0; g < total_recv; g++) {
-            int gi = NumPart_before_ghost + g;
-            int tt = (int)P[gi].Type;
-            if(tt >= 0 && tt < 6) by_type[tt]++;
-        }
-        printf("[GX_GHOSTTYPE rank=%d call=%d caller=%s total_recv=%d  T0(cells)=%d T1=%d T2=%d T3=%d T4=%d T5=%d]\n",
-               ThisTask, this_call, (spec->caller_name ? spec->caller_name : "?"),
-               total_recv, by_type[0], by_type[1], by_type[2], by_type[3], by_type[4], by_type[5]);
-        fflush(stdout);
-    }
-    gx_print_waste(spec, this_call, total_recv);
 
     /* Cleanup local. mymalloc requires LIFO free order. Tile/BVH/pool/
      * compact_xyzh/pool_types are now owned by g_glt_cache (malloc-backed)
      * and outlive this frame; do NOT free them here. They're freed at
      * cache invalidation (drift / domain_decomp hooks) via glt_cache_free. */
-    myfree(send_CellP);
-    myfree(send_P);
     myfree(recv_disp);
     myfree(send_disp);
     myfree(recv_count);
     myfree(send_count);
     free(send_home_idx);
-    free(matched);
-    free(all_queries); free(q_disps); free(all_q_counts); free(local_queries);
+    free(local_queries);
     (void)from_cache;
+    return GHOST_EXCHANGE_COMPLETED;
 }
 
 /* Public wrappers — each fills a spec, calls the single _impl. New callers
  * add a wrapper line; do not duplicate logic.
  *
  * radius_policy + j_radius_scale on the spec are part of the SSOT supply-side
- * contract (codex 2026-06-07).  Legacy non-runner wrappers explicitly pass
+ * contract.  Legacy non-runner wrappers explicitly pass
  * MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES + 1.0 to preserve their pre-policy
  * behavior byte-for-byte (raw P[j].KernelRadius * safety_factor as the
  * supply-side reach).  Runner Mode A passes Spec::radius_policy +
@@ -1982,100 +1845,29 @@ static void ghost_exchange_request_driven_impl(const struct ghost_exchange_spec_
  * — see ghost_symlist_lifecycle.h. */
 void ghost_exchange(double safety_factor)
 {
+    /* Reach is P[j].KernelRadius (the legacy all-types policy) for every type,
+     * times safety_factor. The per-type opener band is seeded from the
+     * conservative source union (force_hmax_per_type_particle_radius) and
+     * exchanged cross-rank on the nodes the export walk descends, so it bounds
+     * this reach per type. */
     struct ghost_exchange_spec_t sp = {GHOST_TYPE_ALL, GHOST_TYPE_ALL, NGB_SEARCH_SYMMETRIC, safety_factor, "all_types", -1, NULL, NULL,
                                        MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
     ghost_exchange_impl(&sp);
 }
 void ghost_exchange_hydro(double safety_factor)
 {
+    /* Gas-only supply at the legacy all-types kernel radius, which the per-type
+     * node band is built from, so the band bounds this spec's reach. */
     struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_SYMMETRIC, safety_factor, "hydro_symmetric", -1, NULL, NULL,
                                        MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
     ghost_exchange_impl(&sp);
 }
 void ghost_exchange_hydro_oneway(double safety_factor)
 {
+    /* ONEWAY opens on the query's own radius; the supply side bounds nothing here. */
     struct ghost_exchange_spec_t sp = {GHOST_TYPE_0, GHOST_TYPE_0, NGB_SEARCH_ONEWAY, safety_factor, "hydro_oneway", -1, NULL, NULL,
                                        MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES, 1.0};
     ghost_exchange_impl(&sp);
-}
-
-
-/*!
- * \brief Check whether any leaf's hmax grew since the last ghost exchange.
- *
- * Recomputes per-leaf hmax from current particle KernelRadius values and
- * compares against the values saved during the last ghost_exchange() call.
- * Returns 1 if any leaf's hmax grew by more than 10%, meaning the ghost
- * pool may be incomplete and a re-exchange is needed.
- */
-int ghost_exchange_needs_redo(void)
-{
-    if(NTask <= 1) return 0;
-    if(!saved_leaf_hmax || saved_leaf_hmax_n <= 0) return 0;
-
-    /* Rebuild tiles from current local particles to get current per-tile hmax */
-    int nlocal = (NumPart_before_ghost >= 0) ? NumPart_before_ghost : NumPart;
-    int tile_target = 64;
-
-    /* Count pool and build tile hmax values (same tiling as ghost_exchange) */
-    int num_pool = 0;
-    int i;
-    for(i = 0; i < nlocal; i++) { if(P[i].Mass > 0) num_pool++; }
-
-    int ntiles = (num_pool + tile_target - 1) / tile_target;
-    if(ntiles < 1) ntiles = 1;
-    if(ntiles != saved_leaf_hmax_n) return 1; /* tile count changed, definitely redo */
-
-    double *current_hmax = (double *) malloc(ntiles * sizeof(double));
-    memset(current_hmax, 0, ntiles * sizeof(double));
-
-    /* Must use the SAME effective radius as ghost_exchange() saved during its
-       tile build, otherwise growth in e.g. KernelRadiusDM or AGS_KernelRadius
-       would not trigger a re-exchange. Keep this in sync with ghost_exchange(). */
-    int p = 0;
-    for(i = 0; i < nlocal; i++) {
-        if(P[i].Mass <= 0) continue;
-        int t = p / tile_target;
-        if(t >= ntiles) t = ntiles - 1;
-        double hi = P[i].KernelRadius;
-#ifdef DM_DISPERSION_LOOP_ACTIVE
-        if(P[i].Type == 0 && i < N_gas) {
-            if((double)CellP[i].KernelRadiusDM > hi) hi = CellP[i].KernelRadiusDM;
-        }
-#endif
-#ifdef AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE
-        if((double)P[i].AGS_KernelRadius > hi) hi = P[i].AGS_KernelRadius;
-#endif
-        if(hi > current_hmax[t]) current_hmax[t] = hi;
-        p++;
-    }
-
-    /* Check if any tile's hmax grew by more than 10% */
-    int needs_redo_local = 0;
-    for(int t = 0; t < ntiles; t++) {
-        if(current_hmax[t] > saved_leaf_hmax[t] * 1.1) {
-            needs_redo_local = 1;
-            break;
-        }
-    }
-
-    /* Global consensus: if ANY rank needs redo, all redo */
-    int needs_redo = 0;
-    MPI_Allreduce(&needs_redo_local, &needs_redo, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
-
-    if(needs_redo && ThisTask == 0) {
-        double max_growth = 0;
-        for(int t = 0; t < ntiles; t++) {
-            if(saved_leaf_hmax[t] > 0) {
-                double growth = (current_hmax[t] - saved_leaf_hmax[t]) / saved_leaf_hmax[t];
-                if(growth > max_growth) max_growth = growth;
-            }
-        }
-        PRINT_STATUS("Ghost exchange redo needed: max tile hmax growth = %.1f%%", 100.0 * max_growth);
-    }
-
-    free(current_hmax);
-    return needs_redo;
 }
 
 
@@ -2088,33 +1880,15 @@ int ghost_exchange_needs_redo(void)
 void ghost_exchange_cleanup(void)
 {
     if(NumPart_before_ghost < 0) return;
-    /* Ghost slots are about to leave scope (NumPart shrinks back to local).
-     * Any dirty-list entries for indices in [NumPart_before_ghost, NumPart)
-     * would index out of bounds in compact_h_refresh on the next cached call
-     * if a smaller-num_total build happens before SIDX invalidation. The old
-     * fail-safe escalated to mark_h_dirty_all, which forced a 1.5s full-pool
-     * refresh on every active-sink step (3 cleanups -> 3 full refreshes,
-     * the dominant tiny-N cost per session-7 audit).
-     *
-     * Surgical fix: filter the dirty list, dropping ghost-slot indices but
-     * keeping the valid local-index entries from density iter / lazy drift.
-     * Next gpu_ngb_list_build narrow-refreshes those local entries (~ms);
-     * the next ghost_exchange will mark new ghost slots dirty at import
-     * time (mark_h_dirty_range above) so symmetric h-reads on ghosts stay
-     * fresh. */
-    if(NumGhostParticles > 0) {
-        gpu_compact_xyzh_dirty_drop_above(NumPart_before_ghost);
-    }
-    /* SIDX lifecycle notify BEFORE NumPart shrinks. Frees any cached ghost
-     * segment in the segmented SIDX (later commit). Called whether or not
-     * NumGhostParticles>0 — a cleanup from the no-ghost-imported state is
-     * a valid signal that bumps epoch with empty range. */
-    gpu_sidx_notify_ghost_cleanup();
-    PreviousGhostCount = NumGhostParticles; /* save for domain decomposition headroom */
+    /* Ghost slots are about to leave scope (NumPart shrinks back to local): the
+     * neighbour indexes built over them go first (gpu_sidx_ghost_pool_cleanup). */
+    gpu_sidx_ghost_pool_cleanup();
+    if(NumGhostParticles > GhostEpochHighWater) {GhostEpochHighWater = NumGhostParticles;}
     NumPart = NumPart_before_ghost;
     N_gas = N_gas_before_ghost;
     NumGhostParticles = 0;
     NumPart_before_ghost = -1;
+    g_ghost_pool_current_ti = -1;   /* the pool the stamp described is gone */
     /* Free ghost provenance map */
     if(ghost_home_rank_map)  { free(ghost_home_rank_map);  ghost_home_rank_map = NULL; }
     if(ghost_home_index_map) { free(ghost_home_index_map); ghost_home_index_map = NULL; }
@@ -2122,11 +1896,275 @@ void ghost_exchange_cleanup(void)
     if(ghost_wb_recv_disp)   { free(ghost_wb_recv_disp);   ghost_wb_recv_disp = NULL; }
     if(ghost_wb_send_count)  { free(ghost_wb_send_count);  ghost_wb_send_count = NULL; }
     if(ghost_wb_send_disp)   { free(ghost_wb_send_disp);   ghost_wb_send_disp = NULL; }
+    if(ghost_send_home_idx)  { free(ghost_send_home_idx);  ghost_send_home_idx = NULL; }
+    ghost_send_home_count = 0;
+    /* g_ghost_provenance_epoch is a monotonic stamp — NOT reset here. */
 }
 
+/* A ghost pool set aside between two uses of the same topology (the shared gas list kept for
+ * the transport sub-steps).  Parking returns NumPart to the local count, exactly as a cleanup
+ * does, so everything that runs in between sees no ghosts and may import and clean up pools of
+ * its own; the parked provenance is held here, out of their reach.  Restoring puts the slot
+ * layout back under a NEW provenance epoch with the values unspecified: the caller refreshes
+ * them (ghost_refresh_values) before anything reads a ghost. */
+static struct {
+    int parked, num_local, num_gas_live, num_ghosts, send_home_count;
+    int *home_rank, *home_index, *recv_count, *recv_disp, *send_count, *send_disp, *send_home_idx;
+} g_parked_pool = {0, 0, 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+
+int ghost_pool_park(void)
+{
+    if(NumPart_before_ghost < 0 || g_parked_pool.parked) {return 0;}
+    gpu_sidx_ghost_pool_cleanup();
+    if(NumGhostParticles > GhostEpochHighWater) {GhostEpochHighWater = NumGhostParticles;}
+    g_parked_pool.parked = 1;
+    g_parked_pool.num_local = NumPart_before_ghost;    g_parked_pool.num_gas_live = N_gas;
+    g_parked_pool.num_ghosts = NumGhostParticles;      g_parked_pool.send_home_count = ghost_send_home_count;
+    g_parked_pool.home_rank = ghost_home_rank_map;     g_parked_pool.home_index = ghost_home_index_map;
+    g_parked_pool.recv_count = ghost_wb_recv_count;    g_parked_pool.recv_disp = ghost_wb_recv_disp;
+    g_parked_pool.send_count = ghost_wb_send_count;    g_parked_pool.send_disp = ghost_wb_send_disp;
+    g_parked_pool.send_home_idx = ghost_send_home_idx;
+    ghost_home_rank_map = ghost_home_index_map = NULL;
+    ghost_wb_recv_count = ghost_wb_recv_disp = ghost_wb_send_count = ghost_wb_send_disp = NULL;
+    ghost_send_home_idx = NULL; ghost_send_home_count = 0;
+    NumPart = NumPart_before_ghost; N_gas = N_gas_before_ghost;
+    NumGhostParticles = 0; NumPart_before_ghost = -1; g_ghost_pool_current_ti = -1;
+    return 1;
+}
+
+int ghost_pool_restore(void)
+{
+    if(!g_parked_pool.parked || NumPart_before_ghost >= 0 || NumPart != g_parked_pool.num_local) {return 0;}
+    if(!ghost_particle_slots_fit((long long)g_parked_pool.num_local + g_parked_pool.num_ghosts)) {return 0;}
+    NumPart_before_ghost = g_parked_pool.num_local; N_gas_before_ghost = N_gas;
+    NumGhostParticles = g_parked_pool.num_ghosts;
+    NumPart = g_parked_pool.num_local + g_parked_pool.num_ghosts; N_gas = g_parked_pool.num_gas_live;
+    ghost_home_rank_map = g_parked_pool.home_rank;     ghost_home_index_map = g_parked_pool.home_index;
+    ghost_wb_recv_count = g_parked_pool.recv_count;    ghost_wb_recv_disp = g_parked_pool.recv_disp;
+    ghost_wb_send_count = g_parked_pool.send_count;    ghost_wb_send_disp = g_parked_pool.send_disp;
+    ghost_send_home_idx = g_parked_pool.send_home_idx; ghost_send_home_count = g_parked_pool.send_home_count;
+    g_parked_pool.parked = 0;
+    g_ghost_provenance_epoch++;   /* a new pool as far as anything keyed on imports is concerned */
+    g_ghost_pool_current_ti = -1; /* values unspecified until refreshed */
+    return 1;
+}
+
+void ghost_pool_discard_parked(void)
+{
+    if(!g_parked_pool.parked) {return;}
+    free(g_parked_pool.home_rank); free(g_parked_pool.home_index);
+    free(g_parked_pool.recv_count); free(g_parked_pool.recv_disp);
+    free(g_parked_pool.send_count); free(g_parked_pool.send_disp);
+    free(g_parked_pool.send_home_idx);
+    g_parked_pool.parked = 0;
+}
+
+/* Make refreshed host ghost values visible to the device. With unified-memory
+   particles (P/CellP in Kokkos SharedSpace) this is a no-op: a host write to a
+   ghost slot is coherent to the next kernel, and compact_xyzh caches Pos+h only
+   (unchanged by a value refresh). This helper is ALWAYS in the refresh call path
+   (never elided) so a backend with explicit host/device particle buffers (no
+   unified-memory coherence) has ONE mandatory place to add an explicit
+   host->device ghost copy. Parity with import: an import starts a new ghost
+   provenance (which the neighbour index's ghost segment is keyed on); a value
+   refresh changes neither Pos/h nor the slot set, so it does not -- but any
+   explicit device copy import gains MUST be mirrored here. */
+static inline void ghost_refresh_make_device_visible(int ghost_base, int ghost_count)
+{
+    (void)ghost_base; (void)ghost_count;
+}
+
+static int ghost_refresh_values_with(const struct ghost_compact_record *rec,
+                                     ghost_slot_predicate_fn pred = NULL, const void *pred_ctx = NULL)
+{
+    /* Fail-closed guards (production callers fall back to full cleanup+reimport).
+       A non-NULL ghost_send_home_idx already implies an import happened with no
+       cleanup since (cleanup NULLs it). */
+    if(NTask <= 1)               return GHOST_REFRESH_SKIP_SERIAL;
+    int rc = GHOST_REFRESH_OK;
+    if(NumPart_before_ghost < 0) {rc = GHOST_REFRESH_FAIL_NO_POOL;}
+    else if(!ghost_send_home_idx || !ghost_wb_send_count || !ghost_wb_send_disp ||
+            !ghost_wb_recv_count || !ghost_wb_recv_disp) {rc = GHOST_REFRESH_FAIL_NO_PROVENANCE;}
+    else {
+        /* Live-pool consistency: current pool counts must match the preserved
+           provenance (topology unchanged; no intervening reimport with different
+           totals). */
+        long long send_tot = 0, recv_tot = 0;
+        for(int t = 0; t < NTask; t++) { send_tot += ghost_wb_send_count[t]; recv_tot += ghost_wb_recv_count[t]; }
+        if(NumPart != NumPart_before_ghost + NumGhostParticles ||
+           recv_tot != (long long)NumGhostParticles ||
+           send_tot != (long long)ghost_send_home_count) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+        /* A compact record carries no positions or kernel radii: it may only refresh a pool
+           already current to this time, so nothing it leaves out can have moved. */
+        if(rec && g_ghost_pool_current_ti != All.Ti_Current) {rc = GHOST_REFRESH_FAIL_POOL_MUTATED;}
+    }
+    /* Prepare compact-refresh send/recv metadata locally before the single unconditional
+       status/capacity collective so that a single-round compact refresh agrees on validity,
+       filtering, capacity, and non-emptiness in one collective. A compact record requires
+       g_ghost_pool_current_ti == All.Ti_Current (checked above), so every sent particle is
+       already drifted to the current time. */
+    static std::vector<int> sub_send_count, sub_send_disp, sub_recv_count, sub_recv_disp;
+    static std::vector<int> sub_send_home_idx, sub_recv_target_slots;
+    int send_tot_eff = 0, recv_tot_eff = 0;
+    int fits_one_round = 0, has_data = 0;
+    if(rc == GHOST_REFRESH_OK && rec != NULL) {
+        if(pred != NULL) {
+            sub_send_count.assign((size_t)NTask, 0); sub_send_disp.assign((size_t)NTask, 0);
+            sub_recv_count.assign((size_t)NTask, 0); sub_recv_disp.assign((size_t)NTask, 0);
+            sub_send_home_idx.clear(); sub_recv_target_slots.clear();
+            int send_sub_tot = 0, recv_sub_tot = 0;
+            for(int t = 0; t < NTask; t++) {
+                sub_send_disp[(size_t)t] = send_sub_tot;
+                const int sc = ghost_wb_send_count[t], sd = ghost_wb_send_disp[t];
+                for(int k = 0; k < sc; k++) {
+                    const int j = ghost_send_home_idx[sd + k];
+                    if(j >= 0 && pred(j, pred_ctx)) {sub_send_home_idx.push_back(j); sub_send_count[(size_t)t]++; send_sub_tot++;}
+                }
+                sub_recv_disp[(size_t)t] = recv_sub_tot;
+                const int rc_t = ghost_wb_recv_count[t], rd = ghost_wb_recv_disp[t];
+                for(int k = 0; k < rc_t; k++) {
+                    const int g_slot = NumPart_before_ghost + rd + k;
+                    if(pred(g_slot, pred_ctx)) {sub_recv_target_slots.push_back(g_slot); sub_recv_count[(size_t)t]++; recv_sub_tot++;}
+                }
+            }
+            send_tot_eff = send_sub_tot;
+            recv_tot_eff = recv_sub_tot;
+        } else {
+            send_tot_eff = ghost_send_home_count;
+            recv_tot_eff = NumGhostParticles;
+        }
+        has_data = (send_tot_eff > 0 || recv_tot_eff > 0) ? 1 : 0;
+        const size_t rb = rec->bytes;
+        const size_t send_slots = (size_t)(send_tot_eff > 0 ? send_tot_eff : 1);
+        const size_t recv_slots = (size_t)(recv_tot_eff > 0 ? recv_tot_eff : 1);
+        const size_t max_sz = (size_t)-1;
+        /* Match gx_pack_and_forward_particle_exchange's exact staging blocks for rec != NULL:
+           5 per-peer int[NTask] arrays + send_rec + recv_rec (7 blocks). */
+        const size_t peer_bytes = 5 * gizmo_mymalloc_rounded_size((size_t)NTask * sizeof(int));
+        if(rb > 0 && send_slots <= max_sz / rb && recv_slots <= max_sz / rb) {
+            const size_t b_send = gizmo_mymalloc_rounded_size(send_slots * rb);
+            const size_t b_recv = gizmo_mymalloc_rounded_size(recv_slots * rb);
+            if(b_send <= max_sz - b_recv && b_send + b_recv <= max_sz - peer_bytes) {
+                const size_t need_bytes = b_send + b_recv + peer_bytes;
+                if(need_bytes <= FreeBytes / 2 && gizmo_alloc_fits_this_rank(need_bytes, 7)) {
+                    fits_one_round = 1;
+                }
+            }
+        }
+    }
+
+    /* Every rank enters this single unconditional collective. Its global result
+       exclusively selects: error return, empty return, agreed single-round compact
+       transport, or the general multi-round transport path. */
+    int flags_local[5] = {
+        (rc != GHOST_REFRESH_OK) ? 1 : 0,   /* [0]: any rank failed guard */
+        (rec && pred) ? 0 : 1,              /* [1]: any rank unfiltered or non-compact */
+        (rec && fits_one_round) ? 0 : 1,    /* [2]: any rank cannot take 1-round compact path */
+        has_data,                           /* [3]: any rank has slots to send/recv */
+        (rec && pred) ? 1 : 0               /* [4]: any rank passed pred (detects mixed pred/!pred) */
+    };
+    int flags_global[5] = {0, 0, 0, 0, 0};
+    MPI_Allreduce(flags_local, flags_global, 5, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    if(flags_global[0]) {return (rc != GHOST_REFRESH_OK) ? rc : GHOST_REFRESH_FAIL_ON_PEER;}
+
+    /* Agreed single-round compact refresh: globally uniform rec != NULL, globally uniform
+       pred vs !pred, and every rank fits all staging buffers inside half of FreeBytes. */
+    const int uniform_filter = (flags_global[1] == 0) || (flags_global[4] == 0);
+    if(flags_global[2] == 0 && uniform_filter) {
+        if(flags_global[3] == 0) {
+            ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+            return GHOST_REFRESH_OK;
+        }
+        const int use_filtered = (flags_global[1] == 0) ? 1 : 0;
+        gx_pack_and_forward_particle_exchange(
+            use_filtered ? (sub_send_home_idx.empty() ? NULL : sub_send_home_idx.data()) : ghost_send_home_idx,
+            use_filtered ? sub_send_count.data() : ghost_wb_send_count,
+            use_filtered ? sub_send_disp.data()  : ghost_wb_send_disp,
+            &P[NumPart_before_ghost], &CellP[NumPart_before_ghost],
+            use_filtered ? sub_recv_count.data() : ghost_wb_recv_count,
+            use_filtered ? sub_recv_disp.data()  : ghost_wb_recv_disp,
+            rec,
+            use_filtered ? (sub_recv_target_slots.empty() ? NULL : sub_recv_target_slots.data()) : NULL,
+            /*agreed_one_round=*/1);
+        ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+        return GHOST_REFRESH_OK;
+    }
+
+    if(flags_global[1] == 0) {
+        /* Multi-round filtered compact fallback: sub_* is already populated and
+           g_ghost_pool_current_ti == All.Ti_Current already holds on every rank. */
+        gx_pack_and_forward_particle_exchange(sub_send_home_idx.empty() ? NULL : sub_send_home_idx.data(),
+                                              sub_send_count.data(), sub_send_disp.data(),
+                                              &P[NumPart_before_ghost], &CellP[NumPart_before_ghost],
+                                              sub_recv_count.data(), sub_recv_disp.data(),
+                                              rec, sub_recv_target_slots.empty() ? NULL : sub_recv_target_slots.data());
+        ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+        return GHOST_REFRESH_OK;
+    }
+
+    int ns = ghost_send_home_count;
+    /* Re-pack current owner values via the SAME transport import uses, in the SAME
+       send order (ghost_send_home_idx) that produced this pool.
+       A compact record requires g_ghost_pool_current_ti == All.Ti_Current (checked above),
+       so every sent particle is already drifted to the current time. */
+    const int send_list_current = rec ? 0 : gx_certify_send_list_current(ghost_send_home_idx, ns, All.Ti_Current);
+    /* Replay ONLY the forward transport, overwriting the EXISTING ghost slots at
+       [NumPart_before_ghost, NumPart). Slots land at identical offsets by
+       construction, so ghost_home_rank/index maps + any built CSR stay valid. */
+    gx_pack_and_forward_particle_exchange(ghost_send_home_idx,
+                                          ghost_wb_send_count, ghost_wb_send_disp,
+                                          &P[NumPart_before_ghost], &CellP[NumPart_before_ghost],
+                                          ghost_wb_recv_count, ghost_wb_recv_disp, rec);
+    /* The refresh re-packed at the current time, so the pool is current to it --
+       re-stamp, or the guarantee would lag the pool it describes. Withheld when the
+       advance did not complete, for the same reason the import path withholds it. */
+    if(send_list_current == 0) {g_ghost_pool_current_ti = All.Ti_Current;}
+    ghost_refresh_make_device_visible(NumPart_before_ghost, NumGhostParticles);
+    return GHOST_REFRESH_OK;
+}
+int ghost_refresh_values(void) {return ghost_refresh_values_with(NULL);}
+int ghost_refresh_values_compact(const struct ghost_compact_record *rec) {return ghost_refresh_values_with(rec);}
+int ghost_refresh_values_compact_filtered(const struct ghost_compact_record *rec,
+                                          ghost_slot_predicate_fn pred, const void *ctx)
+{
+    return ghost_refresh_values_with(rec, pred, ctx);
+}
+
+/* Import-epoch accessor (see g_ghost_provenance_epoch): read by the hydro
+   corridor, which fast-paths a value-refresh only when the live pool's epoch
+   matches the one its published CSR was built from. */
+unsigned long long ghost_provenance_epoch(void) { return g_ghost_provenance_epoch; }
+
 /* Accessors for ghost provenance data — used by ghost_writeback.cc */
+/* True iff a ghost import is live (pool materialized, between import and cleanup).
+   Distinguishes "live pool with zero ghosts" from "no pool" — callers must not
+   infer liveness from ghost_get_num_ghosts(), which returns 0 in both states.
+   Used by the neighbor-loop runner to enforce the caller-owned-pool contract
+   for external-CSR consumers (see neighbor_loop_runner.h). */
+int ghost_pool_is_live(void) { return (NumPart_before_ghost >= 0) ? 1 : 0; }
+
+int ghost_require_no_live_pool_for_layout_change(const char *who)
+{
+    if(NumPart_before_ghost < 0) {return 0;}
+    char msg[256];
+    snprintf(msg, sizeof(msg), "%s would add, remove or reorder local particles while a ghost pool is live "
+             "(local %d, NumPart %d, ghosts %d): imported ghosts occupy the slots past the local particles",
+             who ? who : "?", NumPart_before_ghost, NumPart, NumGhostParticles);
+    printf("%s (task %d)\n", msg, ThisTask); fflush(stdout);
+    gizmo_request_controlled_stop(7314, msg, __FILE__, __LINE__, __FUNCTION__);
+    return 1;
+}
 int ghost_get_num_ghosts(void) { return NumGhostParticles; }
-int ghost_get_previous_count(void) { return PreviousGhostCount; }
+int ghost_get_epoch_high_water(void)
+{
+    return (GhostPreviousEpochHighWater > GhostEpochHighWater) ? GhostPreviousEpochHighWater
+                                                               : GhostEpochHighWater;
+}
+void ghost_reset_epoch_high_water(void)
+{
+    GhostPreviousEpochHighWater = GhostEpochHighWater;
+    GhostEpochHighWater = 0;
+}
 int ghost_get_num_local(void)  { return (NumPart_before_ghost >= 0) ? NumPart_before_ghost : NumPart; }
 int *ghost_get_home_rank(void)  { return ghost_home_rank_map; }
 int *ghost_get_home_index(void) { return ghost_home_index_map; }

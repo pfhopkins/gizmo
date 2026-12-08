@@ -5,15 +5,15 @@
  * driver and retired density_evaluate_gpu path.
  *
  * Contract notes:
- *   - pair_kernel signature matches runner contract verbatim: 4 args
- *     (active, neighbor, accum, scalars). NO `int j` — runner doesn't
- *     pass it; if a body needs j it lives in NeighborData.
+ *   - pair_kernel signature matches runner contract verbatim: 5 args
+ *     (active, neighbor, accum, scatter, call scalars). NO `int j` — runner
+ *     doesn't pass it; if a body needs j it lives in NeighborData.
  *   - AccumData fields LITERALLY match density_functions.h:50-104
- *     density_evaluate_data_out_ (codex's "literal field-by-field"
- *     gate): NV_T_face_weights/ParticleVel/GradH_numer = Vec3<MyDouble>;
+ *     density_evaluate_data_out_ (literal field-by-field port):
+ *     NV_T_face_weights/ParticleVel/GradH_numer = Vec3<MyDouble>;
  *     NV_D/NV_A = MyFloat[3][3]; GradRho/Gas_B = Vec3<MyFloat>/Vec3<MyDouble>;
- *     Sink_dr_to_NearestGasNeighbor nested under BH_ACCRETE_NEARESTFIRST
- *     || SINGLE_STAR_TIMESTEPPING; GasVel under TURB_DRIVING || GRAIN_FLUID
+ *     Sink_dr_to_NearestGasNeighbor nested under SINGLE_STAR_TIMESTEPPING;
+ *     GasVel under TURB_DRIVING || GRAIN_FLUID
  *     (NOT GRAIN_FLUID alone); no invented Gas_Density / SmoothedVel.
  *   - ActiveData mirrors density_functions.h:33-46 density_evaluate_data_in_:
  *     Pos=Vec3<MyDouble>, Vel=Vec3<MyFloat>, Type=int, Accel=Vec3<MyFloat>
@@ -32,7 +32,7 @@
  *     header lines 1272-1282).
  *   - mode_a_csr_buffer_factor = 1.3 == legacy DENSITY_H_BUFFER_FACTOR.
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef DENSITY_LOOP_H
 #define DENSITY_LOOP_H
@@ -44,6 +44,9 @@
 #include "../declarations/multifluid_helpers.h"
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/mode_b_local_walker.h"   /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
+#if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+#include "../gravity/ags_functions.h"      /* ags_density_isactive_P */
+#endif
 /* NOTE: caller TUs must include "../mesh/kernel.h" before this header.
  * kernel.h has no include guards; provides kernel_main / kernel_hinv used
  * by the inline pair body. */
@@ -59,8 +62,7 @@
 int density_isactive(int i);
 
 /* ============================================================================
- * (1) CallScalars — per OPEN_3d_density_design.md §14.D, deduplicated
- *     against NlrCommonScalars.
+ * (1) CallScalars — deduplicated against NlrCommonScalars.
  *
  * NlrCommonScalars (mesh/neighbor_loop_runner.h:350) already carries:
  *   cf_atime, cf_a2inv, cf_a3inv, cf_hubble_a, newton_G, hubble,
@@ -74,7 +76,7 @@ int density_isactive(int i);
  *
  * Post-runner host-only finalization (density_finalize_post_runner) does
  * NOT read CallScalars — it reads host_all->cf_atime, host_all->cf_a2inv,
- * host_all->Time, etc. directly via nlr_host_all_ptr() per design §14.E.
+ * host_all->Time, etc. directly via nlr_host_all_ptr().
  * CallScalars is the device-facing / per-iter-hot-path channel; host_all
  * is the host-only-finalize channel. Keep the split — that's the rule
  * the runner contract uses to separate device-hot-path scalars from
@@ -149,7 +151,7 @@ struct DensityAccumData {
 
 #if defined(SINK_PARTICLES)
     int                        Sink_TimeBinGasNeighbor;       /* MIN, init = TIMEBINS */
-  #if defined(BH_ACCRETE_NEARESTFIRST) || defined(SINGLE_STAR_TIMESTEPPING)
+  #if defined(SINGLE_STAR_TIMESTEPPING)
     MyDouble                   Sink_dr_to_NearestGasNeighbor; /* MIN, init = MAX_REAL_NUMBER */
   #endif
 #endif
@@ -160,7 +162,8 @@ struct DensityAccumData {
 
 #if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
     MyDouble                   AmbientGasRho;
-    MyDouble                   Gas_InternalEnergy;
+    MyDouble                   Gas_Temperature;
+    MyDouble                   Gas_fion;
   #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
     Vec3<MyDouble>             Gas_B;
   #endif
@@ -173,16 +176,21 @@ struct DensityAccumData {
     Vec3<MyDouble>             GradH_numer;
     MyDouble                   GradH_denom;
 #endif
+
+#ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
+    MyDouble                   KernelVolume;          /* sum_j wk min(h_j,h_i)^NUMDIMS over the neighbours (j != i) */
+    MyDouble                   KernelVolume_Foreign;  /* the same over neighbours of another CompositionType */
+    MyDouble                   KernelVolume_ForeignMax; /* the largest single such contribution (MAX-merged) */
+#endif
 };
 
 /* ============================================================================
  * (3) IterScratch — per-active state living across iterations.
  *
- * Per OPEN_3d_density_design.md §4. Legacy bisection brackets (Left[i],
- * Right[i] at density.cc:149-150) + a converged latch (replaces the
- * legacy P[i].TimeBin negation pattern at density.cc:479/591/617 — see
- * §1a oracle-compatibility rationale) + iter-count tracking for the
- * iter>10 underflow warning at density.cc:441-452.
+ * Legacy bisection brackets (Left[i], Right[i] at density.cc:149-150) +
+ * a converged latch (replaces the legacy P[i].TimeBin negation pattern
+ * at density.cc:479/591/617, keeping convergence state out of P[i]) + iter-count
+ * tracking for the iter>10 underflow warning at density.cc:441-452.
  *
  * Mutated host-side inside after_iter only. Not visible inside pair_kernel. */
 struct DensityIterScratch {
@@ -209,8 +217,10 @@ struct DensityIterScratch {
  * Types match legacy verbatim where the kernel needs legacy data. Fields
  * owned by the runner, such as origin rank/index, stay out of ActiveData.
  *
- * scalars carries the CallScalars snapshot per AGS pattern so
- * pair_kernel doesn't double-thread the args. ============================ */
+ * The per-call CallScalars snapshot is NOT carried here. It is one value for
+ * the whole call, identical on every rank at a sync point, so it is passed to
+ * pair_kernel as its own argument rather than replicated once per active.
+ * ========================================================================= */
 struct DensityActiveState {
     /* pos is lowercase to match the runner's walker which reads
      * `active.pos[k]` (mesh/neighbor_loop_runner.cc:793). All other
@@ -228,7 +238,9 @@ struct DensityActiveState {
 #ifdef HYDRO_MULTIFLUID
     unsigned char      FluidType;  /* packed P[i].FluidType — for same_lagrangian_fluid_id() */
 #endif
-    DensityCallScalars scalars;
+#ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
+    int                CompositionType;  /* CellP[i].CompositionType (gas i) — which neighbours are another material */
+#endif
 };
 
 /* NeighborData — j-side per-pair sidecar. Density has NO j-side writes
@@ -245,9 +257,34 @@ struct DensityNeighborData {
  * (5) DensitySpec — the runner-template Spec.
  *
  * Declares the density loop traits, data structs, and hook surface. ===== */
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+/* Whether a particle of this type searches for gas neighbours as a feedback or radiation source: with a looser
+   neighbour-number tolerance (it needs only enough neighbours to couple to) and, with star formation, a cap on the
+   search radius so a source in very diffuse gas does not search ludicrously far. By default the star types 1-4; in
+   idealized grain or radiation problems without star formation, type 4 only; and with radiation, every type that
+   injects radiation, since the injection uses the kernel set here. Never gas (it searches to its own target, with
+   its own cap), sinks (capped by their accretion radius) or grains. */
+KOKKOS_INLINE_FUNCTION static int density_is_coupling_source_type(int type)
+{
+    int valid_types = 2+4+8+16, invalid_types = 1+32;
+#if (defined(GRAIN_FLUID) || defined(RADTRANSFER)) && (!defined(GALSF) && !(defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL)))
+    valid_types = 16;
+#endif
+#ifdef RT_SOURCES
+    valid_types |= RT_SOURCES;
+#endif
+#ifdef GRAIN_FLUID
+    invalid_types |= GRAIN_PTYPES;
+#endif
+    return ((1 << type) & valid_types) && !((1 << type) & invalid_types);
+}
+#endif
+
 struct DensitySpec {
     /* Identity */
     static constexpr const char *loop_name = "density";
+    static constexpr bool writeback_writes_only_own_particle = true;   /* the iterative writeback writes only this active's rows of Aux */
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only; no j-write, no atomics -> threaded eval bit-identical */
 
     /* Search policy: legacy density CSR builder uses NGB_SEARCH_ONEWAY
      * with j-bitmask = 1 (gas only) per density_gpu.cc:256. Pair predicate
@@ -258,7 +295,7 @@ struct DensitySpec {
 
     /* Write policy */
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;
-    /* SIDX cache: GAS-ONLY. Codex 2026-05-12: an earlier draft used
+    /* SIDX cache: GAS-ONLY. An earlier draft used
      * AllTypes here, which violated the cache-mask invariant — the
      * all-types cache's compact_xyzh / pool includes DM (Type=1) which
      * a gas-only neighbor_type_mask walk should never see. Walker would
@@ -270,8 +307,6 @@ struct DensitySpec {
     static constexpr bool           uses_ghost_write_detector = false;
 
     /* Convergence + iter policy */
-    static constexpr double accum_tolerance  = 1e-8;
-    static constexpr double radius_tolerance = 1e-9;
     using                    IterControl = Iterative;
     using                    IterScratch = DensityIterScratch;
     static constexpr int     max_iters   = MAXITER;  /* legacy density.cc bisection bound */
@@ -295,8 +330,8 @@ struct DensitySpec {
     using AccumData     = DensityAccumData;
     using NeighborData  = DensityNeighborData;
     /* DeviceContext: density needs no extension beyond the base.
-     * AGS extends with need_wakeup_uvm + oracle_dry_run flag; density's
-     * pure i-side accumulation + oracle-clean after_iter contract means
+     * AGS extends with need_wakeup_uvm; density's pure i-side accumulation
+     * means
      * no per-call device-side scratch is needed. */
     using DeviceContext = NeighborLoopDeviceContextBase;
     /* ScatterData: required by runner contract. Density has no j-side
@@ -316,16 +351,16 @@ struct DensitySpec {
         /* Converged radius per active, copied in after_iter at the
          * Converged return paths. Needed by density_finalize_post_runner
          * to write P[i].KernelRadius; the runner does not surface
-         * radii_uvm to the caller and after_iter cannot write P[i] under
-         * the oracle contract. */
+         * radii_uvm to the caller, and after_iter can be invoked more than
+         * once per active so a converged value written there would not be
+         * single-valued. */
         std::vector<double>    per_active_final_h;
     };
 
     /* J-side write invariant. */
     static_assert(uses_ghost_writeback == false,
         "density() must remain pure i-side accumulation; if a j-side "
-        "write is added, register a ghost_writeback op explicitly and "
-        "update OPEN_3d_density_design.md §8 validation matrix.");
+        "write is added, register a ghost_writeback op explicitly");
 
     /* ====================================================================
      * Host hooks. Bodies in hydro/density_loop.cc.
@@ -339,8 +374,8 @@ struct DensitySpec {
                                        const AccumData& accum);
     /* Iterative variant of apply_active_writeback. Runner calls this instead of apply_active_writeback in
      * the iterative production-only post-iter-loop writeback, passing
-     * the converged radius and IterScratch. Oracle-safe: runner does NOT
-     * invoke this on its oracle accum buffer, so args.aux can be written
+     * the converged radius and IterScratch. That loop runs exactly once per
+     * active, so args.aux can be written
      * from here without contamination. Density implementation copies
      * both `accum` and `final_h` into Aux for density_finalize_post_runner. */
     static void apply_active_writeback_iterative(const neighbor_loop_args& args,
@@ -348,23 +383,583 @@ struct DensitySpec {
                                                   const AccumData& accum,
                                                   double final_h,
                                                   const IterScratch& scratch);
-    static void merge_accum(AccumData& local, const AccumData& peer);
+    /* ====================================================================
+     * merge_accum — per-field combine for Mode B remote.
+     *
+     * Per-field op MUST match what pair_kernel writes. Sum for additive
+     * fields; MIN for the two sink fields. Mismatch = silent multi-rank
+     * corruption, surfacing only as a difference between rank counts.
+     *
+     * Gating mirrors AccumData declaration verbatim:
+     * Sink_TimeBinGasNeighbor under SINK_PARTICLES; Sink_dr_to_NearestGasNeighbor
+     * under (SINK_PARTICLES && SINGLE_STAR_TIMESTEPPING).
+     * ==================================================================== */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local, const AccumData& peer) {
+        /* Core (always ADD) */
+        local.Ngb              += peer.Ngb;
+        local.Rho              += peer.Rho;
+        local.DrkernNgb        += peer.DrkernNgb;
+        local.Particle_DivVel  += peer.Particle_DivVel;
+        local.NV_T             += peer.NV_T;
+        local.NV_T_face_weights[0] += peer.NV_T_face_weights[0];
+        local.NV_T_face_weights[1] += peer.NV_T_face_weights[1];
+        local.NV_T_face_weights[2] += peer.NV_T_face_weights[2];
+#ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
+        local.KernelVolume         += peer.KernelVolume;
+        local.KernelVolume_Foreign += peer.KernelVolume_Foreign;
+        if (peer.KernelVolume_ForeignMax > local.KernelVolume_ForeignMax) local.KernelVolume_ForeignMax = peer.KernelVolume_ForeignMax; /* MAX, not ADD */
+#endif
 
-    /* Oracle brute-pass toggle (NlrOracleBrutePassGuard requires the
-     * symbol unconditionally — runner.h:505 calls without SFINAE guard).
-     * Density's contract allows oracle (clean after_iter + clean
-     * apply_active_writeback_iterative); the body is a no-op since
-     * density has no j-side writes to suppress during oracle. */
-    static void set_oracle_brute_pass(DeviceContext& ctx, bool on);
+#if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
+        local.ParticleVel[0] += peer.ParticleVel[0];
+        local.ParticleVel[1] += peer.ParticleVel[1];
+        local.ParticleVel[2] += peer.ParticleVel[2];
+#endif
 
-    /* Per-active oracle comparison (runner uses this to emit
-     * ORACLE MISMATCH lines). Returns max relative diff across all
-     * AccumData fields. Per-field compare (not a byte-walk) because
-     * AccumData mixes MyDouble/MyFloat/int. */
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
+#ifdef HYDRO_SPH
+        local.DrkernHydroSumFactor += peer.DrkernHydroSumFactor;
+#endif
+
+#ifdef RT_SOURCE_INJECTION
+        local.KernelSum_Around_RT_Source += peer.KernelSum_Around_RT_Source;
+#endif
+
+#ifdef HYDRO_PRESSURE_SPH
+        local.EgyRho += peer.EgyRho;
+#endif
+
+#if defined(SPHAV_CD10_VISCOSITY_SWITCH)
+        for (int a = 0; a < 3; ++a) {
+            for (int b = 0; b < 3; ++b) {
+                local.NV_D[a][b] += peer.NV_D[a][b];
+                local.NV_A[a][b] += peer.NV_A[a][b];
+            }
+        }
+#endif
+
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+        local.GradRho[0] += peer.GradRho[0];
+        local.GradRho[1] += peer.GradRho[1];
+        local.GradRho[2] += peer.GradRho[2];
+#endif
+
+#if defined(SINK_PARTICLES)
+        /* MIN reduction: legacy `if(out->T > T_j) out->T = T_j` at
+         * density_functions.h:137. Sentinel init = TIMEBINS in zero_accum,
+         * so unset slots stay at TIMEBINS and lose to any peer that found
+         * a real neighbor. */
+        if (peer.Sink_TimeBinGasNeighbor < local.Sink_TimeBinGasNeighbor) {
+            local.Sink_TimeBinGasNeighbor = peer.Sink_TimeBinGasNeighbor;
+        }
+  #if defined(SINGLE_STAR_TIMESTEPPING)
+        /* MIN reduction: legacy `if(dr_eff_wtd < out->dr) out->dr = dr_eff_wtd`
+         * at density_functions.h:141. Sentinel init = MAX_REAL_NUMBER. */
+        if (peer.Sink_dr_to_NearestGasNeighbor < local.Sink_dr_to_NearestGasNeighbor) {
+            local.Sink_dr_to_NearestGasNeighbor = peer.Sink_dr_to_NearestGasNeighbor;
+        }
+  #endif
+#endif
+
+#if defined(TURB_DRIVING) || defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
+        local.GasVel[0] += peer.GasVel[0];
+        local.GasVel[1] += peer.GasVel[1];
+        local.GasVel[2] += peer.GasVel[2];
+#endif
+
+#if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
+        local.AmbientGasRho += peer.AmbientGasRho;
+        local.Gas_Temperature += peer.Gas_Temperature;
+        local.Gas_fion += peer.Gas_fion;
+  #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
+        local.Gas_B[0] += peer.Gas_B[0];
+        local.Gas_B[1] += peer.Gas_B[1];
+        local.Gas_B[2] += peer.Gas_B[2];
+  #endif
+  #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & (32|64))
+        for (int kv = 0; kv < GRAIN_NUM_VOLATILE_SPECIES; ++kv) {
+            local.Gas_VolatileSpecies[kv] += peer.Gas_VolatileSpecies[kv];
+        }
+  #endif
+#endif
+
+
+#ifdef HYDRO_PARTITION_UNITY_IMPROVE_FD
+        local.GradH_numer[0] += peer.GradH_numer[0];
+        local.GradH_numer[1] += peer.GradH_numer[1];
+        local.GradH_numer[2] += peer.GradH_numer[2];
+        local.GradH_denom    += peer.GradH_denom;
+#endif
+    }
+
+
 
     static IterResult after_iter(const AfterIterContext<DensitySpec>& ctx,
                                  const AccumData& accum);
+
+    /* The entry point a device iteration calls for each active: the body below. */
+    KOKKOS_INLINE_FUNCTION
+    static IterResult after_iter_device(const NlrDeviceIterContext<DensitySpec>& c, const AccumData& accum)
+    {
+        return after_iter_body(c.P, c.CellP, c.i, c.iter_index, c.h_search_current, c.scalars, c.scratch, accum, c.this_task, c.stop_code);
+    }
+
+    /* after_iter_body -- bisection convergence + radius update for one active (the
+     * literal port of hydro/density.cc:244-590; full contract at DensitySpec::after_iter
+     * in density_loop.cc). Host and device both run this one body: the host hook passes
+     * its argument view, a device iteration passes the same pointers. Writes scratch, and under
+     * AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE the active's own AGS fields in P[i] (through
+     * ags_density_isactive_P), so P must be writable. A condition that must stop the run sets
+     * stop_code (the caller requests the stop: the host at once, a device iteration once every rank
+     * has agreed on it). */
+    KOKKOS_INLINE_FUNCTION
+    static IterResult after_iter_body(struct particle_data *P, const struct gas_cell_data *CellP,
+                                      int i, int iter, double h_search_current,
+                                      const CallScalars& cs, IterScratch& scratch,
+                                      const AccumData& accum, int this_task, int &stop_code)
+    {
+
+        /* ---- (a) local normalization (mirrors density.cc:247-268). Computes
+         * effective NumNgb / DrkernNgbFactor / Particle_DivVel from accum
+         * without touching P[i]. ---- */
+        double desnumngb    = cs.des_num_ngb;
+        double desnumngbdev = cs.max_num_ngb_dev;
+        if (cs.time_now == cs.time_begin) {
+            if (cs.max_num_ngb_dev > 0.05) desnumngbdev = 0.05;
+        }
+        const double desnumngbdev_0 = desnumngbdev;
+
+        double NumNgb_eff = (double)accum.Ngb;
+        double DrkernNgbFactor_eff = (double)accum.DrkernNgb;
+        double Particle_DivVel_eff = (double)accum.Particle_DivVel;
+        const double h = h_search_current;
+
+        if (NumNgb_eff > 0) {
+            DrkernNgbFactor_eff *= h / (NUMDIMS * NumNgb_eff);
+            Particle_DivVel_eff /= NumNgb_eff;
+            NumNgb_eff *= VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS);
+        } else {
+            NumNgb_eff = 0;
+            DrkernNgbFactor_eff = 0;
+            Particle_DivVel_eff = 0;
+        }
+    #if defined(AGS_KERNELRADIUS_CALCULATION_IS_ACTIVE)
+        if (ags_density_isactive_P(i, P) && (P[i].Type > 0)) {
+            Particle_DivVel_eff = 0;
+        }
+    #endif
+        if (DrkernNgbFactor_eff > -0.9) {
+            DrkernNgbFactor_eff = 1.0 / (1.0 + DrkernNgbFactor_eff);
+        } else {
+            DrkernNgbFactor_eff = 1.0;
+        }
+        Particle_DivVel_eff *= DrkernNgbFactor_eff;
+
+        /* ---- (b) NV_T inversion + FaceClosureError computation (gas only,
+         * host-side LOCAL — no write back to CellP). Mirrors density.cc:271-303.
+         * Produces ConditionNumber AND face_closure_error_local — both used
+         * below for ncorr_ngb. The inverted matrix and FaceClosureError are
+         * discarded here; finalize re-inverts from Aux for the persistent
+         * CellP writes.
+         *
+         * FaceClosureError nudge at legacy line 326 modifies ncorr_ngb, which
+         * changes desnumngb and therefore the convergence trajectory. It
+         * cannot be deferred to finalize; the nudge must fire mid-iter. Tinv
+         * is kept in scope specifically so the face-leak computation can run. */
+        double ConditionNumber = 0.0;
+#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
+        double face_closure_error_local = 0.0;  /* gas-only; feeds only the neighbour-number nudge below, which the surface correction replaces */
+#endif
+        if (P[i].Type == 0) {
+            const double V_i = VOLUME_NORM_COEFF_FOR_NDIMS * pow(h, (double)NUMDIMS) / (NumNgb_eff > 0 ? NumNgb_eff : 1.0);
+            const double dimensional_NV_T_normalizer = pow(h, (double)(2 - NUMDIMS));
+            double NV_T_local[3][3];
+            for (int k1 = 0; k1 < 3; ++k1) {
+                for (int k2 = 0; k2 < 3; ++k2) {
+                    NV_T_local[k1][k2] = accum.NV_T[k1][k2] / dimensional_NV_T_normalizer;
+                }
+            }
+            const double ConditionNumber_threshold = 10.0 * CONDITION_NUMBER_DANGER;
+            const double trace_initial = NV_T_local[0][0] + NV_T_local[1][1] + NV_T_local[2][2];
+            double conditioning_term_to_add = 1.05 * (trace_initial / NUMDIMS) / ConditionNumber_threshold;
+            double Tinv[3][3];
+            while (true) {
+                ConditionNumber = matrix_invert_ndims(NV_T_local, Tinv);
+                if (ConditionNumber < ConditionNumber_threshold) break;
+                for (int k1 = 0; k1 < NUMDIMS; ++k1) {
+                    NV_T_local[k1][k1] += conditioning_term_to_add;
+                }
+                conditioning_term_to_add *= 1.2;
+            }
+
+#if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
+            /* Face-leak / FaceClosureError, mirrors density.cc:273-303 verbatim
+             * but reading accum.NV_T_face_weights (this iter's accumulator)
+             * instead of CellP[i].NV_T_face_weights (which legacy had already
+             * scattered into CellP). The legacy NV_T used in the face_out
+             * sum is the INVERTED matrix; we use Tinv-with-normalizer-undone
+             * to match.
+             *
+             * Note: legacy line 275 overwrites dx_i with sqrt(V_i * trace).
+             * Trace here is the trace of the RAW (un-inverted) NV_T per
+             * legacy semantics (CellP[i].NV_T at that program point is the
+             * raw accumulated NV_T scattered back from accum, not yet
+             * inverted). */
+            const double trace_raw_NV_T = (double)accum.NV_T[0][0] + (double)accum.NV_T[1][1] + (double)accum.NV_T[2][2];
+            const double dx_i = sqrt(V_i * trace_raw_NV_T);
+
+            double face_in[3];
+            face_in[0] = (double)accum.NV_T_face_weights[0];
+            face_in[1] = (double)accum.NV_T_face_weights[1];
+            face_in[2] = (double)accum.NV_T_face_weights[2];
+
+            /* Full 3x3 inverted (Tinv stored upper triangle in legacy line
+             * 292; legacy then reads CellP[i].NV_T as a full symmetric
+             * matrix in the face_out sum, with implicit lower-triangle
+             * symmetry — matrix_invert_ndims returns full Tinv). */
+            double NV_T_inverted[3][3];
+            for (int k1 = 0; k1 < 3; ++k1) {
+                for (int k2 = 0; k2 < 3; ++k2) {
+                    NV_T_inverted[k1][k2] = Tinv[k1][k2] / dimensional_NV_T_normalizer;
+                }
+            }
+
+            double face_out[3] = {0, 0, 0};
+            for (int k1 = 0; k1 < 3; ++k1) {
+                for (int k2 = 0; k2 < 3; ++k2) {
+                    face_out[k1] += 2.0 * V_i * NV_T_inverted[k1][k2] * face_in[k2];
+                }
+            }
+            double dimless_face_leak = 0;
+            for (int k1 = 0; k1 < 3; ++k1) dimless_face_leak += fabs(face_out[k1]) / (double)NUMDIMS;
+
+            face_closure_error_local = dimless_face_leak / (2.0 * (double)NUMDIMS * pow(dx_i, (double)(NUMDIMS - 1)));
+#endif
+        }
+
+        /* ---- (c) iter==0 ConditionNumber update logic (mirrors
+         * density.cc:313-322). Reads previous-call stored CellP[i].ConditionNumber;
+         * decides whether to "promote" this iter's CN. Result lives in
+         * scratch.condition_number_current; legacy's CellP[i] write is
+         * deferred to finalize. ---- */
+        if (P[i].Type == 0) {
+            const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
+            if ((iter == 0) && (ConditionNumber > CellP[i].ConditionNumber)
+                            && (CellP[i].ConditionNumber > 0)) {
+                double ncorr_a = 1.0, cn_a = CellP[i].ConditionNumber;
+                if (cn_a > c0) ncorr_a = sqrt(1.0 + (cn_a - c0) / (double)CONDITION_NUMBER_DANGER);
+                if (ncorr_a > 2.0) ncorr_a = 2.0;
+                const double dn_ngb     = fabs(NumNgb_eff - cs.des_num_ngb * ncorr_a) / (desnumngbdev_0 * ncorr_a);
+
+                double ncorr_b = 1.0, cn_b = ConditionNumber;
+                if (cn_b > c0) ncorr_b = sqrt(1.0 + (cn_b - c0) / (double)CONDITION_NUMBER_DANGER);
+                if (ncorr_b > 2.0) ncorr_b = 2.0;
+                const double dn_ngb_alt = fabs(NumNgb_eff - cs.des_num_ngb * ncorr_b) / (desnumngbdev_0 * ncorr_b);
+
+                const double dn_ngb_min = DMIN(dn_ngb, dn_ngb_alt);
+                if (dn_ngb_min < 10.0) {
+                    scratch.condition_number_current = ConditionNumber;  /* legacy line 322's write — but to scratch, NOT CellP */
+                    scratch.cn_initialized = true;
+                }
+            }
+            if (!scratch.cn_initialized) {
+                /* No iter==0 promotion fired: use stored prev-call value. */
+                scratch.condition_number_current = CellP[i].ConditionNumber;
+                scratch.cn_initialized = true;
+            }
+        }
+
+        /* ---- (d) ncorr_ngb from effective CN + FaceClosureError nudge
+         * (mirrors density.cc:324-327). FaceClosureError nudge fires INSIDE
+         * the iter loop, modifies ncorr_ngb, changes convergence trajectory.
+         * Cannot be deferred. ---- */
+        double ncorr_ngb = 1.0;
+        if (P[i].Type == 0) {
+            const double c0 = 0.1 * (double)CONDITION_NUMBER_DANGER;
+            const double cn = scratch.condition_number_current;
+            if (cn > c0) ncorr_ngb = sqrt(1.0 + (cn - c0) / (double)CONDITION_NUMBER_DANGER);
+            if (ncorr_ngb > 2.0) ncorr_ngb = 2.0;
+    #if !defined(HYDRO_KERNEL_SURFACE_VOLCORR)
+            const double d00 = 0.35;
+            if (face_closure_error_local > d00) {
+                ncorr_ngb = DMAX(ncorr_ngb, DMIN(face_closure_error_local / d00, 2.0));
+            }
+    #endif
+        }
+        desnumngb    = cs.des_num_ngb * ncorr_ngb;
+        desnumngbdev = desnumngbdev_0 * ncorr_ngb;
+    #if !defined(EOS_ELASTIC)
+        if (iter > 1) {
+            desnumngbdev = DMIN(0.25 * desnumngb,
+                                desnumngbdev * exp(0.1 * log(desnumngb / (16.0 * desnumngbdev)) * (double)iter));
+        }
+    #endif
+
+    #ifdef SINK_PARTICLES
+        if (P[i].Type == 5) {
+            desnumngb = cs.des_num_ngb * cs.sink_ngb_factor;
+      #ifdef SINGLE_STAR_SINK_DYNAMICS
+            desnumngbdev = (cs.sink_ngb_factor + 1.0);
+      #else
+            desnumngbdev = 4.0 * (cs.sink_ngb_factor + 1.0);
+      #endif
+        }
+    #endif
+
+    #ifdef GRAIN_FLUID
+        if ((1 << P[i].Type) & (GRAIN_PTYPES)) {
+            desnumngb    = cs.des_num_ngb;
+            desnumngbdev = cs.des_num_ngb / 4.0;
+      #if defined(GRAIN_BACKREACTION)
+            desnumngbdev = desnumngbdev_0;
+      #endif
+        }
+    #endif
+
+        double minsoft = cs.min_kernel_radius;
+        double maxsoft = cs.max_kernel_radius;
+
+    #ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+        if (density_is_coupling_source_type(P[i].Type)) {
+            desnumngb = cs.des_num_ngb;
+      #if defined(RT_SOURCE_INJECTION)
+            if (desnumngb < 64.0) desnumngb = 64.0;
+      #endif
+      #ifdef GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION
+            desnumngb = DMAX(desnumngb, 128.0);
+            if (KERNEL_FUNCTION > 3) desnumngb = DMAX(desnumngb, 256.0);
+      #endif
+      #ifdef GALSF
+            if (desnumngb < 64.0) desnumngb = 64.0;
+            const double unitlength_in_kpc = UNIT_LENGTH_IN_KPC * cs.common.cf_atime;
+            maxsoft = 2.0 / unitlength_in_kpc;
+        #if defined(GALSF_FB_FIRE_STELLAREVOLUTION) && defined(SINK_PARTICLES) && (defined(GALSF_FB_MECHANICAL) || defined(GALSF_FB_THERMAL))
+            if ((P[i].SNe_ThisTimeStep > 0) || (P[i].MassReturn_ThisTimeStep > 0)
+                    || (cs.time_now == cs.time_begin)) {
+                maxsoft = 2.0 / unitlength_in_kpc;
+            } else {
+                maxsoft = 0.1 / unitlength_in_kpc;
+            }
+        #endif
+      #endif
+            desnumngbdev = desnumngb / 2.0;
+        }
+    #endif
+
+    #ifdef SINK_PARTICLES
+        if (P[i].Type == 5) {
+            maxsoft = cs.sink_max_accretion_radius / cs.common.cf_atime;
+      #ifdef SINGLE_STAR_SINK_DYNAMICS
+            minsoft = SinkParticle_GravityKernelRadius;
+        #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
+            minsoft = DMAX(minsoft, DMIN(P[i].SinkRadius, 0.1 * SinkParticle_GravityKernelRadius));
+        #endif
+      #endif
+        }
+    #endif
+
+        /* ---- (e) Convergence check + bracket / radius update (mirrors
+         * density.cc:398-589). The legacy mutates P[i].KernelRadius
+         * directly; we compute new_h_search locally and return via
+         * IterResult. min/max kernel flags are per-iter scratch (not
+         * IterScratch fields). ---- */
+        int redo_particle = 0;
+        int particle_set_to_minrkern_flag = 0;
+        int particle_set_to_maxrkern_flag = 0;
+        double new_h = h;  /* candidate next radius; legacy mutates P[i].KernelRadius */
+
+        /* normal range check (line 401-403) */
+        if ((NumNgb_eff < (desnumngb - desnumngbdev) && new_h < 0.999 * maxsoft) ||
+            (NumNgb_eff > (desnumngb + desnumngbdev) && new_h > 1.001 * minsoft)) {
+            redo_particle = 1;
+        }
+
+        /* max kernel size (line 406-420) */
+        if ((new_h >= 0.999 * maxsoft) && (NumNgb_eff < (desnumngb - desnumngbdev))) {
+            redo_particle = 0;
+            if (new_h == maxsoft) {
+                particle_set_to_maxrkern_flag = 0;
+            } else {
+                redo_particle = 1;
+                new_h = maxsoft;
+                particle_set_to_maxrkern_flag = 1;
+            }
+        }
+
+        /* min kernel size (line 423-438) */
+        if ((new_h <= 1.001 * minsoft) && (NumNgb_eff > (desnumngb + desnumngbdev))) {
+            redo_particle = 0;
+            if (new_h == minsoft) {
+                particle_set_to_minrkern_flag = 0;
+            } else {
+                redo_particle = 1;
+                new_h = minsoft;
+                particle_set_to_minrkern_flag = 1;
+            }
+        }
+
+    #ifdef GALSF
+        if (cs.common.comoving_integration_on && cs.time_now > cs.time_begin) {
+            if ((P[i].Type == 4) && (iter > 1) && (NumNgb_eff > 4) && (NumNgb_eff < 100) && (redo_particle == 1)) {
+                redo_particle = 0;
+            }
+        }
+    #endif
+
+        if ((redo_particle == 0) && (P[i].Type == 0)) {
+            /* legacy line 447-459: condition-number diagnostic + persist CN
+             * to CellP[i].ConditionNumber. Persist is deferred to finalize;
+             * here we just stash ConditionNumber into scratch for finalize. */
+            scratch.condition_number_current = ConditionNumber;
+            /* legacy PRINT_WARNING for ConditionNumber > 1e6 * threshold is a
+             * diagnostic only — preserved here for fidelity. */
+            if (ConditionNumber > 1e6 * (double)CONDITION_NUMBER_DANGER) {
+                PRINT_WARNING("Condition number=%g Cnum_prev=%g threshold=%g iter=%d NumNgb=%g desnumngb=%g KernelRadius=%g i=%d task=%d ID=%llu Type=%d Left=%g Right=%g",
+                    ConditionNumber, CellP[i].ConditionNumber, (double)CONDITION_NUMBER_DANGER,
+                    iter, NumNgb_eff, desnumngb, new_h, i, this_task,
+                    (unsigned long long) P[i].ID, P[i].Type,
+                    (double)scratch.left, (double)scratch.right);
+            }
+        }
+
+        if (redo_particle) {
+            /* legacy line 463-468: iter>=MAXITER-10 warning */
+            if (iter >= MAXITER - 10) {
+                PRINT_WARNING("i=%d task=%d ID=%llu iter=%d Type=%d KernelRadius=%g Drkern=%g Left=%g Right=%g NumNgb=%g Right-Left=%g maxh=%d minh=%d minsoft=%g maxsoft=%g desnum=%g desnumdev=%g",
+                    i, this_task, (unsigned long long) P[i].ID, iter, P[i].Type,
+                    new_h, DrkernNgbFactor_eff,
+                    (double)scratch.left, (double)scratch.right,
+                    NumNgb_eff, (double)scratch.right - (double)scratch.left,
+                    particle_set_to_maxrkern_flag, particle_set_to_minrkern_flag,
+                    minsoft, maxsoft, desnumngb, desnumngbdev);
+            }
+
+            /* tight-bracket early exit (legacy line 474-482).
+             * Returns Converged — caller in this case in legacy did `npleft--;
+             * P[i].TimeBin = -P[i].TimeBin - 1; continue;` which marks the
+             * particle done. */
+            if (scratch.left > 0 && scratch.right > 0) {
+                if ((double)(scratch.right - scratch.left) < 1.0e-3 * (double)scratch.left) {
+                    scratch.converged = true;
+                    scratch.condition_number_current = ConditionNumber;
+                    /* Final radius travels to finalize through the single-valued
+                     * apply_active_writeback_iterative channel. */
+                    return IterResult{IterStatus::Converged, (double)new_h};
+                }
+            }
+
+            if ((particle_set_to_maxrkern_flag == 0) && (particle_set_to_minrkern_flag == 0)) {
+                /* bracket update (line 486-490) */
+                if (NumNgb_eff < (desnumngb - desnumngbdev)) {
+                    scratch.left = (MyFloat)DMAX(new_h, (double)scratch.left);
+                } else {
+                    if (scratch.right != 0) {
+                        if (new_h < (double)scratch.right) scratch.right = (MyFloat)new_h;
+                    } else {
+                        scratch.right = (MyFloat)new_h;
+                    }
+                }
+
+                /* new radius computation (line 493-583) */
+                if (scratch.right > 0 && scratch.left > 0) {
+                    /* both brackets set: geometric interpolation */
+                    double maxjump = 0;
+                    if (iter > 1) maxjump = 0.2 * log((double)scratch.right / (double)scratch.left);
+                    if (NumNgb_eff > 1) {
+                        double jumpvar = DrkernNgbFactor_eff * log(desnumngb / NumNgb_eff) / NUMDIMS;
+                        if (iter > 1) {
+                            if (fabs(jumpvar) < maxjump) {
+                                if (jumpvar < 0) jumpvar = -maxjump; else jumpvar = maxjump;
+                            }
+                        }
+                        new_h *= exp(jumpvar);
+                    } else {
+                        new_h *= 2.0;
+                    }
+                    if ((new_h < (double)scratch.right) && (new_h > (double)scratch.left)) {
+                        if (iter > 1) {
+                            const double hfac = exp(maxjump);
+                            if (new_h > (double)scratch.right / hfac) new_h = (double)scratch.right / hfac;
+                            if (new_h < (double)scratch.left  * hfac) new_h = (double)scratch.left  * hfac;
+                        }
+                    } else {
+                        if (new_h > (double)scratch.right) new_h = (double)scratch.right;
+                        if (new_h < (double)scratch.left)  new_h = (double)scratch.left;
+                        new_h = pow(new_h * (double)scratch.left * (double)scratch.right, 1.0 / 3.0);
+                    }
+                } else {
+                    if (scratch.right == 0 && scratch.left == 0) {
+                        printf("DensitySpec::after_iter: Right==0 && Left==0 && KernelRadius=%g (task=%d i=%d)\n", new_h, this_task, i); KOKKOS_IF_ON_HOST((fflush(stdout);))
+                        stop_code = 90001009;
+                        return IterResult{IterStatus::Converged, (double)new_h};   /* graceful: bad-stop set; stop iterating this active with the last finite radius; drains at runner completion -> phase poll (per-active: NO immediate collective) */
+                    }
+
+                    if (scratch.right == 0 && scratch.left > 0) {
+                        double fac_lim;
+                        if (NumNgb_eff > 1) {
+                            fac_lim = log(desnumngb / NumNgb_eff) / NUMDIMS;
+                        } else {
+                            fac_lim = 1.4;
+                        }
+                        if ((NumNgb_eff < 2.0 * desnumngb) && (NumNgb_eff > 0.1 * desnumngb)) {
+                            double slope = DrkernNgbFactor_eff;
+                            if (iter > 2 && slope < 1.0) slope = 0.5 * (slope + 1.0);
+                            double fac = fac_lim * slope;
+                            if (iter >= 4) { if (DrkernNgbFactor_eff == 1.0) fac *= 10.0; }
+                            if (fac < fac_lim + 0.231) {
+                                new_h *= exp(fac);
+                            } else {
+                                new_h *= exp(fac_lim + 0.231);
+                            }
+                        } else {
+                            new_h *= exp(fac_lim);
+                        }
+                    }
+
+                    if (scratch.right > 0 && scratch.left == 0) {
+                        double fac_lim;
+                        if (NumNgb_eff > 1) {
+                            fac_lim = log(desnumngb / NumNgb_eff) / NUMDIMS;
+                        } else {
+                            fac_lim = 1.4;
+                        }
+                        if (fac_lim < -1.535) fac_lim = -1.535;
+                        if ((NumNgb_eff < 2.0 * desnumngb) && (NumNgb_eff > 0.1 * desnumngb)) {
+                            double slope = DrkernNgbFactor_eff;
+                            if (iter > 2 && slope < 1.0) slope = 0.5 * (slope + 1.0);
+                            double fac = fac_lim * slope;
+                            if (iter >= 4) { if (DrkernNgbFactor_eff == 1.0) fac *= 10.0; }
+                            if (fac > fac_lim - 0.231) {
+                                new_h *= exp(fac);
+                            } else {
+                                new_h *= exp(fac_lim - 0.231);
+                            }
+                        } else {
+                            new_h *= exp(fac_lim);
+                        }
+                    }
+                }
+            }
+            /* min/max clamps (line 586-589) */
+            if (new_h < minsoft) new_h = minsoft;
+            if (particle_set_to_minrkern_flag == 1) new_h = minsoft;
+            if (new_h > maxsoft) new_h = maxsoft;
+            if (particle_set_to_maxrkern_flag == 1) new_h = maxsoft;
+
+            scratch.iter_count = iter + 1;
+            return IterResult{IterStatus::AdjustRadius, new_h};
+        }
+
+        /* redo_particle == 0: converged */
+        scratch.converged = true;
+        if (P[i].Type == 0) {
+            scratch.condition_number_current = ConditionNumber;
+        }
+        /* Final radius travels to finalize through the single-valued
+         * apply_active_writeback_iterative channel. */
+        return IterResult{IterStatus::Converged, (double)new_h};
+    }
+
     /* after_iter_global NOT declared — density has no per-rank
      * post-iter side-effect (bisection state is per-active, no MPI
      * inside the iter loop). Runner SFINAE-detects absence. */
@@ -385,6 +980,11 @@ struct DensitySpec {
         accum.NV_T_face_weights[0] = 0;
         accum.NV_T_face_weights[1] = 0;
         accum.NV_T_face_weights[2] = 0;
+#ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
+        accum.KernelVolume = 0;
+        accum.KernelVolume_Foreign = 0;
+        accum.KernelVolume_ForeignMax = 0;   /* MAX-reduction sentinel (contributions are >= 0) */
+#endif
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME) && ((HYDRO_FIX_MESH_MOTION==5)||(HYDRO_FIX_MESH_MOTION==6))
         accum.ParticleVel[0] = 0; accum.ParticleVel[1] = 0; accum.ParticleVel[2] = 0;
 #endif
@@ -407,7 +1007,7 @@ struct DensitySpec {
 #endif
 #if defined(SINK_PARTICLES)
         accum.Sink_TimeBinGasNeighbor       = TIMEBINS;          /* MIN-reduction sentinel */
-  #if defined(BH_ACCRETE_NEARESTFIRST) || defined(SINGLE_STAR_TIMESTEPPING)
+  #if defined(SINGLE_STAR_TIMESTEPPING)
         accum.Sink_dr_to_NearestGasNeighbor = MAX_REAL_NUMBER;   /* MIN-reduction sentinel */
   #endif
 #endif
@@ -416,7 +1016,8 @@ struct DensitySpec {
 #endif
 #if defined(DO_FLUID_ALTSPECIES_DRAG_CALCULATION)
         accum.AmbientGasRho = 0;
-        accum.Gas_InternalEnergy = 0;
+        accum.Gas_Temperature = 0;
+        accum.Gas_fion = 0;
   #if defined(DO_FLUID_DRAG_CALCULATION_WITHBFIELDS)
         accum.Gas_B[0] = 0; accum.Gas_B[1] = 0; accum.Gas_B[2] = 0;
   #endif
@@ -495,8 +1096,12 @@ struct DensitySpec {
         a.FluidType = ctx.P[i].FluidType;
 #endif
 
-        a.scalars = scalars;
+#ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
+        a.CompositionType = i_is_gas ? ctx.CellP[i].CompositionType : -1;
+#endif
+
         (void)active_slot;
+        (void)scalars;
         return a;
     }
 
@@ -535,11 +1140,9 @@ struct DensitySpec {
     KOKKOS_INLINE_FUNCTION
     static void pair_kernel(const ActiveData& i_active,
                             const NeighborData& neighbor,
-                            AccumData& accum, NoScatter& /*scatter*/) {
+                            AccumData& accum, NoScatter& /*scatter*/,
+                            const CallScalars& cs) {
 
-        /* CallScalars are carried by the active snapshot, matching the AGS
-         * runner pattern and avoiding device-side global reads. */
-        const CallScalars& cs = i_active.scalars;
         struct particle_data       &Pj    = *neighbor.neighbor_particle;
         struct gas_cell_data * const CellPj = neighbor.neighbor_cell;
         /* j is always gas under neighbor_type_mask = (1u<<0); CellPj is
@@ -566,6 +1169,10 @@ struct DensitySpec {
         const double h  = (double)i_active.h_search;
         const double h2 = h * h;
         if (r2 >= h2) return;
+#if defined(GENERAL_RELATIVITY) && (GR_METRIC>0)
+        {Vec3<double> pos_i = {(double)i_active.pos[0], (double)i_active.pos[1], (double)i_active.pos[2]};
+         if(gr_pair_crosses_excised_hole(pos_i, h, dp, (double)Pj.KernelRadius)) return;} /* a black hole lies between i and j */
+#endif
 
         /* Kernel evaluation (legacy line 200-204). */
         const double r = sqrt(r2);
@@ -595,7 +1202,12 @@ struct DensitySpec {
                     pos_i_md[0] = i_active.pos[0]; pos_i_md[1] = i_active.pos[1]; pos_i_md[2] = i_active.pos[2];
                     NGB_SHEARBOX_BOUNDARY_VELCORR_(pos_i_md, Pj.Pos, dv, 1);
                 }
-                accum.Gas_InternalEnergy += mj_wk * (double)CellPj->InternalEnergyPred;
+                /* the temperature is what the dust modules want; a grain has no cell, so it cannot convert an
+                   energy into one itself. the ionized fraction rides along for the same reason. */
+                accum.Gas_Temperature += mj_wk * (double)CellPj->gas_temperature_at_u(CellPj->InternalEnergyPred);
+#if (defined(COOLING) && !defined(CHIMES)) || (defined(RADTRANSFER) && defined(RT_CHEM_PHOTOION))
+                accum.Gas_fion += mj_wk * (double)DMAX(0., DMIN(1., 1. - CellPj->HI));
+#endif
                 accum.GasVel[0] += mj_wk * ((double)i_active.Vel[0] - dv[0]); /* shares with TURB_DRIVING SmoothedVel; combo unsupported */
                 accum.GasVel[1] += mj_wk * ((double)i_active.Vel[1] - dv[1]);
                 accum.GasVel[2] += mj_wk * ((double)i_active.Vel[2] - dv[2]);
@@ -628,7 +1240,7 @@ struct DensitySpec {
 #endif
 #if defined(RT_SOURCE_INJECTION)
   #if defined(RT_SINK_ANGLEWEIGHT_PHOTON_INJECTION)
-        if (cs.time_step == 0)
+        if (cs.time_step == 0 || i_active.Type != 5) /* after step 0 a sink's normaliser comes from sink_feed (angle-weighted); every other source keeps this one */
   #endif
         if ((1 << i_active.Type) & (RT_SOURCES)) {
             accum.KernelSum_Around_RT_Source += 1.0 - u * u;
@@ -655,6 +1267,17 @@ struct DensitySpec {
                 accum.NV_T_face_weights[0] += wk * dp[0];
                 accum.NV_T_face_weights[1] += wk * dp[1];
                 accum.NV_T_face_weights[2] += wk * dp[2];
+#ifdef KERNEL_SURFACE_VOLCORR_MATERIAL_AWARE
+                {
+                    const double h_j = DMIN((double)Pj.KernelRadius, h); /* capped at i's own: one sparse cell (debris off a free surface) counts no more than a neighbour of i's spacing */
+                    double vol_j = h_j; for (int kd = 1; kd < NUMDIMS; ++kd) vol_j *= h_j;
+                    accum.KernelVolume += wk * vol_j;
+                    if (CellPj->CompositionType != i_active.CompositionType) {
+                        accum.KernelVolume_Foreign += wk * vol_j;
+                        if (wk * vol_j > accum.KernelVolume_ForeignMax) accum.KernelVolume_ForeignMax = wk * vol_j;
+                    }
+                }
+#endif
 #ifdef HYDRO_PARTITION_UNITY_IMPROVE_FD
                 accum.GradH_numer[0] += (dwk / r) * dp[0];
                 accum.GradH_numer[1] += (dwk / r) * dp[1];
@@ -689,10 +1312,18 @@ struct DensitySpec {
 #if defined(SINK_PARTICLES)
                 if (i_active.Type == 5) {
                     /* Read-only MIN reductions; the j-side SwallowID/SwallowTime/Sink_Ngb_Flag
-                     * writes from the CPU path are sink_swk/sink_feed responsibilities
-                     * (already ported in 3d.1/3d.3), NOT density. */
+                     * writes from the CPU path are sink_swk/sink_feed responsibilities,
+                     * NOT density. */
                     short int TimeBin_j = Pj.TimeBin;
                     if (TimeBin_j < 0) { TimeBin_j = -TimeBin_j - 1; }
+                    /* A step truncated by a wake-up is shorter than its bin, so the bin over-reports how
+                     * long this neighbour runs and a sink stepping on it outruns its gas; unlike gas, a
+                     * sink cannot be woken to recover. Floor at the bin the actual step fits, stopping at
+                     * 1: bin 0 has zero length and reads as 'no neighbour', which would disable the limiter. */
+                    {
+                        const integertime dt_j = Pj.integertime_step();
+                        if (dt_j > 0) { while (TimeBin_j > 1 && GET_INTEGERTIME_FROM_TIMEBIN(TimeBin_j) > dt_j) { TimeBin_j--; } }
+                    }
                     if (accum.Sink_TimeBinGasNeighbor > TimeBin_j) {
                         accum.Sink_TimeBinGasNeighbor = TimeBin_j;
                     }

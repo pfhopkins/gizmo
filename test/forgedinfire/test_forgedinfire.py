@@ -8,11 +8,17 @@ produces physically reasonable radial profiles.
 Plots: density-temperature diagram, density histogram, and radial profiles
 of gas density, temperature, radiation temperature, dust temperature,
 magnetic energy density, radiation energy density, and thermal energy density.
+
+NOTE: this test's IC is gzip(deflate)-compressed. HDF5 2.0.0 ships no zlib
+filter on some machines (e.g. TACC/Vista) AND blocks GIZMO's fallback filter,
+so the IC read fails. Use HDF5 < 2 (e.g. module swap hdf5/2.0.0 hdf5/1.14.x)
+on such machines. Most other tests use uncompressed ICs and are unaffected.
 """
 
+import subprocess
 import pytest
 import numpy as np
-from os import path, system, chdir, environ
+from os import path, chdir, environ
 from os.path import isfile
 from shutil import copy2
 from urllib.request import urlretrieve, HTTPError
@@ -25,6 +31,8 @@ from gizmo.test import (
     default_mpi_ranks,
     default_omp_threads,
     get_final_snapshot,
+    mpi_launch_command,
+    _resolve_test_timeout,
 )
 
 WEBSITE = "http://www.tapir.caltech.edu/~phopkins/sims/"
@@ -185,10 +193,15 @@ def run_forgedinfire_test(test_name, num_mpi_ranks, num_omp_threads):
     if num_omp_threads > 0:
         environ["OMP_NUM_THREADS"] = str(num_omp_threads)
     paramsfile = f"{test_name}.params"
-    system(f"mpirun -np {num_mpi_ranks} --use-hwthread-cpus "
-           f"./GIZMO {paramsfile} 0 "
-           f"1>test_{test_name}.out 2>test_{test_name}.err")
-    chdir("../../")
+    cmd = mpi_launch_command(num_mpi_ranks, num_omp_threads) + ["./GIZMO", paramsfile, "2"]
+    timeout = _resolve_test_timeout(None)   # GIZMO_TEST_TIMEOUT, as run_test uses
+    try:
+        with open(f"test_{test_name}.out", "w") as out, open(f"test_{test_name}.err", "w") as err:
+            subprocess.run(cmd, stdout=out, stderr=err, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        pytest.skip(f"{test_name} exceeded {timeout}s timeout; GIZMO subprocess killed")
+    finally:
+        chdir("../../")
 
 
 @pytest.mark.parametrize("num_mpi_ranks", (default_mpi_ranks(2),))

@@ -1,13 +1,27 @@
+# OS / editor cruft
+.DS_Store
+.vscode/
+.idea/
+*~
+.#*
+
+# AI-tool scratch dirs (same rationale as .claude/ below)
+.codex/
+
 # Build + local-run artifacts (the build and dev runs now live in src/)
 *.o
 GIZMO_config.h
 compile_time_info.cc
+src/.build_clean_stamp
 /src/GIZMO
 /src/Config.sh
 /src/Config.sh.*
 /src/Makefile.systype.*
 /src/compiler_test_stdout
 /src/compiler_test_stderr
+# clang-tidy / clangd: written by scripts/compile_commands.py, clangd index
+/src/compile_commands.json
+/src/.cache/
 
 # Loose test/run artifacts in src/ (and legacy repo-root copies)
 /src/TREECOOL
@@ -35,6 +49,8 @@ test/*/output/
 test/*/output_*/
 test/*/GIZMO
 test/*/GIZMO_*
+# the harness package source; on case-insensitive filesystems the binary patterns above also match it
+!test/harness/gizmo
 test/*/*.log
 test/*/*.bak
 test/*/*_ics.hdf5
@@ -48,6 +64,7 @@ test/*/test_*.out
 test/*/test_*.err
 test/*/__pycache__/
 test/*/*.png
+test/*/*.pdf
 test/*/test_helmholtz
 test/*/test_nuclear
 
@@ -71,11 +88,15 @@ build/
 # Claude Code per-session state (auto-memory, transcripts, etc.)
 .claude/
 
-# Step-15 benchmarking — entire tree is testing-ancillary, kept locally
-# (~/Documents/work/code/gizmo/benchmarks/step15_optimization/) but not in repo.
-# Drivers, sweep configs, analysis scripts, sanity probes — none of it is part
-# of the production code; meaningful only inside this immediate testing setup.
-test/benchmark/step15/
+# Local developer harnesses (benchmark drivers, build-vs-build comparisons, superseded
+# setups whose content now lives in a test problem's variants). Kept on disk for the
+# developers' own use; not test problems, so not part of the distributed code.
+test/benchmark/
+test/hernquist_sidm/
+test/isodisk_rtsources/
+test/fire_gravtree_rt/
+test/gravtree/Config_*.sh
+test/gravtree/compare_*.py
 
 # Local handoff / agent memory / planning notes. Same rationale as .claude/:
 # meaningful only to the immediate working session, not part of the code.
@@ -103,3 +124,11 @@ HANDOFF_*.md
 MEMORY.md
 *_design.md
 *_handoff.md
+# Session working directories: spikes, gate harnesses, apply/revert probes and their logs.
+# Untracked by convention for several sessions, but nothing enforced it -- one `git add -A`
+# would have swept them into public history.
+patches_*/
+_spike_backup_*/
+.claude_required_reading.txt
+# scratch parameter-file variants used when driving a test by hand
+test/*/_*.params

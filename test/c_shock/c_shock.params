@@ -2,9 +2,6 @@ InitCondFile                       c_shock_ics
 ICFormat                           3
 OutputDir                          output
 TimeLimitCPU                       999999999
-MaxMemSize                         2600
-PartAllocFactor                    10
-BufferSize                         150
 TimeBegin                          0
 TimeMax                            25.e5
 ComovingIntegrationOn              0
@@ -12,8 +9,8 @@ BoxSize                            600.e5
 OutputListOn                       0
 TimeOfFirstSnapshot                0
 TimeBetSnapshot                    1.e5
-MaxSizeTimestep                    1.e3
-TreeDomainUpdateFrequency          0.5
+MaxSizeTimestep                    40
+DomainBuild_ActiveFraction          0.5
 DesNumNgb                          4
 UnitMagneticField_in_gauss         3.5449077018110318
 UnitLength_in_cm                   1

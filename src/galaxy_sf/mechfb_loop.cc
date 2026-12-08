@@ -1,20 +1,18 @@
 /* mechfb_loop.cc — MechFBSpec method bodies + toplevel-facing helpers
- * for the runner-template port of mechanical_fb_evaluate_gpu
- * (Phase 4 / Wave 3 / 3e.1).
+ * for the runner-template port of mechanical_fb_evaluate_gpu.
  *
- * Milestone 3 (physics-complete): full Spec contract — real host methods,
- * oracle/state-machine plumbing, ghost_writeback bundle; real mech_fb_local_fill
- * / mech_fb_apply_aws_out / mech_fb_apply_source_mass_out (promoted from
- * `static` when the legacy mechanical_fb_gpu.cc evaluator still existed; now
- * the sole SSOT for these helpers);
+ * Full Spec contract: real host methods, state-machine plumbing,
+ * ghost_writeback bundle; real mech_fb_local_fill / mech_fb_apply_aws_out
+ * / mech_fb_apply_source_mass_out (promoted from `static` when the
+ * legacy mechanical_fb_gpu.cc evaluator still existed; now the sole SSOT
+ * for these helpers);
  * real reset_per_iter_device_context (repack + mode-machine advance).
- *
- * SSOT design: ../OPEN_3d_mechfb_design.md (v0.4-final, codex-approved).
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 
 #include <mpi.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -37,6 +35,8 @@
  * loop in mechanical_fb.cc:248-251). Declared in mechanical_fb.cc at file
  * scope; forward-declared here. */
 int addFB_evaluate_active_check(int i, int fb_loop_iteration);
+static void mechfb_bind_touched_tracker(int **list_out, int **count_out, int *cap_out);
+static void mechfb_record_touched_local_gas_host(int j);
 
 /* ============================================================================
  * mechfb_compute_num_modes — picks 3/4/5/6 modes per FIRE config.
@@ -61,14 +61,12 @@ int mechfb_compute_num_modes(void) {
  * Called from mechanical_fb_calc_toplevel before run_neighbor_loop_iterative.
  * ========================================================================== */
 void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
-                                 int num_active,
                                  struct MechFBGasDelta *LocalGasMechFBInfoTemp,
                                  int num_local_gas) {
     aux.num_modes = mechfb_compute_num_modes();
     const int modes_canonical[6] = {-2, -1, 0, 1, 2, 3};
     for (int k = 0; k < 6; ++k) aux.modes[k] = modes_canonical[k];
     aux.mode_idx = 0;
-    aux.host_locals_scratch.assign(num_active > 0 ? num_active : 0, MechFBLocalIn{});
     aux.LocalGasMechFBInfoTemp = LocalGasMechFBInfoTemp;
     aux.num_local_gas          = num_local_gas;
     /* num_local_particles = NumPart on this rank (pre-import). Queried at
@@ -76,9 +74,8 @@ void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
      * neither adds nor removes particles mid-loop). Threaded into
      * mechfb_target_gas_delta as the upper bound for the local-non-gas gap. */
     aux.num_local_particles    = ghost_get_num_local();
-    aux.n_couplings_thistask   = 0;
 
-    /* Milestone 3.5 — ghost-side scratch is grown lazily per iter inside
+    /* Ghost-side scratch is grown lazily per iter inside
      * reset_per_iter_device_context (when ghost_get_num_ghosts() exceeds
      * current capacity), zeroed via Kokkos::parallel_for, freed in
      * cleanup_device_context (single free path). Initial state: null/zero. */
@@ -88,7 +85,7 @@ void mechfb_populate_aux_initial(MechFBSpec::Aux& aux,
 }
 
 /* ============================================================================
- * Public mech_fb_* helpers — promoted from `static` (milestone 3) when the
+ * Public mech_fb_* helpers — promoted from `static` when the
  * legacy mechanical_fb_gpu.cc evaluator still existed; now the sole source
  * of truth, used only by the MechFBSpec runner-port.
  * ========================================================================== */
@@ -109,6 +106,25 @@ void mech_fb_local_fill(int i, int loop_iteration, struct MechFBLocalIn *loc) {
     if ((P[i].DensityAroundParticle > 0) && (P[i].Mass > 0)) {
         if (loop_iteration < 0) {
             fb.Msne = P[i].Mass;
+            if (loop_iteration == -1) {
+                /* this pass builds the mass-loading weights 1/(1 + w Msne/m_j), so it needs the ejecta mass the
+                 * coupling pass will use: SNe if any this step, else stellar mass loss. A star with both shares
+                 * these weights between them; separate ones would cost a neighbour pass per channel. */
+                int channel = 0;
+#ifdef GALSF_FB_FIRE_STELLAREVOLUTION
+                channel = (P[i].SNe_ThisTimeStep > 0) ? 0 : ((P[i].MassReturn_ThisTimeStep > 0) ? 1 : -1);
+#endif
+                if (channel >= 0) {
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                    const MyFloat unspawned_before = P[i].unspawned_wind_mass; /* the SN routine books the spawned fraction; the coupling pass does that */
+#endif
+                    particle2in_addFB_fromstars(&fb, i, channel);
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
+                    P[i].unspawned_wind_mass = unspawned_before;
+#endif
+                    if (fb.Msne <= 0) {fb.Msne = P[i].Mass;}
+                }
+            }
             fb.unit_mom_SNe = 1.0e-4;
             fb.SNe_v_ejecta = 1.0e-4;
         } else {
@@ -152,35 +168,12 @@ void mech_fb_apply_source_mass_out(struct particle_data *P_arr,
 }
 
 /* ============================================================================
- * mechfb_repack_per_active_local — host-side per-mode repack of MechFBLocalIn
- * into the SharedSpace per_active_local buffer. Called from
- * reset_per_iter_device_context at the start of every iter.
- *
- * Mirrors the per-mode `for(aa) mech_fb_local_fill` inside the retired legacy
- * evaluator's mode loop. Reads HOST P[i] — which carries any
- * Area_weighted_sum / Mass updates the previous mode's after_iter_global
- * applied (codex r6 moved per-mode source-side host writes out of after_iter
- * to keep oracle's dual-walk from double-applying).
- * ========================================================================== */
-void mechfb_repack_per_active_local(const neighbor_loop_args& args,
-                                    MechFBSpec::Aux& aux,
-                                    int loop_iteration) {
-    const int N = args.num_active;
-    if (N <= 0 || args.active_list == nullptr) return;
-    if ((int)aux.host_locals_scratch.size() < N) aux.host_locals_scratch.resize(N);
-    for (int k = 0; k < N; ++k) {
-        const int i = args.active_list[k];
-        mech_fb_local_fill(i, loop_iteration, &aux.host_locals_scratch[k]);
-    }
-}
-
-/* ============================================================================
  * Spec method bodies
  * ========================================================================== */
 
 /* is_active — host-side superset active check.
  *
- * CONTRACT (codex review 2026-05-14): addFB_evaluate_active_check(i, fb_iter)
+ * CONTRACT: addFB_evaluate_active_check(i, fb_iter)
  * with `fb_iter < 0` is the single canonical "any compiled mechfb mode is
  * active for this source" predicate. The body's per-event branches all
  * accept `fb_loop_iteration < 0` as a wildcard, so this returns true iff at
@@ -204,7 +197,7 @@ double MechFBSpec::search_radius(const neighbor_loop_args& args,
 /* populate_call_scalars — immutable per-call scalars (NlrCommonScalars + a
  * few mechfb-specific All.* snapshots). Reads `All` via nlr_host_all_ptr()
  * per the canonical-accessor rule (feedback_all_dev_trap_host_side.md). */
-/* Shared builder for MechFBCallScalars (codex r6 fix). Used by
+/* Shared builder for MechFBCallScalars. Used by
  * MechFBSpec::populate_call_scalars so cosmology / unit-factor / CR-rigidity
  * values are read from the canonical host All via nlr_host_all_ptr() — no
  * bare All.* inside the kernel-callable helpers. */
@@ -245,6 +238,9 @@ void mechfb_fill_call_scalars(struct MechFBCallScalars *scalars) {
         scalars->CR_global_rigidity_at_bin_center[k] = host_all->CR_global_rigidity_at_bin_center[k];
     }
 #endif
+#ifdef SINK_WIND_SPAWN
+    scalars->SpawnedWindCellID = host_all->SpawnedWindCellID;
+#endif
 }
 
 MechFBSpec::CallScalars MechFBSpec::populate_call_scalars(
@@ -256,56 +252,87 @@ MechFBSpec::CallScalars MechFBSpec::populate_call_scalars(
 
 /* populate_device_context — allocate SharedSpace per_active_local + bind
  * Aux-owned LocalGasMechFBInfoTemp into ctx. d_gas_iter stays nullptr at
- * milestone 3 single-rank scope: Mode A multi-rank ghost-side writes are
- * guarded by pair_kernel's loud abort (design Appendix D + the abort in
+ * single-rank scope: Mode A multi-rank ghost-side writes are
+ * guarded by pair_kernel's loud abort (see the abort in
  * mechfb_loop.h). Initial loop_iteration/mode_idx values are set here AND
  * overwritten by reset_per_iter_device_context BEFORE iter 0 — the
  * duplication is intentional belt-and-suspenders. */
+/* Persistent grow-only per-active staging buffer up to an explicit retention cap (4 MiB):
+ * avoids per-step hipMallocManaged/hipFree churn on tiny/medium feedback steps without
+ * parking a peak large-step allocation permanently. Calls above the cap use per-call
+ * alloc/free. Released before Kokkos::finalize() via mechfb_release_touched_tracker(). */
+static const size_t          MECHFB_LOCAL_RETAIN_MAX_BYTES = 4ULL * 1024ULL * 1024ULL;
+static struct MechFBLocalIn *s_mechfb_local_in = nullptr;
+static int                   s_mechfb_local_in_cap = 0;
+
 void MechFBSpec::populate_device_context(const neighbor_loop_args& args,
                                           DeviceContext& ctx) {
     auto *aux = static_cast<Aux*>(args.aux);
 
     ctx.mode_idx        = aux ? aux->mode_idx : 0;
     ctx.loop_iteration  = (aux && aux->num_modes > 0) ? aux->modes[ctx.mode_idx] : -2;
-    ctx.oracle_dry_run  = false;
     ctx.num_modes       = aux ? aux->num_modes : 3;
     ctx.num_local_gas        = aux ? aux->num_local_gas        : 0;
     ctx.num_local_particles  = aux ? aux->num_local_particles  : 0;
     ctx.n_ghost_alloc        = aux ? aux->n_ghost_alloc        : 0;
     ctx.LocalGasMechFBInfoTemp = aux ? aux->LocalGasMechFBInfoTemp : nullptr;
     ctx.d_gas_iter      = aux ? aux->d_gas_iter : nullptr;  /* Aux owns; ctx mirrors */
+    mechfb_bind_touched_tracker(&ctx.d_touched_local_gas, &ctx.d_n_touched_local_gas, &ctx.touched_local_gas_cap);
 
-    /* SharedSpace per_active_local — sized to num_active. Contents are filled
-     * by reset_per_iter_device_context's mechfb_repack_per_active_local call
-     * before every iter; zero-init here is defensive (covers the unlikely
-     * case where iter 0 reads before reset fires). */
     const int N = args.num_active;
+    ctx.per_active_local = nullptr;
     if (N > 0) {
-        MechFBLocalIn *uvm = (MechFBLocalIn *)
-            Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(N * sizeof(MechFBLocalIn));
-        std::memset(uvm, 0, N * sizeof(MechFBLocalIn));
+        const size_t need_bytes = (size_t) N * sizeof(MechFBLocalIn);
+        MechFBLocalIn *uvm = nullptr;
+        if (need_bytes <= MECHFB_LOCAL_RETAIN_MAX_BYTES) {
+            if (N > s_mechfb_local_in_cap || !s_mechfb_local_in) {
+                if (s_mechfb_local_in) {
+                    Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_local_in);
+                    s_mechfb_local_in = nullptr;
+                    s_mechfb_local_in_cap = 0;
+                }
+                const int max_retain = (int)(MECHFB_LOCAL_RETAIN_MAX_BYTES / sizeof(MechFBLocalIn));
+                int new_cap = (N < 256) ? 256 : N;
+                if (new_cap > max_retain) {new_cap = N;}
+                uvm = (MechFBLocalIn *) gizmo_gpu_alloc_shared((size_t) new_cap * sizeof(MechFBLocalIn), NULL);
+                if (!uvm && new_cap > N) {
+                    new_cap = N;
+                    uvm = (MechFBLocalIn *) gizmo_gpu_alloc_shared(need_bytes, NULL);
+                }
+                if (uvm) {
+                    s_mechfb_local_in = uvm;
+                    s_mechfb_local_in_cap = new_cap;
+                }
+            } else {
+                uvm = s_mechfb_local_in;
+            }
+        } else {
+            uvm = (MechFBLocalIn *) gizmo_gpu_alloc_shared(need_bytes, NULL);
+        }
+        if (!uvm) {
+            ctx.populate_failed = 1;
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "mechanical feedback: could not stage %d active sources (%.1f MB); "
+                     "no feedback is deposited",
+                     N, (double) need_bytes / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
+        std::memset(uvm, 0, need_bytes);
         ctx.per_active_local = uvm;
-    } else {
-        ctx.per_active_local = nullptr;
     }
 }
 
-/* cleanup_device_context — SOLE free path for per-call SharedSpace allocations.
- *
- * Owns: ctx.per_active_local (allocated in populate_device_context).
- * Co-owns (via Aux): aux->d_gas_iter (grown lazily in
- *   reset_per_iter_device_context). Aux holds the canonical pointer; the ctx
- *   mirror is cleared but the storage is freed via Aux. mechfb_run_iterative
- *   must NOT free d_gas_iter independently — this is the only path.
- *
- * Idempotent on already-null pointers. */
+/* cleanup_device_context — frees any oversized per-call staging buffer and ghost scratch.
+ * Retained s_mechfb_local_in (<= 4 MiB) is released at shutdown by mechfb_release_touched_tracker(). */
 void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
                                          DeviceContext& ctx) {
-    if (ctx.per_active_local) {
+    if (ctx.per_active_local && ctx.per_active_local != s_mechfb_local_in) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(
             const_cast<MechFBLocalIn *>(ctx.per_active_local));
-        ctx.per_active_local = nullptr;
     }
+    ctx.per_active_local = nullptr;
     auto *aux = static_cast<Aux*>(args.aux);
     if (aux && aux->d_gas_iter) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(aux->d_gas_iter);
@@ -320,72 +347,22 @@ void MechFBSpec::cleanup_device_context(const neighbor_loop_args& args,
 /* apply_active_writeback — NO-OP for MechFBSpec.
  * All source-side P[i] writes (mode -2/-1 Area_weighted_sum writeback;
  * modes >=0 source mass loss) happen in MechFBSpec::after_iter_global
- * (host-side, production-only, per-iter — codex r6 oracle-safety fix moved
- * them out of after_iter so the runner's dual production+oracle walk doesn't
- * double-apply). This hook stays declared because the Spec contract requires
- * it but the runner's final end-of-call writeback loop has nothing left to do. */
+ * (host-side, per-iter). This hook stays declared because the Spec contract
+ * requires it, but the runner's final end-of-call writeback loop has nothing
+ * left to do. */
 void MechFBSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
                                          int /*active_slot*/, int /*i*/,
                                          const AccumData& /*accum*/) {
     /* Intentionally empty — see banner. */
 }
 
-/* merge_accum — Mode B remote peer accumulator merge. M_coupled adds;
- * Area_weighted_sum[] adds per element. Mirrors the legacy device-side
- * accumulation in mechanical_fb_pair_kernel (myout.Area_weighted_sum[k] +=). */
-void MechFBSpec::merge_accum(AccumData& local, const AccumData& peer) {
-    local.M_coupled += peer.M_coupled;
-    for (int k = 0; k < AREA_WEIGHTED_SUM_ELEMENTS; ++k) {
-        local.Area_weighted_sum[k] += peer.Area_weighted_sum[k];
-    }
-}
 
-/* set_oracle_brute_pass — gate j-side atomic writes during oracle pass.
- * Mirrors sink_feed pattern: pair_kernel checks ctx.oracle_dry_run before
- * any atomic_add into LocalGasMechFBInfoTemp / d_gas_iter (i-side accum
- * still completes; oracle's separate accum_oracle_uvm receives it). */
-void MechFBSpec::set_oracle_brute_pass(DeviceContext& ctx, bool on) {
-    ctx.oracle_dry_run = on;
-}
-
-/* compare_accum — per-pair-active oracle comparison. Byte-walk-as-doubles
- * pattern (matches sink_feed_loop.cc and ags_density_loop.cc). The
- * AccumData layout (MyFloat M_coupled + MyFloat Area_weighted_sum[12])
- * happens to fall on float boundaries; we walk as float for parity with
- * the original storage. */
-double MechFBSpec::compare_accum(const AccumData& local, const AccumData& oracle) {
-    /* Codex r5 fix 2026-05-14: pure-relative denom amplifies noise near zero
-     * (density port hit the same trap). Use an absolute floor so near-zero
-     * fields don't produce spurious ORACLE MISMATCH lines:
-     *   denom = max(1, |a|, |b|)
-     * Combined with absolute-floor-1 the rel diff degenerates to absolute
-     * diff when both values are < 1 in magnitude — appropriate since
-     * AccumData fields (Area_weighted_sum components, M_coupled) are
-     * dimensionless / kernel-normalized and below-O(1) values are noise. */
-    double max_rel = 0.0;
-    const MyFloat *pa = reinterpret_cast<const MyFloat*>(&local);
-    const MyFloat *pb = reinterpret_cast<const MyFloat*>(&oracle);
-    static_assert(sizeof(AccumData) % sizeof(MyFloat) == 0,
-        "MechFBSpec::AccumData size must be MyFloat-aligned for byte-walk compare");
-    const size_t n = sizeof(AccumData) / sizeof(MyFloat);
-    for (size_t k = 0; k < n; ++k) {
-        double va = (double)pa[k], vb = (double)pb[k];
-        double denom = std::fmax(1.0, std::fmax(std::fabs(va), std::fabs(vb)));
-        double rel   = std::fabs(va - vb) / denom;
-        if (rel > max_rel) max_rel = rel;
-    }
-    return max_rel;
-}
-
-/* after_iter — STATUS-ONLY (codex r6 fix 2026-05-14).
+/* after_iter — STATUS-ONLY.
  *
- * Earlier draft applied per-mode source-side host writes here, but the
- * iterative runner calls after_iter for BOTH the production accum
- * (runner.cc:4128) AND the oracle accum (runner.cc:4189) when oracle is on.
- * Any host mutation would double-apply under GIZMO_NLR_ORACLE=1 — exactly
- * the kind of "passes one path, corrupts another" trap the oracle is
- * supposed to catch. Source-side writes now live in after_iter_global
- * (production-only, runner.cc:4310-4313 — runs once per iter post-oracle).
+ * An earlier draft applied per-mode source-side host writes here. They live
+ * in after_iter_global instead: this hook runs inside the runner's convergence
+ * pass, which visits only the slots still in the compacted active set, whereas
+ * the source-side writes have to see every slot of the subgroup.
  *
  * Mechfb is not radius-iterative; each iter corresponds to one fixed mode.
  * Convergence is purely a function of iter_index. h_search is unchanged
@@ -402,18 +379,15 @@ IterResult MechFBSpec::after_iter(const AfterIterContext<MechFBSpec>& ctx,
 
 /* after_iter_global — production-only per-iter host hook.
  *
- * Runs ONCE per outer iter AT runner.cc:4310-4313, AFTER both the production
- * and oracle (if enabled) Spec::after_iter passes have completed AND after
- * the oracle 4-thing compare has run. Mutations here apply exactly once per
- * iter regardless of oracle state.
+ * Runs ONCE per outer iter, after the per-active Spec::after_iter pass has
+ * completed for every slot. Mutations here therefore apply exactly once per
+ * iter.
  *
  * Per-iter responsibilities:
- *   - For each subgroup-0 slot, read drv.accum_uvm[0][slot] (production
- *     accum; oracle accum is in a separate buffer and not consulted here).
+ *   - For each subgroup-0 slot, read drv.accum_uvm[0][slot].
  *   - mode -2: mech_fb_apply_aws_out  (writes P[i].Area_weighted_sum[0..6])
  *   - mode -1: mech_fb_apply_aws_out  (writes P[i].Area_weighted_sum[7..])
  *   - mode >=0 (gated on accum.M_coupled > 0): mech_fb_apply_source_mass_out
- *     + aux->n_couplings_thistask++
  *
  * Note: `active_set_size[sg]` shrinks after compaction (last iter all
  * Converged → size becomes 0). But accum_uvm[sg][slot] entries persist at
@@ -442,7 +416,7 @@ void MechFBSpec::after_iter_global(const neighbor_loop_args& args,
 
     for (int slot = 0; slot < N; ++slot) {
         const int i = subgroup.active_indices[slot];
-        /* Per-mode active mask (codex r7 fix) — host-side equivalent of the
+        /* Per-mode active mask — host-side equivalent of the
          * load_active is_active_this_mode flag the device kernel checks.
          * Without this, mode -2/-1 would overwrite P[i].Area_weighted_sum
          * with the (zero) accum of sources not active for this mode under
@@ -457,13 +431,12 @@ void MechFBSpec::after_iter_global(const neighbor_loop_args& args,
             mech_fb_apply_aws_out(&accum, i, mode);
         } else if (accum.M_coupled > 0) {
             mech_fb_apply_source_mass_out(P, CellP, i, accum.M_coupled);
-            aux->n_couplings_thistask++;
         }
     }
 }
 
 /* ============================================================================
- * Ghost-writeback bundle — MILESTONE 3.5 (Phase 4 / Wave 3 / 3e.1).
+ * Ghost-writeback bundle.
  *
  * Pattern: custom MechFBGasDelta ghost-writeback callback. Modeled on
  * sinks/sink_swk_loop.cc:194-455, but mechfb does NOT need snapshot-diff
@@ -485,7 +458,7 @@ void MechFBSpec::after_iter_global(const neighbor_loop_args& args,
  *                                               the next iter.
  *   cleanup_device_context          (end of call): single free of Aux::d_gas_iter.
  *
- * MA-N validation criterion (codex review 2026-05-14): Aux::total_ghost_packs
+ * MA-N validation criterion: Aux::total_ghost_packs
  * is incremented in pack_fn via a pointer stored in Ctx, then MPI_Allreduce-
  * summed at end of mechfb_run_iterative. Nonzero proves the path was
  * exercised — "did not abort" alone is not sufficient evidence. */
@@ -500,9 +473,9 @@ namespace mechfb_writeback_detail {
 KOKKOS_INLINE_FUNCTION
 static int mechfb_gas_delta_nonzero(const struct MechFBGasDelta *d) {
     /* Invariant (verified in mechanical_fb_pair_kernel and inject_cosmic_rays_into_delta):
-     * every j-side write inside the !oracle_dry_run block increments N_injected
-     * together with any other delta field write. N_injected > 0 is therefore a
-     * sufficient predicate for "this gas cell received any deltas this iter". */
+     * every j-side write increments N_injected together with any other delta
+     * field write. N_injected > 0 is therefore a sufficient predicate for
+     * "this gas cell received any deltas this iter". */
     return (d->N_injected > 0) ? 1 : 0;
 }
 
@@ -590,7 +563,7 @@ static void pack_fn(void * /*vctx*/, int g, int /*num_local*/, void *out) {
 
 static void apply_fn(void * /*vctx*/, const void *in) {
     const Wire *w = static_cast<const Wire*>(in);
-    /* Defensive: silent home_index OOB hides provenance bugs (codex review). */
+    /* Defensive: silent home_index OOB hides provenance bugs. */
     if (s_ctx.home_buf == nullptr) {
         fprintf(stderr, "mechfb apply_fn: s_ctx.home_buf is null on rank %d "
                         "(begin must populate it from Aux).\n", ThisTask);
@@ -604,15 +577,18 @@ static void apply_fn(void * /*vctx*/, const void *in) {
         endrun(91032);
         return; /* soft-stop + return: home_index is OOB, the delta-add below would write out of bounds */
     }
+    const int was_zero = (s_ctx.home_buf[w->home_index].N_injected == 0);
     mechfb_gas_delta_add(&s_ctx.home_buf[w->home_index], &w->delta);
+    if (was_zero && s_ctx.home_buf[w->home_index].N_injected > 0) {
+        mechfb_record_touched_local_gas_host(w->home_index);
+    }
 }
 
 static void cleanup_fn(void * /*vctx*/) {
     /* Zero d_gas_iter for the next iter (or next pass — defensive against any
      * future flow that wraps multiple kernel passes inside one ghost_writeback
-     * pair; current iterative oracle is hard-stubbed on Mode A so only one
-     * pass per iter today). Storage stays allocated; cleanup_device_context
-     * is the sole free path. */
+     * pair; today there is exactly one pass per iter). Storage stays
+     * allocated; cleanup_device_context is the sole free path. */
     if (s_ctx.d_gas_iter && s_ctx.num_ghosts > 0) {
         MechFBGasDelta *d = s_ctx.d_gas_iter;
         const int n = s_ctx.num_ghosts;
@@ -647,7 +623,7 @@ static const struct ghost_writeback_bundle bundle = { raw_cbs, 1, nullptr };
 
 /* MechFBSpec::ghost_writeback_begin — mirror Aux into the callback's s_ctx
  * BEFORE bundle begin. Aux is reachable here via args.aux per the runner-
- * template contract (DeviceContext is NOT in args; codex review 2026-05-14). */
+ * template contract (DeviceContext is NOT in args). */
 void MechFBSpec::ghost_writeback_begin(const neighbor_loop_args& args,
                                         const NeighborLoopPlan& /*plan*/) {
     auto *aux = static_cast<Aux*>(args.aux);
@@ -663,8 +639,7 @@ void MechFBSpec::ghost_writeback_begin(const neighbor_loop_args& args,
 /* MechFBSpec::ghost_writeback_end — fence device atomic writes to d_gas_iter
  * before the host-side bundle scan (delta_for_ghost_fn / pack_fn read from
  * the host). The runner does NOT unconditionally fence between the kernel
- * launch and dispatch_ghost_writeback_end — this fence is load-bearing
- * (codex review 2026-05-14). */
+ * launch and dispatch_ghost_writeback_end — this fence is load-bearing. */
 void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
                                       const NeighborLoopPlan& /*plan*/) {
     Kokkos::fence();
@@ -676,7 +651,7 @@ void MechFBSpec::ghost_writeback_end(const neighbor_loop_args& /*args*/,
  * runner re-captures ctx into each iter's kernel lambda, so the new
  * loop_iteration / per_active_local become visible to the next launch.
  *
- * Critical (codex r5): without this hook the runner would re-launch with the
+ * Critical: without this hook the runner would re-launch with the
  * iter-0 ctx forever — the mode-machine would never advance. */
 void MechFBSpec::reset_per_iter_device_context(
         const neighbor_loop_args_iterative& args_iter,
@@ -690,24 +665,20 @@ void MechFBSpec::reset_per_iter_device_context(
     ctx.mode_idx        = idx_clamped;
     ctx.loop_iteration  = aux->modes[idx_clamped];
 
-    /* Repack host_locals_scratch for the new mode (reads host P[i] post-after_iter
-     * writes from the previous iter) and copy into the SharedSpace per_active_local
-     * UVM buffer the device kernel reads via load_active. */
-    mechfb_repack_per_active_local(args_iter, *aux, ctx.loop_iteration);
+    /* Fill per_active_local directly for the new mode (reads host P[i] post-after_iter
+     * writes from the previous iter) without an intermediate host scratch copy. */
     const int N = args_iter.num_active;
-    if (N > 0 && ctx.per_active_local != nullptr &&
-        (int)aux->host_locals_scratch.size() >= N) {
-        std::memcpy(const_cast<MechFBLocalIn*>(ctx.per_active_local),
-                    aux->host_locals_scratch.data(),
-                    N * sizeof(MechFBLocalIn));
-        /* Backend hygiene: fence after host→SharedSpace copy so the freshly
-         * repacked per_active_local is visible to the next device launch
-         * (codex review 2026-05-14 — non-blocking with current backends but
-         * avoids backend-specific reordering ghosts later). */
+    if (N > 0 && ctx.per_active_local != nullptr && args_iter.active_list != nullptr) {
+        MechFBLocalIn *dst = const_cast<MechFBLocalIn*>(ctx.per_active_local);
+        for (int k = 0; k < N; ++k) {
+            mech_fb_local_fill(args_iter.active_list[k], ctx.loop_iteration, &dst[k]);
+        }
+        /* Backend hygiene: fence after host->SharedSpace write so the freshly
+         * repacked per_active_local is visible to the next device launch. */
         Kokkos::fence();
     }
 
-    /* Milestone 3.5 — lazy d_gas_iter alloc/grow for this iter's ghost imports.
+    /* Lazy d_gas_iter alloc/grow for this iter's ghost imports.
      *
      * ghost_get_num_ghosts() returns the current rank's imported-ghost count
      * (post-import, valid by the time the runner has issued effective_args).
@@ -756,67 +727,146 @@ void MechFBSpec::reset_per_iter_device_context(
  * Toplevel helpers — entry points for mechanical_fb.cc (non-GPU TU).
  * ========================================================================== */
 
-struct MechFBGasDelta *mechfb_alloc_local_gas_delta(int n_gas) {
+/* Persistent capacity-managed gas-delta buffer (grow-only). Replaces the per-step
+ * alloc + O(N_gas) zero + free. Invariant (upheld by the caller): the buffer is
+ * all-zero between mechfb steps -- verify_and_assign_local_mechfb_integrals
+ * re-zeros every drained (N_injected>0) cell via mechfb_reset_one_gas_delta, and
+ * only N_injected>0 cells are ever written (mechfb_gas_delta_nonzero SSOT). Being
+ * all-zero between steps makes particle reorder (domain decomposition) harmless. */
+static struct MechFBGasDelta *s_mechfb_gas_delta = nullptr;
+static int                    s_mechfb_gas_delta_cap = 0;
+
+struct MechFBGasDelta *mechfb_get_persistent_gas_delta(int n_gas) {
     const int n = (n_gas > 0) ? n_gas : 1;
-    return (struct MechFBGasDelta *)
-        Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(n * sizeof(struct MechFBGasDelta));
-}
-
-void mechfb_free_local_gas_delta(struct MechFBGasDelta *p) {
-    if (p) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(p);
-}
-
-/* mechfb_zero_local_gas_delta — zero the gas-only portion of the SharedSpace
- * buffer (codex r5 followup 2026-05-14: avoid std::memset on SharedSpace from
- * a non-GPU TU; route through Kokkos so the backend semantic is explicit).
- *
- * Mirrors the legacy zero loop in mechanical_fb.cc:275 — only entries where
- * P[j].Type == 0 are zeroed; non-gas entries are left untouched (saves work
- * on tiny-N steps). Runs on the host because the loop reads global P[]
- * (Type filter), which is not device-resident here. SharedSpace is
- * host-readable so a direct write is correct. */
-void mechfb_zero_local_gas_delta(struct MechFBGasDelta *p, int n_gas) {
-    if (!p || n_gas <= 0) return;
-    Kokkos::fence();  /* ensure any prior device writes are visible */
-    for (int j = 0; j < n_gas; ++j) {
-        if (P[j].Type == 0) std::memset(&p[j], 0, sizeof(struct MechFBGasDelta));
+    if (n > s_mechfb_gas_delta_cap) {
+        if (s_mechfb_gas_delta) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_gas_delta);
+        const size_t want_bytes = (size_t) n * sizeof(struct MechFBGasDelta);
+        s_mechfb_gas_delta = (struct MechFBGasDelta *) gizmo_gpu_alloc_shared(want_bytes, "mechfb_gas_delta");
+        /* The old buffer is gone either way, so a refusal leaves none at all.
+         * The caller cannot proceed alone -- peers deposit into this buffer
+         * through the feedback exchange -- so it agrees collectively with the
+         * other ranks to skip the loop, and the stop drains at the next phase
+         * boundary. */
+        if (!s_mechfb_gas_delta) {
+            s_mechfb_gas_delta_cap = 0;
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "mechanical feedback: could not grow the per-cell deposit buffer to "
+                     "%d cells (%.1f MB); no feedback is deposited",
+                     n, (double) want_bytes / (1024.0 * 1024.0));
+            gizmo_request_controlled_stop(7731, msg, __FILE__, __LINE__, __FUNCTION__);
+            return nullptr;
+        }
+        Kokkos::fence();
+        for (int j = 0; j < n; ++j) mechfb_writeback_detail::mechfb_gas_delta_zero(&s_mechfb_gas_delta[j]);
+        Kokkos::fence();
+        s_mechfb_gas_delta_cap = n;
     }
-    Kokkos::fence();  /* ensure host zero is visible to the next device launch */
+    return s_mechfb_gas_delta;
+}
+
+/* Persistent compact touched-local-gas list: tracks local gas cells transitioning N_injected
+ * 0 -> 1 so verify_and_assign_local_mechfb_integrals() runs in O(N_touched) instead of scanning
+ * all N_gas slots (~130 MB of SharedSpace) on every tiny-N feedback step.  If more than
+ * MECHFB_TOUCHED_CAP cells receive deposits on one step, or if allocation fails, *s_n_touched
+ * exceeds cap (or tracker is null) and the caller falls back cleanly to a full O(N_gas) scan. */
+static const int MECHFB_TOUCHED_CAP = 65536;
+static int *s_touched_local_gas = nullptr;
+static int *s_n_touched_local_gas = nullptr;
+static int  s_touched_local_gas_cap = 0;
+
+static void mechfb_ensure_touched_tracker(void) {
+    if (s_touched_local_gas && s_n_touched_local_gas) return;
+    int *nptr = (int *) gizmo_gpu_alloc_shared(sizeof(int), "mechfb_n_touched");
+    int *lptr = (int *) gizmo_gpu_alloc_shared((size_t) MECHFB_TOUCHED_CAP * sizeof(int), "mechfb_touched");
+    if (!nptr || !lptr) {
+        if (nptr) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(nptr);
+        if (lptr) Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(lptr);
+        return;   /* graceful: caller falls back to full scan */
+    }
+    *nptr = 0;
+    s_n_touched_local_gas = nptr;
+    s_touched_local_gas = lptr;
+    s_touched_local_gas_cap = MECHFB_TOUCHED_CAP;
+}
+
+static void mechfb_bind_touched_tracker(int **list_out, int **count_out, int *cap_out) {
+    mechfb_ensure_touched_tracker();
+    *list_out  = s_touched_local_gas;
+    *count_out = s_n_touched_local_gas;
+    *cap_out   = s_touched_local_gas_cap;
+}
+
+static void mechfb_record_touched_local_gas_host(int j) {
+    if (!s_touched_local_gas || !s_n_touched_local_gas) return;
+    const int slot = __atomic_fetch_add(s_n_touched_local_gas, 1, __ATOMIC_RELAXED);
+    if (slot < s_touched_local_gas_cap) { s_touched_local_gas[slot] = j; }
+}
+
+/* Precondition: called immediately after mechfb_run_iterative(), which fences all
+ * device writes to LocalGasMechFBInfoTemp and the touched-local-gas tracker before
+ * returning; no additional global fence is needed here. */
+int mechfb_take_touched_local_gas(int **out_buf, int *out_count) {
+    if (!s_touched_local_gas || !s_n_touched_local_gas) {
+        if (out_buf) *out_buf = nullptr;
+        if (out_count) *out_count = 0;
+        return 0;
+    }
+    const int n = *s_n_touched_local_gas;
+    *s_n_touched_local_gas = 0;
+    if (n < 0 || n > s_touched_local_gas_cap) {
+        if (out_buf) *out_buf = nullptr;
+        if (out_count) *out_count = 0;
+        return 0;
+    }
+    if (n > 1) { std::sort(s_touched_local_gas, s_touched_local_gas + n); }
+    if (out_buf) *out_buf = s_touched_local_gas;
+    if (out_count) *out_count = n;
+    return 1;
+}
+
+void mechfb_release_touched_tracker(void) {
+    if (s_touched_local_gas)   { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_touched_local_gas);   s_touched_local_gas = nullptr; }
+    if (s_n_touched_local_gas) { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_n_touched_local_gas); s_n_touched_local_gas = nullptr; }
+    s_touched_local_gas_cap = 0;
+    if (s_mechfb_local_in)     { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_local_in);     s_mechfb_local_in = nullptr; }
+    s_mechfb_local_in_cap = 0;
+    if (s_mechfb_gas_delta)    { Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(s_mechfb_gas_delta);    s_mechfb_gas_delta = nullptr; }
+    s_mechfb_gas_delta_cap = 0;
+}
+
+/* Host-callable single-cell reset (SSOT mechfb_gas_delta_zero); called on each
+ * drained cell to keep the persistent buffer all-zero between steps. */
+void mechfb_reset_one_gas_delta(struct MechFBGasDelta *p, int j) {
+    mechfb_writeback_detail::mechfb_gas_delta_zero(&p[j]);
 }
 
 /* mechfb_run_iterative — runner-template dispatch entry for MechFBSpec.
  *
- * Validation matrix (codex r5+r6+r7 review, 2026-05-14):
- *   ✅ SINGLE-RANK Mode A                              — supported.
- *   ✅ SINGLE-RANK Mode B                              — supported.
- *   ✅ SINGLE-RANK Mode B + GIZMO_NLR_ORACLE=1         — supported (oracle-safe
- *      via after_iter status-only + after_iter_global production-only after
- *      oracle compare; threaded MechFBCallScalars; oracle-gated j-side atomics).
- *   ⚠️  Mode A + GIZMO_NLR_ORACLE=1                    — RUNNER-LEVEL STUB.
- *      The iterative runner hard-stubs Mode A oracle paths globally (see the
- *      `run_neighbor_loop_iterative` step 5.b note in mesh/neighbor_loop_runner.cc);
- *      NOT a mechfb-specific restriction. For oracle validation: force Mode B.
- *   ❌ MULTI-RANK Mode A                               — pair_kernel aborts
- *      loudly the first time a ghost-side write would happen
- *      (`j >= num_local_gas`). Custom MechFBGasDelta ghost-writeback callback
- *      + lazy d_gas_iter alloc is the milestone-3.5 follow-up; do NOT
- *      multi-rank Mode A validate until that lands.
- *   ✅ MULTI-RANK Mode B                               — supported by the
- *      collective-symmetry invariant (every rank enters with num_subgroups=1
- *      even if local num_active=0).
+ * Dispatch coverage:
+ *   SINGLE-RANK Mode A and Mode B.
+ *   MULTI-RANK Mode A — ghost-side writes land in d_gas_iter (allocated per
+ *      iter from ghost_get_num_ghosts()) and are shipped to their home ranks
+ *      by the MechFBGasDelta ghost-writeback bundle in this file.
+ *      Aux::total_ghost_packs counts the records sent and is the evidence
+ *      that cross-rank coupling actually happened.
+ *   MULTI-RANK Mode B — held by the collective-symmetry invariant (every rank
+ *      enters with num_subgroups=1 even if local num_active=0).
  */
 void mechfb_run_iterative(int *active_list, int num_active,
                           struct MechFBGasDelta *LocalGasMechFBInfoTemp,
-                          int n_gas, int *n_couplings_out) {
+                          int n_gas) {
+    GIZMO_GPU_ENSURE_ALL_FRESH();
+
     /* Caller (mechanical_fb_calc_toplevel) has already short-circuited the
-     * global_num_active == 0 case. A rank reaching here may still have local
+     * case where no rank has an active source. A rank reaching here may still have local
      * num_active == 0 (single subgroup with num_active_local=0); the runner's
      * collective-symmetry invariant requires every rank to enter so that
      * Allreduce/Alltoallv calls inside the runner stay in lock-step. */
 
     /* Build Aux. Host-only per-iter mode state + scratch for per-source repack. */
     MechFBSpec::Aux aux;
-    mechfb_populate_aux_initial(aux, num_active, LocalGasMechFBInfoTemp, n_gas);
+    mechfb_populate_aux_initial(aux, LocalGasMechFBInfoTemp, n_gas);
 
     /* Single gas-only subgroup (density_build_subgroups pattern). May have
      * num_active_local == 0 — runner is fine with that (collective entry only). */
@@ -839,18 +889,16 @@ void mechfb_run_iterative(int *active_list, int num_active,
 
     run_neighbor_loop_iterative<MechFBSpec>(args);
 
-    /* Guardrail #2 (codex r4): explicit fence before host-side scatter
+    /* Guardrail: explicit fence before host-side scatter
      * (verify_and_assign_local_mechfb_integrals) reads LocalGasMechFBInfoTemp.
      * The runner's post-iter fence covers per-iter writes; the toplevel
      * adds this final fence after the call returns. */
     Kokkos::fence();
 
-    if (n_couplings_out) *n_couplings_out = aux.n_couplings_thistask;
-
-    /* Milestone 3.5 validation readout — proves the multi-rank Mode A
+    /* Validation readout — proves the multi-rank Mode A
      * ghost-writeback path was actually exercised. MA-N pass criterion:
-     * total > 0 in at least one mechfb call (codex review 2026-05-14:
-     * "did not abort" is not sufficient evidence). Single-rank / Mode B:
+     * total > 0 in at least one mechfb call ("did not abort" is not
+     * sufficient evidence). Single-rank / Mode B:
      * always 0 (no ghost imports). Cheap one-shot Allreduce + rank-0 print. */
     {
         long long local_packs = aux.total_ghost_packs;

@@ -3,9 +3,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include "../system/eigen_symmetric.h"
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../declarations/multifluid_helpers.h"
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+#include "nonideal_mhd_functions.h"
+#endif
 #include "../eos/cosmic_ray_fluid/cosmic_ray_functions.h"
 #include "../mesh/kernel.h"
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && defined(GALSF_ISMDUSTCHEM_GRAINSIZEEVO)
@@ -15,8 +18,6 @@
 #endif
 #include "../mesh/neighbor_list.h"
 #include "../mesh/ghost_writeback.h"
-extern void hydro_evaluate_gpu(struct particle_data *, struct gas_cell_data *,
-                               int, int *, int, int64_t *, int *, int64_t, void *);
 #include "../mesh/ghost_symlist_lifecycle.h"
 
 /*! \file hydro_toplevel.c
@@ -111,7 +112,7 @@ static double fac_magnetic_pressure;
 
 /* GPU dispatcher consumes hydro_data_in/out directly from hydro_structs.h.
    The legacy export-buffer scaffolding (particle2in_hydra, hydro_force_evaluate,
-   and the old code_block_xchange headers) was retired in Step 5 Phase D1. */
+   and the old code_block_xchange headers) was retired. */
 
 /* --------------------------------------------------------------------------------- */
 /* out2particle_hydra retired in hydro corridor commit 8 (HydroForceSpec).
@@ -130,18 +131,25 @@ static double fac_magnetic_pressure;
 void hydro_final_operations_and_cleanup(void)
 {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic)
+    const int final_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
+#pragma omp parallel for schedule(dynamic, final_chunk)
 #endif
     for (int _apl = 0; _apl < (int)ActiveParticleList.size(); _apl++)
     { int i = ActiveParticleList[_apl]; int k = 0; /* k is declared here (not at function scope) so it is thread-private under OpenMP — a shared k would race between threads and corrupt CR bin index */
         if(P[i].Type == 0 && P[i].Mass > 0)
         {
-            double dt; dt = get_particle_timestep_in_physical(i);
+            double dt; dt = get_particle_timestep_in_physical(i, P);
 
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             /* signal velocity needs to include rate of gas flow -over- the resolution element, which can be non-zero here */
+#ifdef GENERAL_RELATIVITY
+            CellP[i].MaxSignalVel *= CellP[i].gr.alpha; /* GR: convert to dx/dt (accounting for the lapse) */
+#endif
             double v2_p = CellP[i].MaxSignalVel*CellP[i].MaxSignalVel + (CellP[i].VelPred - CellP[i].ParticleVel).norm_sq();
             CellP[i].MaxSignalVel = sqrt(v2_p);
+#ifdef GENERAL_RELATIVITY
+            CellP[i].MaxSignalVel /= CellP[i].gr.alpha; /* and back to v */
+#endif
 #endif
 
 #if defined(MAGNETIC)
@@ -204,6 +212,11 @@ void hydro_final_operations_and_cleanup(void)
 #endif // MAGNETIC
 
 
+#ifdef GENERAL_RELATIVITY
+            /* GR: keep the rates of the conserved variables for the kick (the conversion to primitives is done in the GR kick/predict) */
+            CellP[i].DtMomentum = CellP[i].HydroAccel;
+            CellP[i].DtEnergy = CellP[i].DtInternalEnergy;
+#else
             /* we calculated the flux of conserved variables: these are used in the kick operation. But for
              intermediate drift operations, we need the primive variables, so reduce to those here
              (remembering that v_phys = v_code/All.cf_atime, for the sake of doing the unit conversions to physical) */
@@ -226,24 +239,38 @@ void hydro_final_operations_and_cleanup(void)
 #endif
             CellP[i].DtInternalEnergy /= P[i].Mass;
             /* ok, now: HydroAccel = dv/dt, DtInternalEnergy = du/dt (energy per unit mass) */
+#endif // GENERAL_RELATIVITY
+#ifdef HYDRO_MESHLESS_FINITE_VOLUME
+            CellP[i].GravWorkTerm /= P[i].Mass; /* now GravWorkTerm.g = du/dt from mass moved through the potential */
+#endif
 
             /* zero out hydrodynamic PdV work terms if the particle is at the maximum smoothing, these will be incorrect */
             if(P[i].KernelRadius >= 0.99*All.MaxKernelRadius) {CellP[i].DtInternalEnergy = 0;}
 
             // need to explicitly include adiabatic correction from the hubble-flow (for drifting) here //
-            if(All.ComovingIntegrationOn) {CellP[i].DtInternalEnergy -= 3*(CellP[i].gamma_eos_value()-1) * CellP[i].InternalEnergyPred * All.cf_hubble_a;}
+            if(All.ComovingIntegrationOn) {CellP[i].DtInternalEnergy -= 3*(CellP[i].Gamma-1) * CellP[i].InternalEnergyPred * All.cf_hubble_a;}
             // = du/dlna -3*(gamma-1)*u ; then dlna/dt = H(z) =  All.cf_hubble_a //
 
 
 #if defined(RT_RAD_PRESSURE_FORCES) && defined(RT_EVOLVE_FLUX) && !defined(RT_RADPRESSURE_IN_HYDRO) /* // -- moved for OTVET+FLD to drift-kick operation to deal with limiters more accurately -- // */
             /* calculate the radiation pressure force */
             Vec3<double> radacc = {}; int kfreq;
+            double dt_rt = dt; /* the interval over which the radiation is updated once: the sub-step when the transport is subcycled */
+#ifdef TRANSPORT_SUBCYCLE
+            if(All.Transport_Subcycle_dt_fraction > 0) {dt_rt *= All.Transport_Subcycle_dt_fraction;}
+#ifdef TRANSPORT_SUBCYCLE_CELL_LEVELS
+            dt_rt = DMAX(dt_rt, DMIN(dt, (double)CellP[i].Transport_Dt_Subcycle)); /* per-cell levels: the cell's radiation is updated about once per its own transport step */
+#endif
+#endif
             for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++)
             {
+#ifdef HYDRO_MULTIFLUID_DM
+                if(P[i].FluidType == FLUID_DM) {break;} /* the dark fluid has no coupling to baryonic radiation */
+#endif
                 double vol_inv = CellP[i].Density*All.cf_a3inv/P[i].Mass, f_kappa_abs = rt_absorb_frac_albedo(i,kfreq, P, CellP), flux_mag=0, erad_i=0, flux_corr=0, work_band=0, rmag=0;
                 Vec3<double> vel_i = {}, vdot_h = {}, flux_i = {}, radacc_thisband = {};
                 erad_i = CellP[i].Rad_E_gamma_Pred[kfreq]*vol_inv; // radiation energy density, needed below
-                flux_i = CellP[i].Rad_Flux_Pred[kfreq] * vol_inv; vel_i = CellP[i].VelPred * ((C_LIGHT_CODE_REDUCED/C_LIGHT_CODE)/All.cf_atime); flux_mag = flux_i.norm_sq();
+                flux_i = CellP[i].Rad_Flux_Pred[kfreq] * vol_inv; vel_i = CellP[i].VelPred * (RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS/All.cf_atime); /* c_r/c in the mixed frame; zero in the comoving frame, which has no v.F work term (its P:grad(v) term replaces it) */ flux_mag = flux_i.norm_sq();
                 vdot_h = (RSOL_CORRECTION_FACTOR_FOR_VELOCITY_TERMS*C_LIGHT_CODE/C_LIGHT_CODE_REDUCED) * erad_i * (vel_i + CellP[i].ET[kfreq].matvec(vel_i)); // P_rad term + eI term //
                 double flux_thin = erad_i * C_LIGHT_CODE_REDUCED; if(flux_mag>0) {flux_mag=sqrt(flux_mag);} else {flux_mag=1.e-20*flux_thin;}
                 if(flux_mag > 0) {flux_corr = DMIN(1., flux_thin/flux_mag); // restrict flux here (b/c drifted can exceed physical b/c of integration errors
@@ -251,14 +278,14 @@ void hydro_final_operations_and_cleanup(void)
                     flux_corr = flux_thin/flux_mag; // set to maximum (optically thin limit)
 #endif
                 }
-                double L_particle=P[i].Get_Particle_Size()*All.cf_atime, Sigma_particle=P[i].Mass/(M_PI*L_particle*L_particle), abs_per_kappa_dt=C_LIGHT_CODE_REDUCED*(CellP[i].Density*All.cf_a3inv)*dt; // effective surface density through particle & fractional absorption over timestep
+                double L_particle=P[i].Get_Particle_Size()*All.cf_atime, Sigma_particle=P[i].Mass/(M_PI*L_particle*L_particle), abs_per_kappa_dt=C_LIGHT_CODE_REDUCED*(CellP[i].Density*All.cf_a3inv)*dt_rt; // effective surface density through particle & fractional absorption over timestep
                 int checker_int = 0; // normal default: only use the corrections below for bands which dont re-emit to the same band
                 checker_int = 1; // actually here and above now changed to use the slabfac corrections for all bands. in the resolved limit this should still be correct because the re-emitted photons should be isotropic: otherwise you run into linear momentum conservation problems. this is only an issue if the source is at the center of the distribution.
                 double slabfac_rp=1; if(check_if_absorbed_photons_can_be_reemitted_into_same_band(kfreq)<=checker_int) {slabfac_rp=slab_averaging_function(f_kappa_abs*CellP[i].Rad_Kappa[kfreq]*Sigma_particle) * slab_averaging_function(f_kappa_abs*CellP[i].Rad_Kappa[kfreq]*abs_per_kappa_dt);} // reduction factor for absorption over dt
                 radacc_thisband = (slabfac_rp * (CellP[i].Rad_Kappa[kfreq]/C_LIGHT_CODE_REDUCED)) * (flux_corr * flux_i - vdot_h); rmag = radacc_thisband.norm_sq(); // acceleration term before accounting for the 'work' term, which is calculated separately in the absorption/emission loop
-                if(check_if_absorbed_photons_can_be_reemitted_into_same_band(kfreq)<=checker_int && f_kappa_abs > MIN_REAL_NUMBER && rmag > MIN_REAL_NUMBER && dt > 0 && P[i].Mass > 0) { // bands that destroy photons upon absorption (e.g. ionization, dust absorption) should limit the imparted momentum to the total photon momentum available - the flux in the solver normally prevents this but this addresses some edge cases with e.g. pathological ICs, rapidly-varying kappa, etc.
-                    rmag=sqrt(rmag); double r_from_abs=f_kappa_abs*rmag, abs_dt=rt_absorption_rate(i,kfreq, P, CellP)*dt, dE_abs=erad_i*(1.-exp(-abs_dt)); if(abs_dt<0.01) {dE_abs=erad_i*abs_dt;}
-                    double rmag_max_abs=dE_abs/(vol_inv*P[i].Mass*C_LIGHT_CODE_REDUCED*dt); if(rmag_max_abs<r_from_abs) {double cfac=1.+(rmag_max_abs-r_from_abs)/rmag; if(cfac>0 && cfac<1) {radacc_thisband *= cfac;}}
+                if(check_if_absorbed_photons_can_be_reemitted_into_same_band(kfreq)<=checker_int && f_kappa_abs > MIN_REAL_NUMBER && rmag > MIN_REAL_NUMBER && dt_rt > 0 && P[i].Mass > 0) { // bands that destroy photons upon absorption (e.g. ionization, dust absorption) should limit the imparted momentum to the total photon momentum available - the flux in the solver normally prevents this but this addresses some edge cases with e.g. pathological ICs, rapidly-varying kappa, etc.
+                    rmag=sqrt(rmag); double r_from_abs=f_kappa_abs*rmag, abs_dt=rt_absorption_rate(i,kfreq, P, CellP)*dt_rt, dE_abs=erad_i*(1.-exp(-abs_dt)); if(abs_dt<0.01) {dE_abs=erad_i*abs_dt;}
+                    double rmag_max_abs=dE_abs/(vol_inv*P[i].Mass*C_LIGHT_CODE_REDUCED*dt_rt); if(rmag_max_abs<r_from_abs) {double cfac=1.+(rmag_max_abs-r_from_abs)/rmag; if(cfac>0 && cfac<1) {radacc_thisband *= cfac;}}
                 }
                 radacc += radacc_thisband; work_band = dot(radacc_thisband, vel_i) * P[i].Mass; // PdV work done by photons [absorbed ones are fully-destroyed, so their loss of energy and momentum is already accounted for by their deletion in this limit -- note that we have to be careful about the RSOL factors here! //
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES
@@ -270,13 +297,6 @@ void hydro_final_operations_and_cleanup(void)
 #endif
                 double du_radwork = (C_LIGHT_CODE/C_LIGHT_CODE_REDUCED) * 2.*f_kappa_abs*work_band / P[i].Mass;
                 CellP[i].DtInternalEnergy -= du_radwork; // correct for rsol factor above which reduced vel_i by rsol; -only- add back this term for gas
-                /* HYDRO_RADWORK_DIAG: trace radiation work contribution to DtInternalEnergy */
-#ifdef GIZMO_DEBUG_RT_COOLING
-                {static int hrd_n=0; if(hrd_n < 20 && (P[i].ID == 1 || P[i].ID == 100 || P[i].ID == 1000)) {
-                    printf("[HYDRO_RADWORK] ID=%llu k=%d DtU_before=%.10e du_radwork=%.10e f_kappa=%.6e work_band=%.6e Rad_Kappa=%.6e flux_mag=%.6e erad=%.6e\n",
-                        (unsigned long long)P[i].ID, kfreq, CellP[i].DtInternalEnergy+du_radwork, du_radwork, f_kappa_abs, work_band, CellP[i].Rad_Kappa[kfreq], flux_mag, erad_i);
-                    hrd_n++;}}
-#endif
             }
             /* now actually set the frequency-integrated cell values as needed */
 #ifdef RT_RAD_PRESSURE_OUTPUT
@@ -285,14 +305,11 @@ void hydro_final_operations_and_cleanup(void)
             CellP[i].HydroAccel += radacc; // physical units, as desired
 #endif
 #endif
-            /* HYDRO_DTU_DIAG: print final DtInternalEnergy after all corrections — by particle ID */
-#ifdef GIZMO_DEBUG_RT_COOLING
-            {static int hdtu_n=0; if(hdtu_n < 15 && (P[i].ID == 1 || P[i].ID == 100 || P[i].ID == 1000)) {
-                printf("[HYDRO_DTU] ID=%llu DtU_final=%.10e u=%.10e\n", (unsigned long long)P[i].ID, CellP[i].DtInternalEnergy, CellP[i].InternalEnergyPred);
-                hdtu_n++;}}
-#endif /* GIZMO_DEBUG_RT_COOLING */
 #ifdef RT_RADPRESSURE_IN_HYDRO
             int kfreq; for(kfreq=0;kfreq<N_RT_FREQ_BINS;kfreq++) {
+#ifdef HYDRO_MULTIFLUID_DM
+                if(P[i].FluidType == FLUID_DM) {break;} /* the dark fluid has no coupling to baryonic radiation */
+#endif
                 double fac = (1./3.) * CellP[i].flux_limiter(kfreq) * CellP[i].Rad_E_gamma_Pred[kfreq] * P[i].Particle_DivVel*All.cf_a2inv * (1.-2.*rt_absorb_frac_albedo(i, kfreq, P, CellP));
                 CellP[i].Dt_Rad_E_gamma[kfreq] -= (C_LIGHT_CODE_REDUCED/C_LIGHT_CODE) * fac; CellP[i].DtInternalEnergy += fac / P[i].Mass; /* exact energy conservation; for appropriate RSOL definitions - careful of terms here where beta arises */
             }
@@ -323,8 +340,9 @@ void hydro_final_operations_and_cleanup(void)
 #endif
             
             
-#if (defined(COSMIC_RAY_FLUID) && !defined(COOLING_OPERATOR_SPLIT)) || defined(COSMIC_RAY_SUBGRID_LEBRON)
-            /* with the spectrum model, we account here the adiabatic heating/cooling of the 'fluid', here, which was solved in the hydro solver but doesn't resolve which portion goes to CRs and which to internal energy, with gamma=GAMMA_COSMICRAY */
+#if (defined(COSMIC_RAY_FLUID) && !defined(COOLING_OPERATOR_SPLIT) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES)) || defined(COSMIC_RAY_SUBGRID_LEBRON)
+            /* with the spectrum model, we account here the adiabatic heating/cooling of the 'fluid', here, which was solved in the hydro solver but doesn't resolve which portion goes to CRs and which to internal energy, with gamma=GAMMA_COSMICRAY.
+               (Not with explicitly-evolved scattering waves: their solver does the whole gas/CR/wave adiabatic exchange itself.) */
 #ifdef COSMIC_RAY_SUBGRID_LEBRON
             double P_cr_spec = (1./3.)*CellP[i].SubGrid_CosmicRayEnergyDensity/CellP[i].Density, P_tot_spec = P_cr_spec + (2./3.)*CellP[i].InternalEnergyPred + (1./2.)*pow(CellP[i].Alfven_speed(),2); // just include CR+thermal+magnetic here
             CellP[i].DtInternalEnergy *= (1.-P_cr_spec/P_tot_spec); /* approximate correction, valid to level here [more sophisticated correction can cause problems since the PdV energy isn't actually being taken -out- of the CR field, as it would be if followed explicitly] */
@@ -333,6 +351,9 @@ void hydro_final_operations_and_cleanup(void)
             double dCR_div = CR_calculate_adiabatic_gasCR_exchange_term(i, dt, gamma_minus_eCR_tmp, 1, P, CellP); // this will handle the update below - separate subroutine b/c we want to allow it to appear in a couple different places
             double u0=DMAX(CellP[i].InternalEnergyPred, All.MinEgySpec) , uf=DMAX(u0 - dCR_div/P[i].Mass , All.MinEgySpec); // final updated value of internal energy per above
             CellP[i].DtInternalEnergy += (uf - u0) / (dt + MIN_REAL_NUMBER); // update gas quantities to be used in cooling function
+#if !defined(CRFLUID_EVOLVE_SPECTRUM) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) /* the spectrum and scattering-wave solvers apply the CRs' adiabatic term themselves; otherwise the CRs receive here exactly what the gas gave up, shared between bins by their (gamma-1)*E */
+            if(gamma_minus_eCR_tmp > 0) {for(k=0;k<N_CR_PARTICLE_BINS;k++) {CellP[i].DtCosmicRayEnergy[k] += ((GAMMA_COSMICRAY(k)-1.)*CellP[i].CosmicRayEnergyPred[k] / gamma_minus_eCR_tmp) * (u0 - uf) * P[i].Mass / (dt + MIN_REAL_NUMBER);}}
+#endif
 #endif
 #endif
 #if defined(COSMIC_RAY_FLUID)
@@ -344,6 +365,9 @@ void hydro_final_operations_and_cleanup(void)
                 CellP[i].DtInternalEnergy += CellP[i].CosmicRayEnergyPred[k] * streamfac / P[i].Mass; // make sure to divide by mass here to get the correct units since DtInternalEnergy has been converted to specific energy units (while CR energies are absolute)
 #if !defined(CRFLUID_EVOLVE_SPECTRUM)
                 CellP[i].DtCosmicRayEnergy[k] -= cosmicrayfluid_rsol_corrfac(k) * CellP[i].CosmicRayEnergyPred[k] * streamfac; // in the multi-bin formalism, save this operation for the CR cooling ops since can involve bin-to-bin transfer of energy
+#ifdef TRANSPORT_SUBCYCLE
+                CellP[i].DtCosmicRayEnergy_StreamingLoss[k] = -cosmicrayfluid_rsol_corrfac(k) * CellP[i].CosmicRayEnergyPred[k] * streamfac; // the sub-steps recompute the transport part of DtCosmicRayEnergy and add this back
+#endif
 #endif
             }
 #endif
@@ -362,7 +386,9 @@ void hydro_final_operations_and_cleanup(void)
                 if(F_dot_B < 0) {vA_k *= -1;} // needs to have appropriately-matched signage below //
                 double gamma_0=return_CRbin_gamma_factor(target_for_cr_betagamma,k,CellP), gamma_fac=gamma_0/(gamma_0-1.); // lorentz factor here, needed in next line, because the loss term here scales with -total- energy, not kinetic energy
                 if(beta_fac<0.1) {gamma_fac=2./(beta_fac*beta_fac) -0.5 - 0.125*beta_fac*beta_fac;} // avoid accidental nan
-                Vec3<double> fcorr = bhat * (grad_P_dot_B + (gamma_fac*(F_dot_B/cosmicrayfluid_rsol_corrfac(k)) - three_chi*vA_k*(gamma_fac*e0_cr + p0_cr))*(beta_fac*beta_fac)/(3.*CellP[i].CosmicRayDiffusionCoeff[k])) / (CellP[i].Density*All.cf_a3inv); // physical units
+                double scattering_term = 0; // ~1/kappa: zero while no diffusion coefficient exists yet (with CRFLUID_EVOLVE_SCATTERINGWAVES the wave solver sets it, and it has not run before the first force evaluation), i.e. the kappa->infinity limit
+                if(CellP[i].CosmicRayDiffusionCoeff[k] > 0) {scattering_term = (gamma_fac*(F_dot_B/cosmicrayfluid_rsol_corrfac(k)) - three_chi*vA_k*(gamma_fac*e0_cr + p0_cr))*(beta_fac*beta_fac)/(3.*CellP[i].CosmicRayDiffusionCoeff[k]);}
+                Vec3<double> fcorr = bhat * (grad_P_dot_B + scattering_term) / (CellP[i].Density*All.cf_a3inv); // physical units
                 fcorr += (1.-three_chi) * (gradpcr - bhat*grad_P_dot_B) / (CellP[i].Density*All.cf_a3inv); // physical units
                 CellP[i].HydroAccel += fcorr; // add correction term back into hydro acceleration terms -- need to check that don't end up with nasty terms for badly-initialized/limited scattering rates above
             }}
@@ -403,6 +429,9 @@ void hydro_final_operations_and_cleanup(void)
 #endif
                 CellP[i].DtInternalEnergy = 0;//CellP[i].dInternalEnergy = 0;//manifest-indiv-timestep-debug//
                 CellP[i].HydroAccel = {};
+#ifdef GENERAL_RELATIVITY
+                CellP[i].DtEnergy = 0; CellP[i].DtMomentum = {}; CellP[i].DtVolume = 0;
+#endif
 #ifdef MAGNETIC
                 CellP[i].DtB = {};
 #ifdef DIVBCLEANING_DEDNER
@@ -421,11 +450,7 @@ void hydro_final_operations_and_cleanup(void)
 
     
 #ifdef TURB_DRIVING
-#ifdef TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE // if this is enabled, we only update as frequently as the driving phases are recomputed, as set by TurbDrive_TimeBetweenTurbUpdates. To avoid large errors, must be set by-hand to be << lambda_min / V where V is the typical turbulent velocity and lambda_min is the smallest driven wavelength.
-    if(new_turbforce_needed_this_timestep()){add_turb_accel();}
-#else    
-    add_turb_accel(); // update turbulent driving fields and TurbAccel fields at same time as update HydroAccel, here
-#endif    
+    add_turb_accel(); // update turbulent driving fields and TurbAccel fields at same time as update HydroAccel, here. With TURB_DRIVING_UPDATE_FORCE_ON_TURBUPDATE a cell's TurbAccel is only recomputed after the driving phases change, as set by TurbDrive_TimeBetweenTurbUpdates; to avoid large errors that must be set by-hand to be << lambda_min / V where V is the typical turbulent velocity and lambda_min is the smallest driven wavelength.
 #endif
 
 }
@@ -446,13 +471,25 @@ void hydro_force_initial_operations_preloop(void)
     /* need to zero out all numbers that can be set -EITHER- by an active particle in the domain, or by one of the neighbors we will get sent */
     int i;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) private(i)
+    const int preloop_chunk = gizmo_omp_particle_chunk((long long) ActiveParticleList.size());
+#pragma omp parallel for schedule(dynamic, preloop_chunk) private(i)
 #endif
     for (int _apl = 0; _apl < (int)ActiveParticleList.size(); _apl++)
     {   int i = ActiveParticleList[_apl]; int k = 0; /* thread-private k — same OMP race fix as hydro_final_operations_and_cleanup */
         if(P[i].Type==0)
         {
             CellP[i].MaxSignalVel = MIN_REAL_NUMBER;
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+            {   /* the face fluxes must see the evolved non-ideal field relaxed toward the current from THIS step's gradients, as the
+                   standard solver uses them: the drift predicted it with the previous step's gradients, which lags the non-ideal
+                   EMF one step behind the ideal one. Re-predict it from the kicked value over the second half-step with the fresh
+                   gradients -- the same update the second half-step kick then applies to the kicked value. */
+                integertime ti_step = P[i].integertime_step();
+                double dt_second_half = (ti_step - ti_step/2) * unit_integertime_in_physical(i, P);
+                CellP[i].NonIdealMHDFluxPred = CellP[i].NonIdealMHDFlux;
+                nonideal_mhd_flux_update_driftkick(i, dt_second_half, 1, P, CellP);
+            }
+#endif
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
             CellP[i].ShockMachNumber = 0;
 #endif
@@ -467,24 +504,27 @@ void hydro_force_initial_operations_preloop(void)
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             CellP[i].DtMass = 0; CellP[i].dMass = 0; CellP[i].GravWorkTerm = {};
 #endif
+#ifdef GENERAL_RELATIVITY
+            CellP[i].DtVolume = 0; CellP[i].DtMomentum = {}; CellP[i].DtEnergy = 0;
+#endif
+#if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+            CellP[i].ElasticImpedanceNeighbour = 0; /* set again by this force evaluation; an inactive cell keeps its value */
+#endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
             for(k=0;k<NUM_METAL_SPECIES;k++) {CellP[i].Dyield[k] = 0;}
 #endif
 #if defined(RT_SOLVER_EXPLICIT)
 #if defined(RT_EVOLVE_ENERGY)
             for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma[k] = 0;}
-#ifdef TRANSPORT_SUBCYCLE
+#if defined(TRANSPORT_SUBCYCLE) && defined(RT_RAD_PRESSURE_FORCES) /* the work array exists only with radiation pressure */
             for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_E_gamma_Work[k] = 0;}
 #endif
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
             for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_Flux[k] = {};}
 #endif
 #if defined(RT_INFRARED)
             CellP[i].Dt_Rad_E_gamma_T_weighted_IR = 0;
-#endif
-#if defined(RT_EVOLVE_FLUX)
-            for(k=0;k<N_RT_FREQ_BINS;k++) {CellP[i].Dt_Rad_Flux[k] = {};}
 #endif
 #if defined(RT_EVOLVE_INTENSITIES)
             for(k=0;k<N_RT_FREQ_BINS;k++) {int k_dir; for(k_dir=0;k_dir<N_RT_INTENSITY_BINS;k_dir++) {CellP[i].Dt_Rad_Intensity[k][k_dir] = 0;}}
@@ -510,6 +550,9 @@ void hydro_force_initial_operations_preloop(void)
             for(k=0;k<N_CR_PARTICLE_BINS;k++)
             {
                 CellP[i].DtCosmicRayEnergy[k] = 0;
+#if defined(TRANSPORT_SUBCYCLE) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
+                CellP[i].DtCosmicRayEnergy_StreamingLoss[k] = 0;
+#endif
 #if defined(CRFLUID_EVOLVE_SPECTRUM)
                 CellP[i].DtCosmicRay_Number_in_Bin[k] = 0;
 #endif

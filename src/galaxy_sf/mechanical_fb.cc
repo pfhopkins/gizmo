@@ -5,6 +5,9 @@
 #include <math.h>
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../core/wakeup_sidecar.h"
+#include "../mesh/gpu_neighbor_list.h"   /* gizmo_motion_bound_raise */
+#include <vector>
 #include "../mesh/kernel.h"
 #include "mechanical_fb_types.h"  /* provides struct MechFBGasDelta */
 #include "galsf_gpu_decls.h"      /* mechfb_{alloc,free,run_iterative,fill_call_scalars} prototypes */
@@ -14,8 +17,6 @@
  */
 
 #ifdef GALSF_FB_MECHANICAL
-
-int N_Gas_Couplings_ThisTask; // define variable to use below to record if and how many times a coupling to a cell occurs in a timestep per MPI task
 
 int addFB_evaluate_active_check(int i, int fb_loop_iteration);
 int addFB_evaluate_active_check(int i, int fb_loop_iteration)
@@ -46,13 +47,22 @@ int addFB_evaluate_active_check(int i, int fb_loop_iteration)
 void determine_where_SNe_occur(void)
 {
     if(All.Time<=0) return;
-    int i; double dt,star_age,npossible,nhosttotal,ntotal,ptotal,dtmean,rmean;
+    double npossible,nhosttotal,ntotal,ptotal,dtmean,rmean;
     npossible=nhosttotal=ntotal=ptotal=dtmean=rmean=0;
     double mpi_npossible,mpi_nhosttotal,mpi_ntotal,mpi_ptotal,mpi_dtmean,mpi_rmean;
     mpi_npossible=mpi_nhosttotal=mpi_ntotal=mpi_ptotal=mpi_dtmean=mpi_rmean=0;
-    // loop over particles //
-    for (int i : ActiveParticleList)
+    /* every particle's events depend only on that particle (its random numbers are keyed on the particle and the
+       timestep), so the loop runs on all threads when there are enough active particles; only the six log-file sums are shared */
+    const long n_act = (long) ActiveParticleList.size();
+    const int *act = ActiveParticleList.data();
+    const int threaded = gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) n_act);
+#ifdef _OPENMP
+    const int sn_chunk = gizmo_omp_particle_chunk((long long) n_act);
+#pragma omp parallel for schedule(dynamic, sn_chunk) if(threaded) reduction(+:npossible,nhosttotal,ntotal,ptotal,dtmean,rmean)
+#endif
+    for(long k = 0; k < n_act; k++)
     {
+        const int i = act[k]; double dt, star_age;
         P[i].SNe_ThisTimeStep=0;
 #ifdef GALSF_FB_FIRE_STELLAREVOLUTION
         P[i].MassReturn_ThisTimeStep=0;
@@ -72,16 +82,14 @@ void determine_where_SNe_occur(void)
         {   // single sink type, for type 5
             if((P[i].ProtoStellarStage != 5) && (P[i].ProtoStellarStage != 6)) {continue;} // only MS or SN-tagged particles eligible to have winds or SN in this routine
         } else { // stellar population type allowed here
-            if(All.ComovingIntegrationOn) {if(P[i].Type != 4) {continue;}} // in cosmological simulations, 'stars' have particle type=4
-            if(All.ComovingIntegrationOn==0) {if((P[i].Type<2)||(P[i].Type>4)) {continue;}} // in non-cosmological sims, types 2,3,4 are valid 'stars'
+            if(!is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn)) {continue;} // stellar-candidate type (see proto.h)
         }
 #endif
 #else
-        if(All.ComovingIntegrationOn) {if(P[i].Type != 4) {continue;}} // in cosmological simulations, 'stars' have particle type=4
-        if(All.ComovingIntegrationOn==0) {if((P[i].Type<2)||(P[i].Type>4)) {continue;}} // in non-cosmological sims, types 2,3,4 are valid 'stars'
+        if(!is_galsf_stellar_candidate_type(P[i].Type, All.ComovingIntegrationOn)) {continue;} // stellar-candidate type (see proto.h)
 #endif
         if(P[i].Mass<=0) {continue;}
-        dt = get_particle_feedback_timestep_in_physical(i);
+        dt = get_particle_feedback_timestep_in_physical(i, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
         if(P[i].Type == 5) {dt = P[i].dt_since_last_gas_search;}
 #endif
@@ -97,14 +105,18 @@ void determine_where_SNe_occur(void)
 #endif
         if(P[i].SNe_ThisTimeStep>0) {ntotal+=P[i].SNe_ThisTimeStep; nhosttotal++;}
         dtmean += dt;
-    } // for (int i : ActiveParticleList) //
+    } // for each active particle //
 
-    MPI_Reduce(&dtmean, &mpi_dtmean, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&rmean, &mpi_rmean, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&ptotal, &mpi_ptotal, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&nhosttotal, &mpi_nhosttotal, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&ntotal, &mpi_ntotal, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
-    MPI_Reduce(&npossible, &mpi_npossible, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    /* The six log-file diagnostics are independent sums to rank 0, so they ride
+     * one six-element reduction rather than six single-value ones: same values,
+     * one collective latency instead of six. This routine runs on every step
+     * that has any feedback-eligible particle, so the five saved collectives
+     * are five fewer places for rank skew to be absorbed. */
+    const double loc_fb_diag[6] = {dtmean, rmean, ptotal, nhosttotal, ntotal, npossible};
+    double glob_fb_diag[6] = {0,0,0,0,0,0};
+    MPI_Reduce(loc_fb_diag, glob_fb_diag, 6, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);
+    mpi_dtmean = glob_fb_diag[0]; mpi_rmean = glob_fb_diag[1]; mpi_ptotal = glob_fb_diag[2];
+    mpi_nhosttotal = glob_fb_diag[3]; mpi_ntotal = glob_fb_diag[4]; mpi_npossible = glob_fb_diag[5];
 
     if(ThisTask == 0)
     {
@@ -124,7 +136,7 @@ void determine_where_SNe_occur(void)
 /* this is a temporary structure for quantities used ONLY in the loops below,
  for example for ensuring conservation if there are many overlapping events.
  Struct type MechFBGasDelta is defined in mechanical_fb_functions.h so the
- GPU port (B8) can share the exact layout. */
+ GPU port can share the exact layout. */
 static struct MechFBGasDelta *LocalGasMechFBInfoTemp;
 
 
@@ -135,12 +147,23 @@ static struct MechFBGasDelta *LocalGasMechFBInfoTemp;
 /* subroutine to check for total kinetic energy change and thermal energy change after integrating the effects of all SNe over all cells, and coupling this to particles,  */
 void verify_and_assign_local_mechfb_integrals(void)
 {
-    if(N_Gas_Couplings_ThisTask <= 0) {return;} /* no cells had feedback deposited */
-    int j,k,ndone=0; for(j=0;j<N_gas;j++)
-    {
-        if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
+    int *touched_ptr = NULL;
+    int n_touched = 0;
+    const int have_compact = mechfb_take_touched_local_gas(&touched_ptr, &n_touched);
+    if(have_compact && n_touched == 0) {return;}
+
+    /* Shared per-cell drain body (used by both the O(N_touched) compact path and the
+     * zero-allocation ascending fallback scan when the tracker overflows or could not
+     * allocate). Returns 1 if cell j was kicked and needs its motion bound raised. */
+    auto drain_one_cell = [&](int j) -> int {
+        if(j < 0 || j >= N_gas) {return 0;}
+        if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {return 0;} /* all mechanisms deposit non-zero mass, so skip if this is not >0*/
+        int kicked_cell = 0;
         if(P[j].Type==0 && P[j].Mass>0)
         {
+            kicked_cell = 1;
+            int k;
+            const Vec3<MyDouble> vel_before_deposit = P[j].Vel;
             double m0=P[j].Mass, dm=LocalGasMechFBInfoTemp[j].m_injected; P[j].Mass += dm; /* update mass */ if(P[j].Type==0) {CellP[j].Mass = P[j].Mass;}
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
             m0=CellP[j].MassTrue; CellP[j].MassTrue += dm; /* update conserved mass */
@@ -152,35 +175,35 @@ void verify_and_assign_local_mechfb_integrals(void)
 #endif
             CellP[j].Density *= mf/m0; /* update density [semi-drift] */
             double dTE=LocalGasMechFBInfoTemp[j].TE_injected;
-            if(dTE > 0)
+            if(dTE > 0 || dm > 0) /* the added mass shares the cell's specific energy even when no thermal energy is coupled */
             {
                 double TE_0=m0*CellP[j].InternalEnergy; dTE=DMAX(-TE_0,dTE); /* ensure against non-negative values */
                 double dU = (-dm/mf)*CellP[j].InternalEnergy + (1./mf)*dTE; /* using new mass get updated internal energy */
-                double dt = get_particle_timestep_in_physical(j), implied_heating_cgs=(dU*UNIT_SPECEGY_IN_CGS*PROTONMASS_CGS)/(dt*UNIT_TIME_IN_CGS), typical_cooling_cgs=1.e-23*(CellP[j].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS);
-                if((implied_heating_cgs < 0.3*typical_cooling_cgs) && (dt > MIN_REAL_NUMBER) && ((dU < 4.*CellP[j].InternalEnergy) || ((dU < 1000.*CellP[j].InternalEnergy) && ((dU+CellP[j].InternalEnergy)*U_TO_TEMP_UNITS*2./3.*1.28 < 5.e5)))) {CellP[j].DtInternalEnergy += dU/dt;} else {
-                    CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred += dU;
-                    /* Direct-dU branch: mark this receiver for positive wakeup
+                double dt = get_particle_timestep_in_physical(j, P), implied_heating_cgs=(dU*UNIT_SPECEGY_IN_CGS*PROTONMASS_CGS)/(dt*UNIT_TIME_IN_CGS), typical_cooling_cgs=1.e-23*(CellP[j].Density*All.cf_a3inv*UNIT_DENSITY_IN_NHCGS);
+                int weak_heating = (dU <= 0) || ((implied_heating_cgs < 0.3*typical_cooling_cgs) && (dt > MIN_REAL_NUMBER) && ((dU < 4.*CellP[j].InternalEnergy) || ((dU < 1000.*CellP[j].InternalEnergy) && ((dU+CellP[j].InternalEnergy)*U_TO_TEMP_UNITS*2./3.*1.28 < 5.e5))));
+                CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred = (m0/mf)*CellP[j].InternalEnergyPred + (1./mf)*dTE; /* always injected now: a heating rate here would be reset by the hydro pass before any kick applied it. The predicted energy is diluted the same way (equal to adding dU when it equals the energy), so it cannot go negative */
+                if(!weak_heating) {
+                    /* Strong heating: mark this receiver for positive wakeup
                      * from the most-aggressive source TimeBin that contributed.
                      * Without this, the receiver's stale post-injection state
                      * (huge u, low MaxSignalVel) is only "discovered" later by a
                      * pair-body wakeup-check, which then propagates shell-by-shell
                      * with waker_bin - offset per generation, cascading bins down.
                      * Coupled to the process_wake_ups floor at lowest_occupied_
-                     * active_bin (commit c4c270bf), this gets the receiver active
-                     * at the right pace immediately, killing the cascade at its
-                     * root. Standard hydro-convention encoding via max_source_wakeup
-                     * accumulator -- no special encoding, no EOS/MaxSignalVel
-                     * refresh (which would be silent suppression of legitimate
-                     * wakeup -- regression from the prior 97ab9ea0 attempt at
-                     * this site that this block replaces). Deferred-dU branch
-                     * intentionally NOT marked: u unchanged there, no perturbation. */
+                     * active_bin, this gets the receiver active at the right pace
+                     * immediately, killing the cascade at its root. Standard
+                     * wakeup encoding via max_source_wakeup accumulator
+                     * -- no special encoding, no EOS/MaxSignalVel refresh (which
+                     * would be silent suppression of legitimate wakeup; only a receiver active now,
+                     * whose next step is chosen right after the deposit, has its signal speed raised).
+                     * Weak heating, small next to cooling over the receiver's own step, is not marked. */
                     int wakeup_val = LocalGasMechFBInfoTemp[j].max_source_wakeup;
                     if(wakeup_val > 0 && wakeup_val > P[j].wakeup) {
-                        P[j].wakeup = (short int)wakeup_val;
+                        P[j].wakeup = wakeup_val;
+                        wakeup_sidecar_mark(j);
                         NeedToWakeupParticles_local = 1;
                     }
                 }
-                //CellP[j].InternalEnergy += dU; CellP[j].InternalEnergyPred += dU; /* update internal energy; simpler (old) way to do it - less accurate phase diagrams at high density, however */
             }
             double dKE=LocalGasMechFBInfoTemp[j].KE_injected, dp[3];
             if(dKE != 0 || LocalGasMechFBInfoTemp[j].p_injected[0] != 0 || LocalGasMechFBInfoTemp[j].p_injected[1] != 0 || LocalGasMechFBInfoTemp[j].p_injected[2] != 0 )
@@ -195,11 +218,11 @@ void verify_and_assign_local_mechfb_integrals(void)
                 if(f0<0 || !isfinite(f0)) {f0=0;} else {if(f0>1.) {f0=1.;}} /* limit to physical values (should never be an issue but again because of float error it could be) */
                 for(k=0;k<3;k++) {
                     double dv = (-dm/mf)*P[j].Vel[k] + f0*(1./mf)*dp[k]*All.cf_atime; /* calculate total momentum change and mass change and therefore final velocity (in code units) */
-                    P[j].Vel[k] += dv; CellP[j].VelPred[k] += dv; P[j].dp[k] += f0*dp[k]; /* update velocities */
+                    P[j].Vel[k] += dv; CellP[j].VelPred[k] += dv; P[j].dp[k] += f0*dp[k]*All.cf_atime; /* update velocities, and the momentum the tree nodes carry, in code units */
                 }
             }
 #if defined(COSMIC_RAY_FLUID)
-            /* Apply CR deltas accumulated by the B8 Phase 2 GPU kernel. On CPU-only
+            /* Apply CR deltas accumulated by the batched GPU kernel. On CPU-only
              * builds, the existing inject_cosmic_rays in the pair loop writes
              * directly to CellP, so these delta fields remain zero and this block
              * is a no-op. */
@@ -246,8 +269,75 @@ void verify_and_assign_local_mechfb_integrals(void)
                 }
             }
 #endif /* COSMIC_RAY_FLUID */
-            ndone++; /* note another cell accounted for */
-            if(ndone >= N_Gas_Couplings_ThisTask) {break;} /* we have done all cells (note is possible if the same cell is hit many times, N_Gas_Couplings_ThisTask can be much larger than ndone after the full loop. but if its smaller, then we -must- be done with this loop */
+            refresh_eos_and_project(j, STATE_COPY_COMMITTED | STATE_COPY_PREDICTED); /* the deposit is an accepted change to both state copies */
+            if(TimeBinActive[P[j].TimeBin]) /* its next step is chosen right after this, from a signal speed the hydro pass set before the deposit: raise it to the new state. An inactive cell keeps its own, which its active neighbours' wakeup check compares against */
+                {CellP[j].MaxSignalVel = DMAX(CellP[j].MaxSignalVel, 2.*CellP[j].effective_soundspeed()) + sqrt((P[j].Vel - vel_before_deposit).norm_sq()) / All.cf_atime;}
+            /* apply to every home gas cell with pending deltas (N_injected>0):
+               this buffer is the single source of truth for received feedback,
+               populated by all paths (single/multi-rank, both dispatch modes)
+               before this routine runs, so no source-side coupling count is
+               consulted -- that count was rank-attributed to sources, not
+               receivers, and truncated cross-rank deposits. */
+        }
+        /* drain-zero: re-zero this touched cell (SSOT) so the persistent buffer
+         * stays all-zero between steps. Runs for every N_injected>0 cell (incl.
+         * Type!=0/Mass<=0, drained-but-not-applied) so no dirty cell survives. */
+        mechfb_reset_one_gas_delta(LocalGasMechFBInfoTemp, j);
+        return kicked_cell;
+    };
+
+    /* The cells this pass kicks: their motion bounds are raised so the neighbour
+     * indexes stay valid for the velocities they now have. Both paths avoid heap
+     * allocations so a memory-pressure fallback cannot throw std::bad_alloc. */
+    if(have_compact)
+    {
+        int n_kicked = 0;
+        for(int tidx = 0; tidx < n_touched; tidx++)
+        {
+            const int j = touched_ptr[tidx];
+            if(drain_one_cell(j)) {touched_ptr[n_kicked++] = j;}
+        }
+        if(n_kicked > 0) {gizmo_motion_bound_raise(touched_ptr, n_kicked);}
+    }
+    else
+    {
+        /* Fallback (tracker overflow > MECHFB_TOUCHED_CAP or tracker alloc refusal):
+         * when <= 4096 cells are kicked, raise only those kicked indices via one
+         * gizmo_motion_bound_raise() call; when > 4096 cells are kicked, stream each
+         * bounded chunk into the tree and spatial index (ancestor walks while sparse,
+         * switching to deferred single-sweep propagation once dense) and always call
+         * gpu_step_sidx_finish_motion_raise() to complete any deferred sweep and reset
+         * chunk state. */
+        int kicked_buf[4096];
+        int n_kicked = 0;
+        int spilled_chunks = 0;
+        for(int j = 0; j < N_gas; j++)
+        {
+            if(LocalGasMechFBInfoTemp[j].N_injected <= 0) {continue;}
+            if(drain_one_cell(j))
+            {
+                if(n_kicked == 4096)
+                {
+                    gravity_note_motion_bound(kicked_buf, n_kicked);
+                    gpu_step_sidx_raise_motion_chunk(kicked_buf, n_kicked);
+                    n_kicked = 0;
+                    spilled_chunks = 1;
+                }
+                kicked_buf[n_kicked++] = j;
+            }
+        }
+        if(!spilled_chunks)
+        {
+            if(n_kicked > 0) {gizmo_motion_bound_raise(kicked_buf, n_kicked);}
+        }
+        else
+        {
+            if(n_kicked > 0)
+            {
+                gravity_note_motion_bound(kicked_buf, n_kicked);
+                gpu_step_sidx_raise_motion_chunk(kicked_buf, n_kicked);
+            }
+            gpu_step_sidx_finish_motion_raise();
         }
     }
     return;
@@ -260,7 +350,7 @@ void mechanical_fb_calc_toplevel(void)
 {
     PRINT_STATUS("Start mechanical feedback computation...");
 
-    /* B8 GPU port: dispatch all 6 modes at once on the GPU, sharing a single
+    /* GPU port: dispatch all 6 modes at once on the GPU, sharing a single
        neighbor list across modes. See galaxy_sf/mechfb_loop.{h,cc} (runner-template
        port); the legacy galaxy_sf/mechanical_fb_gpu.cc evaluator has been deleted. */
     {
@@ -277,29 +367,36 @@ void mechanical_fb_calc_toplevel(void)
         /* Multi-rank correctness: ghost_prep is collective so all ranks must agree
          * on whether to call it. MPI_Allreduce first; if no rank has any source,
          * every rank skips the mech_fb path entirely (no allocation, no kernel). */
-        int global_num_active = num_active;
-        MPI_Allreduce(&num_active, &global_num_active, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-        if(global_num_active == 0) { return; }
+        int any_local = (num_active > 0) ? 1 : 0, any_active = 0;
+        MPI_Allreduce(&any_local, &any_active, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(!any_active) { return; }
 
-        LocalGasMechFBInfoTemp = mechfb_alloc_local_gas_delta(N_gas);
-        N_Gas_Couplings_ThisTask = 0;
-        mechfb_zero_local_gas_delta(LocalGasMechFBInfoTemp, N_gas);
+        /* persistent grow-only buffer: no per-step alloc or O(N_gas) zero. The
+         * buffer is all-zero at entry by the drain-zero invariant below.
+         * Kept AFTER the active-count reduce above so a globally quiet step
+         * never allocates it. If any rank could not obtain it, every rank must
+         * skip together: peers deposit into this buffer through the feedback
+         * exchange, so one rank cannot bow out alone. The failing rank has
+         * already asked for the stop, naming the buffer. */
+        LocalGasMechFBInfoTemp = mechfb_get_persistent_gas_delta(N_gas);
+        int deposit_buffer_missing = (LocalGasMechFBInfoTemp == NULL) ? 1 : 0, any_missing = 0;
+        MPI_Allreduce(&deposit_buffer_missing, &any_missing, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        if(any_missing) { return; }
         int *nl_active = (int *) mymalloc("mechfb_nl_active",
             (num_active > 0 ? num_active : 1) * sizeof(int));
         {int aa = 0; for(int ii : ActiveParticleList) {
             if(addFB_evaluate_active_check(ii, -2)) nl_active[aa++] = ii;
         }}
-        int n_coup_gpu = 0;
         mechfb_run_iterative(nl_active, num_active,
-                              LocalGasMechFBInfoTemp, N_gas, &n_coup_gpu);
-        N_Gas_Couplings_ThisTask = n_coup_gpu;
+                              LocalGasMechFBInfoTemp, N_gas);
         myfree(nl_active);
     }
 
 
 
     verify_and_assign_local_mechfb_integrals();
-    mechfb_free_local_gas_delta(LocalGasMechFBInfoTemp); /* free the structure (SharedSpace) */
+    /* persistent buffer: NOT freed -- reused across steps, kept all-zero by the
+     * drain-zero in verify_and_assign_local_mechfb_integrals. */
 }
 
 

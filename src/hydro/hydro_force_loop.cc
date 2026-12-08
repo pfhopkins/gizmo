@@ -1,16 +1,17 @@
 /* hydro/hydro_force_loop.cc — host hooks + toplevel for HydroForceSpec.
  *
- * Closes the Wave 5 hydro corridor: ports the legacy GPU walker
- * hydro_evaluate_gpu (hydro/density_gpu.cc:106-481, still alive for
- * core/transport_subcycle.cc) to the runner Spec contract, plus rewrites
- * the toplevel hydro_force() (formerly hydro/hydro_toplevel.cc:710-787)
- * to dispatch via run_neighbor_loop<HydroForceSpec>.
+ * Ports the legacy GPU walker hydro_evaluate_gpu (hydro/density_gpu.cc,
+ * still alive for core/transport_subcycle.cc) to the runner Spec contract,
+ * plus rewrites the toplevel hydro_force() (formerly in
+ * hydro/hydro_toplevel.cc) to dispatch via run_neighbor_loop<HydroForceSpec>.
+ * Final consumer of the hydro corridor's shared symmetric gas topology
+ * (see hydro_corridor.h).
  *
  * Owns:
  *   - GHOST_WRITEBACK_BUNDLE(hydro_force) manifest (PARTICLE_MAX(wakeup) +
  *     MFV GAS_ADD(dMass))
  *   - DeviceContext extension lifecycle (UVM int[TIMEBINS] for
- *     TimeBinActive, UVM int for need_wakeup, oracle_dry_run)
+ *     TimeBinActive, UVM int for need_wakeup)
  *   - Ghost lifecycle (ghost_writeback_begin pre-zeros ghost-region
  *     wakeup + MFV dMass before bundle snapshot; ghost_writeback_end
  *     calls bundle's reverse-comm; ghost_write_detector_begin/end forward
@@ -18,8 +19,7 @@
  *   - apply_active_writeback (the body from the retired out2particle_hydra
  *     in hydro/hydro_toplevel.cc:115-295, with the MaxSignalVel floor
  *     restored via fmax(out->MaxSignalVel, effective_soundspeed()))
- *   - merge_accum + compare_accum (field-wise per #ifdef, mirroring
- *     gradients commit 7 pattern)
+ *   - merge_accum (field-wise per #ifdef, mirroring the GradientsSpec pattern)
  *   - hydro_force() toplevel
  *
  * Written by Philip F. Hopkins (phopkins@caltech.edu) for GIZMO. */
@@ -34,7 +34,6 @@
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
-#include "../core/step_phases.h"
 #include "../system/gpu_particles_arena.h"
 #include "../mesh/kernel.h"                   /* MUST precede hydro_force_loop.h
                                                 * — kernel.h has no include guards */
@@ -84,28 +83,35 @@ GHOST_WRITEBACK_BUNDLE_END(hydro_force)
  *
  * populate_device_context: allocate UVM TimeBinActive_uvm[TIMEBINS] + the
  *   single-int need_wakeup_uvm; copy host TimeBinActive[] into the UVM
- *   array; init need_wakeup to 0; oracle_dry_run = false.
+ *   array; init need_wakeup to 0.
  *
  * cleanup_device_context: OR the device-set wakeup flag into the global
  *   NeedToWakeupParticles_local (the AGS pattern — call-level event
  *   propagation lives here, not in apply_active_writeback or the
  *   toplevel caller). Free both UVM allocations.
- *
- * set_oracle_brute_pass: flip oracle_dry_run for the brute oracle pass; the
- *   pair_kernel reads this through ActiveData and gates `allow_j_writes`
- *   in hydro_accumulate_neighbor (commit 8a). Brute pass also sees
- *   need_wakeup_ptr = nullptr via the ternary in load_active so no spurious
- *   wakeup events accumulate from the diagnostic pass.
  * ========================================================================== */
 
 void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
                                               DeviceContext& ctx)
 {
-    ctx.TimeBinActive_uvm = (int *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(TIMEBINS * sizeof(int));
+    /* All owned pointers null before the first request, so a failure part-way
+     * leaves nothing indeterminate for cleanup_device_context to release. */
+    ctx.TimeBinActive_uvm = NULL; ctx.need_wakeup_uvm = NULL;
+#if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
+    ctx.ismdc_uvm = nullptr;
+#endif
+    ctx.wakeup_dirty_base = WakeupDirty;   /* global UVM sidecar base; kernel marks WakeupDirty[j] on wakeup */
+    ctx.TimeBinActive_uvm = (int *) gizmo_gpu_alloc_shared(TIMEBINS * sizeof(int), NULL);
+    ctx.need_wakeup_uvm = (int *) gizmo_gpu_alloc_shared(sizeof(int), NULL);
+    if(!ctx.TimeBinActive_uvm || !ctx.need_wakeup_uvm) {
+        ctx.populate_failed = 1;
+        gizmo_request_controlled_stop(7722,
+            "hydro forces: could not stage the timebin table; the forces are not computed",
+            __FILE__, __LINE__, __FUNCTION__);
+        return;
+    }
     for(int k = 0; k < TIMEBINS; k++) { ctx.TimeBinActive_uvm[k] = TimeBinActive[k]; }
-    ctx.need_wakeup_uvm = (int *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(sizeof(int));
     *ctx.need_wakeup_uvm = 0;
-    ctx.oracle_dry_run = false;
 
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
     /* Host-precompute per-active ISMDustChem passive-scalar diffusion values.
@@ -124,12 +130,20 @@ void HydroForceSpec::populate_device_context(const neighbor_loop_args& args,
                         ii, ISMDUSTCHEM_SPECIES_OFFSET_IN_METALLICITY + ki, 0, CellP);
             }
         }
-        ctx.ismdc_uvm = (double *) Kokkos::kokkos_malloc<GIZMO_KOKKOS_SHARED_SPACE>(
-            (size_t)args.num_active * n_ismdc * sizeof(double));
-        memcpy(ctx.ismdc_uvm, ismdc_host, (size_t)args.num_active * n_ismdc * sizeof(double));
+        const size_t ismdc_bytes = (size_t)args.num_active * n_ismdc * sizeof(double);
+        ctx.ismdc_uvm = (double *) gizmo_gpu_alloc_shared(ismdc_bytes, NULL);
+        if(ctx.ismdc_uvm) { memcpy(ctx.ismdc_uvm, ismdc_host, ismdc_bytes); }
         delete[] ismdc_host;
-    } else {
-        ctx.ismdc_uvm = nullptr;
+        if(!ctx.ismdc_uvm) {
+            ctx.populate_failed = 1;
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "hydro forces: could not stage the dust-chemistry diffusion species "
+                     "(%.1f MB) for %d active cells; the forces are not computed",
+                     (double) ismdc_bytes / (1024.0 * 1024.0), args.num_active);
+            gizmo_request_controlled_stop(7722, msg, __FILE__, __LINE__, __FUNCTION__);
+            return;
+        }
     }
 #endif
 }
@@ -138,10 +152,7 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
                                              DeviceContext& ctx)
 {
 #if defined(GALSF_ISMDUSTCHEM_MODEL) && (defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME)))
-    /* Only the owning ctx frees ismdc_uvm. Oracle shallow-copy contexts
-     * (run_mode_b_local_with_oracle) share this pointer read-only and MUST
-     * NOT free it; the runner constructs them without invoking
-     * cleanup_device_context, so this branch is safe. */
+    /* Allocated by populate_device_context on this same ctx; freed here. */
     if(ctx.ismdc_uvm) {
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.ismdc_uvm);
         ctx.ismdc_uvm = nullptr;
@@ -156,11 +167,6 @@ void HydroForceSpec::cleanup_device_context(const neighbor_loop_args& /*args*/,
         Kokkos::kokkos_free<GIZMO_KOKKOS_SHARED_SPACE>(ctx.TimeBinActive_uvm);
         ctx.TimeBinActive_uvm = nullptr;
     }
-}
-
-void HydroForceSpec::set_oracle_brute_pass(DeviceContext& ctx, bool on)
-{
-    ctx.oracle_dry_run = on;
 }
 
 /* ============================================================================
@@ -231,8 +237,10 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #if defined(MAGNETIC) && defined(MHD_BATTERY_MECHANISMS)
     {
         Vec3<double> dBdt_battery_total = {};
-        const double dBdt_phys_to_code =
-            UNIT_TIME_IN_CGS / All.UnitMagneticField_in_gauss / DMAX(All.cf_a2inv, MIN_REAL_NUMBER);
+        /* The battery EMFs are built in physical cgs, and everything added to DtB is a physical
+           d(B*V)/dt, so only the unit system is converted here: the comoving factors are applied
+           once, on the field and the volume together, where the contribution is accumulated. */
+        const double dBdt_phys_to_code = UNIT_TIME_IN_CGS / UNIT_B_IN_GAUSS;
 #if (MHD_BATTERY_MECHANISMS & 1)
         {
             const double n_e_cgs = CellP[i].n_e();
@@ -264,7 +272,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
             dBdt_battery_total += dBdt_T2_phys_cgs * dBdt_phys_to_code;
         }
 #endif
-        const double dt_code   = get_particle_timestep_in_physical(i);
+        const double dt_code   = get_particle_timestep_in_physical(i, P);
         const double V_code    = P[i].Mass / DMAX(CellP[i].Density, MIN_REAL_NUMBER);
         const Vec3<double> B_phys_codeunits = CellP[i].Bfield() * All.cf_a2inv;
         const Vec3<double> dB_step          = dBdt_battery_total * dt_code;
@@ -280,12 +288,22 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
             const double scale = allowed / dEmag_cell;
             dBdt_battery_total *= scale;
         }
-        out->DtB += dBdt_battery_total;
+        /* The field rate the battery is imposing, kept for the timestep criterion. Recorded
+           after the energy limiter above has had its say, so it describes what is actually
+           applied, and before the volume factor, since the criterion compares it against the
+           field itself rather than against the volume-integrated quantity. */
+        CellP[i].DtB_battery_magnitude = (MyFloat) sqrt(dBdt_battery_total.norm_sq());
+        /* V_code is a comoving volume; the physical one the flux convention wants is larger by
+           a^3, which is what dividing by cf_a3inv supplies. The rate above is already physical. */
+        out->DtB += dBdt_battery_total * (V_code / DMAX(All.cf_a3inv, MIN_REAL_NUMBER));
     }
 #endif
 
     CellP[i].HydroAccel       += out->Acc;
     CellP[i].DtInternalEnergy += out->DtInternalEnergy;
+#ifdef GENERAL_RELATIVITY
+    CellP[i].DtVolume += out->DtVolume;
+#endif
 #if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
     CellP[i].DtInternalEnergy_FromConduction += out->DtInternalEnergy_FromConduction;
 #endif
@@ -307,11 +325,21 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
     if(CellP[i].MaxKineticEnergyNgb < out->MaxKineticEnergyNgb) { CellP[i].MaxKineticEnergyNgb = out->MaxKineticEnergyNgb; }
 #endif
+#if defined(EOS_ELASTIC) && defined(EOS_TYPES_DEFAULTGAS_AND_SOLIDS)
+    if(out->ElasticImpedanceNeighbour) { CellP[i].ElasticImpedanceNeighbour = 1; }
+#endif
+#ifdef EOS_ELASTIC
+    {
+        double face_signal_sum = out->ElasticFaceSignalSum;
+        if(!(face_signal_sum >= 0) || !isfinite(face_signal_sum)) {PRINT_WARNING("cell ID %llu: invalid face signal-speed sum %g for the finite-volume step limit", (unsigned long long) P[i].ID, face_signal_sum); endrun(1158);}
+        CellP[i].ElasticFiniteVolumeTimestep = (face_signal_sum > 0) ? P[i].Mass / CellP[i].Density * All.cf_atime*All.cf_atime*All.cf_atime / face_signal_sum : 0;
+    }
+#endif
 #if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
     for(k = 0; k < NUM_METAL_SPECIES; k++) { CellP[i].Dyield[k] += out->Dyield[k]; }
 #endif
 #ifdef CHIMES_TURB_DIFF_IONS
-    for(k = 0; k < ChimesGlobalVars.totalNumberOfSpecies; k++) {
+    for(k = 0; k < All.ChimesNumSpecies; k++) {
         CellP[i].ChimesNIons[k] = DMAX(CellP[i].ChimesNIons[k] + out->ChimesIonsYield[k],
                                        0.5 * CellP[i].ChimesNIons[k]);
     }
@@ -320,7 +348,7 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
 #if defined(RT_EVOLVE_ENERGY)
     for(k = 0; k < N_RT_FREQ_BINS; k++) { CellP[i].Dt_Rad_E_gamma[k] += out->Dt_Rad_E_gamma[k]; }
 #endif
-#if defined(RT_EVOLVE_FLUX)
+#if defined(RT_EVOLVE_FLUX) && !defined(RT_COMPGRAD_EDDINGTON_TENSOR)
     for(k = 0; k < N_RT_FREQ_BINS; k++) { CellP[i].Dt_Rad_Flux[k] += out->Dt_Rad_Flux[k]; }
 #endif
 #if defined(RT_INFRARED)
@@ -371,182 +399,15 @@ void HydroForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
  * fold composes correctly.
  * ========================================================================== */
 
-void HydroForceSpec::merge_accum(AccumData& dst, const AccumData& src)
-{
-#define MERGE_ADD_VEC3(field) do { for(int kv = 0; kv < 3; kv++) dst.field[kv] += src.field[kv]; } while(0)
-#define MERGE_ADD(field)      do { dst.field += src.field; } while(0)
-#define MERGE_MAX(field)      do { if(src.field > dst.field) dst.field = src.field; } while(0)
-
-    for(int kv = 0; kv < 3; kv++) { dst.Acc[kv] += src.Acc[kv]; }
-    MERGE_ADD(DtInternalEnergy);
-#if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
-    MERGE_ADD(DtInternalEnergy_FromConduction);
-#endif
-    MERGE_MAX(MaxSignalVel);
-#ifdef OUTPUT_SHOCK_MACH_NUMBER
-    MERGE_MAX(MaxShockMachNumber);
-#endif
-#ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
-    MERGE_MAX(MaxKineticEnergyNgb);
-#endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    MERGE_ADD(DtMass);
-    MERGE_ADD(dMass);
-    for(int kv = 0; kv < 3; kv++) { dst.GravWorkTerm[kv] += src.GravWorkTerm[kv]; }
-#endif
-#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
-    for(int k = 0; k < NUM_METAL_SPECIES; k++) { dst.Dyield[k] += src.Dyield[k]; }
-#endif
-#ifdef CHIMES_TURB_DIFF_IONS
-    for(int k = 0; k < ChimesGlobalVars.totalNumberOfSpecies; k++) { dst.ChimesIonsYield[k] += src.ChimesIonsYield[k]; }
-#endif
-#if defined(RT_SOLVER_EXPLICIT)
-#if defined(RT_EVOLVE_ENERGY)
-    for(int k = 0; k < N_RT_FREQ_BINS; k++) { dst.Dt_Rad_E_gamma[k] += src.Dt_Rad_E_gamma[k]; }
-#endif
-#if defined(RT_EVOLVE_FLUX)
-    for(int k = 0; k < N_RT_FREQ_BINS; k++) { for(int kv = 0; kv < 3; kv++) { dst.Dt_Rad_Flux[k][kv] += src.Dt_Rad_Flux[k][kv]; } }
-#endif
-#if defined(RT_INFRARED)
-    MERGE_ADD(Dt_Rad_E_gamma_T_weighted_IR);
-#endif
-#if defined(RT_EVOLVE_INTENSITIES)
-    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
-        for(int k_dir = 0; k_dir < N_RT_INTENSITY_BINS; k_dir++) { dst.Dt_Rad_Intensity[k][k_dir] += src.Dt_Rad_Intensity[k][k_dir]; }
-    }
-#endif
-#endif
-#if defined(MAGNETIC)
-    for(int kv = 0; kv < 3; kv++) { dst.Face_Area[kv] += src.Face_Area[kv]; }
-    for(int kv = 0; kv < 3; kv++) { dst.DtB[kv] += src.DtB[kv]; }
-    MERGE_ADD(divB);
-#if defined(DIVBCLEANING_DEDNER)
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    MERGE_ADD(DtPhi);
-#endif
-    for(int kv = 0; kv < 3; kv++) { dst.DtB_PhiCorr[kv] += src.DtB_PhiCorr[kv]; }
-#endif
-#endif
-#ifdef COSMIC_RAY_FLUID
-    MERGE_ADD(Face_DivVel_ForAdOps);
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
-    MERGE_ADD(DtCREgyNewInjectionFromShocks);
-#endif
-    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-        dst.DtCosmicRayEnergy[k] += src.DtCosmicRayEnergy[k];
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-        dst.DtCosmicRay_Number_in_Bin[k] += src.DtCosmicRay_Number_in_Bin[k];
-#endif
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-        for(int kAlf = 0; kAlf < 2; kAlf++) { dst.DtCosmicRayAlfvenEnergy[k][kAlf] += src.DtCosmicRayAlfvenEnergy[k][kAlf]; }
-#endif
-    }
-#endif
-
-#undef MERGE_ADD_VEC3
-#undef MERGE_ADD
-#undef MERGE_MAX
-}
 
 /* ============================================================================
- * compare_accum — oracle gate. Field-wise max-of-relative-residuals with
- * an absolute-difference floor of 1e-12 (gradients commit 7 lesson — sum-
- * to-zero cancellation fields legitimately end at ~1e-22 in some configs;
- * a pure relative residual mis-flags those as O(1) "mismatches"). Coverage
- * mirrors merge_accum exactly.
- * ========================================================================== */
-
-double HydroForceSpec::compare_accum(const AccumData& a, const AccumData& b)
-{
-    double worst = 0.0;
-    auto rel = [](double x, double y) {
-        constexpr double abs_tol = 1e-12;
-        double d = fabs(x - y);
-        if(d < abs_tol) return 0.0;
-        double m = fmax(fmax(fabs(x), fabs(y)), 1e-30);
-        return d / m;
-    };
-#define CHECK(field) do { double r = rel((double)a.field, (double)b.field); \
-                          if(r > worst) worst = r; } while(0)
-
-    for(int kv = 0; kv < 3; kv++) { CHECK(Acc[kv]); }
-    CHECK(DtInternalEnergy);
-#if defined(TWO_TEMPERATURE_PLASMA) && (TWO_TEMPERATURE_PLASMA & 4) && defined(CONDUCTION)
-    CHECK(DtInternalEnergy_FromConduction);
-#endif
-    CHECK(MaxSignalVel);
-#ifdef OUTPUT_SHOCK_MACH_NUMBER
-    CHECK(MaxShockMachNumber);
-#endif
-#ifdef ENERGY_ENTROPY_SWITCH_IS_ACTIVE
-    CHECK(MaxKineticEnergyNgb);
-#endif
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    CHECK(DtMass);
-    CHECK(dMass);
-    for(int kv = 0; kv < 3; kv++) { CHECK(GravWorkTerm[kv]); }
-#endif
-#if defined(TURB_DIFF_METALS) || (defined(METALS) && defined(HYDRO_MESHLESS_FINITE_VOLUME))
-    for(int k = 0; k < NUM_METAL_SPECIES; k++) { CHECK(Dyield[k]); }
-#endif
-#ifdef CHIMES_TURB_DIFF_IONS
-    for(int k = 0; k < ChimesGlobalVars.totalNumberOfSpecies; k++) { CHECK(ChimesIonsYield[k]); }
-#endif
-#if defined(RT_SOLVER_EXPLICIT)
-#if defined(RT_EVOLVE_ENERGY)
-    for(int k = 0; k < N_RT_FREQ_BINS; k++) { CHECK(Dt_Rad_E_gamma[k]); }
-#endif
-#if defined(RT_EVOLVE_FLUX)
-    for(int k = 0; k < N_RT_FREQ_BINS; k++) { for(int kv = 0; kv < 3; kv++) { CHECK(Dt_Rad_Flux[k][kv]); } }
-#endif
-#if defined(RT_INFRARED)
-    CHECK(Dt_Rad_E_gamma_T_weighted_IR);
-#endif
-#if defined(RT_EVOLVE_INTENSITIES)
-    for(int k = 0; k < N_RT_FREQ_BINS; k++) {
-        for(int k_dir = 0; k_dir < N_RT_INTENSITY_BINS; k_dir++) { CHECK(Dt_Rad_Intensity[k][k_dir]); }
-    }
-#endif
-#endif
-#if defined(MAGNETIC)
-    for(int kv = 0; kv < 3; kv++) { CHECK(Face_Area[kv]); }
-    for(int kv = 0; kv < 3; kv++) { CHECK(DtB[kv]); }
-    CHECK(divB);
-#if defined(DIVBCLEANING_DEDNER)
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-    CHECK(DtPhi);
-#endif
-    for(int kv = 0; kv < 3; kv++) { CHECK(DtB_PhiCorr[kv]); }
-#endif
-#endif
-#ifdef COSMIC_RAY_FLUID
-    CHECK(Face_DivVel_ForAdOps);
-#if defined(CRFLUID_INJECTION_AT_SHOCKS)
-    CHECK(DtCREgyNewInjectionFromShocks);
-#endif
-    for(int k = 0; k < N_CR_PARTICLE_BINS; k++) {
-        CHECK(DtCosmicRayEnergy[k]);
-#if defined(CRFLUID_EVOLVE_SPECTRUM)
-        CHECK(DtCosmicRay_Number_in_Bin[k]);
-#endif
-#ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-        for(int kAlf = 0; kAlf < 2; kAlf++) { CHECK(DtCosmicRayAlfvenEnergy[k][kAlf]); }
-#endif
-    }
-#endif
-
-#undef CHECK
-    return worst;
-}
-
-/* ============================================================================
- * Toplevel: hydro_force — replaces the legacy walker in the retired body
- * of hydro/hydro_toplevel.cc:710-787. Closes the hydro corridor.
+ * Toplevel: hydro_force
  *
  * Sequence:
  *   1. hydro_force_initial_operations_preloop()  (verbatim host pre-processing)
- *   2. consume corridor CSR (MODE_A NTask=1) OR reuse gizmo_sym_active_indices
- *      (built by gizmo_gradients_prep_symlist upstream in gradients toplevel)
+ *   2. corridor ghost-value refresh, then consume the corridor CSR when
+ *      published (Mode A, any rank count — see hydro_corridor.h) OR reuse
+ *      gizmo_sym_active_indices (built upstream in gradients toplevel)
  *   3. run_neighbor_loop<HydroForceSpec>(args)  (runner handles ghost
  *      lifecycle bundle + apply_active_writeback + cleanup_device_context's
  *      need_wakeup OR-into-global)
@@ -559,20 +420,235 @@ double HydroForceSpec::compare_accum(const AccumData& a, const AccumData& b)
  * walker also called these even on empty steps.
  * ========================================================================== */
 
+/* Compact ghost record for pre_hydro_force corridor refresh: carries only the
+ * fields written between the post-corridor-begin/pre_gradients sync and the
+ * hydro_force pair kernel (gradients, diffusion/viscosity/conduction/non-ideal
+ * MHD coefficients, RT kappa/flux-limiter, UV self-shielding, MaxSignalVel,
+ * wakeup). Builds with exotic post-gradient writers fall back to the full
+ * particle+cell refresh. */
+#if !defined(MHD_MODIFIED_GRADIENT) && !defined(TURB_DIFF_DYNAMIC) \
+    && !defined(HYDRO_SPH) && !defined(COSMIC_RAY_FLUID) \
+    && !defined(SOLID_OWN_VELOCITY_GRADIENT) && !defined(EOS_ELASTIC) \
+    && !defined(KERNEL_CRK_FACES) \
+    && !(defined(RADTRANSFER) && defined(GRAIN_RDI_TESTPROBLEM_LIVE_RADIATION_INJECTION)) \
+    && !(defined(HYDRO_MESHLESS_FINITE_VOLUME) && (HYDRO_FIX_MESH_MOTION == 6)) \
+    && !(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
+#define HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
+struct pre_hydro_force_ghost_payload {
+    decltype(CellP[0].Gradients) Gradients;
+    MyFloat MaxSignalVel;
+    int     wakeup;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    int     FlagForConstrainedGradients;
+    Vec3<MyDouble> Face_Area;
+#endif
+#ifdef TURB_DIFFUSION
+    MyFloat TD_DiffCoeff;
+#endif
+#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
+    MyFloat Kappa_Conduction;
+#endif
+#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
+    MyFloat Eta_ShearViscosity;
+    MyFloat Zeta_BulkViscosity;
+#endif
+#ifdef MHD_NON_IDEAL
+    MyFloat Eta_MHD_OhmicResistivity_Coeff;
+    MyFloat Eta_MHD_HallEffect_Coeff;
+    MyFloat Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    Vec3<MyFloat> NonIdealMHDFluxPred;
+#endif
+#ifdef RADTRANSFER
+    MyFloat Rad_Kappa[N_RT_FREQ_BINS];
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    MyFloat Rad_Flux_Limiter[N_RT_FREQ_BINS];
+#endif
+#ifdef RT_INFRARED
+    MyFloat Radiation_Temperature;
+    MyFloat Dust_Temperature;
+#endif
+#endif
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    MyFloat Rad_Flux_UV;
+    MyFloat Rad_Flux_EUV;
+#endif
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+    Vec3<MyFloat> GradRho;
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+    MyFloat AGS_zeta;
+#endif
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+    Vec3<MyFloat> Vorticity;
+#endif
+#ifdef SPH_TP12_ARTIFICIAL_RESISTIVITY
+    MyFloat Balpha;
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+    MyFloat Density_Relative_Maximum_in_Kernel;
+#endif
+};
+
+static void pre_hydro_force_ghost_pack(int index, char *dst)
+{
+    struct pre_hydro_force_ghost_payload p;
+    if(P[index].Type != 0 || index >= N_gas) {
+        memset(&p, 0, sizeof(p));
+    } else {
+        p.Gradients    = CellP[index].Gradients;
+        p.MaxSignalVel = CellP[index].MaxSignalVel;
+        p.wakeup       = P[index].wakeup;
+#ifdef MHD_CONSTRAINED_GRADIENT
+        p.FlagForConstrainedGradients = CellP[index].FlagForConstrainedGradients;
+        p.Face_Area = CellP[index].Face_Area;
+#endif
+#ifdef TURB_DIFFUSION
+        p.TD_DiffCoeff = CellP[index].TD_DiffCoeff;
+#endif
+#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
+        p.Kappa_Conduction = CellP[index].Kappa_Conduction;
+#endif
+#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
+        p.Eta_ShearViscosity = CellP[index].Eta_ShearViscosity;
+        p.Zeta_BulkViscosity = CellP[index].Zeta_BulkViscosity;
+#endif
+#ifdef MHD_NON_IDEAL
+        p.Eta_MHD_OhmicResistivity_Coeff   = CellP[index].Eta_MHD_OhmicResistivity_Coeff;
+        p.Eta_MHD_HallEffect_Coeff         = CellP[index].Eta_MHD_HallEffect_Coeff;
+        p.Eta_MHD_AmbiPolarDiffusion_Coeff = CellP[index].Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+        p.NonIdealMHDFluxPred = CellP[index].NonIdealMHDFluxPred;
+#endif
+#ifdef RADTRANSFER
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Kappa[kf] = CellP[index].Rad_Kappa[kf]; }
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+        for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { p.Rad_Flux_Limiter[kf] = CellP[index].Rad_Flux_Limiter[kf]; }
+#endif
+#ifdef RT_INFRARED
+        p.Radiation_Temperature = CellP[index].Radiation_Temperature;
+        p.Dust_Temperature      = CellP[index].Dust_Temperature;
+#endif
+#endif
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+        p.Rad_Flux_UV  = CellP[index].Rad_Flux_UV;
+        p.Rad_Flux_EUV = CellP[index].Rad_Flux_EUV;
+#endif
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+        p.GradRho = P[index].GradRho;
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+        p.AGS_zeta = P[index].AGS_zeta;
+#endif
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+        p.Vorticity = CellP[index].Vorticity;
+#endif
+#ifdef SPH_TP12_ARTIFICIAL_RESISTIVITY
+        p.Balpha = CellP[index].Balpha;
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+        p.Density_Relative_Maximum_in_Kernel = CellP[index].Density_Relative_Maximum_in_Kernel;
+#endif
+    }
+    memcpy(dst, &p, sizeof(p));
+}
+
+static void pre_hydro_force_ghost_unpack(int index, const char *src)
+{
+    if(P[index].Type != 0) { return; }
+    struct pre_hydro_force_ghost_payload p;
+    memcpy(&p, src, sizeof(p));
+    CellP[index].Gradients    = p.Gradients;
+    CellP[index].MaxSignalVel = p.MaxSignalVel;
+    P[index].wakeup           = p.wakeup;
+#ifdef MHD_CONSTRAINED_GRADIENT
+    CellP[index].FlagForConstrainedGradients = p.FlagForConstrainedGradients;
+    CellP[index].Face_Area = p.Face_Area;
+#endif
+#ifdef TURB_DIFFUSION
+    CellP[index].TD_DiffCoeff = p.TD_DiffCoeff;
+#endif
+#if defined(CONDUCTION) || defined(TURB_DIFF_ENERGY)
+    CellP[index].Kappa_Conduction = p.Kappa_Conduction;
+#endif
+#if defined(VISCOSITY) || defined(TURB_DIFF_VELOCITY)
+    CellP[index].Eta_ShearViscosity = p.Eta_ShearViscosity;
+    CellP[index].Zeta_BulkViscosity = p.Zeta_BulkViscosity;
+#endif
+#ifdef MHD_NON_IDEAL
+    CellP[index].Eta_MHD_OhmicResistivity_Coeff   = p.Eta_MHD_OhmicResistivity_Coeff;
+    CellP[index].Eta_MHD_HallEffect_Coeff         = p.Eta_MHD_HallEffect_Coeff;
+    CellP[index].Eta_MHD_AmbiPolarDiffusion_Coeff = p.Eta_MHD_AmbiPolarDiffusion_Coeff;
+#endif
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+    CellP[index].NonIdealMHDFluxPred = p.NonIdealMHDFluxPred;
+#endif
+#ifdef RADTRANSFER
+    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Kappa[kf] = p.Rad_Kappa[kf]; }
+#if defined(RT_FLUXLIMITER) && defined(RT_COMPGRAD_EDDINGTON_TENSOR)
+    for(int kf = 0; kf < N_RT_FREQ_BINS; kf++) { CellP[index].Rad_Flux_Limiter[kf] = p.Rad_Flux_Limiter[kf]; }
+#endif
+#ifdef RT_INFRARED
+    CellP[index].Radiation_Temperature = p.Radiation_Temperature;
+    CellP[index].Dust_Temperature      = p.Dust_Temperature;
+#endif
+#endif
+#if defined(COOLING) && defined(GALSF_FB_FIRE_RT_LONGRANGE)
+    CellP[index].Rad_Flux_UV  = p.Rad_Flux_UV;
+    CellP[index].Rad_Flux_EUV = p.Rad_Flux_EUV;
+#endif
+#ifdef DO_DENSITY_AROUND_NONGAS_PARTICLES
+    P[index].GradRho = p.GradRho;
+#endif
+#if defined(ADAPTIVE_GRAVSOFT_FORGAS) || (ADAPTIVE_GRAVSOFT_FORALL & 1)
+    P[index].AGS_zeta = p.AGS_zeta;
+#endif
+#if defined(TURB_DRIVING) || defined(OUTPUT_VORTICITY)
+    CellP[index].Vorticity = p.Vorticity;
+#endif
+#ifdef SPH_TP12_ARTIFICIAL_RESISTIVITY
+    CellP[index].Balpha = p.Balpha;
+#endif
+#if (SINGLE_STAR_SINK_FORMATION & 4)
+    CellP[index].Density_Relative_Maximum_in_Kernel = p.Density_Relative_Maximum_in_Kernel;
+#endif
+}
+#endif /* compact pre_hydro_force guard */
+
 void hydro_force(void)
 {
-    CPU_Step[CPU_MISC] += measure_time();
+    cpu_charge(CPU_MISC, measure_time());
     double t00_truestart = my_second();
     double t_preloop_start = my_second();
     hydro_force_initial_operations_preloop();
     double t_preloop = timediff(t_preloop_start, my_second());
     (void)t_preloop;
 
+    /* Corridor ghost refresh FIRST, view fetch AFTER: owner-side values
+     * changed since the last corridor refresh (gradients results, MG
+     * gradient correction, dynamic-diffusion calc), and intervening loops'
+     * own runner import+cleanup may have torn the corridor pool down — the
+     * refresh re-imports and republishes the CSR view, so a fetch before it
+     * would be stale. No-op on Mode B / unpublished corridor. */
+#ifdef HYDRO_CORRIDOR_COMPACT_PRE_HYDRO_REFRESH
+    {
+        static const struct ghost_compact_record pre_hydro_rec = {
+            sizeof(struct pre_hydro_force_ghost_payload),
+            pre_hydro_force_ghost_pack,
+            pre_hydro_force_ghost_unpack
+        };
+        gizmo_hydro_corridor_refresh_ghost_values_compact("pre_hydro_force", &pre_hydro_rec);
+    }
+#else
+    gizmo_hydro_corridor_refresh_ghost_values("pre_hydro_force");
+#endif
     const nlr_external_csr        *corridor_csr  = gizmo_hydro_corridor_external_csr();
     const GizmoHydroCorridorMode   corridor_mode = gizmo_hydro_corridor_get_mode();
 
     const bool nothing_to_do =
-        (corridor_csr == nullptr) && (gizmo_sym_num_active_global <= 0);
+        (corridor_csr == nullptr) && (!gizmo_sym_any_active_global);
 
     if(!nothing_to_do) {
         neighbor_loop_args args = nlr_default_args();
@@ -582,11 +658,18 @@ void hydro_force(void)
             args.external_csr      = corridor_csr;
             args.dispatch_override = NlrForceMode::A;
         } else {
+            /* Mode B (request-driven, no corridor CSR): corridor-built
+             * active list. Mode A always publishes a view when there is
+             * active gas; reaching here in Mode A is a corridor sequencing
+             * bug — fail loudly, never quietly rebuild (dual path retired). */
+            if(corridor_mode == GizmoHydroCorridorMode::MODE_A) {
+                printf("FATAL: hydro_force in Mode A with active gas but no published corridor CSR on task %d.\n", ThisTask);
+                fflush(stdout);
+                endrun(7317);
+            }
             args.active_list = gizmo_sym_active_indices;
             args.num_active  = gizmo_sym_num_active;
-            if(corridor_mode == GizmoHydroCorridorMode::MODE_A) {
-                args.dispatch_override = NlrForceMode::A;
-            } else if(corridor_mode == GizmoHydroCorridorMode::MODE_B) {
+            if(corridor_mode == GizmoHydroCorridorMode::MODE_B) {
                 args.dispatch_override = NlrForceMode::B;
             }
         }
@@ -598,8 +681,8 @@ void hydro_force(void)
     double t_postloop = timediff(t_postloop_start, my_second());
     (void)t_postloop;
 
-    double t1 = WallclockTime = my_second();
-    (void)t1; (void)t00_truestart;
-
     gizmo_hydro_cleanup_symlist_and_ghosts();
+
+    double t1 = my_second(); cpu_chain_sync(t1);
+    (void)t1; (void)t00_truestart;
 }

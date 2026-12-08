@@ -67,8 +67,8 @@ static void subfind_modern_select_neighbors(const group_search_import_pool_t &po
       int j = nl.neighbors[n];
       if(j < 0 || j >= (int)pool.particles.size())
         {
-          printf("modern SUBFIND neighbor list returned invalid neighbor index=%d pool_size=%d row=%d offset=%d/%d task=%d\n",
-                 j, (int)pool.particles.size(), list_pos, n, nl.offsets[list_pos + 1], ThisTask);
+          printf("modern SUBFIND neighbor list returned invalid neighbor index=%d pool_size=%d row=%d offset=%d/%lld task=%d\n",
+                 j, (int)pool.particles.size(), list_pos, n, (long long)nl.offsets[list_pos + 1], ThisTask);
           fflush(stdout);
           endrun(990509);
           continue;	/* invalid neighbor index: skip it (avoids out-of-bounds pool access); drains downstream */
@@ -318,9 +318,12 @@ void subfind_find_nearesttwo_modern(void)
           if(pj.Mass <= 0) continue;
           if(!((1 << pj.Type) & FOF_PRIMARY_LINK_TYPES)) continue;
           if(pj.GrNr != GrNr) continue;
-          if(pj.ID == P[i].ID) continue;
           if(pj.u.DM_Density <= P[i].u.DM_Density) continue;
           double r2 = group_search_distance2_particles(pool.particles[i], pj);
+          /* Identity is a separation of zero, not a matching identifier: IDs are not unique (every
+           * spawned wind cell shares one, and an input can hold duplicates), so excluding on the ID
+           * discarded genuine distinct neighbours that happened to share it. */
+          if(!(r2 > 0)) continue;
           if(r2 >= h2) continue;
 
           int slot = -1;

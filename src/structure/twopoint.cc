@@ -6,6 +6,7 @@
 
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
+#include "../declarations/gpu_rng.h"
 
 #if defined(OUTPUT_TWOPOINT_ENABLED)
 #include <vector>
@@ -60,8 +61,7 @@ void twopoint(void)
     scaled_frac = FRACTION_TP * 1.0e7 / All.TotNumPart; logR0 = log(R0); binfac = BINS_TP / (log(R1) - log(R0));
     for(i = 0; i < BINS_TP; i++) {Count[i] = 0; CountSpheres[i] = 0;}
 
-    gizmo_rng_t saved_rng = random_generator;
-    gizmo_rng_init(&random_generator, (uint64_t)P[0].ID + (uint64_t)ThisTask);
+    static constexpr uint64_t SAMPLE_CENTRE_RNG_SALT = gizmo_loop_rng_salt("twopoint_sample_centre"); /* which particles are sample centres: keyed on each particle, so independent of the decomposition */
     /* Modern path: prebuilt CSR NL, per-source rs, all-types search pool.
      *
      * INTERIM IMPLEMENTATION: drops the legacy tree-mass-aggregation
@@ -72,22 +72,22 @@ void twopoint(void)
      * The modern symmetric NL walks individual pair lists with no node-level
      * aggregation; correct but much slower at large radii.
      *
-     * FUTURE PROPER PORT: this routine should NOT use the normal symmetric
-     * NL infrastructure at all. Two-point correlation is fundamentally an
-     * "all-against-all long-range" problem with binned distance accumulators
-     * — exactly what the gravity tree already supports. The proper port
-     * walks the modern GRAVITY TREE (Nodes_base / SoA in gravity/forcetree.cc)
-     * with a custom op that, instead of accumulating gravitational potential
-     * via mass moments, accumulates BINNED PAIR COUNT via node->mass for
-     * nodes that fall cleanly within a single radial bin. The walk pattern
-     * is identical to gravtree; only the accumulated quantity differs.
-     * That port preserves the O(N log N) scaling at large radii.
+     * PROPER PORT (not yet done): this routine should NOT use the normal
+     * symmetric NL infrastructure at all. Two-point correlation is
+     * fundamentally an "all-against-all long-range" problem with binned
+     * distance accumulators — exactly what the gravity tree already
+     * supports. The proper port walks the modern GRAVITY TREE (Nodes_base /
+     * SoA in gravity/forcetree.cc) with a custom op that, instead of
+     * accumulating gravitational potential via mass moments, accumulates
+     * BINNED PAIR COUNT via node->mass for nodes that fall cleanly within a
+     * single radial bin. The walk pattern is identical to gravtree; only the
+     * accumulated quantity differs. That port preserves the O(N log N)
+     * scaling at large radii.
      *
-     * The user signed off on shipping the interim NL-based implementation
-     * because OUTPUT_TWOPOINT_ENABLED runs ~1x per 1e4-1e5 timesteps, so the
-     * O(N) per-pair cost is tolerable for now. The proper gravity-tree port
-     * is needed before any production run with TotNumPart > ~1e8 enables this
-     * module.
+     * The interim NL-based implementation is acceptable because
+     * OUTPUT_TWOPOINT_ENABLED runs ~1x per 1e4-1e5 timesteps, so the O(N)
+     * per-pair cost is tolerable. The gravity-tree port is needed before any
+     * production run with TotNumPart > ~1e8 enables this module.
      *
      * Pair-counting in the interim implementation is global with no
      * double-count: each pair (i, j) is counted once on the rank that owns i
@@ -101,8 +101,8 @@ void twopoint(void)
         active_radii.reserve(NumPart);
 
         for(i = 0; i < NumPart; i++) {
-            if(gizmo_rng_uniform(&random_generator) < scaled_frac) {
-                p = gizmo_rng_uniform(&random_generator);
+            if(particle_random_number(i, SAMPLE_CENTRE_RNG_SALT, (uint64_t)All.Ti_Current, 0) < scaled_frac) {
+                p = particle_random_number(i, SAMPLE_CENTRE_RNG_SALT, (uint64_t)All.Ti_Current, 1);
                 rs = pow(pow(R0, ALPHA) + p * (pow(R1, ALPHA) - pow(R0, ALPHA)), 1 / ALPHA);
                 bin = (int) ((log(rs) - logR0) * binfac);
                 rs = exp((bin + 1) / binfac + logR0);
@@ -113,14 +113,14 @@ void twopoint(void)
         }
 
         int num_src = (int)active_idx.size();
-        int num_src_global = 0;
-        MPI_Allreduce(&num_src, &num_src_global, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        int any_src_local = (num_src > 0) ? 1 : 0, any_src = 0;
+        MPI_Allreduce(&any_src_local, &any_src, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
         gpu_neighbor_list_t gnl = {};
         std::vector<int> gnl_neighbors_host;
         int local_count = ghost_get_num_local();
         if(local_count <= 0) local_count = NumPart;
         int ghost_imported = 0;
-        if(num_src_global > 0) {
+        if(any_src) {
             int need_import_local = (ghost_get_num_ghosts() <= 0) ? 1 : 0;
             int need_import = 0;
             MPI_Allreduce(&need_import_local, &need_import, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
@@ -170,13 +170,12 @@ void twopoint(void)
             }
         }
 
-        if(num_src_global > 0) {
-            gpu_ngb_list_free(&gnl, NULL);
+        if(any_src) {
+            gpu_ngb_list_free(&gnl);
             gpu_particles_arena_invalidate();
         }
         if(ghost_imported) ghost_exchange_cleanup();
     }
-    random_generator = saved_rng;
 
     /* Now compute the actual correlation function */
     countbuf = (long long int *) mymalloc("countbuf", NTask * BINS_TP * sizeof(long long));

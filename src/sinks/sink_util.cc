@@ -10,6 +10,10 @@
 #include "../declarations/allvars.h"
 #include "../core/proto.h"
 #include "../system/gpu_particles_arena.h"
+#include "../mesh/kernel.h"
+#define GRAVTREE_SOURCE_HOST_OWNER_TU  /* expose the source-helper core bodies (host-inline) for the wrappers below */
+#include "sink_functions.h"
+#undef GRAVTREE_SOURCE_HOST_OWNER_TU
 
 /*! \file sink_util.c
  *  \brief util routines for memory (de)allocation and array setting for sink particles
@@ -37,15 +41,11 @@ void sink_start(void)
         }
     }
 
-    /* allocate the sink temp struct */
-    if(N_active_loc_Sink>0)
-    {
-        SinkTempInfo = (struct sink_temp_particle_data *) mymalloc("SinkTempInfo", N_active_loc_Sink * sizeof(struct sink_temp_particle_data));
-    } else {
-        SinkTempInfo = (struct sink_temp_particle_data *) mymalloc("SinkTempInfo", 1 * sizeof(struct sink_temp_particle_data));
-    }
+    /* allocate the sink temp struct, plus one spare row past the active ones: sink_tempinfo_index() routes a sink
+       holding a stale index there, so no active sink's row is touched before the run stops */
+    SinkTempInfo = (struct sink_temp_particle_data *) mymalloc("SinkTempInfo", (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data));
 
-    memset( &SinkTempInfo[0], 0, N_active_loc_Sink * sizeof(struct sink_temp_particle_data) );
+    memset( &SinkTempInfo[0], 0, (N_active_loc_Sink+1) * sizeof(struct sink_temp_particle_data) );
 
     Nbh=0;
     for (int i : ActiveParticleList)
@@ -65,6 +65,25 @@ void sink_start(void)
      }
      */
 
+}
+
+/* P[i].IndexMapToTempStruc, checked against this step's SinkTempInfo. sink_start() assigns the index only to
+   sinks passing sink_isactive(); a consumer that selects sinks by any other predicate can hold an index left
+   over from an earlier step, which points past the end of SinkTempInfo or at another sink's row. Either way
+   the row's own index no longer names this sink. endrun only requests a stop and returns, so the caller is
+   then handed the spare row sink_start allocates past the active ones: its accesses stay in bounds and leave
+   every active sink's row untouched until the stop. */
+int sink_tempinfo_index(int i, const char *caller)
+{
+    int t = P[i].IndexMapToTempStruc;
+    if(t < 0 || t >= N_active_loc_Sink || SinkTempInfo[t].index != (MyIDType) i)
+    {
+        printf("%s: task %d sink slot %d (ID %llu, TimeBin %d) has IndexMapToTempStruc=%d, not its row in [0,%d): selected by a predicate other than sink_isactive()\n",
+               caller, ThisTask, i, (unsigned long long) P[i].ID, (int) P[i].TimeBin, t, N_active_loc_Sink);
+        endrun(787201);
+        return N_active_loc_Sink;
+    }
+    return t;
 }
 
 
@@ -124,46 +143,42 @@ void sink_end(void)
 }
 
 
+/* Bodies of the four accretion-luminosity helpers below live in
+ * sink_functions.h (single source for host + device); these are the host
+ * external wrappers. */
+
 /* return the eddington accretion-rate = L_edd/(epsilon_r*c*c) - for a variable radiative efficiency, this scales off of the 'canonical' value given as the constant in the parameterfile, per usual convention in the literature */
 double sink_eddington_mdot(double sink_mass)
 {
-    return (4*M_PI * GRAVITY_G_CGS * PROTONMASS_CGS / (All.SinkRadiativeEfficiency * C_LIGHT_CGS * THOMPSON_CX_CGS)) * sink_mass * UNIT_TIME_IN_CGS;
+    return sink_eddington_mdot_core(sink_mass);
 }
 
 
 /* return the bh luminosity given some accretion rate and mass (allows for non-standard models: radiatively inefficient flows, stellar sinks, etc) */
 double sink_lum_bol(double mdot, double mass, long pindex)
 {
-    double lum = evaluate_sink_radiative_efficiency(mdot,mass,pindex) * mdot * C_LIGHT_CODE*C_LIGHT_CODE; // this is automatically in -physical code units-
-#ifdef SINGLE_STAR_SINK_DYNAMICS
-    lum = calculate_individual_stellar_luminosity(mdot,mass,pindex);
-#endif
-    return All.SinkFeedbackFactor * lum;
+    return sink_lum_bol_core(mdot, mass, pindex, P);
 }
 
 
 /* return the bh radiative efficiency - allows for models with dynamical or accretion-dependent radiative efficiencies */
 double evaluate_sink_radiative_efficiency(double mdot, double mass, long pindex)
 {
-#ifdef SINK_RIAF_SUBEDDINGTON_MODEL /* simple classic model where radiative efficiency declines linearly below critical eddington ratio of order 1% eddington, and super-Eddington accretion is also radiatively inefficient  */
-    double lambda_0 = 0.01, lambda_1 = 2., lambda_eff = mdot/sink_eddington_mdot(mass), qfac = lambda_eff/lambda_0, qfac_he = lambda_eff/lambda_1;
-    return All.SinkRadiativeEfficiency * (qfac/(1.+qfac)) * (1./(1.+qfac_he));
-#endif
-    return All.SinkRadiativeEfficiency; // default to constant
+    return evaluate_sink_radiative_efficiency_core(mdot, mass, pindex);
 }
 
 
 /* return the bh cosmic ray acceleration efficiency - allows for models with dynamical or accretion-dependent cosmic ray efficiencies */
+#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+double evaluate_sink_jet_efficiency(double mdot, double mass)
+{
+    return evaluate_sink_jet_efficiency_core(mdot, mass);
+}
+#endif
+
 double evaluate_sink_cosmicray_efficiency(double mdot, double mass, long pindex)
 {
-#ifdef SINK_COSMIC_RAYS
-#ifdef SINK_RIAF_SUBEDDINGTON_MODEL /* experiment with functions here to explore more/less efficient CR injection at lower/higher eddington ratios, reflecting hard/soft-type transition */
-    /* current version with this flag scales this relative to the jet kinetic power */
-    if(mdot/sink_eddington_mdot(mass) < 0.01) {return 0.5;} else {return 0.1;} /* high-Mdot uses standard SNe kinetic power, otherwise give unity power here */
-#endif
-    return All.Sink_CosmicRay_Injection_Efficiency; // default to constant
-#endif
-    return 0;
+    return evaluate_sink_cosmicray_efficiency_core(mdot, mass, pindex);
 }
 
 
@@ -171,16 +186,19 @@ void sink_properties_loop(void) /* Note, normalize_temp_info_struct is now done 
 {
     int i, n; double dt;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) private(n, dt) if(N_active_loc_Sink >= 16)
+#pragma omp parallel for schedule(dynamic) private(n, dt) if(gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, N_active_loc_Sink))
 #endif
     for(i=0; i<N_active_loc_Sink; i++)
     {
         n = SinkTempInfo[i].index;
-        dt = get_particle_feedback_timestep_in_physical(n);
+        dt = get_particle_feedback_timestep_in_physical(n, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
         dt = P[n].dt_since_last_gas_search;
 #endif
         P[n].Sink_Mdot=0;  /* always initialize/default to zero accretion rate */
+#ifdef SINK_RIAF_SUBEDDINGTON_MODEL
+        P[n].Sink_Mdot_ROI=0;
+#endif
         set_sink_long_range_rp(i, n);
         set_sink_mdot(i, n, dt);
         set_sink_drag(i, n, dt);
@@ -199,7 +217,7 @@ int is_star_eligible_for_binary_merge_away(int j)
 {
     int merge_key = 1;
     if(P[j].ProtoStellarStage < 5) {merge_key = 0;} /* only allow mergers once the stars reach the main sequence */
-    double star_age = evaluate_stellar_age_Gyr(j) / UNIT_TIME_IN_GYR; /* stellar age */
+    double star_age = DMAX(evaluate_time_since_t_initial_in_Gyr(P[j].ProtoStellarAge), 1.e-5) / UNIT_TIME_IN_GYR; /* time since the sink formed, not since its last stage change (ZAMS) */
     if(P[j].Sink_Mass < 2.*P[j].Sink_Mdot*star_age) {merge_key = 0;} /* dont allow mergers if the star is still growing very rapidly */
     return merge_key;
 }

@@ -15,14 +15,12 @@
 #include "sfc_tiles.h"
 #include "ghost_exchange_spec.h"
 #include "ghost_writeback.h"
-
-extern void gpu_build_symmetric_neighbor_list(struct particle_data *P, int num_total,
-    int *active_indices, int num_active, neighbor_list_t *out,
-    double search_radius_factor);
+#include "../hydro/hydro_corridor.h"   /* gizmo_hydro_corridor_import_gas_ghosts */
+#include "gpu_neighbor_list.h"           /* gpu_build_symmetric_neighbor_list, gizmo_sym_neighbor_list_device */
 
 /* Forward declaration of the out-of-line host All accessor (defined in
  * core/predict.cc). Retained as a stylistic intent-tag for host-snapshot
- * reads — under 93897f62 the device-pass redirect is gated, so bare All.* in host code is also correct. */
+ * reads; bare All.* in host code is equally correct. */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -38,7 +36,6 @@ static inline double gizmo_ghost_safety_factor(void)
 {
     double f = 1.0;
 #ifdef TURB_DIFF_DYNAMIC
-    /* Codex 2026-05-12: out-of-line host accessor; see feedback_all_dev_trap_host_side.md */
     f = DMAX(f, gizmo_host_all_ptr()->TurbDynamicDiffFac);
 #endif
     return f;
@@ -57,13 +54,13 @@ static inline double gizmo_ghost_safety_factor(void)
 static inline void gizmo_density_prep_ghosts(double safety)
 {
     double t0 = my_second();
-    move_particles(gizmo_host_ti_current()); /* codex 2026-05-12 out-of-line host accessor; see feedback_all_dev_trap_host_side.md */
+    move_particles(gizmo_host_ti_current());
     double t_drift = timediff(t0, my_second());
+    cpu_charge_child(CPU_DENSMISC, t_drift);   /* charged when its span ends (see cpu_charge) */
     double t1 = my_second();
     ghost_exchange(safety);
     double t_ghost = timediff(t1, my_second());
-    CPU_Step[CPU_DENSMISC] += t_drift;
-    CPU_Step[CPU_DENSCOMM] += t_ghost;
+    cpu_charge_child(CPU_GHOSTIMPORT, t_ghost);
 }
 
 /* gizmo_request_filtered_ghost_import — drift + caller-list ghost import.
@@ -100,7 +97,7 @@ static inline void gizmo_density_prep_ghosts(double safety)
  * Mode A passes Spec::radius_policy + nlr_spec_symmetric_j_radius_scale<Spec>();
  * legacy non-runner callers explicitly pass MODE_B_RADIUS_LEGACY_KERNEL_ALLTYPES
  * + 1.0 to preserve their pre-policy behavior byte-for-byte.  Compiler enforces
- * explicit-thread at every call site (codex 2026-06-07 — no LEGACY fallback). */
+ * explicit-thread at every call site (no silent LEGACY fallback default). */
 static inline void gizmo_request_filtered_ghost_import(const char *caller_name,
                                                        int search_mode,
                                                        unsigned int supply_type_mask,
@@ -112,8 +109,9 @@ static inline void gizmo_request_filtered_ghost_import(const char *caller_name,
                                                        double j_radius_scale)
 {
     double t0 = my_second();
-    move_particles(gizmo_host_ti_current()); /* codex 2026-05-12 out-of-line host accessor; see feedback_all_dev_trap_host_side.md */
+    move_particles(gizmo_host_ti_current());
     double t_drift = timediff(t0, my_second());
+    cpu_charge_child(CPU_DENSMISC, t_drift);   /* charged when its span ends (see cpu_charge) */
 
     int alloc_n = (num_active > 0 ? num_active : 1);
     double (*qpos)[3] = (double (*)[3]) malloc((size_t)alloc_n * sizeof(double[3]));
@@ -144,8 +142,7 @@ static inline void gizmo_request_filtered_ghost_import(const char *caller_name,
     double t_ghost = timediff(t1, my_second());
     free(qh);
     free(qpos);
-    CPU_Step[CPU_DENSMISC] += t_drift;
-    CPU_Step[CPU_DENSCOMM] += t_ghost;
+    cpu_charge_child(CPU_GHOSTIMPORT, t_ghost);
 }
 
 /* gizmo_request_filtered_ghost_import_fresh — collective-safe variant.
@@ -156,8 +153,12 @@ static inline void gizmo_request_filtered_ghost_import(const char *caller_name,
  * ranks can have zero received ghosts while importer ranks have nonzero
  * ghosts, causing only some ranks to enter the collective exchange.
  *
- * Same caller restriction as the base routine: runner-migrated loops MUST
- * NOT call this directly.
+ * Same caller restriction as the base routine: loop/Spec/consumer code whose
+ * dispatch flows through run_neighbor_loop<Spec> MUST NOT call this directly —
+ * the runner is the sanctioned caller and decides, per the chosen path, whether
+ * an imported-ghost prep is needed (Mode B paths skip it entirely). The runner's
+ * Mode-A prep (neighbor_loop_runner.cc) calling this IS the intended path, not a
+ * violation of the restriction.
  */
 static inline int gizmo_request_filtered_ghost_import_fresh(const char *caller_name,
                                                            int search_mode,
@@ -178,45 +179,30 @@ static inline int gizmo_request_filtered_ghost_import_fresh(const char *caller_n
 
 /* Hydro-density variant of gizmo_density_prep_ghosts: gas-only pool, gas-only
    active gate, ONE-WAY criterion (r_ij < h_i — correct for density; symmetric
-   max(h_i, h_j) is wrong here and over-imports by orders of magnitude per
-   Phase-0 waste-ratio diagnostic). Use from hydro density iteration only. */
+   max(h_i, h_j) is wrong here and over-imports by orders of magnitude, per
+   direct waste-ratio measurement). Use from hydro density iteration only. */
 static inline void gizmo_hydro_density_prep_ghosts(double safety)
 {
     double t0 = my_second();
-    move_particles(gizmo_host_ti_current()); /* codex 2026-05-12 out-of-line host accessor; see feedback_all_dev_trap_host_side.md */
+    move_particles(gizmo_host_ti_current());
     double t_drift = timediff(t0, my_second());
+    cpu_charge_child(CPU_DENSMISC, t_drift);   /* charged when its span ends (see cpu_charge) */
     double t1 = my_second();
     ghost_exchange_hydro_oneway(safety);
     double t_ghost = timediff(t1, my_second());
-    CPU_Step[CPU_DENSMISC] += t_drift;
-    CPU_Step[CPU_DENSCOMM] += t_ghost;
-}
-
-/* Epilogue for density(): if h grew beyond the ghost pool during density
-   iteration, re-exchange with the converged hmax so subsequent neighbour
-   ops have a complete ghost set.  Internally guarded (NTask==1 returns 0).
-   ALL-TYPES — must match the prep. AGS / DM-dispersion / fuzzy-DM density
-   iterations call this and need cross-type ghosts. */
-static inline void gizmo_density_redo_ghosts_if_needed(double safety)
-{
-    if(ghost_exchange_needs_redo()) {
-        double t0 = my_second();
-        ghost_exchange_cleanup();
-        ghost_exchange(safety);
-        CPU_Step[CPU_DENSCOMM] += timediff(t0, my_second());
-    }
+    cpu_charge_child(CPU_GHOSTIMPORT, t_ghost);
 }
 
 /* Fresh broad downstream-handoff import after the runner-based density()
-   path — IMPORT ONLY, NO DRIFT. Codex 2026-05-12: the iterative runner's
+   path — IMPORT ONLY, NO DRIFT. The iterative runner's
    Mode A imports an EXACT-QUERY ghost pool sized to current iter actives+
    radii — narrower than the legacy broad hydro-oneway envelope, and
    unsuitable as the downstream pool consumed by cellcorrections /
    gradients / hydro_force. Legacy density() handled this implicitly
    because its top-of-routine prep_ghosts was already a broad pool that
-   persisted through finalize + redo_ghosts_if_needed (cleanup+import only,
-   no drift). The runner path cleans its exact-query pool at runner-return;
-   this helper then rebuilds the broad downstream pool from converged radii.
+   persisted through finalize. The runner path cleans its exact-query pool at
+   runner-return; this helper then rebuilds the broad downstream pool from
+   converged radii.
    Cleanup-first is safe even if no pool exists (ghost_exchange_cleanup
    early-returns on NumPart_before_ghost < 0).
 
@@ -236,99 +222,138 @@ static inline void gizmo_hydro_density_import_ghosts_fresh_no_drift(double safet
     ghost_exchange_cleanup();
     double t0 = my_second();
     ghost_exchange_hydro_oneway(safety);
-    CPU_Step[CPU_DENSCOMM] += timediff(t0, my_second());
+    cpu_charge_child(CPU_GHOSTIMPORT, timediff(t0, my_second()));
 }
 
-/* Hydro-typed companion to gizmo_density_redo_ghosts_if_needed: gas-only
-   pool, one-way criterion. Use from hydro density() iteration so the redo
-   matches the gas-only one-way prep (gizmo_hydro_density_prep_ghosts). */
-static inline void gizmo_hydro_density_redo_ghosts_if_needed(double safety)
-{
-    if(ghost_exchange_needs_redo()) {
-        double t0 = my_second();
-        ghost_exchange_cleanup();
-        ghost_exchange_hydro_oneway(safety);
-        CPU_Step[CPU_DENSCOMM] += timediff(t0, my_second());
-    }
-}
-
-/* Prologue for hydro_gradient_calc(): allocate the per-step active-index
-   array, refresh ghost CellP with converged density/h, and build the
-   symmetric CSR neighbor list used by gradients and hydro_force.
+/* Corridor/subcycle-INTERNAL shared-topology build (no direct consumer
+   callers: gizmo_hydro_corridor_begin owns the per-step call, the corridor
+   refresh full path rebuilds through the epilogue below, and
+   transport_subcycle_prepare_topology rebuilds after particle mutations):
+   allocate the per-step active-index array, refresh ghost CellP with
+   converged density/h, and build the symmetric CSR neighbor list used by
+   gradients and hydro_force.
 
    Multi-rank tiny-N gate: when no rank has any active gas particle, the
    ghost refresh + symlist build are pure overhead (~1-2s/step on Vista
-   2-rank). MPI_Allreduce the local active-gas count once; if global == 0,
+   2-rank). One flag reduction decides whether any rank has active gas; if none,
    skip the collective ghost_exchange and the kernel-side symlist build,
-   leaving an empty symlist that the gradient/hydro kernels fast-path on. */
-static inline void gizmo_gradients_prep_symlist(double safety, double search_fac)
-{
-    /* active-index allocation (persists across gradients + hydro) */
-    gizmo_sym_num_active = 0;
-    for(int ii : ActiveParticleList) {if(P[ii].Type == 0 && P[ii].Mass > 0) gizmo_sym_num_active++;}
-    gizmo_sym_active_indices = (int *) mymalloc("sym_active",
-        (gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(int));
-    {int aa = 0; for(int ii : ActiveParticleList) {
-        if(P[ii].Type == 0 && P[ii].Mass > 0) gizmo_sym_active_indices[aa++] = ii;}}
+   leaving an empty symlist that the gradient/hydro kernels fast-path on.
 
-    /* Global active-gas count: cached for refresh's matching skip decision.
-       Single int Allreduce is microseconds; not measurable next to the
-       O(0.1-1s) ghost_exchange we may skip. */
-    if(NTask > 1) {
-        MPI_Allreduce(&gizmo_sym_num_active, &gizmo_sym_num_active_global, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
-    } else {
-        gizmo_sym_num_active_global = gizmo_sym_num_active;
+   is_mode_b: when the corridor runs Mode B (request-driven, tiny-N), the
+   gradient/hydro walkers use ONLY the active-index list below; they never
+   read imported ghosts (Mode B walks local particles + P2P request/reply)
+   and nothing reads the shared CSR (the only CSR consumers are Mode-A
+   external_csr and transport_subcycle, and TRANSPORT_SUBCYCLE forces Mode A).
+   So on Mode B the ghost exchange + CSR build are pure dead work — skipped
+   here; only the active-index list is built. */
+static inline void gizmo_gradients_prep_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
+                                                gpu_neighbor_list_t *keep_device)   /* the list's device copy, for device consumers; or NULL */
+{
+    /* active-index allocation (persists across gradients + hydro; used by the
+       request-driven Mode B walkers as their active list) */
+    {
+        auto active_gas = [](long k) {const int ii = ActiveParticleList[k]; return P[ii].Type == 0 && P[ii].Mass > 0;};
+        GizmoOrderedSelection selection;
+        gizmo_sym_num_active = (int) selection.count((long) ActiveParticleList.size(), HOST_THREAD_BOOKKEEPING, active_gas);
+        gizmo_sym_active_indices_on_heap = 0;
+        gizmo_sym_active_indices = (int *) mymalloc("sym_active",
+            (gizmo_sym_num_active > 0 ? gizmo_sym_num_active : 1) * sizeof(int));
+        selection.fill(active_gas, [](long k, long aa) {gizmo_sym_active_indices[aa] = ActiveParticleList[k]; return 0;});
     }
 
-    /* When global active-gas count is 0, skip the collective ghost refresh
+    /* Whether any rank has active gas: decides, identically on every rank, the
+       collective ghost refresh below and refresh's matching skip. A flag, not a
+       summed count: nothing needs the magnitude, and a 32-bit sum wraps above
+       2^31 active cells. */
+    {
+        int any_local = (gizmo_sym_num_active > 0) ? 1 : 0;
+        if(NTask > 1) {
+            MPI_Allreduce(&any_local, &gizmo_sym_any_active_global, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+        } else {
+            gizmo_sym_any_active_global = any_local;
+        }
+    }
+
+    if(is_mode_b) {
+        /* Mode B imports no ghosts and reads no shared CSR — both would be dead
+           work. But it MUST still enter with no live ghost extension in NumPart:
+           dematerialize any ghosts left materialized by an earlier phase (safe
+           no-op when none). Skip ONLY the fresh ghost import + the CSR build.
+           Other per-step code (conservation sums, timestep, next-step setup)
+           iterates NumPart, so leftover ghosts here would corrupt it. */
+        ghost_exchange_cleanup();
+        return;
+    }
+
+    /* When no rank has active gas, skip the collective ghost refresh
        (otherwise pure overhead — ~1-2s/step on 2-rank tiny-N). The symlist
        build still runs with num_active=0; it allocates the size-1 backstop
        offsets/neighbors that downstream gradient_evaluate_gpu requires (a
        NULL backing buffer there causes a segfault even though pairs=0). */
-    if(gizmo_sym_num_active_global > 0 && NTask > 1) {
+    if(gizmo_sym_any_active_global && NTask > 1) {
         double t_refresh = my_second();
         ghost_exchange_cleanup();
-        ghost_exchange_hydro(safety);
+        const double t_gi_symm = my_second();
+        gizmo_hydro_corridor_import_gas_ghosts(safety); /* active gas, or all gas on an MG step */
+        /* Corridor SYMMETRIC import. Charged to its own import sub-row: leaving it
+         * in the caller's residual hid it in misc_hydro, which is where the
+         * `ghost import` row lost most of its meaning.  The charge starts after the
+         * teardown of the previous import so both corridor sites measure the same
+         * span. */
+        cpu_charge_child(CPU_GHOSTIMPORT_SYMM, timediff(t_gi_symm, my_second()));
         if(ThisTask == 0) {PRINT_STATUS("Ghost refresh before gradients (%.4f s)", timediff(t_refresh, my_second()));}
     }
 
     /* build the symmetric CSR list (max(h_i,h_j) search radius) */
     double t_sym = my_second();
-    gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac);
+    gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
+                                      keep_for_substeps, keep_device);
     if(ThisTask == 0) {PRINT_STATUS("Symmetric neighbor list: %d active, %lld pairs (%.4f s)",
                                     gizmo_sym_num_active, (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_sym, my_second()));}
 }
 
-/* Epilogue for hydro_gradient_calc(): refresh ghosts again so hydro_force
-   sees updated CellP.Gradients on both sides of each pair, and rebuild the
-   CSR (ghost indices may shift after re-exchange). Skipped when global
-   active-gas was 0 in prep — no work in either direction so no need to
-   rebuild ghosts or the symlist. The size-1 backstop symlist from prep
-   stays valid for the (no-op) hydro_force kernel. */
-static inline void gizmo_gradients_refresh_symlist(double safety, double search_fac)
+/* Corridor-INTERNAL full ghost re-import + CSR rebuild (no direct consumer
+   callers: gizmo_hydro_corridor_refresh_ghost_values owns the call as its
+   fail-closed full path and republishes the view afterwards). Refreshes
+   ghosts so downstream pairs see updated owner fields on both sides, and
+   rebuilds the CSR (ghost indices may shift after re-exchange). Skipped
+   when no rank had active gas in prep — no work in either direction. The
+   size-1 backstop symlist from prep stays valid for the (no-op) kernels. */
+static inline void gizmo_gradients_refresh_symlist(double safety, double search_fac, bool is_mode_b, int keep_for_substeps,
+                                                   gpu_neighbor_list_t *keep_device)   /* as for gizmo_gradients_prep_symlist */
 {
-    if(gizmo_sym_num_active_global == 0) return;
+    if(!gizmo_sym_any_active_global) return;
+    if(is_mode_b) {
+        /* Mode B built no CSR + no ghosts in prep; nothing to refresh. */
+        return;
+    }
     if(NTask > 1) {
         double t_refresh = my_second();
-        free_neighbor_list(&gizmo_sym_neighbor_list);
+        gizmo_sym_csr_free();
         ghost_exchange_cleanup();
-        ghost_exchange_hydro(safety);
-        gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac);
+        const double t_gi_symm = my_second();
+        gizmo_hydro_corridor_import_gas_ghosts(safety); /* active gas, or all gas on an MG step */
+        cpu_charge_child(CPU_GHOSTIMPORT_SYMM, timediff(t_gi_symm, my_second()));
+        gpu_build_symmetric_neighbor_list(P, NumPart, gizmo_sym_active_indices, gizmo_sym_num_active, &gizmo_sym_neighbor_list, search_fac,
+                                          keep_for_substeps, keep_device);
         if(ThisTask == 0) {PRINT_STATUS("Ghost refresh + CSR rebuild after gradients: %lld pairs (%.4f s)",
                                         (long long)gizmo_sym_neighbor_list.total_pairs, timediff(t_refresh, my_second()));}
     }
 }
 
 /* Epilogue for hydro_force(): free the symlist and remove ghost particles.
-   Skipped when TRANSPORT_SUBCYCLE is active — in that case the symlist and
-   ghosts stay alive for RT subcycle steps and are freed at the end of the
-   subcycle loop in run.cc. */
+   Under TRANSPORT_SUBCYCLE the list and the pool may instead be set aside for the
+   transport sub-steps (transport_subcycle_keep_topology): the pool is parked, never
+   left live, because sink accretion, wind spawning, rearrange_particle_sequence and
+   RT source injection run in between and must see only local particles. */
 static inline void gizmo_hydro_cleanup_symlist_and_ghosts(void)
 {
-#ifndef TRANSPORT_SUBCYCLE
+    gpu_ngb_list_free(&gizmo_sym_neighbor_list_device);   /* only the hydro pass's device consumers read it; the sub-steps read the host list */
+#ifdef TRANSPORT_SUBCYCLE
+    if(transport_subcycle_keep_topology()) {return;}   /* the transport sub-steps take the list and the pool over */
+#endif
     gizmo_sym_neighbor_list_free();
     ghost_exchange_cleanup();
-#endif
 }
 
 /* init.cc only: density() was called for initial h-convergence, no subsequent

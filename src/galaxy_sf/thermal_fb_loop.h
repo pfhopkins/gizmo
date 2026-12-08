@@ -1,5 +1,5 @@
 /* galaxy_sf/thermal_fb_loop.h — ThermalFBSpec for the runner-template port of
- * thermal_fb_evaluate_gpu (Phase 4 / Wave 3 / 3e.2).
+ * thermal_fb_evaluate_gpu.
  *
  * Non-iterative scatter loop: active Type-4 (stellar) particles with
  * SNe_ThisTimeStep>0 deposit thermal energy / ejecta mass into surrounding gas
@@ -9,7 +9,7 @@
  *
  * SSOT for thermal_fb physics types and per-pair kernel — supersedes the
  * pre-port `thermal_fb_functions.h` and the legacy `thermal_fb_gpu.cc`,
- * both retired in 3e.2.
+ * both retired.
  *
  * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO. */
 #ifndef THERMAL_FB_LOOP_H
@@ -49,7 +49,7 @@ void thermal_fb_local_fill(int i,
                             struct ThermalFBLocalIn *loc);
 /* Per-call cosmology + run-invariant unit conversion factors. Routes All.*
  * reads through nlr_host_all_ptr() for explicit host-snapshot intent;
- * correct from any TU under the 93897f62 device-pass-only redirect. SSOT —
+ * correct from any TU under the device-pass-only redirect. SSOT —
  * Spec::populate_call_scalars forwards here. */
 ThermalFBCallScalars thermal_fb_build_call_scalars(void);
 
@@ -57,8 +57,8 @@ ThermalFBCallScalars thermal_fb_build_call_scalars(void);
  * Per-pair physics types.
  *
  * ThermalFBCallScalars carries the cosmology + run-invariant unit conversion
- * factors needed by the inline pair kernel. Routed through ActiveState::scalars
- * (TRAP 1 compliance — pair kernel reads NO All.* / UNIT_* macros).
+ * factors needed by the inline pair kernel. Passed to it as its own argument,
+ * once per call (TRAP 1 compliance — pair kernel reads NO All.* / UNIT_* macros).
  *
  * thermalfb does not use RNG (legacy kernel uses no random numbers); no
  * per-loop XOR shift on NumCurrentTiStep needed. Documented for future
@@ -89,7 +89,7 @@ struct ThermalFBCallScalars {
  * an extra P_host indirection in the per-active post-runner loop. Type is
  * Vec3<MyDouble> (NOT Vec3<MyFloat>) to match P[i].Vel's declared precision
  * — narrowing to float here would silently downgrade source-side momentum
- * book-keeping vs legacy (caught by codex review 2026-05-15). */
+ * book-keeping vs legacy. */
 struct ThermalFBLocalIn {
     Vec3<MyDouble> Pos;
     Vec3<MyDouble> Vel;
@@ -100,7 +100,7 @@ struct ThermalFBLocalIn {
     MyFloat Esne;         /* ejecta kinetic energy = 0.5*Msne*v_ej^2 */
     MyFloat kernel_zero;  /* kernel_main(0.0, 1.0, 1.0, ...) at u=0 */
     short int TimeBin;    /* source.TimeBin -- encoded as wakeup_val
-                           * (TimeBin+1) on the receiver via atomic_max in the
+                           * wakeup_flag_from_timebin(TimeBin) on the receiver via atomic_max in the
                            * pair kernel, so direct thermal-energy receivers
                            * are marked for positive wakeup at deposition. */
 #ifdef METALS
@@ -120,14 +120,13 @@ struct ThermalFBActiveState {
     Vec3<double>         pos;             /* P[i].Pos in double — runner reads directly */
     double               h_search;        /* runner-supplied per-active radius */
     ThermalFBLocalIn     local;
-    ThermalFBCallScalars scalars;
 };
 
-/* DeviceContext extension: UVM-resident per-active host-fill array + oracle
- * flag. Trivially copyable; runner captures by value into device lambdas. */
+/* DeviceContext extension: UVM-resident per-active host-fill array.
+ * Trivially copyable; runner captures by value into device lambdas. */
 struct ThermalFBDeviceContext : NeighborLoopDeviceContextBase {
     const ThermalFBLocalIn *per_active_local;   /* UVM, [num_active]; nullptr when num_active==0 */
-    bool                    oracle_dry_run;     /* flipped by set_oracle_brute_pass for brute pass */
+    unsigned char          *wakeup_dirty_base;  /* WakeupDirty sidecar base (global UVM); populate sets from WakeupDirty */
 };
 
 /* ============================================================================
@@ -136,8 +135,7 @@ struct ThermalFBDeviceContext : NeighborLoopDeviceContextBase {
  * Caller pre-filters Pj.Type==0 / Pj.Mass>0 via the gas-only neighbor mask in
  * load_neighbor (defensive checks still inside as safety). dp = source.Pos -
  * Pj.Pos with nearest_xyz applied. r2 > 0 and r2 < KernelRadius^2 pre-checked
- * by the lambda. `oracle_dry_run` short-circuits j-side atomic writes (oracle
- * brute pass mustn't double-deposit); i-side accum always runs.
+ * by the lambda.
  *
  * All `All.*` and `UNIT_*` macro reads go through `scalars` — Mode B no-
  * globals rule (project directive 3).
@@ -149,14 +147,18 @@ static void thermal_fb_pair_kernel(
     struct particle_data& Pj,
     struct gas_cell_data& Cj,
     double r2,
-    bool oracle_dry_run,
+    unsigned char* wakeup_dirty_slot,
     ThermalFBOut& out)
 {
     if (Pj.Type != 0) return;
 #ifdef HYDRO_MULTIFLUID_DM
     if (Pj.FluidType == FLUID_DM) return; /* skip dark-fluid neighbors */
 #endif
-    double Mass_j = (double)Pj.Mass;
+    /* Other sources may be depositing into this cell at the same time, through
+     * the atomic adds below, so its mass, density and metallicity are read
+     * atomically: the value seen is one of the deposits' results, never a torn
+     * mixture. Which one is seen is the accepted order dependence. */
+    double Mass_j = (double)Kokkos::atomic_load(&Pj.Mass);
     if (Mass_j <= 0) return;
     /* Belt-and-suspenders guards — Spec::pair_kernel already short-circuits
      * the source if any of (KernelRadius, wt_sum, Msne) is non-positive, but
@@ -177,15 +179,18 @@ static void thermal_fb_pair_kernel(
     if (u < 1) { kernel_main(u, hinv3, hinv4, &wk, &dwk, 0); } else { wk = dwk = 0; }
     if (wk <= 0 || wk != wk) return;
 
-    double rho_j_0 = (double)Cj.Density;
+    double rho_j_0 = (double)Kokkos::atomic_load(&Cj.Density);
 
     /* Number-weighted fraction of this neighbor's claim on the ejecta:
      * W_j / Sum_k W_k. Mass-invariant, so robust to the gas-mass growth the
      * deposits cause during the loop (local.wt_sum holds Sum_k W_k). */
     wk = wk / (double)local.wt_sum;
 
-    /* Mass injected into j. */
+    /* Mass injected into j. This contribution's energy and metals are spread over j's mass including
+     * it, as in the legacy kernel, so the contribution adds wk*Esne of energy and dM*yields of metal mass
+     * (deposits from other sources into the same cell are separate atomic updates). */
     double dM = wk * (double)local.Msne;
+    double Mass_j_new = Mass_j + dM;
 
     /* Delta density. Branches preserved from the legacy kernel (rho_j_0 sign
      * + per-j kernel radius decide the smoothing length). */
@@ -199,14 +204,11 @@ static void thermal_fb_pair_kernel(
         delta_rho = (double)local.kernel_zero * dM / kr3;
     }
 
-    /* Energy: IE += wk * Esne / Mass_j. */
-    double dIE = wk * (double)local.Esne / Mass_j;
+    double dIE = wk * (double)local.Esne / Mass_j_new;
 
-    /* i-side accum always runs (oracle compares this for parity). */
     out.M_coupled += dM;
 
-    /* j-side atomic writes — suppressed under oracle dry-run. */
-    if (oracle_dry_run) return;
+    /* j-side atomic writes. */
 
     Kokkos::atomic_add(&Pj.Mass, (MyDouble)dM);
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
@@ -222,18 +224,19 @@ static void thermal_fb_pair_kernel(
     Kokkos::atomic_add(&Cj.InternalEnergyPred, (MyDouble)dIE);
 
     /* Mark this directly-perturbed gas receiver for positive wakeup using
-     * the standard hydro-convention encoding (source.TimeBin + 1). atomic_max
+     * the standard encoding wakeup_flag_from_timebin(source.TimeBin). atomic_max
      * preserves any earlier-written more-aggressive wakeup. Coupled with the
-     * process_wake_ups floor at lowest_occupied_active_bin (commit c4c270bf),
-     * the receiver wakes at the right pace immediately, killing the multi-
+     * process_wake_ups floor at lowest_occupied_active_bin, the receiver
+     * wakes at the right pace immediately, killing the multi-
      * generation cascade that would otherwise emerge once shell-by-shell
      * pair-body wakeup-checks discover the stale-low MaxSignalVel. */
-    Kokkos::atomic_max(&Pj.wakeup, (short int)((int)local.TimeBin + 1));
+    Kokkos::atomic_max(&Pj.wakeup, wakeup_flag_from_timebin(local.TimeBin));
+    if (wakeup_dirty_slot) { *wakeup_dirty_slot = 1; }   /* dirty-sidecar mark (byte store; race-benign) */
 
 #ifdef METALS
     for (int k = 0; k < NUM_METAL_SPECIES; k++) {
-        double dMet = (dM / Mass_j)
-                    * ((double)local.yields[k] - (double)Pj.Metallicity[k]);
+        double dMet = (dM / Mass_j_new)
+                    * ((double)local.yields[k] - (double)Kokkos::atomic_load(&Pj.Metallicity[k]));
         Kokkos::atomic_add(&Pj.Metallicity[k], (MyFloat)dMet);
     }
 #endif
@@ -258,9 +261,18 @@ static void thermal_fb_pair_kernel(
  * ThermalFBSpec — non-iterative scatter Spec (sink_feed pattern).
  * ========================================================================== */
 struct ThermalFBSpec {
-    /* Identity. loop_name drives env-var derivation (GIZMO_THERMALFB_* per
-     * nlr_loop_env_name uppercasing) and the new generic _end_bundle print. */
+    /* Identity. loop_name labels this loop in runner diagnostics and the
+     * generic _end_bundle print. */
     static constexpr const char *loop_name = "thermalfb";
+    static constexpr bool keeps_neighbour_mass_positive = true;   /* its only neighbour mass write adds dM > 0 (thermal_fb_pair_kernel); never moves a neighbour */
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* several sources may deposit into one cell; each reads the live mass, density and metallicity before its atomic add, so the result depends on their order -- small where a cell takes O(1) small deposits per step, and accepted at that level */
+    /* Each deposit's specific energy is the source's share of its energy over the
+       cell's mass at that moment, so the cell's live mass is what the kernel must
+       see. On a ghost copy that mass lags the owner's -- it misses every other
+       rank's deposits -- and the shipped-home delta then lands on a heavier cell
+       and injects more than the share. So this loop is never evaluated on ghost
+       copies: the host walker or Mode D answer it where the cell lives. */
+    static constexpr bool needs_live_neighbours = true;
 
     /* Search policy. Legacy thermal_fb_gpu.cc:166 used NGB_SEARCH_ONEWAY +
      * j_type_bitmask=1 (gas only). */
@@ -274,15 +286,13 @@ struct ThermalFBSpec {
     static constexpr bool           uses_ghost_writeback      = true;
     static constexpr bool           uses_ghost_write_detector = true;
 
-    /* Oracle compare tolerance for AccumData (M_coupled). The ejecta are split
-     * by the number-weighted kernel fraction W_j / Sum_k W_k, which depends only
-     * on neighbor geometry and the source kernel radius — NOT on the gas mass
-     * the deposits mutate during the loop. So each source couples exactly
-     * M_coupled = Msne regardless of source order, and the oracle dry-run (which
-     * only suppresses the j-side writes, not the i-side M_coupled accumulation)
-     * computes the identical value. A tight bound applies; the only residual is
-     * floating-point summation order across CSR / Mode-B partial sums. */
-    static constexpr double accum_tolerance = 1e-10;
+    /* Source-order independence of M_coupled. The ejecta are split by the
+     * number-weighted kernel fraction W_j / Sum_k W_k, which depends only on
+     * neighbor geometry and the source kernel radius — NOT on the gas mass the
+     * deposits mutate during the loop. So each source couples exactly
+     * M_coupled = Msne no matter what order the sources are processed in; the
+     * only residual is floating-point summation order across CSR / Mode-B
+     * partial sums. */
 
     /* Type aliases. */
     using CallScalars    = ThermalFBCallScalars;
@@ -293,13 +303,12 @@ struct ThermalFBSpec {
     using IdentityFields = NoIdentity;
     using IterControl    = NotIterative;
 
-    /* NeighborData carries non-const pointers (kernel writes to *neighbor_*).
-     * Oracle flag propagated per-call from ctx via load_neighbor (mirrors
-     * SinkFeedSpec::NeighborData). */
+    /* NeighborData carries non-const pointers (kernel writes to *neighbor_*);
+     * mirrors SinkFeedSpec::NeighborData. */
     struct NeighborData {
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;   /* nullptr for non-gas; gas-only mask should prevent */
-        bool                  oracle_dry_run;
+        unsigned char        *wakeup_dirty_slot; /* &WakeupDirty[j] */
     };
 
     /* Aux — empty; thermalfb needs no host-only per-call state beyond what
@@ -330,11 +339,12 @@ struct ThermalFBSpec {
                                         const AccumData& accum);
 
     /* Per-field merge — manifest in thermal_fb_loop.cc. */
-    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum);
-
-    /* Oracle suppression flag. */
-    static void set_oracle_brute_pass(DeviceContext& ctx, bool on) {
-        ctx.oracle_dry_run = on;
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum)
+    {
+#define ACCUM_ADD(field)  local_accum.field += peer_accum.field;
+        ACCUM_ADD(M_coupled)
+#undef ACCUM_ADD
     }
 
     /* Ghost-writeback + write-detector bookkeeping.
@@ -343,7 +353,6 @@ struct ThermalFBSpec {
     static void ghost_writeback_end       (const neighbor_loop_args&, const NeighborLoopPlan&);
 
     /* Diagnostics — env-gated. */
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
 
     /* ====================================================================
      * Device hooks (header-inline).
@@ -374,7 +383,7 @@ struct ThermalFBSpec {
             a.pos[2] = (double)dctx.P[i].Pos[2];
             a.h_search = h_search;
         }
-        a.scalars = scalars;
+        (void)scalars;
         return a;
     }
 
@@ -386,7 +395,7 @@ struct ThermalFBSpec {
         n.neighbor_particle = &dctx.P[j];
         n.neighbor_cell     = (dctx.CellP != nullptr && dctx.P[j].Type == 0)
                               ? &dctx.CellP[j] : nullptr;
-        n.oracle_dry_run    = dctx.oracle_dry_run;
+        n.wakeup_dirty_slot = dctx.wakeup_dirty_base ? &dctx.wakeup_dirty_base[j] : nullptr;
         return n;
     }
 
@@ -394,7 +403,8 @@ struct ThermalFBSpec {
     static void pair_kernel(const ActiveData& active,
                              const NeighborData& neighbor,
                              AccumData& accum,
-                             NoScatter& /*scatter*/) {
+                             NoScatter& /*scatter*/,
+                            const CallScalars& cs) {
         /* Source-level early-out — mirrors the legacy thermal_fb_gpu.cc:183
          * `if(loc.KernelRadius<=0 || loc.wt_sum<=0 || loc.Msne<=0) return;`
          * which short-circuited the ENTIRE neighbor loop for the source.
@@ -427,8 +437,8 @@ struct ThermalFBSpec {
                         * (double)active.local.KernelRadius;
         if (r2 >= h2) return;
 
-        thermal_fb_pair_kernel(active.local, active.scalars, Pj, Cj,
-                                r2, neighbor.oracle_dry_run, accum);
+        thermal_fb_pair_kernel(active.local, cs, Pj, Cj,
+                                r2, neighbor.wakeup_dirty_slot, accum);
     }
 };
 

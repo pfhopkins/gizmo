@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <climits>
 #include <math.h>
 #include <mpi.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include "../mesh/sfc_tiles.h"
 #include "group_search.h"
 #include "../mesh/gpu_neighbor_list.h"
+#include "../system/mpi_alltoallv_typed.h"
 
 struct group_search_tile_meta_t
 {
@@ -116,14 +118,13 @@ static void group_search_allgather_tiles(const std::vector<group_search_tile_met
       total += tile_counts[task];
     }
   all_tiles.resize(total);
-  std::vector<int> byte_counts(NTask), byte_offsets(NTask);
-  for(int task = 0; task < NTask; task++)
-    {
-      byte_counts[task] = tile_counts[task] * (int)sizeof(group_search_tile_meta_t);
-      byte_offsets[task] = tile_offsets[task] * (int)sizeof(group_search_tile_meta_t);
-    }
-  MPI_Allgatherv((void *)(local_tiles.empty() ? NULL : local_tiles.data()), local_count * (int)sizeof(group_search_tile_meta_t), MPI_BYTE,
-                 (void *)(all_tiles.empty() ? NULL : all_tiles.data()), byte_counts.data(), byte_offsets.data(), MPI_BYTE, MPI_COMM_WORLD);
+  /* counted in tiles, not bytes: a byte count passes 2^31 long before the tile count does */
+  MPI_Datatype tile_type;
+  MPI_Type_contiguous((int)sizeof(group_search_tile_meta_t), MPI_BYTE, &tile_type);
+  MPI_Type_commit(&tile_type);
+  MPI_Allgatherv((void *)(local_tiles.empty() ? NULL : local_tiles.data()), local_count, tile_type,
+                 (void *)(all_tiles.empty() ? NULL : all_tiles.data()), tile_counts.data(), tile_offsets.data(), tile_type, MPI_COMM_WORLD);
+  MPI_Type_free(&tile_type);
 }
 
 static int group_search_particle_matches_group(const int i, const int group_filter)
@@ -141,7 +142,7 @@ static int group_search_particle_matches_group(const int i, const int group_filt
 }
 
 void group_search_import_particles(int source_type_mask, int import_type_mask, double search_radius,
-                                   const MyIDType *label_id, const MyIDType *label_task,
+                                   const MyIDType *label_id, const MyIDType *label_owner,
                                    group_search_import_pool_t &pool, int group_filter, bool import_cells)
 {
   pool.particles.assign(P, P + NumPart);
@@ -150,7 +151,7 @@ void group_search_import_particles(int source_type_mask, int import_type_mask, d
   pool.ghost_home_task.clear();
   pool.ghost_home_index.clear();
   pool.ghost_label_id.clear();
-  pool.ghost_label_task.clear();
+  pool.ghost_label_owner.clear();
 
   if(NTask <= 1) return;
   double global_search_radius = search_radius;
@@ -225,23 +226,25 @@ void group_search_import_particles(int source_type_mask, int import_type_mask, d
         if(need_tile[import_offsets[task] + rt])
           recv_count[task] += all_import_tiles[import_offsets[task] + rt].count;
     }
-  int total_send = 0, total_recv = 0;
+  long long total_send_ll = 0, total_recv_ll = 0;
   for(int task = 0; task < NTask; task++)
     {
-      if(task > 0)
-        {
-          send_disp[task] = send_disp[task - 1] + send_count[task - 1];
-          recv_disp[task] = recv_disp[task - 1] + recv_count[task - 1];
-        }
-      total_send += send_count[task];
-      total_recv += recv_count[task];
+      send_disp[task] = (int)total_send_ll;
+      recv_disp[task] = (int)total_recv_ll;
+      total_send_ll += send_count[task];
+      total_recv_ll += recv_count[task];
     }
+  /* element counts and displacements are int: a task sending or receiving more than INT_MAX elements stops the run on every task */
+  if(total_send_ll > INT_MAX || total_recv_ll > INT_MAX)
+    gizmo_request_controlled_stop(990513, "group search: more than INT_MAX particles sent or received by one task", __FILE__, __LINE__, __FUNCTION__);
+  gizmo_exit_bad_stop_if_requested("group_search:exchange_size");
+  const int total_send = (int)total_send_ll, total_recv = (int)total_recv_ll;
 
   std::vector<particle_data> send_particles(total_send > 0 ? total_send : 1);
   std::vector<gas_cell_data> send_cells(import_cells ? (total_send > 0 ? total_send : 1) : 0);
   std::vector<int> send_home_index(total_send > 0 ? total_send : 1);
   std::vector<MyIDType> send_label_id(total_send > 0 ? total_send : 1);
-  std::vector<MyIDType> send_label_task(total_send > 0 ? total_send : 1);
+  std::vector<MyIDType> send_label_owner(total_send > 0 ? total_send : 1);
   std::vector<int> cursor = send_disp;
   for(int task = 0; task < NTask; task++)
     {
@@ -258,65 +261,36 @@ void group_search_import_particles(int source_type_mask, int import_type_mask, d
               if(import_cells) send_cells[off] = CellP[idx];
               send_home_index[off] = idx;
               send_label_id[off] = label_id ? label_id[idx] : P[idx].ID;
-              send_label_task[off] = label_task ? label_task[idx] : ThisTask;
+              send_label_owner[off] = label_owner ? label_owner[idx] : group_search_owner_key(ThisTask, idx);
             }
         }
     }
 
-  std::vector<int> send_bytes(NTask), recv_bytes(NTask), send_bdisp(NTask), recv_bdisp(NTask);
-  for(int task = 0; task < NTask; task++)
-    {
-      send_bytes[task] = send_count[task] * (int)sizeof(particle_data);
-      recv_bytes[task] = recv_count[task] * (int)sizeof(particle_data);
-      send_bdisp[task] = send_disp[task] * (int)sizeof(particle_data);
-      recv_bdisp[task] = recv_disp[task] * (int)sizeof(particle_data);
-    }
   size_t old_size = pool.particles.size();
   pool.particles.resize(old_size + total_recv);
-  MPI_Alltoallv(send_particles.data(), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                total_recv > 0 ? &pool.particles[old_size] : NULL, recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+  gizmo_mpi_alltoallv_typed(send_particles.data(), send_count.data(), send_disp.data(),
+                            total_recv > 0 ? &pool.particles[old_size] : NULL, recv_count.data(), recv_disp.data(), sizeof(particle_data), MPI_COMM_WORLD);
   if(import_cells)
     {
-      for(int task = 0; task < NTask; task++)
-        {
-          send_bytes[task] = send_count[task] * (int)sizeof(gas_cell_data);
-          recv_bytes[task] = recv_count[task] * (int)sizeof(gas_cell_data);
-          send_bdisp[task] = send_disp[task] * (int)sizeof(gas_cell_data);
-          recv_bdisp[task] = recv_disp[task] * (int)sizeof(gas_cell_data);
-        }
       pool.cells.resize(old_size + total_recv);
-      MPI_Alltoallv(send_cells.data(), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                    total_recv > 0 ? &pool.cells[old_size] : NULL, recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+      gizmo_mpi_alltoallv_typed(send_cells.data(), send_count.data(), send_disp.data(),
+                                total_recv > 0 ? &pool.cells[old_size] : NULL, recv_count.data(), recv_disp.data(), sizeof(gas_cell_data), MPI_COMM_WORLD);
     }
 
   pool.ghost_home_index.resize(total_recv > 0 ? total_recv : 0);
   pool.ghost_home_task.resize(total_recv > 0 ? total_recv : 0);
-  for(int task = 0; task < NTask; task++)
-    {
-      send_bytes[task] = send_count[task] * (int)sizeof(int);
-      recv_bytes[task] = recv_count[task] * (int)sizeof(int);
-      send_bdisp[task] = send_disp[task] * (int)sizeof(int);
-      recv_bdisp[task] = recv_disp[task] * (int)sizeof(int);
-    }
-  MPI_Alltoallv(send_home_index.data(), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                total_recv > 0 ? pool.ghost_home_index.data() : NULL, recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+  gizmo_mpi_alltoallv_typed(send_home_index.data(), send_count.data(), send_disp.data(),
+                            total_recv > 0 ? pool.ghost_home_index.data() : NULL, recv_count.data(), recv_disp.data(), sizeof(int), MPI_COMM_WORLD);
   for(int task = 0; task < NTask; task++)
     for(int g = 0; g < recv_count[task]; g++)
       pool.ghost_home_task[recv_disp[task] + g] = task;
 
   pool.ghost_label_id.resize(total_recv > 0 ? total_recv : 0);
-  pool.ghost_label_task.resize(total_recv > 0 ? total_recv : 0);
-  for(int task = 0; task < NTask; task++)
-    {
-      send_bytes[task] = send_count[task] * (int)sizeof(MyIDType);
-      recv_bytes[task] = recv_count[task] * (int)sizeof(MyIDType);
-      send_bdisp[task] = send_disp[task] * (int)sizeof(MyIDType);
-      recv_bdisp[task] = recv_disp[task] * (int)sizeof(MyIDType);
-    }
-  MPI_Alltoallv(send_label_id.data(), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                total_recv > 0 ? pool.ghost_label_id.data() : NULL, recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
-  MPI_Alltoallv(send_label_task.data(), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                total_recv > 0 ? pool.ghost_label_task.data() : NULL, recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+  pool.ghost_label_owner.resize(total_recv > 0 ? total_recv : 0);
+  gizmo_mpi_alltoallv_typed(send_label_id.data(), send_count.data(), send_disp.data(),
+                            total_recv > 0 ? pool.ghost_label_id.data() : NULL, recv_count.data(), recv_disp.data(), sizeof(MyIDType), MPI_COMM_WORLD);
+  gizmo_mpi_alltoallv_typed(send_label_owner.data(), send_count.data(), send_disp.data(),
+                            total_recv > 0 ? pool.ghost_label_owner.data() : NULL, recv_count.data(), recv_disp.data(), sizeof(MyIDType), MPI_COMM_WORLD);
 }
 
 void group_search_import_particles_around_points(int import_type_mask, const std::vector<double> &centers,
@@ -329,7 +303,7 @@ void group_search_import_particles_around_points(int import_type_mask, const std
   pool.ghost_home_task.clear();
   pool.ghost_home_index.clear();
   pool.ghost_label_id.clear();
-  pool.ghost_label_task.clear();
+  pool.ghost_label_owner.clear();
 
   int npoints = radii.size();
   if((int)centers.size() != 3 * npoints)
@@ -388,17 +362,19 @@ void group_search_import_particles_around_points(int import_type_mask, const std
     }
   MPI_Alltoall(send_count.data(), 1, MPI_INT, recv_count.data(), 1, MPI_INT, MPI_COMM_WORLD);
 
-  int total_send = 0, total_recv = 0;
+  long long total_send_ll = 0, total_recv_ll = 0;
   for(int task = 0; task < NTask; task++)
     {
-      if(task > 0)
-        {
-          send_disp[task] = send_disp[task - 1] + send_count[task - 1];
-          recv_disp[task] = recv_disp[task - 1] + recv_count[task - 1];
-        }
-      total_send += send_count[task];
-      total_recv += recv_count[task];
+      send_disp[task] = (int)total_send_ll;
+      recv_disp[task] = (int)total_recv_ll;
+      total_send_ll += send_count[task];
+      total_recv_ll += recv_count[task];
     }
+  /* element counts and displacements are int: a task sending or receiving more than INT_MAX elements stops the run on every task */
+  if(total_send_ll > INT_MAX || total_recv_ll > INT_MAX)
+    gizmo_request_controlled_stop(990513, "group search: more than INT_MAX particles sent or received by one task", __FILE__, __LINE__, __FUNCTION__);
+  gizmo_exit_bad_stop_if_requested("group_search:exchange_size");
+  const int total_send = (int)total_send_ll, total_recv = (int)total_recv_ll;
 
   std::vector<particle_data> send_particles(total_send > 0 ? total_send : 1);
   std::vector<gas_cell_data> send_cells(import_cells ? (total_send > 0 ? total_send : 1) : 0);
@@ -422,44 +398,22 @@ void group_search_import_particles_around_points(int import_type_mask, const std
         }
     }
 
-  std::vector<int> send_bytes(NTask), recv_bytes(NTask), send_bdisp(NTask), recv_bdisp(NTask);
-  for(int task = 0; task < NTask; task++)
-    {
-      send_bytes[task] = send_count[task] * (int)sizeof(particle_data);
-      recv_bytes[task] = recv_count[task] * (int)sizeof(particle_data);
-      send_bdisp[task] = send_disp[task] * (int)sizeof(particle_data);
-      recv_bdisp[task] = recv_disp[task] * (int)sizeof(particle_data);
-    }
   size_t old_size = pool.particles.size();
   pool.particles.resize(old_size + total_recv);
-  MPI_Alltoallv(send_particles.data(), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                total_recv > 0 ? &pool.particles[old_size] : NULL, recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+  gizmo_mpi_alltoallv_typed(send_particles.data(), send_count.data(), send_disp.data(),
+                            total_recv > 0 ? &pool.particles[old_size] : NULL, recv_count.data(), recv_disp.data(), sizeof(particle_data), MPI_COMM_WORLD);
 
   if(import_cells)
     {
-      for(int task = 0; task < NTask; task++)
-        {
-          send_bytes[task] = send_count[task] * (int)sizeof(gas_cell_data);
-          recv_bytes[task] = recv_count[task] * (int)sizeof(gas_cell_data);
-          send_bdisp[task] = send_disp[task] * (int)sizeof(gas_cell_data);
-          recv_bdisp[task] = recv_disp[task] * (int)sizeof(gas_cell_data);
-        }
       pool.cells.resize(old_size + total_recv);
-      MPI_Alltoallv(send_cells.data(), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                    total_recv > 0 ? &pool.cells[old_size] : NULL, recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+      gizmo_mpi_alltoallv_typed(send_cells.data(), send_count.data(), send_disp.data(),
+                                total_recv > 0 ? &pool.cells[old_size] : NULL, recv_count.data(), recv_disp.data(), sizeof(gas_cell_data), MPI_COMM_WORLD);
     }
 
   pool.ghost_home_index.resize(total_recv > 0 ? total_recv : 0);
   pool.ghost_home_task.resize(total_recv > 0 ? total_recv : 0);
-  for(int task = 0; task < NTask; task++)
-    {
-      send_bytes[task] = send_count[task] * (int)sizeof(int);
-      recv_bytes[task] = recv_count[task] * (int)sizeof(int);
-      send_bdisp[task] = send_disp[task] * (int)sizeof(int);
-      recv_bdisp[task] = recv_disp[task] * (int)sizeof(int);
-    }
-  MPI_Alltoallv(send_home_index.data(), send_bytes.data(), send_bdisp.data(), MPI_BYTE,
-                total_recv > 0 ? pool.ghost_home_index.data() : NULL, recv_bytes.data(), recv_bdisp.data(), MPI_BYTE, MPI_COMM_WORLD);
+  gizmo_mpi_alltoallv_typed(send_home_index.data(), send_count.data(), send_disp.data(),
+                            total_recv > 0 ? pool.ghost_home_index.data() : NULL, recv_count.data(), recv_disp.data(), sizeof(int), MPI_COMM_WORLD);
   for(int task = 0; task < NTask; task++)
     for(int g = 0; g < recv_count[task]; g++)
       pool.ghost_home_task[recv_disp[task] + g] = task;
@@ -468,6 +422,14 @@ void group_search_import_particles_around_points(int import_type_mask, const std
 void group_search_build_cross_type_nl(std::vector<particle_data> &particles, int *sources, int nsources,
                                       double *radii, int j_type_mask, neighbor_list_t *nl)
 {
+  group_search_build_cross_type_nl(particles, sources, nsources, radii, j_type_mask, nl, NULL, -1, NULL);
+}
+
+void group_search_build_cross_type_nl(std::vector<particle_data> &particles, int *sources, int nsources,
+                                      double *radii, int j_type_mask, neighbor_list_t *nl,
+                                      gpu_spatial_index_t *cached_idx, int64_t max_pairs, int *fit_sources)
+{
+  if(fit_sources) {*fit_sources = nsources;}
   int npool = 0;
   for(size_t p = 0; p < particles.size(); p++)
     if(particles[p].Mass > 0 && ((1 << particles[p].Type) & j_type_mask))
@@ -476,13 +438,15 @@ void group_search_build_cross_type_nl(std::vector<particle_data> &particles, int
     {
       nl->num_active = nsources;
       nl->total_pairs = 0;
+      nl->on_heap = 0;
       nl->offsets = (int64_t *) mymalloc("ngb_offsets", (size_t)(nsources + 1) * sizeof(int64_t));
       nl->neighbors = (int *) mymalloc("ngb_neighbors", sizeof(int));
       for(int a = 0; a <= nsources; a++) nl->offsets[a] = 0;
       return;
     }
   gpu_build_cross_type_neighbor_list(particles.data(), particles.size(), sources, nsources, radii,
-                                     j_type_mask, NGB_SEARCH_ONEWAY, nl);
+                                     j_type_mask, NGB_SEARCH_ONEWAY, nl, cached_idx, max_pairs, fit_sources);
+  if(fit_sources && *fit_sources < nsources) {return;}   /* over the bound: the empty list, searched again by the caller */
   std::vector<int64_t> offsets(nsources + 1, 0);
   std::vector<int> neighbors;
   neighbors.reserve((size_t)nl->total_pairs);
@@ -520,6 +484,7 @@ void group_search_build_cross_type_nl(std::vector<particle_data> &particles, int
   free_neighbor_list(nl);
   nl->num_active = nsources;
   nl->total_pairs = (int64_t)neighbors.size();
+  nl->on_heap = 0;
   nl->offsets = (int64_t *) mymalloc("ngb_offsets", (size_t)(nsources + 1) * sizeof(int64_t));
   nl->neighbors = (int *) mymalloc("ngb_neighbors", (neighbors.size() > 0 ? neighbors.size() : 1) * sizeof(int));
   for(int a = 0; a <= nsources; a++) nl->offsets[a] = offsets[a];

@@ -1,13 +1,9 @@
-/* gpu_topology_build.h -- Step 13 Phase 6.5c2+
+/* gpu_topology_build.h
  *
  * GPU tree-build orchestration: assigns local particles to topleaves via
  * device-side Peano walk, computes 128-bit Morton keys, sorts particles
- * within each topleaf range, and (in 6.5c3+) emits internal-node topology
- * directly into the SoA `Nodes_dev` mirror.
- *
- * 6.5c2 implements the data path through the per-topleaf Morton sort.
- * Topology emission, collocation handling, and overflow retry follow in
- * 6.5c3 / 6.5c4.  Wiring into force_treebuild lands in 6.5d.
+ * within each topleaf range, and emits internal-node topology directly
+ * into the SoA `Nodes_dev` mirror.
  *
  * Internal scratch lives in static SharedSpace buffers, reused across
  * tree builds.  Lifecycle: data path allocates / grows on first call;
@@ -54,9 +50,11 @@ int gpu_topology_build_data_path(int npart, const struct unbind_data *mp);
 const int *gpu_topology_build_sorted_idx(void);
 const int *gpu_topology_build_topleaf_start(void);   /* [NTopleaves + 1] */
 const int *gpu_topology_build_topleaf_count(void);   /* [NTopleaves]     */
-const int *gpu_topology_build_particle_topleaf(void);/* [npart] -- inverse */
+/* [npart] -- the top-leaf each particle was bucketed under.  That is the leaf its position falls in,
+ * except for a particle kept under the leaf it hung from in the standing tree (see below). */
+const int *gpu_topology_build_particle_topleaf(void);
 
-/* Phase 6.5c3 BFS topology emission: take the Morton-sorted-per-topleaf
+/* BFS topology emission: take the Morton-sorted-per-topleaf
  * data laid out by gpu_topology_build_data_path and emit internal-node
  * topology (center, len, father, suns_backup) directly into the
  * gpu_gravity_tree SoA mirror.
@@ -74,21 +72,21 @@ const int *gpu_topology_build_particle_topleaf(void);/* [npart] -- inverse */
  *
  * Return codes:
  *    0   success
- *    1   MaxNodes overflow during emission (6.5c4 will add retry path)
+ *    1   MaxNodes overflow during emission (retry path not yet implemented)
  *    2   collocation detected: a sub-range of >1 particles share full LCP
- *        (= 126 bits).  6.5c4 will add the RNG-fallback branch.
+ *        (= 126 bits).  RNG-fallback branch not yet implemented.
  *    >=3 other failure (allocation, missing dependencies, etc.).
  *
  * `start_node_index` -- the SoA index at which the BFS may begin allocating
  * new internal nodes (= Numnodestree at call time). */
 int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_out);
 
-/* Phase 6.5d helper: copy GPU-built topology (suns_backup, center, len)
+/* Helper: copy GPU-built topology (suns_backup, center, len)
  * back into the AoS Nodes_base[] array for the SoA index range
  * [first_soa_idx, last_soa_idx).  Required while force_update_node_recursive
- * still walks AoS u.suns to set sibling/father for the whole tree (Phase
- * 6.7+ retires force_update_node_recursive on the GPU compile path,
- * eliminating this writeback).
+ * still walks AoS u.suns to set sibling/father for the whole tree; retiring
+ * force_update_node_recursive on the GPU compile path will eliminate this
+ * writeback.
  *
  * Runs as an OMP host loop -- Nodes_base is host malloc, not SharedSpace.
  * The SoA fields live in SharedSpace UVM so reads incur first-touch page
@@ -98,8 +96,57 @@ int gpu_topology_emit_bfs(int start_node_index, int *new_node_count_out);
  * Returns 0 on success. */
 int gpu_topology_writeback_to_aos(int first_soa_idx, int last_soa_idx);
 
+/* Retained attachment, for a whole-tree rebuild that happens without a domain decomposition on the
+ * same step.  Particles drift across top-leaf boundaries between decompositions, so by the time such a
+ * build runs some of this rank's particles fall geometrically in top-leaves another rank owns.  They
+ * cannot be bucketed there -- the pseudo-particle exchange overwrites that node afterwards and the
+ * subtree holding them is left unreachable from the root, absent from every rank's multipole moments.
+ *
+ * gpu_topology_prepare_retained_attachment() runs BEFORE the build, while the standing tree is still
+ * intact, and keeps each such particle under the top-leaf it hung from there.  It also computes the
+ * keys and leaves the following gpu_topology_build_data_path() would otherwise compute, so the
+ * classification costs no extra pass over the particles.
+ *
+ * topology_valid: whether the standing tree's Father[] links still describe these particles.  When it
+ * is false they are not consulted; the caller is told how many crossers there are so it can restore
+ * geometric ownership (a repartition) before building.
+ *
+ * *n_crossed_out     -- particles whose current top-leaf belongs to another rank.
+ * *n_unrecovered_out -- of those, how many no owned top-leaf could be recovered for.  Nonzero with a
+ *                       valid standing tree means the tree and the particles disagree; it is a stop,
+ *                       not a recoverable state.
+ * *n_outside_extent_out -- particles outside the extent the domain was built on.  Their keys would be
+ *                       wrong, so none is computed for them; nonzero asks for a full decomposition.
+ *
+ * Returns 0 on success. */
+int gpu_topology_prepare_retained_attachment(int npart, int topology_valid,
+                                             long *n_crossed_out, long *n_unrecovered_out,
+                                             long *n_outside_extent_out);
+
+/* Drop a prepared plan, so a build the stage above does not cover cannot consume keys and attachments
+ * computed for a different set of particles. */
+void gpu_topology_forget_prepared(void);
+
+/* Grow the nodes holding a retained particle so their cubes cover where it actually is.  Call after
+ * gpu_topology_finalize_father (which establishes the particle Father[] links) and before the moments
+ * and the pseudo-particle exchange (which carries the grown top-leaf length to the other ranks).
+ * Returns 0 on success; a no-op when nothing was retained. */
+int gpu_topology_grow_retained_paths(void);
+
 /* Free internal SharedSpace scratch.  Idempotent. */
+/* Finish the leaves that hold more than one particle.  Both are no-ops at a leaf size of one.
+ * _assign_fathers runs after Father[] is cleared and before the moments; _materialize runs after the
+ * successor threading and before the tree is written back or exported. */
+int gpu_leaf_chain_assign_fathers(void);
+int gpu_leaf_chain_materialize(void);
+
 void gpu_topology_build_release(void);
+
+/* Device memory the one-pass top-leaf sort takes for a build over npart particles (0 where it is not used): the keys and
+ * values it allocates, and an estimate of the working space the GPU library allocates for the sort outside GIZMO's
+ * accounting.  Taken only when the device has room at the time, and freed after the sort, so it is optional memory,
+ * outside the reserve a run must fit. */
+void gpu_topology_build_optional_device_bytes(long long npart, long long *sort_buffers, long long *workspace_estimate);
 
 #ifdef __cplusplus
 }

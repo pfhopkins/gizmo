@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cstdint>
 #include <Kokkos_Core.hpp>
 
 #include "../declarations/gpu_all_mirror.h"  /* MUST precede allvars.h: installs device-pass `#define All AllDeviceMirror` redirect before cell_data.h is parsed */
@@ -18,8 +17,10 @@
 #include "../mesh/ghost_symlist_lifecycle.h"
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/gpu_neighbor_list.h" /* gizmo_mark_kernel_radius_dirty_* */
+#include "../core/wakeup_sidecar.h"
 #include "sink_functions.h"
 #include "sink_swk_loop.h"
+#include "../declarations/gpu_rng.h"
 /*
 * This file is largely written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
 * see notes in sink.c for details on code history.
@@ -47,13 +48,14 @@ static int N_gas_swallowed, N_star_swallowed, N_dm_swallowed, N_sink_swallowed;
  * (sink_lum_bol is host-only). */
 static void sink_swk_fill_local(int i, struct SinkSwallowLocalIn *loc)
 {
-    int j_tempinfo = P[i].IndexMapToTempStruc;
+    int j_tempinfo = sink_tempinfo_index(i, __FUNCTION__);
     loc->Pos             = P[i].Pos;
     loc->Vel             = P[i].Vel;
     loc->KernelRadius    = P[i].KernelRadius;
     loc->Mass            = P[i].Mass;
     loc->Sink_Mass       = P[i].Sink_Mass;
     loc->ID              = P[i].ID;
+    loc->claim_token     = gizmo_claim_token(ThisTask, i);
     loc->ID_child_number = P[i].ID_child_number;
     loc->ID_generation   = P[i].ID_generation;
     loc->Mdot            = P[i].Sink_Mdot;
@@ -70,7 +72,7 @@ static void sink_swk_fill_local(int i, struct SinkSwallowLocalIn *loc)
 #if defined(SINK_CALC_LOCAL_ANGLEWEIGHTS)
     loc->Sink_angle_weighted_kernel_sum = SinkTempInfo[j_tempinfo].Sink_angle_weighted_kernel_sum;
 #endif
-    loc->Dt = (MyFloat)get_particle_feedback_timestep_in_physical(i);
+    loc->Dt = (MyFloat)get_particle_feedback_timestep_in_physical(i, P);
 #ifdef SINK_INTERACT_ON_GAS_TIMESTEP
     loc->Dt = P[i].dt_since_last_gas_search;
 #endif
@@ -89,7 +91,10 @@ static void sink_swk_fill_local(int i, struct SinkSwallowLocalIn *loc)
 #if defined(SINGLE_STAR_FB_LOCAL_RP)
     loc->mom_budget = (MyFloat)((double)loc->Luminosity * (double)loc->Dt / C_LIGHT_CODE);
 #else
-    loc->mom_budget = (MyFloat)(sink_lum_bol((double)loc->Mdot, (double)loc->Sink_Mass, -1)
+    /* The particle index is required, not optional: with a protostellar-evolution
+     * model the luminosity is a cached per-star quantity read from the particle,
+     * and the accretion rate and mass arguments are not used at all. */
+    loc->mom_budget = (MyFloat)(sink_lum_bol((double)loc->Mdot, (double)loc->Sink_Mass, i)
                                  * (double)loc->Dt / C_LIGHT_CODE);
 #endif
 #endif
@@ -108,7 +113,7 @@ static void sink_swk_scatter(const int *active_list, int num_active,
     for(int a = 0; a < num_active; a++) {
         int i = active_list[a];
         const struct SinkSwallowOut& out = per_active_accum[a];
-        int t = P[i].IndexMapToTempStruc;
+        int t = sink_tempinfo_index(i, __FUNCTION__);
 
 #define SCATTER_ADD(dst, src)        dst += out.src;
 #define SCATTER_ADD_VEC3(dst, src)   for(int k = 0; k < 3; k++) dst[k] += out.src[k];
@@ -141,8 +146,14 @@ static void sink_swk_scatter(const int *active_list, int num_active,
 #ifdef SINK_COUNTPROGS
         P[i].Sink_CountProgs += out.Sink_CountProgs;
 #endif
-#ifdef GALSF
+#if defined(GALSF) && !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) /* with protostellar evolution StellarAge is the survivor's own stage clock (the time it entered its current stage), not a formation time to inherit */
         SCATTER_MIN(P[i].StellarAge, Accreted_Age)
+#endif
+        if(out.swallowed_sink_GravWork > P[i].GravWork) {P[i].GravWork = out.swallowed_sink_GravWork;}
+        P[i].MinGravWorkBin = min_work_bin(P[i].MinGravWorkBin, out.swallowed_sink_MinGravWorkBin);
+#if defined(GALSF) && !defined(CHIMES)
+        if(out.swallowed_sink_ExtraWorkEstimate > P[i].ExtraWorkEstimate) {P[i].ExtraWorkEstimate = out.swallowed_sink_ExtraWorkEstimate;}
+        P[i].MinExtraWorkBin = min_work_bin(P[i].MinExtraWorkBin, out.swallowed_sink_MinExtraWorkBin);
 #endif
         for(int b = 0; b < TIMEBINS; b++) {
             TimeBin_Sink_mass[b]          += out.delta_TimeBin_Sink_mass[b];
@@ -164,176 +175,21 @@ static void sink_swk_scatter(const int *active_list, int num_active,
 }
 
 
-#ifdef GIZMO_NLR_JSIDE_HASH_TEST
-/* Mandatory j-side hash harness (per OPEN_3d_sinkswk_design.md sec E.2).
- * Walks owner-local j's, Allreduce'd cross-mode invariants. Removed in
- * cleanup commit. */
-static inline uint64_t sk_splitmix64(uint64_t x)
-{
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
-}
-
-static inline uint64_t sk_pair(uint64_t id, double v)
-{
-    uint64_t bits;
-    std::memcpy(&bits, &v, sizeof(bits));
-    return sk_splitmix64(id ^ sk_splitmix64(bits));
-}
-
-static void sink_swk_dump_jside_hashes(const char *label,
-                                        const struct SinkSwallowOut *per_active_accum,
-                                        int num_active)
-{
-    int num_local = ghost_get_num_local();
-    if(num_local <= 0) num_local = NumPart;
-
-    double mass_sum = 0, sm_sum = 0, smdot_sum = 0;
-    long  mass_count = 0;
-    uint64_t vel_h = 0, dp_h = 0, vp_h = 0;
-    double mt_sum = 0, ie_sum = 0, ip_sum = 0;
-#ifdef SINK_ALPHADISK_ACCRETION
-    double smr_sum = 0;
-#endif
-#ifdef MAGNETIC
-    uint64_t bh = 0, bph = 0;
-#endif
-#ifdef GALSF_SUBGRID_WINDS
-    double dt_sum = 0;
-#endif
-#if defined(COSMIC_RAY_FLUID) && defined(SINK_COSMIC_RAYS)
-    /* CR coverage: ID-keyed pair-hashes for energy, energyPred, flux, fluxPred.
-     * Sums alone hide spatially wrong updates (same total, different per-cell
-     * distribution) — codex review 2026-05-10. */
-    uint64_t cre_h = 0, crep_h = 0, crf_h = 0, crfp_h = 0;
-#endif
-    for(int j = 0; j < num_local; j++) {
-        uint64_t id = (uint64_t)P[j].ID;
-        double m = (double)P[j].Mass;
-        if(m != 0) { mass_sum += m; mass_count++; }
-        for(int k = 0; k < 3; k++) {
-            vel_h ^= sk_pair(id + 11 + k, (double)P[j].Vel[k]);
-            dp_h  ^= sk_pair(id + 21 + k, (double)P[j].dp[k]);
-        }
-        sm_sum    += (double)P[j].Sink_Mass;
-        smdot_sum += (double)P[j].Sink_Mdot;
-#ifdef SINK_ALPHADISK_ACCRETION
-        smr_sum   += (double)P[j].Sink_Mass_Reservoir;
-#endif
-        if(P[j].Type == 0) {
-#ifdef HYDRO_MESHLESS_FINITE_VOLUME
-            mt_sum += (double)CellP[j].MassTrue;
-#endif
-            ie_sum += (double)CellP[j].InternalEnergy;
-            ip_sum += (double)CellP[j].InternalEnergyPred;
-            for(int k = 0; k < 3; k++) {
-                vp_h ^= sk_pair(id + 31 + k, (double)CellP[j].VelPred[k]);
-            }
-#ifdef MAGNETIC
-            for(int k = 0; k < 3; k++) {
-                bh  ^= sk_pair(id + 41 + k, (double)CellP[j].B[k]);
-                bph ^= sk_pair(id + 51 + k, (double)CellP[j].BPred[k]);
-            }
-#endif
-#ifdef GALSF_SUBGRID_WINDS
-            dt_sum += (double)CellP[j].DelayTime;
-#endif
-#if defined(COSMIC_RAY_FLUID) && defined(SINK_COSMIC_RAYS)
-            for(int kc = 0; kc < N_CR_PARTICLE_BINS; kc++) {
-                cre_h  ^= sk_pair(id + 1001 + kc, (double)CellP[j].CosmicRayEnergy[kc]);
-                crep_h ^= sk_pair(id + 2001 + kc, (double)CellP[j].CosmicRayEnergyPred[kc]);
-                for(int kk = 0; kk < 3; kk++) {
-                    crf_h  ^= sk_pair(id + 3001 + 4*kc + kk, (double)CellP[j].CosmicRayFlux[kc][kk]);
-                    crfp_h ^= sk_pair(id + 4001 + 4*kc + kk, (double)CellP[j].CosmicRayFluxPred[kc][kk]);
-                }
-            }
-#endif
-        }
-    }
-    double am_sum = 0, asm_sum = 0;
-    long ng_sw = 0, ns_sw = 0, nst_sw = 0, nd_sw = 0;
-    for(int a = 0; a < num_active; a++) {
-        am_sum  += (double)per_active_accum[a].accreted_Mass;
-        asm_sum += (double)per_active_accum[a].accreted_Sink_Mass;
-        ng_sw   += per_active_accum[a].n_gas_swallowed;
-        ns_sw   += per_active_accum[a].n_sink_swallowed;
-        nst_sw  += per_active_accum[a].n_star_swallowed;
-        nd_sw   += per_active_accum[a].n_dm_swallowed;
-    }
-
-    /* Sums (double): 0..7 mass/sm/smdot/mt/ie/iep/am/asm, 8 dt_sum,
-     *                9 smr_sum (Sink_Mass_Reservoir).  */
-    double dvals[10] = {mass_sum, sm_sum, smdot_sum, mt_sum, ie_sum, ip_sum, am_sum, asm_sum, 0, 0};
-    long   lvals[6]  = {mass_count, ng_sw, ns_sw, nst_sw, nd_sw, 0};
-    /* Hashes (uint64): 0 vel, 1 dp, 2 vp, 3 B, 4 BPred,
-     *                   5 cre, 6 crep, 7 crf, 8 crfp. */
-    uint64_t hvals[9] = {vel_h, dp_h, vp_h, 0, 0, 0, 0, 0, 0};
-#ifdef MAGNETIC
-    hvals[3] = bh; hvals[4] = bph;
-#endif
-#ifdef GALSF_SUBGRID_WINDS
-    dvals[8] = dt_sum;
-#endif
-#ifdef SINK_ALPHADISK_ACCRETION
-    dvals[9] = smr_sum;
-#endif
-#if defined(COSMIC_RAY_FLUID) && defined(SINK_COSMIC_RAYS)
-    hvals[5] = cre_h;  hvals[6] = crep_h;
-    hvals[7] = crf_h;  hvals[8] = crfp_h;
-#endif
-    double dout[10]; long lout[6]; uint64_t hout[9];
-    MPI_Allreduce(dvals, dout, 10, MPI_DOUBLE,    MPI_SUM,  MPI_COMM_WORLD);
-    MPI_Allreduce(lvals, lout, 6,  MPI_LONG,      MPI_SUM,  MPI_COMM_WORLD);
-    MPI_Allreduce(hvals, hout, 9,  MPI_UINT64_T,  MPI_BXOR, MPI_COMM_WORLD);
-
-    if(ThisTask == 0) {
-        printf("[JSIDE_HASH sink_swk %s] mass_sum=%.17g count=%ld vel_h=%016llx dp_h=%016llx\n",
-               label, dout[0], lout[0],
-               (unsigned long long)hout[0], (unsigned long long)hout[1]);
-        printf("[JSIDE_HASH sink_swk %s] sm_sum=%.17g smdot_sum=%.17g mt_sum=%.17g\n",
-               label, dout[1], dout[2], dout[3]);
-        printf("[JSIDE_HASH sink_swk %s] ie_sum=%.17g iep_sum=%.17g vp_h=%016llx\n",
-               label, dout[4], dout[5], (unsigned long long)hout[2]);
-#ifdef SINK_ALPHADISK_ACCRETION
-        printf("[JSIDE_HASH sink_swk %s] smr_sum=%.17g\n", label, dout[9]);
-#endif
-#ifdef MAGNETIC
-        printf("[JSIDE_HASH sink_swk %s] B_h=%016llx BPred_h=%016llx\n",
-               label, (unsigned long long)hout[3], (unsigned long long)hout[4]);
-#endif
-#ifdef GALSF_SUBGRID_WINDS
-        printf("[JSIDE_HASH sink_swk %s] DelayTime_sum=%.17g\n", label, dout[8]);
-#endif
-#if defined(COSMIC_RAY_FLUID) && defined(SINK_COSMIC_RAYS)
-        printf("[JSIDE_HASH sink_swk %s] CR_E_h=%016llx EPred_h=%016llx Flux_h=%016llx FluxPred_h=%016llx\n",
-               label,
-               (unsigned long long)hout[5], (unsigned long long)hout[6],
-               (unsigned long long)hout[7], (unsigned long long)hout[8]);
-#endif
-        printf("[JSIDE_HASH sink_swk %s] iside accreted_Mass_sum=%.17g accreted_Sink_Mass_sum=%.17g\n",
-               label, dout[6], dout[7]);
-        printf("[JSIDE_HASH sink_swk %s] iside n_gas_sw=%ld n_sink_sw=%ld n_star_sw=%ld n_dm_sw=%ld\n",
-               label, lout[1], lout[2], lout[3], lout[4]);
-        fflush(stdout);
-    }
-}
-#endif /* GIZMO_NLR_JSIDE_HASH_TEST */
 
 
 void sink_swallow_and_kick_loop(void)
 {
-    CPU_Step[CPU_SINK_FEEDSWK] += measure_time();
+    cpu_charge(CPU_SINK_FEEDSWK, measure_time());
     (void)N_gas_swallowed; (void)N_star_swallowed; (void)N_dm_swallowed; (void)N_sink_swallowed;
     /* D1 GPU path — atomic j-writes + ghost writeback; per-source output scatter
      * and MPI_Reduce of swallow counters handled inside the launcher. */
     /* engine: build active list */
     int *active_list = nullptr;
-    int  num_active = 0, num_global_active = 0;
+    int  num_active = 0;
     if(!nlr_build_active_list(SinkSwkSpec::is_active,
-                               &active_list, &num_active, &num_global_active,
+                               &active_list, &num_active,
                                "sinkswk_active_list")) {
-        CPU_Step[CPU_SINK_FEEDSWK] += measure_time();
+        cpu_charge(CPU_SINK_FEEDSWK, measure_time());
         return;
     }
 
@@ -363,14 +219,12 @@ void sink_swallow_and_kick_loop(void)
     int N_gas_sw = 0, N_sink_sw = 0, N_star_sw = 0, N_dm_sw = 0;
     sink_swk_scatter(active_list, num_active, per_active_accum,
                      &N_gas_sw, &N_sink_sw, &N_star_sw, &N_dm_sw);
-
-#ifdef GIZMO_NLR_JSIDE_HASH_TEST
-    {
-        const char *mode_env = getenv("GIZMO_NLR_FORCE_MODE");
-        const char *label = mode_env ? mode_env : "default";
-        sink_swk_dump_jside_hashes(label, per_active_accum, num_active);
-    }
-#endif
+    /* Swallowed gas keeps its slot with zero mass until compaction; anything that kept the gas
+       topology from before this must know (counted on the sink's rank; consumers decide collectively). */
+    if(N_gas_sw > 0) {ghost_exchange_gas_eligibility_changed("sink_swallow_and_kick_loop");}
+    /* Swallowed particles keep their slot, at zero mass and still linked in the tree, until the next rearrange or build,
+       and the node moments are deliberately not refreshed for them: a refresh is an all-node pass, and swallows happen on
+       the smallest steps (see the moment-refresh note in gravtree.cc). */
 
     int Ntot_gas = 0, Ntot_sink = 0, Ntot_star = 0, Ntot_dm = 0;
     MPI_Reduce(&N_gas_sw,  &Ntot_gas,  1, MPI_INT, MPI_SUM, 0, MPI_COMM_WORLD);
@@ -388,7 +242,7 @@ void sink_swallow_and_kick_loop(void)
     myfree(per_active_accum);
     nlr_free_active_list(active_list);
 
-    CPU_Step[CPU_SINK_FEEDSWK] += measure_time();
+    cpu_charge(CPU_SINK_FEEDSWK, measure_time());
 }
 
 
@@ -398,6 +252,7 @@ void sink_swallow_and_kick_loop(void)
 #ifdef SINK_WIND_SPAWN
 void spawn_sink_wind_feedback(void)
 {
+    if(ghost_require_no_live_pool_for_layout_change("spawn_sink_wind_feedback")) {return;}
     int i, n_particles_split = 0, MPI_n_particles_split, dummy_gas_tag=0;
     for(i = 0; i < NumPart; i++)
         if(P[i].Type==0)
@@ -410,7 +265,7 @@ void spawn_sink_wind_feedback(void)
     for (int i : ActiveParticleList)
     {
         long nmax = (int)(0.99*All.MaxPart); if(All.MaxPart-20 < nmax) nmax=All.MaxPart-20; int ptype_can_spawn = 0; if(P[i].Type == 5) {ptype_can_spawn = 1;}
-#ifdef SNE_NONSINK_SPAWN
+#ifdef GALSF_FB_MECHANICAL_SNE_SPAWN
         if(P[i].Type == 4) {ptype_can_spawn = 1;}
 #endif
 #if (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4)
@@ -419,11 +274,14 @@ void spawn_sink_wind_feedback(void)
         if((NumPart+n_particles_split+(int)(2.*(SINK_WIND_SPAWN+0.1)) < nmax) && (ptype_can_spawn==1)) // basic condition: particle is a 'spawner' (sink), and code can handle the event safely without crashing.
         {
             int sink_eligible_to_spawn = 0; // flag to check eligibility for spawning
-            if(P[i].unspawned_wind_mass >= (SINK_WIND_SPAWN)*target_mass_for_wind_spawning(i)) {sink_eligible_to_spawn=1;} // have 'enough' mass to spawn
+            if(*active_unspawned_mass_ptr(i) >= (SINK_WIND_SPAWN)*target_mass_for_wind_spawning(i)) {sink_eligible_to_spawn=1;} // have 'enough' mass to spawn, in whichever reservoir currently holds the discrete-spawn channel
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) && !defined(SINGLE_STAR_SINK_DYNAMICS)
+            if(P[i].Type==5) {if(P[i].Sink_Mdot_ROI <= P[i].Sink_Mdot) {sink_eligible_to_spawn=0;}} // no outflow now to define the launch speed, so the mass banked for spawning waits until there is
+#endif
 #if defined(SINGLE_STAR_SINK_DYNAMICS)
             if(P[i].Type==5) {if((P[i].Mass <= 3.5*P[i].Sink_Formation_Mass) || (P[i].Sink_Mass*UNIT_MASS_IN_SOLAR < 0.01)) {sink_eligible_to_spawn=0;}}  // spawning causes problems in these modules for low-mass sinks, so arbitrarily restrict to this, since it's roughly a criterion on the minimum particle mass. and for <0.01 Msun, in pre-collapse phase, no jets
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
-            if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {sink_eligible_to_spawn=1;}} // spawn the SNe ejecta no matter what the sink or 'unspawned' mass flag actually is
+            if(P[i].Type==5) {if((P[i].ProtoStellarStage == 6) && (P[i].Mass > 0)) {sink_eligible_to_spawn=1;}} // spawn the SNe ejecta no matter what the sink or 'unspawned' mass flag actually is; a sink merged away this step (mass 0) spawns nothing: the survivor took its unspawned mass
 #endif
 #endif
             if(sink_eligible_to_spawn)
@@ -450,7 +308,7 @@ void spawn_sink_wind_feedback(void)
     MPI_Allreduce(&n_particles_split, &MPI_n_particles_split, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
     if(MPI_n_particles_split>0) {
 #ifdef MAINTAIN_TREE_IN_REARRANGE
-        All.NumForcesSinceLastDomainDecomp +=  0.0001 * All.TreeDomainUpdateFrequency * All.TotNumPart; // we can insert spawned particles in the tree, but still a good idea to rebuild the tree every now and then, so we make the next domain+treebuild come a bit sooner; additional cost should be small
+        All.NumForcesSinceLastTreeBuild +=  0.0001 * All.TreeRebuild_ActiveFraction * All.TotNumPart; // we can insert spawned particles in the tree, but still a good idea to rebuild the tree every now and then, so we bring the next treebuild a bit sooner; additional cost should be small
 #else
         TreeReconstructFlag = 1; // otherwise just wipe and rebuild the tree next chance you get - more expensive but more accurate
 #endif
@@ -464,16 +322,17 @@ void spawn_sink_wind_feedback(void)
 }
 
 
-void get_random_orthonormal_basis(int seed, Vec3<double>& nx, Vec3<double>& ny, Vec3<double>& nz)
+/* random orthonormal basis drawn for particle i: site_salt names the call site, event says when (All.Ti_Current, or 0 at initialization) */
+void get_random_orthonormal_basis(int i, uint64_t site_salt, uint64_t event, Vec3<double>& nx, Vec3<double>& ny, Vec3<double>& nz)
 {
-    double phi, cos_theta, sin_theta, sin_phi, cos_phi;
-    phi=2.*M_PI*get_random_number(seed+1+ThisTask), cos_theta=2.*(get_random_number(seed+3+2*ThisTask)-0.5); sin_theta=sqrt(1-cos_theta*cos_theta), sin_phi=sin(phi), cos_phi=cos(phi);
+    double phi, cos_theta, sin_theta, sin_phi, cos_phi; uint64_t draw = 0;
+    phi=2.*M_PI*particle_random_number(i, site_salt, event, draw++), cos_theta=2.*(particle_random_number(i, site_salt, event, draw++)-0.5); sin_theta=sqrt(1-cos_theta*cos_theta), sin_phi=sin(phi), cos_phi=cos(phi);
     /* velocities (determined by wind velocity direction) */
     nz = {sin_theta*cos_phi, sin_theta*sin_phi, cos_theta}; // random z axis
 
     double norm=0;
     while(norm==0){ // necessary in case ny is parallel to nz - believe it or not this happened once!
-        phi=2.*M_PI*get_random_number(seed+4+ThisTask), cos_theta=2.*(get_random_number(seed+5+2*ThisTask)-0.5); sin_theta=sqrt(1-cos_theta*cos_theta), sin_phi=sin(phi), cos_phi=cos(phi);
+        phi=2.*M_PI*particle_random_number(i, site_salt, event, draw++), cos_theta=2.*(particle_random_number(i, site_salt, event, draw++)-0.5); sin_theta=sqrt(1-cos_theta*cos_theta), sin_phi=sin(phi), cos_phi=cos(phi);
         ny = {sin_theta*cos_phi, sin_theta*sin_phi, cos_theta}; // random y axis, needs to have its z component deprojected
         // do Gram-Schmidt to get an orthonormal basis
         ny -= nz * dot(ny, nz); // deproject component along z
@@ -504,26 +363,31 @@ void get_wind_spawn_direction(int i, int num_spawned_this_call, int mode, Vec3<d
     Vec3<double> nx = cross(ny, nz);
     // now do the actual direction based on the mode we're in
     double phi, cos_theta, sin_theta, sin_phi, cos_phi;
+    static constexpr uint64_t SPAWN_DIRECTION_RNG_SALT = gizmo_loop_rng_salt("spawned_cell_direction");
+    const uint64_t draw0 = 4 * (uint64_t) num_spawned_this_call; /* the source's key already changes with every cell it spawns (its generation); the index keeps the draws apart regardless */
     if(mode==0){ // fully random
-        phi=2.*M_PI*get_random_number(num_spawned_this_call+1+ThisTask), cos_theta=2.*(get_random_number(num_spawned_this_call+3+2*ThisTask)-0.5); sin_theta=sqrt(1-cos_theta*cos_theta), sin_phi=sin(phi), cos_phi=cos(phi);
+        phi=2.*M_PI*particle_random_number(i, SPAWN_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, draw0), cos_theta=2.*(particle_random_number(i, SPAWN_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, draw0+1)-0.5); sin_theta=sqrt(1-cos_theta*cos_theta), sin_phi=sin(phi), cos_phi=cos(phi);
         veldir = {sin_theta*cos_phi, sin_theta*sin_phi, cos_theta}; dpdir = veldir;
     } else if (mode==1){ // collimated according to a conical velocity field
         double theta0=0.01, thetamax=30.*(M_PI/180.); // "flattening parameter" and max opening angle of jet velocity distribution from Matzner & McKee 1999, sets the collimation of the jets
 #if !defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
         theta0=1.e-4; thetamax=10.*(M_PI/180.); // narrower opening angle distribution for agn jets
 #endif
-        double theta=atan(theta0*tan(get_random_number(num_spawned_this_call+7+5*ThisTask)*atan(sqrt(1+theta0*theta0)*tan(thetamax)/theta0))/sqrt(1+theta0*theta0)); // biased sampling to get collimation
-        phi=2.*M_PI*get_random_number(num_spawned_this_call+1+ThisTask);
-        cos_theta = cos(theta), sin_theta=sin(theta), sin_phi=sin(phi), cos_phi=cos(phi);
+        double s_mm=sqrt(1+theta0*theta0), mu_min=cos(thetamax), F_min=log((s_mm+mu_min)/(s_mm-mu_min)), F_max=log((s_mm+1.)/(s_mm-1.)); // cells have equal mass and speed, so their number per unit solid angle is the momentum distribution 1/(theta0^2+sin^2(theta)), cut off at thetamax: its cumulative distribution in mu=cos(theta) is F(mu)=ln[(s+mu)/(s-mu)], s^2=1+theta0^2
+        cos_theta = DMIN(1., s_mm*tanh(0.5*(F_min + particle_random_number(i, SPAWN_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, draw0+2)*(F_max-F_min)))); // biased sampling to get collimation
+        phi=2.*M_PI*particle_random_number(i, SPAWN_DIRECTION_RNG_SALT, (uint64_t)All.Ti_Current, draw0+3);
+        sin_theta=sqrt(1-cos_theta*cos_theta), sin_phi=sin(phi), cos_phi=cos(phi);
         veldir = nx*(sin_theta*cos_phi) + ny*(sin_theta*sin_phi) + nz*cos_theta; dpdir = veldir; //converted from angular momentum relative to into standard coordinates
     }
 #if defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     else if (mode==2){ //random 3-axis isotropized - spawn along z axis, then y, then x
-        if(((P[i].ID_generation-1) % 6) == 0) { // need to generate a brand new coordinate frame
-            get_random_orthonormal_basis(P[i].ID_generation, nx, ny, nz);
+        int wind_axis = ((P[i].ID_generation-1) / 2) % 3; // counts spawned pairs, so the three axes are cycled whatever the parity of the generation counter
+        if(wind_axis == 0) { // need to generate a brand new coordinate frame
+            static constexpr uint64_t ISOTROPIZED_WIND_BASIS_RNG_SALT = gizmo_loop_rng_salt("isotropized_wind_basis");
+            get_random_orthonormal_basis(i, ISOTROPIZED_WIND_BASIS_RNG_SALT, (uint64_t)All.Ti_Current, nx, ny, nz);
             veldir = nz; for(k=0; k<3; k++) {P[i].Wind_direction[k]=nx[k]; P[i].Wind_direction[k+3]=ny[k];} dpdir = veldir;
         }
-        else if(((P[i].ID_generation-1) % 6) == 2) {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k];} dpdir = veldir;}
+        else if(wind_axis == 1) {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k];} dpdir = veldir;}
         else {for(k=0; k<3; k++) {veldir[k] = P[i].Wind_direction[k+3];} dpdir = veldir;}
     }
 #endif
@@ -550,38 +414,33 @@ double get_spawned_cell_launch_speed(int i, struct particle_data *pp)
     if(is_particle_a_special_zoom_target(i)) {return 3.e4/UNIT_VEL_IN_KMS;} // need an initial velocity for launch here //
 #endif
     
-#ifdef SNE_NONSINK_SPAWN
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN) && defined(GALSF_FB_FIRE_STELLAREVOLUTION)
     if(pp[i].Type == 4) {
-        double t_gyr = evaluate_stellar_age_Gyr(i); int SNeIaFlag=0; if(t_gyr > 0.03753) {SNeIaFlag=1;}; /* assume SNe before critical time are core-collapse, later are Ia */
-        double Msne=10.5/UNIT_MASS_IN_SOLAR; if(SNeIaFlag) {Msne=1.4/UNIT_MASS_IN_SOLAR;} // average ejecta mass for single event (normalized to give total mass loss correctly)
-        double SNeEgy = (1.0e51/UNIT_ENERGY_IN_CGS);
-#if (GALSF_FB_FIRE_STELLAREVOLUTION > 2)
-        if(SNeIaFlag==0) {double z_eff = pp[i].Metallicity[10]/All.SolarAbundances[10]; if(z_eff < 1) {SNeEgy *= pow(z_eff + 1.e-5 , -0.12);}} // updated to use same metallicity used for stellar evolution, rather than total metallicity, if this derives from pre-explosion winds, etc, for consistency
-#if (FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT > 1)
-        if(i>0) {double z0 = pp[i].Metallicity[0]/All.SolarAbundances[0];
-#if (FIRE_SNE_ENERGY_METAL_DEPENDENCE_EXPERIMENT > 2)
-            SNeEgy *= pow(z0/0.1 + 1.e-3 , -0.2);
-#else
-            SNeEgy *= pow(z0/0.1 + 1.e-3 , -0.1);
+        double t_gyr = evaluate_stellar_age_Gyr(i); int SNeIaFlag = SNe_are_type_Ia(t_gyr);
+        double Msne=10.5; if(SNeIaFlag) {Msne=1.4;} // average ejecta mass for single event in solar, where not set by the yields below
+#ifdef METALS
+        double yields[NUM_METAL_SPECIES]={0}; get_SNe_yields(yields,i,t_gyr,SNeIaFlag,&Msne); // same ejecta mass per event as for the directly-coupled ejecta
 #endif
-        }
+        double v_ej = sqrt(2.0*SNe_energy_per_event(i,SNeIaFlag)/(Msne/UNIT_MASS_IN_SOLAR)); // v_ej in code units
+#if defined(CR_DYNAMICAL_INJECTION_IN_SNE)
+        if(v_ej > 1000./UNIT_VEL_IN_KMS) {v_ej *= sqrt(1. - All.CosmicRay_SNeFraction);} // energy going into CRs, as for the directly-coupled ejecta
 #endif
-#endif
-        return sqrt(2.0*SNeEgy/Msne); // v_ej in code units: assume all SNe = 1e51 erg //
+        return v_ej;
     }
 #endif
 
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
     double Mdot_wind = pp[i].Sink_Mdot_ROI - pp[i].Sink_Mdot;
-    if(Mdot_wind < 0) {return MIN_REAL_NUMBER;} // should be invalid
-    double mdot = pp[i].Sink_Mdot / (pp[i].Sink_Mass / (4.e7 / UNIT_TIME_IN_YR));
+    if(Mdot_wind <= 0) {v_magnitude = MIN_REAL_NUMBER;} else { // no wind here to launch, unless one of the single-star modes below sets its own velocity
+    double mdot = pp[i].Sink_Mdot / sink_eddington_mdot(pp[i].Sink_Mass);
     double L_over_c = evaluate_sink_radiative_efficiency(pp[i].Sink_Mdot,pp[i].Sink_Mass,i) * pp[i].Sink_Mdot * C_LIGHT_CODE;
     double Pdot_rad = 0.;
-    if(mdot > 0.01) {Pdot_rad = L_over_c * DMIN(DMAX(mdot,1.),10.);}
+    if(mdot > (SINK_RIAF_SUBEDDINGTON_MODEL)) {Pdot_rad = L_over_c * DMIN(DMAX(mdot,1.),10.);}
     double sigma_ROI = sqrt(All.G * pp[i].Sink_Mass / pp[i].Sink_ROI);
     double Pdot_turb = 3. * Mdot_wind * sigma_ROI;
     double Pdot_wind = Pdot_rad + Pdot_turb;
-    v_magnitude = Pdot_wind / Mdot_wind; 
+    v_magnitude = Pdot_wind / Mdot_wind;
+    }
     /* // (older deprecated model here)
     double MSINK_4 = pp[i].Sink_Mass * UNIT_MASS_IN_SOLAR / 1.e4; // sink mass in 1e4 Msun to scale
     double lambda_edd_eff = DMAX( pp[i].Sink_Mdot / sink_eddington_mdot(pp[i].Sink_Mass) , 1.e-10 ); // eddington ratio, with floor just to prevent unphysical behaviors
@@ -636,7 +495,7 @@ void get_wind_spawn_magnetic_field(int j, int mode, Vec3<double>& ny, Vec3<doubl
     double Bmag=0, Bmag_0=0;
     {auto Bphys = CellP[j].B * (All.cf_a2inv/volume_for_BtoVB); Bmag = Bphys.norm_sq(); Bmag_0 = CellP[j].B.norm_sq();} // get actual Bfield
     double Bmag_low_rel_to_progenitor = 1.e-10 * sqrt(Bmag); // set to some extremely low value relative to cloned element
-    double u_internal_new_cell = All.Sink_outflow_temperature / (  0.59 * (5./3.-1.) * U_TO_TEMP_UNITS ); // internal energy of new wind cell
+    double u_internal_new_cell = All.Sink_outflow_temperature / (  MEAN_MOLECULAR_WEIGHT_DEFAULT * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS ); // internal energy of new wind cell
     double Bmag_low_rel_to_pressure = 1.e-3 * sqrt(2.*CellP[j].Density*All.cf_a3inv * u_internal_new_cell); // set to beta = 1e6
     Bmag = DMAX(Bmag_low_rel_to_progenitor , Bmag_low_rel_to_pressure); // pick the larger of these (still small) B-field values
 #ifdef MHD_B_SET_IN_PARAMS
@@ -662,10 +521,12 @@ void get_wind_spawn_magnetic_field(int j, int mode, Vec3<double>& ny, Vec3<doubl
 /*! this code copies what was used in merge_split.c for the gas particle split case */
 int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_already_spawned )
 {
-    double total_mass_in_winds = P[i].unspawned_wind_mass;
+    if(ghost_require_no_live_pool_for_layout_change("sink_spawn_particle_wind_shell")) {return 0;}
+    double *unspawned_mass_ptr = active_unspawned_mass_ptr(i); // whichever reservoir currently holds the discrete-spawn channel for this particle
+    double total_mass_in_winds = *unspawned_mass_ptr;
 
     int n_particles_split   = (int) floor( total_mass_in_winds / target_mass_for_wind_spawning(i) ); /* if we set SINK_WIND_SPAWN we presumably wanted to do this in an exactly-conservative manner, which means we want to have an even number here. */
-    int k=0, j;   /* j is a particle index bounded by NumPart (int); was 'long' here pre-port — mismatched gizmo_mark_kernel_radius_dirty_indices(const int*) signature, masked by the sink_env1 #error until that was lifted. */
+    int k=0, j;   /* j is a particle index bounded by NumPart, so int, matching gizmo_mark_kernel_radius_dirty_indices(const int*) */
 
 #if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
     if(P[i].Type==5) {
@@ -694,7 +555,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     if((((int)SINK_WIND_SPAWN) % 2) == 0) {if(( n_particles_split % 2 ) != 0) {n_particles_split -= 1;}} /* n_particles_split was not even. we'll wait to spawn this last particle, to keep an even number, rather than do it right now and break momentum conservation */	
     if( (n_particles_split == 0) || (n_particles_split < 1) ) {return 0;}
     int n0max = DMAX(20 , (int)(3.*(SINK_WIND_SPAWN)+0.1));
-#if defined(SNE_NONSINK_SPAWN)
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
     n0max = DMAX(6 , (int)(3.*(SINK_WIND_SPAWN)+0.1)); // more conservative to spread over more timesteps to avoid nasty overlaps //
 #if (defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)) || defined(SINGLE_STAR_FB_SNE_N_EJECTA_QUADRANT)
     n0max = DMAX(SINGLE_STAR_FB_SNE_N_EJECTA , (int)(3.*(SINK_WIND_SPAWN)+0.1)); if((n0max % 2) != 0) {n0max += 1;} // should ensure n0max is always an even number //
@@ -715,9 +576,21 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
     printf("Task %d wants to create %g mass in wind with %d new particles each of mass %g \n .. splitting sink %d using hydro element %d\n", ThisTask,total_mass_in_winds, n_particles_split, mass_of_new_particle, i, dummy_cell_i_to_clone);
 
-    if(NumPart + num_already_spawned + n_particles_split >= All.MaxPart)
+    /* the spawned wind elements are gas, taking a slot in both P[] and CellP[] at the same index, so
+       both capacities have to hold them */
+    if(!gizmo_particle_index_fits_live_tree(NumPart + num_already_spawned + n_particles_split))
     {
-        printf("On Task=%d with NumPart=%d (+N_spawned=%d) we tried to split a particle, but there is no space left...(All.MaxPart=%d). Try using more nodes, or raising PartAllocFac, or changing the split conditions to avoid this.\n", ThisTask, NumPart, num_already_spawned, All.MaxPart);
+        /* Storage has room; the tree standing right now does not reach these slots, and spawned wind
+         * elements are inserted into it.  Decline this spawn the way the routine already declines
+         * when it is out of room -- the wind is spawned after the next rebuild instead. */
+        printf("On Task=%d we skip spawning %d wind elements from sink %d: the standing tree has only %d particle slots. They can spawn after the next tree rebuild.\n", ThisTask, n_particles_split, i, All.TreeParticleSlots);
+        fflush(stdout);
+        return 0;
+    }
+    if(NumPart + num_already_spawned + n_particles_split >= All.MaxPart ||
+       NumPart + num_already_spawned + n_particles_split >= All.MaxPartGas)
+    {
+        printf("On Task=%d there is no room to spawn a wind element: %d particles are here (+%d already spawned this step) and this rank holds %d particle and %d gas slots. Raise ParticleNumberMemoryImbalance_Limit (PartAllocFactor) so a rank may be assigned more of them, or spread the run over more ranks.\n", ThisTask, NumPart, num_already_spawned, All.MaxPart, All.MaxPartGas);
         fflush(stdout); endrun(8888);
         return 0;   /* no space left: honor the no-split contract (return 0) instead of spawning past MaxPart */
     }
@@ -733,11 +606,14 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
     d_r = DMIN(P[i].SinkRadius, d_r); //launch close to the sink
 #endif
-#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && defined(PARTICLE_EXCISION)
-    if(is_particle_a_special_zoom_target(i)) {double rmin=All.ForceSoftening[3], r=sqrt(r2), r0=0.5*(rmin+r)*(1.+0.1*get_random_number(i+j)); d_r=r0;} // make sure to spawn OUTSIDE of the excision radius!
+#if (defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && defined(PARTICLE_EXCISION)) || defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+    static constexpr uint64_t SPAWN_RADIUS_RNG_SALT = gizmo_loop_rng_salt("spawn_radius");
 #endif
-#if defined(SNE_NONSINK_SPAWN)
-    if(P[i].Type == 4) {double rmin=All.ForceSoftening[4], r=sqrt(r2), r0=0.5*(rmin+r)*(0.5+1.5*get_random_number(i+j)); d_r=r0;} // need a generous padding to ensure no overlaps
+#if defined(SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM) && defined(PARTICLE_EXCISION)
+    if(is_particle_a_special_zoom_target(i)) {double rmin=All.ForceSoftening[3], r=sqrt(r2), r0=0.5*(rmin+r)*(1.+0.1*particle_random_number(i, SPAWN_RADIUS_RNG_SALT, (uint64_t)All.Ti_Current, 0)); d_r=r0;} // make sure to spawn OUTSIDE of the excision radius!
+#endif
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
+    if(P[i].Type == 4) {double rmin=All.ForceSoftening[4], r=sqrt(r2), r0=0.5*(rmin+r)*(0.5+1.5*particle_random_number(i, SPAWN_RADIUS_RNG_SALT, (uint64_t)All.Ti_Current, 1)); d_r=r0;} // need a generous padding to ensure no overlaps
 #endif
     long bin, bin_0; for(bin = 0; bin < TIMEBINS; bin++) {if(TimeBinCount[bin] > 0) break;} /* gives minimum active timebin of any particle */
     bin_0 = bin; int i0 = i; /* save minimum timebin, also save ID of sink particle for use below */
@@ -775,8 +651,17 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 
     // based on the mode we're in, let's pick a fixed orthonormal basis that all spawned elements are aware of
     Vec3<double> jz={0,0,1},jy={0,1,0},jx={1,0,0};  /* set up a coordinate system [xyz if we don't have any other information */
+#ifndef SINGLE_STAR_FB_JETS_TEST_FIXED_Z  /* TESTING ONLY: pin the launch axis to +/-z by keeping the default
+                                  basis, skipping the angular-momentum reorientation and the
+                                  precession below, so a launch geometry can be checked against a
+                                  known axis. Real jets follow the disk/spin axis, so this is not
+                                  physical for production. */
 #ifdef SINK_FOLLOW_ACCRETED_ANGMOM  /* use local angular momentum to estimate preferred directions/coordinates for spawning */
-    if(mode==1){ // set up so that the z axis is the angular momentum vector
+    int set_axis_from_angmom = (mode==1);
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) || defined(SINK_TEST_WIND_MIXED_FASTSLOW)
+    if(P[i].Type==5) {set_axis_from_angmom = 1;} // the mode set above can be isotropic here, but the jet pairs chosen below are collimated and need the axis
+#endif
+    if(set_axis_from_angmom){ // set up so that the z axis is the angular momentum vector
 #ifdef JET_DIRECTION_FROM_KERNEL_AND_SINK // Jgas stores total angmom in COM frame of sink-gas system; use this for direction
         double Jtot=P[i].Jgas_in_Kernel.norm_sq();
         if(Jtot>0) {Jtot=1/sqrt(Jtot); jz = P[i].Jgas_in_Kernel * Jtot;}
@@ -789,7 +674,8 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     }
 #endif
     if(mode == 3){ // if doing an angular grid, need some fixed coordinates to orient it, but want to switch em up each time to avoid artifacts
-        get_random_orthonormal_basis(P[i].ID_generation, jx, jy, jz);
+        static constexpr uint64_t EJECTA_GRID_BASIS_RNG_SALT = gizmo_loop_rng_salt("ejecta_grid_basis");
+        get_random_orthonormal_basis(i, EJECTA_GRID_BASIS_RNG_SALT, (uint64_t)All.Ti_Current, jx, jy, jz);
     }
 #ifdef SINK_WIND_SPAWN_SET_JET_PRECESSION /* rotate the jet angle according to the explicitly-included precession parameters */
     double degree = All.Sink_jet_precess_degree, period = All.Sink_jet_precess_period/UNIT_TIME_IN_GYR; Vec3<double> new_dir;
@@ -802,6 +688,7 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     new_dir[0]= jz[0]*cos(degree/180.*M_PI)-jz[2]*sin(degree/180.*M_PI); new_dir[1]= 1.0*jz[1]; new_dir[2]= jz[0]*sin(degree/180.*M_PI)+jz[2]*cos(degree/180.*M_PI);
     jz[0]= new_dir[0]*cos(2.*M_PI/period*All.Time)-new_dir[1]*sin(2.*M_PI/period*All.Time); jz[1]= new_dir[0]*sin(2.*M_PI/period*All.Time)+new_dir[1]*cos(2.*M_PI/period*All.Time); jz[2]= new_dir[2];
 #endif    
+#endif  /* closes !SINGLE_STAR_FB_JETS_TEST_FIXED_Z */
 
     /* create the  new particles to be added to the end of the particle list :
         i is the sink particle tag, j is the new "spawed" particle's location, dummy_cell_i_to_clone is a dummy gas cell's tag to be used to init the wind particle */
@@ -811,11 +698,19 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
     for(j = NumPart + num_already_spawned; j < NumPart + num_already_spawned + n_particles_split; j++)
     {   /* first, clone the 'dummy' particle so various fields are set appropriately */
         P[j] = P[dummy_cell_i_to_clone]; CellP[j] = CellP[dummy_cell_i_to_clone]; /* set the pointers equal to one another -- all quantities get copied, we only have to modify what needs changing */
+        domain_clear_work_history(j);   /* a new cell, not a copy of the template's work */
+        wakeup_sidecar_mark(j);   /* whole-struct clone inherits the template particle's wakeup into the spawned slot */
+#ifdef MHD_MODIFIED_GRADIENT
+        CellP[j].MG_cgcoeff = 0; CellP[j].MG_piece_token = 0; CellP[j].MG_envelope = 0;   /* a new cell has no MG state (the template's belongs to another place) */
+#endif
+#if defined(RT_INFRARED) && defined(COOLING) && !defined(COOLING_OPERATOR_SPLIT)
+        CellP[j].InternalEnergy_FromIR_Pending = 0; /* a new cell has absorbed no IR yet (the template's belongs to another place) */
+#endif
 
 #if defined(SINK_TEST_WIND_MIXED_FASTSLOW) || defined(SINK_RIAF_SUBEDDINGTON_MODEL)
+        double fraction_to_spawn_in_jet = 0.1; /* fraction of spawned cells by number in jet */
         if(P[i].Type==5) {
-            double masscorrfac_fast = 100.; /* ratio of spawned jet cell mass to non-jet cell mass */
-            double fraction_to_spawn_in_jet = 0.1; /* fraction of spawned cells by number in jet */
+            double masscorrfac_fast = 100.; /* ratio of spawned non-jet cell mass to jet cell mass */
             double frac_clight_jet = 0.1; /* default fraction of C for jet speed */
 #ifdef SINK_TEST_WIND_MIXED_FASTSLOW
             frac_clight_jet = (SINK_TEST_WIND_MIXED_FASTSLOW/UNIT_VEL_IN_KMS) / C_LIGHT_CODE;
@@ -823,32 +718,28 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
             double frac_clight_jet_max = 0.10; //1.0; // don't let the jet be too fast, for physical (superluminal) or numerical (timestep) reasons
             double frac_clight_jet_min = 0.03; //0.1; // don't let the jet be too slow, or it won't behave like a jet; lower jet mass to compensate
+            double f_jet_kinetic = 0.1; // kinetic power given to the jet cells relative to the raw jet power: reduced since very fast jets are difficult to follow, and can lose kinetic energy on un-resolved scales. does not change the CR power
+            //f_jet_kinetic = 1.; // uncomment to couple the full raw jet power as kinetic energy
             double Mdot_wind = P[i].Sink_Mdot_ROI - P[i].Sink_Mdot;
-            if(Mdot_wind > 0)
+            if(Mdot_wind > 0 && P[i].Sink_Mdot > 0)
             {
-                double a_spin = 0.33;
-                double HR = 0.33;
-                double mdot = P[i].Sink_Mdot / (P[i].Sink_Mass / (5.e7/UNIT_TIME_IN_YR));
-                if(mdot < 0.01) {HR = 1;}
-                double eff_jet = 0.1 * pow(a_spin*HR,2);
-                double Mdot_jet = (fraction_to_spawn_in_jet/masscorrfac_fast) * Mdot_wind;
+                double eff_jet = f_jet_kinetic * evaluate_sink_jet_efficiency(P[i].Sink_Mdot,P[i].Sink_Mass);
+                double Mdot_jet = Mdot_wind * fraction_to_spawn_in_jet / (masscorrfac_fast*(1.-fraction_to_spawn_in_jet) + fraction_to_spawn_in_jet);
                 double eta_jet = Mdot_jet / P[i].Sink_Mdot;
                 frac_clight_jet = sqrt(2.*eff_jet/eta_jet); /* scaling so that KE of jet = desired */
-                if(frac_clight_jet > frac_clight_jet_max) { /* superluminal - need more mass in jet to make this make sense */
-                    frac_clight_jet = frac_clight_jet_max; // cap this at luminal
-                    masscorrfac_fast = frac_clight_jet*frac_clight_jet * (fraction_to_spawn_in_jet/(2.*eff_jet)) * (Mdot_wind / P[i].Sink_Mdot); // boost this term to make up the difference
+                if(frac_clight_jet > frac_clight_jet_max || frac_clight_jet < frac_clight_jet_min) { /* outside the allowed speeds: set to the limit, and change the mass in the jet to make up the difference */
+                    frac_clight_jet = DMAX(frac_clight_jet_min , DMIN(frac_clight_jet_max , frac_clight_jet));
+                    masscorrfac_fast = fraction_to_spawn_in_jet/(1.-fraction_to_spawn_in_jet) * (frac_clight_jet*frac_clight_jet/(2.*eff_jet) * (Mdot_wind / P[i].Sink_Mdot) - 1.);
+                    masscorrfac_fast = DMAX(masscorrfac_fast , 0.01); /* if even all of the outflow mass at this speed cannot carry the desired power, this is the most it can do */
                 }
-                if(frac_clight_jet < frac_clight_jet_min) {
-                    frac_clight_jet = frac_clight_jet_min; // cap this at minimum
-                    masscorrfac_fast = frac_clight_jet*frac_clight_jet * (fraction_to_spawn_in_jet/(2.*eff_jet)) * (Mdot_wind / P[i].Sink_Mdot); // boost this term to make up the difference
-                }
-            }
+            } else {fraction_to_spawn_in_jet = 0;} // no accretion, no jet
 #endif
             double m0_newparticlemass_for_target_spawnedmass = mass_of_new_particle_default / (1. - fraction_to_spawn_in_jet * (1.-1./masscorrfac_fast));
             mode = mode_default; mass_of_new_particle=m0_newparticlemass_for_target_spawnedmass; v_magnitude_physical=v_magnitude_physical_default;
             if((j - (NumPart + num_already_spawned)) % 2) {mode=mode_prev; v_magnitude_physical=v_magnitude_physical_prev; mass_of_new_particle=mass_of_new_particle_prev;  /* for every-other particle, need to match previous for conservation */
             } else { /* collimated jet */
-                if(get_random_number(j) < fraction_to_spawn_in_jet) {
+                static constexpr uint64_t JET_OR_WIND_RNG_SALT = gizmo_loop_rng_salt("spawn_jet_or_wind");
+                if(particle_random_number(i, JET_OR_WIND_RNG_SALT, (uint64_t)All.Ti_Current, (uint64_t)(j - (NumPart + num_already_spawned))) < fraction_to_spawn_in_jet) {
                     mode=1; mass_of_new_particle=m0_newparticlemass_for_target_spawnedmass/masscorrfac_fast; v_magnitude_physical = frac_clight_jet * C_LIGHT_CODE;
                 } else { /* isotropic/broad-angle wind */
                     mode=0; mass_of_new_particle=m0_newparticlemass_for_target_spawnedmass; v_magnitude_physical=v_magnitude_physical_default; /* isotropic slow wind */
@@ -864,9 +755,11 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         NumForceUpdate++;
         TimeBinCount[bin]++; TimeBinCountGas[bin]++; PrevInTimeBin[j] = i0; /* likewise add it to the counters that register how many particles are in each timebin */
         NextInTimeBin[j] = NextInTimeBin[i0]; if(NextInTimeBin[i0] >= 0) {PrevInTimeBin[NextInTimeBin[i0]] = j;} NextInTimeBin[i0] = j; if(LastInTimeBin[bin] == i0) {LastInTimeBin[bin] = j;}
-        P[j].Ti_begstep = All.Ti_Current; P[j].Ti_current = All.Ti_Current;
-        P[j].dt_step = GET_INTEGERTIME_FROM_TIMEBIN(bin);
-        P[j].wakeup = -1;
+        /* the new cell joins the active list, so like every particle in it the step it carries must end now: find_timesteps
+           starts its next step at that end (at the start of the run the carried step has zero length) */
+        P[j].dt_step = IMIN(GET_INTEGERTIME_FROM_TIMEBIN(bin), All.Ti_Current);
+        P[j].Ti_begstep = All.Ti_Current - P[j].dt_step; P[j].Ti_current = All.Ti_Current;
+        P[j].wakeup = -1; wakeup_sidecar_mark(j);
         NeedToWakeupParticles_local = 1;
         /* this is a giant pile of variables to zero out. dont need everything here because we cloned a valid particle, but handy anyways */
         P[j].Particle_DivVel = 0; CellP[j].DtInternalEnergy = 0; CellP[j].HydroAccel = {}; P[j].GravAccel = {};
@@ -894,6 +787,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
 #ifdef MHD_NON_IDEAL
         CellP[j].Eta_MHD_OhmicResistivity_Coeff = 0; CellP[j].Eta_MHD_HallEffect_Coeff = 0; CellP[j].Eta_MHD_AmbiPolarDiffusion_Coeff = 0;
+#ifdef MHD_NON_IDEAL_EVOLVED_FLUX
+        CellP[j].NonIdealMHDFlux = {}; CellP[j].NonIdealMHDFluxPred = {};
+#endif
 #endif
 #ifdef VISCOSITY
         CellP[j].Eta_ShearViscosity = 0; CellP[j].Zeta_BulkViscosity = 0;
@@ -950,9 +846,9 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
 #endif
         P[i].dp -= P[j].Mass * P[i].Vel; /* track momentum change from mass loss for tree node update */
         P[i].Mass -= P[j].Mass; /* make sure the operation is mass conserving! */ if(P[i].Type==0) {CellP[i].Mass = P[i].Mass;}
-        P[i].unspawned_wind_mass -= P[j].Mass; /* remove the mass successfully spawned, to update the remaining unspawned mass */
+        *unspawned_mass_ptr -= P[j].Mass; /* remove the mass successfully spawned, to update the remaining unspawned mass in whichever reservoir is active */
 
-#if defined(METALS) && (defined(SINGLE_STAR_FB_JETS) || defined(SINGLE_STAR_FB_WINDS) || defined(SINGLE_STAR_FB_SNE) || defined(SNE_NONSINK_SPAWN) || (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4))
+#if defined(METALS) && (defined(SINGLE_STAR_FB_JETS) || defined(SINGLE_STAR_FB_WINDS) || defined(SINGLE_STAR_FB_SNE) || defined(GALSF_FB_MECHANICAL_SNE_SPAWN) || (SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_SPECIALBOUNDARIES >= 4))
         double yields[NUM_METAL_SPECIES]={0}; get_jet_yields(yields,i); // default to jet-type
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(SINGLE_STAR_FB_WINDS)
         if(P[i].Type==5) {if((P[i].ProtoStellarStage == 5) && (P[i].wind_mode==1)) {get_wind_yields(yields,i);}} // get abundances in wind
@@ -966,6 +862,15 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         // actually lay down position and velocities using coordinate basis
         get_wind_spawn_direction(i, j - (NumPart + num_already_spawned), mode, jy, jz, veldir, dpdir);
         P[j].Pos = P[i].Pos + dpdir*d_r; P[j].Vel = P[i].Vel + veldir*(v_magnitude_physical*All.cf_atime); CellP[j].VelPred = P[j].Vel; // convert to code (comoving) velocity units
+#if defined(USE_TIMESTEP_DILATION_FOR_ZOOMS)
+        /* the clone inherited the template cell's factor, which belongs to a different position; this
+           cell was assigned a timebin and Ti_begstep of its own above, so freeze its factor here at
+           the position just laid down, as any other timestep assignment would */
+        P[j].TimestepDilationFactor = return_timestep_dilation_factor(j, P);
+#endif
+#ifdef TURB_DRIVING
+        turb_accel_refresh_for_new_step(j, -1);
+#endif
 
         /* condition number, smoothing length, and density */
         CellP[j].ConditionNumber *= 100.0; /* boost the condition number to be conservative, so we don't trigger madness in the kernel */
@@ -984,12 +889,30 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         }
         /* New particle's KernelRadius was just initialized. Mark h-dirty for
          * all caches that survive across this spawn (caches whose range covers
-         * j). Pool-membership for this new index will be handled in commit C
-         * via notify_pool_changed; for now this h-dirty mark keeps the
-         * compact_xyzh.h slot fresh-on-next-build. */
-        gizmo_mark_kernel_radius_dirty_indices(&j, 1);
+         * j). The new particle is appended, so a kept index built before it
+         * fails its particle-count check and is rebuilt; this h-dirty mark keeps
+         * the compact_xyzh.h slot fresh-on-next-build. */
+        gizmo_mark_kernel_radius_only_dirty_indices(&j, 1);   /* its position and type are announced when it is inserted */
 #endif
 #endif
+        /* The density above is only a guess for the single timestep before this cell's first density
+           pass, but it has to be positive and finite: a zero seed -- which is what the spawning sink
+           hands over whenever no gas lies inside its own kernel, so its density estimator is empty --
+           gives zero pressure, a 0/0 sound speed, zero conduction and viscosity timesteps, and an
+           infinite cell volume in the magnetic field seed below. Fall back to, and keep a loose floor
+           well below, the density the density loop itself assigns an element with no neighbors in its
+           kernel. The floor is deliberately far under that value because the seeded kernel radius can
+           badly under-estimate the converged one, which would over-estimate the density. */
+        double rho_alone_in_kernel = 0;
+        if((P[j].KernelRadius > 0) && isfinite(P[j].KernelRadius)) {rho_alone_in_kernel = P[j].Mass / (VOLUME_NORM_COEFF_FOR_NDIMS * pow((double)P[j].KernelRadius, (double)NUMDIMS));}
+        if(!(rho_alone_in_kernel > 0) || !isfinite(rho_alone_in_kernel)) {rho_alone_in_kernel = CellP[dummy_cell_i_to_clone].Density;} /* the cloned element always has positive density */
+        if(!(CellP[j].Density > 0) || !isfinite(CellP[j].Density)) {CellP[j].Density = rho_alone_in_kernel;}
+        CellP[j].Density = DMAX(CellP[j].Density , 0.01 * rho_alone_in_kernel);
+#ifdef HYDRO_EXPLICITLY_INTEGRATE_VOLUME
+        CellP[j].Density_ExplicitInt = 0; /* unset: the first density pass starts it from this cell's own kernel density, not the clone's or the seed guess above */
+        CellP[j].KernelDensityForVolumeRelaxation = 0; /* set by this cell's first density pass */
+#endif
+
         /* note, if you want to use this routine to inject magnetic flux or cosmic rays, do this below */
 #if defined(SINK_WIND_SPAWN_SET_BFIELD_POLTOR)
         CellP[j].IniDen = -1. * CellP[j].Density; /* this is essentially acting like a bitflag, to signal to the code that the density needs to be recalculated because a spawn event just occurred */
@@ -1004,46 +927,81 @@ int sink_spawn_particle_wind_shell( int i, int dummy_cell_i_to_clone, int num_al
         int k_CRegy; for(k_CRegy=0;k_CRegy<N_CR_PARTICLE_BINS;k_CRegy++) /* initialize CR energy and other related terms to nil */
         {
             CellP[j].CosmicRayEnergyPred[k_CRegy]=CellP[j].CosmicRayEnergy[k_CRegy]=CellP[j].DtCosmicRayEnergy[k_CRegy]=0;
+#if defined(TRANSPORT_SUBCYCLE) && !defined(CRFLUID_EVOLVE_SCATTERINGWAVES) && !defined(CRFLUID_EVOLVE_SPECTRUM)
+            CellP[j].DtCosmicRayEnergy_StreamingLoss[k_CRegy]=0;
+#endif
 #ifdef CRFLUID_EVOLVE_SPECTRUM
             CellP[j].CosmicRay_Number_in_Bin[k_CRegy]=CellP[j].DtCosmicRay_Number_in_Bin[k_CRegy]=0;
 #endif
             CellP[j].CosmicRayFlux[k_CRegy] = {}; CellP[j].CosmicRayFluxPred[k_CRegy] = {};
 #ifdef CRFLUID_EVOLVE_SCATTERINGWAVES
-            CellP[j].CosmicRayAlfvenEnergy[k_CRegy] = {}; CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy] = {}; CellP[j].DtCosmicRayAlfvenEnergy[k_CRegy] = {};
+            for(int kAlf = 0; kAlf < 2; kAlf++) {CellP[j].CosmicRayAlfvenEnergy[k_CRegy][kAlf] = CellP[j].CosmicRayAlfvenEnergyPred[k_CRegy][kAlf] = CellP[j].DtCosmicRayAlfvenEnergy[k_CRegy][kAlf] = 0;}
 #endif
         } /* complete CR initialization to null */
 #endif
-        CellP[j].InternalEnergy = All.Sink_outflow_temperature / (  0.59 * (5./3.-1.) * U_TO_TEMP_UNITS ); /* internal energy, determined by desired wind temperature (assume fully ionized primordial gas with gamma=5/3) */
+        CellP[j].InternalEnergy = All.Sink_outflow_temperature / (  MEAN_MOLECULAR_WEIGHT_DEFAULT * (GAMMA_DEFAULT-1.) * U_TO_TEMP_UNITS ); /* internal energy, determined by desired wind temperature (assume fully ionized primordial gas with gamma=5/3) */
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
         CellP[j].InternalEnergy = 0.01 * (0.5*v_magnitude_physical*v_magnitude_physical); /* set to be 1% of the kinetic energy of the ejecta, here */
 #endif
 #if defined(SINGLE_STAR_FB_SNE) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
         double sne_energy_fraction_in_thermal = 1.e-3;
-        if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {CellP[j].InternalEnergy = All.MinGasTemp / (  0.59 * (5./3.-1.) * U_TO_TEMP_UNITS ) + sne_energy_fraction_in_thermal/(1.-sne_energy_fraction_in_thermal) * pow(single_star_SN_velocity(i),2.0);}}
+        if(P[i].Type==5) {if(P[i].ProtoStellarStage == 6) {CellP[j].InternalEnergy = All.MinGasTemp / (  MEAN_MOLECULAR_WEIGHT_MOLECULAR * (1.4-1.) * U_TO_TEMP_UNITS ) + sne_energy_fraction_in_thermal/(1.-sne_energy_fraction_in_thermal) * pow(single_star_SN_velocity(i),2.0);}}
 #endif
         CellP[j].InternalEnergyPred = CellP[j].InternalEnergy;
+        CellP[j].MeanMolecularWeight = MEAN_MOLECULAR_WEIGHT_DEFAULT; CellP[j].Gamma = GAMMA_DEFAULT; /* the ionized ideal gas assumed when the energy above was set from a desired temperature */
+        CellP[j].Temperature = CellP[j].gas_temperature_from_u(CellP[j].InternalEnergy);
+        set_eos_pressure(j, P, CellP); /* the clone carries the template's cached pressure: recompute it for this cell's own energy and density */
+#ifdef CHIMES
+        /* the new cell's own CHIMES state, as a split makes one: the clone's solver settings, arrays of its own (never the clone's), and
+           abundances for new material in the state every cell of the run starts in (InitIonState), with this cell's elements; its next
+           cooling step evolves them */
+        ChimesGasVars[j] = ChimesGasVars[dummy_cell_i_to_clone];
+        allocate_gas_abundances_memory(&(ChimesGasVars[j]), &ChimesGlobalVars);
+#ifdef COOL_METAL_LINES_BY_SPECIES
+        chimes_update_element_abundances(j, P, CellP);
+#endif
+        ChimesGasVars[j].InitIonState = ChimesInitIonState;
+        initialise_gas_abundances(&(ChimesGasVars[j]), &ChimesGlobalVars);
+        chimes_cache_solved_state(j, CellP[j].InternalEnergy, CellP);
+#ifdef CHIMES_TURB_DIFF_IONS
+        chimes_update_turbulent_abundances(j, 1, P, CellP); /* the abundance-times-mass of this cell, not the clone's */
+#endif
+#endif
+#ifdef EOS_ANCHOR_INTERNALENERGY_IN_DRIFTS
+        CellP[j].u_anchor = CellP[j].InternalEnergy;
+#endif
 
 #if defined(COSMIC_RAY_FLUID) && defined(SINK_COSMIC_RAYS) /* inject cosmic rays alongside wind injection */
         double eps_cr = evaluate_sink_cosmicray_efficiency(P[i].Sink_Mdot,P[i].Sink_Mass,i);
-        double fac_wind_corr = All.Sink_accreted_fraction / (1.-All.Sink_accreted_fraction);
-        double dEcr = eps_cr * P[j].Mass * fac_wind_corr * C_LIGHT_CODE*C_LIGHT_CODE;
+        double fac_wind_corr = All.Sink_accreted_fraction / (1.-All.Sink_accreted_fraction); /* ratio of accretion to outflow rate */
 #ifdef SINK_RIAF_SUBEDDINGTON_MODEL
-        dEcr = eps_cr * 0.5 * v_magnitude_physical*v_magnitude_physical * P[j].Mass; /* in this case, eps_cr refers to fraction relative to KE going into jet spawns */
-        if(mass_of_new_particle > 2.*mass_of_new_particle_default/masscorrfac_fast) {dEcr=0;} /* only the jet cells carry CR energy */
+        /* here eps_cr is relative to the raw jet power set by the physical model. this is not the kinetic energy of the spawned cells, which can be launched slower and does not limit it */
+        if(P[i].Type==5) {
+            double Mdot_wind = P[i].Sink_Mdot_ROI - P[i].Sink_Mdot; fac_wind_corr = 0;
+            if(Mdot_wind > 0) {fac_wind_corr = evaluate_sink_jet_efficiency(P[i].Sink_Mdot,P[i].Sink_Mass) * P[i].Sink_Mdot / Mdot_wind;}
+        } else {fac_wind_corr = 0.5 * v_magnitude_physical*v_magnitude_physical / (C_LIGHT_CODE*C_LIGHT_CODE);} /* no accretion model for other sources: relative to the kinetic energy */
 #endif
-#if defined(SINK_TEST_WIND_MIXED_FASTSLOW)
-        if(mass_of_new_particle < 2.*mass_of_new_particle_default/masscorrfac_fast) {dEcr*=masscorrfac_fast;} else {dEcr=0;}
+        double dEcr = eps_cr * P[j].Mass * fac_wind_corr * C_LIGHT_CODE*C_LIGHT_CODE;
+#if defined(SINK_RIAF_SUBEDDINGTON_MODEL) || defined(SINK_TEST_WIND_MIXED_FASTSLOW)
+        if(mode != 1) {dEcr=0;} else if(P[i].Type==5) {dEcr *= mass_of_new_particle_default / (fraction_to_spawn_in_jet * P[j].Mass);} /* only the jet cells carry CR energy: weight by their mass and number fraction so the total over the outflow is preserved */
 #endif
+        if(P[i].Type==4) {dEcr=0;} /* stellar ejecta are not powered by accretion: their CRs are injected below */
 #if defined(SINK_CR_INJECTION_AT_TERMINATION)
         CellP[j].Sink_CR_Energy_Available_For_Injection = dEcr;     /* store energy for later injection */
 #else
-        inject_cosmic_rays(dEcr, v_magnitude_physical, 5, j, veldir.data, CellP); /* inject directly */
+        inject_cosmic_rays(dEcr, v_magnitude_physical, 5, j, veldir.data, P, CellP, -1); /* inject directly */
 #endif
+#endif
+#if defined(COSMIC_RAY_FLUID) && defined(CR_DYNAMICAL_INJECTION_IN_SNE) && defined(GALSF_FB_MECHANICAL_SNE_SPAWN) /* CRs from SNe carried by the spawned ejecta: same fraction of the initial ejecta energy as for the directly-coupled ejecta */
+        if(P[i].Type==4) {
+            double v_ej_initial = v_magnitude_physical / sqrt(1. - All.CosmicRay_SNeFraction); // the launch speed already accounts for the energy going into CRs
+            if(v_ej_initial > 1000./UNIT_VEL_IN_KMS) {inject_cosmic_rays(All.CosmicRay_SNeFraction * 0.5*v_ej_initial*v_ej_initial * P[j].Mass, v_ej_initial, 0, j, veldir.data, P, CellP, -1);}
+        }
 #endif
         /* Note: New tree construction can be avoided because of  `force_add_element_to_tree()' */
         force_add_element_to_tree(i0, j);// (buggy) /* we solve this by only calling the merge/split algorithm when we're doing the new domain decomposition */
     }
-    if(P[i].unspawned_wind_mass < 0) {P[i].unspawned_wind_mass=0;}
+    if(*unspawned_mass_ptr < 0) {*unspawned_mass_ptr=0;}
     return n_particles_split;
 }
 #endif
@@ -1061,7 +1019,14 @@ void special_rt_feedback_injection(void)
     for(k=0;k<SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM;k++) {mspecial_tot += All.Mass_of_SpecialParticle[k];}
     if(mspecial_tot <= 0) {return;}
     double delta_wt_sum = 0, delta_wt_sumsum, r_min = All.ForceSoftening[3] * All.cf_atime, r_max = 5. * r_min, dt = All.TimeStep, subgrid_lum = L0_cgs / (UNIT_ENERGY_IN_CGS/UNIT_TIME_IN_CGS), de_00 = subgrid_lum * dt; if(dt <= 0) {return;}
-    int n_wt = 0, i; for(i=0;i<NumPart;i++) {
+    /* Owner-only scans: bound by the LOCAL particle count, not NumPart. A live
+       ghost pool (hydro-corridor span / TRANSPORT_SUBCYCLE) extends NumPart with
+       ghost COPIES of remote particles: including them here double-counts the
+       MPI-summed weight normalization below (owner rank + ghost-holding rank),
+       and a ghost copy of the target BH would absorb the reservoir update into
+       a discarded slot. ghost_get_num_local()==NumPart when no pool is live. */
+    int n_local_real = ghost_get_num_local();
+    int n_wt = 0, i; for(i=0;i<n_local_real;i++) {
         if(is_particle_a_special_zoom_target(i)) {iBH0=i;}
         if(P[i].Type != 0) {continue;}
         Vec3<double> dp{All.cf_atime*(double)P[i].Pos[0], All.cf_atime*(double)P[i].Pos[1], All.cf_atime*(double)P[i].Pos[2]};
@@ -1073,7 +1038,7 @@ void special_rt_feedback_injection(void)
     MPI_Allreduce(&delta_wt_sum, &delta_wt_sumsum, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD); // collect the information on weight sums
     if(All.Time <= All.TimeBegin) {return;}
     if(delta_wt_sumsum <= 0) {return;}
-    for(i=0;i<NumPart;i++) {
+    for(i=0;i<n_local_real;i++) {   /* owner-only: see bound rationale above */
         if(P[i].Type != 0) {continue;}
         Vec3<double> dp{All.cf_atime*(double)P[i].Pos[0], All.cf_atime*(double)P[i].Pos[1], All.cf_atime*(double)P[i].Pos[2]};
         double r2 = dp.norm_sq(), wt, wt_new=0, r, de;
@@ -1090,9 +1055,36 @@ void special_rt_feedback_injection(void)
         P[iBH0].unspawned_wind_mass += MdotJetMsunYr * dt * (6.304e25 * UNIT_TIME_IN_CGS/UNIT_MASS_IN_CGS); // will sent to jets subroutine, for spawning, alongside radiation injection //
         double n_unspawned = P[iBH0].unspawned_wind_mass / ((SINK_WIND_SPAWN)*target_mass_for_wind_spawning(iBH0)); // number of spawned gas cells that can be made from the mass in the reservoir
         if(n_unspawned> Max_Unspawned_MassUnits_fromSink) {Max_Unspawned_MassUnits_fromSink = n_unspawned;} // track the maximum integer number of elements this sink could spawn
-        P[iBH0].Sink_Specific_AngMom[0]=1; P[iBH0].Sink_Specific_AngMom[1]=0; P[iBH0].Sink_Specific_AngMom[2]=0; // HACK FOR NOW!!!! (will fix to desired direction in future)
+        P[iBH0].Sink_Specific_AngMom[0]=1; P[iBH0].Sink_Specific_AngMom[1]=0; P[iBH0].Sink_Specific_AngMom[2]=0; // placeholder direction; not yet set to the desired physical direction
     }
     return;
+}
+#endif
+
+
+#ifdef SINK_WIND_SPAWN
+/* Which reservoir currently feeds discrete spawning. This must agree with the channel that
+   target_mass_for_wind_spawning() below prices cells for, or mass banks at one resolution and spawns at
+   another. Only the STARFORGE accretion-jet channel banks into unspawned_jet_mass: that is a type-5 sink
+   in a build that compiles the jets, and it is the same eligibility single_star_jet_mdot() applies. SNe
+   ejecta always uses unspawned_wind_mass, and at main sequence the winds use it while they hold the
+   channel. The black-hole outflow producer also writes unspawned_wind_mass; the jets ARE compiled in that
+   build, but it deposits onto a special zoom target, which is type 3, so it never addresses a particle this
+   function routes to the jet reservoir. Keep that in mind if the special-target type ever changes. */
+double* active_unspawned_mass_ptr(int i)
+{
+#ifdef SINGLE_STAR_FB_JETS
+    if(P[i].Type == 5) {
+#if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+        if(P[i].ProtoStellarStage >= 6) {return &P[i].unspawned_wind_mass;} // supernova ejecta, and anything folded in on the way past it. This must not require SINGLE_STAR_FB_WINDS: a jets+SNe build still reaches stage 6, and routing it to the jet reservoir would bank the ejecta in one reservoir and drain the other
+#endif
+#if defined(SINGLE_STAR_FB_WINDS) && defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION)
+        if((P[i].ProtoStellarStage == 5) && (P[i].wind_mode == 1)) {return &P[i].unspawned_wind_mass;} // main-sequence winds hold the channel
+#endif
+        return &P[i].unspawned_jet_mass; // jets are the only, or the currently dominant, discrete-spawn channel
+    }
+#endif
+    return &P[i].unspawned_wind_mass;
 }
 #endif
 
@@ -1107,7 +1099,7 @@ double target_mass_for_wind_spawning(int i)
     if(is_particle_a_special_zoom_target(i)) {return 1.e-6/UNIT_MASS_IN_SOLAR;} //
 #endif
 
-#if defined(SNE_NONSINK_SPAWN)
+#if defined(GALSF_FB_MECHANICAL_SNE_SPAWN)
     if(P[i].Type==4) {return 0.5 / UNIT_MASS_IN_SOLAR;} // replace later as needed //
 #endif
     
@@ -1119,7 +1111,7 @@ double target_mass_for_wind_spawning(int i)
         if((All.Cell_Spawn_Mass_ratio_MS>0.0)&&(P[i].ProtoStellarStage == 5)&&(P[i].wind_mode==1)) {return All.Cell_Spawn_Mass_ratio_MS * P[i].Sink_Formation_Mass;} //use different (probably lower) mass for winds than for jets (will also reduce it for MS jets, but that should be fine)
         else {return All.Sink_outflow_particlemass * P[i].Sink_Formation_Mass;}
 #else // we specify the absolute value
-        if((P[i].ProtoStellarStage == 5) && (P[i].wind_mode==1)) {return All.Cell_Spawn_Mass_ratio_MS;} // specified absolute mass resolution for stellar winds
+        if((P[i].ProtoStellarStage == 5) && (P[i].wind_mode == 1)) {return (All.Cell_Spawn_Mass_ratio_MS > 0) ? All.Cell_Spawn_Mass_ratio_MS : All.Sink_outflow_particlemass;} // the winds hold the discrete-spawn channel: use their specified absolute mass resolution, falling back to the outflow particle mass if it is not set. If the jets hold the channel instead, even at main sequence, fall through below to the jet mass
         else if(P[i].ProtoStellarStage == 6) {return P[i].Sink_Formation_Mass;} // If supernova, use the nominal "average" mass resolution
 #endif
     }

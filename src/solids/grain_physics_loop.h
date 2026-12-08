@@ -1,5 +1,5 @@
 /* solids/grain_physics_loop.h — Spec definitions for the runner-template port
- * of the grain_physics neighbor loops (B7).
+ * of the grain_physics neighbor loops.
  *
  * Three independent Specs:
  *   GrainBackrxSpec    — grain→gas momentum backreaction (GRAIN_BACKREACTION).
@@ -45,9 +45,8 @@
  * Neighbors: gas particles (Type==0).
  * Writes: atomic j-side updates to P[j].Vel, P[j].dp, P[j].Grain_AccelTimeMin,
  *         CellP[j].VelPred (+ GRAIN_EVOLUTION fields). Ghost writeback required.
- * AccumData: empty (no i-side reduction). Oracle compare is vacuous — validation
- * relies on MA-N cross-rank ghost-writeback records count and PA-vs-PB field
- * comparison (see OPEN_3d_grain_physics_design.md §E).
+ * AccumData: empty (no i-side reduction) — validation relies on cross-rank
+ * ghost-writeback record count and field comparison.
  * ========================================================================== */
 #if defined(GRAIN_BACKREACTION)
 
@@ -61,30 +60,30 @@ struct GrainBackrxActiveState {
 
 /* AccumData: empty — GrainBackrxSpec does no per-source reduction. */
 struct GrainBackrxAccum {
-    char _unused;
+    /* Placeholder: this loop scatters to neighbours and reduces nothing on the
+     * source side. Sized to a whole int so it satisfies the shuffle-width rule
+     * the device lane reduction asserts (see NlrAccumReducer). */
+    char _unused[4];
 };
 
-/* DeviceContext: extends base with oracle_dry_run so set_oracle_brute_pass can
- * suppress j-writes during the brute oracle pass (blocker fix: without this,
- * the oracle pass would fire grain_backrx_pair_kernel atomics before production,
+/* DeviceContext: extends base.
  * applying backreaction twice). Same pattern as ThermalFBDeviceContext. */
 struct GrainBackrxDeviceContext : NeighborLoopDeviceContextBase {
-    bool oracle_dry_run = false;
 };
 
 /* NeighborData: carries the array-level P/CellP pointers + neighbor index j
  * so pair_kernel can forward to grain_backrx_pair_kernel(local, j, P, CellP,
- * dp, r2) without physics duplication. oracle_dry_run is propagated from ctx
- * to suppress j-writes during the brute oracle pass. */
+ * dp, r2) without physics duplication. */
 struct GrainBackrxNeighborData {
     struct particle_data *P_arr;
     struct gas_cell_data *CellP_arr;
     int  j;
-    bool oracle_dry_run;
 };
 
 struct GrainBackrxSpec {
     static constexpr const char *loop_name = "grain_backrx";
+    static constexpr bool keeps_neighbour_mass_positive = true;   /* its neighbour writes are the drag back-reaction on velocity/momentum only */
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: drag back-reaction atomic_add(Pj.Vel/dp)+atomic_min(AccelTimeMin), stable Pj snapshot, no read-back -> ulp */
 
     static constexpr int                    search_mode        = MODE_B_SEARCH_ONEWAY;
     static constexpr unsigned int           neighbor_type_mask = 1u << 0;  /* gas */
@@ -94,10 +93,8 @@ struct GrainBackrxSpec {
     /* GasOnly: all j-neighbors are Type==0 gas. */
     static constexpr SidxCacheKind sidx_cache_kind           = SidxCacheKind::GasOnly;
     static constexpr bool          uses_ghost_writeback      = true;
+    static constexpr bool writes_neighbour_motion = true;   /* the grain back-reaction kicks the gas */
     static constexpr bool          uses_ghost_write_detector = false;
-
-    /* AccumData is empty; oracle compare is vacuous. */
-    static constexpr double accum_tolerance = 1e-10;
 
     using CallScalars    = NlrCommonScalars;
     using ActiveData     = GrainBackrxActiveState;
@@ -120,15 +117,16 @@ struct GrainBackrxSpec {
     static void        apply_active_writeback(const neighbor_loop_args& args,
                                               int active_slot, int i,
                                               const AccumData& accum);
-    static void        merge_accum(AccumData& local_accum, const AccumData& peer_accum);
-    static double      compare_accum(const AccumData& local, const AccumData& oracle);
-    static void        set_oracle_brute_pass(DeviceContext& ctx, bool on);
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& /*local_accum*/,
+                            const AccumData& /*peer_accum*/)
+    {}
     static void        ghost_writeback_begin(const neighbor_loop_args& args,
                                              const NeighborLoopPlan& plan);
     static void        ghost_writeback_end  (const neighbor_loop_args& args,
                                              const NeighborLoopPlan& plan);
     /* populate_device_context: required because DeviceContext extends the base.
-     * oracle_dry_run is default-initialized to false; no UVM allocation needed. */
+     * No UVM allocation needed. */
     static void populate_device_context(const neighbor_loop_args& /*args*/,
                                         DeviceContext& /*ctx*/) {}
 
@@ -169,7 +167,6 @@ struct GrainBackrxSpec {
         n.P_arr         = ctx.P;
         n.CellP_arr     = ctx.CellP;
         n.j             = j;
-        n.oracle_dry_run = ctx.oracle_dry_run;
         return n;
     }
 
@@ -177,12 +174,8 @@ struct GrainBackrxSpec {
     static void pair_kernel(const ActiveData& active,
                             const NeighborData& nb,
                             AccumData& /*accum*/,
-                            NoScatter& /*scatter*/) {
-        /* Suppress j-writes during the oracle brute pass so the pass does not
-         * apply backreaction before production (double-application bug). The
-         * oracle pass validates search parity only; AccumData is empty so the
-         * compare is vacuous regardless. */
-        if(nb.oracle_dry_run) return;
+                            NoScatter& /*scatter*/,
+                            const CallScalars& /*cs*/) {
         if(active.h_search <= 0) return;
         if(nb.P_arr == nullptr || nb.CellP_arr == nullptr) return;
 #ifdef HYDRO_MULTIFLUID
@@ -246,6 +239,7 @@ struct GasGrainRTNeighborData {
 
 struct GrainRTGasSpec {
     static constexpr const char *loop_name = "grain_rt_gas";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (out merged to accum post-pair); no j-write, no atomics -> threaded eval bit-identical */
 
     /* SYMMETRIC: grain kernel radius at j filters pairs (h_to_use = P[j].KernelRadius
      * inside gasgrain_rt_gas_search_pair_kernel). SYMMETRIC mode ensures pairs
@@ -263,8 +257,6 @@ struct GrainRTGasSpec {
     static constexpr SidxCacheKind sidx_cache_kind           = SidxCacheKind::None;
     static constexpr bool          uses_ghost_writeback      = false;
     static constexpr bool          uses_ghost_write_detector = false;
-
-    static constexpr double accum_tolerance = 1e-10;
 
     using CallScalars    = NlrCommonScalars;
     using ActiveData     = GasGrainRTActiveState;
@@ -284,9 +276,20 @@ struct GrainRTGasSpec {
     static void        apply_active_writeback(const neighbor_loop_args& args,
                                               int active_slot, int i,
                                               const AccumData& accum);
-    static void        merge_accum(AccumData& local_accum, const AccumData& peer_accum);
-    static double      compare_accum(const AccumData& local, const AccumData& oracle);
-    static void        set_oracle_brute_pass(DeviceContext& ctx, bool on);
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum)
+    {
+        local_accum.InterpolatedGeometricDustCrossSection +=
+            peer_accum.InterpolatedGeometricDustCrossSection;
+        for(int k = 0; k < N_RT_FREQ_BINS; k++) {
+            local_accum.Interpolated_Opacity[k] += peer_accum.Interpolated_Opacity[k];
+        }
+#if defined(MHD_BATTERY_MECHANISMS) && (MHD_BATTERY_MECHANISMS & 8)
+        for(int k = 0; k < 3; k++) {
+            local_accum.J_dust_contribution[k] += peer_accum.J_dust_contribution[k];
+        }
+#endif
+    }
 
     /* Device hooks — header-inline. */
 
@@ -342,7 +345,8 @@ struct GrainRTGasSpec {
     static void pair_kernel(const ActiveData& active,
                             const NeighborData& nb,
                             AccumData& accum,
-                            NoScatter& /*scatter*/) {
+                            NoScatter& /*scatter*/,
+                            const CallScalars& /*cs*/) {
         if(active.h_search <= 0) return;
         if(nb.P_arr == nullptr) return;
         Vec3<double> dp;
@@ -380,6 +384,7 @@ struct GrainRTGasSpec {
 
 struct GrainRTGrainSpec {
     static constexpr const char *loop_name = "grain_rt_grain";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::BitwiseReadonly; /* i-side AccumData only (out.Interpolated_Radiation_Acceleration merged post-pair); no j-write, no atomics -> threaded eval bit-identical */
 
     static constexpr int                    search_mode        = MODE_B_SEARCH_ONEWAY;
     static constexpr unsigned int           neighbor_type_mask = 1u << 0;  /* gas */
@@ -390,8 +395,6 @@ struct GrainRTGrainSpec {
     static constexpr SidxCacheKind sidx_cache_kind           = SidxCacheKind::GasOnly;
     static constexpr bool          uses_ghost_writeback      = false;
     static constexpr bool          uses_ghost_write_detector = false;
-
-    static constexpr double accum_tolerance = 1e-10;
 
     using CallScalars    = NlrCommonScalars;
     using ActiveData     = GasGrainRTActiveState;
@@ -411,9 +414,14 @@ struct GrainRTGrainSpec {
     static void        apply_active_writeback(const neighbor_loop_args& args,
                                               int active_slot, int i,
                                               const AccumData& accum);
-    static void        merge_accum(AccumData& local_accum, const AccumData& peer_accum);
-    static double      compare_accum(const AccumData& local, const AccumData& oracle);
-    static void        set_oracle_brute_pass(DeviceContext& ctx, bool on);
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum)
+    {
+        for(int k = 0; k < 3; k++) {
+            local_accum.Interpolated_Radiation_Acceleration[k] +=
+                peer_accum.Interpolated_Radiation_Acceleration[k];
+        }
+    }
 
     /* Device hooks — header-inline. */
 
@@ -473,7 +481,8 @@ struct GrainRTGrainSpec {
     static void pair_kernel(const ActiveData& active,
                             const NeighborData& nb,
                             AccumData& accum,
-                            NoScatter& /*scatter*/) {
+                            NoScatter& /*scatter*/,
+                            const CallScalars& /*cs*/) {
         if(active.h_search <= 0) return;
         if(nb.P_arr == nullptr) return;
         Vec3<double> dp;

@@ -9,10 +9,9 @@
  * sink_swallow_pair_kernel in sinks/sink_swallow_and_kick_functions.h is
  * mirrored below as sink_swk_pair_kernel with the runner's pair contract:
  *   (const SinkSwkActiveState&, particle_data&, gas_cell_data*,
- *    SinkSwallowOut&, bool oracle_dry_run).
+ *    SinkSwallowOut&).
  *
- * Phase 4 port 3d.3.  Written by Phil Hopkins (phopkins@caltech.edu) and
- * Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef SINK_SWK_LOOP_H
 #define SINK_SWK_LOOP_H
@@ -47,7 +46,7 @@ int sink_isactive(int i);
  * Per-source (active sink) input + output structs. Single source of truth
  * for the sink_swk physics types; previously lived in
  * sink_swallow_and_kick_functions.h alongside a duplicate pair-kernel body
- * (now retired in this commit per codex SSOT review 2026-05-10).
+ * (now retired).
  *
  * SinkSwallowLocalIn carries per-active host-staged inputs; SinkSwallowOut
  * is the per-active accumulator (also SinkSwkSpec::AccumData). The runner's
@@ -64,6 +63,7 @@ struct SinkSwallowLocalIn {
     MyFloat Dt;
     MyFloat Mdot;
     MyIDType ID;
+    MyIDType claim_token;   /* must match what sink_feed wrote into SwallowID */
     MyIDType ID_child_number;
     MyIDType ID_generation;
 #if defined(SINK_CALC_LOCAL_ANGLEWEIGHTS) || defined(SINK_WIND_KICK)
@@ -124,6 +124,15 @@ struct SinkSwallowOut {
 #ifdef GALSF
     MyFloat Accreted_Age;
 #endif
+    /* Domain work history of swallowed sinks (a sink-sink merger): the survivor keeps the larger history
+     * and the smaller key, as any merger does (domain_merge_work_history). Swallowed gas, stars and DM
+     * leave the sink's own history alone -- the sink's next walk is not theirs. */
+    float swallowed_sink_GravWork;
+    signed char swallowed_sink_MinGravWorkBin;
+#if defined(GALSF) && !defined(CHIMES)
+    signed char swallowed_sink_MinExtraWorkBin;
+    float swallowed_sink_ExtraWorkEstimate;
+#endif
     int n_gas_swallowed;
     int n_sink_swallowed;
     int n_star_swallowed;
@@ -143,16 +152,16 @@ struct SinkSwallowOut {
  * ========================================================================== */
 
 /* Per-call cosmology + sink globals captured once from All.* on the host
- * by populate_call_scalars. Routed through ActiveData::scalars to the
- * inline pair body so the body never reads All.* directly (TRAP 1).
+ * by populate_call_scalars. Passed to the inline pair body as its own
+ * argument, once per call, so the body never reads All.* directly (TRAP 1).
  *
- * No rng_step — sink_swk has no RNG sites in the pair body (audit
+ * No random-number scalars: sink_swk has no random draws in the pair body (audit
  * confirmed via grep: no gizmo_gpu_rand* in sink_swallow_and_kick_functions.h
  * or this loop's pair body).
  *
- * The 6 sink-specific scalars below correspond to the audit table in
- * OPEN_3d_sinkswk_design.md §B.4 (10 distinct All.* reads; 3 covered
- * by NlrCommonScalars; 1 reused from sink_feed; 6 NEW here). */
+ * The 6 sink-specific scalars below correspond to the audit table of
+ * All.* reads (10 distinct reads; 3 covered by NlrCommonScalars; 1
+ * reused from sink_feed; 6 NEW here). */
 struct SinkSwkCallScalars {
     NlrCommonScalars common;                       /* cf_atime, cf_a2inv, cf_hubble_a, comoving_integration_on, ... */
     double sink_radius_grav;                       /* SinkParticle_GravityKernelRadius */
@@ -177,18 +186,18 @@ struct SinkSwkCallScalars {
 /* Active-particle state passed into the pair body. Same shape as
  * SinkFeedActiveState — `pos` and `h_search` top-level (Mode B walker
  * reads them); `local: SinkSwallowLocalIn` carries the host-fill struct;
- * `scalars` carries per-call cosmology+globals; origin_* carries
- * Mode-B-remote requester identity.
+ * origin_* carries Mode-B-remote requester identity. Per-call scalars are
+ * NOT here -- they are one value for the whole call and are passed alongside
+ * this record.
  *
  * mom_budget / J_dir / sink_mass_withdisk are precomputed in load_active
- * from the host-staged local + scalars and reused by the pair body
+ * from the host-staged local and the call scalars, and reused by the pair body
  * across all j (mirrors the per-active precomputation block in legacy
  * sink_swallow_and_kick_gpu.cc:265-285). */
 struct SinkSwkActiveState {
     Vec3<double>           pos;
     double                 h_search;
     SinkSwallowLocalIn     local;
-    SinkSwkCallScalars     scalars;
     int                    origin_local_idx;
     int                    origin_rank;
     /* Per-active precomputations. */
@@ -197,17 +206,13 @@ struct SinkSwkActiveState {
     double                 sink_mass_withdisk;
 };
 
-/* Phase 4.A.0 DeviceContext extension. Carries:
+/* DeviceContext extension. Carries:
  *   per_active_local — UVM array of SinkSwallowLocalIn[num_active], host-staged
  *                      by populate_device_context, read on device by load_active.
- *   oracle_dry_run   — set by SinkSwkSpec::set_oracle_brute_pass on the brute
- *                      oracle pass; the pair body suppresses j-side atomic
- *                      writes when true.
  *
  * Trivially copyable. Mirrors SinkFeedDeviceContext exactly. */
 struct SinkSwkDeviceContext : NeighborLoopDeviceContextBase {
     const SinkSwallowLocalIn *per_active_local;   /* UVM, [num_active] */
-    bool                      oracle_dry_run;
 };
 
 /* ============================================================================
@@ -215,13 +220,12 @@ struct SinkSwkDeviceContext : NeighborLoopDeviceContextBase {
  * Mirrors legacy sink_swallow_pair_kernel
  * (sinks/sink_swallow_and_kick_functions.h:108-440) with the new signature:
  *   (const SinkSwkActiveState& active, particle_data& neighbor_particle,
- *    gas_cell_data* neighbor_cell, SinkSwallowOut& out, bool oracle_dry_run)
+ *    gas_cell_data* neighbor_cell, SinkSwallowOut& out)
  *
- * j-side atomic writes (P[j].Mass / Vel / dp / Sink_Mass / Sink_Mdot /
- * Sink_Mass_Reservoir; CellP[j].MassTrue / VelPred / InternalEnergy /
- * InternalEnergyPred / B / BPred / DelayTime / CR fields) are gated on
- * !oracle_dry_run. i-side accumulator writes (out.*) are NOT gated —
- * the oracle compares accum field-by-field after the brute pass.
+ * The pair body writes j-side atomics (P[j].Mass / Vel / dp / Sink_Mass /
+ * Sink_Mdot / Sink_Mass_Reservoir; CellP[j].MassTrue / VelPred /
+ * InternalEnergy / InternalEnergyPred / B / BPred / DelayTime / CR fields)
+ * alongside the i-side accumulator writes (out.*).
  *
  * CR fix vs legacy: the runner port unifies CR-field handling across both
  * modes. Legacy Mode A imported-ghost path silently dropped CR fields
@@ -234,13 +238,12 @@ struct SinkSwkDeviceContext : NeighborLoopDeviceContextBase {
 
 KOKKOS_INLINE_FUNCTION
 static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
+                                  const SinkSwkCallScalars& scalars,
                                   struct particle_data& neighbor_particle,
                                   struct gas_cell_data* neighbor_cell,
-                                  SinkSwallowOut& out,
-                                  bool oracle_dry_run)
+                                  SinkSwallowOut& out)
 {
     const SinkSwallowLocalIn& local      = active.local;
-    const SinkSwkCallScalars& scalars    = active.scalars;
     const double              h_i        = (double)local.KernelRadius;
 
     if(neighbor_particle.Mass <= 0) return;
@@ -257,17 +260,20 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
     nearest_xyz(dpos, -1);
     double r2 = dpos.norm_sq();
 
-    /* Re-bind locals for clarity (legacy used these names). */
+    /* Re-bind locals for clarity (legacy used these names). The mass, velocity
+     * and internal energy are read atomically: another sink's lane may be
+     * kicking this same unswallowed cell through the atomic adds below at this
+     * moment, and a plain read beside them is a torn value, not an old one. */
     MyIDType OriginallyMarkedSwallowID = neighbor_particle.SwallowID;
-    double Mass_j = (double)neighbor_particle.Mass;
+    double Mass_j = (double)Kokkos::atomic_load(&neighbor_particle.Mass);
     double Mass_j_0 = Mass_j;
     double InternalEnergy_j = 0, InternalEnergy_j_0 = 0;
     if(neighbor_particle.Type == 0 && neighbor_cell) {
-        InternalEnergy_j   = (double)neighbor_cell->InternalEnergy;
+        InternalEnergy_j   = (double)Kokkos::atomic_load(&neighbor_cell->InternalEnergy);
         InternalEnergy_j_0 = InternalEnergy_j;
     }
     double Vel_j[3], Vel_j_0[3];
-    for(int k = 0; k < 3; k++) { Vel_j[k] = (double)neighbor_particle.Vel[k]; Vel_j_0[k] = Vel_j[k]; }
+    for(int k = 0; k < 3; k++) { Vel_j[k] = (double)Kokkos::atomic_load(&neighbor_particle.Vel[k]); Vel_j_0[k] = Vel_j[k]; }
 
     Vec3<double> dvel{Vel_j[0] - (double)local.Vel[0],
                       Vel_j[1] - (double)local.Vel[1],
@@ -306,10 +312,8 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
                         * wk / (double)local.kernel_norm_topass_in_swallowloop;
         for(int k = 0; k < 3; k++) {
             double dB = b_frac * (double)local.B[k];
-            if(!oracle_dry_run) {
-                Kokkos::atomic_add(&neighbor_cell->B[k],     (MyFloat)dB);
-                Kokkos::atomic_add(&neighbor_cell->BPred[k], (MyFloat)dB);
-            }
+            Kokkos::atomic_add(&neighbor_cell->B[k],     (MyFloat)dB);
+            Kokkos::atomic_add(&neighbor_cell->BPred[k], (MyFloat)dB);
             out.accreted_B[k] -= dB;
         }
     }
@@ -317,7 +321,7 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
 
     double f_accreted = 0;
 
-    if(neighbor_particle.SwallowID == local.ID && Mass_j > 0 && r2 > 0) {
+    if(neighbor_particle.SwallowID == local.claim_token && Mass_j > 0 && r2 > 0) {
         f_accreted = 1;
 #ifdef SINK_WIND_KICK
         if(neighbor_particle.Type == 0) {
@@ -406,10 +410,15 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
             out.accreted_Sink_Mass_reservoir += (double)neighbor_particle.Sink_Mass_Reservoir;
 #endif
 #ifdef SINK_WIND_SPAWN
-#ifdef SINK_ALPHADISK_ACCRETION
-            out.accreted_Sink_Mass_reservoir += (double)neighbor_particle.unspawned_wind_mass;
+#ifdef SINGLE_STAR_FB_JETS
+            const double swallowed_unspawned = (double)neighbor_particle.unspawned_wind_mass + (double)neighbor_particle.unspawned_jet_mass; // fold the swallowed sink's jet reservoir in too, so a merger cannot strand or lose it
 #else
-            out.accreted_Sink_Mass          += (double)neighbor_particle.unspawned_wind_mass;
+            const double swallowed_unspawned = (double)neighbor_particle.unspawned_wind_mass;
+#endif
+#ifdef SINK_ALPHADISK_ACCRETION
+            out.accreted_Sink_Mass_reservoir += swallowed_unspawned;
+#else
+            out.accreted_Sink_Mass          += swallowed_unspawned;
 #endif
 #endif
 #ifdef SINK_COUNTPROGS
@@ -424,18 +433,22 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
                                    -(double)neighbor_particle.Sink_Mdot / (double)neighbor_particle.Sink_Mass);
             }
             Mass_j = 0;
-            if(!oracle_dry_run) {
 #ifdef SINK_ALPHADISK_ACCRETION
-                Kokkos::atomic_store(&neighbor_particle.Sink_Mass_Reservoir, (MyFloat)0);
+            Kokkos::atomic_store(&neighbor_particle.Sink_Mass_Reservoir, (MyFloat)0);
 #endif
-                Kokkos::atomic_store(&neighbor_particle.Sink_Mdot, (MyFloat)0);
-                Kokkos::atomic_store(&neighbor_particle.Sink_Mass, (MyFloat)0);
-            }
+            Kokkos::atomic_store(&neighbor_particle.Sink_Mdot, (MyFloat)0);
+            Kokkos::atomic_store(&neighbor_particle.Sink_Mass, (MyFloat)0);
 #ifdef GALSF
             /* MIN-merge with sentinel (zero_accum sets Accreted_Age = MAX_REAL_NUMBER). */
             if((MyFloat)neighbor_particle.StellarAge < out.Accreted_Age) {
                 out.Accreted_Age = (MyFloat)neighbor_particle.StellarAge;
             }
+#endif
+            if(neighbor_particle.GravWork > out.swallowed_sink_GravWork) {out.swallowed_sink_GravWork = neighbor_particle.GravWork;}
+            out.swallowed_sink_MinGravWorkBin = min_work_bin(out.swallowed_sink_MinGravWorkBin, neighbor_particle.MinGravWorkBin);
+#if defined(GALSF) && !defined(CHIMES)
+            if(neighbor_particle.ExtraWorkEstimate > out.swallowed_sink_ExtraWorkEstimate) {out.swallowed_sink_ExtraWorkEstimate = neighbor_particle.ExtraWorkEstimate;}
+            out.swallowed_sink_MinExtraWorkBin = min_work_bin(out.swallowed_sink_MinExtraWorkBin, neighbor_particle.MinExtraWorkBin);
 #endif
             out.n_sink_swallowed++;
         }
@@ -443,9 +456,7 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
 #if defined(SINK_GRAVCAPTURE_NONGAS)
         if(neighbor_particle.Type > 0 && neighbor_particle.Type < 5) {
             out.accreted_Mass += Mass_j;
-            if(neighbor_particle.Type == 1 ||
-               (scalars.common.comoving_integration_on &&
-                (neighbor_particle.Type == 2 || neighbor_particle.Type == 3))) {
+            if(!is_galsf_stellar_candidate_type(neighbor_particle.Type, scalars.common.comoving_integration_on)) { // non-star (DM/collisionless) over types 1-4
                 out.accreted_Sink_Mass += Mass_j;
                 out.n_dm_swallowed++;
             } else {
@@ -487,18 +498,18 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
                  * callback in sink_swk_loop.cc reverse-communicates these
                  * deltas to the home rank (the CR-fields fix vs legacy).
                  *
-                 * Drive-by bug-fix vs legacy sink_swallow_pair_kernel
-                 * (sinks/sink_swallow_and_kick_functions.h, retired in
-                 * 3d.3): the legacy CR helper call passed
+                 * Bug fix vs legacy sink_swallow_pair_kernel
+                 * (sinks/sink_swallow_and_kick_functions.h, now retired):
+                 * the legacy CR helper call passed
                  *   evaluate_cr_transport_reductionfactor(j, kc, 0, &CellP[j])
                  * which inside the helper indexed cell[target] = cell[j]
                  * = (&CellP[j])[j] = CellP[2j] -- out-of-bounds for
                  * j > num_total/2, wrong-cell read otherwise. Canonical
                  * call shape (matches galaxy_sf/mechanical_fb_functions.h)
                  * is (target=0, cell=&CellP[j]), which we use here.
-                 * Phil-approved 2026-05-10: physics correctness wins; both
-                 * runner Modes A and B now use this corrected indexing
-                 * (no Mode A/Mode B asymmetry introduced).
+                 * Physics correctness wins; both runner Modes A and B now
+                 * use this corrected indexing (no Mode A/Mode B asymmetry
+                 * introduced).
                  *
                  * CR_energy_spectrum_injection_fraction is unaffected:
                  * the helper passes the cell arg only to
@@ -531,17 +542,13 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
                             double dEcr_k = evaluate_cr_transport_reductionfactor(0, kc, 0, neighbor_cell)
                                             * dEcr * f_inj[kc];
                             if(dEcr_k <= 0) continue;
-                            if(!oracle_dry_run) {
-                                Kokkos::atomic_add(&neighbor_cell->CosmicRayEnergy[kc],     dEcr_k);
-                                Kokkos::atomic_add(&neighbor_cell->CosmicRayEnergyPred[kc], dEcr_k);
-                            }
+                            Kokkos::atomic_add(&neighbor_cell->CosmicRayEnergy[kc],     dEcr_k);
+                            Kokkos::atomic_add(&neighbor_cell->CosmicRayEnergyPred[kc], dEcr_k);
                             double flux_mag = dEcr_k * CRFLUID_REDUCED_C_CODE(kc);
                             for(int kk = 0; kk < 3; kk++) {
                                 double dflux = flux_mag * cr_dir[kk] / cr_dir_norm;
-                                if(!oracle_dry_run) {
-                                    Kokkos::atomic_add(&neighbor_cell->CosmicRayFlux[kc][kk],     dflux);
-                                    Kokkos::atomic_add(&neighbor_cell->CosmicRayFluxPred[kc][kk], dflux);
-                                }
+                                Kokkos::atomic_add(&neighbor_cell->CosmicRayFlux[kc][kk],     dflux);
+                                Kokkos::atomic_add(&neighbor_cell->CosmicRayFluxPred[kc][kk], dflux);
                             }
                         }
                     }
@@ -552,7 +559,7 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
                 else         { nrm = sqrt(nrm); dir /= nrm; }
                 for(int k = 0; k < 3; k++) { Vel_j[k] += v_kick * scalars.common.cf_atime * dir[k]; }
 #ifdef GALSF_SUBGRID_WINDS
-                if(!oracle_dry_run && neighbor_cell) {
+                if(neighbor_cell) {
                     Kokkos::atomic_store(&neighbor_cell->DelayTime,
                         (MyFloat)(scalars.wind_free_travel_max_time_factor / scalars.common.cf_hubble_a));
                 }
@@ -584,42 +591,40 @@ static void sink_swk_pair_kernel(const SinkSwkActiveState& active,
     }
 #endif
 
-    /* Commit delta j-writes atomically. Mirrors legacy
+    /* delta j-writes atomically. Mirrors legacy
      * sink_swallow_and_kick_functions.h:399-439. */
     if(Mass_j != Mass_j_0 ||
        Vel_j[0] != Vel_j_0[0] || Vel_j[1] != Vel_j_0[1] || Vel_j[2] != Vel_j_0[2] ||
        InternalEnergy_j != InternalEnergy_j_0) {
-        if(!oracle_dry_run) {
-            if(Mass_j > 0) {
-                double dmass = Mass_j - Mass_j_0;
-                double current_mass = (double)Kokkos::atomic_load(&neighbor_particle.Mass);
-                if(current_mass > 0) {
-                    Kokkos::atomic_add(&neighbor_particle.Mass, (MyDouble)dmass);
-                }
-            } else {
-                Kokkos::atomic_store(&neighbor_particle.Mass, (MyDouble)0);
+        if(Mass_j > 0) {
+            double dmass = Mass_j - Mass_j_0;
+            double current_mass = (double)Kokkos::atomic_load(&neighbor_particle.Mass);
+            if(current_mass > 0) {
+                Kokkos::atomic_add(&neighbor_particle.Mass, (MyDouble)dmass);
             }
-            for(int k = 0; k < 3; k++) {
-                double dVel = Vel_j[k] - Vel_j_0[k];
-                double dpk  = Mass_j * Vel_j[k] - Mass_j_0 * Vel_j_0[k];
-                Kokkos::atomic_add(&neighbor_particle.Vel[k], (MyDouble)dVel);
-                Kokkos::atomic_add(&neighbor_particle.dp[k],  (MyFloat)dpk);
-            }
-            if(neighbor_particle.Type == 0 && neighbor_cell) {
+        } else {
+            Kokkos::atomic_store(&neighbor_particle.Mass, (MyDouble)0);
+        }
+        for(int k = 0; k < 3; k++) {
+            double dVel = Vel_j[k] - Vel_j_0[k];
+            double dpk  = Mass_j * Vel_j[k] - Mass_j_0 * Vel_j_0[k];
+            Kokkos::atomic_add(&neighbor_particle.Vel[k], (MyDouble)dVel);
+            Kokkos::atomic_add(&neighbor_particle.dp[k],  (MyFloat)dpk);
+        }
+        if(neighbor_particle.Type == 0 && neighbor_cell) {
 #ifdef HYDRO_MESHLESS_FINITE_VOLUME
-                if(Mass_j > 0) {
-                    Kokkos::atomic_add(&neighbor_cell->MassTrue, (MyDouble)(Mass_j - Mass_j_0));
-                } else {
-                    Kokkos::atomic_store(&neighbor_cell->MassTrue, (MyDouble)0);
-                }
-#endif
-                for(int k = 0; k < 3; k++) {
-                    Kokkos::atomic_add(&neighbor_cell->VelPred[k], (MyDouble)(Vel_j[k] - Vel_j_0[k]));
-                }
-                double dIE = InternalEnergy_j - InternalEnergy_j_0;
-                Kokkos::atomic_add(&neighbor_cell->InternalEnergy,     (MyDouble)dIE);
-                Kokkos::atomic_add(&neighbor_cell->InternalEnergyPred, (MyDouble)dIE);
+            if(Mass_j > 0) {
+                Kokkos::atomic_add(&neighbor_cell->MassTrue, (MyDouble)(Mass_j - Mass_j_0));
+            } else {
+                Kokkos::atomic_store(&neighbor_cell->MassTrue, (MyDouble)0);
             }
+#endif
+            for(int k = 0; k < 3; k++) {
+                Kokkos::atomic_add(&neighbor_cell->VelPred[k], (MyDouble)(Vel_j[k] - Vel_j_0[k]));
+            }
+            double dIE = InternalEnergy_j - InternalEnergy_j_0;
+            Kokkos::atomic_add(&neighbor_cell->InternalEnergy,     (MyDouble)dIE);
+            Kokkos::atomic_add(&neighbor_cell->InternalEnergyPred, (MyDouble)dIE);
         }
     }
 }
@@ -634,6 +639,7 @@ struct SinkSwkSpec {
      * ==================================================================== */
 
     static constexpr const char *loop_name = "sink_swk";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* a cell is drained only by the one sink whose ID it carries in SwallowID, so the read-then-add on its mass has a single writer; the kicks to unswallowed neighbours are order-independent atomics */
 
     static constexpr int                     search_mode        = MODE_B_SEARCH_SYMMETRIC;
     static constexpr unsigned int            neighbor_type_mask = (unsigned int)SINK_NEIGHBOR_BITFLAG;
@@ -647,8 +653,6 @@ struct SinkSwkSpec {
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::AllTypes;
 
-    static constexpr double accum_tolerance = 1e-10;
-
     /* Active predicate matches the legacy host caller block:
      * sink_isactive(i) && P[i].SwallowID == 0. */
     static bool is_active(int particle_index) {
@@ -658,14 +662,13 @@ struct SinkSwkSpec {
     using CallScalars   = SinkSwkCallScalars;
     using ActiveData    = SinkSwkActiveState;
     using AccumData     = SinkSwallowOut;
-    using DeviceContext = SinkSwkDeviceContext;     /* Phase 4.A.0 extension */
+    using DeviceContext = SinkSwkDeviceContext;     /* device-context extension */
 
     /* NeighborData carries non-const pointers — sink_swk pair body does
      * many j-side atomic writes. */
     struct NeighborData {
         struct particle_data *neighbor_particle;
         struct gas_cell_data *neighbor_cell;
-        bool                  oracle_dry_run;
     };
 
     struct Aux {
@@ -675,6 +678,7 @@ struct SinkSwkSpec {
 
     static constexpr bool uses_ghost_write_detector = true;
     static constexpr bool uses_ghost_writeback      = true;
+    static constexpr bool writes_neighbour_motion = true;   /* a swallowing sink kicks the cells it drains */
 
     /* ghost_write_detector_begin/end: runner default (loop_name = "sink_swk"). */
     static void ghost_writeback_begin      (const struct neighbor_loop_args&,
@@ -687,7 +691,7 @@ struct SinkSwkSpec {
                                       int active_slot, int i);
     static CallScalars populate_call_scalars(const neighbor_loop_args& args);
 
-    /* Phase 4.A.0 device-context lifecycle. */
+    /* Device-context lifecycle. */
     static void populate_device_context(const neighbor_loop_args& args, DeviceContext& ctx);
     static void cleanup_device_context (const neighbor_loop_args& args, DeviceContext& ctx);
 
@@ -700,13 +704,13 @@ struct SinkSwkSpec {
                                    double h_search,
                                    const CallScalars& scalars)
     {
-        ActiveData active;
-        active.local            = dctx.per_active_local[active_slot];
+        ActiveData active{};
+        if(dctx.per_active_local) { active.local = dctx.per_active_local[active_slot]; }
         active.pos[0] = (double)active.local.Pos[0];
         active.pos[1] = (double)active.local.Pos[1];
         active.pos[2] = (double)active.local.Pos[2];
         active.h_search         = h_search;
-        active.scalars          = scalars;
+        (void)scalars;
         active.origin_local_idx = active_slot;
         active.origin_rank      = -1;
 
@@ -744,6 +748,10 @@ struct SinkSwkSpec {
 #ifdef GALSF
         accum.Accreted_Age = (MyFloat)MAX_REAL_NUMBER;
 #endif
+        accum.swallowed_sink_MinGravWorkBin = -1;   /* -1 = none, as on the particle */
+#if defined(GALSF) && !defined(CHIMES)
+        accum.swallowed_sink_MinExtraWorkBin = -1;
+#endif
     }
 
     KOKKOS_INLINE_FUNCTION
@@ -755,30 +763,94 @@ struct SinkSwkSpec {
         NeighborData neighbor;
         neighbor.neighbor_particle = &dctx.P[j];
         neighbor.neighbor_cell     = (dctx.CellP && dctx.P[j].Type == 0) ? &dctx.CellP[j] : nullptr;
-        neighbor.oracle_dry_run    = dctx.oracle_dry_run;
         return neighbor;
-    }
-
-    static void set_oracle_brute_pass(DeviceContext& ctx, bool on) {
-        ctx.oracle_dry_run = on;
     }
 
     KOKKOS_INLINE_FUNCTION
     static void pair_kernel(const ActiveData& active,
                              const NeighborData& neighbor,
                              AccumData& accum,
-                             NoScatter& /*scatter*/)
+                             NoScatter& /*scatter*/,
+                             const CallScalars& cs)
     {
-        sink_swk_pair_kernel(active, *neighbor.neighbor_particle,
-                              neighbor.neighbor_cell, accum,
-                              neighbor.oracle_dry_run);
+        sink_swk_pair_kernel(active, cs, *neighbor.neighbor_particle,
+                              neighbor.neighbor_cell, accum);
     }
 
     static void apply_active_writeback(const neighbor_loop_args& args,
                                         int active_slot, int i,
                                         const AccumData& accum);
 
-    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum);
+    /* Per-field merge of a peer rank's contribution. Per-field op MUST match
+     * the pair_kernel writes; Accreted_Age uses MIN-merge with the
+     * MAX_REAL_NUMBER sentinel from zero_accum. Nothing checks the two against
+     * each other at runtime, so drift between them is silent.
+     *
+     * Adding a new accumulator field for this loop = ONE LINE under the
+     * appropriate physics flag's #ifdef. */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum)
+    {
+#define ACCUM_ADD(field)        local_accum.field += peer_accum.field;
+#define ACCUM_ADD_VEC3(field)   for(int k = 0; k < 3; k++) local_accum.field[k] += peer_accum.field[k];
+#define ACCUM_MIN(field)        if(peer_accum.field < local_accum.field) local_accum.field = peer_accum.field;
+#define ACCUM_MAX(field)        if(peer_accum.field > local_accum.field) local_accum.field = peer_accum.field;
+#define ACCUM_MIN_WORK_BIN(field) local_accum.field = min_work_bin(local_accum.field, peer_accum.field);
+#define ACCUM_ADD_ARRAY(field, len)                                       \
+        for(int k = 0; k < (len); k++) local_accum.field[k] += peer_accum.field[k];
+
+        ACCUM_ADD(accreted_Mass)
+        ACCUM_ADD(accreted_Sink_Mass)
+        ACCUM_ADD(accreted_Sink_Mass_reservoir)
+#if defined(SINK_SWALLOWGAS) && !defined(SINK_GRAVCAPTURE_GAS)
+        ACCUM_ADD(Sink_AccretionDeficit)
+#endif
+#ifdef GRAIN_FLUID
+        ACCUM_ADD(accreted_dust_Mass)
+#endif
+#ifdef RT_REINJECT_ACCRETED_PHOTONS
+        ACCUM_ADD(accreted_photon_energy)
+#endif
+#if defined(SINK_FOLLOW_ACCRETED_MOMENTUM)
+        ACCUM_ADD_VEC3(accreted_momentum)
+#endif
+#if defined(SINK_FOLLOW_ACCRETED_COM)
+        ACCUM_ADD_VEC3(accreted_centerofmass)
+#endif
+#if defined(SINK_RETURN_BFLUX)
+        ACCUM_ADD_VEC3(accreted_B)
+#endif
+#if defined(SINK_FOLLOW_ACCRETED_ANGMOM)
+        ACCUM_ADD_VEC3(accreted_J)
+#endif
+#ifdef SINK_COUNTPROGS
+        ACCUM_ADD(Sink_CountProgs)
+#endif
+#ifdef GALSF
+        ACCUM_MIN(Accreted_Age)
+#endif
+        ACCUM_MAX(swallowed_sink_GravWork)
+        ACCUM_MIN_WORK_BIN(swallowed_sink_MinGravWorkBin)
+#if defined(GALSF) && !defined(CHIMES)
+        ACCUM_MAX(swallowed_sink_ExtraWorkEstimate)
+        ACCUM_MIN_WORK_BIN(swallowed_sink_MinExtraWorkBin)
+#endif
+        ACCUM_ADD(n_gas_swallowed)
+        ACCUM_ADD(n_sink_swallowed)
+        ACCUM_ADD(n_star_swallowed)
+        ACCUM_ADD(n_dm_swallowed)
+        ACCUM_ADD_ARRAY(delta_TimeBin_Sink_mass,          TIMEBINS)
+        ACCUM_ADD_ARRAY(delta_TimeBin_Sink_dynamicalmass, TIMEBINS)
+        ACCUM_ADD_ARRAY(delta_TimeBin_Sink_Mdot,          TIMEBINS)
+        ACCUM_ADD_ARRAY(delta_TimeBin_Sink_Medd,          TIMEBINS)
+
+#undef ACCUM_ADD
+#undef ACCUM_ADD_VEC3
+#undef ACCUM_MIN
+#undef ACCUM_MAX
+#undef ACCUM_MIN_WORK_BIN
+#undef ACCUM_ADD_ARRAY
+    }
 
     /* ====================================================================
      * ENGINE APPARATUS
@@ -787,10 +859,6 @@ struct SinkSwkSpec {
     using IdentityFields = NoIdentity;
     using IterControl    = NotIterative;
 
-    /* ====================================================================
-     * DIAGNOSTICS — env-gated.
-     * ==================================================================== */
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
 };
 
 #endif /* SINK_PARTICLES */

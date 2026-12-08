@@ -5,6 +5,7 @@
 #include <math.h>
 #include "../../declarations/allvars.h"
 #include "../../core/proto.h"
+#include "../../core/wakeup_sidecar.h"
 #include "../../mesh/kernel.h"
 /*!
 * This file was originally part of the GADGET3 code developed by Volker Springel.
@@ -98,6 +99,8 @@ void subfind_distribute_groups(void)
 
 void subfind_distribute_particles(int mode)
 {
+  if(ghost_require_no_live_pool_for_layout_change("subfind_distribute_particles")) {return;}
+  mg_note_gas_slots_changed(); mg_free_kept_amg_hierarchy(1); /* particles move between tasks (every task is here): free it before the exchange buffers */
   long nexport = 0, nimport = 0;
   int i, n, ngrp, target = 0;
   struct particle_data *partBuf;
@@ -176,13 +179,14 @@ void subfind_distribute_particles(int mode)
       target = ThisTask ^ ngrp;
       if(target < NTask)
 	{
-	  MPI_Sendrecv(partBuf + Send_offset[target], Send_count[target] * sizeof(struct particle_data),
+	  MPI_Sendrecv_into_particle_storage(partBuf + Send_offset[target], Send_count[target] * sizeof(struct particle_data),
 		       MPI_BYTE, target, TAG_PDATA,
 		       P + NumPart + Recv_offset[target], Recv_count[target] * sizeof(struct particle_data),
-		       MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+		       MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 0);
 	}
     }
   NumPart += nimport;
+  wakeup_sidecar_invalidate();   /* particles redistributed → rebuild WakeupDirty from P[] next scan */
 
   myfree(partBuf);
 }
@@ -191,6 +195,8 @@ void subfind_distribute_particles(int mode)
 
 void subfind_exchange(void)
 {
+  if(ghost_require_no_live_pool_for_layout_change("subfind_exchange")) {return;}
+  mg_note_gas_slots_changed(); mg_free_kept_amg_hierarchy(1); /* particles move between tasks (every task is here): free it before the exchange buffers */
   int count_togo = 0, count_togo_gas = 0, count_get = 0, count_get_gas = 0;
   int *count, *count_gas, *offset, *offset_gas;
   int *count_recv, *count_recv_gas, *offset_recv, *offset_recv_gas;
@@ -360,30 +366,31 @@ void subfind_exchange(void)
 	{
 	  if(count_gas[target] > 0 || count_recv_gas[target] > 0)
 	    {
-	      MPI_Sendrecv(partBuf + offset_gas[target], count_gas[target] * sizeof(struct particle_data),
+	      MPI_Sendrecv_into_particle_storage(partBuf + offset_gas[target], count_gas[target] * sizeof(struct particle_data),
 			   MPI_BYTE, target, TAG_PDATA_GAS,
 			   P + offset_recv_gas[target], count_recv_gas[target] * sizeof(struct particle_data),
-			   MPI_BYTE, target, TAG_PDATA_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+			   MPI_BYTE, target, TAG_PDATA_GAS, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 0);
 
-	      MPI_Sendrecv(gasBuf + offset_gas[target], count_gas[target] * sizeof(struct gas_cell_data),
+	      MPI_Sendrecv_into_particle_storage(gasBuf + offset_gas[target], count_gas[target] * sizeof(struct gas_cell_data),
 			   MPI_BYTE, target, TAG_GASDATA,
 			   CellP + offset_recv_gas[target],
 			   count_recv_gas[target] * sizeof(struct gas_cell_data), MPI_BYTE, target,
-			   TAG_GASDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+			   TAG_GASDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 0);
 	    }
 
 
 	  if(count[target] > 0 || count_recv[target] > 0)
 	    {
-	      MPI_Sendrecv(partBuf + offset[target], count[target] * sizeof(struct particle_data),
+	      MPI_Sendrecv_into_particle_storage(partBuf + offset[target], count[target] * sizeof(struct particle_data),
 			   MPI_BYTE, target, TAG_PDATA,
 			   P + offset_recv[target], count_recv[target] * sizeof(struct particle_data),
-			   MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+			   MPI_BYTE, target, TAG_PDATA, MPI_COMM_WORLD, MPI_STATUS_IGNORE, 0);
 	    }
 	}
     }
 
   NumPart += count_get;
+  wakeup_sidecar_invalidate();   /* particles redistributed → rebuild WakeupDirty from P[] next scan */
   if(NumPart > All.MaxPart)
     {
       printf("Task=%d NumPart=%d All.MaxPart=%d\n", ThisTask, NumPart, All.MaxPart);

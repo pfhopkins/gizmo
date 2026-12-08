@@ -15,15 +15,14 @@
  * Layout convention inside SinkEnv1Spec:
  *   PHYSICS BLOCK    — edit when changing the loop's physics
  *   ENGINE APPARATUS — touch only when changing the runner contract
- *   DIAGNOSTICS      — env-gated, declared here, defined in the .cc
  *
- * Written by Phil Hopkins (phopkins@caltech.edu) and Claude for GIZMO.
+ * Written by Phil Hopkins (phopkins@caltech.edu) for GIZMO.
  */
 #ifndef SINK_ENV1_LOOP_H
 #define SINK_ENV1_LOOP_H
 
 /* Kokkos_Core.hpp must precede allvars.h (its macros may conflict with stdlib
- * names); the inline pair body below emits Kokkos::atomic_min. */
+ * names); the inline pair body below emits Kokkos::atomic_min and atomic_max. */
 #include <Kokkos_Core.hpp>
 #include "../declarations/allvars.h"
 
@@ -31,6 +30,7 @@
 
 #include "../mesh/neighbor_loop_runner.h"
 #include "../mesh/mode_b_local_walker.h"      /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
+#include "../mesh/ghost_exchange_functions.h" /* gx_pair_accept_wrap_and_test: the canonical pair accept */
 #include "sinks_gpu_decls.h"                  /* struct sink_env_gpu_out */
 #include "sink_functions.h"                   /* sink_vesc_gpu, sink_check_boundedness_gpu —
                                                  used inline in pair body under
@@ -60,6 +60,7 @@ int sink_isactive(int i);
 struct SinkEnv1CallScalars {
     NlrCommonScalars common;            /* cf_atime, cf_a2inv, cf_a3inv, G, ... */
     double           sink_radius_grav;  /* SinkParticle_GravityKernelRadius */
+    int              owner_task;        /* rank owning the actives this call builds; see load_active */
 };
 
 /* Active-particle state passed into the pair body. Trivially copyable for
@@ -74,7 +75,8 @@ struct SinkEnv1CallScalars {
 struct SinkEnv1ActiveState {
     Vec3<double>  pos;                  /* P[i].Pos */
     Vec3<double>  vel;                  /* P[i].Vel */
-    MyIDType      id;                   /* P[i].ID — for self-skip predicate */
+    MyIDType      id;                   /* P[i].ID — physics identity, not a self-skip */
+    MyIDType      claim_token;          /* sink ownership token; see gizmo_claim_token */
     double        h_search;             /* per-active radius */
     double        ags_h;                /* AGS_KernelRadius if defined, else sink_radius_grav */
 #if defined(SINK_GRAVCAPTURE_GAS) || (SINK_GRAVACCRETION == 8)
@@ -88,18 +90,14 @@ struct SinkEnv1ActiveState {
 #endif
     int           origin_local_idx;     /* index into requester's per_active_accum */
     int           origin_rank;          /* requester's MPI rank (Mode B remote) */
-    SinkEnv1CallScalars scalars;        /* per-call cosmology + gravity */
 };
 
-/* DeviceContext extension. Carries `oracle_dry_run`, flipped on by
- * SinkEnv1Spec::set_oracle_brute_pass for the brute oracle pass so the
- * j-side SwallowTime atomic-min below is suppressed (would otherwise
- * write twice: once on the tree pass, once on the brute pass). Defaults
- * false in populate_device_context. Mirrors SinkFeedDeviceContext +
- * SinkSwkDeviceContext. Trivially copyable: runner captures by value
- * into device lambda. */
+/* DeviceContext extension. It adds no fields of its own today, but it stays a
+ * type distinct from NeighborLoopDeviceContextBase: the runner keys off that
+ * difference to decide whether the Spec must supply populate_device_context,
+ * so collapsing it would change the hooks this Spec is required to define.
+ * Trivially copyable: runner captures by value into device lambda. */
 struct SinkEnv1DeviceContext : NeighborLoopDeviceContextBase {
-    bool oracle_dry_run;
 };
 
 /* ============================================================================
@@ -113,23 +111,27 @@ struct SinkEnv1DeviceContext : NeighborLoopDeviceContextBase {
  * J-side writes:
  *   - SINGLE_STAR_SINK_DYNAMICS + SINK_GRAVCAPTURE_GAS: a per-pair atomic min
  *     on neighbor_particle.SwallowTime fires inside the boundedness-passed
- *     branch of the SINK_GRAVCAPTURE_GAS body. Suppressed under
- *     oracle_dry_run. Reverse-comm to the home rank goes through the
- *     existing GHOST_WRITEBACK_PARTICLE_MIN(SwallowTime) bundle in
- *     sinks/sink_env1_loop.cc.
+ *     branch of the SINK_GRAVCAPTURE_GAS body. Reverse-comm to the home rank
+ *     goes through the existing GHOST_WRITEBACK_PARTICLE_MIN(SwallowTime)
+ *     bundle in sinks/sink_env1_loop.cc.
  *   - SINK_GRAVCAPTURE_GAS (without SINGLE_STAR_SINK_DYNAMICS):
  *     accum.mass_to_swallow_edd accumulates i-side; no j-write.
+ *   - SINGLE_STAR_SINK_FORMATION & 8: an atomic max on neighbor_particle.Sink_Ngb_Flag
+ *     (GHOST_WRITEBACK_PARTICLE_MAX(Sink_Ngb_Flag) in the same bundle).
  * ========================================================================== */
 
 KOKKOS_INLINE_FUNCTION
 static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
+                                  const SinkEnv1CallScalars& scalars,
                                   struct particle_data& neighbor_particle,
                                   const struct gas_cell_data* neighbor_cell,
-                                  struct sink_env_gpu_out& accum,
-                                  bool oracle_dry_run)
+                                  struct sink_env_gpu_out& accum)
 {
     /* Self-skip / mass / type-5 filter. */
-    if(neighbor_particle.Mass <= 0 || neighbor_particle.Type == 5 || neighbor_particle.ID == active.id) return;
+    /* Identity is a separation of zero, not a matching identifier: IDs repeat, so the identifier
+     * form of this skip discarded genuine distinct neighbours that happened to share one -- they
+     * were dropped from the sink environment entirely. The separation is computed just below. */
+    if(neighbor_particle.Mass <= 0 || neighbor_particle.Type == 5) return;
 
     const double h_i      = active.h_search;
     const double hinv     = 1.0 / h_i;
@@ -147,13 +149,14 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
     dv[2] = (double)neighbor_particle.Vel[2] - active.vel[2];
     nearest_xyz(dP, -1);
     NGB_SHEARBOX_BOUNDARY_VELCORR_(active.pos, neighbor_particle.Pos, dv, -1);
+    if(!(dP.norm_sq() > 0)) return;   /* the active sink itself, or a degenerate coincident pair */
 
     const double wt = (double)neighbor_particle.Mass;
 
 #ifdef SINK_REPOSITION_ON_POTMIN
     if(neighbor_particle.Type != 0 && neighbor_particle.Type != 5) {
         double rfac  = dP.norm_sq() * (10.0 / (h_i * h_i)
-                                     + 0.1 / (active.scalars.sink_radius_grav * active.scalars.sink_radius_grav));
+                                     + 0.1 / (scalars.sink_radius_grav * scalars.sink_radius_grav));
         double wtfac = wt / (1.0 + rfac);
         if((MyFloat)neighbor_particle.Mass > accum.DF_mmax_particles) accum.DF_mmax_particles = (MyFloat)neighbor_particle.Mass;
         for(int kv = 0; kv < 3; kv++) accum.DF_mean_vel[kv] += wtfac * dv[kv];
@@ -164,6 +167,18 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
 #endif
 
     if(neighbor_particle.Type == 0) {
+#if (SINGLE_STAR_SINK_FORMATION & 8)
+        /* sink-formation veto (sfr_eff.cc): gas inside this sink's kernel and within max(h_j, sink softening) may not
+           form a new sink. The density loop clears the flag for active gas earlier in the step. This is the current-step
+           test; the nearest-sink distance star formation also checks comes from the gravity walk, which an active cell
+           may skip under ADAPTIVE_TREEFORCE_UPDATE and so carry from an earlier step. */
+        {
+            const double r_j = dP.norm();
+            if(r_j < h_i && r_j < DMAX((double)neighbor_particle.KernelRadius, scalars.sink_radius_grav)) {
+                Kokkos::atomic_max(&neighbor_particle.Sink_Ngb_Flag, 1);
+            }
+        }
+#endif
         accum.Mgas_in_Kernel += wt;
         if(neighbor_cell) { accum.Sink_SurroudingGasInternalEnergy += wt * neighbor_cell->InternalEnergy; }
         Vec3<double> J_gas = cross(dP, dv);
@@ -199,14 +214,14 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
             double u_h = dP.norm() / h_i;
             double wk_h = 0, dwk_h = 0;
             if(u_h < 1) { kernel_main(u_h, hinv3, hinv3 * hinv, &wk_h, &dwk_h, -1); }
-            double rj = u_h * h_i * active.scalars.common.cf_atime;
+            double rj = u_h * h_i * scalars.common.cf_atime;
             double csj = neighbor_cell->effective_soundspeed();
             double vdotrj = -dot(dP, dv);
-            double vr_mdot = 4 * M_PI * wt * (wk_h * active.scalars.common.cf_a3inv) * rj * vdotrj;
-            if(rj < active.scalars.sink_radius_grav * active.scalars.common.cf_atime) {
-                double bondi_mdot = 4 * M_PI * active.scalars.common.newton_G * active.scalars.common.newton_G * active.mass * active.mass
-                    / pow(csj * csj + dv.norm_sq() * active.scalars.common.cf_a2inv, 1.5)
-                    * wt * (wk_h * active.scalars.common.cf_a3inv);
+            double vr_mdot = 4 * M_PI * wt * (wk_h * scalars.common.cf_a3inv) * rj * vdotrj;
+            if(rj < scalars.sink_radius_grav * scalars.common.cf_atime) {
+                double bondi_mdot = 4 * M_PI * scalars.common.newton_G * scalars.common.newton_G * active.mass * active.mass
+                    / pow(csj * csj + dv.norm_sq() * scalars.common.cf_a2inv, 1.5)
+                    * wt * (wk_h * scalars.common.cf_a3inv);
                 vr_mdot = DMAX(vr_mdot, bondi_mdot);
                 accum.hubber_mdot_bondi_limiter += bondi_mdot;
             }
@@ -214,8 +229,7 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
             accum.hubber_mdot_disk_estimator  += wt * wk_h * sqrt(rj) / (neighbor_cell->Density * csj * csj);
         }
 #endif
-    } else if(neighbor_particle.Type == 4 ||
-              ((neighbor_particle.Type == 2 || neighbor_particle.Type == 3) && !active.scalars.common.comoving_integration_on)) {
+    } else if(is_galsf_stellar_candidate_type(neighbor_particle.Type, scalars.common.comoving_integration_on)) {
         accum.Mstar_in_Kernel += wt;
         Vec3<double> J_star = cross(dP, dv);
         for(int kv = 0; kv < 3; kv++) accum.Jstar_in_Kernel[kv] += wt * J_star[kv];
@@ -228,9 +242,8 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
     /* SINK_GRAVCAPTURE_GAS path — boundedness check + SwallowID-based
      * mass-marked-swallow accumulation. Under SINGLE_STAR_SINK_DYNAMICS,
      * the boundedness-passed branch also atomic-min's a per-pair tff into
-     * neighbor_particle.SwallowTime (suppressed under oracle_dry_run;
-     * reverse-comm via GHOST_WRITEBACK_PARTICLE_MIN(SwallowTime) bundle
-     * in sink_env1_loop.cc). */
+     * neighbor_particle.SwallowTime (reverse-comm via
+     * GHOST_WRITEBACK_PARTICLE_MIN(SwallowTime) bundle in sink_env1_loop.cc). */
 #ifdef SINK_GRAVCAPTURE_GAS
 #ifdef GRAIN_FLUID
     if(neighbor_particle.Mass > 0 && (neighbor_particle.Type == 0 || ((1<<neighbor_particle.Type) & GRAIN_PTYPES)))
@@ -239,12 +252,12 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
 #endif
     {
         double dr_code = dP.norm();
-        double vrel = dv.norm() / active.scalars.common.cf_atime;
+        double vrel = dv.norm() / scalars.common.cf_atime;
 #if defined(MAGNETIC) && defined(GRAIN_LORENTZFORCE)
         if((1<<neighbor_particle.Type) & GRAIN_PTYPES) {
             Vec3<double> B_vec; for(int kv = 0; kv < 3; kv++) B_vec[kv] = neighbor_particle.Gas_B[kv];
             double vrel_dot = dot(dv, B_vec), bmag2 = B_vec.norm_sq();
-            vrel = (fabs(vrel_dot) / sqrt(bmag2)) / active.scalars.common.cf_atime;
+            vrel = (fabs(vrel_dot) / sqrt(bmag2)) / scalars.common.cf_atime;
         }
 #endif
         struct gas_cell_data neighbor_cell_local;
@@ -256,26 +269,20 @@ static void sink_env1_pair_kernel(const SinkEnv1ActiveState& active,
         }
         double vbound = sink_vesc_gpu(neighbor_particle, neighbor_cell_local, active.mass, dr_code, ags_h_i);
         if(vrel < vbound) {
-            double local_sink_radius = active.scalars.sink_radius_grav;
+            double local_sink_radius = scalars.sink_radius_grav;
 #ifdef SINK_GRAVCAPTURE_FIXEDSINKRADIUS
             local_sink_radius = active.sink_radius;
             double spec_mom = dot(dv, dP);
             double r2 = dP.norm_sq();
-            spec_mom = r2*vrel*vrel - spec_mom*spec_mom*active.scalars.common.cf_a2inv;
-            if(spec_mom >= active.scalars.common.newton_G * (active.mass + (double)neighbor_particle.Mass) * local_sink_radius) { return; }
+            spec_mom = r2*vrel*vrel - spec_mom*spec_mom*scalars.common.cf_a2inv;
+            if(spec_mom >= scalars.common.newton_G * (active.mass + (double)neighbor_particle.Mass) * local_sink_radius) { return; }
 #endif
             if(sink_check_boundedness_gpu(neighbor_particle, neighbor_cell_local, vrel, vbound, dr_code, local_sink_radius) == 1) {
 #ifdef SINGLE_STAR_SINK_DYNAMICS
-                if(!oracle_dry_run) {
-                    const double eps = DMAX(dr_code,
-                                            DMAX((double)neighbor_particle.KernelRadius, ags_h_i)
-                                            * KERNEL_FAC_FROM_FORCESOFT_TO_PLUMMER);
-                    const double tff_pair = eps * eps * eps
-                                            / ((double)active.mass + (double)neighbor_particle.Mass);
-                    Kokkos::atomic_min(&neighbor_particle.SwallowTime, (MyFloat)tff_pair);
-                }
+                const double tff_pair = sink_capture_freefall_time(neighbor_particle, dr_code, ags_h_i, (double)active.mass, scalars.sink_radius_grav);
+                Kokkos::atomic_min(&neighbor_particle.SwallowTime, (MyFloat)tff_pair);
 #endif
-                if(neighbor_particle.SwallowID < active.id) { accum.mass_to_swallow_edd += (MyFloat)neighbor_particle.Mass; }
+                if(neighbor_particle.SwallowID < active.claim_token) { accum.mass_to_swallow_edd += (MyFloat)neighbor_particle.Mass; }
             }
         }
     }
@@ -299,9 +306,9 @@ struct SinkEnv1Spec {
      * PHYSICS BLOCK — edit when changing the loop's physics
      * ==================================================================== */
 
-    /* (1) Loop identity. Drives env-var prefixes (GIZMO_SINK_ENV1_*) and
-     *     PHASE0_NLR `loop=` field. */
+    /* (1) Loop identity. Supplies the PHASE0_NLR `loop=` field. */
     static constexpr const char *loop_name = "sink_env1";
+    static constexpr ModeBEvalOMP modeb_eval_omp = ModeBEvalOMP::EpsilonAtomic; /* EpsilonAtomic: j-writes are atomic_min(SwallowTime) and atomic_max(Sink_Ngb_Flag) (order-invariant), no read-back; tiny-N usually below threshold */
     /* Legacy detector label preserved; differs from loop_name. Predates the
      * runner-template loop_name convention. Without this, the runner default
      * would label this Spec's detector "sink_env1" instead of the historical
@@ -321,40 +328,28 @@ struct SinkEnv1Spec {
     static constexpr WritePattern   write_pattern   = WritePattern::ActiveReduceOnly;
     static constexpr SidxCacheKind  sidx_cache_kind = SidxCacheKind::AllTypes;
 
-    /* (4) Tolerances.
-     *
-     * Mode B vs Brute oracle: same pair_kernel, same candidate SET, but
-     * DIFFERENT iteration order (tree-walk returns walk-order; brute returns
-     * ascending P[] index order). Per-active accumulators sum the same MyFloat
-     * contributions in different orders -> double-precision floor of
-     * ~N*eps_machine relative residual, plus possible cancellation
-     * amplification on small-magnitude fields. 1e-10 is sharp enough to catch
-     * real bugs, loose enough to not trip on summation-reorder noise. */
-    static constexpr double accum_tolerance = 1e-10;
-
-    /* (5) Active-particle predicate, passed by the caller to
+    /* (4) Active-particle predicate, passed by the caller to
      *     nlr_build_active_list. */
     static bool is_active(int particle_index) { return sink_isactive(particle_index) != 0; }
 
-    /* (6) Per-pair physics types — file-scope structs above. */
+    /* (5) Per-pair physics types — file-scope structs above. */
     using CallScalars   = SinkEnv1CallScalars;
     using ActiveData    = SinkEnv1ActiveState;
     using AccumData     = struct sink_env_gpu_out;
     using DeviceContext = SinkEnv1DeviceContext;        /* file-scope struct above */
 
     struct NeighborData {
-        struct particle_data       *neighbor_particle;  /* non-const: pair body atomic-min's SwallowTime */
+        struct particle_data       *neighbor_particle;  /* non-const: pair body writes SwallowTime, Sink_Ngb_Flag */
         const struct gas_cell_data *neighbor_cell;      /* nullptr for non-gas / when no CellP */
-        bool                        oracle_dry_run;     /* propagated from ctx by load_neighbor */
     };
 
-    /* (7) Per-active aux passed by caller through neighbor_loop_args::aux.
+    /* (6) Per-active aux passed by caller through neighbor_loop_args::aux.
      *     Recover with nlr_aux<SinkEnv1Spec>(args) inside hooks. */
     struct Aux {
         struct sink_env_gpu_out *per_active_accum;   /* [num_active] — host buffer */
     };
 
-    /* (8) Imported-ghost lifecycle traits.
+    /* (7) Imported-ghost lifecycle traits.
      *
      * Two independent traits, each gating a hook-method pair below. The
      * runner calls each pair only when (a) the trait is true AND (b) the
@@ -400,7 +395,7 @@ struct SinkEnv1Spec {
     static void ghost_writeback_end        (const struct neighbor_loop_args&,
                                              const struct NeighborLoopPlan&);
 
-    /* (9) Per-active host hooks (pre-arena epoch). */
+    /* (8) Per-active host hooks (pre-arena epoch). */
 
     /* Per-active search radius from P[i].KernelRadius. Pre-arena, pre-drift. */
     static double      search_radius(const neighbor_loop_args& args,
@@ -409,7 +404,7 @@ struct SinkEnv1Spec {
     /* Per-call scalars captured into a POD. */
     static CallScalars populate_call_scalars(const neighbor_loop_args& args);
 
-    /* (10) Per-active and per-pair device hooks. KOKKOS_INLINE_FUNCTION =
+    /* (9) Per-active and per-pair device hooks. KOKKOS_INLINE_FUNCTION =
      *      callable from Mode A device kernel and Mode B/Brute host walker. */
 
     /* Build ActiveData[slot] from device-visible state (post-neighbor-list
@@ -425,6 +420,10 @@ struct SinkEnv1Spec {
         active.pos      = ctx.P[i].Pos;
         active.vel      = ctx.P[i].Vel;
         active.id       = ctx.P[i].ID;
+        /* The rank comes from the per-call scalar, not from the global: this body is compiled into
+         * the device kernel, where a host global has no value.  populate_call_scalars runs on the
+         * rank whose local particles this call loads, so the scalar IS that owner's rank. */
+        active.claim_token = gizmo_claim_token(scalars.owner_task, i);
         active.h_search = h_search;
 #if (ADAPTIVE_GRAVSOFT_FORALL & 32)
         active.ags_h    = (double)ctx.P[i].AGS_KernelRadius;
@@ -442,7 +441,7 @@ struct SinkEnv1Spec {
 #endif
         active.origin_local_idx = active_slot;
         active.origin_rank      = -1;          /* device — rank N/A in lambda */
-        active.scalars          = scalars;
+        (void)scalars;
         return active;
     }
 
@@ -464,16 +463,7 @@ struct SinkEnv1Spec {
         NeighborData neighbor;
         neighbor.neighbor_particle = &ctx.P[j];
         neighbor.neighbor_cell     = (ctx.CellP && ctx.P[j].Type == 0) ? &ctx.CellP[j] : nullptr;
-        neighbor.oracle_dry_run    = ctx.oracle_dry_run;
         return neighbor;
-    }
-
-    /* Oracle brute-pass hook (Phase 4.A.0 contract): runner copies ctx and
-     * calls this before the brute evaluate pass to suppress j-side writes.
-     * Mirror of SinkFeedSpec::set_oracle_brute_pass. */
-    static void set_oracle_brute_pass(DeviceContext& ctx, bool on)
-    {
-        ctx.oracle_dry_run = on;
     }
 
     /* The physics — forwards to the inline pair body above. */
@@ -481,14 +471,20 @@ struct SinkEnv1Spec {
     static void pair_kernel(const ActiveData& active,
                              const NeighborData& neighbor,
                              AccumData& accum,
-                             NoScatter& /*scatter*/)
+                             NoScatter& /*scatter*/,
+                            const CallScalars& cs)
     {
-        sink_env1_pair_kernel(active, *neighbor.neighbor_particle,
-                              neighbor.neighbor_cell, accum,
-                              neighbor.oracle_dry_run);
+        /* The list holds candidates, not only neighbours: the environment sums over the pairs
+           inside the symmetric kernel, r < max(h_i, h_j), with h_j this loop's reach. */
+        const struct particle_data &pj = *neighbor.neighbor_particle;
+        if(!gx_pair_accept_wrap_and_test(active.pos[0] - (double)pj.Pos[0], active.pos[1] - (double)pj.Pos[1],
+                                         active.pos[2] - (double)pj.Pos[2], active.h_search,
+                                         nlr_particle_symmetric_radius(pj, radius_policy), NGB_SEARCH_SYMMETRIC)) {return;}
+        sink_env1_pair_kernel(active, cs, *neighbor.neighbor_particle,
+                              neighbor.neighbor_cell, accum);
     }
 
-    /* (11) Host writebacks (post-dispatch). */
+    /* (10) Host writebacks (post-dispatch). */
 
     /* Copy AccumData into args.aux->per_active_accum[active_slot]. The
      * caller's scatter loop reads per_active_accum and applies its own
@@ -502,7 +498,70 @@ struct SinkEnv1Spec {
      * boundary; per-field reduction op MUST match the pair_kernel writes
      * (sum for additive fields, MAX for DF_mmax_particles). Includes all
      * #ifdef-gated optional fields. */
-    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum);
+    /* Per-field merge of a peer rank's contribution into a local accumulator.
+     * Per-field op MUST match the pair_kernel writes (sum for additive fields,
+     * MAX for max-reduced fields, componentwise sum for vec3). Used by
+     * run_mode_b_remote at the cross-rank boundary; within a single rank,
+     * accumulation is via repeated pair_kernel calls (which already encode
+     * the right per-field op).
+     *
+     * Nothing checks this manifest against pair_kernel at runtime: drift between
+     * the two is silent, and shows up only as a cross-rank difference in the
+     * affected field.
+     *
+     * Adding a new accumulator field for this loop = ONE LINE under the
+     * appropriate physics flag's #ifdef. Operations available below; extend
+     * by adding new ACCUM_* defines if a field needs different op semantics. */
+    KOKKOS_INLINE_FUNCTION
+    static void merge_accum(AccumData& local_accum, const AccumData& peer_accum)
+    {
+        /* Local op macros — scoped to this function via #undef below. The
+         * macros expand to the same statements as the prior hand-written
+         * field listing (semantically identical expansion). */
+#define ACCUM_ADD(field)       local_accum.field += peer_accum.field;
+#define ACCUM_ADD_VEC3(field)  for(int k = 0; k < 3; k++) local_accum.field[k] += peer_accum.field[k];
+#define ACCUM_MAX(field)       if(peer_accum.field > local_accum.field) local_accum.field = peer_accum.field;
+
+        ACCUM_ADD(Sink_SurroudingGasInternalEnergy)
+        ACCUM_ADD(Mgas_in_Kernel)
+        ACCUM_ADD(Mstar_in_Kernel)
+        ACCUM_ADD(Malt_in_Kernel)
+        ACCUM_ADD_VEC3(Jgas_in_Kernel)
+        ACCUM_ADD_VEC3(Jstar_in_Kernel)
+        ACCUM_ADD_VEC3(Jalt_in_Kernel)
+#ifdef SINK_REPOSITION_ON_POTMIN
+        ACCUM_ADD(DF_rms_vel)
+        ACCUM_ADD_VEC3(DF_mean_vel)
+        ACCUM_MAX(DF_mmax_particles)
+#endif
+#if defined(SINK_OUTPUT_MOREINFO)
+        ACCUM_ADD(Sfr_in_Kernel)
+#endif
+#if (SINK_GRAVACCRETION >= 5) || defined(SINGLE_STAR_SINK_DYNAMICS) || defined(SINGLE_STAR_TIMESTEPPING)
+        ACCUM_ADD_VEC3(Sink_SurroundingGasVel)
+#endif
+#ifdef JET_DIRECTION_FROM_KERNEL_AND_SINK
+        ACCUM_ADD_VEC3(Sink_SurroundingGasCOM)
+#endif
+#if (SINK_GRAVACCRETION == 8)
+        ACCUM_ADD(hubber_mdot_bondi_limiter)
+        ACCUM_ADD(hubber_mdot_vr_estimator)
+        ACCUM_ADD(hubber_mdot_disk_estimator)
+#endif
+#if defined(SINK_GRAVCAPTURE_GAS)
+        ACCUM_ADD(mass_to_swallow_edd)
+#endif
+#if defined(SINK_RETURN_ANGMOM_TO_GAS)
+        ACCUM_ADD_VEC3(angmom_prepass_sum_for_passback)
+#endif
+#if defined(SINK_RETURN_BFLUX)
+        ACCUM_ADD(kernel_norm_topass_in_swallowloop)
+#endif
+
+#undef ACCUM_ADD
+#undef ACCUM_ADD_VEC3
+#undef ACCUM_MAX
+    }
 
     /* ====================================================================
      * ENGINE APPARATUS — touch only when changing the runner contract
@@ -516,24 +575,12 @@ struct SinkEnv1Spec {
      * DeviceContext-typed method declarations below can see it. The
      * derived struct itself is file-scope above SinkEnv1Spec. */
 
-    /* Phase 4.A.0 device-context lifecycle. populate sets
-     * oracle_dry_run=false; cleanup is a no-op body (declared anyway
-     * for symmetric runner-contract pairing — no UVM allocs to free). */
+    /* Device-context lifecycle. Both bodies are empty: this Spec stages no
+     * per-active device state and has no UVM allocs to free. They are declared
+     * because the extended DeviceContext above makes the runner call
+     * populate_device_context, and for symmetric contract pairing. */
     static void populate_device_context(const neighbor_loop_args& args, DeviceContext& ctx);
     static void cleanup_device_context (const neighbor_loop_args& args, DeviceContext& ctx);
-
-    /* ====================================================================
-     * DIAGNOSTICS — env-gated; safe to ignore for physics edits.
-     *   PERMANENT_DIAGNOSTIC: compare_accum (oracle gate)
-     *   SPIKE_DIAGNOSTIC:     diagnostic_dump_active, diagnostic_dump_neighbor_list
-     *                          (cross-validation probes; scheduled retire
-     *                          after 3d ports)
-     * Definitions live in sink_env1_loop.cc.
-     * ==================================================================== */
-
-    static double compare_accum(const AccumData& local, const AccumData& oracle);
-    static void   diagnostic_dump_active(const ActiveDumpView<SinkEnv1Spec>& v);
-    static void   diagnostic_dump_neighbor_list(const NeighborListDumpView<SinkEnv1Spec>& v);
 };
 
 #endif /* SINK_PARTICLES */

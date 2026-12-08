@@ -24,6 +24,7 @@
  */
 
 #include "allvars.h"
+#include "../core/timestep_functions.h"   /* HermiteWalkState / DriftKickTableView, for the pass-state globals below */
 
 
 
@@ -41,6 +42,7 @@ int PTask;			/*!< note: NTask = 2^PTask */
 double CPUThisRun;		/*!< Sums CPU time of current process */
 
 int NumForceUpdate;		/*!< number of active particles on local processor in current timestep  */
+int NumForceUpdateAtSyncPoint;	/*!< see allvars.h: sync-point snapshot of NumForceUpdate for pre-rollover routing */
 long long GlobNumForceUpdate;
 int NumGasUpdate;		/*!< number of active gas cells on local processor in current timestep  */
 
@@ -57,14 +59,13 @@ int *Exportindex;
 
 int *Send_offset, *Send_count, *Recv_count, *Recv_offset, *Sendcount;
 
-int TakeLevel;
-
 std::vector<int> ActiveParticleList;
 unsigned char *ProcessedFlag;
 
 int TimeBinCount[TIMEBINS];
 int TimeBinCountGas[TIMEBINS];
 int TimeBinActive[TIMEBINS];
+int LowestOccupiedTimeBinGlobal;
 
 int FirstInTimeBin[TIMEBINS];
 int LastInTimeBin[TIMEBINS];
@@ -74,13 +75,9 @@ std::vector<int> PrevInTimeBin;
 size_t HighMark_run, HighMark_domain, HighMark_gravtree,
   HighMark_pmperiodic, HighMark_pmnonperiodic, HighMark_gasdensity, HighMark_hydro, HighMark_GasGrad;
 
-/* boxSize / boxHalf / boxSize_[XYZ] / boxHalf_[XYZ] / Shearing_Box_*_Offset
-   are macros into All.* — see declarations/allvars.h.  Step 5 Phase E0. */
-
-#if defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
-short int special_boundary_condition_xyz_def_reflect[3];
-short int special_boundary_condition_xyz_def_outflow[3];
-#endif
+/* boxSize / boxHalf / boxSize_[XYZ] / boxHalf_[XYZ] / Shearing_Box_*_Offset and
+   special_boundary_condition_xyz_def_{reflect,outflow} are macros into All.* —
+   see declarations/allvars.h. */
 
 #ifdef TURB_DRIVING
 size_t HighMark_turbpower;
@@ -105,26 +102,53 @@ size_t AllocatedBytes;
 size_t HighMarkBytes;
 size_t FreeBytes;
 double CPU_Step[CPU_PARTS];
+/* Characters painted into the balance.txt work/imbalance map, one pair per
+ * CPU_Step bucket. write_cpu_log() lays both shares of every bucket into a
+ * single flat string, so a character must identify exactly one bucket AND one
+ * of the two shares.  A character may be reused by a second bucket: the map is
+ * painted in bucket order and each bucket's run is contiguous, so position
+ * separates two uses that sit far apart in the list.  Reusing one between
+ * neighbours is what makes a column unreadable. '#' (head marker) and '-'
+ * (unaccounted tail) are painted literally by the writer and are reserved.
+ *
+ * Only the 43 buckets that have a charge site can ever be painted (the writer
+ * skips any bucket with zero time), and 43 pairs plus the two reserved
+ * characters is the most that fits in printable ASCII. Buckets with no writer
+ * therefore carry the sentinel '_' rather than a plausible character that a
+ * reader would hunt for and never find; balance.txt names the sentinel in its
+ * legend. Charging one of those buckets means giving it a real character here,
+ * in BOTH arrays, checked unique against every other entry in both. */
 char CPU_Symbol[CPU_PARTS] = {
-    '-', '*', '=', ';', '<', '[', '^', ':', '.', '~', '|', '+', '"', '/',  '`', ',', '>', '@', '#', '&',
-    '$', ']', '(', '?', ')', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '\\', '%', '{', '}', 'Z',
-    'Y', 'X', 'U', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',  'n', 'o'};//, 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y, 'z',
+    '_', '*', '_', '_', '<', '_', '_', ':', '.', '~', '|', '+', '"', '_',  '`', ',', '_', '_', '_', '&',
+    '$', '_', '(', '?', ')', '1', '2', '3', '4', '5', '6', '7', '8', '_', '0', '\\', '%', '{', '}', 'Z',
+    '_', '_', '_', 'a', '_', '_', 'd', 'e', 'q', ']', '_', '!', 'j', 'k', 'l', 'm',  '/', '@', 'u', '9', 'v', 'L', '[', 'w'};
 char CPU_SymbolImbalance[CPU_PARTS] = {
-    'a', 't', 'u', 'v', 'b', 'w', 'd', 'r', 'h', 'm', 'n', 'l', 'o', 'p',  's', 'f', 'i', 'g', 'c', 'e', // 20 columns here
-    'x', 'y', 'z', 'A', 'I', 'W', 'T', 'V', 'B', 'C', 'D', 'E', 'F', 'G', 'H',  'I', 'J', 'K', 'L', 'Q',
-    'R', 'S', 'T', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',  'N', 'O'};//, 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z'};
+    '_', 't', '_', '_', 'b', '_', '_', 'r', 'h', 'B', 'n', 'C', 'o', '_',  's', 'f', '_', '_', '_', 'D', // 20 columns here
+    'x', '_', 'z', 'E', 'I', 'W', 'T', 'V', 'F', 'G', 'H', 'J', 'K', '_', 'M', 'N',  'O', 'P', 'Q', 'R',
+    '_', '_', '_', 'S', '_', '_', 'U', 'X', 'Y', '\'', '_', 'y', 'c', 'g', 'i', 'p',  '>', '=', 'A', ';', '_', '_', '_', '^'};
 char CPU_String[CPU_STRING_LEN + 1];
 double WallclockTime;		/*!< This holds the last wallclock time measurement for timings measurements */
+double CPU_ChildCharged;
+double CPU_ChildCharged_at_sync;
 int Flag_FullStep;		/*!< Flag used to signal that the current step involves all particles */
 
 
 int TreeReconstructFlag;
+int DomainReconstructFlag;
+int DomainExtentOutgrownLocal;
 int TreeMomentsStaleFlag;
+int TypePresenceMaskTrusted = 0;
 long long ForceAddElementToTree_CallsSinceBuild = 0;
 int NeedToWakeupParticles;      /*!< Flags used to signal that wakeups need to be processed at the beginning of the next timestep */
 int NeedToWakeupParticles_local;
+unsigned char *WakeupDirty = NULL;
+int WakeupDirtyValid = 0;
 int GlobFlag;
 #ifdef HERMITE_INTEGRATION
+#ifdef HERMITE_INTEGRATION
+struct HermiteWalkState   HermiteWalk;
+struct DriftKickTableView HermiteWalkTables;
+#endif
 int HermiteOnlyFlag;            /*! Flag used to indicate whether to skip non-Hermite integrated particles in the force evaluation */
 #endif
 
@@ -137,14 +161,13 @@ double  Max_Unspawned_MassUnits_fromSink;
 long long Ntype[6];		/*!< total number of particles of each type */
 int NtypeLocal[6];		/*!< local number of particles of each type */
 
-gizmo_rng_t random_generator;	/*!< the random number generator used */
 
 int Gas_split;           /*!< current number of newly-spawned gas particles outside block */
 #ifdef GALSF
 int Stars_converted;		/*!< current number of star particles in gas particle block */
 #endif
 #if defined(GRAIN_FLUID) && defined(GRAIN_FLUID_PROMOTION)
-int Grains_promoted;		/*!< current number of grain particles promoted to solid body in gas block */
+int Grains_promoted;		/*!< grains promoted to gas, held past the end of the gas block until the next rearrangement folds them in */
 #endif
 
 double TimeOfLastTreeConstruction;	/*!< holds what it says */
@@ -163,6 +186,7 @@ int *DomainCount;
 int *DomainCountGas;
 int *DomainTask;
 int *DomainNodeIndex;
+int *TopNodeNodeIndex;   /* [NTopnodes] topnode -> Nodes[] slot (top-leaf router geometry SSOT) */
 int *DomainList, DomainNumChanged;
 peanokey *Key, *KeySorted;
 struct topnode_data *TopNodes;
@@ -177,7 +201,7 @@ int NumPartGroup;
 /* variables for input/output , usually only used on process 0 */
 
 
-char ParameterFile[100];	/*!< file name of parameterfile used for starting the simulation */
+char ParameterFile[256];	/*!< file name of parameterfile used for starting the simulation */
 
 FILE
 #ifdef OUTPUT_ADDITIONAL_RUNINFO
@@ -233,11 +257,14 @@ FILE *FdSinkWindDetails;
 FILE *FdCbeDiagnostics;
 #endif
 #ifdef CBE_INTEGRATOR
-/* C7 (2026-05-30): see allvars.h for the contract. Zero-initialized
+/* see allvars.h for the contract. Zero-initialized
  * here; reset to {0,...} at the top of read_ic() each call; set per
  * PartType inside read_ic.cc's `if(hdf5_dataset >= 0)` block on
  * successful H5Dread of the VlasovMoments dataset. */
 int CBE_Moments_LoadedFromIC_PType[6] = {0, 0, 0, 0, 0, 0};
+#endif
+#ifdef METALS
+int Metallicity_LoadedFromIC_PType[6] = {0, 0, 0, 0, 0, 0};
 #endif
 
 
@@ -255,6 +282,10 @@ double DriftTable[DRIFT_TABLE_LENGTH];
 
 /*! table for the cosmological kick factor for gravitational forces */
 double GravKickTable[DRIFT_TABLE_LENGTH];
+
+/*! log-time bounds the two tables above were built over */
+double DriftTable_logTimeBegin;
+double DriftTable_logTimeMax;
 
 void *CommBuffer;		/*!< points to communication buffer, which is used at a few places */
 
@@ -353,15 +384,17 @@ int NextJ;
 int TimerFlag;
 
 struct NODE *Nodes_base,	/*!< points to the actual memory allocated for the nodes */
-*Nodes;			            /*!< this is a pointer used to access the nodes which is shifted such that Nodes[All.MaxPart] gives the first allocated node */
+*Nodes;			            /*!< this is a pointer used to access the nodes which is shifted such that Nodes[All.TreeNodeIndexBase] gives the first allocated node */
 struct extNODE *Extnodes, *Extnodes_base;
 
 
 int MaxNodes;			/*!< maximum allowed number of internal nodes */
 int Numnodestree;		/*!< number of (internal) nodes in each tree */
-int MaxForeignNodes = 0;        /*!< Phase 9 LET: foreign-node capacity; set in force_treeallocate. */
-int Numforeignnodes = 0;        /*!< Phase 9 LET: foreign nodes currently installed; reset on each LET exchange. */
-long long RuntimeMinLETForeignNodes = 0;  /*!< adaptive lower bound on MaxForeignNodes; ratcheted up by force_treebuild on a retryable LET overflow. Not a parameter; not restart-persisted. */
+int MaxForeignNodes = 0;        /*!< LET: ceiling of the foreign-node index range; set in force_treeallocate. */
+int AllocatedForeignNodes = 0;  /*!< LET: foreign-node slots that actually have storage; reserved when the tree is allocated and raised to an import larger than that. */
+int Numforeignnodes = 0;        /*!< LET: foreign nodes currently installed; reset on each LET exchange. */
+long long RuntimeMinLETForeignNodes = 0;  /*!< adaptive lower bound on MaxForeignNodes; ratcheted up by force_treebuild on a retryable LET overflow. Not a parameter; restart-persisted. */
+long long Numforeignnodes_highwater = 0;  /*!< since-start peak of Numforeignnodes actually installed (diagnostic; memory ledger foreign-used). */
 
 
 int *Nextnode;			/*!< gives next node in tree walk  (nodes array) */
@@ -371,5 +404,4 @@ int *Father;			/*!< gives parent node in tree (Prenodes array) */
 int maxThreads = 1;
 
 #if defined(DM_SIDM)
-MyDouble GeoFactorTable[GEOFACTOR_TABLE_LENGTH];
 #endif

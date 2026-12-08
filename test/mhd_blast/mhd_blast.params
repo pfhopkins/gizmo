@@ -19,10 +19,10 @@ MaxRMSDisplacementFac              0.1
 MaxSizeTimestep                    0.01
 ErrTolForceAcc                     0.001
 TimeBetStatistics                  0.5
-MaxMemSize                         1000
 ErrTolTheta                        0.7
 MaxNumNgbDeviation                 0.1
 ResubmitOn                         0
 ResubmitCommand                    none
 DivBcleaningParabolicSigma         0.1
 DivBcleaningHyperbolicSigma        1.0
+ActiveFractionForMGSweep           0     % MG builds: solve on every step with active gas, so the MG variant checks the full method (ignored in other builds)
