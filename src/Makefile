@@ -531,15 +531,16 @@ endif
 
 #----------------------------------------------------------------------------------------------
 ifeq ($(SYSTYPE),"Orion_Kokkos")
-## MPCDF Orion CPU nodes with the Kokkos OpenMP backend. Flags as RUSTY_GENOA: plain -O2, no -march and no -ffast-math
-## (the position->key contract in declarations/typedefs.h). Kokkos 5.0.0 with the OpenMP backend, built by each user
+## MPCDF Orion CPU nodes (Xeon Platinum 8480+, Sapphire Rapids on both login and compute nodes) with the Kokkos OpenMP
+## backend. Fixed -march=sapphirerapids (no -ffast-math, keeping the position->key contract in declarations/typedefs.h).
+## Kokkos 5.0.0 with the OpenMP backend, built by each user
 ## (no module): KOKKOS_HOME_ORION is its prefix (environment, Makefile.systype or make line).
 ## Load the MPCDF gcc, Open MPI, hdf5-serial, fftw-mpi and gsl modules (they set HDF5_HOME, FFTW_HOME, GSL_HOME); the run
 ## paths below mean LD_LIBRARY_PATH need not be set at run time.
 CC       =  mpicc
 CXX      =  mpicxx -std=c++20
 FC       =  mpifort
-OPTIMIZE = -O2 -funroll-loops -g -Wall
+OPTIMIZE = -O2 -march=sapphirerapids -funroll-loops -g -Wall
 OPTIMIZE += -fopenmp   # the Kokkos OpenMP backend needs it whether or not OPENMP is set
 KOKKOS_CPPFLAGS = -I$(KOKKOS_HOME_ORION)/include
 KOKKOS_LIBS_PATH = -L$(KOKKOS_HOME_ORION)/lib64
@@ -1296,6 +1297,16 @@ endif
 # cpu.txt timing breakdown (OUTPUT_TIMING_BREAKDOWN): Kokkos Tools callbacks and device events; empty without the flag
 GPU_OBJS += system/timing_breakdown.o
 
+# history-based subhalo finder (SUBFIND_HBT): host driver, Kokkos kernels of the unbinding in a device object
+ifeq (SUBFIND_HBT,$(findstring SUBFIND_HBT,$(CONFIGVARS)))
+INCL     += structure/hbt/hbt_key.h
+GPU_OBJS += structure/hbt/hbt_kokkos.o
+INCL     += structure/hbt/hbt_unbind_core.h structure/hbt/hbt_kernel_gizmo.h structure/hbt/hbt_tree_potential.h structure/hbt/hbt_kokkos.h structure/hbt/hbt_kokkos_kernels.h
+OBJS     += structure/hbt/hbt_subfind.o
+INCL     += structure/hbt/hbt_catalogue.h structure/hbt/hbt_history_core.h structure/hbt/hbt_group_core.h structure/hbt/hbt_unbind_dist.h \
+            structure/hbt/hbt_collective_mpi.h structure/hbt/hbt_so_core.h
+endif
+
 # nuclear reaction network — nuclear.o is GPU-compiled; physics functions are header-only
 # (nuclear_physics_functions.h, included by nuclear.cc) so no separate physics .o is needed.
 ifeq (NUCLEAR_NETWORK,$(findstring NUCLEAR_NETWORK,$(CONFIGVARS)))
@@ -1500,6 +1511,8 @@ system/gpu_particles_arena.o: system/gpu_particles_arena.cc $(INCL) $(CONFIG) co
 system/kokkos_mem_telemetry.o: system/kokkos_mem_telemetry.cc $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 system/timing_breakdown.o: system/timing_breakdown.cc $(INCL) $(CONFIG) compile_time_info.cc
+	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
+structure/hbt/hbt_kokkos.o: structure/hbt/hbt_kokkos.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@
 gravity/gpu_gravity_tree.o: gravity/gpu_gravity_tree.cc $(INCL) $(CONFIG) compile_time_info.cc
 	$(GPU_CC) $(CFLAGS) $(GPU_CFLAGS) -c $< -o $@

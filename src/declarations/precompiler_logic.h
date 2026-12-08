@@ -1287,6 +1287,25 @@
 #define SELFGRAVITY_OFF // safely define SELFGRAVITY_OFF in this case, otherwise we act like there is gravity except in the final setting of accelerations
 #endif
 
+/* after every definition of SELFGRAVITY_OFF (also the one RT_SELFGRAVITY_OFF implies above) */
+#ifdef SUBFIND_HBT /* history-based subhalo finder (structure/hbt/), an alternative to SUBFIND */
+#if !defined(FOF)
+#error "SUBFIND_HBT finds the subhaloes of the FOF groups: switch on FOF"
+#endif
+#if defined(SUBFIND)
+#error "SUBFIND_HBT and SUBFIND are alternative subhalo finders and read the parameter DesLinkNgb with different meanings (SUBFIND: neighbour number of its density estimate; SUBFIND_HBT: smallest subhalo): set only one of them"
+#endif
+#if (defined(BOX_SPATIAL_DIMENSION) && (BOX_SPATIAL_DIMENSION < 3)) || defined(ONEDIM) || defined(TWODIMS)
+#error "SUBFIND_HBT works in three dimensions: its unbinding potential and spherical-overdensity masses are three-dimensional"
+#endif
+#if defined(SELFGRAVITY_OFF)
+#error "SUBFIND_HBT unbinds subhaloes with their own gravitational potential: it needs self-gravity"
+#endif
+#if defined(BOX_LONG_X) || defined(BOX_LONG_Y) || defined(BOX_LONG_Z) || defined(BOX_SHEARING) || defined(BOX_REFLECT_X) || defined(BOX_REFLECT_Y) || defined(BOX_REFLECT_Z) || defined(BOX_OUTFLOW_X) || defined(BOX_OUTFLOW_Y) || defined(BOX_OUTFLOW_Z)
+#error "SUBFIND_HBT wraps separations in a cubic periodic box or not at all: it does not handle long, shearing, reflecting or outflow boxes"
+#endif
+#endif
+
 /* a particle whose tree walk is skipped advances the tree and direct-sum part of its gravity with the jerk. Forces added to GravAccel after the gravity call (drag and
    grain radiation under the drag flag, quantum pressure, the shearing-box Coriolis force) must then not ride along on that value, so in these builds that
    part is kept apart in GravAccel_Retained and the analytic terms are added afresh every step. Without this list a skipped walk keeps the
