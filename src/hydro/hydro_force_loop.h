@@ -31,6 +31,9 @@
 #include "../mesh/mode_b_local_walker.h"      /* MODE_B_SEARCH_*, MODE_B_RADIUS_* */
 #include "../core/timestep_functions.h"       /* get_particle_timestep_in_physical */
 #include "hydro_structs.h"                    /* hydro_data_in / hydro_data_out */
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#include "../sidm/cbe_integrator_flux_functions.h"
+#endif
 
 /* reimann.h provides Input_vec_Riemann / Riemann_outputs / Riemann_solver
  * used inside hydro_core_meshless_functions.h (transitively included by
@@ -284,6 +287,21 @@ struct HydroForceSpec
 #endif
         local.NV_T                = kc[i].NV_T;
         local.TimeBin             = kp[i].TimeBin;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) {
+                local.CBE_basis_moments_pred[kb][km] = kc[i].CBE_basis_moments_pred[kb][km];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+                for(int kd = 0; kd < 3; kd++)
+                    local.Gradients_CBE_basis_moments[kb][km][kd] = kc[i].Gradients_CBE_basis_moments[kb][km][kd];
+#endif
+            }
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+            for(int kd = 0; kd < 3; kd++)
+                local.Gradients_CBE_prev_rho[kb][kd] = kc[i].Gradients_CBE_prev_rho[kb][kd];
+#endif
+        }
+#endif
 #ifdef MAGNETIC
         local.BPred       = active.enabled ? kc[i].Bfield() : Vec3<double>{};  /* Bfield() divides by Mass */
         local.Gradients.B = kc[i].Gradients.B;
@@ -536,6 +554,14 @@ struct HydroForceSpec
         MERGE_ADD(DtInternalEnergy_FromConduction);
 #endif
         MERGE_MAX(MaxSignalVel);
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
+                dst.CBE_basis_moments_dt[kb][km] += src.CBE_basis_moments_dt[kb][km];
+            dst.CBE_basis_out_mass_dt[kb] += src.CBE_basis_out_mass_dt[kb];
+        }
+        MERGE_MAX(CBE_MaxSignalVel);
+#endif
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
         MERGE_MAX(MaxShockMachNumber);
 #endif

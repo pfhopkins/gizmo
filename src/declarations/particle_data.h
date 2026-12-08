@@ -412,7 +412,7 @@ extern ALIGN(32) struct particle_data
 #if defined(AGS_FACE_CALCULATION_IS_ACTIVE)
     Mat3<MyDouble> NV_T;                                           /*!< holds the tensor used for gradient estimation */
 #endif
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
     double CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];         /* moments per basis function */
     double CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];      /* time-derivative of moments per basis function */
     double CBE_basis_out_rate_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];     /* outgoing-only piece of the flux-rate per basis per slot

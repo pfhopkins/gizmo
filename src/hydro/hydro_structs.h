@@ -233,6 +233,13 @@ struct hydro_data_in
 #endif
 
     int TimeBin;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    MyDouble CBE_basis_moments_pred[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+    MyDouble Gradients_CBE_basis_moments[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
+    MyDouble Gradients_CBE_prev_rho[CBE_INTEGRATOR_NBASIS][3];
+#endif
+#endif
 };
 
 
@@ -245,6 +252,11 @@ struct hydro_data_out
     MyDouble DtInternalEnergy_FromConduction; /*!< 2-T plasma bit 2: per-pair conduction contribution to DtInternalEnergy, accumulated separately so the cooling step can route it to u_e instead of u_total. Captured as the pre/post difference of Fluxes.p around conduction_compute_pair. */
 #endif
     MyFloat MaxSignalVel;
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    MyDouble CBE_basis_moments_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+    MyDouble CBE_basis_out_mass_dt[CBE_INTEGRATOR_NBASIS];
+    MyDouble CBE_MaxSignalVel;
+#endif
 #ifdef OUTPUT_SHOCK_MACH_NUMBER
     MyFloat MaxShockMachNumber;
 #endif

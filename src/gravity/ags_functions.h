@@ -81,7 +81,7 @@ int ags_density_solves_for_P(int i, const struct particle_data *P_arr)
 #ifdef DM_SIDM
     if((1 << P_arr[i].Type) & (DM_SIDM)) {default_to_return = 1;}
 #endif
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     if(CBE_INTEGRATOR_DOES_TYPE(P_arr[i].Type)) {default_to_return = 1;}
 #elif defined(DM_FUZZY)
     if(P_arr[i].Type == 1) {default_to_return = 1;}

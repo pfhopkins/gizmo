@@ -33,7 +33,7 @@
 // moment ordering convention: 0, x, y, z, xx, yy, zz, xy, xz, yz
 //                             0, 1, 2, 3,  4,  5,  6,  7,  8,  9
 
-
+#ifdef CBE_INTEGRATOR_OWN_MESH
 /* Helpers: deterministic Fibonacci-sphere direction
  * sampler + Rodrigues rotation. Used by cbe_synthesize_cold_default()
  * to lay down (NBASIS-1) placeholder-stream directions uniformly on
@@ -191,6 +191,7 @@ void do_cbe_initialization(void)
     int i, j, k;
     for(i = 0; i < NumPart; i++)
     {
+        if(!CBE_INTEGRATOR_DOES_TYPE(P[i].Type)) continue;
         /* dt buffer + (under WITHGRADIENTS) gradients: ALWAYS zero,
          * regardless of IC source. Gradients are derived numerics and
          * are NEVER read from IC; CBEGrad_gradient_calc() refreshes
@@ -322,10 +323,54 @@ void do_cbe_initialization(void)
         }
         for(k = 0; k < 3; k++) { P[i].CBE_VelPred[k] = P[i].Vel[k]; }
     }
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    for(i = 0; i < NumPart; i++) {
+        if(P[i].Type != 0) continue;
+        CellP[i].CBE_MaxSignalVel = 0;
+        for(j = 0; j < CBE_INTEGRATOR_NBASIS; j++) {
+            CellP[i].CBE_basis_out_mass_dt[j] = 0;
+            for(k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {
+                CellP[i].CBE_basis_moments_dt[j][k] = 0;
+                CellP[i].CBE_basis_moments_pred[j][k] = CellP[i].CBE_basis_moments[j][k];
+            }
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+            for(k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++)
+                for(int d = 0; d < 3; d++)
+                    CellP[i].Gradients_CBE_basis_moments[j][k][d] = 0;
+            for(int d = 0; d < 3; d++) CellP[i].Gradients_CBE_prev_rho[j][d] = 0;
+#endif
+        }
+    }
+#endif
     return;
 }
+#else
+void do_cbe_initialization(void)
+{
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    for(int i = 0; i < NumPart; i++) {
+        if(P[i].Type != 0) continue;
+        CellP[i].CBE_MaxSignalVel = 0;
+        for(int b = 0; b < CBE_INTEGRATOR_NBASIS; b++) {
+            CellP[i].CBE_basis_out_mass_dt[b] = 0;
+            for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++) {
+                CellP[i].CBE_basis_moments_dt[b][k] = 0;
+                CellP[i].CBE_basis_moments_pred[b][k] = CellP[i].CBE_basis_moments[b][k];
+            }
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+            for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++)
+                for(int d = 0; d < 3; d++)
+                    CellP[i].Gradients_CBE_basis_moments[b][k][d] = 0;
+            for(int d = 0; d < 3; d++) CellP[i].Gradients_CBE_prev_rho[b][d] = 0;
+#endif
+        }
+    }
+#endif
+}
+#endif /* CBE_INTEGRATOR_OWN_MESH */
 
 
+#ifdef CBE_INTEGRATOR_OWN_MESH
 /* Host shim: advance one particle's predicted CBE state during a drift.
  * Forwards to the device-callable kernel on P[i] (host context here; the
  * kernel is equally usable from a future GPU drift pass). The caller
@@ -374,13 +419,31 @@ void cbe_particle_moment_accel(int i, double a_out[3])
  * the CBE kick before gravity there, so the post-CBE-kick predictor reset is in
  * the pre-gravity frame; this restores pred==conserved once gravity has advanced
  * pi.Vel. Writes ONLY the derived _pred fields. */
-void cbe_sync_pred_to_conserved(int i)
+static void cbe_sync_own_pred_to_conserved(int i)
 {
     for(int b = 0; b < CBE_INTEGRATOR_NBASIS; b++)
         for(int k = 0; k < CBE_INTEGRATOR_NMOMENTS; k++)
             P[i].CBE_basis_moments_pred[b][k] = P[i].CBE_basis_moments[b][k];
     for(int k = 0; k < 3; k++) P[i].CBE_VelPred[k] = P[i].Vel[k];
 }
+#endif /* CBE_INTEGRATOR_OWN_MESH */
+
+void cbe_sync_pred_to_conserved(int i)
+{
+#ifdef CBE_INTEGRATOR_OWN_MESH
+    if(CBE_INTEGRATOR_DOES_TYPE(P[i].Type)) cbe_sync_own_pred_to_conserved(i);
+#endif
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    if(P[i].Type == 0) cbe_sync_gas_pred_to_conserved(CellP[i]);
+#endif
+}
+
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+void cbe_on_gas_cell_destroy(int i)
+{
+    cbe_zero_gas_cell_state(CellP[i]);
+}
+#endif
 
 
 /* ---------------------------------------------------------------------------

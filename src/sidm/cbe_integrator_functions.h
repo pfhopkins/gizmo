@@ -1255,6 +1255,48 @@ bool cbe_sym3x3_all_principal_minors_nonneg(const double M[3][3], double eps_tol
     return (det >= -eps_det);
 }
 
+KOKKOS_INLINE_FUNCTION
+static double cbe_bj_phi_pair_scaled(double dQ, double predicted, double scale,
+                                     double oppsign_tol = 0.0)
+{
+    if(!isfinite(dQ) || !isfinite(predicted) || !isfinite(scale)) return 0.0;
+    const double tol = fabs(scale) * 1e-14 + MIN_REAL_NUMBER;
+    if(fabs(predicted) <= tol) return 1.0;
+    if(fabs(dQ) <= tol) return 0.0;
+    const double ratio = dQ / predicted;
+    if(!isfinite(ratio)) return 0.0;
+    if(ratio < 0.0) {
+        if(oppsign_tol > 0.0 && fabs(predicted) < oppsign_tol * fabs(scale)) return 1.0;
+        return 0.0;
+    }
+    return ratio > 1.0 ? 1.0 : ratio;
+}
+
+KOKKOS_INLINE_FUNCTION
+static bool cbe_S_psd_at_phi(const double S_i[3][3],
+                              const double S_delta[3][3], double phi)
+{
+    double S_face[3][3];
+    for(int a = 0; a < 3; a++)
+        for(int b = 0; b < 3; b++) S_face[a][b] = S_i[a][b] + phi * S_delta[a][b];
+    return cbe_symNxN_active_principal_minors_nonneg(S_face, 0.0);
+}
+
+KOKKOS_INLINE_FUNCTION
+static double cbe_S_psd_phi_bisect(const double S_i[3][3],
+                                    const double S_delta[3][3], double phi_upper)
+{
+    if(!(phi_upper > 0) || !cbe_S_psd_at_phi(S_i, S_delta, 0.0)) return 0;
+    if(cbe_S_psd_at_phi(S_i, S_delta, phi_upper)) return phi_upper;
+    double lo = 0, hi = phi_upper;
+    for(int it = 0; it < 60; it++) {
+        if((hi - lo) <= 1e-14 + 1e-14 * DMAX(fabs(lo), fabs(hi))) break;
+        const double mid = 0.5 * (lo + hi);
+        if(cbe_S_psd_at_phi(S_i, S_delta, mid)) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
 
 /* SSOT realizability predicate for a CBE basis row in raw-slot layout.
  * A row is realizable iff m > 0 AND (NMOMENTS >= 7) M = m*T - p p^T is PSD,
@@ -2356,6 +2398,7 @@ static void cbe_repair_basis_states_core(
  * signature: forwards the particle's conserved basis moments to the
  * array-level core above. The predictor (later) calls the core directly on
  * the predicted (_pred) storage so conserved state is never touched. */
+#ifdef CBE_INTEGRATOR_OWN_MESH
 KOKKOS_INLINE_FUNCTION
 static void cbe_repair_cell_conservative_basis_states(
     struct particle_data& pi,
@@ -2363,6 +2406,7 @@ static void cbe_repair_cell_conservative_basis_states(
 {
     cbe_repair_basis_states_core(pi.CBE_basis_moments, dT_out);
 }
+#endif
 
 
 /* Per-step q-clamp telemetry (accumulated over a cell's bases, then per rank).
@@ -2446,7 +2490,115 @@ void cbe_clamp_cell_heatflux_realizable(
 }
 #endif /* CBE_INTEGRATOR_HEATFLUX */
 
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+KOKKOS_INLINE_FUNCTION
+void cbe_repair_absolute_basis_states(
+    double (&moments)[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS],
+    double meff_floor_frac)
+{
+    double m_cbe = 0, p_cbe[3] = {0, 0, 0};
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+        m_cbe += moments[kb][0];
+        for(int kd = 0; kd < NUMDIMS; kd++)
+            p_cbe[kd] += cbe_basis_p_r(moments[kb], kd);
+    }
 
+    double V_bulk[3] = {0, 0, 0};
+    if(m_cbe > 0 && isfinite(m_cbe))
+        for(int kd = 0; kd < NUMDIMS; kd++)
+            if(isfinite(p_cbe[kd])) V_bulk[kd] = p_cbe[kd] / m_cbe;
+
+    const double origin[3] = {0, 0, 0};
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+        double m, p[3], T[3][3], Q[3];
+        cbe_relative_row_to_absolute(moments[kb], origin, &m, p, T, Q);
+        cbe_absolute_to_relative_row(m, p, T, Q, V_bulk, moments[kb]);
+    }
+
+    cbe_repair_basis_states_core(moments, (double *)0);
+#ifdef CBE_INTEGRATOR_HEATFLUX
+    cbe_clamp_cell_heatflux_realizable(moments, meff_floor_frac,
+                                        (CbeQClampStats *)0);
+#else
+    (void)meff_floor_frac;
+#endif
+
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+        double m, p[3], T[3][3], Q[3];
+        cbe_relative_row_to_absolute(moments[kb], V_bulk, &m, p, T, Q);
+        cbe_absolute_to_relative_row(m, p, T, Q, origin, moments[kb]);
+    }
+}
+
+KOKKOS_INLINE_FUNCTION
+void cbe_zero_gas_cell_moments(struct gas_cell_data &cell)
+{
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+        for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) {
+            cell.CBE_basis_moments[kb][km] = 0;
+            cell.CBE_basis_moments_pred[kb][km] = 0;
+        }
+}
+
+KOKKOS_INLINE_FUNCTION
+void cbe_zero_gas_cell_state(struct gas_cell_data &cell)
+{
+    cell.CBE_MaxSignalVel = 0;
+    cbe_zero_gas_cell_moments(cell);
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+        cell.CBE_basis_out_mass_dt[kb] = 0;
+        for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) {
+            cell.CBE_basis_moments_dt[kb][km] = 0;
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+            for(int kd = 0; kd < 3; kd++)
+                cell.Gradients_CBE_basis_moments[kb][km][kd] = 0;
+#endif
+        }
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        for(int kd = 0; kd < 3; kd++) cell.Gradients_CBE_prev_rho[kb][kd] = 0;
+#endif
+    }
+}
+
+KOKKOS_INLINE_FUNCTION
+void do_cbe_drift_kick_gas_kernel(struct gas_cell_data &cell, double dt,
+                                  double meff_floor_frac)
+{
+    double m_cbe = 0;
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+        for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
+            cell.CBE_basis_moments[kb][km] += dt * cell.CBE_basis_moments_dt[kb][km];
+        m_cbe += cell.CBE_basis_moments[kb][0];
+    }
+    if(!(m_cbe > 0) || !isfinite(m_cbe)) {
+        cbe_zero_gas_cell_moments(cell);
+        return;
+    }
+    cbe_repair_absolute_basis_states(cell.CBE_basis_moments, meff_floor_frac);
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+        for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
+            cell.CBE_basis_moments_pred[kb][km] = cell.CBE_basis_moments[kb][km];
+}
+
+KOKKOS_INLINE_FUNCTION
+void cbe_boost_gas_cell_moments(struct gas_cell_data &cell, const double dw[3])
+{
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+        if(cell.CBE_basis_moments[kb][0] > 0)
+            cbe_boost_absolute_moment_row(cell.CBE_basis_moments[kb], dw);
+}
+
+KOKKOS_INLINE_FUNCTION
+void cbe_sync_gas_pred_to_conserved(struct gas_cell_data &cell)
+{
+    for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+        for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++)
+            cell.CBE_basis_moments_pred[kb][km] = cell.CBE_basis_moments[kb][km];
+}
+#endif
+
+
+#ifdef CBE_INTEGRATOR_OWN_MESH
 /* Donor-trial helper for the aggregate outflow-budget limiter.
  * Tests whether ALL candidate donors stay row-local realizable when fraction
  * f of the excess is redistributed from basis a. A file-scope
@@ -2993,6 +3145,7 @@ static void do_cbe_postgravity_kernel(struct particle_data& pi)
         }
     }
 }
+#endif /* CBE_INTEGRATOR_OWN_MESH */
 
 #endif /* CBE_INTEGRATOR */
 

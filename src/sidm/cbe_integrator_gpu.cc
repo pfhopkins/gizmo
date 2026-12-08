@@ -42,6 +42,8 @@
 
 #include "cbe_integrator_functions.h"
 
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+
 /* ----------------------------------------------------------------------------
  * cbe_drift_kick_evaluate_gpu — first/second half-step CBE drift-kick.
  *
@@ -311,9 +313,14 @@ void cbe_postgravity_evaluate_gpu(struct particle_data *P_host,
 }
 
 
-#else /* stubs for builds without CBE_INTEGRATOR */
+#else
 
 void cbe_drift_kick_evaluate_gpu(struct particle_data *, const int *, int, const double *) {}
 void cbe_postgravity_evaluate_gpu(struct particle_data *, const int *, int) {}
 
+#endif
+
+#else
+void cbe_drift_kick_evaluate_gpu(struct particle_data *, const int *, int, const double *) {}
+void cbe_postgravity_evaluate_gpu(struct particle_data *, const int *, int) {}
 #endif /* CBE_INTEGRATOR */

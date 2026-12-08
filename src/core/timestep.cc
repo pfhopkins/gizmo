@@ -607,7 +607,7 @@ integertime get_timestep(int p,		/*!< particle index */
 #endif
         }
 
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
         if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type))
         {   /* CBE moment-flux acceleration enters the accel timestep like HydroAccel does for gas;
              * reduces to the hydro acceleration when all bases are identical isotropic Gaussians */
@@ -634,7 +634,7 @@ integertime get_timestep(int p,		/*!< particle index */
         return flag;
     }
     {double h_for_accel_dt = KERNEL_CORE_SIZE * ForceSoftening_KernelRadius(p);
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type)) {h_for_accel_dt = KERNEL_CORE_SIZE * Get_Particle_Size_AGS(p);} /* AGS particle size, not force-softening, like gas */
 #endif
     if(h_for_accel_dt <= 0) {h_for_accel_dt = P[p].Get_Particle_Size() * All.cf_atime;} /* a particle without a force softening (e.g. grains without gravity, or an element whose type changed this step before its softening was refreshed) uses the inter-particle spacing as the characteristic length scale */
@@ -762,7 +762,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
        AGS_vsig existence), NOT on ADAPTIVE_GRAVSOFT_FORALL alone -- that flag is
        only one of several triggers (SIDM / fuzzy / CBE also need this limiter). */
     int need_agscfl = 0;
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     int need_cbe_agscfl = 0;
 #endif
 #ifdef ADAPTIVE_GRAVSOFT_FORALL
@@ -771,7 +771,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
 #ifdef DM_SIDM
     if((1 << P[p].Type) & (DM_SIDM)) {need_agscfl = 1;}
 #endif
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
     if(CBE_INTEGRATOR_DOES_TYPE(P[p].Type))
     {
         need_agscfl = 1;
@@ -786,7 +786,7 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
         double dt_divv = 0.1 / (MIN_REAL_NUMBER + All.cf_a2inv*fabs(P[p].Particle_DivVel)); // with new integration accuracy in gravtree, we may not need to be super-conservative here. old code used pre-factor 0.25 here, see if we can get away with the larger value which is standard for gas below
         if(dt_divv < dt) {dt = dt_divv;}
         double dt_cour = 2. * All.CourantFac * (Get_Particle_Size_AGS(p)*All.cf_atime) / (MIN_REAL_NUMBER + 0.5*P[p].AGS_vsig); // can be generous here, really the signal velocity isn't that important in the collisionless case, but it is important with some of the physics above //
-#if defined(CBE_INTEGRATOR)
+#if defined(CBE_INTEGRATOR_OWN_MESH)
 #if defined(CBE_INTEGRATOR_RP_GAUSSIAN)
         if(need_cbe_agscfl) {dt_cour *= 0.25;} // stricter criterion for CBE moment fluxes (CBE particles only, not other AGS-CFL types) //
 #else
@@ -875,6 +875,30 @@ static_assert((TIDAL_TIMESTEP_PREFAC) > 0.0 && (TIDAL_TIMESTEP_PREFAC) <= 1.0, "
             csnd = 0.5 * CellP[p].MaxSignalVel ;
             double L_particle = P[p].Get_Particle_Size();
             dt_courant = gas_courant_dt(p, L_particle);
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            double m_cbe = 0;
+            for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++)
+                m_cbe += DMAX(CellP[p].CBE_basis_moments[kb][0], 0.0);
+            if(m_cbe > 0) {
+#ifdef CBE_INTEGRATOR_RP_GAUSSIAN
+                const double cbe_courant_fac = 0.25;
+#else
+                const double cbe_courant_fac = 0.125;
+#endif
+                if(CellP[p].CBE_MaxSignalVel > 0) {
+                    const double dt_cbe = 2.0 * All.CourantFac * cbe_courant_fac
+                                        * (L_particle * All.cf_atime) / CellP[p].CBE_MaxSignalVel;
+                    dt_courant = DMIN(dt_courant, dt_cbe);
+                }
+                for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+                    const double m_eff = DMAX(CellP[p].CBE_basis_moments[kb][0],
+                                              All.CBEMassEffFloor * m_cbe);
+                    const double rate = CellP[p].CBE_basis_out_mass_dt[kb];
+                    if(rate > MIN_REAL_NUMBER)
+                        dt_courant = DMIN(dt_courant, 0.1 * m_eff / rate);
+                }
+            }
+#endif
             if(dt_courant < dt) dt = dt_courant;
 #ifdef GENERAL_RELATIVITY
             {

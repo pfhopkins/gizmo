@@ -521,6 +521,16 @@ void cbe_absolute_to_relative_row(
 #endif
 }
 
+KOKKOS_INLINE_FUNCTION
+void cbe_boost_absolute_moment_row(
+    double row[CBE_INTEGRATOR_NMOMENTS], const double dw[3])
+{
+    double m, p[3], T[3][3], Q[3];
+    cbe_relative_row_to_absolute(row, dw, &m, p, T, Q);
+    const double origin[3] = {0, 0, 0};
+    cbe_absolute_to_relative_row(m, p, T, Q, origin, row);
+}
+
 #if defined(CBE_INTEGRATOR_HEATFLUX)
 /* ==========================================================================
  * 13-moment (evolved heat-flux) face-shape algebra: the skew-carrying face

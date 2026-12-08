@@ -49,7 +49,7 @@ void read_ic(char *fname)
 
     cpu_charge(CPU_MISC, measure_time());
 
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
     /* Reset per-type VlasovMoments-loaded flags before any HDF5 open.
      * Static globals are zero-initialized at process start but this
      * defensive reset covers any future case where read_ic() is called
@@ -252,6 +252,19 @@ void read_ic(char *fname)
 #ifdef SINGLE_STAR_AND_SSP_NUCLEAR_ZOOM_TAG_ANCHOR
         {int i_rf; for(i_rf = 0; i_rf < All.MaxPart; i_rf++) {P[i_rf].Refinement_Flag = 0;}} /* zero the refinement tag across the whole allocated range before reads, so a particle whose IC lacks the RefinementFlag dataset defaults to untagged rather than garbage; the block read below overwrites with the true tag where present */
 #endif
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+        for(int i_cbe = 0; i_cbe < All.MaxPartGas; i_cbe++) {
+            CellP[i_cbe].CBE_MaxSignalVel = 0;
+            for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+                CellP[i_cbe].CBE_basis_out_mass_dt[kb] = 0;
+                for(int km = 0; km < CBE_INTEGRATOR_NMOMENTS; km++) {
+                    CellP[i_cbe].CBE_basis_moments[kb][km] = 0;
+                    CellP[i_cbe].CBE_basis_moments_pred[kb][km] = 0;
+                    CellP[i_cbe].CBE_basis_moments_dt[kb][km] = 0;
+                }
+            }
+        }
+#endif
     }
 
     rest_files = num_files;
@@ -309,7 +322,7 @@ void read_ic(char *fname)
 
     myfree(CommBuffer);
 
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
     /* Multi-rank fix: CBE_Moments_LoadedFromIC_PType[] is set
      * inside read_file()'s H5Dread block, which only fires on the task
      * that actually reads the file (primaryTask via distribute_file for
@@ -992,7 +1005,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
         case IO_CBE_MOMENTS:   /* VlasovMoments reader — see comment below */
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
             /* CommBuffer holds the per-particle flat array of
              * NBASIS*NMOMENTS MyInputFloat values, stored basis-major:
              * index = NMOMENTS*basis + moment. Each per-basis row is
@@ -1032,6 +1045,24 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
                 for(k = 0; k < CBE_INTEGRATOR_NBASIS; k++) {
                     for(int kf = 0; kf < CBE_INTEGRATOR_NMOMENTS; kf++) {
                         P[offset + n].CBE_basis_moments[k][kf] = (MyFloat)(*fp++);
+                    }
+                }
+            }
+#endif
+            break;
+
+        case IO_CBE_GAS_MOMENTS:
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+            for(n = 0; n < pc; n++) {
+                for(k = 0; k < CBE_INTEGRATOR_NBASIS; k++) {
+                    for(int kf = 0; kf < CBE_INTEGRATOR_NMOMENTS; kf++) {
+                        const double value = *fp++;
+                        if(!isfinite(value) || (kf == 0 && value < 0)) {
+                            printf("Task %d: invalid CBEMoments value for gas cell %ld, basis %ld, moment %d\n",
+                                   ThisTask, (long)(offset+n), k, kf);
+                            endrun(1893);
+                        }
+                        CellP[offset+n].CBE_basis_moments[k][kf] = value;
                     }
                 }
             }
@@ -1532,7 +1563,7 @@ int read_file(char *fname, int readTask, int lastTask)
 #ifdef HYDRO_MULTIFLUID
                    && blocknr != IO_FLUIDTYPE
 #endif
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
                    /* Allow VlasovMoments through during
                     * RestartFlag==0 so the loaded values reach
                     * do_cbe_initialization. Without this, blockpresent()
@@ -1540,6 +1571,9 @@ int read_file(char *fname, int readTask, int lastTask)
                     * cold-default synthesis quietly overwrites the IC
                     * (CBE_Moments_LoadedFromIC_PType stays 0). */
                    && blocknr != IO_CBE_MOMENTS
+#endif
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+                   && blocknr != IO_CBE_GAS_MOMENTS
 #endif
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(INPUT_READ_SINKPROPS)
                    && blocknr != IO_R_PROTOSTAR
@@ -1662,6 +1696,7 @@ int read_file(char *fname, int readTask, int lastTask)
             }
             int printed_legacy_alias = 0;   /* limit the legacy-name notice below to one line per block */
             int printed_missing_stress = 0; /* and the missing-stress warning */
+            int printed_missing_cbe_gas = 0;
 
             bytes_per_blockelement = get_bytes_per_blockelement(blocknr, 1);
             id_bytes_in_file = sizeof(MyIDType); /* binary IDs may be narrower than MyIDType: set from the record length below */
@@ -1880,7 +1915,7 @@ int read_file(char *fname, int readTask, int lastTask)
                                         H5Sclose(hdf5_dataspace_in_memory);
                                         H5Sclose(hdf5_dataspace_in_file);
                                         H5Dclose(hdf5_dataset);
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
                                         /* Per-type flag set ONLY here, inside the
                                          * `if(hdf5_dataset >= 0)` block after a successful H5Dread.
                                          * Setting it inside empty_read_buffer's case would mark
@@ -1917,6 +1952,11 @@ int read_file(char *fname, int readTask, int lastTask)
                                         {
                                             printf("WARNING: the snapshot has no '%s' block for particle type %d: this evolved solid state of these elements restarts from zero, not from its evolved value.\n", buf, type);
                                             printed_missing_stress = 1;
+                                        }
+                                        if(RestartFlag == 2 && blocknr == IO_CBE_GAS_MOMENTS && ThisTask == readTask && !printed_missing_cbe_gas)
+                                        {
+                                            printf("NOTICE: the snapshot has no '%s' block for gas; CBE gas moments restart from vacuum.\n", buf);
+                                            printed_missing_cbe_gas = 1;
                                         }
                                       }
                                     }

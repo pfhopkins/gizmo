@@ -49,7 +49,7 @@
 #include "../system/gpu_particles_arena.h"
 #include "../gravity/ags_force_loop.h"         /* AgsForceSpec (the corridor builds AGSForce's search), AgsForcePartition */
 
-#if defined(CBE_INTEGRATOR_WITHGRADIENTS)
+#if defined(CBE_INTEGRATOR_WITHGRADIENTS) && defined(CBE_INTEGRATOR_OWN_MESH)
 
 /* ============================================================================
  * Out-of-line CBEGradSpec hooks.
@@ -506,4 +506,4 @@ void CBEGrad_gradient_calc(void)
           cpu_chain_sync(t_end); }
 }
 
-#endif /* CBE_INTEGRATOR_WITHGRADIENTS */
+#endif /* CBE_INTEGRATOR_WITHGRADIENTS && CBE_INTEGRATOR_OWN_MESH */

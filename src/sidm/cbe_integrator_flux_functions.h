@@ -76,6 +76,7 @@ void cbe_evaluate_face_core(
     const double Face_Area_Norm = face.Face_Area_Norm;
     const double *A_hat = face.A_hat;
     if(!(Face_Area_Norm > 0)) return;
+    double outward_mass_flux = 0;
 
     /* Face reconstruction. With CBE_INTEGRATOR_WITHGRADIENTS on, the
      * persistent gradient row written by CBEGrad_gradient_calc is read for
@@ -535,6 +536,11 @@ void cbe_evaluate_face_core(
                 out.out_mass_dt[m] += flux[0];
 #endif
             }
+#ifdef CBE_INTEGRATOR_COLLISIONS
+            outward_mass_flux += w_c * flux[0];
+#else
+            outward_mass_flux += flux[0];
+#endif
             vsig = DMAX(vsig, fabs(flux_vsig_i));
         }
         if(K_j[m] > 0) {
@@ -566,13 +572,17 @@ void cbe_evaluate_face_core(
                 out.moments_dt[m][k] -= frac * Gc[k];
             if(out.out_mass_dt && Gc[0] > 0.0)
                 out.out_mass_dt[m] += frac * Gc[0];
+            if(Gc[0] > 0.0) outward_mass_flux += frac * Gc[0];
         }
     }
 #endif
     vsig /= Face_Area_Norm * All.cf_atime;
     if(vsig > *out.max_vsig) { *out.max_vsig = vsig; }
     if(!out.neighbor_is_active && (All.Time > All.TimeBegin)) {
-        if(vsig > WAKEUP * (*out.neighbor_max_vsig)) { out.set_wakeup_j = 1; }
+        const bool carries_mass_to_neighbor =
+            face.motion_policy != CBE_FACE_VEL_PRESCRIBED || outward_mass_flux > 0;
+        if(carries_mass_to_neighbor && vsig > WAKEUP * (*out.neighbor_max_vsig))
+            out.set_wakeup_j = 1;
     }
 #if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
     /* Diagnostic: HLLC mass-flux residual at the converged v_F_normal,
@@ -602,7 +612,7 @@ CbeFluxResult cbe_integrator_flux_compute_pair(
 {
     CbeFluxResult result;
     result.set_wakeup_j = 0;
-#ifdef CBE_INTEGRATOR
+#ifdef CBE_INTEGRATOR_OWN_MESH
     const double V_i = local.V_i;
     const double V_j = get_particle_volume_ags_P(j, P);
     double wt_i = V_i, wt_j = V_j;

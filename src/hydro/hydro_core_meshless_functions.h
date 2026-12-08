@@ -22,6 +22,9 @@
 
 #include "hydro_pair_types.h"
 #include "compute_finitevol_faces_functions.h"
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+#include "../sidm/cbe_integrator_flux_functions.h"
+#endif
 
 #ifdef GENERAL_RELATIVITY
 /* GR quantities of the neighbour j that the pair body derives once and the meshless core consumes */
@@ -79,7 +82,10 @@ void hydro_core_meshless_compute_pair(
     struct Riemann_outputs &Riemann_out,
     struct Conserved_var_Riemann &Fluxes,
     struct hydro_data_out &out,
-    int substep_mode)
+    int substep_mode,
+    int *TimeBinActive_arr,
+    int *NeedToWakeup_flag,
+    unsigned char *WakeupDirty_arr)
 {
 #ifndef HYDRO_SPH
     int k;
@@ -157,6 +163,86 @@ void hydro_core_meshless_compute_pair(
     v_frame = rinv * (-s_i * VelPred_j + s_j * local.Vel);
 #if defined(HYDRO_MESHLESS_FINITE_VOLUME)
     v_frame = rinv * (-s_i * ParticleVel_j + s_j * local.ParticleVel);
+#endif
+
+#ifdef CBE_INTEGRATOR_ON_GAS_MESH
+    if(substep_mode == HYDRO_PAIR_HYDRO_PASS && Face_Area_Norm > 0) {
+        double Q_i[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+        double Q_j[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS];
+        cbe_build_flux_frame_Q_from_canonical_moments(local.CBE_basis_moments_pred, V_i,
+                                                       All.cf_a3inv, All.cf_atime, Q_i);
+        cbe_build_flux_frame_Q_from_canonical_moments(CellP[j].CBE_basis_moments_pred, V_j,
+                                                       All.cf_a3inv, All.cf_atime, Q_j);
+
+        CbeFaceGeometry face = {};
+        face.Face_Area_Norm = Face_Area_Norm;
+        face.h_i = kernel.h_i;
+        face.h_j = kernel.h_j;
+        face.V_i = V_i;
+        face.V_j = V_j;
+        face.psi_i = face.psi_j = 0.5;
+        face.motion_policy = CBE_FACE_VEL_PRESCRIBED;
+        for(int kd = 0; kd < 3; kd++) {
+            face.Face_Area_Vec[kd] = -Face_Area_Vec[kd];
+            face.A_hat[kd] = face.Face_Area_Vec[kd] / Face_Area_Norm;
+            face.dp[kd] = kernel.dp[kd];
+#ifdef FREEZE_HYDRO
+            face.v_face_phys[kd] = 0;
+#else
+            face.v_face_phys[kd] = v_frame[kd] / All.cf_atime;
+#endif
+        }
+
+        CbeFaceReconstruction recon = {};
+#ifdef CBE_INTEGRATOR_WITHGRADIENTS
+        recon.grad_i = local.Gradients_CBE_basis_moments;
+        recon.grad_j = CellP[j].Gradients_CBE_basis_moments;
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            for(int kd = 0; kd < 3; kd++) {
+                recon.prev_rho_grad_i[kb][kd] = local.Gradients_CBE_prev_rho[kb][kd];
+                recon.prev_rho_grad_j[kb][kd] = CellP[j].Gradients_CBE_prev_rho[kb][kd];
+            }
+        }
+#endif
+
+        double physical_dt[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS] = {};
+        CbeFaceFluxOut cbe_out = {};
+        cbe_out.moments_dt = physical_dt;
+        cbe_out.out_mass_dt = out.CBE_basis_out_mass_dt;
+        cbe_out.max_vsig = &out.CBE_MaxSignalVel;
+        const double neighbor_max_vsig = DMAX(CellP[j].CBE_MaxSignalVel,
+                                               CellP[j].MaxSignalVel);
+        cbe_out.neighbor_max_vsig = &neighbor_max_vsig;
+        cbe_out.neighbor_is_active = TimeBinActive_arr ? TimeBinActive_arr[P[j].TimeBin] : 1;
+        cbe_evaluate_face_core(Q_i, Q_j, recon, face, cbe_out);
+
+        const double a = All.cf_atime;
+        for(int kb = 0; kb < CBE_INTEGRATOR_NBASIS; kb++) {
+            out.CBE_basis_moments_dt[kb][0] += physical_dt[kb][0];
+            for(int kd = 0; kd < NUMDIMS; kd++)
+                cbe_basis_p_a(out.CBE_basis_moments_dt[kb], kd,
+                              a * cbe_basis_p_r(physical_dt[kb], kd));
+#ifdef CBE_INTEGRATOR_SECONDMOMENT
+            for(int ka = 0; ka < NUMDIMS; ka++)
+                for(int kb2 = ka; kb2 < NUMDIMS; kb2++)
+                    cbe_basis_T_w(out.CBE_basis_moments_dt[kb], ka, kb2,
+                                  cbe_basis_T_r(out.CBE_basis_moments_dt[kb], ka, kb2)
+                                  + a * a * cbe_basis_T_r(physical_dt[kb], ka, kb2));
+#endif
+#ifdef CBE_INTEGRATOR_HEATFLUX
+            for(int kd = 0; kd < NUMDIMS; kd++)
+                cbe_basis_q_w(out.CBE_basis_moments_dt[kb], kd,
+                              cbe_basis_q_r(out.CBE_basis_moments_dt[kb], kd)
+                              + a * a * a * cbe_basis_q_r(physical_dt[kb], kd));
+#endif
+        }
+        if(cbe_out.set_wakeup_j) {
+            const int wakeup_val = wakeup_flag_from_timebin(local.TimeBin);
+            HYDRO_ATOMIC_MAX(&P[j].wakeup, wakeup_val);
+            if(NeedToWakeup_flag) HYDRO_ATOMIC_STORE(NeedToWakeup_flag, 1);
+            if(WakeupDirty_arr) WakeupDirty_arr[j] = 1;
+        }
+    }
 #endif
 
 #ifdef GENERAL_RELATIVITY
