@@ -28,13 +28,16 @@
  * discovery when no time has passed since the last tree build.  Every decision is rank-uniform and routing stays exact
  * whatever the gate decides.  Each rank keeps the lists for its own leaves U.  Host only; read-only during the walks. */
 
-/* Collective.  After the top-leaf moment exchange of a tree build or a moment refresh; usable = 0 on a build that
- * covers only part of the particles (the map then stays off until the next full build). */
+/* Collective.  After the top-leaf moment exchange of a tree build or a moment refresh: closes the prior tree's gate
+ * account and arms a deferred build for this All.Ti_Current (executed by source_reach_map_build_if_due at the first
+ * SYMMETRIC discovery or end of hydro so post-density KernelRadius/divVmax are already folded). usable = 0 on a build
+ * that covers only part of the particles (the map then stays off until the next full build). */
 void source_reach_map_build(int usable);
 /* At the start of a tree build: until rebuilt, symmetric exports use the node bound. */
 void source_reach_map_invalidate(void);
-/* At the start of a symmetric discovery: build the map now if the gate wants it, it is not built, and no time has passed
- * since the last tree build.  Collective; the condition is rank-uniform. */
+/* At the start of a symmetric discovery (or end of hydro at the treebuild timestamp): build the map now if the gate
+ * wants it, no time has passed since the last tree build, and either it is not built yet or post-density hmax updates
+ * marked leaves stale at this same All.Ti_Current (at most one stale-refresh per build). Collective; rank-uniform. */
 void source_reach_map_build_if_due(void);
 /* The gate's measurements ride the final receiver vote of a corridor discovery (MPI_MIN over SOURCE_REACH_GATE_NVOTE long longs, times in microseconds):
  * fill before it with this discovery's own time, apply after it.  Rank-uniform decisions. */
