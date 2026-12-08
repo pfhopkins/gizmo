@@ -459,10 +459,29 @@ extern ALIGN(32) struct particle_data
     double Gradients_CBE_basis_moments_prev[CBE_INTEGRATOR_NBASIS][CBE_INTEGRATOR_NMOMENTS][3];
 #endif
 #endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    MyFloat CBE_Rad_moments[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat CBE_Rad_moments_pred[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+    MyFloat CBE_Rad_moments_dt[N_RT_FREQ_BINS][CBE_INTEGRATOR_NBASIS][9];
+#ifdef RT_INFRARED
+    MyFloat CBE_Rad_IR_S[CBE_INTEGRATOR_NBASIS];
+    MyFloat CBE_Rad_IR_S_pred[CBE_INTEGRATOR_NBASIS];
+    MyFloat CBE_Rad_IR_S_dt[CBE_INTEGRATOR_NBASIS];
+#endif
+#endif
 
     /* member functions */
     GIZMO_GPU_FUNCTION inline integertime integertime_step() const { /*!< integer timestep for this particle */
         return dt_step;
+    }
+
+    GIZMO_GPU_FUNCTION inline double GravitatingMass() const {
+#ifdef CBE_INTEGRATOR_RAD_OWN_MESH
+        const volatile int is_rad_packet = CBE_INTEGRATOR_RAD_DOES_TYPE(Type);
+        return is_rad_packet ? 0.0 : (double)Mass;
+#else
+        return (double)Mass;
+#endif
     }
 
     GIZMO_GPU_FUNCTION inline double Get_Particle_Size() const { /*!< effective particle/cell size from kernel radius and neighbor number */

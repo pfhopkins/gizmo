@@ -917,7 +917,7 @@ extern "C" int gpu_moment_refresh(int active_root_node)
          * double; weighted products are formed at double precision inside the helper).  The gates and
          * formulas live in moment_source_from_particle. */
         moment_particle_src<MyGravFloat> ps = {};
-        ps.mass = pa->Mass;
+        ps.mass = pa->GravitatingMass();
         for(int kk = 0; kk < 3; kk++) {ps.pos[kk] = pa->Pos[kk]; ps.vel[kk] = pa->Vel[kk];}
         ps.motion_bound      = particle_motion_speed_bound(i, P_dev, CellP_dev);
         ps.type              = (int) pa->Type;

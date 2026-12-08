@@ -250,9 +250,8 @@ void cbe_drift_kick_evaluate_gpu(struct particle_data *P_host,
  *         round-trip.
  * Reads: pi.Mass, pi.CBE_basis_moments_dt[basis][0], pi.CBE_basis_moments[basis][0].
  *
- * Called with active_indices = ActiveParticleList.data(),
- * num_active = ActiveParticleList.size() (no extra gating — matches the
- * legacy CPU loop in gravity/ags_force_loop.cc).
+ * The caller supplies only active massive-CBE carriers; radiation packet
+ * carriers use their separate moment update and never enter this kernel.
  * --------------------------------------------------------------------------*/
 void cbe_postgravity_evaluate_gpu(struct particle_data *P_host,
                                   const int *active_indices, int num_active)

@@ -982,7 +982,7 @@ static void let_fill_particle_src(int p_idx, moment_particle_src<MyFloat> *src_o
      * helper (the same gates the GPU precompute venues apply). */
     memset(src_out, 0, sizeof(*src_out));
     moment_particle_src<MyFloat> &src = *src_out;
-    src.mass              = (double) pa->Mass;
+    src.mass              = pa->GravitatingMass();
     src.pos[0] = (double) pa->Pos[0]; src.pos[1] = (double) pa->Pos[1]; src.pos[2] = (double) pa->Pos[2];
     src.vel[0] = (double) pa->Vel[0]; src.vel[1] = (double) pa->Vel[1]; src.vel[2] = (double) pa->Vel[2];
     src.motion_bound      = particle_motion_speed_bound(p_idx, P, CellP);
@@ -4179,6 +4179,7 @@ struct LETPatchHeader {
 static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableView &tables, std::vector<struct LETNodeWire> &out)
 {
     if(P[p_idx].Ti_current > All.Ti_Current) {return 0;}
+    const int pa_gravitates = (P[p_idx].GravitatingMass() > 0);
     moment_particle_src<MyFloat> src;
     let_fill_particle_src(p_idx, &src);
     if(P[p_idx].Ti_current < All.Ti_Current)
@@ -4188,7 +4189,7 @@ static int let_patch_emit_particle_wire(int p_idx, const struct DriftKickTableVi
         struct particle_motion_prediction motion(P, CellP, p_idx);
         predict_particle_motion(motion, All.Ti_Current, &tables);
         for(int k = 0; k < 3; k++) {src.pos[k] = motion.pos_[k]; src.vel[k] = motion.vel_[k];}
-        src.mass = motion.mass_;
+        src.mass = pa_gravitates ? motion.mass_ : 0.0;
     }
     struct LETNodeWire w;
     let_emit_particle_leaf_from_src(p_idx, &src, LET_WIRE_EXIT, &w);

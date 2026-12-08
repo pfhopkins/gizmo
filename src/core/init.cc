@@ -1087,6 +1087,37 @@ void init(void)
         cbe_rad_publish_bridge(i,P,CellP);
     }
 #endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    for(int i=0;i<NumPart;i++) {
+        if(!CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) continue;
+        double E_tot=0, M_tot[3]={0,0,0};
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+            double row[9];
+            for(int km=0;km<9;km++) row[km]=P[i].CBE_Rad_moments[kf][kb][km];
+            cbe_rad_repair_row(row);
+            for(int km=0;km<9;km++) {
+                P[i].CBE_Rad_moments[kf][kb][km]=row[km];
+                P[i].CBE_Rad_moments_pred[kf][kb][km]=row[km];
+                P[i].CBE_Rad_moments_dt[kf][kb][km]=0;
+            }
+            E_tot += row[0];
+            for(int kd=0;kd<3;kd++) M_tot[kd] += row[1+kd];
+#ifdef RT_INFRARED
+            if(kf==RT_FREQ_BIN_INFRARED) {
+                P[i].CBE_Rad_IR_S_pred[kb]=P[i].CBE_Rad_IR_S[kb];
+                P[i].CBE_Rad_IR_S_dt[kb]=0;
+            }
+#endif
+        }
+        for(int kd=0;kd<3;kd++) {
+#ifdef FREEZE_HYDRO
+            P[i].Vel[kd]=0;
+#else
+            P[i].Vel[kd]=(E_tot>0) ? C_LIGHT_CODE_REDUCED*All.cf_atime*M_tot[kd]/E_tot : 0;
+#endif
+        }
+    }
+#endif
 #endif
 
 #ifdef DM_DISPERSION_LOOP_ACTIVE

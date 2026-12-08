@@ -851,12 +851,14 @@ gpu_grav_particle_source_at(struct particle_data *P_dev, struct gas_cell_data *C
     const integertime ti_source = P_dev[no].Ti_current;
     if(ti_source >= ti) {   /* read as stored, without building the predictor (which also loads the cell under MFV) */
         if(ti_source > ti) {gpu_grav_note_source_ahead(time_fault, 0, no, ti_source);}
-        out.pos = P_dev[no].Pos; out.vel = P_dev[no].Vel; out.mass = P_dev[no].Mass;
+        out.pos = P_dev[no].Pos; out.vel = P_dev[no].Vel; out.mass = P_dev[no].GravitatingMass();
         return out;
     }
     struct particle_motion_prediction motion(P_dev, CellP_dev, no);
     predict_particle_motion(motion, ti, &tables);
-    out.pos = motion.pos_; out.vel = motion.vel_; out.mass = motion.mass_;
+    out.pos = motion.pos_; out.vel = motion.vel_;
+    const volatile int source_gravitates = P_dev[no].GravitatingMass() > 0;
+    out.mass = source_gravitates ? motion.mass_ : 0.0;
     return out;
 }
 

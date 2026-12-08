@@ -186,25 +186,40 @@ void AgsForceSpec::apply_active_writeback(const neighbor_loop_args& /*args*/,
     P[i].AGS_Dt_Psi_Mass += accum.AGS_Dt_Psi_Mass;
 #endif
 #endif
-#if defined(CBE_INTEGRATOR_OWN_MESH)
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     if(accum.AGS_vsig > P[i].AGS_vsig) P[i].AGS_vsig = accum.AGS_vsig;
-    for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
-        for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
-            P[i].CBE_basis_moments_dt[k1][k2]  += accum.CBE_basis_moments_dt[k1][k2];
-            P[i].CBE_basis_out_rate_dt[k1][k2] += accum.CBE_basis_out_rate_dt[k1][k2];
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+    if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type)) {
+        for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
+            for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
+                P[i].CBE_basis_moments_dt[k1][k2]  += accum.CBE_basis_moments_dt[k1][k2];
+                P[i].CBE_basis_out_rate_dt[k1][k2] += accum.CBE_basis_out_rate_dt[k1][k2];
+            }
         }
-    }
 #if defined(OUTPUT_ADDITIONAL_RUNINFO) || defined(CBE_INTEGRATOR_OUTPUT_MOREINFO)
-    cbe_step_diagnostics_observe_face(accum.cbe_face_residual_max,
-                                       accum.cbe_face_residual_sum,
-                                       accum.cbe_bracket_fail_count);
-    cbe_step_diagnostics_observe_recon(accum.cbe_recon_rho_clamp_count,
-                                        accum.cbe_recon_S_clamp_count);
-    cbe_step_diagnostics_observe_pairing_free_slot(accum.cbe_pairing_free_slot_count);
+        cbe_step_diagnostics_observe_face(accum.cbe_face_residual_max,
+                                           accum.cbe_face_residual_sum,
+                                           accum.cbe_bracket_fail_count);
+        cbe_step_diagnostics_observe_recon(accum.cbe_recon_rho_clamp_count,
+                                            accum.cbe_recon_S_clamp_count);
+        cbe_step_diagnostics_observe_pairing_free_slot(accum.cbe_pairing_free_slot_count);
 #if defined(CBE_INTEGRATOR_WITHGRADIENTS)
-    cbe_step_diagnostics_observe_grad_nonfinite(accum.cbe_grad_nonfinite_count);
+        cbe_step_diagnostics_observe_grad_nonfinite(accum.cbe_grad_nonfinite_count);
 #endif
 #endif
+    }
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+    if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[i].Type)) {
+        for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+            for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++)
+                for(int km=0;km<9;km++)
+                    P[i].CBE_Rad_moments_dt[kf][kb][km] += accum.CBE_Rad_moments_dt[kf][kb][km];
+#ifdef RT_INFRARED
+        for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) P[i].CBE_Rad_IR_S_dt[kb] += accum.CBE_Rad_IR_S_dt[kb];
+#endif
+    }
 #endif
     (void)accum; (void)i;
 }
@@ -239,7 +254,7 @@ GHOST_WRITEBACK_BUNDLE_BEGIN(ags_force)
     GHOST_WRITEBACK_PARTICLE_ADD_VEC3(dp)
     GHOST_WRITEBACK_PARTICLE_ADD(NInteractions)
 #endif
-#if defined(DM_SIDM) || defined(CBE_INTEGRATOR_OWN_MESH)
+#if defined(DM_SIDM) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     GHOST_WRITEBACK_PARTICLE_MAX(wakeup)
 #endif
 #if defined(GRAIN_EVOLUTION) && (GRAIN_EVOLUTION & 1)
@@ -271,7 +286,7 @@ void AgsForceSpec::ghost_writeback_begin(const neighbor_loop_args& args,
         return;
     }
 #endif
-#if defined(DM_SIDM) || defined(CBE_INTEGRATOR_OWN_MESH)
+#if defined(DM_SIDM) || defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
     /* Pre-zero ghost P[j].wakeup BEFORE the bundle snapshot. Restores the
      * event semantics of the retired ghost_writeback_zero_agsforce: any
      * nonzero wakeup written by the pair body to an imported ghost ships
@@ -458,13 +473,28 @@ void AGSForce_calc(void)
             P[ii].AGS_Dt_Psi_Re = P[ii].AGS_Dt_Psi_Im = P[ii].AGS_Dt_Psi_Mass = 0;
 #endif
 #endif
-#if defined(CBE_INTEGRATOR_OWN_MESH)
+#if defined(CBE_INTEGRATOR_OWN_MESH) || defined(CBE_INTEGRATOR_RAD_OWN_MESH)
             P[ii].AGS_vsig = 0;
-            for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
-                for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
-                    P[ii].CBE_basis_moments_dt[k1][k2]  = 0;
-                    P[ii].CBE_basis_out_rate_dt[k1][k2] = 0;
+#endif
+#if defined(CBE_INTEGRATOR_OWN_MESH)
+            if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[ii].Type)) {
+                for(int k1 = 0; k1 < CBE_INTEGRATOR_NBASIS; k1++) {
+                    for(int k2 = 0; k2 < CBE_INTEGRATOR_NMOMENTS; k2++) {
+                        P[ii].CBE_basis_moments_dt[k1][k2]  = 0;
+                        P[ii].CBE_basis_out_rate_dt[k1][k2] = 0;
+                    }
                 }
+            }
+#endif
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+            if(CBE_INTEGRATOR_RAD_DOES_TYPE(P[ii].Type)) {
+                for(int kf=0;kf<N_RT_FREQ_BINS;kf++)
+                    for(int kb=0;kb<CBE_INTEGRATOR_NBASIS;kb++) {
+                        for(int km=0;km<9;km++) P[ii].CBE_Rad_moments_dt[kf][kb][km] = 0;
+#ifdef RT_INFRARED
+                        if(kf == RT_FREQ_BIN_INFRARED) P[ii].CBE_Rad_IR_S_dt[kb] = 0;
+#endif
+                    }
             }
 #endif
             (void)ii;
@@ -517,10 +547,11 @@ void AGSForce_calc(void)
     timecomp += cpu_minus_children(timediff(t0, my_second()), child0_timecomp);
     cpu_charge(CPU_AGSDENSCOMPUTE, timecomp);   /* when the span ends, so it takes that span's device events */
 
-    /* CBE post-tree-walk per-active finalization (legacy gravity/ags_rkern.cc:343-345).
-       Active set is exactly ActiveParticleList — no extra gating; matches legacy. */
+    /* Apply massive-CBE mass closure only to the active types carrying those moments. */
 #ifdef CBE_INTEGRATOR_OWN_MESH
-    cbe_postgravity_evaluate_gpu(P, ActiveParticleList.data(), (int)ActiveParticleList.size());
+    std::vector<int> cbe_massive_actives;
+    for(int i : ActiveParticleList) if(CBE_INTEGRATOR_MASSIVE_DOES_TYPE(P[i].Type)) cbe_massive_actives.push_back(i);
+    cbe_postgravity_evaluate_gpu(P, cbe_massive_actives.data(), (int)cbe_massive_actives.size());
 #endif
 
     double t1 = my_second(); cpu_chain_sync(t1);

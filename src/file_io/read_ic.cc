@@ -1073,8 +1073,25 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
             break;
 
         case IO_CBE_RAD_MOMENTS:
-#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#if defined(CBE_INTEGRATOR_RADIATION)
             for(n=0;n<pc;n++) {
+#if defined(CBE_INTEGRATOR_RAD_OWN_MESH)
+                if(CBE_INTEGRATOR_RAD_DOES_TYPE(type)) {
+                    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) for(int km=0;km<9;km++) P[offset+n].CBE_Rad_moments[kf][k][km]=(MyFloat)(*fp++);
+#ifdef RT_INFRARED
+                    for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) P[offset+n].CBE_Rad_IR_S[k]=(MyFloat)(*fp++);
+#endif
+                    for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) {
+                        double row[9]; for(int km=0;km<9;km++) row[km]=P[offset+n].CBE_Rad_moments[kf][k][km]; cbe_rad_repair_row(row);
+                        for(int km=0;km<9;km++) P[offset+n].CBE_Rad_moments[kf][k][km]=P[offset+n].CBE_Rad_moments_pred[kf][k][km]=row[km];
+                    }
+#ifdef RT_INFRARED
+                    for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) P[offset+n].CBE_Rad_IR_S_pred[k]=P[offset+n].CBE_Rad_IR_S[k];
+#endif
+                    continue;
+                }
+#endif
+#if defined(CBE_INTEGRATOR_ON_GAS_MESH)
                 for(int kf=0;kf<N_RT_FREQ_BINS;kf++) for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) for(int km=0;km<9;km++) CellP[offset+n].CBE_Rad_moments[kf][k][km]=(MyFloat)(*fp++);
 #ifdef RT_INFRARED
                 for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) CellP[offset+n].CBE_Rad_IR_S[k]=(MyFloat)(*fp++);
@@ -1087,6 +1104,7 @@ void empty_read_buffer(enum iofields blocknr, int offset, int pc, int type)
                 for(k=0;k<CBE_INTEGRATOR_NBASIS;k++) CellP[offset+n].CBE_Rad_IR_S_pred[k]=CellP[offset+n].CBE_Rad_IR_S[k];
 #endif
                 cbe_rad_publish_bridge(offset+n,P,CellP);
+#endif
             }
 #endif
             break;
@@ -1597,7 +1615,7 @@ int read_file(char *fname, int readTask, int lastTask)
 #ifdef CBE_INTEGRATOR_ON_GAS_MESH
                    && blocknr != IO_CBE_GAS_MOMENTS
 #endif
-#if defined(CBE_INTEGRATOR_RADIATION) && defined(CBE_INTEGRATOR_ON_GAS_MESH)
+#if defined(CBE_INTEGRATOR_RADIATION)
                    && blocknr != IO_CBE_RAD_MOMENTS
 #endif
 #if defined(SINGLE_STAR_STARFORGE_PROTOSTELLAR_EVOLUTION) && defined(INPUT_READ_SINKPROPS)
