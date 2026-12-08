@@ -72,8 +72,8 @@ integertime force_host_lazy_drift_ti(void)
 void force_update_tree(void)
 {
     /* Two tests.  The count: small updates stay on the host to avoid device launch overhead,
-     * while large kick lists (or large coming steps) run on the device using chain-only drift
-     * or a full sweep.  And once any node has been drifted lazily at this time the update
+     * while updates above TreeUpdateHostBelowActive (using the placement-dependent count below)
+     * run on the device using chain-only drift or a full sweep.  And once any node has been drifted lazily at this time the update
      * stays on the host whatever the count says: the device path's full-tree sweep skips nodes
      * already at its target time, so it cannot bring their mirror up to date and refuses to run
      * (gpu_force_drift_nodes). A tree built after that drift is exempt: the build rewrote every

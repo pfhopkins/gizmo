@@ -3756,8 +3756,16 @@ extern "C" let_exchange_status_t let_run_exchange(long long *foreign_needed_out)
         {
             if(!meta_ok)
             {
-                printf("LET pack: rank %d cannot allocate 7 send-metadata arrays (%g MB requested, %g MB arena free).\n",
-                       ThisTask, (double) meta_bytes / (1024.0 * 1024.0), (double) FreeBytes / (1024.0 * 1024.0));
+                if(meta_bytes > FreeBytes)
+                {
+                    printf("LET pack: rank %d cannot allocate 7 send-metadata arrays (%g MB requested, %g MB arena free).\n",
+                           ThisTask, (double) meta_bytes / (1024.0 * 1024.0), (double) FreeBytes / (1024.0 * 1024.0));
+                }
+                else
+                {
+                    printf("LET pack: rank %d lacks 7 free arena block-table slots for send-metadata arrays (%g MB requested, %g MB arena free).\n",
+                           ThisTask, (double) meta_bytes / (1024.0 * 1024.0), (double) FreeBytes / (1024.0 * 1024.0));
+                }
                 fflush(stdout);
             }
             myfree(all_payloads);

@@ -106,23 +106,10 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     (void)home_index;  /* used by callbacks; some need it indirectly */
 
     /* ---- Per-callback per-rank count matrix.
-     * send_count[c * NTask + t] = number of cb-c records to send to rank t. */
+     * send_count[c * NTask + t] = number of cb-c records to send to rank t.
+     * Checked collectively in the single send-layout vote below so no extra
+     * global synchronization is added on the successful writeback path. */
     int *send_count = (int *) calloc((size_t)N * NTask, sizeof(int));
-    {
-        int sc_ok = send_count ? 1 : 0, sc_ok_all = 0;
-        MPI_Allreduce(&sc_ok, &sc_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if (!sc_ok_all) {
-            if (!sc_ok) {
-                fprintf(stderr, "ghost_writeback_end_bundle: rank %d failed to allocate send_count (%d x %d)\n",
-                        ThisTask, N, NTask);
-                fflush(stderr);
-            }
-            free(send_count);
-            endrun(7741);
-            gizmo_exit_bad_stop_if_requested("ghost_writeback:send_count");
-            return;
-        }
-    }
 
     /* ---- SINGLE COUNT + RECORD PASS over ghosts.
      * Recording compact (g, c) hits avoids calling delta_for_ghost a second time
@@ -136,7 +123,8 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     bool have_compact_hits = false;
 
 #ifdef _OPENMP
-    const int use_omp = (num_ghosts > 0 && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_ghosts));
+    const int use_omp = (send_count != NULL && num_ghosts > 0
+                         && gizmo_host_threads_take(HOST_THREAD_PARTICLE_LOOP, (long long) num_ghosts));
 #else
     const int use_omp = 0;
 #endif
@@ -197,7 +185,7 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
         }
 #endif
     }
-    if (!have_compact_hits && num_ghosts > 0) {
+    if (send_count && !have_compact_hits && num_ghosts > 0) {
         try {
             thread_hits.resize(1);
             auto &hits = thread_hits[0];
@@ -232,17 +220,25 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
      * print after the apply pass. Global SUM == global received (matter
      * conservation in the alltoallv), so one MPI_Reduce gives both numbers. */
     long long local_records_sent = 0;
-    for (int c = 0; c < N; c++) {
-        for (int t = 0; t < NTask; t++) {
-            local_records_sent += send_count[c * NTask + t];
+    if (send_count) {
+        for (int c = 0; c < N; c++) {
+            for (int t = 0; t < NTask; t++) {
+                local_records_sent += send_count[c * NTask + t];
+            }
         }
     }
 
-    /* ---- Per-rank send byte counts and displacements (checked in size_t against INT_MAX). */
-    int *send_bytes     = (int *) calloc(NTask, sizeof(int));
-    int *send_byte_disp = (int *) malloc(NTask * sizeof(int));
-    size_t *cb_off      = (size_t *) calloc((size_t)N * NTask, sizeof(size_t));
-    int send_layout_ok = (send_bytes && send_byte_disp && cb_off) ? 1 : 0;
+    /* ---- Per-rank send byte counts, displacements, and count-exchange buffers
+     * (all checked collectively in one MPI_Allreduce so the happy path pays zero
+     * extra global synchronizations). */
+    int *send_bytes     = send_count ? (int *) calloc(NTask, sizeof(int)) : NULL;
+    int *send_byte_disp = send_count ? (int *) malloc(NTask * sizeof(int)) : NULL;
+    size_t *cb_off      = send_count ? (size_t *) calloc((size_t)N * NTask, sizeof(size_t)) : NULL;
+    int *alltoall_send  = send_count ? (int *) malloc((size_t)NTask * N * sizeof(int)) : NULL;
+    int *alltoall_recv  = send_count ? (int *) malloc((size_t)NTask * N * sizeof(int)) : NULL;
+    int *recv_count     = send_count ? (int *) calloc((size_t)N * NTask, sizeof(int)) : NULL;
+    int send_layout_ok  = (send_count && send_bytes && send_byte_disp && cb_off
+                           && alltoall_send && alltoall_recv && recv_count) ? 1 : 0;
     size_t total_send_bytes = 0;
     if (send_layout_ok) {
         for (int t = 0; t < NTask; t++) {
@@ -268,11 +264,12 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
         MPI_Allreduce(&send_layout_ok, &send_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
         if (!send_ok_all) {
             if (!send_layout_ok) {
-                fprintf(stderr, "ghost_writeback_end_bundle: rank %d send byte layout overflow or OOM (total_send_bytes=%zu)\n",
+                fprintf(stderr, "ghost_writeback_end_bundle: rank %d send/count layout overflow or OOM (total_send_bytes=%zu)\n",
                         ThisTask, total_send_bytes);
                 fflush(stderr);
             }
-            free(pack_progress); free(send_buf); free(cb_off); free(send_byte_disp); free(send_bytes); free(send_count);
+            free(pack_progress); free(send_buf); free(recv_count); free(alltoall_recv); free(alltoall_send);
+            free(cb_off); free(send_byte_disp); free(send_bytes); free(send_count);
             thread_hits.clear(); thread_hits.shrink_to_fit();
             endrun(7741);
             gizmo_exit_bad_stop_if_requested("ghost_writeback:send_layout");
@@ -321,29 +318,9 @@ void ghost_writeback_end_bundle(const struct ghost_writeback_bundle *bundle)
     free(pack_progress);
     free(cb_off);
 
-    /* ---- ONE MPI_Alltoall on the count matrix. Each rank sends N integers
-     * (one per callback) to every other rank, packaged as "what I'm going
-     * to send to you, broken down by callback." Receiver gets the per-cb
-     * counts of records arriving FROM each rank. */
-    int *alltoall_send = (int *) malloc((size_t)NTask * N * sizeof(int));
-    int *alltoall_recv = (int *) malloc((size_t)NTask * N * sizeof(int));
-    int *recv_count    = (int *) calloc((size_t)N * NTask, sizeof(int));
-    {
-        int cnt_ok = (alltoall_send && alltoall_recv && recv_count) ? 1 : 0, cnt_ok_all = 0;
-        MPI_Allreduce(&cnt_ok, &cnt_ok_all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
-        if (!cnt_ok_all) {
-            if (!cnt_ok) {
-                fprintf(stderr, "ghost_writeback_end_bundle: rank %d failed to allocate count exchange buffers (%d x %d)\n",
-                        ThisTask, N, NTask);
-                fflush(stderr);
-            }
-            free(recv_count); free(alltoall_recv); free(alltoall_send);
-            free(send_buf); free(send_bytes); free(send_byte_disp); free(send_count);
-            endrun(7741);
-            gizmo_exit_bad_stop_if_requested("ghost_writeback:count_exchange");
-            return;
-        }
-    }
+    /* ---- ONE MPI_Alltoall on the count matrix (buffers already allocated and
+     * collectively verified above). Each rank sends N integers (one per callback)
+     * to every other rank; receiver gets the per-cb counts arriving FROM each rank. */
     for (int t = 0; t < NTask; t++) {
         for (int c = 0; c < N; c++) {
             alltoall_send[t * N + c] = send_count[c * NTask + t];
