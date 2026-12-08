@@ -23,6 +23,7 @@
 #include "../system/gpu_particles_arena.h"   /* gpu_particles_arena_invalidate — pre-runner prepass mirrors legacy density.cc:183 */
 #include "density_loop.h"
 #include "../mesh/gpu_neighbor_list.h"      /* gizmo_mark_kernel_radius_dirty_indices */
+#include "../mesh/source_reach_map.h"       /* source_reach_map_note_density_time */
 
 /* ====================================================================
  * density_isactive — hydro density active-particle predicate.
@@ -937,6 +938,7 @@ void density(void)
     const double t1 = my_second();
     cpu_chain_sync(t1);
     const double timeall = timediff(t00_truestart, t1);
+    source_reach_map_note_density_time(timeall, (long long) active_list_concat.size());
     if (ThisTask == 0) {
         PRINT_STATUS("  density computation done (%.4f s) via runner", timeall);
     }
